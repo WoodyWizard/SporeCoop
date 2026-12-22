@@ -282,21 +282,34 @@ static bool member_balance_living_zeros(void* pt, const std::vector<uint8_t>& pl
 }
 
 static size_t g_last_pt_living = 0;
+static std::unordered_set<uint16_t> g_host_dead_sent; // BUG-2030: track dead members for immediate reliable death push
 LIFECYCLE_STATE(
     "tribe.host_living", lifecycle::kSession | lifecycle::kWorld, nullptr,
-    [] { g_last_pt_living = 0; },
-    []() -> size_t { return 0; });
+    [] {
+        g_last_pt_living = 0;
+        g_host_dead_sent.clear();
+    },
+    []() -> size_t { return g_host_dead_sent.size(); });
 
 // BUG-1855 / BUG-1856: defined in tribe_anims.cpp (keeps tribe_internal.h untouched)
 void flush_member_anims(double now, bool force);
 void send_member_max_hp(double now);
+// BUG-2028 / BUG-2030: defined in tribe.cpp (keeps tribe_internal.h untouched)
+void clear_tame_bone_loop(void* c, bool overridden);
+bool tribe_goal_already_credited(void* target_tribe);
 
 void host_tick(double now)
 {
     test_vel_tick(now);
     // BUG-1855: Flush K_START combat/behaviour animations at 50 ms cadence without waiting for the 120 ms snapshot tick.
     flush_member_anims(now, false);
-    if (now - g_last_send < 0.12)
+    // BUG-2030: Detect newly dead citizens immediately so death transitions bypass the 120 ms wait and push reliably.
+    bool death_edge_pending = false;
+    g_host.members.for_each([&](HEntry& e_) {
+        if (!death_edge_pending && hm_ok(e_) && game::is_dead(e_.ref.p) && !g_host_dead_sent.count(e_.id))
+            death_edge_pending = true;
+    });
+    if (!death_edge_pending && now - g_last_send < 0.12)
         return;
     g_last_send = now;
     gameover_host_tick(now); // BUG-0960
@@ -408,6 +421,8 @@ void host_tick(double now)
             }
             it->data.tribe = tr;
             it->data.body_since = 0;
+            if (player || (rivals_on && tribe_rivals::is_player_owned_tribe(tr)))
+                clear_tame_bone_loop(c, false); // BUG-2028: drop stale tame bone 0xC when outside Action 25
             entries.push_back({id, (uint8_t)ti, it->data.owner, F<uint8_t>(c, kAgeOff), c});
         }
     }
@@ -476,15 +491,23 @@ void host_tick(double now)
         }
         size_t from = k * per, to = std::min(entries.size(), from + per);
         w.u8((uint8_t)(to - from));
+        bool chunk_death_edge = false;
         for (size_t i = from; i < to; i++) {
             const Entry& e = entries[i];
+            const bool is_dead_now = e.body || game::is_dead(e.c);
+            if (is_dead_now) {
+                if (g_host_dead_sent.insert(e.id).second)
+                    chunk_death_edge = true;
+            } else {
+                g_host_dead_sent.erase(e.id);
+            }
             net::Vec3 p = game::position(e.c), v = game::velocity(e.c);
             net::Quat q = game::orientation(e.c);
             w.u16(e.id); w.u8(e.tribe); w.u8(e.owner); w.u8((uint8_t)(e.age | (e.body ? kBodyBit : 0)));
             w.f32(p.x); w.f32(p.y); w.f32(p.z);
             w.f32(v.x); w.f32(v.y); w.f32(v.z);
             w.f32(q.x); w.f32(q.y); w.f32(q.z); w.f32(q.w);
-            w.f32(e.body ? 0.f : game::health(e.c)); // (a body: dead, BUG-0620)
+            w.f32(is_dead_now ? 0.f : game::health(e.c)); // (BUG-0620 / BUG-2030: dead flag sends 0 HP immediately)
         }
         w.u32(kStateTrailer); // BUG-0365: the host's clock (guests before 0.7.3.4 stop reading before it)
         w.u32((uint32_t)(now * 1000.0));
@@ -501,8 +524,15 @@ void host_tick(double now)
                 for (auto& i : infos) // the host's own creation among them: its records first (creations.h)
                     if (i.key.instance)
                         creations::host_species_out(p.id, {i.key.instance, i.key.type, i.key.group});
-                C.sess->send_unreliable_to(p.id, net::MSG_TRIBE_STATE, w);
+                if (chunk_death_edge)
+                    C.sess->send_reliable_to(p.id, net::MSG_TRIBE_STATE, w);
+                else
+                    C.sess->send_unreliable_to(p.id, net::MSG_TRIBE_STATE, w);
             }
+    }
+    if (!g_host_dead_sent.empty()) {
+        for (auto it = g_host_dead_sent.begin(); it != g_host_dead_sent.end();)
+            it = g_host.members.has(*it) ? std::next(it) : g_host_dead_sent.erase(it);
     }
     send_member_anims(now); // BUG-0569
     send_member_max_hp(now); // BUG-1856
@@ -937,74 +967,138 @@ void host_command(uint8_t from, net::Reader& r)
         valid_members.push_back({id, hm->data.owner, c});
     }
 
-    // BUG-1882: CitizenAction 25 (tame) and 13 (egg) dereference tribe animal pen (+0x19C4) and egg pen (+0x19C8)
-    // without a null check; partner/NPC tribes have no pens and crash the host.
-    if (kind == CMD_ACTION && (action == 25 || action == 13)) {
-        const uintptr_t pen_off = action == 25 ? 0x19C4 : 0x19C8;
-        const bool has_pen = sender_tribe && skg::readable((const uint8_t*)sender_tribe + 0x19C4, 8) &&
-                             F<void*>(sender_tribe, pen_off) != nullptr;
-        if (!has_pen) {
+    int eff_action = action;
+    uint8_t eff_kind = kind;
+    net::Vec3 eff_pos = pos;
+
+    // BUG-1882 & BUG-2028: Action 13 (egg) requires an existing egg pen (+0x19C8), while Action 25 (tame)
+    // creates +0x19C4 on the first pet inside DomesticateAnimal -> SetupDomesticatedHerd (0x00C90080), which
+    // requires tribe+0x2D4 (kTribeStampPropOff) != nullptr. Pre-check +0x2D4 here and verify +0x19C4 after
+    // domesticate_animal() before dispatching Action 25.
+    if (eff_kind == CMD_ACTION && eff_action == 13) {
+        const bool has_egg_pen = sender_tribe && skg::readable((const uint8_t*)sender_tribe + 0x19C4, 8) &&
+                                 F<void*>(sender_tribe, 0x19C8) != nullptr;
+        if (!has_egg_pen) {
             g_cmds_rejected++;
-            g_last_cmd += action == 25 ? " rejected: tribe has no animal pen (BUG-1882)"
-                                       : " rejected: tribe has no egg pen (BUG-1882)";
-            H->log(M, SK_WARN, "tribe: rejected player %u %s order (action %d): tribe %p has no %s pen (BUG-1882)",
-                   from, action == 25 ? "tame" : "egg", action, sender_tribe, action == 25 ? "animal" : "egg");
+            g_last_cmd += " rejected: tribe has no egg pen (BUG-1882)";
+            H->log(M, SK_WARN, "tribe: rejected player %u egg order (action 13): tribe %p has no egg pen (BUG-1882)",
+                   from, sender_tribe);
+            return;
+        }
+    } else if (eff_kind == CMD_ACTION && eff_action == 25) {
+        const bool can_setup_pen = sender_tribe && skg::readable((const uint8_t*)sender_tribe + kTribeStampPropOff, 4) &&
+                                   F<void*>(sender_tribe, kTribeStampPropOff) != nullptr;
+        if (!can_setup_pen) {
+            g_cmds_rejected++;
+            g_last_cmd += " rejected: tribe has no layout prop +0x2D4 for animal pen (BUG-1882/BUG-2028)";
+            H->log(M, SK_WARN,
+                   "tribe: rejected player %u tame order (action 25): tribe %p has null +0x2D4 (BUG-1882/BUG-2028)",
+                   from, sender_tribe);
             return;
         }
     }
 
-    // BUG-1642 / BUG-1718 / BUG-1777 (TRIBE-07): DoActionGeneric (0x00CD13F2) calls DomesticateAnimal(animal, tribe)
-    // BEFORE issuing Action 25; require species_rel == 4 || species_rel == 6 (never 5 = Hostile!) and !is_epic_animal.
-    // When min_citizen_dist > 80 m, allow DoAction(25) walk-to-tame without prematurely calling domesticate_animal.
-    if (kind == CMD_ACTION && action == 25 && target && sender_tribe && game::noun_id(target) == 0x18EB45Eu &&
-        !is_domesticated_animal(target, sender_tribe)) {
-        size_t live_n = 0;
+    // BUG-1642 / BUG-1718 / BUG-1777 (TRIBE-07) / BUG-2028: Match vanilla DoActionGeneric (0x00CD13DF..0x00CD149D):
+    // call DomesticateAnimal ONLY when species_rel == 6 (Allied); rewrite Friendly (species_rel == 4) to Action 20
+    // (FeedWild, 0x00D9DC40) so wild animals are never prematurely painted; verify animal pen +0x19C4 exists after
+    // domesticate_animal() and dispatch Action 25 to ONLY 1 closest live adult (group 0x05656480 allows 1 citizen).
+    if (eff_kind == CMD_ACTION && eff_action == 25 && target && sender_tribe) {
+        const net::Vec3 tpos = game::position(target);
+        size_t live_adult_n = 0;
         float min_d = 1e9f;
-        net::Vec3 tpos = game::position(target);
-        for (const auto& vm : valid_members) {
-            if (!game::is_dead(vm.c)) {
-                live_n++;
-                min_d = std::min(min_d, net::dist(game::position(vm.c), tpos));
+        int best_adult_idx = -1;
+        for (size_t i = 0; i < valid_members.size(); i++) {
+            void* c = valid_members[i].c;
+            if (!game::is_dead(c) && skg::readable((const uint8_t*)c + kAgeOff, 1) && F<uint8_t>(c, kAgeOff) == 1) {
+                live_adult_n++;
+                float d = net::dist(game::position(c), tpos);
+                if (d < min_d) {
+                    min_d = d;
+                    best_adult_idx = (int)i;
+                }
             }
         }
-        auto dom_dec = tribe_logic::decide_domesticate_order(live_n, is_epic_animal(target),
-                                                             animal_species_rel(target), min_d);
-        if (dom_dec == tribe_logic::DomesticateAction::Reject) {
-            g_cmds_rejected++;
-            g_last_cmd += " rejected: domesticate preconditions failed (BUG-1718/BUG-1777)";
-            return;
+        bool walk_only_no_pen = false;
+        if (game::noun_id(target) == 0x18EB45Eu && !is_domesticated_animal(target, sender_tribe)) {
+            auto dom_dec = tribe_logic::decide_domesticate_order(live_adult_n, is_epic_animal(target),
+                                                                 animal_species_rel(target), min_d);
+            if (dom_dec == tribe_logic::DomesticateAction::Reject) {
+                g_cmds_rejected++;
+                g_last_cmd += " rejected: domesticate preconditions failed (BUG-1718/BUG-1777/BUG-2028)";
+                return;
+            }
+            if (dom_dec == tribe_logic::DomesticateAction::FeedWild) {
+                eff_action = tribe_logic::kActionFeedWild;
+                g_last_cmd += " (rewritten Friendly tame -> FeedWild action 20: BUG-2028)";
+            } else if (dom_dec == tribe_logic::DomesticateAction::DomesticateNow) {
+                (void)domesticate_animal(target, sender_tribe);
+            } else if (dom_dec == tribe_logic::DomesticateAction::WalkOnly) {
+                const bool has_pen_now = skg::readable((const uint8_t*)sender_tribe + 0x19C4, 4) &&
+                                         F<void*>(sender_tribe, 0x19C4) != nullptr;
+                if (!has_pen_now)
+                    walk_only_no_pen = true;
+            }
         }
-        if (dom_dec == tribe_logic::DomesticateAction::DomesticateNow)
-            (void)domesticate_animal(target, sender_tribe);
+        if (eff_action == 25) {
+            if (best_adult_idx < 0) {
+                g_cmds_rejected++;
+                g_last_cmd += " rejected: no live adult for tame (BUG-2028)";
+                return;
+            }
+            if (walk_only_no_pen) {
+                // First pet is >80 m away and pen +0x19C4 does not exist yet: walk closer instead of crashing Action 25.
+                eff_kind = CMD_WALK;
+                eff_pos = tpos;
+            } else {
+                const bool has_pen = skg::readable((const uint8_t*)sender_tribe + 0x19C4, 4) &&
+                                     F<void*>(sender_tribe, 0x19C4) != nullptr;
+                if (!has_pen) {
+                    g_cmds_rejected++;
+                    g_last_cmd += " rejected: tribe animal pen +0x19C4 still null after domesticate (BUG-1882/BUG-2028)";
+                    H->log(M, SK_WARN,
+                           "tribe: rejected player %u tame order (action 25): tribe %p +0x19C4 still null (BUG-2028)",
+                           from, sender_tribe);
+                    return;
+                }
+                ValidOrderMember single = valid_members[(size_t)best_adult_idx];
+                valid_members.clear();
+                valid_members.push_back(single);
+            }
+        }
     }
 
     int ran = 0;
     for (const auto& vm : valid_members) {
         uint16_t id = vm.id;
         void* c = vm.c;
-        if (kind == CMD_WALK) {
+        if (eff_kind == CMD_WALK) {
             ff_cancel_member(id);
+            clear_tame_bone_loop(c, true); // BUG-2028: cleanly exit stuck Action 25 / bone 0xC before walking
             void* rec = thiscall<void*>(a_DoAction, c, 4, (void*)nullptr, (void*)nullptr);
-            float p[3] = {pos.x, pos.y, pos.z};
+            float p[3] = {eff_pos.x, eff_pos.y, eff_pos.z};
             if (rec)
                 thiscall<void>(a_SetValueVector3, (uint8_t*)rec + 0x39, (const float*)p);
         } else if (order_dec == tribe_rivals::OrderDecision::BlockHostile) {
             g_cmds_rejected++;
             continue;
         } else if (order_dec == tribe_rivals::OrderDecision::RunFriendlyFire) {
-            if (!ff_try_order(id, vm.owner, target, action))
-                thiscall<void*>(a_DoAction, c, action, target, action_prop);
+            clear_tame_bone_loop(c, true);
+            if (!ff_try_order(id, vm.owner, target, eff_action))
+                thiscall<void*>(a_DoAction, c, eff_action, target, action_prop);
         } else {
-            thiscall<void*>(a_DoAction, c, action, target, action_prop);
+            if (eff_action != tribe_logic::kActionTamePet)
+                clear_tame_bone_loop(c, true); // BUG-2028: cleanly exit stuck Action 25 / bone 0xC on Eat/non-tame order
+            thiscall<void*>(a_DoAction, c, eff_action, target, action_prop);
         }
         g_cmds_done++;
         ran++;
     }
-    // BUG-1068 / BUG-1561: the village's goal mission, as the host's own raid, gift, or social performance click makes it.
+    // BUG-1068 / BUG-1561 / BUG-2030: the village's goal mission, as the host's own raid, gift, or social performance
+    // click makes it (skipping villages already credited in TribeStage+0x40 mGoalProgressHistory).
     // BUG-1554: in Tribe Rivals, guest NPC raids/gifts belong to the guest, never the host's goal bar.
-    if (ran && g_guest_mission_fix && !rivals_on && kind == CMD_ACTION &&
-        tribe_logic::guest_mission_action(action, g_guest_social_fix) && from != C.sess->my_id())
-        if (void* v = target_village(target); v && wsync::goal_target(v)) {
+    if (ran && g_guest_mission_fix && !rivals_on && eff_kind == CMD_ACTION &&
+        tribe_logic::guest_mission_action(eff_action, g_guest_social_fix) && from != C.sess->my_id())
+        if (void* v = target_village(target); v && !tribe_goal_already_credited(v) && wsync::goal_target(v)) {
             g_guest_missions++;
             g_last_cmd += " (the village's goal mission: BUG-1068)";
         }

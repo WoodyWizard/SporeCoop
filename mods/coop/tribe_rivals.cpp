@@ -38,6 +38,7 @@ using skg::vcall;
 
 namespace tribe {
 bool guest_request_consequence_ability(int ab_type); // BUG-1564: defined in tribe.cpp
+bool goal_progress_already_credited(void* stage, void* target_tribe); // BUG-2030: defined in tribe.cpp
 }
 
 namespace tribe_rivals {
@@ -1266,6 +1267,13 @@ static void SK_THISCALL h_StageAddGoal(void* self, int kind, void* tribe)
         g_rival_mission_blocked++;
         if (H && M)
             H->log(M, SK_INFO, "tribe_rivals: blocked totem/goal progress (kind=%d) for player-owned rival tribe %p (BUG-1580)",
+                   kind, tribe);
+        return;
+    }
+    if (!active() && tribe::active() && tribe && tribe::goal_progress_already_credited(self, tribe)) {
+        if (H && M)
+            H->log(M, SK_INFO,
+                   "tribe: skipped duplicate TribeStage_AddGoalProgress (kind=%d) for already-credited tribe %p (BUG-2030)",
                    kind, tribe);
         return;
     }
@@ -2872,7 +2880,9 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
             g_draft_unlocked++;
         } else if (m.kind == DraftApplyKind::Payout && m.value > 0) {
             g_draft_payouts_applied++;
-            local_notice("Creature draft payout: +" + std::to_string(m.value) + " food!");
+            char buf[128];
+            snprintf(buf, sizeof buf, i18n::tr("Creature draft payout: +%d food!"), (int)m.value);
+            local_notice(buf);
             if (H && M)
                 H->log(M, SK_INFO, "tribe_rivals: received +%u Tribe food Creature draft payout", (unsigned)m.value);
         }

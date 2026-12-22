@@ -122,7 +122,7 @@ void* cons_spoof_tribe_for_citizen(void* c)
 //    (node 0xB46E8803 + SocialSession), which never runs on guests (h_BTTick skips mirrors).
 // 4. The native Tribal social progress meter ([TribeGameUI+0x50]) was never synced or shown on guests.
 uintptr_t a_TribeAbilities, a_CreatureAbilityIndex, a_BTPostStimulus, a_BarStatus;
-static uintptr_t a_BarPtr, a_BarRebuild, a_BarAbility,
+static uintptr_t a_BarPtr, a_BarRebuild, a_BarAbility, a_RemoveProp,
     a_SocialMeterVis, a_PerfSucceeded, a_TribeUIGet, a_RelMgrGet, a_RelCalc, a_RelLevel;
 static uintptr_t a_AbilityUse; // BUG-1564
 using BarStatus_t = int(SK_CDECL*)(int);
@@ -250,6 +250,11 @@ static float chieftain_ability_recharge_sec(void* chief, int ab_idx)
 {
     if (!chief || ab_idx < 0 || !skg::readable(chief, 4))
         return 0.0f;
+    int dummy_held = 0;
+    bool need_staff = is_citizen(chief) && skg::readable((const uint8_t*)chief + kHeldToolOff, 4) &&
+                      tribe_logic::needs_staff_slot_for_consequence(F<int>(chief, kHeldToolOff));
+    int& held_slot = need_staff ? F<int>(chief, kHeldToolOff) : dummy_held;
+    ScopedTribeInt staff_guard(held_slot, 0xB, need_staff, "tribe.cons_rech_staff");
     void* ab = vcall<void*>(chief, 0xB4 / 4, ab_idx);
     if (!ab || !skg::readable((uint8_t*)ab + 0x9C, 4))
         return 0.0f;
@@ -334,23 +339,20 @@ bool host_consequence_ability(uint8_t from, int ab_type, const net::Vec3& /*pos*
     void* chief = nullptr;
     void* orig_tribe_chief = nullptr;
     bool temp_swap_chief = false;
-    bool any_held_tool = false;
     int ab_idx = -1;
     if (target_tribe && skg::readable(target_tribe, 0x120)) {
         orig_tribe_chief = F<void*>(target_tribe, 0x11C);
         if (!rivals_on) {
-            // BUG-1643 / BUG-1661 / BUG-1716 / BUG-1775 (TRIBE-02): In Tribe Together, only point tribe+0x11C at a
-            // non-leader citizen if it is NOT holding tool 1..6 (Citizen_GetAbility NULL+8) AND its +0xC28 cooldown
-            // vector already contains ab_idx (avoids OOB write in PlayAbility); GD-13 never hijacks orig_tribe_chief.
-            auto try_together_cand = [&](void* cand) -> bool {
+            // BUG-1643 / BUG-1661 / BUG-1716 / BUG-1775 / BUG-2029: Prefer an unarmed/co-chief Guest member first;
+            // if all Guest members hold tools (1..6), fall back to any live adult Guest member using ScopedTribeInt
+            // to swap kHeldToolOff -> 0xB (1 tool slot) so GetAbilityCount/GetAbility never query NULL+8.
+            auto try_together_cand = [&](void* cand, bool allow_armed) -> bool {
                 if (!cand || !game::listed(cand, kMemberNoun) || citizen_knocked_out(cand) ||
                     F<void*>(cand, kOwnerTribeOff) != target_tribe)
                     return false;
                 int held = citizen_held_tool_safe(cand);
-                if (held >= 1 && held <= 6) {
-                    any_held_tool = true;
+                if (!allow_armed && held >= 1 && held <= 6)
                     return false;
-                }
                 int dummy_held = 0;
                 bool need_staff = skg::readable((const uint8_t*)cand + kHeldToolOff, 4) &&
                                   tribe_logic::needs_staff_slot_for_consequence(held);
@@ -363,7 +365,7 @@ bool host_consequence_ability(uint8_t from, int ab_type, const net::Vec3& /*pos*
                         if (idx >= 0 && (size_t)idx >= citizen_cd_count(cand) && has_body(cand) && vtable_ok(cand, 0xB0))
                             vcall<bool>(cand, 0xAC / 4, 1); // BUG-1857 / BUG-1864: resize +0xC28 via native allocator
                     }
-                    if (!tribe_logic::can_temp_lead_for_consequence(held, idx, citizen_cd_count(cand)))
+                    if (!tribe_logic::can_temp_lead_for_consequence(held, idx, citizen_cd_count(cand), allow_armed))
                         return false;
                     chief = cand;
                     ab_idx = idx;
@@ -375,38 +377,42 @@ bool host_consequence_ability(uint8_t from, int ab_type, const net::Vec3& /*pos*
                     ScopedTribePtr probe(F<void*>(target_tribe, 0x11C), cand, true, "tribe.cons_probe");
                     ScopedTribeInt staff_guard(held_slot, 0xB, need_staff, "tribe.cons_probe_staff");
                     idx = chieftain_ability_index_for_type(cand, ab_type);
-                    // BUG-1857 / BUG-1864: Non-leader citizens allocate +0xC28 only for species_count (omitting the 6
-                    // chieftain consequence slots). Ask cCreatureBase vt 0xAC (0x00C1CDE0) to grow +0xC28 while cand
-                    // holds tribe+0x11C + temporary 0xB staff slot so all 6 slots (including Beastmaster 57) fit.
+                    // BUG-1857 / BUG-1864 / BUG-2029: Grow +0xC28 while cand holds tribe+0x11C + temporary 0xB staff slot
+                    // so all 6 consequence slots (including Beastmaster 57) fit cleanly.
                     if (idx >= 0 && (size_t)idx >= citizen_cd_count(cand) && has_body(cand) && vtable_ok(cand, 0xB0))
                         vcall<bool>(cand, 0xAC / 4, 1);
                 }
-                if (!tribe_logic::can_temp_lead_for_consequence(held, idx, citizen_cd_count(cand)))
+                if (!tribe_logic::can_temp_lead_for_consequence(held, idx, citizen_cd_count(cand), allow_armed))
                     return false;
                 chief = cand;
                 ab_idx = idx;
                 temp_swap_chief = true;
                 return true;
             };
-            auto it = g_chief.find(from);
-            if (it != g_chief.end())
-                try_together_cand(it->second);
-            if (!chief) {
-                for (void* c : members(target_tribe)) {
-                    if (c && owner_of(c) == from && skg::readable((const uint8_t*)c + kAgeOff, 1) &&
-                        F<uint8_t>(c, kAgeOff) == 1 && try_together_cand(c))
-                        break;
+            auto pick_pass = [&](bool allow_armed) {
+                auto it = g_chief.find(from);
+                if (it != g_chief.end())
+                    try_together_cand(it->second, allow_armed);
+                if (!chief) {
+                    for (void* c : members(target_tribe)) {
+                        if (c && owner_of(c) == from && skg::readable((const uint8_t*)c + kAgeOff, 1) &&
+                            F<uint8_t>(c, kAgeOff) == 1 && try_together_cand(c, allow_armed))
+                            break;
+                    }
                 }
-            }
-            if (!chief) {
-                // BUG-1864: Shared Chieftain fallback when total living < players and `from` has 0 living members.
-                for (void* c : members(target_tribe)) {
-                    if (c && can_share_chieftain(from, owner_of(c)) &&
-                        skg::readable((const uint8_t*)c + kAgeOff, 1) && F<uint8_t>(c, kAgeOff) == 1 &&
-                        try_together_cand(c))
-                        break;
+                if (!chief) {
+                    // BUG-1864: Shared Chieftain fallback when total living < players and `from` has 0 living members.
+                    for (void* c : members(target_tribe)) {
+                        if (c && can_share_chieftain(from, owner_of(c)) &&
+                            skg::readable((const uint8_t*)c + kAgeOff, 1) && F<uint8_t>(c, kAgeOff) == 1 &&
+                            try_together_cand(c, allow_armed))
+                            break;
+                    }
                 }
-            }
+            };
+            pick_pass(false);
+            if (!chief)
+                pick_pass(true);
         } else {
             chief = orig_tribe_chief;
             if (!chief || !game::listed(chief, kMemberNoun) || game::is_dead(chief)) {
@@ -426,20 +432,16 @@ bool host_consequence_ability(uint8_t from, int ab_type, const net::Vec3& /*pos*
             }
             if (chief) {
                 int held = citizen_held_tool_safe(chief);
-                if (held >= 1 && held <= 6) {
-                    chief = nullptr;
-                } else {
-                    int dummy_held = 0;
-                    bool need_staff = skg::readable((const uint8_t*)chief + kHeldToolOff, 4) &&
-                                      tribe_logic::needs_staff_slot_for_consequence(held);
-                    int& held_slot = need_staff ? F<int>(chief, kHeldToolOff) : dummy_held;
-                    ScopedTribeInt staff_guard(held_slot, 0xB, need_staff, "tribe.cons_probe_staff");
-                    ab_idx = chieftain_ability_index_for_type(chief, ab_type);
-                    if (ab_idx >= 0 && (size_t)ab_idx >= citizen_cd_count(chief) && has_body(chief) && vtable_ok(chief, 0xB0))
-                        vcall<bool>(chief, 0xAC / 4, 1); // BUG-1857 / BUG-1864: ensure +0xC28 covers consequence slot
-                    if (!tribe_logic::can_temp_lead_for_consequence(held, ab_idx, citizen_cd_count(chief)))
-                        ab_idx = -1;
-                }
+                int dummy_held = 0;
+                bool need_staff = skg::readable((const uint8_t*)chief + kHeldToolOff, 4) &&
+                                  tribe_logic::needs_staff_slot_for_consequence(held);
+                int& held_slot = need_staff ? F<int>(chief, kHeldToolOff) : dummy_held;
+                ScopedTribeInt staff_guard(held_slot, 0xB, need_staff, "tribe.cons_probe_staff");
+                ab_idx = chieftain_ability_index_for_type(chief, ab_type);
+                if (ab_idx >= 0 && (size_t)ab_idx >= citizen_cd_count(chief) && has_body(chief) && vtable_ok(chief, 0xB0))
+                    vcall<bool>(chief, 0xAC / 4, 1); // BUG-1857 / BUG-1864: ensure +0xC28 covers consequence slot
+                if (!tribe_logic::can_temp_lead_for_consequence(held, ab_idx, citizen_cd_count(chief), true))
+                    ab_idx = -1;
             }
         }
     }
@@ -466,17 +468,6 @@ bool host_consequence_ability(uint8_t from, int ab_type, const net::Vec3& /*pos*
                                                          on_cd);
     if (res != tribe_logic::ConsAbilityResult::Allow || !a_AbilityUse) {
         g_cons_ab_denied++;
-        // GD-13 (BUG-1810): Never hijack Host's orig_tribe_chief when Guest's own members are all holding tools;
-        // show a throttled localized hint only when the denial was specifically due to lacking an unarmed member.
-        if (res == tribe_logic::ConsAbilityResult::NoChieftain && !rivals_on && !chief && any_held_tool) {
-            double last_hint = g_cons_unequip_notice_at.count(from) ? g_cons_unequip_notice_at[from] : -1e9;
-            if (C.notice && C.sess && now - last_hint >= 5.0) {
-                g_cons_unequip_notice_at[from] = now;
-                C.notice(C.sess->name_of(from) + ": " +
-                         i18n::tr("unequip a tool from one of your tribe members to use this ability",
-                                  "снимите инструмент с одного из ваших соплеменников, чтобы использовать способность"));
-            }
-        }
         H->log(M, SK_INFO,
                "tribe: denied guest %u consequence ability %d (%s): reason=%u cards=(%08X,%08X) tribe=%p chief=%p idx=%d (BUG-1564)",
                (unsigned)from, ab_type, tribe_logic::consequence_ability_name(ab_type), (unsigned)res, cell_card,
@@ -547,6 +538,15 @@ static void bar_rebuild_task(void*)
     uint8_t* bar = *(uint8_t**)a_BarPtr;
     if (!bar || !skg::readable(bar, 0xD8))
         return;
+    if (a_RemoveProp) {
+        // BUG-2029: Erase cached Tribal consequence bitmasks (0x05FF7BAF / 0x05FF7BB6) before rebuilding the bar.
+        void* nm = game::noun_manager();
+        void* p = (nm && skg::readable((const uint8_t*)nm + 0x74, 4)) ? F<void*>(nm, 0x74) : nullptr;
+        if (p && skg::readable(p, 0x6A0)) {
+            thiscall<void>(a_RemoveProp, p, history::kPropTribeConseqLo);
+            thiscall<void>(a_RemoveProp, p, history::kPropTribeConseqHi);
+        }
+    }
     skg::cdecl_call<void>(a_BarRebuild);
     g_bar_rebuilds++;
 }
@@ -1330,23 +1330,18 @@ static int SK_CDECL h_BarStatus(int idx)
             if (pt) {
                 if (tribe_rivals::active()) {
                     void* ch = skg::readable(pt, 0x120) ? F<void*>(pt, 0x11C) : nullptr;
-                    int held = ch ? citizen_held_tool_safe(ch) : 0;
-                    has_ch = ch && game::listed(ch, kMemberNoun) && !citizen_knocked_out(ch) &&
-                             !(held >= 1 && held <= 6);
+                    has_ch = ch && game::listed(ch, kMemberNoun) && !citizen_knocked_out(ch);
                 } else {
-                    // BUG-1778 / BUG-1857 / BUG-1864: Align Guest bar eligibility with Host's actual check (living non-KO
-                    // adult owned by Guest or shared via Shared Chieftain that is NOT holding tool 1..6).
+                    // BUG-1778 / BUG-1857 / BUG-1864 / BUG-2029: Align Guest bar eligibility with Host's actual check
+                    // (any living non-KO adult owned by Guest or shared via Shared Chieftain, including armed 1..6).
                     uint8_t my = C.sess ? C.sess->my_id() : 0;
                     for (void* m : members(pt)) {
                         uint8_t mo = m ? owner_of(m) : tribe_logic::kNobody;
                         if (m && game::listed(m, kMemberNoun) && (mo == my || can_share_chieftain(my, mo)) &&
                             skg::readable((const uint8_t*)m + kAgeOff, 1) && F<uint8_t>(m, kAgeOff) == 1 &&
                             !citizen_knocked_out(m)) {
-                            int held = citizen_held_tool_safe(m);
-                            if (!(held >= 1 && held <= 6)) {
-                                has_ch = true;
-                                break;
-                            }
+                            has_ch = true;
+                            break;
                         }
                     }
                 }
@@ -1469,6 +1464,7 @@ void abilities_init()
     a_BarPtr = H->sym("SporeCoop::AbilityBar_ptr");
     a_BarRebuild = H->sym("SporeCoop::AbilityBar_Rebuild");
     a_BarAbility = H->sym("SporeCoop::AbilityBar_Ability");
+    a_RemoveProp = H->sym("SporeCoop::Player_RemoveProperty"); // BUG-2029
     a_BarStatus = H->sym("SporeCoop::AbilityBar_Status");
     a_AbilityUse = H->sym("SporeCoop::Ability_Use");
     a_SocialMeterVis = H->sym("SporeCoop::SocialMeter_SetVisible");

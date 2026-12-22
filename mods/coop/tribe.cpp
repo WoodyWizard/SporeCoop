@@ -924,7 +924,9 @@ static int SK_CDECL h_BTTick(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     int self_held_tool = (is_citizen((void*)self) && skg::readable((const uint8_t*)self + kHeldToolOff, 4))
                              ? F<int>((void*)self, kHeldToolOff)
                              : 0;
-    if (is_host() && bt_tribe && skg::readable(bt_tribe, 0x120) && !(self_held_tool >= 1 && self_held_tool <= 6)) {
+    if (is_host() && bt_tribe && skg::readable(bt_tribe, 0x120)) {
+        // BUG-2029: Armed fallback casters (held 1..6) also receive temporary tribe+0x11C + 0xB staff slot during
+        // their active consequence ability BT tick so GetAbilityCount/GetAbility stay aligned and never hit NULL+8.
         double now = H ? H->time_seconds() : 0.0;
         bool ac_together = false;
         if (cons_active_match((void*)self, bt_tribe, now, ac_together)) {
@@ -1103,6 +1105,64 @@ void send_cmd(uint8_t kind, const std::vector<uint16_t>& ids, int action, const 
     g_last_cmd = b;
 }
 
+static uintptr_t a_CancelAction; // BUG-2028: SporeCoop::Citizen_CancelAction (0x00DA61D0, bool cdecl(citizen*, int action))
+static uintptr_t a_ViewMgrGet;   // BUG-2029: Simulator::cGameViewManager::Get (0x00B3D340, cdecl -> cGameViewManager*)
+
+// BUG-2028: Cleanly break out of the infinite bone-licking taming loop (BT node 0x05655019 / bone item 0xC)
+// when a citizen is overridden by another order or still holds bone 0xC outside Action 25.
+void clear_tame_bone_loop(void* c, bool overridden)
+{
+    if (!c || !is_citizen(c) || game::is_dead(c) || !has_body(c))
+        return;
+    uint32_t node = bt_node(c);
+    int active_action = -1;
+    if (skg::readable((const uint8_t*)c + 0xB4C, 4)) {
+        uint8_t* ai = F<uint8_t*>(c, 0xB4C);
+        if (ai && skg::readable(ai + 0x60C, 4)) {
+            uint8_t* head = ai + 0x60C;
+            uint8_t* first = *(uint8_t**)head;
+            if (first && first != head && skg::readable(first, 0x10))
+                active_action = *(int*)(first + 8);
+        }
+    }
+    int held_item = skg::readable((const uint8_t*)c + kHeldItemOff, 4) ? F<int>(c, kHeldItemOff) : 0;
+    if (!tribe_logic::should_clear_tame_bone(node, active_action, held_item, overridden))
+        return;
+    if (held_item == tribe_logic::kTameBoneItem && a_SetHandheldItem)
+        set_hand(c, 0);
+    if (a_CancelAction && (node == tribe_logic::kTamePetBtNode || active_action == tribe_logic::kActionTamePet))
+        skg::cdecl_call<bool>(a_CancelAction, c, tribe_logic::kActionTamePet);
+    game::idle_refresh(c, true);
+}
+
+// BUG-2030: Check whether `target_tribe` is already credited in TribeStage::mGoalProgressHistory (+0x40,
+// 16-byte tTribeGoalData entries {vt 0x01477434, kind, tribe*, processed}, verified at 0x00CDB520 / 0x00CDB130).
+bool goal_progress_already_credited(void* stage, void* target_tribe)
+{
+    if (!stage || !target_tribe || !skg::readable((const uint8_t*)stage + 0x40, 8))
+        return false;
+    const uint8_t* beg = F<const uint8_t*>(stage, 0x40);
+    const uint8_t* end = F<const uint8_t*>(stage, 0x44);
+    if (!beg || !end || end <= beg)
+        return false;
+    size_t bytes = (size_t)(end - beg);
+    if ((bytes % sizeof(tribe_logic::GoalProgressEntry32)) != 0 ||
+        bytes > 64u * sizeof(tribe_logic::GoalProgressEntry32) || !skg::readable(beg, bytes))
+        return false;
+    const auto* entries = reinterpret_cast<const tribe_logic::GoalProgressEntry32*>(beg);
+    const size_t count = bytes / sizeof(tribe_logic::GoalProgressEntry32);
+    return tribe_logic::goal_history_has_tribe(entries, entries + count, (uint32_t)(uintptr_t)target_tribe);
+}
+
+bool tribe_goal_already_credited(void* target_tribe)
+{
+    if (!target_tribe)
+        return false;
+    static uintptr_t get = H ? H->sym("SporeCoop::cTribeUI_Get") : 0;
+    void* stage = get ? skg::cdecl_call<void*>(get) : nullptr;
+    return goal_progress_already_credited(stage, target_tribe);
+}
+
 static void ring_order(int action, void* target, const std::vector<uint16_t>& ids); // BUG-0570
 
 // cTribeInputStrategy::DoActionForObjects(vector<cSpatialObject*>*, action, target, prop) - every
@@ -1140,6 +1200,8 @@ static int SK_THISCALL h_DoActionForObjects(void* self, void* vec, int action, v
                 if (!*it) // BUG-1882: guard null spatial object before -0xC0 pointer arithmetic
                     continue;
                 void* c = (uint8_t*)*it - 0xC0;
+                if (action != tribe_logic::kActionTamePet) // BUG-2028: break bone-licking loop on non-tame override
+                    clear_tame_bone_loop(c, true);
                 if (HEntry* hm = hm_of(c)) {
                     if (ff_try_order(hm->id, hm->data.owner, target, action))
                         handled_ff = true;
@@ -1272,20 +1334,35 @@ static int SK_THISCALL h_WalkSelected(void* self, const float* pos)
             g_last_local = lb;
             g_local_orders++;
             g_host.members.for_each([&](HEntry& e) {
-                if (e.ref.p && F<uint8_t>(e.ref.p, kSelectedOff))
+                if (e.ref.p && F<uint8_t>(e.ref.p, kSelectedOff)) {
                     ff_cancel_member(e.id);
+                    clear_tame_bone_loop(e.ref.p, true); // BUG-2028: break bone-licking loop on walk override
+                }
             });
         }
         return o_WalkSelected(self, pos);
     }
     std::vector<uint16_t> ids;
+    void* first_selected = nullptr;
     uint8_t my = C.sess->my_id();
     g_guest.mirrors.for_each([&](GEntry& e) {
-        if (e.ref.p && F<uint8_t>(e.ref.p, kSelectedOff) &&
-            (e.data.owner == my || can_share_chieftain(my, e.data.owner)))
+        if (mirror_ok(e) && F<uint8_t>(e.ref.p, kSelectedOff) &&
+            (e.data.owner == my || can_share_chieftain(my, e.data.owner))) {
             ids.push_back(e.id);
+            if (!first_selected)
+                first_selected = e.ref.p;
+        }
     });
     send_cmd(CMD_WALK, ids, 4, {}, {pos[0], pos[1], pos[2]});
+    if (!ids.empty()) {
+        // BUG-2029: Restore vanilla ground move arrow VFX (cGameViewManager::vt[0x6C](0x01D110A0, pos),
+        // verified at 0x00CD05C1..0x00CD05D4) and citizen move voice (vt[0xF0](4), verified at 0x00CD0673..0x00CD0680).
+        void* gvm = a_ViewMgrGet ? skg::cdecl_call<void*>(a_ViewMgrGet) : nullptr;
+        if (gvm && vtable_ok(gvm, 0x70))
+            vcall<void>(gvm, 0x6C / 4, 0x01D110A0u, (const float*)pos);
+        if (first_selected && has_body(first_selected) && vtable_ok(first_selected, 0xF4))
+            vcall<void>(first_selected, 0xF0 / 4, 4);
+    }
     g_ring.target = nullptr; // a walk ends the attack (BUG-0570)
     char b[64];
     snprintf(b, sizeof b, " to (%.1f %.1f %.1f)", pos[0], pos[1], pos[2]);
@@ -2141,10 +2218,11 @@ static void flush_pending_projs_task(void*)
         void* proj = vcall<void*>(raw, 0xC / 4, 0x024270C8u);
         if (!proj || !vtable_ok(proj, 0x60) || !skg::readable(proj, 0x540))
             continue;
-        // Zero-damage cosmetic setup (dmgType = 3 -> Explode 0x00CB9960 skips TakeDamage loops at 0x00CB99F9;
-        // mDamage = 0.0f at +0x538 and mTarget = nullptr at +0x53C skip all TakeDamage/stimulus paths at
-        // 0x00C921DE & 0x00C92A15; valid refcounted ownerCombatant at +0x524 satisfies GetTribe at 0x00C92357).
-        vcall<void>(proj, 0x58 / 4, (void*)nullptr, 0, 0, 3, owner_comb);
+        // Zero-damage cosmetic setup (BUG-2027: dmgType = 2 selects vanilla Tribal Spear VFX 0x5CD27DC5 at
+        // 0x00CC3935 instead of dmgType = 3 Civ Religious Musical Notes 0x91A80211; min/max dmg = 0, mDamage = 0.0f
+        // at +0x538 and mTarget = nullptr at +0x53C skip all TakeDamage/stimulus paths at 0x00C921DE & 0x00C92A15;
+        // valid refcounted ownerCombatant at +0x524 satisfies GetTribe at 0x00C92357).
+        vcall<void>(proj, 0x58 / 4, (void*)nullptr, 0, 0, 2, owner_comb);
         F<float>(proj, 0x538) = 0.0f;
         uint8_t* loco = (uint8_t*)proj + 0x34;
         if (vtable_ok(loco, 0x44)) {
@@ -2189,7 +2267,9 @@ static void SK_THISCALL h_LaunchProj(void* proj, const float* vel)
     o_LaunchProj(proj, vel);
     if (g_proj_relaying || !g_ok || !is_host() || !active() || !C.sess || game::mode_id() != modes::kTribe)
         return;
-    if (!proj || !vel || !skg::readable(vel, 12) || !skg::readable(proj, 0x540))
+    if (!proj || !vel || !skg::readable(vel, 12) || !skg::readable(proj, 0x540) || !vtable_ok(proj, 0x24))
+        return;
+    if (game::noun_id(proj) != 0x024270C9u) // BUG-2027: relay only Tribal thrown spears (0x024270C9)
         return;
     net::Vec3 pos{F<float>(proj, 0x518), F<float>(proj, 0x51C), F<float>(proj, 0x520)};
     net::Vec3 v{vel[0], vel[1], vel[2]};
@@ -2436,6 +2516,8 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_TribeGroundStamp = H->sym("SporeCoop::cTribe_ApplyGroundStamp"); // BUG-0947
     game::set_idle_anim_listener(on_idle_anim); // BUG-0936
     a_SetHandheldItem = H->sym("SporeCoop::Citizen_SetHandheldItem");
+    a_CancelAction = H->sym("SporeCoop::Citizen_CancelAction"); // BUG-2028
+    a_ViewMgrGet = H->sym("Simulator::cGameViewManager::Get");  // BUG-2029
     a_AttachmentOf = H->sym("SporeCoop::Creature_AttachmentOf");
     a_ModifierRemove = H->sym("SporeCoop::CreatureModifiers_Remove");
     a_ClearPending = H->sym("SporeCoop::AnimatedCreature_ClearPending"); // BUG-0992
@@ -2649,6 +2731,10 @@ static std::string gameover_note()
     return b;
 }
 
+// BUG-2030: defined in tribe_anims.cpp (keeps tribe_internal.h untouched)
+void defeat_audio_host_stop();
+void defeat_audio_guest_stop();
+
 static void gameover_pause(bool on, const char* why)
 {
     static uintptr_t pause = H->sym("Simulator::cGameTimeManager::Pause"),
@@ -2659,6 +2745,8 @@ static void gameover_pause(bool on, const char* why)
     thiscall<int>(on ? pause : resume, tm, kGameOverPause);
     g_go_paused = on;
     (on ? g_go_pauses : g_go_resumes)++;
+    if (on && g_go_why != kGoHostPaused) // BUG-2030: silence relayed upbeat tracks on Tribal defeat
+        defeat_audio_guest_stop();
     H->log(M, SK_INFO, "tribe: the host's %s is %s: this game %s (%s, %s)", g_go_why == kGoHostPaused ? "pause" : "game-over caption",
            on ? "up" : "gone", on ? "waits" : "goes on", g_go_why == kGoHostPaused ? "BUG-1086" : "BUG-0960", why);
     if (!C.feed || !C.sess)
@@ -2698,6 +2786,8 @@ void gameover_host_tick(double now)
     if (why == kGoHostPaused && g_go_why != kGoHostPaused)
         g_hp_ups++;
     uint8_t was = g_go_host_up ? g_go_why : 0;
+    if ((why == kGoTribeOut || why == kGoHutDown) && was != why)
+        defeat_audio_host_stop(); // BUG-2030: stop theme/party/social upbeat audio on Tribal defeat
     g_go_host_up = up;
     g_go_why = why;
     g_go_host_sent = now;
@@ -2884,8 +2974,10 @@ void on_member_anims(uint8_t kind, net::Reader& r)
             if (g_go_paused && why != g_go_why && fix && C.feed) { // the reason changed while waiting
                 g_go_why = why;
                 g_hp_note_at = why == kGoHostPaused ? H->time_seconds() + 1.5 : 0;
-                if (why != kGoHostPaused)
+                if (why != kGoHostPaused) {
+                    defeat_audio_guest_stop(); // BUG-2030: defeat replaced pause; stop relayed upbeat audio
                     C.feed(gameover_note());
+                }
             }
             g_go_why = why;
         }
@@ -3253,16 +3345,20 @@ static bool together_baby_quota_allows(uint8_t buyer, double now)
         if (o < tribe_logic::kNobody)
             owned[o]++;
     }
-    if (tribe_logic::allow_together_baby_quota(buyer, owned, players, total_live, pop_cap))
+    auto qi = tribe_logic::check_together_baby_quota(buyer, owned, players, total_live, pop_cap);
+    if (qi.allowed)
         return true;
     double last = g_baby_quota_refund_at.count(buyer) ? g_baby_quota_refund_at[buyer] : -1e9;
     if (now - last > 4.0) {
         g_baby_quota_refund_at[buyer] = now;
         bonus_food(10);
-        if (C.notice)
-            C.notice(C.sess->name_of(buyer) + ": " +
-                     i18n::tr("population slot reserved for a teammate (min quota reached)",
-                              "место в племени зарезервировано для союзника (достигнута квота)"));
+        if (C.notice) {
+            char buf[192];
+            snprintf(buf, sizeof buf,
+                     i18n::tr("Tribe quota: you own %d/%d, %d slot(s) reserved for teammates"),
+                     qi.buyer_owned, qi.quota, qi.reserved_others);
+            C.notice(C.sess->name_of(buyer) + ": " + buf);
+        }
     }
     return false;
 }

@@ -548,6 +548,12 @@ static bool game_time_paused()
     return tm && !IsBadReadPtr(tm + 0x48, 1) && (tm[0x48] & 1);
 }
 
+static double g_away_return_until = 0.0; // BUG-2029: brief post-local_play() walk cap softening to avoid harsh snap
+LIFECYCLE_STATE(
+    "tribe.away_return", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    [] { g_away_return_until = 0.0; },
+    []() -> size_t { return g_away_return_until > 0.0 ? 1u : 0u; });
+
 // drive::step at the mirror's own height (BUG-0329) and out of this game's ground (BUG-0444; onto it from above too
 // while the game is paused: nothing else brings it down)
 static void mirror_step(GEntry& e, const net::Vec3& pos, const net::Quat& rot, const net::Vec3& vel, double now, double age)
@@ -555,13 +561,14 @@ static void mirror_step(GEntry& e, const net::Vec3& pos, const net::Quat& rot, c
     GMember& g = e.data;
     void* const c = e.ref.p;
     const uint32_t gr = g.ds.grounded;
+    const float snap_lim = (now < g_away_return_until) ? 20.f : 8.f;
     if (game_time_paused()) {
         float a = (float)std::min(std::max(age, 0.0), 0.5);
         net::Vec3 t = drive::onto_ground(
             drive::at_own_height(net::Vec3{pos.x + vel.x * a, pos.y + vel.y * a, pos.z + vel.z * a}, game::position(c)));
         drive::step(c, t, rot, vel, g.ds, now, 0, true, 8.f, false, false, false, true);
     } else
-        drive::step(c, pos, rot, vel, g.ds, now, age, true, 8.f, false, false, true, true);
+        drive::step(c, pos, rot, vel, g.ds, now, age, true, snap_lim, false, false, true, true);
     if (g.ds.grounded == gr)
         return;
     g_mirror_grounded++;
@@ -604,7 +611,8 @@ static void mirror_drive(GEntry& e, double now)
     // BUG-0444: never aimed under this game's ground (walk_place's ground takes 3 m only), nor over it while the
     // game is paused (walked down a slope it stayed at its height, 3 m over the ground)
     g.aim = game_time_paused() ? drive::onto_ground(g.aim) : drive::out_of_ground(g.aim, true);
-    if (sp > 0.3f && net::dist(game::position(c), g.aim) < kMirrorWalkMax) {
+    const float walk_max = (now < g_away_return_until) ? 20.f : kMirrorWalkMax;
+    if (sp > 0.3f && net::dist(game::position(c), g.aim) < walk_max) {
         drive::WalkPlace o;
         o.own_height = false; // (the aim is at its own height already)
         o.speed_after_goal = true;
@@ -696,6 +704,8 @@ void away_tree_end_tick()
     if (back) { // (tests: the held trees go with the host's return)
         g_bt_frozen.clear();
         g_bt_freeze_at.clear();
+        if (H)
+            g_away_return_until = H->time_seconds() + 2.5; // BUG-2029: soften mirror walk-vs-snap cap briefly on return
     }
     if (!back || !g_away_tree_end_fix || !a_BTTerminate || game::mode_id() != modes::kTribe)
         return;
@@ -760,6 +770,25 @@ void guest_tick(double now)
             }
             void* mt = skg::readable((const uint8_t*)c + kOwnerTribeOff, 4) ? F<void*>(c, kOwnerTribeOff) : nullptr;
             void* pt_cur = player_tribe();
+            // BUG-2030: Immediately remove dying/KO'd mirror spatial (c+0xC0) from mt+0x354 (mSelectableMembers,
+            // counted by cTribe_UpCount 0x00C8F500) and clear selection (+0x12C) even while !g.body so enemy hut
+            // population counts drop to 0/6 immediately instead of lingering 5-8s at 1/6.
+            if (mt && skg::readable((const uint8_t*)mt + 0x354, 8)) {
+                void**& sb = F<void**>(mt, 0x354);
+                void**& se = F<void**>(mt, 0x358);
+                if (sb && se >= sb && se - sb <= 256 && skg::readable(sb, (size_t)(se - sb) * sizeof(void*))) {
+                    void* want = (uint8_t*)c + 0xC0;
+                    void** w = sb;
+                    for (void** it = sb; it != se; ++it)
+                        if (*it != want)
+                            *w++ = *it;
+                    for (void** it = w; it != se; ++it)
+                        *it = nullptr;
+                    se = w;
+                }
+            }
+            if (skg::readable((const uint8_t*)c + kSelectedOff, 1))
+                F<uint8_t>(c, kSelectedOff) = 0;
             // BUG-1858: When a conquered enemy tribe still holds a KO'd member/leader (g.hp <= 0, !g.body),
             // detach it from +0x340/+0x354 and clear +0x11C so the conquered village count drops to 0/9.
             bool enemy_conquered_ko = mt && mt != pt_cur &&
@@ -767,12 +796,10 @@ void guest_tick(double now)
                                       skg::readable(mt, 0x557) && F<uint8_t>(mt, 0x556) != 0;
             if (g.body || enemy_conquered_ko)
                 detach_body(c);
-            // BUG-1460 (tribe.body_still): a body out of its tribe is not walked: mirror_step's MoveTo left it steering
-            // with +0x1014 null, and a blocked one made the game's make-way step (Creature_AskGroupToMakeWay 0xC28530)
-            // read its null tribe (0x00C8F6D3, 38 caught faults, campaign_tribe_noclick 20261123-023643). Its walk is
-            // ended once; it is put where the host's body lies when it is over 1 m off (StopMovement can put a
-            // creature back up to 3 m, driver.h)
-            if (tribe_logic::body_still(g_body_still_fix, g.body || enemy_conquered_ko, g_detached.count(c) > 0)) {
+            // BUG-1460 / BUG-2030 (tribe.body_still): a dead/KO mirror is never driven by mirror_step (even while
+            // !g.body): stop its walk once so its death animation plays in place without sliding, and snap only if >1 m off.
+            if (g_body_still_fix ||
+                tribe_logic::body_still(g_body_still_fix, g.body || enemy_conquered_ko, g_detached.count(c) > 0)) {
                 if (!g.body_stopped) {
                     game::stop(c);
                     g.body_stopped = true;

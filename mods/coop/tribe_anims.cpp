@@ -69,6 +69,7 @@ static double g_member_snap_at;
 static double g_anim_flush_at; // BUG-1855: 50 ms K_START flush cadence
 static std::unordered_map<uint16_t, float> g_sent_max_hp; // BUG-1856: host -> guest member max HP cache
 static double g_max_hp_refresh_at;
+static std::unordered_map<uint16_t, uint32_t> g_last_drawn_anim; // BUG-2028: detect immediate non-loco -> loco idle transitions
 
 void on_behaviour_anim(void* c, uint32_t anim, int how, int a, int b)
 {
@@ -510,15 +511,53 @@ void send_member_anims(double now)
     // BUG-1855: Send K_START BEFORE K_HOLD_ITEM so Guest starts the combat/tool animation first.
     flush_member_anims(now, true);
     send_member_holds(); // BUG-0914
-    if (now - g_member_snap_at < 1.0)
-        return;
-    g_member_snap_at = now;
-    std::vector<std::pair<uint16_t, uint32_t>> v;
     struct IdleNow {
         uint16_t id;
         uint32_t anim;
         uint8_t how;
     };
+    // BUG-2028: Flush kind-10 idle transitions reliably and immediately whenever a Host citizen returns from a
+    // non-loco animation (e.g. bone-licking/taming/action) back to loco_anim instead of waiting for the 1 Hz UDP tick.
+    if (g_mirror_idle_fix) {
+        std::vector<IdleNow> immediate_idle;
+        g_host.members.for_each([&](HEntry& e_) {
+            void* const c = e_.ref.p;
+            if (!hm_ok(e_) || game::is_dead(c))
+                return;
+            uint32_t cur = 0;
+            if (!game::drawn_state(c, nullptr, &cur) || !cur)
+                return;
+            auto it = g_last_drawn_anim.find(e_.id);
+            uint32_t prev = it != g_last_drawn_anim.end() ? it->second : 0u;
+            g_last_drawn_anim[e_.id] = cur;
+            if (loco_anim(cur) && prev != 0u && !loco_anim(prev) && immediate_idle.size() < 255)
+                immediate_idle.push_back({e_.id, cur, 1});
+        });
+        if (!immediate_idle.empty()) {
+            net::Writer w;
+            w.u8(10);
+            w.u8((uint8_t)immediate_idle.size());
+            for (const auto& e : immediate_idle) {
+                w.u16(e.id);
+                w.u32(e.anim);
+                w.u8(e.how);
+            }
+            for (auto& p : C.sess->players())
+                if (p.id != 0)
+                    anim_send(p.id, w, true);
+            g_anim.idle_sent += (uint32_t)immediate_idle.size();
+        }
+    }
+    if (now - g_member_snap_at < 1.0)
+        return;
+    g_member_snap_at = now;
+    if (!g_last_drawn_anim.empty()) {
+        for (auto it = g_last_drawn_anim.begin(); it != g_last_drawn_anim.end();) {
+            HEntry* he = g_host.members.find(it->first);
+            it = (he && hm_ok(*he)) ? std::next(it) : g_last_drawn_anim.erase(it);
+        }
+    }
+    std::vector<std::pair<uint16_t, uint32_t>> v;
     std::vector<IdleNow> idle; // BUG-0936
     g_host.members.for_each([&](HEntry& e_) {
         void* const c = e_.ref.p;
@@ -1117,15 +1156,50 @@ LIFECYCLE_STATE(
         g_anim_flush_at = 0;
         g_sent_max_hp.clear();
         g_max_hp_refresh_at = 0;
+        g_last_drawn_anim.clear();
         host_emit_theme_stops();
         host_emit_party_stops();
         party_stop_local();
         g_party_own = 0;
     },
     []() -> size_t {
-        return g_air_last.size() + g_member_anim_out.size() + g_sent_max_hp.size() + g_party_host_tracks.size() +
-               g_party_local_tracks.size();
+        return g_air_last.size() + g_member_anim_out.size() + g_sent_max_hp.size() + g_last_drawn_anim.size() +
+               g_party_host_tracks.size() + g_party_local_tracks.size();
     });
+
+// BUG-2030: Silence upbeat Tribal theme, fire-pit party, and social performance music on Tribal defeat.
+void defeat_audio_host_stop()
+{
+    if (g_theme_host_slots && o_ThemeStop && game::mode_id() == modes::kTribe) {
+        if (void* mgr = theme_mgr()) {
+            callguard::Hold theme_relaying(g_theme_relaying);
+            for (uint8_t slot = 1; slot < 24; slot++)
+                if (g_theme_host_slots & (1u << slot))
+                    o_ThemeStop(mgr, slot);
+        }
+    }
+    if (!g_party_host_tracks.empty() && o_StopAudio) {
+        callguard::Hold party_relaying(g_party_relaying);
+        for (uint32_t track : g_party_host_tracks)
+            if (track)
+                o_StopAudio(track, 0);
+    }
+    host_emit_theme_stops();
+    host_emit_party_stops();
+    social_audio_end();
+    audio::set_property(tribe_logic::kTribeSocialAudioStop, 1.0f);
+    audio::set_property(tribe_logic::kTribeSocialAudioWin, 0.0f);
+}
+
+void defeat_audio_guest_stop()
+{
+    for (uint8_t slot = 1; slot < 24; slot++)
+        theme_end_slot(slot, true);
+    party_stop_local();
+    social_audio_end();
+    audio::set_property(tribe_logic::kTribeSocialAudioStop, 1.0f);
+    audio::set_property(tribe_logic::kTribeSocialAudioWin, 0.0f);
+}
 
 static bool party_host() { return g_ok && g_party_fix && C.sess && is_host() && game::mode_id() == modes::kTribe; }
 // BUG-0890: "the fire-dance music plays on on the guest". The host sent the stop only while its own game was in Tribe and

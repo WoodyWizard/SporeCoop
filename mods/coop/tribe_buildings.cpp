@@ -101,7 +101,7 @@ void* make_player_tool(int type, const net::Vec3& pos)
     thiscall<void>(a_SetToolPurchased, t, type);
     if (skg::readable(tool, 0xA4)) {
         F<uint32_t>(tool, 0x84) |= 8u; // BUG-1858: mark placed tool rack state bits as native placement does
-        F<uint8_t>(tool, 0xA2) = 1;
+        F<uint8_t>(tool, 0xA2) = 0;    // BUG-2027: clear cSpatialObject+0x6E mbInvalidPlacement (renders bright red at 0x00E92A64)
     }
     return tool;
 }
@@ -201,7 +201,7 @@ void* make_tool_in(void* t, int type, const net::Vec3& pos)
     thiscall<void>(a_SetToolPurchased, t, type);
     if (skg::readable(tool, 0xA4)) {
         F<uint32_t>(tool, 0x84) |= 8u; // BUG-1858: mark placed tool rack state bits as native placement does
-        F<uint8_t>(tool, 0xA2) = 1;
+        F<uint8_t>(tool, 0xA2) = 0;    // BUG-2027: clear cSpatialObject+0x6E mbInvalidPlacement (renders bright red at 0x00E92A64)
     }
     if (t == player_tribe() && type >= 1 && type <= 6)
         queue_bar_rebuild();

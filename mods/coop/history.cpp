@@ -26,12 +26,16 @@
 #include "sporekit_game.hpp"
 #include "store.h"
 #include "wire/history.h"
+#include "world.h"
 
 namespace coop_core {
 bool host_creature_mode(); // vote.cpp: creature.mode host (one creature, one history for everybody)
 }
 namespace spacerivals {
 bool emigration_in_progress(); // space_rivals.cpp: wait for guest homeworld emigration before SetArchetype
+}
+namespace tribe {
+void* player_tribe(); // tribe.cpp: live Tribal player tribe check before latching consequence bar rebuild (BUG-2029)
 }
 using coop_core::host_creature_mode;
 
@@ -111,6 +115,7 @@ static uint8_t g_guest_picked_mask;         // GD-40 (BUG-1817): local bitmask o
 SESSION_STATE("history.session", nullptr, [] {
     g_have = false;
     g_mine = {};
+    g_guest_next = 0; // BUG-2029: apply incoming K_RECORD immediately after session/world reset
     g_cell_sent = 0;
     g_last_cell_card = 0;
     g_prev_guest_mode = 0;
@@ -129,6 +134,7 @@ SESSION_STATE("history.session", nullptr, [] {
 }, []() -> size_t { return (g_have ? 1 : 0) + g_sent.size(); });
 WORLD_STATE("history.archetype", nullptr, [] {
     g_arch_applied = 0;
+    g_guest_next = 0; // BUG-2029: apply K_RECORD immediately on world load instead of waiting 0.5 s
     g_conseq_cache_epoch = 0;
     g_conseq_cache_mode = 0;
     g_space_archetype_applied_once = false;
@@ -466,6 +472,18 @@ static bool invalidate_consequence_ability_cache(void* p, uint32_t mode)
         return false;
     if (mode == modes::kCreature && !game::avatar())
         return false;
+    if (mode == modes::kTribe) {
+        // BUG-2029: Do not latch g_conseq_cache_mode = kTribe during Tribal intro cinematic or before
+        // player_tribe() has a live leader (+0x11C), or AbilityBar_Rebuild creates an empty bar for the epoch.
+        if (world::cinematic_playing())
+            return false;
+        void* pt = tribe::player_tribe();
+        if (!pt || !skg::readable(pt, 0x120))
+            return false;
+        void* leader = skg::field<void*>(pt, 0x11C);
+        if (!leader || !game::listed(leader) || game::is_dead(leader))
+            return false;
+    }
     skg::cdecl_call<void>(a_BarRebuild);
     g_conseq_cache_flushes++;
     return true;

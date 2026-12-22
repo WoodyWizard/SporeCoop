@@ -838,8 +838,8 @@ static void bug1716_to_1721_tribe_audit_fixes()
     auto t3 = decide_trap_sync(0, had_any);
     CHECK(!t3.send && !had_any);
 
-    // BUG-1718 & BUG-1777 (TRIBE-07): Action 25 DomesticateAnimal preconditions
-    CHECK(can_domesticate_target(1, false, 4, 15.f));
+    // BUG-1718 & BUG-1777 (TRIBE-07) & BUG-2028: Action 25 DomesticateAnimal preconditions
+    CHECK(!can_domesticate_target(1, false, 4, 15.f));          // BUG-2028: Friendly (4) rewrites to FeedWild, not DomesticateNow
     CHECK(can_domesticate_target(2, false, 6, 80.f));
     CHECK(!can_domesticate_target(0, false, 6, 5.f));           // no valid owned live citizens
     CHECK(!can_domesticate_target(1, true, 6, 5.f));            // Epic creature rejected
@@ -849,11 +849,12 @@ static void bug1716_to_1721_tribe_audit_fixes()
     CHECK(!can_domesticate_target(1, false, 6, 85.f));          // out of order range
     CHECK(!can_domesticate_target(1, false, 6, NAN));           // NaN distance rejected
     CHECK(!can_domesticate_target(1, false, 6, INFINITY));      // Inf distance rejected
-    CHECK(decide_domesticate_order(1, false, 4, 20.f) == DomesticateAction::DomesticateNow);
-    CHECK(decide_domesticate_order(1, false, 6, 120.f) == DomesticateAction::WalkOnly); // >80m still walks to tame
-    CHECK(decide_domesticate_order(1, false, 5, 10.f) == DomesticateAction::Reject);    // Hostile rejected
-    CHECK(decide_domesticate_order(1, true, 6, 10.f) == DomesticateAction::Reject);     // Epic rejected
-    CHECK(decide_domesticate_order(0, false, 6, 10.f) == DomesticateAction::Reject);    // no live citizens rejected
+    CHECK(decide_domesticate_order(1, false, 4, 20.f) == DomesticateAction::FeedWild);       // BUG-2028: Friendly -> Action 20 FeedWild
+    CHECK(decide_domesticate_order(1, false, 6, 20.f) == DomesticateAction::DomesticateNow); // Allied <= 80m -> DomesticateNow
+    CHECK(decide_domesticate_order(1, false, 6, 120.f) == DomesticateAction::WalkOnly);      // Allied > 80m -> WalkOnly
+    CHECK(decide_domesticate_order(1, false, 5, 10.f) == DomesticateAction::Reject);         // Hostile rejected
+    CHECK(decide_domesticate_order(1, true, 6, 10.f) == DomesticateAction::Reject);          // Epic rejected
+    CHECK(decide_domesticate_order(0, false, 6, 10.f) == DomesticateAction::Reject);         // no live citizens rejected
 
     // BUG-1719 (TRIBE-10): Together chief rescue requires live partner with positive HP within 15 m
     CHECK(can_rescue_chief(1, 0, false, 50.f, 10.f));
@@ -875,14 +876,17 @@ static void bug1716_to_1721_tribe_audit_fixes()
 static void bug1775_to_1779_tribe_wave1b_fixes()
 {
     printf("tribe: BUG-1775..1779 wave 1B fixes\n");
-    // BUG-1775 (TRIBE-02): Temporary tribe+0x11C leadership guard against tool 1..6 and OOB cooldown vector
-    CHECK(!can_temp_lead_for_consequence(1, 5, 12));  // weapon tool 1..3 forbidden
-    CHECK(!can_temp_lead_for_consequence(6, 5, 12));  // instrument tool 4..6 forbidden
-    CHECK(!can_temp_lead_for_consequence(0, 12, 12)); // OOB cooldown index forbidden
-    CHECK(!can_temp_lead_for_consequence(0, -1, 12)); // invalid index forbidden
-    CHECK(can_temp_lead_for_consequence(0, 11, 12));  // unequipped with valid cooldown slot allowed
-    CHECK(can_temp_lead_for_consequence(9, 11, 12));  // healing rod (9) allowed if slot in bounds
-    CHECK(can_temp_lead_for_consequence(0xB, 11, 12)); // chieftain staff (0xB) allowed if slot in bounds
+    // BUG-1775 (TRIBE-02) & BUG-2029: Temporary tribe+0x11C leadership guard against OOB cooldown vector,
+    // preferring unarmed when allow_armed=false and allowing armed fallback when allow_armed=true (with 0xB staff swap).
+    CHECK(!can_temp_lead_for_consequence(1, 5, 12, false)); // weapon tool 1..3 rejected in unarmed-preferred pass
+    CHECK(!can_temp_lead_for_consequence(6, 5, 12, false)); // instrument tool 4..6 rejected in unarmed-preferred pass
+    CHECK(can_temp_lead_for_consequence(1, 5, 12, true));   // BUG-2029: armed fallback allowed via temporary 0xB swap
+    CHECK(can_temp_lead_for_consequence(6, 5, 12, true));   // BUG-2029: instrument fallback allowed via temporary 0xB swap
+    CHECK(!can_temp_lead_for_consequence(0, 12, 12));       // OOB cooldown index forbidden
+    CHECK(!can_temp_lead_for_consequence(0, -1, 12));       // invalid index forbidden
+    CHECK(can_temp_lead_for_consequence(0, 11, 12));        // unequipped with valid cooldown slot allowed
+    CHECK(can_temp_lead_for_consequence(9, 11, 12));        // healing rod (9) allowed if slot in bounds
+    CHECK(can_temp_lead_for_consequence(0xB, 11, 12));      // chieftain staff (0xB) allowed if slot in bounds
 
     // BUG-1776 (TRIBE-04): mark_conquered clears rivals' Allied/non-Neutral entries (online + offline)
     {
@@ -1225,13 +1229,14 @@ static void bug1854_to_1858_wave1c_tribe_fixes()
         CHECK(!should_isolate_social_session(false, true, true, true));
         CHECK(should_isolate_social_session(false, true, true, false));
 
-        // Beastmaster (type 57) temporary staff slot helper (0x00C24DB0: tool_slots == 0 for {0, 7, 8, 10})
-        CHECK(needs_staff_slot_for_consequence(0));    // unarmed
-        CHECK(needs_staff_slot_for_consequence(7));    // Gathering Cane
-        CHECK(needs_staff_slot_for_consequence(8));    // Fishing Spear
-        CHECK(needs_staff_slot_for_consequence(10));   // carried food/egg
-        CHECK(!needs_staff_slot_for_consequence(1));   // Flaming Torches (weapon, forbidden)
-        CHECK(!needs_staff_slot_for_consequence(6));   // Didgeridoos (instrument, forbidden)
+        // BUG-1864 & BUG-2029: temporary 0xB staff slot helper (0x00C24DB0: tool_slots == 1 only for {9, 0xB})
+        CHECK(needs_staff_slot_for_consequence(0));    // unarmed (0 -> 1 slot)
+        CHECK(needs_staff_slot_for_consequence(7));    // Gathering Cane (0 -> 1 slot)
+        CHECK(needs_staff_slot_for_consequence(8));    // Fishing Spear (0 -> 1 slot)
+        CHECK(needs_staff_slot_for_consequence(10));   // carried food/egg (0 -> 1 slot)
+        CHECK(needs_staff_slot_for_consequence(1));    // BUG-2029: Flaming Torches (2 -> 1 slot prevents NULL+8)
+        CHECK(needs_staff_slot_for_consequence(3));    // BUG-2029: Throwing Spears (2 -> 1 slot prevents NULL+8)
+        CHECK(needs_staff_slot_for_consequence(6));    // BUG-2029: Didgeridoos (2 -> 1 slot prevents NULL+8)
         CHECK(!needs_staff_slot_for_consequence(9));   // Healing Rod already has 1 tool slot
         CHECK(!needs_staff_slot_for_consequence(0xB)); // Chieftain's Staff already has 1 tool slot
 
@@ -1343,6 +1348,95 @@ static void bug1986_and_1987_tribe_audio_and_selection()
     }
 }
 
+static void bug2027_to_2030_stream_audit_tribe_fixes()
+{
+    printf("tribe: BUG-2027..2030 stream audit fixes (domesticate, bone loop, armed caster, goal dedup, quota)\n");
+    using namespace tribe_logic;
+
+    // BUG-2028: decide_domesticate_order only allows DomesticateNow/WalkOnly on Allied (rel == 6),
+    // rewrites Friendly (rel == 4) to FeedWild (Action 20), and rejects Hostile (5) / Epic / Neutral.
+    CHECK(decide_domesticate_order(1, false, 6, 15.f) == DomesticateAction::DomesticateNow);
+    CHECK(decide_domesticate_order(1, false, 6, 80.f) == DomesticateAction::DomesticateNow);
+    CHECK(decide_domesticate_order(1, false, 6, 80.5f) == DomesticateAction::WalkOnly);
+    CHECK(decide_domesticate_order(1, false, 4, 15.f) == DomesticateAction::FeedWild);
+    CHECK(decide_domesticate_order(1, false, 4, 120.f) == DomesticateAction::FeedWild);
+    CHECK(decide_domesticate_order(1, false, 5, 15.f) == DomesticateAction::Reject);
+    CHECK(decide_domesticate_order(1, false, 3, 15.f) == DomesticateAction::Reject);
+    CHECK(decide_domesticate_order(1, true, 4, 15.f) == DomesticateAction::Reject);
+    CHECK(decide_domesticate_order(0, false, 4, 15.f) == DomesticateAction::Reject);
+
+    // BUG-2028: Infinite bone-licking taming loop detection (BT 0x05655019 / bone 0xC)
+    CHECK(should_clear_tame_bone(kTamePetBtNode, kActionTamePet, kTameBoneItem, true));
+    CHECK(should_clear_tame_bone(kTamePetBtNode, -1, 0, true));
+    CHECK(should_clear_tame_bone(0, kActionTamePet, 0, true));
+    CHECK(should_clear_tame_bone(0, -1, kTameBoneItem, true));
+    CHECK(!should_clear_tame_bone(0, 4, 0, true)); // normal walk without bone: no-op
+    // Periodic check (not overridden): clear stale bone 0xC only when NOT actively in Action 25 / BT 0x05655019
+    CHECK(!should_clear_tame_bone(kTamePetBtNode, kActionTamePet, kTameBoneItem, false));
+    CHECK(!should_clear_tame_bone(0, kActionTamePet, kTameBoneItem, false));
+    CHECK(!should_clear_tame_bone(kTamePetBtNode, -1, kTameBoneItem, false));
+    CHECK(should_clear_tame_bone(0, -1, kTameBoneItem, false));
+    CHECK(should_clear_tame_bone(0x0461300Fu, 0, kTameBoneItem, false)); // eating while still holding bone -> clear!
+
+    // BUG-2029: Armed consequence caster fallback prefers unarmed co-chief -> unarmed adult -> armed co-chief -> armed adult
+    {
+        std::vector<ConseqCasterCandidate> mixed = {
+            {true, true, 3},   // armed co-chief (spear)
+            {true, false, 0},  // unarmed adult
+            {true, false, 2},  // armed adult (axe)
+        };
+        CHECK(pick_conseq_caster(mixed) == 1); // prefers unarmed adult over armed co-chief
+
+        std::vector<ConseqCasterCandidate> unarmed_chief = {
+            {true, false, 0},
+            {true, true, 0},
+            {true, false, 3},
+        };
+        CHECK(pick_conseq_caster(unarmed_chief) == 1); // prefers unarmed co-chief over unarmed adult
+
+        std::vector<ConseqCasterCandidate> all_armed = {
+            {false, true, 0},  // KO'd / ineligible
+            {true, false, 3},  // armed adult (spear)
+            {true, true, 1},   // armed co-chief (torch)
+        };
+        CHECK(pick_conseq_caster(all_armed) == 2); // falls back to armed co-chief
+
+        std::vector<ConseqCasterCandidate> only_armed_adult = {
+            {true, false, 5},  // maracas
+        };
+        CHECK(pick_conseq_caster(only_armed_adult) == 0);
+        CHECK(pick_conseq_caster({}) == -1);
+    }
+
+    // BUG-2030: TribeStage_AddGoalProgress deduplication on 16-byte TribeStage+0x40 entries
+    {
+        GoalProgressEntry32 hist[3] = {
+            {0x01477434u, 1, 0x10001000u, 1u},
+            {0x01477434u, 2, 0x10002000u, 0u},
+            {0x01477434u, 1, 0x00000000u, 0u},
+        };
+        CHECK(goal_history_has_tribe(hist, hist + 3, 0x10001000u));
+        CHECK(goal_history_has_tribe(hist, hist + 3, 0x10002000u));
+        CHECK(!goal_history_has_tribe(hist, hist + 3, 0x10003000u));
+        CHECK(!goal_history_has_tribe(hist, hist + 3, 0u)); // null tribe never matches
+        CHECK(!goal_history_has_tribe(hist, hist, 0x10001000u));
+        CHECK(!goal_history_has_tribe(nullptr, hist + 3, 0x10001000u));
+    }
+
+    // BUG-2030: Exact baby quota toast counts (owned, quota, reserved_others)
+    {
+        std::vector<uint8_t> p2 = {0, 1};
+        auto q_blocked = check_together_baby_quota(0, {{0, 3}, {1, 1}}, p2, 4, 6);
+        CHECK(!q_blocked.allowed && q_blocked.buyer_owned == 3 && q_blocked.quota == 3 && q_blocked.reserved_others == 2);
+        auto q_ok = check_together_baby_quota(1, {{0, 3}, {1, 1}}, p2, 4, 6);
+        CHECK(q_ok.allowed && q_ok.buyer_owned == 1 && q_ok.quota == 3 && q_ok.reserved_others == 0);
+        auto q_flex = check_together_baby_quota(0, {{0, 4}, {1, 3}}, p2, 7, 9);
+        CHECK(q_flex.allowed && q_flex.buyer_owned == 4 && q_flex.quota == 4 && q_flex.reserved_others == 1);
+        auto q_flex_full = check_together_baby_quota(0, {{0, 5}, {1, 3}}, p2, 8, 9);
+        CHECK(!q_flex_full.allowed && q_flex_full.buyer_owned == 5 && q_flex_full.quota == 4 && q_flex_full.reserved_others == 1);
+    }
+}
+
 int main(int argc, char** argv)
 {
     g_nofix = argc > 1 && !strcmp(argv[1], "--nofix");
@@ -1372,6 +1466,7 @@ int main(int argc, char** argv)
     bug1854_to_1858_wave1c_tribe_fixes();
     bug1982_combatant_alive();
     bug1986_and_1987_tribe_audio_and_selection();
+    bug2027_to_2030_stream_audit_tribe_fixes();
     if (g_fail) {
         printf("tribe_tests: %d FAILED\n", g_fail);
         return 1;

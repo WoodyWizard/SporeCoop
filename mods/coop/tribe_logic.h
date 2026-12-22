@@ -207,33 +207,49 @@ inline const char* autosave_crisis_reason(bool gameover, bool in_combat, bool re
     return nullptr;
 }
 
-// GD-56 (BUG-1810): Tribe Together minimum population quota per player: floor(pop_cap / players).
+// GD-56 (BUG-1810) / BUG-2030: Tribe Together minimum population quota per player: floor(pop_cap / players).
 // When `buyer` already owns >= quota living members, allow spawning another baby only if enough free slots
 // remain above the sum of deficits for all other present players currently below quota.
-inline bool allow_together_baby_quota(uint8_t buyer, const std::map<uint8_t, int>& owned_counts,
-                                      const std::vector<uint8_t>& players, int total_members, int pop_cap)
-{
-    if (players.size() <= 1 || pop_cap <= 0)
-        return true;
-    int free_slots = pop_cap - std::max(0, total_members);
-    if (free_slots <= 0)
-        return false;
-    int quota = pop_cap / (int)players.size();
-    if (quota <= 0)
-        return true;
+struct TogetherBabyQuotaInfo {
+    bool allowed = true;
     int buyer_owned = 0;
+    int quota = 0;
     int reserved_others = 0;
+};
+
+inline TogetherBabyQuotaInfo check_together_baby_quota(uint8_t buyer, const std::map<uint8_t, int>& owned_counts,
+                                                       const std::vector<uint8_t>& players, int total_members,
+                                                       int pop_cap)
+{
+    TogetherBabyQuotaInfo out{};
+    if (players.size() <= 1 || pop_cap <= 0)
+        return out;
+    int free_slots = pop_cap - std::max(0, total_members);
+    out.quota = pop_cap / (int)players.size();
     for (uint8_t p : players) {
         auto it = owned_counts.find(p);
         int cnt = (it != owned_counts.end() && it->second > 0) ? it->second : 0;
         if (p == buyer)
-            buyer_owned = cnt;
-        else if (cnt < quota)
-            reserved_others += (quota - cnt);
+            out.buyer_owned = cnt;
+        else if (out.quota > 0 && cnt < out.quota)
+            out.reserved_others += (out.quota - cnt);
     }
-    if (buyer_owned < quota)
-        return true;
-    return free_slots > reserved_others;
+    if (free_slots <= 0) {
+        out.allowed = false;
+        return out;
+    }
+    if (out.quota <= 0 || out.buyer_owned < out.quota) {
+        out.allowed = true;
+        return out;
+    }
+    out.allowed = free_slots > out.reserved_others;
+    return out;
+}
+
+inline bool allow_together_baby_quota(uint8_t buyer, const std::map<uint8_t, int>& owned_counts,
+                                      const std::vector<uint8_t>& players, int total_members, int pop_cap)
+{
+    return check_together_baby_quota(buyer, owned_counts, players, total_members, pop_cap).allowed;
 }
 
 // ---------------- member hold (host) ----------------
@@ -1445,12 +1461,18 @@ inline TrapSyncDecision decide_trap_sync(size_t live_count, bool& had_any)
     return {false, false};
 }
 
-// BUG-1718 & BUG-1777 (TRIBE-07): Preconditions for Host Action 25 DomesticateAnimal validation.
-// Stock Spore species relation values: 4 = Friendly, 5 = Hostile (NEVER tameable!), 6 = Allied.
+// BUG-1718 & BUG-1777 (TRIBE-07) & BUG-2028: Preconditions for Host Action 25 DomesticateAnimal validation.
+// Stock Spore species relation values: 4 = Friendly (needs FeedWild Action 20 first, 0x00CD13DF..0x00CD149D),
+// 5 = Hostile (NEVER tameable!), 6 = Allied (ready for DomesticateAnimal + Action 25).
 constexpr float kMaxDomesticateOrderDist = 80.0f;
+constexpr uint32_t kTamePetBtNode = 0x05655019u;
+constexpr int kTameBoneItem = 0xC;
+constexpr int kActionFeedWild = 20;
+constexpr int kActionTamePet = 25;
+
 inline bool is_domesticate_species_rel_ok(int species_rel)
 {
-    return species_rel == 4 || species_rel == 6;
+    return species_rel == 6;
 }
 inline bool can_domesticate_target(size_t valid_citizens, bool is_epic, int species_rel, float min_citizen_dist,
                                    float max_dist = kMaxDomesticateOrderDist)
@@ -1461,40 +1483,78 @@ inline bool can_domesticate_target(size_t valid_citizens, bool is_epic, int spec
 }
 enum class DomesticateAction : uint8_t {
     Reject = 0,
-    WalkOnly = 1,       // >80m: allow DoAction(25) walk-to-tame without calling DomesticateAnimal yet
-    DomesticateNow = 2, // <=80m: call DomesticateAnimal and issue DoAction(25)
+    WalkOnly = 1,       // Allied (rel == 6) and >80m: walk toward target without calling DomesticateAnimal yet
+    DomesticateNow = 2, // Allied (rel == 6) and <=80m: call DomesticateAnimal and issue DoAction(25) to 1 adult
+    FeedWild = 3,       // Friendly (rel == 4): rewrite order to Action 20 (FeedWild, 0x00D9DC40) instead of taming
 };
 inline DomesticateAction decide_domesticate_order(size_t valid_citizens, bool is_epic, int species_rel,
                                                   float min_citizen_dist,
                                                   float max_dist = kMaxDomesticateOrderDist)
 {
-    if (valid_citizens == 0 || is_epic || !is_domesticate_species_rel_ok(species_rel) ||
-        !std::isfinite(min_citizen_dist) || min_citizen_dist < 0.0f)
+    if (valid_citizens == 0 || is_epic || !std::isfinite(min_citizen_dist) || min_citizen_dist < 0.0f)
+        return DomesticateAction::Reject;
+    if (species_rel == 4)
+        return DomesticateAction::FeedWild;
+    if (species_rel != 6)
         return DomesticateAction::Reject;
     return min_citizen_dist <= max_dist ? DomesticateAction::DomesticateNow : DomesticateAction::WalkOnly;
 }
 
-// BUG-1775 (TRIBE-02): A non-leader citizen can only safely take temporary tribe+0x11C leadership
-// if it is not holding a weapon/instrument tool (1..6, which triggers Citizen_GetAbility NULL+8)
-// and its +0xC28 cooldown vector already contains slot `ab_idx` (otherwise PlayAbility writes OOB).
-inline bool can_temp_lead_for_consequence(int held_tool, int ab_idx, size_t cd_vec_count)
+// BUG-2028: Recover citizens stuck in the infinite bone-licking taming loop (BT node 0x05655019 / bone item 0xC).
+inline bool should_clear_tame_bone(uint32_t bt_node, int active_action, int held_item, bool being_overridden)
 {
-    if (held_tool >= 1 && held_tool <= 6)
+    if (being_overridden)
+        return bt_node == kTamePetBtNode || active_action == kActionTamePet || held_item == kTameBoneItem;
+    return held_item == kTameBoneItem && bt_node != kTamePetBtNode && active_action != kActionTamePet;
+}
+
+// BUG-1775 (TRIBE-02) & BUG-2029: Check whether a citizen can safely take temporary tribe+0x11C leadership
+// for a consequence ability. With BUG-2029, armed citizens (tools 1..6) are allowed as fallback casters
+// because ScopedTribeInt temporarily swaps kHeldToolOff to 0xB (staff, 1 tool slot) so GetAbilityCount
+// (0x00C24DB0) returns species_count + 7 and GetAbility (0x00C24E40) never hits NULL+8.
+inline bool can_temp_lead_for_consequence(int held_tool, int ab_idx, size_t cd_vec_count, bool allow_armed = true)
+{
+    if (!allow_armed && held_tool >= 1 && held_tool <= 6)
         return false;
     if (ab_idx < 0 || (size_t)ab_idx >= cd_vec_count)
         return false;
     return true;
 }
 
-// BUG-1864: cCreatureCitizen::GetAbilityCount (0x00C24DB0) returns species_count + tool_slots + (IsLeader ? 6 : 0),
-// where tool_slots == 0 for held tools {0, 7, 8, 10} (1..6 give 2, and 9/0xB give 1). Since GetAbility (0x00C24E40)
-// places consequence abilities 52..57 at species_count + 1 .. species_count + 6, index species_count + 6
-// (Beastmaster 57) is out of range unless tool_slots >= 1 (temporarily holding staff 0xB while non-1..6).
+// BUG-1864 & BUG-2029: cCreatureCitizen::GetAbilityCount (0x00C24DB0) returns species_count + tool_slots +
+// (IsLeader ? 6 : 0), where tool_slots == 0 for {0, 7, 8, 10}, 2 for {1..6}, and 1 for {9, 0xB}.
+// Temporarily swapping kHeldToolOff to 0xB whenever held != 9 && held != 0xB ensures tool_slots == 1,
+// keeping Beastmaster (species_count + 6) in range and preventing armed (1..6) citizens from querying NULL
+// at species_count + 7.
 inline bool needs_staff_slot_for_consequence(int held_tool)
 {
-    if (held_tool >= 1 && held_tool <= 6)
-        return false;
     return held_tool != 9 && held_tool != 0xB;
+}
+
+// BUG-2029: Choose the best consequence-ability caster: prefer unarmed/co-chief first, falling back to armed (1..6).
+struct ConseqCasterCandidate {
+    bool eligible = false;
+    bool is_co_chief = false;
+    int held_tool = 0;
+};
+inline int pick_conseq_caster(const std::vector<ConseqCasterCandidate>& cands)
+{
+    int best = -1;
+    int best_rank = 99;
+    for (size_t i = 0; i < cands.size(); i++) {
+        const auto& c = cands[i];
+        if (!c.eligible)
+            continue;
+        bool armed = (c.held_tool >= 1 && c.held_tool <= 6);
+        int rank = (armed ? 2 : 0) + (c.is_co_chief ? 0 : 1);
+        if (rank < best_rank) {
+            best_rank = rank;
+            best = (int)i;
+            if (best_rank == 0)
+                break;
+        }
+    }
+    return best;
 }
 
 // BUG-1778 (TRIBE-14): kCmdMoveTool rate gate: bypass 50ms intermediate Rotate throttle on final Drop (`is_final`).
@@ -1756,5 +1816,29 @@ constexpr uintptr_t kCombatantStateOff = 0x34;
 constexpr int kCombatantDeadState = 2;
 
 inline bool combatant_state_alive(int state) { return state != kCombatantDeadState; }
+
+// BUG-2030: TribeStage::mGoalProgressHistory (+0x40) holds 16-byte tTribeGoalData entries on 32-bit Windows
+// ({vtable 0x01477434, int kind, cTribe* tribe, uint32_t processed}, verified at 0x00CDB520 / 0x00CDB130).
+struct GoalProgressEntry32 {
+    uint32_t vtable;
+    int32_t kind;
+    uint32_t tribe_ptr;
+    uint32_t processed;
+};
+static_assert(sizeof(GoalProgressEntry32) == 16, "tTribeGoalData must be 16 bytes");
+
+inline bool goal_history_has_tribe(const GoalProgressEntry32* begin, const GoalProgressEntry32* end,
+                                   uint32_t target_tribe_ptr)
+{
+    if (!target_tribe_ptr || !begin || !end || end <= begin)
+        return false;
+    size_t n = (size_t)(end - begin);
+    if (n > 64u)
+        n = 64u;
+    for (size_t i = 0; i < n; i++)
+        if (begin[i].tribe_ptr == target_tribe_ptr)
+            return true;
+    return false;
+}
 
 } // namespace tribe_logic
