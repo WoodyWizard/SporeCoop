@@ -485,35 +485,100 @@ static void SK_CDECL h_TribeAllianceCelebration(void* target_tribe)
 }
 
 static uintptr_t a_SetupDomHerd = 0; // BUG-1642 / BUG-1660: cTribe_SetupDomesticatedHerd (0x00C90080)
+static uintptr_t a_SpecRelMgrGet_ani = 0; // BUG-2042
+static uintptr_t a_SpecRelRecord_ani = 0; // BUG-2042
+static bool g_pen_pets_sync_fix = true;
+COOP_FIX("tribe.pen_pets_sync", "BUG-2042", g_pen_pets_sync_fix,
+         "tribe: sync domesticated animal pen pets (0/3) and Tribal wild-animal taming relations to guests");
+static bool g_dom_applying = false;       // BUG-2042: re-entrancy guard for Guest DomesticateAnimal
+CALL_GUARD("tribe.dom_applying", g_dom_applying);
 
-// ---------------- BUG-1642 / BUG-1660: Domesticated pen creation & egg basket (+0x2C0) sync ----------------
+// ---------------- BUG-1642 / BUG-1660 / BUG-2042: Domesticated pen, pets (0/3), egg basket (+0x2C0), wild taming rels ----------------
+struct PendingPetDom {
+    game::LiveRef tribe;
+    uint16_t npc_id = 0;
+};
+struct PendingWildRel {
+    uint32_t inst = 0;
+    uint32_t type = 0;
+    uint32_t group = 0;
+    uint8_t rel = 0;
+};
 static double g_last_pen_eggs_tx = 0.0;
 static std::vector<game::LiveRef> g_pending_pen_setups;
+static std::vector<PendingPetDom> g_pending_pet_doms;
+static std::vector<PendingWildRel> g_pending_wild_rels;
 static bool g_pen_setup_queued = false;
 LIFECYCLE_STATE(
     "tribe.pen_eggs", lifecycle::kSession | lifecycle::kWorld, nullptr,
     [] {
         g_last_pen_eggs_tx = 0.0;
         g_pending_pen_setups.clear();
+        g_pending_pet_doms.clear();
+        g_pending_wild_rels.clear();
         g_pen_setup_queued = false;
     },
-    []() -> size_t { return g_pending_pen_setups.size(); });
+    []() -> size_t {
+        return g_pending_pen_setups.size() + g_pending_pet_doms.size() + g_pending_wild_rels.size();
+    });
 
 static void flush_pen_setups_task(void*)
 {
     g_pen_setup_queued = false;
-    if (game::mode_id() != modes::kTribe || !a_SetupDomHerd) {
+    if (game::mode_id() != modes::kTribe) {
         g_pending_pen_setups.clear();
+        g_pending_pet_doms.clear();
+        g_pending_wild_rels.clear();
         return;
     }
     auto refs = std::move(g_pending_pen_setups);
+    auto pets = std::move(g_pending_pet_doms);
+    auto rels = std::move(g_pending_wild_rels);
     g_pending_pen_setups.clear();
-    for (const auto& ref : refs) {
-        if (!game::alive(ref) || !skg::readable(ref.p, 0x19D0))
-            continue;
-        if (!F<void*>(ref.p, 0x19CC) && F<void*>(ref.p, 0x2D4)) {
-            thiscall<void>(a_SetupDomHerd, ref.p);
-            H->log(M, SK_INFO, "tribe: created domesticated pen/egg basket on guest tribe %p (BUG-1642/BUG-1660)", ref.p);
+    g_pending_pet_doms.clear();
+    g_pending_wild_rels.clear();
+
+    if (a_SetupDomHerd) {
+        for (const auto& ref : refs) {
+            if (!game::alive(ref) || !skg::readable(ref.p, 0x19D0))
+                continue;
+            if (!F<void*>(ref.p, 0x19CC) && F<void*>(ref.p, 0x2D4)) {
+                thiscall<void>(a_SetupDomHerd, ref.p);
+                H->log(M, SK_INFO, "tribe: created domesticated pen/egg basket on guest tribe %p (BUG-1642/BUG-1660)",
+                       ref.p);
+            }
+        }
+    }
+
+    // BUG-2042: Replicate domesticated pets into Guest tribe+0x19CC herd so pen count (0/3..3/3) stays live.
+    if (!pets.empty() && !g_dom_applying) {
+        callguard::Hold hold(g_dom_applying);
+        for (const auto& item : pets) {
+            if (!game::alive(item.tribe) || !skg::readable(item.tribe.p, 0x19D0) ||
+                !F<void*>(item.tribe.p, kTribeStampPropOff))
+                continue;
+            void* proxy = npc::proxy(item.npc_id);
+            if (!proxy || !game::listed(proxy, 0x18EB45Eu) || game::is_dead(proxy))
+                continue;
+            void* cur_herd = game::herd_of(proxy);
+            void* dom_h = F<void*>(item.tribe.p, 0x19CC);
+            if (!cur_herd || (dom_h && cur_herd == dom_h))
+                continue;
+            (void)domesticate_animal(proxy, item.tribe.p);
+        }
+    }
+
+    // BUG-2042: Apply synced Tribal wild-animal species relationship updates (Neutral -> Friendly -> Allied rollovers).
+    if (!rels.empty() && a_SpecRelMgrGet_ani && a_SpecRelRecord_ani) {
+        void* mgr = skg::cdecl_call<void*>(a_SpecRelMgrGet_ani);
+        if (mgr && skg::readable((const uint8_t*)mgr + 0x20, 0x10)) {
+            for (const auto& wr : rels) {
+                creations::Key lk = creations::local_species({wr.inst, wr.type, wr.group});
+                uint32_t key[3] = {lk.instance, lk.type, lk.group};
+                uint32_t* rec = thiscall<uint32_t*>(a_SpecRelRecord_ani, (uint8_t*)mgr + 0x20, key);
+                if (rec && rec[0] != (uint32_t)wr.rel)
+                    rec[0] = (uint32_t)wr.rel;
+            }
         }
     }
 }
@@ -535,10 +600,11 @@ void pen_eggs_host_tick(double now)
     }
     if (tribes.empty())
         return;
+    size_t tn = std::min<size_t>(tribes.size(), 8);
     net::Writer w;
     w.u8(tribe_logic::kAnimPenEggs);
-    w.u8((uint8_t)std::min<size_t>(tribes.size(), 8));
-    for (size_t i = 0; i < tribes.size() && i < 8; i++) {
+    w.u8((uint8_t)tn);
+    for (size_t i = 0; i < tn; i++) {
         void* t = tribes[i];
         net::Vec3 p = tribe_pos(t);
         uint8_t has_pen = (skg::readable(t, 0x19D0) && F<void*>(t, 0x19CC) != nullptr) ? 1u : 0u;
@@ -548,6 +614,59 @@ void pen_eggs_host_tick(double now)
         w.f32(p.z);
         w.u8(has_pen);
         w.f32(egg_food);
+    }
+    // BUG-2042: Backward-compatible optional tail #1: up to 3 domesticated pet NPC net IDs per tribe (from tribe+0x19CC).
+    if (g_pen_pets_sync_fix) {
+        for (size_t i = 0; i < tn; i++) {
+            void* t = tribes[i];
+            std::vector<uint16_t> pet_ids;
+            void* dom_h = skg::readable(t, 0x19D0) ? F<void*>(t, 0x19CC) : nullptr;
+            if (dom_h && skg::readable((const uint8_t*)dom_h + 0x40, 8)) {
+                void** b = F<void**>(dom_h, 0x40);
+                void** e = F<void**>(dom_h, 0x44);
+                if (b && e > b && (size_t)(e - b) <= 16 && skg::readable(b, (size_t)(e - b) * sizeof(void*))) {
+                    for (void** it = b; it < e && pet_ids.size() < 3; ++it) {
+                        void* a = *it;
+                        if (!a || !game::listed(a, 0x18EB45Eu) || game::is_dead(a))
+                            continue;
+                        int nid = npc::host_id(a);
+                        if (nid >= 0 && nid <= 0xFFFF)
+                            pet_ids.push_back((uint16_t)nid);
+                    }
+                }
+            }
+            w.u8((uint8_t)pet_ids.size());
+            for (uint16_t pid : pet_ids)
+                w.u16(pid);
+        }
+        // BUG-2042: Backward-compatible optional tail #2: Tribal wild-animal species taming relations (cSpeciesRelationshipManager).
+        std::vector<PendingWildRel> rels;
+        if (a_SpecRelMgrGet_ani) {
+            void* mgr = skg::cdecl_call<void*>(a_SpecRelMgrGet_ani);
+            if (mgr && skg::readable((const uint8_t*)mgr + 0x20, 0x10)) {
+                uint8_t* map = (uint8_t*)mgr + 0x20;
+                void** buckets = F<void**>(map, 4);
+                uint32_t nb = F<uint32_t>(map, 8);
+                if (buckets && nb > 0 && nb <= 4096 && skg::readable(buckets, nb * sizeof(void*))) {
+                    for (uint32_t bi = 0; bi < nb && rels.size() < 32; bi++) {
+                        uint32_t* nd = (uint32_t*)buckets[bi];
+                        for (int steps = 0; nd && steps < 256 && rels.size() < 32 && skg::readable(nd, 36); steps++) {
+                            int32_t rel = (int32_t)nd[3];
+                            if (rel >= 1 && rel <= 6)
+                                rels.push_back({nd[0], nd[1], nd[2], (uint8_t)rel});
+                            nd = (uint32_t*)nd[8];
+                        }
+                    }
+                }
+            }
+        }
+        w.u8((uint8_t)rels.size());
+        for (const auto& wr : rels) {
+            w.u32(wr.inst);
+            w.u32(wr.type);
+            w.u32(wr.group);
+            w.u8(wr.rel);
+        }
     }
     for (const auto& pl : C.sess->players()) {
         if (pl.id != C.sess->my_id())
@@ -563,6 +682,8 @@ void on_pen_eggs_msg(net::Reader& r)
     if (!r.ok() || n > 8)
         return;
     auto local_tribes = all_tribes();
+    std::vector<void*> matched_tribes(n, nullptr);
+    bool need_flush = false;
     for (uint8_t i = 0; i < n; i++) {
         net::Vec3 hp{r.f32(), r.f32(), r.f32()};
         uint8_t has_pen = r.u8();
@@ -578,6 +699,7 @@ void on_pen_eggs_msg(net::Reader& r)
                 best = lt;
             }
         }
+        matched_tribes[i] = best;
         if (!best || !skg::readable(best, 0x19D0))
             continue;
         if (has_pen && !F<void*>(best, 0x19CC) && F<void*>(best, 0x2D4) && a_SetupDomHerd && H) {
@@ -590,13 +712,69 @@ void on_pen_eggs_msg(net::Reader& r)
                 }
             if (!dup)
                 g_pending_pen_setups.push_back(game::LiveRef{best, ser, kTribeNoun});
-            if (!g_pen_setup_queued) {
-                g_pen_setup_queued = true;
-                H->run_outside_frame(flush_pen_setups_task, nullptr);
-            }
+            need_flush = true;
         }
         if (skg::readable(best, 0x2C4))
             F<float>(best, 0x2C0) = egg_food;
+    }
+    // BUG-2042: Optional tail #1: domesticated pet NPC net IDs per tribe.
+    if (g_pen_pets_sync_fix && r.ok() && r.left() >= n) {
+        for (uint8_t i = 0; i < n && r.ok(); i++) {
+            uint8_t pet_n = r.u8();
+            if (!r.ok() || pet_n > 3)
+                return;
+            void* best = matched_tribes[i];
+            void* dom_h = (best && skg::readable(best, 0x19D0)) ? F<void*>(best, 0x19CC) : nullptr;
+            for (uint8_t j = 0; j < pet_n && r.ok(); j++) {
+                uint16_t pid = r.u16();
+                if (!r.ok() || !best)
+                    continue;
+                void* proxy = npc::proxy(pid);
+                if (!proxy || !game::listed(proxy, 0x18EB45Eu) || game::is_dead(proxy))
+                    continue;
+                if (dom_h && game::herd_of(proxy) == dom_h)
+                    continue;
+                uint32_t ser = game::object_serial(best);
+                bool dup = false;
+                for (const auto& e : g_pending_pet_doms) {
+                    if (e.tribe.p == best && e.tribe.serial == ser && e.npc_id == pid) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup && g_pending_pet_doms.size() < 24) {
+                    g_pending_pet_doms.push_back({game::LiveRef{best, ser, kTribeNoun}, pid});
+                    need_flush = true;
+                }
+            }
+        }
+    }
+    // BUG-2042: Optional tail #2: Tribal wild-animal species relationship updates.
+    if (g_pen_pets_sync_fix && r.ok() && r.left() >= 1) {
+        uint8_t rel_n = r.u8();
+        if (!r.ok() || rel_n > 32)
+            return;
+        std::vector<PendingWildRel> rels;
+        rels.reserve(rel_n);
+        for (uint8_t i = 0; i < rel_n && r.ok(); i++) {
+            PendingWildRel wr;
+            wr.inst = r.u32();
+            wr.type = r.u32();
+            wr.group = r.u32();
+            wr.rel = r.u8();
+            if (!r.ok())
+                return;
+            if (wr.rel >= 1 && wr.rel <= 6)
+                rels.push_back(wr);
+        }
+        if (r.ok() && !rels.empty()) {
+            g_pending_wild_rels = std::move(rels);
+            need_flush = true;
+        }
+    }
+    if (need_flush && H && !g_pen_setup_queued) {
+        g_pen_setup_queued = true;
+        H->run_outside_frame(flush_pen_setups_task, nullptr);
     }
 }
 
@@ -891,6 +1069,8 @@ void animals_init()
 void animals_coop_init()
 {
     a_SetupDomHerd = H->sym("SporeCoop::cTribe_SetupDomesticatedHerd"); // BUG-1642 / BUG-1660
+    a_SpecRelMgrGet_ani = H->sym("Simulator::cSpeciesRelationshipManager::Get"); // BUG-2042
+    a_SpecRelRecord_ani = H->sym("SporeCoop::SpeciesRelationMap_Record"); // BUG-2042
     a_BundleMgrGet = H->sym("Simulator::cBundleManager::Get");          // BUG-1661
     a_BundleCreate = H->sym("Simulator::cBundleManager::CreateBundles"); // BUG-1661
 }

@@ -408,7 +408,7 @@ GuestMirrors g_guest;
 // the mirror's object is the one bound and alive (no detach: guest_state forgets a dead one, with its air hold)
 bool mirror_ok(const GEntry& e) { return gm_alive(e.ref); }
 // the mirror entry a member object of this game is bound to (a pointer compare), null when none
-static GEntry* gm_of(const void* c)
+GEntry* gm_of(const void* c)
 {
     uint16_t id;
     return c && g_guest.mirrors.id_of(c, id) ? g_guest.mirrors.find(id) : nullptr;
@@ -1246,13 +1246,14 @@ static int SK_THISCALL h_DoActionForObjects(void* self, void* vec, int action, v
 // rings nobody touched. +0xE7C is set by the citizen's AI attack node only, and a guest's mirrors run no AI: its
 // order went to the host, its own game showed no ring. Now the guest's game draws the ring of its own attack
 // order, as the HUD draws it, while one of the ordered members is selected and the target lives (120 s at most).
-static constexpr int kActionAttack = 7; // DoActionForAllSelected(7, target) of a right click on an enemy
 Ring g_ring;
 uint32_t g_rings_drawn = 0;
 // BUG-1055: the guest's own attack order (its ring) ends with its session and its world
 LIFECYCLE_STATE("tribe.ring", lifecycle::kSession | lifecycle::kWorld, nullptr, [] {
     g_ring.target = nullptr;
     g_ring.ids.clear();
+    g_ring.noun = 0;
+    g_ring.kind = 0;
 }, []() -> size_t { return g_ring.target ? 1 : 0; });
 static uintptr_t a_RingDraw;
 using RingsUpdate_t = void(SK_THISCALL*)(void*);
@@ -1260,13 +1261,21 @@ static RingsUpdate_t o_RingsUpdate;
 
 static void ring_order(int action, void* target, const std::vector<uint16_t>& ids)
 {
-    if (action == kActionAttack && target && !ids.empty() && (is_citizen(target) || game::noun_id(target) == 0x18EB45E)) {
+    uint32_t noun = target ? game::noun_id(target) : 0u;
+    bool has_sp = target && game::cast(target, 0x1186577u) != nullptr;
+    int kind = tribe_logic::ring_order_kind(g_roster_and_rings_ui_fix, action, noun, has_sp);
+    if (kind >= 0 && target && !ids.empty()) {
         g_ring.target = target;
         g_ring.ids = ids;
         g_ring.since = H->time_seconds();
         g_ring.serial = game::object_serial(target);
-    } else
-        g_ring.target = nullptr; // another order ends the attack
+        g_ring.noun = noun;
+        g_ring.kind = kind;
+    } else {
+        g_ring.target = nullptr; // another order ends the ring
+        g_ring.noun = 0;
+        g_ring.kind = 0;
+    }
 }
 
 static void* g_ring_owner = nullptr; // the HUD's ring owner, as the game passes it (tests: ring_shown)
@@ -1277,32 +1286,80 @@ static void SK_THISCALL h_RingsUpdate(void* owner)
     o_RingsUpdate(owner);
     g_ring_owner = owner;
     g_ring_owner_frame = H->frame_index ? (uint32_t)H->frame_index() : 0;
-    void* t = g_ring.target;
-    if (!t || !a_RingDraw || !is_guest() || game::mode_id() != modes::kTribe)
+    if (!a_RingDraw || !is_guest() || game::mode_id() != modes::kTribe)
         return;
-    if (H->time_seconds() - g_ring.since > 120 || !kept_alive(t, g_ring.serial, 0) || game::is_destroyed(t) || game::is_dead(t) ||
-        F<float>(t, 0x5E0) <= 0) {
-        g_ring.target = nullptr;
-        return;
-    }
-    void* by = nullptr;
-    for (uint16_t id : g_ring.ids) {
-        GEntry* g = g_guest.mirrors.find(id);
-        if (g && mirror_ok(*g) && F<uint8_t>(g->ref.p, kSelectedOff)) { // (BUG-0955)
-            by = g->ref.p;
-            break;
+
+    auto draw_ring_for = [&](void* by, void* obj, int kind) {
+        void* sp = game::cast(obj, 0x1186577u);
+        if (!sp || !vtable_ok(sp, 0x78) || !skg::readable((const uint8_t*)sp + 0x77, 1) ||
+            !skg::readable((const uint8_t*)obj + 0x24, 4))
+            return;
+        float* p = vcall<float*>(sp, 0x2C / 4);
+        if (!p)
+            return;
+        float pos[3] = {p[0], p[1], p[2]};
+        float radius = vcall<float>(sp, 0x74 / 4);
+        thiscall<void>(a_RingDraw, owner, by, F<uint32_t>(obj, 0x24), pos, radius, kind, (int)F<uint8_t>(sp, 0x77));
+        g_rings_drawn++;
+    };
+
+    // 1. Active attack / raid / gather / eat / tame / heal order ring (BUG-0570 / BUG-2041)
+    if (void* t = g_ring.target) {
+        bool target_ok = false;
+        if (H->time_seconds() - g_ring.since <= 120.0) {
+            if (g_ring.noun == kHutNoun || g_ring.noun == kToolNoun) {
+                target_ok = game::listed(t, g_ring.noun) && game::object_serial(t) == g_ring.serial &&
+                            !game::is_destroyed(t) && skg::readable(t, 0x15C) && F<int>(t, 0x154) != 2;
+            } else if (g_ring.noun == kCitizenNoun || g_ring.noun == 0x18EB45Eu) {
+                target_ok = kept_alive(t, g_ring.serial, 0) && !game::is_destroyed(t) && !game::is_dead(t) &&
+                            skg::readable(t, 0x5E4) && F<float>(t, 0x5E0) > 0.0f;
+            } else {
+                target_ok = kept_alive(t, g_ring.serial, 0) && !game::is_destroyed(t);
+            }
+        }
+        if (!target_ok) {
+            g_ring.target = nullptr;
+            g_ring.noun = 0;
+            g_ring.kind = 0;
+        } else {
+            void* by = nullptr;
+            for (uint16_t id : g_ring.ids) {
+                GEntry* g = g_guest.mirrors.find(id);
+                if (g && mirror_ok(*g) && F<uint8_t>(g->ref.p, kSelectedOff)) { // (BUG-0955)
+                    by = g->ref.p;
+                    break;
+                }
+            }
+            if (by)
+                draw_ring_for(by, t, g_ring.kind);
         }
     }
-    if (!by)
-        return; // the HUD rings the targets of selected members only
-    uint8_t* sp = (uint8_t*)t + 0xC0;
-    float* p = vcall<float*>(sp, 0x2C / 4);
-    if (!p)
-        return;
-    float pos[3] = {p[0], p[1], p[2]};
-    float radius = vcall<float>(sp, 0x74 / 4);
-    thiscall<void>(a_RingDraw, owner, by, F<uint32_t>(t, 0x24), pos, radius, 0, (int)F<uint8_t>(sp, 0x77));
-    g_rings_drawn++;
+
+    // 2. Social performance rings (kind = 2) under targeted NPC tribe audience members (BUG-2041)
+    if (g_roster_and_rings_ui_fix) {
+        net::Vec3 tgt_pos{};
+        void* by_perf = nullptr;
+        if (guest_social_ring_target(tgt_pos, by_perf)) {
+            void* pt = player_tribe();
+            void* match_tribe = nullptr;
+            float best_d = 30.0f;
+            for (void* lt : all_tribes()) {
+                if (lt == pt)
+                    continue;
+                float d = net::dist(tribe_pos(lt), tgt_pos);
+                if (d < best_d) {
+                    best_d = d;
+                    match_tribe = lt;
+                }
+            }
+            if (match_tribe) {
+                for (void* m : members(match_tribe)) {
+                    if (m && game::listed(m, kCitizenNoun) && !game::is_dead(m))
+                        draw_ring_for(by_perf, m, 2);
+                }
+            }
+        }
+    }
 }
 
 // tests: the HUD's ring map (the hash map at owner +0x2C0) holds a live ring (an effect) under creature t:
@@ -5632,6 +5689,7 @@ const char* autosave_crisis_reason()
 static void coop_tick(double now)
 {
     chiefs_tick();
+    tribe_ability_cd_tick(now); // BUG-2038: radial AbilityBar cooldown sweeps
     if (!is_host()) {
         village_caption_tick(now); // BUG-0983
         tribe_social_guest_tick(now); // BUG-1561
@@ -5645,7 +5703,10 @@ static void coop_tick(double now)
         duet_tick(now);
         tribe_social_host_tick(now); // BUG-1561
         tribe_combat_host_tick(now); // BUG-1683 / BUG-1643
-        pen_eggs_host_tick(now);     // BUG-1642 / BUG-1660
+        building_hp_host_tick(now);  // BUG-2039
+        planner_totem_host_tick(now); // BUG-2040
+        roster_ui_host_tick(now);    // BUG-2041
+        pen_eggs_host_tick(now);     // BUG-1642 / BUG-1660 / BUG-2042
         beastmaster_host_tick(now);  // BUG-1716
         flying_fish_host_tick(now);  // BUG-1661 / BUG-1716
         traps_host_tick(now);        // BUG-1643 / BUG-1716
@@ -5874,6 +5935,18 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         }
         if (r.ok() && kind == tribe_logic::kAnimTribeSocialAudio) { // BUG-1986: Tribal social 0x03CDD1A9 audio prop relay
             on_tribe_social_audio_msg(r);
+            return;
+        }
+        if (r.ok() && kind == tribe_logic::kAnimBuildingHp) { // BUG-2039: live Main Hut & Tool Shack HP sync
+            on_building_hp_msg(r);
+            return;
+        }
+        if (r.ok() && kind == tribe_logic::kAnimPlannerTotem) { // BUG-2040: Village Planner tool unlocks, totem segments, Outfitter flags
+            on_planner_totem_msg(r);
+            return;
+        }
+        if (r.ok() && kind == tribe_logic::kAnimRosterUi) { // BUG-2041: roster activity badges, in-combat glow, baby growth %
+            on_roster_ui_msg(r);
             return;
         }
         if (!r.ok() || !wire::tribe_anim::is_tribe_kind(kind)) {

@@ -127,6 +127,18 @@ static uintptr_t a_BarPtr, a_BarRebuild, a_BarAbility, a_RemoveProp,
 static uintptr_t a_AbilityUse; // BUG-1564
 using BarStatus_t = int(SK_CDECL*)(int);
 static BarStatus_t o_BarStatus;
+using SelectedCD_t = float(SK_CDECL*)(int); // BUG-2038
+static SelectedCD_t o_SelectedCD = nullptr;
+
+// ---------------- BUG-2038: Tribal AbilityBar radial cooldown sweeps ----------------
+static bool g_ability_cd_sweep_fix = true;
+COOP_FIX("tribe.ability_cd_sweep", "BUG-2038", g_ability_cd_sweep_fix,
+         "tribe: sync radial AbilityBar cooldown sweeps for consequence (52..57), weapon (1..3), and instrument (4..6) buttons");
+
+// ---------------- BUG-2042: Tribal Social Performance Meter polish ----------------
+static bool g_social_ui_polish_fix = true;
+COOP_FIX("tribe.social_ui_polish", "BUG-2042", g_social_ui_polish_fix,
+         "tribe: gate social meter open on performance state >= 4, filter distant Together sessions, preserve fail drain, and reset on back-to-back sessions");
 
 // ---------------- BUG-1564: Guest Tribe consequence abilities ----------------
 static bool g_guest_cons_fix = true;
@@ -135,6 +147,9 @@ COOP_FIX("tribe.guest_consequence", "BUG-1564", g_guest_cons_fix,
 static uint32_t g_cons_ab_tx = 0, g_cons_ab_rx = 0, g_cons_ab_ran = 0, g_cons_ab_denied = 0;
 static tribe_logic::ConsCooldowns g_cons_cd;       // host per-player guard cooldown
 static tribe_logic::ConsCooldowns g_guest_cons_cd; // guest local HUD feedback cooldown
+static double g_guest_cons_cd_total[tribe_logic::kConsAbilitySlots] = {};  // BUG-2038
+static double g_host_shared_cd_total[tribe_logic::kConsAbilitySlots] = {}; // BUG-2038
+static bool g_host_sweep_owned[tribe_logic::kConsAbilitySlots] = {};       // BUG-2038
 // BUG-1674 & GD-13 (BUG-1810): Clear persistent consequence cooldowns ONLY on session/world reset (never on kPlayerLeave);
 // clear slot-indexed active spoof pointers and local guest HUD cooldowns on kPlayerLeave.
 LIFECYCLE_STATE(
@@ -142,11 +157,17 @@ LIFECYCLE_STATE(
     [] {
         g_cons_cd.clear();
         g_guest_cons_cd.clear();
+        for (int s = 0; s < tribe_logic::kConsAbilitySlots; s++) {
+            g_guest_cons_cd_total[s] = 0.0;
+            g_host_shared_cd_total[s] = 0.0;
+            g_host_sweep_owned[s] = false;
+        }
     },
     []() -> size_t { return g_cons_cd.active_entries() + g_guest_cons_cd.active_entries(); });
 struct HostSocialEdge {
     double sent_at = -100.0;
     bool was_active = false;
+    uint8_t last_state = 0;
     uint8_t last_can = 0;
     uint8_t last_out = 0;
     void* last_ss = nullptr;
@@ -503,6 +524,9 @@ bool host_consequence_ability(uint8_t from, int ab_type, const net::Vec3& /*pos*
         size_t n_players = C.sess ? C.sess->players().size() : 2;
         double shared_cd = cd_sec * tribe_logic::together_shared_cd_factor(n_players);
         g_cons_cd.mark_shared_used(ab_type, now, shared_cd);
+        int slot_i = tribe_logic::consequence_ability_slot(ab_type);
+        if (slot_i >= 0)
+            g_host_shared_cd_total[slot_i] = std::max(g_host_shared_cd_total[slot_i], shared_cd);
         if (C.sess)
             for (const auto& pl : C.sess->players())
                 if (pl.id != 0 && pl.id < 8)
@@ -597,6 +621,24 @@ static bool member_tool_ability_ready(void* c, uint32_t slot, int* out_ab_idx = 
     return *(float*)(cd + (size_t)ab_idx * 0x10u + 4) >= 1.0f;
 }
 
+static uint8_t member_tool_ability_cd_pct(void* c, uint32_t slot)
+{
+    if (!c || !a_TribeAbilities || !a_CreatureAbilityIndex || slot > 5u)
+        return 0u;
+    void** tbl = (void**)a_TribeAbilities;
+    if (!skg::readable(tbl, 6 * sizeof(void*)) || !tbl[slot])
+        return 0u;
+    int ab_idx = skg::cdecl_call<int>(a_CreatureAbilityIndex, c, tbl[slot]);
+    if (ab_idx < 0 || ab_idx >= 64 || !skg::readable((const uint8_t*)c + 0xC28, 8))
+        return 0u;
+    uint8_t* cd = F<uint8_t*>(c, 0xC28);
+    uint8_t* cd_end = F<uint8_t*>(c, 0xC2C);
+    if (!cd || !cd_end || cd_end < cd || (size_t)ab_idx >= (size_t)(cd_end - cd) / 0x10u ||
+        !skg::readable(cd + (size_t)ab_idx * 0x10u, 8))
+        return 0u;
+    return tribe_logic::pack_ability_cd_pct(*(float*)(cd + (size_t)ab_idx * 0x10u + 4));
+}
+
 static bool g_combatant_alive_fix = true;
 COOP_FIX("tribe.combatant_alive", "BUG-1982", g_combatant_alive_fix,
          "tribe: check cCombatant::mState (+0x34 != 2) on combat target +0xE7C instead of creature death flag +0xB5E");
@@ -686,6 +728,7 @@ struct GuestTribePerf {
     uint8_t owner = 0xFE;
     uint8_t tool = 0;
     uint8_t ready = 0;
+    uint8_t cd_pct = 255; // BUG-2038: 0..255 cooldown progress (optional wire tail)
 };
 struct GuestTribeSocial {
     bool active = false;
@@ -696,11 +739,14 @@ struct GuestTribeSocial {
     uint8_t outcome = 0; // 0 running, 1 won, 2 failed
     float progress = 0.f;
     double rx_at = -100.0;
+    bool has_target_tribe = false; // BUG-2041: social target rings
+    net::Vec3 target_tribe_pos{};  // BUG-2041
     std::vector<GuestTribePerf> perfs;
 };
 static GuestTribeSocial g_gsoc;
 static bool g_gsoc_ui_open = false;
 static uint8_t g_gsoc_ui_outcome = 0;
+static uint8_t g_gsoc_ui_rel_level = 2; // BUG-2042
 static double g_gsoc_ui_end_at = -1.0;
 static bool g_gsoc_ui_task_queued = false;
 struct SessionAudioCounts {
@@ -781,15 +827,27 @@ static void tribe_social_ui_apply_task(void*)
     }
     double now = H ? H->time_seconds() : 0.0;
     bool want_open = guest_social_allowed() && is_guest() && active() &&
-                     (g_gsoc.active || (g_gsoc_ui_end_at > 0.0 && now < g_gsoc_ui_end_at));
+                     tribe_logic::should_open_social_meter(g_social_ui_polish_fix, g_gsoc.active, g_gsoc.state, now,
+                                                           g_gsoc_ui_end_at);
     if (want_open) {
         if (!g_gsoc_ui_open) {
             tribe_social_ui_reset(ui, g_gsoc.rel_level);
             tribe_social_ui_set_visible(ui, true);
             g_gsoc_ui_open = true;
             g_gsoc_ui_outcome = 0;
+            g_gsoc_ui_rel_level = g_gsoc.rel_level;
+        } else if (tribe_logic::should_reset_social_meter_for_new_session(
+                       g_social_ui_polish_fix, g_gsoc_ui_open, g_gsoc.active, g_gsoc.state, g_gsoc.outcome,
+                       g_gsoc_ui_outcome, g_gsoc.rel_level, g_gsoc_ui_rel_level)) {
+            // BUG-2042: Clear stale win checkmark, glow, and faces when a fresh back-to-back session starts
+            // during the 1.5 s post-outcome hold or when the relationship tier changes.
+            tribe_social_ui_reset(ui, g_gsoc.rel_level);
+            g_gsoc_ui_outcome = 0;
+            g_gsoc_ui_end_at = -1.0;
+            g_gsoc_ui_rel_level = g_gsoc.rel_level;
         }
-        F<float>(ui, 0x68) = std::clamp(g_gsoc.progress, 0.f, 1.f);
+        if (tribe_logic::should_overwrite_social_progress(g_social_ui_polish_fix, g_gsoc_ui_outcome))
+            F<float>(ui, 0x68) = std::clamp(g_gsoc.progress, 0.f, 1.f);
         if (g_gsoc.outcome == 1 && g_gsoc_ui_outcome != 1) {
             F<float>(ui, 0x68) = 1.f;
             if (void* w = F<void*>(ui, 0xA4); w && skg::readable(w, 4))
@@ -805,6 +863,7 @@ static void tribe_social_ui_apply_task(void*)
         tribe_social_ui_set_visible(ui, false);
         g_gsoc_ui_open = false;
         g_gsoc_ui_outcome = 0;
+        g_gsoc_ui_rel_level = 2;
         g_gsoc_ui_end_at = -1.0;
     }
 }
@@ -822,6 +881,7 @@ void tribe_social_clear(bool hide_ui)
     g_gsoc = GuestTribeSocial{};
     g_gsoc_ui_end_at = -1.0;
     g_gsoc_ui_outcome = 0;
+    g_gsoc_ui_rel_level = 2;
     for (auto& e : g_hsoc_riv)
         e = HostSocialEdge{};
     g_together_audio_counts.clear();
@@ -888,12 +948,15 @@ static void tribe_social_send_session(double now, void* pt, uint8_t target_pid, 
         }
     }
     bool edge = (active_now != st.was_active) || (can_play != st.last_can) || (outcome != st.last_out) ||
-                (ss != st.last_ss);
+                (ss != st.last_ss) ||
+                ((state >= tribe_logic::kSocialMeterMinOpenState) !=
+                 (st.last_state >= tribe_logic::kSocialMeterMinOpenState));
     if (!active_now && !st.was_active)
         return;
     if (!edge && now - st.sent_at < 0.1)
         return;
     st.was_active = active_now;
+    st.last_state = state;
     st.last_can = can_play;
     st.last_out = outcome;
     st.last_ss = ss;
@@ -915,8 +978,21 @@ static void tribe_social_send_session(double now, void* pt, uint8_t target_pid, 
             w.u8(p.tool);
             w.u8(p.ready);
         }
+        // BUG-2038: Backward-compatible optional tail: 1-byte cooldown progress (0..255) per performer.
+        for (const auto& p : sess->perfs)
+            w.u8(p.cd_pct);
     } else {
         w.u8(0);
+    }
+    // BUG-2041: Backward-compatible optional tail: target NPC tribe position for Guest social target rings (kind 2).
+    if (active_now && target_tribe) {
+        net::Vec3 tp = tribe_pos(target_tribe);
+        w.u8(1u);
+        w.f32(tp.x);
+        w.f32(tp.y);
+        w.f32(tp.z);
+    } else {
+        w.u8(0u);
     }
     // BUG-1720 & BUG-1778 (TRIBE-09): Always route to target_pid so concurrent Together sessions never lock out a 2nd Guest.
     if (edge)
@@ -964,7 +1040,8 @@ static void collect_tribe_social_sessions(void* pt, uint8_t default_owner, bool 
         int tool = F<int>(c, kHeldToolOff);
         uint32_t ability_slot = tool == 4 ? 3u : tool == 5 ? 4u : tool == 6 ? 5u : 0u;
         uint8_t ready = ability_slot ? (member_tool_ability_ready(c, ability_slot) ? 1u : 0u) : 0u;
-        slot->perfs.push_back({hm->id, o, (uint8_t)std::clamp(tool, 0, 255), ready});
+        uint8_t cd_pct = ability_slot ? member_tool_ability_cd_pct(c, ability_slot) : 0u;
+        slot->perfs.push_back({hm->id, o, (uint8_t)std::clamp(tool, 0, 255), ready, cd_pct});
     }
 }
 
@@ -1088,8 +1165,40 @@ void tribe_social_host_tick(double now)
             if (pick)
                 break;
         }
-        if (!pick && !sessions.empty())
-            pick = &sessions[0];
+        if (!pick && !sessions.empty()) {
+            if (!g_social_ui_polish_fix) {
+                pick = &sessions[0];
+            } else if (pt) {
+                // BUG-2042: In Together mode, only show a partner's social session to a non-participating Guest
+                // if at least one living villager owned by that Guest is within 75 m of the venue.
+                constexpr float kTogetherSocialNearDist = 75.0f;
+                float best_d = kTogetherSocialNearDist;
+                for (const auto& sess : sessions) {
+                    net::Vec3 spos{};
+                    bool have_pos = false;
+                    if (sess.ss && skg::readable((const uint8_t*)sess.ss, 0x1C)) {
+                        spos = {F<float>(sess.ss, 0x10), F<float>(sess.ss, 0x14), F<float>(sess.ss, 0x18)};
+                        have_pos = std::isfinite(spos.x) && std::isfinite(spos.y) && std::isfinite(spos.z) &&
+                                   (spos.x != 0.f || spos.y != 0.f || spos.z != 0.f);
+                    }
+                    if (!have_pos && sess.target_tribe) {
+                        spos = tribe_pos(sess.target_tribe);
+                        have_pos = true;
+                    }
+                    if (!have_pos)
+                        continue;
+                    for (void* c : members(pt)) {
+                        if (!c || game::is_dead(c) || owner_of(c) != pl.id)
+                            continue;
+                        float d = net::dist(game::position(c), spos);
+                        if (d <= best_d) {
+                            best_d = d;
+                            pick = &sess;
+                        }
+                    }
+                }
+            }
+        }
         tribe_social_send_session(now, pt, pl.id, false, pick, g_hsoc_riv[pl.id]);
     }
 }
@@ -1106,7 +1215,28 @@ void on_tribe_social_msg(net::Reader& r)
         p.owner = r.u8();
         p.tool = r.u8();
         p.ready = r.u8();
+        p.cd_pct = p.ready ? 255u : 0u;
         perfs.push_back(p);
+    }
+    if (!r.ok())
+        return;
+    // BUG-2038: Optional trailing cd_pct bytes (1 per performer).
+    if (n <= 16 && perfs.size() == n && r.left() >= perfs.size()) {
+        for (auto& p : perfs)
+            p.cd_pct = r.u8();
+    }
+    // BUG-2041: Optional trailing target NPC tribe position for social target rings.
+    bool has_tgt = false;
+    net::Vec3 tgt_pos{};
+    if (r.ok() && r.left() >= 1) {
+        uint8_t ht = r.u8();
+        if (ht != 0 && r.left() >= 12) {
+            net::Vec3 tp{r.f32(), r.f32(), r.f32()};
+            if (r.ok() && std::isfinite(tp.x) && std::isfinite(tp.y) && std::isfinite(tp.z)) {
+                has_tgt = true;
+                tgt_pos = tp;
+            }
+        }
     }
     if (!r.ok() || !guest_social_allowed() || game::mode_id() != modes::kTribe)
         return;
@@ -1119,8 +1249,30 @@ void on_tribe_social_msg(net::Reader& r)
     g_gsoc.outcome = out;
     g_gsoc.progress = std::isfinite(prog) ? prog : 0.f;
     g_gsoc.rx_at = H->time_seconds();
+    g_gsoc.has_target_tribe = has_tgt;
+    g_gsoc.target_tribe_pos = tgt_pos;
     g_gsoc.perfs = std::move(perfs);
     queue_tribe_social_ui();
+}
+
+bool guest_social_ring_target(net::Vec3& out_tribe_pos, void*& out_selected_perf)
+{
+    out_selected_perf = nullptr;
+    if (!g_gsoc.active || !g_gsoc.has_target_tribe || !C.sess)
+        return false;
+    const uint8_t my = C.sess->my_id();
+    for (const auto& p : g_gsoc.perfs) {
+        if (p.owner != my && !can_share_chieftain(my, p.owner))
+            continue;
+        void* m = member_mirror(p.id);
+        if (m && game::listed(m, kMemberNoun) && !game::is_dead(m) &&
+            skg::readable((const uint8_t*)m + kSelectedOff, 1) && F<uint8_t>(m, kSelectedOff) != 0) {
+            out_tribe_pos = g_gsoc.target_tribe_pos;
+            out_selected_perf = m;
+            return true;
+        }
+    }
+    return false;
 }
 
 void tribe_social_guest_tick(double now)
@@ -1132,10 +1284,13 @@ void tribe_social_guest_tick(double now)
         queue_tribe_social_ui();
     }
     if (g_gsoc_ui_open) {
-        if (!g_gsoc.active && (g_gsoc_ui_end_at <= 0.0 || now >= g_gsoc_ui_end_at))
+        if (!tribe_logic::should_open_social_meter(g_social_ui_polish_fix, g_gsoc.active, g_gsoc.state, now,
+                                                   g_gsoc_ui_end_at)) {
             queue_tribe_social_ui();
-        else if (void* ui = tribe_social_ui())
-            F<float>(ui, 0x68) = std::clamp(g_gsoc.progress, 0.f, 1.f);
+        } else if (tribe_logic::should_overwrite_social_progress(g_social_ui_polish_fix, g_gsoc_ui_outcome)) {
+            if (void* ui = tribe_social_ui())
+                F<float>(ui, 0x68) = std::clamp(g_gsoc.progress, 0.f, 1.f);
+        }
     }
     // BUG-1683 & BUG-1778 (TRIBE-15): Rebuild Guest AbilityBar once whenever (tribe, owned_weap_mask, owned_inst_mask)
     // changes (covering both additions and removals, without churning on misaligned bar + si * 8).
@@ -1217,7 +1372,8 @@ static void host_send_combat_and_cd(uint8_t pid, double now)
             if (!hm || fighters.size() >= 16)
                 continue;
             uint8_t ready = member_tool_ability_ready(c, (uint32_t)(tool - 1)) ? 1u : 0u;
-            fighters.push_back({hm->id, o, (uint8_t)tool, ready});
+            uint8_t cd_pct = member_tool_ability_cd_pct(c, (uint32_t)(tool - 1));
+            fighters.push_back({hm->id, o, (uint8_t)tool, ready, cd_pct});
         }
     }
     void* chief = (rivals_on && pt && skg::readable(pt, 0x120)) ? F<void*>(pt, 0x11C) : nullptr;
@@ -1240,12 +1396,15 @@ static void host_send_combat_and_cd(uint8_t pid, double now)
         w.u8(f.tool);
         w.u8(f.ready);
     }
+    // BUG-2038: Backward-compatible optional tail: 1-byte cooldown progress (0..255) per fighter.
+    for (const auto& f : fighters)
+        w.u8(f.cd_pct);
     C.sess->send_unreliable_to(pid, net::MSG_TRIBE_ANIM, w);
 }
 
 void tribe_combat_host_tick(double now)
 {
-    if (!is_host() || !active() || !C.sess || now - g_last_combat_cd_tx < 0.25)
+    if (!is_host() || !active() || !C.sess || now - g_last_combat_cd_tx < 0.2)
         return;
     g_last_combat_cd_tx = now;
     for (const auto& pl : C.sess->players())
@@ -1266,7 +1425,15 @@ void on_tribe_combat_msg(net::Reader& r)
         f.owner = r.u8();
         f.tool = r.u8();
         f.ready = r.u8();
+        f.cd_pct = f.ready ? 255u : 0u;
         fighters.push_back(f);
+    }
+    if (!r.ok())
+        return;
+    // BUG-2038: Optional trailing cd_pct bytes (1 per fighter).
+    if (n <= 16 && fighters.size() == n && r.left() >= fighters.size()) {
+        for (auto& f : fighters)
+            f.cd_pct = r.u8();
     }
     if (!r.ok() || !is_guest() || game::mode_id() != modes::kTribe)
         return;
@@ -1275,13 +1442,104 @@ void on_tribe_combat_msg(net::Reader& r)
     for (int s = 0; s < tribe_logic::kConsAbilitySlots; s++) {
         float rem = std::isfinite(cds[s]) ? std::clamp(cds[s], 0.0f, 300.0f) : 0.0f;
         int ab_type = tribe_logic::kConsAbilityMin + s;
-        if (rem > 0.05f)
+        if (rem > 0.05f) {
             g_guest_cons_cd.mark_used(me, ab_type, now, (double)rem);
-        else if (me < tribe_logic::ConsCooldowns::kPlayers)
+            if ((double)rem > g_guest_cons_cd_total[s])
+                g_guest_cons_cd_total[s] = (double)rem;
+        } else if (me < tribe_logic::ConsCooldowns::kPlayers) {
             g_guest_cons_cd.ready_at[me][s] = 0.0;
+            g_guest_cons_cd_total[s] = 0.0;
+        }
     }
     g_gcomb.rx_at = now;
     g_gcomb.fighters = std::move(fighters);
+}
+
+// BUG-2038: Drive native AbilityBar radial clock-wipe for consequence abilities (52..57) by updating
+// the local chieftain's cooldown progress array (+0xC28[ab_idx*0x10 + 4]) on Guest and during Host shared cooldowns.
+void tribe_ability_cd_tick(double now)
+{
+    if (!g_ability_cd_sweep_fix || !g_guest_cons_fix || !active() || local_play() || game::mode_id() != modes::kTribe)
+        return;
+    void* pt = player_tribe();
+    void* chief = (pt && skg::readable((const uint8_t*)pt + 0x11C, 4)) ? F<void*>(pt, 0x11C) : nullptr;
+    if (!chief || !game::listed(chief, kMemberNoun) || !skg::readable((const uint8_t*)chief + 0xC28, 8))
+        return;
+    uint8_t* cd = F<uint8_t*>(chief, 0xC28);
+    uint8_t* cd_end = F<uint8_t*>(chief, 0xC2C);
+    if (!cd || !cd_end || cd_end < cd)
+        return;
+    size_t cd_count = (size_t)(cd_end - cd) / 0x10u;
+    if (cd_count == 0 || cd_count > 128u)
+        return;
+    const bool guest = is_guest();
+    const bool host_together = is_host() && !tribe_rivals::active();
+    if (!guest && !host_together)
+        return;
+    uint8_t me = C.sess ? C.sess->my_id() : 1;
+    for (int s = 0; s < tribe_logic::kConsAbilitySlots; s++) {
+        int ab_type = tribe_logic::kConsAbilityMin + s;
+        int ab_idx = chieftain_ability_index_for_type(chief, ab_type);
+        if (ab_idx < 0 || (size_t)ab_idx >= cd_count || !skg::readable(cd + (size_t)ab_idx * 0x10u, 8))
+            continue;
+        float& pct_slot = *(float*)(cd + (size_t)ab_idx * 0x10u + 4);
+        if (guest) {
+            double rem = g_guest_cons_cd.remaining(me, ab_type, now);
+            if (rem > 0.0) {
+                if (rem > g_guest_cons_cd_total[s])
+                    g_guest_cons_cd_total[s] = rem;
+                pct_slot = tribe_logic::cooldown_sweep_progress(rem, g_guest_cons_cd_total[s]);
+            } else {
+                pct_slot = 1.0f;
+                g_guest_cons_cd_total[s] = 0.0;
+            }
+        } else if (host_together) {
+            double rem = g_cons_cd.shared_remaining(ab_type, now);
+            if (rem > 0.0) {
+                if (!chieftain_ability_on_native_cd(chief, ab_idx)) {
+                    if (rem > g_host_shared_cd_total[s])
+                        g_host_shared_cd_total[s] = rem;
+                    pct_slot = tribe_logic::cooldown_sweep_progress(rem, g_host_shared_cd_total[s]);
+                    g_host_sweep_owned[s] = true;
+                }
+            } else if (g_host_sweep_owned[s]) {
+                pct_slot = 1.0f;
+                g_host_sweep_owned[s] = false;
+                g_host_shared_cd_total[s] = 0.0;
+            }
+        }
+    }
+}
+
+// BUG-2038: Hook SporeCoop::TribeAbility_SelectedCD (0x00D200A0, cdecl float(int abIdx)) to feed synced
+// weapon (1..3) and instrument (4..6) cooldown progress [0..1] into AbilityBar_CooldownProgress / Refresh.
+static float SK_CDECL h_SelectedCD(int abIdx)
+{
+    if (!g_ability_cd_sweep_fix || local_play() || !is_guest() || !active() || game::mode_id() != modes::kTribe)
+        return o_SelectedCD(abIdx);
+    int slot = tribe_tool_ability_slot(abIdx);
+    if (slot < 0 || slot > 5 || !C.sess)
+        return o_SelectedCD(abIdx);
+    const bool weapon = slot <= 2;
+    if (weapon) {
+        if (!H || H->time_seconds() - g_gcomb.rx_at > 2.0)
+            return o_SelectedCD(abIdx);
+    } else if (!g_gsoc.active) {
+        return o_SelectedCD(abIdx);
+    }
+    const uint8_t my = C.sess->my_id();
+    int want_tool = weapon ? tribe_logic::weapon_tool_for_slot((uint32_t)slot)
+                           : tribe_logic::instrument_tool_for_slot((uint32_t)slot);
+    float out_cd = 1.0f;
+    bool matched = tribe_logic::selected_tool_ability_cd(
+        weapon ? g_gcomb.fighters : g_gsoc.perfs, want_tool,
+        [my](uint8_t owner) { return owner == my || can_share_chieftain(my, owner); },
+        [](uint16_t id) {
+            void* m = member_mirror(id);
+            return m && skg::readable((const uint8_t*)m + kSelectedOff, 1) && F<uint8_t>(m, kSelectedOff) != 0;
+        },
+        out_cd);
+    return matched ? out_cd : o_SelectedCD(abIdx);
 }
 
 static void guest_matching_tool_users(int want_tool, std::vector<uint16_t>& out_ids, bool& has_match, bool& any_ready)
@@ -1396,6 +1654,9 @@ static bool on_tribe_bar_use(int idx)
                 double shared_cd = cd_sec * tribe_logic::together_shared_cd_factor(n_players);
                 g_cons_cd.mark_used_key(stable_player_key(0), cons_type, now, cd_sec);
                 g_cons_cd.mark_shared_used(cons_type, now, shared_cd);
+                int slot_i = tribe_logic::consequence_ability_slot(cons_type);
+                if (slot_i >= 0)
+                    g_host_shared_cd_total[slot_i] = std::max(g_host_shared_cd_total[slot_i], shared_cd);
                 g_host_cons_bypass_type = cons_type;
                 g_host_cons_bypass_until = now + 0.05;
                 if (C.sess)
@@ -1475,6 +1736,8 @@ void abilities_init()
     a_RelLevel = H->sym("Simulator::cRelationshipManager::GetRelationshipLevel");
     if (a_BarStatus) // BUG-1561
         H->hook_create(M, (void*)a_BarStatus, (void*)h_BarStatus, (void**)&o_BarStatus);
+    if (uintptr_t a = H->sym("SporeCoop::TribeAbility_SelectedCD")) // BUG-2038
+        H->hook_create(M, (void*)a, (void*)h_SelectedCD, (void**)&o_SelectedCD);
     social::set_tribe_bar_use(on_tribe_bar_use); // BUG-1561
 }
 

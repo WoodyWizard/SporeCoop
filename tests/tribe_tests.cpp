@@ -1437,6 +1437,137 @@ static void bug2027_to_2030_stream_audit_tribe_fixes()
     }
 }
 
+static void bug2038_to_2042_tribe_ui_gaps()
+{
+    printf("tribe: BUG-2038..2042 UI gaps (ability CD sweep, building HP, planner/totem, roster/rings, social UI)\n");
+    using namespace tribe_logic;
+
+    // BUG-2038: Cooldown sweep progress mapping & 0..255 packing/unpacking
+    CHECK(std::fabs(cooldown_sweep_progress(0.0, 60.0) - 1.0f) < 1e-5f);
+    CHECK(std::fabs(cooldown_sweep_progress(-2.0, 60.0) - 1.0f) < 1e-5f);
+    CHECK(std::fabs(cooldown_sweep_progress(60.0, 60.0) - 0.0f) < 1e-5f);
+    CHECK(std::fabs(cooldown_sweep_progress(30.0, 60.0) - 0.5f) < 1e-5f);
+    CHECK(std::fabs(cooldown_sweep_progress(90.0, 60.0) - 0.0f) < 1e-5f);
+    CHECK(std::fabs(cooldown_sweep_progress(10.0, 0.0) - 0.0f) < 1e-5f);
+    CHECK(pack_ability_cd_pct(0.0f) == 0u);
+    CHECK(pack_ability_cd_pct(1.0f) == 255u);
+    CHECK(pack_ability_cd_pct(0.5f) == 128u);
+    CHECK(pack_ability_cd_pct(-1.0f) == 0u);
+    CHECK(pack_ability_cd_pct(2.0f) == 255u);
+    CHECK(std::fabs(unpack_ability_cd_pct(255u) - 1.0f) < 1e-5f);
+    CHECK(std::fabs(unpack_ability_cd_pct(0u) - 0.0f) < 1e-5f);
+    {
+        struct TestActor {
+            uint16_t id;
+            uint8_t owner;
+            uint8_t tool;
+            uint8_t cd_pct;
+        };
+        std::vector<TestActor> actors = {
+            {10, 1, 3, 255u}, // unselected ready spearman
+            {11, 1, 3, 51u},  // selected cooling spearman (0.2)
+            {12, 1, 3, 153u}, // selected cooling spearman (0.6)
+            {13, 2, 3, 255u}, // partner spearman (ineligible)
+        };
+        float cd = 0.0f;
+        CHECK(selected_tool_ability_cd(
+            actors, 3, [](uint8_t o) { return o == 1; }, [](uint16_t id) { return id == 11 || id == 12; }, cd));
+        CHECK(std::fabs(cd - (153.0f / 255.0f)) < 1e-4f); // max across selected mirrors only
+        // When no selected mirror owns tool, fall back to unselected eligible mirrors
+        CHECK(selected_tool_ability_cd(
+            actors, 3, [](uint8_t o) { return o == 1; }, [](uint16_t) { return false; }, cd));
+        CHECK(std::fabs(cd - 1.0f) < 1e-4f);
+        // When no eligible mirror owns tool, return false (caller falls back to o_SelectedCD)
+        CHECK(!selected_tool_ability_cd(
+            actors, 2, [](uint8_t o) { return o == 1; }, [](uint16_t) { return true; }, cd));
+    }
+
+    // BUG-2039: Building HP clamp (>= 1.0f) & non-lethal damage delta
+    CHECK(std::fabs(clamp_guest_building_hp(50.0f, 100.0f, 200.0f) - 100.0f) < 1e-4f);
+    CHECK(std::fabs(clamp_guest_building_hp(0.1f, 100.0f, 100.0f) - 1.0f) < 1e-4f);
+    CHECK(std::fabs(clamp_guest_building_hp(0.0f, 100.0f, 100.0f) - 1.0f) < 1e-4f);
+    CHECK(std::fabs(clamp_guest_building_hp(150.0f, 100.0f, 100.0f) - 100.0f) < 1e-4f);
+    CHECK(std::fabs(non_lethal_building_damage_delta(100.0f, 60.0f) - 40.0f) < 1e-4f);
+    CHECK(std::fabs(non_lethal_building_damage_delta(10.0f, 0.0f) - 9.0f) < 1e-4f); // leaves >= 1.0f alive
+    CHECK(std::fabs(non_lethal_building_damage_delta(1.0f, 0.0f) - 0.0f) < 1e-4f);  // never kills at 1.0f
+    CHECK(std::fabs(non_lethal_building_damage_delta(50.0f, 49.7f) - 0.0f) < 1e-4f); // hysteresis <= 0.5f
+    CHECK(building_hp_changed_enough(100.0f, 99.0f));
+    CHECK(!building_hp_changed_enough(100.0f, 99.5f));
+
+    // BUG-2040: Village Planner tool unlock mask diff, Totem segment count diff, and Outfitter tier flags
+    CHECK(diff_tool_unlock_mask(0x007u, 0x001u) == 0x006u);
+    CHECK(diff_tool_unlock_mask(0x3FFu, 0x1FFu) == 0x000u); // masks out bits outside kinds 1..9
+    CHECK(diff_tool_unlock_mask(0x1FFu, 0x000u) == 0x1FFu);
+    CHECK(totem_segments_to_add(0, 3) == 3u);
+    CHECK(totem_segments_to_add(2, 5) == 3u);
+    CHECK(totem_segments_to_add(3, 8) == 2u); // hard-capped at 5 slots
+    CHECK(totem_segments_to_add(5, 5) == 0u);
+    CHECK(totem_segments_to_add(4, 2) == 0u);
+    CHECK(outfitter_flags_for_tier(0u) == 0x00u);
+    CHECK(outfitter_flags_for_tier(1u) == 0x07u);
+    CHECK(outfitter_flags_for_tier(3u) == 0x07u);
+
+    // BUG-2041: Roster UI bit packing (activity 4-bit, in_combat 1-bit, is_baby 1-bit), baby %, card state, target rings
+    {
+        uint8_t f = pack_roster_ui_flags(9, true, false);
+        CHECK(unpack_roster_activity(f) == 9);
+        CHECK(unpack_roster_in_combat(f));
+        CHECK(!unpack_roster_is_baby(f));
+
+        uint8_t fb = pack_roster_ui_flags(20, false, true); // clamps activity to 15
+        CHECK(unpack_roster_activity(fb) == 15);
+        CHECK(!unpack_roster_in_combat(fb));
+        CHECK(unpack_roster_is_baby(fb));
+
+        CHECK(pack_baby_growth_pct(0.0f) == 0u);
+        CHECK(pack_baby_growth_pct(0.5f) == 128u);
+        CHECK(pack_baby_growth_pct(1.5f) == 255u);
+        CHECK(std::fabs(unpack_baby_growth_pct(255u) - 1.0f) < 1e-5f);
+
+        CHECK(roster_card_unselected_state(true, true) == 2);
+        CHECK(roster_card_unselected_state(true, false) == 0);
+        CHECK(roster_card_unselected_state(false, true) == 0);
+
+        constexpr uint32_t kCit = 0x18EB4B7u, kAni = 0x18EB45Eu, kHut = 0x1E4DAAEu, kTool = 0x18C8F0Cu, kFruit = 0x2C9CC91u;
+        CHECK(ring_order_kind(true, 7, kCit, true) == 0);
+        CHECK(ring_order_kind(true, 7, kHut, true) == 0);
+        CHECK(ring_order_kind(true, 7, kTool, true) == 0);
+        CHECK(ring_order_kind(true, 15, kHut, true) == 0);
+        CHECK(ring_order_kind(true, 0, kFruit, true) == 0);  // eat
+        CHECK(ring_order_kind(true, 2, kFruit, true) == 0);  // gather
+        CHECK(ring_order_kind(true, 5, kCit, true) == 0);    // heal
+        CHECK(ring_order_kind(true, 25, kAni, true) == 0);   // tame
+        CHECK(ring_order_kind(true, 7, kHut, false) == -1);  // requires spatial subobject
+        CHECK(ring_order_kind(true, 4, kCit, true) == -1);   // walk clears ring
+        CHECK(ring_order_kind(false, 7, kHut, true) == -1);  // legacy mode excluded huts
+    }
+
+    // BUG-2042: Social performance meter open gate, fail-drain preservation, and back-to-back reset transitions
+    CHECK(!should_open_social_meter(true, true, 2, 10.0, -1.0));  // walking (state < 4): do not open prematurely
+    CHECK(!should_open_social_meter(true, true, 3, 10.0, -1.0));
+    CHECK(should_open_social_meter(true, true, 4, 10.0, -1.0));   // state >= 4: open
+    CHECK(should_open_social_meter(true, true, 5, 10.0, -1.0));
+    CHECK(should_open_social_meter(true, false, 0, 10.0, 11.2));  // 1.5s hold stays open
+    CHECK(!should_open_social_meter(true, false, 0, 11.5, 11.2)); // hold expired: close
+    CHECK(should_open_social_meter(false, true, 2, 10.0, -1.0));  // legacy switch off
+
+    CHECK(should_overwrite_social_progress(true, 0));  // running: sync progress
+    CHECK(should_overwrite_social_progress(true, 1));  // won
+    CHECK(!should_overwrite_social_progress(true, 2)); // fail drain: do NOT overwrite ui+0x68!
+    CHECK(should_overwrite_social_progress(false, 2)); // legacy switch off
+
+    // Back-to-back fresh session (outcome == 0) during 1.5s win/fail hold resets UI
+    CHECK(should_reset_social_meter_for_new_session(true, true, true, 4, 0, 1, 2, 2));
+    CHECK(should_reset_social_meter_for_new_session(true, true, true, 5, 0, 2, 2, 2));
+    // Relationship tier change while meter is open resets faces/icons
+    CHECK(should_reset_social_meter_for_new_session(true, true, true, 4, 0, 0, 3, 2));
+    // Normal in-progress tick on same session does NOT reset
+    CHECK(!should_reset_social_meter_for_new_session(true, true, true, 5, 0, 0, 2, 2));
+    // Walking state (< 4) does NOT prematurely reset during previous session's 1.5s hold
+    CHECK(!should_reset_social_meter_for_new_session(true, true, true, 2, 0, 1, 2, 2));
+    CHECK(!should_reset_social_meter_for_new_session(false, true, true, 4, 0, 1, 2, 2));
+}
+
 int main(int argc, char** argv)
 {
     g_nofix = argc > 1 && !strcmp(argv[1], "--nofix");
@@ -1467,6 +1598,7 @@ int main(int argc, char** argv)
     bug1982_combatant_alive();
     bug1986_and_1987_tribe_audio_and_selection();
     bug2027_to_2030_stream_audit_tribe_fixes();
+    bug2038_to_2042_tribe_ui_gaps();
     if (g_fail) {
         printf("tribe_tests: %d FAILED\n", g_fail);
         return 1;

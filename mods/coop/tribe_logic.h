@@ -701,6 +701,9 @@ constexpr uint8_t kAnimTribeProjectile = 27; // MSG_TRIBE_ANIM sub-kind: host ->
 constexpr uint8_t kAnimTribeEvent = 28;      // MSG_TRIBE_ANIM sub-kind: host -> guest whitelisted Tribal event log alert (BUG-1855)
 constexpr uint8_t kAnimTribeMaxHp = 29;      // MSG_TRIBE_ANIM sub-kind: host -> guest member max HP for ratio sync (BUG-1856)
 constexpr uint8_t kAnimTribeSocialAudio = 30; // MSG_TRIBE_ANIM sub-kind: host -> guest Tribal social 0x03CDD1A9 audio prop (BUG-1986)
+constexpr uint8_t kAnimBuildingHp = 31;       // MSG_TRIBE_ANIM sub-kind: host -> guest live hut & tool shack HP sync (BUG-2039)
+constexpr uint8_t kAnimPlannerTotem = 32;     // MSG_TRIBE_ANIM sub-kind: host -> guest Village Planner tool unlocks, totem segments, Outfitter flags (BUG-2040)
+constexpr uint8_t kAnimRosterUi = 33;         // MSG_TRIBE_ANIM sub-kind: host -> guest roster activity badge, in-combat glow, baby growth % (BUG-2041)
 
 constexpr uint32_t kTribeSocialAudioWin = 0x203E9874u;  // victory stinger / win flag reset
 constexpr uint32_t kTribeSocialAudioStop = 0x1C0EA007u; // stop social performance music
@@ -1838,6 +1841,234 @@ inline bool goal_history_has_tribe(const GoalProgressEntry32* begin, const GoalP
     for (size_t i = 0; i < n; i++)
         if (begin[i].tribe_ptr == target_tribe_ptr)
             return true;
+    return false;
+}
+
+// ---------------- BUG-2038..BUG-2042: Tribal UI sync & polish ----------------
+
+// BUG-2038: Radial cooldown sweep progress [0..1] for AbilityBar consequence buttons (52..57) and
+// packed 0..255 cooldown progress for weapon (1..3) & instrument (4..6) buttons.
+inline float cooldown_sweep_progress(double rem_sec, double total_sec)
+{
+    if (!std::isfinite(rem_sec) || rem_sec <= 0.0)
+        return 1.0f;
+    if (!std::isfinite(total_sec) || total_sec <= 0.0)
+        return 0.0f;
+    double ratio = 1.0 - (rem_sec / total_sec);
+    return std::clamp((float)ratio, 0.0f, 1.0f);
+}
+
+inline uint8_t pack_ability_cd_pct(float pct)
+{
+    if (!std::isfinite(pct))
+        return 255u;
+    float c = std::clamp(pct, 0.0f, 1.0f);
+    long v = std::lround(c * 255.0f);
+    return (uint8_t)std::clamp<long>(v, 0L, 255L);
+}
+
+inline float unpack_ability_cd_pct(uint8_t pct)
+{
+    return (float)pct / 255.0f;
+}
+
+// Compute max cooldown progress [0..1] across matching selected mirrors (falling back to unselected
+// eligible mirrors only if no selected mirror matches, matching ready_tool_users RTS-07 priority).
+template <class Actor, class Eligible, class Selected>
+inline bool selected_tool_ability_cd(const std::vector<Actor>& actors, int tool, Eligible eligible, Selected selected,
+                                     float& out_cd)
+{
+    bool has_sel = false;
+    bool has_any = false;
+    float sel_max = 0.0f;
+    float any_max = 0.0f;
+    for (const auto& actor : actors) {
+        if (actor.tool != tool || !eligible(actor.owner))
+            continue;
+        float cd = unpack_ability_cd_pct(actor.cd_pct);
+        if (selected(actor.id)) {
+            if (!has_sel || cd > sel_max)
+                sel_max = cd;
+            has_sel = true;
+        }
+        if (!has_any || cd > any_max)
+            any_max = cd;
+        has_any = true;
+    }
+    if (has_sel) {
+        out_cd = sel_max;
+        return true;
+    }
+    if (has_any) {
+        out_cd = any_max;
+        return true;
+    }
+    return false;
+}
+
+// BUG-2039: Non-lethal Guest building HP clamping (Main Huts & Tool Shacks).
+// Always clamps live buildings >= 1.0f so Guest never kills a hut/tool locally (destruction comes from fell_hut_by / remove_tool).
+constexpr float kGuestBuildingMinHp = 1.0f;
+
+inline float clamp_guest_building_hp(float host_hp, float host_max_hp, float local_max_hp)
+{
+    if (!std::isfinite(host_hp) || host_hp <= 0.0f)
+        return kGuestBuildingMinHp;
+    if (std::isfinite(host_max_hp) && host_max_hp > 0.0f && std::isfinite(local_max_hp) && local_max_hp > 0.0f) {
+        float scaled = (host_hp / host_max_hp) * local_max_hp;
+        float hi = std::max(kGuestBuildingMinHp, local_max_hp);
+        return std::clamp(scaled, kGuestBuildingMinHp, hi);
+    }
+    return std::max(kGuestBuildingMinHp, host_hp);
+}
+
+inline float non_lethal_building_damage_delta(float cur_hp, float target_hp)
+{
+    if (!std::isfinite(cur_hp) || !std::isfinite(target_hp))
+        return 0.0f;
+    float safe_target = std::max(kGuestBuildingMinHp, target_hp);
+    if (cur_hp <= safe_target + 0.5f || cur_hp <= kGuestBuildingMinHp)
+        return 0.0f;
+    float max_safe = std::max(0.0f, cur_hp - kGuestBuildingMinHp);
+    return std::min(cur_hp - safe_target, max_safe);
+}
+
+inline bool building_hp_changed_enough(float prev_hp, float cur_hp, float threshold = 1.0f)
+{
+    if (!std::isfinite(cur_hp))
+        return false;
+    if (!std::isfinite(prev_hp))
+        return true;
+    return std::fabs(cur_hp - prev_hp) >= threshold;
+}
+
+// BUG-2040: Village Planner earned tool rack bitmask diff (kinds 1..9), 3D Totem Pole segment count diff, and Outfitter flags.
+constexpr uint32_t kAllToolKindsMask = 0x1FFu;
+constexpr size_t kMaxTotemSegments = 5;
+constexpr uint32_t kOutfitterPropKeys[3] = {0x0575E6E1u, 0x0575E6E2u, 0x0575E6E3u};
+
+inline uint32_t diff_tool_unlock_mask(uint32_t host_mask, uint32_t local_mask)
+{
+    return (host_mask & kAllToolKindsMask) & ~(local_mask & kAllToolKindsMask);
+}
+
+inline size_t totem_segments_to_add(size_t local_count, size_t host_count, size_t max_slots = kMaxTotemSegments)
+{
+    size_t capped_host = std::min(host_count, max_slots);
+    return capped_host > local_count ? (capped_host - local_count) : 0u;
+}
+
+inline uint8_t outfitter_flags_for_tier(uint32_t hut_tier)
+{
+    return hut_tier > 0u ? 0x07u : 0x00u;
+}
+
+// BUG-2041: Tribal roster activity badge (4-bit), under-attack glow (1-bit), baby growth %, and target rings.
+inline uint8_t pack_roster_ui_flags(int activity, bool in_combat, bool is_baby)
+{
+    uint8_t act = (uint8_t)(std::clamp(activity, 0, 15) & 0x0F);
+    return (uint8_t)(act | (in_combat ? 0x10u : 0u) | (is_baby ? 0x20u : 0u));
+}
+
+inline int unpack_roster_activity(uint8_t flags)
+{
+    return (int)(flags & 0x0Fu);
+}
+
+inline bool unpack_roster_in_combat(uint8_t flags)
+{
+    return (flags & 0x10u) != 0u;
+}
+
+inline bool unpack_roster_is_baby(uint8_t flags)
+{
+    return (flags & 0x20u) != 0u;
+}
+
+inline uint8_t pack_baby_growth_pct(float progress)
+{
+    if (!std::isfinite(progress))
+        return 0u;
+    float c = std::clamp(progress, 0.0f, 1.0f);
+    long v = std::lround(c * 255.0f);
+    return (uint8_t)std::clamp<long>(v, 0L, 255L);
+}
+
+inline float unpack_baby_growth_pct(uint8_t pct)
+{
+    return (float)pct / 255.0f;
+}
+
+inline int roster_card_unselected_state(bool fix, bool in_combat)
+{
+    return (fix && in_combat) ? 2 : 0;
+}
+
+// Target ring order classification for Guest mirrors (BUG-0570 / BUG-2041).
+// Returns 0 for combat/gather/eat/tame/heal target rings, or -1 if no order ring should be retained.
+inline int ring_order_kind(bool fix, int action, uint32_t target_noun, bool has_spatial)
+{
+    constexpr uint32_t kCitizen = 0x18EB4B7u;
+    constexpr uint32_t kAnimal = 0x18EB45Eu;
+    constexpr uint32_t kHut = 0x1E4DAAEu;
+    constexpr uint32_t kTool = 0x18C8F0Cu;
+    if (!fix) {
+        return (action == 7 && (target_noun == kCitizen || target_noun == kAnimal)) ? 0 : -1;
+    }
+    if (!has_spatial)
+        return -1;
+    // Attack (7), Hunt (10), RaidHuts (15): citizens, wild animals, huts, and tool shacks.
+    if (action == 7 || action == 10 || action == 15) {
+        if (target_noun == kCitizen || target_noun == kAnimal || target_noun == kHut || target_noun == kTool)
+            return 0;
+        return -1;
+    }
+    // Gather / Eat / Tame / Heal / Repair / FeedWild / RaidFood orders retain kind = 0 target rings.
+    switch (action) {
+    case 0:  // Eat
+    case 2:  // Gather fruit
+    case 5:  // Heal
+    case 8:  // RaidFood
+    case 13: // CollectEgg
+    case 14: // Bundle
+    case 20: // FeedWild
+    case 24: // Repair
+    case 25: // Tame
+    case 27: // GatherMeat
+        return 0;
+    default:
+        return -1;
+    }
+}
+
+// BUG-2042: Tribal Social Performance Meter state transitions (open gate, fail-drain preservation, back-to-back reset).
+constexpr uint8_t kSocialMeterMinOpenState = 4;
+
+inline bool should_open_social_meter(bool fix, bool active, uint8_t state, double now, double end_at)
+{
+    bool hold = (end_at > 0.0 && now < end_at);
+    if (!fix)
+        return active || hold;
+    return (active && state >= kSocialMeterMinOpenState) || hold;
+}
+
+inline bool should_overwrite_social_progress(bool fix, uint8_t ui_outcome)
+{
+    if (!fix)
+        return true;
+    return ui_outcome != 2u;
+}
+
+inline bool should_reset_social_meter_for_new_session(bool fix, bool ui_open, bool active, uint8_t state,
+                                                      uint8_t incoming_outcome, uint8_t ui_outcome,
+                                                      uint8_t incoming_rel_level, uint8_t ui_rel_level)
+{
+    if (!fix || !ui_open || !active || state < kSocialMeterMinOpenState)
+        return false;
+    if (incoming_outcome == 0u && ui_outcome != 0u)
+        return true;
+    if (incoming_rel_level != ui_rel_level)
+        return true;
     return false;
 }
 

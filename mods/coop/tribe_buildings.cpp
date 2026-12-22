@@ -723,8 +723,586 @@ void frame_tool_run()
     H->log(M, SK_INFO, "tribe: tests: frametool made %p", tool);
 }
 
+// ---------------- BUG-2039: Tribal Main Hut & Tool Shack live HP bars & damage/fire visuals ----------------
+static bool g_building_hp_sync_fix = true;
+COOP_FIX("tribe.building_hp_sync", "BUG-2039", g_building_hp_sync_fix,
+         "tribe: sync live Main Hut and Tool Shack HP bars and damage/fire visuals to guests non-lethally");
+
+struct HostBldgHpSnap {
+    uint32_t serial = 0;
+    float hp = -1.f;
+    float max_hp = 0.f;
+};
+struct PendingBldgHp {
+    net::Vec3 tribe_pos{};
+    uint8_t is_hut = 0;
+    uint8_t tool_kind = 0;
+    net::Vec3 pos{};
+    float hp = 0.f;
+    float max_hp = 0.f;
+};
+static std::unordered_map<void*, HostBldgHpSnap> g_host_bldg_hp;
+static double g_last_bldg_hp_scan = 0.0;
+static double g_last_bldg_hp_full = 0.0;
+static std::vector<PendingBldgHp> g_pending_bldg_hp;
+static bool g_bldg_hp_queued = false;
+LIFECYCLE_STATE(
+    "tribe.building_hp_sync", lifecycle::kSession | lifecycle::kWorld, &g_building_hp_sync_fix,
+    [] {
+        g_host_bldg_hp.clear();
+        g_last_bldg_hp_scan = 0.0;
+        g_last_bldg_hp_full = 0.0;
+        g_pending_bldg_hp.clear();
+        g_bldg_hp_queued = false;
+    },
+    []() -> size_t { return g_host_bldg_hp.size() + g_pending_bldg_hp.size(); });
+
+static bool read_building_combatant(void* obj, float& out_hp, float& out_max_hp, int& out_state)
+{
+    if (!obj || !skg::readable(obj, 0x160))
+        return false;
+    out_state = F<int>(obj, 0x120 + 0x34);
+    out_hp = F<float>(obj, 0x120 + 0x38);
+    out_max_hp = F<float>(obj, 0x120 + 0x2C);
+    if (vtable_ok((const uint8_t*)obj + 0x120, 0x5C)) {
+        float vmax = vcall<float>((uint8_t*)obj + 0x120, 0x58 / 4);
+        if (std::isfinite(vmax) && vmax > 0.0f)
+            out_max_hp = vmax;
+    }
+    return std::isfinite(out_hp) && std::isfinite(out_max_hp) && out_max_hp > 0.0f;
+}
+
+void building_hp_host_tick(double now)
+{
+    if (!g_building_hp_sync_fix || !is_host() || !active() || !C.sess || game::mode_id() != modes::kTribe)
+        return;
+    if (now - g_last_bldg_hp_scan < 0.30)
+        return;
+    g_last_bldg_hp_scan = now;
+    const bool full_refresh = (now - g_last_bldg_hp_full >= 2.0);
+    if (full_refresh)
+        g_last_bldg_hp_full = now;
+
+    std::unordered_set<void*> alive_objs;
+    std::vector<PendingBldgHp> out;
+    auto scan_one = [&](void* obj, uint32_t noun, const net::Vec3& tpos, uint8_t is_hut, uint8_t tk) {
+        if (!obj || !game::listed(obj, noun))
+            return;
+        float hp = 0.f, max_hp = 0.f;
+        int state = 0;
+        if (!read_building_combatant(obj, hp, max_hp, state) || state == 2 || hp <= 0.0f)
+            return;
+        net::Vec3 bpos = tpos;
+        if (!is_hut && !game::object_position(obj, bpos))
+            return;
+        if (is_hut) {
+            net::Vec3 hp_pos{};
+            if (game::object_position(obj, hp_pos))
+                bpos = hp_pos;
+        }
+        alive_objs.insert(obj);
+        uint32_t ser = game::object_serial(obj);
+        auto it = g_host_bldg_hp.find(obj);
+        bool changed = false;
+        if (it == g_host_bldg_hp.end() || it->second.serial != ser) {
+            changed = (hp < max_hp - 0.5f);
+            g_host_bldg_hp[obj] = {ser, hp, max_hp};
+        } else if (tribe_logic::building_hp_changed_enough(it->second.hp, hp, 1.0f)) {
+            changed = true;
+            it->second.hp = hp;
+            it->second.max_hp = max_hp;
+        }
+        bool damaged = (hp < max_hp - 0.5f);
+        if ((changed || (full_refresh && damaged)) && out.size() < 28)
+            out.push_back({tpos, is_hut, tk, bpos, hp, max_hp});
+    };
+
+    for (void* t : all_tribes()) {
+        if (!t || !skg::readable((const uint8_t*)t + 0x368, 4))
+            continue;
+        net::Vec3 tpos = tribe_pos(t);
+        if (void* hut = F<void*>(t, 0x368))
+            scan_one(hut, kHutNoun, tpos, 1u, 0u);
+        for (void* tool : tribe_tools(t)) {
+            if (!tool || !game::listed(tool, kToolNoun) || tool_dragged(tool))
+                continue;
+            int tk = tool_type(tool);
+            if (!tribe_logic::valid_tribe_tool_kind(tk)) // skip firepit (10)
+                continue;
+            scan_one(tool, kToolNoun, tpos, 0u, (uint8_t)tk);
+        }
+    }
+    for (auto it = g_host_bldg_hp.begin(); it != g_host_bldg_hp.end();)
+        it = alive_objs.count(it->first) ? std::next(it) : g_host_bldg_hp.erase(it);
+
+    if (out.empty())
+        return;
+    net::Writer w;
+    w.u8(tribe_logic::kAnimBuildingHp);
+    w.u8((uint8_t)out.size());
+    for (const auto& e : out) {
+        w.f32(e.tribe_pos.x);
+        w.f32(e.tribe_pos.y);
+        w.f32(e.tribe_pos.z);
+        w.u8(e.is_hut);
+        w.u8(e.tool_kind);
+        w.f32(e.pos.x);
+        w.f32(e.pos.y);
+        w.f32(e.pos.z);
+        w.f32(e.hp);
+        w.f32(e.max_hp);
+    }
+    for (const auto& pl : C.sess->players())
+        if (pl.id != C.sess->my_id())
+            C.sess->send_unreliable_to(pl.id, net::MSG_TRIBE_ANIM, w);
+}
+
+static void flush_building_hp_task(void*)
+{
+    g_bldg_hp_queued = false;
+    if (!g_building_hp_sync_fix || !is_guest() || local_play() || game::mode_id() != modes::kTribe) {
+        g_pending_bldg_hp.clear();
+        return;
+    }
+    auto items = std::move(g_pending_bldg_hp);
+    g_pending_bldg_hp.clear();
+    auto local_tribes = all_tribes();
+    static const float zero[3] = {0.f, 0.f, 0.f};
+    for (const auto& e : items) {
+        if (!std::isfinite(e.hp) || e.hp <= 0.0f)
+            continue;
+        void* match_tribe = nullptr;
+        float best_td = 30.0f;
+        for (void* lt : local_tribes) {
+            float d = net::dist(tribe_pos(lt), e.tribe_pos);
+            if (d < best_td) {
+                best_td = d;
+                match_tribe = lt;
+            }
+        }
+        if (!match_tribe)
+            continue;
+        void* obj = nullptr;
+        if (e.is_hut) {
+            void* hut = skg::readable((const uint8_t*)match_tribe + 0x368, 4) ? F<void*>(match_tribe, 0x368) : nullptr;
+            if (hut && game::listed(hut, kHutNoun))
+                obj = hut;
+        } else {
+            float best_d = 25.0f;
+            for (void* tool : tribe_tools(match_tribe)) {
+                if (!tool || !game::listed(tool, kToolNoun) || tool_type(tool) != (int)e.tool_kind)
+                    continue;
+                net::Vec3 cur{};
+                if (!game::object_position(tool, cur))
+                    continue;
+                float d = net::dist(cur, e.pos);
+                if (d < best_d) {
+                    best_d = d;
+                    obj = tool;
+                }
+            }
+        }
+        if (!obj || !vtable_ok((const uint8_t*)obj + 0x120, 0x5C))
+            continue;
+        float cur_hp = 0.f, local_max = 0.f;
+        int state = 0;
+        if (!read_building_combatant(obj, cur_hp, local_max, state) || state == 2)
+            continue;
+        float target_hp = tribe_logic::clamp_guest_building_hp(e.hp, e.max_hp, local_max);
+        float delta = tribe_logic::non_lethal_building_damage_delta(cur_hp, target_hp);
+        if (delta > 0.0f) {
+            // Non-lethal TakeDamage with attackerPol = 0xFFFFFFFF and attacker = nullptr:
+            // skips ApplyRelationship and AI retaliate, updates fire/smoke mState == 1, and triggers floating HP rollover.
+            vcall<int>((uint8_t*)obj + 0x120, 0x18 / 4, delta, 0xFFFFFFFFu, 0, zero, (void*)nullptr);
+            if (skg::readable(obj, 0x160) && F<int>(obj, 0x120 + 0x34) != 2 &&
+                F<float>(obj, 0x120 + 0x38) < tribe_logic::kGuestBuildingMinHp) {
+                F<float>(obj, 0x120 + 0x38) = tribe_logic::kGuestBuildingMinHp;
+            }
+        } else if (target_hp > cur_hp + 0.5f) {
+            float hi = (std::isfinite(local_max) && local_max > 0.0f) ? local_max : target_hp;
+            float healed = std::min(target_hp, hi);
+            F<float>(obj, 0x120 + 0x38) = healed;
+            if (F<int>(obj, 0x120 + 0x34) == 1 && std::isfinite(local_max) && local_max > 0.0f &&
+                healed >= local_max * 0.5f) {
+                F<int>(obj, 0x120 + 0x34) = 0;
+            }
+        }
+    }
+}
+
+void on_building_hp_msg(net::Reader& r)
+{
+    if (!g_building_hp_sync_fix || !is_guest() || local_play() || game::mode_id() != modes::kTribe)
+        return;
+    uint8_t n = r.u8();
+    if (!r.ok() || n > 28)
+        return;
+    std::vector<PendingBldgHp> batch;
+    batch.reserve(n);
+    for (uint8_t i = 0; i < n && r.ok(); i++) {
+        PendingBldgHp e;
+        e.tribe_pos = {r.f32(), r.f32(), r.f32()};
+        e.is_hut = r.u8();
+        e.tool_kind = r.u8();
+        e.pos = {r.f32(), r.f32(), r.f32()};
+        e.hp = r.f32();
+        e.max_hp = r.f32();
+        if (!r.ok() || !std::isfinite(e.tribe_pos.x) || !std::isfinite(e.tribe_pos.y) || !std::isfinite(e.tribe_pos.z) ||
+            !std::isfinite(e.pos.x) || !std::isfinite(e.pos.y) || !std::isfinite(e.pos.z) || !std::isfinite(e.hp) ||
+            !std::isfinite(e.max_hp))
+            return;
+        batch.push_back(e);
+    }
+    if (!r.ok() || batch.empty() || !H)
+        return;
+    g_pending_bldg_hp = std::move(batch);
+    if (!g_bldg_hp_queued) {
+        g_bldg_hp_queued = true;
+        H->run_outside_frame(flush_building_hp_task, nullptr);
+    }
+}
+
+// ---------------- BUG-2040: Village Planner earned tool unlocks + 3D Totem Pole segments & Outfitter flags ----------------
+static bool g_planner_totem_sync_fix = true;
+COOP_FIX("tribe.planner_totem_sync", "BUG-2040", g_planner_totem_sync_fix,
+         "tribe: sync Village Planner earned tool unlocks (cTribeUI+0xA8), 3D Totem Pole segments, and Outfitter flags");
+
+static uintptr_t a_TribeUIGet_bldg = 0;
+static uintptr_t a_ToolSetAt_bldg = 0;
+static uintptr_t a_UnlockToolNotify_bldg = 0;
+static uintptr_t a_TotemAddSeg_bldg = 0;
+static uintptr_t a_PlayerGetProp_bldg = 0;
+static uintptr_t a_PlayerSetProp_bldg = 0;
+
+struct TotemSegRec {
+    uint8_t kind = 0;
+    float r = 1.f, g = 1.f, b = 1.f;
+};
+struct TribeTotemSnap {
+    net::Vec3 pos{};
+    std::vector<TotemSegRec> segs;
+};
+struct PlannerTotemSnap {
+    uint16_t tool_mask = 0;
+    uint8_t outfitter_flags = 0;
+    std::vector<TribeTotemSnap> tribes;
+};
+static double g_last_planner_poll = 0.0;
+static double g_last_planner_tx = -100.0;
+static uint16_t g_last_sent_tool_mask = 0xFFFFu;
+static uint8_t g_last_sent_outfitter = 0xFFu;
+static std::vector<uint8_t> g_last_sent_totem_counts;
+static PlannerTotemSnap g_pending_planner_totem;
+static bool g_planner_totem_queued = false;
+static bool g_tool_mask_initialized = false;
+LIFECYCLE_STATE(
+    "tribe.planner_totem_sync", lifecycle::kSession | lifecycle::kWorld, &g_planner_totem_sync_fix,
+    [] {
+        g_last_planner_poll = 0.0;
+        g_last_planner_tx = -100.0;
+        g_last_sent_tool_mask = 0xFFFFu;
+        g_last_sent_outfitter = 0xFFu;
+        g_last_sent_totem_counts.clear();
+        g_pending_planner_totem = PlannerTotemSnap{};
+        g_planner_totem_queued = false;
+        g_tool_mask_initialized = false;
+    },
+    []() -> size_t { return g_last_sent_totem_counts.size() + g_pending_planner_totem.tribes.size(); });
+
+static uint16_t read_unlocked_tool_mask()
+{
+    if (!a_TribeUIGet_bldg)
+        return 0;
+    void* ui = skg::cdecl_call<void*>(a_TribeUIGet_bldg);
+    if (!ui || !skg::readable((const uint8_t*)ui + 0xA8, 0x10))
+        return 0;
+    uint8_t* map = (uint8_t*)ui + 0xA8;
+    void** buckets = F<void**>(map, 4);
+    uint32_t nb = F<uint32_t>(map, 8);
+    if (!buckets || nb == 0 || nb > 4096 || !skg::readable(buckets, nb * sizeof(void*)))
+        return 0;
+    uint16_t mask = 0;
+    for (uint32_t i = 0; i < nb; i++) {
+        uint32_t* nd = (uint32_t*)buckets[i];
+        for (int steps = 0; nd && steps < 256 && skg::readable(nd, 12); steps++) {
+            int key = (int)nd[0];
+            int val = (int)nd[1];
+            if (key >= 1 && key <= 9 && val != 0)
+                mask |= (uint16_t)(1u << (key - 1));
+            nd = (uint32_t*)nd[2];
+        }
+    }
+    return mask;
+}
+
+static uint8_t read_local_outfitter_flags()
+{
+    if (!a_PlayerGetProp_bldg)
+        return 0;
+    void* nm = game::noun_manager();
+    void* p = (nm && skg::readable((const uint8_t*)nm + 0x74, 4)) ? F<void*>(nm, 0x74) : nullptr;
+    if (!p || !skg::readable(p, 0x6A0))
+        return 0;
+    uint8_t flags = 0;
+    for (int i = 0; i < 3; i++) {
+        if (thiscall<int>(a_PlayerGetProp_bldg, p, tribe_logic::kOutfitterPropKeys[i]) != 0)
+            flags |= (uint8_t)(1u << i);
+    }
+    return flags;
+}
+
+static void apply_local_outfitter_flags(uint8_t flags)
+{
+    if (!flags || !a_PlayerSetProp_bldg)
+        return;
+    void* nm = game::noun_manager();
+    void* p = (nm && skg::readable((const uint8_t*)nm + 0x74, 4)) ? F<void*>(nm, 0x74) : nullptr;
+    if (!p || !skg::readable(p, 0x6A0))
+        return;
+    for (int i = 0; i < 3; i++) {
+        if ((flags & (1u << i)) == 0)
+            continue;
+        if (a_PlayerGetProp_bldg && thiscall<int>(a_PlayerGetProp_bldg, p, tribe_logic::kOutfitterPropKeys[i]) != 0)
+            continue;
+        thiscall<void>(a_PlayerSetProp_bldg, p, tribe_logic::kOutfitterPropKeys[i], 1);
+    }
+}
+
+void sync_outfitter_flags_for_tier(uint32_t tier)
+{
+    if (!g_planner_totem_sync_fix)
+        return;
+    uint8_t flags = tribe_logic::outfitter_flags_for_tier(tier);
+    if (flags)
+        apply_local_outfitter_flags(flags);
+}
+
+static void read_totem_segments(void* tribe, std::vector<TotemSegRec>& out)
+{
+    out.clear();
+    if (!tribe || !skg::readable((const uint8_t*)tribe + 0x19D0, 4))
+        return;
+    void* totem = F<void*>(tribe, 0x19D0);
+    if (!totem || !skg::readable(totem, 0x140))
+        return;
+    uintptr_t k_beg = F<uintptr_t>(totem, 0x11C);
+    uintptr_t k_end = F<uintptr_t>(totem, 0x120);
+    if (!k_beg || k_end < k_beg || ((k_end - k_beg) % 4u) != 0u)
+        return;
+    size_t kn = std::min<size_t>((size_t)(k_end - k_beg) / 4u, tribe_logic::kMaxTotemSegments);
+    if (kn == 0 || !skg::readable((const void*)k_beg, kn * 4u))
+        return;
+    uintptr_t c_beg = F<uintptr_t>(totem, 0x130);
+    uintptr_t c_end = F<uintptr_t>(totem, 0x134);
+    size_t cn = (c_beg && c_end >= c_beg && ((c_end - c_beg) % 12u) == 0u) ? (size_t)(c_end - c_beg) / 12u : 0u;
+    if (cn > 0 && !skg::readable((const void*)c_beg, std::min(cn, kn) * 12u))
+        cn = 0;
+    const int* kinds = (const int*)k_beg;
+    for (size_t i = 0; i < kn; i++) {
+        TotemSegRec seg;
+        seg.kind = (uint8_t)std::clamp(kinds[i], 0, 1);
+        if (i < cn) {
+            const float* rgb = (const float*)(c_beg + i * 12u);
+            if (std::isfinite(rgb[0]) && std::isfinite(rgb[1]) && std::isfinite(rgb[2])) {
+                seg.r = std::clamp(rgb[0], 0.f, 1.f);
+                seg.g = std::clamp(rgb[1], 0.f, 1.f);
+                seg.b = std::clamp(rgb[2], 0.f, 1.f);
+            }
+        }
+        out.push_back(seg);
+    }
+}
+
+void planner_totem_host_tick(double now)
+{
+    if (!g_planner_totem_sync_fix || !is_host() || !active() || !C.sess || game::mode_id() != modes::kTribe)
+        return;
+    if (now - g_last_planner_poll < 1.0)
+        return;
+    g_last_planner_poll = now;
+
+    const bool rivals_on = tribe_rivals::active();
+    uint16_t tool_mask = rivals_on ? 0u : read_unlocked_tool_mask();
+    uint8_t outfitter = 0u;
+    if (!rivals_on) {
+        outfitter = read_local_outfitter_flags();
+        if (void* pt = player_tribe(); pt && skg::readable((const uint8_t*)pt + 0x38, 4))
+            outfitter |= tribe_logic::outfitter_flags_for_tier(F<uint32_t>(pt, 0x38));
+    }
+
+    std::vector<void*> ptribes;
+    if (rivals_on) {
+        for (uint8_t p = 0; p < 8; p++) {
+            if (void* t = tribe_rivals::tribe_of_player(p))
+                if (std::find(ptribes.begin(), ptribes.end(), t) == ptribes.end())
+                    ptribes.push_back(t);
+        }
+    } else if (void* pt = player_tribe()) {
+        ptribes.push_back(pt);
+    }
+
+    std::vector<TribeTotemSnap> snaps;
+    std::vector<uint8_t> counts;
+    for (void* t : ptribes) {
+        if (snaps.size() >= 8)
+            break;
+        TribeTotemSnap ts;
+        ts.pos = tribe_pos(t);
+        read_totem_segments(t, ts.segs);
+        counts.push_back((uint8_t)ts.segs.size());
+        snaps.push_back(std::move(ts));
+    }
+
+    bool changed = (tool_mask != g_last_sent_tool_mask) || (outfitter != g_last_sent_outfitter) ||
+                   (counts != g_last_sent_totem_counts);
+    if (!changed && now - g_last_planner_tx < 5.0)
+        return;
+    g_last_sent_tool_mask = tool_mask;
+    g_last_sent_outfitter = outfitter;
+    g_last_sent_totem_counts = counts;
+    g_last_planner_tx = now;
+
+    net::Writer w;
+    w.u8(tribe_logic::kAnimPlannerTotem);
+    w.u16(tool_mask);
+    w.u8(outfitter);
+    w.u8((uint8_t)snaps.size());
+    for (const auto& ts : snaps) {
+        w.f32(ts.pos.x);
+        w.f32(ts.pos.y);
+        w.f32(ts.pos.z);
+        w.u8((uint8_t)ts.segs.size());
+        for (const auto& seg : ts.segs) {
+            w.u8(seg.kind);
+            w.f32(seg.r);
+            w.f32(seg.g);
+            w.f32(seg.b);
+        }
+    }
+    for (const auto& pl : C.sess->players()) {
+        if (pl.id == C.sess->my_id())
+            continue;
+        if (changed)
+            C.sess->send_reliable_to(pl.id, net::MSG_TRIBE_ANIM, w);
+        else
+            C.sess->send_unreliable_to(pl.id, net::MSG_TRIBE_ANIM, w);
+    }
+}
+
+static void flush_planner_totem_task(void*)
+{
+    g_planner_totem_queued = false;
+    if (!g_planner_totem_sync_fix || !is_guest() || local_play() || game::mode_id() != modes::kTribe)
+        return;
+    PlannerTotemSnap snap = std::move(g_pending_planner_totem);
+    g_pending_planner_totem = PlannerTotemSnap{};
+
+    const bool rivals_on = tribe_rivals::active();
+    // 1. Earned tool rack unlocks (cTribeUI+0xA8) in Tribe Together
+    if (!rivals_on && a_TribeUIGet_bldg && a_ToolSetAt_bldg) {
+        void* ui = skg::cdecl_call<void*>(a_TribeUIGet_bldg);
+        if (ui && skg::readable((const uint8_t*)ui + 0xA8, 0x18)) {
+            uint16_t local_mask = read_unlocked_tool_mask();
+            uint32_t missing = tribe_logic::diff_tool_unlock_mask(snap.tool_mask, local_mask);
+            bool notify = g_tool_mask_initialized; // skip notify spam on initial mid-join catch-up
+            g_tool_mask_initialized = true;
+            for (int kind = 1; kind <= 9; kind++) {
+                if ((missing & (1u << (kind - 1))) == 0)
+                    continue;
+                if (notify && a_UnlockToolNotify_bldg)
+                    skg::cdecl_call<void>(a_UnlockToolNotify_bldg, kind);
+                int k = kind;
+                int* slot = thiscall<int*>(a_ToolSetAt_bldg, (uint8_t*)ui + 0xA8, &k);
+                if (slot)
+                    *slot = 1;
+            }
+        }
+    }
+
+    // 2. Outfitter upgrade flags (0x0575E6E1..3)
+    uint8_t want_outfitter = rivals_on ? 0u : snap.outfitter_flags;
+    if (void* pt = player_tribe(); pt && skg::readable((const uint8_t*)pt + 0x38, 4))
+        want_outfitter |= tribe_logic::outfitter_flags_for_tier(F<uint32_t>(pt, 0x38));
+    if (want_outfitter)
+        apply_local_outfitter_flags(want_outfitter);
+
+    // 3. 3D Totem Pole segments (tribe+0x19D0) for both Together and Rivals
+    if (!a_TotemAddSeg_bldg || snap.tribes.empty())
+        return;
+    auto local_tribes = all_tribes();
+    for (const auto& rec : snap.tribes) {
+        if (rec.segs.empty())
+            continue;
+        void* match = nullptr;
+        float best_d = 30.0f;
+        for (void* lt : local_tribes) {
+            float d = net::dist(tribe_pos(lt), rec.pos);
+            if (d < best_d) {
+                best_d = d;
+                match = lt;
+            }
+        }
+        if (!match || !skg::readable((const uint8_t*)match + 0x19D0, 4))
+            continue;
+        void* totem = F<void*>(match, 0x19D0);
+        if (!totem || !skg::readable(totem, 0x140))
+            continue;
+        std::vector<TotemSegRec> local_segs;
+        read_totem_segments(match, local_segs);
+        size_t to_add = tribe_logic::totem_segments_to_add(local_segs.size(), rec.segs.size());
+        for (size_t i = local_segs.size(); i < local_segs.size() + to_add && i < rec.segs.size(); i++) {
+            float rgb[3] = {rec.segs[i].r, rec.segs[i].g, rec.segs[i].b};
+            thiscall<void>(a_TotemAddSeg_bldg, totem, (int)rec.segs[i].kind, (const void*)rgb);
+        }
+    }
+}
+
+void on_planner_totem_msg(net::Reader& r)
+{
+    if (!g_planner_totem_sync_fix || !is_guest() || local_play() || game::mode_id() != modes::kTribe)
+        return;
+    PlannerTotemSnap snap;
+    snap.tool_mask = r.u16();
+    snap.outfitter_flags = r.u8();
+    uint8_t tn = r.u8();
+    if (!r.ok() || tn > 8)
+        return;
+    for (uint8_t i = 0; i < tn && r.ok(); i++) {
+        TribeTotemSnap ts;
+        ts.pos = {r.f32(), r.f32(), r.f32()};
+        uint8_t sn = r.u8();
+        if (!r.ok() || sn > tribe_logic::kMaxTotemSegments || !std::isfinite(ts.pos.x) || !std::isfinite(ts.pos.y) ||
+            !std::isfinite(ts.pos.z))
+            return;
+        for (uint8_t j = 0; j < sn && r.ok(); j++) {
+            TotemSegRec seg;
+            seg.kind = r.u8();
+            seg.r = r.f32();
+            seg.g = r.f32();
+            seg.b = r.f32();
+            if (!r.ok() || seg.kind > 1 || !std::isfinite(seg.r) || !std::isfinite(seg.g) || !std::isfinite(seg.b))
+                return;
+            ts.segs.push_back(seg);
+        }
+        snap.tribes.push_back(std::move(ts));
+    }
+    if (!r.ok() || !H)
+        return;
+    g_pending_planner_totem = std::move(snap);
+    if (!g_planner_totem_queued) {
+        g_planner_totem_queued = true;
+        H->run_outside_frame(flush_planner_totem_task, nullptr);
+    }
+}
+
 void buildings_init()
 {
+    a_TribeUIGet_bldg = H->sym("SporeCoop::cTribeUI_Get");           // BUG-2040
+    a_ToolSetAt_bldg = H->sym("SporeCoop::TribeToolSet_At");         // BUG-2040
+    a_UnlockToolNotify_bldg = H->sym("SporeCoop::Tribe_UnlockToolNotify"); // BUG-2040
+    a_TotemAddSeg_bldg = H->sym("SporeCoop::Totem_AddSegment");      // BUG-2040
+    a_PlayerGetProp_bldg = H->sym("SporeCoop::Player_GetProperty");  // BUG-2040
+    a_PlayerSetProp_bldg = H->sym("SporeCoop::Player_SetProperty");  // BUG-2040
     if (uintptr_t a = H->sym("SporeCoop::CommunityEditor_Drop")) // BUG-1662
         H->hook_create(M, (void*)a, (void*)h_CommunityEditorDrop, (void**)&o_CommunityEditorDrop);
     if (uintptr_t a = H->sym("SporeCoop::CommunityEditor_Rotate")) // BUG-1662

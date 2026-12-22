@@ -42,6 +42,20 @@ enum Kind : uint8_t {
     K_TRACKS = 16,     // the format of 15: the other playing tracks and the idle (BUG-1072)
     K_GAMEOVER = 20,   // u8 why (0: down): the host's game-over caption is up (BUG-0960, BUG-1081)
     K_HOST_PAUSE = 21, // u8 up: the host's game is paused (BUG-1086)
+    // Extended MSG_TRIBE_ANIM sub-kinds (22..33) are defined in tribe_logic.h and dispatched in tribe.cpp::on_message
+    // without changing this hash-locked header:
+    //   22 kAnimTribeSocial     (BUG-1561, BUG-2038 cd_pct tail, BUG-2041 target_tribe_pos tail)
+    //   23 kAnimPenEggs         (BUG-1660, BUG-2042 domesticated pet net IDs & wild taming relation tail)
+    //   24 kAnimToolPose        (BUG-1662)
+    //   25 kAnimTribeCombat     (BUG-1683, BUG-2038 cd_pct tail)
+    //   26 kAnimTribeTraps      (BUG-1643)
+    //   27 kAnimTribeProjectile (BUG-1855)
+    //   28 kAnimTribeEvent      (BUG-1855)
+    //   29 kAnimTribeMaxHp      (BUG-1856)
+    //   30 kAnimTribeSocialAudio(BUG-1986)
+    //   31 kAnimBuildingHp      (BUG-2039: host -> guest live hut & tool shack HP sync)
+    //   32 kAnimPlannerTotem    (BUG-2040: host -> guest Village Planner tool unlocks, totem segments, Outfitter flags)
+    //   33 kAnimRosterUi        (BUG-2041: host -> guest roster activity badge, in-combat glow, baby growth %)
 };
 
 // the kinds of the tribe members (npc.cpp's whitelist of 0.7.14); the NPC's own kinds of MSG_NPC_ANIM are 1 and 13

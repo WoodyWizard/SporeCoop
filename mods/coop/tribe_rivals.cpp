@@ -905,8 +905,11 @@ static void sync_tribe_hut_tier(void* t, uint8_t pid, int subjugated, bool updat
                    "tribe_rivals: synced player %u tribe %p hut tier %u -> %u (pop cap %d, subjugated=%d, BUG-1620/EXP-02)",
                    (unsigned)pid, t, cur, want, tribe_pop_cap(want), subjugated);
     }
-    if (update_hud)
+    if (update_hud) {
         sync_hud_pop_cap(t);
+        if (want > 0u)
+            tribe::sync_outfitter_flags_for_tier(want); // BUG-2040: sync Outfitter tier upgrade flags (0x575E6E1..3)
+    }
 }
 
 using PlannerUpdate_t = void(SK_THISCALL*)(void*, uint32_t, uint32_t);

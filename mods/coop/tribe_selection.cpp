@@ -169,6 +169,9 @@ static int SK_THISCALL h_SetSelected(void* spatial, int sel)
 static bool g_roster_sel_fix = true;
 COOP_FIX("tribe.roster_select_own", "BUG-1987", g_roster_sel_fix,
          "tribe: Select Entire Tribe toggles only own villagers and keeps partner roster cards visually deselected");
+bool g_roster_and_rings_ui_fix = true;
+COOP_FIX("tribe.roster_and_rings_ui", "BUG-2041", g_roster_and_rings_ui_fix,
+         "tribe: preserve partner under-attack card glow, sync Guest roster activity/combat/baby progress, and expand target rings");
 static uintptr_t a_TribeRosterPostCard = 0;
 static uintptr_t a_TerrainCursorGet_sel = 0;
 using TribeRosterSyncCard_t = void(SK_THISCALL*)(void*, void*);
@@ -182,8 +185,11 @@ static void SK_THISCALL h_TribeRosterSyncCard(void* roster, void* citizen)
         return;
     uint8_t me = C.sess->my_id();
     uint8_t owner = owner_of(citizen);
-    if (owner != 0xFF && owner != me && !can_share_chieftain(me, owner) && F<uint8_t>(citizen, kSelectedOff) == 0)
-        thiscall<void>(a_TribeRosterPostCard, roster, citizen, 0);
+    if (owner != 0xFF && owner != me && !can_share_chieftain(me, owner) && F<uint8_t>(citizen, kSelectedOff) == 0) {
+        bool in_combat = skg::readable((const uint8_t*)citizen + 0x629, 1) && F<uint8_t>(citizen, 0x629) != 0;
+        thiscall<void>(a_TribeRosterPostCard, roster, citizen,
+                       tribe_logic::roster_card_unselected_state(g_roster_and_rings_ui_fix, in_combat));
+    }
 }
 
 using TribeRosterHandleMsg_t = int(SK_THISCALL*)(void*, uint32_t, void*);
@@ -224,7 +230,9 @@ static int SK_THISCALL h_TribeRosterHandleMsg(void* self_plus_38, uint32_t msg_i
             for (void* fm : foreign_all) {
                 if (F<uint8_t>(fm, kSelectedOff) != 0)
                     vcall<int>((uint8_t*)fm + 0xC0, 0x54 / 4, 0);
-                thiscall<void>(a_TribeRosterPostCard, roster, fm, 0);
+                bool in_combat = skg::readable((const uint8_t*)fm + 0x629, 1) && F<uint8_t>(fm, 0x629) != 0;
+                thiscall<void>(a_TribeRosterPostCard, roster, fm,
+                               tribe_logic::roster_card_unselected_state(g_roster_and_rings_ui_fix, in_combat));
             }
             if (a_TerrainCursorGet_sel) {
                 if (void* tc = skg::cdecl_call<void*>(a_TerrainCursorGet_sel)) {
@@ -307,6 +315,156 @@ int give_selected(uint8_t to)
 
 void reset_own_sel_count() { g_own_sel_n = 0; }
 
+// ---------------- BUG-2041: Guest roster activity badges (0xCCA550), under-attack glow (+0x629), baby growth (0xCC5280) ----------------
+struct MirrorRosterUi {
+    uint8_t flags = 0;    // low 4 bits = activity, bit 4 = in_combat, bit 5 = is_baby
+    uint8_t baby_pct = 0; // 0..255
+};
+static std::unordered_map<uint16_t, MirrorRosterUi> g_mirror_roster_ui;
+static std::unordered_map<uint16_t, MirrorRosterUi> g_host_roster_sent;
+static double g_last_roster_ui_tx = 0.0;
+static double g_last_roster_ui_full = 0.0;
+LIFECYCLE_STATE(
+    "tribe.roster_ui_sync", lifecycle::kSession | lifecycle::kWorld, &g_roster_and_rings_ui_fix,
+    [] {
+        g_mirror_roster_ui.clear();
+        g_host_roster_sent.clear();
+        g_last_roster_ui_tx = 0.0;
+        g_last_roster_ui_full = 0.0;
+    },
+    []() -> size_t { return g_mirror_roster_ui.size() + g_host_roster_sent.size(); });
+
+using ActivityStatus_t = int(SK_STDCALL*)(void*);
+static ActivityStatus_t o_ActivityStatus = nullptr;
+static int SK_STDCALL h_ActivityStatus(void* citizen)
+{
+    if (g_roster_and_rings_ui_fix && is_guest() && active() && !local_play() && game::mode_id() == modes::kTribe &&
+        citizen) {
+        if (GEntry* g = gm_of(citizen); g && mirror_ok(*g)) {
+            if (auto it = g_mirror_roster_ui.find(g->id); it != g_mirror_roster_ui.end()) {
+                if (skg::readable((const uint8_t*)citizen + 0x629, 1))
+                    F<uint8_t>(citizen, 0x629) = tribe_logic::unpack_roster_in_combat(it->second.flags) ? 1u : 0u;
+                return tribe_logic::unpack_roster_activity(it->second.flags);
+            }
+        }
+    }
+    return o_ActivityStatus(citizen);
+}
+
+using BabyGrowth_t = float(SK_STDCALL*)(void*);
+static BabyGrowth_t o_BabyGrowth = nullptr;
+static float SK_STDCALL h_BabyGrowth(void* baby)
+{
+    if (g_roster_and_rings_ui_fix && is_guest() && active() && !local_play() && game::mode_id() == modes::kTribe &&
+        baby) {
+        if (GEntry* g = gm_of(baby); g && mirror_ok(*g)) {
+            if (auto it = g_mirror_roster_ui.find(g->id);
+                it != g_mirror_roster_ui.end() && tribe_logic::unpack_roster_is_baby(it->second.flags)) {
+                return tribe_logic::unpack_baby_growth_pct(it->second.baby_pct);
+            }
+        }
+    }
+    return o_BabyGrowth(baby);
+}
+
+static void host_send_roster_ui_tribe(void* t, uint8_t target_pid, bool full_refresh,
+                                      std::unordered_set<uint16_t>& seen_ids)
+{
+    if (!t || !C.sess)
+        return;
+    struct Rec {
+        uint16_t id;
+        uint8_t flags;
+        uint8_t baby_pct;
+    };
+    std::vector<Rec> batch;
+    for (void* c : members(t)) {
+        if (!c || game::is_dead(c))
+            continue;
+        HEntry* hm = hm_of(c);
+        if (!hm)
+            continue;
+        seen_ids.insert(hm->id);
+        int act = o_ActivityStatus ? o_ActivityStatus(c) : 0;
+        bool in_combat = skg::readable((const uint8_t*)c + 0x629, 1) && F<uint8_t>(c, 0x629) != 0;
+        bool is_baby = skg::readable((const uint8_t*)c + kAgeOff, 1) && F<uint8_t>(c, kAgeOff) == 0;
+        uint8_t baby_pct = 0u;
+        if (is_baby && o_BabyGrowth)
+            baby_pct = tribe_logic::pack_baby_growth_pct(o_BabyGrowth(c));
+        MirrorRosterUi cur{tribe_logic::pack_roster_ui_flags(act, in_combat, is_baby), baby_pct};
+        auto it = g_host_roster_sent.find(hm->id);
+        int baby_diff = (it != g_host_roster_sent.end()) ? ((int)cur.baby_pct - (int)it->second.baby_pct) : 0;
+        bool changed = (it == g_host_roster_sent.end()) || (it->second.flags != cur.flags) ||
+                       (is_baby && (baby_diff >= 2 || baby_diff <= -2));
+        if (changed)
+            g_host_roster_sent[hm->id] = cur;
+        if ((changed || full_refresh) && batch.size() < 64)
+            batch.push_back({hm->id, cur.flags, cur.baby_pct});
+    }
+    if (batch.empty())
+        return;
+    net::Writer w;
+    w.u8(tribe_logic::kAnimRosterUi);
+    w.u8((uint8_t)batch.size());
+    for (const auto& rec : batch) {
+        w.u16(rec.id);
+        w.u8(rec.flags);
+        w.u8(rec.baby_pct);
+    }
+    if (target_pid == 0xFFu) {
+        for (const auto& pl : C.sess->players())
+            if (pl.id != C.sess->my_id())
+                C.sess->send_unreliable_to(pl.id, net::MSG_TRIBE_ANIM, w);
+    } else {
+        C.sess->send_unreliable_to(target_pid, net::MSG_TRIBE_ANIM, w);
+    }
+}
+
+void roster_ui_host_tick(double now)
+{
+    if (!g_roster_and_rings_ui_fix || !is_host() || !active() || !C.sess || game::mode_id() != modes::kTribe)
+        return;
+    if (now - g_last_roster_ui_tx < 0.22)
+        return;
+    g_last_roster_ui_tx = now;
+    const bool full_refresh = (now - g_last_roster_ui_full >= 2.0);
+    if (full_refresh)
+        g_last_roster_ui_full = now;
+    std::unordered_set<uint16_t> seen_ids;
+    if (tribe_rivals::active()) {
+        for (const auto& pl : C.sess->players()) {
+            if (pl.id == 0 || pl.id >= 8)
+                continue;
+            host_send_roster_ui_tribe(tribe_rivals::tribe_of_player(pl.id), pl.id, full_refresh, seen_ids);
+        }
+    } else {
+        host_send_roster_ui_tribe(player_tribe(), 0xFFu, full_refresh, seen_ids);
+    }
+    for (auto it = g_host_roster_sent.begin(); it != g_host_roster_sent.end();)
+        it = seen_ids.count(it->first) ? std::next(it) : g_host_roster_sent.erase(it);
+}
+
+void on_roster_ui_msg(net::Reader& r)
+{
+    if (!g_roster_and_rings_ui_fix || !is_guest() || local_play() || game::mode_id() != modes::kTribe)
+        return;
+    uint8_t n = r.u8();
+    if (!r.ok() || n > 64)
+        return;
+    for (uint8_t i = 0; i < n && r.ok(); i++) {
+        uint16_t id = r.u16();
+        uint8_t flags = r.u8();
+        uint8_t baby_pct = r.u8();
+        if (!r.ok())
+            return;
+        g_mirror_roster_ui[id] = {flags, baby_pct};
+        if (void* m = member_mirror(id);
+            m && game::listed(m, kMemberNoun) && skg::readable((const uint8_t*)m + 0x629, 1)) {
+            F<uint8_t>(m, 0x629) = tribe_logic::unpack_roster_in_combat(flags) ? 1u : 0u;
+        }
+    }
+}
+
 void selection_init()
 {
     H->hook_create(M, (void*)a_SetSelected, (void*)h_SetSelected, (void**)&o_SetSelected);
@@ -316,6 +474,10 @@ void selection_init()
         H->hook_create(M, (void*)a, (void*)h_TribeRosterSyncCard, (void**)&o_TribeRosterSyncCard);
     if (uintptr_t a = H->sym("SporeCoop::TribeRoster_HandleMessage")) // BUG-1987
         H->hook_create(M, (void*)a, (void*)h_TribeRosterHandleMsg, (void**)&o_TribeRosterHandleMsg);
+    if (uintptr_t a = H->sym("SporeCoop::TribeRoster_ActivityStatus")) // BUG-2041
+        H->hook_create(M, (void*)a, (void*)h_ActivityStatus, (void**)&o_ActivityStatus);
+    if (uintptr_t a = H->sym("SporeCoop::TribeBaby_GrowthProgress")) // BUG-2041
+        H->hook_create(M, (void*)a, (void*)h_BabyGrowth, (void**)&o_BabyGrowth);
 }
 
 } // namespace tribe

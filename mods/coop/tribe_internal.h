@@ -258,6 +258,7 @@ struct GuestMirrors {
 
 extern GuestMirrors g_guest;
 bool mirror_ok(const GEntry& e);
+GEntry* gm_of(const void* c);
 
 // BUG-0685: a guest's log says when a member mirror goes and why one is not made again (at most kMirrorLogMax lines;
 // a mirror's "not made" line only when its reason changes)
@@ -332,6 +333,8 @@ struct Ring {
     std::vector<uint16_t> ids;
     double since = 0;
     uint32_t serial = 0; // BUG-0951
+    uint32_t noun = 0;   // BUG-2041: target noun id (citizen, animal, hut, tool, food, etc.)
+    int kind = 0;        // BUG-2041: TribeTargetRing_Draw ring kind (0 = combat/order, 2 = social)
 };
 
 extern Ring g_ring;
@@ -914,11 +917,19 @@ void foreign_note_tick(double now);
 bool can_share_chieftain(uint8_t me, uint8_t target_owner);
 void drop_foreign_selection();
 void reset_own_sel_count();
+void roster_ui_host_tick(double now); // BUG-2041
+void on_roster_ui_msg(net::Reader& r); // BUG-2041
+extern bool g_roster_and_rings_ui_fix; // BUG-2041
 extern uint32_t g_foreign_clicks, g_foreign_told, g_unselected;
 
 // tribe_buildings.cpp
 void buildings_init();
 void on_tool_pose_msg(net::Reader& r);
+void building_hp_host_tick(double now); // BUG-2039
+void on_building_hp_msg(net::Reader& r); // BUG-2039
+void planner_totem_host_tick(double now); // BUG-2040
+void on_planner_totem_msg(net::Reader& r); // BUG-2040
+void sync_outfitter_flags_for_tier(uint32_t tier); // BUG-2040
 void frame_tool_run();
 std::string stable_player_key(uint8_t pid);
 extern std::unordered_map<uint8_t, double> g_tool_owner_notice_at;
@@ -953,6 +964,8 @@ void tribe_social_clear(bool hide_ui);
 void tribe_social_host_tick(double now);
 void tribe_social_guest_tick(double now);
 void tribe_combat_host_tick(double now);
+void tribe_ability_cd_tick(double now); // BUG-2038
+bool guest_social_ring_target(net::Vec3& out_tribe_pos, void*& out_selected_perf); // BUG-2041
 void on_tribe_social_msg(net::Reader& r);
 void on_tribe_combat_msg(net::Reader& r);
 std::string guest_consequence_status();
