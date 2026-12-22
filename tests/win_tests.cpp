@@ -2229,6 +2229,135 @@ static void test_loader_cyrillic_spaces_and_security()
     }
 }
 
+struct StackGuaranteeResult {
+    BOOL q0 = FALSE;
+    BOOL set_ok = FALSE;
+    BOOL q1 = FALSE;
+    BOOL q2 = FALSE;
+    ULONG before = 0;
+    ULONG prev_on_set = 0;
+    ULONG actual = 0;
+    ULONG actual2 = 0;
+};
+
+static DWORD WINAPI stack_guarantee_worker(void* arg)
+{
+    auto* r = (StackGuaranteeResult*)arg;
+    r->q0 = SetThreadStackGuarantee(&r->before);
+    ULONG req = 16u * 1024u;
+    r->set_ok = SetThreadStackGuarantee(&req);
+    r->prev_on_set = req;
+    r->q1 = SetThreadStackGuarantee(&r->actual);
+    r->q2 = SetThreadStackGuarantee(&r->actual2);
+    return 0;
+}
+
+static int clamp_stack_guarantee_kb(int v)
+{
+    if (v < 0)
+        return 0;
+    if (v > 64)
+        return 64;
+    return v;
+}
+
+// Native Windows coverage (BUG-2010 / BUG-0246):
+// (a) SetThreadStackGuarantee query + 16 KB apply + 0..64 KB config clamp behavior on Windows,
+// (b) non-ASCII / Cyrillic + space directory path handling in slotfs and inifile (UTF-8 <-> UTF-16 roundtrip).
+static void test_native_win_stack_and_unicode_paths()
+{
+    printf("win: SetThreadStackGuarantee 16 KB clamp & Cyrillic/space slotfs/inifile UTF-8<->UTF-16 roundtrip\n");
+
+    // (a) Clamp and INI config roundtrip + real Win32 SetThreadStackGuarantee behavior on a worker thread
+    std::wstring dir = fresh_dir(L"\u0418\u0433\u0440\u044b Spore \u041f\u0440\u043e\u0432\u0435\u0440\u043a\u0430");
+    std::wstring ini_dir = dir + L"\\mods \u043f\u0430\u043f\u043a\u0430";
+    CreateDirectoryW(ini_dir.c_str(), nullptr);
+    std::wstring ini = ini_dir + L"\\sporekit.ini";
+
+    CHECK(clamp_stack_guarantee_kb(skini::read_int(ini, "sporekit", "stack_guarantee_kb", 16)) == 16);
+    CHECK(skini::write_str(ini, "sporekit", "stack_guarantee_kb", "-8"));
+    CHECK(clamp_stack_guarantee_kb(skini::read_int(ini, "sporekit", "stack_guarantee_kb", 16)) == 0);
+    CHECK(skini::write_str(ini, "sporekit", "stack_guarantee_kb", "0"));
+    CHECK(clamp_stack_guarantee_kb(skini::read_int(ini, "sporekit", "stack_guarantee_kb", 16)) == 0);
+    CHECK(skini::write_str(ini, "sporekit", "stack_guarantee_kb", "16"));
+    CHECK(clamp_stack_guarantee_kb(skini::read_int(ini, "sporekit", "stack_guarantee_kb", 16)) == 16);
+    CHECK(skini::write_str(ini, "sporekit", "stack_guarantee_kb", "128"));
+    CHECK(clamp_stack_guarantee_kb(skini::read_int(ini, "sporekit", "stack_guarantee_kb", 16)) == 64);
+
+    StackGuaranteeResult sr;
+    HANDLE th = CreateThread(nullptr, 0, stack_guarantee_worker, &sr, 0, nullptr);
+    CHECK(th != nullptr);
+    if (th) {
+        CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0);
+        CloseHandle(th);
+    }
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    bool is_wine = ntdll && GetProcAddress(ntdll, "wine_get_version") != nullptr;
+    printf("  SetThreadStackGuarantee (%s): q0=%d before=%lu set_ok=%d prev=%lu q1=%d actual=%lu q2=%d actual2=%lu\n",
+           is_wine ? "wine" : "windows", (int)sr.q0, (unsigned long)sr.before, (int)sr.set_ok,
+           (unsigned long)sr.prev_on_set, (int)sr.q1, (unsigned long)sr.actual, (int)sr.q2,
+           (unsigned long)sr.actual2);
+    if (!is_wine) {
+        ULONG lo = sr.before > 16u * 1024u ? sr.before : 16u * 1024u;
+        ULONG hi = sr.before > 64u * 1024u ? sr.before : 64u * 1024u;
+        CHECK(sr.q0 != FALSE && sr.set_ok != FALSE && sr.q1 != FALSE && sr.q2 != FALSE);
+        CHECK(sr.actual >= lo && sr.actual <= hi);
+        CHECK(sr.actual2 == sr.actual);
+    } else if (sr.set_ok && sr.q1 && sr.actual > 0) {
+        CHECK(sr.actual >= 16u * 1024u);
+        if (sr.q2)
+            CHECK(sr.actual2 == sr.actual);
+    }
+
+    // (b) Non-ASCII / Cyrillic + space directory path handling in inifile and slotfs (UTF-8 <-> UTF-16 roundtrip)
+    std::string dir_u8 = slotfs::narrow(dir);
+    CHECK(!dir_u8.empty());
+    CHECK(slotfs::widen(dir_u8) == dir);
+    std::wstring deep_sample = dir + L"\\\u041f\u0430\u043f\u043a\u0430 \u0416\u0438\u0437\u043d\u044c\\J\u00f6rg \u592a\u90ce.spo";
+    CHECK(slotfs::widen(slotfs::narrow(deep_sample)) == deep_sample);
+
+    const char* host_u8 = "\xD0\x98\xD0\xB3\xD1\x80\xD0\xBE\xD0\xBA \xD0\x9E\xD0\xB4\xD0\xB8\xD0\xBD"; // "Игрок Один"
+    const char* planet_u8 = "\xD0\x97\xD0\xB5\xD0\xBC\xD0\xBB\xD1\x8F \xD0\x9D\xD0\xBE\xD0\xB2\xD0\xB0\xD1\x8F"; // "Земля Новая"
+    std::string planet_spo_u8 = std::string(planet_u8) + ".spo";
+
+    CHECK(skini::write_str(ini, "coop", "name", host_u8));
+    CHECK(skini::read_str(ini, "coop", "name", "") == host_u8);
+    CHECK(skini::read_int(ini, "sporekit", "stack_guarantee_kb", 0) == 128);
+
+    std::wstring games = dir + L"\\Games";
+    CreateDirectoryW(games.c_str(), nullptr);
+    std::string err, note;
+    std::wstring slot = slotfs::pick(games, L"", host_u8, planet_u8, planet_spo_u8, true, note);
+    CHECK(!slot.empty());
+    CHECK(slotfs::widen(slotfs::narrow(slot)) == slot);
+
+    auto w = world(planet_u8, "CYRILLIC_PAYLOAD_1");
+    w.push_back({"sub/\xD0\xB4\xD0\xB0\xD0\xBD\xD0\xBD\xD1\x8B\xD0\xB5 1.pkp", {'O', 'K', '1'}});
+    CHECK(wr(slot, w, host_u8, planet_u8, 0x2010u, err));
+    CHECK(exists(slot + L"\\sporecoop.txt"));
+    CHECK(exists(slot + L"\\" + slotfs::widen(planet_spo_u8)));
+
+    slotfs::Marker m = slotfs::marker(slot);
+    CHECK(m.coop && m.host == host_u8 && m.planet == planet_u8);
+
+    std::vector<slotfs::File> collected;
+    err.clear();
+    CHECK(slotfs::collect(slot, collected, err));
+    CHECK(collected.size() == 4);
+    bool got_spo = false, got_sub_cyr = false;
+    for (const auto& f : collected) {
+        if (f.rel == planet_spo_u8 && std::string(f.data.begin(), f.data.end()) == "CYRILLIC_PAYLOAD_1")
+            got_spo = true;
+        if (f.rel == "sub/\xD0\xB4\xD0\xB0\xD0\xBD\xD0\xBD\xD1\x8B\xD0\xB5 1.pkp" &&
+            std::string(f.data.begin(), f.data.end()) == "OK1")
+            got_sub_cyr = true;
+    }
+    CHECK(got_spo && got_sub_cyr);
+
+    std::wstring slot_again = slotfs::pick(games, L"", host_u8, planet_u8, planet_spo_u8, true, note);
+    CHECK(lower(slot_again) == lower(slot));
+}
+
 int main(int argc, char** argv)
 {
     for (int i = 1; i < argc; i++) {
@@ -2339,6 +2468,7 @@ int main(int argc, char** argv)
     test_setup_retry();
     test_version_picker();
     test_loader_cyrillic_spaces_and_security();
+    test_native_win_stack_and_unicode_paths();
     rmtree(g_tmp);
     printf(g_fail ? "FAILED (%d)\n" : "ALL OK\n", g_fail);
     return g_fail ? 1 : 0;

@@ -1446,20 +1446,47 @@ void diag_install()
     // Preload dbghelp.dll once at boot so write_minidump() never takes the Loader Lock during a crash (BUG-1757).
     g_dbghelp = LoadLibraryW(L"dbghelp.dll");
     g_minidump_fn = g_dbghelp ? (MiniDumpWriteDump_t)(void*)GetProcAddress(g_dbghelp, "MiniDumpWriteDump") : nullptr;
-    // BUG-0056: the stack overflow reporter waits from now on; the game's main thread keeps 64 KB
-    // for the exception dispatch and the filter after an overflow (Windows; Wine may ignore it)
+    // BUG-0056 / BUG-0246 / BUG-2010: the stack overflow reporter waits from now on; keep a
+    // configurable stack guarantee on the main thread (default 16 KB, 0 = do not call, clamped 0..64 KB).
     g_so_go = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_so_done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (g_so_go && g_so_done)
         CloseHandle(CreateThread(nullptr, 0, so_report_thread, nullptr, 0, nullptr));
-    ULONG guarantee = 64 * 1024;
-    SetThreadStackGuarantee(&guarantee);
-    // BUG-0246: the guarantee is taken from the main thread's reserve (1 MB in both GOG builds, so
-    // 6 %); logged so a player's log shows it next to a stack overflow, if one is ever reported
-    if (auto* dos = (IMAGE_DOS_HEADER*)GetModuleHandleW(nullptr))
-        if (auto* nt = (IMAGE_NT_HEADERS32*)((uint8_t*)dos + dos->e_lfanew); nt->Signature == IMAGE_NT_SIGNATURE)
-            logf(&g_kit_mod, SK_INFO, "main thread stack: reserve %lu KB, guarantee %lu KB",
-                 (unsigned long)(nt->OptionalHeader.SizeOfStackReserve / 1024), 64ul); // guarantee: the old value now
+    int want_kb = ini_int(mods_dirw() + L"\\sporekit.ini", "sporekit", "stack_guarantee_kb", 16);
+    if (want_kb < 0)
+        want_kb = 0;
+    if (want_kb > 64)
+        want_kb = 64;
+    BOOL set_ok = TRUE;
+    DWORD set_err = 0;
+    ULONG actual = 0;
+    BOOL query_ok = FALSE;
+    if (want_kb > 0) {
+        ULONG guarantee = (ULONG)want_kb * 1024u;
+        set_ok = SetThreadStackGuarantee(&guarantee);
+        if (!set_ok)
+            set_err = GetLastError();
+        query_ok = SetThreadStackGuarantee(&actual);
+    }
+    if (auto* dos = (IMAGE_DOS_HEADER*)GetModuleHandleW(nullptr)) {
+        if (auto* nt = (IMAGE_NT_HEADERS32*)((uint8_t*)dos + dos->e_lfanew); nt->Signature == IMAGE_NT_SIGNATURE) {
+            unsigned long reserve_kb = (unsigned long)(nt->OptionalHeader.SizeOfStackReserve / 1024);
+            if (want_kb == 0) {
+                logf(&g_kit_mod, SK_INFO,
+                     "main thread stack: reserve %lu KB, guarantee unchanged (stack_guarantee_kb=0)", reserve_kb);
+            } else if (!set_ok) {
+                logf(&g_kit_mod, SK_WARN,
+                     "main thread stack: reserve %lu KB, requested guarantee %d KB failed (err %lu), actual %lu KB",
+                     reserve_kb, want_kb, (unsigned long)set_err, query_ok ? (unsigned long)(actual / 1024) : 0ul);
+            } else if (query_ok) {
+                logf(&g_kit_mod, SK_INFO, "main thread stack: reserve %lu KB, guarantee %lu KB (requested %d KB)",
+                     reserve_kb, (unsigned long)(actual / 1024), want_kb);
+            } else {
+                logf(&g_kit_mod, SK_INFO, "main thread stack: reserve %lu KB, guarantee unknown (requested %d KB)",
+                     reserve_kb, want_kb);
+            }
+        }
+    }
     diag_prune_logs(); // BUG-0137: piles of earlier versions
 }
 

@@ -278,6 +278,13 @@ void watchdog_stack_here()
 static bool g_dialog_test_report; // tests (kit.test.dialog report): the report also for a box that is not the runtime's
 void watchdog_dialog_test_report(bool on) { g_dialog_test_report = on; }
 
+static bool main_has_visible_dialog()
+{
+    HWND dlg = nullptr;
+    EnumThreadWindows(main_thread_id(), find_dialog, (LPARAM)&dlg);
+    return dlg != nullptr;
+}
+
 // the visible dialog of the main thread, if any: logged with its text and the thread's stack; true when there was one
 static bool note_dialog(DWORD stalled_ms)
 {
@@ -370,6 +377,10 @@ static DWORD WINAPI watchdog_thread(void*)
             }
         }
         if (!dumped && now - stall_from > limit) {
+            // BUG-2010: never SuspendThread + GetThreadContext while a #32770 modal/startup dialog
+            // is open on the main thread (Wine/Proton deadlocks inside nested dialog message loops).
+            if (dialog_noted || main_has_visible_dialog())
+                continue;
             if (frame_index() > 0) {
                 HWND w = (HWND)game_window();
                 if (!w || IsIconic(w) || GetForegroundWindow() != w)

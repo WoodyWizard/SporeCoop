@@ -210,15 +210,34 @@ using namespace sk;
 // ---- a packed exe (Steam DRM): the game-specific part of the boot waits for the unpacked code ----
 // The loader runs the boot at the exe's entry point, which in a SteamStub exe is the unpacker in
 // .bind: the game's .text is still encrypted there. The first call the game's own CRT start code
-// makes (__security_init_cookie: GetSystemTimeAsFileTime; GetStartupInfoW as a second chance),
+// makes (__security_init_cookie: GetSystemTimeAsFileTime; GetStartupInfoA as a second chance),
 // coming from .text, is after the unpacking and before anything of the game runs: the symbols
 // are checked and loaded there, then the lifecycle hooks and the mods (docs/05-re-notes.md 5.1.2).
+// BUG-2008: Spore imports GetStartupInfoA (not W), and Win10/11 / Proton Experimental forward
+// kernel32 exports to kernelbase.dll, so watch both modules independently and clean up once done.
 static std::atomic<bool> g_late_done{false};
 static uintptr_t g_text_lo, g_text_hi;
 using GetSystemTimeAsFileTime_t = void(WINAPI*)(LPFILETIME);
-using GetStartupInfoW_t = void(WINAPI*)(LPSTARTUPINFOW);
-static GetSystemTimeAsFileTime_t o_GetSystemTimeAsFileTime;
-static GetStartupInfoW_t o_GetStartupInfoW;
+using GetStartupInfoA_t = void(WINAPI*)(LPSTARTUPINFOA);
+static GetSystemTimeAsFileTime_t o_GetSystemTimeAsFileTime_k32;
+static GetSystemTimeAsFileTime_t o_GetSystemTimeAsFileTime_kb;
+static GetStartupInfoA_t o_GetStartupInfoA_k32;
+static GetStartupInfoA_t o_GetStartupInfoA_kb;
+static void* g_late_targets[4];
+static int g_late_target_count;
+
+static void late_boot_remove()
+{
+    // hook_remove parks each stub back to its trampoline (BUG-0202) without freeing trampolines,
+    // so unhooking inside the active detour is safe while o_* stays valid for the current call.
+    for (int i = 0; i < g_late_target_count; i++) {
+        if (g_late_targets[i]) {
+            hook_remove(&g_kit_mod, g_late_targets[i]);
+            g_late_targets[i] = nullptr;
+        }
+    }
+    g_late_target_count = 0;
+}
 
 static void late_boot(uintptr_t caller)
 {
@@ -226,6 +245,7 @@ static void late_boot(uintptr_t caller)
         return;
     if (g_late_done.exchange(true, std::memory_order_acq_rel))
         return;
+    late_boot_remove();
     SKLOG(SK_INFO, "the game's code runs (first call from 0x%08X): the game-specific boot", (unsigned)caller);
     watchdog_mark("symbols");
     if (symbols_pending())
@@ -238,16 +258,28 @@ static void late_boot(uintptr_t caller)
     SKLOG(SK_INFO, "late boot complete");
 }
 
-static void WINAPI h_GetSystemTimeAsFileTime(LPFILETIME ft)
+static void WINAPI h_GetSystemTimeAsFileTime_k32(LPFILETIME ft)
 {
     late_boot((uintptr_t)__builtin_return_address(0));
-    o_GetSystemTimeAsFileTime(ft);
+    o_GetSystemTimeAsFileTime_k32(ft);
 }
 
-static void WINAPI h_GetStartupInfoW(LPSTARTUPINFOW si)
+static void WINAPI h_GetSystemTimeAsFileTime_kb(LPFILETIME ft)
 {
     late_boot((uintptr_t)__builtin_return_address(0));
-    o_GetStartupInfoW(si);
+    o_GetSystemTimeAsFileTime_kb(ft);
+}
+
+static void WINAPI h_GetStartupInfoA_k32(LPSTARTUPINFOA si)
+{
+    late_boot((uintptr_t)__builtin_return_address(0));
+    o_GetStartupInfoA_k32(si);
+}
+
+static void WINAPI h_GetStartupInfoA_kb(LPSTARTUPINFOA si)
+{
+    late_boot((uintptr_t)__builtin_return_address(0));
+    o_GetStartupInfoA_kb(si);
 }
 
 static bool late_boot_install()
@@ -261,21 +293,33 @@ static bool late_boot_install()
             g_text_hi = g_text_lo + sec[i].Misc.VirtualSize;
         }
     HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
-    void* a = k32 ? (void*)GetProcAddress(k32, "GetSystemTimeAsFileTime") : nullptr;
-    void* b = k32 ? (void*)GetProcAddress(k32, "GetStartupInfoW") : nullptr;
-    bool ok = false;
-    if (g_text_lo && a && b) {
-        if (hook_create(&g_kit_mod, a, (void*)h_GetSystemTimeAsFileTime, (void**)&o_GetSystemTimeAsFileTime) == 0) {
-            if (hook_create(&g_kit_mod, b, (void*)h_GetStartupInfoW, (void**)&o_GetStartupInfoW) == 0) {
-                ok = true;
-            } else {
-                hook_remove(&g_kit_mod, a);
-            }
-        }
+    HMODULE kb = GetModuleHandleW(L"kernelbase.dll");
+    void* t_k32 = k32 ? (void*)GetProcAddress(k32, "GetSystemTimeAsFileTime") : nullptr;
+    void* t_kb = kb ? (void*)GetProcAddress(kb, "GetSystemTimeAsFileTime") : nullptr;
+    void* s_k32 = k32 ? (void*)GetProcAddress(k32, "GetStartupInfoA") : nullptr;
+    void* s_kb = kb ? (void*)GetProcAddress(kb, "GetStartupInfoA") : nullptr;
+    g_late_target_count = 0;
+    auto try_hook = [&](void* target, void* detour, void** orig) {
+        if (!target || g_late_target_count >= 4)
+            return;
+        for (int i = 0; i < g_late_target_count; i++)
+            if (g_late_targets[i] == target)
+                return;
+        if (hook_create(&g_kit_mod, target, detour, orig) == 0)
+            g_late_targets[g_late_target_count++] = target;
+    };
+    if (g_text_lo) {
+        try_hook(t_k32, (void*)h_GetSystemTimeAsFileTime_k32, (void**)&o_GetSystemTimeAsFileTime_k32);
+        if (t_kb && t_kb != t_k32)
+            try_hook(t_kb, (void*)h_GetSystemTimeAsFileTime_kb, (void**)&o_GetSystemTimeAsFileTime_kb);
+        try_hook(s_k32, (void*)h_GetStartupInfoA_k32, (void**)&o_GetStartupInfoA_k32);
+        if (s_kb && s_kb != s_k32)
+            try_hook(s_kb, (void*)h_GetStartupInfoA_kb, (void**)&o_GetStartupInfoA_kb);
     }
-    SKLOG(ok ? SK_INFO : SK_ERROR, "late boot: %s (game code 0x%08X..0x%08X)",
-          ok ? "waiting for the game's first call" : "cannot watch for the game's code", (unsigned)g_text_lo,
-          (unsigned)g_text_hi);
+    bool ok = g_late_target_count > 0;
+    SKLOG(ok ? SK_INFO : SK_ERROR, "late boot: %s (%d hooks, game code 0x%08X..0x%08X)",
+          ok ? "waiting for the game's first call" : "cannot watch for the game's code", g_late_target_count,
+          (unsigned)g_text_lo, (unsigned)g_text_hi);
     return ok;
 }
 

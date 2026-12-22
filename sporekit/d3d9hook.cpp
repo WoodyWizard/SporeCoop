@@ -15,8 +15,12 @@
 namespace sk {
 
 typedef IDirect3D9*(WINAPI* Direct3DCreate9_t)(UINT);
+typedef HRESULT(WINAPI* Direct3DCreate9Ex_t)(UINT, IDirect3D9Ex**);
 typedef HRESULT(WINAPI* CreateDevice_t)(IDirect3D9*, UINT, D3DDEVTYPE, HWND, DWORD,
                                         D3DPRESENT_PARAMETERS*, IDirect3DDevice9**);
+typedef HRESULT(WINAPI* CreateDeviceEx_t)(IDirect3D9Ex*, UINT, D3DDEVTYPE, HWND, DWORD,
+                                          D3DPRESENT_PARAMETERS*, D3DDISPLAYMODEEX*,
+                                          IDirect3DDevice9Ex**);
 typedef HRESULT(WINAPI* Present_t)(IDirect3DDevice9*, const RECT*, const RECT*, HWND,
                                    const RGNDATA*);
 typedef HRESULT(WINAPI* Reset_t)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
@@ -24,12 +28,80 @@ typedef HRESULT(WINAPI* SetTransform_t)(IDirect3DDevice9*, D3DTRANSFORMSTATETYPE
 typedef HRESULT(WINAPI* SwapPresent_t)(IDirect3DSwapChain9*, const RECT*, const RECT*, HWND,
                                        const RGNDATA*, DWORD);
 
+// BUG-2009: track multiple distinct vtable function pointers (up to 8) so an overlay/wrapper
+// probe vtable never blocks hooking Spore's real HAL device vtable, and each detour dispatches
+// to the matching trampoline for its object's vtable.
+template <typename Fn>
+struct VtableHookList {
+    struct Slot {
+        void* target;
+        Fn orig;
+    };
+    static constexpr int kMax = 8;
+    Slot slots[kMax]{};
+    std::atomic<int> count{0};
+
+    bool any() const
+    {
+        int n = count.load(std::memory_order_acquire);
+        for (int i = 0; i < n; i++)
+            if (slots[i].orig)
+                return true;
+        return false;
+    }
+
+    Fn find(void* target) const
+    {
+        int n = count.load(std::memory_order_acquire);
+        Fn fallback = nullptr;
+        for (int i = 0; i < n; i++) {
+            if (!slots[i].orig)
+                continue;
+            if (slots[i].target == target)
+                return slots[i].orig;
+            if (!fallback)
+                fallback = slots[i].orig;
+        }
+        return fallback;
+    }
+
+    // Caller must hold g_d3d_mu.
+    bool ensure(void* target, void* detour, const char* note_name = nullptr)
+    {
+        if (!target)
+            return false;
+        int n = count.load(std::memory_order_relaxed);
+        for (int i = 0; i < n; i++)
+            if (slots[i].target == target && slots[i].orig)
+                return true;
+        if (n >= kMax) {
+            SKLOG(SK_WARN, "d3d9: hook table full for %s (%p)", note_name ? note_name : "vtable", target);
+            return false;
+        }
+        if (note_name)
+            d3d9_note_function(note_name, target);
+        slots[n].target = target;
+        slots[n].orig = nullptr;
+        count.store(n + 1, std::memory_order_release);
+        if (hook_create(&g_kit_mod, target, detour, (void**)&slots[n].orig) != 0) {
+            count.store(n, std::memory_order_release);
+            slots[n].target = nullptr;
+            slots[n].orig = nullptr;
+            return false;
+        }
+        return true;
+    }
+};
+
+static std::mutex g_d3d_mu; // protects Create9 / CreateDevice / hook_device state (never held across orig calls)
 static Direct3DCreate9_t o_Direct3DCreate9;
-static CreateDevice_t o_CreateDevice;
-static Present_t o_Present;
-static Reset_t o_Reset;
-static SwapPresent_t o_SwapPresent;
-static SetTransform_t o_SetTransform;
+static Direct3DCreate9Ex_t o_Direct3DCreate9Ex;
+static VtableHookList<CreateDevice_t> g_create_device_hooks;
+static VtableHookList<CreateDeviceEx_t> g_create_device_ex_hooks;
+static VtableHookList<Present_t> g_present_hooks;
+static VtableHookList<Reset_t> g_reset_hooks;
+static VtableHookList<SwapPresent_t> g_swappresent_hooks;
+static VtableHookList<SetTransform_t> g_settransform_hooks;
 
 static IDirect3DDevice9* g_dev;
 static HWND g_hwnd;
@@ -527,14 +599,15 @@ static uint32_t g_frames_cut;
 static uintptr_t g_present_sp;
 static DWORD g_present_tid;
 static uint32_t g_presents_cut;
-static IDirect3DSurface9 *g_ov_bb, *g_ov_rt; // the overlay pass's back buffer and the game's render target
-static bool g_ov_scene;                      // the overlay pass's BeginScene is open
-static int g_present_fault;                  // tests (kit.test.presentfault): 1 inside Present, 2 in the overlay pass
+static IDirect3DSurface9 *g_ov_bb, *g_ov_rt, *g_ov_ds; // overlay back buffer, saved RT and saved DS
+static bool g_ov_ds_saved;                             // true when g_ov_ds holds the game's previous DS
+static bool g_ov_scene;                                // the overlay pass's BeginScene is open
+static int g_present_fault;                            // tests (kit.test.presentfault): 1 inside Present, 2 in the overlay pass
 static uint32_t g_overlay_cuts;
 
 static void overlay_cut_off()
 {
-    if (!g_ov_bb && !g_ov_rt && !g_ov_scene && !g_ov_sb_saved)
+    if (!g_ov_bb && !g_ov_rt && !g_ov_ds && !g_ov_ds_saved && !g_ov_scene && !g_ov_sb_saved)
         return;
     g_overlay_cuts++;
     SKLOG(SK_WARN, "overlay: the overlay pass was cut off by a fault (%u so far): its surfaces are released (BUG-1024)",
@@ -549,11 +622,16 @@ static void overlay_cut_off()
         g_dev->EndScene();
     if (g_dev && (g_ov_rt || g_ov_bb))
         g_dev->SetRenderTarget(0, g_ov_rt ? g_ov_rt : g_ov_bb);
+    if (g_dev && g_ov_ds_saved)
+        g_dev->SetDepthStencilSurface(g_ov_ds);
+    if (g_ov_ds)
+        g_ov_ds->Release();
     if (g_ov_rt)
         g_ov_rt->Release();
     if (g_ov_bb)
         g_ov_bb->Release();
-    g_ov_rt = g_ov_bb = nullptr;
+    g_ov_ds = g_ov_rt = g_ov_bb = nullptr;
+    g_ov_ds_saved = false;
     g_ov_scene = false;
 }
 
@@ -672,15 +750,21 @@ static void on_frame_begin_present()
     // overlay pass (BUG-1791 VIS-05: skip while device is lost; VIS-06: run even if !g_font so overlay_tris still work)
     if (g_dev && g_dev->TestCooperativeLevel() == D3D_OK) {
         font_ensure();
-        IDirect3DSurface9 *bb = nullptr, *old_rt = nullptr;
+        IDirect3DSurface9 *bb = nullptr, *old_rt = nullptr, *prev_ds = nullptr;
         if (SUCCEEDED(g_dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb))) {
             refresh_bb_size(bb);
             g_dev->GetRenderTarget(0, &old_rt);
+            // BUG-2009: unbind any active depth-stencil while drawing onto the backbuffer so a
+            // smaller shadow/RTT depth-stencil never violates D3D9/DXVK DS >= RT validation.
+            bool has_prev_ds = SUCCEEDED(g_dev->GetDepthStencilSurface(&prev_ds));
             bool keep = fixed(g_fix_presentunwind);
             if (keep) { // BUG-1024: released by overlay_cut_off when a fault cuts this pass off
                 g_ov_bb = bb;
                 g_ov_rt = old_rt;
+                g_ov_ds = prev_ds;
+                g_ov_ds_saved = has_prev_ds;
             }
+            g_dev->SetDepthStencilSurface(nullptr);
             g_dev->SetRenderTarget(0, bb);
             if (SUCCEEDED(g_dev->BeginScene())) {
                 g_ov_scene = keep;
@@ -722,7 +806,11 @@ static void on_frame_begin_present()
                 g_ov_scene = false;
             }
             g_dev->SetRenderTarget(0, old_rt ? old_rt : bb);
-            g_ov_bb = g_ov_rt = nullptr;
+            if (has_prev_ds)
+                g_dev->SetDepthStencilSurface(prev_ds);
+            g_ov_bb = g_ov_rt = g_ov_ds = nullptr;
+            g_ov_ds_saved = false;
+            if (prev_ds) prev_ds->Release();
             if (old_rt) old_rt->Release();
             bb->Release();
         }
@@ -757,7 +845,12 @@ void frame_from_game_loop()
     // Without focus Spore pauses and stops drawing (no Present) while the loop goes on: no frames
     // then, as before, unless background mode keeps it running (hooked GetForegroundWindow says
     // so). A minimized Spore draws nothing either.
-    if (!g_hwnd || IsIconic(g_hwnd) || GetForegroundWindow() != g_hwnd)
+    // BUG-2009: under Proton/Wayland/Steam Overlay, GetForegroundWindow() can return NULL while
+    // the game window is visible and active; allow ticking when visible and not minimized.
+    if (!g_hwnd || IsIconic(g_hwnd))
+        return;
+    HWND fg = GetForegroundWindow();
+    if (fg ? (fg != g_hwnd) : !IsWindowVisible(g_hwnd))
         return;
     if (!g_loop_frames) {
         g_loop_frames = true;
@@ -796,14 +889,15 @@ static HRESULT WINAPI h_SetTransform(IDirect3DDevice9* dev, D3DTRANSFORMSTATETYP
             drawn_view_take();
         }
     }
-    return o_SetTransform(dev, t, m);
+    SetTransform_t orig = g_settransform_hooks.find(vt(dev)[44]);
+    return orig ? orig(dev, t, m) : D3DERR_INVALIDCALL;
 }
 
 std::string drawn_cam_command(const char* arg)
 {
     bool reset = arg && !strcmp(arg, "reset");
     return drawn_view_text(reset) + " view_sets=" + std::to_string(g_view_sets.load(std::memory_order_relaxed)) +
-           (o_SetTransform ? "" : " (SetTransform not hooked)");
+           (g_settransform_hooks.any() ? "" : " (SetTransform not hooked)");
 }
 
 static HRESULT WINAPI h_Present(IDirect3DDevice9* dev, const RECT* a, const RECT* b, HWND w,
@@ -815,7 +909,8 @@ static HRESULT WINAPI h_Present(IDirect3DDevice9* dev, const RECT* a, const RECT
     present_enter((uintptr_t)__builtin_frame_address(0));
     if (dev == g_dev)
         present_fault_test(1);
-    HRESULT hr = o_Present(dev, a, b, w, r);
+    Present_t orig = g_present_hooks.find(vt(dev)[17]);
+    HRESULT hr = orig ? orig(dev, a, b, w, r) : D3DERR_INVALIDCALL;
     g_present_depth--;
     if (!g_present_depth && !g_in_frame && !g_in_loop_frame)
         outside_tasks_resume(); // BUG-0672: tasks a message inside this Present held back
@@ -839,7 +934,8 @@ static HRESULT WINAPI h_SwapPresent(IDirect3DSwapChain9* sc, const RECT* a, cons
     present_enter((uintptr_t)__builtin_frame_address(0));
     if (ours)
         present_fault_test(1);
-    HRESULT hr = o_SwapPresent(sc, a, b, w, r, f);
+    SwapPresent_t orig = g_swappresent_hooks.find(vt(sc)[3]);
+    HRESULT hr = orig ? orig(sc, a, b, w, r, f) : D3DERR_INVALIDCALL;
     g_present_depth--;
     if (!g_present_depth && !g_in_frame && !g_in_loop_frame)
         outside_tasks_resume(); // BUG-0672
@@ -848,8 +944,11 @@ static HRESULT WINAPI h_SwapPresent(IDirect3DSwapChain9* sc, const RECT* a, cons
 
 static HRESULT WINAPI h_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp)
 {
+    Reset_t orig = g_reset_hooks.find(vt(dev)[16]);
+    if (!orig)
+        return D3DERR_INVALIDCALL;
     if (dev != g_dev)
-        return o_Reset(dev, pp);
+        return orig(dev, pp);
     log_pp("device Reset asks for", pp);
     vsync_apply(pp);
     overlay_cut_off(); // BUG-1756: release any backbuffer left held by an SK_EV_OVERLAY SEH unwind before Reset
@@ -860,7 +959,7 @@ static HRESULT WINAPI h_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp)
         ((HRESULT(WINAPI*)(void*))vt(g_font)[16])(g_font); // OnLostDevice
     if (g_font_cjk)
         ((HRESULT(WINAPI*)(void*))vt(g_font_cjk)[16])(g_font_cjk);
-    HRESULT hr = o_Reset(dev, pp);
+    HRESULT hr = orig(dev, pp);
     if (SUCCEEDED(hr))
         g_ov_sb_failed = false;
     if (SUCCEEDED(hr) && fixed(g_fix_trireset) && g_tri_failed) { // BUG-1026: the shapes get another try
@@ -885,48 +984,70 @@ static HRESULT WINAPI h_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp)
     return hr;
 }
 
-static void hook_device(IDirect3DDevice9* dev)
+// Caller must hold g_d3d_mu.
+static void hook_device_locked(IDirect3DDevice9* dev)
 {
     void** v = vt(dev);
-    if (!o_Present) {
-        d3d9_note_function("Present", v[17]);
-        d3d9_note_function("Reset", v[16]);
-    }
-    if (!o_Present)
-        hook_create(&g_kit_mod, v[17], (void*)h_Present, (void**)&o_Present);
-    if (!o_Reset)
-        hook_create(&g_kit_mod, v[16], (void*)h_Reset, (void**)&o_Reset);
-    if (!o_SetTransform) // BUG-0948
-        hook_create(&g_kit_mod, v[44], (void*)h_SetTransform, (void**)&o_SetTransform);
+    g_present_hooks.ensure(v[17], (void*)h_Present, "Present");
+    g_reset_hooks.ensure(v[16], (void*)h_Reset, "Reset");
+    g_settransform_hooks.ensure(v[44], (void*)h_SetTransform); // BUG-0948
     IDirect3DSwapChain9* sc = nullptr;
-    if (!o_SwapPresent && SUCCEEDED(dev->GetSwapChain(0, &sc))) {
+    if (SUCCEEDED(dev->GetSwapChain(0, &sc))) {
         void* p = vt(sc)[3];
         if (p != v[17])
-            hook_create(&g_kit_mod, p, (void*)h_SwapPresent, (void**)&o_SwapPresent);
+            g_swappresent_hooks.ensure(p, (void*)h_SwapPresent);
         sc->Release();
     }
 }
 
-static HRESULT WINAPI h_CreateDevice(IDirect3D9* d3d, UINT ad, D3DDEVTYPE t, HWND w, DWORD f,
-                                     D3DPRESENT_PARAMETERS* pp, IDirect3DDevice9** out)
+// BUG-2009: reject dummy overlay probe devices unconditionally (even when g_dev == nullptr).
+// Allows 0x0 backbuffer dimensions (valid windowed default where D3D9 uses the client rect).
+static bool is_probe_device(D3DDEVTYPE t, HWND cand_hwnd, const D3DPRESENT_PARAMETERS* pp,
+                            IDirect3DDevice9* cur_dev, HWND cur_hwnd)
 {
-    HWND cand_hwnd = w ? w : (pp ? pp->hDeviceWindow : nullptr);
-    bool ignore_probe = g_dev && g_hwnd && IsWindow(g_hwnd) && IsWindowVisible(g_hwnd) &&
-                        (!pp || pp->BackBufferWidth < 64 || pp->BackBufferHeight < 64 ||
-                         (cand_hwnd && cand_hwnd != g_hwnd && !IsWindowVisible(cand_hwnd)));
-    log_pp("CreateDevice asks for", pp);
-    if (!ignore_probe)
-        vsync_apply(pp);
-    HRESULT hr = o_CreateDevice(d3d, ad, t, w, f, pp, out);
-    SKLOG(SK_INFO, "CreateDevice hwnd=%p flags=0x%lX %ux%u windowed=%d -> 0x%08lX", w, f,
-          pp ? pp->BackBufferWidth : 0, pp ? pp->BackBufferHeight : 0, pp ? pp->Windowed : -1, hr);
-    if (SUCCEEDED(hr) && out && *out) {
-        if (ignore_probe) {
-            SKLOG(SK_INFO, "CreateDevice: ignoring secondary/probe device %p (hwnd=%p %ux%u); keeping g_dev=%p",
-                  (void*)*out, cand_hwnd, pp ? pp->BackBufferWidth : 0, pp ? pp->BackBufferHeight : 0, (void*)g_dev);
-            return hr;
-        }
-        g_dev = *out;
+    if (t != D3DDEVTYPE_HAL)
+        return true;
+    if (!cand_hwnd || !IsWindow(cand_hwnd) || cand_hwnd == GetDesktopWindow())
+        return true;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(cand_hwnd, &pid);
+    if (pid != GetCurrentProcessId())
+        return true;
+    if (!pp)
+        return true;
+    if ((pp->BackBufferWidth > 0 && pp->BackBufferWidth < 64) ||
+        (pp->BackBufferHeight > 0 && pp->BackBufferHeight < 64))
+        return true;
+    if (cur_dev && cur_hwnd && IsWindow(cur_hwnd) && IsWindowVisible(cur_hwnd) &&
+        cand_hwnd != cur_hwnd && !IsWindowVisible(cand_hwnd))
+        return true;
+    return false;
+}
+
+static void release_old_device_before_create()
+{
+    std::lock_guard<std::mutex> lk(g_d3d_mu);
+    if (!g_dev)
+        return;
+    // BUG-2009: release all SporeKit COM resources held on the old device BEFORE o_CreateDevice
+    // so DXVK/D3D9 does not pin the old device or Vulkan swapchain during device recreation.
+    overlay_cut_off();
+    font_release();
+    g_font_failed = false;
+    ov_sb_release();
+    g_ov_sb_failed = false;
+    if (fixed(g_fix_trireset)) { // BUG-1026: the state block belonged to the old device
+        tri_release();
+        g_tri_failed = false;
+    }
+    g_dev = nullptr;
+}
+
+static void latch_device(IDirect3DDevice9* dev, HWND cand_hwnd, const D3DPRESENT_PARAMETERS* pp)
+{
+    {
+        std::lock_guard<std::mutex> lk(g_d3d_mu);
+        g_dev = dev;
         g_last_present_t = now_seconds(); // the frame source fallback counts from here
         if (pp) {
             g_bb_w = pp->BackBufferWidth;
@@ -935,9 +1056,6 @@ static HRESULT WINAPI h_CreateDevice(IDirect3D9* d3d, UINT ad, D3DDEVTYPE t, HWN
         if (g_bb_w <= 0 || g_bb_h <= 0)
             refresh_bb_size_dev(g_dev);
         g_hwnd = cand_hwnd;
-        focus_attach_window(g_hwnd);
-        if (pp)
-            borderless_video_mode(pp->Windowed != 0); // BUG-0865
         font_release();
         g_font_failed = false;
         ov_sb_release();
@@ -946,7 +1064,80 @@ static HRESULT WINAPI h_CreateDevice(IDirect3D9* d3d, UINT ad, D3DDEVTYPE t, HWN
             tri_release();
             g_tri_failed = false;
         }
-        hook_device(g_dev);
+        hook_device_locked(g_dev);
+    }
+    focus_attach_window(cand_hwnd);
+    if (pp)
+        borderless_video_mode(pp->Windowed != 0); // BUG-0865
+}
+
+static HRESULT WINAPI h_CreateDevice(IDirect3D9* d3d, UINT ad, D3DDEVTYPE t, HWND w, DWORD f,
+                                     D3DPRESENT_PARAMETERS* pp, IDirect3DDevice9** out)
+{
+    CreateDevice_t orig = g_create_device_hooks.find(vt(d3d)[16]);
+    if (!orig)
+        return D3DERR_INVALIDCALL;
+    HWND cand_hwnd = w ? w : (pp ? pp->hDeviceWindow : nullptr);
+    IDirect3DDevice9* cur_dev = nullptr;
+    HWND cur_hwnd = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_d3d_mu);
+        cur_dev = g_dev;
+        cur_hwnd = g_hwnd;
+    }
+    bool ignore_probe = is_probe_device(t, cand_hwnd, pp, cur_dev, cur_hwnd);
+    log_pp("CreateDevice asks for", pp);
+    if (!ignore_probe) {
+        release_old_device_before_create();
+        vsync_apply(pp);
+    }
+    HRESULT hr = orig(d3d, ad, t, w, f, pp, out);
+    SKLOG(SK_INFO, "CreateDevice type=%u hwnd=%p flags=0x%lX %ux%u windowed=%d -> 0x%08lX", (unsigned)t, w, f,
+          pp ? pp->BackBufferWidth : 0, pp ? pp->BackBufferHeight : 0, pp ? pp->Windowed : -1, hr);
+    if (SUCCEEDED(hr) && out && *out) {
+        if (ignore_probe) {
+            SKLOG(SK_INFO, "CreateDevice: ignoring probe device %p (type=%u hwnd=%p %ux%u); keeping g_dev=%p",
+                  (void*)*out, (unsigned)t, cand_hwnd, pp ? pp->BackBufferWidth : 0, pp ? pp->BackBufferHeight : 0,
+                  (void*)g_dev);
+            return hr;
+        }
+        latch_device(*out, cand_hwnd, pp);
+    }
+    return hr;
+}
+
+static HRESULT WINAPI h_CreateDeviceEx(IDirect3D9Ex* d3d, UINT ad, D3DDEVTYPE t, HWND w, DWORD f,
+                                       D3DPRESENT_PARAMETERS* pp, D3DDISPLAYMODEEX* mode,
+                                       IDirect3DDevice9Ex** out)
+{
+    CreateDeviceEx_t orig = g_create_device_ex_hooks.find(vt(d3d)[20]);
+    if (!orig)
+        return D3DERR_INVALIDCALL;
+    HWND cand_hwnd = w ? w : (pp ? pp->hDeviceWindow : nullptr);
+    IDirect3DDevice9* cur_dev = nullptr;
+    HWND cur_hwnd = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_d3d_mu);
+        cur_dev = g_dev;
+        cur_hwnd = g_hwnd;
+    }
+    bool ignore_probe = is_probe_device(t, cand_hwnd, pp, cur_dev, cur_hwnd);
+    log_pp("CreateDeviceEx asks for", pp);
+    if (!ignore_probe) {
+        release_old_device_before_create();
+        vsync_apply(pp);
+    }
+    HRESULT hr = orig(d3d, ad, t, w, f, pp, mode, out);
+    SKLOG(SK_INFO, "CreateDeviceEx type=%u hwnd=%p flags=0x%lX %ux%u windowed=%d -> 0x%08lX", (unsigned)t, w, f,
+          pp ? pp->BackBufferWidth : 0, pp ? pp->BackBufferHeight : 0, pp ? pp->Windowed : -1, hr);
+    if (SUCCEEDED(hr) && out && *out) {
+        if (ignore_probe) {
+            SKLOG(SK_INFO, "CreateDeviceEx: ignoring probe device %p (type=%u hwnd=%p %ux%u); keeping g_dev=%p",
+                  (void*)*out, (unsigned)t, cand_hwnd, pp ? pp->BackBufferWidth : 0, pp ? pp->BackBufferHeight : 0,
+                  (void*)g_dev);
+            return hr;
+        }
+        latch_device(*out, cand_hwnd, pp);
     }
     return hr;
 }
@@ -954,11 +1145,23 @@ static HRESULT WINAPI h_CreateDevice(IDirect3D9* d3d, UINT ad, D3DDEVTYPE t, HWN
 static IDirect3D9* WINAPI h_Direct3DCreate9(UINT sdk)
 {
     IDirect3D9* d3d = o_Direct3DCreate9(sdk);
-    if (d3d && !o_CreateDevice) {
-        d3d9_note_function("CreateDevice", vt(d3d)[16]);
-        hook_create(&g_kit_mod, vt(d3d)[16], (void*)h_CreateDevice, (void**)&o_CreateDevice);
+    if (d3d) {
+        std::lock_guard<std::mutex> lk(g_d3d_mu);
+        g_create_device_hooks.ensure(vt(d3d)[16], (void*)h_CreateDevice, "CreateDevice");
     }
     return d3d;
+}
+
+static HRESULT WINAPI h_Direct3DCreate9Ex(UINT sdk, IDirect3D9Ex** out)
+{
+    HRESULT hr = o_Direct3DCreate9Ex(sdk, out);
+    if (SUCCEEDED(hr) && out && *out) {
+        std::lock_guard<std::mutex> lk(g_d3d_mu);
+        void** v = vt(*out);
+        g_create_device_hooks.ensure(v[16], (void*)h_CreateDevice, "CreateDevice");
+        g_create_device_ex_hooks.ensure(v[20], (void*)h_CreateDeviceEx, "CreateDeviceEx");
+    }
+    return hr;
 }
 
 bool d3d9_install()
@@ -972,7 +1175,12 @@ bool d3d9_install()
         return false;
     }
     d3d9_note_function("Direct3DCreate9", p);
-    return hook_create(&g_kit_mod, p, (void*)h_Direct3DCreate9, (void**)&o_Direct3DCreate9) == 0;
+    bool ok = hook_create(&g_kit_mod, p, (void*)h_Direct3DCreate9, (void**)&o_Direct3DCreate9) == 0;
+    if (void* p_ex = m ? (void*)GetProcAddress(m, "Direct3DCreate9Ex") : nullptr) {
+        d3d9_note_function("Direct3DCreate9Ex", p_ex);
+        hook_create(&g_kit_mod, p_ex, (void*)h_Direct3DCreate9Ex, (void**)&o_Direct3DCreate9Ex);
+    }
+    return ok;
 }
 
 // tests (BUG-1024): kit.test.presentfault present|overlay arms one fault; state: the counters and the back buffer's

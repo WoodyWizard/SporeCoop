@@ -13,14 +13,13 @@
 #include "../updater/pending.h"
 
 typedef int(__cdecl *SporekitBootFn)(HMODULE loader);
-typedef DWORD(WINAPI *EntryFn)(void *);
 
 /* BUG-0851: the loader's tag as a line of its own: uninstall.bat (without the setup) finds it with
  * findstr, which reads a file line by line (in one long binary "line" Wine's findstr misses it) */
 __attribute__((used)) static const char g_marker_line[] = "\r\nsporekit-loader (SporeCoop)\r\n";
 
 static HMODULE g_self;
-static BYTE *g_entry;
+__attribute__((used)) static BYTE *g_entry;
 static BYTE g_saved[5];
 
 static void dbg(const char *s)
@@ -99,12 +98,26 @@ static void boot_sporekit(void)
     boot(g_self);
 }
 
-static DWORD WINAPI entry_stub(void *peb)
+__attribute__((used, noinline)) static void __cdecl entry_boot_c(void)
 {
     restore_entry();
     apply_pending();
     boot_sporekit();
-    return ((EntryFn)(void *)g_entry)(peb);
+}
+
+/* BUG-2008: AddressOfEntryPoint takes 0 stack arguments and receives PEB* in EBX (not __stdcall).
+ * Preserve all GPRs and EFLAGS across our C boot code, then tail-jump straight to the restored entry. */
+__attribute__((naked)) static void entry_stub(void)
+{
+    __asm__ volatile (
+        "pushal\n\t"
+        "pushfl\n\t"
+        "cld\n\t"
+        "call _entry_boot_c\n\t"
+        "popfl\n\t"
+        "popal\n\t"
+        "jmp *_g_entry\n\t"
+    );
 }
 
 static void patch_entry(void)
