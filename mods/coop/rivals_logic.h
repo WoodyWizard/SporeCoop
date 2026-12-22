@@ -1511,7 +1511,7 @@ struct State {
         rev = 0;
     }
 
-    // CORE-03: wipe all slot-scoped state for a departed player so slot reuse never leaks state.
+    // CORE-03 / BUG-2014: wipe all slot-scoped state for a departed player so slot reuse never leaks state.
     void clear_player_slot(uint8_t id)
     {
         if (!valid_player(id))
@@ -1522,6 +1522,17 @@ struct State {
         race.clear_player(id);
         draft.pending_payout[id] = 0;
         draft.pending_payout_stage[id] = Stage::None;
+        if (draft.active) {
+            draft.players[id].picks_left = 0;
+            draft.players[id].done = true;
+            draft.players[id].picked.clear();
+            if (draft.winner == id)
+                draft.winner = 255;
+            if (draft.all_done()) {
+                draft.active = false;
+                draft.remaining_secs = 0.0;
+            }
+        }
     }
 
     // Resets stage-scoped Race and Influence when entering a different real gameplay stage,

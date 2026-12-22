@@ -1177,6 +1177,8 @@ static void handle_player_join(const net::PlayerInfo& p)
 static void handle_dna_message(net::Reader& r)
 {
     float total = r.f32(); // (row 6, elsewhere, is the gate above: kept as g_dna_pending)
+    if (!r.ok() || !std::isfinite(total) || total < 0.f || total > 1e7f)
+        return;
     std::vector<dna_ledger::Part> parts; // the host's causes (an older host sends none)
     dna_own::Tail tail;                  // WP-D: after the pace byte (an older host sends none)
     if (r.ok() && r.left() >= 1) {
@@ -1246,17 +1248,54 @@ static void handle_dna_message(net::Reader& r)
     }
 }
 
+// BUG-2014: per-player refund budget & cooldown so kDnaAddRefund cannot mint arbitrary 10k DNA repeatedly.
+static std::map<uint8_t, float> g_dna_refund_budget;
+static std::map<uint8_t, double> g_dna_refund_at;
+LIFECYCLE_STATE(
+    "core.dna_refund", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    [] {
+        g_dna_refund_budget.clear();
+        g_dna_refund_at.clear();
+    },
+    []() -> size_t { return g_dna_refund_budget.size() + g_dna_refund_at.size(); });
+PLAYER_STATE(
+    "core.dna_refund_player",
+    [](uint8_t id) {
+        g_dna_refund_budget.erase(id);
+        g_dna_refund_at.erase(id);
+    },
+    [](uint8_t id) -> size_t { return g_dna_refund_budget.count(id) + g_dna_refund_at.count(id); });
+
 static void handle_dna_add_message(uint8_t from, net::Reader& r)
 {
     float d = r.f32();
     uint8_t flags = r.ok() && r.left() >= 1 ? r.u8() : kDnaAddNormal;
+    if (!r.ok() || !std::isfinite(d))
+        return;
     if (own_progress::active()) { // BUG-1469: a guest's DNA is its own (a stray forward is not the party's)
         g_own_totals_ignored++;
         return;
     }
+    // BUG-2014: require active Creature stage (or Creature editor/load while away) and sender in host's world.
+    const bool creature_ok = (g_mode == modes::kCreature) ||
+                             ((g_mode == modes::kEditor || g_mode == modes::kEdit || g_mode == modes::kLoad) &&
+                              g_last_stage == modes::kCreature);
+    if (!creature_ok || own_world::peer_elsewhere(from))
+        return;
     auto add = dna_route::host_add(game::avatar() != nullptr, g_away_dna_fix);
-    if (r.ok() && flags == kDnaAddRefund && d > 0 && d <= 10000.f) {
-        // GD-51 (BUG-1817): Guest own-editor part removal/downgrade refund: spendable DNA only, no bar advance.
+    if (flags == kDnaAddRefund && d > 0.f && d <= 10000.f) {
+        // GD-51 (BUG-1817) / BUG-2014: Guest own-editor part removal/downgrade refund: spendable DNA only, no bar advance.
+        // Guard against repeated refund minting with a per-player cooldown and refundable budget (base 500 + tracked spends).
+        double now = H ? H->time_seconds() : 0.0;
+        if (auto it = g_dna_refund_at.find(from); it != g_dna_refund_at.end() && now - it->second < 5.0)
+            return;
+        auto [bit, inserted] = g_dna_refund_budget.emplace(from, 500.f);
+        float allow = std::min({d, 2500.f, bit->second});
+        if (!(allow > 0.5f))
+            return;
+        bit->second = std::max(0.f, bit->second - allow);
+        g_dna_refund_at[from] = now;
+        d = allow;
         if (dna_own_wallet(from, net::Family::creature)) {
             dna_own_spend(from, d);
         } else {
@@ -1281,7 +1320,7 @@ static void handle_dna_add_message(uint8_t from, net::Reader& r)
         }
         return;
     }
-    if (r.ok() && d > 0 && d < 10000) {
+    if (d > 0.f && d < 10000.f) {
         // GD-09 (BUG-1817) / BUG-1850: clamp per-message burst to 300 DNA; in Own Wallet mode
         // (all.shared_dna == 0), pace ONLY evolution_bar by 1/N and keep full spendable wallet DNA.
         constexpr uint8_t kDnaAddUnpaced = 3; // matches dna.cpp
@@ -1309,8 +1348,10 @@ static void handle_dna_add_message(uint8_t from, net::Reader& r)
                 g_dna_owed_world = g_wstate.stage_world; // BUG-0233: paid only into this world
             g_dna_owed += wallet_gain; // in an editor or a load: paid when our creature is back
         }
-    } else if (r.ok() && d < 0 && d > -100000) { // BUG-0466: a guest's own spend
+    } else if (d < 0.f && d > -100000.f) { // BUG-0466: a guest's own spend
         g_dna_spends_got++;
+        auto [bit, inserted] = g_dna_refund_budget.emplace(from, 500.f);
+        bit->second = std::min(bit->second + (-d), 5000.f);
         if (dna_own_wallet(from, net::Family::creature)) // WP-D (BUG-1291): its own DNA only, the host's game untouched
             dna_own_spend(from, d);
         else if (add == dna_route::Add::Pay) {
@@ -1341,8 +1382,15 @@ static void handle_world_time_message(net::Reader& r)
 {
     net::Quat q;
     q.x = r.f32(); q.y = r.f32(); q.z = r.f32(); q.w = r.f32();
-    if (r.ok() && game::avatar() && !wsync::owns_time_of_day() && // BUG-0579: else the wsync row
-        !adventure_sky_own(game::mode_id()))                       // BUG-0789
+    if (!r.ok() || !std::isfinite(q.x) || !std::isfinite(q.y) || !std::isfinite(q.z) || !std::isfinite(q.w))
+        return;
+    float norm2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+    if (!std::isfinite(norm2) || norm2 <= 1e-6f || norm2 >= 1e4f)
+        return;
+    float inv = 1.f / std::sqrt(norm2);
+    q.x *= inv; q.y *= inv; q.z *= inv; q.w *= inv;
+    if (game::avatar() && !wsync::owns_time_of_day() && // BUG-0579: else the wsync row
+        !adventure_sky_own(game::mode_id()))            // BUG-0789
         game::set_time_of_day(q);
 }
 
@@ -1448,6 +1496,9 @@ static void handle_notice_message(uint8_t from, net::Reader& r)
 {
     std::string t = r.str8();
     if (!r.ok())
+        return;
+    t = utf8::clean_text(t, 240);
+    if (t.empty())
         return;
     if (g_sess.role() == net::Role::Host)
         notice(t, from); // relay to the other guests
@@ -1555,7 +1606,7 @@ static void handle_ping_mark_message(uint8_t from, net::Reader& r)
     net::Vec3 p;
     p.x = r.f32(); p.y = r.f32(); p.z = r.f32();
     uint32_t mode = r.u32();
-    if (!r.ok())
+    if (!r.ok() || !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
         return;
     if (g_sess.role() == net::Role::Host) { // relay to the other guests
         origin = from;
@@ -1580,7 +1631,7 @@ static void handle_custom_message(uint8_t type, uint8_t from, net::Reader& r)
     if (from == 0 && gate_drops(type)) {
         if (type == net::MSG_DNA) {
             float total = r.f32();
-            if (r.ok())
+            if (r.ok() && std::isfinite(total) && total >= 0.f && total <= 1e7f)
                 g_dna_pending = total;
         }
         g_wstate.place_dropped++;

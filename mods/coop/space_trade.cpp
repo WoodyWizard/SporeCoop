@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <set>
 #include <string>
@@ -198,6 +199,44 @@ COOP_FIX("trade.off_refund", "BUG-1972", g_off_refund_fix,
 static bool trade_disabled() { return g_off_refund_fix && !spaceext::feature_allowed("trade"); }
 
 static uint32_t g_kept_at_end;
+// BUG-2015: Bounded deduplication of recently applied K_TOOL / K_SELL ids so duplicate packets cannot
+// double-grant tool charges or double-consume colony demand.
+constexpr size_t kMaxAppliedTradeIds = 256;
+static std::set<uint64_t> g_applied_trade_set;
+static std::deque<uint64_t> g_applied_trade_ring;
+static uint64_t applied_trade_key(uint8_t origin, uint8_t kind, uint32_t id)
+{
+    return ((uint64_t)origin << 40) | ((uint64_t)kind << 32) | (uint64_t)id;
+}
+static bool note_applied_trade(uint8_t origin, uint8_t kind, uint32_t id)
+{
+    uint64_t k = applied_trade_key(origin, kind, id);
+    if (!g_applied_trade_set.insert(k).second)
+        return false;
+    g_applied_trade_ring.push_back(k);
+    if (g_applied_trade_ring.size() > kMaxAppliedTradeIds) {
+        g_applied_trade_set.erase(g_applied_trade_ring.front());
+        g_applied_trade_ring.pop_front();
+    }
+    return true;
+}
+PLAYER_STATE(
+    "space_trade_applied",
+    [](uint8_t id) {
+        for (auto it = g_applied_trade_set.begin(); it != g_applied_trade_set.end();)
+            it = ((uint8_t)(*it >> 40) == id) ? g_applied_trade_set.erase(it) : std::next(it);
+        g_applied_trade_ring.erase(
+            std::remove_if(g_applied_trade_ring.begin(), g_applied_trade_ring.end(),
+                           [id](uint64_t k) { return (uint8_t)(k >> 40) == id; }),
+            g_applied_trade_ring.end());
+    },
+    [](uint8_t id) -> size_t {
+        size_t n = 0;
+        for (uint64_t k : g_applied_trade_set)
+            if ((uint8_t)(k >> 40) == id)
+                n++;
+        return n;
+    });
 static uint32_t g_owed_paid, g_owed_dropped;
 static uint32_t g_owed_kept;        // BUG-0225: owed items kept for another game (as last decided)
 static uint32_t g_owed_seen_epoch;  // the world the kept items were last decided in
@@ -1121,6 +1160,8 @@ static void handle(uint8_t kind, uint8_t origin, net::Reader& r, bool reject_del
             spaceext::send(K_TOOL_ACK, w);
             break;
         }
+        if (!note_applied_trade(origin, K_TOOL, id))
+            break;
         bool denied_rank = gift_denied(k.v[0], true);
         int got = (!denied_rank && spaceext::in_space()) ? add_charges(k, n) : 0;
         g_gifts_got++;
@@ -1181,6 +1222,8 @@ static void handle(uint8_t kind, uint8_t origin, net::Reader& r, bool reject_del
             spaceext::send(K_SELL_ACK, w);
             break;
         }
+        if (!note_applied_trade(origin, K_SELL, m.id))
+            break;
         int n = m.n, price = m.price;
         const std::string& nm = m.name;
         // GD-19 (BUG-1814): Export-bonus spice sales CONSUME the sold spice (do NOT duplicate into receiver's hold)
@@ -2159,6 +2202,8 @@ static void on_session_end()
     }
     g_offers.clear();
     g_pending_trade.clear();
+    g_applied_trade_set.clear();
+    g_applied_trade_ring.clear();
     g_demand.clear_observed();
     g_sel_to = 0xFF;
     if (g_hold == 3)

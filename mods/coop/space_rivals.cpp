@@ -161,6 +161,7 @@ static DraftPayoutTracker g_draft_payout_tracker;
 static bool g_draft_money_pending = false;
 static std::map<uint32_t, double> g_inf_earn_cd;
 static std::map<uint64_t, double> g_inf_earn_peer_cd; // (peer << 32) | npc_pol (GD-23: 60s per peer+npc)
+static std::map<uint8_t, double> g_inf_earn_peer_last; // BUG-2015: per-player NPCREL_EARN_INF rate limit
 static std::map<uint8_t, uint32_t> g_peer_share_serial;
 static std::map<uint8_t, int32_t> g_guest_money;
 static std::map<uint8_t, int32_t> g_guest_inf_debt; // host: remaining unpaid Space Influence debt per guest (GD-23)
@@ -207,6 +208,7 @@ PLAYER_STATE(
         g_peer_share_serial.erase(id);
         for (auto it = g_inf_earn_peer_cd.begin(); it != g_inf_earn_peer_cd.end();)
             it = ((it->first >> 32) == id) ? g_inf_earn_peer_cd.erase(it) : std::next(it);
+        g_inf_earn_peer_last.erase(id);
         g_draft_payout_tracker.on_leave(id);
         g_homes.mark_offline(id);
     },
@@ -217,7 +219,7 @@ PLAYER_STATE(
                 cd_cnt++;
         return g_emig_by_id.count(id) + g_guest_civ_cities.count(id) + g_guest_money.count(id) +
                g_guest_inf_debt.count(id) + g_race_stats.count(id) + g_peer_share_serial.count(id) + cd_cnt +
-               g_draft_payout_tracker.inflight.count(id);
+               g_inf_earn_peer_last.count(id) + g_draft_payout_tracker.inflight.count(id);
     });
 
 // Called by session_glue.cpp on Host when a peer enters kMenu or receives a fresh world::share_with,
@@ -2547,19 +2549,48 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
                 g_away_ops_pending = true;
                 H->run_outside_frame(drain_away_ops_task, nullptr);
             }
-        } else if (op == NPCREL_EARN_INF && spaceext::is_host() && rivals::valid_player(from) && from > 0 && val > 0 &&
-                   val <= 100) {
+        } else if (op == NPCREL_EARN_INF && spaceext::is_host() && active() && rivals::valid_player(from) && from > 0 &&
+                   val > 0 && val <= 100) {
+            if (npc_pol == 0u) {
+                if (txt != "allied empires" || val > 20)
+                    return;
+            } else {
+                if (!is_valid_space_npc_pol_id(npc_pol))
+                    return;
+                if (star_mgr() && !is_npc_empire_pol(npc_pol))
+                    return;
+            }
             double now = now_s();
+            constexpr double kPeerInfEarnMinIntervalSecs = 1.0;
+            if (auto pit = g_inf_earn_peer_last.find(from);
+                pit != g_inf_earn_peer_last.end() && now - pit->second < kPeerInfEarnMinIntervalSecs)
+                return;
             uint64_t cd_key = ((uint64_t)from << 32) | npc_pol;
             double cd = (txt == "trade" || txt == "gift") ? kPeerInfEarnCooldownSecs
                         : (npc_pol == 0u ? 50.0 : 5.0);
             auto it = g_inf_earn_peer_cd.find(cd_key);
             if (it != g_inf_earn_peer_cd.end() && now - it->second < cd)
                 return;
+            constexpr size_t kMaxPeerInfCdEntries = 256;
+            if (it == g_inf_earn_peer_cd.end() && g_inf_earn_peer_cd.size() >= kMaxPeerInfCdEntries) {
+                for (auto ci = g_inf_earn_peer_cd.begin(); ci != g_inf_earn_peer_cd.end();) {
+                    if (now - ci->second >= kPeerInfEarnCooldownSecs)
+                        ci = g_inf_earn_peer_cd.erase(ci);
+                    else
+                        ++ci;
+                }
+                if (g_inf_earn_peer_cd.size() >= kMaxPeerInfCdEntries)
+                    return;
+            }
+            g_inf_earn_peer_last[from] = now;
             g_inf_earn_peer_cd[cd_key] = now;
             rivals::grant_influence(from, val, txt.empty() ? "space" : txt);
-        } else if (op == NPCREL_ALLY_CHRONICLE && spaceext::is_host() && rivals::valid_player(from) && from > 0 &&
-                   is_valid_space_npc_pol_id(npc_pol)) {
+        } else if (op == NPCREL_ALLY_CHRONICLE && spaceext::is_host() && active() && rivals::valid_player(from) &&
+                   from > 0 && is_valid_space_npc_pol_id(npc_pol)) {
+            if (star_mgr() && !is_npc_empire_pol(npc_pol))
+                return;
+            if (g_chronicle_tracker.allies[from].size() >= SpaceChronicleTracker::kMaxAllyAwardsPerPlayer)
+                return;
             int32_t pts = g_chronicle_tracker.note_ally(from, npc_pol);
             if (pts > 0)
                 rivals::add_chronicle_points(from, pts, "space npc ally");
@@ -3125,6 +3156,8 @@ static void reset_world_state(const lifecycle::Ctx* ctx = nullptr)
             g_pending_colony_losses.clear();
             g_colony_loss_pending = false;
             g_chronicle_tracker.reset();
+            g_inf_earn_peer_cd.clear();
+            g_inf_earn_peer_last.clear();
             g_seen_allied_npcs.clear();
             g_allied_npcs_seeded = false;
             g_away_ops_pending = false;
@@ -3155,6 +3188,7 @@ static void on_session_end()
     g_homes.clear();
     g_inf_earn_cd.clear();
     g_inf_earn_peer_cd.clear();
+    g_inf_earn_peer_last.clear();
     g_peer_share_serial.clear();
     g_guest_money.clear();
     g_queued_draft_money = 0;

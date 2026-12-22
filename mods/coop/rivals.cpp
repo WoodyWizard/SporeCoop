@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "fixes.h"
+#include "game.h"
 #include "host_busy.h"
 #include "i18n.h"
 #include "lifecycle.h"
@@ -1909,6 +1910,12 @@ std::string request_influence(InfluenceAction action, uint32_t npc_id, uint8_t r
     if (is_guest()) {
         if (!peer_reads_rivals(0))
             return "host does not support MSG_RIVALS";
+        // BUG-2014: match Host's BUG-1651 Creature Editor DNA guard locally on Guest.
+        Stage st = current_stage();
+        Stage eff_st = st != Stage::None ? st : g_state.race.stage;
+        if (action == InfluenceAction::Buy && eff_st == Stage::Creature && stage_is_rivals(Stage::Creature) &&
+            game::mode_id() != modes::kCreature)
+            return "Influence can only be bought during an active stage";
         wire::rivals::InfReq req{(uint8_t)action, npc_id, rival_id};
         net::Writer w;
         w.u8(wire::rivals::K_INF_REQ);

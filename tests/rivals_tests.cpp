@@ -1428,6 +1428,67 @@ static void test_bug1817_rivals_meta_and_design()
     }
 }
 
+static void test_bug2014_draft_clear_player_slot()
+{
+    printf("rivals: BUG-2014 clear_player_slot during active draft (non-winner ends draft, departed winner loses payout)\n");
+    std::vector<rivals::Draft::Item> items = {
+        {101, 1, "Spit"},
+        {102, 1, "Wings"},
+        {103, 2, "Horns"},
+    };
+
+    // Case 1: 2p active draft; sole non-winner (P1) leaves -> draft ends immediately.
+    {
+        rivals::State st;
+        uint8_t ranks[4] = {1, 2, 0, 0};
+        bool pres[4] = {true, true, false, false};
+        CHECK(st.draft.start(rivals::Stage::Creature, 0, items, 3, ranks, pres, 100.0), "2p draft starts");
+        CHECK(st.draft.pick(1, 101).empty() && st.draft.active && st.draft.players[1].picks_left == 2,
+              "P1 takes 1 pick, 2 left");
+        st.clear_player_slot(1);
+        CHECK(st.draft.players[1].picks_left == 0 && st.draft.players[1].done && st.draft.players[1].picked.empty(),
+              "departed non-winner P1 draft state cleared");
+        CHECK(!st.draft.active && st.draft.remaining_secs == 0.0,
+              "draft finishes immediately when last non-winner leaves");
+    }
+
+    // Case 2: 3p active draft; one non-winner leaves while another still picks -> stays active until last leaves.
+    {
+        rivals::State st;
+        uint8_t ranks[4] = {1, 2, 0, 0};
+        bool pres[4] = {true, true, true, false};
+        CHECK(st.draft.start(rivals::Stage::Tribe, 0, items, 3, ranks, pres, 100.0), "3p draft starts");
+        st.clear_player_slot(1);
+        CHECK(st.draft.active && st.draft.players[1].done && !st.draft.players[2].done,
+              "draft stays active while P2 still has picks");
+        st.clear_player_slot(2);
+        CHECK(!st.draft.active && st.draft.remaining_secs == 0.0,
+              "draft ends when remaining picker P2 leaves");
+    }
+
+    // Case 3: Departed winner resets draft.winner = 255 so newcomer joining that slot never gets old/subsequent payout.
+    {
+        rivals::State st;
+        uint8_t ranks[4] = {2, 1, 0, 0};
+        bool pres[4] = {true, true, true, false};
+        CHECK(st.draft.start(rivals::Stage::Tribe, 1, items, 2, ranks, pres, 200.0), "winner=1 draft starts");
+        int32_t pay = 0;
+        CHECK(st.draft.pick(0, 101, &pay).empty() && pay == 100 && st.draft.pending_payout[1] == 100,
+              "P0 pick credits winner P1");
+        st.clear_player_slot(1);
+        CHECK(st.draft.winner == 255 && st.draft.pending_payout[1] == 0 &&
+                  st.draft.pending_payout_stage[1] == rivals::Stage::None,
+              "departed winner clears winner=255 and pending_payout[1]");
+        CHECK(st.draft.active, "remaining pickers can still finish picking");
+        // Subsequent picks after newcomer could reuse slot 1 MUST NOT write pending_payout[1]
+        CHECK(st.draft.pick(2, 102, &pay).empty(), "P2 picks after winner left");
+        CHECK(st.draft.pending_payout[1] == 0 && st.draft.take_pending_payout(1) == 0 &&
+                  st.draft.take_pending_payout_for(rivals::Stage::Tribe, 1) == 0,
+              "newcomer reusing departed winner slot 1 never inherits payout");
+        CHECK(st.draft.skip(0).empty() && !st.draft.active, "draft finishes cleanly when remaining pickers finish");
+    }
+}
+
 int main()
 {
     test_stage_modes_and_config();
@@ -1448,6 +1509,7 @@ int main()
     test_v087_rivals_ui_privacy_and_ranks();
     test_bug1797_1798_1799_design_fixes();
     test_bug1817_rivals_meta_and_design();
+    test_bug2014_draft_clear_player_slot();
     printf("rivals_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

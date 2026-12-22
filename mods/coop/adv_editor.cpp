@@ -2931,6 +2931,7 @@ static void on_player_leave(uint8_t id)
 {
     g_blob_assembler.erase_sender(id);
     g_blob_out_queues.erase_peer(id);
+    g_host.history.erase(id);
     if (is_host()) {
         wire::Key3 old_k;
         if (g_ed_election.leave(id, &old_k))

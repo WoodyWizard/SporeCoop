@@ -1921,11 +1921,12 @@ inline bool read_gift(net::Reader& r, GiftMsg& out)
     return true;
 }
 
-// SK_DRAFT_APPLY (7): u8 target_pid, u32 design_id, u32 key[3]
+// SK_DRAFT_APPLY (7): u8 target_pid, u32 design_id, u32 key[3], optional trailing u8 winner_pid (255 = legacy/fallback)
 struct DraftApplyMsg {
     uint8_t target_pid = 0;
     uint32_t design_id = 0;
     uint32_t key[3] = {0, 0, 0};
+    uint8_t winner_pid = 255;
 };
 
 inline void write_draft_apply(net::Writer& w, const DraftApplyMsg& m)
@@ -1935,6 +1936,8 @@ inline void write_draft_apply(net::Writer& w, const DraftApplyMsg& m)
     w.u32(m.key[0]);
     w.u32(m.key[1]);
     w.u32(m.key[2]);
+    if (m.winner_pid < kMaxPlayers)
+        w.u8(m.winner_pid);
 }
 
 inline bool read_draft_apply(net::Reader& r, DraftApplyMsg& out)
@@ -1944,7 +1947,15 @@ inline bool read_draft_apply(net::Reader& r, DraftApplyMsg& out)
     uint32_t k0 = r.u32(), k1 = r.u32(), k2 = r.u32();
     if (!r.ok() || t >= kMaxPlayers || !did)
         return false;
-    out = {t, did, {k0, k1, k2}};
+    uint8_t wp = 255;
+    if (r.left() >= 1) {
+        uint8_t raw_wp = r.u8();
+        if (!r.ok())
+            return false;
+        if (raw_wp < kMaxPlayers)
+            wp = raw_wp;
+    }
+    out = {t, did, {k0, k1, k2}, wp};
     return true;
 }
 

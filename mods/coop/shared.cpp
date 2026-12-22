@@ -533,6 +533,16 @@ void tick(net::Session& s, uint32_t mode, double now, bool elsewhere)
     }
 }
 
+static double res_delta_cap(const Res& r)
+{
+    if (r.id == 1)
+        return 1e4; // Tribe food per message
+    if (r.id == 2)
+        return 1e6; // Civ money per message
+    return 1e7;     // Space money per message
+}
+static double res_owed_cap(const Res& r) { return res_delta_cap(r) * 10.0; }
+
 void on_message(net::Session& s, uint8_t type, uint8_t from, net::Reader& rd)
 {
     // decode first (wire/shared_res.h); the cut ack list of a MSG_RES is refused where it was before (below)
@@ -560,6 +570,11 @@ void on_message(net::Session& s, uint8_t type, uint8_t from, net::Reader& rd)
                                         r.mode == g_last_stage_mode);
             if (!mode_ok || own_world::peer_elsewhere(from))
                 return;
+            // BUG-2014: reject duplicate/replayed seq already acknowledged for this guest.
+            if (add.has_seq) {
+                if (auto it = r.acked.find(from); it != r.acked.end() && (int32_t)(add.seq - it->second) <= 0)
+                    return;
+            }
         }
         if (r.mode == modes::kSpace && type == net::MSG_RES && s.role() == net::Role::Client && rivalry::merge_pending())
             return; // BUG-1414: our own budget merges first (space_rivalry.cpp); the host sends its total again within 2 s
@@ -573,7 +588,9 @@ void on_message(net::Session& s, uint8_t type, uint8_t from, net::Reader& rd)
                 r.acked[from] = add.seq;
                 r.ack_dirty = true;
             }
-            if (std::fabs(v) < 1e7) {
+            const double dcap = res_delta_cap(r);
+            const double ocap = res_owed_cap(r);
+            if (std::isfinite(v) && std::fabs(v) <= dcap) {
                 uint32_t w = modes::current_world();
                 if (r.owed == 0)
                     r.owed_world = w;
@@ -582,9 +599,11 @@ void on_message(net::Session& s, uint8_t type, uint8_t from, net::Reader& rd)
                     r.causes.clear();
                     r.owed_world = w;
                 }
-                r.owed += v;
-                r.causes[from] += v;
-                (v > 0 ? r.gained : r.spent) += v;
+                double next_owed = std::clamp(r.owed + v, -ocap, ocap);
+                double applied_v = next_owed - r.owed;
+                r.owed = next_owed;
+                r.causes[from] += applied_v;
+                (applied_v > 0 ? r.gained : r.spent) += applied_v;
             }
             H->log(M, SK_INFO, "shared %s %+.1f from player %u owed (the game cannot hold it now)", r.name, v, from);
             return;
@@ -644,7 +663,7 @@ void on_message(net::Session& s, uint8_t type, uint8_t from, net::Reader& rd)
                 r.acked[from] = add.seq;
                 r.ack_dirty = true;
             }
-            if (std::fabs(v) < 1e7) {
+            if (std::isfinite(v) && std::fabs(v) <= res_delta_cap(r)) {
                 double d = add_counted(r, cur, v); // BUG-1009: the part the floor / the cap let through
                 r.applied += d;
                 r.causes[from] += d;

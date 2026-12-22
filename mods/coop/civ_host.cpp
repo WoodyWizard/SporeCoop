@@ -152,19 +152,23 @@ static void claims_refresh()
 // the game saves: the claims by position into the store (world record civ.owners v1: city spots, vehicle spots)
 static void claims_save(pstore::Store& s, int64_t now)
 {
+    // BUG-2005: Save & Quit can flush the world store after mode_id() has already transitioned away from kCiv.
+    bool has_state = !g_city_spots.empty() || !g_veh_spots.empty() || !g_city_claim.empty() || !g_veh_claim.empty();
     if (!g_store_fix || !g_claims_serial || g_claims_serial != store::serial() || &s != store::world() ||
-        game::mode_id() != modes::kCiv || civ_rivals::active())
+        (game::mode_id() != modes::kCiv && !has_state) || civ_rivals::active() ||
+        rivals::stage_is_rivals(rivals::Stage::Civ))
         return;
     void* pc = player_civ();
-    if (!pc)
+    if (!pc && g_city_spots.empty() && g_veh_spots.empty())
         return;
     std::vector<claims::Spot> cs = g_city_spots, vs = g_veh_spots; // (not matched yet: as they were read)
-    for (void* c : vec_of((uint8_t*)pc + kCivCities))
-        if (auto it = g_city_claim.find(c); it != g_city_claim.end()) {
-            net::Vec3 q = city_pos(c);
-            cs.push_back({q.x, q.y, q.z, it->second,
-                          (uint8_t)((g_city_gifted.count(c) ? 1 : 0) | (g_city_captured.count(c) ? 2 : 0))});
-        }
+    if (pc)
+        for (void* c : vec_of((uint8_t*)pc + kCivCities))
+            if (auto it = g_city_claim.find(c); it != g_city_claim.end()) {
+                net::Vec3 q = city_pos(c);
+                cs.push_back({q.x, q.y, q.z, it->second,
+                              (uint8_t)((g_city_gifted.count(c) ? 1 : 0) | (g_city_captured.count(c) ? 2 : 0))});
+            }
     for (auto& [v, k] : g_veh_claim)
         if (hv_find(v)) {
             net::Vec3 q = veh_pos(v);
@@ -740,8 +744,20 @@ PLAYER_STATE("civ.held_builds",
 // BUG-0807: refund a guest's building when the host's game cannot build it, with a notice.
 static constexpr float kRefundMax = 100000.f;
 float g_build_refunded;
+float g_build_fail_cost = 0.0f; // BUG-2015: authoritative native cost of the last failed build_in_city
 static void refund_build(uint8_t from, float paid, const char* why);
 const char* g_build_fail = ""; // why the last build_in_city failed
+
+static int city_bld_slot_count(void* city)
+{
+    if (!city || !skg::readable((const uint8_t*)city + kCitySlots, 8))
+        return 0;
+    uint8_t* sb = F<uint8_t*>(city, kCitySlots);
+    uint8_t* se = F<uint8_t*>(city, kCitySlots + 4);
+    if (!sb || se <= sb || (se - sb) > 64 * 0x18)
+        return 0;
+    return std::min(32, (int)((se - sb) / 0x18));
+}
 // BUG-0602 diagnostics: the layout slot a building is in (-1: none) and the distance from p to the nearest slot
 int slot_of(void* city, void* b, const net::Vec3& p, float* nearest, void** occ)
 {
@@ -1026,9 +1042,13 @@ void host_tick(double now)
             }
             if (!b && listed && type_for_noun(h.noun) != 0) {
                 float cap = civ_rivals_logic::catalog_max_building_cost(h.noun);
-                float safe_paid = (std::isfinite(h.paid) && h.paid > 0.f) ? std::min(h.paid, cap) : 0.f;
+                if (g_build_fail_cost > 0.f)
+                    cap = std::min(cap, g_build_fail_cost);
+                float safe_paid = (city_bld_slot_count(live_city) > 0 && std::isfinite(h.paid) && h.paid > 0.f)
+                                      ? std::min(h.paid, cap)
+                                      : 0.f;
                 if (safe_paid > 0.f)
-                    refund_build(h.from, safe_paid, g_build_fail); // BUG-0807 / BUG-1724
+                    refund_build(h.from, safe_paid, g_build_fail); // BUG-0807 / BUG-1724 / BUG-2015
             }
         }
     }
@@ -1403,6 +1423,7 @@ COOP_FIX("civ.build_money", "BUG-0613", g_fix_build_money,
 void* build_in_city(void* city, uint32_t noun, const net::Vec3& pos, bool pay)
 {
     g_build_fail = "no free slot";
+    g_build_fail_cost = 0.0f;
     uint32_t type = type_for_noun(noun);
     if (!type || !city)
         return nullptr;
@@ -1419,6 +1440,9 @@ void* build_in_city(void* city, uint32_t noun, const net::Vec3& pos, bool pay)
         g_n.bld_rekeys++;
     } else
         thiscall<void>(a_SetBuildingModel, city, b, type);
+    float native_cost = vcall<float>(b, 0x5C / 4);
+    if (std::isfinite(native_cost) && native_cost > 0.0f)
+        g_build_fail_cost = native_cost;
     if (pay && g_fix_build_money) { // BUG-0613
         bool riv = civ_rivals::active();
         void* civ = riv ? F<void*>(city, kCityCiv) : player_civ();
@@ -1624,7 +1648,7 @@ void host_command(uint8_t from, net::Reader& r)
         return x.v;
     };
     auto reject = [&] {
-        if (from != C.sess->my_id()) {
+        if (C.sess && from != C.sess->my_id()) {
             g_n.cmds_rejected++;
             if (g_n.cmds_rejected <= 20) // BUG-0325 diagnostics: which command, from whom, why
                 H->log(M, SK_INFO, "civ: rejected command kind %u from player %u%s", (unsigned)kind, (unsigned)from, why);
@@ -1632,7 +1656,7 @@ void host_command(uint8_t from, net::Reader& r)
     };
     // BUG-1478 (CIV-5): a superweapon, a city purchase or a capture of a guest that plays another Civ world of its own is
     // not the host's world's (its target, its city index are of that world): dropped
-    if ((kind == 5 || kind == 6 || kind == 7) && from != C.sess->my_id() &&
+    if ((kind == 5 || kind == 6 || kind == 7) && C.sess && from != C.sess->my_id() &&
         !civlogic::host_takes_world_cmd(g_local_play_gate_fix, own_world::peer_elsewhere(from))) {
         snprintf(why, sizeof why, " (the player plays another Civ world)");
         g_n.world_cmds_dropped++;
@@ -1837,7 +1861,10 @@ void host_command(uint8_t from, net::Reader& r)
             void* b = build_in_city(city, noun, p, false); // the guest paid in its planner (shared money)
             g_build_from = -1;
             if (!b) {
-                refund_build(from, safe_paid, g_build_fail);
+                // BUG-2015: Cap refund to the exact authoritative cost of this single building (and 0 if city has no slots).
+                float cap = g_build_fail_cost > 0.0f ? std::min(max_catalog, g_build_fail_cost) : max_catalog;
+                float refund = city_bld_slot_count(city) > 0 ? std::min(safe_paid, cap) : 0.0f;
+                refund_build(from, refund, g_build_fail);
                 return reject();
             }
         }

@@ -136,6 +136,19 @@ uint32_t g_rewarded;              // the last contract id this machine was paid 
 uint32_t n_offered, n_done, n_failed, n_rewards, n_tools, n_raids, n_ships, n_gone;
 int g_money_got;
 std::mt19937 g_rng{0x5EED};
+bool g_rng_seeded_session = false;
+
+void reseed_rng()
+{
+    uint64_t tc = GetTickCount64();
+    uint32_t seed = (uint32_t)(tc ^ (tc >> 32)) ^ (uint32_t)GetCurrentProcessId() ^ 0xC0B0u;
+    if (H)
+        seed ^= (uint32_t)(H->time_seconds() * 1000.0);
+    std::random_device rd;
+    seed ^= rd();
+    g_rng.seed(seed);
+    g_rng_seeded_session = true;
+}
 
 bool connected() { return spaceext::connected(); }
 bool host() { return spaceext::is_host(); }
@@ -260,7 +273,7 @@ void* inventory()
     if (!spaceext::in_space() || spaceext::away())
         return nullptr; // outside Space (or away test hook) there is no live inventory (SP-11)
     void* sg = (a_SpaceGame && skg::readable((void*)a_SpaceGame, 4)) ? *(void**)a_SpaceGame : nullptr;
-    if (!skg::readable(sg, 0x44))
+    if (!sg || !skg::readable(sg, 0x44))
         return nullptr;
     void* inv = F<void*>(sg, 0x40);
     return skg::readable(inv, 0x10) ? inv : nullptr;
@@ -873,6 +886,8 @@ std::string offer(uint8_t type, const std::string& arg)
         return "contracts are disabled in Rivals mode";
     if (g.state == S_OFFERED || g.state == S_ACTIVE)
         return "a contract is running (coop.space contracts cancel)";
+    if (!g_rng_seeded_session)
+        reseed_rng();
     Contract c;
     c.id = (g_rng() & 0x7FFFFFFF) | 1;
     c.type = type;
@@ -1517,6 +1532,8 @@ void reset_state()
 
 void host_tick(double t)
 {
+    if (!g_rng_seeded_session)
+        reseed_rng();
     if (spacelogic::contract_should_reset_on_world_change(g_rivals_world_fix, g_contract_epoch, spaceext::world_epoch(),
                                                           g.state != S_NONE)) {
         H->log(M, SK_INFO, "contracts: cleared stale contract id=%u on Space world change (BUG-1582)", g.id);
@@ -1611,7 +1628,7 @@ bool init(const SkHost* h, SkMod* m)
     a_AddItemByKey = S("Simulator::cPlayerInventory::AddItemByKey");
     a_Context = S("SporeCoop::Space_GetCurrentContext");
     a_BadgeRank = S("SporeCoop::BadgeManager_GetRank"); // GD-45
-    g_rng.seed((uint32_t)(h->time_seconds() * 1000) ^ 0xC0B0u);
+    reseed_rng();
     spacecoop::set_raid_listener([](void* mission, uint32_t place, int state) {
         if (g_hide_ships)
             return; // tests: a raid whose ships never came cannot end defended or plundered either
@@ -1642,6 +1659,8 @@ void tick(double t)
             reset_state();
         return;
     }
+    if (!g_rng_seeded_session)
+        reseed_rng();
     if (spacelogic::contract_should_reset_on_world_change(g_rivals_world_fix, g_contract_epoch, spaceext::world_epoch(),
                                                           g.state != S_NONE)) {
         if (H && M)
@@ -1673,7 +1692,7 @@ void tick(double t)
 void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
 {
     double t = now();
-    if (kind == K_STATE && !host()) {
+    if (kind == K_STATE && !host() && origin == 0) {
         Contract c;
         if (!read_state(r, c, t))
             return;
@@ -1684,7 +1703,7 @@ void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         wire::space_contracts::Accept m;
         if (m.read(r) && m.id == g.id)
             accept(origin);
-    } else if (kind == K_RESULT && !host()) {
+    } else if (kind == K_RESULT && !host() && origin == 0) {
         wire::space_contracts::Result m;
         if (m.read(r))
             on_result(m.id, m.ok, m.reason, m.money, m.tool, m.crew, m.type);
@@ -1774,7 +1793,12 @@ LIFECYCLE_HOOK(
     false);
 
 // lifecycle-exempt: a Space feature (space_ext.h), run by spaceext::session_end_all from the spacecoop.session hook
-void on_session_end() { reset_state(); }
+void on_session_end()
+{
+    reset_state();
+    g_rewarded = 0;
+    g_rng_seeded_session = false;
+}
 
 static bool g_contract_button_fix = true;
 COOP_FIX("space.contract_button", "BUG-1951", g_contract_button_fix, "space: bind contract actions to the contract on screen");

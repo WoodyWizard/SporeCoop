@@ -42,6 +42,7 @@ bool part_prop_bytes(uint32_t id, uint32_t group, std::vector<uint8_t>& out);
 namespace coop_core {
 extern int g_home_kill_suppress_count;
 extern double g_home_kill_suppress_until;
+uint32_t peer_mode(uint8_t id);
 }
 
 namespace creature_rivals {
@@ -181,6 +182,14 @@ struct SavedPlayerState {
 
 static PlayerNest g_nests[rivals::kMaxPlayers];
 static PerPlayerSpeciesTables g_tables;
+struct PendingGuestCharge {
+    float cost = 0.0f;
+    uint32_t seq = 0;
+};
+static std::vector<PendingGuestCharge> g_pending_guest_charges; // BUG-2015: deferred while Guest is outside Creature stage
+static std::vector<int32_t> g_pending_draft_payouts;            // BUG-2015: deferred while Guest is outside Creature stage
+static std::set<uint32_t> g_applied_charge_seqs;                // BUG-2015: deduplicate kSkChargeDna by seq
+static uint32_t g_store_serial = 0;                             // BUG-2015: per-player store serial for creature.rivals
 static std::map<uint32_t, std::array<uint32_t, 3>> g_known_wild_keys; // species_inst -> full ResourceKey
 static std::map<uint16_t, uint8_t> g_proxy_family_owner;              // guest: proxy_id -> owner player (0..3)
 static GuestProgress g_guest_prog[rivals::kMaxPlayers];
@@ -307,6 +316,10 @@ static void reset_state()
     g_guest_mig_target = PlayerNest{};
     g_pending_p0_writes.clear(); // BUG-1711 (CRE-06)
     g_pending_migrations.clear();
+    g_pending_guest_charges.clear();
+    g_pending_draft_payouts.clear();
+    g_applied_charge_seqs.clear();
+    g_store_serial = 0;
     g_tables.reset();
     g_known_wild_keys.clear();
     g_proxy_family_owner.clear();
@@ -335,7 +348,8 @@ SESSION_STATE(
     "creature_rivals.session", nullptr, [] { reset_state(); },
     []() -> size_t {
         size_t n = g_known_wild_keys.size() + g_proxy_family_owner.size() + g_draft_keys.size() +
-                   g_guest_last_table.size() + g_saved_players.size();
+                   g_guest_last_table.size() + g_saved_players.size() + g_pending_guest_charges.size() +
+                   g_pending_draft_payouts.size() + g_applied_charge_seqs.size();
         for (int i = 0; i < rivals::kMaxPlayers; i++)
             n += (g_nests[i].assigned ? 1 : 0) + g_dna_charges[i].size();
         return n;
@@ -381,6 +395,198 @@ PLAYER_STATE(
             return 0;
         return (g_nests[id].assigned ? 1 : 0) + g_tables.by_player[id].size() + g_dna_charges[id].size();
     });
+
+// ---------------- Persistence (BUG-2015: store.cpp "creature.rivals" v1) ----------------
+static void store_load_if_opened()
+{
+    pstore::Store* w = store::world();
+    uint32_t ser = store::serial();
+    if (!w || ser == g_store_serial)
+        return;
+    g_store_serial = ser;
+    const pstore::Record* rec = w->get_world("creature.rivals");
+    if (!rec || rec->ver != 1)
+        return;
+    pstore::In in(rec->data);
+    uint16_t n_ext = in.u16();
+    if (!in.ok || n_ext > kMaxSpeciesRecords)
+        return;
+    for (uint16_t i = 0; i < n_ext && in.ok; i++) {
+        uint32_t inst = in.u32();
+        if (in.ok && inst != 0) {
+            g_tables.extinct_species.insert(inst);
+            g_tables.extinct_rewarded.insert(inst);
+        }
+    }
+    uint8_t n_pl = in.u8();
+    if (!in.ok || n_pl > 32)
+        return;
+    for (uint8_t pi = 0; pi < n_pl && in.ok; pi++) {
+        std::string pkey = in.str();
+        uint8_t has_nest = in.u8();
+        SavedPlayerState sp{};
+        if (has_nest) {
+            float nx = in.f32(), ny = in.f32(), nz = in.f32();
+            uint32_t sk0 = in.u32(), sk1 = in.u32(), sk2 = in.u32();
+            uint32_t orig_inst = in.u32();
+            uint32_t ok0 = in.u32(), ok1 = in.u32(), ok2 = in.u32();
+            if (in.ok && finite3(nx, ny, nz)) {
+                sp.nest.assigned = true;
+                sp.nest.nest_pos = {nx, ny, nz};
+                sp.nest.species_key[0] = sk0;
+                sp.nest.species_key[1] = sk1;
+                sp.nest.species_key[2] = sk2;
+                sp.nest.orig_species_inst = orig_inst;
+                sp.nest.orig_species_key[0] = ok0;
+                sp.nest.orig_species_key[1] = ok1;
+                sp.nest.orig_species_key[2] = ok2;
+            }
+        }
+        uint16_t n_rel = in.u16();
+        if (!in.ok || n_rel > kMaxSpeciesRecords)
+            return;
+        for (uint16_t ri = 0; ri < n_rel && in.ok; ri++) {
+            SpeciesEntry e{};
+            e.key[0] = in.u32();
+            e.key[1] = in.u32();
+            e.key[2] = in.u32();
+            e.relation = in.i32();
+            e.x = in.u32();
+            e.impressed = in.u32();
+            e.killed = in.u32();
+            e.extinct = in.u8() != 0;
+            if (in.ok && e.key[0] != 0) {
+                if (e.extinct) {
+                    g_tables.extinct_species.insert(e.key[0]);
+                    g_tables.extinct_rewarded.insert(e.key[0]);
+                }
+                sp.rels[e.key[0]] = e;
+            }
+        }
+        if (!in.ok || pkey.empty())
+            continue;
+        if (pkey == "host") {
+            if (!g_nests[0].assigned && sp.nest.assigned) {
+                g_nests[0] = sp.nest;
+                if (g_nests[0].species_key[0] != 0)
+                    g_tables.set_home_species(0, g_nests[0].species_key[0]);
+            }
+            if (g_tables.by_player[0].empty() && !sp.rels.empty()) {
+                for (const auto& [inst, e] : sp.rels) {
+                    if (is_allied_rel(e.relation))
+                        g_tables.ever_allied[0].insert(inst);
+                    if (e.impressed > 0)
+                        g_tables.max_impressed[0][inst] = e.impressed;
+                }
+                g_tables.by_player[0] = std::move(sp.rels);
+            }
+        } else {
+            bool live_slot = false;
+            for (int p = 1; p < rivals::kMaxPlayers; p++)
+                if (g_slot_key[p] == pkey && (g_nests[p].assigned || !g_tables.by_player[p].empty()))
+                    live_slot = true;
+            if (!live_slot && !g_saved_players.count(pkey))
+                g_saved_players[pkey] = std::move(sp);
+        }
+    }
+    if (H && M)
+        H->log(M, SK_INFO, "creature_rivals: restored persisted nests/relations from store (%zu saved players, %zu extinct)",
+               g_saved_players.size(), g_tables.extinct_species.size());
+}
+
+static void store_save(pstore::Store& st, int64_t now)
+{
+    // BUG-2005 / BUG-2015: Save & Quit can flush the world store after mode_id() has already left kCreature.
+    bool has_state = !g_saved_players.empty() || !g_tables.extinct_species.empty();
+    for (int p = 0; !has_state && p < rivals::kMaxPlayers; p++)
+        has_state = g_nests[p].assigned || !g_tables.by_player[p].empty();
+    if (!g_creature_rivals_fix || !is_host() || !rivals::stage_is_rivals(rivals::Stage::Creature) ||
+        (!active() && !has_state))
+        return;
+    if (!g_store_serial || g_store_serial != store::serial() || &st != store::world())
+        return;
+    std::map<std::string, SavedPlayerState> merged = g_saved_players;
+    for (int p = 0; p < rivals::kMaxPlayers; p++) {
+        if (!g_nests[p].assigned && g_tables.by_player[p].empty())
+            continue;
+        std::string k = (p == 0) ? std::string("host")
+                                 : (!g_slot_key[p].empty() ? g_slot_key[p] : store::key_of((uint8_t)p));
+        if (k.empty() || (k != "host" && k.rfind("s:", 0) != 0))
+            continue;
+        SavedPlayerState sp{};
+        if (g_nests[p].assigned)
+            sp.nest = g_nests[p];
+        sp.rels = g_tables.by_player[p];
+        merged[k] = std::move(sp);
+    }
+    if (merged.empty() && g_tables.extinct_species.empty())
+        return;
+    pstore::Out o;
+    uint16_t n_ext = (uint16_t)std::min<size_t>(g_tables.extinct_species.size(), kMaxSpeciesRecords);
+    o.u16(n_ext);
+    uint16_t wrote_ext = 0;
+    for (uint32_t inst : g_tables.extinct_species) {
+        if (wrote_ext++ >= n_ext)
+            break;
+        o.u32(inst);
+    }
+    std::vector<std::string> owners;
+    uint8_t n_pl = (uint8_t)std::min<size_t>(merged.size(), 32);
+    o.u8(n_pl);
+    uint8_t wrote_pl = 0;
+    for (const auto& [k, sp] : merged) {
+        if (wrote_pl++ >= n_pl)
+            break;
+        o.str(k);
+        if (k != "host")
+            owners.push_back(k);
+        bool has_nest = sp.nest.assigned && finite3(sp.nest.nest_pos.x, sp.nest.nest_pos.y, sp.nest.nest_pos.z);
+        o.u8(has_nest ? 1 : 0);
+        if (has_nest) {
+            o.f32(sp.nest.nest_pos.x);
+            o.f32(sp.nest.nest_pos.y);
+            o.f32(sp.nest.nest_pos.z);
+            o.u32(sp.nest.species_key[0]);
+            o.u32(sp.nest.species_key[1]);
+            o.u32(sp.nest.species_key[2]);
+            o.u32(sp.nest.orig_species_inst);
+            o.u32(sp.nest.orig_species_key[0]);
+            o.u32(sp.nest.orig_species_key[1]);
+            o.u32(sp.nest.orig_species_key[2]);
+        }
+        uint16_t n_rel = (uint16_t)std::min<size_t>(sp.rels.size(), kMaxSpeciesRecords);
+        o.u16(n_rel);
+        uint16_t wrote_rel = 0;
+        for (const auto& [inst, e] : sp.rels) {
+            (void)inst;
+            if (wrote_rel++ >= n_rel)
+                break;
+            o.u32(e.key[0]);
+            o.u32(e.key[1]);
+            o.u32(e.key[2]);
+            o.i32(e.relation);
+            o.u32(e.x);
+            o.u32(e.impressed);
+            o.u32(e.killed);
+            o.u8(e.extinct ? 1 : 0);
+        }
+    }
+    st.put_world("creature.rivals", 1, o.d);
+    store::mark_owners(st, "creature.rivals.owner", owners, now);
+}
+
+static void store_adopt(const std::string& from, const std::string& to)
+{
+    if (auto it = g_saved_players.find(from); it != g_saved_players.end()) {
+        g_saved_players[to] = std::move(it->second);
+        g_saved_players.erase(it);
+    }
+    for (int i = 1; i < rivals::kMaxPlayers; i++)
+        if (g_slot_key[i] == from)
+            g_slot_key[i] = to;
+}
+
+static bool g_cr_store_reg = store::add({"creature.rivals", store_save, store_adopt, store_load_if_opened});
 
 // ---------------- Helpers: Herds, Species, Ownership ----------------
 static bool herd_nest_pos(void* herd, net::Vec3& out)
@@ -1232,8 +1438,15 @@ static void host_assign_nests(bool force_reassign = false)
                         if (g_nests[pid].species_key[0] != 0)
                             g_tables.set_home_species(pid, g_nests[pid].species_key[0]);
                     }
-                    if (!it->second.rels.empty())
+                    if (!it->second.rels.empty()) {
+                        for (const auto& [inst, e] : it->second.rels) {
+                            if (is_allied_rel(e.relation))
+                                g_tables.ever_allied[pid].insert(inst);
+                            if (e.impressed > 0)
+                                g_tables.max_impressed[pid][inst] = e.impressed;
+                        }
                         g_tables.by_player[pid] = std::move(it->second.rels);
+                    }
                     g_saved_players.erase(it);
                     changed = true;
                     if (H && M)
@@ -3013,6 +3226,9 @@ static bool on_buy_influence(uint8_t actor, int32_t price, int32_t /*gain*/)
     }
     if (!rivals::valid_player(actor) || !g_guest_prog[actor].known)
         return false;
+    // BUG-2015: block Guest Buy Influence when Guest is not actively in Creature stage (e.g. in Creature Editor / menu).
+    if (coop_core::peer_mode(actor) != modes::kCreature)
+        return false;
     double now = H ? H->time_seconds() : 0.0;
     float avail = g_dna_charges[actor].effective_dna(g_guest_prog[actor].dna, now);
     if (avail + 0.01f < (float)price)
@@ -3365,22 +3581,53 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
                 if (C.feed)
                     C.feed(ru() ? "Скопированная часть драфта разблокирована!" : "Copied draft creature part unlocked!");
             }
-        } else if (dm.op == kDraftOpPayoutDna && dm.amount > 0) {
-            game::dna_add_raw((float)dm.amount);
-            g_draft_payouts++;
+        } else if (dm.op == kDraftOpPayoutDna && dm.amount > 0 && dm.amount <= 100000) {
+            // BUG-2015: defer payout until Guest is in Creature stage with a live avatar.
+            if (game::in_creature_stage() && game::avatar()) {
+                game::dna_add_raw((float)dm.amount);
+                g_draft_payouts++;
+            } else if (g_pending_draft_payouts.size() < 64) {
+                g_pending_draft_payouts.push_back(dm.amount);
+            }
         }
         return;
     }
     if (subkind == kSkChargeDna && is_guest() && from == 0) {
         float cost = 0.0f;
         uint32_t seq = 0;
-        if (read_charge_dna(r, cost, seq)) {
-            game::dna_add_raw(-cost);
-            g_inf_buys++;
-            if (seq != 0) {
-                net::Writer aw;
-                write_charge_dna_ack(aw, seq, game::dna());
-                rivals::send_faction_to(0, rivals::Stage::Creature, kSkChargeDnaAck, aw);
+        if (read_charge_dna(r, cost, seq) && std::isfinite(cost) && cost > 0.0f && cost <= 100000.0f) {
+            // BUG-2015: deduplicate by seq and defer while Guest is outside Creature stage / without avatar.
+            if (seq != 0 && g_applied_charge_seqs.count(seq)) {
+                if (game::in_creature_stage() && game::avatar()) {
+                    net::Writer aw;
+                    write_charge_dna_ack(aw, seq, game::dna());
+                    rivals::send_faction_to(0, rivals::Stage::Creature, kSkChargeDnaAck, aw);
+                }
+                return;
+            }
+            if (game::in_creature_stage() && game::avatar()) {
+                if (seq != 0) {
+                    if (g_applied_charge_seqs.size() >= 512)
+                        g_applied_charge_seqs.erase(g_applied_charge_seqs.begin());
+                    g_applied_charge_seqs.insert(seq);
+                }
+                game::dna_add_raw(-cost);
+                g_inf_buys++;
+                if (seq != 0) {
+                    net::Writer aw;
+                    write_charge_dna_ack(aw, seq, game::dna());
+                    rivals::send_faction_to(0, rivals::Stage::Creature, kSkChargeDnaAck, aw);
+                }
+            } else {
+                bool dup = false;
+                if (seq != 0)
+                    for (const auto& pc : g_pending_guest_charges)
+                        if (pc.seq == seq) {
+                            dup = true;
+                            break;
+                        }
+                if (!dup && g_pending_guest_charges.size() < 64)
+                    g_pending_guest_charges.push_back({cost, seq});
             }
         }
         return;
@@ -3610,6 +3857,8 @@ void tick(double now)
     }
 
     if (is_host()) {
+        // BUG-2015: load persisted nests/species tables as soon as the world store opens, before assigning nests.
+        store_load_if_opened();
         // BUG-1711 (CRE-06): flush player-0 native table writes & Guest nest migrations queued while Host was in Editor
         if (!g_pending_p0_writes.empty()) {
             for (uint32_t sp_inst : g_pending_p0_writes)
@@ -3694,6 +3943,41 @@ void tick(double now)
             }
         }
     } else if (is_guest()) {
+        // BUG-2015: flush deferred DNA charges and draft payouts once Guest is back in Creature stage with an avatar.
+        if (game::avatar()) {
+            if (!g_pending_guest_charges.empty()) {
+                auto q = std::move(g_pending_guest_charges);
+                g_pending_guest_charges.clear();
+                for (const auto& pc : q) {
+                    if (pc.seq != 0) {
+                        if (g_applied_charge_seqs.count(pc.seq)) {
+                            net::Writer aw;
+                            write_charge_dna_ack(aw, pc.seq, game::dna());
+                            rivals::send_faction_to(0, rivals::Stage::Creature, kSkChargeDnaAck, aw);
+                            continue;
+                        }
+                        if (g_applied_charge_seqs.size() >= 512)
+                            g_applied_charge_seqs.erase(g_applied_charge_seqs.begin());
+                        g_applied_charge_seqs.insert(pc.seq);
+                    }
+                    game::dna_add_raw(-pc.cost);
+                    g_inf_buys++;
+                    if (pc.seq != 0) {
+                        net::Writer aw;
+                        write_charge_dna_ack(aw, pc.seq, game::dna());
+                        rivals::send_faction_to(0, rivals::Stage::Creature, kSkChargeDnaAck, aw);
+                    }
+                }
+            }
+            if (!g_pending_draft_payouts.empty()) {
+                auto q = std::move(g_pending_draft_payouts);
+                g_pending_draft_payouts.clear();
+                for (int32_t amt : q) {
+                    game::dna_add_raw((float)amt);
+                    g_draft_payouts++;
+                }
+            }
+        }
         // Guard against auto-spawning as a Civ-armored / outfitted creature at brain level 0 (BUG-1583)
         guest_guard_starter_species(now);
 

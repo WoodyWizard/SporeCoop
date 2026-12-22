@@ -26,6 +26,7 @@
 #include "net/protocol.h"
 #include "notify.h"
 #include "own_progress.h"
+#include "own_world.h"
 #include "savestrip.h"
 #include "sporekit_game.hpp"
 
@@ -168,6 +169,10 @@ static bool g_in_local_migrate = false;
 CALL_GUARD("nest.local_migrate", g_in_local_migrate);
 static float g_pending_migrate_dna = 0.f;
 static double g_pending_migrate_dna_until = 0.0;
+// BUG-2014: rate-limit and deduplicate kKindMigrate per nest herd so ping-ponging between nests cannot farm +500 DNA.
+static double g_migrate_rx_at = -100.0;
+static std::set<uint32_t> g_migrated_herd_serials;
+static uint32_t g_migrate_dna_grants = 0;
 bool in_relayed_migrate() { return g_in_join_nest; }
 bool in_local_migrate() { return g_in_local_migrate; }
 bool consume_migrate_dna(float delta)
@@ -1076,16 +1081,36 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         }
         if (!is_host() && from != 0)
             return;
+        if (is_host() && from != 0 && own_world::peer_elsewhere(from))
+            return;
+        // BUG-2014: rate-limit kKindMigrate and deduplicate visited nest herds so alternating nests cannot farm DNA.
+        double now = H ? H->time_seconds() : 0.0;
+        if (now - g_migrate_rx_at < 5.0)
+            return;
         // BUG-1713 (CRE-11): verify a real nest exists at `pos` BEFORE relaying kKindMigrate to other Guests
         void* nestObj = game::find_object(kNestNoun, pos, 15.f);
         if (!nestObj || !skg::readable(nestObj, 0x12C))
             return;
         void* nh = field<void*>(nestObj, 0x128);
-        if (!nh)
+        if (!nh || !skg::readable(nh, 0x28))
             return;
+        void* cur_herd = game::avatar_herd();
+        if (cur_herd && skg::readable(cur_herd, 0x28)) {
+            if (uint32_t cur_ser = game::object_serial(cur_herd))
+                g_migrated_herd_serials.insert(cur_ser);
+        }
+        uint32_t target_ser = game::object_serial(nh);
+        bool already_visited = (target_ser != 0 && g_migrated_herd_serials.count(target_ser) != 0);
+        if (already_visited || g_migrate_dna_grants >= 4u)
+            dna_awarded = 0.f;
+        g_migrate_rx_at = now;
+        if (target_ser != 0)
+            g_migrated_herd_serials.insert(target_ser);
+        if (dna_awarded > 0.f)
+            g_migrate_dna_grants++;
         if (is_host() && from != 0)
-            send_migrate(pos, from, dna_awarded); // relay to other Guests only after validating nestObj
-        if (nh != game::avatar_herd()) {
+            send_migrate(pos, from, dna_awarded); // relay to other Guests only after validating nestObj & dedup
+        if (nh != cur_herd) {
             callguard::Hold guard(g_in_join_nest);
             // BUG-1772 (EARLY-06) / BUG-1847: wrap Host relayed migration in actor::Scope(0) so side effects stay Host-owned;
             // on Guest in own_progress::active(), if local o_JoinNestHerd awards 0 DNA (goal not yet registered), credit dna_awarded once.
@@ -1198,6 +1223,9 @@ static void reset_nest_caches()
     g_mate_reply_fx.clear();
     g_pending_migrate_dna = 0.f;
     g_pending_migrate_dna_until = 0.0;
+    g_migrate_rx_at = -100.0;
+    g_migrated_herd_serials.clear();
+    g_migrate_dna_grants = 0;
     g_last_mate_call_tx = -100.0;
     for (double& t : g_mate_call_rx)
         t = 0.0;

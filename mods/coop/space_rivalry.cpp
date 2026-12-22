@@ -196,6 +196,13 @@ static std::vector<NameProp> g_props_names;
 static uint16_t g_split_seq, g_merge_seq;
 static int g_split_total, g_split_share;
 static std::map<uint8_t, int> g_merge_credit_of; // the budgets the last merge counted
+static std::set<uint8_t> g_merge_fix_pending;    // BUG-2015: one-time K_MERGE_FIX allowance per peer in active merge
+struct PendingMergeFix {
+    uint32_t epoch = 0;
+    int delta = 0;
+};
+static std::vector<PendingMergeFix> g_pending_merge_fixes; // BUG-2015: defer add_money out of Present
+static bool g_merge_fix_flush_scheduled = false;
 // player key (spaceext::kept_key, BUG-1107) -> its last reported budget (rejoins): space_kept.h (C5)
 static spacekept::KeptStore<int> g_store;
 static void budget_put(const std::string& key, int v) { g_store.put(key, v); }
@@ -227,11 +234,13 @@ PLAYER_STATE(
     [](uint8_t id) {
         g_budget.erase(id);
         g_merge_credit_of.erase(id);
+        g_merge_fix_pending.erase(id);
         g_adopt.erase(id);
         g_own_emp_hit_at.erase(id);
     },
     [](uint8_t id) -> size_t {
-        return g_budget.count(id) + g_merge_credit_of.count(id) + g_adopt.count(id) + g_own_emp_hit_at.count(id);
+        return g_budget.count(id) + g_merge_credit_of.count(id) + g_merge_fix_pending.count(id) + g_adopt.count(id) +
+               g_own_emp_hit_at.count(id);
     });
 static std::vector<std::pair<uint8_t, std::string>> g_roster;
 static double g_last_state;
@@ -455,15 +464,20 @@ static std::string host_apply(uint8_t action, uint8_t origin, uint8_t target, bo
             g_kept_rivals = false;
             g_props_names.clear();
             g_merge_credit_of.clear();
+            g_merge_fix_pending.clear();
+            g_pending_merge_fixes.clear();
         } else {
             // the merge: everybody's last reported budget is added to the host's money; each player
             // corrects the difference to its money at the switch (K_MERGE_FIX)
             int sum = 0;
             std::vector<int> credits;
             g_merge_credit_of.clear();
+            g_merge_fix_pending.clear();
+            g_pending_merge_fixes.clear();
             for (auto& [id, nm] : roster()) {
                 if (id == 0)
                     continue;
+                g_merge_fix_pending.insert(id);
                 if (g_budget.count(id))
                     g_merge_credit_of[id] = g_budget[id];
                 else if (g_merge_known_fix) { // BUG-1029: no report yet: the kept budget, or 0 for a newcomer
@@ -834,6 +848,20 @@ static void on_hit_msg(uint8_t origin, net::Reader& r)
     }
 }
 
+static void apply_pending_merge_fixes(void*)
+{
+    g_merge_fix_flush_scheduled = false;
+    auto fixes = std::move(g_pending_merge_fixes);
+    g_pending_merge_fixes.clear();
+    if (!spaceext::connected() || !spaceext::is_host() || spaceext::rivals() || !spaceext::in_space())
+        return;
+    uint32_t cur_epoch = spaceext::world_epoch();
+    for (const auto& f : fixes) {
+        if (f.epoch == cur_epoch)
+            add_money(f.delta); // shared.cpp sends the new total
+    }
+}
+
 static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
 {
     switch (kind) {
@@ -961,8 +989,15 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
     }
     case K_MERGE_FIX: {
         wire::space_rivalry::MergeFix m; // (read: |d| < 1e8)
-        if (m.read(r) && spaceext::is_host() && !spaceext::rivals())
-            add_money(m.d); // shared.cpp sends the new total
+        if (m.read(r) && spaceext::is_host() && !spaceext::rivals() && g_merge_fix_pending.erase(origin) > 0 &&
+            !own_world::peer_elsewhere(origin)) {
+            if (g_pending_merge_fixes.size() < 64)
+                g_pending_merge_fixes.push_back({spaceext::world_epoch(), m.d});
+            if (!g_merge_fix_flush_scheduled && H) {
+                g_merge_fix_flush_scheduled = true;
+                H->run_outside_frame(apply_pending_merge_fixes, nullptr);
+            }
+        }
         break;
     }
     default: break;
@@ -1301,6 +1336,8 @@ static void session_end()
     g_rel_names.clear();
     g_props_names.clear();
     g_merge_credit_of.clear();
+    g_merge_fix_pending.clear();
+    g_pending_merge_fixes.clear();
     g_roster.clear();
     g_hold_set_until = 0;
     g_rivals_sync_pending = false;
@@ -1597,6 +1634,8 @@ static bool init(const SkHost* h, SkMod* m)
 // Together worlds never inherit spaceext::rivals() == true.
 LIFECYCLE_HOOK("space_rivalry.world", lifecycle::kWorldChange, -34,
                [](const lifecycle::Ctx& c) {
+                   g_merge_fix_pending.clear();
+                   g_pending_merge_fixes.clear();
                    if (c.to_stage >= 0 && c.to_stage != stage_epoch::index_of(modes::kSpace)) {
                        spaceext::set_rivals(false);
                        g_kept_rivals = false;

@@ -1862,7 +1862,11 @@ static void load_saved_nations_from_store()
 
 static void save_nations_to_store(pstore::Store& s, int64_t now)
 {
-    if (!g_fix_civ_rejoin_nation || &s != store::world() || game::mode_id() != modes::kCiv)
+    if (!g_fix_civ_rejoin_nation || &s != store::world())
+        return;
+    // BUG-2005: Save & Quit can flush the world store after mode_id() has already left kCiv.
+    if (game::mode_id() != modes::kCiv &&
+        (g_saved_nations.by_key.empty() || !g_saved_store_serial || g_saved_store_serial != store::serial()))
         return;
     if (g_saved_nations.by_key.empty() && !s.get_world("civ.rivals_nations"))
         return;
@@ -2199,7 +2203,8 @@ static void SK_THISCALL h_CivRefreshUnlocks(void* civ)
             }
         }
     }
-    o_CivRefreshUnlocks(civ);
+    if (o_CivRefreshUnlocks)
+        o_CivRefreshUnlocks(civ);
 }
 
 static float call_rel_calc_guest_parity(RelCalcFn_t orig, void* rm, void* civA, void* civB)
@@ -4271,11 +4276,18 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
                 g_away_comm_actions.push_back({from, ca});
             return;
         }
-        // BUG-1728: defer heavy Civ simulator mutations (capture/trade/city-buy/diplo) out of Present via run_outside_frame.
+        // BUG-1728 / BUG-2013: defer heavy Civ simulator mutations (capture/trade/city-buy/diplo) out of Present via
+        // run_outside_frame, capturing drain generation and sender identity so disconnects/slot reuse drop stale ops.
         uint32_t epoch = game::stage_epoch(modes::kCiv);
-        auto do_comm = [epoch, from, ca]() {
+        uint32_t gen = g_away_drain_gen;
+        std::string sender_key = player_stable_key(from);
+        auto do_comm = [epoch, gen, from, sender_key = std::move(sender_key), ca]() {
             if (!is_host() || !active() || game::mode_id() != modes::kCiv ||
-                game::stage_epoch(modes::kCiv) != epoch)
+                game::stage_epoch(modes::kCiv) != epoch || gen != g_away_drain_gen)
+                return;
+            if (!C.sess || !net::is_player(*C.sess, from))
+                return;
+            if (!sender_key.empty() && player_stable_key(from) != sender_key)
                 return;
             host_apply_comm_action(from, ca);
         };
@@ -4292,13 +4304,30 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
         TradePromptMsg tp;
         if (!read_trade_prompt(r, tp))
             return;
-        void* sc = civ_by_pol(tp.sender_pol);
-        void* tc = civ::host_city(tp.city_idx);
-        if (sc && tc && skg::readable(sc, 0x43C)) {
-            F<uint32_t>(sc, 0x434) = 5;
-            F<void*>(sc, 0x438) = nullptr;
-            o_CivRequestTrade(sc, tc);
-        }
+        // BUG-2013: defer o_CivRequestTrade outside Present with epoch/gen/player validation.
+        uint32_t epoch = game::stage_epoch(modes::kCiv);
+        uint32_t gen = g_away_drain_gen;
+        uint8_t me = my_id();
+        std::string my_key = player_stable_key(me);
+        auto do_trade = [epoch, gen, me, my_key = std::move(my_key), tp]() {
+            if (!is_guest() || !active() || !o_CivRequestTrade || game::mode_id() != modes::kCiv ||
+                game::stage_epoch(modes::kCiv) != epoch || gen != g_away_drain_gen)
+                return;
+            if (!C.sess || my_id() != me || (!my_key.empty() && player_stable_key(me) != my_key))
+                return;
+            void* sc = civ_by_pol(tp.sender_pol);
+            void* tc = civ::host_city(tp.city_idx);
+            if (sc && tc && skg::readable(sc, 0x43C)) {
+                F<uint32_t>(sc, 0x434) = 5;
+                F<void*>(sc, 0x438) = nullptr;
+                o_CivRequestTrade(sc, tc);
+            }
+        };
+        if (H && H->run_outside_frame)
+            H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
+                                 new std::function<void()>(std::move(do_trade)));
+        else
+            do_trade();
         return;
     }
     if (subkind == kSkSwAck) {
@@ -4325,7 +4354,8 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
         DraftApplyMsg dm;
         if (!read_draft_apply(r, dm) || dm.target_pid >= kMaxPlayers)
             return;
-        uint8_t winner = rivals::draft_state().winner;
+        // BUG-2014: prefer wire winner_pid over local draft_state().winner in case winner disconnected mid-draft.
+        uint8_t winner = dm.winner_pid < kMaxPlayers ? dm.winner_pid : rivals::draft_state().winner;
         auto try_apply = [](const DraftApplyMsg& m, uint8_t win) -> bool {
             void* tc = civ_of_player(m.target_pid);
             if (!tc || !a_CivSetDesign || !m.key[0])
@@ -4470,9 +4500,9 @@ static void hook_draft_pick(uint8_t actor, uint32_t item_id, uint8_t kind, const
         record_and_apply_design(actor, ac, item_id, key);
     g_draft_applied_ids[actor].push_back(item_id);
     g_st.draft_applied++;
-    // BUG-1641: broadcast draft pick to ALL guests so G1<->G2 and Host picks stay in sync everywhere
+    // BUG-1641 / BUG-2014: broadcast draft pick (with winner_pid) to ALL guests so G1<->G2 and Host picks stay in sync everywhere
     if (actor < kMaxPlayers && key[0]) {
-        DraftApplyMsg dm{actor, item_id, {key[0], key[1], key[2]}};
+        DraftApplyMsg dm{actor, item_id, {key[0], key[1], key[2]}, g_draft_winner};
         net::Writer w;
         write_draft_apply(w, dm);
         rivals::broadcast_faction(rivals::Stage::Civ, wire::rivals_faction::SK_DRAFT_APPLY, w);
