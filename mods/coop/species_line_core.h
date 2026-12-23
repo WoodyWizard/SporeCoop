@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -228,6 +229,50 @@ inline bool decode(const std::vector<uint8_t>& d, Row& out)
 // A peer before 0.7.16 does not know the type: its dispatch drops it (nothing changes there).
 enum Kind : uint8_t { kRow = 1, kStored = 2, kBundle = 3 };
 constexpr size_t kChunk = 900;
+
+// Session-scoped 0x7B...... bundle registration cache (cleared on session_reset because creations::on_session_end()
+// drops all g_line_pkgs DBPF packages at session end, BUG-2068 / Bug #5).
+inline bool should_register_shared_bundle(bool already_registered, bool previously_failed)
+{
+    return !already_registered && !previously_failed;
+}
+
+template <class KeyT>
+struct RegCache {
+    std::map<uint32_t, KeyT> reg;
+    std::set<uint32_t> failed;
+
+    void clear()
+    {
+        reg.clear();
+        failed.clear();
+    }
+
+    size_t size() const { return reg.size() + failed.size(); }
+
+    bool needs_register(uint32_t shared) const
+    {
+        return is_shared(shared) &&
+               should_register_shared_bundle(reg.count(shared) != 0, failed.count(shared) != 0);
+    }
+
+    void record(uint32_t shared, const KeyT& k)
+    {
+        if (!is_shared(shared))
+            return;
+        if (k.instance)
+            reg[shared] = k;
+        else
+            failed.insert(shared);
+    }
+
+    template <class KeyKnown>
+    KeyT lookup(uint32_t shared, KeyKnown key_known) const
+    {
+        auto it = reg.find(shared);
+        return it != reg.end() && key_known(it->second) ? it->second : KeyT{};
+    }
+};
 
 // ---- Creature-stage starter filtering (BUG-1583) ----
 // Prevents a guest without explicit Creature selection from auto-spawning as a Tribe/Civ-stage outfitted creature

@@ -830,7 +830,7 @@ static void take_bundle(uint8_t from, net::Reader& r)
         g_bundles_dropped++; // (a guest that sends more line creations than a line holds)
         return;
     }
-    if (!g_reg.count(shared) && !g_reg_failed.count(shared)) {
+    if (should_register_shared_bundle(g_reg.count(shared) != 0, g_reg_failed.count(shared) != 0)) {
         if (is_host())
             g_reg_by[from]++;
         Key k = creations::line_register(data, shared, "player " + std::to_string(owner) + "'s line creation");
@@ -993,6 +993,7 @@ void tick(double now)
 static void session_reset()
 {
     g_rows.clear();
+    g_reg.clear();
     g_own = Row{};
     g_own_bundles.clear();
     g_stored_seen = false;
@@ -1013,8 +1014,9 @@ static void session_reset()
     g_res_next = 0; // (g_res stays: the next tick sees every line go and tells the packages)
 }
 SESSION_STATE("species.line", nullptr, session_reset, []() -> size_t {
-    return g_rows.size() + g_own_bundles.size() + g_bundles.size() + g_offered.size() + g_rx.size() +
-           g_out_q.size() + (g_own.empty() ? 0 : 1) + (g_stored_creature ? 1 : 0);
+    return g_rows.size() + g_reg.size() + g_reg_failed.size() + g_own_bundles.size() + g_bundles.size() +
+           g_offered.size() + g_rx.size() + g_out_q.size() + (g_own.empty() ? 0 : 1) +
+           (g_stored_creature ? 1 : 0);
 });
 PLAYER_STATE("species.line", [](uint8_t id) {
         g_rows.erase(id);

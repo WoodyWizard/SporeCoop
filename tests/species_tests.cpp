@@ -268,6 +268,68 @@ static void test_store_reoffer_guard()
     CHECK(rec && decode(rec->data, got) && got == updated);
 }
 
+static void test_session_reg_cache_reset()
+{
+    printf("session reg cache reset across sessions (Bug #5)\n");
+    struct TestKey {
+        uint32_t instance = 0, type = 0, group = 0;
+        bool operator==(const TestKey&) const = default;
+    };
+    // Model creations::on_session_end() dropping g_line_pkgs while RegCache tracks registered 0x7B...... keys
+    std::set<uint32_t> loaded_line_pkgs;
+    auto key_known = [&](const TestKey& k) { return k.instance != 0 && loaded_line_pkgs.count(k.instance) != 0; };
+
+    RegCache<TestKey> cache;
+    const uint32_t shared_outfit = shared_instance(0xCAFE01u);
+    const TestKey reg_key{shared_outfit, kCrt, kCrtG};
+
+    // Session 1: bundle arrives, needs registration, gets registered
+    CHECK(cache.needs_register(shared_outfit));
+    loaded_line_pkgs.insert(shared_outfit);
+    cache.record(shared_outfit, reg_key);
+    CHECK(!cache.needs_register(shared_outfit));
+    CHECK(cache.lookup(shared_outfit, key_known) == reg_key);
+    CHECK(cache.size() == 1u);
+
+    // Duplicate bundle inside same session is skipped
+    CHECK(!should_register_shared_bundle(true, false));
+    CHECK(!should_register_shared_bundle(false, true));
+    CHECK(should_register_shared_bundle(false, false));
+
+    // Session end: creations::on_session_end() drops g_line_pkgs AND species::session_reset() clears g_reg
+    loaded_line_pkgs.clear();
+    // Without cache.clear(), lookup() fails because package is gone while needs_register() would return false!
+    CHECK(cache.lookup(shared_outfit, key_known).instance == 0);
+    cache.clear();
+    CHECK(cache.size() == 0u);
+
+    // Session 2: same 0x7B...... bundle arrives again -> MUST re-register and resolve cleanly
+    CHECK(cache.needs_register(shared_outfit));
+    loaded_line_pkgs.insert(shared_outfit);
+    cache.record(shared_outfit, reg_key);
+    CHECK(!cache.needs_register(shared_outfit));
+    CHECK(cache.lookup(shared_outfit, key_known) == reg_key);
+
+    // Verify Row resolution works again in Session 2
+    Row r;
+    r.creature = 0x1111u;
+    r.tribe = tribe_ref(r, 0x2222u, kCrt, kCrtG, shared_outfit);
+    Row res = resolved(r, [&](uint32_t sh) { return cache.lookup(sh, key_known).instance != 0; });
+    CHECK(res.tribe.shared == shared_outfit);
+    CHECK(pick(res, Stage::Tribe, [&](Source s) {
+              return s == Source::Tribe && cache.lookup(res.tribe.shared, key_known).instance != 0;
+          }) == Source::Tribe);
+
+    // Refused bundle in Session 1 is also cleared on session reset so Session 2 (with unlocked parts) retries
+    const uint32_t shared_missing = shared_instance(0xBEEF02u);
+    CHECK(cache.needs_register(shared_missing));
+    cache.record(shared_missing, TestKey{});
+    CHECK(!cache.needs_register(shared_missing));
+    cache.clear();
+    CHECK(cache.size() == 0u);
+    CHECK(cache.needs_register(shared_missing));
+}
+
 int main()
 {
     test_rules();
@@ -277,6 +339,7 @@ int main()
     test_store();
     test_creature_starter_filtering();
     test_store_reoffer_guard();
+    test_session_reg_cache_reset();
     if (g_fail) {
         printf("species_tests: %d FAILED\n", g_fail);
         return 1;
