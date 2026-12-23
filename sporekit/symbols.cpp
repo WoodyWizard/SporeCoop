@@ -19,7 +19,7 @@ static std::unordered_map<std::string, uintptr_t> g_syms; // VA at preferred bas
 static std::map<uintptr_t, std::string> g_by_addr;
 static std::string g_hash, g_code_hash, g_build;
 static std::string g_files;
-static std::atomic<uintptr_t> g_pref_base{0x400000}, g_base{0x400000};
+static std::atomic<uintptr_t> g_pref_base{0x400000}, g_base{0x400000}, g_image_size{0};
 // a packed exe (Steam DRM): the build its data belongs to, and that build's unpacked .text hash
 static std::string g_pending_build, g_pending_text, g_data_hash;
 // Immutable published C strings for SkHost::symbols_build() so returned pointers never dangle across reloads.
@@ -173,7 +173,25 @@ static SymHeader file_hash_header(const std::wstring& path)
 // relocates the exe (ASLR, e.g. to 0x410000) it rewrites OptionalHeader.ImageBase to the actual
 // base, so every symbol would be off by the relocation. Wine does not relocate the exe.
 // BUG-1878: seek to e_lfanew and read IMAGE_NT_HEADERS32 directly instead of assuming it fits in 0x400 bytes.
-static uintptr_t file_image_base(const wchar_t* path, uintptr_t fallback)
+static uintptr_t module_image_size(HMODULE mod)
+{
+    if (!mod)
+        return 0;
+    const auto* base = (const uint8_t*)mod;
+    if (IsBadReadPtr(base, sizeof(IMAGE_DOS_HEADER)))
+        return 0;
+    const auto* dos = (const IMAGE_DOS_HEADER*)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew < 0 || dos->e_lfanew > 0x100000)
+        return 0;
+    const auto* nt = (const IMAGE_NT_HEADERS32*)(base + dos->e_lfanew);
+    if (IsBadReadPtr(nt, sizeof(IMAGE_NT_HEADERS32)))
+        return 0;
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC)
+        return 0;
+    return nt->OptionalHeader.SizeOfImage;
+}
+
+static uintptr_t file_image_base(const wchar_t* path, uintptr_t fallback, uintptr_t* out_size = nullptr)
 {
     if (!path || !*path)
         return fallback;
@@ -193,6 +211,8 @@ static uintptr_t file_image_base(const wchar_t* path, uintptr_t fallback)
     fclose(f);
     if (nt.Signature != IMAGE_NT_SIGNATURE || nt.OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC)
         return fallback;
+    if (out_size)
+        *out_size = nt.OptionalHeader.SizeOfImage;
     return nt.OptionalHeader.ImageBase;
 }
 
@@ -291,9 +311,14 @@ bool symbols_load()
     uintptr_t base = (uintptr_t)exe;
 
     std::wstring exe_path = module_file_path(exe);
-    uintptr_t pref_base = file_image_base(exe_path.c_str(), 0x400000);
+    uintptr_t file_img_size = 0;
+    uintptr_t pref_base = file_image_base(exe_path.c_str(), 0x400000, &file_img_size);
+    uintptr_t img_size = module_image_size(exe);
+    if (!img_size)
+        img_size = file_img_size;
     g_base.store(base, std::memory_order_release);
     g_pref_base.store(pref_base, std::memory_order_release);
+    g_image_size.store(img_size, std::memory_order_release);
 
     double t0 = now_seconds();
     std::string hash = sha256_file_hex(exe_path);
@@ -452,10 +477,15 @@ std::vector<std::pair<std::string, uintptr_t>> symbols_find(const std::string& n
 
 std::string symbols_reverse(uintptr_t addr)
 {
+    const uintptr_t base = g_base.load(std::memory_order_acquire);
+    const uintptr_t size = g_image_size.load(std::memory_order_acquire);
+    const uintptr_t pref = g_pref_base.load(std::memory_order_acquire);
+    if (addr < base || (size != 0 && (addr - base) >= size))
+        return {};
     SymReadLock lk((thread_flags() & SK_TF_IN_EXC) != 0);
     if (!lk.held)
         return {};
-    uintptr_t va = addr - g_base.load(std::memory_order_acquire) + g_pref_base.load(std::memory_order_acquire);
+    uintptr_t va = addr - base + pref;
     auto it = g_by_addr.upper_bound(va);
     if (it == g_by_addr.begin())
         return {};

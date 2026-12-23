@@ -2032,15 +2032,41 @@ void* package_for(std::wstring path, const std::vector<dbpf::Record>& recs, int 
     return db;
 }
 
+static std::vector<void*> g_unreg_pending;
+static bool g_unreg_queued = false;
+
+static void unreg_packages_task(void*)
+{
+    g_unreg_queued = false;
+    std::vector<void*> todo;
+    todo.swap(g_unreg_pending);
+    const double close_at = H ? H->time_seconds() + kCloseAfter : 0.0;
+    for (void* db : todo) {
+        if (!db)
+            continue;
+        unregister_package(db);
+        if (g_pkg_close_fix && H) // BUG-0996: released a little later, outside the frame, once nobody holds it
+            g_closing.push_back({db, close_at});
+    }
+}
+
 void drop_package(void* db)
 {
     if (!db)
         return;
-    unregister_package(db);
     for (auto it = g_pkgs.begin(); it != g_pkgs.end();)
         it = it->second == db ? g_pkgs.erase(it) : std::next(it);
-    if (g_pkg_close_fix && H) // BUG-0996: released a little later, outside the frame, once nobody holds it
-        g_closing.push_back({db, H->time_seconds() + kCloseAfter});
+    if (std::find(g_unreg_pending.begin(), g_unreg_pending.end(), db) != g_unreg_pending.end())
+        return;
+    if (!H) {
+        unregister_package(db);
+        return;
+    }
+    g_unreg_pending.push_back(db);
+    if (!g_unreg_queued) {
+        g_unreg_queued = true;
+        H->run_outside_frame(unreg_packages_task, nullptr);
+    }
 }
 static bool g_slot_cache_fix = true;
 COOP_FIX("creations.slot_cache", "BUG-1434", g_slot_cache_fix,
@@ -3635,6 +3661,79 @@ static bool in_my_creations(const Key& k)
     return rm && es && vcall<void*>(rm, 0x30 / 4, (const uint32_t*)key, real, (void*)nullptr) == es;
 }
 
+static void apply_species(const std::vector<uint8_t>& data);
+static void apply_own_species(const std::vector<uint8_t>& data);
+static void apply_own_design(uint8_t kind, const std::vector<uint8_t>& data);
+static void apply_peer_species(const std::vector<uint8_t>& data);
+
+// Defer DBPF package creation/registration out of Present() onto run_outside_frame in FIFO order.
+struct PendingApplyOp {
+    enum class Type : uint8_t { Species, OwnSpecies, OwnDesign, PeerSpecies, Player };
+    Type type = Type::Player;
+    uint32_t gen = 0;
+    uint8_t owner = 0; // player id (or model_kind for OwnDesign)
+    Kind kind = kCreature;
+    uint32_t id = 0;
+    std::vector<uint8_t> data;
+};
+static std::deque<PendingApplyOp> g_apply_ops;
+static bool g_apply_ops_queued = false;
+static uint32_t g_apply_gen = 1;
+
+static void drain_apply_ops_task(void*)
+{
+    g_apply_ops_queued = false;
+    while (!g_apply_ops.empty()) {
+        PendingApplyOp op = std::move(g_apply_ops.front());
+        g_apply_ops.pop_front();
+        if (op.gen != g_apply_gen || !C.sess || !C.sess->connected())
+            continue;
+        switch (op.type) {
+        case PendingApplyOp::Type::Species:
+            apply_species(op.data);
+            break;
+        case PendingApplyOp::Type::OwnSpecies:
+            apply_own_species(op.data);
+            break;
+        case PendingApplyOp::Type::OwnDesign:
+            apply_own_design(op.owner, op.data);
+            break;
+        case PendingApplyOp::Type::PeerSpecies:
+            apply_peer_species(op.data);
+            break;
+        case PendingApplyOp::Type::Player:
+            apply(op.owner, op.kind, op.id, op.data);
+            break;
+        }
+    }
+}
+
+static void queue_apply_op(PendingApplyOp op)
+{
+    op.gen = g_apply_gen;
+    if (!H) {
+        g_apply_ops.push_back(std::move(op));
+        drain_apply_ops_task(nullptr);
+        return;
+    }
+    g_apply_ops.push_back(std::move(op));
+    if (!g_apply_ops_queued) {
+        g_apply_ops_queued = true;
+        H->run_outside_frame(drain_apply_ops_task, nullptr);
+    }
+}
+
+static void queue_apply_player(uint8_t owner, Kind k, uint32_t id, std::vector<uint8_t> data)
+{
+    PendingApplyOp op;
+    op.type = PendingApplyOp::Type::Player;
+    op.owner = owner;
+    op.kind = k;
+    op.id = id;
+    op.data = std::move(data);
+    queue_apply_op(std::move(op));
+}
+
 static void share_own(double now)
 {
     if (!C.sess || !C.sess->connected())
@@ -3680,7 +3779,7 @@ static void share_own(double now)
             H->log(M, SK_INFO, "creations: sending our %s %08X: %u record(s), %u model(s)", kInfo[k].name, b.key.instance,
                    (unsigned)b.recs.size(), models); // tests (BUG-0802)
         }
-        apply(me, (Kind)k, id, data); // our own, under the same key everybody uses
+        queue_apply_player(me, (Kind)k, id, data); // our own, under the same key everybody uses (outside Present)
         if (is_host()) {
             g_store[{me, (uint8_t)k}] = data;
             send_bundle(-1, me, (Kind)k, id, data);
@@ -3769,6 +3868,47 @@ static uint64_t g_cell_since_frame;
 static uint32_t g_cell_epoch_seen = 0xFFFFFFFFu;
 static bool g_cell_was_in_cell, g_cell_in_editor, g_cell_adopt_after_editor; // BUG-1686 (#3)
 static double g_cell_editor_back_at;
+static bool creation_exceeds_live_tier(Kind k, const Key& key, void* live_prof = nullptr);
+
+struct PendingCellSwap {
+    bool active = false;
+    bool queued = false;
+    uint32_t gen = 0;
+    uint32_t epoch = 0;
+    Key key{};
+};
+static PendingCellSwap g_cell_swap;
+
+static void apply_cell_swap_task(void*)
+{
+    g_cell_swap.queued = false;
+    if (!g_cell_swap.active)
+        return;
+    const PendingCellSwap req = g_cell_swap;
+    g_cell_swap.active = false;
+    if (req.gen != g_apply_gen || !C.sess || !C.sess->connected() || game::mode_id() != modes::kCell)
+        return;
+    if (game::stage_epoch(modes::kCell) != req.epoch)
+        return;
+    uint8_t* s = cell_S();
+    uint8_t* g = modes::cell_game();
+    if (!s || !g || !req.key.instance || !key_exists(req.key))
+        return;
+    const double now = H ? H->time_seconds() : 0.0;
+    g_cell_set = req.key;
+    g_replace_pending[kCell] = false;
+    auto* d = (uint32_t*)(s + 0x10);
+    d[0] = req.key.instance; d[1] = req.key.type; d[2] = req.key.group;
+    if (a_CellPreload)
+        cdecl_call<void>(a_CellPreload, req.key.instance, req.key.type, req.key.group); // preload set (as the editor does)
+    *(uint8_t*)(g + 0x51D8) = 1; // RebuildLevel on the next cell frame
+    g_cell_rebuilding = true;
+    g_cell_rebuild_at = now;
+    g_cell_last_rebuild = now;
+    g_swaps++;
+    H->log(M, SK_INFO, "creations: own cell is now %08X (level rebuilt)", req.key.instance);
+}
+
 static void apply_own_cell()
 {
     uint8_t* s = cell_S();
@@ -3818,6 +3958,7 @@ static void apply_own_cell()
             g_choice_epoch[kCell] = choice_epoch_now(kCell);
             g_cell_set = cur;
             g_replace_pending[kCell] = false;
+            g_tier_check_pending[kCell] = false;
             g_cell_adopt_after_editor = false;
             g_last_check = 0; // immediately rescan and upload the evolved cell
             H->log(M, SK_INFO, "creations: adopted evolved Guest cell %08X after Cell Editor exit (BUG-1686)", cur.instance);
@@ -3838,20 +3979,54 @@ static void apply_own_cell()
     bool already_applied = !force_replace && k == cur && (!live_av || live_av == k.instance);
     if (!k.instance || already_applied || !key_exists(k))
         return;
+    // Tier guard for Cell picks (manual choose() or unbound lobby pick): never allow bypassing starter/live budget.
+    const bool pending_pick = g_choice_unbound[kCell] || g_tier_check_pending[kCell];
+    if (C.sess && C.sess->connected() && pending_pick && !g_replace_pending[kCell]) {
+        const bool guest = C.sess->role() == net::Role::Client;
+        if (guest && (own_progress::active() || cellsync::rivals_active()) && !own_progress::guest_synced())
+            return;
+        int food = 0;
+        if (!cellsync::food_total(food))
+            return;
+        Option mo = mine(kCell);
+        Key check_key = mo.key.instance ? mo.key : k;
+        if (!mo.from_host && creation_exceeds_live_tier(kCell, check_key)) {
+            H->log(M, SK_INFO,
+                   "creations: blocked Cell swap to high-tier cell %08X (here %08X) -> choice reset (BUG-1849)",
+                   check_key.instance, k.instance);
+            uint32_t w = modes::current_world();
+            if (guest && w && world_record(kCell, w) == check_key.instance)
+                world_record_set(kCell, w, 0);
+            g_choice_unbound[kCell] = false;
+            g_tier_check_pending[kCell] = false;
+            if (guest) {
+                reset_session_choice(kCell);
+            } else {
+                g_chosen[kCell] = false;
+                g_choice[kCell] = Key{};
+            }
+            if (C.feed)
+                C.feed(i18n::tr("Creation locked: parts exceed your current stage tier (evolve at your nest)",
+                                "Существо заблокировано: детали превышают текущий уровень этапа (эволюционируйте у гнезда)"));
+            g_cell_set = cur;
+            return;
+        }
+        g_tier_check_pending[kCell] = false;
+    }
     if (!force_replace && k == g_cell_set && now - g_cell_last_rebuild < 2.0)
         return;
-    g_cell_set = k;
-    g_replace_pending[kCell] = false;
-    auto* d = (uint32_t*)(s + 0x10);
-    d[0] = k.instance; d[1] = k.type; d[2] = k.group;
-    if (a_CellPreload)
-        cdecl_call<void>(a_CellPreload, k.instance, k.type, k.group); // preload set (as the editor does)
-    *(uint8_t*)(g + 0x51D8) = 1; // RebuildLevel on the next cell frame
-    g_cell_rebuilding = true;
-    g_cell_rebuild_at = now;
-    g_cell_last_rebuild = now;
-    g_swaps++;
-    H->log(M, SK_INFO, "creations: own cell is now %08X (level rebuilt)", k.instance);
+    if (g_cell_swap.queued)
+        return;
+    g_cell_swap.active = true;
+    g_cell_swap.gen = g_apply_gen;
+    g_cell_swap.epoch = game::stage_epoch(modes::kCell);
+    g_cell_swap.key = k;
+    if (H) {
+        g_cell_swap.queued = true;
+        H->run_outside_frame(apply_cell_swap_task, nullptr);
+    } else {
+        apply_cell_swap_task(nullptr);
+    }
 }
 
 // BUG-0318: an editor that opens while the avatar's new body (SetSpecies) is still being built stayed
@@ -3942,7 +4117,56 @@ static void prebake_tick(const Key& k, double now, double seen_for, uint32_t rep
     H->run_outside_frame(prebake_task, nullptr);
 }
 
-static bool creation_exceeds_live_tier(Kind k, const Key& key, void* live_prof = nullptr);
+struct PendingAvatarSwap {
+    bool active = false;
+    bool queued = false;
+    uint32_t gen = 0;
+    void* raw_av = nullptr;
+    game::LiveRef live_av{};
+    uint32_t epoch = 0;
+    Key key{};
+    int bake = -2;
+    double pre_since = 0.0;
+};
+static PendingAvatarSwap g_avatar_swap;
+
+static void apply_avatar_swap_task(void*)
+{
+    g_avatar_swap.queued = false;
+    if (!g_avatar_swap.active)
+        return;
+    const PendingAvatarSwap req = g_avatar_swap;
+    g_avatar_swap.active = false;
+    if (req.gen != g_apply_gen || !C.sess || !C.sess->connected() || game::mode_id() != modes::kCreature ||
+        !a_SetSpecies)
+        return;
+    if (g_swap_cine_fix && world::cinematic_playing())
+        return;
+    void* av = game::avatar();
+    if (!av || av != req.raw_av || game::world_epoch() != req.epoch || game::is_dead(av))
+        return;
+    if (req.live_av && !game::alive(req.live_av))
+        return;
+    void* prof = game::species_by_key({req.key.instance, req.key.type, req.key.group});
+    if (!prof)
+        return;
+    const double now = H ? H->time_seconds() : 0.0;
+    g_swap_bake = req.bake;
+    (g_swap_bake == 1 ? g_swap_baked : g_swap_unbaked)++;
+    int age = *(int*)((uint8_t*)av + 0xB34);
+    float hp0 = game::health(av), max0 = game::max_health(av);
+    thiscall<bool>(a_SetSpecies, av, prof, age, true);
+    swap_health(av, hp0, max0);
+    g_replace_pending[kCreature] = false;
+    g_swap_at = now;
+    g_swap_frame = H ? H->frame_index() : 0;
+    g_swaps++;
+    g_swapped_avatar = av;
+    g_swapped_epoch = req.epoch;
+    g_swapped_key = req.key;
+    H->log(M, SK_INFO, "creations: own avatar is now %08X (bake %d, %.1f s after it was wanted, BUG-1237)",
+           req.key.instance, g_swap_bake, now - req.pre_since);
+}
 
 static void apply_own_avatar()
 {
@@ -4010,33 +4234,43 @@ static void apply_own_avatar()
                       k.instance, cur.instance);
             return; // not resolvable (yet)
         }
-        // BUG-1849 / BUG-1866: enforce Brain 0 starter tier guard ONLY for new unbound/manual picks (never retroactively
+        // BUG-1849 / BUG-1866: enforce live tier guard ONLY for new unbound/manual picks (never retroactively
         // wiping an existing worlds.ini world_record creature on reload/rejoin), and wait until own_progress::guest_synced()
         // so progressed Guests in Own Progress or Creature Rivals are never checked at stale Brain 0.
+        // At Brain >= 1, creation_exceeds_live_tier still enforces has_outfit and total_cost > budget_cap while
+        // preserving legitimate evolved creatures (max_abil / species_profile_exceeds_tier remain Brain 0 only).
         const bool pending_pick = g_choice_unbound[kCreature] || g_tier_check_pending[kCreature];
-        if (C.sess && C.sess->role() == net::Role::Client && pending_pick && !g_replace_pending[kCreature]) {
-            if ((own_progress::active() || creature_rivals::active()) && !own_progress::guest_synced())
+        if (C.sess && C.sess->connected() && pending_pick && !g_replace_pending[kCreature]) {
+            const bool guest = C.sess->role() == net::Role::Client;
+            if (guest && (own_progress::active() || creature_rivals::active()) && !own_progress::guest_synced())
                 return;
-            if (game::brain_level() == 0) {
-                Option mo = mine(kCreature);
-                Key check_key = mo.key.instance ? mo.key : k;
-                if (!mo.from_host && creation_exceeds_live_tier(kCreature, check_key, prof)) {
-                    H->log(M, SK_INFO,
-                           "creations: blocked Brain 0 swap to high-tier creature %08X (here %08X) -> session reset (BUG-1849)",
-                           check_key.instance, k.instance);
-                    uint32_t w = modes::current_world();
-                    if (w && world_record(kCreature, w) == check_key.instance)
-                        world_record_set(kCreature, w, 0);
-                    g_tier_check_pending[kCreature] = false;
+            const int brain = game::brain_level();
+            if (brain < 0)
+                return;
+            Option mo = mine(kCreature);
+            Key check_key = mo.key.instance ? mo.key : k;
+            if (!mo.from_host && creation_exceeds_live_tier(kCreature, check_key, prof)) {
+                H->log(M, SK_INFO,
+                       "creations: blocked Brain %d swap to high-tier creature %08X (here %08X) -> choice reset (BUG-1849)",
+                       brain, check_key.instance, k.instance);
+                uint32_t w = modes::current_world();
+                if (guest && w && world_record(kCreature, w) == check_key.instance)
+                    world_record_set(kCreature, w, 0);
+                g_choice_unbound[kCreature] = false;
+                g_tier_check_pending[kCreature] = false;
+                if (guest) {
                     reset_session_choice(kCreature);
-                    if (C.feed)
-                        C.feed(i18n::tr("Creation locked: parts exceed your current stage tier (evolve at your nest)",
-                                        "Существо заблокировано: детали превышают текущий уровень этапа (эволюционируйте у гнезда)"));
-                    g_swapped_avatar = av;
-                    g_swapped_epoch = epoch;
-                    g_swapped_key = cur;
-                    return;
+                } else {
+                    g_chosen[kCreature] = false;
+                    g_choice[kCreature] = Key{};
                 }
+                if (C.feed)
+                    C.feed(i18n::tr("Creation locked: parts exceed your current stage tier (evolve at your nest)",
+                                    "Существо заблокировано: детали превышают текущий уровень этапа (эволюционируйте у гнезда)"));
+                g_swapped_avatar = av;
+                g_swapped_epoch = epoch;
+                g_swapped_key = cur;
+                return;
             }
             g_tier_check_pending[kCreature] = false;
         }
@@ -4044,18 +4278,23 @@ static void apply_own_avatar()
             g_pre_waits++; // BUG-1237: not baked yet
             return;
         }
-        g_swap_bake = k == g_pre_key ? g_pre_bake : -2;
-        (g_swap_bake == 1 ? g_swap_baked : g_swap_unbaked)++;
-        int age = *(int*)((uint8_t*)av + 0xB34);
-        float hp0 = game::health(av), max0 = game::max_health(av);
-        thiscall<bool>(a_SetSpecies, av, prof, age, true);
-        swap_health(av, hp0, max0);
-        g_replace_pending[kCreature] = false;
-        g_swap_at = now;
-        g_swap_frame = H->frame_index();
-        g_swaps++;
-        H->log(M, SK_INFO, "creations: own avatar is now %08X (bake %d, %.1f s after it was wanted, BUG-1237)", k.instance,
-               g_swap_bake, now - g_pre_since);
+        if (g_avatar_swap.queued)
+            return;
+        g_avatar_swap.active = true;
+        g_avatar_swap.gen = g_apply_gen;
+        g_avatar_swap.raw_av = av;
+        g_avatar_swap.live_av = game::live_ref(av, 0x018EB45Eu);
+        g_avatar_swap.epoch = epoch;
+        g_avatar_swap.key = k;
+        g_avatar_swap.bake = (k == g_pre_key) ? g_pre_bake : -2;
+        g_avatar_swap.pre_since = g_pre_since;
+        if (H) {
+            g_avatar_swap.queued = true;
+            H->run_outside_frame(apply_avatar_swap_task, nullptr);
+        } else {
+            apply_avatar_swap_task(nullptr);
+        }
+        return;
     }
     g_swapped_avatar = av;
     g_swapped_epoch = epoch;
@@ -4641,18 +4880,35 @@ static void late_tick(double now)
         if (g_choice_unbound[k]) {
             if (k == kCreature && m == modes::kCreature) {
                 if ((own_progress::active() || creature_rivals::active()) && !own_progress::guest_synced())
-                    continue; // BUG-1866: wait until Guest's real brain level syncs from Host before Brain-0 check
+                    continue; // BUG-1866: wait until Guest's real brain level syncs from Host before tier check
                 int brain = game::brain_level();
                 if (brain < 0)
-                    continue; // BUG-1849: wait until avatar exists before evaluating Brain 0 tier guard
-                if (g_chosen[k] && g_choice[k].instance && brain == 0 &&
-                    creation_exceeds_live_tier(kCreature, g_choice[k])) {
+                    continue; // BUG-1849: wait until avatar exists before evaluating live tier guard
+                if (g_chosen[k] && g_choice[k].instance && creation_exceeds_live_tier(kCreature, g_choice[k])) {
                     g_choice_unbound[k] = false;
                     g_tier_check_pending[k] = false;
                     H->log(M, SK_INFO,
-                           "creations: lobby creature %08X blocked at Brain 0 for world %08X -> session reset (BUG-1849)",
-                           g_choice[k].instance, w);
+                           "creations: lobby creature %08X blocked at Brain %d for world %08X -> session reset (BUG-1849)",
+                           g_choice[k].instance, brain, w);
                     reset_session_choice(kCreature);
+                    if (C.feed)
+                        C.feed(i18n::tr("Creation locked: parts exceed your current stage tier (evolve at your nest)",
+                                        "Существо заблокировано: детали превышают текущий уровень этапа (эволюционируйте у гнезда)"));
+                    continue;
+                }
+            } else if (k == kCell && m == modes::kCell) {
+                if ((own_progress::active() || cellsync::rivals_active()) && !own_progress::guest_synced())
+                    continue;
+                int food = 0;
+                if (!cellsync::food_total(food))
+                    continue;
+                if (g_chosen[k] && g_choice[k].instance && creation_exceeds_live_tier(kCell, g_choice[k])) {
+                    g_choice_unbound[k] = false;
+                    g_tier_check_pending[k] = false;
+                    H->log(M, SK_INFO,
+                           "creations: lobby cell %08X blocked for world %08X -> session reset (BUG-1849)",
+                           g_choice[k].instance, w);
+                    reset_session_choice(kCell);
                     if (C.feed)
                         C.feed(i18n::tr("Creation locked: parts exceed your current stage tier (evolve at your nest)",
                                         "Существо заблокировано: детали превышают текущий уровень этапа (эволюционируйте у гнезда)"));
@@ -4708,8 +4964,17 @@ static void retry_transient_applied()
         if (ready)
             todo.emplace_back(ok.first, kk, ap.id, ap.pending_data);
     }
-    for (auto& [owner, kk, id, data] : todo)
-        apply(owner, kk, id, data);
+    for (auto& [owner, kk, id, data] : todo) {
+        bool already_q = false;
+        for (const auto& op : g_apply_ops) {
+            if (op.type == PendingApplyOp::Type::Player && op.owner == owner && op.kind == kk && op.id == id) {
+                already_q = true;
+                break;
+            }
+        }
+        if (!already_q)
+            queue_apply_player(owner, kk, id, std::move(data));
+    }
 }
 
 void tick(double now)
@@ -4835,15 +5100,25 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     std::vector<uint8_t> data = std::move(rx.data);
     g_rx.erase({owner, kind});
     if (kind == kWorldSpecies) {
-        apply_species(data);
+        PendingApplyOp op;
+        op.type = PendingApplyOp::Type::Species;
+        op.data = std::move(data);
+        queue_apply_op(std::move(op));
         return;
     }
     if (kind == kOwnSpecies) {
-        apply_own_species(data);
+        PendingApplyOp op;
+        op.type = PendingApplyOp::Type::OwnSpecies;
+        op.data = std::move(data);
+        queue_apply_op(std::move(op));
         return;
     }
     if (kind == kOwnDesign) { // BUG-0647 (owner = the model kind)
-        apply_own_design(owner, data);
+        PendingApplyOp op;
+        op.type = PendingApplyOp::Type::OwnDesign;
+        op.owner = owner;
+        op.data = std::move(data);
+        queue_apply_op(std::move(op));
         return;
     }
     if (cap_kind) { // BUG-1279, BUG-1262 (creations_captain.cpp)
@@ -4864,8 +5139,12 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 if (p.id != 0 && p.id != owner)
                     queue_paced_bundle(p.id, owner, (Kind)kKindPeerSpecies, id, data);
         }
-        if (owner != C.sess->my_id())
-            apply_peer_species(data);
+        if (owner != C.sess->my_id()) {
+            PendingApplyOp op;
+            op.type = PendingApplyOp::Type::PeerSpecies;
+            op.data = std::move(data);
+            queue_apply_op(std::move(op));
+        }
         return;
     }
     if (is_host()) { // keep it for players joining later and pass it on (paced, BUG-1745)
@@ -4874,7 +5153,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             if (p.id != 0 && p.id != owner)
                 queue_paced_bundle(p.id, owner, (Kind)kind, id, data);
     }
-    apply(owner, (Kind)kind, id, data);
+    queue_apply_player(owner, (Kind)kind, id, std::move(data));
 }
 
 // lifecycle-exempt: sends creation bundles to newcomer; must run before species::on_player_join (BUG-1270) in session_glue.cpp cb.player_join
@@ -4910,7 +5189,17 @@ void on_player_leave(uint8_t id)
             it = it->first.first == id ? m.erase(it) : std::next(it);
     };
     owned(g_store);
-    owned(g_rx);
+    // Only drop g_rx streams owned by the departing guest. Host-only kinds (kOwnDesign where owner is
+    // model_kind, plus kWorldSpecies / kOwnSpecies / kKindHostProps) are never owned by a guest id.
+    for (auto it = g_rx.begin(); it != g_rx.end();) {
+        const uint8_t rkind = it->first.second;
+        const bool host_only_kind =
+            rkind == kOwnDesign || rkind == kWorldSpecies || rkind == kOwnSpecies || rkind == kKindHostProps;
+        it = (!host_only_kind && it->first.first == id) ? g_rx.erase(it) : std::next(it);
+    }
+    for (auto it = g_apply_ops.begin(); it != g_apply_ops.end();) {
+        it = (it->type == PendingApplyOp::Type::Player && it->owner == id) ? g_apply_ops.erase(it) : std::next(it);
+    }
     // its packages stay registered (cheap, as on_session_end): its puppet is gone with it, and a
     // package of the same content is found again by path if that player comes back
     owned(g_applied);
@@ -4927,6 +5216,10 @@ LIFECYCLE_HOOK("creations.leave", lifecycle::kPlayerLeave, -40, [](const lifecyc
 
 void on_session_end()
 {
+    ++g_apply_gen;
+    g_apply_ops.clear();
+    g_avatar_swap.active = false;
+    g_cell_swap.active = false;
     captain_end(); // BUG-1279, BUG-1262
     library_end(); // BUG-0873 (keeps persisted library entries; clears transient sync state)
     lineage_cells::on_session_end(); // BUG-1477
@@ -5083,7 +5376,7 @@ void choose(Kind k, const Key& key)
     // record no world yet; hold the choice for the next planet stage world in late_tick.
     const bool in_planet = game::mode_id() != modes::kMenu && world_name::is_planet(modes::current_world_name());
     g_choice_unbound[k] = g_late_fix && k != kUfo && key.instance && !in_planet;
-    g_tier_check_pending[k] = (k == kCreature && key.instance != 0);
+    g_tier_check_pending[k] = ((k == kCreature || k == kCell) && key.instance != 0);
     if (g_choice_world_fix && k != kUfo && C.sess && C.sess->role() == net::Role::Client &&
         !g_choice_unbound[k] && in_planet)
         world_record_set(k, modes::current_world(), key.instance); // BUG-0638 / BUG-1848: update or clear this world's record

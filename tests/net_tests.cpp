@@ -4731,6 +4731,11 @@ static void test_kick()
     CHECK(a.join(addr, "Bob", err));
     tick({&h, &a}, 400);
     CHECK(a.connected() && h.players().size() == 2);
+    // Audit 0.8.10: Session::kick with empty reason still disconnects peer cleanly (no infinite loop)
+    uint32_t kicks_before = h.limit_stats().kicks;
+    CHECK(h.kick(a.my_id(), ""));
+    tick({&h, &a}, 400);
+    CHECK(!a.connected() && h.players().size() == 1 && h.limit_stats().kicks == kicks_before + 1);
     h.leave();
     a.leave();
     b.leave();

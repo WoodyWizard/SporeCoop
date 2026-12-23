@@ -1898,11 +1898,14 @@ static void host_tick(double now)
     g_force = false;
 }
 
-static void guest_tick(double now)
+static bool g_guest_sync_queued = false;
+
+static void guest_sync_task(void*)
 {
-    if (now - g_check_at < kCheck)
+    g_guest_sync_queued = false;
+    if (!C.sess || !C.sess->connected() || C.sess->role() != net::Role::Client)
         return;
-    g_check_at = now;
+    const double now = H ? H->time_seconds() : 0.0;
     uint32_t mode = game::mode_id();
     bool playing = !C.playing || C.playing();
     if (mode == modes::kSpace && g_space_own_fix && own_world::space_other()) {
@@ -1933,6 +1936,20 @@ static void guest_tick(double now)
                 g.reapplied++; // the game drifted away after a match: a transition, re-aligned
         }
         g.matched = d == 0;
+    }
+}
+
+static void guest_tick(double now)
+{
+    if (now - g_check_at < kCheck || g_guest_sync_queued)
+        return;
+    g_check_at = now;
+    // Defer all wsync row mutations (tribe food, city parts, relationships, designs, outfits) out of Present().
+    if (H) {
+        g_guest_sync_queued = true;
+        H->run_outside_frame(guest_sync_task, nullptr);
+    } else {
+        guest_sync_task(nullptr);
     }
 }
 

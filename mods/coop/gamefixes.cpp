@@ -3517,19 +3517,32 @@ COOP_FIX("game.missing_plant_guard", "BUG-1820", g_missing_plant_fix,
 static std::atomic<unsigned> g_missing_plant_substituted{0};
 static std::atomic<unsigned> g_plant_sizeclass_null_guarded{0};
 static std::atomic<uint32_t> g_known_good_flora_inst{0};
-static thread_local int g_plant_probe_depth = 0;
+static int g_plant_probe_depth = 0;
+CALL_GUARD_DEPTH("gamefixes.plant_probe_depth", g_plant_probe_depth);
+static thread_local int g_plant_probe_depth_offmain = 0;
 
-PlantProbeGuard::PlantProbeGuard() { ++g_plant_probe_depth; }
+PlantProbeGuard::PlantProbeGuard()
+{
+    if (game::on_main())
+        ++g_plant_probe_depth;
+    else
+        ++g_plant_probe_depth_offmain;
+}
 PlantProbeGuard::~PlantProbeGuard()
 {
-    if (g_plant_probe_depth > 0)
-        --g_plant_probe_depth;
+    if (game::on_main()) {
+        if (!callguard::unwound(&g_plant_probe_depth) && g_plant_probe_depth > 0)
+            --g_plant_probe_depth;
+    } else if (g_plant_probe_depth_offmain > 0) {
+        --g_plant_probe_depth_offmain;
+    }
 }
 
 static void* __fastcall plant_template_guard(void* mgr, void*, const uint32_t* key)
 {
     void* tpl = g_plant_template_orig(mgr, key);
-    if (tpl || !g_missing_plant_fix || g_plant_probe_depth > 0 || !mgr)
+    const int probe_depth = game::on_main() ? g_plant_probe_depth : g_plant_probe_depth_offmain;
+    if (tpl || !g_missing_plant_fix || probe_depth > 0 || !mgr)
         return tpl;
     PlantProbeGuard reentrancy_guard;
     uint32_t cached = g_known_good_flora_inst.load(std::memory_order_relaxed);
@@ -3613,23 +3626,64 @@ static AppUpdateFn g_app_update_orig = nullptr;
 static bool g_sim_readable_cache_fix = true;
 COOP_FIX("core.sim_readable_cache", "BUG-1821", g_sim_readable_cache_fix,
          "core: hold skg::ReadRegionScope across App::cAppSystem::Update so Creature/Tribe simulation hooks share the VirtualQuery cache");
+// Present() -> on_frame() -> callguard::reset() and on_overlay() run nested inside App::cAppSystem::Update,
+// so g_in_sim_update cannot use CALL_GUARD (callguard::reset would falsely clear it every normal frame).
+// Instead track the x86 stack frame address (same pattern as sporekit/d3d9hook.cpp BUG-0667): if a Win32 SEH
+// unwind skipped ~InSimGuard() and ~ReadRegionScope(), a later call at sp >= g_sim_update_sp detects the
+// unwound frame and resets both g_in_sim_update and skg::active_readable_cache() immediately.
 static thread_local bool g_in_sim_update = false;
+static thread_local uintptr_t g_sim_update_sp = 0;
+static std::atomic<unsigned> g_sim_update_seh_recoveries{0};
 
-bool sim_readable_cache_active() { return g_in_sim_update && skg::active_readable_cache() != nullptr; }
+static void sim_update_recover_if_unwound(uintptr_t sp)
+{
+    if (g_in_sim_update && g_sim_update_sp != 0 && sp >= g_sim_update_sp) {
+        g_in_sim_update = false;
+        g_sim_update_sp = 0;
+        skg::reset_readable_cache_root();
+        unsigned n = ++g_sim_update_seh_recoveries;
+        if (H && M && n <= 8)
+            H->log(M, SK_WARN,
+                   "game fixes: recovered unwound app_update_guard readable cache after SEH (sp=%08X, #%u)",
+                   (unsigned)sp, n);
+    }
+}
+
+bool sim_readable_cache_active()
+{
+    volatile uintptr_t anchor = 0;
+    sim_update_recover_if_unwound((uintptr_t)&anchor);
+    return g_in_sim_update && skg::active_readable_cache() != nullptr;
+}
 
 static void __fastcall app_update_guard(void* self, void*, uint32_t dt_ms)
 {
+    volatile uintptr_t anchor = 0;
+    const uintptr_t sp = (uintptr_t)&anchor;
+    sim_update_recover_if_unwound(sp);
     if (!g_sim_readable_cache_fix || !readable_cache_enabled()) {
         g_app_update_orig(self, dt_ms);
         return;
     }
-    skg::reset_readable_cache_root();
+    const bool outermost = !g_in_sim_update;
+    if (outermost)
+        skg::reset_readable_cache_root();
     skg::ReadRegionScope sim_scope(true);
     struct InSimGuard {
-        bool prev;
-        InSimGuard() : prev(g_in_sim_update) { g_in_sim_update = true; }
-        ~InSimGuard() { g_in_sim_update = prev; }
-    } in_sim;
+        bool prev_in;
+        uintptr_t prev_sp;
+        InSimGuard(bool is_outer, uintptr_t cur_sp) : prev_in(g_in_sim_update), prev_sp(g_sim_update_sp)
+        {
+            g_in_sim_update = true;
+            if (is_outer)
+                g_sim_update_sp = cur_sp;
+        }
+        ~InSimGuard()
+        {
+            g_in_sim_update = prev_in;
+            g_sim_update_sp = prev_sp;
+        }
+    } in_sim(outermost, sp);
     g_app_update_orig(self, dt_ms);
 }
 

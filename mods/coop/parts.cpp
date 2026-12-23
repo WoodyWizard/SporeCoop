@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <set>
 #include <vector>
@@ -279,6 +280,57 @@ static std::string resolve_part_name(Key k)
     return out;
 }
 
+struct PendingPartNotify {
+    uint32_t gen = 0;
+    std::string finder;
+    std::vector<Key> keys;
+};
+static std::deque<PendingPartNotify> g_part_notify_q;
+static bool g_part_notify_queued = false;
+static uint32_t g_part_notify_gen = 1;
+
+static void flush_part_notifies_task(void*)
+{
+    g_part_notify_queued = false;
+    while (!g_part_notify_q.empty()) {
+        PendingPartNotify item = std::move(g_part_notify_q.front());
+        g_part_notify_q.pop_front();
+        if (item.gen != g_part_notify_gen || !C.feed || !C.sess || !C.sess->connected() || item.keys.empty())
+            continue;
+        std::vector<std::string> names;
+        for (const auto& k : item.keys) {
+            if (names.size() >= 3)
+                break;
+            std::string nm = resolve_part_name(k);
+            if (!nm.empty() && std::find(names.begin(), names.end(), nm) == names.end())
+                names.push_back(std::move(nm));
+        }
+        if (names.empty()) {
+            C.feed(item.finder + i18n::tr(" found ") + count_text(item.keys.size()) +
+                   i18n::parts_in_editor_suffix(item.keys.size()));
+            continue;
+        }
+        std::string joined;
+        for (size_t i = 0; i < names.size(); i++) {
+            if (i > 0)
+                joined += ", ";
+            joined += names[i];
+        }
+        if (item.keys.size() == 1 && names.size() == 1) {
+            C.feed(item.finder + i18n::tr(" unlocked part: ", " открыл(а) деталь: ") + joined +
+                   i18n::parts_in_editor_suffix(1));
+        } else if (names.size() >= item.keys.size()) {
+            C.feed(item.finder + i18n::tr(" unlocked parts: ", " открыл(а) детали: ") + joined +
+                   i18n::parts_in_editor_suffix(item.keys.size()));
+        } else {
+            const size_t extra = item.keys.size() - names.size();
+            C.feed(item.finder + i18n::tr(" unlocked parts: ", " открыл(а) детали: ") + joined + " (+" +
+                   std::to_string(extra) + i18n::tr(" more)", " ещё)") +
+                   i18n::parts_in_editor_suffix(item.keys.size()));
+        }
+    }
+}
+
 static void notify_partner_parts(uint8_t origin, const std::vector<Key>& keys)
 {
     if (!C.feed || !C.sess || keys.empty())
@@ -298,34 +350,17 @@ static void notify_partner_parts(uint8_t origin, const std::vector<Key>& keys)
         C.feed(finder + i18n::tr(" found ") + count_text(keys.size()) + i18n::parts_in_editor_suffix(keys.size()));
         return;
     }
-    std::vector<std::string> names;
-    for (const auto& k : keys) {
-        if (names.size() >= 3)
-            break;
-        std::string nm = resolve_part_name(k);
-        if (!nm.empty() && std::find(names.begin(), names.end(), nm) == names.end())
-            names.push_back(std::move(nm));
-    }
-    if (names.empty()) {
-        C.feed(finder + i18n::tr(" found ") + count_text(keys.size()) + i18n::parts_in_editor_suffix(keys.size()));
-        return;
-    }
-    std::string joined;
-    for (size_t i = 0; i < names.size(); i++) {
-        if (i > 0)
-            joined += ", ";
-        joined += names[i];
-    }
-    if (keys.size() == 1 && names.size() == 1) {
-        C.feed(finder + i18n::tr(" unlocked part: ", " открыл(а) деталь: ") + joined +
-               i18n::parts_in_editor_suffix(1));
-    } else if (names.size() >= keys.size()) {
-        C.feed(finder + i18n::tr(" unlocked parts: ", " открыл(а) детали: ") + joined +
-               i18n::parts_in_editor_suffix(keys.size()));
+    // Defer IPropManager::GetPropertyList + LocalizedString lookups out of Present() onto run_outside_frame.
+    if (g_part_notify_q.size() >= 16)
+        g_part_notify_q.pop_front();
+    g_part_notify_q.push_back({g_part_notify_gen, finder, keys});
+    if (H) {
+        if (!g_part_notify_queued) {
+            g_part_notify_queued = true;
+            H->run_outside_frame(flush_part_notifies_task, nullptr);
+        }
     } else {
-        const size_t extra = keys.size() - names.size();
-        C.feed(finder + i18n::tr(" unlocked parts: ", " открыл(а) детали: ") + joined + " (+" +
-               std::to_string(extra) + i18n::tr(" more)", " ещё)") + i18n::parts_in_editor_suffix(keys.size()));
+        flush_part_notifies_task(nullptr);
     }
 }
 
@@ -735,6 +770,8 @@ void on_session_end()
     g_last_full = g_last_poll = g_last_found_tx = -100;
     g_last_part_notify_at = -100.0;
     g_last_part_notify_origin = 0xFF;
+    ++g_part_notify_gen;
+    g_part_notify_q.clear();
     g_cell_announced = g_cell_announced_world = g_cell_pending = 0; // BUG-0467
     g_cell_announced_valid = false;
     g_cell_host = g_cell_host_world = 0;

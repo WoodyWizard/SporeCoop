@@ -527,6 +527,8 @@ static SOCKET g_listen = INVALID_SOCKET;
 struct Client {
     SOCKET s;
     std::string in;
+    bool eof = false;
+    bool send_err = false;
     // in-flight request (requests of one client are answered in order)
     std::shared_ptr<std::string> pending_out;
     std::shared_ptr<int> pending_rc;
@@ -649,26 +651,30 @@ static DWORD WINAPI server_thread(void*)
         }
         for (size_t i = 0; i < clients.size();) {
             Client& c = clients[i];
-            bool dead = false;
-            char tmp[4096];
-            int r = recv(c.s, tmp, sizeof tmp, 0);
-            if (r == 0)
-                dead = true;
-            else if (r < 0) {
-                int e = WSAGetLastError();
-                if (e != WSAEWOULDBLOCK)
-                    dead = true;
-            } else {
-                idle = false;
-                c.in.append(tmp, r);
-                size_t nl;
-                while ((nl = c.in.find('\n')) != std::string::npos) {
-                    std::string line = c.in.substr(0, nl);
-                    c.in.erase(0, nl + 1);
-                    if (!line.empty() && line.back() == '\r')
-                        line.pop_back();
-                    if (!line.empty())
-                        c.queue.push_back(line);
+            bool recv_err = false;
+            if (!c.eof && !c.send_err) {
+                char tmp[4096];
+                int r = recv(c.s, tmp, sizeof tmp, 0);
+                if (r == 0) {
+                    c.eof = true;
+                } else if (r < 0) {
+                    int e = WSAGetLastError();
+                    if (e != WSAEWOULDBLOCK)
+                        recv_err = true;
+                } else {
+                    idle = false;
+                    c.in.append(tmp, r);
+                    size_t nl;
+                    while ((nl = c.in.find('\n')) != std::string::npos) {
+                        std::string line = c.in.substr(0, nl);
+                        c.in.erase(0, nl + 1);
+                        if (!line.empty() && line.back() == '\r')
+                            line.pop_back();
+                        if (!line.empty())
+                            c.queue.push_back(line);
+                    }
+                    if (c.in.size() > (1u << 20))
+                        recv_err = true;
                 }
             }
             if (c.pending_done) {
@@ -678,22 +684,31 @@ static DWORD WINAPI server_thread(void*)
                     c.pending_done.reset();
                     c.pending_out.reset();
                     c.pending_rc.reset();
+                    idle = false;
                 }
             }
-            start_next(c);
-            while (!c.outbuf.empty()) {
+            if (!c.send_err && !recv_err)
+                start_next(c);
+            while (!c.send_err && !c.outbuf.empty()) {
                 int w = send(c.s, c.outbuf.data(), (int)c.outbuf.size(), 0);
-                if (w > 0)
+                if (w > 0) {
                     c.outbuf.erase(0, w);
-                else if (WSAGetLastError() == WSAEWOULDBLOCK)
+                    idle = false;
+                } else if (w < 0 && WSAGetLastError() == WSAEWOULDBLOCK) {
                     break;
-                else {
-                    dead = true;
+                } else {
+                    c.send_err = true;
+                    c.outbuf.clear();
+                    c.queue.clear();
                     break;
                 }
             }
-            // keep the connection until the answer of an in-flight request was sent
-            if (dead && !c.pending_done) {
+            // Keep half-closed (EOF) connections until queued commands and buffered replies finish sending;
+            // drop broken sockets once no in-flight main-thread reply is pending.
+            bool close_now = (c.send_err || recv_err)
+                                 ? !c.pending_done
+                                 : (c.eof && !c.pending_done && c.outbuf.empty() && c.queue.empty());
+            if (close_now) {
                 closesocket(c.s);
                 clients.erase(clients.begin() + i);
             } else

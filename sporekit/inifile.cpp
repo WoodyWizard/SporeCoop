@@ -217,6 +217,7 @@ std::string read_str(const std::wstring& file, const char* section, const char* 
 
 int read_int(const std::wstring& file, const char* section, const char* key, int def)
 {
+    make_unicode(file, false); // convert UTF-8 BOM / UTF-16 BE before GetPrivateProfileIntW reads it
     ReadLock rl(file);
     return (int)GetPrivateProfileIntW(wide(section).c_str(), wide(key).c_str(), def, file.c_str());
 }

@@ -376,6 +376,7 @@ static void out_write_host()
 static void emp_culture_save_start();
 static void emp_culture_save_end();
 static void emp_culture_session_end();
+static void civ_apply_cancel();
 static void save_start()
 {
     emp_culture_save_start();
@@ -403,6 +404,7 @@ void on_session_end()
     // keeps the look it has; the remapped package of ours stays registered for this process, creations.cpp)
     if (g_save_swapped)
         save_end();
+    civ_apply_cancel();
     emp_culture_session_end();
     if (out_ours_now()) {
         out_write_host();
@@ -720,7 +722,7 @@ static int space_empire_culture_sync(const std::vector<Val>& want, bool apply)
     return n;
 }
 
-int civ_sync(const std::vector<Val>& want, bool apply)
+static int civ_sync_now(const std::vector<Val>& want, bool apply)
 {
     if (is_guest() && !want.empty())
         g_host_culture = want;
@@ -791,17 +793,19 @@ int civ_sync(const std::vector<Val>& want, bool apply)
                w.v[0], was, own ? ", this game's own pick went back" : line ? ", this game's own pick went to its line" : "");
     }
     double now = H->time_seconds();
-    if (veh) {
-        g_veh_until = now + 30.0; // the re-modelled vehicles: the host's own designs under keys of ours (BUG-0647)
-        g_veh_at = now;
-        g_veh_pending = civ::redesign_vehicles();
-        if (!g_veh_pending)
-            g_veh_until = 0;
-    } else if (g_veh_until > now && now - g_veh_at >= 1.0) {
-        g_veh_at = now;
-        g_veh_pending = civ::redesign_vehicles();
-        if (!g_veh_pending)
-            g_veh_until = 0;
+    if (apply) {
+        if (veh) {
+            g_veh_until = now + 30.0; // the re-modelled vehicles: the host's own designs under keys of ours (BUG-0647)
+            g_veh_at = now;
+            g_veh_pending = civ::redesign_vehicles();
+            if (!g_veh_pending)
+                g_veh_until = 0;
+        } else if (g_veh_until > now && now - g_veh_at >= 1.0) {
+            g_veh_at = now;
+            g_veh_pending = civ::redesign_vehicles();
+            if (!g_veh_pending)
+                g_veh_until = 0;
+        }
     }
     if (applied_any && apply) {
         if (own && g_own_fix) { // BUG-1158: the guest's own pick (the planner's Sporepedia) went back
@@ -825,8 +829,63 @@ int civ_sync(const std::vector<Val>& want, bool apply)
     }
     return n;
 }
+
+// Defer Civ_SetDesign / PickCreation / civ::redesign_vehicles out of Present() onto run_outside_frame (as outfit_sync).
+static std::vector<Val> g_civ_apply_want;
+static bool g_civ_apply_active = false;
+static bool g_civ_apply_queued = false;
+static uint32_t g_civ_apply_mode = 0;
+static uint32_t g_civ_apply_gen = 0;
+static uint32_t g_civ_sync_gen = 1;
+
+static void civ_apply_cancel()
+{
+    ++g_civ_sync_gen;
+    g_civ_apply_active = false;
+    g_civ_apply_want.clear();
+}
+
+static void apply_civ_designs_task(void*)
+{
+    g_civ_apply_queued = false;
+    if (!g_civ_apply_active)
+        return;
+    const uint32_t gen = g_civ_apply_gen;
+    const uint32_t mode = g_civ_apply_mode;
+    std::vector<Val> want = std::move(g_civ_apply_want);
+    g_civ_apply_active = false;
+    g_civ_apply_want.clear();
+    if (gen != g_civ_sync_gen || !is_guest() || game::mode_id() != mode)
+        return;
+    civ_sync_now(want, true);
+}
+
+int civ_sync(const std::vector<Val>& want, bool apply)
+{
+    const int n = civ_sync_now(want, false);
+    if (!apply)
+        return n;
+    const double now = H ? H->time_seconds() : 0.0;
+    const bool veh_due = g_veh_until > now && now - g_veh_at >= 1.0;
+    if (n <= 0 && !veh_due)
+        return 0;
+    g_civ_apply_want = want;
+    g_civ_apply_mode = game::mode_id();
+    g_civ_apply_gen = g_civ_sync_gen;
+    g_civ_apply_active = true;
+    if (H) {
+        if (!g_civ_apply_queued) {
+            g_civ_apply_queued = true;
+            H->run_outside_frame(apply_civ_designs_task, nullptr);
+        }
+    } else {
+        apply_civ_designs_task(nullptr);
+    }
+    return n;
+}
 static void civ_reset()
 {
+    civ_apply_cancel();
     g_civ_seen.clear();
     g_host_culture.clear();
     g_host_inst_raw.clear();

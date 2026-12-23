@@ -985,19 +985,14 @@ static HRESULT WINAPI h_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp)
 }
 
 // Caller must hold g_d3d_mu.
-static void hook_device_locked(IDirect3DDevice9* dev)
+static void hook_device_locked(IDirect3DDevice9* dev, void* sc_present)
 {
     void** v = vt(dev);
     g_present_hooks.ensure(v[17], (void*)h_Present, "Present");
     g_reset_hooks.ensure(v[16], (void*)h_Reset, "Reset");
     g_settransform_hooks.ensure(v[44], (void*)h_SetTransform); // BUG-0948
-    IDirect3DSwapChain9* sc = nullptr;
-    if (SUCCEEDED(dev->GetSwapChain(0, &sc))) {
-        void* p = vt(sc)[3];
-        if (p != v[17])
-            g_swappresent_hooks.ensure(p, (void*)h_SwapPresent);
-        sc->Release();
-    }
+    if (sc_present && sc_present != v[17])
+        g_swappresent_hooks.ensure(sc_present, (void*)h_SwapPresent);
 }
 
 // BUG-2009: reject dummy overlay probe devices unconditionally (even when g_dev == nullptr).
@@ -1026,46 +1021,104 @@ static bool is_probe_device(D3DDEVTYPE t, HWND cand_hwnd, const D3DPRESENT_PARAM
 
 static void release_old_device_before_create()
 {
-    std::lock_guard<std::mutex> lk(g_d3d_mu);
-    if (!g_dev)
-        return;
-    // BUG-2009: release all SporeKit COM resources held on the old device BEFORE o_CreateDevice
-    // so DXVK/D3D9 does not pin the old device or Vulkan swapchain during device recreation.
-    overlay_cut_off();
-    font_release();
-    g_font_failed = false;
-    ov_sb_release();
-    g_ov_sb_failed = false;
-    if (fixed(g_fix_trireset)) { // BUG-1026: the state block belonged to the old device
-        tri_release();
-        g_tri_failed = false;
+    IDirect3DDevice9* old_dev = nullptr;
+    IDirect3DSurface9 *ov_bb = nullptr, *ov_rt = nullptr, *ov_ds = nullptr;
+    bool ov_ds_saved = false, ov_scene = false, ov_sb_saved = false;
+    void *font = nullptr, *font_cjk = nullptr;
+    IDirect3DStateBlock9 *ov_sb = nullptr, *tri_sb = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_d3d_mu);
+        if (!g_dev)
+            return;
+        // BUG-2009: detach all SporeKit COM resources under lock and release them outside g_d3d_mu
+        // BEFORE o_CreateDevice so DXVK/D3D9 does not pin the old device or deadlock on re-entry.
+        old_dev = g_dev;
+        g_dev = nullptr;
+        ov_bb = g_ov_bb; g_ov_bb = nullptr;
+        ov_rt = g_ov_rt; g_ov_rt = nullptr;
+        ov_ds = g_ov_ds; g_ov_ds = nullptr;
+        ov_ds_saved = g_ov_ds_saved; g_ov_ds_saved = false;
+        ov_scene = g_ov_scene; g_ov_scene = false;
+        ov_sb_saved = g_ov_sb_saved; g_ov_sb_saved = false;
+        font = g_font; g_font = nullptr;
+        font_cjk = g_font_cjk; g_font_cjk = nullptr;
+        g_font_cjk_tried = false;
+        g_font_failed = false;
+        ov_sb = g_ov_sb; g_ov_sb = nullptr;
+        g_ov_sb_failed = false;
+        if (fixed(g_fix_trireset)) { // BUG-1026: the state block belonged to the old device
+            tri_sb = g_tri_sb;
+            g_tri_sb = nullptr;
+            g_tri_failed = false;
+        }
     }
-    g_dev = nullptr;
+    if (ov_sb_saved && ov_sb)
+        ov_sb->Apply();
+    if (ov_scene && old_dev)
+        old_dev->EndScene();
+    if (old_dev && (ov_rt || ov_bb))
+        old_dev->SetRenderTarget(0, ov_rt ? ov_rt : ov_bb);
+    if (old_dev && ov_ds_saved)
+        old_dev->SetDepthStencilSurface(ov_ds);
+    if (ov_ds) ov_ds->Release();
+    if (ov_rt) ov_rt->Release();
+    if (ov_bb) ov_bb->Release();
+    if (font) ((ULONG(WINAPI*)(void*))vt(font)[2])(font);
+    if (font_cjk) ((ULONG(WINAPI*)(void*))vt(font_cjk)[2])(font_cjk);
+    if (ov_sb) ov_sb->Release();
+    if (tri_sb) tri_sb->Release();
 }
 
 static void latch_device(IDirect3DDevice9* dev, HWND cand_hwnd, const D3DPRESENT_PARAMETERS* pp)
 {
+    int bb_w = pp ? (int)pp->BackBufferWidth : 0;
+    int bb_h = pp ? (int)pp->BackBufferHeight : 0;
+    if (bb_w <= 0 || bb_h <= 0) {
+        IDirect3DSurface9* bb = nullptr;
+        if (SUCCEEDED(dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) && bb) {
+            D3DSURFACE_DESC d{};
+            if (SUCCEEDED(bb->GetDesc(&d)) && d.Width > 0 && d.Height > 0) {
+                bb_w = (int)d.Width;
+                bb_h = (int)d.Height;
+            }
+            bb->Release();
+        }
+    }
+    void* sc_present = nullptr;
+    IDirect3DSwapChain9* sc = nullptr;
+    if (SUCCEEDED(dev->GetSwapChain(0, &sc)) && sc) {
+        sc_present = vt(sc)[3];
+        sc->Release();
+    }
+    void *old_font = nullptr, *old_font_cjk = nullptr;
+    IDirect3DStateBlock9 *old_ov_sb = nullptr, *old_tri_sb = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_d3d_mu);
         g_dev = dev;
         g_last_present_t = now_seconds(); // the frame source fallback counts from here
-        if (pp) {
-            g_bb_w = pp->BackBufferWidth;
-            g_bb_h = pp->BackBufferHeight;
+        if (bb_w > 0 && bb_h > 0) {
+            g_bb_w = bb_w;
+            g_bb_h = bb_h;
         }
-        if (g_bb_w <= 0 || g_bb_h <= 0)
-            refresh_bb_size_dev(g_dev);
         g_hwnd = cand_hwnd;
-        font_release();
+        old_font = g_font; g_font = nullptr;
+        old_font_cjk = g_font_cjk; g_font_cjk = nullptr;
+        g_font_cjk_tried = false;
         g_font_failed = false;
-        ov_sb_release();
+        old_ov_sb = g_ov_sb; g_ov_sb = nullptr;
+        g_ov_sb_saved = false;
         g_ov_sb_failed = false;
         if (fixed(g_fix_trireset)) { // BUG-1026: the state block belonged to the old device
-            tri_release();
+            old_tri_sb = g_tri_sb;
+            g_tri_sb = nullptr;
             g_tri_failed = false;
         }
-        hook_device_locked(g_dev);
+        hook_device_locked(g_dev, sc_present);
     }
+    if (old_font) ((ULONG(WINAPI*)(void*))vt(old_font)[2])(old_font);
+    if (old_font_cjk) ((ULONG(WINAPI*)(void*))vt(old_font_cjk)[2])(old_font_cjk);
+    if (old_ov_sb) old_ov_sb->Release();
+    if (old_tri_sb) old_tri_sb->Release();
     focus_attach_window(cand_hwnd);
     if (pp)
         borderless_video_mode(pp->Windowed != 0); // BUG-0865
@@ -1098,7 +1151,7 @@ static HRESULT WINAPI h_CreateDevice(IDirect3D9* d3d, UINT ad, D3DDEVTYPE t, HWN
         if (ignore_probe) {
             SKLOG(SK_INFO, "CreateDevice: ignoring probe device %p (type=%u hwnd=%p %ux%u); keeping g_dev=%p",
                   (void*)*out, (unsigned)t, cand_hwnd, pp ? pp->BackBufferWidth : 0, pp ? pp->BackBufferHeight : 0,
-                  (void*)g_dev);
+                  (void*)cur_dev);
             return hr;
         }
         latch_device(*out, cand_hwnd, pp);
@@ -1134,7 +1187,7 @@ static HRESULT WINAPI h_CreateDeviceEx(IDirect3D9Ex* d3d, UINT ad, D3DDEVTYPE t,
         if (ignore_probe) {
             SKLOG(SK_INFO, "CreateDeviceEx: ignoring probe device %p (type=%u hwnd=%p %ux%u); keeping g_dev=%p",
                   (void*)*out, (unsigned)t, cand_hwnd, pp ? pp->BackBufferWidth : 0, pp ? pp->BackBufferHeight : 0,
-                  (void*)g_dev);
+                  (void*)cur_dev);
             return hr;
         }
         latch_device(*out, cand_hwnd, pp);

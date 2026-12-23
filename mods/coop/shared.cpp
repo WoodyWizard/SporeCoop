@@ -86,8 +86,63 @@ static bool g_food(double& v)
 
 static uint32_t g_food_created; // tests: totals the game's AddFood made bundles for (BUG-0572)
 
-static void s_food(double v)
+// Defer SporeCoop::cTribe_AddFood and game::tribe_food_visuals out of Present() onto run_outside_frame.
+static float g_food_vis_delta = 0.f;
+static bool g_food_vis_queued = false;
+static uint32_t g_food_vis_epoch = 0;
+
+static double g_food_pending_target = 0.0;
+static bool g_food_pending_active = false;
+static bool g_food_pending_queued = false;
+static uint32_t g_food_pending_epoch = 0;
+static bool g_food_last_deferred = false;
+
+static void food_visuals_task(void*)
 {
+    g_food_vis_queued = false;
+    const float shown = g_food_vis_delta;
+    g_food_vis_delta = 0.f;
+    if (std::fabs(shown) < 1.f || game::mode_id() != modes::kTribe ||
+        game::stage_epoch(modes::kTribe) != g_food_vis_epoch)
+        return;
+    if (void* t = player_tribe())
+        game::tribe_food_visuals(t, shown); // BUG-0585: not without the tribe's food mat
+}
+
+static void queue_food_visuals(float shown)
+{
+    if (std::fabs(shown) < 1.f)
+        return;
+    g_food_vis_delta += shown;
+    g_food_vis_epoch = game::stage_epoch(modes::kTribe);
+    if (!H) {
+        food_visuals_task(nullptr);
+        return;
+    }
+    if (!g_food_vis_queued) {
+        g_food_vis_queued = true;
+        H->run_outside_frame(food_visuals_task, nullptr);
+    }
+}
+
+static void apply_food_impl(double v, bool outside_frame);
+
+static void food_add_task(void*)
+{
+    g_food_pending_queued = false;
+    if (!g_food_pending_active)
+        return;
+    const double target = g_food_pending_target;
+    const uint32_t epoch = g_food_pending_epoch;
+    g_food_pending_active = false;
+    if (game::mode_id() != modes::kTribe || game::stage_epoch(modes::kTribe) != epoch)
+        return;
+    apply_food_impl(target, true);
+}
+
+static void apply_food_impl(double v, bool outside_frame)
+{
+    g_food_last_deferred = false;
     void* t = player_tribe();
     float **b, **e;
     double cur;
@@ -100,6 +155,17 @@ static void s_food(double v)
         uintptr_t add = S("SporeCoop::cTribe_AddFood");
         if (!add)
             return;
+        if (!outside_frame && H) {
+            g_food_pending_target = v < 0.0 ? 0.0 : v;
+            g_food_pending_active = true;
+            g_food_pending_epoch = game::stage_epoch(modes::kTribe);
+            g_food_last_deferred = true;
+            if (!g_food_pending_queued) {
+                g_food_pending_queued = true;
+                H->run_outside_frame(food_add_task, nullptr);
+            }
+            return;
+        }
         int n = (int)std::floor(d);
         skg::thiscall<void>(add, t, n);
         g_food_created++;
@@ -120,9 +186,15 @@ static void s_food(double v)
             d = 0;
         }
     }
-    if (std::fabs(shown) >= 1.f)
-        game::tribe_food_visuals(t, shown); // BUG-0585: not without the tribe's food mat
+    if (std::fabs(shown) >= 1.f) {
+        if (outside_frame)
+            game::tribe_food_visuals(t, shown); // BUG-0585: not without the tribe's food mat
+        else
+            queue_food_visuals(shown);
+    }
 }
+
+static void s_food(double v) { apply_food_impl(v, false); }
 
 // civilization: GetPlayerCivilization() -> cCivilization::mWealth (+0x98)
 static float* civ_money()
@@ -287,7 +359,10 @@ COOP_FIX("shared.cause_clamped", "BUG-1009", g_cause_clamp_fix,
 // itself with the fix off
 static double add_counted(Res& r, double cur, double change)
 {
-    r.set(net::shared_add(cur, change, g_floor_fix));
+    const double target = net::shared_add(cur, change, g_floor_fix);
+    r.set(target);
+    if (r.id == 1 && g_food_last_deferred)
+        return g_cause_clamp_fix ? (target - cur) : change;
     double after;
     if (!g_cause_clamp_fix || !r.get(after) || !std::isfinite(after))
         return change;
@@ -365,6 +440,9 @@ void on_session_end()
         return;
     g_last_stage_mode = 0;
     g_cause_sums.clear();
+    g_food_vis_delta = 0.f;
+    g_food_pending_active = false;
+    g_food_last_deferred = false;
     for (auto& r : g_res) {
         r.have = false;
         r.led.reset();
@@ -383,6 +461,9 @@ WORLD_STATE("shared.world", &g_reset_fix,
             [] {
                 g_last_stage_mode = 0;
                 g_cause_sums.clear();
+                g_food_vis_delta = 0.f;
+                g_food_pending_active = false;
+                g_food_last_deferred = false;
                 for (auto& r : g_res) {
                     r.have = false;
                     r.led.reset();
@@ -456,6 +537,8 @@ void tick(net::Session& s, uint32_t mode, double now, bool elsewhere)
             r.have = false; // another world of the stage: wait for the host's total
             r.led.reset();  // BUG-1682 (#2): drop pending/in-flight deltas from the previous world
         }
+        if (r.id == 1 && g_food_pending_active)
+            continue; // wait for deferred cTribe_AddFood outside Present() before sampling food delta
         if (s.role() == net::Role::Host && r.owed != 0 && !g_hold) { // BUG-0691: pay what was acked while away
             uint32_t cur_w = modes::current_world();
             if (r.owed_world && cur_w && r.owed_world != cur_w) {
@@ -659,7 +742,7 @@ void on_message(net::Session& s, uint8_t type, uint8_t from, net::Reader& rd)
             r.set(shown);
             double got;
             // what the game holds now: a floored food bundle or money is not an earning next tick
-            r.synced = r.get(got) ? got : shown;
+            r.synced = (r.id == 1 && g_food_last_deferred) ? shown : (r.get(got) ? got : shown);
             r.have = true;
             r.epoch = game::stage_epoch(r.mode); // BUG-0692: the world this sync state is of
             if (g_away_due)

@@ -50,13 +50,26 @@ static void console_print(const std::string& text)
 static std::vector<std::string> line_args(const void* line)
 {
     std::vector<std::string> out;
+    if (!line || !readable(line, 0x1C))
+        return out;
     char** begin = field<char**>((void*)line, 0x14);
     char** end = field<char**>((void*)line, 0x18);
-    if (!readable(begin, 4) || end < begin || end - begin > 64)
+    uintptr_t b = (uintptr_t)begin;
+    uintptr_t e = (uintptr_t)end;
+    if (!begin || e <= b || ((e - b) % sizeof(char*)) != 0)
         return out;
-    for (char** p = begin; p < end; p++)
-        if (*p && readable(*p, 1))
-            out.emplace_back(*p);
+    size_t count = (e - b) / sizeof(char*);
+    if (count > 64 || !readable(begin, count * sizeof(char*)))
+        return out;
+    for (size_t i = 0; i < count; i++) {
+        const char* s = begin[i];
+        if (!s || !readable(s, 1))
+            continue;
+        size_t len = 0;
+        while (len < 1024 && readable(s + len, 1) && s[len] != '\0')
+            len++;
+        out.emplace_back(s, len);
+    }
     return out;
 }
 

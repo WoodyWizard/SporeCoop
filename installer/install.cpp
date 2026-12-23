@@ -77,7 +77,8 @@ static std::wstring trim_slash(std::wstring p)
 
 bool spore_without_ga(const std::wstring& root)
 {
-    return !root.empty() && !is_game(root) && exists(root + L"\\SporeBin") && !exists(root + L"\\SporebinEP1\\SporeApp.exe");
+    return !root.empty() && !is_game(root) && exists(join_root(root, L"\\SporeBin")) &&
+           !exists(join_root(root, L"\\SporebinEP1\\SporeApp.exe"));
 }
 
 std::wstring game_root_of(const std::wstring& picked)
@@ -278,6 +279,21 @@ Result do_install(const std::wstring& root, const Options& opt, upd::ReleaseBox&
         return Result::Failed;
     }
     upd::apply_pending(root); // an in-game update left files for the next start
+    // BUG-0094: check installed version before downloading a remote pack so silent /S without /downgrade
+    // and the GUI downgrade confirmation prompt never download the .pack twice.
+    std::string have = upd::installed_version(root);
+    auto check_older = [&](const std::string& ver) -> bool {
+        if (g_fix && !opt.downgrade && !have.empty() && !ver.empty() && upd::compare_versions(ver, have) < 0) {
+            if (older_version)
+                *older_version = ver;
+            if (installed)
+                *installed = have;
+            msg = "SporeCoop " + have + " is installed and the setup has only the older " + ver +
+                  ": nothing changed (/downgrade installs it anyway)";
+            return true;
+        }
+        return false;
+    };
     upd::Pack pack;
     std::string err;
     if (!opt.pack.empty()) {
@@ -326,6 +342,8 @@ Result do_install(const std::wstring& root, const Options& opt, upd::ReleaseBox&
                         msg = "cannot get SporeCoop " + want + " from GitHub: " + err + ". " + kManualInstall;
                     return Result::Failed;
                 }
+                if (check_older(target.version))
+                    return Result::Older;
                 if (!upd::download_pack(target, pack, err, progress)) {
                     msg = "download failed: " + err + ". " + kManualInstall;
                     return Result::Failed;
@@ -341,6 +359,8 @@ Result do_install(const std::wstring& root, const Options& opt, upd::ReleaseBox&
                 ri.err.clear();
                 box.set(ri);
             }
+            if (check_older(ri.rel.version))
+                return Result::Older;
             if (!upd::download_pack(ri.rel, pack, err, progress)) {
                 msg = "download failed: " + err + ". " + kManualInstall;
                 return Result::Failed;
@@ -348,16 +368,8 @@ Result do_install(const std::wstring& root, const Options& opt, upd::ReleaseBox&
         }
     }
     // BUG-0094: never an older version over a newer one without the player's yes
-    std::string have = upd::installed_version(root);
-    if (g_fix && !opt.downgrade && !have.empty() && upd::compare_versions(pack.version, have) < 0) {
-        if (older_version)
-            *older_version = pack.version;
-        if (installed)
-            *installed = have;
-        msg = "SporeCoop " + have + " is installed and the setup has only the older " + pack.version +
-              ": nothing changed (/downgrade installs it anyway)";
+    if (check_older(pack.version))
         return Result::Older;
-    }
     if (!upd::apply_pack(root, pack, err)) {
         msg = err;
         return Result::Failed;

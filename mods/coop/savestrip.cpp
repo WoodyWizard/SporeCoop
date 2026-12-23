@@ -198,16 +198,35 @@ static bool SK_CDECL h_WriteInt32(void* s, const uint32_t* p, int count, int end
 // GameEventLog_Write 0x7EB210 (thiscall(log, stream) ret 4): the game's event lists (kinds 7..12, each event a vector of
 // dwords written raw, little-endian); events of 0xE39890 name species {type, instance, group} (a tribe baby's 0x782E0768
 // the guest's line key twice: the main stream of the host's Tribe save, lab 20261119-113320). While a save is written
-// every line key in them is the world's for the call (memory put back after it).
+// every line key in them is the world's for the call (memory put back after it, and restored on Win32 SEH unwind).
+struct EventLogKept {
+    uint32_t* p;
+    uint32_t v[3];
+};
+static std::vector<EventLogKept> g_eventlog_kept;
+
+static void eventlog_restore_from(size_t base)
+{
+    if (base > g_eventlog_kept.size())
+        base = 0;
+    for (size_t i = g_eventlog_kept.size(); i > base; --i) {
+        const EventLogKept& it = g_eventlog_kept[i - 1];
+        if (it.p && !IsBadWritePtr(it.p, 12))
+            memcpy(it.p, it.v, 12);
+    }
+    g_eventlog_kept.resize(base);
+}
+
+static void eventlog_seh_undo(void*, uintptr_t base)
+{
+    eventlog_restore_from((size_t)base);
+}
+
 using EventLogWrite_t = bool(SK_THISCALL*)(void*, void*);
 static EventLogWrite_t o_EventLogWrite;
 static bool SK_THISCALL h_EventLogWrite(void* log, void* stream)
 {
-    struct Kept {
-        uint32_t* p;
-        uint32_t v[3];
-    };
-    std::vector<Kept> kept;
+    const size_t base = g_eventlog_kept.size();
     if (!g_key_filters.empty() && saving_now() && game::on_main() && !IsBadReadPtr(log, 0x30)) {
         uint32_t** buckets = *(uint32_t***)((uint8_t*)log + 8);
         uint32_t n = *(uint32_t*)((uint8_t*)log + 0xC);
@@ -244,7 +263,7 @@ static bool SK_THISCALL h_EventLogWrite(void* log, void* stream)
                         g_key_save_off++;
                         continue;
                     }
-                    kept.push_back({b + i, {b[i], b[i + 1], b[i + 2]}});
+                    g_eventlog_kept.push_back({b + i, {b[i], b[i + 1], b[i + 2]}});
                     if (g_key_save_n < 8)
                         H->log(M, SK_INFO, "save: key %08X of a species line in the event log (kind %u, event %08X) "
                                            "written as the world's %08X (BUG-1315)",
@@ -258,9 +277,14 @@ static bool SK_THISCALL h_EventLogWrite(void* log, void* stream)
             }
         }
     }
+    size_t swap_mark = 0;
+    const bool opened = g_eventlog_kept.size() > base;
+    if (opened)
+        swap_mark = game::swap_open(eventlog_seh_undo, nullptr, (uintptr_t)base, "savestrip.eventlog");
     bool r = o_EventLogWrite(log, stream);
-    for (auto it = kept.rbegin(); it != kept.rend(); ++it)
-        memcpy(it->p, it->v, 12);
+    if (opened)
+        game::swap_close(swap_mark);
+    eventlog_restore_from(base);
     return r;
 }
 
@@ -278,6 +302,8 @@ static void avatar_herd_save_end();
 
 static void end_hooks()
 {
+    if (!g_eventlog_kept.empty())
+        eventlog_restore_from(0);
     if (!g_hooks_ended) {
         g_hooks_ended = true;
         for (auto& h : g_save_hooks)
@@ -403,14 +429,15 @@ static uint32_t g_fallback_stripped;          // BUG-1675: fallback puppets stri
 // BUG-1675 (#6): fallback puppets spawned inside avatar_herd cannot be nulled in place (Herd_Update
 // faults on null members in +0x40..+0x44); temporarily compact them out of avatar_herd's member vector
 // around save (preserving refcounts and vector capacity) and mark them in g_ah_removed so creature_filter
-// strips any other reference to them during COMSerializer::Write.
-static void* g_ah_herd = nullptr;
+// strips any other reference to them during COMSerializer::Write. Store LiveRef (pointer + serial + noun)
+// so deferred SEH recovery never writes back into a freed/reused herd or dead creature pointer.
+static game::LiveRef g_ah_herd{};
 static std::unordered_set<void*> g_ah_removed;
-static std::vector<void*> g_ah_removed_vec;
+static std::vector<game::LiveRef> g_ah_removed_vec;
 
 static void avatar_herd_save_start()
 {
-    g_ah_herd = nullptr;
+    g_ah_herd = {};
     g_ah_removed.clear();
     g_ah_removed_vec.clear();
     if (!g_on)
@@ -420,6 +447,9 @@ static void avatar_herd_save_start()
     if (!ah && av && !IsBadReadPtr(av, 0x1680))
         ah = game::herd_of(av);
     if (!ah || IsBadReadPtr((uint8_t*)ah + 0x40, 12))
+        return;
+    game::LiveRef ah_ref = game::live_ref(ah, game::kHerdNoun);
+    if (!ah_ref)
         return;
     void** b = *(void***)((uint8_t*)ah + 0x40);
     void**& e = *(void***)((uint8_t*)ah + 0x44);
@@ -431,8 +461,13 @@ static void avatar_herd_save_start()
         bool fallback_ours = c && c != av && !game::pack_member(c) &&
                              (game::is_puppet(c) || (g_pending_fix && game::destroy_pending(c)));
         if (fallback_ours) {
-            g_ah_removed.insert(c);
-            g_ah_removed_vec.push_back(c);
+            game::LiveRef cr = game::live_ref(c, kCreatureNoun);
+            if (cr) {
+                g_ah_removed.insert(c);
+                g_ah_removed_vec.push_back(cr);
+            } else {
+                *w++ = c;
+            }
         } else {
             *w++ = c;
         }
@@ -441,7 +476,7 @@ static void avatar_herd_save_start()
         for (void** p = w; p != e; ++p)
             *p = nullptr;
         e = w;
-        g_ah_herd = ah;
+        g_ah_herd = ah_ref;
         g_fallback_stripped += (uint32_t)g_ah_removed_vec.size();
     }
 }
@@ -449,18 +484,26 @@ static void avatar_herd_save_start()
 static void avatar_herd_save_end()
 {
     if (g_ah_herd && !g_ah_removed_vec.empty()) {
-        if (!IsBadReadPtr((uint8_t*)g_ah_herd + 0x40, 12)) {
-            void** b = *(void***)((uint8_t*)g_ah_herd + 0x40);
-            void**& e = *(void***)((uint8_t*)g_ah_herd + 0x44);
-            void** cap = *(void***)((uint8_t*)g_ah_herd + 0x48);
-            if (b && e >= b && cap >= e && (size_t)(cap - e) >= g_ah_removed_vec.size() &&
-                !IsBadWritePtr(e, g_ah_removed_vec.size() * sizeof(void*))) {
-                for (void* p : g_ah_removed_vec)
-                    *e++ = p;
+        if (void* ah = game::live(g_ah_herd)) {
+            if (!IsBadReadPtr((uint8_t*)ah + 0x40, 12)) {
+                void** b = *(void***)((uint8_t*)ah + 0x40);
+                void**& e = *(void***)((uint8_t*)ah + 0x44);
+                void** cap = *(void***)((uint8_t*)ah + 0x48);
+                std::vector<void*> restore;
+                restore.reserve(g_ah_removed_vec.size());
+                for (const game::LiveRef& r : g_ah_removed_vec) {
+                    if (game::alive(r))
+                        restore.push_back(r.p);
+                }
+                if (!restore.empty() && b && e >= b && cap >= e && (size_t)(cap - e) >= restore.size() &&
+                    !IsBadWritePtr(e, restore.size() * sizeof(void*))) {
+                    for (void* p : restore)
+                        *e++ = p;
+                }
             }
         }
     }
-    g_ah_herd = nullptr;
+    g_ah_herd = {};
     g_ah_removed.clear();
     g_ah_removed_vec.clear();
 }
@@ -641,6 +684,8 @@ void tick()
         g_world_saving = false;
         g_world_save_hooks_ran = false;
     }
+    if (!g_eventlog_kept.empty())
+        eventlog_restore_from(0);
     if (!g_hooks_ended && !g_world_saving)
         end_hooks();
     else if (g_ah_herd)

@@ -568,7 +568,7 @@ bool Session::kick(uint8_t id, const std::string& text)
     for (auto& p : peers_)
         if (p->accepted && !p->bye && p->id == id) {
             p->drop_asked = true; // the next update() (never inside the delivery of its own packet, BUG-0029)
-            p->drop_text = text;
+            p->drop_text = text.empty() ? "kicked" : text;
             return true;
         }
     return false;
@@ -642,7 +642,7 @@ void Session::limits(uint32_t now)
         if (p.drop_asked) {
             lim_.kicks++;
             logf(cb, "player %u (%s) removed by the host", p.id, p.name.c_str());
-            text = p.drop_text;
+            text = p.drop_text.empty() ? "kicked" : p.drop_text;
         } else if (g_fix.queue_cap && (q > queue_cap || p.conn.stats.rel_overflow > 0)) {
             lim_.queue_drops++;
             logf(cb, "player %u (%s) dropped: %zu bytes wait for it (limit %zu, overflow %u)", p.id, p.name.c_str(), q,

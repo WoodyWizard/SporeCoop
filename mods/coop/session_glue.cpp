@@ -41,7 +41,9 @@ void on_peer_menu_or_share(uint8_t peer);
 }
 
 namespace coop_core {
-void dna_apply_own_wallet_gain(float raw, float bar_step); // defined in dna.cpp (BUG-1850)
+void dna_apply_own_wallet_gain(float raw, float bar_step); // defined in dna.cpp (BUG-1850, deferred outside Present)
+void dna_defer_host_add_raw(float delta);                  // defined in dna.cpp
+void dna_defer_host_set_delta(float delta, float cap);     // defined in dna.cpp
 
 // BUG-0019: the world sent after an evolution was saved while the host's game played the
 // cinematic of the evolution (CRG_SpeciesMigrate, a caption waiting for OK): the creature in it is
@@ -1364,6 +1366,77 @@ static void handle_player_join(const net::PlayerInfo& p)
     handle_world_transfer_on_join(p, r);
 }
 
+struct PendingGuestDna {
+    bool active = false;
+    bool queued = false;
+    uint32_t gen = 0;
+    uint32_t epoch = 0;
+    float total = 0.f;
+    dna_own::Tail tail{};
+    std::vector<dna_ledger::Part> parts;
+};
+static PendingGuestDna g_guest_dna_pending;
+static uint32_t g_guest_dna_gen = 1;
+
+static void flush_guest_dna_task(void*)
+{
+    g_guest_dna_pending.queued = false;
+    if (!g_guest_dna_pending.active)
+        return;
+    PendingGuestDna req = std::move(g_guest_dna_pending);
+    g_guest_dna_pending = PendingGuestDna{};
+    if (req.gen != g_guest_dna_gen || !g_sess.connected() || g_sess.role() != net::Role::Client ||
+        own_progress::active() || game::mode_id() != modes::kCreature ||
+        game::stage_epoch(modes::kCreature) != req.epoch)
+        return;
+    if (dna_route::host_total(false, g_wstate.host_away, game::avatar() != nullptr) != dna_route::Total::Apply)
+        return;
+    dna_spend_sample(); // BUG-0466: a spend since the last tick is ours, not undone by this total
+    float total = std::max(0.f, req.total + g_dna_spend); // a spend not sent yet stays off
+    float before = game::dna(), d = total - before;
+    bool world_ok = !req.tail.world || !g_world || req.tail.world == g_world;
+    bool own = req.tail.own() && world_ok;
+    bool has_bar = req.tail.has && world_ok && std::isfinite(req.tail.bar);
+    g_own_heard = own;
+    g_own_bar_heard = req.tail.has ? req.tail.bar : NAN;
+    if (own && g_dna_bar_set_fix) {
+        // WP-D (BUG-1291): our own wallet: the budget with the game's setter (the DNA only, as its editor
+        // spends), the bar up to the party's (AddEvolutionPoints first; never down). After a reload our
+        // game has the host's save value and bar: a plain AddEvolutionPoints of the difference would move
+        // the bar by it (the fork's "set the budget, move the bar" order, credited to Lineages)
+        float bar = game::evolution_bar();
+        auto a = dna_own::apply_own(total, req.tail.bar, before, bar, g_bar_setback_fix);
+        if (a.set) {
+            LOG("dna: own %.0f -> %.0f, bar %.1f -> party %.1f%s cause=%s", before, total, bar, req.tail.bar,
+                a.raise > 0 ? "" : a.raise < 0 ? " (the party's setback, BUG-1393)" : " (kept)",
+                dna_ledger::causes_text(req.parts).c_str());
+            game::dna_set_and_bar(total, a.raise);
+            g_own_applied++;
+            for (auto& p : req.parts)
+                dna_note(p, g_sess.my_id());
+        }
+    } else {
+        // BUG-2023: in Shared Pool mode (all.shared_dna == 1), also catch up the evolution bar via tail.bar so
+        // Guest's brain level / max HP / migration progress never lags behind Host after editor spends or reloads.
+        float cur_bar = has_bar ? game::evolution_bar() : NAN;
+        bool need_bar = has_bar && g_dna_bar_set_fix && std::isfinite(cur_bar) &&
+                        req.tail.bar > cur_bar + 0.5f && req.tail.bar - cur_bar < dna_own::kMaxStep;
+        if (need_bar) {
+            LOG("dna: %.0f -> %.0f, bar %.1f -> party %.1f (shared, BUG-2023) cause=%s", before, total, cur_bar,
+                req.tail.bar, dna_ledger::causes_text(req.parts).c_str());
+            game::dna_set_and_bar(total, req.tail.bar - cur_bar);
+            for (auto& p : req.parts)
+                dna_note(p, g_sess.my_id());
+        } else if (d != 0) {
+            LOG("dna: %.0f -> %.0f cause=%s", before, total, dna_ledger::causes_text(req.parts).c_str());
+            game::dna_add_raw(d); // through the game so the UI/progress updates
+            for (auto& p : req.parts)
+                dna_note(p, g_sess.my_id());
+        }
+    }
+    dna_spend_resync();
+}
+
 static void handle_dna_message(net::Reader& r)
 {
     float total = r.f32(); // (row 6, elsewhere, is the gate above: kept as g_dna_pending)
@@ -1405,51 +1478,25 @@ static void handle_dna_message(net::Reader& r)
         }
     }
     if (r.ok() && dna_route::host_total(false, g_wstate.host_away, game::avatar() != nullptr) == dna_route::Total::Apply) {
-        dna_spend_sample(); // BUG-0466: a spend since the last tick is ours, not undone by this total
-        total = std::max(0.f, total + g_dna_spend); // a spend not sent yet stays off
-        float before = game::dna(), d = total - before;
-        bool world_ok = !tail.world || !g_world || tail.world == g_world;
-        bool own = tail.own() && world_ok;
-        bool has_bar = tail.has && world_ok && std::isfinite(tail.bar);
-        g_own_heard = own;
-        g_own_bar_heard = tail.has ? tail.bar : NAN;
-        if (own && g_dna_bar_set_fix) {
-            // WP-D (BUG-1291): our own wallet: the budget with the game's setter (the DNA only, as its editor
-            // spends), the bar up to the party's (AddEvolutionPoints first; never down). After a reload our
-            // game has the host's save value and bar: a plain AddEvolutionPoints of the difference would move
-            // the bar by it (the fork's "set the budget, move the bar" order, credited to Lineages)
-            float bar = game::evolution_bar();
-            auto a = dna_own::apply_own(total, tail.bar, before, bar, g_bar_setback_fix);
-            if (a.set) {
-                LOG("dna: own %.0f -> %.0f, bar %.1f -> party %.1f%s cause=%s", before, total, bar, tail.bar,
-                    a.raise > 0 ? "" : a.raise < 0 ? " (the party's setback, BUG-1393)" : " (kept)",
-                    dna_ledger::causes_text(parts).c_str());
-                game::dna_set_and_bar(total, a.raise);
-                g_own_applied++;
-                for (auto& p : parts)
-                    dna_note(p, g_sess.my_id());
+        // Defer dna_set_and_bar / dna_add_raw out of Present() onto run_outside_frame (coalescing latest total).
+        g_guest_dna_pending.active = true;
+        g_guest_dna_pending.gen = g_guest_dna_gen;
+        g_guest_dna_pending.epoch = game::stage_epoch(modes::kCreature);
+        g_guest_dna_pending.total = total;
+        g_guest_dna_pending.tail = tail;
+        for (const auto& p : parts) {
+            if (g_guest_dna_pending.parts.size() < 16)
+                g_guest_dna_pending.parts.push_back(p);
+        }
+        g_dna_rx++;
+        if (H) {
+            if (!g_guest_dna_pending.queued) {
+                g_guest_dna_pending.queued = true;
+                H->run_outside_frame(flush_guest_dna_task, nullptr);
             }
         } else {
-            // BUG-2023: in Shared Pool mode (all.shared_dna == 1), also catch up the evolution bar via tail.bar so
-            // Guest's brain level / max HP / migration progress never lags behind Host after editor spends or reloads.
-            float cur_bar = has_bar ? game::evolution_bar() : NAN;
-            bool need_bar = has_bar && g_dna_bar_set_fix && std::isfinite(cur_bar) &&
-                            tail.bar > cur_bar + 0.5f && tail.bar - cur_bar < dna_own::kMaxStep;
-            if (need_bar) {
-                LOG("dna: %.0f -> %.0f, bar %.1f -> party %.1f (shared, BUG-2023) cause=%s", before, total, cur_bar,
-                    tail.bar, dna_ledger::causes_text(parts).c_str());
-                game::dna_set_and_bar(total, tail.bar - cur_bar);
-                for (auto& p : parts)
-                    dna_note(p, g_sess.my_id());
-            } else if (d != 0) {
-                LOG("dna: %.0f -> %.0f cause=%s", before, total, dna_ledger::causes_text(parts).c_str());
-                game::dna_add_raw(d); // through the game so the UI/progress updates
-                for (auto& p : parts)
-                    dna_note(p, g_sess.my_id());
-            }
+            flush_guest_dna_task(nullptr);
         }
-        dna_spend_resync();
-        g_dna_rx++;
     }
 }
 
@@ -1461,6 +1508,9 @@ LIFECYCLE_STATE(
     [] {
         g_dna_refund_budget.clear();
         g_dna_refund_at.clear();
+        ++g_guest_dna_gen;
+        g_guest_dna_pending.active = false;
+        g_guest_dna_pending.parts.clear();
     },
     []() -> size_t { return g_dna_refund_budget.size() + g_dna_refund_at.size(); });
 PLAYER_STATE(
@@ -1515,7 +1565,7 @@ static void handle_dna_add_message(uint8_t from, net::Reader& r)
             if (rem > 0.5f) {
                 if (add == dna_route::Add::Pay) {
                     dna_host_gain({dna_ledger::Cause::Earned, from, rem}, game::dna());
-                    game::dna_set_raw(std::min(std::max(0.f, game::dna()) + rem, 100000.f));
+                    dna_defer_host_set_delta(rem, 100000.f);
                 } else if (add == dna_route::Add::Owe && g_dna_owed < 100000.f) {
                     if (g_dna_owed <= 0.f)
                         g_dna_owed_world = g_wstate.stage_world;
@@ -1544,7 +1594,7 @@ static void handle_dna_add_message(uint8_t from, net::Reader& r)
             if (unpaced_own_wallet && bar_step < wallet_gain - 0.001f)
                 dna_apply_own_wallet_gain(wallet_gain, bar_step);
             else
-                game::dna_add_raw(wallet_gain);
+                dna_defer_host_add_raw(wallet_gain);
             feed(g_sess.name_of(from) + i18n::tr(" earned ", " получил(а) ") +
                  std::to_string((int)wallet_gain) + i18n::tr(" DNA", " ДНК"));
         } else if (add == dna_route::Add::Owe && wallet_gain > 0.f && g_dna_owed < 100000) {
@@ -1564,7 +1614,7 @@ static void handle_dna_add_message(uint8_t from, net::Reader& r)
             float dd = std::max(d, -avail); // the total never goes below 0
             if (dd < 0.f) {
                 dna_host_gain({dna_ledger::Cause::Earned, from, dd}, game::dna());
-                game::dna_add_raw(dd);
+                dna_defer_host_add_raw(dd);
             }
             // GD-28 (BUG-1817): carry unpaid shared-pool shortfall into g_dna_spend_owed instead of forgiving it.
             float shortfall = d - dd;

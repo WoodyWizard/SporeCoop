@@ -4,6 +4,8 @@
 // (SelectUI, StageMsg, Submit, BlockingErrors, CreatureGame / Simulator messages, CellToCreature), what makes the game
 // busy for a share (game_busy, save_blocker) and the editor-pending flag (BUG-0920). The MSG_VOTE handler is in the
 // session callbacks.
+#include <unordered_map>
+
 #include "tribe_editors.h"
 #include "busy_model.h"
 #include "coop_state.h"
@@ -19,6 +21,12 @@
 #include "cell_rivals_logic.h"
 
 namespace coop_core {
+
+struct VoteStuckAsked {
+    double at = -100.0;
+    uint32_t join_serial = 0;
+};
+static std::unordered_map<uint8_t, VoteStuckAsked> g_vote_stuck_asked;
 
 // WP-R1 (BUG-0794 / BUG-1749): target stage of an active stage-transition vote (rivals::Stage::None if none).
 // Host sets g_vote_next_stage directly from mode/editor so non-English locales never break the F9 toggle.
@@ -1657,6 +1665,7 @@ void finish_vote(const char* why)
     g_vote_stage_end = false;
     g_vote_superweapon = false;
     g_vote_next_stage = (uint8_t)rivals::Stage::None;
+    g_vote_stuck_asked.clear();
     if (was_stage_end && g_sess.role() == net::Role::Host)
         history::host_sync_now();
     g_held_mate = 0; // BUG-1245: the editor follows (its return rebuilds the pool)
@@ -1839,6 +1848,7 @@ void drop_vote(const char* why)
     g_vote_superweapon = false;
     g_vote_next_stage = (uint8_t)rivals::Stage::None;
     g_vote_action = nullptr;
+    g_vote_stuck_asked.clear();
     if (dropped_stage_end)
         clear_stage_end_flag(dropped_mode, "stage-end vote dropped");
     // on purpose with editor = 0 (g_vote was reset): the guests open no own editor for a cancelled
@@ -1915,9 +1925,9 @@ static bool vote_kick_stuck(uint8_t id, double now)
             : kStuckS;
     if (age < limit)
         return false;
-    static uint8_t asked_id = 0xFF;
-    static double asked_at = -100;
-    if (asked_id == id && now - asked_at < 5.0)
+    const uint32_t jser = it->second.join_serial;
+    if (auto ait = g_vote_stuck_asked.find(id);
+        ait != g_vote_stuck_asked.end() && ait->second.join_serial == jser && now - ait->second.at < 5.0)
         return true; // asked already: the session removes it at its next update
     std::string name = g_sess.name_of(id);
     char text[200];
@@ -1926,8 +1936,7 @@ static bool vote_kick_stuck(uint8_t id, double now)
              m == modes::kEditor || m == modes::kEdit ? "in its editor" : "not responding", g_vote.text.c_str());
     if (!g_sess.kick(id, text))
         return false;
-    asked_id = id;
-    asked_at = now;
+    g_vote_stuck_asked[id] = VoteStuckAsked{now, jser};
     g_vote_stuck_kicks++;
     LOG("vote: player %u (%s) sent no state for %.1f s (mode %08X): removed from the session, it may join again "
         "(BUG-1420)", (unsigned)id, name.c_str(), age, m);
@@ -1975,7 +1984,7 @@ void vote_tick(double now)
     bool all = true;
     int away = 0, editing = 0, onway = 0, arriving = 0;
     for (auto& p : g_sess.players()) {
-        if (p.id != 0 && g_vote_present_fix && own_world::peer_elsewhere((uint8_t)p.id)) {
+        if (p.id != 0 && g_vote_present_fix && !g_vote_superweapon && own_world::peer_elsewhere((uint8_t)p.id)) {
             away++; // BUG-0801: plays another world, ignores the vote (BUG-0702): not waited for
             continue;
         }
@@ -1994,14 +2003,18 @@ void vote_tick(double now)
             onway++; // BUG-1245: on its way, it opens its own editor when it arrives (BUG-1240): not waited for
             continue;
         }
-        // BUG-1798 (DESIGN-08): explicit per-vote skip-editors flag set at vote creation (works in all 5 locales).
-        if (p.id != 0 && (!(g_vote_editor_evo_fix && g_vote_action) || g_vote_superweapon) &&
+        // BUG-1798 (DESIGN-08), BUG-1946: explicit per-vote skip-editors flag; never skip editing guests during
+        // superweapon votes (superweapons require unanimous explicit consent).
+        if (p.id != 0 && !(g_vote_editor_evo_fix && g_vote_action) && !g_vote_superweapon &&
             !g_lobby.is_ready(p.id) && peer_in_editor((uint8_t)p.id)) {
             editing++; // BUG-1239: in its own editor, it cannot answer: not waited for
             continue;
         }
-        if (p.id != 0 && !g_lobby.is_ready(p.id) && vote_kick_stuck((uint8_t)p.id, now))
+        if (p.id != 0 && !g_lobby.is_ready(p.id) && vote_kick_stuck((uint8_t)p.id, now)) {
+            if (g_vote_superweapon)
+                all = false; // wait until the kicked peer actually leaves before resolving a superweapon vote
             continue; // BUG-1420: its game stood 30 s: removed at the session's next update
+        }
         all &= g_lobby.is_ready(p.id);
     }
     if (editing != g_vote_editor_last) {
@@ -2029,7 +2042,11 @@ void vote_tick(double now)
         g_vote_away_last = away;
         trace::line("vote", "%d player(s) in another world: not waited for (BUG-0801)", away);
     }
-    if (all)
+    if (g_vote_start_fix && g_vote_superweapon && g_sess.players().size() <= 1) {
+        // BUG-1946: never auto-fire a superweapon solo if the other player left before voting.
+        notice(g_vote.text + i18n::tr(": cancelled (alone)", ": отменено (вы один)"), -1);
+        drop_vote("alone");
+    } else if (all)
         finish_vote("everybody is ready");
     else if (g_vote.left <= 0) {
         // GD-15 (BUG-1817): Civ superweapon votes fail closed on timeout instead of auto-firing.
@@ -2039,7 +2056,7 @@ void vote_tick(double now)
         } else {
             finish_vote("time is up");
         }
-    } else if (g_sess.players().size() <= 1 && !(g_vote_start_fix && g_vote_superweapon))
+    } else if (g_sess.players().size() <= 1)
         finish_vote("alone");
     else if (now - g_vote_last_send > 1.0) {
         g_vote_last_send = now;
@@ -2242,6 +2259,7 @@ SESSION_STATE("core.vote_switch", nullptr,
                   coop_core::g_end_go = false;
                   coop_core::g_vote_is_action_remote = false;
                   coop_core::g_vote_is_sw_remote = false;
+                  coop_core::g_vote_stuck_asked.clear();
               },
               []() -> size_t {
                   return (coop_core::g_switch_go || coop_core::g_end_go || coop_core::g_switch_passed_at > 0) ? 1 : 0;

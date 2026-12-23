@@ -150,6 +150,79 @@ static bool build_captain_bundle(const Key& ck, std::vector<uint8_t>& out_data, 
 static void space_captain_broadcast(const Key& cap, const std::vector<uint8_t>& data, uint32_t hash);
 static void note_host_space_captain(const Key& cap, uint32_t content_hash = 0, bool is_list = false);
 static void apply_host_space_captain();
+static bool register_host_list_at(const Key& pk, const std::vector<uint8_t>& clean, uint32_t h, uint32_t prop_count,
+                                  bool own_creation);
+static void take_list(const std::vector<uint8_t>& data);
+static void take_captain(uint8_t owner, uint32_t id, const std::vector<uint8_t>& data);
+
+// Defer captain DBPF registration and property-list eviction out of Present() onto run_outside_frame in FIFO order.
+struct PendingCapOp {
+    enum class Type : uint8_t { TakeList, TakeCaptain, RegisterDeferredList, EvictProp };
+    Type type = Type::TakeList;
+    uint32_t gen = 0;
+    uint8_t owner = 0;
+    uint32_t id = 0;
+    uint32_t prop_count = 0;
+    Key pk{};
+    std::vector<uint8_t> data;
+};
+static std::deque<PendingCapOp> g_cap_ops;
+static bool g_cap_ops_queued = false;
+static uint32_t g_cap_gen = 1;
+
+static void drain_cap_ops_task(void*)
+{
+    g_cap_ops_queued = false;
+    while (!g_cap_ops.empty()) {
+        PendingCapOp op = std::move(g_cap_ops.front());
+        g_cap_ops.pop_front();
+        if (op.type == PendingCapOp::Type::EvictProp) {
+            prop_evict(op.pk);
+            continue;
+        }
+        if (op.gen != g_cap_gen || !C.sess || !C.sess->connected())
+            continue;
+        switch (op.type) {
+        case PendingCapOp::Type::TakeList:
+            take_list(op.data);
+            break;
+        case PendingCapOp::Type::TakeCaptain:
+            take_captain(op.owner, op.id, op.data);
+            break;
+        case PendingCapOp::Type::RegisterDeferredList:
+            if (find_paths())
+                register_host_list_at(op.pk, op.data, op.id, op.prop_count, false);
+            break;
+        case PendingCapOp::Type::EvictProp:
+            break;
+        }
+    }
+}
+
+static void queue_cap_op(PendingCapOp op)
+{
+    op.gen = g_cap_gen;
+    if (!H) {
+        g_cap_ops.push_back(std::move(op));
+        drain_cap_ops_task(nullptr);
+        return;
+    }
+    g_cap_ops.push_back(std::move(op));
+    if (!g_cap_ops_queued) {
+        g_cap_ops_queued = true;
+        H->run_outside_frame(drain_cap_ops_task, nullptr);
+    }
+}
+
+static void queue_prop_evict(const Key& pk)
+{
+    if (!pk.instance)
+        return;
+    PendingCapOp op;
+    op.type = PendingCapOp::Type::EvictProp;
+    op.pk = pk;
+    queue_cap_op(std::move(op));
+}
 
 // =============================================================== BUG-1279: the host captain's property list
 // A guest in the host's Space world plays the host's empire: its captain (cEmpire +0xC4) is the host's creation, whose
@@ -215,7 +288,7 @@ static void lists_tick(double now)
             for (auto& [k, l] : g_lists) {
                 if (l.db)
                     drop_package(l.db);
-                prop_evict(l.prop);
+                queue_prop_evict(l.prop);
             }
             g_lists.clear();
         }
@@ -703,7 +776,13 @@ static void apply_host_space_captain()
     if (is_remapped_host_key(local) && g_captain_props_fix && g_deferred_list_cap == g_host_cap_want &&
         !g_deferred_list_clean.empty() && find_paths()) {
         Key rpk{local.instance, captain::kPropType, captain::prop_group(local.group)};
-        register_host_list_at(rpk, g_deferred_list_clean, g_deferred_list_hash, g_deferred_list_count, false);
+        PendingCapOp op;
+        op.type = PendingCapOp::Type::RegisterDeferredList;
+        op.pk = rpk;
+        op.id = g_deferred_list_hash;
+        op.prop_count = g_deferred_list_count;
+        op.data = std::move(g_deferred_list_clean);
+        queue_cap_op(std::move(op));
         g_deferred_list_cap = {};
         g_deferred_list_clean.clear();
         g_deferred_list_hash = 0;
@@ -932,7 +1011,10 @@ static void send_captain(double now)
 void captain_message(uint8_t kind, uint8_t owner, uint32_t id, const std::vector<uint8_t>& data)
 {
     if (kind == kKindHostProps) {
-        take_list(data);
+        PendingCapOp op;
+        op.type = PendingCapOp::Type::TakeList;
+        op.data = data;
+        queue_cap_op(std::move(op));
         return;
     }
     if (kind != kKindCaptain || !g_partner_captain_fix)
@@ -949,7 +1031,12 @@ void captain_message(uint8_t kind, uint8_t owner, uint32_t id, const std::vector
             if (p.id != 0 && p.id != owner && peer_reads(p.id))
                 queue_captain_send(p.id, owner, id, data);
     }
-    take_captain(owner, id, data);
+    PendingCapOp op;
+    op.type = PendingCapOp::Type::TakeCaptain;
+    op.owner = owner;
+    op.id = id;
+    op.data = data;
+    queue_cap_op(std::move(op));
 }
 bool captain_kind_on(uint8_t kind)
 {
@@ -1046,16 +1133,21 @@ void captain_leave(uint8_t id)
     g_space_cap_sent.erase(id);
     g_cap_out_q.erase(id);
     g_cap_store.erase(id);
+    for (auto it = g_cap_ops.begin(); it != g_cap_ops.end();)
+        it = (it->type == PendingCapOp::Type::TakeCaptain && it->owner == id) ? g_cap_ops.erase(it) : std::next(it);
     forget_copy(id);
 }
 
 void captain_end()
 {
+    ++g_cap_gen;
+    for (auto it = g_cap_ops.begin(); it != g_cap_ops.end();)
+        it = (it->type != PendingCapOp::Type::EvictProp) ? g_cap_ops.erase(it) : std::next(it);
     g_cap_out_q.clear();
     for (auto& [k, l] : g_lists) {
         if (l.db)
             drop_package(l.db);
-        prop_evict(l.prop);
+        queue_prop_evict(l.prop);
     }
     g_lists.clear();
     g_list_sent.clear();

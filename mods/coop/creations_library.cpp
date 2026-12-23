@@ -244,6 +244,11 @@ static void save_index_disk()
     write_file_atomic(index_path(), bytes.data(), bytes.size());
 }
 
+static bool store_received_png(uint64_t hash, uint32_t group, bool origin_own, const std::string& sender,
+                               const std::string& name, const uint8_t* png_data, size_t png_len,
+                               bool skip_if_own = true, bool save_index = true);
+static void request_index_save();
+
 // Read an eastl::string16 {begin, end, cap} inside ThumbnailMetadata safely and convert UTF-16LE -> UTF-8 (BUG-1583).
 static std::string read_meta_utf16(const uint8_t* meta, size_t off)
 {
@@ -261,6 +266,18 @@ static std::string read_meta_utf16(const uint8_t* meta, size_t off)
         uint32_t c = beg[i];
         if (c == 0)
             break;
+        if (c >= 0xD800u && c <= 0xDBFFu) {
+            if (i + 1 < n && beg[i + 1] >= 0xDC00u && beg[i + 1] <= 0xDFFFu) {
+                uint32_t cp = 0x10000u + (((c - 0xD800u) << 10) | (uint32_t)(beg[++i] - 0xDC00u));
+                out.push_back((char)(0xF0u | (cp >> 18)));
+                out.push_back((char)(0x80u | ((cp >> 12) & 0x3Fu)));
+                out.push_back((char)(0x80u | ((cp >> 6) & 0x3Fu)));
+                out.push_back((char)(0x80u | (cp & 0x3Fu)));
+            }
+            continue;
+        }
+        if (c >= 0xDC00u && c <= 0xDFFFu)
+            continue;
         if (c < 0x20u || c == 0x7Fu)
             continue;
         if (c < 0x80u) {
@@ -428,7 +445,7 @@ static void load_from_disk()
         ++it;
     }
     if (dirty)
-        save_index_disk();
+        request_index_save();
     H->log(M, SK_INFO, "library: loaded %u entries (%u imported) from %s", (unsigned)g_state.entries.size(),
            (unsigned)g_state.imported_keys.size(), slotfs::narrow(g_lib_dir).c_str());
 }
@@ -906,7 +923,7 @@ static bool load_png_to_send(uint64_t hash, PngMsg& out)
 
 static bool store_received_png(uint64_t hash, uint32_t group, bool origin_own, const std::string& sender,
                                const std::string& name, const uint8_t* png_data, size_t png_len,
-                               bool skip_if_own = true)
+                               bool skip_if_own, bool save_index)
 {
     if (!g_lib_fix || !ensure_lib_dir() || !is_valid_png(png_data, png_len))
         return false;
@@ -920,8 +937,116 @@ static bool store_received_png(uint64_t hash, uint32_t group, bool origin_own, c
         g_state.entries.erase(hash);
         return false;
     }
-    save_index_disk();
+    if (save_index)
+        save_index_disk();
     return true;
+}
+
+// Defer synchronous FlushFileBuffers + MoveFileExW(MOVEFILE_WRITE_THROUGH) PNG and index writes out of Present().
+struct PendingPngWrite {
+    uint64_t hash = 0;
+    uint32_t group = 0;
+    bool origin_own = false;
+    bool skip_if_own = true;
+    bool from_net = false;
+    uint8_t from_peer = 0;
+    std::string sender;
+    std::string name;
+    std::vector<uint8_t> png;
+};
+static constexpr size_t kMaxPendingPngWrites = 128;
+static std::deque<PendingPngWrite> g_pending_png_writes;
+static std::set<uint64_t> g_pending_png_hashes;
+static bool g_index_save_pending = false;
+static bool g_disk_flush_queued = false;
+
+static void flush_disk_writes_task(void*)
+{
+    g_disk_flush_queued = false;
+    bool wrote_any = false;
+    std::deque<PendingPngWrite> todo;
+    todo.swap(g_pending_png_writes);
+    g_pending_png_hashes.clear();
+    for (auto& pw : todo) {
+        if (!store_received_png(pw.hash, pw.group, pw.origin_own, pw.sender, pw.name, pw.png.data(), pw.png.size(),
+                                pw.skip_if_own, false))
+            continue;
+        wrote_any = true;
+        g_recv_pngs++;
+        if (pw.from_net) {
+            H->log(M, SK_INFO, "library: received PNG %016llx '%s' from %s (%u bytes)", (unsigned long long)pw.hash,
+                   pw.name.c_str(), pw.sender.c_str(), (unsigned)pw.png.size());
+            // CORE-05: fulfill any pending wants from other guests and re-announce origin_own PNGs to guests
+            // that did not already request or hold this hash.
+            if (is_host() && C.sess && C.sess->connected()) {
+                std::set<uint8_t> queued;
+                if (auto pit = g_pending_wants.find(pw.hash); pit != g_pending_wants.end()) {
+                    for (uint8_t peer : pit->second) {
+                        if (peer != 0 && peer != pw.from_peer && peer_reads_lib(peer)) {
+                            enqueue_send(peer, pw.hash);
+                            queued.insert(peer);
+                        }
+                    }
+                    g_pending_wants.erase(pit);
+                }
+                if (pw.origin_own) {
+                    ListMsg announce;
+                    announce.subkind = kListHave;
+                    announce.have.push_back({pw.hash, pw.group, 1u});
+                    std::vector<uint8_t> wire = encode_list(announce);
+                    uint32_t wid = fnv(wire.data(), wire.size());
+                    for (const auto& p : C.sess->players()) {
+                        if (p.id == 0 || p.id == pw.from_peer || !peer_reads_lib(p.id) || queued.count(p.id))
+                            continue;
+                        if (auto ph = g_peer_have.find(p.id); ph != g_peer_have.end() && ph->second.count(pw.hash))
+                            continue;
+                        send_lib_payload(p.id, library::kKindLibList, wid, wire);
+                    }
+                }
+            }
+        } else {
+            H->log(M, SK_INFO, "library: captured partner creation %016llx '%s' from %s", (unsigned long long)pw.hash,
+                   pw.name.c_str(), pw.sender.c_str());
+        }
+    }
+    if (wrote_any || g_index_save_pending) {
+        g_index_save_pending = false;
+        save_index_disk();
+    }
+}
+
+static void schedule_disk_flush()
+{
+    if (!H) {
+        flush_disk_writes_task(nullptr);
+        return;
+    }
+    if (!g_disk_flush_queued) {
+        g_disk_flush_queued = true;
+        H->run_outside_frame(flush_disk_writes_task, nullptr);
+    }
+}
+
+static void request_index_save()
+{
+    g_index_save_pending = true;
+    schedule_disk_flush();
+}
+
+static void queue_received_png(uint64_t hash, uint32_t group, bool origin_own, const std::string& sender,
+                               const std::string& name, std::vector<uint8_t> png, bool skip_if_own, bool from_net,
+                               uint8_t from_peer)
+{
+    if (!g_lib_fix || !is_valid_png(png.data(), png.size()))
+        return;
+    if (hash == 0)
+        hash = content_hash64(png.data(), png.size());
+    if (g_pending_png_hashes.count(hash) || g_pending_png_writes.size() >= kMaxPendingPngWrites)
+        return;
+    g_pending_png_hashes.insert(hash);
+    g_pending_png_writes.push_back(
+        {hash, group, origin_own, skip_if_own, from_net, from_peer, sender, name, std::move(png)});
+    schedule_disk_flush();
 }
 
 // ---- Public hooks called from creations.cpp ----
@@ -968,6 +1093,10 @@ void library_shutdown()
     g_have_sent_to.clear();
     g_pending_wants.clear();
     g_session_origin_own.clear();
+    g_pending_png_writes.clear();
+    g_pending_png_hashes.clear();
+    g_index_save_pending = false;
+    g_disk_flush_queued = false;
     g_relay_asked.clear();
 }
 
@@ -1236,39 +1365,7 @@ void library_message(uint8_t kind, uint8_t from, uint8_t owner, const std::vecto
         }
         std::string sender = pm.sender.empty() && C.name_of ? C.name_of(owner) : pm.sender;
         std::string disp_name = g_lib_names_fix ? species::sanitize_creation_name(pm.name, pm.group, pm.hash) : pm.name;
-        if (store_received_png(pm.hash, pm.group, origin_own, sender, disp_name, pm.png.data(), pm.png.size(), true)) {
-            g_recv_pngs++;
-            H->log(M, SK_INFO, "library: received PNG %016llx '%s' from %s (%u bytes)", (unsigned long long)pm.hash,
-                   disp_name.c_str(), sender.c_str(), (unsigned)pm.png.size());
-            // CORE-05: fulfill any pending wants from other guests and re-announce origin_own PNGs to guests
-            // that did not already request or hold this hash.
-            if (is_host() && C.sess) {
-                std::set<uint8_t> queued;
-                if (auto pw = g_pending_wants.find(pm.hash); pw != g_pending_wants.end()) {
-                    for (uint8_t peer : pw->second) {
-                        if (peer != 0 && peer != from && peer_reads_lib(peer)) {
-                            enqueue_send(peer, pm.hash);
-                            queued.insert(peer);
-                        }
-                    }
-                    g_pending_wants.erase(pw);
-                }
-                if (origin_own) {
-                    ListMsg announce;
-                    announce.subkind = kListHave;
-                    announce.have.push_back({pm.hash, pm.group, 1u});
-                    std::vector<uint8_t> wire = encode_list(announce);
-                    uint32_t wid = fnv(wire.data(), wire.size());
-                    for (const auto& p : C.sess->players()) {
-                        if (p.id == 0 || p.id == from || !peer_reads_lib(p.id) || queued.count(p.id))
-                            continue;
-                        if (auto ph = g_peer_have.find(p.id); ph != g_peer_have.end() && ph->second.count(pm.hash))
-                            continue;
-                        send_lib_payload(p.id, library::kKindLibList, wid, wire);
-                    }
-                }
-            }
-        }
+        queue_received_png(pm.hash, pm.group, origin_own, sender, disp_name, std::move(pm.png), true, true, from);
     }
 }
 
@@ -1391,11 +1488,7 @@ void library_on_partner_records(const std::string& sender, const std::string& cr
             continue;
         uint64_t h = content_hash64(r.data.data(), r.data.size());
         std::string final_name = g_lib_names_fix ? species::sanitize_creation_name(resolved_name, group, h) : resolved_name;
-        if (store_received_png(h, group, origin_own, sender, final_name, r.data.data(), r.data.size(), true)) {
-            g_recv_pngs++;
-            H->log(M, SK_INFO, "library: captured partner creation %016llx '%s' from %s", (unsigned long long)h,
-                   final_name.c_str(), sender.c_str());
-        }
+        queue_received_png(h, group, origin_own, sender, final_name, r.data, true, false, 0);
         break;
     }
 }

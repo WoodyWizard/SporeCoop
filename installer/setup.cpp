@@ -90,11 +90,26 @@ std::wstring reg_str(HKEY root, const wchar_t* key, const wchar_t* value)
     return {};
 }
 
+std::wstring join_path(const std::wstring& root, const wchar_t* rel)
+{
+    if (!root.empty() && (root.back() == L'\\' || root.back() == L'/'))
+        return root + (rel[0] == L'\\' ? rel + 1 : rel);
+    return root + (rel[0] == L'\\' ? std::wstring(rel) : L"\\" + std::wstring(rel));
+}
+
 std::wstring parent(std::wstring p)
 {
     p = trim_slash(p);
+    if (p.size() == 3 && p[1] == L':' && (p[2] == L'\\' || p[2] == L'/'))
+        return {}; // already at drive root (e.g. "D:\")
     size_t k = p.find_last_of(L"\\/");
-    return k == std::wstring::npos ? L"" : p.substr(0, k);
+    if (k == std::wstring::npos ||
+        (k <= 1 && p.size() >= 2 && (p[0] == L'\\' || p[0] == L'/') && (p[1] == L'\\' || p[1] == L'/')))
+        return {};
+    std::wstring up = p.substr(0, k);
+    if (up.size() == 2 && up[1] == L':')
+        up += L'\\'; // "D:\Spore" -> "D:\"
+    return up;
 }
 
 std::vector<uint8_t> read_file(const std::wstring& path);
@@ -381,7 +396,7 @@ void refresh()
     if (!is_game(root))
         game = upd::widen("Game: " + inst::folder_problem(root));
     else
-        classify_spore_exe(root + L"\\SporebinEP1\\SporeApp.exe", game, unsupported);
+        classify_spore_exe(join_path(root, L"\\SporebinEP1\\SporeApp.exe"), game, unsupported);
     if (!note.empty())
         game = upd::widen(note) + L"\n" + game;
     SetWindowTextW(g_game, game.c_str());
@@ -490,11 +505,11 @@ DWORD WINAPI job_thread(void* p)
 
 bool g_test_mode; // SPORECOOP_SETUP_TEST_DELAY set: no "Spore is running" question (tests)
 
-void start_job(bool uninstall, bool downgrade = false)
+void start_job(bool uninstall, bool downgrade = false, bool skip_running_check = false)
 {
     if (g_busy)
         return;
-    if (!g_test_mode && game_running() &&
+    if (!skip_running_check && !g_test_mode && game_running() &&
         MessageBoxW(g_wnd, L"Spore is running. Close it first for a clean install.\n\nContinue anyway?",
                     L"SporeCoop Setup", MB_YESNO | MB_ICONWARNING) != IDYES)
         return;
@@ -709,7 +724,7 @@ LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp)
             bool yes = MessageBoxW(w, q.c_str(), L"SporeCoop Setup", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES;
             delete j;
             if (yes)
-                start_job(false, true);
+                start_job(false, true, true);
             return 0;
         }
         if (!j->ok && !g_test_mode && !g_opt.silent && j->msg.find(inst::kManualInstall) != std::string::npos)

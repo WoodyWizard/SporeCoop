@@ -3,6 +3,8 @@
 // DNA a guest earned while the host was away (BUG-0829) and a guest's own spends (BUG-0466). The portable rules are in
 // dna_route.h, dna_ledger.h and dna_pace.h; the messages are handled in the session callbacks, the totals are sent from
 // the frame, the away state is coop.cpp's host_away_tick.
+#include <deque>
+
 #include "coop_state.h"
 #include "actor_scope.h"
 #include "creature_rivals.h"
@@ -37,7 +39,11 @@ static constexpr uint8_t kDnaAddUnpaced = 3; // BUG-1850: Guest Own Wallet unpac
 bool own_dna_on();
 bool host_creature_mode();
 extern bool g_own_dna_fix;
+static void dna_apply_own_wallet_gain_now(float raw, float bar_step);
 void dna_apply_own_wallet_gain(float raw, float bar_step);
+void dna_defer_host_add_raw(float delta);
+void dna_defer_host_set_delta(float delta, float cap);
+static void dna_clear_host_ops();
 LIFECYCLE_HOOK("dna.pending_seed", lifecycle::kSessionEnd, 0,
                [](const lifecycle::Ctx&) { g_pending_wallet_seed = false; }, false);
 LIFECYCLE_STATE("dna.gd_caps", lifecycle::kSession | lifecycle::kWorld, nullptr,
@@ -46,6 +52,7 @@ LIFECYCLE_STATE("dna.gd_caps", lifecycle::kSession | lifecycle::kWorld, nullptr,
                     g_home_kill_suppress_count = 0;
                     g_home_kill_suppress_until = 0.0;
                     g_last_dna_mode = -1;
+                    dna_clear_host_ops();
                 },
                 []() -> size_t { return (g_away_cap.active ? 1u : 0u) + (g_home_kill_suppress_count > 0 ? 1u : 0u); });
 // BUG-0151: a goal card's reward a guest earns while the host is away is kept like any other DNA
@@ -292,7 +299,7 @@ bool on_dna(float& delta)
                 }
                 dna_host_gain(part, game::dna());
                 if (bar_step < raw - 0.001f) {
-                    dna_apply_own_wallet_gain(raw, bar_step);
+                    dna_apply_own_wallet_gain_now(raw, bar_step);
                     return false;
                 }
                 return true;
@@ -538,9 +545,9 @@ void dna_credit_guest_bonus(uint8_t pid, float amt)
         LOG("dna: credited +%.0f bonus to %s's own Creature wallet: %.0f -> %.0f (EARLY-01)", amt,
             g_sess.name_of(pid).c_str(), before, after);
     } else if (game::mode_id() == modes::kCreature && game::avatar()) {
-        game::dna_set_raw(game::dna() + amt);
-        LOG("dna: credited +%.0f guest %u bonus to shared Creature pool (now %.0f) (EARLY-01)", amt,
-            (unsigned)pid, game::dna());
+        dna_defer_host_set_delta(amt, dna_own::kMaxValue);
+        LOG("dna: credited +%.0f guest %u bonus to shared Creature pool (queued outside Present, EARLY-01)", amt,
+            (unsigned)pid);
     } else {
         g_dna_owed += amt;
         LOG("dna: queued +%.0f guest %u bonus for shared Creature pool while host away (EARLY-01)", amt,
@@ -630,7 +637,7 @@ static bool g_book_reg = store::add({dna_own::kStoreFeature, book_save,
 
 // BUG-1850: in Own Wallet mode (all.shared_dna == 0), advance evolution_bar by `bar_step` (1/N paced when
 // all.dna_pace is on) while crediting full spendable `raw` DNA to Host and every Guest wallet.
-void dna_apply_own_wallet_gain(float raw, float bar_step)
+static void dna_apply_own_wallet_gain_now(float raw, float bar_step)
 {
     if (!(raw > 0.f) || !std::isfinite(raw))
         return;
@@ -657,6 +664,114 @@ void dna_apply_own_wallet_gain(float raw, float bar_step)
                     x.creature.value = std::min(dna_own::kMaxValue, x.creature.value + extra);
         }
     }
+}
+
+// Defer Present()-originated Host DNA mutations (MSG_DNA_ADD, owed payment, bonus credit) onto run_outside_frame.
+struct PendingHostDnaOp {
+    enum class Kind : uint8_t { AddRaw, SetDeltaRaw, OwnWalletGain };
+    Kind kind = Kind::AddRaw;
+    uint32_t gen = 0;
+    uint32_t world = 0;
+    float a = 0.f;
+    float b = 0.f;
+};
+static std::deque<PendingHostDnaOp> g_host_dna_ops;
+static bool g_host_dna_queued = false;
+static uint32_t g_host_dna_gen = 1;
+
+static void dna_clear_host_ops()
+{
+    ++g_host_dna_gen;
+    g_host_dna_ops.clear();
+}
+
+static void flush_host_dna_ops_task(void*)
+{
+    g_host_dna_queued = false;
+    while (!g_host_dna_ops.empty()) {
+        const PendingHostDnaOp op = g_host_dna_ops.front();
+        g_host_dna_ops.pop_front();
+        if (op.gen != g_host_dna_gen || !g_sess.connected() || g_sess.role() != net::Role::Host ||
+            own_progress::active())
+            continue;
+        const uint32_t ww = wallet_world();
+        if (op.world && ww && op.world != ww)
+            continue;
+        if (game::mode_id() != modes::kCreature || !game::avatar()) {
+            // Host left Creature (editor/load) before run_outside_frame ran: carry into owed pools so nothing is lost.
+            if (op.a > 0.f && g_dna_owed < 100000.f) {
+                if (g_dna_owed <= 0.f)
+                    g_dna_owed_world = op.world ? op.world : ww;
+                g_dna_owed = std::min(100000.f, g_dna_owed + op.a);
+            } else if (op.kind == PendingHostDnaOp::Kind::AddRaw && op.a < 0.f) {
+                if (g_dna_spend_owed >= 0.f)
+                    g_dna_spend_owed_world = op.world ? op.world : ww;
+                g_dna_spend_owed += op.a;
+            }
+            continue;
+        }
+        switch (op.kind) {
+        case PendingHostDnaOp::Kind::AddRaw:
+            if (op.a < 0.f) {
+                const float avail = std::max(0.f, game::dna());
+                const float dd = std::max(op.a, -avail);
+                if (dd < 0.f)
+                    game::dna_add_raw(dd);
+                const float shortfall = op.a - dd;
+                if (shortfall < -0.5f && settings::get(settings::kSharedDna) == 1) {
+                    if (g_dna_spend_owed >= 0.f)
+                        g_dna_spend_owed_world = op.world ? op.world : ww;
+                    g_dna_spend_owed += shortfall;
+                }
+            } else if (op.a > 0.f) {
+                game::dna_add_raw(op.a);
+            }
+            break;
+        case PendingHostDnaOp::Kind::SetDeltaRaw:
+            if (op.a > 0.f)
+                game::dna_set_raw(std::min(std::max(0.f, game::dna()) + op.a, op.b));
+            break;
+        case PendingHostDnaOp::Kind::OwnWalletGain:
+            dna_apply_own_wallet_gain_now(op.a, op.b);
+            break;
+        }
+    }
+}
+
+static void queue_host_dna_op(PendingHostDnaOp op)
+{
+    op.gen = g_host_dna_gen;
+    op.world = wallet_world();
+    g_host_dna_ops.push_back(op);
+    if (H) {
+        if (!g_host_dna_queued) {
+            g_host_dna_queued = true;
+            H->run_outside_frame(flush_host_dna_ops_task, nullptr);
+        }
+    } else {
+        flush_host_dna_ops_task(nullptr);
+    }
+}
+
+void dna_apply_own_wallet_gain(float raw, float bar_step)
+{
+    if (!(raw > 0.f) || !std::isfinite(raw))
+        return;
+    queue_host_dna_op({PendingHostDnaOp::Kind::OwnWalletGain, 0, 0, raw, bar_step});
+}
+
+void dna_defer_host_add_raw(float delta)
+{
+    if (!std::isfinite(delta) || delta == 0.f)
+        return;
+    queue_host_dna_op({PendingHostDnaOp::Kind::AddRaw, 0, 0, delta, 0.f});
+}
+
+void dna_defer_host_set_delta(float delta, float cap)
+{
+    if (!std::isfinite(delta) || !(delta > 0.f) || !std::isfinite(cap))
+        return;
+    queue_host_dna_op({PendingHostDnaOp::Kind::SetDeltaRaw, 0, 0, delta, cap});
 }
 
 // every frame (before the away state, so a payment of owed DNA in this frame is seen in the next): the host's
