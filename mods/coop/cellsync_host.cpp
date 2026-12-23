@@ -3,6 +3,7 @@
 #include "cellsync_internal.h"
 #include "cell_rivals_logic.h"
 #include "own_progress.h"
+#include "party_difficulty.h"
 
 namespace cellsync {
 
@@ -40,6 +41,12 @@ struct GuestPace {
 };
 static std::map<int, GuestPace> g_pace;
 static void send_paced(int dest, GuestPace& gp, const std::vector<SendCell>& list, float cx, float cy, double now);
+
+static std::unordered_map<uint32_t, uint32_t> g_cell_hp_scaled; // BUG-2076: host NPC cell idx -> model_key scaled once
+LIFECYCLE_STATE(
+    "cell.party_hp_scaled", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    [] { g_cell_hp_scaled.clear(); },
+    []() -> size_t { return g_cell_hp_scaled.size(); });
 
 void heal_own(uint8_t* a, const net::Vec3& me, bool bad);
 void host_tick(double now)
@@ -105,9 +112,26 @@ void host_tick(double now)
     }
     const views::Set& vs = g_fix_send_centres ? fresh : g_views;
     bool per_guest = vs.size() > 1;
+    const int party_pct = (!rivals_active() && C.sess && C.sess->connected()) ? party::percent_now() : 100;
     for_each_cell([&](uint8_t* c, uint32_t idx) {
         if (modes::cell_is_puppet(c) || !F<void*>(c, kRes))
             return;
+        // BUG-2076: Scale newly spawned NPC combat cells' HP (hp >= 2; skips 1-HP plants/food specks) once on Host.
+        if (party_pct > 100 && c != av && !F<uint8_t>(c, kDead) && !F<uint8_t>(c, kDying) && !F<uint8_t>(c, 0x110)) {
+            uint32_t mk = F<uint32_t>(c, kModelKey);
+            int hp = F<int>(c, kHp);
+            if (mk != 0 && hp >= 2) {
+                auto it = g_cell_hp_scaled.find(idx);
+                if (it == g_cell_hp_scaled.end() || it->second != mk) {
+                    if (g_cell_hp_scaled.size() >= 2048)
+                        g_cell_hp_scaled.clear();
+                    g_cell_hp_scaled[idx] = mk;
+                    int scaled = party::scale_cell_npc_hp(hp, party_pct);
+                    if (scaled > hp)
+                        F<int>(c, kHp) = scaled;
+                }
+            }
+        }
         net::Vec3 p = pos_of(c);
         if (g_fix_finite && !pose_finite(p, F<float>(c, kVel), F<float>(c, kVel + 4), F<float>(c, kSize))) {
             if (!g_n.nonfinite_sent_skipped++)

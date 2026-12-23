@@ -1215,16 +1215,18 @@ static void test_social_logic()
         CHECK(!resync_rate_ok(10.2, 10.0));
         CHECK(resync_rate_ok(10.6, 10.0));
     }
-    // GD-25 (BUG-1808): packmate party_difficulty scaling symmetry (outgoing player_hits_npc & incoming npc_hits_player)
+    // GD-25 (BUG-1808) + BUG-2076: packmate party_difficulty scaling symmetry (outgoing player_hits_npc & incoming npc_hits_player)
     {
-        const int pct4p = party::percent(party::kAuto, 4); // 150%
-        CHECK(pct4p == 150);
-        // Packmate outgoing hit on wild NPC divides by 1.5 (30 -> 20)
-        CHECK(std::fabs(party::scale(30.f, party::Side::Npc, party::Side::Player, pct4p) - 20.f) < 1e-4f);
-        // Wild NPC incoming hit on packmate multiplies by 1.5 (20 -> 30)
-        CHECK(std::fabs(party::scale(20.f, party::Side::Player, party::Side::Npc, pct4p) - 30.f) < 1e-4f);
-        // 2-player auto (100%) leaves damage unchanged
-        CHECK(std::fabs(party::scale(20.f, party::Side::Player, party::Side::Npc, party::percent(party::kAuto, 2)) - 20.f) < 1e-4f);
+        const int pct4p = party::percent(party::kAuto, 4); // 200%
+        CHECK(pct4p == 200);
+        // Packmate outgoing hit on wild NPC divides by 2.0 (30 -> 15)
+        CHECK(std::fabs(party::scale(30.f, party::Side::Npc, party::Side::Player, pct4p) - 15.f) < 1e-4f);
+        // Wild NPC incoming hit on packmate multiplies by 2.0 (20 -> 40)
+        CHECK(std::fabs(party::scale(20.f, party::Side::Player, party::Side::Npc, pct4p) - 40.f) < 1e-4f);
+        // 2-player auto (135%) scales up; explicit 100% leaves damage unchanged
+        CHECK(party::percent(party::kAuto, 2) == 135);
+        CHECK(std::fabs(party::scale(20.f, party::Side::Player, party::Side::Npc, party::percent(party::kAuto, 2)) - 27.f) < 1e-4f);
+        CHECK(std::fabs(party::scale(20.f, party::Side::Player, party::Side::Npc, party::percent(party::k100, 2)) - 20.f) < 1e-4f);
     }
 }
 

@@ -36,7 +36,7 @@ from coop_team_real_damage import own_hp, puppet_hp
 from twoinst import Checks, keyframe, start
 
 KEY = 'all.party_difficulty'
-VALUES = {'100': 0, '125': 1, '150': 2, '200': 3, 'auto': 4}
+VALUES = {'100': 0, '125': 1, '150': 2, '200': 3, 'auto': 4, '250': 5, '300': 6}
 OFF_KEYS = ('creature.joint_hunt', 'creature.pack_heal', 'creature.pack_rescue')
 # Keep below Spore's per-hit player damage cap (~52% of 10 max HP), so 100% (3.0), 125% (3.75), and 150% (4.5) are not clamped.
 HIT = 3.0
@@ -44,7 +44,7 @@ HIT = 3.0
 
 def percent(value, players):
     """party::percent (party_difficulty_logic.h)"""
-    return {0: 100, 1: 125, 2: 150, 3: 200}.get(value, min(200, 100 + 25 * max(0, players - 2)))
+    return {0: 100, 1: 125, 2: 150, 3: 200, 5: 250, 6: 300}.get(value, min(200, 100 + 35 * max(0, players - 1)))
 
 
 def hits_to_kill(hp, dmg, pct):

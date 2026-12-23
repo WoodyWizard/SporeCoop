@@ -35,8 +35,8 @@ int percent_now()
     const int players = (int)S->players().size();
     const bool is_host = S->role() == net::Role::Host;
     const bool is_guest = S->role() == net::Role::Client;
-    // GD-65 (BUG-1817): allow party_difficulty scaling on Guest-led Space/GA runs too when players > 1.
-    if (!active_for_role(is_host, is_guest, players, m, modes::kSpace, modes::kScenario))
+    // GD-65 (BUG-1817) + BUG-2076: allow party_difficulty scaling on Guest Cell / Space / GA runs when players > 1.
+    if (!active_for_role(is_host, is_guest, players, m, modes::kSpace, modes::kScenario, false, modes::kCell))
         return 100;
     // BUG-1680 (#2): no co-op party HP/damage scaling in Rivals stages.
     if (rivals::active_in_mode(m) || (m == modes::kSpace && spaceext::rivals()))

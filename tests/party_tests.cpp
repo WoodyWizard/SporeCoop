@@ -28,12 +28,14 @@ static void percents()
         CHECK(percent(k125, n) == 125);
         CHECK(percent(k150, n) == 150);
         CHECK(percent(k200, n) == 200);
+        CHECK(percent(k250, n) == 250);
+        CHECK(percent(k300, n) == 300);
     }
-    // auto: +25 % per player over two (owner question 5's alternative)
-    CHECK(percent(kAuto, 1) == 100 && percent(kAuto, 2) == 100);
-    CHECK(percent(kAuto, 3) == 125 && percent(kAuto, 4) == 150);
-    CHECK(percent(kAuto, 8) == kMaxPercent); // (more players than the session takes: capped)
-    CHECK(percent(-1, 3) == 100 && percent(9, 3) == 100); // an unknown value: today's balance
+    // BUG-2076: auto scales from 2 players upward (+35 % per extra player, capped at 200 %)
+    CHECK(percent(kAuto, 1) == 100 && percent(kAuto, 2) == 135);
+    CHECK(percent(kAuto, 3) == 170 && percent(kAuto, 4) == 200);
+    CHECK(percent(kAuto, 8) == kAutoMaxPercent); // capped at auto max (200 %)
+    CHECK(percent(-1, 3) == 100 && percent(9, 3) == 100); // unknown value: solo balance
 }
 
 static void scaling()
@@ -41,6 +43,11 @@ static void scaling()
     // 150 %: an NPC takes 1.5 times the hits, its hits deal 1.5 times
     CHECK(near(scale(30.f, Side::Npc, Side::Player, 150), 20.f));
     CHECK(near(scale(10.f, Side::Player, Side::Npc, 150), 15.f));
+    // 250 % & 300 % tiers (BUG-2076)
+    CHECK(near(scale(50.f, Side::Npc, Side::Player, 250), 20.f));
+    CHECK(near(scale(10.f, Side::Player, Side::Npc, 250), 25.f));
+    CHECK(near(scale(30.f, Side::Npc, Side::Player, 300), 10.f));
+    CHECK(near(scale(10.f, Side::Player, Side::Npc, 300), 30.f));
     // the other hits stay the game's
     CHECK(scale(10.f, Side::Npc, Side::Npc, 150) == 10.f);
     CHECK(scale(10.f, Side::Player, Side::Player, 150) == 10.f); // friendly fire, the Rivals' fights
@@ -56,6 +63,39 @@ static void scaling()
     CHECK(scale(10.f, Side::Player, Side::Npc, 0) == 10.f);
     // the two directions are inverse: a player's hit and an NPC's answer at the same setting
     CHECK(near(scale(scale(12.f, Side::Npc, Side::Player, 125), Side::Player, Side::Npc, 125), 12.f));
+
+    // BUG-2076: fractional integer accumulator (Civ religious conversion & Cell bites)
+    {
+        float carry = 0.0f;
+        int sum = 0;
+        for (int i = 0; i < 3; i++)
+            sum += scale_int_accum(1, Side::Npc, Side::Player, 150, carry);
+        CHECK(sum == 2); // 3 ticks * (1 / 1.5) = exact 2 (never stalls at 0)
+        CHECK(near(carry, 0.0f));
+
+        carry = 0.0f;
+        int npc_sum = 0;
+        for (int i = 0; i < 2; i++)
+            npc_sum += scale_int_accum(1, Side::Player, Side::Npc, 150, carry);
+        CHECK(npc_sum == 3); // 2 ticks * 1.5 = exact 3 (1 then 2)
+        CHECK(near(carry, 0.0f));
+
+        carry = 0.0f;
+        CHECK(scale_int_accum(1, Side::Player, Side::Npc, 200, carry) == 2);
+        CHECK(scale_int_accum(1, Side::Player, Side::Npc, 300, carry) == 3);
+        CHECK(scale_int_accum(1, Side::Npc, Side::Npc, 200, carry) == 1); // NPC vs NPC unchanged
+    }
+
+    // BUG-2076: Cell NPC HP scaling (leaves 1-HP food specks untouched, scales combat creatures >= 2 HP)
+    {
+        CHECK(scale_cell_npc_hp(1, 200) == 1);
+        CHECK(scale_cell_npc_hp(3, 100) == 3);
+        CHECK(scale_cell_npc_hp(3, 135) == 4);
+        CHECK(scale_cell_npc_hp(3, 170) == 5);
+        CHECK(scale_cell_npc_hp(3, 200) == 6);
+        CHECK(scale_cell_npc_hp(4, 300) == 12);
+        CHECK(scale_cell_npc_hp(10, 300) == kCellNpcMaxScaledHp); // safely capped
+    }
 }
 
 static void kills()
@@ -63,6 +103,8 @@ static void kills()
     CHECK(hits_to_kill(100.f, 25.f, 100) == 4);
     CHECK(hits_to_kill(100.f, 25.f, 150) == 6);
     CHECK(hits_to_kill(100.f, 25.f, 200) == 8);
+    CHECK(hits_to_kill(100.f, 25.f, 250) == 10);
+    CHECK(hits_to_kill(100.f, 25.f, 300) == 12);
     CHECK(hits_to_kill(100.f, 30.f, 125) == 5); // 24 per hit
     CHECK(hits_to_kill(0.f, 25.f, 150) == 0 && hits_to_kill(100.f, 0.f, 150) == 0);
 }
@@ -72,30 +114,39 @@ static void setting_row()
     using namespace settings;
     const Def& d = kDefs[kPartyDifficulty];
     CHECK(std::string(d.key) == "all.party_difficulty" && std::string(d.group) == "All stages");
-    // GD-65 (BUG-1817): party_difficulty is suppressed in Rivals stages via off_in_rivals so mixed campaigns keep it in Together.
-    CHECK(d.scope == Scope::Session && d.min == 0 && d.max == kAuto && !d.ini && d.off_in_rivals);
+    // GD-65 (BUG-1817) + BUG-2076: live-adjustable in Together, suppressed in Rivals, defaults to auto, max 300%.
+    CHECK(d.scope == Scope::Live && d.min == 0 && d.max == kChoiceMax && !d.ini && d.off_in_rivals);
     CHECK(suppressed_in_rivals(kPartyDifficulty, true) && !suppressed_in_rivals(kPartyDifficulty, false));
     CHECK(d.def == kPartyDifficultyDefault && kPartyDifficultyDefault == kDefaultChoice);
-    CHECK(kDefaultChoice == k100); // provisional (owner question 5): flipping it to kAuto is the one-line change
+    CHECK(kDefaultChoice == kAuto);
+    CHECK(can_set(kPartyDifficulty, true, true) == Refusal::None);  // live Host toggle works mid-session
+    CHECK(can_set(kPartyDifficulty, false, true) == Refusal::Guest);
     CHECK(value_text(kPartyDifficulty, k100) == "100 %" && value_text(kPartyDifficulty, k150) == "150 %" &&
-          value_text(kPartyDifficulty, kAuto) == "auto");
+          value_text(kPartyDifficulty, kAuto) == "auto" && value_text(kPartyDifficulty, k250) == "250 %" &&
+          value_text(kPartyDifficulty, k300) == "300 %");
     int v = -1;
     CHECK(parse_value(kPartyDifficulty, "auto", v) && v == kAuto);
     CHECK(parse_value(kPartyDifficulty, "150_%", v) && v == k150);
+    CHECK(parse_value(kPartyDifficulty, "250_%", v) && v == k250);
+    CHECK(parse_value(kPartyDifficulty, "300_%", v) && v == k300);
     CHECK(parse_value(kPartyDifficulty, "2", v) && v == k150);
-    CHECK(!parse_value(kPartyDifficulty, "150", v)); // a percentage is not a value: the names or 0..4
+    CHECK(parse_value(kPartyDifficulty, "5", v) && v == k250);
+    CHECK(parse_value(kPartyDifficulty, "6", v) && v == k300);
+    CHECK(!parse_value(kPartyDifficulty, "150", v)); // a percentage is not a value: the names or 0..6
     CHECK(parse_value(kPartyDifficulty, "default", v) && v == kPartyDifficultyDefault);
-    // both possible defaults give today's balance with two players
-    CHECK(percent(k100, 2) == 100 && percent(kAuto, 2) == 100);
-    // GD-65 (BUG-1817): Host scales all stages; Guest also scales Space & GA runs when players > 1.
-    constexpr uint32_t kSpace = 0x1654C05u, kScenario = 0x1654C06u, kCreature = 0x1654C01u;
-    CHECK(active_for_role(true, false, 2, kCreature, kSpace, kScenario));
-    CHECK(!active_for_role(false, true, 2, kCreature, kSpace, kScenario));
-    CHECK(active_for_role(false, true, 2, kSpace, kSpace, kScenario));
-    CHECK(active_for_role(false, true, 3, kScenario, kSpace, kScenario));
-    CHECK(!active_for_role(false, true, 1, kSpace, kSpace, kScenario));
+    // solo stays 100%, 2-player auto scales to 135%
+    CHECK(percent(k100, 2) == 100 && percent(kAuto, 1) == 100 && percent(kAuto, 2) == 135);
+    // GD-65 (BUG-1817) + BUG-2076: Host scales all stages; Guest also scales Cell, Space & GA when players > 1.
+    constexpr uint32_t kCell = 0x1654C00u, kSpace = 0x1654C05u, kScenario = 0x1654C06u, kCreature = 0x1654C01u;
+    CHECK(active_for_role(true, false, 2, kCreature, kSpace, kScenario, false, kCell));
+    CHECK(!active_for_role(false, true, 2, kCreature, kSpace, kScenario, false, kCell));
+    CHECK(active_for_role(false, true, 2, kCell, kSpace, kScenario, false, kCell));
+    CHECK(!active_for_role(false, true, 1, kCell, kSpace, kScenario, false, kCell));
+    CHECK(active_for_role(false, true, 2, kSpace, kSpace, kScenario, false, kCell));
+    CHECK(active_for_role(false, true, 3, kScenario, kSpace, kScenario, false, kCell));
+    CHECK(!active_for_role(false, true, 1, kSpace, kSpace, kScenario, false, kCell));
     // BUG-1850: Guests also scale Creature/Tribe/Civ during away_local_play.
-    CHECK(active_for_role(false, true, 2, kCreature, kSpace, kScenario, true));
+    CHECK(active_for_role(false, true, 2, kCreature, kSpace, kScenario, true, kCell));
     // BUG-1850: all.dna_pace is Scope::Live; all.shared_dna allows live Host toggles between 0 and 1
     // while keeping transitions into/out of 2 (own progress) session-scoped.
     CHECK(kDefs[kDnaPace].scope == Scope::Live);

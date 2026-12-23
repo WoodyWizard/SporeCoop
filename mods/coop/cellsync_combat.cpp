@@ -4,6 +4,7 @@
 #include "cellsync_internal.h"
 #include "cell_rivals_logic.h"
 #include "own_progress.h"
+#include "party_difficulty.h"
 #include "rivals.h"
 #include "net/compat.h"
 
@@ -577,6 +578,41 @@ static void bite_ring(uint8_t* victim, uint8_t* attacker, int dmg)
     g_n.bite_rings++;
 }
 
+static float g_cell_npc_dmg_carry = 0.0f; // BUG-2076: fractional carry for NPC bites on local avatar
+LIFECYCLE_STATE(
+    "cell.party_dmg_carry", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    [] { g_cell_npc_dmg_carry = 0.0f; },
+    []() -> size_t { return g_cell_npc_dmg_carry > 0.0f ? 1u : 0u; });
+
+// BUG-2076: Apply extra NPC-on-player Cell damage from all.party_difficulty using fractional accumulation.
+static void apply_cell_party_extra_damage(uint8_t* victim, uint8_t* attacker, int lost, int type, float dt,
+                                          bool is_player_pvp)
+{
+    if (lost <= 0 || is_player_pvp || g_downed || rivals_active() || !victim || victim != avatar() || !attacker ||
+        attacker == victim)
+        return;
+    if (C.puppet_owner && C.puppet_owner(attacker) >= 0)
+        return;
+    int pct = party::percent_now();
+    if (pct <= 100)
+        return;
+    int scaled = party::scale_int_accum(lost, party::Side::Player, party::Side::Npc, pct, g_cell_npc_dmg_carry);
+    int extra = scaled - lost;
+    if (extra <= 0 || F<uint8_t>(victim, kDying) || F<uint8_t>(victim, kDead))
+        return;
+    int cur = F<int>(victim, kHp);
+    if (cur <= 0)
+        return;
+    if (cur > extra) {
+        F<int>(victim, kHp) = cur - extra;
+        g_n.damage_taken += extra;
+    } else {
+        g_n.damage_taken += cur;
+        F<int>(victim, kHp) = 0;
+        h_KillCell(victim, F<uint32_t>(attacker, 0), F<void*>(victim, kRes), false, type, dt);
+    }
+}
+
 bool SK_CDECL h_DamageCell(uint8_t* victim, uint8_t* attacker, const float* dir, int type, int x, float dt)
 {
     if (!in_cell())
@@ -701,6 +737,7 @@ bool SK_CDECL h_DamageCell(uint8_t* victim, uint8_t* attacker, const float* dir,
         if (lost > 0 && !g_downed) {
             g_n.bites_taken++;
             g_n.damage_taken += lost;
+            apply_cell_party_extra_damage(victim, attacker, lost, type, dt, rivals_poison_pvp);
         }
         if (rivals_poison_pvp && was_alive &&
             (F<int>(victim, kHp) <= 0 || F<uint8_t>(victim, kDying) || F<uint8_t>(victim, kDead))) {
@@ -800,8 +837,10 @@ static void chunk(Chunk_t orig, uint32_t eater, uint32_t victim, uint32_t a, uin
     if (victim == avatar_idx() && F<int>(v, kHp) < before) {
         note_avatar_hurt(); // BUG-1807 (GD-25): reset proximity regen combat timer
         if (!g_downed) {
+            int lost = before - F<int>(v, kHp);
             g_n.bites_taken++;
-            g_n.damage_taken += before - F<int>(v, kHp);
+            g_n.damage_taken += lost;
+            apply_cell_party_extra_damage(v, e, lost, 6, dt, false);
             if (is_guest()) { // a mirror bit a chunk off us: the host's NPC rests after it (as for a bite)
                 auto at = g_host_of.find(eater);
                 if (at != g_host_of.end()) {

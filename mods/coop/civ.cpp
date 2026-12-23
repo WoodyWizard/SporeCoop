@@ -3087,8 +3087,10 @@ static int b_damage(BTakeDamage_t orig, void* self, float dmg, uint32_t pol, int
         return 0;
     uint8_t p = is_host() && active() ? player_of_combatant(att) : 0xFF;
     bool is_ff_hit = false;
+    void* vic_city = nullptr;
     if (is_host() && active() && self) {
         if (void* city = city_of_building((uint8_t*)self - 0x120)) {
+            vic_city = city;
             uint8_t co = owner_of_city(city);
             if (civ_rivals::active()) {
                 uint8_t att_p = p;
@@ -3178,9 +3180,17 @@ static int b_damage(BTakeDamage_t orig, void* self, float dmg, uint32_t pol, int
         dmg *= 1.25f;
         g_n.military_hits++;
     }
-    // WP-D1 (BUG-1473) / BUG-1680: all.party_difficulty applies in Together only, never in Civ Rivals
-    if (p < net::kMaxPlayers && !is_ff_hit && !civ_rivals::active())
-        dmg = party::player_hits_npc(dmg);
+    // WP-D1 (BUG-1473) / BUG-1680 / BUG-2076: scale both Player -> NPC and NPC -> Player building/City Hall
+    // damage in Civ Together (never in Civ Rivals or friendly fire).
+    if (is_host() && active() && !is_ff_hit && !civ_rivals::active() && vic_city) {
+        void* pc = player_civ();
+        uint32_t ppol = pc ? pol_of(pc) : 0u;
+        party::Side vs = (ppol && pol_of(vic_city) == ppol) ? party::Side::Player : party::Side::Npc;
+        bool att_player = (p < net::kMaxPlayers);
+        bool att_npc = !att_player && (att != nullptr || (pol != 0 && pol != 0xFFFFFFFFu && (!ppol || pol != ppol)));
+        party::Side as = att_player ? party::Side::Player : (att_npc ? party::Side::Npc : party::Side::Other);
+        dmg = party::hit(dmg, vs, as);
+    }
     uint8_t prev = g_hit_by;
     size_t mark = game::swap_open(game::swap_undo_u8, &g_hit_by, prev, "capture attribution"); // BUG-0110
     g_hit_by = is_ff_hit ? 0xFF : p;
@@ -3205,12 +3215,14 @@ static int SK_THISCALL h_TTakeDamage(void* s, float d, uint32_t pol, int t, cons
         (t == 0xC || t == 0xD || g_in_guest_sw_fx ||
          (H && guest_sw_fx_recent(H->time_seconds()) && (d < 0.0f || !a || t != 0))))
         return 0;
-    // BUG-1784 (CIV-19): mirror b_damage's Together FF gate, Military Governor bonus, and Party Difficulty scaling.
+    // BUG-1784 (CIV-19) / BUG-2076: mirror b_damage's Together FF gate, Military Governor bonus, and symmetric Party Difficulty scaling.
     uint8_t p = is_host() && active() ? player_of_combatant(a) : 0xFF;
     bool is_ff_hit = false;
+    void* vic_city = nullptr;
     if (is_host() && active() && s) {
         uint8_t* tur = (uint8_t*)s - 0x588;
         void* city = skg::readable(tur, 0x68C) ? F<void*>(tur, 0x688) : nullptr;
+        vic_city = city;
         if (city) {
             uint8_t co = owner_of_city(city);
             if (civ_rivals::active()) {
@@ -3246,8 +3258,15 @@ static int SK_THISCALL h_TTakeDamage(void* s, float d, uint32_t pol, int t, cons
         d *= 1.25f;
         g_n.military_hits++;
     }
-    if (p < net::kMaxPlayers && !is_ff_hit && !civ_rivals::active())
-        d = party::player_hits_npc(d);
+    if (is_host() && active() && !is_ff_hit && !civ_rivals::active() && vic_city) {
+        void* pc = player_civ();
+        uint32_t ppol = pc ? pol_of(pc) : 0u;
+        party::Side vs = (ppol && pol_of(vic_city) == ppol) ? party::Side::Player : party::Side::Npc;
+        bool att_player = (p < net::kMaxPlayers);
+        bool att_npc = !att_player && (a != nullptr || (pol != 0 && pol != 0xFFFFFFFFu && (!ppol || pol != ppol)));
+        party::Side as = att_player ? party::Side::Player : (att_npc ? party::Side::Npc : party::Side::Other);
+        d = party::hit(d, vs, as);
+    }
     return o_TTakeDamage(s, d, pol, t, dir, a);
 }
 void ff_deal_hall_hit(void* hall, void* attacker_veh, float dmg)
@@ -3301,6 +3320,12 @@ static Convert_t o_Convert;
 static bool g_religious_attr_fix = true;
 COOP_FIX("civ.religious_attribution", "BUG-1284", g_religious_attr_fix,
          "civ: the religious role's conversion bonus comes from its own preachers (religious vehicles), not from traders");
+static std::unordered_map<uint32_t, float> g_convert_party_carry; // BUG-2076: per-city fractional conversion carry
+LIFECYCLE_STATE(
+    "civ.convert_party_carry", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    [] { g_convert_party_carry.clear(); },
+    []() -> size_t { return g_convert_party_carry.size(); });
+
 static void SK_THISCALL h_Convert(void* city, uint32_t pol, int count)
 {
     if (!g_applying && active() && guest_converts_blocked())
@@ -3327,6 +3352,26 @@ static void SK_THISCALL h_Convert(void* city, uint32_t pol, int count)
                         k = 2.f; // combined arms
             count = (int)std::ceil(count * k);
             g_n.religious_boosts++;
+        }
+        // BUG-2076: Scale Civ Together religious conversion ticks symmetrically with all.party_difficulty.
+        int pct = party::percent_now();
+        if (pct != 100) {
+            void* pc = player_civ();
+            uint32_t ppol = pc ? pol_of(pc) : 0u;
+            uint32_t cpol = pol_of(city);
+            party::Side vs = (ppol && cpol == ppol) ? party::Side::Player : (cpol ? party::Side::Npc : party::Side::Other);
+            party::Side as = (ppol && pol == ppol)
+                                 ? party::Side::Player
+                                 : ((pol && pol != 0xFFFFFFFFu) ? party::Side::Npc : party::Side::Other);
+            if ((vs == party::Side::Npc && as == party::Side::Player) ||
+                (vs == party::Side::Player && as == party::Side::Npc)) {
+                uint32_t ckey = game::object_serial(city);
+                if (g_convert_party_carry.size() >= 256 && !g_convert_party_carry.count(ckey))
+                    g_convert_party_carry.clear();
+                count = party::scale_int_accum(count, vs, as, pct, g_convert_party_carry[ckey]);
+                if (count <= 0)
+                    return;
+            }
         }
     }
     o_Convert(city, pol, count);

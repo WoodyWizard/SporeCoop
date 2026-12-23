@@ -483,10 +483,10 @@ struct PartyLivesState {
     bool should_fail_mission() const { return exhausted || all_downed(); }
 };
 
-// Symmetric GA Play party difficulty scaling (BUG-1816 GD-44):
+// Symmetric GA Play party difficulty scaling (BUG-1816 GD-44 + BUG-2076):
 // Computes the scaling percentage from `all.party_difficulty` and active adventure participant count so Host and
-// Guests (including when a Guest is elected Run Leader) scale identically. Under `auto` (choice == 4), applies mild
-// scaling starting at 2 players (+15% per extra captain: 1p=100%, 2p=115%, 3p=130%, 4p=145%, max 200%).
+// Guests (including when a Guest is elected Run Leader) scale identically. Under `auto` (choice == 4), applies
+// +25% per extra captain (1p=100%, 2p=125%, 3p=150%, 4p=175%, cap 200%); fixed choices support 100%..300%.
 inline int adventure_party_percent(int choice, int active_players)
 {
     if (active_players <= 1)
@@ -496,7 +496,9 @@ inline int adventure_party_percent(int choice, int active_players)
     case 1: return 125; // party::k125
     case 2: return 150; // party::k150
     case 3: return 200; // party::k200
-    case 4: return std::min(200, 100 + 15 * (active_players - 1)); // party::kAuto mild scaling
+    case 4: return std::min(200, 100 + 25 * (active_players - 1)); // party::kAuto (BUG-2076)
+    case 5: return 250; // party::k250
+    case 6: return 300; // party::k300
     default: return 100;
     }
 }

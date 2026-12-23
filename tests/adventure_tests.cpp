@@ -1423,44 +1423,46 @@ static void test_v0882_bug1816_ga_play_design()
         }
     }
 
-    // 4. GD-44: Symmetric GA Play party difficulty scaling across Host Leader, Guest Leader, and Followers
+    // 4. GD-44 + BUG-2076: Symmetric GA Play party difficulty scaling across Host Leader, Guest Leader, and Followers
     {
         // Solo always 100%
-        for (int c = 0; c <= 4; c++)
+        for (int c = 0; c <= 6; c++)
             CHECK(adventure_party_percent(c, 1) == 100);
-        // Fixed choices for 2..4p
+        // Fixed choices for 2..4p (including 250% and 300% tiers)
         CHECK(adventure_party_percent(0, 2) == 100);
         CHECK(adventure_party_percent(1, 2) == 125);
         CHECK(adventure_party_percent(2, 3) == 150);
         CHECK(adventure_party_percent(3, 4) == 200);
-        // Auto (4): mild scaling +15% per extra captain (capped at 200%)
-        CHECK(adventure_party_percent(4, 2) == 115);
-        CHECK(adventure_party_percent(4, 3) == 130);
-        CHECK(adventure_party_percent(4, 4) == 145);
+        CHECK(adventure_party_percent(5, 2) == 250);
+        CHECK(adventure_party_percent(6, 4) == 300);
+        // Auto (4): +25% per extra captain (capped at 200%)
+        CHECK(adventure_party_percent(4, 2) == 125);
+        CHECK(adventure_party_percent(4, 3) == 150);
+        CHECK(adventure_party_percent(4, 4) == 175);
         CHECK(adventure_party_percent(4, 10) == 200);
 
         // Verify exact damage symmetry: Host Leader direct hit + npc.cpp == Guest Leader direct hit == Follower K_HIT
         const float raw_dmg = 40.0f;
-        // 2p auto: want_pct = 115, Host npc_pct = 100, Guest Leader npc_pct = 100
-        float follower_2p_auto = scale_player_hit_npc(raw_dmg, 115);
-        float host_ldr_2p_auto = scale_player_hit_npc(scale_leader_direct_hit_compensation(raw_dmg, 115, 100), 100);
-        float guest_ldr_2p_auto = scale_leader_direct_hit_compensation(raw_dmg, 115, 100);
+        // 2p auto: want_pct = 125, Host npc_pct = 135, Guest Leader npc_pct = 100
+        float follower_2p_auto = scale_player_hit_npc(raw_dmg, 125);
+        float host_ldr_2p_auto = scale_player_hit_npc(scale_leader_direct_hit_compensation(raw_dmg, 125, 135), 135);
+        float guest_ldr_2p_auto = scale_leader_direct_hit_compensation(raw_dmg, 125, 100);
         CHECK(std::fabs(follower_2p_auto - host_ldr_2p_auto) < 1e-4f);
         CHECK(std::fabs(follower_2p_auto - guest_ldr_2p_auto) < 1e-4f);
 
-        // 3p auto: want_pct = 130, Host npc_pct = 125
-        float follower_3p_auto = scale_player_hit_npc(raw_dmg, 130);
-        float host_ldr_3p_auto = scale_player_hit_npc(scale_leader_direct_hit_compensation(raw_dmg, 130, 125), 125);
-        float guest_ldr_3p_auto = scale_leader_direct_hit_compensation(raw_dmg, 130, 100);
+        // 3p auto: want_pct = 150, Host npc_pct = 170
+        float follower_3p_auto = scale_player_hit_npc(raw_dmg, 150);
+        float host_ldr_3p_auto = scale_player_hit_npc(scale_leader_direct_hit_compensation(raw_dmg, 150, 170), 170);
+        float guest_ldr_3p_auto = scale_leader_direct_hit_compensation(raw_dmg, 150, 100);
         CHECK(std::fabs(follower_3p_auto - host_ldr_3p_auto) < 1e-4f);
         CHECK(std::fabs(follower_3p_auto - guest_ldr_3p_auto) < 1e-4f);
 
-        // 2p fixed 150%: Host npc_pct = 150 (no double-scaling!), Guest Leader npc_pct = 100
-        float follower_150 = scale_player_hit_npc(raw_dmg, 150);
-        float host_ldr_150 = scale_player_hit_npc(scale_leader_direct_hit_compensation(raw_dmg, 150, 150), 150);
-        float guest_ldr_150 = scale_leader_direct_hit_compensation(raw_dmg, 150, 100);
-        CHECK(std::fabs(follower_150 - host_ldr_150) < 1e-4f);
-        CHECK(std::fabs(follower_150 - guest_ldr_150) < 1e-4f);
+        // 2p fixed 250%: Host npc_pct = 250 (no double-scaling!), Guest Leader npc_pct = 100
+        float follower_250 = scale_player_hit_npc(raw_dmg, 250);
+        float host_ldr_250 = scale_player_hit_npc(scale_leader_direct_hit_compensation(raw_dmg, 250, 250), 250);
+        float guest_ldr_250 = scale_leader_direct_hit_compensation(raw_dmg, 250, 100);
+        CHECK(std::fabs(follower_250 - host_ldr_250) < 1e-4f);
+        CHECK(std::fabs(follower_250 - guest_ldr_250) < 1e-4f);
     }
 
     // 5. GD-63: Per-captain pickups, bounded Ally Heal (35 m), Leader-only time sync, Act-jump gather, Quick Join captain key

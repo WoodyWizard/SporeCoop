@@ -21,6 +21,7 @@
 #include "lifecycle.h"
 #include "modes.h"
 #include "npc.h"
+#include "party_difficulty.h"
 #include "pause_guard_rt.h"
 #include "rivals.h"
 #include "savestrip.h"
@@ -1009,8 +1010,44 @@ bool is_protected_npc_hit(void* npc_tribe, void* attacker, uint32_t attacker_pol
     return check_protected_npc_attack(npc_tribe, ao, false);
 }
 
+// BUG-2076: Scale Tribe Together Main Hut and Tool Shack damage via all.party_difficulty (both Player -> NPC
+// and NPC -> Player, preserving GD-34 1.25x Epic attacker cap).
+static float scale_together_tribe_structure_damage(void* vt, void* att, uint32_t pol, float dmg)
+{
+    if (!vt || !(dmg > 0.0f) || !std::isfinite(dmg) || !is_host() || active() || game::mode_id() != modes::kTribe)
+        return dmg;
+    void* pt = tribe::player_tribe();
+    if (!pt)
+        return dmg;
+    void* obj = nullptr;
+    if (att) {
+        if (tribe::is_citizen(att) || game::listed(att, 0))
+            obj = att;
+        else if (vtable_ok(att, 0x10))
+            obj = vcall<void*>(att, 0x0C / 4);
+    }
+    bool att_is_player = false;
+    if (obj && tribe::is_citizen(obj) && skg::readable((const uint8_t*)obj + 0x1014, 4)) {
+        att_is_player = (F<void*>(obj, 0x1014) == pt);
+    } else if (pol && pol != 0xFFFFFFFFu && pol == tribe_pol(pt)) {
+        att_is_player = true;
+    }
+    bool vic_is_player = (vt == pt);
+    party::Side vs = vic_is_player ? party::Side::Player : party::Side::Npc;
+    party::Side as = att_is_player ? party::Side::Player
+                                   : ((att || (pol && pol != 0xFFFFFFFFu)) ? party::Side::Npc : party::Side::Other);
+    float raw_dmg = dmg;
+    dmg = party::hit(dmg, vs, as);
+    bool epic_att = !att_is_player && obj && (obj == tribe::g_epic || tribe::is_epic_animal(obj));
+    dmg = tribe_logic::cap_epic_party_damage(raw_dmg, dmg, epic_att && vs == party::Side::Player && as == party::Side::Npc);
+    return dmg;
+}
+
 static int SK_THISCALL h_HutTD(void* comb, float dmg, uint32_t pol, int type, const void* pos, void* att)
 {
+    if (!active() && is_host() && game::mode_id() == modes::kTribe && comb && skg::readable(comb, 0x114)) {
+        dmg = scale_together_tribe_structure_damage(F<void*>(comb, 0x110), att, pol, dmg);
+    }
     if (active() && is_host() && comb && skg::readable(comb, 0x114)) {
         void* vt = F<void*>(comb, 0x110); // hut+0x230 = mpTribe
         uint8_t vo = owner_of_tribe(vt);
@@ -1070,6 +1107,9 @@ static int SK_THISCALL h_HutTD(void* comb, float dmg, uint32_t pol, int type, co
 
 static int SK_THISCALL h_ToolTD(void* comb, float dmg, uint32_t pol, int type, const void* pos, void* att)
 {
+    if (!active() && is_host() && game::mode_id() == modes::kTribe && comb && skg::readable(comb, 0xE0)) {
+        dmg = scale_together_tribe_structure_damage(F<void*>(comb, 0xD8), att, pol, dmg);
+    }
     if (active() && is_host() && comb && skg::readable(comb, 0xE0)) {
         void* vt = F<void*>(comb, 0xD8); // tool+0x1F8 = mpTribe
         uint8_t vo = owner_of_tribe(vt);

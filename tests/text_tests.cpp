@@ -485,13 +485,14 @@ static void test_wave2_i18n_and_ui()
     const i18n::Lang langs[5] = {i18n::Lang::En, i18n::Lang::Ru, i18n::Lang::Hu, i18n::Lang::Es, i18n::Lang::Zh};
     const i18n::Lang non_en[4] = {i18n::Lang::Ru, i18n::Lang::Hu, i18n::Lang::Es, i18n::Lang::Zh};
 
-    // Group difficulty label (no untranslated "GA" in RU) and 200%/4x + Auto tooltip across all 5 languages
+    // Group difficulty label (no untranslated "GA" in RU) and Auto (135%/170%/200%) + 300% tooltip across all 5 languages (BUG-1852, BUG-2076)
     {
         std::string ru_lbl = i18n::setting_label("all.party_difficulty", settings::kDefs[settings::kPartyDifficulty].label, i18n::Lang::Ru);
         CHECK(ru_lbl.find("GA") == std::string::npos);
         for (i18n::Lang l : langs) {
             std::string h = i18n::setting_help("all.party_difficulty", settings::kDefs[settings::kPartyDifficulty].help, l);
-            CHECK(h.find("200%") != std::string::npos);
+            CHECK(h.find("135%") != std::string::npos && h.find("170%") != std::string::npos);
+            CHECK(h.find("200%") != std::string::npos && h.find("300%") != std::string::npos);
             CHECK(h.find("125%") != std::string::npos && h.find("150%") != std::string::npos);
             CHECK(h.find("4") != std::string::npos);
         }

@@ -23,6 +23,7 @@
 #include "net/utf8.h"
 #include "net/validate.h"
 #include "own_world.h"
+#include "party_difficulty.h"
 #include "rivals.h"
 #include "space_allies.h"
 #include "space_ext.h"
@@ -2597,6 +2598,34 @@ static int SK_THISCALL h_CombatantDamage(void* combat, float dmg, uint32_t pol, 
     const bool solo_guest = !spaceext::is_host() && own_world::space_other();
     if (!solo_guest && in_space() && connected() && !g_applying_combat && squadron::is_cosmetic_player_fx_hit(attacker))
         return 0; // BUG-1668 / BUG-1730: cosmetic partner weapon FX (incl. deferred projectiles/AoE/beams) never deals local damage
+    // BUG-2076: Scale Space Together planetary structure damage (colony buildings, city halls, turrets;
+    // excludes UFOs scaled by squadron.cpp and creatures scaled by npc.cpp) BEFORE o_CombatantDamage and WC_DAMAGE tx.
+    if (!solo_guest && !g_applying_combat && in_space() && connected() && !spaceext::rivals() && dmg > 0.f &&
+        std::isfinite(dmg) && combat && readable_vt(combat, 0x40, 0x10)) {
+        int pct = party::percent_now();
+        if (pct != 100) {
+            void* pre_obj = skg::vcall<void*>(combat, 0x0C / 4);
+            if (pre_obj && skg::readable(pre_obj, 0x34)) {
+                uintptr_t pre_off = (uintptr_t)combat - (uintptr_t)pre_obj;
+                uint32_t pre_noun = game::noun_id(pre_obj);
+                if ((pre_off == 0x120u || pre_off == 0x588u) &&
+                    spacelogic::is_valid_world_combat_target(pre_noun, (uint16_t)pre_off)) {
+                    void* u = my_ufo();
+                    uint32_t me_pol = player_pol();
+                    bool from_me = (attacker && u && (attacker == (uint8_t*)u + kCombat || attacker == u)) ||
+                                   (!attacker && me_pol != 0xFFFFFFFFu && pol == me_pol);
+                    uint32_t vpol = F<uint32_t>(pre_obj, 0x30);
+                    bool vic_is_player = (me_pol != 0xFFFFFFFFu && vpol == me_pol);
+                    bool vic_is_mirror = (vpol != 0u && vpol != 0xFFFFFFFFu && spaceallies::owner_of_pol(vpol) >= 0);
+                    if (from_me && !vic_is_player && !vic_is_mirror) {
+                        dmg = party::player_hits_npc(dmg);
+                    } else if (!from_me && vic_is_player && attacker && (me_pol == 0xFFFFFFFFu || pol != me_pol)) {
+                        dmg = party::npc_hits_player(dmg);
+                    }
+                }
+            }
+        }
+    }
     int ret = o_CombatantDamage(combat, dmg, pol, type, dir, attacker);
     if (solo_guest || !g_world_combat_fix || g_applying_combat || !in_space() || !connected() || !(dmg > 0.f) ||
         !std::isfinite(dmg))
