@@ -569,7 +569,8 @@ static void flush_pen_setups_task(void*)
     }
 
     // BUG-2042: Apply synced Tribal wild-animal species relationship updates (Neutral -> Friendly -> Allied rollovers).
-    if (!rels.empty() && a_SpecRelMgrGet_ani && a_SpecRelRecord_ani) {
+    // Never overwrite a Tribe Rivals guest's wild-animal relationship table with Host's table.
+    if (!tribe_rivals::active() && !rels.empty() && a_SpecRelMgrGet_ani && a_SpecRelRecord_ani) {
         void* mgr = skg::cdecl_call<void*>(a_SpecRelMgrGet_ani);
         if (mgr && skg::readable((const uint8_t*)mgr + 0x20, 0x10)) {
             for (const auto& wr : rels) {
@@ -640,8 +641,9 @@ void pen_eggs_host_tick(double now)
                 w.u16(pid);
         }
         // BUG-2042: Backward-compatible optional tail #2: Tribal wild-animal species taming relations (cSpeciesRelationshipManager).
+        // Keep empty in Tribe Rivals so Host's wild-animal relationship table never leaks onto Rivals guests.
         std::vector<PendingWildRel> rels;
-        if (a_SpecRelMgrGet_ani) {
+        if (!tribe_rivals::active() && a_SpecRelMgrGet_ani) {
             void* mgr = skg::cdecl_call<void*>(a_SpecRelMgrGet_ani);
             if (mgr && skg::readable((const uint8_t*)mgr + 0x20, 0x10)) {
                 uint8_t* map = (uint8_t*)mgr + 0x20;
@@ -767,7 +769,7 @@ void on_pen_eggs_msg(net::Reader& r)
             if (wr.rel >= 1 && wr.rel <= 6)
                 rels.push_back(wr);
         }
-        if (r.ok() && !rels.empty()) {
+        if (!tribe_rivals::active() && r.ok() && !rels.empty()) {
             g_pending_wild_rels = std::move(rels);
             need_flush = true;
         }

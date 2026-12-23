@@ -711,7 +711,7 @@ void epic_save_strip_end()
 {
     if (!g_saved_epic.valid)
         return;
-    if (game::mode_id() == modes::kTribe && game::alive(g_saved_epic.herd) && game::alive(g_saved_epic.epic)) {
+    if (game::alive(g_saved_epic.herd) && game::alive(g_saved_epic.epic)) {
         void* herd = g_saved_epic.herd.p;
         void* epic = g_saved_epic.epic.p;
         if (skg::readable((uint8_t*)herd + 0x40, 12)) {
@@ -782,9 +782,12 @@ void epic_forget()
 
 void epic_session_end()
 {
-    // the co-op epic ends with the session (BUG-0121: not left in the solo game and its saves)
-    if (g_fix_epic_herd && g_epic && game::mode_id() == modes::kTribe && epic_listed())
+    // the co-op epic ends with the session (BUG-0121 / BUG-2005: destroy even if Host is in Tribal Outfitter)
+    if (g_fix_epic_herd && g_epic && epic_listed()) {
         game::destroy_creature(g_epic);
+        g_epic = nullptr;
+        g_epic_serial = 0;
+    }
     epic_herd_release();
 }
 

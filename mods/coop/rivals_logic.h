@@ -1034,6 +1034,20 @@ struct Race {
         return n;
     }
 
+    // Best currently present finished player (lowest finish_rank > 0), or 255 if none.
+    uint8_t best_present_finisher() const
+    {
+        uint8_t best_id = 255;
+        uint8_t best_rank = 255;
+        for (int i = 0; i < kMaxPlayers; i++) {
+            if (players[i].present && players[i].finish_rank > 0 && players[i].finish_rank < best_rank) {
+                best_rank = players[i].finish_rank;
+                best_id = (uint8_t)i;
+            }
+        }
+        return best_id;
+    }
+
     // Re-evaluates whether all remaining active players have finished.
     // Returns true if this call ended an active catch-up timer.
     bool check_all_finished(int active_players)
@@ -1046,6 +1060,8 @@ struct Race {
             catchup_active = false;
             catchup_remaining_secs = 0.0;
             stage_finished = true;
+            if (!valid_player(winner) || !players[winner].present || players[winner].finish_rank == 0)
+                winner = best_present_finisher();
             return was_catchup;
         }
         return false;
@@ -1169,6 +1185,8 @@ struct Race {
             catchup_active = false;
             catchup_remaining_secs = 0.0;
             stage_finished = true;
+            if (!valid_player(winner) || !players[winner].present || players[winner].finish_rank == 0)
+                winner = best_present_finisher();
             return true;
         }
         catchup_remaining_secs = rem;

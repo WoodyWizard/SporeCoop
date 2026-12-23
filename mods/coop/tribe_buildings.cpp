@@ -236,13 +236,17 @@ struct TogetherToolOwner {
 };
 static std::unordered_map<void*, TogetherToolOwner> g_together_tool_owner;
 std::unordered_map<uint8_t, double> g_tool_owner_notice_at;
+static std::map<std::pair<uint8_t, int>, double> g_together_tool_unpaid_at;
+static uint32_t g_host_last_pt_tools = 0;
 LIFECYCLE_STATE(
     "tribe.tool_owner", lifecycle::kSession | lifecycle::kWorld, nullptr,
     [] {
         g_together_tool_owner.clear();
         g_tool_owner_notice_at.clear();
+        g_together_tool_unpaid_at.clear();
+        g_host_last_pt_tools = 0;
     },
-    []() -> size_t { return g_together_tool_owner.size(); });
+    []() -> size_t { return g_together_tool_owner.size() + g_together_tool_unpaid_at.size(); });
 
 std::string stable_player_key(uint8_t pid)
 {
@@ -307,6 +311,43 @@ bool remove_tool(void* tool)
     return false;
 }
 
+bool can_modify_together_tool(uint8_t from, void* tool, bool notify_denied)
+{
+    bool ok = together_tool_can_modify(from, tool);
+    if (!ok && notify_denied)
+        notify_tool_shack_denied(from);
+    return ok;
+}
+
+// Defined in tribe.cpp (keeps tribe_internal.h untouched).
+extern int32_t together_tribe_food();
+extern bool consume_together_food_paid(int32_t cost, double now);
+extern bool spend_together_food(int32_t cost);
+
+static uint16_t read_unlocked_tool_mask();
+
+static bool tribe_tool_unlocked_for(bool rivals_on, uint8_t from, void* pt, int type)
+{
+    if (from == 0 || type == 10)
+        return true; // Host local or Fire Pit (always unlocked)
+    if (type < 1 || type > 9)
+        return false;
+    if (pt && skg::readable(pt, 0x19DC) && (F<uint32_t>(pt, 0x19D8) & (1u << type)) != 0)
+        return true; // already purchased/unlocked on this tribe (includes Draft/Gift unlocks)
+    if (!rivals_on) {
+        // Together mode: base starter tools (1=Flaming Torches, 2=Stone Axes, 5=Maracas) plus cTribeUI+0xA8 unlocks.
+        if (type == 1 || type == 2 || type == 5)
+            return true;
+        uint16_t mask = read_unlocked_tool_mask();
+        return (mask & (1u << (type - 1))) != 0;
+    }
+    // Tribe Rivals: starter/utility tools (1,2,4,5,7,8) allowed; Tier 2-3 tools (3,6,9) require >= 1 subjugation
+    // (hut tier >= 1) or explicit Draft/Gift unlock in pt+0x19D8 checked above.
+    if (type == 1 || type == 2 || type == 4 || type == 5 || type == 7 || type == 8)
+        return true;
+    return pt && skg::readable(pt, 0x3C) && F<uint32_t>(pt, 0x38) >= 1u;
+}
+
 uint32_t g_tools_bought;
 bool buy_player_tool_for(uint8_t from, int type, const net::Vec3& pos)
 {
@@ -332,13 +373,34 @@ bool buy_player_tool_for(uint8_t from, int type, const net::Vec3& pos)
             replacing = true;
         }
     }
-    int32_t food = rivals_on ? tribe_rivals::player_food(from) : 0;
-    auto plan = tribe_rivals::plan_tool_buy(rivals_on, from, type, d, replacing, food, pt != nullptr);
+    const bool unlocked = replacing || tribe_tool_unlocked_for(rivals_on, from, pt, type);
+    const double now = H ? H->time_seconds() : 0.0;
+    int32_t food = rivals_on ? tribe_rivals::player_food(from) : together_tribe_food();
+    bool charge_together_food = false;
+    if (!rivals_on && from != 0 && !replacing && unlocked && type >= 1 && type <= 9) {
+        int32_t cost = tribe_rivals::tool_buy_cost(type, false);
+        if (cost > 0 && !consume_together_food_paid(cost, now)) {
+            // Defer once (~1 s) if MSG_RES_ADD is racing just behind worldobj tool_buy, then enforce Host food spend.
+            auto key = std::make_pair(from, type);
+            auto it = g_together_tool_unpaid_at.find(key);
+            if (it == g_together_tool_unpaid_at.end() || now - it->second > 15.0) {
+                g_together_tool_unpaid_at[key] = now;
+                return false;
+            }
+            if (now - it->second < 1.0)
+                return false;
+            charge_together_food = true;
+        }
+    }
+    auto plan = tribe_rivals::plan_tool_buy(rivals_on, from, type, d, replacing, food, pt != nullptr, unlocked,
+                                            charge_together_food);
     if (!plan.ok) {
         if (rivals_on && from != 0 && plan.food_cost > 0)
             tribe_rivals::sync_player_food(from);
         return false;
     }
+    if (!rivals_on && from != 0)
+        g_together_tool_unpaid_at.erase({from, type});
     // the palette's placement of a type the tribe has: the old one goes (0xD13C05: RemoveObject, RemoveTool)
     for (void* tool : tribe_tools(pt))
         if (tool_type(tool) == type) {
@@ -347,10 +409,17 @@ bool buy_player_tool_for(uint8_t from, int type, const net::Vec3& pos)
         }
     void* tool = make_tool_in(pt, type, pos);
     if (tool) {
-        if (!rivals_on)
+        if (!rivals_on) {
             g_together_tool_owner[tool] = {game::object_serial(tool), stable_player_key(from), from};
-        if (plan.food_cost > 0)
-            tribe_rivals::spend_player_food(from, plan.food_cost);
+            if (type >= 1 && type <= 9)
+                g_host_last_pt_tools |= (1u << type);
+        }
+        if (plan.food_cost > 0) {
+            if (rivals_on)
+                tribe_rivals::spend_player_food(from, plan.food_cost);
+            else
+                (void)spend_together_food(plan.food_cost);
+        }
         g_tools_bought++;
     }
     return tool != nullptr;
@@ -1122,6 +1191,27 @@ void planner_totem_host_tick(double now)
     g_last_planner_poll = now;
 
     const bool rivals_on = tribe_rivals::active();
+    if (!rivals_on) {
+        if (void* pt = player_tribe()) {
+            uint32_t cur_tools = 0;
+            for (void* tool : tribe_tools(pt)) {
+                int k = tool_type(tool);
+                if (k >= 1 && k <= 9)
+                    cur_tools |= (1u << k);
+            }
+            uint32_t added = cur_tools & ~g_host_last_pt_tools;
+            if (g_host_last_pt_tools != 0 && added != 0) {
+                for (int k = 1; k <= 9; k++) {
+                    if (added & (1u << k)) {
+                        int32_t cost = tribe_rivals::tool_buy_cost(k, false);
+                        if (cost > 0)
+                            (void)consume_together_food_paid(cost, now); // consume Host's own local rack spend
+                    }
+                }
+            }
+            g_host_last_pt_tools = cur_tools | (1u << 15);
+        }
+    }
     uint16_t tool_mask = rivals_on ? 0u : read_unlocked_tool_mask();
     uint8_t outfitter = 0u;
     if (!rivals_on) {

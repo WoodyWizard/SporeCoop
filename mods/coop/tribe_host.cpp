@@ -26,6 +26,7 @@
 #include "game.h"
 #include "modes.h"
 #include "npc.h"
+#include "own_world.h"
 #include "savestrip.h"
 #include "space_ext.h"
 #include "stage_epoch.h"
@@ -825,14 +826,16 @@ void host_command(uint8_t from, net::Reader& r)
     const Target tgt{cmd.target.kind, cmd.target.id, cmd.target.noun, cmd.target.pos};
     const net::Vec3& pos = cmd.pos;
     if (kind == CMD_BABY) { // BUG-0671
-        if (g_guest_baby_fix && from != 0 && game::mode_id() == modes::kTribe)
+        if (g_guest_baby_fix && from != 0 && game::mode_id() == modes::kTribe && C.sess &&
+            net::is_player(*C.sess, from) && !own_world::peer_elsewhere(from))
             baby_on_host(from, pos);
         else
             g_cmds_rejected++;
         return;
     }
     if (kind == CMD_CONQUER) { // BUG-0879: allow NPC village away conquest in both Together and Tribe Rivals
-        if (g_away_conquest_fix && from != 0 && game::mode_id() == modes::kTribe)
+        if (g_away_conquest_fix && from != 0 && game::mode_id() == modes::kTribe && C.sess &&
+            net::is_player(*C.sess, from) && !own_world::peer_elsewhere(from))
             conquer_on_host(from, pos);
         else
             g_cmds_rejected++;

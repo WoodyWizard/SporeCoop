@@ -793,7 +793,8 @@ struct ToolBuyPlan {
 };
 
 inline ToolBuyPlan plan_tool_buy(bool rivals_active, uint8_t from_pid, int tool_type, float dist_from_target_hut,
-                                 bool replacing, int32_t target_tribe_food, bool target_tribe_found)
+                                 bool replacing, int32_t target_tribe_food, bool target_tribe_found,
+                                 bool tool_unlocked = true, bool charge_together_food = false)
 {
     if (tool_type < kMinToolKind || tool_type > 10)
         return {false, 0, 0, "invalid tool type"};
@@ -801,8 +802,18 @@ inline ToolBuyPlan plan_tool_buy(bool rivals_active, uint8_t from_pid, int tool_
         return {false, 0, 0, "target tribe not found"};
     if (!std::isfinite(dist_from_target_hut) || dist_from_target_hut > 150.0f)
         return {false, 0, 0, "tool too far from target tribe"};
-    if (!rivals_active)
-        return {true, 0, 0, ""}; // Together mode: host player_tribe(), food synced via shared ledger
+    if (!replacing && tool_type != 10 && !tool_unlocked)
+        return {false, rivals_active ? from_pid : (uint8_t)0, 0, "tool not unlocked"};
+    if (!rivals_active) {
+        if (!charge_together_food || from_pid == 0)
+            return {true, 0, 0, ""}; // Together mode: host player_tribe(), food synced via shared ledger
+        int32_t cost = tool_buy_cost(tool_type, replacing);
+        if (cost < 0)
+            return {false, 0, 0, "invalid tool cost"};
+        if (cost > 0 && target_tribe_food < cost)
+            return {false, 0, cost, "not enough food"};
+        return {true, 0, cost, ""};
+    }
     if (!rivals::valid_player(from_pid))
         return {false, 0, 0, "invalid sender"};
     int32_t cost = (from_pid == 0) ? 0 : tool_buy_cost(tool_type, replacing);

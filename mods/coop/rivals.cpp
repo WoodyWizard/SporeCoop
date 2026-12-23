@@ -310,6 +310,17 @@ static void sync_persisted_from_state()
     g_persisted.history = g_state.chronicle.history;
 }
 
+static void erase_persisted_payout_for_slot(uint8_t player_id)
+{
+    if (!valid_player(player_id))
+        return;
+    std::string k = store::key_of(player_id);
+    if (!k.empty())
+        g_persisted.payout_by_key.erase(k);
+    else if (!g_slot_keys[player_id].empty())
+        g_persisted.payout_by_key.erase(g_slot_keys[player_id]);
+}
+
 static void persist_slot_before_leave(uint8_t id)
 {
     if (!is_host() || !valid_player(id))
@@ -344,11 +355,10 @@ static void persist_slot_before_leave(uint8_t id)
         if (valid_stage(g_state.race.stage) && g_state.race.players[id].finish_rank > 0)
             g_persisted.finish_rank_by_key[ka] = {g_state.race.stage, g_state.race.players[id].finish_rank};
         if (g_state.draft.pending_payout[id] > 0) {
-            auto& sp = g_persisted.payout_by_key[ka];
-            if (sp.stage != g_state.draft.pending_payout_stage[id])
-                sp.amount = 0;
-            sp.amount += g_state.draft.pending_payout[id];
-            sp.stage = g_state.draft.pending_payout_stage[id];
+            g_persisted.payout_by_key[ka] = {g_state.draft.pending_payout_stage[id],
+                                             g_state.draft.pending_payout[id]};
+        } else {
+            g_persisted.payout_by_key.erase(ka);
         }
         if (C.sess) {
             for (const auto& p : C.sess->players()) {
@@ -439,21 +449,51 @@ static void apply_persisted_for_present_players()
                         g_state.inf.protections.push_back({id_a, pr.npc_id, now + pr.remaining_secs, pr.remaining_secs});
                 }
             }
-            // GD-17: restore finished race rank for this stage (never strip #1 rank on brief DC/rejoin).
+            // GD-17: restore finished race rank for this stage without duplicating #1 or stealing winner from a live promoted finisher.
             if (auto rit = g_persisted.finish_rank_by_key.find(ka);
                 rit != g_persisted.finish_rank_by_key.end() && valid_stage(g_state.race.stage) &&
                 rit->second.stage == g_state.race.stage && rit->second.rank > 0 &&
                 g_state.race.players[id_a].finish_rank == 0) {
-                g_state.race.players[id_a].finish_rank = rit->second.rank;
-                if (rit->second.rank == 1) {
-                    g_state.race.rank1_claimed = true;
-                    g_state.race.winner = id_a;
+                auto rank_taken = [&](uint8_t rk) {
+                    for (int r = 0; r < kMaxPlayers; r++)
+                        if (r != (int)id_a && g_state.race.players[r].finish_rank == rk)
+                            return true;
+                    return false;
+                };
+                uint8_t want_rank = rit->second.rank;
+                if ((want_rank == 1 && g_state.race.rank1_claimed && valid_player(g_state.race.winner) &&
+                     g_state.race.winner != id_a) ||
+                    rank_taken(want_rank)) {
+                    want_rank = 0;
+                    for (uint8_t cand = g_state.race.rank1_claimed ? 2 : 1; cand <= kMaxPlayers; cand++) {
+                        if (!rank_taken(cand)) {
+                            want_rank = cand;
+                            break;
+                        }
+                    }
                 }
-                uint8_t fc = 0;
-                for (int r = 0; r < kMaxPlayers; r++)
-                    if (g_state.race.players[r].finish_rank > 0)
-                        fc++;
-                g_state.race.finished_count = fc;
+                if (want_rank > 0) {
+                    g_state.race.players[id_a].finish_rank = want_rank;
+                    if (want_rank == 1) {
+                        g_state.race.rank1_claimed = true;
+                        g_state.race.winner = id_a;
+                    }
+                    uint8_t fc = 0;
+                    for (int r = 0; r < kMaxPlayers; r++)
+                        if (g_state.race.players[r].finish_rank > 0)
+                            fc++;
+                    g_state.race.finished_count = fc;
+                    if (want_rank == 1 && !g_state.race.stage_finished && !g_state.race.catchup_active &&
+                        active_player_count() > g_state.race.present_finished_count()) {
+                        double cu = (g_fast_timers && g_fast_catchup_secs > 0.0) ? g_fast_catchup_secs
+                                                                                : (double)g_state.config.catchup_secs;
+                        if (cu > 0.0) {
+                            g_state.race.catchup_active = true;
+                            g_state.race.catchup_ends_at = now + cu;
+                            g_state.race.catchup_remaining_secs = cu;
+                        }
+                    }
+                }
             }
             if (auto pit = g_persisted.payout_by_key.find(ka); pit != g_persisted.payout_by_key.end()) {
                 if (pit->second.amount > 0 && g_state.draft.pending_payout[id_a] == 0) {
@@ -1133,6 +1173,8 @@ static std::string host_apply_influence(uint8_t actor, InfluenceAction action, u
         auto* cb = active_npc_cb(st);
         if (!cb || !stage_is_rivals(st))
             return "influence actions require an active rivals stage";
+        if (npc_id == 0)
+            return "invalid npc faction";
         err = g_state.inf.spend_turn_against(actor, npc_id, rival_id, now);
         if (!err.empty())
             return err;
@@ -1150,10 +1192,13 @@ static std::string host_apply_influence(uint8_t actor, InfluenceAction action, u
         auto* cb = active_npc_cb(st);
         if (!cb || !stage_is_rivals(st))
             return "influence actions require an active rivals stage";
+        if (npc_id == 0)
+            return "invalid npc faction";
         err = g_state.inf.can_spend_protect(actor);
         if (!err.empty())
             return err;
         // BUG-1551: if the active stage exposes live NPC diplomacy status, verify actor is allied / allowed to protect.
+        // Shared-planet stages (Tribe, Civ) expose the full NPC list when active; stage callbacks also fail closed.
         if (auto* hk = active_stage_hooks(st); hk && hk->on_npc_ui_list) {
             auto entries = hk->on_npc_ui_list(actor);
             bool found = false;
@@ -1167,6 +1212,8 @@ static std::string host_apply_influence(uint8_t actor, InfluenceAction action, u
             }
             if (found && !ok_protect)
                 return "must be allied with faction to protect";
+            if (!found && !entries.empty() && (st == Stage::Tribe || st == Stage::Civ))
+                return "unknown faction";
         }
         err = g_state.inf.try_spend_protect(actor, npc_id, now, [&] {
             return (*cb)(st, action, actor, npc_id, 255);
@@ -1182,16 +1229,24 @@ static std::string host_apply_influence(uint8_t actor, InfluenceAction action, u
         auto* cb = active_npc_cb(st);
         if (!cb || !stage_is_rivals(st))
             return "influence actions require an active rivals stage";
+        if (npc_id == 0)
+            return "invalid npc faction";
         // GD-41 (BUG-1817): SmoothOver is strictly for hostile NPC factions (never spam-befriending Neutral NPCs).
         if (auto* hk = active_stage_hooks(st); hk && hk->on_npc_ui_list) {
             auto entries = hk->on_npc_ui_list(actor);
+            bool found = false;
+            bool hostile = false;
             for (const auto& e : entries) {
                 if (e.npc_id == npc_id) {
-                    if (!e.hostile)
-                        return "target faction is not hostile";
+                    found = true;
+                    hostile = e.hostile;
                     break;
                 }
             }
+            if (found && !hostile)
+                return "target faction is not hostile";
+            if (!found && !entries.empty() && (st == Stage::Tribe || st == Stage::Civ))
+                return "unknown faction";
         }
         err = g_state.inf.spend_smooth_over(actor, npc_id, now);
         if (!err.empty())
@@ -1251,12 +1306,17 @@ static std::string host_apply_catchup_skip(uint8_t actor)
         g_state.race.catchup_active = false;
         g_state.race.catchup_remaining_secs = 0.0;
         g_state.race.stage_finished = true;
+        if (!valid_player(g_state.race.winner) || !g_state.race.players[g_state.race.winner].present ||
+            g_state.race.players[g_state.race.winner].finish_rank == 0)
+            g_state.race.winner = g_state.race.best_present_finisher();
         host_broadcast(true);
-        std::string msg = render_rivals_event(0, wire::rivals::E_RACE, g_state.race.winner, 0, 0, "");
-        emit_notice(msg);
-        send_event_to_guests(wire::rivals::E_RACE, g_state.race.winner, 0, 0, msg);
-        if (auto* hk = active_stage_hooks(g_state.race.stage); hk && hk->on_stage_race_end)
-            hk->on_stage_race_end(g_state.race.winner);
+        if (valid_player(g_state.race.winner) && g_state.race.players[g_state.race.winner].present) {
+            std::string msg = render_rivals_event(0, wire::rivals::E_RACE, g_state.race.winner, 0, 0, "");
+            emit_notice(msg);
+            send_event_to_guests(wire::rivals::E_RACE, g_state.race.winner, 0, 0, msg);
+            if (auto* hk = active_stage_hooks(g_state.race.stage); hk && hk->on_stage_race_end)
+                hk->on_stage_race_end(g_state.race.winner);
+        }
     } else {
         char buf[160];
         if (actor == 0)
@@ -1404,11 +1464,13 @@ void tick(double now)
             dirty = true;
         if (g_state.race.tick(now)) {
             dirty = true;
-            std::string msg = render_rivals_event(0, wire::rivals::E_RACE, g_state.race.winner, 0, 0, "");
-            emit_notice(msg);
-            send_event_to_guests(wire::rivals::E_RACE, g_state.race.winner, 0, 0, msg);
-            if (auto* hk = active_stage_hooks(g_state.race.stage); hk && hk->on_stage_race_end)
-                hk->on_stage_race_end(g_state.race.winner);
+            if (valid_player(g_state.race.winner) && g_state.race.players[g_state.race.winner].present) {
+                std::string msg = render_rivals_event(0, wire::rivals::E_RACE, g_state.race.winner, 0, 0, "");
+                emit_notice(msg);
+                send_event_to_guests(wire::rivals::E_RACE, g_state.race.winner, 0, 0, msg);
+                if (auto* hk = active_stage_hooks(g_state.race.stage); hk && hk->on_stage_race_end)
+                    hk->on_stage_race_end(g_state.race.winner);
+            }
         }
         if (g_state.draft.tick(now)) {
             dirty = true;
@@ -1525,6 +1587,7 @@ void on_player_join(uint8_t id)
     if (!g_rivals_core_fix || !is_host())
         return;
     if (valid_player(id)) {
+        g_slot_keys[id] = store::key_of(id);
         g_catchup_skipped[id] = false;
         g_state.race.players[id].player_id = id;
         g_state.race.players[id].present = true;
@@ -1547,11 +1610,6 @@ void on_player_leave(uint8_t id)
         g_catchup_skipped[id] = false;
         // CORE-03 / GD-17 (BUG-1817): persist departing player's full Rivals state (relations, break notices,
         // Influence, protections, finish rank, draft payout, Chronicle) under their stable key before clearing slot.
-        const bool had_stable_key = !g_slot_keys[id].empty() || !store::key_of(id).empty();
-        const uint8_t left_rank = g_state.race.players[id].finish_rank;
-        const bool kept_catchup = g_state.race.catchup_active;
-        const double kept_cu_ends = g_state.race.catchup_ends_at;
-        const double kept_cu_rem = g_state.race.catchup_remaining_secs;
         persist_slot_before_leave(id);
         sync_persisted_from_state();
         bool pres[kMaxPlayers];
@@ -1577,29 +1635,14 @@ void on_player_leave(uint8_t id)
                 draft_payout = g_state.draft.winner_payout;
             }
         }
-        if (had_stable_key && left_rank > 0) {
-            // GD-17: do not strip/demote a disconnected finisher's #1 rank (saved in finish_rank_by_key for rejoin);
-            // still clear the slot arrays so a DIFFERENT newcomer reusing this slot never inherits them.
-            g_state.rel.clear_player(id);
-            g_state.chronicle.totals[id] = 0;
-            g_state.inf.clear_player(id);
-            g_state.draft.pending_payout[id] = 0;
-            g_state.draft.pending_payout_stage[id] = Stage::None;
-            g_state.race.players[id] = PlayerProgress{};
-            g_state.race.players[id].player_id = id;
-            if (left_rank == 1)
-                g_state.race.rank1_claimed = true;
-            if (!race_ended && kept_catchup) {
-                g_state.race.catchup_active = true;
-                g_state.race.catchup_ends_at = kept_cu_ends;
-                g_state.race.catchup_remaining_secs = kept_cu_rem;
-            }
-        } else {
-            g_state.clear_player_slot(id);
-            // BUG-1798 (DESIGN-11): if departing player was the race winner without a stable key, promote race_winner.
-            if (race_winner == id)
-                race_winner = g_state.race.winner;
-        }
+        // Always clear the departed slot (including finish_rank, finished_count, winner promotion, and
+        // catch-up reset when no connected finishers remain) so race end / Draft never fires on an offline
+        // slot or hands victory & payout to a newcomer reusing slot id.
+        g_state.clear_player_slot(id);
+        if (race_winner == id)
+            race_winner = g_state.race.winner;
+        if (race_ended && (!valid_player(race_winner) || !g_state.race.players[race_winner].present))
+            race_ended = false;
     }
     host_broadcast(true);
     if (race_ended && valid_player(race_winner)) {
@@ -2133,8 +2176,10 @@ int32_t take_pending_draft_payout(uint8_t player_id)
     if (!g_rivals_core_fix)
         return 0;
     int32_t v = g_state.draft.take_pending_payout(player_id);
-    if (v != 0 && is_host())
+    if (v != 0 && is_host()) {
+        erase_persisted_payout_for_slot(player_id);
         host_broadcast(true);
+    }
     return v;
 }
 
@@ -2143,8 +2188,10 @@ int32_t take_pending_draft_payout_for(Stage expected_stage, uint8_t player_id)
     if (!g_rivals_core_fix)
         return 0;
     int32_t v = g_state.draft.take_pending_payout_for(expected_stage, player_id);
-    if (v != 0 && is_host())
+    if (v != 0 && is_host()) {
+        erase_persisted_payout_for_slot(player_id);
         host_broadcast(true);
+    }
     return v;
 }
 

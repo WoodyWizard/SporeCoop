@@ -3378,7 +3378,119 @@ void member_claim(void* c, uint8_t owner, uint8_t flag);
 void bonus_food(int n);
 static std::unordered_map<uint8_t, double> g_baby_quota_refund_at; // GD-56: deduplicate 10-food refund per refused click
 
-static bool together_baby_quota_allows(uint8_t buyer, double now)
+// Track Host player_tribe() food spends in Together mode so CMD_BABY and tool_buy can tell whether
+// a Guest's MSG_RES_ADD spend already arrived (preventing free spawns, +10 refund farming, and double-charging).
+static uintptr_t a_AddFood, a_FoodFx;
+struct TogetherFoodDrop {
+    double t = 0.0;
+    int32_t amount = 0;
+};
+static int32_t g_together_last_food = -1;
+static std::vector<TogetherFoodDrop> g_together_food_drops;
+
+int32_t together_tribe_food()
+{
+    void* pt = player_tribe();
+    if (!pt || !vtable_ok(pt, 0xA8))
+        return 0;
+    return vcall<int>(pt, 0xA4 / 4);
+}
+
+static void together_food_reset()
+{
+    g_together_last_food = -1;
+    g_together_food_drops.clear();
+}
+
+static void together_food_tick(double now)
+{
+    if (!is_host() || !active() || tribe_rivals::active()) {
+        together_food_reset();
+        return;
+    }
+    int32_t cur = together_tribe_food();
+    if (g_together_last_food >= 0 && cur < g_together_last_food) {
+        int32_t drop = g_together_last_food - cur;
+        // Record purchase-sized drops (>= 8 food; ignores 1..5 food villager meals from the food mat).
+        if (drop >= 8) {
+            if (g_together_food_drops.size() >= 32)
+                g_together_food_drops.erase(g_together_food_drops.begin());
+            g_together_food_drops.push_back({now, drop});
+        }
+    }
+    g_together_last_food = cur;
+    g_together_food_drops.erase(
+        std::remove_if(g_together_food_drops.begin(), g_together_food_drops.end(),
+                       [&](const TogetherFoodDrop& d) { return d.amount <= 0 || now - d.t > 15.0; }),
+        g_together_food_drops.end());
+}
+
+bool consume_together_food_paid(int32_t cost, double now)
+{
+    if (cost <= 0)
+        return true;
+    together_food_tick(now);
+    int32_t avail = 0;
+    for (const auto& d : g_together_food_drops)
+        if (now - d.t <= 15.0 && d.amount > 0)
+            avail += d.amount;
+    if (avail < cost)
+        return false;
+    int32_t need = cost;
+    for (auto it = g_together_food_drops.begin(); it != g_together_food_drops.end() && need > 0;) {
+        int32_t take = std::min(it->amount, need);
+        it->amount -= take;
+        need -= take;
+        it = (it->amount <= 0) ? g_together_food_drops.erase(it) : std::next(it);
+    }
+    return true;
+}
+
+bool spend_together_food(int32_t cost)
+{
+    if (cost <= 0)
+        return true;
+    void* pt = player_tribe();
+    if (!pt || !a_AddFood)
+        return false;
+    // Flush any prior genuine food drops before applying our own Host deduction.
+    together_food_tick(H ? H->time_seconds() : 0.0);
+    if (together_tribe_food() < cost)
+        return false;
+    thiscall<void>(a_AddFood, pt, -cost);
+    if (a_FoodFx)
+        game::tribe_food_visuals(pt, (float)(-cost));
+    g_together_last_food = together_tribe_food();
+    return true;
+}
+
+bool has_living_member_near(uint8_t pid, const net::Vec3& pos, float max_dist)
+{
+    if (!g_ok || game::mode_id() != modes::kTribe || !std::isfinite(pos.x) || !std::isfinite(pos.y) ||
+        !std::isfinite(pos.z) || !(max_dist > 0.f))
+        return false;
+    const bool riv = tribe_rivals::active();
+    void* t = riv ? tribe_rivals::tribe_of_player(pid) : player_tribe();
+    if (!t)
+        return false;
+    const float max_d2 = max_dist * max_dist;
+    for (void* c : members(t)) {
+        if (!c || game::is_dead(c))
+            continue;
+        if (!riv) {
+            uint8_t o = owner_of(c);
+            if (o < tribe_logic::kNobody && o != pid && !can_share_chieftain(pid, o))
+                continue;
+        }
+        net::Vec3 cp = game::position(c);
+        float dx = cp.x - pos.x, dy = cp.y - pos.y, dz = cp.z - pos.z;
+        if (dx * dx + dy * dy + dz * dz <= max_d2)
+            return true;
+    }
+    return false;
+}
+
+static bool together_baby_quota_allows(uint8_t buyer, double now, bool paid_already)
 {
     if (!is_host() || !active() || tribe_rivals::active() || !C.sess)
         return true;
@@ -3406,16 +3518,19 @@ static bool together_baby_quota_allows(uint8_t buyer, double now)
     auto qi = tribe_logic::check_together_baby_quota(buyer, owned, players, total_live, pop_cap);
     if (qi.allowed)
         return true;
-    double last = g_baby_quota_refund_at.count(buyer) ? g_baby_quota_refund_at[buyer] : -1e9;
-    if (now - last > 4.0) {
-        g_baby_quota_refund_at[buyer] = now;
-        bonus_food(10);
-        if (C.notice) {
-            char buf[192];
-            snprintf(buf, sizeof buf,
-                     i18n::tr("Tribe quota: you own %d/%d, %d slot(s) reserved for teammates"),
-                     qi.buyer_owned, qi.quota, qi.reserved_others);
-            C.notice(C.sess->name_of(buyer) + ": " + buf);
+    // Never award +10 bonus_food unless the buyer actually paid 10 food for this click.
+    if (paid_already) {
+        double last = g_baby_quota_refund_at.count(buyer) ? g_baby_quota_refund_at[buyer] : -1e9;
+        if (now - last > 4.0) {
+            g_baby_quota_refund_at[buyer] = now;
+            bonus_food(10);
+            if (C.notice) {
+                char buf[192];
+                snprintf(buf, sizeof buf,
+                         i18n::tr("Tribe quota: you own %d/%d, %d slot(s) reserved for teammates"),
+                         qi.buyer_owned, qi.quota, qi.reserved_others);
+                C.notice(C.sess->name_of(buyer) + ": " + buf);
+            }
         }
     }
     return false;
@@ -3582,8 +3697,11 @@ static void SK_THISCALL h_BabyBorn(void* stage, float x, float y, float z)
     net::Vec3 p{x, y, z};
     double now = H->time_seconds();
     if (bought && buyer == C.sess->my_id()) { // BUG-0824: the host's own purchase is the host's
-        if (!tribe_rivals::active() && !together_baby_quota_allows(buyer, now)) // GD-56
-            return;
+        if (!tribe_rivals::active()) {
+            (void)consume_together_food_paid(10, now); // consume Host's own 10-food drop so guests cannot reuse it
+            if (!together_baby_quota_allows(buyer, now, true)) // GD-56
+                return;
+        }
         for (void* c : baby_call(stage, p, buyer))
             baby_give(c, buyer);
         g_buys_own++;
@@ -3592,30 +3710,55 @@ static void SK_THISCALL h_BabyBorn(void* stage, float x, float y, float z)
     if (bought) { // BUG-0824: the relayed effect of guest `buyer`: its member; its ask (before or after) pairs with it
         if (tribe_rivals::active())
             return; // RTS-02: guest babies in Tribe Rivals come strictly via CMD_BABY -> tribe_rivals::handle_guest_baby
-        if (!together_baby_quota_allows(buyer, now)) { // GD-56
+        bool paid = consume_together_food_paid(10, now);
+        if (!together_baby_quota_allows(buyer, now, paid)) { // GD-56
             g_baby_asks.erase(
                 std::remove_if(g_baby_asks.begin(), g_baby_asks.end(), [&](const BabyAsk& k) { return k.from == buyer; }),
                 g_baby_asks.end());
             return;
         }
-        g_buys_other++;
-        for (void* c : baby_call(stage, p, buyer)) {
-            baby_give(c, buyer);
-            auto a = std::find_if(g_baby_asks.begin(), g_baby_asks.end(), [&](const BabyAsk& k) { return k.from == buyer; });
-            if (a != g_baby_asks.end()) {
-                g_baby_asks.erase(a);
-                g_babies_paired++;
-            } else
-                g_baby_made.push_back({c, p, now, game::object_serial(c), buyer});
+        if (!paid && together_tribe_food() < 10) {
+            g_cmds_rejected++;
+            return; // refuse free baby spawn when neither guest MSG_RES_ADD nor host pool can pay 10 food
+        }
+        auto made = baby_call(stage, p, buyer);
+        if (!made.empty()) {
+            if (!paid)
+                (void)spend_together_food(10);
+            g_buys_other++;
+            for (void* c : made) {
+                baby_give(c, buyer);
+                auto a = std::find_if(g_baby_asks.begin(), g_baby_asks.end(), [&](const BabyAsk& k) { return k.from == buyer; });
+                if (a != g_baby_asks.end()) {
+                    g_baby_asks.erase(a);
+                    g_babies_paired++;
+                } else
+                    g_baby_made.push_back({c, p, now, game::object_serial(c), buyer});
+            }
         }
         return;
     }
     auto asked = std::find_if(g_baby_asks.begin(), g_baby_asks.end(), [&](const BabyAsk& k) { return baby_near(k.pos, p); });
-    if (!tribe_rivals::active() && asked != g_baby_asks.end() && !together_baby_quota_allows(asked->from, now)) { // GD-56
-        g_baby_asks.erase(asked);
-        return;
+    bool asked_need_charge = false;
+    if (!tribe_rivals::active() && asked != g_baby_asks.end()) {
+        bool paid = consume_together_food_paid(10, now);
+        if (!together_baby_quota_allows(asked->from, now, paid)) { // GD-56
+            g_baby_asks.erase(asked);
+            return;
+        }
+        if (!paid) {
+            if (together_tribe_food() < 10) {
+                g_baby_asks.erase(asked);
+                g_cmds_rejected++;
+                return;
+            }
+            asked_need_charge = true;
+        }
     }
-    for (void* c : baby_call(stage, p, asked != g_baby_asks.end() ? asked->from : (uint8_t)0xFF)) {
+    auto made = baby_call(stage, p, asked != g_baby_asks.end() ? asked->from : (uint8_t)0xFF);
+    if (asked_need_charge && !made.empty())
+        (void)spend_together_food(10);
+    for (void* c : made) {
         auto a = std::find_if(g_baby_asks.begin(), g_baby_asks.end(), [&](const BabyAsk& k) { return baby_near(k.pos, p); });
         if (a != g_baby_asks.end()) { // the guest's baby, made here by its relayed effect
             baby_give(c, a->from);
@@ -3630,8 +3773,10 @@ void baby_on_host(uint8_t from, const net::Vec3& pos)
 {
     if (tribe_rivals::handle_guest_baby(from, pos.x, pos.y, pos.z)) // WP-R4 (BUG-1548)
         return;
-    if (!o_BabyBorn || !std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z) || std::fabs(pos.x) > 1e6 ||
-        std::fabs(pos.y) > 1e6 || std::fabs(pos.z) > 1e6 || g_baby_asks.size() >= 16) {
+    void* pt = player_tribe();
+    if (!o_BabyBorn || !pt || !std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z) ||
+        std::fabs(pos.x) > 1e6 || std::fabs(pos.y) > 1e6 || std::fabs(pos.z) > 1e6 ||
+        net::dist(pos, tribe_pos(pt)) > 80.f || g_baby_asks.size() >= 16) {
         g_cmds_rejected++;
         return;
     }
@@ -3645,9 +3790,22 @@ void baby_on_host(uint8_t from, const net::Vec3& pos)
         g_babies_paired++;
         return;
     }
-    if (!tribe_rivals::active() && !together_baby_quota_allows(from, H ? H->time_seconds() : 0.0)) // GD-56
+    int from_asks = 0;
+    for (const auto& a : g_baby_asks)
+        if (a.from == from)
+            from_asks++;
+    if (from_asks >= 2) {
+        g_cmds_rejected++;
         return;
-    g_baby_asks.push_back({from, pos, H->time_seconds()});
+    }
+    double now = H ? H->time_seconds() : 0.0;
+    // Check quota without refunding unpaid asks (refund only if guest's -10 MSG_RES_ADD actually arrived).
+    if (!tribe_rivals::active() && !together_baby_quota_allows(from, now, false)) {
+        if (consume_together_food_paid(10, now))
+            (void)together_baby_quota_allows(from, now, true);
+        return;
+    }
+    g_baby_asks.push_back({from, pos, now});
 }
 void baby_tick(double now)
 {
@@ -3664,11 +3822,25 @@ void baby_tick(double now)
         void* stage = a_Stage ? skg::cdecl_call<void*>(a_Stage) : nullptr;
         if (!stage || !player_tribe() || !net::is_player(*C.sess, k.from))
             continue;
-        if (!tribe_rivals::active() && !together_baby_quota_allows(k.from, now)) // GD-56
-            continue;
+        bool need_charge = false;
+        if (!tribe_rivals::active()) {
+            bool paid = consume_together_food_paid(10, now);
+            if (!together_baby_quota_allows(k.from, now, paid)) // GD-56
+                continue;
+            if (!paid) {
+                if (together_tribe_food() < 10) {
+                    g_cmds_rejected++;
+                    continue; // refuse free baby spawn when 10 food was neither paid nor available
+                }
+                need_charge = true;
+            }
+        }
         // none came: the host's game makes it (null at the cap: none). BUG-1345: born for the guest that asked (its line
         // species, tribe.birth_species), not named its owner only afterwards
-        for (void* c : baby_call(stage, k.pos, g_ask_baby_species_fix ? k.from : (uint8_t)0xFF)) {
+        auto made = baby_call(stage, k.pos, g_ask_baby_species_fix ? k.from : (uint8_t)0xFF);
+        if (need_charge && !made.empty())
+            (void)spend_together_food(10);
+        for (void* c : made) {
             baby_give(c, k.from);
             g_babies_made++;
         }
@@ -3681,6 +3853,7 @@ static void baby_forget()
     g_baby_asks.clear();
     g_baby_made.clear();
     g_baby_quota_refund_at.clear();
+    together_food_reset();
 }
 
 void conquer_on_host(uint8_t from, const net::Vec3& p); // BUG-0879 (below)
@@ -3893,11 +4066,10 @@ static void save_start()
 static void save_end()
 {
     epic_save_strip_end(); // BUG-1988: restore live co-op epic back into its quiet herd immediately after o_SaveGame
-    // Never reapply a bonus after a load, demotion or address reuse.
+    // Never reapply a bonus after a load, demotion or address reuse (BUG-2005: allow Outfitter save_end too).
     for (const auto& saved : g_saved_chiefs) {
         auto it = g_chief_scale.find(saved.ref.p);
-        if (it != g_chief_scale.end() && it->second.serial == saved.ref.serial &&
-            game::mode_id() == modes::kTribe && game::alive(saved.ref))
+        if (it != g_chief_scale.end() && it->second.serial == saved.ref.serial && game::alive(saved.ref))
             vcall<void>((uint8_t*)saved.ref.p + 0xC0, 0x40 / 4, saved.scale);
     }
     g_saved_chiefs.clear();
@@ -3916,7 +4088,7 @@ static void save_end()
         }
     }
     std::vector<void*> tribes;
-    if (g_took_listed_fix && !g_took_t.empty() && game::mode_id() == modes::kTribe)
+    if (g_took_listed_fix && !g_took_t.empty())
         tribes = all_tribes();
     for (auto& t : g_took_t) { // back at the end of the list (the capacity is the one they left)
         if (g_took_listed_fix) {
@@ -4570,25 +4742,79 @@ struct AwayConquest {
 };
 static std::vector<AwayConquest> g_away_pending;
 static uint32_t g_away_goals, g_away_retries;
+static bool g_host_was_away = false;
+static double g_host_away_until = -100.0;
+static bool g_in_held_replay = false;
+CALL_GUARD("tribe.in_held_replay", g_in_held_replay);
+static bool has_recent_village_combat(void* village, uint8_t from, double now);
+
+static bool hut_damaged_below_half(void* village)
+{
+    void* hut = village && skg::readable(village, 0x36C) ? F<void*>(village, 0x368) : nullptr;
+    if (!hut || !skg::readable(hut, 0x160))
+        return false;
+    if (F<int>(hut, 0x120 + 0x34) == 2)
+        return true;
+    float hp = F<float>(hut, 0x120 + 0x38);
+    float max_hp = F<float>(hut, 0x120 + 0x2C);
+    if (vtable_ok((const uint8_t*)hut + 0x120, 0x5C)) {
+        float vmax = vcall<float>((uint8_t*)hut + 0x120, 0x58 / 4);
+        if (std::isfinite(vmax) && vmax > 0.0f)
+            max_hp = vmax;
+    }
+    return std::isfinite(hp) && std::isfinite(max_hp) && max_hp > 0.0f && hp < max_hp * 0.5f;
+}
+
 void conquer_on_host(uint8_t from, const net::Vec3& p)
 {
+    if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) {
+        g_conquests_refused++;
+        g_cmds_rejected++;
+        return;
+    }
     bool riv = tribe_rivals::active();
     void* best = village_near(p);
-    if (riv && (!best || tribe_rivals::is_player_owned_tribe(best))) {
+    if (!best || best == player_tribe() || !skg::readable(best, 0x557) || F<uint8_t>(best, 0x556) ||
+        (riv && tribe_rivals::is_player_owned_tribe(best))) {
         g_conquests_refused++;
-        return; // in Tribe Rivals only NPC villages may be conquered on host return
+        g_cmds_rejected++;
+        return;
+    }
+    double now = H ? H->time_seconds() : 0.0;
+    const bool host_recently_away = g_in_held_replay || (now <= g_host_away_until);
+    net::Vec3 vp = tribe_pos(best);
+    if (!host_recently_away) {
+        const bool active_raid =
+            has_living_member_near(from, vp, 45.f) && (hut_damaged_below_half(best) || has_recent_village_combat(best, from, now));
+        if (!active_raid) {
+            g_conquests_refused++;
+            g_cmds_rejected++;
+            H->log(M, SK_INFO,
+                   "tribe: rejected unauthenticated CMD_CONQUER from player %u at (%.0f %.0f %.0f) during active host play",
+                   (unsigned)from, p.x, p.y, p.z);
+            return;
+        }
     }
     if (!g_away_goal_fix) {
         conquer_now(from, p, true);
         return;
     }
-    if (!riv && best && !F<uint8_t>(best, 0x556) && wsync::goal_target(best)) {
+    // Cap and deduplicate queued away conquests by village position.
+    for (const auto& existing : g_away_pending) {
+        if (net::dist(existing.p, vp) < 40.f || village_near(existing.p) == best)
+            return;
+    }
+    if (g_away_pending.size() >= 16) {
+        g_conquests_refused++;
+        g_cmds_rejected++;
+        return;
+    }
+    if (!riv && !F<uint8_t>(best, 0x556) && wsync::goal_target(best)) {
         g_away_goals++;
         H->log(M, SK_INFO, "tribe: the village at (%.0f %.0f %.0f) player %u conquered while this game was away gets its goal mission first (BUG-1492)",
                p.x, p.y, p.z, (unsigned)from);
     }
-    double now = H->time_seconds();
-    g_away_pending.push_back({from, p, now + (riv ? 0.1 : 0.5), now + 30.0});
+    g_away_pending.push_back({from, vp, now + (riv ? 0.1 : 0.5), now + 30.0});
 }
 // host, every tick in Tribe: the conquests whose mission had its time
 static void away_goal_tick(double now)
@@ -4617,9 +4843,17 @@ static void away_goal_tick(double now)
 // healers: a full heal of a partner's member brings 5 food
 // epic: now and then an epic creature comes to the village; killed by both players: 80 food
 constexpr double kPincerWindow = 10.0;
-static uintptr_t a_CitizenTD, a_HealTick, a_PatientOf, a_AddFood, a_FoodFx;
+static uintptr_t a_CitizenTD, a_HealTick, a_PatientOf;
 uintptr_t a_CreateHerd, a_HerdEnable, a_CreatureCreate;
 static std::unordered_map<void*, std::unordered_map<uint8_t, double>> g_pincer; // enemy tribe -> owner -> time
+static bool has_recent_village_combat(void* village, uint8_t from, double now)
+{
+    auto vit = g_pincer.find(village);
+    if (vit == g_pincer.end())
+        return false;
+    auto pit = vit->second.find(from);
+    return pit != vit->second.end() && (now - pit->second <= 30.0);
+}
 static std::unordered_map<void*, double> g_pincer_told;
 std::unordered_map<uint8_t, void*> g_chief;                              // owner -> chief citizen
 std::unordered_map<void*, ChiefScale> g_chief_scale; // BUG-1933: base size belongs to one citizen incarnation
@@ -5695,6 +5929,7 @@ static void coop_tick(double now)
         tribe_social_guest_tick(now); // BUG-1561
     }
     if (is_host()) {
+        together_food_tick(now);
         update_hut_dmg_watch(player_tribe(), now); // BUG-1854
         village_caption_tick(now);
         grab_spot_tick(now);
@@ -5857,6 +6092,16 @@ void tick(double now)
         theme_tick(); // BUG-1496 / BUG-2017: also detects kTribe exit (e.g. Tribal Outfitter) for audio cleanup
     tribe_rivals::tick_any_stage(now); // RTS-05 / BUG-1564: Creature-stage pack snapshot & mode-exit cleanup
     epic_stash_tick(now); // BUG-1858: track Host Outfitter visit & restore stashed epic upon return
+    // Track Host away/editor/menu window for BUG-0879 CMD_CONQUER validation (30 s grace on return to kTribe).
+    if (is_host()) {
+        if (game::mode_id() != modes::kTribe) {
+            g_host_was_away = true;
+            g_host_away_until = now + 30.0;
+        } else if (g_host_was_away) {
+            g_host_was_away = false;
+            g_host_away_until = now + 30.0;
+        }
+    }
     if (!active())
         return;
     g_cmd_world = modes::current_world();
@@ -5864,6 +6109,7 @@ void tick(double now)
     g_held.tick(held_row(), game::mode_id() == modes::kTribe, modes::current_world(), now, [](const net::HeldCommands::Cmd& c) {
         net::Reader r(c.bytes.data(), c.bytes.size());
         H->log(M, SK_INFO, "tribe: a command of player %u held while away runs now", c.from);
+        callguard::Hold hold(g_in_held_replay);
         host_command(c.from, r);
     });
     drop_foreign_selection();
@@ -6004,6 +6250,9 @@ void on_session_end()
     took_clear(); // BUG-1522
     g_test_gone.clear();
     g_away_pending.clear(); // BUG-1492
+    g_host_was_away = false;
+    g_host_away_until = -100.0;
+    g_in_held_replay = false;
     g_held.clear(); // BUG-0693
     // BUG-1778 / BUG-1998: destroy live trap proxies while the world still exists (never inside LIFECYCLE_STATE).
     animals_session_end();

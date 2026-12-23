@@ -23,13 +23,20 @@
 #include "fixes.h"
 #include "game.h"
 #include "modes.h"
+#include "own_world.h"
 #include "realign.h"
+#include "rivals.h"
 #include "net/compat.h"
 #include "net/interp.h"
 #include "net/protocol.h"
 #include "sporekit_game.hpp"
 #include "tribe.h"
 #include "tribe_rivals.h"
+
+namespace tribe {
+bool can_modify_together_tool(uint8_t from, void* tool, bool notify_denied); // defined in tribe_buildings.cpp
+bool has_living_member_near(uint8_t pid, const net::Vec3& pos, float max_dist); // defined in tribe.cpp
+}
 
 namespace wobj {
 
@@ -713,7 +720,7 @@ static bool tool_place(const Item& l, const net::Vec3& hp, uint32_t host_st)
 }
 static bool tool_acted(uint32_t was, uint32_t now, uint32_t host)
 {
-    if (!(now & kToolPlayer) || host == kGone)
+    if (!(was & kToolPlayer) || host == kGone)
         return false;
     return tool_yaw_delta(was, now) > 8 && tool_yaw_delta(now, host) > 8;
 }
@@ -799,8 +806,17 @@ static void tool_buy(uint8_t from, const net::Vec3& pos, uint32_t st)
         float best = 60.f;
     } q{type, tribe_rivals::active(), tribe_rivals::active() ? tribe_rivals::tribe_of_player(from) : nullptr, pos};
     // BUG-1750: in Tribe Rivals, never match/relocate another tribe's tool if sender has no assigned tribe yet
-    if (q.riv && !q.want_tribe)
-        return;
+    if (q.riv) {
+        if (!q.want_tribe)
+            return;
+        net::Vec3 trp{};
+        if (!game::object_position(q.want_tribe, trp) || net::dist(pos, trp) > 80.f)
+            return; // destination must also be within <= 80 m of sender's tribe
+    } else if (C.stage_center) {
+        net::Vec3 pt_pos{};
+        if (C.stage_center(pt_pos) && net::dist(pos, pt_pos) > 150.f)
+            return;
+    }
     tribe::for_each_tool(
         q.riv,
         [](void* t, int tt, int, bool player, const net::Vec3& tp, void* u) {
@@ -815,7 +831,8 @@ static void tool_buy(uint8_t from, const net::Vec3& pos, uint32_t st)
                 if (!skg::readable(t, 0x1FC) || field<void*>(t, 0x1F8) != f->want_tribe)
                     return;
                 net::Vec3 trp{};
-                if (!game::object_position(f->want_tribe, trp) || net::dist(tp, trp) > 80.f)
+                if (!game::object_position(f->want_tribe, trp) || net::dist(tp, trp) > 80.f ||
+                    net::dist(f->pos, trp) > 80.f)
                     return;
             }
             float d = net::dist(tp, f->pos);
@@ -826,6 +843,8 @@ static void tool_buy(uint8_t from, const net::Vec3& pos, uint32_t st)
         },
         &q);
     if (q.hit) {
+        if (!q.riv && !tribe::can_modify_together_tool(from, q.hit, true))
+            return; // GD-56: non-owner Guest cannot move/rotate another player's shack in Together mode
         game::set_object_position(q.hit, pos);
         tool_apply_yaw(q.hit, pos, st);
         g_tool_buys_done++;
@@ -2258,8 +2277,10 @@ static void on_act(uint8_t from, net::Reader& r)
     if (!r.ok() || k >= kKinds || !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
         return;
     Kind& K = g_kinds[k];
+    const uint8_t sb = stage_bit();
     // BUG-1750: require sender to be in the host's world for BOTH existing-object actions and K.buy
-    if (!kind_on(K) || !kind_in_stage(K, stage_bit()) || (C.in_place && !C.in_place(from)))
+    if (!kind_on(K) || !kind_in_stage(K, sb) || own_world::peer_elsewhere(from) ||
+        (C.in_place && !C.in_place(from)))
         return;
     g_st[k].req_rx++;
     Items all;
@@ -2272,6 +2293,53 @@ static void on_act(uint8_t from, net::Reader& r)
         if (id == 0 && K.buy)
             K.buy(from, p, now); // a guest made one this game has not (BUG-0524)
         return; // gone already (eaten here too, or out of the game)
+    }
+    if (k == tool_kind()) {
+        // Verify tool ownership before allowing rotation via MSG_WOBJ act (never trust packet kToolPlayer bit).
+        if (now == kGone || tool_yaw_delta(hit->st, now) <= 8)
+            return;
+        if (tribe_rivals::active()) {
+            void* own_t = tribe_rivals::tribe_of_player(from);
+            if (!own_t || !skg::readable(hit->p, 0x1FC) || field<void*>(hit->p, 0x1F8) != own_t)
+                return;
+        } else {
+            if (!(hit->st & kToolPlayer) || !tribe::can_modify_together_tool(from, hit->p, true))
+                return;
+        }
+        K.act(*hit, now);
+        g_st[k].acted++;
+        H->log(M, SK_INFO, "wobj: player %u rotated %s %u: done here too", from, K.name, id);
+        return;
+    }
+    const bool is_bundle = (K.collect == bundle_collect);
+    const bool is_pickup = is_bundle || (K.collect == fruit_collect) || (K.collect == tree_collect) ||
+                           (K.collect == orn_collect);
+    if (is_pickup) {
+        if (sb == kStCreature) {
+            net::Vec3 ppos{};
+            const float max_d = creature_rivals::active() ? 45.f : (K.range + 5.f);
+            if (!C.player_pos || !C.player_pos(from, ppos) || net::dist(ppos, hit->pos) > max_d)
+                return;
+        } else if (sb == kStTribe) {
+            if (!tribe::has_living_member_near(from, hit->pos, 60.f))
+                return;
+            if (is_bundle && tribe_rivals::active()) {
+                if (hit->cls & kBundleCarried)
+                    return;
+                // Prevent rivals from taking/destroying ground food bundles inside another player's village
+                // radius (< 35 m) unless actively raiding at war with a living villager right there.
+                for (uint8_t other = 0; other < rivals::kMaxPlayers; other++) {
+                    if (other == from)
+                        continue;
+                    void* rt = tribe_rivals::tribe_of_player(other);
+                    net::Vec3 rtp{};
+                    if (rt && game::object_position(rt, rtp) && net::dist(hit->pos, rtp) < 35.f) {
+                        if (!rivals::at_war(from, other) || !tribe::has_living_member_near(from, hit->pos, 18.f))
+                            return;
+                    }
+                }
+            }
+        }
     }
     if (K.acted(hit->st, now, hit->st) || K.behind(hit->st, now)) {
         K.act(*hit, now);

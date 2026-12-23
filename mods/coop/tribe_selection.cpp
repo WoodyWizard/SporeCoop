@@ -348,6 +348,8 @@ static int SK_STDCALL h_ActivityStatus(void* citizen)
             }
         }
     }
+    if (!citizen || !skg::readable(citizen, 0xB50) || F<void*>(citizen, 0xB4C) == nullptr)
+        return 0;
     return o_ActivityStatus(citizen);
 }
 
@@ -385,7 +387,7 @@ static void host_send_roster_ui_tribe(void* t, uint8_t target_pid, bool full_ref
         if (!hm)
             continue;
         seen_ids.insert(hm->id);
-        int act = o_ActivityStatus ? o_ActivityStatus(c) : 0;
+        int act = (o_ActivityStatus && skg::readable(c, 0xB50) && F<void*>(c, 0xB4C) != nullptr) ? o_ActivityStatus(c) : 0;
         bool in_combat = skg::readable((const uint8_t*)c + 0x629, 1) && F<uint8_t>(c, 0x629) != 0;
         bool is_baby = skg::readable((const uint8_t*)c + kAgeOff, 1) && F<uint8_t>(c, kAgeOff) == 0;
         uint8_t baby_pct = 0u;

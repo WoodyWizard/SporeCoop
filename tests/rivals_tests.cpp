@@ -1541,6 +1541,22 @@ static void test_bug2020_2021_rivals_guards()
         CHECK(out.read(r) && r.left() == 0 && out.skip == 1 && out.item_id == 0xFFFFFFFFu,
               "DraftReq skip catch-up sentinel round-trips cleanly");
     }
+
+    // 5. Audit 0.8.10: offline #1 finisher promotes remaining present finisher on race wrap-up
+    {
+        rivals::Race race;
+        race.reset(rivals::Stage::Cell);
+        CHECK(race.report_complete(1, 3, 60.0, 10.0) == 1 && race.winner == 1 && race.catchup_active,
+              "player 1 finishes #1 and starts catch-up");
+        CHECK(race.report_complete(2, 3, 60.0, 20.0) == 2 && race.winner == 1,
+              "player 2 finishes #2");
+        // Player 1 disconnects while player 0 and player 2 remain
+        race.players[1].finish_rank = 0;
+        race.finished_count = 1;
+        CHECK(race.best_present_finisher() == 2, "best_present_finisher returns live #2");
+        CHECK(race.tick(70.0) && race.stage_finished && race.winner == 2,
+              "catch-up expiry promotes live #2 instead of leaving offline slot 1 as winner");
+    }
 }
 
 int main()

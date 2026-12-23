@@ -458,6 +458,7 @@ static std::vector<NpcRelEntry> g_guest_npc_rels;
 
 // Host R4 per-player NPC relations & stage race state
 static NpcRelations g_npc_rels;
+static std::set<uint32_t> g_known_living_npcs; // Host: actual living NPC tribe pol IDs (preserved across Outfitter)
 static bool g_stage_won_reported = false;
 static bool g_race_end_handled = false;
 static double g_last_eval_at = 0.0;
@@ -1365,6 +1366,7 @@ static void SK_THISCALL h_SetConquered(void* t, bool conquered)
             if (np) {
                 bool already = g_npc_rels.get(best_p, np) == NpcRel::Conquered;
                 g_npc_rels.mark_conquered(best_p, np);
+                g_known_living_npcs.erase(np);
                 // GD-10 (BUG-1811): Conquering an NPC tribe while PvP-shielded breaks the shield early.
                 if (wipe_recovery_active() && rivals::valid_player(best_p)) {
                     double now = H ? H->time_seconds() : 0.0;
@@ -1935,6 +1937,7 @@ static bool g_guest_persp_queued = false;
 static bool g_guest_sp_sync_queued = false;
 static bool g_guest_hut_sync_queued = false;
 static bool g_guest_hut_sync_dirty = false;
+static bool g_host_hud_sync_queued = false;
 
 static bool stage_settled(double now)
 {
@@ -1964,12 +1967,14 @@ LIFECYCLE_STATE(
         g_guest_sp_sync_queued = false;
         g_guest_hut_sync_queued = false;
         g_guest_hut_sync_dirty = false;
+        g_host_hud_sync_queued = false;
     },
     []() -> size_t {
         return (g_minimap_rebuild_queued ? 1 : 0) + (g_persp_ui_queued ? 1 : 0) +
                (g_host_assign_queued ? 1 : 0) + (g_pack_pets_queued ? 1 : 0) +
                (g_guest_persp_queued ? 1 : 0) + (g_guest_sp_sync_queued ? 1 : 0) +
-               (g_guest_hut_sync_queued ? 1 : 0) + (g_guest_hut_sync_dirty ? 1 : 0);
+               (g_guest_hut_sync_queued ? 1 : 0) + (g_guest_hut_sync_dirty ? 1 : 0) +
+               (g_host_hud_sync_queued ? 1 : 0);
     });
 
 static void clear_tribe_selection(void* t)
@@ -2069,6 +2074,9 @@ static void restore_guest_perspective(const char* why, bool ui_refresh = true)
     g_swapped = false;
 }
 
+static void queue_guest_sync_species();
+static void queue_guest_hut_sync();
+
 static void apply_guest_perspective(bool ui_refresh = true)
 {
     if (!active() || !is_guest() || !a_SetPlayerTribe || g_save_temp_unswapped)
@@ -2114,7 +2122,8 @@ static void apply_guest_perspective(bool ui_refresh = true)
         g_swapped = true;
     }
     // BUG-1592: center the guest's camera on their own assigned tribe hut once upon entering Tribe Rivals.
-    if (g_fix_tribe_guest_camera && g_swapped && !g_camera_centered && a_SimCamGet && a_SimCamGoTo) {
+    // Never mutate camera, species, or HUD synchronously inside Present() (e.g. save_end calls with ui_refresh=false).
+    if (ui_refresh && g_fix_tribe_guest_camera && g_swapped && !g_camera_centered && a_SimCamGet && a_SimCamGoTo) {
         float pt[3] = {mine->x, mine->y, mine->z};
         if (std::isfinite(pt[0]) && std::isfinite(pt[1]) && std::isfinite(pt[2]) &&
             (pt[0] != 0.0f || pt[1] != 0.0f || pt[2] != 0.0f)) {
@@ -2128,10 +2137,15 @@ static void apply_guest_perspective(bool ui_refresh = true)
             }
         }
     }
-    // BUG-1580: Sync species slot & diet on Guest for own tribe and all rival tribes immediately after perspective swap.
-    guest_sync_species();
-    // BUG-1620 / EXP-02: Sync guest own tribe hut tier (+0x38) and Tribe HUD cap (+0x10) right after swap.
-    sync_tribe_hut_tier(target, me, g_guest_subjugated, true, g_guest_npc_rels_rx);
+    if (ui_refresh) {
+        // BUG-1580: Sync species slot & diet on Guest for own tribe and all rival tribes immediately after perspective swap.
+        guest_sync_species();
+        // BUG-1620 / EXP-02: Sync guest own tribe hut tier (+0x38) and Tribe HUD cap (+0x10) right after swap.
+        sync_tribe_hut_tier(target, me, g_guest_subjugated, true, g_guest_npc_rels_rx);
+    } else {
+        queue_guest_sync_species();
+        queue_guest_hut_sync();
+    }
 }
 
 static void guest_perspective_task(void*)
@@ -2188,6 +2202,43 @@ static void queue_guest_hut_sync()
     H->run_outside_frame(guest_hut_sync_task, nullptr);
 }
 
+static void host_hud_sync_task(void*)
+{
+    g_host_hud_sync_queued = false;
+    if (!active() || !is_host() || world::save_busy())
+        return;
+    void* pt = tribe_of_player(0);
+    if (!pt || !skg::readable(pt, 0x3C))
+        return;
+    sync_hud_pop_cap(pt);
+    uint32_t tier = tribe_hut_tier(pt);
+    if (tier > 0u)
+        tribe::sync_outfitter_flags_for_tier(tier);
+}
+
+static void queue_host_hud_sync()
+{
+    if (!H || g_host_hud_sync_queued || !active() || !is_host())
+        return;
+    g_host_hud_sync_queued = true;
+    H->run_outside_frame(host_hud_sync_task, nullptr);
+}
+
+static void refresh_known_living_npcs()
+{
+    if (!is_host() || !active())
+        return;
+    std::set<uint32_t> live;
+    for (void* t : tribe::all_tribes()) {
+        if (is_player_owned_tribe(t) || is_reserved_tribe(t) || tribe_conquered(t))
+            continue;
+        uint32_t np = tribe_pol(t);
+        if (np && !g_npc_rels.is_conquered_by_any(np))
+            live.insert(np);
+    }
+    g_known_living_npcs.swap(live);
+}
+
 // ---- Wire send helpers (MSG_RIVALS_FACTION = 81, Stage::Tribe) ----
 static void host_broadcast_assign()
 {
@@ -2241,6 +2292,7 @@ static void host_sync_npc_rels_to_guests()
 {
     if (!is_host() || !active() || !S)
         return;
+    refresh_known_living_npcs();
     std::vector<void*> npcs;
     for (void* t : tribe::all_tribes())
         if (!is_player_owned_tribe(t) && !is_reserved_tribe(t))
@@ -2386,26 +2438,24 @@ static void host_queue_away_op_ex(const AwayOp& op);
 static bool on_npc_influence(rivals::Stage stage, rivals::InfluenceAction action, uint8_t actor, uint32_t npc_id,
                              uint8_t rival_id)
 {
-    if (stage != rivals::Stage::Tribe || !is_host())
+    if (stage != rivals::Stage::Tribe || !is_host() || !rivals::valid_player(actor))
         return false;
-    // BUG-1681: When Host is temporarily in Tribal Outfitter, update preserved g_npc_rels and queue native rel sync.
+    // BUG-1681: When Host is temporarily in Tribal Outfitter, validate against known living NPC tribes
+    // (never auto-create unknown npc_id) and enforce GD-41 SmoothOver/Protect gates strictly.
     if (!active()) {
-        if (!host_in_editor_tribe_rivals() || !npc_id || g_npc_rels.is_conquered_by_any(npc_id))
+        if (!host_in_editor_tribe_rivals() || !npc_id || !g_known_living_npcs.count(npc_id) ||
+            g_npc_rels.is_conquered_by_any(npc_id))
             return false;
         bool ok = false;
-        if (action == rivals::InfluenceAction::TurnAgainst)
+        if (action == rivals::InfluenceAction::TurnAgainst) {
             ok = g_npc_rels.step_down(rival_id, npc_id);
-        else if (action == rivals::InfluenceAction::Protect)
-            ok = true;
-        else if (action == rivals::InfluenceAction::SmoothOver) {
+        } else if (action == rivals::InfluenceAction::Protect) {
+            ok = (g_npc_rels.get(actor, npc_id) == NpcRel::Allied);
+        } else if (action == rivals::InfluenceAction::SmoothOver) {
             NpcRel prev = g_npc_rels.get(actor, npc_id);
+            if (prev != NpcRel::Hostile && prev != NpcRel::Annoyed)
+                return false; // GD-41: SmoothOver is strictly for hostile/annoyed NPC tribes
             ok = g_npc_rels.step_up(actor, npc_id);
-            if (ok && prev != NpcRel::Allied && g_npc_rels.get(actor, npc_id) == NpcRel::Allied) {
-                note_subjugation_time(actor);
-                maybe_award_npc_chronicle_points(actor, npc_id, false); // GD-43
-                if (actor != 0)
-                    history::record_tribe_outcome(actor, true);
-            }
         }
         if (ok) {
             AwayOp op;
@@ -2419,7 +2469,7 @@ static bool on_npc_influence(rivals::Stage stage, rivals::InfluenceAction action
         return ok;
     }
     void* npc = find_tribe_by_pol_or_pos(npc_id, 0, 0, 0);
-    if (!npc || is_player_owned_tribe(npc) || tribe_conquered(npc))
+    if (!npc || is_player_owned_tribe(npc) || is_reserved_tribe(npc) || tribe_conquered(npc))
         return false; // must target a remaining living NPC tribe
     uint32_t np = tribe_pol(npc);
     if (!np || g_npc_rels.is_conquered_by_any(np))
@@ -2435,19 +2485,17 @@ static bool on_npc_influence(rivals::Stage stage, rivals::InfluenceAction action
         return true;
     }
     if (action == rivals::InfluenceAction::Protect) {
+        if (g_npc_rels.get(actor, np) != NpcRel::Allied)
+            return false; // fail closed: must be allied with NPC tribe to protect
         host_sync_npc_rels_to_guests();
         return true;
     }
     if (action == rivals::InfluenceAction::SmoothOver) {
         NpcRel prev = g_npc_rels.get(actor, np);
+        if (prev != NpcRel::Hostile && prev != NpcRel::Annoyed)
+            return false; // GD-41: fail closed, SmoothOver is strictly for hostile/annoyed NPC tribes
         if (!g_npc_rels.step_up(actor, np))
             return false;
-        if (prev != NpcRel::Allied && g_npc_rels.get(actor, np) == NpcRel::Allied) {
-            note_subjugation_time(actor);
-            maybe_award_npc_chronicle_points(actor, np, false); // GD-43
-            if (actor != 0)
-                history::record_tribe_outcome(actor, true);
-        }
         void* at = tribe_of_player(actor);
         if (at && mgr)
             apply_rel_internal(mgr, np, tribe_pol(at), g_npc_rels.get(actor, np));
@@ -2567,10 +2615,21 @@ static std::vector<rivals::UiRow> on_extra_ui_rows()
 static std::vector<rivals::NpcUiEntry> on_npc_ui_list(uint8_t viewer)
 {
     std::vector<rivals::NpcUiEntry> out;
-    if (!active() || !rivals::valid_player(viewer))
+    if (!rivals::valid_player(viewer))
         return out;
     std::vector<NpcUiSource> src;
-    if (is_host()) {
+    if (!active()) {
+        if (is_host() && host_in_editor_tribe_rivals()) {
+            for (uint32_t np : g_known_living_npcs) {
+                if (!np || g_npc_rels.is_conquered_by_any(np))
+                    continue;
+                src.push_back({np, g_npc_rels.get(viewer, np), false, ""});
+            }
+        } else {
+            return out;
+        }
+    } else if (is_host()) {
+        refresh_known_living_npcs();
         for (void* t : tribe::all_tribes()) {
             if (is_player_owned_tribe(t) || is_reserved_tribe(t))
                 continue;
@@ -3580,8 +3639,10 @@ static void host_ensure_assignments(double now)
             swap_tribe_species(ot, prof);
         // Remove taken-over tribe from NPC relations table and sync PvP diplomacy immediately
         g_npc_rels.forget_npc(ot.pol);
+        g_known_living_npcs.erase(ot.pol);
         g_npc_inf_limiter.forget_npc(ot.pol);
         sync_pvp_native_relations();
+        refresh_known_living_npcs();
         changed = true;
         if (H && M)
             H->log(M, SK_INFO, "tribe_rivals: %s NPC tribe %p (pol %08X) to player %u (dist=%s)",
@@ -3650,6 +3711,7 @@ static void host_eval_tick(double now)
     void* mgr = rel_mgr();
     auto ts = tribe::all_tribes();
     std::vector<uint32_t> npc_pols;
+    std::set<uint32_t> live_npcs;
     bool rels_changed = false;
     for (void* t : ts) {
         if (is_player_owned_tribe(t) || is_reserved_tribe(t))
@@ -3658,6 +3720,8 @@ static void host_eval_tick(double now)
         if (!np)
             continue;
         npc_pols.push_back(np);
+        if (!tribe_conquered(t) && !g_npc_rels.is_conquered_by_any(np))
+            live_npcs.insert(np);
         // Sync live game state for all players if conquered or relation changed natively to Allied (BUG-1587)
         if (tribe_conquered(t) && g_npc_rels.get(0, np) != NpcRel::Conquered) {
             if (!g_npc_rels.is_conquered_by_any(np)) {
@@ -3698,6 +3762,7 @@ static void host_eval_tick(double now)
             }
         }
     }
+    g_known_living_npcs.swap(live_npcs);
     if (rels_changed && g_tribe_alliance_sync_fix)
         host_sync_npc_rels_to_guests();
     bool present[rivals::kMaxPlayers] = {};
@@ -3734,8 +3799,11 @@ static void host_eval_tick(double now)
         if (!present[p])
             continue;
         void* pt = tribe_of_player((uint8_t)p);
-        if (pt)
-            sync_tribe_hut_tier(pt, (uint8_t)p, ev.subjugated[p], p == 0);
+        if (pt) {
+            sync_tribe_hut_tier(pt, (uint8_t)p, ev.subjugated[p], false);
+            if (p == 0)
+                queue_host_hud_sync(); // defer HUD & Outfitter property mutations outside Present()
+        }
         rivals::PlayerProgress prog;
         prog.player_id = (uint8_t)p;
         prog.present = true;
@@ -3867,6 +3935,8 @@ static void save_strip_tribe_citizens(void* tribe_ptr, const creations::Key& ori
 
 static void save_start()
 {
+    if (is_host() && active())
+        refresh_known_living_npcs();
     g_saved_slots.clear();
     g_saved_citizen_keys.clear();
     if (g_swapped) {
@@ -4298,6 +4368,7 @@ static void reset_runtime(bool restore_game)
     g_my_tribe_serial = 0;
     g_save_temp_unswapped = false;
     g_npc_rels.clear();
+    g_known_living_npcs.clear();
     g_stage_won_reported = false;
     g_race_end_handled = false;
     g_was_active = false;

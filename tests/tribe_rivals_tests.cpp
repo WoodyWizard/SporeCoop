@@ -1400,6 +1400,21 @@ int main()
             CHECK(!update_tribe_stage_settle(31.9, false, 2, ep, entered, 2.0));
             CHECK(update_tribe_stage_settle(32.0, false, 2, ep, entered, 2.0));
         }
+        // Audit 0.8.10: plan_tool_buy enforces tool unlock & Together food cost when enabled
+        {
+            auto locked = plan_tool_buy(true, 1, 3, 40.f, false, 100, true, false, false);
+            CHECK(!locked.ok);
+            auto locked_tog = plan_tool_buy(false, 1, 6, 40.f, false, 100, true, false, true);
+            CHECK(!locked_tog.ok);
+            // Fire pit (10) is always allowed even when tool_unlocked=false
+            auto firepit = plan_tool_buy(false, 1, 10, 40.f, false, 100, true, false, true);
+            CHECK(firepit.ok);
+            // Together guest buying an unlocked rack with charge_together_food=true requires sufficient food
+            auto poor_tog = plan_tool_buy(false, 1, 1, 40.f, false, 0, true, true, true);
+            CHECK(!poor_tog.ok && poor_tog.food_cost > 0);
+            auto rich_tog = plan_tool_buy(false, 1, 1, 40.f, false, 50, true, true, true);
+            CHECK(rich_tog.ok && rich_tog.food_cost > 0);
+        }
     }
     if (g_fail) {
         printf("tribe_rivals_tests: %d FAILED\n", g_fail);
