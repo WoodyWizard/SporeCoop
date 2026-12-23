@@ -8,7 +8,7 @@ reported: 2026-12-22
 source: UI audit + binary census
 role: Guest
 versions: 0.8.9.1
-fixed_in: 0.8.9.1
+fixed_in: 0.8.10
 branch: main
 commits: a454c512 3261282b
 tests: coop_tribe_roster_cards.py, coop_tribe_target_ring.py, tribe_tests.cpp

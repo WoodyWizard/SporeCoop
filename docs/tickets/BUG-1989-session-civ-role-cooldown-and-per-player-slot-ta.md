@@ -8,7 +8,7 @@ reported: 2026-12-20
 source: 0.8.9.1 architecture & stability audit (Stage 1)
 role: host, guest
 versions: 0.8.9.1
-fixed_in: unreleased
+fixed_in: 0.8.10
 branch: main
 commits: b1e1c6b6
 tests: tests/core_tests.cpp, tests/net_tests.cpp, make test
@@ -39,3 +39,4 @@ When a player picks a Civilization governor role (e.g. military) on slot ID 1, d
 
 ## History
 - 2026-12-20: opened from 0.8.9.1 stability audit (Stage 1), fixed in `b1e1c6b6`, and verified with unit tests.
+- 2026-12-22: released in 0.8.10.

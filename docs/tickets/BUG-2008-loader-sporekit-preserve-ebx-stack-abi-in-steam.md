@@ -8,7 +8,7 @@ reported: 2026-12-22
 source: Wave 2 startup & Steam/Proton audit (Issue #180)
 role: host,guest
 versions: 0.8.9.1
-fixed_in: unreleased
+fixed_in: 0.8.10
 branch: main
 commits: 0ef6844e
 tests: make test, tools/tests/win_unit.py
@@ -36,3 +36,4 @@ Deep audit of the `steam_api.dll` proxy loader and early CRT bootstrap revealed 
 
 ## History
 - 2026-12-22: filed and fixed during Wave 2 Steam/Proton startup audit.
+- 2026-12-22: released in 0.8.10.

@@ -8,7 +8,7 @@ reported: 2026-12-22
 source: UI audit + binary census
 role: Both
 versions: 0.8.9.1
-fixed_in: 0.8.9.1
+fixed_in: 0.8.10
 branch: main
 commits: a454c512 349ed351
 tests: coop_dna_own.py, coop_parts_shared.py, dna_tests.cpp

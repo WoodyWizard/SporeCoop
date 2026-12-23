@@ -8,7 +8,7 @@ reported: 2026-12-20
 source: 0.8.9.1 architecture & stability audit (Stage 7)
 role: host, guest
 versions: 0.8.9.1
-fixed_in: unreleased
+fixed_in: 0.8.10
 branch: main
 commits: 066b248d
 tests: tests/core_tests.cpp, make test
@@ -38,3 +38,4 @@ Legacy cross-frame tables predated `game::LiveRef` (`mods/coop/game.h`) and `gam
 
 ## History
 - 2026-12-20: opened from 0.8.9.1 stability audit (Stage 7), fixed in `066b248d`, lowered ratchet baseline 134 -> 91.
+- 2026-12-22: released in 0.8.10.

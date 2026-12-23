@@ -8,7 +8,7 @@ reported: 2026-12-22
 source: Wave 2 Wine/Proton deadlock & stack audit
 role: host,guest
 versions: 0.8.9.1
-fixed_in: unreleased
+fixed_in: 0.8.10
 branch: main
 commits: 0ef6844e
 tests: make test, tools/tests/win_unit.py
@@ -37,3 +37,4 @@ Audit of `sporekit/watchdog.cpp` and `sporekit/diag.cpp` found two reliability h
 
 ## History
 - 2026-12-22: filed and fixed during Wave 2 Wine/Proton audit.
+- 2026-12-22: released in 0.8.10.

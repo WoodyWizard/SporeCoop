@@ -8,7 +8,7 @@ reported: 2026-12-22
 source: Wave 2 economy & authority audit
 role: host,guest
 versions: 0.8.9.1
-fixed_in: unreleased
+fixed_in: 0.8.10
 branch: main
 commits: 9b6139ee
 tests: make test, tests/adventure_tests.cpp, rivals_creature, space_trade, adventure_shared
@@ -41,3 +41,4 @@ Several economy and authority messages lacked one-time tokens, FIFO deduplicatio
 
 ## History
 - 2026-12-22: filed and fixed during Wave 2 economy & authority audit.
+- 2026-12-22: released in 0.8.10.

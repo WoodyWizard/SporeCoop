@@ -8,7 +8,7 @@ reported: 2026-12-20
 source: 0.8.9.1 architecture & stability audit (Stage 3)
 role: host, guest
 versions: 0.8.9.1
-fixed_in: unreleased
+fixed_in: 0.8.10
 branch: main
 commits: 702d6181
 tests: tests/tribe_tests.cpp, make test
@@ -34,3 +34,4 @@ In `mods/coop/tribe_anims.cpp`, `send_social_audio_prop(0x1C0EA007, 1.0f)` clear
 
 ## History
 - 2026-12-20: opened from 0.8.9.1 stability audit (Stage 3), fixed in `702d6181`, and verified with unit tests.
+- 2026-12-22: released in 0.8.10.

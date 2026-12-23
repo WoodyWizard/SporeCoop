@@ -8,7 +8,7 @@ reported: 2026-12-22
 source: Wave 1 mutation testing & Wave 2 audit
 role: host,guest
 versions: 0.8.9.1
-fixed_in: unreleased
+fixed_in: 0.8.10
 branch: main
 commits: 283fc721
 tests: make test, tests/social_tests.cpp, tests/adventure_tests.cpp, creature_social_prompts, adventure_shared, adventure_duo
@@ -37,3 +37,4 @@ Wave 1 mutation testing (`social_logic.h` initially had only 3.3% mutation kill 
 
 ## History
 - 2026-12-22: filed and fixed during Wave 1 mutation testing and Wave 2 audit.
+- 2026-12-22: released in 0.8.10.

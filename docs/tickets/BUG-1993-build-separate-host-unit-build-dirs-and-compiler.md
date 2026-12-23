@@ -8,7 +8,7 @@ reported: 2026-12-20
 source: 0.8.9.1 architecture & stability audit (Stage 5)
 role: host
 versions: 0.8.9.1
-fixed_in: unreleased
+fixed_in: 0.8.10
 branch: main
 commits: 79d3f3bf
 tests: tools/tests/tools_selftest.py, make test
@@ -36,3 +36,4 @@ All host unit test targets (`UNIT_CPP_BINS`, `net_tests`, `fuzz_decoders`, `rele
 
 ## History
 - 2026-12-20: opened from 0.8.9.1 stability audit (Stage 5), fixed in `79d3f3bf`, verified with `tools_selftest.py build_cfg` and host unit suites.
+- 2026-12-22: released in 0.8.10.

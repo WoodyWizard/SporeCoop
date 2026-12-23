@@ -8,7 +8,7 @@ reported: 2026-12-20
 source: 0.8.9.1 architecture & stability audit (Stage 6)
 role: host
 versions: 0.8.9.1
-fixed_in: unreleased
+fixed_in: 0.8.10
 branch: main
 commits: 1a0bc86e
 tests: tests/sim_chaos_tests.cpp, make test
@@ -33,3 +33,4 @@ The simulator used naive `now + period` timers instead of the game's phase-prese
 
 ## History
 - 2026-12-20: opened from 0.8.9.1 stability audit (Stage 6), fixed in `1a0bc86e`, verified under ASan+UBSan+LSan.
+- 2026-12-22: released in 0.8.10.

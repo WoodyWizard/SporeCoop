@@ -8,7 +8,7 @@ reported: 2026-12-20
 source: 0.8.9.1 architecture & stability audit (Stage 15)
 role: host,guest
 versions: 0.8.9.1
-fixed_in: unreleased
+fixed_in: 0.8.10
 branch: main
 commits: 41b8d025
 tests: tools/tests/tools_selftest.py, make test
@@ -39,3 +39,4 @@ no-fail-run: documentation hygiene and ticket linter rule verified via `tools_se
 ## History
 - 2026-12-20: opened.
 - 2026-12-20: implemented `rule_fix()`, backfilled 71 closed tickets, and updated `docs/README.md` in `41b8d025`.
+- 2026-12-22: released in 0.8.10.

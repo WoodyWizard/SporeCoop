@@ -8,7 +8,7 @@ reported: 2026-12-22
 source: Wave 2 D3D9 & overlay black-screen audit
 role: host,guest
 versions: 0.8.9.1
-fixed_in: unreleased
+fixed_in: 0.8.10
 branch: main
 commits: 0ef6844e
 tests: make test, display_settings
@@ -41,3 +41,4 @@ Audit of `sporekit/d3d9hook.cpp` exposed five real-world black-screen / crash / 
 
 ## History
 - 2026-12-22: filed and fixed during Wave 2 D3D9 audit.
+- 2026-12-22: released in 0.8.10.

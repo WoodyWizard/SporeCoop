@@ -8,7 +8,7 @@ reported: 2026-12-22
 source: Wave 2 anti-pattern and lifetime audit
 role: host,guest
 versions: 0.8.9.1
-fixed_in: unreleased
+fixed_in: 0.8.10
 branch: main
 commits: 66426dd9
 tests: make test, puppet_tuning, tribe_coop
@@ -39,3 +39,4 @@ Raw `void*` keys and pointers were checked only with `object_alive()` (which ret
 
 ## History
 - 2026-12-22: filed and fixed during Wave 2 anti-pattern/lifetime audit.
+- 2026-12-22: released in 0.8.10.

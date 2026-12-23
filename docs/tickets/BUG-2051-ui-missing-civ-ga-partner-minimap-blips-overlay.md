@@ -8,7 +8,7 @@ reported: 2026-12-22
 source: UI audit + binary census
 role: Both
 versions: 0.8.9.1
-fixed_in: 0.8.9.1
+fixed_in: 0.8.10
 branch: main
 commits: a454c512 f13fbbbf
 tests: coop_ui_status.py, coop_ui_modal_tribe.py, coop_civ_capture_credit.py, coop_adventure_shared.py

@@ -8,7 +8,7 @@ reported: 2026-12-22
 source: Wave 1 DST (300k steps) & Wave 2 audit
 role: host,guest
 versions: 0.8.9.1
-fixed_in: unreleased
+fixed_in: 0.8.10
 branch: main
 commits: 9b6139ee
 tests: make test, tests/rivals_tests.cpp, rivals_civ, adv_editor
@@ -41,3 +41,4 @@ Player-leave cleanup did not reconcile active Rivals Draft state or `adv_editor`
 
 ## History
 - 2026-12-22: discovered by Wave 1 DST and Wave 2 audit; fixed and verified.
+- 2026-12-22: released in 0.8.10.

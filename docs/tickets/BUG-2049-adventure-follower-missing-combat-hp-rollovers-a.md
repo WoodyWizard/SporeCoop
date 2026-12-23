@@ -8,7 +8,7 @@ reported: 2026-12-22
 source: UI audit + binary census
 role: Guest
 versions: 0.8.9.1
-fixed_in: 0.8.9.1
+fixed_in: 0.8.10
 branch: main
 commits: a454c512 f13fbbbf
 tests: coop_adventure_shared.py, coop_adventure_enemies.py, adventure_tests.cpp

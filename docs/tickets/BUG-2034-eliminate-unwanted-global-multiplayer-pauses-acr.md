@@ -8,7 +8,7 @@ reported: 2026-12-22
 source: user audit + binary census
 role: Both
 versions: 0.8.9.1
-fixed_in: 0.8.9.1
+fixed_in: 0.8.10
 branch: main
 commits: 5774ec28
 tests: coop_no_mp_pause.py, coop_civ_planner.py, coop_civ_planner_build.py, coop_share_pause_guard.py, coop_rp_rivals_planners.py, core_tests.cpp

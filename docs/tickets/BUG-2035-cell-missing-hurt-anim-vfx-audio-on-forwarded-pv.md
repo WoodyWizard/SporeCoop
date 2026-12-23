@@ -8,7 +8,7 @@ reported: 2026-12-22
 source: UI audit + binary census
 role: Both
 versions: 0.8.9.1
-fixed_in: 0.8.9.1
+fixed_in: 0.8.10
 branch: main
 commits: a454c512 349ed351
 tests: coop_cell_guest_hit.py, coop_cell_ko_bite.py, coop_cell_partner_respawn.py, coop_cell_rescue.py, cell_tests.cpp

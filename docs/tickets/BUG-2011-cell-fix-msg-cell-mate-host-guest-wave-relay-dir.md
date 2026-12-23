@@ -8,7 +8,7 @@ reported: 2026-12-22
 source: Wave 2 wire decoder & protocol audit
 role: host,guest
 versions: 0.8.9.1
-fixed_in: unreleased
+fixed_in: 0.8.10
 branch: main
 commits: 2366168f
 tests: make test, party_cell_ko, cell_spawn_slots
@@ -39,3 +39,4 @@ Wave 2 wire & Cell protocol audit uncovered four bugs in Cell stage messaging an
 
 ## History
 - 2026-12-22: filed and fixed during Wave 2 wire/Cell audit.
+- 2026-12-22: released in 0.8.10.

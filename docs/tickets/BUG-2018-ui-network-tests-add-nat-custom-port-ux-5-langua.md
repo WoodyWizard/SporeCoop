@@ -8,7 +8,7 @@ reported: 2026-12-22
 source: Wave 2 UX/Discord audit & Wave 1 lab triage
 role: host,guest
 versions: 0.8.9.1
-fixed_in: unreleased
+fixed_in: 0.8.10
 branch: main
 commits: 601932b3
 tests: make test, display_settings, party_space_names, party_civ_trade, civ_buy_city, puppet_tuning, party_cell_ko, cell_spawn_slots
@@ -39,3 +39,4 @@ UI layout used fixed widths for localized vote captions, `adapters.cpp` omitted 
 
 ## History
 - 2026-12-22: filed and fixed during Wave 2 UX audit and Wave 1 lab triage.
+- 2026-12-22: released in 0.8.10.

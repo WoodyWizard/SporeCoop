@@ -8,7 +8,7 @@ reported: 2026-12-22
 source: Wave 2 save/reload lifecycle audit
 role: host,guest
 versions: 0.8.9.1
-fixed_in: unreleased
+fixed_in: 0.8.10
 branch: main
 commits: 5648ff01
 tests: make test, tribe_epic_reload, civ_owners_reload, civ_owners_session
@@ -38,3 +38,4 @@ Save hooks assumed `mode_id()` still equals the stage being saved and assumed `r
 
 ## History
 - 2026-12-22: filed and fixed during Wave 2 save/reload audit.
+- 2026-12-22: released in 0.8.10.

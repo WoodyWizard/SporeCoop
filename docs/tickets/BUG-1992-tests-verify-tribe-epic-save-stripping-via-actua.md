@@ -8,7 +8,7 @@ reported: 2026-12-20
 source: 0.8.9.1 architecture & stability audit (Stage 4)
 role: host, guest
 versions: 0.8.9.1
-fixed_in: unreleased
+fixed_in: 0.8.10
 branch: main
 commits: cfd39f9a
 tests: tools/tests/coop_tribe_epic_reload.py, tools/tests/coop_tribe_epic.py
@@ -35,3 +35,4 @@ Test coverage gap: `saved_out` increments when `savestrip` adds the co-op epic h
 
 ## History
 - 2026-12-20: opened from 0.8.9.1 stability audit (Stage 4), implemented in `cfd39f9a`, verified live in `out/lab/20261220-202619`.
+- 2026-12-22: released in 0.8.10.

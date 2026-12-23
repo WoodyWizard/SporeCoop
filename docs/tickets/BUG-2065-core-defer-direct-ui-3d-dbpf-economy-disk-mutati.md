@@ -8,7 +8,7 @@ reported: 2026-12-22
 source: internal-audit-0.8.10
 role: both
 versions: 0.8.9.1
-fixed_in: unreleased
+fixed_in: 0.8.10
 branch: main
 commits: eb6ab957 062c9bbd 49cc73c0 8c8d3045 86b1dbd9
 tests: make test
@@ -32,3 +32,4 @@ no-fail-run: architectural contract hardening across 16 modules.
 
 ## History
 - 2026-12-22: opened and fixed in the pre-0.8.10 full codebase audit pass.
+- 2026-12-22: released in 0.8.10.

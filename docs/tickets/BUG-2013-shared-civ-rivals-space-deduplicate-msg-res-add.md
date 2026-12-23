@@ -8,7 +8,7 @@ reported: 2026-12-22
 source: Wave 2 protocol & Present-thread safety audit
 role: host,guest
 versions: 0.8.9.1
-fixed_in: unreleased
+fixed_in: 0.8.10
 branch: main
 commits: 9b6139ee
 tests: make test, rivals_civ, space_trade
@@ -38,3 +38,4 @@ Network callbacks fire from `Present`, where direct simulator mutations race wit
 
 ## History
 - 2026-12-22: filed and fixed during Wave 2 protocol & thread-safety audit.
+- 2026-12-22: released in 0.8.10.

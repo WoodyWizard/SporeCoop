@@ -8,7 +8,7 @@ reported: 2026-12-22
 source: Wave 2 binary-truth audit against SporeApp.exe
 role: host,guest
 versions: 0.8.9.1
-fixed_in: unreleased
+fixed_in: 0.8.10
 branch: main
 commits: 4ef00da2
 tests: tools/tests/binary_truth_check.py, rivals_tribe_abilities_pets, adventure_shared
@@ -39,3 +39,4 @@ Offsets `+0x164` / `+0x4C` in `tribe_abilities.cpp` and `0x00F3D620` in `march20
 
 ## History
 - 2026-12-22: filed and fixed during Wave 2 binary-truth audit.
+- 2026-12-22: released in 0.8.10.

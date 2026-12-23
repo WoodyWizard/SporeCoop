@@ -8,7 +8,7 @@ reported: 2026-12-22
 source: Wave 2 security & fuzzing audit
 role: host,guest
 versions: 0.8.9.1
-fixed_in: unreleased
+fixed_in: 0.8.10
 branch: main
 commits: 2366168f
 tests: make test, tests/fuzz_decoders.cpp, tests/validate_tests.cpp
@@ -37,3 +37,4 @@ Wire-decoder and DBPF security audit uncovered two DoS / memory-corruption vecto
 
 ## History
 - 2026-12-22: filed and fixed during Wave 2 wire/DBPF security audit.
+- 2026-12-22: released in 0.8.10.

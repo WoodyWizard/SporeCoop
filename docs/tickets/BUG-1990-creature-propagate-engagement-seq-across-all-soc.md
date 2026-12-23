@@ -8,7 +8,7 @@ reported: 2026-12-20
 source: 0.8.9.1 architecture & stability audit (Stage 2)
 role: host, guest
 versions: 0.8.9.1
-fixed_in: unreleased
+fixed_in: 0.8.10
 branch: main
 commits: 6b4da9e7
 tests: tests/npc_tests.cpp, make test
@@ -38,3 +38,4 @@ related: BUG-1984, BUG-1842, BUG-1859
 
 ## History
 - 2026-12-20: opened from 0.8.9.1 stability audit (Stage 2), fixed in `6b4da9e7`, and verified with unit tests.
+- 2026-12-22: released in 0.8.10.

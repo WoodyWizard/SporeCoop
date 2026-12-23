@@ -8,7 +8,7 @@ reported: 2026-12-20
 source: Discord #general (2026-12-20)
 role: host, guest
 versions: 0.8.9
-fixed_in: 0.8.9.1
+fixed_in: 0.8.10
 branch: main
 commits: aa0b934b
 tests: guest_befriend_creature, puppet_after_social, make test

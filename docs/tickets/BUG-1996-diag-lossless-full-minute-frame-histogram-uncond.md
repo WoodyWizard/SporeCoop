@@ -8,7 +8,7 @@ reported: 2026-12-20
 source: 0.8.9.1 architecture & stability audit (Stage 8)
 role: host, guest
 versions: 0.8.9.1
-fixed_in: unreleased
+fixed_in: 0.8.10
 branch: main
 commits: 11ac1201
 tests: tests/core_tests.cpp, make test
@@ -36,3 +36,4 @@ Fixed-size `std::vector<float>` buffers with `if (size() < kFtCap)` discarded al
 
 ## History
 - 2026-12-20: opened from 0.8.9.1 stability audit (Stage 8), implemented in `11ac1201`, verified with ASan/UBSan unit tests and Windows cross-build.
+- 2026-12-22: released in 0.8.10.

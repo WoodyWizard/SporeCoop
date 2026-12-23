@@ -8,7 +8,7 @@ reported: 2026-12-22
 source: Wave 2 audio & Tribe Rivals audit
 role: host,guest
 versions: 0.8.9.1
-fixed_in: unreleased
+fixed_in: 0.8.10
 branch: main
 commits: 283fc721
 tests: make test, tribe_coop, rivals_tribe, rivals_tribe_abilities_pets
@@ -37,3 +37,4 @@ Audio relay state was tracked globally instead of per-peer and was tied to `kWor
 
 ## History
 - 2026-12-22: filed and fixed during Wave 2 Tribe audio audit.
+- 2026-12-22: released in 0.8.10.

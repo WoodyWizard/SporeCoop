@@ -8,7 +8,7 @@ reported: 2026-12-20
 source: 0.8.9.1 architecture & stability audit (Stage 13)
 role: host,guest
 versions: 0.8.9.1
-fixed_in: unreleased
+fixed_in: 0.8.10
 branch: main
 commits: 6ce49f74
 tests: tests/fixes_tests.cpp, make test
@@ -40,3 +40,4 @@ no-fail-run: refactor / cleanup retiring already-verified legacy switches; every
 ## History
 - 2026-12-20: opened.
 - 2026-12-20: retired 35 single-use switches in `6ce49f74` and verified all linters and `fixes_tests`.
+- 2026-12-22: released in 0.8.10.

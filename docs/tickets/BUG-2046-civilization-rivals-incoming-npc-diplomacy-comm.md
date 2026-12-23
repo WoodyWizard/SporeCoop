@@ -8,7 +8,7 @@ reported: 2026-12-22
 source: UI audit + binary census
 role: Guest
 versions: 0.8.9.1
-fixed_in: 0.8.9.1
+fixed_in: 0.8.10
 branch: main
 commits: a454c512 6d0bb19d
 tests: coop_rivals_civ.py, civ_rivals_tests.cpp, civ_tests.cpp

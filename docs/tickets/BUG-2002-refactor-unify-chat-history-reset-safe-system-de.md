@@ -8,7 +8,7 @@ reported: 2026-12-20
 source: 0.8.9.1 architecture & stability audit (Stage 14)
 role: host,guest
 versions: 0.8.9.1
-fixed_in: unreleased
+fixed_in: 0.8.10
 branch: main
 commits: b8044253
 tests: tests/core_tests.cpp, make test
@@ -42,3 +42,4 @@ no-fail-run: refactor + chat-reset dedup fix verified via native ASan/UBSan unit
 ## History
 - 2026-12-20: opened.
 - 2026-12-20: implemented unified `ChatState` and `ChatWrapCache` in `b8044253` and verified under ASan/UBSan.
+- 2026-12-22: released in 0.8.10.

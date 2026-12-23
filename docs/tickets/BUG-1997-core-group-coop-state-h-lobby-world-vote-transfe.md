@@ -8,7 +8,7 @@ reported: 2026-12-20
 source: 0.8.9.1 architecture & stability audit (Stage 9)
 role: host, guest
 versions: 0.8.9.1
-fixed_in: unreleased
+fixed_in: 0.8.10
 branch: main
 commits: 61f6dd63
 tests: tests/core_tests.cpp, make test
@@ -37,3 +37,4 @@ Historical splits of `coop.cpp` exported every shared variable as an independent
 
 ## History
 - 2026-12-20: opened from 0.8.9.1 stability audit (Stage 9), implemented in `61f6dd63`, verified cleanly.
+- 2026-12-22: released in 0.8.10.
