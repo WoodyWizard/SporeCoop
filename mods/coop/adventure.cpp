@@ -191,6 +191,8 @@ static uintptr_t a_ShowRollover;
 static uintptr_t a_SetFailReason;
 static uintptr_t a_UpdateTimer;
 static uintptr_t a_ShowTalkBubble;
+static uintptr_t a_BubbleMgrPtr;
+static uintptr_t a_CanShowTalkBubble;
 static uint32_t g_lose_ally_calls = 0;
 static bool g_scenario_tearing_down = false;
 
@@ -340,6 +342,7 @@ enum class AdvJobKind : uint8_t {
     VehicleKill = 10,
     ShowRollover = 11,
     SyncTimers = 12,
+    TimeSync = 13,
 };
 struct AdvNativeJob {
     AdvJobKind kind = AdvJobKind::CreditGoal;
@@ -355,6 +358,8 @@ struct AdvNativeJob {
     ext::PropEvent prop;
     ext::AbilityFx ability;
     uint8_t ability_from = 0xFF;
+    ext::TimeSync time_sync;
+    uint8_t time_sync_from = 0xFF;
     UnpairedHostActor spawn_actor;
     int32_t spawn_act = 0;
     game::LiveRef target_ref;
@@ -924,6 +929,28 @@ static void set_remote_time_pause(bool paused)
     }
 }
 
+static void resume_remote_time_pause_task(void*)
+{
+    if (g_remote_paused || !a_TimeManagerGet || !a_TimeManagerResume)
+        return;
+    void* tm = skg::cdecl_call<void*>(a_TimeManagerGet);
+    if (!tm)
+        return;
+    callguard::Hold sync(g_in_time_sync);
+    int cnt = a_TimeManagerPauseCount ? skg::thiscall<int>(a_TimeManagerPauseCount, tm, kGaPauseToken) : 1;
+    if (cnt > 0)
+        skg::thiscall<void>(a_TimeManagerResume, tm, kGaPauseToken);
+}
+
+static void defer_resume_remote_time_pause()
+{
+    if (!g_remote_paused)
+        return;
+    g_remote_paused = false;
+    if (H)
+        H->run_outside_frame(resume_remote_time_pause_task, nullptr);
+}
+
 // ---------------- Reset & Lifecycle ----------------
 static std::string peer_display_name(uint8_t pid)
 {
@@ -1014,7 +1041,7 @@ static void trigger_leader_mission_fail(const char* why, bool out_of_lives)
     if (!is_run_leader() || !g_host_journal.active() || g_host_journal.outcome != 0)
         return;
     g_guest_respawn.downed = false;
-    set_remote_time_pause(false);
+    g_guest_respawn.eliminated = false;
     if (const JournalEntry* e = g_host_journal.commit_outcome(6u)) {
         void* cur_pm = modes::adventure_play_mode();
         g_host_outcome_fail_reason = (cur_pm && skg::readable(cur_pm, 0xB4)) ? skg::field<int32_t>(cur_pm, 0xB0) : 0;
@@ -1031,6 +1058,8 @@ static void trigger_leader_mission_fail(const char* why, bool out_of_lives)
         job.kind = AdvJobKind::ApplyOutcome;
         job.run_id = g_host_journal.run_id;
         job.outcome_state = 6u;
+        job.fail_reason = g_host_outcome_fail_reason;
+        job.has_fail_reason = true;
         queue_adv_job(std::move(job));
         H->log(M, SK_INFO, "adventure: leader failing mission (%s, lives=%u downed_mask=%02X seq=%u)",
                why, (unsigned)g_party_lives.lives_remaining, (unsigned)g_party_lives.downed_mask, e->seq);
@@ -1095,7 +1124,7 @@ static void reset_guest_run_state(void* pm, bool reset_journal, bool preserve_li
     g_act_gather_until = -1e9;
     g_act_gather_has_pos = false;
     g_active_dots.clear();
-    set_remote_time_pause(false);
+    defer_resume_remote_time_pause();
     g_jump_queued_act = -1;
     g_jump_queued_at = -1e9;
     g_last_playmode = pm;
@@ -1108,7 +1137,7 @@ static void reset_adventure_state(const char* why)
         if (H)
             H->log(M, SK_INFO, "adventure: reset (%s)", why);
     }
-    set_remote_time_pause(false);
+    defer_resume_remote_time_pause();
     g_host_journal.reset();
     g_guest_journal.reset();
     g_host_visitors.clear();
@@ -2537,25 +2566,35 @@ static void SK_THISCALL h_SetState(void* play, int state)
             g_host_journal.outcome == 0) {
             if (void* av = game::avatar(); av && game::is_dead(av)) {
                 refresh_party_active_members();
-                if (g_party_lives.has_standing_teammate(my_id()) && g_party_lives.lives_remaining > 0 &&
+                if (g_party_lives.has_standing_teammate(my_id()) &&
                     skg::readable((uint8_t*)av + game::kDeadOff, 1)) {
                     *(uint8_t*)((uint8_t*)av + game::kDeadOff) = 0;
                     game::set_health(av, 1.f);
                     game::stop(av);
+                    if (g_guest_respawn.downed)
+                        return;
                     net::Vec3 p = game::position(av);
                     net::Quat q = game::orientation(av);
                     float pf[3] = {p.x, p.y, p.z};
                     float rf[4] = {q.x, q.y, q.z, q.w};
                     g_guest_respawn.lives_remaining = g_party_lives.lives_remaining;
-                    if (g_guest_respawn.on_lethal_hit(g_now, pf, rf)) {
+                    if (g_guest_respawn.on_lethal_hit(g_now, pf, rf, /*allow_zero_lives=*/true)) {
                         g_party_lives.set_downed(my_id(), true);
                         leader_broadcast_party_lives();
                         if (C.feed) {
-                            C.feed(g_guest_respawn.allow_teammate_revive
-                                       ? i18n::tr("Captain downed! A teammate can revive nearby or respawn in 5 s",
-                                                  "Капитан повержен! Напарник может поднять рядом или возрождение через 5 с")
-                                       : i18n::tr("Captain downed (revive on cooldown)! Respawning in 5 s using a shared life",
-                                                  "Капитан повержен (поднятие на перезарядке)! Возрождение через 5 с за общую жизнь"));
+                            if (g_party_lives.lives_remaining == 0) {
+                                C.feed(g_guest_respawn.allow_teammate_revive
+                                           ? i18n::tr("Captain downed (0 shared lives left)! A teammate must revive nearby within 5 s",
+                                                      "Капитан повержен (общих жизней не осталось)! Напарник должен поднять рядом за 5 с")
+                                           : i18n::tr("Captain downed (0 shared lives left, revive on cooldown)!",
+                                                      "Капитан повержен (общих жизней не осталось, поднятие на перезарядке)!"));
+                            } else {
+                                C.feed(g_guest_respawn.allow_teammate_revive
+                                           ? i18n::tr("Captain downed! A teammate can revive nearby or respawn in 5 s",
+                                                      "Капитан повержен! Напарник может поднять рядом или возрождение через 5 с")
+                                           : i18n::tr("Captain downed (revive on cooldown)! Respawning in 5 s using a shared life",
+                                                      "Капитан повержен (поднятие на перезарядке)! Возрождение через 5 с за общую жизнь"));
+                            }
                         }
                         if (g_party_lives.should_fail_mission())
                             trigger_leader_mission_fail("party wipe", g_party_lives.lives_remaining == 0);
@@ -2620,17 +2659,16 @@ static void SK_THISCALL h_SetState(void* play, int state)
                         *(uint8_t*)((uint8_t*)av + game::kDeadOff) = 0;
                         game::set_health(av, 1.f);
                         game::stop(av);
-                        net::Vec3 p = game::position(av);
-                        net::Quat q = game::orientation(av);
-                        float pf[3] = {p.x, p.y, p.z};
-                        float rf[4] = {q.x, q.y, q.z, q.w};
-                        g_guest_respawn.lives_remaining = g_party_lives.lives_remaining;
-                        if (g_guest_respawn.on_lethal_hit(g_now, pf, rf)) {
-                            g_party_lives.set_downed(my_id(), true);
-                            follower_send_party_life(ext::LIFE_DOWNED);
-                        } else if (g_guest_respawn.lives_remaining == 0) {
-                            g_party_lives.set_downed(my_id(), true);
-                            follower_send_party_life(ext::LIFE_DOWNED);
+                        if (!g_guest_respawn.downed) {
+                            net::Vec3 p = game::position(av);
+                            net::Quat q = game::orientation(av);
+                            float pf[3] = {p.x, p.y, p.z};
+                            float rf[4] = {q.x, q.y, q.z, q.w};
+                            g_guest_respawn.lives_remaining = g_party_lives.lives_remaining;
+                            if (g_guest_respawn.on_lethal_hit(g_now, pf, rf, /*allow_zero_lives=*/true)) {
+                                g_party_lives.set_downed(my_id(), true);
+                                follower_send_party_life(ext::LIFE_DOWNED);
+                            }
                         }
                     }
                 }
@@ -3246,12 +3284,17 @@ static void apply_ability_fx_native(void* pm, const ext::AbilityFx& fx, uint8_t 
         break;
     }
     case kAbTalkBubble: {
-        if (!g_hud_dialog_sync_fix || !o_ShowTalkBubble)
+        if (!g_hud_dialog_sync_fix || !o_ShowTalkBubble || !scenario_active_play())
+            break;
+        if (!a_BubbleMgrPtr || !skg::readable((void*)a_BubbleMgrPtr, 4) || *(void**)a_BubbleMgrPtr == nullptr)
+            break;
+        if (!a_CanShowTalkBubble)
             break;
         void* target = find_creature_for_fx(fx.target_host_key, fx.class_id);
         if (!target && fx.ability_type != 0 && fx.ability_type != fx.target_host_key)
             target = find_creature_for_fx(fx.ability_type, fx.class_id);
-        if (target && game::listed(target, kCreatureNoun) && !game::is_dead(target)) {
+        if (target && game::listed(target, kCreatureNoun) && !game::is_dead(target) &&
+            skg::cdecl_call<bool>(a_CanShowTalkBubble, target)) {
             callguard::Hold talk_guard(g_applying_talk);
             o_ShowTalkBubble(target);
             g_talk_bubbles_rx++;
@@ -3898,6 +3941,11 @@ static void drain_adv_jobs_task(void*)
             }
             break;
         }
+        case AdvJobKind::TimeSync: {
+            if (play_full_enabled() && is_run_follower() && should_accept_time_sync(true, job.time_sync.op))
+                apply_time_sync_native(job.time_sync, job.time_sync_from);
+            break;
+        }
         }
     }
 }
@@ -4097,6 +4145,10 @@ static void tick_captain_respawn(double now, int32_t state)
         game::place(av, anc, arot);
         avp = anc;
     }
+    if (g_guest_respawn.eliminated) {
+        g_local_revive_pct = 0.f;
+        return;
+    }
 
     float nearest = 1e9f;
     void* nearest_pup = nullptr;
@@ -4138,6 +4190,10 @@ static void tick_captain_respawn(double now, int32_t state)
             leader_broadcast_party_lives();
             trigger_leader_mission_fail("out of shared lives", true);
         } else {
+            // Keep Follower immobilized/protected while waiting for Leader's authoritative K_OUTCOME(6).
+            g_guest_respawn.downed = true;
+            g_guest_respawn.eliminated = true;
+            g_guest_respawn.allow_teammate_revive = false;
             // Leader decides mission wipe authoritatively via consume_life() on LIFE_RESPAWNED.
             follower_send_party_life(ext::LIFE_RESPAWNED);
         }
@@ -4300,7 +4356,6 @@ static void guest_journal_tick(double now, void* pm, int32_t state, int32_t act)
             job.deaths = a.entry.deaths;
             queue_adv_job(std::move(job));
         } else if (a.kind == GuestJournal::ActionKind::ApplyOutcome) {
-            set_remote_time_pause(false);
             AdvNativeJob job;
             job.kind = AdvJobKind::ApplyOutcome;
             job.run_id = g_guest_journal.run_id;
@@ -4690,8 +4745,14 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
                 act_ms = (int32_t)r.u32();
                 elap_ms = (int32_t)r.u32();
             }
-            if (should_accept_time_sync(true, ts.op))
-                apply_time_sync_native(ts, from);
+            if (should_accept_time_sync(true, ts.op)) {
+                AdvNativeJob job;
+                job.kind = AdvJobKind::TimeSync;
+                job.run_id = hdr.run_id;
+                job.time_sync = ts;
+                job.time_sync_from = from;
+                queue_adv_job(std::move(job));
+            }
             if (has_timers && state == 3 && g_guest_journal.outcome_applied == 0) {
                 AdvNativeJob job;
                 job.kind = AdvJobKind::SyncTimers;
@@ -4730,8 +4791,9 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
             } else if (pl.op == ext::LIFE_RESPAWNED) {
                 if (!g_party_lives.is_downed(from))
                     return;
-                g_party_lives.set_downed(from, false);
                 bool ok = g_party_lives.consume_life();
+                if (ok)
+                    g_party_lives.set_downed(from, false);
                 leader_broadcast_party_lives();
                 if (!ok)
                     trigger_leader_mission_fail("out of shared lives", true);
@@ -5167,22 +5229,9 @@ bool damage_filter(void* creature, float& damage, int type, void* attacker)
                     g_party_lives.set_downed(me, true);
                     leader_broadcast_party_lives();
                     if (g_party_lives.active_count() > 1u)
-                        trigger_leader_mission_fail("all captains downed", false);
+                        trigger_leader_mission_fail("all captains downed", g_party_lives.lives_remaining == 0);
                     return true;
                 }
-                if (g_party_lives.lives_remaining == 0) {
-                    g_party_lives.set_downed(me, true);
-                    g_party_lives.exhausted = true;
-                    leader_broadcast_party_lives();
-                    trigger_leader_mission_fail("out of shared lives", true);
-                    return true;
-                }
-            } else if (g_party_lives.lives_remaining == 0) {
-                g_party_lives.set_downed(me, true);
-                follower_send_party_life(ext::LIFE_DOWNED);
-                game::set_health(av, 1.f);
-                game::stop(av);
-                return false;
             }
             game::set_health(av, 1.f);
             game::stop(av);
@@ -5190,14 +5239,20 @@ bool damage_filter(void* creature, float& damage, int type, void* attacker)
             net::Quat q = game::orientation(av);
             float pf[3] = {p.x, p.y, p.z};
             float qf[4] = {q.x, q.y, q.z, q.w};
-            if (g_guest_respawn.on_lethal_hit(g_now, pf, qf)) {
+            if (g_guest_respawn.on_lethal_hit(g_now, pf, qf, /*allow_zero_lives=*/true)) {
                 g_party_lives.set_downed(me, true);
                 if (is_run_leader())
                     leader_broadcast_party_lives();
                 else
                     follower_send_party_life(ext::LIFE_DOWNED);
                 if (C.feed) {
-                    if (g_guest_respawn.allow_teammate_revive) {
+                    if (g_party_lives.lives_remaining == 0) {
+                        C.feed(g_guest_respawn.allow_teammate_revive
+                                   ? i18n::tr("Captain downed (0 shared lives left)! A teammate must revive nearby within 5 s",
+                                              "Капитан повержен (общих жизней не осталось)! Напарник должен поднять рядом за 5 с")
+                                   : i18n::tr("Captain downed (0 shared lives left, revive on cooldown)!",
+                                              "Капитан повержен (общих жизней не осталось, поднятие на перезарядке)!"));
+                    } else if (g_guest_respawn.allow_teammate_revive) {
                         C.feed(i18n::tr("Captain downed! A teammate can revive nearby or respawn in 5 s",
                                         "Капитан повержен! Напарник может поднять рядом или возрождение через 5 с"));
                     } else {
@@ -5445,6 +5500,7 @@ void tick(double now)
         g_in_prop_mirror = false;
         g_in_ability_mirror = false;
         g_in_time_sync = false;
+        g_applying_talk = false;
     }
     if (!in_scenario() || game::leaving_stage()) {
         g_scenario_tearing_down = false;
@@ -5625,6 +5681,8 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_SetFailReason = H->sym("SporeCoop::ScenarioPlay_SetFailReason");
     a_UpdateTimer = H->sym("SporeCoop::ScenarioUI_UpdateTimer");
     a_ShowTalkBubble = H->sym("SporeCoop::Scenario_ShowTalkBubble");
+    a_BubbleMgrPtr = H->sym("SporeCoop::Scenario_BubbleMgrPtr");
+    a_CanShowTalkBubble = H->sym("SporeCoop::Scenario_CanShowTalkBubble");
 
     if (uintptr_t a = H->sym("SporeCoop::ScenarioCreditGoal"))
         H->hook_create(M, (void*)a, (void*)h_CreditGoal, (void**)&o_CreditGoal);
@@ -5682,6 +5740,8 @@ bool local_downed_hud(float& rem_secs, float& revive_pct, bool& can_revive)
     can_revive = false;
     if (!g_downed_hud_fix || !in_scenario() || !connected() || !play_full_enabled() || !g_guest_respawn.downed)
         return false;
+    if (g_guest_respawn.eliminated)
+        return true;
     double now = H ? H->time_seconds() : g_now;
     double rem = GuestRespawnState::kRespawnDelaySec - (now - g_guest_respawn.downed_at);
     rem_secs = (float)std::clamp(rem, 0.0, GuestRespawnState::kRespawnDelaySec);

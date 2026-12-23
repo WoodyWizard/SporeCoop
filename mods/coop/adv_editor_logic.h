@@ -98,18 +98,31 @@ inline bool apply_concrete_op(DraftState& st, const wire::adv_editor::OpData& op
     case OP_ADD_ACT: {
         if (st.num_acts >= kMaxActs || op.act < 1 || op.act > st.num_acts)
             return false;
+        const uint8_t prev_acts = st.num_acts;
         st.num_acts++;
+        if (op.act < prev_acts) {
+            if (st.current_act >= op.act && st.current_act + 1 < st.num_acts)
+                st.current_act++;
+            for (auto& [uid, m] : st.markers)
+                if (m.act >= op.act && m.act + 1 < st.num_acts)
+                    m.act++;
+        }
         return true;
     }
     case OP_DELETE_ACT: {
         if (st.num_acts <= 1 || op.act >= st.num_acts)
             return false;
         st.num_acts--;
+        if (st.current_act > op.act)
+            st.current_act--;
         if (st.current_act >= st.num_acts)
             st.current_act = (uint8_t)(st.num_acts - 1);
-        for (auto& [uid, m] : st.markers)
+        for (auto& [uid, m] : st.markers) {
+            if (m.act > op.act)
+                m.act--;
             if (m.act >= st.num_acts)
                 m.act = (uint8_t)(st.num_acts - 1);
+        }
         return true;
     }
     case OP_SET_CAPTAIN: {
@@ -328,6 +341,8 @@ struct DeferredRemoteBlob {
     uint32_t session_id = 0;
     uint8_t blob_kind = 0;
     uint8_t actor_id = kNoOwner;
+    bool has_base_rev = false;
+    uint32_t base_rev = 0;
     std::vector<uint8_t> bytes;
 };
 
@@ -340,7 +355,8 @@ struct DeferredBlobQueue {
     bool empty() const { return by_kind.empty(); }
     size_t size() const { return by_kind.size(); }
 
-    void enqueue(uint32_t session_id, uint8_t blob_kind, uint8_t actor_id, std::vector<uint8_t> bytes)
+    void enqueue(uint32_t session_id, uint8_t blob_kind, uint8_t actor_id, std::vector<uint8_t> bytes,
+                 bool has_base_rev = false, uint32_t base_rev = 0)
     {
         if (bytes.empty() || blob_kind == 0)
             return;
@@ -348,6 +364,8 @@ struct DeferredBlobQueue {
         b.session_id = session_id;
         b.blob_kind = blob_kind;
         b.actor_id = actor_id;
+        b.has_base_rev = has_base_rev;
+        b.base_rev = base_rev;
         b.bytes = std::move(bytes);
         by_kind[blob_kind] = std::move(b);
     }
@@ -463,6 +481,8 @@ struct UndoRouter {
     std::vector<uint32_t> redo_revs;
     bool pending_synced_gesture = false;
     bool had_synced_commit = false;
+    bool has_native_start_rev = false;
+    uint32_t native_start_rev = 0;
     uint32_t last_remote_rev = 0;
 
     void clear()
@@ -473,6 +493,8 @@ struct UndoRouter {
         redo_revs.clear();
         pending_synced_gesture = false;
         had_synced_commit = false;
+        has_native_start_rev = false;
+        native_start_rev = 0;
         last_remote_rev = 0;
     }
 
@@ -481,6 +503,14 @@ struct UndoRouter {
     {
         if (rev > last_remote_rev)
             last_remote_rev = rev;
+    }
+
+    // Records the remote commit revision when Spore captures a native StartHistory "before" snapshot
+    // so any remote commit arriving between StartHistory and CommitHistory marks the entry stale (GD-50).
+    void on_native_start(uint32_t cur_remote_rev = 0)
+    {
+        has_native_start_rev = true;
+        native_start_rev = std::max(cur_remote_rev, last_remote_rev);
     }
 
     // Called when any synced edit hook fires (Create/Clone/Delete/Transform marker, Add/Delete Act, SetCaptain).
@@ -492,9 +522,13 @@ struct UndoRouter {
     {
         UndoRoute kind = pending_synced_gesture ? UndoRoute::Synced : UndoRoute::Native;
         pending_synced_gesture = false;
+        uint32_t rev = std::max(cur_remote_rev, last_remote_rev);
+        if (kind == UndoRoute::Native && has_native_start_rev)
+            rev = native_start_rev;
+        has_native_start_rev = false;
         if (kind == UndoRoute::Synced)
             had_synced_commit = true;
-        push_undo(kind, std::max(cur_remote_rev, last_remote_rev));
+        push_undo(kind, rev);
         return kind;
     }
 
@@ -503,6 +537,7 @@ struct UndoRouter {
     void on_native_commit(uint32_t cur_remote_rev = 0)
     {
         pending_synced_gesture = false;
+        has_native_start_rev = false;
         push_undo(UndoRoute::Native, std::max(cur_remote_rev, last_remote_rev));
     }
 
@@ -590,9 +625,10 @@ struct UndoRouter {
         }
         if (shared_undo_depth > 0)
             return UndoRoute::Synced;
-        // Never fall back to native undo after synced edits when no native entry exists on our stack:
-        // Spore's native undo restores a full cScenarioResource snapshot and would wipe remote markers.
-        if (had_synced_commit || pending_synced_gesture)
+        // Never fall back to native undo after synced edits or remote commits when no native entry exists
+        // on our stack: Spore's native undo restores a full snapshot and would wipe remote changes (GD-50)
+        // or deadlock the Undo button on an empty stack when last_remote_rev > 0.
+        if (had_synced_commit || pending_synced_gesture || last_remote_rev > 0)
             return UndoRoute::None;
         return native_can_undo ? UndoRoute::Native : UndoRoute::None;
     }
@@ -611,7 +647,7 @@ struct UndoRouter {
         }
         if (shared_redo_depth > 0)
             return UndoRoute::Synced;
-        if (had_synced_commit || pending_synced_gesture)
+        if (had_synced_commit || pending_synced_gesture || last_remote_rev > 0)
             return UndoRoute::None;
         return native_can_redo ? UndoRoute::Native : UndoRoute::None;
     }

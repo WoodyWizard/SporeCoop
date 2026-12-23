@@ -1702,6 +1702,16 @@ int main()
     test_v0882_bug1816_ga_play_design();
     test_bug2015_2016_party_lives_security_and_handoff();
     test_bug2049_2050_hud_timers_dialog_and_downed();
+    // Audit 0.8.10: GuestRespawnState with allow_zero_lives transitions cleanly to downed instead of returning false
+    {
+        adventure::GuestRespawnState grs;
+        grs.reset();
+        grs.lives_remaining = 0;
+        const float p[3] = {1.f, 2.f, 3.f};
+        CHECK(grs.on_lethal_hit(10.0, p, nullptr, true));
+        CHECK(grs.downed);
+        CHECK(!grs.on_lethal_hit(10.5, p, nullptr, true)); // already downed: no duplicate spam
+    }
     printf(g_fail ? "adventure_tests: FAILED (%d)\n" : "adventure_tests: ALL OK\n", g_fail);
     return g_fail ? 1 : 0;
 }

@@ -1315,6 +1315,60 @@ static void test_v0882_bug1816_editor_design()
         auto c3 = sel.update(20u, 0u, lt, drags, 106.6);
         CHECK(c3.notify_conflict && c3.conflict_holder == 1u);
     }
+
+    // Audit 0.8.10: OP_ADD_ACT / OP_DELETE_ACT marker act shifting, GD-50 StartHistory barrier,
+    // empty-stack Undo unblock, and BlobChunk optional trailing base_rev wire compatibility.
+    {
+        HostEditor h;
+        MarkerRec m0 = mk_marker(100, 0, 1.f, 0.f, 0.f);
+        m0.act = 0;
+        MarkerRec m1 = mk_marker(101, 0, 2.f, 0.f, 0.f);
+        m1.act = 1;
+        MarkerRec m2 = mk_marker(102, 0, 3.f, 0.f, 0.f);
+        m2.act = 2;
+        h.start_session(dk, 0x88u, 3, 2, mk_key(0x1111u), {m0, m1, m2}, 0u);
+        OpApplied a;
+        OpReject r;
+        // Mid-list OP_ADD_ACT at act 1 shifts markers in acts >= 1 up by 1
+        OpData add_mid;
+        add_mid.kind = OP_ADD_ACT;
+        add_mid.act = 1;
+        CHECK(h.apply_op(0u, 1u, add_mid, 1.0, a, r));
+        CHECK(h.state.num_acts == 4u);
+        CHECK(h.state.markers[100].act == 0u);
+        CHECK(h.state.markers[101].act == 2u);
+        CHECK(h.state.markers[102].act == 3u);
+        // OP_DELETE_ACT at act 1 shifts markers in acts > 1 back down by 1
+        OpData del_mid;
+        del_mid.kind = OP_DELETE_ACT;
+        del_mid.act = 1;
+        CHECK(h.apply_op(0u, 2u, del_mid, 2.0, a, r));
+        CHECK(h.state.num_acts == 3u);
+        CHECK(h.state.markers[100].act == 0u);
+        CHECK(h.state.markers[101].act == 1u);
+        CHECK(h.state.markers[102].act == 2u);
+
+        // GD-50: remote commit arriving between StartHistory and CommitHistory marks native entry stale
+        UndoRouter ur;
+        ur.on_native_start(5);
+        ur.note_remote_commit(6);
+        CHECK(ur.on_commit_history(6) == UndoRoute::Native);
+        CHECK(ur.is_native_undo_blocked());
+        // Empty stack with last_remote_rev > 0 never allows blind native undo
+        ur.undo_stack.clear();
+        ur.undo_revs.clear();
+        CHECK(ur.peek_undo(0, true) == UndoRoute::None);
+
+        // BlobChunk optional trailing base_rev round-trip
+        std::vector<uint8_t> payload = {1, 2, 3, 4, 5};
+        auto chunks = adv_editor_ext::split_blob(dk, 0x88u, 99u, adv_editor_ext::BLOB_RESOURCE, 1u, payload, true, 42u);
+        CHECK(chunks.size() == 1);
+        net::Writer w;
+        chunks[0].write(w);
+        net::Reader rd(w.data.data(), w.size());
+        adv_editor_ext::BlobChunk dec{};
+        CHECK(dec.read(rd) && dec.has_base_rev && dec.base_rev == 42u && dec.blob_id == 99u);
+    }
 }
 
 int main()

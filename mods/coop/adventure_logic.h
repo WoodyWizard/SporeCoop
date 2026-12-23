@@ -304,6 +304,7 @@ struct GuestRespawnState {
     static constexpr float kAnchorSnapDist = 0.5f;
 
     bool downed = false;
+    bool eliminated = false;
     bool allow_teammate_revive = true;
     double downed_at = -1e9;
     double protect_until = -1e9;
@@ -322,6 +323,7 @@ struct GuestRespawnState {
     void reset(uint8_t initial_lives = kDefaultLives)
     {
         downed = false;
+        eliminated = false;
         allow_teammate_revive = true;
         downed_at = -1e9;
         protect_until = -1e9;
@@ -351,11 +353,12 @@ struct GuestRespawnState {
         return std::max(1.f, max_hp * kReviveHealthFrac);
     }
 
-    bool on_lethal_hit(double now, const float pos[3], const float rot[4] = nullptr)
+    bool on_lethal_hit(double now, const float pos[3], const float rot[4] = nullptr, bool allow_zero_lives = false)
     {
-        if (downed || lives_remaining == 0)
+        if (downed || (!allow_zero_lives && lives_remaining == 0))
             return false;
         downed = true;
+        eliminated = false;
         downed_at = now;
         allow_teammate_revive = !on_revive_cooldown(now);
         anchor_pos[0] = pos[0];
@@ -2002,6 +2005,10 @@ struct BlobChunk {
     uint32_t total_bytes = 0;
     uint32_t crc32 = 0;
     std::vector<uint8_t> data;
+    // Optional trailing base_rev (0.8.10+, backwards-compatible with 0.8.6..0.8.9.1):
+    // carries the sender's DraftState::rev so Leader can reject stale follower BLOB_RESOURCE snapshots.
+    bool has_base_rev = false;
+    uint32_t base_rev = 0;
 
     void write(net::Writer& w) const
     {
@@ -2018,10 +2025,14 @@ struct BlobChunk {
         w.u16(n);
         if (n > 0)
             w.raw(data.data(), n);
+        if (has_base_rev)
+            w.u32(base_rev);
     }
     bool read(net::Reader& r)
     {
         data.clear();
+        has_base_rev = false;
+        base_rev = 0;
         draft_key = wire::get_key(r);
         session_id = r.u32();
         blob_id = r.u32();
@@ -2040,6 +2051,14 @@ struct BlobChunk {
         if (!r.raw(data.data(), n)) {
             data.clear();
             return false;
+        }
+        if (r.left() >= 4) {
+            base_rev = r.u32();
+            if (!r.ok()) {
+                data.clear();
+                return false;
+            }
+            has_base_rev = true;
         }
         return true;
     }
@@ -2067,7 +2086,8 @@ struct TestPlayMsg {
 
 // Splits a serialized editor blob into <= 960-byte wire chunks with CRC32 integrity metadata.
 inline std::vector<BlobChunk> split_blob(const wire::Key3& draft_key, uint32_t session_id, uint32_t blob_id,
-                                         uint8_t blob_kind, uint8_t actor_id, const std::vector<uint8_t>& bytes)
+                                         uint8_t blob_kind, uint8_t actor_id, const std::vector<uint8_t>& bytes,
+                                         bool has_base_rev = false, uint32_t base_rev = 0)
 {
     std::vector<BlobChunk> out;
     if (session_id == 0 || blob_id == 0 || bytes.empty() || bytes.size() > kMaxBlobBytes)
@@ -2089,6 +2109,8 @@ inline std::vector<BlobChunk> split_blob(const wire::Key3& draft_key, uint32_t s
         c.total_bytes = (uint32_t)bytes.size();
         c.crc32 = crc;
         c.data.assign(bytes.begin() + (ptrdiff_t)off, bytes.begin() + (ptrdiff_t)(off + len));
+        c.has_base_rev = has_base_rev;
+        c.base_rev = base_rev;
         out.push_back(std::move(c));
     }
     return out;
