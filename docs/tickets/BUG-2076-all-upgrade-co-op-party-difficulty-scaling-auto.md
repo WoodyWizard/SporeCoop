@@ -8,7 +8,7 @@ reported: 2026-12-23
 source: player feedback (difficulty too mild)
 role: both
 versions: 0.8.10.1
-fixed_in: unreleased
+fixed_in: 0.8.10.2
 branch: main
 commits: f04b42b1
 tests: make test
@@ -45,3 +45,4 @@ no-fail-run: balance/scaling feature upgrade verified via full unit test suite a
 
 ## History
 - 2026-12-23: opened from player difficulty feedback and implemented in `f04b42b1`.
+- 2026-12-23: released in 0.8.10.2.

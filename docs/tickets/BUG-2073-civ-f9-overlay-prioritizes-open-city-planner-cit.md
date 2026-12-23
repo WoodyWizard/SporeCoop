@@ -8,7 +8,7 @@ reported: 2026-12-23
 source: player report (Civ stage)
 role: both
 versions: 0.8.10.1
-fixed_in: unreleased
+fixed_in: 0.8.10.2
 branch: main
 commits: 0de562a4
 tests: make test
@@ -32,3 +32,4 @@ no-fail-run: deterministic selection-priority bug confirmed by code inspection a
 
 ## History
 - 2026-12-23: opened from Civ stage player report and fixed in `0de562a4`.
+- 2026-12-23: released in 0.8.10.2.
