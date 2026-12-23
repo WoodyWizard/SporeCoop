@@ -760,6 +760,26 @@ struct UndoRouter {
     }
 };
 
+// Evaluates CanUndo / CanRedo for both pending and non-pending cases so native_ok and
+// is_native_*_blocked() stay respected when g_pending_undo_ops is non-empty.
+inline bool can_undo_follower(uint8_t ud, uint8_t pend, bool native_ok, const UndoRouter& router)
+{
+    uint8_t eff = (ud > pend) ? (uint8_t)(ud - pend) : 0;
+    UndoRoute r = router.peek_undo(eff, native_ok);
+    if (r == UndoRoute::Native && router.is_native_undo_blocked())
+        return eff > 0;
+    return r != UndoRoute::None;
+}
+
+inline bool can_redo_follower(uint8_t rd, uint8_t pend, bool native_ok, const UndoRouter& router)
+{
+    uint8_t eff = (rd > pend) ? (uint8_t)(rd - pend) : 0;
+    UndoRoute r = router.peek_redo(eff, native_ok);
+    if (r == UndoRoute::Native && router.is_native_redo_blocked())
+        return eff > 0;
+    return r != UndoRoute::None;
+}
+
 // ---------------------------------------------------------------- Per-Player Undo/Redo & Host Authority
 
 // Preserves marker act assignments, current_act, and optional pre-delete cScenarioResource blob
@@ -897,6 +917,11 @@ struct HostEditor {
             return;
         state.rev++;
         op_log.clear();
+    }
+
+    bool is_stale_resource_blob(uint8_t actor_id, uint8_t local_id, bool has_base_rev, uint32_t base_rev) const
+    {
+        return active() && actor_id != kNoOwner && actor_id != local_id && has_base_rev && base_rev != state.rev;
     }
 
     // If `last_rev` is reachable contiguously in `op_log` up to `state.rev`, returns the exact delta ops

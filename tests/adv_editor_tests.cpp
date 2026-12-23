@@ -1371,6 +1371,111 @@ static void test_v0882_bug1816_editor_design()
     }
 }
 
+static void test_bug6_leader_native_resource_rev_bump_and_bug7_follower_can_undo_redo()
+{
+    using namespace adv_editor;
+    using namespace wire::adv_editor;
+    using namespace adv_editor_ext;
+
+    wire::Key3 dk = mk_key(0x66778899u, 0x030BDEE3u, 0x408A0000u);
+
+    // Bug #6: Leader native resource broadcast bumps state.rev (R -> R+1), broadcasts K_SNAPSHOT at R+1,
+    // rejects concurrent Follower BLOB_RESOURCE with stale base_rev == R, and forces snapshot on HandleHelloSync(R).
+    {
+        HostEditor leader;
+        GuestEditor follower;
+        follower.my_id = 1u;
+        leader.start_session(dk, 0x44u, 1, 0, mk_key(1, 2, 3), {mk_marker(1, 0, 1.f, 2.f, 3.f)}, 0u);
+        for (const auto& c : leader.build_snapshot_chunks())
+            CHECK(follower.on_snapshot_chunk(c));
+
+        OpApplied a;
+        OpReject r;
+        CHECK(leader.apply_op(0u, 1u, mk_xform(1u, 4.f, 5.f, 6.f), 1.0, a, r));
+        std::vector<OpApplied> ready;
+        follower.on_op_applied(a, ready);
+        CHECK(leader.state.rev == 1u && follower.state.rev == 1u);
+
+        // Leader executes native CommitHistory / native Undo / native Redo broadcasting BLOB_RESOURCE:
+        // must call bump_rev_snapshot_only() BEFORE send_editor_blob() and broadcast K_SNAPSHOT.
+        const uint32_t pre_rev = leader.state.rev; // R = 1
+        leader.bump_rev_snapshot_only();
+        CHECK(leader.state.rev == pre_rev + 1u);
+        auto out_chunks = split_blob(dk, leader.state.session_id, 10u, BLOB_RESOURCE, 0u, {1, 2, 3}, true,
+                                     leader.state.rev);
+        CHECK(out_chunks.size() == 1u && out_chunks[0].base_rev == pre_rev + 1u);
+
+        // Stale Follower BLOB_RESOURCE carrying pre_rev (R = 1) is rejected; current rev (R+1 = 2) is accepted
+        CHECK(leader.is_stale_resource_blob(1u, 0u, true, pre_rev));
+        CHECK(!leader.is_stale_resource_blob(1u, 0u, true, pre_rev + 1u));
+        CHECK(!leader.is_stale_resource_blob(0u, 0u, true, pre_rev));
+
+        // HandleHelloSync from a peer at last_rev == R sees ops_since == false -> resends snapshot
+        std::vector<OpApplied> delta;
+        CHECK(!leader.ops_since(pre_rev, delta));
+
+        // K_SNAPSHOT broadcast advances Follower to rev == R+1
+        for (const auto& c : leader.build_snapshot_chunks())
+            CHECK(follower.on_snapshot_chunk(c));
+        CHECK(follower.state.rev == pre_rev + 1u);
+    }
+
+    // Bug #7: can_undo_follower / can_redo_follower respect native_ok and is_native_*_blocked() when pend > 0
+    {
+        // Case 1: Mixed [Native, Synced] on stack with 1 pending remote undo (ud == 1, pend == 1 -> eff == 0)
+        UndoRouter ur;
+        CHECK(ur.on_commit_history(0) == UndoRoute::Native);
+        ur.mark_synced_gesture();
+        CHECK(ur.on_commit_history(0) == UndoRoute::Synced);
+        CHECK(can_undo_follower(1u, 1u, true, ur));
+        CHECK(!can_undo_follower(1u, 1u, false, ur));
+
+        // Case 2: Synced-only stack with ud == 1, pend == 1 -> eff == 0 must stay false even if native_ok is true
+        UndoRouter synced_only;
+        synced_only.mark_synced_gesture();
+        CHECK(synced_only.on_commit_history(0) == UndoRoute::Synced);
+        CHECK(!can_undo_follower(1u, 1u, true, synced_only));
+
+        // Case 3: ud == 2, pend == 1 -> eff == 1 stays true regardless of native_ok
+        CHECK(can_undo_follower(2u, 1u, false, synced_only));
+
+        // Case 4: Blocked Native entry on top (remote rev > native rev):
+        //   eff == 0 with native_ok == true -> false; eff == 1 with native_ok == true -> true
+        UndoRouter blocked_ur;
+        blocked_ur.mark_synced_gesture();
+        CHECK(blocked_ur.on_commit_history(0) == UndoRoute::Synced);
+        CHECK(blocked_ur.on_commit_history(0) == UndoRoute::Native);
+        blocked_ur.note_remote_commit(1u);
+        CHECK(blocked_ur.is_native_undo_blocked());
+        CHECK(!can_undo_follower(1u, 1u, true, blocked_ur));
+        CHECK(can_undo_follower(2u, 1u, true, blocked_ur));
+        CHECK(can_undo_follower(1u, 0u, true, blocked_ur));
+        CHECK(!can_undo_follower(0u, 0u, true, blocked_ur));
+
+        // Case 5: Redo equivalents (can_redo_follower): commit [Synced, Native] then undo Native then undo Synced
+        // so redo_stack has [Native, Synced] (Synced on top)
+        UndoRouter redo_ur;
+        redo_ur.mark_synced_gesture();
+        CHECK(redo_ur.on_commit_history(0) == UndoRoute::Synced);
+        CHECK(redo_ur.on_commit_history(0) == UndoRoute::Native);
+        redo_ur.consume_undo(UndoRoute::Native);
+        redo_ur.consume_undo(UndoRoute::Synced);
+        // redo_stack has [Native, Synced], rd == 1, pend == 1 -> eff == 0 falls through to unblocked Native
+        CHECK(can_redo_follower(1u, 1u, true, redo_ur));
+        CHECK(!can_redo_follower(1u, 1u, false, redo_ur));
+        CHECK(can_redo_follower(2u, 1u, false, redo_ur));
+
+        // Blocked Native Redo
+        UndoRouter redo_blocked;
+        CHECK(redo_blocked.on_commit_history(0) == UndoRoute::Native);
+        redo_blocked.consume_undo(UndoRoute::Native);
+        redo_blocked.note_remote_commit(2u);
+        CHECK(redo_blocked.is_native_redo_blocked());
+        CHECK(!can_redo_follower(1u, 1u, true, redo_blocked));
+        CHECK(can_redo_follower(2u, 1u, true, redo_blocked));
+    }
+}
+
 int main()
 {
     test_family_gating();
@@ -1389,6 +1494,7 @@ int main()
     test_v0873_bug1739_1740_editor_hardening();
     test_v0875_bug1790_ops_since_contiguity_and_testplay_flush();
     test_v0882_bug1816_editor_design();
+    test_bug6_leader_native_resource_rev_bump_and_bug7_follower_can_undo_redo();
     printf("adv_editor_tests: %d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

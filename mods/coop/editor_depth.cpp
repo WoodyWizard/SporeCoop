@@ -82,7 +82,7 @@ struct ActiveHandle {
     float axis_dy = 0.0f;
     float axis_world_step = kAxisWorldStep;
     bool axis_fallback = false;
-    float hit_radius = 14.0f;
+    float hit_radius = kDefaultHitRadius;
     bool projected = false;
 };
 
@@ -251,6 +251,35 @@ static bool apply_depth_offset(void* editor, void* editor_model, void* rb, void*
     return true;
 }
 
+static bool update_cube_metrics(ActiveHandle& h, float (*out_proj)[2] = nullptr, Vec3 (*out_normals)[6] = nullptr)
+{
+    if (!H || !H->world_to_screen)
+        return false;
+    float half = 0.035f * std::clamp(h.scale, 0.5f, 2.0f);
+    Vec3 verts[8], normals[6];
+    build_cube(h.handle_pos, h.normal, half, verts, normals);
+    float proj[8][2] = {};
+    float min_x = 1e9f, min_y = 1e9f, max_x = -1e9f, max_y = -1e9f;
+    for (int i = 0; i < 8; ++i) {
+        float w[3] = {verts[i].x, verts[i].y, verts[i].z};
+        if (!H->world_to_screen(w, proj[i]) || !std::isfinite(proj[i][0]) || !std::isfinite(proj[i][1]))
+            return false;
+        min_x = std::min(min_x, proj[i][0]);
+        min_y = std::min(min_y, proj[i][1]);
+        max_x = std::max(max_x, proj[i][0]);
+        max_y = std::max(max_y, proj[i][1]);
+    }
+    float span = std::max(max_x - min_x, max_y - min_y);
+    h.hit_radius = cube_hit_radius(span);
+    if (float ppu = cube_ppu(span, half); ppu > 0.0f)
+        g_cube_ppu = ppu;
+    if (out_proj)
+        std::memcpy(out_proj, proj, sizeof(proj));
+    if (out_normals)
+        std::memcpy(*out_normals, normals, sizeof(normals));
+    return true;
+}
+
 static void refresh_handle()
 {
     g_cur = ActiveHandle{};
@@ -326,6 +355,8 @@ static void refresh_handle()
     g_cur.scale = scale;
     g_cur.limits = lim;
     g_cur.handle_pos = handle_world_pos(pos, norm, scale);
+    if (g_depth_cube_fix)
+        update_cube_metrics(g_cur);
 
     float sc_h[2] = {}, sc_p[2] = {}, sc_step[2] = {};
     float wp[3] = {pos.x, pos.y, pos.z};
@@ -354,9 +385,7 @@ static void refresh_handle()
             g_cur.axis_fallback = ax.fallback;
             float mx = *(float*)((uint8_t*)ed + 0x28);
             float my = *(float*)((uint8_t*)ed + 0x2C);
-            float dx = mx - g_cur.screen_x;
-            float dy = my - g_cur.screen_y;
-            g_hovered = (dx * dx + dy * dy) <= (g_cur.hit_radius * g_cur.hit_radius);
+            g_hovered = hit_test_handle(mx, my, g_cur.screen_x, g_cur.screen_y, g_cur.hit_radius);
         } else {
             g_hovered = false;
         }
@@ -378,9 +407,7 @@ static void refresh_handle()
             }
             float mx = *(float*)((uint8_t*)ed + 0x28);
             float my = *(float*)((uint8_t*)ed + 0x2C);
-            float dx = mx - g_cur.screen_x;
-            float dy = my - g_cur.screen_y;
-            g_hovered = (dx * dx + dy * dy) <= (g_cur.hit_radius * g_cur.hit_radius);
+            g_hovered = hit_test_handle(mx, my, g_cur.screen_x, g_cur.screen_y, g_cur.hit_radius);
         } else {
             g_hovered = false;
         }
@@ -394,9 +421,7 @@ static bool hit_handle(float mx, float my)
 {
     if (!g_cur.visible || !g_cur.projected)
         return false;
-    float dx = mx - g_cur.screen_x;
-    float dy = my - g_cur.screen_y;
-    return (dx * dx + dy * dy) <= (g_cur.hit_radius * g_cur.hit_radius);
+    return hit_test_handle(mx, my, g_cur.screen_x, g_cur.screen_y, g_cur.hit_radius);
 }
 
 static bool SK_THISCALL h_OnMouseDown(void* ed, int button, float mx, float my, int state)
@@ -533,24 +558,10 @@ void draw()
         return;
     }
 
-    float half = 0.035f * std::clamp(g_cur.scale, 0.5f, 2.0f);
-    Vec3 verts[8], normals[6];
-    build_cube(g_cur.handle_pos, g_cur.normal, half, verts, normals);
     float proj[8][2] = {};
-    float min_x = 1e9f, min_y = 1e9f, max_x = -1e9f, max_y = -1e9f;
-    for (int i = 0; i < 8; ++i) {
-        float w[3] = {verts[i].x, verts[i].y, verts[i].z};
-        if (!H->world_to_screen(w, proj[i]))
-            return;
-        min_x = std::min(min_x, proj[i][0]);
-        min_y = std::min(min_y, proj[i][1]);
-        max_x = std::max(max_x, proj[i][0]);
-        max_y = std::max(max_y, proj[i][1]);
-    }
-    float span = std::max(max_x - min_x, max_y - min_y);
-    g_cur.hit_radius = std::clamp(span * 0.65f + 6.0f, 12.0f, 36.0f);
-    if (std::isfinite(span) && span > 1.0f && half > 1e-4f)
-        g_cube_ppu = span / (2.0f * half);
+    Vec3 normals[6] = {};
+    if (!update_cube_metrics(g_cur, proj, &normals))
+        return;
 
     Vec3 light_dir = normalize_or({0.45f, 0.75f, 0.48f}, {0.0f, 1.0f, 0.0f});
     for (int f = 0; f < 6; ++f) {

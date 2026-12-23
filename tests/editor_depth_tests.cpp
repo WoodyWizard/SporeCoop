@@ -175,6 +175,40 @@ static void test_cube_geometry_and_colors()
     CK(((c_hld >> 8) & 0xFF) > (c_hld & 0xFF));
 }
 
+static void test_cube_metrics_and_hit_consistency()
+{
+    // cube_hit_radius clamping [12, 36] and non-finite fallback (Bug #8)
+    NEAR(cube_hit_radius(0.0f), 12.0f, 1e-5f);
+    NEAR(cube_hit_radius(4.0f), 12.0f, 1e-5f);  // 4 * 0.65 + 6 = 8.6 -> 12
+    NEAR(cube_hit_radius(20.0f), 19.0f, 1e-5f); // 20 * 0.65 + 6 = 19
+    NEAR(cube_hit_radius(46.0f), 35.9f, 1e-4f);
+    NEAR(cube_hit_radius(80.0f), 36.0f, 1e-5f); // clamped at 36
+    NEAR(cube_hit_radius(NAN), kDefaultHitRadius, 1e-5f);
+    NEAR(cube_hit_radius(INFINITY), kDefaultHitRadius, 1e-5f);
+
+    // cube_ppu edge cases and valid spans
+    NEAR(cube_ppu(42.0f, 0.035f), 600.0f, 1e-3f);
+    NEAR(cube_ppu(1.0f, 0.035f), 0.0f, 1e-5f);
+    NEAR(cube_ppu(42.0f, 0.0f), 0.0f, 1e-5f);
+    NEAR(cube_ppu(NAN, 0.035f), 0.0f, 1e-5f);
+
+    // Zoomed-in cube with span=40 -> hit_radius=32 > 14: clicking/hovering at 14 < dist <= 32 MUST hit!
+    const float large_span = 40.0f;
+    const float hr = cube_hit_radius(large_span);
+    NEAR(hr, 32.0f, 1e-5f);
+    CK(hit_test_handle(125.0f, 100.0f, 100.0f, 100.0f, hr)); // dist = 25 (14 < 25 <= 32)
+    CK(hit_test_handle(132.0f, 100.0f, 100.0f, 100.0f, hr)); // dist = 32 (boundary)
+    CK(!hit_test_handle(133.0f, 100.0f, 100.0f, 100.0f, hr)); // dist = 33 (outside)
+    // With 2D diamond fallback (editor.depth_cube off), hit_radius stays 14.0f
+    CK(!hit_test_handle(125.0f, 100.0f, 100.0f, 100.0f, kDefaultHitRadius));
+
+    // Fresh cube_ppu computed before compute_drag_axis() drives fallback drag scaling on frame 1
+    float ppu = cube_ppu(large_span, 0.035f);
+    DragAxis ax = compute_drag_axis(100.0f, 100.0f, 100.5f, 100.5f, true, ppu, kAxisWorldStep);
+    CK(ax.fallback);
+    NEAR(ax.dy_px, -ppu, 1e-3f);
+}
+
 int main()
 {
     test_eligibility();
@@ -182,6 +216,7 @@ int main()
     test_limits_and_mirror();
     test_drag_and_tracker();
     test_cube_geometry_and_colors();
+    test_cube_metrics_and_hit_consistency();
     if (g_fail) {
         fprintf(stderr, "editor_depth_tests: %d FAILED\n", g_fail);
         return 1;

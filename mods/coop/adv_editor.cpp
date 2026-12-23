@@ -984,6 +984,21 @@ static void send_editor_blob(uint8_t blob_kind, const std::vector<uint8_t>& byte
     g_blobs_tx++;
 }
 
+static void broadcast_resource_blob_from_native_edit(const std::vector<uint8_t>& blob)
+{
+    if (is_ed_leader() && g_host.active() && connected()) {
+        g_host.bump_rev_snapshot_only();
+        send_editor_blob(adv_editor_ext::BLOB_RESOURCE, blob);
+        auto snap_chunks = g_host.build_snapshot_chunks();
+        for (const auto& c : snap_chunks)
+            broadcast_editor(wire::adv_editor::K_SNAPSHOT, c, true);
+        if (!snap_chunks.empty())
+            g_snaps_tx++;
+    } else {
+        send_editor_blob(adv_editor_ext::BLOB_RESOURCE, blob);
+    }
+}
+
 static void rebind_markers_after_reload(void* data)
 {
     auto native = scan_native_markers(data);
@@ -1065,8 +1080,7 @@ static void apply_scenario_resource_blob(void* data, const std::vector<uint8_t>&
         return;
     // Reject stale follower BLOB_RESOURCE snapshots on Leader before ClearScene so concurrent Leader edits
     // are never overwritten; resend the current authoritative snapshot to bring the follower up to date.
-    if (is_ed_leader() && g_host.active() && actor_id != kNoOwner && actor_id != my_id() &&
-        has_base_rev && base_rev != g_host.state.rev) {
+    if (is_ed_leader() && g_host.is_stale_resource_blob(actor_id, my_id(), has_base_rev, base_rev)) {
         H->log(M, SK_WARN,
                "adv_editor: rejecting stale BLOB_RESOURCE from peer %u (base_rev=%u != host_rev=%u)",
                (unsigned)actor_id, base_rev, g_host.state.rev);
@@ -2380,7 +2394,7 @@ static void SK_THISCALL h_CommitHistory(void* data)
         if (g_editor_full_fix) {
             std::vector<uint8_t> blob;
             if (serialize_authoritative_resource_for_broadcast(data, blob))
-                send_editor_blob(adv_editor_ext::BLOB_RESOURCE, blob);
+                broadcast_resource_blob_from_native_edit(blob);
         }
     }
 }
@@ -2488,18 +2502,14 @@ static bool SK_THISCALL h_CanUndo(void* hist)
     if (!hooks_active())
         return o_CanUndo(hist);
     uint8_t ud = is_ed_leader() ? g_host.undo_depth(my_id()) : g_guest.my_undo_depth;
-    if (is_ed_follower() && !g_pending_undo_ops.empty()) {
-        uint8_t pend = 0;
+    uint8_t pend = 0;
+    if (is_ed_follower()) {
         for (const auto& [_, is_u] : g_pending_undo_ops)
             if (is_u && pend < 255)
                 pend++;
-        return ud > pend;
     }
     bool native_ok = o_CanUndo ? o_CanUndo(hist) : false;
-    UndoRoute r = g_undo_router.peek_undo(ud, native_ok);
-    if (r == UndoRoute::Native && g_undo_router.is_native_undo_blocked())
-        return ud > 0;
-    return r != UndoRoute::None;
+    return can_undo_follower(ud, pend, native_ok, g_undo_router);
 }
 
 static bool SK_THISCALL h_CanRedo(void* hist)
@@ -2507,18 +2517,14 @@ static bool SK_THISCALL h_CanRedo(void* hist)
     if (!hooks_active())
         return o_CanRedo(hist);
     uint8_t rd = is_ed_leader() ? g_host.redo_depth(my_id()) : g_guest.my_redo_depth;
-    if (is_ed_follower() && !g_pending_undo_ops.empty()) {
-        uint8_t pend = 0;
+    uint8_t pend = 0;
+    if (is_ed_follower()) {
         for (const auto& [_, is_u] : g_pending_undo_ops)
             if (!is_u && pend < 255)
                 pend++;
-        return rd > pend;
     }
     bool native_ok = o_CanRedo ? o_CanRedo(hist) : false;
-    UndoRoute r = g_undo_router.peek_redo(rd, native_ok);
-    if (r == UndoRoute::Native && g_undo_router.is_native_redo_blocked())
-        return rd > 0;
-    return r != UndoRoute::None;
+    return can_redo_follower(rd, pend, native_ok, g_undo_router);
 }
 
 static void SK_THISCALL h_Undo(void* hist)
@@ -2584,7 +2590,7 @@ static void SK_THISCALL h_Undo(void* hist)
             if (serialize_authoritative_resource_for_broadcast(data, blob)) {
                 uint32_t res_crc_after = adv_editor_ext::crc32_bytes(blob.data(), blob.size());
                 if (!had_res_before || blob.size() != res_size_before || res_crc_after != res_crc_before)
-                    send_editor_blob(adv_editor_ext::BLOB_RESOURCE, blob);
+                    broadcast_resource_blob_from_native_edit(blob);
             }
             if (tf) {
                 std::vector<uint8_t> tf_after;
@@ -2675,7 +2681,7 @@ static void SK_THISCALL h_Redo(void* hist)
             if (serialize_authoritative_resource_for_broadcast(data, blob)) {
                 uint32_t res_crc_after = adv_editor_ext::crc32_bytes(blob.data(), blob.size());
                 if (!had_res_before || blob.size() != res_size_before || res_crc_after != res_crc_before)
-                    send_editor_blob(adv_editor_ext::BLOB_RESOURCE, blob);
+                    broadcast_resource_blob_from_native_edit(blob);
             }
             if (tf) {
                 std::vector<uint8_t> tf_after;
@@ -2974,8 +2980,8 @@ static void dispatch_editor_message(uint8_t from, uint8_t kind, net::Reader& r)
         if (!g_blob_assembler.push(stream_owner, chunk, assembled))
             return;
         uint8_t bkind = chunk.blob_kind;
-        if (is_ed_leader() && bkind == adv_editor_ext::BLOB_RESOURCE && chunk.has_base_rev &&
-            chunk.base_rev != g_host.state.rev) {
+        if (is_ed_leader() && bkind == adv_editor_ext::BLOB_RESOURCE &&
+            g_host.is_stale_resource_blob(from, me, chunk.has_base_rev, chunk.base_rev)) {
             H->log(M, SK_WARN,
                    "adv_editor: rejecting stale BLOB_RESOURCE from peer %u (base_rev=%u != host_rev=%u); resending snapshot",
                    (unsigned)from, chunk.base_rev, g_host.state.rev);

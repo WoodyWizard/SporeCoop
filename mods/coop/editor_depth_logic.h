@@ -132,6 +132,31 @@ inline Vec3 mirror_pos(Vec3 pos) { return {-pos.x, pos.y, pos.z}; }
 constexpr float kAxisWorldStep = 0.05f;
 constexpr float kMinAxisPx = 3.0f; // projected normal axis shorter than 3 px (denom < 9.0f) uses vertical fallback
 constexpr float kDefaultCubePpu = 300.0f;
+constexpr float kDefaultHitRadius = 14.0f;
+
+inline float cube_hit_radius(float span)
+{
+    if (!std::isfinite(span))
+        return kDefaultHitRadius;
+    return std::clamp(span * 0.65f + 6.0f, 12.0f, 36.0f);
+}
+
+inline float cube_ppu(float span, float half)
+{
+    if (!std::isfinite(span) || !std::isfinite(half) || span <= 1.0f || half <= 1e-4f)
+        return 0.0f;
+    return span / (2.0f * half);
+}
+
+inline bool hit_test_handle(float mx, float my, float sx, float sy, float hit_radius)
+{
+    if (!std::isfinite(mx) || !std::isfinite(my) || !std::isfinite(sx) || !std::isfinite(sy) ||
+        !std::isfinite(hit_radius) || hit_radius <= 0.0f)
+        return false;
+    float dx = mx - sx;
+    float dy = my - sy;
+    return (dx * dx + dy * dy) <= (hit_radius * hit_radius);
+}
 
 struct DragAxis {
     float dx_px = 0.0f;
