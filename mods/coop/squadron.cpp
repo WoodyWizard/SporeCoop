@@ -398,6 +398,16 @@ static bool is_escort_mirror(void* u)
     return it != g_escort_mirror_of.end() && it->second.serial != 0 && game::object_serial(u) == it->second.serial;
 }
 
+// Serial-checked erase so a retired escort ref never strips a newer escort mirror reusing the same address.
+static void forget_escort_mirror(const game::LiveRef& ref)
+{
+    if (!ref.p)
+        return;
+    auto it = g_escort_mirror_of.find(ref.p);
+    if (it != g_escort_mirror_of.end() && it->second.serial == ref.serial)
+        g_escort_mirror_of.erase(it);
+}
+
 static void relay_escort_mirror_hit(void* u, void* att_ufo, void* attacker_combat, float dmg, int type,
                                     const float* dir);
 
@@ -1863,7 +1873,9 @@ static constexpr uint8_t kEscortHitTag = 0xFF;
 
 static void relay_escort_mirror_hit(void* u, void* att_ufo, void* attacker_combat, float dmg, int type, const float* dir)
 {
-    if (!g_escort_sync_fix || type == 10 || !C.sess || !C.sess->connected())
+    if (!g_escort_sync_fix || type == 10 || !C.sess || !C.sess->connected() || !is_escort_mirror(u))
+        return;
+    if (F<int>(u, kState) == 2)
         return;
     auto it = g_escort_mirror_of.find(u);
     if (it == g_escort_mirror_of.end())
@@ -2062,8 +2074,13 @@ static void apply_pending_escorts(void*)
             em.rot = item.rot;
             em.seen = b.rx_at;
             void* u = game::live(em.ref);
-            if (em.ref && (!u || F<int>(u, kState) == 2)) {
-                g_escort_mirror_of.erase(em.ref.p);
+            if (em.ref && !u) {
+                forget_escort_mirror(em.ref);
+                em.ref = {};
+            } else if (em.ref && u && F<int>(u, kState) == 2) {
+                // Keep dying mirror in g_escort_mirror_of (and g_released_ufos) until freed so ufo_save_start still strips it.
+                if (em.ref.serial)
+                    g_released_ufos.insert(em.ref.serial);
                 em.ref = {};
                 u = nullptr;
             }
@@ -2091,8 +2108,9 @@ static void apply_pending_escorts(void*)
         for (auto it = g_escort_mirrors.begin(); it != g_escort_mirrors.end();) {
             if ((it->first >> 16) == origin && !seen.count(it->first)) {
                 if (it->second.ref) {
-                    g_escort_mirror_of.erase(it->second.ref.p);
-                    if (void* u = game::live(it->second.ref))
+                    void* u = game::live(it->second.ref);
+                    forget_escort_mirror(it->second.ref);
+                    if (u)
                         destroy_mirror(u, false);
                 }
                 it = g_escort_mirrors.erase(it);
@@ -2181,12 +2199,12 @@ static void escort_tick(double now)
         auto& em = it->second;
         void* u = game::live(em.ref);
         if (em.ref && !u) {
-            g_escort_mirror_of.erase(em.ref.p);
+            forget_escort_mirror(em.ref);
             em.ref = {};
         }
         if (!cur_w || em.place != cur_w || now - em.seen > 2.5) {
             if (em.ref) {
-                g_escort_mirror_of.erase(em.ref.p);
+                forget_escort_mirror(em.ref);
                 if (u)
                     destroy_mirror(u, false);
             }
@@ -2208,6 +2226,13 @@ static void escort_tick(double now)
             F<uint8_t>(u, kInvincible) = 0;
         }
         ++it;
+    }
+    // Prune dead escort mirror entries (e.g. dying mirrors once their death animation finishes and Spore frees them).
+    for (auto it = g_escort_mirror_of.begin(); it != g_escort_mirror_of.end();) {
+        if (!game::ufo_listed(it->first) || game::object_serial(it->first) != it->second.serial)
+            it = g_escort_mirror_of.erase(it);
+        else
+            ++it;
     }
     if (cur_w != g_escort_sent_world) {
         g_escort_sent_world = cur_w;

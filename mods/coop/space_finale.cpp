@@ -30,6 +30,7 @@
 #include "modes.h"
 #include "own_world.h"
 #include "space_ext.h"
+#include "space_map.h"
 #include "space_rivals.h"
 #include "spacecoop.h"
 #include "sporekit_game.hpp"
@@ -253,7 +254,7 @@ static void evaluate()
     uint32_t star = 0;
     float dist = 0;
     int ctx = context();
-    if (spaceext::in_space() && ctx >= 0) {
+    if (spaceext::in_space() && !own_world::space_other() && ctx >= 0) {
         float p[2];
         void* core = core_record();
         void* act = active_star_record();
@@ -323,9 +324,10 @@ static void __cdecl h_Enter()
         return;
     }
     bool before = has_flag(kFlagEnteredCore);
+    bool other_save = own_world::space_other();
     // BUG-1680 / BUG-1681: check both unified Space Rivals intent (survives Host-in-Editor/GA) and legacy spaceext::rivals().
     bool is_rivals = spacerivals::stage_rivals_wanted() || spaceext::rivals();
-    if (!before && !g_go && !g_alone && !is_rivals) {
+    if (!before && !other_save && !g_go && !g_alone && !is_rivals) {
         auto miss = missing();
         if (!miss.empty()) {
             g_blocked++;
@@ -344,9 +346,9 @@ static void __cdecl h_Enter()
     }
     g_go = false;
     bool with = g_waiting || (g_waited_all && g_waited_fix) || !g_reached_by.empty();
-    g_waiting = g_waited_all = false;
+    g_waiting = g_waited_all = g_alone = false;
     o_Enter();
-    if (!before && has_flag(kFlagEnteredCore)) {
+    if (!before && !other_save && has_flag(kFlagEnteredCore)) {
         g_entries++;
         if (with)
             g_entries_with++;
@@ -527,11 +529,14 @@ static void reward_tick(double now)
     }
     std::string from;
     bool other_save = g_own_save_fix && own_world::space_other(); // BUG-1415: a partner's entry is the co-op galaxy's
+    if (other_save) {
+        if (!g_reached_by.empty() && !(g_flags & F_ENTERED))
+            g_reward_other_save++;
+        return;
+    }
     for (auto& [id, n] : g_reached_by)
-        if (id != spaceext::my_id() && !other_save)
+        if (id != spaceext::my_id())
             from = n;
-    if (other_save && !g_reached_by.empty() && !(g_flags & F_ENTERED))
-        g_reward_other_save++;
     if (from.empty() && g_flags & F_ENTERED && !g_entries)
         from = spaceext::tr("Your crew", "Ваш экипаж");
     if (!from.empty())
@@ -663,8 +668,30 @@ static void fly_tick(double now)
 }
 
 // ---------------- network ----------------
+static bool peer_in_session_space(uint8_t from)
+{
+    if (!spaceext::is_host() || from == 0)
+        return true;
+    if (own_world::peer_elsewhere(from))
+        return false;
+    if (spaceext::ctx().peer_mode) {
+        uint32_t pm = spaceext::ctx().peer_mode(from);
+        if (pm != modes::kSpace)
+            return false;
+    }
+    if (!is_rivals_mode()) {
+        const spacemap::Roster* hr = spacemap::roster_of(0);
+        const spacemap::Roster* pr = spacemap::roster_of(from);
+        if (hr && pr && hr->home_planet && pr->home_planet && hr->home_planet != pr->home_planet)
+            return false;
+    }
+    return true;
+}
+
 static void send_state()
 {
+    if (own_world::space_other())
+        return;
     net::Writer w;
     wire::space_finale::State{g_zone, g_flags, g_star, g_prev, (float)g_dist}.write(w);
     spaceext::send(K_STATE, w);
@@ -674,6 +701,20 @@ static void send_state()
 
 static void on_message(uint8_t kind, uint8_t from, net::Reader& r)
 {
+    if (own_world::space_other()) {
+        if (g_own_save_fix && !(g_flags & F_ENTERED)) {
+            if (kind == K_REACHED) {
+                g_reward_other_save++;
+            } else if (kind == K_STATE) {
+                wire::space_finale::State msg;
+                if (msg.read(r) && (msg.flags & F_ENTERED))
+                    g_reward_other_save++;
+            }
+        }
+        return;
+    }
+    if (!peer_in_session_space(from))
+        return;
     std::string who = spaceext::name_of(from);
     if (kind == K_STATE) {
         wire::space_finale::State msg;
@@ -747,7 +788,8 @@ static void tick(double now)
     if (g_fly.star || g_waiting || g_enter_at || g_alone)
         cancel_together_in_rivals();
     evaluate();
-    if (spaceext::connected() && (g_zone != g_sent_zone || g_flags != g_sent_flags || now >= g_next_send)) {
+    if (spaceext::connected() && !own_world::space_other() &&
+        (g_zone != g_sent_zone || g_flags != g_sent_flags || now >= g_next_send)) {
         send_state();
         g_next_send = now + 3;
     }
@@ -755,7 +797,7 @@ static void tick(double now)
     if (g_waiting) {
         void* core = core_record();
         if (!core || active_star_record() != core || g_flags & F_ENTERED) {
-            g_waiting = g_waited_all = false;
+            g_waiting = g_waited_all = g_alone = false;
         } else if ((g_alone || missing().empty()) && !busy()) {
             g_enter_at = now; // everybody is here (or "Enter now"): open it
             g_waited_all = !g_alone;
@@ -763,9 +805,10 @@ static void tick(double now)
         }
     }
     if (g_enter_at && now >= g_enter_at) {
-        if (has_flag(kFlagEnteredCore) || active_star_record() != core_record() || now > g_enter_at + 30)
+        if (has_flag(kFlagEnteredCore) || active_star_record() != core_record() || now > g_enter_at + 30) {
             g_enter_at = 0; // done, left, or gave up
-        else if (in_core_system() && !busy()) {
+            g_alone = false;
+        } else if (in_core_system() && !busy()) {
             g_enter_at = 0;
             H->run_outside_frame(enter_now, nullptr);
         }
@@ -790,12 +833,19 @@ static void session_end()
     g_core = 0;
     g_core_epoch = 0;
     g_core_scan = 0;
+    g_zone = Z_NONE;
+    g_flags = 0;
+    g_star = g_prev = 0;
+    g_dist = 0.f;
     g_waiting = g_alone = g_go = g_waited_all = false;
     g_enter_at = 0;
     g_reward_next = 0;
     g_reward_fails = 0;
+    g_reward_held = false;
+    g_reward_held_world = 0;
     g_fly = Fly();
     g_sent_zone = g_sent_flags = 0xFF;
+    g_next_eval = g_next_send = 0;
 }
 
 LIFECYCLE_HOOK("space_finale.world", lifecycle::kWorldChange, -35,
@@ -803,6 +853,17 @@ LIFECYCLE_HOOK("space_finale.world", lifecycle::kWorldChange, -35,
                    g_core = 0;
                    g_core_epoch = 0;
                    g_core_scan = 0;
+                   g_zone = Z_NONE;
+                   g_flags = 0;
+                   g_star = g_prev = 0;
+                   g_dist = 0.f;
+                   g_waiting = g_alone = g_go = g_waited_all = false;
+                   g_enter_at = 0;
+                   g_fly = Fly();
+                   g_reward_next = 0;
+                   g_reward_fails = 0;
+                   g_sent_zone = g_sent_flags = 0xFF;
+                   g_next_eval = g_next_send = 0;
                },
                true);
 

@@ -31,6 +31,7 @@
 #include "player_life.h"
 #include "space_ext.h"
 #include "space_logic.h"
+#include "space_rivals.h"
 #include "sporekit_game.hpp"
 #include "space_kept.h"
 #include "kept_disk.h"
@@ -155,12 +156,13 @@ static void SK_THISCALL h_AddProgress(void* mgr, int event_id, int delta)
 {
     o_Progress(mgr, event_id, delta);
     if (g_applying_progress || spaceext::applying_remote_action() || !g_coop_badges_fix || !spaceext::in_space() ||
-        !spaceext::connected() || spaceext::rivals() || own_world::space_other() || delta <= 0 ||
-        !spacelogic::is_syncable_badge_event((uint32_t)event_id) || mgr != manager())
+        !spaceext::connected() || spaceext::rivals() || spacerivals::active() || own_world::space_other() ||
+        delta <= 0 || !spacelogic::is_syncable_badge_event((uint32_t)event_id) || mgr != manager())
         return;
+    int clamped = std::min(delta, 25);
     net::Writer w;
     w.u32((uint32_t)event_id);
-    w.u32((uint32_t)delta);
+    w.u32((uint32_t)clamped);
     spaceext::send(K_BADGE_PROGRESS, w);
     g_prog_tx++;
 }
@@ -174,11 +176,30 @@ static int rank()
 // ---- host: the badges kept per player (spaceext::kept_key: its rejoin token, BUG-1107), space_kept.h (C5) ----
 static uint32_t g_tables, g_sent_back, g_done;
 static spacekept::KeptStore<Badges> g_store;
+struct BadgeRate {
+    double window_start = 0.0;
+    int sum = 0;
+};
+static std::map<std::pair<uint8_t, uint32_t>, BadgeRate> g_badge_rate;
+constexpr int kMaxBadgeProgressDelta = 25;
+constexpr double kBadgeRateWindowSecs = 10.0;
+constexpr int kBadgeRateMaxPerWindow = 25;
+
 // BUG-1833: a leave and a new join can reuse the same id before tick() sees it missing.
 // Cancel retries to that slot immediately, keeping the original player's saved state.
-PLAYER_STATE("space_badges_kept",
-             [](uint8_t id) { g_store.leave(id); },
-             [](uint8_t id) -> size_t { return g_store.bound(id); });
+PLAYER_STATE(
+    "space_badges_kept",
+    [](uint8_t id) {
+        g_store.leave(id);
+        std::erase_if(g_badge_rate, [id](const auto& kv) { return kv.first.first == id; });
+    },
+    [](uint8_t id) -> size_t {
+        size_t rc = 0;
+        for (const auto& [k, _] : g_badge_rate)
+            if (k.first == id)
+                rc++;
+        return g_store.bound(id) + rc;
+    });
 
 // E1 (BUG-1149): the kept badges also go into the per-player store on the host's disk (store.h, written with every
 // save of the game) and are read from it when the Space world opens: a guest's badges and rank come back the next
@@ -451,9 +472,24 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
 {
     if (kind == K_BADGE_PROGRESS) {
         int event_id = (int)r.u32(), delta = (int)r.u32();
-        if (!r.ok() || !g_coop_badges_fix || !spaceext::space_open() || spaceext::rivals() || own_world::space_other() ||
-            delta <= 0 || delta > 1000 || !spacelogic::is_syncable_badge_event((uint32_t)event_id) || !o_Progress)
+        if (!r.ok() || !g_coop_badges_fix || !spaceext::space_open() || spaceext::rivals() || spacerivals::active() ||
+            own_world::space_other() || (spaceext::is_host() && origin != 0 && own_world::peer_elsewhere(origin)) ||
+            delta <= 0 || delta > kMaxBadgeProgressDelta || !spacelogic::is_syncable_badge_event((uint32_t)event_id) ||
+            !o_Progress)
             return;
+        double now = H ? H->time_seconds() : 0.0;
+        std::pair<uint8_t, uint32_t> rk{origin, (uint32_t)event_id};
+        auto rit = g_badge_rate.find(rk);
+        if (rit == g_badge_rate.end() && g_badge_rate.size() >= 256)
+            return;
+        BadgeRate& br = g_badge_rate[rk];
+        if (now - br.window_start >= kBadgeRateWindowSecs || br.window_start <= 0.0) {
+            br.window_start = now;
+            br.sum = 0;
+        }
+        if (br.sum + delta > kBadgeRateMaxPerWindow)
+            return;
+        br.sum += delta;
         g_pending_badge_prog.push(spaceext::world_epoch(), {event_id, delta}, kPendingBadgeProgMax);
         maybe_schedule_badge_progress();
         return;
@@ -502,6 +538,7 @@ static void on_session_end()
     g_badge_prog_queued = false;
     g_pending_kept = {};
     g_kept_apply_queued = false;
+    g_badge_rate.clear();
 }
 
 static std::string status()

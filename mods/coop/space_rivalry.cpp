@@ -274,6 +274,29 @@ static void add_money(int d)
         skg::thiscall<void>(a_AddMoney, emp, d); // clamps to 0..99 999 999
 }
 
+struct PendingHostMoney {
+    uint32_t epoch = 0;
+    int delta = 0;
+};
+struct PendingSetMoney {
+    uint32_t epoch = 0;
+    uint8_t have = 0;
+    int v = 0;
+};
+static std::vector<PendingHostMoney> g_pending_host_money;
+static std::vector<PendingSetMoney> g_pending_set_money;
+static bool g_money_task_scheduled = false;
+static void schedule_pending_money();
+
+static void queue_host_money_delta(int delta)
+{
+    if (!delta)
+        return;
+    if (g_pending_host_money.size() < 64)
+        g_pending_host_money.push_back({spaceext::world_epoch(), delta});
+    schedule_pending_money();
+}
+
 static std::pair<std::string, std::string> key(const std::string& a, const std::string& b)
 {
     return a < b ? std::make_pair(a, b) : std::make_pair(b, a);
@@ -455,7 +478,7 @@ static std::string host_apply(uint8_t action, uint8_t origin, uint8_t target, bo
             int n = (int)std::max<size_t>(1, roster().size());
             g_split_total = *m;
             g_split_share = *m / n;
-            add_money(-(n - 1) * g_split_share);
+            queue_host_money_delta(-(n - 1) * g_split_share);
             g_split_seq++;
             g_splits++;
             spaceext::set_rivals(true);
@@ -491,7 +514,7 @@ static std::string host_apply(uint8_t action, uint8_t origin, uint8_t target, bo
             }
             if (g_money_range_fix)
                 sum = net::money_sum(credits.begin(), credits.end());
-            add_money(sum);
+            queue_host_money_delta(sum);
             g_merge_seq++;
             g_merges++;
             spaceext::set_rivals(false);
@@ -532,6 +555,8 @@ static std::string host_apply(uint8_t action, uint8_t origin, uint8_t target, bo
         }
         return "";
     }
+    if (spacerivals::active() || spacerivals::stage_rivals_wanted())
+        return "managed by Rivals mode";
     if (!spaceext::rivals())
         return "not in rivals mode";
     std::string a = spaceext::name_of(origin), b = spaceext::name_of(target);
@@ -696,6 +721,70 @@ static void apply_pending_money()
     }
 }
 
+static void apply_pending_money_task(void*)
+{
+    g_money_task_scheduled = false;
+    uint32_t cur_ep = spaceext::world_epoch();
+    if (!g_pending_host_money.empty()) {
+        auto hq = std::move(g_pending_host_money);
+        g_pending_host_money.clear();
+        if (spaceext::connected() && spaceext::is_host() && spaceext::in_space()) {
+            for (const auto& item : hq) {
+                if (item.epoch == cur_ep)
+                    add_money(item.delta);
+            }
+        }
+    }
+    if (!g_pending_set_money.empty()) {
+        auto sq = std::move(g_pending_set_money);
+        g_pending_set_money.clear();
+        for (const auto& s : sq) {
+            if (!spaceext::connected() || spaceext::is_host() || !spaceext::rivals() || s.epoch != cur_ep)
+                continue;
+            int* m = money_ptr();
+            bool adopted = g_adopt_fix && s.have == spacelogic::kSetAdopted;
+            if (!m || (g_win.known && !adopted))
+                continue;
+            if (own_save()) {
+                g_own_save_skips++;
+                continue;
+            }
+            if (adopted) {
+                if (s.v != *m)
+                    add_money(s.v - *m);
+                g_adopted++;
+                spaceext::notice(
+                    spaceext::tr("The host gave you your stored budget: ", "Хост вернул вам ваш сохранённый бюджет: ") +
+                    std::to_string(*m));
+            } else if (s.have == 2) {
+                if (s.v != *m)
+                    add_money(s.v - *m);
+                g_newcomers++;
+                spaceext::notice(spaceext::tr("Rivals mode: your own empire starts with a budget of ",
+                                              "Режим соперников: ваша империя начинает с бюджетом ") +
+                                 std::to_string(*m));
+            } else if (s.have && s.v != *m) {
+                add_money(s.v - *m);
+                g_restored++;
+                spaceext::notice(spaceext::tr("Your own budget is back: ", "Ваш бюджет восстановлен: ") +
+                                 std::to_string(*m));
+            }
+            g_win.known = true;
+            g_win.applied = cur_ep;
+        }
+    }
+    if (g_split_pending || g_merge_pending)
+        apply_pending_money();
+}
+
+static void schedule_pending_money()
+{
+    if (!g_money_task_scheduled && H) {
+        g_money_task_scheduled = true;
+        H->run_outside_frame(apply_pending_money_task, nullptr);
+    }
+}
+
 static void on_state(net::Reader& r)
 {
     wire::space_rivalry::State st;
@@ -772,7 +861,7 @@ static void on_state(net::Reader& r)
             g_merge_credit = have_credit ? credit : 0;
         }
     }
-    apply_pending_money(); // at once: before shared.cpp's next total overwrites the money
+    schedule_pending_money(); // deferred out of Present before shared.cpp's next total overwrites money
 }
 
 static void apply_pending_pvp_hits(void*)
@@ -870,6 +959,9 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
             on_state(r);
         break;
     case K_REQ: {
+        // Unified Space Rivals manages all player relations (incl. 60s BreakAlly countdown) in rivals.cpp.
+        if (spacerivals::active() || spacerivals::stage_rivals_wanted())
+            break;
         wire::space_rivalry::Req m;
         if (m.read(r) && spaceext::is_host()) {
             std::string e = host_apply(m.action, origin, m.target);
@@ -965,26 +1057,9 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
             g_own_save_skips++;
             break;
         }
-        if (adopted) {
-            if (v != *m)
-                add_money(v - *m);
-            g_adopted++;
-            spaceext::notice(spaceext::tr("The host gave you your stored budget: ", "Хост вернул вам ваш сохранённый бюджет: ") +
-                             std::to_string(*m));
-        } else if (have == 2) { // BUG-1029: new to this Rivals session
-            if (v != *m)
-                add_money(v - *m);
-            g_newcomers++;
-            spaceext::notice(spaceext::tr("Rivals mode: your own empire starts with a budget of ",
-                                          "Режим соперников: ваша империя начинает с бюджетом ") +
-                             std::to_string(*m));
-        } else if (have && v != *m) {
-            add_money(v - *m);
-            g_restored++;
-            spaceext::notice(spaceext::tr("Your own budget is back: ", "Ваш бюджет восстановлен: ") + std::to_string(*m));
-        }
-        g_win.known = true;
-        g_win.applied = spaceext::world_epoch();
+        if (g_pending_set_money.size() < 16)
+            g_pending_set_money.push_back({spaceext::world_epoch(), have, v});
+        schedule_pending_money();
         break;
     }
     case K_MERGE_FIX: {
@@ -1261,8 +1336,8 @@ static void tick(double now)
                 adopt_send(it->first, it->second.v);
             it = it->second.on ? std::next(it) : g_adopt.erase(it);
         }
-    if (g_split_pending || g_merge_pending)
-        apply_pending_money();
+    if (g_split_pending || g_merge_pending || !g_pending_host_money.empty() || !g_pending_set_money.empty())
+        schedule_pending_money();
     // a guest in a freshly loaded world (a rejoin loads the host's save): ask the host for its budget
     bool sp = money_ptr() != nullptr;
     if (sp && !g_was_in_space) {
@@ -1276,7 +1351,8 @@ static void tick(double now)
         g_win.applied = spaceext::world_epoch();
     if (spaceext::is_host())
         g_win.known = true;
-    else if (spaceext::rivals() && sp && !g_win.known && !g_split_pending && now - g_last_ask > 2.0 && !own_save()) {
+    else if (spaceext::rivals() && sp && !g_win.known && !g_split_pending && g_pending_set_money.empty() &&
+             now - g_last_ask > 2.0 && !own_save()) {
         spaceext::send(K_ASK, net::Writer());
         g_last_ask = now;
     }
@@ -1338,6 +1414,8 @@ static void session_end()
     g_merge_credit_of.clear();
     g_merge_fix_pending.clear();
     g_pending_merge_fixes.clear();
+    g_pending_host_money.clear();
+    g_pending_set_money.clear();
     g_roster.clear();
     g_hold_set_until = 0;
     g_rivals_sync_pending = false;
@@ -1636,6 +1714,8 @@ LIFECYCLE_HOOK("space_rivalry.world", lifecycle::kWorldChange, -34,
                [](const lifecycle::Ctx& c) {
                    g_merge_fix_pending.clear();
                    g_pending_merge_fixes.clear();
+                   g_pending_host_money.clear();
+                   g_pending_set_money.clear();
                    if (c.to_stage >= 0 && c.to_stage != stage_epoch::index_of(modes::kSpace)) {
                        spaceext::set_rivals(false);
                        g_kept_rivals = false;

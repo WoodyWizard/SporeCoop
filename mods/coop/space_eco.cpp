@@ -934,6 +934,18 @@ static void owed_tick(double now)
     g_owed.erase(it);
 }
 
+static std::set<uint32_t> g_pending_initial;
+static bool g_eco_apply_queued = false;
+static void flush_eco_apply_task(void*);
+
+static void schedule_eco_apply()
+{
+    if (!g_eco_apply_queued && H) {
+        g_eco_apply_queued = true;
+        H->run_outside_frame(flush_eco_apply_task, nullptr);
+    }
+}
+
 static void on_eco(const we::Eco& m)
 {
     g_rx++;
@@ -942,7 +954,6 @@ static void on_eco(const we::Eco& m)
     note_synced_planet(m.planet);
     keep(m);
     double now = H ? H->time_seconds() : 0.0;
-    double since = g_pending_since.count(m.planet) ? g_pending_since[m.planet] : now;
     bool bulk_sync = true;
     void* p = active_planet();
     void* rec = record_of(p);
@@ -951,11 +962,9 @@ static void on_eco(const we::Eco& m)
         size_t incoming = m.plants.size() + m.animals.size();
         bulk_sync = have_p.empty() && have_a.empty() && incoming > 3u;
     }
-    if (try_apply(m, now, since, bulk_sync)) {
-        g_pending.erase(m.planet);
-        g_pending_since.erase(m.planet);
-        g_pending_bulk.erase(m.planet);
-    } else if (g_pending.count(m.planet) || g_pending.size() < kPendingMax) {
+    // Defer try_apply (which fires native player_flag=1 UI banners/chimes and spawns herds) out of Present.
+    if (g_pending.count(m.planet) || g_pending.size() < kPendingMax) {
+        bool was_pending = g_pending.count(m.planet) != 0;
         g_pending[m.planet] = m;
         if (!g_pending_since.count(m.planet))
             g_pending_since[m.planet] = now;
@@ -963,7 +972,9 @@ static void on_eco(const we::Eco& m)
             g_pending_bulk.insert(m.planet);
         else
             g_pending_bulk.erase(m.planet);
-        g_pend++;
+        if (!was_pending)
+            g_pending_initial.insert(m.planet);
+        schedule_eco_apply();
     }
 }
 
@@ -1173,7 +1184,8 @@ static void resend_tick()
             it = g_resend_q.erase(it);
             continue;
         }
-        if (spaceext::ctx().sess && spaceext::ctx().sess->pending_to(peer) > 256u * 1024u) {
+        // pending_to() returns reliable message count, not bytes.
+        if (spaceext::ctx().sess && spaceext::ctx().sess->pending_to(peer) > 256u) {
             ++it;
             continue;
         }
@@ -1389,6 +1401,7 @@ static void clear_all()
     g_pending.clear();
     g_pending_since.clear();
     g_pending_bulk.clear();
+    g_pending_initial.clear();
     g_partner_star.clear();
     g_owed.clear();
     g_owed_since = 0;
@@ -1405,24 +1418,17 @@ static void clear_all()
     g_eradicate_queued = false;
 }
 
-static void tick(double now)
+static void flush_eco_apply_task(void*)
 {
-    if (now - g_last_tick < kTick)
-        return;
-    g_last_tick = now;
-    uint32_t ep = spaceext::world_epoch();
-    if (ep != g_epoch) { // another Space world: its planets are other planets
-        clear_all();
-        g_epoch = ep;
-    }
+    g_eco_apply_queued = false;
     if (!g_fix || !spaceext::connected())
         return;
-    // BUG-1736: clear g_done[pid] whenever leaving a planet so revisited terrain pointers never suffer ABA.
+    uint32_t ep = spaceext::world_epoch();
+    if (ep != g_epoch)
+        return;
+    double now = H ? H->time_seconds() : 0.0;
     uint32_t cur_place = spaceext::in_space() ? my_place() : 0;
     uint32_t cur_pid = (cur_place & 0x40000000u) ? (cur_place & 0x3FFFFFFFu) : 0;
-    if (g_last_active_planet && g_last_active_planet != cur_pid)
-        g_done.erase(g_last_active_planet);
-    g_last_active_planet = cur_pid;
     // BUG-1731 / BUG-1785 (SPACE-17): drain queued off-planet and live cur_pid Species Eradicator removals.
     if (spaceext::in_space() && !g_pending_erad_by_planet.empty()) {
         for (auto it = g_pending_erad_by_planet.begin(); it != g_pending_erad_by_planet.end();) {
@@ -1432,10 +1438,7 @@ static void tick(double now)
                         PendingEradicate pe{cur_pid, {k.v[0], k.v[1], k.v[2]}};
                         g_pending_eradicates.push(ep, pe, kPendingEradicateMax);
                     }
-                    if (!g_eradicate_queued && H) {
-                        g_eradicate_queued = true;
-                        H->run_outside_frame(flush_eradicates, nullptr);
-                    }
+                    flush_eradicates(nullptr);
                     it = g_pending_erad_by_planet.erase(it);
                 } else {
                     ++it;
@@ -1456,29 +1459,57 @@ static void tick(double now)
             }
         }
     }
-    send_tick(now);
     for (auto it = g_pending.begin(); it != g_pending.end();) {
         double since = g_pending_since.count(it->first) ? g_pending_since[it->first] : now;
         bool bulk = g_pending_bulk.count(it->first) != 0;
+        bool initial = g_pending_initial.erase(it->first) != 0;
         if (try_apply(it->second, now, since, bulk)) {
-            g_pend_applied++;
+            if (!initial)
+                g_pend_applied++;
             g_pending_since.erase(it->first);
             g_pending_bulk.erase(it->first);
             it = g_pending.erase(it);
-        } else
+        } else {
+            if (initial)
+                g_pend++;
             ++it;
+        }
     }
-    resend_tick();
     if (spaceext::in_space()) {
         owed_tick(now);
         entry_sync_tick(now);
     }
 }
 
+static void tick(double now)
+{
+    if (now - g_last_tick < kTick)
+        return;
+    g_last_tick = now;
+    uint32_t ep = spaceext::world_epoch();
+    if (ep != g_epoch) { // another Space world: its planets are other planets
+        clear_all();
+        g_epoch = ep;
+    }
+    if (!g_fix || !spaceext::connected())
+        return;
+    // BUG-1736: clear g_done[pid] whenever leaving a planet so revisited terrain pointers never suffer ABA.
+    uint32_t cur_place = spaceext::in_space() ? my_place() : 0;
+    uint32_t cur_pid = (cur_place & 0x40000000u) ? (cur_place & 0x3FFFFFFFu) : 0;
+    if (g_last_active_planet && g_last_active_planet != cur_pid)
+        g_done.erase(g_last_active_planet);
+    g_last_active_planet = cur_pid;
+    send_tick(now);
+    resend_tick();
+    if (!g_pending.empty() || !g_pending_erad_by_planet.empty() || spaceext::in_space())
+        schedule_eco_apply();
+}
+
 // a session's lists (mod state only): they belong to the session that sent them
 SESSION_STATE("space_eco", nullptr, clear_all, []() -> size_t {
-    return g_kept.size() + g_pending.size() + g_pending_bulk.size() + g_partner_star.size() + g_owed.size() +
-           g_spot_list.size() + g_done.size() + g_partner_synced_planet.size() + (g_dirty_place ? 1 : 0);
+    return g_kept.size() + g_pending.size() + g_pending_bulk.size() + g_pending_initial.size() +
+           g_partner_star.size() + g_owed.size() + g_spot_list.size() + g_done.size() +
+           g_partner_synced_planet.size() + (g_dirty_place ? 1 : 0);
 });
 
 static std::string status()

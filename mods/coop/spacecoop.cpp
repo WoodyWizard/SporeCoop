@@ -95,6 +95,7 @@ struct ActiveMapEvent {
     MapEventInfo info;
     uint32_t source_planet = 0;
     double updated_at = 0.0;
+    uint32_t eco_species = 0;
 };
 static std::unordered_map<uint64_t, ActiveMapEvent> g_partner_events;
 static std::unordered_map<void*, uint32_t> g_local_eco_disasters; // local active eco-disaster mission -> place
@@ -1449,9 +1450,63 @@ static uint16_t count_planet_raiders()
     return ctx.n;
 }
 
+// Binary-verified SporeApp.exe eco-disaster mission nouns & fields (BUG-2048):
+// cMissionEradicate (0x02F99994): +0x1F0 == 0x389683F8 (eco type), +0x1F8 max, +0x208 kills, +0x220 herds
+// cMissionBiosphere (0x0437444B): +0x204 max, +0x208 kills
+static constexpr uint32_t kMissionEradicateNoun = 0x02F99994u;
+static constexpr uint32_t kMissionEradicateEcoType = 0x389683F8u;
+static constexpr uint32_t kMissionBiosphereNoun = 0x0437444Bu;
+
+static uint32_t safe_mission_noun(void* m)
+{
+    if (!m || !skg::readable(m, 4))
+        return 0u;
+    void* vt = *(void**)m;
+    if (!vt || !skg::readable(vt, 0x24))
+        return 0u;
+    return game::noun_id(m);
+}
+
+static bool is_eco_disaster_mission(void* m)
+{
+    uint32_t nid = safe_mission_noun(m);
+    if (nid == kMissionBiosphereNoun)
+        return true;
+    if (nid == kMissionEradicateNoun)
+        return skg::readable(m, 0x1F4) && F<uint32_t>(m, 0x1F0) == kMissionEradicateEcoType;
+    return false;
+}
+
+static uint32_t eco_mission_species(void* m)
+{
+    if (!m || !skg::readable(m, 0x17C))
+        return 0u;
+    uint32_t inst = F<uint32_t>(m, 0x170); // cMission::mSpeciesKey.instanceID
+    return inst == 0xFFFFFFFFu ? 0u : inst;
+}
+
+static uint16_t eco_mission_remaining(void* m)
+{
+    uint32_t nid = safe_mission_noun(m);
+    int32_t max_n = 0, kills = 0;
+    if (nid == kMissionEradicateNoun && skg::readable(m, 0x20C)) {
+        max_n = F<int32_t>(m, 0x1F8);
+        kills = F<int32_t>(m, 0x208);
+    } else if (nid == kMissionBiosphereNoun && skg::readable(m, 0x20C)) {
+        max_n = F<int32_t>(m, 0x204);
+        kills = F<int32_t>(m, 0x208);
+    } else {
+        return 0u;
+    }
+    int32_t rem = max_n - kills;
+    if (rem <= 0)
+        return 0u;
+    return (uint16_t)std::min<int32_t>(rem, 999);
+}
+
 static uint16_t count_planet_infected(uint32_t species_inst)
 {
-    if (!species_inst || !in_space() || !a_Context || cdecl_call<int>(a_Context) != 0)
+    if (!in_space() || !a_Context || cdecl_call<int>(a_Context) != 0)
         return 0;
     struct CtxCount {
         uint32_t inst;
@@ -1462,7 +1517,9 @@ static uint16_t count_planet_infected(uint32_t species_inst)
             auto* c = (CtxCount*)up;
             if (noun != 0x018EB45Eu || !o || game::is_dead(o) || game::is_puppet(o))
                 return true;
-            if (game::species_instance(o) == c->inst && c->n < 999u)
+            if (!skg::readable(o, 0xB63) || F<uint8_t>(o, 0xB62) == 0)
+                return true; // cCreatureBase::mbIsDiseased (+0xB62)
+            if ((!c->inst || game::species_instance(o) == c->inst) && c->n < 999u)
                 c->n++;
             return true;
         },
@@ -1577,7 +1634,7 @@ static void SK_THISCALL h_SetState(void* m, int s)
         }
     }
     // BUG-2048: relay local eco-disaster event missions on own non-mirror colonies via K_RAID optional tail (event_kind = 1).
-    if (g_events_eco_ui_fix && !g_in_mission_sync && !is_adv && skg::readable(m, 0x134) && (F<uint32_t>(m, 0x130) & 1u)) {
+    if (g_events_eco_ui_fix && !g_in_mission_sync && !is_adv && is_eco_disaster_mission(m)) {
         uint32_t place = mission_place(m);
         if (!place) {
             uint32_t opid = mission_owner_pid(m);
@@ -1592,15 +1649,17 @@ static void SK_THISCALL h_SetState(void* m, int s)
         if (own_col && (s == 3 || s == 5 || s == 6 || s == 7)) {
             if (s == 3) {
                 g_local_eco_disasters[m] = place;
-                uint32_t sp_inst = skg::readable(m, 0x174) ? F<uint32_t>(m, 0x170) : 0u;
-                uint16_t rem = (a_Context && cdecl_call<int>(a_Context) == 0 &&
-                                active_planet_id_now() == (place & 0x3FFFFFFFu))
-                                   ? count_planet_infected(sp_inst)
-                                   : 0u;
+                uint32_t sp_inst = eco_mission_species(m);
+                uint16_t rem = 0u;
+                if (a_Context && cdecl_call<int>(a_Context) == 0 && active_planet_id_now() == (place & 0x3FFFFFFFu))
+                    rem = count_planet_infected(sp_inst);
+                if (rem == 0u)
+                    rem = eco_mission_remaining(m);
                 net::Writer w;
                 wire::space_core::Raid{place, 3}.write(w);
                 w.u8(1u); // event_kind: 1 = eco_disaster
                 w.u16(rem);
+                w.u32(sp_inst);
                 send(K_RAID, w);
             } else {
                 g_local_eco_disasters.erase(m);
@@ -1976,6 +2035,20 @@ static void tut_sync_apply_guest()
     }
 }
 
+static bool g_tut_sync_queued = false;
+static void tut_sync_apply_guest_task(void*)
+{
+    g_tut_sync_queued = false;
+    tut_sync_apply_guest();
+}
+static void schedule_tut_sync_apply()
+{
+    if (!g_tut_sync_queued && H) {
+        g_tut_sync_queued = true;
+        H->run_outside_frame(tut_sync_apply_guest_task, nullptr);
+    }
+}
+
 static void tut_sync_tick(double now)
 {
     if (!g_tut_drive_sync_fix || !in_space() || !connected())
@@ -1984,7 +2057,7 @@ static void tut_sync_tick(double now)
     // first also unlocks Interstellar Drive & starter tools for Host and other Guests in Space Together.
     if (g_tut_host_valid && now - g_tut_guest_last_apply >= 0.5) {
         g_tut_guest_last_apply = now;
-        tut_sync_apply_guest();
+        schedule_tut_sync_apply();
     }
     if (now - g_tut_last_poll < 0.25)
         return;
@@ -2195,7 +2268,8 @@ static void peer_replay_tick(double now)
             continue;
         }
         auto& pr = it->second;
-        if (C.sess->pending_to(peer) < 256u * 1024u) {
+        // pending_to() returns reliable message count, not bytes.
+        if (C.sess->pending_to(peer) < 256u) {
             for (int i = 0; i < 4 && !pr.star_gen.empty(); i++) {
                 send_star_gen_to(peer, pr.star_gen.front());
                 pr.star_gen.pop_front();
@@ -3799,162 +3873,28 @@ int give_spice(int n, uint8_t to)
 // ---------------- messages ----------------
 static void on_gift(uint8_t kind, uint8_t origin, const Key& k, int n);
 
-void on_message(uint8_t type, uint8_t from, net::Reader& r)
+struct PendingMissionMsg {
+    uint8_t origin = 0;
+    wire::space_core::Mission msg;
+};
+static spacelogic::EpochQueue<PendingMissionMsg> g_pending_missions;
+static bool g_missions_flush_queued = false;
+constexpr size_t kPendingMissionsMax = 64;
+
+static void flush_pending_missions_task(void*)
 {
-    if (type != net::MSG_SPACE || !g_ok)
+    g_missions_flush_queued = false;
+    auto items = g_pending_missions.take_if_epoch(spaceext::world_epoch());
+    if (items.empty() || !connected())
         return;
-    const uint8_t* body = r.cur();
-    size_t body_n = r.left();
-    uint8_t kind = r.u8(), origin = r.u8();
-    if (!r.ok())
-        return;
-    bool host = C.sess->role() == net::Role::Host;
-    if (!net::space_origin_ok(host, from, origin, kind, g_dir_table)) {
-        g_bad_origin++;
-        return;
-    }
-    if (host) { // relay to the other guests
-        net::Writer w;
-        w.raw(body, body_n);
-        // BUG-1730 / BUG-1736 / BUG-1769: relay ephemeral WC_PLAYER_FX and non-empty K_ESCORT_STATE poses (1..8)
-        // unreliably; keep K_ESCORT_STATE clears (0) and War escort hit sub-packets (0xFF) reliable.
-        bool unrel = (kind == K_WORLD_COMBAT && body_n >= 3 && body[2] == WC_PLAYER_FX) ||
-                     (kind == K_ESCORT_STATE && body_n >= 7 && body[6] > 0 && body[6] <= 8);
-        if (unrel) {
-            for (const auto& pl : C.sess->players())
-                if (pl.id != 0 && pl.id != from)
-                    C.sess->send_unreliable_to(pl.id, net::MSG_SPACE, w);
-        } else {
-            C.sess->broadcast_reliable(net::MSG_SPACE, w, from);
-        }
-    }
-    if (origin == C.sess->my_id())
-        return;
-    double now = H->time_seconds();
-    switch (kind) {
-    case K_DOWN: {
-        wire::space_core::Down msg;
-        if (!msg.read(r))
-            break;
-        bool ally = coop_bonuses_allowed() && spacerivals::can_jump_to_partner(origin);
-        uint8_t st = msg.state, secs = msg.secs;
-        if (st == 1) {
-            if (!ally)
-                break; // SP-12: do not alert non-ally rivals in Space Rivals
-            g_partner_down[origin] = now + secs;
-            if (C.notice) {
-                char b[200];
-                snprintf(b, sizeof b, i18n::tr("%s's ship is disabled: fly close to repair it"), name(origin).c_str());
-                C.notice(b);
-            }
-        } else {
-            bool was = g_partner_down.erase(origin) > 0;
-            if ((ally || (!g_rescue_button_fix && was)) && C.notice) {
-                char b[200];
-                snprintf(b, sizeof b,
-                         st == 2 ? i18n::tr("%s's ship is repaired") : i18n::tr("%s's ship was destroyed"),
-                         name(origin).c_str());
-                C.notice(b);
-            }
-        }
-        break;
-    }
-    case K_RAID: {
-        wire::space_core::Raid msg;
-        if (!msg.read(r))
-            break;
-        uint8_t event_kind = 0; // 0 = raid, 1 = eco_disaster
-        uint16_t remaining = 0;
-        if (g_events_eco_ui_fix && r.left() >= 1) {
-            event_kind = r.u8();
-            if (r.left() >= 2)
-                remaining = r.u16();
-        }
-        if (!spacerivals::can_jump_to_partner(origin))
-            break; // SP-12: never leak raid alerts or colony star coordinates to non-ally rivals
-        uint32_t place = msg.place;
-        uint8_t st = msg.state;
-        uint32_t pid = place & 0x3FFFFFFFu;
-        uint32_t sid = star_of(place);
-        uint8_t norm_kind = event_kind <= 1u ? event_kind : 0u;
-        uint64_t evk = map_event_key(origin, norm_kind, pid);
-        if (st == 3) {
-            g_raids_told++;
-            if (sid)
-                g_last_star[origin] = sid;
-            if (g_events_eco_ui_fix && sid) {
-                if (g_partner_events.size() < 64 || g_partner_events.count(evk))
-                    g_partner_events[evk] = {{origin, norm_kind, sid, pid, remaining}, pid, now};
-            }
-            char rb[200];
-            if (g_events_eco_ui_fix && norm_kind == 1u)
-                snprintf(rb, sizeof rb, spaceext::tr("%s's colony has an eco-disaster", "На колонии %s эко-катастрофа"),
-                         name(origin).c_str());
-            else
-                snprintf(rb, sizeof rb, i18n::tr("%s's colony is raided"), name(origin).c_str());
-            g_last_raid_text = rb;
-            if (C.notice)
-                C.notice(g_last_raid_text + i18n::tr(": jump there from the co-op window (coop.space jump)"));
-        } else {
-            g_partner_events.erase(evk);
-            if (C.notice) {
-                char b[200];
-                if (g_events_eco_ui_fix && norm_kind == 1u)
-                    snprintf(b, sizeof b,
-                             st == 5 ? spaceext::tr("%s's colony eco-disaster is resolved",
-                                                    "Эко-катастрофа на колонии %s устранена")
-                                     : spaceext::tr("%s's colony eco-disaster failed",
-                                                    "Эко-катастрофа на колонии %s провалена"),
-                             name(origin).c_str());
-                else
-                    snprintf(b, sizeof b,
-                             st == 5 ? i18n::tr("%s's colony is safe") : i18n::tr("%s's colony was plundered"),
-                             name(origin).c_str());
-                C.notice(b);
-            }
-        }
-        break;
-    }
-    case K_MISSION: {
-        wire::space_core::Mission msg;
-        if (!msg.read(r))
-            break; // cut: no notice, no tools
-        uint8_t tut_mask = 0;
-        if (spacelogic::is_tutorial_sync_mission_id(msg.mission_id, tut_mask)) {
-            // BUG-1559 / BUG-1648: accept tutorial sync from Host always, and from Guests in Space Together.
-            if (origin == 0 || !space_rivals_active()) {
-                g_tut_sync_rx++;
-                g_tut_host_mask = g_tut_host_valid ? (uint8_t)(g_tut_host_mask | tut_mask) : tut_mask;
-                g_tut_host_valid = true;
-                tut_sync_apply_guest();
-            }
-            break;
-        }
+    for (const auto& pm : items) {
+        uint8_t origin = pm.origin;
+        const auto& msg = pm.msg;
         if (!coop_bonuses_allowed() || spaceext::relation(C.sess->my_id(), origin) != spaceext::Relation::Ally)
-            break; // GD-20: mission tool cloning and cleanup are Space Together only
-        if (msg.mission_id == spacelogic::kColonizeTutorialId && !spaceext::rivals())
-            g_partner_colonize_tut_epoch = spaceext::world_epoch(); // BUG-1539
+            continue;
         if (g_mission_sync_fix && !space_rivals_active() && msg.owner_pol != 0 &&
             msg.owner_pol != 0xFFFFFFFFu && msg.owner_pol != player_pol()) {
-            double cooldown_sec = 300.0;
             uint8_t* mm = mission_mgr();
-            if (mm && skg::readable(mm, 0xE8)) {
-                uint32_t ms = F<uint32_t>(mm, 0xE4);
-                if (ms >= 1000u && ms <= 3600000u)
-                    cooldown_sec = (double)ms / 1000.0;
-            }
-            if (msg.source_planet != 0) {
-                g_partner_mission_claimed.erase(msg.source_planet);
-                for (auto eit = g_partner_events.begin(); eit != g_partner_events.end();) {
-                    if (eit->second.info.origin == origin && eit->second.info.kind == 2u &&
-                        eit->second.source_planet == msg.source_planet)
-                        eit = g_partner_events.erase(eit);
-                    else
-                        ++eit;
-                }
-                if (g_partner_mission_cooldown.size() < 256 || g_partner_mission_cooldown.count(msg.source_planet))
-                    g_partner_mission_cooldown[msg.source_planet] = now + cooldown_sec;
-            }
             if (in_space() && o_SetState) {
                 callguard::Hold sync(g_in_mission_sync);
                 void* comm_mgr = a_CommMgrGet ? cdecl_call<void*>(a_CommMgrGet) : nullptr;
@@ -4024,15 +3964,15 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         g_tools_got += got;
         const bool accept_tools_only = (msg.mission_id == 0 && msg.reward == 0.f && msg.owner_pol == 0);
         if (C.notice && (!accept_tools_only || got > 0 || owed > 0)) {
-            std::string msg = name(origin) + (accept_tools_only ? i18n::tr(" accepted a mission")
-                                                                : i18n::tr(" completed a mission"));
+            std::string notice_msg = name(origin) + (accept_tools_only ? i18n::tr(" accepted a mission")
+                                                                       : i18n::tr(" completed a mission"));
             if (got) {
                 char tb[160];
                 snprintf(tb, sizeof tb,
                          accept_tools_only ? i18n::tr(": you get its starter tools too (%d)")
                                            : i18n::tr(": you get its reward tools too (%d)"),
                          got);
-                msg += tb;
+                notice_msg += tb;
             }
             if (owed) {
                 char tb[200];
@@ -4040,9 +3980,178 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                          accept_tools_only ? i18n::tr(": its starter tools (%d) are yours when you are back in space")
                                            : i18n::tr(": its reward tools (%d) are yours when you are back in space"),
                          owed);
-                msg += tb;
+                notice_msg += tb;
             }
-            C.notice(msg);
+            C.notice(notice_msg);
+        }
+    }
+}
+
+void on_message(uint8_t type, uint8_t from, net::Reader& r)
+{
+    if (type != net::MSG_SPACE || !g_ok)
+        return;
+    const uint8_t* body = r.cur();
+    size_t body_n = r.left();
+    uint8_t kind = r.u8(), origin = r.u8();
+    if (!r.ok())
+        return;
+    bool host = C.sess->role() == net::Role::Host;
+    if (!net::space_origin_ok(host, from, origin, kind, g_dir_table)) {
+        g_bad_origin++;
+        return;
+    }
+    if (host) { // relay to the other guests
+        net::Writer w;
+        w.raw(body, body_n);
+        // BUG-1730 / BUG-1736 / BUG-1769: relay ephemeral WC_PLAYER_FX and non-empty K_ESCORT_STATE poses (1..8)
+        // unreliably; keep K_ESCORT_STATE clears (0) and War escort hit sub-packets (0xFF) reliable.
+        bool unrel = (kind == K_WORLD_COMBAT && body_n >= 3 && body[2] == WC_PLAYER_FX) ||
+                     (kind == K_ESCORT_STATE && body_n >= 7 && body[6] > 0 && body[6] <= 8);
+        if (unrel) {
+            for (const auto& pl : C.sess->players())
+                if (pl.id != 0 && pl.id != from)
+                    C.sess->send_unreliable_to(pl.id, net::MSG_SPACE, w);
+        } else {
+            C.sess->broadcast_reliable(net::MSG_SPACE, w, from);
+        }
+    }
+    if (origin == C.sess->my_id())
+        return;
+    double now = H->time_seconds();
+    switch (kind) {
+    case K_DOWN: {
+        wire::space_core::Down msg;
+        if (!msg.read(r))
+            break;
+        bool ally = coop_bonuses_allowed() && spacerivals::can_jump_to_partner(origin);
+        uint8_t st = msg.state, secs = msg.secs;
+        if (st == 1) {
+            if (!ally)
+                break; // SP-12: do not alert non-ally rivals in Space Rivals
+            g_partner_down[origin] = now + secs;
+            if (C.notice) {
+                char b[200];
+                snprintf(b, sizeof b, i18n::tr("%s's ship is disabled: fly close to repair it"), name(origin).c_str());
+                C.notice(b);
+            }
+        } else {
+            bool was = g_partner_down.erase(origin) > 0;
+            if ((ally || (!g_rescue_button_fix && was)) && C.notice) {
+                char b[200];
+                snprintf(b, sizeof b,
+                         st == 2 ? i18n::tr("%s's ship is repaired") : i18n::tr("%s's ship was destroyed"),
+                         name(origin).c_str());
+                C.notice(b);
+            }
+        }
+        break;
+    }
+    case K_RAID: {
+        wire::space_core::Raid msg;
+        if (!msg.read(r))
+            break;
+        uint8_t event_kind = 0; // 0 = raid, 1 = eco_disaster
+        uint16_t remaining = 0;
+        uint32_t eco_species = 0;
+        if (g_events_eco_ui_fix && r.left() >= 1) {
+            event_kind = r.u8();
+            if (r.left() >= 2)
+                remaining = r.u16();
+            if (event_kind == 1u && r.left() >= 4)
+                eco_species = r.u32();
+        }
+        if (!spacerivals::can_jump_to_partner(origin))
+            break; // SP-12: never leak raid alerts or colony star coordinates to non-ally rivals
+        uint32_t place = msg.place;
+        uint8_t st = msg.state;
+        uint32_t pid = place & 0x3FFFFFFFu;
+        uint32_t sid = star_of(place);
+        uint8_t norm_kind = event_kind <= 1u ? event_kind : 0u;
+        uint64_t evk = map_event_key(origin, norm_kind, pid);
+        if (st == 3) {
+            g_raids_told++;
+            if (sid)
+                g_last_star[origin] = sid;
+            if (g_events_eco_ui_fix && sid) {
+                if (g_partner_events.size() < 64 || g_partner_events.count(evk))
+                    g_partner_events[evk] = {{origin, norm_kind, sid, pid, remaining}, pid, now, eco_species};
+            }
+            char rb[200];
+            if (g_events_eco_ui_fix && norm_kind == 1u)
+                snprintf(rb, sizeof rb, spaceext::tr("%s's colony has an eco-disaster", "На колонии %s эко-катастрофа"),
+                         name(origin).c_str());
+            else
+                snprintf(rb, sizeof rb, i18n::tr("%s's colony is raided"), name(origin).c_str());
+            g_last_raid_text = rb;
+            if (C.notice)
+                C.notice(g_last_raid_text + i18n::tr(": jump there from the co-op window (coop.space jump)"));
+        } else {
+            g_partner_events.erase(evk);
+            if (C.notice) {
+                char b[200];
+                if (g_events_eco_ui_fix && norm_kind == 1u)
+                    snprintf(b, sizeof b,
+                             st == 5 ? spaceext::tr("%s's colony eco-disaster is resolved",
+                                                    "Эко-катастрофа на колонии %s устранена")
+                                     : spaceext::tr("%s's colony eco-disaster failed",
+                                                    "Эко-катастрофа на колонии %s провалена"),
+                             name(origin).c_str());
+                else
+                    snprintf(b, sizeof b,
+                             st == 5 ? i18n::tr("%s's colony is safe") : i18n::tr("%s's colony was plundered"),
+                             name(origin).c_str());
+                C.notice(b);
+            }
+        }
+        break;
+    }
+    case K_MISSION: {
+        wire::space_core::Mission msg;
+        if (!msg.read(r))
+            break; // cut: no notice, no tools
+        uint8_t tut_mask = 0;
+        if (spacelogic::is_tutorial_sync_mission_id(msg.mission_id, tut_mask)) {
+            // BUG-1559 / BUG-1648: accept tutorial sync from Host always, and from Guests in Space Together.
+            if (origin == 0 || !space_rivals_active()) {
+                g_tut_sync_rx++;
+                g_tut_host_mask = g_tut_host_valid ? (uint8_t)(g_tut_host_mask | tut_mask) : tut_mask;
+                g_tut_host_valid = true;
+                schedule_tut_sync_apply();
+            }
+            break;
+        }
+        if (!coop_bonuses_allowed() || spaceext::relation(C.sess->my_id(), origin) != spaceext::Relation::Ally)
+            break; // GD-20: mission tool cloning and cleanup are Space Together only
+        if (msg.mission_id == spacelogic::kColonizeTutorialId && !spaceext::rivals())
+            g_partner_colonize_tut_epoch = spaceext::world_epoch(); // BUG-1539
+        if (g_mission_sync_fix && !space_rivals_active() && msg.owner_pol != 0 &&
+            msg.owner_pol != 0xFFFFFFFFu && msg.owner_pol != player_pol()) {
+            double cooldown_sec = 300.0;
+            uint8_t* mm = mission_mgr();
+            if (mm && skg::readable(mm, 0xE8)) {
+                uint32_t ms = F<uint32_t>(mm, 0xE4);
+                if (ms >= 1000u && ms <= 3600000u)
+                    cooldown_sec = (double)ms / 1000.0;
+            }
+            if (msg.source_planet != 0) {
+                g_partner_mission_claimed.erase(msg.source_planet);
+                for (auto eit = g_partner_events.begin(); eit != g_partner_events.end();) {
+                    if (eit->second.info.origin == origin && eit->second.info.kind == 2u &&
+                        eit->second.source_planet == msg.source_planet)
+                        eit = g_partner_events.erase(eit);
+                    else
+                        ++eit;
+                }
+                if (g_partner_mission_cooldown.size() < 256 || g_partner_mission_cooldown.count(msg.source_planet))
+                    g_partner_mission_cooldown[msg.source_planet] = now + cooldown_sec;
+            }
+        }
+        // Defer mission cleanup / UI comm removal / inventory tool grants out of Present onto the main loop.
+        g_pending_missions.push(spaceext::world_epoch(), {origin, std::move(msg)}, kPendingMissionsMax);
+        if (!g_missions_flush_queued && H) {
+            g_missions_flush_queued = true;
+            H->run_outside_frame(flush_pending_missions_task, nullptr);
         }
         break;
     }
@@ -4908,6 +5017,7 @@ void draw_overlay()
         if (pid) {
             int active_kind = -1; // 0 = raid, 1 = eco_disaster
             uint32_t eco_species = 0;
+            uint16_t eco_rem_fallback = 0;
             std::string owner_label;
             for (void* m : spaceext::game_missions()) {
                 if (!m || !skg::readable(m, 0x134) || F<int>(m, 0x84) != 3)
@@ -4921,9 +5031,10 @@ void draw_overlay()
                     active_kind = 0;
                     break;
                 }
-                if (F<uint32_t>(m, 0x130) & 1u) {
+                if (is_eco_disaster_mission(m)) {
                     active_kind = 1;
-                    eco_species = skg::readable(m, 0x174) ? F<uint32_t>(m, 0x170) : 0u;
+                    eco_species = eco_mission_species(m);
+                    eco_rem_fallback = eco_mission_remaining(m);
                     break;
                 }
             }
@@ -4932,6 +5043,8 @@ void draw_overlay()
                     if ((ev.info.kind == 0u || ev.info.kind == 1u) && ev.info.planet == pid &&
                         spacerivals::can_jump_to_partner(ev.info.origin)) {
                         active_kind = (int)ev.info.kind;
+                        eco_species = ev.eco_species;
+                        eco_rem_fallback = ev.info.remaining;
                         owner_label = name(ev.info.origin);
                         break;
                     }
@@ -4957,6 +5070,8 @@ void draw_overlay()
                     }
                 } else {
                     uint16_t rem = count_planet_infected(eco_species);
+                    if (rem == 0u && eco_rem_fallback > 0u)
+                        rem = eco_rem_fallback;
                     if (!owner_label.empty()) {
                         if (rem > 0)
                             snprintf(hb, sizeof hb, spaceext::tr("ECO-DISASTER (%s): %u infected left", "ЭКО-КАТАСТРОФА (%s): осталось %u"),
@@ -5040,6 +5155,7 @@ void on_session_end()
     g_terrain_place_since = 0;
     g_deferred_world_ops.clear();
     g_deferred_world_ops_queued = false;
+    g_pending_missions.clear();
     g_gifts_out.clear(); // unanswered gifts most likely arrived (only a failure is answered); g_gifts_owed stays
     g_gifts_held.clear();
     g_gift_hold = g_gift_noroom = false;
@@ -5075,6 +5191,7 @@ LIFECYCLE_HOOK("spacecoop.mission_world", lifecycle::kWorldChange, -38,
                    g_rally_flag_epoch = 0;
                    g_deferred_world_ops.clear();
                    g_deferred_world_ops_queued = false;
+                   g_pending_missions.clear();
                    g_tool_listener = nullptr;
                    g_tool_listener_probed_epoch = 0;
                    g_peer_replay.clear();

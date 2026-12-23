@@ -1012,11 +1012,36 @@ struct PendingTradeMsg {
     bool from_waiting = false;
     std::vector<uint8_t> payload;
 };
+struct PendingEndOp {
+    enum Kind : uint8_t { Refund, SalePay } kind = Refund;
+    Out o;
+    int n = 0;
+    std::string why;
+};
+struct PendingLocalInv {
+    bool valid = false;
+    uint32_t epoch = 0;
+    std::string key;
+    tw::Inv own;
+};
 static std::vector<PendingTradeMsg> g_pending_trade; // BUG-1785 (SPACE-03): defer inventory/money mutations out of Present
+static std::vector<PendingEndOp> g_pending_end_ops;
+static PendingLocalInv g_pending_local_inv;
 static bool g_pending_trade_scheduled = false;
+
+static bool is_trade_ack(uint8_t kind) { return kind == K_TOOL_ACK || kind == K_SELL_ACK || kind == K_OFFER_ACK; }
 
 static void inv_message(uint8_t kind, uint8_t origin, net::Reader& r);
 static void handle(uint8_t kind, uint8_t origin, net::Reader& r, bool reject_delivery = false);
+static void trade_deferred_task(void*);
+
+static void schedule_trade_deferred()
+{
+    if (!g_pending_trade_scheduled && H) {
+        g_pending_trade_scheduled = true;
+        H->run_outside_frame(trade_deferred_task, nullptr);
+    }
+}
 
 // BUG-1909: an editor makes inv_restore_pending() false without completing the restore.
 static bool suspended_hold() { return spaceext::space_open() && !spaceext::in_space(); }
@@ -1026,9 +1051,8 @@ static bool hold_incoming_trade()
     return g_wait_restore_fix && (inv_restore_pending() || spaceext::hold_grants());
 }
 
-static void flush_pending_trade(void*)
+static void flush_pending_trade_impl()
 {
-    g_pending_trade_scheduled = false;
     auto q = std::move(g_pending_trade);
     g_pending_trade.clear();
     uint32_t cur_ep = spaceext::world_epoch();
@@ -1052,15 +1076,100 @@ static void flush_pending_trade(void*)
     }
 }
 
+// Pure-state ACK settlement used by on_session_end() inside Present so queued ACKs update g_out
+// before remaining outgoing orders are refunded or paid out, while deferring inventory/money writes.
+static void defer_or_owe_refund(const Out& o, int n, const std::string& why)
+{
+    if (n <= 0)
+        return;
+    if (g_refund_fix && (!here() || (spaceext::owed_id() && o.tag.epoch != spaceext::world_epoch()))) {
+        g_owed.push_back({o, n, why});
+        g_owed_new = true;
+        return;
+    }
+    g_pending_end_ops.push_back({PendingEndOp::Refund, o, n, why});
+}
+
+static void settle_ack_pure_state(uint8_t kind, uint8_t origin, net::Reader& r)
+{
+    std::string from = spaceext::name_of(origin);
+    if (kind == K_TOOL_ACK) {
+        tw::ToolAck m;
+        if (!m.read(r))
+            return;
+        Out* o = pending(m.id, K_TOOL, origin);
+        if (!o)
+            return;
+        Out copy = *o;
+        drop(m.id);
+        if (m.back > 0) {
+            g_charges_back += m.back;
+            defer_or_owe_refund(copy, std::min<int>(m.back, copy.n), from + spaceext::tr(" had no room", ": нет места"));
+        }
+        if (m.got > 0)
+            spaceext::notice(from + spaceext::tr(" got ", " получил(а) ") + std::to_string(m.got) + " x " + copy.name);
+    } else if (kind == K_SELL_ACK) {
+        tw::SellAck m;
+        if (!m.read(r))
+            return;
+        Out* o = pending(m.id, K_SELL, origin);
+        if (!o)
+            return;
+        Out copy = *o;
+        drop(m.id);
+        int got = std::clamp<int>(m.got, 0, copy.n);
+        if (got > 0 && !owe_payment(copy, got)) {
+            int total = got * copy.price;
+            g_pending_end_ops.push_back({PendingEndOp::SalePay, copy, got,
+                                         spaceext::tr("Sold ", "Продано: ") + std::to_string(got) + " " + copy.name +
+                                             spaceext::tr(" to ", ", ") + from + spaceext::tr("'s colony: +$", ": +$") +
+                                             std::to_string(total) +
+                                             spaceext::tr(" (twice the market value)", " (вдвое дороже рынка)")});
+        }
+        if (got < copy.n) {
+            g_demand.undo(copy.planet, copy.n - got, copy.t);
+            defer_or_owe_refund(copy, copy.n - got, from + spaceext::tr("'s colony demand is full", ": спрос колонии исчерпан"));
+        }
+    } else if (kind == K_OFFER_ACK) {
+        tw::OfferAck m;
+        if (!m.read(r))
+            return;
+        Out* o = pending(m.id, K_OFFER, origin);
+        if (!o)
+            return;
+        Out copy = *o;
+        drop(m.id);
+        int got = std::clamp<int>(m.got, 0, copy.n);
+        if (got > 0 && !owe_payment(copy, got)) {
+            int total = got * copy.price;
+            g_pending_end_ops.push_back({PendingEndOp::SalePay, copy, got,
+                                         from + spaceext::tr(" bought ", " купил(а) ") + std::to_string(got) + " " +
+                                             copy.name + ": +$" + std::to_string(total)});
+        }
+        const char* en[] = {"declined", "not enough money", "no free cargo slot", "not in space"};
+        const char* ru[] = {"отказ", "не хватает денег", "нет места в трюме", "не в космосе"};
+        if (got < copy.n)
+            defer_or_owe_refund(copy, copy.n - got,
+                                from + ": " + spaceext::tr(en[std::min<int>(m.reason, 3)], ru[std::min<int>(m.reason, 3)]));
+    }
+}
+
 static void defer_trade_msg(uint8_t kind, uint8_t origin, const uint8_t* data, size_t n, uint32_t held_epoch = 0)
 {
-    if (g_pending_trade.size() >= 128) {
-        // A transport ACK is not a receipt. Refuse before touching either inventory.
-        if (g_full_hold_fix && (kind == K_TOOL || kind == K_SELL)) {
-            net::Reader r(data, n);
-            handle(kind, origin, r, true);
+    // Never silently drop ACK messages at the incoming request cap.
+    if (!is_trade_ack(kind)) {
+        size_t non_ack = 0;
+        for (const auto& existing : g_pending_trade)
+            if (!is_trade_ack(existing.kind))
+                non_ack++;
+        if (non_ack >= 128) {
+            // A transport ACK is not a receipt. Refuse before touching either inventory.
+            if (g_full_hold_fix && (kind == K_TOOL || kind == K_SELL)) {
+                net::Reader r(data, n);
+                handle(kind, origin, r, true);
+            }
+            return;
         }
-        return;
     }
     PendingTradeMsg pm;
     pm.epoch = held_epoch ? held_epoch : spaceext::world_epoch();
@@ -1069,10 +1178,7 @@ static void defer_trade_msg(uint8_t kind, uint8_t origin, const uint8_t* data, s
     pm.from_waiting = held_epoch != 0;
     pm.payload.assign(data, data + n);
     g_pending_trade.push_back(std::move(pm));
-    if (!g_pending_trade_scheduled && H) {
-        g_pending_trade_scheduled = true;
-        H->run_outside_frame(flush_pending_trade, nullptr);
-    }
+    schedule_trade_deferred();
 }
 
 static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
@@ -1881,22 +1987,12 @@ static void inv_tick(double now)
         if (!key.empty() && rec_read(key, own)) {
             if (now - g_inv_epoch_t < 2.0)
                 return;
-            std::vector<InvItem> missed;
-            int failed = apply_inv(own, &missed);
-            if (failed >= 0) {
-                note_missed(e, std::move(missed)); // BUG-0826
-                g_win.applied = e;
-                g_inv_restored++;
-                g_rec_used++;
-                g_inv_failed += (uint32_t)failed;
-                g_win.fresh = e;
-                rec_own(e);
-                spaceext::notice(spaceext::tr("Your cargo hold is back.", "Ваш трюм восстановлен."));
-                H->log(M, SK_INFO, "trade: own hold from this game's record of %s (BUG-0679)", key.c_str());
-                if (!read_inv(v))
-                    return;
-                fresh = false;
+            // Defer apply_inv out of Present onto the main loop.
+            if (!g_pending_local_inv.valid || g_pending_local_inv.epoch != e) {
+                g_pending_local_inv = {true, e, std::move(key), std::move(own)};
+                schedule_trade_deferred();
             }
+            return;
         }
     }
     rec_tick(now);
@@ -2009,6 +2105,7 @@ static void inv_session_end()
     g_win.session_end();
     g_inv_last.clear();
     g_inv_next = 0;
+    g_pending_local_inv = {};
     g_store.session_end();
 }
 
@@ -2079,12 +2176,8 @@ static void pay_owed_sales()
     }
 }
 
-static void tick_pending(double now)
+static void mark_out_delivered()
 {
-    if (g_refund_fix)
-        pay_owed(); // also after the session ended
-    pay_owed_sales(); // BUG-0832
-    handle_waiting(); // BUG-1034 (also after the session ended: the sender counts them as delivered)
     if (!spaceext::connected())
         return;
     for (auto& o : g_out) // BUG-0542 / BUG-1648: only trust direct 1-hop transport ACK
@@ -2092,6 +2185,71 @@ static void tick_pending(double now)
             net::Connection* c = conn_for(o.to);
             o.delivered = c && c->rel_acked(o.rel_lo, o.rel_hi);
         }
+}
+
+static void apply_pending_local_inv()
+{
+    if (!g_pending_local_inv.valid)
+        return;
+    PendingLocalInv p = std::move(g_pending_local_inv);
+    g_pending_local_inv = {};
+    uint32_t e = spaceext::world_epoch();
+    if (!spaceext::connected() || spaceext::is_host() || !spaceext::in_space() || inv_own_save() || !g_keep_local_fix ||
+        !g_keep_items_fix || g_restore_hold || e == 0 || e != p.epoch || e == g_win.applied)
+        return;
+    std::vector<InvItem> missed;
+    int failed = apply_inv(p.own, &missed);
+    if (failed >= 0) {
+        note_missed(e, std::move(missed)); // BUG-0826
+        g_win.applied = e;
+        g_inv_restored++;
+        g_rec_used++;
+        g_inv_failed += (uint32_t)failed;
+        g_win.fresh = e;
+        rec_own(e);
+        g_inv_last.clear();
+        g_inv_next = 0;
+        spaceext::notice(spaceext::tr("Your cargo hold is back.", "Ваш трюм восстановлен."));
+        H->log(M, SK_INFO, "trade: own hold from this game's record of %s (BUG-0679)", p.key.c_str());
+    }
+}
+
+static void flush_pending_end_ops()
+{
+    if (g_pending_end_ops.empty())
+        return;
+    auto ops = std::move(g_pending_end_ops);
+    g_pending_end_ops.clear();
+    for (auto& op : ops) {
+        if (op.kind == PendingEndOp::Refund) {
+            refund(op.o, op.n, op.why);
+        } else if (op.kind == PendingEndOp::SalePay) {
+            bool other_world = g_sale_pay_world_fix && spaceext::owed_id() && op.o.tag.epoch != spaceext::world_epoch();
+            if (here() && !other_world) {
+                int total = op.n * op.o.price;
+                add_money(total);
+                g_sales++;
+                g_sold += op.n;
+                g_earned += total;
+                if (!op.why.empty())
+                    spaceext::notice(op.why);
+            } else if (g_sale_owed_fix) {
+                g_owed_sales.push_back({op.n * op.o.price, op.n, op.o.name, op.o.tag});
+                g_sales_owed++;
+            }
+        }
+    }
+}
+
+static void tick_pending_outside_frame(double now)
+{
+    if (g_refund_fix)
+        pay_owed(); // also after the session ended
+    pay_owed_sales(); // BUG-0832
+    handle_waiting(); // BUG-1034 (also after the session ended: the sender counts them as delivered)
+    if (!spaceext::connected())
+        return;
+    mark_out_delivered();
     // a partner who left before answering: what was on its way comes back
     for (size_t i = 0; i < g_out.size();) {
         if (g_offer_answer_fix && g_out[i].kind == K_OFFER && spacelogic::offer_unanswered(g_out[i].t, now, g_offer_life)) {
@@ -2126,8 +2284,28 @@ static void tick_pending(double now)
             }
             continue;
         }
+        if (o.kind == K_SELL)
+            g_demand.undo(o.planet, o.n, o.t);
         refund(o, o.n, spaceext::name_of(o.to) + spaceext::tr(" left", " вышел(а)"));
     }
+}
+
+static void trade_deferred_task(void*)
+{
+    g_pending_trade_scheduled = false;
+    // Drain queued ACKs and trade messages FIRST so g_out is reconciled before peer-leave / timeout checks.
+    flush_pending_trade_impl();
+    flush_pending_end_ops();
+    apply_pending_local_inv();
+    tick_pending_outside_frame(H ? H->time_seconds() : 0.0);
+}
+
+static void tick_pending(double /*now*/)
+{
+    mark_out_delivered();
+    if (!g_pending_trade.empty() || !g_pending_end_ops.empty() || g_pending_local_inv.valid || !g_owed.empty() ||
+        !g_owed_sales.empty() || !g_waiting.empty() || !g_out.empty())
+        schedule_trade_deferred();
 }
 
 static void tick(double now)
@@ -2174,6 +2352,17 @@ static void tick_off(double now)
 // lifecycle-exempt: a Space feature (space_ext.h), run by spaceext::session_end_all from the spacecoop.session hook
 static void on_session_end()
 {
+    // Reconcile any queued ACKs in g_pending_trade against g_out BEFORE refunding/paying remaining orders.
+    if (!g_pending_trade.empty()) {
+        auto pending_msgs = std::move(g_pending_trade);
+        g_pending_trade.clear();
+        for (const auto& pm : pending_msgs) {
+            if (is_trade_ack(pm.kind)) {
+                net::Reader r(pm.payload.data(), pm.payload.size());
+                settle_ack_pure_state(pm.kind, pm.origin, r);
+            }
+        }
+    }
     // nobody can answer any more: what was on its way comes back (it may have arrived: we can't know)
     auto out = g_out;
     g_out.clear();
@@ -2185,20 +2374,18 @@ static void on_session_end()
             H->log(M, SK_INFO, "trade: %d x %s reached %s before the session ended: not given back", o.n, o.name.c_str(),
                    spaceext::name_of(o.to).c_str());
             bool other_world = g_sale_pay_world_fix && spaceext::owed_id() && o.tag.epoch != spaceext::world_epoch(); // BUG-1485
-            if (o.kind == K_SELL && here() && !other_world) { // the sale went through: the export bonus as with the answer
-                int total = o.n * o.price;
-                add_money(total);
-                g_sales++;
-                g_sold += o.n;
-                g_earned += total;
+            if (o.kind == K_SELL && here() && !other_world) { // the sale went through: defer AddMoney out of Present
+                g_pending_end_ops.push_back({PendingEndOp::SalePay, o, o.n, ""});
             } else if (o.kind == K_SELL && g_sale_owed_fix) { // BUG-0832: paid back in Space
                 g_owed_sales.push_back({o.n * o.price, o.n, o.name, o.tag});
                 g_sales_owed++;
             }
             continue;
         }
+        if (o.kind == K_SELL)
+            g_demand.undo(o.planet, o.n, o.t);
         if (g_refund_fix || spaceext::in_space())
-            refund(o, o.n, ""); // outside Space: owed until we are back
+            defer_or_owe_refund(o, o.n, ""); // outside Space: owed until we are back; in Space: deferred out of Present
     }
     g_offers.clear();
     g_pending_trade.clear();
@@ -2209,6 +2396,8 @@ static void on_session_end()
     if (g_hold == 3)
         g_hold = 0;
     inv_session_end();
+    if (!g_pending_end_ops.empty() || !g_owed.empty() || !g_owed_sales.empty())
+        schedule_trade_deferred();
 }
 
 // ---------------- the Space page ----------------

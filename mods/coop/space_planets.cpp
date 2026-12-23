@@ -28,6 +28,7 @@
 
 #include "fixes.h"
 #include "modes.h"
+#include "own_world.h"
 #include "space_ext.h"
 #include "sporekit_game.hpp"
 #include "wire/space_planets.h"
@@ -140,7 +141,7 @@ static std::vector<Colony> colonies(uint32_t pol, bool host_side = false, bool c
 
 static bool active()
 {
-    return g_fix && spaceext::connected() && spaceext::in_space() && !spaceext::rivals();
+    return g_fix && spaceext::connected() && spaceext::in_space() && !spaceext::rivals() && !own_world::space_other();
 }
 
 // ---- host
@@ -447,7 +448,7 @@ static bool solar_planet_span(void**& b, void**& e)
 
 static void solar_orbits_tick(double now)
 {
-    if (!g_orbits_fix || !spaceext::connected() || !spaceext::in_space() || !a_Context || !a_Spd)
+    if (!g_orbits_fix || !spaceext::connected() || !spaceext::in_space() || own_world::space_other() || !a_Context || !a_Spd)
         return;
     if (cdecl_call<int>(a_Context) != 1) {
         g_orbit_last_star = 0;
@@ -506,7 +507,9 @@ static void solar_orbits_tick(double now)
 
 static void on_solar_orbits(uint8_t origin, const wire::space_planets::SolarOrbits& msg)
 {
-    if (!g_orbits_fix || !spaceext::connected() || !spaceext::in_space() || !a_Context || !a_Spd)
+    if (!g_orbits_fix || !spaceext::connected() || !spaceext::in_space() || own_world::space_other() || !a_Context || !a_Spd)
+        return;
+    if (spaceext::is_host() && origin != 0 && own_world::peer_elsewhere(origin))
         return;
     if (cdecl_call<int>(a_Context) != 1)
         return;
@@ -649,7 +652,7 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
     }
     // BUG-0822: the host out of Space in a session (an editor, an adventure) keeps a guest's collection for later
     if (kind == K_SPICE_TAKEN && spaceext::is_host() && !active() && g_away_fix && g_fix && spaceext::connected() &&
-        !spaceext::rivals() && spaceext::world_epoch()) {
+        !spaceext::rivals() && spaceext::world_epoch() && !(origin != 0 && own_world::peer_elsewhere(origin))) {
         Taken t;
         if (read_taken(origin, r, t) && g_taken_wait.size() < 256) {
             g_taken_wait.push_back(std::move(t));
@@ -662,6 +665,8 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
     if (kind == K_SPICE && origin == 0 && !spaceext::is_host())
         guest_state(r, H->time_seconds());
     else if (kind == K_SPICE_TAKEN && spaceext::is_host()) {
+        if (origin != 0 && own_world::peer_elsewhere(origin))
+            return;
         Taken t;
         if (read_taken(origin, r, t))
             apply_taken(t, true);

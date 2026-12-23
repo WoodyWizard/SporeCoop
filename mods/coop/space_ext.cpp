@@ -13,6 +13,7 @@
 #include "settings.h"
 #include "game.h"
 #include "modes.h"
+#include "own_world.h"
 #include "rejoin.h"
 #include "space_logic.h"
 #include "space_rivals.h"
@@ -186,9 +187,19 @@ void notice(const std::string& text)
         C->notice(text);
 }
 
+static bool blocked_in_other_space_save(uint8_t kind)
+{
+    // Do not leak world-state features (diplomacy 30..39, finale 40..49, allies 60..69,
+    // colonyspice/orbits 80..84, badge progress 88, eco 90..94) from a guest's own Space save.
+    return (kind >= 30 && kind <= 49) || (kind >= 60 && kind <= 69) || (kind >= 80 && kind <= 84) || kind == 88 ||
+           (kind >= 90 && kind <= 94);
+}
+
 void send(uint8_t kind, const net::Writer& body)
 {
     if (!connected())
+        return;
+    if (!is_host() && own_world::space_other() && blocked_in_other_space_save(kind))
         return;
     net::Writer w;
     w.u8(kind);
@@ -203,6 +214,8 @@ void send(uint8_t kind, const net::Writer& body)
 void send_unreliable(uint8_t kind, const net::Writer& body)
 {
     if (!connected())
+        return;
+    if (!is_host() && own_world::space_other() && blocked_in_other_space_save(kind))
         return;
     net::Writer w;
     w.u8(kind);
@@ -220,6 +233,8 @@ void send_unreliable(uint8_t kind, const net::Writer& body)
 void send_to(uint8_t peer, uint8_t kind, const net::Writer& body)
 {
     if (!connected())
+        return;
+    if (!is_host() && own_world::space_other() && blocked_in_other_space_save(kind))
         return;
     net::Writer w;
     w.u8(kind);

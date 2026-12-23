@@ -124,7 +124,7 @@ bool rivals_world_packet_allowed(uint8_t origin, uint32_t pid)
     bool sender_owns = (owner_id == origin);
     bool target_rival_owned = (owner_id != 0xFF && owner_id != origin) || (prot && !sender_owns);
     uint8_t check_target = (owner_id != 0xFF) ? owner_id : (C.sess ? C.sess->my_id() : 0);
-    bool at_war = space_rivals_active()
+    bool at_war = spacerivals::active()
                       ? rivals::at_war(check_target, origin)
                       : (spaceext::relation(check_target, origin) == spaceext::Relation::War);
     return spacerivals::allow_rivals_world_packet(riv, prot, sender_owns, target_rival_owned, at_war);
@@ -330,21 +330,27 @@ bool apply_terra_rec(uint32_t planet_place, const float v[3])
         return false; // not generated here / outside Space (BUG-1155: waits)
     for (int i = 0; i < 3; i++)
         if (std::isfinite(v[i]))
-            F<float>(rec, 0xB0 + 4 * i) = i < 2 ? std::min(1.f, std::max(0.f, v[i])) : v[i];
+            F<float>(rec, 0xB0 + 4 * i) = std::min(1.f, std::max(0.f, v[i]));
     g_terra_rec_set++;
     return true;
 }
 void on_terra_rec(uint32_t planet_place, const float v[3])
 {
+    if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2])) {
+        g_terra_refused++;
+        return;
+    }
+    float cv[3] = {std::min(1.f, std::max(0.f, v[0])), std::min(1.f, std::max(0.f, v[1])),
+                   std::min(1.f, std::max(0.f, v[2]))};
     g_terra_rec_got++;
     uint32_t id = planet_place & 0x3FFFFFFFu;
-    terra_keep(id, v); // BUG-1155
-    if (apply_terra_rec(planet_place, v)) {
+    terra_keep(id, cv); // BUG-1155
+    if (apply_terra_rec(planet_place, cv)) {
         g_terra_pending.erase(id);
         return;
     }
     if (g_terra_late_fix && g_terra_rec_checked_fix && (g_terra_pending.count(id) || g_terra_pending.size() < kTerraPendingMax)) {
-        g_terra_pending[id] = {{v[0], v[1], v[2]}};
+        g_terra_pending[id] = {{cv[0], cv[1], cv[2]}};
         g_terra_pended++;
     }
 }

@@ -75,7 +75,7 @@ static uintptr_t a_StarMgr, a_NextPol, a_GetEmpire, a_CreateEmpire, a_EmpireInit
     a_RelMgr, a_RelMap, a_RelData, a_RelReset, a_EvIndex, a_AllyAdd, a_AllyRemove, a_EnemyAdd, a_EnemyRemove, a_StrAssign,
     a_Expand, a_PlayerEmpire, a_Color, a_NounMgr, a_GetData, a_MissionCb[4], a_SetState, a_StartRaid,
     a_Context, a_ActivePlanet, a_RequirePlanets, a_AllCities, a_GetPlanets, a_AddCivData, a_GetPlayer, a_FlagsAt, a_AllUFOs, a_TakeDamage, a_PlayerUFO, a_SpacePlayerData,
-    a_SpaceGame, a_NearRebuild, a_NearVt, a_TransferStar, a_GameAlloc, a_CityName, a_CityCtor, a_AddCityData,
+    a_SpaceGame, a_NearRebuild, a_NearVt, a_TransferStar, a_GameAlloc, a_GameFree, a_CityName, a_CityCtor, a_AddCityData,
     a_BuildingReserve, a_PickCreation, a_WriteCityData, a_PlaceColonyHit, a_ClearColonyArea, a_ColonySeqPtr,
     a_SimSingletonName, a_ColonySeqCtor, a_ColonySeqStart, a_PlaceColonyCb;
 
@@ -2317,13 +2317,16 @@ static std::string str16(void* s)
 {
     if (!readable(s, 12))
         return "";
-    const char16_t* b = F<const char16_t*>(s, 0);
-    const char16_t* e = F<const char16_t*>(s, 4);
-    std::string o;
-    if (!b || e <= b || e - b > 200 || !readable(b, (e - b) * 2))
-        return o;
-    for (const char16_t* c = b; c < e; c++)
-        o += *c < 0x80 ? (char)*c : '?';
+    const wchar_t* b = F<const wchar_t*>(s, 0);
+    const wchar_t* e = F<const wchar_t*>(s, 4);
+    if (!b || e <= b || e - b > 200 || !readable(b, (size_t)(e - b) * 2))
+        return "";
+    int len = (int)(e - b);
+    int n = WideCharToMultiByte(CP_UTF8, 0, b, len, nullptr, 0, nullptr, nullptr);
+    if (n <= 0)
+        return "";
+    std::string o((size_t)n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, b, len, o.data(), n, nullptr, nullptr);
     return o;
 }
 
@@ -2521,6 +2524,35 @@ static int popcount8(uint8_t v)
     return n;
 }
 
+// Release a plain cCityData (0xC4, no vtable) matching Spore's cCityData::~cCityData (0x00FF1270):
+// frees heap-owned EASTL vector (+0xA4/+0x90/+0x7C) and string16 (+0x50/+0x40) buffers, then c itself.
+static void free_city_data(void* c)
+{
+    if (!c || !a_GameFree || !readable(c, 0xC4))
+        return;
+    for (uintptr_t off : {uintptr_t(0xA4), uintptr_t(0x90), uintptr_t(0x7C)}) {
+        uint8_t* p = F<uint8_t*>(c, off);
+        if (p && readable(p - 4, 4) && *(const uint32_t*)(p - 4) != 0)
+            cdecl_call<void>(a_GameFree, (void*)p);
+        F<void*>(c, off) = nullptr;
+        F<void*>(c, off + 4) = nullptr;
+        F<void*>(c, off + 8) = nullptr;
+    }
+    for (uintptr_t off : {uintptr_t(0x50), uintptr_t(0x40)}) {
+        uintptr_t b = (uintptr_t)F<void*>(c, off);
+        uintptr_t cap = (uintptr_t)F<void*>(c, off + 8);
+        // Empty eastl::string16 points to static sEmptyString with cap == b + 2 bytes; only free when > 2 bytes.
+        if (b && cap > b && (((cap - b) & ~uintptr_t(1)) > 2u))
+            cdecl_call<void>(a_GameFree, (void*)b);
+        F<void*>(c, off) = nullptr;
+        F<void*>(c, off + 4) = nullptr;
+        F<void*>(c, off + 8) = nullptr;
+    }
+    uint8_t* cb = (uint8_t*)c;
+    if (readable(cb - 4, 4) && *(const uint32_t*)(cb - 4) != 0)
+        cdecl_call<void>(a_GameFree, c);
+}
+
 // "" written, "wait" (the planet is loaded), else why not
 static std::string cities_apply_into(void* rec, void* civ, const std::vector<uint8_t>& blob, bool check_active,
                                      bool preserve_spice)
@@ -2546,13 +2578,15 @@ static std::string cities_apply_into(void* rec, void* civ, const std::vector<uin
             old_spice.push_back(readable(c, 0x20) ? F<float>(c, 0x1C) : 0.f);
     }
     if (v.size() < cities.size()) {
-        // SP-16: shrink civ+0x3C vector when fewer cities are restored than currently exist
-        // (cCityData is a plain struct with no vtable, so never vcall Release on tail entries).
+        // SP-16: shrink civ+0x3C vector when fewer cities are restored than currently exist,
+        // freeing truncated plain cCityData structs via GeneralAllocator::delete_.
         void** b = F<void**>(civ, 0x3C);
         void** e = F<void**>(civ, 0x40);
         if (b && e > b && (size_t)(e - b) == cities.size()) {
-            for (size_t i = v.size(); i < cities.size(); i++)
+            for (size_t i = v.size(); i < cities.size(); i++) {
+                free_city_data(b[i]);
                 b[i] = nullptr;
+            }
             F<void**>(civ, 0x40) = b + v.size();
             cities.resize(v.size());
         }
@@ -2568,8 +2602,11 @@ static std::string cities_apply_into(void* rec, void* civ, const std::vector<uin
             c = thiscall<void*>(a_CityCtor, mem);
             g_cities_made++;
         }
-        if (!readable(c, 0xC4))
+        if (!readable(c, 0xC4)) {
+            if (fresh)
+                free_city_data(c);
             continue;
+        }
         memcpy((uint8_t*)c, x.pos, 12);
         memcpy((uint8_t*)c + 0x0C, x.rot, 16);
         F<float>(c, 0x1C) = (preserve_spice && i < old_spice.size()) ? old_spice[i] : x.spice;
@@ -2584,10 +2621,11 @@ static std::string cities_apply_into(void* rec, void* civ, const std::vector<uin
         if (!x.name.empty()) {
             std::u16string w;
             int n = MultiByteToWideChar(CP_UTF8, 0, x.name.data(), (int)x.name.size(), nullptr, 0);
-            w.resize(n > 0 ? n : 0);
-            if (n > 0)
+            if (n > 0) {
+                w.resize((size_t)n);
                 MultiByteToWideChar(CP_UTF8, 0, x.name.data(), (int)x.name.size(), (wchar_t*)w.data(), n);
-            thiscall<void>(a_StrAssign, (uint8_t*)c + 0x40, w.data(), w.data() + w.size());
+                thiscall<void>(a_StrAssign, (uint8_t*)c + 0x40, w.data(), w.data() + w.size());
+            }
         }
         // the building list: plain 0x38-byte entries (no destructor): emptied, room made by the game's own reserve
         // (its allocator), then the entries copied in (0xFF1500, the game's insert, takes a position before the end
@@ -2595,8 +2633,11 @@ static std::string cities_apply_into(void* rec, void* civ, const std::vector<uin
         F<uint8_t*>(c, 0x80) = F<uint8_t*>(c, 0x7C);
         thiscall<void>(a_BuildingReserve, (uint8_t*)c + 0x7C, (uint32_t)x.buildings.size());
         uint8_t* end = F<uint8_t*>(c, 0x80);
-        if (x.buildings.size() && (!end || F<uint8_t*>(c, 0x84) < end + x.buildings.size() * 0x38))
+        if (x.buildings.size() && (!end || F<uint8_t*>(c, 0x84) < end + x.buildings.size() * 0x38)) {
+            if (fresh)
+                free_city_data(c);
             continue; // (no room: the reserve failed)
+        }
         for (auto& e : x.buildings) {
             memcpy(end, e.data(), 0x38);
             end += 0x38;
@@ -2613,10 +2654,10 @@ static std::string cities_apply_into(void* rec, void* civ, const std::vector<uin
         if (readable(c, 0x2C)) {
             int t = popcount8(F<uint8_t>(c, 0x28));
             turrets += t;
-            buildings += F<int32_t>(c, 0x24) - t;
+            buildings += std::max(0, F<int32_t>(c, 0x24) - t);
         }
     F<int32_t>(civ, 0x20) = turrets;
-    F<int32_t>(civ, 0x24) = buildings;
+    F<int32_t>(civ, 0x24) = std::max(0, buildings);
     g_cities_applied++;
     return "";
 }
@@ -3150,6 +3191,7 @@ static bool init(const SkHost* h, SkMod* m)
     a_NearVt = S("SporeCoop::SpaceNearStars_vftable");
     a_TransferStar = S("SporeCoop::TransferStarOwnership"); // BUG-1151 (optional)
     a_GameAlloc = S("SporeCoop::GameAlloc");                  // BUG-1151 (optional: the colony's own cities)
+    a_GameFree = S("GeneralAllocator::delete_");
     a_CityName = S("SporeCoop::cCityData_AllocName");
     a_CityCtor = S("SporeCoop::cCityData_ctor");
     a_AddCityData = S("SporeCoop::cCivData_AddCityData");

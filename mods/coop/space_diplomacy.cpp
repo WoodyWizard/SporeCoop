@@ -28,6 +28,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include "modes.h"
+#include "own_world.h"
 #include "rivals.h"
 #include "space_allies.h"
 #include "space_ext.h"
@@ -1033,7 +1035,7 @@ static void apply_tribute(uint8_t from, const Out& m)
     using Tr = wire::space_diplomacy::Tribute;
     g_tribute_rx++;
     if (m.ev == Tr::kStart) {
-        if (!spaceext::is_host() && a_CommGet && a_CommCreate8 && a_GetHomeStar && a_RequireHomePlanet &&
+        if (from == 0 && !spaceext::is_host() && a_CommGet && a_CommCreate8 && a_GetHomeStar && a_RequireHomePlanet &&
             o_StartTribute) {
             callguard::Hold ht(g_applying_tribute);
             void* comm = cdecl_call<void*>(a_CommGet);
@@ -1295,12 +1297,31 @@ static void send_snapshot(uint8_t reply_to)
     g_last_snap = now_s();
 }
 
+static bool guest_at_star(uint8_t origin, uint32_t star_id)
+{
+    if (!star_id || !spaceext::connected() || !spaceext::ctx().partners)
+        return false;
+    for (const auto& p : spaceext::ctx().partners()) {
+        if (p.id != origin)
+            continue;
+        uint32_t s = (p.place & 0x80000000u) ? (p.place & 0x7FFFFFFFu)
+                                             : ((p.place & 0x40000000u) ? (p.place & 0xFFFFFFu) : 0u);
+        if (s == star_id)
+            return true;
+    }
+    return false;
+}
+
 static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
 {
     if (spaceext::rivals() || spacerivals::active()) { // BUG-1786 (SPACE-20)
         g_skipped_rivals++;
         return;
     }
+    if (!spaceext::is_host() && own_world::space_other())
+        return;
+    if (spaceext::is_host() && origin != 0 && own_world::peer_elsewhere(origin))
+        return;
     if (kind == K_CONTACT) {
         wire::space_diplomacy::Contact c;
         if (!c.read(r))
@@ -1316,7 +1337,10 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
             m = Out{kind, e.npc, e.first, e.ev, e.scale, std::move(e.name)};
         } else {
             wire::space_diplomacy::State st;
-            if (!st.read(r))
+            if (!st.read(r) || st.what < W_WAR || st.what > W_BREAK)
+                return;
+            // GD-47 (BUG-1814): enforce Host-only War declarations and Alliance breaks in Space Together.
+            if (origin != 0 && ((st.what == W_WAR && st.first != 0) || st.what == W_BREAK))
                 return;
             m = Out{kind, st.npc, st.first, st.what, 0, std::move(st.name)};
         }
@@ -1369,19 +1393,29 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         wire::space_diplomacy::Tribute tr;
         if (!tr.read(r))
             return;
+        if (tr.action == wire::space_diplomacy::Tribute::kStart && origin != 0)
+            return; // Only Host can start a tribute dialog on guests.
         if (spaceext::is_host() && tr.action == wire::space_diplomacy::Tribute::kPaid && g_tribute_fix)
             g_tribute_paid_until[tr.npc] = now_s() + kTributePaidGuardSec;
         queue_in(origin, Out{K_TRIBUTE, tr.npc, 0, tr.action, 0, std::move(tr.name)});
     } else if (kind == K_STAR_OWNER) {
         uint32_t star_id = r.u32(), new_pol = r.u32();
         uint8_t is_player = r.u8(), mode = r.u8();
-        if (!r.ok() || !g_npc_actions_sync_fix || !sharing())
+        if (!r.ok() || !g_npc_actions_sync_fix || !sharing() || mode > 2)
             return;
+        if (origin != 0) {
+            if (spaceext::is_host() && spaceext::ctx().peer_mode && spaceext::ctx().peer_mode(origin) != modes::kSpace)
+                return;
+            // Guests cannot hand colonies to NPCs, reassign NPC stars, or trigger generic TransferStar (mode 0).
+            if (!is_player || mode == 0)
+                return;
+        }
         g_star_owner_rx++;
-        queue_op([star_id, new_pol, is_player, mode] {
+        queue_op([origin, star_id, new_pol, is_player, mode] {
             if (!sharing() || !spaceext::in_space() || !a_TransferStar)
                 return;
-            uint32_t target_pol = is_player ? my_pol() : new_pol;
+            uint32_t me = my_pol();
+            uint32_t target_pol = is_player ? me : new_pol;
             if (!is_empire(target_pol) || local_mirror(target_pol))
                 return;
             void* star = star_of(star_id);
@@ -1390,8 +1424,26 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
             uint32_t old_owner = F<uint32_t>(star, 0x54);
             if (old_owner == target_pol || !is_empire(old_owner) || local_mirror(old_owner))
                 return;
-            if (!empire_of(old_owner) || !empire_of(target_pol))
+            void* old_emp = empire_of(old_owner);
+            if (!old_emp || !empire_of(target_pol))
                 return;
+            if (origin != 0) {
+                if (old_owner == me)
+                    return;
+                void* my_emp = my_empire();
+                if (!my_emp)
+                    return;
+                bool at_war = (flags_with(old_emp, my_emp) & 1u) != 0;
+                if (mode == 1) {
+                    if (!at_war || !guest_at_star(origin, star_id))
+                        return;
+                } else if (mode == 2) {
+                    if (at_war || !(contact_of(old_owner) & kContacted))
+                        return;
+                } else {
+                    return;
+                }
+            }
             {
                 callguard::Hold gs(g_applying_star);
                 callguard::Depth gd(g_star_internal_depth);
@@ -1410,7 +1462,10 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         uint32_t s1_id = r.u32(), s2_id = r.u32(), pol1 = r.u32(), pol2 = r.u32();
         uint8_t p1_pl = r.u8(), p2_pl = r.u8();
         float prog = r.f32();
-        if (!r.ok() || !g_npc_actions_sync_fix || !sharing() || !std::isfinite(prog))
+        if (!r.ok() || !g_npc_actions_sync_fix || !sharing() || !std::isfinite(prog) || sub > 2)
+            return;
+        // GD-47 (BUG-1814): reject guest trade route cancels and fake instant completion (prog >= 1.0).
+        if (origin != 0 && (sub == 1 || (sub == 2 && (prog < 0.0f || prog >= 1.0f))))
             return;
         g_tr_rx++;
         queue_op([sub, s1_id, s2_id, pol1, pol2, p1_pl, p2_pl, prog] {
@@ -1440,7 +1495,10 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         uint8_t sub = r.u8();
         uint32_t attacker_pol = r.u32(), planet_id = r.u32();
         float pos[3] = {r.f32(), r.f32(), r.f32()};
-        if (!r.ok() || !g_npc_actions_sync_fix || !sharing() || !wire::finite3(pos))
+        if (!r.ok() || !g_npc_actions_sync_fix || !sharing() || !wire::finite3(pos) || sub > 1)
+            return;
+        // GD-47 (BUG-1814): only Host can hire NPC attacks in Space Together.
+        if (origin != 0 && sub == 0)
             return;
         g_raid_rx++;
         queue_op([sub, attacker_pol, planet_id, p0 = pos[0], p1 = pos[1], p2 = pos[2]] {
@@ -1852,13 +1910,13 @@ bool star_transfer_pre(void* star, uint32_t new_pol)
     if (!diplo::g_mirror_comm_guard_fix || !connected() || !in_space() || !star || !skg::readable(star, 0x74))
         return true;
     uint32_t cur_owner = diplo::F<uint32_t>(star, 0x54);
-    if (!spacerivals::active()) {
+    if (!(spacerivals::active() || spaceext::rivals())) {
         if (diplo::local_mirror(cur_owner) || diplo::local_mirror(new_pol)) {
             diplo::g_mirror_comm_blocked++;
             return false;
         }
     } else {
-        // GD-22 (BUG-1815): In Space Rivals, capturing a rival's mirror star strictly requires War.
+        // GD-22 (BUG-1815): In Space Rivals (unified or legacy F9), capturing a rival's mirror star strictly requires War.
         auto mirror_owner = [](uint32_t pol) -> uint8_t {
             for (uint8_t pid = 0; pid < rivals::kMaxPlayers; pid++)
                 if (spaceallies::mirror_pol_of(pid) == pol)
@@ -1867,16 +1925,21 @@ bool star_transfer_pre(void* star, uint32_t new_pol)
         };
         uint8_t me = my_id();
         uint32_t myp = diplo::my_pol();
+        auto at_war_with = [&](uint8_t other) -> bool {
+            return spacerivals::active()
+                       ? rivals::at_war(me, other)
+                       : (spaceext::relation(me, other) == spaceext::Relation::War);
+        };
         if (diplo::local_mirror(cur_owner)) {
             uint8_t owner = mirror_owner(cur_owner);
-            if (new_pol == myp && (owner == 0xFF || !rivals::at_war(me, owner))) {
+            if (new_pol == myp && (owner == 0xFF || !at_war_with(owner))) {
                 diplo::g_mirror_comm_blocked++;
                 return false;
             }
         }
         if (diplo::local_mirror(new_pol)) {
             uint8_t attacker = mirror_owner(new_pol);
-            if (cur_owner == myp && (attacker == 0xFF || !rivals::at_war(me, attacker))) {
+            if (cur_owner == myp && (attacker == 0xFF || !at_war_with(attacker))) {
                 diplo::g_mirror_comm_blocked++;
                 return false;
             }
