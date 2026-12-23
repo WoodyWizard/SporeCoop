@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+## [0.8.10.1] - 2026-12-23
+
+Targeted post-`0.8.10` stability hotfix resolving **15 verified bugs across 5 tickets (`BUG-2068` through `BUG-2072`)**: fixes cross-session `0x7B` outfit/Civ design registration, GD-67 Rivals handoff on Galaxy Menu / direct-host / offline-to-host flows, deferred Tribe food `r.owed` broadcast race, double Space archetype tools, Civ guest `save_end()` mirror preservation, Shared Adventure Editor native Leader `rev` bumping & Follower undo state, `editor_depth` hit-radius preservation, complete solo Space save isolation (`own_world::space_other()`) across Space/Squadron subsystems, and Space trade session-end & rivalry host budget edge cases. Fully wire-compatible with `0.8.6` through `0.8.10`.
+
+### Fixed
+- **Cross-Session Outfit & Design Registration (`BUG-2068`)**: cleared the stale `species::g_reg` registration cache on `session_reset()` via `RegCache` and `should_register_shared_bundle()` so `0x7B......` outfits and Civilization designs continue registering cleanly in subsequent co-op sessions.
+- **Rivals GD-67 Handoff, Tribe Food Race, Space Archetype Tools & Civ Save Mirrors (`BUG-2069`)**:
+  - Applied persisted `sporecoop_rivals.txt` handoffs cleanly across delayed Galaxy Menu loads, direct hosting from an already-open slot, and offline-load followed by `do_host()`.
+  - Deferred `MSG_RES` broadcast until after `r.owed` Tribe food payments complete and accumulated concurrent `MSG_RES_ADD` packets without overwriting `g_food_pending_target`.
+  - Prevented delayed mid-game consequence card picks from running `a_SetArchetype` a second time and double-granting Space archetype tools.
+  - Added `civ::exists_for_save()` and removed the `kCiv` mode gate in `civ_guest::save_end()` so live guest vehicle mirrors survive saves outside `kCiv`.
+- **Shared Adventure Editor & 3D Depth Handle (`BUG-2070`)**:
+  - Bumped `g_host.state.rev` and emitted `K_SNAPSHOT` when the Leader broadcasts `BLOB_RESOURCE` from native `CommitHistory`/`Undo`/`Redo`, and included local `native_ok` availability in Follower `h_CanUndo`/`h_CanRedo` while `g_pending_undo_ops` is non-empty.
+  - Updated `editor_depth::refresh_handle()` cube metrics before `compute_drag_axis()`, hover detection, and `h_OnMouseDown` instead of resetting `hit_radius` to `14.0f`.
+- **Complete Solo Space Save Isolation (`BUG-2071`)**:
+  - Enforced `own_world::space_other()` (including atomic `g_cached_space_other` for worker-thread hooks) across core Space star/planet/terraforming sync, `space_map` rosters and kept colonies, `space_diplomacy` and Together-mode guest diplomacy/superweapon/tribute restrictions, `space_contracts`, `space_trade` (clean item-preserving refusals), `space_allies`, and `squadron` / `coop.cpp` / `puppets.cpp` fleet sync (`K_ESCORT_STATE`).
+- **Space Trade Session-End Delivery & Rivalry Host Budget (`BUG-2072`)**:
+  - Reconciled pending `K_TOOL`/`K_SELL` payloads before clearing `g_pending_trade` in `space_trade::on_session_end()`, snapshotted pre-teardown session/rivalry/settings metadata, and deferred out-of-Space Tier-3 superweapon rank validation into `pay_owed()`.
+  - Retained same-epoch Host budget split/merge deltas in `space_rivalry::apply_pending_money_task()` when the Host is transiently outside Space instead of discarding them.
+
 ## [0.8.10] - 2026-12-22
 
 Major multiplayer stability, gameplay polish, UI parity, security, and architecture release resolving **85 verified bug, UI, audit, and architecture tickets (`BUG-1983` through `BUG-2067`)** since `0.8.9`: eliminates unwanted global multiplayer pauses (`core.no_mp_pause`), closes 35 cross-stage UI rendering gaps across all 6 stages, fixes 69 pre-release deep-audit bugs (crashes, UAF/SEH leaks, Rivals/economy exploits, save stripping, solo-save isolation, and `Present()` deferrals), incorporates full community and livestream bugfixes, and completes the 15-stage core refactoring (`LiveRef` lifetime safety, grouped global state, unified module lifecycle, flat module splits, lossless frame diagnostics, unified chat, and sanitizer build isolation). Wire-compatible with `0.8.6` through `0.8.9` (only optional trailing fields added).

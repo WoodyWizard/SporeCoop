@@ -8,7 +8,7 @@ reported: 2026-12-23
 source: teamwork-audit-0.8.10
 role: both
 versions: 0.8.10
-fixed_in: unreleased
+fixed_in: 0.8.10.1
 branch: main
 commits: 51e5686e
 tests: make test
@@ -32,3 +32,4 @@ no-fail-run: Teamwork audit fixes verified via unit tests and Gate 1/2.
 
 ## History
 - 2026-12-23: opened and fixed in the post-0.8.10 Teamwork audit pass.
+- 2026-12-23: released in 0.8.10.1.
