@@ -27,6 +27,8 @@
 #include <algorithm>
 #include <deque>
 
+#include "civ.h"
+#include "civ_logic.h"
 #include "civ_rivals.h"
 #include "civ_rivals_logic.h"
 #include "designs.h"
@@ -250,16 +252,33 @@ static void SK_THISCALL h_Apply(void* planner, uint32_t id, const uint32_t* key)
            key[0], cur ? cur[0] : 0);
 }
 
-// ---- the planner's palette tile: our own design shown
+// ---- the planner's palette tile: our own design shown (BUG-2075: match shared capital building tiles to host)
 static bool SK_THISCALL h_Tile(void* planner, uint32_t id, const uint32_t* key, const uint32_t* png)
 {
     if (active() && id != kUfoDesign) {
-        species::Key mine = species::own_design(id);
-        if (mine.instance && R(key, 12) && key[0] != mine.instance) {
-            uint32_t loc = creations::local_preview_instance(mine.instance, mine.group);
-            uint32_t k[3] = {loc ? loc : mine.instance, mine.type, mine.group};
-            g_tiles++;
-            return o_Tile(planner, id, k, nullptr); // (the picture from our creation's key)
+        bool allow_own = true;
+        if (!civ_rivals::active() && S) {
+            constexpr uint32_t kCityType = 0xEE9B2232u;
+            void* edited = nullptr;
+            if (R(planner, 0x44)) {
+                if (void* raw = F<void*>(planner, 0x40); raw && R(raw, 0x10))
+                    edited = game::cast(raw, kCityType);
+            }
+            if (!edited)
+                edited = civ::planner_city();
+            if (edited) {
+                uint8_t city_owner = civ::owner_of_city(edited);
+                allow_own = civlogic::should_override_planner_tile_with_own_design(false, id, city_owner, S->my_id());
+            }
+        }
+        if (allow_own) {
+            species::Key mine = species::own_design(id);
+            if (mine.instance && R(key, 12) && key[0] != mine.instance) {
+                uint32_t loc = creations::local_preview_instance(mine.instance, mine.group);
+                uint32_t k[3] = {loc ? loc : mine.instance, mine.type, mine.group};
+                g_tiles++;
+                return o_Tile(planner, id, k, nullptr); // (the picture from our creation's key)
+            }
         }
     }
     // BUG-1622: remap a raw host building/vehicle design key (e.g. from BUG-1157 culture sync) to our
@@ -522,10 +541,29 @@ void tick(double now)
                                 : i18n::tr("Your new design is saved to your nation and synced to all players.",
                                            "Ваш новый дизайн сохранен для вашей нации и отправлен всем игрокам."));
         } else {
-            coop_core::feed(t.outfit
-                                ? i18n::tr("your Civ outfit is yours: your cities' citizens wear it on every game")
-                                : i18n::tr("your new design is yours: your cities and vehicles show it on every game "
-                                           "(the civilization's designs stay the host's)"));
+            if (t.outfit) {
+                coop_core::feed(i18n::tr(
+                    "Your Civ outfit is saved: your cities' citizens wear it for all players.",
+                    "Ваш костюм этапа Цивилизации сохранен: жители ваших городов носят его у всех игроков."));
+            } else if (civlogic::is_civ_building_design(t.id)) {
+                bool owns_city = S && civ::player_owns_any_city(S->my_id());
+                coop_core::feed(
+                    owns_city
+                        ? i18n::tr("Building plan saved: your own cities show it for all players (the shared capital "
+                                   "keeps the host's designs).",
+                                   "План здания сохранен: ваши города показывают его у всех игроков (общая столица "
+                                   "использует дизайны хоста).")
+                        : i18n::tr("Building plan saved to your designs (the shared capital keeps the host's designs; "
+                                   "capture or receive your own city via F9 to use yours).",
+                                   "План здания сохранен в ваши дизайны (общая столица использует дизайны хоста; "
+                                   "захватите или получите свой город через F9, чтобы применялись ваши)."));
+            } else {
+                coop_core::feed(i18n::tr(
+                    "Vehicle design saved: your vehicles show it for all players (the host's vehicles keep the host's "
+                    "designs).",
+                    "Дизайн техники сохранен: ваша техника показывает его у всех игроков (техника хоста сохраняет "
+                    "дизайны хоста)."));
+            }
         }
     } else
         coop_core::feed(i18n::tr("Your design could not be shared with the other players.",

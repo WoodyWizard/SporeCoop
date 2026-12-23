@@ -75,7 +75,7 @@ static T& F(void* p, uintptr_t off) { return *(T*)((uint8_t*)p + off); }
 static uintptr_t a_RelGet, a_Apply, a_ApplyEv, a_War, a_Ally, a_Peace, a_Break, a_Reset, a_Calc, a_EvIndex,
     a_StarMgr, a_GetEmpire, a_StarRec, a_GetPlanetRec, a_Contact, a_Spoken, a_NounMgr, a_PlayerEmpire, a_PlayerPol,
     a_StartTribute, a_ClearTribute, a_ClearTributePayRet, a_ExpireTribute, a_GetHomeStar, a_RequireHomePlanet, a_GetPlanetID,
-    a_CommGet, a_CommRemove, a_CommCreate8, a_CommAction,
+    a_CommGet, a_CommRemove, a_CommCreate8, a_CommAction, a_CommClose, a_MsgMgrGet,
     a_TransferStar, a_BuyStar, a_TrEstablish, a_TrCancel, a_TrSetProgress, a_HireAttack;
 
 using CommAction_t = void(__cdecl*)(const uint32_t*, uint32_t, void*);
@@ -631,6 +631,20 @@ static uint32_t flags_with(void* e1, void* e2)
     return r ? F<uint32_t>(r, 4) & 3 : 0;
 }
 
+// BUG-2074: Mirror SporeApp 0x00AEA190 when blocking a Space comm action on a partner mirror empire
+// so cCommManager's click handler (0x00AEBD49 -> 0x00AEA7D0) does not clear [cm+0x20] with the UI stuck open.
+static void close_comm_screen_ui()
+{
+    if (a_CommGet && a_CommClose) {
+        if (void* cm = cdecl_call<void*>(a_CommGet))
+            thiscall<void>(a_CommClose, cm);
+    }
+    if (a_MsgMgrGet) {
+        if (void* mm = cdecl_call<void*>(a_MsgMgrGet))
+            skg::vcall<void>(mm, 0x18 / 4, 0x0490D429u, (void*)nullptr, (void*)nullptr, (void*)nullptr);
+    }
+}
+
 static void __cdecl h_CommAction(const uint32_t* action_key, uint32_t npc_pol, void* mission_obj)
 {
     // BUG-1646: partner colonies are represented locally by synthetic mirror cEmpire objects.
@@ -649,6 +663,7 @@ static void __cdecl h_CommAction(const uint32_t* action_key, uint32_t npc_pol, v
                     "Use the Co-op window (F9 -> Space) to gift, trade, or change diplomacy with a partner",
                     "Используйте окно Co-op (F9 -> Космос) для подарков, торговли и дипломатии с напарником"));
             }
+            close_comm_screen_ui();
             return;
         }
     }
@@ -1823,6 +1838,8 @@ static bool init(const SkHost* h, SkMod* m)
     a_CommRemove = S("SporeCoop::cCommManager_RemoveCommEvent");
     a_CommCreate8 = S("SporeCoop::cCommManager_CreateSpaceCommEvent8");
     a_CommAction = S("SporeCoop::SpaceComm_HandleAction");
+    a_CommClose = S("SporeCoop::cCommManager_CloseCommScreen");
+    a_MsgMgrGet = S("App::IMessageManager::Get");
     a_TransferStar = S("SporeCoop::TransferStarOwnership");
     a_BuyStar = S("SporeCoop::Space_BuyStar");
     a_TrEstablish = S("SporeCoop::SpaceTradeRoute_Establish");

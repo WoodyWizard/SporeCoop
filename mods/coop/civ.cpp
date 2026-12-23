@@ -747,6 +747,14 @@ uint8_t owner_of_city(void* c)
     return it == g_city_owner.end() ? 0xFF : it->second;
 }
 
+bool player_owns_any_city(uint8_t pid)
+{
+    for (const auto& [c, o] : g_city_owner)
+        if (c && o == pid)
+            return true;
+    return false;
+}
+
 int host_index_of_city(void* c)
 {
     for (size_t i = 0; i < g_host_cities.size(); i++)
@@ -6820,11 +6828,20 @@ std::vector<syncdbg::Entry> sync_entries()
     return v;
 }
 
-// own selected vehicles (ids as the host knows them); none: the own city whose menu was opened
+// BUG-2073: when inside City Planner, F9 targets the edited city (if owned by me) rather than
+// off-screen selected map vehicles; outside City Planner, selected own vehicles take priority, else g_ui_city.
 static void own_selection(std::vector<uint16_t>& vehicles, int& city)
 {
     uint8_t me = C.sess->my_id();
     city = -1;
+    if (void* pc = planner_city()) {
+        bool pc_mine = (owner_of_city(pc) == me);
+        int pc_idx = pc_mine ? host_index_of_city(pc) : -1;
+        civlogic::GivePick pick = civlogic::choose_give_target(true, pc_mine, pc_idx, false, false, -1);
+        if (pick.kind == civlogic::GiveKind::City)
+            city = pick.city_idx;
+        return;
+    }
     game::LiveScope live; // (BUG-1053: one walk)
     if (C.sess->role() == net::Role::Host) {
         hv_each([&](const HvRef& x) {
@@ -6836,8 +6853,11 @@ static void own_selection(std::vector<uint16_t>& vehicles, int& city)
             if (x.v && x.g->owner == me && (g_cmd_listed_fix ? gv_ok(x) : true) && F<uint8_t>(x.v, kVSelected)) // (BUG-1053)
                 vehicles.push_back(x.id);
         });
-    if (vehicles.empty() && g_ui_city && owner_of_city(g_ui_city) == me)
-        city = host_index_of_city(g_ui_city);
+    bool ui_mine = (g_ui_city && owner_of_city(g_ui_city) == me);
+    int ui_idx = ui_mine ? host_index_of_city(g_ui_city) : -1;
+    civlogic::GivePick pick = civlogic::choose_give_target(false, false, -1, !vehicles.empty(), ui_mine, ui_idx);
+    if (pick.kind == civlogic::GiveKind::City)
+        city = pick.city_idx;
 }
 
 int own_selected(bool* is_city)

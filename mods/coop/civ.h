@@ -78,6 +78,9 @@ bool hit_is_cosmetic(void* attacker);
 void fire_local(void* owner, uintptr_t ret, bool fired); // BUG-0530 diagnostics (guest)
 // BUG-0493: the open city planner of this game holds this city (the mod changes none of its buildings then)
 bool planner_holds_city(void* city);
+void* planner_city();
+uint8_t owner_of_city(void* city);
+bool player_owns_any_city(uint8_t pid);
 void planner_probe_tick(); // BUG-0682 tests: `coop.civ planner_probe on`
 // BUG-1781 (CIV-04): flush deferred Civ Rivals Keep/Convert specialty prompts after cCity::ChangeOwner finishes
 void on_rivals_city_owner_changed(void* city, uint32_t new_pol);

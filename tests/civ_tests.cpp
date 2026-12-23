@@ -1242,6 +1242,67 @@ int main()
         CHECK(!guest_planet_won_transition(true, true, true, false));   // already owned on join
         CHECK(!guest_planet_won_transition(true, false, true, true));   // already shown once
         CHECK(!guest_planet_won_transition(true, false, false, false)); // still not owned
+
+        // BUG-2073: F9 give target prioritizes open City Planner city over off-screen selected vehicles
+        {
+            GivePick p = choose_give_target(true, true, 2, true, true, 0);
+            CHECK(p.kind == GiveKind::City && p.city_idx == 2); // planner own city wins over selected vehicles
+            p = choose_give_target(true, false, -1, true, true, 0);
+            CHECK(p.kind == GiveKind::None && p.city_idx == -1); // planner open on shared/foreign city hides map vehicles
+            p = choose_give_target(true, true, -1, true, false, -1);
+            CHECK(p.kind == GiveKind::None && p.city_idx == -1); // invalid planner city index
+            p = choose_give_target(false, false, -1, true, true, 1);
+            CHECK(p.kind == GiveKind::Vehicles && p.city_idx == -1); // outside planner, vehicles take priority
+            p = choose_give_target(false, false, -1, false, true, 3);
+            CHECK(p.kind == GiveKind::City && p.city_idx == 3); // outside planner, no vehicles -> ui_city
+            p = choose_give_target(false, false, -1, false, false, 3);
+            CHECK(p.kind == GiveKind::None && p.city_idx == -1); // outside planner, foreign ui_city
+        }
+
+        // BUG-2074: Together Guest NPC diplomacy option-picker suppression + blocked action coverage
+        {
+            using namespace civ_rivals_logic;
+            CHECK(together_guest_suppressed_npc_comm_dialog(0x18371572u)); // declare war request
+            CHECK(together_guest_suppressed_npc_comm_dialog(0x1AA5BFF0u)); // NPC diplomatic favor/offer
+            CHECK(together_guest_suppressed_npc_comm_dialog(0x832B3AA4u)); // trade route proposal
+            CHECK(together_guest_suppressed_npc_comm_dialog(0x6EECEEF0u)); // tribute demand
+            CHECK(together_guest_suppressed_npc_comm_dialog(0x822E8DE4u)); // pending request 0
+            CHECK(together_guest_suppressed_npc_comm_dialog(0xA1566B04u)); // pending request 1
+            CHECK(together_guest_suppressed_npc_comm_dialog(0x2AB3E3ADu)); // pending request 2
+            CHECK(!together_guest_suppressed_npc_comm_dialog(0x6B6AD65Eu)); // NPC surrender 1 allowed
+            CHECK(!together_guest_suppressed_npc_comm_dialog(0xD9597CC9u)); // NPC surrender 2 allowed
+            CHECK(!together_guest_suppressed_npc_comm_dialog(0xE05D0481u)); // City-Buy negotiation allowed
+            CHECK(!together_guest_suppressed_npc_comm_dialog(0x942BFB93u)); // normal player-opened comm screen allowed
+            CHECK(!together_guest_suppressed_npc_comm_dialog(0x12345678u)); // unknown dialog fail-open
+            CHECK(together_guest_comm_blocked(0x24E1525Du)); // Accept join war blocked (now closes Comm UI cleanly)
+            CHECK(together_guest_comm_blocked(0x9F0FF4CBu)); // Accept +2000 ally & attack blocked
+            CHECK(together_guest_comm_blocked(0xE7977907u)); // Accept +4000 cut trade blocked
+            CHECK(together_guest_comm_blocked(0xD50A1A6Du)); // Accept break trade favor blocked
+            CHECK(together_guest_comm_blocked(0xCADAC8A0u)); // Trade Route Accept blocked
+            CHECK(together_guest_comm_blocked(0x1125D6A9u)); // Trade Route Decline blocked
+            CHECK(together_guest_comm_blocked(0x23A2D684u)); // Pay Tribute blocked
+        }
+
+        // BUG-2075: Guest City Planner building palette tiles match shared capital host designs (Variant A)
+        {
+            CHECK(is_civ_building_design(0x99E92F05u)); // City Hall
+            CHECK(is_civ_building_design(0x4E3F7777u)); // House
+            CHECK(is_civ_building_design(0x47C10953u)); // Factory
+            CHECK(is_civ_building_design(0x72C49181u)); // Entertainment
+            CHECK(!is_civ_building_design(0xF670AA43u)); // land vehicle
+            CHECK(!is_civ_building_design(0x98E03C0Du)); // UFO
+            // Together mode: shared capital (kShared) and Host city (0) do not override building tiles with Guest designs
+            CHECK(!should_override_planner_tile_with_own_design(false, 0x4E3F7777u, kShared, 1));
+            CHECK(!should_override_planner_tile_with_own_design(false, 0x47C10953u, 0, 1));
+            CHECK(!should_override_planner_tile_with_own_design(false, 0x99E92F05u, kShared, 1));
+            // Together mode: Guest's own city (owner == 1) overrides building tiles with Guest designs
+            CHECK(should_override_planner_tile_with_own_design(false, 0x4E3F7777u, 1, 1));
+            CHECK(should_override_planner_tile_with_own_design(false, 0x72C49181u, 1, 1));
+            // Together mode: vehicle tiles always override with Guest's own vehicle designs (even in shared capital)
+            CHECK(should_override_planner_tile_with_own_design(false, 0xF670AA43u, kShared, 1));
+            // Rivals mode: always overrides
+            CHECK(should_override_planner_tile_with_own_design(true, 0x4E3F7777u, kShared, 1));
+        }
     }
     printf(g_fail ? "civ_tests: %d FAILED\n" : "civ_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;

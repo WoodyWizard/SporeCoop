@@ -1023,4 +1023,46 @@ inline bool guest_planet_won_transition(bool inited, bool prev_owned, bool cur_o
 {
     return inited && !prev_owned && cur_owned && !already_shown;
 }
+
+// BUG-2073: When City Planner is open, F9 ownership targets the edited city (if owned by me),
+// never off-screen map vehicles (Spore leaves kVSelected set on vehicles while Planner is open).
+enum class GiveKind : uint8_t { None = 0, Vehicles = 1, City = 2 };
+struct GivePick {
+    GiveKind kind = GiveKind::None;
+    int city_idx = -1;
+};
+
+inline GivePick choose_give_target(bool planner_open, bool planner_city_mine, int planner_city_idx,
+                                   bool has_selected_vehicles, bool ui_city_mine, int ui_city_idx)
+{
+    if (planner_open) {
+        if (planner_city_mine && planner_city_idx >= 0)
+            return {GiveKind::City, planner_city_idx};
+        return {GiveKind::None, -1};
+    }
+    if (has_selected_vehicles)
+        return {GiveKind::Vehicles, -1};
+    if (ui_city_mine && ui_city_idx >= 0)
+        return {GiveKind::City, ui_city_idx};
+    return {GiveKind::None, -1};
+}
+
+// BUG-2075: Civ building design IDs (City Hall, House, Factory, Entertainment).
+inline bool is_civ_building_design(uint32_t did)
+{
+    return did == 0x99E92F05u || did == 0x4E3F7777u || did == 0x47C10953u || did == 0x72C49181u;
+}
+
+// BUG-2075: In Together mode, civ_own_designs only applies a guest's personal building designs to
+// cities owned by that guest (owner == my_id), not to the shared capital (kShared) or host cities.
+// Vehicles purchased by the guest always belong to the guest, so vehicle tiles still show guest designs.
+inline bool should_override_planner_tile_with_own_design(bool rivals_active, uint32_t design_id,
+                                                         uint8_t edited_city_owner, uint8_t my_id)
+{
+    if (rivals_active)
+        return true;
+    if (!is_civ_building_design(design_id))
+        return true;
+    return edited_city_owner == my_id;
+}
 } // namespace civlogic

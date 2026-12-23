@@ -2248,6 +2248,25 @@ inline bool together_guest_comm_blocked(uint32_t act)
     }
 }
 
+// BUG-2074: Incoming NPC-initiated Civ diplomacy option-picker dialog IDs (file 0xDBF385BF) that should be
+// suppressed on Guests in Together mode (where diplomacy is Host-controlled), while preserving NPC Surrender
+// offers (0x6B6AD65E / 0xD9597CC9), City-Buy negotiation (0xE05D0481), and player-opened comm screens (0x942BFB93).
+inline bool together_guest_suppressed_npc_comm_dialog(uint32_t dialog_id)
+{
+    switch (dialog_id) {
+    case 0x18371572u: // NPC request to declare war on / attack another civ (0x00BF15F0 -> 0x00BF187D)
+    case 0x1AA5BFF0u: // NPC diplomatic offer / favor request (0x00BF13B0 -> 0x00BF15B2)
+    case 0x832B3AA4u: // NPC incoming trade route proposal (Civ_RequestTradeRoute 0x00BF04F9)
+    case 0x6EECEEF0u: // NPC tribute demand (0x00BF75E0 -> 0x00BF782C)
+    case 0x822E8DE4u: // NPC pending diplomatic request dialog 0 (0x00BF0950 -> 0x00BF09B7)
+    case 0xA1566B04u: // NPC pending diplomatic request dialog 1 (0x00BF0950 -> 0x00BF09B0)
+    case 0x2AB3E3ADu: // NPC pending diplomatic request dialog 2 (0x00BF0950 -> 0x00BF099D)
+        return true;
+    default:
+        return false;
+    }
+}
+
 struct CommActionMsg {
     uint32_t action_id = 0;
     uint32_t speaker_pol = 0;
