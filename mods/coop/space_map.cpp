@@ -462,6 +462,18 @@ static void roster_tick(double now)
         if (!g_players.count(id) && id != spaceext::my_id())
             g_force_send = true;
     g_players = ids;
+    if (!spacelogic::spacemap_allows_roster_and_cities(spaceext::is_host(), own_world::space_other())) {
+        for (auto it = g_rosters.begin(); it != g_rosters.end();) {
+            uint8_t id = it->first;
+            it = g_rosters.erase(it);
+            g_pending.erase(id);
+            changed(id);
+        }
+        g_pending.clear();
+        g_requested = false;
+        g_last_bytes.clear();
+        return;
+    }
     if (!spaceext::in_space())
         return;
     if (!g_requested) { // (re)joined or entered space: ask the others for theirs
@@ -644,6 +656,8 @@ static void flush_shared_cities(void*)
         g_pending_shared_epoch = ep;
         return;
     }
+    if (!spacelogic::spacemap_allows_roster_and_cities(spaceext::is_host(), own_world::space_other()))
+        return;
     if (!spaceext::in_space())
         return; // BUG-1733: keep queued shared colony edits across Space Editor visits in the same world!
     auto todo = std::move(g_pending_shared_apply);
@@ -1178,6 +1192,13 @@ static void kept_tick(double now)
         g_win.from_host(wep), g_restore_completed_epoch == wep && wep != 0,
         g_keep_reload_fix && spacerivals::emigration_in_progress(),
         g_restore_own_fix && own_world::space_other());
+    bool want_restore = g_restore_on && spaceext::in_space() && wep != g_win.join &&
+                        !(g_keep_reload_fix && spacerivals::emigration_in_progress());
+    if (!spacelogic::spacemap_allows_roster_and_cities(spaceext::is_host(), own_world::space_other())) {
+        if (want_restore && g_restore_own_fix)
+            g_restore_own_held++;
+        return;
+    }
     // BUG-1151 / BUG-1578: my own colonies' cities (and Space Together shared colonies edited locally) to the host
     if (spaceext::colony_cities_on() && !g_restore_on && spaceext::in_space() &&
         g_win.from_host(wep) && now >= g_cities_next) {
@@ -1207,12 +1228,6 @@ static void kept_tick(double now)
                 if (spacelogic::should_clear_edited_shared_planet(edited_shared, c.planet, landed_planet))
                     g_edited_shared_planets.erase(c.planet);
             }
-    }
-    bool want_restore = g_restore_on && spaceext::in_space() && wep != g_win.join &&
-                        !(g_keep_reload_fix && spacerivals::emigration_in_progress());
-    if (want_restore && g_restore_own_fix && own_world::space_other()) {
-        g_restore_own_held++;
-        want_restore = false;
     }
     if ((want_late_drain || want_restore) && !g_kept_restore_queued && H) {
         g_kept_restore_queued = true;
@@ -1812,7 +1827,8 @@ static std::string spice_text(const Colony& c)
 static std::vector<spaceext::Row> rows()
 {
     std::vector<spaceext::Row> v;
-    if (!spaceext::in_space() || !spaceext::connected())
+    if (!spaceext::in_space() || !spaceext::connected() ||
+        !spacelogic::spacemap_allows_roster_and_cities(spaceext::is_host(), own_world::space_other()))
         return v;
     uint8_t me = spaceext::my_id();
     uint32_t here = star_of(spaceext::ctx().my_place ? spaceext::ctx().my_place() : 0);
@@ -2106,7 +2122,8 @@ static void tick(double now)
     roster_tick(now);
     if (spaceext::connected())
         kept_tick(now);
-    if (!spaceext::in_space())
+    if (!spaceext::in_space() ||
+        !spacelogic::spacemap_allows_roster_and_cities(spaceext::is_host(), own_world::space_other()))
         return;
     // BUG-1647: retry shared colony city blobs that previously returned "wait" while landed on the target planet.
     if (!g_pending_shared_apply.empty() && !g_shared_apply_queued) {
@@ -2123,9 +2140,13 @@ static void tick(double now)
 
 static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
 {
-    if (kind == K_ROSTER)
-        on_roster(origin, r);
-    else if (kind == K_ROSTER_REQ) {
+    const bool allow_map = spacelogic::spacemap_allows_roster_and_cities(spaceext::is_host(), own_world::space_other());
+    if (kind == K_ROSTER) {
+        if (allow_map)
+            on_roster(origin, r);
+    } else if (kind == K_ROSTER_REQ) {
+        if (!allow_map)
+            return;
         g_force_send = true;
         // BUG-1736: enqueue unicast colony blobs ONLY for the requesting peer instead of clearing global
         // hashes and flooding every connected peer with multi-chunk K_KEPT_COLONY blobs.
@@ -2157,6 +2178,8 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         wire::space_map::ColonyPart m;
         std::vector<uint8_t> blob;
         if (!m.read(r))
+            return;
+        if (kind == K_COLONY && !allow_map)
             return;
         if (kind == K_COLONY && spaceext::is_host() && m.to == 0 && origin != spaceext::my_id()) {
             if (!take_part(origin, m, blob))
@@ -2206,7 +2229,7 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         } else if (kind == K_KEPT_COLONY && !spaceext::is_host() && origin == 0) {
             uint8_t owner = 0;
             if (spaceallies::is_partner_city_broadcast(m.to, owner)) {
-                if (!take_part(0, m, blob))
+                if (!allow_map || !take_part(0, m, blob))
                     return;
                 if (owner == spaceext::my_id())
                     return;
@@ -2237,7 +2260,7 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
                         }
                     }
                 }
-            } else if (g_keep_fix && m.to == spaceext::my_id()) {
+            } else if (g_keep_fix && m.to == spaceext::my_id() && (allow_map || g_restore_on)) {
                 if (take_part(0, m, blob))
                     g_restore_cities[m.planet] = std::move(blob);
                 else if (g_restore_on)

@@ -273,6 +273,9 @@ void send(uint8_t kind, const net::Writer& body)
 {
     if (!connected())
         return;
+    if (!spaceext::is_host() && own_world::space_other() &&
+        !spacelogic::space_msg_allowed_in_other_save(kind, true))
+        return;
     net::Writer w;
     w.u8(kind);
     w.u8(C.sess->my_id());
@@ -286,6 +289,9 @@ void send(uint8_t kind, const net::Writer& body)
 static void send_unreliable(uint8_t kind, const net::Writer& body)
 {
     if (!connected())
+        return;
+    if (!spaceext::is_host() && own_world::space_other() &&
+        !spacelogic::space_msg_allowed_in_other_save(kind, true))
         return;
     net::Writer w;
     w.u8(kind);
@@ -303,6 +309,9 @@ static void send_unreliable(uint8_t kind, const net::Writer& body)
 void send_to(uint8_t peer, uint8_t kind, const net::Writer& body)
 {
     if (!connected())
+        return;
+    if (!spaceext::is_host() && own_world::space_other() &&
+        !spacelogic::space_msg_allowed_in_other_save(kind, true))
         return;
     net::Writer w;
     w.u8(kind);
@@ -570,14 +579,16 @@ static uint32_t g_star_species_tx, g_star_species_rx, g_star_species_applied;
 
 static std::mutex g_star_gen_mtx; // BUG-1735: protects g_star_species_*, g_star_gen, and worker-thread outbound queues
 static std::atomic<uint32_t> g_cached_world_epoch{0};
+static std::atomic<bool> g_cached_space_other{false};
 static std::vector<std::pair<uint32_t, wire::Key3>> g_star_species_out_q;
 static std::vector<wire::Key3> g_star_species_want_q;
 static std::vector<spacelogic::StarGenParams> g_star_gen_out_q;
 
-static void star_species_sync_epoch_locked(uint32_t ep)
+static void star_species_sync_epoch_locked(uint32_t ep, bool space_other = false)
 {
     if (ep != g_star_species_epoch) {
-        if (g_star_species_epoch == 0 && ep > 0 && (!g_star_species_cache.empty() || !g_star_species_pending.empty())) {
+        if (spacelogic::should_promote_pre_space_star_species(
+                g_star_species_epoch, ep, space_other, !g_star_species_cache.empty() || !g_star_species_pending.empty())) {
             g_star_species_epoch = ep;
             return;
         }
@@ -590,11 +601,12 @@ static void star_species_sync_epoch_locked(uint32_t ep)
 static void send_star_species(uint32_t star_id, const wire::Key3& key)
 {
     // BUG-1648: allow both Host and Guests (first visitor of an unvisited tech 2..5 star) to sync star species.
-    if (!connected() || !g_star_species_fix || !star_id || !key.v[0])
+    if (!connected() || !g_star_species_fix || !star_id || !key.v[0] ||
+        (!spaceext::is_host() && own_world::space_other()))
         return;
     net::Writer w;
     wire::space_planets::StarSpecies{star_id, key}.write(w);
-    send(kKindStarSpecies, w);
+    spaceext::send(kKindStarSpecies, w);
     g_star_species_tx++;
 }
 
@@ -613,7 +625,8 @@ void replay_star_species_to(uint8_t peer) { enqueue_star_species_replay(peer); }
 
 static bool apply_star_species(uint32_t star_id, const wire::Key3& key)
 {
-    if (!g_star_species_fix || !connected() || !in_space() || !star_id || !key.v[0])
+    if (!g_star_species_fix || !connected() || !in_space() || (!spaceext::is_host() && own_world::space_other()) ||
+        !star_id || !key.v[0])
         return false;
     void* prof = game::species_by_key({key.v[0], key.v[1], key.v[2]});
     if (!prof) {
@@ -685,6 +698,8 @@ static void flush_star_worker_queues()
         sp_want.swap(g_star_species_want_q);
         sg_out.swap(g_star_gen_out_q);
     }
+    if (!spaceext::is_host() && own_world::space_other())
+        return;
     for (const auto& k : sp_want) {
         creations::want_species({k.v[0], k.v[1], k.v[2]});
         creations::want_peer_species(k.v);
@@ -700,7 +715,11 @@ static void flush_star_worker_queues()
 static void star_species_tick(double now)
 {
     g_cached_world_epoch.store(spaceext::world_epoch(), std::memory_order_relaxed);
+    const bool space_other = own_world::space_other();
+    g_cached_space_other.store(space_other, std::memory_order_relaxed);
     flush_star_worker_queues();
+    if (!spacelogic::should_run_star_species_tick(spaceext::is_host(), space_other))
+        return;
     if (now - g_star_species_last_tick < 1.0)
         return;
     g_star_species_last_tick = now;
@@ -708,7 +727,7 @@ static void star_species_tick(double now)
     std::vector<std::pair<uint32_t, wire::Key3>> pending_copy;
     {
         std::lock_guard<std::mutex> lk(g_star_gen_mtx);
-        star_species_sync_epoch_locked(ep);
+        star_species_sync_epoch_locked(ep, space_other);
         if (!g_star_species_fix || !connected() || !in_space() || g_star_species_pending.empty())
             return;
         pending_copy.assign(g_star_species_pending.begin(), g_star_species_pending.end());
@@ -738,7 +757,9 @@ static void* SK_THISCALL h_SpeciesProfile(void* star)
         g.profile_sp = sp;
 
     bool on_main = game::on_main();
-    bool guest_active = g_star_species_fix && connected() && in_space() && C.sess->role() == net::Role::Client;
+    const bool space_other = on_main ? own_world::space_other() : g_cached_space_other.load(std::memory_order_relaxed);
+    bool guest_active = !space_other && g_star_species_fix && connected() && in_space() &&
+                        C.sess->role() == net::Role::Client;
     bool host_active = g_star_species_fix && connected() && in_space() && C.sess->role() == net::Role::Host;
     uint32_t ep = on_main ? spaceext::world_epoch() : g_cached_world_epoch.load(std::memory_order_relaxed);
     uint32_t star_id = 0, tech = 0;
@@ -879,12 +900,12 @@ static constexpr uint8_t kKindStarGen = 82; // space_planets.cpp K_STAR_GEN (BUG
 
 static void send_star_gen(const spacelogic::StarGenParams& sg)
 {
-    if (!connected() || !g_star_gen_sync_fix)
+    if (!connected() || !g_star_gen_sync_fix || (!spaceext::is_host() && own_world::space_other()))
         return;
     net::Writer w;
     wire::space_planets::StarGen msg{sg.star, sg.flags, {sg.tpl[0], sg.tpl[1], sg.tpl[2]}};
     msg.write(w);
-    send(kKindStarGen, w);
+    spaceext::send(kKindStarGen, w);
     g_star_gen_tx++;
 }
 
@@ -1070,10 +1091,11 @@ static void SK_THISCALL h_RequirePlanets(void* sm, void* star, void* p3)
     void* eff_p3 = p3;
     bool applied_from_peer = false;
     bool on_main = game::on_main();
+    const bool space_other = on_main ? own_world::space_other() : g_cached_space_other.load(std::memory_order_relaxed);
     uint32_t cur_ep = on_main ? spaceext::world_epoch() : g_cached_world_epoch.load(std::memory_order_relaxed);
     if (p3 && !IsBadReadPtr(p3, 12)) {
         memcpy(tpl, p3, 12);
-    } else if (g_star_gen_sync_fix && connected() && in_space()) {
+    } else if (!space_other && g_star_gen_sync_fix && connected() && in_space()) {
         uint32_t synced_flags = flags0;
         uint32_t synced_tpl[3] = {0, 0, 0};
         bool use_tpl = false;
@@ -1112,8 +1134,8 @@ static void SK_THISCALL h_RequirePlanets(void* sm, void* star, void* p3)
     bool has_p3 = (p3 && !IsBadReadPtr(p3, 12));
     bool cleared_1000 = ((flags0 & 0x1000u) == 0);
     // SP-14 / BUG-1735: record K_STAR_GEN under mutex; flush outbound send on main thread if off-main.
-    if (g_star_gen_sync_fix && connected() && in_space() && !applied_from_peer && (has_p3 || cleared_1000) &&
-        F<uint8_t>(star, 0xAC) > 0) {
+    if (!space_other && g_star_gen_sync_fix && connected() && in_space() && !applied_from_peer &&
+        (has_p3 || cleared_1000) && F<uint8_t>(star, 0xAC) > 0) {
         uint8_t sg_flags = (uint8_t)((has_p3 ? 1u : 0u) | ((flags0 & 0x1000u) ? 2u : 0u));
         spacelogic::StarGenParams sg{star_id, sg_flags,
                                      {has_p3 ? tpl[0] : 0u, has_p3 ? tpl[1] : 0u, has_p3 ? tpl[2] : 0u}};
@@ -1532,12 +1554,12 @@ static void SK_THISCALL h_SetState(void* m, int s)
     int old = m ? F<int>(m, 0x84) : -1;
     std::vector<Key> tools_before;
     const bool track_accept_tools = g_mission_starter_tools_fix && m && old != 2 && s == 2 && !g_in_mission_sync &&
-                                    in_space() && connected() && coop_bonuses_allowed() && !is_raid(m) &&
-                                    !is_adventure_mission(m);
+                                    in_space() && connected() && (spaceext::is_host() || !own_world::space_other()) &&
+                                    coop_bonuses_allowed() && !is_raid(m) && !is_adventure_mission(m);
     if (track_accept_tools)
         tools_before = snapshot_inventory_tools(inventory());
     o_SetState(m, s);
-    if (!m || old == s || !in_space() || !connected())
+    if (!m || old == s || !in_space() || !connected() || (!spaceext::is_host() && own_world::space_other()))
         return;
     if (is_raid(m)) {
         uint32_t place = mission_place(m);
@@ -2051,7 +2073,7 @@ static void schedule_tut_sync_apply()
 
 static void tut_sync_tick(double now)
 {
-    if (!g_tut_drive_sync_fix || !in_space() || !connected())
+    if (!g_tut_drive_sync_fix || !in_space() || !connected() || (!spaceext::is_host() && own_world::space_other()))
         return;
     // BUG-1648: bidirectional Space tutorial / drive / starter tool sync so a Guest completing Flight School
     // first also unlocks Interstellar Drive & starter tools for Host and other Guests in Space Together.
@@ -2572,10 +2594,12 @@ CALL_GUARD("spacecoop.applying_combat", g_applying_combat);
 static int SK_THISCALL h_CombatantDamage(void* combat, float dmg, uint32_t pol, int type, const float* dir,
                                          void* attacker)
 {
-    if (in_space() && connected() && !g_applying_combat && squadron::is_cosmetic_player_fx_hit(attacker))
+    const bool solo_guest = !spaceext::is_host() && own_world::space_other();
+    if (!solo_guest && in_space() && connected() && !g_applying_combat && squadron::is_cosmetic_player_fx_hit(attacker))
         return 0; // BUG-1668 / BUG-1730: cosmetic partner weapon FX (incl. deferred projectiles/AoE/beams) never deals local damage
     int ret = o_CombatantDamage(combat, dmg, pol, type, dir, attacker);
-    if (!g_world_combat_fix || g_applying_combat || !in_space() || !connected() || !(dmg > 0.f) || !std::isfinite(dmg))
+    if (solo_guest || !g_world_combat_fix || g_applying_combat || !in_space() || !connected() || !(dmg > 0.f) ||
+        !std::isfinite(dmg))
         return ret;
     if (!combat || !readable_vt(combat, 0x40, 0x10))
         return ret;
@@ -2624,8 +2648,8 @@ static uint32_t SK_THISCALL h_SpaceGameMsg(void* sg, uint32_t msg, int* data)
     uint32_t pid = 0, noun = 0;
     net::Vec3 pos{};
     bool captured = false;
-    if (is_col_op && g_world_combat_fix && !g_applying_combat && in_space() && connected() && sg &&
-        skg::readable(sg, 0x20)) {
+    if (is_col_op && g_world_combat_fix && !g_applying_combat && in_space() && connected() &&
+        (spaceext::is_host() || !own_world::space_other()) && sg && skg::readable(sg, 0x20)) {
         void* target = F<void*>(sg, 0x18);
         if (target && skg::readable(target, 0x28)) {
             // For Demolish Colony (0x035EEE4D), spaceGame+0x18 is the selected building: resolve its cCity.
@@ -3032,7 +3056,8 @@ static void SK_THISCALL h_PlanetSetName(void* planet_rec, const void* str16)
     o_PlanetSetName(planet_rec, str16);
     // BUG-1787 (SPACE-21): suppress procedural generation renames during RequirePlanetsForStar and off-main calls.
     if (g_applying_rename || gen().generating || !game::on_main() || !g_rename_sync_fix || !in_space() ||
-        !connected() || !planet_rec || !skg::readable(planet_rec, 0x188))
+        !connected() || (!spaceext::is_host() && own_world::space_other()) || !planet_rec ||
+        !skg::readable(planet_rec, 0x188))
         return;
     uint32_t pid = F<uint32_t>(planet_rec, 0x184);
     std::string name = read_eastl_u16_utf8(str16);
@@ -3052,7 +3077,7 @@ static void SK_THISCALL h_StarSetName(void* star_rec, const void* str16)
     o_StarSetName(star_rec, str16);
     // BUG-1787 (SPACE-21): suppress procedural generation renames during RequirePlanetsForStar and off-main calls.
     if (g_applying_rename || gen().generating || !game::on_main() || !g_rename_sync_fix || !in_space() ||
-        !connected() || !star_rec || !skg::readable(star_rec, 0x74))
+        !connected() || (!spaceext::is_host() && own_world::space_other()) || !star_rec || !skg::readable(star_rec, 0x74))
         return;
     uint32_t sid = F<uint32_t>(star_rec, 0x70);
     std::string name = read_eastl_u16_utf8(str16);
@@ -3082,7 +3107,8 @@ uint32_t active_planet_id_now()
 static uint8_t SK_THISCALL h_GenesisHit(void* self, void* tool, const float* pos, int hit, int a4)
 {
     uint8_t ok = o_GenesisHit(self, tool, pos, hit, a4);
-    if (ok && !g_applying_world_tool && in_space() && connected() && pos && skg::readable(pos, 12)) {
+    if (ok && !g_applying_world_tool && in_space() && connected() &&
+        (spaceext::is_host() || !own_world::space_other()) && pos && skg::readable(pos, 12)) {
         uint32_t pid = active_planet_id_now();
         if (pid && net::finite3(pos)) {
             net::Writer w;
@@ -3104,7 +3130,8 @@ static void SK_THISCALL h_GenesisUpdate(void* highLOD, uint32_t dtLo, uint32_t d
 {
     // BUG-1665: during Genesis Device wave, allow space_eco.cpp to capture & sync PlanetEco_AddPlant/AddAnimal
     // calls with player_flag == 0, and keep K_TERRA_REC streaming T3 atmo/temp to all partners.
-    bool sync = !g_applying_world_tool && in_space() && connected();
+    bool sync = !g_applying_world_tool && in_space() && connected() &&
+                (spaceext::is_host() || !own_world::space_other());
     if (sync)
         spaceext::set_genesis_eco_active(true);
     o_GenesisUpdate(highLOD, dtLo, dtHi);
@@ -3123,7 +3150,8 @@ static void __cdecl h_PlaceBldg(uint32_t prop_id, const float* pos, float scale)
     if (!g_applying_world_tool && in_space() && connected() && block_non_owner_homeworld(active_planet_id_now()))
         return;
     o_PlaceBldg(prop_id, pos, scale);
-    if (g_applying_world_tool || !in_space() || !connected() || !pos || !skg::readable(pos, 12))
+    if (g_applying_world_tool || !in_space() || !connected() || (!spaceext::is_host() && own_world::space_other()) ||
+        !pos || !skg::readable(pos, 12))
         return;
     uint32_t pid = active_planet_id_now();
     if (!pid || !prop_id || !net::finite3(pos) || !std::isfinite(scale))
@@ -3143,7 +3171,8 @@ static void __cdecl h_PlaceUber(uint32_t prop_id, const float* pos)
     if (!g_applying_world_tool && in_space() && connected() && block_non_owner_homeworld(active_planet_id_now()))
         return;
     o_PlaceUber(prop_id, pos);
-    if (g_applying_world_tool || !in_space() || !connected() || !pos || !skg::readable(pos, 12))
+    if (g_applying_world_tool || !in_space() || !connected() || (!spaceext::is_host() && own_world::space_other()) ||
+        !pos || !skg::readable(pos, 12))
         return;
     uint32_t pid = active_planet_id_now();
     if (!pid || !prop_id || !net::finite3(pos))
@@ -3412,10 +3441,12 @@ static bool SK_THISCALL h_ToolMsg(void* self, uint32_t msg, uint32_t* m)
         uint32_t so = (sr && skg::readable(sr, 0x58)) ? F<uint32_t>(sr, 0x54) : 0xFFFFFFFFu;
         bool riv = space_rivals_active() || spacerivals::stage_rivals_wanted() || spaceext::rivals();
         if (spacelogic::guest_together_superweapon_blocked(true, true, spaceext::is_host(), riv,
-                                                           spacelogic::kToolPlanetBuster, so, player_pol()))
+                                                           spacelogic::kToolPlanetBuster, so, player_pol(),
+                                                           own_world::space_other()))
             return false;
     }
-    if (msg == kMsgSculpt && !g_applying && m && !IsBadReadPtr(m, 0x2C)) {
+    const bool solo_guest = !spaceext::is_host() && own_world::space_other();
+    if (!solo_guest && msg == kMsgSculpt && !g_applying && m && !IsBadReadPtr(m, 0x2C)) {
         const uint8_t* xf = (const uint8_t*)(uintptr_t)m[10];
         if (xf && !IsBadReadPtr(xf, 0x38)) {
             g_sculpt_seen++;
@@ -3433,8 +3464,8 @@ static bool SK_THISCALL h_ToolMsg(void* self, uint32_t msg, uint32_t* m)
                 g_sculpt_sent++;
             }
         }
-    } else if ((msg == kMsgTerrainStamp || msg == kMsgSanctuary) && !g_applying && !g_applying_world_tool &&
-               m && !IsBadReadPtr(m, 0x2C)) {
+    } else if (!solo_guest && (msg == kMsgTerrainStamp || msg == kMsgSanctuary) && !g_applying &&
+               !g_applying_world_tool && m && !IsBadReadPtr(m, 0x2C)) {
         // BUG-1666: sync persistent terrain stamp props (volcanoes, atmo/drought generators, ice storms, craters)
         // and Wildlife Sanctuary creation message (0x0643D5CB).
         const uint8_t* xf = (const uint8_t*)(uintptr_t)m[10];
@@ -3448,7 +3479,7 @@ static bool SK_THISCALL h_ToolMsg(void* self, uint32_t msg, uint32_t* m)
             send(K_PLACE_OBJECT, w);
             g_po_tx++;
         }
-    } else if (msg == kMsgSupersizer && !g_applying && !g_applying_world_tool && !g_applying_tool_fx &&
+    } else if (!solo_guest && msg == kMsgSupersizer && !g_applying && !g_applying_world_tool && !g_applying_tool_fx &&
                g_tools_sync_fix && self && skg::readable(self, 0x1C)) {
         // SpaceToolListener_HandleMessage ignores param_3 for kMsgSupersizer and reads
         // key[3] at listener+0x04..0x0F and pos[3] at listener+0x10..0x18 (BUG-1695).
@@ -3466,7 +3497,7 @@ static bool SK_THISCALL h_ToolMsg(void* self, uint32_t msg, uint32_t* m)
             g_tfx_tx++;
         }
         // Note: kMsgBeamDown (0x05E4F788) is handled in SpaceGameUI, never dispatched to SpaceToolListener.
-    } else if ((msg == kMsgBusterDetonate || msg == kMsgBusterFinish || msg == kMsgMonolithUplift) &&
+    } else if (!solo_guest && (msg == kMsgBusterDetonate || msg == kMsgBusterFinish || msg == kMsgMonolithUplift) &&
                !g_applying && !g_applying_world_tool && in_space() && connected()) {
         // BUG-1646: sync Planet Buster detonation/finish and Monolith uplift on non-protected planets.
         uint32_t pid = active_planet_id_now();
@@ -3491,7 +3522,7 @@ static bool SK_THISCALL h_ToolMsg(void* self, uint32_t msg, uint32_t* m)
         }
     }
     bool r = o_ToolMsg(self, msg, m);
-    if (msg == kMsgEcoMutate && !g_applying && !g_applying_world_tool && in_space() && connected())
+    if (!solo_guest && msg == kMsgEcoMutate && !g_applying && !g_applying_world_tool && in_space() && connected())
         spaceext::sync_eco_active_planet_now(); // BUG-1669: Eco Mutation rewrites planetRec+0xBC/+0xD0
     return r;
 }
@@ -3509,7 +3540,8 @@ static bool SK_THISCALL h_ToolHit(void* self, void* tool, const float* pos, int 
     g_own_hit_at = H->time_seconds();
     callguard::Depth d(g_tool_hit_depth);
     bool ok = o_ToolHit(self, tool, pos, hit, x);
-    if (ok && !g_applying_world_tool && in_space() && connected() && pos && skg::readable(pos, 12) &&
+    if (ok && !g_applying_world_tool && in_space() && connected() &&
+        (spaceext::is_host() || !own_world::space_other()) && pos && skg::readable(pos, 12) &&
         skg::readable(tool, 0x10)) {
         const uint32_t* key = skg::vcall<const uint32_t*>(tool, 0x18 / 4);
         uint32_t tid = (key && skg::readable(key, 4)) ? key[0] : 0u;
@@ -3541,7 +3573,7 @@ static void SK_THISCALL h_SetColors(void* terrain, int ramp, uint32_t a, uint32_
     if (g_tool_hit_depth > 0 && !g_applying && in_space() && connected() &&
         block_non_owner_homeworld(active_planet_id_now()))
         return;
-    if (g_tool_hit_depth > 0 && !g_applying) {
+    if (g_tool_hit_depth > 0 && !g_applying && (spaceext::is_host() || !own_world::space_other())) {
         g_colour_seen++;
         uint32_t place = sculpt_place();
         if (place && g_terra_sculpt_fix) {
@@ -3813,7 +3845,8 @@ static uint8_t gift_target(uint8_t requested)
 
 int spice(std::string& to, uint8_t target)
 {
-    if (!in_space() || !connected() || spaceext::hold_outgoing_cargo())
+    if (!in_space() || !connected() || (!spaceext::is_host() && own_world::space_other()) ||
+        spaceext::hold_outgoing_cargo())
         return -1;
     uint8_t t = gift_target(target);
     if (t == 0xFF)
@@ -3826,7 +3859,8 @@ int spice(std::string& to, uint8_t target)
 
 int give_spice(int n, uint8_t to)
 {
-    if (!in_space() || !connected() || spaceext::hold_outgoing_cargo())
+    if (!in_space() || !connected() || (!spaceext::is_host() && own_world::space_other()) ||
+        spaceext::hold_outgoing_cargo())
         return 0;
     // Check the exact recipient again at click time. Never redirect a stale choice to a different ally.
     to = gift_target(to);
@@ -4017,6 +4051,9 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         }
     }
     if (origin == C.sess->my_id())
+        return;
+    if (!spaceext::is_host() && own_world::space_other() &&
+        !spacelogic::space_msg_allowed_in_other_save(kind, false))
         return;
     double now = H->time_seconds();
     switch (kind) {
@@ -4838,7 +4875,8 @@ static void on_gift(uint8_t kind, uint8_t origin, const Key& k, int n)
         return;
     }
     // A war can start while a gift is in flight or waiting for a cargo restore. A refund is still owed.
-    const bool blocked = kind == K_GIFT && !gift_ally(origin);
+    const bool other_save = !spaceext::is_host() && own_world::space_other();
+    const bool blocked = kind == K_GIFT && (!gift_ally(origin) || other_save);
     const bool restoring = kind == K_GIFT && !blocked && spaceext::hold_grants();
     if (restoring && g_gifts_wait.size() < 64) { // BUG-1415: not into the replaced hold
         g_gifts_wait.push_back({{origin, k, n}, spaceext::world_epoch()});
@@ -4859,8 +4897,8 @@ static void on_gift(uint8_t kind, uint8_t origin, const Key& k, int n)
         }
         GiftOut g = *it;
         g_gifts_out.erase(it); // before anything is paid: once
-        // BUG-0225: another Space world in memory now (a load came between): gift_owed_tick decides
-        bool other_world = spaceext::owed_id() && g.epoch != spaceext::world_epoch();
+        // BUG-0225: another Space world in memory now (or guest in a solo Space save): gift_owed_tick decides
+        bool other_world = other_save || (spaceext::owed_id() && g.epoch != spaceext::world_epoch());
         if (other_world || spaceext::hold_grants() || !add_spice(k, n)) { // BUG-1415: not into the replaced hold
             g_gifts_owed.push_back({k, n, g.epoch, g.tag});
             g_gift_back_owed++;
@@ -4914,6 +4952,8 @@ static void on_gift(uint8_t kind, uint8_t origin, const Key& k, int n)
 // BUG-0226: owed spice, back in Space (also after the session ended)
 static void gift_owed_tick()
 {
+    if (!spaceext::is_host() && own_world::space_other())
+        return;
     if (!g_gifts_wait.empty() && in_space() && inventory() && !spaceext::hold_grants()) { // BUG-1415: the restore is done
         auto wait = std::move(g_gifts_wait);
         g_gifts_wait.clear();
@@ -4972,6 +5012,7 @@ static void gift_owed_tick()
 // ---------------- frame ----------------
 void tick(double now)
 {
+    g_cached_space_other.store(own_world::space_other(), std::memory_order_relaxed);
     spaceext::tick_all(now); // features check the stage and the session themselves (and the world epoch)
     down_world_tick(now);    // BUG-0229: first end or pause the disabled state,
     down_owed_tick();        // BUG-0228: then an owed clear of its invincibility
@@ -4979,7 +5020,7 @@ void tick(double now)
     terra_late_tick(now);    // BUG-1155
     star_species_tick(now);  // BUG-1626
     peer_replay_tick(now);   // BUG-1736: paced per-peer unicast join replays
-    if (!in_space() || !connected())
+    if (!in_space() || !connected() || (!spaceext::is_host() && own_world::space_other()))
         return;
     if (C.partners)
         for (auto& p : C.partners())
@@ -5011,8 +5052,8 @@ void draw_overlay()
     int sw = 0, sh = 0;
     H->screen_size(&sw, &sh);
     // BUG-2048: compact on-planet defense HUD counter during an active local or allied-partner raid / eco-disaster.
-    if (g_events_eco_ui_fix && in_space() && connected() && !cinematic_playing() && a_Context &&
-        cdecl_call<int>(a_Context) == 0 && sw > 0) {
+    if (g_events_eco_ui_fix && in_space() && connected() && (spaceext::is_host() || !own_world::space_other()) &&
+        !cinematic_playing() && a_Context && cdecl_call<int>(a_Context) == 0 && sw > 0) {
         uint32_t pid = active_planet_id_now();
         if (pid) {
             int active_kind = -1; // 0 = raid, 1 = eco_disaster
@@ -5148,6 +5189,7 @@ void on_session_end()
         g_star_gen_out_q.clear();
         g_star_species_epoch = 0;
     }
+    g_cached_space_other.store(false, std::memory_order_relaxed);
     g_pending_place_objs.clear();
     g_pending_monoliths.clear();
     g_terrain_held.clear();
@@ -6360,7 +6402,8 @@ void replay_raider_rally(uint32_t planet_id, const float pos[3])
 void notify_city_destroyed(void* city, uint32_t attacker_pol)
 {
     if (!spacecoop::g_world_combat_fix || spacecoop::g_applying_combat || !spacecoop::in_space() ||
-        !spacecoop::connected() || !city || !skg::readable(city, 0x28))
+        !spacecoop::connected() || (!spaceext::is_host() && own_world::space_other()) || !city ||
+        !skg::readable(city, 0x28))
         return;
     uint32_t pid = spacecoop::active_planet_id_now();
     uint32_t noun = game::noun_id(city);
@@ -6382,8 +6425,8 @@ void notify_city_destroyed(void* city, uint32_t attacker_pol)
 
 void notify_player_fire_fx(uint32_t place, uint32_t tool_inst, const float aim[3], int dp, int a5)
 {
-    if (!spacecoop::g_world_combat_fix || !spacecoop::in_space() || !spacecoop::connected() || !place || !tool_inst ||
-        !aim || !net::finite3(aim))
+    if (!spacecoop::g_world_combat_fix || !spacecoop::in_space() || !spacecoop::connected() ||
+        (!spaceext::is_host() && own_world::space_other()) || !place || !tool_inst || !aim || !net::finite3(aim))
         return;
     net::Writer w;
     w.u8(spacecoop::WC_PLAYER_FX);

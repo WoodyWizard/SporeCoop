@@ -27,6 +27,7 @@
 #include "game.h"
 #include "lifecycle.h"
 #include "net/utf8.h"
+#include "own_world.h"
 #include "space_ext.h"
 #include "space_logic.h"
 #include "space_rivals.h"
@@ -353,7 +354,7 @@ bool g_owed_queued;
 void flush_owed(void*)
 {
     g_owed_queued = false;
-    if (g_owed.empty() || !spaceext::in_space())
+    if (g_owed.empty() || !spaceext::in_space() || (!host() && own_world::space_other()))
         return;
     auto owed = std::move(g_owed);
     g_owed.clear();
@@ -390,7 +391,7 @@ void flush_owed(void*)
 
 void owed_tick()
 {
-    if (g_owed.empty() || g_owed_queued || !spaceext::in_space())
+    if (g_owed.empty() || g_owed_queued || !spaceext::in_space() || (!host() && own_world::space_other()))
         return;
     g_owed_queued = true;
     H->run_outside_frame(flush_owed, nullptr);
@@ -667,6 +668,8 @@ static void flush_pending_results(void*)
     g_pending_results.clear();
     uint32_t cur_ep = spaceext::world_epoch();
     for (const auto& pr : list) {
+        if (!host() && own_world::space_other())
+            continue;
         if (pr.ok && pr.epoch && cur_ep && pr.epoch != cur_ep)
             continue;
         on_result_now(pr);
@@ -676,6 +679,8 @@ static void flush_pending_results(void*)
 static void on_result(uint32_t id, bool ok, uint8_t reason, uint32_t money_, uint32_t tool,
                       const std::vector<uint8_t>& crew, uint8_t type)
 {
+    if (!host() && own_world::space_other())
+        return;
     if (g_pending_results.size() >= 16)
         return;
     const auto recipient = spacelogic::contract_recipient(crew, spaceext::my_id(), host(), spaceext::rivals());
@@ -690,6 +695,8 @@ static void on_result(uint32_t id, bool ok, uint8_t reason, uint32_t money_, uin
 // every machine: the reward of a finished contract, once (runs outside Present via flush_pending_results)
 static void on_result_now(const PendingContractResult& result)
 {
+    if (!host() && own_world::space_other())
+        return;
     const auto& [epoch, id, ok, reason, money_, tool, recipient, crew_names, type] = result;
     const auto [mine, pay, shared] = recipient;
     if (!ok) {
@@ -953,6 +960,8 @@ void accept(uint8_t who)
 // the button / `coop.space contracts accept`
 std::string accept_mine()
 {
+    if (!host() && own_world::space_other())
+        return "in solo space save";
     if (!spacelogic::contract_accept_allowed(g.state, S_OFFERED))
         return "no contract to accept";
     if (g.has(spaceext::my_id()))
@@ -1659,6 +1668,11 @@ void tick(double t)
             reset_state();
         return;
     }
+    if (!host() && own_world::space_other()) {
+        if (g.state != S_NONE || g_contract_epoch != 0 || g_guest_wave_on)
+            reset_state();
+        return;
+    }
     if (!g_rng_seeded_session)
         reseed_rng();
     if (spacelogic::contract_should_reset_on_world_change(g_rivals_world_fix, g_contract_epoch, spaceext::world_epoch(),
@@ -1691,6 +1705,8 @@ void tick(double t)
 
 void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
 {
+    if (!host() && own_world::space_other())
+        return;
     double t = now();
     if (kind == K_STATE && !host() && origin == 0) {
         Contract c;
@@ -1808,7 +1824,7 @@ COOP_FIX("space.armada_land", "BUG-1954", g_armada_land_fix, "space: offer Armad
 std::vector<spaceext::Row> rows()
 {
     std::vector<spaceext::Row> v;
-    if (!spaceext::in_space() || !connected() || g.state == S_NONE)
+    if (!spaceext::in_space() || !connected() || (!host() && own_world::space_other()) || g.state == S_NONE)
         return v;
     double t = now();
     uint8_t me = spaceext::my_id();

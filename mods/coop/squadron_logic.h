@@ -274,4 +274,14 @@ inline constexpr int max_posse_per_player(bool space_rivals, int player_count)
     return player_count == 2 ? 3 : 2;
 }
 
+inline constexpr bool allow_space_fleet_sync(bool is_host, bool space_other)
+{
+    return is_host || !space_other;
+}
+
+inline constexpr bool effective_with_host(bool same_place, bool space_other)
+{
+    return same_place && !space_other;
+}
+
 } // namespace squadron_logic

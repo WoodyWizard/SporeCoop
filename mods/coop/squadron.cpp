@@ -21,6 +21,7 @@
 #include "net/interp.h"
 #include "net/validate.h"
 #include "net/snapshot_rx.h"
+#include "own_world.h"
 #include "space_rivalry.h"
 #include "space_logic.h"
 #include "spacecoop.h"
@@ -575,18 +576,20 @@ static int SK_THISCALL h_TakeDamage(void* combat, float dmg, uint32_t pol, int t
 {
     if (g_replaying_player_fx)
         return 0;
+    const bool solo_guest = in_space() && !is_host() && own_world::space_other();
     void* u = (uint8_t*)combat - kCombat;
     void* att = resolve_attacker_ufo(attacker);
-    if (!g_applying && in_space() && C.sess && C.sess->connected() && is_cosmetic_player_fx_hit(attacker)) {
+    if (!solo_guest && !g_applying && in_space() && C.sess && C.sess->connected() &&
+        is_cosmetic_player_fx_hit(attacker)) {
         g_shot_hits_dropped++;
         return 0; // BUG-1730: drop deferred projectile/beam/AoE hits from cosmetic partner weapon FX
     }
-    if (in_space())
+    if (!solo_guest && in_space())
         dmg = party_hit(u, att, dmg);
     void* me = in_space() ? player_ufo() : nullptr;
-    if (in_space() && u == me) // rescue: a lethal hit may only disable us
+    if (!solo_guest && in_space() && u == me) // rescue: a lethal hit may only disable us
         dmg = spacecoop::filter_own_damage(u, dmg, type);
-    if (!in_space() || g_applying || !C.sess || !C.sess->connected()) {
+    if (!in_space() || g_applying || solo_guest || !C.sess || !C.sess->connected()) {
         if (in_space() && (modes::space_puppet_ok(u) || modes::space_retired(u) || is_escort_mirror(u)))
             return 0; // H6: never let reentrant/disconnect AoE hits damage partner, escort, or retired puppets
         return o_TakeDamage(combat, dmg, pol, type, dir, attacker);
@@ -751,21 +754,22 @@ static FireTool_t o_FireTool;
 static int SK_THISCALL h_FireTool(void* mgr, void* tool, void* owner, const float* aim, int dp, int a5, void* target,
                                   int show)
 {
-    if (owner && is_guest() && in_space() && mirror_id((uint8_t*)owner - kLoco))
+    const bool solo_guest = in_space() && !is_host() && own_world::space_other();
+    if (!solo_guest && owner && is_guest() && in_space() && mirror_id((uint8_t*)owner - kLoco))
         return 0;
-    if (owner && spacecoop::disabled() && (uint8_t*)owner - kLoco == player_ufo()) // a disabled ship can't shoot
+    if (!solo_guest && owner && spacecoop::disabled() && (uint8_t*)owner - kLoco == player_ufo()) // a disabled ship can't shoot
         return 0;
     // the partners' ships here are Defender UFOs: their AI shot at every hostile ship in range on
     // its own (pirates near the guest's puppet died on the host while the guest did not fire);
     // only the partner's real shots count (MSG_UFO_HIT)
-    if (owner && in_space() && !g_replaying_player_fx &&
+    if (!solo_guest && owner && in_space() && !g_replaying_player_fx &&
         ((C.puppet_owner && C.puppet_owner((uint8_t*)owner - kLoco) >= 0) || modes::space_retired((uint8_t*)owner - kLoco) ||
          is_escort_mirror((uint8_t*)owner - kLoco))) {
         g_puppet_shots++;
         return 0;
     }
     int r = o_FireTool(mgr, tool, owner, aim, dp, a5, target, show);
-    if ((r & 0xFF) && owner) { // BUG-0677 / BUG-1668
+    if (!solo_guest && (r & 0xFF) && owner) { // BUG-0677 / BUG-1668
         void* u = (uint8_t*)owner - kLoco;
         ship_fired(tool, u, aim, dp, a5, target);
         if (g_player_fx_fix && !g_replaying_player_fx && u == player_ufo() && tool && aim && in_space() && C.sess &&
@@ -1781,6 +1785,8 @@ static void clear_leader_ids()
     g_shot_new = false;
 }
 
+static void clear_escort_mirrors(bool destroy);
+
 // this game's role from the host's table (a guest) and what changes with it (squadron_logic.h step_role: the
 // host-led changes of 0.7.16 do nothing here)
 static void sync_role()
@@ -1788,6 +1794,19 @@ static void sync_role()
     if (!C.sess || !C.sess->connected())
         return;
     squadron_logic::Place place = current_place();
+    if (!squadron_logic::allow_space_fleet_sync(is_host(), own_world::space_other())) {
+        if (!g_mirrors.empty())
+            drop_all_mirrors();
+        clear_leader_ids();
+        g_rx.reset();
+        g_cycle_ids.clear();
+        g_rx_cycle = 0xFFFF;
+        clear_escort_mirrors(true);
+        g_role = squadron_logic::FleetRole::None;
+        g_leader = squadron_logic::kNoLeader;
+        g_cur_place = place;
+        return;
+    }
     bool host_here = is_guest() && C.with_host && C.with_host();
     auto ch = squadron_logic::local_role(is_host(), C.sess->my_id(), place, host_here, g_leader_fix, host_reads_leads(),
                                          g_leads);
@@ -1924,7 +1943,8 @@ static void apply_pending_escort_hits(void*)
     g_escort_hit_flush_scheduled = false;
     auto hits = std::move(g_pending_escort_hits);
     g_pending_escort_hits.clear();
-    if (!g_escort_sync_fix || !g_ok || !in_space() || !C.sess || !C.sess->connected())
+    if (!g_escort_sync_fix || !g_ok || !in_space() || !C.sess || !C.sess->connected() ||
+        !squadron_logic::allow_space_fleet_sync(is_host(), own_world::space_other()))
         return;
     uint32_t cur_epoch = spaceext::world_epoch();
     squadron_logic::Place pl = current_place();
@@ -2049,7 +2069,8 @@ static void clear_escort_mirrors(bool destroy)
 static void apply_pending_escorts(void*)
 {
     g_escort_flush_scheduled = false;
-    if (!g_escort_sync_fix || !g_ok || !in_space() || !C.sess || !C.sess->connected()) {
+    if (!g_escort_sync_fix || !g_ok || !in_space() || !C.sess || !C.sess->connected() ||
+        !squadron_logic::allow_space_fleet_sync(is_host(), own_world::space_other())) {
         g_pending_escorts.clear();
         return;
     }
@@ -2191,6 +2212,10 @@ static void escort_tick(double now)
 {
     if (!g_escort_sync_fix || !in_space() || !C.sess || !C.sess->connected())
         return;
+    if (!squadron_logic::allow_space_fleet_sync(is_host(), own_world::space_other())) {
+        clear_escort_mirrors(true);
+        return;
+    }
     squadron_logic::Place pl = current_place();
     uint32_t cur_w = pl.valid() ? pl.world : 0;
     uint32_t mine = a_PlayerEmpireID ? skg::cdecl_call<uint32_t>(a_PlayerEmpireID) : 0xFFFFFFFFu;
@@ -2303,7 +2328,8 @@ static void escort_tick(double now)
 
 void on_escort_state(uint8_t origin, net::Reader& r)
 {
-    if (!g_escort_sync_fix || !g_ok || !in_space() || !C.sess || !C.sess->connected() || origin == C.sess->my_id())
+    if (!g_escort_sync_fix || !g_ok || !in_space() || !C.sess || !C.sess->connected() ||
+        origin == C.sess->my_id() || !squadron_logic::allow_space_fleet_sync(is_host(), own_world::space_other()))
         return;
     uint32_t world = r.u32();
     uint8_t n = r.u8();
@@ -2368,7 +2394,8 @@ void on_escort_state(uint8_t origin, net::Reader& r)
 
 bool is_mirroring_leader(uint8_t pid)
 {
-    if (!in_space() || !C.sess || !C.sess->connected())
+    if (!in_space() || !C.sess || !C.sess->connected() ||
+        !squadron_logic::allow_space_fleet_sync(is_host(), own_world::space_other()))
         return false;
     if (is_host())
         return false;
@@ -2397,6 +2424,8 @@ void tick(double now)
     fx_tools_tick(now);
     g_loco_vt = *(void**)((uint8_t*)player_ufo() + kLoco); // BUG-0479 (h_SetScale)
     sync_role();
+    if (!squadron_logic::allow_space_fleet_sync(is_host(), own_world::space_other()))
+        return;
     if (leads_fleet()) {
         leader_tick(now);
         leader_send_shots(now); // BUG-0677
@@ -2550,7 +2579,8 @@ static void guest_lead(uint8_t from, net::Reader& r)
         g_leads_rx++;
         return;
     }
-    if (!g_leader_fix || !in_space() || !player_ufo()) {
+    if (!g_leader_fix || !in_space() || !player_ufo() ||
+        !squadron_logic::allow_space_fleet_sync(is_host(), own_world::space_other())) {
         g_lead_dropped++;
         return;
     }
@@ -2596,7 +2626,8 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             guest_lead(from, r);
         return;
     }
-    if (!in_space() || !player_ufo())
+    if (!in_space() || !player_ufo() ||
+        !squadron_logic::allow_space_fleet_sync(is_host(), own_world::space_other()))
         return;
     if (is_guest())
         sync_role(); // BUG-1288: the host's state only once this game mirrors the host (a guest leader's ids went first)

@@ -1322,15 +1322,17 @@ inline constexpr bool is_galactic_code_superweapon(uint32_t inst)
     return inst == kToolPlanetBuster || inst == kToolFanaticalFrenzy || inst == kToolGravitationWave;
 }
 
-inline constexpr bool guest_together_diplo_blocked(bool in_space, bool connected, bool is_host, bool rivals_mode)
+inline constexpr bool guest_together_diplo_blocked(bool in_space, bool connected, bool is_host, bool rivals_mode,
+                                                   bool space_other = false)
 {
-    return in_space && connected && !is_host && !rivals_mode;
+    return !space_other && in_space && connected && !is_host && !rivals_mode;
 }
 
 inline constexpr bool guest_together_superweapon_blocked(bool in_space, bool connected, bool is_host, bool rivals_mode,
-                                                         uint32_t tool_inst, uint32_t star_owner_pol, uint32_t my_pol)
+                                                         uint32_t tool_inst, uint32_t star_owner_pol, uint32_t my_pol,
+                                                         bool space_other = false)
 {
-    if (!guest_together_diplo_blocked(in_space, connected, is_host, rivals_mode))
+    if (!guest_together_diplo_blocked(in_space, connected, is_host, rivals_mode, space_other))
         return false;
     if (!is_galactic_code_superweapon(tool_inst))
         return false;
@@ -1370,6 +1372,86 @@ inline constexpr bool should_clear_edited_shared_planet(bool edited_shared, uint
 inline constexpr bool should_send_tribute_clear(bool is_paid, bool timer_was_running, bool tracked_active)
 {
     return is_paid || timer_was_running || tracked_active;
+}
+
+// Solo-save Space isolation (Bugs #9, #10, #12, #15):
+// While a guest is in their own Space save (own_world::space_other()), block world/save-mutating
+// MSG_SPACE kinds outbound and inbound, while still allowing:
+// - K_GIFT (5) inbound so on_gift() immediately returns K_GIFT_BACK (6)
+// - K_GIFT_BACK (6) outbound/inbound so co-op refunds settle into g_gifts_owed
+// - K_KEPT (12), K_KEPT_DONE (13), K_KEPT_COLONY (15) (governed by kept_tick / partner broadcast filter)
+// - K_RESULT (22) inbound (on_result_now suppresses solo-save payout safely)
+// - Space Rivals budget/relation state (50..57), governed by own_save()
+// - Live trade inbound delivery (70, 72, 74) for immediate refusal, plus ACKs (71, 73, 75) and K_INV* (77..79)
+// - Badges (85..87), governed by badges own-save isolation (K_BADGE_PROGRESS 88 is blocked)
+inline constexpr bool space_msg_allowed_in_other_save(uint8_t kind, bool outbound)
+{
+    if ((kind >= 1 && kind <= 4) || (kind >= 7 && kind <= 9))
+        return false;
+    if (kind == 5)
+        return !outbound;
+    if (kind == 6)
+        return true;
+    if (kind == 10 || kind == 11 || kind == 14)
+        return false;
+    if (kind == 20 || kind == 21 || kind == 23)
+        return false;
+    if (kind == 22)
+        return !outbound;
+    if ((kind >= 30 && kind <= 49) || (kind >= 60 && kind <= 69))
+        return false;
+    if (kind == 70 || kind == 72 || kind == 74)
+        return !outbound;
+    if (kind == 76)
+        return false;
+    if ((kind >= 80 && kind <= 84) || kind == 88 || (kind >= 90 && kind <= 102))
+        return false;
+    return true;
+}
+
+inline constexpr bool spacemap_allows_roster_and_cities(bool is_host, bool space_other)
+{
+    return is_host || !space_other;
+}
+
+enum class SessionEndPendingAction : uint8_t { Drop = 0, SettleAck, ToolDeliver, SaleDemand };
+
+inline constexpr SessionEndPendingAction session_end_pending_action(bool is_ack, uint8_t kind, bool same_epoch,
+                                                                     bool space_other, bool allowed)
+{
+    if (is_ack)
+        return SessionEndPendingAction::SettleAck;
+    if (!same_epoch || space_other || !allowed)
+        return SessionEndPendingAction::Drop;
+    if (kind == 70)
+        return SessionEndPendingAction::ToolDeliver;
+    if (kind == 72)
+        return SessionEndPendingAction::SaleDemand;
+    return SessionEndPendingAction::Drop;
+}
+
+enum class EndToolDeliverAction : uint8_t { Drop = 0, ApplyNow, DeferOwed };
+
+inline constexpr EndToolDeliverAction classify_end_tool_deliver(bool same_epoch, bool solo_guest, bool own_save,
+                                                                  bool in_space, bool has_inventory, bool refund_fix,
+                                                                  bool rank_denied_in_space)
+{
+    if (!same_epoch || solo_guest || own_save)
+        return EndToolDeliverAction::Drop;
+    if (in_space && has_inventory)
+        return rank_denied_in_space ? EndToolDeliverAction::Drop : EndToolDeliverAction::ApplyNow;
+    return refund_fix ? EndToolDeliverAction::DeferOwed : EndToolDeliverAction::Drop;
+}
+
+inline constexpr bool should_promote_pre_space_star_species(uint32_t cached_epoch, uint32_t cur_epoch,
+                                                            bool space_other, bool has_entries)
+{
+    return cached_epoch == 0u && cur_epoch > 0u && !space_other && has_entries;
+}
+
+inline constexpr bool should_run_star_species_tick(bool is_host, bool space_other)
+{
+    return is_host || !space_other;
 }
 
 } // namespace spacelogic

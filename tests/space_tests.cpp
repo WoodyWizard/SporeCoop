@@ -1791,6 +1791,100 @@ int main()
             CHECK(fmt_event_hud(1, "", 0) == "ECO-DISASTER IN PROGRESS");
         }
     }
+
+    // Bugs #9-#13, #15: Solo-save Space isolation, trade session-end, and squadron sync guards
+    {
+        printf("solo space isolation & session-end\n");
+        // Outbound & inbound MSG_SPACE isolation matrix
+        for (uint8_t k = 1; k <= 102; k++) {
+            bool out_ok = spacelogic::space_msg_allowed_in_other_save(k, true);
+            bool in_ok = spacelogic::space_msg_allowed_in_other_save(k, false);
+            if ((k >= 1 && k <= 4) || (k >= 7 && k <= 9) || k == 10 || k == 11 || k == 14 || k == 20 || k == 21 ||
+                k == 23 || (k >= 30 && k <= 49) || (k >= 60 && k <= 69) || k == 76 || (k >= 80 && k <= 84) ||
+                k == 88 || (k >= 90 && k <= 102)) {
+                CHECK(!out_ok && !in_ok);
+            } else if (k == 5 || k == 22 || k == 70 || k == 72 || k == 74) {
+                CHECK(!out_ok && in_ok);
+            } else {
+                CHECK(out_ok && in_ok);
+            }
+        }
+
+        // space_map helper
+        CHECK(spacelogic::spacemap_allows_roster_and_cities(true, false));
+        CHECK(spacelogic::spacemap_allows_roster_and_cities(true, true));
+        CHECK(spacelogic::spacemap_allows_roster_and_cities(false, false));
+        CHECK(!spacelogic::spacemap_allows_roster_and_cities(false, true));
+
+        // Bug #11: Together guest diplo & superweapon blocks lift in guest's solo Space save
+        CHECK(spacelogic::guest_together_diplo_blocked(true, true, false, false));
+        CHECK(!spacelogic::guest_together_diplo_blocked(true, true, false, false, true));
+        CHECK(spacelogic::guest_together_superweapon_blocked(true, true, false, false,
+                                                             spacelogic::kToolPlanetBuster, 0x1111u, 0x2222u));
+        CHECK(!spacelogic::guest_together_superweapon_blocked(true, true, false, false,
+                                                              spacelogic::kToolPlanetBuster, 0x1111u, 0x2222u, true));
+        CHECK(!spacelogic::guest_together_superweapon_blocked(true, true, false, false,
+                                                              spacelogic::kToolGravitationWave, 0x1111u, 0x2222u, true));
+
+        // Bug #13: Session-end pending trade queue reconciliation
+        CHECK(spacelogic::session_end_pending_action(true, 71, false, true, false) ==
+              spacelogic::SessionEndPendingAction::SettleAck);
+        CHECK(spacelogic::session_end_pending_action(false, 70, true, false, true) ==
+              spacelogic::SessionEndPendingAction::ToolDeliver);
+        CHECK(spacelogic::session_end_pending_action(false, 72, true, false, true) ==
+              spacelogic::SessionEndPendingAction::SaleDemand);
+        CHECK(spacelogic::session_end_pending_action(false, 70, false, false, true) ==
+              spacelogic::SessionEndPendingAction::Drop);
+        CHECK(spacelogic::session_end_pending_action(false, 70, true, true, true) ==
+              spacelogic::SessionEndPendingAction::Drop);
+        CHECK(spacelogic::session_end_pending_action(false, 72, true, false, false) ==
+              spacelogic::SessionEndPendingAction::Drop);
+
+        // Bug #13 post-teardown capture + out-of-Space Tier-3 ToolDeliver deferral
+        // Pre-captured solo_guest / allowed=false (e.g., War/Neutral rival) drops even after globals reset:
+        CHECK(spacelogic::session_end_pending_action(false, 70, true, /*pm.solo_guest=*/true, /*pm.allowed=*/true) ==
+              spacelogic::SessionEndPendingAction::Drop);
+        CHECK(spacelogic::session_end_pending_action(false, 70, true, /*pm.solo_guest=*/false, /*pm.allowed=*/false) ==
+              spacelogic::SessionEndPendingAction::Drop);
+        // Out of Space (in_space == false -> rank_denied_in_space not consulted yet): defer to Owed (check_rank=true)
+        CHECK(spacelogic::classify_end_tool_deliver(true, false, false, false, false, true, true) ==
+              spacelogic::EndToolDeliverAction::DeferOwed);
+        // Back in Space: Rank 10 Together succeeds, Rank <5 or Rivals drops
+        CHECK(spacelogic::classify_end_tool_deliver(true, false, false, true, true, true,
+                                                  spacelogic::is_gift_denied_tool(spacelogic::kToolPlanetBuster, false, 10)) ==
+              spacelogic::EndToolDeliverAction::ApplyNow);
+        CHECK(spacelogic::classify_end_tool_deliver(true, false, false, true, true, true,
+                                                  spacelogic::is_gift_denied_tool(spacelogic::kToolPlanetBuster, false, 2)) ==
+              spacelogic::EndToolDeliverAction::Drop);
+        CHECK(spacelogic::classify_end_tool_deliver(true, false, false, true, true, true,
+                                                  spacelogic::is_gift_denied_tool(spacelogic::kToolPlanetBuster, true, 10)) ==
+              spacelogic::EndToolDeliverAction::Drop);
+        CHECK(spacelogic::classify_end_tool_deliver(false, false, false, false, false, true, false) ==
+              spacelogic::EndToolDeliverAction::Drop);
+
+        // Bug #9: Pre-Space K_STAR_SPECIES replay is never promoted or run while solo space_other is true
+        CHECK(!spacelogic::should_promote_pre_space_star_species(0u, 1u, true, true));
+        CHECK(spacelogic::should_promote_pre_space_star_species(0u, 1u, false, true));
+        CHECK(!spacelogic::should_run_star_species_tick(false, true));
+        CHECK(spacelogic::should_run_star_species_tick(false, false));
+        CHECK(spacelogic::should_run_star_species_tick(true, true));
+
+        // Bug #15: Squadron fleet sync & role transitions under space_other
+        CHECK(squadron_logic::allow_space_fleet_sync(true, false));
+        CHECK(squadron_logic::allow_space_fleet_sync(false, false));
+        CHECK(!squadron_logic::allow_space_fleet_sync(false, true));
+        CHECK(squadron_logic::effective_with_host(true, false));
+        CHECK(!squadron_logic::effective_with_host(true, true));
+        CHECK(!squadron_logic::effective_with_host(false, false));
+
+        const squadron_logic::Place star_p{squadron_logic::kSpaceMode, 0x80000100u};
+        const std::vector<squadron_logic::Lead> leads{{star_p, 2, 2, -1}};
+        auto in_coop = squadron_logic::local_role(false, 1, star_p, false, true, true, leads);
+        CHECK(in_coop.role == squadron_logic::FleetRole::Mirror && in_coop.leader == 2);
+        auto tr_leave = squadron_logic::step_role(in_coop.role, in_coop.leader, star_p,
+                                                  squadron_logic::FleetRole::None, squadron_logic::kNoLeader, star_p);
+        CHECK(tr_leave.changed && tr_leave.drop_mirrors && tr_leave.reset_rx);
+    }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

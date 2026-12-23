@@ -786,7 +786,8 @@ static bool SK_THISCALL h_OnUseTool(void* mgr, void* tool, const float* aim_pos,
         void* sr = ap ? spacecoop::star_record(ap & 0xFFFFFFu) : nullptr;
         uint32_t star_owner = (sr && readable(sr, 0x58)) ? F<uint32_t>(sr, 0x54) : 0xFFFFFFFFu;
         if (spacelogic::guest_together_superweapon_blocked(spaceext::in_space(), spaceext::connected(),
-                                                           spaceext::is_host(), false, inst, star_owner, my_pol())) {
+                                                           spaceext::is_host(), false, inst, star_owner, my_pol(),
+                                                           own_world::space_other())) {
             static double last_gc_notice = -100.0;
             double now = now_s();
             if (now - last_gc_notice > 2.0) {

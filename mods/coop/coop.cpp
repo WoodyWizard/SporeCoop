@@ -3938,7 +3938,8 @@ static void init_civ_and_space()
     sqc.sess = &g_sess;
     sqc.with_host = [] {
         auto it = g_remotes.find(0);
-        return it != g_remotes.end() && !it->second.buf.empty() && same_place(it->second.buf.latest());
+        bool same = it != g_remotes.end() && !it->second.buf.empty() && same_place(it->second.buf.latest());
+        return squadron_logic::effective_with_host(same, guest_space_other());
     };
     sqc.my_place = []() -> squadron_logic::Place { return {g_mode, g_world}; }; // BUG-1288
     sqc.peer_places = [] {
@@ -3978,6 +3979,8 @@ static void init_civ_and_space()
     spc.my_place = [] { return g_mode == modes::kSpace ? g_world : 0u; };
     spc.partners = [] {
         std::vector<spacecoop::Partner> v;
+        if (guest_space_other())
+            return v;
         for (auto& [id, r] : g_remotes) {
             if (r.echo || r.buf.empty())
                 continue;

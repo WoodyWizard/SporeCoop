@@ -33,6 +33,7 @@
 #include "designs.h"
 #include "game.h"
 #include "modes.h"
+#include "own_world.h"
 #include "rivals.h"
 #include "savestrip.h"
 #include "space_allies.h"
@@ -1228,7 +1229,7 @@ static void apply(Mirror& m)
 
 static void apply_all()
 {
-    if (g_hold)
+    if (g_hold || (!spaceext::is_host() && own_world::space_other()))
         return;
     for (auto& [n, m] : g_m)
         apply(m);
@@ -1427,7 +1428,8 @@ static void flush_pending_place_colonies(void*)
 {
     g_place_colony_queued = false;
     auto todo = g_pending_place_colonies.take_if_epoch(spaceext::world_epoch());
-    if (!g_ok || todo.empty() || !a_ClearColonyArea || !a_ColonySeqPtr || !a_ColonySeqStart || !a_PlaceColonyCb)
+    if (!g_ok || (!spaceext::is_host() && own_world::space_other()) || todo.empty() || !a_ClearColonyArea ||
+        !a_ColonySeqPtr || !a_ColonySeqStart || !a_PlaceColonyCb)
         return;
     for (const auto& msg : todo) {
         if (!std::isfinite(msg.pos[0]) || !std::isfinite(msg.pos[1]) || !std::isfinite(msg.pos[2]))
@@ -1559,7 +1561,7 @@ static bool own_mirror(uint32_t planet)
 // add_planet_own): true only when the session is not in Rivals mode and the partner is not at war with us.
 static bool partner_colonized(uint32_t planet)
 {
-    if (!planet || spaceext::rivals())
+    if (!planet || spaceext::rivals() || (!spaceext::is_host() && own_world::space_other()))
         return false;
     for (auto& [n, m] : g_m) {
         if (m.rel == spaceext::Relation::War)
@@ -1683,7 +1685,8 @@ static void host_broadcast_kept_mirrors(double now)
 static void flush_host_shared_colonies(void*)
 {
     // BUG-1787 (SPACE-06): both Host and off-planet Together Guests adopt partner-founded shared colonies.
-    if (!spaceext::in_space() || spaceext::rivals() || spacerivals::active())
+    if (!spaceext::in_space() || spaceext::rivals() || spacerivals::active() ||
+        (!spaceext::is_host() && own_world::space_other()))
         return;
     if (g_pending_host_shared_colonies.drop_if_stale(spaceext::world_epoch()))
         return;
@@ -1992,6 +1995,17 @@ static void tick(double now)
         }
         return;
     }
+    if (!spaceext::is_host() && own_world::space_other()) {
+        g_pending_host_shared_colonies.clear();
+        g_pending_place_colonies.clear();
+        g_guest_kept_mirrors.clear();
+        if (any_applied())
+            H->run_outside_frame([](void*) {
+                if (!spaceext::is_host() && own_world::space_other() && any_applied())
+                    unapply_all();
+            }, nullptr);
+        return;
+    }
     if (g_end_pending) {
         static double next;
         if (now < next)
@@ -2078,6 +2092,8 @@ static void tick_off(double now)
 
 static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
 {
+    if (!spaceext::is_host() && own_world::space_other())
+        return;
     if (kind == K_RAIDS) {
         wire::space_allies::Raids msg;
         if (!msg.read(r))
@@ -2232,6 +2248,8 @@ static int mirrored(const Mirror& m)
 static std::vector<spaceext::Row> rows()
 {
     std::vector<spaceext::Row> v;
+    if (!spaceext::is_host() && own_world::space_other())
+        return v;
     for (auto& [n, m] : g_m) {
         if (!mirrored(m))
             continue; // nothing of that partner is mirrored (all shared, or nothing yet)

@@ -59,7 +59,8 @@ double g_terra_rec_until, g_terra_rec_last_send;
 float g_terra_rec_last[3] = {-1, -1, -1};
 static void note_terra(int which, void* planet, float d)
 {
-    if (g_applying || !in_space() || !connected() || !a_ActivePlanet || planet != cdecl_call<void*>(a_ActivePlanet))
+    if (g_applying || !in_space() || !connected() || (!spaceext::is_host() && own_world::space_other()) ||
+        !a_ActivePlanet || planet != cdecl_call<void*>(a_ActivePlanet))
         return;
     uint32_t place = C.my_place ? C.my_place() : 0;
     if (!(place & 0x40000000u))
@@ -88,6 +89,8 @@ static bool local_owns_planet(uint32_t pid)
 
 bool block_non_owner_homeworld(uint32_t pid)
 {
+    if (!spaceext::is_host() && own_world::space_other())
+        return false;
     bool riv = space_rivals_active() || spaceext::rivals();
     return pid && spacerivals::should_block_non_owner_homeworld_action(
                       riv, spacerivals::is_protected_homeworld_planet(pid), local_owns_planet(pid));
@@ -214,6 +217,8 @@ void terra_tick(double now)
     if (now - g_terra_last < 0.5)
         return;
     g_terra_last = now;
+    if (!spaceext::is_host() && own_world::space_other())
+        return;
     terra_rec_tick(now);
     if (!g_terra_planet || (!g_terra_acc[0] && !g_terra_acc[1] && !g_terra_acc[2]))
         return;
@@ -356,6 +361,8 @@ void on_terra_rec(uint32_t planet_place, const float v[3])
 }
 void send_terra_rec(uint32_t planet, const TerraVals& t)
 {
+    if (!spaceext::is_host() && own_world::space_other())
+        return;
     net::Writer w;
     wire::space_core::TerraRec{planet | 0x40000000u, {t.v[0], t.v[1], t.v[2]}}.write(w);
     send(K_TERRA_REC, w);

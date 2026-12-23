@@ -35,8 +35,10 @@
 #include "modes.h"
 #include "net/protocol.h"
 #include "net/validate.h"
+#include "own_world.h"
 #include "player_life.h"
 #include "space_ext.h"
+#include "space_logic.h"
 #include "space_map.h"
 #include "space_rivals.h"
 #include "sporekit_game.hpp"
@@ -116,6 +118,8 @@ struct Owed {
     Out o;
     int n;
     std::string why;
+    bool check_rank = false;
+    bool rivals = false;
 };
 static std::vector<Owed> g_owed;
 static bool g_refund_fix = true;
@@ -359,11 +363,16 @@ static int my_empire_rank()
     return thiscall<int>(a_BadgeRank, bm);
 }
 
+static bool gift_denied_for(uint32_t inst, bool check_receiver_rank, bool riv)
+{
+    int rank = check_receiver_rank ? my_empire_rank() : spacelogic::kSuperweaponGiftMinRank;
+    return spacelogic::is_gift_denied_tool(inst, riv, rank);
+}
+
 static bool gift_denied(uint32_t inst, bool check_receiver_rank = false)
 {
     bool riv = spaceext::rivals() || spacerivals::active() || spacerivals::stage_rivals_wanted();
-    int rank = check_receiver_rank ? my_empire_rank() : spacelogic::kSuperweaponGiftMinRank;
-    return spacelogic::is_gift_denied_tool(inst, riv, rank);
+    return gift_denied_for(inst, check_receiver_rank, riv);
 }
 
 struct ToolInfo {
@@ -377,6 +386,8 @@ struct ToolInfo {
 static std::vector<ToolInfo> tools(bool all = false)
 {
     std::vector<ToolInfo> v;
+    if (!spaceext::is_host() && own_world::space_other())
+        return v;
     void* inv = inventory();
     if (!inv)
         return v;
@@ -655,7 +666,7 @@ struct Deal {
 // not buy the spice it makes itself)
 static bool best_deal(Deal& d, std::string* why = nullptr)
 {
-    if (!spaceext::in_space())
+    if (!spaceext::in_space() || (!spaceext::is_host() && own_world::space_other()))
         return false;
     auto cols = colonies_at(my_star());
     if (cols.empty())
@@ -727,6 +738,8 @@ static std::string give_tool(const Key& key, int n, uint8_t to)
         return spaceext::tr("trading is disabled", "торговля отключена");
     if (!spaceext::in_space() || !spaceext::connected())
         return "not in space";
+    if (!spaceext::is_host() && own_world::space_other())
+        return "in solo space save";
     if (spaceext::hold_outgoing_cargo())
         return spaceext::tr("your cargo hold is being restored", "ваш трюм восстанавливается");
     if (!partner_here(to))
@@ -786,6 +799,8 @@ static std::string sell(int n_max, const SaleButton* shown = nullptr)
         return spaceext::tr("trading is disabled", "торговля отключена");
     if (!spaceext::in_space() || !spaceext::connected())
         return "not in space";
+    if (!spaceext::is_host() && own_world::space_other())
+        return "in solo space save";
     if (spaceext::hold_outgoing_cargo())
         return spaceext::tr("your cargo hold is being restored", "ваш трюм восстанавливается");
     Deal d;
@@ -826,7 +841,11 @@ static std::string sell(int n_max, const SaleButton* shown = nullptr)
     return "";
 }
 
-static bool here() { return !g_away && spaceext::in_space() && inventory() && empire(); }
+static bool here()
+{
+    return !g_away && spaceext::in_space() && inventory() && empire() &&
+           (spaceext::is_host() || !own_world::space_other());
+}
 
 static void pay_now(const Out& o, int n, const std::string& why);
 static void refund(const Out& o, int n, const std::string& why)
@@ -958,6 +977,21 @@ static void drop(uint32_t id)
 // since it was taken: it comes back. Else a load brought back a game from before it was taken,
 // which still has it: nothing to pay (it would be doubled).
 static bool inv_restore_pending();
+static void deliver_owed_tool(const Owed& w)
+{
+    if (gift_denied_for(w.o.key.v[0], true, w.rivals)) {
+        g_owed_dropped++;
+        return;
+    }
+    g_owed_paid++;
+    int got = add_charges(w.o.key, w.n);
+    g_gifts_got++;
+    g_charges_got += got;
+    if (got > 0) {
+        spaceext::notice(w.why + spaceext::tr(" gave you ", " дарит вам ") + std::to_string(got) + " x " + w.o.name +
+                         (got < w.n ? spaceext::tr(" (the rest did not fit)", " (остальное не поместилось)") : ""));
+    }
+}
 static void pay_owed()
 {
     if (g_owed.empty() || !here() || inv_restore_pending()) // BUG-0678: not into a hold about to be replaced
@@ -978,8 +1012,12 @@ static void pay_owed()
         if (spaceext::owed_id()) { // BUG-0225: by the world and its save file
             switch (spaceext::owed_action(w.o.tag)) {
             case spacelogic::OwedAction::Pay:
-                g_owed_paid++;
-                pay_now(w.o, w.n, w.why);
+                if (w.check_rank)
+                    deliver_owed_tool(w);
+                else {
+                    g_owed_paid++;
+                    pay_now(w.o, w.n, w.why);
+                }
                 break;
             case spacelogic::OwedAction::Drop:
                 g_owed_dropped++;
@@ -994,8 +1032,12 @@ static void pay_owed()
             continue;
         }
         if (w.o.emp == emp || spaceext::saves() != w.o.saves) {
-            g_owed_paid++;
-            refund(w.o, w.n, w.why);
+            if (w.check_rank)
+                deliver_owed_tool(w);
+            else {
+                g_owed_paid++;
+                refund(w.o, w.n, w.why);
+            }
         } else
             g_owed_dropped++;
     }
@@ -1009,14 +1051,21 @@ struct PendingTradeMsg {
     uint32_t epoch = 0;
     uint8_t kind = 0;
     uint8_t origin = 0;
+    uint8_t my_id = 0;
     bool from_waiting = false;
+    bool solo_guest = false;
+    bool allowed = true;
+    bool rivals = false;
+    std::string from_name;
     std::vector<uint8_t> payload;
 };
 struct PendingEndOp {
-    enum Kind : uint8_t { Refund, SalePay } kind = Refund;
+    enum Kind : uint8_t { Refund, SalePay, ToolDeliver, SaleDemand } kind = Refund;
     Out o;
     int n = 0;
     std::string why;
+    bool solo_guest = false;
+    bool rivals = false;
 };
 struct PendingLocalInv {
     bool valid = false;
@@ -1057,6 +1106,7 @@ static void flush_pending_trade_impl()
     g_pending_trade.clear();
     uint32_t cur_ep = spaceext::world_epoch();
     bool conn = spaceext::connected();
+    const bool solo_guest = !spaceext::is_host() && own_world::space_other();
     for (auto& pm : q) {
         if (!conn && !pm.from_waiting)
             continue;
@@ -1065,14 +1115,17 @@ static void flush_pending_trade_impl()
         // The editor can also open between handle_waiting() and this main-loop callback.
         const bool delivery = pm.kind == K_TOOL || pm.kind == K_SELL;
         const bool stale = delivery && pm.epoch != cur_ep;
-        const bool must_wait = delivery && !stale && (hold_incoming_trade() || (pm.from_waiting && suspended_hold()));
+        const bool must_wait = delivery && !stale && !solo_guest &&
+                               (hold_incoming_trade() || (pm.from_waiting && suspended_hold()));
         if (must_wait && g_waiting.hold(pm.epoch, pm.kind, pm.origin, pm.payload.data(), pm.payload.size())) {
             H->log(M, SK_INFO, "trade: deferred %s from %s waits for the own hold's restore (BUG-1788)",
                    pm.kind == K_TOOL ? "gift" : "sale", spaceext::name_of(pm.origin).c_str());
             continue;
         }
         net::Reader r(pm.payload.data(), pm.payload.size());
-        handle(pm.kind, pm.origin, r, stale || (must_wait && g_full_hold_fix));
+        const bool reject_delivery = stale || (must_wait && g_full_hold_fix) ||
+                                     (solo_guest && (delivery || pm.kind == K_OFFER));
+        handle(pm.kind, pm.origin, r, reject_delivery);
     }
 }
 
@@ -1090,9 +1143,9 @@ static void defer_or_owe_refund(const Out& o, int n, const std::string& why)
     g_pending_end_ops.push_back({PendingEndOp::Refund, o, n, why});
 }
 
-static void settle_ack_pure_state(uint8_t kind, uint8_t origin, net::Reader& r)
+static void settle_ack_pure_state(uint8_t kind, uint8_t origin, net::Reader& r, const std::string& from_name = {})
 {
-    std::string from = spaceext::name_of(origin);
+    std::string from = from_name.empty() ? spaceext::name_of(origin) : from_name;
     if (kind == K_TOOL_ACK) {
         tw::ToolAck m;
         if (!m.read(r))
@@ -1175,7 +1228,12 @@ static void defer_trade_msg(uint8_t kind, uint8_t origin, const uint8_t* data, s
     pm.epoch = held_epoch ? held_epoch : spaceext::world_epoch();
     pm.kind = kind;
     pm.origin = origin;
+    pm.my_id = spaceext::my_id();
     pm.from_waiting = held_epoch != 0;
+    pm.solo_guest = !spaceext::is_host() && own_world::space_other();
+    pm.allowed = !trade_disabled() && spacerivals::can_jump_to_partner(origin);
+    pm.rivals = spaceext::rivals() || spacerivals::active() || spacerivals::stage_rivals_wanted();
+    pm.from_name = spaceext::name_of(origin);
     pm.payload.assign(data, data + n);
     g_pending_trade.push_back(std::move(pm));
     schedule_trade_deferred();
@@ -1190,14 +1248,15 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
     // GD-19 (BUG-1814 / BUG-1869): Track per-colony K_SELL demand globally across all players so multiple
     // sellers cannot bypass kDemand, and reconcile K_SELL_ACK on third-party observers so failed/partial
     // sales undo the unfilled demand (n - got) rather than locking third parties out of selling spice.
-    if (kind == K_SELL && h.to != spaceext::my_id() && !spaceext::rivals()) {
+    const bool solo_guest = !spaceext::is_host() && own_world::space_other();
+    if (kind == K_SELL && h.to != spaceext::my_id() && !spaceext::rivals() && !solo_guest) {
         net::Reader sp = r;
         tw::Sell sm;
         if (sm.read(sp) && sm.n > 0 && H)
             g_demand.note_observed_sell(origin, sm.to, sm.id, sm.planet, sm.n, H->time_seconds(), kDemandWindow);
         return;
     }
-    if (kind == K_SELL_ACK && h.to != spaceext::my_id() && !spaceext::rivals()) {
+    if (kind == K_SELL_ACK && h.to != spaceext::my_id() && !spaceext::rivals() && !solo_guest) {
         net::Reader sp = r;
         tw::SellAck sa;
         if (sa.read(sp))
@@ -1206,6 +1265,14 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
     }
     if (h.to != spaceext::my_id())
         return;
+    if (solo_guest) {
+        if (kind == K_TOOL || kind == K_SELL || kind == K_OFFER) {
+            handle(kind, origin, r, true);
+            return;
+        }
+        if (kind == K_OFFER_CANCEL)
+            return;
+    }
     if (trade_disabled() && (kind == K_TOOL || kind == K_SELL || kind == K_OFFER)) {
         handle(kind, origin, r, true); // refusal only, no inventory or budget mutation in Present
         return;
@@ -1234,7 +1301,8 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
 // BUG-1034 / BUG-1788 (SPACE-12): the gifts and sales that waited for the restore, once it is done (or the session ended)
 static void handle_waiting()
 {
-    if (g_waiting.empty() || suspended_hold() || inv_restore_pending() || spaceext::hold_grants())
+    if (g_waiting.empty() || suspended_hold() || inv_restore_pending() || spaceext::hold_grants() ||
+        (!spaceext::is_host() && own_world::space_other()))
         return;
     for (auto& w : g_waiting.take())
         defer_trade_msg(w.kind, w.origin, w.payload.data(), w.payload.size(), w.epoch);
@@ -2237,6 +2305,40 @@ static void flush_pending_end_ops()
                 g_owed_sales.push_back({op.n * op.o.price, op.n, op.o.name, op.o.tag});
                 g_sales_owed++;
             }
+        } else if (op.kind == PendingEndOp::ToolDeliver) {
+            const bool in_sp = spaceext::in_space() && inventory() != nullptr;
+            const bool rank_denied = in_sp && gift_denied_for(op.o.key.v[0], true, op.rivals);
+            auto act = spacelogic::classify_end_tool_deliver(op.o.tag.epoch == spaceext::world_epoch(), op.solo_guest,
+                                                             inv_own_save(), spaceext::in_space(),
+                                                             inventory() != nullptr, g_refund_fix, rank_denied);
+            if (act == spacelogic::EndToolDeliverAction::Drop)
+                continue;
+            if (act == spacelogic::EndToolDeliverAction::ApplyNow) {
+                int got = add_charges(op.o.key, op.n);
+                g_gifts_got++;
+                g_charges_got += got;
+                if (got > 0) {
+                    spaceext::notice(op.why + spaceext::tr(" gave you ", " дарит вам ") + std::to_string(got) + " x " +
+                                     op.o.name +
+                                     (got < op.n ? spaceext::tr(" (the rest did not fit)", " (остальное не поместилось)")
+                                                 : ""));
+                }
+            } else {
+                g_owed.push_back({op.o, op.n, op.why, true, op.rivals});
+                g_owed_new = true;
+            }
+        } else if (op.kind == PendingEndOp::SaleDemand) {
+            if (op.o.tag.epoch != spaceext::world_epoch() || op.solo_guest || inv_own_save() || op.rivals)
+                continue;
+            double now = H ? H->time_seconds() : 0.0;
+            int got = spaceext::in_space() ? g_demand.take(op.o.planet, op.n, now, kDemand, kDemandWindow) : 0;
+            g_bought += got;
+            if (got > 0) {
+                spaceext::notice(op.why + spaceext::tr(" sold ", " продал(а) вашей колонии ") + std::to_string(got) +
+                                 " " + op.o.name +
+                                 spaceext::tr(" to your colony: the galaxy paid $", ": галактика заплатила $") +
+                                 std::to_string((long long)got * op.o.price));
+            }
         }
     }
 }
@@ -2293,10 +2395,11 @@ static void tick_pending_outside_frame(double now)
 static void trade_deferred_task(void*)
 {
     g_pending_trade_scheduled = false;
-    // Drain queued ACKs and trade messages FIRST so g_out is reconciled before peer-leave / timeout checks.
+    // Restore kept local cargo hold FIRST so any session-end ToolDeliver charges apply on top of it,
+    // then drain queued ACKs/trade messages and deferred session-end operations.
+    apply_pending_local_inv();
     flush_pending_trade_impl();
     flush_pending_end_ops();
-    apply_pending_local_inv();
     tick_pending_outside_frame(H ? H->time_seconds() : 0.0);
 }
 
@@ -2352,14 +2455,55 @@ static void tick_off(double now)
 // lifecycle-exempt: a Space feature (space_ext.h), run by spaceext::session_end_all from the spacecoop.session hook
 static void on_session_end()
 {
-    // Reconcile any queued ACKs in g_pending_trade against g_out BEFORE refunding/paying remaining orders.
+    // Reconcile queued ACKs and already-delivered K_TOOL / K_SELL payloads BEFORE tearing down g_out / g_applied_trade_set.
     if (!g_pending_trade.empty()) {
         auto pending_msgs = std::move(g_pending_trade);
         g_pending_trade.clear();
+        const uint32_t cur_ep = spaceext::world_epoch();
+        const spacelogic::WorldTag cur_tag = spaceext::world_tag();
+        void* cur_emp = empire();
+        const uint32_t cur_saves = spaceext::saves();
         for (const auto& pm : pending_msgs) {
-            if (is_trade_ack(pm.kind)) {
-                net::Reader r(pm.payload.data(), pm.payload.size());
-                settle_ack_pure_state(pm.kind, pm.origin, r);
+            net::Reader r(pm.payload.data(), pm.payload.size());
+            auto act = spacelogic::session_end_pending_action(
+                is_trade_ack(pm.kind), pm.kind, cur_ep != 0 && pm.epoch == cur_ep, pm.solo_guest, pm.allowed);
+            if (act == spacelogic::SessionEndPendingAction::SettleAck) {
+                settle_ack_pure_state(pm.kind, pm.origin, r, pm.from_name);
+            } else if (act == spacelogic::SessionEndPendingAction::ToolDeliver) {
+                tw::Tool m;
+                if (m.read(r) && m.to == pm.my_id && note_applied_trade(pm.origin, K_TOOL, m.id)) {
+                    Out o;
+                    o.id = m.id;
+                    o.kind = K_TOOL;
+                    o.to = pm.origin;
+                    o.key = m.key;
+                    o.n = m.n;
+                    o.name = m.name;
+                    o.emp = cur_emp;
+                    o.saves = cur_saves;
+                    o.tag = cur_tag;
+                    o.tag.epoch = pm.epoch;
+                    g_pending_end_ops.push_back(
+                        {PendingEndOp::ToolDeliver, o, m.n, pm.from_name, pm.solo_guest, pm.rivals});
+                }
+            } else if (act == spacelogic::SessionEndPendingAction::SaleDemand && !pm.rivals) {
+                tw::Sell m;
+                if (m.read(r) && m.to == pm.my_id && note_applied_trade(pm.origin, K_SELL, m.id)) {
+                    Out o;
+                    o.id = m.id;
+                    o.kind = K_SELL;
+                    o.to = pm.origin;
+                    o.planet = m.planet;
+                    o.n = m.n;
+                    o.price = m.price;
+                    o.name = m.name;
+                    o.emp = cur_emp;
+                    o.saves = cur_saves;
+                    o.tag = cur_tag;
+                    o.tag.epoch = pm.epoch;
+                    g_pending_end_ops.push_back(
+                        {PendingEndOp::SaleDemand, o, m.n, pm.from_name, pm.solo_guest, pm.rivals});
+                }
             }
         }
     }
@@ -2417,7 +2561,8 @@ static std::vector<spaceext::Row> rows()
 {
     std::vector<spaceext::Row> v;
     using spaceext::tr;
-    if (!spaceext::in_space() || !spaceext::connected() || !inventory())
+    if (!spaceext::in_space() || !spaceext::connected() || !inventory() ||
+        (!spaceext::is_host() && own_world::space_other()))
         return v;
     // rivals: offers to us first (they wait for an answer)
     for (auto& of : g_offers) {

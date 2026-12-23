@@ -274,10 +274,7 @@ static void add_money(int d)
         skg::thiscall<void>(a_AddMoney, emp, d); // clamps to 0..99 999 999
 }
 
-struct PendingHostMoney {
-    uint32_t epoch = 0;
-    int delta = 0;
-};
+using PendingHostMoney = spacerivals::PendingHostMoney;
 struct PendingSetMoney {
     uint32_t epoch = 0;
     uint8_t have = 0;
@@ -728,12 +725,12 @@ static void apply_pending_money_task(void*)
     if (!g_pending_host_money.empty()) {
         auto hq = std::move(g_pending_host_money);
         g_pending_host_money.clear();
-        if (spaceext::connected() && spaceext::is_host() && spaceext::in_space()) {
-            for (const auto& item : hq) {
-                if (item.epoch == cur_ep)
-                    add_money(item.delta);
-            }
-        }
+        std::vector<int> apply_deltas;
+        spacerivals::partition_pending_host_money(hq, spaceext::connected(), spaceext::is_host(),
+                                                  spaceext::in_space(), money_ptr() != nullptr, cur_ep, apply_deltas,
+                                                  g_pending_host_money);
+        for (int d : apply_deltas)
+            add_money(d);
     }
     if (!g_pending_set_money.empty()) {
         auto sq = std::move(g_pending_set_money);
@@ -1336,7 +1333,8 @@ static void tick(double now)
                 adopt_send(it->first, it->second.v);
             it = it->second.on ? std::next(it) : g_adopt.erase(it);
         }
-    if (g_split_pending || g_merge_pending || !g_pending_host_money.empty() || !g_pending_set_money.empty())
+    if (g_split_pending || g_merge_pending || !g_pending_set_money.empty() ||
+        (!g_pending_host_money.empty() && spaceext::in_space() && money_ptr()))
         schedule_pending_money();
     // a guest in a freshly loaded world (a rejoin loads the host's save): ask the host for its budget
     bool sp = money_ptr() != nullptr;

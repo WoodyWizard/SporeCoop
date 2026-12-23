@@ -1368,4 +1368,32 @@ struct FinaleState {
     }
 };
 
+struct PendingHostMoney {
+    uint32_t epoch = 0;
+    int delta = 0;
+};
+
+// Partition Host split/merge budget deltas inside apply_pending_money_task():
+// - Drop all items if !connected || !is_host.
+// - Drop stale-epoch items (epoch != cur_epoch).
+// - Apply matching-epoch deltas if in_space && has_money_ptr; otherwise retain them so
+//   rivalry::tick() re-schedules once Host returns to Space.
+inline void partition_pending_host_money(const std::vector<PendingHostMoney>& items, bool connected, bool is_host,
+                                         bool in_space, bool has_money_ptr, uint32_t cur_epoch,
+                                         std::vector<int>& apply_deltas, std::vector<PendingHostMoney>& remaining_out)
+{
+    apply_deltas.clear();
+    remaining_out.clear();
+    if (!connected || !is_host)
+        return;
+    for (const auto& item : items) {
+        if (item.epoch != cur_epoch)
+            continue;
+        if (in_space && has_money_ptr)
+            apply_deltas.push_back(item.delta);
+        else
+            remaining_out.push_back(item);
+    }
+}
+
 } // namespace spacerivals

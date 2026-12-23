@@ -189,10 +189,8 @@ void notice(const std::string& text)
 
 static bool blocked_in_other_space_save(uint8_t kind)
 {
-    // Do not leak world-state features (diplomacy 30..39, finale 40..49, allies 60..69,
-    // colonyspice/orbits 80..84, badge progress 88, eco 90..94) from a guest's own Space save.
-    return (kind >= 30 && kind <= 49) || (kind >= 60 && kind <= 69) || (kind >= 80 && kind <= 84) || kind == 88 ||
-           (kind >= 90 && kind <= 94);
+    // Do not leak co-op world-state/trade/roster/planet/escort features from a guest's solo Space save.
+    return !spacelogic::space_msg_allowed_in_other_save(kind, true);
 }
 
 void send(uint8_t kind, const net::Writer& body)

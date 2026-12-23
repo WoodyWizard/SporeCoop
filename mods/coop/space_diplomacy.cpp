@@ -425,7 +425,8 @@ static void tell_state(const std::string& who, uint32_t npc, uint8_t what, bool 
 
 static bool sharing()
 {
-    return spaceext::connected() && !spaceext::rivals() && !spacerivals::active() && spaceext::feature_allowed("diplomacy");
+    return spaceext::connected() && !spaceext::rivals() && !spacerivals::active() &&
+           (spaceext::is_host() || !own_world::space_other()) && spaceext::feature_allowed("diplomacy");
 }
 
 static bool tribute_active()
@@ -745,7 +746,7 @@ static bool block_guest_together_diplo()
 {
     bool riv = spaceext::rivals() || spacerivals::active() || spacerivals::stage_rivals_wanted();
     if (!spacelogic::guest_together_diplo_blocked(spaceext::in_space(), spaceext::connected(),
-                                                  spaceext::is_host(), riv))
+                                                  spaceext::is_host(), riv, own_world::space_other()))
         return false;
     static double last_notice = -100.0;
     double now = now_s();
@@ -1593,7 +1594,7 @@ static void on_session_end()
 static std::vector<spaceext::Row> rows()
 {
     std::vector<spaceext::Row> v;
-    if (!spaceext::in_space() || !spaceext::connected())
+    if (!spaceext::in_space() || !spaceext::connected() || (!spaceext::is_host() && own_world::space_other()))
         return v;
     bool ru = spaceext::russian();
     spaceext::Row r;

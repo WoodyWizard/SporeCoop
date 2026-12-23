@@ -937,6 +937,41 @@ static void test_bug1815_space_rivals_gameplay()
           "legacy 3-field EmigrationStore blob decodes cleanly with colony_pack_granted=false");
 }
 
+static void test_bug14_pending_host_money()
+{
+    using namespace spacerivals;
+    std::vector<PendingHostMoney> queue = {{9u, 9999}, {10u, -50000}, {10u, 12000}};
+    std::vector<int> deltas;
+    std::vector<PendingHostMoney> kept;
+
+    // 1. Transiently out of Space (e.g. editor): drop stale epoch 9, retain same epoch 10
+    partition_pending_host_money(queue, true, true, false, false, 10u, deltas, kept);
+    CHECK(deltas.empty(), "out of Space does not apply host budget delta immediately");
+    CHECK(kept.size() == 2 && kept[0].epoch == 10u && kept[0].delta == -50000 && kept[1].delta == 12000,
+          "out of Space drops stale epoch and retains same-epoch host budget deltas");
+
+    // 2. Also retain when in_space is true but money_ptr is not ready yet
+    std::vector<PendingHostMoney> kept2;
+    partition_pending_host_money(kept, true, true, true, false, 10u, deltas, kept2);
+    CHECK(deltas.empty() && kept2.size() == 2, "missing money_ptr retains same-epoch host budget deltas");
+
+    // 3. Returning to Space with valid money_ptr applies retained deltas in order and drains queue
+    std::vector<PendingHostMoney> kept3;
+    partition_pending_host_money(kept2, true, true, true, true, 10u, deltas, kept3);
+    CHECK(deltas.size() == 2 && deltas[0] == -50000 && deltas[1] == 12000 && kept3.empty(),
+          "returning to Space applies retained deltas in order and empties queue");
+
+    // 4. World epoch change drops old world's deltas
+    partition_pending_host_money(kept, true, true, true, true, 11u, deltas, kept3);
+    CHECK(deltas.empty() && kept3.empty(), "world epoch change drops prior world's pending host budget deltas");
+
+    // 5. Disconnect or non-host drops all pending host deltas
+    partition_pending_host_money(kept, false, true, true, true, 10u, deltas, kept3);
+    CHECK(deltas.empty() && kept3.empty(), "disconnected session drops pending host budget deltas");
+    partition_pending_host_money(kept, true, false, true, true, 10u, deltas, kept3);
+    CHECK(deltas.empty() && kept3.empty(), "non-host drops pending host budget deltas");
+}
+
 int main()
 {
     test_r5_emigration_filtering_and_scoring();
@@ -953,6 +988,7 @@ int main()
     test_wp4_space_fixes();
     test_wave_de_fixes();
     test_bug1815_space_rivals_gameplay();
+    test_bug14_pending_host_money();
     printf("space_rivals_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

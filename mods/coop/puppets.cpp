@@ -12,6 +12,7 @@
 #include "creature_rivals.h"
 #include "i18n.h"
 #include "own_progress.h"
+#include "own_world.h"
 #include "rivals.h"
 
 namespace coop_core {
@@ -951,7 +952,8 @@ void drive_puppet(Remote& r, double now)
     // dead players are hidden until they respawn; GA partner puppets wait until local beam-down/intro finishes (state 3)
     bool visible = g_adapter && g_local && (s.flags & net::PF_IN_WORLD) && !(s.flags & net::PF_DEAD) &&
                    r.buf.age(now) < 5.0 && (r.echo || same_place(s)) && now >= g_puppet_hide_until &&
-                   (g_mode != modes::kScenario || modes::scenario_play_ready());
+                   (g_mode != modes::kScenario || modes::scenario_play_ready()) &&
+                   (r.echo || g_mode != modes::kSpace || !own_world::space_other());
     // BUG-0280: the host keeps its world simulated around every partner it shows in its own place
     if (visible && g_sess.role() == net::Role::Host)
         views::note(r.id, view_pos(s), g_mode, now);

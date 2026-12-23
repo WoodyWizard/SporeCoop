@@ -630,6 +630,8 @@ static void tick(double now)
 
 static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
 {
+    if (!spaceext::is_host() && own_world::space_other())
+        return;
     // BUG-1614: star generation template / 0x1000 flag sync applies in both Together and Space Rivals
     if (kind == K_STAR_GEN) {
         wire::space_planets::StarGen msg;
