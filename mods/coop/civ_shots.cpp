@@ -177,7 +177,15 @@ struct TradeCashFx {
 static std::vector<TradeCashFx> g_trade_cash_fx;
 LIFECYCLE_STATE(
     "civ.trade_cash_fx", lifecycle::kSession | lifecycle::kWorld, nullptr,
-    [] { g_trade_cash_fx.clear(); },
+    [] {
+        const uint32_t cur_world = modes::current_world();
+        const bool in_civ = game::mode_id() == modes::kCiv;
+        for (const auto& it : g_trade_cash_fx) {
+            if (it.fx && in_civ && it.world == cur_world)
+                game::release_world_effect(it.fx);
+        }
+        g_trade_cash_fx.clear();
+    },
     []() -> size_t { return g_trade_cash_fx.size(); });
 
 static void* spawn_upright_world_effect(const net::Vec3& at, uint32_t id, float scale = 1.0f)

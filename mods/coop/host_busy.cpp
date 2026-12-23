@@ -723,6 +723,7 @@ uint16_t local_ui_pause_why()
     return w;
 }
 bool civ_planner_holding() { return coop_core::g_civ_planner_holding; }
+bool rivals_barrier_holding() { return coop_core::g_rivals_barrier_holding; }
 } // namespace host_busy
 
 // the session's end: what the host told and the guest heard was that session's;

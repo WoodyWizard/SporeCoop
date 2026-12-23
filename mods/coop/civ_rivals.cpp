@@ -164,6 +164,8 @@ static uintptr_t a_IsAirUnlocked = 0;
 static uintptr_t a_CanBuyCity = 0;
 static uintptr_t a_CommMgrGet = 0;
 static uintptr_t a_CreateCivCommEvent = 0;
+static uintptr_t a_ShowCommEvent = 0;
+static uintptr_t a_CommRemovePtr = 0;
 static uintptr_t a_GetActivePlanetRec = 0;
 static uintptr_t a_GetPlanetID = 0;
 
@@ -202,6 +204,7 @@ using CivRequestTrade_t = void(SK_THISCALL*)(void*, void*);
 using IsAirUnlocked_t = bool(SK_THISCALL*)(void*);
 using CanBuyCity_t = bool(SK_THISCALL*)(void*, uint32_t);
 using CreateCivCommEvent_t = void*(SK_THISCALL*)(void*, void*, void*, uint32_t, uint32_t, uint32_t, uint32_t);
+using ShowCommEvent_t = void(SK_THISCALL*)(void*, void*);
 
 static GetPlayerCiv_t o_GetPlayerCiv = nullptr;
 static GetPlayerPol_t o_GetPlayerPol = nullptr;
@@ -228,6 +231,12 @@ static CivRequestTrade_t o_CivRequestTrade = nullptr;
 static IsAirUnlocked_t o_IsAirUnlocked = nullptr;
 static CanBuyCity_t o_CanBuyCity = nullptr;
 static CreateCivCommEvent_t o_CreateCivCommEvent = nullptr;
+static ShowCommEvent_t o_ShowCommEvent = nullptr;
+static std::unordered_set<void*> g_suppressed_host_comm_events;
+LIFECYCLE_STATE(
+    "civ_rivals.suppressed_comm_events", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    [] { g_suppressed_host_comm_events.clear(); },
+    []() -> size_t { return g_suppressed_host_comm_events.size(); });
 static bool g_civ_dtor_hook_tried = false;
 static uint32_t g_guest_unlock_sig[3] = {0, 0, 0};
 static size_t g_guest_unlock_cities = 0;
@@ -3021,17 +3030,63 @@ static void host_send_npc_comm_alert(uint8_t target_pid, uint32_t npc_pol, civlo
     rivals::send_faction_to(target_pid, rivals::Stage::Civ, kSkNpcCommAlert, w);
 }
 
+static civlogic::NpcAlertKind npc_alert_kind_for_dialog(uint32_t dialog_id)
+{
+    if (dialog_id == civlogic::npc_alert_dialog_id(civlogic::NpcAlertKind::WarDeclared))
+        return civlogic::NpcAlertKind::WarDeclared;
+    if (dialog_id == civlogic::npc_alert_dialog_id(civlogic::NpcAlertKind::Peace))
+        return civlogic::NpcAlertKind::Peace;
+    if (dialog_id == civlogic::npc_alert_dialog_id(civlogic::NpcAlertKind::Allied))
+        return civlogic::NpcAlertKind::Allied;
+    if (dialog_id == civlogic::npc_alert_dialog_id(civlogic::NpcAlertKind::Hostile))
+        return civlogic::NpcAlertKind::Hostile;
+    return civlogic::NpcAlertKind::Custom;
+}
+
 static void* SK_THISCALL h_CreateCivCommEvent(void* cm, void* src, void* target, uint32_t planet_id, uint32_t file_id,
                                               uint32_t dialog_id, uint32_t priority)
 {
-    if (g_fix_rivals_npc_comm_alerts && active() && is_host() && src && target && target != src) {
-        uint32_t tpol = civ::pol_of(target);
-        int tpid = player_of_pol(tpol);
+    void* ev = o_CreateCivCommEvent(cm, src, target, planet_id, file_id, dialog_id, priority);
+    if (g_fix_rivals_npc_comm_alerts && active() && is_host() && src && skg::readable(src, civ::kPol + 4)) {
         uint32_t spol = civ::pol_of(src);
-        if (tpid >= 1 && tpid < kMaxPlayers && spol && spol != 0xFFFFFFFFu && player_of_pol(spol) < 0)
-            host_send_npc_comm_alert((uint8_t)tpid, spol, civlogic::NpcAlertKind::Custom, file_id, dialog_id);
+        if (spol && spol != 0xFFFFFFFFu && player_of_pol(spol) < 0) {
+            civlogic::NpcAlertKind kind = npc_alert_kind_for_dialog(dialog_id);
+            if (target == nullptr) {
+                // Civ-level event with no specific city target: forward to all assigned rival guests.
+                for (uint8_t p = 1; p < kMaxPlayers; p++) {
+                    if (g_nations[p].assigned)
+                        host_send_npc_comm_alert(p, spol, kind, file_id, dialog_id);
+                }
+            } else if (target != src && skg::readable(target, civ::kPol + 4)) {
+                uint32_t tpol = civ::pol_of(target);
+                int tpid = player_of_pol(tpol);
+                if (tpid >= 1 && tpid < kMaxPlayers) {
+                    host_send_npc_comm_alert((uint8_t)tpid, spol, kind, file_id, dialog_id);
+                    // Suppress Host display cleanly in h_ShowCommEvent instead of returning nullptr here.
+                    if (ev) {
+                        if (g_suppressed_host_comm_events.size() >= 128)
+                            g_suppressed_host_comm_events.clear();
+                        g_suppressed_host_comm_events.insert(ev);
+                    }
+                }
+            }
+        }
     }
-    return o_CreateCivCommEvent(cm, src, target, planet_id, file_id, dialog_id, priority);
+    return ev;
+}
+
+static void SK_THISCALL h_ShowCommEvent(void* cm, void* ev)
+{
+    if (ev && !g_suppressed_host_comm_events.empty()) {
+        auto it = g_suppressed_host_comm_events.find(ev);
+        if (it != g_suppressed_host_comm_events.end()) {
+            g_suppressed_host_comm_events.erase(it);
+            if (cm && a_CommRemovePtr)
+                thiscall<void>(a_CommRemovePtr, cm, ev);
+            return;
+        }
+    }
+    o_ShowCommEvent(cm, ev);
 }
 
 static float SK_THISCALL h_TradeDelivery(void* city, uint32_t trader_pol, float cargo, void* veh)
@@ -4876,13 +4931,18 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
             if (!npc_civ)
                 return;
             // Trigger native flashing Civ Comm alert icon when cCommManager and active planet record are ready.
-            if (a_CommMgrGet && o_CreateCivCommEvent && a_GetActivePlanetRec) {
+            // Pass nullptr for arg2 (ev+0x24 is cCity*; passing cCivilization* causes type confusion at 0x00CFF0AA),
+            // then invoke ShowCommEvent so the alert actually renders instead of leaking in [cm+0x24].
+            if (a_CommMgrGet && o_CreateCivCommEvent && o_ShowCommEvent && a_GetActivePlanetRec) {
                 void* cm = skg::cdecl_call<void*>(a_CommMgrGet);
                 void* prec = skg::cdecl_call<void*>(a_GetActivePlanetRec);
                 if (cm && prec && skg::readable(prec, 0x188)) {
                     uint32_t pid = a_GetPlanetID ? thiscall<uint32_t>(a_GetPlanetID, prec) : F<uint32_t>(prec, 0x184);
-                    if (pid != 0)
-                        o_CreateCivCommEvent(cm, npc_civ, npc_civ, pid, alert.file_id, alert.dialog_id, 0u);
+                    if (pid != 0) {
+                        void* ev = o_CreateCivCommEvent(cm, npc_civ, nullptr, pid, alert.file_id, alert.dialog_id, 0u);
+                        if (ev)
+                            o_ShowCommEvent(cm, ev);
+                    }
                 }
             }
             if (C.feed) {
@@ -5001,24 +5061,57 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
 }
 
 // ---- R4: NPC Influence callback ----
+static float civ_npc_rel_for_player(uint32_t npc_id, uint8_t pid, bool live)
+{
+    if (pid >= kMaxPlayers || !g_nations[pid].assigned)
+        return 0.0f;
+    if (live && rel_mgr() && a_RelCalc && !g_npc_rels.is_dirty_native(npc_id, pid))
+        return clamp_rel(rel_get(npc_id, g_nations[pid].pol_id));
+    return clamp_rel(g_npc_rels.get(npc_id, pid));
+}
+
+static bool npc_influence_rel_ok(rivals::InfluenceAction action, uint8_t actor, uint32_t npc_id, uint8_t rival_id,
+                                 bool live)
+{
+    if (actor >= kMaxPlayers || !g_nations[actor].assigned)
+        return false;
+    if (!npc_id || npc_id == 0xFFFFFFFFu || player_of_pol(npc_id) >= 0 || !g_npc_rels.has_npc(npc_id))
+        return false;
+    if (action == rivals::InfluenceAction::TurnAgainst) {
+        if (rival_id >= kMaxPlayers || rival_id == actor || !g_nations[rival_id].assigned)
+            return false;
+        return civ_npc_rel_for_player(npc_id, rival_id, live) > kNpcRelMin + 0.05f;
+    }
+    if (action == rivals::InfluenceAction::Protect)
+        return civ_npc_rel_for_player(npc_id, actor, live) >= kNpcAllyThreshold;
+    if (action == rivals::InfluenceAction::SmoothOver)
+        return civ_npc_rel_for_player(npc_id, actor, live) <= kNpcHostileThreshold;
+    return false;
+}
+
 static bool on_npc_influence(rivals::Stage stage, rivals::InfluenceAction action, uint8_t actor, uint32_t npc_id,
                              uint8_t rival_id)
 {
     if (stage != rivals::Stage::Civ || !is_host())
         return false;
     if (!active()) {
-        // BUG-1681: queue NPC influence actions while Host is temporarily in an Editor
-        if (host_civ_rivals_away() && g_npc_rels.has_npc(npc_id) && g_away_npc_infs.size() < 64) {
+        // BUG-1681: queue NPC influence actions while Host is temporarily in an Editor,
+        // enforcing cached hostile (SmoothOver GD-41), allied (Protect), and target checks up front.
+        if (host_civ_rivals_away() && g_away_npc_infs.size() < 64 &&
+            npc_influence_rel_ok(action, actor, npc_id, rival_id, false)) {
             g_away_npc_infs.push_back({action, actor, npc_id, rival_id});
             return true;
         }
         return false;
     }
-    if (!g_npc_rels.has_npc(npc_id))
+    if (!npc_influence_rel_ok(action, actor, npc_id, rival_id, true))
+        return false;
+    void* npc_civ = civ_by_pol(npc_id);
+    if (!npc_civ || is_reserved_nation(npc_civ) || civ::vec_of((uint8_t*)npc_civ + civ::kCivCities).empty())
         return false;
     if (action == rivals::InfluenceAction::TurnAgainst) {
-        if (rival_id >= kMaxPlayers || rival_id == actor || !g_nations[rival_id].assigned)
-            return false;
+        if (rel_mgr() && a_RelCalc && !g_npc_rels.is_dirty_native(npc_id, rival_id))
+            g_npc_rels.set(npc_id, rival_id, rel_get(npc_id, g_nations[rival_id].pol_id), false);
         float nv = 0.0f;
         if (!g_npc_rels.apply_turn_against(npc_id, rival_id, kNpcRelStep, &nv))
             return false;
@@ -5034,8 +5127,8 @@ static bool on_npc_influence(rivals::Stage stage, rivals::InfluenceAction action
         return true;
     }
     if (action == rivals::InfluenceAction::SmoothOver) {
-        if (actor >= kMaxPlayers || !g_nations[actor].assigned)
-            return false;
+        if (rel_mgr() && a_RelCalc && !g_npc_rels.is_dirty_native(npc_id, actor))
+            g_npc_rels.set(npc_id, actor, rel_get(npc_id, g_nations[actor].pol_id), false);
         float nv = 0.0f;
         if (!g_npc_rels.apply_smooth_over(npc_id, actor, kNpcRelStep, &nv))
             return false;
@@ -5260,7 +5353,8 @@ static CivNpcSnapshot snapshot_civ_npc(uint32_t pol, float viewer_rel, bool any_
 static std::vector<rivals::NpcUiEntry> hook_npc_ui_list(uint8_t viewer)
 {
     std::vector<rivals::NpcUiEntry> out;
-    if (!active() || viewer >= kMaxPlayers)
+    const bool away_host = !active() && is_host() && host_civ_rivals_away();
+    if ((!active() && !away_host) || viewer >= kMaxPlayers)
         return out;
     bool has_rival = false;
     for (int i = 0; i < kMaxPlayers; i++) {
@@ -5272,9 +5366,11 @@ static std::vector<rivals::NpcUiEntry> hook_npc_ui_list(uint8_t viewer)
     std::vector<CivNpcSnapshot> snaps;
     if (is_host()) {
         for (const auto& [pol, arr] : g_npc_rels.scores) {
-            void* c = civ_by_pol(pol);
-            if (!c || civ::vec_of((uint8_t*)c + civ::kCivCities).empty())
-                continue;
+            if (!away_host) {
+                void* c = civ_by_pol(pol);
+                if (!c || civ::vec_of((uint8_t*)c + civ::kCivCities).empty())
+                    continue;
+            }
             bool rival_turn = false;
             for (int i = 0; i < kMaxPlayers; i++) {
                 if (i != viewer && g_nations[i].assigned && arr[i] > kNpcRelMin + 0.05f) {
@@ -5282,7 +5378,15 @@ static std::vector<rivals::NpcUiEntry> hook_npc_ui_list(uint8_t viewer)
                     break;
                 }
             }
-            snaps.push_back(snapshot_civ_npc(pol, arr[viewer], rival_turn));
+            if (away_host) {
+                CivNpcSnapshot s;
+                s.pol_id = pol;
+                s.viewer_rel = arr[viewer];
+                s.any_rival_turnable = rival_turn;
+                snaps.push_back(s);
+            } else {
+                snaps.push_back(snapshot_civ_npc(pol, arr[viewer], rival_turn));
+            }
         }
     } else {
         for (const auto& [pol, sc] : g_guest_npc_rels) {
@@ -5362,6 +5466,8 @@ void init()
     a_CanBuyCity = civ::a_CanBuyCity ? civ::a_CanBuyCity : H->sym("Simulator::cCity::CanBuyCity");
     a_CommMgrGet = H->sym("Simulator::cCommManager::Get");
     a_CreateCivCommEvent = H->sym("Simulator::cCommManager::CreateCivCommEvent");
+    a_ShowCommEvent = H->sym("Simulator::cCommManager::ShowCommEvent");
+    a_CommRemovePtr = H->sym("SporeCoop::cCommManager_RemoveCommEventPtr");
     a_GetActivePlanetRec = H->sym("Simulator::GetActivePlanetRecord");
     a_GetPlanetID = H->sym("cPlanetRecord_GetPlanetID");
 
@@ -5412,6 +5518,8 @@ void init()
         H->hook_create(M, (void*)a_CanBuyCity, (void*)h_CanBuyCity, (void**)&o_CanBuyCity);
     if (a_CreateCivCommEvent)
         H->hook_create(M, (void*)a_CreateCivCommEvent, (void*)h_CreateCivCommEvent, (void**)&o_CreateCivCommEvent);
+    if (a_ShowCommEvent)
+        H->hook_create(M, (void*)a_ShowCommEvent, (void*)h_ShowCommEvent, (void**)&o_ShowCommEvent);
 
     savestrip::add_save_hooks(on_save_start, on_save_end);
 
@@ -5513,8 +5621,9 @@ static void host_drain_away_ops()
         auto q = std::move(g_away_npc_infs);
         g_away_npc_infs.clear();
         for (const auto& ni : q) {
-            on_npc_influence(rivals::Stage::Civ, ni.action, ni.actor, ni.npc_id, ni.rival_id);
-            drained = true;
+            // Re-verifies living NPC civ and hostile/allied relationship inside on_npc_influence().
+            if (on_npc_influence(rivals::Stage::Civ, ni.action, ni.actor, ni.npc_id, ni.rival_id))
+                drained = true;
         }
     }
     if (!g_away_draft_picks.empty()) {

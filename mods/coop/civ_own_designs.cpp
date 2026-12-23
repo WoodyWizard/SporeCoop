@@ -14,6 +14,7 @@
 #include "civ_internal.h"
 #include "civ_rivals.h"
 #include "designs.h"
+#include "own_world.h"
 #include "savestrip.h"
 #include "space_ext.h"
 #include "space_map.h"
@@ -26,12 +27,15 @@ int owner_of_own_mirror_planet(uint32_t planet);
 } // namespace spaceallies
 
 namespace civ {
+extern uintptr_t a_GetAllVehicles;
 
 // Resolve the owning player id (0..kMaxPlayers-1, or 0xFF for NPC/unknown) of a city or vehicle
 // on a Space planet surface by its political id and current planet id.
 uint8_t space_owner_of_pol(uint32_t pol, uint32_t planet_id)
 {
     if (!C.sess || !C.sess->connected() || pol == 0 || pol == 0xFFFFFFFFu)
+        return 0xFF;
+    if (is_guest() && own_world::space_other())
         return 0xFF;
     // 1. Partner's space_allies mirror empire (maps mirror pol -> partner pid, including Host=0 in Rivals).
     int mp = spaceallies::owner_of_pol(pol);
@@ -210,6 +214,8 @@ static void sweep()
     bool in_space_planet = m == modes::kSpace && C.space_place && (C.space_place() & 0x40000000u);
     if (!g_ok || g_in_save || (!in_civ && !in_space_planet) || !nm() || !(is_host() || is_guest()))
         return;
+    if (in_space_planet && is_guest() && own_world::space_other())
+        return;
     std::unordered_set<void*> seen; // the live objects (a record of one left alone now stays: its save strip)
     uint32_t planet_id = in_space_planet ? (C.space_place() & 0x3FFFFFFFu) : 0;
     if (in_civ) {
@@ -249,8 +255,11 @@ static void sweep()
 
 void own_designs_tick(double now)
 {
-    if (game::mode_id() == modes::kSpace)
+    if (game::mode_id() == modes::kSpace) {
+        if (is_guest() && own_world::space_other())
+            return;
         species_tick(now); // Space planet colony citizens wear their colony owner's species too
+    }
     if (now - g_sweep_at < 0.25)
         return;
     g_sweep_at = now;
@@ -309,9 +318,7 @@ void own_designs_unstrip_city(const std::vector<std::pair<void*, std::array<uint
 void own_designs_save(bool start)
 {
     g_in_save = start; // (no sweep while the game writes)
-    uint32_t m = game::mode_id();
-    bool any = !g_own.empty() || !g_save_kept.empty() ||
-               (start && (m == modes::kCiv || m == modes::kSpace) && !species::players().empty());
+    bool any = !g_own.empty() || !g_save_kept.empty() || (start && !species::players().empty());
     if (!any || !nm()) {
         g_save_kept.clear();
         return;
@@ -342,13 +349,12 @@ void own_designs_save(bool start)
             memcpy(mk, it->second.ours_key, 12); // (a zero culture key: the type and group too)
         }
     };
-    if (m == modes::kCiv) {
-        for (void* v : player_vehicles())
-            each(v, vehicle_did(v));
-    } else if (m == modes::kSpace) {
-        for (void* v : all_vehicles())
-            if (v && !IsBadReadPtr(v, kVPurpose + 4))
-                each(v, vehicle_did(v));
+    // BUG-2005: Save & Quit and Editor-exit saves can run after mode_id() has already left kCiv/kSpace while
+    // vehicles/ships are still live in cGameNounManager; scan them without restricting by mode_id().
+    if (g_ok && a_GetAllVehicles) {
+        for (void* v : vec_of(thiscall<void*>(a_GetAllVehicles, nm())))
+            if (v && game::listed(v) && skg::readable(v, kVPurpose + 4))
+                each(v, a_DesignId ? vehicle_did(v) : 0u);
     }
     for (void* city : all_cities())
         for (void* b : vec_of((uint8_t*)city + kCityBuildings))

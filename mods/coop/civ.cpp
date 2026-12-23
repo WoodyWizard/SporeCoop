@@ -788,8 +788,11 @@ static void skip_roster_tile_keep_radar(void* civUI, void* veh)
     if (!o_CivUIAddVehicle || !civUI || !veh)
         return;
     int purpose = skg::readable(veh, kVPurpose + 4) ? F<int>(veh, kVPurpose) : -1;
-    if (purpose >= 0 && purpose < 4 && skg::readable(civUI, 0x6C + (size_t)purpose * 4 + 4)) {
-        void** slot = (void**)((uint8_t*)civUI + 0x6C + (size_t)purpose * 4);
+    // cCivUI_AddVehicleToRoster (0x00CEB5D4) remaps purpose == 4 to slot 0, then checks [civUI+0x6C+slot*4]:
+    // when null it skips the right-rail tile and jumps directly to 0x00CEB722 to register the minimap radar blip.
+    int slot_idx = (purpose == 4) ? 0 : purpose;
+    if (slot_idx >= 0 && slot_idx < 4 && skg::readable(civUI, 0x6C + (size_t)slot_idx * 4 + 4)) {
+        void** slot = (void**)((uint8_t*)civUI + 0x6C + (size_t)slot_idx * 4);
         void* saved = *slot;
         if (saved != nullptr) {
             size_t mark = game::swap_open(game::swap_undo_u32, slot, (uint32_t)(uintptr_t)saved, "civ.roster_skip");
@@ -797,7 +800,8 @@ static void skip_roster_tile_keep_radar(void* civUI, void* veh)
             o_CivUIAddVehicle(civUI, veh);
             *slot = saved;
             game::swap_close(mark);
-            return;
+        } else {
+            o_CivUIAddVehicle(civUI, veh);
         }
     }
 }
@@ -1861,14 +1865,16 @@ static int SK_THISCALL h_AddBuilding(void* city, void* b, int x)
 {
     void* ret = __builtin_return_address(0);
     int r = o_AddBuilding(city, b, x);
+    const bool space_rivals = spaceext::rivals() || spacerivals::active();
     if (!active() && !g_applying && b && is_guest() && game::mode_id() == modes::kSpace &&
+        !space_rivals && !own_world::space_other() &&
         (uintptr_t)ret == a_PlannerAddBuildingRet && !g_fix_space_planner_sync) {
         if (g_fix_space_planner_closed)
             space_note_host_build(city, b, -1, true); // BUG-0902: sent by space_tick once the planner kept it
         else
             send_space_build(city, b); // BUG-0751
     }
-    if (!active() && !g_applying && b && is_host() && game::mode_id() == modes::kSpace &&
+    if (!active() && !g_applying && b && is_host() && game::mode_id() == modes::kSpace && !space_rivals &&
         (uintptr_t)ret == a_PlannerAddBuildingRet && g_fix_space_planner_relay && !g_fix_space_planner_sync)
         space_note_host_build(city, b, -1, true); // BUG-0884: the host's own planner building
     if (!active() || g_applying || !b)
@@ -2124,12 +2130,18 @@ static bool is_passive_income_ret(uintptr_t ret)
 // GD-39: guard host's own personal refunds (vehicle sell, world-UI building sell) from being split as team windfalls.
 static bool g_in_host_personal_refund = false;
 CALL_GUARD("civ.host_refund", g_in_host_personal_refund);
+void sync_shared_spend_pool(double now);
+static void note_shared_host_wealth();
 AddMoney_t o_AddMoney;
 static void SK_THISCALL h_AddMoney(void* civ, float amount, int difficulty)
 {
     uintptr_t ret = (uintptr_t)__builtin_return_address(0);
     // BUG-1478: a guest in another Civ world of its own keeps its own income
     bool in_civ = game::mode_id() == modes::kCiv, guest = is_guest(), holds = guest_holds();
+    bool track_shared = in_civ && is_host() && !civ_rivals::active() && !civ_wallet::active() && civ &&
+                        civ == player_civ() && skg::readable(civ, kCivWealth + sizeof(float));
+    if (track_shared)
+        sync_shared_spend_pool(H ? H->time_seconds() : 0.0);
     if (civlogic::guest_income_blocked(g_applying, guest, holds, guest && in_civ && civ == player_civ(), amount)) {
         // BUG-1532 / BUG-1581: allow city planner sell-back refunds (buildings & turrets) on guests in both Civ Rivals
         // and Together mode when atomic planner sync is enabled so local mWealth updates accurately (shared.cpp /
@@ -2164,6 +2176,8 @@ static void SK_THISCALL h_AddMoney(void* civ, float amount, int difficulty)
                         amount > 0.0f && skg::readable(civ, kCivWealth + sizeof(float));
         double before_wf = windfall ? (double)F<float>(civ, kCivWealth) : 0.0;
         o_AddMoney(civ, amount, rivals_guest ? 0 : difficulty);
+        if (track_shared)
+            note_shared_host_wealth();
         if (windfall) {
             double gain_wf = (double)F<float>(civ, kCivWealth) - before_wf;
             if (std::isfinite(gain_wf) && gain_wf > 0.0)
@@ -2179,6 +2193,8 @@ static void SK_THISCALL h_AddMoney(void* civ, float amount, int difficulty)
     }
     double before = (double)F<float>(civ, kCivWealth);
     o_AddMoney(civ, amount, difficulty);
+    if (track_shared)
+        note_shared_host_wealth();
     double gain = (double)F<float>(civ, kCivWealth) - before; // the game's difficulty and its cap are in it
     if (!std::isfinite(gain) || gain == 0.0)
         return;
@@ -2198,7 +2214,14 @@ using SpendMoney_t = void(SK_THISCALL*)(void*, float);
 static SpendMoney_t o_SpendMoney;
 static void SK_THISCALL h_SpendMoney(void* civ, float amount)
 {
+    bool track_shared = is_host() && game::mode_id() == modes::kCiv && !civ_rivals::active() &&
+                        !civ_wallet::active() && civ && civ == player_civ() &&
+                        skg::readable(civ, kCivWealth + sizeof(float));
+    if (track_shared)
+        sync_shared_spend_pool(H ? H->time_seconds() : 0.0);
     o_SpendMoney(civ, amount);
+    if (track_shared)
+        note_shared_host_wealth();
     if (!g_applying && civ && amount > 0.0f && civ_rivals::active()) {
         if (civ == civ_rivals::my_civ())
             civ_rivals::note_local_spend(civ, amount);
@@ -2914,12 +2937,15 @@ static uint32_t SK_THISCALL h_CityListener(void* self, uint32_t msg, void* data)
         return 0;
     }
     if (msg == kSpecialtyAnswerMsg && !is_guest() && active() && pause_guard::no_mp_pause_enabled() && self) {
-        // BUG-2034: while specialty dialog runs unpaused, verify city is still owned by local playerCiv before
-        // letting vanilla cCity_MessageListener apply SetSpecialty to a city recaptured by an enemy.
+        // BUG-2034: while specialty dialog runs unpaused, verify the player civ's last-captured city is still owned
+        // by local playerCiv before letting vanilla cCity_MessageListener apply SetSpecialty to a recaptured city.
+        // Only act for pc+kCivLastCaptured; other cities pass through to o_CityListener without touching pause.
         void* city = (uint8_t*)self - 0x20C;
         void* pc = player_civ();
-        if (!pc || !game::listed(city) || !skg::readable(city, kPol + 4) || !skg::readable(pc, kPol + 4) ||
-            pol_of(city) != pol_of(pc)) {
+        void* last_cap = (pc && skg::readable(pc, kCivLastCaptured + 4)) ? F<void*>(pc, kCivLastCaptured) : nullptr;
+        if (last_cap && city == last_cap &&
+            (!game::listed(city) || !skg::readable(city, kPol + 4) || !skg::readable(pc, kPol + 4) ||
+             pol_of(city) != pol_of(pc))) {
             if (a_TimeMgr && a_TimeResume)
                 if (void* tm = skg::cdecl_call<void*>(a_TimeMgr))
                     thiscall<int>(a_TimeResume, tm, kSpecialtyPause);
@@ -4420,9 +4446,19 @@ void tick(double now)
     own_designs_tick(now); // BUG-1274
 }
 
+static bool in_space_rivals() { return spaceext::rivals() || spacerivals::active(); }
+
+static uint32_t space_player_empire_pol()
+{
+    static uintptr_t a_emp_id = H ? H->sym("Simulator::GetPlayerEmpireID") : 0;
+    return a_emp_id ? skg::cdecl_call<uint32_t>(a_emp_id) : 0xFFFFFFFFu;
+}
+
 // BUG-0751: guest, Space: a building bought in a colony's planner goes to the host with the planet it is on
 static void send_space_build_to_host(uint32_t place, uint32_t noun, const net::Vec3& cp, const net::Vec3& pos)
 {
+    if (in_space_rivals() || (is_guest() && own_world::space_other()))
+        return;
     net::Writer w;
     w.u8(CMD_SPACE_BUILD);
     w.u32(place);
@@ -4590,9 +4626,18 @@ static void apply_space_building_model(void* b, uint8_t from, const uint32_t mod
 static bool apply_space_planner_sync_here(uint8_t from, const civlogic::SpacePlannerSyncMsg& msg, bool& want_retry)
 {
     want_retry = false;
+    if (in_space_rivals() || (is_guest() && own_world::space_other()))
+        return false;
     void* city = local_city_near({msg.city_pos.x, msg.city_pos.y, msg.city_pos.z});
     if (!city) {
         want_retry = true;
+        return false;
+    }
+    uint32_t my_pol = space_player_empire_pol();
+    if (!my_pol || my_pol == 0xFFFFFFFFu || pol_of(city) != my_pol) {
+        H->log(M, SK_WARN,
+               "civ: space planner sync from player %u on %08X rejected: city pol %08X != player empire %08X",
+               (unsigned)from, msg.place, pol_of(city), my_pol);
         return false;
     }
 
@@ -4716,7 +4761,15 @@ static uint32_t space_place_now() { return C.space_place ? C.space_place() : 0; 
 // the building made in this game's city near cp (not paid: the buyer paid; the shared money follows)
 void* space_build_here(const SpaceBuild& sb, bool quiet)
 {
+    if (in_space_rivals() || (is_guest() && own_world::space_other()))
+        return nullptr;
     void* city = local_city_near(sb.cp);
+    uint32_t my_pol = space_player_empire_pol();
+    if (city && (!my_pol || my_pol == 0xFFFFFFFFu || pol_of(city) != my_pol)) {
+        H->log(M, SK_WARN, "civ: space planner: rejected building %08X in foreign city (pol %08X != %08X)", sb.noun,
+               pol_of(city), my_pol);
+        return nullptr;
+    }
     g_build_from = sb.from; // the buyer already has it
     void* b{};
     {
@@ -4736,6 +4789,8 @@ void* space_build_here(const SpaceBuild& sb, bool quiet)
 
 static void space_send(const SpaceBuild& sb, int except)
 {
+    if (in_space_rivals())
+        return;
     net::Writer w;
     w.u8(CMD_SPACE_BUILD);
     w.u32(sb.place);
@@ -4750,7 +4805,8 @@ static void space_send(const SpaceBuild& sb, int except)
 // planner building goes to the host (BUG-0902), once the planner closed with it
 static void space_note_host_build(void* city, void* b, int except, bool planner)
 {
-    if (!g_fix_space_planner_relay || !city || !b || C.sess->players().size() < 2 + (except >= 0 ? 1 : 0))
+    if (!g_fix_space_planner_relay || in_space_rivals() || (is_guest() && own_world::space_other()) || !city || !b ||
+        C.sess->players().size() < 2 + (except >= 0 ? 1 : 0))
         return;
     uint32_t place = space_place_now();
     if (!(place & 0x40000000u) || g_space_out.size() >= 64)
@@ -4786,6 +4842,8 @@ static bool read_space_build(net::Reader& r, SpaceBuild& sb, int from)
 // host, Space: a guest's colony planner building
 static void host_space_build(uint8_t from, net::Reader& r)
 {
+    if (in_space_rivals() || own_world::peer_elsewhere(from))
+        return;
     SpaceBuild sb;
     if (!read_space_build(r, sb, from))
         return;
@@ -4814,6 +4872,8 @@ static void host_space_build(uint8_t from, net::Reader& r)
 // guest, Space: the host's colony building (its own or another guest's), BUG-0884
 static void guest_space_build(net::Reader& r)
 {
+    if (in_space_rivals() || own_world::space_other())
+        return;
     SpaceBuild sb;
     if (!read_space_build(r, sb, 0))
         return;
@@ -4834,16 +4894,18 @@ static void space_tick(double now)
         g_n.space_place_seen = place;
         g_space_place_since = now;
     }
+    const bool space_rivals = in_space_rivals();
+    const bool guest_other_space = is_guest() && own_world::space_other();
     // Remap host's custom colony building designs on Space planet surfaces too (BUG-0670 / BUG-1274).
-    if (game::mode_id() == modes::kSpace && (place & 0x40000000u)) {
+    if (game::mode_id() == modes::kSpace && (place & 0x40000000u) && !guest_other_space) {
         if (is_guest())
             host_buildings_tick(now);
         own_designs_tick(now);
     }
     // BUG-1627 / BUG-1647 (#4): atomic Space colony city planner open snapshot & close diff (Together mode only;
-    // never leak building/turret diffs to rivals in Space Rivals).
-    const bool space_rivals = spaceext::rivals() || spacerivals::active();
-    if (g_fix_space_planner_sync && !space_rivals && game::mode_id() == modes::kSpace && (place & 0x40000000u)) {
+    // never leak building/turret diffs to rivals in Space Rivals or across separate Space saves).
+    if (g_fix_space_planner_sync && !space_rivals && !guest_other_space && game::mode_id() == modes::kSpace &&
+        (place & 0x40000000u)) {
         void* open = planner_city();
         if (open && g_space_planner_snap.city != open && city_listed(open)) {
             g_space_planner_snap = SpacePlannerSnap{};
@@ -4900,7 +4962,7 @@ static void space_tick(double now)
         g_space_planner_snap = SpacePlannerSnap{};
     }
     // BUG-1672 (#1): apply held Space colony renames once on the target planet
-    if (g_fix_name_anthem_sync && !space_rivals && !g_space_rename_held.empty()) {
+    if (g_fix_name_anthem_sync && !space_rivals && !guest_other_space && !g_space_rename_held.empty()) {
         uint32_t world = modes::current_world();
         for (size_t i = 0; i < g_space_rename_held.size();) {
             auto& hr = g_space_rename_held[i];
@@ -4922,8 +4984,8 @@ static void space_tick(double now)
         }
     }
     // BUG-1672 (#1) / BUG-1733: bidirectional live Space Together Empire name sync (cEmpire+0x3C)
-    if (g_fix_name_anthem_sync && !space_rivals && (is_host() || is_guest()) && game::mode_id() == modes::kSpace &&
-        a_GetPlayerEmpire && now - g_empire_name_at >= 1.0) {
+    if (g_fix_name_anthem_sync && !space_rivals && !guest_other_space && (is_host() || is_guest()) &&
+        game::mode_id() == modes::kSpace && a_GetPlayerEmpire && now - g_empire_name_at >= 1.0) {
         g_empire_name_at = now;
         void* emp = skg::cdecl_call<void*>(a_GetPlayerEmpire);
         if (emp && skg::readable((uint8_t*)emp + 0x3C, 8)) {
@@ -4947,7 +5009,7 @@ static void space_tick(double now)
             }
         }
     }
-    if (!g_space_planner_held.empty()) {
+    if (!space_rivals && !guest_other_space && !g_space_planner_held.empty()) {
         uint32_t world = modes::current_world();
         bool p_open = planner_city() != nullptr;
         for (size_t i = 0; i < g_space_planner_held.size();) {
@@ -4975,7 +5037,7 @@ static void space_tick(double now)
             g_space_planner_held.erase(g_space_planner_held.begin() + i);
         }
     }
-    if (!g_space_out.empty()) {
+    if (!space_rivals && !guest_other_space && !g_space_out.empty()) {
         std::vector<void*> cities = place ? all_cities() : std::vector<void*>{};
         for (size_t i = 0; i < g_space_out.size();) {
             SpaceOut& o = g_space_out[i];
@@ -5005,7 +5067,8 @@ static void space_tick(double now)
                 i++;
         }
     }
-    if (g_space_held.empty() || !(place & 0x40000000u) || now - g_space_place_since < 5.0)
+    if (space_rivals || guest_other_space || g_space_held.empty() || !(place & 0x40000000u) ||
+        now - g_space_place_since < 5.0)
         return;
     uint32_t world = modes::current_world();
     for (size_t i = 0; i < g_space_held.size();) {
@@ -5053,24 +5116,54 @@ COOP_FIX("civ.space_build_route", "BUG-1480", g_fix_space_build_route,
 
 extern float g_build_fail_cost; // defined in civ_host.cpp (BUG-2015)
 
-// Together-mode build refund helper (mirrors civ_host.cpp refund_build for kCmdPlannerSync failures/rejections).
-static void together_refund_build(uint8_t from, float paid, const char* why)
+// Host-verified guest spend tracking for Civ Together shared-treasury refunds (when civ.own_money is off).
+// Prevents spoofed kCmdPlannerSync / CMD_BUILD packets from minting Sporebucks on full cities.
+struct PendingSharedRefund {
+    uint8_t from = 0;
+    double amount = 0.0;
+    double expires_at = 0.0;
+    std::string why;
+};
+static bool g_shared_w_init = false;
+static double g_shared_w_last = 0.0;
+static double g_shared_spend_pool = 0.0;
+static std::vector<PendingSharedRefund> g_shared_pending_refunds;
+LIFECYCLE_STATE(
+    "civ.shared_refund_pool", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    [] {
+        g_shared_w_init = false;
+        g_shared_w_last = 0.0;
+        g_shared_spend_pool = 0.0;
+        g_shared_pending_refunds.clear();
+    },
+    []() -> size_t { return g_shared_pending_refunds.size(); });
+PLAYER_STATE("civ.shared_pending_refunds",
+             [](uint8_t id) {
+                 std::erase_if(g_shared_pending_refunds,
+                               [id](const PendingSharedRefund& r) { return r.from == id; });
+             },
+             [](uint8_t id) -> size_t {
+                 size_t n = 0;
+                 for (const auto& r : g_shared_pending_refunds)
+                     n += (r.from == id);
+                 return n;
+             });
+
+static void note_shared_host_wealth()
+{
+    if (!is_host() || game::mode_id() != modes::kCiv || civ_rivals::active() || civ_wallet::active())
+        return;
+    void* pc = player_civ();
+    if (pc && skg::readable(pc, kCivWealth + sizeof(float))) {
+        g_shared_w_last = (double)F<float>(pc, kCivWealth);
+        g_shared_w_init = true;
+    }
+}
+
+static void notify_build_refund(uint8_t from, float back, bool own, const char* why)
 {
     if (!C.sess || from == C.sess->my_id())
         return;
-    if (const fix::Info* fi = fix::find("civ.build_refund"); fi && fi->on && !*fi->on)
-        return;
-    void* pc = player_civ();
-    float back = civlogic::refund_amount(paid, 100000.f);
-    bool own = back > 0.f && civ_wallet::host_refund(from, back);
-    if (own) {
-        g_n.build_refunds++;
-        g_build_refunded += back;
-    } else if (pc && back > 0.f && o_AddMoney) {
-        o_AddMoney(pc, back, 0);
-        g_n.build_refunds++;
-        g_build_refunded += back;
-    }
     char t[256];
     snprintf(t, sizeof t, i18n::tr("the host's game could not build your building (%s)%s"),
              why && *why ? i18n::tr(why) : i18n::tr("refused"),
@@ -5082,6 +5175,106 @@ static void together_refund_build(uint8_t from, float paid, const char* why)
     C.sess->send_reliable_to(from, net::MSG_NOTICE, nw);
     H->log(M, SK_INFO, "civ: planner sync building of player %u not built here (%s): %.0f back to the money (BUG-0807/BUG-1581)",
            (unsigned)from, why ? why : "", back);
+}
+
+void sync_shared_spend_pool(double now)
+{
+    if (!is_host() || !active() || civ_rivals::active() || civ_wallet::active())
+        return;
+    void* pc = player_civ();
+    if (!pc || !skg::readable(pc, kCivWealth + sizeof(float)))
+        return;
+    double cur = (double)F<float>(pc, kCivWealth);
+    if (!g_shared_w_init) {
+        g_shared_w_init = true;
+        g_shared_w_last = cur;
+        return;
+    }
+    // Any change to playerCiv mWealth outside h_AddMoney / h_SpendMoney / host refund comes from shared.cpp MSG_RES_ADD.
+    double ext_drop = g_shared_w_last - cur;
+    g_shared_w_last = cur;
+    if (std::isfinite(ext_drop) && std::fabs(ext_drop) > 0.5)
+        g_shared_spend_pool = std::clamp(g_shared_spend_pool + ext_drop, -100000.0, 100000.0);
+    for (auto it = g_shared_pending_refunds.begin(); it != g_shared_pending_refunds.end();) {
+        if (now > it->expires_at || !(it->amount > 0.5)) {
+            it = g_shared_pending_refunds.erase(it);
+            continue;
+        }
+        if (!(g_shared_spend_pool > 0.5) || !o_AddMoney)
+            break;
+        double pay = std::min(it->amount, g_shared_spend_pool);
+        g_shared_spend_pool -= pay;
+        it->amount -= pay;
+        o_AddMoney(pc, (float)pay, 0);
+        g_shared_w_last = (double)F<float>(pc, kCivWealth);
+        g_n.build_refunds++;
+        g_build_refunded += (float)pay;
+        notify_build_refund(it->from, (float)pay, false, it->why.c_str());
+        if (!(it->amount > 0.5))
+            it = g_shared_pending_refunds.erase(it);
+        else
+            ++it;
+    }
+}
+
+void together_note_build_settled(uint8_t from, float built_cost, float sell_refund)
+{
+    if (!C.sess || from == C.sess->my_id() || civ_rivals::active())
+        return;
+    double built = (std::isfinite(built_cost) && built_cost > 0.0f) ? (double)built_cost : 0.0;
+    double sell = (std::isfinite(sell_refund) && sell_refund > 0.0f) ? (double)sell_refund : 0.0;
+    if (civ_wallet::host_has_wallet(from)) {
+        civ_wallet::host_note_planner_settle(from, built, sell);
+        return;
+    }
+    double now = H ? H->time_seconds() : 0.0;
+    sync_shared_spend_pool(now);
+    g_shared_spend_pool = std::clamp(g_shared_spend_pool + sell - built, -100000.0, 100000.0);
+    sync_shared_spend_pool(now);
+}
+
+// Together-mode build refund helper backed strictly by host-verified guest spending (never untrusted wire prices/net_spend).
+void together_request_build_refund(uint8_t from, float paid, const char* why)
+{
+    if (!C.sess || from == C.sess->my_id() || civ_rivals::active())
+        return;
+    if (const fix::Info* fi = fix::find("civ.build_refund"); fi && fi->on && !*fi->on)
+        return;
+    float want = civlogic::refund_amount(paid, 100000.f);
+    if (!(want > 0.5f)) {
+        notify_build_refund(from, 0.f, civ_wallet::host_has_wallet(from), why);
+        return;
+    }
+    if (civ_wallet::host_has_wallet(from)) {
+        double paid_now = civ_wallet::host_request_verified_refund(from, (double)want, why);
+        if (paid_now > 0.5) {
+            g_n.build_refunds++;
+            g_build_refunded += (float)paid_now;
+            notify_build_refund(from, (float)paid_now, true, why);
+        } else {
+            notify_build_refund(from, 0.f, true, why);
+        }
+        return;
+    }
+    double now = H ? H->time_seconds() : 0.0;
+    sync_shared_spend_pool(now);
+    void* pc = player_civ();
+    double paid_now = 0.0;
+    if (pc && o_AddMoney && g_shared_spend_pool > 0.5) {
+        paid_now = std::min((double)want, g_shared_spend_pool);
+        g_shared_spend_pool -= paid_now;
+        o_AddMoney(pc, (float)paid_now, 0);
+        note_shared_host_wealth();
+        g_n.build_refunds++;
+        g_build_refunded += (float)paid_now;
+    }
+    double rem = (double)want - paid_now;
+    if (rem > 0.5) {
+        if (g_shared_pending_refunds.size() >= 16)
+            g_shared_pending_refunds.erase(g_shared_pending_refunds.begin());
+        g_shared_pending_refunds.push_back({from, rem, now + 3.0, why ? why : ""});
+    }
+    notify_build_refund(from, (float)paid_now, false, why);
 }
 
 struct HeldPlannerSync {
@@ -5204,7 +5397,7 @@ static void host_apply_planner_sync(uint8_t from, void* city, const civ_rivals_l
     g_build_from = from;
     for (const auto& pm : to_rebuild) {
         const auto* mv = pm.mv;
-        if (void* b = build_in_city(city, mv->noun, {mv->to.x, mv->to.y, mv->to.z}, false)) {
+        auto restore_moved_bld = [&](void* b) {
             if (mv->has_rot)
                 apply_bld_rot(b, mv->rot); // BUG-1726: apply building rotation
             if (pm.ruined && a_CombatantDamage && skg::readable(b, kBuildingState + 8)) {
@@ -5223,9 +5416,12 @@ static void host_apply_planner_sync(uint8_t from, void* city, const civ_rivals_l
                         cur_hp = pm.hp;
                 }
             }
+        };
+        if (void* b = build_in_city(city, mv->noun, {mv->to.x, mv->to.y, mv->to.z}, false)) {
+            restore_moved_bld(b);
             blds_moved_ok++;
-        } else {
-            build_in_city(city, mv->noun, {mv->from.x, mv->from.y, mv->from.z}, false);
+        } else if (void* rb = build_in_city(city, mv->noun, {mv->from.x, mv->from.y, mv->from.z}, false)) {
+            restore_moved_bld(rb); // preserve ruined/HP/rotation on failed-move rollback (no free repair)
         }
     }
     g_build_from = -1;
@@ -5268,30 +5464,17 @@ static void host_apply_planner_sync(uint8_t from, void* city, const civ_rivals_l
             return 0;
         return std::min(32, (int)((se - sb) / 0x18));
     };
-    auto city_turret_slots = [](void* c, int* out_free) -> int {
-        if (out_free)
-            *out_free = 0;
+    auto city_turret_slots = [](void* c) -> int {
         if (!c || !skg::readable((const uint8_t*)c + 0x4B4 + 0x50, 8))
             return 0;
         uint8_t* sb = F<uint8_t*>(c, 0x4B4 + 0x50);
         uint8_t* se = F<uint8_t*>(c, 0x4B4 + 0x54);
         if (!sb || se <= sb || (se - sb) > 32 * 0x18)
             return 0;
-        int n = (int)((se - sb) / 0x18);
-        if (out_free) {
-            int f = 0;
-            for (int i = 0; i < n; i++) {
-                uint8_t* sl = sb + i * 0x18;
-                if (skg::readable(sl, 1) && sl[0] == 0)
-                    f++;
-            }
-            *out_free = f;
-        }
-        return n;
+        return (int)((se - sb) / 0x18);
     };
     int total_bld_slots = city_bld_slots(city);
-    int free_turret_slots = 0;
-    int total_turret_slots = city_turret_slots(city, &free_turret_slots);
+    int total_turret_slots = city_turret_slots(city);
     int max_turret_req = total_turret_slots;
     if (!msg.added_turrets.empty())
         max_turret_req = std::min(max_turret_req, (int)msg.added_turrets.size());
@@ -5334,6 +5517,8 @@ static void host_apply_planner_sync(uint8_t from, void* city, const civ_rivals_l
     std::unordered_set<void*> prev_turrets;
     if (!abort_additions) {
         int blds_refunded = 0;
+        std::vector<std::pair<float, std::string>> failed_bld_refunds;
+        float want_turret_refund = 0.0f;
         g_build_from = from;
         for (const auto& ab : msg.added) {
             if (void* b = build_in_city(city, ab.noun, {ab.pos.x, ab.pos.y, ab.pos.z}, false)) {
@@ -5346,14 +5531,14 @@ static void host_apply_planner_sync(uint8_t from, void* city, const civ_rivals_l
                 blds_added_ok++;
                 spawned_blds.push_back(b);
             } else if (!riv && type_for_noun(ab.noun) != 0) {
-                // BUG-1724 / BUG-2015: only refund whitelisted building nouns, capped to authoritative building
-                // cost and the city's actual building slot capacity for this single request.
+                // BUG-1724 / BUG-2015: only consider whitelisted building nouns, capped to authoritative building
+                // cost and the city's actual building slot capacity, then settled strictly against verified spend below.
                 float cap = civ_rivals_logic::catalog_max_building_cost(ab.noun);
                 if (g_build_fail_cost > 0.0f)
                     cap = std::min(cap, g_build_fail_cost);
                 float safe_price = (std::isfinite(ab.price) && ab.price > 0.0f) ? std::min(ab.price, cap) : 0.0f;
                 if (safe_price > 0.0f && total_bld_slots > 0 && blds_added_ok + blds_refunded < total_bld_slots) {
-                    together_refund_build(from, safe_price, g_build_fail);
+                    failed_bld_refunds.push_back({safe_price, g_build_fail ? g_build_fail : ""});
                     blds_refunded++;
                 }
             }
@@ -5384,22 +5569,27 @@ static void host_apply_planner_sync(uint8_t from, void* city, const civ_rivals_l
                     break;
             }
             if (!riv && turrets_added_ok < want_add_turrets) {
-                // BUG-2015: Cap Together turret refund to net-newly-purchased turrets that fit this city's
-                // turret slots and could actually have been paid for in this single request (blocking
-                // unbounded turret_delta refund minting on full cities).
+                // Cap Together turret refund to net-newly-purchased turrets that fit this city's turret slots
+                // (never trusting raw msg.net_spend; settled strictly against verified host spend below).
                 int paid_new_turrets = std::max(0, std::min(max_turret_req, (int)msg.turret_delta));
                 int net_added_turrets = std::max(0, turrets_added_ok - turrets_removed_ok);
                 int unpaid_turrets =
                     std::min(want_add_turrets - turrets_added_ok, std::max(0, paid_new_turrets - net_added_turrets));
                 float unpaid = (float)unpaid_turrets * civ_rivals_logic::kDefaultTurretCost;
-                if (free_turret_slots == 0 && turrets_added_ok == 0) {
-                    float gross_spend = std::max(0.0f, msg.net_spend + max_refund);
-                    float max_for_turrets = std::max(0.0f, gross_spend - applied_add_cost);
-                    unpaid = std::min(unpaid, max_for_turrets);
-                }
                 if (unpaid > 0.5f)
-                    together_refund_build(from, unpaid, "no free turret slot");
+                    want_turret_refund = unpaid;
             }
+        }
+
+        if (!riv) {
+            // Settle verified built cost and verified destroyed-sell value before issuing any failure refunds.
+            float verified_built_cost =
+                applied_add_cost + (float)turrets_added_ok * civ_rivals_logic::kDefaultTurretCost;
+            together_note_build_settled(from, verified_built_cost, max_refund);
+            for (const auto& [price, why] : failed_bld_refunds)
+                together_request_build_refund(from, price, why.c_str());
+            if (want_turret_refund > 0.5f)
+                together_request_build_refund(from, want_turret_refund, "no free turret slot");
         }
     }
 
@@ -5688,8 +5878,11 @@ static bool host_handle_extra_cmd(uint8_t from, net::Reader& r)
                 civ_rivals::host_credit_player(from, amt);
                 civ_rivals::host_broadcast_assign_now();
             } else if (!civ_wallet::host_refund(from, amt)) {
-                if (void* pc = player_civ(); pc && o_AddMoney)
+                if (void* pc = player_civ(); pc && o_AddMoney) {
+                    sync_shared_spend_pool(H->time_seconds());
                     o_AddMoney(pc, amt, 0);
+                    note_shared_host_wealth();
+                }
             }
         };
         using civ_rivals_logic::PieOp;
@@ -5849,9 +6042,10 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         if (pk == kCmdNameAnthem && g_fix_name_anthem_sync) {
             r.u8();
             uint8_t sub = r.u8();
-            if (spaceext::rivals() || spacerivals::active())
+            if (in_space_rivals() || (is_host() && from != 0 && own_world::peer_elsewhere(from)) ||
+                (is_guest() && own_world::space_other()))
                 return;
-            if (sub == 1) { // Space colony rename
+            if (sub == 1 && ((is_host() && from != 0) || (is_guest() && from == 0))) { // Space colony rename
                 uint32_t place = r.u32();
                 net::Vec3 cp{r.f32(), r.f32(), r.f32()};
                 std::string nm_s = r.str8();
@@ -5885,7 +6079,8 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                     uint32_t sp_epoch = game::stage_epoch(modes::kSpace);
                     auto do_rename = [sp_epoch, ename = std::move(ename)]() {
                         if (game::mode_id() != modes::kSpace || game::stage_epoch(modes::kSpace) != sp_epoch ||
-                            spaceext::rivals() || spacerivals::active() || !a_GetPlayerEmpire || !a_StrAssign)
+                            in_space_rivals() || (is_guest() && own_world::space_other()) || !a_GetPlayerEmpire ||
+                            !a_StrAssign)
                             return;
                         void* emp = skg::cdecl_call<void*>(a_GetPlayerEmpire);
                         if (emp && skg::readable((uint8_t*)emp + 0x3C, 12)) {
@@ -5906,8 +6101,9 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         }
         if (pk == civlogic::kCmdSpacePlannerSync) {
             r.u8();
-            if (spaceext::rivals() || spacerivals::active())
-                return; // BUG-1647 (#4): never leak or apply Space Colony Planner diffs in Space Rivals
+            if (in_space_rivals() || (is_host() && from != 0 && own_world::peer_elsewhere(from)) ||
+                (is_guest() && own_world::space_other()))
+                return; // BUG-1647 (#4): never leak or apply Space Colony Planner diffs in Space Rivals or separate Space saves
             civlogic::SpacePlannerSyncMsg msg;
             if (!civlogic::read_space_planner_sync(r, msg))
                 return;
@@ -5933,14 +6129,16 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         civlogic::space_build_routed(g_fix_space_build_route, game::mode_id() == modes::kSpace, r.left()) && r.left()) {
         net::Reader peek = r;
         if (peek.u8() == CMD_SPACE_BUILD) {
-            host_space_build(from, r); // BUG-0751
+            if (!in_space_rivals() && !own_world::peer_elsewhere(from))
+                host_space_build(from, r); // BUG-0751
             return;
         }
     }
     if (!active() && type == net::MSG_CIV_CMD && g_ok && is_guest() && from == 0 && r.left()) { // BUG-0884
         net::Reader peek = r;
         if (peek.u8() == CMD_SPACE_BUILD) {
-            guest_space_build(r);
+            if (!in_space_rivals() && !own_world::space_other())
+                guest_space_build(r);
             return;
         }
     }

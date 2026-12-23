@@ -742,7 +742,6 @@ PLAYER_STATE("civ.held_builds",
 // the price stayed paid. Now the guest sends what it paid (a float after the place; an older guest sends nothing) and
 // the host gives that back to the shared money (at most kRefundMax) and tells the guest why.
 // BUG-0807: refund a guest's building when the host's game cannot build it, with a notice.
-static constexpr float kRefundMax = 100000.f;
 float g_build_refunded;
 float g_build_fail_cost = 0.0f; // BUG-2015: authoritative native cost of the last failed build_in_city
 static void refund_build(uint8_t from, float paid, const char* why);
@@ -889,32 +888,15 @@ static void host_send_building_hp(size_t ci, void* city, double now)
     g_n.hp_tx++;
 }
 
+void together_note_build_settled(uint8_t from, float built_cost, float sell_refund);
+void together_request_build_refund(uint8_t from, float want, const char* why);
+void sync_shared_spend_pool(double now);
+
 static void refund_build(uint8_t from, float paid, const char* why)
 {
     if (!C.sess || from == C.sess->my_id() || civ_rivals::active())
         return;
-    void* pc = player_civ();
-    float back = civlogic::refund_amount(paid, kRefundMax);
-    bool own = back > 0 && civ_wallet::host_refund(from, back); // BUG-1468: back into its own money (civ.own_money)
-    if (own) {
-        g_n.build_refunds++;
-        g_build_refunded += back;
-    } else if (pc && back > 0 && o_AddMoney) {
-        o_AddMoney(pc, back, 0); // the shared money (no difficulty multiplier)
-        g_n.build_refunds++;
-        g_build_refunded += back;
-    }
-    char t[256];
-    snprintf(t, sizeof t, i18n::tr("the host's game could not build your building (%s)%s"),
-             why && *why ? i18n::tr(why) : i18n::tr("refused"),
-             back > 0 ? (own ? i18n::tr(": its price is back in your money")
-                             : i18n::tr(": its price is back in the shared money"))
-                      : "");
-    net::Writer nw;
-    nw.str8(t);
-    C.sess->send_reliable_to(from, net::MSG_NOTICE, nw);
-    H->log(M, SK_INFO, "civ: building of player %u not built here (%s): %.0f back to the money (BUG-0807)", (unsigned)from,
-           why ? why : "", back);
+    together_request_build_refund(from, paid, why);
 }
 
 // NET-3 (BUG-1499): the save opened the world's store itself: its claims are read and matched now and follow the
@@ -1069,7 +1051,8 @@ void host_send_node_captures(double now)
             return true;
         },
         &scan);
-    std::vector<civlogic::GeyserCaptureRow> rows;
+    std::vector<civlogic::GeyserCaptureRow> active_rows;
+    std::vector<civlogic::GeyserCaptureRow> cancel_rows;
     std::unordered_set<void*> live_seen;
     uint8_t idx = 0;
     for (const auto& [node, pos] : scan.nodes) {
@@ -1116,13 +1099,13 @@ void host_send_node_captures(double now)
             uint32_t h = hash_geyser_capture_row(row);
             if (it == g_host_node_cap_hashes.end() || it->second != h || now - g_last_node_cap_send >= 0.45) {
                 g_host_node_cap_hashes[node] = h;
-                if (rows.size() < 20)
-                    rows.push_back(row);
+                if (active_rows.size() < 20)
+                    active_rows.push_back(row);
             }
         } else if (it != g_host_node_cap_hashes.end()) {
             g_host_node_cap_hashes.erase(it);
-            if (rows.size() < 20)
-                rows.push_back(row); // Send final inactive row so Guest cancels beam/bar cleanly
+            if (cancel_rows.size() < 20)
+                cancel_rows.push_back(row); // Send final inactive row reliably so Guest cancels beam/bar cleanly
         }
     }
     for (auto it = g_host_node_cap_hashes.begin(); it != g_host_node_cap_hashes.end();) {
@@ -1131,19 +1114,29 @@ void host_send_node_captures(double now)
         else
             ++it;
     }
-    if (rows.empty())
+    if (active_rows.empty() && cancel_rows.empty())
         return;
     g_last_node_cap_send = now;
-    net::Writer w;
-    w.u16(0);
-    w.u8(kNodeCaptureChunk);
-    w.u8(0);
-    w.u8((uint8_t)rows.size());
-    for (const auto& row : rows)
-        civlogic::write_geyser_capture_row(w, row);
-    for (auto& pl : C.sess->players())
-        if (pl.id != 0)
-            C.sess->send_unreliable_to(pl.id, net::MSG_CIV_STATE, w);
+    auto send_rows = [&](const std::vector<civlogic::GeyserCaptureRow>& batch, bool reliable) {
+        if (batch.empty())
+            return;
+        net::Writer w;
+        w.u16(0);
+        w.u8(kNodeCaptureChunk);
+        w.u8(0);
+        w.u8((uint8_t)batch.size());
+        for (const auto& row : batch)
+            civlogic::write_geyser_capture_row(w, row);
+        for (auto& pl : C.sess->players())
+            if (pl.id != 0) {
+                if (reliable)
+                    C.sess->send_reliable_to(pl.id, net::MSG_CIV_STATE, w);
+                else
+                    C.sess->send_unreliable_to(pl.id, net::MSG_CIV_STATE, w);
+            }
+    };
+    send_rows(active_rows, false);
+    send_rows(cancel_rows, true);
 }
 
 // BUG-2044: Host -> Guest vehicle roster order status badges & under-attack amber pulse (kVehRosterChunk 0xF2).
@@ -1205,6 +1198,7 @@ void host_send_veh_roster_status(double now)
 
 void host_tick(double now)
 {
+    sync_shared_spend_pool(now);
     if (!g_held_builds_safe.empty() && !planner_city()) {
         auto held = std::move(g_held_builds_safe);
         g_held_builds_safe.clear();
@@ -1221,7 +1215,11 @@ void host_tick(double now)
                     g_build_from = -1;
                 }
             }
-            if (!b && listed && type_for_noun(h.noun) != 0) {
+            if (b) {
+                float native_pr = vcall<float>(b, 0x5C / 4);
+                together_note_build_settled(h.from, civ_rivals_logic::authoritative_building_price(native_pr, h.paid),
+                                            0.0f);
+            } else if (listed && type_for_noun(h.noun) != 0) {
                 float cap = civ_rivals_logic::catalog_max_building_cost(h.noun);
                 if (g_build_fail_cost > 0.f)
                     cap = std::min(cap, g_build_fail_cost);
@@ -2043,7 +2041,11 @@ void host_command(uint8_t from, net::Reader& r)
             g_build_from = from; // the guest already has it
             void* b = build_in_city(city, noun, p, false); // the guest paid in its planner (shared money)
             g_build_from = -1;
-            if (!b) {
+            if (b) {
+                float native_pr = vcall<float>(b, 0x5C / 4);
+                together_note_build_settled(from, civ_rivals_logic::authoritative_building_price(native_pr, safe_paid),
+                                            0.0f);
+            } else {
                 // BUG-2015: Cap refund to the exact authoritative cost of this single building (and 0 if city has no slots).
                 float cap = g_build_fail_cost > 0.0f ? std::min(max_catalog, g_build_fail_cost) : max_catalog;
                 float refund = city_bld_slot_count(city) > 0 ? std::min(safe_paid, cap) : 0.0f;

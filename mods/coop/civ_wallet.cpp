@@ -8,6 +8,7 @@
 #include "net/compat.h"
 #include "own_world.h"
 
+#include <cstring>
 #include <map>
 #include <set>
 
@@ -32,10 +33,17 @@ COOP_FIX("civ.wallet_row", "BUG-1468", g_row_fix,
          "civ: with own money a guest's Civ money is its own wallet, not the host's shared total");
 
 // ---- the host ----
+struct PendingRefund {
+    double amount = 0.0;
+    double expires_at = 0.0;
+    std::string why;
+};
 struct Guest {
     bool have = false; // the wallet was given (K_SET) in this Civ world
     civwallet::Ledger led;
     std::string key, name; // its stable store key (store.h) and name when the wallet was given
+    double verified_spend_pool = 0.0; // host-verified local spend minus built cost (+ sell refunds)
+    std::vector<PendingRefund> pending_refunds;
 };
 static std::map<uint8_t, Guest> g_guests;            // by session id
 static std::map<std::string, double> g_kept;         // by store key: a wallet of a player who left, or from disk
@@ -43,6 +51,8 @@ static std::map<std::string, std::string> g_kept_name;
 static uint32_t g_seq;                               // the host's operations
 static uint32_t g_store_serial;
 static bool g_paying_as;                             // PayAs runs
+CALL_GUARD("civ_wallet.paying_as", g_paying_as);     // BUG-1047: clear on Win32 SEH unwind
+static std::vector<size_t> g_pay_swap_marks;         // game::swap_open marks for active PayAs scopes
 static uint32_t g_host_epoch;                        // game::stage_epoch(kCiv) of the host's wallets
 static bool g_merge_due;                             // the store has wallets and the setting is off: back to the host
 static bool g_end_due;                               // Space: the store's wallets end
@@ -367,6 +377,83 @@ void host_note_local_credit(uint8_t player, double amount)
         it->second.led.note_local_credit(amount);
 }
 
+static void settle_pending_refunds(uint8_t player, Guest& g, double now)
+{
+    for (auto it = g.pending_refunds.begin(); it != g.pending_refunds.end();) {
+        if (now > it->expires_at || !(it->amount > 0.5)) {
+            it = g.pending_refunds.erase(it);
+            continue;
+        }
+        if (!(g.verified_spend_pool > 0.5))
+            break;
+        double pay = std::min(it->amount, g.verified_spend_pool);
+        g.verified_spend_pool -= pay;
+        it->amount -= pay;
+        host_op(player, pay);
+        g_n.refunds++;
+        if (C.sess) {
+            char t[256];
+            snprintf(t, sizeof t, i18n::tr("the host's game could not build your building (%s)%s"),
+                     !it->why.empty() ? i18n::tr(it->why.c_str()) : i18n::tr("refused"),
+                     i18n::tr(": its price is back in your money"));
+            net::Writer nw;
+            nw.str8(t);
+            C.sess->send_reliable_to(player, net::MSG_NOTICE, nw);
+        }
+        H->log(M, SK_INFO, "civ wallet: settled verified build refund %.0f for player %u (%s)", pay, (unsigned)player,
+               it->why.c_str());
+        if (!(it->amount > 0.5))
+            it = g.pending_refunds.erase(it);
+        else
+            ++it;
+    }
+}
+
+void host_note_planner_settle(uint8_t player, double verified_built_cost, double verified_sell_refund)
+{
+    if (!active() || !host() || player == C.sess->my_id())
+        return;
+    auto it = g_guests.find(player);
+    if (it == g_guests.end() || !it->second.have)
+        return;
+    double delta = 0.0;
+    if (civwallet::amount_ok(verified_sell_refund) && verified_sell_refund > 0.0)
+        delta += verified_sell_refund;
+    if (civwallet::amount_ok(verified_built_cost) && verified_built_cost > 0.0)
+        delta -= verified_built_cost;
+    if (delta != 0.0) {
+        it->second.verified_spend_pool =
+            std::clamp(it->second.verified_spend_pool + delta, -100000.0, 100000.0);
+        settle_pending_refunds(player, it->second, H ? H->time_seconds() : 0.0);
+    }
+}
+
+double host_request_verified_refund(uint8_t player, double want, const char* why)
+{
+    if (!host_has_wallet(player) || player == C.sess->my_id() || !civwallet::amount_ok(want) || !(want > 0.5))
+        return 0.0;
+    auto it = g_guests.find(player);
+    if (it == g_guests.end() || !it->second.have)
+        return 0.0;
+    double now = H ? H->time_seconds() : 0.0;
+    Guest& g = it->second;
+    settle_pending_refunds(player, g, now);
+    double paid_now = 0.0;
+    if (g.verified_spend_pool > 0.5) {
+        paid_now = std::min(want, g.verified_spend_pool);
+        g.verified_spend_pool -= paid_now;
+        host_op(player, paid_now);
+        g_n.refunds++;
+        want -= paid_now;
+    }
+    if (want > 0.5) {
+        if (g.pending_refunds.size() >= 16)
+            g.pending_refunds.erase(g.pending_refunds.begin());
+        g.pending_refunds.push_back({want, now + 5.0, why ? why : ""});
+    }
+    return paid_now;
+}
+
 PayAs::PayAs(int player)
 {
     if (!active() || !host() || player < 0 || player == C.sess->my_id())
@@ -377,9 +464,18 @@ PayAs::PayAs(int player)
     civ_ = civ::player_civ();
     if (!civ_ || !skg::readable(civ_, kWealth + sizeof(float)))
         return;
+    if (!g_paying_as)
+        g_pay_swap_marks.clear(); // discard any stale mark left by a Win32 SEH unwind
     on_ = true;
     player_ = (uint8_t)player;
-    host_money_ = (double)civ::F<float>(civ_, kWealth);
+    float host_f = civ::F<float>(civ_, kWealth);
+    host_money_ = (double)host_f;
+    uint32_t host_bits = 0;
+    static_assert(sizeof(host_bits) == sizeof(host_f), "float must be 32-bit");
+    memcpy(&host_bits, &host_f, sizeof(host_bits));
+    size_t mark =
+        game::swap_open(game::swap_undo_u32, (uint8_t*)civ_ + kWealth, (uintptr_t)host_bits, "civ_wallet.pay_as");
+    g_pay_swap_marks.push_back(mark);
     wallet_ = civwallet::stored_money(it->second.led.value());
     set_money(civ_, wallet_);
     g_paying_as = true;
@@ -389,11 +485,16 @@ PayAs::~PayAs()
 {
     if (!on_)
         return;
-    g_paying_as = false;
     double spent = wallet_ - (double)civ::F<float>(civ_, kWealth);
     H->log(M, SK_INFO, "civ wallet: player %u's purchase in the host's game: wallet %.0f, spent %.0f (the host's money %.0f kept)",
            player_, wallet_, spent, host_money_);
     set_money(civ_, host_money_);
+    if (!g_pay_swap_marks.empty()) {
+        size_t mark = g_pay_swap_marks.back();
+        g_pay_swap_marks.pop_back();
+        game::swap_close(mark);
+    }
+    g_paying_as = !g_pay_swap_marks.empty();
     if (spent != 0 && civwallet::amount_ok(spent)) {
         host_op(player_, -spent);
         if (spent > 0) {
@@ -544,6 +645,8 @@ static void host_ask(uint8_t from)
     g.key = k;
     g.name = C.sess->name_of(from);
     g.led.set(seq, v);
+    g.verified_spend_pool = 0.0;
+    g.pending_refunds.clear();
     keep(g);
     send(from, K_SET, seq, v);
     g_n.sets++;
@@ -564,11 +667,18 @@ void on_message(uint8_t from, net::Reader& r)
             uint32_t seq = r.u32();
             double v = r.f64();
             auto it = g_guests.find(from);
+            double expected = (it != g_guests.end() && it->second.have) ? it->second.led.predicted(seq) : 0.0;
             if (!r.ok() || it == g_guests.end() || !it->second.have || !it->second.led.report(seq, v)) {
                 g_n.reports_bad++;
                 return;
             }
             g_n.reports++;
+            double drop = expected - it->second.led.reported;
+            if (std::isfinite(drop) && std::fabs(drop) > 0.5) {
+                it->second.verified_spend_pool =
+                    std::clamp(it->second.verified_spend_pool + drop, -100000.0, 100000.0);
+                settle_pending_refunds(from, it->second, H ? H->time_seconds() : 0.0);
+            }
             keep(it->second);
         } else if (kind == K_TRANSFER) {
             uint8_t to = r.u8();
@@ -641,6 +751,7 @@ static void reset_session()
     g_applied = 0;
     g_asked_epoch = 0;
     g_paying_as = false;
+    g_pay_swap_marks.clear();
     g_pending.clear();
     g_host_epoch = 0;
 }
@@ -667,12 +778,17 @@ void tick(double now)
         host_store_settle();
         if (!host() || !active())
             return;
-        for (auto& [p, g] : g_guests)
+        for (auto& [p, g] : g_guests) {
             if (g.have && own_world::peer_elsewhere(p)) { // it plays a world of its own: its money there is not this one
                 keep(g);
                 g.have = false;
+                g.verified_spend_pool = 0.0;
+                g.pending_refunds.clear();
                 g_n.dropped_elsewhere++;
+            } else if (g.have && !g.pending_refunds.empty()) {
+                settle_pending_refunds(p, g, now);
             }
+        }
         return;
     }
     if (!guest_runs())

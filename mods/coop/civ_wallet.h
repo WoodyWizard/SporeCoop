@@ -37,6 +37,9 @@ double host_trade_pair(uint8_t a, uint8_t b, double gain);
 bool host_refund(uint8_t player, double amount);
 // host: record a host-verified local credit (e.g. planner sell refund in Together mode) for K_REPORT validation (BUG-1724)
 void host_note_local_credit(uint8_t player, double amount);
+// host: settle verified planner built/sold costs against tracked K_REPORT spend pool and gate refunds
+void host_note_planner_settle(uint8_t player, double verified_built_cost, double verified_sell_refund);
+double host_request_verified_refund(uint8_t player, double want, const char* why);
 // host: guest `player` has a wallet now
 bool host_has_wallet(uint8_t player);
 // GD-39 (BUG-1818): Together-mode own-money player-to-player Sporebucks transfer (MSG_CIV_WALLET kind 5)

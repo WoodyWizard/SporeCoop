@@ -601,6 +601,38 @@ static bool guest_cities(net::Reader& r) // false: the list does not fit the mes
 }
 
 // BUG-2043: Guest receiver for spice geyser 5s capture bar, beam VFX, and hostile derrick takeover bars.
+static std::vector<game::LiveRef> g_guest_claiming_nodes;
+LIFECYCLE_STATE(
+    "civ.guest_claiming_nodes", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    [] { g_guest_claiming_nodes.clear(); },
+    []() -> size_t { return g_guest_claiming_nodes.size(); });
+
+static void clamp_guest_claiming_nodes()
+{
+    if (g_guest_claiming_nodes.empty())
+        return;
+    for (auto it = g_guest_claiming_nodes.begin(); it != g_guest_claiming_nodes.end();) {
+        void* node = game::live(*it);
+        if (!node || !exists(node) || !skg::readable(node, 0x210) || F<uint32_t>(node, 0x1EC) != 1u) {
+            it = g_guest_claiming_nodes.erase(it);
+            continue;
+        }
+        uint8_t running = F<uint8_t>(node, 0x208);
+        uint32_t clock_fn = F<uint32_t>(node, 0x20C);
+        if (running && clock_fn) {
+            uint64_t now_t = skg::cdecl_call<uint64_t>((uintptr_t)clock_fn);
+            uint64_t start_t = F<uint64_t>(node, 0x200);
+            uint64_t accum = F<uint64_t>(node, 0x1F8);
+            uint64_t cur_el = accum + (now_t >= start_t ? (now_t - start_t) : 0ull);
+            if (cur_el > 4600ull) {
+                F<uint64_t>(node, 0x1F8) = 4500ull;
+                F<uint64_t>(node, 0x200) = now_t;
+            }
+        }
+        ++it;
+    }
+}
+
 void guest_node_captures(net::Reader& r)
 {
     if (!g_fix_geyser_capture_ui || !is_guest() || local_play() || game::mode_id() != modes::kCiv)
@@ -636,9 +668,9 @@ void guest_node_captures(net::Reader& r)
                     // Verified signature of cCommodityNode_StartClaiming (0x00BFE590): (node, pol, claimingVeh) ret 8.
                     thiscall<void>(a_NodeStartClaiming, node, row.claiming_pol, mveh);
                 }
-                if (F<uint32_t>(node, 0x1EC) == 1u && row.elapsed_ms > 0) {
-                    // Keep Guest capture progress aligned with Host without triggering premature local claim at 5000 ms.
-                    uint32_t target_ms = std::min<uint32_t>(row.elapsed_ms, 4700u);
+                if (F<uint32_t>(node, 0x1EC) == 1u) {
+                    // Keep Guest capture progress aligned with Host without ever crossing 5000 ms locally.
+                    uint32_t target_ms = std::min<uint32_t>(row.elapsed_ms, 4500u);
                     uint8_t running = F<uint8_t>(node, 0x208);
                     uint32_t clock_fn = F<uint32_t>(node, 0x20C);
                     if (running && clock_fn) {
@@ -647,10 +679,21 @@ void guest_node_captures(net::Reader& r)
                         uint64_t accum = F<uint64_t>(node, 0x1F8);
                         uint64_t cur_el = accum + (now_t >= start_t ? (now_t - start_t) : 0ull);
                         uint64_t diff = cur_el > target_ms ? (cur_el - target_ms) : (target_ms - cur_el);
-                        if (diff > 400ull) {
+                        if (cur_el > 4600ull || diff > 150ull) {
                             F<uint64_t>(node, 0x1F8) = target_ms;
                             F<uint64_t>(node, 0x200) = now_t;
                         }
+                    }
+                    if (game::LiveRef nref = game::live_ref(node, kNodeNoun); nref) {
+                        bool tracked = false;
+                        for (const auto& lr : g_guest_claiming_nodes) {
+                            if (lr.p == nref.p && lr.serial == nref.serial) {
+                                tracked = true;
+                                break;
+                            }
+                        }
+                        if (!tracked && g_guest_claiming_nodes.size() < 64)
+                            g_guest_claiming_nodes.push_back(nref);
                     }
                 }
             } else if (cur_state == 1u && a_NodeCancelClaiming) {
@@ -1535,6 +1578,8 @@ void guest_tick(double now)
         g.put = p;
         g.has_put = true;
     });
+    if (g_fix_geyser_capture_ui)
+        clamp_guest_claiming_nodes(); // BUG-2043: never let packet stalls cross 5000 ms locally
     check_guest_planet_won(); // BUG-2046
 }
 

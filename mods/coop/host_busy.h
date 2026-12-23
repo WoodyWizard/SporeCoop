@@ -16,4 +16,6 @@ uint16_t local_ui_pause_why();
 // GD-03 (BUG-1817): true while Host's Civ City Planner pause is actively holding Civ gameplay
 // (on Host while City Planner is open within the Rivals pause budget; on Guest while civ_planner_wait is active).
 bool civ_planner_holding();
+// BUG-2031: true on Host while the Civ Rivals match-start barrier is holding a 0x4BF38A7 modal pause.
+bool rivals_barrier_holding();
 } // namespace host_busy

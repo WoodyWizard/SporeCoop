@@ -35,6 +35,7 @@
 #include "designs.h"
 #include "host_busy.h"
 #include "i18n.h"
+#include "own_world.h"
 #include "ship_editor_logic.h"
 #include "space_ext.h"
 #include "space_rivals.h"
@@ -191,8 +192,9 @@ static void unpause_tick(double now)
             }
         }
         g_last_stage_civ = true;
-        if (g_gen_unpause_due_at < 0 && g_unpause_due_at < 0 && !civ::planner_open() && !coop_ui::game_modal_up()) {
-            int cur = modal_pauses() - (host_busy::waiting() ? 1 : 0);
+        if (g_gen_unpause_due_at < 0 && g_unpause_due_at < 0 && !civ::planner_open() && !coop_ui::game_modal_up() &&
+            !world::save_busy() && world::save_may_start()) {
+            int cur = modal_pauses() - (host_busy::waiting() ? 1 : 0) - (host_busy::rivals_barrier_holding() ? 1 : 0);
             g_civ_modal_base = cur > 0 ? cur : 0;
         }
     } else if (cur_mode == modes::kEditor || cur_mode == modes::kEdit) {
@@ -222,8 +224,10 @@ static void unpause_tick(double now)
         g_civ_state = skg::field<int>(gc, 0xB4);
         if (g_civ_state != 10)
             return; // (its return still runs)
+        if (world::save_busy() || !world::save_may_start())
+            return; // never resume a SaveGame modal pause
         g_unpause_due_at = -1;
-        int n = modal_pauses();
+        int n = modal_pauses() - (host_busy::waiting() ? 1 : 0) - (host_busy::rivals_barrier_holding() ? 1 : 0);
         if (n <= g_modal_at_open)
             return;
         static uintptr_t tm_get = H->sym("Simulator::cGameTimeManager::Get"),
@@ -251,7 +255,7 @@ static void unpause_tick(double now)
         g_gen_state10_since = -1.0;
         return;
     }
-    if (coop_ui::game_modal_up() || world::cinematic_playing()) {
+    if (coop_ui::game_modal_up() || world::cinematic_playing() || world::save_busy() || !world::save_may_start()) {
         g_gen_state10_since = -1.0;
         return;
     }
@@ -265,7 +269,7 @@ static void unpause_tick(double now)
         return;
     }
     int n = modal_pauses();
-    int effective = n - (host_busy::waiting() ? 1 : 0);
+    int effective = n - (host_busy::waiting() ? 1 : 0) - (host_busy::rivals_barrier_holding() ? 1 : 0);
     if (effective <= g_civ_modal_base) {
         g_gen_unpause_due_at = -1.0;
         g_gen_state10_since = -1.0;
@@ -752,7 +756,8 @@ static void guest_ufo_apply_task(void*)
     g_guest_ufo_apply_queued = false;
     if (!g_ship_fix || g_guest_ufo_saving || !g_pending_guest_ufo.i)
         return;
-    if (game::mode_id() != modes::kSpace || !g_sess.connected() || g_sess.role() != net::Role::Client)
+    if (game::mode_id() != modes::kSpace || !g_sess.connected() || g_sess.role() != net::Role::Client ||
+        own_world::space_other())
         return;
     uint8_t* e = guest_player_empire();
     if (!e)
@@ -798,6 +803,8 @@ static void guest_ufo_tick(double now)
         }
         return;
     }
+    if (own_world::space_other())
+        return;
     g_guest_was_in_space = true;
     if (mode_switch_pending() || world::load_queued())
         return;
@@ -909,7 +916,7 @@ static void guest_ufo_tick(double now)
 static void guest_ufo_save_start()
 {
     if (!g_ship_fix || !g_guest_ufo_applied || !g_guest_ufo_orig.i || !g_pending_guest_ufo.i ||
-        spaceext::rivals() || spacerivals::active())
+        spaceext::rivals() || spacerivals::active() || own_world::space_other())
         return;
     // BUG-2005: Save & Quit / Editor-exit saves can run after mode_id() has already left kSpace.
     uint8_t* e = guest_player_empire();
@@ -1085,8 +1092,8 @@ static int c_civship(void*, int, const char* const*, SkOut* out)
 
 static void ship_reset()
 {
-    if (!spaceext::rivals() && !spacerivals::active() && g_guest_ufo_applied && g_guest_ufo_orig.i &&
-        game::mode_id() == modes::kSpace) {
+    if (!spaceext::rivals() && !spacerivals::active() && !own_world::space_other() && g_guest_ufo_applied &&
+        g_guest_ufo_orig.i && game::mode_id() == modes::kSpace) {
         if (uint8_t* e = guest_player_empire(); e && ufo_same(read_empire_ufo(e), g_pending_guest_ufo))
             write_empire_ufo_raw(e, g_guest_ufo_orig);
     }

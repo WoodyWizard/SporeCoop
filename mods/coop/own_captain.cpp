@@ -26,6 +26,7 @@
 #include "game.h"
 #include "lifecycle.h"
 #include "modes.h"
+#include "own_world.h"
 #include "savestrip.h"
 #include "space_ext.h"
 #include "space_rivals.h"
@@ -84,7 +85,7 @@ static K3 unmap_host_captain(const K3& k)
     return {orig.instance, orig.type, orig.group};
 }
 
-static bool guest() { return S && S->role() == net::Role::Client && S->connected(); }
+static bool guest() { return S && S->role() == net::Role::Client && S->connected() && !own_world::space_other(); }
 
 // Resolve a saved per-world captain note (worlds.ini [captain]) to a loadable unshadowed key.
 static creations::Key resolve_saved_captain(uint32_t note)
@@ -171,7 +172,8 @@ static void put_back()
 {
     // BUG-1786 (SPACE-19): only unified Space Rivals (spacerivals::active()) has an emigrated own empire;
     // legacy F9 Rivals shares the host save and must still restore g_orig on save / session end.
-    uint8_t* e = g_mine.i && !spacerivals::active() ? empire() : nullptr;
+    // Never touch cEmpire+0xC4 while this guest is playing its own separate Space save.
+    uint8_t* e = g_mine.i && !spacerivals::active() && !own_world::space_other() ? empire() : nullptr;
     if (e && same(at(e), g_mine) && g_orig.i && !is_remapped_host_key(g_orig)) {
         write(e, g_orig);
         g_puts++;
@@ -210,6 +212,13 @@ void tick(double now)
         g_since = now;
         g_orig = g_mine = {};
         g_adopted = g_orig_read = false;
+    }
+    if (own_world::space_other()) {
+        // Guest loaded its own separate Space save: never overwrite cEmpire+0xC4 or worlds.ini [captain].
+        g_orig = g_mine = {};
+        g_adopted = g_orig_read = false;
+        g_note_world = 0;
+        return;
     }
     if (g_world == 0)
         g_world = modes::current_world();
@@ -288,7 +297,7 @@ void tick(double now)
 // savestrip's save hooks (main thread): the world's captain for the save, ours after it
 static void save_start()
 {
-    if (spacerivals::active()) // BUG-1786 (SPACE-19)
+    if (spacerivals::active() || own_world::space_other()) // BUG-1786 (SPACE-19)
         return;
     uint8_t* e = g_mine.i && g_orig.i && !is_remapped_host_key(g_orig) ? empire() : nullptr;
     if (e && same(at(e), g_mine)) {
