@@ -407,6 +407,31 @@ static void test_midgame_pick_rules_and_update()
     CHECK(update(rf, host_fresh_space, decide_space, false, false, kSpace, true) == (1u << kSpace));
     CHECK(rf.cards[kSpace] == kSpaceShaman && rf.cards[kCell] == kCellHerbivore && rf.cards[kCiv] == kCivReligious);
 
+    // Bug #3: should_apply_space_archetype() applies SetArchetype at most once per campaign/world.
+    // Case 1: first Space entry with picked_mask==0 and own != host_arch applies once; delayed pick does NOT re-apply.
+    CHECK(should_apply_space_archetype(kSpaceShaman, kSpaceShaman, 9, 0, false, false, 0, false));
+    // After first apply (applied_once=true, applied=kSpaceShaman, idx=12), delayed pick (allow_picked=true) MUST be blocked!
+    CHECK(!should_apply_space_archetype(kSpaceZealot, kSpaceZealot, 12, kSpaceShaman, true, true, 0x0Fu, false));
+    // Even if only applied_once or only applied!=0 or only picked_arch_applied is set, allow_picked MUST NOT re-trigger:
+    CHECK(!should_apply_space_archetype(kSpaceZealot, kSpaceZealot, 12, 0, true, true, 0x0Fu, false));
+    CHECK(!should_apply_space_archetype(kSpaceZealot, kSpaceZealot, 12, kSpaceShaman, false, true, 0x0Fu, false));
+    CHECK(!should_apply_space_archetype(kSpaceZealot, kSpaceZealot, 9, 0, false, true, 0x0Fu, true));
+    // Meanwhile follow_archetype() still updates cEmpire +0x58 cleanly without calling SetArchetype:
+    CHECK(follow_archetype(kSpaceZealot, kSpaceZealot, 12, kSpaceShaman));
+
+    // Case 2: Space entry where own == host_arch (idx=9 -> Warrior): SetArchetype not yet run; mid-game Space pick
+    // changes own to Zealot and applies SetArchetype ONCE, then blocks any subsequent change.
+    CHECK(!should_apply_space_archetype(kSpaceWarrior, kSpaceWarrior, 9, 0, false, false, 0, false));
+    CHECK(should_apply_space_archetype(kSpaceZealot, kSpaceZealot, 9, 0, false, true, 0x0Fu, false));
+    CHECK(!should_apply_space_archetype(kSpaceDiplomat, kSpaceDiplomat, 14, kSpaceZealot, true, true, 0x0Fu, true));
+    CHECK(follow_archetype(kSpaceDiplomat, kSpaceDiplomat, 14, kSpaceZealot));
+
+    // Case 3: pick_cards() BEFORE Space entry (picked_mask != 0, applied_once == false): applies once on Space entry.
+    CHECK(should_apply_space_archetype(kSpaceZealot, kSpaceZealot, 9, 0, false, false, 0x05u, false));
+    // Invalid empire index or mismatched cplayer_space never applies:
+    CHECK(!should_apply_space_archetype(kSpaceZealot, kSpaceZealot, -1, 0, false, false, 0, false));
+    CHECK(!should_apply_space_archetype(kSpaceZealot, kSpaceWarrior, 9, 0, false, false, 0, false));
+
     // Anti-forging in Creature stage: ONLY Cell (stage 0) is eligible; Creature/Tribe/Civ are ignored!
     const uint32_t host_creature[kStages] = {kCellCarnivore, 0, 0, 0, 0};
     Record rc = seed(host_creature, 0.f, 0.f);

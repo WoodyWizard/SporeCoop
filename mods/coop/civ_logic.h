@@ -100,6 +100,13 @@ inline bool took_goes_back(bool civ_listed, bool vehicle_listed, bool same_seria
 {
     return civ_listed && vehicle_listed && same_serial;
 }
+// BUG-2005 follow-up: save_end() runs on the frame after save_start() and may observe a non-kCiv
+// transition mode (Editor-exit / Save & Quit). Scan live civilizations whenever g_took is non-empty
+// and the noun manager is still alive, without gating on mode_id() == kCiv.
+inline bool should_scan_civs_on_save_end(bool took_check_fix, bool took_empty, bool has_nm)
+{
+    return took_check_fix && !took_empty && has_nm;
+}
 // BUG-1417 (audit CIV-7): a guest's planner building goes to the host once the planner closed only when it is still in
 // the city's building list (the same block, the same noun): a drop off a free plot adds it and takes it away again
 inline bool planner_kept(bool city_listed, bool in_buildings, bool same_noun)

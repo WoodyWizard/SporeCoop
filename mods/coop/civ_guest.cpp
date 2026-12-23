@@ -356,25 +356,29 @@ void save_end()
         g_debug_save_kill = false;
         void* v = g_took.front().v;
         H->log(M, SK_INFO, "civ: savekill: the taken mirror %p removed before the save's end (tests, BUG-1416)", v);
-        if (exists(v))
+        if (exists_for_save(v))
             kill_local(v);
     }
     std::vector<void*> civs;
-    if (g_took_check_fix && !g_took.empty()) {
+    void* n = nm();
+    if (g_took_check_fix && !g_took.empty())
         g_exist_frame = ~0ull; // the game's vehicle list of now
-        if (game::mode_id() == modes::kCiv && nm())
-            civs = vec_of(thiscall<void*>(a_GetAllCivs, nm()));
-    }
+    if (civlogic::should_scan_civs_on_save_end(g_took_check_fix, g_took.empty(), n != nullptr) && a_GetAllCivs &&
+        skg::readable(n, 4))
+        civs = vec_of(thiscall<void*>(a_GetAllCivs, n));
     for (auto& t : g_took) { // back at the end of the list (the capacity is the one they left)
         if (g_took_check_fix) {
             bool civ_here = std::find(civs.begin(), civs.end(), t.civ) != civs.end();
-            if (!civlogic::took_goes_back(civ_here, civ_here && exists(t.v),
-                                          civ_here && exists(t.v) && game::object_serial(t.v) == t.serial)) {
+            bool veh_here = civ_here && exists_for_save(t.v);
+            if (!civlogic::took_goes_back(civ_here, veh_here,
+                                          veh_here && game::object_serial(t.v) == t.serial)) {
                 g_took_gone++;
                 H->log(M, SK_INFO, "civ: a mirror vehicle %p taken out for the save is gone: not put back (BUG-1416)", t.v);
                 continue;
             }
         }
+        if (!t.civ || !skg::readable((const uint8_t*)t.civ + t.off, 12))
+            continue;
         void**& e = F<void**>(t.civ, t.off + 4);
         if (e < F<void**>(t.civ, t.off + 8)) {
             *e++ = t.p;

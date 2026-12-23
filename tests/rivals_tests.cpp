@@ -1559,6 +1559,109 @@ static void test_bug2020_2021_rivals_guards()
     }
 }
 
+static void test_gd67_handoff_import_paths()
+{
+    printf("rivals: GD-67 handoff import across Continue, Galaxy Menu load, direct-host, and existing rivals.state\n");
+    using rivals::HandoffImportAction;
+    using rivals::classify_handoff_import;
+
+    // No pending handoff -> None regardless of store/record state
+    CHECK(classify_handoff_import(false, false, false) == HandoffImportAction::None, "no handoff, store closed -> None");
+    CHECK(classify_handoff_import(true, false, false) == HandoffImportAction::None, "no handoff, store open -> None");
+    CHECK(classify_handoff_import(true, true, false) == HandoffImportAction::None, "no handoff, valid rec -> None");
+
+    // 1. Continue (before store opens): defer until disk_load_if_opened() sees store open
+    CHECK(classify_handoff_import(false, false, true) == HandoffImportAction::DeferUntilStoreOpen,
+          "Continue before store opens defers until store open");
+    CHECK(classify_handoff_import(false, true, true) == HandoffImportAction::DeferUntilStoreOpen,
+          "store closed always defers regardless of has_valid_rec flag");
+    // Once store opens without rivals.state -> ApplyNow
+    CHECK(classify_handoff_import(true, false, true) == HandoffImportAction::ApplyNow,
+          "store opened with no rivals.state applies handoff");
+
+    // 2. Galaxy Menu load (store already open after SuppressTogetherSave / ApplyLobbyConfig) and
+    // 3. Direct-host from already-open slot (g_store_serial already latched, no rivals.state) -> ApplyNow immediately
+    CHECK(classify_handoff_import(true, false, true) == HandoffImportAction::ApplyNow,
+          "Galaxy Menu load / direct-host on open store without rivals.state applies immediately");
+
+    // 4. Non-overwrite: store open with valid rivals.state -> DiscardExistingRecord
+    CHECK(classify_handoff_import(true, true, true) == HandoffImportAction::DiscardExistingRecord,
+          "existing rivals.state on disk discards stale sidecar handoff");
+
+    // 5. Handoff blob round-trip & key adoption for Galaxy Menu / direct-host restore
+    rivals::PersistedWorld pw;
+    pw.config.apply_preset(rivals::Preset::AllRivals);
+    pw.config.base_distance = rivals::BaseDistance::Far;
+    pw.chronicle_by_key["host"] = 100;
+    pw.chronicle_by_key["name:Alice"] = 60;
+    pw.rel_by_key[rivals::PersistedWorld::norm_pair("host", "name:Alice")] = rivals::Relation::War;
+    pw.history.push_back({rivals::Stage::Cell, 1, 60, "2nd place", "name:Alice"});
+    auto blob = pw.encode();
+    rivals::PersistedWorld decoded;
+    CHECK(decoded.decode(blob), "GD-67 handoff blob decodes cleanly");
+    decoded.adopt_key("name:Alice", "s:123456");
+    CHECK(decoded.chronicle_by_key["s:123456"] == 60 && !decoded.chronicle_by_key.count("name:Alice"),
+          "GD-67 handoff adopts name: fallback key to live store key");
+    CHECK(decoded.rel_by_key[rivals::PersistedWorld::norm_pair("host", "s:123456")] == rivals::Relation::War,
+          "GD-67 handoff preserves War relation across adoption");
+    CHECK(decoded.config.base_distance == rivals::BaseDistance::Far && decoded.config.preset() == rivals::Preset::AllRivals,
+          "GD-67 handoff preserves Rivals config and base distance");
+
+    // 6. Offline-open -> do_host() transition on already-open store (g_store_serial == store::serial())
+    using rivals::should_apply_persisted_on_host_start;
+    CHECK(!should_apply_persisted_on_host_start(false, false, 1, 1, false, false),
+          "offline: not host -> does not apply");
+    CHECK(!should_apply_persisted_on_host_start(true, true, 1, 1, false, false),
+          "already host -> does not re-apply");
+    CHECK(!should_apply_persisted_on_host_start(true, false, 0, 0, false, false),
+          "store closed (serial=0) -> does not apply");
+    CHECK(!should_apply_persisted_on_host_start(true, false, 2, 1, false, false),
+          "serial mismatch (disk_load_if_opened will handle) -> does not apply");
+    CHECK(!should_apply_persisted_on_host_start(true, false, 1, 1, true, false),
+          "Together save suppressed -> does not apply");
+    CHECK(!should_apply_persisted_on_host_start(true, false, 1, 1, false, true),
+          "already applied while host -> does not double-apply");
+    CHECK(should_apply_persisted_on_host_start(true, false, 1, 1, false, false),
+          "offline-loaded store -> do_host() triggers persisted apply before sync_persisted_from_state");
+
+    // Verify full offline-load -> host-start adoption sequence preserves Chronicle, Influence, and Draft payout
+    rivals::PersistedWorld offline_pw;
+    offline_pw.config.apply_preset(rivals::Preset::AllRivals);
+    offline_pw.chronicle_by_key["name:Alice"] = 160;
+    offline_pw.inf_by_key["name:Alice"] = {45, 2, rivals::Stage::Tribe};
+    offline_pw.payout_by_key["name:Alice"] = {rivals::Stage::Creature, 150};
+    offline_pw.history.push_back({rivals::Stage::Creature, 1, 100, "stage win", "name:Alice"});
+
+    rivals::State live;
+    bool was_host = false, host_applied = false, suppressed = false;
+    uint32_t tracked_serial = 7, live_serial = 7;
+    // Step A: offline open leaves live Host slot at 0
+    CHECK(live.chronicle.totals[0] == 0 && live.inf.balance[0] == 0 && live.draft.pending_payout[0] == 0,
+          "offline open leaves live state unapplied");
+    // Step B: do_host() transitions !was_host -> now_host before first disk_save() / sync_persisted_from_state()
+    bool trigger = should_apply_persisted_on_host_start(true, was_host, live_serial, tracked_serial, suppressed,
+                                                        host_applied);
+    CHECK(trigger, "host transition detected on already-open store");
+    if (trigger) {
+        offline_pw.adopt_key("name:Alice", "host");
+        live.chronicle.totals[0] = offline_pw.chronicle_by_key["host"];
+        live.inf.balance[0] = offline_pw.inf_by_key["host"].balance;
+        live.inf.buys[0] = offline_pw.inf_by_key["host"].buys;
+        live.draft.pending_payout[0] = offline_pw.payout_by_key["host"].amount;
+        live.draft.pending_payout_stage[0] = offline_pw.payout_by_key["host"].stage;
+        live.chronicle.history = offline_pw.history;
+        rivals::PersistedWorld::remap_history_ids(live.chronicle.history, {{"host", 0}});
+        host_applied = true;
+    }
+    was_host = true;
+    CHECK(live.chronicle.totals[0] == 160 && live.inf.balance[0] == 45 && live.inf.buys[0] == 2 &&
+              live.draft.pending_payout[0] == 150 && live.chronicle.history[0].player_id == 0,
+          "host start adopts name:Alice -> host Chronicle/Influence/Payout before sync_persisted_from_state");
+    // Subsequent tick / disk_save does not re-trigger
+    CHECK(!should_apply_persisted_on_host_start(true, was_host, live_serial, tracked_serial, suppressed, host_applied),
+          "post-apply tick/disk_save does not re-trigger");
+}
+
 int main()
 {
     test_stage_modes_and_config();
@@ -1581,6 +1684,7 @@ int main()
     test_bug1817_rivals_meta_and_design();
     test_bug2014_draft_clear_player_slot();
     test_bug2020_2021_rivals_guards();
+    test_gd67_handoff_import_paths();
     printf("rivals_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

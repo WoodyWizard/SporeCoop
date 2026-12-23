@@ -101,6 +101,19 @@ static void test_holds()
     // BUG-1416 (CIV-1): a mirror taken out for a save goes back only while its civilization and the same vehicle live
     CHECK(took_goes_back(true, true, true));
     CHECK(!took_goes_back(true, false, false) && !took_goes_back(true, true, false) && !took_goes_back(false, true, true));
+    // Bug #4 (BUG-2005 follow-up): save_end() scans live civilizations regardless of mode_id() (Editor-exit / Save & Quit)
+    CHECK(should_scan_civs_on_save_end(true, false, true));   // fix on, g_took non-empty, nm() alive -> scan civs
+    CHECK(!should_scan_civs_on_save_end(false, false, true)); // fix off -> no scan
+    CHECK(!should_scan_civs_on_save_end(true, true, true));   // g_took empty -> no scan
+    CHECK(!should_scan_civs_on_save_end(true, false, false)); // nm() torn down -> no scan
+    // Simulate Editor-exit / Save & Quit transitions:
+    // - Live transition (nm alive, civ listed, vehicle exists_for_save with matching serial): mirrors restored!
+    CHECK(should_scan_civs_on_save_end(true, false, true) && took_goes_back(true, true, true));
+    // - Vehicle freed or serial reused during transition: mirror stays dropped!
+    CHECK(should_scan_civs_on_save_end(true, false, true) && !took_goes_back(true, false, false));
+    CHECK(should_scan_civs_on_save_end(true, false, true) && !took_goes_back(true, true, false));
+    // - NounManager / civ torn down before save_end(): scan skipped and mirrors safely dropped!
+    CHECK(!should_scan_civs_on_save_end(true, false, false) && !took_goes_back(false, false, false));
     // BUG-1417 (CIV-7): the planner building is sent only when the closed planner kept it
     CHECK(planner_kept(true, true, true));
     CHECK(!planner_kept(true, false, true) && !planner_kept(true, true, false) && !planner_kept(false, true, true));

@@ -707,6 +707,20 @@ inline bool archetype_due(uint32_t own, uint32_t cplayer_space, int empire_index
     return want >= 0 && cplayer_space == own && empire_index != want && applied == 0;
 }
 
+// Bug #3 (GD-40): SpaceGame_SetArchetype grants consequence tools and must execute AT MOST ONCE per campaign/world.
+// Once space_archetype_applied_once or applied != 0 (or picked_arch_applied) is true, delayed mid-game picks
+// (allow_picked) must NOT re-invoke SetArchetype; follow_archetype() updates cEmpire +0x58 instead.
+inline bool should_apply_space_archetype(uint32_t own, uint32_t cplayer_space, int empire_index, uint32_t applied,
+                                         bool space_archetype_applied_once, bool allow_picked = false,
+                                         uint32_t picked_mask = 0, bool picked_arch_applied = false)
+{
+    (void)allow_picked;
+    (void)picked_mask;
+    if (empire_index < 0 || space_archetype_applied_once || applied != 0 || picked_arch_applied)
+        return false;
+    return archetype_due(own, cplayer_space, empire_index, applied);
+}
+
 // BUG-1888: a live tally can change the card after the one-time tool grant. Only follow the index
 // we set, or catch up if the engine already set the new one. A third index may belong to a mission.
 inline bool follow_archetype(uint32_t own, uint32_t cplayer_space, int empire_index, uint32_t applied)

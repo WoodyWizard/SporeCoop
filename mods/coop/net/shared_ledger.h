@@ -107,4 +107,23 @@ inline double host_own_cause(double v, double synced, double applied, double pas
     return v - synced - applied - passive;
 }
 
+// Host Tribe food (res_id == 1) may defer bundle creation through run_outside_frame (cTribe_AddFood):
+// wait until the deferred task runs before sampling `v` and broadcasting MSG_RES.
+inline bool should_defer_res_broadcast(uint8_t res_id, bool food_pending_active)
+{
+    return res_id == 1 && food_pending_active;
+}
+
+enum class HostFoodAddMode : uint8_t {
+    ApplyDirect = 0,
+    AccumulateOwed = 1,
+};
+
+// When cTribe_AddFood is already pending on Host, accumulate subsequent MSG_RES_ADD deltas into r.owed
+// instead of overwriting g_food_pending_target from cur = 0.
+inline HostFoodAddMode host_food_add_mode(uint8_t res_id, bool food_pending_active)
+{
+    return (res_id == 1 && food_pending_active) ? HostFoodAddMode::AccumulateOwed : HostFoodAddMode::ApplyDirect;
+}
+
 } // namespace net

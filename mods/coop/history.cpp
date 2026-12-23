@@ -752,7 +752,7 @@ bool pick_cards(const uint32_t cards[4])
         for (int i = 0; i < 4; i++)
             g_guest_picked_mask |= (uint8_t)(1u << i);
     }
-    if (cur == kSpace && !g_picked_arch_applied)
+    if (cur == kSpace && !g_picked_arch_applied && !g_space_archetype_applied_once && g_arch_applied == 0)
         g_pick_arch_pending = true;
     g_pick_tx++;
     LOG("history: sent mid-game path pick %08X %08X %08X %08X to host (mask=%X)", pk.cards[0], pk.cards[1],
@@ -820,18 +820,23 @@ static void guest_space(void* p, double now)
     const int before = idx;
     const uint32_t card = skg::field<uint32_t>(p, kCardsOff + 4 * kSpace);
     const bool allow_picked = g_pick_arch_pending && !g_picked_arch_applied && own != g_arch_applied;
-    if ((g_space_archetype_applied_once || g_arch_applied != 0) && !allow_picked) {
-        // BUG-1888: SetArchetype would also grant tools again (GD-40). Only advance the empire index.
-        if (follow_archetype(own, card, idx, g_arch_applied)) {
-            idx = archetype_index(own);
-            g_arch_applied = own;
-            LOG("history: followed Space card %08X (index %d -> %d, no tool grant)", own, before, idx);
+    if (!should_apply_space_archetype(own, card, idx, g_arch_applied, g_space_archetype_applied_once, allow_picked,
+                                      g_guest_picked_mask, g_picked_arch_applied)) {
+        if (g_space_archetype_applied_once || g_arch_applied != 0) {
+            if (g_pick_arch_pending) {
+                g_pick_arch_pending = false;
+                if (g_guest_picked_mask != 0)
+                    g_picked_arch_applied = true;
+            }
+            // BUG-1888: SetArchetype would also grant tools again (GD-40). Only advance the empire index.
+            if (follow_archetype(own, card, idx, g_arch_applied)) {
+                idx = archetype_index(own);
+                g_arch_applied = own;
+                LOG("history: followed Space card %08X (index %d -> %d, no tool grant)", own, before, idx);
+            }
         }
         return;
     }
-    const uint32_t eff_applied = allow_picked ? 0u : g_arch_applied;
-    if (idx < 0 || !archetype_due(own, card, idx, eff_applied))
-        return;
     void* game = skg::cdecl_call<void*>(a_SpaceGame);
     if (!game)
         return;

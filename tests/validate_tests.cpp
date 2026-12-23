@@ -1975,6 +1975,68 @@ static void test_updater_security_and_semver()
     CHECK(upd::pe_code_sha(bad_pe).empty());
 }
 
+static void test_shared_food_deferral()
+{
+    printf("shared: Host Tribe food deferral & concurrent MSG_RES_ADD accumulation\n");
+    // Pure gating helpers: only Tribe food (res_id == 1) defers/accumulates when food_pending_active is true
+    CHECK(should_defer_res_broadcast(1, true));
+    CHECK(!should_defer_res_broadcast(1, false));
+    CHECK(!should_defer_res_broadcast(2, true));
+    CHECK(!should_defer_res_broadcast(3, true));
+    CHECK(host_food_add_mode(1, true) == HostFoodAddMode::AccumulateOwed);
+    CHECK(host_food_add_mode(1, false) == HostFoodAddMode::ApplyDirect);
+    CHECK(host_food_add_mode(2, true) == HostFoodAddMode::ApplyDirect);
+    CHECK(host_food_add_mode(3, true) == HostFoodAddMode::ApplyDirect);
+
+    // Simulate Host Tribe with 0 bundles:
+    // 1. tick() pays r.owed = 10 -> defers cTribe_AddFood (food_pending_active = true, v still reads 0)
+    // 2. Concurrent MSG_RES_ADD(+15) arrives from guest 2 while food_pending_active == true
+    // 3. Deferred task completes -> v becomes 10, food_pending_active = false
+    // 4. Next tick() pays accumulated r.owed = 15 -> v becomes 25, broadcast runs with host_own_cause == 0
+    double v = 0.0, synced = 0.0, applied = 0.0, owed = 10.0, pending_target = 0.0;
+    bool food_pending_active = false;
+    std::map<uint8_t, double> causes{{1, 10.0}};
+    bool broadcast_ran = false;
+
+    // Step 1: tick pays owed = 10, defers AddFood, must defer broadcast
+    if (!should_defer_res_broadcast(1, food_pending_active)) {
+        double target = shared_add(v, owed, true);
+        pending_target = target;
+        food_pending_active = true;
+        applied += (target - v);
+        owed = 0.0;
+        if (!should_defer_res_broadcast(1, food_pending_active)) {
+            broadcast_ran = true;
+        }
+    }
+    CHECK(food_pending_active && !broadcast_ran && std::fabs(pending_target - 10.0) < 1e-9);
+    CHECK(std::fabs(applied - 10.0) < 1e-9 && std::fabs(synced) < 1e-9);
+
+    // Step 2: guest 2 sends MSG_RES_ADD(+15) while food_pending_active is true
+    if (host_food_add_mode(1, food_pending_active) == HostFoodAddMode::AccumulateOwed) {
+        owed += 15.0;
+        causes[2] += 15.0;
+    }
+    CHECK(std::fabs(pending_target - 10.0) < 1e-9 && std::fabs(owed - 15.0) < 1e-9);
+
+    // Step 3: deferred cTribe_AddFood finishes outside Present()
+    v = pending_target;
+    food_pending_active = false;
+
+    // Step 4: next tick() pays accumulated r.owed = 15 and broadcasts cleanly
+    CHECK(!should_defer_res_broadcast(1, food_pending_active));
+    if (owed != 0.0) {
+        double target = shared_add(v, owed, true);
+        v = target; // bundles now exist -> applied synchronously
+        applied += 15.0;
+        owed = 0.0;
+    }
+    CHECK(!should_defer_res_broadcast(1, food_pending_active));
+    double own = host_own_cause(v, synced, applied, 0.0);
+    CHECK(std::fabs(v - 25.0) < 1e-9 && std::fabs(own) < 1e-9);
+    CHECK(std::fabs(causes[1] - 10.0) < 1e-9 && std::fabs(causes[2] - 15.0) < 1e-9);
+}
+
 int main(int argc, char** argv)
 {
     g_nofix = argc > 1 && std::string(argv[1]) == "--nofix";
@@ -2007,6 +2069,7 @@ int main(int argc, char** argv)
     test_model_paint_runs();
     test_model_paint_run_after();
     test_updater_security_and_semver();
+    test_shared_food_deferral();
     if (g_fail) {
         printf("%d FAILED\n", g_fail);
         return 1;

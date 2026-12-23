@@ -89,6 +89,8 @@ static uint32_t g_store_serial = 0;
 static std::string g_slot_keys[kMaxPlayers]; // CORE-03: last stable store key per slot (survives peer erase before kPlayerLeave)
 static PersistedWorld g_pending_handoff;     // GD-67 (BUG-1817): Guest handoff snapshot awaiting Continue host load
 static bool g_has_pending_handoff = false;
+static bool g_was_host = false;
+static bool g_host_persisted_applied = false;
 static std::set<std::pair<Stage, std::string>> g_stage_rewarded_keys;   // H3: prevent duplicate stage-completion Chronicle points on rejoin
 static uint32_t g_race_world = 0;            // EARLY-04: last active planet/world id for race reset on world switch
 static std::string g_race_store_world;       // EARLY-04: last opened store world name (persists across Galaxy Menu)
@@ -531,6 +533,7 @@ static void apply_persisted_for_present_players()
     }
     PersistedWorld::remap_history_ids(g_state.chronicle.history, key_to_id);
     PersistedWorld::remap_history_ids(g_persisted.history, key_to_id);
+    g_host_persisted_applied = true;
 }
 
 static void host_broadcast(bool bump_rev = true, int only_peer = -1)
@@ -575,6 +578,48 @@ static void host_broadcast(bool bump_rev = true, int only_peer = -1)
     g_last_broadcast = now;
 }
 
+static void maybe_apply_persisted_on_host_start()
+{
+    const bool now_host = is_host();
+    if (should_apply_persisted_on_host_start(now_host, g_was_host, store::serial(), g_store_serial,
+                                             g_together_save_suppressed, g_host_persisted_applied)) {
+        apply_persisted_for_present_players();
+        host_broadcast(true);
+        sync_space_rivalry();
+    }
+    g_was_host = now_host;
+}
+
+static void apply_handoff_to_open_store(pstore::Store* w, PersistedWorld pw, const char* via_tag)
+{
+    g_has_pending_handoff = false;
+    g_together_save_suppressed = false;
+    g_host_persisted_applied = false;
+    g_persisted = std::move(pw);
+    g_pending_handoff = PersistedWorld{};
+    g_persisted_world = w->world;
+    g_race_store_world = w->world;
+    g_race_world = modes::current_world();
+    g_store_serial = store::serial();
+    g_state.config = g_persisted.config;
+    if (g_lobby_dist_edited) {
+        g_state.config.base_distance = g_lobby_config.base_distance;
+        g_persisted.config.base_distance = g_lobby_config.base_distance;
+        g_lobby_dist_edited = false;
+    }
+    g_lobby_config = g_state.config;
+    g_state.chronicle.history = g_persisted.history;
+    apply_persisted_for_present_players();
+    if (H && M)
+        H->log(M, SK_INFO, "rivals: restored %s host-handoff state for %s (preset=%s, rels=%u, chronicle=%u, GD-67)",
+               via_tag, w->world.c_str(), preset_name(g_state.config.preset()),
+               (unsigned)g_persisted.rel_by_key.size(), (unsigned)g_persisted.chronicle_by_key.size());
+    if (is_host()) {
+        host_broadcast(true);
+        sync_space_rivalry();
+    }
+}
+
 // ---- store.cpp persistence hooks ----
 static void disk_load_if_opened()
 {
@@ -588,6 +633,7 @@ static void disk_load_if_opened()
             g_together_save_suppressed = false;
             g_persisted_world.clear();
             g_store_serial = 0;
+            g_host_persisted_applied = false;
             g_stage_rewarded_keys.clear();
             if (g_state.config != g_lobby_config) {
                 g_state.config = g_lobby_config;
@@ -601,46 +647,33 @@ static void disk_load_if_opened()
         return;
     }
     uint32_t ser = store::serial();
-    if (ser == g_store_serial)
+    const bool same_serial = (ser == g_store_serial);
+    if (same_serial && !g_has_pending_handoff)
         return;
     g_store_serial = ser;
     const pstore::Record* rec = w->get_world(kStoreFeature);
     bool has_valid_rec = rec && rec->ver == kStoreVer;
     // GD-67 (BUG-1817): when a former Guest continues a co-op copy as Host, seed the new world store
     // from the Guest handoff snapshot if no local rivals.state record exists yet.
-    if (!has_valid_rec && g_has_pending_handoff) {
-        g_has_pending_handoff = false;
-        g_together_save_suppressed = false;
-        g_persisted = std::move(g_pending_handoff);
-        g_pending_handoff = PersistedWorld{};
-        g_persisted_world = w->world;
-        g_race_store_world = w->world;
-        g_race_world = modes::current_world();
-        g_state.config = g_persisted.config;
-        if (g_lobby_dist_edited) {
-            g_state.config.base_distance = g_lobby_config.base_distance;
-            g_persisted.config.base_distance = g_lobby_config.base_distance;
-            g_lobby_dist_edited = false;
-        }
-        g_lobby_config = g_state.config;
-        g_state.chronicle.history = g_persisted.history;
-        apply_persisted_for_present_players();
-        if (H && M)
-            H->log(M, SK_INFO, "rivals: restored Continue host-handoff state for %s (preset=%s, rels=%u, chronicle=%u, GD-67)",
-                   w->world.c_str(), preset_name(g_state.config.preset()), (unsigned)g_persisted.rel_by_key.size(),
-                   (unsigned)g_persisted.chronicle_by_key.size());
-        if (is_host()) {
-            host_broadcast();
-            sync_space_rivalry();
-        }
+    const HandoffImportAction hact = classify_handoff_import(true, has_valid_rec, g_has_pending_handoff);
+    if (hact == HandoffImportAction::ApplyNow) {
+        PersistedWorld pw = std::move(g_pending_handoff);
+        apply_handoff_to_open_store(w, std::move(pw), "Continue");
         return;
     }
+    if (hact == HandoffImportAction::DiscardExistingRecord) {
+        g_has_pending_handoff = false;
+        g_pending_handoff = PersistedWorld{};
+    }
+    if (same_serial)
+        return;
     WorldOpenAction act = g_protect_together_fix
                               ? classify_world_open(has_valid_rec, w->records(), w->players.size(), w->saved)
                               : (has_valid_rec ? WorldOpenAction::LoadStored : WorldOpenAction::ApplyLobbyConfig);
     if (act == WorldOpenAction::SuppressTogetherSave) {
         bool had_rivals = g_state.config.any_rivals() || g_lobby_config.any_rivals();
         g_together_save_suppressed = true;
+        g_host_persisted_applied = false;
         g_persisted = PersistedWorld{};
         g_persisted_world = w->world;
         g_race_store_world = w->world;
@@ -666,6 +699,7 @@ static void disk_load_if_opened()
         g_together_save_suppressed = false;
         if (g_persisted_world != w->world) {
             bool switched_world = !g_race_store_world.empty() && g_race_store_world != w->world;
+            g_host_persisted_applied = false;
             g_persisted = PersistedWorld{};
             g_persisted_world = w->world;
             g_race_store_world = w->world;
@@ -700,6 +734,7 @@ static void disk_load_if_opened()
     PersistedWorld loaded;
     if (loaded.decode(rec->data)) {
         bool switched_world = !g_race_store_world.empty() && g_race_store_world != w->world;
+        g_host_persisted_applied = false;
         g_persisted = std::move(loaded);
         g_persisted_world = w->world;
         g_race_store_world = w->world;
@@ -743,6 +778,7 @@ static void disk_save(pstore::Store& s, int64_t now)
         return;
     if (g_protect_together_fix && g_together_save_suppressed)
         return; // BUG-1579: never write rivals.state into a loaded Together save
+    maybe_apply_persisted_on_host_start();
     if (is_host())
         sync_persisted_from_state();
     // Write when non-default data exists OR when a record already exists on disk (BUG-1551: switching back to
@@ -823,6 +859,8 @@ SESSION_STATE(
             g_slot_keys[i].clear();
         g_pending_handoff = PersistedWorld{};
         g_has_pending_handoff = false;
+        g_was_host = false;
+        g_host_persisted_applied = false;
         g_stage_rewarded_keys.clear();
         g_race_world = 0;
         g_race_store_world.clear();
@@ -1410,6 +1448,8 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
         g_slot_keys[i].clear();
     g_pending_handoff = PersistedWorld{};
     g_has_pending_handoff = false;
+    g_was_host = false;
+    g_host_persisted_applied = false;
     g_stage_rewarded_keys.clear();
     g_race_world = 0;
     g_race_store_world.clear();
@@ -1424,6 +1464,7 @@ void tick(double now)
     if (!g_rivals_core_fix)
         return;
     disk_load_if_opened();
+    maybe_apply_persisted_on_host_start();
     if (!connected()) {
         g_last_tick_now = now;
         return;
@@ -2298,17 +2339,41 @@ bool import_handoff_blob(const std::vector<uint8_t>& blob)
     PersistedWorld pw;
     if (!pw.decode(blob))
         return false;
-    g_pending_handoff = pw;
-    g_has_pending_handoff = true;
-    g_together_save_suppressed = false;
-    g_state.config = pw.config;
-    g_lobby_config = pw.config;
-    g_state.chronicle.history = pw.history;
-    if (is_host()) {
-        apply_persisted_for_present_players();
-        host_broadcast(true);
+    pstore::Store* w = store::world();
+    const pstore::Record* rec = w ? w->get_world(kStoreFeature) : nullptr;
+    const bool has_valid_rec = rec && rec->ver == kStoreVer;
+    switch (classify_handoff_import(w != nullptr, has_valid_rec, true)) {
+    case HandoffImportAction::None:
+        return false;
+    case HandoffImportAction::DeferUntilStoreOpen: {
+        g_pending_handoff = pw;
+        g_has_pending_handoff = true;
+        g_together_save_suppressed = false;
+        const BaseDistance keep_dist = g_lobby_config.base_distance;
+        g_state.config = pw.config;
+        g_lobby_config = pw.config;
+        if (g_lobby_dist_edited) {
+            g_state.config.base_distance = keep_dist;
+            g_lobby_config.base_distance = keep_dist;
+        }
+        g_state.chronicle.history = pw.history;
+        if (is_host()) {
+            g_persisted = pw;
+            apply_persisted_for_present_players();
+            host_broadcast(true);
+        }
+        return true;
     }
-    return true;
+    case HandoffImportAction::ApplyNow:
+        apply_handoff_to_open_store(w, std::move(pw), "open-store");
+        return true;
+    case HandoffImportAction::DiscardExistingRecord:
+        g_has_pending_handoff = false;
+        g_pending_handoff = PersistedWorld{};
+        disk_load_if_opened();
+        return false;
+    }
+    return false;
 }
 
 void add_chronicle_points(uint8_t player_id, int32_t pts, const std::string& reason)

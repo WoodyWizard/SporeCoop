@@ -537,7 +537,7 @@ void tick(net::Session& s, uint32_t mode, double now, bool elsewhere)
             r.have = false; // another world of the stage: wait for the host's total
             r.led.reset();  // BUG-1682 (#2): drop pending/in-flight deltas from the previous world
         }
-        if (r.id == 1 && g_food_pending_active)
+        if (net::should_defer_res_broadcast(r.id, g_food_pending_active))
             continue; // wait for deferred cTribe_AddFood outside Present() before sampling food delta
         if (s.role() == net::Role::Host && r.owed != 0 && !g_hold) { // BUG-0691: pay what was acked while away
             uint32_t cur_w = modes::current_world();
@@ -553,6 +553,8 @@ void tick(net::Session& s, uint32_t mode, double now, bool elsewhere)
                 r.owed = 0;
                 r.owed_world = 0;
                 g_owed_paid++;
+                if (net::should_defer_res_broadcast(r.id, g_food_pending_active))
+                    continue;
                 if (!r.get(v))
                     continue;
             }
@@ -753,11 +755,29 @@ void on_message(net::Session& s, uint8_t type, uint8_t from, net::Reader& rd)
                 r.ack_dirty = true;
             }
             if (std::isfinite(v) && std::fabs(v) <= res_delta_cap(r)) {
-                double d = add_counted(r, cur, v); // BUG-1009: the part the floor / the cap let through
-                r.applied += d;
-                r.causes[from] += d;
-                say_cause(s, r, from, d); // BUG-0696: on the host at once
-                (v > 0 ? r.gained : r.spent) += v; // tests: what the guests changed
+                if (net::host_food_add_mode(r.id, g_food_pending_active) == net::HostFoodAddMode::AccumulateOwed) {
+                    const double ocap = res_owed_cap(r);
+                    uint32_t w = modes::current_world();
+                    if (r.owed == 0)
+                        r.owed_world = w;
+                    else if (r.owed_world && w && r.owed_world != w) {
+                        r.owed = 0;
+                        r.causes.clear();
+                        r.owed_world = w;
+                    }
+                    double next_owed = std::clamp(r.owed + v, -ocap, ocap);
+                    double applied_v = next_owed - r.owed;
+                    r.owed = next_owed;
+                    r.causes[from] += applied_v;
+                    say_cause(s, r, from, applied_v);
+                    (applied_v > 0 ? r.gained : r.spent) += applied_v;
+                } else {
+                    double d = add_counted(r, cur, v); // BUG-1009: the part the floor / the cap let through
+                    r.applied += d;
+                    r.causes[from] += d;
+                    say_cause(s, r, from, d); // BUG-0696: on the host at once
+                    (v > 0 ? r.gained : r.spent) += v; // tests: what the guests changed
+                }
             }
             H->log(M, SK_INFO, "shared %s %+.1f from player %u", r.name, v, from);
         }

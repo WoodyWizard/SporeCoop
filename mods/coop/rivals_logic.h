@@ -213,6 +213,36 @@ inline WorldOpenAction classify_world_open(bool has_rivals_record, size_t existi
     return WorldOpenAction::ApplyLobbyConfig;
 }
 
+// GD-67 (BUG-1817): Decide how import_handoff_blob() and disk_load_if_opened() handle a Guest
+// handoff sidecar (sporecoop_rivals.txt) across Continue, Galaxy Menu load, and direct-host.
+enum class HandoffImportAction : uint8_t {
+    None = 0,
+    DeferUntilStoreOpen = 1,
+    ApplyNow = 2,
+    DiscardExistingRecord = 3,
+};
+
+inline HandoffImportAction classify_handoff_import(bool store_open, bool has_valid_rec, bool has_pending_handoff)
+{
+    if (!has_pending_handoff)
+        return HandoffImportAction::None;
+    if (!store_open)
+        return HandoffImportAction::DeferUntilStoreOpen;
+    if (has_valid_rec)
+        return HandoffImportAction::DiscardExistingRecord;
+    return HandoffImportAction::ApplyNow;
+}
+
+// GD-67 / BUG-1817: Apply persisted/handoff state to Host's live slots when transitioning
+// from offline/non-host on an already-open store (where disk_load_if_opened already latched g_store_serial).
+inline bool should_apply_persisted_on_host_start(bool now_host, bool was_host, uint32_t store_serial,
+                                                 uint32_t tracked_store_serial, bool together_suppressed,
+                                                 bool host_persisted_applied = false)
+{
+    return now_host && !was_host && !host_persisted_applied && store_serial != 0 &&
+           store_serial == tracked_store_serial && !together_suppressed;
+}
+
 inline Stage stage_from_mode(uint32_t mode)
 {
     switch (mode) {

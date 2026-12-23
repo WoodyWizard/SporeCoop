@@ -352,6 +352,23 @@ bool exists(void* v)
     }
     return v && g_exist.count(v);
 }
+// BUG-2005 follow-up: save_end() can run after mode_id() leaves kCiv (Editor-exit or Save & Quit);
+// validate live vehicle membership via a_GetAllVehicles without BUG-1882's per-frame stage gate.
+bool exists_for_save(void* v)
+{
+    if (!v || !g_ok || !a_GetAllVehicles)
+        return false;
+    void* n = nm();
+    if (!n || !skg::readable(n, 4))
+        return false;
+    void* vec = thiscall<void*>(a_GetAllVehicles, n);
+    if (!vec || !skg::readable(vec, 8))
+        return false;
+    for (void* x : vec_of(vec))
+        if (x == v)
+            return skg::readable(v, 0x28);
+    return false;
+}
 void* player_civ()
 {
     void* n = nm();
