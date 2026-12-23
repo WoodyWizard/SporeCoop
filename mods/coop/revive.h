@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "call_guard.h"
 #include "net/buffer.h"
 #include "net/protocol.h"
 #include "net/session.h"
@@ -45,14 +46,23 @@ bool recent_pvp_attacker(uint8_t attacker, uint8_t victim); // BUG-1773 (EARLY-1
 bool partner_can_help_name(const std::string& name);   // BUG-1773 (EARLY-10): excludes downed / recent-FF / war partners
 bool pvp_damage_now();                                 // BUG-1773 (EARLY-10): true while applying a PvP hit on local avatar
 void set_pvp_damage_now(bool on);
+int& pvp_damage_depth();
 struct PvpDamageScope {
-    bool prev;
-    explicit PvpDamageScope(bool active = true) : prev(pvp_damage_now())
+    int* d = nullptr;
+    explicit PvpDamageScope(bool active = true)
     {
-        if (active)
-            set_pvp_damage_now(true);
+        if (active) {
+            d = &pvp_damage_depth();
+            (*d)++;
+        }
     }
-    ~PvpDamageScope() { set_pvp_damage_now(prev); }
+    ~PvpDamageScope()
+    {
+        if (d && !callguard::unwound(d) && *d > 0)
+            (*d)--;
+    }
+    PvpDamageScope(const PvpDamageScope&) = delete;
+    PvpDamageScope& operator=(const PvpDamageScope&) = delete;
 };
 bool down();                                // this game's own creature is down
 int local_cooldown_seconds();               // GD-69: remaining seconds on local revive cooldown (0 if ready)

@@ -232,6 +232,11 @@ static game::LiveRef g_notified_nest_herd;
 static uint32_t g_notified_nest_epoch = 0;
 static bool g_map_queued = false;
 static bool g_map_clear_due = false; // H4-3: one-shot minimap blip cleanup queued on session end
+static bool g_host_assign_queued = false;
+static bool g_host_assign_force = false;
+static bool g_host_mig_queued = false;
+static bool g_guest_persp_queued = false;
+static bool g_guest_sync_queued = false;
 static uint32_t g_map_blip_keys[rivals::kMaxPlayers]; // addresses are unique minimap blip keys
 static void* g_last_minimap = nullptr;
 static bool g_map_has[rivals::kMaxPlayers] = {};
@@ -339,6 +344,7 @@ static void reset_state()
     g_stage_ready_notified = false;
     g_notified_nest_herd = {};
     g_notified_nest_epoch = 0;
+    g_host_assign_force = false;
     if (had_map)
         g_map_clear_due = true; // H4-3: remove rival nest blips from the live solo minimap on next tick
     g_last_minimap = nullptr;
@@ -708,9 +714,11 @@ static std::string read_profile_name(void* sp)
         uint32_t u = *c;
         if (u == 0)
             break;
-        if (u >= 0xD800 && u < 0xDC00 && c + 1 < e) {
-            u = 0x10000 + ((u - 0xD800) << 10) + (c[1] - 0xDC00);
+        if (u >= 0xD800 && u <= 0xDBFF && c + 1 < e && c[1] >= 0xDC00 && c[1] <= 0xDFFF) {
+            u = 0x10000 + ((u - 0xD800) << 10) + ((uint32_t)c[1] - 0xDC00);
             c++;
+        } else if (u >= 0xD800 && u <= 0xDFFF) {
+            continue;
         }
         if (u < 0x80) {
             out += (char)u;
@@ -1057,7 +1065,7 @@ static void refresh_known_wild_species()
     }
 }
 
-static bool lookup_wild_key(uint32_t inst, uint32_t out[3])
+static bool lookup_wild_key(uint32_t inst, uint32_t out[3], bool allow_fallback = true)
 {
     if (inst == 0)
         return false;
@@ -1077,6 +1085,8 @@ static bool lookup_wild_key(uint32_t inst, uint32_t out[3])
             return true;
         }
     }
+    if (!allow_fallback)
+        return false;
     // Fallback: standard Creature ResourceKey (type 0x2B978C46, group 0x40626200)
     out[0] = inst;
     out[1] = 0x2B978C46u;
@@ -2618,6 +2628,10 @@ void on_host_impress(const uint32_t key[3], bool became_allied)
 {
     if (!is_host() || !active() || !key || key[0] == 0 || is_player_home_species(key[0]))
         return;
+    // Refresh player 0's table from Spore's live native table immediately so the 1 Hz sync cannot leave
+    // by_player[0][key].impressed stale on Host's 2nd/3rd impress and drop +10 Influence.
+    if (game::in_creature_stage())
+        host_sync_native_to_player0();
     // GD-08 (BUG-1809): enforce one-time Ally Influence/Chronicle and high-water impress guard on Host too.
     if (g_tables.has_ever_allied(0, key[0]))
         return;
@@ -3175,19 +3189,22 @@ static void SK_CDECL h_MakeExtinct(void* creature)
 static bool on_npc_influence(rivals::Stage stage, rivals::InfluenceAction action, uint8_t actor, uint32_t npc_id,
                              uint8_t rival_id)
 {
-    if (stage != rivals::Stage::Creature || !is_host() || !active())
+    if (stage != rivals::Stage::Creature || !is_host() || !active() || npc_id == 0)
         return false;
-    if (npc_id == 0 || is_player_home_species(npc_id) || g_tables.is_extinct(npc_id))
+    // Authoritatively validate npc_id against ALL live wild species on the planet (not truncated to the 12-row UI list).
+    if (game::in_creature_stage()) {
+        refresh_known_wild_species();
+        host_sync_native_to_player0();
+    }
+    if (is_player_home_species(npc_id) || g_tables.is_extinct(npc_id))
         return false;
     uint32_t key[3] = {};
-    if (!lookup_wild_key(npc_id, key))
+    if (!lookup_wild_key(npc_id, key, /*allow_fallback=*/false))
         return false;
 
     if (action == rivals::InfluenceAction::Protect) {
         if (!rivals::valid_player(actor))
             return false;
-        if (game::in_creature_stage())
-            host_sync_native_to_player0();
         if (!is_allied_rel(g_tables.get_relation(actor, npc_id)))
             return false;
         g_inf_actions++;
@@ -3196,8 +3213,6 @@ static bool on_npc_influence(rivals::Stage stage, rivals::InfluenceAction action
     if (action == rivals::InfluenceAction::TurnAgainst) {
         if (!rivals::valid_player(rival_id) || rival_id == actor)
             return false;
-        if (game::in_creature_stage())
-            host_sync_native_to_player0();
         if (!g_tables.apply_turn_against(rival_id, key))
             return false;
         g_inf_actions++;
@@ -3213,8 +3228,10 @@ static bool on_npc_influence(rivals::Stage stage, rivals::InfluenceAction action
     if (action == rivals::InfluenceAction::SmoothOver) {
         if (!rivals::valid_player(actor))
             return false;
-        if (game::in_creature_stage())
-            host_sync_native_to_player0();
+        // GD-41: authoritatively require the target species to be hostile to actor (reject neutral/friendly/allied
+        // even for wild species outside the 12-row UI cap in on_npc_ui_list).
+        if (!is_hostile_rel(g_tables.get_relation(actor, npc_id)))
+            return false;
         if (!g_tables.apply_smooth_over(actor, key))
             return false;
         g_inf_actions++;
@@ -3514,6 +3531,80 @@ static bool host_apply_nest_migration(uint8_t from, const net::Vec3& npos)
     return true;
 }
 
+// Defer Simulator/D3D9 herd, spawn, and species-swap mutations outside Present() via H->run_outside_frame.
+static void host_assign_nests_task(void*)
+{
+    g_host_assign_queued = false;
+    bool force = g_host_assign_force;
+    g_host_assign_force = false;
+    if (!g_creature_rivals_fix || !is_host() || !active() || !game::in_creature_stage() || world::save_busy())
+        return;
+    host_assign_nests(force);
+}
+
+static void queue_host_assign_nests(bool force)
+{
+    if (!H)
+        return;
+    g_host_assign_force = g_host_assign_force || force;
+    if (g_host_assign_queued)
+        return;
+    g_host_assign_queued = true;
+    H->run_outside_frame(host_assign_nests_task, nullptr);
+}
+
+static void host_migrations_task(void*)
+{
+    g_host_mig_queued = false;
+    if (!g_creature_rivals_fix || !is_host() || !active() || !game::in_creature_stage() || world::save_busy() ||
+        g_pending_migrations.empty())
+        return;
+    auto pending = std::move(g_pending_migrations);
+    g_pending_migrations.clear();
+    for (const auto& [pid, npos] : pending)
+        host_apply_nest_migration(pid, npos);
+}
+
+static void queue_host_migrations()
+{
+    if (!H || g_host_mig_queued || g_pending_migrations.empty())
+        return;
+    g_host_mig_queued = true;
+    H->run_outside_frame(host_migrations_task, nullptr);
+}
+
+static void guest_perspective_task(void*)
+{
+    g_guest_persp_queued = false;
+    if (!g_creature_rivals_fix || !is_guest() || !active() || !game::in_creature_stage() || world::save_busy())
+        return;
+    guest_apply_perspective();
+}
+
+static void queue_guest_perspective()
+{
+    if (!H || g_guest_persp_queued)
+        return;
+    g_guest_persp_queued = true;
+    H->run_outside_frame(guest_perspective_task, nullptr);
+}
+
+static void guest_sync_herd_task(void*)
+{
+    g_guest_sync_queued = false;
+    if (!g_creature_rivals_fix || !is_guest() || !active() || !game::in_creature_stage() || world::save_busy())
+        return;
+    guest_sync_own_herd_species();
+}
+
+static void queue_guest_sync_herd()
+{
+    if (!H || g_guest_sync_queued)
+        return;
+    g_guest_sync_queued = true;
+    H->run_outside_frame(guest_sync_herd_task, nullptr);
+}
+
 // ---------------- MSG_RIVALS_FACTION (Stage::Creature) Handler ----------------
 static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
 {
@@ -3548,7 +3639,7 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
                 g_nests[e.player_id].perspective_applied = false;
             }
         }
-        guest_apply_perspective();
+        queue_guest_perspective();
         return;
     }
     if (subkind == kSkNpcRels && is_guest() && from == 0) {
@@ -3668,14 +3759,14 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
         if (!r.ok() || !finite3(nx, ny, nz))
             return;
         net::Vec3 npos{nx, ny, nz};
+        g_pending_migrations[from] = npos;
         if (!game::in_creature_stage()) {
-            g_pending_migrations[from] = npos;
             if (H && M)
                 H->log(M, SK_INFO, "creature_rivals: queued guest %u nest migration while Host in Editor (BUG-1711)",
                        (unsigned)from);
             return;
         }
-        host_apply_nest_migration(from, npos);
+        queue_host_migrations();
         return;
     }
 }
@@ -3884,19 +3975,15 @@ void tick(double now)
                 host_write_player0_entry(sp_inst);
             g_pending_p0_writes.clear();
         }
-        if (!g_pending_migrations.empty()) {
-            auto pending = std::move(g_pending_migrations);
-            g_pending_migrations.clear();
-            for (const auto& [pid, npos] : pending)
-                host_apply_nest_migration(pid, npos);
-        }
+        if (!g_pending_migrations.empty())
+            queue_host_migrations();
         // R2: Assign nests & swap herd species (throttled: scan immediately on distance change or first unassigned,
         // otherwise >= 1.0 s cooldown; lightweight maintenance when all connected players already have live nests).
         bool dist_changed = (g_last_assigned_dist != rivals::base_distance());
         if (dist_changed || now >= g_next_assign_scan) {
             bool any_unassigned = dist_changed || host_has_unassigned_player();
             if (any_unassigned || now >= g_next_assign_scan) {
-                host_assign_nests(dist_changed);
+                queue_host_assign_nests(dist_changed);
                 g_next_assign_scan = now + 1.0;
             }
         }
@@ -4000,11 +4087,11 @@ void tick(double now)
         // Guard against auto-spawning as a Civ-armored / outfitted creature at brain level 0 (BUG-1583)
         guest_guard_starter_species(now);
 
-        // R1: Ensure guest perspective is applied once avatar & assignment exist
+        // R1: Ensure guest perspective is applied once avatar & assignment exist (outside Present())
         if (!g_nests[my_id()].perspective_applied && g_nests[my_id()].assigned)
-            guest_apply_perspective();
+            queue_guest_perspective();
         else if (g_nests[my_id()].assigned)
-            guest_sync_own_herd_species();
+            queue_guest_sync_herd();
 
         // Discover wild species on guest planet for F9 Influence UI (1 Hz)
         if (now >= g_next_rel_sync) {
@@ -4145,10 +4232,20 @@ int command(void*, int argc, const char* const* argv, SkOut* out)
         uint32_t k[3] = {};
         lookup_wild_key(inst, k);
         if (pid == 0) {
+            if (game::in_creature_stage())
+                host_sync_native_to_player0();
             auto res = g_tables.record_impress(0, k);
             if (res.changed) {
                 host_write_player0_entry(k[0]);
-                on_host_impress(k, res.became_allied);
+                // Award directly from res (record_impress already claimed high-water impress and ally flags;
+                // calling on_host_impress afterward would see them already claimed and grant 0 Influence).
+                int32_t inf = (res.award_impress ? kInfPerImpress : 0) + (res.award_ally ? kInfPerAlly : 0);
+                if (inf > 0) {
+                    rivals::grant_influence(0, inf, res.award_ally ? "species allied" : "species impressed");
+                    g_inf_earned += (uint32_t)inf;
+                }
+                if (res.award_ally)
+                    rivals::add_chronicle_points(0, rivals::kPtsNpcFaction, "species allied");
             }
             say(res.changed ? "ok\n" : "no change\n");
         } else {

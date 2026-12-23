@@ -196,6 +196,15 @@ static void* SK_THISCALL h_PlayerSpecies(void* mgr)
     return o_PlayerSpecies(mgr);
 }
 
+static void swap_undo_herd_scale(void* p, uintptr_t v)
+{
+    if (!p)
+        return;
+    void* herd = (uint8_t*)p - 0x150;
+    if (game::listed(herd, game::kHerdNoun) && !IsBadWritePtr(p, 4))
+        *(uint32_t*)p = (uint32_t)v;
+}
+
 static float SK_THISCALL h_Scale(void* c, uint32_t arg)
 {
     if (!g_own_scale || !o_PlayerSpecies || g_ps_override || !c || !game::in_creature_stage())
@@ -236,6 +245,8 @@ static float SK_THISCALL h_Scale(void* c, uint32_t arg)
     };
     // In Creature Rivals, a guest's avatar and family occupy a taken-over wild nest herd whose +0x150
     // scale multiplier may differ from 1.0 (causing giant starter creatures). Neutralize it during ComputeScale.
+    const bool use_ledger = views::lend_ledger_on();
+    size_t herd_mark = 0;
     void* herd = game::herd_of(c);
     float* herd_scale_ptr = nullptr;
     float keep_herd_scale = 1.f;
@@ -244,6 +255,12 @@ static float SK_THISCALL h_Scale(void* c, uint32_t arg)
         if (!std::isfinite(hs) || std::fabs(hs - 1.f) > 0.001f) {
             herd_scale_ptr = (float*)((uint8_t*)herd + 0x150);
             keep_herd_scale = hs;
+            if (use_ledger) {
+                uint32_t hs_bits = 0;
+                memcpy(&hs_bits, &keep_herd_scale, sizeof hs_bits);
+                herd_mark = game::swap_open(swap_undo_herd_scale, herd_scale_ptr, (uintptr_t)hs_bits,
+                                            "herd scale override (own scale)");
+            }
             *herd_scale_ptr = 1.f;
         }
     }
@@ -252,36 +269,54 @@ static float SK_THISCALL h_Scale(void* c, uint32_t arg)
     void* ps = mgr ? o_PlayerSpecies(mgr) : nullptr;
     if (!sp || !ps || sp == ps) {
         float r = o_Scale(c, arg);
-        if (herd_scale_ptr)
+        if (herd_scale_ptr) {
             *herd_scale_ptr = keep_herd_scale;
+            if (use_ledger)
+                game::swap_close(herd_mark, 1);
+        }
         if (sp && ps && sp == ps)
             r = adjust_rival_brain_scale(r);
         return r;
     }
     float keep = g_norm_global ? *g_norm_global : 0.f;
     // BUG-0882: a fault inside the call that the game's handler catches unwinds past the reset below: PlayerSpecies
-    // then answered this species for good (and h_Scale bailed out on it). The override goes into the swap ledger; the
-    // frame's swap guard clears it. Off: game.lend_ledger (view_centres.cpp) also switches this entry off.
-    size_t mark = views::lend_ledger_on() ? game::swap_open(game::swap_undo_ptr_if, &g_ps_override, (uintptr_t)sp,
-                                                            "player species override (own scale)")
-                                          : 0;
+    // then answered this species for good (and h_Scale bailed out on it). The override, normalizing global, and
+    // temporary herd+0x150 scale all go into the swap ledger; the frame's swap guard restores them on SEH unwind.
+    // Off: game.lend_ledger (view_centres.cpp) also switches these entries off.
+    size_t mark = 0;
+    size_t own = 0;
+    if (use_ledger) {
+        mark = game::swap_open(game::swap_undo_ptr_if, &g_ps_override, (uintptr_t)sp,
+                               "player species override (own scale)");
+        own = 1;
+        if (g_norm_global) {
+            uint32_t keep_bits = 0;
+            memcpy(&keep_bits, &keep, sizeof keep_bits);
+            game::swap_open(game::swap_undo_u32, g_norm_global, (uintptr_t)keep_bits,
+                            "avatar normalizing scale (own scale)");
+            own = 2;
+        }
+    }
     g_ps_override = sp;
     // Recompute g_AvatarNormalizingScale for this species (+0x55C) so neither the own avatar nor rival
     // nestmates ever inherit the host world species' normalizing scale.
     if (a_CalcNormScale)
         skg::cdecl_call<void>(a_CalcNormScale);
     float r = o_Scale(c, arg);
-    if (herd_scale_ptr)
-        *herd_scale_ptr = keep_herd_scale;
     if (g_test_scale_unwind) { // tests (BUG-0882, `coop.hp scaleunwind`): as if a fault unwound past us
         g_test_scale_unwind = false;
         return adjust_rival_brain_scale(r);
     }
-    g_ps_override = nullptr;
-    if (views::lend_ledger_on())
-        game::swap_close(mark);
     if (g_norm_global)
         *g_norm_global = keep;
+    g_ps_override = nullptr;
+    if (use_ledger)
+        game::swap_close(mark, own);
+    if (herd_scale_ptr) {
+        *herd_scale_ptr = keep_herd_scale;
+        if (use_ledger)
+            game::swap_close(herd_mark, 1);
+    }
     g_own_scales++;
     return adjust_rival_brain_scale(r);
 }

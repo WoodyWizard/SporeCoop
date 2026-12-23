@@ -292,7 +292,8 @@ void on_player_leave(uint8_t id)
     }
 }
 
-static bool g_pvp_damage_now = false; // BUG-1773 (EARLY-10): true while applying PvP damage to local avatar
+static int g_pvp_damage_depth = 0; // BUG-1773 (EARLY-10): > 0 while applying PvP damage to local avatar
+CALL_GUARD_DEPTH("revive.pvp_damage", g_pvp_damage_depth);
 
 void note_pvp_damage(uint8_t attacker, uint8_t victim)
 {
@@ -301,8 +302,9 @@ void note_pvp_damage(uint8_t attacker, uint8_t victim)
     g_pvp_hit_at[attacker][victim] = H->time_seconds();
 }
 
-bool pvp_damage_now() { return g_pvp_damage_now; }
-void set_pvp_damage_now(bool on) { g_pvp_damage_now = on; }
+bool pvp_damage_now() { return g_pvp_damage_depth > 0; }
+void set_pvp_damage_now(bool on) { g_pvp_damage_depth = on ? std::max(1, g_pvp_damage_depth) : 0; }
+int& pvp_damage_depth() { return g_pvp_damage_depth; }
 
 static bool can_revive_pair(uint8_t helper, uint8_t victim, double now)
 {
@@ -879,7 +881,7 @@ void tick(double now)
     if (!H || !C.sess)
         return;
     if (!C.sess->connected()) {
-        if (g_body || g_lines_open || !g_remote.empty())
+        if (g_body || g_kill_body || g_lines_open || !g_remote.empty())
             forget(false);
         g_prev_tick_at = -1.0;
         return;
@@ -947,7 +949,7 @@ void tick(double now)
         } else if (is_guest() && g_body && g_local_id) {
             send(0, K_CANCEL, g_local_id);
         }
-        if (g_body || g_lines_open || !g_remote.empty())
+        if (g_body || g_kill_body || g_lines_open || !g_remote.empty())
             forget(false);
         return;
     }

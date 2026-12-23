@@ -154,6 +154,20 @@ static EndGate g_gate;
 static TableThrottle g_table_throttle;
 static std::vector<uint8_t> g_table_last;
 
+// Host-side per-player debt monotonicity & anti-spoof guard (prevents stale in-flight kDebtSet from wiping fresh
+// charge_debt() and bounds debt reductions to observed DNA earned in Creature stage).
+struct DebtGuard {
+    uint32_t gen = 0;            // bumped on every Host charge_debt / kAsk kDebtSet (echoed by 0.8.10+ guests)
+    double charged_at = -1e9;    // Host time of last charge_debt (grace window for legacy 0.8.6..0.8.9.1 peers)
+    float last_bar = 0.f;        // last observed Creature evolution_bar from kReport
+    bool has_bar = false;
+    float paid_budget = 0.f;     // cumulative recent DNA gains eligible to pay down current debt
+    float pending_target = 0.f;  // legacy guest kDebtSet waiting for same-frame kReport
+    double pending_until = -1e9;
+    uint32_t world = 0;
+};
+static std::map<std::string, DebtGuard> g_debt_guard;
+
 // ---- guest
 static uint32_t g_synced_mode, g_synced_epoch, g_synced_world; // the copy our values went back into
 static bool g_synced;
@@ -163,6 +177,7 @@ static GuestGains g_guest_gains;
 static double g_awaiting_debt_since = 0.0;
 // WP-R1 (BUG-1472): the revive's progress debt of this guest (the host's word: kDebt), reported back when gains pay it
 static float g_debt, g_debt_reported;
+static uint32_t g_debt_gen = 0;
 static double g_debt_report_at = -100;
 static unsigned g_debt_paid_n, g_debt_in, g_debt_out;
 static float g_debt_paid;
@@ -304,10 +319,15 @@ static void recs_save(pstore::Store& s, int64_t now)
 static void recs_adopt(const std::string& from, const std::string& to)
 {
     auto it = g_recs.find(from);
-    if (it == g_recs.end() || from == to)
-        return;
-    g_recs[to] = it->second;
-    g_recs.erase(it);
+    if (it != g_recs.end() && from != to) {
+        g_recs[to] = it->second;
+        g_recs.erase(it);
+    }
+    auto git = g_debt_guard.find(from);
+    if (git != g_debt_guard.end() && from != to) {
+        g_debt_guard[to] = git->second;
+        g_debt_guard.erase(git);
+    }
 }
 static bool g_store_reg = store::add({pstore::kRecProgress, recs_save, recs_adopt, recs_load});
 
@@ -323,12 +343,41 @@ static void host_record(uint8_t player, const Values& v)
 
 // ---- WP-R1 (BUG-1472): the revive's progress debt
 static const char* kHostKey = "host"; // store::key_of(0) (store.h): the host's own record
-static void send_debt(uint8_t to, uint8_t op, float amount)
+static DebtGuard& debt_guard_for(const std::string& k)
+{
+    DebtGuard& dg = g_debt_guard[k];
+    const uint32_t w = world_now();
+    if (w != 0 && dg.world != 0 && dg.world != w)
+        dg = DebtGuard{};
+    if (w != 0)
+        dg.world = w;
+    return dg;
+}
+static void apply_guest_debt_reduction(Record& r, DebtGuard& dg, float target_debt)
+{
+    if (!(r.debt > 0.f) || target_debt >= r.debt)
+        return;
+    if (!(dg.paid_budget > 0.f))
+        return;
+    const float want_dec = r.debt - target_debt;
+    const float allow = std::min(want_dec, dg.paid_budget + 0.5f);
+    if (!(allow > 0.f))
+        return;
+    dg.paid_budget = std::max(0.f, dg.paid_budget - std::min(want_dec, dg.paid_budget));
+    r.debt = std::max(0.f, r.debt - allow);
+    if (r.debt < 0.01f) {
+        r.debt = 0.f;
+        dg.paid_budget = 0.f;
+    }
+}
+static void send_debt(uint8_t to, uint8_t op, float amount, uint32_t gen = 0)
 {
     net::Writer w;
     w.u8(kDebt);
     w.u8(op);
     w.f32(amount);
+    if (gen != 0)
+        w.u32(gen); // optional trailing debt generation (backward-compatible with 0.8.6..0.8.9.1)
     C.sess->send_reliable_to(to, net::MSG_PROGRESS, w);
     g_debt_out++;
 }
@@ -355,7 +404,8 @@ float local_debt()
 }
 float pay_debt(float gain)
 {
-    if (!(gain > 0) || !C.sess || !C.sess->connected())
+    if (!(gain > 0) || !C.sess || !C.sess->connected() || !active() || game::mode_id() != modes::kCreature ||
+        (is_guest() && own_world::elsewhere()))
         return gain;
     float* d = nullptr;
     if (C.sess->role() == net::Role::Host) {
@@ -383,11 +433,29 @@ void charge_debt(uint8_t player, float amount)
     if (!is_host() || !(amount > 0) || !revive::sane_debt(amount))
         return;
     const uint8_t me = C.sess->my_id();
-    Record& r = player == me ? host_own_record() : g_recs[key_of(player)];
+    const std::string pkey = player == me ? std::string(kHostKey) : key_of(player);
+    Record& r = player == me ? host_own_record() : g_recs[pkey];
     r.bind_world(world_now());
+    const bool had_debt = r.debt > 0.f;
     r.debt = std::min(revive::kMaxDebt, r.debt + amount);
-    if (player != me)
-        send_debt(player, kDebtAdd, amount);
+    if (player != me) {
+        DebtGuard& dg = debt_guard_for(pkey);
+        dg.gen++;
+        if (dg.gen == 0)
+            dg.gen = 1;
+        dg.charged_at = H ? H->time_seconds() : 0.0;
+        dg.pending_until = -1e9;
+        if (!had_debt)
+            dg.paid_budget = 0.f;
+        if (!dg.has_bar) {
+            if (auto lit = g_live.find(player); lit != g_live.end() && lit->second.reported &&
+                lit->second.v.mode == modes::kCreature) {
+                dg.last_bar = lit->second.v.bar;
+                dg.has_bar = true;
+            }
+        }
+        send_debt(player, kDebtAdd, amount, dg.gen);
+    }
     H->log(M, SK_INFO, "own progress: %s owes %.0f DNA of its next gains (the revive's price; %.0f in all)",
            name_of(player).c_str(), amount, r.debt);
 }
@@ -579,20 +647,24 @@ static void guest_tick(double now)
             !g_guest_gains.flush(w, v, [](float gain) { credit_gain(gain, "queued deeds"); }, local_values))
             return;
     }
-    if (!g_guest_gains.awaiting_debt && g_debt != g_debt_reported && now - g_debt_report_at >= 1.0) {
+    const bool debt_due = !g_guest_gains.awaiting_debt && g_debt != g_debt_reported && now - g_debt_report_at >= 1.0;
+    const bool report_due = (!(v == g_last_report) && (now - g_report_at >= 0.25 || debt_due)) ||
+                            (now - g_report_at >= 1.0);
+    // Send kReport BEFORE kDebtSet so Host observes the updated evolution_bar before validating debt repayment.
+    if (report_due) {
+        g_last_report = v;
+        g_report_at = now;
+        net::Writer o;
+        o.u8(kReport);
+        write_values(o, v);
+        C.sess->send_reliable_to(0, net::MSG_PROGRESS, o);
+        g_reports_out++;
+    }
+    if (debt_due) {
         g_debt_reported = g_debt;
         g_debt_report_at = now;
-        send_debt(0, kDebtSet, g_debt);
+        send_debt(0, kDebtSet, g_debt, g_debt_gen);
     }
-    if ((v == g_last_report && now - g_report_at < 1.0) || now - g_report_at < 0.25)
-        return;
-    g_last_report = v;
-    g_report_at = now;
-    net::Writer o;
-    o.u8(kReport);
-    write_values(o, v);
-    C.sess->send_reliable_to(0, net::MSG_PROGRESS, o);
-    g_reports_out++;
 }
 
 // ---- the notices
@@ -852,8 +924,19 @@ void on_message(uint8_t from, net::Reader& r)
             C.sess->send_reliable_to(from, net::MSG_PROGRESS, w);
             g_sets++;
             if (g_effective || mode == modes::kCreature) { // WP-R1 (BUG-1472): always answer kAsk in Creature so guest awaiting_debt cannot stall
+                const std::string pkey = key_of(from);
                 const float debt = (g_effective && it != g_recs.end() && it->second.world == world_now()) ? it->second.debt : 0.f;
-                send_debt(from, kDebtSet, debt);
+                DebtGuard& dg = debt_guard_for(pkey);
+                dg.gen++;
+                if (dg.gen == 0)
+                    dg.gen = 1;
+                dg.paid_budget = 0.f;
+                dg.pending_until = -1e9;
+                if (v && v->mode == modes::kCreature) {
+                    dg.last_bar = v->bar;
+                    dg.has_bar = true;
+                }
+                send_debt(from, kDebtSet, debt, dg.gen);
             }
             H->log(M, SK_INFO, "own progress: %s's values of %s %s", name_of(from).c_str(), modes::mode_name(mode),
                    v ? "go back to it" : !g_restore_fix ? "are the world's (core.progress_restore off)" : "are the world's (none kept)");
@@ -871,15 +954,60 @@ void on_message(uint8_t from, net::Reader& r)
             l.v = v;
             l.reported = true;
             host_record(from, v);
+            if (g_effective && v.mode == modes::kCreature && !own_world::peer_elsewhere(from)) {
+                const std::string pkey = key_of(from);
+                DebtGuard& dg = debt_guard_for(pkey);
+                auto rit = g_recs.find(pkey);
+                const bool has_debt = (rit != g_recs.end() && rit->second.world == world_now() && rit->second.debt > 0.f);
+                if (dg.has_bar && v.bar > dg.last_bar + 0.01f && has_debt) {
+                    const float bar_gain = std::min(v.bar - dg.last_bar, 250.f);
+                    dg.paid_budget = std::min(revive::kMaxDebt, dg.paid_budget + bar_gain);
+                }
+                dg.last_bar = v.bar;
+                dg.has_bar = true;
+                if (!has_debt) {
+                    dg.paid_budget = 0.f;
+                    dg.pending_until = -1e9;
+                } else {
+                    const double now = H ? H->time_seconds() : 0.0;
+                    if (dg.pending_until >= now && rit->second.debt > dg.pending_target) {
+                        apply_guest_debt_reduction(rit->second, dg, dg.pending_target);
+                        if (rit->second.debt <= dg.pending_target + 0.01f)
+                            dg.pending_until = -1e9;
+                    }
+                }
+            }
         } else if (kind == kDebt) { // WP-R1 (BUG-1472): the guest's debt after its gains paid some of it
             const uint8_t op = r.u8();
             const float d = r.f32();
-            if (!r.ok() || op != kDebtSet || !revive::sane_debt(d) || !g_effective)
+            const bool has_gen = r.left() >= 4;
+            const uint32_t gen = has_gen ? r.u32() : 0;
+            if (!r.ok() || op != kDebtSet || !revive::sane_debt(d) || !g_effective || own_world::peer_elsewhere(from))
                 return;
             g_debt_in++;
-            auto it = g_recs.find(key_of(from));
-            if (it != g_recs.end() && it->second.world == world_now())
-                it->second.debt = d;
+            const std::string pkey = key_of(from);
+            auto it = g_recs.find(pkey);
+            if (it == g_recs.end() || it->second.world != world_now())
+                return;
+            if (d >= it->second.debt)
+                return; // monotonic: guests can only pay debt down, never overwrite upward
+            DebtGuard& dg = debt_guard_for(pkey);
+            const double now = H ? H->time_seconds() : 0.0;
+            if (has_gen) {
+                if (gen != dg.gen)
+                    return; // stale in-flight kDebtSet from before a newer charge_debt / kAsk
+                apply_guest_debt_reduction(it->second, dg, d);
+            } else {
+                // Legacy 0.8.6..0.8.9.1 peer without debt_gen: ignore during grace window after charge_debt so
+                // an in-flight kDebtSet cannot wipe freshly charged debt; allow same-frame kReport to fund budget.
+                if (now - dg.charged_at < 2.5)
+                    return;
+                apply_guest_debt_reduction(it->second, dg, d);
+                if (it->second.debt > d + 0.01f) {
+                    dg.pending_target = d;
+                    dg.pending_until = now + 2.0;
+                }
+            }
         }
         return;
     }
@@ -929,14 +1057,23 @@ void on_message(uint8_t from, net::Reader& r)
     } else if (kind == kDebt) { // WP-R1 (BUG-1472): the host's word on our revive debt
         const uint8_t op = r.u8();
         const float d = r.f32();
+        const uint32_t gen = r.left() >= 4 ? r.u32() : 0;
         if (!r.ok() || !revive::sane_debt(d) || (op != kDebtAdd && op != kDebtSet))
             return;
         g_debt_in++;
+        const bool had_unreported = (g_debt != g_debt_reported);
         g_debt = op == kDebtAdd ? std::min(revive::kMaxDebt, g_debt + d) : d;
-        g_debt_reported = g_debt; // (the host knows it)
+        if (gen != 0)
+            g_debt_gen = gen;
         if (op == kDebtSet) {
+            g_debt_reported = g_debt; // (the host knows it)
             g_guest_gains.awaiting_debt = false;
             g_awaiting_debt_since = 0.0;
+        } else {
+            // If a local repayment was just paid or sent in flight before kDebtAdd arrived, force a re-report
+            // under the new generation so Host reconciles without losing paid DNA or wiping the new charge.
+            const double now = H ? H->time_seconds() : 0.0;
+            g_debt_reported = (had_unreported || (now - g_debt_report_at < 5.0)) ? -1.f : g_debt;
         }
         if (op == kDebtAdd) {
             char b[256];
@@ -971,7 +1108,9 @@ static void on_session_end()
     g_guest_gains = {};
     g_awaiting_debt_since = 0.0;
     g_debt = g_debt_reported = 0; // (the host keeps it in its record and gives it back after our kAsk)
+    g_debt_gen = 0;
     g_debt_report_at = -100;
+    g_debt_guard.clear();
     g_was_full = g_was_all = false;
     g_notice_mode = 0;
     g_stage_since = -1;
@@ -987,8 +1126,12 @@ WORLD_STATE("own_progress.world", nullptr,
                 g_table.clear();
                 g_table_got = -100;
                 g_gate = {}; // BUG-1901: a kept click and the second-click window belong to one world.
-                g_guest_gains.awaiting_debt = false;
+                g_guest_gains = {};
                 g_awaiting_debt_since = 0.0;
+                g_debt = g_debt_reported = 0.f;
+                g_debt_gen = 0;
+                g_debt_report_at = -100;
+                g_debt_guard.clear();
                 g_left_food.clear(); // BUG-1682 (#1): clear left-guest level holds and banked food on world change
                 g_bank = 0;
                 g_level_told = -1;
@@ -996,7 +1139,8 @@ WORLD_STATE("own_progress.world", nullptr,
             },
             []() -> size_t {
                 return g_live.size() + g_table.size() + g_gate.pending + g_left_food.size() + (g_bank > 0) +
-                       (g_guest_gains.awaiting_debt ? 1 : 0);
+                       (g_guest_gains.awaiting_debt ? 1 : 0) + (g_guest_gains.owed > 0.f ? 1 : 0) +
+                       (g_debt > 0.f ? 1 : 0) + g_debt_guard.size();
             });
 // registered below (kPlayerJoin, BUG-1533); with core.player_events off session_glue.cpp's cb.player_join calls it
 void on_player_join(uint8_t id)

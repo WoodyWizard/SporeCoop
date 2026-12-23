@@ -795,7 +795,8 @@ static void SK_THISCALL h_RelEvent(void* mgr, int event, void* key, void* creatu
         g_solo.add((const uint32_t*)key, event))
         g_solo_kept++;
     rec = (a_RelRecord && key && mgr) ? thiscall<uint32_t*>(a_RelRecord, (uint8_t*)mgr + 0x20, key) : nullptr;
-    if (is_host() && key && event == 3 && rec && rec[2] != i0 &&
+    if (is_host() && key && event == 3 && rec &&
+        (rec[2] != i0 || (r0 != 6 && (int32_t)rec[0] == 6)) &&
         (actor::current() == actor::kNone || actor::current() == 0))
         creature_rivals::on_host_impress((const uint32_t*)key, r0 != 6 && (int32_t)rec[0] == 6); // WP-R3 (BUG-1547)
     if (rec && ((int32_t)rec[0] != r0 || rec[2] != i0 || rec[3] != k0))
@@ -811,6 +812,8 @@ static void SK_THISCALL h_RelEvent(void* mgr, int event, void* key, void* creatu
 typedef void(SK_THISCALL* GoalUpdate_t)(void*, uint32_t*, uint32_t*);
 static GoalUpdate_t o_GoalUpdate;
 static void* g_goal = nullptr; // the card being updated
+static int g_goal_depth = 0;
+CALL_GUARD_DEPTH("social.goal_update", g_goal_depth);
 static uint32_t g_goal_dna_dropped = 0, g_goal_dna_paid = 0;
 // BUG-0205: a guest's goal reward (K_GOAL) that reaches the host while it has no creature (an editor,
 // a load) waits here and is checked and paid when the host's creature is back. false: dropped (tests)
@@ -853,12 +856,21 @@ static void pay_host_own_progress_goal(float dna)
         game::dna_add_raw(dna);
 }
 
+static void swap_undo_ptr(void* p, uintptr_t v)
+{
+    if (p)
+        *(void**)p = (void*)v;
+}
+
 static void SK_THISCALL h_GoalUpdate(void* goal, uint32_t* a, uint32_t* b)
 {
     void* prev = g_goal;
+    callguard::Depth depth(g_goal_depth);
+    size_t mark = game::swap_open(swap_undo_ptr, &g_goal, (uintptr_t)prev, "social.goal_update");
     g_goal = goal;
     o_GoalUpdate(goal, a, b);
     g_goal = prev;
+    game::swap_close(mark);
 }
 
 static int goal_outcome(const ResourceKey& k) // the species' relation now: 6 allied, 5 extinct
@@ -882,7 +894,7 @@ static bool host_goal_pay(const ResourceKey& k, int outcome)
 
 bool goal_dna(float delta)
 {
-    if (!g_goal || !C.sess || !C.sess->connected())
+    if (!g_goal || g_goal_depth <= 0 || !C.sess || !C.sess->connected())
         return false;
     if (creature_rivals::active())
         return false; // Creature Rivals: every rival keeps its own Goal Card reward
@@ -2846,12 +2858,18 @@ static void host_act(uint8_t from, uint16_t id, uint32_t type, uint32_t guest_ke
         uint8_t* a = pi >= 0 ? (uint8_t*)ability(pup, pi) : nullptr;
         uint32_t key = a ? field<uint32_t>(a, 0x10) : (type == p.type ? p.key : 0xFFFFFFFFu);
         float pts = a ? std::max(1.f, field<float>(a, 0x3C)) : 1.f;
+        void* synced_sp = creations::player_species(from);
+        const bool fallback_pup = !a || (synced_sp && game::species_profile(pup) != synced_sp);
         if (g_guest_befriend_fix && guest_key <= 4u && std::isfinite(guest_pts) && guest_pts >= 1.f) {
-            // BUG-1561: trust sanitized guest ability kind/level (1..5) so own-species guests with fallback
-            // puppets on host do not lose their social level, plus host-verified pack member bonus.
-            key = guest_key;
-            pts = std::clamp(guest_pts, 1.f, 5.f);
-            g_guest_pts_used++;
+            // BUG-1561: only trust sanitized guest ability kind/level (1..5) for fallback/unsynced puppets
+            // lacking the verified ability on host; never let a real synced puppet override its verified level.
+            if (fallback_pup) {
+                key = guest_key;
+                pts = std::clamp(guest_pts, 1.f, 5.f);
+                g_guest_pts_used++;
+            } else if (guest_key == key && guest_pts <= pts + 0.01f) {
+                g_guest_pts_used++;
+            }
         }
         // BUG-1861 / BUG-2024: echo Guest's matching social ability onto Guest's packmates within 28 m on Host
         echo_guest_pack_social(from, pup, c, type, key);
@@ -3066,7 +3084,7 @@ void tick(double now)
         auto owed = std::move(g_goal_owed);
         g_goal_owed.clear();
         for (auto& o : owed)
-            if (goal_outcome(o.k) == o.outcome && host_goal_pay(o.k, o.outcome)) {
+            if (!own_world::peer_elsewhere(o.from) && goal_outcome(o.k) == o.outcome && host_goal_pay(o.k, o.outcome)) {
                 if (own_progress::active() && !creature_rivals::active()) {
                     pay_host_own_progress_goal(o.dna);
                     share_own_progress_goal(o.outcome, o.dna, o.from);
@@ -3493,11 +3511,12 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         float dna = r.f32();
         // EARLY-20 / GD-27: Creature Rivals never shares Goal Card DNA; Together shares in all DNA modes
         // (shared pool / own wallet into Host pool, or own_progress to Host + all same-world teammates once).
-        if (creature_rivals::active())
+        if (creature_rivals::active() || own_world::peer_elsewhere(from))
             return;
         // a card pays when its species became allied (6) or extinct (5): the host's own table (the
-        // one every guest follows) must say so too
-        bool sane = r.ok() && std::isfinite(dna) && dna > 0 && dna < 10000 && (outcome == 5 || outcome == 6);
+        // one every guest follows) must say so too. Cap to legitimate Creature stage goal card rewards (<= 150 DNA).
+        constexpr float kMaxGoalDna = 150.f;
+        bool sane = r.ok() && std::isfinite(dna) && dna > 0.f && dna <= kMaxGoalDna && (outcome == 5 || outcome == 6);
         if (sane && !game::avatar() && g_goal_owe_fix) {
             if (g_goal_owed.size() < 64)
                 g_goal_owed.push_back({k, outcome, dna, from});
