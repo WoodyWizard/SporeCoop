@@ -1882,6 +1882,30 @@ int main()
         CHECK(tr.total_suppressed() == 1);
         tr.clear_all();
         CHECK(tr.total_suppressed() == 0);
+
+        // 6. Civ diplomacy comm liveness (CreateCivCommEvent leaves [ev+0x18] == 0xFFFFFFFF):
+        //    never auto-close when tracked cCivilization* is alive with cities; close only when gone.
+        pg::CivCommTargetState civ_ok{};
+        civ_ok.has_civ = true;
+        civ_ok.civ_listed = true;
+        civ_ok.civ_has_cities = true;
+        CHECK(!pg::should_close_civ_comm(civ_ok));
+        pg::CivCommTargetState civ_empty = civ_ok;
+        civ_empty.civ_has_cities = false;
+        CHECK(pg::should_close_civ_comm(civ_empty));
+        pg::CivCommTargetState civ_gone = civ_ok;
+        civ_gone.civ_listed = false;
+        CHECK(pg::should_close_civ_comm(civ_gone));
+        pg::CivCommTargetState city_ok = civ_ok;
+        city_ok.has_city = true;
+        city_ok.city_listed = true;
+        city_ok.city_owner_changed = false;
+        CHECK(!pg::should_close_civ_comm(city_ok));
+        pg::CivCommTargetState city_stolen = city_ok;
+        city_stolen.city_owner_changed = true;
+        CHECK(pg::should_close_civ_comm(city_stolen));
+        // Untracked / unknown pointers fail open rather than closing live Civ screens on frame 2
+        CHECK(!pg::should_close_civ_comm(pg::CivCommTargetState{}));
     }
     if (g_fail) {
         printf("core_tests: %d FAILED\n", g_fail);

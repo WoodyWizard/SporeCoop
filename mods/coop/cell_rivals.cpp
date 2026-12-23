@@ -16,6 +16,7 @@
 namespace coop_core {
 void feed(const std::string& s);
 void dna_credit_guest_bonus(uint8_t pid, float amt); // dna.cpp (BUG-1771 EARLY-01)
+uint32_t peer_mode(uint8_t id);
 }
 
 namespace cellsync {
@@ -48,6 +49,7 @@ extern bool scale_solo_active();
 extern float last_host_scale();
 extern void note_avatar_hurt();
 extern bool set_food_preserve_dna(int food);
+extern bool cell_singletons_ready();
 
 struct RivalPlayer {
     int32_t food = 0;
@@ -58,6 +60,9 @@ struct RivalPlayer {
     std::optional<int32_t> spent; // BUG-1771 (EARLY-02): saved spent Cell DNA so rejoin does not refund spent DNA
     float scale = 0.f;  // BUG-1807 (GD-05): live world_scale reported by peer for symmetric scale guard
     bool reported = false;
+    double prog_last_at = 0.0;
+    double food_budget = 160.0;
+    double parts_budget = 2.0;
     cell_rivals_logic::RollbackTracker rollback;
     cell_rivals_logic::EqualRestore equal_restore;
 };
@@ -118,6 +123,8 @@ static int32_t g_queued_creature_dna = 0;
 static int32_t g_paid_creature_dna = 0;
 static cell_rivals_logic::DraftPayoutLedger g_payout_ledger;
 static double g_war_pvp_last_hit[rivals::kMaxPlayers] = {};
+static double g_last_pvp_hit_to[rivals::kMaxPlayers][rivals::kMaxPlayers] = {}; // host: [killer][victim] last valid hit time
+static double g_last_pvp_kill_at[rivals::kMaxPlayers] = {};                     // host: per-victim kill rate limit
 static cell_logic::HostPvpCooldown g_rivals_host_pvp_cd; // BUG-1705 (CELL-03): Host per-(from, victim) cooldown
 static cell_rivals_logic::PvpMeatLimiter g_pvp_meat_limiter; // BUG-1807 (GD-24): per-(killer, victim) meat drop diminishing returns
 static double g_last_war_hint_at = 0.0;
@@ -132,6 +139,9 @@ static void rivals_reset_world(bool clear_payouts)
         g_last_restore_tx[i] = -100.0;
         g_host_prog_dirty[i] = false;
         g_war_pvp_last_hit[i] = 0.0;
+        g_last_pvp_kill_at[i] = 0.0;
+        for (int j = 0; j < rivals::kMaxPlayers; j++)
+            g_last_pvp_hit_to[i][j] = 0.0;
     }
     g_rivals_host_pvp_cd.clear();
     g_pvp_meat_limiter.clear();
@@ -674,12 +684,12 @@ static void apply_rivals_pvp_damage(uint8_t attacker, int dmg, int type)
     g_n.damage_taken += std::min(old, dmg);
     if (hp > 0) {
         F<int>(a, kHp) = hp;
-        if (a_Rollover && F<uint32_t>(a, 0x248))
+        if (cell_singletons_ready() && a_Rollover && F<uint32_t>(a, 0x248))
             skg::cdecl_call<void>(a_Rollover, a, old);
         uint32_t att_idx = 0;
         uint32_t att_res = (uint32_t)(uintptr_t)F<void*>(a, kRes);
         if (attacker < 8) {
-            if (uint8_t* att = puppet_cell(attacker)) {
+            if (uint8_t* att = puppet_cell(attacker); att && skg::readable(att, kRes + 4)) {
                 att_idx = F<uint32_t>(att, 0);
                 att_res = (uint32_t)(uintptr_t)F<void*>(att, kRes);
             }
@@ -752,6 +762,8 @@ bool rivals_send_pvp_hit(int target_id, int dmg, int type, bool bypass_cooldown)
     uint8_t dest = is_host() ? (uint8_t)target_id : (uint8_t)0;
     if (!rivals::send_faction_to(dest, rivals::Stage::Cell, wire::rivals_faction::SK_PVP_HIT, w))
         return false;
+    if (is_host() && target_id >= 0 && target_id < rivals::kMaxPlayers)
+        g_last_pvp_hit_to[0][target_id] = now;
     g_rv.pvp_out++;
     g_n.pvp_out++;
     trace::ev("pvp", "rivals sent", "war cell hit %u -> %d dmg=%d type=%d", (unsigned)me, target_id, d, type);
@@ -880,11 +892,13 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
         return;
     using namespace cell_rivals_logic;
     if (subkind == wire::rivals_faction::SK_PROGRESS) {
-        if (!is_host() || !rivals::valid_player(from) || from == 0 || !rivals_active())
+        if (!is_host() || !rivals::valid_player(from) || from == 0 || !rivals_active() ||
+            own_world::peer_elsewhere(from))
             return;
         ProgressMsg pm{};
         if (!read_progress(r, pm))
             return;
+        pm.parts_mask &= kValidPartsMask;
         // BUG-1771 (EARLY-02) / BUG-1807 (GD-05): optional trailing spent DNA and live world_scale
         auto pm_spent = read_progress_spent(r);
         float pm_scale = 0.f;
@@ -909,6 +923,93 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
             reloaded = rp.rollback.observe_world(r.left() >= 4 ? r.u32() : 0);
             if (!rp.rollback.accept(applied, now))
                 return;
+        }
+        // Validate plausible food and part progression against elapsed play time so a peer cannot jump 0 -> 1000
+        // food or claim an instant full parts mask on second 0, while preserving legitimate rejoins and eating streaks.
+        {
+            int32_t host_food = g_rp[0].reported ? g_rp[0].food : 0;
+            if (!g_rp[0].reported) {
+                int hf = 0;
+                if (food_total(hf))
+                    host_food = hf;
+            }
+            uint16_t host_parts = g_rp[0].reported ? (uint16_t)(g_rp[0].parts_mask & kValidPartsMask) : 0u;
+            if (!g_rp[0].reported) {
+                if (int* st = part_states())
+                    host_parts = (uint16_t)(mask_from_states(st) & kValidPartsMask);
+            }
+            const SavedCellEntry* pre_saved =
+                (g_fix_cell_rejoin_progress && !pkey.empty()) ? g_saved_prog.find(pkey) : nullptr;
+            int32_t saved_food = pre_saved ? pre_saved->food : 0;
+            uint16_t saved_parts = pre_saved ? (uint16_t)(pre_saved->parts_mask & kValidPartsMask) : 0u;
+
+            const bool first_prog = !rp.reported || reloaded;
+            if (first_prog) {
+                int32_t init_food_cap = std::clamp(std::max(host_food, saved_food) + 120, 120, kMaxFood);
+                bool food_clamped = pm.food > init_food_cap;
+                if (food_clamped) {
+                    if (H && M)
+                        H->log(M, SK_WARN,
+                               "cell_rivals: clamped implausible initial food from player %u (%d -> %d, host=%d saved=%d)",
+                               (unsigned)from, (int)pm.food, (int)init_food_cap, (int)host_food, (int)saved_food);
+                    pm.food = init_food_cap;
+                }
+                rp.food_budget = food_clamped ? 0.0 : 160.0;
+
+                uint16_t base_parts = (uint16_t)((host_parts | saved_parts) & kValidPartsMask);
+                uint16_t extra_parts = (uint16_t)(pm.parts_mask & ~base_parts);
+                if (popcount16(extra_parts) > 3) {
+                    if (H && M)
+                        H->log(M, SK_WARN,
+                               "cell_rivals: rejected implausible initial parts_mask 0x%04X from player %u (base=0x%04X)",
+                               (unsigned)pm.parts_mask, (unsigned)from, (unsigned)base_parts);
+                    pm.parts_mask = base_parts;
+                    rp.parts_budget = 0.0;
+                } else {
+                    rp.parts_budget = 2.0;
+                }
+                rp.prog_last_at = now;
+            } else {
+                double dt = (rp.prog_last_at > 0.0 && now >= rp.prog_last_at)
+                                ? std::min(now - rp.prog_last_at, 30.0)
+                                : 0.0;
+                rp.prog_last_at = now;
+                rp.food_budget = std::min(160.0, rp.food_budget + dt * 45.0);
+                rp.parts_budget = std::min(3.0, rp.parts_budget + dt * 0.5);
+
+                if (pm.food > rp.food) {
+                    int32_t delta = pm.food - rp.food;
+                    int32_t allow = std::max<int32_t>(0, (int32_t)std::floor(rp.food_budget));
+                    if (delta > allow) {
+                        pm.food = rp.food + allow;
+                        rp.food_budget = std::max(0.0, rp.food_budget - (double)allow);
+                    } else {
+                        rp.food_budget = std::max(0.0, rp.food_budget - (double)delta);
+                    }
+                }
+                uint16_t added_parts = (uint16_t)(pm.parts_mask & ~rp.parts_mask);
+                int n_added = (int)popcount16(added_parts);
+                if (n_added > 0) {
+                    int allow_p = std::max(0, (int)std::floor(rp.parts_budget));
+                    if (n_added > allow_p) {
+                        uint16_t keep = (uint16_t)(pm.parts_mask & rp.parts_mask);
+                        int taken = 0;
+                        for (int bit = 2; bit <= 11 && taken < allow_p; ++bit) {
+                            uint16_t b = (uint16_t)(1u << bit);
+                            if (added_parts & b) {
+                                keep |= b;
+                                taken++;
+                            }
+                        }
+                        pm.parts_mask = keep;
+                        rp.parts_budget = std::max(0.0, rp.parts_budget - (double)taken);
+                    } else {
+                        rp.parts_budget = std::max(0.0, rp.parts_budget - (double)n_added);
+                    }
+                }
+            }
+            if (pm.plant > pm.food)
+                pm.plant = pm.food;
         }
         // BUG-1603: keep a 45 s post-join restore window so a rejoining guest that reports its old local food BEFORE
         // finishing the host save reload still gets its saved food & parts restored right after the save loads.
@@ -1006,6 +1107,13 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
                 att_scale = sc;
         }
         if (is_host()) {
+            if (own_world::peer_elsewhere(from) || coop_core::peer_mode(from) != modes::kCell) {
+                g_rv.pvp_blocked++;
+                g_n.pvp_refused++;
+                trace::ev("pvp", "rivals refused", "from %u -> %u dmg=%u (attacker not in host Cell)", (unsigned)from,
+                          (unsigned)hm.victim, (unsigned)hm.dmg);
+                return;
+            }
             bool vic_present = hm.victim > 0 && net::is_player(*C.sess, hm.victim);
             bool war = rivals::at_war(from, hm.victim);
             auto act = route_war_pvp_hit(rivals_active(), war, from, hm.attacker, hm.victim, vic_present);
@@ -1028,6 +1136,46 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
                           (unsigned)hm.victim, (unsigned)hm.dmg);
                 return;
             }
+            if (act == WarHitAction::HurtHost && !in_cell()) {
+                g_rv.pvp_blocked++;
+                g_n.pvp_refused++;
+                return;
+            }
+            if (in_cell()) {
+                uint8_t* att_pc = puppet_cell(from);
+                uint8_t* vic_c = (act == WarHitAction::HurtHost) ? avatar() : puppet_cell(hm.victim);
+                if (!att_pc || !vic_c || guest_knocked_out(from) ||
+                    F<uint8_t>(att_pc, kDead) || F<uint8_t>(att_pc, kDying) ||
+                    F<uint8_t>(vic_c, kDead) || F<uint8_t>(vic_c, kDying)) {
+                    g_rv.pvp_blocked++;
+                    g_n.pvp_refused++;
+                    trace::ev("pvp", "rivals refused", "from %u -> %u dmg=%u (missing/dead cell)", (unsigned)from,
+                              (unsigned)hm.victim, (unsigned)hm.dmg);
+                    return;
+                }
+                net::Vec3 ap = pos_of(att_pc);
+                net::Vec3 vp = pos_of(vic_c);
+                float ra = F<float>(att_pc, kSize);
+                float rv = F<float>(vic_c, kSize);
+                ra = (std::isfinite(ra) && ra > 0.f) ? std::min(ra, 50.f) : 1.f;
+                rv = (std::isfinite(rv) && rv > 0.f) ? std::min(rv, 50.f) : 1.f;
+                float max_dist = (hm.type == 1) ? std::max(65.f, (ra + rv) * 4.0f + 30.f)
+                                                : std::max(30.f, (ra + rv) * 4.0f + 15.f);
+                float dist = net::dist(ap, vp);
+                if (!std::isfinite(ap.x) || !std::isfinite(ap.y) || !std::isfinite(ap.z) ||
+                    !std::isfinite(vp.x) || !std::isfinite(vp.y) || !std::isfinite(vp.z) ||
+                    !std::isfinite(dist) || dist > max_dist) {
+                    g_rv.pvp_blocked++;
+                    g_n.pvp_refused++;
+                    trace::ev("pvp", "rivals refused", "from %u -> %u dmg=%u (dist=%.1f > %.1f)", (unsigned)from,
+                              (unsigned)hm.victim, (unsigned)hm.dmg, dist, max_dist);
+                    return;
+                }
+            } else if (own_world::peer_elsewhere(hm.victim) || coop_core::peer_mode(hm.victim) != modes::kCell) {
+                g_rv.pvp_blocked++;
+                g_n.pvp_refused++;
+                return;
+            }
             if (!g_rivals_host_pvp_cd.ready_and_stamp(from, hm.victim, now)) {
                 g_rv.pvp_blocked++;
                 g_n.pvp_refused++;
@@ -1046,6 +1194,7 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
                 if (std::isfinite(relay_sc) && relay_sc > 1e-6f && relay_sc < 1e9f)
                     w.f32(relay_sc);
                 if (rivals::send_faction_to(hm.victim, rivals::Stage::Cell, wire::rivals_faction::SK_PVP_HIT, w)) {
+                    g_last_pvp_hit_to[from][hm.victim] = now;
                     g_rv.pvp_relayed++;
                     g_n.pvp_relayed++;
                 }
@@ -1075,19 +1224,55 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
         return;
     }
     if (subkind == kSubPvpKill) {
-        if (!is_host() || !rivals_active() || from == 0 || !rivals::valid_player(from))
+        if (!is_host() || !rivals_active() || from == 0 || !rivals::valid_player(from) ||
+            own_world::peer_elsewhere(from))
             return;
         PvpKillMsg km{};
         if (!read_pvp_kill(r, km) || km.killer == from)
             return;
-        if (!rivals::at_war(km.killer, from)) {
+        if (!rivals::at_war(km.killer, from) || (km.killer != 0 && !net::is_player(*C.sess, km.killer))) {
             g_rv.pvp_blocked++;
             return;
         }
+        double now = H ? H->time_seconds() : 0.0;
+        if (g_last_pvp_kill_at[from] > 0.0 && (now - g_last_pvp_kill_at[from]) >= 0.0 &&
+            (now - g_last_pvp_kill_at[from]) < 5.0) {
+            g_rv.pvp_blocked++;
+            return;
+        }
+        double hit_at = g_last_pvp_hit_to[km.killer][from];
+        bool recent_hit = hit_at > 0.0 && (now - hit_at) >= 0.0 && (now - hit_at) <= 10.0;
+        uint8_t* pc = in_cell() ? puppet_cell(from) : nullptr;
+        bool vic_dead_or_dying = pc && (F<uint8_t>(pc, kDying) || F<uint8_t>(pc, kDead) || F<int>(pc, kHp) <= 0);
+        bool near_killer_cloud = false;
+        if (!recent_hit && !vic_dead_or_dying && pc) {
+            net::Vec3 pp = pos_of(pc);
+            if (std::isfinite(pp.x) && std::isfinite(pp.y) && std::isfinite(pp.z)) {
+                for_each_cell([&](uint8_t* c, uint32_t idx) {
+                    if (near_killer_cloud || !F<uint8_t>(c, 0x110) || F<uint8_t>(c, kDead) || F<uint8_t>(c, kDying))
+                        return;
+                    auto it = g_partner_clouds.find(idx);
+                    uint8_t owner = (it != g_partner_clouds.end()) ? it->second : (uint8_t)0;
+                    if (owner != km.killer)
+                        return;
+                    float d = net::dist(pos_of(c), pp);
+                    if (std::isfinite(d) && d <= 25.f)
+                        near_killer_cloud = true;
+                });
+            }
+        }
+        if (!recent_hit && !vic_dead_or_dying && !near_killer_cloud) {
+            g_rv.pvp_blocked++;
+            trace::ev("pvp", "rivals kill refused", "victim %u claimed kill by %u without recent hit or death",
+                      (unsigned)from, (unsigned)km.killer);
+            return;
+        }
+        g_last_pvp_kill_at[from] = now;
+        g_last_pvp_hit_to[km.killer][from] = 0.0;
         if (km.scale > 1e-6f)
             g_rp[from].scale = km.scale;
         net::Vec3 drop_pos{km.x, km.y, km.z};
-        if (uint8_t* pc = puppet_cell(from)) {
+        if (pc) {
             net::Vec3 pp = pos_of(pc);
             if (std::isfinite(pp.x) && std::isfinite(pp.y) && std::isfinite(pp.z))
                 drop_pos = pp;
@@ -1401,6 +1586,11 @@ void rivals_on_player_leave(int id)
         g_last_restore_tx[id] = -100.0;
         g_host_prog_dirty[id] = false;
         g_war_pvp_last_hit[id] = 0.0;
+        g_last_pvp_kill_at[id] = 0.0;
+        for (int j = 0; j < rivals::kMaxPlayers; j++) {
+            g_last_pvp_hit_to[id][j] = 0.0;
+            g_last_pvp_hit_to[j][id] = 0.0;
+        }
     }
 }
 

@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <vector>
 
+#include "call_guard.h"
 #include "coop_state.h"
 #include "fixes.h"
 #include "game.h"
@@ -65,23 +66,49 @@ static bool local_ufo_dead(void* u)
     return st == 2 || (mh > 0.0f && hp <= 0.0f);
 }
 
-// Thread-local caller-context depths (zero return-address fragility across Spore builds).
-static thread_local int t_in_planner_enter = 0;
-static thread_local int t_in_planner_op = 0;
-static thread_local int t_in_suppressed_resume = 0;
-static thread_local int t_in_sporepedia_open = 0;
-static thread_local int t_in_gameplay_ui = 0;
-static thread_local int t_in_save_game = 0;
+// Main-thread caller-context depths registered with CALL_GUARD_DEPTH so Win32 SEH unwinds never leak them.
+static int g_in_planner_enter = 0;
+static int g_in_planner_op = 0;
+static int g_in_suppressed_resume = 0;
+static int g_in_sporepedia_open = 0;
+static int g_in_gameplay_ui = 0;
+static int g_in_save_game = 0;
+CALL_GUARD_DEPTH("pause_guard.planner_enter", g_in_planner_enter);
+CALL_GUARD_DEPTH("pause_guard.planner_op", g_in_planner_op);
+CALL_GUARD_DEPTH("pause_guard.suppressed_resume", g_in_suppressed_resume);
+CALL_GUARD_DEPTH("pause_guard.sporepedia_open", g_in_sporepedia_open);
+CALL_GUARD_DEPTH("pause_guard.gameplay_ui", g_in_gameplay_ui);
+CALL_GUARD_DEPTH("pause_guard.save_game", g_in_save_game);
 
 // Live Comm Screen tracking (for auto-closing before null-deref if target dies or UFO leaves planet).
 struct CommWatch {
     bool active = false;
+    void* ev = nullptr;       // active cCommEvent* (switching events resets watch cleanly)
     int type = -1;            // 0 = Space, 1 = Civ
-    uint32_t pol = 0;
-    void* city = nullptr;
+    uint32_t pol = 0xFFFFFFFFu;
+    void* civ = nullptr;      // Civ comm speaker cCivilization*
+    void* city = nullptr;     // Civ comm speaker cCity*
+    uint32_t city_pol = 0;    // speaker cCity mPoliticalID (+0x30) when comm opened
     void* start_planet = nullptr;
 };
 static CommWatch g_comm_watch;
+
+struct PendingPlannerClose {
+    bool pending = false;
+    void* ed = nullptr;
+    void* comm = nullptr;
+    const char* why = "";
+    bool notify_user = false;
+};
+static PendingPlannerClose g_pending_planner_close;
+
+struct PendingCommClose {
+    bool pending = false;
+    void* ev = nullptr;
+    const char* why = "";
+    bool notify_user = false;
+};
+static PendingCommClose g_pending_comm_close;
 
 static uint32_t g_planner_auto_closed = 0;
 static uint32_t g_comm_auto_closed = 0;
@@ -123,15 +150,31 @@ constexpr uintptr_t kEdDisplaced = 0xC8;
 constexpr uintptr_t kEdMovedAnchor = 0x118;
 constexpr uintptr_t kEdMovedSize = 0x128;
 constexpr uint32_t kCityType = 0xEE9B2232u;
-constexpr uintptr_t kCityPol = 0x0C;
+constexpr uint32_t kCivNoun = 0x018C816Au;
+constexpr uint32_t kCityNoun = 0x018C43E8u;
+constexpr uintptr_t kCityPol = 0x30;   // cGameData::mPoliticalID (verified in civ_internal.h:69, game.h:338)
+constexpr uintptr_t kCityCiv = 0x590;  // cCity::mpCivilization (verified in civ_internal.h:70)
+constexpr uintptr_t kCivCities = 0x9C; // cCivilization::mCities eastl::vector<cCity*> (verified in civ_internal.h:74)
 constexpr uintptr_t kSpatialOff = 0x34;
 
-void push_planner_op() { t_in_planner_op++; }
-void pop_planner_op() { if (t_in_planner_op > 0) t_in_planner_op--; }
-void push_gameplay_ui() { t_in_gameplay_ui++; }
-void pop_gameplay_ui() { if (t_in_gameplay_ui > 0) t_in_gameplay_ui--; }
-void push_save_game() { t_in_save_game++; }
-void pop_save_game() { if (t_in_save_game > 0) t_in_save_game--; }
+void push_planner_op() { g_in_planner_op++; }
+void pop_planner_op()
+{
+    if (!callguard::unwound(&g_in_planner_op) && g_in_planner_op > 0)
+        g_in_planner_op--;
+}
+void push_gameplay_ui() { g_in_gameplay_ui++; }
+void pop_gameplay_ui()
+{
+    if (!callguard::unwound(&g_in_gameplay_ui) && g_in_gameplay_ui > 0)
+        g_in_gameplay_ui--;
+}
+void push_save_game() { g_in_save_game++; }
+void pop_save_game()
+{
+    if (!callguard::unwound(&g_in_save_game) && g_in_save_game > 0)
+        g_in_save_game--;
+}
 
 bool no_mp_pause_enabled() { return g_no_mp_pause_fix; }
 int suppressed_of(uint32_t reason) { return g_tracker.suppressed_of(reason); }
@@ -166,13 +209,31 @@ static void* active_comm_mgr()
     return skg::thiscall<bool>(a_CommActive, cm) ? cm : nullptr;
 }
 
+static bool civ_has_cities(void* civ)
+{
+    if (!civ || !skg::readable(civ, kCivCities + 8))
+        return false;
+    void** b = skg::field<void**>(civ, kCivCities);
+    void** e = skg::field<void**>(civ, kCivCities + 4);
+    if (!b || !e || e <= b)
+        return false;
+    size_t n = std::min<size_t>((size_t)(e - b), 512u);
+    if (!skg::readable(b, n * sizeof(void*)))
+        return false;
+    for (size_t i = 0; i < n; ++i) {
+        if (b[i] && game::listed(b[i], kCityNoun))
+            return true;
+    }
+    return false;
+}
+
 static bool safe_exit_planner(void* ed, const char* why, bool notify_user)
 {
     if (!ed || !o_CommEdExit || !skg::readable(ed, kEdCommunity + 4))
         return false;
     if (!skg::field<void*>(ed, kEdCommunity))
         return false;
-    if (t_in_planner_op > 0)
+    if (g_in_planner_op > 0)
         return false;
     g_planner_auto_closed++;
     if (H && M)
@@ -180,9 +241,8 @@ static bool safe_exit_planner(void* ed, const char* why, bool notify_user)
                g_planner_auto_closed);
     {
         ScopedPlannerOp op;
-        t_in_suppressed_resume++;
+        callguard::Depth sup_res(g_in_suppressed_resume);
         o_CommEdExit(ed, 0, 1);
-        t_in_suppressed_resume--;
     }
     if (notify_user && H)
         coop_core::feed(i18n::tr("City/Village Planner closed: target changed during live gameplay",
@@ -199,13 +259,63 @@ static bool safe_close_comm(void* cm, const char* why, bool notify_user)
     if (H && M)
         H->log(M, SK_INFO, "pause_guard: safely closing live Comm Screen (%s, BUG-2034, #%u)", why,
                g_comm_auto_closed);
-    t_in_suppressed_resume++;
-    skg::thiscall<void>(a_CommClose, cm);
-    t_in_suppressed_resume--;
+    {
+        callguard::Depth sup_res(g_in_suppressed_resume);
+        skg::thiscall<void>(a_CommClose, cm);
+    }
     if (notify_user && H)
         coop_core::feed(i18n::tr("Diplomacy screen closed: speaker is no longer available",
                                  "Окно дипломатии закрыто: собеседник больше недоступен"));
     return true;
+}
+
+static void deferred_exit_planner_task(void*)
+{
+    PendingPlannerClose req = g_pending_planner_close;
+    g_pending_planner_close = {};
+    if (!req.pending || !mp_session_active() || g_in_planner_op > 0)
+        return;
+    void* ed = active_planner();
+    if (!ed || ed != req.ed)
+        return;
+    void* comm = skg::field<void*>(ed, kEdCommunity);
+    if (!comm || comm != req.comm)
+        return;
+    safe_exit_planner(ed, req.why, req.notify_user);
+}
+
+static void defer_exit_planner(void* ed, const char* why, bool notify_user)
+{
+    if (!ed || !H || !H->run_outside_frame || g_pending_planner_close.pending)
+        return;
+    void* comm = skg::readable(ed, kEdCommunity + 4) ? skg::field<void*>(ed, kEdCommunity) : nullptr;
+    if (!comm)
+        return;
+    g_pending_planner_close = {true, ed, comm, why, notify_user};
+    H->run_outside_frame(deferred_exit_planner_task, nullptr);
+}
+
+static void deferred_close_comm_task(void*)
+{
+    PendingCommClose req = g_pending_comm_close;
+    g_pending_comm_close = {};
+    if (!req.pending || !mp_session_active())
+        return;
+    void* cm = active_comm_mgr();
+    if (!cm)
+        return;
+    void* ev = skg::field<void*>(cm, 0x20);
+    if (!ev || ev != req.ev || !g_comm_watch.active || g_comm_watch.ev != ev)
+        return;
+    safe_close_comm(cm, req.why, req.notify_user);
+}
+
+static void defer_close_comm(void* ev, const char* why, bool notify_user)
+{
+    if (!ev || !H || !H->run_outside_frame || g_pending_comm_close.pending)
+        return;
+    g_pending_comm_close = {true, ev, why, notify_user};
+    H->run_outside_frame(deferred_close_comm_task, nullptr);
 }
 
 static bool spatial_matches_obj(void* sp, void* obj)
@@ -285,7 +395,7 @@ void before_object_destroyed(void* obj)
 {
     if (!obj || !mp_session_active() || !game::on_main())
         return;
-    if (t_in_planner_op == 0) {
+    if (g_in_planner_op == 0) {
         if (void* ed = active_planner()) {
             if (planner_references_object(ed, obj))
                 safe_exit_planner(ed, "referenced object destroyed", true);
@@ -294,7 +404,9 @@ void before_object_destroyed(void* obj)
     if (void* cm = active_comm_mgr()) {
         void* ev = skg::field<void*>(cm, 0x20);
         if (ev && skg::readable(ev, 0x2C)) {
-            if (skg::field<void*>(ev, 0x20) == obj || skg::field<void*>(ev, 0x28) == obj)
+            bool watch_match = g_comm_watch.active && g_comm_watch.ev == ev &&
+                               (g_comm_watch.civ == obj || g_comm_watch.city == obj);
+            if (skg::field<void*>(ev, 0x20) == obj || skg::field<void*>(ev, 0x28) == obj || watch_match)
                 safe_close_comm(cm, "speaking city/civ destroyed", true);
         }
     }
@@ -304,7 +416,7 @@ void before_city_owner_change(void* city)
 {
     if (!city || !mp_session_active() || !game::on_main())
         return;
-    if (t_in_planner_op == 0) {
+    if (g_in_planner_op == 0) {
         if (void* ed = active_planner()) {
             void* comm = skg::field<void*>(ed, kEdCommunity);
             if (comm == city || (comm && game::cast(comm, kCityType) == city))
@@ -313,8 +425,11 @@ void before_city_owner_change(void* city)
     }
     if (void* cm = active_comm_mgr()) {
         void* ev = skg::field<void*>(cm, 0x20);
-        if (ev && skg::readable(ev, 0x24) && skg::field<void*>(ev, 0x20) == city)
-            safe_close_comm(cm, "speaking city owner changed", true);
+        if (ev && skg::readable(ev, 0x2C)) {
+            bool watch_match = g_comm_watch.active && g_comm_watch.ev == ev && g_comm_watch.city == city;
+            if (skg::field<void*>(ev, 0x20) == city || watch_match)
+                safe_close_comm(cm, "speaking city owner changed", true);
+        }
     }
 }
 
@@ -325,10 +440,10 @@ static PauseContext current_ctx()
     ctx.mp_active = mp_session_active();
     ctx.leaving_stage = game::leaving_stage();
     ctx.in_menu_or_load = (m == modes::kMenu || m == modes::kLoad || m == modes::kEditor || m == modes::kEdit);
-    ctx.in_planner_enter = t_in_planner_enter > 0;
-    ctx.in_sporepedia_open = t_in_sporepedia_open > 0;
-    ctx.in_gameplay_ui = t_in_gameplay_ui > 0;
-    ctx.in_save_game = t_in_save_game > 0;
+    ctx.in_planner_enter = g_in_planner_enter > 0;
+    ctx.in_sporepedia_open = g_in_sporepedia_open > 0;
+    ctx.in_gameplay_ui = g_in_gameplay_ui > 0;
+    ctx.in_save_game = g_in_save_game > 0;
     return ctx;
 }
 
@@ -360,7 +475,7 @@ static int SK_THISCALL h_TimeResume(void* tm, uint32_t reason)
 {
     uintptr_t ret = (uintptr_t)__builtin_return_address(0);
     int cur = real_pause_count(tm, reason);
-    bool sup_owner = t_in_suppressed_resume > 0;
+    bool sup_owner = g_in_suppressed_resume > 0;
     if (g_tracker.on_resume(reason, cur, sup_owner) == Action::Suppress) {
         if (g_trace && H && M)
             H->log(M, SK_INFO, "pauses: Resume(%08X) SUPPRESSED (real=%d sup=%d owner=%d) from %08X (BUG-2034)", reason,
@@ -400,18 +515,15 @@ static uint8_t SK_THISCALL h_GlobalUiMsg(void* self, uint32_t msgId, void* msg)
 {
     constexpr uint32_t kMsgSporepediaOpen = 0x539A4CEu;
     constexpr uint32_t kMsgSporepediaClose = 0x539A4CFu;
-    bool open_sp = (msgId == kMsgSporepediaOpen && msg == nullptr);
-    bool close_sp = (msgId == kMsgSporepediaClose && msg == nullptr);
-    if (open_sp)
-        t_in_sporepedia_open++;
-    if (close_sp)
-        t_in_suppressed_resume++;
-    uint8_t r = o_GlobalUiMsg(self, msgId, msg);
-    if (open_sp && t_in_sporepedia_open > 0)
-        t_in_sporepedia_open--;
-    if (close_sp && t_in_suppressed_resume > 0)
-        t_in_suppressed_resume--;
-    return r;
+    if (msgId == kMsgSporepediaOpen && msg == nullptr) {
+        callguard::Depth open_sp(g_in_sporepedia_open);
+        return o_GlobalUiMsg(self, msgId, msg);
+    }
+    if (msgId == kMsgSporepediaClose && msg == nullptr) {
+        callguard::Depth close_sp(g_in_suppressed_resume);
+        return o_GlobalUiMsg(self, msgId, msg);
+    }
+    return o_GlobalUiMsg(self, msgId, msg);
 }
 
 static void __cdecl h_CellSetPauseBit(uint32_t bit, uint8_t set)
@@ -428,26 +540,16 @@ static void __cdecl h_CellSetPauseBit(uint32_t bit, uint8_t set)
 
 static uintptr_t SK_THISCALL h_CommEdEnter(void* ed, void* comm, uint8_t flag)
 {
-    t_in_planner_enter++;
-    t_in_planner_op++;
-    uintptr_t r = o_CommEdEnter(ed, comm, flag);
-    if (t_in_planner_op > 0)
-        t_in_planner_op--;
-    if (t_in_planner_enter > 0)
-        t_in_planner_enter--;
-    return r;
+    callguard::Depth enter_d(g_in_planner_enter);
+    callguard::Depth op_d(g_in_planner_op);
+    return o_CommEdEnter(ed, comm, flag);
 }
 
 static uintptr_t SK_THISCALL h_CommEdExit(void* ed, int a1, uint8_t a2)
 {
-    t_in_planner_op++;
-    t_in_suppressed_resume++;
-    uintptr_t r = o_CommEdExit(ed, a1, a2);
-    if (t_in_suppressed_resume > 0)
-        t_in_suppressed_resume--;
-    if (t_in_planner_op > 0)
-        t_in_planner_op--;
-    return r;
+    callguard::Depth op_d(g_in_planner_op);
+    callguard::Depth sup_d(g_in_suppressed_resume);
+    return o_CommEdExit(ed, a1, a2);
 }
 
 static void SK_THISCALL h_ShowSpecBox(void* city)
@@ -458,7 +560,7 @@ static void SK_THISCALL h_ShowSpecBox(void* city)
 
 static void SK_THISCALL h_DestroyBuilding(void* city, void* building)
 {
-    if (mp_session_active() && game::on_main() && t_in_planner_op == 0 && city) {
+    if (mp_session_active() && game::on_main() && g_in_planner_op == 0 && city) {
         if (void* ed = active_planner()) {
             void* comm = skg::field<void*>(ed, kEdCommunity);
             if (comm == city || (comm && game::cast(comm, kCityType) == city))
@@ -470,7 +572,7 @@ static void SK_THISCALL h_DestroyBuilding(void* city, void* building)
 
 static void SK_THISCALL h_RemoveTurret(void* city, void* turret, uint8_t quiet)
 {
-    if (mp_session_active() && game::on_main() && t_in_planner_op == 0 && city) {
+    if (mp_session_active() && game::on_main() && g_in_planner_op == 0 && city) {
         if (void* ed = active_planner()) {
             void* comm = skg::field<void*>(ed, kEdCommunity);
             if (comm == city || (comm && game::cast(comm, kCityType) == city))
@@ -495,17 +597,18 @@ static void check_live_overlays(double)
     }
 
     // 1. Live Space / Civ Planner health check (UFO death / planet leave / destroyed city).
-    if (void* ed = active_planner(); ed && t_in_planner_op == 0) {
+    // Note: tick() runs inside Present(), so defer cCommunityEditor::Exit via run_outside_frame.
+    if (void* ed = active_planner(); ed && g_in_planner_op == 0) {
         void* comm = skg::field<void*>(ed, kEdCommunity);
         if (m == modes::kSpace) {
             void* ufo = local_player_ufo();
             void* planet = a_ActivePlanet ? skg::cdecl_call<void*>(a_ActivePlanet) : nullptr;
             bool ufo_dead = local_ufo_dead(ufo);
             if (!planet || ufo_dead || (comm && !game::listed(comm)))
-                safe_exit_planner(ed, !planet ? "left planet" : ufo_dead ? "UFO destroyed" : "colony gone", true);
+                defer_exit_planner(ed, !planet ? "left planet" : ufo_dead ? "UFO destroyed" : "colony gone", true);
         } else if (m == modes::kCiv) {
             if (comm && !game::listed(comm))
-                safe_exit_planner(ed, "edited city no longer listed", true);
+                defer_exit_planner(ed, "edited city no longer listed", true);
         }
     }
 
@@ -522,19 +625,74 @@ static void check_live_overlays(double)
     }
     int type = skg::field<int>(ev, 0x0C);
     uint32_t pol = skg::field<uint32_t>(ev, 0x18);
-    void* city = skg::field<void*>(ev, 0x20);
+    void* ev_city = skg::field<void*>(ev, 0x20);
+    void* ev_civ = skg::field<void*>(ev, 0x28);
     void* cur_planet = (m == modes::kSpace && a_ActivePlanet) ? skg::cdecl_call<void*>(a_ActivePlanet) : nullptr;
-    if (!g_comm_watch.active) {
-        g_comm_watch = {true, type, pol, city, cur_planet};
+    if (!g_comm_watch.active || g_comm_watch.ev != ev) {
+        void* civ_obj = nullptr;
+        void* city_obj = nullptr;
+        uint32_t city_pol = 0;
+        if (m == modes::kCiv && type == 1) {
+            // CreateCivCommEvent (0x00AEB1C0) never writes [ev+0x18] (it stays 0xFFFFFFFF from cCommEvent ctor);
+            // resolve speaker from [ev+0x28] (cCivilization*) and/or [ev+0x20] (cCity*).
+            if (ev_civ && game::listed(ev_civ, kCivNoun))
+                civ_obj = ev_civ;
+            else if (ev_civ && game::listed(ev_civ, kCityNoun))
+                city_obj = ev_civ;
+
+            if (ev_city && game::listed(ev_city, kCityNoun)) {
+                city_obj = ev_city;
+            } else if (!civ_obj && ev_city && game::listed(ev_city, kCivNoun)) {
+                civ_obj = ev_city;
+            }
+
+            if (city_obj) {
+                if (skg::readable(city_obj, kCityPol + 4))
+                    city_pol = skg::field<uint32_t>(city_obj, kCityPol);
+                if (!civ_obj && skg::readable(city_obj, kCityCiv + 4)) {
+                    void* cc = skg::field<void*>(city_obj, kCityCiv);
+                    if (cc && game::listed(cc, kCivNoun))
+                        civ_obj = cc;
+                }
+                if (!civ_obj && city_pol != 0u && city_pol != 0xFFFFFFFFu && a_GetCivByPol) {
+                    if (void* nm = game::noun_manager()) {
+                        void* cc = skg::thiscall<void*>(a_GetCivByPol, nm, city_pol);
+                        if (cc && game::listed(cc, kCivNoun))
+                            civ_obj = cc;
+                    }
+                }
+            }
+            if (!civ_obj && !city_obj && pol != 0xFFFFFFFFu && pol != 0u && a_GetCivByPol) {
+                if (void* nm = game::noun_manager()) {
+                    void* cc = skg::thiscall<void*>(a_GetCivByPol, nm, pol);
+                    if (cc && game::listed(cc, kCivNoun))
+                        civ_obj = cc;
+                }
+            }
+        }
+        g_comm_watch = {true, ev, type, pol, civ_obj, city_obj, city_pol, cur_planet};
         return;
     }
     if (m == modes::kCiv && type == 1) {
-        void* nm = game::noun_manager();
-        void* civ_obj = (nm && a_GetCivByPol) ? skg::thiscall<void*>(a_GetCivByPol, nm, pol) : nullptr;
-        bool bad_city = city && (!game::listed(city) || (skg::readable(city, kCityPol + 4) &&
-                                                         skg::field<uint32_t>(city, kCityPol) != g_comm_watch.pol));
-        if (!civ_obj || bad_city)
-            safe_close_comm(cm, !civ_obj ? "civ eliminated" : "speaking city changed owner/gone", true);
+        CivCommTargetState st{};
+        st.has_civ = g_comm_watch.civ != nullptr;
+        if (st.has_civ) {
+            st.civ_listed = game::listed(g_comm_watch.civ, kCivNoun);
+            st.civ_has_cities = st.civ_listed && civ_has_cities(g_comm_watch.civ);
+        }
+        st.has_city = g_comm_watch.city != nullptr;
+        if (st.has_city) {
+            st.city_listed = game::listed(g_comm_watch.city, kCityNoun);
+            st.city_owner_changed = st.city_listed && g_comm_watch.city_pol != 0u &&
+                                    skg::readable(g_comm_watch.city, kCityPol + 4) &&
+                                    skg::field<uint32_t>(g_comm_watch.city, kCityPol) != g_comm_watch.city_pol;
+        }
+        if (should_close_civ_comm(st)) {
+            const char* why = (st.has_civ && (!st.civ_listed || !st.civ_has_cities))
+                                  ? "civ eliminated"
+                                  : "speaking city changed owner/gone";
+            defer_close_comm(ev, why, true);
+        }
     } else if (m == modes::kSpace && type == 0) {
         void* ufo = local_player_ufo();
         bool ufo_dead = local_ufo_dead(ufo);
@@ -543,7 +701,7 @@ static void check_live_overlays(double)
         void* emp = (sm && a_StarGetEmpire && pol != 0xFFFFFFFFu) ? skg::thiscall<void*>(a_StarGetEmpire, sm, (int)pol)
                                                                   : (void*)1;
         if (ufo_dead || planet_lost || !emp)
-            safe_close_comm(cm, ufo_dead ? "UFO destroyed" : planet_lost ? "left planet" : "empire eliminated", true);
+            defer_close_comm(ev, ufo_dead ? "UFO destroyed" : planet_lost ? "left planet" : "empire eliminated", true);
     }
 }
 
@@ -612,5 +770,13 @@ std::string status()
 // cGameTimeManager's signed refcount. Only clear CommWatch on session/world reset.
 LIFECYCLE_STATE(
     "core.pause_guard", lifecycle::kSession | lifecycle::kWorld, nullptr,
-    [] { pause_guard::g_comm_watch = {}; },
-    []() -> size_t { return pause_guard::g_comm_watch.active ? 1u : 0u; });
+    [] {
+        pause_guard::g_comm_watch = {};
+        pause_guard::g_pending_planner_close = {};
+        pause_guard::g_pending_comm_close = {};
+    },
+    []() -> size_t {
+        return (pause_guard::g_comm_watch.active ? 1u : 0u) +
+               (pause_guard::g_pending_planner_close.pending ? 1u : 0u) +
+               (pause_guard::g_pending_comm_close.pending ? 1u : 0u);
+    });

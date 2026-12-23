@@ -18,6 +18,7 @@ void note_avatar_hurt();
 extern int g_local_loot_depth;
 bool is_recent_goldie(uint8_t* c, uint32_t idx);
 void note_guest_local_break(uint8_t* c);
+bool cell_singletons_ready();
 }
 
 // BUG-0899: Cell_IsDamageable (0xE52940, custom ESI = cell*, bool in AL) rejects puppets because they share the
@@ -475,13 +476,27 @@ void SK_CDECL h_Zap(uint8_t* att, uint32_t a2, uint32_t* first)
         uint8_t invuln;
     };
     std::vector<PuppetZap> puppets;
+    const bool use_ledger = game::lend_ledger_on();
+    size_t zap_mark = 0;
+    size_t zap_own = 0;
     if (track_puppets) {
         for (auto& p : C.puppets()) {
             uint8_t* pc = (uint8_t*)p.cell;
             if (!pc || !is_pvp_puppet_damageable(pc) || rivals_wscale_puppet_unsafe(pc) ||
                 net::dist(pos_of(pc), me) >= 60.f) // BUG-1706 (CELL-08)
                 continue;
-            puppets.push_back({p.id, pc, F<int>(pc, kHp), F<uint8_t>(pc, kInvuln)});
+            int saved_hp = F<int>(pc, kHp);
+            uint8_t saved_invuln = F<uint8_t>(pc, kInvuln);
+            puppets.push_back({p.id, pc, saved_hp, saved_invuln});
+            if (use_ledger) {
+                size_t m = game::swap_open(game::swap_undo_u8, pc + kInvuln, saved_invuln, "cell zap puppet invuln");
+                if (zap_own == 0)
+                    zap_mark = m;
+                game::swap_open(game::swap_undo_u32, pc + kHp, (uintptr_t)(uint32_t)saved_hp, "cell zap puppet hp");
+                game::swap_open(game::swap_undo_u8, pc + kDead, 0u, "cell zap puppet dead");
+                game::swap_open(game::swap_undo_u8, pc + kDying, 0u, "cell zap puppet dying");
+                zap_own += 4;
+            }
             F<uint8_t>(pc, kInvuln) = 0;
         }
     }
@@ -508,6 +523,8 @@ void SK_CDECL h_Zap(uint8_t* att, uint32_t a2, uint32_t* first)
         if (lost > 0)
             send_pvp_hit(pz.id, lost, 1);
     }
+    if (use_ledger && zap_own > 0)
+        game::swap_close(zap_mark, zap_own);
 }
 
 // BUG-0350: the guest's bite on a mirror skips the game's DamageCell (the host applies it), and with
@@ -548,8 +565,9 @@ float rollover_of(uint32_t idx)
 const char* g_bite_ring_skip = "-"; // tests: why the last guest bite showed no ring
 static void bite_ring(uint8_t* victim, uint8_t* attacker, int dmg)
 {
-    const char* why = !a_Rollover ? "nosym" : dmg <= 0 ? "dmg" : !F<uint32_t>(victim, 0x248) ? "gfx"
-                      : F<int>(victim, kHp) <= 0 ? "hp" : F<uint8_t>(victim, kDead) || F<uint8_t>(victim, kDying) ? "dead"
+    const char* why = !a_Rollover ? "nosym" : !cell_singletons_ready() ? "nosingleton" : dmg <= 0 ? "dmg"
+                      : !F<uint32_t>(victim, 0x248) ? "gfx" : F<int>(victim, kHp) <= 0 ? "hp"
+                      : F<uint8_t>(victim, kDead) || F<uint8_t>(victim, kDying) ? "dead"
                       : F<uint8_t>(victim, 0x17C) ? "lock" : F<uint8_t>(victim, kInvuln) ? "invuln"
                       : o_NoAttack_ptr() && o_NoAttack_ptr()(victim, attacker) ? "spared" : nullptr;
     g_bite_ring_skip = why ? why : "-";
@@ -1203,7 +1221,7 @@ void SK_CDECL h_ExecInter(uint32_t* in, float dt)
             }
             if (in[2] == 0x06u) {
                 uint8_t* av = avatar();
-                if (av && a_CellPlayAnim && F<uint32_t>(av, 0x248))
+                if (av && cell_singletons_ready() && a_CellPlayAnim && F<uint32_t>(av, 0x248))
                     skg::cdecl_call<float>(a_CellPlayAnim, av, 0, 0x1C, F<int>(av, 0x1B0));
                 uint32_t k = in[2];
                 in[2] = 1;
@@ -1609,6 +1627,14 @@ void SK_CDECL h_Pair(uint8_t* a, uint8_t* b, float dt)
             g_n.own_pairs++;
             uint8_t saved_invuln = F<uint8_t>(pup, kInvuln);
             int saved_hp = F<int>(pup, kHp);
+            const bool use_ledger = game::lend_ledger_on();
+            size_t mark = 0;
+            if (use_ledger) {
+                mark = game::swap_open(game::swap_undo_u8, pup + kInvuln, saved_invuln, "cell pvp puppet invuln");
+                game::swap_open(game::swap_undo_u32, pup + kHp, (uintptr_t)(uint32_t)saved_hp, "cell pvp puppet hp");
+                game::swap_open(game::swap_undo_u8, pup + kDead, 0u, "cell pvp puppet dead");
+                game::swap_open(game::swap_undo_u8, pup + kDying, 0u, "cell pvp puppet dying");
+            }
             F<uint8_t>(pup, kInvuln) = 0;
             own_probe("before a collision", pup);
             o_Pair(a, b, dt);
@@ -1616,6 +1642,8 @@ void SK_CDECL h_Pair(uint8_t* a, uint8_t* b, float dt)
             F<int>(pup, kHp) = saved_hp;
             F<uint8_t>(pup, kDead) = 0;
             F<uint8_t>(pup, kDying) = 0;
+            if (use_ledger)
+                game::swap_close(mark, 4);
             own_probe("collision", pup);
             return;
         }

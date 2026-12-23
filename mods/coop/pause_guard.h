@@ -163,4 +163,26 @@ struct PauseTracker {
     void clear_all() { suppressed.clear(); }
 };
 
+// BUG-2034: Pure decision for whether a live Civ diplomacy comm screen target is gone.
+// CreateCivCommEvent never writes [ev+0x18] (it stays 0xFFFFFFFF from cCommEvent ctor), so
+// Civ validity must be judged strictly from the actual tracked cCivilization* / cCity*,
+// never from an uninitialized 0xFFFFFFFF political ID.
+struct CivCommTargetState {
+    bool has_civ = false;
+    bool civ_listed = false;
+    bool civ_has_cities = false;
+    bool has_city = false;
+    bool city_listed = false;
+    bool city_owner_changed = false;
+};
+
+inline bool should_close_civ_comm(const CivCommTargetState& st)
+{
+    if (st.has_civ && (!st.civ_listed || !st.civ_has_cities))
+        return true;
+    if (st.has_city && (!st.city_listed || st.city_owner_changed))
+        return true;
+    return false;
+}
+
 } // namespace pause_guard

@@ -12,6 +12,8 @@
 
 namespace cellsync {
 
+bool cell_singletons_ready();
+
 static bool g_fix_partner_mate = true;
 COOP_FIX("cell.partner_mate", "BUG-1246", g_fix_partner_mate,
          "cell: the mate a guest's mating call brings is in the host's game (and the other guests') too");
@@ -110,7 +112,7 @@ static void play_partner_call_wave(int pid)
         return;
     if (uint8_t* pc = puppet_cell(pid)) {
         if (F<uint32_t>(pc, 0x248)) {
-            if (a_CellPlayAnim)
+            if (cell_singletons_ready() && a_CellPlayAnim)
                 skg::cdecl_call<float>(a_CellPlayAnim, pc, 0, 0x43, F<int>(pc, 0x1B0));
             F<uint8_t>(pc, 0x18B) = 1;
         }
@@ -199,13 +201,32 @@ void mate_in(int from, net::Reader& r)
         uint8_t* pc = puppet_cell(from);
         uint8_t* vic = modes::cell_at(hidx);
         if (!pc || !vic || vic == avatar() || modes::cell_is_puppet(vic) || mate_copy_refuse(vic) ||
-            (hidx && hidx == mate_idx()) || F<uint8_t>(vic, kDead) || F<uint8_t>(vic, kDying))
+            (hidx && hidx == mate_idx()) || F<uint8_t>(pc, kDead) || F<uint8_t>(pc, kDying) ||
+            F<uint8_t>(vic, kDead) || F<uint8_t>(vic, kDying))
+            return;
+        if (sub_kind != 0x06 && sub_kind != 0x14 && sub_kind != 0x15)
+            return;
+        // 0x00E68000 indexes [eax + part_a*72 + 0x40] into a 64-slot part table (0xFFFFFFFF = sentinel).
+        if (part_a != 0xFFFFFFFFu && part_a >= 64u)
             return;
         float own_sc = world_scale();
         if (cell_rivals_logic::scale_diverged(g_scale, own_sc))
             return;
+        net::Vec3 pc_pos = pos_of(pc);
+        net::Vec3 vc_pos = pos_of(vic);
+        if (!std::isfinite(pc_pos.x) || !std::isfinite(pc_pos.y) || !std::isfinite(pc_pos.z) ||
+            !std::isfinite(vc_pos.x) || !std::isfinite(vc_pos.y) || !std::isfinite(vc_pos.z))
+            return;
+        float r_pc = F<float>(pc, kSize);
+        float r_vic = F<float>(vic, kSize);
+        r_pc = (std::isfinite(r_pc) && r_pc > 0.f) ? std::min(r_pc, 50.f) : 1.f;
+        r_vic = (std::isfinite(r_vic) && r_vic > 0.f) ? std::min(r_vic, 50.f) : 1.f;
+        float max_dist = std::max(25.f, (r_pc + r_vic) * 4.0f + 12.f);
+        float d = net::dist(pc_pos, vc_pos);
+        if (!std::isfinite(d) || d > max_dist)
+            return;
         float k = (g_scale > 0.f && own_sc > 0.f && std::isfinite(g_scale)) ? (g_scale / own_sc) : 1.f;
-        float vic_pos[3] = {F<float>(vic, kPos), F<float>(vic, kPos + 4), F<float>(vic, kPos + 8)};
+        float vic_pos[3] = {vc_pos.x, vc_pos.y, vc_pos.z};
         cell_logic::sanitize_interact_vectors(hit_pos, normal, vic_pos, k);
         void* vres = F<void*>(vic, kRes);
         if (!vres)

@@ -200,7 +200,7 @@ using Start_t = void(SK_THISCALL*)(void*, void*, int);
 static Start_t o_Start;
 static void SK_THISCALL h_Start(void* mgr, void* ev, int arg)
 {
-    unsigned kind = ev ? *(const unsigned*)((const uint8_t*)ev + 0x14) : 99;
+    unsigned kind = (ev && skg::readable(ev, 0x18)) ? *(const unsigned*)((const uint8_t*)ev + 0x14) : 99;
     if (kind < 9 && (g_test_hold >> kind & 1)) { // BUG-1188 (tests): stays inactive, as a guest's held event
         if (g_held[kind]++ < 3)
             H->log(M, SK_INFO, "drama: %s event held (coop.drama hold, tests)", kKind[kind]);
@@ -250,8 +250,9 @@ static void SK_THISCALL h_Start(void* mgr, void* ev, int arg)
     }
     // BUG-1680: in Creature Rivals, host rain/meteor events are not relayed (BlockRelay), so allow guests their own rain/meteors.
     bool block_shared =
-        (kHostOnly >> kind & 1) || ((kRelay >> kind & 1) && !(g_rivals_drama_fix && creature_rivals::active()));
-    if (g_shared_fix && kind < 9 && block_shared && is_guest() && !g_from_host &&
+        kind < 9 &&
+        ((kHostOnly >> kind & 1) || ((kRelay >> kind & 1) && !(g_rivals_drama_fix && creature_rivals::active())));
+    if (g_shared_fix && block_shared && is_guest() && !g_from_host &&
         game::mode_id() == modes::kCreature && player_rules::host_sends_drama()) { // BUG-1282, BUG-1680
         if (g_refused[kind]++ < 5)
             H->log(M, SK_INFO, "drama: %s is an event of the host's world: not started on its own here (creature.shared_events)",

@@ -28,7 +28,7 @@ uintptr_t a_Wipe, a_Cine, a_Pair, a_GetData, a_DamageCell, a_KillCell, a_Break, 
     a_RefCreate, a_Serializer, a_S, a_Fnv, a_Effect, a_TargetParams, a_IsPrey, a_IsThreat, a_ScaleDiff, a_NoAttack, a_Alert, a_React, a_Rest,
     a_Soft, a_ChunkA, a_ChunkB, a_Bite, a_SpawnLoot, a_EatFood, a_ModelData, a_CellUI, a_DnaFor,
     a_CellPlayAnim, a_SpikeBud, a_EpicWeakPart, a_SpecialGrab, a_GetSpecialRes;
-static uintptr_t a_CellHurtAudio, a_CellHurtVfx;
+static uintptr_t a_CellHurtAudio, a_CellQueueEvent;
 static bool g_fix_hurt_feedback = true;
 COOP_FIX("cell.hurt_feedback", "BUG-2035", g_fix_hurt_feedback,
          "cell: play non-lethal hurt anim/VFX/audio on forwarded & PvP hits, refresh KO/revive health ring, and drop duplicate KO edge arrow");
@@ -524,10 +524,21 @@ bool downed_partner_tag(uint8_t id, std::string& out)
     return true;
 }
 
+bool cell_singletons_ready()
+{
+    if (!in_cell() || !G())
+        return false;
+    if (!a_CellUI || !skg::readable((void*)a_CellUI, 4) || !*(void**)a_CellUI)
+        return false;
+    if (!a_GfxPtr || !skg::readable((void*)a_GfxPtr, 4) || !*(void**)a_GfxPtr)
+        return false;
+    return true;
+}
+
 void play_hurt_feedback(uint8_t* victim, uint32_t attacker_idx, uint32_t attacker_res, bool is_player_att,
                         int dmg_type)
 {
-    if (!g_fix_hurt_feedback || !victim || !skg::readable(victim, 0x24C))
+    if (!g_fix_hurt_feedback || !cell_singletons_ready() || !victim || !skg::readable(victim, 0x24C))
         return;
     if (F<int>(victim, kHp) <= 0 || F<uint32_t>(victim, 0x248) == 0)
         return;
@@ -553,11 +564,15 @@ void play_hurt_feedback(uint8_t* victim, uint32_t attacker_idx, uint32_t attacke
             }
         }
     }
+    // Mirror DamageCell (0x00E7A930..0x00E7A9D8): queue deferred Event 2 for hurt VFX/audio,
+    // then apply recoil/i-frame state via Cell_PlayHurtAudio (0x00E59010).
+    if (a_CellQueueEvent) {
+        skg::cdecl_call<uint32_t>(a_CellQueueEvent, (int)2, dur, victim_idx, att_idx, (int)-1, (int)-1, dmg_type,
+                                  attacker_res, 0.0f, 0.0f, (const float*)dir, (const float*)nullptr,
+                                  (const float*)nullptr, (uint32_t)0, (uint8_t)(is_player_att ? 1 : 0), (uint32_t)0);
+    }
     if (a_CellHurtAudio)
-        skg::cdecl_call<bool>(a_CellHurtAudio, victim_idx, att_idx, dmg_type, 1, 0.0f, (const float*)dir);
-    if (a_CellHurtVfx && F<int>(victim, kHp) > 0)
-        skg::cdecl_call<void>(a_CellHurtVfx, victim_idx, att_idx, attacker_res, (uint8_t)(is_player_att ? 1 : 0),
-                              dmg_type, dur);
+        skg::cdecl_call<void>(a_CellHurtAudio, victim_idx, att_idx, dmg_type, (int)1, 0.0f, (const float*)dir);
 }
 
 void note_ff_attacker(uint8_t attacker_id)
@@ -838,7 +853,7 @@ bool go_down(uint8_t* c)
     }
     const int prev_hp = F<int>(c, kHp);
     F<int>(c, kHp) = 1;
-    if (g_fix_hurt_feedback && prev_hp != 1 && a_Rollover && F<uint32_t>(c, 0x248))
+    if (g_fix_hurt_feedback && prev_hp != 1 && cell_singletons_ready() && a_Rollover && F<uint32_t>(c, 0x248))
         skg::cdecl_call<void>(a_Rollover, c, prev_hp); // BUG-2035: refresh floating health ring immediately on KO
     F<uint8_t>(c, kDead) = 0;
     F<uint8_t>(c, kDying) = 0;
@@ -867,7 +882,7 @@ static void downed_tick(uint8_t* a, double now, double dt)
         g_downed = false;
         const int prev_hp = F<int>(a, kHp);
         F<int>(a, kHp) = 3;
-        if (g_fix_hurt_feedback && a_Rollover && F<uint32_t>(a, 0x248))
+        if (g_fix_hurt_feedback && cell_singletons_ready() && a_Rollover && F<uint32_t>(a, 0x248))
             skg::cdecl_call<void>(a_Rollover, a, prev_hp); // BUG-2035: refresh floating health ring on revive
         F<float>(a, kOpacity) = 1.f;
         g_invuln_until = now + 2.0;
@@ -909,7 +924,7 @@ static void downed_tick(uint8_t* a, double now, double dt)
     F<uint8_t>(a, 0x04) = 1; // idle
     const int prev_hp = F<int>(a, kHp);
     F<int>(a, kHp) = cell_logic::kKoRespawnHp; // BUG-1807 (GD-04): timeout respawn at half HP (3) instead of full 6
-    if (g_fix_hurt_feedback && a_Rollover && F<uint32_t>(a, 0x248))
+    if (g_fix_hurt_feedback && cell_singletons_ready() && a_Rollover && F<uint32_t>(a, 0x248))
         skg::cdecl_call<void>(a_Rollover, a, prev_hp); // BUG-2035: refresh floating health ring on timeout respawn
     g_invuln_until = now + 3.0;
     if (g_fix_ko_cooldown)
@@ -1139,8 +1154,8 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_WorldScale = H->sym("Simulator::Cell::WorldScaleStep");
     a_PickTargets = H->sym("Simulator::Cell::PickTargets");
     a_CellPlayAnim = H->sym("Simulator::Cell::PlayAnimation");
-    a_CellHurtAudio = H->sym("SporeCoop::Cell_PlayHurtAudio"); // BUG-2035
-    a_CellHurtVfx = H->sym("SporeCoop::Cell_PlayHurtVfx");     // BUG-2035
+    a_CellHurtAudio = H->sym("SporeCoop::Cell_PlayHurtAudio");   // BUG-2035
+    a_CellQueueEvent = H->sym("SporeCoop::Cell_QueueEvent");     // BUG-2035
     a_SpikeBud = H->sym("SporeCoop::Cell_SpikeBud");
     a_EpicWeakPart = H->sym("SporeCoop::Cell_EpicWeakPart");
     a_SpecialGrab = H->sym("SporeCoop::Cell_SpecialGrab");
@@ -1300,7 +1315,7 @@ static void symbiosis_tick(double now)
         cell_logic::regen_combat_ready(now, g_last_hurt_at) &&
         !nearest_partner(cell_logic::kRegenRadius, nullptr, nullptr, true).empty()) {
         F<int>(a, kHp) = hp + 1;
-        if (a_Rollover && F<uint32_t>(a, 0x248))
+        if (cell_singletons_ready() && a_Rollover && F<uint32_t>(a, 0x248))
             skg::cdecl_call<void>(a_Rollover, a, hp);
     }
 }
@@ -1327,14 +1342,14 @@ void hurt_avatar(int dmg, int type, uint8_t attacker_id)
     g_n.damage_taken += std::min(old, dmg);
     if (hp > 0) {
         F<int>(a, kHp) = hp;
-        if (a_Rollover && F<uint32_t>(a, 0x248))
+        if (cell_singletons_ready() && a_Rollover && F<uint32_t>(a, 0x248))
             skg::cdecl_call<void>(a_Rollover, a, old);
         uint32_t att_idx = 0;
         uint32_t att_res = (uint32_t)(uintptr_t)F<void*>(a, kRes);
         bool is_player_att = false;
         if (attacker_id < 8) {
             is_player_att = true;
-            if (uint8_t* att = puppet_cell(attacker_id)) {
+            if (uint8_t* att = puppet_cell(attacker_id); att && skg::readable(att, kRes + 4)) {
                 att_idx = F<uint32_t>(att, 0);
                 att_res = (uint32_t)(uintptr_t)F<void*>(att, kRes);
             }

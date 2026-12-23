@@ -41,6 +41,7 @@
 #include "npc_ids.h"
 #include "npc_logic.h"
 #include "npc_proxy_rules.h"
+#include "own_world.h"
 #include "mirror_registry.h"
 #include "world.h"
 #include "savestrip.h"
@@ -377,8 +378,9 @@ static uint32_t g_meat_rx = 0, g_meat_set = 0, g_meat_bites_tx = 0, g_meat_bites
 static float body_meat(void* c) { return c && skg::readable(c, 0xB88) ? *(float*)((uint8_t*)c + 0xB84) : 0.f; }
 static void set_body_meat(void* c, float m)
 {
-    if (c && skg::readable(c, 0xB88))
-        *(float*)((uint8_t*)c + 0xB84) = m;
+    if (!c || !std::isfinite(m) || !skg::readable(c, 0xB88))
+        return;
+    *(float*)((uint8_t*)c + 0xB84) = std::clamp(m, 0.f, 1000.f);
 }
 // BUG-0300: a guest in a 4-player campaign had a proxy in its list (states arriving) whose creature
 // was no creature of its world (not in the census, sync-check "missing on the guest") for 30 s and
@@ -862,44 +864,84 @@ void with_host_posse_only(const std::function<void()>& fn)
     fn();
 }
 
+static bool g_in_guest_posse_strip = false;
+CALL_GUARD("npc.guest_posse_strip", g_in_guest_posse_strip);
+
+static void restore_guest_posse_undo(void* p, uintptr_t v)
+{
+    game::LiveRef ref{p, (uint32_t)v, kCreatureNoun};
+    auto do_add = [ref]() {
+        void* nm = game::noun_manager();
+        void* m = game::live(ref);
+        if (is_guest() && nm && a_NmAddPosse && m && game::creature_listed(m) && !game::is_dead(m) &&
+            !game::pack_member(m))
+            skg::thiscall<void>(a_NmAddPosse, nm, m);
+    };
+    if (H && H->run_outside_frame) {
+        H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
+                             new std::function<void()>(std::move(do_add)));
+    } else {
+        do_add();
+    }
+}
+
 // BUG-1845: on Guest, strip proxy packmates from mPosseMembers across CreatureGame_AfterEditor /
 // PosseSimulator_GrowMembers / CreatureGame_ReturnStateMachine so native editor-exit code never shrinks
 // or hides Guest's pack proxies (scale=0.1, +0x135=0, +0xB58|=0x800, AnimCreature+0x80=0).
+// Uses a_NmRemovePosse / a_NmAddPosse with LiveRef + swap_open so COM refcounts, bit 0x100, and SEH unwinds stay intact.
 static void with_guest_posse_stripped(const std::function<void()>& fn)
 {
     if (!fn)
         return;
-    if (is_guest()) {
+    if (is_guest() && !g_in_guest_posse_strip) {
         void* nm = game::noun_manager();
-        if (nm && !IsBadWritePtr((uint8_t*)nm + 0x5C, 8)) {
-            void** b = *(void***)((uint8_t*)nm + 0x5C);
-            void** e = *(void***)((uint8_t*)nm + 0x60);
-            size_t cnt = (b && e > b && e - b <= 64) ? (size_t)(e - b) : 0;
-            if (cnt > 0 && !IsBadWritePtr(b, cnt * sizeof(void*))) {
-                std::vector<void*> saved(b, e);
-                std::vector<void*> stripped;
-                size_t keep = 0;
-                for (void* m : saved) {
-                    uint16_t dummy_id = 0;
-                    bool is_guest_px = m && (is_proxy(m) || game::is_puppet(m) || g_guest_my_pack.id_of(m, dummy_id));
-                    if (!is_guest_px)
-                        b[keep++] = m;
-                    else
-                        stripped.push_back(m);
-                }
-                if (keep < cnt) {
-                    *(void***)((uint8_t*)nm + 0x60) = b + keep;
-                    fn();
-                    if (*(void***)((uint8_t*)nm + 0x5C) == b && !IsBadWritePtr(b, cnt * sizeof(void*))) {
-                        memcpy(b, saved.data(), cnt * sizeof(void*));
-                        *(void***)((uint8_t*)nm + 0x60) = e;
-                    } else if (a_NmAddPosse) {
-                        for (void* m : stripped)
-                            if (game::creature_listed(m) && !game::is_dead(m))
-                                skg::thiscall<void>(a_NmAddPosse, nm, m);
+        if (nm && a_NmRemovePosse && a_NmAddPosse) {
+            auto members = read_posse_members(true);
+            std::vector<game::LiveRef> stripped;
+            for (void* m : members) {
+                uint16_t dummy_id = 0;
+                bool is_guest_px = m && (is_proxy(m) || game::is_puppet(m) || g_guest_my_pack.id_of(m, dummy_id));
+                if (!is_guest_px)
+                    continue;
+                if (game::LiveRef ref = game::live_ref(m, kCreatureNoun))
+                    stripped.push_back(ref);
+            }
+            if (!stripped.empty()) {
+                const bool use_ledger = game::lend_ledger_on();
+                size_t mark = 0;
+                size_t own = 0;
+                std::vector<game::LiveRef> removed;
+                removed.reserve(stripped.size());
+                for (const game::LiveRef& ref : stripped) {
+                    void* m = game::live(ref);
+                    if (!m)
+                        continue;
+                    skg::thiscall<void>(a_NmRemovePosse, nm, m);
+                    removed.push_back(ref);
+                    if (use_ledger) {
+                        size_t idx =
+                            game::swap_open(restore_guest_posse_undo, ref.p, (uintptr_t)ref.serial, "guest posse strip");
+                        if (own == 0)
+                            mark = idx;
+                        own++;
                     }
-                    return;
                 }
+                {
+                    callguard::Hold strip_guard(g_in_guest_posse_strip);
+                    fn();
+                }
+                void* nm_after = game::noun_manager();
+                if (nm_after && a_NmAddPosse) {
+                    for (const game::LiveRef& ref : removed) {
+                        void* m = game::live(ref);
+                        if (!m || !game::creature_listed(m) || game::is_dead(m) || game::pack_member(m))
+                            continue;
+                        skg::thiscall<void>(a_NmAddPosse, nm_after, m);
+                    }
+                }
+                if (use_ledger && own > 0)
+                    game::swap_close(mark, own);
+                return;
             }
         }
     }
@@ -4838,9 +4880,21 @@ static void tick_frame(double now)
         g_leave_locals_due = false;
         if (game::in_creature_stage() && game::avatar() && game::world_epoch() == g_away_snap_epoch &&
             !g_away_snap.empty()) {
-            unsigned before = g_away_locals;
-            away_locals(now);
-            g_leave_locals += g_away_locals - before;
+            uint32_t want_epoch = g_away_snap_epoch;
+            auto run_leave = [want_epoch]() {
+                if (is_guest() || !game::in_creature_stage() || !game::avatar() ||
+                    game::world_epoch() != want_epoch || g_away_snap.empty())
+                    return;
+                unsigned before = g_away_locals;
+                away_locals(H ? H->time_seconds() : 0.0);
+                g_leave_locals += g_away_locals - before;
+            };
+            if (H && H->run_outside_frame) {
+                H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
+                                     new std::function<void()>(std::move(run_leave)));
+            } else {
+                run_leave();
+            }
         }
     }
     // BUG-2022: detect Host returning from Creature Editor and clear g_known so MSG_NPC_SPAWN streams immediately.
@@ -5133,6 +5187,7 @@ void on_world_change()
         px.killed = false;
         px.drv = drive::State{};
     }
+    g_px.clear();
     g_unknown_ids.clear();
     g_herds.clear();
     g_local_herds.clear();
@@ -5380,9 +5435,9 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             float v = r.f32();
             if (!r.ok())
                 break;
-            if (!std::isfinite(v) || v < 0.f || v > 10000.f)
+            if (!std::isfinite(v) || v < 0.f || v > 1000.f)
                 continue; // EARLY-19: reject non-finite or out-of-range meat value
-            if (kind == 0 && is_guest()) { // the host's meat of the body: the proxy shows it when it is less
+            if (kind == 0 && is_guest() && from == 0) { // the host's meat of the body: the proxy shows it when it is less
                 g_meat_rx++;
                 auto f = px_find(id);
                 if (f == nullptr || !handler_c(*f) || !f->data.killed || !game::is_dead(f->ref.p))
@@ -5390,17 +5445,26 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 PxE& pe = *f;
                 Proxy& px = pe.data;
                 auto e = g_meat_eaten.find(id); // (bites not sent yet are not in the host's value)
-                float want = v - (e != g_meat_eaten.end() ? e->second : 0.f);
+                float want = std::max(0.f, v - (e != g_meat_eaten.end() ? e->second : 0.f));
                 if (want < body_meat(pe.ref.p) - 0.001f) {
                     set_body_meat(pe.ref.p, want);
                     px.meat_seen = want;
                     g_meat_set++;
                 }
             } else if (kind == 1 && is_host()) { // the guest's creature ate this much of its proxy of the body
+                if (from == 0 || from >= 8 || own_world::peer_elsewhere(from) || v <= 0.f || v > 200.f)
+                    continue;
+                void* pup = C.puppet_live ? C.puppet_live(from) : (C.puppet_of ? C.puppet_of(from) : nullptr);
+                if (!pup || !game::creature_listed(pup))
+                    continue;
+                void* b = g_hreg.get_live(id);
+                if (!b || !game::creature_listed(b) || game::is_puppet(b) || !game::is_dead(b))
+                    continue;
+                float dist = net::dist(game::position(b), game::position(pup));
+                if (!std::isfinite(dist) || dist > 60.f)
+                    continue;
                 g_meat_bites_rx++;
-                void* b = hn_obj(id);
-                if (b && game::creature_listed(b) && game::is_dead(b))
-                    set_body_meat(b, body_meat(b) - v);
+                set_body_meat(b, std::max(0.f, body_meat(b) - v));
             }
         }
         break;
