@@ -823,9 +823,9 @@ std::string debug(const std::vector<std::string>& a)
         }
         uint8_t ow = owner_of(c);
         snprintf(b, sizeof b, "tribe=%p (a tribe of the list: %s, in its members: %d) in any tribe's members: %d of %d tribes; "
-                 "player tribe=%p; mod owner=%d id=%u; age=%u dead=%u species=%08X city=%p; ",
+                 "player tribe=%p; mod owner=%d id=%u; age=%d dead=%u species=%08X city=%p; ",
                  t, in_members >= 0 ? "yes" : "no", in_members, in_any, n_tribes, player_tribe(), ow == 0xFF ? -1 : ow, id_of(c),
-                 F<uint8_t>(c, 0xB34), F<uint8_t>(c, 0xB5E), F<uint32_t>(c, 0xB28), F<void*>(c, 0x1010));
+                 F<int>(c, 0xB34), F<uint8_t>(c, 0xB5E), F<uint32_t>(c, 0xB28), F<void*>(c, 0x1010));
         return std::string(b) + ai_line(c);
     }
     if (a.size() >= 3 && a[0] == "frametool" && is_guest()) {

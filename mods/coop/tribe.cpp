@@ -317,9 +317,16 @@ void detach_body(void* c)
     void* t = F<void*>(c, 0x1014);
     if (!t || g_detached.count(c))
         return;
+    // P1-30: Hold a temporary AddRef pin on c while releasing owning EA::AutoRefCount slots (+0x11C, +0x340, +0x354).
+    const bool pin_c = vtable_ok(c, 8);
+    if (pin_c)
+        vcall<void>(c, 0);
     body_card_off(c); // BUG-0961 (while it is still the tribe's member, as the game's message comes)
-    if (skg::readable(t, 0x120) && F<void*>(t, 0x11C) == c)
+    if (skg::readable(t, 0x120) && F<void*>(t, 0x11C) == c) {
         F<void*>(t, 0x11C) = nullptr; // BUG-1858: clear mpLeader when detaching KO'd/dead leader
+        if (vtable_ok(c, 8))
+            vcall<void>(c, 1); // Release mpLeader owning ref (EP1 SetLeader 0x00C007A0)
+    }
     for (uintptr_t off : {(uintptr_t)0x340, (uintptr_t)0x354}) {
         void**& b = F<void**>(t, off);
         void**& e = F<void**>(t, off + 4);
@@ -327,12 +334,27 @@ void detach_body(void* c)
             continue;
         void* want = off == 0x340 ? c : (uint8_t*)c + 0xC0;
         void** w = b;
-        for (void** it = b; it != e; ++it)
+        size_t removed = 0;
+        for (void** it = b; it != e; ++it) {
             if (*it != want)
                 *w++ = *it;
+            else
+                removed++;
+        }
         for (void** it = w; it != e; ++it)
             *it = nullptr;
         e = w;
+        if (removed > 0) {
+            if (off == 0x340) {
+                if (vtable_ok(c, 8))
+                    for (size_t i = 0; i < removed; i++)
+                        vcall<void>(c, 1); // cCreatureCitizen::Release (EP1 0x00C952E0)
+            } else {
+                if (vtable_ok(want, 0xC4))
+                    for (size_t i = 0; i < removed; i++)
+                        vcall<void>(want, 0xC0 / 4); // cSpatialObject::Release (EP1 0x00C95280)
+            }
+        }
     }
     F<uint8_t>(c, 0x12C) = 0; // (not selected)
     // BUG-0667: the body's behaviour tree is ended while its tribe is still set (as the host's body ended its nodes
@@ -342,6 +364,8 @@ void detach_body(void* c)
     if (a_BTTerminate)
         skg::cdecl_call<void>(a_BTTerminate, c);
     F<void*>(c, 0x1014) = nullptr;
+    if (vtable_ok(t, 8))
+        vcall<void>(t, 1); // P1-30: Release mpOwnerTribe owning ref on cTribe (balanced by restore/teardown AddRef)
     game::LiveRef cr = game::live_ref(c, kMemberNoun);
     if (!cr)
         cr = {c, game::object_serial(c), kMemberNoun};
@@ -350,6 +374,8 @@ void detach_body(void* c)
         tr = {t, game::object_serial(t), kTribeNoun};
     g_detached[c] = {cr, tr};
     g_bodies_detached++;
+    if (pin_c)
+        vcall<void>(c, 1);
 }
 bool hm_alive(const mirror::Ref& r) { return kept_alive(r.p, r.serial, r.noun); }
 HostTable g_host;
@@ -587,11 +613,11 @@ static void SK_THISCALL h_CitizenTeardown(void* c)
             (!it->second.citizen.serial || it->second.citizen.serial == game::object_serial(c)) &&
             listed(it->second.tribe.p) &&
             (!it->second.tribe.serial || game::object_serial(it->second.tribe.p) == it->second.tribe.serial))
-            t = it->second.tribe.p; // detach_body kept the reference
+            t = it->second.tribe.p, add_ref = true; // P1-30: detach_body released +0x1014; AddRef so teardown balances
         else if (auto it2 = g_left_tribe.find(c); it2 != g_left_tribe.end() && listed(it2->second))
             t = it2->second, add_ref = true; // SetTribe(null) released it
         if (t) {
-            if (add_ref)
+            if (add_ref && vtable_ok(t, 8))
                 vcall<void>(t, 0); // AddRef: the teardown releases +0x1014 (0xC27CF3)
             F<void*>(c, 0x1014) = t;
             g_teardown_tribe_back++;
@@ -633,6 +659,7 @@ static TribeIsPlayerOwned_t o_ToolIsPlayerOwned = nullptr;
 static TribeIsPlayerOwned_t o_FoodMatIsPlayerOwned = nullptr;
 void* g_spoof_player_tribe = nullptr;
 void* g_bt_current_tribe = nullptr;
+void* g_ending_social_perf_tribe = nullptr; // P1-24/25/26: session+0x08 performing tribe inside SocialBand_OrderNodeDestroy
 
 // BUG-1700: RAII + lend-ledger (game::swap_open) guard for tribe spoof pointers so neither C++
 // exceptions nor Win32 SEH unwinds inside native calls can leave spoof globals stuck.
@@ -917,6 +944,85 @@ static void* find_live_social_fallback_leader(void* tribe, void* preferred_actor
     return nullptr;
 }
 
+// P1-22: Hook cTribeModeStrategy::IsObjectAllowed (EP1 0x00CD7070, rebased via H->rebase) during Guest Rival
+// SocialSession_Init so session->mCommands (+0x1E4) reflects perf_tribe's own instruments (4, 5, 6), not Host's +0xA8.
+static constexpr uintptr_t kEP1_TribeIsObjectAllowed = 0x00CD7070u;
+using TribeIsObjectAllowed_t = bool(SK_THISCALL*)(void*, uint32_t);
+static TribeIsObjectAllowed_t o_TribeIsObjectAllowed = nullptr;
+static int g_social_init_inst_mask = 0;
+static bool SK_THISCALL h_TribeIsObjectAllowed(void* self, uint32_t id)
+{
+    if (g_social_init_inst_mask != 0 && (id == 4u || id == 5u || id == 6u))
+        return ((uint32_t)g_social_init_inst_mask & (1u << id)) != 0;
+    return o_TribeIsObjectAllowed(self, id);
+}
+
+// P1-24/P1-25/P1-26: Hook SocialBand_OrderNodeDestroy (decomp FUN_00da05f0 -> EP1 0x00DA0550, rebased via H->rebase).
+// Resolves session+0x08 (performing tribe) BEFORE TribeAllianceCelebration (0x00D9CED0) and SocialSession_Cleanup
+// (0x00D9FE60), exposing g_ending_social_perf_tribe and wrapping isolated cleanups in ScopedSocialUi so concurrent
+// cleanup never hides Host's live SocialMeterUI (mMarker->SetFlag(0)).
+static constexpr uintptr_t kEP1_SocialBandOrderNodeDestroy = 0x00DA0550u;
+static constexpr uintptr_t kEP1_SocialBandPoolEnd = 0x015935ACu;
+using SocialBandDestroy_t = bool(SK_CDECL*)(void*);
+static SocialBandDestroy_t o_SocialBandDestroy = nullptr;
+static bool SK_CDECL h_SocialBandDestroy(void* order_node)
+{
+    uint32_t ss_idx = tribe_logic::kNoSocialSession;
+    void* perf_tribe = nullptr;
+    void* soc_ui = nullptr;
+    bool isolate_end = false;
+    if (is_host() && order_node && skg::readable(order_node, 0x1AC) && a_SessionGet) {
+        uint32_t handle = F<uint32_t>(order_node, 0x1A8);
+        ss_idx = tribe_logic::social_band_index_from_handle(handle);
+        if (void* session = skg::cdecl_call<void*>(a_SessionGet, (int)handle);
+            session && skg::readable(session, 0xF0)) {
+            perf_tribe = F<void*>(session, 0x08);
+            soc_ui = F<void*>(session, 0xE8);
+            if (active() && soc_ui && skg::readable(soc_ui, 0xA8)) {
+                const bool rivals_on = tribe_rivals::active();
+                isolate_end = tribe_logic::should_isolate_social_session(
+                    rivals_on, perf_tribe == player_tribe(),
+                    g_live_together_soc_idx != tribe_logic::kNoSocialSession,
+                    ss_idx == g_live_together_soc_idx);
+                if (!isolate_end && ss_idx != tribe_logic::kNoSocialSession && g_social_snaps.count(ss_idx) != 0)
+                    isolate_end = true;
+            }
+        }
+    }
+    ScopedTribePtr end_perf_guard(g_ending_social_perf_tribe, perf_tribe, perf_tribe != nullptr, "tribe.soc_end_perf");
+    ScopedSocialUi end_ui_guard(soc_ui, isolate_end && soc_ui != nullptr, "tribe.soc_end_ui");
+    bool r = o_SocialBandDestroy(order_node);
+    if (is_host() && ss_idx != tribe_logic::kNoSocialSession) {
+        g_social_snaps.erase(ss_idx);
+        if (!tribe_rivals::active() && ss_idx == g_live_together_soc_idx)
+            g_live_together_soc_idx = tribe_logic::kNoSocialSession;
+    }
+    return r;
+}
+
+bool peer_has_live_social_session(uint8_t pid)
+{
+    if (!is_host() || !active() || !tribe_rivals::active() || !a_SessionGet || pid == 0 || pid >= 8u)
+        return false;
+    void* t = tribe_rivals::tribe_of_player(pid);
+    if (!t)
+        return false;
+    for (void* c : members(t)) {
+        if (!c || game::is_dead(c) || !skg::readable((const uint8_t*)c + 0xB4C, 4))
+            continue;
+        uint8_t* ai = F<uint8_t*>(c, 0xB4C);
+        if (!ai || !skg::readable(ai, 0x604) || F<uint32_t>(ai, 0x1D8) != 0xB46E8803u)
+            continue;
+        uint8_t* blk = F<uint8_t*>(ai, 0x600);
+        if (!blk || !skg::readable(blk, 0x1AC))
+            continue;
+        uint32_t handle = F<uint32_t>(blk, 0x1A8);
+        if (skg::cdecl_call<void*>(a_SessionGet, (int)handle) != nullptr)
+            return true;
+    }
+    return false;
+}
+
 using SocialSessionInit_t = void(SK_THISCALL*)(void*, void*, void*, void*, void*);
 static SocialSessionInit_t o_SocialSessionInit = nullptr;
 // tribe_social_ui() is declared in tribe_internal.h.
@@ -938,9 +1044,30 @@ static void SK_THISCALL h_SocialSessionInit(void* session, void* perf_tribe, voi
     // keyed by stable pool slot index (never raw void*).
     uint32_t ss_idx = social_session_index_from_ptr(session);
     bool isolate = false;
+    int perf_inst_mask = 0;
     if (is_host() && active()) {
         if (tribe_rivals::active()) {
             isolate = (perf_tribe && perf_tribe != player_tribe());
+            // P1-22: Populate session->mCommands (+0x1E4) from perf_tribe's own built/unlocked/held instruments.
+            if (isolate && o_TribeIsObjectAllowed) {
+                uint32_t built_mask = 0, purchased_mask = 0, held_mask = 0;
+                for (void* tl : tribe_tools(perf_tribe)) {
+                    int k = tool_type(tl);
+                    if (k >= 4 && k <= 6)
+                        built_mask |= (1u << k);
+                }
+                if (skg::readable(perf_tribe, 0x19DC))
+                    purchased_mask = F<uint32_t>(perf_tribe, 0x19D8);
+                for (void* m : members(perf_tribe)) {
+                    if (!m || game::is_dead(m) || !skg::readable((const uint8_t*)m + kHeldToolOff, 4))
+                        continue;
+                    int k = F<int>(m, kHeldToolOff);
+                    if (k >= 4 && k <= 6)
+                        held_mask |= (1u << k);
+                }
+                perf_inst_mask =
+                    (int)tribe_logic::social_session_instrument_mask(built_mask, purchased_mask, held_mask);
+            }
         } else if (ss_idx != tribe_logic::kNoSocialSession) {
             bool live_active = false, live_has_host = false;
             together_live_session_info(ss_idx, live_active, live_has_host);
@@ -964,6 +1091,8 @@ static void SK_THISCALL h_SocialSessionInit(void* session, void* perf_tribe, voi
     void* dummy_leader = nullptr;
     void*& leader_slot = need_leader_swap ? F<void*>(perf_tribe, 0x11C) : dummy_leader;
     ScopedTribePtr soc_init_leader_guard(leader_slot, fallback_leader, need_leader_swap, "tribe.soc_init_leader");
+    ScopedTribeInt soc_init_inst_guard(g_social_init_inst_mask, perf_inst_mask, perf_inst_mask != 0,
+                                       "tribe.soc_init_inst");
     void* ui = isolate ? tribe_social_ui() : nullptr;
     ScopedSocialUi ui_guard(ui, ui != nullptr, "tribe.soc_init");
     o_SocialSessionInit(session, perf_tribe, target_tribe, target_chief, actor);
@@ -2731,6 +2860,25 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
     animals_init();
     if (uintptr_t a = H->sym("SporeCoop::SocialSession_Init")) // BUG-1644
         H->hook_create(M, (void*)a, (void*)h_SocialSessionInit, (void**)&o_SocialSessionInit);
+    // P1-22: Hook cTribeModeStrategy::IsObjectAllowed (EP1 0x00CD7070, rebased via H->rebase) with prologue check.
+    if (uintptr_t a = H->rebase(kEP1_TribeIsObjectAllowed); a && skg::readable((const void*)a, 13)) {
+        static constexpr uint8_t kIsoPrologue[13] = {0x83, 0xEC, 0x08, 0x56, 0x8B, 0xF1, 0x80,
+                                                     0xBE, 0x98, 0x01, 0x00, 0x00, 0x00};
+        if (std::memcmp((const void*)a, kIsoPrologue, sizeof(kIsoPrologue)) == 0)
+            H->hook_create(M, (void*)a, (void*)h_TribeIsObjectAllowed, (void**)&o_TribeIsObjectAllowed);
+    }
+    // P1-24/P1-25/P1-26: Hook SocialBand_OrderNodeDestroy (EP1 0x00DA0550, rebased via H->rebase) with ASLR-safe check.
+    if (uintptr_t a = H->rebase(kEP1_SocialBandOrderNodeDestroy); a && skg::readable((const void*)a, 17)) {
+        const uint8_t* b = (const uint8_t*)a;
+        const uint32_t pool_end = (uint32_t)H->rebase(kEP1_SocialBandPoolEnd);
+        uint32_t imm = 0;
+        std::memcpy(&imm, b + 2, sizeof(imm));
+        if (b[0] == 0x8B && b[1] == 0x15 && imm == pool_end && b[6] == 0x56 && b[7] == 0x8B && b[8] == 0x74 &&
+            b[9] == 0x24 && b[10] == 0x08 && b[11] == 0x8B && b[12] == 0x8E && b[13] == 0xA8 && b[14] == 0x01 &&
+            b[15] == 0x00 && b[16] == 0x00) {
+            H->hook_create(M, (void*)a, (void*)h_SocialBandDestroy, (void**)&o_SocialBandDestroy);
+        }
+    }
     if (uintptr_t ca = H->sym("Simulator::cTribeInputStrategy::ChooseInputActionID")) // BUG-0899
         H->hook_create(M, (void*)ca, (void*)h_ChooseAction, (void**)&o_ChooseAction);
     a_RingDraw = H->sym("SporeCoop::TribeTargetRing_Draw"); // BUG-0570 (optional)
@@ -4817,8 +4965,11 @@ static int conquer_now(uint8_t from, const net::Vec3& p, bool last)
         g_conquests_refused++;
         return 0; // never conquer a player-owned rival tribe via away conquest
     }
-    void* hut = best && skg::readable(best, 0x36C) ? F<void*>(best, 0x368) : nullptr;
-    int r = best && !F<uint8_t>(best, 0x556) ? fell_hut_by(hut, from) : 0;
+    // P2-10: Guard both +0x368 (mpHut) and +0x556 (mAbandoned) with skg::readable(best, 0x557).
+    const bool best_ok = best && skg::readable(best, 0x557);
+    void* hut = best_ok ? F<void*>(best, 0x368) : nullptr;
+    const bool already_conquered = best_ok && F<uint8_t>(best, 0x556) != 0;
+    int r = best_ok && !already_conquered ? fell_hut_by(hut, from) : 0;
     if (r < 0 && !last)
         return -1;
     if (r > 0) {
@@ -4828,7 +4979,7 @@ static int conquer_now(uint8_t from, const net::Vec3& p, bool last)
     } else {
         g_conquests_refused++;
         H->log(M, SK_INFO, "tribe: player %u's conquest of the village at (%.0f %.0f %.0f) not made here: %s (BUG-0879)", (unsigned)from,
-               p.x, p.y, p.z, !best ? "no village there" : F<uint8_t>(best, 0x556) ? "already conquered" : r < 0 ? "a cinematic plays" : "no standing hut");
+               p.x, p.y, p.z, !best_ok ? "no village there" : already_conquered ? "already conquered" : r < 0 ? "a cinematic plays" : "no standing hut");
     }
     return r;
 }
@@ -6209,6 +6360,8 @@ void tick(double now)
     g_spoof_get_player_tribe = nullptr;
     g_spoof_player_tribe = nullptr;
     g_bt_current_tribe = nullptr;
+    g_ending_social_perf_tribe = nullptr;
+    g_social_init_inst_mask = 0;
     tribe_hunt_tick();
     if (is_guest() || g_go_paused)
         gameover_guest_tick(now); // BUG-0960 (also outside Tribe: the wait ends there)

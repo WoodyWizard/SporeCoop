@@ -324,8 +324,6 @@ extern int32_t together_tribe_food();
 extern bool consume_together_food_paid(int32_t cost, double now);
 extern bool spend_together_food(int32_t cost);
 
-static uint16_t read_unlocked_tool_mask();
-
 static bool tribe_tool_unlocked_for(bool rivals_on, uint8_t from, void* pt, int type)
 {
     if (from == 0 || type == 10)
@@ -1078,7 +1076,7 @@ LIFECYCLE_STATE(
     },
     []() -> size_t { return g_last_sent_totem_counts.size() + g_pending_planner_totem.tribes.size(); });
 
-static uint16_t read_unlocked_tool_mask()
+uint16_t read_unlocked_tool_mask()
 {
     if (!a_TribeUIGet_bldg)
         return 0;
@@ -1095,8 +1093,9 @@ static uint16_t read_unlocked_tool_mask()
         uint32_t* nd = (uint32_t*)buckets[i];
         for (int steps = 0; nd && steps < 256 && skg::readable(nd, 12); steps++) {
             int key = (int)nd[0];
-            int val = (int)nd[1];
-            if (key >= 1 && key <= 9 && val != 0)
+            // P1-21: cTribeModeStrategy::IsObjectAllowed (EP1 0x00CD7070) checks key presence only;
+            // ClearNodeField4 (EP1 0x00CD7010) zeroes nd[1] ("NEW!" star badge) when Village Planner closes.
+            if (tribe_logic::is_unlocked_tool_map_key(key))
                 mask |= (uint16_t)(1u << (key - 1));
             nd = (uint32_t*)nd[2];
         }

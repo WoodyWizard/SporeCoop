@@ -192,6 +192,9 @@ void restore_body_tribe(void* c, void* t)
     auto tribes = all_tribes();
     if (std::find(tribes.begin(), tribes.end(), t) == tribes.end())
         return;
+    // P1-30: detach_body released mpOwnerTribe (+0x1014); AddRef t so CitizenTeardown's Release is balanced.
+    if (vtable_ok(t, 8))
+        vcall<void>(t, 0);
     F<void*>(c, kOwnerTribeOff) = t;
     g_teardown_restored++;
 }
@@ -770,21 +773,36 @@ void guest_tick(double now)
             }
             void* mt = skg::readable((const uint8_t*)c + kOwnerTribeOff, 4) ? F<void*>(c, kOwnerTribeOff) : nullptr;
             void* pt_cur = player_tribe();
-            // BUG-2030: Immediately remove dying/KO'd mirror spatial (c+0xC0) from mt+0x354 (mSelectableMembers,
-            // counted by cTribe_UpCount 0x00C8F500) and clear selection (+0x12C) even while !g.body so enemy hut
-            // population counts drop to 0/6 immediately instead of lingering 5-8s at 1/6.
+            // BUG-2030 / P1-30: Immediately remove dying/KO'd mirror spatial (c+0xC0) from mt+0x354 (mSelectableMembers,
+            // counted by cTribe_UpCount 0x00C8F500) with balanced EA::AutoRefCount Release (c+0xC0 vt[0xC0/4], verified
+            // EP1 0x00C95280) and clear selection (+0x12C) even while !g.body so enemy hut pop drops to 0/6 immediately.
             if (mt && skg::readable((const uint8_t*)mt + 0x354, 8)) {
                 void**& sb = F<void**>(mt, 0x354);
                 void**& se = F<void**>(mt, 0x358);
                 if (sb && se >= sb && se - sb <= 256 && skg::readable(sb, (size_t)(se - sb) * sizeof(void*))) {
                     void* want = (uint8_t*)c + 0xC0;
                     void** w = sb;
-                    for (void** it = sb; it != se; ++it)
+                    size_t removed = 0;
+                    for (void** it = sb; it != se; ++it) {
                         if (*it != want)
                             *w++ = *it;
-                    for (void** it = w; it != se; ++it)
-                        *it = nullptr;
-                    se = w;
+                        else
+                            removed++;
+                    }
+                    if (removed > 0) {
+                        const bool pin_c = vtable_ok(c, 8);
+                        if (pin_c)
+                            vcall<void>(c, 0); // temporary AddRef pin while releasing removed slot refs
+                        for (void** it = w; it != se; ++it)
+                            *it = nullptr;
+                        se = w;
+                        if (vtable_ok(want, 0xC4)) {
+                            for (size_t i = 0; i < removed; i++)
+                                vcall<void>(want, 0xC0 / 4); // cSpatialObject::Release (EP1 0x00C952D3)
+                        }
+                        if (pin_c)
+                            vcall<void>(c, 1);
+                    }
                 }
             }
             if (skg::readable((const uint8_t*)c + kSelectedOff, 1))

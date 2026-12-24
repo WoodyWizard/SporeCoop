@@ -86,6 +86,25 @@ static void* g_bm_stashed_ui = nullptr;
 static std::vector<void*> g_bm_stashed_host;
 static float g_bm_stashed_timer = 0.0f;
 
+// P1-27: Temporary TribeUI+0x94..+0x98 vector swap state for non-Host Rival SOCIAL_BAND_Activate.
+struct BmBandSwapState {
+    void* ui = nullptr;
+    void** orig_begin = nullptr;
+    void** orig_end = nullptr;
+};
+static BmBandSwapState g_bm_band_swap;
+
+static void undo_bm_band_swap(void* ui, uintptr_t)
+{
+    if (!ui || ui != g_bm_band_swap.ui)
+        return;
+    if (skg::readable((const uint8_t*)ui + 0x94, 8)) {
+        F<void**>(ui, 0x94) = g_bm_band_swap.orig_begin;
+        F<void**>(ui, 0x98) = g_bm_band_swap.orig_end;
+    }
+    g_bm_band_swap = BmBandSwapState{};
+}
+
 static void undo_bm_ui_stash(void* ui, uintptr_t)
 {
     if (!ui || ui != g_bm_stashed_ui)
@@ -139,6 +158,7 @@ LIFECYCLE_STATE(
         g_bm_stashed_ui = nullptr;
         g_bm_stashed_host.clear();
         g_bm_stashed_timer = 0.0f;
+        g_bm_band_swap = BmBandSwapState{};
     },
     []() -> size_t {
         size_t bm_n = g_pending_bm_unenchant.size() + g_pending_bm_chief_fx.size();
@@ -492,11 +512,92 @@ using TribeAllianceCelebration_t = void(SK_CDECL*)(void*);
 static TribeAllianceCelebration_t o_TribeAllianceCelebration = nullptr;
 static void SK_CDECL h_TribeAllianceCelebration(void* target_tribe)
 {
-    // BUG-1644: When a Guest's rival tribe completes a social alliance on Host, skip the Host-only
-    // TRG_TotemPole_Social cinematic/camera hijack (Guest's alliance & influence are already tracked via h_ApplyRel).
-    if (is_host() && tribe_rivals::active() && g_bt_current_tribe && g_bt_current_tribe != player_tribe())
-        return;
+    // BUG-1644 / P1-26: In Tribe Rivals, decide from the ending session's performing tribe (session+0x08 from
+    // SocialBand_OrderNodeDestroy) rather than g_bt_current_tribe so Host never loses its own alliance celebration,
+    // totem segment, or tool unlocks when an NPC audience member exits last.
+    if (is_host() && tribe_rivals::active()) {
+        void* pt = player_tribe();
+        const bool has_perf = (g_ending_social_perf_tribe != nullptr);
+        const bool perf_is_host = (has_perf && g_ending_social_perf_tribe == pt);
+        const bool has_bt = (g_bt_current_tribe != nullptr);
+        const bool bt_is_host = (has_bt && g_bt_current_tribe == pt);
+        const bool bt_is_other_player =
+            (has_bt && !bt_is_host && tribe_rivals::is_player_owned_tribe(g_bt_current_tribe));
+        const bool host_allied = (!has_perf && has_bt && !bt_is_host && !bt_is_other_player)
+                                     ? tribe_rivals::is_host_allied_with_npc(target_tribe)
+                                     : false;
+        if (!tribe_logic::should_allow_alliance_celebration(true, has_perf, perf_is_host, has_bt, bt_is_host,
+                                                            bt_is_other_player, host_allied))
+            return;
+    }
     o_TribeAllianceCelebration(target_tribe);
+}
+
+// P1-27: Verified EP1 VA (SporebinEP1/SporeApp.exe dc04aee5, rebased via H->rebase in animals_init()):
+// SOCIAL_BAND_Activate (decomp FUN_00da5a40): bool __cdecl(cSPCreatureBase* c) plain ret.
+// When a non-Host Rival leader activates a social band, swap TribeUI+0x94..+0x98 to that rival's own
+// g_beastmaster[owner].animals (or empty) so Guest socializing uses Guest's enchanted animals and never steals Host's.
+// When Guest's enchanted cCreatureAnimal subsequently enters SOCIAL_BAND_Activate (pCitizen == nullptr), spoof
+// GetPlayerTribe() to its owning Guest tribe so FindNode matches Guest's active SocialBand.
+static constexpr uintptr_t kEP1_SocialBandActivate = 0x00DA59A0u;
+using SocialBandActivate_t = bool(SK_CDECL*)(void*);
+static SocialBandActivate_t o_SocialBandActivate = nullptr;
+static bool SK_CDECL h_SocialBandActivate(void* c)
+{
+    if (!is_host() || !active() || !tribe_rivals::active() || !c)
+        return o_SocialBandActivate(c);
+    void* pt = player_tribe();
+    if (!is_citizen(c)) {
+        void* bm_tribe = nullptr;
+        for (int p = 1; p < 8; p++) {
+            const auto& bm = g_beastmaster[p];
+            if (!game::alive(bm.tribe) || bm.tribe.p == pt)
+                continue;
+            for (const auto& ref : bm.animals) {
+                if (ref.p == c && game::alive(ref)) {
+                    bm_tribe = bm.tribe.p;
+                    break;
+                }
+            }
+            if (bm_tribe)
+                break;
+        }
+        if (bm_tribe) {
+            ScopedTribePtr pt_guard(g_spoof_get_player_tribe, bm_tribe, true, "tribe.soc_bm_animal_pt");
+            return o_SocialBandActivate(c);
+        }
+        return o_SocialBandActivate(c);
+    }
+    void* ct = skg::readable((const uint8_t*)c + kOwnerTribeOff, 4) ? F<void*>(c, kOwnerTribeOff) : nullptr;
+    if (!ct || ct == pt || !a_TribeUIGet_early || g_bm_band_swap.ui != nullptr)
+        return o_SocialBandActivate(c);
+    void* ui = skg::cdecl_call<void*>(a_TribeUIGet_early);
+    if (!ui || !skg::readable((const uint8_t*)ui + 0x94, 8))
+        return o_SocialBandActivate(c);
+    uint8_t owner = tribe_rivals::owner_of_tribe(ct);
+    std::vector<void*> local_animals;
+    if (owner >= 1u && owner < 8u) {
+        const auto& bm = g_beastmaster[owner];
+        for (const auto& ref : bm.animals) {
+            if (game::alive(ref) && !game::is_dead(ref.p) && skg::readable((const uint8_t*)ref.p + 0xB4C, 4) &&
+                F<void*>(ref.p, 0xB4C) != nullptr)
+                local_animals.push_back(ref.p);
+        }
+    }
+    g_bm_band_swap = {ui, F<void**>(ui, 0x94), F<void**>(ui, 0x98)};
+    size_t mark = game::swap_open(undo_bm_band_swap, ui, 0, "tribe.soc_bm_vec");
+    struct BmBandGuard {
+        void* ui = nullptr;
+        size_t mark = 0;
+        ~BmBandGuard()
+        {
+            undo_bm_band_swap(ui, 0);
+            game::swap_close(mark);
+        }
+    } guard{ui, mark};
+    F<void**>(ui, 0x94) = local_animals.empty() ? nullptr : local_animals.data();
+    F<void**>(ui, 0x98) = local_animals.empty() ? nullptr : (local_animals.data() + local_animals.size());
+    return o_SocialBandActivate(c);
 }
 
 static uintptr_t a_SetupDomHerd = 0; // BUG-1642 / BUG-1660: cTribe_SetupDomesticatedHerd (0x00C90080)
@@ -1087,6 +1188,13 @@ void animals_init()
         H->hook_create(M, (void*)a, (void*)h_BTFlyingFish, (void**)&o_BTFlyingFish);
     if (uintptr_t a = H->sym("SporeCoop::Tribe_AllianceCelebration")) // BUG-1644
         H->hook_create(M, (void*)a, (void*)h_TribeAllianceCelebration, (void**)&o_TribeAllianceCelebration);
+    // P1-27: Hook SOCIAL_BAND_Activate (EP1 0x00DA59A0, rebased via H->rebase) with verified prologue bytes.
+    if (uintptr_t a = H->rebase(kEP1_SocialBandActivate); a && skg::readable((const void*)a, 12)) {
+        static constexpr uint8_t kSbaPrologue[12] = {0x83, 0xEC, 0x18, 0x53, 0x8B, 0x5C,
+                                                     0x24, 0x20, 0x56, 0x57, 0x85, 0xDB};
+        if (std::memcmp((const void*)a, kSbaPrologue, sizeof(kSbaPrologue)) == 0)
+            H->hook_create(M, (void*)a, (void*)h_SocialBandActivate, (void**)&o_SocialBandActivate);
+    }
 }
 
 void animals_coop_init()
