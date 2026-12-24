@@ -269,10 +269,7 @@ void guest_influence(net::Reader& r)
                 if (p == own_pol && v > 0)
                     own_cnt += v;
             }
-            float pct = (x.conv != 0xFFFFFFFFu && conv_cnt > 0 && (conv_cnt + own_cnt) > 0)
-                            ? (200.0f * (float)conv_cnt / (float)(conv_cnt + own_cnt))
-                            : 0.0f;
-            F<float>(c, kCityConvert) = std::clamp(pct, 0.0f, 200.0f);
+            F<float>(c, kCityConvert) = civlogic::compute_convert_percent(x.conv != 0xFFFFFFFFu, conv_cnt, own_cnt);
         }
         if (g_economic_fix) {
             if (std::isfinite(x.buy))

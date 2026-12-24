@@ -1104,4 +1104,29 @@ inline bool should_override_planner_tile_with_own_design(bool rivals_active, uin
         return true;
     return edited_city_owner == my_id;
 }
+
+// P1-35: Compute cCity::mConvertPercent (city+0x750) matching retail EP1 SPCity.cpp:12423-12430
+// (clamped to [0.0f, 100.0f], capture threshold at 100.0f / EP1 0x00BEABAD).
+inline float compute_convert_percent(bool has_converter, int conv_followers, int owner_followers)
+{
+    if (!has_converter || conv_followers <= 0 || owner_followers < 0)
+        return 0.0f;
+    int total = conv_followers + owner_followers;
+    if (total <= 0)
+        return 0.0f;
+    float pct = 200.0f * (float)conv_followers / (float)total;
+    return std::clamp(pct, 0.0f, 100.0f);
+}
+
+// P1-35: Authoritative Host near-threshold check for CMD_CAPTURE (military +0x748 and religious +0x750
+// are both clamped to [0.0f, 100.0f], so both use >= 95.0f).
+inline bool host_near_capture_threshold(float cap_pct, uint32_t cap_pol, float conv_pct, uint32_t conv_pol,
+                                        uint32_t actor_pol)
+{
+    if (!actor_pol || actor_pol == 0xFFFFFFFFu)
+        return false;
+    bool mil_near = std::isfinite(cap_pct) && cap_pct >= 95.0f && cap_pol == actor_pol;
+    bool rel_near = std::isfinite(conv_pct) && conv_pct >= 95.0f && conv_pol == actor_pol;
+    return mil_near || rel_near;
+}
 } // namespace civlogic

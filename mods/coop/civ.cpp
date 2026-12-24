@@ -54,6 +54,25 @@ bool g_fix_roster_order_badges = true;
 COOP_FIX("civ.roster_order_badges", "BUG-2044", g_fix_roster_order_badges,
          "civ: sync vehicle roster order status badges and under-attack amber pulse to guests");
 static uintptr_t a_CityMusicLoadState, a_GetPlayerEmpire, a_StrAssign; // BUG-1672
+static uintptr_t a_SellRefundMult, a_PlayerDiff;                       // P1-31: EP1 0x00CF7BB0 & cPlayer_DifficultyLevel
+
+// P1-31: Query Spore's live difficulty-scaled building/turret sell refund multiplier
+// (EP1 0x00CF7BB0: 1.0f Easy / 0.75f Normal / 0.5f Hard), with cPlayer+0x1248 fallback.
+static float current_sell_refund_ratio()
+{
+    void* n = nm();
+    void* pl = (n && skg::readable((const uint8_t*)n + 0x74, 4)) ? F<void*>(n, 0x74) : nullptr;
+    if (pl && skg::readable(pl, 0x124C)) {
+        if (a_SellRefundMult) {
+            float r = skg::cdecl_call<float>(a_SellRefundMult);
+            if (std::isfinite(r) && r > 0.0f && r <= 1.0f)
+                return r;
+        }
+        int diff = a_PlayerDiff ? thiscall<int>(a_PlayerDiff, pl) : F<int>(pl, 0x1248);
+        return civ_rivals_logic::difficulty_sell_refund_ratio(diff);
+    }
+    return civ_rivals_logic::difficulty_sell_refund_ratio(1);
+}
 static bool g_fix_name_anthem_sync = true;
 COOP_FIX("civ.name_anthem_sync", "BUG-1672", g_fix_name_anthem_sync,
          "civ/space: sync live city/colony renames, civ/empire names, and anthem edits");
@@ -4352,6 +4371,19 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_GameCivGet = H->sym("SporeCoop::GameCiv_Get"); // BUG-2044 / BUG-2046
     a_GameCivShowPlanetWon = H->sym("SporeCoop::GameCiv_ShowPlanetWon"); // BUG-2046
     a_GameCivIsPlanetOwned = H->sym("SporeCoop::GameCiv_IsPlanetOwned"); // BUG-2046
+    a_PlayerDiff = H->sym("SporeCoop::cPlayer_DifficultyLevel");         // P1-31 (EP1 0x00C755C0)
+    {
+        // P1-31: Verified EP1 dc04aee5 cCivModeStrategy::GetBuildingSellRefundRatio (0x00CF7BB0),
+        // ASLR-rebased via H->rebase with 19-byte relative-call prologue verification.
+        static constexpr uint8_t kSellMultPrologue[19] = {
+            0xE8, 0x4B, 0x58, 0xE4, 0xFF, 0x8B, 0xC8, 0xE8, 0x84, 0x01,
+            0x27, 0x00, 0x8B, 0xC8, 0xE8, 0xFD, 0xD9, 0xF7, 0xFF};
+        uintptr_t cand = H->rebase(0x00CF7BB0u);
+        if (skg::readable((const void*)cand, sizeof(kSellMultPrologue)) &&
+            std::memcmp((const void*)cand, kSellMultPrologue, sizeof(kSellMultPrologue)) == 0) {
+            a_SellRefundMult = cand;
+        }
+    }
     if (a_CivUIAddVehicle)
         H->hook_create(M, (void*)a_CivUIAddVehicle, (void*)h_CivUIAddVehicle, (void**)&o_CivUIAddVehicle);
     if (a_CivUIUpdateOrderIcon)
@@ -5453,6 +5485,7 @@ static void host_apply_planner_sync(uint8_t from, void* city, const civ_rivals_l
         bool ruined = false;
     };
     std::vector<PendingMoveRebuild> to_rebuild;
+    float sell_ratio = current_sell_refund_ratio(); // P1-31: 1.0f Easy / 0.75f Normal / 0.5f Hard
     float applied_add_cost = 0.0f, applied_rem_refund = 0.0f;
     int blds_removed_ok = 0, blds_moved_ok = 0, blds_added_ok = 0;
     int turrets_removed_ok = 0, turrets_added_ok = 0;
@@ -5464,8 +5497,8 @@ static void host_apply_planner_sync(uint8_t from, void* city, const civ_rivals_l
             if (void* b = find_bld(rb.noun, rb.pos)) {
                 bool ruined = skg::readable(b, kBuildingState + 4) && F<int>(b, kBuildingState) == 2;
                 float native_pr = vcall<float>(b, 0x5C / 4);
-                // BUG-1724: skip refunding ruined buildings and apply native 50% sell multiplier.
-                applied_rem_refund += civ_rivals_logic::building_sell_refund(native_pr, ruined);
+                // BUG-1724 / P1-31: skip refunding ruined buildings and apply difficulty-scaled sell multiplier.
+                applied_rem_refund += civ_rivals_logic::building_sell_refund(native_pr, ruined, sell_ratio);
                 thiscall<void>(a_DestroyBuilding, city, b);
                 blds_removed_ok++;
             }
@@ -5542,10 +5575,9 @@ static void host_apply_planner_sync(uint8_t from, void* city, const civ_rivals_l
         }
     }
 
-    // BUG-1724: apply native 50% sell multiplier to removed turrets as well as removed buildings.
+    // BUG-1724 / P1-31: apply difficulty-scaled sell multiplier to removed turrets as well as removed buildings.
     float max_refund = applied_rem_refund +
-                       (float)turrets_removed_ok * civ_rivals_logic::kDefaultTurretCost *
-                           civ_rivals_logic::kBuildingSellRefundRatio;
+                       (float)turrets_removed_ok * civ_rivals_logic::kDefaultTurretCost * sell_ratio;
     if (!riv && max_refund > 0.5f)
         civ_wallet::host_note_local_credit(from, max_refund); // BUG-1724: allow Guest's legitimate local sell refund in K_REPORT
     auto city_bld_slots = [](void* c) -> int {
@@ -5994,7 +6026,7 @@ static bool host_handle_extra_cmd(uint8_t from, net::Reader& r)
             float refund = 0.0f;
             if (msg.op == PieOp::SellBuilding) {
                 float pr = vcall<float>(b, 0x5C / 4);
-                refund = civ_rivals_logic::building_sell_refund(pr, ruined);
+                refund = civ_rivals_logic::building_sell_refund(pr, ruined, current_sell_refund_ratio());
             }
             {
                 callguard::Hold applying(g_applying);

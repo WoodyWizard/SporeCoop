@@ -1195,14 +1195,38 @@ static void test_comm_actions_pie_and_host_away()
     assert(npc_surrender_eligible(4, 1, 6, false));  // dominant player vs 1-city NPC allowed
     assert(npc_surrender_eligible(2, 1, 6, true));   // explicit Host pending surrender offer allowed
 
-    // BUG-1725: Tribute & Gift war-aware divisors, bogus 0x758330B8..BD no longer relayed
-    assert(std::fabs(comm_gift_rel_scale(0x23A2D684u, 800.0f, false) - 2.0f) < 1e-4f);  // Tribute peace: /400
-    assert(std::fabs(comm_gift_rel_scale(0x23A2D684u, 800.0f, true) - 1.0f) < 1e-4f);   // Tribute war: /800
-    assert(std::fabs(comm_gift_rel_scale(0x410C4A65u, 1000.0f, false) - 10.0f) < 1e-4f); // Gift peace: /100
-    assert(std::fabs(comm_gift_rel_scale(0x410C4A65u, 3000.0f, true) - 10.0f) < 1e-4f);  // Gift war: /300
+    // BUG-1725 / P1-36: Tribute & Gift alliance-aware divisors (allied_with_other), bogus 0x758330B8..BD not relayed
+    assert(std::fabs(comm_gift_rel_scale(0x23A2D684u, 800.0f, false) - 2.0f) < 1e-4f);  // Tribute (not allied with other): /400
+    assert(std::fabs(comm_gift_rel_scale(0x23A2D684u, 800.0f, true) - 1.0f) < 1e-4f);   // Tribute (allied with other): /800
+    assert(std::fabs(comm_gift_rel_scale(0x410C4A65u, 1000.0f, false) - 10.0f) < 1e-4f); // Gift (not allied with other): /100
+    assert(std::fabs(comm_gift_rel_scale(0x410C4A65u, 3000.0f, true) - 10.0f) < 1e-4f);  // Gift (allied with other): /300
     assert(!is_relayed_civ_comm_action(0x758330B8u));
     assert(!is_relayed_civ_comm_action(0x758330BDu));
     assert(is_relayed_civ_comm_action(0x6668560Eu)); // City-buy accept still relayed
+
+    // P1-36: SPCivComm::IsAllied (EP1 0x00CFEA90) checks attitude >= 4 with any OTHER civ (!= actor && != speaker).
+    {
+        const uint32_t kActor = 0x1001u;
+        const uint32_t kSpeaker = 0x1002u;
+        const uint32_t kOtherA = 0x1003u;
+        const uint32_t kOtherB = 0x1004u;
+        // At war with speaker (attitude 0) and no other allies -> NOT allied with other -> full peacemaking Gift/Tribute credit
+        assert(!is_allied_with_other_civ(kActor, kSpeaker, {{kActor, 4}, {kSpeaker, 0}, {kOtherA, 2}, {kOtherB, 3}}));
+        // Allied with speaker itself (attitude 4) does NOT trigger penalty
+        assert(!is_allied_with_other_civ(kActor, kSpeaker, {{kSpeaker, 4}, {kOtherA, 3}}));
+        // Invalid sentinel pols (0, 0xFFFFFFFF) ignored
+        assert(!is_allied_with_other_civ(kActor, kSpeaker, {{0u, 4}, {0xFFFFFFFFu, 4}, {kOtherA, 1}}));
+        // Allied (attitude >= 4) with another civ -> triggers 3x Gift / 2x Tribute divisor
+        assert(is_allied_with_other_civ(kActor, kSpeaker, {{kSpeaker, 0}, {kOtherA, 4}}));
+        assert(is_allied_with_other_civ(kActor, kSpeaker, {{kOtherA, 2}, {kOtherB, 5}}));
+        // Verify full credit vs allied-with-other reduced credit for all 3 Gift tiers + Tribute
+        assert(std::fabs(comm_gift_rel_scale(0x410C4A65u, 1000.0f, false) - 10.0f) < 1e-4f);
+        assert(std::fabs(comm_gift_rel_scale(0x5EA6D3EDu, 2000.0f, false) - 20.0f) < 1e-4f);
+        assert(std::fabs(comm_gift_rel_scale(0xD648ED4Du, 4000.0f, false) - 40.0f) < 1e-4f);
+        assert(std::fabs(comm_gift_rel_scale(0x410C4A65u, 1000.0f, true) - (1000.0f / 300.0f)) < 1e-4f);
+        assert(std::fabs(comm_gift_rel_scale(0x23A2D684u, 2000.0f, false) - 5.0f) < 1e-4f);
+        assert(std::fabs(comm_gift_rel_scale(0x23A2D684u, 2000.0f, true) - 2.5f) < 1e-4f);
+    }
 }
 
 static void test_rivals_npc_comm_alert_transitions_and_codec()

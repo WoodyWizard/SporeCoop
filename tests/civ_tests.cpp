@@ -809,14 +809,25 @@ int main()
         CHECK(flush_guests_into_kept(false));
         CHECK(!flush_guests_into_kept(true));
 
-        // BUG-1724: City Hall exclusion, 50% sell multiplier, ruined building $0 refund, catalog cap
+        // BUG-1724 / P1-31: City Hall exclusion, difficulty-scaled sell multiplier (Easy 1.0 / Normal 0.75 / Hard 0.5),
+        // ruined building $0 refund, catalog cap
         CHECK(civ_rivals_logic::catalog_max_building_cost(0x018EA1EBu) == 0.0f); // City Hall
         CHECK(civ_rivals_logic::catalog_max_building_cost(0xDEADBEEFu) == 0.0f); // unknown noun
         CHECK(civ_rivals_logic::catalog_max_building_cost(0x018EB106u) > 0.0f);  // House
         CHECK(civ_rivals_logic::catalog_max_building_cost(0x018EA2CCu) > 0.0f);  // Factory
         CHECK(civ_rivals_logic::catalog_max_building_cost(0x01A56ABAu) > 0.0f);  // Entertainment
-        CHECK(std::fabs(civ_rivals_logic::building_sell_refund(1000.0f, false) - 500.0f) < 1e-3f);
-        CHECK(civ_rivals_logic::building_sell_refund(1000.0f, true) == 0.0f); // ruined building -> $0
+        CHECK(std::fabs(civ_rivals_logic::difficulty_sell_refund_ratio(0) - 1.0f) < 1e-5f);  // Easy
+        CHECK(std::fabs(civ_rivals_logic::difficulty_sell_refund_ratio(1) - 0.75f) < 1e-5f); // Normal
+        CHECK(std::fabs(civ_rivals_logic::difficulty_sell_refund_ratio(2) - 0.5f) < 1e-5f);  // Hard
+        CHECK(std::fabs(civ_rivals_logic::difficulty_sell_refund_ratio(99) - 0.75f) < 1e-5f); // default Normal
+        CHECK(std::fabs(civ_rivals_logic::building_sell_refund(1000.0f, false, civ_rivals_logic::difficulty_sell_refund_ratio(0)) - 1000.0f) < 1e-3f);
+        CHECK(std::fabs(civ_rivals_logic::building_sell_refund(1000.0f, false, civ_rivals_logic::difficulty_sell_refund_ratio(1)) - 750.0f) < 1e-3f);
+        CHECK(std::fabs(civ_rivals_logic::building_sell_refund(1000.0f, false, civ_rivals_logic::difficulty_sell_refund_ratio(2)) - 500.0f) < 1e-3f);
+        CHECK(std::fabs(civ_rivals_logic::building_sell_refund(1000.0f, false) - 750.0f) < 1e-3f); // default Normal
+        CHECK(civ_rivals_logic::building_sell_refund(1000.0f, true, 1.0f) == 0.0f); // ruined building -> $0
+        CHECK(civ_rivals_logic::building_sell_refund(1000.0f, false, 0.0f) == 0.0f);
+        CHECK(civ_rivals_logic::building_sell_refund(1000.0f, false, std::nanf("")) == 0.0f);
+        CHECK(std::fabs(civ_rivals_logic::building_sell_refund(1000.0f, false, 2.0f) - 1000.0f) < 1e-3f); // ratio capped at 1.0f
 
         // BUG-1725 / BUG-1728: order type validation and type 8 hostile gating
         CHECK(civ_rivals_logic::valid_vehicle_order_type(0) && civ_rivals_logic::valid_vehicle_order_type(8) &&
@@ -1126,6 +1137,11 @@ int main()
         CHECK(can_buy_city_blocked(0, 1, false, false, false)); // Neutral/Allied rival city blocked
         CHECK(!can_buy_city_blocked(0, 1, true, false, false)); // War non-capital rival city allowed
         CHECK(!can_buy_city_blocked(0, -1, false, false, false)); // ordinary NPC city allowed
+        // P1-33: Economic NPC AI must never auto-buy human players' (Host or Guest) non-capital cities
+        CHECK(can_buy_city_blocked(-1, 1, false, false, false));  // NPC buying Guest non-capital -> blocked
+        CHECK(can_buy_city_blocked(-1, 1, true, false, false));   // NPC buying Guest even if flagged war -> blocked
+        CHECK(can_buy_city_blocked(-1, 0, false, false, false));  // NPC buying Host non-capital -> blocked
+        CHECK(!can_buy_city_blocked(-1, -1, false, false, false)); // NPC buying another NPC -> allowed
 
         // BUG-2033: PlannerToastDebounce suppresses <1.5 s peeks, emits both pause & resume for >=1.5 s holds
         civlogic::PlannerToastDebounce db;
@@ -1326,6 +1342,25 @@ int main()
             CHECK(resolve_guest_npc_alert_dialog(NpcAlertKind::Custom, 0x1AA5BFF0u, false) == kCivCommGreetingDialogID);
             CHECK(resolve_guest_npc_alert_dialog(NpcAlertKind::Custom, 0x1AA5BFF0u, true) == 0x1AA5BFF0u);
             CHECK(resolve_guest_npc_alert_dialog(NpcAlertKind::None, 0x942BFB93u, true) == 0u);
+        }
+
+        // P1-35: mConvertPercent (city+0x750) is clamped [0.0f, 100.0f]; Host CMD_CAPTURE religious check uses >= 95.0f
+        {
+            CHECK(std::fabs(compute_convert_percent(false, 10, 0) - 0.0f) < 1e-4f);
+            CHECK(std::fabs(compute_convert_percent(true, 0, 10) - 0.0f) < 1e-4f);
+            CHECK(std::fabs(compute_convert_percent(true, 1, 3) - 50.0f) < 1e-4f);  // 200 * 1 / 4 = 50%
+            CHECK(std::fabs(compute_convert_percent(true, 5, 5) - 100.0f) < 1e-4f); // 200 * 5 / 10 = 100%
+            CHECK(std::fabs(compute_convert_percent(true, 10, 0) - 100.0f) < 1e-4f); // clamped to 100.0f, NOT 200.0f
+            CHECK(std::fabs(compute_convert_percent(true, 9, 1) - 100.0f) < 1e-4f);  // 180% clamped to 100.0f
+
+            const uint32_t kActor = 0x5555u;
+            const uint32_t kOther = 0x6666u;
+            CHECK(host_near_capture_threshold(0.0f, 0xFFFFFFFFu, 95.0f, kActor, kActor));  // religious >= 95% passes
+            CHECK(host_near_capture_threshold(0.0f, 0xFFFFFFFFu, 100.0f, kActor, kActor)); // religious 100% passes
+            CHECK(!host_near_capture_threshold(0.0f, 0xFFFFFFFFu, 94.9f, kActor, kActor)); // below 95% rejected
+            CHECK(!host_near_capture_threshold(0.0f, 0xFFFFFFFFu, 100.0f, kOther, kActor)); // wrong converter pol rejected
+            CHECK(host_near_capture_threshold(96.0f, kActor, 0.0f, 0xFFFFFFFFu, kActor));  // military >= 95% passes
+            CHECK(!host_near_capture_threshold(std::nanf(""), kActor, std::nanf(""), kActor, kActor));
         }
     }
     printf(g_fail ? "civ_tests: %d FAILED\n" : "civ_tests: all passed\n", g_fail);

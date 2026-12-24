@@ -162,6 +162,13 @@ static uintptr_t a_CityRemoveTradeByPol = 0;
 static uintptr_t a_CityCaptureFromTalk = 0;
 static uintptr_t a_UpdateHolomessiah = 0; // P0-15: cCity::UpdateHolomessiah (EP1 0x00BEAD00, GOG16 0x00BEACE0 = CaptureFromTalk + 0xF00)
 static uintptr_t a_ClockElapsed_riv = 0;  // P0-15: SporeCoop::Clock_Elapsed (EP1 0x00BC3300)
+static uintptr_t a_LaunchTargetedSW = 0;  // P1-34: SporeCoop::City_LaunchTargetedSW (EP1 0x00BDC2F0)
+static uintptr_t a_CivBuyCities = 0;      // P1-33: cCivilization::BuyCities (EP1 0x00BF12B0)
+static uintptr_t a_RelLevel = 0;          // P1-36: Simulator::cRelationshipManager::GetRelationshipLevel (EP1 0x00D008E0)
+static uintptr_t a_CityIsMusicActive = 0; // P2-04: cCity::IsMusicActive (EP1 0x00BDA0F0)
+static uintptr_t a_RecordFoughtEnemy = 0; // P2-05: cRelationshipManager::RecordFoughtEnemyEvent (EP1 0x00D062B0)
+static uintptr_t a_RecordFoughtEnemy_PlayerCiv_Ret = 0; // P2-05: return address inside RecordFoughtEnemyEvent (+0x2D = 0x00D062DD)
+static uintptr_t a_PlayerDiff = 0;        // P2-05: SporeCoop::cPlayer_DifficultyLevel (EP1 0x00C755C0)
 static uintptr_t a_IsAirUnlocked = 0;
 static uintptr_t a_CanBuyCity = 0;
 static uintptr_t a_CommMgrGet = 0;
@@ -175,7 +182,9 @@ static uintptr_t a_GetPlanetID = 0;
 
 constexpr uint32_t kRelDelta = 0x530CF07; // raw delta relationship event (wsync.cpp)
 constexpr uintptr_t kCivWealth = 0x98;
+constexpr uintptr_t kCivCityMusic = 0x274; // P2-04: cCivilization::mCityMusic (verified EP1 0x00BFC439)
 constexpr uintptr_t kCivLevel = 0x298;    // cCivilization city tier: 2=1..3 cities, 3=4+ (Air unlocked), 4=all
+constexpr uintptr_t kCivMusicCity = 0x454; // P2-04: cCivilization::mMusicCity (verified EP1 0x00BFC443)
 constexpr uintptr_t kCivSwTools = 0x470;  // eastl::vector<intrusive_ptr<cSpaceToolData>> (12 entries on player civ, empty on NPC)
 constexpr uintptr_t kCivSwTimers = 0x490; // eastl::vector<cGameTime> (12 entries, stride 0x20)
 constexpr uintptr_t kCivDomesticBudget = 0x4AC;
@@ -195,6 +204,9 @@ using CityIsPlayer_t = bool(SK_THISCALL*)(void*);
 using CivAI_t = void(SK_THISCALL*)(void*);
 using CanTargetSW_t = bool(SK_CDECL*)(int, const float*);
 using LaunchGlobalSW_t = void(SK_THISCALL*)(void*);
+using LaunchTargetedSW_t = void(SK_THISCALL*)(void*, int, const float*);
+using CivBuyCities_t = void(SK_THISCALL*)(void*);
+using RecordFoughtEnemy_t = float(SK_THISCALL*)(void*, uint32_t, uint32_t, uint32_t, float);
 using TradeDelivery_t = float(SK_THISCALL*)(void*, uint32_t, float, void*);
 using CivDtor_t = void(SK_THISCALL*)(void*);
 using CivScalarDtor_t = void*(SK_THISCALL*)(void*, uint32_t);
@@ -219,6 +231,10 @@ static LaunchGlobalSW_t o_LaunchGlobalSW = nullptr;
 static LaunchGlobalSW_t o_LaunchFanaticalFrenzy = nullptr;
 static LaunchGlobalSW_t o_LaunchGlobalMerger = nullptr;
 static LaunchGlobalSW_t o_UpdateHolomessiah = nullptr;
+static LaunchTargetedSW_t o_LaunchTargetedSW = nullptr;
+static CivBuyCities_t o_CivBuyCities = nullptr;
+static RecordFoughtEnemy_t o_RecordFoughtEnemy = nullptr;
+static uint32_t g_fought_enemy_pol = 0; // P2-05: scoped Guest pol override inside h_RecordFoughtEnemy
 static TradeDelivery_t o_TradeDelivery = nullptr;
 static CivDtor_t o_CivDtor = nullptr;
 static CivScalarDtor_t o_CivScalarDtor = nullptr;
@@ -2067,6 +2083,13 @@ static void on_save_end()
 // ---- Hooks (R1, R2, R4, R7) ----
 static void* SK_THISCALL h_GetPlayerCiv(void* nm)
 {
+    // P2-05: Scoped Guest political ID match inside cRelationshipManager::RecordFoughtEnemyEvent
+    // (EP1 0x00D062D8 -> ret 0x00D062DD) so Guest kills trigger native common-enemy diplomacy bonuses.
+    if (g_fought_enemy_pol && a_RecordFoughtEnemy_PlayerCiv_Ret &&
+        (uintptr_t)__builtin_return_address(0) == a_RecordFoughtEnemy_PlayerCiv_Ret) {
+        if (void* ec = civ_by_pol(g_fought_enemy_pol))
+            return ec;
+    }
     if (swap_active_now()) {
         if (void* my_civ = civ_by_pol(guest_my_pol())) {
             g_st.swap_hits++;
@@ -2103,6 +2126,33 @@ static bool SK_THISCALL h_CityIsPlayer(void* spatial)
     return o_CityIsPlayer(spatial);
 }
 
+// P2-04: Run the 4-line city music check from the tail of Civilization_AI (EP1 0x00BFC439..0x00BFC4B0):
+//   civ+0x274 = mCityMusic (vt[13]=IsPlaying, vt[9]=Start(pos), vt[11]=Pause(bool))
+//   civ+0x454 = mMusicCity (spatial at +0x120 vt[11]=GetPosition, cCity::IsMusicActive EP1 0x00BDA0F0)
+static void update_civ_city_music(void* civ)
+{
+    if (!civ || !a_CityIsMusicActive || !skg::readable(civ, kCivMusicCity + 4))
+        return;
+    void* music = F<void*>(civ, kCivCityMusic);
+    void* mcity = F<void*>(civ, kCivMusicCity);
+    if (!music || !mcity || civ::vec_of((uint8_t*)civ + civ::kCivCities).empty())
+        return;
+    if (!skg::readable(music, 4) || !skg::readable(*(void**)music, 0x38))
+        return;
+    if (!skg::readable(mcity, kCitySpatialOff + 4))
+        return;
+    void* spatial = (uint8_t*)mcity + kCitySpatialOff;
+    if (!skg::readable(*(void**)spatial, 0x30))
+        return;
+    if (skg::vcall<int>(music, 13) == 0) {
+        const float* pos = skg::vcall<const float*>(spatial, 11);
+        if (pos)
+            skg::vcall<void>(music, 9, pos);
+    }
+    bool paused = thiscall<bool>(a_CityIsMusicActive, mcity);
+    skg::vcall<void>(music, 11, paused);
+}
+
 static void SK_THISCALL h_CivAI(void* civ)
 {
     if (active() && civ) {
@@ -2111,15 +2161,18 @@ static void SK_THISCALL h_CivAI(void* civ)
         if (is_host() && ((pid >= 1 && pid < kMaxPlayers) ||
                           (g_fix_civ_rejoin_nation && g_saved_nations.is_reserved_pol(pol)))) {
             // R2: guest-assigned (or temporarily disconnected) nation on host: skip NPC AI planner/diplomacy/growth/budgets,
-            // run only the 6 s passive city + spice derrick income tick into mWealth (+0x98).
+            // run only the 6 s passive city + spice derrick income tick into mWealth (+0x98) and city music check (P2-04).
             g_st.ai_blocked++;
             if (a_CivIncomeTick)
                 thiscall<void>(a_CivIncomeTick, civ);
+            update_civ_city_music(civ);
             return;
         }
         if (is_guest()) {
-            // BUG-1640: Guest never runs NPC AI for ANY nation (eliminates phantom NPC comm popups and drift).
+            // BUG-1640 / P2-04: Guest skips NPC AI for all nations, but keeps the 4-line mCityMusic check alive
+            // so my_civ (and viewed cities) are not permanently silenced.
             g_st.ai_blocked++;
+            update_civ_city_music(civ);
             return;
         }
     }
@@ -2348,6 +2401,19 @@ static void SK_THISCALL h_LaunchFanaticalFrenzy(void* city)
         return;
     }
     o_LaunchFanaticalFrenzy(city);
+}
+
+// P1-34: Gadget Bomb (SW 1) inside City_LaunchTargetedSW (EP1 0x00BDC2F0) broadcasts 0x05776D99 planet-wide
+// to every civ != launcher (0x00BDC412..0x00BDC487). Hold g_in_global_sw_launch when kind == 1 so on_rel_apply
+// does not auto-declare Rivals War on innocent Neutral human rivals.
+static void SK_THISCALL h_LaunchTargetedSW(void* city, int kind, const float* target)
+{
+    if (active() && kind == 1) {
+        callguard::Hold global_sw(g_in_global_sw_launch);
+        o_LaunchTargetedSW(city, kind, target);
+        return;
+    }
+    o_LaunchTargetedSW(city, kind, target);
 }
 
 // P0-15: Hook cCity::UpdateHolomessiah (EP1 0x00BEAD00, GOG16 0x00BEACE0, SPCity.cpp:16129-16212).
@@ -2618,31 +2684,107 @@ static float SK_THISCALL h_RelBorder(void* rm, void* civA, void* civB)
     return call_rel_calc_guest_parity(o_RelBorder, rm, civA, civB);
 }
 
-static void SK_THISCALL h_PickAttackTarget(void* civ, int purpose)
+// P2-05: Read Host's current difficulty level (0=Easy, 1=Normal, 2=Hard) from cPlayer+0x1248.
+static int host_difficulty_level()
 {
-    // BUG-1676: FUN_00BFA7A0 multiplies target score by 16x on Easy when target+0x89==0.
-    // Spoof guest/reserved nations' +0x89=1 while an NPC runs target scoring so Guests match Host.
+    void* pl = cplayer_ptr();
+    if (!pl || !skg::readable(pl, 0x124C))
+        return 1;
+    return a_PlayerDiff ? thiscall<int>(a_PlayerDiff, pl) : F<int>(pl, 0x1248);
+}
+
+// P1-33 / P2-05: SEH-safe scoped spoof of Guest and offline-reserved nations' +0x89 (mIsPlayerOwned) = 1,
+// plus optional city+0x33C (kCityIsPlayer) = 1 on Easy for the city-count attack shield in PickAttackTarget.
+struct GuestParitySpoof {
+    std::vector<std::pair<void*, size_t>> civs;
+    std::vector<std::pair<void*, size_t>> cities;
+
+    GuestParitySpoof(void* self_civ, const char* civ_tag, bool spoof_easy_cities)
+    {
+        auto spoof_civ = [&](void* gc) {
+            if (!gc || gc == self_civ || !skg::readable(gc, kCivIsPlayer + 1))
+                return;
+            if (F<uint8_t>(gc, kCivIsPlayer) == 0) {
+                size_t m = game::swap_open(game::swap_undo_u8, (uint8_t*)gc + kCivIsPlayer, 0, civ_tag);
+                F<uint8_t>(gc, kCivIsPlayer) = 1;
+                civs.push_back({gc, m});
+            }
+            if (spoof_easy_cities) {
+                for (void* c : civ::vec_of((uint8_t*)gc + civ::kCivCities)) {
+                    if (!c || !skg::readable(c, kCityIsPlayer + 1) || F<uint8_t>(c, kCityIsPlayer) != 0)
+                        continue;
+                    size_t cm = game::swap_open(game::swap_undo_u8, (uint8_t*)c + kCityIsPlayer, 0, "civ.ai_att_city");
+                    F<uint8_t>(c, kCityIsPlayer) = 1;
+                    cities.push_back({c, cm});
+                }
+            }
+        };
+        for (int i = 1; i < kMaxPlayers; i++) {
+            if (g_nations[i].assigned && g_nations[i].pol_id)
+                spoof_civ(civ_by_pol(g_nations[i].pol_id));
+        }
+        if (g_fix_civ_rejoin_nation) {
+            for (const auto& [k, sv] : g_saved_nations.by_key) {
+                (void)k;
+                if (sv.pol_id)
+                    spoof_civ(civ_by_pol(sv.pol_id));
+            }
+        }
+    }
+
+    ~GuestParitySpoof()
+    {
+        for (int i = (int)cities.size() - 1; i >= 0; i--) {
+            F<uint8_t>(cities[i].first, kCityIsPlayer) = 0;
+            game::swap_close(cities[i].second);
+        }
+        for (int i = (int)civs.size() - 1; i >= 0; i--) {
+            F<uint8_t>(civs[i].first, kCivIsPlayer) = 0;
+            game::swap_close(civs[i].second);
+        }
+    }
+};
+
+// P1-33: Economic NPC AI BuyCities (EP1 0x00BF12B0) skips only civ+0x89==1 (Host), silently auto-buying
+// Guest/reserved nations' non-capital cities. Spoof Guest + reserved nations' +0x89=1 across BuyCities.
+static void SK_THISCALL h_CivBuyCities(void* civ)
+{
     if (active() && is_host() && civ) {
         if (is_guest_nation(civ) || is_reserved_nation(civ))
             return;
-        void* spoofed[kMaxPlayers] = {};
-        size_t marks[kMaxPlayers] = {};
-        int ns = 0;
-        for (int i = 1; i < kMaxPlayers; i++) {
-            if (!g_nations[i].assigned || !g_nations[i].pol_id)
-                continue;
-            void* gc = civ_by_pol(g_nations[i].pol_id);
-            if (!gc || gc == civ || !skg::readable(gc, kCivIsPlayer + 1) || F<uint8_t>(gc, kCivIsPlayer) != 0)
-                continue;
-            marks[ns] = game::swap_open(game::swap_undo_u8, (uint8_t*)gc + kCivIsPlayer, 0, "civ.ai_att_guest");
-            F<uint8_t>(gc, kCivIsPlayer) = 1;
-            spoofed[ns++] = gc;
-        }
+        GuestParitySpoof spoof(civ, "civ.ai_buy_guest", false);
+        o_CivBuyCities(civ);
+        return;
+    }
+    o_CivBuyCities(civ);
+}
+
+// P2-05: Hook cRelationshipManager::RecordFoughtEnemyEvent (EP1 0x00D062B0, returns float in ST(0)) so
+// Guest kills trigger the same common-enemy diplomacy bonuses as Host kills.
+static float SK_THISCALL h_RecordFoughtEnemy(void* rm, uint32_t id, uint32_t enemy_id, uint32_t event_id, float value)
+{
+    if (active() && is_host() && std::isfinite(value) && value > 0.0f && player_of_pol(enemy_id) >= 1) {
+        uint32_t prev = g_fought_enemy_pol;
+        size_t mark = game::swap_open(game::swap_undo_u32, &g_fought_enemy_pol, prev, "civ.fought_enemy");
+        g_fought_enemy_pol = enemy_id;
+        float r = o_RecordFoughtEnemy(rm, id, enemy_id, event_id, value);
+        g_fought_enemy_pol = prev;
+        game::swap_close(mark);
+        return r;
+    }
+    return o_RecordFoughtEnemy(rm, id, enemy_id, event_id, value);
+}
+
+static void SK_THISCALL h_PickAttackTarget(void* civ, int purpose)
+{
+    // BUG-1676 / P2-05: FUN_00BFA7A0 checks city+0x33C (IsPlayerOwned Easy city-count shield at 0x00BFAA4E)
+    // and multiplies target score by 16x on Easy when target+0x89==0 (0x00BFACFA).
+    // Spoof Guest + offline-reserved nations' +0x89=1 (and city+0x33C=1 on Easy) while an NPC scores targets.
+    if (active() && is_host() && civ) {
+        if (is_guest_nation(civ) || is_reserved_nation(civ))
+            return;
+        GuestParitySpoof spoof(civ, "civ.ai_att_guest", host_difficulty_level() <= 0);
         o_PickAttackTarget(civ, purpose);
-        for (int i = ns - 1; i >= 0; i--) {
-            F<uint8_t>(spoofed[i], kCivIsPlayer) = 0;
-            game::swap_close(marks[i]);
-        }
         return;
     }
     o_PickAttackTarget(civ, purpose);
@@ -2650,28 +2792,13 @@ static void SK_THISCALL h_PickAttackTarget(void* civ, int purpose)
 
 static void SK_THISCALL h_PickNemesis(void* civ)
 {
-    // BUG-1676: FUN_00BF8580 skips +0x89!=0 when picking an NPC's +0x46C nemesis. Spoof Guests to +0x89=1.
+    // BUG-1676 / P2-05: FUN_00BF8580 skips +0x89!=0 when picking an NPC's +0x46C nemesis.
+    // Spoof both active Guests and offline-reserved nations to +0x89=1.
     if (active() && is_host() && civ) {
         if (is_guest_nation(civ) || is_reserved_nation(civ))
             return;
-        void* spoofed[kMaxPlayers] = {};
-        size_t marks[kMaxPlayers] = {};
-        int ns = 0;
-        for (int i = 1; i < kMaxPlayers; i++) {
-            if (!g_nations[i].assigned || !g_nations[i].pol_id)
-                continue;
-            void* gc = civ_by_pol(g_nations[i].pol_id);
-            if (!gc || gc == civ || !skg::readable(gc, kCivIsPlayer + 1) || F<uint8_t>(gc, kCivIsPlayer) != 0)
-                continue;
-            marks[ns] = game::swap_open(game::swap_undo_u8, (uint8_t*)gc + kCivIsPlayer, 0, "civ.ai_nem_guest");
-            F<uint8_t>(gc, kCivIsPlayer) = 1;
-            spoofed[ns++] = gc;
-        }
+        GuestParitySpoof spoof(civ, "civ.ai_nem_guest", false);
         o_PickNemesis(civ);
-        for (int i = ns - 1; i >= 0; i--) {
-            F<uint8_t>(spoofed[i], kCivIsPlayer) = 0;
-            game::swap_close(marks[i]);
-        }
         return;
     }
     o_PickNemesis(civ);
@@ -2838,9 +2965,14 @@ static void host_apply_comm_action(uint8_t from, const CommActionMsg& m)
             g_pending_npc_offers.erase(oit);
         g_npc_offer_cooldown[ckey] = now;
         if ((act == 0xE7977907u || act == 0xD50A1A6Du) && offer_target && a_CityRemoveTradeByPol) {
-            for (void* c : civ::vec_of((uint8_t*)actor_civ + civ::kCivCities))
-                if (c)
-                    thiscall<void*>(a_CityRemoveTradeByPol, c, offer_target);
+            // P1-37: Loop up to 32 times until City_RemoveTradeRouteByPol returns nullptr so every route to
+            // offer_target is torn down even on builds where RemoveById erases only the first matching entry.
+            for (void* c : civ::vec_of((uint8_t*)actor_civ + civ::kCivCities)) {
+                if (!c)
+                    continue;
+                for (int g = 0; g < 32 && thiscall<void*>(a_CityRemoveTradeByPol, c, offer_target) != nullptr; ++g) {
+                }
+            }
         }
         if (act == 0xE7977907u) {
             host_spend_civ_money(speaker_civ, 4000.0f);
@@ -2944,9 +3076,37 @@ static void host_apply_comm_action(uint8_t from, const CommActionMsg& m)
             return;
         if (civ::o_AddMoney)
             civ::o_AddMoney(speaker_civ, amt, 0);
-        // BUG-1725: match native war-aware divisors (Tribute /400 or /800 at war; Gift /100 or /300 at war).
-        bool at_war = rel_get(m.speaker_pol, actor_pol) <= kNpcHostileThreshold;
-        float rel_scale = comm_gift_rel_scale(act, amt, at_war);
+        // P1-36: Match SPCivComm::IsAllied (EP1 0x00CFEA90): divide Gift by 3x and Tribute by 2x iff actor is
+        // already allied (attitude >= 4) with at least one OTHER civ (other != actor && other != speaker).
+        auto is_allied_with_other = [&](uint32_t act_pol, uint32_t spk_pol) -> bool {
+            void* mgr = rel_mgr();
+            int act_pid = player_of_pol(act_pol);
+            std::vector<std::pair<uint32_t, int>> attitudes;
+            for (void* oc : all_civs()) {
+                if (!oc)
+                    continue;
+                uint32_t op = civ::pol_of(oc);
+                if (!op || op == 0xFFFFFFFFu || op == act_pol || op == spk_pol)
+                    continue;
+                int op_pid = player_of_pol(op);
+                if (act_pid >= 0 && op_pid >= 0 && act_pid < kMaxPlayers && op_pid < kMaxPlayers &&
+                    rivals::allied((uint8_t)act_pid, (uint8_t)op_pid)) {
+                    attitudes.push_back({op, 4});
+                    continue;
+                }
+                int att = 2;
+                if (mgr && a_RelCalc) {
+                    float rel = thiscall<float>(a_RelCalc, mgr, op, act_pol, 1);
+                    if (std::isfinite(rel))
+                        att = a_RelLevel ? thiscall<int>(a_RelLevel, mgr, rel)
+                                         : (rel >= kNpcAllyThreshold ? 4 : 2);
+                }
+                attitudes.push_back({op, att});
+            }
+            return is_allied_with_other_civ(act_pol, spk_pol, attitudes);
+        };
+        bool allied_other = is_allied_with_other(actor_pol, m.speaker_pol);
+        float rel_scale = comm_gift_rel_scale(act, amt, allied_other);
         rel_apply_event(m.speaker_pol, actor_pol, 0x0526E4F2u, rel_scale);
         host_broadcast_assign(now_s(), -1);
     } else if (act == 0x26B14441u) {
@@ -3349,9 +3509,15 @@ static void host_apply_guest_species(uint8_t pid, void* gc)
         sk = creations::player_key(pid, creations::kCreature);
     if (!sk.instance)
         return;
-    // RTS-12 / BUG-1675: compare full creations::Key and record original in g_applied_species for save-stripping.
-    if (g_species_applied[pid].instance == sk.instance && g_species_applied[pid].type == sk.type &&
-        g_species_applied[pid].group == sk.group)
+    // RTS-12 / BUG-1675 / P1-32: compare against live cCivilization+0x268 in addition to g_species_applied[pid]
+    // so any native overwrite (e.g. Civ Outfitter ContinueLoading) is detected and restored immediately.
+    bool live_matches = false;
+    if (skg::readable(gc, kCivSpeciesKey + 12)) {
+        const uint32_t* cur = &F<uint32_t>(gc, kCivSpeciesKey);
+        live_matches = (cur[0] == sk.instance && cur[1] == sk.type && cur[2] == sk.group);
+    }
+    if (live_matches && g_species_applied[pid].instance == sk.instance &&
+        g_species_applied[pid].type == sk.type && g_species_applied[pid].group == sk.group)
         return;
     uint32_t pol = civ::pol_of(gc);
     record_and_apply_species(pid, gc, pol, sk);
@@ -3786,8 +3952,11 @@ static void sync_player_native_diplomacy()
                         for (void* c : civ::vec_of((uint8_t*)civ_a + civ::kCivCities)) {
                             if (!c)
                                 continue;
-                            if (a_CityRemoveTradeByPol)
-                                thiscall<void*>(a_CityRemoveTradeByPol, c, enemy_pol);
+                            if (a_CityRemoveTradeByPol) {
+                                // P1-37: Loop up to 32 times until nullptr so all trade routes to enemy_pol are removed.
+                                for (int g = 0; g < 32 && thiscall<void*>(a_CityRemoveTradeByPol, c, enemy_pol) != nullptr; ++g) {
+                                }
+                            }
                             if (skg::readable(c, 0x760) && F<uint32_t>(c, 0x75C) == enemy_pol) {
                                 F<float>(c, 0x758) = 0.0f;
                                 F<uint32_t>(c, 0x75C) = 0xFFFFFFFFu;
@@ -5549,6 +5718,9 @@ void init()
     a_RelCalc = H->sym("Simulator::cRelationshipManager::CalculateRelationship");
     a_RelCalcAbs = H->sym("Simulator::cRelationshipManager::CalculateRelationshipAbsolute");
     a_RelApply = H->sym("Simulator::cRelationshipManager::ApplyRelationship");
+    a_RelLevel = H->sym("Simulator::cRelationshipManager::GetRelationshipLevel");
+    a_PlayerDiff = H->sym("SporeCoop::cPlayer_DifficultyLevel");
+    a_LaunchTargetedSW = H->sym("SporeCoop::City_LaunchTargetedSW");
     a_GameCivGet = H->sym("SporeCoop::GameCiv_Get");
     a_GameCivShowWon = H->sym("SporeCoop::GameCiv_ShowPlanetWon");
     a_SimCamGet = H->sym("SporeCoop::SimCamera_Get");
@@ -5580,6 +5752,51 @@ void init()
             std::memcmp((const void*)cand, kHoloPrologue, sizeof(kHoloPrologue)) == 0) {
             a_UpdateHolomessiah = cand;
         }
+    }
+    // P1-33: Resolve cCivilization::BuyCities (EP1 dc04aee5 0x00BF12B0, rebased via H->rebase with
+    // ASLR-invariant 19-byte prologue verification).
+    {
+        static constexpr uint8_t kBuyCitiesPrologue[19] = {
+            0x83, 0xEC, 0x10, 0x55, 0x8B, 0xE9, 0x80, 0xBD, 0x8A, 0x00,
+            0x00, 0x00, 0x00, 0x0F, 0x85, 0xDD, 0x00, 0x00, 0x00};
+        uintptr_t cand = H->rebase(0x00BF12B0u);
+        if (skg::readable((const void*)cand, sizeof(kBuyCitiesPrologue)) &&
+            std::memcmp((const void*)cand, kBuyCitiesPrologue, sizeof(kBuyCitiesPrologue)) == 0) {
+            a_CivBuyCities = cand;
+        }
+    }
+    // P2-04: Resolve cCity::IsMusicActive (EP1 dc04aee5 0x00BDA0F0, called from Civilization_AI 0x00BFC4A1),
+    // rebased via H->rebase with ASLR-invariant 16-byte prologue verification.
+    {
+        static constexpr uint8_t kIsMusicPrologue[16] = {
+            0x56, 0x8B, 0xF1, 0x8B, 0x86, 0x2C, 0x06, 0x00, 0x00, 0x8B, 0x96, 0x30, 0x06, 0x00, 0x00, 0x32};
+        uintptr_t cand = H->rebase(0x00BDA0F0u);
+        if (skg::readable((const void*)cand, sizeof(kIsMusicPrologue)) &&
+            std::memcmp((const void*)cand, kIsMusicPrologue, sizeof(kIsMusicPrologue)) == 0) {
+            a_CityIsMusicActive = cand;
+        }
+    }
+    // P2-05: Resolve cRelationshipManager::RecordFoughtEnemyEvent (EP1 dc04aee5 0x00D062B0, returns float ST(0)),
+    // rebased via H->rebase with ASLR-safe opcode, rebased-float, and +0x28 GetPlayerCivilization call verification.
+    {
+        static constexpr uint8_t kFoughtHead[10] = {
+            0x51, 0xF3, 0x0F, 0x10, 0x44, 0x24, 0x14, 0x0F, 0x2F, 0x05};
+        static constexpr uint8_t kFoughtMid[13] = {
+            0x53, 0x8B, 0x5C, 0x24, 0x10, 0x55, 0x8B, 0x6C, 0x24, 0x10, 0x57, 0x8B, 0xF9};
+        static constexpr uint8_t kFoughtCall[5] = {0xE8, 0xB3, 0xFC, 0xE1, 0xFF};
+        uintptr_t cand = H->rebase(0x00D062B0u);
+        const uint8_t* b = (const uint8_t*)cand;
+        if (skg::readable(b, 48) && std::memcmp(b, kFoughtHead, sizeof(kFoughtHead)) == 0 &&
+            *(const uint32_t*)(b + 10) == (uint32_t)H->rebase(0x014852B4u) &&
+            std::memcmp(b + 14, kFoughtMid, sizeof(kFoughtMid)) == 0 &&
+            std::memcmp(b + 40, kFoughtCall, sizeof(kFoughtCall)) == 0) {
+            a_RecordFoughtEnemy = cand;
+        }
+    }
+    if (a_RecordFoughtEnemy && skg::readable((const uint8_t*)a_RecordFoughtEnemy + 40, 7)) {
+        const uint8_t* cb = (const uint8_t*)a_RecordFoughtEnemy + 40;
+        if (cb[0] == 0xE8 && cb[5] == 0x85 && cb[6] == 0xC0)
+            a_RecordFoughtEnemy_PlayerCiv_Ret = a_RecordFoughtEnemy + 0x2Du;
     }
     // BUG-2032: Resolve GameCiv_IsAirUnlocked (0x00CF7760) directly or via byte-verified offset from GameCiv_IsPlanetOwned (+0x30).
     a_IsAirUnlocked = H->sym("SporeCoop::GameCiv_IsAirUnlocked");
@@ -5622,6 +5839,12 @@ void init()
         H->hook_create(M, (void*)a_UpdateHolomessiah, (void*)h_UpdateHolomessiah, (void**)&o_UpdateHolomessiah);
     if (a_LaunchGlobalMerger)
         H->hook_create(M, (void*)a_LaunchGlobalMerger, (void*)h_LaunchGlobalMerger, (void**)&o_LaunchGlobalMerger);
+    if (a_LaunchTargetedSW) // P1-34: suppress planet-wide 0x05776D99 auto-war on Gadget Bomb (SW 1)
+        H->hook_create(M, (void*)a_LaunchTargetedSW, (void*)h_LaunchTargetedSW, (void**)&o_LaunchTargetedSW);
+    if (a_CivBuyCities) // P1-33: spoof Guest/reserved +0x89=1 across Economic NPC BuyCities
+        H->hook_create(M, (void*)a_CivBuyCities, (void*)h_CivBuyCities, (void**)&o_CivBuyCities);
+    if (a_RecordFoughtEnemy && a_RecordFoughtEnemy_PlayerCiv_Ret) // P2-05: Guest parity in RecordFoughtEnemyEvent
+        H->hook_create(M, (void*)a_RecordFoughtEnemy, (void*)h_RecordFoughtEnemy, (void**)&o_RecordFoughtEnemy);
     if (a_TradeDelivery)
         H->hook_create(M, (void*)a_TradeDelivery, (void*)h_TradeDelivery, (void**)&o_TradeDelivery);
     if (a_CityChangeOwner)

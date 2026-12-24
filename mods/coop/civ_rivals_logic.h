@@ -433,7 +433,6 @@ constexpr uint8_t kSkCommAction = 22;  // BUG-1640: guest -> host native FUN_00C
 constexpr uint8_t kSkTradePrompt = 23; // BUG-1640: host -> guest native trade route Accept/Decline prompt
 constexpr float kDefaultTurretCost = 500.0f;
 constexpr float kMaxBuildingPrice = 100000.0f;
-constexpr float kBuildingSellRefundRatio = 0.5f; // BUG-1724: native Spore 50% sell multiplier
 constexpr float kMinGiftAmount = 100.0f;         // BUG-1723: minimum alliance gift amount
 constexpr float kMinGiftInfluenceAmount = 500.0f; // BUG-1723: minimum gift amount to earn Influence
 constexpr double kGiftInfluenceCooldown = 30.0;  // BUG-1723: per-sender Influence cooldown (seconds)
@@ -463,11 +462,26 @@ inline bool quat_changed(const Quat4& a, const Quat4& b)
 
 inline bool ornament_moved(const Vec3& a, const Vec3& b) { return dist3(a, b) > 0.5f; }
 
-inline float building_sell_refund(float native_cost, bool ruined)
+// P1-31: Native Spore difficulty-scaled building/turret sell refund multiplier
+// (EP1 0x00CF7BB0: Easy 0 -> 1.0f, Normal 1 -> 0.75f, Hard 2 -> 0.5f, default Normal 0.75f).
+inline float difficulty_sell_refund_ratio(int difficulty_level)
+{
+    switch (difficulty_level) {
+    case 0: return 1.0f;
+    case 1: return 0.75f;
+    case 2: return 0.5f;
+    default: return 0.75f;
+    }
+}
+
+inline float building_sell_refund(float native_cost, bool ruined, float refund_ratio = 0.75f)
 {
     if (ruined || !std::isfinite(native_cost) || native_cost <= 0.0f)
         return 0.0f;
-    return std::min(native_cost, kMaxBuildingPrice) * kBuildingSellRefundRatio;
+    if (!std::isfinite(refund_ratio) || refund_ratio <= 0.0f)
+        return 0.0f;
+    float r = std::min(refund_ratio, 1.0f);
+    return std::min(native_cost, kMaxBuildingPrice) * r;
 }
 
 inline float catalog_max_building_cost(uint32_t noun)
@@ -487,14 +501,29 @@ inline bool valid_vehicle_order_type(int type) { return type >= 0 && type <= 11;
 // BUG-1725: include type 8 (derrick/target capture/raid order) alongside 1, 2, 3 in Civ Rivals attack gating.
 inline bool is_hostile_vehicle_order(int type) { return type == 1 || type == 2 || type == 3 || type == 8; }
 
-// BUG-1725: native Civ comm Tribute (0x23A2D684) and Gift (0x410C4A65/0x5EA6D3ED/0xD648ED4D) war-aware divisors.
-inline float comm_gift_rel_scale(uint32_t action_id, float amount, bool at_war)
+// P1-36: Pure equivalent of SPCivComm::IsAllied (EP1 0x00CFEA90): returns true iff actor is already allied
+// (attitude >= 4) with at least one OTHER civilization (other_pol != actor_pol && other_pol != speaker_pol).
+inline bool is_allied_with_other_civ(uint32_t actor_pol, uint32_t speaker_pol,
+                                     const std::vector<std::pair<uint32_t, int>>& other_attitudes)
+{
+    for (const auto& [other_pol, attitude] : other_attitudes) {
+        if (!other_pol || other_pol == 0xFFFFFFFFu || other_pol == actor_pol || other_pol == speaker_pol)
+            continue;
+        if (attitude >= 4)
+            return true;
+    }
+    return false;
+}
+
+// P1-36: Native Civ comm Tribute (0x23A2D684) and Gift (0x410C4A65/0x5EA6D3ED/0xD648ED4D) alliance-aware divisors
+// (EP1 0x00CFF776 / 0x00CFFAE5): Gift divides by 3x and Tribute divides by 2x when allied with another civ.
+inline float comm_gift_rel_scale(uint32_t action_id, float amount, bool allied_with_other)
 {
     if (!std::isfinite(amount) || amount <= 0.0f)
         return 0.0f;
     if (action_id == 0x23A2D684u)
-        return amount / (at_war ? 800.0f : 400.0f);
-    return amount / (at_war ? 300.0f : 100.0f);
+        return amount / (allied_with_other ? 800.0f : 400.0f);
+    return amount / (allied_with_other ? 300.0f : 100.0f);
 }
 
 inline float authoritative_hire_attack_cost(float wire_amount, int target_cities)
@@ -1098,11 +1127,14 @@ inline bool city_capture_blocked(uint8_t attacker_pid, uint8_t defender_pid, boo
     return false;
 }
 
-// BUG-2033: CanBuyCity gate in Civ Rivals: blocks buying any player capital, offline reserved capital,
-// or non-War rival city.
+// BUG-2033 / P1-33: CanBuyCity gate in Civ Rivals: blocks buying any player capital, offline reserved capital,
+// non-War rival city, or Economic NPC auto-buy targeting any human player's city (vanilla BuyCities skips
+// Host via civ+0x89==1, while Guest nations keep +0x89==0 on Host).
 inline bool can_buy_city_blocked(int buyer_pid, int owner_pid, bool at_war, bool is_capital, bool is_reserved)
 {
     if (is_capital || is_reserved)
+        return true;
+    if (buyer_pid < 0 && owner_pid >= 0 && owner_pid < kMaxPlayers)
         return true;
     if (buyer_pid >= 0 && buyer_pid < kMaxPlayers && owner_pid >= 0 && owner_pid < kMaxPlayers &&
         buyer_pid != owner_pid)

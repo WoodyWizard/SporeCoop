@@ -81,11 +81,13 @@ using Apply_t = void(SK_THISCALL*)(void*, uint32_t, const uint32_t*);
 using Tile_t = bool(SK_THISCALL*)(void*, uint32_t, const uint32_t*, const uint32_t*);
 using Msg_t = int(SK_THISCALL*)(void*, uint32_t, void*);
 using Submit_t = void(SK_THISCALL*)(void*, void*);
+using EditorReturn_t = void(SK_THISCALL*)(void*, int);
 static Apply_t o_Apply;
 static Tile_t o_Tile;
 static Msg_t o_PlannerMsg, o_CivMsg;
 static Submit_t o_Submit;
-static uintptr_t a_SetDesign, a_Planner;
+static EditorReturn_t o_EditorReturn;
+static uintptr_t a_SetDesign, a_Planner, a_GetAllCivs, a_SetSpeciesKey;
 
 static unsigned g_applies_skipped, g_picks_back, g_outfits_dropped, g_requests, g_keys_started, g_tiles, g_taken,
     g_take_failed, g_civ_sync_takes;
@@ -364,6 +366,87 @@ static int SK_THISCALL h_PlannerMsg(void* planner, uint32_t msg, void* data)
     return r;
 }
 
+// P1-32: Snapshot/restore non-owning civilizations' +0x268 species keys around Civ Outfitter return
+// (cCivModeStrategy::ContinueLoading EP1 0x00CFBD70 overwrites EVERY civ's +0x268 when mEditorResult
+// has creature type 0x2B978C46). Works on both Host and Guest in Civ Rivals.
+struct CivSpeciesSnap {
+    void* civ = nullptr;
+    uint32_t key[3] = {};
+};
+
+static void* civ_rivals_owner_civ()
+{
+    if (void* mc = civ_rivals::my_civ())
+        return mc;
+    if (S)
+        return civ_rivals::civ_of_player(S->my_id());
+    return nullptr;
+}
+
+static std::vector<CivSpeciesSnap> snapshot_other_civ_species(void* owner_civ)
+{
+    std::vector<CivSpeciesSnap> snaps;
+    void* nm = game::noun_manager();
+    if (!owner_civ || !nm || !a_GetAllCivs)
+        return snaps;
+    void* vec = thiscall<void*>(a_GetAllCivs, nm);
+    if (!R(vec, 8))
+        return snaps;
+    void** b = F<void**>(vec, 0);
+    void** e = F<void**>(vec, 4);
+    if (!b || e <= b || (size_t)(e - b) > 256 || !R(b, (size_t)((uint8_t*)e - (uint8_t*)b)))
+        return snaps;
+    for (void** p = b; p < e; ++p) {
+        void* c = *p;
+        if (!c || c == owner_civ || !R(c, 0x274))
+            continue;
+        CivSpeciesSnap s;
+        s.civ = c;
+        s.key[0] = F<uint32_t>(c, 0x268);
+        s.key[1] = F<uint32_t>(c, 0x26C);
+        s.key[2] = F<uint32_t>(c, 0x270);
+        snaps.push_back(s);
+    }
+    return snaps;
+}
+
+static void restore_other_civ_species(const std::vector<CivSpeciesSnap>& snaps)
+{
+    for (const auto& s : snaps) {
+        if (!s.civ || !R(s.civ, 0x274))
+            continue;
+        if (F<uint32_t>(s.civ, 0x268) == s.key[0] && F<uint32_t>(s.civ, 0x26C) == s.key[1] &&
+            F<uint32_t>(s.civ, 0x270) == s.key[2])
+            continue;
+        if (a_SetSpeciesKey) {
+            skg::ResourceKey rk{s.key[0], s.key[1], s.key[2]};
+            thiscall<void>(a_SetSpeciesKey, s.civ, &rk);
+        } else {
+            F<uint32_t>(s.civ, 0x268) = s.key[0];
+            F<uint32_t>(s.civ, 0x26C) = s.key[1];
+            F<uint32_t>(s.civ, 0x270) = s.key[2];
+        }
+    }
+}
+
+// P1-32: Guard cCivModeStrategy::ContinueLoading (EP1 0x00CFBD70) in Civ Rivals so returning from the
+// Civ Outfitter (mEditorResult +0x100 with creature type 0x2B978C46) only updates the local player's own
+// civilization and never overwrites Host/Guest/NPC nations' +0x268 species keys.
+static void SK_THISCALL h_EditorReturn(void* game, int param)
+{
+    if (civ_rivals_return() && R(game, 0x104)) {
+        void* res = F<void*>(game, 0x100);
+        if (R(res, 0x24) && F<uint32_t>(res, 0x1C) == kCreatureType) {
+            void* owner = civ_rivals_owner_civ();
+            auto snaps = snapshot_other_civ_species(owner);
+            o_EditorReturn(game, param);
+            restore_other_civ_species(snaps);
+            return;
+        }
+    }
+    o_EditorReturn(game, param);
+}
+
 // ---- cGameModeCiv's listener: the Civ outfitter's result is not the civilization's
 static int SK_THISCALL h_CivMsg(void* listener, uint32_t msg, void* data)
 {
@@ -380,24 +463,29 @@ static int SK_THISCALL h_CivMsg(void* listener, uint32_t msg, void* data)
     if (civ_rivals_return()) {
         // In Civ Rivals, do not cancel Guest's Civ Outfitter result; update Guest's own rival cCivilization
         // mSpeciesKey (+0x268) as well as queuing to Host (and reapply once perspective swap completes on re-entry).
+        // P1-32: Snapshot/restore non-owning nations' +0x268 around o_CivMsg as defense-in-depth alongside h_EditorReturn.
+        void* owner = civ_rivals_owner_civ();
         if (!cancelled && k[0] && k[1] == kCreatureType) {
             g_rivals_pending_outfit = {k[0], k[1], k[2]};
-            if (void* mc = civ_rivals::my_civ(); mc && R(mc, 0x274)) {
-                uintptr_t set_sp = H ? H->sym("SporeCoop::Civ_SetSpeciesKey") : 0;
-                if (set_sp) {
+            if (owner && R(owner, 0x274)) {
+                if (a_SetSpeciesKey) {
                     skg::ResourceKey rk{k[0], k[1], k[2]};
-                    thiscall<void>(set_sp, mc, &rk);
+                    thiscall<void>(a_SetSpeciesKey, owner, &rk);
                 } else {
-                    F<uint32_t>(mc, 0x268) = k[0];
-                    F<uint32_t>(mc, 0x26C) = k[1];
-                    F<uint32_t>(mc, 0x270) = k[2];
+                    F<uint32_t>(owner, 0x268) = k[0];
+                    F<uint32_t>(owner, 0x26C) = k[1];
+                    F<uint32_t>(owner, 0x270) = k[2];
                 }
                 g_rivals_pending_outfit = {};
             }
         }
+        auto snaps = (!cancelled && k[0] && k[1] == kCreatureType) ? snapshot_other_civ_species(owner)
+                                                                   : std::vector<CivSpeciesSnap>{};
         H->log(M, SK_INFO, "civedit: Civ Rivals guest Civ outfitter result %08X/%08X/%08X applied (not cancelled)",
                k[0], k[1], k[2]);
-        return o_CivMsg(listener, msg, data);
+        int r = o_CivMsg(listener, msg, data);
+        restore_other_civ_species(snaps);
+        return r;
     }
     if (!guest_own())
         g_offline_returns++; // BUG-1298
@@ -683,6 +771,8 @@ void init(const SkHost* host, SkMod* mod, net::Session* sess)
     S = sess;
     a_SetDesign = H->sym("SporeCoop::Civ_SetDesign");
     a_Planner = H->sym("SporeCoop::Planner_Instance");
+    a_GetAllCivs = H->sym("Simulator::cGameNounManager::GetAllCivilizations");
+    a_SetSpeciesKey = H->sym("SporeCoop::Civ_SetSpeciesKey");
     if (uintptr_t a = H->sym("SporeCoop::Planner_ApplyDesign"))
         H->hook_create(M, (void*)a, (void*)h_Apply, (void**)&o_Apply);
     if (uintptr_t a = H->sym("SporeCoop::Planner_TileDesign"))
@@ -691,6 +781,8 @@ void init(const SkHost* host, SkMod* mod, net::Session* sess)
         H->hook_create(M, (void*)a, (void*)h_PlannerMsg, (void**)&o_PlannerMsg);
     if (uintptr_t a = H->sym("SporeCoop::GameCiv_HandleMessage"))
         H->hook_create(M, (void*)a, (void*)h_CivMsg, (void**)&o_CivMsg);
+    if (uintptr_t a = H->sym("SporeCoop::CivGame_EditorReturn")) // P1-32: guard ContinueLoading outfitter loop
+        H->hook_create(M, (void*)a, (void*)h_EditorReturn, (void**)&o_EditorReturn);
     if (uintptr_t a = H->sym("Simulator::cGameModeManager::SubmitEditorRequest"))
         H->hook_create(M, (void*)a, (void*)h_Submit, (void**)&o_Submit);
     H->command_add(M, "coop.civedit",
