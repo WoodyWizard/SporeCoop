@@ -2544,7 +2544,7 @@ static int popcount8(uint8_t v)
 
 // Release a plain cCityData (0xC4, no vtable) matching Spore's cCityData::~cCityData (0x00FF1270):
 // frees heap-owned EASTL vector (+0xA4/+0x90/+0x7C) and string16 (+0x50/+0x40) buffers, then c itself.
-static void free_city_data(void* c)
+void free_city_data(void* c)
 {
     if (!c || !a_GameFree || !readable(c, 0xC4))
         return;

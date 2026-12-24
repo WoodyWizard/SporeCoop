@@ -141,7 +141,22 @@ inline constexpr bool should_allow_npc_star_takeover(size_t other_npc_tech5_plan
     return other_npc_tech5_planets == 0;
 }
 
+// P2-11: Shrink a cPlanetCivData +0x3C cCityData* pointer array cleanly by freeing each
+// truncated tail element before clearing its slot.
+template <class FreeFn>
+inline size_t shrink_city_ptrs(void** begin, size_t cur_count, size_t want_count, FreeFn&& free_fn)
+{
+    if (!begin || want_count >= cur_count)
+        return cur_count;
+    for (size_t i = want_count; i < cur_count; i++) {
+        free_fn(begin[i]);
+        begin[i] = nullptr;
+    }
+    return want_count;
+}
+
 // Runtime cross-TU notifications implemented in mods/coop/space_allies.cpp.
+void free_city_data(void* c);
 void on_partner_cities_updated(uint8_t owner, uint32_t planet);
 std::string apply_shared_colony_cities(uint32_t planet, const std::vector<uint8_t>& blob);
 bool is_ally_mirror_pol(uint32_t pol);

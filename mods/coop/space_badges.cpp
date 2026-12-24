@@ -51,7 +51,12 @@ enum Kind : uint8_t {
 
 static const SkHost* H;
 static SkMod* M;
-static uintptr_t a_SpaceGame, a_MapBadge, a_MapStage, a_MapEvent, a_FreeNodes, a_Next, a_Progress, a_Rank;
+static uintptr_t a_SpaceGame, a_MapBadge, a_MapStage, a_MapEvent, a_FreeNodes, a_Next, a_Progress, a_Rank,
+    a_Trading, a_MarkNPCStores;
+// Verified EP1 VA (SporebinEP1/SporeApp.exe dc04aee5, rebased via H->rebase in init):
+// cSPSpaceTrading::MarkNPCStores(bool bAll) = 0x01039B10 (thiscall void(void*, uint8_t), ret 4;
+// called by cBadgeManager rank-up at 0x00FE5D9F with bAll=1 to mark all cached NPC stores dirty).
+constexpr uintptr_t kEP1_SpaceTrading_MarkNPCStores = 0x01039B10u;
 using AddProgress_t = void(SK_THISCALL*)(void*, int, int);
 static AddProgress_t o_Progress;
 static bool g_applying_progress = false;
@@ -148,6 +153,11 @@ static bool write_badges(const Badges& b)
             o_Progress(m, 0xC, 0);
         else
             thiscall<void>(a_Progress, m, 0xC, 0); // badge progress changed: the game's own refresh (message 0x38CF2FB)
+    }
+    // P2-06: Mark all cached NPC stores dirty so rank-gated stock refreshes after Guest rank restoration.
+    if (a_Trading && a_MarkNPCStores) {
+        if (void* tr = cdecl_call<void*>(a_Trading); tr && skg::readable(tr, 0x50))
+            thiscall<void>(a_MarkNPCStores, tr, (uint8_t)1);
     }
     return true;
 }
@@ -610,6 +620,8 @@ static bool init(const SkHost* h, SkMod* m)
     a_Next = H->sym("SporeCoop::RbTree_Next");
     a_Progress = H->sym("Simulator::cBadgeManager::AddToBadgeProgress");
     a_Rank = H->sym("SporeCoop::BadgeManager_GetRank");
+    a_Trading = H->sym("Simulator::cSpaceTrading::Get");
+    a_MarkNPCStores = H->rebase(kEP1_SpaceTrading_MarkNPCStores);
     if (a_Progress)
         H->hook_create(M, (void*)a_Progress, (void*)h_AddProgress, (void**)&o_Progress);
     return a_SpaceGame && a_MapBadge && a_MapStage && a_MapEvent && a_FreeNodes && a_Next && a_Progress && a_Rank;

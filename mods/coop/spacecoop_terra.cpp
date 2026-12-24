@@ -335,18 +335,18 @@ bool apply_terra_rec(uint32_t planet_place, const float v[3])
         return false; // not generated here / outside Space (BUG-1155: waits)
     for (int i = 0; i < 3; i++)
         if (std::isfinite(v[i]))
-            F<float>(rec, 0xB0 + 4 * i) = std::min(1.f, std::max(0.f, v[i]));
+            F<float>(rec, 0xB0 + 4 * i) =
+                (i == 2) ? spacelogic::sanitize_terra_water(v[i]) : std::min(1.f, std::max(0.f, v[i]));
     g_terra_rec_set++;
     return true;
 }
 void on_terra_rec(uint32_t planet_place, const float v[3])
 {
-    if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2])) {
+    float cv[3] = {};
+    if (!spacelogic::sanitize_terra_rec(v, cv)) {
         g_terra_refused++;
         return;
     }
-    float cv[3] = {std::min(1.f, std::max(0.f, v[0])), std::min(1.f, std::max(0.f, v[1])),
-                   std::min(1.f, std::max(0.f, v[2]))};
     g_terra_rec_got++;
     uint32_t id = planet_place & 0x3FFFFFFFu;
     terra_keep(id, cv); // BUG-1155

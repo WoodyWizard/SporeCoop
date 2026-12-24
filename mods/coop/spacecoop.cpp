@@ -137,6 +137,7 @@ struct PendingAdvMission {
     uint8_t origin = 0;
     wire::space_core::AdvMission msg;
     uint32_t epoch = 0;
+    double queued_at = 0.0;
 };
 struct PartnerMissionClaim {
     uint8_t origin = 0;
@@ -145,6 +146,7 @@ struct PartnerMissionClaim {
 };
 static std::vector<AdvMissionKey> g_adv_missions_sent;
 static std::vector<PendingAdvMission> g_pending_adv_missions;
+static std::unordered_set<void*> g_remote_adv_missions; // P1-41: tagged remotely-synced cSPMission* objects
 static std::unordered_map<uint32_t, double> g_partner_mission_cooldown;
 static std::unordered_map<uint32_t, PartnerMissionClaim> g_partner_mission_claimed;
 static uint32_t g_adv_missions_tx, g_adv_missions_rx, g_adv_missions_applied;
@@ -153,6 +155,7 @@ static void reset_mission_sync_state()
 {
     g_adv_missions_sent.clear();
     g_pending_adv_missions.clear();
+    g_remote_adv_missions.clear();
     g_partner_mission_cooldown.clear();
     g_partner_mission_claimed.clear();
 }
@@ -1291,8 +1294,41 @@ static std::string planet_name_utf8(void* rec, uint32_t pid)
     return b;
 }
 
-static void adv_mission_tick()
+// Verified EP1 VA (SporebinEP1/SporeApp.exe dc04aee5, rebased via H->rebase in init):
+// gAssetGroup in PickRandomAsset (0x00BB7B01 mov ecx, [0x0156C5F4]) holds 0x408A0000 (kAdventureGroup).
+constexpr uintptr_t kEP1_AdventureAssetGroupPtr = 0x0156C5F4u;
+constexpr uint32_t kAdventureResourceType = 0x366A930Du;
+constexpr uint32_t kAdventureGroupFallback = 0x408A0000u;
+static uintptr_t a_AdvAssetGroupPtr;
+
+static uint32_t adventure_asset_group()
 {
+    if (a_AdvAssetGroupPtr && skg::readable((const void*)a_AdvAssetGroupPtr, 4)) {
+        uint32_t grp = *(const uint32_t*)a_AdvAssetGroupPtr;
+        if (grp != 0u)
+            return grp;
+    }
+    return kAdventureGroupFallback;
+}
+
+static bool adventure_locally_installed(uint32_t scenario_id)
+{
+    return scenario_id != 0u && creations::key_known({scenario_id, kAdventureResourceType, adventure_asset_group()});
+}
+
+static void prune_remote_adv_missions()
+{
+    if (g_remote_adv_missions.empty())
+        return;
+    auto live = spaceext::game_missions();
+    std::unordered_set<void*> live_set(live.begin(), live.end());
+    for (auto it = g_remote_adv_missions.begin(); it != g_remote_adv_missions.end();)
+        it = live_set.count(*it) ? std::next(it) : g_remote_adv_missions.erase(it);
+}
+
+static void adv_mission_tick(double now)
+{
+    prune_remote_adv_missions();
     if (g_pending_adv_missions.empty())
         return;
     if (!g_adv_mission_fix || space_rivals_active()) {
@@ -1309,6 +1345,7 @@ static void adv_mission_tick()
     uint32_t cur_epoch = spaceext::world_epoch();
     auto pending = std::move(g_pending_adv_missions);
     g_pending_adv_missions.clear();
+    std::vector<PendingAdvMission> waiting;
     for (const auto& p : pending) {
         if (p.epoch != 0 && cur_epoch != 0 && p.epoch != cur_epoch)
             continue;
@@ -1327,6 +1364,20 @@ static void adv_mission_tick()
         }
         if (dup)
             continue;
+        // P1-41: Ensure {scenario_id, 0x366A930D, group} is installed locally before calling Accept,
+        // otherwise next-frame InitAdventure -> PickRandomAsset zeroes m+0x1F4 and substitutes a random adventure.
+        auto act = spacelogic::classify_pending_adv_mission(adventure_locally_installed(p.msg.scenario_id),
+                                                            now - p.queued_at);
+        if (act == spacelogic::PendingAdvAction::Wait) {
+            waiting.push_back(p);
+            continue;
+        }
+        if (act == spacelogic::PendingAdvAction::DropMissing) {
+            H->log(M, SK_WARN,
+                   "space: adv mission sync skipped: adventure %08X (type %08X group %08X) not installed locally",
+                   p.msg.scenario_id, kAdventureResourceType, adventure_asset_group());
+            continue;
+        }
         void* target_rec = resolve_planet_record_gen(p.msg.target_planet);
         if (!target_rec) {
             H->log(M, SK_WARN, "space: adv mission sync skipped: target planet %08X not found", p.msg.target_planet);
@@ -1353,6 +1404,7 @@ static void adv_mission_tick()
             callguard::Hold sync(g_in_mission_sync);
             created = thiscall<void*>(a_CreateMission, mm, p.msg.mission_id, owner_rec, owner_emp, 0);
             if (created && skg::readable(created, 0x1F8)) {
+                g_remote_adv_missions.insert(created); // P1-41: never bounce this remotely-synced mission back in h_SetState
                 thiscall<void>(a_MissionSetTarget, created, target_rec);
                 F<uint32_t>(created, 0x1F4) = p.msg.scenario_id;
                 thiscall<void>(a_MissionAccept, created);
@@ -1370,6 +1422,11 @@ static void adv_mission_tick()
             C.notice(name(p.origin) + spaceext::tr(" accepted an adventure mission on ",
                                                    " принял(а) задание-приключение на планете ") +
                      pname);
+    }
+    if (!waiting.empty()) {
+        for (auto& w : waiting)
+            if (g_pending_adv_missions.size() < 32)
+                g_pending_adv_missions.push_back(std::move(w));
     }
 }
 
@@ -1728,7 +1785,10 @@ static void SK_THISCALL h_SetState(void* m, int s)
                    (unsigned)msg.tools.size(), F<uint32_t>(m, 0x78));
         }
     }
-    if (is_adv && g_adv_mission_fix && !g_in_mission_sync && !space_rivals_active() &&
+    bool is_remote_adv = is_adv && g_remote_adv_missions.count(m) != 0;
+    if (is_remote_adv && s >= 5)
+        g_remote_adv_missions.erase(m);
+    if (is_adv && g_adv_mission_fix && !g_in_mission_sync && !is_remote_adv && !space_rivals_active() &&
         (s == 2 || s == 3) && skg::readable(m, 0x1F8) && !(F<uint32_t>(m, 0x130) & 1)) {
         wire::space_core::AdvMission am;
         am.mission_id = F<uint32_t>(m, 0x78);
@@ -2484,6 +2544,15 @@ static GenesisUpdate_t o_GenesisUpdate;
 static PlaceBldg_t o_PlaceBldg;
 static PlaceUber_t o_PlaceUber;
 static uintptr_t a_TerrainActive, a_StartGenesis, a_StartMonolith, a_SpaceGamePtr;
+// P1-42 verified EP1 VAs (SporebinEP1/SporeApp.exe dc04aee5, rebased via H->rebase in init):
+// - cStarRecord::SetSpeciesKey(const ResourceKey*) = 0x00BB9D00 (thiscall, ret 4; writes star+0x74..+0x7C)
+// - cToolObjectData::cToolObjectData(eToolObjectFlags, const Vector3&) = 0x0104E2A0 (thiscall, ret 8; 0x2C bytes, +0x28 = 1 << flags)
+// - vector<cToolObjectData>::push_back(const cToolObjectData&) = 0x00ACBB20 (thiscall, ret 4; ecx = planetRecord + 0x134)
+constexpr uintptr_t kEP1_StarRecord_SetSpeciesKey = 0x00BB9D00u;
+constexpr uintptr_t kEP1_ToolObjectData_Ctor = 0x0104E2A0u;
+constexpr uintptr_t kEP1_PlanetObjects_PushBack = 0x00ACBB20u;
+static uintptr_t a_StarSetSpeciesKey, a_ToolObjDataCtor, a_PlanetObjPushBack,
+    a_CreateInstance, a_OrnamentSetModel, a_PlanetModelGet, a_SurfaceOrient;
 static void* g_tool_listener;
 static uintptr_t a_MsgMgr;
 static bool g_probing_tool_listener = false;
@@ -2527,7 +2596,13 @@ struct QueuedPlaceObj {
     uint8_t xf[0x38] = {};
 };
 static std::unordered_map<uint32_t, std::vector<QueuedPlaceObj>> g_pending_place_objs;
-static std::unordered_map<uint32_t, std::array<float, 3>> g_pending_monoliths;
+struct PendingMonolith {
+    uint8_t origin = 0;
+    std::array<float, 3> pos{0.f, 0.f, 0.f};
+    std::array<uint32_t, 3> species{0u, 0u, 0u};
+};
+static std::unordered_map<uint32_t, PendingMonolith> g_pending_monoliths;
+static spacelogic::AbductTracker g_abduct_tracker; // P1-39: track beamed targets until cSpaceGameBehaviorAbducted removes them
 // GD-22 (BUG-1815): Off-planet WC_DESTROY_CITY queue (applied on next planet visit if still at War & non-homeworld).
 struct QueuedDestroyCity {
     uint32_t epoch = 0;
@@ -2917,54 +2992,137 @@ static uint8_t SK_THISCALL h_GlobalMindEraseFire(void* strat, void* tool, const 
     return ok;
 }
 
+// P1-39: Check whether `obj` currently has cSpaceGameBehaviorAbducted (0x114242E6) attached.
+// Verified in EP1 cAbductToolStrategy::OnHit (0x0105A0D0):
+// - cCreatureBase (Cast 0xCE9F6639): cBehaviorAgent at +0x58, vt[0x20/4]() -> Cast(0x114242E6) (0x0105A19B, 0x010536B0)
+// - cPlanetaryArtifact (Cast 0x0283D961): cBehaviorAgent at +0x5D0, vt[0x24/4]() == 0x114242E6 (0x0105A439)
+// - cGamePlant (Cast 0xAEB336B4): cBehaviorAgent at +0x5E8, vt[0x24/4]() == 0x114242E6 (0x0105A76F)
+static bool has_abducted_behavior(void* obj)
+{
+    constexpr uint32_t kAbductBhvId = 0x114242E6u;
+    if (!obj)
+        return false;
+    if (void* cr = game::cast(obj, 0xCE9F6639u); cr && skg::readable(cr, 0x60)) {
+        void* agent = (uint8_t*)cr + 0x58;
+        if (readable_vt(agent, 0x28, 0x28)) {
+            void* bhv = skg::vcall<void*>(agent, 0x20 / 4);
+            if (bhv && readable_vt(bhv, 0x10, 0x10) && skg::vcall<void*>(bhv, 0x0C / 4, kAbductBhvId) != nullptr)
+                return true;
+        }
+    }
+    if (void* art = game::cast(obj, 0x0283D961u); art && skg::readable(art, 0x5D8)) {
+        void* agent = (uint8_t*)art + 0x5D0;
+        if (readable_vt(agent, 0x28, 0x28) && skg::vcall<uint32_t>(agent, 0x24 / 4) == kAbductBhvId)
+            return true;
+    }
+    if (void* pl = game::cast(obj, 0xAEB336B4u); pl && skg::readable(pl, 0x5F0)) {
+        void* agent = (uint8_t*)pl + 0x5E8;
+        if (readable_vt(agent, 0x28, 0x28) && skg::vcall<uint32_t>(agent, 0x24 / 4) == kAbductBhvId)
+            return true;
+    }
+    return false;
+}
+
+static void send_tfx_abduct(uint32_t pid, uint32_t noun, const float pos[3])
+{
+    net::Writer w;
+    w.u8(TFX_ABDUCT);
+    w.u32(pid);
+    w.u32(noun);
+    w.f32(pos[0]); w.f32(pos[1]); w.f32(pos[2]);
+    send(K_TOOL_FX, w);
+    g_tfx_tx++;
+}
+
+static void abduct_tick(double now)
+{
+    if (!g_tools_sync_fix || !in_space() || !connected() || (!spaceext::is_host() && own_world::space_other())) {
+        g_abduct_tracker.clear();
+        return;
+    }
+    uint32_t cur_pid = (a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0u;
+    uint32_t cur_ep = spaceext::world_epoch();
+    g_abduct_tracker.step(
+        cur_pid, cur_ep, now,
+        [](const spacelogic::AbductCandidate& e) {
+            return game::alive(game::LiveRef{(void*)e.ptr, e.serial, e.noun});
+        },
+        [](const spacelogic::AbductCandidate& e) {
+            return has_abducted_behavior((void*)e.ptr);
+        },
+        [](const spacelogic::AbductCandidate& e) {
+            send_tfx_abduct(e.pid, e.noun, e.pos);
+        });
+}
+
 static uint8_t SK_THISCALL h_AbductHit(void* strat, void* tool, const float* pos, int hit, int a4)
 {
-    // Capture nearest non-UFO abductable object before OnHit removes/abducts it.
+    // P1-39: Capture local player's beam target (ground pos) before OnHit attaches cSpaceGameBehaviorAbducted.
+    void* u = my_ufo();
+    void* owner = (tool && skg::readable(tool, 0x118)) ? F<void*>(tool, 0x114) : nullptr;
+    bool own = u && owner && (owner == (uint8_t*)u + 0x34 || owner == u);
     struct Cand {
         net::Vec3 at;
-        void* ufo;
+        void* ufo = nullptr;
+        void* beam_target = nullptr;
+        bool exact = false;
         float best = 10.f;
         void* obj = nullptr;
         uint32_t noun = 0;
         net::Vec3 opos{};
     } cand{};
-    bool check = !g_applying_tool_fx && g_tools_sync_fix && in_space() && connected() && pos &&
-                 skg::readable(pos, 12) && net::finite3(pos);
+    bool check = own && !g_applying_tool_fx && g_tools_sync_fix && in_space() && connected() &&
+                 (spaceext::is_host() || !own_world::space_other()) && pos && skg::readable(pos, 12) &&
+                 net::finite3(pos);
     if (check) {
         cand.at = {pos[0], pos[1], pos[2]};
-        cand.ufo = my_ufo();
+        cand.ufo = u;
+        void* beam = (tool && skg::readable(tool, 0x128)) ? F<void*>(tool, 0x124) : nullptr;
+        if (beam && skg::readable(beam, 0x1E4))
+            cand.beam_target = F<void*>(beam, 0x1E0); // EP1 0x006E8850 beam target object
         game::for_each_object(
-            [](void* o, uint32_t n, void* u) {
-                auto& c = *(Cand*)u;
+            [](void* o, uint32_t n, void* ud) {
+                auto& c = *(Cand*)ud;
                 if (o == c.ufo || n == spacelogic::kUfoNoun || !spacelogic::is_abductable_noun(n))
                     return true;
                 net::Vec3 p;
                 if (skg::readable(o, 0x24) && !F<uint8_t>(o, 0x21) && game::object_position(o, p) &&
                     net::finite3(&p.x)) {
-                    float d = net::dist(p, c.at);
-                    if (d < c.best) {
-                        c.best = d;
+                    bool is_beam_obj =
+                        c.beam_target && (o == c.beam_target || game::cast(o, 0x01186577u) == c.beam_target);
+                    if (is_beam_obj) {
+                        c.exact = true;
                         c.obj = o;
                         c.noun = n;
                         c.opos = p;
+                        return false;
+                    }
+                    if (!c.exact) {
+                        float d = net::dist(p, c.at);
+                        if (d < c.best) {
+                            c.best = d;
+                            c.obj = o;
+                            c.noun = n;
+                            c.opos = p;
+                        }
                     }
                 }
                 return true;
             },
             &cand);
     }
+    game::LiveRef ref = (check && cand.obj && cand.noun) ? game::live_ref(cand.obj, cand.noun) : game::LiveRef{};
     uint8_t ok = o_AbductHit(strat, tool, pos, hit, a4);
-    if (ok && check && cand.obj && cand.noun) {
-        bool gone = !skg::readable(cand.obj, 0x24) || F<uint8_t>(cand.obj, 0x21) != 0;
+    if (ok && check && ref) {
         uint32_t pid = active_planet_id_now();
-        if (gone && pid) {
-            net::Writer w;
-            w.u8(TFX_ABDUCT);
-            w.u32(pid);
-            w.u32(cand.noun);
-            w.f32(cand.opos.x); w.f32(cand.opos.y); w.f32(cand.opos.z);
-            send(K_TOOL_FX, w);
-            g_tfx_tx++;
+        uint32_t ep = spaceext::world_epoch();
+        if (pid && ep) {
+            if (!game::alive(ref)) {
+                send_tfx_abduct(pid, cand.noun, &cand.opos.x);
+            } else if (has_abducted_behavior(ref.p)) {
+                g_abduct_tracker.note((uintptr_t)ref.p, ref.serial, pid, ep, cand.noun, &cand.opos.x,
+                                      H->time_seconds());
+            }
         }
     }
     return ok;
@@ -3336,6 +3494,76 @@ static bool apply_destroyed_planet_record(uint32_t pid)
     return true;
 }
 
+// P1-42: Apply Monolith uplifted species key, persist cToolObjectData(flags=7, pos) in
+// planetRecord->mPlanetObjects (+0x134), and spawn the live Monolith ornament (0x018C88E4) when on-planet.
+static void apply_monolith_species(uint8_t origin, uint32_t pid, const uint32_t sp[3])
+{
+    if (!pid || !sp || !sp[0])
+        return;
+    uint32_t sid = pid & 0xFFFFFFu;
+    void* star = star_record(sid);
+    if (star && skg::readable(star, 0x84) && a_StarSetSpeciesKey)
+        thiscall<void>(a_StarSetSpeciesKey, star, sp);
+    on_star_species(origin, sid, sp);
+}
+
+static void persist_monolith_object(void* rec, const float pos[3])
+{
+    if (!rec || !spacelogic::is_valid_monolith_pos(pos) || !a_ToolObjDataCtor || !a_PlanetObjPushBack ||
+        !skg::readable(rec, 0x148))
+        return;
+    const uint8_t* ob = F<const uint8_t*>(rec, 0x134);
+    const uint8_t* oe = F<const uint8_t*>(rec, 0x138);
+    if (ob && oe > ob && (size_t)(oe - ob) <= 512u * 0x2Cu && skg::readable(ob, (size_t)(oe - ob)) &&
+        spacelogic::has_monolith_planet_obj(ob, oe, pos))
+        return;
+    alignas(4) uint8_t obj_data[0x2C] = {};
+    thiscall<void*>(a_ToolObjDataCtor, obj_data, 7u, pos);
+    thiscall<void>(a_PlanetObjPushBack, (uint8_t*)rec + 0x134, obj_data);
+}
+
+static void spawn_monolith_ornament(const float pos[3])
+{
+    if (!spacelogic::is_valid_monolith_pos(pos) || !a_NounMgrSpace || !a_CreateInstance || !a_OrnamentSetModel)
+        return;
+    net::Vec3 vp{pos[0], pos[1], pos[2]};
+    if (game::find_object(spacelogic::kOrnamentNoun, vp, 3.0f) != nullptr)
+        return; // already spawned (e.g. by planet loader from mPlanetObjects)
+    void* nm = cdecl_call<void*>(a_NounMgrSpace);
+    if (!nm)
+        return;
+    void* orn = thiscall<void*>(a_CreateInstance, nm, 0x018C88E4u);
+    if (!orn || !skg::readable(orn, 0x230))
+        return;
+    thiscall<void>(a_OrnamentSetModel, orn, 0x0345BD5Du, 0xFFFFFFFFu, 0x1A4F418Eu);
+    void* sp = (uint8_t*)orn + 0x70;
+    if (readable_vt(sp, 0x40, 0x40)) {
+        skg::vcall<void>(sp, 0x38 / 4, pos); // cSpatialObject::SetPosition
+        void* pm = a_PlanetModelGet ? cdecl_call<void*>(a_PlanetModelGet) : nullptr;
+        if (pm && a_SurfaceOrient) {
+            float quat[4] = {0.f, 0.f, 0.f, 1.f};
+            thiscall<void*>(a_SurfaceOrient, pm, quat, pos);
+            skg::vcall<void>(sp, 0x3C / 4, quat); // cSpatialObject::SetOrientation
+        }
+    }
+}
+
+static void apply_monolith_on_planet(uint32_t pid, const PendingMonolith& pm)
+{
+    if (!a_Context || cdecl_call<int>(a_Context) != 0 || active_planet_id_now() != pid)
+        return;
+    void* sg = (a_SpaceGamePtr && skg::readable((void*)a_SpaceGamePtr, 4)) ? *(void**)a_SpaceGamePtr : nullptr;
+    void* p = a_ActivePlanet ? cdecl_call<void*>(a_ActivePlanet) : nullptr;
+    if (sg && p && a_StartMonolith) {
+        callguard::Hold guard(g_applying_world_tool);
+        thiscall<void>(a_StartMonolith, sg, p);
+    }
+    apply_monolith_species(pm.origin, pid, pm.species.data());
+    void* rec = (p && skg::readable(p, 0x140)) ? F<void*>(p, 0x13C) : active_planet_record();
+    persist_monolith_object(rec, pm.pos.data());
+    spawn_monolith_ornament(pm.pos.data());
+}
+
 static void world_tools_tick()
 {
     if (!in_space() || !connected())
@@ -3485,17 +3713,9 @@ static void world_tools_tick()
     }
     auto mit = g_pending_monoliths.find(pid);
     if (mit != g_pending_monoliths.end()) {
+        PendingMonolith pm = mit->second;
         g_pending_monoliths.erase(mit);
-        defer_world_op([pid]() {
-            if (!a_Context || cdecl_call<int>(a_Context) != 0 || active_planet_id_now() != pid)
-                return;
-            void* sg = (a_SpaceGamePtr && skg::readable((void*)a_SpaceGamePtr, 4)) ? *(void**)a_SpaceGamePtr : nullptr;
-            void* p = a_ActivePlanet ? cdecl_call<void*>(a_ActivePlanet) : nullptr;
-            if (sg && p && a_StartMonolith) {
-                callguard::Hold guard(g_applying_world_tool);
-                thiscall<void>(a_StartMonolith, sg, p);
-            }
-        });
+        defer_world_op([pid, pm]() { apply_monolith_on_planet(pid, pm); });
     }
 }
 
@@ -3581,31 +3801,57 @@ static bool SK_THISCALL h_ToolMsg(void* self, uint32_t msg, uint32_t* m)
             g_tfx_tx++;
         }
         // Note: kMsgBeamDown (0x05E4F788) is handled in SpaceGameUI, never dispatched to SpaceToolListener.
-    } else if (!solo_guest && (msg == kMsgBusterDetonate || msg == kMsgBusterFinish || msg == kMsgMonolithUplift) &&
+    } else if (!solo_guest && (msg == kMsgBusterDetonate || msg == kMsgBusterFinish) &&
                !g_applying && !g_applying_world_tool && in_space() && connected()) {
-        // BUG-1646: sync Planet Buster detonation/finish and Monolith uplift on non-protected planets.
+        // BUG-1646: sync Planet Buster detonation/finish on non-protected planets.
         uint32_t pid = active_planet_id_now();
         if (pid && !spacerivals::is_protected_homeworld_planet(pid)) {
-            uint8_t op = msg == kMsgBusterDetonate ? SW_BUSTER_DET
-                       : msg == kMsgBusterFinish   ? SW_BUSTER_FIN
-                                                   : SW_MONOLITH;
+            uint8_t op = msg == kMsgBusterDetonate ? SW_BUSTER_DET : SW_BUSTER_FIN;
             if (op == SW_BUSTER_FIN)
                 record_destroyed_planet(pid);
             net::Writer w;
             w.u8(op);
             w.u32(pid);
-            float pos[3] = {0, 0, 0};
-            if (msg == kMsgMonolithUplift && m && !IsBadReadPtr(m, 0x2C)) {
-                const uint8_t* xf = (const uint8_t*)(uintptr_t)m[10];
-                if (xf && !IsBadReadPtr(xf, 0x10))
-                    memcpy(pos, xf + 4, 12);
-            }
-            w.f32(pos[0]); w.f32(pos[1]); w.f32(pos[2]);
+            w.f32(0.f); w.f32(0.f); w.f32(0.f);
             send(K_SUPERWEAPON, w);
             g_sw_tx++;
         }
     }
+    // P1-42: Capture Monolith placement pos before o_ToolMsg and send SW_MONOLITH after o_ToolMsg so
+    // the T1 uplifted species_key resolved by SpaceToolListener (EP1 0x0105262A) is included on the wire.
+    bool send_monolith = false;
+    uint32_t monolith_pid = 0;
+    float monolith_pos[3] = {0.f, 0.f, 0.f};
+    if (!solo_guest && msg == kMsgMonolithUplift && !g_applying && !g_applying_world_tool && in_space() &&
+        connected()) {
+        monolith_pid = active_planet_id_now();
+        if (monolith_pid && !spacerivals::is_protected_homeworld_planet(monolith_pid)) {
+            send_monolith = true;
+            if (m && !IsBadReadPtr(m, 0x2C)) {
+                const uint8_t* xf = (const uint8_t*)(uintptr_t)m[10];
+                if (xf && !IsBadReadPtr(xf, 0x10))
+                    memcpy(monolith_pos, xf + 4, 12);
+            }
+        }
+    }
     bool r = o_ToolMsg(self, msg, m);
+    if (send_monolith) {
+        uint32_t species_key[3] = {0u, 0u, 0u};
+        if (void* star = star_record(monolith_pid & 0xFFFFFFu); star && skg::readable(star, 0x80)) {
+            species_key[0] = F<uint32_t>(star, 0x74);
+            species_key[1] = F<uint32_t>(star, 0x78);
+            species_key[2] = F<uint32_t>(star, 0x7C);
+            if (species_key[0] != 0u)
+                creations::share_world_species(species_key);
+        }
+        net::Writer w;
+        w.u8(SW_MONOLITH);
+        w.u32(monolith_pid);
+        w.f32(monolith_pos[0]); w.f32(monolith_pos[1]); w.f32(monolith_pos[2]);
+        w.u32(species_key[0]); w.u32(species_key[1]); w.u32(species_key[2]); // optional trailing bytes (P1-42)
+        send(K_SUPERWEAPON, w);
+        g_sw_tx++;
+    }
     if (!solo_guest && msg == kMsgEcoMutate && !g_applying && !g_applying_world_tool && in_space() && connected())
         spaceext::sync_eco_active_planet_now(); // BUG-1669: Eco Mutation rewrites planetRec+0xBC/+0xD0
     return r;
@@ -4322,8 +4568,16 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             spaceext::relation(C.sess->my_id(), origin) != spaceext::Relation::Ally)
             break;
         g_adv_missions_rx++;
-        if (g_pending_adv_missions.size() < 32)
-            g_pending_adv_missions.push_back({origin, msg, spaceext::world_epoch()});
+        bool already_queued = false;
+        for (const auto& q : g_pending_adv_missions) {
+            if (q.msg.mission_id == msg.mission_id && q.msg.target_planet == msg.target_planet &&
+                q.msg.scenario_id == msg.scenario_id) {
+                already_queued = true;
+                break;
+            }
+        }
+        if (!already_queued && g_pending_adv_missions.size() < 32)
+            g_pending_adv_missions.push_back({origin, msg, spaceext::world_epoch(), now});
         break;
     }
     case K_MISSION_CLAIM: {
@@ -4416,22 +4670,30 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 g_pending_busters.insert(spaceext::world_epoch(), pid, kPendingBustersMax);
             }
         } else if (op == SW_MONOLITH) {
+            std::array<uint32_t, 3> sp_copy{0u, 0u, 0u};
+            if (r.left() >= 12) {
+                sp_copy[0] = r.u32();
+                sp_copy[1] = r.u32();
+                sp_copy[2] = r.u32();
+                if (!r.ok())
+                    break;
+            }
             void* star = star_record(pid & 0xFFFFFFu);
             if (star && skg::readable(star, 0x60))
                 F<uint32_t>(star, 0x5C) |= 0x8u; // monolith flag on star
+            PendingMonolith pm{origin, p_copy, sp_copy};
             if (cur_pid == pid) {
-                defer_world_op([pid]() {
-                    if (!a_Context || cdecl_call<int>(a_Context) != 0 || active_planet_id_now() != pid || !a_StartMonolith)
-                        return;
-                    void* sg = (a_SpaceGamePtr && skg::readable((void*)a_SpaceGamePtr, 4)) ? *(void**)a_SpaceGamePtr : nullptr;
-                    void* p = a_ActivePlanet ? cdecl_call<void*>(a_ActivePlanet) : nullptr;
-                    if (sg && p) {
-                        callguard::Hold guard(g_applying_world_tool);
-                        thiscall<void>(a_StartMonolith, sg, p);
-                    }
+                defer_world_op([pid, pm]() { apply_monolith_on_planet(pid, pm); });
+            } else {
+                if (g_pending_monoliths.count(pid) || g_pending_monoliths.size() < 64)
+                    g_pending_monoliths[pid] = pm;
+                // P1-42: Persist species_key and mPlanetObjects (+0x134) off-planet too if the star/planet
+                // record is already generated here (so saves without visiting still retain the Monolith).
+                defer_world_op([pid, pm]() {
+                    apply_monolith_species(pm.origin, pid, pm.species.data());
+                    if (void* rec = planet_record_checked(pid))
+                        persist_monolith_object(rec, pm.pos.data());
                 });
-            } else if (g_pending_monoliths.count(pid) || g_pending_monoliths.size() < 64) {
-                g_pending_monoliths[pid] = p_copy;
             }
         }
         break;
@@ -5134,8 +5396,9 @@ void tick(double now)
     terra_tick(now);
     terrain_hold_tick(now); // BUG-0900
     tut_sync_tick(now);     // BUG-1559
-    adv_mission_tick();     // BUG-1630
+    adv_mission_tick(now);  // BUG-1630 / P1-41
     world_tools_tick();     // BUG-1646 / BUG-1666: apply queued off-planet buildings/monoliths on landing
+    abduct_tick(now);       // P1-39: emit TFX_ABDUCT when beamed targets finish collection
     for (auto it = g_partner_down.begin(); it != g_partner_down.end();)
         it = now > it->second + 2 ? g_partner_down.erase(it) : std::next(it);
     for (auto it = g_partner_events.begin(); it != g_partner_events.end();)
@@ -5295,6 +5558,7 @@ void on_session_end()
     g_cached_space_other.store(false, std::memory_order_relaxed);
     g_pending_place_objs.clear();
     g_pending_monoliths.clear();
+    g_abduct_tracker.clear();
     g_terrain_held.clear();
     g_terrain_place_seen = 0;
     g_terrain_place_since = 0;
@@ -5321,6 +5585,7 @@ LIFECYCLE_HOOK("spacecoop.mission_world", lifecycle::kWorldChange, -38,
                    reset_mission_sync_state();
                    g_pending_place_objs.clear();
                    g_pending_monoliths.clear();
+                   g_abduct_tracker.clear();
                    g_terrain_held.clear();
                    g_terrain_place_seen = 0;
                    g_terrain_place_since = 0;
@@ -5464,6 +5729,14 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_SpaceGamePtr = S("Simulator::cSimulatorSpaceGame::ptr");
     a_StartGenesis = S("SporeCoop::cSimPlanetHighLOD_StartGenesis");
     a_StartMonolith = S("SporeCoop::cSimulatorSpaceGame_StartMonolithUplift");
+    a_AdvAssetGroupPtr = H->rebase(kEP1_AdventureAssetGroupPtr);
+    a_StarSetSpeciesKey = H->rebase(kEP1_StarRecord_SetSpeciesKey);
+    a_ToolObjDataCtor = H->rebase(kEP1_ToolObjectData_Ctor);
+    a_PlanetObjPushBack = H->rebase(kEP1_PlanetObjects_PushBack);
+    a_CreateInstance = S("Simulator::cGameNounManager::CreateInstance");
+    a_OrnamentSetModel = S("SporeCoop::cOrnament_SetModel");
+    a_PlanetModelGet = S("Simulator::cPlanetModel::Get");
+    a_SurfaceOrient = S("SporeCoop::cPlanetModel_SurfaceOrientation");
     if (uintptr_t gh = S("Simulator::cGenesisDeviceToolStrategy::OnHit"))
         H->hook_create(M, (void*)gh, (void*)h_GenesisHit, (void**)&o_GenesisHit);
     if (uintptr_t gu = S("SporeCoop::cSimPlanetHighLOD_UpdateGenesis"))

@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "space_allies.h"
 #include "space_rivals_logic.h"
 
 static int g_pass = 0, g_fail = 0;
@@ -972,6 +973,31 @@ static void test_bug14_pending_host_money()
     CHECK(deltas.empty() && kept3.empty(), "non-host drops pending host budget deltas");
 }
 
+static void test_p2_11_shrink_city_ptrs()
+{
+    int c0 = 10, c1 = 20, c2 = 30, c3 = 40;
+    void* arr[4] = {&c0, &c1, &c2, &c3};
+    std::vector<void*> freed;
+    auto on_free = [&](void* p) { freed.push_back(p); };
+
+    // Shrinking from 4 to 2 frees tail slots [2..3] before nulling them and preserves [0..1]
+    size_t kept = spaceallies::shrink_city_ptrs(arr, 4, 2, on_free);
+    CHECK(kept == 2, "shrink_city_ptrs returns new count");
+    CHECK(arr[0] == &c0 && arr[1] == &c1, "shrink_city_ptrs keeps head entries intact");
+    CHECK(arr[2] == nullptr && arr[3] == nullptr, "shrink_city_ptrs nulls truncated tail slots");
+    CHECK(freed.size() == 2 && freed[0] == &c2 && freed[1] == &c3,
+          "shrink_city_ptrs frees every truncated tail cCityData pointer before nulling");
+
+    // No-op when want >= cur
+    freed.clear();
+    CHECK(spaceallies::shrink_city_ptrs(arr, 2, 2, on_free) == 2 && freed.empty(),
+          "shrink_city_ptrs is a no-op when want == cur");
+    CHECK(spaceallies::shrink_city_ptrs(arr, 2, 3, on_free) == 2 && freed.empty(),
+          "shrink_city_ptrs is a no-op when want > cur");
+    CHECK(spaceallies::shrink_city_ptrs(nullptr, 2, 1, on_free) == 2 && freed.empty(),
+          "shrink_city_ptrs handles null begin safely");
+}
+
 int main()
 {
     test_r5_emigration_filtering_and_scoring();
@@ -989,6 +1015,7 @@ int main()
     test_wave_de_fixes();
     test_bug1815_space_rivals_gameplay();
     test_bug14_pending_host_money();
+    test_p2_11_shrink_city_ptrs();
     printf("space_rivals_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

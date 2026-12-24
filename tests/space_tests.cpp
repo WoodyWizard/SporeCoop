@@ -2025,6 +2025,141 @@ int main()
             // Second call no longer promotes (one-shot)
             CHECK(p.promote_transfer_mode(0, kStar, 1, kMyPol, kMyPol) == 0);
         }
+
+        // P1-38: Preserve negative sentinel mWaterScore (cPlanetRecord +0xB8 < 0.0f) instead of clamping to 0.0f
+        {
+            float out[3] = {};
+            const float untouched[3] = {0.5f, 0.4f, -1.0f};
+            CHECK(spacelogic::sanitize_terra_rec(untouched, out));
+            CHECK(out[0] == 0.5f && out[1] == 0.4f && out[2] == -1.0f);
+
+            const float neg_clamp[3] = {-0.2f, 1.5f, -42.0f};
+            CHECK(spacelogic::sanitize_terra_rec(neg_clamp, out));
+            CHECK(out[0] == 0.0f && out[1] == 1.0f && out[2] == -1.0f);
+
+            const float zero_water[3] = {0.2f, 0.3f, 0.0f};
+            CHECK(spacelogic::sanitize_terra_rec(zero_water, out));
+            CHECK(out[2] == 0.0f);
+
+            const float over_water[3] = {0.2f, 0.3f, 2.5f};
+            CHECK(spacelogic::sanitize_terra_rec(over_water, out));
+            CHECK(out[2] == 1.0f);
+
+            const float bad_nan[3] = {0.2f, 0.3f, std::numeric_limits<float>::quiet_NaN()};
+            CHECK(!spacelogic::sanitize_terra_rec(bad_nan, out));
+        }
+
+        // P1-39: AbductTracker tracks beamed targets across ticks, preserves ground pos, and emits on collection
+        {
+            spacelogic::AbductTracker tr;
+            const float ground_p[3] = {10.f, 20.f, 30.f};
+            const float air_p[3] = {10.f, 45.f, 30.f};
+            const float p2[3] = {-5.f, 12.f, 8.f};
+            tr.note(0x1001u, 10u, 0x01000100u, 7u, spacelogic::kCreatureNoun, ground_p, 1.0);
+            // Subsequent beam ticks while ascending must NOT overwrite initial ground position
+            tr.note(0x1001u, 10u, 0x01000100u, 7u, spacelogic::kCreatureNoun, air_p, 1.5);
+            tr.note(0x1002u, 11u, 0x01000100u, 7u, spacelogic::kPlanetaryArtifactNoun, p2, 1.2);
+            CHECK(tr.entries.size() == 2);
+            CHECK(tr.entries[0].pos[1] == 20.f);
+
+            std::vector<spacelogic::AbductCandidate> emitted;
+            // At t=2.0: both alive, target 1 still beamed, target 2 released
+            tr.step(
+                0x01000100u, 7u, 2.0, [](const auto&) { return true; },
+                [](const auto& e) { return e.ptr == 0x1001u; },
+                [&](const auto& e) { emitted.push_back(e); });
+            CHECK(emitted.empty() && tr.entries.size() == 1 && tr.entries[0].ptr == 0x1001u);
+
+            // At t=2.4: target 1 collected (removed) -> emits TFX_ABDUCT with original ground pos
+            tr.step(
+                0x01000100u, 7u, 2.4, [](const auto&) { return false; },
+                [](const auto&) { return false; },
+                [&](const auto& e) { emitted.push_back(e); });
+            CHECK(emitted.size() == 1 && emitted[0].ptr == 0x1001u && emitted[0].pos[0] == 10.f &&
+                  emitted[0].pos[1] == 20.f && emitted[0].pos[2] == 30.f && tr.entries.empty());
+
+            // Planet switch drops pending entries without emitting
+            tr.note(0x2001u, 20u, 0x01000100u, 7u, spacelogic::kCreatureNoun, ground_p, 5.0);
+            tr.step(
+                0x02000100u, 7u, 5.1, [](const auto&) { return false; },
+                [](const auto&) { return false; },
+                [&](const auto& e) { emitted.push_back(e); });
+            CHECK(emitted.size() == 1 && tr.entries.empty());
+        }
+
+        // P1-40: Peace reset recontact folding and K_STATE W_RESET/W_RESET_RECONTACT wire roundtrip
+        {
+            CHECK(spacelogic::should_merge_peace_recontact(31, 5, 0x80001234u, 31, 5, 0x80001234u, 1));
+            CHECK(!spacelogic::should_merge_peace_recontact(31, 5, 0x80001234u, 31, 5, 0x80001234u, 0));
+            CHECK(!spacelogic::should_merge_peace_recontact(31, 3, 0x80001234u, 31, 5, 0x80001234u, 1));
+            CHECK(!spacelogic::should_merge_peace_recontact(31, 5, 0x80009999u, 31, 5, 0x80001234u, 1));
+            CHECK(!spacelogic::should_merge_peace_recontact(31, 5, 0u, 31, 5, 0u, 1));
+
+            net::Writer w;
+            wire::space_diplomacy::State{0x80001234u, 0, 6, "Grox"}.write(w);
+            net::Reader r(w.data.data(), w.data.size());
+            wire::space_diplomacy::State dec;
+            CHECK(dec.read(r) && dec.npc == 0x80001234u && dec.what == 6 && dec.name == "Grox");
+        }
+
+        // P1-41: Pending adventure mission waits until locally installed, then accepts or drops without PickRandomAsset
+        {
+            using spacelogic::PendingAdvAction;
+            CHECK(spacelogic::classify_pending_adv_mission(true, 0.0) == PendingAdvAction::Accept);
+            CHECK(spacelogic::classify_pending_adv_mission(true, 25.0) == PendingAdvAction::Accept);
+            CHECK(spacelogic::classify_pending_adv_mission(false, 0.0) == PendingAdvAction::Wait);
+            CHECK(spacelogic::classify_pending_adv_mission(false, 19.9) == PendingAdvAction::Wait);
+            CHECK(spacelogic::classify_pending_adv_mission(false, 20.0) == PendingAdvAction::DropMissing);
+        }
+
+        // P1-42: Monolith pos validation, mPlanetObjects deduplication, and backward-compatible wire framing
+        {
+            const float zero_p[3] = {0.f, 0.f, 0.f};
+            const float ok_p[3] = {100.f, 50.f, 25.f};
+            const float near_p[3] = {100.5f, 50.f, 25.f};
+            const float far_p[3] = {-100.f, 50.f, 25.f};
+            CHECK(!spacelogic::is_valid_monolith_pos(zero_p));
+            CHECK(spacelogic::is_valid_monolith_pos(ok_p));
+
+            // Synthetic cPlanetRecord::mPlanetObjects buffer (2 x 0x2C entries): one animal (0x04), one monolith (0x80)
+            uint8_t objs[2 * 0x2C] = {};
+            memcpy(objs + 0x04, ok_p, 12);
+            objs[0x28] = 0x04u; // non-monolith flag
+            CHECK(!spacelogic::has_monolith_planet_obj(objs, objs + 0x2C, ok_p));
+
+            memcpy(objs + 0x2C + 0x04, ok_p, 12);
+            objs[0x2C + 0x28] = 0x80u; // eToolObjectFlags(7) monolith bit 7
+            CHECK(spacelogic::has_monolith_planet_obj(objs, objs + sizeof(objs), ok_p));
+            CHECK(spacelogic::has_monolith_planet_obj(objs, objs + sizeof(objs), near_p));
+            CHECK(!spacelogic::has_monolith_planet_obj(objs, objs + sizeof(objs), far_p));
+
+            // Backward-compatible SW_MONOLITH framing: legacy 17-byte vs extended 29-byte with species_key
+            net::Writer w_old;
+            w_old.u8(4); w_old.u32(0x01000022u); w_old.f32(100.f); w_old.f32(50.f); w_old.f32(25.f);
+            net::Reader r_old(w_old.data.data(), w_old.data.size());
+            uint8_t op_o = r_old.u8();
+            uint32_t pid_o = r_old.u32();
+            float po[3] = {r_old.f32(), r_old.f32(), r_old.f32()};
+            CHECK(r_old.ok() && op_o == 4 && pid_o == 0x01000022u && po[0] == 100.f && r_old.left() == 0);
+
+            net::Writer w_new;
+            w_new.u8(4); w_new.u32(0x01000022u); w_new.f32(100.f); w_new.f32(50.f); w_new.f32(25.f);
+            w_new.u32(0x11223344u); w_new.u32(0x2B978C46u); w_new.u32(0x40626200u);
+            net::Reader r_new(w_new.data.data(), w_new.data.size());
+            (void)r_new.u8(); (void)r_new.u32(); (void)r_new.f32(); (void)r_new.f32(); (void)r_new.f32();
+            CHECK(r_new.ok() && r_new.left() == 12);
+            uint32_t sk[3] = {r_new.u32(), r_new.u32(), r_new.u32()};
+            CHECK(r_new.ok() && sk[0] == 0x11223344u && sk[1] == 0x2B978C46u && sk[2] == 0x40626200u);
+        }
+
+        // P2-07: Teleport preflight blocks paused and same-star calls before SpaceTeleportTo
+        {
+            using spacelogic::TeleportPreflight;
+            CHECK(spacelogic::check_teleport_preflight(true, false) == TeleportPreflight::Paused);
+            CHECK(spacelogic::check_teleport_preflight(true, true) == TeleportPreflight::Paused);
+            CHECK(spacelogic::check_teleport_preflight(false, true) == TeleportPreflight::SameStar);
+            CHECK(spacelogic::check_teleport_preflight(false, false) == TeleportPreflight::Ok);
+        }
     }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
