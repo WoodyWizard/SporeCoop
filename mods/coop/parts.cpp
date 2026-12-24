@@ -581,9 +581,12 @@ static void cell_send(uint8_t kind, uint32_t world, uint32_t mask, bool to_host)
         C.sess->broadcast_reliable(net::MSG_PARTS, w);
 }
 
-// Audit #316 #8: preserve Guest's own Cell parts_mask & leftover Cell DNA across Cell->Creature transition.
-// Verified EP1 cCollectableItems::SetState4 / Lock (0x00596D70, thiscall(items, lo, hi) ret 8, prologue 56 8B F1 8D 44 24 08).
+// Audit #316 #8: preserve Guest's own Cell parts_mask & leftover Cell DNA across non-Rivals Cell->Creature
+// transitions (Cell Rivals carryover is handled exclusively by cell_rivals.cpp::CellCarryoverLedger).
+// Verified EP1 cCollectableItems::SetState4 / Lock (0x00596D70, thiscall(items, lo, hi) ret 8, prologue 56 8B F1 8D 44 24 08)
+// and cCollectableItems::ClearNewFlags (0x005942E0, thiscall(items) plain ret, prologue 8B 91 04 4D 00 00 8B 02).
 constexpr uintptr_t kCollectableSetState4VA = 0x00596D70u;
+constexpr uintptr_t kCollectableClearNewFlagsVA = 0x005942E0u;
 static bool g_cell_carry_valid = false;
 static bool g_cell_carry_own_mode = false;
 static uint32_t g_cell_carry_mask = 0;
@@ -593,6 +596,14 @@ static bool g_cell_carry_queued = false;
 
 void snapshot_cell_transition()
 {
+    if (cellsync::rivals_active()) {
+        // Cell Rivals uses its own Host-authoritative CellCarryoverLedger (including post-Cell Winner Draft).
+        g_cell_carry_valid = false;
+        g_cell_carry_own_mode = false;
+        g_cell_carry_mask = 0;
+        g_cell_carry_dna = 0;
+        return;
+    }
     if (!is_guest() || game::mode_id() != modes::kCell)
         return;
     int* st = cell_states();
@@ -600,13 +611,17 @@ void snapshot_cell_transition()
         return;
     g_cell_carry_mask = cell_mask(st);
     g_cell_carry_dna = cell_carryover_dna(cellsync::editor_budget());
-    g_cell_carry_own_mode = cellsync::rivals_active() || own_progress::active();
+    g_cell_carry_own_mode = own_progress::active();
     g_cell_carry_valid = true;
 }
 
 static void apply_cell_carryover_task(void*)
 {
     g_cell_carry_queued = false;
+    if (cellsync::rivals_active()) {
+        g_cell_carry_valid = false;
+        return;
+    }
     if (!g_cell_carry_valid || !is_guest() || game::mode_id() != modes::kCreature || !game::avatar())
         return;
     void* items = C.items ? C.items() : nullptr;
@@ -637,12 +652,24 @@ static void apply_cell_carryover_task(void*)
                 }
             }
         }
-        // Apply leftover Cell DNA carryover on fresh Brain 0 Creature entry when Guest owns independent progress.
-        if (g_cell_carry_dna > 0 && game::brain_level() == 0 && (creature_rivals::active() || own_progress::active())) {
-            float cur = game::dna();
-            float target = (float)std::clamp(g_cell_carry_dna, 50, 500);
-            if (std::isfinite(cur) && target > cur + 0.5f)
-                game::dna_set_raw(target);
+        // Apply leftover Cell DNA carryover on fresh Brain 0 Creature entry when Guest owns independent progress,
+        // matching both upward and downward deltas so Guest does not inherit Host's surplus.
+        float cur = game::dna();
+        float target = cur;
+        if (std::isfinite(cur) &&
+            should_apply_cell_carryover_dna(false, own_progress::active(), game::brain_level(), cur,
+                                            g_cell_carry_dna, target)) {
+            game::dna_set_raw(target);
+        }
+    }
+    if ((unlocked > 0 || locked > 0) && H) {
+        uintptr_t clr_fn = H->rebase(kCollectableClearNewFlagsVA);
+        if (clr_fn && readable((const void*)clr_fn, 8)) {
+            const auto* cb = (const uint8_t*)clr_fn;
+            if (cb[0] == 0x8B && cb[1] == 0x91 && cb[2] == 0x04 && cb[3] == 0x4D &&
+                cb[4] == 0x00 && cb[5] == 0x00 && cb[6] == 0x8B && cb[7] == 0x02) {
+                thiscall<void>(clr_fn, items);
+            }
         }
     }
     g_cell_carry_applied_epoch = ep;
@@ -655,10 +682,13 @@ static void apply_cell_carryover_task(void*)
 
 static void cell_tick(double now)
 {
-    // Audit #316 #8: continuously keep Guest Cell parts_mask & leftover DNA snapshot fresh even in Cell Rivals.
+    if (cellsync::rivals_active()) {
+        g_cell_carry_valid = false;
+        return;
+    }
     if (is_guest())
         snapshot_cell_transition();
-    if (!g_cell_fix || cellsync::rivals_active() || !a_CellCollect || now - g_cell_last_poll < kPoll)
+    if (!g_cell_fix || !a_CellCollect || now - g_cell_last_poll < kPoll)
         return;
     int* st = cell_states();
     uint32_t world = C.world ? C.world() : 0;

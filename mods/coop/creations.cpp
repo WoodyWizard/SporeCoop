@@ -17,6 +17,7 @@
 #include "space_rivals.h"
 #include "species_line.h"
 #include "species_line_core.h"
+#include "sui.h"
 #include "world_name.h"
 
 namespace creations {
@@ -4409,7 +4410,13 @@ constexpr uintptr_t kCreatureDisplayUpdateAfterEditorVA = 0x00D2C000u;
 
 static void refresh_creature_display_after_swap()
 {
-    if (!H || !a_CreatureModeGet || game::mode_id() != modes::kCreature || !game::avatar())
+    if (!H || !a_CreatureModeGet || game::mode_id() != modes::kCreature)
+        return;
+    void* av = game::avatar();
+    if (!av || !skg::readable(av, 0xB24))
+        return;
+    void* sp = skg::field<void*>(av, 0xB20);
+    if (!sp || !skg::readable(sp, 0x510))
         return;
     uintptr_t fn = H->rebase(kCreatureDisplayUpdateAfterEditorVA);
     if (!fn || !skg::readable((const void*)fn, 8))
@@ -4422,6 +4429,12 @@ static void refresh_creature_display_after_swap()
         return;
     void* disp = skg::field<void*>(cms, 0x68);
     if (!disp || !skg::readable(disp, 0x60) || !skg::field<void*>(disp, 0x58))
+        return;
+    // Retail EP1 0x00D2C16F..0x00D2C1AA unconditionally dereferences 0x0578F7F8 -> Cast(0x0105A93D) -> Cast(0xEEEE8218).
+    sui::Win root = sui::main_window();
+    sui::Win diet = root ? sui::find(root, 0x0578F7F8u) : nullptr;
+    void* iface = diet ? game::cast(diet, 0x0105A93Du) : nullptr;
+    if (!iface || !game::cast(iface, 0xEEEE8218u))
         return;
     thiscall<void>(fn, disp, (uint8_t)0);
 }

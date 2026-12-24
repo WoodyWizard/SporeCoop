@@ -242,12 +242,10 @@ static void unwind_civ_ship_launch(const char* why)
     clear_stage_end_flag(modes::kCiv, why);
     uintptr_t tm_get = H->sym("Simulator::cGameTimeManager::Get");
     uintptr_t tm_res = H->sym("Simulator::cGameTimeManager::Resume");
-    uintptr_t tm_tog = H->sym("Simulator::cGameTimeManager::Toggle");
     if (void* tm = tm_get ? skg::cdecl_call<void*>(tm_get) : nullptr) {
+        // Retail EP1 CVG_UnlockUFO (0x00CFDC0F) and 0x00CF5A1D only pause 0x4BF38A6 (never 0x4BF38A8 Spacebar pause).
         if (tm_res && pause_reason_count(0x4BF38A6u) > 0)
             skg::thiscall<int>(tm_res, tm, 0x4BF38A6u);
-        if (tm_tog && pause_reason_count(0x4BF38A8u) > 0)
-            skg::thiscall<int>(tm_tog, tm, 0x4BF38A8u);
     }
     uintptr_t im_get = H->sym("Simulator::cGameInputManager::Get");
     if (void* im = im_get ? skg::cdecl_call<void*>(im_get) : nullptr) {

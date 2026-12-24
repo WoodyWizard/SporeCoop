@@ -423,6 +423,17 @@ static void test_cell_creature_twins_and_wobj_helpers()
     CHECK(parts::cell_carryover_dna(-25) == 50);
     CHECK(parts::cell_carryover_dna(75) == 125);
 
+    // Non-Rivals Cell->Creature DNA carryover policy (allows both lowering and raising DNA, skips Cell Rivals)
+    float dna_out = 0.f;
+    CHECK(!parts::should_apply_cell_carryover_dna(true, true, 0, 150.f, 75, dna_out));
+    CHECK(!parts::should_apply_cell_carryover_dna(false, false, 0, 150.f, 75, dna_out));
+    CHECK(!parts::should_apply_cell_carryover_dna(false, true, 1, 150.f, 75, dna_out));
+    CHECK(parts::should_apply_cell_carryover_dna(false, true, 0, 150.f, 75, dna_out) && dna_out == 75.f);
+    CHECK(parts::should_apply_cell_carryover_dna(false, true, 0, 50.f, 125, dna_out) && dna_out == 125.f);
+    CHECK(!parts::should_apply_cell_carryover_dna(false, true, 0, 100.2f, 100, dna_out));
+    CHECK(parts::should_apply_cell_carryover_dna(false, true, 0, 100.f, 999, dna_out) && dna_out == 500.f);
+    CHECK(parts::should_apply_cell_carryover_dna(false, true, 0, 100.f, 10, dna_out) && dna_out == 50.f);
+
     // city_ornament 60 m relocate cap
     CHECK(wobj::city_ornament_relocate_ok(0.f));
     CHECK(wobj::city_ornament_relocate_ok(60.f));

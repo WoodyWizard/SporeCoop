@@ -143,20 +143,26 @@ struct Kind {
 struct DeferredOp {
     enum class Type : uint8_t {
         FruitEat,
+        FruitPlace,
         TreeApply,
         TreeAct,
         FruitMake,
         OrnApply,
         HerdApply,
         ToolApply,
+        ToolPlace,
         ToolAct,
         ToolMake,
         ToolBuy,
         BundleApply,
         BundleAct,
         BundleMake,
+        CultPlace,
+        CornPlace,
         CornApply,
         CornMake,
+        CitizenPlace,
+        SpaceCitizenPlace,
     } type{};
     uint32_t gen = 0;
     uint32_t epoch = 0;
@@ -383,11 +389,26 @@ static void tree_act(const Item& o, uint32_t now)
 // (Flora_DropFruit 0xB09AE0 checks it and 0xB09790 makes the falling cFruit from the free fruit) and the tree's
 // mask is put back as it was (no fruit lost from the tree), then the fruit is put at the host's place.
 static bool fruit_rest(uint32_t s) { return s == 1 || s == 2; } // falling or on the ground (not held, not hidden)
+static bool fruit_place_now(void* o, const net::Vec3& hp, uint32_t host_st)
+{
+    if (!fruit_rest(host_st) || !fruit_rest(fruit_state(o)))
+        return false;
+    return game::set_object_position(o, hp);
+}
 static bool fruit_place(const Item& l, const net::Vec3& hp, uint32_t host_st)
 {
     if (!fruit_rest(host_st) || !fruit_rest(fruit_state(l.p)))
         return false;
-    return game::set_object_position(l.p, hp);
+    game::LiveRef r = game::live_ref(l.p, kFruitNoun);
+    if (!r)
+        return false;
+    DeferredOp op{};
+    op.type = DeferredOp::Type::FruitPlace;
+    op.ref = r;
+    op.pos = hp;
+    op.a = host_st;
+    enqueue_op(op);
+    return true;
 }
 static void tree_collect(Items& out);
 static bool is_tree(void* t);
@@ -928,15 +949,32 @@ static void tool_apply(const Item& l, uint32_t host)
         enqueue_op(op);
     }
 }
+static bool tool_place_now(void* o, uint32_t id, const net::Vec3& hp, uint32_t local_st, uint32_t host_st)
+{
+    if ((local_st & 0xFFFFu) != (host_st & 0xFFFFu))
+        return false;
+    if (!game::set_object_position(o, hp))
+        return false;
+    record_tool_last_pos(o, id, hp);
+    tool_apply_yaw(o, hp, host_st);
+    return true;
+}
 static bool tool_place(const Item& l, const net::Vec3& hp, uint32_t host_st)
 {
-    // BUG-1662 (#1): relocate only matching tool type & tribe index, and apply Host yaw orientation.
+    // BUG-1662 (#1): relocate only matching tool type & tribe index, and apply Host yaw orientation outside frame.
     if ((l.st & 0xFFFFu) != (host_st & 0xFFFFu))
         return false;
-    if (!game::set_object_position(l.p, hp))
+    game::LiveRef r = game::live_ref(l.p, kTribeToolNoun);
+    if (!r)
         return false;
-    record_tool_last_pos(l.p, l.id, hp);
-    tool_apply_yaw(l.p, hp, host_st);
+    DeferredOp op{};
+    op.type = DeferredOp::Type::ToolPlace;
+    op.ref = r;
+    op.pos = hp;
+    op.a = l.st;
+    op.b = host_st;
+    op.c = l.id;
+    enqueue_op(op);
     return true;
 }
 static bool tool_acted(uint32_t was, uint32_t now, uint32_t host)
@@ -1452,7 +1490,19 @@ static int bundle_make(const net::Vec3& pos, uint32_t host, uint32_t cls, const 
 constexpr uint32_t kCultTargetNoun = 0x03D5C325;
 static uint32_t cult_state(void*) { return 0; }
 static void cult_collect(Items& out) { collect_noun(kCultTargetNoun, out, cult_state); }
-static bool cult_place(const Item& l, const net::Vec3& hp, uint32_t) { return game::set_object_position(l.p, hp); }
+static bool cult_place_now(void* o, const net::Vec3& hp) { return game::set_object_position(o, hp); }
+static bool cult_place(const Item& l, const net::Vec3& hp, uint32_t)
+{
+    game::LiveRef r = game::live_ref(l.p, kCultTargetNoun);
+    if (!r)
+        return false;
+    DeferredOp op{};
+    op.type = DeferredOp::Type::CultPlace;
+    op.ref = r;
+    op.pos = hp;
+    enqueue_op(op);
+    return true;
+}
 
 // ---------------------------------------------------------------- kind: city ornament (BUG-0541, 0.7.9 L2b)
 // A city's decorations (noun 0x18C88E4, the model instance 0x2AE5BA7 at obj +0x228, its group at +0x22C): the city
@@ -1488,16 +1538,16 @@ static bool corn_take(void* o) { return !IsBadReadPtr(o, 0x230) && field<uint32_
 static uint32_t corn_class(void* o) { return field<uint32_t>(o, 0x22C); }
 static void corn_collect(Items& out) { collect_noun(kOrnamentNoun, out, corn_state, corn_take, corn_class); }
 static void* decor_city(void* o);
-static bool corn_place(const Item& l, const net::Vec3& hp, uint32_t)
+static bool corn_place_now(void* o, const net::Vec3& hp)
 {
-    if (!corn_take(l.p) || game::noun_id(l.p) != kOrnamentNoun)
+    if (!corn_take(o) || game::noun_id(o) != kOrnamentNoun)
         return false;
     // Audit #316 #22: never relocate a decoration more than kCityOrnMaxRelocate (60 m) away from its owning city.
-    void* c = decor_city(l.p);
+    void* c = decor_city(o);
     net::Vec3 cp{};
     if (!c || !game::object_position(c, cp) || !city_ornament_relocate_ok(net::dist(cp, hp)))
         return false;
-    void* sp = (uint8_t*)l.p + 0x70; // the spatial interface (0xBD97B0 / 0xFF96B0)
+    void* sp = (uint8_t*)o + 0x70; // the spatial interface (0xBD97B0 / 0xFF96B0)
     float p[3] = {hp.x, hp.y, hp.z};
     vcall<void>(sp, 0x38 / 4, (void*)p);
     void* pm = a_PlanetModelGet && a_PlanetUpAt ? cdecl_call<void*>(a_PlanetModelGet) : nullptr;
@@ -1506,6 +1556,26 @@ static bool corn_place(const Item& l, const net::Vec3& hp, uint32_t)
         void* qr = thiscall<void*>(a_PlanetUpAt, pm, (void*)q, (void*)p);
         vcall<void>(sp, 0x3C / 4, qr ? qr : (void*)q);
     }
+    return true;
+}
+static bool corn_place(const Item& l, const net::Vec3& hp, uint32_t)
+{
+    if (!corn_take(l.p) || game::noun_id(l.p) != kOrnamentNoun)
+        return false;
+    // Validate 60 m city ownership synchronously so guest_tick does not bind out-of-range ornaments,
+    // then run the spatial SetPosition/SetOrientation mutation outside Present().
+    void* c = decor_city(l.p);
+    net::Vec3 cp{};
+    if (!c || !game::object_position(c, cp) || !city_ornament_relocate_ok(net::dist(cp, hp)))
+        return false;
+    game::LiveRef r = game::live_ref(l.p, kOrnamentNoun);
+    if (!r)
+        return false;
+    DeferredOp op{};
+    op.type = DeferredOp::Type::CornPlace;
+    op.ref = r;
+    op.pos = hp;
+    enqueue_op(op);
     return true;
 }
 static std::vector<void*> cities()
@@ -1624,6 +1694,9 @@ static int corn_make(const net::Vec3& pos, uint32_t host)
     return 1;
 }
 
+static void citizen_place_now(void* o, const net::Vec3& hp);
+static void space_citizen_place_now(void* o, const net::Vec3& hp);
+
 static void drain_ops_task(void*)
 {
     g_ops_queued = false;
@@ -1638,6 +1711,10 @@ static void drain_ops_task(void*)
         case DeferredOp::Type::FruitEat:
             if (void* o = game::live(op.ref))
                 fruit_eat(o);
+            break;
+        case DeferredOp::Type::FruitPlace:
+            if (void* o = game::live(op.ref))
+                fruit_place_now(o, op.pos, op.a);
             break;
         case DeferredOp::Type::TreeApply:
         case DeferredOp::Type::TreeAct: {
@@ -1669,6 +1746,10 @@ static void drain_ops_task(void*)
             if (void* o = game::live(op.ref))
                 tool_apply_now(o, op.pos, op.a, op.b);
             break;
+        case DeferredOp::Type::ToolPlace:
+            if (void* o = game::live(op.ref))
+                tool_place_now(o, op.c, op.pos, op.a, op.b);
+            break;
         case DeferredOp::Type::ToolAct:
             if (void* o = game::live(op.ref))
                 tool_apply_yaw(o, op.pos, op.a);
@@ -1690,12 +1771,28 @@ static void drain_ops_task(void*)
         case DeferredOp::Type::BundleMake:
             bundle_make_now(op.pos, op.a, op.b, op.aux);
             break;
+        case DeferredOp::Type::CultPlace:
+            if (void* o = game::live(op.ref))
+                cult_place_now(o, op.pos);
+            break;
+        case DeferredOp::Type::CornPlace:
+            if (void* o = game::live(op.ref))
+                corn_place_now(o, op.pos);
+            break;
         case DeferredOp::Type::CornApply:
             if (void* o = game::live(op.ref))
                 corn_apply_now(o, op.a, op.b);
             break;
         case DeferredOp::Type::CornMake:
             corn_make_now(op.pos, op.a);
+            break;
+        case DeferredOp::Type::CitizenPlace:
+            if (void* o = game::live(op.ref))
+                citizen_place_now(o, op.pos);
+            break;
+        case DeferredOp::Type::SpaceCitizenPlace:
+            if (void* o = game::live(op.ref))
+                space_citizen_place_now(o, op.pos);
             break;
         }
     }
@@ -1955,11 +2052,22 @@ static bool g_cit_rebind_fix = true;
 COOP_FIX("civ.citizen_rebind", "BUG-1221", g_cit_rebind_fix,
          "civ: after a load every city citizen near a guest finds its partner (nearest pairs, the guest's free citizen within 120 m moved there)");
 static uint32_t g_cit_relocs;
+static void citizen_place_now(void* o, const net::Vec3& hp)
+{
+    game::stop(o);
+    game::place(o, hp, game::orientation(o));
+    g_cit_relocs++;
+}
 static bool citizen_place(const Item& l, const net::Vec3& hp, uint32_t)
 {
-    game::stop(l.p);
-    game::place(l.p, hp, game::orientation(l.p));
-    g_cit_relocs++;
+    game::LiveRef r = game::live_ref(l.p, kCitizenNoun);
+    if (!r)
+        return false;
+    DeferredOp op{};
+    op.type = DeferredOp::Type::CitizenPlace;
+    op.ref = r;
+    op.pos = hp;
+    enqueue_op(op);
     return true;
 }
 
@@ -2010,10 +2118,21 @@ static void space_citizen_drive(const Item& l, const net::Vec3& hp, const net::V
 static bool g_space_cit_relocate_fix = true;
 COOP_FIX("space.citizen_relocate", "BUG-1210", g_space_cit_relocate_fix,
          "space: a host's colony citizen with no guest citizen near takes the guest's nearest free one (no citizen stands elsewhere)");
+static void space_citizen_place_now(void* o, const net::Vec3& hp)
+{
+    game::stop(o);
+    game::place(o, hp, game::orientation(o));
+}
 static bool space_citizen_place(const Item& l, const net::Vec3& hp, uint32_t)
 {
-    game::stop(l.p);
-    game::place(l.p, hp, game::orientation(l.p));
+    game::LiveRef r = game::live_ref(l.p, kCitizenNoun);
+    if (!r)
+        return false;
+    DeferredOp op{};
+    op.type = DeferredOp::Type::SpaceCitizenPlace;
+    op.ref = r;
+    op.pos = hp;
+    enqueue_op(op);
     return true;
 }
 static bool g_space_veh_fix = true;

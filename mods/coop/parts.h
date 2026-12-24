@@ -65,6 +65,25 @@ inline int cell_carryover_dna(int editor_budget)
     return std::max(0, editor_budget) + 50;
 }
 
+// Pure helper: decide whether parts.cpp should apply non-Rivals Cell->Creature carryover DNA (allows both
+// raising and lowering DNA when own_progress is active so a Guest with less leftover DNA than Host does not
+// inherit Host's surplus). Cell Rivals carryover is owned exclusively by cell_rivals.cpp.
+inline bool should_apply_cell_carryover_dna(bool cell_rivals_on, bool own_progress_on, int brain_level,
+                                            float cur_dna, int raw_target_dna, float& out_target)
+{
+    out_target = cur_dna;
+    if (cell_rivals_on || !own_progress_on || brain_level != 0 || raw_target_dna <= 0)
+        return false;
+    float clamped = (float)std::clamp(raw_target_dna, 50, 500);
+    float diff = clamped - cur_dna;
+    if (diff < 0.f)
+        diff = -diff;
+    if (!(diff > 0.5f))
+        return false;
+    out_target = clamped;
+    return true;
+}
+
 #ifndef PARTS_PORTABLE_ONLY
 struct Ctx {
     net::Session* sess = nullptr;
