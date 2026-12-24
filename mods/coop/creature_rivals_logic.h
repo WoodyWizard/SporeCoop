@@ -1554,4 +1554,32 @@ inline float rescale_rival_family_scale(float scale, int guest_brain, int host_b
     return scale * (gf / hf);
 }
 
+// P0-09: cSPCreatureBase::IsAlliedWith (EP1 0x00C0EA30) override in Creature Rivals.
+// Returns true (force IsAlliedWith -> 0) whenever two player-owned creatures (avatars, recruited
+// pack members, or home families) belong to different players allowed to damage each other (at War,
+// neither in a disconnected player's preserved nest).
+inline bool should_force_not_allied(bool rivals_active, uint8_t owner_a, uint8_t owner_b, bool at_war)
+{
+    if (!rivals_active || owner_a == 255 || owner_b == 255 || owner_a == owner_b)
+        return false;
+    return allow_creature_damage(true, false, owner_a, owner_b, TargetKind::PlayerFamily, at_war);
+}
+
+// P0-10: Payload layout for Timeline show message 0x05120262.
+// Verified in EP1 FUN_00e015f0 (0x00E01617): reads *(uint32_t*)(msg + 0x08) == 1 for stage-end
+// consequence reveal & Tribal Stage advance (0 opens read-only History Timeline), and +0x10 as value.
+struct TimelineAdvanceMsg {
+    uint32_t vtable = 0;   // +0x00
+    uint32_t refcount = 0; // +0x04
+    uint32_t show_end = 1; // +0x08
+    uint32_t pad0c = 0;    // +0x0C
+    uint32_t value = 0;    // +0x10
+};
+static_assert(sizeof(TimelineAdvanceMsg) == 0x14, "TimelineAdvanceMsg size mismatch");
+
+inline TimelineAdvanceMsg make_timeline_advance_msg(bool stage_end_advance = true, uint32_t val = 0)
+{
+    return TimelineAdvanceMsg{0u, 0u, stage_end_advance ? 1u : 0u, 0u, val};
+}
+
 } // namespace creature_rivals_logic

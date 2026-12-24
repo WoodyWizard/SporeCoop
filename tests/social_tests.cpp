@@ -361,6 +361,20 @@ static void test_meter_seq_and_proxy_guards()
         q.push_back({3, 7});
         assert(meter_effective_npc(-1, q) == -1);
     }
+
+    // P0-08: ApplyEvent(0/3/5) unconditionally dereferences animal->GetHerd() (+0x1674) at +0x85;
+    // require a live herd and exclude recruited pack members.
+    assert(species_event_creature_ok(true, false));
+    assert(!species_event_creature_ok(false, false));
+    assert(!species_event_creature_ok(true, true));
+    assert(!species_event_creature_ok(false, true));
+    assert(apply_event_needs_herd(0));
+    assert(apply_event_needs_herd(3));
+    assert(apply_event_needs_herd(5));
+    assert(!apply_event_needs_herd(1));
+    assert(!apply_event_needs_herd(2));
+    assert(!apply_event_needs_herd(4));
+    assert(!apply_event_needs_herd(6));
 }
 
 int main()

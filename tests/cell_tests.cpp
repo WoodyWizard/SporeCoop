@@ -869,6 +869,75 @@ int main(int argc, char** argv)
         CHECK(cellsync::format_downed_partner_tag(NAN).empty());
         CHECK(cellsync::format_downed_partner_tag(INFINITY).empty());
     }
+    // P0-05: FUN_00e7a190 cell step policy (Host mate copies & puppets skip all; Guest mirrors lock AI / mate skips all)
+    {
+        CHECK(cell_step_policy(false, true, false, false, true, false, false, false) == CellStepAction::RunNormal);
+        CHECK(cell_step_policy(true, true, false, false, true, false, false, false) == CellStepAction::SkipAll);
+        CHECK(cell_step_policy(true, true, false, false, false, false, false, false) == CellStepAction::RunNormal);
+        CHECK(cell_step_policy(true, false, true, false, false, true, false, false) == CellStepAction::LockAiOnly);
+        CHECK(cell_step_policy(true, false, true, false, false, true, true, false) == CellStepAction::SkipAll);
+        CHECK(cell_step_policy(true, false, true, true, false, true, false, false) == CellStepAction::RunNormal);
+        CHECK(cell_step_policy(true, false, true, false, false, false, false, false) == CellStepAction::RunNormal);
+        CHECK(cell_step_policy(true, true, false, false, false, false, false, true) == CellStepAction::SkipAll);
+        CHECK(cell_step_policy(true, false, true, false, false, false, false, true) == CellStepAction::SkipAll);
+    }
+    // P0-06: Mating call heart wave TTLs (+0x18B 4 s caller / 8 s mate, +0x18C = 0x43 anim)
+    {
+        MatingCallWave w = MatingCallWave::start(100.0, 2.2f);
+        CHECK(w.caller_wave_active(100.0));
+        CHECK(w.caller_anim_active(100.0));
+        CHECK(w.mate_wave_active(100.0));
+        CHECK(!w.expired(100.0));
+        CHECK(w.caller_anim_active(102.19));
+        CHECK(!w.caller_anim_active(102.21));
+        CHECK(w.caller_wave_active(103.99));
+        CHECK(!w.caller_wave_active(104.0));
+        CHECK(w.mate_wave_active(107.99));
+        CHECK(!w.mate_wave_active(108.0));
+        CHECK(w.expired(108.0));
+
+        // Clamp / default anim durations and reject NaN
+        MatingCallWave w_def = MatingCallWave::start(50.0, 0.0f);
+        CHECK(std::fabs((w_def.caller_anim_until - 50.0) - kMatingCallAnimDefaultSec) < 1e-6);
+        MatingCallWave w_short = MatingCallWave::start(50.0, 0.1f);
+        CHECK(std::fabs((w_short.caller_anim_until - 50.0) - kMatingCallAnimMinSec) < 1e-6);
+        MatingCallWave w_long = MatingCallWave::start(50.0, 99.0f);
+        CHECK(std::fabs((w_long.caller_anim_until - 50.0) - kMatingCallAnimMaxSec) < 1e-6);
+        MatingCallWave w_nan = MatingCallWave::start(NAN, 1.0f);
+        CHECK(w_nan.expired(50.0));
+        CHECK(!w.caller_wave_active(NAN));
+    }
+    // P0-07: Attachment glue-lock prevention in ExecuteInteraction and child attachment matching
+    {
+        // Plain contact or non-attach kinds are untouched
+        CHECK(!should_downgrade_attach_inter(1u, true, true, true, true));
+        CHECK(!should_downgrade_attach_inter(4u, true, true, true, true));
+        // Normal NPC vs avatar swallow/proboscis is untouched
+        CHECK(!should_downgrade_attach_inter(9u, false, false, false, false));
+        CHECK(!should_downgrade_attach_inter(10u, false, false, false, false));
+        CHECK(!should_downgrade_attach_inter(12u, false, false, false, false));
+        CHECK(!should_downgrade_attach_inter(13u, false, false, false, false));
+        // Mate copies / mate mirrors downgrade swallow (9/10) and proboscis (11/12/13) on either side
+        for (uint32_t k : {9u, 10u, 11u, 12u, 13u}) {
+            CHECK(should_downgrade_attach_inter(k, false, true, false, false));
+            CHECK(should_downgrade_attach_inter(k, false, false, false, true));
+        }
+        // Puppets downgrade swallow (9/10) on either side and proboscis (11/12/13) as eater,
+        // while keeping avatar->puppet proboscis (12/13) enabled for PvP hit + FreeAttachment cleanup
+        CHECK(should_downgrade_attach_inter(9u, false, false, true, false));
+        CHECK(should_downgrade_attach_inter(10u, false, false, true, false));
+        CHECK(should_downgrade_attach_inter(9u, true, false, false, false));
+        CHECK(should_downgrade_attach_inter(12u, true, false, false, false));
+        CHECK(!should_downgrade_attach_inter(12u, false, false, true, false));
+        CHECK(!should_downgrade_attach_inter(13u, false, false, true, false));
+
+        // Child attachment (+0x370 / +0x36C) matching rules
+        CHECK(!should_free_child_attachment(0u, 10u, 10u, true));
+        CHECK(should_free_child_attachment(77u, 10u, 10u, false));
+        CHECK(should_free_child_attachment(77u, 0u, 10u, false));
+        CHECK(!should_free_child_attachment(77u, 20u, 10u, false));
+        CHECK(should_free_child_attachment(77u, 20u, 10u, true));
+    }
     if (g_fail) {
         printf("cell_tests: %d FAILED\n", g_fail);
         return 1;

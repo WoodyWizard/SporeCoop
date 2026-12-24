@@ -17,6 +17,37 @@ namespace own_progress {
 int live_cell_food(uint8_t id); // BUG-1771 (EARLY-03)
 }
 
+namespace effects {
+void reassert_cell_electric_vfx(); // P0-06: re-assert active +0x18A/+0x160/+0x190/+0x174 after FUN_00e59e80
+}
+
+// P0-05: FUN_00e7a190 (verified EP1 0x00E7A190, single caller 0x00E7CA47 in SP_sUpdateCells 0x00E7C8C0)
+// uses custom calling convention: ECX = cell* (self), EAX = resData* (other), [esp+4] = float dt,
+// plain ret (caller cleans 4 bytes via `add esp, 4`). Save EAX/ECX/EDX, run C pre-check, skip
+// immediately for Host mate copies / Guest mate mirrors / puppets, or tail-jump to orig.
+extern "C" {
+void* cell_o_StepAI = nullptr;
+bool __cdecl cell_step_ai_pre(uint8_t* c) { return cellsync::on_cell_step_ai_pre(c); }
+void cell_h_StepAI();
+}
+__asm__(".text\n"
+        ".globl _cell_h_StepAI\n"
+        "_cell_h_StepAI:\n"
+        "  pushl %eax\n"
+        "  pushl %ecx\n"
+        "  pushl %edx\n"
+        "  pushl %ecx\n"
+        "  call _cell_step_ai_pre\n"
+        "  addl $4, %esp\n"
+        "  testb %al, %al\n"
+        "  popl %edx\n"
+        "  popl %ecx\n"
+        "  popl %eax\n"
+        "  jnz 1f\n"
+        "  jmp *_cell_o_StepAI\n"
+        "1:\n"
+        "  ret\n");
+
 namespace cellsync {
 int rivals_reported_food(uint8_t id); // cell_rivals.cpp (BUG-1771 EARLY-03)
 
@@ -859,6 +890,7 @@ bool go_down(uint8_t* c)
     F<uint8_t>(c, kDying) = 0;
     F<uint8_t>(c, kInvuln) = 1;
     g_invuln_until = 0;
+    detach_cell_attachments(c); // P0-07: release any active proboscis/swallow attachment before holding KO pose
     stop_at(c, down_pos());
     return true;
 }
@@ -1095,6 +1127,119 @@ static void SK_CDECL h_CellOpenEditor(int arg)
     o_CellOpenEditor(arg);
 }
 
+using ClearFrameFlags_t = void(SK_CDECL*)();
+static ClearFrameFlags_t o_ClearFrameFlags;
+static uintptr_t a_ClearFrameFlags;
+static uintptr_t a_StepAI;
+
+// P0-05 & P0-06: Verified EP1 FUN_00e59e80 at VA 0x00E59E80 (cdecl void(), plain ret 0x00E59EDE,
+// single caller 0x00E7F4E5 inside SP::sUpdateGame 0x00E7F3A0; runs memset(p + 0x16C, 0, 0x44) on
+// every live cell). Prologue: 51 A1 [gspCellGame] C6 80 20 41 00 00.
+static uintptr_t resolve_cell_clear_frame_flags()
+{
+    if (!H)
+        return 0;
+    const uintptr_t a = H->rebase(0x00E59E80u);
+    if (!a || !skg::readable((const void*)a, 12))
+        return 0;
+    const auto* b = (const uint8_t*)a;
+    uint32_t gptr = 0;
+    memcpy(&gptr, b + 2, 4);
+    static constexpr uint8_t kTail[6] = {0xC6, 0x80, 0x20, 0x41, 0x00, 0x00};
+    if (b[0] != 0x51 || b[1] != 0xA1 || gptr != (uint32_t)H->rebase(0x016B3C04u) ||
+        memcmp(b + 6, kTail, sizeof kTail) != 0)
+        return 0;
+    return a;
+}
+
+// P0-05: Verified EP1 FUN_00e7a190 at VA 0x00E7A190 (custom ECX=cell*, EAX=resData*, [esp+4]=dt,
+// plain ret 0x00E7A217/0x00E7A45B, single caller 0x00E7CA47 inside SP_sUpdateCells 0x00E7C8C0).
+// Prologue: 83 EC 14 56 8B F1 8B 0D [gspCellGame].
+static uintptr_t resolve_cell_step_ai()
+{
+    if (!H)
+        return 0;
+    const uintptr_t a = H->rebase(0x00E7A190u);
+    if (!a || !skg::readable((const void*)a, 12))
+        return 0;
+    const auto* b = (const uint8_t*)a;
+    static constexpr uint8_t kHead[8] = {0x83, 0xEC, 0x14, 0x56, 0x8B, 0xF1, 0x8B, 0x0D};
+    uint32_t gptr = 0;
+    memcpy(&gptr, b + 8, 4);
+    if (memcmp(b, kHead, sizeof kHead) != 0 || gptr != (uint32_t)H->rebase(0x016B3C04u))
+        return 0;
+    return a;
+}
+
+// P0-07: Verified EP1 FUN_00e59200 (FreeAttachment) at VA 0x00E59200 (cdecl void(uint32_t att_handle),
+// plain ret 0x00E59258, 13 callers incl. EatChunkA/EatChunkB/EatFood).
+// Prologue: 8B 0D [gspCellGame] 56 8B 74 24 08 81 C1 8C 00 00 00.
+static uintptr_t resolve_cell_free_attachment()
+{
+    if (!H)
+        return 0;
+    const uintptr_t a = H->rebase(0x00E59200u);
+    if (!a || !skg::readable((const void*)a, 12))
+        return 0;
+    const auto* b = (const uint8_t*)a;
+    uint32_t gptr = 0;
+    memcpy(&gptr, b + 2, 4);
+    static constexpr uint8_t kTail[6] = {0x56, 0x8B, 0x74, 0x24, 0x08, 0x81};
+    if (b[0] != 0x8B || b[1] != 0x0D || gptr != (uint32_t)H->rebase(0x016B3C04u) ||
+        memcmp(b + 6, kTail, sizeof kTail) != 0)
+        return 0;
+    return a;
+}
+
+static void SK_CDECL h_ClearFrameFlags()
+{
+    o_ClearFrameFlags();
+    if (!in_cell() || modes::cell_leaving())
+        return;
+    // P0-05: re-assert kAiLock (+0x16C) on Guest mirrors right after FUN_00e59e80 zeroes [0x16C..0x1AF]
+    if (is_guest() && !g_solo && !g_mirrors.empty()) {
+        for (const auto& [hidx, m] : g_mirrors) {
+            uint8_t* c = m.local ? modes::cell_at(m.local) : nullptr;
+            if (c && skg::readable(c, kAiLock + 1))
+                F<uint8_t>(c, kAiLock) = 1;
+        }
+    }
+    // P0-05 & P0-06: re-assert Host mate copy kAiLock and active mating call heart wave (+0x18B/+0x18C)
+    mate_reassert_frame_flags(H ? H->time_seconds() : 0.0);
+    // P0-06: re-assert active puppet poison nozzle (+0x1AC) from puppet_poison(dt)
+    puppet_poison_reassert();
+    // P0-06: re-assert active partner electric charge (+0x18A/+0x160) and zap bolts (+0x190/+0x174)
+    effects::reassert_cell_electric_vfx();
+}
+
+bool on_cell_step_ai_pre(uint8_t* c)
+{
+    if (!c || !in_cell() || !skg::readable(c, kAiLock + 1))
+        return false;
+    const uint32_t idx = F<uint32_t>(c, 0);
+    const bool host = is_host();
+    const bool guest = is_guest();
+    const bool mate_copy_host = host && is_mate_copy(idx);
+    bool is_mirror = false;
+    bool is_mirror_mate = false;
+    if (guest && !g_solo) {
+        auto it = g_host_of.find(idx);
+        if (it != g_host_of.end()) {
+            is_mirror = true;
+            auto mit = g_mirrors.find(it->second);
+            is_mirror_mate = (mit != g_mirrors.end() && mit->second.mate);
+        }
+    }
+    const bool is_pup = modes::cell_is_puppet(c);
+    const auto act = cell_logic::cell_step_policy(true, host, guest, g_solo, mate_copy_host, is_mirror,
+                                                  is_mirror_mate, is_pup);
+    if (act == cell_logic::CellStepAction::SkipAll)
+        return true;
+    if (act == cell_logic::CellStepAction::LockAiOnly)
+        F<uint8_t>(c, kAiLock) = 1;
+    return false;
+}
+
 using CellEndTrigger_t = void(SK_CDECL*)(bool);
 static CellEndTrigger_t o_CellEndTrigger;
 static void SK_CDECL h_CellEndTrigger(bool force_end)
@@ -1196,6 +1341,13 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_FluidStep = resolve_fluid_step();
     if (a_FluidStep)
         H->hook_create(M, (void*)a_FluidStep, (void*)h_FluidStep, (void**)&o_FluidStep);
+    a_ClearFrameFlags = resolve_cell_clear_frame_flags();
+    if (a_ClearFrameFlags)
+        H->hook_create(M, (void*)a_ClearFrameFlags, (void*)h_ClearFrameFlags, (void**)&o_ClearFrameFlags);
+    a_StepAI = resolve_cell_step_ai();
+    if (a_StepAI)
+        H->hook_create(M, (void*)a_StepAI, (void*)&cell_h_StepAI, &cell_o_StepAI);
+    a_FreeAttachment = resolve_cell_free_attachment();
     if (a_Wipe)
         H->hook_create(M, (void*)a_Wipe, (void*)h_Wipe, (void**)&o_Wipe);
     if (a_NoAttack)

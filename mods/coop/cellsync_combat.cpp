@@ -153,8 +153,90 @@ static void poison_step(uint8_t* cell, float dt) // custom convention: ESI = cel
 static bool g_fix_ko_no_poison = true;
 COOP_FIX("cell.ko_no_poison", "BUG-0799", g_fix_ko_no_poison, "cell: a knocked-out cell makes no poison clouds (they hurt and killed creatures for its owner while it was down)");
 bool guest_knocked_out(uint32_t from);
+static std::vector<uint32_t> g_puppet_poison_vfx; // P0-06: puppet cell indices with +0x1AC active in this SimUpdate
+LIFECYCLE_STATE(
+    "cell.puppet_poison_vfx", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    [] { g_puppet_poison_vfx.clear(); },
+    []() -> size_t { return g_puppet_poison_vfx.size(); });
+
+void puppet_poison_reassert()
+{
+    if (!in_cell() || g_puppet_poison_vfx.empty())
+        return;
+    for (uint32_t idx : g_puppet_poison_vfx) {
+        uint8_t* pc = modes::cell_at(idx);
+        if (pc && modes::cell_is_puppet(pc) && skg::readable(pc, 0x1AD) &&
+            !F<uint8_t>(pc, kDead) && !F<uint8_t>(pc, kDying))
+            F<uint8_t>(pc, 0x1AC) = 1;
+    }
+}
+
+// P0-07: FreeAttachment (verified EP1 0x00E59200, cdecl void(uint32_t att_handle), plain ret 0x00E59258).
+// Cleans up sAttach glue-locks (+0x168/+0x36C/+0x370) on early returns in chunk/eat/swallow and in go_down().
+uintptr_t a_FreeAttachment;
+
+static void free_attachment_handle(uint32_t h)
+{
+    if (h && a_FreeAttachment && in_cell())
+        skg::cdecl_call<void>(a_FreeAttachment, h);
+}
+
+static void detach_child_slot(uint8_t* c, uint32_t other_id, bool match_any)
+{
+    if (!c || !skg::readable(c, 0x374))
+        return;
+    const uint32_t h370 = F<uint32_t>(c, 0x370);
+    const uint32_t parent_id = F<uint32_t>(c, 0x36C);
+    if (!cell_logic::should_free_child_attachment(h370, parent_id, other_id, match_any))
+        return;
+    if (parent_id) {
+        if (uint8_t* parent = modes::cell_at(parent_id);
+            parent && skg::readable(parent, 0x16C) && F<uint32_t>(parent, 0x168) == h370)
+            F<uint32_t>(parent, 0x168) = 0;
+    }
+    free_attachment_handle(h370);
+    F<uint32_t>(c, 0x370) = 0;
+    F<uint32_t>(c, 0x36C) = 0;
+}
+
+void detach_cell_attachments(uint8_t* c)
+{
+    if (!c || !in_cell() || !skg::readable(c, 0x374))
+        return;
+    if (uint32_t h168 = F<uint32_t>(c, 0x168); h168 != 0) {
+        F<uint32_t>(c, 0x168) = 0;
+        free_attachment_handle(h168);
+    }
+    detach_child_slot(c, 0, true);
+}
+
+void detach_pair_attachments(uint8_t* e, uint8_t* v)
+{
+    if (!in_cell())
+        return;
+    const uint32_t eid = (e && skg::readable(e, 4)) ? F<uint32_t>(e, 0) : 0;
+    const uint32_t vid = (v && skg::readable(v, 4)) ? F<uint32_t>(v, 0) : 0;
+    if (e && skg::readable(e, 0x16C)) {
+        if (uint32_t h168 = F<uint32_t>(e, 0x168); h168 != 0) {
+            F<uint32_t>(e, 0x168) = 0;
+            free_attachment_handle(h168);
+        }
+    }
+    if (v && skg::readable(v, 0x16C)) {
+        if (uint32_t h168 = F<uint32_t>(v, 0x168); h168 != 0) {
+            F<uint32_t>(v, 0x168) = 0;
+            free_attachment_handle(h168);
+        }
+    }
+    if (e)
+        detach_child_slot(e, vid, vid == 0);
+    if (v)
+        detach_child_slot(v, eid, eid == 0);
+}
+
 void puppet_poison(float dt)
 {
+    g_puppet_poison_vfx.clear();
     uint8_t* g = G();
     bool host = is_host();
     // BUG-1649: in Cell Rivals (or FF) while Host is in Editor or diverged (guest in g_solo),
@@ -184,6 +266,8 @@ void puppet_poison(float dt)
         poison_step(pc, dt);
         av = keep;
         game::swap_close(mark);
+        if (skg::readable(pc, 0x1AD) && F<uint8_t>(pc, 0x1AC) != 0)
+            g_puppet_poison_vfx.push_back(F<uint32_t>(pc, 0));
         g_n.puppet_poison_steps++;
     }
 }
@@ -788,10 +872,13 @@ static void chunk(Chunk_t orig, uint32_t eater, uint32_t victim, uint32_t a, uin
     }
     if (g_downed && e == avatar()) { // BUG-0364: a knocked-out mouth does not bite
         g_n.ko_eats_blocked++;
+        detach_pair_attachments(e, v);
         return;
     }
-    if (mate_copy_refuse(v)) // BUG-1432: no chunk off a partner's mate (it fed the eater)
+    if (mate_copy_refuse(v)) { // BUG-1432: no chunk off a partner's mate (it fed the eater)
+        detach_pair_attachments(e, v);
         return;
+    }
     if (C.puppet_owner) {
         int vo = C.puppet_owner(v);
         if (vo >= 0) {
@@ -803,10 +890,13 @@ static void chunk(Chunk_t orig, uint32_t eater, uint32_t victim, uint32_t a, uin
                     rivals_hint_declare_war(vo);
                 }
             }
+            detach_pair_attachments(e, v);
             return; // BUG-0899: never mutate a puppet locally
         }
-        if (v == avatar() && C.puppet_owner(e) >= 0)
+        if (v == avatar() && C.puppet_owner(e) >= 0) {
+            detach_pair_attachments(e, v);
             return; // partner's machine sends the hit
+        }
     }
     if (e == avatar() && !is_guest())
         g_n.own_chunks++;
@@ -815,10 +905,14 @@ static void chunk(Chunk_t orig, uint32_t eater, uint32_t victim, uint32_t a, uin
         double now = H ? H->time_seconds() : 0.0;
         // BUG-1686: prevent infinite chunk-eating on a mirrored cell while waiting for host removal
         if (F<uint8_t>(v, kDead) || F<uint8_t>(v, kDying) ||
-            (g_fix_eat_once && (g_eaten.has(it->second, now) || g_chunk_killed.has(it->second, now))))
+            (g_fix_eat_once && (g_eaten.has(it->second, now) || g_chunk_killed.has(it->second, now)))) {
+            detach_pair_attachments(e, v);
             return;
-        if (!g_chunk_cd.first(it->second, now, g_fix_eat_once))
+        }
+        if (!g_chunk_cd.first(it->second, now, g_fix_eat_once)) {
+            detach_pair_attachments(e, v);
             return;
+        }
         int dmg = a_GetDamage ? skg::cdecl_call<int>(a_GetDamage, e, v) : 1;
         send_hit(it->second, dmg, 6);
         g_n.chunks_sent++;
@@ -1176,6 +1270,7 @@ void SK_CDECL h_EatFood(uint32_t eater, uint32_t food, void* ref, float dt)
 {
     if (g_downed && in_cell() && eater == avatar_idx() && avatar()) {
         g_n.ko_eats_blocked++;
+        detach_pair_attachments(avatar(), modes::cell_at(food));
         return;
     }
     // BUG-1514: our bite on a plant mirror (a host's plant)
@@ -1270,6 +1365,34 @@ void SK_CDECL h_ExecInter(uint32_t* in, float dt)
             }
         }
     }
+    // P0-07: downgrade swallow / proboscis interactions on puppets and partner mate copies to plain
+    // contact push (1) so sAttach (+0x168/+0x36C/+0x370) never glue-locks them.
+    if (in && in_cell() && in[2] != 1) {
+        uint8_t* att = modes::cell_at(in[0]);
+        uint8_t* vic = modes::cell_at(in[1]);
+        const bool att_puppet = att && modes::cell_is_puppet(att);
+        const bool vic_puppet = vic && modes::cell_is_puppet(vic);
+        const bool att_mate = mate_copy_cell(att);
+        const bool vic_mate = mate_copy_cell(vic);
+        if (cell_logic::should_downgrade_attach_inter(in[2], att_puppet, att_mate, vic_puppet, vic_mate)) {
+            if (vic_mate)
+                mate_copy_refuse(vic);
+            if (vic_puppet && (in[2] == 9u || in[2] == 10u) && att == avatar() && !g_downed && C.puppet_owner) {
+                int vo = C.puppet_owner(vic);
+                if (vo >= 0) {
+                    if (can_pvp_hurt(vo))
+                        send_pvp_hit(vo, 2, 4);
+                    else if (rivals_active())
+                        rivals_hint_declare_war(vo);
+                }
+            }
+            uint32_t k = in[2];
+            in[2] = 1;
+            o_ExecInter(in, dt);
+            in[2] = k;
+            return;
+        }
+    }
     // BUG-0899: when a partner's puppet collides with our avatar under friendly fire, downgrade its attack
     // interaction here to a plain contact push (1); the partner's own machine decides and sends MSG_CELL_HIT.
     if (in && in_cell() && avatar() && in[1] == avatar_idx() && in[2] != 1) {
@@ -1301,8 +1424,10 @@ void SK_CDECL h_ExecInter(uint32_t* in, float dt)
 Swallow_t o_Swallow;
 void SK_CDECL h_Swallow(uint8_t* eater, uint8_t* food, int type)
 {
-    if (mate_copy_refuse(food)) // BUG-1432: nobody swallows a partner's mate whole
+    if (mate_copy_refuse(food)) { // BUG-1432: nobody swallows a partner's mate whole
+        detach_pair_attachments(eater, food);
         return;
+    }
     if (in_cell() && food && C.puppet_owner) {
         int vo = C.puppet_owner(food);
         if (vo >= 0) {
@@ -1312,13 +1437,17 @@ void SK_CDECL h_Swallow(uint8_t* eater, uint8_t* food, int type)
                 else if (rivals_active())
                     rivals_hint_declare_war(vo);
             }
+            detach_pair_attachments(eater, food);
             return; // BUG-0899: never swallow a puppet locally
         }
-        if (food == avatar() && eater && C.puppet_owner(eater) >= 0)
+        if (food == avatar() && eater && C.puppet_owner(eater) >= 0) {
+            detach_pair_attachments(eater, food);
             return;
+        }
     }
     if (g_fix_ko_swallow_victim && in_cell() && food && food == avatar() && go_down(food)) {
         g_n.ko_victim_swallows_blocked++;
+        detach_pair_attachments(eater, food);
         return; // BUG-1630: defense-in-depth if SwallowWhole is reached directly on a knockout-eligible avatar
     }
     if (food && eater && in_cell() && is_guest() && eater == avatar() && g_host_of.count(F<uint32_t>(food, 0))) {

@@ -36,6 +36,7 @@ struct MateCopy {
     double seen = 0;
 };
 std::unordered_map<int, MateCopy> g_copies; // host: player -> the copy of its mate
+std::unordered_map<int, cell_logic::MatingCallWave> g_call_waves; // P0-06: active partner call waves (+0x18B/+0x18C)
 unsigned g_copies_made, g_copies_gone, g_poses_in;
 
 void* ref_for_inst(uint32_t inst)
@@ -110,17 +111,66 @@ static void play_partner_call_wave(int pid)
 {
     if (!in_cell())
         return;
+    float anim_dur = 0.f;
     if (uint8_t* pc = puppet_cell(pid)) {
         if (F<uint32_t>(pc, 0x248)) {
             if (cell_singletons_ready() && a_CellPlayAnim)
-                skg::cdecl_call<float>(a_CellPlayAnim, pc, 0, 0x43, F<int>(pc, 0x1B0));
+                anim_dur = skg::cdecl_call<float>(a_CellPlayAnim, pc, 0, 0x43, F<int>(pc, 0x1B0));
             F<uint8_t>(pc, 0x18B) = 1;
+            if (F<int>(pc, 0x18C) == 0)
+                F<int>(pc, 0x18C) = 0x43;
         }
     }
     if (is_host()) {
         if (uint32_t midx = mate_copy_of(pid))
             if (uint8_t* mc = modes::cell_at(midx))
                 F<uint8_t>(mc, 0x18B) = 1;
+    }
+    if (H)
+        g_call_waves[pid] = cell_logic::MatingCallWave::start(H->time_seconds(), anim_dur);
+}
+
+// P0-05 & P0-06: re-assert Host mate copy kAiLock (+0x16C) and active mating call heart wave flags
+// (+0x18B for 4 s caller / 8 s mate, +0x18C = 0x43 during call anim) right after FUN_00e59e80 zeroes
+// [cell+0x16C..+0x1AF], before CellUpdateAnimation and SP::sUpdateGfx read them.
+void mate_reassert_frame_flags(double now)
+{
+    if (!in_cell())
+        return;
+    if (is_host() && !g_copies.empty()) {
+        for (const auto& [id, m] : g_copies) {
+            uint8_t* mc = m.local ? modes::cell_at(m.local) : nullptr;
+            if (mc && skg::readable(mc, kAiLock + 1))
+                F<uint8_t>(mc, kAiLock) = 1;
+        }
+    }
+    if (g_call_waves.empty())
+        return;
+    for (auto it = g_call_waves.begin(); it != g_call_waves.end();) {
+        if (it->second.expired(now)) {
+            it = g_call_waves.erase(it);
+            continue;
+        }
+        const int pid = it->first;
+        const auto& w = it->second;
+        if (w.caller_wave_active(now)) {
+            if (uint8_t* pc = puppet_cell(pid);
+                pc && skg::readable(pc, 0x24C) && F<uint32_t>(pc, 0x248) != 0 &&
+                !F<uint8_t>(pc, kDead) && !F<uint8_t>(pc, kDying)) {
+                F<uint8_t>(pc, 0x18B) = 1;
+                if (w.caller_anim_active(now) && F<int>(pc, 0x18C) == 0)
+                    F<int>(pc, 0x18C) = 0x43;
+            }
+        }
+        if (w.mate_wave_active(now) && is_host()) {
+            if (uint32_t midx = mate_copy_of(pid)) {
+                if (uint8_t* mc = modes::cell_at(midx);
+                    mc && skg::readable(mc, 0x24C) && F<uint32_t>(mc, 0x248) != 0 &&
+                    !F<uint8_t>(mc, kDead) && !F<uint8_t>(mc, kDying))
+                    F<uint8_t>(mc, 0x18B) = 1;
+            }
+        }
+        ++it;
     }
 }
 
@@ -411,11 +461,13 @@ void mate_tick(double now)
 void mate_forget()
 {
     g_copies.clear();
+    g_call_waves.clear();
     g_mate_was = false;
 }
 // a player left / the session ended: its copy goes
 void mate_player_left(int id)
 {
+    g_call_waves.erase(id);
     if (auto it = g_copies.find(id); it != g_copies.end()) {
         drop_copy(it->second, "the player left", id);
         g_copies.erase(it);
@@ -426,6 +478,7 @@ void mate_session_end()
     for (auto& [id, m] : g_copies)
         drop_copy(m, "the session ended", id);
     g_copies.clear();
+    g_call_waves.clear();
     g_mate_was = false;
 }
 

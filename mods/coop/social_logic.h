@@ -509,4 +509,18 @@ inline bool meter_fail_close_due(bool fix, double fail_at, double now, double ho
     return (now - fail_at) >= hold;
 }
 
+// P0-08: cSpeciesRelationshipManager::ApplyEvent (EP1 0x00BA4A00) unconditionally dereferences
+// animal->GetHerd() (+0x1674) at +0x85 on events 0, 3, and 5 (EP1 0x00BA4B24 / 0x00BA4C70).
+// Recruited pack members are detached from their herd (mHerd == nullptr), so species-event lookups
+// must require a live herd and exclude pack members.
+inline bool species_event_creature_ok(bool has_herd, bool in_pack)
+{
+    return has_herd && !in_pack;
+}
+
+inline bool apply_event_needs_herd(int event)
+{
+    return event == 0 || event == 3 || event == 5;
+}
+
 } // namespace social_logic
