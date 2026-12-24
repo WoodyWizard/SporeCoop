@@ -51,7 +51,7 @@ enum Reason : uint8_t { R_NONE = 0, R_TIMEOUT = 1, R_EXPIRED = 2, R_LEFT = 3, R_
 const SkHost* H;
 SkMod* M;
 uintptr_t a_SetState, a_PlayerUFOGet, a_GetAllUFOs, a_StartRaid, a_StarMgr, a_PlayerEmpire, a_AddMoney,
-    a_SpaceGame, a_AddItemByKey, a_Context, a_BadgeRank;
+    a_SpaceGame, a_AddItemByKey, a_Context, a_BadgeRank, a_IsUpgradedTool, a_CalcMaxTravelDistance;
 
 template <typename T>
 T& F(void* p, uintptr_t off) { return *(T*)((uint8_t*)p + off); }
@@ -302,10 +302,13 @@ bool tool_key(uint32_t hash, uint32_t key[3])
     return false;
 }
 
-// Verified EP1 VA (SporebinEP1/SporeApp.exe dc04aee5):
-// cPlayerInventory::IsUpgradedTool = 0x00FF3BC0 (thiscall bool(cPlayerInventory*, const uint32_t key[3]), ret 4;
-// bytes 8B 44 24 04 56 8B 71 78 8B 49 74 50 56 51 E8 FD D0 AC FF; searches mUpgradedToolIds [inv+0x74..inv+0x78]).
+// Verified EP1 VAs (SporebinEP1/SporeApp.exe dc04aee5, rebased via H->rebase in init()):
+// - cPlayerInventory::IsUpgradedTool = 0x00FF3BC0 (thiscall bool(cPlayerInventory*, const uint32_t key[3]), ret 4;
+//   bytes 8B 44 24 04 56 8B 71 78 8B 49 74 50 56 51 E8 FD D0 AC FF; searches mUpgradedToolIds [inv+0x74..inv+0x78]).
+// - cSPSimulatorPlayerUFO::CalcMaxTravelDistance = 0x00FFC580 (thiscall void(cSPSimulatorPlayerUFO*), plain ret;
+//   prologue 56 57 8B F9 E8 E7 64 00 00 85 C0; refreshes raw Interstellar Drive pointer mHandler at [this+0x1C]).
 constexpr uintptr_t kEP1_PlayerInventory_IsUpgradedTool = 0x00FF3BC0u;
+constexpr uintptr_t kEP1_PlayerUFO_CalcMaxTravelDistance = 0x00FFC580u;
 
 bool has_tool(uint32_t hash)
 {
@@ -318,9 +321,9 @@ bool is_upgraded_tool(uint32_t hash)
 {
     uint32_t k[3];
     void* inv = inventory();
-    if (!inv || !skg::readable(inv, 0x80) || !tool_key(hash, k))
+    if (!a_IsUpgradedTool || !inv || !skg::readable(inv, 0x80) || !tool_key(hash, k))
         return false;
-    return thiscall<bool>(kEP1_PlayerInventory_IsUpgradedTool, inv, (const uint32_t*)k);
+    return thiscall<bool>(a_IsUpgradedTool, inv, (const uint32_t*)k);
 }
 
 bool give_tool(uint32_t hash)
@@ -392,11 +395,12 @@ void flush_owed(void*)
             n_tools++;
         if (o.key[0] && a_AddItemByKey && !vcall<bool>(inventory(), 0x74 / 4, (const uint32_t*)o.key)) {
             thiscall<void>(a_AddItemByKey, inventory(), (const uint32_t*)o.key);
-            // P0-17: refresh cSPSimulatorPlayerUFO::mHandler (+0x1C) via verified EP1 CalcMaxTravelDistance (0x00FFC580).
+            // P0-17: refresh cSPSimulatorPlayerUFO::mHandler (+0x1C) via rebased CalcMaxTravelDistance (EP1 0x00FFC580).
             if (spacelogic::is_interstellar_tool(o.key[0]) && a_PlayerUFOGet) {
                 if (void* um = cdecl_call<void*>(a_PlayerUFOGet); um && skg::readable(um, 0x20)) {
                     F<void*>(um, 0x1C) = nullptr;
-                    thiscall<void>(0x00FFC580u, um);
+                    if (a_CalcMaxTravelDistance)
+                        thiscall<void>(a_CalcMaxTravelDistance, um);
                 }
             }
             tool = true;
@@ -1658,6 +1662,8 @@ bool init(const SkHost* h, SkMod* m)
     a_AddItemByKey = S("Simulator::cPlayerInventory::AddItemByKey");
     a_Context = S("SporeCoop::Space_GetCurrentContext");
     a_BadgeRank = S("SporeCoop::BadgeManager_GetRank"); // GD-45
+    a_IsUpgradedTool = H->rebase(kEP1_PlayerInventory_IsUpgradedTool);
+    a_CalcMaxTravelDistance = H->rebase(kEP1_PlayerUFO_CalcMaxTravelDistance);
     reseed_rng();
     spacecoop::set_raid_listener([](void* mission, uint32_t place, int state) {
         if (g_hide_ships)

@@ -83,9 +83,9 @@ static const SkHost* H;
 static SkMod* M;
 static uintptr_t a_SpaceGame, a_AddItemByKey, a_AddAmmo, a_ConsumeAmmo, a_Trading, a_CreateTrading, a_AddMoney,
     a_PlayerEmpire, a_PropMgr, a_GetFloat, a_Tune, a_MessageMgr, a_BadgeRank, a_PlayerUFOGet, a_ToolMgr, a_LoadTool,
-    a_GetTool;
+    a_GetTool, a_CalcMaxTravelDistance, a_GetUpgradeID, a_KeyVecPushBack;
 
-// Verified EP1 VAs (SporebinEP1/SporeApp.exe dc04aee5):
+// Verified EP1 VAs (SporebinEP1/SporeApp.exe dc04aee5, rebased via H->rebase in init()):
 // - cSPSimulatorPlayerUFO::CalcMaxTravelDistance = 0x00FFC580 (thiscall void(cSPSimulatorPlayerUFO*), plain ret
 //   at 0x00FFC688/0x00FFC690; prologue 56 57 8B F9 E8 E7 64 00 00 85 C0; scans all 11 Interstellar Drive keys
 //   0x016DBB14..0x016DBA9C via inv vt+0x68 and refreshes raw cSpaceToolData* mHandler at [this+0x1C]; called
@@ -334,7 +334,8 @@ static void refresh_ufo_drive()
     if (!ufo_mgr || !skg::readable(ufo_mgr, 0x20))
         return;
     F<void*>(ufo_mgr, 0x1C) = nullptr;
-    thiscall<void>(kEP1_PlayerUFO_CalcMaxTravelDistance, ufo_mgr);
+    if (a_CalcMaxTravelDistance)
+        thiscall<void>(a_CalcMaxTravelDistance, ufo_mgr);
 }
 
 static std::string utf8(const char16_t* s, size_t max = 80)
@@ -1728,7 +1729,7 @@ static uint32_t g_inv_missed_epoch, g_inv_missed_kept;
 static bool tool_upgrade_prereq(void* tm, const Key& k, Key& out_prereq, Key* out_canon = nullptr)
 {
     out_prereq = Key{};
-    if (!tm || !a_LoadTool)
+    if (!tm || !a_LoadTool || !a_GetUpgradeID)
         return false;
     void* item = nullptr;
     thiscall<bool>(a_LoadTool, tm, k.v, &item);
@@ -1741,7 +1742,7 @@ static bool tool_upgrade_prereq(void* tm, const Key& k, Key& out_prereq, Key* ou
     bool has_prereq = false;
     if (void* t = as_tool(item)) {
         if (skg::readable(t, 0x19C)) {
-            thiscall<uint32_t*>(kEP1_ToolData_GetUpgradeID, t, out_prereq.v);
+            thiscall<uint32_t*>(a_GetUpgradeID, t, out_prereq.v);
             has_prereq = (out_prereq.v[0] != 0u || out_prereq.v[1] != 0u || out_prereq.v[2] != 0u);
         }
     }
@@ -1757,7 +1758,7 @@ static bool add_tool_with_prereqs(void* inv, const Key& target_key)
     if (vcall<int>(inv, 0x64 / 4, 2, target_key.v) >= 0)
         return true;
     void* tm = a_ToolMgr ? cdecl_call<void*>(a_ToolMgr) : nullptr;
-    if (tm && a_LoadTool && a_GetTool) {
+    if (tm && a_LoadTool && a_GetTool && a_GetUpgradeID) {
         std::vector<Key> chain;
         Key cur = target_key;
         for (int depth = 0; depth < 16; depth++) {
@@ -1804,7 +1805,7 @@ static bool add_tool_with_prereqs(void* inv, const Key& target_key)
 static void reconcile_upgraded_tool_ids(void* inv)
 {
     void* tm = a_ToolMgr ? cdecl_call<void*>(a_ToolMgr) : nullptr;
-    if (!inv || !tm || !a_LoadTool || !skg::readable((uint8_t*)inv + 0x74, 12))
+    if (!inv || !tm || !a_LoadTool || !a_GetUpgradeID || !a_KeyVecPushBack || !skg::readable((uint8_t*)inv + 0x74, 12))
         return;
     uint8_t* begin = F<uint8_t*>(inv, 0x74);
     uint8_t* end = F<uint8_t*>(inv, 0x78);
@@ -1827,7 +1828,7 @@ static void reconcile_upgraded_tool_ids(void* inv)
         if (!t || !skg::readable(t, 0x19C))
             continue;
         Key prereq{};
-        thiscall<uint32_t*>(kEP1_ToolData_GetUpgradeID, t, prereq.v);
+        thiscall<uint32_t*>(a_GetUpgradeID, t, prereq.v);
         for (int depth = 0; depth < 16 && (prereq.v[0] || prereq.v[1] || prereq.v[2]); depth++) {
             Key canon = prereq;
             Key next_prereq{};
@@ -1840,7 +1841,7 @@ static void reconcile_upgraded_tool_ids(void* inv)
     }
     F<uint8_t*>(inv, 0x78) = begin; // ResourceKey is trivial POD (12 bytes); clear keeping capacity
     for (const Key& k : upgraded)
-        thiscall<void>(kEP1_KeyVec_PushBack, (uint8_t*)inv + 0x74, k.v);
+        thiscall<void>(a_KeyVecPushBack, (uint8_t*)inv + 0x74, k.v);
 }
 
 // make the game's hold `want`; returns how many items could not be made as they were (logged); `missed` gets them
@@ -3086,6 +3087,9 @@ static bool init(const SkHost* h, SkMod* m)
     a_ToolMgr = S("Simulator::cToolManager::Get");             // P0-18
     a_LoadTool = S("Simulator::cToolManager::LoadTool");       // P0-18
     a_GetTool = S("Simulator::cPlayerInventory::GetTool");     // P0-18
+    a_CalcMaxTravelDistance = H->rebase(kEP1_PlayerUFO_CalcMaxTravelDistance);
+    a_GetUpgradeID = H->rebase(kEP1_ToolData_GetUpgradeID);
+    a_KeyVecPushBack = H->rebase(kEP1_KeyVec_PushBack);
     a_AnimalCargo = S("SporeCoop::AnimalCargo_Create");        // BUG-0679
     a_AnimalMgr = S("SporeCoop::AnimalCargo_Manager");
     a_PlantMgr = S("SporeCoop::PlantCargo_Manager");

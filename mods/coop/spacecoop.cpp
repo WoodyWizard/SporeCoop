@@ -52,8 +52,8 @@ bool g_ok;
 // F<>, offsets, Kind, Key, DownShip live in spacecoop_internal.h (BUG-2000).
 float g_repair_dist = 60.f; // coop.space repairdist <m> (tests: 0 = nobody can repair)
 
-uintptr_t a_PlayerUFOGet, a_Context, a_ActivePlanet, a_ActiveStarRec, a_StarMgr, a_GetStarRecord, a_ModeSpace,
-    a_EnterSystem,
+uintptr_t a_PlayerUFOGet, a_Context, a_ActivePlanet, a_ActiveStarRec, a_UFOExitToSpace, a_StarMgr, a_GetStarRecord,
+    a_ModeSpace, a_EnterSystem,
     a_LeavePlanet, a_TravelSystem, a_PlanetCleanup, a_PlanetCleanupMgr, a_AddHealth, a_SetHealth, a_Destroyed,
     a_SetState, a_TerraA, a_TerraW, a_TerraT, a_TerraMgr, a_SpaceGame, a_AddItemByKey, a_Trading, a_CreateTrading,
     a_AddMoney, a_PlayerEmpire, a_CinematicMgr, a_MessageMgr, a_MissionMgr, a_SetFlightSchool, a_SetMission201,
@@ -1943,7 +1943,9 @@ static bool has_tool_matching(void* inv, Pred pred)
     return false;
 }
 
-// Verified EP1 VAs (SporebinEP1/SporeApp.exe dc04aee5):
+// Verified EP1 VAs (SporebinEP1/SporeApp.exe dc04aee5, rebased via H->rebase in init()):
+// - cSPGameDataUFO::ExitToSpace = 0x00C38440 (thiscall void(cSPGameDataUFO*), plain ret at 0x00C38656;
+//   prologue 83 EC 10 53 55 56 8B D9 57; called by OnMessage 0x00C3B6C0 at 0x00C3B713).
 // - cSPSimulatorPlayerUFO::CalcMaxTravelDistance = 0x00FFC580 (thiscall void(cSPSimulatorPlayerUFO*), plain ret;
 //   prologue 56 57 8B F9 E8 E7 64 00 00 85 C0; refreshes raw Interstellar Drive pointer mHandler at [this+0x1C]).
 // - cCity::RemoveBuilding (DestroyAgent) = 0x00BE3530 (thiscall void(cCity*, void* building), ret 4;
@@ -1955,10 +1957,12 @@ static bool has_tool_matching(void* inv, Pred pred)
 //   erases from mTurrets city+0x354, calls cCity::Update; called by HandleMessage at 0x0100BD03 on turret sell).
 // - cCity::Update = 0x00BD9FA0 (thiscall void(cCity*), plain ret; prologue 56 8B F1 83 BE F0 02 00 00 00 74 18;
 //   called by cSimulatorSpaceGame::HandleMessage at 0x0100BD0A right after RemoveBuilding / RemoveTurret).
+constexpr uintptr_t kEP1_UFO_ExitToSpace = 0x00C38440u;
 constexpr uintptr_t kEP1_PlayerUFO_CalcMaxTravelDistance = 0x00FFC580u;
 constexpr uintptr_t kEP1_City_RemoveBuilding = 0x00BE3530u;
 constexpr uintptr_t kEP1_City_RemoveTurret = 0x00BE21C0u;
 constexpr uintptr_t kEP1_City_Update = 0x00BD9FA0u;
+static uintptr_t a_CalcMaxTravelDistance, a_CityRemoveBuilding, a_CityRemoveTurret, a_CityUpdate;
 
 static void refresh_ufo_drive_cache()
 {
@@ -1966,7 +1970,8 @@ static void refresh_ufo_drive_cache()
     if (!ufo_mgr || !skg::readable(ufo_mgr, 0x20))
         return;
     F<void*>(ufo_mgr, 0x1C) = nullptr;
-    thiscall<void>(kEP1_PlayerUFO_CalcMaxTravelDistance, ufo_mgr);
+    if (a_CalcMaxTravelDistance)
+        thiscall<void>(a_CalcMaxTravelDistance, ufo_mgr);
 }
 
 static bool grant_tool(void* inv, uint32_t hash)
@@ -4620,12 +4625,14 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                         void* comm = skg::vcall<void*>(target, 0x30 / 4);
                         city = comm ? game::cast(comm, spacelogic::kCityType) : nullptr;
                     }
-                    if (city && skg::readable(city, 0x360)) {
+                    if (city && skg::readable(city, 0x360) &&
+                        (noun == spacelogic::kTurretNoun ? a_CityRemoveTurret : a_CityRemoveBuilding)) {
                         if (noun == spacelogic::kTurretNoun)
-                            thiscall<void>(kEP1_City_RemoveTurret, city, target, 0);
+                            thiscall<void>(a_CityRemoveTurret, city, target, 0);
                         else
-                            thiscall<void>(kEP1_City_RemoveBuilding, city, target);
-                        thiscall<void>(kEP1_City_Update, city);
+                            thiscall<void>(a_CityRemoveBuilding, city, target);
+                        if (a_CityUpdate)
+                            thiscall<void>(a_CityUpdate, city);
                     } else {
                         game::destroy_instance(target);
                     }
@@ -5362,6 +5369,11 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_Context = S("SporeCoop::Space_GetCurrentContext");
     a_ActivePlanet = S("SporeCoop::Space_GetActivePlanet");
     a_ActiveStarRec = S("Simulator::GetActiveStarRecord");
+    a_UFOExitToSpace = H->rebase(kEP1_UFO_ExitToSpace);
+    a_CalcMaxTravelDistance = H->rebase(kEP1_PlayerUFO_CalcMaxTravelDistance);
+    a_CityRemoveBuilding = H->rebase(kEP1_City_RemoveBuilding);
+    a_CityRemoveTurret = H->rebase(kEP1_City_RemoveTurret);
+    a_CityUpdate = H->rebase(kEP1_City_Update);
     a_StarMgr = S("Simulator::cStarManager::Get");
     a_MsgMgr = S("App::IMessageManager::Get");
     a_GetStarRecord = S("Simulator::cStarManager::GetStarRecord");

@@ -69,8 +69,8 @@ using GalaxyEntered_t = void(SK_THISCALL*)(void*);
 using Terra_t = void(SK_THISCALL*)(void*, void*, float);
 
 // Shared from spacecoop.cpp
-extern uintptr_t a_PlayerUFOGet, a_Context, a_ActivePlanet, a_ActiveStarRec, a_StarMgr, a_GetStarRecord, a_ModeSpace,
-    a_EnterSystem,
+extern uintptr_t a_PlayerUFOGet, a_Context, a_ActivePlanet, a_ActiveStarRec, a_UFOExitToSpace, a_StarMgr,
+    a_GetStarRecord, a_ModeSpace, a_EnterSystem,
     a_LeavePlanet, a_TravelSystem, a_PlanetCleanup, a_PlanetCleanupMgr, a_AddHealth, a_SetHealth, a_Destroyed,
     a_SetState, a_TerraA, a_TerraW, a_TerraT, a_TerraMgr, a_SpaceGame, a_AddItemByKey, a_Trading, a_CreateTrading,
     a_AddMoney, a_PlayerEmpire, a_CinematicMgr, a_MessageMgr, a_MissionMgr, a_SetFlightSchool, a_SetMission201,

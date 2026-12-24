@@ -90,7 +90,7 @@ static uintptr_t a_StarMgr, a_GetEmpire, a_RequirePlanets, a_GetPlanets, a_Playe
     a_OnUseTool, a_DestroyPlanet, a_CaptureSystem, a_TransferStar, a_SetCaptureProgress, a_DestroyCity, a_NounMgr,
     a_NearRebuild, a_NearVt, a_GetAllCities, a_GetAllVehicles, a_DestroyInstance, a_VehicleRemove,
     a_CityChangeOwner, a_CitySetPlayerOwned, a_CivByPol, a_CombatantSetHealth, a_MissionMgr, a_SetFlightSchool,
-    a_SetMission201, a_KeyVecInsert, a_PlantMgr, a_PlantFind, a_PlantClass;
+    a_SetMission201, a_KeyVecInsert, a_PlantMgr, a_PlantFind, a_PlantClass, a_CalcMaxTravelDistance;
 
 // ---- R7 Hook originals ----
 using OnUseTool_t = bool(SK_THISCALL*)(void*, void*, const float*, int);
@@ -1454,7 +1454,7 @@ static bool sr_has_tool_matching(void* inv, Pred pred)
     return false;
 }
 
-// Verified EP1 VA (SporebinEP1/SporeApp.exe dc04aee5):
+// Verified EP1 VA (SporebinEP1/SporeApp.exe dc04aee5, rebased via H->rebase in init()):
 // cSPSimulatorPlayerUFO::CalcMaxTravelDistance = 0x00FFC580 (thiscall void(cSPSimulatorPlayerUFO*), plain ret;
 // prologue 56 57 8B F9 E8 E7 64 00 00 85 C0; refreshes raw Interstellar Drive pointer mHandler at [this+0x1C]).
 constexpr uintptr_t kEP1_PlayerUFO_CalcMaxTravelDistance = 0x00FFC580u;
@@ -1471,7 +1471,8 @@ static bool sr_grant_tool(void* inv, uint32_t hash)
         void* ufo_mgr = a_PlayerUFOGet ? cdecl_call<void*>(a_PlayerUFOGet) : nullptr;
         if (readable(ufo_mgr, 0x20)) {
             F<void*>(ufo_mgr, 0x1C) = nullptr;
-            thiscall<void>(kEP1_PlayerUFO_CalcMaxTravelDistance, ufo_mgr);
+            if (a_CalcMaxTravelDistance)
+                thiscall<void>(a_CalcMaxTravelDistance, ufo_mgr);
         }
     }
     return vcall<bool>(inv, 0x74 / 4, tk.v);
@@ -3922,6 +3923,7 @@ static bool init(const SkHost* h, SkMod* m)
     a_PlantMgr = S("SporeCoop::PlantCargo_Manager");
     a_PlantFind = S("SporeCoop::PlantCargo_Template");
     a_PlantClass = S("SporeCoop::PlantCargo_SizeClass");
+    a_CalcMaxTravelDistance = H->rebase(kEP1_PlayerUFO_CalcMaxTravelDistance);
 
     bool ok = true;
     if (a_OnUseTool)
