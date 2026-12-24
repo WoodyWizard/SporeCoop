@@ -610,6 +610,96 @@ inline bool ability_has_cone_stun(const uint32_t* effect_types, size_t effect_co
     return false;
 }
 
+// P1-44: Pure predicate for h_MatchesBehaviorTarget (EP1 0x00C7D230).
+// Author-placed behaviors targeting "Team" (kind 1) match when target_id == avatar_pol_id;
+// behaviors targeting "The Captain" (kind 8) match any living, non-downed partner puppet.
+inline bool should_match_partner_behavior_target(uint32_t kind, uint32_t target_id, uint32_t avatar_pol_id,
+                                                 bool is_living_partner_puppet, bool is_downed)
+{
+    if (!is_living_partner_puppet || is_downed)
+        return false;
+    if (kind == 8u)
+        return true;
+    if (kind == 1u)
+        return avatar_pol_id == target_id;
+    return false;
+}
+
+// P1-45: cScenarioPlayMode::SetFailReason (EP1 0x00F1B520) only populates ws54 for fail reasons 0, 1, 4.
+// Reasons 2 (Defend-Failed) and 3 (Impossible-Goal) must invoke PB::SetMode (EP1 0x00F1B610).
+inline bool outcome_uses_set_fail_mode(int32_t fail_reason)
+{
+    return fail_reason == 2 || fail_reason == 3;
+}
+
+struct OutcomeFailDetail {
+    bool has_reason = false;
+    int32_t fail_reason = 0;
+    bool has_goal = false;
+    int32_t goal_slot = -1;
+    int32_t goal_type = 0;
+};
+
+// Backward-compatible optional tail on wire::adventure::K_OUTCOME(6):
+//   legacy: 0 bytes (21 B total)
+//   v1 (BUG-2049): u32 fail_reason (+4 B)
+//   v2 (P1-45): u32 fail_reason + i32 goal_slot + i32 goal_type (+12 B when reason is 2 or 3)
+inline void write_outcome_fail_tail(net::Writer& w, uint8_t state, const OutcomeFailDetail& d)
+{
+    if (state != 6u || !d.has_reason)
+        return;
+    w.u32((uint32_t)d.fail_reason);
+    if (d.has_goal && outcome_uses_set_fail_mode(d.fail_reason)) {
+        w.u32((uint32_t)d.goal_slot);
+        w.u32((uint32_t)d.goal_type);
+    }
+}
+
+inline void read_outcome_fail_tail(net::Reader& r, uint8_t state, OutcomeFailDetail& out)
+{
+    out = OutcomeFailDetail{};
+    if (state != 6u || r.left() < 4)
+        return;
+    out.fail_reason = (int32_t)r.u32();
+    out.has_reason = r.ok();
+    if (!out.has_reason) {
+        out = OutcomeFailDetail{};
+        return;
+    }
+    if (r.left() >= 8) {
+        int32_t slot = (int32_t)r.u32();
+        int32_t gtype = (int32_t)r.u32();
+        if (r.ok()) {
+            if (slot >= 0 && slot <= (int32_t)wire::adventure::kMaxGoalSlot) {
+                out.goal_slot = slot;
+                out.has_goal = true;
+            }
+            out.goal_type = gtype;
+        }
+    }
+}
+
+// P1-46: Unregistered SpawnMissingActor creatures are not tracked in cScenarioData::mTabB (+0xB0)
+// and would leak across act transitions; prune them whenever the active act changes.
+inline bool should_prune_spawned_missing_for_act(int32_t spawn_act, int32_t target_act, bool registered_in_tab)
+{
+    if (registered_in_tab)
+        return false;
+    return spawn_act != target_act;
+}
+
+// P1-47: Talk-To speech bubbles work on any listed cGameData* scenario object (creatures, buildings,
+// vehicles, gates, props). Only creatures carry the cCreatureBase::mbDead byte at +0xB5E.
+inline bool talk_bubble_target_allowed(bool is_listed_any, bool is_creature, bool creature_dead, bool obj_destroyed,
+                                       bool has_scenario_identity)
+{
+    if (!is_listed_any || !has_scenario_identity || obj_destroyed)
+        return false;
+    if (is_creature && creature_dead)
+        return false;
+    return true;
+}
+
 // ---------------------------------------------------------------- Deterministic Leader Election (BUG-1653, BUG-1671)
 // Elects one authoritative leader per mission / draft among participating peers.
 // Lowest participating peer ID always wins: Host (id 0) wins whenever Host participates, keeping 100% existing

@@ -1444,4 +1444,21 @@ struct GuestEditor {
     }
 };
 
+// P2-08: Gate marker pool limit at UI placement/clone entry (CanPlaceClass EP1 0x00F3EB30 / CanCloneObject EP1 0x00F40D40)
+// instead of returning nullptr from CreateMarker/CloneMarker (which dereferences 0x00000228 in FindMarkerObj 0x00F3D620).
+// class_id == -2 (0xFFFFFFFE) places the Captain via 0x00F432C0 and does not consume a marker pool slot.
+inline bool can_enter_marker_placement(bool hooks_active, int class_id, size_t occupied, size_t limit)
+{
+    if (!hooks_active || class_id == -2)
+        return true;
+    return occupied < limit;
+}
+
+inline bool can_enter_marker_clone(bool hooks_active, size_t occupied, size_t limit)
+{
+    if (!hooks_active)
+        return true;
+    return occupied < limit;
+}
+
 } // namespace adv_editor

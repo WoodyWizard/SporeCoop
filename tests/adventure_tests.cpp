@@ -1725,6 +1725,132 @@ static void test_p0_22_23_gate_unlink_and_ability_hit()
     CHECK(!ability_has_cone_stun(nullptr, 0u, nullptr, 0u));
 }
 
+static void test_wave2_ga_p1_44_45_46_47()
+{
+    using namespace adventure;
+
+    // P1-44: BehaviorTarget kind 1 ("Team") requires avatar political_id match; kind 8 ("The Captain")
+    // matches any living non-downed partner puppet regardless of target_id / avatar_pol_id.
+    CHECK(should_match_partner_behavior_target(1u, 0x100u, 0x100u, true, false));
+    CHECK(!should_match_partner_behavior_target(1u, 0x100u, 0x200u, true, false));
+    CHECK(!should_match_partner_behavior_target(1u, 0x100u, 0x100u, true, true));
+    CHECK(!should_match_partner_behavior_target(1u, 0x100u, 0x100u, false, false));
+    CHECK(should_match_partner_behavior_target(8u, 0u, 0x100u, true, false));
+    CHECK(should_match_partner_behavior_target(8u, 0x999u, 0u, true, false));
+    CHECK(!should_match_partner_behavior_target(8u, 0u, 0x100u, true, true));
+    CHECK(!should_match_partner_behavior_target(8u, 0u, 0x100u, false, false));
+    CHECK(!should_match_partner_behavior_target(0u, 0u, 0u, true, false));
+    CHECK(!should_match_partner_behavior_target(2u, 0x100u, 0x100u, true, false));
+
+    // P1-45: Fail reasons 2 (Defend-Failed) and 3 (Impossible-Goal) require PB::SetMode (EP1 0x00F1B610);
+    // reasons 0, 1, 4 use PB::SetText (0x00F1B520).
+    CHECK(!outcome_uses_set_fail_mode(0));
+    CHECK(!outcome_uses_set_fail_mode(1));
+    CHECK(outcome_uses_set_fail_mode(2));
+    CHECK(outcome_uses_set_fail_mode(3));
+    CHECK(!outcome_uses_set_fail_mode(4));
+
+    // P1-45 wire backward compatibility: legacy (21 B, no tail), v1 (25 B, fail_reason only), v2 (33 B, reason+slot+type).
+    const wire::Key3 mk = {{0x1111u, 0x2222u, 0x3333u}};
+    {
+        // Legacy peer: K_OUTCOME(6) with no optional tail
+        wire::adventure::Outcome base{{mk, 42u}, 7u, 6u};
+        net::Writer w;
+        base.write(w);
+        net::Reader r(w.data.data(), w.data.size());
+        wire::adventure::Outcome dec;
+        CHECK(dec.read(r));
+        OutcomeFailDetail fd;
+        read_outcome_fail_tail(r, dec.state, fd);
+        CHECK(!fd.has_reason && !fd.has_goal && fd.goal_slot == -1 && fd.goal_type == 0);
+    }
+    {
+        // v1 peer (BUG-2049): K_OUTCOME(6) with 4-byte fail_reason only (reason 1 = timeout)
+        wire::adventure::Outcome base{{mk, 42u}, 8u, 6u};
+        OutcomeFailDetail tx;
+        tx.has_reason = true;
+        tx.fail_reason = 1;
+        net::Writer w;
+        base.write(w);
+        write_outcome_fail_tail(w, base.state, tx);
+        CHECK(w.data.size() == 25u);
+        net::Reader r(w.data.data(), w.data.size());
+        wire::adventure::Outcome dec;
+        CHECK(dec.read(r));
+        OutcomeFailDetail rx;
+        read_outcome_fail_tail(r, dec.state, rx);
+        CHECK(rx.has_reason && rx.fail_reason == 1 && !rx.has_goal && rx.goal_slot == -1);
+    }
+    {
+        // v2 peer (P1-45): K_OUTCOME(6) with Defend-Failed (reason 2, goal_slot 3, goal_type 11)
+        wire::adventure::Outcome base{{mk, 42u}, 9u, 6u};
+        OutcomeFailDetail tx;
+        tx.has_reason = true;
+        tx.fail_reason = 2;
+        tx.has_goal = true;
+        tx.goal_slot = 3;
+        tx.goal_type = 11;
+        net::Writer w;
+        base.write(w);
+        write_outcome_fail_tail(w, base.state, tx);
+        CHECK(w.data.size() == 33u);
+        net::Reader r(w.data.data(), w.data.size());
+        wire::adventure::Outcome dec;
+        CHECK(dec.read(r));
+        OutcomeFailDetail rx;
+        read_outcome_fail_tail(r, dec.state, rx);
+        CHECK(rx.has_reason && rx.fail_reason == 2 && rx.has_goal && rx.goal_slot == 3 && rx.goal_type == 11);
+
+        // Old v1 reader reads base + fail_reason and leaves trailing 8 bytes unread without failing.
+        net::Reader r_old(w.data.data(), w.data.size());
+        wire::adventure::Outcome dec_old;
+        CHECK(dec_old.read(r_old));
+        CHECK(r_old.left() >= 4u);
+        CHECK((int32_t)r_old.u32() == 2);
+        CHECK(r_old.ok());
+    }
+    {
+        // v2 peer: out-of-range goal_slot (-1) preserves fail_reason and goal_type while setting has_goal=false.
+        wire::adventure::Outcome base{{mk, 42u}, 10u, 6u};
+        OutcomeFailDetail tx{true, 3, true, -1, 5};
+        net::Writer w;
+        base.write(w);
+        write_outcome_fail_tail(w, base.state, tx);
+        net::Reader r(w.data.data(), w.data.size());
+        wire::adventure::Outcome dec;
+        CHECK(dec.read(r));
+        OutcomeFailDetail rx;
+        read_outcome_fail_tail(r, dec.state, rx);
+        CHECK(rx.has_reason && rx.fail_reason == 3 && !rx.has_goal && rx.goal_slot == -1 && rx.goal_type == 5);
+    }
+    {
+        // Victory (state 5) writes no fail tail even if detail is populated.
+        wire::adventure::Outcome base{{mk, 42u}, 11u, 5u};
+        OutcomeFailDetail tx{true, 2, true, 1, 10};
+        net::Writer w;
+        base.write(w);
+        write_outcome_fail_tail(w, base.state, tx);
+        CHECK(w.data.size() == 21u);
+    }
+
+    // P1-46: Unregistered SpawnMissingActor entries are pruned on act change; mTabB-registered entries stay managed natively.
+    CHECK(should_prune_spawned_missing_for_act(0, 1, false));
+    CHECK(should_prune_spawned_missing_for_act(2, 0, false));
+    CHECK(!should_prune_spawned_missing_for_act(1, 1, false));
+    CHECK(!should_prune_spawned_missing_for_act(0, 1, true));
+    CHECK(!should_prune_spawned_missing_for_act(1, 1, true));
+
+    // P1-47: Talk bubbles accept living creatures AND non-creature scenario objects (buildings, vehicles, gates, props).
+    CHECK(talk_bubble_target_allowed(true, true, false, false, true));   // living creature
+    CHECK(!talk_bubble_target_allowed(true, true, true, false, true));   // dead creature
+    CHECK(!talk_bubble_target_allowed(true, true, false, true, true));   // destroyed creature
+    CHECK(talk_bubble_target_allowed(true, false, true, false, true));   // talking building/prop (creature_dead ignored!)
+    CHECK(talk_bubble_target_allowed(true, false, false, false, true));  // talking vehicle/gate
+    CHECK(!talk_bubble_target_allowed(true, false, false, true, true));  // destroyed building/prop
+    CHECK(!talk_bubble_target_allowed(true, false, false, false, false));// no scenario identity
+    CHECK(!talk_bubble_target_allowed(false, false, false, false, true));// unlisted object
+}
+
 int main()
 {
     test_marker_sig();
@@ -1750,6 +1876,7 @@ int main()
     test_bug2015_2016_party_lives_security_and_handoff();
     test_bug2049_2050_hud_timers_dialog_and_downed();
     test_p0_22_23_gate_unlink_and_ability_hit();
+    test_wave2_ga_p1_44_45_46_47();
     // Audit 0.8.10: GuestRespawnState with allow_zero_lives transitions cleanly to downed instead of returning false
     {
         adventure::GuestRespawnState grs;
