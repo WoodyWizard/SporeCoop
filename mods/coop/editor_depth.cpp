@@ -1,7 +1,8 @@
 // Creature editor depth handle (BUG-0871, docs/re/creations.md#creations-fork-editor-depth).
 // Moves non-spine, non-limb, non-hand, non-foot parts along their outward skin normal (EditorRigblock +0xA8
-// negated 2nd row, with nearest-spine fallback) by updating EditorRigblock +0x48 and its Graphics::Model +0x0C
-// (plus its mirrored twin at +0x3E4), marking EditorModel +0x51 changed, and calling cEditor::CommitEditHistory
+// negated 2nd row, with nearest-spine fallback) by calling cSPEditorBlock::SetPosition (EP1 0x00449360, which
+// updates +0x48, Graphics::Model +0x0C with mXform.flags |= 4, handles, Havok physics body, and symmetry-gated
+// mpSymmetricRigblock +0x3E0), marking EditorModel +0x51 changed, and calling cEditor::CommitEditHistory
 // once on release so Undo restores it and Save / Replace keep the moved position in the .bem.
 // Does NOT touch IModelWorld::GetDeformationHandles (which crashes the editor's handle build).
 #include "editor_depth.h"
@@ -38,13 +39,23 @@ constexpr uint32_t kCreatureEditorModelType = 0x9EA3031Au;
 constexpr int kEditorModeBuild = 0;
 constexpr int kMouseButtonLeft = 0x3E8; // 1000
 
-// EditorRigblock property IDs (verified in EditorRigblock::LoadProperties 0x4425E4..0x442682 & Spore_Graphics.package)
-constexpr uint32_t kPropIsVertebra = 0x2FF325CDu;       // rigblock flag bit 0
-constexpr uint32_t kPropSocketConnector = 0x4FF31EECu;  // rigblock flag bit 31
-constexpr uint32_t kPropBallConnector = 0x6FF31F12u;    // rigblock flag bit 32
+// EditorRigblock property IDs (verified in EP1 SporeApp.exe dc04aee5 LoadProperties 0x441FBF..0x442692):
+// - 0xAFFF3A14 modelIsVertebra -> bit 7 (0x442041: push 7; 0x2FF325CD is modelOrientToSurfaces bit 0)
+// - 0x4FF31EEC modelHasBallConnector -> bit 31 (0x442600: push 0x1f)
+// - 0x6FF31F12 modelHasSocketConnector -> bit 32 (0x442637: push 0x20)
+constexpr uint32_t kPropIsVertebra = 0xAFFF3A14u;       // rigblock flag bit 7
+constexpr uint32_t kPropBallConnector = 0x4FF31EECu;    // rigblock flag bit 31
+constexpr uint32_t kPropSocketConnector = 0x6FF31F12u;  // rigblock flag bit 32
 constexpr uint32_t kPropCapLimb = 0xB00F0FDFu;
 constexpr uint32_t kPropCapHand = 0xB00F0FE2u;
 constexpr uint32_t kPropCapFoot = 0xB00F0FEFu;
+
+// Verified EP1 SporeApp.exe (dc04aee5) 0x00449360 (SporeBin cSPEditorBlock::SetPosition 0x00448E90, delta +0x4D0):
+// thiscall void(cSPEditorBlock*, const Vec3* pos, bool updatePhysics) ret 8 (0x449465):
+// calls A_00448fa0 (0x00449470) setting attr bit 9, mPosition (+0x48), mModel->mXform (flags |= 4, version++),
+// handles, and Havok mPhysicsBody->setPosition; then mirrors (-x, y, z) onto mpSymmetricRigblock (+0x3E0)
+// only when mEditorModel (+0x28)->UsingSymmetry (+0x4F) is non-zero.
+constexpr uintptr_t kEp1RigblockSetPos = 0x00449360u;
 
 // Resolved symbols
 static uintptr_t a_EditorPtr = 0;
@@ -53,6 +64,7 @@ static uintptr_t a_Undo = 0;
 static uintptr_t a_GetBool = 0;
 static uintptr_t a_GetInt32 = 0;
 static uintptr_t a_WinMgrGet = 0;
+static uintptr_t a_RigblockSetPos = 0;
 
 // Mouse hooks on Editors::cEditor
 typedef bool(SK_THISCALL* OnMouseDown_t)(void* ed, int button, float mx, float my, int state);
@@ -159,10 +171,10 @@ static bool collect_rigblocks(void* editor_model, std::vector<void*>& out)
 
 static bool rigblock_flag(void* rb, uint32_t bit)
 {
-    if (!rb || bit >= 60)
+    if (!rb)
         return false;
-    auto* words = (uint32_t*)((uint8_t*)rb + 0xDC8);
-    return (words[bit >> 5] & (1u << (bit & 31u))) != 0;
+    auto* words = (const uint32_t*)((uint8_t*)rb + 0xDC8);
+    return rigblock_bit_set(words, bit);
 }
 
 static bool prop_bool_true(void* prop_list, uint32_t pid)
@@ -183,7 +195,7 @@ static bool prop_int_nonzero(void* prop_list, uint32_t pid)
 
 static bool is_vertebra(void* rb)
 {
-    if (rigblock_flag(rb, 0))
+    if (rigblock_flag(rb, kAttrIsVertebra))
         return true;
     void* pl = *(void**)((uint8_t*)rb + 0x0C);
     return prop_bool_true(pl, kPropIsVertebra);
@@ -195,12 +207,28 @@ static bool is_part_eligible(void* rb)
         return false;
     void* pl = *(void**)((uint8_t*)rb + 0x0C);
     bool vert = is_vertebra(rb);
-    bool sock = rigblock_flag(rb, 31) || prop_bool_true(pl, kPropSocketConnector);
-    bool ball = rigblock_flag(rb, 32) || prop_bool_true(pl, kPropBallConnector);
+    bool ball = rigblock_flag(rb, kAttrHasBallConnector) || prop_bool_true(pl, kPropBallConnector);
+    bool sock = rigblock_flag(rb, kAttrHasSocketConnector) || prop_bool_true(pl, kPropSocketConnector);
     bool cap_limb = prop_int_nonzero(pl, kPropCapLimb);
     bool cap_hand = prop_int_nonzero(pl, kPropCapHand);
     bool cap_foot = prop_int_nonzero(pl, kPropCapFoot);
     return part_eligible(vert, ball, sock, cap_limb, cap_hand, cap_foot);
+}
+
+static bool symmetry_enabled(void* editor_model)
+{
+    return editor_model && skg::readable((uint8_t*)editor_model + 0x4F, 1) &&
+           *(uint8_t*)((uint8_t*)editor_model + 0x4F) != 0;
+}
+
+static void* symmetric_twin(void* editor_model, void* rb, const std::vector<void*>& all)
+{
+    if (!rb || !symmetry_enabled(editor_model) || !skg::readable((uint8_t*)rb + 0x3E0, 4))
+        return nullptr;
+    void* twin = *(void**)((uint8_t*)rb + 0x3E0);
+    if (!twin || twin == rb || std::find(all.begin(), all.end(), twin) == all.end())
+        return nullptr;
+    return twin;
 }
 
 static Vec3 read_rigblock_pos(void* rb)
@@ -221,7 +249,7 @@ static void write_rigblock_pos(void* rb, Vec3 pos)
         mp[0] = pos.x;
         mp[1] = pos.y;
         mp[2] = pos.z;
-        *(uint16_t*)((uint8_t*)gfx + 0x08) |= 1u;
+        *(uint16_t*)((uint8_t*)gfx + 0x08) |= 4u; // bit 2 = translation (A_00448fa0 0x449537)
         *(uint16_t*)((uint8_t*)gfx + 0x0A) += 1u;
     }
 }
@@ -237,11 +265,12 @@ static bool apply_depth_offset(void* editor, void* editor_model, void* rb, void*
     Vec3 delta = new_pos - old_pos;
     if (len_sq(delta) < 1e-10f && !commit)
         return false;
-    write_rigblock_pos(rb, new_pos);
-    if (twin && twin != rb && skg::readable(twin, 0xDD0)) {
-        Vec3 twin_old = read_rigblock_pos(twin);
-        Vec3 twin_new = twin_old + mirror_delta(delta);
-        write_rigblock_pos(twin, twin_new);
+    if (a_RigblockSetPos) {
+        skg::thiscall<void>(a_RigblockSetPos, rb, &new_pos, true);
+    } else {
+        write_rigblock_pos(rb, new_pos);
+        if (twin && twin != rb && symmetry_enabled(editor_model) && skg::readable(twin, 0xDD0))
+            write_rigblock_pos(twin, mirror_pos(new_pos));
     }
     *(uint8_t*)((uint8_t*)editor_model + 0x51) = 1;
     if (commit && a_CommitHistory) {
@@ -339,9 +368,7 @@ static void refresh_handle()
     g_tracker.sync((uintptr_t)sel, pinst, pos, spine_dist);
     DepthLimits lim = compute_limits(g_tracker.base_depth, scale);
 
-    void* twin = *(void**)((uint8_t*)sel + 0x3E4);
-    if (twin == sel || std::find(all.begin(), all.end(), twin) == all.end())
-        twin = nullptr;
+    void* twin = symmetric_twin(em, sel, all);
 
     g_cur.visible = true;
     g_cur.editor = ed;
@@ -503,6 +530,7 @@ bool init(const SkHost* host, SkMod* mod)
     a_GetBool = H->sym("App::Property::GetBool");
     a_GetInt32 = H->sym("App::Property::GetInt32");
     a_WinMgrGet = H->sym("UTFWin::IWindowManager::Get");
+    a_RigblockSetPos = H->rebase(kEp1RigblockSetPos);
 
     if (uintptr_t a = H->sym("Editors::cEditor::OnMouseDown"))
         H->hook_create(M, (void*)a, (void*)h_OnMouseDown, (void**)&o_OnMouseDown);
@@ -511,8 +539,9 @@ bool init(const SkHost* host, SkMod* mod)
     if (uintptr_t a = H->sym("Editors::cEditor::OnMouseUp"))
         H->hook_create(M, (void*)a, (void*)h_OnMouseUp, (void**)&o_OnMouseUp);
 
-    H->log(M, SK_INFO, "editor_depth: ready (editor_ptr=%u commit=%u mouse=%u)",
-           (unsigned)(a_EditorPtr != 0), (unsigned)(a_CommitHistory != 0), (unsigned)(o_OnMouseDown != nullptr));
+    H->log(M, SK_INFO, "editor_depth: ready (editor_ptr=%u commit=%u setpos=%u mouse=%u)",
+           (unsigned)(a_EditorPtr != 0), (unsigned)(a_CommitHistory != 0), (unsigned)(a_RigblockSetPos != 0),
+           (unsigned)(o_OnMouseDown != nullptr));
     return true;
 }
 
@@ -609,9 +638,9 @@ std::string debug(const std::vector<std::string>& args)
             float sc[2] = {};
             float w[3] = {p.x, p.y, p.z};
             bool on_sc = H && H->world_to_screen(w, sc);
-            void* tw = *(void**)((uint8_t*)rb + 0x3E4);
+            void* tw = symmetric_twin(em, rb, all);
             int tw_idx = -1;
-            if (tw && tw != rb) {
+            if (tw) {
                 auto it = std::find(all.begin(), all.end(), tw);
                 if (it != all.end())
                     tw_idx = (int)(it - all.begin());

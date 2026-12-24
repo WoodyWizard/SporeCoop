@@ -37,6 +37,19 @@ inline Vec3 normalize_or(Vec3 v, Vec3 fallback)
     return v * (1.0f / l);
 }
 
+// EditorRigblock +0xDC8 60-bit mBooleanAttributes indices (verified EP1 SporeApp.exe LoadProperties 0x441FBF..0x442692).
+constexpr uint32_t kAttrOrientToSurfaces = 0u;   // 0x2FF325CD modelOrientToSurfaces (NOT vertebra!)
+constexpr uint32_t kAttrIsVertebra = 7u;         // 0xAFFF3A14 modelIsVertebra
+constexpr uint32_t kAttrHasBallConnector = 31u;  // 0x4FF31EEC modelHasBallConnector
+constexpr uint32_t kAttrHasSocketConnector = 32u;// 0x6FF31F12 modelHasSocketConnector
+
+inline bool rigblock_bit_set(const uint32_t words[2], uint32_t bit)
+{
+    if (!words || bit >= 60u)
+        return false;
+    return (words[bit >> 5] & (1u << (bit & 31u))) != 0;
+}
+
 // Parts excluded from depth nudging: spine vertebrae, limbs (ball/socket connectors or limb capability), hands, feet.
 inline bool part_eligible(bool is_vertebra, bool has_ball_connector, bool has_socket_connector, bool cap_limb,
                           bool cap_hand, bool cap_foot)

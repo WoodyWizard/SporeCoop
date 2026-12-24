@@ -1680,6 +1680,51 @@ static void test_bug2049_2050_hud_timers_dialog_and_downed()
     }
 }
 
+static void test_p0_22_23_gate_unlink_and_ability_hit()
+{
+    using namespace adventure;
+    // P0-22: Kind 6 (Bring Key to Gate) matches both (gate, key) and (key, gate); Kind 8 (Pick Up Key) matches key.
+    CHECK(should_unlink_goal_on_gate_open(6u, 3, 7, 3, 7));
+    CHECK(should_unlink_goal_on_gate_open(6u, 7, 3, 3, 7));
+    CHECK(!should_unlink_goal_on_gate_open(6u, 3, 9, 3, 7));
+    CHECK(!should_unlink_goal_on_gate_open(6u, 3, 7, -1, 7));
+    CHECK(!should_unlink_goal_on_gate_open(6u, 3, 7, 3, -1));
+    CHECK(should_unlink_goal_on_gate_open(8u, 7, 0, -1, 7));
+    CHECK(should_unlink_goal_on_gate_open(8u, 7, 99, 3, 7));
+    CHECK(!should_unlink_goal_on_gate_open(8u, 3, 7, 3, 7));
+    CHECK(!should_unlink_goal_on_gate_open(8u, 7, 0, 3, -1));
+    CHECK(!should_unlink_goal_on_gate_open(7u, 7, 3, 3, 7));
+    CHECK(!should_unlink_goal_on_gate_open(3u, 3, 7, 3, 7));
+
+    // P0-23: ApplyAttackEffect returns bTargetDead (false on living hits); tracking must run for both false and true.
+    CHECK(should_track_ability_hit(true, false));
+    CHECK(should_track_ability_hit(true, true));
+    CHECK(!should_track_ability_hit(false, false));
+    CHECK(!should_track_ability_hit(false, true));
+
+    // P0-23: Mind Meld timer defaults to 15000 ms (0x3A98) and converts finite durations cleanly.
+    CHECK(mind_meld_duration_ms(15.f) == 15000u);
+    CHECK(mind_meld_duration_ms(0.f) == 15000u);
+    CHECK(mind_meld_duration_ms(-5.f) == 15000u);
+    CHECK(mind_meld_duration_ms(std::numeric_limits<float>::quiet_NaN()) == 15000u);
+    CHECK(mind_meld_duration_ms(0.2f) == 1000u);
+    CHECK(mind_meld_duration_ms(120.f) == 60000u);
+
+    // P0-23: Cone Stun (effectType == 4) detection with chance gating.
+    const uint32_t eff_cone[] = {1u, 4u};
+    const float ch_ok[] = {0.5f, 1.0f};
+    const float ch_zero[] = {1.0f, 0.0f};
+    const float ch_nan[] = {1.0f, std::numeric_limits<float>::quiet_NaN()};
+    CHECK(ability_has_cone_stun(eff_cone, 2u, ch_ok, 2u));
+    CHECK(ability_has_cone_stun(eff_cone, 2u, nullptr, 0u));
+    CHECK(!ability_has_cone_stun(eff_cone, 2u, ch_zero, 2u));
+    CHECK(!ability_has_cone_stun(eff_cone, 2u, ch_nan, 2u));
+    const uint32_t eff_other[] = {0u, 1u, 2u, 3u};
+    const float ch_all[] = {1.f, 1.f, 1.f, 1.f};
+    CHECK(!ability_has_cone_stun(eff_other, 4u, ch_all, 4u));
+    CHECK(!ability_has_cone_stun(nullptr, 0u, nullptr, 0u));
+}
+
 int main()
 {
     test_marker_sig();
@@ -1704,6 +1749,7 @@ int main()
     test_v0882_bug1816_ga_play_design();
     test_bug2015_2016_party_lives_security_and_handoff();
     test_bug2049_2050_hud_timers_dialog_and_downed();
+    test_p0_22_23_gate_unlink_and_ability_hit();
     // Audit 0.8.10: GuestRespawnState with allow_zero_lives transitions cleanly to downed instead of returning false
     {
         adventure::GuestRespawnState grs;

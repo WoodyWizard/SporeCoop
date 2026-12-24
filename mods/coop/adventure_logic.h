@@ -561,6 +561,55 @@ inline bool is_local_own_captain_key(uint32_t instance)
     return hi != 0x7A000000u && hi != 0x7D000000u;
 }
 
+// P0-22: Matches cScenarioPlayMode::Unlink (EP1 0x00F1B140): Kind 6 (Bring Key to Gate) checks unordered
+// (gate_cls, key_cls) against (param_a, param_b); Kind 8 (Pick Up Key) checks param_a == key_cls.
+inline bool should_unlink_goal_on_gate_open(uint32_t kind, int32_t param_a, int32_t param_b, int32_t gate_cls,
+                                            int32_t key_cls)
+{
+    if (kind == 6u) {
+        if (gate_cls < 0 || key_cls < 0)
+            return false;
+        return (param_a == gate_cls && param_b == key_cls) || (param_a == key_cls && param_b == gate_cls);
+    }
+    if (kind == 8u)
+        return key_cls >= 0 && param_a == key_cls;
+    return false;
+}
+
+// P0-23: Mind Meld (ApplyAttackEffect case 0x49, EP1 0x00C206F4..0x00C20702) sets +0xE68 = 1 and +0xE6C = 15000 ms.
+constexpr uint32_t kMindMeldDefaultMs = 15000u;
+inline uint32_t mind_meld_duration_ms(float duration_sec)
+{
+    if (!std::isfinite(duration_sec) || duration_sec <= 0.f)
+        return kMindMeldDefaultMs;
+    float clamped = std::clamp(duration_sec, 1.f, 60.f);
+    return (uint32_t)std::lround(clamped * 1000.f);
+}
+
+// P0-23: ApplyAttackEffect (EP1 0x00C20390) returns bTargetDead (true ONLY when target died).
+// Ability FX tracking must run on both lethal and non-lethal hits whenever want_track is true.
+inline bool should_track_ability_hit(bool want_track, bool /*apply_attack_returned_dead*/) { return want_track; }
+
+// P0-23: Returns true if an ability's combat effect table contains effectType == 4 (Cone Stun) with positive chance.
+inline bool ability_has_cone_stun(const uint32_t* effect_types, size_t effect_count, const float* chances,
+                                  size_t chance_count)
+{
+    if (!effect_types || effect_count == 0)
+        return false;
+    size_t n = std::min<size_t>(effect_count, 8u);
+    for (size_t i = 0; i < n; i++) {
+        if (effect_types[i] != 4u)
+            continue;
+        if (chances && i < chance_count) {
+            float c = chances[i];
+            if (!std::isfinite(c) || c <= 0.f)
+                continue;
+        }
+        return true;
+    }
+    return false;
+}
+
 // ---------------------------------------------------------------- Deterministic Leader Election (BUG-1653, BUG-1671)
 // Elects one authoritative leader per mission / draft among participating peers.
 // Lowest participating peer ID always wins: Host (id 0) wins whenever Host participates, keeping 100% existing

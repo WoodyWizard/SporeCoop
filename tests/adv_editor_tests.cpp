@@ -1476,6 +1476,39 @@ static void test_bug6_leader_native_resource_rev_bump_and_bug7_follower_can_undo
     }
 }
 
+static void test_p0_21_synced_commit_history_action()
+{
+    // Native edit commits via o_CommitHistory without CancelHistoryEntry or manual dirty bump.
+    CommitHistoryAction nat = decide_commit_history_action(UndoRoute::Native);
+    CHECK(nat.run_native_commit);
+    CHECK(!nat.cancel_pending_entry);
+    CHECK(!nat.bump_dirty_counter);
+
+    // Synced edit skips o_CommitHistory, MUST cancel the pending snapshot (releasing g_016065FC and restoring
+    // g_016065F8 = 1), and MUST bump ScenarioEditHistory+0x18 (g_016065F0) so Save/IsDirty tracks synced edits.
+    CommitHistoryAction syn = decide_commit_history_action(UndoRoute::Synced);
+    CHECK(!syn.run_native_commit);
+    CHECK(syn.cancel_pending_entry);
+    CHECK(syn.bump_dirty_counter);
+
+    // None still cancels any leaked open entry without falsely bumping the dirty counter.
+    CommitHistoryAction none = decide_commit_history_action(UndoRoute::None);
+    CHECK(!none.run_native_commit);
+    CHECK(none.cancel_pending_entry);
+    CHECK(!none.bump_dirty_counter);
+
+    // End-to-end UndoRouter flow: StartHistory -> synced gesture -> CommitHistory routes to cancel + dirty bump,
+    // followed by a native gesture that runs native CommitHistory cleanly.
+    UndoRouter ur;
+    ur.on_native_start(1u);
+    ur.mark_synced_gesture();
+    CommitHistoryAction a1 = decide_commit_history_action(ur.on_commit_history(1u));
+    CHECK(!a1.run_native_commit && a1.cancel_pending_entry && a1.bump_dirty_counter);
+    ur.on_native_start(1u);
+    CommitHistoryAction a2 = decide_commit_history_action(ur.on_commit_history(1u));
+    CHECK(a2.run_native_commit && !a2.cancel_pending_entry && !a2.bump_dirty_counter);
+}
+
 int main()
 {
     test_family_gating();
@@ -1495,6 +1528,7 @@ int main()
     test_v0875_bug1790_ops_since_contiguity_and_testplay_flush();
     test_v0882_bug1816_editor_design();
     test_bug6_leader_native_resource_rev_bump_and_bug7_follower_can_undo_redo();
+    test_p0_21_synced_commit_history_action();
     printf("adv_editor_tests: %d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

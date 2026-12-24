@@ -33,6 +33,29 @@ static void test_eligibility()
     CK(!part_eligible(false, false, false, true, false, false));
     CK(!part_eligible(false, false, false, false, true, false));
     CK(!part_eligible(false, false, false, false, false, true));
+
+    // P1-48: bit 0 is modelOrientToSurfaces (detail part stays eligible!), bit 7 is modelIsVertebra,
+    // bit 31 is modelHasBallConnector, bit 32 is modelHasSocketConnector (word[1] bit 0).
+    uint32_t detail_orient[2] = {1u << kAttrOrientToSurfaces, 0u};
+    CK(rigblock_bit_set(detail_orient, kAttrOrientToSurfaces));
+    CK(!rigblock_bit_set(detail_orient, kAttrIsVertebra));
+    CK(part_eligible(rigblock_bit_set(detail_orient, kAttrIsVertebra),
+                     rigblock_bit_set(detail_orient, kAttrHasBallConnector),
+                     rigblock_bit_set(detail_orient, kAttrHasSocketConnector), false, false, false));
+
+    uint32_t vertebra_bits[2] = {1u << kAttrIsVertebra, 0u};
+    CK(rigblock_bit_set(vertebra_bits, kAttrIsVertebra));
+    CK(!part_eligible(rigblock_bit_set(vertebra_bits, kAttrIsVertebra), false, false, false, false, false));
+
+    uint32_t ball_bits[2] = {1u << 31u, 0u};
+    CK(rigblock_bit_set(ball_bits, kAttrHasBallConnector));
+    CK(!rigblock_bit_set(ball_bits, kAttrHasSocketConnector));
+
+    uint32_t socket_bits[2] = {0u, 1u << 0u};
+    CK(rigblock_bit_set(socket_bits, kAttrHasSocketConnector));
+    CK(!rigblock_bit_set(socket_bits, kAttrHasBallConnector));
+    CK(!rigblock_bit_set(socket_bits, 60u));
+    CK(!rigblock_bit_set(nullptr, kAttrIsVertebra));
 }
 
 static void test_spine_distance_and_normal()
