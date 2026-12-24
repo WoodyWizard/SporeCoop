@@ -53,7 +53,7 @@ void note(const Call& c)
 uint32_t caller_of(void* ra) { return (uint32_t)((uintptr_t)ra - H->rebase(0)); }
 
 using ApplyFn = uint32_t(SK_THISCALL*)(void*, const uint8_t*, void*);
-using RemoveFn = void(SK_THISCALL*)(void*, uint32_t, int);
+using RemoveFn = bool(SK_THISCALL*)(void*, uint32_t, int);
 using ClearFn = void(SK_THISCALL*)(void*);
 ApplyFn o_Apply;
 RemoveFn o_Remove;
@@ -75,11 +75,12 @@ uint32_t SK_THISCALL h_Apply(void* self, const uint8_t* xf, void* prop)
     return id;
 }
 
-void SK_THISCALL h_Remove(void* self, uint32_t id, int flag)
+bool SK_THISCALL h_Remove(void* self, uint32_t id, int flag)
 {
     note(Call{H->time_seconds(), 2, caller_of(__builtin_return_address(0)), 0, 0, 0, 0, id, (void*)(intptr_t)flag});
-    o_Remove(self, id, flag);
+    bool r = o_Remove(self, id, flag);
     g_live_calls++;
+    return r;
 }
 
 void SK_THISCALL h_Clear(void* self)

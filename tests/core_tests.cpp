@@ -1906,6 +1906,122 @@ int main()
         CHECK(pg::should_close_civ_comm(city_stolen));
         // Untracked / unknown pointers fail open rather than closing live Civ screens on frame 2
         CHECK(!pg::should_close_civ_comm(pg::CivCommTargetState{}));
+
+        // P1-01 / P1-02 / P1-03: GetPauseCount policy, 0x04BF38A7 UI census, and conditional Resume drains.
+        // 1. P1-01: kReasonTutorial (0x064BEB65) reports real + suppressed so Tribe tutorial unlock (m110--)
+        //    and Civ teardown while(GetPauseCount(0x64beb65) > 0) drain suppressed tutorial pauses cleanly.
+        {
+            pg::PauseTracker t;
+            CHECK(t.on_pause(pg::kReasonTutorial, mp) == pg::Action::Suppress);
+            CHECK(t.on_pause(pg::kReasonTutorial, mp) == pg::Action::Suppress);
+            int real_tut = 0;
+            CHECK(pg::effective_pause_count(pg::kReasonTutorial, real_tut, t.suppressed_of(pg::kReasonTutorial), 0x00CCE71Au) == 2);
+            // Civ teardown drain loop terminates cleanly with 0 underflows
+            int iters = 0;
+            while (pg::effective_pause_count(pg::kReasonTutorial, real_tut, t.suppressed_of(pg::kReasonTutorial), 0x00CF7C4Eu) > 0) {
+                CHECK(t.on_resume(pg::kReasonTutorial, real_tut, false) == pg::Action::Suppress);
+                CHECK(++iters <= 4);
+            }
+            CHECK(iters == 2 && t.suppressed_of(pg::kReasonTutorial) == 0 && t.underflows_prevented == 0);
+            // Mixed real + suppressed drain decrements real first, then suppressed
+            real_tut = 1;
+            CHECK(t.on_pause(pg::kReasonTutorial, mp) == pg::Action::Suppress);
+            CHECK(pg::effective_pause_count(pg::kReasonTutorial, real_tut, t.suppressed_of(pg::kReasonTutorial), 0x00CDF29Du) == 2);
+            CHECK(t.on_resume(pg::kReasonTutorial, real_tut, false) == pg::Action::Pass);
+            real_tut = 0;
+            CHECK(pg::effective_pause_count(pg::kReasonTutorial, real_tut, t.suppressed_of(pg::kReasonTutorial), 0x00CDF29Du) == 1);
+            CHECK(t.on_resume(pg::kReasonTutorial, real_tut, false) == pg::Action::Suppress);
+            CHECK(pg::effective_pause_count(pg::kReasonTutorial, real_tut, t.suppressed_of(pg::kReasonTutorial), 0x00CDF29Du) == 0);
+        }
+        // 2. P1-03: kReasonModalDialog (0x04BF38A9) reports real + suppressed so Tribe OnInput swallows hotkeys.
+        {
+            pg::PauseTracker t;
+            CHECK(t.on_pause(pg::kReasonModalDialog, mp) == pg::Action::Suppress);
+            CHECK(pg::effective_pause_count(pg::kReasonModalDialog, 0, t.suppressed_of(pg::kReasonModalDialog), 0x00CD77AAu) == 1);
+            CHECK(t.on_resume(pg::kReasonModalDialog, 0, false) == pg::Action::Suppress);
+            CHECK(pg::effective_pause_count(pg::kReasonModalDialog, 0, t.suppressed_of(pg::kReasonModalDialog), 0x00CD77AAu) == 0);
+            // Other reasons (e.g. kReasonUiToggle / kReasonEditor) are never inflated in GetPauseCount
+            CHECK(pg::effective_pause_count(pg::kReasonUiToggle, 0, 2, 0x00B19234u) == 0);
+            CHECK(pg::effective_pause_count(pg::kReasonEditor, 0, 2, 0) == 0);
+        }
+        // 3. P1-02: kReasonGameplay (0x04BF38A7) non-critical UI allowlist vs critical engine pauses.
+        {
+            const uint32_t ui_pauses[] = {
+                0x00BD93A5u, 0x00CD6C23u, 0x00CD6F15u, 0x00CD84A1u, 0x00CD85D3u, 0x00CD8685u, 0x00CD8CC0u,
+                0x00CF5B47u, 0x00CF7691u, 0x00CF7B17u, 0x00CF866Bu, 0x00CF9F7Eu, 0x00CFA053u, 0x00CFDB34u,
+                0x00CFDBF9u, 0x00CFE131u, 0x00D1375Au, 0x00D13AA6u, 0x00D431CFu, 0x00D4334Du, 0x00D434A0u,
+                0x00D43548u, 0x00D43693u, 0x00D436FBu, 0x00DD17CFu, 0x00E09A0Au, 0x00E1DB56u, 0x00E3E6A2u,
+                0x00EF737Cu, 0x00EFA8A9u, 0x00EFA8F7u, 0x00EFA945u, 0x00EFA993u, 0x00F0697Cu, 0x00F1ABC8u,
+                0x00F1F98Du, 0x010749A4u,
+            };
+            for (uint32_t ret_va : ui_pauses) {
+                CHECK(pg::is_noncritical_gameplay_ui_pause_ret(ret_va));
+                pg::PauseContext c = mp;
+                c.in_gameplay_ui = pg::is_noncritical_gameplay_ui_pause_ret(ret_va);
+                CHECK(pg::should_suppress_pause(pg::kReasonGameplay, c));
+                // Single-player and SaveGame/leaving_stage still NEVER suppress
+                pg::PauseContext sp_c = sp;
+                sp_c.in_gameplay_ui = true;
+                CHECK(!pg::should_suppress_pause(pg::kReasonGameplay, sp_c));
+                pg::PauseContext save_c = c;
+                save_c.in_save_game = true;
+                CHECK(!pg::should_suppress_pause(pg::kReasonGameplay, save_c));
+            }
+            const uint32_t critical_pauses[] = {
+                0x00000000u, // external DLL caller (host_busy / adventure)
+                0x00B29A3Bu, // SaveGame_MessageHandler
+                0x00CDEEBAu, // Tribe PostGameModeTransition
+                0x00CFDC48u, // Civ CVG_UnlockUFO
+                0x00CFDCD6u, // Civ CVG_Lose
+                0x00CFE36Eu, // Civ stage entry/editor return
+                0x00D1C001u, // GameEditMode Enter
+                0x00D45581u, // Creature PostGameModeTransition
+                0x00E01D72u, // GlobalUI ShowTransition (Save&Quit/Quit)
+                0x00E01EBFu, // GlobalUI OnModalWindowEnd
+                0x00E01F84u, // GlobalUI OnModalWindowEnd
+                0x00EF2543u, // GA PlayMode entry
+                0x00F185C3u, // GA cSPUIProgress::Show
+                0x00F1FCB8u, // GA outro fade
+                0x00F1FE4Eu, // GA outro fade
+                0x00FDF46Eu, // Space TransitionFromSolarToPlanet
+                0x00FE0BA8u, // Space InitSpaceMode planet bake
+            };
+            for (uint32_t ret_va : critical_pauses) {
+                CHECK(!pg::is_noncritical_gameplay_ui_pause_ret(ret_va));
+            }
+            // Paired UI resumes preserve concurrent real SaveGame pause (interleaving-safe)
+            CHECK(pg::is_noncritical_gameplay_ui_resume_ret(0x00E3E731u)); // Timeline close
+            CHECK(pg::is_noncritical_gameplay_ui_resume_ret(0x00DD1818u)); // BanningContent close
+            CHECK(!pg::is_noncritical_gameplay_ui_resume_ret(0x00B29B19u)); // SaveGame Resume
+            CHECK(!pg::is_noncritical_gameplay_ui_resume_ret(0x00CF5A2Eu)); // Civ-to-Space Resume
+            CHECK(!pg::is_noncritical_gameplay_ui_resume_ret(0x00FE0C69u)); // Space planet bake Resume
+            pg::PauseTracker t;
+            pg::PauseContext ui_ctx = mp;
+            ui_ctx.in_gameplay_ui = true;
+            CHECK(t.on_pause(pg::kReasonGameplay, ui_ctx) == pg::Action::Suppress); // Timeline opens (sup=1, real=0)
+            CHECK(t.on_pause(pg::kReasonGameplay, mp) == pg::Action::Pass);        // SaveGame starts (sup=1, real=1)
+            // Timeline closes while SaveGame is active -> consumes suppressed, keeps SaveGame real pause!
+            CHECK(t.on_resume(pg::kReasonGameplay, 1, pg::is_noncritical_gameplay_ui_resume_ret(0x00E3E731u)) ==
+                  pg::Action::Suppress);
+            CHECK(t.suppressed_of(pg::kReasonGameplay) == 0);
+            // SaveGame finishes -> passes through to engine (real 1->0)
+            CHECK(t.on_resume(pg::kReasonGameplay, 1, pg::is_noncritical_gameplay_ui_resume_ret(0x00B29B19u)) ==
+                  pg::Action::Pass);
+        }
+        // 4. P1-02 conditional DecPauseGate sites: GA cScenarioPlayProgressBar::Tick (0x00F18F66) and
+        //    SPCityInputStrategy::HandleMessage (0x0154B4EE, mPauseFlags & 1).
+        {
+            // GetPauseCount(0x04BF38A7) inflates ONLY at 0x00F18F66, NOT at HasFlag (0x00F18EDA) or coop.dll (0)
+            CHECK(pg::effective_pause_count(pg::kReasonGameplay, 0, 1, pg::kEp1ProgressBarTickPauseCountRet) == 1);
+            CHECK(pg::effective_pause_count(pg::kReasonGameplay, 0, 1, 0x00F18EDAu) == 0);
+            CHECK(pg::effective_pause_count(pg::kReasonGameplay, 0, 1, 0u) == 0);
+            CHECK(pg::effective_pause_count(pg::kReasonGameplay, 1, 1, 0u) == 1);
+            // SPCityInputStrategy 0x0154B4EE drain guard
+            CHECK(pg::should_drain_conditional_gameplay_resume(false, false, 1));
+            CHECK(!pg::should_drain_conditional_gameplay_resume(true, false, 1));  // native called DecPauseGate
+            CHECK(!pg::should_drain_conditional_gameplay_resume(false, true, 1));  // already drained inside call
+            CHECK(!pg::should_drain_conditional_gameplay_resume(false, false, 0)); // nothing suppressed
+        }
     }
     if (g_fail) {
         printf("core_tests: %d FAILED\n", g_fail);

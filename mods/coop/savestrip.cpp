@@ -374,9 +374,13 @@ bool enabled() { return g_on; }
 
 // BUG-1675: host the global cGamePersistenceManager::SaveGame hook in savestrip.cpp so non-Space
 // stages (Cell/Creature/Tribe/Civ) do not depend on Space symbols to run save hooks and store::after_save.
-using SaveGame_t = void(SK_THISCALL*)(void*, const char16_t*, int);
+// P1-04: EP1 0x00B29000 reads flag as a 1-byte bool (cmp BYTE PTR [esp+0x120], bl at 0x00B2909E);
+// internal stage-transition snapshot saves (0x00B2A240 -> L"snapshot.spo", flag == 0) must still run
+// WorldSaveScope + savestrip, but must NOT trigger campaign-save side effects (store::after_save,
+// world::on_host_save, or g_save_game_hooks after(true)).
+using SaveGame_t = void(SK_THISCALL*)(void*, const char16_t*, uint8_t);
 static SaveGame_t o_SaveGame;
-static void SK_THISCALL h_SaveGame(void* mgr, const char16_t* name, int flag)
+static void SK_THISCALL h_SaveGame(void* mgr, const char16_t* name, uint8_t flag)
 {
     if (!g_save_game_hooks_ended) {
         g_save_game_hooks_ended = true;
@@ -402,7 +406,7 @@ static void SK_THISCALL h_SaveGame(void* mgr, const char16_t* name, int flag)
         WorldSaveScope save_scope;
         o_SaveGame(mgr, name, flag);
     }
-    bool wrote = name && *name;
+    bool wrote = name && *name && flag != 0 && _wcsicmp((const wchar_t*)name, L"snapshot.spo") != 0;
     g_save_game_hooks_ended = true;
     for (auto& h : g_save_game_hooks)
         if (h.second)

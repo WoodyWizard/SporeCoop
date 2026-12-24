@@ -904,7 +904,7 @@ typedef void*(SK_THISCALL* CreateFx1_t)(void*, uint32_t);
 typedef void*(SK_THISCALL* CreateFx1Keyed_t)(void*, uint32_t, uint32_t);
 typedef void*(SK_THISCALL* CreateFx2Keyed_t)(void*, uint32_t, uint32_t);
 typedef void*(SK_THISCALL* StartStopFx_t)(void*, int, uint32_t, uint32_t);
-typedef int(SK_THISCALL* StopFx_t)(void*, uint32_t, uint32_t);
+typedef bool(SK_THISCALL* StopFx_t)(void*, uint32_t, uint32_t);
 typedef void*(SK_THISCALL* GetFx_t)(void*, uint32_t);
 static bool g_fx_log;
 // support log only (coop.effects log on): the first return addresses into the game's code on the stack, the creator
@@ -1397,9 +1397,9 @@ static void* SK_THISCALL h_CreateFx2Keyed(void* self, uint32_t id, uint32_t key)
     return fx;
 }
 
-static int SK_THISCALL h_StopFx(void* self, uint32_t key, uint32_t arg)
+static bool SK_THISCALL h_StopFx(void* self, uint32_t key, uint32_t arg)
 {
-    int r = o_StopFx(self, key, arg);
+    bool r = o_StopFx(self, key, arg);
     if (r && on_main() && g_fx_relay_on.load(std::memory_order_relaxed))
         report_effect(self, {0, key, 0, true});
     return r;
@@ -1460,7 +1460,7 @@ void* start_effect(void* c, const EffectEvent& ev)
                                           : o_StartStopFx1 ? o_StartStopFx1(c, 1, ev.id, ev.key) : nullptr;
 }
 
-bool stop_effect(void* c, uint32_t key) { return c && o_StopFx && o_StopFx(c, key, 0) != 0; }
+bool stop_effect(void* c, uint32_t key) { return c && o_StopFx && o_StopFx(c, key, 0); }
 
 void* effect_from_pools(void* c, uint32_t key) { return c && o_GetFx ? o_GetFx(c, key) : nullptr; }
 
@@ -1906,6 +1906,13 @@ void play_death(void* c)
     if (!c || is_dead(c))
         return;
     vcall<void>(c, 0x8C / 4); // Die
+    // P2-03: DEATH_Activate (EP1 0x00D85B80) resets alpha to 1.0f after Die() because alpha easing
+    // stops once mbDead is set; without this, stealthed proxies stay permanently translucent.
+    if (skg::readable(c, 0xB80)) {
+        *(float*)((uint8_t*)c + 0xB7C) = 1.0f;
+        if (void* ac = field<void*>(c, 0xB54); ac && skg::readable(ac, 0x84))
+            *(float*)((uint8_t*)ac + 0x80) = 1.0f;
+    }
     // the death node's default animation (by damage type it picks 0x54AC179 / 0x60DB981 /
     // 0x779E183, after a fall 0x92AA59CE), played like 0xC070D0 plays one: (anim, -1, 1)
     if (o_PlayAnim)

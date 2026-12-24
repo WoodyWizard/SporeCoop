@@ -237,7 +237,7 @@ static void drop_dead_listed(uint8_t* m, const char* when)
             break;
         uintptr_t* next = (uintptr_t*)n[0];
         void* w = (void*)n[2];
-        if (w && !modal_alive(w)) {
+        if (!modal_alive(w)) {
             uintptr_t* prev = (uintptr_t*)n[1];
             if (!readable(prev, 8) || !readable(next, 8))
                 break;
@@ -267,13 +267,21 @@ static void* __fastcall hover_guard(void* wm, void*, void* out, int flag)
     void* modal = m ? *(void**)(m + 0x82C) : nullptr;
     if (modal && !modal_alive(modal)) {
         uintptr_t* list = (uintptr_t*)(m + 0x81C);
-        bool more = *list != (uintptr_t)list; // other modal windows under it (left in the list)
-        *(void**)(m + 0x82C) = nullptr;
+        bool more = *list != (uintptr_t)list;
+        // P1-05 (BUG-0270): zero handler (+0x830) and pop via native PopModal (EP1 0x00959410) so any
+        // live queued modal in +0x81C is promoted (flag 0x40, BringToFront, SetFocusSlot, node freed)
+        // without dereferencing the dead modal or calling its dead handler.
         *(void**)(m + 0x830) = nullptr;
+        if (g_popmodal_orig) {
+            g_popmodal_orig(wm, modal, nullptr);
+        } else {
+            *(void**)(m + 0x82C) = nullptr;
+        }
         unsigned n = ++g_dead_modal;
         if (n <= 8)
-            H->log(M, SK_WARN, "game fixes: the window manager's modal window %p was destroyed (vtable %08X)%s: dropped it",
-                   modal, readable(modal, 4) ? (unsigned)*(uintptr_t*)modal : 0u, more ? ", more modal windows listed" : "");
+            H->log(M, SK_WARN, "game fixes: the window manager's modal window %p was destroyed (vtable %08X)%s: %s",
+                   modal, readable(modal, 4) ? (unsigned)*(uintptr_t*)modal : 0u,
+                   more ? ", more modal windows listed" : "", g_popmodal_orig ? "popped it" : "dropped it");
     }
     return g_hover_orig(wm, out, flag);
 }

@@ -524,8 +524,9 @@ void* std_drawable_with_icon(void* src, void* icon)
     return d;
 }
 
-// BUG-0874: UTFWin::StdDrawable (0x7C bytes, ctor 0x988350): images[8] at +0x10..+0x2C,
-// mScaleType = 1 (9-slice) at +0x30, mScaleArea = {1/3, 1/3, 1/3, 1/3} at +0x34..+0x40.
+// BUG-0874 / P2-01: UTFWin::StdDrawable (0x7C bytes, ctor EP1 0x00988350): images[8] at +0x10..+0x2C,
+// mScalingType at +0x30 (ctor defaults to 1 = uniform Blt; 2 = BltEdgeStretch 9-slice at EP1 0x00987BAF),
+// mScaleArea = {1/3, 1/3, 1/3, 1/3} at +0x34..+0x40.
 void* std_drawable_9slice(void* img)
 {
     if (!a_stddrw_ctor || !a_obj_new || !a_get_alloc || !img)
@@ -534,6 +535,7 @@ void* std_drawable_9slice(void* img)
     if (!d)
         return nullptr;
     thiscall<void*>(a_stddrw_ctor, d);
+    *(int*)(d + 0x30) = 2; // BltEdgeStretch (9-slice)
     for (int i = 0; i < 8; i++) {
         void** slot = (void**)(d + 0x10 + i * 4);
         *slot = img;
