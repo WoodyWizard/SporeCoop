@@ -9,7 +9,7 @@ guest clicks ready) so the real 3D editor view is live. Inside the Creature edit
   (`visible=1`), with a finite unit outward `normal` and matching `pos` / `model_pos`.
 - Moving along the depth handle (real mouse drag along `axis_screen` when projected with sufficient screen span, or
   `coop.depth nudge 0.08` fallback) moves `EditorRigblock +0x48` (`pos`) and `Graphics::Model +0x0C` (`model_pos`)
-  straight along `normal` (lateral drift < 0.01), and moves its mirrored twin (`+0x3E4`) by the X-mirrored delta.
+  straight along `normal` (lateral drift < 0.01), and moves its mirrored twin (`+0x3E0`) by the X-mirrored delta.
 - Pressing Ctrl+Z undoes the committed move back to `pos0` (verifying `cEditor::CommitEditHistory`).
 - Nudging again and leaving with Done saves and returns to Creature stage with zero faults.
 

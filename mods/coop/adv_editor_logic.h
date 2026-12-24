@@ -780,6 +780,25 @@ inline bool can_redo_follower(uint8_t rd, uint8_t pend, bool native_ok, const Un
     return r != UndoRoute::None;
 }
 
+// P0-21: Action taken by h_CommitHistory after UndoRouter classifies the gesture.
+// On UndoRoute::Synced, skipping o_CommitHistory without CancelHistoryEntry leaves g_016065F8 == 0
+// and leaks the pending snapshot at g_016065FC (breaking Undo/Redo/Save/Terraform and turning
+// any invalid drop's AbortHistory into a full-adventure revert).
+struct CommitHistoryAction {
+    bool run_native_commit = false;
+    bool cancel_pending_entry = false;
+    bool bump_dirty_counter = false;
+};
+
+inline CommitHistoryAction decide_commit_history_action(UndoRoute route)
+{
+    if (route == UndoRoute::Native)
+        return {true, false, false};
+    if (route == UndoRoute::Synced)
+        return {false, true, true};
+    return {false, true, false};
+}
+
 // ---------------------------------------------------------------- Per-Player Undo/Redo & Host Authority
 
 // Preserves marker act assignments, current_act, and optional pre-delete cScenarioResource blob

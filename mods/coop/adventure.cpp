@@ -174,6 +174,11 @@ static uintptr_t a_StateManagerGet;
 static uintptr_t a_DropItem;
 static uintptr_t a_HoldObject;
 static uintptr_t a_OpenGate;
+// Verified EP1 SporeApp.exe (dc04aee5) 0x00F1B140 (SporeBin cScenarioPlayMode::Unlink 0x00F1B260, delta -0x120):
+// thiscall void(cScenarioPlayMode* pm, void* gateObj, void* keyObj, void* creature) ret 0xC (0xF1B1C0);
+// called by ActivateGate (0x00F23AB0) at 0x00F23B02 to credit Kind 6 and clear goal+0x01 on Kind 6 & Kind 8 goals.
+constexpr uintptr_t kEp1ScenarioPlayUnlink = 0x00F1B140u;
+static uintptr_t a_ScenarioPlayUnlink;
 static uintptr_t a_ApplyImpulse;
 static uintptr_t a_CreatureStun;
 static uintptr_t a_OnBefriend;
@@ -2127,8 +2132,71 @@ static bool SK_THISCALL h_CreatureAbilityHit(void* attacker, void* target_combat
         }
     }
 
+    struct ConeStunCand {
+        game::LiveRef ref;
+        uint32_t stun_before = 0;
+    };
+    std::vector<ConeStunCand> cone_cands;
+    if (want_track && skg::readable(attacker, 4)) {
+        void* av = game::avatar();
+        void* av_herd = game::avatar_herd();
+        if ((attacker == av) || (av_herd && game::herd_of(attacker) == av_herd)) {
+            uint32_t n_ab = skg::vcall<uint32_t>(attacker, 0xB0 / 4);
+            if (ability_idx < n_ab) {
+                uint8_t* pre_ab = skg::vcall<uint8_t*>(attacker, 0xB4 / 4, ability_idx);
+                if (pre_ab && skg::readable(pre_ab, 0xD4)) {
+                    uint32_t* eff_beg = skg::field<uint32_t*>(pre_ab, 0xB8);
+                    uint32_t* eff_end = skg::field<uint32_t*>(pre_ab, 0xBC);
+                    float* ch_beg = skg::field<float*>(pre_ab, 0xCC);
+                    float* ch_end = skg::field<float*>(pre_ab, 0xD0);
+                    size_t eff_cnt =
+                        (eff_beg && eff_end && eff_end > eff_beg) ? std::min<size_t>((size_t)(eff_end - eff_beg), 8u) : 0u;
+                    size_t ch_cnt =
+                        (ch_beg && ch_end && ch_end > ch_beg) ? std::min<size_t>((size_t)(ch_end - ch_beg), 8u) : 0u;
+                    const float* ch_ptr = (ch_cnt > 0 && skg::readable(ch_beg, ch_cnt * 4u)) ? ch_beg : nullptr;
+                    if (eff_cnt > 0 && skg::readable(eff_beg, eff_cnt * 4u) &&
+                        ability_has_cone_stun(eff_beg, eff_cnt, ch_ptr, ch_ptr ? ch_cnt : 0u)) {
+                        float cone_dist = skg::field<float>(pre_ab, 0x94);
+                        float cone_rad = skg::field<float>(pre_ab, 0x98);
+                        if (!std::isfinite(cone_dist) || cone_dist < 0.f)
+                            cone_dist = 0.f;
+                        if (!std::isfinite(cone_rad) || cone_rad < 0.f)
+                            cone_rad = 0.f;
+                        float max_r = std::clamp(cone_dist + cone_rad + 15.f, 20.f, 120.f);
+                        struct ScanCtx {
+                            void* attacker;
+                            void* pre_target_c;
+                            net::Vec3 ap;
+                            float max_r2;
+                            std::vector<ConeStunCand>* out;
+                        } sctx{attacker, pre_target_c, game::position(attacker), max_r * max_r, &cone_cands};
+                        game::for_each_object(
+                            [](void* obj, uint32_t noun, void* u) {
+                                auto* sc = static_cast<ScanCtx*>(u);
+                                if (noun != kCreatureNoun || obj == sc->attacker || obj == sc->pre_target_c)
+                                    return true;
+                                if (sc->out->size() >= 64u || game::is_dead(obj))
+                                    return true;
+                                net::Vec3 p = game::position(obj);
+                                float dx = p.x - sc->ap.x, dy = p.y - sc->ap.y, dz = p.z - sc->ap.z;
+                                if (dx * dx + dy * dy + dz * dz > sc->max_r2)
+                                    return true;
+                                uint32_t sig = 0;
+                                if (snapshot_creature_stun(obj, sig))
+                                    sc->out->push_back({game::live_ref(obj, kCreatureNoun), sig});
+                                return true;
+                            },
+                            &sctx);
+                    }
+                }
+            }
+        }
+    }
+
     bool res = o_CreatureAbilityHit ? o_CreatureAbilityHit(attacker, target_combatant, ability_idx, arg3) : false;
-    if (!res || !want_track)
+    // P0-23: ApplyAttackEffect (0x00C20390) returns bTargetDead (true ONLY on kill!). Do not early-return on !res;
+    // rely on ability_idx < n_ab and the stun/goals state-diff snapshots.
+    if (!should_track_ability_hit(want_track, res))
         return res;
     void* av = game::avatar();
     void* av_herd = game::avatar_herd();
@@ -2214,17 +2282,20 @@ static bool SK_THISCALL h_CreatureAbilityHit(void* attacker, void* target_combat
         emitted_stun = true;
     }
 
-    // Inspect ability effect table [+0xB8..+0xBC] and proc probabilities [+0xCC..+0xD0] for Stun (1) and Poison DoT (2).
+    // Inspect ability effect table [+0xB8..+0xBC] and proc probabilities [+0xCC..+0xD0] for Stun (1), Poison DoT (2),
+    // and Cone Stun (4, EP1 0x00C20E86..0x00C20FB6).
     uint32_t* eff_beg = skg::field<uint32_t*>(ab, 0xB8);
     uint32_t* eff_end = skg::field<uint32_t*>(ab, 0xBC);
     float* ch_beg = skg::field<float*>(ab, 0xCC);
     float* ch_end = skg::field<float*>(ab, 0xD0);
     size_t ch_cnt = (ch_beg && ch_end && ch_end > ch_beg) ? std::min<size_t>((size_t)(ch_end - ch_beg), 8u) : 0u;
-    if (target_c && target_hk && eff_beg && eff_end && eff_end > eff_beg) {
+    if (eff_beg && eff_end && eff_end > eff_beg) {
         size_t cnt = std::min<size_t>((size_t)(eff_end - eff_beg), 8u);
         uint32_t stun_after = 0, goals_after = 0;
-        bool has_stun_after = had_stun_before && snapshot_creature_stun(target_c, stun_after);
-        bool has_goals_after = had_goals_before && snapshot_creature_goals(target_c, goals_after);
+        bool has_stun_after = target_c && target_hk && had_stun_before && snapshot_creature_stun(target_c, stun_after);
+        bool has_goals_after =
+            target_c && target_hk && had_goals_before && snapshot_creature_goals(target_c, goals_after);
+        bool emitted_cone_stun = false;
         if (skg::readable(eff_beg, cnt * 4u)) {
             for (size_t i = 0; i < cnt; i++) {
                 if (i < ch_cnt && skg::readable(ch_beg + i, 4u)) {
@@ -2233,15 +2304,41 @@ static bool SK_THISCALL h_CreatureAbilityHit(void* attacker, void* target_combat
                         continue;
                 }
                 uint32_t kind = eff_beg[i];
-                if (kind == 1u && duration > 0.f && !emitted_stun) {
+                if (kind == 1u && target_c && target_hk && duration > 0.f && !emitted_stun) {
                     if (has_stun_after && stun_after == stun_before)
                         continue;
                     emit(ext::AB_STUN, duration, 0.f, zero_dir);
                     emitted_stun = true;
-                } else if (kind == 2u) {
+                } else if (kind == 2u && target_c && target_hk) {
                     if (has_goals_after && goals_after == goals_before)
                         continue;
                     emit(ext::AB_POISON_DOT, duration > 0.f ? duration : 6.f, tick_dmg > 0.f ? tick_dmg : 5.f, zero_dir);
+                } else if (kind == 4u && duration > 0.f && !emitted_cone_stun && !cone_cands.empty()) {
+                    emitted_cone_stun = true;
+                    for (const auto& cc : cone_cands) {
+                        void* c = game::live(cc.ref);
+                        if (!c || game::is_dead(c))
+                            continue;
+                        uint32_t c_stun_after = 0;
+                        if (!snapshot_creature_stun(c, c_stun_after) || c_stun_after == cc.stun_before)
+                            continue;
+                        uint32_t ser = game::object_serial(c);
+                        uint32_t mh = 0;
+                        int32_t c_cls = -1;
+                        read_scenario_identity(c, mh, c_cls);
+                        uint32_t c_hk = (is_run_follower() && ser) ? g_pairing.host_for_local(ser) : ser;
+                        if (!c_hk)
+                            continue;
+                        ext::AbilityFx fx;
+                        fx.hdr = hdr;
+                        fx.op = ext::AB_STUN;
+                        fx.target_host_key = c_hk;
+                        fx.class_id = c_cls;
+                        fx.ability_type = ab_type;
+                        fx.duration = std::clamp(duration, 0.f, 600.f);
+                        fx.magnitude = 0.f;
+                        send_run_ability_fx(fx);
+                    }
                 }
             }
         }
@@ -2976,7 +3073,32 @@ static void* find_creature_for_fx(uint32_t host_key, int32_t class_id)
     return q.found;
 }
 
-static void apply_prop_event_native(const ext::PropEvent& ev)
+// P0-22 fallback: clears goal+0x01 (flag1) on matching Kind 6 & Kind 8 goals when cScenarioPlayMode::Unlink
+// cannot be called directly because gate_obj or key_obj is already missing.
+static void clear_gate_key_goal_flags(void* pm, int32_t gate_cls, int32_t key_cls)
+{
+    if (!pm || key_cls < 0 || !skg::readable(pm, 0x94))
+        return;
+    if (skg::field<int32_t>(pm, 0x90) != 3)
+        return;
+    uint8_t* beg = skg::field<uint8_t*>(pm, 0x64);
+    uint8_t* end = skg::field<uint8_t*>(pm, 0x68);
+    if (!beg || !end || end < beg)
+        return;
+    size_t n = std::min<size_t>((size_t)(end - beg) / kGoalStride, 64u);
+    for (size_t i = 0; i < n; i++) {
+        uint8_t* g = beg + i * kGoalStride;
+        if (!skg::readable(g, 0x34))
+            break;
+        uint32_t kind = skg::field<uint32_t>(g, 0x24);
+        int32_t param_a = skg::field<int32_t>(g, 0x28);
+        int32_t param_b = skg::field<int32_t>(g, 0x2C);
+        if (should_unlink_goal_on_gate_open(kind, param_a, param_b, gate_cls, key_cls))
+            skg::field<uint8_t>(g, 0x01) = 0u;
+    }
+}
+
+static void apply_prop_event_native(void* pm, const ext::PropEvent& ev)
 {
     if (!wire::finite3(ev.pos))
         return;
@@ -3041,6 +3163,42 @@ static void apply_prop_event_native(const ext::PropEvent& ev)
     }
     case ext::PROP_GATE_OPEN: {
         void* gate_obj = find_scenario_object_near(ev.obj_id, ev.class_id, ev.pos);
+        void* pup = (ev.actor_id != my_id() && C.puppet_of) ? C.puppet_of(ev.actor_id) : nullptr;
+        if (pup && !game::creature_listed(pup))
+            pup = nullptr;
+
+        void* key_obj = (ev.extra != 0) ? find_scenario_object_near(ev.extra, -1, ev.pos) : nullptr;
+        if (!key_obj && pup) {
+            void* held_sp = creature_held_item(pup);
+            void* held_gd = (held_sp && skg::readable(held_sp, 0x80))
+                                ? skg::vcall<void*>(held_sp, 0xB8 / 4, kGameDataType)
+                                : nullptr;
+            if (held_gd) {
+                uint32_t kmh = 0;
+                int32_t kcls = -1;
+                if (ev.extra == 0 || (read_scenario_identity(held_gd, kmh, kcls) && kmh == ev.extra))
+                    key_obj = held_gd;
+            }
+        }
+
+        int32_t gate_cls =
+            (gate_obj && skg::readable(gate_obj, 0x20)) ? skg::field<int32_t>(gate_obj, kScenarioClassOff) : ev.class_id;
+        int32_t key_cls =
+            (key_obj && skg::readable(key_obj, 0x20)) ? skg::field<int32_t>(key_obj, kScenarioClassOff) : -1;
+        void* key_sp = key_obj ? game::cast(key_obj, kSpatialType) : nullptr;
+
+        // P0-22: Unlink matching Kind 6 (Bring Key to Gate) and Kind 8 (Pick Up Key) goals under g_adv_applying
+        // BEFORE dropping/destroying key_obj (matches ActivateGate 0x00F23AB0 -> Unlink 0x00F1B140 -> DropItem -> RemoveNoun).
+        if (pm) {
+            callguard::Hold applying(g_adv_applying);
+            if (gate_obj && key_obj && a_ScenarioPlayUnlink && skg::readable(gate_obj, 0x20) &&
+                skg::readable(key_obj, 0x20)) {
+                skg::thiscall<void>(a_ScenarioPlayUnlink, pm, gate_obj, key_obj, pup);
+            } else {
+                clear_gate_key_goal_flags(pm, gate_cls, key_cls);
+            }
+        }
+
         if (gate_obj) {
             void* pw = game::cast(gate_obj, kScenarioPowerupIface);
             if (pw && a_OpenGate)
@@ -3048,10 +3206,34 @@ static void apply_prop_event_native(const ext::PropEvent& ev)
             else
                 game::destroy_instance(gate_obj);
         }
-        if (ev.extra != 0) {
-            if (void* key_obj = find_scenario_object_near(ev.extra, -1, ev.pos))
-                game::destroy_instance(key_obj);
+
+        if (key_sp && a_DropItem) {
+            bool dropped = false;
+            if (pup)
+                dropped = skg::thiscall<bool>(a_DropItem, pup, key_sp, 1u, 0u);
+            if (!dropped && C.sess && C.puppet_of) {
+                uint8_t me = my_id();
+                for (uint8_t pid = 0; pid < 8u; pid++) {
+                    if (pid == me || pid == ev.actor_id)
+                        continue;
+                    void* other_pup = C.puppet_of(pid);
+                    if (other_pup && game::creature_listed(other_pup) &&
+                        skg::thiscall<bool>(a_DropItem, other_pup, key_sp, 1u, 0u)) {
+                        dropped = true;
+                        break;
+                    }
+                }
+            }
+            if (!dropped) {
+                if (void* av = game::avatar(); av && game::creature_listed(av)) {
+                    callguard::Hold applying(g_adv_applying);
+                    skg::thiscall<bool>(a_DropItem, av, key_sp, 1u, 0u);
+                }
+            }
         }
+
+        if (key_obj)
+            game::destroy_instance(key_obj);
         break;
     }
     case ext::PROP_COLLECT_DESTROY: {
@@ -3197,6 +3379,12 @@ static void apply_ability_fx_native(void* pm, const ext::AbilityFx& fx, uint8_t 
         if (!target || game::is_dead(target))
             return;
         callguard::Hold applying(g_adv_applying);
+        // P0-23: Set mbMindMelded (+0xE68 = 1) and 15000 ms timer (+0xE6C = 0x3A98) matching ApplyAttackEffect
+        // case 0x49 (EP1 0x00C206F4..0x00C20702) before AddPosseMember so scenario tick expires Mind Meld cleanly.
+        if (skg::readable(target, 0xE70)) {
+            skg::field<uint8_t>(target, 0xE68) = 1u;
+            skg::field<uint32_t>(target, 0xE6C) = mind_meld_duration_ms(fx.duration);
+        }
         game::set_impressed(target, true);
         if (void* av = game::avatar()) {
             uint32_t pol = game::political_id(av);
@@ -3797,7 +3985,7 @@ static void drain_adv_jobs_task(void*)
             break;
         case AdvJobKind::PropEvent:
             if (state == 3)
-                apply_prop_event_native(job.prop);
+                apply_prop_event_native(pm, job.prop);
             break;
         case AdvJobKind::AbilityFx:
             if (state == 3)
@@ -5664,6 +5852,7 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_DropItem = H->sym("SporeCoop::cCreatureBase_DropItem");
     a_HoldObject = H->sym("SporeCoop::Creature_HoldObject");
     a_OpenGate = H->sym("SporeCoop::ScenarioPowerup_OpenGate");
+    a_ScenarioPlayUnlink = H->rebase(kEp1ScenarioPlayUnlink);
     a_ApplyImpulse = H->sym("SporeCoop::cCreatureBase_ApplyImpulse");
     a_CreatureStun = H->sym("SporeCoop::CreatureStun");
     a_OnBefriend = H->sym("SporeCoop::ScenarioPlay_OnBefriend");

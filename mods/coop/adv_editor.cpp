@@ -115,6 +115,10 @@ static uintptr_t a_GetClass;
 static uintptr_t a_CreateClass;
 static uintptr_t a_CanSave;
 static uintptr_t a_EditHistorySingleton;
+// Verified EP1 SporeApp.exe (dc04aee5) 0x00F3BF50 (SporeBin KillThing 0x00F3C0B0, delta -0x160):
+// cdecl void() plain ret (0xF3BF7B): when [0x016065F8]==0, clears & Releases [0x016065FC] and restores [0x016065F8]=1.
+constexpr uintptr_t kEp1CancelHistoryEntry = 0x00F3BF50u;
+static uintptr_t a_CancelHistory;
 // BUG-1671 verified GOG 2024 serialization & scene rebuild addresses
 static uintptr_t a_TerraformWriteProps;
 static uintptr_t a_TerraformLoadProps;
@@ -2388,13 +2392,24 @@ static void SK_THISCALL h_CommitHistory(void* data)
         flush_dirty_transforms(true);
     release_all_drag_leases();
     UndoRoute route = g_undo_router.on_commit_history(g_last_remote_blob_rev);
-    if (route == UndoRoute::Native) {
+    CommitHistoryAction act = decide_commit_history_action(route);
+    if (act.run_native_commit) {
         o_CommitHistory(data);
         // BUG-1671 / BUG-1816 (GD-49): Re-apply authoritative marker transforms on Leader before broadcasting BLOB_RESOURCE.
         if (g_editor_full_fix) {
             std::vector<uint8_t> blob;
             if (serialize_authoritative_resource_for_broadcast(data, blob))
                 broadcast_resource_blob_from_native_edit(blob);
+        }
+    } else {
+        // P0-21: Invoke CancelHistoryEntry (EP1 0x00F3BF50) to release pending snapshot [0x016065FC] and restore
+        // enabled byte [0x016065F8] = 1, and bump ScenarioEditHistory+0x18 dirty counter [0x016065F0] so
+        // Undo/Redo/Save/Terraform-Undo stay functional and invalid drops cannot revert the entire adventure.
+        if (act.cancel_pending_entry && a_CancelHistory)
+            skg::cdecl_call<void>(a_CancelHistory);
+        if (act.bump_dirty_counter) {
+            if (void* hist = (void*)a_EditHistorySingleton; hist && skg::readable(hist, 0x28))
+                skg::field<uint32_t>(hist, 0x18) += 1u;
         }
     }
 }
@@ -3364,6 +3379,7 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_CreateClass = H->sym("SporeCoop::ScenarioData_CreateClass");
     a_CanSave = H->sym("SporeCoop::ScenarioData_CanSave");
     a_EditHistorySingleton = H->sym("SporeCoop::ScenarioEditHistory_Singleton");
+    a_CancelHistory = H->rebase(kEp1CancelHistoryEntry);
 
     a_TerraformWriteProps = H->sym("SporeCoop::ScenarioTerraform_WriteProps");
     a_TerraformLoadProps = H->sym("SporeCoop::ScenarioTerraform_LoadProps");
