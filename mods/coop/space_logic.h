@@ -1627,4 +1627,167 @@ inline constexpr bool should_run_star_species_tick(bool is_host, bool space_othe
     return is_host || !space_other;
 }
 
+// P1-38: Preserve negative sentinel mWaterScore (cPlanetRecord +0xB8 < 0.0f, e.g. -1.0f) so
+// cPlanet::GetWaterScore (EP1 0x00C71ED0) continues using the planet's natural procedural water level.
+inline float sanitize_terra_water(float water)
+{
+    return water < 0.0f ? -1.0f : std::min(1.0f, water);
+}
+
+inline bool sanitize_terra_rec(const float in[3], float out[3])
+{
+    if (!in || !out || !std::isfinite(in[0]) || !std::isfinite(in[1]) || !std::isfinite(in[2]))
+        return false;
+    out[0] = std::clamp(in[0], 0.0f, 1.0f);
+    out[1] = std::clamp(in[1], 0.0f, 1.0f);
+    out[2] = sanitize_terra_water(in[2]);
+    return true;
+}
+
+// P1-39: Track beamed abduction candidates across ticks because cAbductToolStrategy::OnHit only
+// attaches cSpaceGameBehaviorAbducted (0x114242E6), which removes the target 1-3s later upon
+// reaching the UFO. Preserves initial ground position so partners' find_object(noun, pos, 10m) hits.
+struct AbductCandidate {
+    uintptr_t ptr = 0;
+    uint32_t serial = 0;
+    uint32_t pid = 0;
+    uint32_t epoch = 0;
+    uint32_t noun = 0;
+    float pos[3] = {};
+    double started_at = 0.0;
+    double last_beam_at = 0.0;
+};
+
+struct AbductTracker {
+    static constexpr size_t kMaxEntries = 32;
+    static constexpr double kCompleteGraceSecs = 1.0;
+    static constexpr double kReleaseGraceSecs = 0.75;
+    static constexpr double kMaxTrackSecs = 15.0;
+
+    std::vector<AbductCandidate> entries;
+
+    void clear() { entries.clear(); }
+
+    void note(uintptr_t ptr, uint32_t serial, uint32_t pid, uint32_t epoch, uint32_t noun, const float pos[3],
+              double now)
+    {
+        if (!ptr || !pid || !noun || !pos)
+            return;
+        for (auto& e : entries) {
+            if (e.ptr == ptr && e.serial == serial && e.pid == pid && e.epoch == epoch) {
+                e.last_beam_at = now; // keep original ground pos while target ascends in the beam
+                return;
+            }
+        }
+        if (entries.size() >= kMaxEntries)
+            entries.erase(entries.begin());
+        AbductCandidate c;
+        c.ptr = ptr;
+        c.serial = serial;
+        c.pid = pid;
+        c.epoch = epoch;
+        c.noun = noun;
+        c.pos[0] = pos[0];
+        c.pos[1] = pos[1];
+        c.pos[2] = pos[2];
+        c.started_at = now;
+        c.last_beam_at = now;
+        entries.push_back(c);
+    }
+
+    template <class IsAliveFn, class IsBeamedFn, class EmitFn>
+    void step(uint32_t cur_pid, uint32_t cur_epoch, double now, IsAliveFn&& is_alive, IsBeamedFn&& is_beamed,
+              EmitFn&& emit)
+    {
+        if (!cur_pid || !cur_epoch) {
+            entries.clear();
+            return;
+        }
+        for (auto it = entries.begin(); it != entries.end();) {
+            if (it->pid != cur_pid || it->epoch != cur_epoch) {
+                it = entries.erase(it);
+                continue;
+            }
+            if (!is_alive(*it)) {
+                if ((now - it->last_beam_at) <= kCompleteGraceSecs && (now - it->started_at) <= kMaxTrackSecs)
+                    emit(*it);
+                it = entries.erase(it);
+                continue;
+            }
+            if (is_beamed(*it))
+                it->last_beam_at = now;
+            if ((now - it->last_beam_at) > kReleaseGraceSecs || (now - it->started_at) > kMaxTrackSecs) {
+                it = entries.erase(it);
+                continue;
+            }
+            ++it;
+        }
+    }
+};
+
+// P1-40: TryPeaceOffer calls ClearEvents, SetWarFlag20(emp, 0), MakeContact(1). When MakeContact(1)
+// immediately follows a queued W_RESET state for the same empire, fold recontact into W_RESET_RECONTACT
+// instead of emitting a spurious first-contact K_CONTACT.
+inline constexpr bool should_merge_peace_recontact(uint8_t prev_kind, uint32_t prev_what, uint32_t prev_npc,
+                                                   uint8_t state_kind, uint32_t reset_what, uint32_t npc,
+                                                   int contact_arg)
+{
+    return contact_arg == 1 && prev_kind == state_kind && prev_what == reset_what && prev_npc == npc && npc != 0u;
+}
+
+// P1-41: Wait for {scenario_id, 0x366A930D, group} to be locally installed before calling
+// cMission::Accept so InitAdventure -> PickRandomAsset never silently substitutes a random adventure.
+enum class PendingAdvAction : uint8_t { Accept = 0, Wait, DropMissing };
+
+inline constexpr PendingAdvAction classify_pending_adv_mission(bool local_installed, double age_secs,
+                                                               double max_wait_secs = 20.0)
+{
+    if (local_installed)
+        return PendingAdvAction::Accept;
+    return age_secs < max_wait_secs ? PendingAdvAction::Wait : PendingAdvAction::DropMissing;
+}
+
+// P1-42: Validate Monolith placement coordinates and deduplicate cPlanetRecord::mPlanetObjects (+0x134)
+// entries (stride 0x2C, flags byte at +0x28 has bit 7 = 0x80 for eToolObjectFlags(7) Monolith).
+inline bool is_valid_monolith_pos(const float pos[3])
+{
+    if (!pos || !std::isfinite(pos[0]) || !std::isfinite(pos[1]) || !std::isfinite(pos[2]))
+        return false;
+    float p2 = pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2];
+    return std::isfinite(p2) && p2 >= 1.0f;
+}
+
+inline bool has_monolith_planet_obj(const uint8_t* begin, const uint8_t* end, const float pos[3],
+                                    float radius = 2.0f)
+{
+    if (!begin || !end || end <= begin || ((size_t)(end - begin) % 0x2Cu) != 0 || !is_valid_monolith_pos(pos))
+        return false;
+    float r2 = radius * radius;
+    for (const uint8_t* p = begin; p + 0x2C <= end; p += 0x2C) {
+        if ((p[0x28] & 0x80u) == 0)
+            continue;
+        float ox = 0.0f, oy = 0.0f, oz = 0.0f;
+        std::memcpy(&ox, p + 0x04, 4);
+        std::memcpy(&oy, p + 0x08, 4);
+        std::memcpy(&oz, p + 0x0C, 4);
+        float dx = ox - pos[0], dy = oy - pos[1], dz = oz - pos[2];
+        if (dx * dx + dy * dy + dz * dz <= r2)
+            return true;
+    }
+    return false;
+}
+
+// P2-07: SpaceTeleportTo (EP1 0x010228C0) pre-credits +GetTravelCharge() before TravelToStarCharge
+// (EP1 0x01002040), which aborts without deducting -cost if pauseBits & 1 or cur == target.
+enum class TeleportPreflight : uint8_t { Ok = 0, Paused, SameStar };
+
+inline constexpr TeleportPreflight check_teleport_preflight(bool paused, bool same_star)
+{
+    if (paused)
+        return TeleportPreflight::Paused;
+    if (same_star)
+        return TeleportPreflight::SameStar;
+    return TeleportPreflight::Ok;
+}
+
 } // namespace spacelogic

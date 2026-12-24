@@ -67,13 +67,18 @@ enum Kind : uint8_t {
 // Rec::flags besides war / alliance: the two levels of a first contact (cPlayer flags, see contact_flags)
 constexpr uint32_t kMet = 0x10;       // cPlayer 0x20: met (cEmpire_MakeContact, arriving at its star)
 constexpr uint32_t kContacted = 0x20; // cPlayer 0x02: contacted (cEmpire_SetContactedByPlayer, the first-contact talk)
-enum What : uint8_t { W_WAR = 1, W_ALLY = 2, W_PEACE = 3, W_BREAK = 4 };
+enum What : uint8_t { W_WAR = 1, W_ALLY = 2, W_PEACE = 3, W_BREAK = 4, W_RESET = 5, W_RESET_RECONTACT = 6 };
+// Verified EP1 VA (SporebinEP1/SporeApp.exe dc04aee5, rebased via H->rebase in init):
+// cPlayer::SetWarFlag20(int empireId, char value) = 0x00C7BDC0 (thiscall void(void*, uint32_t, uint8_t), ret 8;
+// clears/sets bit 0x20 in cPlayer+0x11D8 mPlayerSpecificEmpireData; called at 0x0102D041 in TryPeaceOffer).
+constexpr uintptr_t kEP1_Player_SetWarFlag20 = 0x00C7BDC0u;
 
 template <typename T>
 static T& F(void* p, uintptr_t off) { return *(T*)((uint8_t*)p + off); }
 
 static uintptr_t a_RelGet, a_Apply, a_ApplyEv, a_War, a_Ally, a_Peace, a_Break, a_Reset, a_Calc, a_EvIndex,
     a_StarMgr, a_GetEmpire, a_StarRec, a_GetPlanetRec, a_Contact, a_Spoken, a_NounMgr, a_PlayerEmpire, a_PlayerPol,
+    a_PlayerSetFlag20,
     a_StartTribute, a_ClearTribute, a_ClearTributePayRet, a_ExpireTribute, a_GetHomeStar, a_RequireHomePlanet, a_GetPlanetID,
     a_CommGet, a_CommRemove, a_CommCreate8, a_CommAction, a_CommClose, a_MsgMgrGet,
     a_TransferStar, a_BuyStar, a_TrEstablish, a_TrCancel, a_TrSetProgress, a_HireAttack;
@@ -110,8 +115,10 @@ CALL_GUARD("space_diplomacy.applying_raid", g_applying_raid);
 
 using ApplyEv_t = float(SK_THISCALL*)(void*, void*, uint32_t, uint32_t, uint32_t, float);
 using State_t = void(SK_THISCALL*)(void*, void*, void*);
+using Reset_t = void(SK_THISCALL*)(void*, uint32_t, uint32_t);
 static ApplyEv_t o_ApplyEv;
 static State_t o_War, o_Ally, o_Peace, o_Break;
+static Reset_t o_Reset;
 using Contact_t = void(SK_THISCALL*)(void*, int);
 static Contact_t o_Contact;
 using Spoken_t = void(SK_THISCALL*)(void*);
@@ -163,7 +170,7 @@ static double g_last_snap;
 // wall clock (the feature tick does not run while the game is paused, e.g. with the co-op window open)
 static double now_s() { return H->time_seconds(); }
 static bool g_was_space, g_ask_pending;
-static uint32_t g_sent_contact, g_got_contact;
+static uint32_t g_sent_contact, g_got_contact, g_sent_reset, g_got_reset;
 static uint32_t g_sent_ev, g_sent_state, g_got_ev, g_got_state, g_snaps_sent, g_snaps_got, g_fixed, g_unknown,
     g_skipped_rivals;
 // BUG-0544: a partner's changes that arrive while this game is out of Space (an editor, an adventure
@@ -496,7 +503,10 @@ static void undo_racing_tribute_refusal(uint32_t npc)
     });
     if (!removed)
         return;
-    thiscall<void>(a_Reset, mgr, npc, mp);
+    if (o_Reset)
+        o_Reset(mgr, npc, mp);
+    else
+        thiscall<void>(a_Reset, mgr, npc, mp);
     r = record(npc, mp);
     if (r) {
         for (const auto& p : kept) {
@@ -931,6 +941,25 @@ static void SK_THISCALL h_Break(void* m, void* a, void* b)
     state_hook(o_Break, W_BREAK, m, a, b);
 }
 
+// P1-40: Hook cRelationshipManager::ResetRelationship (ClearEvents, EP1 0x00D05870, called by
+// TryPeaceOffer 0x0102D02B and surrender truce 0x0102EE69) so Guest-bought peace clears war hatred
+// events on Host instead of reverting on Host's next K_SNAP.
+static void SK_THISCALL h_Reset(void* mgr, uint32_t a, uint32_t b)
+{
+    uint32_t me = my_pol();
+    bool watch = !g_applying && g_depth == 0 && sharing() && spaceext::in_space() && mgr == rel_mgr() &&
+                 is_empire(me) && ((a == me) != (b == me));
+    {
+        callguard::Depth d(g_depth);
+        o_Reset(mgr, a, b);
+    }
+    if (!watch)
+        return;
+    uint32_t npc = (a == me) ? b : a;
+    if (is_empire(npc) && !local_mirror(npc))
+        g_out.push_back({K_STATE, npc, (uint8_t)(a == me), W_RESET, 0, {}});
+}
+
 // first contact with an empire (arriving at its star, landing on its planet, ...)
 static void SK_THISCALL h_Contact(void* empire, int arg)
 {
@@ -942,7 +971,13 @@ static void SK_THISCALL h_Contact(void* empire, int arg)
         o_Contact(empire, arg);
     }
     if (watch && contacted(pol) && !local_mirror(pol)) {
-        g_out.push_back({K_CONTACT, pol, 0, kMet, 0, {}});
+        // P1-40: TryPeaceOffer clears cPlayer flag 0x20 and calls MakeContact(1) right after ClearEvents.
+        // Fold recontact into the preceding W_RESET instead of emitting a spurious first-contact K_CONTACT.
+        if (!g_out.empty() && spacelogic::should_merge_peace_recontact(g_out.back().kind, g_out.back().ev,
+                                                                       g_out.back().npc, K_STATE, W_RESET, pol, arg))
+            g_out.back().ev = W_RESET_RECONTACT;
+        else
+            g_out.push_back({K_CONTACT, pol, 0, kMet, 0, {}});
     }
 }
 
@@ -1001,8 +1036,46 @@ static void apply_event(uint8_t from, const Out& m)
         tell(spaceext::name_of(from), m.npc, m.ev, m.name);
 }
 
+static void apply_reset(uint8_t from, const Out& m, bool recontact)
+{
+    void* mgr = rel_mgr();
+    uint32_t me = my_pol();
+    void* e = empire_of(m.npc);
+    if (local_mirror(m.npc))
+        return;
+    if (!mgr || !e || (!o_Reset && !a_Reset)) {
+        g_unknown++;
+        log_line("reset for an unknown empire");
+        return;
+    }
+    uint32_t a = m.first ? me : m.npc, b = m.first ? m.npc : me;
+    if (o_Reset)
+        o_Reset(mgr, a, b);
+    else
+        thiscall<void>(a_Reset, mgr, a, b);
+    if (recontact) {
+        void* nm = a_NounMgr ? cdecl_call<void*>(a_NounMgr) : nullptr;
+        void* pl = nm && skg::readable(nm, 0x78) ? F<void*>(nm, 0x74) : nullptr;
+        if (pl && a_PlayerSetFlag20)
+            thiscall<void>(a_PlayerSetFlag20, pl, m.npc, (uint8_t)0);
+        if (o_Contact)
+            o_Contact(e, 1); // re-sets cPlayer bit 0x20 and restores baseline personality modifiers
+    }
+    if (a_Calc)
+        thiscall<float>(a_Calc, mgr, m.npc, me, 0);
+    g_got_reset++;
+    char buf[160];
+    snprintf(buf, sizeof buf, "got reset%s from %s for %08X '%s' -> rel=%.2f", recontact ? "+recontact" : "",
+             spaceext::name_of(from).c_str(), m.npc, empire_name(e).c_str(), relation(m.npc));
+    log_line(buf);
+}
+
 static void apply_state(uint8_t from, const Out& m)
 {
+    if (m.ev == W_RESET || m.ev == W_RESET_RECONTACT) {
+        apply_reset(from, m, m.ev == W_RESET_RECONTACT);
+        return;
+    }
     void* e = empire_of(m.npc);
     if (local_mirror(m.npc))
         return;
@@ -1141,8 +1214,11 @@ static bool reconcile(const Rec& h, bool asked)
     bool same = r && mine.size() == h.ev.size();
     for (size_t i = 0; same && i < mine.size(); i++)
         same = mine[i].first == h.ev[i].first && std::fabs(mine[i].second - h.ev[i].second) < 1e-3f;
-    if (!same && (r || !h.ev.empty()) && a_Reset && a_EvIndex) {
-        thiscall<void>(a_Reset, mgr, h.npc, mp); // creates the record if needed, clears its events
+    if (!same && (r || !h.ev.empty()) && (o_Reset || a_Reset) && a_EvIndex) {
+        if (o_Reset)
+            o_Reset(mgr, h.npc, mp); // creates the record if needed, clears its events
+        else
+            thiscall<void>(a_Reset, mgr, h.npc, mp);
         r = record(h.npc, mp);
         if (r) {
             for (auto& p : h.ev) {
@@ -1364,7 +1440,7 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
             m = Out{kind, e.npc, e.first, e.ev, e.scale, std::move(e.name)};
         } else {
             wire::space_diplomacy::State st;
-            if (!st.read(r) || st.what < W_WAR || st.what > W_BREAK)
+            if (!st.read(r) || st.what < W_WAR || st.what > W_RESET_RECONTACT)
                 return;
             // GD-47 (BUG-1814): enforce Host-only War declarations and Alliance breaks in Space Together.
             if (origin != 0 && ((st.what == W_WAR && st.first != 0) || st.what == W_BREAK))
@@ -1584,7 +1660,10 @@ static void tick(double now)
             g_tribute_tx++;
         } else {
             wire::space_diplomacy::State{m.npc, m.first, (uint8_t)m.ev, name_of_pol(m.npc)}.write(w);
-            g_sent_state++;
+            if (m.ev == W_RESET || m.ev == W_RESET_RECONTACT)
+                g_sent_reset++;
+            else
+                g_sent_state++;
         }
         spaceext::send(m.kind, w);
         g_recent[m.npc] = now_s(); // a host table sent before this arrives there must not undo it
@@ -1663,11 +1742,11 @@ static std::string status()
 {
     char b[560];
     snprintf(b, sizeof b,
-             "diplomacy: %s sent ev=%u state=%u contact=%u got ev=%u state=%u contact=%u snaps sent=%u got=%u fixed=%u"
+             "diplomacy: %s sent ev=%u state=%u reset=%u contact=%u got ev=%u state=%u reset=%u contact=%u snaps sent=%u got=%u fixed=%u"
              " unknown=%u rivals_skipped=%u kept_away=%u dropped_away=%u tribute tx=%u rx=%u supp=%u undone=%u noop_clr=%u"
              " mirror_breaks_blocked=%u attitude_skipped=%u",
-             a_ApplyEv && o_ApplyEv ? "on" : "no hooks", g_sent_ev, g_sent_state, g_sent_contact, g_got_ev, g_got_state,
-             g_got_contact, g_snaps_sent,
+             a_ApplyEv && o_ApplyEv ? "on" : "no hooks", g_sent_ev, g_sent_state, g_sent_reset, g_sent_contact, g_got_ev,
+             g_got_state, g_got_reset, g_got_contact, g_snaps_sent,
              g_snaps_got, g_fixed, g_unknown, g_skipped_rivals, (unsigned)(g_kept_away ? g_in.size() : 0), g_dropped_away,
              g_tribute_tx, g_tribute_rx, g_tribute_suppressed, g_tribute_undone, g_tribute_noop_clears,
              g_mirror_breaks_blocked, g_mirror_attitude_skipped);
@@ -1839,6 +1918,7 @@ static bool init(const SkHost* h, SkMod* m)
     a_Contact = S("SporeCoop::cEmpire_MakeContact");
     a_Spoken = S("SporeCoop::cEmpire_SetContactedByPlayer");
     a_NounMgr = S("Simulator::cGameNounManager::Get");
+    a_PlayerSetFlag20 = H->rebase(kEP1_Player_SetWarFlag20);
     a_StartTribute = S("SporeCoop::cEmpire_StartTributeTimer");
     a_ClearTribute = S("SporeCoop::cEmpire_ClearTributeDemand");
     a_ClearTributePayRet = S("SporeCoop::cEmpire_ClearTributeDemand_PayRet");
@@ -1866,6 +1946,8 @@ static bool init(const SkHost* h, SkMod* m)
     ok = H->hook_create(M, (void*)a_Ally, (void*)h_Ally, (void**)&o_Ally) == 0 && ok;
     ok = H->hook_create(M, (void*)a_Peace, (void*)h_Peace, (void**)&o_Peace) == 0 && ok;
     ok = H->hook_create(M, (void*)a_Break, (void*)h_Break, (void**)&o_Break) == 0 && ok;
+    if (a_Reset)
+        ok = H->hook_create(M, (void*)a_Reset, (void*)h_Reset, (void**)&o_Reset) == 0 && ok;
     if (a_Contact && a_NounMgr) // optional: without it first contacts arrive with the host's table only
         ok = H->hook_create(M, (void*)a_Contact, (void*)h_Contact, (void**)&o_Contact) == 0 && ok;
     if (a_Spoken && a_NounMgr)

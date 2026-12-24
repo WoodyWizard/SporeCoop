@@ -161,17 +161,31 @@ std::string travel_to_star(uint32_t star)
     return travel_to(star);
 }
 
+// P2-07: Verified in TravelToStarCharge (EP1 0x0100205F..0x01002068): checks
+// cGameTimeManager::Get() +0x48 bit 0 (pauseBits & 1) and aborts without deducting -cost.
+static bool is_game_paused()
+{
+    static uintptr_t time_mgr = H->sym("Simulator::cGameTimeManager::Get");
+    if (!time_mgr)
+        return false;
+    void* tm = cdecl_call<void*>(time_mgr);
+    return tm && skg::readable(tm, 0x4C) && (F<uint8_t>(tm, 0x48) & 1u) != 0;
+}
+
 // BUG-0063: a click on a partner flying in the galaxy view teleports the ship next to it
 // (SpaceTeleportTo); it went past the disabled check and spent energy (TravelToStar; with none
 // left it damages the ship). The same guards and energy refund as travel_to.
+// P2-07: Also guard on !paused and rec != active_rec so SpaceTeleportTo never pre-credits free
+// Sporebucks when TravelToStarCharge aborts early.
 std::string teleport_in_galaxy(uint32_t star)
 {
-    static uintptr_t teleport = H->sym("Simulator::SpaceTeleportTo");
+    static uintptr_t teleport = H->sym("Simulator::SpaceTeleportTo"),
+                     active_rec = H->sym("Simulator::GetActiveStarRecord");
     if (!in_space())
         return "not in space";
     if (g_down)
         return "the ship is disabled";
-    if (!teleport || !a_Context)
+    if (!teleport || !a_Context || !active_rec)
         return "symbols missing";
     void* u = my_ufo();
     if ((u && F<uint32_t>(u, kCinematic)) || cinematic_playing())
@@ -181,6 +195,11 @@ std::string teleport_in_galaxy(uint32_t star)
     void* rec = star_record(star);
     if (!rec)
         return "no star record";
+    auto pre = spacelogic::check_teleport_preflight(is_game_paused(), rec == cdecl_call<void*>(active_rec));
+    if (pre == spacelogic::TeleportPreflight::Paused)
+        return "the game is paused";
+    if (pre == spacelogic::TeleportPreflight::SameStar)
+        return "already at that star";
     float energy = F<float>(u, 0x7F4);
     F<float>(u, 0x7F4) = std::max(energy, F<float>(u, 0x7F8));
     cdecl_call<void>(teleport, rec);
@@ -258,6 +277,10 @@ std::string travel_to(uint32_t star, bool force)
     if (!a_ModeSpace || !a_EnterSystem || !a_LeavePlanet || !a_Context || !a_StarMgr || !a_GetStarRecord ||
         !to_galaxy || !teleport || !active_rec)
         return "symbols missing";
+    // P2-07: Never call SpaceTeleportTo while paused (TravelToStarCharge aborts on pauseBits & 1
+    // after SpaceTeleportTo has already pre-credited +GetTravelCharge() Sporebucks).
+    if (is_game_paused())
+        return "the game is paused";
     void* u = my_ufo();
     // leaving the planet while the respawn caption still plays destroys the planet object its end
     // handler uses: the next cinematic end faults and the ship is never respawned (docs/re/space.md 7.2)
@@ -302,6 +325,18 @@ std::string travel_to(uint32_t star, bool force)
     if (ctx != 2) {
         g_galaxy_pass_until = 0; // BUG-0095: no galaxy pass, so no skip left for the player's own zoom-out
         return "can't reach the galaxy view";
+    }
+    // P2-07: Re-verify pause state and target star immediately before SpaceTeleportTo in case
+    // LeavePlanet / SystemToGalaxy triggered a pause gate.
+    auto pre = spacelogic::check_teleport_preflight(is_game_paused(), rec == cdecl_call<void*>(active_rec));
+    if (pre == spacelogic::TeleportPreflight::Paused) {
+        g_galaxy_pass_until = 0;
+        return "the game is paused";
+    }
+    if (pre == spacelogic::TeleportPreflight::SameStar) {
+        thiscall<void>(a_EnterSystem, mode);
+        g_jumps++;
+        return "";
     }
     // the flight costs energy (cSimulatorPlayerUFO::TravelToStar; with none left it damages the
     // ship): the co-op jump is free, so the energy is put back afterwards

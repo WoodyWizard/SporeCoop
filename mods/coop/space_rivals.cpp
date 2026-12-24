@@ -1350,14 +1350,14 @@ static void ensure_city_count(void* rec, uint32_t pol, uint16_t want)
     for (size_t i = 0; i < cities.size() && i < want; i++)
         sanitize_city_pose(cities[i], i);
     if (cities.size() > want) {
-        // cCityData (0xC4, docs/re/space.md#space-colony-cities) is a plain struct with no vtable (pos at +0x00),
-        // so never vcall Release on it: shrink end pointer, clear tail slots, and recompute civ turret/building sums.
+        // P2-11: cCityData (0xC4, no vtable) owns heap EASTL vectors (+0x7C/+0x90/+0xA4) and string16s
+        // (+0x40/+0x50); destroy and free truncated tail entries via spaceallies::free_city_data before
+        // nulling slots and shrinking civ+0x40.
         void** b = F<void**>(civ, 0x3C);
         void** e = F<void**>(civ, 0x40);
         if (b && e > b && (size_t)(e - b) == cities.size()) {
-            for (size_t i = want; i < cities.size(); i++)
-                b[i] = nullptr;
-            F<void**>(civ, 0x40) = b + want;
+            size_t kept = spaceallies::shrink_city_ptrs(b, cities.size(), want, spaceallies::free_city_data);
+            F<void**>(civ, 0x40) = b + kept;
             recompute_civ_city_totals(civ);
         }
         return;
