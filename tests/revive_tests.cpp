@@ -355,6 +355,31 @@ int main()
         CHECK(rescue_readiness(true, 0, true, 120.f, true) == RescueReadiness::PartnerInEditor);
         CHECK(rescue_readiness(true, 0, true, 20.f, true) == RescueReadiness::Ready); // nearby non-editor partner wins
     }
+    // pass2 #15, #16, P2 #5: sea monster hatchling respawn, interrupted watch expiry/resume peer check, HP damage types
+    {
+        CHECK(sea_monster_respawned(0x800u, false, 1));
+        CHECK(sea_monster_respawned(0x800u, true, 0));
+        CHECK(sea_monster_respawned(0u, false, 0)); // adult became hatchling
+        CHECK(!sea_monster_respawned(0u, true, 0)); // was already baby
+        CHECK(!sea_monster_respawned(0u, false, 1));
+
+        Watch w{7, true, 100.0, -1.0, false, {"s:guest", 9, true}};
+        w.lose_state();
+        CHECK(!w.resume(7, "s:guest", 9, 105.0, false)); // absent peer must NOT reactivate
+        CHECK(w.interrupted && !w.active);
+        CHECK(!interrupted_expired(w, 159.0, kWindowS));
+        CHECK(interrupted_expired(w, 160.0, kWindowS));
+        w.gave_up = true;
+        CHECK(interrupted_expired(w, 105.0, kWindowS));
+        w.gave_up = false;
+        CHECK(w.resume(7, "s:guest", 9, 105.0, true)); // present peer resumes cleanly
+        CHECK(w.active && !w.interrupted);
+
+        for (int t : {3, 4, 10, 11, 12, 14, 15, 16})
+            CHECK(!is_hp_damage_type(t));
+        for (int t : {-1, 0, 1, 2, 5, 6, 7, 8, 9, 13})
+            CHECK(is_hp_damage_type(t));
+    }
     printf("revive_tests: %s\n", g_fail ? "FAIL" : "ok");
     return g_fail ? 1 : 0;
 }

@@ -15,6 +15,7 @@
 #include "revive.h"
 #include "revive_logic.h"
 #include "settings.h"
+#include "sporekit_game.hpp"
 #include "trace.h"
 
 namespace coop_core {
@@ -151,10 +152,17 @@ static std::string nearest_partner(void* avatar, float max_dist, float* out_dist
 
 // the pack rescue first, the revive after it (WP-R1, BUG-1472; owner question 4 of docs/plan-0.7.17.md, provisional:
 // the order of revive_logic.h catch_hit)
-float on_own_damage(void* avatar, float damage)
+float on_own_damage(void* avatar, float damage, int damage_type)
 {
     if (!avatar || damage <= 0 || !game::in_creature_stage())
         return damage;
+    if (!revive::is_hp_damage_type(damage_type))
+        return damage;
+    if (game::cinematic_playing() || game::is_dead(avatar))
+        return damage;
+    if (skg::readable((const uint8_t*)avatar + game::kCombatOff + 0x34, 4) &&
+        skg::field<int>(avatar, game::kCombatOff + 0x34) == 2)
+        return damage; // mDamageState == 2: already dead
     if (revive::guard(avatar, damage)) // down, or just revived: no hit lands (creature.revive_hold)
         return damage;
     if (H)
@@ -169,7 +177,10 @@ float on_own_damage(void* avatar, float damage)
 bool pack_rescue(void* avatar, float& damage)
 {
     if (!g_on || !avatar || damage <= 0 || !game::in_creature_stage() || !settings::on(settings::kPackRescue) ||
-        creature_rivals::active() || revive::pvp_damage_now())
+        creature_rivals::active() || revive::pvp_damage_now() || game::cinematic_playing() || game::is_dead(avatar))
+        return false;
+    if (skg::readable((const uint8_t*)avatar + game::kCombatOff + 0x34, 4) &&
+        skg::field<int>(avatar, game::kCombatOff + 0x34) == 2)
         return false;
     float hp = game::health(avatar);
     if (hp <= 0 || hp - damage > 0)

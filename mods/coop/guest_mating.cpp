@@ -30,7 +30,8 @@ constexpr double kRequestWait = 8.0; // s for the game's request after the messa
 
 static double g_since = -1, g_near_since = -1, g_sent_at = -1;
 static int g_sent; // messages sent in this mating action
-static uint32_t g_ended, g_ended_far; // tests (coop.cocoon)
+static uint32_t g_prev_mode = 0;
+static uint32_t g_ended, g_ended_far, g_bt_exits; // tests (coop.cocoon)
 
 static uint32_t avatar_node(void* av)
 {
@@ -40,19 +41,47 @@ static uint32_t avatar_node(void* av)
     return br && skg::readable(br + 0x1D8, 4) ? *(uint32_t*)(br + 0x1D8) : 0;
 }
 
+static void exit_mating_bt(void*)
+{
+    if (game::mode_id() != modes::kCreature)
+        return;
+    void* av = game::avatar();
+    if (!av)
+        return;
+    const uint32_t node = avatar_node(av);
+    if (node == kMating || node == kMatingAtNest) {
+        game::exit_bt(av);
+        g_bt_exits++;
+        LOG("guest mating: exited stuck avatar mating BT 0x%08X (VA-P1-23)", node);
+    }
+}
+
 static void send_done(void*)
 {
     if (!g_creature_game || !o_CreatureGameMsg || game::mode_id() != modes::kCreature)
         return;
     bool r = o_CreatureGameMsg(g_creature_game, kMatingDone, nullptr);
     LOG("guest mating: the creature game's mating-done message 0x%08X -> %d (BUG-1305)", kMatingDone, (int)r);
+    // VA-P1-23: NotifyWantToGoToEditor(1) arms the timer without requiring kMating; exit BT cleanly so a refused
+    // or rerouted own-editor transition never leaves the avatar stuck in kMating / heart loop.
+    exit_mating_bt(nullptr);
 }
 
 void guest_mating_tick(double now)
 {
+    const bool returned_from_editor =
+        g_mode == modes::kCreature && (g_prev_mode == modes::kEditor || g_prev_mode == modes::kEdit);
+    g_prev_mode = g_mode;
     void* av = g_mode == modes::kCreature ? game::avatar() : nullptr;
     const uint32_t node = av ? avatar_node(av) : 0;
     const bool mating = node == kMating || node == kMatingAtNest;
+    if (returned_from_editor && mating && g_guest_mating_fix && g_sess.role() == net::Role::Client &&
+        g_sess.connected()) {
+        g_since = g_near_since = g_sent_at = -1;
+        g_sent = 0;
+        H->run_outside_frame(exit_mating_bt, nullptr);
+        return;
+    }
     if (!g_guest_mating_fix || !mating || revive::down() || g_sess.role() != net::Role::Client || !g_sess.connected()) {
         g_since = g_near_since = g_sent_at = -1;
         g_sent = 0;
@@ -71,7 +100,16 @@ void guest_mating_tick(double now)
     } else
         g_near_since = -1;
     const bool met = g_near_since >= 0 && now - g_near_since >= kNearFor;
-    if (g_sent >= 2 || (g_sent == 1 && now - g_sent_at < kRequestWait) || (!met && now - g_since < kStall))
+    if (g_sent >= 2) {
+        if (g_sent_at >= 0 && now - g_sent_at >= kRequestWait) {
+            // Refused or timed out after retries: exit kMating so hearts/editor loop never stick.
+            g_sent = 0;
+            g_since = g_near_since = g_sent_at = -1;
+            H->run_outside_frame(exit_mating_bt, nullptr);
+        }
+        return;
+    }
+    if ((g_sent == 1 && now - g_sent_at < kRequestWait) || (!met && now - g_since < kStall))
         return;
     if (g_sent == 0) {
         g_ended++;
@@ -87,9 +125,10 @@ void guest_mating_tick(double now)
 
 std::string guest_mating_status()
 {
-    char b[160];
-    snprintf(b, sizeof b, "guest mating: fix=%d ended=%u ended_far=%u in_action=%.1f s sent=%d\n", (int)g_guest_mating_fix,
-             g_ended, g_ended_far, g_since >= 0 ? H->time_seconds() - g_since : 0.0, g_sent);
+    char b[180];
+    snprintf(b, sizeof b, "guest mating: fix=%d ended=%u ended_far=%u bt_exits=%u in_action=%.1f s sent=%d\n",
+             (int)g_guest_mating_fix, g_ended, g_ended_far, g_bt_exits,
+             g_since >= 0 ? H->time_seconds() - g_since : 0.0, g_sent);
     return b;
 }
 

@@ -29,6 +29,8 @@
 #include "editor_depth_logic.h"
 #define PLAYER_RULES_PURE_HELPERS_ONLY
 #include "player_rules.h"
+#define NEST_PURE_HELPERS_ONLY
+#include "nest.h"
 
 static int g_fail = 0;
 #define CHECK(c)                                                         \
@@ -1398,6 +1400,83 @@ int main(int argc, char** argv)
         CHECK(player_rules::roar_should_skip_target(true, 0, 1, false, false, false));  // Neutral/Allied rival
         CHECK(!player_rules::roar_should_skip_target(true, 0, 1, false, false, true));  // War rival pack/family affected
         CHECK(!player_rules::roar_should_skip_target(true, 0, 255, false, false, false)); // wild NPC affected
+
+        // VA-P1-29: Same-species skip must NOT spare War rival family/packmates in Creature Rivals
+        CHECK(!player_rules::roar_skip_by_same_species(true, 1, true, 0xABCDu, 0xABCDu));
+        CHECK(player_rules::roar_skip_by_same_species(true, 1, false, 0xABCDu, 0xABCDu));
+        CHECK(player_rules::roar_skip_by_same_species(false, 255, false, 0xABCDu, 0xABCDu));
+        CHECK(!player_rules::roar_skip_by_same_species(false, 255, false, 0xABCDu, 0x1234u));
+    }
+    // VA-P1-28 & VA-P2-08: Rivals friendly override & CreatureStage_CreatureObjContact validation
+    {
+        CHECK(player_rules::rivals_friendly_override(1, 1, false));
+        CHECK(player_rules::rivals_friendly_override(1, 0, true));
+        CHECK(!player_rules::rivals_friendly_override(1, 0, false));
+
+        constexpr uint32_t kFruit = 0x02C9CC91u, kOrn = 0x03A2511Eu, kRock = 0x02A8FB3Fu;
+        CHECK(player_rules::is_valid_throw_contact(kFruit, 0u, false, 6.f, 0.f, 0.f, 1.f, 0.f, 0.f));
+        CHECK(player_rules::is_valid_throw_contact(kOrn, 2u, false, 6.f, 0.f, 0.f, 1.f, 0.f, 0.f));
+        CHECK(!player_rules::is_valid_throw_contact(kOrn, 6u, false, 6.f, 0.f, 0.f, 1.f, 0.f, 0.f)); // stick excluded
+        CHECK(!player_rules::is_valid_throw_contact(kRock, 0u, false, 6.f, 0.f, 0.f, 1.f, 0.f, 0.f)); // rock not stim
+        CHECK(!player_rules::is_valid_throw_contact(kFruit, 0u, true, 6.f, 0.f, 0.f, 1.f, 0.f, 0.f)); // dead victim
+        CHECK(!player_rules::is_valid_throw_contact(kFruit, 0u, false, 4.f, 0.f, 0.f, 1.f, 0.f, 0.f)); // vel^2 <= 25
+        CHECK(!player_rules::is_valid_throw_contact(kFruit, 0u, false, 6.f, 0.f, 0.f, -1.f, 0.f, 0.f)); // dot <= 0
+    }
+    // VA-P0-03, VA-P1-17, pass2 #25: savestrip filter, user posse dismiss, and GA party difficulty
+    {
+        CHECK(npc_logic::should_savestrip_creature(true, false, true, false, false, false, false, false));
+        CHECK(npc_logic::should_savestrip_creature(true, false, false, true, false, false, false, false));
+        CHECK(!npc_logic::should_savestrip_creature(true, false, false, false, false, false, false, false));
+        CHECK(npc_logic::should_savestrip_creature(false, true, false, false, true, false, false, false));
+        CHECK(npc_logic::should_savestrip_creature(false, true, false, false, false, true, false, false));
+        CHECK(npc_logic::should_savestrip_creature(false, true, false, false, false, false, true, false));
+        CHECK(npc_logic::should_savestrip_creature(false, true, false, false, false, false, false, true));
+        CHECK(!npc_logic::should_savestrip_creature(false, true, false, false, false, false, false, false));
+
+        CHECK(npc_logic::is_user_posse_dismiss(1u, 0u));
+        CHECK(!npc_logic::is_user_posse_dismiss(0u, 1u)); // RemoveOwner
+        CHECK(!npc_logic::is_user_posse_dismiss(0u, 0u));
+
+        CHECK(npc_logic::ga_npc_damage_percent(true, true, 4, 4) == 100);  // Space Rivals suppressed
+        CHECK(npc_logic::ga_npc_damage_percent(false, true, 4, 1) == 100); // solo captain in GA suppressed
+        CHECK(npc_logic::ga_npc_damage_percent(false, false, 3, 4) == 100); // party_tuning off
+        CHECK(npc_logic::ga_npc_damage_percent(false, true, 4, 2) == 125); // 2p auto
+        CHECK(npc_logic::ga_npc_damage_percent(false, true, 4, 3) == 150); // 3p auto
+        CHECK(npc_logic::ga_npc_damage_percent(false, true, 4, 4) == 175); // 4p auto
+        CHECK(npc_logic::ga_npc_damage_percent(false, true, 3, 2) == 200); // fixed 200%
+    }
+    // pass2 P0 #1 & #13 (nest.h): avatar-hatching egg filter, live/eatable states, crack sync & attacker-scoped protection
+    {
+        CHECK(nest::is_avatar_hatching_egg(true, 6));
+        CHECK(nest::is_avatar_hatching_egg(false, 5));
+        CHECK(!nest::is_avatar_hatching_egg(false, 6));
+        CHECK(!nest::is_avatar_hatching_egg(false, 0));
+
+        CHECK(nest::is_live_eatable_egg_state(0));
+        CHECK(nest::is_live_eatable_egg_state(1));
+        CHECK(nest::is_live_eatable_egg_state(2));
+        CHECK(nest::is_live_eatable_egg_state(6));
+        CHECK(!nest::is_live_eatable_egg_state(3)); // hatched
+        CHECK(!nest::is_live_eatable_egg_state(4)); // eaten
+        CHECK(!nest::is_live_eatable_egg_state(5)); // avatar hatching rejected!
+
+        CHECK(nest::is_egg_crack_or_eat_state(1));
+        CHECK(nest::is_egg_crack_or_eat_state(2));
+        CHECK(nest::is_egg_crack_or_eat_state(4));
+        CHECK(!nest::is_egg_crack_or_eat_state(0));
+        CHECK(!nest::is_egg_crack_or_eat_state(3));
+        CHECK(!nest::is_egg_crack_or_eat_state(5));
+        CHECK(!nest::is_egg_crack_or_eat_state(6));
+
+        CHECK(nest::is_syncable_egg_state_change(6, 1));
+        CHECK(nest::is_syncable_egg_state_change(1, 2));
+        CHECK(nest::is_syncable_egg_state_change(2, 4));
+        CHECK(!nest::is_syncable_egg_state_change(1, 1));
+        CHECK(!nest::is_syncable_egg_state_change(0, 6));
+
+        CHECK(nest::should_protect_egg_from_attacker(true, true));
+        CHECK(!nest::should_protect_egg_from_attacker(false, true)); // wild NPC allowed to raid egg
+        CHECK(!nest::should_protect_egg_from_attacker(true, false));
     }
     printf(g_fail ? "npc tests: %d FAILED\n" : "npc tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;

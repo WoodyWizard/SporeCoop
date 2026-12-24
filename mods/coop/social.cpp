@@ -770,7 +770,8 @@ COOP_FIX("social.undiscovered_rel", "BUG-1540", g_undiscovered_rel_fix,
 static uint32_t g_rel_materialized = 0;
 
 static void* find_species_creature(uint32_t inst);
-static bool apply_species_record_fallback(void* mgr, int event, const ResourceKey& k);
+static bool has_siren_song(void* c);
+static bool apply_species_record_fallback(void* mgr, int event, const ResourceKey& k, void* c = nullptr);
 
 static void SK_THISCALL h_RelEvent(void* mgr, int event, void* key, void* creature)
 {
@@ -801,15 +802,16 @@ static void SK_THISCALL h_RelEvent(void* mgr, int event, void* key, void* creatu
     if (game::in_creature_stage() && social_logic::apply_event_needs_herd(event) && creature &&
         skg::readable(creature, 0x1680) && game::herd_of(creature) == nullptr) {
         const uint32_t inst = key ? *(const uint32_t*)key : game::species_key(creature).instance;
+        const bool need_siren = (event == 3 && has_siren_song(creature));
         void* alt = inst ? find_species_creature(inst) : nullptr;
-        if (alt) {
+        if (alt && (!need_siren || has_siren_song(alt))) {
             creature = alt;
         } else {
             run_native = false;
             if (key) {
                 ResourceKey rk{};
                 memcpy(&rk, key, sizeof rk);
-                apply_species_record_fallback(mgr, event, rk);
+                apply_species_record_fallback(mgr, event, rk, creature);
             }
         }
     }
@@ -1988,29 +1990,30 @@ bool is_guest_engaged_proxy(void* c)
     return npc::proxy((uint16_t)g_engaged) == c;
 }
 
-static uint8_t guest_social_species_player(uint32_t sp_inst)
+static uint32_t guest_social_species_mask(uint32_t sp_inst)
 {
     if (!sp_inst || !is_host() || !C.sess || !C.sess->connected() || !game::in_creature_stage())
-        return 0;
+        return 0u;
     if (g_games.empty() && g_pre_holds.empty())
-        return 0;
+        return 0u;
     const double now = H ? H->time_seconds() : 0.0;
+    uint32_t mask = 0u;
     for (const auto& [k, g] : g_games) {
         if (g.finishing ? (now >= g.finish_until) : (now - g.last > kEngageTime))
             continue;
         void* hc = game::live(g.ref);
-        if (hc && game::species_instance(hc) == sp_inst)
-            return k.first;
+        if (hc && game::species_instance(hc) == sp_inst && k.first < 32u)
+            mask |= (1u << k.first);
     }
     for (const auto& [from, entry] : g_pre_holds) {
         const PreHold& ph = entry.second;
         if (now >= ph.until)
             continue;
         void* hc = game::live(ph.ref);
-        if (hc && game::species_instance(hc) == sp_inst)
-            return from;
+        if (hc && game::species_instance(hc) == sp_inst && from < 32u)
+            mask |= (1u << from);
     }
-    return 0;
+    return mask;
 }
 
 // P1-15: Verified EP1 cCreatureBase::CanHunt at VA 0x00C03010 (SporeBin 0x00C02EB0 + 0x160;
@@ -2045,14 +2048,16 @@ static uint8_t SK_THISCALL h_CanHunt(void* self, void* target)
         if (is_player_or_pack) {
             const uint8_t exact_player = guest_social_player_of(target);
             const bool exact = (exact_player != 0);
-            const uint8_t sp_player = exact ? exact_player : guest_social_species_player(game::species_instance(target));
+            const uint32_t sp_mask = (exact && exact_player < 32u)
+                                         ? (1u << exact_player)
+                                         : guest_social_species_mask(game::species_instance(target));
             uint8_t hunter_owner = 255;
             const bool crivals = creature_rivals::active();
             if (crivals) {
                 const uint8_t po = npc::pack_owner_of_creature(self);
                 hunter_owner = (po < rivals::kMaxPlayers) ? po : creature_rivals::creature_family_owner(self);
             }
-            if (social_logic::should_suppress_can_hunt(true, true, true, exact, sp_player, crivals, hunter_owner)) {
+            if (social_logic::should_suppress_can_hunt(true, true, true, exact, sp_mask, crivals, hunter_owner)) {
                 g_can_hunt_suppressed++;
                 return 0u;
             }
@@ -2158,7 +2163,8 @@ static bool can_impress_in_rivals(uint8_t player, void* c)
     if (sp == 0 || creature_rivals::is_species_extinct(sp))
         return false;
     int32_t rel = creature_rivals::player_species_relation(player, sp);
-    return !creature_rivals_logic::is_hostile_rel(rel) && !creature_rivals_logic::is_allied_rel(rel);
+    return (!creature_rivals_logic::is_hostile_rel(rel) || has_siren_song(c)) &&
+           !creature_rivals_logic::is_allied_rel(rel);
 }
 
 static int host_npc_relation(void* c, uint8_t from)
@@ -2349,9 +2355,11 @@ static void apply_success(uint8_t player, uint16_t id, bool recruit, uint16_t se
     const bool crivals = creature_rivals::active();
     int rel = crivals ? creature_rivals::player_species_relation(player, game::species_instance(c))
                       : ((a_RelGet && av) ? thiscall<int>(a_RelGet, mgr, key, c, av) : 0); // BUG-1673: null av guard
-    // BUG-1843: ApplyEvent(3) (0xBA4B44) silently no-ops when old_rel == 5 (hostile) without Siren Song;
-    // refuse instead of falsely claiming "Impressed!" while releasing a still-hostile creature.
-    if (!crivals && rel == 5 && !has_siren_song(c)) {
+    // BUG-1843 / VA-P1-24: ApplyEvent(3) (0xBA4B44) silently no-ops when old_rel == 5 (hostile) without Siren Song;
+    // in Rivals, hostile wild species also require Siren Song. Refuse instead of claiming a false impress.
+    const bool hostile_uncalmed = crivals ? (creature_rivals_logic::is_hostile_rel(rel) && !has_siren_song(c))
+                                          : (rel == 5 && !has_siren_song(c));
+    if (hostile_uncalmed) {
         release_finishing_game(player, id, false);
         g_refused++;
         send_result(id, player, false, 0, 0, seq);
@@ -2363,17 +2371,19 @@ static void apply_success(uint8_t player, uint16_t id, bool recruit, uint16_t se
     if (!rivals_handled) {
         // WP-H1 (BUG-1471): the impress event's species goal (its trait progress, the alliance) is this guest's act
         actor::Scope act(player);
-        // P0-08: guard game::herd_of(c) != nullptr before ApplyEvent(3) (EP1 0x00BA4B24 derefs mHerd+0x85);
-        // substitute a herd-attached sibling of the same species or fall back to direct record update.
-        void* rel_c = (skg::readable(c, 0x1680) && game::herd_of(c) != nullptr)
-                          ? c
-                          : find_species_creature(game::species_key(c).instance);
+        // P0-08 / VA-P1-22: guard game::herd_of(c) != nullptr before ApplyEvent(3); do not substitute a
+        // non-Siren-Songed sibling for a herdless Siren-Songed hostile creature.
+        const bool has_herd = skg::readable(c, 0x1680) && game::herd_of(c) != nullptr;
+        const bool siren = has_siren_song(c);
+        void* rel_c = has_herd ? c : find_species_creature(game::species_key(c).instance);
+        if (rel_c && !has_herd && siren && !has_siren_song(rel_c))
+            rel_c = nullptr;
         if (rel_c) {
             thiscall<void>(a_RelEvent, mgr, 3, key, rel_c);
         } else {
             ResourceKey rk{};
             memcpy(&rk, key, sizeof rk);
-            apply_species_record_fallback(mgr, 3, rk);
+            apply_species_record_fallback(mgr, 3, rk, c);
         }
     }
     // BUG-1843: clear residual combat/aggro stimuli and target after ApplyEvent(3) succeeds
@@ -2800,8 +2810,10 @@ static void host_prompt_tick(double now)
         void* pup = C.puppet_of ? C.puppet_of(from) : nullptr;
         if (pup && !game::creature_listed(pup))
             pup = nullptr;
-        bool hostile = c && ((!creature_rivals::active() && host_npc_relation(c, from) == 5 && !has_siren_song(c)) ||
-                             (creature_rivals::active() && host_npc_relation(c, from) == 5));
+        const int pre_rel = c ? host_npc_relation(c, from) : 0;
+        bool hostile = c &&
+                       (creature_rivals::active() ? creature_rivals_logic::is_hostile_rel(pre_rel) : (pre_rel == 5)) &&
+                       !has_siren_song(c);
         if (now >= ph.until || !c || c != game::live(ph.ref) || game::is_dead(c) ||
             game::health(c) < ph.start_hp - 0.01f || hostile || host_is_socializing_with(c, now) || !pup ||
             game::is_dead(pup) || net::dist(game::position(pup), game::position(c)) > 26.0f) {
@@ -2862,7 +2874,9 @@ static void host_prompt_tick(double now)
         // BUG-1843: abort immediately if NPC took damage or turned hostile so AI resumes and fights back
         keep_siren_song_alive(c); // P1-14: keep Siren Song timer >= 1.0 s while Guest social is active
         int rel = host_npc_relation(c, from);
-        bool turned_hostile = (rel == 5) && (creature_rivals::active() || !has_siren_song(c));
+        bool turned_hostile =
+            (creature_rivals::active() ? creature_rivals_logic::is_hostile_rel(rel) : (rel == 5)) &&
+            !has_siren_song(c);
         if (game::health(c) < g.start_hp - 0.01f || turned_hostile) {
             send_result(id, from, false, kFailAnim, 0, g.seq);
             g_expired_told++;
@@ -3382,7 +3396,7 @@ static void* resolve_species_archetype(const ResourceKey& k)
                 return true;
             if (noun == 0x18EB45Eu && !q->arch && skg::readable(o, 0xE88) &&
                 game::species_key(o).instance == q->inst) {
-                if (void* a = field<void*>(o, 0xE84); a && skg::readable(a, 0x404)) {
+                if (void* a = field<void*>(o, 0xE84); a && skg::readable(a, 0x410)) {
                     q->arch = a;
                     return false;
                 }
@@ -3402,27 +3416,34 @@ static void* resolve_species_archetype(const ResourceKey& k)
         return q.arch;
     if (q.herd_arch_key && a_SpeciesMgrGet && a_SpeciesGetTuning) {
         if (void* sm = cdecl_call<void*>(a_SpeciesMgrGet)) {
-            if (void* a = thiscall<void*>(a_SpeciesGetTuning, sm, q.herd_arch_key, 0); a && skg::readable(a, 0x404))
+            if (void* a = thiscall<void*>(a_SpeciesGetTuning, sm, q.herd_arch_key, 0); a && skg::readable(a, 0x410))
                 return a;
         }
     }
     return nullptr;
 }
 
-static bool apply_species_record_fallback(void* mgr, int event, const ResourceKey& k)
+static bool apply_species_record_fallback(void* mgr, int event, const ResourceKey& k, void* c)
 {
     uint32_t* rec = (mgr && a_RelRecord) ? thiscall<uint32_t*>(a_RelRecord, (uint8_t*)mgr + 0x20, &k) : nullptr;
     if (!rec)
         return false;
     int32_t r0 = (int32_t)rec[0];
     uint32_t i0 = rec[2], k0 = rec[3];
-    uint32_t ext_need = 3u;
-    if (event == 0 || event == 5) {
-        void* arch = resolve_species_archetype(k);
-        const uint32_t raw_ext = (arch && skg::readable(arch, 0x404)) ? field<uint32_t>(arch, 0x400) : 0u;
-        ext_need = social_logic::sanitize_extinction_kills(raw_ext);
+    void* arch = nullptr;
+    if (c && skg::readable(c, 0xE88)) {
+        void* ct = field<void*>(c, 0xE84);
+        if (ct && skg::readable(ct, 0x410))
+            arch = ct;
     }
-    social_logic::apply_species_record_step(event, ext_need, rec[0], rec[2], rec[3]);
+    if (!arch)
+        arch = resolve_species_archetype(k);
+    social_logic::SpeciesThresholds th{};
+    if (arch && skg::readable(arch, 0x410)) {
+        th = social_logic::sanitize_species_thresholds(field<uint32_t>(arch, 0x400), field<uint32_t>(arch, 0x404),
+                                                       field<uint32_t>(arch, 0x408), field<uint32_t>(arch, 0x40C));
+    }
+    social_logic::apply_species_record_step_ex(event, th, rec[0], rec[1], rec[2], rec[3]);
     H->run_outside_frame(refresh_cards, nullptr);
     H->log(M, SK_INFO, "social: species event %d species %08X (no live herd creature loaded): relation %d -> %d, impressed %u -> %u, killed %u -> %u",
            event, k.instance, r0, (int32_t)rec[0], i0, rec[2], k0, rec[3]);

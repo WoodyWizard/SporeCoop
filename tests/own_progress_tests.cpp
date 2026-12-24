@@ -121,6 +121,15 @@ int main()
     restore_retries();
     world_changes();
     table_switches();
+    // VA-P1-16: brain-level side effects (max posse size clamped 0..3 and evolve button threshold >= 4)
+    CHECK(brain_max_posse_size(-1) == 0);
+    CHECK(brain_max_posse_size(0) == 0);
+    CHECK(brain_max_posse_size(2) == 2);
+    CHECK(brain_max_posse_size(3) == 3);
+    CHECK(brain_max_posse_size(4) == 3);
+    CHECK(!brain_evolve_button_visible(0));
+    CHECK(!brain_evolve_button_visible(3));
+    CHECK(brain_evolve_button_visible(4));
     std::printf("own_progress_tests: %d failure(s)\n", failures);
     return failures != 0;
 }

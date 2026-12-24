@@ -176,9 +176,9 @@ struct Watch {
         return interrupted && now >= begin && now - begin < kWindowS + kNoHostS;
     }
 
-    bool resume(uint32_t retry, const std::string& key, uint32_t world, double now)
+    bool resume(uint32_t retry, const std::string& key, uint32_t world, double now, bool has_peer = true)
     {
-        if (!awaiting_retry(now) || retry != id || guest.key != key || guest.world != world)
+        if (!has_peer || !awaiting_retry(now) || retry != id || guest.key != key || guest.world != world)
             return false;
         interrupted = false;
         active = true;
@@ -191,6 +191,35 @@ struct Watch {
         near_since = -1;
     }
 };
+
+// Non-HP damageType values in SPCombatant.cpp:839-864 do not subtract HP.
+inline bool is_hp_damage_type(int type)
+{
+    switch (type) {
+    case 3:
+    case 4:
+    case 10:
+    case 11:
+    case 12:
+    case 14:
+    case 15:
+    case 16:
+        return false;
+    default:
+        return true;
+    }
+}
+
+// cSeaMonsterEvent replaces the downed avatar with a nest hatchling (+0xB58 bit 0x800 or age 0 on an adult).
+inline bool sea_monster_respawned(uint32_t flags_b58, bool was_baby, int32_t age_b34)
+{
+    return ((flags_b58 & 0x800u) != 0) || (!was_baby && age_b34 == 0);
+}
+
+inline bool interrupted_expired(const Watch& w, double now, double window)
+{
+    return w.interrupted && (w.gave_up || (now >= w.begin && now - w.begin >= window));
+}
 // a new knockout of that player starts (a repeated or older request does not; a strictly newer id replaces an orphaned active watch)
 inline bool begin_ok(const Watch& w, uint32_t id) { return id && (!w.id || int32_t(id - w.id) > 0); }
 enum class Step : uint8_t { Waiting, Revived, Expired };

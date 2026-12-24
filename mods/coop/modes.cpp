@@ -106,8 +106,9 @@ static void* creature_spawn(const net::PlayerState& s, void* av)
         game::herd_quiet(herd);
     } else
         herd = game::create_herd(s.pos, prof);
-    void* p = herd ? game::spawn_creature(s.pos, prof, herd)
-                   : game::spawn_creature(s.pos, prof, game::avatar_herd());
+    if (!herd)
+        return nullptr; // Never fall back to avatar_herd(); spawn will retry next tick.
+    void* p = game::spawn_creature(s.pos, prof, herd);
     if (!p)
         return nullptr;
     game::puppet_register(p);

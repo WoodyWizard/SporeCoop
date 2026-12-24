@@ -568,7 +568,7 @@ struct PerPlayerSpeciesTables {
         return it->second;
     }
 
-    void mark_extinct(const uint32_t key[3])
+    void mark_extinct(const uint32_t key[3], uint8_t killer = 255, uint32_t ext_need = 0)
     {
         if (key[0] == 0 || is_home_species(key[0]))
             return;
@@ -577,6 +577,11 @@ struct PerPlayerSpeciesTables {
             auto& e = ensure_entry((uint8_t)p, key);
             e.extinct = true;
             e.relation = kRelPredator; // Spore native table writes 5 when MakeExtinct fires
+        }
+        if (rivals::valid_player(killer) && ext_need > 0u) {
+            auto& ke = ensure_entry(killer, key);
+            if (ke.killed < ext_need)
+                ke.killed = ext_need;
         }
     }
 
@@ -663,7 +668,7 @@ struct PerPlayerSpeciesTables {
         uint32_t& tot = shared_kills[key[0]];
         tot++;
         if (extinct_need > 0 && tot >= extinct_need) {
-            mark_extinct(key);
+            mark_extinct(key, player, extinct_need);
             out.became_extinct = true;
         }
         return out;
@@ -787,30 +792,42 @@ inline bool should_pass_through_puppet(bool rivals_active, bool friendly_fire_se
     return !friendly_fire_setting;
 }
 
-// Creature cursor override decision for PvP targeting symmetry (BUG-1583):
+// Creature cursor override decision for PvP targeting symmetry (BUG-1583 / VA-P1-13):
+// Spore cursor IDs (SPCreatureInputStrategy.cpp:2912-2986, 3781-3865):
+//   7    = Select Target (SetCreatureTarget, when !is_target)
+//   0x11 = Combat Attack (when is_target && combat_stance)
+//   0x1C = Walk
 // Returns:
-//   7 (attack cursor) when in combat stance and PvP is allowed against another player / rival family,
-//   0x1C (walk cursor) when native cursor tried to attack (7) a non-hostile player / family,
-//   -1 when native cursor should stay unchanged.
+//   0x11 (Combat Attack) when combat_stance && is_target && can_hit and native fell back to 0 / 0x1C / 0x10,
+//   7 (Select Target) when combat_stance && !is_target && can_hit and native fell back to 0 / 0x1C / 0x10,
+//   0x1C (Walk) when native cursor tried Combat Attack (0x11) on own family or a non-hostile player/family,
+//   -1 when native cursor should stay unchanged (preserving cursor 7 Select Target on peaceful/own-family).
 inline int evaluate_pvp_cursor_override(bool rivals_active, bool friendly_fire_setting, uint8_t viewer,
                                         uint8_t target_owner, TargetKind kind, bool at_war, bool combat_stance,
-                                        int native_cursor)
+                                        int native_cursor, bool is_target = true)
 {
     if (kind == TargetKind::WildNpc || target_owner == 255 || viewer == 255)
         return -1;
     if (viewer == target_owner) {
-        if (native_cursor == 7)
+        if (native_cursor == 0x11)
             return 0x1C;
         return -1;
     }
     bool can_hit = allow_creature_damage(rivals_active, friendly_fire_setting, viewer, target_owner, kind, at_war);
     if (can_hit) {
-        if (combat_stance)
-            return 7; // Force Attack cursor even if guest's native PlayerSpecies == host species
+        if (combat_stance) {
+            if (is_target) {
+                if (native_cursor == 0 || native_cursor == 0x1C || native_cursor == 0x10)
+                    return 0x11;
+            } else {
+                if (native_cursor == 0 || native_cursor == 0x1C || native_cursor == 0x10)
+                    return 7;
+            }
+        }
         return -1;
     }
-    if (native_cursor == 7)
-        return 0x1C; // Block asymmetric Attack cursor when FF OFF and not at War
+    if (native_cursor == 0x11)
+        return 0x1C; // Block Combat Attack cursor (including Tab-targeted) when FF OFF and not at War
     return -1;
 }
 
@@ -1474,6 +1491,7 @@ struct DramaQuery {
 //  - Tribe Rivals:
 //    * Kind 7 (creature_attack) -> BlockEvent (host-centric wild animal village raids must not
 //      unfairly target a rival player's converted NPC village)
+//    * Kind 0 (food_raid) on Guest -> BlockEvent (host owns symmetric Tribe Rivals food raids)
 //  - Together mode or fix disabled -> Allow (vanilla/Together behavior unchanged).
 inline DramaAction evaluate_rivals_drama(const DramaQuery& q)
 {
@@ -1489,7 +1507,7 @@ inline DramaAction evaluate_rivals_drama(const DramaQuery& q)
                 return DramaAction::BlockRelay;
         }
     }
-    if (q.tribe_rivals && q.kind == 7)
+    if (q.tribe_rivals && (q.kind == 7 || (q.kind == 0 && q.is_guest)))
         return DramaAction::BlockEvent;
     return DramaAction::Allow;
 }

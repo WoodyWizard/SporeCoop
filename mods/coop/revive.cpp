@@ -210,11 +210,18 @@ static void set_down_pose(void* body, double now, bool force = false)
     }
 }
 
+static bool g_down_was_baby = false;
+static bool g_local_was_dead = false;
+static std::array<bool, kMaxPlayers> g_peer_was_dead{};
+
 static void forget(bool clear_cooldowns = true)
 {
     clear_down_pose(false);
     g_body = nullptr;
     g_local_id = 0;
+    g_down_was_baby = false;
+    g_local_was_dead = false;
+    g_peer_was_dead = {};
     g_protect_until = 0;
     g_cd_note_at = 0;
     g_unavail_note_at = 0;
@@ -430,6 +437,8 @@ static void resolve(const Verdict& v)
     if (v.result == R_REVIVED) {
         const double now = H->time_seconds();
         game::set_health(body, std::max(1.f, game::max_health(body) * kUpHealth));
+        if (skg::readable((const uint8_t*)body + game::kHungerOff, 4) && game::hunger(body) < 25.f)
+            game::set_hunger(body, 25.f);
         g_protect_until = now + kProtectS;
         if (g_cooldown_fix) {
             g_revive_cd_until = now + kCooldownS;
@@ -462,8 +471,11 @@ static void kill_tick(void* avatar, double now)
     // Stop if the creature actually died, timed out, or respawned into a fresh body / hatchling
     // (never cancel just because passive regen ticked health > 2 HP before the retry fired).
     bool same_body = (g_kill_body == avatar) && (g_kill_serial == 0 || game::object_serial(avatar) == g_kill_serial);
-    bool became_hatchling = !g_kill_was_baby && skg::readable((uint8_t*)avatar + 0xB34, 4) &&
-                            skg::field<int>(avatar, 0xB34) == 0;
+    uint32_t kill_fl = skg::readable((const uint8_t*)avatar + game::kFlagsOff, 4)
+                           ? skg::field<uint32_t>(avatar, game::kFlagsOff)
+                           : 0u;
+    int32_t kill_age = skg::readable((const uint8_t*)avatar + 0xB34, 4) ? skg::field<int32_t>(avatar, 0xB34) : 1;
+    bool became_hatchling = sea_monster_respawned(kill_fl, g_kill_was_baby, kill_age);
     if (!same_body || !alive(avatar) || became_hatchling || now > g_kill_until) {
         g_kill_body = nullptr;
         g_kill_serial = 0;
@@ -499,6 +511,11 @@ bool down_now(void* avatar, float& damage)
 {
     if (!on() || !C.sess || !C.sess->connected() || !avatar || damage <= 0 || g_body || g_kill_body)
         return false;
+    if (game::cinematic_playing() || world::cinematic_playing() || game::is_dead(avatar))
+        return false;
+    if (skg::readable((const uint8_t*)avatar + game::kCombatOff + 0x34, 4) &&
+        skg::field<int>(avatar, game::kCombatOff + 0x34) == 2)
+        return false; // mDamageState == 2: already dead
     HitIn in;
     in.lethal = lethal(damage, game::health(avatar));
     if (!in.lethal || !in_creature() || avatar != game::avatar()) // (the common case: no partner list below)
@@ -582,6 +599,7 @@ bool down_now(void* avatar, float& damage)
         ++g_serial;
     g_body = avatar;
     g_local_id = g_serial;
+    g_down_was_baby = skg::readable((const uint8_t*)avatar + 0xB34, 4) && skg::field<int32_t>(avatar, 0xB34) == 0;
     g_anchor = game::position(avatar);
     g_facing = game::orientation(avatar);
     g_local_start = now;
@@ -746,6 +764,16 @@ static void host_tick(double now, void* avatar, const std::vector<net::PlayerSta
         return nullptr;
     };
     const uint8_t my = me();
+    // Clear persistent host revive cooldown on a non-watched peer PF_DEAD rising edge (fresh respawn).
+    for (uint8_t v = 0; v < kMaxPlayers; ++v) {
+        if (v == my)
+            continue;
+        const net::PlayerState* ps = peer(v);
+        const bool dead_now = ps && (ps->flags & net::PF_DEAD) != 0;
+        if (dead_now && !g_peer_was_dead[v] && !g_watch[v].active && !g_watch[v].interrupted)
+            g_host_cd_until.erase(player_cd_key(v));
+        g_peer_was_dead[v] = dead_now;
+    }
     // a watched guest can leave this world or merely miss state updates for two seconds.
     // Hide the tag without a price. Only a matching K_DOWN can resume the original deadline.
     for (uint8_t v = 0; v < kMaxPlayers; ++v)
@@ -770,8 +798,43 @@ static void host_tick(double now, void* avatar, const std::vector<net::PlayerSta
     }
     for (uint8_t v = 0; v < kMaxPlayers; ++v) {
         Watch& w = g_watch[v];
-        if (!w.active)
+        if (!w.active) {
+            if (v != my && interrupted_expired(w, now, kWindowS)) {
+                const bool gave_up = w.gave_up;
+                w.interrupted = false;
+                w.active = false;
+                w.gave_up = false;
+                (gave_up ? g_gave_up : g_expired)++;
+                g_host_cd_until.erase(player_cd_key(v));
+                Verdict vd;
+                vd.id = w.id;
+                vd.result = R_EXPIRED;
+                vd.price = charge(v);
+                const std::string who = C.sess->name_of(v);
+                char b[256];
+                snprintf(b, sizeof b,
+                         gave_up ? i18n::tr("%s gave up: back at the nest. The price: %s.")
+                                 : i18n::tr("%s was not revived: back at the nest. The price: %s."),
+                         who.c_str(), price_text(vd.price).c_str());
+                note(b, true);
+                bool still_connected = false;
+                for (const auto& pl : C.sess->players()) {
+                    if (pl.id == v) {
+                        still_connected = true;
+                        break;
+                    }
+                }
+                if (still_connected) {
+                    net::Writer o;
+                    o.u8(K_RESULT);
+                    o.u32(modes::current_world());
+                    write_verdict(o, vd);
+                    C.sess->send_reliable_to(v, net::MSG_RESCUE, o);
+                }
+                g_lines_next = 0;
+            }
             continue;
+        }
         // GD-07 (BUG-1808): pause persistent per-player revive CD while player is downed.
         if (dt > 0.0) {
             auto it = g_host_cd_until.find(player_cd_key(v));
@@ -983,14 +1046,31 @@ void tick(double now)
         }
     }
     kill_tick(avatar, now);
+    {
+        const bool local_dead_now = game::is_dead(avatar);
+        if (local_dead_now && !g_local_was_dead && !g_body) {
+            g_revive_cd_until = 0;
+            g_revive_cd_world = 0;
+            if (is_host())
+                g_host_cd_until.erase(player_cd_key(me()));
+        }
+        g_local_was_dead = local_dead_now;
+    }
     if (g_body) {
+        uint32_t body_fl = skg::readable((const uint8_t*)g_body + game::kFlagsOff, 4)
+                               ? skg::field<uint32_t>(g_body, game::kFlagsOff)
+                               : 0u;
+        int32_t body_age = skg::readable((const uint8_t*)g_body + 0xB34, 4)
+                               ? skg::field<int32_t>(g_body, 0xB34)
+                               : 1;
         if (!on()) { // switched off meanwhile: the creature is the game's again (H10-C)
             clear_down_pose(true);
             g_body = nullptr;
             g_local_id = 0;
+            g_down_was_baby = false;
             g_watch[me()] = {};
             g_lines_next = 0;
-        } else if (!alive(g_body))
+        } else if (!alive(g_body) || sea_monster_respawned(body_fl, g_down_was_baby, body_age))
             died_while_down();
         else
             hold(g_body);
@@ -1050,7 +1130,16 @@ void on_message(uint8_t from, net::Reader& r)
         // GD-07 (BUG-1808): Host-authoritative persistent cooldown check prevents disconnect/rejoin CD reset.
         const std::string pkey = player_cd_key(from);
         if (w.id == id) {
-            if (w.resume(id, pkey, world, now))
+            bool has_peer = false;
+            if (C.peers) {
+                for (const auto& p : C.peers()) {
+                    if (p.id == from) {
+                        has_peer = true;
+                        break;
+                    }
+                }
+            }
+            if (w.resume(id, pkey, world, now, has_peer))
                 g_lines_next = 0;
             return;
         }

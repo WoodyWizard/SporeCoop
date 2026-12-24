@@ -25,5 +25,7 @@ bool summon_for(void* puppet, uint8_t owner = 0);
 void from_host(uint8_t kind);
 // BUG-1985: true while a Creature-stage meteor strike event (kind 3) is actively running
 bool meteor_active();
+// VA-P2-11: true while cDramaManager::Update is running on this thread
+bool in_update();
 
 } // namespace drama

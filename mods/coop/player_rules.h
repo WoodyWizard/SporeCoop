@@ -39,6 +39,38 @@ inline bool roar_should_skip_target(bool rivals_active, uint8_t caster, uint8_t 
     return target_owner != 255u && (target_owner == caster || !allow_pvp);
 }
 
+// VA-P1-29: Same-species skip in Roar/Siren must not spare War rival family/packmates in Creature Rivals.
+inline bool roar_skip_by_same_species(bool rivals_active, uint8_t target_owner, bool allow_pvp,
+                                      uint32_t roarer_sp, uint32_t target_sp)
+{
+    if (!roarer_sp || target_sp != roarer_sp)
+        return false;
+    return !(rivals_active && target_owner < 8u && allow_pvp);
+}
+
+// VA-P1-28: In Creature Rivals on Guest, resolve friendly status strictly by player ownership / alliance.
+inline bool rivals_friendly_override(uint8_t my_id, uint8_t target_owner, bool allied)
+{
+    return target_owner == my_id ? true : allied;
+}
+
+// VA-P2-08: Match vanilla CreatureStage_CreatureObjContact thresholds (vel^2 > 25.0, dot(dir, vel) > 0, live victim,
+// fruit or non-stick ornament with subtype != 6).
+inline bool is_valid_throw_contact(uint32_t noun, uint32_t ornament_subtype, bool victim_dead,
+                                   float vx, float vy, float vz, float dx, float dy, float dz)
+{
+    constexpr uint32_t kOrnamentNounId = 0x03A2511Eu;
+    constexpr uint32_t kFruitNounId = 0x02C9CC91u;
+    if (victim_dead)
+        return false;
+    const bool valid_noun = (noun == kFruitNounId) || (noun == kOrnamentNounId && ornament_subtype != 6u);
+    if (!valid_noun)
+        return false;
+    const float vel_sq = vx * vx + vy * vy + vz * vz;
+    const float dot = dx * vx + dy * vy + dz * vz;
+    return vel_sq > 25.0f && dot > 0.0f;
+}
+
 } // namespace player_rules
 
 #ifndef PLAYER_RULES_PURE_HELPERS_ONLY

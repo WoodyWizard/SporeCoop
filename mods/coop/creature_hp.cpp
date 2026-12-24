@@ -188,11 +188,22 @@ static bool g_test_scale_unwind; // tests (BUG-0882)
 static float* g_norm_global;
 static uintptr_t a_CalcNormScale;
 static uint32_t g_own_scales;
+static void* g_own_avatar_species = nullptr;
+// VA-P2-11: verified EP1 return addresses inside sUpdateMinimap & Nest Rollover that call GetPlayerSpecies (0x4DF490).
+static uintptr_t g_ps_minimap_ret, g_ps_rollover1_ret, g_ps_rollover2_ret;
 
 static void* SK_THISCALL h_PlayerSpecies(void* mgr)
 {
     if (g_ps_override)
         return g_ps_override;
+    if (creature_rivals::active() && g_own_avatar_species && game::in_creature_stage() &&
+        (!C.is_host || !C.is_host())) {
+        uintptr_t ret = (uintptr_t)__builtin_return_address(0);
+        if ((g_ps_minimap_ret && ret == g_ps_minimap_ret) ||
+            (g_ps_rollover1_ret && ret == g_ps_rollover1_ret) ||
+            (g_ps_rollover2_ret && ret == g_ps_rollover2_ret))
+            return g_own_avatar_species;
+    }
     return o_PlayerSpecies(mgr);
 }
 
@@ -347,7 +358,6 @@ static float SK_THISCALL h_GetMaxHp(void* combatant)
 typedef bool(SK_THISCALL* IsPlayerSpecies_t)(void*);
 static IsPlayerSpecies_t o_IsPlayerSpecies;
 static void* g_party_species[8];
-static void* g_own_avatar_species = nullptr;
 static int g_party_n = 0;
 static std::vector<void*> g_party_species_hist;  // BUG-2025: Together party species profiles across evolved generations
 static std::vector<uint32_t> g_party_key_hist;   // BUG-2025: Together party species instance keys across evolved generations
@@ -408,14 +418,28 @@ static bool SK_THISCALL h_IsPlayerSpecies(void* c)
     if (!c)
         return r;
     bool in_mode = (ret >= g_mode_lo && ret < g_mode_hi);
-    // BUG-1678 / EARLY-12: in Creature Rivals, evaluate CreatureSocialMode BEFORE `if (r)` so a Guest
-    // never treats Host's home-nest species (native player_species()) as Guest's own species.
-    if (in_mode && creature_rivals::active() && g_own_avatar_species) {
-        void* sp = skg::readable(c, game::kSpeciesOff + 4) ? *(void**)((uint8_t*)c + game::kSpeciesOff) : nullptr;
-        if (sp == g_own_avatar_species) {
-            if (!r)
-                g_party_answers++;
+    bool in_rel = (ret >= g_rel_lo && ret < g_rel_hi);
+    // BUG-1678 / EARLY-12 / VA-P1-28: in Creature Rivals, evaluate BOTH CreatureSocialMode and GetRelationship
+    // BEFORE `if (r)` and enforce player ownership so War Host / same-species rivals are never treated as own species.
+    if ((in_mode || in_rel) && creature_rivals::active()) {
+        const uint8_t my = creature_rivals::local_player_id();
+        if (c == game::avatar())
             return true;
+        if (game::is_puppet(c) && !npc::is_proxy(c))
+            return false;
+        const uint8_t po = npc::pack_owner_of_creature(c);
+        if (po < 8u)
+            return po == my;
+        const uint8_t fo = creature_rivals::creature_family_owner(c);
+        if (fo < 8u)
+            return fo == my;
+        if (g_own_avatar_species) {
+            void* sp = skg::readable(c, game::kSpeciesOff + 4) ? *(void**)((uint8_t*)c + game::kSpeciesOff) : nullptr;
+            if (sp == g_own_avatar_species) {
+                if (!r)
+                    g_party_answers++;
+                return true;
+            }
         }
         return false;
     }
@@ -456,7 +480,6 @@ static bool SK_THISCALL h_IsPlayerSpecies(void* c)
     }
     if (r || !g_party_n)
         return r;
-    bool in_rel = (ret >= g_rel_lo && ret < g_rel_hi);
     if (!in_rel && !in_mode) {
         g_party_other_callers++;
         return r;
@@ -493,6 +516,15 @@ void tick()
         void* av = game::avatar();
         if (av && skg::readable(av, game::kSpeciesOff + 4))
             g_own_avatar_species = skg::field<void*>(av, game::kSpeciesOff);
+        // VA-P1-14: keep avatar's home herd mDamageMultiplier (+0x158) normalized to 1.0f in Creature Rivals.
+        if (!together && av) {
+            void* ah = game::herd_of(av);
+            if (ah && skg::readable(ah, 0x15C) && !IsBadWritePtr((uint8_t*)ah + 0x158, 4)) {
+                float dm = skg::field<float>(ah, 0x158);
+                if (!std::isfinite(dm) || std::fabs(dm - 1.f) > 0.001f)
+                    skg::field<float>(ah, 0x158) = 1.f;
+            }
+        }
         add(av);
         if (C.puppet_of)
             for (uint8_t id = 0; id < 8; id++)
@@ -1128,6 +1160,9 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     // BUG-0732: the size rule of the own avatar (PlayerSpecies is hooked with it: it answers the override only inside)
     g_norm_global = (float*)H->sym("SporeCoop::g_AvatarNormalizingScale");
     a_CalcNormScale = H->sym("Simulator::cCreatureGameData::CalculateAvatarNormalizingScale");
+    g_ps_minimap_ret = H->rebase ? H->rebase(0x00D427CBu) : 0;
+    g_ps_rollover1_ret = H->rebase ? H->rebase(0x00B6BE9Au) : 0;
+    g_ps_rollover2_ret = H->rebase ? H->rebase(0x00B6CC0Cu) : 0;
     uintptr_t a_scale = H->sym("SporeCoop::cCreatureAnimal_ComputeScale");
     if (a_scale && a_PlayerSpecies && g_norm_global &&
         H->hook_create(M, (void*)a_PlayerSpecies, (void*)h_PlayerSpecies, (void**)&o_PlayerSpecies) == 0) {

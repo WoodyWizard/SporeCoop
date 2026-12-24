@@ -400,6 +400,23 @@ static void test_meter_seq_and_proxy_guards()
         assert(rel == 1u && kills == 1u);
         apply_species_record_step(0, 2u, rel, imp, kills);
         assert(rel == 5u && kills == 2u);
+
+        // VA-P1-22: Full archetype thresholds (+0x404/+0x408/+0x40C), Friendly (4), rec[1]++, and Rogue 1-impress
+        auto th_std = sanitize_species_thresholds(3u, 1u, 2u, 3u);
+        uint32_t fcnt = 0u;
+        rel = 5u; imp = 0u; kills = 2u; // Siren-Songed hostile species
+        apply_species_record_step_ex(3, th_std, rel, fcnt, imp, kills);
+        assert(kills == 0u && imp == 1u && rel == 3u && fcnt == 0u);
+        apply_species_record_step_ex(3, th_std, rel, fcnt, imp, kills);
+        assert(imp == 2u && rel == 4u && fcnt == 1u); // entered Friendly (4) -> rec[1]++
+        apply_species_record_step_ex(3, th_std, rel, fcnt, imp, kills);
+        assert(imp == 3u && rel == 6u && fcnt == 1u); // entered Allied (6) -> rec[1] unchanged
+
+        // Rogue species: +0x404=0, +0x408=0, +0x40C=1 -> Allied (6) on 1st impress
+        auto th_rogue = sanitize_species_thresholds(1u, 0u, 0u, 1u);
+        rel = 3u; fcnt = 0u; imp = 0u; kills = 0u;
+        apply_species_record_step_ex(3, th_rogue, rel, fcnt, imp, kills);
+        assert(imp == 1u && rel == 6u && fcnt == 0u);
     }
 
     // P1-14: Siren Song timer floor (>= 1.0 s) and 2.0x social score multiplier
@@ -412,16 +429,23 @@ static void test_meter_seq_and_proxy_guards()
     assert(std::fabs(apply_siren_song_score(3.0f, true, 0.0f) - 6.0f) < 1e-6f); // invalid mult falls back to 2.0
     assert(std::fabs(apply_siren_song_score(3.0f, true, std::numeric_limits<float>::quiet_NaN()) - 6.0f) < 1e-6f);
 
-    // P1-15: CanHunt suppression for active Guest social targets & species (Together vs Creature Rivals)
-    assert(!should_suppress_can_hunt(false, true, true, true, 1u, false, 0u));  // not Host
-    assert(!should_suppress_can_hunt(true, false, true, true, 1u, false, 0u));  // not Creature stage
-    assert(!should_suppress_can_hunt(true, true, false, true, 1u, false, 0u));  // wild predator (not player/pack)
-    assert(should_suppress_can_hunt(true, true, true, true, 1u, false, 0u));    // exact social target in Together
-    assert(should_suppress_can_hunt(true, true, true, false, 1u, false, 0u));   // sibling of social species in Together
-    assert(!should_suppress_can_hunt(true, true, true, false, 0u, false, 0u));  // unrelated species in Together
-    assert(should_suppress_can_hunt(true, true, true, true, 1u, true, 0u));     // exact held Guest social NPC in Rivals
-    assert(should_suppress_can_hunt(true, true, true, false, 1u, true, 1u));    // Guest 1 packmate skips Guest 1 social species
-    assert(!should_suppress_can_hunt(true, true, true, false, 1u, true, 0u));   // Host packmate can still hunt other herds of species in Rivals
+    // P1-15 / VA-P1-25: CanHunt suppression using player bitmask for 3-4p simultaneous socials on species X
+    const uint32_t m_g1 = 1u << 1;
+    const uint32_t m_g12 = (1u << 1) | (1u << 2);
+    assert(!should_suppress_can_hunt(false, true, true, true, m_g1, false, 0u));  // not Host
+    assert(!should_suppress_can_hunt(true, false, true, true, m_g1, false, 0u));  // not Creature stage
+    assert(!should_suppress_can_hunt(true, true, false, true, m_g1, false, 0u));  // wild predator (not player/pack)
+    assert(should_suppress_can_hunt(true, true, true, true, m_g1, false, 0u));    // exact social target in Together
+    assert(should_suppress_can_hunt(true, true, true, false, m_g1, false, 0u));   // sibling of social species in Together
+    assert(!should_suppress_can_hunt(true, true, true, false, 0u, false, 0u));    // unrelated species in Together
+    assert(should_suppress_can_hunt(true, true, true, true, m_g1, true, 0u));     // exact held Guest social NPC in Rivals
+    assert(should_suppress_can_hunt(true, true, true, false, m_g1, true, 1u));    // Guest 1 packmate skips Guest 1 social species
+    assert(!should_suppress_can_hunt(true, true, true, false, m_g1, true, 0u));   // Host packmate can still hunt other herds in Rivals
+    // 3-4p simultaneous socials by Guest 1 and Guest 2 on the same species: both masks match independently
+    assert(should_suppress_can_hunt(true, true, true, false, m_g12, true, 1u));
+    assert(should_suppress_can_hunt(true, true, true, false, m_g12, true, 2u));
+    assert(!should_suppress_can_hunt(true, true, true, false, m_g12, true, 3u));
+    assert(!should_suppress_can_hunt(true, true, true, false, m_g12, true, 0u));
 }
 
 int main()
