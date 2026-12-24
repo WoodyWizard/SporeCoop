@@ -315,6 +315,8 @@ int SK_CDECL h_PartAlloc(uint8_t* parts, const float* pos, const float* vel, flo
         ((float*)(parts + 4 + 12 * kSpare))[j] = pos ? pos[j] : 0.f;
         ((float*)(parts + 0x4654 + 12 * kSpare))[j] = vel ? vel[j] : 0.f;
     }
+    // P2-02: mark owner[kSpare] non-zero so SP_sUpdateFluidParticles (EP1 0x00E5A044) does not wrap-teleport slot 1499.
+    F<int>(parts, 0x18E74 + 4 * kSpare) = spare_particle_owner(cell);
     if (!g_part_spare++)
         H->log(M, SK_WARN, "cell: the soft-body particle pool is full (%d of %d): the spare slot instead of -1 (BUG-0338)", used, kParticles);
     return kSpare;
@@ -355,12 +357,93 @@ Soft_t o_Soft;
 SoftLod_t o_SoftLod;
 uintptr_t a_SoftLod;
 
+static bool cell_has_poison_part(uint8_t* c)
+{
+    if (!c || !a_ModelData || !skg::readable(c, kModelKey + 12))
+        return false;
+    auto* k = (uint32_t*)(c + kModelKey);
+    if (!k[0])
+        return false;
+    uint8_t* md = skg::cdecl_call<uint8_t*>(a_ModelData, k[0], k[1], k[2]);
+    return md && skg::readable(md + 0x1270, 4) && *(float*)(md + 0x1270) != 0.0f;
+}
+
 int SK_CDECL h_SoftLod(uint8_t* c, void* res)
 {
+    const bool host_cell = in_cell() && is_host() && c && res && skg::readable(res, 0xBC);
+    const int cell_type = host_cell ? F<int>(res, 0xB4) : -1;
     // BUG-1822: in Cell Rivals on Host, preserve type-6 part tokens whose unlockType a connected Guest still lacks.
-    bool is_part = in_cell() && is_host() && res && skg::readable(res, 0xBC) && F<int>(res, 0xB4) == 6;
+    const bool is_part = host_cell && cell_type == 6;
     PeerPartsUnlockMaskScope peer_parts_scope(is_part);
-    return o_SoftLod(c, res);
+
+    // P1-08: exempt off-screen partner puppets, partner-visible poison clouds (cellType == 5), and partner-visible
+    // poison-capable NPCs from Host ActiveBox GFX strip (0x00E66010) and type-5 cull (0x00E78C25).
+    float* vb = nullptr;
+    float saved_vb[6] = {};
+    bool expanded_vb = false;
+    if (host_cell && skg::readable(c, kSize + 4)) {
+        const bool is_pup = modes::cell_is_puppet(c);
+        const bool in_pv = !is_pup && (cell_type == 5 || cell_type == 2) && in_partner_view(c);
+        const bool is_poison_npc = in_pv && cell_type == 2 && cell_has_poison_part(c);
+        if (soft_lod_keep_in_active_box(is_pup, cell_type, is_poison_npc, in_pv)) {
+            vb = view_boxes();
+            if (vb && skg::readable(vb, sizeof saved_vb)) {
+                const float px = F<float>(c, kPos);
+                const float py = F<float>(c, kPos + 4);
+                const float pz = F<float>(c, kPos + 8);
+                const float r = std::isfinite(F<float>(c, kSize)) ? std::max(0.5f, 1.7f * F<float>(c, kSize)) : 1.0f;
+                if (std::isfinite(px) && std::isfinite(py) && std::isfinite(pz) &&
+                    std::isfinite(vb[0]) && std::isfinite(vb[1]) && std::isfinite(vb[3]) && std::isfinite(vb[4])) {
+                    if (px - r < vb[0] || px + r > vb[3] || py - r < vb[1] || py + r > vb[4]) {
+                        memcpy(saved_vb, vb, sizeof saved_vb);
+                        vb[0] = std::min(vb[0], px - r - 1.f);
+                        vb[1] = std::min(vb[1], py - r - 1.f);
+                        vb[2] = std::min(vb[2], pz - r - 1.f);
+                        vb[3] = std::max(vb[3], px + r + 1.f);
+                        vb[4] = std::max(vb[4], py + r + 1.f);
+                        vb[5] = std::max(vb[5], pz + r + 1.f);
+                        expanded_vb = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // P1-09: protect peer-needed and partner-visible type-6 part tokens from mGoldenCell (G+0x516C) mutual eviction
+    // at EP1 0x00E78C67..0x00E78CD6 by temporarily aliasing G+0x516C to c->mId across o_SoftLod.
+    uint8_t* g = is_part ? G() : nullptr;
+    uint32_t saved_golden = 0;
+    bool swapped_golden = false;
+    if (g && skg::readable(g + 0x516C, 4) && skg::readable(c, 4)) {
+        const uint32_t cid = F<uint32_t>(c, 0);
+        const uint32_t cur_golden = F<uint32_t>(g, 0x516C);
+        if (cur_golden != 0 && cur_golden != cid) {
+            const uint16_t peer_mask = rivals_peer_needed_parts_mask();
+            const int c_unlock = F<int>(res, 0xB8);
+            const bool c_peer = peer_mask != 0 && c_unlock >= 1 && c_unlock < 13 && ((peer_mask & (1u << c_unlock)) != 0);
+            uint8_t* gc = modes::cell_at(cur_golden);
+            int g_unlock = 0;
+            const bool g_peer = gc && peer_mask != 0 && res_part_unlock(gc, &g_unlock) &&
+                                g_unlock >= 1 && g_unlock < 13 && ((peer_mask & (1u << g_unlock)) != 0);
+            const bool c_pv = in_partner_view(c);
+            const bool g_pv = gc && in_partner_view(gc);
+            if (should_protect_golden_in_soft_lod(cid, cur_golden, c_peer, g_peer, c_pv, g_pv)) {
+                saved_golden = cur_golden;
+                F<uint32_t>(g, 0x516C) = cid;
+                swapped_golden = true;
+            }
+        }
+    }
+
+    int r = o_SoftLod(c, res);
+
+    if (swapped_golden && g && skg::readable(g + 0x516C, 4)) {
+        if (modes::cell_at(saved_golden) != nullptr)
+            F<uint32_t>(g, 0x516C) = saved_golden;
+    }
+    if (expanded_vb && vb)
+        memcpy(vb, saved_vb, sizeof saved_vb);
+    return r;
 }
 
 void SK_CDECL h_Soft(uint8_t* c, void* res, float dt)

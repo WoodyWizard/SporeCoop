@@ -1268,8 +1268,52 @@ void SK_CDECL h_SpawnLoot(void* res, void* key, void* query, void* pos, float si
     {
         // BUG-1822: in Cell Rivals on Host, temporarily unmask parts still needed by connected Guests so
         // SpawnLoot (0xE771D0) continues dropping type-6 part fragments after Host has already unlocked them.
-        PeerPartsUnlockMaskScope peer_parts_scope(fg && is_host());
+        const bool host_fg = fg && is_host();
+        PeerPartsUnlockMaskScope peer_parts_scope(host_fg);
+
+        // P1-09: on Host, temporarily include partner-visible pos inside ActiveBox inner-75% (0x00E7730C..0x00E77408)
+        // and save/clear mGoldenCell (G+0x516C) around o_SpawnLoot so off-screen Guest kills drop part tokens and
+        // live Host/peer part tokens neither block nor evict each other.
+        float* vb = nullptr;
+        float saved_vb[6] = {};
+        bool shifted_vb = false;
+        const bool partner_pos = host_fg && pos && skg::readable(pos, 12) && pos_in_partner_view((const float*)pos, 0.f);
+        if (partner_pos) {
+            vb = view_boxes();
+            if (vb && skg::readable(vb, sizeof saved_vb) && !point_in_inner_active_box((const float*)pos, vb)) {
+                memcpy(saved_vb, vb, sizeof saved_vb);
+                center_active_box_on_point(vb, (const float*)pos);
+                shifted_vb = true;
+            }
+        }
+        uint8_t* g = host_fg ? G() : nullptr;
+        uint32_t saved_golden = 0;
+        bool cleared_golden = false;
+        if (g && skg::readable(g + 0x516C, 4)) {
+            const uint32_t cur_golden = F<uint32_t>(g, 0x516C);
+            if (cur_golden != 0) {
+                uint8_t* gc = modes::cell_at(cur_golden);
+                const uint16_t peer_mask = rivals_peer_needed_parts_mask();
+                int g_unlock = 0;
+                const bool golden_peer_needed = gc && peer_mask != 0 && res_part_unlock(gc, &g_unlock) &&
+                                                g_unlock >= 1 && g_unlock < 13 && ((peer_mask & (1u << g_unlock)) != 0);
+                const bool golden_in_partner = gc && in_partner_view(gc);
+                if (partner_pos || golden_in_partner || golden_peer_needed || peer_mask != 0) {
+                    saved_golden = cur_golden;
+                    F<uint32_t>(g, 0x516C) = 0;
+                    cleared_golden = true;
+                }
+            }
+        }
+
         o_SpawnLoot(res, key, query, pos, size, level, table, dt, mine ? buf : out, mine ? &n : nout);
+
+        if (cleared_golden && g && skg::readable(g + 0x516C, 4)) {
+            if (modes::cell_at(saved_golden) != nullptr && (F<uint32_t>(g, 0x516C) == 0 || partner_pos))
+                F<uint32_t>(g, 0x516C) = saved_golden;
+        }
+        if (shifted_vb && vb)
+            memcpy(vb, saved_vb, sizeof saved_vb);
     }
     for (auto& v : saved) {
         v.e[4] = v.count;

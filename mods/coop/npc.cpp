@@ -643,6 +643,16 @@ using CreatureReturnSM_t = void(SK_THISCALL*)(void*, uint32_t);
 static CreatureReturnSM_t o_CreatureReturnSM;
 using CreatureViewUpdate_t = void(SK_THISCALL*)(void*, uint32_t, uint32_t);
 static CreatureViewUpdate_t o_CreatureViewUpdate;
+// P1-16: Isolate Host's SOCIAL_RESPOND_Tick (0x00D9C100), CalcPosseScore (0x00D9C060), and
+// MATE_LEAD_Activate (0x00D6D360) from Guest/Rival packmates in mPosseMembers.
+using SocialRespondTick_t = uint8_t(SK_CDECL*)(void*, int, int, int, int, void*, int, float);
+static SocialRespondTick_t o_SocialRespondTick;
+using SocialCalcPosse_t = float(SK_STDCALL*)(void*, void*);
+static SocialCalcPosse_t o_SocialCalcPosse;
+using MateLeadActivate_t = uint8_t(SK_CDECL*)(void*, int, int, int, int, void*, int, float);
+static MateLeadActivate_t o_MateLeadActivate;
+static uintptr_t a_SocialRespondTick, a_SocialCalcPosse, a_MateLeadActivate;
+static uint32_t g_posse_social_isolated = 0, g_posse_mate_isolated = 0;
 static std::unordered_map<uint16_t, double> g_pack_tether_at; // host: last catch-up teleport timestamp per packmate
 static std::unordered_map<uint16_t, double> g_pack_pull_at;   // host: last walk-pull timestamp per packmate (BUG-2024)
 static net::Vec3 g_lod_centres[8];
@@ -1000,6 +1010,58 @@ static void SK_THISCALL h_CreatureReturnSM(void* self, uint32_t a1)
         return;
     }
     o_CreatureReturnSM(self, a1);
+}
+
+// P1-16: Verified EP1 VAs for unisolated GetPosseMembers() callers in Creature stage:
+// - SOCIAL_RESPOND_memory_block::CalcPosseScore at 0x00D9C060 (__stdcall float(c, ability), ret 8)
+// - SOCIAL_RESPOND_Tick at 0x00D9C100 (__cdecl uint8_t(c, a2, a3, a4, a5, blk, a7, dt), plain ret)
+// - MATE_LEAD_Activate at 0x00D6D360 (__cdecl uint8_t(c, a2, a3, a4, a5, state, a7, dt), plain ret)
+static uintptr_t resolve_ep1_bytes(uint32_t raw_va, const uint8_t* prologue, size_t n)
+{
+    if (!H || !prologue || n == 0)
+        return 0;
+    const uintptr_t a = H->rebase(raw_va);
+    if (!a || !skg::readable((const void*)a, n) || memcmp((const void*)a, prologue, n) != 0)
+        return 0;
+    return a;
+}
+
+static bool creature_is_avatar_flag(void* c)
+{
+    return c && skg::readable(c, game::kFlagsOff + 4) &&
+           ((*(const uint32_t*)((const uint8_t*)c + game::kFlagsOff) & 0x200u) != 0);
+}
+
+static float SK_STDCALL h_SocialCalcPosse(void* c, void* ability)
+{
+    if (is_host() && creature_is_avatar_flag(c)) {
+        float res = 0.f;
+        with_host_posse_only([&] { res = o_SocialCalcPosse(c, ability); });
+        return res;
+    }
+    return o_SocialCalcPosse(c, ability);
+}
+
+static uint8_t SK_CDECL h_SocialRespondTick(void* c, int a2, int a3, int a4, int a5, void* b, int a7, float dt)
+{
+    if (is_host() && creature_is_avatar_flag(c)) {
+        uint8_t res = 0;
+        g_posse_social_isolated++;
+        with_host_posse_only([&] { res = o_SocialRespondTick(c, a2, a3, a4, a5, b, a7, dt); });
+        return res;
+    }
+    return o_SocialRespondTick(c, a2, a3, a4, a5, b, a7, dt);
+}
+
+static uint8_t SK_CDECL h_MateLeadActivate(void* c, int a2, int a3, int a4, int a5, void* state, int a7, float dt)
+{
+    if (is_host() && creature_is_avatar_flag(c)) {
+        uint8_t res = 0;
+        g_posse_mate_isolated++;
+        with_host_posse_only([&] { res = o_MateLeadActivate(c, a2, a3, a4, a5, state, a7, dt); });
+        return res;
+    }
+    return o_MateLeadActivate(c, a2, a3, a4, a5, state, a7, dt);
 }
 
 // BUG-1845 / BUG-1874: keep Guest packmates and wild NPCs near partner view centres at full LOD (LOD=2, full physics,
@@ -2253,6 +2315,23 @@ void init(const SkHost* host, SkMod* mod, const Ctx& ctx)
         H->hook_create(M, (void*)a, (void*)h_CreatureReturnSM, (void**)&o_CreatureReturnSM);
     if (uintptr_t a = H->sym("SporeCoop::CreatureView_Update"))
         H->hook_create(M, (void*)a, (void*)h_CreatureViewUpdate, (void**)&o_CreatureViewUpdate);
+    // P1-16: Isolate Host SOCIAL_RESPOND_Tick (0x00D9C100), CalcPosseScore (0x00D9C060), and
+    // MATE_LEAD_Activate (0x00D6D360) from Guest/Rival packmates in mPosseMembers.
+    static constexpr uint8_t kSocialCalcPrologue[16] = {0x8B, 0x44, 0x24, 0x04, 0x8B, 0x88, 0x58, 0x0B,
+                                                        0x00, 0x00, 0xC1, 0xE9, 0x09, 0xF6, 0xC1, 0x01};
+    static constexpr uint8_t kSocialRespPrologue[16] = {0x55, 0x8B, 0x6C, 0x24, 0x08, 0x56, 0x8B, 0x74,
+                                                        0x24, 0x20, 0x57, 0x8B, 0x7E, 0x04, 0x8B, 0xCD};
+    static constexpr uint8_t kMateLeadPrologue[14] = {0x8B, 0x44, 0x24, 0x18, 0x56, 0x8B, 0x74,
+                                                      0x24, 0x08, 0x68, 0x11, 0xE0, 0x05, 0x90};
+    a_SocialCalcPosse = resolve_ep1_bytes(0x00D9C060u, kSocialCalcPrologue, sizeof kSocialCalcPrologue);
+    a_SocialRespondTick = resolve_ep1_bytes(0x00D9C100u, kSocialRespPrologue, sizeof kSocialRespPrologue);
+    a_MateLeadActivate = resolve_ep1_bytes(0x00D6D360u, kMateLeadPrologue, sizeof kMateLeadPrologue);
+    if (a_SocialCalcPosse)
+        H->hook_create(M, (void*)a_SocialCalcPosse, (void*)h_SocialCalcPosse, (void**)&o_SocialCalcPosse);
+    if (a_SocialRespondTick)
+        H->hook_create(M, (void*)a_SocialRespondTick, (void*)h_SocialRespondTick, (void**)&o_SocialRespondTick);
+    if (a_MateLeadActivate)
+        H->hook_create(M, (void*)a_MateLeadActivate, (void*)h_MateLeadActivate, (void**)&o_MateLeadActivate);
     savestrip::add_save_hooks(pack_save_start, pack_save_end); // BUG-1560: never save guest pack members or inflated mTempCount
     game::set_behaviour_anim_listener(on_behaviour_anim); // BUG-0464
     fields::add_kind({fields::K_NPC, "npc", nullptr, kNpcFields, 2, npc_each, npc_mirror, nullptr}); // BUG-0461
@@ -4434,10 +4513,9 @@ static void guest_tick(double now)
         }
         if ((s.flags & net::NF_DEAD) && !px.killed) {
             px.killed = true;
-            // play the death locally with a just-lethal hit: the knockback grows with the damage
-            // (1e6 threw the corpse ~150 m up, it hung 15-80 m away from the host's corpse for
-            // the rest of its life: play_creature.py 2026-10-23)
-            game::apply_damage(pe.ref.p, std::max(game::health(pe.ref.p), 0.f) + 0.5f, 0, nullptr);
+            // P1-17: use damageType = 2 (kMelee) instead of 0 (kExplosive), which sets locomotionMode = 3,
+            // adds upward impulse (8*up + 2*up), and fires explosive death VFX 0x1B55D9A.
+            game::apply_damage(pe.ref.p, std::max(game::health(pe.ref.p), 0.f) + 0.5f, 2, nullptr);
             // the death itself is the behaviour tree's (0xD85B80): a proxy has no AI and stood on
             // with 0 health, alive for the game (not edible, "still alive" for the guest; player
             // report 2026-10-25, docs/re/creature.md 14)
@@ -5765,7 +5843,9 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             break;
         }
         // Reject phantom remote NPC hits (e.g. rogue ally meleeing a distant or sneaking guest).
-        if (game::in_creature_stage() && d.attacker != 0xFFFF && !pvp_src) {
+        // P1-19: exempt damageType == 7 (Spit / Poison DoT from FUN_00c0ccc0) from melee distance/sneak drops.
+        if (game::in_creature_stage() && d.attacker != 0xFFFF && !pvp_src &&
+            npc_logic::should_apply_melee_distance_checks(false, d.type)) {
             bool ranged = (d.ability == 0x20 || d.ability == 0x3D || d.ability == 0x42 || d.ability == 0x48);
             if (attacker) {
                 float rad = std::clamp(game::bounding_radius(attacker) + game::bounding_radius(av), 1.f, 15.f);
@@ -5813,6 +5893,11 @@ bool damage_filter(void* c, float& damage, int type, void* attacker)
 {
     if (!g_enabled || !C.sess || !C.sess->connected())
         return true;
+    // P1-18: Cone-splash damage (ApplyAttackEffect case 3, EP1 0x00C20390) passes pAttacker == nullptr with
+    // damageType == 2 (kMelee); recover the live attacker recorded by player_rules::h_AttackTarget.
+    if (void* ha = player_rules::hit_attacker();
+        npc_logic::should_substitute_hit_attacker(attacker, type, ha, c))
+        attacker = ha;
     void* av = game::avatar();
     bool ga_scaled_npc_hit_av = false;
     if (game::mode_id() == modes::kScenario) {
@@ -6155,7 +6240,9 @@ bool damage_filter(void* c, float& damage, int type, void* attacker)
                     : nullptr;
             if (pvp || (attacker && attacker != av && !game::is_puppet(attacker)) || dot_src) {
                 uint32_t ab = (host_throw_hit || dot_src) ? 0u : player_rules::hit_ability_type();
-                if (!pvp && !dot_src && !test_hit_now() && att_creature && game::in_creature_stage()) {
+                // P1-19: exempt damageType == 7 (Spit / Poison DoT) from melee sneak/distance checks.
+                if (!pvp && npc_logic::should_apply_melee_distance_checks(dot_src != nullptr, type) &&
+                    !test_hit_now() && att_creature && game::in_creature_stage()) {
                     bool ranged = (ab == 0x20 || ab == 0x3D || ab == 0x42 || ab == 0x48);
                     float rad = std::clamp(game::bounding_radius(att_creature) + game::bounding_radius(c), 1.f, 15.f);
                     net::Vec3 gp{};
@@ -6578,13 +6665,13 @@ std::string guest_pack_status()
     void* posse = a_PosseGet && game::in_creature_stage() ? skg::cdecl_call<void*>(a_PosseGet) : nullptr;
     int* tp = posse_temp_count_ptr(posse);
     int cur_temp = tp ? *tp : 0;
-    char d[260];
+    char d[320];
     snprintf(d, sizeof d,
              "posse_diag: cap_fix=%d list=%d temp=%d true_temp=%d ui_blocked=%u ui_leaked=%u save_strips=%u "
-             "rebound=%u orphans=%u temp_fixed=%u rebind_pending=%u\n",
+             "rebound=%u orphans=%u temp_fixed=%u rebind_pending=%u soc_iso=%u mate_iso=%u\n",
              (int)g_pack_editor_cap_fix, (int)members.size(), cur_temp, true_temp, g_pack_ui_blocked, g_pack_ui_leaked,
              g_pack_save_strips, g_pack_rebound, g_pack_orphans_removed, g_pack_temp_fixed,
-             (unsigned)g_pack_rebind.size());
+             (unsigned)g_pack_rebind.size(), g_posse_social_isolated, g_posse_mate_isolated);
     return std::string(b) + d;
 }
 

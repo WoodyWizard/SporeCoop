@@ -444,7 +444,8 @@ static void resolve(const Verdict& v)
     }
     g_revive_cd_until = 0; // actual death clears the cooldown for the fresh respawn
     g_revive_cd_world = 0;
-    game::apply_damage(body, 1e6f, 0, nullptr); // the game's own death: the caption, the respawn at the nest
+    // P1-17: use damageType = 2 (kMelee) instead of 0 (kExplosive), which launches corpses skyward with locoMode = 3.
+    game::apply_damage(body, 1e6f, 2, nullptr); // the game's own death: the caption, the respawn at the nest
     if (alive(body)) { // the game takes no damage now (a pausing caption): again until it does
         g_kill_body = body;
         g_kill_serial = game::object_serial(body);
@@ -474,7 +475,7 @@ static void kill_tick(void* avatar, double now)
         return;
     g_kill_next = now + 1;
     g_kill_retries++;
-    game::apply_damage(avatar, 1e6f, 0, nullptr);
+    game::apply_damage(avatar, 1e6f, 2, nullptr); // P1-17: kMelee (2), not kExplosive (0)
 }
 
 bool guard(void* avatar, float& damage)

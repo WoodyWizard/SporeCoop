@@ -9,6 +9,8 @@
 #include "cell_logic.h"
 #define CELLSYNC_PURE_HELPERS_ONLY
 #include "cellsync.h"
+#define CELLSYNC_INTERNAL_PURE_ONLY
+#include "cellsync_internal.h"
 #include "lineage_cells_logic.h"
 #include "view_centres.h"
 
@@ -937,6 +939,71 @@ int main(int argc, char** argv)
         CHECK(should_free_child_attachment(77u, 0u, 10u, false));
         CHECK(!should_free_child_attachment(77u, 20u, 10u, false));
         CHECK(should_free_child_attachment(77u, 20u, 10u, true));
+    }
+    // P1-08: Host SoftBodyLod ActiveBox exemption for puppets, partner-visible poison clouds, and poison NPCs
+    {
+        CHECK(cellsync::soft_lod_keep_in_active_box(true, 2, false, false));  // off-screen partner puppet
+        CHECK(cellsync::soft_lod_keep_in_active_box(false, 5, false, true));  // poison cloud in partner view
+        CHECK(!cellsync::soft_lod_keep_in_active_box(false, 5, false, false)); // poison cloud outside partner view
+        CHECK(cellsync::soft_lod_keep_in_active_box(false, 2, true, true));   // poison NPC in partner view
+        CHECK(!cellsync::soft_lod_keep_in_active_box(false, 2, false, true)); // normal non-poison NPC
+        CHECK(!cellsync::soft_lod_keep_in_active_box(false, 6, false, true)); // type-6 part token
+    }
+    // P1-09: ActiveBox inner-75% loot check, recentering helper, and mGoldenCell eviction protection
+    {
+        const float vb[6] = {-10.f, -8.f, -2.f, 10.f, 8.f, 2.f};
+        const float inside[3] = {0.f, 0.f, 0.f};
+        const float edge_in[3] = {7.4f, -5.9f, 1.4f};
+        const float outside_75[3] = {8.0f, 0.f, 0.f}; // inside 100%, outside inner 75% (7.5)
+        const float far_off[3] = {120.f, -60.f, 0.f};
+        CHECK(cellsync::point_in_inner_active_box(inside, vb));
+        CHECK(cellsync::point_in_inner_active_box(edge_in, vb));
+        CHECK(!cellsync::point_in_inner_active_box(outside_75, vb));
+        CHECK(!cellsync::point_in_inner_active_box(far_off, vb));
+
+        float shifted[6];
+        std::memcpy(shifted, vb, sizeof shifted);
+        cellsync::center_active_box_on_point(shifted, far_off);
+        CHECK(cellsync::point_in_inner_active_box(far_off, shifted));
+        CHECK(std::fabs((shifted[3] - shifted[0]) - 20.f) < 1e-4f);
+        CHECK(std::fabs((shifted[4] - shifted[1]) - 16.f) < 1e-4f);
+
+        // Degenerate zero-size box still gets safe positive half-extent floor
+        float deg[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        cellsync::center_active_box_on_point(deg, far_off);
+        CHECK(cellsync::point_in_inner_active_box(far_off, deg));
+
+        // mGoldenCell eviction guard
+        CHECK(!cellsync::should_protect_golden_in_soft_lod(10u, 0u, true, true, true, true));
+        CHECK(!cellsync::should_protect_golden_in_soft_lod(10u, 10u, true, true, true, true));
+        CHECK(!cellsync::should_protect_golden_in_soft_lod(10u, 20u, false, false, false, false));
+        CHECK(cellsync::should_protect_golden_in_soft_lod(10u, 20u, true, false, false, false));
+        CHECK(cellsync::should_protect_golden_in_soft_lod(10u, 20u, false, true, false, false));
+        CHECK(cellsync::should_protect_golden_in_soft_lod(10u, 20u, false, false, true, false));
+        CHECK(cellsync::should_protect_golden_in_soft_lod(10u, 20u, false, false, false, true));
+    }
+    // P1-10: Chunk PvP dmg_type 6 -> 4 remap and victim -> attacker recoil vector
+    {
+        CHECK(cellsync::remap_hurt_feedback_dmg_type(6) == 4);
+        CHECK(cellsync::remap_hurt_feedback_dmg_type(1) == 1);
+        CHECK(cellsync::remap_hurt_feedback_dmg_type(3) == 3);
+        CHECK(cellsync::remap_hurt_feedback_dmg_type(4) == 4);
+        CHECK(cellsync::remap_hurt_feedback_dmg_type(5) == 5);
+
+        float dir[3] = {};
+        // Victim at (2, 0, 0), attacker at (5, 4, 0) -> victim->attacker is (+3, +4, 0) / 5 = (+0.6, +0.8, 0)
+        cellsync::hurt_recoil_dir(2.f, 0.f, 0.f, 5.f, 4.f, 0.f, dir);
+        CHECK(std::fabs(dir[0] - 0.6f) < 1e-4f);
+        CHECK(std::fabs(dir[1] - 0.8f) < 1e-4f);
+        CHECK(std::fabs(dir[2]) < 1e-4f);
+        // Coincident / degenerate positions fall back safely to (+1, 0, 0)
+        cellsync::hurt_recoil_dir(1.f, 2.f, 0.f, 1.f, 2.f, 0.f, dir);
+        CHECK(dir[0] == 1.f && dir[1] == 0.f && dir[2] == 0.f);
+    }
+    // P2-02: Spare particle slot 1499 owner tag must be non-zero to prevent fluid wrap-teleport
+    {
+        CHECK(cellsync::spare_particle_owner(0x00010042) == 0x00010042);
+        CHECK(cellsync::spare_particle_owner(0) == 1);
     }
     if (g_fail) {
         printf("cell_tests: %d FAILED\n", g_fail);

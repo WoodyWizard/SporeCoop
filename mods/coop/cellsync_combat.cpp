@@ -1066,21 +1066,28 @@ AreaCull g_area_cull[4];
 uint32_t g_sim_frame, g_boxes_frame, g_area_skips0; // h_WorldScale counts SimUpdates; pop_tiles notes its box build
 void area_cull_note(uint8_t area, uint8_t* c);
 uintptr_t a_CullRet; // DestroyCell's return address in the cell update after ShouldCullCell (0xE7C3E6)
-// host: is the cell's sphere inside a partner's visible box (as 0xE5CDE0 tests the host's own box)?
-static bool in_partner_view(uint8_t* c)
+// host: is the sphere (pos, radius) inside a partner's visible box (as 0xE5CDE0 tests the host's own box)?
+bool pos_in_partner_view(const float pos[3], float radius)
 {
-    float r = 1.7f * F<float>(c, kSize);
-    if (!std::isfinite(r))
+    if (!pos || !std::isfinite(pos[0]) || !std::isfinite(pos[1]) || !std::isfinite(radius))
         return false;
     for (int id = 1; id < 4; id++) {
         uint8_t* pc = puppet_cell(id);
         if (!pc)
             continue;
-        float dx = std::fabs(F<float>(c, kPos) - F<float>(pc, kPos)), dy = std::fabs(F<float>(c, kPos + 4) - F<float>(pc, kPos + 4));
-        if (dx <= 15.f + r && dy <= 11.f + r)
+        float dx = std::fabs(pos[0] - F<float>(pc, kPos));
+        float dy = std::fabs(pos[1] - F<float>(pc, kPos + 4));
+        if (dx <= 15.f + radius && dy <= 11.f + radius)
             return true;
     }
     return false;
+}
+bool in_partner_view(uint8_t* c)
+{
+    if (!c || !skg::readable(c, kSize + 4))
+        return false;
+    float r = 1.7f * F<float>(c, kSize);
+    return pos_in_partner_view((const float*)(c + kPos), r);
 }
 Destroy_t o_Destroy;
 std::map<uintptr_t, uint32_t> g_dbg_destroy_by; // RE (BUG-0355): DestroyCell calls by return address

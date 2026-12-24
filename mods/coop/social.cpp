@@ -44,7 +44,10 @@ static Ctx C;
 
 static uintptr_t a_AbilityMode;
 static uintptr_t a_RelMgrGet, a_RelGet, a_RelEvent, a_RelRecord, a_SocialMode, a_DnaWorth, a_PlayAbility,
-    a_PlayReaction, a_BarPtr, a_StimClear, a_GoalFind;
+    a_PlayReaction, a_BarPtr, a_StimClear, a_GoalFind, a_SpeciesMgrGet, a_SpeciesGetTuning, a_CanHunt;
+typedef uint8_t(SK_THISCALL* CanHunt_t)(void*, void*);
+static CanHunt_t o_CanHunt = nullptr;
+static uint32_t g_can_hunt_suppressed = 0;
 
 static constexpr uint32_t kSocialStimulus = 0x10000; // the avatar engages an NPC socially
 static constexpr float kActRange = 12.f;             // m between the guest and the NPC for an action
@@ -1978,6 +1981,86 @@ static uint8_t guest_social_player_of(void* c)
 
 bool is_guest_social_npc(void* c) { return guest_social_player_of(c) != 0; }
 
+bool is_guest_engaged_proxy(void* c)
+{
+    if (!c || !is_guest() || g_engaged < 0 || !game::in_creature_stage())
+        return false;
+    return npc::proxy((uint16_t)g_engaged) == c;
+}
+
+static uint8_t guest_social_species_player(uint32_t sp_inst)
+{
+    if (!sp_inst || !is_host() || !C.sess || !C.sess->connected() || !game::in_creature_stage())
+        return 0;
+    if (g_games.empty() && g_pre_holds.empty())
+        return 0;
+    const double now = H ? H->time_seconds() : 0.0;
+    for (const auto& [k, g] : g_games) {
+        if (g.finishing ? (now >= g.finish_until) : (now - g.last > kEngageTime))
+            continue;
+        void* hc = game::live(g.ref);
+        if (hc && game::species_instance(hc) == sp_inst)
+            return k.first;
+    }
+    for (const auto& [from, entry] : g_pre_holds) {
+        const PreHold& ph = entry.second;
+        if (now >= ph.until)
+            continue;
+        void* hc = game::live(ph.ref);
+        if (hc && game::species_instance(hc) == sp_inst)
+            return from;
+    }
+    return 0;
+}
+
+// P1-15: Verified EP1 cCreatureBase::CanHunt at VA 0x00C03010 (SporeBin 0x00C02EB0 + 0x160;
+// __thiscall uint8_t(void* self, void* target), ret 4 at 0x00C0301D/0x00C03092/0x00C030B7).
+// Prologue: 56 8B F1 E8 C8 88 00 00 84 C0 75 04 5E C2 04 00.
+static uintptr_t resolve_can_hunt()
+{
+    if (!H)
+        return 0;
+    const uintptr_t a = H->rebase(0x00C03010u);
+    static constexpr uint8_t kPrologue[16] = {0x56, 0x8B, 0xF1, 0xE8, 0xC8, 0x88, 0x00, 0x00,
+                                              0x84, 0xC0, 0x75, 0x04, 0x5E, 0xC2, 0x04, 0x00};
+    if (!a || !skg::readable((const void*)a, sizeof kPrologue) ||
+        memcmp((const void*)a, kPrologue, sizeof kPrologue) != 0)
+        return 0;
+    return a;
+}
+
+static uint8_t SK_THISCALL h_CanHunt(void* self, void* target)
+{
+    if (is_host() && game::in_creature_stage() && self && target && (!g_games.empty() || !g_pre_holds.empty()) &&
+        skg::readable(self, game::kFlagsOff + 4) && skg::readable(target, game::kSpeciesKeyOff + 4)) {
+        bool is_player_or_pack = ((field<uint32_t>(self, game::kFlagsOff) & 0x100u) != 0) ||
+                                 (game::avatar_herd() && game::herd_of(self) == game::avatar_herd()) ||
+                                 (creature_rivals::active() &&
+                                  creature_rivals::creature_family_owner(self) < rivals::kMaxPlayers);
+        if (!is_player_or_pack && skg::readable(self, 4)) {
+            void** vt = *(void***)self;
+            if (vt && skg::readable(vt, 0xD4) && vt[0xD0 / 4])
+                is_player_or_pack = vcall<bool>(self, 0xD0 / 4);
+        }
+        if (is_player_or_pack) {
+            const uint8_t exact_player = guest_social_player_of(target);
+            const bool exact = (exact_player != 0);
+            const uint8_t sp_player = exact ? exact_player : guest_social_species_player(game::species_instance(target));
+            uint8_t hunter_owner = 255;
+            const bool crivals = creature_rivals::active();
+            if (crivals) {
+                const uint8_t po = npc::pack_owner_of_creature(self);
+                hunter_owner = (po < rivals::kMaxPlayers) ? po : creature_rivals::creature_family_owner(self);
+            }
+            if (social_logic::should_suppress_can_hunt(true, true, true, exact, sp_player, crivals, hunter_owner)) {
+                g_can_hunt_suppressed++;
+                return 0u;
+            }
+        }
+    }
+    return o_CanHunt(self, target);
+}
+
 std::string games_dump()
 {
     std::string out;
@@ -2098,6 +2181,45 @@ static bool has_siren_song(void* c)
     if (!goals || !skg::readable(goals, 4))
         return false;
     return thiscall<uint32_t>(a_GoalFind, goals, 2, 1, 0, 0) != 0xFFFFFFFFu;
+}
+
+// P1-14: Keep Siren Song goal slot (2, 1) countdown timer >= 1.0 s on Host while Guest social is active
+// (EP1 BT_GoalFind 0x00BCA230 returns (slot << 16) | gen; 8 slots of 0x44 bytes, float mf00 at slot+0x00,
+// decremented by AddAlphaFade 0x00D85470 which only pauses while mn1d8 == 0x341BD4BE).
+static void keep_siren_song_alive(void* c)
+{
+    if (!c || !a_GoalFind || !skg::readable((uint8_t*)c + 0xB48, 4))
+        return;
+    void* goals = field<void*>(c, 0xB48);
+    if (!goals || !skg::readable(goals, 4))
+        return;
+    const uint32_t h = thiscall<uint32_t>(a_GoalFind, goals, 2, 1, 0, 0);
+    if (h == 0xFFFFFFFFu)
+        return;
+    const uint32_t slot = h >> 16;
+    if (slot >= 8u)
+        return;
+    uint8_t* entry = (uint8_t*)goals + slot * 0x44u;
+    if (!skg::readable(entry, 0x44u) || IsBadWritePtr(entry, 4))
+        return;
+    if (*(const uint32_t*)(entry + 0x24) != 2u || *(const uint32_t*)(entry + 0x28) != 1u)
+        return;
+    float* timer = (float*)entry;
+    *timer = social_logic::clamp_siren_song_timer(*timer, 1.0f);
+}
+
+// P1-14: Vanilla Siren Song 2.0x social score multiplier (verified EP1 VA 0x01582F24 at 0x00D9B112).
+static float siren_song_score_mult()
+{
+    if (H) {
+        const uintptr_t va = H->rebase(0x01582F24u);
+        if (va && skg::readable((const void*)va, sizeof(float))) {
+            const float m = *(const float*)va;
+            if (std::isfinite(m) && m > 0.0f && m <= 10.0f)
+                return m;
+        }
+    }
+    return 2.0f;
 }
 
 // BUG-1843 / BUG-1985: clear residual combat/aggro stimuli, exit active BT_Attack (0x02D852E6) so
@@ -2495,6 +2617,7 @@ static void host_pre_engage(uint8_t from, uint16_t id, int pack_limit = -1)
         game::exit_bt(c); // BUG-1985: release BT_Attack before pausing AI
     net::Vec3 pos = game::position(c);
     g_pre_holds[from] = {id, PreHold{now + 6.0, pos, game::health(c), game::live_ref(c, 0x18EB45Eu)}};
+    keep_siren_song_alive(c); // P1-14: pause Siren Song decay while Guest pre-hold is active
     if (g_guest_befriend_fix) {
         game::stop(c);
         game::set_orientation(c, facing_quat(pos, game::position(pup), game::orientation(c)));
@@ -2634,6 +2757,7 @@ static void host_engage(uint8_t from, uint16_t id, int pack_limit, uint16_t seq 
     if (g.prompts.empty())
         g_games.erase({from, id}); // no candidates: the old way (any social ability is a round)
     else {
+        keep_siren_song_alive(c); // P1-14: keep Siren Song active for the whole Guest social session
         if (g_guest_befriend_fix) {
             game::stop(c);
             game::set_orientation(c, facing_quat(g.anchor, game::position(pup), game::orientation(c)));
@@ -2684,6 +2808,7 @@ static void host_prompt_tick(double now)
             it = g_pre_holds.erase(it);
             continue;
         }
+        keep_siren_song_alive(c); // P1-14: keep Siren Song timer >= 1.0 s while Guest pre-hold is active
         if (g_guest_befriend_fix) {
             net::Vec3 cur = game::position(c);
             game::stop(c);
@@ -2735,6 +2860,7 @@ static void host_prompt_tick(double now)
             continue;
         }
         // BUG-1843: abort immediately if NPC took damage or turned hostile so AI resumes and fights back
+        keep_siren_song_alive(c); // P1-14: keep Siren Song timer >= 1.0 s while Guest social is active
         int rel = host_npc_relation(c, from);
         bool turned_hostile = (rel == 5) && (creature_rivals::active() || !has_siren_song(c));
         if (game::health(c) < g.start_hp - 0.01f || turned_hostile) {
@@ -2910,6 +3036,8 @@ static void host_act(uint8_t from, uint16_t id, uint32_t type, uint32_t guest_ke
         bool match = key == p.key;
         if (match && g_guest_befriend_fix)
             pts += guest_pack_bonus(from, pup, c, key);
+        // P1-14: apply vanilla Siren Song 2.0x social score multiplier (EP1 0x01582F24 at 0x00D9B112).
+        pts = social_logic::apply_siren_song_score(pts, has_siren_song(c), siren_song_score_mult());
         // BUG-2026: cap single-round score progress before the minimum required rounds (so e.g. a Lv3 player
         // cannot one-shot a 2-round social on round 1/2, while still winning cleanly on round 2/2).
         float prefix_points = 0.f;
@@ -3012,6 +3140,9 @@ void init(const SkHost* host, SkMod* mod, const Ctx& ctx)
     a_BarPtr = H->sym("SporeCoop::AbilityBar_ptr");      // BUG-1842
     a_StimClear = H->sym("SporeCoop::BT_ClearStimulus"); // BUG-1843
     a_GoalFind = H->sym("SporeCoop::BT_GoalSlotFind");   // BUG-1843
+    a_SpeciesMgrGet = H->sym("Editors::cSpeciesManager::Get");
+    a_SpeciesGetTuning = H->sym("SporeCoop::cSpeciesManager_GetTuning");
+    a_CanHunt = resolve_can_hunt(); // P1-15: EP1 0x00C03010 cCreatureBase::CanHunt
     a_GoalUI = H->sym("SporeCoop::CreatureGoalUI_Get");
     a_GoalRefresh = H->sym("SporeCoop::SpeciesGoal_Refresh");
     a_AbilityMode = H->sym("Simulator::cCreatureGameData::GetAbilityMode");
@@ -3041,6 +3172,8 @@ void init(const SkHost* host, SkMod* mod, const Ctx& ctx)
         H->hook_create(M, (void*)a_RelEvent, (void*)h_RelEvent, (void**)&o_RelEvent);
     if (uintptr_t a = H->sym("SporeCoop::SpeciesGoal_Update"))
         H->hook_create(M, (void*)a, (void*)h_GoalUpdate, (void**)&o_GoalUpdate);
+    if (a_CanHunt)
+        H->hook_create(M, (void*)a_CanHunt, (void*)h_CanHunt, (void**)&o_CanHunt);
 }
 
 static void flush_species_table_now(double now)
@@ -3231,6 +3364,51 @@ static void* find_species_creature(uint32_t inst)
     return q.found;
 }
 
+// P1-13: Resolve cSpeciesArchetype* (tuning) for species k so we read archetype+0x400 (mNumKillsForExtinction),
+// never cSpeciesProfile+0x400 (capsInfos hash-map internals). Prefer any live creature's +0xE84, else resolve a
+// matching cHerd's archetype key (+0x88) via cSpeciesManager::GetTuning (0x004E00C0).
+static void* resolve_species_archetype(const ResourceKey& k)
+{
+    struct Q {
+        uint32_t inst;
+        void* sp;
+        void* arch;
+        uint32_t herd_arch_key;
+    } q{k.instance, game::species_by_key({k.instance, k.type, k.group}), nullptr, 0u};
+    game::for_each_object(
+        [](void* o, uint32_t noun, void* u) {
+            auto* q = (Q*)u;
+            if (!o)
+                return true;
+            if (noun == 0x18EB45Eu && !q->arch && skg::readable(o, 0xE88) &&
+                game::species_key(o).instance == q->inst) {
+                if (void* a = field<void*>(o, 0xE84); a && skg::readable(a, 0x404)) {
+                    q->arch = a;
+                    return false;
+                }
+            } else if (noun == game::kHerdNoun && !q->herd_arch_key && skg::readable(o, 0xA8)) {
+                const bool match_key = field<uint32_t>(o, 0x98) == q->inst;
+                const bool match_sp = q->sp && field<void*>(o, 0xA4) == q->sp;
+                if (match_key || match_sp) {
+                    const uint32_t ak = field<uint32_t>(o, 0x88);
+                    if (ak != 0u)
+                        q->herd_arch_key = ak;
+                }
+            }
+            return true;
+        },
+        &q);
+    if (q.arch)
+        return q.arch;
+    if (q.herd_arch_key && a_SpeciesMgrGet && a_SpeciesGetTuning) {
+        if (void* sm = cdecl_call<void*>(a_SpeciesMgrGet)) {
+            if (void* a = thiscall<void*>(a_SpeciesGetTuning, sm, q.herd_arch_key, 0); a && skg::readable(a, 0x404))
+                return a;
+        }
+    }
+    return nullptr;
+}
+
 static bool apply_species_record_fallback(void* mgr, int event, const ResourceKey& k)
 {
     uint32_t* rec = (mgr && a_RelRecord) ? thiscall<uint32_t*>(a_RelRecord, (uint8_t*)mgr + 0x20, &k) : nullptr;
@@ -3238,25 +3416,13 @@ static bool apply_species_record_fallback(void* mgr, int event, const ResourceKe
         return false;
     int32_t r0 = (int32_t)rec[0];
     uint32_t i0 = rec[2], k0 = rec[3];
+    uint32_t ext_need = 3u;
     if (event == 0 || event == 5) {
-        rec[3]++;
-        if ((int32_t)rec[0] != 5) {
-            void* sp = game::species_by_key({k.instance, k.type, k.group});
-            uint32_t ext_need = (sp && skg::readable(sp, 0x404)) ? field<uint32_t>(sp, 0x400) : 3u;
-            if (ext_need > 0 && rec[3] >= ext_need)
-                rec[0] = 5;
-            else if (rec[0] == 0)
-                rec[0] = 1;
-        }
-    } else if (event == 3) {
-        rec[2]++;
-        if ((int32_t)rec[0] != 6) {
-            if (rec[2] >= 3)
-                rec[0] = 6;
-            else if ((int32_t)rec[0] < 3)
-                rec[0] = 3;
-        }
+        void* arch = resolve_species_archetype(k);
+        const uint32_t raw_ext = (arch && skg::readable(arch, 0x404)) ? field<uint32_t>(arch, 0x400) : 0u;
+        ext_need = social_logic::sanitize_extinction_kills(raw_ext);
     }
+    social_logic::apply_species_record_step(event, ext_need, rec[0], rec[2], rec[3]);
     H->run_outside_frame(refresh_cards, nullptr);
     H->log(M, SK_INFO, "social: species event %d species %08X (no live herd creature loaded): relation %d -> %d, impressed %u -> %u, killed %u -> %u",
            event, k.instance, r0, (int32_t)rec[0], i0, rec[2], k0, rec[3]);
@@ -3741,11 +3907,12 @@ std::string status()
         snprintf(b, sizeof b,
                  "social(host): acts_in=%u impressed=%u recruited=%u refused=%u games=%u species_tx=%u goal_dna_paid=%u "
                  "goal_dna_dropped=%u goal_owed=%u goal_owed_paid=%u prompts_sent=%u answers=%u answers_wrong=%u "
-                 "answers_early=%u prompt_fails=%u games_forgotten=%u rel_mat=%u befriend_fix=%d npc_holds=%u guest_pts=%u host_sp=%u expired_told=%u\n",
+                 "answers_early=%u prompt_fails=%u games_forgotten=%u rel_mat=%u befriend_fix=%d npc_holds=%u guest_pts=%u host_sp=%u expired_told=%u can_hunt_sup=%u\n",
                  g_acts_in, g_impressed, g_recruited, g_refused, (unsigned)g_games.size(), g_table_tx, g_goal_dna_paid,
                  g_goal_dna_dropped, (unsigned)g_goal_owed.size(), g_goal_owed_paid, g_prompts_sent, g_answers,
                  g_answers_wrong, g_answers_early, g_prompt_fails, g_games_forgotten, g_rel_materialized,
-                 (int)g_guest_befriend_fix, g_npc_holds, g_guest_pts_used, g_host_sp_added, g_expired_told);
+                 (int)g_guest_befriend_fix, g_npc_holds, g_guest_pts_used, g_host_sp_added, g_expired_told,
+                 g_can_hunt_suppressed);
     else
         snprintf(b, sizeof b,
                  "social(guest): engaged=%d engages=%u reengages=%u acts_sent=%u results_in=%u species_rx=%u species_fixed=%u "

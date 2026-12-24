@@ -375,6 +375,53 @@ static void test_meter_seq_and_proxy_guards()
     assert(!apply_event_needs_herd(2));
     assert(!apply_event_needs_herd(4));
     assert(!apply_event_needs_herd(6));
+
+    // P1-13: Extinction threshold sanitization from cSpeciesArchetype +0x400 and rec[3] kill reset on event == 3
+    assert(sanitize_extinction_kills(0u) == 3u);
+    assert(sanitize_extinction_kills(5u) == 5u);
+    assert(sanitize_extinction_kills(64u) == 64u);
+    assert(sanitize_extinction_kills(65u) == 3u);
+    assert(sanitize_extinction_kills(0x12345678u) == 3u); // garbage hash-map memory rejected
+    {
+        uint32_t rel = 0u, imp = 0u, kills = 0u;
+        apply_species_record_step(0, 3u, rel, imp, kills);
+        assert(kills == 1u && rel == 1u);
+        apply_species_record_step(5, 3u, rel, imp, kills);
+        assert(kills == 2u && rel == 1u);
+        // Impressing resets kills (rec[3] = 0), matching EP1 0x00BA4480
+        apply_species_record_step(3, 3u, rel, imp, kills);
+        assert(kills == 0u && imp == 1u && rel == 3u);
+        apply_species_record_step(3, 3u, rel, imp, kills);
+        apply_species_record_step(3, 3u, rel, imp, kills);
+        assert(kills == 0u && imp == 3u && rel == 6u);
+        // Subsequent kills reach extinction at ext_need == 2
+        rel = 0u; imp = 0u; kills = 0u;
+        apply_species_record_step(0, 2u, rel, imp, kills);
+        assert(rel == 1u && kills == 1u);
+        apply_species_record_step(0, 2u, rel, imp, kills);
+        assert(rel == 5u && kills == 2u);
+    }
+
+    // P1-14: Siren Song timer floor (>= 1.0 s) and 2.0x social score multiplier
+    assert(std::fabs(clamp_siren_song_timer(0.2f) - 1.0f) < 1e-6f);
+    assert(std::fabs(clamp_siren_song_timer(-0.5f) - 1.0f) < 1e-6f);
+    assert(std::fabs(clamp_siren_song_timer(std::numeric_limits<float>::quiet_NaN()) - 1.0f) < 1e-6f);
+    assert(std::fabs(clamp_siren_song_timer(8.5f) - 8.5f) < 1e-6f);
+    assert(std::fabs(apply_siren_song_score(3.0f, false, 2.0f) - 3.0f) < 1e-6f);
+    assert(std::fabs(apply_siren_song_score(3.0f, true, 2.0f) - 6.0f) < 1e-6f);
+    assert(std::fabs(apply_siren_song_score(3.0f, true, 0.0f) - 6.0f) < 1e-6f); // invalid mult falls back to 2.0
+    assert(std::fabs(apply_siren_song_score(3.0f, true, std::numeric_limits<float>::quiet_NaN()) - 6.0f) < 1e-6f);
+
+    // P1-15: CanHunt suppression for active Guest social targets & species (Together vs Creature Rivals)
+    assert(!should_suppress_can_hunt(false, true, true, true, 1u, false, 0u));  // not Host
+    assert(!should_suppress_can_hunt(true, false, true, true, 1u, false, 0u));  // not Creature stage
+    assert(!should_suppress_can_hunt(true, true, false, true, 1u, false, 0u));  // wild predator (not player/pack)
+    assert(should_suppress_can_hunt(true, true, true, true, 1u, false, 0u));    // exact social target in Together
+    assert(should_suppress_can_hunt(true, true, true, false, 1u, false, 0u));   // sibling of social species in Together
+    assert(!should_suppress_can_hunt(true, true, true, false, 0u, false, 0u));  // unrelated species in Together
+    assert(should_suppress_can_hunt(true, true, true, true, 1u, true, 0u));     // exact held Guest social NPC in Rivals
+    assert(should_suppress_can_hunt(true, true, true, false, 1u, true, 1u));    // Guest 1 packmate skips Guest 1 social species
+    assert(!should_suppress_can_hunt(true, true, true, false, 1u, true, 0u));   // Host packmate can still hunt other herds of species in Rivals
 }
 
 int main()

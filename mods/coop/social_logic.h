@@ -523,4 +523,65 @@ inline bool apply_event_needs_herd(int event)
     return event == 0 || event == 3 || event == 5;
 }
 
+// P1-13: Sanitize cSpeciesArchetype::mNumKillsForExtinction (+0x400) and apply fallback record transitions,
+// including zeroing rec[3] (kills) on event == 3 (matching EP1 ApplyEvent 0x00BA4B54 -> 0x00BA4480).
+inline uint32_t sanitize_extinction_kills(uint32_t raw_ext)
+{
+    return (raw_ext >= 1u && raw_ext <= 64u) ? raw_ext : 3u;
+}
+
+inline void apply_species_record_step(int event, uint32_t ext_need, uint32_t& rel, uint32_t& imp, uint32_t& kills)
+{
+    if (event == 0 || event == 5) {
+        kills++;
+        if (static_cast<int32_t>(rel) != 5) {
+            if (ext_need > 0u && kills >= ext_need)
+                rel = 5u;
+            else if (rel == 0u)
+                rel = 1u;
+        }
+    } else if (event == 3) {
+        kills = 0u;
+        imp++;
+        if (static_cast<int32_t>(rel) != 6) {
+            if (imp >= 3u)
+                rel = 6u;
+            else if (static_cast<int32_t>(rel) < 3)
+                rel = 3u;
+        }
+    }
+}
+
+// P1-14: Keep Siren Song stimulus/goal timer >= 1.0 s while Guest social is active, and apply vanilla's
+// 2.0x social score multiplier (EP1 0x01582F24, read at 0x00D9B112) when Siren Song is active on the NPC.
+inline float clamp_siren_song_timer(float cur_timer, float min_timer = 1.0f)
+{
+    return (!std::isfinite(cur_timer) || cur_timer < min_timer) ? min_timer : cur_timer;
+}
+
+inline float apply_siren_song_score(float pts, bool has_siren, float mult)
+{
+    if (!has_siren)
+        return pts;
+    const float safe_mult = (std::isfinite(mult) && mult > 0.0f && mult <= 10.0f) ? mult : 2.0f;
+    return pts * safe_mult;
+}
+
+// P1-15: Mirror vanilla CanHunt (EP1 0x00C03010) social-target suppression for active Guest socials.
+inline bool should_suppress_can_hunt(bool is_host, bool in_creature, bool hunter_is_player_or_pack,
+                                     bool target_is_exact_guest_social, uint8_t target_species_social_guest,
+                                     bool rivals_active, uint8_t hunter_owner)
+{
+    if (!is_host || !in_creature || !hunter_is_player_or_pack)
+        return false;
+    if (target_is_exact_guest_social)
+        return true;
+    if (target_species_social_guest != 0u) {
+        if (!rivals_active)
+            return true;
+        return hunter_owner == target_species_social_guest;
+    }
+    return false;
+}
+
 } // namespace social_logic
