@@ -135,6 +135,8 @@ static void note_shared_chieftain()
     }
 }
 
+static std::unordered_set<void*> g_roster_refused_citizens; // P1-28: citizens whose selection was just refused
+
 // a player may select only their own members of the player tribe
 using SetSelected_t = int(SK_THISCALL*)(void*, int);
 static SetSelected_t o_SetSelected;
@@ -153,12 +155,56 @@ static int SK_THISCALL h_SetSelected(void* spatial, int sel)
                 g_foreign_clicks++;
                 g_foreign_owner = owner;
                 g_foreign_n++;
+                if (g_roster_refused_citizens.size() < 64)
+                    g_roster_refused_citizens.insert(c);
             }
         } else if (owner == me) {
             g_own_sel_n++;
         }
     }
     return o_SetSelected(spatial, sel);
+}
+
+// P1-28: Walk cTribeDisplayStrategy::mEffectTree (roster + 0x94, sentinel + 0x98, root + 0xA0, key + 0x10,
+// mUiState + 0x18; verified EP1 0x00CCB270 / 0x00E5C780) without game calls to inspect cached mUiState.
+static uint32_t* find_roster_ui_state(void* roster, void* citizen)
+{
+    if (!roster || !citizen || !skg::readable((const uint8_t*)roster + 0x94, 0x14))
+        return nullptr;
+    uintptr_t sentinel = (uintptr_t)roster + 0x98;
+    uintptr_t cur = F<uintptr_t>(roster, 0xA0); // mAnchor.mpParent = root
+    uintptr_t best = sentinel;
+    uintptr_t key = (uintptr_t)citizen;
+    for (int steps = 0; cur != 0 && cur != sentinel && steps < 64; steps++) {
+        if (!skg::readable((const void*)cur, 0x1C))
+            return nullptr;
+        uintptr_t nk = F<uintptr_t>((void*)cur, 0x10);
+        if (nk >= key) {
+            best = cur;
+            cur = F<uintptr_t>((void*)cur, 0x04); // mpLeft
+        } else {
+            cur = F<uintptr_t>((void*)cur, 0x00); // mpRight
+        }
+    }
+    if (best == sentinel || !skg::readable((const void*)best, 0x1C))
+        return nullptr;
+    if (F<uintptr_t>((void*)best, 0x10) != key)
+        return nullptr;
+    return (uint32_t*)((uint8_t*)best + 0x18);
+}
+
+// P1-28: Compute local hover/highlight bit (matching EP1 0x00CCB2D7..0x00CCB2F4:
+// cCombatant::GetIsHighlighting() at citizen+0x629 || spatial->vt[0x24]()).
+static bool citizen_local_highlight(void* citizen)
+{
+    if (!citizen)
+        return false;
+    if (skg::readable((const uint8_t*)citizen + 0x629, 1) && F<uint8_t>(citizen, 0x629) != 0)
+        return true;
+    void* spatial = (uint8_t*)citizen + 0xC0;
+    if (vtable_ok(spatial, 0x28) && vcall<uint8_t>(spatial, 0x24 / 4) != 0)
+        return true;
+    return false;
 }
 
 // BUG-1987: Fix right-side Tribe roster UI visual desync and "Select Entire Tribe" toggle in Tribe Together.
@@ -178,17 +224,38 @@ using TribeRosterSyncCard_t = void(SK_THISCALL*)(void*, void*);
 static TribeRosterSyncCard_t o_TribeRosterSyncCard = nullptr;
 static void SK_THISCALL h_TribeRosterSyncCard(void* roster, void* citizen)
 {
+    const bool check_foreign = g_roster_sel_fix && a_TribeRosterPostCard && roster && citizen && active() &&
+                               !tribe_rivals::active() && is_citizen(citizen);
+    bool is_foreign = false;
+    bool was_refused = false;
+    bool has_prev = false;
+    uint32_t prev_state = 0u;
+    if (check_foreign) {
+        uint8_t me = C.sess->my_id();
+        uint8_t owner = owner_of(citizen);
+        is_foreign = (owner != 0xFF && owner != me && !can_share_chieftain(me, owner));
+        if (is_foreign) {
+            was_refused = g_roster_refused_citizens.erase(citizen) > 0;
+            if (uint32_t* st = find_roster_ui_state(roster, citizen)) {
+                has_prev = true;
+                prev_state = *st;
+            }
+        }
+    }
     o_TribeRosterSyncCard(roster, citizen);
-    if (!g_roster_sel_fix || !a_TribeRosterPostCard || !roster || !citizen || !active() || tribe_rivals::active())
+    if (!is_foreign || F<uint8_t>(citizen, kSelectedOff) != 0)
         return;
-    if (!is_citizen(citizen))
-        return;
-    uint8_t me = C.sess->my_id();
-    uint8_t owner = owner_of(citizen);
-    if (owner != 0xFF && owner != me && !can_share_chieftain(me, owner) && F<uint8_t>(citizen, kSelectedOff) == 0) {
-        bool in_combat = skg::readable((const uint8_t*)citizen + 0x629, 1) && F<uint8_t>(citizen, 0x629) != 0;
-        thiscall<void>(a_TribeRosterPostCard, roster, citizen,
-                       tribe_logic::roster_card_unselected_state(g_roster_and_rings_ui_fix, in_combat));
+    // P1-28: Preserve local hover highlight (GetIsHighlighting || spatial->vt[0x24]()) and post 0x03E41916 only
+    // when mUiState actually needs clearing (e.g. refused click where o_TribeRosterSyncCard short-circuited).
+    const bool local_hi = citizen_local_highlight(citizen);
+    const uint32_t want = (uint32_t)tribe_logic::roster_card_unselected_state(g_roster_and_rings_ui_fix, local_hi);
+    uint32_t* cur_st = find_roster_ui_state(roster, citizen);
+    const bool has_cur = (cur_st != nullptr);
+    const uint32_t cur_state = has_cur ? *cur_st : 0u;
+    if (tribe_logic::should_post_roster_card_clear(was_refused, has_prev, prev_state, has_cur, cur_state, want)) {
+        thiscall<void>(a_TribeRosterPostCard, roster, citizen, (int)want);
+        if (cur_st)
+            *cur_st = want;
     }
 }
 
@@ -228,11 +295,20 @@ static int SK_THISCALL h_TribeRosterHandleMsg(void* self_plus_38, uint32_t msg_i
                 o_TribeRosterSyncCard(roster, m);
             }
             for (void* fm : foreign_all) {
-                if (F<uint8_t>(fm, kSelectedOff) != 0)
+                bool was_refused = g_roster_refused_citizens.erase(fm) > 0;
+                if (F<uint8_t>(fm, kSelectedOff) != 0) {
                     vcall<int>((uint8_t*)fm + 0xC0, 0x54 / 4, 0);
-                bool in_combat = skg::readable((const uint8_t*)fm + 0x629, 1) && F<uint8_t>(fm, 0x629) != 0;
-                thiscall<void>(a_TribeRosterPostCard, roster, fm,
-                               tribe_logic::roster_card_unselected_state(g_roster_and_rings_ui_fix, in_combat));
+                    o_TribeRosterSyncCard(roster, fm);
+                }
+                const bool local_hi = citizen_local_highlight(fm);
+                const uint32_t want =
+                    (uint32_t)tribe_logic::roster_card_unselected_state(g_roster_and_rings_ui_fix, local_hi);
+                uint32_t* cur_st = find_roster_ui_state(roster, fm);
+                if (was_refused || (cur_st && *cur_st != want)) {
+                    thiscall<void>(a_TribeRosterPostCard, roster, fm, (int)want);
+                    if (cur_st)
+                        *cur_st = want;
+                }
             }
             if (a_TerrainCursorGet_sel) {
                 if (void* tc = skg::cdecl_call<void*>(a_TerrainCursorGet_sel)) {
@@ -329,10 +405,13 @@ LIFECYCLE_STATE(
     [] {
         g_mirror_roster_ui.clear();
         g_host_roster_sent.clear();
+        g_roster_refused_citizens.clear();
         g_last_roster_ui_tx = 0.0;
         g_last_roster_ui_full = 0.0;
     },
-    []() -> size_t { return g_mirror_roster_ui.size() + g_host_roster_sent.size(); });
+    []() -> size_t {
+        return g_mirror_roster_ui.size() + g_host_roster_sent.size() + g_roster_refused_citizens.size();
+    });
 
 // Verified EP1 0x00CCA550 (caller 0x00CCC918: push edi; mov ecx, ebp; call 0x00CCA550) is __thiscall
 // int(cTribeRosterUI*, cCreatureCitizen*). Body overwrites ecx at 0x00CCA564 before reading it, so Host may pass nullptr.
@@ -344,8 +423,7 @@ static int SK_THISCALL h_ActivityStatus(void* self, void* citizen)
         citizen) {
         if (GEntry* g = gm_of(citizen); g && mirror_ok(*g)) {
             if (auto it = g_mirror_roster_ui.find(g->id); it != g_mirror_roster_ui.end()) {
-                if (skg::readable((const uint8_t*)citizen + 0x629, 1))
-                    F<uint8_t>(citizen, 0x629) = tribe_logic::unpack_roster_in_combat(it->second.flags) ? 1u : 0u;
+                // P1-28: Never overwrite citizen+0x629 (cCombatant::mIsHighlighting = local mouse hover).
                 return tribe_logic::unpack_roster_activity(it->second.flags);
             }
         }
@@ -405,12 +483,12 @@ static void host_send_roster_ui_tribe(void* t, uint8_t target_pid, bool full_ref
         int act = (o_ActivityStatus && skg::readable(c, 0xB50) && F<void*>(c, 0xB4C) != nullptr)
                       ? o_ActivityStatus(nullptr, c)
                       : 0;
-        bool in_combat = skg::readable((const uint8_t*)c + 0x629, 1) && F<uint8_t>(c, 0x629) != 0;
-        bool is_baby = skg::readable((const uint8_t*)c + kAgeOff, 1) && F<uint8_t>(c, kAgeOff) == 0;
+        // P1-28: citizen+0x629 is cCombatant::mIsHighlighting (local hover), NOT combat; leave bit 4 clear on wire.
+        bool is_baby = skg::readable((const uint8_t*)c + kAgeOff, 4) && F<int>(c, kAgeOff) == 0;
         uint8_t baby_pct = 0u;
         if (is_baby && o_BabyGrowth && baby_mgr)
             baby_pct = tribe_logic::pack_baby_growth_pct(o_BabyGrowth(baby_mgr, c));
-        MirrorRosterUi cur{tribe_logic::pack_roster_ui_flags(act, in_combat, is_baby), baby_pct};
+        MirrorRosterUi cur{tribe_logic::pack_roster_ui_flags(act, false, is_baby), baby_pct};
         auto it = g_host_roster_sent.find(hm->id);
         int baby_diff = (it != g_host_roster_sent.end()) ? ((int)cur.baby_pct - (int)it->second.baby_pct) : 0;
         bool changed = (it == g_host_roster_sent.end()) || (it->second.flags != cur.flags) ||
@@ -477,10 +555,6 @@ void on_roster_ui_msg(net::Reader& r)
         if (!r.ok())
             return;
         g_mirror_roster_ui[id] = {flags, baby_pct};
-        if (void* m = member_mirror(id);
-            m && game::listed(m, kMemberNoun) && skg::readable((const uint8_t*)m + 0x629, 1)) {
-            F<uint8_t>(m, 0x629) = tribe_logic::unpack_roster_in_combat(flags) ? 1u : 0u;
-        }
     }
 }
 

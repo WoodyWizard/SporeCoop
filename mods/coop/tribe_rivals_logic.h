@@ -1972,4 +1972,33 @@ inline bool should_alert_protected_npc_attack(double now, double last_alert_at,
     return (now - last_alert_at) >= cooldown_sec;
 }
 
+// P1-23: In Tribe Rivals, block cTribeToTribeMission completion and TribeStage_AddGoalProgress for all player-owned
+// rival tribes AND for NPC tribes unless the local player's relation with that NPC is Allied or Conquered.
+inline bool should_block_npc_mission_completion(bool rivals_active, uint8_t tribe_owner, NpcRel local_rel)
+{
+    if (!rivals_active)
+        return false;
+    if (rivals::valid_player(tribe_owner))
+        return true;
+    return local_rel != NpcRel::Allied && local_rel != NpcRel::Conquered;
+}
+
+// P1-29: Canonicalize cRelationshipManager::NormalizePair (EP1 0x00D00B60) on Host in Tribe Rivals so every
+// (humanPol, npcPol) pair swaps to (npcPol, humanPol) and every (npcPol, humanPol) pair stays canonical.
+enum class RelPairNorm : uint8_t { Passthrough = 0, Keep = 1, Swap = 2 };
+
+inline RelPairNorm normalize_tribe_rel_pair(bool rivals_active, bool is_host, uint32_t pol_a, uint32_t pol_b,
+                                            uint8_t owner_a, uint8_t owner_b)
+{
+    if (!rivals_active || !is_host || pol_a == 0 || pol_b == 0)
+        return RelPairNorm::Passthrough;
+    const bool a_player = rivals::valid_player(owner_a);
+    const bool b_player = rivals::valid_player(owner_b);
+    if (a_player && !b_player)
+        return RelPairNorm::Swap;
+    if (!a_player && b_player)
+        return RelPairNorm::Keep;
+    return RelPairNorm::Passthrough;
+}
+
 } // namespace tribe_rivals

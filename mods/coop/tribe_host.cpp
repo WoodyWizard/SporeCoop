@@ -382,8 +382,8 @@ void host_tick(double now)
                     if (c && game::is_dead(c))
                         dead_to_remove.push_back(c);
                 for (void* c : dead_to_remove) {
-                    if (skg::readable(tr, 0x120) && F<void*>(tr, 0x11C) == c)
-                        F<void*>(tr, 0x11C) = nullptr;
+                    // P1-30: Do not null tr+0x11C manually; cTribe::RemoveMember (EP1 0x00C96070) calls
+                    // cTribe::SetLeader(nullptr) (0x00C007A0) when IsLeader(c) is true, releasing +0x11C cleanly.
                     vcall<void>(tr, 0x9C / 4, c, 1); // cTribe::RemoveMember(c, destroy=1)
                 }
             }

@@ -1619,6 +1619,63 @@ static void wave1_tribe_p0_fixes()
     CHECK(!should_isolate_beastmaster(true, true, 8, true));
 }
 
+static void wave2_tribe_fixes()
+{
+    // P1-21: cTribeModeStrategy+0xA8 unlock recognition depends on key presence (1..9), not "NEW!" badge val != 0.
+    CHECK(!is_unlocked_tool_map_key(0));
+    CHECK(is_unlocked_tool_map_key(1));
+    CHECK(is_unlocked_tool_map_key(5));
+    CHECK(is_unlocked_tool_map_key(9));
+    CHECK(!is_unlocked_tool_map_key(10));
+    CHECK(!is_unlocked_tool_map_key(-1));
+
+    // P1-22: Guest Rival social session instrument mask merges built/purchased/held instruments {4,5,6} and
+    // falls back to Maracas (bit 5) if empty so session->mCommands (+0x1E4) never softlocks mMode = -1.
+    CHECK(social_session_instrument_mask(0u, 0u, 0u) == (1u << 5));
+    CHECK(social_session_instrument_mask((1u << 1) | (1u << 2), 0u, 0u) == (1u << 5)); // non-instruments ignored
+    CHECK(social_session_instrument_mask((1u << 4), 0u, 0u) == (1u << 4));              // built Horns only
+    CHECK(social_session_instrument_mask(0u, (1u << 6), 0u) == (1u << 6));              // unlocked Didgeridoos only
+    CHECK(social_session_instrument_mask(0u, 0u, (1u << 4) | (1u << 6)) == ((1u << 4) | (1u << 6)));
+    CHECK(social_session_instrument_mask((1u << 5), (1u << 4) | (1u << 9), (1u << 6)) ==
+          ((1u << 4) | (1u << 5) | (1u << 6)));
+
+    // P1-24: Social audio relay to peers in Tribe Rivals (resolved owner, allied peer, unresolved owner >= 8u end).
+    CHECK(!should_relay_social_audio_to_peer(true, false, 1, 0, false, false, false, false));  // never relay to host 0
+    CHECK(should_relay_social_audio_to_peer(true, false, 1, 1, false, false, false, false));   // own start/prompt
+    CHECK(!should_relay_social_audio_to_peer(true, false, 1, 2, false, false, false, false));  // unrelated rival skipped
+    CHECK(should_relay_social_audio_to_peer(true, false, 1, 2, true, false, false, false));    // allied peer gets audio
+    CHECK(should_relay_social_audio_to_peer(true, false, 1, 2, true, true, true, false));      // allied peer gets end if idle
+    CHECK(!should_relay_social_audio_to_peer(true, false, 1, 2, true, true, true, true));      // allied peer keeps own live session
+    CHECK(should_relay_social_audio_to_peer(true, false, 1, 1, false, true, true, false));     // owner gets own end
+    // Unresolved owner (0xFF, e.g. NPC last-exit fallback): never relay non-end, relay end ONLY to peers needing end with no live session.
+    CHECK(!should_relay_social_audio_to_peer(true, false, 0xFF, 1, false, false, true, false));
+    CHECK(should_relay_social_audio_to_peer(true, false, 0xFF, 1, false, true, true, false));
+    CHECK(!should_relay_social_audio_to_peer(true, false, 0xFF, 1, false, true, false, false));
+    CHECK(!should_relay_social_audio_to_peer(true, false, 0xFF, 1, false, true, true, true));
+    // Together mode or force_end relays to every guest peer (1..7).
+    CHECK(should_relay_social_audio_to_peer(false, false, 0xFF, 1, false, false, false, false));
+    CHECK(should_relay_social_audio_to_peer(true, true, 0xFF, 2, false, true, false, true));
+
+    // P1-26: Alliance celebration gate checks session+0x08 performing tribe first (fixing NPC last-exit drop).
+    CHECK(should_allow_alliance_celebration(false, true, false, true, false, true, false));     // Together: always allow
+    CHECK(should_allow_alliance_celebration(true, true, true, true, false, false, false));      // Host perf + NPC last-exit -> ALLOW
+    CHECK(!should_allow_alliance_celebration(true, true, false, true, false, false, true));     // Guest perf + NPC last-exit -> BLOCK
+    CHECK(!should_allow_alliance_celebration(true, true, false, true, false, true, true));      // Guest perf + Guest last-exit -> BLOCK
+    // Non-SocialBand fallback (e.g. food gift): allow Host or NPC last-exit when Host is Allied; block Guest rival.
+    CHECK(should_allow_alliance_celebration(true, false, false, true, true, false, false));     // Host BT -> ALLOW
+    CHECK(should_allow_alliance_celebration(true, false, false, true, false, false, true));     // NPC last-exit + Host allied -> ALLOW
+    CHECK(!should_allow_alliance_celebration(true, false, false, true, false, false, false));   // NPC last-exit + Host not allied -> BLOCK
+    CHECK(!should_allow_alliance_celebration(true, false, false, true, false, true, true));     // Guest rival BT -> BLOCK
+
+    // P1-28: Roster card clear posting avoids 60 Hz idle spam while clearing refused clicks and stale mUiState.
+    CHECK(!should_post_roster_card_clear(false, true, 0u, true, 0u, 0u)); // idle unselected frame -> no post
+    CHECK(!should_post_roster_card_clear(false, true, 2u, true, 2u, 2u)); // idle hovered frame -> no post
+    CHECK(should_post_roster_card_clear(true, true, 2u, true, 2u, 2u));   // refused click while hovering (o_Sync short-circuited) -> post 2 once
+    CHECK(should_post_roster_card_clear(true, true, 0u, true, 0u, 0u));   // refused click while unhovered (o_Sync short-circuited) -> post 0 once
+    CHECK(!should_post_roster_card_clear(true, true, 0u, true, 2u, 2u));  // o_Sync already posted 0->2 transition -> no duplicate post
+    CHECK(should_post_roster_card_clear(false, true, 1u, true, 1u, 0u));  // stale mUiState != want -> post
+}
+
 int main(int argc, char** argv)
 {
     g_nofix = argc > 1 && !strcmp(argv[1], "--nofix");
@@ -1651,6 +1708,7 @@ int main(int argc, char** argv)
     bug2027_to_2030_stream_audit_tribe_fixes();
     bug2038_to_2042_tribe_ui_gaps();
     wave1_tribe_p0_fixes();
+    wave2_tribe_fixes();
     if (g_fail) {
         printf("tribe_tests: %d FAILED\n", g_fail);
         return 1;

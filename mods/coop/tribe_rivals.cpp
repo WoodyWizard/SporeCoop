@@ -342,8 +342,13 @@ static void flush_tool_ui_unlocks_task(void*)
     void* ui = a_TribeUiGet ? skg::cdecl_call<void*>(a_TribeUiGet) : nullptr;
     if (!ui || !a_ToolSetAt || !skg::readable((uint8_t*)ui + 0xA8, 0x18))
         return;
+    // P1-23 / P1-21: Skip tools whose key is already present in cTribeUI+0xA8 (even when Planner close zeroed val=0)
+    // so repeated FoodTotal / conquest syncs never spam NEW! badges or unlock notifications.
+    uint16_t existing = tribe::read_unlocked_tool_mask();
     for (int kind : kinds) {
         if (kind < kMinToolKind || kind > kMaxToolKind)
+            continue;
+        if ((existing & (1u << (kind - 1))) != 0)
             continue;
         // BUG-1625 / BUG-1674: call Tribe_UnlockToolNotify outside Present before inserting into cTribeUI+0xA8.
         if (a_UnlockToolNotify)
@@ -352,6 +357,7 @@ static void flush_tool_ui_unlocks_task(void*)
         int* slot = thiscall<int*>(a_ToolSetAt, (uint8_t*)ui + 0xA8, &k);
         if (slot)
             *slot = 1;
+        existing |= (uint16_t)(1u << (kind - 1));
     }
 }
 
@@ -824,6 +830,67 @@ void* tribe_of_player(uint8_t pid)
 
 bool is_player_owned_tribe(void* t) { return rivals::valid_player(owner_of_tribe(t)); }
 
+static NpcRel local_npc_rel_for_tribe(void* t)
+{
+    if (!t)
+        return NpcRel::Neutral;
+    uint32_t np = tribe_pol(t);
+    if (is_host())
+        return np ? g_npc_rels.get(0, np) : NpcRel::Neutral;
+    if (np) {
+        for (const auto& e : g_guest_npc_rels)
+            if (e.npc_pol == np)
+                return e.rel;
+    }
+    net::Vec3 p = tribe::tribe_pos(t);
+    float best_d = 30.0f;
+    NpcRel best = NpcRel::Neutral;
+    for (const auto& e : g_guest_npc_rels) {
+        float d = net::dist(p, {e.x, e.y, e.z});
+        if (d < best_d) {
+            best_d = d;
+            best = e.rel;
+        }
+    }
+    return best;
+}
+
+bool is_host_allied_with_npc(void* target_tribe)
+{
+    if (!is_host() || !active() || !target_tribe || is_player_owned_tribe(target_tribe))
+        return false;
+    uint32_t np = tribe_pol(target_tribe);
+    return np != 0 && g_npc_rels.get(0, np) == NpcRel::Allied;
+}
+
+static void host_grant_npc_tools_to_guest(uint8_t pid, void* npc_t)
+{
+    if (!is_host() || !active() || pid == 0 || !rivals::valid_player(pid) || !npc_t)
+        return;
+    void* gt = tribe_of_player(pid);
+    if (!gt || !skg::readable(gt, 0x19DC))
+        return;
+    uint32_t already = F<uint32_t>(gt, 0x19D8);
+    for (void* tool : tribe::tribe_tools(npc_t)) {
+        int kind = tribe::tool_type(tool);
+        if (kind < kMinToolKind || kind > kMaxToolKind)
+            continue;
+        if ((already & (1u << kind)) != 0)
+            continue;
+        already |= (1u << kind);
+        if (a_SetToolPurchased)
+            thiscall<void>(a_SetToolPurchased, gt, kind);
+        net::Writer w;
+        write_draft_apply(w, {pid, DraftApplyKind::ToolUnlock, (uint32_t)kind});
+        rivals::send_faction_to(pid, rivals::Stage::Tribe, wire::rivals_faction::SK_DRAFT_APPLY, w);
+        if (H && M)
+            H->log(M, SK_INFO, "tribe_rivals: unlocked NPC tool kind=%d for guest player %u (P1-23)", kind,
+                   (unsigned)pid);
+    }
+}
+
+static std::unordered_set<void*> g_blocked_npc_missions_logged;
+
 // RTS-03: True on host when `t` is reserved in g_stored_assign for a currently disconnected player.
 static bool is_reserved_tribe(void* t)
 {
@@ -1293,12 +1360,17 @@ static bool SK_THISCALL h_MissionComplete(void* mission)
 {
     if (g_tribe_082_fix && active() && mission && skg::readable(mission, 0x84)) {
         void* t = F<void*>(mission, 0x80);
-        if (t && should_block_rival_mission(true, owner_of_tribe(t))) {
-            g_rival_mission_blocked++;
-            if (H && M)
-                H->log(M, SK_INFO, "tribe_rivals: blocked NPC mission completion for player-owned rival tribe %p (BUG-1580)",
-                       t);
-            return false;
+        if (t) {
+            uint8_t own = owner_of_tribe(t);
+            NpcRel rel = rivals::valid_player(own) ? NpcRel::Neutral : local_npc_rel_for_tribe(t);
+            if (should_block_npc_mission_completion(true, own, rel)) {
+                g_rival_mission_blocked++;
+                if (H && M && g_blocked_npc_missions_logged.insert(t).second)
+                    H->log(M, SK_INFO,
+                           "tribe_rivals: blocked NPC mission completion for tribe %p (owner=%u rel=%s, BUG-1580/P1-23)",
+                           t, (unsigned)own, npc_rel_name(rel));
+                return false;
+            }
         }
     }
     return o_MissionComplete(mission);
@@ -1308,12 +1380,17 @@ using StageAddGoal_t = void(SK_THISCALL*)(void*, int, void*);
 static StageAddGoal_t o_StageAddGoal = nullptr;
 static void SK_THISCALL h_StageAddGoal(void* self, int kind, void* tribe)
 {
-    if (g_tribe_082_fix && active() && tribe && should_block_rival_mission(true, owner_of_tribe(tribe))) {
-        g_rival_mission_blocked++;
-        if (H && M)
-            H->log(M, SK_INFO, "tribe_rivals: blocked totem/goal progress (kind=%d) for player-owned rival tribe %p (BUG-1580)",
-                   kind, tribe);
-        return;
+    if (g_tribe_082_fix && active() && tribe) {
+        uint8_t own = owner_of_tribe(tribe);
+        NpcRel rel = rivals::valid_player(own) ? NpcRel::Neutral : local_npc_rel_for_tribe(tribe);
+        if (should_block_npc_mission_completion(true, own, rel)) {
+            g_rival_mission_blocked++;
+            if (H && M && g_blocked_npc_missions_logged.insert(tribe).second)
+                H->log(M, SK_INFO,
+                       "tribe_rivals: blocked totem/goal progress (kind=%d) for tribe %p (owner=%u rel=%s, BUG-1580/P1-23)",
+                       kind, tribe, (unsigned)own, npc_rel_name(rel));
+            return;
+        }
     }
     if (!active() && tribe::active() && tribe && tribe::goal_progress_already_credited(self, tribe)) {
         if (H && M)
@@ -1422,8 +1499,10 @@ static void SK_THISCALL h_SetConquered(void* t, bool conquered)
                 if (!already) {
                     note_subjugation_time(best_p);
                     maybe_award_npc_chronicle_points(best_p, np, true); // GD-43
-                    if (best_p != 0)
+                    if (best_p != 0) {
                         history::record_tribe_outcome(best_p, false);
+                        host_grant_npc_tools_to_guest(best_p, t); // P1-23
+                    }
                 }
                 if (g_tribe_alliance_sync_fix)
                     host_sync_npc_rels_to_guests();
@@ -1431,6 +1510,29 @@ static void SK_THISCALL h_SetConquered(void* t, bool conquered)
         }
     }
     o_SetConquered(t, conquered);
+}
+
+// P1-29: Hook cRelationshipManager::NormalizePair (decomp OrderPair 0x00d009a0 -> EP1 0x00D00B60, rebased via
+// H->rebase) on Host in Tribe Rivals so (guestPol, npcPol) canonicalizes to (npcPol, guestPol) across all 8
+// cRelationshipManager map accessors instead of splitting into two separate relationship entries.
+static constexpr uintptr_t kEP1_RelNormalizePair = 0x00D00B60u;
+using RelNormalizePair_t = void(SK_CDECL*)(uint32_t*, uint32_t*);
+static RelNormalizePair_t o_RelNormalizePair = nullptr;
+static void SK_CDECL h_RelNormalizePair(uint32_t* a, uint32_t* b)
+{
+    if (a && b && active() && is_host() && game::mode_id() == modes::kTribe) {
+        uint32_t pa = *a;
+        uint32_t pb = *b;
+        RelPairNorm act = normalize_tribe_rel_pair(true, true, pa, pb, owner_of_pol(pa), owner_of_pol(pb));
+        if (act == RelPairNorm::Swap) {
+            *a = pb;
+            *b = pa;
+            return;
+        }
+        if (act == RelPairNorm::Keep)
+            return;
+    }
+    o_RelNormalizePair(a, b);
 }
 
 using ApplyRel_t = float(SK_THISCALL*)(void*, uint32_t, uint32_t, uint32_t, float);
@@ -1553,8 +1655,10 @@ static float SK_THISCALL h_ApplyRel(void* mgr, uint32_t polA, uint32_t polB, uin
                     if (prev != NpcRel::Allied && next == NpcRel::Allied) {
                         note_subjugation_time(actor);
                         maybe_award_npc_chronicle_points(actor, polA, false); // GD-43
-                        if (actor != 0)
+                        if (actor != 0) {
                             history::record_tribe_outcome(actor, true);
+                            host_grant_npc_tools_to_guest(actor, npc_t); // P1-23
+                        }
                     }
                     if (g_tribe_alliance_sync_fix && next != prev)
                         host_sync_npc_rels_to_guests();
@@ -1593,8 +1697,10 @@ static float SK_THISCALL h_ApplyRel(void* mgr, uint32_t polA, uint32_t polB, uin
                         if (prev != NpcRel::Allied && next == NpcRel::Allied) {
                             note_subjugation_time(actor);
                             maybe_award_npc_chronicle_points(actor, npc_pol, false); // GD-43
-                            if (actor != 0)
+                            if (actor != 0) {
                                 history::record_tribe_outcome(actor, true);
+                                host_grant_npc_tools_to_guest(actor, npc_t); // P1-23
+                            }
                         }
                         if (g_tribe_alliance_sync_fix)
                             host_sync_npc_rels_to_guests();
@@ -3794,8 +3900,10 @@ static void host_eval_tick(double now)
                     if (cur != NpcRel::Allied && live == NpcRel::Allied) {
                         note_subjugation_time((uint8_t)p);
                         maybe_award_npc_chronicle_points((uint8_t)p, np, false); // GD-43
-                        if (p != 0)
+                        if (p != 0) {
                             history::record_tribe_outcome((uint8_t)p, true);
+                            host_grant_npc_tools_to_guest((uint8_t)p, t); // P1-23
+                        }
                     }
                     rels_changed = true;
                 }
@@ -4408,6 +4516,7 @@ static void reset_runtime(bool restore_game)
     g_my_tribe_serial = 0;
     g_save_temp_unswapped = false;
     g_npc_rels.clear();
+    g_blocked_npc_missions_logged.clear();
     g_known_living_npcs.clear();
     g_stage_won_reported = false;
     g_race_end_handled = false;
@@ -4677,6 +4786,14 @@ void init(const SkHost* host, SkMod* mod, net::Session* sess)
         H->hook_create(M, (void*)a_CommunityEditorSell, (void*)h_CommunityEditorSell, (void**)&o_CommunityEditorSell);
     if (a_RelApply)
         H->hook_create(M, (void*)a_RelApply, (void*)h_ApplyRel, (void**)&o_ApplyRel);
+    // P1-29: Hook cRelationshipManager::NormalizePair (EP1 0x00D00B60, rebased via H->rebase) with prologue check.
+    if (uintptr_t a = H->rebase(kEP1_RelNormalizePair); a && skg::readable((const void*)a, 11)) {
+        const uint8_t* b = (const uint8_t*)a;
+        if (b[0] == 0x56 && b[1] == 0xE8 && b[6] == 0x2D && b[7] == 0x02 && b[8] == 0x4C && b[9] == 0x65 &&
+            b[10] == 0x01) {
+            H->hook_create(M, (void*)a, (void*)h_RelNormalizePair, (void**)&o_RelNormalizePair);
+        }
+    }
     if (a_TribeGoalListener)
         H->hook_create(M, (void*)a_TribeGoalListener, (void*)h_TribeGoalListener, (void**)&o_TribeGoalListener);
 

@@ -1415,6 +1415,36 @@ int main()
             auto rich_tog = plan_tool_buy(false, 1, 1, 40.f, false, 50, true, true, true);
             CHECK(rich_tog.ok && rich_tog.food_cost > 0);
         }
+
+        // P1-23: NPC mission/goal completion in Tribe Rivals blocked unless local player is Allied or Conquered.
+        {
+            // Player-owned rival tribes are always blocked regardless of rel
+            CHECK(should_block_npc_mission_completion(true, 0, NpcRel::Conquered));
+            CHECK(should_block_npc_mission_completion(true, 1, NpcRel::Allied));
+            // NPC tribes (kNoOwner): allow ONLY Allied or Conquered for local player
+            CHECK(!should_block_npc_mission_completion(true, kNoOwner, NpcRel::Allied));
+            CHECK(!should_block_npc_mission_completion(true, kNoOwner, NpcRel::Conquered));
+            CHECK(should_block_npc_mission_completion(true, kNoOwner, NpcRel::Neutral));
+            CHECK(should_block_npc_mission_completion(true, kNoOwner, NpcRel::Hostile));
+            CHECK(should_block_npc_mission_completion(true, kNoOwner, NpcRel::Annoyed));
+            CHECK(should_block_npc_mission_completion(true, kNoOwner, NpcRel::Friendly));
+            // Non-Rivals: never blocked
+            CHECK(!should_block_npc_mission_completion(false, kNoOwner, NpcRel::Neutral));
+            CHECK(!should_block_npc_mission_completion(false, 1, NpcRel::Neutral));
+        }
+
+        // P1-29: NormalizePair canonicalization on Host in Tribe Rivals puts any human player second (npc, human).
+        {
+            CHECK(normalize_tribe_rel_pair(true, true, 100u, 200u, 1, kNoOwner) == RelPairNorm::Swap); // (guest, npc) -> swap
+            CHECK(normalize_tribe_rel_pair(true, true, 100u, 200u, 0, kNoOwner) == RelPairNorm::Swap); // (host, npc) -> swap
+            CHECK(normalize_tribe_rel_pair(true, true, 200u, 100u, kNoOwner, 1) == RelPairNorm::Keep); // (npc, guest) -> keep
+            CHECK(normalize_tribe_rel_pair(true, true, 200u, 100u, kNoOwner, 0) == RelPairNorm::Keep); // (npc, host) -> keep
+            CHECK(normalize_tribe_rel_pair(true, true, 100u, 101u, 1, 2) == RelPairNorm::Passthrough); // PvP pair
+            CHECK(normalize_tribe_rel_pair(true, true, 200u, 201u, kNoOwner, kNoOwner) == RelPairNorm::Passthrough);
+            CHECK(normalize_tribe_rel_pair(true, true, 0u, 200u, 1, kNoOwner) == RelPairNorm::Passthrough);
+            CHECK(normalize_tribe_rel_pair(true, false, 100u, 200u, 1, kNoOwner) == RelPairNorm::Passthrough); // guest
+            CHECK(normalize_tribe_rel_pair(false, true, 100u, 200u, 1, kNoOwner) == RelPairNorm::Passthrough); // Together
+        }
     }
     if (g_fail) {
         printf("tribe_rivals_tests: %d FAILED\n", g_fail);

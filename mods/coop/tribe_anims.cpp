@@ -861,7 +861,10 @@ static void send_social_audio_prop(uint32_t prop_hash, float val, bool force_end
     const bool rivals_on = tribe_rivals::active();
     uint8_t owner = 0xFFu;
     if (rivals_on && !force_end) {
-        owner = g_bt_current_tribe ? tribe_rivals::owner_of_tribe(g_bt_current_tribe) : 0xFFu;
+        // P1-24: Prefer the ending session's actual performing tribe (session+0x08 from SocialBand_OrderNodeDestroy)
+        // over g_bt_current_tribe so an NPC audience member exiting last still resolves the performing rival.
+        void* ctx_tribe = g_ending_social_perf_tribe ? g_ending_social_perf_tribe : g_bt_current_tribe;
+        owner = ctx_tribe ? tribe_rivals::owner_of_tribe(ctx_tribe) : 0xFFu;
         if (owner >= 8u && !is_end)
             return;
     }
@@ -874,11 +877,13 @@ static void send_social_audio_prop(uint32_t prop_hash, float val, bool force_end
     for (const auto& p : C.sess->players()) {
         if (p.id == 0 || p.id >= 8u)
             continue;
-        if (rivals_on && !force_end) {
-            if (owner >= 8u || (p.id != owner && !rivals::allied(owner, p.id)))
-                continue;
-        }
         auto& st = g_social_audio_peer[p.id];
+        const bool allied = (rivals_on && !force_end && owner < 8u) ? rivals::allied(owner, p.id) : false;
+        const bool check_live = (rivals_on && !force_end && is_end && (owner >= 8u || p.id != owner));
+        const bool has_live = check_live ? peer_has_live_social_session(p.id) : false;
+        if (!tribe_logic::should_relay_social_audio_to_peer(rivals_on, force_end, owner, p.id, allied, is_end,
+                                                            st.host_needs_end(), has_live))
+            continue;
         if (!st.host_should_send(in_tribe, prop_hash, force_end))
             continue;
         st.host_note_sent(in_tribe, prop_hash, val, force_end);

@@ -31,6 +31,8 @@ void note_pvp_aggression(uint8_t sender_pid, uint8_t target_pid);
 uint8_t owner_of_tribe(void* tribe);
 void* tribe_of_player(uint8_t pid);
 bool is_player_owned_tribe(void* tribe);
+// P1-26: Host-side check whether Host (pid 0) is Allied with an NPC tribe in g_npc_rels.
+bool is_host_allied_with_npc(void* target_tribe);
 
 // R1: Guest perspective swap state (used by tribe_mirrors.cpp to map host tribes cleanly).
 bool perspective_swapped();

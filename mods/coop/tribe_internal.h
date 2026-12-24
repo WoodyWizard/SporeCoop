@@ -495,6 +495,7 @@ void* make_player_tool(int type, const net::Vec3& pos);
 constexpr uintptr_t kToolDragOff = 0x34 + 0x72; // the tool's spatial (+0x34) +0x72: the palette is dragging it
 
 std::vector<void*> tribe_tools(void* t);
+uint16_t read_unlocked_tool_mask();
 extern void* g_test_dragged;
 void* tribe_of_index(int i);
 void for_each_tool(bool all, ToolFn fn, void* user);
@@ -896,12 +897,14 @@ struct RecentTribeEvent {
 // Shared from tribe.cpp
 extern void* g_spoof_get_player_tribe;
 extern void* g_spoof_player_tribe;
+extern void* g_ending_social_perf_tribe;
 extern uint32_t g_cmds_sent;
 extern bool g_world_map_fix;
 extern std::unordered_map<uint32_t, SocialUiSnap> g_social_snaps;
 extern uint32_t g_live_together_soc_idx;
 uint32_t social_session_index_from_ptr(const void* session);
 void ensure_social_band_pool_reserved();
+bool peer_has_live_social_session(uint8_t pid);
 extern std::unordered_set<void*> g_strip_now;
 extern uint32_t g_epics, g_epic_kills;
 extern uintptr_t a_SessionGet;

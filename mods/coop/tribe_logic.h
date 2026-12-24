@@ -2128,4 +2128,69 @@ inline bool baby_growth_use_synced_value(bool fix, bool is_guest, bool active, b
     return fix && is_guest && active && !local_play && in_tribe && has_entry && is_baby;
 }
 
+// P1-21: cTribeModeStrategy::IsObjectAllowed checks key presence in +0xA8 regardless of mValue ("NEW!" badge cleared
+// to 0 on Planner close by ClearNodeField4).
+inline bool is_unlocked_tool_map_key(int key) { return key >= 1 && key <= 9; }
+
+// P1-22: Compute the {4=Horns, 5=Maracas, 6=Didgeridoos} instrument bitmask for a rival performing tribe so
+// CommunityApproach::Start populates session->mCommands (+0x1E4) from that tribe's own tools instead of Host's +0xA8.
+// Falls back to Maracas (bit 5, vanilla starting instrument) if empty so mCommands never softlocks mMode = -1.
+inline uint32_t social_session_instrument_mask(uint32_t built_mask, uint32_t purchased_mask, uint32_t held_mask)
+{
+    constexpr uint32_t kSocialInstBits = (1u << 4) | (1u << 5) | (1u << 6);
+    uint32_t mask = (built_mask | purchased_mask | held_mask) & kSocialInstBits;
+    return mask != 0u ? mask : (1u << 5);
+}
+
+// P1-24: Decide whether Host should relay a Tribal social audio property to `peer_id` in Tribe Rivals or Together.
+// Fixes the contradictory owner >= 8u guard on end props and avoids killing another peer's own live social session.
+inline bool should_relay_social_audio_to_peer(bool rivals_on, bool force_end, uint8_t owner, uint8_t peer_id,
+                                              bool allied_with_owner, bool is_end, bool peer_needs_end,
+                                              bool peer_has_live_social)
+{
+    if (peer_id == 0 || peer_id >= 8u)
+        return false;
+    if (!rivals_on || force_end)
+        return true;
+    if (owner < 8u) {
+        if (peer_id != owner && !allied_with_owner)
+            return false;
+        if (is_end && peer_id != owner && peer_has_live_social)
+            return false;
+        return true;
+    }
+    return is_end && peer_needs_end && !peer_has_live_social;
+}
+
+// P1-26: Decide whether Host's TribeAllianceCelebration should run in Tribe Rivals.
+// When invoked from SocialBand_OrderNodeDestroy, `has_ending_perf` gives the exact session+0x08 performing tribe so
+// Host keeps its celebration even if an NPC audience member exits last. For non-SocialBand callers (e.g. food gifts),
+// allow Host or NPC last-exit when Host is Allied with target_tribe, while blocking other player-owned rival tribes.
+inline bool should_allow_alliance_celebration(bool rivals_on, bool has_ending_perf, bool ending_perf_is_host,
+                                              bool has_bt_tribe, bool bt_is_host, bool bt_is_other_player,
+                                              bool host_allied_with_target)
+{
+    if (!rivals_on)
+        return true;
+    if (has_ending_perf)
+        return ending_perf_is_host;
+    if (!has_bt_tribe || bt_is_host)
+        return true;
+    if (bt_is_other_player)
+        return false;
+    return host_allied_with_target;
+}
+
+// P1-28: Decide whether h_TribeRosterSyncCard needs to post 0x03E41916 (TribeRoster_PostCardState) for an unselected
+// foreign villager. Avoids 60 Hz message spam on idle/hover frames while clearing rogue card glow on refused clicks.
+inline bool should_post_roster_card_clear(bool was_refused, bool has_prev, uint32_t prev_state, bool has_cur,
+                                          uint32_t cur_state, uint32_t want_state)
+{
+    if (has_cur && cur_state != want_state)
+        return true;
+    if (was_refused && (!has_prev || prev_state == want_state))
+        return true;
+    return false;
+}
+
 } // namespace tribe_logic
