@@ -22,6 +22,19 @@ inline bool starter_warn_host_mode_allows(uint32_t host_mode, int kind)
     return false;
 }
 
+// Pure occlusion & focus helpers for locked F9 clicks/typing when a native Spore modal overlaps F9.
+inline bool modal_rect_contains_point(int cx, int cy, float x1, float y1, float x2, float y2)
+{
+    if (!(x2 > x1) || !(y2 > y1))
+        return false;
+    return (float)cx >= x1 && (float)cx < x2 && (float)cy >= y1 && (float)cy < y2;
+}
+
+inline bool should_suppress_locked_edit(bool native_modal_focused, bool click_occluded_by_modal)
+{
+    return native_modal_focused || click_occluded_by_modal;
+}
+
 } // namespace coop_ui
 
 #ifndef COOP_UI_PURE_HELPERS_ONLY

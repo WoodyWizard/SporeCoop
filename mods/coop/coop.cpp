@@ -1904,7 +1904,8 @@ void menu_check_task(void*)
     g_history_up = history;
     g_comm_active = comm_active;
     if (g_overlay_clip_screens_fix)
-        notify::set_covered(guide || history || coop_ui::is_open() || pm || comm_active || civ::planner_open());
+        notify::set_covered(guide || history || coop_ui::is_open() || pm || comm_active || civ::planner_open() ||
+                            pause_guard::any_planner_open());
     else
         notify::set_covered(guide || history);
 }
@@ -2099,7 +2100,7 @@ void on_overlay(void*, int, void*)
                              world::load_queued() || mode_switch_pending();
     const bool comm_now = g_overlay_clip_screens_fix && g_comm_active.load();
     const bool ui_or_modal = g_menu_up || g_guide_up || g_history_up || comm_now || coop_ui::is_open() ||
-                             coop_ui::game_modal_up() || civ::planner_open();
+                             coop_ui::game_modal_up() || civ::planner_open() || pause_guard::any_planner_open();
     bool labels = !ui_or_modal && !loading_now;
     if (ui_or_modal)
         g_diag_ui.menu_hidden++;
@@ -2224,7 +2225,8 @@ void on_overlay(void*, int, void*)
     // (the lobby shows the same), and the notification panels start below it; `coop.fix core.status_block off` = the old way
     // (g_menu_up is only refreshed in a game: in the main menu the window's own flag counts)
     // BUG-0155 / C8 / BUG-1693: keep HUD off F9 UI, pause/modal dialogs, Civ planner, loading screens, cutscenes, and editors
-    bool covered = coop_ui::is_open() || loading_now || civ::planner_open() || coop_ui::game_modal_up() || comm_now ||
+    bool covered = coop_ui::is_open() || loading_now || civ::planner_open() || pause_guard::any_planner_open() ||
+                   coop_ui::game_modal_up() || comm_now ||
                    (g_overlay_clip_screens_fix && g_mode == modes::kScenario && !ga_play_live) ||
                    (covered_by_ui_or_cine && g_local) || in_editor;
     if (head.empty() || (covered && g_status_block_fix)) {
@@ -3735,7 +3737,21 @@ static void init_creature_hooks()
     rc.wallet = [](uint8_t id) { return dna_own_budget(id); };
     rc.charge_wallet = [](uint8_t id, float d) { dna_own_spend(id, d); };
     revive::init(H, M, std::move(rc));
-    party::init(H, M, &g_sess); // WP-D1 (BUG-1473): all.party_difficulty
+    party::init(H, M, &g_sess, [] {
+        int count = 1; // local player in kScenario
+        const double now = H ? H->time_seconds() : 0.0;
+        const uint8_t my_id = g_sess.my_id();
+        for (auto& [id, r] : g_remotes) {
+            if (r.echo || id == my_id || id >= net::kMaxPlayers || r.buf.empty())
+                continue;
+            if (now > 0.0 && r.buf.age(now) > 5.0)
+                continue;
+            const net::PlayerState& st = r.buf.latest();
+            if (st.mode == modes::kScenario && (st.flags & net::PF_IN_WORLD) && same_place(st))
+                count++;
+        }
+        return count;
+    }); // WP-D1 (BUG-1473): all.party_difficulty
     if (uintptr_t a = H->sym("Simulator::CreatureSelectionUI"))
         H->hook_create(M, (void*)a, (void*)h_SelectUI, (void**)&o_SelectUI);
     a_AbilityModeCore = H->sym("Simulator::cCreatureGameData::GetAbilityMode"); // BUG-0913

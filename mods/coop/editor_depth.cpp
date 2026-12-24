@@ -8,7 +8,10 @@
 #include "editor_depth.h"
 #include "editor_depth_logic.h"
 #include "fixes.h"
+#include "gamefixes.h"
 #include "sporekit_game.hpp"
+
+#include <windows.h>
 
 #include <algorithm>
 #include <cmath>
@@ -131,15 +134,33 @@ static bool modal_dialog_up()
     void* wm = skg::cdecl_call<void*>(a_WinMgrGet);
     if (!wm || !skg::readable((uint8_t*)wm + 0x82C, 4))
         return false;
-    return *(void**)((uint8_t*)wm + 0x82C) != nullptr;
+    void* modal = *(void**)((uint8_t*)wm + 0x82C);
+    return modal != nullptr && gamefixes::modal_alive(modal);
 }
+
+static bool editor_input_disabled(void* ed)
+{
+    return ed && skg::readable(ed, 0x398) && *(uint8_t*)((uint8_t*)ed + 0x397) != 0;
+}
+
+static bool editor_has_manipulator(void* ed)
+{
+    return ed && skg::readable(ed, 0x14C) && *(void**)((uint8_t*)ed + 0x148) != nullptr;
+}
+
+static int editor_mouse_button_down(void* ed)
+{
+    return (ed && skg::readable(ed, 0x38)) ? *(int*)((uint8_t*)ed + 0x34) : 0;
+}
+
+static bool lbutton_held() { return (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0; }
 
 static void* current_editor()
 {
     if (!a_EditorPtr || !skg::readable((void*)a_EditorPtr, 4))
         return nullptr;
     void* ed = *(void**)a_EditorPtr;
-    if (!ed || !skg::readable((uint8_t*)ed, 0x320))
+    if (!ed || !skg::readable((uint8_t*)ed, 0x398))
         return nullptr;
     return ed;
 }
@@ -312,7 +333,8 @@ static bool update_cube_metrics(ActiveHandle& h, float (*out_proj)[2] = nullptr,
 static void refresh_handle()
 {
     g_cur = ActiveHandle{};
-    if (!g_depth_fix || modal_dialog_up()) {
+    bool modal = modal_dialog_up();
+    if (!g_depth_fix || modal) {
         cancel_drag();
         return;
     }
@@ -321,6 +343,10 @@ static void refresh_handle()
         cancel_drag();
         g_tracker.reset();
         return;
+    }
+    if (should_clear_depth_drag(g_dragging, lbutton_held(), editor_input_disabled(ed), editor_has_manipulator(ed),
+                                modal)) {
+        cancel_drag();
     }
     int mode = *(int*)((uint8_t*)ed + 0x31C);
     void* em = *(void**)((uint8_t*)ed + 0x98);
@@ -454,6 +480,10 @@ static bool hit_handle(float mx, float my)
 static bool SK_THISCALL h_OnMouseDown(void* ed, int button, float mx, float my, int state)
 {
     if (g_depth_fix && button == kMouseButtonLeft) {
+        if (!can_start_depth_drag(editor_input_disabled(ed), editor_has_manipulator(ed),
+                                  editor_mouse_button_down(ed))) {
+            return o_OnMouseDown(ed, button, mx, my, state);
+        }
         refresh_handle();
         if (ed == g_cur.editor && hit_handle(mx, my)) {
             g_dragging = true;
@@ -478,16 +508,21 @@ static bool SK_THISCALL h_OnMouseDown(void* ed, int button, float mx, float my, 
 static bool SK_THISCALL h_OnMouseMove(void* ed, float mx, float my, int state)
 {
     if (g_depth_fix && g_dragging && ed == g_cur.editor) {
-        refresh_handle();
-        if (g_dragging && g_cur.visible && g_cur.rigblock == g_drag_rigblock) {
-            float delta = drag_delta(mx - g_drag_start_mx, my - g_drag_start_my, g_drag_axis_dx, g_drag_axis_dy,
-                                     g_drag_world_step);
-            float target = g_drag_start_offset + delta;
-            if (apply_depth_offset(g_cur.editor, g_cur.model, g_cur.rigblock, g_cur.twin, target, g_drag_normal,
-                                   g_drag_limits, false)) {
-                g_drag_moved = true;
+        if (should_clear_depth_drag(g_dragging, lbutton_held(), editor_input_disabled(ed),
+                                    editor_has_manipulator(ed), modal_dialog_up())) {
+            cancel_drag();
+        } else {
+            refresh_handle();
+            if (g_dragging && g_cur.visible && g_cur.rigblock == g_drag_rigblock) {
+                float delta = drag_delta(mx - g_drag_start_mx, my - g_drag_start_my, g_drag_axis_dx, g_drag_axis_dy,
+                                         g_drag_world_step);
+                float target = g_drag_start_offset + delta;
+                if (apply_depth_offset(g_cur.editor, g_cur.model, g_cur.rigblock, g_cur.twin, target, g_drag_normal,
+                                       g_drag_limits, false)) {
+                    g_drag_moved = true;
+                }
+                return true;
             }
-            return true;
         }
     }
     bool r = o_OnMouseMove(ed, mx, my, state);

@@ -8,6 +8,9 @@
 #include <limits>
 
 #include "../sporekit/display_logic.h"
+#define FOV_PURE_HELPERS_ONLY
+#include "fov.h"
+#undef FOV_PURE_HELPERS_ONLY
 #include "fov_logic.h"
 
 static int g_fail = 0;
@@ -514,6 +517,48 @@ static void test_ui_toast_layout_and_escape_latch()
     }
 }
 
+static void test_fov_restore_aspect_and_cutscene()
+{
+    using fov_logic::ViewWindow;
+    const ViewWindow stock{1.6f, 0.9f};
+    const ViewWindow wide = fov_logic::widen_view_window(stock, 4);
+    CHECK(wide.x > stock.x && wide.y > stock.y);
+
+    // 1. Exact match restores exact stock window
+    ViewWindow out{};
+    CHECK(fov::resolve_restore_window(wide, stock, wide, out));
+    CHECK_NEAR(out.x, stock.x, 1e-6f);
+    CHECK_NEAR(out.y, stock.y, 1e-6f);
+
+    // 2. cViewer::SetAspectRatio mutates x while keeping y widened: recover new-aspect stock x and stock y
+    const float new_aspect = 21.f / 9.f;
+    const ViewWindow aspect_mutated{wide.y * new_aspect, wide.y};
+    CHECK(fov::resolve_restore_window(aspect_mutated, stock, wide, out));
+    CHECK_NEAR(out.y, stock.y, 1e-6f);
+    CHECK_NEAR(out.x, stock.y * new_aspect, 1e-5f);
+
+    // Repeating widen -> SetAspectRatio -> restore across 5 resizes must NEVER compound y
+    ViewWindow cur = stock;
+    for (int i = 0; i < 5; ++i) {
+        float asp = (i % 2 == 0) ? (16.f / 9.f) : (4.f / 3.f);
+        ViewWindow w = fov_logic::widen_view_window(cur, 4);
+        ViewWindow mutated{w.y * asp, w.y};
+        ViewWindow restored{};
+        CHECK(fov::resolve_restore_window(mutated, cur, w, restored));
+        cur = restored;
+    }
+    CHECK_NEAR(cur.y, stock.y, 1e-5f);
+
+    // 3. External y change (native zoom/projection reset) must NOT overwrite native lens
+    CHECK(!fov::resolve_restore_window({wide.x, wide.y * 1.25f}, stock, wide, out));
+
+    // 4. Invalid / non-finite values rejected
+    CHECK(!fov::resolve_restore_window({0.f, wide.y}, stock, wide, out));
+    CHECK(!fov::resolve_restore_window({NAN, wide.y}, stock, wide, out));
+    CHECK(!fov::resolve_restore_window(wide, {0.f, stock.y}, wide, out));
+    CHECK(!fov::resolve_restore_window(wide, stock, {wide.x, 0.f}, out));
+}
+
 int main()
 {
     test_fps_clamp_parse_presets();
@@ -522,6 +567,7 @@ int main()
     test_fov_steps_and_lifecycle();
     test_fov_math_and_pick_ray();
     test_ui_toast_layout_and_escape_latch();
+    test_fov_restore_aspect_and_cutscene();
     if (g_fail) {
         printf("display_fov_tests: %d FAIL\n", g_fail);
         return 1;

@@ -29,7 +29,9 @@ constexpr uint32_t kReasonModalDialog = 0x04BF38A9u; // slot 9, flags=3: persist
 constexpr uint32_t kEp1TextStart                    = 0x00401000u;
 constexpr uint32_t kEp1TextEnd                      = 0x013CC000u;
 constexpr uint32_t kEp1CityInputHandleMsgVA         = 0x00CF56A0u; // cCityInputStrategy::HandleMessage (case 0x0154B4EE)
-constexpr uint32_t kEp1ProgressBarTickPauseCountRet = 0x00F18F66u; // cScenarioPlayProgressBar::Tick GetPauseCount(0x4BF38A7)
+constexpr uint32_t kEp1ProgressBarTickPauseCountRet = 0x00F18F66u; // cScenarioPlayProgressBar::Tick GetPauseCount(0x4BF38A7) - NOT inflated (Guardrail #1)
+constexpr uint32_t kEp1CommReleaseSelectedVA        = 0x00AEA7D0u; // cCommManager::ReleaseSelected(cCommEvent*) ret 4
+constexpr uint32_t kEp1SpaceTradingDeactivateVA     = 0x01075F20u; // cSPUISpaceTrading::Deactivate() plain ret
 
 // P1-02: Complete verified census of non-critical UI Pause(0x04BF38A7) return addresses (call_va + 5) in
 // retail EP1 SporeApp.exe (dc04aee5). Engine-critical 0x04BF38A7 callers (SaveGame 0x00B29A3B, stage
@@ -86,6 +88,8 @@ inline bool is_noncritical_gameplay_ui_pause_ret(uint32_t ret_va)
 // P1-02: Paired non-critical UI Resume(0x04BF38A7) return addresses (call_va + 5) in retail EP1 SporeApp.exe.
 // Marking these callers as suppressed owners ensures closing a suppressed UI modal during a concurrent real
 // SaveGame/bake pause consumes the suppressed balance instead of unpausing the critical engine pause early.
+// GUARDRAIL #1: NEVER add 0x00F18F76u (cScenarioPlayProgressBar::Tick) here: it is the sole paired unpauser
+// for the real (non-suppressed) GA outro pause 0x00F185C3 (cSPUIProgress::Show); whitelisting it softlocks GA outro.
 inline bool is_noncritical_gameplay_ui_resume_ret(uint32_t ret_va)
 {
     switch (ret_va) {
@@ -103,6 +107,9 @@ inline bool is_noncritical_gameplay_ui_resume_ret(uint32_t ret_va)
     case 0x00E1DC7Au: // _at_00e10000.cpp:1654 ScenarioNameCaptain close
     case 0x00E3E731u: // SPUITimeline.cpp:5724 cSPUITimeline::Activate(0) close
     case 0x00EF7C6Eu: // _at_00ef0000.cpp:8200 GA playmode hint close
+    case 0x00EF9FBEu: // _at_00ef0000.cpp:8715 GA step hint 0x00EF8910 tail-call DecPauseGate at 0x00EF8AD9 (caller 1)
+    case 0x00EFA04Bu: // _at_00ef0000.cpp:8715 GA step hint 0x00EF8910 tail-call DecPauseGate at 0x00EF8AD9 (caller 2)
+    case 0x00EFBB33u: // _at_00ef0000.cpp:8715 GA step hint 0x00EF8910 tail-call DecPauseGate at 0x00EF8AD9 (caller 3)
     case 0x00F071D4u: // SPSubModeMovie.cpp:5190 PhotoHandler close
     case 0x00F1D282u: // _at_00f10000.cpp:9717 GA Esc close
     case 0x00F1F9A9u: // _at_00f10000.cpp:11189 GA AssetBrowser close
@@ -113,21 +120,17 @@ inline bool is_noncritical_gameplay_ui_resume_ret(uint32_t ret_va)
     }
 }
 
-// P1-01 / P1-02 / P1-03: Effective count reported by hooked cGameTimeManager::GetPauseCount.
+// P1-01 / P1-03 / Guardrail #1: Effective count reported by hooked cGameTimeManager::GetPauseCount.
 // - kReasonTutorial (0x064BEB65): include suppressed count so Tribe tutorial unlock decrements
 //   cGameInputManager::m110 (P/~ hotkey lock) and Civ teardown drains suppressed tutorial pauses.
 // - kReasonModalDialog (0x04BF38A9): include suppressed count so Tribe OnInput swallows world
 //   hotkeys while a modal dialog is open.
-// - kReasonGameplay (0x04BF38A7): include suppressed count ONLY for cScenarioPlayProgressBar::Tick
-//   (EP1 ret 0x00F18F66) so conditional DecPauseGate drains suppressed UI pauses without confusing
-//   GA outro HasFlag (0x00F18EDA) or SporeCoop callers (host_busy, vote, adventure).
-inline int effective_pause_count(uint32_t reason, int real_count, int suppressed_count, uint32_t canonical_ret)
+// - kReasonGameplay (0x04BF38A7): return real_count ONLY (NEVER inflate 0x00F18F66; Guardrail #1).
+inline int effective_pause_count(uint32_t reason, int real_count, int suppressed_count, uint32_t /*canonical_ret*/)
 {
     if (suppressed_count <= 0)
         return real_count;
     if (reason == kReasonTutorial || reason == kReasonModalDialog)
-        return real_count + suppressed_count;
-    if (reason == kReasonGameplay && canonical_ret == kEp1ProgressBarTickPauseCountRet)
         return real_count + suppressed_count;
     return real_count;
 }
@@ -201,6 +204,7 @@ struct PauseTracker {
     uint32_t toggles_suppressed = 0;
     uint32_t underflows_prevented = 0;
     uint32_t cell_suppressed = 0;
+    bool planner_handoff_suppressed = false; // VA-P1-03: Deactivate(1, 1) skipped DecPauseGate(0x4BF38A6)
 
     int suppressed_of(uint32_t reason) const
     {
@@ -275,8 +279,62 @@ struct PauseTracker {
         return Action::Pass;
     }
 
-    void clear_all() { suppressed.clear(); }
+    // VA-P1-03: cCommunityEditor::Deactivate(a1 != 0, ...) transitions Planner -> external Editor and
+    // skips DecPauseGate(0x4BF38A6). Drain one suppressed kReasonEditor balance now and remember the handoff
+    // so if the city is lost or MP disconnects before Planner reopens, solo Planner/Sporepedia close never
+    // consumes a stale suppressed balance and freezes solo time. If Planner later re-activates with
+    // mActivationMode == 1 (which skips IncPauseGate), re-credit the balance so closing that Planner still
+    // matches its suppressed pause without disturbing any concurrent real kReasonEditor pause.
+    bool on_planner_deactivate_handoff()
+    {
+        auto it = suppressed.find(kReasonEditor);
+        if (it == suppressed.end() || it->second <= 0)
+            return false;
+        if (--it->second <= 0)
+            suppressed.erase(it);
+        resumes_matched++;
+        planner_handoff_suppressed = true;
+        return true;
+    }
+
+    bool on_planner_reactivate_handoff(bool resuming_from_editor)
+    {
+        if (!planner_handoff_suppressed)
+            return false;
+        planner_handoff_suppressed = false;
+        if (!resuming_from_editor)
+            return false;
+        suppressed[kReasonEditor]++;
+        return true;
+    }
+
+    void clear_all()
+    {
+        suppressed.clear();
+        planner_handoff_suppressed = false;
+    }
 };
+
+// VA-P0-02: Tribe Village Planner target health (Main Hut destruction sets cTribe+0x556 mAbandoned = 1
+// without calling RemoveNoun on the tribe itself).
+inline bool should_exit_tribe_planner(bool tribe_listed, uint8_t abandoned)
+{
+    return !tribe_listed || abandoned != 0;
+}
+
+// VA-P0-04: Safe release decision for cCommManager::ReleaseSelected (EP1 0x00AEA7D0).
+// ReleaseSelected unconditionally decrements cm->mVec end even when ev is not in mVec; only call it
+// when ev is verified to be a member of cm->mVec, otherwise clear [cm+0x20] and call ev->Release().
+enum class CommReleaseMode : uint8_t { None = 0, ReleaseSelected = 1, ClearAndRelease = 2 };
+
+inline CommReleaseMode decide_comm_release(bool has_ev, bool in_mvec, bool still_selected)
+{
+    if (!has_ev)
+        return CommReleaseMode::None;
+    if (in_mvec)
+        return CommReleaseMode::ReleaseSelected;
+    return still_selected ? CommReleaseMode::ClearAndRelease : CommReleaseMode::None;
+}
 
 // BUG-2034: Pure decision for whether a live Civ diplomacy comm screen target is gone.
 // CreateCivCommEvent never writes [ev+0x18] (it stays 0xFFFFFFFF from cCommEvent ctor), so

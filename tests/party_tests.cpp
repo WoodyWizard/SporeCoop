@@ -5,7 +5,9 @@
 #include <cstdio>
 #include <string>
 
-#include "party_difficulty_logic.h"
+#define PARTY_DIFFICULTY_PURE_HELPERS_ONLY
+#include "party_difficulty.h"
+#undef PARTY_DIFFICULTY_PURE_HELPERS_ONLY
 #include "settings_core.h"
 
 static int g_fail = 0;
@@ -160,12 +162,41 @@ static void setting_row()
     CHECK(can_set(kSharedDna, true, false, 0, 2) == Refusal::None);
 }
 
+static void scenario_difficulty()
+{
+    // Space Rivals GA: always suppressed to 100% regardless of choice or captain count
+    CHECK(scenario_percent(kAuto, 4, true) == 100);
+    CHECK(scenario_percent(k200, 3, true) == 100);
+    CHECK(scenario_percent(k300, 2, true) == 100);
+
+    // Solo captain running GA inside a multi-player session: always 100% (symmetric with adventure_party_percent)
+    CHECK(scenario_percent(kAuto, 1, false) == 100);
+    CHECK(scenario_percent(k200, 1, false) == 100);
+    CHECK(scenario_percent(k300, 0, false) == 100);
+
+    // Co-op GA Together: auto uses +25% per extra GA captain (2p=125, 3p=150, 4p=175, 5p+=200)
+    CHECK(scenario_percent(kAuto, 2, false) == 125);
+    CHECK(scenario_percent(kAuto, 3, false) == 150);
+    CHECK(scenario_percent(kAuto, 4, false) == 175);
+    CHECK(scenario_percent(kAuto, 5, false) == 200);
+    CHECK(scenario_percent(kAuto, 8, false) == 200);
+
+    // Co-op GA Together fixed tiers
+    CHECK(scenario_percent(k100, 2, false) == 100);
+    CHECK(scenario_percent(k125, 2, false) == 125);
+    CHECK(scenario_percent(k150, 3, false) == 150);
+    CHECK(scenario_percent(k200, 2, false) == 200);
+    CHECK(scenario_percent(k250, 2, false) == 250);
+    CHECK(scenario_percent(k300, 2, false) == 300);
+}
+
 int main()
 {
     percents();
     scaling();
     kills();
     setting_row();
+    scenario_difficulty();
     printf("party_tests: %s (%d failures)\n", g_fail ? "FAIL" : "ok", g_fail);
     return g_fail ? 1 : 0;
 }

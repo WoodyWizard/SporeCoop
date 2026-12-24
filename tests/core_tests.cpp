@@ -19,12 +19,21 @@
 #include "call_guard.h"
 #include "captain_logic.h"
 #include "chat_state.h"
+#define COOP_UI_PURE_HELPERS_ONLY
+#include "coop_ui.h"
+#undef COOP_UI_PURE_HELPERS_ONLY
 #include "diag_perf.h"
+#define GAME_PURE_HELPERS_ONLY
+#include "game.h"
+#undef GAME_PURE_HELPERS_ONLY
 #include "lifecycle.h"
 #include "lobby_state.h"
 #include "mirror_registry.h"
 #include "net/snapshot_rx.h"
 #include "role_logic.h"
+#define SAVESTRIP_PURE_HELPERS_ONLY
+#include "savestrip.h"
+#undef SAVESTRIP_PURE_HELPERS_ONLY
 #include "settings_core.h"
 #include "share_logic.h"
 #include "species_line_core.h"
@@ -1995,6 +2004,12 @@ int main()
             CHECK(!pg::is_noncritical_gameplay_ui_resume_ret(0x00B29B19u)); // SaveGame Resume
             CHECK(!pg::is_noncritical_gameplay_ui_resume_ret(0x00CF5A2Eu)); // Civ-to-Space Resume
             CHECK(!pg::is_noncritical_gameplay_ui_resume_ret(0x00FE0C69u)); // Space planet bake Resume
+            // Guardrail #1: NEVER whitelist 0x00F18F76 (GA outro DecPauseGate paired with real pause 0x00F185C3);
+            // DO whitelist the 3 exact EP1 callers of GA step-hint tail-call 0x00EF8AD9.
+            CHECK(!pg::is_noncritical_gameplay_ui_resume_ret(0x00F18F76u));
+            CHECK(pg::is_noncritical_gameplay_ui_resume_ret(0x00EF9FBEu));
+            CHECK(pg::is_noncritical_gameplay_ui_resume_ret(0x00EFA04Bu));
+            CHECK(pg::is_noncritical_gameplay_ui_resume_ret(0x00EFBB33u));
             pg::PauseTracker t;
             pg::PauseContext ui_ctx = mp;
             ui_ctx.in_gameplay_ui = true;
@@ -2008,11 +2023,12 @@ int main()
             CHECK(t.on_resume(pg::kReasonGameplay, 1, pg::is_noncritical_gameplay_ui_resume_ret(0x00B29B19u)) ==
                   pg::Action::Pass);
         }
-        // 4. P1-02 conditional DecPauseGate sites: GA cScenarioPlayProgressBar::Tick (0x00F18F66) and
-        //    SPCityInputStrategy::HandleMessage (0x0154B4EE, mPauseFlags & 1).
+        // 4. Guardrail #1 & conditional DecPauseGate sites:
+        //    - GetPauseCount(0x04BF38A7) NEVER inflates at 0x00F18F66 (returns real_count only).
+        //    - SPCityInputStrategy::HandleMessage (0x0154B4EE, mPauseFlags & 1).
         {
-            // GetPauseCount(0x04BF38A7) inflates ONLY at 0x00F18F66, NOT at HasFlag (0x00F18EDA) or coop.dll (0)
-            CHECK(pg::effective_pause_count(pg::kReasonGameplay, 0, 1, pg::kEp1ProgressBarTickPauseCountRet) == 1);
+            CHECK(pg::effective_pause_count(pg::kReasonGameplay, 0, 1, pg::kEp1ProgressBarTickPauseCountRet) == 0);
+            CHECK(pg::effective_pause_count(pg::kReasonGameplay, 1, 1, pg::kEp1ProgressBarTickPauseCountRet) == 1);
             CHECK(pg::effective_pause_count(pg::kReasonGameplay, 0, 1, 0x00F18EDAu) == 0);
             CHECK(pg::effective_pause_count(pg::kReasonGameplay, 0, 1, 0u) == 0);
             CHECK(pg::effective_pause_count(pg::kReasonGameplay, 1, 1, 0u) == 1);
@@ -2022,6 +2038,98 @@ int main()
             CHECK(!pg::should_drain_conditional_gameplay_resume(false, true, 1));  // already drained inside call
             CHECK(!pg::should_drain_conditional_gameplay_resume(false, false, 0)); // nothing suppressed
         }
+        // 5. VA-P1-03: cCommunityEditor::Deactivate(1, 1) Planner -> Editor handoff must not leak kReasonEditor
+        {
+            pg::PauseTracker t;
+            pg::PauseContext planner_ctx = mp;
+            planner_ctx.in_planner_enter = true;
+            // Open Planner in MP -> suppresses kReasonEditor (sup=1)
+            CHECK(t.on_pause(pg::kReasonEditor, planner_ctx) == pg::Action::Suppress);
+            CHECK(t.suppressed_of(pg::kReasonEditor) == 1);
+            // Click Edit Building/Vehicle -> Deactivate(1, 1) skips DecPauseGate -> drain sup to 0 & mark handoff
+            CHECK(t.on_planner_deactivate_handoff());
+            CHECK(t.suppressed_of(pg::kReasonEditor) == 0);
+            CHECK(t.planner_handoff_suppressed);
+            // Subcase A: MP disconnects or city is lost before Planner returns -> solo Sporepedia/Planner close passes!
+            CHECK(t.on_resume(pg::kReasonEditor, 1, true) == pg::Action::Pass);
+            t.clear_all();
+            CHECK(!t.planner_handoff_suppressed);
+            // Subcase B: Planner returns from Editor in MP (mActivationMode == 1 skips IncPauseGate) -> re-credits sup=1
+            CHECK(t.on_pause(pg::kReasonEditor, planner_ctx) == pg::Action::Suppress);
+            CHECK(t.on_planner_deactivate_handoff());
+            CHECK(t.on_planner_reactivate_handoff(true));
+            CHECK(t.suppressed_of(pg::kReasonEditor) == 1);
+            CHECK(!t.planner_handoff_suppressed);
+            // Closing that Planner consumes the re-credited suppressed pause without disturbing a real kReasonEditor pause
+            CHECK(t.on_resume(pg::kReasonEditor, 1, true) == pg::Action::Suppress);
+            CHECK(t.suppressed_of(pg::kReasonEditor) == 0);
+            // Subcase C: Fresh Planner activation (mActivationMode == 0) clears handoff without re-crediting
+            CHECK(t.on_pause(pg::kReasonEditor, planner_ctx) == pg::Action::Suppress);
+            CHECK(t.on_planner_deactivate_handoff());
+            CHECK(!t.on_planner_reactivate_handoff(false));
+            CHECK(t.suppressed_of(pg::kReasonEditor) == 0);
+            CHECK(!t.planner_handoff_suppressed);
+            // Subcase D: Deactivate handoff when no suppressed kReasonEditor exists is a no-op
+            CHECK(!t.on_planner_deactivate_handoff());
+        }
+        // 6. VA-P0-02 (Tribe Planner exit) and VA-P0-04 (cCommManager::ReleaseSelected safety)
+        {
+            CHECK(!pg::should_exit_tribe_planner(true, 0));
+            CHECK(pg::should_exit_tribe_planner(false, 0));
+            CHECK(pg::should_exit_tribe_planner(true, 1));
+            CHECK(pg::should_exit_tribe_planner(false, 1));
+
+            CHECK(pg::decide_comm_release(false, true, true) == pg::CommReleaseMode::None);
+            CHECK(pg::decide_comm_release(true, true, true) == pg::CommReleaseMode::ReleaseSelected);
+            CHECK(pg::decide_comm_release(true, true, false) == pg::CommReleaseMode::ReleaseSelected);
+            CHECK(pg::decide_comm_release(true, false, true) == pg::CommReleaseMode::ClearAndRelease);
+            CHECK(pg::decide_comm_release(true, false, false) == pg::CommReleaseMode::None);
+        }
+    }
+    // Pass 2 Core/SaveStrip/UI/Audio pure helper tests (VA-P0-01, #303 P0 #1, #303 #5, #303 #10)
+    {
+        // SaveStrip: Cell key type 0x3D97A8E4 included in line key types
+        CHECK(savestrip::is_line_key_type(0x2B978C46u)); // Creature
+        CHECK(savestrip::is_line_key_type(0x24682294u)); // Vehicle
+        CHECK(savestrip::is_line_key_type(0x2399BE55u)); // Building
+        CHECK(savestrip::is_line_key_type(0x3D97A8E4u)); // Cell
+        CHECK(!savestrip::is_line_key_type(0x00000000u));
+        CHECK(!savestrip::is_line_key_type(0x2F7D0004u)); // PNG
+
+        // SaveStrip: compact_ptr_span for cHerd::mHerd compaction & cHerd::Read null cleanup
+        int a = 1, b = 2, c = 3, d = 4;
+        void* buf[5] = {&a, nullptr, &b, &c, &d};
+        void** end = buf + 5;
+        size_t removed = savestrip::compact_ptr_span(buf, end, [&](void* p) { return p == nullptr || p == &b || p == &d; });
+        CHECK(removed == 3);
+        CHECK(end == buf + 2);
+        CHECK(buf[0] == &a && buf[1] == &c);
+        CHECK(buf[2] == nullptr && buf[3] == nullptr && buf[4] == nullptr);
+        // Empty span is safe no-op
+        void** empty_end = buf;
+        CHECK(savestrip::compact_ptr_span(buf, empty_end, [](void*) { return true; }) == 0);
+        CHECK(empty_end == buf);
+
+        // Coop UI: modal occlusion and edit suppression
+        CHECK(coop_ui::modal_rect_contains_point(150, 200, 100.f, 100.f, 300.f, 300.f));
+        CHECK(coop_ui::modal_rect_contains_point(100, 100, 100.f, 100.f, 300.f, 300.f));
+        CHECK(!coop_ui::modal_rect_contains_point(300, 200, 100.f, 100.f, 300.f, 300.f));
+        CHECK(!coop_ui::modal_rect_contains_point(50, 200, 100.f, 100.f, 300.f, 300.f));
+        CHECK(!coop_ui::modal_rect_contains_point(150, 200, 300.f, 100.f, 100.f, 300.f)); // invalid rect
+        CHECK(!coop_ui::should_suppress_locked_edit(false, false));
+        CHECK(coop_ui::should_suppress_locked_edit(true, false));
+        CHECK(coop_ui::should_suppress_locked_edit(false, true));
+        CHECK(coop_ui::should_suppress_locked_edit(true, true));
+
+        // Game: combat music underflow guard helpers
+        CHECK(game::combat_music_should_block_dec(0));
+        CHECK(game::combat_music_should_block_dec(-1));
+        CHECK(game::combat_music_should_block_dec((int32_t)0xFFFFFFFFu));
+        CHECK(!game::combat_music_should_block_dec(1));
+        CHECK(!game::combat_music_should_block_dec(5));
+        CHECK(game::combat_music_clamp_nonneg(0) == 0u);
+        CHECK(game::combat_music_clamp_nonneg(-1) == 0u);
+        CHECK(game::combat_music_clamp_nonneg(3) == 3u);
     }
     if (g_fail) {
         printf("core_tests: %d FAILED\n", g_fail);

@@ -42,15 +42,31 @@ COOP_FIX("creature.fov_update", "BUG-1884", g_fov_update_fix,
 using BeginUpdate_t = bool(SK_THISCALL*)(void* viewer);
 using EndUpdate_t = int(SK_THISCALL*)(void* viewer);
 using GetCameraToPoint_t = bool(SK_THISCALL*)(void* viewer, float x, float y, float* origin, float* dir);
+using SetAspectRatio_t = void(SK_THISCALL*)(void* viewer, float aspect);
+using ViewerCopy_t = bool(SK_THISCALL*)(void* dst, const void* src, uint8_t copy_z, uint8_t keep_raster);
+using ViewerCopyFrom_t = void(SK_THISCALL*)(void* dst, const void* src);
+
+// Verified retail EP1 SporeApp.exe (dc04aee5) App::cViewer VAs and cCinematicManager snapshot callsites:
+constexpr uintptr_t kEp1ViewerSetAspectRatio = 0x007C4C20u; // thiscall void(cViewer*, float) ret 4
+constexpr uintptr_t kEp1ViewerCopy = 0x007C5160u;           // thiscall bool(cViewer*, const cViewer*, u8, u8) ret 0xC
+constexpr uintptr_t kEp1ViewerCopyFrom = 0x007C52F0u;       // thiscall void(cViewer*, const cViewer*) ret 4
+constexpr uintptr_t kEp1CineCopyStartRet = 0x00AD8DE5u;     // cCinematicManager::SetupStart -> Copy(mViewerCopy, main)
+constexpr uintptr_t kEp1CineCopyEndRet = 0x00ADFB88u;       // cCinematicManager end -> Copy(mViewerCopy, main)
 
 static BeginUpdate_t o_BeginUpdate;
 static EndUpdate_t o_EndUpdate;
 static GetCameraToPoint_t o_GetCameraToPoint;
+static SetAspectRatio_t o_SetAspectRatio;
+static ViewerCopy_t o_ViewerCopy;
+static ViewerCopyFrom_t o_ViewerCopyFrom;
 
 static uintptr_t a_ModeMgrGet;
 static uintptr_t a_GetCamMgr;
 static uintptr_t a_GetActiveCamID;
 static uintptr_t a_SetViewWindow;
+static uintptr_t a_CineMgrGet;
+static uintptr_t a_CineCopyStartRet;
+static uintptr_t a_CineCopyEndRet;
 
 static bool g_hooked = false;
 static int g_step = 0;
@@ -69,6 +85,63 @@ struct UpdateApplied {
     fov_logic::ViewWindow applied{};
 };
 static UpdateApplied g_upd_applied{};
+
+// Track non-cinematic sub-viewers copied while main_viewer was widened so if any is later copied
+// back onto main_viewer we restore stock base instead of compounding FOV.
+struct WidenedCopy {
+    void* viewer = nullptr;
+    fov_logic::ViewWindow base{};
+    fov_logic::ViewWindow applied{};
+};
+static constexpr size_t kMaxWidenedCopies = 8;
+static WidenedCopy g_widened_copies[kMaxWidenedCopies]{};
+static size_t g_widened_copy_next = 0;
+
+static void record_widened_copy(void* dst, fov_logic::ViewWindow base, fov_logic::ViewWindow applied)
+{
+    if (!dst)
+        return;
+    for (auto& e : g_widened_copies) {
+        if (e.viewer == dst) {
+            e.base = base;
+            e.applied = applied;
+            return;
+        }
+    }
+    g_widened_copies[g_widened_copy_next % kMaxWidenedCopies] = {dst, base, applied};
+    g_widened_copy_next++;
+}
+
+static bool find_widened_copy(const void* src, fov_logic::ViewWindow& base, fov_logic::ViewWindow& applied)
+{
+    if (!src)
+        return false;
+    for (const auto& e : g_widened_copies) {
+        if (e.viewer == src) {
+            base = e.base;
+            applied = e.applied;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void erase_widened_copy(void* dst)
+{
+    for (auto& e : g_widened_copies)
+        if (e.viewer == dst)
+            e = {};
+}
+
+static void* cinematic_viewer_copy()
+{
+    if (!a_CineMgrGet)
+        return nullptr;
+    void* cm = skg::cdecl_call<void*>(a_CineMgrGet);
+    if (!cm || !skg::readable(cm, 0x44))
+        return nullptr;
+    return *(void**)((uint8_t*)cm + 0x40);
+}
 
 // Last observed live values (for diagnostics and lab verification)
 static fov_logic::ViewWindow g_last_draw_vw{};
@@ -161,12 +234,32 @@ static void unapply_update_lens()
         return;
     void* viewer = g_upd_applied.viewer;
     if (uint8_t* cam = perspective_camera(viewer)) {
-        float cx = *(float*)(cam + 0x5C);
-        float cy = *(float*)(cam + 0x60);
-        if (cx == g_upd_applied.applied.x && cy == g_upd_applied.applied.y)
-            restore_view_window(viewer, g_upd_applied.base);
+        fov_logic::ViewWindow cur{*(float*)(cam + 0x5C), *(float*)(cam + 0x60)};
+        fov_logic::ViewWindow restored{};
+        if (resolve_restore_window(cur, g_upd_applied.base, g_upd_applied.applied, restored))
+            restore_view_window(viewer, restored);
     }
     g_upd_applied = {};
+}
+
+static void apply_update_lens(void* viewer)
+{
+    if (!follow_camera_ready(viewer) || !a_SetViewWindow)
+        return;
+    uint8_t* cam = perspective_camera(viewer);
+    if (!cam)
+        return;
+    fov_logic::ViewWindow stock{*(float*)(cam + 0x5C), *(float*)(cam + 0x60)};
+    if (!(stock.x > 0.f) || !(stock.y > 0.f) || !std::isfinite(stock.x) || !std::isfinite(stock.y))
+        return;
+    fov_logic::ViewWindow wide = fov_logic::widen_view_window(stock, g_step);
+    if (wide.x > stock.x && wide.y > stock.y) {
+        skg::thiscall<void>(a_SetViewWindow, viewer, wide.x, wide.y);
+        fov_logic::ViewWindow actual{*(float*)(cam + 0x5C), *(float*)(cam + 0x60)};
+        g_upd_applied = {viewer, stock, actual};
+        g_last_draw_vw = actual;
+        g_applied_draws++;
+    }
 }
 
 void restore_now() { unapply_update_lens(); }
@@ -193,22 +286,93 @@ void after_camera_update(void* mgr)
         return;
     if (testview::overriding_fov())
         return;
-    void* viewer = main_viewer();
-    if (!follow_camera_ready(viewer) || !a_SetViewWindow)
-        return;
-    uint8_t* cam = perspective_camera(viewer);
-    if (!cam)
-        return;
-    fov_logic::ViewWindow stock{*(float*)(cam + 0x5C), *(float*)(cam + 0x60)};
-    if (!(stock.x > 0.f) || !(stock.y > 0.f) || !std::isfinite(stock.x) || !std::isfinite(stock.y))
-        return;
-    fov_logic::ViewWindow wide = fov_logic::widen_view_window(stock, g_step);
-    if (wide.x > stock.x && wide.y > stock.y) {
-        skg::thiscall<void>(a_SetViewWindow, viewer, wide.x, wide.y);
-        fov_logic::ViewWindow actual{*(float*)(cam + 0x5C), *(float*)(cam + 0x60)};
-        g_upd_applied = {viewer, stock, actual};
-        g_last_draw_vw = actual;
-        g_applied_draws++;
+    apply_update_lens(main_viewer());
+}
+
+static void SK_THISCALL h_SetAspectRatio(void* self, float aspect)
+{
+    const bool was_upd = (self && self == g_upd_applied.viewer);
+    if (was_upd)
+        unapply_update_lens();
+    o_SetAspectRatio(self, aspect);
+    if (was_upd && g_hooked && g_fov_update_fix && !testview::overriding_fov())
+        apply_update_lens(self);
+}
+
+static bool SK_THISCALL h_ViewerCopy(void* dst, const void* src, uint8_t copy_z, uint8_t keep_raster)
+{
+    uintptr_t ret = (uintptr_t)__builtin_return_address(0);
+    const bool is_cine_snap = (dst && dst == cinematic_viewer_copy()) ||
+                              (a_CineCopyStartRet && ret == a_CineCopyStartRet) ||
+                              (a_CineCopyEndRet && ret == a_CineCopyEndRet);
+    bool copied_from_widened = false;
+    fov_logic::ViewWindow copied_base{}, copied_applied{};
+
+    if (src && src == g_upd_applied.viewer) {
+        if (is_cine_snap) {
+            // Unapply before cCinematicManager snapshots main_viewer into mViewerCopy so cutscenes capture stock FOV.
+            unapply_update_lens();
+        } else {
+            copied_from_widened = true;
+            copied_base = g_upd_applied.base;
+            copied_applied = g_upd_applied.applied;
+        }
+    } else if (g_wide_applied && src && src == g_wide_viewer && is_cine_snap) {
+        restore_view_window(g_wide_viewer, g_saved_vw);
+        g_wide_applied = false;
+        g_wide_viewer = nullptr;
+    }
+    if (dst && dst == g_upd_applied.viewer)
+        g_upd_applied = {};
+
+    bool r = o_ViewerCopy(dst, src, copy_z, keep_raster);
+    if (copied_from_widened && dst && dst != src) {
+        record_widened_copy(dst, copied_base, copied_applied);
+    } else if (dst) {
+        fov_logic::ViewWindow base{}, applied{};
+        if (dst == main_viewer() && find_widened_copy(src, base, applied)) {
+            if (uint8_t* cam = perspective_camera(dst)) {
+                fov_logic::ViewWindow cur{*(float*)(cam + 0x5C), *(float*)(cam + 0x60)};
+                fov_logic::ViewWindow restored{};
+                if (resolve_restore_window(cur, base, applied, restored))
+                    restore_view_window(dst, restored);
+            }
+        }
+        erase_widened_copy(dst);
+    }
+    return r;
+}
+
+static void SK_THISCALL h_ViewerCopyFrom(void* dst, const void* src)
+{
+    bool copied_from_widened = false;
+    fov_logic::ViewWindow copied_base{}, copied_applied{};
+    if (src && src == g_upd_applied.viewer) {
+        if (dst && dst == cinematic_viewer_copy()) {
+            unapply_update_lens();
+        } else {
+            copied_from_widened = true;
+            copied_base = g_upd_applied.base;
+            copied_applied = g_upd_applied.applied;
+        }
+    }
+    if (dst && dst == g_upd_applied.viewer)
+        g_upd_applied = {};
+
+    o_ViewerCopyFrom(dst, src);
+    if (copied_from_widened && dst && dst != src) {
+        record_widened_copy(dst, copied_base, copied_applied);
+    } else if (dst) {
+        fov_logic::ViewWindow base{}, applied{};
+        if (dst == main_viewer() && find_widened_copy(src, base, applied)) {
+            if (uint8_t* cam = perspective_camera(dst)) {
+                fov_logic::ViewWindow cur{*(float*)(cam + 0x5C), *(float*)(cam + 0x60)};
+                fov_logic::ViewWindow restored{};
+                if (resolve_restore_window(cur, base, applied, restored))
+                    restore_view_window(dst, restored);
+            }
+        }
+        erase_widened_copy(dst);
     }
 }
 
@@ -350,6 +514,9 @@ void init(const SkHost* host, SkMod* mod, std::function<void(const std::string&)
     g_wide_applied = false;
     g_wide_viewer = nullptr;
     g_upd_applied = {};
+    for (auto& e : g_widened_copies)
+        e = {};
+    g_widened_copy_next = 0;
     g_last_draw_vw = {};
     g_applied_draws = 0;
     g_picked_rays = 0;
@@ -359,6 +526,9 @@ void init(const SkHost* host, SkMod* mod, std::function<void(const std::string&)
     a_GetCamMgr = H->sym("App::cGameModeManager::GetCameraManager");
     a_GetActiveCamID = H->sym("App::cCameraManager::GetActiveCameraID");
     a_SetViewWindow = H->sym("App::cViewer::SetViewWindow");
+    a_CineMgrGet = H->sym("Simulator::cCinematicManager::Get");
+    a_CineCopyStartRet = H->rebase(kEp1CineCopyStartRet);
+    a_CineCopyEndRet = H->rebase(kEp1CineCopyEndRet);
 
     uintptr_t a_begin = H->sym("App::cViewer::BeginUpdate");
     uintptr_t a_end = H->sym("App::cViewer::EndUpdate");
@@ -375,6 +545,12 @@ void init(const SkHost* host, SkMod* mod, std::function<void(const std::string&)
         H->log(M, SK_WARN, "fov: hook_create failed (%d/%d/%d/cam=%d)", r1, r2, r3, (int)r4);
         return;
     }
+    if (uintptr_t a_aspect = H->rebase(kEp1ViewerSetAspectRatio))
+        H->hook_create(M, (void*)a_aspect, (void*)&h_SetAspectRatio, (void**)&o_SetAspectRatio);
+    if (uintptr_t a_copy = H->rebase(kEp1ViewerCopy))
+        H->hook_create(M, (void*)a_copy, (void*)&h_ViewerCopy, (void**)&o_ViewerCopy);
+    if (uintptr_t a_copy_from = H->rebase(kEp1ViewerCopyFrom))
+        H->hook_create(M, (void*)a_copy_from, (void*)&h_ViewerCopyFrom, (void**)&o_ViewerCopyFrom);
     g_hooked = true;
     mouse::set_wheel_handler(on_wheel);
     H->log(M, SK_INFO, "fov: third-person FOV ready (Creature / Adventure follow camera 0x%08X)",
@@ -466,9 +642,12 @@ int command(void*, int argc, const char* const* argv, SkOut* out)
     uint8_t* cam = perspective_camera(v);
     float stock_x = cam ? *(float*)(cam + 0x5C) : 0.f;
     float stock_y = cam ? *(float*)(cam + 0x60) : 0.f;
-    if (g_upd_applied.viewer == v && cam && stock_x == g_upd_applied.applied.x && stock_y == g_upd_applied.applied.y) {
-        stock_x = g_upd_applied.base.x;
-        stock_y = g_upd_applied.base.y;
+    if (g_upd_applied.viewer == v && cam) {
+        fov_logic::ViewWindow restored{};
+        if (resolve_restore_window({stock_x, stock_y}, g_upd_applied.base, g_upd_applied.applied, restored)) {
+            stock_x = restored.x;
+            stock_y = restored.y;
+        }
     }
     uint16_t vpx = cam ? *(uint16_t*)(cam + 0x78) : 0;
     uint16_t vpy = cam ? *(uint16_t*)(cam + 0x7C) : 0;
