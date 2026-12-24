@@ -334,9 +334,11 @@ LIFECYCLE_STATE(
     },
     []() -> size_t { return g_mirror_roster_ui.size() + g_host_roster_sent.size(); });
 
-using ActivityStatus_t = int(SK_STDCALL*)(void*);
+// Verified EP1 0x00CCA550 (caller 0x00CCC918: push edi; mov ecx, ebp; call 0x00CCA550) is __thiscall
+// int(cTribeRosterUI*, cCreatureCitizen*). Body overwrites ecx at 0x00CCA564 before reading it, so Host may pass nullptr.
+using ActivityStatus_t = int(SK_THISCALL*)(void*, void*);
 static ActivityStatus_t o_ActivityStatus = nullptr;
-static int SK_STDCALL h_ActivityStatus(void* citizen)
+static int SK_THISCALL h_ActivityStatus(void* self, void* citizen)
 {
     if (g_roster_and_rings_ui_fix && is_guest() && active() && !local_play() && game::mode_id() == modes::kTribe &&
         citizen) {
@@ -350,23 +352,33 @@ static int SK_STDCALL h_ActivityStatus(void* citizen)
     }
     if (!citizen || !skg::readable(citizen, 0xB50) || F<void*>(citizen, 0xB4C) == nullptr)
         return 0;
-    return o_ActivityStatus(citizen);
+    return o_ActivityStatus(self, citizen);
 }
 
-using BabyGrowth_t = float(SK_STDCALL*)(void*);
+// Verified EP1 0x00CC5280 (SporeBin 0x00CC5100 cFeedbackTimerMap::GetElapsedRatio) -> 0x00CC51F0 (mov edi, ecx;
+// lea ecx, [edi+0x60]; call 0x00E5C780 map_int_whatever_find), called at EP1 0x00CCC8C6 with
+// ecx = *(void**)0x0169B054 (cNpcTribeController* singleton, Simulator::cNpcTribeController::Get 0x00CC8C90).
+// MUST be SK_THISCALL: declaring SK_STDCALL let gm_of/unordered_map::find clobber ECX on fallback (e.g. when a
+// baby grew up on Host while Guest's local mirror still had age 0 for 1 frame), causing AV at 0x00E5C794.
+using BabyGrowth_t = float(SK_THISCALL*)(void*, void*);
 static BabyGrowth_t o_BabyGrowth = nullptr;
-static float SK_STDCALL h_BabyGrowth(void* baby)
+static float SK_THISCALL h_BabyGrowth(void* mgr, void* baby)
 {
     if (g_roster_and_rings_ui_fix && is_guest() && active() && !local_play() && game::mode_id() == modes::kTribe &&
         baby) {
         if (GEntry* g = gm_of(baby); g && mirror_ok(*g)) {
-            if (auto it = g_mirror_roster_ui.find(g->id);
-                it != g_mirror_roster_ui.end() && tribe_logic::unpack_roster_is_baby(it->second.flags)) {
+            auto it = g_mirror_roster_ui.find(g->id);
+            const bool has_entry = it != g_mirror_roster_ui.end();
+            const bool is_baby = has_entry && tribe_logic::unpack_roster_is_baby(it->second.flags);
+            if (tribe_logic::baby_growth_use_synced_value(g_roster_and_rings_ui_fix, true, true, false, true,
+                                                          has_entry, is_baby)) {
                 return tribe_logic::unpack_baby_growth_pct(it->second.baby_pct);
             }
         }
     }
-    return o_BabyGrowth(baby);
+    if (!mgr || !baby || !skg::readable(mgr, 0x70))
+        return 0.0f;
+    return o_BabyGrowth(mgr, baby);
 }
 
 static void host_send_roster_ui_tribe(void* t, uint8_t target_pid, bool full_refresh,
@@ -374,6 +386,9 @@ static void host_send_roster_ui_tribe(void* t, uint8_t target_pid, bool full_ref
 {
     if (!t || !C.sess)
         return;
+    void* baby_mgr = (o_BabyGrowth && a_NpcCtrl) ? skg::cdecl_call<void*>(a_NpcCtrl) : nullptr;
+    if (baby_mgr && !skg::readable(baby_mgr, 0x70))
+        baby_mgr = nullptr;
     struct Rec {
         uint16_t id;
         uint8_t flags;
@@ -387,12 +402,14 @@ static void host_send_roster_ui_tribe(void* t, uint8_t target_pid, bool full_ref
         if (!hm)
             continue;
         seen_ids.insert(hm->id);
-        int act = (o_ActivityStatus && skg::readable(c, 0xB50) && F<void*>(c, 0xB4C) != nullptr) ? o_ActivityStatus(c) : 0;
+        int act = (o_ActivityStatus && skg::readable(c, 0xB50) && F<void*>(c, 0xB4C) != nullptr)
+                      ? o_ActivityStatus(nullptr, c)
+                      : 0;
         bool in_combat = skg::readable((const uint8_t*)c + 0x629, 1) && F<uint8_t>(c, 0x629) != 0;
         bool is_baby = skg::readable((const uint8_t*)c + kAgeOff, 1) && F<uint8_t>(c, kAgeOff) == 0;
         uint8_t baby_pct = 0u;
-        if (is_baby && o_BabyGrowth)
-            baby_pct = tribe_logic::pack_baby_growth_pct(o_BabyGrowth(c));
+        if (is_baby && o_BabyGrowth && baby_mgr)
+            baby_pct = tribe_logic::pack_baby_growth_pct(o_BabyGrowth(baby_mgr, c));
         MirrorRosterUi cur{tribe_logic::pack_roster_ui_flags(act, in_combat, is_baby), baby_pct};
         auto it = g_host_roster_sent.find(hm->id);
         int baby_diff = (it != g_host_roster_sent.end()) ? ((int)cur.baby_pct - (int)it->second.baby_pct) : 0;

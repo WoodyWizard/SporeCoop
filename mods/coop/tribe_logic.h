@@ -846,9 +846,10 @@ inline bool is_relayed_tribe_event(uint32_t group_id, uint32_t instance_id)
 // single native mpLeader (or may give all members/leader away): allow any player who has living own members selected
 // and either does not own mpLeader, is a guest, or (BUG-1986) has musicians / an active Together session to join.
 inline int choose_social_override(bool fix, bool active, bool rivals, int raw_action, bool own_selected,
-                                  bool owns_leader, bool is_guest, bool host_joint_musicians = false)
+                                  bool owns_leader, bool is_guest, bool host_joint_musicians = false,
+                                  bool has_tribe_leader = true)
 {
-    if (fix && active && !rivals && raw_action == 0x2B && own_selected &&
+    if (fix && active && !rivals && has_tribe_leader && raw_action == 0x2B && own_selected &&
         (!owns_leader || is_guest || host_joint_musicians))
         return 0x27;
     return raw_action;
@@ -2070,6 +2071,61 @@ inline bool should_reset_social_meter_for_new_session(bool fix, bool ui_open, bo
     if (incoming_rel_level != ui_rel_level)
         return true;
     return false;
+}
+
+// P0-11: Stable SocialBand pool slot indexing (gSocialBandPool stride 0x210, mBand at +4, handle low 30 bits).
+constexpr uint32_t kNoSocialSession = 0xFFFFFFFFu;
+constexpr uint32_t kSocialBandPoolMinCap = 16u;
+constexpr uintptr_t kSocialBandStride = 0x210u;
+constexpr uintptr_t kSocialBandMemberOff = 0x4u;
+
+inline uint32_t social_band_index_from_handle(uint32_t handle)
+{
+    uint32_t idx = handle & 0x3FFFFFFFu;
+    return idx == 0x3FFFFFFFu ? kNoSocialSession : idx;
+}
+
+inline uint32_t social_band_index_from_ptr(uintptr_t session_ptr, uintptr_t pool_begin, uintptr_t pool_end)
+{
+    if (!session_ptr || !pool_begin || pool_end <= pool_begin)
+        return kNoSocialSession;
+    if (session_ptr < pool_begin + kSocialBandMemberOff || session_ptr >= pool_end)
+        return kNoSocialSession;
+    uintptr_t rel = session_ptr - (pool_begin + kSocialBandMemberOff);
+    if (rel % kSocialBandStride != 0)
+        return kNoSocialSession;
+    return (uint32_t)(rel / kSocialBandStride);
+}
+
+// P0-12: Host Action 26 (social performance) requires a non-null tribe+0x11C chieftain pointer so
+// CommunityApproach::Start (NULL+0xC0) and SOCIAL_BAND_PLAY_Tick (NULL+0xB20) cannot crash.
+inline bool can_dispatch_social_action(bool has_tribe_leader) { return has_tribe_leader; }
+
+// P0-13: cTribeModeStrategy::HandleSimulationUpdate dereferences playerTribe->GetLeader() (+0x11C) without a null
+// check whenever cTribeUI+0x94 (mEnchantedAnimals) is non-empty.
+inline bool should_use_tribe_ui_bm_expiry(bool player_leader_live, size_t ui_pushed, size_t ui_cap, bool is_domesticated)
+{
+    return player_leader_live && !is_domesticated && ui_pushed < ui_cap;
+}
+
+inline bool should_isolate_beastmaster(bool is_host, bool rivals_on, uint8_t owner, bool player_leader_live)
+{
+    if (!is_host || owner == 0 || owner >= 8)
+        return false;
+    // Always isolate Guest Beastmaster in Rivals, and also isolate Guest Beastmaster in Together mode so Guest casts
+    // never leave cTribeUI+0x94 populated while playerTribe+0x11C is null/dead or overwrite Host's Beastmaster list.
+    (void)rivals_on;
+    (void)player_leader_live;
+    return true;
+}
+
+// Regression helper (Discord crash leandrocrl, v0.8.10.2): Guest only intercepts TribeBaby_GrowthProgress when the
+// synced roster_ui record still marks the mirror as a baby; once grown up (is_baby == false), it falls through to
+// o_BabyGrowth(mgr, baby) with the preserved __thiscall cNpcTribeController* ECX.
+inline bool baby_growth_use_synced_value(bool fix, bool is_guest, bool active, bool local_play, bool in_tribe,
+                                         bool has_entry, bool is_baby)
+{
+    return fix && is_guest && active && !local_play && in_tribe && has_entry && is_baby;
 }
 
 } // namespace tribe_logic

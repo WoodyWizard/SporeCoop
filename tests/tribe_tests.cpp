@@ -1568,6 +1568,57 @@ static void bug2038_to_2042_tribe_ui_gaps()
     CHECK(!should_reset_social_meter_for_new_session(false, true, true, 4, 0, 1, 2, 2));
 }
 
+static void wave1_tribe_p0_fixes()
+{
+    using namespace tribe_logic;
+
+    // Discord crash (leandrocrl, v0.8.10.2): baby growth hook falls through to __thiscall o_BabyGrowth(mgr, baby)
+    // once Host roster_ui clears is_baby (baby grew up while Guest mirror still had age 0 for 1 frame) or before
+    // the first roster_ui packet arrives.
+    CHECK(baby_growth_use_synced_value(true, true, true, false, true, true, true));
+    CHECK(!baby_growth_use_synced_value(true, true, true, false, true, true, false));  // grew up on Host -> fallback
+    CHECK(!baby_growth_use_synced_value(true, true, true, false, true, false, false)); // no entry yet -> fallback
+    CHECK(!baby_growth_use_synced_value(false, true, true, false, true, true, true));  // fix off -> fallback
+    CHECK(!baby_growth_use_synced_value(true, false, true, false, true, true, true));  // host -> native
+    CHECK(!baby_growth_use_synced_value(true, true, true, true, true, true, true));    // local_play -> native
+
+    // P0-11: Stable SocialBand pool slot indexing from 32-bit handle and from pool pointer (stride 0x210, band +4)
+    CHECK(kSocialBandPoolMinCap >= 16u);
+    CHECK(social_band_index_from_handle(0x40000000u) == 0u);
+    CHECK(social_band_index_from_handle(0x40000002u) == 2u);
+    CHECK(social_band_index_from_handle(0x4000000Fu) == 15u);
+    CHECK(social_band_index_from_handle(0x3FFFFFFFu) == kNoSocialSession);
+    CHECK(social_band_index_from_handle(0xFFFFFFFFu) == kNoSocialSession);
+    constexpr uintptr_t kPoolBase = 0x20000000u;
+    constexpr uintptr_t kPoolEnd = kPoolBase + 16u * kSocialBandStride;
+    CHECK(social_band_index_from_ptr(kPoolBase + 4u, kPoolBase, kPoolEnd) == 0u);
+    CHECK(social_band_index_from_ptr(kPoolBase + 2u * kSocialBandStride + 4u, kPoolBase, kPoolEnd) == 2u);
+    CHECK(social_band_index_from_ptr(kPoolBase + 15u * kSocialBandStride + 4u, kPoolBase, kPoolEnd) == 15u);
+    CHECK(social_band_index_from_ptr(kPoolBase + 0u, kPoolBase, kPoolEnd) == kNoSocialSession);        // missing +4
+    CHECK(social_band_index_from_ptr(kPoolBase + 8u, kPoolBase, kPoolEnd) == kNoSocialSession);        // misaligned
+    CHECK(social_band_index_from_ptr(kPoolEnd + 4u, kPoolBase, kPoolEnd) == kNoSocialSession);         // out of range
+    CHECK(social_band_index_from_ptr(0u, kPoolBase, kPoolEnd) == kNoSocialSession);
+
+    // P0-12: Null tribe+0x11C chieftain gates choose_social_override (0x2B->0x27) and Host Action 26
+    CHECK(choose_social_override(true, true, false, 0x2B, true, false, true, false, true) == 0x27);
+    CHECK(choose_social_override(true, true, false, 0x2B, true, false, true, false, false) == 0x2B);
+    CHECK(choose_social_override(true, true, false, 0x2B, true, false, false, true, false) == 0x2B);
+    CHECK(can_dispatch_social_action(true));
+    CHECK(!can_dispatch_social_action(false));
+
+    // P0-13: Beastmaster expiry cTribeUI+0x94 fast-path requires live player_tribe()+0x11C; Guest casts isolated in both modes
+    CHECK(should_use_tribe_ui_bm_expiry(true, 0, 4, false));
+    CHECK(!should_use_tribe_ui_bm_expiry(false, 0, 4, false)); // null/dead Chieftain -> fallback to unenchant + ReselectBT
+    CHECK(!should_use_tribe_ui_bm_expiry(true, 4, 4, false));  // capacity full -> fallback
+    CHECK(!should_use_tribe_ui_bm_expiry(true, 0, 4, true));   // domesticated pet -> fallback
+    CHECK(should_isolate_beastmaster(true, true, 1, true));    // Rivals guest isolated
+    CHECK(should_isolate_beastmaster(true, false, 1, false));  // Together guest isolated when Host chief dead/null
+    CHECK(should_isolate_beastmaster(true, false, 1, true));   // Together guest isolated even while Host chief alive
+    CHECK(!should_isolate_beastmaster(true, false, 0, false)); // Host own cast not isolated
+    CHECK(!should_isolate_beastmaster(false, false, 1, false));
+    CHECK(!should_isolate_beastmaster(true, true, 8, true));
+}
+
 int main(int argc, char** argv)
 {
     g_nofix = argc > 1 && !strcmp(argv[1], "--nofix");
@@ -1599,6 +1650,7 @@ int main(int argc, char** argv)
     bug1986_and_1987_tribe_audio_and_selection();
     bug2027_to_2030_stream_audit_tribe_fixes();
     bug2038_to_2042_tribe_ui_gaps();
+    wave1_tribe_p0_fixes();
     if (g_fail) {
         printf("tribe_tests: %d FAILED\n", g_fail);
         return 1;

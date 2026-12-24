@@ -1220,20 +1220,32 @@ static void test_rivals_npc_comm_alert_transitions_and_codec()
     assert(civlogic::detect_npc_comm_alert(std::nanf(""), -6.0f) == NpcAlertKind::None);
     assert(civlogic::detect_npc_comm_alert(0.0f, std::nanf("")) == NpcAlertKind::None);
 
-    assert(civlogic::npc_alert_dialog_id(NpcAlertKind::WarDeclared) == 0x92C5EBBCu);
-    assert(civlogic::npc_alert_dialog_id(NpcAlertKind::Peace) == 0x16952A08u);
-    assert(civlogic::npc_alert_dialog_id(NpcAlertKind::Allied) == 0x9C22B3AEu);
-    assert(civlogic::npc_alert_dialog_id(NpcAlertKind::Hostile) == 0x1583D650u);
+    // P0-14: Relation-transition alerts use civ-level non-$city greeting dialog 0x942BFB93 (never post-action $city replies).
+    assert(civlogic::npc_alert_dialog_id(NpcAlertKind::WarDeclared) == civlogic::kCivCommGreetingDialogID);
+    assert(civlogic::npc_alert_dialog_id(NpcAlertKind::Peace) == civlogic::kCivCommGreetingDialogID);
+    assert(civlogic::npc_alert_dialog_id(NpcAlertKind::Allied) == civlogic::kCivCommGreetingDialogID);
+    assert(civlogic::npc_alert_dialog_id(NpcAlertKind::Hostile) == civlogic::kCivCommGreetingDialogID);
+    assert(civlogic::npc_alert_dialog_id(NpcAlertKind::None) == 0u);
+    assert(!civlogic::is_city_topic_comm_dialog(civlogic::kCivCommGreetingDialogID));
+    assert(civlogic::is_city_topic_comm_dialog(0x92C5EBBCu));
+    assert(civlogic::is_city_topic_comm_dialog(0x16952A08u));
+    assert(civlogic::is_city_topic_comm_dialog(0x9C22B3AEu));
+    assert(civlogic::is_city_topic_comm_dialog(0x1583D650u));
+    assert(civlogic::resolve_guest_npc_alert_dialog(NpcAlertKind::WarDeclared, 0x92C5EBBCu, false) ==
+           civlogic::kCivCommGreetingDialogID);
+    assert(civlogic::resolve_guest_npc_alert_dialog(NpcAlertKind::Custom, 0x18371572u, false) ==
+           civlogic::kCivCommGreetingDialogID);
+    assert(civlogic::resolve_guest_npc_alert_dialog(NpcAlertKind::Custom, 0x18371572u, true) == 0x18371572u);
 
     civlogic::NpcCommAlertMsg in{0x2282u, (uint8_t)NpcAlertKind::WarDeclared, civlogic::kCivCommDialogFileID,
-                                 0x92C5EBBCu};
+                                 civlogic::kCivCommGreetingDialogID};
     net::Writer w;
     civlogic::write_npc_comm_alert(w, in);
     net::Reader r(w.data.data(), w.data.size());
     civlogic::NpcCommAlertMsg out{};
     assert(civlogic::read_npc_comm_alert(r, out));
     assert(out.npc_pol == 0x2282u && out.kind == (uint8_t)NpcAlertKind::WarDeclared);
-    assert(out.file_id == civlogic::kCivCommDialogFileID && out.dialog_id == 0x92C5EBBCu);
+    assert(out.file_id == civlogic::kCivCommDialogFileID && out.dialog_id == civlogic::kCivCommGreetingDialogID);
 
     // Malformed payloads rejected (invalid pol or out-of-range kind)
     for (auto bad : {civlogic::NpcCommAlertMsg{0u, 1, civlogic::kCivCommDialogFileID, 1u},
@@ -1246,6 +1258,28 @@ static void test_rivals_npc_comm_alert_transitions_and_codec()
         civlogic::NpcCommAlertMsg bout{};
         assert(!civlogic::read_npc_comm_alert(br, bout));
     }
+}
+
+static void test_p0_15_holomessiah_wave_and_capture_guard()
+{
+    using namespace civ_rivals_logic;
+    // Caster at north pole (0, 0, 500), planet radius 500:
+    // At t = 1s, wave cap covers nearby northern city (100, 0, 490) but not antipodal city (0, 0, -500).
+    float near_dot = holomessiah_wave_dot(0.0f, 0.0f, 500.0f, 500.0f, 2.0f, 50.0f, 0.0f, 497.5f);
+    float far_dot = holomessiah_wave_dot(0.0f, 0.0f, 500.0f, 500.0f, 2.0f, 0.0f, 0.0f, -500.0f);
+    assert(near_dot > 0.0f);
+    assert(far_dot < 0.0f);
+    // At t = 19.9s, wave covers antipodal city too.
+    float late_far_dot = holomessiah_wave_dot(0.0f, 0.0f, 500.0f, 500.0f, 19.9f, 0.0f, 0.0f, -500.0f);
+    assert(late_far_dot > 0.0f);
+    // NaN inputs rejected cleanly
+    assert(holomessiah_wave_dot(std::nanf(""), 0.0f, 500.0f, 500.0f, 5.0f, 50.0f, 0.0f, 497.5f) < 0.0f);
+
+    // Blocked rival capitals / non-War cities are NEVER touched (no f762=1, no Swarm VFX, no ForceChange).
+    assert(holomessiah_should_affect_city(false, false, near_dot));
+    assert(!holomessiah_should_affect_city(false, true, near_dot));  // blocked capital / non-War city skipped
+    assert(!holomessiah_should_affect_city(true, false, near_dot));  // own city skipped
+    assert(!holomessiah_should_affect_city(false, false, far_dot));  // outside expanding wave cap
 }
 
 int main()
@@ -1273,6 +1307,7 @@ int main()
     test_planner_ornaments_and_stance_loco();
     test_comm_actions_pie_and_host_away();
     test_rivals_npc_comm_alert_transitions_and_codec();
+    test_p0_15_holomessiah_wave_and_capture_guard();
     printf("civ_rivals_tests: all passed\n");
     return 0;
 }

@@ -675,16 +675,17 @@ static float SK_CDECL h_BTNpcAutoGrabTool(void* c, uint32_t a1, uint32_t a2, uin
     return o_BTNpcAutoGrabTool(c, a1, a2, a3, a4, a5);
 }
 
-// BUG-1643 / BUG-1644 / BUG-1661: Per-session social UI isolation (SocialUiSnap in tribe_internal.h).
-std::unordered_map<void*, SocialUiSnap> g_social_snaps;
-void* g_live_together_soc_ss = nullptr; // BUG-1863: primary Together SocialSession owning Host's live SocialMeterUI
+// BUG-1643 / BUG-1644 / BUG-1661 / P0-11: Per-session social UI isolation keyed by stable pool index
+// (F<uint32_t>(blk, 0x1A8) & 0x3FFFFFFFu), never raw void* into reallocatable gSocialBandPool.
+std::unordered_map<uint32_t, SocialUiSnap> g_social_snaps;
+uint32_t g_live_together_soc_idx = tribe_logic::kNoSocialSession; // BUG-1863 / P0-11: primary Together SocialSession slot
 constexpr size_t kMaxSocialSnaps = 256; // BUG-1699: cap social session snapshot cache
 
-static void put_social_snap(void* session, const SocialUiSnap& snap)
+static void put_social_snap(uint32_t session_idx, const SocialUiSnap& snap)
 {
-    if (!session)
+    if (session_idx == tribe_logic::kNoSocialSession)
         return;
-    if (!g_social_snaps.count(session) && g_social_snaps.size() >= kMaxSocialSnaps) {
+    if (!g_social_snaps.count(session_idx) && g_social_snaps.size() >= kMaxSocialSnaps) {
         double now = snap.seen_at;
         for (auto it = g_social_snaps.begin(); it != g_social_snaps.end();) {
             if (now > 0.0 && now - it->second.seen_at > 120.0)
@@ -700,11 +701,61 @@ static void put_social_snap(void* session, const SocialUiSnap& snap)
             g_social_snaps.erase(oldest);
         }
     }
-    g_social_snaps[session] = snap;
+    g_social_snaps[session_idx] = snap;
 }
 
 
 uintptr_t a_SessionGet = 0;
+static uintptr_t a_SocialBandPool = 0;    // P0-11: gSocialBandPool (EP1 0x015935A8, GOG16 0x015945A8), read from a_SessionGet+0x0D
+static uintptr_t a_SocialBandReserve = 0; // P0-11: cSocialBandPool::Reserve (EP1 0x00DA55C0, GOG16 0x00DA5630 = a_SessionGet+0x6130)
+
+uint32_t social_session_index_from_ptr(const void* session)
+{
+    if (!session || !a_SocialBandPool || !skg::readable((const void*)a_SocialBandPool, 8))
+        return tribe_logic::kNoSocialSession;
+    uintptr_t pool_begin = F<uintptr_t>((void*)a_SocialBandPool, 0);
+    uintptr_t pool_end = F<uintptr_t>((void*)a_SocialBandPool, 4);
+    return tribe_logic::social_band_index_from_ptr((uintptr_t)session, pool_begin, pool_end);
+}
+
+// P0-11: Pre-reserve gSocialBandPool to >= 16 slots on Host Tribal stage entry while no active band entry is live,
+// preventing mid-session reallocation (which copies without re-registering MessageServer beat listener 0x41638CA).
+void ensure_social_band_pool_reserved()
+{
+    if (!is_host() || game::mode_id() != modes::kTribe || !a_SocialBandPool || !a_SocialBandReserve)
+        return;
+    if (!skg::readable((const void*)a_SocialBandPool, 12))
+        return;
+    uint8_t* mp_begin = F<uint8_t*>((void*)a_SocialBandPool, 0);
+    uint8_t* mp_end = F<uint8_t*>((void*)a_SocialBandPool, 4);
+    uint8_t* mp_cap = F<uint8_t*>((void*)a_SocialBandPool, 8);
+    size_t cur_cap = (mp_begin && mp_cap && mp_cap >= mp_begin)
+                         ? (size_t)(mp_cap - mp_begin) / tribe_logic::kSocialBandStride
+                         : 0u;
+    if (cur_cap >= tribe_logic::kSocialBandPoolMinCap)
+        return;
+    // Only reallocate when zero entries are active (bit 31 of mSlotInfo == 1 means empty), so Reserve never moves a
+    // live cSocialBand that is already registered as a MessageServer listener.
+    if (mp_begin && mp_end && mp_end > mp_begin) {
+        size_t cnt = (size_t)(mp_end - mp_begin) / tribe_logic::kSocialBandStride;
+        if (cnt > 64 || !skg::readable(mp_begin, cnt * tribe_logic::kSocialBandStride))
+            return;
+        for (size_t i = 0; i < cnt; i++) {
+            uint32_t slot_info = F<uint32_t>(mp_begin + i * tribe_logic::kSocialBandStride, 0);
+            if ((slot_info & 0x80000000u) == 0u)
+                return;
+        }
+    }
+    thiscall<void>(a_SocialBandReserve, (void*)a_SocialBandPool, (uint32_t)tribe_logic::kSocialBandPoolMinCap);
+    uint8_t* new_begin = F<uint8_t*>((void*)a_SocialBandPool, 0);
+    uint8_t* new_cap = F<uint8_t*>((void*)a_SocialBandPool, 8);
+    size_t got_cap = (new_begin && new_cap && new_cap >= new_begin)
+                         ? (size_t)(new_cap - new_begin) / tribe_logic::kSocialBandStride
+                         : 0u;
+    if (H)
+        H->log(M, SK_INFO, "tribe: pre-reserved gSocialBandPool %u -> %u slots (P0-11)", (unsigned)cur_cap,
+               (unsigned)got_cap);
+}
 
 // BUG-1863: Element layout of SocialMeterUI's pending progress eastl::vector at [ui+0x10..0x18]
 // (verified against SocialMeterUI::AddProgress 0x00E315B0 and Update 0x00E31380: 8-byte {delta, rate}).
@@ -824,11 +875,11 @@ struct ScopedSocialUi {
     ScopedSocialUi& operator=(const ScopedSocialUi&) = delete;
 };
 
-static void together_live_session_info(void* skip_session, bool& live_active, bool& live_has_host)
+static void together_live_session_info(uint32_t skip_idx, bool& live_active, bool& live_has_host)
 {
     live_active = false;
     live_has_host = false;
-    if (!g_live_together_soc_ss || g_live_together_soc_ss == skip_session || !a_SessionGet)
+    if (g_live_together_soc_idx == tribe_logic::kNoSocialSession || g_live_together_soc_idx == skip_idx || !a_SessionGet)
         return;
     void* pt = player_tribe();
     if (!pt)
@@ -842,13 +893,28 @@ static void together_live_session_info(void* skip_session, bool& live_active, bo
         uint8_t* blk = F<uint8_t*>(ai, 0x600);
         if (!blk || !skg::readable(blk, 0x1AC))
             continue;
-        void* ss = skg::cdecl_call<void*>(a_SessionGet, F<int>(blk, 0x1A8));
-        if (ss == g_live_together_soc_ss) {
+        uint32_t handle = F<uint32_t>(blk, 0x1A8);
+        uint32_t ss_idx = tribe_logic::social_band_index_from_handle(handle);
+        if (ss_idx == g_live_together_soc_idx && skg::cdecl_call<void*>(a_SessionGet, (int)handle) != nullptr) {
             live_active = true;
             if (owner_of(c) == 0)
                 live_has_host = true;
         }
     }
+}
+
+static void* find_live_social_fallback_leader(void* tribe, void* preferred_actor)
+{
+    if (preferred_actor && is_citizen(preferred_actor) && !game::is_dead(preferred_actor) &&
+        skg::readable(preferred_actor, 0xB24))
+        return preferred_actor;
+    if (!tribe)
+        return nullptr;
+    for (void* m : members(tribe)) {
+        if (m && is_citizen(m) && !game::is_dead(m) && skg::readable(m, 0xB24))
+            return m;
+    }
+    return nullptr;
 }
 
 using SocialSessionInit_t = void(SK_THISCALL*)(void*, void*, void*, void*, void*);
@@ -857,37 +923,56 @@ static SocialSessionInit_t o_SocialSessionInit = nullptr;
 static void SK_THISCALL h_SocialSessionInit(void* session, void* perf_tribe, void* target_tribe, void* target_chief,
                                             void* actor)
 {
-    // BUG-1644 / BUG-1719 / BUG-1863: Isolate concurrent SocialSessions on the shared [TribeGameUI+0x50] meter
-    // in both Tribe Rivals (any non-Host tribe) and Tribe Together (simultaneous performances at different villages).
+    // P0-12: CommunityApproach::Start (SporeBin 0x00DA1330 / EP1 0x00DA1290) dereferences perf_tribe->GetLeader()+0xC0
+    // unconditionally. If mpLeader (+0x11C) is null, temporarily supply a live performing citizen via ScopedTribePtr.
+    void* fallback_leader = nullptr;
+    bool need_leader_swap = false;
+    if (is_host() && perf_tribe && skg::readable(perf_tribe, 0x120) && F<void*>(perf_tribe, 0x11C) == nullptr) {
+        fallback_leader = find_live_social_fallback_leader(perf_tribe, actor);
+        if (!fallback_leader)
+            return; // no live citizen to stand in for null mpLeader; avoid NULL+0xC0 AV
+        need_leader_swap = true;
+    }
+
+    // BUG-1644 / BUG-1719 / BUG-1863 / P0-11: Isolate concurrent SocialSessions on the shared [TribeGameUI+0x50] meter
+    // keyed by stable pool slot index (never raw void*).
+    uint32_t ss_idx = social_session_index_from_ptr(session);
     bool isolate = false;
     if (is_host() && active()) {
         if (tribe_rivals::active()) {
             isolate = (perf_tribe && perf_tribe != player_tribe());
-        } else if (session) {
+        } else if (ss_idx != tribe_logic::kNoSocialSession) {
             bool live_active = false, live_has_host = false;
-            together_live_session_info(session, live_active, live_has_host);
+            together_live_session_info(ss_idx, live_active, live_has_host);
             if (!live_active) {
-                g_live_together_soc_ss = session;
+                g_live_together_soc_idx = ss_idx;
                 isolate = false;
             } else if (actor && owner_of(actor) == 0 && !live_has_host) {
                 if (void* cur_ui = tribe_social_ui(); cur_ui && skg::readable(cur_ui, 0xA8)) {
                     float snap_prog =
                         tribe_logic::accumulate_social_progress(F<float>(cur_ui, 0x68), social_ui_pending_delta_sum(cur_ui));
-                    put_social_snap(g_live_together_soc_ss,
+                    put_social_snap(g_live_together_soc_idx,
                                     {snap_prog, F<uint8_t>(cur_ui, 0x7C), perf_tribe, H ? H->time_seconds() : 0.0});
                 }
-                g_live_together_soc_ss = session;
+                g_live_together_soc_idx = ss_idx;
                 isolate = false;
             } else {
                 isolate = true;
             }
         }
     }
+    void* dummy_leader = nullptr;
+    void*& leader_slot = need_leader_swap ? F<void*>(perf_tribe, 0x11C) : dummy_leader;
+    ScopedTribePtr soc_init_leader_guard(leader_slot, fallback_leader, need_leader_swap, "tribe.soc_init_leader");
     void* ui = isolate ? tribe_social_ui() : nullptr;
     ScopedSocialUi ui_guard(ui, ui != nullptr, "tribe.soc_init");
     o_SocialSessionInit(session, perf_tribe, target_tribe, target_chief, actor);
-    if (is_host() && session && isolate)
-        put_social_snap(session, {0.0f, 0, perf_tribe, H ? H->time_seconds() : 0.0});
+    if (is_host() && ss_idx != tribe_logic::kNoSocialSession) {
+        if (isolate)
+            put_social_snap(ss_idx, {0.0f, 0, perf_tribe, H ? H->time_seconds() : 0.0});
+        else
+            g_social_snaps.erase(ss_idx); // clear stale snapshot if this pool slot was reused
+    }
 }
 
 
@@ -950,38 +1035,61 @@ static int SK_CDECL h_BTTick(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
         ScopedTribeInt cons_staff_guard(held_slot, 0xB, cons_staff_swap, "tribe.bt_cons_staff");
         ScopedTribePtr bt_guard(g_bt_current_tribe, bt_tribe, bt_tribe != nullptr, "tribe.bt_tribe");
         ScopedTribePtr spoof_guard(g_spoof_player_tribe, st, st != nullptr, "tribe.bt_spoof");
-        // BUG-1644 / BUG-1719 / BUG-1863: Isolate concurrent SocialSession progress + pending queue on [TribeGameUI+0x50]
-        // in both Tribe Rivals and Tribe Together simultaneous village performances.
-        void* soc_ss = nullptr;
+        // BUG-1644 / BUG-1719 / BUG-1863 / P0-11 / P0-12: Isolate concurrent SocialSession progress + pending queue
+        // keyed by stable pool index, and supply a temporary live citizen on tribe+0x11C if mpLeader is null so
+        // SOCIAL_BAND_PLAY_Tick (NULL+0xB20) / CommunityApproach::Start (NULL+0xC0) cannot crash.
+        uint32_t soc_ss_idx = tribe_logic::kNoSocialSession;
         void* soc_ui = nullptr;
         bool soc_swap_ui = false;
-        if (is_host() && active() && a_SessionGet && is_citizen((void*)self) &&
-            skg::readable((const uint8_t*)self + 0xB4C, 4)) {
+        void* soc_leader_tribe = nullptr;
+        void* soc_leader_fallback = nullptr;
+        bool abort_null_social_leader = false;
+        if (is_host() && is_citizen((void*)self) && skg::readable((const uint8_t*)self + 0xB4C, 4)) {
             uint8_t* ai = F<uint8_t*>((void*)self, 0xB4C);
             if (ai && skg::readable(ai, 0x604) && F<uint32_t>(ai, 0x1D8) == 0xB46E8803u) {
                 uint8_t* blk = F<uint8_t*>(ai, 0x600);
-                if (blk && skg::readable(blk, 0x1AC)) {
-                    uint8_t* ss = skg::cdecl_call<uint8_t*>(a_SessionGet, F<int>(blk, 0x1A8));
-                    if (ss && skg::readable(ss, 0xF0)) {
-                        void* ui = F<void*>(ss, 0xE8);
-                        if (ui && skg::readable(ui, 0xA8)) {
-                            soc_ss = ss;
-                            soc_ui = ui;
-                            bool rivals_on = tribe_rivals::active();
-                            if (!rivals_on && !g_live_together_soc_ss)
-                                g_live_together_soc_ss = ss;
-                            soc_swap_ui = tribe_logic::should_isolate_social_session(
-                                rivals_on, g_bt_current_tribe == player_tribe(), g_live_together_soc_ss != nullptr,
-                                ss == g_live_together_soc_ss);
-                        }
+                uint8_t* ss = nullptr;
+                uint32_t cur_ss_idx = tribe_logic::kNoSocialSession;
+                if (blk && skg::readable(blk, 0x1AC) && a_SessionGet) {
+                    uint32_t handle = F<uint32_t>(blk, 0x1A8);
+                    cur_ss_idx = tribe_logic::social_band_index_from_handle(handle);
+                    ss = skg::cdecl_call<uint8_t*>(a_SessionGet, (int)handle);
+                }
+                void* comm = (ss && skg::readable(ss, 0x0C)) ? F<void*>(ss, 0x08) : nullptr;
+                void* check_tribe = (comm && game::listed(comm, kTribeNoun)) ? comm : bt_tribe;
+                if (check_tribe && skg::readable(check_tribe, 0x120) && F<void*>(check_tribe, 0x11C) == nullptr) {
+                    soc_leader_fallback = find_live_social_fallback_leader(check_tribe, (void*)self);
+                    if (soc_leader_fallback)
+                        soc_leader_tribe = check_tribe;
+                    else
+                        abort_null_social_leader = true;
+                }
+                if (active() && ss && cur_ss_idx != tribe_logic::kNoSocialSession && skg::readable(ss, 0xF0)) {
+                    void* ui = F<void*>(ss, 0xE8);
+                    if (ui && skg::readable(ui, 0xA8)) {
+                        soc_ss_idx = cur_ss_idx;
+                        soc_ui = ui;
+                        bool rivals_on = tribe_rivals::active();
+                        if (!rivals_on && g_live_together_soc_idx == tribe_logic::kNoSocialSession)
+                            g_live_together_soc_idx = cur_ss_idx;
+                        soc_swap_ui = tribe_logic::should_isolate_social_session(
+                            rivals_on, g_bt_current_tribe == player_tribe(),
+                            g_live_together_soc_idx != tribe_logic::kNoSocialSession,
+                            cur_ss_idx == g_live_together_soc_idx);
                     }
                 }
             }
         }
-        {
+        if (abort_null_social_leader) {
+            r = 0;
+        } else {
+            void* dummy_soc_leader = nullptr;
+            void*& soc_leader_slot = soc_leader_tribe ? F<void*>(soc_leader_tribe, 0x11C) : dummy_soc_leader;
+            ScopedTribePtr soc_bt_leader_guard(soc_leader_slot, soc_leader_fallback, soc_leader_tribe != nullptr,
+                                               "tribe.bt_soc_leader");
             ScopedSocialUi soc_ui_guard(soc_ui, soc_swap_ui, "tribe.bt_soc_ui");
-            if (soc_swap_ui && soc_ss && soc_ui && skg::readable(soc_ui, 0xA8)) {
-                auto it = g_social_snaps.find(soc_ss);
+            if (soc_swap_ui && soc_ss_idx != tribe_logic::kNoSocialSession && soc_ui && skg::readable(soc_ui, 0xA8)) {
+                auto it = g_social_snaps.find(soc_ss_idx);
                 if (it != g_social_snaps.end()) {
                     F<float>(soc_ui, 0x68) = it->second.progress;
                     F<uint8_t>(soc_ui, 0x7C) = it->second.failed;
@@ -992,13 +1100,13 @@ static int SK_CDECL h_BTTick(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                 }
             }
             r = o_BTTick(a0, a1, a2, a3, self, a5, a6, a7, a8);
-            if (soc_swap_ui && soc_ss && soc_ui && skg::readable(soc_ui, 0xA8)) {
+            if (soc_swap_ui && soc_ss_idx != tribe_logic::kNoSocialSession && soc_ui && skg::readable(soc_ui, 0xA8)) {
                 // BUG-1863: Drain newly pushed [ui+0x10..0x14] progress chunks directly into this session's snapshot
                 // before ~ScopedSocialUi restores Host's pending queue.
                 float added = soc_ui_guard.drain_pending_delta();
                 float next_prog = tribe_logic::accumulate_social_progress(F<float>(soc_ui, 0x68), added);
-                put_social_snap(soc_ss, {next_prog, F<uint8_t>(soc_ui, 0x7C), g_bt_current_tribe,
-                                         H ? H->time_seconds() : 0.0});
+                put_social_snap(soc_ss_idx, {next_prog, F<uint8_t>(soc_ui, 0x7C), g_bt_current_tribe,
+                                             H ? H->time_seconds() : 0.0});
             }
         }
     }
@@ -5140,13 +5248,15 @@ static int SK_CDECL h_ChooseAction(void* obj, const void* pos)
                     if (tool == 4 || tool == 5 || tool == 6)
                         has_inst_sel = true;
                 }
+            // P0-12: Require a non-null tribe+0x11C chieftain before overriding 0x2B -> 0x27.
             // In Rivals, override 0x2B only if the guest has no living chieftain; in Together, allow guests
             // and allow Host when holding instruments or joining an active Together performance (BUG-1986).
+            bool has_tribe_leader = (leader != nullptr);
             bool allow_without_leader = !tribe_rivals::active() || !owns_leader;
             bool host_joint = !tribe_rivals::active() && !is_guest() &&
-                              (has_inst_sel || (g_live_together_soc_ss != nullptr));
+                              (has_inst_sel || (g_live_together_soc_idx != tribe_logic::kNoSocialSession));
             int nr = tribe_logic::choose_social_override(g_guest_social_fix, true, !allow_without_leader, r, own_sel,
-                                                         owns_leader, is_guest(), host_joint);
+                                                         owns_leader, is_guest(), host_joint, has_tribe_leader);
             if (nr != r) {
                 g_guest_social_choose_over++;
                 return nr;
@@ -5439,7 +5549,7 @@ static void duet_tick(double now)
         return;
     std::unordered_map<void*, std::unordered_set<uint8_t>> perf; // target tribe -> owners
     std::unordered_map<void*, void*> ui_of;
-    std::unordered_map<void*, void*> ss_of;
+    std::unordered_map<void*, uint32_t> ss_idx_of;
     for (void* c : members(pt)) {
         uint8_t o = owner_of(c);
         uint8_t* ai = o < 0xFE ? F<uint8_t*>(c, 0xB4C) : nullptr;
@@ -5448,27 +5558,29 @@ static void duet_tick(double now)
         uint8_t* blk = F<uint8_t*>(ai, 0x600);
         if (!blk || IsBadReadPtr(blk, 0x1AC))
             continue;
-        uint8_t* ss = skg::cdecl_call<uint8_t*>(a_SessionGet, F<int>(blk, 0x1A8));
-        if (!ss || IsBadReadPtr(ss, 0xF0))
+        uint32_t handle = F<uint32_t>(blk, 0x1A8);
+        uint32_t ss_idx = tribe_logic::social_band_index_from_handle(handle);
+        uint8_t* ss = skg::cdecl_call<uint8_t*>(a_SessionGet, (int)handle);
+        if (!ss || ss_idx == tribe_logic::kNoSocialSession || IsBadReadPtr(ss, 0xF0))
             continue;
         void* target = F<void*>(ss, 0xC);
         if (!target)
             continue;
         perf[target].insert(o);
         ui_of[target] = F<void*>(ss, 0xE8);
-        ss_of[target] = ss;
+        ss_idx_of[target] = ss_idx;
     }
     // Prune targets whose social performance has ended so a later performance starts cleanly from 0.
     for (auto it = g_duet_prev_prog.begin(); it != g_duet_prev_prog.end();)
         it = perf.count(it->first) ? std::next(it) : g_duet_prev_prog.erase(it);
     for (auto& [target, owners] : perf) {
         void* ui = ui_of[target];
-        void* ss = ss_of[target];
-        bool isolated = tribe_logic::should_isolate_social_session(false, true, g_live_together_soc_ss != nullptr,
-                                                                   ss == g_live_together_soc_ss);
+        uint32_t ss_idx = ss_idx_of[target];
+        bool isolated = tribe_logic::should_isolate_social_session(
+            false, true, g_live_together_soc_idx != tribe_logic::kNoSocialSession, ss_idx == g_live_together_soc_idx);
         float* prog_ptr = nullptr;
         if (isolated) {
-            if (auto sit = g_social_snaps.find(ss); sit != g_social_snaps.end())
+            if (auto sit = g_social_snaps.find(ss_idx); sit != g_social_snaps.end())
                 prog_ptr = &sit->second.progress;
         } else if (ui && !IsBadReadPtr(ui, 0x6C)) {
             prog_ptr = &F<float>(ui, 0x68);
@@ -5957,6 +6069,27 @@ static void coop_init()
     a_AddFood = H->sym("SporeCoop::cTribe_AddFood");
     a_FoodFx = H->sym("Simulator::cTribe::UpdateFoodVisuals");
     a_SessionGet = H->sym("SporeCoop::SocialSession_Get");
+    // P0-11: Derive gSocialBandPool (EP1 0x015935A8, GOG16 0x015945A8) and cSocialBandPool::Reserve
+    // (EP1 0x00DA55C0, GOG16 0x00DA5630 = a_SessionGet + 0x6130) directly from verified runtime bytes of
+    // SporeCoop::SocialSession_Get (EP1 0x00D9F490, GOG16 0x00D9F500) so ASLR and both builds resolve cleanly.
+    if (a_SessionGet) {
+        const uint8_t* sg = (const uint8_t*)a_SessionGet;
+        if (skg::readable(sg, 0x11) && sg[0] == 0x8B && sg[1] == 0x15 && sg[6] == 0x8B && sg[7] == 0x4C &&
+            sg[10] == 0x56 && sg[11] == 0x8B && sg[12] == 0x35) {
+            uint32_t pool_va = 0;
+            std::memcpy(&pool_va, sg + 0x0D, 4);
+            if (pool_va >= 0x10000u && skg::readable((const void*)(uintptr_t)pool_va, 12))
+                a_SocialBandPool = (uintptr_t)pool_va;
+        }
+        static constexpr uint8_t kReservePrologue[24] = {
+            0x53, 0x8B, 0x5C, 0x24, 0x08, 0x56, 0x8B, 0xF1, 0x8B, 0x4E, 0x08, 0x2B,
+            0x0E, 0xB8, 0xE1, 0x83, 0x0F, 0x3E, 0xF7, 0xE9, 0xC1, 0xFA, 0x07, 0x8B};
+        uintptr_t cand = a_SessionGet + 0x6130u;
+        if (skg::readable((const void*)cand, sizeof(kReservePrologue)) &&
+            std::memcmp((const void*)cand, kReservePrologue, sizeof(kReservePrologue)) == 0) {
+            a_SocialBandReserve = cand;
+        }
+    }
     a_CreateHerd = H->sym("Simulator::cGameNounManager::CreateHerd");
     a_HerdEnable = H->sym("Simulator::cHerd::SetEnabled");
     a_CreatureCreate = H->sym("Simulator::cCreatureAnimal::Create");
@@ -6102,6 +6235,8 @@ void tick(double now)
             g_host_away_until = now + 30.0;
         }
     }
+    if (is_host() && game::mode_id() == modes::kTribe)
+        ensure_social_band_pool_reserved(); // P0-11: pre-reserve gSocialBandPool >= 16 before any 3rd concurrent social session
     if (!active())
         return;
     g_cmd_world = modes::current_world();

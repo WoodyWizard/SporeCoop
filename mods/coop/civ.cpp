@@ -2522,6 +2522,8 @@ static void* SK_THISCALL h_SpawnVehicle(void* city, int purpose, int loco, uint3
 void caption_arm(); // BUG-0224 (below)
 using Capture_t = int(SK_THISCALL*)(void*, uint32_t, int, int, int, int);
 static Capture_t o_Capture;
+using CityCaptureFromTalk_t = void(SK_THISCALL*)(void*, uint32_t, int, int, int);
+static CityCaptureFromTalk_t o_CityCaptureFromTalk = nullptr;
 // BUG-0775: a capture is credited to the player whose hit took the city (the capture runs inside that hit:
 // building / hall TakeDamage -> AddCaptureDamage -> CheckMilitaryCapture -> Capture), else the player who hit it
 // last within the joint-siege window; the nearest vehicle only when neither is known (a conversion, a test).
@@ -2597,6 +2599,25 @@ COOP_FIX("civ.away_capture", "BUG-0878", g_fix_away_capture,
          "civ: a city a guest captures while the host is away is captured in the host's game when it is back");
 static std::unordered_set<void*> g_away_capture_sent; // guest: cities sent this absence
 static double g_last_rivals_autosave = -1e9;          // BUG-1581: throttle Civ Rivals capture autosaves
+// P0-15: Hook SporeCoop::cCity_CaptureFromTalk (cCity::ForceChange, EP1 0x00BE9E00 / GOG16 0x00BE9DE0).
+// ForceChange clears map1/map2/map3 and forces map1[pol]=f64c BEFORE calling cCity::Capture, so blocking only
+// cCity::Capture left protected rival capitals / non-War cities corrupted to 100% attacker allegiance during
+// Fanatical Uprising (SW 5) and stranded mbSkipCaptureCinematic (+0x762 = 1).
+static void SK_THISCALL h_CityCaptureFromTalk(void* city, uint32_t pol, int type, int instant, int a4)
+{
+    if (!g_applying &&
+        civlogic::guest_holds(g_local_play_gate_fix, is_guest(), game::mode_id() == modes::kCiv, own_world::elsewhere()) &&
+        !local_play()) {
+        return;
+    }
+    if (is_host() && game::mode_id() == modes::kCiv && city && civ_rivals::block_capture(city, pol)) {
+        if (skg::readable((const uint8_t*)city + 0x762, 1))
+            F<uint8_t>(city, 0x762) = 0;
+        return;
+    }
+    o_CityCaptureFromTalk(city, pol, type, instant, a4);
+}
+
 int SK_THISCALL h_Capture(void* city, uint32_t pol, int type, int a3, int a4, int a5)
 {
     if (!g_applying && civlogic::guest_holds(g_local_play_gate_fix, is_guest(), game::mode_id() == modes::kCiv,
@@ -4346,6 +4367,8 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
     H->hook_create(M, (void*)a_UIMessage, (void*)h_UIMessage, (void**)&o_UIMessage);
     H->hook_create(M, (void*)a_AddBuilding, (void*)h_AddBuilding, (void**)&o_AddBuilding);
     H->hook_create(M, (void*)a_Capture, (void*)h_Capture, (void**)&o_Capture);
+    if (a_CityCaptureFromTalk) // P0-15: guard cCity::ForceChange before it wipes follower maps
+        H->hook_create(M, (void*)a_CityCaptureFromTalk, (void*)h_CityCaptureFromTalk, (void**)&o_CityCaptureFromTalk);
     if (uintptr_t cb = H->sym("SporeCoop::cCity_Buy")) // BUG-0877 (optional)
         H->hook_create(M, (void*)cb, (void*)h_CityBuy, (void**)&o_CityBuy);
     { // BUG-0982 (optional)
