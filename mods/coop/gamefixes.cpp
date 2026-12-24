@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "call_guard.h"
+#include "civ_editors.h"
 #include "creations.h"
 #include "fixes.h"
 #include "game.h"
@@ -2626,6 +2627,8 @@ static void __fastcall species_name_guard(void* self, void*, void* out_str)
 
 static void __fastcall civ_species_key_guard(void* civ, void*, const uint32_t* key)
 {
+    if (civedit::should_block_set_species_key(civ))
+        return;
     if (g_null_species_land_fix && (!key || !readable(key, 12))) {
         static const uint32_t kZeroKey[3] = {0, 0, 0};
         unsigned n = ++g_civ_species_key_guarded;

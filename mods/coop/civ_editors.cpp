@@ -83,13 +83,11 @@ using Tile_t = bool(SK_THISCALL*)(void*, uint32_t, const uint32_t*, const uint32
 using Msg_t = int(SK_THISCALL*)(void*, uint32_t, void*);
 using Submit_t = void(SK_THISCALL*)(void*, void*);
 using EditorReturn_t = void(SK_THISCALL*)(void*, int);
-using SetSpeciesKey_t = void(SK_THISCALL*)(void*, const skg::ResourceKey*);
 static Apply_t o_Apply;
 static Tile_t o_Tile;
 static Msg_t o_PlannerMsg, o_CivMsg;
 static Submit_t o_Submit;
 static EditorReturn_t o_EditorReturn;
-static SetSpeciesKey_t o_SetSpeciesKey;
 static uintptr_t a_SetDesign, a_Planner, a_GetAllCivs, a_SetSpeciesKey;
 // Pass 2 (#278 P2 #2): Block Civ_SetSpeciesKey writes on non-owning civs during ContinueLoading (o_EditorReturn)
 // BEFORE cCastingManager::FUN_00ac8c10(city, 0) rebuilds visualized city citizens.
@@ -437,11 +435,9 @@ static void restore_other_civ_species(const std::vector<CivSpeciesSnap>& snaps)
     }
 }
 
-static void SK_THISCALL h_SetSpeciesKey(void* civ, const skg::ResourceKey* rk)
+bool should_block_set_species_key(void* civ)
 {
-    if (g_in_rivals_editor_return && civ && civ != g_rivals_editor_owner)
-        return;
-    o_SetSpeciesKey(civ, rk);
+    return g_in_rivals_editor_return && civ && civ != g_rivals_editor_owner;
 }
 
 // P1-32 / pass2 (#278 P2 #2): Guard cCivModeStrategy::ContinueLoading (EP1 0x00CFBD70) in Civ Rivals so returning
@@ -807,8 +803,8 @@ void init(const SkHost* host, SkMod* mod, net::Session* sess)
         H->hook_create(M, (void*)a, (void*)h_CivMsg, (void**)&o_CivMsg);
     if (uintptr_t a = H->sym("SporeCoop::CivGame_EditorReturn")) // P1-32: guard ContinueLoading outfitter loop
         H->hook_create(M, (void*)a, (void*)h_EditorReturn, (void**)&o_EditorReturn);
-    if (a_SetSpeciesKey) // pass2 (#278 P2 #2): block non-owning civ species writes during o_EditorReturn
-        H->hook_create(M, (void*)a_SetSpeciesKey, (void*)h_SetSpeciesKey, (void**)&o_SetSpeciesKey);
+    // Civ_SetSpeciesKey (EP1 0x00BEBF20) is hooked once by gamefixes::civ_species_key_guard and checks
+    // civedit::should_block_set_species_key(civ) for Pass 2 (#278 P2 #2).
     if (uintptr_t a = H->sym("Simulator::cGameModeManager::SubmitEditorRequest"))
         H->hook_create(M, (void*)a, (void*)h_Submit, (void**)&o_Submit);
     H->command_add(M, "coop.civedit",

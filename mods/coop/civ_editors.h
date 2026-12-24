@@ -37,6 +37,9 @@ void own_opened();
 // BUG-1308: our own Civ outfitter (its request starts from our creature) is on its way or open: the editor's part-list
 // error of our creation's Creature Creator parts is waived (vote.cpp)
 bool own_outfit_open();
+// Pass 2 (#278 P2 #2): Shared with gamefixes's single hook on SporeCoop::Civ_SetSpeciesKey (EP1 0x00BEBF20).
+// Returns true during Civ Rivals ContinueLoading when `civ` is not the local player's owning civilization.
+bool should_block_set_species_key(void* civ);
 
 void init(const SkHost* host, SkMod* mod, net::Session* sess);
 void tick(double now); // every frame, main thread (after species::tick)

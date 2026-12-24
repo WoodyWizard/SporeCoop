@@ -146,11 +146,8 @@ static uintptr_t a_ColorLookup_riv = 0;
 static uintptr_t a_ChiefRespawnSec_riv = 0;
 static uintptr_t a_FloatMapAt_riv = 0;
 
-using RelCalcAbs_t = float(SK_THISCALL*)(void*, uint32_t, uint32_t, uint8_t);
-static RelCalcAbs_t o_RelCalcAbs = nullptr;
 static bool g_in_rel_calc_abs = false;
 CALL_GUARD("tribe_rivals.rel_calc_abs", g_in_rel_calc_abs);
-static float SK_THISCALL h_RelCalcAbs(void* mgr, uint32_t polA, uint32_t polB, uint8_t flag);
 
 // Pass 2 #278 P1 #5 + #311 Guardrail B: Per-player NPC gift/Fireworks decay timers on Host.
 static GuestGiftDecayTable g_guest_gift_decay;
@@ -428,10 +425,8 @@ static float rel_value(void* mgr, uint32_t polA, uint32_t polB)
 
 static float rel_value_abs(void* mgr, uint32_t polA, uint32_t polB)
 {
-    if (!mgr || (!o_RelCalcAbs && !a_RelCalcAbs) || !polA || !polB)
+    if (!mgr || !a_RelCalcAbs || !polA || !polB)
         return rel_value(mgr, polA, polB);
-    if (o_RelCalcAbs)
-        return h_RelCalcAbs(mgr, polA, polB, 0);
     return thiscall<float>(a_RelCalcAbs, mgr, polA, polB, 0);
 }
 
@@ -1725,21 +1720,23 @@ static void SK_CDECL h_RelNormalizePair(uint32_t* a, uint32_t* b)
     o_RelNormalizePair(a, b);
 }
 
-// Pass 2 #320 P1 #4: Hook CalculateRelationshipAbsolute (EP1 0x00D05A60) so cTribe::mInitialRelationship (+0x2C4)
-// checked at EP1 0x00D05BF5 against GetPlayerTribe() applies symmetrically to Rival Guest-vs-NPC pairs.
-static float SK_THISCALL h_RelCalcAbs(void* mgr, uint32_t polA, uint32_t polB, uint8_t flag)
+// Pass 2 #320 P1 #4: Shared with civ_rivals's single hook on CalculateRelationshipAbsolute (EP1 0x00D05A60)
+// so cTribe::mInitialRelationship (+0x2C4) checked at EP1 0x00D05BF5 against GetPlayerTribe() applies
+// symmetrically to Rival Guest-vs-NPC pairs without colliding on MinHook creation.
+bool try_rel_calc_abs(uintptr_t orig_fn, void* mgr, uint32_t polA, uint32_t polB, int flag, float& out)
 {
-    if (!g_in_rel_calc_abs && active() && is_host() && game::mode_id() == modes::kTribe) {
-        uint8_t spoof_pid = initial_rel_spoof_guest(true, true, owner_of_pol(polA), owner_of_pol(polB));
-        if (spoof_pid != kNoOwner) {
-            if (void* gt = tribe_of_player(spoof_pid)) {
-                callguard::Hold hold(g_in_rel_calc_abs);
-                tribe::ScopedTribePtr pt_guard(tribe::g_spoof_get_player_tribe, gt, true, "tribe_rivals.init_rel");
-                return o_RelCalcAbs(mgr, polA, polB, flag);
-            }
-        }
-    }
-    return o_RelCalcAbs(mgr, polA, polB, flag);
+    if (!orig_fn || g_in_rel_calc_abs || !active() || !is_host() || game::mode_id() != modes::kTribe)
+        return false;
+    uint8_t spoof_pid = initial_rel_spoof_guest(true, true, owner_of_pol(polA), owner_of_pol(polB));
+    if (spoof_pid == kNoOwner)
+        return false;
+    void* gt = tribe_of_player(spoof_pid);
+    if (!gt)
+        return false;
+    callguard::Hold hold(g_in_rel_calc_abs);
+    tribe::ScopedTribePtr pt_guard(tribe::g_spoof_get_player_tribe, gt, true, "tribe_rivals.init_rel");
+    out = thiscall<float>(orig_fn, mgr, polA, polB, flag);
+    return true;
 }
 
 // Pass 2 #302 P1 #29 + #346 #5: Hook BT_ChieftainKO_Start (EP1 0x00DB1A30) so Tribe Rivals Guest chieftains use
@@ -5408,8 +5405,7 @@ void init(const SkHost* host, SkMod* mod, net::Session* sess)
         H->hook_create(M, (void*)a_CommunityEditorSell, (void*)h_CommunityEditorSell, (void**)&o_CommunityEditorSell);
     if (a_RelApply)
         H->hook_create(M, (void*)a_RelApply, (void*)h_ApplyRel, (void**)&o_ApplyRel);
-    if (a_RelCalcAbs) // Pass 2 #320 P1 #4: symmetric mInitialRelationship (+0x2C4) for Rival Guests
-        H->hook_create(M, (void*)a_RelCalcAbs, (void*)h_RelCalcAbs, (void**)&o_RelCalcAbs);
+    // CalculateRelationshipAbsolute (EP1 0x00D05A60) is hooked once by civ_rivals and delegated here via try_rel_calc_abs.
     // P1-29: Hook cRelationshipManager::NormalizePair (EP1 0x00D00B60, rebased via H->rebase) with prologue check.
     if (uintptr_t a = H->rebase(kEP1_RelNormalizePair); a && skg::readable((const void*)a, 11)) {
         const uint8_t* b = (const uint8_t*)a;

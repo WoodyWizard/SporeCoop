@@ -151,9 +151,8 @@ uintptr_t a_TribeAbilities, a_CreatureAbilityIndex, a_BTPostStimulus, a_BarStatu
 static uintptr_t a_BarPtr, a_BarRebuild, a_BarAbility, a_RemoveProp,
     a_SocialMeterVis, a_PerfSucceeded, a_TribeUIGet, a_RelMgrGet, a_RelCalc, a_RelLevel;
 static uintptr_t a_AbilityUse; // BUG-1564
-using AbilityUse_t = void(SK_CDECL*)(void*, int);
-static AbilityUse_t o_AbilityUse = nullptr;
-static void SK_CDECL h_AbilityUse(void* c, int ab_idx)
+
+void on_ability_use(void* c, int ab_idx)
 {
     if (!g_in_guest_cons_use && is_host() && active() && game::mode_id() == modes::kTribe && c && is_citizen(c) &&
         ab_idx >= 0 && vtable_ok(c, 0xB8) && skg::readable((const uint8_t*)c + kOwnerTribeOff, 4)) {
@@ -172,7 +171,6 @@ static void SK_CDECL h_AbilityUse(void* c, int ab_idx)
             }
         }
     }
-    o_AbilityUse(c, ab_idx);
 }
 using BarStatus_t = int(SK_CDECL*)(int);
 static BarStatus_t o_BarStatus;
@@ -568,10 +566,7 @@ bool host_consequence_ability(uint8_t from, int ab_type, const net::Vec3& /*pos*
         ScopedTribePtr spoof_guard(g_spoof_player_tribe, target_tribe,
                                    rivals_on && target_tribe && target_tribe != player_tribe(), "tribe.cons_spoof");
         callguard::Hold guest_cons_hold(g_in_guest_cons_use);
-        if (o_AbilityUse)
-            o_AbilityUse(chief, ab_idx);
-        else
-            skg::cdecl_call<void>(a_AbilityUse, chief, ab_idx);
+        skg::cdecl_call<void>(a_AbilityUse, chief, ab_idx);
     }
     double cd_sec = tribe_logic::consequence_guard_cooldown(chieftain_ability_recharge_sec(chief, ab_idx));
     g_cons_cd.mark_used_key(pkey, ab_type, now, cd_sec);
@@ -1794,8 +1789,8 @@ void abilities_init()
     a_RelMgrGet = H->sym("Simulator::cRelationshipManager::Get");
     a_RelCalc = H->sym("Simulator::cRelationshipManager::CalculateRelationship");
     a_RelLevel = H->sym("Simulator::cRelationshipManager::GetRelationshipLevel");
-    if (a_AbilityUse) // Pass 2 #278 P1 #4/#6: record Host Fireworks & consequence casts
-        H->hook_create(M, (void*)a_AbilityUse, (void*)h_AbilityUse, (void**)&o_AbilityUse);
+    // SporeCoop::Ability_Use (EP1 0x00D1E930) is hooked once by player_rules::h_AbilityUse and delegates here via
+    // tribe::on_ability_use for Pass 2 #278 P1 #4/#6 (Host Fireworks & consequence casts).
     if (a_BarStatus) // BUG-1561
         H->hook_create(M, (void*)a_BarStatus, (void*)h_BarStatus, (void**)&o_BarStatus);
     if (uintptr_t a = H->sym("SporeCoop::TribeAbility_SelectedCD")) // BUG-2038

@@ -31,6 +31,7 @@
 #include "social.h"
 #include "social_logic.h"
 #include "sporekit_game.hpp"
+#include "tribe.h"
 #include "tribe_logic.h"
 
 namespace coop_core {
@@ -1278,6 +1279,7 @@ static void SK_CDECL h_AbilityUse(void* c, int idx)
         C.sess->send_reliable_to(0, net::MSG_PLAYER_RULE, w);
         return;
     }
+    tribe::on_ability_use(c, idx);
     o_AbilityUse(c, idx);
 }
 

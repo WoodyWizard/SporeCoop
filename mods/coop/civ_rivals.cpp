@@ -32,6 +32,7 @@
 #include "species_line.h"
 #include "sporekit_game.hpp"
 #include "tribe.h"
+#include "tribe_rivals.h"
 #include "wire/rivals_faction.h"
 
 namespace civ {
@@ -2894,6 +2895,9 @@ static float apply_diplo_dervish_floor(void* rm, uint32_t polA, uint32_t polB, f
 // on both inner redirected calls and outer returns.
 static float SK_THISCALL h_RelCalcAbs(void* rm, uint32_t polA, uint32_t polB, int flag)
 {
+    float tribe_out = 0.0f;
+    if (tribe_rivals::try_rel_calc_abs((uintptr_t)o_RelCalcAbs, rm, polA, polB, flag, tribe_out))
+        return tribe_out;
     if (!active() || !is_host() || !polA || !polB || polA == polB || polA == 0xFFFFFFFFu || polB == 0xFFFFFFFFu)
         return o_RelCalcAbs(rm, polA, polB, flag);
     if (g_in_rel_calc_abs) {

@@ -63,6 +63,10 @@ void sync_player_food(uint8_t pid);
 // Isolated from Host's native npc_tribe+0x2CC timer so Guest actions never penalize Host.
 void note_guest_gift_decay(uint8_t pid, void* npc_tribe, float duration_sec);
 
+// Pass 2 #320 P1 #4: Shared with civ_rivals's single hook on cRelationshipManager::CalculateRelationshipAbsolute
+// (EP1 0x00D05A60). Runs orig_fn with GetPlayerTribe() spoofed to a Rival Guest tribe when active in Tribe mode.
+bool try_rel_calc_abs(uintptr_t orig_fn, void* mgr, uint32_t polA, uint32_t polB, int flag, float& out);
+
 // Diagnostics and console subcommands (`coop.tribe rivals ...`).
 std::string status_summary();
 std::string debug_cmd(const std::vector<std::string>& args);

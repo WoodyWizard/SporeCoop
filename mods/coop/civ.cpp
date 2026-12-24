@@ -3150,7 +3150,7 @@ static uint32_t SK_THISCALL h_CityListener(void* self, uint32_t msg, void* data)
             g_spec_released = 0;
         else if (a_TimeMgr && a_TimeResume)
             if (void* tm = skg::cdecl_call<void*>(a_TimeMgr)) {
-                // TODO(pass2-integrate): wrap in pause_guard::ScopedSuppressedResume
+                pause_guard::ScopedSuppressedResume resume_guard;
                 thiscall<int>(a_TimeResume, tm, kSpecialtyPause); // the box's own pause
             }
         net::Writer w;
@@ -3177,7 +3177,7 @@ static uint32_t SK_THISCALL h_CityListener(void* self, uint32_t msg, void* data)
              pol_of(city) != pol_of(pc))) {
             if (a_TimeMgr && a_TimeResume)
                 if (void* tm = skg::cdecl_call<void*>(a_TimeMgr)) {
-                    // TODO(pass2-integrate): wrap in pause_guard::ScopedSuppressedResume
+                    pause_guard::ScopedSuppressedResume resume_guard;
                     thiscall<int>(a_TimeResume, tm, kSpecialtyPause);
                 }
             return 0;
