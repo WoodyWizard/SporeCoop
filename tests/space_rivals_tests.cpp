@@ -998,6 +998,76 @@ static void test_p2_11_shrink_city_ptrs()
           "shrink_city_ptrs handles null begin safely");
 }
 
+static void test_pass2_space_rivals_fixes()
+{
+    using namespace spacerivals;
+    // Pass 2 (#320 #8a): r7_destroy_has_attacker returns true for local attacker attacking rival homeworld
+    CHECK(r7_destroy_has_attacker(0x80000010u, 0x80000010u, false, false),
+          "local player attacking rival homeworld triggers R7 notice");
+    CHECK(r7_destroy_has_attacker(0x80000099u, 0x80000010u, true, false),
+          "mirror empire attacker triggers R7 notice");
+    CHECK(r7_destroy_has_attacker(0xFFFFFFFFu, 0x80000010u, false, true),
+          "remote action attacker triggers R7 notice");
+    CHECK(!r7_destroy_has_attacker(0xFFFFFFFFu, 0x80000010u, false, false),
+          "environmental/unknown attacker does not trigger R7 notice");
+    CHECK(!r7_destroy_has_attacker(0x80000077u, 0x80000010u, false, false),
+          "unrelated NPC attacker does not trigger R7 notice");
+
+    // Pass 2 (#320 #8b): GuestEmigMachine::needs_task does not spin while landed on a non-home Host colony
+    EmigrationRecord rec{};
+    rec.player_id = 1;
+    rec.orig_home_star = 100;
+    rec.orig_home_planet = 1001;
+    rec.new_home_star = 200;
+    rec.new_home_planet = 2001;
+    GuestEmigMachine sm;
+    sm.mark_home_created(1, 2001);
+    CHECK(!sm.needs_task(1, rec, 2001, 0, 3001, 300, true),
+          "no 60 Hz task spin when landed on non-home Host colony surface");
+    CHECK(sm.next_step(1, rec, 2001, 0, 3001, 300, true) == EmigStep::None,
+          "next_step defers while landed on non-home Host colony surface");
+    CHECK(sm.needs_task(1, rec, 2001, 1, 0, 300, false),
+          "liftoff from non-home Host colony resumes relinquish task");
+    CHECK(sm.next_step(1, rec, 2001, 1, 0, 300, false) == EmigStep::RelinquishHost,
+          "next_step advances to RelinquishHost after liftoff");
+
+    // Pass 2 (#302 #8): Rival PO_UBER_TURRET & Embassy attribution classification
+    CHECK(classify_rival_place_object(false, false, true, false) == RivalPlaceObjAction::ApplyNative,
+          "Together mode applies Uber Turret natively");
+    CHECK(classify_rival_place_object(false, false, false, true) == RivalPlaceObjAction::ApplyNative,
+          "Together mode applies Embassy natively");
+    CHECK(classify_rival_place_object(true, true, true, false) == RivalPlaceObjAction::ApplyNative,
+          "Rivals self Uber Turret applies natively");
+    CHECK(classify_rival_place_object(true, false, false, true) == RivalPlaceObjAction::SkipRivalEmbassy,
+          "Rivals skips free Embassy from rival placement");
+    CHECK(classify_rival_place_object(true, false, true, false) == RivalPlaceObjAction::RestampUberTurret,
+          "Rivals restamps Uber Turret to rival mirror pol");
+    CHECK(classify_rival_place_object(true, false, false, false) == RivalPlaceObjAction::ApplyNative,
+          "Rivals ordinary colony building applies natively");
+
+    // Pass 2 (#302 #8 follow-up): Planet_Enter Uber Turret hook classification & off-planet persistence
+    CHECK(classify_place_uber_hook(false, true, 0x80000099u, 0x80000010u) == PlaceUberHookAction::NormalTool,
+          "tool use in Rivals follows normal tool path");
+    CHECK(classify_place_uber_hook(false, false, 0x80000099u, 0x80000010u) == PlaceUberHookAction::NormalTool,
+          "tool use in Together follows normal tool path");
+    CHECK(classify_place_uber_hook(true, false, 0x80000099u, 0x80000010u) == PlaceUberHookAction::PlanetEnterNative,
+          "Planet_Enter in Together runs natively without block/broadcast");
+    CHECK(classify_place_uber_hook(true, true, 0x80000010u, 0x80000010u) == PlaceUberHookAction::PlanetEnterNative,
+          "Planet_Enter on own planet in Rivals runs natively without re-stamp");
+    CHECK(classify_place_uber_hook(true, true, 0u, 0x80000010u) == PlaceUberHookAction::PlanetEnterNative,
+          "Planet_Enter on unowned planet (pol 0) runs natively");
+    CHECK(classify_place_uber_hook(true, true, 0xFFFFFFFFu, 0x80000010u) == PlaceUberHookAction::PlanetEnterNative,
+          "Planet_Enter on invalid pol (0xFFFFFFFF) runs natively");
+    CHECK(classify_place_uber_hook(true, true, 0x80000099u, 0x80000010u) == PlaceUberHookAction::PlanetEnterRestamp,
+          "Planet_Enter on Rival colony/homeworld in Rivals re-stamps Uber Turret to planet owner pol");
+    CHECK(persist_offplanet_uber_only(RivalPlaceObjAction::ApplyNative),
+          "off-planet Uber Turret persists directly in Together/self");
+    CHECK(persist_offplanet_uber_only(RivalPlaceObjAction::RestampUberTurret),
+          "off-planet Rival Uber Turret persists directly into rec+0x134 so Planet_Enter spawns & re-stamps it");
+    CHECK(!persist_offplanet_uber_only(RivalPlaceObjAction::SkipRivalEmbassy),
+          "SkipRivalEmbassy never takes Uber Turret persistence path");
+}
+
 int main()
 {
     test_r5_emigration_filtering_and_scoring();
@@ -1016,6 +1086,7 @@ int main()
     test_bug1815_space_rivals_gameplay();
     test_bug14_pending_host_money();
     test_p2_11_shrink_city_ptrs();
+    test_pass2_space_rivals_fixes();
     printf("space_rivals_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

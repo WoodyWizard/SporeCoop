@@ -284,4 +284,22 @@ inline constexpr bool effective_with_host(bool same_place, bool space_other)
     return same_place && !space_other;
 }
 
+// Pass 2 (#278 P2 #3): Compute ammo refill count for cached cosmetic replay cSpaceToolData (+0x7C)
+// from its mMaxAmmoCount (+0x78) so ammo weapons (Bombs, Missiles, etc.) never exhaust on puppets.
+inline constexpr int fx_tool_refill_ammo(int max_ammo)
+{
+    return max_ammo > 0 ? max_ammo : 10;
+}
+
+// Pass 2 (#320 #3b): Encode/decode g_fx_tools map key (origin << 32 | tool_inst) and test player ownership.
+inline constexpr uint64_t make_fx_tool_key(uint8_t origin, uint32_t tool_inst)
+{
+    return ((uint64_t)origin << 32) | (uint64_t)tool_inst;
+}
+
+inline constexpr bool fx_tool_belongs_to(uint64_t key, uint8_t player_id)
+{
+    return (uint8_t)(key >> 32) == player_id;
+}
+
 } // namespace squadron_logic

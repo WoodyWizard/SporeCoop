@@ -376,15 +376,19 @@ struct GuestEmigMachine {
     }
 
     // Returns true when tick() should schedule apply_guest_emigration_task().
+    // Pass 2 (#320 #8b): Pass `on_other_host_colony_surface` (true when ctx == 0 on any owned star
+    // in emp+0x88 != new_home_star) so late Guests landed on a non-home Host colony do not spin at 60 Hz.
     bool needs_task(uint32_t epoch, const EmigrationRecord& rec, uint32_t cur_empire_home_planet, int ctx,
-                    uint32_t active_planet, uint32_t active_star) const
+                    uint32_t active_planet, uint32_t active_star,
+                    bool on_other_host_colony_surface = false) const
     {
         if (!rec.valid())
             return false;
         if (needs_reapply(epoch, rec.new_home_planet, cur_empire_home_planet))
             return true;
         if (!host_relinquished) {
-            bool on_host_surface = (ctx == 0 && active_planet == rec.orig_home_planet);
+            bool on_host_surface =
+                (ctx == 0 && (active_planet == rec.orig_home_planet || on_other_host_colony_surface));
             return !on_host_surface;
         }
         if (!teleported) {
@@ -397,15 +401,16 @@ struct GuestEmigMachine {
 
     // Returns the next pending phase to execute inside apply_guest_emigration_task().
     EmigStep next_step(uint32_t epoch, const EmigrationRecord& rec, uint32_t cur_empire_home_planet, int ctx,
-                       uint32_t active_planet, uint32_t active_star) const
+                       uint32_t active_planet, uint32_t active_star,
+                       bool on_other_host_colony_surface = false) const
     {
         if (!rec.valid())
             return EmigStep::None;
         if (needs_reapply(epoch, rec.new_home_planet, cur_empire_home_planet))
             return EmigStep::CreateHome;
         if (!host_relinquished) {
-            if (ctx == 0 && active_planet == rec.orig_home_planet)
-                return EmigStep::None; // deferred while landed on host's planet
+            if (ctx == 0 && (active_planet == rec.orig_home_planet || on_other_host_colony_surface))
+                return EmigStep::None; // deferred while landed on host's planet or colony
             return EmigStep::RelinquishHost;
         }
         if (!teleported && active_star == rec.orig_home_star && ctx != 0)
@@ -736,6 +741,65 @@ inline constexpr bool should_relay_war_colony_capture(bool rivals_active, bool i
 inline bool r7_should_emit_notice(bool cinematic_playing, bool has_rival_attacker = true)
 {
     return !cinematic_playing && has_rival_attacker;
+}
+
+// Pass 2 (#320 #8a): Determine whether a blocked DestroyCity on a protected homeworld has a real
+// rival attacker (fixing the inverted `attacker_pol != my_pol()` check that suppressed the notice
+// for the attacking player).
+inline constexpr bool r7_destroy_has_attacker(uint32_t attacker_pol, uint32_t my_pol,
+                                              bool attacker_is_mirror, bool remote_action)
+{
+    if (remote_action || attacker_is_mirror)
+        return true;
+    return attacker_pol != 0u && attacker_pol != 0xFFFFFFFFu && attacker_pol == my_pol;
+}
+
+// Pass 2 (#302 #8): In Space Rivals, native PlaceUberTurret (EP1 0x0102B790; GetPlayerEmpire at
+// 0x0102B870) and PlaceBldg Embassy (EP1 0x00FF85D6 -> AddEmbassy) attribute placements to
+// receiver's GetPlayerEmpire(). Decide how a remote PO_UBER_TURRET / PO_BUILDING is applied.
+enum class RivalPlaceObjAction : uint8_t {
+    ApplyNative = 0,       // Non-rivals or non-owner-bound building
+    SkipRivalEmbassy = 1,  // Never grant receiver a free Embassy from a rival's placement
+    RestampUberTurret = 2, // Spawn / persist Uber Turret attributed to rival's mirror pol (not receiver)
+};
+
+inline constexpr RivalPlaceObjAction classify_rival_place_object(bool rivals_mode, bool from_self,
+                                                                 bool is_uber_turret, bool is_embassy)
+{
+    if (!rivals_mode || from_self)
+        return RivalPlaceObjAction::ApplyNative;
+    if (is_embassy)
+        return RivalPlaceObjAction::SkipRivalEmbassy;
+    if (is_uber_turret)
+        return RivalPlaceObjAction::RestampUberTurret;
+    return RivalPlaceObjAction::ApplyNative;
+}
+
+// Pass 2 (#302 #8): Decide how h_PlaceUber handles a call from Planet_Enter (EP1 0x00FF9DD6,
+// return VA 0x00FF9DDB) versus direct tool placement (0x0105BCBA). Planet_Enter must never be
+// blocked by homeworld protection and must never broadcast K_PLACE_OBJECT; in Space Rivals, if
+// the active planet's star empire differs from my_pol and is valid, re-stamp the spawned Uber
+// Turret UFO to planet_owner_pol so leaving & re-entering preserves rival ownership.
+enum class PlaceUberHookAction : uint8_t {
+    NormalTool = 0,
+    PlanetEnterNative = 1,
+    PlanetEnterRestamp = 2,
+};
+
+inline constexpr PlaceUberHookAction classify_place_uber_hook(bool from_planet_enter, bool rivals_mode,
+                                                              uint32_t planet_owner_pol, uint32_t my_pol)
+{
+    if (!from_planet_enter)
+        return PlaceUberHookAction::NormalTool;
+    if (rivals_mode && planet_owner_pol != 0u && planet_owner_pol != 0xFFFFFFFFu &&
+        planet_owner_pol != my_pol)
+        return PlaceUberHookAction::PlanetEnterRestamp;
+    return PlaceUberHookAction::PlanetEnterNative;
+}
+
+inline constexpr bool persist_offplanet_uber_only(RivalPlaceObjAction act)
+{
+    return act == RivalPlaceObjAction::ApplyNative || act == RivalPlaceObjAction::RestampUberTurret;
 }
 
 // Build a unit quaternion (x, y, z, w) that aligns a city's local +Z axis to the outward radial surface normal

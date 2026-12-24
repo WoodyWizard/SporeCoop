@@ -566,11 +566,12 @@ static uint32_t blob_hash(const std::vector<uint8_t>& d)
 static uint32_t layout_hash(const std::vector<uint8_t>& d)
 {
     std::vector<wire::space_map::City> v;
-    if (!wire::space_map::get_cities(d, v) || v.empty())
+    std::vector<spaceallies::CityExtra> extras;
+    if (!spaceallies::get_cities_v2(d, v, extras) || v.empty())
         return blob_hash(d);
     for (auto& c : v)
         c.spice = 0.0f;
-    return blob_hash(wire::space_map::put_cities(v));
+    return blob_hash(spaceallies::put_cities_v2(v, extras));
 }
 static void send_cities(uint8_t kind, uint8_t to, uint32_t planet, const std::vector<uint8_t>& blob)
 {

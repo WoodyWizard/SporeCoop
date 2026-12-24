@@ -76,7 +76,7 @@ extern uintptr_t a_PlayerUFOGet, a_Context, a_ActivePlanet, a_ActiveStarRec, a_U
     a_AddMoney, a_PlayerEmpire, a_CinematicMgr, a_MessageMgr, a_MissionMgr, a_SetFlightSchool, a_SetMission201,
     a_CreateMission, a_MissionSetTarget, a_MissionAccept,
     a_RequirePlanets, a_GetPlanetRecords, a_EmpireRequireHome, a_HomePlanetRec, a_CommMgrGet, a_CommRemovePtr,
-    a_MarkMissionCompleted, a_AdvanceEmpireMission, a_HasMissionsAvail, a_SetTechLevel;
+    a_MarkMissionCompleted, a_AdvanceEmpireMission, a_HasMissionsAvail, a_SetTechLevel, a_TScore;
 
 extern std::unordered_map<uint8_t, double> g_partner_down;
 extern uint32_t g_rescues, g_lost, g_raids_seen, g_raids_told, g_raid_bonus, g_missions_sent, g_tools_got,
@@ -113,6 +113,7 @@ extern uint32_t g_down_other_ship, g_down_other_cleared;
 extern bool g_rescue_button_fix;
 void note_down_ship(void* u);
 void clear_down_invincible();
+void cancel_down_death_on_session_end();
 void down_owed_tick();
 void down_world_tick(double now);
 void down_tick(double now);
@@ -152,5 +153,7 @@ bool apply_terra_rec(uint32_t planet_place, const float v[3]);
 void on_terra_rec(uint32_t planet_place, const float v[3]);
 void send_terra_rec(uint32_t planet, const TerraVals& t);
 void send_terra_rec_to(uint8_t peer, uint32_t planet, const TerraVals& t);
+void clear_remote_terra_diplo();
+bool is_remote_genesis_active();
 
 } // namespace spacecoop

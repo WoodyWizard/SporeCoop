@@ -2160,6 +2160,255 @@ int main()
             CHECK(spacelogic::check_teleport_preflight(false, true) == TeleportPreflight::SameStar);
             CHECK(spacelogic::check_teleport_preflight(false, false) == TeleportPreflight::Ok);
         }
+
+        // Pass 2 (#302 #1 P0): PO_BUILDING health upper bound accommodates GetColonyObjectHealth (10000.0f)
+        {
+            CHECK(10000.0f <= spacelogic::kPoBuildingMaxHealth);
+            CHECK(1000000.0f <= spacelogic::kPoBuildingMaxHealth);
+            CHECK(!(1000001.0f <= spacelogic::kPoBuildingMaxHealth));
+        }
+
+        // Pass 2 (#311 #1 P0): SaveStrip mirror noun filter covers cCity/cBuilding/cTurret/cVehicle/cGameDataUFO
+        {
+            CHECK(spacelogic::is_mirror_save_strip_noun(spacelogic::kCityNoun));
+            CHECK(spacelogic::is_mirror_save_strip_noun(spacelogic::kCityHallNoun));
+            CHECK(spacelogic::is_mirror_save_strip_noun(spacelogic::kHouseNoun));
+            CHECK(spacelogic::is_mirror_save_strip_noun(spacelogic::kFactoryNoun));
+            CHECK(spacelogic::is_mirror_save_strip_noun(spacelogic::kEntertainmentNoun));
+            CHECK(spacelogic::is_mirror_save_strip_noun(spacelogic::kBuildingNoun));
+            CHECK(spacelogic::is_mirror_save_strip_noun(spacelogic::kTurretNoun));
+            CHECK(spacelogic::is_mirror_save_strip_noun(spacelogic::kVehicleNoun));
+            CHECK(spacelogic::is_mirror_save_strip_noun(spacelogic::kUfoNoun));
+            CHECK(!spacelogic::is_mirror_save_strip_noun(spacelogic::kCreatureNoun));
+            CHECK(!spacelogic::is_mirror_save_strip_noun(spacelogic::kOrnamentNoun));
+            CHECK(!spacelogic::is_mirror_save_strip_noun(spacelogic::kPlanetaryArtifactNoun));
+        }
+
+        // Pass 2 (#278 #15, #278 #19): AbductTracker artifact metadata, has_artifact_entry, has_tool_object_entry
+        {
+            spacelogic::AbductTracker tr;
+            const float p[3] = {12.f, 34.f, 56.f};
+            const uint32_t akey[3] = {0xABCDEF01u, 0x00B1B104u, 0x30608F0Bu};
+            tr.note(0x5000u, 99u, 0x01000222u, 4u, spacelogic::kPlanetaryArtifactNoun, p, 1.0, akey, 0x0042u);
+            std::vector<spacelogic::AbductCandidate> out;
+            tr.step(
+                0x01000222u, 4u, 1.5, [](const auto&) { return false; },
+                [](const auto&) { return false; }, [&](const auto& e) { out.push_back(e); });
+            CHECK(out.size() == 1 && out[0].art_key[0] == 0xABCDEF01u && out[0].art_flag638 == 0x0042u);
+
+            uint8_t pobj[2 * 0x2C] = {};
+            uint32_t inst = 0x11223344u;
+            uint16_t flg = 7u;
+            memcpy(pobj + 0x00, &inst, 4);
+            memcpy(pobj + 0x04, p, 12);
+            memcpy(pobj + 0x10, &flg, 2);
+            pobj[0x28] = 0x28u; // artifact bit 0x20 set
+            CHECK(spacelogic::has_artifact_entry(pobj, pobj + 0x2C, inst, flg));
+            CHECK(!spacelogic::has_artifact_entry(pobj, pobj + 0x2C, inst, 8u));
+            CHECK(!spacelogic::has_tool_object_entry(pobj, pobj + 0x2C, inst, p, true));
+
+            uint32_t bprop = 0x55667788u;
+            memcpy(pobj + 0x2C + 0x00, &bprop, 4);
+            memcpy(pobj + 0x2C + 0x04, p, 12);
+            pobj[0x2C + 0x28] = 0x01u; // tool object bit 0x01 set
+            const float near_p[3] = {12.5f, 34.f, 56.f};
+            const float far_p[3] = {90.f, 34.f, 56.f};
+            CHECK(spacelogic::has_tool_object_entry(pobj, pobj + sizeof(pobj), bprop, near_p, true));
+            CHECK(!spacelogic::has_tool_object_entry(pobj, pobj + sizeof(pobj), bprop, far_p, true));
+            CHECK(spacelogic::has_tool_object_entry(pobj, pobj + sizeof(pobj), bprop, far_p, false));
+        }
+
+        // Pass 2 (#278 #20): Space Stage .adventure DBPF chunk reassembler
+        {
+            spacelogic::AdvDbpfAsm assem;
+            std::vector<uint8_t> payload(2050);
+            for (size_t i = 0; i < payload.size(); i++)
+                payload[i] = (uint8_t)((i * 37u + 13u) & 0xFFu);
+            uint32_t h = spacelogic::AdvDbpfAsm::fnv1a(payload.data(), payload.size());
+            std::vector<uint8_t> done;
+            // Deliver chunks out of order (chunk 2, chunk 0, duplicate chunk 0, chunk 1)
+            CHECK(!assem.add_chunk(0x1234u, 0x408A0000u, h, (uint32_t)payload.size(), 1800,
+                                   payload.data() + 1800, 250, 1.0, done));
+            CHECK(!assem.add_chunk(0x1234u, 0x408A0000u, h, (uint32_t)payload.size(), 0,
+                                   payload.data(), 900, 1.1, done));
+            CHECK(!assem.add_chunk(0x1234u, 0x408A0000u, h, (uint32_t)payload.size(), 0,
+                                   payload.data(), 900, 1.2, done));
+            CHECK(assem.add_chunk(0x1234u, 0x408A0000u, h, (uint32_t)payload.size(), 900,
+                                  payload.data() + 900, 900, 1.3, done));
+            CHECK(done == payload && assem.entries.empty());
+            // Bad hash rejected
+            CHECK(!assem.add_chunk(0x9999u, 0x408A0000u, h ^ 1u, 100, 0, payload.data(), 100, 2.0, done));
+            CHECK(done.empty());
+            // Unaligned offset rejected
+            CHECK(!assem.add_chunk(0x9999u, 0x408A0000u, h, 2000, 10, payload.data(), 900, 2.0, done));
+        }
+
+        // Pass 2 (#278 #21, #302 #12): Badge posse cap computation & MirrorProtectorDedup
+        {
+            CHECK(spacelogic::compute_max_posse_size(0, 0) == 0);
+            CHECK(spacelogic::compute_max_posse_size(3, 1) == 4);
+            CHECK(spacelogic::compute_max_posse_size(5, 2) == 5);
+            CHECK(spacelogic::compute_max_posse_size(-1, -2) == 0);
+
+            spacelogic::MirrorProtectorDedup dd;
+            bool sup_loc = false, sup_bc = false;
+            // Local victory on mirror planet then remote owner broadcast -> remote suppressed
+            dd.on_local(10.0, true, 1, sup_loc, sup_bc);
+            CHECK(!sup_loc && sup_bc);
+            CHECK(dd.on_remote(11.0, true, 1) == 0);
+            // Remote owner broadcast first then local victory on mirror planet -> local suppressed
+            CHECK(dd.on_remote(20.0, true, 1) == 1);
+            dd.on_local(21.0, true, 1, sup_loc, sup_bc);
+            CHECK(sup_loc && sup_bc);
+            // Off-mirror defense is never suppressed
+            dd.on_local(30.0, false, 1, sup_loc, sup_bc);
+            CHECK(!sup_loc && !sup_bc);
+            CHECK(dd.on_remote(31.0, false, 1) == 1);
+        }
+
+        // Pass 2 (#278 #22, #278 #23): Trade route progress [0..100] & GD-47 comm action keys
+        {
+            CHECK(spacelogic::valid_trade_route_progress(0.0f));
+            CHECK(spacelogic::valid_trade_route_progress(50.0f));
+            CHECK(spacelogic::valid_trade_route_progress(100.0f));
+            CHECK(!spacelogic::valid_trade_route_progress(-0.1f));
+            CHECK(!spacelogic::valid_trade_route_progress(100.1f));
+            CHECK(!spacelogic::valid_trade_route_progress(std::numeric_limits<float>::quiet_NaN()));
+            CHECK(spacelogic::clamp_trade_route_progress(150.0f) == 100.0f);
+            CHECK(spacelogic::clamp_trade_route_progress(-5.0f) == 0.0f);
+            CHECK(spacelogic::clamp_trade_route_progress(42.5f) == 42.5f);
+
+            CHECK(spacelogic::is_gd47_restricted_comm_action(0x4C113574u));
+            CHECK(spacelogic::is_gd47_restricted_comm_action(0xD95019BDu));
+            CHECK(spacelogic::is_gd47_restricted_comm_action(0x8A43C6D9u));
+            CHECK(!spacelogic::is_gd47_restricted_comm_action(0x39A2E1BCu));
+        }
+
+        // Pass 2 (#278 #26, #302 P2 #4): All 7 cSPRaidEvent mission IDs
+        {
+            const uint32_t raids[7] = {0xA4B0A2DFu, 0xC4956AA7u, 0xD646C543u, 0x77184BAEu,
+                                       0x56AFE39Du, 0x25089345u, 0xBBAE6B99u};
+            for (uint32_t id : raids)
+                CHECK(spacelogic::is_raid_mission_id(id));
+            CHECK(!spacelogic::is_raid_mission_id(0u));
+            CHECK(!spacelogic::is_raid_mission_id(0x398ACA5Eu));
+        }
+
+        // Pass 2 (#302 #1): Interstellar Drive tiers 1-5 check for Galactic Core finale
+        {
+            for (uint32_t d : spacelogic::kInterstellarDriveTools) {
+                CHECK(spacelogic::has_any_interstellar_drive([d](uint32_t q) { return q == d; }));
+            }
+            CHECK(!spacelogic::has_any_interstellar_drive([](uint32_t) { return false; }));
+        }
+
+        // Pass 2 (#302 #2, #302 #5): Terraforming diplomacy suppression event IDs
+        {
+            CHECK(spacelogic::is_terra_diplo_event(0x0526E531u));
+            CHECK(spacelogic::is_terra_diplo_event(0x0526E535u));
+            CHECK(!spacelogic::is_terra_diplo_event(0x0526E51Fu));
+        }
+
+        // Pass 2 (#302 #3): Cargo capacity check prevents 99-stack overflow clamping
+        {
+            CHECK(spacelogic::cargo_can_fit_exact(0, 1, 99));
+            CHECK(!spacelogic::cargo_can_fit_exact(0, 0, 1));
+            CHECK(!spacelogic::cargo_can_fit_exact(0, 5, 100));
+            CHECK(spacelogic::cargo_can_fit_exact(90, 0, 9));
+            CHECK(!spacelogic::cargo_can_fit_exact(90, 5, 10)); // AddItem clamps to 99 instead of spilling
+            CHECK(!spacelogic::cargo_can_fit_exact(99, 5, 1));
+            CHECK(!spacelogic::cargo_can_fit_exact(0, 5, 0));
+        }
+
+        // Pass 2 (#302 #6): Extended city blob v2 roundtrip (mSummary[14] + mOrnaments) & v1 compatibility
+        {
+            wire::space_map::City c;
+            c.name = "Solaria";
+            c.spice = 12.5f;
+            c.size = 5;
+            c.income = 300;
+            c.wall = 0x11223344u;
+            spaceallies::CityExtra ex;
+            ex.summary = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14};
+            std::array<uint8_t, spaceallies::kCityOrnamentBytes> orn{};
+            for (size_t i = 0; i < orn.size(); i++)
+                orn[i] = (uint8_t)(i + 1);
+            ex.ornaments.push_back(orn);
+
+            auto blob = spaceallies::put_cities_v2({c}, {ex});
+            CHECK(!blob.empty() && blob[0] == 2);
+            std::vector<wire::space_map::City> out_c;
+            std::vector<spaceallies::CityExtra> out_ex;
+            CHECK(spaceallies::get_cities_v2(blob, out_c, out_ex));
+            CHECK(out_c.size() == 1 && out_c[0] == c);
+            CHECK(out_ex.size() == 1 && out_ex[0] == ex);
+
+            // Empty extras emit compact v1 blob and still decode cleanly
+            auto v1_blob = spaceallies::put_cities_v2({c}, {{}});
+            CHECK(!v1_blob.empty() && v1_blob[0] == 1);
+            CHECK(spaceallies::get_cities_v2(v1_blob, out_c, out_ex) && out_c.size() == 1 && out_ex.empty());
+
+            // Truncated v2 blob refused
+            auto bad = blob;
+            bad.pop_back();
+            CHECK(!spaceallies::get_cities_v2(bad, out_c, out_ex));
+        }
+
+        // Pass 2 (#302 #7): WC_DAMAGE accepts cToolObject & cVehicle at +0x508 while rejecting cGameDataUFO
+        {
+            CHECK(spacelogic::is_valid_world_combat_target(spacelogic::kToolObjectNoun, 0x508u));
+            CHECK(spacelogic::is_valid_world_combat_target(spacelogic::kVehicleNoun, 0x508u));
+            CHECK(!spacelogic::is_valid_world_combat_target(spacelogic::kUfoNoun, 0x508u));
+            CHECK(!spacelogic::is_valid_world_combat_target(spacelogic::kCityNoun, 0x508u));
+        }
+
+        // Pass 2 (#302 #11, #302 #14, #302 P2 #3): Missionista award, Terraform 101 partner check, Flight101 eco exclusion
+        {
+            CHECK(spacelogic::should_award_missionista_badge(false, 0x12345678u));
+            CHECK(!spacelogic::should_award_missionista_badge(true, 0x12345678u));
+            CHECK(!spacelogic::should_award_missionista_badge(false, 0u));
+            CHECK(!spacelogic::should_award_missionista_badge(false, spacelogic::kTutorialSyncMagic | 1u));
+
+            CHECK(spacelogic::terraform_mission_partner_eligible(true, true, true, false, 3, 3u,
+                                                                 spacelogic::kTerraform101MissionId, true));
+            CHECK(!spacelogic::terraform_mission_partner_eligible(true, true, true, true, 3, 3u,
+                                                                  spacelogic::kTerraform101MissionId, true));
+            CHECK(!spacelogic::terraform_mission_partner_eligible(true, true, true, false, 3, 2u,
+                                                                  spacelogic::kTerraform101MissionId, true));
+            CHECK(!spacelogic::terraform_mission_partner_eligible(true, true, true, false, 3, 3u, 0x1234u, true));
+
+            CHECK(!spacelogic::is_eco_disaster_mission_allowed(0x02F99994u, 0x389683F8u, 0x509CC23Fu));
+            CHECK(spacelogic::is_eco_disaster_mission_allowed(0x02F99994u, 0x389683F8u, 0x11223344u));
+            CHECK(spacelogic::is_eco_disaster_mission_allowed(0x0437444Bu, 0u, 0x11223344u));
+        }
+
+        // Pass 2 (#303 #9, #278 P2 #3, #278 P2 #5, #311 #5, #320 #3b): Transit UI gate, posse attacker, sanctuary erase, FX keys
+        {
+            CHECK(!spacelogic::space_transit_ui_blocked(false, false, false));
+            CHECK(spacelogic::space_transit_ui_blocked(true, false, false));
+            CHECK(spacelogic::space_transit_ui_blocked(false, true, false));
+            CHECK(spacelogic::space_transit_ui_blocked(false, false, true));
+
+            CHECK(spacelogic::is_own_empire_or_posse_attacker(false, 0x80000001u, 0x80000001u, true, 6));
+            CHECK(spacelogic::is_own_empire_or_posse_attacker(false, 0x80000099u, 0x80000001u, true, 3));
+            CHECK(!spacelogic::is_own_empire_or_posse_attacker(false, 0x80000099u, 0x80000001u, true, 6));
+            CHECK(!spacelogic::is_own_empire_or_posse_attacker(true, 0x80000001u, 0x80000001u, true, 3));
+
+            uint8_t sbuf[2 * 0x2C] = {};
+            uint32_t sp1 = 0xAAAABBBBu, sp2 = 0xCCCCDDDDu;
+            memcpy(sbuf + 0x00, &sp1, 4);
+            sbuf[0x28] = 0x04u; // non-sanctuary
+            memcpy(sbuf + 0x2C + 0x00, &sp2, 4);
+            sbuf[0x2C + 0x28] = 0x40u; // Wildlife Sanctuary species bit
+            CHECK(spacelogic::find_sanctuary_species_obj(sbuf, sbuf + sizeof(sbuf), sp1) == -1);
+            CHECK(spacelogic::find_sanctuary_species_obj(sbuf, sbuf + sizeof(sbuf), sp2) == 0x2C);
+
+            CHECK(squadron_logic::fx_tool_refill_ammo(5) == 5);
+            CHECK(squadron_logic::fx_tool_refill_ammo(0) == 10);
+            uint64_t fk = squadron_logic::make_fx_tool_key(3, 0x12345678u);
+            CHECK(squadron_logic::fx_tool_belongs_to(fk, 3));
+            CHECK(!squadron_logic::fx_tool_belongs_to(fk, 2));
+        }
     }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;

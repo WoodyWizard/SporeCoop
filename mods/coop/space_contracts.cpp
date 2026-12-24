@@ -393,17 +393,25 @@ void flush_owed(void*)
         bool tool = plan.hash && give_tool(plan.hash);
         if (tool)
             n_tools++;
-        if (o.key[0] && a_AddItemByKey && !vcall<bool>(inventory(), 0x74 / 4, (const uint32_t*)o.key)) {
-            thiscall<void>(a_AddItemByKey, inventory(), (const uint32_t*)o.key);
-            // P0-17: refresh cSPSimulatorPlayerUFO::mHandler (+0x1C) via rebased CalcMaxTravelDistance (EP1 0x00FFC580).
-            if (spacelogic::is_interstellar_tool(o.key[0]) && a_PlayerUFOGet) {
-                if (void* um = cdecl_call<void*>(a_PlayerUFOGet); um && skg::readable(um, 0x20)) {
-                    F<void*>(um, 0x1C) = nullptr;
-                    if (a_CalcMaxTravelDistance)
-                        thiscall<void>(a_CalcMaxTravelDistance, um);
+        void* inv = inventory();
+        bool already_upgraded = (o.key[0] && inv && a_IsUpgradedTool && skg::readable(inv, 0x80))
+                                    ? thiscall<bool>(a_IsUpgradedTool, inv, (const uint32_t*)o.key)
+                                    : false;
+        if (o.key[0] && inv && a_AddItemByKey && !vcall<bool>(inv, 0x74 / 4, (const uint32_t*)o.key) &&
+            !already_upgraded) {
+            thiscall<void>(a_AddItemByKey, inv, (const uint32_t*)o.key);
+            // Pass 2 (#302 P2 #1): Verify post-call HasTool before counting as granted.
+            if (vcall<bool>(inv, 0x74 / 4, (const uint32_t*)o.key)) {
+                // P0-17: refresh cSPSimulatorPlayerUFO::mHandler (+0x1C) via rebased CalcMaxTravelDistance (EP1 0x00FFC580).
+                if (spacelogic::is_interstellar_tool(o.key[0]) && a_PlayerUFOGet) {
+                    if (void* um = cdecl_call<void*>(a_PlayerUFOGet); um && skg::readable(um, 0x20)) {
+                        F<void*>(um, 0x1C) = nullptr;
+                        if (a_CalcMaxTravelDistance)
+                            thiscall<void>(a_CalcMaxTravelDistance, um);
+                    }
                 }
+                tool = true;
             }
-            tool = true;
         }
         g_owed_paid++;
         if (!spaceext::feature_allowed("contracts"))

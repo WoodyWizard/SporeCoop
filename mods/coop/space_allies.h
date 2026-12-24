@@ -2,11 +2,15 @@
 // Pure portable Space allies/colonies helpers (safe to include from host unit tests)
 // plus narrow cross-TU runtime declarations between space_allies, space_map, and civ.
 
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
+
+#include "wire/space_map.h"
 
 namespace spaceallies {
 
@@ -155,6 +159,114 @@ inline size_t shrink_city_ptrs(void** begin, size_t cur_count, size_t want_count
     return want_count;
 }
 
+// Pass 2 (#302 #6): Extended city blob v2 carrying cCityData::mSummary[14] (+0x60..+0x7B) and
+// cCityData::mOrnaments (+0x90, 0x34-byte POD entries) alongside the v1 wire::space_map::City list.
+// Fully backwards-compatible with v1 blobs (version byte 1) and bounded by wire::space_map::kBlobMax.
+inline constexpr size_t kCitySummaryCount = 14;
+inline constexpr size_t kCityOrnamentBytes = 0x34;
+inline constexpr size_t kCityOrnamentMax = 64;
+
+struct CityExtra {
+    std::array<uint16_t, kCitySummaryCount> summary{};
+    std::vector<std::array<uint8_t, kCityOrnamentBytes>> ornaments;
+    bool operator==(const CityExtra&) const = default;
+    bool has_data() const
+    {
+        if (!ornaments.empty())
+            return true;
+        for (uint16_t v : summary)
+            if (v != 0)
+                return true;
+        return false;
+    }
+};
+
+inline std::vector<uint8_t> put_cities_v2(const std::vector<wire::space_map::City>& cities,
+                                          const std::vector<CityExtra>& extras)
+{
+    std::vector<uint8_t> v1 = wire::space_map::put_cities(cities);
+    bool any_extra = false;
+    size_t count = std::min(cities.size(), wire::space_map::kCityMax);
+    for (size_t i = 0; i < count && i < extras.size(); i++) {
+        if (extras[i].has_data()) {
+            any_extra = true;
+            break;
+        }
+    }
+    if (!any_extra || v1.empty())
+        return v1;
+    net::Writer w;
+    w.u8(2); // v2 container: v1 payload followed by per-city mSummary[14] + mOrnaments
+    w.u32((uint32_t)v1.size());
+    w.raw(v1.data(), v1.size());
+    for (size_t i = 0; i < count; i++) {
+        const CityExtra empty_extra{};
+        const CityExtra& ex = i < extras.size() ? extras[i] : empty_extra;
+        for (size_t s = 0; s < kCitySummaryCount; s++)
+            w.u16(ex.summary[s]);
+        size_t n_orn = std::min(ex.ornaments.size(), kCityOrnamentMax);
+        w.u16((uint16_t)n_orn);
+        for (size_t j = 0; j < n_orn; j++)
+            w.raw(ex.ornaments[j].data(), kCityOrnamentBytes);
+    }
+    if (w.data.size() > wire::space_map::kBlobMax)
+        return v1;
+    return w.data;
+}
+
+inline bool get_cities_v2(const std::vector<uint8_t>& blob, std::vector<wire::space_map::City>& cities,
+                          std::vector<CityExtra>& extras)
+{
+    cities.clear();
+    extras.clear();
+    if (blob.empty())
+        return false;
+    if (blob[0] == 1)
+        return wire::space_map::get_cities(blob, cities);
+    if (blob[0] != 2)
+        return false;
+    net::Reader r(blob.data(), blob.size());
+    if (r.u8() != 2)
+        return false;
+    uint32_t v1_len = r.u32();
+    if (!r.ok() || v1_len == 0 || v1_len > r.left() || v1_len > wire::space_map::kBlobMax)
+        return false;
+    std::vector<uint8_t> v1(v1_len);
+    std::memcpy(v1.data(), r.cur(), v1_len);
+    r.skip(v1_len);
+    if (!r.ok() || !wire::space_map::get_cities(v1, cities)) {
+        cities.clear();
+        return false;
+    }
+    extras.resize(cities.size());
+    for (size_t i = 0; i < cities.size(); i++) {
+        for (size_t s = 0; s < kCitySummaryCount; s++)
+            extras[i].summary[s] = r.u16();
+        uint16_t n_orn = r.u16();
+        if (!r.ok() || n_orn > kCityOrnamentMax || (size_t)n_orn * kCityOrnamentBytes > r.left()) {
+            cities.clear();
+            extras.clear();
+            return false;
+        }
+        extras[i].ornaments.resize(n_orn);
+        for (size_t j = 0; j < n_orn; j++) {
+            std::memcpy(extras[i].ornaments[j].data(), r.cur(), kCityOrnamentBytes);
+            r.skip(kCityOrnamentBytes);
+        }
+        if (!r.ok()) {
+            cities.clear();
+            extras.clear();
+            return false;
+        }
+    }
+    if (!r.ok() || r.left() != 0) {
+        cities.clear();
+        extras.clear();
+        return false;
+    }
+    return true;
+}
+
 // Runtime cross-TU notifications implemented in mods/coop/space_allies.cpp.
 void free_city_data(void* c);
 void on_partner_cities_updated(uint8_t owner, uint32_t planet);
@@ -165,6 +277,8 @@ int owner_of_pol(uint32_t pol);
 uint32_t mirror_pol_of(uint8_t player_id);
 // BUG-1645: true when the local player has an active native pirate raid on `planet_id` (not a mirror colony).
 bool own_raid_active_on(uint32_t planet_id);
+// Pass 2 (#302 #12): true when the local player is landed on a partner's mirrored colony planet.
+bool on_mirror_planet();
 
 } // namespace spaceallies
 

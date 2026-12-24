@@ -14,6 +14,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "coop_ui.h"
 #include "creations.h"
 #include "game.h"
 #include "i18n.h"
@@ -21,6 +22,7 @@
 #include "net/utf8.h"
 #include "net/validate.h"
 #include "own_world.h"
+#include "pause_guard_rt.h"
 #include "rivals.h"
 #include "space_allies.h"
 #include "space_ext.h"
@@ -172,6 +174,19 @@ static bool is_game_paused()
     return tm && skg::readable(tm, 0x4C) && (F<uint8_t>(tm, 0x48) & 1u) != 0;
 }
 
+// Pass 2 (#303 #9): Under pause_guard, tm+0x48 bit 0 is 0 while Colony Planner, Space Comm screen,
+// or a native modal is open. Refuse scripted galaxy/star jumps while such UI is open.
+static bool is_transit_ui_blocked()
+{
+    static uintptr_t comm_active = H->sym("Simulator::cCommManager::IsCommScreenActive");
+    bool comm = false;
+    if (a_CommMgrGet && comm_active) {
+        void* cm = cdecl_call<void*>(a_CommMgrGet);
+        comm = cm && skg::readable(cm, 0x24) && thiscall<bool>(comm_active, cm);
+    }
+    return spacelogic::space_transit_ui_blocked(pause_guard::any_planner_open(), comm, coop_ui::game_modal_up());
+}
+
 // BUG-0063: a click on a partner flying in the galaxy view teleports the ship next to it
 // (SpaceTeleportTo); it went past the disabled check and spent energy (TravelToStar; with none
 // left it damages the ship). The same guards and energy refund as travel_to.
@@ -185,6 +200,8 @@ std::string teleport_in_galaxy(uint32_t star)
         return "not in space";
     if (g_down)
         return "the ship is disabled";
+    if (is_transit_ui_blocked())
+        return "close planner or dialog first";
     if (!teleport || !a_Context || !active_rec)
         return "symbols missing";
     void* u = my_ufo();
@@ -281,6 +298,8 @@ std::string travel_to(uint32_t star, bool force)
     // after SpaceTeleportTo has already pre-credited +GetTravelCharge() Sporebucks).
     if (is_game_paused())
         return "the game is paused";
+    if (is_transit_ui_blocked())
+        return "close planner or dialog first";
     void* u = my_ufo();
     // leaving the planet while the respawn caption still plays destroys the planet object its end
     // handler uses: the next cinematic end faults and the ship is never respawned (docs/re/space.md 7.2)
@@ -328,6 +347,10 @@ std::string travel_to(uint32_t star, bool force)
     }
     // P2-07: Re-verify pause state and target star immediately before SpaceTeleportTo in case
     // LeavePlanet / SystemToGalaxy triggered a pause gate.
+    if (is_transit_ui_blocked()) {
+        g_galaxy_pass_until = 0;
+        return "close planner or dialog first";
+    }
     auto pre = spacelogic::check_teleport_preflight(is_game_paused(), rec == cdecl_call<void*>(active_rec));
     if (pre == spacelogic::TeleportPreflight::Paused) {
         g_galaxy_pass_until = 0;

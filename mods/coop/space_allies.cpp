@@ -77,8 +77,17 @@ static uintptr_t a_StarMgr, a_NextPol, a_GetEmpire, a_CreateEmpire, a_EmpireInit
     a_Expand, a_PlayerEmpire, a_Color, a_NounMgr, a_GetData, a_MissionCb[4], a_SetState, a_StartRaid,
     a_Context, a_ActivePlanet, a_RequirePlanets, a_AllCities, a_GetPlanets, a_AddCivData, a_GetPlayer, a_FlagsAt, a_AllUFOs, a_TakeDamage, a_PlayerUFO, a_SpacePlayerData,
     a_SpaceGame, a_NearRebuild, a_NearVt, a_TransferStar, a_GameAlloc, a_GameFree, a_CityName, a_CityCtor, a_AddCityData,
-    a_BuildingReserve, a_PickCreation, a_WriteCityData, a_PlaceColonyHit, a_ClearColonyArea, a_ColonySeqPtr,
+    a_BuildingReserve, a_OrnamentReserve, a_CivDataDtor, a_ScoreStar,
+    a_PickCreation, a_WriteCityData, a_PlaceColonyHit, a_ClearColonyArea, a_ColonySeqPtr,
     a_SimSingletonName, a_ColonySeqCtor, a_ColonySeqStart, a_PlaceColonyCb;
+
+// Verified EP1 VAs (SporebinEP1/SporeApp.exe dc04aee5, rebased via H->rebase in init):
+// cCityData::mOrnaments::reserve(uint32_t cap): thiscall void(void* vec_at_0x90, uint32_t), ret 4 (0x34-byte POD stride)
+constexpr uintptr_t kEP1_CityData_OrnamentReserve = 0x00FF1640u;
+// cCivData::~cCivData(): thiscall void(void* civ), plain ret (destroys cities +0x3C and frees vectors)
+constexpr uintptr_t kEP1_CivData_Dtor = 0x00FF2CE0u;
+// cEmpireGrowthSim::ScoreStar(star, emp, out_rule, a4, a5): thiscall float(...), ret 0x14
+constexpr uintptr_t kEP1_EmpireGrowthSim_ScoreStar = 0x00FE8E00u;
 
 // ---- what each mirror changed (to undo it exactly) ----
 struct StarSnap {
@@ -471,6 +480,24 @@ static void set_relation(Mirror& m, bool on)
         } else if (war) {
             thiscall<void>(a_EnemyAdd, me, m.emp);
             thiscall<void>(a_EnemyAdd, m.emp, me);
+            // Pass 2 (#278 #25): Clear any leftover +100 ally score when switching to War so
+            // native attitude/alliance helpers never see a hostile mirror with +100 score.
+            if (a_RelMgr && a_RelReset) {
+                if (void* rm = cdecl_call<void*>(a_RelMgr)) {
+                    thiscall<void>(a_RelReset, rm, m.pol, mp);
+                    thiscall<void>(a_RelReset, rm, mp, m.pol);
+                    rel_flags(m.pol, mp, 1, 3);
+                }
+            }
+        } else {
+            // Pass 2 (#278 #25): Clear leftover ally score when transitioning to Neutral.
+            if (a_RelMgr && a_RelReset) {
+                if (void* rm = cdecl_call<void*>(a_RelMgr)) {
+                    thiscall<void>(a_RelReset, rm, m.pol, mp);
+                    thiscall<void>(a_RelReset, rm, mp, m.pol);
+                    rel_flags(m.pol, mp, 0, 3);
+                }
+            }
         }
     } else {
         rel_flags(m.pol, mp, 0, 3);
@@ -687,12 +714,37 @@ static void restore_star(Mirror& m, uint32_t id)
     }
 }
 
+// Pass 2 (#278 P2 #4): Destroy and free a detached cCivData* via Spore's cCivData::~cCivData
+// (EP1 0x00FF2CE0) + GeneralAllocator::delete_ (matching cPlanetRecord::ClearCivData 0x00B8DFB0).
+static void free_civ_data(void* civ)
+{
+    if (!civ || !a_CivDataDtor || !a_GameFree || !readable(civ, 0x50))
+        return;
+    thiscall<void>(a_CivDataDtor, civ);
+    uint8_t* cb = (uint8_t*)civ;
+    if (readable(cb - 4, 4) && *(const uint32_t*)(cb - 4) != 0)
+        cdecl_call<void>(a_GameFree, civ);
+}
+
+static void free_detached_civs(std::vector<void*>& civs)
+{
+    for (void* c : civs)
+        free_civ_data(c);
+    civs.clear();
+}
+
 // drop the snapshots (after a reload of the galaxy, or once undone): our references go
 static void forget(Mirror& m)
 {
-    for (auto& [id, p] : m.planets)
+    void* ap = context() == 0 ? active_planet_record() : nullptr;
+    for (auto& [id, p] : m.planets) {
+        if (!p.on && !p.civ.empty() && p.rec != ap)
+            free_detached_civs(p.civ);
+        else
+            p.civ.clear();
         if (p.rec)
             vcall<void>(p.rec, 1);
+    }
     m.planets.clear();
     m.stars.clear();
 }
@@ -807,7 +859,7 @@ static void add_planet(Mirror& m, void* rec)
     s.on = true;
     if (s.rec != rec) {
         if (g_snap_world_fix && s.rec && !s.civ.empty()) { // BUG-0838: the kept cities are the other record's
-            s.civ.clear();
+            free_detached_civs(s.civ);
             g_snaps_dropped++;
         }
         vcall<void>(rec, 0); // AddRef
@@ -824,6 +876,8 @@ static void add_planet(Mirror& m, void* rec)
     const std::vector<uint8_t>* pblob = mirror_city_blob(m, id);
     uint32_t pblob_hash = pblob ? blob_fnv1a(*pblob) : 0u;
     if (keep_host_home) {
+        if (!s.civ.empty())
+            free_detached_civs(s.civ);
         F<uint32_t>(rec, 0x2C) |= 0x40;
         if (pblob && pblob_hash != s.city_blob_hash) {
             auto c0 = ptr_vec((uint8_t*)rec + 0x15C, 64);
@@ -831,12 +885,14 @@ static void add_planet(Mirror& m, void* rec)
                 s.city_blob_hash = pblob_hash;
         }
     } else if (!s.civ.empty()) { // the cities of the last apply
+        void* first_civ = s.civ[0];
         for (void* c : s.civ)
             thiscall<void>(a_AddCivData, rec, c);
+        s.civ.clear(); // rec + 0x15C now owns these cCivData pointers
         F<uint32_t>(rec, 0x2C) |= 0x40;
-        size_t existing = readable(s.civ[0], 0x48) ? ptr_vec((uint8_t*)s.civ[0] + 0x3C, 64).size() : 0;
+        size_t existing = readable(first_civ, 0x48) ? ptr_vec((uint8_t*)first_civ + 0x3C, 64).size() : 0;
         if (pblob && should_reapply_partner_cities(pblob_hash, s.city_blob_hash, existing) &&
-            cities_apply_into(rec, s.civ[0], *pblob, true, false).empty())
+            cities_apply_into(rec, first_civ, *pblob, true, false).empty())
             s.city_blob_hash = pblob_hash;
     } else {
         cdecl_call<void>(a_FillPlanet, rec, 5); // cCivData of the star's empire + its cCityData
@@ -874,7 +930,7 @@ static void add_planet_own(Mirror& m, void* rec)
     s.kept_host_home = false;
     if (s.rec != rec) {
         if (g_snap_world_fix && s.rec && !s.civ.empty()) { // BUG-0838: the kept cities are the other record's
-            s.civ.clear();
+            free_detached_civs(s.civ);
             g_snaps_dropped++;
         }
         vcall<void>(rec, 0); // AddRef
@@ -889,12 +945,14 @@ static void add_planet_own(Mirror& m, void* rec)
     const std::vector<uint8_t>* pblob = mirror_city_blob(m, id);
     uint32_t pblob_hash = pblob ? blob_fnv1a(*pblob) : 0u;
     if (!s.civ.empty()) {
+        void* first_civ = s.civ[0];
         for (void* c : s.civ)
             thiscall<void>(a_AddCivData, rec, c);
+        s.civ.clear(); // rec + 0x15C now owns these cCivData pointers
         F<uint32_t>(rec, 0x2C) |= 0x40;
-        size_t existing = readable(s.civ[0], 0x48) ? ptr_vec((uint8_t*)s.civ[0] + 0x3C, 64).size() : 0;
+        size_t existing = readable(first_civ, 0x48) ? ptr_vec((uint8_t*)first_civ + 0x3C, 64).size() : 0;
         if (pblob && should_reapply_partner_cities(pblob_hash, s.city_blob_hash, existing) &&
-            cities_apply_into(rec, s.civ[0], *pblob, true, false).empty())
+            cities_apply_into(rec, first_civ, *pblob, true, false).empty())
             s.city_blob_hash = pblob_hash;
     } else {
         cdecl_call<void>(a_FillPlanet, rec, 5); // cCivData of the star's empire (mine) + its cCityData
@@ -1135,6 +1193,8 @@ static void apply(Mirror& m)
             continue;
         }
         restore_planet(m, id);
+        if (!it->second.civ.empty() && (!ap || ap != it->second.rec))
+            free_detached_civs(it->second.civ);
         if (it->second.rec)
             vcall<void>(it->second.rec, 1);
         it = m.planets.erase(it);
@@ -1243,7 +1303,7 @@ static void unapply_all()
 
 // ---------------- the save: never with the mirror in it ----------------
 static Mirror* mirror_of_planet(uint32_t planet);
-static bool on_mirror_planet();
+static bool mirror_pol(uint32_t pol);
 struct LandedSaveStrip {
     void* emp = nullptr;
     bool had_ufo = false;
@@ -1253,14 +1313,40 @@ struct LandedSaveStrip {
 };
 static LandedSaveStrip g_landed_strip;
 static Mirror* g_landed_unapplied = nullptr;
+static std::set<uint32_t> g_saving_mirror_pols;
+[[maybe_unused]] static uint32_t g_mirror_nouns_stripped = 0;
+
+// Pass 2 (#311 #1): Strip live mirror cCity/cBuilding/cTurret/cVehicle/cGameDataUFO nouns carrying
+// active or unapplied mirror political IDs during SaveGame so they are never baked into .spo saves
+// while stars.db holds the reverted unowned planet record.
+static bool strip_mirror_nouns(void* obj, uint32_t noun)
+{
+    if (!g_ok || !obj || !spacelogic::is_mirror_save_strip_noun(noun) || !readable(obj, 0x34))
+        return false;
+    uint32_t pol = F<uint32_t>(obj, 0x30);
+    if (pol == 0u || pol == 0xFFFFFFFFu)
+        return false;
+    uint32_t mp = my_pol();
+    if (mp != 0xFFFFFFFFu && pol == mp)
+        return false;
+    if (mirror_pol(pol) || g_saving_mirror_pols.count(pol) != 0) {
+        g_mirror_nouns_stripped++;
+        return true;
+    }
+    return false;
+}
 
 static void save_game_before()
 {
     g_landed_strip = {};
     g_landed_unapplied = nullptr;
+    g_saving_mirror_pols.clear();
     bool any = false;
-    for (auto& [n, m] : g_m)
+    for (auto& [n, m] : g_m) {
+        if (m.pol != 0u && m.pol != 0xFFFFFFFFu)
+            g_saving_mirror_pols.insert(m.pol);
         any |= m.applied;
+    }
     if (any) {
         if (spaceext::in_space() && on_mirror_planet()) {
             void* ap = active_planet_record();
@@ -1359,6 +1445,7 @@ static void save_game_after(bool wrote)
                 memcpy((uint8_t*)s + 0x74, prev.data(), 12);
     }
     g_landed_strip = {};
+    g_saving_mirror_pols.clear();
     if (wrote)
         spaceext::note_saved();
 }
@@ -1374,6 +1461,27 @@ static void SK_THISCALL h_Expand(void* self, uint32_t pol)
             return;
         }
     o_Expand(self, pol);
+}
+
+// Pass 2 (#278 #26): Block AI empires' cEmpireGrowthSim::TakeTurn (via ScoreStar EP1 0x00FE8E00)
+// from selecting partner mirror stars as raid, war, diplomacy, or colonization targets.
+using ScoreStar_t = float(SK_THISCALL*)(void*, void*, void*, int*, int, int);
+static ScoreStar_t o_ScoreStar;
+static float SK_THISCALL h_ScoreStar(void* self, void* star, void* emp, int* out_rule, int a4, int a5)
+{
+    if (star && readable(star, 0x58) && mirror_pol(F<uint32_t>(star, 0x54))) {
+        if (out_rule && readable(out_rule, 4))
+            *out_rule = 5;
+        g_growth_blocked++;
+        return 0.0f;
+    }
+    if (emp && readable(emp, 0x88) && mirror_pol(F<uint32_t>(emp, 0x84))) {
+        if (out_rule && readable(out_rule, 4))
+            *out_rule = 5;
+        g_growth_blocked++;
+        return 0.0f;
+    }
+    return o_ScoreStar(self, star, emp, out_rule, a4, a5);
 }
 
 // Live Space Together Colony Incredi-Pak placement relay (BUG-1638):
@@ -1494,7 +1602,9 @@ static bool is_raid(void* m)
     if (!readable(m, 0x200))
         return false;
     uint32_t id = F<uint32_t>(m, 0x78);
-    return id == 0xA4B0A2DFu || id == 0xC4956AA7u;
+    if (spacelogic::is_raid_mission_id(id))
+        return true;
+    return game::cast(m, 0x03960C0Au) != nullptr;
 }
 static void* mission_target(void* m)
 {
@@ -2191,7 +2301,7 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
 
 // the session is over: every mirror goes. On a mirror planet itself that waits until I leave it
 // (its cities live in the planet's simulation; a save is not possible there anyway)
-static bool on_mirror_planet()
+bool on_mirror_planet()
 {
     void* ap = context() == 0 ? active_planet_record() : nullptr;
     return ap && mirror_of_planet(F<uint32_t>(ap, 0x184)) != nullptr;
@@ -2504,6 +2614,7 @@ static std::vector<uint8_t> cities_read(uint32_t id)
         }
     }
     std::vector<wire::space_map::City> v;
+    std::vector<CityExtra> extras;
     for (void* c : ptr_vec((uint8_t*)civ + 0x3C, wire::space_map::kCityMax)) {
         if (!readable(c, 0xC4))
             continue;
@@ -2526,12 +2637,24 @@ static std::vector<uint8_t> cities_read(uint32_t id)
             n = 0;
         for (size_t i = 0; i < n; i++)
             x.buildings.emplace_back(b + i * 0x38, b + (i + 1) * 0x38);
+        // Pass 2 (#302 #6): Read cCityData::mSummary[14] (+0x60..+0x7B) and mOrnaments (+0x90, 0x34-byte POD).
+        CityExtra ex;
+        memcpy(ex.summary.data(), (uint8_t*)c + 0x60, kCitySummaryCount * sizeof(uint16_t));
+        uint8_t* ob = F<uint8_t*>(c, 0x90);
+        uint8_t* oe = F<uint8_t*>(c, 0x94);
+        size_t on = ob && oe > ob ? (size_t)(oe - ob) / kCityOrnamentBytes : 0;
+        if (on > kCityOrnamentMax || !readable(ob, on * kCityOrnamentBytes))
+            on = 0;
+        ex.ornaments.resize(on);
+        for (size_t i = 0; i < on; i++)
+            memcpy(ex.ornaments[i].data(), ob + i * kCityOrnamentBytes, kCityOrnamentBytes);
         v.push_back(std::move(x));
+        extras.push_back(std::move(ex));
     }
     if (v.empty())
         return {};
     g_cities_read++;
-    return wire::space_map::put_cities(v);
+    return put_cities_v2(v, extras);
 }
 
 static int popcount8(uint8_t v)
@@ -2578,7 +2701,8 @@ static std::string cities_apply_into(void* rec, void* civ, const std::vector<uin
     if (!g_cities_fix)
         return "off";
     std::vector<wire::space_map::City> v;
-    if (!wire::space_map::get_cities(blob, v) || v.empty())
+    std::vector<CityExtra> extras;
+    if (!get_cities_v2(blob, v, extras) || v.empty())
         return "no cities in the record";
     if (!rec)
         return "no such planet";
@@ -2661,6 +2785,24 @@ static std::string cities_apply_into(void* rec, void* civ, const std::vector<uin
             end += 0x38;
         }
         F<uint8_t*>(c, 0x80) = end;
+        // Pass 2 (#302 #6): Apply cCityData::mSummary[14] (+0x60..+0x7B) and mOrnaments (+0x90, 0x34-byte POD).
+        if (i < extras.size()) {
+            const CityExtra& ex = extras[i];
+            memcpy((uint8_t*)c + 0x60, ex.summary.data(), kCitySummaryCount * sizeof(uint16_t));
+            if (a_OrnamentReserve) {
+                F<uint8_t*>(c, 0x94) = F<uint8_t*>(c, 0x90);
+                thiscall<void>(a_OrnamentReserve, (uint8_t*)c + 0x90, (uint32_t)ex.ornaments.size());
+                uint8_t* oend = F<uint8_t*>(c, 0x94);
+                if (ex.ornaments.empty() ||
+                    (oend && F<uint8_t*>(c, 0x98) >= oend + ex.ornaments.size() * kCityOrnamentBytes)) {
+                    for (const auto& oe : ex.ornaments) {
+                        memcpy(oend, oe.data(), kCityOrnamentBytes);
+                        oend += kCityOrnamentBytes;
+                    }
+                    F<uint8_t*>(c, 0x94) = oend;
+                }
+            }
+        }
         if (fresh)
             thiscall<void>(a_AddCityData, civ, c);
     }
@@ -3016,9 +3158,10 @@ static std::string debug(const std::vector<std::string>& a)
     if (a[0] == "citytest" && a.size() > 1) { // tests (BUG-1151): my colony's cities as a player's would be after a while
         uint32_t id = (uint32_t)strtoul(a[1].c_str(), nullptr, 16);
         std::vector<wire::space_map::City> v;
+        std::vector<CityExtra> extras_unused;
         if (!my_civ(planet_record(id)))
             return "no civilization of mine there\n";
-        wire::space_map::get_cities(cities_read(id), v);
+        get_cities_v2(cities_read(id), v, extras_unused);
         if (v.empty()) { // FillPlanet made none (the planet's city count follows its ecosystem level): a plain one
             wire::space_map::City c;
             c.size = 4;
@@ -3214,6 +3357,9 @@ static bool init(const SkHost* h, SkMod* m)
     a_CityCtor = S("SporeCoop::cCityData_ctor");
     a_AddCityData = S("SporeCoop::cCivData_AddCityData");
     a_BuildingReserve = S("SporeCoop::cCityData_BuildingReserve");
+    a_OrnamentReserve = H->rebase(kEP1_CityData_OrnamentReserve);
+    a_CivDataDtor = H->rebase(kEP1_CivData_Dtor);
+    a_ScoreStar = H->rebase(kEP1_EmpireGrowthSim_ScoreStar);
     a_PickCreation = S("Simulator::cCultureSet::PickCreation");
     a_WriteCityData = S("SporeCoop::City_WriteCityData");
     a_PlaceColonyHit = S("Simulator::cPlaceColonyToolStrategy::OnHit");
@@ -3239,7 +3385,10 @@ static bool init(const SkHost* h, SkMod* m)
         return false;
     }
     savestrip::add_save_game_hooks(save_game_before, save_game_after);
+    savestrip::add_filter(strip_mirror_nouns);
     H->hook_create(M, (void*)a_Expand, (void*)&h_Expand, (void**)&o_Expand);
+    if (a_ScoreStar)
+        H->hook_create(M, (void*)a_ScoreStar, (void*)&h_ScoreStar, (void**)&o_ScoreStar);
     if (a_PlaceColonyHit)
         H->hook_create(M, (void*)a_PlaceColonyHit, (void*)&h_PlaceColonyHit, (void**)&o_PlaceColonyHit);
     g_ok = true;

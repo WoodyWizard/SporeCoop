@@ -72,13 +72,20 @@ enum What : uint8_t { W_WAR = 1, W_ALLY = 2, W_PEACE = 3, W_BREAK = 4, W_RESET =
 // cPlayer::SetWarFlag20(int empireId, char value) = 0x00C7BDC0 (thiscall void(void*, uint32_t, uint8_t), ret 8;
 // clears/sets bit 0x20 in cPlayer+0x11D8 mPlayerSpecificEmpireData; called at 0x0102D041 in TryPeaceOffer).
 constexpr uintptr_t kEP1_Player_SetWarFlag20 = 0x00C7BDC0u;
+// cSpaceTradeRouteManager::GetTradeRouteProgress(star_id, npc_pol) = 0x01037DE0 (thiscall float, ret 8)
+constexpr uintptr_t kEP1_TradeRoute_GetProgress = 0x01037DE0u;
+// ClearStarCityCaptureProgress(cStarRecord* star) = 0x00C8CB60 (cdecl void(void*), plain ret)
+constexpr uintptr_t kEP1_ClearStarCityCapture = 0x00C8CB60u;
+// cPlanetRecord::ClearCivData() = 0x00B8DFB0 (thiscall void(void* rec), plain ret)
+constexpr uintptr_t kEP1_PlanetRecord_ClearCivData = 0x00B8DFB0u;
 
 template <typename T>
 static T& F(void* p, uintptr_t off) { return *(T*)((uint8_t*)p + off); }
 
 static uintptr_t a_RelGet, a_Apply, a_ApplyEv, a_War, a_Ally, a_Peace, a_Break, a_Reset, a_Calc, a_EvIndex,
-    a_StarMgr, a_GetEmpire, a_StarRec, a_GetPlanetRec, a_Contact, a_Spoken, a_NounMgr, a_PlayerEmpire, a_PlayerPol,
-    a_PlayerSetFlag20,
+    a_StarMgr, a_GetEmpire, a_StarRec, a_GetPlanetRec, a_GetPlanets, a_ActivePlanet, a_SpaceContext, a_PlanetTech,
+    a_Contact, a_Spoken, a_NounMgr, a_PlayerEmpire, a_PlayerPol,
+    a_PlayerSetFlag20, a_TrGetProgress, a_ClearStarCapture, a_PlanetClearCiv,
     a_StartTribute, a_ClearTribute, a_ClearTributePayRet, a_ExpireTribute, a_GetHomeStar, a_RequireHomePlanet, a_GetPlanetID,
     a_CommGet, a_CommRemove, a_CommCreate8, a_CommAction, a_CommClose, a_MsgMgrGet,
     a_TransferStar, a_BuyStar, a_TrEstablish, a_TrCancel, a_TrSetProgress, a_HireAttack;
@@ -625,6 +632,10 @@ static float SK_THISCALL h_ApplyEv(void* mgr, void* map, uint32_t a, uint32_t b,
     uint32_t me = my_pol();
     if (map == (uint8_t*)mgr + 0x24 && mgr == rel_mgr() && is_empire(a) && is_empire(b) && a != b &&
         (a == me || b == me) && !own_event(ev) && scale != 0.f) {
+        // Pass 2 (#302 #2, #302 #5): Suppress duplicate N-times NPC terraforming diplomacy (0x0526E531 /
+        // 0x0526E535) triggered locally when a partner's remote terraforming or Genesis wave finishes on-planet.
+        if (spacelogic::is_terra_diplo_event(ev) && spacecoop::suppress_remote_terra_diplo(ev))
+            return r;
         uint32_t npc = a == me ? b : a;
         if (!local_mirror(npc)) {
             if (riv_earn)
@@ -656,13 +667,15 @@ static void close_comm_screen_ui()
     }
 }
 
+static bool block_guest_together_diplo();
+
 static void __cdecl h_CommAction(const uint32_t* action_key, uint32_t npc_pol, void* mission_obj)
 {
+    uint32_t act = (action_key && skg::readable(action_key, 4)) ? *action_key : 0u;
     // BUG-1646: partner colonies are represented locally by synthetic mirror cEmpire objects.
     // Intercept all native comm-screen actions targeting a mirror empire (Give Gift, Trade/Store,
     // Buy Star, Trade Route, Declare War/Ally/Peace, Missions, Hire Attack) except dialog close/cancel.
     if (g_mirror_comm_guard_fix && spaceext::connected() && spaceext::in_space() && local_mirror(npc_pol)) {
-        uint32_t act = (action_key && skg::readable(action_key, 4)) ? *action_key : 0u;
         bool is_close = (act == 0x39A2E1BCu || act == 0xC049E8B5u);
         if (!is_close) {
             g_mirror_comm_blocked++;
@@ -677,6 +690,13 @@ static void __cdecl h_CommAction(const uint32_t* action_key, uint32_t npc_pol, v
             close_comm_screen_ui();
             return;
         }
+    }
+    // Pass 2 (#278 #23): Enforce GD-47 comm-action restrictions BEFORE o_CommAction so Hire Attack
+    // cannot drain shared Sporebucks and Break Alliance cannot broadcast -50 (0x526E521) before blocking.
+    if (!g_applying && g_depth == 0 && spacelogic::is_gd47_restricted_comm_action(act) &&
+        block_guest_together_diplo()) {
+        close_comm_screen_ui();
+        return;
     }
     o_CommAction(action_key, npc_pol, mission_obj);
 }
@@ -707,6 +727,45 @@ static void* trade_route_mgr()
     return (sm && skg::readable(sm, 0x200)) ? (uint8_t*)sm + 0x1E0 : nullptr;
 }
 
+static std::vector<void*> star_planets(void* star)
+{
+    std::vector<void*> out;
+    if (!star || !a_GetPlanets)
+        return out;
+    void* vec = thiscall<void*>(a_GetPlanets, star);
+    if (!vec || !skg::readable(vec, 8))
+        return out;
+    void** b = F<void**>(vec, 0);
+    void** e = F<void**>(vec, 4);
+    if (!b || e < b || e - b > 32 || !skg::readable(b, (size_t)(e - b) * 4))
+        return out;
+    for (void** p = b; p < e; ++p)
+        if (*p && skg::readable(*p, 0x1A0))
+            out.push_back(*p);
+    return out;
+}
+
+static void drain_star_stored_spice(void* star)
+{
+    for (void* rec : star_planets(star)) {
+        void** cb = F<void**>(rec, 0x15C);
+        void** ce = F<void**>(rec, 0x160);
+        if (!cb || ce < cb || ce - cb > 64 || !skg::readable(cb, (size_t)(ce - cb) * 4))
+            continue;
+        for (void** civ = cb; civ < ce; ++civ) {
+            if (!*civ || !skg::readable(*civ, 0x48))
+                continue;
+            void** yb = F<void**>(*civ, 0x3C);
+            void** ye = F<void**>(*civ, 0x40);
+            if (!yb || ye < yb || ye - yb > 64 || !skg::readable(yb, (size_t)(ye - yb) * 4))
+                continue;
+            for (void** y = yb; y < ye; ++y)
+                if (*y && skg::readable(*y, 0x20))
+                    F<float>(*y, 0x1C) = 0.0f;
+        }
+    }
+}
+
 static void broadcast_star_owner(uint32_t star_id, uint32_t new_pol, uint8_t mode)
 {
     if (!g_npc_actions_sync_fix || !sharing() || !spaceext::in_space() || !star_id)
@@ -720,6 +779,24 @@ static void broadcast_star_owner(uint32_t star_id, uint32_t new_pol, uint8_t mod
     w.u32(new_pol);
     w.u8(is_player);
     w.u8(mode);
+    // Pass 2 (#278 #24 + Guardrail #5): For military capture (mode == 1), attach the capturer's
+    // surviving planet tech levels so receivers replicate exact surviving colonies instead of
+    // invoking CaptureSystem (0x00C8D190), which spares each peer's own GetActivePlanetRecord().
+    if (mode == 1) {
+        if (void* star = star_of(star_id)) {
+            auto recs = star_planets(star);
+            uint8_t cnt = (uint8_t)std::min<size_t>(recs.size(), 16u);
+            w.u8(cnt);
+            for (uint8_t i = 0; i < cnt; i++) {
+                uint32_t pid = F<uint32_t>(recs[i], 0x184);
+                uint32_t tech = F<uint32_t>(recs[i], 0x194);
+                w.u32(pid);
+                w.u8((uint8_t)std::min<uint32_t>(tech, 255u));
+                if (is_player && tech == 5)
+                    spacemap::sync_colony_cities_now(pid);
+            }
+        }
+    }
     spaceext::send(K_STAR_OWNER, w);
     g_star_owner_tx++;
 }
@@ -732,6 +809,10 @@ static void __cdecl h_BuyStar(uint32_t seller_pol, void* star, int price)
     }
     uint32_t old_owner = (star && skg::readable(star, 0x74)) ? F<uint32_t>(star, 0x54) : 0u;
     uint32_t star_id = (star && skg::readable(star, 0x74)) ? F<uint32_t>(star, 0x70) : 0u;
+    void* tm = trade_route_mgr();
+    float prog_before = (tm && a_TrGetProgress && star_id)
+                            ? thiscall<float>(a_TrGetProgress, tm, star_id, seller_pol)
+                            : -1.0f;
     {
         callguard::Depth d(g_star_internal_depth);
         o_BuyStar(seller_pol, star, price);
@@ -740,14 +821,39 @@ static void __cdecl h_BuyStar(uint32_t seller_pol, void* star, int price)
         uint32_t new_owner = F<uint32_t>(star, 0x54);
         if (new_owner != old_owner && new_owner != 0u) {
             broadcast_star_owner(star_id, new_owner, 2);
-        } else if (star_id && a_CommGet) {
-            // P0-20: TryPurchaseOffer (EP1 0x0102D1C0) defers TransferStarOwnership until CommManager::OnShutdown0
-            // (EP1 0x00AE9ED0 at 0x00AEA070) by storing star->mID at commMgr+0x74 via 0x00AE90C0. Record star_id
-            // so star_transfer_post promotes that deferred mode=0 transfer to mode=2 (accepted by Host and
-            // cancelling trade routes on Guests).
-            void* cm = cdecl_call<void*>(a_CommGet);
-            if (cm && skg::readable(cm, 0x78) && F<uint32_t>(cm, 0x74) == star_id)
-                g_pending_buy_star.record(star_id, spaceext::world_epoch());
+        } else if (star_id) {
+            bool deferred = false;
+            if (a_CommGet) {
+                // P0-20: TryPurchaseOffer (EP1 0x0102D1C0) defers TransferStarOwnership until CommManager::OnShutdown0
+                // (EP1 0x00AE9ED0 at 0x00AEA070) by storing star->mID at commMgr+0x74 via 0x00AE90C0. Record star_id
+                // so star_transfer_post promotes that deferred mode=0 transfer to mode=2 (accepted by Host and
+                // cancelling trade routes on Guests).
+                void* cm = cdecl_call<void*>(a_CommGet);
+                if (cm && skg::readable(cm, 0x78) && F<uint32_t>(cm, 0x74) == star_id) {
+                    g_pending_buy_star.record(star_id, spaceext::world_epoch());
+                    deferred = true;
+                }
+            }
+            // Pass 2 (#278 #22): When an NPC rejects a star purchase offer, TryPurchaseOffer calls
+            // ResetTradeRouteProgress (EP1 0x01037E50 -> 0.0f) directly without going through
+            // SetTradeRouteProgress. Broadcast sub=2 prog=0.0f so partners reset progress too.
+            if (!deferred && g_npc_actions_sync_fix && sharing() && spaceext::in_space() &&
+                tm && a_TrGetProgress && prog_before > 0.0f) {
+                float prog_after = thiscall<float>(a_TrGetProgress, tm, star_id, seller_pol);
+                if (prog_after >= 0.0f && prog_after <= 0.0f) {
+                    net::Writer w;
+                    w.u8(2);
+                    w.u32(star_id);
+                    w.u32(0);
+                    w.u32(seller_pol);
+                    w.u32(0);
+                    w.u8(0);
+                    w.u8(0);
+                    w.f32(0.0f);
+                    spaceext::send(K_TRADE_ROUTE, w);
+                    g_tr_tx++;
+                }
+            }
         }
     }
 }
@@ -915,7 +1021,9 @@ using Attitude_t = void(SK_THISCALL*)(void*, void*, float);
 static Attitude_t o_Attitude;
 static void SK_THISCALL h_Attitude(void* self, void* npc, float dt)
 {
-    if (g_mirror_attitude_fix && !spaceext::rivals() && !spacerivals::active() && npc &&
+    // Pass 2 (#278 #25): Skip partner mirrors unconditionally across ALL Space modes (including Space
+    // Rivals) so UpdateEmpireAlliancesAndWars never spams Peace/War/BreakAlliance comm dialogs.
+    if (g_mirror_attitude_fix && npc &&
         skg::readable((const uint8_t*)npc + 0x84, 4) && spaceext::allies_mirror_pol(F<uint32_t>(npc, 0x84))) {
         g_mirror_attitude_skipped++;
         return;
@@ -924,7 +1032,7 @@ static void SK_THISCALL h_Attitude(void* self, void* npc, float dt)
 }
 static void SK_THISCALL h_Break(void* m, void* a, void* b)
 {
-    if (g_mirror_attitude_fix && !spaceext::rivals() && !spacerivals::active()) {
+    if (g_mirror_attitude_fix) {
         auto is_mirror = [](void* e) {
             return e && skg::readable((const uint8_t*)e + 0x84, 4) &&
                    spaceext::allies_mirror_pol(F<uint32_t>(e, 0x84));
@@ -1506,6 +1614,21 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         uint8_t is_player = r.u8(), mode = r.u8();
         if (!r.ok() || !g_npc_actions_sync_fix || !sharing() || mode > 2)
             return;
+        // Optional trailing surviving-planet tech list sent on mode == 1 (Guardrail #5).
+        std::vector<std::pair<uint32_t, uint8_t>> planet_techs;
+        if (mode == 1 && r.left() > 0) {
+            uint8_t cnt = r.u8();
+            if (cnt > 16)
+                cnt = 16;
+            for (uint8_t i = 0; i < cnt && r.left() >= 5; i++) {
+                uint32_t pid = r.u32();
+                uint8_t tech = r.u8();
+                if (r.ok())
+                    planet_techs.push_back({pid, tech});
+            }
+            if (!r.ok())
+                return;
+        }
         if (origin != 0) {
             if (spaceext::is_host() && spaceext::ctx().peer_mode && spaceext::ctx().peer_mode(origin) != modes::kSpace)
                 return;
@@ -1514,7 +1637,7 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
                 return;
         }
         g_star_owner_rx++;
-        queue_op([origin, star_id, new_pol, is_player, mode] {
+        queue_op([origin, star_id, new_pol, is_player, mode, planet_techs = std::move(planet_techs)] {
             if (!sharing() || !spaceext::in_space() || !a_TransferStar)
                 return;
             uint32_t me = my_pol();
@@ -1552,10 +1675,38 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
                 callguard::Depth gd(g_star_internal_depth);
                 cdecl_call<void>(a_TransferStar, star, target_pol);
             }
-            if (mode == 2 && o_TrCancel) {
-                if (void* tm = trade_route_mgr()) {
-                    callguard::Hold gt(g_applying_tr);
-                    o_TrCancel(tm, star);
+            // Pass 2 (#278 #24 + Guardrail #5): NEVER call CaptureSystem (0x00C8D190) blindly.
+            // Drain stored spice on mode=1 and mode=2, remove ALL trade routes for this star,
+            // clear city capture progress via EP1 0x00C8CB60, and align non-surviving colonies
+            // from the capturer's planet tech list when off-planet.
+            if (mode == 1 || mode == 2) {
+                drain_star_stored_spice(star);
+                if (o_TrCancel) {
+                    if (void* tm = trade_route_mgr()) {
+                        callguard::Hold gt(g_applying_tr);
+                        for (int guard = 0; guard < 16 && o_TrCancel(tm, star) > 0; guard++) {}
+                    }
+                }
+            }
+            if (mode == 1) {
+                if (a_ClearStarCapture)
+                    cdecl_call<void>(a_ClearStarCapture, star);
+                void* ap = (a_SpaceContext && a_ActivePlanet && cdecl_call<int>(a_SpaceContext) == 0)
+                               ? cdecl_call<void*>(a_ActivePlanet)
+                               : nullptr;
+                void* ap_rec = (ap && skg::readable(ap, 0x140)) ? F<void*>(ap, 0x13C) : nullptr;
+                for (const auto& [pid, capt_tech] : planet_techs) {
+                    if (capt_tech >= 5)
+                        continue;
+                    void* rec = planet_of_safe(pid);
+                    if (!rec || rec == ap_rec || F<uint32_t>(rec, 0x194) < 5)
+                        continue;
+                    if (a_PlanetClearCiv)
+                        thiscall<void>(a_PlanetClearCiv, rec);
+                    if (a_PlanetTech)
+                        cdecl_call<void>(a_PlanetTech, rec, (uint32_t)capt_tech);
+                    else
+                        F<uint32_t>(rec, 0x194) = capt_tech;
                 }
             }
             log_line("synced star " + std::to_string(star_id) + " ownership transfer");
@@ -1567,8 +1718,11 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         float prog = r.f32();
         if (!r.ok() || !g_npc_actions_sync_fix || !sharing() || !std::isfinite(prog) || sub > 2)
             return;
-        // GD-47 (BUG-1814): reject guest trade route cancels and fake instant completion (prog >= 1.0).
-        if (origin != 0 && (sub == 1 || (sub == 2 && (prog < 0.0f || prog >= 1.0f))))
+        // Pass 2 (#278 #22): Spore's mfProgress runs in [0.0f, 100.0f], not [0.0f, 1.0f].
+        // Reject out-of-range progress from all peers and reject Guest trade route cancels (GD-47).
+        if (sub == 2 && !spacelogic::valid_trade_route_progress(prog))
+            return;
+        if (origin != 0 && sub == 1)
             return;
         g_tr_rx++;
         queue_op([sub, s1_id, s2_id, pol1, pol2, p1_pl, p2_pl, prog] {
@@ -1591,7 +1745,7 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
                     o_TrCancel(tm, s1);
             } else if (sub == 2 && o_TrSetProgress) {
                 if (is_empire(pol1) && !local_mirror(pol1))
-                    o_TrSetProgress(tm, s1_id, pol1, std::clamp(prog, 0.f, 1.f));
+                    o_TrSetProgress(tm, s1_id, pol1, spacelogic::clamp_trade_route_progress(prog));
             }
         });
     } else if (kind == K_HIRED_RAID) {
@@ -1913,12 +2067,19 @@ static bool init(const SkHost* h, SkMod* m)
     a_GetEmpire = S("Simulator::cStarManager::GetEmpire");
     a_StarRec = S("Simulator::cStarManager::GetStarRecord");
     a_GetPlanetRec = S("Simulator::cStarManager::GetPlanetRecord");
+    a_GetPlanets = S("Simulator::cStarRecord::GetPlanetRecords");
+    a_ActivePlanet = S("SporeCoop::Space_GetActivePlanet");
+    a_SpaceContext = S("SporeCoop::Space_GetCurrentContext");
+    a_PlanetTech = S("SporeCoop::cPlanetRecord_SetTechLevel");
     a_PlayerEmpire = S("Simulator::GetPlayerEmpire");
     a_PlayerPol = S("Simulator::GetPlayerEmpireID");
     a_Contact = S("SporeCoop::cEmpire_MakeContact");
     a_Spoken = S("SporeCoop::cEmpire_SetContactedByPlayer");
     a_NounMgr = S("Simulator::cGameNounManager::Get");
     a_PlayerSetFlag20 = H->rebase(kEP1_Player_SetWarFlag20);
+    a_TrGetProgress = H->rebase(kEP1_TradeRoute_GetProgress);
+    a_ClearStarCapture = H->rebase(kEP1_ClearStarCityCapture);
+    a_PlanetClearCiv = H->rebase(kEP1_PlanetRecord_ClearCivData);
     a_StartTribute = S("SporeCoop::cEmpire_StartTributeTimer");
     a_ClearTribute = S("SporeCoop::cEmpire_ClearTributeDemand");
     a_ClearTributePayRet = S("SporeCoop::cEmpire_ClearTributeDemand_PayRet");
