@@ -606,6 +606,7 @@ static bool held_id(uint32_t id) // the electric part's effects (CellGfx_Electri
 struct CellElecCharge {
     uint8_t player = 0xFF;
     uint32_t pup_idx = 0;
+    float zap_range = 1.0f;
     double expires_at = 0.0;
 };
 struct CellElecBolt {
@@ -685,7 +686,8 @@ static void cell_zap_sent_note(uint32_t target_idx, double t)
     g_cell_zap_sent[g_cell_zap_sent_n++] = {target_idx, t};
 }
 
-static void cell_elec_set_charge(uint8_t player, uint8_t* pup, uint32_t pup_idx, float zap_range, double expires_at)
+static void cell_elec_set_charge(uint8_t player, uint8_t* pup, uint32_t pup_idx, float zap_range, double expires_at,
+                                 bool update_range = true)
 {
     *(float*)(pup + 0x160) = zap_range;
     *(uint8_t*)(pup + 0x18A) = 1;
@@ -695,6 +697,9 @@ static void cell_elec_set_charge(uint8_t player, uint8_t* pup, uint32_t pup_idx,
                 uint8_t* old = modes::cell_at(g_cell_elec_charges[i].pup_idx);
                 if (old && modes::cell_is_puppet(old) && skg::readable(old, 0x194))
                     *(uint8_t*)(old + 0x18A) = 0;
+                g_cell_elec_charges[i].zap_range = zap_range;
+            } else if (update_range) {
+                g_cell_elec_charges[i].zap_range = zap_range;
             }
             g_cell_elec_charges[i].pup_idx = pup_idx;
             g_cell_elec_charges[i].expires_at = std::max(g_cell_elec_charges[i].expires_at, expires_at);
@@ -709,7 +714,7 @@ static void cell_elec_set_charge(uint8_t player, uint8_t* pup, uint32_t pup_idx,
                 (g_cell_elec_charge_n - 1) * sizeof g_cell_elec_charges[0]);
         g_cell_elec_charge_n--;
     }
-    g_cell_elec_charges[g_cell_elec_charge_n++] = {player, pup_idx, expires_at};
+    g_cell_elec_charges[g_cell_elec_charge_n++] = {player, pup_idx, zap_range, expires_at};
 }
 
 static void cell_elec_set_bolt(uint8_t* target, uint32_t tidx, uint32_t attacker_idx, double expires_at)
@@ -817,6 +822,43 @@ static void cell_elec_tick(double t_now)
     g_cell_elec_bolt_n = wb;
 }
 
+// P0-06: FUN_00e59e80 (EP1 0x00E59E80) runs memset(cell + 0x16C, 0, 0x44) every SimUpdate
+// before SP::sUpdateGfx, wiping +0x18A, +0x190, and +0x174 written in Present().
+// Re-assert all active (unexpired) partner electric charge fields and zap bolts right after
+// FUN_00e59e80 returns so CellGfx_ElectricField and CellGfx_ZapBolt render every frame.
+void reassert_cell_electric_vfx()
+{
+    if (game::mode_id() != modes::kCell || modes::cell_leaving())
+        return;
+    const double t_now = now();
+    for (size_t i = 0; i < g_cell_elec_charge_n; i++) {
+        const CellElecCharge& e = g_cell_elec_charges[i];
+        if (t_now >= e.expires_at)
+            continue;
+        uint8_t* pup = modes::cell_at(e.pup_idx);
+        if (!pup || !modes::cell_is_puppet(pup) || !skg::readable(pup, 0x194))
+            continue;
+        if (*(uint8_t*)(pup + 0x112) != 0 || *(uint8_t*)(pup + 0x113) != 0)
+            continue;
+        if (std::isfinite(e.zap_range) && e.zap_range > 0.0f)
+            *(float*)(pup + 0x160) = e.zap_range;
+        *(uint8_t*)(pup + 0x18A) = 1;
+    }
+    for (size_t i = 0; i < g_cell_elec_bolt_n; i++) {
+        const CellElecBolt& b = g_cell_elec_bolts[i];
+        if (t_now >= b.expires_at)
+            continue;
+        uint8_t* tc = modes::cell_at(b.target_idx);
+        uint8_t* ac = modes::cell_at(b.attacker_idx);
+        if (!tc || !skg::readable(tc, 0x194) || !ac || !skg::readable(ac, 0x114))
+            continue;
+        if (*(uint8_t*)(ac + 0x112) != 0)
+            continue;
+        *(uint32_t*)(tc + 0x190) = b.attacker_idx;
+        *(uint32_t*)(tc + 0x174) = 0xFFFFFFFFu;
+    }
+}
+
 static void apply_cell_electric_rx(uint8_t player, uint32_t id, const uint8_t* xf, double t_now)
 {
     if (game::mode_id() != modes::kCell || modes::cell_leaving() || !C.puppet_of)
@@ -870,8 +912,7 @@ static void apply_cell_electric_rx(uint8_t player, uint32_t id, const uint8_t* x
                 cell_elec_set_bolt(best_c, best_idx, pup_idx, t_now + kCellElecBoltTtl);
         }
         float def_range = std::clamp(pup_sz * 3.0f, 0.5f, 15.0f);
-        if (*(uint8_t*)(pup + 0x18A) == 0)
-            cell_elec_set_charge(player, pup, pup_idx, def_range, t_now + kCellElecBoltTtl);
+        cell_elec_set_charge(player, pup, pup_idx, def_range, t_now + kCellElecBoltTtl, false);
         g_cell_elec_rx++;
     }
 }

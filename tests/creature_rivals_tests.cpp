@@ -1001,6 +1001,39 @@ int main()
         excl.push_back(15);
         assert(select_migration_nest(cands, 0.f, 0.f, 0.f, 2, excl, occ) == 0);
     }
+    // P0-09: cSPCreatureBase::IsAlliedWith (EP1 0x00C0EA30) override for War rivals & their packs/families
+    {
+        // Different players at War -> force not allied (0)
+        assert(should_force_not_allied(true, 0, 1, true));
+        assert(should_force_not_allied(true, 1, 2, true));
+        // Not at War (Peace / Allied / Neutral) -> do not force not allied
+        assert(!should_force_not_allied(true, 0, 1, false));
+        // Same player (avatar vs own pack/family) -> stay allied
+        assert(!should_force_not_allied(true, 0, 0, true));
+        assert(!should_force_not_allied(true, 1, 1, true));
+        // Wild NPC (255) or preserved disconnected nest (254) or Rivals inactive -> do not force
+        assert(!should_force_not_allied(true, 0, 255, true));
+        assert(!should_force_not_allied(true, 255, 1, true));
+        assert(!should_force_not_allied(true, 0, kPreservedNestOwner, true));
+        assert(!should_force_not_allied(true, kPreservedNestOwner, 1, true));
+        assert(!should_force_not_allied(false, 0, 1, true));
+    }
+    // P0-10: Timeline message 0x05120262 payload puts show_end=1 at +0x08 (not +0x04) and value at +0x10
+    {
+        const TimelineAdvanceMsg m = make_timeline_advance_msg(true, 0u);
+        uint32_t words[5] = {};
+        std::memcpy(words, &m, sizeof words);
+        assert(words[0] == 0u); // +0x00 vtable
+        assert(words[1] == 0u); // +0x04 refcount (was wrongly 1 before P0-10)
+        assert(words[2] == 1u); // +0x08 show_end flag checked by EP1 FUN_00e015f0 at 0x00E01617
+        assert(words[3] == 0u); // +0x0C
+        assert(words[4] == 0u); // +0x10 value
+
+        const TimelineAdvanceMsg ro = make_timeline_advance_msg(false, 42u);
+        std::memcpy(words, &ro, sizeof words);
+        assert(words[2] == 0u);
+        assert(words[4] == 42u);
+    }
     std::printf("creature_rivals_tests: all passed\n");
     return 0;
 }

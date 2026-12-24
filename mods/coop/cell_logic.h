@@ -988,4 +988,90 @@ inline Quat blend_mirror_rot(Quat cur, Quat target, float dt)
                            w0 * cur.z + w1 * target.z, w0 * cur.w + w1 * target.w});
 }
 
+// P0-05: FUN_00e59e80 (EP1 0x00E59E80) runs memset(cell + 0x16C, 0, 0x44) every SimUpdate before
+// SP_sUpdateCells -> FUN_00e7a190 (EP1 0x00E7A190), wiping kAiLock (+0x16C).
+// Policy for FUN_00e7a190:
+//   SkipAll    - return immediately before FUN_00e76a80 (electric/poison) and the AI switch
+//                (Host mate copies, Guest mate mirrors, and partner puppets).
+//   LockAiOnly - re-assert kAiLock (+0x16C) = 1 before orig so dead anim & electric steps still run
+//                while the NPC AI switch (0x1001..0x100E) is skipped (Guest non-mate mirrors).
+//   RunNormal  - vanilla behavior (local avatar, Host NPCs, Guest solo pool).
+enum class CellStepAction : uint8_t {
+    RunNormal = 0,
+    LockAiOnly = 1,
+    SkipAll = 2,
+};
+
+inline CellStepAction cell_step_policy(bool in_cell, bool is_host, bool is_guest, bool solo,
+                                       bool is_mate_copy_host, bool is_mirror, bool is_mirror_mate,
+                                       bool is_puppet)
+{
+    if (!in_cell)
+        return CellStepAction::RunNormal;
+    if (is_host && is_mate_copy_host)
+        return CellStepAction::SkipAll;
+    if (is_guest && !solo && is_mirror)
+        return is_mirror_mate ? CellStepAction::SkipAll : CellStepAction::LockAiOnly;
+    if (is_puppet)
+        return CellStepAction::SkipAll;
+    return CellStepAction::RunNormal;
+}
+
+// P0-06: Mating call heart wave (+0x18B) and animation (+0x18C = 0x43) TTL tracking.
+// Matches EP1 FUN_00e53d50 durations: caller wave 4.0 s (0x0148531C), mate wave 8.0 s (0x01483EA4).
+constexpr double kMatingCallCallerWaveTtl = 4.0;
+constexpr double kMatingCallMateWaveTtl = 8.0;
+constexpr double kMatingCallAnimMinSec = 0.5;
+constexpr double kMatingCallAnimMaxSec = 4.0;
+constexpr double kMatingCallAnimDefaultSec = 1.5;
+
+struct MatingCallWave {
+    double caller_wave_until = 0.0;
+    double caller_anim_until = 0.0;
+    double mate_wave_until = 0.0;
+
+    static MatingCallWave start(double now, float anim_dur)
+    {
+        if (!std::isfinite(now))
+            return {};
+        double dur = (std::isfinite(anim_dur) && anim_dur > 0.0f)
+                         ? std::clamp(static_cast<double>(anim_dur), kMatingCallAnimMinSec, kMatingCallAnimMaxSec)
+                         : kMatingCallAnimDefaultSec;
+        return {now + kMatingCallCallerWaveTtl, now + dur, now + kMatingCallMateWaveTtl};
+    }
+
+    bool caller_wave_active(double now) const { return std::isfinite(now) && now < caller_wave_until; }
+    bool caller_anim_active(double now) const { return std::isfinite(now) && now < caller_anim_until; }
+    bool mate_wave_active(double now) const { return std::isfinite(now) && now < mate_wave_until; }
+    bool expired(double now) const { return !std::isfinite(now) || now >= mate_wave_until; }
+};
+
+// P0-07: Prevent permanent sAttach glue-locks (+0x168/+0x36C/+0x370) on puppets and mate copies in
+// ExecuteInteraction (kinds 9/10 swallow, 11/12/13 proboscis) and on early returns in chunk/eat/swallow/go_down.
+inline bool should_downgrade_attach_inter(uint32_t kind, bool eater_is_puppet, bool eater_is_mate_copy,
+                                          bool victim_is_puppet, bool victim_is_mate_copy)
+{
+    const bool is_swallow = (kind == 9u || kind == 10u);
+    const bool is_proboscis = (kind == 11u || kind == 12u || kind == 13u);
+    if (!is_swallow && !is_proboscis)
+        return false;
+    if (eater_is_mate_copy || victim_is_mate_copy)
+        return true;
+    if (is_swallow && (eater_is_puppet || victim_is_puppet))
+        return true;
+    if (is_proboscis && eater_is_puppet)
+        return true;
+    return false;
+}
+
+inline bool should_free_child_attachment(uint32_t child_att_handle, uint32_t child_parent_id,
+                                         uint32_t other_id, bool match_any)
+{
+    if (child_att_handle == 0)
+        return false;
+    if (match_any)
+        return true;
+    return child_parent_id == 0 || (other_id != 0 && child_parent_id == other_id);
+}
+
 } // namespace cell_logic

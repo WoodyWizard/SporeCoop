@@ -766,6 +766,9 @@ COOP_FIX("social.undiscovered_rel", "BUG-1540", g_undiscovered_rel_fix,
          "creature: host materializes a species' default relation on a relationship event so an undiscovered hostile nest pays its extinction goal DNA");
 static uint32_t g_rel_materialized = 0;
 
+static void* find_species_creature(uint32_t inst);
+static bool apply_species_record_fallback(void* mgr, int event, const ResourceKey& k);
+
 static void SK_THISCALL h_RelEvent(void* mgr, int event, void* key, void* creature)
 {
     if (creature && C.sess && C.sess->role() == net::Role::Client &&
@@ -788,7 +791,27 @@ static void SK_THISCALL h_RelEvent(void* mgr, int event, void* key, void* creatu
             g_rel_materialized++;
         }
     }
-    o_RelEvent(mgr, event, key, creature);
+    // P0-08: ApplyEvent (EP1 0x00BA4A00) unconditionally dereferences animal->GetHerd() (+0x1674) at +0x85
+    // on events 0, 3, and 5 (EP1 0x00BA4B24 / 0x00BA4C70). If a herdless creature (e.g. a pack member)
+    // reaches ApplyEvent, substitute a herd-attached sibling of the same species or update the record directly.
+    bool run_native = true;
+    if (game::in_creature_stage() && social_logic::apply_event_needs_herd(event) && creature &&
+        skg::readable(creature, 0x1680) && game::herd_of(creature) == nullptr) {
+        const uint32_t inst = key ? *(const uint32_t*)key : game::species_key(creature).instance;
+        void* alt = inst ? find_species_creature(inst) : nullptr;
+        if (alt) {
+            creature = alt;
+        } else {
+            run_native = false;
+            if (key) {
+                ResourceKey rk{};
+                memcpy(&rk, key, sizeof rk);
+                apply_species_record_fallback(mgr, event, rk);
+            }
+        }
+    }
+    if (run_native)
+        o_RelEvent(mgr, event, key, creature);
     // BUG-1527: the guest's own game's event while the host is away (a mirror's was dropped above)
     if (key && social_logic::keep_own(g_solo_fix, is_guest(), host_away(), false) &&
         !(creature_rivals::active() && creature_rivals::is_player_home_species(*(const uint32_t*)key)) &&
@@ -2218,7 +2241,18 @@ static void apply_success(uint8_t player, uint16_t id, bool recruit, uint16_t se
     if (!rivals_handled) {
         // WP-H1 (BUG-1471): the impress event's species goal (its trait progress, the alliance) is this guest's act
         actor::Scope act(player);
-        thiscall<void>(a_RelEvent, mgr, 3, key, c);
+        // P0-08: guard game::herd_of(c) != nullptr before ApplyEvent(3) (EP1 0x00BA4B24 derefs mHerd+0x85);
+        // substitute a herd-attached sibling of the same species or fall back to direct record update.
+        void* rel_c = (skg::readable(c, 0x1680) && game::herd_of(c) != nullptr)
+                          ? c
+                          : find_species_creature(game::species_key(c).instance);
+        if (rel_c) {
+            thiscall<void>(a_RelEvent, mgr, 3, key, rel_c);
+        } else {
+            ResourceKey rk{};
+            memcpy(&rk, key, sizeof rk);
+            apply_species_record_fallback(mgr, 3, rk);
+        }
     }
     // BUG-1843: clear residual combat/aggro stimuli and target after ApplyEvent(3) succeeds
     clear_combat_aggro(c);
@@ -3166,9 +3200,10 @@ static void send_solo(double now)
     g_solo_sent_at = now;
 }
 
-// ApplyEvent (0xBA4A00) bails out on creature == nullptr for event 0 (adult kill) and dereferences creature
-// unconditionally for events 3 (impressed) and 5 (young kill): find a live non-avatar, non-puppet creature of that
-// species when one is loaded, or fall back to updating the relationship table record directly and refreshing cards.
+// ApplyEvent (0xBA4A00) bails out on creature == nullptr for event 0 (adult kill) and unconditionally
+// dereferences animal->GetHerd() (+0x1674) at +0x85 for events 0, 3, and 5 (EP1 0x00BA4B24 / 0x00BA4C70):
+// find a live non-avatar, non-puppet, non-pack creature with a live herd of that species, or fall back to
+// updating the relationship table record directly and refreshing cards.
 static void* find_species_creature(uint32_t inst)
 {
     struct Q {
@@ -3183,6 +3218,8 @@ static void* find_species_creature(uint32_t inst)
             if (noun != 0x18EB45Eu || !c || c == q->av || !skg::readable(c, 0x1680) ||
                 !game::species_profile(c) || game::is_puppet(c) || (q->guest && npc::proxy_id(c) >= 0))
                 return true;
+            if (!social_logic::species_event_creature_ok(game::herd_of(c) != nullptr, game::pack_member(c)))
+                return true;
             if (game::species_key(c).instance == q->inst) {
                 q->found = c;
                 if (!game::is_dead(c))
@@ -3194,17 +3231,9 @@ static void* find_species_creature(uint32_t inst)
     return q.found;
 }
 
-// returns true if ApplyEvent itself ran (h_RelEvent saw it), false if the direct record fallback ran instead
-static bool apply_species_event(void* mgr, int event, const ResourceKey& k)
+static bool apply_species_record_fallback(void* mgr, int event, const ResourceKey& k)
 {
-    if (!mgr || !a_RelEvent)
-        return false;
-    void* c = (event == 0 || event == 3 || event == 5) ? find_species_creature(k.instance) : nullptr;
-    if (c || (event != 0 && event != 3 && event != 5)) {
-        thiscall<void>(a_RelEvent, mgr, event, &k, c);
-        return true;
-    }
-    uint32_t* rec = a_RelRecord ? thiscall<uint32_t*>(a_RelRecord, (uint8_t*)mgr + 0x20, &k) : nullptr;
+    uint32_t* rec = (mgr && a_RelRecord) ? thiscall<uint32_t*>(a_RelRecord, (uint8_t*)mgr + 0x20, &k) : nullptr;
     if (!rec)
         return false;
     int32_t r0 = (int32_t)rec[0];
@@ -3229,8 +3258,22 @@ static bool apply_species_event(void* mgr, int event, const ResourceKey& k)
         }
     }
     H->run_outside_frame(refresh_cards, nullptr);
-    H->log(M, SK_INFO, "social: species event %d species %08X (no live creature loaded): relation %d -> %d, impressed %u -> %u, killed %u -> %u",
+    H->log(M, SK_INFO, "social: species event %d species %08X (no live herd creature loaded): relation %d -> %d, impressed %u -> %u, killed %u -> %u",
            event, k.instance, r0, (int32_t)rec[0], i0, rec[2], k0, rec[3]);
+    return true;
+}
+
+// returns true if ApplyEvent itself ran (h_RelEvent saw it), false if the direct record fallback ran instead
+static bool apply_species_event(void* mgr, int event, const ResourceKey& k)
+{
+    if (!mgr || !a_RelEvent)
+        return false;
+    void* c = social_logic::apply_event_needs_herd(event) ? find_species_creature(k.instance) : nullptr;
+    if (c || !social_logic::apply_event_needs_herd(event)) {
+        thiscall<void>(a_RelEvent, mgr, event, &k, c);
+        return true;
+    }
+    apply_species_record_fallback(mgr, event, k);
     return false;
 }
 

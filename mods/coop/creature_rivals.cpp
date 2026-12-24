@@ -107,6 +107,9 @@ static uintptr_t a_LevelHealth = 0;    // BUG-1687: estimate unloaded herd HP fr
 static uintptr_t a_DramaUpdate = 0;    // BUG-1678: return-address split in h_NestHerdFor (mate vs migration)
 static uintptr_t a_MatingCallTick = 0;
 static uintptr_t a_MateTick = 0;
+static uintptr_t a_IsAlliedWith = 0;     // P0-09: EP1 0x00C0EA30 cSPCreatureBase::IsAlliedWith
+static uintptr_t a_StdMsgCtor = 0;       // P0-10: EP1 0x00421C40 StandardMessage::Ctor
+static uintptr_t a_StdMsgDtor = 0;       // P0-10: EP1 0x00421CB0 StandardMessage::Dtor
 
 // Hook trampolines (GetRelationship 0x00BA40E0 is chained through tribe.cpp's h_SpecRelGet)
 typedef void(SK_CDECL* MakeExtinct_t)(void*);
@@ -117,6 +120,8 @@ typedef int(SK_THISCALL* SocialMode_t)(void*);
 static SocialMode_t o_SocialMode = nullptr;
 typedef void*(SK_CDECL* NestHerdFor_t)(bool);
 static NestHerdFor_t o_NestHerdFor = nullptr;
+typedef uint8_t(SK_THISCALL* IsAlliedWith_t)(void*, void*, int);
+static IsAlliedWith_t o_IsAlliedWith = nullptr;
 
 // Call guard to avoid re-entrancy inside GetRelationship / MakeExtinct hooks
 static bool g_in_rel_hook = false;
@@ -250,7 +255,8 @@ static uint32_t g_pvp_blocked = 0, g_pvp_allowed = 0;
 static uint32_t g_home_extinct_blocked = 0;
 static uint32_t g_draft_unlocked = 0, g_draft_payouts = 0;
 static uint32_t g_wins_detected = 0, g_transitions_triggered = 0;
-static uint32_t g_family_spawns = 0, g_starter_guards = 0, g_cursor_overrides = 0, g_nest_herd_overrides = 0;
+static uint32_t g_family_spawns = 0, g_starter_guards = 0, g_cursor_overrides = 0, g_nest_herd_overrides = 0,
+                g_is_allied_overrides = 0;
 static std::vector<SpeciesEntry> g_guest_last_table; // guest: last received personal species table
 
 static bool connected() { return C.sess && C.sess->connected(); }
@@ -3096,6 +3102,65 @@ static int SK_THISCALL h_SocialMode(void* c)
     return o_SocialMode(c);
 }
 
+// P0-09: Verified EP1 cSPCreatureBase::IsAlliedWith at VA 0x00C0EA30 (SporeBin 0x00C0E8D0 + 0x160;
+// __thiscall uint8_t(void* self, void* other, int relation_kind), ret 0x8 at 0x00C0EAA4/0x00C0EAC7).
+// Prologue: 56 8B 74 24 08 57 8B F9 8B 87 20 0B 00 00.
+static uintptr_t resolve_is_allied_with()
+{
+    if (!H)
+        return 0;
+    const uintptr_t a = H->rebase(0x00C0EA30u);
+    static constexpr uint8_t kPrologue[14] = {0x56, 0x8B, 0x74, 0x24, 0x08, 0x57, 0x8B,
+                                              0xF9, 0x8B, 0x87, 0x20, 0x0B, 0x00, 0x00};
+    if (!a || !readable((const void*)a, sizeof kPrologue) ||
+        memcmp((const void*)a, kPrologue, sizeof kPrologue) != 0)
+        return 0;
+    return a;
+}
+
+// P0-10: Verified EP1 StandardMessage::Ctor (0x00421C40, __thiscall void*(void*, uint32_t), ret 4)
+// and Dtor (0x00421CB0, __thiscall void(void*), ret) used by Timeline Advance button at 0x00D2C7E3..0x00D2C811.
+static uintptr_t resolve_std_msg_ctor()
+{
+    if (!H)
+        return 0;
+    const uintptr_t a = H->rebase(0x00421C40u);
+    static constexpr uint8_t kPrologue[9] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x0C, 0x89, 0x4D, 0xF4};
+    if (!a || !readable((const void*)a, sizeof kPrologue) ||
+        memcmp((const void*)a, kPrologue, sizeof kPrologue) != 0)
+        return 0;
+    return a;
+}
+
+static uintptr_t resolve_std_msg_dtor()
+{
+    if (!H)
+        return 0;
+    const uintptr_t a = H->rebase(0x00421CB0u);
+    static constexpr uint8_t kPrologue[9] = {0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x08, 0x89, 0x4D, 0xF8};
+    if (!a || !readable((const void*)a, sizeof kPrologue) ||
+        memcmp((const void*)a, kPrologue, sizeof kPrologue) != 0)
+        return 0;
+    return a;
+}
+
+static uint8_t SK_THISCALL h_IsAlliedWith(void* self, void* other, int relation_kind)
+{
+    if (g_pvp_symmetry_fix && active() && game::in_creature_stage() && game::on_main() && self && other &&
+        self != other) {
+        const uint8_t pa = creature_player_owner(self);
+        const uint8_t pb = creature_player_owner(other);
+        if (pa != 255 && pb != 255 && pa != pb) {
+            const bool war = rivals::valid_player(pa) && rivals::valid_player(pb) && rivals::at_war(pa, pb);
+            if (should_force_not_allied(true, pa, pb, war)) {
+                g_is_allied_overrides++;
+                return 0;
+            }
+        }
+    }
+    return o_IsAlliedWith(self, other, relation_kind);
+}
+
 // ---------------- Game Hooks: GetRelationship (R4, chained from tribe.cpp) & SpeciesRel_MakeExtinct (R7) ----------------
 bool override_relationship(void* a, void* b, int& rel_out)
 {
@@ -3837,10 +3902,20 @@ static void native_transition_task(void*)
     bool msg_sent = false;
     if (a_MsgMgrGet) {
         if (void* mm = cdecl_call<void*>(a_MsgMgrGet)) {
-            struct {
-                uint32_t a, b, c, d, e;
-            } msg{0, 1, 0, 0, 0};
-            vcall<void>(mm, 0x14 / 4, 0x05120262u, (void*)&msg, (void*)nullptr);
+            // P0-10: Verified EP1 0x00D2C7E3..0x00D2C811 and receiver 0x00E015F0 (0x00E01617):
+            // 0x05120262 checks *(uint32_t*)(msg + 0x08) == 1 for stage-end consequence reveal and
+            // Tribal Stage transition (0 opens read-only History Timeline), and +0x10 == 0.
+            if (a_StdMsgCtor && a_StdMsgDtor) {
+                alignas(8) uint8_t std_msg[0x40] = {};
+                thiscall<void*>(a_StdMsgCtor, std_msg, 0u);
+                *(uint32_t*)(std_msg + 0x08) = 1u;
+                *(uint32_t*)(std_msg + 0x10) = 0u;
+                vcall<void>(mm, 0x14 / 4, 0x05120262u, (void*)std_msg, (void*)nullptr);
+                thiscall<void>(a_StdMsgDtor, std_msg);
+            } else {
+                TimelineAdvanceMsg msg = make_timeline_advance_msg(true, 0u);
+                vcall<void>(mm, 0x14 / 4, 0x05120262u, (void*)&msg, (void*)nullptr);
+            }
             msg_sent = true;
         }
     }
@@ -4136,14 +4211,14 @@ std::string status_summary()
     bool has_ah = ah && herd_nest_pos(ah, ah_pos);
     snprintf(b, sizeof b,
              "crivals: fix=%d active=%d role=%s me=%u dist=%s assign_tx=%u assign_rx=%u rel_tx=%u rel_rx=%u "
-             "persp_swaps=%u herd_swaps=%u fam_spawns=%u starter_guards=%u cursor_ov=%u mate_nest_ov=%u inf_earned=%u inf_acts=%u inf_buys=%u pvp_allow=%u pvp_block=%u "
+             "persp_swaps=%u herd_swaps=%u fam_spawns=%u starter_guards=%u cursor_ov=%u allied_ov=%u mate_nest_ov=%u inf_earned=%u inf_acts=%u inf_buys=%u pvp_allow=%u pvp_block=%u "
              "home_ext_block=%u wins=%u draft_unlock=%u draft_pay=%u trans=%u save_strips=%u\n"
              "own_nest: assigned=%d swapped=%d persp=%d target=(%.1f %.1f %.1f) avatar_herd=%p avatar_nest=(%.1f %.1f %.1f) "
              "brain=%d dna=%.0f\n",
              (int)g_creature_rivals_fix, (int)active(), is_host() ? "host" : (is_guest() ? "guest" : "none"),
              (unsigned)me, rivals::distance_name(rivals::base_distance()), g_assigns_tx, g_assigns_rx, g_rels_tx,
              g_rels_rx, g_persp_swaps, g_herd_swaps, g_family_spawns, g_starter_guards, g_cursor_overrides,
-             g_nest_herd_overrides, g_inf_earned, g_inf_actions, g_inf_buys, g_pvp_allowed, g_pvp_blocked,
+             g_is_allied_overrides, g_nest_herd_overrides, g_inf_earned, g_inf_actions, g_inf_buys, g_pvp_allowed, g_pvp_blocked,
              g_home_extinct_blocked,
              g_wins_detected, g_draft_unlocked, g_draft_payouts, g_transitions_triggered, g_save_strips,
              (int)g_nests[me].assigned,
@@ -4369,6 +4444,9 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_DramaUpdate = H->sym("SporeCoop::DramaManager_Update"); // BUG-1678
     a_MatingCallTick = H->sym("SporeCoop::BT_MatingCallTick");
     a_MateTick = H->sym("SporeCoop::BT_MateTick");
+    a_IsAlliedWith = resolve_is_allied_with();
+    a_StdMsgCtor = resolve_std_msg_ctor();
+    a_StdMsgDtor = resolve_std_msg_dtor();
 
     if (a_MakeExtinct)
         H->hook_create(M, (void*)a_MakeExtinct, (void*)h_MakeExtinct, (void**)&o_MakeExtinct);
@@ -4378,6 +4456,8 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
         H->hook_create(M, (void*)a_SocialMode, (void*)h_SocialMode, (void**)&o_SocialMode);
     if (a_NestHerdFor)
         H->hook_create(M, (void*)a_NestHerdFor, (void*)h_NestHerdFor, (void**)&o_NestHerdFor);
+    if (a_IsAlliedWith)
+        H->hook_create(M, (void*)a_IsAlliedWith, (void*)h_IsAlliedWith, (void**)&o_IsAlliedWith);
 
     rivals::register_faction_handler(rivals::Stage::Creature, on_faction_msg);
     rivals::register_npc_influence_callback(rivals::Stage::Creature, on_npc_influence);

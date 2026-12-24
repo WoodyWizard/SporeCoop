@@ -321,6 +321,8 @@ bool is_mate_copy(uint32_t idx);
 bool mate_copy_cell(const uint8_t* c);   // host/guest (BUG-1432, BUG-1649): c is a partner's mate copy or mirror
 bool mate_copy_refuse(const uint8_t* c); // the same, counted as an attack on it refused
 void mate_send_call_wave();              // BUG-1656: broadcast mating call heart wave anim to partners
+void mate_reassert_frame_flags(double now); // P0-06: re-assert active +0x18B/+0x18C after FUN_00e59e80 wipe
+bool on_cell_step_ai_pre(uint8_t* c);       // P0-05: FUN_00e7a190 pre-hook (mate copy skip, mirror kAiLock)
 void send_cell_interact(uint8_t sub_kind, uint32_t hidx, uint32_t part_a, uint32_t part_b,
                         const float hit_pos[3], const float normal[3]); // BUG-1656: relay kinds 0x06/0x14/0x15
 extern bool g_fix_goldie_keep; // BUG-1248
@@ -418,6 +420,10 @@ extern bool g_fix_chunk_killer;
 void send_hit(uint32_t hidx, int dmg, int type);
 extern uintptr_t a_PoisonStep;
 void puppet_poison(float dt);
+void puppet_poison_reassert();
+extern uintptr_t a_FreeAttachment;
+void detach_cell_attachments(uint8_t* c);
+void detach_pair_attachments(uint8_t* e, uint8_t* v);
 extern bool g_fix_partner_poison;
 extern std::unordered_map<uint32_t, uint8_t> g_partner_clouds; // BUG-0958; BUG-1513: cloud index -> its player
 extern bool g_fix_own_cloud; // BUG-1513 (cellsync_combat.cpp)
