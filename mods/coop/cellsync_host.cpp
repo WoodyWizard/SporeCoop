@@ -58,6 +58,8 @@ void host_tick(double now)
     if (s && !own_progress::active() && !rivals_active() && now - g_last_food > 0.5) {
         g_last_food = now;
         int32_t food = F<int32_t>(s, 0x1C), plant = F<int32_t>(s, 0x20);
+        int32_t extra_plant = cell_logic::clamp_extra_food_counter(F<int32_t>(s, 0x24));
+        int32_t extra_meat = cell_logic::clamp_extra_food_counter(F<int32_t>(s, 0x28));
         bool changed = food != g_food_sent || plant != g_plant_sent;
         // Each guest gets the total with the last of its meals in it (BUG-0051), when it changed, and
         // again every 2 s: a guest drops it while it loads or is in an editor, and a newcomer had none
@@ -67,16 +69,21 @@ void host_tick(double now)
                 continue;
             FoodTx& tx = g_food_tx[pl.id];
             uint32_t ack = g_food_ack.count(pl.id) ? g_food_ack[pl.id] : 0;
-            bool due = g_fix_resend ? food != tx.food || plant != tx.plant || ack != tx.ack || now - tx.at > 2.0
-                                    : changed || ack != tx.ack;
+            bool extra_changed = extra_plant != tx.extra_plant || extra_meat != tx.extra_meat;
+            bool due = g_fix_resend
+                           ? food != tx.food || plant != tx.plant || extra_changed || ack != tx.ack || now - tx.at > 2.0
+                           : changed || extra_changed || ack != tx.ack;
             if (!due)
                 continue;
-            tx = {food, plant, ack, now};
+            tx = {food, plant, extra_plant, extra_meat, ack, now};
             net::Writer w;
             w.u32((uint32_t)food);
             w.u32((uint32_t)plant);
             w.u32(ack); // older guests read the two totals only
             w.u8((uint8_t)(C.pace_announce ? C.pace_announce() : 1)); // BUG-0510: the party's pace divisor
+            // Pass 2C #6: optional trailing post-1000 diet overflow counters (S+0x24/S+0x28); older guests stop before them.
+            w.u32((uint32_t)extra_plant);
+            w.u32((uint32_t)extra_meat);
             C.sess->send_reliable_to(pl.id, net::MSG_CELL_FOOD, w);
         }
         g_food_sent = food;

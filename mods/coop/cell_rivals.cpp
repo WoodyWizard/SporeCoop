@@ -65,6 +65,7 @@ struct RivalPlayer {
     double parts_budget = 2.0;
     cell_rivals_logic::RollbackTracker rollback;
     cell_rivals_logic::EqualRestore equal_restore;
+    cell_rivals_logic::ExactRejoinRestore exact_restore;
 };
 
 struct RivalsStats {
@@ -117,11 +118,26 @@ static bool g_host_stage_end_unlocked = false;
 static uint32_t g_meat_res_inst = 0;
 static uint32_t g_meat_model_key[3] = {};
 static uintptr_t a_CellCollect_rivals = 0;
+static uintptr_t a_SyncCellCollectables = 0; // EP1 0x00E4FAA0: rebuild G+0x5164 cCollectableItems from S+0x34
+static uintptr_t a_NounMgrGet = 0;
+static uintptr_t a_NounMgrGetPlayer = 0;
+static uintptr_t a_CollectIsUnlocked = 0;
+static uintptr_t a_CollectUnlockPart = 0;
+static uintptr_t a_CollectLockItem = 0;      // EP1 0x00596D70: cCollectableItems::LockItem(lo, hi)
+static uintptr_t a_CollectClearNew = 0;      // EP1 0x005942E0: cCollectableItems::ClearNewFlags()
 static uint32_t g_unlock_queue = 0;
+static uint32_t g_relock_queue = 0;          // Pass 2C #7: Host-only parts to re-lock on exact rejoin restore
 static bool g_unlock_scheduled = false;
+static uint32_t g_exact_restore_applied_world = 0;
 static int32_t g_queued_creature_dna = 0;
 static int32_t g_paid_creature_dna = 0;
 static cell_rivals_logic::DraftPayoutLedger g_payout_ledger;
+// Pass 2C #8: Persist per-player final Cell parts_mask & leftover Cell DNA across Cell -> Creature.
+static cell_rivals_logic::CellCarryoverLedger g_carryover_ledger;
+static bool g_carryover_pending = false;
+static bool g_carryover_scheduled = false;
+static bool g_carryover_applied = false;
+static cell_rivals_logic::CellCarryoverMsg g_carryover_msg{};
 static double g_war_pvp_last_hit[rivals::kMaxPlayers] = {};
 static double g_last_pvp_hit_to[rivals::kMaxPlayers][rivals::kMaxPlayers] = {}; // host: [killer][victim] last valid hit time
 static double g_last_pvp_kill_at[rivals::kMaxPlayers] = {};                     // host: per-victim kill rate limit
@@ -161,7 +177,9 @@ static void rivals_reset_world(bool clear_payouts)
     g_meat_res_inst = 0;
     g_meat_model_key[0] = g_meat_model_key[1] = g_meat_model_key[2] = 0;
     g_unlock_queue = 0;
+    g_relock_queue = 0;
     g_unlock_scheduled = false;
+    g_exact_restore_applied_world = 0;
     g_overscaled_puppets_mask = 0;
     g_last_war_hint_at = 0.0;
     g_last_scale_hint_at = 0.0;
@@ -169,6 +187,11 @@ static void rivals_reset_world(bool clear_payouts)
         g_queued_creature_dna = 0;
         g_paid_creature_dna = 0;
         g_payout_ledger.clear();
+        g_carryover_ledger.clear();
+        g_carryover_pending = false;
+        g_carryover_scheduled = false;
+        g_carryover_applied = false;
+        g_carryover_msg = {};
     }
 }
 
@@ -181,8 +204,10 @@ SESSION_STATE(
     "cell.rivals", nullptr, [] { rivals_reset_session(); },
     []() -> size_t {
         size_t n = (g_draft_started_for_race ? 1 : 0) + (g_race_end_handled ? 1 : 0) +
-                   (g_host_stage_end_unlocked ? 1 : 0) + (g_unlock_queue ? 1 : 0) + (g_queued_creature_dna > 0 ? 1 : 0) +
-                   g_saved_prog.by_key.size() + g_payout_ledger.by_key.size() + g_pending_rollbacks.size();
+                   (g_host_stage_end_unlocked ? 1 : 0) + (g_unlock_queue ? 1 : 0) + (g_relock_queue ? 1 : 0) +
+                   (g_queued_creature_dna > 0 ? 1 : 0) + (g_carryover_pending ? 1 : 0) +
+                   g_saved_prog.by_key.size() + g_payout_ledger.by_key.size() + g_carryover_ledger.by_key.size() +
+                   g_pending_rollbacks.size();
         for (int i = 0; i < rivals::kMaxPlayers; i++)
             if (g_rp[i].reported)
                 n++;
@@ -408,30 +433,124 @@ static bool read_local_progress(cell_rivals_logic::ProgressMsg& out)
     return true;
 }
 
-// ---- Native Cell part unlock (draft copy apply) ----
+// Pass 2C #7: Verified EP1 SyncCellPartsToCollectables at VA 0x00E4FAA0 (custom EDI = cCollectableItems*,
+// [esp+4] = int* S+0x34, plain ret 0x00E4FB84, caller pops 4 bytes).
+// Prologue: 55 8B 6C 24 08 56 8B CF E8 73 7F 74 FF.
+static uintptr_t resolve_sync_cell_collectables()
+{
+    if (!H)
+        return 0;
+    const uintptr_t a = H->rebase(0x00E4FAA0u);
+    if (!a || !skg::readable((const void*)a, 13))
+        return 0;
+    static constexpr uint8_t kHead[13] = {0x55, 0x8B, 0x6C, 0x24, 0x08, 0x56, 0x8B, 0xCF, 0xE8, 0x73, 0x7F, 0x74, 0xFF};
+    if (memcmp((const void*)a, kHead, sizeof kHead) != 0)
+        return 0;
+    return a;
+}
+
+static void call_rebuild_cell_collectables(uintptr_t fn, void* collectables, int* table)
+{
+    if (!fn || !collectables || !table)
+        return;
+#if defined(__i386__)
+    uintptr_t f = fn;
+    int* t = table;
+    __asm__ volatile(
+        "pushl %2\n\t"
+        "call *%1\n\t"
+        "addl $4, %%esp\n\t"
+        : "+D"(collectables), "+a"(f), "+c"(t)
+        :
+        : "edx", "cc", "memory");
+#else
+    (void)fn;
+    (void)collectables;
+    (void)table;
+#endif
+}
+
+// Pass 2C #8: Verified EP1 cCollectableItems::LockItem at VA 0x00596D70 (thiscall void(u32 lo, u32 hi) ret 8).
+// Prologue: 56 8B F1 8D 44 24 08 50 8D 8E 00 4D 00 00.
+static uintptr_t resolve_collect_lock_item()
+{
+    if (!H)
+        return 0;
+    const uintptr_t a = H->rebase(0x00596D70u);
+    if (!a || !skg::readable((const void*)a, 14))
+        return 0;
+    static constexpr uint8_t kHead[14] = {0x56, 0x8B, 0xF1, 0x8D, 0x44, 0x24, 0x08, 0x50,
+                                          0x8D, 0x8E, 0x00, 0x4D, 0x00, 0x00};
+    if (memcmp((const void*)a, kHead, sizeof kHead) != 0)
+        return 0;
+    return a;
+}
+
+// Pass 2C #8: Verified EP1 cCollectableItems::ClearNewFlags at VA 0x005942E0 (thiscall void() ret 0).
+// Prologue: 8B 91 04 4D 00 00 8B 02 85 C0.
+static uintptr_t resolve_collect_clear_new()
+{
+    if (!H)
+        return 0;
+    const uintptr_t a = H->rebase(0x005942E0u);
+    if (!a || !skg::readable((const void*)a, 10))
+        return 0;
+    static constexpr uint8_t kHead[10] = {0x8B, 0x91, 0x04, 0x4D, 0x00, 0x00, 0x8B, 0x02, 0x85, 0xC0};
+    if (memcmp((const void*)a, kHead, sizeof kHead) != 0)
+        return 0;
+    return a;
+}
+
+// ---- Native Cell part unlock & exact-rejoin re-lock ----
 static void unlock_cell_parts_task(void*)
 {
     g_unlock_scheduled = false;
     uint32_t q = g_unlock_queue;
-    if (!q || !in_cell())
+    uint32_t rq = g_relock_queue;
+    if ((!q && !rq) || !in_cell())
         return;
     int* st = part_states();
-    if (!st || !a_CellCollect_rivals)
+    if (!st)
         return;
     g_unlock_queue = 0;
+    g_relock_queue = 0;
+    int relocked = 0;
+    if (rq) {
+        for (int i = 0; i < cell_rivals_logic::kCellParts; i++) {
+            if ((rq & (1u << i)) == 0 || !cell_rivals_logic::is_valid_part_slot(i))
+                continue;
+            if ((q & (1u << i)) != 0)
+                continue;
+            if (st[i] != 0) {
+                st[i] = 0;
+                relocked++;
+            }
+        }
+        if (relocked > 0) {
+            uint8_t* g = G();
+            void* collectables = (g && skg::readable(g + 0x5164, 4)) ? F<void*>(g, 0x5164) : nullptr;
+            if (a_SyncCellCollectables && collectables)
+                call_rebuild_cell_collectables(a_SyncCellCollectables, collectables, st);
+            g_sent_prog_once = false;
+            H->log(M, SK_INFO, "cell_rivals: re-locked %d Host-only Cell part(s) on rejoin (mask=0x%X)", relocked, rq);
+        }
+    }
     int unlocked = 0;
     std::string last_name;
-    for (int i = 0; i < cell_rivals_logic::kCellParts; i++) {
-        if ((q & (1u << i)) == 0 || !cell_rivals_logic::is_valid_part_slot(i))
-            continue;
-        if (st[i] == 0) {
-            skg::cdecl_call<void>(a_CellCollect_rivals, i);
-            unlocked++;
-            g_rv.draft_unlocks_applied++;
-            last_name = cell_rivals_logic::part_desc(i).name;
+    if (q && a_CellCollect_rivals) {
+        for (int i = 0; i < cell_rivals_logic::kCellParts; i++) {
+            if ((q & (1u << i)) == 0 || !cell_rivals_logic::is_valid_part_slot(i))
+                continue;
+            if (st[i] == 0) {
+                skg::cdecl_call<void>(a_CellCollect_rivals, i);
+                unlocked++;
+                g_rv.draft_unlocks_applied++;
+                last_name = cell_rivals_logic::part_desc(i).name;
+            }
         }
     }
     if (unlocked > 0) {
+        g_sent_prog_once = false;
         H->log(M, SK_INFO, "cell_rivals: unlocked %d draft Cell part(s) (mask=0x%X)", unlocked, q);
         // BUG-1691: personal local unlock toast -> local feed, not broadcast C.notice
         std::string msg = unlocked == 1
@@ -445,11 +564,77 @@ static void queue_local_part_unlock(int part_idx)
 {
     if (!cell_rivals_logic::is_valid_part_slot(part_idx))
         return;
+    g_relock_queue &= ~(1u << part_idx);
     g_unlock_queue |= (1u << part_idx);
     if (!g_unlock_scheduled && in_cell() && H) {
         g_unlock_scheduled = true;
         H->run_outside_frame(unlock_cell_parts_task, nullptr);
     }
+}
+
+static void queue_local_part_relock(int part_idx)
+{
+    if (!cell_rivals_logic::is_valid_part_slot(part_idx))
+        return;
+    g_unlock_queue &= ~(1u << part_idx);
+    g_relock_queue |= (1u << part_idx);
+    if (!g_unlock_scheduled && in_cell() && H) {
+        g_unlock_scheduled = true;
+        H->run_outside_frame(unlock_cell_parts_task, nullptr);
+    }
+}
+
+// Pass 2C #8: Apply exact Cell->Creature gVerbTable twin unlock/lock delta and leftover Cell DNA carryover
+// outside the D3D9 frame on Guest entry into Creature stage.
+static void apply_cell_carryover_task(void*)
+{
+    g_carryover_scheduled = false;
+    if (!is_guest() || !g_carryover_pending || g_carryover_applied)
+        return;
+    if (game::mode_id() != modes::kCreature || !game::avatar() || game::cinematic_playing())
+        return;
+    using namespace cell_rivals_logic;
+    void* nm = a_NounMgrGet ? skg::cdecl_call<void*>(a_NounMgrGet) : nullptr;
+    void* pl = (nm && a_NounMgrGetPlayer) ? skg::thiscall<void*>(a_NounMgrGetPlayer, nm) : nullptr;
+    void* items = (pl && skg::readable((const char*)pl + 0x10E8, 4)) ? skg::field<void*>(pl, 0x10E8) : nullptr;
+
+    size_t n_unlocked = 0, n_locked = 0;
+    if (items && a_CollectIsUnlocked && a_CollectUnlockPart && a_CollectLockItem) {
+        uint16_t cur_bits = 0;
+        for (size_t i = 0; i < kCellToCreatureTwinCount; i++) {
+            if (skg::thiscall<bool>(a_CollectIsUnlocked, items, kCellToCreatureTwins[i].creature_inst,
+                                    kCreaturePartGroup))
+                cur_bits |= (uint16_t)(1u << i);
+        }
+        std::vector<uint32_t> to_unlock, to_lock;
+        compute_creature_twin_deltas(g_carryover_msg.guest_parts_mask, cur_bits, to_unlock, to_lock);
+        for (uint32_t inst : to_unlock) {
+            skg::thiscall<bool>(a_CollectUnlockPart, items, inst, kCreaturePartGroup, 0);
+            n_unlocked++;
+        }
+        for (uint32_t inst : to_lock) {
+            skg::thiscall<void>(a_CollectLockItem, items, inst, kCreaturePartGroup);
+            n_locked++;
+        }
+        if ((n_unlocked > 0 || n_locked > 0) && a_CollectClearNew)
+            skg::thiscall<void>(a_CollectClearNew, items);
+    }
+
+    int32_t dna_delta = 0;
+    const float cur_dna = game::dna();
+    const float want_dna = compute_carryover_creature_dna(cur_dna, g_carryover_msg.guest_leftover_dna,
+                                                          g_carryover_msg.host_leftover_dna, &dna_delta);
+    if (dna_delta != 0 && std::isfinite(want_dna))
+        game::dna_set_raw(want_dna);
+
+    g_carryover_applied = true;
+    g_carryover_pending = false;
+    net::Writer aw;
+    write_cell_carryover_ack(aw, dna_delta);
+    rivals::send_faction_to(0, rivals::Stage::Cell, kSubCellCarryoverAck, aw);
+    H->log(M, SK_INFO,
+           "cell_rivals: applied Cell->Creature carryover: unlocked=%zu locked=%zu parts_mask=0x%04X dna=%.0f->%.0f (%+d)",
+           n_unlocked, n_locked, (unsigned)g_carryover_msg.guest_parts_mask, cur_dna, game::dna(), (int)dna_delta);
 }
 
 // ---- Physical meat drop on rival kill (host-authoritative) ----
@@ -650,7 +835,7 @@ static void on_rival_killed_host(uint8_t killer, uint8_t victim, const net::Vec3
 }
 
 // ---- Report lethal rival PvP kill (direct bite/spike/electric or poison cloud) for kill credit & meat drops ----
-void rivals_report_pvp_kill(uint8_t killer, const net::Vec3& pos, float scale, int victim_level)
+void rivals_report_pvp_kill(uint8_t killer, const net::Vec3& pos, float scale, int victim_level, uint8_t cause = 0)
 {
     if (!rivals_active() || !rivals::valid_player(killer) || !C.sess || !C.sess->connected())
         return;
@@ -667,6 +852,8 @@ void rivals_report_pvp_kill(uint8_t killer, const net::Vec3& pos, float scale, i
             (uint8_t)std::clamp(victim_level, 0, 16),
         };
         cell_rivals_logic::write_pvp_kill(w, km);
+        if (cause != cell_rivals_logic::kPvpKillCauseDirect)
+            w.u8(cause); // Pass 2C P2 #4: optional trailing kill cause (1 = poison cloud)
         rivals::send_faction_to(0, rivals::Stage::Cell, cell_rivals_logic::kSubPvpKill, w);
     }
 }
@@ -700,7 +887,16 @@ static void apply_rivals_pvp_damage(uint8_t attacker, int dmg, int type)
     // Lethal war PvP hit: drop physical meat on host and let victim die & respawn normally as in vanilla (no KO).
     rivals_report_pvp_kill(attacker, pos_of(a), world_scale(), F<int>(a, kLevel));
     F<int>(a, kHp) = 0;
-    h_KillCell(a, avatar_idx(), F<void*>(a, kRes), false, type, 0.f);
+    // Pass 2C P2 #1: pass attacker's puppet cell idx (0 fallback, never avatar_idx()) so 0x00E5C8E0 never logs suicide.
+    uint32_t att_idx = 0;
+    void* att_res = F<void*>(a, kRes);
+    if (attacker < 8) {
+        if (uint8_t* att = puppet_cell(attacker); att && skg::readable(att, kRes + 4)) {
+            att_idx = F<uint32_t>(att, 0);
+            att_res = F<void*>(att, kRes);
+        }
+    }
+    h_KillCell(a, cell_logic::kill_cell_attacker_idx(att_idx, avatar_idx()), att_res, false, type, 0.f);
 }
 
 // B10.2: show a clear rate-limited localized hint when a player tries to bite/attack a non-war rival in Cell Rivals.
@@ -853,7 +1049,8 @@ static int32_t deliver_payout_host(uint8_t pid)
 static void schedule_food_rollbacks()
 {
     food_in_step([] {
-        if (!is_guest() || !rivals_active() || !in_cell())
+        // VA-P0-05: AddFoodPoints crashes OOB when mAvatarCellIndex == 0.
+        if (!is_guest() || !rivals_active() || !in_cell() || !avatar())
             return;
         uint8_t* s = S();
         if (!s)
@@ -874,6 +1071,10 @@ static void schedule_food_rollbacks()
             }
             int32_t new_food = F<int32_t>(s, 0x1C);
             F<int32_t>(s, 0x20) = std::clamp(F<int32_t>(s, 0x20), 0, std::max(0, new_food));
+            if (new_food < 1000) {
+                F<int32_t>(s, 0x24) = 0;
+                F<int32_t>(s, 0x28) = 0;
+            }
             // BUG-1538 / BUG-1552: late food rollback cannot push Cell DNA below 0 (cap spent S+0x2C at DNAForFood)
             int cur_sp = F<int32_t>(s, 0x2C);
             set_spent_dna(cur_sp);
@@ -1011,8 +1212,9 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
             if (pm.plant > pm.food)
                 pm.plant = pm.food;
         }
-        // BUG-1603: keep a 45 s post-join restore window so a rejoining guest that reports its old local food BEFORE
-        // finishing the host save reload still gets its saved food & parts restored right after the save loads.
+        // BUG-1603 & Pass 2C #7: keep a 45 s post-join restore window so a rejoining guest that reports its old
+        // or Host-cloned save state gets its exact saved food, diet, spent DNA, and parts restored (including
+        // lowering food and re-locking Host-only parts when a trailing Guest rejoins a Host that is ahead).
         if (g_fix_cell_rejoin_progress && !pkey.empty()) {
             if (const auto* saved = g_saved_prog.begin_report(pkey, !rp.reported, rp.kills)) {
                 // BUG-1918: a guest can report before the save loads. Restart the restore window
@@ -1022,19 +1224,33 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
                     g_rejoin_window_until[from] = now + 45.0;
                     g_last_restore_tx[from] = -100.0;
                     rp.equal_restore = {};
+                    rp.exact_restore.reset();
                 }
-                uint16_t missing_parts = (uint16_t)(saved->parts_mask & ~pm.parts_mask);
+                const bool in_win = now <= g_rejoin_window_until[from];
+                const uint16_t saved_valid_parts = (uint16_t)(saved->parts_mask & kValidPartsMask);
+                const uint16_t pm_valid_parts = (uint16_t)(pm.parts_mask & kValidPartsMask);
+                const uint16_t missing_parts = (uint16_t)(saved_valid_parts & ~pm_valid_parts);
+                const uint16_t extra_parts = (uint16_t)(pm_valid_parts & ~saved_valid_parts);
                 auto sp_it = g_saved_spent.find(pkey);
+                std::optional<int32_t> saved_sp =
+                    (sp_it != g_saved_spent.end()) ? std::optional<int32_t>(sp_it->second) : std::nullopt;
                 // BUG-1910: the optional rollback receipt identifies a guest that reads guarded restores.
-                const bool equal = rp.rollback.supports_ack && sp_it != g_saved_spent.end() &&
-                                   rp.equal_restore.needed(first, *saved, pm, pm_spent, sp_it->second);
-                if (now <= g_rejoin_window_until[from] && (saved->food > pm.food || missing_parts != 0 || equal)) {
-                    int32_t target_food = std::max(saved->food, pm.food);
-                    uint16_t target_parts = (uint16_t)(saved->parts_mask | pm.parts_mask);
-                    int32_t target_plant = (saved->food >= pm.food) ? saved->plant : pm.plant;
-                    auto target_spent = pm_spent;
-                    if (saved->food >= pm.food && sp_it != g_saved_spent.end())
-                        target_spent = sp_it->second;
+                const bool equal = rp.rollback.supports_ack && saved_sp &&
+                                   rp.equal_restore.needed(first, *saved, pm, pm_spent, *saved_sp);
+                const bool exact = rp.rollback.supports_ack &&
+                                   rp.exact_restore.evaluate(first, in_win, rp.rollback.guest_world, *saved, pm,
+                                                             pm_spent, saved_sp);
+                if (exact || (in_win && (saved->food > pm.food || missing_parts != 0 || equal))) {
+                    const bool send_exact = should_send_exact_restore_flag(exact, saved->food, pm.food, missing_parts,
+                                                                           extra_parts, equal);
+                    int32_t target_food = exact ? saved->food : std::max(saved->food, pm.food);
+                    uint16_t target_parts = exact ? saved_valid_parts : (uint16_t)(saved_valid_parts | pm_valid_parts);
+                    int32_t target_plant = exact
+                                               ? (saved->plant >= 0 ? saved->plant
+                                                                    : (pm.plant >= 0 ? std::min(pm.plant, target_food) : 0))
+                                               : ((saved->food >= pm.food) ? saved->plant : pm.plant);
+                    auto target_spent = exact ? (saved_sp ? saved_sp : pm_spent)
+                                              : ((saved->food >= pm.food && saved_sp) ? saved_sp : pm_spent);
                     rp.food = target_food;
                     rp.dna = pm.dna;
                     rp.parts_mask = target_parts;
@@ -1048,21 +1264,28 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
                         g_last_restore_tx[from] = now;
                         net::Writer rw;
                         write_restore_progress(rw, {target_food, target_parts, target_plant});
-                        if (target_plant >= 0 && target_spent) {
+                        if (send_exact) {
                             write_progress_spent(rw, target_spent);
-                            if (rp.rollback.guest_world)
-                                rw.u32(rp.rollback.guest_world);
-                        }
-                        if (equal) {
-                            rw.u32((uint32_t)pm.plant);
-                            write_progress_spent(rw, pm_spent);
+                            rw.u32(rp.rollback.guest_world);
+                            rw.u8(kRestoreFlagExact);
+                        } else {
+                            if (target_plant >= 0 && target_spent) {
+                                write_progress_spent(rw, target_spent);
+                                if (rp.rollback.guest_world)
+                                    rw.u32(rp.rollback.guest_world);
+                            }
+                            if (equal) {
+                                rw.u32((uint32_t)pm.plant);
+                                write_progress_spent(rw, pm_spent);
+                            }
                         }
                         if (rivals::send_faction_to(from, rivals::Stage::Cell, kSubRestoreProgress, rw)) {
                             g_rv.rejoin_restores_sent++;
                             H->log(M, SK_INFO,
-                                   "cell_rivals: restoring rejoined guest %u (%s) progress food %d -> %d plant=%d spent=%d parts=0x%04X (BUG-1603/BUG-1706/BUG-1771)",
+                                   "cell_rivals: restoring rejoined guest %u (%s) progress food %d -> %d plant=%d spent=%d parts=0x%04X -> 0x%04X%s",
                                    (unsigned)from, pkey.c_str(), (int)pm.food, (int)target_food, (int)target_plant,
-                                   target_spent.value_or(-1), (unsigned)target_parts);
+                                   target_spent.value_or(-1), (unsigned)pm_valid_parts, (unsigned)target_parts,
+                                   send_exact ? " (exact)" : "");
                         }
                     }
                     if (!rivals::race_state().stage_finished && bar_is_full(rp.food) &&
@@ -1086,6 +1309,8 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
             if (rp.spent)
                 g_saved_spent[pkey] = *rp.spent;
         }
+        if (!pkey.empty())
+            g_carryover_ledger.record_guest(pkey, rp.parts_mask, rp.dna);
         if (changed) {
             g_host_prog_dirty[from] = true;
             push_player_progress_host(from);
@@ -1230,6 +1455,8 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
         PvpKillMsg km{};
         if (!read_pvp_kill(r, km) || km.killer == from)
             return;
+        // Pass 2C P2 #4: optional trailing cause byte (1 = poison cloud) from updated guests.
+        const uint8_t kill_cause = (r.left() >= 1) ? r.u8() : kPvpKillCauseDirect;
         if (!rivals::at_war(km.killer, from) || (km.killer != 0 && !net::is_player(*C.sess, km.killer))) {
             g_rv.pvp_blocked++;
             return;
@@ -1261,7 +1488,27 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
                 });
             }
         }
+        // Pass 2C P2 #4: accept verified poison-cloud kills when Host is in Cell Editor (!in_cell()) or
+        // scale-diverged from the victim (g_solo) so Guest-vs-Guest poison kills & meat relay still work.
+        bool away_poison_ok = false;
         if (!recent_hit && !vic_dead_or_dying && !near_killer_cloud) {
+            const bool host_in_cell = in_cell();
+            const bool host_scale_div = host_in_cell && rivals_pair_scale_diverged(from, 0, km.scale);
+            const bool killer_in_cell =
+                (km.killer == 0)
+                    ? (game::mode_id() == modes::kCell || game::mode_id() == modes::kEditor)
+                    : (coop_core::peer_mode(km.killer) == modes::kCell && !own_world::peer_elsewhere(km.killer));
+            const bool victim_in_cell = (coop_core::peer_mode(from) == modes::kCell);
+            const bool kv_scale_div = rivals_pair_scale_diverged(from, km.killer, km.scale);
+            uint16_t killer_parts = g_rp[km.killer].reported ? g_rp[km.killer].parts_mask : 0u;
+            if (km.killer == 0 && killer_parts == 0) {
+                if (int* st = part_states())
+                    killer_parts = mask_from_states(st);
+            }
+            away_poison_ok = allow_pvp_kill_away_poison(kill_cause, host_in_cell, host_scale_div, km.killer, from,
+                                                        killer_in_cell, victim_in_cell, kv_scale_div, killer_parts);
+        }
+        if (!recent_hit && !vic_dead_or_dying && !near_killer_cloud && !away_poison_ok) {
             g_rv.pvp_blocked++;
             trace::ev("pvp", "rivals kill refused", "victim %u claimed kill by %u without recent hit or death",
                       (unsigned)from, (unsigned)km.killer);
@@ -1286,8 +1533,10 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
         return;
     }
     if (subkind == kSubPvpMeat) {
-        // BUG-1649 / BUG-1807 (GD-24): guest running its own local pool spawns rival PvP kill meat locally
-        if (!is_guest() || from != 0 || !rivals_active() || !g_solo || !in_cell() || !avatar())
+        // BUG-1649 / BUG-1807 (GD-24) / Pass 2C P2 #4: Host only relays kSubPvpMeat when Host did not spawn chunks
+        // in the shared pool (Host in Editor or scale-diverged) or this guest is in a diverged local pool.
+        // Drop the stale !g_solo gate so kills during brief Host editor visits (before g_solo engages) still drop meat.
+        if (!is_guest() || from != 0 || !rivals_active() || !in_cell() || !avatar())
             return;
         PvpKillMsg km{};
         if (!read_pvp_kill(r, km))
@@ -1381,13 +1630,62 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
             return;
         // BUG-1771 (EARLY-02): optional trailing spent DNA (backwards-compat with older Host)
         auto rm_spent = read_progress_spent(r);
-        // Updated hosts echo the recipient's world before the optional eight-byte equal-total guard.
-        if ((r.left() == 4 || r.left() == 12) && r.u32() != world_id::tracker().cur.serial)
-            return;
+        // Updated hosts echo the recipient's world before either a 1-byte exact flag (left==5) or the
+        // 8-byte equal-total guard (left==12).
+        bool exact_restore = false;
+        const uint32_t cur_world = world_id::tracker().cur.serial;
+        if (r.left() == 4 || r.left() == 5 || r.left() == 12) {
+            uint32_t target_world = r.u32();
+            if (target_world != 0 && cur_world != 0 && target_world != cur_world)
+                return;
+            if (r.left() == 1)
+                exact_restore = (r.u8() & kRestoreFlagExact) != 0;
+        }
         ProgressMsg cur{};
         if (!read_local_progress(cur))
             return;
         bool restored = false;
+        if (exact_restore) {
+            // Pass 2C #7: apply exact rejoin restore at most once per loaded world (can lower food and re-lock parts).
+            if (cur_world != 0 && g_exact_restore_applied_world == cur_world)
+                return;
+            int cur_sp = 0;
+            bool have_sp = spent_dna(cur_sp);
+            const bool need_food = exact_restore_needs_food(rm, cur, rm_spent, have_sp, cur_sp);
+            const bool food_ok = !need_food || set_food_and_spent(rm.food, rm_spent, rm.plant);
+            // Do not latch cur_world or queue part unlocks/relocks if set_food_and_spent() failed on a transient
+            // `!avatar()` spawn/respawn frame, so Host's next retry applies cleanly once avatar() is live.
+            if (!should_latch_exact_restore_world(need_food, food_ok))
+                return;
+            if (need_food)
+                restored = true;
+            g_exact_restore_applied_world = cur_world;
+            const uint16_t target_mask = (uint16_t)(rm.parts_mask & kValidPartsMask);
+            const uint16_t cur_mask = (uint16_t)(cur.parts_mask & kValidPartsMask);
+            const uint16_t missing = (uint16_t)(target_mask & ~cur_mask);
+            const uint16_t extra = (uint16_t)(cur_mask & ~target_mask);
+            for (int idx = 0; idx < kCellParts; idx++) {
+                if (extra & (uint16_t)(1u << idx)) {
+                    queue_local_part_relock(idx);
+                    restored = true;
+                }
+                if (missing & (uint16_t)(1u << idx)) {
+                    queue_local_part_unlock(idx);
+                    restored = true;
+                }
+            }
+            if (restored) {
+                g_sent_prog_once = false;
+                g_rv.rejoin_restores_applied++;
+                H->log(M, SK_INFO,
+                       "cell_rivals: exact rejoin restore applied: food %d -> %d, parts 0x%04X -> 0x%04X (Pass 2C #7)",
+                       (int)cur.food, (int)rm.food, (unsigned)cur_mask, (unsigned)target_mask);
+                char nb[128];
+                snprintf(nb, sizeof nb, "Cell Rivals progress restored (%d/1000)", (int)rm.food);
+                coop_core::feed(nb);
+            }
+            return;
+        }
         if (r.left()) {
             int cur_sp = 0;
             if (rm_spent && spent_dna(cur_sp) && rm.matches_report(r, cur, cur_sp))
@@ -1416,6 +1714,38 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
             char nb[128];
             snprintf(nb, sizeof nb, "Cell Rivals progress restored (%d/1000)", (int)std::max(cur.food, rm.food));
             coop_core::feed(nb);
+        }
+        return;
+    }
+    if (subkind == kSubCellCarryover) {
+        if (!is_guest() || from != 0)
+            return;
+        CellCarryoverMsg cm{};
+        if (!read_cell_carryover(r, cm))
+            return;
+        if (g_carryover_applied) {
+            int32_t delta = cm.guest_leftover_dna - cm.host_leftover_dna;
+            net::Writer aw;
+            write_cell_carryover_ack(aw, delta);
+            rivals::send_faction_to(0, rivals::Stage::Cell, kSubCellCarryoverAck, aw);
+            return;
+        }
+        g_carryover_msg = cm;
+        g_carryover_pending = true;
+        return;
+    }
+    if (subkind == kSubCellCarryoverAck) {
+        if (!is_host() || from == 0 || !rivals::valid_player(from))
+            return;
+        int32_t dna_delta = 0;
+        if (!read_cell_carryover_ack(r, dna_delta))
+            return;
+        const std::string pkey = cell_player_key(from);
+        if (g_carryover_ledger.ack(from, pkey)) {
+            if (dna_delta > 0)
+                coop_core::dna_credit_guest_bonus(from, (float)dna_delta);
+            H->log(M, SK_INFO, "cell_rivals: player %u (%s) ACKed Cell->Creature carryover (dna_delta=%+d)",
+                   (unsigned)from, pkey.c_str(), (int)dna_delta);
         }
         return;
     }
@@ -1488,7 +1818,11 @@ static void on_cell_draft_pick(uint8_t actor, uint32_t item_id, uint8_t /*kind*/
            cell_rivals_logic::part_desc(granted).name);
     if (actor == 0) {
         queue_local_part_unlock(granted);
+        g_carryover_ledger.record_host((uint16_t)(g_rp[0].parts_mask | (1u << granted)), g_rp[0].dna);
     } else {
+        std::string pkey = !g_slot_key[actor].empty() ? g_slot_key[actor] : cell_player_key(actor);
+        if (!pkey.empty())
+            g_carryover_ledger.add_guest_part(pkey, granted);
         net::Writer w;
         cell_rivals_logic::write_draft_apply(w, {cell_rivals_logic::kDraftOpUnlockPart, (uint32_t)granted});
         if (rivals::send_faction_to(actor, rivals::Stage::Cell, wire::rivals_faction::SK_DRAFT_APPLY, w))
@@ -1543,6 +1877,13 @@ static std::vector<rivals::UiRow> on_cell_extra_ui_rows()
 void rivals_init()
 {
     a_CellCollect_rivals = H ? H->sym("Simulator::Cell::CollectPart") : 0;
+    a_SyncCellCollectables = resolve_sync_cell_collectables();
+    a_NounMgrGet = H ? H->sym("Simulator::cGameNounManager::Get") : 0;
+    a_NounMgrGetPlayer = H ? H->sym("SporeCoop::cGameNounManager_GetPlayer") : 0;
+    a_CollectIsUnlocked = H ? H->sym("Simulator::cCollectableItems::IsUnlocked") : 0;
+    a_CollectUnlockPart = H ? H->sym("Simulator::cCollectableItems::UnlockPart") : 0;
+    a_CollectLockItem = resolve_collect_lock_item();
+    a_CollectClearNew = resolve_collect_clear_new();
     rivals::register_faction_handler(rivals::Stage::Cell, on_faction_message);
     rivals::register_npc_influence_callback(
         rivals::Stage::Cell,
@@ -1565,6 +1906,7 @@ void rivals_on_player_leave(int id)
         if (is_host()) {
             capture_pending_payout_host((uint8_t)id);
             g_payout_ledger.on_slot_disconnect((uint8_t)id);
+            g_carryover_ledger.on_slot_disconnect((uint8_t)id);
         }
         if (g_fix_cell_rejoin_progress && g_rp[id].reported) {
             std::string pkey = !g_slot_key[id].empty() ? g_slot_key[id] : cell_player_key((uint8_t)id);
@@ -1605,13 +1947,37 @@ void rivals_tick(double now)
             capture_pending_payout_host(pid);
     }
 
-    // Deliver / apply escalating next-stage Creature DNA payout upon entering Creature stage
+    // Deliver / apply Cell->Creature carryover (parts + leftover Cell DNA) and escalating draft payout
     if (game::mode_id() == modes::kCreature && game::avatar() && !game::cinematic_playing()) {
-        if (is_host() && !rivals::draft_state().active) {
-            for (uint8_t pid = 0; pid < rivals::kMaxPlayers; pid++)
-                deliver_payout_host(pid);
+        if (is_host()) {
+            if (!rivals::draft_state().active) {
+                for (uint8_t pid = 0; pid < rivals::kMaxPlayers; pid++)
+                    deliver_payout_host(pid);
+            }
+            for (const auto& pl : C.sess->players()) {
+                if (pl.id == 0 || !rivals::valid_player(pl.id))
+                    continue;
+                std::string pkey = cell_player_key(pl.id);
+                cell_rivals_logic::CellCarryoverMsg cm{};
+                if (g_carryover_ledger.peek_delivery(pl.id, pkey, cm)) {
+                    net::Writer cw;
+                    cell_rivals_logic::write_cell_carryover(cw, cm);
+                    if (rivals::send_faction_to(pl.id, rivals::Stage::Cell, cell_rivals_logic::kSubCellCarryover, cw)) {
+                        g_carryover_ledger.mark_sent(pl.id, pkey);
+                        H->log(M, SK_INFO,
+                               "cell_rivals: sent Cell->Creature carryover to player %u (%s): parts=0x%04X (host=0x%04X) dna=%d (host=%d)",
+                               (unsigned)pl.id, pkey.c_str(), (unsigned)cm.guest_parts_mask,
+                               (unsigned)cm.host_parts_mask, (int)cm.guest_leftover_dna, (int)cm.host_leftover_dna);
+                    }
+                }
+            }
         }
-        if (g_queued_creature_dna > 0 && (!is_guest() || own_progress::guest_synced())) {
+        if (is_guest() && g_carryover_pending && !g_carryover_scheduled && !g_carryover_applied &&
+            own_progress::guest_synced()) {
+            g_carryover_scheduled = true;
+            H->run_outside_frame(apply_cell_carryover_task, nullptr);
+        }
+        if (g_queued_creature_dna > 0 && (!is_guest() || (own_progress::guest_synced() && !g_carryover_pending))) {
             int32_t amt = g_queued_creature_dna;
             g_queued_creature_dna = 0;
             game::dna_set_raw(game::dna() + (float)amt);
@@ -1639,7 +2005,7 @@ void rivals_tick(double now)
     if (!in_cell() || !avatar())
         return;
 
-    if (g_unlock_queue != 0 && !g_unlock_scheduled) {
+    if ((g_unlock_queue != 0 || g_relock_queue != 0) && !g_unlock_scheduled) {
         g_unlock_scheduled = true;
         H->run_outside_frame(unlock_cell_parts_task, nullptr);
     }
@@ -1665,6 +2031,7 @@ void rivals_tick(double now)
                 rp0.reported = true;
                 g_host_prog_dirty[0] = true;
             }
+            g_carryover_ledger.record_host((uint16_t)(rp0.parts_mask | g_unlock_queue), rp0.dna);
         }
 
         // BUG-1552 / BUG-1807 (GD-53): if a guest won Cell first and both catch-up AND draft have completely finished

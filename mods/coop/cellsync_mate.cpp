@@ -107,6 +107,80 @@ bool mate_copy_refuse(const uint8_t* c)
     return true;
 }
 
+static bool is_mirror_mate_cell(uint8_t* c)
+{
+    if (!c || !is_guest() || g_solo || g_mirrors.empty() || !skg::readable(c, 4))
+        return false;
+    auto it = g_host_of.find(F<uint32_t>(c, 0));
+    if (it == g_host_of.end())
+        return false;
+    auto mit = g_mirrors.find(it->second);
+    return mit != g_mirrors.end() && mit->second.mate;
+}
+
+static uint8_t* guest_mate_mirror_of(int pid)
+{
+    if (!is_guest() || g_solo || g_mirrors.empty())
+        return nullptr;
+    uint8_t* pc = puppet_cell(pid);
+    const uint32_t want_key = (pc && skg::readable(pc, kModelKey + 4)) ? F<uint32_t>(pc, kModelKey) : 0u;
+    const net::Vec3 ppos = pc ? pos_of(pc) : net::Vec3{};
+    uint8_t* best_match = nullptr;
+    float best_dist = 1e30f;
+    uint8_t* sole_mate = nullptr;
+    int mate_count = 0;
+    for (const auto& [hidx, m] : g_mirrors) {
+        if (!m.mate || !m.local)
+            continue;
+        uint8_t* mc = modes::cell_at(m.local);
+        if (!mc || !skg::readable(mc, 0x24C) || F<uint8_t>(mc, kDead) || F<uint8_t>(mc, kDying))
+            continue;
+        mate_count++;
+        sole_mate = mc;
+        if (want_key != 0 && F<uint32_t>(mc, kModelKey) == want_key) {
+            float d = pc ? net::dist(pos_of(mc), ppos) : 0.f;
+            if (!best_match || (std::isfinite(d) && d < best_dist)) {
+                best_match = mc;
+                best_dist = std::isfinite(d) ? d : best_dist;
+            }
+        }
+    }
+    if (best_match)
+        return best_match;
+    return (mate_count == 1 && want_key == 0) ? sole_mate : nullptr;
+}
+
+// VA-P1-12: UpdateCallWave (verified EP1 0x00E63BF0) chooses "cell_call_mate" and clamps the wave onto
+// the screen-edge ellipse (0x00E5BD30) whenever *pCell != G->mAvatarCellIndex. Temporarily alias
+// G->mAvatarCellIndex for partner puppets, Host mate copies, and Guest mate mirrors so partner call waves
+// render at world position without hijacking the local player's screen edge (local own mate stays clamped).
+UpdateCallWave_t o_UpdateCallWave;
+void SK_CDECL h_UpdateCallWave(uint8_t* pCell, int effKind, int* pEffect, uint16_t* xform, uint8_t create)
+{
+    if (!o_UpdateCallWave)
+        return;
+    uint8_t* g = in_cell() ? G() : nullptr;
+    const bool is_pup = pCell && modes::cell_is_puppet(pCell);
+    const bool is_mcopy = pCell && mate_copy_cell(pCell);
+    const bool is_mmir = pCell && is_mirror_mate_cell(pCell);
+    if (g && pCell && skg::readable(g + 0x411C, 4) && skg::readable(pCell, 4) &&
+        cell_logic::should_alias_call_wave_as_avatar(true, create != 0, is_pup, is_mcopy, is_mmir)) {
+        const uint32_t saved_av = F<uint32_t>(g, 0x411C);
+        const uint32_t cid = F<uint32_t>(pCell, 0);
+        const bool use_ledger = game::lend_ledger_on();
+        size_t mark = 0;
+        if (use_ledger)
+            mark = game::swap_open(game::swap_undo_u32, g + 0x411C, (uintptr_t)saved_av, "cell call wave avatar");
+        F<uint32_t>(g, 0x411C) = cid;
+        o_UpdateCallWave(pCell, effKind, pEffect, xform, create);
+        F<uint32_t>(g, 0x411C) = saved_av;
+        if (use_ledger)
+            game::swap_close(mark, 1);
+        return;
+    }
+    o_UpdateCallWave(pCell, effKind, pEffect, xform, create);
+}
+
 static void play_partner_call_wave(int pid)
 {
     if (!in_cell())
@@ -125,14 +199,17 @@ static void play_partner_call_wave(int pid)
         if (uint32_t midx = mate_copy_of(pid))
             if (uint8_t* mc = modes::cell_at(midx))
                 F<uint8_t>(mc, 0x18B) = 1;
+    } else if (uint8_t* mc = guest_mate_mirror_of(pid)) {
+        if (F<uint32_t>(mc, 0x248) != 0)
+            F<uint8_t>(mc, 0x18B) = 1;
     }
     if (H)
         g_call_waves[pid] = cell_logic::MatingCallWave::start(H->time_seconds(), anim_dur);
 }
 
-// P0-05 & P0-06: re-assert Host mate copy kAiLock (+0x16C) and active mating call heart wave flags
-// (+0x18B for 4 s caller / 8 s mate, +0x18C = 0x43 during call anim) right after FUN_00e59e80 zeroes
-// [cell+0x16C..+0x1AF], before CellUpdateAnimation and SP::sUpdateGfx read them.
+// P0-05, P0-06 & VA-P1-12: re-assert Host mate copy kAiLock (+0x16C) and active mating call heart wave flags
+// (+0x18B for 4 s caller / 8 s mate on both Host mate copies and Guest mate mirrors, +0x18C = 0x43 during call
+// anim) right after FUN_00e59e80 zeroes [cell+0x16C..+0x1AF], before CellUpdateAnimation and SP::sUpdateGfx read them.
 void mate_reassert_frame_flags(double now)
 {
     if (!in_cell())
@@ -162,13 +239,17 @@ void mate_reassert_frame_flags(double now)
                     F<int>(pc, 0x18C) = 0x43;
             }
         }
-        if (w.mate_wave_active(now) && is_host()) {
-            if (uint32_t midx = mate_copy_of(pid)) {
-                if (uint8_t* mc = modes::cell_at(midx);
-                    mc && skg::readable(mc, 0x24C) && F<uint32_t>(mc, 0x248) != 0 &&
-                    !F<uint8_t>(mc, kDead) && !F<uint8_t>(mc, kDying))
-                    F<uint8_t>(mc, 0x18B) = 1;
+        if (w.mate_wave_active(now)) {
+            uint8_t* mc = nullptr;
+            if (is_host()) {
+                if (uint32_t midx = mate_copy_of(pid))
+                    mc = modes::cell_at(midx);
+            } else {
+                mc = guest_mate_mirror_of(pid);
             }
+            if (mc && skg::readable(mc, 0x24C) && F<uint32_t>(mc, 0x248) != 0 &&
+                !F<uint8_t>(mc, kDead) && !F<uint8_t>(mc, kDying))
+                F<uint8_t>(mc, 0x18B) = 1;
         }
         ++it;
     }
@@ -303,6 +384,12 @@ void mate_in(int from, net::Reader& r)
                 return;
             skg::cdecl_call<void>(a_EpicWeakPart, pc, vic, part_a, part_b, normal);
         } else if (sub_kind == 0x15 && a_SpecialGrab) {
+            // VA-P2-05: match EP1 0x00E59E50 validation before invoking a_SpecialGrab.
+            if (!a_GetSpecialRes)
+                return;
+            void* res15 = skg::cdecl_call<void*>(a_GetSpecialRes, 0x15);
+            if (!cell_logic::special_grab_valid(vres, res15))
+                return;
             skg::cdecl_call<bool>(a_SpecialGrab, pc, vic, part_a);
         }
         return;

@@ -84,6 +84,13 @@ static void cell()
     CHECK(b.spent("s:a", W, 12, &made) == 12 && made); // first sight: the host's count
     CHECK(b.spend_cell("s:a", W, 6, 99) == 18);         // its own editor spent 6
     CHECK(b.spent("s:a", W, 40) == 18);                 // the host's own spends are not the guest's
+    // Pass 2C #10: Cell editor part-sale refunds (d < 0) reduce spent below 0 down to kMinCellSpent
+    CHECK(b.spend_cell("s:a", W, -33, 40) == -15);
+    CHECK(b.spent("s:a", W, 40) == -15);
+    CHECK(b.spend_cell("s:a", W, -1000, 40) == (int)dna_own::kMinCellSpent); // bounded floor
+    // First sight also preserves a negative host_spent refund (clamped to kMinCellSpent)
+    CHECK(b.spent("s:b", W, -25, &made) == -25 && made);
+    CHECK(b.spent("s:c", W, -9999, &made) == (int)dna_own::kMinCellSpent && made);
     CHECK(b.spent("s:a", W + 1, 3, &made) == 3 && made);
 }
 
@@ -98,6 +105,11 @@ static void record()
     CHECK(dna_own::decode(d, y));
     CHECK(y.creature.world == 0xAABBCCDD && near(y.creature.value, 123.5f) && y.cell.world == 0x11 &&
           near(y.cell.value, 42));
+    // Pass 2C #10: bounded negative Cell spent persists cleanly through encode/decode
+    x.cell = {0x22, -45};
+    CHECK(dna_own::decode(dna_own::encode(x), y) && y.cell.world == 0x22 && near(y.cell.value, -45));
+    x.cell = {0x22, dna_own::kMinCellSpent - 1.f};
+    CHECK(!dna_own::decode(dna_own::encode(x), y)); // below refund floor rejected
     d.pop_back();
     CHECK(!dna_own::decode(d, y)); // cut: not taken
     dna_own::Wallet bad;

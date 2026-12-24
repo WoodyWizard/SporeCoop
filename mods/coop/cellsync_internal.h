@@ -51,13 +51,15 @@ inline void center_active_box_on_point(float vb[6], const float pos[3])
     }
 }
 
-// P1-09: Protect peer-needed or partner-visible type-6 part tokens from mGoldenCell (G+0x516C) mutual eviction.
+// P1-09 & VA-P1-10: Protect Host peer-needed/partner-visible and Guest simultaneous type-6 part tokens
+// from mGoldenCell (G+0x516C) mutual eviction.
 inline bool should_protect_golden_in_soft_lod(uint32_t cell_id, uint32_t golden_id, bool cell_peer_needed,
                                               bool golden_peer_needed, bool cell_in_partner_view,
-                                              bool golden_in_partner_view)
+                                              bool golden_in_partner_view, bool guest_part_token = false)
 {
     return golden_id != 0 && golden_id != cell_id &&
-           (cell_peer_needed || golden_peer_needed || cell_in_partner_view || golden_in_partner_view);
+           (guest_part_token || cell_peer_needed || golden_peer_needed ||
+            cell_in_partner_view || golden_in_partner_view);
 }
 
 // P1-10: Cell_PlayHurtAudio (EP1 0x00E59010) switch handles only 1..5; remap chunk PvP dmg_type 6 -> 4.
@@ -242,6 +244,7 @@ struct Mirror {
 
 struct FoodTx {
     int32_t food = -1, plant = -1;
+    int32_t extra_plant = -1, extra_meat = -1;
     uint32_t ack = 0;
     double at = 0;
 };
@@ -275,6 +278,9 @@ using Zap_t = void(SK_CDECL*)(uint8_t*, uint32_t, uint32_t*);
 using Chunk_t = void(SK_CDECL*)(uint32_t, uint32_t, uint32_t, uint32_t, float);
 using KillCell_t = bool(SK_CDECL*)(uint8_t*, uint32_t, void*, bool, int, float);
 using Break_t = void(SK_CDECL*)(uint8_t*, uint8_t*, float);
+using Spike_t = bool(SK_CDECL*)(uint8_t*, float);
+using CreateLeakAttachment_t = uint32_t(SK_CDECL*)(uint8_t*, const float*, uint32_t, void*, int);
+using UpdateCallWave_t = void(SK_CDECL*)(uint8_t*, int, int*, uint16_t*, uint8_t);
 
 // tests (BUG-1064): `coop.pool areas mark` marks the cells in the host's visible box and in the same box round each
 // partner's cell (area 0: the host, k: partner k); `coop.pool areas` tells per area how many are gone and which
@@ -409,7 +415,7 @@ bool mate_copy_cell(const uint8_t* c);   // host/guest (BUG-1432, BUG-1649): c i
 bool mate_copy_refuse(const uint8_t* c); // the same, counted as an attack on it refused
 void mate_send_call_wave();              // BUG-1656: broadcast mating call heart wave anim to partners
 void mate_reassert_frame_flags(double now); // P0-06: re-assert active +0x18B/+0x18C after FUN_00e59e80 wipe
-bool on_cell_step_ai_pre(uint8_t* c);       // P0-05: FUN_00e7a190 pre-hook (mate copy skip, mirror kAiLock)
+uint8_t on_cell_step_ai_pre(uint8_t* c); // P0-05 / VA-P1-08 / VA-P1-09: 0=normal, 1=skip, 2=avatar FF scope
 void send_cell_interact(uint8_t sub_kind, uint32_t hidx, uint32_t part_a, uint32_t part_b,
                         const float hit_pos[3], const float normal[3]); // BUG-1656: relay kinds 0x06/0x14/0x15
 extern bool g_fix_goldie_keep; // BUG-1248
@@ -589,6 +595,11 @@ extern int g_stack_frames;
 extern Pair_t o_Pair;
 extern Bite_t o_Bite;
 bool SK_CDECL h_Bite(uint32_t att, uint32_t vic, void* p, void* d, int x, float dt);
+extern Spike_t o_Spike;
+bool SK_CDECL h_Spike(uint8_t* msg, float dt);
+extern CreateLeakAttachment_t o_CreateLeakAttachment;
+uint32_t SK_CDECL h_CreateLeakAttachment(uint8_t* vic, const float* pos, uint32_t src_lvl, void* res, int attach_idx);
+extern uintptr_t a_LevelOfFood;
 extern bool g_fix_guest_hit_game;
 extern uint32_t g_guest_attack_types[8];
 extern GetDamage_t o_GetDamage;
@@ -724,7 +735,7 @@ void kin_pop_leave();
 void kin_before_pass();
 std::string kin_report(float r);
 
-// BUG-0899 (cellsync_combat.cpp): Cell friendly fire
+// BUG-0899 & VA-P1-09 (cellsync_combat.cpp): Cell friendly fire (scoped depth counter, never global)
 extern bool g_fix_cell_ff;
 bool cell_ff_on();
 bool can_pvp_hurt(int target_id);
@@ -734,6 +745,10 @@ bool send_pvp_hit(int target_id, int dmg, int type);
 void pvp_reset();
 void cell_ff_install_hook();
 std::string cell_ff_status();
+
+// VA-P1-12 (cellsync_mate.cpp): UpdateCallWave (EP1 0x00E63BF0) hook
+extern UpdateCallWave_t o_UpdateCallWave;
+void SK_CDECL h_UpdateCallWave(uint8_t* pCell, int effKind, int* pEffect, uint16_t* xform, uint8_t create);
 
 // WP-R2 (BUG-1546, cell_rivals.cpp): Cell stage Rivals mode
 extern bool g_fix_cell_rivals;

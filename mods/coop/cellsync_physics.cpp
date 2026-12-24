@@ -370,11 +370,14 @@ static bool cell_has_poison_part(uint8_t* c)
 
 int SK_CDECL h_SoftLod(uint8_t* c, void* res)
 {
-    const bool host_cell = in_cell() && is_host() && c && res && skg::readable(res, 0xBC);
-    const int cell_type = host_cell ? F<int>(res, 0xB4) : -1;
+    const bool any_cell = in_cell() && c && res && skg::readable(res, 0xBC);
+    const bool host_cell = any_cell && is_host();
+    const bool guest_cell = any_cell && is_guest();
+    const int cell_type = any_cell ? F<int>(res, 0xB4) : -1;
     // BUG-1822: in Cell Rivals on Host, preserve type-6 part tokens whose unlockType a connected Guest still lacks.
-    const bool is_part = host_cell && cell_type == 6;
-    PeerPartsUnlockMaskScope peer_parts_scope(is_part);
+    const bool is_host_part = host_cell && cell_type == 6;
+    const bool is_any_part = (host_cell || guest_cell) && cell_type == 6;
+    PeerPartsUnlockMaskScope peer_parts_scope(is_host_part);
 
     // P1-08: exempt off-screen partner puppets, partner-visible poison clouds (cellType == 5), and partner-visible
     // poison-capable NPCs from Host ActiveBox GFX strip (0x00E66010) and type-5 cull (0x00E78C25).
@@ -409,25 +412,32 @@ int SK_CDECL h_SoftLod(uint8_t* c, void* res)
         }
     }
 
-    // P1-09: protect peer-needed and partner-visible type-6 part tokens from mGoldenCell (G+0x516C) mutual eviction
-    // at EP1 0x00E78C67..0x00E78CD6 by temporarily aliasing G+0x516C to c->mId across o_SoftLod.
-    uint8_t* g = is_part ? G() : nullptr;
+    // P1-09 & VA-P1-10: protect Host peer-needed/partner-visible and Guest simultaneous type-6 part tokens from
+    // mGoldenCell (G+0x516C) mutual eviction at EP1 0x00E78C67..0x00E78CD6 by temporarily aliasing G+0x516C to
+    // c->mId across o_SoftLod.
+    uint8_t* g = is_any_part ? G() : nullptr;
     uint32_t saved_golden = 0;
     bool swapped_golden = false;
     if (g && skg::readable(g + 0x516C, 4) && skg::readable(c, 4)) {
         const uint32_t cid = F<uint32_t>(c, 0);
         const uint32_t cur_golden = F<uint32_t>(g, 0x516C);
         if (cur_golden != 0 && cur_golden != cid) {
-            const uint16_t peer_mask = rivals_peer_needed_parts_mask();
-            const int c_unlock = F<int>(res, 0xB8);
-            const bool c_peer = peer_mask != 0 && c_unlock >= 1 && c_unlock < 13 && ((peer_mask & (1u << c_unlock)) != 0);
-            uint8_t* gc = modes::cell_at(cur_golden);
-            int g_unlock = 0;
-            const bool g_peer = gc && peer_mask != 0 && res_part_unlock(gc, &g_unlock) &&
-                                g_unlock >= 1 && g_unlock < 13 && ((peer_mask & (1u << g_unlock)) != 0);
-            const bool c_pv = in_partner_view(c);
-            const bool g_pv = gc && in_partner_view(gc);
-            if (should_protect_golden_in_soft_lod(cid, cur_golden, c_peer, g_peer, c_pv, g_pv)) {
+            bool c_peer = false;
+            bool g_peer = false;
+            bool c_pv = false;
+            bool g_pv = false;
+            if (host_cell) {
+                const uint16_t peer_mask = rivals_peer_needed_parts_mask();
+                const int c_unlock = F<int>(res, 0xB8);
+                c_peer = peer_mask != 0 && c_unlock >= 1 && c_unlock < 13 && ((peer_mask & (1u << c_unlock)) != 0);
+                uint8_t* gc = modes::cell_at(cur_golden);
+                int g_unlock = 0;
+                g_peer = gc && peer_mask != 0 && res_part_unlock(gc, &g_unlock) &&
+                         g_unlock >= 1 && g_unlock < 13 && ((peer_mask & (1u << g_unlock)) != 0);
+                c_pv = in_partner_view(c);
+                g_pv = gc && in_partner_view(gc);
+            }
+            if (should_protect_golden_in_soft_lod(cid, cur_golden, c_peer, g_peer, c_pv, g_pv, guest_cell)) {
                 saved_golden = cur_golden;
                 F<uint32_t>(g, 0x516C) = cid;
                 swapped_golden = true;
