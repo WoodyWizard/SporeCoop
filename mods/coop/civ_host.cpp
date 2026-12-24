@@ -1330,8 +1330,12 @@ void host_tick(double now)
         it = (!g_hvr.has(it->first) || now - it->second.born_at > kHvBirthGrace) ? g_hv_born.erase(it) : std::next(it);
     if (roster_changed && g_store_fix) // E1 (BUG-1153): a claimed vehicle goes to its player, or the host holds it
         hv_each([&](const HvRef& x) {
-            if (auto it = g_veh_claim.find(x.v); it != g_veh_claim.end())
+            if (auto it = g_veh_claim.find(x.v); it != g_veh_claim.end()) {
+                uint8_t prev = x.h->owner;
                 x.h->owner = claims::holder(it->second, present_id, C.sess->my_id());
+                if (prev != x.h->owner && !civ_rivals::active())
+                    sync_vehicle_roster_owner_change(x.v, prev, x.h->owner);
+            }
         });
     if (roster_changed)
         hv_each([&](const HvRef& x) {
@@ -1342,7 +1346,10 @@ void host_tick(double now)
             nearest_player_city(veh_pos(x.v), &nearest);
             if (!civlogic::orphan_owner(hv.owner, players, nearest, owner))
                 return;
+            uint8_t prev = hv.owner;
             hv.owner = owner;
+            if (prev != hv.owner && !civ_rivals::active())
+                sync_vehicle_roster_owner_change(x.v, prev, hv.owner);
             g_n.orphans_given++;
         });
     for (void* v : vehicles) {
@@ -1856,7 +1863,11 @@ void host_command(uint8_t from, net::Reader& r)
             uint16_t id = r.u16();
             if (what == 0) {
                 if (void* v = own_vehicle(id)) {
-                    hv_find(v).h->owner = to; // (own_vehicle found its entry)
+                    HvRef hr = hv_find(v);
+                    uint8_t prev = hr.h->owner;
+                    hr.h->owner = to; // (own_vehicle found its entry)
+                    if (prev != to)
+                        sync_vehicle_roster_owner_change(v, prev, to);
                     if (g_store_fix && !store::key_of(to).empty())
                         g_veh_claim[v] = store::key_of(to); // E1: the receiver's from now on
                     given++;
@@ -2096,8 +2107,12 @@ void host_command(uint8_t from, net::Reader& r)
                 return reject();
             }
         }
-        // BUG-1723: CMD_BUYCITY ignores client-supplied price; verify CanBuyCity and compute GetBuyPrice on Host.
+        // BUG-1723 / pass2 (#278 #13): Verify CanBuyCity & GetBuyPrice on Host, validate wire_price against
+        // Spore's 5 discrete bid tiers (32k/24k/16k/8k/4k) & acceptance floor, charge validated price, and
+        // record BuyCityUnder (0x0526E50A) / BuyCityOver (0x0526E4F5) diplomacy events on Host.
         float real_price = 0.0f;
+        civ_rivals_logic::BuyCityBidResult buy_bid{};
+        uint32_t prev_owner_pol = pol_of(city);
         if (kind == 6) {
             if (!a_CanBuyCity || !a_GetBuyPrice || !thiscall<bool>(a_CanBuyCity, city, pol_of(pc))) {
                 net::Writer nw;
@@ -2116,6 +2131,17 @@ void host_command(uint8_t from, net::Reader& r)
                 snprintf(why, sizeof why, " (city %u: invalid GetBuyPrice %.1f)", (unsigned)ci, real_price);
                 return reject();
             }
+            buy_bid = civ_rivals_logic::validate_buy_city_bid(wire_price, real_price);
+            if (!buy_bid.accepted) {
+                net::Writer nw;
+                nw.str8(i18n::tr("the city was not bought: offer rejected",
+                                 "город не куплен: предложение отклонено"));
+                C.sess->send_reliable_to(from, net::MSG_NOTICE, nw);
+                g_n.city_buys_refused++;
+                snprintf(why, sizeof why, " (city %u: invalid or low bid %.0f vs %.0f)", (unsigned)ci, wire_price,
+                         real_price);
+                return reject();
+            }
         }
         // H12-B: never mutate city ownership under Host's open cCityPlanner (matches CMD_BUILD guard).
         if (planner_holds(city)) {
@@ -2131,9 +2157,10 @@ void host_command(uint8_t from, net::Reader& r)
             snprintf(why, sizeof why, " (city %u: host planner open)", (unsigned)ci);
             return reject();
         }
+        float charge_price = kind == 6 ? buy_bid.charge : 0.0f;
         bool refused = false;
         bool direct_guest = riv && pc != player_civ();
-        if (kind == 6 && direct_guest && !civlogic::can_pay(civ_rivals::civ_money(pc), real_price)) {
+        if (kind == 6 && direct_guest && !civlogic::can_pay(civ_rivals::civ_money(pc), charge_price)) {
             refused = true;
         } else {
             extern void* g_buy_capture_city;
@@ -2143,7 +2170,7 @@ void host_command(uint8_t from, net::Reader& r)
             {
                 CaptureForHold cap_hold(from); // BUG-1728: SEH-safe CALL_GUARD-paired g_capture_for hold
                 if (kind == 6)
-                    o_CityBuy(city, pol_of(pc), real_price);
+                    o_CityBuy(city, pol_of(pc), charge_price);
                 else
                     h_Capture(city, pol_of(pc), type, 0, 0, 0);
             }
@@ -2154,8 +2181,8 @@ void host_command(uint8_t from, net::Reader& r)
                 if (bought) {
                     // BUG-1555 / BUG-1780 (CIV-02): native SpendMoney refills NPC budgets on mIsPlayer==0 civs and
                     // cinematic City-Buy delays ChangeOwner; charge mWealth immediately when h_Capture accepted it.
-                    if (after >= money - 0.5f && real_price > 0.0f)
-                        civ_rivals::host_spend_civ_money(pc, real_price);
+                    if (after >= money - 0.5f && charge_price > 0.0f)
+                        civ_rivals::host_spend_civ_money(pc, charge_price);
                     civ_rivals::host_broadcast_assign_now();
                 } else {
                     refused = after >= money - 0.5f;
@@ -2172,6 +2199,8 @@ void host_command(uint8_t from, net::Reader& r)
             g_n.city_buys_refused++;
             return reject();
         }
+        if (kind == 6 && buy_bid.diplo_event != 0 && prev_owner_pol && prev_owner_pol != 0xFFFFFFFFu)
+            civ_rivals::apply_buy_city_diplo(prev_owner_pol, pol_of(pc), buy_bid.diplo_event, buy_bid.diplo_scale);
         g_n.city_buys_done += kind == 6;
         H->log(M, SK_INFO, "civ: city %u %s for player %u in this game", (unsigned)ci, kind == 6 ? "bought" : "captured",
                (unsigned)from);

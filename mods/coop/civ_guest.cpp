@@ -332,6 +332,9 @@ void save_start()
     // Civ mirrors and civilizations are still live; gate on live tracked Civ state instead of mode_id().
     if (g_gvr.empty() && g_gvr.deferred_count() == 0 && !player_civ() && all_cities().empty())
         return;
+    // Pass 2 (#302 P2 #7): Cancel mid-claim cCommodityNode (mMineState == 1) on Guest save so reloading solo
+    // never auto-claims unclaimed geysers (cCommodityNode::Update awards SetOwner even with m1e0 == nullptr).
+    guest_cancel_claiming_nodes();
     for (void* civ : vec_of(thiscall<void*>(a_GetAllCivs, nm())))
         for (uintptr_t off : {(uintptr_t)0xB0, (uintptr_t)0xD4}) {
             if (!civ || !skg::readable((const uint8_t*)civ + off, 8))
@@ -646,10 +649,45 @@ static bool guest_cities(net::Reader& r) // false: the list does not fit the mes
 
 // BUG-2043: Guest receiver for spice geyser 5s capture bar, beam VFX, and hostile derrick takeover bars.
 static std::vector<game::LiveRef> g_guest_claiming_nodes;
+static bool g_was_synced_guest = false;
 LIFECYCLE_STATE(
     "civ.guest_claiming_nodes", lifecycle::kSession | lifecycle::kWorld, nullptr,
-    [] { g_guest_claiming_nodes.clear(); },
-    []() -> size_t { return g_guest_claiming_nodes.size(); });
+    [] {
+        g_guest_claiming_nodes.clear();
+        g_was_synced_guest = false;
+    },
+    []() -> size_t { return g_guest_claiming_nodes.size() + (g_was_synced_guest ? 1u : 0u); });
+
+// Pass 2 (#302 P2 #7): Cancel any synced Guest mid-claim spice geyser (mMineState +0x1EC == 1) via
+// cCommodityNode_CancelClaiming (EP1 0x00BFE610) on save or disconnect so solo reload cannot auto-claim it.
+// Never cancels Host's own live geyser claims (including during on_session_end after g_sess.leave()).
+void guest_cancel_claiming_nodes(bool on_disconnect)
+{
+    bool do_cancel =
+        civlogic::should_cancel_guest_claiming_nodes(is_guest(), local_play(), g_was_synced_guest, on_disconnect);
+    if (on_disconnect)
+        g_was_synced_guest = false;
+    if (!do_cancel || !a_NodeCancelClaiming) {
+        g_guest_claiming_nodes.clear();
+        return;
+    }
+    callguard::Hold applying(g_applying);
+    for (const auto& lr : g_guest_claiming_nodes) {
+        void* node = game::live(lr);
+        if (node && exists(node) && skg::readable(node, 0x1F0) && F<uint32_t>(node, 0x1EC) == 1u)
+            thiscall<void>(a_NodeCancelClaiming, node);
+    }
+    g_guest_claiming_nodes.clear();
+    if (!nm())
+        return;
+    game::for_each_live_object(
+        [](void* obj, uint32_t noun, void*) -> bool {
+            if (noun == kNodeNoun && obj && skg::readable(obj, 0x1F0) && F<uint32_t>(obj, 0x1EC) == 1u)
+                thiscall<void>(a_NodeCancelClaiming, obj);
+            return true;
+        },
+        nullptr);
+}
 
 static void clamp_guest_claiming_nodes()
 {
@@ -1383,8 +1421,12 @@ void guest_state(net::Reader& r)
         GvRef x = gv_at(id);
         GV& g = *x.g;
         void* v = x.v;
+        uint8_t prev_owner = g.owner;
         g.owner = m.owner; g.pol = m.pol; g.purpose = m.purpose; g.loco = m.loco;
         g.pos = m.pos; g.rot = m.rot; g.hp = m.hp; g.seen = now;
+        // Pass 2 (#280 VA-P1-07): Sync Together right-rail vehicle roster tile on F9 Give, orphan, or reclaim.
+        if (v && gv_ok(x) && prev_owner != 0xFE && prev_owner != m.owner && !civ_rivals::active() && C.sess)
+            sync_vehicle_roster_owner_change(v, prev_owner, m.owner);
         // BUG-0186: a step faster than twice the vehicle's own top speed is a jump of the host's game
         bool alive_v = v && gv_ok(x) && !F<uint8_t>(v, kVDead); // (BUG-0951)
         float top = alive_v ? F<float>(v, 0x218) : 0.f;
@@ -1461,9 +1503,13 @@ void guest_state(net::Reader& r)
         if (!v)
             continue;
         gv_bind(id, v, made);
-        // BUG-2044: An existing unbound local vehicle was deferred from cCivUI roster until gv_bind assigns ownership.
-        if (!made && !civ_rivals::active() && C.sess && civlogic::owns(m.owner, C.sess->my_id()))
-            add_vehicle_to_civ_ui_roster(v);
+        // BUG-2044 / pass2 (#280 VA-P1-07): Keep cCivUI right-rail roster tile aligned when binding an existing local vehicle.
+        if (!made && !civ_rivals::active() && C.sess) {
+            if (civlogic::owns(m.owner, C.sess->my_id()))
+                add_vehicle_to_civ_ui_roster(v);
+            else
+                remove_vehicle_from_civ_ui_roster(v);
+        }
     }
     // only a complete cycle tells which vehicles are gone: with a chunk lost (or late) every
     // vehicle of it was killed and made again on the next cycle
@@ -1513,6 +1559,8 @@ void guest_state(net::Reader& r)
 
 void guest_tick(double now)
 {
+    if (is_guest())
+        g_was_synced_guest = !local_play();
     guest_fire(now); // BUG-0477
     host_buildings_tick(now); // BUG-0670
     // C1 (BUG-1140): the registry's deferred list (it drops a vehicle that is gone or a mirror again)

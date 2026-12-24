@@ -882,6 +882,8 @@ static void SK_THISCALL h_CivUIAddVehicle(void* civUI, void* veh)
     o_CivUIAddVehicle(civUI, veh);
 }
 
+static uintptr_t a_CivUIRemoveVehicle = 0;
+
 void add_vehicle_to_civ_ui_roster(void* veh)
 {
     if (!g_fix_roster_owner_filter || !o_CivUIAddVehicle || !a_GameCivGet || !veh || !exists(veh))
@@ -893,6 +895,64 @@ void add_vehicle_to_civ_ui_roster(void* veh)
     if (!civUI || !skg::readable(civUI, 0xF4))
         return;
     o_CivUIAddVehicle(civUI, veh);
+}
+
+// Pass 2 (#280 VA-P1-07): Remove a vehicle's right-rail roster tile via cCityDisplayStrategy::RemoveVehicle
+// (EP1 0x00CEAFF0, ret 4) while temporarily nulling civUI+0xF0 (mpMiniMapWin) so the minimap radar blip stays.
+void remove_vehicle_from_civ_ui_roster(void* veh)
+{
+    if (!g_fix_roster_owner_filter || !a_CivUIRemoveVehicle || !a_GameCivGet || !veh || !exists(veh))
+        return;
+    if (!skg::readable(veh, kVPurpose + 4))
+        return;
+    int purpose = F<int>(veh, kVPurpose);
+    if (purpose < 0 || purpose >= 4)
+        return;
+    void* gc = skg::cdecl_call<void*>(a_GameCivGet);
+    if (!gc || !skg::readable(gc, 0xF0))
+        return;
+    void* civUI = F<void*>(gc, 0xEC);
+    if (!civUI || !skg::readable(civUI, 0xF4))
+        return;
+    void** minimap = (void**)((uint8_t*)civUI + 0xF0);
+    void* saved = *minimap;
+    size_t mark = game::swap_open(game::swap_undo_u32, minimap, (uint32_t)(uintptr_t)saved,
+                                  "civ.roster_remove_minimap");
+    *minimap = nullptr;
+    thiscall<void>(a_CivUIRemoveVehicle, civUI, veh);
+    *minimap = saved;
+    game::swap_close(mark);
+}
+
+void sync_vehicle_roster_owner_change(void* veh, uint8_t old_owner, uint8_t new_owner)
+{
+    if (!g_fix_roster_owner_filter || !veh || !C.sess || !active())
+        return;
+    auto act = civlogic::roster_owner_change_action(civ_rivals::active(), old_owner, new_owner, C.sess->my_id());
+    if (act == civlogic::RosterTileAction::None)
+        return;
+    game::LiveRef vref = game::live_ref(veh, kVehicleNoun);
+    if (!vref)
+        return;
+    uint32_t epoch = game::stage_epoch(modes::kCiv);
+    auto do_sync = [vref, epoch, act]() {
+        if (!g_fix_roster_owner_filter || !active() || civ_rivals::active())
+            return;
+        if (game::mode_id() != modes::kCiv || game::stage_epoch(modes::kCiv) != epoch)
+            return;
+        void* v = game::live(vref);
+        if (!v || !exists(v) || !skg::readable(v, kVDead + 1) || F<uint8_t>(v, kVDead))
+            return;
+        if (act == civlogic::RosterTileAction::Add)
+            add_vehicle_to_civ_ui_roster(v);
+        else
+            remove_vehicle_from_civ_ui_roster(v);
+    };
+    if (H && H->run_outside_frame)
+        H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
+                             new std::function<void()>(std::move(do_sync)));
+    else
+        do_sync();
 }
 
 void rivals_rebuild_guest_roster(uint32_t my_pol)
@@ -2409,11 +2469,43 @@ static void* SK_THISCALL h_PlannerSpawnVeh(void* planner, uint32_t design_id)
 
 static uintptr_t a_TurretRepairCost = 0;
 static uintptr_t a_CityCaptureFromTalk = 0;
+static uintptr_t a_PieMenuHideUTF = 0;
+uintptr_t a_VehGetTarget = 0;
 static void* city_of_building(void* b);
 
-// BUG-1640: intercept Civ world-view pie commands (0x00CF3350) on Guest:
+static void hide_civ_pie_menu()
+{
+    if (a_PieMenuHideUTF)
+        skg::cdecl_call<void>(a_PieMenuHideUTF, 1);
+}
+
+// Pass 2 (#302 #5): Hook cCivModeStrategy Advance-to-Space button click handler (EP1 0x00CF82C0, plain ret)
+// BEFORE CVG_UnlockUFO increments mLockCount / pauses 0x04BF38A6 so Guests and Civ Rivals catch-up/draft
+// players cannot freeze the stage by clicking Advance-to-Space (0x06453746).
+using AdvanceToSpace_t = void(SK_THISCALL*)(void*);
+static AdvanceToSpace_t o_AdvanceToSpace;
+static void SK_THISCALL h_AdvanceToSpace(void* gc)
+{
+    if (civlogic::advance_to_space_blocked(active(), is_guest(), local_play(), civ_rivals::active(),
+                                           civ_rivals::block_advance_to_space())) {
+        if (C.feed) {
+            if (civ_rivals::active())
+                C.feed(i18n::tr("Cannot advance to Space yet: wait for the Host and any active catch-up or draft.",
+                                "Переход в космос пока недоступен: дождитесь хоста и окончания догона/драфта."));
+            else
+                C.feed(i18n::tr("Only the Host can advance the planet to the Space stage.",
+                                "Перевести планету в этап Космос может только хост."));
+        }
+        return;
+    }
+    o_AdvanceToSpace(gc);
+}
+
+// BUG-1640 / pass2 (#302 #6): intercept Civ world-view pie commands (0x00CF3350) on Guest:
 // 0x037EAF27 CitySellBuilding, 0x039A6152 TurretRepair, 0x037EAF2A BuildingRepair,
 // 0x037EAF2B DemolishBuilding, and 0x037EAF29 CityEditBuilding (guarding civedit bypass).
+// Always hide UTF pie menu via cSPPieMenu_HideUTFMenu(1) (EP1 0x00B7C960), clear raw mp10c (+0x10C)
+// on Sell/Demolish or stale targets, and return 1 (handled) so caller 0x00CF4440 closes cleanly with no UAF.
 using CivPieCmd_t = uint32_t(SK_THISCALL*)(void*, uint32_t);
 static CivPieCmd_t o_CivPieCmd;
 static uint32_t SK_THISCALL h_CivPieCmd(void* ui, uint32_t cmd_id)
@@ -2425,7 +2517,8 @@ static uint32_t SK_THISCALL h_CivPieCmd(void* ui, uint32_t cmd_id)
             if (C.feed)
                 C.feed(i18n::tr("Edit building designs from the City Planner so they sync to all players.",
                                 "Редактируйте дизайн зданий через планировщик города, чтобы они синхронизировались."));
-            return 0;
+            hide_civ_pie_menu();
+            return 1;
         }
         if (cmd_id == 0x037EAF27u || cmd_id == 0x037EAF2Au || cmd_id == 0x037EAF2Bu) {
             void* bld = F<void*>(ui, 0x10C);
@@ -2439,10 +2532,18 @@ static uint32_t SK_THISCALL h_CivPieCmd(void* ui, uint32_t cmd_id)
                 net::Writer w;
                 civ_rivals_logic::write_pie_action(w, {op, (uint8_t)ci, game::noun_id(bld), {bp.x, bp.y, bp.z}});
                 send_cmd(w);
+                if (cmd_id == 0x037EAF27u || cmd_id == 0x037EAF2Bu)
+                    F<void*>(ui, 0x10C) = nullptr;
                 H->log(M, SK_INFO, "civ: guest pie cmd 0x%08X on city %d building %08X relayed to host (BUG-1640)",
                        (unsigned)cmd_id, ci, (unsigned)game::noun_id(bld));
-                return 0;
+                hide_civ_pie_menu();
+                return 1;
             }
+            // Stale / already-destroyed mp10c or unmapped city: clear raw pointer and never fall through to UAF.
+            if (bld && !city)
+                F<void*>(ui, 0x10C) = nullptr;
+            hide_civ_pie_menu();
+            return 1;
         } else if (cmd_id == 0x039A6152u) {
             void* tur = F<void*>(ui, 0x118);
             void* city = (tur && skg::readable(tur, 0x68C)) ? F<void*>(tur, 0x688) : nullptr;
@@ -2454,8 +2555,13 @@ static uint32_t SK_THISCALL h_CivPieCmd(void* ui, uint32_t cmd_id)
                 civ_rivals_logic::write_pie_action(w, {PieOp::RepairTurret, (uint8_t)ci, 0u, {tp.x, tp.y, tp.z}});
                 send_cmd(w);
                 H->log(M, SK_INFO, "civ: guest turret repair on city %d relayed to host (BUG-1640)", ci);
-                return 0;
+                hide_civ_pie_menu();
+                return 1;
             }
+            if (tur && !city)
+                F<void*>(ui, 0x118) = nullptr;
+            hide_civ_pie_menu();
+            return 1;
         }
     }
     if (is_host() && cmd_id == 0x037EAF27u && !civ_rivals::active()) {
@@ -2637,6 +2743,56 @@ static void SK_THISCALL h_CityCaptureFromTalk(void* city, uint32_t pol, int type
     o_CityCaptureFromTalk(city, pol, type, instant, a4);
 }
 
+// Pass 2 (#320 #6): Gate cCity::MilitaryCapture (EP1 0x00BE9AD0, ret 4) and cCity::ReligiousCapture
+// (EP1 0x00BEAB80, plain ret) BEFORE follower-map wipe, capture alert spam, and post-denial City Hall
+// disable (vt[0x2C](0)).
+using MilitaryCapture_t = void(SK_THISCALL*)(void*, int);
+using ReligiousCapture_t = void(SK_THISCALL*)(void*);
+static MilitaryCapture_t o_MilitaryCapture;
+static ReligiousCapture_t o_ReligiousCapture;
+
+static void SK_THISCALL h_MilitaryCapture(void* city, int arg)
+{
+    if (city && skg::readable(city, 0x750)) {
+        if (!g_applying && is_guest() && game::mode_id() == modes::kCiv && !local_play()) {
+            F<float>(city, kCityCapture) = 0.0f;
+            F<uint32_t>(city, kCityCapture + 4) = 0xFFFFFFFFu;
+            return;
+        }
+        if (is_host() && active() && game::mode_id() == modes::kCiv) {
+            uint32_t cpol = F<uint32_t>(city, kCityCapture + 4);
+            float pct = F<float>(city, kCityCapture);
+            if (cpol != 0xFFFFFFFFu && pct >= 100.0f && civ_rivals::block_capture(city, cpol)) {
+                F<float>(city, kCityCapture) = 0.0f;
+                F<uint32_t>(city, kCityCapture + 4) = 0xFFFFFFFFu;
+                return;
+            }
+        }
+    }
+    o_MilitaryCapture(city, arg);
+}
+
+static void SK_THISCALL h_ReligiousCapture(void* city)
+{
+    if (city && skg::readable(city, 0x758)) {
+        if (!g_applying && is_guest() && game::mode_id() == modes::kCiv && !local_play()) {
+            F<float>(city, 0x750) = 0.0f;
+            F<uint32_t>(city, 0x754) = 0xFFFFFFFFu;
+            return;
+        }
+        if (is_host() && active() && game::mode_id() == modes::kCiv) {
+            uint32_t cpol = F<uint32_t>(city, 0x754);
+            float pct = F<float>(city, 0x750);
+            if (cpol != 0xFFFFFFFFu && pct >= 100.0f && civ_rivals::block_capture(city, cpol)) {
+                F<float>(city, 0x750) = 0.0f;
+                F<uint32_t>(city, 0x754) = 0xFFFFFFFFu;
+                return;
+            }
+        }
+    }
+    o_ReligiousCapture(city);
+}
+
 int SK_THISCALL h_Capture(void* city, uint32_t pol, int type, int a3, int a4, int a5)
 {
     if (!g_applying && civlogic::guest_holds(g_local_play_gate_fix, is_guest(), game::mode_id() == modes::kCiv,
@@ -2660,11 +2816,17 @@ int SK_THISCALL h_Capture(void* city, uint32_t pol, int type, int a3, int a4, in
             }
         } else {
             g_away_capture_sent.clear();
+            if (city && skg::readable(city, 0x763))
+                F<uint8_t>(city, 0x762) = 0;
             return 0; // captures happen on the host and come back with the snapshot
         }
     }
-    if (is_host() && game::mode_id() == modes::kCiv && civ_rivals::block_capture(city, pol))
+    if (is_host() && game::mode_id() == modes::kCiv && civ_rivals::block_capture(city, pol)) {
+        // Pass 2 (#278 #9): Clear city+0x762 (global SW in-flight capture flag) on blocked capture.
+        if (city && skg::readable(city, 0x763))
+            F<uint8_t>(city, 0x762) = 0;
         return 0; // BUG-1549 R7: capital inviolable & non-war rival cities protected
+    }
     uint32_t prev_pol = (is_host() && game::mode_id() == modes::kCiv && city) ? pol_of(city) : 0;
     int prev_spec = (is_host() && game::mode_id() == modes::kCiv && city && skg::readable(city, kCitySpecialty + 4))
                         ? F<int>(city, kCitySpecialty)
@@ -2987,8 +3149,10 @@ static uint32_t SK_THISCALL h_CityListener(void* self, uint32_t msg, void* data)
         if (g_spec_released > 0) // BUG-1175: released at its showing already (a second Resume would go under 0)
             g_spec_released = 0;
         else if (a_TimeMgr && a_TimeResume)
-            if (void* tm = skg::cdecl_call<void*>(a_TimeMgr))
+            if (void* tm = skg::cdecl_call<void*>(a_TimeMgr)) {
+                // TODO(pass2-integrate): wrap in pause_guard::ScopedSuppressedResume
                 thiscall<int>(a_TimeResume, tm, kSpecialtyPause); // the box's own pause
+            }
         net::Writer w;
         w.u8(kCmdSpecialty);
         w.u8(ci);
@@ -3012,8 +3176,10 @@ static uint32_t SK_THISCALL h_CityListener(void* self, uint32_t msg, void* data)
             (!game::listed(city) || !skg::readable(city, kPol + 4) || !skg::readable(pc, kPol + 4) ||
              pol_of(city) != pol_of(pc))) {
             if (a_TimeMgr && a_TimeResume)
-                if (void* tm = skg::cdecl_call<void*>(a_TimeMgr))
+                if (void* tm = skg::cdecl_call<void*>(a_TimeMgr)) {
+                    // TODO(pass2-integrate): wrap in pause_guard::ScopedSuppressedResume
                     thiscall<int>(a_TimeResume, tm, kSpecialtyPause);
+                }
             return 0;
         }
     }
@@ -3120,10 +3286,10 @@ static int b_damage(BTakeDamage_t orig, void* self, float dmg, uint32_t pol, int
 {
     if (cosmetic_hit(att)) // BUG-0477: a relayed shot of the host's
         return 0;
-    // BUG-1664 / BUG-1726: replayed superweapon visual FX on Guest must never deal local damage, healing, or debuffs
-    if (is_guest() && game::mode_id() == modes::kCiv && !local_play() && !g_applying &&
-        (type == 0xC || type == 0xD || g_in_guest_sw_fx ||
-         (H && guest_sw_fx_recent(H->time_seconds()) && (dmg < 0.0f || !att || type != 0))))
+    // BUG-1664 / BUG-1726 / pass2 (#278 #8): On Guest in Civ while synced to Host (!local_play()), Host is
+    // strictly authoritative for all building & City Hall HP/effects; drop all non-g_applying Guest damage
+    // (including SW 0 Napalm dmgType 0 leak and replayed SW FX).
+    if (is_guest() && game::mode_id() == modes::kCiv && !local_play() && !g_applying)
         return 0;
     uint8_t p = is_host() && active() ? player_of_combatant(att) : 0xFF;
     bool is_ff_hit = false;
@@ -3216,13 +3382,16 @@ static int b_damage(BTakeDamage_t orig, void* self, float dmg, uint32_t pol, int
             }
         }
     }
-    if (p != 0xFF && role(p) == 1) {
+    // Pass 2 (#278 #11): Exclude non-HP Civ damage types (cultural/debuff/bribe/DiploDervish) from Military
+    // Governor (+25%) and party::hit() difficulty scaling.
+    bool non_hp = civlogic::is_non_hp_civ_damage_type(type);
+    if (!non_hp && p != 0xFF && role(p) == 1) {
         dmg *= 1.25f;
         g_n.military_hits++;
     }
     // WP-D1 (BUG-1473) / BUG-1680 / BUG-2076: scale both Player -> NPC and NPC -> Player building/City Hall
     // damage in Civ Together (never in Civ Rivals or friendly fire).
-    if (is_host() && active() && !is_ff_hit && !civ_rivals::active() && vic_city) {
+    if (!non_hp && is_host() && active() && !is_ff_hit && !civ_rivals::active() && vic_city) {
         void* pc = player_civ();
         uint32_t ppol = pc ? pol_of(pc) : 0u;
         party::Side vs = (ppol && pol_of(vic_city) == ppol) ? party::Side::Player : party::Side::Npc;
@@ -3231,12 +3400,34 @@ static int b_damage(BTakeDamage_t orig, void* self, float dmg, uint32_t pol, int
         party::Side as = att_player ? party::Side::Player : (att_npc ? party::Side::Npc : party::Side::Other);
         dmg = party::hit(dmg, vs, as);
     }
+    // Pass 2 (#278 #10): Guest DiploDervish (SW 11, dmgType 0x10) on Host must apply a 90 s friendly floor to
+    // (target_pol, caster_pol) in civ_rivals instead of adding to target_civ+0x4B8 (which boosts Host only).
+    void* dd_civ = nullptr;
+    int dd_prev_4b8 = 0;
+    size_t dd_mark = 0;
+    if (orig == o_HallTakeDamage && type == 0x10 && is_host() && active() && civ_rivals::active() && vic_city) {
+        int caster_pid = (p < net::kMaxPlayers) ? (int)p : civ_rivals::player_of_pol(pol);
+        if (caster_pid >= 1 && caster_pid < (int)net::kMaxPlayers) {
+            civ_rivals::on_guest_diplo_dervish(vic_city, pol, dmg > 0.0f ? dmg : 90.0f);
+            void* tciv = skg::readable(vic_city, kCityCiv + 4) ? F<void*>(vic_city, kCityCiv) : nullptr;
+            if (tciv && skg::readable(tciv, 0x4BC)) {
+                dd_civ = tciv;
+                dd_prev_4b8 = F<int>(tciv, 0x4B8);
+                dd_mark = game::swap_open(game::swap_undo_u32, (uint8_t*)tciv + 0x4B8, (uint32_t)dd_prev_4b8,
+                                          "civ.diplo_dervish_4b8");
+            }
+        }
+    }
     uint8_t prev = g_hit_by;
     size_t mark = game::swap_open(game::swap_undo_u8, &g_hit_by, prev, "capture attribution"); // BUG-0110
     g_hit_by = is_ff_hit ? 0xFF : p;
     int r = orig(self, dmg, pol, type, dir, att);
     g_hit_by = prev;
     game::swap_close(mark);
+    if (dd_civ) {
+        F<int>(dd_civ, 0x4B8) = dd_prev_4b8;
+        game::swap_close(dd_mark);
+    }
     return r;
 }
 static int SK_THISCALL h_BTakeDamage(void* s, float d, uint32_t pol, int t, const void* dir, void* a)
@@ -3251,9 +3442,8 @@ static int SK_THISCALL h_TTakeDamage(void* s, float d, uint32_t pol, int t, cons
 {
     if (cosmetic_hit(a))
         return 0;
-    if (is_guest() && game::mode_id() == modes::kCiv && !local_play() && !g_applying &&
-        (t == 0xC || t == 0xD || g_in_guest_sw_fx ||
-         (H && guest_sw_fx_recent(H->time_seconds()) && (d < 0.0f || !a || t != 0))))
+    // Pass 2 (#278 #8): Drop all non-g_applying Guest turret damage (blocking SW 0 Napalm dmgType 0 leak).
+    if (is_guest() && game::mode_id() == modes::kCiv && !local_play() && !g_applying)
         return 0;
     // BUG-1784 (CIV-19) / BUG-2076: mirror b_damage's Together FF gate, Military Governor bonus, and symmetric Party Difficulty scaling.
     uint8_t p = is_host() && active() ? player_of_combatant(a) : 0xFF;
@@ -3294,11 +3484,12 @@ static int SK_THISCALL h_TTakeDamage(void* s, float d, uint32_t pol, int t, cons
             }
         }
     }
-    if (p != 0xFF && role(p) == 1) {
+    bool non_hp = civlogic::is_non_hp_civ_damage_type(t);
+    if (!non_hp && p != 0xFF && role(p) == 1) {
         d *= 1.25f;
         g_n.military_hits++;
     }
-    if (is_host() && active() && !is_ff_hit && !civ_rivals::active() && vic_city) {
+    if (!non_hp && is_host() && active() && !is_ff_hit && !civ_rivals::active() && vic_city) {
         void* pc = player_civ();
         uint32_t ppol = pc ? pol_of(pc) : 0u;
         party::Side vs = (ppol && pol_of(vic_city) == ppol) ? party::Side::Player : party::Side::Npc;
@@ -3308,6 +3499,64 @@ static int SK_THISCALL h_TTakeDamage(void* s, float d, uint32_t pol, int t, cons
         d = party::hit(d, vs, as);
     }
     return o_TTakeDamage(s, d, pol, t, dir, a);
+}
+
+// Pass 2 (#302 #27): Hook cCommodityNode::TakeDamage (EP1 0x00BFFC10, ret 0x14; this = node+0x108) and
+// OfferToBuyCityOrder_Tick (EP1 0x00DCA740, __cdecl bool, economic geyser buyout/bribe order 11) to
+// enforce Civ Rivals Peace/Alliance/offline-reserve geyser protection and Together civ.own_money billing.
+using NodeTakeDamage_t = void(SK_THISCALL*)(void*, float, uint32_t, int, const void*, void*);
+static NodeTakeDamage_t o_NodeTakeDamage;
+static void SK_THISCALL h_NodeTakeDamage(void* self, float dmg, uint32_t pol, int dmg_type, const void* dir, void* att)
+{
+    if (cosmetic_hit(att))
+        return;
+    if (is_guest() && game::mode_id() == modes::kCiv && !local_play() && !g_applying)
+        return;
+    if (is_host() && active() && civ_rivals::active() && self) {
+        void* node = (uint8_t*)self - 0x108;
+        uint32_t att_pol = pol;
+        if (!att_pol || att_pol == 0xFFFFFFFFu) {
+            uint8_t ap = player_of_combatant(att);
+            if (ap < net::kMaxPlayers) {
+                if (void* ac = civ_rivals::civ_of_player(ap))
+                    att_pol = pol_of(ac);
+            }
+        }
+        if (civ_rivals::block_geyser_takeover(att_pol, node)) {
+            g_n.ff_blocked++;
+            return;
+        }
+    }
+    o_NodeTakeDamage(self, dmg, pol, dmg_type, dir, att);
+}
+
+using OfferToBuyGeyser_t = bool(SK_CDECL*)(void*, uint32_t, uint32_t, uint32_t, uint32_t, void*, uint32_t, uint32_t);
+static OfferToBuyGeyser_t o_OfferToBuyGeyser;
+static bool SK_CDECL h_OfferToBuyGeyser(void* veh, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, void* mem,
+                                        uint32_t a6, uint32_t a7)
+{
+    if (is_host() && active() && veh) {
+        if (civ_rivals::active() && a_VehGetTarget) {
+            void** tgt_slot = thiscall<void**>(a_VehGetTarget, veh);
+            void* tgt = (tgt_slot && skg::readable(tgt_slot, sizeof(void*))) ? *tgt_slot : nullptr;
+            if (tgt && skg::readable(tgt, 4) && skg::readable(*(void**)tgt, 0x10)) {
+                void* node = vcall<void*>(tgt, 0xC / 4, 0x0403DF5Fu);
+                if (node && civ_rivals::block_geyser_takeover(pol_of(veh), node)) {
+                    if (a_ClearOrders)
+                        thiscall<void>(a_ClearOrders, veh);
+                    g_n.ff_blocked++;
+                    return false;
+                }
+            }
+        } else if (!civ_rivals::active() && civ_wallet::active()) {
+            uint8_t owner = owner_of_vehicle(veh);
+            if (owner >= 1 && owner < net::kMaxPlayers) {
+                civ_wallet::PayAs pay(owner);
+                return o_OfferToBuyGeyser(veh, a1, a2, a3, a4, mem, a6, a7);
+            }
+        }
+    }
+    return o_OfferToBuyGeyser(veh, a1, a2, a3, a4, mem, a6, a7);
 }
 void ff_deal_hall_hit(void* hall, void* attacker_veh, float dmg)
 {
@@ -3694,7 +3943,13 @@ static uint32_t g_sw_paid_own, g_sw_short_own; // tests
 static void sw_fire_for(uint8_t from, void* pc, int type, const float* pos)
 {
     civ_wallet::PayAs pay(from);
-    bool fired = fire_sw_checked(pc, type, pos);
+    bool fired = false;
+    if (from != 0) {
+        callguard::Hold suppress_cam(g_suppress_sw_camera);
+        fired = fire_sw_checked(pc, type, pos);
+    } else {
+        fired = fire_sw_checked(pc, type, pos);
+    }
     if (!pay.paying())
         return;
     (fired ? g_sw_paid_own : g_sw_short_own)++;
@@ -3744,6 +3999,7 @@ void host_superweapon_request(uint8_t from, net::Reader& r)
             bool fired = false;
             {
                 callguard::Hold sw_bypass(g_sw_bypass);
+                callguard::Hold suppress_cam(g_suppress_sw_camera);
                 civ_rivals::SwToolsBorrow tools_borrow(pc);
                 fired = fire_sw_checked(pc, type, pos);
             }
@@ -3763,8 +4019,14 @@ void host_superweapon_request(uint8_t from, net::Reader& r)
         bool fired = false;
         {
             callguard::Hold sw_bypass(g_sw_bypass);
-            civ_rivals::SwToolsBorrow tools_borrow(pc);
-            fired = fire_sw_checked(pc, type, pos);
+            if (from != 0) {
+                callguard::Hold suppress_cam(g_suppress_sw_camera);
+                civ_rivals::SwToolsBorrow tools_borrow(pc);
+                fired = fire_sw_checked(pc, type, pos);
+            } else {
+                civ_rivals::SwToolsBorrow tools_borrow(pc);
+                fired = fire_sw_checked(pc, type, pos);
+            }
         }
         if (fired) {
             g_sw_fired = type;
@@ -4382,6 +4644,85 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
         if (skg::readable((const void*)cand, sizeof(kSellMultPrologue)) &&
             std::memcmp((const void*)cand, kSellMultPrologue, sizeof(kSellMultPrologue)) == 0) {
             a_SellRefundMult = cand;
+        }
+    }
+    // Pass 2 (#280 VA-P1-07): Resolve cCityDisplayStrategy::RemoveVehicle (EP1 dc04aee5 0x00CEAFF0, ret 4).
+    {
+        static constexpr uint8_t kRemVehPrologue[16] = {
+            0x83, 0xEC, 0x08, 0x57, 0x8B, 0xF9, 0xE8, 0x15, 0x09, 0xE7, 0xFF, 0x3D, 0x04, 0x4C, 0x65, 0x01};
+        uintptr_t cand = H->rebase(0x00CEAFF0u);
+        if (skg::readable((const void*)cand, sizeof(kRemVehPrologue)) &&
+            std::memcmp((const void*)cand, kRemVehPrologue, sizeof(kRemVehPrologue)) == 0) {
+            a_CivUIRemoveVehicle = cand;
+        }
+    }
+    // Pass 2 (#302 #6): Resolve cSPPieMenu_HideUTFMenu (EP1 dc04aee5 0x00B7C960, __cdecl void(int)).
+    {
+        uintptr_t cand = H->rebase(0x00B7C960u);
+        const uint8_t* b = (const uint8_t*)cand;
+        if (skg::readable(b, 13) && b[0] == 0x8B && b[1] == 0x0D &&
+            *(const uint32_t*)(b + 2) == (uint32_t)H->rebase(0x0168817Cu) && b[6] == 0x53 && b[7] == 0x33 &&
+            b[8] == 0xDB && b[9] == 0x3B && b[10] == 0xCB && b[11] == 0x74 && b[12] == 0x44) {
+            a_PieMenuHideUTF = cand;
+        }
+    }
+    // Pass 2 (#302 #27): Resolve cVehicle::GetTarget (EP1 dc04aee5 0x00CA7360, __thiscall void**()).
+    {
+        uintptr_t cand = H->rebase(0x00CA7360u);
+        const uint8_t* b = (const uint8_t*)cand;
+        static constexpr uint8_t kVehTgtHead[10] = {0xB8, 0x01, 0x00, 0x00, 0x00, 0x56, 0x8B, 0xF1, 0x84, 0x05};
+        if (skg::readable(b, 16) && std::memcmp(b, kVehTgtHead, sizeof(kVehTgtHead)) == 0 &&
+            *(const uint32_t*)(b + 10) == (uint32_t)H->rebase(0x01699AF8u) && b[14] == 0x75 && b[15] == 0x1D) {
+            a_VehGetTarget = cand;
+        }
+    }
+    // Pass 2 (#302 #5): Hook Advance-to-Space click handler (EP1 dc04aee5 0x00CF82C0, plain ret).
+    {
+        static constexpr uint8_t kAdvSpacePrologue[20] = {
+            0x81, 0xEC, 0x90, 0x00, 0x00, 0x00, 0x56, 0x57, 0xE8, 0x33,
+            0x51, 0xE4, 0xFF, 0x8B, 0xC8, 0xE8, 0xBC, 0xDC, 0xE2, 0xFF};
+        uintptr_t cand = H->rebase(0x00CF82C0u);
+        if (skg::readable((const void*)cand, sizeof(kAdvSpacePrologue)) &&
+            std::memcmp((const void*)cand, kAdvSpacePrologue, sizeof(kAdvSpacePrologue)) == 0) {
+            H->hook_create(M, (void*)cand, (void*)h_AdvanceToSpace, (void**)&o_AdvanceToSpace);
+        }
+    }
+    // Pass 2 (#320 #6): Hook cCity::MilitaryCapture (EP1 0x00BE9AD0, ret 4) & ReligiousCapture (EP1 0x00BEAB80, plain ret).
+    {
+        static constexpr uint8_t kMilCapPrologue[17] = {
+            0x51, 0x56, 0x8B, 0xF1, 0x8B, 0x8E, 0x90, 0x05, 0x00, 0x00, 0x8B, 0x01, 0x8B, 0x50, 0x4C, 0xFF, 0xD2};
+        uintptr_t cand = H->rebase(0x00BE9AD0u);
+        if (skg::readable((const void*)cand, sizeof(kMilCapPrologue)) &&
+            std::memcmp((const void*)cand, kMilCapPrologue, sizeof(kMilCapPrologue)) == 0) {
+            H->hook_create(M, (void*)cand, (void*)h_MilitaryCapture, (void**)&o_MilitaryCapture);
+        }
+    }
+    {
+        static constexpr uint8_t kRelCapPrologue[18] = {
+            0x51, 0x55, 0x8B, 0xE9, 0x56, 0x8B, 0xB5, 0x54, 0x07, 0x00, 0x00, 0x89, 0x74, 0x24, 0x08, 0x83, 0xFE, 0xFF};
+        uintptr_t cand = H->rebase(0x00BEAB80u);
+        if (skg::readable((const void*)cand, sizeof(kRelCapPrologue)) &&
+            std::memcmp((const void*)cand, kRelCapPrologue, sizeof(kRelCapPrologue)) == 0) {
+            H->hook_create(M, (void*)cand, (void*)h_ReligiousCapture, (void**)&o_ReligiousCapture);
+        }
+    }
+    // Pass 2 (#302 #27): Hook cCommodityNode::TakeDamage (EP1 0x00BFFC10, ret 0x14) & OfferToBuyCityOrder_Tick (EP1 0x00DCA740).
+    {
+        static constexpr uint8_t kNodeDmgPrologue[17] = {
+            0x81, 0xEC, 0xA0, 0x00, 0x00, 0x00, 0x55, 0x56, 0x8B, 0xB4, 0x24, 0xBC, 0x00, 0x00, 0x00, 0x8B, 0xE9};
+        uintptr_t cand = H->rebase(0x00BFFC10u);
+        if (skg::readable((const void*)cand, sizeof(kNodeDmgPrologue)) &&
+            std::memcmp((const void*)cand, kNodeDmgPrologue, sizeof(kNodeDmgPrologue)) == 0) {
+            H->hook_create(M, (void*)cand, (void*)h_NodeTakeDamage, (void**)&o_NodeTakeDamage);
+        }
+    }
+    {
+        static constexpr uint8_t kBuyGeyserPrologue[16] = {
+            0x51, 0x57, 0xE8, 0xC9, 0x11, 0xD9, 0xFF, 0x8B, 0x7C, 0x24, 0x0C, 0x3D, 0x04, 0x4C, 0x65, 0x01};
+        uintptr_t cand = H->rebase(0x00DCA740u);
+        if (skg::readable((const void*)cand, sizeof(kBuyGeyserPrologue)) &&
+            std::memcmp((const void*)cand, kBuyGeyserPrologue, sizeof(kBuyGeyserPrologue)) == 0) {
+            H->hook_create(M, (void*)cand, (void*)h_OfferToBuyGeyser, (void**)&o_OfferToBuyGeyser);
         }
     }
     if (a_CivUIAddVehicle)
@@ -6400,6 +6741,7 @@ static void clear_coop_tables(bool restore_speed)
 
 void on_session_end()
 {
+    guest_cancel_claiming_nodes(true); // pass2 (#302 P2 #7): cancel Guest mid-claim geysers on disconnect (never Host)
     took_clear(); // BUG-1416
     planner_out_clear(); // BUG-1417
     g_held.clear(); // BUG-0693

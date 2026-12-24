@@ -1026,16 +1026,18 @@ static void test_expansion_sites_and_draft_defer_and_player_rel()
 
 static void test_coastal_capital_and_air_unlock_guards()
 {
-    // BUG-1688: Air unlock gate & harbor coastal check
+    // BUG-1688 / pass2 (#302 #24): Air unlock gate & harbor coastal check (EP1 table 0x0147496C)
     assert(!civ_air_unlocked_level(0));
     assert(!civ_air_unlocked_level(2)); // 1..3 cities
     assert(civ_air_unlocked_level(3));  // 4+ cities
     assert(civ_air_unlocked_level(4));  // all cities
-    assert(is_air_vehicle_design(0x8F963DCBu));
-    assert(is_air_vehicle_design(0x1F2A25B6u));
-    assert(is_air_vehicle_design(0x2A5147A9u));
-    assert(!is_air_vehicle_design(0x7D433FADu));
-    assert(!is_air_vehicle_design(0x441CD3E6u));
+    assert(is_air_vehicle_design(0x441CD3E6u)); // Military Air
+    assert(is_air_vehicle_design(0x449C040Fu)); // Religious Air
+    assert(is_air_vehicle_design(0x1A4E0708u)); // Economic Air
+    assert(!is_air_vehicle_design(0x7D433FADu)); // Military Land
+    assert(!is_air_vehicle_design(0x8F963DCBu)); // Military Sea
+    assert(!is_air_vehicle_design(0x1F2A25B6u)); // Religious Sea
+    assert(!is_air_vehicle_design(0x2A5147A9u)); // Economic Sea
     assert(!harbor_pos_is_coastal({0.0f, 0.0f, 0.0f}));
     assert(!harbor_pos_is_coastal({0.01f, 0.0f, 0.0f}));
     assert(harbor_pos_is_coastal({120.0f, 45.0f, -80.0f}));
@@ -1060,16 +1062,16 @@ static void test_coastal_capital_and_air_unlock_guards()
 
 static void test_planner_ornaments_and_stance_loco()
 {
-    // BUG-1663: vehicle design locomotion mapping
+    // BUG-1663 / pass2 (#302 #24): vehicle design locomotion mapping matching retail EP1 table 0x0147496C
     assert(vehicle_design_loco(0x7D433FADu) == 0);
     assert(vehicle_design_loco(0x9AD7D4AAu) == 0);
     assert(vehicle_design_loco(0xF670AA43u) == 0);
-    assert(vehicle_design_loco(0x441CD3E6u) == 1);
-    assert(vehicle_design_loco(0x449C040Fu) == 1);
-    assert(vehicle_design_loco(0x1A4E0708u) == 1);
-    assert(vehicle_design_loco(0x8F963DCBu) == 2);
-    assert(vehicle_design_loco(0x1F2A25B6u) == 2);
-    assert(vehicle_design_loco(0x2A5147A9u) == 2);
+    assert(vehicle_design_loco(0x8F963DCBu) == 1); // Military Sea
+    assert(vehicle_design_loco(0x1F2A25B6u) == 1); // Religious Sea
+    assert(vehicle_design_loco(0x2A5147A9u) == 1); // Economic Sea
+    assert(vehicle_design_loco(0x441CD3E6u) == 2); // Military Air
+    assert(vehicle_design_loco(0x449C040Fu) == 2); // Religious Air
+    assert(vehicle_design_loco(0x1A4E0708u) == 2); // Economic Air
     assert(vehicle_design_loco(0x4E3F7777u) == -1);
 
     // BUG-1664: PlannerSyncMsg optional ornament & wall style tail round-trip + backward compatibility
@@ -1306,6 +1308,121 @@ static void test_p0_15_holomessiah_wave_and_capture_guard()
     assert(!holomessiah_should_affect_city(false, false, far_dot));  // outside expanding wave cap
 }
 
+static void test_pass2_civ_and_rivals_fixes()
+{
+    using namespace civ_rivals_logic;
+
+    // #303 #3: AssignFreeCommRelPanel / AssignCommRelPanel 4-slot bounds & Guest own-civ exclusion
+    assert(comm_rel_panel_slot_allowed(0, false, false));
+    assert(comm_rel_panel_slot_allowed(3, true, false));
+    assert(!comm_rel_panel_slot_allowed(4, false, false)); // OOB write onto mpProgressBarC0 (+0xC0) blocked
+    assert(!comm_rel_panel_slot_allowed(-1, false, false));
+    assert(!comm_rel_panel_slot_allowed(1, true, true));   // Guest's own civ excluded
+    const bool full_slots[4] = {true, true, true, true};
+    const bool one_free[4] = {true, false, true, true};
+    assert(!comm_rel_panel_has_free_slot(full_slots));
+    assert(comm_rel_panel_has_free_slot(one_free));
+
+    // #278 #10 + Guardrail #4: CalculateRelationshipAbsolute (+0x89) spoof strictly one Guest/reserved vs NPC
+    assert(rel_calc_abs_spoof_side(true, true, false, false) == 1);  // Guest vs NPC -> spoof A
+    assert(rel_calc_abs_spoof_side(false, false, true, true) == 2);  // NPC vs Guest -> spoof B
+    assert(rel_calc_abs_spoof_side(true, true, true, true) == 0);    // Guest1 vs Guest2 PvP -> NEVER spoof
+    assert(rel_calc_abs_spoof_side(false, true, true, true) == 0);   // Host vs Guest PvP -> NEVER spoof
+    assert(rel_calc_abs_spoof_side(true, true, false, true) == 0);   // Guest vs Host PvP -> NEVER spoof
+    assert(rel_calc_abs_spoof_side(false, true, false, false) == 0); // Host vs NPC -> native +0x89=1
+    assert(rel_calc_abs_spoof_side(false, false, false, false) == 0);// NPC vs NPC -> untouched
+
+    // #278 #11: Raised kCapitalSwProtectRadius >= 155 m and expanded blocked capital SW damage types
+    assert(kCapitalSwProtectRadius >= 155.0f);
+    std::array<PlayerNation, kMaxPlayers> nations{};
+    nations[0] = {0, 0x100u, {0.0f, 0.0f, 0.0f}, 3000.0f, true};
+    nations[1] = {1, 0x200u, {500.0f, 0.0f, 0.0f}, 3000.0f, true};
+    assert(superweapon_blocked_by_capital(0, 0, true, {350.0f, 0.0f, 0.0f}, nations));  // 150 m <= 155 m blocked
+    assert(!superweapon_blocked_by_capital(0, 0, true, {340.0f, 0.0f, 0.0f}, nations)); // 160 m > 155 m allowed
+    for (int t : {0x4, 0xB, 0xC, 0xD, 0xE, 0x10}) {
+        assert(is_capital_blocked_sw_damage_type(t));
+        assert(pvp_damage_gate(0, 1, true, true, t) == CombatGate::Block);
+        assert(pvp_damage_gate(255, 1, false, true, t) == CombatGate::Block);
+    }
+    assert(!is_capital_blocked_sw_damage_type(0));
+    assert(pvp_damage_gate(0, 1, true, true, 0) == CombatGate::Allow);
+
+    // #278 #13: CMD_BUYCITY discrete bid tiers (32k/24k/16k/8k/4k), acceptance floor & BuyCityUnder/Over diplo
+    {
+        auto b_fair = validate_buy_city_bid(16000.0f, 16000.0f);
+        assert(b_fair.accepted && std::fabs(b_fair.charge - 16000.0f) < 0.5f && b_fair.diplo_event == 0u);
+
+        auto b_under = validate_buy_city_bid(16000.0f, 17000.0f); // within [real-1200, real-120)
+        assert(b_under.accepted && std::fabs(b_under.charge - 16000.0f) < 0.5f &&
+               b_under.diplo_event == kEventBuyCityUnder && b_under.diplo_scale < 0.0f);
+
+        auto b_reject = validate_buy_city_bid(8000.0f, 16000.0f); // below real-1200
+        assert(!b_reject.accepted);
+
+        auto b_over = validate_buy_city_bid(24000.0f, 16000.0f); // >= real+1200
+        assert(b_over.accepted && std::fabs(b_over.charge - 24000.0f) < 0.5f &&
+               b_over.diplo_event == kEventBuyCityOver && b_over.diplo_scale > 0.0f);
+
+        auto b_spoof = validate_buy_city_bid(15000.0f, 16000.0f); // non-discrete spoofed wire price rejected
+        assert(!b_spoof.accepted);
+
+        auto b_zero = validate_buy_city_bid(0.0f, 14500.0f); // legacy/debug 0.0f pays real_price
+        assert(b_zero.accepted && std::fabs(b_zero.charge - 14500.0f) < 0.5f && b_zero.diplo_event == 0u);
+    }
+
+    // #302 #24: All 9 Civ draft specs match retail EP1 vehicle design IDs (0x0147496C)
+    {
+        const auto& specs = civ_draft_specs();
+        int sea_cnt = 0, air_cnt = 0, land_cnt = 0;
+        for (const auto& sp : specs) {
+            if (sp.kind != 1)
+                continue;
+            int loco = vehicle_design_loco(sp.design_id);
+            if (loco == 0) land_cnt++;
+            else if (loco == 1) sea_cnt++;
+            else if (loco == 2) air_cnt++;
+            assert(vehicle_design_specialty(sp.design_id) >= 0);
+        }
+        assert(land_cnt == 3 && sea_cnt == 3 && air_cnt == 3);
+    }
+
+    // #302 #27: Spice geyser hostile takeover & economic order 11 gating
+    assert(is_hostile_vehicle_order(11));
+    assert(geyser_hostile_takeover_blocked(0, 1, false, false));  // Peace PvP blocked
+    assert(!geyser_hostile_takeover_blocked(0, 1, true, false));  // War PvP allowed
+    assert(geyser_hostile_takeover_blocked(0, -1, false, true));  // Offline-reserved blocked for player
+    assert(!geyser_hostile_takeover_blocked(0, -1, false, false));// NPC geyser allowed
+    assert(!geyser_hostile_takeover_blocked(-1, 1, false, false));// NPC attacking Guest geyser allowed
+
+    // #320 #7: StealEnemySpiceGeyser Easy-mode protection helper
+    assert(steal_geyser_easy_protected(0, 1, 2));
+    assert(steal_geyser_easy_protected(0, 2, 2));
+    assert(!steal_geyser_easy_protected(0, 3, 2));
+    assert(!steal_geyser_easy_protected(1, 1, 2)); // Normal difficulty not protected
+
+    // #303 #4: Guest card swap supports blank/Wanderer (0) cards when guest_owns is true
+    assert(should_swap_guest_card(true, 0u, 0x1111u));       // Guest owns blank card -> overwrite Host non-zero card
+    assert(!should_swap_guest_card(true, 0x1111u, 0x1111u)); // Same card -> no-op
+    assert(should_swap_guest_card(true, 0x2222u, 0x1111u));  // Different owned card -> swap
+    assert(!should_swap_guest_card(false, 0u, 0x1111u));     // Without guest_owns, 0 means unknown -> keep
+    assert(should_swap_guest_card(false, 0x2222u, 0x1111u)); // Non-zero card -> swap
+
+    // #278 #10: Timed Guest DiploDervish floor applies cleanly without permanent kRelDelta and expires naturally
+    {
+        bool exp = false;
+        assert(std::fabs(apply_diplo_dervish_floor_score(true, 10.0, 100.0, -6.0f, 3.5f, 3.0f, &exp) - 3.5f) < 1e-4f);
+        assert(!exp);
+        assert(std::fabs(apply_diplo_dervish_floor_score(true, 10.0, 100.0, 7.0f, 3.5f, 3.0f, &exp) - 7.0f) < 1e-4f);
+        assert(!exp);
+        assert(std::fabs(apply_diplo_dervish_floor_score(true, 10.0, 100.0, -6.0f, 0.0f, 3.0f, &exp) - 3.0f) < 1e-4f);
+        assert(!exp);
+        assert(std::fabs(apply_diplo_dervish_floor_score(true, 101.0, 100.0, -6.0f, 3.5f, 3.0f, &exp) - (-6.0f)) < 1e-4f);
+        assert(exp);
+        assert(std::fabs(apply_diplo_dervish_floor_score(false, 10.0, 100.0, -6.0f, 3.5f, 3.0f, &exp) - (-6.0f)) < 1e-4f);
+        assert(!exp);
+    }
+}
+
 int main()
 {
     test_base_distance_selection();
@@ -1332,6 +1449,7 @@ int main()
     test_comm_actions_pie_and_host_away();
     test_rivals_npc_comm_alert_transitions_and_codec();
     test_p0_15_holomessiah_wave_and_capture_guard();
+    test_pass2_civ_and_rivals_fixes();
     printf("civ_rivals_tests: all passed\n");
     return 0;
 }

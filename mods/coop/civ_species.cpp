@@ -42,7 +42,8 @@ constexpr double kCheckEvery = 0.5, kResyncGap = 3.0, kLineEvery = 1.0;
 
 using CitySpecies_t = void*(SK_THISCALL*)(void*);
 static CitySpecies_t o_CitySpecies;
-static uintptr_t a_CitySpecies, a_CitizensSync, a_HerdSpawner, a_SetSpeciesProfile;
+static uintptr_t a_CitySpecies, a_CitizensSync, a_HerdSpawner, a_SetSpeciesProfile, a_CivGetSpeciesProfile;
+constexpr uintptr_t kSpeciesProfOff = 0xB20; // cSPCreatureBase::mpSpecies (intrusive_ptr<cSpeciesProfile>)
 
 // BUG-1321: the line's species is answered only once the game has baked its model (white citizens otherwise)
 static bool g_fix_own_species_bake = true;
@@ -258,36 +259,63 @@ void species_tick(double now)
 struct Stripped {
     void* c;
     skg::ResourceKey k;
+    void* old_prof;
+    void* swapped_prof;
 };
 static std::vector<Stripped> g_stripped;
 static uint32_t g_save_stripped;
 // `coop.fix civ.own_species_save off`: the citizens are saved with the guest's key (the save check of
 // BUG-1273: a guest's species never reaches a save through the citizens of its city (the civilization's key while saving).
 static uint32_t g_save_starts, g_save_seen, g_save_nociv;
+static bool is_guest_citizen_key(const skg::ResourceKey& key)
+{
+    if (!key.instance)
+        return false;
+    if (species::is_line_key({key.instance, key.type, key.group}))
+        return true;
+    for (int i = 1; i < net::kMaxPlayers; i++) {
+        if (g_line[i].key.instance && key.instance == g_line[i].key.instance && key.group == g_line[i].key.group)
+            return true;
+    }
+    return false;
+}
 static void species_save_start()
 {
     g_stripped.clear();
     g_save_starts++;
     skg::ResourceKey world{};
+    void* world_prof = nullptr;
     if (a_CitySpecies) {
-        uint32_t m = game::mode_id();
-        if (m == modes::kCiv) {
+        // BUG-2005 / pass2 (#278 #1): Do not gate on mode_id() == kCiv. Save & Quit and Editor-exit saves
+        // run after mode_id() has already left kCiv while civilizations and citizens are still live.
+        if (nm()) {
             const void* pc = civ_rivals::orig_player_civ_ptr();
             if (!pc)
                 pc = player_civ();
-            if (pc && !IsBadReadPtr((const uint8_t*)pc + kCivSpeciesKey, 12))
+            if (pc && !IsBadReadPtr((const uint8_t*)pc + kCivSpeciesKey, 12)) {
                 world = *(const skg::ResourceKey*)((const uint8_t*)pc + kCivSpeciesKey);
-        } else if (m == modes::kSpace) {
+                if (a_CivGetSpeciesProfile) {
+                    void* sp = thiscall<void*>(a_CivGetSpeciesProfile, (void*)pc);
+                    if (sp && !IsBadReadPtr(sp, 0x510))
+                        world_prof = sp;
+                }
+            }
+        }
+        if (!world.instance) {
             static uintptr_t a_emp = H ? H->sym("Simulator::GetPlayerEmpire") : 0;
             static uintptr_t a_emp_sp = H ? H->sym("Simulator::cEmpire::GetSpeciesProfile") : 0;
             void* emp = a_emp ? skg::cdecl_call<void*>(a_emp) : nullptr;
             void* sp = emp && a_emp_sp ? thiscall<void*>(a_emp_sp, emp) : nullptr;
-            if (sp && !IsBadReadPtr(sp, 0x510))
+            if (sp && !IsBadReadPtr(sp, 0x510)) {
                 world = F<skg::ResourceKey>(sp, 0x504);
+                world_prof = sp;
+            }
             if (!world.instance || species::is_line_key({world.instance, world.type, world.group})) {
                 creations::Key hk = creations::player_key(0, creations::kCreature);
-                if (hk.instance && !species::is_line_key(hk))
+                if (hk.instance && !species::is_line_key(hk)) {
                     world = {hk.instance, hk.type, hk.group};
+                    world_prof = nullptr;
+                }
             }
         }
     }
@@ -297,20 +325,30 @@ static void species_save_start()
     }
     struct U {
         skg::ResourceKey world;
-    } u{world};
+        void* world_prof;
+    } u{world, world_prof};
     game::for_each_object(
         [](void* o, uint32_t noun, void* p) {
             if (noun != kCitizenNoun || game::is_destroyed(o) || IsBadReadPtr(o, game::kSpeciesKeyOff + 12))
                 return true;
             auto& own = F<skg::ResourceKey>(o, game::kSpeciesKeyOff);
+            void* old_prof = F<void*>(o, kSpeciesProfOff);
             g_save_seen++;
-            bool ours = species::is_line_key({own.instance, own.type, own.group}); // (any line here, a left player's too)
-            for (int i = 1; i < net::kMaxPlayers; i++)
-                ours = ours || (g_line[i].key.instance && own.instance == g_line[i].key.instance &&
-                                own.group == g_line[i].key.group);
+            bool ours = is_guest_citizen_key(own);
+            if (!ours && old_prof && !IsBadReadPtr(old_prof, 0x510))
+                ours = is_guest_citizen_key(F<skg::ResourceKey>(old_prof, 0x504));
             if (!ours)
                 return true; // (the game's own species: the civilization's, an NPC's, a tribe member's)
-            g_stripped.push_back({o, own});
+            // Pass 2 (#278 #1): cSPCreatureBase::Write overwrites +0xB28 from mpSpecies (+0xB20) + 0x504 right
+            // before serializing. cSpeciesProfile is a plain non-polymorphic struct (no vtable, no refcount;
+            // EP1 CreatureBase_SetSpeciesProfile 0x00C2245F writes [esi+0xB20] raw), so swap the raw pointer.
+            void* wp = ((U*)p)->world_prof;
+            void* swapped_prof = nullptr;
+            if (wp && wp != old_prof && !IsBadReadPtr(wp, 0x510)) {
+                F<void*>(o, kSpeciesProfOff) = wp;
+                swapped_prof = wp;
+            }
+            g_stripped.push_back({o, own, old_prof, swapped_prof});
             own = ((U*)p)->world;
             return true;
         },
@@ -321,9 +359,13 @@ static void species_save_start()
 }
 static void species_save_end()
 {
-    for (auto& x : g_stripped)
-        if (game::listed(x.c, kCitizenNoun))
+    for (auto& x : g_stripped) {
+        if (game::listed(x.c, kCitizenNoun) && !IsBadReadPtr(x.c, game::kSpeciesKeyOff + 12)) {
+            if (x.swapped_prof)
+                F<void*>(x.c, kSpeciesProfOff) = x.old_prof;
             F<skg::ResourceKey>(x.c, game::kSpeciesKeyOff) = x.k;
+        }
+    }
     g_stripped.clear();
 }
 
@@ -333,6 +375,18 @@ bool species_init()
     a_CitizensSync = H->sym("SporeCoop::CityCitizens_Sync");
     a_HerdSpawner = H->sym("SporeCoop::PlanetEco_HerdSpawner");
     a_SetSpeciesProfile = H->sym("SporeCoop::CreatureBase_SetSpeciesProfile"); // (the 4 special citizens)
+    // Pass 2 (#278 #1): Resolve cCivilization::GetSpeciesProfile (EP1 dc04aee5 0x00BEFAA0, plain ret) with
+    // ASLR-invariant 20-byte body verification so species_save_start can swap mpSpecies (+0xB20).
+    {
+        static constexpr uint8_t kCivGetSpProf[20] = {
+            0x81, 0xC1, 0x68, 0x02, 0x00, 0x00, 0x51, 0xE8, 0xE4, 0x15,
+            0x81, 0xFF, 0x8B, 0xC8, 0xE8, 0x0D, 0xFB, 0x8E, 0xFF, 0xC3};
+        uintptr_t cand = H->rebase(0x00BEFAA0u);
+        if (skg::readable((const void*)cand, sizeof(kCivGetSpProf)) &&
+            std::memcmp((const void*)cand, kCivGetSpProf, sizeof(kCivGetSpProf)) == 0) {
+            a_CivGetSpeciesProfile = cand;
+        }
+    }
     if (!a_CitySpecies || !a_CitizensSync || !a_HerdSpawner) {
         H->log(M, SK_WARN, "civ: no City_Species / CityCitizens_Sync / PlanetEco_HerdSpawner: citizens keep the civilization's species");
         a_CitySpecies = 0;
