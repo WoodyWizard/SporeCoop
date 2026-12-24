@@ -913,6 +913,8 @@ static void __cdecl h_TransferStar(void* star, uint32_t new_pol)
     if (!spaceext::star_transfer_pre(star, new_pol))
         return;
     o_TransferStar(star, new_pol);
+    // P0-20: CommManager::OnShutdown0 (EP1 0x00AE9ED0) executes deferred TryPurchaseOffer star purchases
+    // through TransferStarOwnership; star_transfer_post promotes recorded purchases from mode=0 to mode=2.
     spaceext::star_transfer_post(star, cur_owner, new_pol, 0);
     if (active() && readable(star, 0x74) && loser_id != 0xFF) {
         uint32_t after = F<uint32_t>(star, 0x54);
@@ -1452,6 +1454,11 @@ static bool sr_has_tool_matching(void* inv, Pred pred)
     return false;
 }
 
+// Verified EP1 VA (SporebinEP1/SporeApp.exe dc04aee5):
+// cSPSimulatorPlayerUFO::CalcMaxTravelDistance = 0x00FFC580 (thiscall void(cSPSimulatorPlayerUFO*), plain ret;
+// prologue 56 57 8B F9 E8 E7 64 00 00 85 C0; refreshes raw Interstellar Drive pointer mHandler at [this+0x1C]).
+constexpr uintptr_t kEP1_PlayerUFO_CalcMaxTravelDistance = 0x00FFC580u;
+
 static bool sr_grant_tool(void* inv, uint32_t hash)
 {
     if (!readable(inv, 0x10) || !a_AddItemByKey)
@@ -1460,6 +1467,13 @@ static bool sr_grant_tool(void* inv, uint32_t hash)
     if (vcall<bool>(inv, 0x74 / 4, tk.v))
         return false;
     thiscall<void>(a_AddItemByKey, inv, tk.v);
+    if (spacelogic::is_interstellar_tool(hash)) {
+        void* ufo_mgr = a_PlayerUFOGet ? cdecl_call<void*>(a_PlayerUFOGet) : nullptr;
+        if (readable(ufo_mgr, 0x20)) {
+            F<void*>(ufo_mgr, 0x1C) = nullptr;
+            thiscall<void>(kEP1_PlayerUFO_CalcMaxTravelDistance, ufo_mgr);
+        }
+    }
     return vcall<bool>(inv, 0x74 / 4, tk.v);
 }
 

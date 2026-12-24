@@ -52,7 +52,8 @@ bool g_ok;
 // F<>, offsets, Kind, Key, DownShip live in spacecoop_internal.h (BUG-2000).
 float g_repair_dist = 60.f; // coop.space repairdist <m> (tests: 0 = nobody can repair)
 
-uintptr_t a_PlayerUFOGet, a_Context, a_ActivePlanet, a_StarMgr, a_GetStarRecord, a_ModeSpace, a_EnterSystem,
+uintptr_t a_PlayerUFOGet, a_Context, a_ActivePlanet, a_ActiveStarRec, a_StarMgr, a_GetStarRecord, a_ModeSpace,
+    a_EnterSystem,
     a_LeavePlanet, a_TravelSystem, a_PlanetCleanup, a_PlanetCleanupMgr, a_AddHealth, a_SetHealth, a_Destroyed,
     a_SetState, a_TerraA, a_TerraW, a_TerraT, a_TerraMgr, a_SpaceGame, a_AddItemByKey, a_Trading, a_CreateTrading,
     a_AddMoney, a_PlayerEmpire, a_CinematicMgr, a_MessageMgr, a_MissionMgr, a_SetFlightSchool, a_SetMission201,
@@ -1942,6 +1943,32 @@ static bool has_tool_matching(void* inv, Pred pred)
     return false;
 }
 
+// Verified EP1 VAs (SporebinEP1/SporeApp.exe dc04aee5):
+// - cSPSimulatorPlayerUFO::CalcMaxTravelDistance = 0x00FFC580 (thiscall void(cSPSimulatorPlayerUFO*), plain ret;
+//   prologue 56 57 8B F9 E8 E7 64 00 00 85 C0; refreshes raw Interstellar Drive pointer mHandler at [this+0x1C]).
+// - cCity::RemoveBuilding (DestroyAgent) = 0x00BE3530 (thiscall void(cCity*, void* building), ret 4;
+//   prologue 56 8B 74 24 08 57 8B F9 85 F6 74 26; calls AddRef, NounManager::RemoveNoun 0x00B22560,
+//   cCity::RemoveAgent 0x00BE34A0 [erases from mAgents340, frees mCircleA3ec slot, ProcessBuildingUpdate], Release;
+//   called by cSimulatorSpaceGame::HandleMessage at 0x0100BC92 and 0x0100C0F0).
+// - cCity::RemoveTurret = 0x00BE21C0 (thiscall void(cCity*, void* turret, int flag), ret 8;
+//   prologue 53 8B D9 8B 83 54 03 00 00 3B 83 58 03 00 00; frees turret slot city+0x4B4, calls RemoveNoun,
+//   erases from mTurrets city+0x354, calls cCity::Update; called by HandleMessage at 0x0100BD03 on turret sell).
+// - cCity::Update = 0x00BD9FA0 (thiscall void(cCity*), plain ret; prologue 56 8B F1 83 BE F0 02 00 00 00 74 18;
+//   called by cSimulatorSpaceGame::HandleMessage at 0x0100BD0A right after RemoveBuilding / RemoveTurret).
+constexpr uintptr_t kEP1_PlayerUFO_CalcMaxTravelDistance = 0x00FFC580u;
+constexpr uintptr_t kEP1_City_RemoveBuilding = 0x00BE3530u;
+constexpr uintptr_t kEP1_City_RemoveTurret = 0x00BE21C0u;
+constexpr uintptr_t kEP1_City_Update = 0x00BD9FA0u;
+
+static void refresh_ufo_drive_cache()
+{
+    void* ufo_mgr = a_PlayerUFOGet ? cdecl_call<void*>(a_PlayerUFOGet) : nullptr;
+    if (!ufo_mgr || !skg::readable(ufo_mgr, 0x20))
+        return;
+    F<void*>(ufo_mgr, 0x1C) = nullptr;
+    thiscall<void>(kEP1_PlayerUFO_CalcMaxTravelDistance, ufo_mgr);
+}
+
 static bool grant_tool(void* inv, uint32_t hash)
 {
     if (!inv || !a_AddItemByKey || !skg::readable(inv, 0x10))
@@ -1950,6 +1977,8 @@ static bool grant_tool(void* inv, uint32_t hash)
     if (vcall<bool>(inv, 0x74 / 4, tk.v))
         return false;
     thiscall<void>(a_AddItemByKey, inv, tk.v);
+    if (spacelogic::is_interstellar_tool(hash))
+        refresh_ufo_drive_cache();
     return vcall<bool>(inv, 0x74 / 4, tk.v);
 }
 
@@ -2676,6 +2705,9 @@ static uint32_t SK_THISCALL h_SpaceGameMsg(void* sg, uint32_t msg, int* data)
                       msg == spacelogic::kColonyOpRepairHall || msg == spacelogic::kColonyOpDestroyHall);
     uint32_t pid = 0, noun = 0;
     net::Vec3 pos{};
+    game::LiveRef target_ref{};
+    bool pre_alive = false;
+    int pre_dmg_state = -1;
     bool captured = false;
     if (is_col_op && g_world_combat_fix && !g_applying_combat && in_space() && connected() &&
         (spaceext::is_host() || !own_world::space_other()) && sg && skg::readable(sg, 0x20)) {
@@ -2691,12 +2723,30 @@ static uint32_t SK_THISCALL h_SpaceGameMsg(void* sg, uint32_t msg, int* data)
             pid = active_planet_id_now();
             noun = game::noun_id(target);
             if (pid && spacelogic::is_valid_colony_op(msg, noun) && game::object_position(target, pos) &&
-                net::finite3(&pos.x))
-                captured = true;
+                net::finite3(&pos.x)) {
+                target_ref = game::live_ref(target, noun);
+                bool destroyed_before =
+                    readable_vt(target, 0x28, 0x30) ? skg::vcall<bool>(target, 0x2C / 4) : false;
+                pre_alive = (bool)target_ref && !destroyed_before;
+                if (msg == spacelogic::kColonyOpRepairHall && skg::readable(target, 0x158))
+                    pre_dmg_state = F<int>(target, 0x154); // cBuilding::mCombatant (+0x120) -> mDamageState (+0x34)
+                captured = pre_alive;
+            }
         }
     }
     uint32_t res = o_SpaceGameMsg(sg, msg, data);
     if (captured) {
+        // P0-19: Verify native command post-condition before broadcasting so failed repairs
+        // (insufficient Sporebucks) or failed sells/demolishes never sync remotely.
+        bool post_alive = game::alive(target_ref);
+        if (post_alive && skg::readable(target_ref.p, 0x28) && readable_vt(target_ref.p, 0x28, 0x30) &&
+            skg::vcall<bool>(target_ref.p, 0x2C / 4))
+            post_alive = false;
+        int post_dmg_state = -1;
+        if (msg == spacelogic::kColonyOpRepairHall && post_alive && skg::readable(target_ref.p, 0x158))
+            post_dmg_state = F<int>(target_ref.p, 0x154);
+        if (!spacelogic::colony_op_succeeded(msg, pre_alive, pre_dmg_state, post_alive, post_dmg_state))
+            return res;
         net::Writer w;
         w.u8(WC_COLONY_OP);
         w.u32(pid);
@@ -4022,6 +4072,8 @@ static void flush_pending_missions_task(void*)
             if (vcall<bool>(inv, 0x74 / 4, k.v)) // HasTool: no second copy
                 continue;
             thiscall<void>(a_AddItemByKey, inv, k.v);
+            if (spacelogic::is_interstellar_tool(k.v[0]))
+                refresh_ufo_drive_cache();
             got++;
         }
         g_tools_got += got;
@@ -4561,7 +4613,22 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                             F<float>(tc, 0x38) = mhp;
                     }
                 } else if (msg == spacelogic::kColonyOpSell || msg == spacelogic::kColonyOpDestroyHall) {
-                    game::destroy_instance(target);
+                    // P0-19: Remove building/turret through owning cCity so mAgents340/mTurrets and
+                    // layout slots clear cleanly and city->Update() refreshes colony state.
+                    void* city = nullptr;
+                    if (readable_vt(target, 0x28, 0x34)) {
+                        void* comm = skg::vcall<void*>(target, 0x30 / 4);
+                        city = comm ? game::cast(comm, spacelogic::kCityType) : nullptr;
+                    }
+                    if (city && skg::readable(city, 0x360)) {
+                        if (noun == spacelogic::kTurretNoun)
+                            thiscall<void>(kEP1_City_RemoveTurret, city, target, 0);
+                        else
+                            thiscall<void>(kEP1_City_RemoveBuilding, city, target);
+                        thiscall<void>(kEP1_City_Update, city);
+                    } else {
+                        game::destroy_instance(target);
+                    }
                     if (spaceext::is_host()) {
                         flush_active_planet_city_data(pid);
                         spacemap::sync_colony_cities_now(pid);
@@ -5294,6 +5361,7 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_PlayerUFOGet = S("Simulator::cSimulatorPlayerUFO::Get");
     a_Context = S("SporeCoop::Space_GetCurrentContext");
     a_ActivePlanet = S("SporeCoop::Space_GetActivePlanet");
+    a_ActiveStarRec = S("Simulator::GetActiveStarRecord");
     a_StarMgr = S("Simulator::cStarManager::Get");
     a_MsgMgr = S("App::IMessageManager::Get");
     a_GetStarRecord = S("Simulator::cStarManager::GetStarRecord");
@@ -6295,9 +6363,14 @@ std::string debug(const std::vector<std::string>& a)
             if (idx < 0)
                 return "not there";
             void* out = nullptr;
+            if (spacelogic::is_interstellar_tool(h))
+                if (void* um = a_PlayerUFOGet ? cdecl_call<void*>(a_PlayerUFOGet) : nullptr; um && skg::readable(um, 0x20))
+                    F<void*>(um, 0x1C) = nullptr;
             bool ok = vcall<bool>(inv, 0x7C / 4, idx, &out, -1); // TakeItem
             if (out)
                 vcall<void>(out, 0x08 / 4); // Release
+            if (spacelogic::is_interstellar_tool(h))
+                refresh_ufo_drive_cache();
             snprintf(b, sizeof b, "removed %08X: %s", h, ok ? "ok" : "failed");
             return b;
         }
@@ -6307,6 +6380,8 @@ std::string debug(const std::vector<std::string>& a)
         if (vcall<bool>(inv, 0x74 / 4, tk.v)) // HasTool
             return "already there";
         thiscall<void>(a_AddItemByKey, inv, tk.v);
+        if (spacelogic::is_interstellar_tool(h))
+            refresh_ufo_drive_cache();
         snprintf(b, sizeof b, "added %08X: %s", h, vcall<bool>(inv, 0x74 / 4, tk.v) ? "ok" : "not in the inventory");
         return b;
     }

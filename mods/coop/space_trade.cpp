@@ -82,7 +82,22 @@ constexpr double kOfferLife = 120.0;           // an unanswered offer is decline
 static const SkHost* H;
 static SkMod* M;
 static uintptr_t a_SpaceGame, a_AddItemByKey, a_AddAmmo, a_ConsumeAmmo, a_Trading, a_CreateTrading, a_AddMoney,
-    a_PlayerEmpire, a_PropMgr, a_GetFloat, a_Tune, a_MessageMgr, a_BadgeRank;
+    a_PlayerEmpire, a_PropMgr, a_GetFloat, a_Tune, a_MessageMgr, a_BadgeRank, a_PlayerUFOGet, a_ToolMgr, a_LoadTool,
+    a_GetTool;
+
+// Verified EP1 VAs (SporebinEP1/SporeApp.exe dc04aee5):
+// - cSPSimulatorPlayerUFO::CalcMaxTravelDistance = 0x00FFC580 (thiscall void(cSPSimulatorPlayerUFO*), plain ret
+//   at 0x00FFC688/0x00FFC690; prologue 56 57 8B F9 E8 E7 64 00 00 85 C0; scans all 11 Interstellar Drive keys
+//   0x016DBB14..0x016DBA9C via inv vt+0x68 and refreshes raw cSpaceToolData* mHandler at [this+0x1C]; called
+//   lazily by ScaledTravelTime 0x00FFC6A0 at 0x00FFC6AF only when [esi+0x1C] == 0).
+// - cSpaceToolData::GetUpgradeID = 0x0104BE90 (thiscall uint32_t*(cSpaceToolData*, uint32_t out[3]), ret 4;
+//   bytes 8B 91 90 01 00 00 8B 44 24 04 89 10 ...; copies prerequisite ResourceKey from [tool+0x190..+0x198];
+//   called by cPlayerInventory::AddToInventory 0x00FF4780 at 0x00FF47B4 and 0x00FF47E0).
+// - mUpgradedToolIds push_back = 0x004E1A10 (thiscall void(void* keyVec, const uint32_t key[3]), ret 4;
+//   prologue 55 8B EC 83 EC 10 89 4D F4; called by cPlayerInventory::AddToInventory at 0x00FF48E2 on inv+0x74).
+constexpr uintptr_t kEP1_PlayerUFO_CalcMaxTravelDistance = 0x00FFC580u;
+constexpr uintptr_t kEP1_ToolData_GetUpgradeID = 0x0104BE90u;
+constexpr uintptr_t kEP1_KeyVec_PushBack = 0x004E1A10u;
 
 template <typename T>
 static T& F(void* p, uintptr_t off) { return *(T*)((uint8_t*)p + off); }
@@ -301,6 +316,25 @@ static void refresh_palettes()
     void* mm = a_MessageMgr ? cdecl_call<void*>(a_MessageMgr) : nullptr;
     if (mm)
         vcall<void>(mm, 0x18 / 4, kMsgInventoryChanged, (void*)nullptr, (void*)nullptr, 0); // MessagePost
+}
+
+// P0-17: cSPSimulatorPlayerUFO::mHandler (+0x1C) caches a raw non-refcounted cSpaceToolData* to the
+// highest owned Interstellar Drive, and kMsgInventoryChanged (0x57F3749) never updates it. Zero it
+// before removing items and refresh via CalcMaxTravelDistance() after any drive/inventory change.
+static void clear_ufo_drive_cache()
+{
+    void* ufo_mgr = a_PlayerUFOGet ? cdecl_call<void*>(a_PlayerUFOGet) : nullptr;
+    if (ufo_mgr && skg::readable(ufo_mgr, 0x20))
+        F<void*>(ufo_mgr, 0x1C) = nullptr;
+}
+
+static void refresh_ufo_drive()
+{
+    void* ufo_mgr = a_PlayerUFOGet ? cdecl_call<void*>(a_PlayerUFOGet) : nullptr;
+    if (!ufo_mgr || !skg::readable(ufo_mgr, 0x20))
+        return;
+    F<void*>(ufo_mgr, 0x1C) = nullptr;
+    thiscall<void>(kEP1_PlayerUFO_CalcMaxTravelDistance, ufo_mgr);
 }
 
 static std::string utf8(const char16_t* s, size_t max = 80)
@@ -580,15 +614,20 @@ static int add_charges(const Key& key, int n)
     thiscall<void>(a_AddItemByKey, inv, key.v);
     void* item = vcall<void*>(inv, 0x68 / 4, key.v);
     t = as_tool(item);
-    if (!t)
+    if (!t) {
+        refresh_ufo_drive();
         return 0;
+    }
     if (!(F<uint32_t>(t, kFlags) & 0x20)) {
         // BUG-1734: reject non-ammo permanent unlock tools arriving via K_TOOL AddItemByKey.
+        clear_ufo_drive_cache();
         vcall<bool>(inv, 0x78 / 4, item); // RemoveItem
+        refresh_ufo_drive();
         refresh_palettes();
         return 0;
     }
     set_charges(t, std::min(n, std::max(1, F<int>(t, kMaxAmmo))));
+    refresh_ufo_drive();
     refresh_palettes();
     return F<int>(t, kAmmo);
 }
@@ -1684,6 +1723,126 @@ COOP_FIX("space.keep_items_missed", "BUG-0826", g_keep_missed_fix,
 static std::vector<InvItem> g_inv_missed;
 static uint32_t g_inv_missed_epoch, g_inv_missed_kept;
 
+// P0-18: Query a tool's immediate prerequisite ResourceKey via cToolManager::LoadTool + GetUpgradeID (0x0104BE90).
+// Also returns the loaded tool's canonical ResourceKey (item->vt[0x18/4]) when out_canon is non-null.
+static bool tool_upgrade_prereq(void* tm, const Key& k, Key& out_prereq, Key* out_canon = nullptr)
+{
+    out_prereq = Key{};
+    if (!tm || !a_LoadTool)
+        return false;
+    void* item = nullptr;
+    thiscall<bool>(a_LoadTool, tm, k.v, &item);
+    if (!item || !skg::readable(item, 0x20))
+        return false;
+    if (out_canon) {
+        if (const uint32_t* ck = vcall<const uint32_t*>(item, 0x18 / 4))
+            memcpy(out_canon->v, ck, 12);
+    }
+    bool has_prereq = false;
+    if (void* t = as_tool(item)) {
+        if (skg::readable(t, 0x19C)) {
+            thiscall<uint32_t*>(kEP1_ToolData_GetUpgradeID, t, out_prereq.v);
+            has_prereq = (out_prereq.v[0] != 0u || out_prereq.v[1] != 0u || out_prereq.v[2] != 0u);
+        }
+    }
+    vcall<void>(item, 0x08 / 4); // Release
+    return has_prereq;
+}
+
+// P0-18: Restore an upgraded tool by walking its prerequisite chain (GetUpgradeID) and adding each missing
+// tier from base to target via LoadTool + AddToInventory(item, 0, true), avoiding both AddToInventory's
+// prerequisite rejection and AddItemByKey's fake "New Tool Acquired" toast spam.
+static bool add_tool_with_prereqs(void* inv, const Key& target_key)
+{
+    if (vcall<int>(inv, 0x64 / 4, 2, target_key.v) >= 0)
+        return true;
+    void* tm = a_ToolMgr ? cdecl_call<void*>(a_ToolMgr) : nullptr;
+    if (tm && a_LoadTool && a_GetTool) {
+        std::vector<Key> chain;
+        Key cur = target_key;
+        for (int depth = 0; depth < 16; depth++) {
+            bool seen = false;
+            for (const auto& prev_k : chain)
+                if (prev_k == cur) {
+                    seen = true;
+                    break;
+                }
+            if (seen)
+                break;
+            chain.push_back(cur);
+            Key prereq{};
+            if (!tool_upgrade_prereq(tm, cur, prereq))
+                break;
+            if (thiscall<void*>(a_GetTool, inv, prereq.v) != nullptr)
+                break;
+            cur = prereq;
+        }
+        std::reverse(chain.begin(), chain.end());
+        for (const Key& ck : chain) {
+            void* item = nullptr;
+            thiscall<bool>(a_LoadTool, tm, ck.v, &item);
+            if (!item || !skg::readable(item, 0x20))
+                break;
+            bool ok = vcall<bool>(inv, 0x80 / 4, item, (void*)nullptr, true); // AddToInventory(..., bDoAdd=true)
+            vcall<void>(item, 0x08 / 4);                                       // Release
+            if (!ok)
+                break;
+        }
+        if (vcall<int>(inv, 0x64 / 4, 2, target_key.v) >= 0)
+            return true;
+    }
+    if (a_AddItemByKey) {
+        thiscall<void>(a_AddItemByKey, inv, target_key.v);
+        return vcall<int>(inv, 0x64 / 4, 2, target_key.v) >= 0;
+    }
+    return false;
+}
+
+// P0-18: Rebuild cPlayerInventory::mUpgradedToolIds (+0x74, eastl::vector<ResourceKey>) strictly from the
+// prerequisite chains of the tools now in mInventoryItems so neither stale Host upgrade history nor duplicate
+// entries from chain restoration remain.
+static void reconcile_upgraded_tool_ids(void* inv)
+{
+    void* tm = a_ToolMgr ? cdecl_call<void*>(a_ToolMgr) : nullptr;
+    if (!inv || !tm || !a_LoadTool || !skg::readable((uint8_t*)inv + 0x74, 12))
+        return;
+    uint8_t* begin = F<uint8_t*>(inv, 0x74);
+    uint8_t* end = F<uint8_t*>(inv, 0x78);
+    uint8_t* cap = F<uint8_t*>(inv, 0x7C);
+    if (end < begin || cap < end || ((uintptr_t)(end - begin) % 12u) != 0u || (uintptr_t)(end - begin) > 12u * 1024u)
+        return;
+    std::vector<Key> upgraded;
+    auto push_unique = [&](const Key& k) {
+        if (k.v[0] == 0u && k.v[1] == 0u && k.v[2] == 0u)
+            return;
+        for (const auto& e : upgraded)
+            if (e == k)
+                return;
+        upgraded.push_back(k);
+    };
+    int n = vcall<int>(inv, 0x5C / 4);
+    for (int i = 0; i < n && i < 256; i++) {
+        void* it = vcall<void*>(inv, 0x60 / 4, i);
+        void* t = as_tool(it);
+        if (!t || !skg::readable(t, 0x19C))
+            continue;
+        Key prereq{};
+        thiscall<uint32_t*>(kEP1_ToolData_GetUpgradeID, t, prereq.v);
+        for (int depth = 0; depth < 16 && (prereq.v[0] || prereq.v[1] || prereq.v[2]); depth++) {
+            Key canon = prereq;
+            Key next_prereq{};
+            bool has_next = tool_upgrade_prereq(tm, prereq, next_prereq, &canon);
+            push_unique(canon);
+            if (!has_next || next_prereq == prereq)
+                break;
+            prereq = next_prereq;
+        }
+    }
+    F<uint8_t*>(inv, 0x78) = begin; // ResourceKey is trivial POD (12 bytes); clear keeping capacity
+    for (const Key& k : upgraded)
+        thiscall<void>(kEP1_KeyVec_PushBack, (uint8_t*)inv + 0x74, k.v);
+}
+
 // make the game's hold `want`; returns how many items could not be made as they were (logged); `missed` gets them
 static uint32_t g_inv_restored, g_inv_failed, g_inv_removed, g_inv_starters_kept;
 static int apply_inv(const Inv& want, std::vector<InvItem>* missed = nullptr)
@@ -1691,6 +1850,8 @@ static int apply_inv(const Inv& want, std::vector<InvItem>* missed = nullptr)
     void* inv = inventory();
     if (!inv)
         return -1;
+    // P0-17: Clear cached raw Interstellar Drive pointer before removing any items.
+    clear_ufo_drive_cache();
     std::vector<uint32_t> want_tools;
     for (auto& x : want.items)
         if (x.type == 2)
@@ -1735,12 +1896,43 @@ static int apply_inv(const Inv& want, std::vector<InvItem>* missed = nullptr)
         H->log(M, SK_INFO, "trade: own hold: preserved %u starter tools from host save (BUG-1570)",
                (unsigned)starters_kept_now.size());
     }
-    // 2. my cargo slots (bought upgrades): AddCargoSlots(n) vt+0x94 (0xFF39E0, ret 4); never fewer
-    int slots = vcall<int>(inv, 0x88 / 4);
-    if (want.slots > slots && want.slots - slots <= 64)
-        vcall<void>(inv, 0x94 / 4, want.slots - slots);
-    // BUG-0679: fewer: the free slots beyond mine go (the host's items left in step 1, so theirs are free)
-    for (int guard = 0; g_keep_slots_fix && want.slots >= 0 && guard < 64 && vcall<int>(inv, 0x88 / 4) > want.slots; guard++) {
+    // 2. P0-18: restore tools FIRST in prerequisite order so Tier 2-5 upgrades pass AddToInventory's
+    // prerequisite check and any +5 cargo slots added by kCargoSlotsType (0xA8CFDBDA) are reconciled in step 3.
+    int slots_before_tools = vcall<int>(inv, 0x88 / 4);
+    std::vector<const InvItem*> todo_tools, todo_cargo;
+    for (auto& x : want.items) {
+        if (x.type == 2)
+            todo_tools.push_back(&x);
+        else
+            todo_cargo.push_back(&x);
+    }
+    for (int pass = 0; pass < 4 && !todo_tools.empty(); pass++) {
+        std::vector<const InvItem*> again;
+        for (const InvItem* x : todo_tools) {
+            int i = vcall<int>(inv, 0x64 / 4, 2, x->key.v); // FindItem
+            void* it = i >= 0 ? vcall<void*>(inv, 0x60 / 4, i) : nullptr;
+            if (!it) {
+                add_tool_with_prereqs(inv, x->key);
+                i = vcall<int>(inv, 0x64 / 4, 2, x->key.v);
+                it = i >= 0 ? vcall<void*>(inv, 0x60 / 4, i) : nullptr;
+            }
+            void* t = as_tool(it);
+            if (!t) {
+                again.push_back(x);
+                continue;
+            }
+            if (x->ammo >= 0 && (F<uint32_t>(t, kFlags) & 0x20))
+                set_charges(t, x->ammo);
+        }
+        todo_tools = std::move(again);
+    }
+    reconcile_upgraded_tool_ids(inv);
+    // 3. P0-18: adjust cargo slots AFTER tool restoration so kCargoSlotsType tools never compound +5 slots per rejoin.
+    int slots_after_tools = vcall<int>(inv, 0x88 / 4);
+    int target_slots = spacelogic::restore_target_cargo_slots(want.slots, slots_before_tools, g_keep_slots_fix);
+    if (target_slots > slots_after_tools && target_slots - slots_after_tools <= 64)
+        vcall<void>(inv, 0x94 / 4, target_slots - slots_after_tools); // AddCargoSlots
+    for (int guard = 0; target_slots >= 0 && guard < 128 && vcall<int>(inv, 0x88 / 4) > target_slots; guard++) {
         void* free_slot = nullptr;
         int n = vcall<int>(inv, 0x5C / 4);
         for (int i = n - 1; i >= 0 && !free_slot; i--) {
@@ -1752,30 +1944,12 @@ static int apply_inv(const Inv& want, std::vector<InvItem>* missed = nullptr)
             break;
         g_inv_slots_removed++;
     }
-    // 3. mine comes back: tools first (an upgrade needs its base tool: a few passes), then cargo
-    std::vector<const InvItem*> todo;
-    for (auto& x : want.items)
-        todo.push_back(&x);
-    for (int pass = 0; pass < 4 && !todo.empty(); pass++) {
+    // 4. restore cargo (spice, plants, animals, artifacts) into the exact cargo slot count
+    for (int pass = 0; pass < 4 && !todo_cargo.empty(); pass++) {
         std::vector<const InvItem*> again;
-        for (const InvItem* x : todo) {
+        for (const InvItem* x : todo_cargo) {
             int i = vcall<int>(inv, 0x64 / 4, (int)x->type, x->key.v); // FindItem
             void* it = i >= 0 ? vcall<void*>(inv, 0x60 / 4, i) : nullptr;
-            if (x->type == 2) {
-                if (!it && a_AddItemByKey) {
-                    thiscall<void>(a_AddItemByKey, inv, x->key.v);
-                    i = vcall<int>(inv, 0x64 / 4, 2, x->key.v);
-                    it = i >= 0 ? vcall<void*>(inv, 0x60 / 4, i) : nullptr;
-                }
-                void* t = as_tool(it);
-                if (!t) {
-                    again.push_back(x);
-                    continue;
-                }
-                if (x->ammo >= 0 && (F<uint32_t>(t, kFlags) & 0x20))
-                    set_charges(t, x->ammo);
-                continue;
-            }
             int have = it ? F<int>(it, 0x10) : 0;
             if (have >= x->count)
                 continue;
@@ -1789,14 +1963,22 @@ static int apply_inv(const Inv& want, std::vector<InvItem>* missed = nullptr)
                 continue;
             again.push_back(x);
         }
-        todo = std::move(again);
+        todo_cargo = std::move(again);
     }
-    for (const InvItem* x : todo) {
+    for (const InvItem* x : todo_tools) {
         failed++;
         if (missed)
             missed->push_back(*x);
         H->log(M, SK_WARN, "trade: own hold: %08X (type %d x%d) could not come back", x->key.v[0], x->type, x->count);
     }
+    for (const InvItem* x : todo_cargo) {
+        failed++;
+        if (missed)
+            missed->push_back(*x);
+        H->log(M, SK_WARN, "trade: own hold: %08X (type %d x%d) could not come back", x->key.v[0], x->type, x->count);
+    }
+    // P0-17: Refresh cSPSimulatorPlayerUFO::mHandler (+0x1C) via CalcMaxTravelDistance() after drive changes.
+    refresh_ufo_drive();
     refresh_palettes();
     g_inv_removed += removed;
     H->log(M, SK_INFO, "trade: own hold back: %u items, %d of the host's out, %d not restored (BUG-0678)",
@@ -2900,7 +3082,11 @@ static bool init(const SkHost* h, SkMod* m)
     a_Tune = S("SporeCoop::DifficultyTuning_GetFloat");
     a_MessageMgr = S("App::IMessageManager::Get");
     a_BadgeRank = S("SporeCoop::BadgeManager_GetRank");     // GD-62
-    a_AnimalCargo = S("SporeCoop::AnimalCargo_Create");     // BUG-0679
+    a_PlayerUFOGet = S("Simulator::cSimulatorPlayerUFO::Get"); // P0-17
+    a_ToolMgr = S("Simulator::cToolManager::Get");             // P0-18
+    a_LoadTool = S("Simulator::cToolManager::LoadTool");       // P0-18
+    a_GetTool = S("Simulator::cPlayerInventory::GetTool");     // P0-18
+    a_AnimalCargo = S("SporeCoop::AnimalCargo_Create");        // BUG-0679
     a_AnimalMgr = S("SporeCoop::AnimalCargo_Manager");
     a_PlantMgr = S("SporeCoop::PlantCargo_Manager");
     a_PlantFind = S("SporeCoop::PlantCargo_Template");

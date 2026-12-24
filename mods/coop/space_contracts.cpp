@@ -302,11 +302,25 @@ bool tool_key(uint32_t hash, uint32_t key[3])
     return false;
 }
 
+// Verified EP1 VA (SporebinEP1/SporeApp.exe dc04aee5):
+// cPlayerInventory::IsUpgradedTool = 0x00FF3BC0 (thiscall bool(cPlayerInventory*, const uint32_t key[3]), ret 4;
+// bytes 8B 44 24 04 56 8B 71 78 8B 49 74 50 56 51 E8 FD D0 AC FF; searches mUpgradedToolIds [inv+0x74..inv+0x78]).
+constexpr uintptr_t kEP1_PlayerInventory_IsUpgradedTool = 0x00FF3BC0u;
+
 bool has_tool(uint32_t hash)
 {
     uint32_t k[3];
     void* inv = inventory();
     return inv && tool_key(hash, k) && vcall<bool>(inv, 0x74 / 4, (const uint32_t*)k);
+}
+
+bool is_upgraded_tool(uint32_t hash)
+{
+    uint32_t k[3];
+    void* inv = inventory();
+    if (!inv || !skg::readable(inv, 0x80) || !tool_key(hash, k))
+        return false;
+    return thiscall<bool>(kEP1_PlayerInventory_IsUpgradedTool, inv, (const uint32_t*)k);
 }
 
 bool give_tool(uint32_t hash)
@@ -378,6 +392,13 @@ void flush_owed(void*)
             n_tools++;
         if (o.key[0] && a_AddItemByKey && !vcall<bool>(inventory(), 0x74 / 4, (const uint32_t*)o.key)) {
             thiscall<void>(a_AddItemByKey, inventory(), (const uint32_t*)o.key);
+            // P0-17: refresh cSPSimulatorPlayerUFO::mHandler (+0x1C) via verified EP1 CalcMaxTravelDistance (0x00FFC580).
+            if (spacelogic::is_interstellar_tool(o.key[0]) && a_PlayerUFOGet) {
+                if (void* um = cdecl_call<void*>(a_PlayerUFOGet); um && skg::readable(um, 0x20)) {
+                    F<void*>(um, 0x1C) = nullptr;
+                    thiscall<void>(0x00FFC580u, um);
+                }
+            }
             tool = true;
         }
         g_owed_paid++;
@@ -443,8 +464,8 @@ spacelogic::ContractToolPlan personal_tool(uint8_t type, uint32_t proposed)
     if (type != T_ARMADA && type != T_SURVEY)
         return {};
     const int rank = !inventory() || spaceext::hold_grants() || spaceext::badge_restore_pending() ? -1 : my_empire_rank();
-    return type == T_ARMADA ? spacelogic::contract_tool_plan(kArmadaTools, proposed, rank, has_tool)
-                            : spacelogic::contract_tool_plan(kSurveyTools, proposed, rank, has_tool);
+    return type == T_ARMADA ? spacelogic::contract_tool_plan(kArmadaTools, proposed, rank, has_tool, is_upgraded_tool)
+                            : spacelogic::contract_tool_plan(kSurveyTools, proposed, rank, has_tool, is_upgraded_tool);
 }
 
 // ---- texts ----
@@ -907,7 +928,7 @@ std::string offer(uint8_t type, const std::string& arg)
             return "no colony of the host for the armada";
         c.targets.push_back({pl & 0xFFFFFF, 0, pl});
         c.money = 25000;
-        c.tool = spacelogic::contract_tool_plan(kArmadaTools, 0, rank, has_tool).hash;
+        c.tool = spacelogic::contract_tool_plan(kArmadaTools, 0, rank, has_tool, is_upgraded_tool).hash;
         c.waves = 2;
     } else {
         uint32_t from = star_of(my_place());
@@ -917,7 +938,7 @@ std::string offer(uint8_t type, const std::string& arg)
         if (c.targets.empty())
             return "no stars near the host (in the galaxy view?)";
         c.money = 15000;
-        c.tool = spacelogic::contract_tool_plan(kSurveyTools, 0, rank, has_tool).hash;
+        c.tool = spacelogic::contract_tool_plan(kSurveyTools, 0, rank, has_tool, is_upgraded_tool).hash;
     }
     if (!c.tool)
         c.money *= 2; // every tool of the list is in the cargo already
