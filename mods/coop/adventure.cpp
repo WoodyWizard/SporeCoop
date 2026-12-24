@@ -1189,10 +1189,8 @@ static int current_ga_party_percent()
     if (!connected() || spaceext::rivals())
         return 100;
     int choice = settings::get(settings::kPartyDifficulty);
-    // Respect `coop.fix core.party_tuning off` when party::percent_now() reports 100 despite non-100 setting.
-    if (choice != party::k100 && party::percent_now() == 100)
-        return 100;
-    return adventure_party_percent(choice, active_adventure_players(), spaceext::rivals());
+    return resolve_ga_party_percent(is_host(), choice, active_adventure_players(), party::percent_now(),
+                                    spaceext::rivals());
 }
 
 static float scale_ga_player_hit_npc(float damage)

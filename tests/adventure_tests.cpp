@@ -1986,7 +1986,8 @@ static void test_pass2_ga_play_audit_fixes()
         CHECK(gv.mark_visited(0, 1, 0u));
     }
 
-    // P1 #303 #2 (ga-side): Unified GA party difficulty for solo-in-GA & Space Rivals runs.
+    // P1 #303 #2 (ga-side): Unified GA party difficulty for solo-in-GA & Space Rivals runs,
+    // plus Host vs Guest party_tuning resolution (Guests still scale even when party::percent_now() == 100).
     CHECK(adventure_party_percent(3 /*k200*/, 1, false) == 100); // solo-in-GA -> 100%
     CHECK(adventure_party_percent(4 /*kAuto*/, 1, false) == 100);
     CHECK(adventure_party_percent(3 /*k200*/, 4, true) == 100);  // Space Rivals -> 100%
@@ -1994,6 +1995,25 @@ static void test_pass2_ga_play_audit_fixes()
     CHECK(adventure_party_percent(4 /*kAuto*/, 2, false) == 125);
     CHECK(adventure_party_percent(4 /*kAuto*/, 4, false) == 175);
     CHECK(adventure_party_percent(3 /*k200*/, 2, false) == 200);
+
+    // Guest (elected Run Leader or Follower) with party::percent_now() == 100 still scales 125%-200% in 2p-4p GA.
+    CHECK(resolve_ga_party_percent(false, 4 /*kAuto*/, 2, 100, false) == 125);
+    CHECK(resolve_ga_party_percent(false, 4 /*kAuto*/, 3, 100, false) == 150);
+    CHECK(resolve_ga_party_percent(false, 4 /*kAuto*/, 4, 100, false) == 175);
+    CHECK(resolve_ga_party_percent(false, 3 /*k200*/, 2, 100, false) == 200);
+    // Guest stays 100% in solo-in-GA and Space Rivals.
+    CHECK(resolve_ga_party_percent(false, 4 /*kAuto*/, 1, 100, false) == 100);
+    CHECK(resolve_ga_party_percent(false, 3 /*k200*/, 1, 100, false) == 100);
+    CHECK(resolve_ga_party_percent(false, 4 /*kAuto*/, 4, 100, true) == 100);
+    CHECK(resolve_ga_party_percent(false, 3 /*k200*/, 4, 100, true) == 100);
+    // Host respects core.party_tuning off (party_percent_now == 100 with choice != k100) and scales when enabled.
+    CHECK(resolve_ga_party_percent(true, 4 /*kAuto*/, 2, 100, false) == 100);
+    CHECK(resolve_ga_party_percent(true, 3 /*k200*/, 2, 100, false) == 100);
+    CHECK(resolve_ga_party_percent(true, 4 /*kAuto*/, 2, 125, false) == 125);
+    CHECK(resolve_ga_party_percent(true, 4 /*kAuto*/, 4, 200, false) == 175);
+    CHECK(resolve_ga_party_percent(true, 3 /*k200*/, 2, 200, false) == 200);
+    CHECK(resolve_ga_party_percent(true, 4 /*kAuto*/, 1, 200, false) == 100); // solo-in-GA on Host -> 100%
+    CHECK(resolve_ga_party_percent(true, 3 /*k200*/, 4, 200, true) == 100);  // Space Rivals on Host -> 100%
 
     // NPC->avatar pre-scale compensation: 4p lobby pre-scaled 20 dmg -> 40 dmg (200%), solo-in-GA restores 20 dmg (100%).
     CHECK(std::fabs(scale_npc_hit_player_compensation(40.f, 100, 200) - 20.f) < 1e-4f);

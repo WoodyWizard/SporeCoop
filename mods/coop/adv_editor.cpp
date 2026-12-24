@@ -3752,8 +3752,9 @@ static void handle_exit_test_play_msg(uint8_t from, const adv_editor_ext::TestPl
 {
     if (!g_editor_full_fix || tp.entering_play != 0u)
         return;
-    // Host relays an elected Guest Leader's exit-Test-Play notice to all other editor-capable peers.
-    if (is_host() && from != 0 && C.sess) {
+    // Host relays an elected Guest Leader's exit-Test-Play notice to all other editor-capable peers
+    // regardless of whether Host itself is in Edit Mode, Test Play, Space, or Menu.
+    if (should_host_relay_exit_test_play(is_host(), from, tp.entering_play) && C.sess) {
         net::Writer inner;
         tp.write(inner);
         if (inner.data.size() <= adventure::ext::kMaxRelayPayload) {
@@ -3881,22 +3882,26 @@ void on_message(uint8_t from, net::Reader& r)
             if (env.orig_sender == my_id())
                 return;
             net::Reader inner(env.payload.data(), env.payload.size());
-            if (env.inner_kind == adv_editor_ext::K_ED_TEST_PLAY && !in_edit_mode()) {
+            if (env.inner_kind == adv_editor_ext::K_ED_TEST_PLAY) {
+                net::Reader peek = inner;
                 adv_editor_ext::TestPlayMsg tp;
-                if (tp.read(inner) && tp.entering_play == 0u)
+                if (tp.read(peek) && should_intercept_exit_test_play(g_editor_full_fix, tp.entering_play)) {
                     handle_exit_test_play_msg(env.orig_sender, tp);
-                return;
+                    return;
+                }
             }
             dispatch_editor_message(env.orig_sender, env.inner_kind, inner);
             return;
         }
         return;
     }
-    if (kind == adv_editor_ext::K_ED_TEST_PLAY && !in_edit_mode()) {
+    if (kind == adv_editor_ext::K_ED_TEST_PLAY) {
+        net::Reader peek = r;
         adv_editor_ext::TestPlayMsg tp;
-        if (g_editor_full_fix && tp.read(r) && tp.entering_play == 0u)
+        if (tp.read(peek) && should_intercept_exit_test_play(g_editor_full_fix, tp.entering_play)) {
             handle_exit_test_play_msg(from, tp);
-        return;
+            return;
+        }
     }
 
     dispatch_editor_message(from, kind, r);

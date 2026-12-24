@@ -515,6 +515,21 @@ inline int adventure_party_percent(int choice, int active_players, bool rivals_m
     }
 }
 
+// Resolves active GA party difficulty percent on Host or Guest:
+// - Suppressed to 100% for solo-in-GA (active_players <= 1) and Space Rivals sessions.
+// - On Host only, respects `coop.fix core.party_tuning off` (party::percent_now() == 100 despite choice != k100).
+// - On Guests, never gated on party::percent_now() == 100 so elected Guest Leaders and Guest Followers
+//   still scale cleanly in 2p-4p co-op GA runs.
+inline int resolve_ga_party_percent(bool is_host, int choice, int active_players, int party_percent_now,
+                                    bool rivals_mode = false)
+{
+    if (rivals_mode || active_players <= 1)
+        return 100;
+    if (is_host && choice != 0 && party_percent_now == 100)
+        return 100;
+    return adventure_party_percent(choice, active_players, rivals_mode);
+}
+
 inline float scale_player_hit_npc(float damage, int pct)
 {
     if (!std::isfinite(damage) || damage <= 0.f || pct <= 0 || pct == 100)

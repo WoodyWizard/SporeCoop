@@ -1118,6 +1118,19 @@ inline bool should_follower_exit_test_play(const TestPlayReturnCtx& ctx, uint8_t
            from_peer == ctx.leader_id && msg_session_id != 0 && msg_session_id == ctx.session_id;
 }
 
+// Host must relay an elected Guest Leader's exit-Test-Play notice (entering_play == 0) to all other
+// editor peers regardless of whether Host itself is in Edit Mode, Test Play, Space, or Menu.
+inline bool should_host_relay_exit_test_play(bool is_host, uint8_t from_peer, uint8_t entering_play)
+{
+    return is_host && from_peer != 0 && entering_play == 0u;
+}
+
+// Exit-Test-Play messages (entering_play == 0) must be intercepted in on_message regardless of in_edit_mode().
+inline bool should_intercept_exit_test_play(bool editor_full_fix, uint8_t entering_play)
+{
+    return editor_full_fix && entering_play == 0u;
+}
+
 // ---------------------------------------------------------------- Per-Player Undo/Redo & Host Authority
 
 // Preserves marker act assignments, current_act, and optional pre-delete cScenarioResource blob

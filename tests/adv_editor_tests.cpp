@@ -1719,7 +1719,7 @@ static void test_pass2_ga_editor_audit_fixes()
         CHECK(a4_ex.has_elevation && std::fabs(a4_ex.elevation - 8.5f) < 1e-4f);
     }
 
-    // P1 #302 #21: ScenarioMode_SwitchToEditMode (Test Play exit back to Edit Mode) gating.
+    // P1 #302 #21: ScenarioMode_SwitchToEditMode (Test Play exit back to Edit Mode) gating & Host relay.
     {
         TestPlayReturnCtx ctx;
         ctx.active = true;
@@ -1733,6 +1733,26 @@ static void test_pass2_ga_editor_audit_fixes()
         CHECK(!should_follower_exit_test_play(ctx, 0, 556u, 0u, true));   // wrong session
         ctx.was_leader = true;
         CHECK(!should_follower_exit_test_play(ctx, 0, 555u, 0u, true));   // leader does not self-trigger
+
+        // Elected Guest Leader (peer 1) exiting Test Play: Host intercepts entering_play == 0 regardless of
+        // whether Host is in Edit Mode, Space, or Test Play, and relays to other editor peers (e.g. Guest 2).
+        CHECK(should_intercept_exit_test_play(true, 0u));
+        CHECK(!should_intercept_exit_test_play(true, 1u));
+        CHECK(!should_intercept_exit_test_play(false, 0u));
+        CHECK(should_host_relay_exit_test_play(true, 1u, 0u));   // Host relays Guest 1's exit even in Edit Mode
+        CHECK(!should_host_relay_exit_test_play(true, 0u, 0u));  // Host does not re-relay self
+        CHECK(!should_host_relay_exit_test_play(true, 1u, 1u));  // entering_play == 1 handled by Edit Mode dispatch
+        CHECK(!should_host_relay_exit_test_play(false, 1u, 0u)); // Guests do not relay
+
+        // Host in Edit Mode (in_tp == false) relays to Guest 2 without exiting itself;
+        // Host as Follower in Test Play of Guest 1 (in_tp == true) both relays and exits Test Play.
+        TestPlayReturnCtx host_ctx;
+        host_ctx.active = true;
+        host_ctx.was_leader = false;
+        host_ctx.leader_id = 1u;
+        host_ctx.session_id = 777u;
+        CHECK(!should_follower_exit_test_play(host_ctx, 1u, 777u, 0u, false)); // Host in Edit Mode stays in Edit Mode
+        CHECK(should_follower_exit_test_play(host_ctx, 1u, 777u, 0u, true));    // Host in Test Play exits to Edit Mode
     }
 
     // P2 #302 #5: AdventureMeta UTF-16 wire codec (Title / Description / Tags).
