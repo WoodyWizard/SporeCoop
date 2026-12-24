@@ -1251,6 +1251,39 @@ struct ExactRejoinRestore {
     }
 };
 
+// Pass 2C #7: Decide whether Host should append kRestoreFlagExact on kSubRestoreProgress.
+// Preserves v0.8.11 wire compat for higher-food, missing-parts, and guarded `equal` cases while also
+// covering equal-food plant-only restores when `!saved_sp` (where `equal` is false and `missing_parts == 0`).
+inline bool should_send_exact_restore_flag(bool exact, int32_t saved_food, int32_t report_food,
+                                           uint16_t missing_parts, uint16_t extra_parts, bool equal)
+{
+    if (!exact)
+        return false;
+    if (saved_food < report_food || extra_parts != 0)
+        return true;
+    return !equal && saved_food == report_food && missing_parts == 0;
+}
+
+// Pass 2C #7: True if Guest's exact rejoin restore needs to call set_food_and_spent().
+inline bool exact_restore_needs_food(const RestoreProgressMsg& rm, const ProgressMsg& cur,
+                                     std::optional<int32_t> rm_spent, bool have_cur_spent, int32_t cur_spent)
+{
+    if (rm.food != cur.food)
+        return true;
+    if (rm.plant >= 0 && cur.plant >= 0 && rm.plant != cur.plant)
+        return true;
+    if (rm_spent && have_cur_spent && *rm_spent != cur_spent)
+        return true;
+    return false;
+}
+
+// Pass 2C #7: Only latch g_exact_restore_applied_world once food/diet/spent apply actually succeeded
+// (or was unneeded), so a transient `!avatar()` spawn/respawn frame leaves retries unlatched.
+inline bool should_latch_exact_restore_world(bool need_food, bool food_applied)
+{
+    return !need_food || food_applied;
+}
+
 // Pass 2C #8: Retail EP1 0x01483DD8 (Cell part slot) paired 1-to-1 with 0x01485FE8 (TranslateCellToCreature
 // 0x00E83910 gVerbTable Creature twin instance IDs, group 0x40626000).
 constexpr uint32_t kCreaturePartGroup = 0x40626000u;

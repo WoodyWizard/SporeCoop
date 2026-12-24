@@ -1178,6 +1178,64 @@ int main()
               "Pass 2C #7: re-arms exact restore on a new loaded world");
         CHECK(!ex.evaluate(false, false, 51u, saved, host_clone, 100, 30) && !ex.active,
               "Pass 2C #7: expired rejoin window disarms restore");
+
+        // Review #342 Defect #1: exact restore must NOT latch world when set_food_and_spent fails (!avatar())
+        {
+            RestoreProgressMsg rm{150, saved.parts_mask, 100};
+            CHECK(exact_restore_needs_food(rm, host_clone, 30, true, 100),
+                  "Pass 2C #7: lower food + plant + spent requires set_food_and_spent");
+            CHECK(!should_latch_exact_restore_world(true, false),
+                  "Pass 2C #7: failed set_food_and_spent (!avatar()) must leave world unlatched for retry");
+            CHECK(should_latch_exact_restore_world(true, true),
+                  "Pass 2C #7: successful set_food_and_spent latches world");
+            // Parts-only exact restore does not need set_food_and_spent and latches immediately
+            RestoreProgressMsg rm_parts_only{600, saved.parts_mask, 0};
+            CHECK(!exact_restore_needs_food(rm_parts_only, host_clone, 100, true, 100),
+                  "Pass 2C #7: matching food/plant/spent does not need set_food_and_spent");
+            CHECK(should_latch_exact_restore_world(false, true),
+                  "Pass 2C #7: parts-only exact restore latches world");
+            // Plant-only mismatch requires set_food_and_spent even when food & spent match
+            RestoreProgressMsg rm_plant_only{600, host_clone.parts_mask, 240};
+            CHECK(exact_restore_needs_food(rm_plant_only, host_clone, std::nullopt, true, 100),
+                  "Pass 2C #7: plant-only mismatch requires set_food_and_spent even without spent");
+        }
+
+        // Review #342 Defect #2: Host sends kRestoreFlagExact for plant-only mismatch when !saved_sp (equal==false)
+        {
+            SavedCellEntry saved_herb{300, (uint16_t)(1u << 3), 0, 240};
+            ProgressMsg guest_carn{300, 50, (uint16_t)(1u << 3), 60};
+            ExactRejoinRestore ex_plant;
+            CHECK(ex_plant.evaluate(true, true, 77u, saved_herb, guest_carn, std::nullopt, std::nullopt),
+                  "Pass 2C #7: plant-only mismatch with !saved_sp arms exact restore");
+            CHECK(should_send_exact_restore_flag(true, 300, 300, 0, 0, false),
+                  "Pass 2C #7: plant-only exact restore with !saved_sp (equal=false) sends kRestoreFlagExact");
+            // Wire round-trip for plant-only exact restore (10 + 4 + 4 + 1 = 19 bytes; left()==5 after spent)
+            net::Writer rw;
+            write_restore_progress(rw, {300, (uint16_t)(1u << 3), 240});
+            write_progress_spent(rw, std::nullopt);
+            rw.u32(77u);
+            rw.u8(kRestoreFlagExact);
+            net::Reader rr(rw.data.data(), rw.data.size());
+            RestoreProgressMsg parsed{};
+            CHECK(read_restore_progress(rr, parsed) && parsed.food == 300 && parsed.plant == 240 &&
+                      !read_progress_spent(rr).has_value() && rr.left() == 5 && rr.u32() == 77u &&
+                      rr.left() == 1 && (rr.u8() & kRestoreFlagExact) != 0 && !rr.left(),
+                  "Pass 2C #7: plant-only exact restore wire payload decodes cleanly with kRestoreFlagExact");
+            // Preserve v0.8.11 wire compat for equal, higher-food, missing-parts, and non-exact cases
+            CHECK(!should_send_exact_restore_flag(false, 150, 600, 0, (uint16_t)(1u << 2), false),
+                  "Pass 2C #7: exact=false never sends kRestoreFlagExact");
+            CHECK(!should_send_exact_restore_flag(true, 300, 300, 0, 0, true),
+                  "Pass 2C #7: guarded equal=true keeps v0.8.11 8-byte equal suffix");
+            CHECK(!should_send_exact_restore_flag(true, 400, 300, 0, 0, false),
+                  "Pass 2C #7: higher saved food keeps v0.8.11 compat wire format");
+            CHECK(!should_send_exact_restore_flag(true, 300, 300, (uint16_t)(1u << 5), 0, false),
+                  "Pass 2C #7: missing-parts-only keeps v0.8.11 compat wire format");
+            // Lower food or extra Host-only parts always send kRestoreFlagExact
+            CHECK(should_send_exact_restore_flag(true, 150, 600, 0, 0, false),
+                  "Pass 2C #7: lower saved food sends kRestoreFlagExact");
+            CHECK(should_send_exact_restore_flag(true, 400, 300, 0, (uint16_t)(1u << 6), false),
+                  "Pass 2C #7: extra Host-only parts always sends kRestoreFlagExact even when saved_food > report_food");
+        }
     }
     // Pass 2C #8: Cell->Creature carryover (12 EP1 0x01485FE8 twins, DNA delta, wire codec, ledger across disconnect/draft)
     {

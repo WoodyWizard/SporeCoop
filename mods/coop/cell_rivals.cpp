@@ -1241,7 +1241,8 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
                                    rp.exact_restore.evaluate(first, in_win, rp.rollback.guest_world, *saved, pm,
                                                              pm_spent, saved_sp);
                 if (exact || (in_win && (saved->food > pm.food || missing_parts != 0 || equal))) {
-                    const bool need_lower_or_relock = exact && (saved->food < pm.food || extra_parts != 0);
+                    const bool send_exact = should_send_exact_restore_flag(exact, saved->food, pm.food, missing_parts,
+                                                                           extra_parts, equal);
                     int32_t target_food = exact ? saved->food : std::max(saved->food, pm.food);
                     uint16_t target_parts = exact ? saved_valid_parts : (uint16_t)(saved_valid_parts | pm_valid_parts);
                     int32_t target_plant = exact
@@ -1263,7 +1264,7 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
                         g_last_restore_tx[from] = now;
                         net::Writer rw;
                         write_restore_progress(rw, {target_food, target_parts, target_plant});
-                        if (need_lower_or_relock) {
+                        if (send_exact) {
                             write_progress_spent(rw, target_spent);
                             rw.u32(rp.rollback.guest_world);
                             rw.u8(kRestoreFlagExact);
@@ -1284,7 +1285,7 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
                                    "cell_rivals: restoring rejoined guest %u (%s) progress food %d -> %d plant=%d spent=%d parts=0x%04X -> 0x%04X%s",
                                    (unsigned)from, pkey.c_str(), (int)pm.food, (int)target_food, (int)target_plant,
                                    target_spent.value_or(-1), (unsigned)pm_valid_parts, (unsigned)target_parts,
-                                   need_lower_or_relock ? " (exact)" : "");
+                                   send_exact ? " (exact)" : "");
                         }
                     }
                     if (!rivals::race_state().stage_finished && bar_is_full(rp.food) &&
@@ -1648,13 +1649,17 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
             // Pass 2C #7: apply exact rejoin restore at most once per loaded world (can lower food and re-lock parts).
             if (cur_world != 0 && g_exact_restore_applied_world == cur_world)
                 return;
-            g_exact_restore_applied_world = cur_world;
             int cur_sp = 0;
             bool have_sp = spent_dna(cur_sp);
-            if (rm.food != cur.food || (rm.plant >= 0 && cur.plant >= 0 && rm.plant != cur.plant) ||
-                (rm_spent && have_sp && *rm_spent != cur_sp)) {
-                restored = set_food_and_spent(rm.food, rm_spent, rm.plant);
-            }
+            const bool need_food = exact_restore_needs_food(rm, cur, rm_spent, have_sp, cur_sp);
+            const bool food_ok = !need_food || set_food_and_spent(rm.food, rm_spent, rm.plant);
+            // Do not latch cur_world or queue part unlocks/relocks if set_food_and_spent() failed on a transient
+            // `!avatar()` spawn/respawn frame, so Host's next retry applies cleanly once avatar() is live.
+            if (!should_latch_exact_restore_world(need_food, food_ok))
+                return;
+            if (need_food)
+                restored = true;
+            g_exact_restore_applied_world = cur_world;
             const uint16_t target_mask = (uint16_t)(rm.parts_mask & kValidPartsMask);
             const uint16_t cur_mask = (uint16_t)(cur.parts_mask & kValidPartsMask);
             const uint16_t missing = (uint16_t)(target_mask & ~cur_mask);
