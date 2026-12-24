@@ -40,6 +40,16 @@ namespace spacerivals {
 void on_peer_menu_or_share(uint8_t peer);
 }
 
+namespace coop_ui {
+uint32_t host_stage_mode_now()
+{
+    if (g_sess.role() == net::Role::Host)
+        return g_mode;
+    auto it = g_remotes.find(0);
+    return it != g_remotes.end() && !it->second.buf.empty() ? it->second.buf.latest().mode : 0u;
+}
+} // namespace coop_ui
+
 namespace coop_core {
 void dna_apply_own_wallet_gain(float raw, float bar_step); // defined in dna.cpp (BUG-1850, deferred outside Present)
 void dna_defer_host_add_raw(float delta);                  // defined in dna.cpp

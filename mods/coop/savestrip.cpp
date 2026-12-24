@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 #include <windows.h>
@@ -37,6 +38,18 @@ static uint32_t g_saves, g_nulled, g_offthread, g_last_count;
 
 constexpr uint32_t kCreatureNoun = 0x018EB45Eu;
 constexpr uint32_t kSerializableIID = 0x0179C807u; // what WriteObjectPointer 0x69D950 casts to
+constexpr uint32_t kBehaviorAgentIID = 0x011C0BA3u; // what cGameBehaviorManager::Read 0xB0E570 reads into +0x20
+// Verified against retail SporebinEP1/SporeApp.exe:
+// - 0x00B3D360 (cGameBehaviorManager::Get): A1 D8 EA 67 01 C3 -> returns base cGameBehaviorManager*
+// - 0x00B61C9B instantiates via ctor 0x00B0D830 and stores base at 0x0167EAD8
+// - 0x00B0D830 writes primary vtable 0x0145CBB8 at base+0x00, ISimulatorStrategy vtable 0x0145CB68 at base+0x04,
+//   and initializes the job vector at base+0x24/+0x28/+0x2C (i.e. subobject (base+4)+0x20/+0x24/+0x28)
+// - Write 0x00B0D1B0, Read 0x00B0E570, and Update 0x00B0EA40 take subobject base+4 and read sub+0x20/+0x24
+constexpr uintptr_t kBehaviorMgrGetVA = 0x00B3D360u;
+constexpr uintptr_t kBehaviorMgrSubVtableVA = 0x0145CB68u;
+static uintptr_t a_BhvMgrGet;
+static bool g_rebuilt_in_start = false;
+static uint32_t g_bhv_stripped = 0;
 
 void add_filter(Filter fn) { g_filters.push_back(fn); }
 static void (*g_write_watch)();
@@ -299,11 +312,16 @@ static void key_save_done()
 }
 
 static void avatar_herd_save_end();
+static void behavior_mgr_save_start();
+static void behavior_mgr_save_end();
+static void rebuild();
 
 static void end_hooks()
 {
     if (!g_eventlog_kept.empty())
         eventlog_restore_from(0);
+    g_rebuilt_in_start = false;
+    behavior_mgr_save_end();
     if (!g_hooks_ended) {
         g_hooks_ended = true;
         for (auto& h : g_save_hooks)
@@ -320,6 +338,11 @@ static void start_hooks()
     for (auto& h : g_save_hooks)
         h.first();
     g_hooks_ended = false;
+    if (g_on) {
+        rebuild();
+        g_rebuilt_in_start = true;
+        behavior_mgr_save_start();
+    }
 }
 
 void world_save(bool begin)
@@ -567,9 +590,89 @@ static bool creature_filter(void* o, uint32_t noun)
     return ours;
 }
 
+// P0-01: temporarily compact stripped objects out of cGameBehaviorManager's update vector
+// (subobject (base+4)+0x20..+0x24 = base+0x24..+0x28) around save so Write (0x00B0D1B0) never writes
+// null entries into .spo saves. Uses LiveRef for SEH-safe restoration (matching avatar_herd_save_start/end).
+struct BhvRemoved {
+    void* slot_ptr;
+    game::LiveRef owner;
+};
+static std::unordered_map<void*, game::LiveRef> g_bhv_ours;
+static std::vector<BhvRemoved> g_bhv_removed;
+static uint8_t* g_bhv_sub = nullptr;
+
+static uint8_t* behavior_mgr_sub()
+{
+    if (!a_BhvMgrGet || !H)
+        return nullptr;
+    void* bm = skg::cdecl_call<void*>(a_BhvMgrGet);
+    if (!bm || IsBadReadPtr(bm, 0x30))
+        return nullptr;
+    uint8_t* sub = (uint8_t*)bm + 4;
+    if (*(uintptr_t*)sub != H->rebase(kBehaviorMgrSubVtableVA))
+        return nullptr;
+    return sub;
+}
+
+static void behavior_mgr_save_start()
+{
+    if (!g_on || g_bhv_ours.empty() || !g_bhv_removed.empty())
+        return;
+    uint8_t* sub = behavior_mgr_sub();
+    if (!sub || IsBadReadPtr(sub + 0x20, 12))
+        return;
+    void** b = *(void***)(sub + 0x20);
+    void**& e = *(void***)(sub + 0x24);
+    if (!b || e <= b || IsBadWritePtr(b, (size_t)((uint8_t*)e - (uint8_t*)b)))
+        return;
+    void** w = b;
+    for (void** p = b; p != e; ++p) {
+        void* el = *p;
+        auto it = el ? g_bhv_ours.find(el) : g_bhv_ours.end();
+        if (it != g_bhv_ours.end() && it->second) {
+            g_bhv_removed.push_back({el, it->second});
+        } else {
+            *w++ = el;
+        }
+    }
+    if (!g_bhv_removed.empty()) {
+        for (void** p = w; p != e; ++p)
+            *p = nullptr;
+        e = w;
+        g_bhv_sub = sub;
+        g_bhv_stripped += (uint32_t)g_bhv_removed.size();
+    }
+}
+
+static void behavior_mgr_save_end()
+{
+    if (g_bhv_sub && !g_bhv_removed.empty()) {
+        uint8_t* sub = behavior_mgr_sub();
+        if (sub && sub == g_bhv_sub && !IsBadReadPtr(sub + 0x20, 12)) {
+            void** b = *(void***)(sub + 0x20);
+            void**& e = *(void***)(sub + 0x24);
+            void** cap = *(void***)(sub + 0x28);
+            std::vector<void*> restore;
+            restore.reserve(g_bhv_removed.size());
+            for (const BhvRemoved& r : g_bhv_removed) {
+                if (game::alive(r.owner))
+                    restore.push_back(r.slot_ptr);
+            }
+            if (!restore.empty() && b && e >= b && cap >= e && (size_t)(cap - e) >= restore.size() &&
+                !IsBadWritePtr(e, restore.size() * sizeof(void*))) {
+                for (void* p : restore)
+                    *e++ = p;
+            }
+        }
+    }
+    g_bhv_sub = nullptr;
+    g_bhv_removed.clear();
+}
+
 static void rebuild()
 {
     g_ours.clear();
+    g_bhv_ours.clear();
     g_strip_herds.clear();
     g_keep_herds.clear();
     g_herd_seen.clear();
@@ -583,8 +686,16 @@ static void rebuild()
             for (Filter f : g_filters)
                 if (f(o, noun)) {
                     g_ours.insert(o);
-                    if (void* c = game::cast(o, kSerializableIID))
-                        g_ours.insert(c);
+                    void* ser = game::cast(o, kSerializableIID);
+                    if (ser)
+                        g_ours.insert(ser);
+                    if (game::LiveRef ref = game::live_ref(o, noun)) {
+                        g_bhv_ours[o] = ref;
+                        if (ser)
+                            g_bhv_ours[ser] = ref;
+                        if (void* bhv = game::cast(o, kBehaviorAgentIID))
+                            g_bhv_ours[bhv] = ref;
+                    }
                     break;
                 }
             return true;
@@ -629,7 +740,12 @@ static bool SK_THISCALL h_Write(void* self, void* stream, void* obj)
             if (g_world_saving)
                 g_world_save_hooks_ran = true;
         }
-        rebuild();
+        if (g_rebuilt_in_start) {
+            g_rebuilt_in_start = false;
+        } else {
+            rebuild();
+            behavior_mgr_save_start();
+        }
         g_saves++;
         g_last_count = (uint32_t)g_ours.size();
         g_last_ser = self;
@@ -688,8 +804,13 @@ void tick()
         eventlog_restore_from(0);
     if (!g_hooks_ended && !g_world_saving)
         end_hooks();
-    else if (g_ah_herd)
-        avatar_herd_save_end();
+    else {
+        if (g_bhv_sub || !g_bhv_removed.empty())
+            behavior_mgr_save_end();
+        if (g_ah_herd)
+            avatar_herd_save_end();
+    }
+    g_rebuilt_in_start = false;
     // BUG-1747: recover g_save_game_hooks (e.g. space_allies::save_game_after) if SEH unwound past h_SaveGame
     if (!g_save_game_hooks_ended && !g_world_saving) {
         g_save_game_hooks_ended = true;
@@ -701,11 +822,11 @@ void tick()
 
 std::string status()
 {
-    char b[460];
+    char b[500];
     snprintf(b, sizeof b,
-             "savestrip=%d saves=%u last_ours=%u nulled=%u offthread=%u behavior_nulls_dropped=%u empty_herds_stripped=%u "
+             "savestrip=%d saves=%u last_ours=%u nulled=%u offthread=%u behavior_stripped=%u behavior_nulls_dropped=%u empty_herds_stripped=%u "
              "empty_game_herds_kept=%u fallback_stripped=%u max_save_frames=%u keys=%d line_keys=%u rewritten=%u early=%u raw=%u events=%u kept_off=%u\n",
-             (int)g_on, g_saves, g_last_count, g_nulled, g_offthread, g_bhv_nulls, g_empty_stripped, g_empty_kept_game,
+             (int)g_on, g_saves, g_last_count, g_nulled, g_offthread, g_bhv_stripped, g_bhv_nulls, g_empty_stripped, g_empty_kept_game,
              g_fallback_stripped, g_max_span, (int)g_key_fix, g_key_seen, g_key_rewritten, g_key_early, g_key_raw,
              g_key_events, g_key_off);
     return b;
@@ -725,6 +846,7 @@ bool init(const SkHost* host, SkMod* mod)
 {
     H = host;
     M = mod;
+    a_BhvMgrGet = H->rebase(kBehaviorMgrGetVA);
     add_filter(creature_filter);
     add_save_hooks(avatar_herd_save_start, avatar_herd_save_end); // BUG-1675 (#6): strip fallback puppets from avatar_herd
     H->command_add(M, "coop.savestrip", "coop.savestrip [0|1] - keep our objects out of saves (tests: 0 = the old behaviour, BUG-0020)",

@@ -1007,6 +1007,25 @@ static void __fastcall destroy_guard(void* nm, void*, void* obj)
     }
     const bool use_cache = !g_readable_cache_flag || *g_readable_cache_flag;
     skg::ReadRegionScope readable_scope(use_cache); // avoid 150-450 unscoped VirtualQuery syscalls in forget_sender/forget_last_attacker
+    // P0-04: pin obj across pre-destroy cleanup (forget_sender, forget_avatar_target, pause_guard) and
+    // g_destroy_orig so releasing a stimulus (+0x2C) or avatar target (+0xE7C) ref cannot drop refcount to 0
+    // before cGameNounManager::DestroyInstance (EP1 0x00B22560) adds obj to mTempNouns via vt[0]/vt[1].
+    struct ObjPin {
+        void* p = nullptr;
+        explicit ObjPin(void* o) {
+            if (o && readable(o, 4) && readable(*(void**)o, 8)) {
+                p = o;
+                ((void(__thiscall*)(void*))(*(void***)p)[0])(p); // AddRef (vt+0x00)
+            }
+        }
+        ~ObjPin() {
+            if (p && readable(p, 4) && readable(*(void**)p, 8))
+                ((void(__thiscall*)(void*))(*(void***)p)[1])(p); // Release (vt+0x04)
+        }
+        ObjPin(const ObjPin&) = delete;
+        ObjPin& operator=(const ObjPin&) = delete;
+    };
+    ObjPin obj_pin(obj);
     const uint32_t noun = (obj && readable(obj, 0x30)) ? game::noun_id(obj) : 0;
     if (g_staleref_on && noun == kAnimalNoun)
         g_destroyed[g_destroyed_n++ % 8] = {(uint8_t*)obj, H->time_seconds(), game::is_puppet(obj), game::object_serial(obj)};

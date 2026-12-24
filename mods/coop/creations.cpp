@@ -2,6 +2,7 @@
 
 #include "creations_internal.h"
 #include "creations_library.h"
+#include "call_guard.h"
 #include "captain_logic.h"
 #include "cellsync.h"
 #include "creature_rivals.h"
@@ -521,10 +522,6 @@ std::string creation_name(const Key& k)
 static bool g_all_kinds_fix = true;
 COOP_FIX("content.all_kinds", "BUG-0469", g_all_kinds_fix, "civ, space: every model the mod makes the game build (a mirror vehicle, a building, a host ship) is checked with its parts and paints, not only its key");
 constexpr uint32_t kCellPartGroup = 0x40616000, kUfoPartGroup = 0x40646000; // parts of a cell / UFO model
-// a part entry's slot and parent are small indexes (-1: none); an entry whose fields are not is not
-// a part reference (the group bytes occur in other data too: a base game model has such entries, and
-// the fixture Kirgle names 05D58995 that no package holds and builds fine, docs/re/creations.md)
-constexpr uint32_t kMaxPartSlot = 0x10000;
 static int g_have_cc = -1; // this game has the Creepy & Cute parts (-1: not asked yet)
 unsigned g_parts_refused, g_parts_fallback, g_paints_fallback, g_unknown_logged;
 static std::map<uint32_t, std::string> g_world_missing; // the host's world creatures this game cannot build
@@ -547,123 +544,19 @@ uint32_t part_group(ModelKind k) { return kModelInfo[k].parts; }
 // models are built from the same bem template)
 static bool kind_paints(ModelKind k) { return kModelInfo[k].paints; }
 
-// ---- part ids of a model (all kinds: the same group+instance key layout) ----
+// ---- part ids of a model (all kinds: decoded via exact .bem ReadRLE/WriteRLE, P0-24) ----
 
-// decodes n bytes of the model's byte-run stream from `j` (0xFE n: the byte before, n more times;
-// FE 00: the byte 0xFE); `last` is the byte before j
-static bool decode_run(const std::vector<uint8_t>& m, size_t& j, uint8_t& last, uint8_t* out, int n)
-{
-    int got = 0;
-    while (got < n) {
-        if (j >= m.size())
-            return false;
-        uint8_t b = m[j];
-        if (b != 0xFE) {
-            out[got++] = b;
-            last = b;
-            j++;
-            continue;
-        }
-        if (j + 1 >= m.size())
-            return false;
-        unsigned run = m[j + 1];
-        if (run == 0) {
-            out[got++] = 0xFE;
-            last = 0xFE;
-            j += 2;
-            continue;
-        }
-        j += 2;
-        for (unsigned r = 0; r < run && got < n; r++)
-            out[got++] = last;
-    }
-    return true;
-}
-
-// the model's part references of `group`. A part key is written as its group (little endian) and
-// the instance right after it; byte runs are packed (0xFE n = the byte before, n more times; a 0xFE
-// byte is written 0xFE 0x00). BUG-1616: decode byte runs inside the id too (e.g. C&C parts 0x3E3A3A37
-// and 0x78BBEE40 have repeated adjacent bytes / leading 0x40), marking them safe=false for in-place
-// bem patching while exposing them to add_part_descs, unknown_part_ids, and runtime substitution.
-// Only entries whose slot and parent are plausible count: docs/re/creations.md#creations-unknown-parts
-// The group's least significant byte (0x00 for the part groups) is often encoded as a run (the byte
-// before, repeated), so the scan matches the group's last three bytes and reads the id after them:
-// a model has 33 parts, and looking for the literal 4 bytes finds only the one whose 0x00 is literal.
+// P0-24: decode the .bem file via exact Spore ReadRLE (16-byte raw header + 2048-byte chunk framing +
+// persistent fill) and enumerate every EditorBlock (0x1D8 bytes) whose mBlockID[0] matches `group`.
+// `at` holds the block index (safe = true because substitution re-encodes the decoded .bem with WriteRLE).
 std::vector<PartRef> model_part_refs(const std::vector<uint8_t>& m, uint32_t group)
 {
     std::vector<PartRef> out;
-    uint8_t g[3] = {(uint8_t)(group >> 8), (uint8_t)(group >> 16), (uint8_t)(group >> 24)};
-    for (size_t i = 0; i + 12 <= m.size(); i++) {
-        if (m[i] != g[0] || m[i + 1] != g[1] || m[i + 2] != g[2])
-            continue;
-        uint8_t id[4];
-        int got = 0;
-        size_t j = i + 3;
-        uint8_t last = g[2];
-        bool ok = true;
-        bool had_run = false;
-        while (got < 4 && j < m.size()) {
-            if (m[j] == 0xFE) {
-                if (j + 1 >= m.size()) {
-                    ok = false;
-                    break;
-                }
-                unsigned run = m[j + 1];
-                if (run == 0) {
-                    id[got++] = 0xFE;
-                    last = 0xFE;
-                    j += 2;
-                } else {
-                    // BUG-1616: decode RLE byte run inside the part id (e.g. 0x40 leading or repeated bytes).
-                    // If the run spills past byte 3 of the id into the slot field, reject this scan match
-                    // only if we cannot continue decoding slot+parent cleanly.
-                    had_run = true;
-                    j += 2;
-                    unsigned used = 0;
-                    while (used < run && got < 4) {
-                        id[got++] = last;
-                        used++;
-                    }
-                    if (used < run) {
-                        // Remainder of the run feeds directly into the following slot/parent bytes.
-                        uint8_t f[8];
-                        int fgot = 0;
-                        while (used < run && fgot < 8) {
-                            f[fgot++] = last;
-                            used++;
-                        }
-                        uint32_t v = id[0] | (id[1] << 8) | (id[2] << 16) | ((uint32_t)id[3] << 24);
-                        if (v && (fgot == 8 || decode_run(m, j, last, f + fgot, 8 - fgot))) {
-                            uint32_t slot = f[0] | (f[1] << 8) | (f[2] << 16) | ((uint32_t)f[3] << 24);
-                            uint32_t parent = f[4] | (f[5] << 8) | (f[6] << 16) | ((uint32_t)f[7] << 24);
-                            if ((slot == 0xFFFFFFFFu || slot < kMaxPartSlot) &&
-                                (parent == 0xFFFFFFFFu || parent < kMaxPartSlot))
-                                out.push_back({v, i + 3, j - (i + 3), false});
-                        }
-                        ok = false;
-                        break;
-                    }
-                }
-            } else {
-                last = m[j++];
-                id[got++] = last;
-            }
-        }
-        if (!ok || got != 4)
-            continue;
-        uint32_t v = id[0] | id[1] << 8 | id[2] << 16 | (uint32_t)id[3] << 24;
-        size_t at = i + 3, len = j - at;
-        // the slot and parent follow the id in the same byte-run stream
-        uint8_t f[8];
-        bool safe = !had_run && !(j + 1 < m.size() && m[j] == 0xFE && m[j + 1] != 0); // a run repeats the id's last byte
-        if (!v || !decode_run(m, j, last, f, 8))
-            continue;
-        uint32_t slot = f[0] | f[1] << 8 | f[2] << 16 | (uint32_t)f[3] << 24;
-        uint32_t parent = f[4] | f[5] << 8 | f[6] << 16 | (uint32_t)f[7] << 24;
-        if (!(slot == 0xFFFFFFFFu || slot < kMaxPartSlot) || !(parent == 0xFFFFFFFFu || parent < kMaxPartSlot))
-            continue; // not a part entry (the group bytes occur in other data)
-        out.push_back({v, at, len, safe});
-    }
+    model_paint::BemModel bem;
+    if (!model_paint::decode_bem(m, bem))
+        return out;
+    for (const auto& bp : model_paint::bem_parts(bem, group))
+        out.push_back({bp.id, bp.block_idx, 4, true});
     return out;
 }
 
@@ -716,6 +609,9 @@ static uint32_t part_fallback(ModelKind k, int fe)
     uint32_t group = part_group(k);
     for (auto& f : kBasePartFallbacks)
         if (f.kind == (uint8_t)k && f.fe == fe && part_known(f.base, group))
+            return f.base;
+    for (auto& f : kBasePartFallbacks)
+        if (f.kind == (uint8_t)k && part_known(f.base, group))
             return f.base;
     return 0;
 }
@@ -1069,62 +965,62 @@ static void encode_id(uint32_t id, std::vector<uint8_t>& out)
     }
 }
 
-// rewrites the parts of the model records (bem) this game does not have to their substitutes in
-// place; returns how many were rewritten. The Creepy & Cute table first (the same kind), then a base
-// game detail of the same group and length (kBasePartFallbacks: the kind of another pack's part is not
-// known here). A part with neither is left in place: unknown_part_ids refuses the creation.
+// P0-24: decode .bem via exact ReadRLE, substitute unknown EditorBlock mBlockID[1] values on the
+// decoded blocks, and re-encode with exact WriteRLE so multi-chunk framing, 0xFE bytes, and persistent
+// RLE fill across chunk boundaries are always valid.
 static unsigned substitute_parts(std::vector<dbpf::Record>& recs, ModelKind k, const std::string& whose,
                                  const std::map<uint32_t, std::vector<uint8_t>>* descs = nullptr)
 {
+    (void)whose;
     uint32_t group = part_group(k);
     unsigned n = 0, fb = 0;
     for (auto& r : recs) {
         if (r.key.type != kBem)
             continue;
-        auto& m = r.data;
-        for (auto& ref : model_part_refs(m, group)) {
-            if (!ref.safe)
-                continue; // a run after the id repeats its last byte: rewriting it would change the slot
-            bool unknown = !part_known(ref.id, group);
-            if (!unknown)
+        model_paint::BemModel bem;
+        if (!model_paint::decode_bem(r.data, bem))
+            continue;
+        bool changed = false;
+        for (uint32_t bi = 0; bi < bem.block_count; bi++) {
+            size_t off = (size_t)bi * model_paint::kBemBlockBytes;
+            if (off + 8 > bem.blocks.size())
+                break;
+            uint32_t bg = model_paint::read_u32_le(bem.blocks.data() + off);
+            uint32_t bid = model_paint::read_u32_le(bem.blocks.data() + off + 4);
+            if (bg != group || !bid || part_known(bid, group))
                 continue;
-            int fe = fe_count(ref.id);
-            auto enc_fits = [&](uint32_t cand, std::vector<uint8_t>& out) {
-                if (!cand)
-                    return false;
-                out.clear();
-                encode_id(cand, out);
-                return out.size() == ref.len;
-            };
+            int fe = fe_count(bid);
             uint32_t sub = 0;
-            std::vector<uint8_t> enc;
             if (descs) { // BUG-0559: the sender's description of the part
-                auto d = descs->find(ref.id);
+                auto d = descs->find(bid);
                 if (d != descs->end()) {
-                    uint32_t s = lookalike_of(ref.id, group, d->second);
-                    if (s && part_known(s, group) && enc_fits(s, enc)) {
+                    uint32_t s = lookalike_of(bid, group, d->second);
+                    if (s && part_known(s, group)) {
                         sub = s;
                         g_lookalikes++;
                     }
                 }
             }
             if (!sub && k == kMkCreature) { // the Creepy & Cute table first (creature parts)
-                uint32_t s = substitute_of(ref.id);
-                if (s && part_known(s, kPartGroup) && enc_fits(s, enc))
+                uint32_t s = substitute_of(bid);
+                if (s && part_known(s, kPartGroup))
                     sub = s;
             }
             if (!sub) {
                 uint32_t s = part_fallback(k, fe);
-                if (s && enc_fits(s, enc)) {
+                if (s) {
                     sub = s;
                     fb++;
                 }
             }
             if (!sub)
                 continue;
-            std::copy(enc.begin(), enc.end(), m.begin() + (long)ref.at);
+            model_paint::put_u32_le(bem.blocks.data() + off + 4, sub);
+            changed = true;
             n++;
         }
+        if (changed)
+            model_paint::encode_bem(bem, r.data);
     }
     g_parts_substituted += n;
     g_parts_fallback += fb;
@@ -1213,33 +1109,65 @@ static uint32_t paint_fallback(int layer, int fe)
     for (auto& f : kBasePaintFallbacks)
         if (f.layer == layer && f.fe == fe && paint_known(f.base))
             return f.base;
+    for (auto& f : kBasePaintFallbacks)
+        if (f.layer == layer && paint_known(f.base))
+            return f.base;
     return 0;
 }
 
-// rewrites the skin effects of the creature's model records this game does not have in place; returns
-// how many. Creepy & Cute's table first (BUG-0369), then a base game paint of the same layer and
-// length; an effect with neither stays (the game leaves that layer unpainted, no crash).
+// P0-24 / P1-50: decode .bem via exact ReadRLE, substitute unknown mSkinEffect[3] entries on the decoded
+// mPayload (including run-packed and 0xFE paint IDs), and re-encode with exact WriteRLE.
 static unsigned substitute_paints(std::vector<dbpf::Record>& recs, const std::string& whose)
 {
     if (!effects_manager_ready())
         return 0; // IEffectsManager == nullptr: leave paints intact
     unsigned n = 0, fb = 0;
     for (auto& r : recs) {
+        if (r.key.type != kBem)
+            continue;
+        model_paint::BemModel bem;
+        if (g_paint_runs_fix && model_paint::decode_bem(r.data, bem)) {
+            uint32_t eff[3] = {};
+            model_paint::bem_effects(bem, eff);
+            bool changed = false;
+            for (int k = 0; k < 3; k++) {
+                if (!eff[k] || paint_known(eff[k]))
+                    continue;
+                int fe = fe_count(eff[k]);
+                uint32_t sub = 0;
+                if (uint32_t s = paint_substitute_of(eff[k]); s && paint_known(s))
+                    sub = s;
+                if (!sub) {
+                    uint32_t s = paint_fallback(k, fe);
+                    if (s) {
+                        sub = s;
+                        fb++;
+                    }
+                }
+                if (!sub)
+                    continue;
+                eff[k] = sub;
+                changed = true;
+                n++;
+            }
+            if (changed) {
+                model_paint::bem_set_effects(bem, eff);
+                model_paint::encode_bem(bem, r.data);
+            }
+            continue;
+        }
         uint32_t eff[3];
         size_t at[3], len[3];
         bool patch[3];
-        if (r.key.type != kBem || !model_effects(r.data, eff, at, len, patch))
+        if (!model_effects(r.data, eff, at, len, patch))
             continue;
         for (int k = 0; k < 3; k++) {
-            if (!eff[k])
+            if (!eff[k] || paint_known(eff[k]))
                 continue;
-            bool unknown = !paint_known(eff[k]);
-            if (!unknown)
-                continue;
-            if (!patch[k]) { // BUG-0852: inside a run: no byte to rewrite (leave layer unpainted, do not refuse creation)
+            if (!patch[k]) {
                 g_paints_in_run++;
-                H->log(M, SK_INFO, "creations: %s: paint layer %d (%08X) is run-packed: not substituted in place", whose.c_str(), k,
-                       eff[k]);
+                H->log(M, SK_INFO, "creations: %s: paint layer %d (%08X) is run-packed: not substituted in place",
+                       whose.c_str(), k, eff[k]);
                 continue;
             }
             int fe = fe_count(eff[k]);
@@ -1327,22 +1255,19 @@ static void align_species_data(std::vector<dbpf::Record>& recs, ModelKind k, con
     if (k != kMkCreature)
         return;
     std::map<uint32_t, uint32_t> parts;       // the bem's part ids: before -> after
-    std::vector<std::pair<std::array<uint8_t, 12>, std::array<uint8_t, 12>>> paints; // the three effects
+    std::vector<std::pair<std::array<uint32_t, 3>, std::array<uint32_t, 3>>> paints; // the three effects
     for (size_t i = 0; i < recs.size() && i < before.size(); i++) {
-        if (recs[i].key.type != kBem || before[i].key.type != kBem || recs[i].data.size() != before[i].data.size())
+        if (recs[i].key.type != kBem || before[i].key.type != kBem)
             continue;
         auto a = model_part_refs(before[i].data, kPartGroup), b = model_part_refs(recs[i].data, kPartGroup);
         for (size_t j = 0; j < a.size() && j < b.size(); j++)
             if (a[j].at == b[j].at && a[j].id != b[j].id)
                 parts[a[j].id] = b[j].id;
-        uint32_t e0[3], e1[3];
+        uint32_t e0[3] = {}, e1[3] = {};
         size_t at[3], len[3];
         if (model_effects(before[i].data, e0, at, len) && model_effects(recs[i].data, e1, at, len) &&
             memcmp(e0, e1, sizeof e0)) {
-            std::array<uint8_t, 12> x, y;
-            memcpy(x.data(), e0, 12);
-            memcpy(y.data(), e1, 12);
-            paints.push_back({x, y});
+            paints.push_back({{e0[0], e0[1], e0[2]}, {e1[0], e1[1], e1[2]}});
         }
     }
     for (auto it = recs.begin(); it != recs.end();) {
@@ -1351,30 +1276,72 @@ static void align_species_data(std::vector<dbpf::Record>& recs, ModelKind k, con
             continue;
         }
         auto& d = it->data;
+        model_paint::CreatureDataDoc cd;
+        bool cd_ok = model_paint::decode_creature_data(d, cd);
+        if (!cd_ok && (!paints.empty() || !parts.empty())) {
+            // P1-51: if CreatureData cannot be decoded cleanly when substitutions occurred, drop it so
+            // Spore regenerates CreatureData from the patched .bem.
+            g_species_data_dropped++;
+            H->log(M, SK_INFO, "creations: %s: species data unreadable after substitution: left out (recomputed from bem, P1-51)",
+                   whose.c_str());
+            it = recs.erase(it);
+            continue;
+        }
         unsigned n = 0;
-        for (size_t i = 0; i + 7 <= d.size(); i++) {
-            if (d[i] != 0x60 || d[i + 1] != 0x62 || d[i + 2] != 0x40)
+        bool payload_changed = false;
+        if (cd_ok && !paints.empty()) {
+            uint32_t ce[3] = {};
+            model_paint::creature_data_effects(cd, ce);
+            bool matched_any = false;
+            for (const auto& [x, y] : paints) {
+                if (ce[0] == x[0] && ce[1] == x[1] && ce[2] == x[2]) {
+                    model_paint::creature_data_set_effects(cd, y.data());
+                    payload_changed = true;
+                    matched_any = true;
+                    n++;
+                    break;
+                }
+            }
+            if (!matched_any) {
+                // Fall back to per-layer replacement in decoded CreatureData::mPayload (P1-51).
+                for (const auto& [x, y] : paints) {
+                    for (int l = 0; l < 3; l++) {
+                        if (x[l] != y[l] && ce[l] == x[l]) {
+                            ce[l] = y[l];
+                            payload_changed = true;
+                            matched_any = true;
+                            n++;
+                        }
+                    }
+                }
+                if (payload_changed)
+                    model_paint::creature_data_set_effects(cd, ce);
+            }
+            if (!matched_any) {
+                // Paints were substituted in .bem but did not match CreatureData::mPayload: drop CreatureData.
+                g_species_data_dropped++;
+                H->log(M, SK_INFO, "creations: %s: species data paint mismatch after substitution: left out (P1-51)",
+                       whose.c_str());
+                it = recs.erase(it);
                 continue;
-            uint32_t id = d[i + 3] | d[i + 4] << 8 | d[i + 5] << 16 | (uint32_t)d[i + 6] << 24;
-            auto p = parts.find(id);
-            if (p != parts.end()) {
-                for (int b = 0; b < 4; b++)
-                    d[i + 3 + b] = (uint8_t)(p->second >> (8 * b));
-                n++;
             }
         }
-        for (auto& [x, y] : paints) {
-            auto f = std::search(d.begin(), d.end(), x.begin(), x.end());
-            if (f != d.end()) {
-                std::copy(y.begin(), y.end(), f);
+        size_t scan_from = cd_ok ? cd.tail_off : 0;
+        for (size_t i = scan_from; i + 8 <= d.size(); i++) {
+            if (d[i] != 0x00 || d[i + 1] != 0x60 || d[i + 2] != 0x62 || d[i + 3] != 0x40)
+                continue;
+            uint32_t id = model_paint::read_u32_le(d.data() + i + 4);
+            auto p = parts.find(id);
+            if (p != parts.end()) {
+                model_paint::put_u32_le(d.data() + i + 4, p->second);
                 n++;
             }
         }
         // a part id it names that this game still lacks: the record goes (the game makes its own)
         uint32_t missing = 0;
-        for (size_t i = 0; i + 8 <= d.size() && !missing; i++)
+        for (size_t i = scan_from; i + 8 <= d.size() && !missing; i++)
             if (d[i] == 0x00 && d[i + 1] == 0x60 && d[i + 2] == 0x62 && d[i + 3] == 0x40) {
-                uint32_t id = d[i + 4] | d[i + 5] << 8 | d[i + 6] << 16 | (uint32_t)d[i + 7] << 24;
+                uint32_t id = model_paint::read_u32_le(d.data() + i + 4);
                 if (id && std::find(unknown.begin(), unknown.end(), id) != unknown.end() && !part_known(id, kPartGroup))
                     missing = id;
             }
@@ -1384,6 +1351,13 @@ static void align_species_data(std::vector<dbpf::Record>& recs, ModelKind k, con
                    "(the game computes its own, BUG-0559)", whose.c_str(), missing);
             it = recs.erase(it);
             continue;
+        }
+        if (payload_changed && cd_ok) {
+            if (!model_paint::encode_creature_data(cd, d, d)) {
+                g_species_data_dropped++;
+                it = recs.erase(it);
+                continue;
+            }
         }
         if (n) {
             g_species_data_fixed++;
@@ -3230,13 +3204,24 @@ unsigned g_alias_set, g_alias_restored;
 
 static Key own_key_here(Kind kind);
 static Key avatar_species_key();
-static void alias_undo(uint32_t hi, Alias& a)
+
+// P0-03: instead of mutating cSPEditorSpeciesManager::mSpecies slots in place (which double-owned raw
+// non-refcounted cSpeciesProfile* pointers and caused Teardown() double-free and HandleMessage(0x4249453)/
+// UpdateProfile UAF), hook cSPEditorSpeciesManager::FindProfile (verified EP1 0x004DF740, bytes
+// 55 8B EC 83 EC 6C 89 4D 94 8B 45 0C 50 8D 4D EC 51 8B 4D 08 E8 97 18 00 00, thiscall(mgr, map, key) ret 8;
+// sole read lookup helper called by GetProfile 0x004DF5C0 on map == mgr + 4, avoiding hook collision with
+// spacecoop.cpp's hook on 0x004DF5C0). Redirects colliding host keys hi -> ours on lookup while preserving
+// strict 1:1 ownership of every cSpeciesProfile* in mSpecies.
+constexpr uintptr_t kSpeciesFindProfileVA = 0x004DF740u;
+using SpeciesFindProfile_t = void*(SK_THISCALL*)(void* mgr, void* map, const uint32_t* key);
+static SpeciesFindProfile_t o_SpeciesFindProfile;
+static bool g_in_find_alias = false;
+CALL_GUARD("creations.in_find_alias", g_in_find_alias);
+
+static void alias_undo(uint32_t /*hi*/, Alias& a)
 {
-    void** slot = a.prof ? game::species_slot({hi, kInfo[kCreature].type, kInfo[kCreature].group}) : nullptr;
-    if (slot && *slot == a.prof) {
-        *slot = a.orig; // (null: the game builds the guest's own profile again on the next lookup)
+    if (a.prof)
         g_alias_restored++;
-    }
     a = Alias{};
 }
 
@@ -3258,6 +3243,40 @@ static bool alias_skip(uint32_t hi)
     return false;
 }
 
+static void* SK_THISCALL h_SpeciesFindProfile(void* mgr, void* map, const uint32_t* key)
+{
+    if (!g_in_find_alias && g_host_alias_fix && C.sess && C.sess->my_id() != 0 && game::on_main() && mgr &&
+        map == (uint8_t*)mgr + 4 && key && skg::readable(key, 12) && !own_world::elsewhere() &&
+        !own_world::space_other()) {
+        uint32_t hi = key[0];
+        uint32_t kt = key[1];
+        uint32_t kg = key[2];
+        bool crt_key = (kt == 0 || kt == kInfo[kCreature].type) && (kg == 0 || kg == kInfo[kCreature].group);
+        if (hi && crt_key) {
+            auto it = g_remap.find(hi);
+            if (it != g_remap.end() && it->second && !alias_skip(hi)) {
+                uint32_t ours = it->second;
+                uint32_t ok[3] = {ours, kInfo[kCreature].type, kInfo[kCreature].group};
+                callguard::Hold guard(g_in_find_alias);
+                void* prof = o_SpeciesFindProfile(mgr, map, ok);
+                if (!prof)
+                    prof = game::species_by_key({ours, ok[1], ok[2]});
+                if (prof) {
+                    Alias& a = g_alias[hi];
+                    if (a.ours != ours || a.prof != prof) {
+                        a.ours = ours;
+                        a.orig = nullptr;
+                        a.prof = prof;
+                        g_alias_set++;
+                    }
+                    return prof;
+                }
+            }
+        }
+    }
+    return o_SpeciesFindProfile(mgr, map, key);
+}
+
 // BUG-0819: the alias is the host's world's: while this guest plays a world of its own (own_world::elsewhere, or a
 // Space save of its own) its game gives its own creation for its own keys again, as at the session end (its own
 // nests showed the host's creature, and a herd member spawned meanwhile could carry our key into that save); it comes
@@ -3265,8 +3284,14 @@ static bool alias_skip(uint32_t hi)
 unsigned g_alias_own_undone;
 static void alias_tick()
 {
-    if (!g_host_alias_fix || !C.sess || C.sess->my_id() == 0)
+    if (!g_host_alias_fix || !C.sess || C.sess->my_id() == 0) {
+        if (!g_alias.empty()) {
+            for (auto& [hi, a] : g_alias)
+                alias_undo(hi, a);
+            g_alias.clear();
+        }
         return;
+    }
     if (own_world::elsewhere() || own_world::space_other()) {
         for (auto& [hi, a] : g_alias)
             if (a.prof) {
@@ -3288,20 +3313,12 @@ static void alias_tick()
         void* prof = game::species_by_key({ours, hk.type, hk.group});
         if (!prof)
             continue; // (not built yet: next time)
-        game::Key gk{hk.instance, hk.type, hk.group};
-        if (!game::species_slot(gk))
-            (void)game::species_by_key(gk); // the node of the host's key (the game makes it on the first lookup)
-        void** slot = game::species_slot(gk);
-        if (!slot)
-            continue;
-        if (!a.prof)
-            a.orig = *slot;
-        *slot = prof;
+        a.orig = nullptr;
         a.ours = ours;
         a.prof = prof;
         g_alias_set++;
-        H->log(M, SK_INFO, "creations: species %08X here is the host's creation (the profile of %08X; was %p)", hi, ours,
-               a.orig);
+        H->log(M, SK_INFO, "creations: species %08X here is the host's creation (lookup redirect to %08X, profile %p)",
+               hi, ours, prof);
     }
 }
 
@@ -4595,6 +4612,11 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_CellPreload = H->sym("Simulator::Cell::PreloadModel");
     a_BarPtr = H->sym("SporeCoop::AbilityBar_ptr");
     a_BarRebuild = H->sym("SporeCoop::AbilityBar_Rebuild");
+    if (uintptr_t fp = H->rebase(kSpeciesFindProfileVA)) {
+        if (H->hook_create(M, (void*)fp, (void*)&h_SpeciesFindProfile, (void**)&o_SpeciesFindProfile) != 0)
+            H->log(M, SK_WARN, "creations: failed to hook cSPEditorSpeciesManager::FindProfile (0x%08X)",
+                   (unsigned)kSpeciesFindProfileVA);
+    }
     savestrip::add_save_hooks(ufo_save_start, ufo_save_end);
     captain_init(); // BUG-1279: the property list save guard
     library_init(); // BUG-0873: persistent shared creations library

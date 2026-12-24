@@ -2394,8 +2394,11 @@ static void refresh_lobby()
             cl += T(" (make one in an editor to pick it)", " (создайте своё в редакторе)");
             hint = true;
         }
-        // BUG-2021: warn Guest immediately in Lobby (kMenu) when their picked Cell/Creature exceeds starter-tier limits
-        if (!me_host && !one && A.mode && A.mode() == modes::kMenu && (ck == 0 || ck == 1)) {
+        // BUG-2021 / Discord #help (leandrocrl): warn Guest in Lobby (kMenu) ONLY when Host's current stage
+        // mode can actually enforce starter-tier limits (Cell for ck == 1; Menu/Creature for ck == 0; never
+        // Tribe/Civ/Space where creation_exceeds_live_tier() never blocks).
+        if (!me_host && !one && A.mode && A.mode() == modes::kMenu && (ck == 0 || ck == 1) &&
+            starter_warn_host_mode_allows(host_stage_mode_now(), ck)) {
             g_creation_starter_warn = creations::choice_starter_blocked(
                 (creations::Kind)ck, &g_creation_warn_cost, &g_creation_warn_abil, &g_creation_warn_outfit);
         }

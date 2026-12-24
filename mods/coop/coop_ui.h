@@ -7,6 +7,25 @@
 #pragma once
 
 #include <cstdint>
+
+namespace coop_ui {
+
+// Discord #help UX fix (leandrocrl): only show the Lobby starter-tier creation warning when the Host's
+// current stage mode can actually block starter-tier creations (Cell for ck == 1; Menu or Creature for
+// ck == 0; never Tribe/Civ/Space/Adventure where creation_exceeds_live_tier() never blocks).
+inline bool starter_warn_host_mode_allows(uint32_t host_mode, int kind)
+{
+    if (kind == 1) // Cell
+        return host_mode == 0x1654C00u; // modes::kCell
+    if (kind == 0) // Creature
+        return host_mode == 0x2CCD1D2u || host_mode == 0x1654C01u; // modes::kMenu || modes::kCreature
+    return false;
+}
+
+} // namespace coop_ui
+
+#ifndef COOP_UI_PURE_HELPERS_ONLY
+
 #include <functional>
 #include <string>
 #include <vector>
@@ -15,6 +34,8 @@
 #include "sporekit.h"
 
 namespace coop_ui {
+
+uint32_t host_stage_mode_now(); // defined in session_glue.cpp: host's current game mode id (0 if unknown)
 
 constexpr int kSpiceGiftLimit = 10; // F9 sends at most this many units of the first stack.
 
@@ -212,3 +233,5 @@ bool set_lang(const std::string& code);
 std::string lang_code();
 
 } // namespace coop_ui
+
+#endif // COOP_UI_PURE_HELPERS_ONLY

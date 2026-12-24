@@ -34,6 +34,8 @@
 #include "world_path.h"
 #include "realign_rule.h"
 #include "model_paint.h"
+#define COOP_UI_PURE_HELPERS_ONLY
+#include "coop_ui.h"
 #include "actor_scope.h"
 #include "history_logic.h"
 #include "wire/history.h"
@@ -2037,6 +2039,339 @@ static void test_shared_food_deferral()
     CHECK(std::fabs(causes[1] - 10.0) < 1e-9 && std::fabs(causes[2] - 15.0) < 1e-9);
 }
 
+// P0-24 / P1-50 / P1-51: exact .bem and CreatureData ReadRLE/WriteRLE (2048-byte chunk framing,
+// persistent lastByte/fill across chunks, blockCount == 254, boundary-straddling part IDs, 0xFE paint bytes).
+static void test_bem_rle_and_creature_data()
+{
+    printf("bem RLE: multi-chunk >2048, blockCount==254, boundary-straddling parts, 0xFE paints, CreatureData\n");
+
+    // 1. Multi-chunk >2048-byte .bem with boundary-straddling part IDs and cross-chunk persistent lastByte/fill
+    {
+        model_paint::BemModel bem;
+        bem.version = 5;
+        bem.block_count = 20;
+        bem.unk = 0;
+        bem.payload.fill(0);
+        model_paint::put_u32_le(bem.payload.data() + 0, 0x00000001u);
+        uint32_t init_paints[3] = {0xFE112233u, 0x44FE5566u, 0x778899FEu};
+        model_paint::bem_set_effects(bem, init_paints);
+        bem.blocks.assign((size_t)bem.block_count * model_paint::kBemBlockBytes, 0);
+
+        const uint32_t kCreaturePartGrp = 0x40626000u;
+        std::vector<uint32_t> expected_ids;
+        for (uint32_t i = 0; i < bem.block_count; i++) {
+            size_t off = (size_t)i * model_paint::kBemBlockBytes;
+            // Fill interior of each block with non-repeating pseudo-random bytes so compressed size exceeds 2048 bytes
+            // and blocks straddle multiple 2048-byte chunk boundaries.
+            uint32_t rng = 0x9E3779B9u ^ (i * 0x85EBCA6Bu);
+            for (size_t j = 16; j < model_paint::kBemBlockBytes; j++) {
+                rng = rng * 1664525u + 1013904223u;
+                bem.blocks[off + j] = (uint8_t)((rng >> 24) & 0xFDu); // avoid long runs so chunks stay dense
+            }
+            // Inject specific tricky part IDs: repeated bytes (0x3E3A3A37), 0xFE bytes, leading 0x40
+            uint32_t pid = 0x10000001u + i * 0x01020304u;
+            if (i == 4)
+                pid = 0x3E3A3A37u;
+            else if (i == 5)
+                pid = 0xFE12FE34u;
+            else if (i == 6)
+                pid = 0x78BBEE40u;
+            else if (i == 10)
+                pid = 0xFEFEFEFEu;
+            model_paint::put_u32_le(bem.blocks.data() + off + 0, kCreaturePartGrp);
+            model_paint::put_u32_le(bem.blocks.data() + off + 4, pid);
+            model_paint::put_u32_le(bem.blocks.data() + off + 8, i == 0 ? 0xFFFFFFFFu : i - 1);
+            model_paint::put_u32_le(bem.blocks.data() + off + 12, 0xFFFFFFFFu);
+            expected_ids.push_back(pid);
+        }
+
+        // Place a run of identical bytes near the end of block 4 (past the 2048-byte chunk boundary,
+        // without clobbering block 5's mBlockID header) to exercise RLE runs inside multi-chunk blocks.
+        for (size_t k = 0; k < 20; k++)
+            bem.blocks[4 * model_paint::kBemBlockBytes + model_paint::kBemBlockBytes - 30 + k] = 0x77u;
+
+        // Also zero out a controlled run in block 4 so block 5's mBlockID[1] (bytes 2364..2367, 0xFE12FE34)
+        // literally straddles the 2048-byte chunk-0/chunk-1 boundary (asserted below).
+        for (size_t k = 64; k < 362; k++)
+            bem.blocks[4 * model_paint::kBemBlockBytes + k] = 0x00u;
+
+        std::vector<uint8_t> encoded;
+        CHECK(model_paint::encode_bem(bem, encoded));
+        // Verify multi-chunk framing (>2048 bytes of compressed block data -> multiple chunks)
+        CHECK(encoded.size() > 4096u);
+        size_t pos = model_paint::kBemHeaderBytes;
+        uint8_t tmp_pay[model_paint::kBemPayloadV5] = {};
+        CHECK(model_paint::read_rle(encoded.data(), encoded.size(), pos, tmp_pay, sizeof tmp_pay));
+        size_t blocks_start = pos;
+        int chunk_count = 0;
+        while (pos < encoded.size()) {
+            CHECK(pos + 2 <= encoded.size());
+            uint16_t clen = model_paint::read_u16_le(encoded.data() + pos);
+            CHECK(clen >= 1 && clen <= model_paint::kRleChunkMax);
+            pos += 2 + clen;
+            chunk_count++;
+        }
+        CHECK(pos == encoded.size());
+        CHECK(chunk_count >= 3 && blocks_start > model_paint::kBemHeaderBytes);
+        // Verify chunk 0 of mBlocks literally ends INSIDE block 5's mBlockID[1] ([2364..2368))
+        {
+            uint16_t clen0 = model_paint::read_u16_le(encoded.data() + blocks_start);
+            size_t dec_ch0 = 0;
+            size_t ci = blocks_start + 2, ce = ci + clen0;
+            while (ci < ce) {
+                uint8_t b = encoded[ci++];
+                if (b == 0xFE) {
+                    uint8_t n = encoded[ci++];
+                    dec_ch0 += (n == 0) ? 1u : (size_t)n;
+                } else {
+                    dec_ch0++;
+                }
+            }
+            const size_t b5_id_lo = 5u * model_paint::kBemBlockBytes + 4u;
+            const size_t b5_id_hi = b5_id_lo + 4u;
+            CHECK(dec_ch0 > b5_id_lo && dec_ch0 < b5_id_hi);
+        }
+
+        // Decode and verify exact byte-for-byte recovery of payload, paints, and all 20 parts
+        model_paint::BemModel dec;
+        CHECK(model_paint::decode_bem(encoded, dec));
+        CHECK(dec.version == 5 && dec.block_count == 20 && dec.unk == 0);
+        CHECK(dec.payload == bem.payload);
+        CHECK(dec.blocks == bem.blocks);
+        auto parts = model_paint::bem_parts(dec, kCreaturePartGrp);
+        CHECK(parts.size() == 20u);
+        for (size_t i = 0; i < parts.size(); i++)
+            CHECK(parts[i].id == expected_ids[i] && parts[i].block_idx == i);
+
+        // Verify effects_read handles 0xFE paint bytes inside a real .bem
+        uint32_t eff[3] = {};
+        size_t at[3] = {}, len[3] = {};
+        bool patch[3] = {};
+        CHECK(model_paint::effects_read(encoded, eff, at, len, patch, true));
+        CHECK(eff[0] == 0xFE112233u && eff[1] == 0x44FE5566u && eff[2] == 0x778899FEu);
+        CHECK(patch[0] && patch[1] && patch[2]);
+
+        // Substitute boundary-straddling and 0xFE part IDs with IDs having DIFFERENT 0xFE counts, then re-encode
+        for (uint32_t i : {4u, 5u, 6u, 10u, 19u}) {
+            uint32_t new_id = (i == 5u) ? 0x11223344u : 0xFE55AA00u + i;
+            model_paint::put_u32_le(dec.blocks.data() + (size_t)i * model_paint::kBemBlockBytes + 4, new_id);
+            expected_ids[i] = new_id;
+        }
+        uint32_t new_paints[3] = {0x12345678u, 0u, 0u}; // coat+detail = 0 -> RLE-packed run
+        model_paint::bem_set_effects(dec, new_paints);
+        std::vector<uint8_t> reenc;
+        CHECK(model_paint::encode_bem(dec, reenc));
+        model_paint::BemModel dec2;
+        CHECK(model_paint::decode_bem(reenc, dec2));
+        CHECK(dec2.blocks == dec.blocks);
+        uint32_t eff2[3] = {};
+        model_paint::bem_effects(dec2, eff2);
+        CHECK(eff2[0] == 0x12345678u && eff2[1] == 0u && eff2[2] == 0u);
+        auto parts2 = model_paint::bem_parts(dec2, kCreaturePartGrp);
+        CHECK(parts2.size() == 20u);
+        for (size_t i = 0; i < parts2.size(); i++)
+            CHECK(parts2[i].id == expected_ids[i]);
+    }
+
+    // 2. Exact boundary-straddling part ID: construct raw uncompressed block stream so mBlockID[1] straddles
+    //    bytes [2046..2049] of chunk 0 / chunk 1 (testing both chunk_len preservation and persistent lastByte).
+    {
+        std::vector<uint8_t> raw(2500);
+        for (size_t i = 0; i < raw.size(); i++)
+            raw[i] = (uint8_t)((i * 73u + 19u) & 0xFDu); // non-repeating bytes, never 0xFE -> 1:1 literal size
+        // At index 2047 (the exact last byte of a 2048-byte chunk), place 0x55 followed by 10 more 0x55 bytes so
+        // chunk 0 ends with literal 0x55 and chunk 1 begins immediately with `0xFE 0x0A` (using persistent lastByte!).
+        raw[2047] = 0x55u;
+        for (size_t k = 1; k <= 10; k++)
+            raw[2047 + k] = 0x55u;
+        std::vector<uint8_t> rle;
+        CHECK(model_paint::write_rle(raw.data(), raw.size(), rle));
+        // Chunk 0 must flush before `dst + 2 > 2048`, so chunk 0 has len == 2047 or 2048 and chunk 1 starts with 0xFE
+        uint16_t len0 = model_paint::read_u16_le(rle.data());
+        CHECK(len0 == 2047u || len0 == 2048u);
+        std::vector<uint8_t> out(raw.size(), 0);
+        size_t pos = 0;
+        CHECK(model_paint::read_rle(rle.data(), rle.size(), pos, out.data(), out.size()));
+        CHECK(pos == rle.size());
+        CHECK(out == raw);
+    }
+
+    // 3. P1-50: blockCount == 254 (0xFE in raw header byte 8) AND chunk_len == 254 (0xFE in raw header byte 16)
+    {
+        model_paint::BemModel bem;
+        bem.version = 5;
+        bem.block_count = 254; // 0xFE low byte! Old model_paint.h treated header bytes 8..9 as an RLE escape!
+        bem.unk = 0;
+        bem.payload.fill(0);
+        uint32_t paints[3] = {0x1EC77519u, 0xFE010203u, 0u};
+        model_paint::bem_set_effects(bem, paints);
+        bem.blocks.assign((size_t)bem.block_count * model_paint::kBemBlockBytes, 0);
+        model_paint::put_u32_le(bem.blocks.data() + 253u * model_paint::kBemBlockBytes + 0, 0x40626000u);
+        model_paint::put_u32_le(bem.blocks.data() + 253u * model_paint::kBemBlockBytes + 4, 0xCAFEBABEu);
+        std::vector<uint8_t> enc;
+        CHECK(model_paint::encode_bem(bem, enc));
+        CHECK(enc[8] == 0xFEu && enc[9] == 0x00u);
+
+        uint32_t eff[3] = {};
+        size_t at[3] = {}, len[3] = {};
+        bool patch[3] = {};
+        CHECK(model_paint::effects_read(enc, eff, at, len, patch, true));
+        CHECK(eff[0] == 0x1EC77519u && eff[1] == 0xFE010203u && eff[2] == 0u);
+        CHECK(patch[0] && patch[1]);
+        CHECK(at[0] >= 18u); // RLE started at byte 18, never inside raw header 0..17
+
+        model_paint::BemModel dec;
+        CHECK(model_paint::decode_bem(enc, dec));
+        CHECK(dec.block_count == 254u);
+        auto parts = model_paint::bem_parts(dec, 0x40626000u);
+        CHECK(parts.size() == 1u && parts[0].id == 0xCAFEBABEu && parts[0].block_idx == 253u);
+    }
+    {
+        // Crafted valid ReadRLE .bem whose payload chunk_len at bytes 16..17 is literally 254 (0x00FE):
+        // 126 literal 0xFE bytes (`FE 00` x 126 = 252 bytes) + 2 non-0xFE bytes = 254 bytes -> 128 decoded bytes!
+        std::vector<uint8_t> m;
+        model_paint::write_u32_le(m, model_paint::kBemMagic);
+        model_paint::write_u32_le(m, 5);
+        model_paint::write_u32_le(m, 0); // 0 blocks
+        model_paint::write_u32_le(m, 0);
+        model_paint::write_u16_le(m, 254); // chunk_len == 0x00FE!
+        for (int i = 0; i < 8; i++) {
+            m.push_back(0xFE);
+            m.push_back(0x00);
+        }
+        // bytes 8..19 (mSkinEffect[3]): base = 0xFEFE2211 (2 non-FE + 2 FE), coat = 0xFEFEFEFE, detail = 0xFEFEFEFE
+        m.push_back(0x11);
+        m.push_back(0x22);
+        for (int i = 10; i < 128; i++) {
+            m.push_back(0xFE);
+            m.push_back(0x00);
+        }
+        CHECK(m.size() == 18u + 254u);
+        uint32_t eff[3] = {};
+        size_t at[3] = {}, len[3] = {};
+        bool patch[3] = {};
+        CHECK(model_paint::effects_read(m, eff, at, len, patch, true));
+        CHECK(eff[0] == 0xFEFE2211u && eff[1] == 0xFEFEFEFEu && eff[2] == 0xFEFEFEFEu);
+        CHECK(patch[0] && patch[1] && patch[2]);
+        CHECK(model_paint::effects_strict(m, eff, at, len));
+        CHECK(eff[0] == 0xFEFE2211u && eff[1] == 0xFEFEFEFEu && eff[2] == 0xFEFEFEFEu);
+        model_paint::BemModel dec;
+        CHECK(model_paint::decode_bem(m, dec));
+        uint32_t eff2[3] = {};
+        model_paint::bem_effects(dec, eff2);
+        CHECK(eff2[0] == 0xFEFE2211u && eff2[1] == 0xFEFEFEFEu && eff2[2] == 0xFEFEFEFEu);
+    }
+
+    // 4. Malformed RLE rejection
+    {
+        uint8_t dst[16] = {};
+        size_t pos = 0;
+        uint8_t zero_len[] = {0x00, 0x00, 0x01};
+        CHECK(!model_paint::read_rle(zero_len, sizeof zero_len, pos, dst, sizeof dst));
+        pos = 0;
+        uint8_t too_big[] = {0x01, 0x08, 0x01}; // chunk_len == 2049 > 2048
+        CHECK(!model_paint::read_rle(too_big, sizeof too_big, pos, dst, sizeof dst));
+        pos = 0;
+        uint8_t trunc_fe[] = {0x01, 0x00, 0xFE}; // 0xFE at end of chunk with missing count byte
+        CHECK(!model_paint::read_rle(trunc_fe, sizeof trunc_fe, pos, dst, sizeof dst));
+        pos = 0;
+        uint8_t over_run[] = {0x03, 0x00, 0x41, 0xFE, 0x20}; // 1 + 32 > 16
+        CHECK(!model_paint::read_rle(over_run, sizeof over_run, pos, dst, sizeof dst));
+    }
+
+    // 5. P1-51: CreatureData (0x0F43029A) v10 & v9 RLE mPayload paint patching + uncompressed mElements preservation
+    for (uint32_t ver : {9u, 10u}) {
+        std::vector<uint8_t> cd_raw;
+        model_paint::write_u32_le(cd_raw, model_paint::kCreatureDataMagic);
+        model_paint::write_u32_le(cd_raw, ver);
+        model_paint::write_u32_le(cd_raw, 1u); // mNumElements
+        model_paint::write_u32_le(cd_raw, 0u); // mNumValues
+        model_paint::write_u32_le(cd_raw, 0u); // mNumFloats
+        if (ver >= 10u)
+            model_paint::write_u32_le(cd_raw, 0u); // mNumBones
+
+        std::array<uint8_t, model_paint::kBemPayloadV5> pay{};
+        pay[0] = 0x5Au;
+        // base has 0xFE byte; coat & detail are 0 -> RLE-compressed `00 FE 07` (raw std::search could never find it!)
+        model_paint::put_u32_le(pay.data() + 0x08, 0xFE223344u);
+        model_paint::put_u32_le(pay.data() + 0x0C, 0u);
+        model_paint::put_u32_le(pay.data() + 0x10, 0u);
+        model_paint::write_rle(pay.data(), pay.size(), cd_raw);
+
+        // Append uncompressed 0x8C-byte element with {0x40626000, 0xDEADBEEF} at +0x84 plus mFlags (4 bytes)
+        std::vector<uint8_t> tail(model_paint::kCreatureDataElementBytes + 4, 0x33u);
+        model_paint::put_u32_le(tail.data() + model_paint::kCreatureDataElementGroupOff, 0x40626000u);
+        model_paint::put_u32_le(tail.data() + model_paint::kCreatureDataElementGroupOff + 4, 0xDEADBEEFu);
+        cd_raw.insert(cd_raw.end(), tail.begin(), tail.end());
+
+        model_paint::CreatureDataDoc doc;
+        CHECK(model_paint::decode_creature_data(cd_raw, doc));
+        CHECK(doc.version == ver && doc.num_elements == 1u);
+        uint32_t ce[3] = {};
+        model_paint::creature_data_effects(doc, ce);
+        CHECK(ce[0] == 0xFE223344u && ce[1] == 0u && ce[2] == 0u);
+
+        // Patch paint to a substitute with different RLE byte length (no 0xFE, non-zero coat/detail)
+        uint32_t sub_e[3] = {0x11223344u, 0x55667788u, 0x99AABBCCu};
+        model_paint::creature_data_set_effects(doc, sub_e);
+        std::vector<uint8_t> patched;
+        CHECK(model_paint::encode_creature_data(doc, cd_raw, patched));
+
+        model_paint::CreatureDataDoc doc2;
+        CHECK(model_paint::decode_creature_data(patched, doc2));
+        uint32_t ce2[3] = {};
+        model_paint::creature_data_effects(doc2, ce2);
+        CHECK(ce2[0] == 0x11223344u && ce2[1] == 0x55667788u && ce2[2] == 0x99AABBCCu);
+        CHECK(doc2.payload[0] == 0x5Au);
+        // Verify uncompressed tail (mElements + mFlags) is preserved byte-for-byte
+        CHECK(patched.size() - doc2.tail_off == tail.size());
+        CHECK(std::memcmp(patched.data() + doc2.tail_off, tail.data(), tail.size()) == 0);
+    }
+}
+
+// Discord #help UX bug (leandrocrl): Guest starter-tier creation warning in Lobby (kMenu) must ONLY
+// display when Host's current stage mode can block starter-tier creations (Cell for ck==1; Menu/Creature
+// for ck==0; never Tribe/Civ/Space/Adventure/Editor/Load/unknown).
+static void test_starter_warn_host_mode()
+{
+    printf("coop_ui: starter-tier warning gated on Host's current stage mode (Discord #help)\n");
+    constexpr uint32_t kMenu = 0x2CCD1D2u;
+    constexpr uint32_t kCell = 0x1654C00u;
+    constexpr uint32_t kCreature = 0x1654C01u;
+    constexpr uint32_t kTribe = 0x1654C02u;
+    constexpr uint32_t kCiv = 0x1654C04u;
+    constexpr uint32_t kSpace = 0x1654C05u;
+    constexpr uint32_t kScenario = 0x1654C10u;
+    constexpr uint32_t kEdit = 0x1654C06u;
+    constexpr uint32_t kLoad = 0x1654C08u;
+
+    // ck == 0 (Creature): Menu and Creature only
+    CHECK(coop_ui::starter_warn_host_mode_allows(kMenu, 0));
+    CHECK(coop_ui::starter_warn_host_mode_allows(kCreature, 0));
+    CHECK(!coop_ui::starter_warn_host_mode_allows(kCell, 0));
+    CHECK(!coop_ui::starter_warn_host_mode_allows(kTribe, 0));
+    CHECK(!coop_ui::starter_warn_host_mode_allows(kCiv, 0));
+    CHECK(!coop_ui::starter_warn_host_mode_allows(kSpace, 0));
+    CHECK(!coop_ui::starter_warn_host_mode_allows(kScenario, 0));
+    CHECK(!coop_ui::starter_warn_host_mode_allows(kEdit, 0));
+    CHECK(!coop_ui::starter_warn_host_mode_allows(kLoad, 0));
+    CHECK(!coop_ui::starter_warn_host_mode_allows(0u, 0));
+
+    // ck == 1 (Cell): Cell only
+    CHECK(coop_ui::starter_warn_host_mode_allows(kCell, 1));
+    CHECK(!coop_ui::starter_warn_host_mode_allows(kMenu, 1));
+    CHECK(!coop_ui::starter_warn_host_mode_allows(kCreature, 1));
+    CHECK(!coop_ui::starter_warn_host_mode_allows(kTribe, 1));
+    CHECK(!coop_ui::starter_warn_host_mode_allows(kCiv, 1));
+    CHECK(!coop_ui::starter_warn_host_mode_allows(kSpace, 1));
+    CHECK(!coop_ui::starter_warn_host_mode_allows(kScenario, 1));
+    CHECK(!coop_ui::starter_warn_host_mode_allows(0u, 1));
+
+    // ck == 2 (UFO): never
+    CHECK(!coop_ui::starter_warn_host_mode_allows(kMenu, 2));
+    CHECK(!coop_ui::starter_warn_host_mode_allows(kSpace, 2));
+}
+
 int main(int argc, char** argv)
 {
     g_nofix = argc > 1 && std::string(argv[1]) == "--nofix";
@@ -2068,6 +2403,8 @@ int main(int argc, char** argv)
     test_task_drop();
     test_model_paint_runs();
     test_model_paint_run_after();
+    test_bem_rle_and_creature_data();
+    test_starter_warn_host_mode();
     test_updater_security_and_semver();
     test_shared_food_deferral();
     if (g_fail) {
