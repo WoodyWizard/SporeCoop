@@ -754,9 +754,9 @@ inline constexpr bool r7_destroy_has_attacker(uint32_t attacker_pol, uint32_t my
     return attacker_pol != 0u && attacker_pol != 0xFFFFFFFFu && attacker_pol == my_pol;
 }
 
-// Pass 2 (#302 #8): In Space Rivals, native PlaceUberTurret (EP1 0x0102B870) and PlaceBldg
-// Embassy (EP1 0x00FF85D6 -> AddEmbassy) attribute placements to receiver's GetPlayerEmpire().
-// Decide how a remote PO_UBER_TURRET / PO_BUILDING should be applied on a rival receiver.
+// Pass 2 (#302 #8): In Space Rivals, native PlaceUberTurret (EP1 0x0102B790; GetPlayerEmpire at
+// 0x0102B870) and PlaceBldg Embassy (EP1 0x00FF85D6 -> AddEmbassy) attribute placements to
+// receiver's GetPlayerEmpire(). Decide how a remote PO_UBER_TURRET / PO_BUILDING is applied.
 enum class RivalPlaceObjAction : uint8_t {
     ApplyNative = 0,       // Non-rivals or non-owner-bound building
     SkipRivalEmbassy = 1,  // Never grant receiver a free Embassy from a rival's placement
@@ -773,6 +773,33 @@ inline constexpr RivalPlaceObjAction classify_rival_place_object(bool rivals_mod
     if (is_uber_turret)
         return RivalPlaceObjAction::RestampUberTurret;
     return RivalPlaceObjAction::ApplyNative;
+}
+
+// Pass 2 (#302 #8): Decide how h_PlaceUber handles a call from Planet_Enter (EP1 0x00FF9DD6,
+// return VA 0x00FF9DDB) versus direct tool placement (0x0105BCBA). Planet_Enter must never be
+// blocked by homeworld protection and must never broadcast K_PLACE_OBJECT; in Space Rivals, if
+// the active planet's star empire differs from my_pol and is valid, re-stamp the spawned Uber
+// Turret UFO to planet_owner_pol so leaving & re-entering preserves rival ownership.
+enum class PlaceUberHookAction : uint8_t {
+    NormalTool = 0,
+    PlanetEnterNative = 1,
+    PlanetEnterRestamp = 2,
+};
+
+inline constexpr PlaceUberHookAction classify_place_uber_hook(bool from_planet_enter, bool rivals_mode,
+                                                              uint32_t planet_owner_pol, uint32_t my_pol)
+{
+    if (!from_planet_enter)
+        return PlaceUberHookAction::NormalTool;
+    if (rivals_mode && planet_owner_pol != 0u && planet_owner_pol != 0xFFFFFFFFu &&
+        planet_owner_pol != my_pol)
+        return PlaceUberHookAction::PlanetEnterRestamp;
+    return PlaceUberHookAction::PlanetEnterNative;
+}
+
+inline constexpr bool persist_offplanet_uber_only(RivalPlaceObjAction act)
+{
+    return act == RivalPlaceObjAction::ApplyNative || act == RivalPlaceObjAction::RestampUberTurret;
 }
 
 // Build a unit quaternion (x, y, z, w) that aligns a city's local +Z axis to the outward radial surface normal

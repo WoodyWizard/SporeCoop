@@ -113,6 +113,7 @@ extern uint32_t g_down_other_ship, g_down_other_cleared;
 extern bool g_rescue_button_fix;
 void note_down_ship(void* u);
 void clear_down_invincible();
+void cancel_down_death_on_session_end();
 void down_owed_tick();
 void down_world_tick(double now);
 void down_tick(double now);

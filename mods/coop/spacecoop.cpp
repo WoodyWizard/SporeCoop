@@ -2324,6 +2324,7 @@ constexpr uintptr_t kEP1_City_Update = 0x00BD9FA0u;
 // - cCity::mBubbles::push_back = 0x00BDF530 (thiscall void(void* vec_at_city_0x2B8), plain ret, 0x14-byte stride)
 // - cSPRaidEvent Raider Rally helpers: SetTargetEmpire = 0x00C5B510 (ret 4), GenerateBomberCount = 0x00C5B6D0 (plain ret)
 // - g_placeEmbassy global prop id = 0x016DB738
+// - Planet_Enter -> PlaceUberTurret (0x0102B790) return VA = 0x00FF9DDB (call at 0x00FF9DD6)
 constexpr uintptr_t kEP1_PlayerInventory_IsUpgradedTool = 0x00FF3BC0u;
 constexpr uintptr_t kEP1_SP_RemoveArtifact = 0x00C71300u;
 constexpr uintptr_t kEP1_SP_AddArtifact = 0x00C73340u;
@@ -2334,11 +2335,13 @@ constexpr uintptr_t kEP1_CityBubbles_PushBack = 0x00BDF530u;
 constexpr uintptr_t kEP1_RaidEvent_SetTargetEmpire = 0x00C5B510u;
 constexpr uintptr_t kEP1_RaidEvent_GenerateBomberCount = 0x00C5B6D0u;
 constexpr uintptr_t kEP1_PlaceEmbassyPropPtr = 0x016DB738u;
+constexpr uintptr_t kEP1_PlaceUber_PlanetEnterRet = 0x00FF9DDBu;
 constexpr uint32_t kMissionFlight101Tut = 0x2AB57FACu;
 constexpr uint32_t kMissionStory201Tut = 0x7BDBB97Du;
 static uintptr_t a_CalcMaxTravelDistance, a_CityRemoveBuilding, a_CityRemoveTurret, a_CityUpdate,
     a_IsUpgradedTool, a_RemoveArtifact, a_AddArtifact, a_UpliftPushSlow, a_CityBubblesPush,
-    a_RaidSetTargetEmp, a_RaidGenBombers, a_PlaceEmbassyPtr, a_BadgeAddProgress, a_AllUFOsSpace;
+    a_RaidSetTargetEmp, a_RaidGenBombers, a_PlaceEmbassyPtr, a_PlaceUberPlanetEnterRet,
+    a_BadgeAddProgress, a_AllUFOsSpace;
 
 static void refresh_ufo_drive_cache()
 {
@@ -3817,15 +3820,73 @@ static void __cdecl h_PlaceBldg(uint32_t prop_id, const float* pos, float health
     g_po_tx++;
 }
 
+// Pass 2 (#302 #8): PlaceUberTurret (EP1 0x0102B790; GetPlayerEmpire at 0x0102B870) hardcodes
+// local GetPlayerEmpire(). Snapshot GetAllUFOs before/after o_PlaceUber and re-stamp any newly
+// spawned type == 1 Uber Turret UFO's mPoliticalID (+0x30) to target_pol.
+static void place_uber_and_restamp(uint32_t prop_id, const float* pos, uint32_t target_pol)
+{
+    if (!o_PlaceUber)
+        return;
+    if (target_pol == 0u || target_pol == 0xFFFFFFFFu) {
+        o_PlaceUber(prop_id, pos);
+        return;
+    }
+    std::unordered_set<void*> before_ufos;
+    if (a_AllUFOsSpace) {
+        void* list = cdecl_call<void*>(a_AllUFOsSpace);
+        if (list && skg::readable(list, 12)) {
+            void** b = F<void**>(list, 4);
+            void** e = F<void**>(list, 8);
+            if (b && e > b && e - b <= 512 && skg::readable(b, (size_t)(e - b) * sizeof(void*))) {
+                for (void** it = b; it < e; ++it)
+                    if (*it)
+                        before_ufos.insert(*it);
+            }
+        }
+    }
+    o_PlaceUber(prop_id, pos);
+    if (a_AllUFOsSpace) {
+        void* list = cdecl_call<void*>(a_AllUFOsSpace);
+        if (list && skg::readable(list, 12)) {
+            void** b = F<void**>(list, 4);
+            void** e = F<void**>(list, 8);
+            if (b && e > b && e - b <= 512 && skg::readable(b, (size_t)(e - b) * sizeof(void*))) {
+                for (void** it = b; it < e; ++it) {
+                    void* u = *it;
+                    if (u && !before_ufos.count(u) && skg::readable(u, 0x718) && F<int>(u, 0x714) == 1)
+                        F<uint32_t>(u, 0x30) = target_pol;
+                }
+            }
+        }
+    }
+}
+
 static void __cdecl h_PlaceUber(uint32_t prop_id, const float* pos)
 {
-    if (!g_applying_world_tool && in_space() && connected() && block_non_owner_homeworld(active_planet_id_now()))
+    bool from_planet_enter = a_PlaceUberPlanetEnterRet &&
+                             (uintptr_t)__builtin_return_address(0) == a_PlaceUberPlanetEnterRet;
+    bool riv = space_rivals_active() || spaceext::rivals();
+    uint32_t pid = active_planet_id_now();
+    uint32_t planet_pol = 0xFFFFFFFFu;
+    if (from_planet_enter && riv && pid) {
+        if (void* sr = star_record(pid & 0xFFFFFFu); sr && skg::readable(sr, 0x58))
+            planet_pol = F<uint32_t>(sr, 0x54);
+    }
+    auto act = spacerivals::classify_place_uber_hook(from_planet_enter, riv, planet_pol, player_pol());
+    if (act == spacerivals::PlaceUberHookAction::PlanetEnterRestamp) {
+        place_uber_and_restamp(prop_id, pos, planet_pol);
+        return;
+    }
+    if (act == spacerivals::PlaceUberHookAction::PlanetEnterNative) {
+        o_PlaceUber(prop_id, pos);
+        return;
+    }
+    if (!g_applying_world_tool && in_space() && connected() && block_non_owner_homeworld(pid))
         return;
     o_PlaceUber(prop_id, pos);
     if (g_applying_world_tool || !in_space() || !connected() || (!spaceext::is_host() && own_world::space_other()) ||
         !pos || !skg::readable(pos, 12))
         return;
-    uint32_t pid = active_planet_id_now();
     if (!pid || !prop_id || !net::finite3(pos))
         return;
     net::Writer w;
@@ -3884,40 +3945,13 @@ static void apply_place_obj_now(const QueuedPlaceObj& q)
         }
     } else if (q.op == PO_UBER_TURRET && o_PlaceUber) {
         if (riv_act == spacerivals::RivalPlaceObjAction::RestampUberTurret) {
-            // Pass 2 (#302 #8): PlaceUberTurret (EP1 0x0102B870) hardcodes local GetPlayerEmpire().
-            // Re-stamp the newly spawned type==1 Uber Turret to the rival's mirror pol so it belongs
-            // to the rival instead of fighting for the receiver.
+            // Pass 2 (#302 #8): PlaceUberTurret (EP1 0x0102B790; GetPlayerEmpire at 0x0102B870)
+            // hardcodes local GetPlayerEmpire(). Re-stamp the newly spawned type == 1 Uber Turret
+            // to the rival's mirror pol so it belongs to the rival instead of the receiver.
             uint32_t mirror_pol = spaceallies::mirror_pol_of(q.origin);
             if (mirror_pol == 0u || mirror_pol == 0xFFFFFFFFu)
                 return;
-            std::unordered_set<void*> before_ufos;
-            if (a_AllUFOsSpace) {
-                void* list = cdecl_call<void*>(a_AllUFOsSpace);
-                if (list && skg::readable(list, 12)) {
-                    void** b = F<void**>(list, 4);
-                    void** e = F<void**>(list, 8);
-                    if (b && e > b && e - b <= 512 && skg::readable(b, (size_t)(e - b) * sizeof(void*))) {
-                        for (void** it = b; it < e; ++it)
-                            if (*it)
-                                before_ufos.insert(*it);
-                    }
-                }
-            }
-            o_PlaceUber(q.prop_id, q.pos);
-            if (a_AllUFOsSpace) {
-                void* list = cdecl_call<void*>(a_AllUFOsSpace);
-                if (list && skg::readable(list, 12)) {
-                    void** b = F<void**>(list, 4);
-                    void** e = F<void**>(list, 8);
-                    if (b && e > b && e - b <= 512 && skg::readable(b, (size_t)(e - b) * sizeof(void*))) {
-                        for (void** it = b; it < e; ++it) {
-                            void* u = *it;
-                            if (u && !before_ufos.count(u) && skg::readable(u, 0x718) && F<int>(u, 0x714) == 1)
-                                F<uint32_t>(u, 0x30) = mirror_pol;
-                        }
-                    }
-                }
-            }
+            place_uber_and_restamp(q.prop_id, q.pos, mirror_pol);
         } else {
             o_PlaceUber(q.prop_id, q.pos);
         }
@@ -3991,12 +4025,15 @@ static bool apply_destroyed_planet_record(uint32_t pid)
     return true;
 }
 
-// Pass 2 (#278 #16): Persist 0x14-byte uplift record into cSPSimulatorSpaceGame::mPlanetsToUplift (+0xDC)
-// when SW_MONOLITH arrives off-planet (verified EP1 vtables 0x01495408/0x0145AF04 & PushSlow 0x01009B00).
+// Pass 2 (#278 #16): Set star flag 0x08 (matching retail SyncEmbassy 0x0100AEAF..0x0100AED6 ->
+// cStarRecord::SetFlag(8, 1) at EP1 0x00BB9C70) and persist 0x14-byte uplift record into
+// cSPSimulatorSpaceGame::mPlanetsToUplift (+0xDC) when SW_MONOLITH arrives off-planet.
 static void persist_monolith_uplift(uint32_t pid)
 {
     if (!pid || !a_SpaceGamePtr)
         return;
+    if (void* sr = star_record(pid & 0xFFFFFFu); sr && skg::readable(sr, 0x60))
+        F<uint32_t>(sr, 0x5C) |= 0x08u;
     void* sg = skg::readable((void*)a_SpaceGamePtr, 4) ? *(void**)a_SpaceGamePtr : nullptr;
     if (!sg || !skg::readable(sg, 0xEC))
         return;
@@ -5342,19 +5379,30 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                     apply_place_obj_now(q);
             });
         } else {
-            // Pass 2 (#278 #19): Persist PO_UBER_TURRET & PO_BUILDING directly into rec+0x134 off-planet
-            // (skipping Rival Embassy / Rival Uber Turret on non-owner receiver per #302 #8).
+            // Pass 2 (#278 #19 + #302 #8): Persist PO_UBER_TURRET & PO_BUILDING directly into rec+0x134
+            // off-planet (skipping Rival Embassy). For PO_UBER_TURRET (including Space Rivals), once
+            // persisted into rec+0x134 do not also queue into g_pending_place_objs because Planet_Enter
+            // (EP1 0x00FF9DD6 -> h_PlaceUber) spawns & re-stamps it cleanly on every entry.
             bool riv = space_rivals_active() || spaceext::rivals();
             bool from_self = C.sess && q.origin == C.sess->my_id();
             auto riv_act = spacerivals::classify_rival_place_object(
                 riv, from_self, q.op == PO_UBER_TURRET, q.op == PO_BUILDING && is_embassy_prop_id(q.prop_id));
             if (riv_act == spacerivals::RivalPlaceObjAction::SkipRivalEmbassy)
                 break;
-            if ((q.op == PO_BUILDING || q.op == PO_UBER_TURRET) &&
-                riv_act == spacerivals::RivalPlaceObjAction::ApplyNative) {
+            if (q.op == PO_UBER_TURRET && spacerivals::persist_offplanet_uber_only(riv_act)) {
+                defer_world_op([q]() {
+                    if (void* rec = planet_record_checked(q.planet)) {
+                        persist_planet_tool_object(rec, q.prop_id, q.pos, false);
+                        return;
+                    }
+                    spacelogic::try_push_capped_map(g_pending_place_objs, q.planet, q, 128, 32);
+                });
+                break;
+            }
+            if (q.op == PO_BUILDING && riv_act == spacerivals::RivalPlaceObjAction::ApplyNative) {
                 defer_world_op([q]() {
                     if (void* rec = planet_record_checked(q.planet))
-                        persist_planet_tool_object(rec, q.prop_id, q.pos, q.op == PO_BUILDING);
+                        persist_planet_tool_object(rec, q.prop_id, q.pos, true);
                 });
             }
             spacelogic::try_push_capped_map(g_pending_place_objs, q.planet, q, 128, 32);
@@ -6232,6 +6280,7 @@ void on_session_end()
         g_down_has_pos = false;
         clear_down_invincible();
     }
+    cancel_down_death_on_session_end();
     g_down_has_pos = false;
     g_aoe_repair_rx_at.clear();
     g_pending_destroy_cities.clear();
@@ -6366,6 +6415,7 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_RaidSetTargetEmp = H->rebase(kEP1_RaidEvent_SetTargetEmpire);
     a_RaidGenBombers = H->rebase(kEP1_RaidEvent_GenerateBomberCount);
     a_PlaceEmbassyPtr = H->rebase(kEP1_PlaceEmbassyPropPtr);
+    a_PlaceUberPlanetEnterRet = H->rebase(kEP1_PlaceUber_PlanetEnterRet);
     a_TerraformFinish = H->rebase(kEP1_MissionTerraform_Finish);
     a_MissionTriggerUI = H->rebase(kEP1_Mission_TriggerUIUpdate);
     a_BadgeAddProgress = S("Simulator::cBadgeManager::AddToBadgeProgress");

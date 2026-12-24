@@ -177,9 +177,17 @@ static void run_deferred_down_end(void*)
         return;
     }
     if (g_down_end_rescued) {
+        g_down_death_pending = false;
+        g_down_ship = {};
+        g_invincible_owed = false;
         F<uint8_t>(u, kInvincible) = 0;
         if (a_AddHealth)
             thiscall<void>(a_AddHealth, (uint8_t*)u + kCombat, F<float>(u, kMaxHp) * 0.5f);
+        return;
+    }
+    if (!g_down_death_pending || !connected()) {
+        g_down_death_pending = false;
+        clear_down_invincible();
         return;
     }
     if (cinematic_playing()) {
@@ -188,6 +196,8 @@ static void run_deferred_down_end(void*)
         return;
     }
     g_down_death_pending = false;
+    g_down_ship = {};
+    g_invincible_owed = false;
     F<uint8_t>(u, kInvincible) = 0;
     if (a_SetHealth)
         thiscall<void>(a_SetHealth, (uint8_t*)u + kCombat, 0.f);
@@ -205,7 +215,10 @@ static void end_down(bool rescued)
     wire::space_core::Down{(uint8_t)(rescued ? 2 : 3), 0}.write(w);
     send(K_DOWN, w);
     g_invincible_owed = false;
-    g_down_ship = {};
+    if (rescued)
+        g_down_ship = {};
+    else if (u)
+        note_down_ship(u); // Keep tracked until deferred death runs or session end clears invincibility.
     if (rescued && H) {
         g_last_down = H->time_seconds(); // GD-46: start 60s cooldown when rescue completes
         g_last_down_epoch = spaceext::world_epoch();
@@ -228,6 +241,14 @@ static void end_down(bool rescued)
     }
 }
 
+void cancel_down_death_on_session_end()
+{
+    if (!g_down_death_pending)
+        return;
+    g_down_death_pending = false;
+    clear_down_invincible();
+}
+
 // BUG-0098: the rescue ends outside Space too (left the stage, a load, the session ended): the
 // singleton's ship pointer may be freed then. Clear the invincible byte only on the live own ship;
 // a new ship starts without it anyway.
@@ -236,6 +257,7 @@ static void end_down(bool rescued)
 // adventure the ship lives on with the byte at 1.
 void clear_down_invincible()
 {
+    g_down_death_pending = false;
     if (!g_down_clear_fix) {
         void* u = my_ufo();
         if (u && in_space() && game::ufo_listed(u) && game::object_alive(u))
@@ -281,8 +303,9 @@ void down_world_tick(double now)
     double dt = std::min(0.5, std::max(0.0, now - last));
     last = now;
     if (g_down_death_pending) {
-        if (!in_space() || spaceext::world_epoch() != g_down_end_epoch) {
+        if (!connected() || !in_space() || spaceext::world_epoch() != g_down_end_epoch) {
             g_down_death_pending = false;
+            clear_down_invincible();
         } else if (!cinematic_playing() && !g_down_end_queued && H) {
             g_down_end_rescued = false;
             g_down_end_queued = true;

@@ -1044,6 +1044,28 @@ static void test_pass2_space_rivals_fixes()
           "Rivals restamps Uber Turret to rival mirror pol");
     CHECK(classify_rival_place_object(true, false, false, false) == RivalPlaceObjAction::ApplyNative,
           "Rivals ordinary colony building applies natively");
+
+    // Pass 2 (#302 #8 follow-up): Planet_Enter Uber Turret hook classification & off-planet persistence
+    CHECK(classify_place_uber_hook(false, true, 0x80000099u, 0x80000010u) == PlaceUberHookAction::NormalTool,
+          "tool use in Rivals follows normal tool path");
+    CHECK(classify_place_uber_hook(false, false, 0x80000099u, 0x80000010u) == PlaceUberHookAction::NormalTool,
+          "tool use in Together follows normal tool path");
+    CHECK(classify_place_uber_hook(true, false, 0x80000099u, 0x80000010u) == PlaceUberHookAction::PlanetEnterNative,
+          "Planet_Enter in Together runs natively without block/broadcast");
+    CHECK(classify_place_uber_hook(true, true, 0x80000010u, 0x80000010u) == PlaceUberHookAction::PlanetEnterNative,
+          "Planet_Enter on own planet in Rivals runs natively without re-stamp");
+    CHECK(classify_place_uber_hook(true, true, 0u, 0x80000010u) == PlaceUberHookAction::PlanetEnterNative,
+          "Planet_Enter on unowned planet (pol 0) runs natively");
+    CHECK(classify_place_uber_hook(true, true, 0xFFFFFFFFu, 0x80000010u) == PlaceUberHookAction::PlanetEnterNative,
+          "Planet_Enter on invalid pol (0xFFFFFFFF) runs natively");
+    CHECK(classify_place_uber_hook(true, true, 0x80000099u, 0x80000010u) == PlaceUberHookAction::PlanetEnterRestamp,
+          "Planet_Enter on Rival colony/homeworld in Rivals re-stamps Uber Turret to planet owner pol");
+    CHECK(persist_offplanet_uber_only(RivalPlaceObjAction::ApplyNative),
+          "off-planet Uber Turret persists directly in Together/self");
+    CHECK(persist_offplanet_uber_only(RivalPlaceObjAction::RestampUberTurret),
+          "off-planet Rival Uber Turret persists directly into rec+0x134 so Planet_Enter spawns & re-stamps it");
+    CHECK(!persist_offplanet_uber_only(RivalPlaceObjAction::SkipRivalEmbassy),
+          "SkipRivalEmbassy never takes Uber Turret persistence path");
 }
 
 int main()
