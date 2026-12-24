@@ -330,20 +330,63 @@ void down_tick(double now)
     }
 }
 
-// A destroyed ship waits for the end of its death cinematic (UFO message handler 0xC3B6A0 ->
-// Respawn). If that cinematic is gone but the ship is still dead (the end message was lost, e.g. a
-// fault in another listener of it), post the handler's own retry message 0x67B2A95: the game
-// respawns the ship the native way (docs/re/space.md 7.2).
-// BUG-1618: also catch a ship stuck at hp <= 0 (or state == 2) when kCinematic was already cleared to 0
-// (seen in Space Rivals playtest PLAYTEST-026 where guest3 stayed dead forever at hp=0/1500).
+// Verified EP1 VA (SporebinEP1/SporeApp.exe dc04aee5, rebased into a_UFOExitToSpace via H->rebase in spacecoop::init):
+// cSPGameDataUFO::OnMessage = 0x00C3B6C0 (this = ufo + 0x5E8) checks [esi+0x208] (ufo+0x7F0 kCinematic) != 0,
+// checks SpaceGameGet()->HasBits() (0x01002A70 -> 0x00B18D80, [sg+0x50] != 0), then calls 0x00C38440 with
+// ecx = esi - 0x5E8 (cSPGameDataUFO*).
+// cSPGameDataUFO::ExitToSpace = 0x00C38440 (thiscall void(cSPGameDataUFO*), plain ret at 0x00C38656;
+// prologue bytes 83 EC 10 53 55 56 8B D9 57; null-checks [ebx+0x7F0] at 0x00C385FC..0x00C38611, resets
+// [ebx+0x53C] = 0, restores max HP via 0x00F92480 and energy [ebx+0x7F4] = [ebx+0x7F8]).
+
+// A destroyed ship waits for the end of its death cinematic (UFO message handler 0x00C3B6C0 ->
+// ExitToSpace 0x00C38440). If that cinematic is gone but the ship is still dead with kCinematic != 0,
+// post the handler's own retry message 0x67B2A95.
+// BUG-1618 / P0-16: when kCinematic (ufo+0x7F0) == 0, cSPGameDataUFO::OnMessage unconditionally drops
+// 0x67B2A95 (0x00C3B6D5 cmp dword ptr [esi+0x208], 0; je 0xC3B718), leaving the player softlocked dead
+// (PLAYTEST-026). In that case, invoke cSPGameDataUFO::ExitToSpace (a_UFOExitToSpace) directly on the main loop.
 static bool g_dead_respawn_fix = true;
 COOP_FIX("space.dead_no_cinematic_respawn", "BUG-1618", g_dead_respawn_fix,
-         "space: force native respawn (0x67B2A95) if the ship stays dead (hp<=0 or state=2) with no cinematic playing");
+         "space: invoke ExitToSpace directly if the ship stays dead (hp<=0 or state=2) with no cinematic (kCinematic==0)");
+static bool g_exit_to_space_queued = false;
+
+static void run_direct_exit_to_space(void*)
+{
+    g_exit_to_space_queued = false;
+    if (!g_dead_respawn_fix || !a_UFOExitToSpace || !in_space() || cinematic_playing() || g_down)
+        return;
+    void* u = my_ufo();
+    if (!u || !game::ufo_listed(u) || !skg::readable(u, kCinematic + 4))
+        return;
+    int st = F<int>(u, kState);
+    uint32_t cin = F<uint32_t>(u, kCinematic);
+    float hp = F<float>(u, kHp);
+    float max_hp = F<float>(u, kMaxHp);
+    if (spacelogic::choose_respawn_recovery(g_dead_respawn_fix, g_down, st, cin, hp, max_hp) !=
+        spacelogic::RespawnRecoveryAction::DirectExitToSpace)
+        return;
+    // Match cSPGameDataUFO::OnMessage's HasBits() guard (0x00C3B6E5 -> 0x00B18D80: [sg+0x50] != 0)
+    // and ensure SpaceGame, active star record, and player empire are live before ExitToSpace.
+    void* sg = (a_SpaceGame && skg::readable((void*)a_SpaceGame, 4)) ? *(void**)a_SpaceGame : nullptr;
+    if (!sg || !skg::readable(sg, 0x54) || F<uint32_t>(sg, 0x50) != 0u)
+        return;
+    void* emp = a_PlayerEmpire ? cdecl_call<void*>(a_PlayerEmpire) : nullptr;
+    void* star = a_ActiveStarRec ? cdecl_call<void*>(a_ActiveStarRec) : nullptr;
+    if (!emp || !star)
+        return;
+    if (st != 2)
+        F<int>(u, kState) = 2;
+    H->log(M, SK_WARN,
+           "space: the ship is destroyed (state=%d hp=%.0f/%.0f cin=0) with no death cinematic: invoking ExitToSpace (0x%08X)",
+           st, hp, max_hp, (unsigned)a_UFOExitToSpace);
+    thiscall<void>(a_UFOExitToSpace, u);
+    g_respawns_forced++;
+}
+
 void respawn_tick(double now)
 {
     static double stuck_since;
     void* u = my_ufo();
-    if (!u || cinematic_playing() || !a_MessageMgr) {
+    if (!u || cinematic_playing()) {
         stuck_since = 0;
         return;
     }
@@ -351,9 +394,8 @@ void respawn_tick(double now)
     uint32_t cin = F<uint32_t>(u, kCinematic);
     float hp = F<float>(u, kHp);
     float max_hp = F<float>(u, kMaxHp);
-    bool dead_stuck = (st == 2 && cin != 0) ||
-                      (g_dead_respawn_fix && !g_down && (st == 2 || (max_hp > 0.f && hp <= 0.f)));
-    if (!dead_stuck) {
+    auto action = spacelogic::choose_respawn_recovery(g_dead_respawn_fix, g_down, st, cin, hp, max_hp);
+    if (action == spacelogic::RespawnRecoveryAction::None) {
         stuck_since = 0;
         return;
     }
@@ -362,8 +404,15 @@ void respawn_tick(double now)
     if (now - stuck_since < 5)
         return;
     stuck_since = now; // once per 5 s until the ship is back
-    if (g_dead_respawn_fix && st != 2)
-        F<int>(u, kState) = 2;
+    if (action == spacelogic::RespawnRecoveryAction::DirectExitToSpace) {
+        if (!g_exit_to_space_queued && H) {
+            g_exit_to_space_queued = true;
+            H->run_outside_frame(run_direct_exit_to_space, nullptr);
+        }
+        return;
+    }
+    if (!a_MessageMgr)
+        return;
     H->log(M, SK_WARN, "space: the ship is destroyed (state=%d hp=%.0f/%.0f cin=%08X) with no death cinematic: respawn (msg 0x67B2A95)",
            st, hp, max_hp, cin);
     if (void* mm = cdecl_call<void*>(a_MessageMgr))

@@ -1884,6 +1884,147 @@ int main()
         auto tr_leave = squadron_logic::step_role(in_coop.role, in_coop.leader, star_p,
                                                   squadron_logic::FleetRole::None, squadron_logic::kNoLeader, star_p);
         CHECK(tr_leave.changed && tr_leave.drop_mirrors && tr_leave.reset_rx);
+
+        // P0-16: Space ship respawn recovery (BUG-1618) selects direct ExitToSpace when cin == 0
+        using spacelogic::RespawnRecoveryAction;
+        CHECK(spacelogic::choose_respawn_recovery(true, false, 2, 0x12345678u, 0.0f, 1500.0f) ==
+              RespawnRecoveryAction::PostRetryMsg);
+        CHECK(spacelogic::choose_respawn_recovery(true, false, 2, 0u, 0.0f, 1500.0f) ==
+              RespawnRecoveryAction::DirectExitToSpace);
+        CHECK(spacelogic::choose_respawn_recovery(true, false, 0, 0u, 0.0f, 1500.0f) ==
+              RespawnRecoveryAction::DirectExitToSpace);
+        CHECK(spacelogic::choose_respawn_recovery(true, true, 0, 0u, 0.0f, 1500.0f) ==
+              RespawnRecoveryAction::None); // disabled ship awaiting partner rescue
+        CHECK(spacelogic::choose_respawn_recovery(true, false, 0, 0u, 500.0f, 1500.0f) ==
+              RespawnRecoveryAction::None); // healthy ship
+        CHECK(spacelogic::choose_respawn_recovery(false, false, 2, 0u, 0.0f, 1500.0f) ==
+              RespawnRecoveryAction::None); // fix toggled off: only state==2 && cin!=0 retries
+        CHECK(spacelogic::choose_respawn_recovery(false, false, 2, 0x1111u, 0.0f, 1500.0f) ==
+              RespawnRecoveryAction::PostRetryMsg);
+
+        // P0-18: Kept-hold prerequisite chain builder, cargo slot target, and Armada reward filtering
+        {
+            using namespace spacelogic;
+            std::map<uint32_t, uint32_t> prereqs = {
+                {kToolLaser2, kToolLaser1},
+                {kToolLaser3, kToolLaser2},
+                {kToolInterstellarUp1, kToolInterstellarDrive},
+                {kToolInterstellarUp2, kToolInterstellarUp1},
+                {kToolInterstellarUp3, kToolInterstellarUp2},
+                {kToolInterstellarUp4, kToolInterstellarUp3},
+                {kToolInterstellarUp5, kToolInterstellarUp4},
+                {0xAAAA0001u, 0xAAAA0002u}, // cycle guard test
+                {0xAAAA0002u, 0xAAAA0001u},
+            };
+            std::set<uint32_t> owned;
+            auto has_t = [&](uint32_t h) { return owned.count(h) != 0; };
+            auto get_p = [&](uint32_t h) {
+                auto it = prereqs.find(h);
+                return it == prereqs.end() ? 0u : it->second;
+            };
+            // Empty inventory restoring Tier-5 Interstellar Drive must build full base-to-target chain
+            auto c5 = build_tool_prereq_chain(kToolInterstellarUp5, has_t, get_p);
+            CHECK(c5.size() == 6);
+            CHECK(c5[0] == kToolInterstellarDrive && c5[1] == kToolInterstellarUp1 && c5[2] == kToolInterstellarUp2 &&
+                  c5[3] == kToolInterstellarUp3 && c5[4] == kToolInterstellarUp4 && c5[5] == kToolInterstellarUp5);
+            // When intermediate tier is already owned, stop at owned tier
+            owned.insert(kToolInterstellarUp3);
+            auto c_part = build_tool_prereq_chain(kToolInterstellarUp5, has_t, get_p);
+            CHECK(c_part.size() == 2 && c_part[0] == kToolInterstellarUp4 && c_part[1] == kToolInterstellarUp5);
+            // Already owned target produces empty chain
+            owned.insert(kToolInterstellarUp5);
+            CHECK(build_tool_prereq_chain(kToolInterstellarUp5, has_t, get_p).empty());
+            // Standalone tool (no prerequisite) produces single-element chain
+            auto c_root = build_tool_prereq_chain(kToolScan, has_t, get_p);
+            CHECK(c_root.size() == 1 && c_root[0] == kToolScan);
+            // Cycle terminates cleanly without infinite loop
+            auto c_cyc = build_tool_prereq_chain(0xAAAA0001u, has_t, get_p);
+            CHECK(c_cyc.size() == 2);
+
+            // Cargo slot reconciliation target after tool restoration (prevents +5/rejoin inflation)
+            CHECK(restore_target_cargo_slots(20, 15, true) == 20);
+            CHECK(restore_target_cargo_slots(15, 25, true) == 15);
+            CHECK(restore_target_cargo_slots(15, 25, false) == 25); // still trims tool-inflated slots above 25
+            CHECK(restore_target_cargo_slots(20, 15, false) == 20);
+            CHECK(restore_target_cargo_slots(-1, 15, true) == -1);
+
+            // Armada contract rewards: require owned immediate prerequisite and exclude already-upgraded tiers
+            struct ArmadaTool { uint32_t hash; };
+            constexpr ArmadaTool armada[] = {
+                {kToolLaser2}, {kToolPulse2}, {kToolProton2},
+                {kToolLaser3}, {kToolPulse3}, {kToolProton3},
+            };
+            std::set<uint32_t> inv_tools;
+            std::set<uint32_t> upgraded_ids;
+            auto owns_a = [&](uint32_t h) { return inv_tools.count(h) != 0; };
+            auto upg_a = [&](uint32_t h) { return upgraded_ids.count(h) != 0; };
+
+            // Owning no base weapons -> no Armada tool is eligible (AddToInventory would drop them)
+            CHECK(contract_tool_plan(armada, kToolLaser2, 5, owns_a, upg_a).hash == 0u);
+            // Owning Laser 1 only -> Laser 2 eligible at rank >= 2, Pulse 2 / Proton 2 / Laser 3 NOT eligible
+            inv_tools = {kToolLaser1};
+            CHECK(contract_tool_plan(armada, 0, 5, owns_a, upg_a).hash == kToolLaser2);
+            CHECK(contract_tool_plan(armada, kToolPulse2, 5, owns_a, upg_a).hash == kToolLaser2);
+            CHECK(contract_tool_plan(armada, kToolLaser3, 5, owns_a, upg_a).hash == kToolLaser2);
+            // Owning Laser 2 (upgraded from Laser 1) without Pulse 1 or Proton 1 -> Laser 3 eligible at rank >= 4, NOT Pulse 2!
+            inv_tools = {kToolLaser2};
+            upgraded_ids = {kToolLaser1};
+            CHECK(contract_tool_plan(armada, 0, 3, owns_a, upg_a).hash == 0u); // rank 3 too low for Laser 3 (min 4)
+            CHECK(contract_tool_plan(armada, 0, 4, owns_a, upg_a).hash == kToolLaser3);
+            CHECK(contract_tool_plan(armada, kToolPulse2, 5, owns_a, upg_a).hash == kToolLaser3);
+            // Owning Laser 3 (without Pulse 1 / Proton 1): Laser 2 must NEVER be re-offered even if mUpgradedToolIds empty!
+            inv_tools = {kToolLaser3};
+            upgraded_ids.clear();
+            CHECK(contract_tool_plan(armada, kToolLaser2, 5, owns_a, upg_a).hash == 0u);
+            // Also excluded via mUpgradedToolIds even if higher tier isn't in inv_tools
+            inv_tools = {kToolLaser1};
+            upgraded_ids = {kToolLaser2};
+            CHECK(contract_tool_plan(armada, kToolLaser2, 5, owns_a, upg_a).hash == 0u);
+            // Owning Pulse 1 and Proton 2 (rank 5) -> proposed Proton 3 succeeds; without proposal picks Pulse 2
+            inv_tools = {kToolPulse1, kToolProton2};
+            upgraded_ids = {kToolProton1};
+            CHECK(contract_tool_plan(armada, kToolProton3, 5, owns_a, upg_a).hash == kToolProton3);
+            CHECK(contract_tool_plan(armada, 0, 5, owns_a, upg_a).hash == kToolPulse2);
+            // Rank 4 too low for Proton 3 (min 5) -> falls back to Pulse 2
+            CHECK(contract_tool_plan(armada, kToolProton3, 4, owns_a, upg_a).hash == kToolPulse2);
+        }
+
+        // P0-19: Colony op post-condition checks before broadcasting WC_COLONY_OP
+        {
+            using namespace spacelogic;
+            // Repair Hall: succeeds only when pre_dmg_state == 2 -> post_alive && post_dmg_state != 2
+            CHECK(colony_op_succeeded(kColonyOpRepairHall, true, 2, true, 0));
+            CHECK(!colony_op_succeeded(kColonyOpRepairHall, true, 2, true, 2));  // insufficient Sporebucks
+            CHECK(!colony_op_succeeded(kColonyOpRepairHall, true, 0, true, 0));  // wasn't damaged
+            CHECK(!colony_op_succeeded(kColonyOpRepairHall, true, 2, false, 0)); // destroyed instead
+            // Sell / Demolish / DestroyHall: succeed only when pre_alive && !post_alive
+            CHECK(colony_op_succeeded(kColonyOpSell, true, -1, false, -1));
+            CHECK(!colony_op_succeeded(kColonyOpSell, true, -1, true, -1)); // ruined building sell rejected natively
+            CHECK(colony_op_succeeded(kColonyOpDestroyHall, true, -1, false, -1));
+            CHECK(!colony_op_succeeded(kColonyOpDestroyHall, true, -1, true, -1));
+            CHECK(colony_op_succeeded(kColonyOpDemolish, true, -1, false, -1));
+            CHECK(!colony_op_succeeded(kColonyOpDemolish, false, -1, false, -1));
+        }
+
+        // P0-20: Deferred BuyStar transfer promotion (TryPurchaseOffer -> CommManager::OnShutdown0)
+        {
+            spacelogic::PendingStarPurchase p;
+            constexpr uint32_t kStar = 0x00123456u, kOtherStar = 0x00654321u;
+            constexpr uint32_t kMyPol = 0x80000001u, kNpcPol = 0x80000099u;
+            // Nothing pending -> mode stays 0
+            CHECK(p.promote_transfer_mode(0, kStar, 1, kMyPol, kMyPol) == 0);
+            p.record(kStar, 1);
+            // Wrong star, wrong epoch, or wrong new owner does NOT consume or promote
+            CHECK(p.promote_transfer_mode(0, kOtherStar, 1, kMyPol, kMyPol) == 0);
+            CHECK(p.promote_transfer_mode(0, kStar, 2, kMyPol, kMyPol) == 0);
+            CHECK(p.promote_transfer_mode(0, kStar, 1, kNpcPol, kMyPol) == 0);
+            // Non-zero mode (e.g. CaptureSystem mode=1) is untouched and does not consume
+            CHECK(p.promote_transfer_mode(1, kStar, 1, kMyPol, kMyPol) == 1);
+            // Matching deferred TransferStarOwnership (mode=0) promotes to mode=2 and clears
+            CHECK(p.promote_transfer_mode(0, kStar, 1, kMyPol, kMyPol) == 2);
+            // Second call no longer promotes (one-shot)
+            CHECK(p.promote_transfer_mode(0, kStar, 1, kMyPol, kMyPol) == 0);
+        }
     }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;

@@ -102,6 +102,7 @@ static int g_star_internal_depth;
 CALL_GUARD_DEPTH("space_diplomacy.star_internal", g_star_internal_depth);
 static bool g_applying_star;
 CALL_GUARD("space_diplomacy.applying_star", g_applying_star);
+static spacelogic::PendingStarPurchase g_pending_buy_star; // P0-20: deferred TryPurchaseOffer -> OnShutdown0()
 static bool g_applying_tr;
 CALL_GUARD("space_diplomacy.applying_tr", g_applying_tr);
 static bool g_applying_raid;
@@ -720,14 +721,24 @@ static void __cdecl h_BuyStar(uint32_t seller_pol, void* star, int price)
         return;
     }
     uint32_t old_owner = (star && skg::readable(star, 0x74)) ? F<uint32_t>(star, 0x54) : 0u;
+    uint32_t star_id = (star && skg::readable(star, 0x74)) ? F<uint32_t>(star, 0x70) : 0u;
     {
         callguard::Depth d(g_star_internal_depth);
         o_BuyStar(seller_pol, star, price);
     }
     if (!g_applying_star && star && skg::readable(star, 0x74)) {
         uint32_t new_owner = F<uint32_t>(star, 0x54);
-        if (new_owner != old_owner && new_owner != 0u)
-            broadcast_star_owner(F<uint32_t>(star, 0x70), new_owner, 2);
+        if (new_owner != old_owner && new_owner != 0u) {
+            broadcast_star_owner(star_id, new_owner, 2);
+        } else if (star_id && a_CommGet) {
+            // P0-20: TryPurchaseOffer (EP1 0x0102D1C0) defers TransferStarOwnership until CommManager::OnShutdown0
+            // (EP1 0x00AE9ED0 at 0x00AEA070) by storing star->mID at commMgr+0x74 via 0x00AE90C0. Record star_id
+            // so star_transfer_post promotes that deferred mode=0 transfer to mode=2 (accepted by Host and
+            // cancelling trade routes on Guests).
+            void* cm = cdecl_call<void*>(a_CommGet);
+            if (cm && skg::readable(cm, 0x78) && F<uint32_t>(cm, 0x74) == star_id)
+                g_pending_buy_star.record(star_id, spaceext::world_epoch());
+        }
     }
 }
 
@@ -1602,6 +1613,7 @@ static void on_session_end()
     g_tribute_refused_at.clear();
     g_tribute_active_npcs.clear();
     g_tribute_noop_clears = 0;
+    g_pending_buy_star.clear();
     g_was_space = false;
 }
 
@@ -1972,9 +1984,14 @@ void star_transfer_post(void* star, uint32_t old_owner, uint32_t new_pol, uint8_
         return;
     if (!star || !skg::readable(star, 0x74))
         return;
+    uint32_t star_id = diplo::F<uint32_t>(star, 0x70);
     uint32_t after = diplo::F<uint32_t>(star, 0x54);
-    if (after != old_owner && after != 0u)
-        diplo::broadcast_star_owner(diplo::F<uint32_t>(star, 0x70), after, mode);
+    if (after != old_owner && after != 0u) {
+        // P0-20: Promote deferred BuyStar (CommManager::OnShutdown0 -> TransferStarOwnership) from mode=0 to mode=2.
+        uint8_t eff_mode =
+            diplo::g_pending_buy_star.promote_transfer_mode(mode, star_id, spaceext::world_epoch(), after, diplo::my_pol());
+        diplo::broadcast_star_owner(star_id, after, eff_mode);
+    }
     (void)new_pol;
 }
 

@@ -301,6 +301,12 @@ constexpr uint32_t kToolScan = 0x08EF6A62u;            // scan (prop 0xF0609EC3)
 constexpr uint32_t kToolLaser1 = 0x6DB01899u;          // laserlevel1 (prop 0xF0609EC3)
 constexpr uint32_t kToolLaser2 = 0x6DB0189Au;          // laserlevel2
 constexpr uint32_t kToolLaser3 = 0x6DB0189Bu;          // laserlevel3
+constexpr uint32_t kToolPulse1 = 0x7B76E38Fu;          // pulselevel1
+constexpr uint32_t kToolPulse2 = 0x7B76E38Cu;          // pulselevel2
+constexpr uint32_t kToolPulse3 = 0x7B76E38Du;          // pulselevel3
+constexpr uint32_t kToolProton1 = 0xFC220278u;         // protonmissilelevel1
+constexpr uint32_t kToolProton2 = 0xFC22027Bu;         // protonmissilelevel2
+constexpr uint32_t kToolProton3 = 0xFC22027Au;         // protonmissilelevel3
 constexpr uint32_t kToolAbduct = 0xF58C1654u;          // abduct (prop 0xF0609EC3)
 constexpr uint32_t kToolDropCargo = 0xD001F5E2u;       // dropcargo (prop 0xF0609EC3)
 constexpr uint32_t kToolHealth1 = 0x88914EF2u;         // healthupgrade1 (prop 0xF0609EC3)
@@ -790,6 +796,103 @@ inline bool is_valid_colony_op(uint32_t msg, uint32_t noun)
     return false;
 }
 
+// Verify post-condition of native cSimulatorSpaceGame::HandleMessage colony ops (EP1 0x0100B730)
+// before broadcasting WC_COLONY_OP so failed repairs (insufficient funds) or failed sells never sync.
+inline constexpr bool colony_op_succeeded(uint32_t msg, bool pre_alive, int pre_dmg_state, bool post_alive,
+                                          int post_dmg_state)
+{
+    if (!pre_alive)
+        return false;
+    if (msg == kColonyOpRepairHall)
+        return pre_dmg_state == 2 && post_alive && post_dmg_state != 2;
+    if (msg == kColonyOpSell || msg == kColonyOpDemolish || msg == kColonyOpDestroyHall)
+        return !post_alive;
+    return false;
+}
+
+// Space ship respawn softlock recovery (BUG-1618 / P0-16): cSPGameDataUFO::OnMessage (EP1 0x00C3B6C0)
+// ignores 0x67B2A95 whenever ufo+0x7F0 (kCinematic) == 0. When cin == 0, invoke ExitToSpace directly.
+enum class RespawnRecoveryAction : uint8_t {
+    None = 0,
+    PostRetryMsg = 1,
+    DirectExitToSpace = 2,
+};
+
+inline constexpr RespawnRecoveryAction choose_respawn_recovery(bool fix_on, bool down, int state, uint32_t cin,
+                                                               float hp, float max_hp)
+{
+    bool dead_with_cin = (state == 2 && cin != 0u);
+    bool dead_no_cin = fix_on && !down && cin == 0u && (state == 2 || (max_hp > 0.0f && hp <= 0.0f));
+    if (dead_with_cin)
+        return RespawnRecoveryAction::PostRetryMsg;
+    if (dead_no_cin)
+        return RespawnRecoveryAction::DirectExitToSpace;
+    return RespawnRecoveryAction::None;
+}
+
+// Kept-hold restore (P0-18): adjust cargo slots AFTER restoring tools so kCargoSlotsType (+5) tools
+// added during restore never compound extra slots across rejoins.
+inline constexpr int restore_target_cargo_slots(int want_slots, int slots_before_tools, bool keep_slots_fix)
+{
+    if (want_slots < 0)
+        return -1;
+    if (keep_slots_fix)
+        return want_slots;
+    return want_slots > slots_before_tools ? want_slots : slots_before_tools;
+}
+
+// Build base-to-target prerequisite chain for a tool using GetUpgradeID (EP1 0x0104BE90), stopping
+// at the first owned prerequisite or standalone root tool. Bounded and cycle-safe.
+template <class HasTool, class GetPrereq>
+inline std::vector<uint32_t> build_tool_prereq_chain(uint32_t target, HasTool has_tool, GetPrereq get_prereq,
+                                                     size_t max_depth = 16)
+{
+    std::vector<uint32_t> rev;
+    if (!target || has_tool(target))
+        return rev;
+    uint32_t cur = target;
+    for (size_t depth = 0; depth < max_depth && cur != 0u; depth++) {
+        if (std::find(rev.begin(), rev.end(), cur) != rev.end())
+            break;
+        rev.push_back(cur);
+        uint32_t prereq = get_prereq(cur);
+        if (!prereq || has_tool(prereq))
+            break;
+        cur = prereq;
+    }
+    std::reverse(rev.begin(), rev.end());
+    return rev;
+}
+
+// Deferred Space_BuyStar ownership transfer promotion (P0-20): TryPurchaseOffer (EP1 0x0102D1C0)
+// records star->mID into cCommManager+0x74; actual TransferStarOwnership runs later inside
+// cCommManager::OnShutdown0 (EP1 0x00AE9ED0), which hooks as mode=0 and must be promoted to mode=2.
+struct PendingStarPurchase {
+    uint32_t star_id = 0;
+    uint32_t epoch = 0;
+
+    void record(uint32_t sid, uint32_t ep)
+    {
+        star_id = sid;
+        epoch = ep;
+    }
+
+    void clear()
+    {
+        star_id = 0;
+        epoch = 0;
+    }
+
+    uint8_t promote_transfer_mode(uint8_t mode, uint32_t sid, uint32_t ep, uint32_t after_owner, uint32_t my_pol)
+    {
+        if (mode == 0 && star_id != 0u && star_id == sid && epoch == ep && after_owner == my_pol) {
+            clear();
+            return 2;
+        }
+        return mode;
+    }
+};
+
 inline bool is_abductable_noun(uint32_t noun)
 {
     switch (noun) {
@@ -1254,25 +1357,95 @@ inline ContractRecipient contract_recipient(const std::vector<uint8_t>& crew, ui
     return {mine, rivals ? mine : host, !rivals};
 }
 
-// BUG-1828: a deferred reward is an offer, not a grant. Resolve it against the player's restored
-// rank and cargo. Even a host with every tool (proposed == 0) can have a partner missing one.
+// Immediate prerequisite required by cPlayerInventory::AddToInventory (EP1 0x00FF4780 -> 0x0104BE90 -> 0x00FF3BF0).
+inline constexpr uint32_t contract_tool_prerequisite(uint32_t hash)
+{
+    switch (hash) {
+    case kToolLaser2:
+        return kToolLaser1;
+    case kToolLaser3:
+        return kToolLaser2;
+    case kToolPulse2:
+        return kToolPulse1;
+    case kToolPulse3:
+        return kToolPulse2;
+    case kToolProton2:
+        return kToolProton1;
+    case kToolProton3:
+        return kToolProton2;
+    default:
+        return 0u;
+    }
+}
+
+inline constexpr uint32_t contract_tool_next_tier(uint32_t hash)
+{
+    switch (hash) {
+    case kToolLaser1:
+        return kToolLaser2;
+    case kToolLaser2:
+        return kToolLaser3;
+    case kToolPulse1:
+        return kToolPulse2;
+    case kToolPulse2:
+        return kToolPulse3;
+    case kToolProton1:
+        return kToolProton2;
+    case kToolProton2:
+        return kToolProton3;
+    default:
+        return 0u;
+    }
+}
+
+template <class Owns>
+inline bool contract_tool_has_higher_tier(uint32_t hash, Owns& owns)
+{
+    for (uint32_t next = contract_tool_next_tier(hash); next != 0u; next = contract_tool_next_tier(next))
+        if (owns(next))
+            return true;
+    return false;
+}
+
+template <class Owns, class IsUpgraded>
+inline bool contract_tool_eligible(uint32_t hash, int rank, Owns& owns, IsUpgraded& is_upgraded)
+{
+    if (!contract_tool_allowed_for_rank(hash, rank))
+        return false;
+    if (owns(hash) || is_upgraded(hash) || contract_tool_has_higher_tier(hash, owns))
+        return false;
+    uint32_t prereq = contract_tool_prerequisite(hash);
+    if (prereq != 0u && !owns(prereq))
+        return false;
+    return true;
+}
+
+// BUG-1828 / P0-18: a deferred reward is an offer, not a grant. Resolve it against the player's
+// restored rank, owned tools, immediate upgrade prerequisites, and upgraded-away tool history.
 struct ContractToolPlan {
     uint32_t hash = 0;
     bool wait = false;
 };
 
-template <class Tool, size_t N, class Owns>
-inline ContractToolPlan contract_tool_plan(const Tool (&list)[N], uint32_t proposed, int rank, Owns owns)
+template <class Tool, size_t N, class Owns, class IsUpgraded>
+inline ContractToolPlan contract_tool_plan(const Tool (&list)[N], uint32_t proposed, int rank, Owns owns,
+                                           IsUpgraded is_upgraded)
 {
     if (rank < 0)
         return {0, true};
     if (proposed && std::any_of(std::begin(list), std::end(list), [=](const auto& t) { return t.hash == proposed; }) &&
-        contract_tool_allowed_for_rank(proposed, rank) && !owns(proposed))
+        contract_tool_eligible(proposed, rank, owns, is_upgraded))
         return {proposed};
     for (const auto& t : list)
-        if (contract_tool_allowed_for_rank(t.hash, rank) && !owns(t.hash))
+        if (contract_tool_eligible(t.hash, rank, owns, is_upgraded))
             return {t.hash};
     return {};
+}
+
+template <class Tool, size_t N, class Owns>
+inline ContractToolPlan contract_tool_plan(const Tool (&list)[N], uint32_t proposed, int rank, Owns owns)
+{
+    return contract_tool_plan(list, proposed, rank, owns, [](uint32_t) { return false; });
 }
 
 inline constexpr bool contract_accept_allowed(uint8_t state, uint8_t offered_state)
