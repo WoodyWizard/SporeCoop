@@ -78,9 +78,17 @@ COOP_FIX("history.midgame_pick", "BUG-1565", g_midgame_pick_fix,
 // ---- symbols
 static uintptr_t a_AddTrait, a_SetCard, a_GetCard, a_CreatureCard, a_CellCard, a_SpaceFromTraits, a_SetArchetype,
     a_SpaceGame, a_PlayerEmpire, a_NounGet, a_CellGame, a_RemoveProp, a_SpeciesGoalUpdate, a_BarPtr, a_BarRebuild,
-    a_CreatureDenom, a_DispClamp;
+    a_CreatureDenom, a_DispClamp, a_GetPlayerCiv, a_CivRefreshUnlocks, a_GenDelete;
 using AddTrait_t = void(SK_THISCALL*)(void*, float, bool);
 static AddTrait_t o_AddTrait;
+// Audit #316 #9: verified EP1 cSPUITimeline::GetStageDisposition (0x00E3F7A0, thiscall float(self, uint32_t stageId) ret 4)
+constexpr uintptr_t kTimelineGetStageDispositionVA = 0x00E3F7A0u;
+using GetStageDisp_t = float(SK_THISCALL*)(void*, uint32_t);
+static GetStageDisp_t o_GetStageDisp;
+// Audit #311 #3 + #320 #1 (Guardrail #3): verified EP1 consequence card -> ability IDs expander (0x00555E80, cdecl)
+constexpr uintptr_t kExpandConsequenceAbilitiesVA = 0x00555E80u;
+static bool g_unlock_refresh_queued = false;
+static uint32_t g_unlock_refresh_mode = 0;
 
 // ---- host
 static Book g_book;
@@ -106,6 +114,7 @@ static uint32_t g_last_stage_mode, g_last_host_cards[kStages];
 static uint32_t g_rx, g_card_writes, g_progress_writes, g_cell_tx, g_local_calls, g_arch_calls, g_pick_tx,
     g_conseq_cache_flushes;
 static uint32_t g_conseq_cache_epoch, g_conseq_cache_mode; // BUG-1875: once-per-(world,mode) consequence cache flush
+static uint32_t g_space_passives_epoch, g_civ_unlocks_epoch; // Audit #311 #3 / #320 #1 & #2
 static uint32_t g_arch_applied;             // the Space card whose archetype this campaign got (0: none yet)
 static bool g_space_archetype_applied_once; // GD-40 (BUG-1817): SpaceGame_SetArchetype runs AT MOST ONCE per campaign
 static bool g_pick_arch_pending;            // GD-40: guest sent its one-time mid-game pick in Space; apply once on K_RECORD
@@ -123,6 +132,8 @@ SESSION_STATE("history.session", nullptr, [] {
     g_guest_picked_mask = 0;
     g_conseq_cache_epoch = 0;
     g_conseq_cache_mode = 0;
+    g_space_passives_epoch = 0;
+    g_civ_unlocks_epoch = 0;
     g_space_archetype_applied_once = false;
     g_pick_arch_pending = false;
     g_picked_arch_applied = false;
@@ -137,6 +148,8 @@ WORLD_STATE("history.archetype", nullptr, [] {
     g_guest_next = 0; // BUG-2029: apply K_RECORD immediately on world load instead of waiting 0.5 s
     g_conseq_cache_epoch = 0;
     g_conseq_cache_mode = 0;
+    g_space_passives_epoch = 0;
+    g_civ_unlocks_epoch = 0;
     g_space_archetype_applied_once = false;
     g_pick_arch_pending = false;
     g_picked_arch_applied = false;
@@ -510,6 +523,108 @@ static float live_disp_clamp()
     return kDefaultCellBiasClamp;
 }
 
+static bool guest_here(uint32_t m);
+
+// Audit #316 #9: on Guests with own history active, return Guest's own Cell/Creature stage bias instead of
+// Host's cached UITimeline m_boundsTree (+0x250).
+static float SK_THISCALL h_GetStageDisp(void* self, uint32_t stage_id)
+{
+    if (game::on_main() && is_guest() && guest_owns() && guest_here(game::mode_id()) &&
+        (stage_id == kStageId[kCell] || stage_id == kStageId[kCreature])) {
+        return stage_disposition_bias(stage_id, g_mine.cards[kCell], g_mine.cards[kCreature], live_disp_clamp());
+    }
+    return o_GetStageDisp(self, stage_id);
+}
+
+// Audit #311 #3 + #320 #1 (Guardrail #3): rebuild cSimulatorSpaceGame+0xC4 passive bitmask directly from
+// cPlayer+0x10FC..+0x110C via EP1 0x00555E80 without calling SpaceGame_SetArchetype / 0x010056A0.
+static bool rebuild_space_passives_now(void* p)
+{
+    if (!H || !p || !a_SpaceGame || !a_GenDelete || game::mode_id() != modes::kSpace)
+        return false;
+    void* sg = skg::cdecl_call<void*>(a_SpaceGame);
+    if (!sg || !skg::readable(sg, 0xC8))
+        return false;
+    uintptr_t expand_fn = H->rebase(kExpandConsequenceAbilitiesVA);
+    if (!expand_fn || !skg::readable((const void*)expand_fn, 6))
+        return false;
+    const auto* eb = (const uint8_t*)expand_fn;
+    if (eb[0] != 0x55 || eb[1] != 0x8B || eb[2] != 0xEC || eb[3] != 0x83 || eb[4] != 0xEC)
+        return false;
+    struct EastlVecU32 {
+        uint32_t* begin = nullptr;
+        uint32_t* end = nullptr;
+        uint32_t* cap = nullptr;
+        void* alloc = nullptr;
+    } vec{};
+    for (int i = 0; i < kStages; ++i) {
+        uint32_t cid = skg::field<uint32_t>(p, kCardsOff + 4 * i);
+        if (cid)
+            skg::cdecl_call<void>(expand_fn, cid, &vec);
+    }
+    size_t count = (vec.begin && vec.end >= vec.begin && (vec.end - vec.begin) <= 256)
+                       ? (size_t)(vec.end - vec.begin)
+                       : 0;
+    uint32_t mask = (count > 0 && skg::readable(vec.begin, count * sizeof(uint32_t)))
+                        ? compute_space_passives_mask(vec.begin, count)
+                        : 0u;
+    if (vec.begin && skg::readable(vec.begin - 1, 4) && *(vec.begin - 1) != 0)
+        skg::cdecl_call<void>(a_GenDelete, (void*)vec.begin);
+    uint32_t prev = skg::field<uint32_t>(sg, 0xC4);
+    skg::field<uint32_t>(sg, 0xC4) = mask;
+    if (prev != mask)
+        LOG("history: rebuilt Space consequence passives [sg+0xC4] 0x%03X -> 0x%03X (Guardrail #3)", prev, mask);
+    return true;
+}
+
+static bool refresh_civ_unlocks_now()
+{
+    if (!a_NounGet || !a_GetPlayerCiv || !a_CivRefreshUnlocks || game::mode_id() != modes::kCiv)
+        return false;
+    void* nm = skg::cdecl_call<void*>(a_NounGet);
+    if (!nm)
+        return false;
+    void* civ = skg::thiscall<void*>(a_GetPlayerCiv, nm);
+    if (!civ || !skg::readable(civ, 0x490))
+        return false;
+    skg::thiscall<void>(a_CivRefreshUnlocks, civ);
+    return true;
+}
+
+static void refresh_stage_unlocks_task(void*)
+{
+    g_unlock_refresh_queued = false;
+    uint32_t m = game::mode_id();
+    if (!m || m != g_unlock_refresh_mode)
+        return;
+    void* p = cplayer();
+    if (!p)
+        return;
+    if (m == modes::kCreature || m == modes::kTribe) {
+        if (invalidate_consequence_ability_cache(p, m)) {
+            g_conseq_cache_epoch = game::world_epoch();
+            g_conseq_cache_mode = m;
+        }
+    } else if (m == modes::kCiv) {
+        if (refresh_civ_unlocks_now())
+            g_civ_unlocks_epoch = game::world_epoch();
+    } else if (m == modes::kSpace) {
+        if (rebuild_space_passives_now(p))
+            g_space_passives_epoch = game::world_epoch();
+    }
+}
+
+void refresh_stage_unlocks(uint32_t mode)
+{
+    if (!H || (mode != modes::kCreature && mode != modes::kTribe && mode != modes::kCiv && mode != modes::kSpace))
+        return;
+    g_unlock_refresh_mode = mode;
+    if (!g_unlock_refresh_queued) {
+        g_unlock_refresh_queued = true;
+        H->run_outside_frame(refresh_stage_unlocks_task, nullptr);
+    }
+}
+
 // the Creature card the game's rule gives this progress now (Creature_GetConsequenceTrait 0xD38780 reads cPlayer
 // +0x1278 / +0x127C and UITimeline+0x250 Cell bias): when the player's own Cell card differs from the host's
 // cPlayer+0x10FC, compute via creature_card_from_progress() using live Creature_TraitDenom & Timeline_DispositionClamp
@@ -520,7 +635,9 @@ static uint32_t creature_card_for(float social, float combat, uint32_t cell_card
     if (!p || !sane(social) || !sane(combat))
         return 0;
     const uint32_t cell0 = skg::field<uint32_t>(p, kCardsOff);
-    if (valid_card(kCell, cell_card) && cell_card != cell0) {
+    // Audit #316 P2 #2: include blank cell_card == 0 (Wanderer/fresh start) when host cell0 != 0 so native
+    // a_CreatureCard() never leaks Host's +/-0.55 Cell disposition bias onto a blank-Cell Guest.
+    if (cell_card != cell0) {
         uint32_t v = creature_card_from_progress(social, combat, cell_card, live_creature_denom(), live_disp_clamp());
         return valid_card(kCreature, v) ? v : 0;
     }
@@ -828,10 +945,12 @@ static void guest_space(void* p, double now)
                 if (g_guest_picked_mask != 0)
                     g_picked_arch_applied = true;
             }
-            // BUG-1888: SetArchetype would also grant tools again (GD-40). Only advance the empire index.
+            // BUG-1888: SetArchetype would also grant tools again (GD-40). Only advance the empire index
+            // and rebuild Space consequence passives [sg+0xC4] directly (Guardrail #3).
             if (follow_archetype(own, card, idx, g_arch_applied)) {
                 idx = archetype_index(own);
                 g_arch_applied = own;
+                refresh_stage_unlocks(modes::kSpace);
                 LOG("history: followed Space card %08X (index %d -> %d, no tool grant)", own, before, idx);
             }
         }
@@ -903,9 +1022,16 @@ static void guest_tick(double now)
     r.combat = g_mine.combat;
     const uint32_t cur_epoch = game::world_epoch();
     if (unsigned d = card_diff(mine, r)) {
-        for (int i = 0; i < kStages; i++)
-            if (d & (1u << i)) // the game's setter (in Space it also gives the empire the new cards, 0xC75B40)
+        for (int i = 0; i < kStages; i++) {
+            if (!(d & (1u << i)))
+                continue;
+            // Audit #316 #2: on Space Guests write cPlayer+0x10FC+4*i directly instead of calling
+            // cPlayer::SetConsequenceTrait (0x00C75E60 -> 0x00555F70 mutates EditorSaves.package on disk in Present).
+            if (m == modes::kSpace)
+                skg::field<uint32_t>(p, kCardsOff + 4 * i) = r.cards[i];
+            else
                 skg::thiscall<void>(a_SetCard, p, kStageId[i], r.cards[i]);
+        }
         if (d & ((1u << kCell) | (1u << kCreature))) {
             // BUG-1857 / BUG-1875: erase cached Creature & Tribal consequence bitmask keys from cPlayer+0x698
             // and rebuild the HUD AbilityBar so consequence abilities match the newly written cards.
@@ -915,18 +1041,30 @@ static void guest_tick(double now)
                 g_conseq_cache_mode = m;
             }
         }
+        // Audit #320 #1 & #2: refresh Civ consequence tool unlocks (0x00BF2510) and Space passives ([sg+0xC4]).
+        if (m == modes::kCiv) {
+            g_civ_unlocks_epoch = 0;
+            refresh_stage_unlocks(modes::kCiv);
+        } else if (m == modes::kSpace) {
+            g_space_passives_epoch = 0;
+            refresh_stage_unlocks(modes::kSpace);
+        }
         g_card_writes++;
         LOG("history: our own cards %08X %08X %08X %08X %08X written (were %08X %08X %08X %08X %08X)", r.cards[0],
             r.cards[1], r.cards[2], r.cards[3], r.cards[4], mine[0], mine[1], mine[2], mine[3], mine[4]);
     }
-    // BUG-1875: flush cached Creature/Tribe consequence keys & rebuild AbilityBar once per (world_epoch, mode)
-    // after the HUD bar is ready, even when card_diff was 0 or fired before AbilityBar_ptr existed.
+    // BUG-1875 / Audit #320 #1 & #2: ensure stage unlocks/passives refresh once per (world_epoch, mode)
+    // in Creature, Tribe, Civ (both Together and Rivals), and Space even when card_diff was 0.
     if ((m == modes::kCreature || m == modes::kTribe) &&
         (g_conseq_cache_epoch != cur_epoch || g_conseq_cache_mode != m)) {
         if (invalidate_consequence_ability_cache(p, m)) {
             g_conseq_cache_epoch = cur_epoch;
             g_conseq_cache_mode = m;
         }
+    } else if (m == modes::kCiv && g_civ_unlocks_epoch != cur_epoch) {
+        refresh_stage_unlocks(modes::kCiv);
+    } else if (m == modes::kSpace && g_space_passives_epoch != cur_epoch) {
+        refresh_stage_unlocks(modes::kSpace);
     }
     float& s = skg::field<float>(p, kSocialOff);
     float& c = skg::field<float>(p, kCombatOff);
@@ -1336,8 +1474,16 @@ void init(const SkHost* host, SkMod* mod, net::Session* sess)
     a_BarRebuild = H->sym("SporeCoop::AbilityBar_Rebuild");
     a_CreatureDenom = H->sym("SporeCoop::Creature_TraitDenom");
     a_DispClamp = H->sym("SporeCoop::Timeline_DispositionClamp");
+    a_GetPlayerCiv = H->sym("Simulator::cGameNounManager::GetPlayerCivilization");
+    a_CivRefreshUnlocks = H->sym("SporeCoop::Civilization_RefreshUnlocks");
+    a_GenDelete = H->sym("GeneralAllocator::delete_");
     if (a_AddTrait)
         H->hook_create(M, (void*)a_AddTrait, (void*)h_AddTrait, (void**)&o_AddTrait);
+    if (uintptr_t gsd = H->rebase(kTimelineGetStageDispositionVA); gsd && skg::readable((const void*)gsd, 8)) {
+        const auto* gb = (const uint8_t*)gsd;
+        if (gb[0] == 0x55 && gb[1] == 0x8B && gb[2] == 0xEC && gb[3] == 0x83 && gb[4] == 0xE4 && gb[5] == 0xF0)
+            H->hook_create(M, (void*)gsd, (void*)h_GetStageDisp, (void**)&o_GetStageDisp);
+    }
     H->command_add(M, "coop.history",
                    "coop.history [status | pick <cell|creature|tribe|civ> <card> | pick philosophy <name> | presets | "
                    "credit <player> social|combat <amount> | tribe <pid> ally|conquer | "

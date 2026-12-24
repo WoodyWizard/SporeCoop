@@ -721,6 +721,62 @@ inline bool should_apply_space_archetype(uint32_t own, uint32_t cplayer_space, i
     return archetype_due(own, cplayer_space, empire_index, applied);
 }
 
+// Audit #311 #3 + #320 #1 (Guardrail #3): exact 12-bit mapping from expanded consequence ability IDs
+// (EP1 0x00555E80) to cSimulatorSpaceGame+0xC4 passive bitmask (verified EP1 0x01005871..0x01005A1E).
+inline constexpr uint32_t space_passive_bit_for_ability(uint32_t ability_id)
+{
+    switch (ability_id) {
+    case 0x714E0388u: return 0x001u; // UFO max energy (read by 0x00FFD920)
+    case 0xD6B2C7F0u: return 0x002u;
+    case 0xF0DB6039u: return 0x004u;
+    case 0x92D11083u: return 0x008u; // UFO max HP (read by 0x00FFD780)
+    case 0xA7B3DEFAu: return 0x010u;
+    case 0x0BC14E8Fu: return 0x020u;
+    case 0xB27471C6u: return 0x040u;
+    case 0x496D884Fu: return 0x080u;
+    case 0xF42BE530u: return 0x100u;
+    case 0xA08D482Au: return 0x200u;
+    case 0x46AFF0DCu: return 0x400u;
+    case 0xCF7F7780u: return 0x800u;
+    default:          return 0u;
+    }
+}
+
+inline uint32_t compute_space_passives_mask(const uint32_t* ability_ids, size_t count)
+{
+    uint32_t mask = 0;
+    if (!ability_ids)
+        return 0;
+    for (size_t i = 0; i < count; ++i)
+        mask |= space_passive_bit_for_ability(ability_ids[i]);
+    return mask;
+}
+
+// Audit #316 #9: exact signed stage disposition bias returned by cSPUITimeline::GetStageDisposition (EP1 0x00E3F7A0)
+// for Creature_TraitScore (stage_id == Cell 0xA426730B) and Tribe_TraitScore (stage_id == Creature 0xAD56080C).
+inline float stage_disposition_bias(uint32_t stage_id, uint32_t cell_card, uint32_t creature_card,
+                                    float clamp_mag = kDefaultCellBiasClamp)
+{
+    const float mag = (std::isfinite(clamp_mag) && clamp_mag > 0.f && clamp_mag <= 1.f)
+                          ? clamp_mag
+                          : kDefaultCellBiasClamp;
+    if (stage_id == kStageId[kCell]) {
+        if (cell_card == kCellCarnivore)
+            return mag;
+        if (cell_card == kCellHerbivore)
+            return -mag;
+        return 0.f;
+    }
+    if (stage_id == kStageId[kCreature]) {
+        if (creature_card == kCreatureAggressive)
+            return mag;
+        if (creature_card == kCreatureSocial)
+            return -mag;
+        return 0.f;
+    }
+    return 0.f;
+}
+
 // BUG-1888: a live tally can change the card after the one-time tool grant. Only follow the index
 // we set, or catch up if the engine already set the new one. A third index may belong to a mission.
 inline bool follow_archetype(uint32_t own, uint32_t cplayer_space, int empire_index, uint32_t applied)

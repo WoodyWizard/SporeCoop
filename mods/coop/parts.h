@@ -6,17 +6,66 @@
 // host's game and then in every guest's game that plays the host's world. Nothing is ever locked.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
-#include <functional>
-#include <string>
 #include <utility>
 #include <vector>
 
+#ifndef PARTS_PORTABLE_ONLY
+#include <functional>
+#include <string>
+
 #include "net/session.h"
 #include "sporekit.h"
+#endif
 
 namespace parts {
 
+using Key = std::pair<uint32_t, uint32_t>; // the item's key as the game passes it (lo, hi)
+
+// Audit #316 #8: exact 12-entry Cell part slot -> Creature twin part mapping verified against EP1
+// TranslateCellToCreature (0x00E83910), gVerbTable (0x01485FE8..0x01486048), and 0x01483DD8.
+constexpr uint32_t kCreaturePartGroup = 0x40626000u;
+struct CellCreatureTwin {
+    uint8_t cell_slot;
+    uint32_t creature_part;
+};
+inline constexpr CellCreatureTwin kCellCreatureTwins[12] = {
+    {11, 0x02B3EDDBu}, // Eyes twin 1
+    {11, 0x7E262CF0u}, // Eyes twin 2
+    {11, 0xBE830BDEu}, // Eyes twin 3
+    {6,  0x4908E576u}, // Electric
+    {5,  0xB70894B6u}, // Poison
+    {7,  0xC5744537u}, // Spike
+    {8,  0x1610AD94u}, // Cilia
+    {10, 0x30E66572u}, // Jet
+    {9,  0xDEF1C7FFu}, // Flagella
+    {4,  0x32AC9620u}, // Proboscis
+    {2,  0xFE534766u}, // Jaw
+    {3,  0x3A3C49A5u}, // Filter Mouth
+};
+
+// Pure helper: partition the 12 Cell->Creature twin parts into keys to unlock vs lock for a given Cell parts_mask.
+inline void partition_cell_creature_twins(uint32_t cell_parts_mask, std::vector<Key>& out_unlock,
+                                          std::vector<Key>& out_lock)
+{
+    out_unlock.clear();
+    out_lock.clear();
+    for (const auto& t : kCellCreatureTwins) {
+        if (cell_parts_mask & (1u << t.cell_slot))
+            out_unlock.push_back({t.creature_part, kCreaturePartGroup});
+        else
+            out_lock.push_back({t.creature_part, kCreaturePartGroup});
+    }
+}
+
+// Pure helper: native Cell->Creature leftover DNA carryover (EP1 0x00E6114F..0x00E61166: editor_budget + 50).
+inline int cell_carryover_dna(int editor_budget)
+{
+    return std::max(0, editor_budget) + 50;
+}
+
+#ifndef PARTS_PORTABLE_ONLY
 struct Ctx {
     net::Session* sess = nullptr;
     std::function<void*()> items;              // the cPlayer's collected parts (cCollectableItems), or null
@@ -28,12 +77,11 @@ struct Ctx {
     std::function<int*()> cell_parts;
 };
 
-using Key = std::pair<uint32_t, uint32_t>; // the item's key as the game passes it (lo, hi)
-
 void init(const SkHost* host, SkMod* mod, const Ctx& ctx);
 void tick(double now); // every frame
 void on_message(uint8_t type, uint8_t from, net::Reader& r);
 void on_session_end();
+void snapshot_cell_transition(); // Audit #316 #8: capture Guest Cell parts_mask & leftover DNA before leaving Cell
 
 // over the unlockable items (the map at +0x1490 and, BUG-0441, the item states +0x4D04: the parts a
 // live Cell -> Creature start added): how many are unlocked (IsUnlocked, the palette's own check), an
@@ -52,5 +100,6 @@ std::string status();
 std::string cell_debug(const std::vector<std::string>& args);
 // tests: "keys" the unlocked unlockable keys, "states" every state entry (key=state, u = IsUnlocked)
 std::string dump(const std::string& what);
+#endif
 
 } // namespace parts

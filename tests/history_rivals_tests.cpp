@@ -553,6 +553,43 @@ static void test_book_world_isolation()
     CHECK(fresh.recs.size() == 1 && fresh.recs.count(bob) == 1 && fresh.recs[bob] == rb);
 }
 
+static void test_space_passives_and_disposition_bias()
+{
+    printf("Space consequence passives [sg+0xC4] 12-bit mapper and GetStageDisposition bias (pass2)\n");
+    const uint32_t all12[12] = {
+        0x714E0388u, 0xD6B2C7F0u, 0xF0DB6039u, 0x92D11083u,
+        0xA7B3DEFAu, 0x0BC14E8Fu, 0xB27471C6u, 0x496D884Fu,
+        0xF42BE530u, 0xA08D482Au, 0x46AFF0DCu, 0xCF7F7780u,
+    };
+    for (int i = 0; i < 12; ++i)
+        CHECK(space_passive_bit_for_ability(all12[i]) == (1u << i));
+    CHECK(space_passive_bit_for_ability(0u) == 0u);
+    CHECK(space_passive_bit_for_ability(0xDEADBEEFu) == 0u);
+    CHECK(compute_space_passives_mask(nullptr, 12) == 0u);
+    CHECK(compute_space_passives_mask(all12, 0) == 0u);
+    CHECK(compute_space_passives_mask(all12, 12) == 0xFFFu);
+    const uint32_t subset[4] = {0x714E0388u, 0x92D11083u, 0x714E0388u, 0x12345678u};
+    CHECK(compute_space_passives_mask(subset, 4) == (0x001u | 0x008u));
+
+    // GetStageDisposition bias: Cell Carnivore/Herbivore/Omnivore/0 and Creature Aggressive/Social/Mixed/0
+    CHECK(std::fabs(stage_disposition_bias(kStageId[kCell], kCellCarnivore, 0, 0.55f) - 0.55f) < 1e-6f);
+    CHECK(std::fabs(stage_disposition_bias(kStageId[kCell], kCellHerbivore, 0, 0.55f) + 0.55f) < 1e-6f);
+    CHECK(std::fabs(stage_disposition_bias(kStageId[kCell], kCellOmnivore, 0, 0.55f)) < 1e-6f);
+    CHECK(std::fabs(stage_disposition_bias(kStageId[kCell], 0, kCreatureAggressive, 0.55f)) < 1e-6f);
+
+    CHECK(std::fabs(stage_disposition_bias(kStageId[kCreature], 0, kCreatureAggressive, 0.55f) - 0.55f) < 1e-6f);
+    CHECK(std::fabs(stage_disposition_bias(kStageId[kCreature], 0, kCreatureSocial, 0.55f) + 0.55f) < 1e-6f);
+    CHECK(std::fabs(stage_disposition_bias(kStageId[kCreature], 0, kCreatureMixed, 0.55f)) < 1e-6f);
+    CHECK(std::fabs(stage_disposition_bias(kStageId[kCreature], kCellCarnivore, 0, 0.55f)) < 1e-6f);
+    CHECK(std::fabs(stage_disposition_bias(kStageId[kTribe], kCellCarnivore, kCreatureAggressive, 0.55f)) < 1e-6f);
+
+    // Audit #316 P2 #2: blank cell_card == 0 must yield neutral (0.0) bias -> kCreatureMixed at (0, 0),
+    // NOT Carnivore's +0.55 -> kCreatureAggressive.
+    CHECK(creature_card_from_progress(0.f, 0.f, 0u) == kCreatureMixed);
+    CHECK(creature_card_from_progress(0.f, 0.f, kCellCarnivore) == kCreatureAggressive);
+    CHECK(creature_card_from_progress(0.f, 0.f, kCellHerbivore) == kCreatureSocial);
+}
+
 int main()
 {
     test_tribe_card_for();
@@ -564,6 +601,7 @@ int main()
     test_midgame_pick_rules_and_update();
     test_midgame_persistence_and_wire();
     test_book_world_isolation();
+    test_space_passives_and_disposition_bias();
     if (g_fails) {
         fprintf(stderr, "history_rivals_tests: %d FAILED\n", g_fails);
         return 1;

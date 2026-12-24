@@ -10,6 +10,7 @@
 
 #include "captain_logic.h"
 #include "net/compat.h"
+#include "own_captain.h"
 #include "savestrip.h"
 #include "share_logic.h"
 #include "space_ext.h"
@@ -479,6 +480,30 @@ static bool __cdecl h_props_save(const uint32_t* c, void* props, uint32_t async,
         Key ck{c[0], c[1], c[2]};
         bool host_list = g_lists.count({c[0], captain::prop_group(c[2])}) != 0;
         int w = whose(ck);
+        // Audit #302 #17: when saving GA XP/rank/stats/gear on a shadowed own-captain key (0x7B/0x7C in
+        // \SporeCoop\), redirect the write to the real own captain in EditorSaves.package instead of refusing.
+        if (w == 2 && !host_list && !captain::is_copy(c[0])) {
+            Key real = own_captain::real_own_captain_for_shadow(ck);
+            if (!real.instance) {
+                Key oh = own_here(kCreature);
+                if (oh.instance && oh == ck) {
+                    Option mo = mine(kCreature);
+                    if (!mo.from_host && mo.key.instance && !is_ephemeral_instance(mo.key.instance) &&
+                        !(mo.key == ck))
+                        real = mo.key;
+                }
+            }
+            if (real.instance && !is_ephemeral_instance(real.instance) && whose(real) == 3) {
+                uint32_t rk[3] = {real.instance, real.type ? real.type : ck.type, real.group ? real.group : ck.group};
+                bool ok = g_props_save_orig(rk, props, async, nullptr);
+                queue_prop_evict({ck.instance, captain::kPropType, captain::prop_group(ck.group)});
+                queue_prop_evict({rk[0], captain::kPropType, captain::prop_group(rk[2])});
+                H->log(M, SK_INFO,
+                       "creations: redirected shadowed own-captain props save %08X -> %08X (ok=%d)",
+                       ck.instance, rk[0], (int)ok);
+                return ok;
+            }
+        }
         bool ours = captain::is_copy(c[0]) || w == 2;
         if (captain::refuse_props_save(true, guest_connected(), host_list, ours, host_list && w == 3)) {
             g_save_refused++;
@@ -918,6 +943,7 @@ static void take_captain(uint8_t owner, uint32_t id, const std::vector<uint8_t>&
         drop_package(old);
     cp = Copy{};
     cp.id = id, cp.key = {inst, b.key.type, b.key.group}, cp.orig = b.key, cp.db = db, cp.name = name;
+    note_ephemeral_orig(inst, b.key);
     g_cap_in++;
     H->log(M, SK_INFO, "creations: player %u's captain '%s' (%08X there) is %08X here (%u records, BUG-1262)", owner,
            name.c_str(), b.key.instance, inst, (unsigned)recs.size());
@@ -1207,6 +1233,19 @@ void captain_init()
         H->hook_create(M, (void*)a_PropsSave, (void*)&h_props_save, (void**)&g_props_save_orig) != 0)
         g_props_save_orig = nullptr;
     H->log(M, SK_INFO, "creations: the captain property list save guard is %s (BUG-1279)", g_props_save_orig ? "on" : "off");
+}
+
+bool captain_package_held(void* db)
+{
+    if (!db)
+        return false;
+    for (const auto& [k, l] : g_lists)
+        if (l.db == db)
+            return true;
+    for (const auto& [owner, cp] : g_copies)
+        if (cp.db == db)
+            return true;
+    return false;
 }
 
 std::string captain_status()

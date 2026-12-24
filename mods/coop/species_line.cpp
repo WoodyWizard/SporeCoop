@@ -280,13 +280,21 @@ static bool save_key_filter(uint32_t k[3])
     uint32_t mode = game::mode_id();
     WorldFn fn = mode == modes::kTribe ? g_world[(int)Stage::Tribe] : mode == modes::kCiv ? g_world[(int)Stage::Civ] : nullptr;
     Key w = fn ? fn() : Key{};
-    if (!w.instance || is_line_key(w)) {
+    auto non_ephemeral = [](const Key& ck) {
+        return ck.instance != 0 && !is_line_key(ck) && !creations::is_ephemeral_instance(ck.instance);
+    };
+    if (!non_ephemeral(w)) {
         void* a = game::avatar();
         game::Key gk = a ? game::species_key(a) : game::Key{0, 0, 0};
         Key ak{gk.instance, gk.type, gk.group};
-        w = ak.instance && !is_line_key(ak) ? ak : creations::player_key(0, creations::kCreature);
+        if (non_ephemeral(ak)) {
+            w = ak;
+        } else {
+            Key ho = creations::player_orig(0, creations::kCreature);
+            w = non_ephemeral(ho) ? ho : Key{};
+        }
     }
-    if (!w.instance || is_line_key(w)) { // (nothing of the host's known: the key of none, the game's default on load)
+    if (!non_ephemeral(w)) { // (nothing of the host's known: the key of none, the game's default on load)
         g_save_unmapped++;
         w = Key{};
     }

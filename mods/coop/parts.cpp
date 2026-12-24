@@ -19,6 +19,7 @@
 #include "lifecycle.h"
 #include "modes.h"
 #include "net/protocol.h"
+#include "own_progress.h"
 #include "sporekit_game.hpp"
 
 namespace coop_core {
@@ -580,8 +581,83 @@ static void cell_send(uint8_t kind, uint32_t world, uint32_t mask, bool to_host)
         C.sess->broadcast_reliable(net::MSG_PARTS, w);
 }
 
+// Audit #316 #8: preserve Guest's own Cell parts_mask & leftover Cell DNA across Cell->Creature transition.
+// Verified EP1 cCollectableItems::SetState4 / Lock (0x00596D70, thiscall(items, lo, hi) ret 8, prologue 56 8B F1 8D 44 24 08).
+constexpr uintptr_t kCollectableSetState4VA = 0x00596D70u;
+static bool g_cell_carry_valid = false;
+static bool g_cell_carry_own_mode = false;
+static uint32_t g_cell_carry_mask = 0;
+static int g_cell_carry_dna = 0;
+static uint32_t g_cell_carry_applied_epoch = 0;
+static bool g_cell_carry_queued = false;
+
+void snapshot_cell_transition()
+{
+    if (!is_guest() || game::mode_id() != modes::kCell)
+        return;
+    int* st = cell_states();
+    if (!st)
+        return;
+    g_cell_carry_mask = cell_mask(st);
+    g_cell_carry_dna = cell_carryover_dna(cellsync::editor_budget());
+    g_cell_carry_own_mode = cellsync::rivals_active() || own_progress::active();
+    g_cell_carry_valid = true;
+}
+
+static void apply_cell_carryover_task(void*)
+{
+    g_cell_carry_queued = false;
+    if (!g_cell_carry_valid || !is_guest() || game::mode_id() != modes::kCreature || !game::avatar())
+        return;
+    void* items = C.items ? C.items() : nullptr;
+    if (!items || !a_IsUnlocked || !a_UnlockPart)
+        return;
+    const uint32_t ep = game::world_epoch();
+    if (ep && ep == g_cell_carry_applied_epoch)
+        return;
+    std::vector<Key> to_unlock, to_lock;
+    partition_cell_creature_twins(g_cell_carry_mask, to_unlock, to_lock);
+    int unlocked = 0, locked = 0;
+    for (const Key& k : to_unlock) {
+        if (!thiscall<bool>(a_IsUnlocked, items, k.first, k.second)) {
+            thiscall<bool>(a_UnlockPart, items, k.first, k.second, 0);
+            unlocked++;
+        }
+    }
+    if (g_cell_carry_own_mode && H) {
+        uintptr_t lock_fn = H->rebase(kCollectableSetState4VA);
+        if (lock_fn && readable((const void*)lock_fn, 7)) {
+            const auto* b = (const uint8_t*)lock_fn;
+            if (b[0] == 0x56 && b[1] == 0x8B && b[2] == 0xF1 && b[3] == 0x8D) {
+                for (const Key& k : to_lock) {
+                    if (thiscall<bool>(a_IsUnlocked, items, k.first, k.second)) {
+                        thiscall<void>(lock_fn, items, k.first, k.second);
+                        locked++;
+                    }
+                }
+            }
+        }
+        // Apply leftover Cell DNA carryover on fresh Brain 0 Creature entry when Guest owns independent progress.
+        if (g_cell_carry_dna > 0 && game::brain_level() == 0 && (creature_rivals::active() || own_progress::active())) {
+            float cur = game::dna();
+            float target = (float)std::clamp(g_cell_carry_dna, 50, 500);
+            if (std::isfinite(cur) && target > cur + 0.5f)
+                game::dna_set_raw(target);
+        }
+    }
+    g_cell_carry_applied_epoch = ep;
+    g_cell_carry_valid = false;
+    if (H && M)
+        H->log(M, SK_INFO,
+               "parts: applied Cell->Creature carryover (mask=%04X own=%d unlocked=%d locked=%d dna=%d)",
+               g_cell_carry_mask, (int)g_cell_carry_own_mode, unlocked, locked, g_cell_carry_dna);
+}
+
 static void cell_tick(double now)
 {
+    // Audit #316 #8: continuously keep Guest Cell parts_mask & leftover DNA snapshot fresh even in Cell Rivals.
+    if (is_guest())
+        snapshot_cell_transition();
     if (!g_cell_fix || cellsync::rivals_active() || !a_CellCollect || now - g_cell_last_poll < kPoll)
         return;
     int* st = cell_states();
@@ -617,6 +693,9 @@ static void cell_tick(double now)
         return;
     if (uint32_t want = g_cell_host & ~mine)
         cell_queue(want, 0);
+    // Audit #316 #1: pause Cell kKindCellFound sends/retries while Host is away (in editor/loading) so retries are not burned.
+    if (coop_core::is_host_away())
+        return;
     uint32_t extra = 0;
     for (int i = 0; i < kCellParts; i++)
         if ((mine & ~g_cell_host & (1u << i)) && g_cell_tries[i] < kMaxTries)
@@ -658,6 +737,14 @@ void tick(double now)
 {
     if (C.sess && game::mode_id() == modes::kCell)
         cell_tick(now); // BUG-0467
+    if (C.sess && is_guest() && game::mode_id() == modes::kCreature && game::avatar() &&
+        g_cell_carry_valid && !g_cell_carry_queued &&
+        (!g_cell_carry_own_mode || own_progress::guest_synced() || !own_progress::active())) {
+        if (C.items && C.items()) {
+            g_cell_carry_queued = true;
+            H->run_outside_frame(apply_cell_carryover_task, nullptr);
+        }
+    }
     if (!g_fix || !C.sess || !a_IsUnlocked || !a_UnlockPart)
         return;
     if (game::mode_id() != modes::kCreature || !game::avatar() || now - g_last_poll < kPoll)
@@ -696,7 +783,15 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 mask |= 1u << k.first;
         if (is_host() && kind == kKindCellFound && from != 0) {
             g_cell_rx_found++;
-            if (world == 0 || world != (C.world ? C.world() : 0)) {
+            // Audit #316 #1: accept kKindCellFound while Host is in kCell OR temporarily in kEditor/kEdit
+            // for the active Cell stage world (matching kKindFound handling).
+            const uint32_t m = game::mode_id();
+            const bool ok_mode = (m == modes::kCell) || (m == modes::kEditor) || (m == modes::kEdit);
+            const uint32_t cur_world = C.world ? C.world() : 0;
+            const uint32_t stage_world = coop_core::current_stage_world();
+            const bool world_ok = (world != 0) && ((cur_world != 0 && world == cur_world) ||
+                                                   (stage_world != 0 && world == stage_world));
+            if (!ok_mode || !world_ok) {
                 g_stale++;
                 return;
             }
@@ -778,6 +873,11 @@ void on_session_end()
     g_cell_have = false;
     memset(g_cell_tries, 0, sizeof g_cell_tries);
     g_cell_last_full = g_cell_last_poll = g_cell_last_tx = -100;
+    g_cell_carry_valid = false;
+    g_cell_carry_own_mode = false;
+    g_cell_carry_mask = 0;
+    g_cell_carry_dna = 0;
+    g_cell_carry_applied_epoch = 0;
 }
 LIFECYCLE_HOOK("parts.session", lifecycle::kSessionEnd, -80, [](const lifecycle::Ctx&) { on_session_end(); }, true); // C2 (BUG-1141): end_session
 

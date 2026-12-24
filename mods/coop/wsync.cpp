@@ -8,17 +8,20 @@
 #include <cstdio>
 #include <algorithm>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <vector>
 
 #include "cellsync.h"
 #include "civ.h"
 #include "civ_rivals.h"
+#include "creations.h"
 #include "creature_rivals.h"
 #include "designs.h"
 #include "drama.h"
 #include "fixes.h"
 #include "history.h"
+#include "nest.h"
 #include "own_world.h"
 #include "own_progress.h"
 #include "game.h"
@@ -359,6 +362,10 @@ static int s_stages(const Table& want, bool apply)
         if (apply)
             mine = want[0].v[i]; // no setter: the History bar and the stage cards read the field
     }
+    // Audit #320 #2: refresh stage consequence unlocks/passives after stage cards change on Guests
+    // (Creature/Tribe cPlayer+0x698 cache, Civ 0x00BF2510, Space [sg+0xC4]).
+    if (apply && n > 0)
+        history::refresh_stage_unlocks(game::mode_id());
     return n;
 }
 static std::string f_stages(const Entry& e)
@@ -1063,6 +1070,78 @@ static void clear_stale_mate_near(const net::Vec3& new_nest)
 
 constexpr float kSameNest = 30.f; // m: one nest (nests lie hundreds of metres apart)
 static double g_nest_pending_since = -1; // BUG-1748: promoted to file scope so session/world resets clear it
+static void* player_species();
+
+// Audit #316 #4: filter out active wild NPC herds before ever joining a nest via wsync s_nest.
+static bool is_active_wild_npc_herd(void* nh)
+{
+    if (!R(nh, 0x220))
+        return true;
+    if (F<uint8_t>(nh, 0x84) != 0)
+        return false; // player-owned herd
+    void* ps = player_species();
+    void* sp = game::herd_species(nh);
+    if (sp && sp != ps && F<uint8_t>(nh, 0x190) == 0)
+        return true; // active non-extinct wild species herd
+    void** mb = F<void**>(nh, 0x40);
+    void** me = F<void**>(nh, 0x44);
+    if (mb && me > mb && (me - mb) <= 64 && R(mb, (size_t)(me - mb) * sizeof(void*))) {
+        for (void** it = mb; it < me; ++it) {
+            void* m = *it;
+            if (!m || !game::creature_listed(m) || game::is_dead(m))
+                continue;
+            void* msp = game::species_profile(m);
+            if (msp && msp != ps)
+                return true;
+        }
+    }
+    return false;
+}
+
+struct PendingNestJoin {
+    bool active = false;
+    bool queued = false;
+    uint32_t epoch = 0;
+    game::LiveRef nest_ref{};
+    game::LiveRef av_ref{};
+    net::Vec3 host_pos{};
+};
+static PendingNestJoin g_pending_nest_join;
+
+static void deferred_nest_join_task(void*)
+{
+    g_pending_nest_join.queued = false;
+    if (!g_pending_nest_join.active)
+        return;
+    const PendingNestJoin req = g_pending_nest_join;
+    g_pending_nest_join.active = false;
+    if (game::mode_id() != modes::kCreature || game::world_epoch() != req.epoch)
+        return;
+    void* av = game::live(req.av_ref);
+    void* nestObj = game::live(req.nest_ref);
+    if (!av || av != game::avatar() || !nestObj || !R(nestObj, 0x12C))
+        return;
+    void* nh = F<void*>(nestObj, 0x128);
+    if (!nh || nh == game::avatar_herd() || !game::herd_of(av) || is_active_wild_npc_herd(nh))
+        return;
+    net::Vec3 join_pos = req.host_pos;
+    game::object_position(nestObj, join_pos);
+    // Dispatch through nest::on_message(MSG_NEST, from=0, kKindMigrate) so nest.cpp runs o_JoinNestHerd
+    // under its g_in_join_nest guard without re-entrant send_migrate echo back to Host.
+    net::Writer w;
+    w.u8(2u); // kKindMigrate
+    w.f32(join_pos.x);
+    w.f32(join_pos.y);
+    w.f32(join_pos.z);
+    net::Reader r(w.data.data(), w.data.size());
+    nest::on_message(net::MSG_NEST, 0, r);
+    clear_stale_mate_near(join_pos);
+    g_mig_started++;
+    if (H)
+        H->log(M, SK_INFO,
+               "wsync: deferred host home nest join at (%.0f %.0f %.0f) to recover mismatched migration (BUG-2023)",
+               req.host_pos.x, req.host_pos.y, req.host_pos.z);
+}
 static int s_nest(const Table& want, bool apply)
 {
     if (!tribe_rivals::wsync_policy(false, creature_rivals::active()).apply_creature_nest)
@@ -1126,23 +1205,27 @@ static int s_nest(const Table& want, bool apply)
         return 0;
     bool has_target = target_nest(target) && nest_dist(target, mine) >= kSameNest;
     if (hst == 0 && (!has_target || nest_dist(target, host) >= kSameNest)) {
-        // BUG-2023: when Host is settled at a different home nest and local target_nest disagrees (e.g. brain-level
-        // mismatch), join Host's actual nest directly via JoinNestHerd instead of aborting forever.
+        // BUG-2023 & audit #316 #4: when Host is settled at a different home nest and local target_nest disagrees,
+        // verify the nest is NOT an active wild NPC herd and defer JoinNestHerd outside frame without echo.
         void* nestObj = game::find_object(0x52AA6122u, host, kSameNest);
         void* nh = (nestObj && R(nestObj, 0x12C)) ? F<void*>(nestObj, 0x128) : nullptr;
-        if (!nh || nh == game::avatar_herd() || !game::herd_of(av))
+        if (!nh || nh == game::avatar_herd() || !game::herd_of(av) || is_active_wild_npc_herd(nh))
             return 0;
         if (!apply)
             return 1;
-        uintptr_t join = S("SporeCoop::CreatureGame_JoinNestHerd");
-        if (!join)
+        game::LiveRef nr = game::live_ref(nestObj, 0x52AA6122u);
+        game::LiveRef ar = game::live_ref(av, 0x018EB45Eu);
+        if (!nr || !ar)
             return 0;
-        skg::cdecl_call<bool>(join, nestObj);
-        clear_stale_mate_near(host);
-        g_mig_started++;
-        H->log(M, SK_INFO,
-               "wsync: directly joined host home nest at (%.0f %.0f %.0f) to recover mismatched migration (BUG-2023)",
-               host.x, host.y, host.z);
+        g_pending_nest_join.active = true;
+        g_pending_nest_join.epoch = game::world_epoch();
+        g_pending_nest_join.nest_ref = nr;
+        g_pending_nest_join.av_ref = ar;
+        g_pending_nest_join.host_pos = host;
+        if (!g_pending_nest_join.queued && H) {
+            g_pending_nest_join.queued = true;
+            H->run_outside_frame(deferred_nest_join_task, nullptr);
+        }
         return 1;
     }
     if (!has_target)
@@ -1184,6 +1267,53 @@ static bool r_tlevel(Table& out)
     out.push_back(e);
     return true;
 }
+// Audit #302 #28: verified EP1 Tribal hut & firepit visual upgrade helpers (called deferred outside frame).
+constexpr uintptr_t kTribeChooseNewHutModelVA = 0x00C99DC0u; // thiscall void(cTribe*) plain ret
+constexpr uintptr_t kTribeUpgradeFirepitVA = 0x00C91BD0u;    // thiscall void(cTribe*) plain ret
+constexpr uintptr_t kTribeGetToolByTypeVA = 0x00C8F870u;     // thiscall void*(cTribe*, int type) ret 4
+
+struct PendingTribeUpgrade {
+    bool active = false;
+    bool queued = false;
+    uint32_t epoch = 0;
+    game::LiveRef tribe_ref{};
+};
+static PendingTribeUpgrade g_pending_tribe_upgrade;
+
+static void deferred_tribe_upgrade_task(void*)
+{
+    g_pending_tribe_upgrade.queued = false;
+    if (!g_pending_tribe_upgrade.active)
+        return;
+    const PendingTribeUpgrade req = g_pending_tribe_upgrade;
+    g_pending_tribe_upgrade.active = false;
+    if (!H || game::mode_id() != modes::kTribe || game::world_epoch() != req.epoch)
+        return;
+    void* t = game::live(req.tribe_ref);
+    if (!t || !R(t, 0x374))
+        return;
+    // ChooseNewHutModel dereferences tribe+0x368 (mpHut) without a null check: guard mpHut != nullptr.
+    if (F<void*>(t, 0x368) != nullptr) {
+        if (uintptr_t fn = H->rebase(kTribeChooseNewHutModelVA); fn && R((void*)fn, 8)) {
+            const auto* b = (const uint8_t*)fn;
+            if (b[0] == 0x83 && b[1] == 0xEC && b[2] == 0x18 && b[3] == 0x53 && b[4] == 0x55)
+                skg::thiscall<void>(fn, t);
+        }
+    }
+    // UpgradeFirepit calls GetToolByType(t, 10) and dereferences the result without a null check: guard firepit != nullptr.
+    uintptr_t find_tool = H->rebase(kTribeGetToolByTypeVA);
+    uintptr_t upg_fire = H->rebase(kTribeUpgradeFirepitVA);
+    if (find_tool && upg_fire && R((void*)find_tool, 6) && R((void*)upg_fire, 8)) {
+        const auto* fb = (const uint8_t*)find_tool;
+        const auto* ub = (const uint8_t*)upg_fire;
+        if (fb[0] == 0x53 && fb[1] == 0x55 && fb[2] == 0x56 && fb[3] == 0x8B &&
+            ub[0] == 0x83 && ub[1] == 0xEC && ub[2] == 0x0C && ub[3] == 0x53) {
+            if (skg::thiscall<void*>(find_tool, t, 10) != nullptr)
+                skg::thiscall<void>(upg_fire, t);
+        }
+    }
+}
+
 static int s_tlevel(const Table& want, bool apply)
 {
     if (!tribe_rivals::wsync_policy(tribe_rivals::active(), false).apply_tribe_level)
@@ -1196,12 +1326,24 @@ static int s_tlevel(const Table& want, bool apply)
     void* hud = hudp && R((void*)hudp, 4) ? *(void**)hudp : nullptr;
     int cap = capf ? skg::thiscall<int>(capf, t) : -1;
     bool hud_off = hud && R(hud, 0x14) && cap >= 0 && F<int>(hud, 0x10) != cap;
-    if (F<uint32_t>(t, 0x38) == w && !hud_off)
+    uint32_t prev_level = F<uint32_t>(t, 0x38);
+    if (prev_level == w && !hud_off)
         return 0;
     if (apply) {
         *(uint32_t*)((uint8_t*)t + 0x38) = w; // the game's own setter is this one store (0xFF0260)
         if (hud && R(hud, 0x14) && capf)
             *(int*)((uint8_t*)hud + 0x10) = skg::thiscall<int>(capf, t);
+        if (prev_level != w && H) {
+            if (game::LiveRef tr = game::live_ref(t, kTribeNoun)) {
+                g_pending_tribe_upgrade.active = true;
+                g_pending_tribe_upgrade.epoch = game::world_epoch();
+                g_pending_tribe_upgrade.tribe_ref = tr;
+                if (!g_pending_tribe_upgrade.queued) {
+                    g_pending_tribe_upgrade.queued = true;
+                    H->run_outside_frame(deferred_tribe_upgrade_task, nullptr);
+                }
+            }
+        }
     }
     return 1;
 }
@@ -1361,11 +1503,96 @@ static bool r_herd_evo(Table& out)
     }
     return true;
 }
+struct DeferredHerdEvo {
+    uint32_t epoch = 0;
+    game::LiveRef herd_ref{};
+    int gen = 0;
+    uint32_t host_key = 0;
+    uint32_t group = 0;
+    uint32_t threshold = 0;
+    uint8_t evolve = 0;
+    uint8_t extinct = 0;
+    float x = 0.f, y = 0.f, z = 0.f;
+};
+static std::deque<DeferredHerdEvo> g_herd_evo_q;
+static bool g_herd_evo_q_queued = false;
+
+static void deferred_herd_evo_task(void*)
+{
+    g_herd_evo_q_queued = false;
+    std::deque<DeferredHerdEvo> ops;
+    ops.swap(g_herd_evo_q);
+    if (game::mode_id() != modes::kCreature)
+        return;
+    uintptr_t evolved = S("SporeCoop::cHerd_EvolvedSpecies");
+    uintptr_t apply_prof = S("SporeCoop::cHerd_ApplyProfile");
+    const uint32_t cur_epoch = game::world_epoch();
+    for (const auto& op : ops) {
+        if (op.epoch != cur_epoch)
+            continue;
+        void* h = game::live(op.herd_ref);
+        if (!h || !R(h, 0x220) || (creature_rivals::active() && creature_rivals::herd_owner(h) != 255))
+            continue;
+        uint8_t* p = (uint8_t*)h;
+        if (evolved) {
+            uint8_t* kb = F<uint8_t*>(h, 0xA8);
+            uint8_t* ke = F<uint8_t*>(h, 0xAC);
+            int nk = kb && ke >= kb ? (int)(ke - kb) / 12 : 0;
+            if (op.gen >= 0 && op.gen < nk && R(kb, (size_t)(op.gen + 1) * 12)) {
+                creations::Key loc = creations::local_species({op.host_key, 0x2B978C46u, op.group});
+                uint32_t want_inst = loc.instance ? loc.instance : op.host_key;
+                uint32_t* k = (uint32_t*)(kb + op.gen * 12);
+                if (k[0] != want_inst) {
+                    k[0] = want_inst;
+                    k[2] = op.group;
+                }
+                void* ns = skg::thiscall<void*>(evolved, h, (uint32_t)op.gen);
+                if (ns && R(ns, 0x510)) {
+                    uint32_t ns_inst = species_inst(ns);
+                    uint32_t ns_host = creations::host_species({ns_inst, 0x2B978C46u, species_group(ns)}).instance;
+                    if (ns_inst == op.host_key || ns_host == op.host_key) {
+                        *(int32_t*)(p + 0xF0) = op.gen;
+                        *(void**)(p + 0xA4) = ns;
+                        if (apply_prof)
+                            skg::thiscall<void>(apply_prof, h, ns, (uint8_t)1);
+                        // Audit #316 #5: update live non-player mHerdMembers (+0x1004..+0x100C) as 0x00D45E48..0x00D45E9D does.
+                        void** mb = F<void**>(h, 0x40);
+                        void** me = F<void**>(h, 0x44);
+                        if (mb && me > mb && (me - mb) <= 64 && R(mb, (size_t)(me - mb) * sizeof(void*))) {
+                            for (void** it = mb; it < me; ++it) {
+                                void* m = *it;
+                                if (!m || !game::creature_listed(m) || !R(m, 0x1010))
+                                    continue;
+                                uint8_t* sp_iface = (uint8_t*)m + 0xC0;
+                                if (!R(sp_iface, 4))
+                                    continue;
+                                void* vt = *(void**)sp_iface;
+                                if (!vt || !R((uint8_t*)vt + 0x58, 4))
+                                    continue;
+                                if (!skg::vcall<bool>(sp_iface, 0x58 / 4))
+                                    memcpy((uint8_t*)m + 0x1004, (const uint8_t*)ns + 0x504, 12);
+                            }
+                        }
+                        g_herd_evo_set++;
+                        if (H)
+                            H->log(M, SK_INFO,
+                                   "wsync: the nest at (%.0f %.0f %.0f) is the host's generation %d, species %08X (BUG-0668)",
+                                   op.x, op.y, op.z, op.gen, op.host_key);
+                    }
+                }
+            }
+        }
+        // Always re-apply Host's exact threshold after cHerd::ApplyProfile (which randomizes +0x94).
+        *(uint32_t*)(p + 0x94) = op.threshold;
+        p[0x85] = op.evolve;
+        p[0x190] = op.extinct;
+    }
+}
+
 static int s_herd_evo(const Table& want, bool apply)
 {
     if (want.empty())
         return 0;
-    uintptr_t evolved = S("SporeCoop::cHerd_EvolvedSpecies");
     auto mine = npc_herds();
     int n = 0;
     for (auto& w : want) {
@@ -1382,7 +1609,11 @@ static int s_herd_evo(const Table& want, bool apply)
         uint8_t evolve = (w.v[3] & 0x100) ? 1 : 0;
         uint8_t extinct = (w.v[3] & 0x200) ? 1 : 0; // BUG-1682 (#5): apply extinct bit 0x200 bidirectionally
         void* sp = game::herd_species(h);
-        bool species_differs = F<int32_t>(h, 0xF0) != gen || species_inst(sp) != w.key;
+        // Audit #316 #5: resolve creations::host_species before comparing Guest's remapped 0x7D species to Host's w.key.
+        uint32_t local_inst = species_inst(sp);
+        uint32_t cur_host_inst =
+            local_inst ? creations::host_species({local_inst, 0x2B978C46u, species_group(sp)}).instance : 0u;
+        bool species_differs = F<int32_t>(h, 0xF0) != gen || cur_host_inst != w.key;
         bool rest_differs = F<uint32_t>(h, 0x94) != w.v[4] || F<uint8_t>(h, 0x85) != evolve ||
                             F<uint8_t>(h, 0x190) != extinct;
         if (!species_differs && !rest_differs)
@@ -1391,24 +1622,27 @@ static int s_herd_evo(const Table& want, bool apply)
         if (!apply)
             continue;
         uint8_t* p = (uint8_t*)h;
-        if (species_differs && evolved) {
-            // as the game's evolution step does (0xD45E1C..0xD45E3A): the chain's key at gen, then gen and species
-            uint8_t* kb = F<uint8_t*>(h, 0xA8);
-            uint8_t* ke = F<uint8_t*>(h, 0xAC);
-            int nk = kb && ke >= kb ? (int)(ke - kb) / 12 : 0;
-            if (gen < nk && R(kb, (gen + 1) * 12)) {
-                uint32_t* k = (uint32_t*)(kb + gen * 12);
-                if (k[0] != w.key) {
-                    k[0] = w.key;
-                    k[2] = w.v[5];
+        if (species_differs && H) {
+            if (game::LiveRef hr = game::live_ref(h, game::kHerdNoun)) {
+                bool dup = false;
+                for (auto& q : g_herd_evo_q) {
+                    if (q.herd_ref.p == hr.p && q.herd_ref.serial == hr.serial) {
+                        q.gen = gen;
+                        q.host_key = w.key;
+                        q.group = w.v[5];
+                        q.threshold = w.v[4];
+                        q.evolve = evolve;
+                        q.extinct = extinct;
+                        dup = true;
+                        break;
+                    }
                 }
-                void* ns = skg::thiscall<void*>(evolved, h, (uint32_t)gen);
-                if (ns && species_inst(ns) == w.key) {
-                    *(int32_t*)(p + 0xF0) = gen;
-                    *(void**)(p + 0xA4) = ns;
-                    g_herd_evo_set++;
-                    H->log(M, SK_INFO, "wsync: the nest at (%.0f %.0f %.0f) is the host's generation %d, species %08X (BUG-0668)",
-                           x, y, z, gen, w.key);
+                if (!dup && g_herd_evo_q.size() < 64)
+                    g_herd_evo_q.push_back(
+                        {game::world_epoch(), hr, gen, w.key, w.v[5], w.v[4], evolve, extinct, x, y, z});
+                if (!g_herd_evo_q_queued) {
+                    g_herd_evo_q_queued = true;
+                    H->run_outside_frame(deferred_herd_evo_task, nullptr);
                 }
             }
         }
@@ -1782,6 +2016,9 @@ static void reset_world_state()
     g_goal_target = {};
     g_gone_mission = nullptr;
     g_nest_pending_since = -1;
+    g_pending_nest_join.active = false;
+    g_pending_tribe_upgrade.active = false;
+    g_herd_evo_q.clear();
     g_tod_had_sync = false;
     g_tod_slew_active = false;
     for (auto& g : g_guest)

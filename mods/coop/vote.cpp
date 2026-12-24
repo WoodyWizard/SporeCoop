@@ -17,6 +17,7 @@
 #include "civ_editors.h"
 #include "i18n.h"
 #include "history.h"
+#include "parts.h"
 #include "rivals.h"
 #include "cell_rivals_logic.h"
 
@@ -193,7 +194,8 @@ static uint8_t* stage_end_flag_ptr(uint32_t mode)
     if (!get)
         return nullptr;
     void* obj = skg::cdecl_call<void*>(get);
-    if (!obj || !skg::readable((uint8_t*)obj + off, 1))
+    const size_t need = (mode == modes::kTribe) ? 2u : 1u;
+    if (!obj || !skg::readable((uint8_t*)obj + off, need))
         return nullptr;
     return (uint8_t*)obj + off;
 }
@@ -201,7 +203,11 @@ static uint8_t* stage_end_flag_ptr(uint32_t mode)
 int stage_end_flag_now()
 {
     uint8_t* p = stage_end_flag_ptr(game::mode_id());
-    return p ? (int)*p : -1;
+    if (!p)
+        return -1;
+    if (game::mode_id() == modes::kTribe)
+        return (int)(p[0] || p[1]);
+    return (int)*p;
 }
 
 static void clear_stage_end_flag(uint32_t mode, const char* why)
@@ -209,12 +215,95 @@ static void clear_stage_end_flag(uint32_t mode, const char* why)
     if (!g_stage_end_flag_fix)
         return;
     uint8_t* p = stage_end_flag_ptr(mode);
-    if (!p || !*p)
+    if (!p)
         return;
-    *p = 0;
+    // Audit #302 P0 #5: clear BOTH cTribeUI +0x28 (City Hall) and +0x29 (Vehicle) in Tribe.
+    bool had = (mode == modes::kTribe) ? (p[0] != 0 || p[1] != 0) : (p[0] != 0);
+    if (!had)
+        return;
+    p[0] = 0;
+    if (mode == modes::kTribe)
+        p[1] = 0;
     g_vote_stats.stage_end_flags_cleared++;
     LOG("evolution: cleared stuck %s stage-end flag (%s, BUG-1569, %u)", modes::mode_name(mode), why,
         g_vote_stats.stage_end_flags_cleared);
+}
+
+// Audit #316 #3: unwind Civ Advance-to-Space (kCiv + kShipEditor 0x96B24187) pause/input-lock/camera/flag
+// state set by CVG_UnlockUFO (0x00CFDC0F) and 0x00CF5A20 when the request is refused or the vote is dropped.
+// Matches native unwinders at EP1 0x00CF4650..0x00CF469F and 0x00CFC9DF..0x00CFCA2C.
+constexpr uintptr_t kSimCameraMgrGetVA = 0x00B3D380u;
+constexpr uintptr_t kCreatureResetStateVA = 0x00C02D80u;
+
+int pause_reason_count(uint32_t reason);
+
+static void unwind_civ_ship_launch(const char* why)
+{
+    clear_stage_end_flag(modes::kCiv, why);
+    uintptr_t tm_get = H->sym("Simulator::cGameTimeManager::Get");
+    uintptr_t tm_res = H->sym("Simulator::cGameTimeManager::Resume");
+    uintptr_t tm_tog = H->sym("Simulator::cGameTimeManager::Toggle");
+    if (void* tm = tm_get ? skg::cdecl_call<void*>(tm_get) : nullptr) {
+        if (tm_res && pause_reason_count(0x4BF38A6u) > 0)
+            skg::thiscall<int>(tm_res, tm, 0x4BF38A6u);
+        if (tm_tog && pause_reason_count(0x4BF38A8u) > 0)
+            skg::thiscall<int>(tm_tog, tm, 0x4BF38A8u);
+    }
+    uintptr_t im_get = H->sym("Simulator::cGameInputManager::Get");
+    if (void* im = im_get ? skg::cdecl_call<void*>(im_get) : nullptr) {
+        if (skg::readable((uint8_t*)im + 0x110, 4)) {
+            int& lock = skg::field<int>(im, 0x110);
+            if (lock > 0)
+                lock--;
+        }
+    }
+    if (uintptr_t cm_get = H->rebase(kSimCameraMgrGetVA); cm_get && skg::readable((const void*)cm_get, 6)) {
+        const auto* cb = (const uint8_t*)cm_get;
+        if (cb[0] == 0xA1 && cb[5] == 0xC3) {
+            if (void* cm = skg::cdecl_call<void*>(cm_get); cm && skg::readable((uint8_t*)cm + 0x364, 1))
+                skg::field<uint8_t>(cm, 0x364) = 1;
+        }
+    }
+    if (uintptr_t f = H->sym("SporeCoop::CreatureEvolutionPending_flag"); f && skg::readable((void*)f, 1))
+        *(uint8_t*)f = 0;
+    g_evo_flag_refused = true;
+    LOG("evolution: unwound Civ Advance-to-Space pause/input/camera/flag state (%s)", why);
+}
+
+// Audit #280 VA-P1-23: cleanly exit avatar BT 0x02D852F0 (kMating) / 0xD23FE7CA (kMatingAtNest)
+// when a Creature mating request is rerouted to own-editor or refused under creature.mode host.
+static void exit_avatar_mating_bt(const char* why)
+{
+    if (game::mode_id() != modes::kCreature)
+        return;
+    void* av = game::avatar();
+    if (!av || !skg::readable(av, 0x167C))
+        return;
+    uint8_t* br = skg::field<uint8_t*>(av, 0xB4C);
+    uint32_t node = (br && skg::readable(br, 0x1DC)) ? skg::field<uint32_t>(br, 0x1D8) : 0u;
+    uint32_t flags = skg::field<uint32_t>(av, 0xB58);
+    int mate_cnt = skg::field<int>(av, 0x1678);
+    const bool in_mating = (node == 0x02D852F0u || node == 0xD23FE7CAu || mate_cnt > 0 || (flags & 0x50u) != 0);
+    if (!in_mating)
+        return;
+    // Clear creature target (+0xE7C) via vtable +0x84 (same as BT_MateExit 0x00D6CBF9) so BT_MateTick exits cleanly.
+    if (skg::readable(av, 4)) {
+        void* vt = *(void**)av;
+        if (vt && skg::readable((uint8_t*)vt + 0x84, 4))
+            skg::vcall<void>(av, 0x84 / 4, (void*)nullptr, 0, 0);
+    }
+    if (br && skg::readable(br, 0x1C8)) {
+        if (uintptr_t clr = H->sym("SporeCoop::BT_ClearStimulus"))
+            skg::thiscall<void>(clr, br + 8, 8u, 0u);
+    }
+    skg::field<uint32_t>(av, 0xB58) &= ~(0x10u | 0x40u);
+    if (uintptr_t rs = H->rebase(kCreatureResetStateVA); rs && skg::readable((const void*)rs, 8)) {
+        const auto* rb = (const uint8_t*)rs;
+        if (rb[0] == 0x56 && rb[1] == 0x8B && rb[2] == 0xF1 && rb[3] == 0x8B)
+            skg::thiscall<void>(rs, av, 0);
+    }
+    game::stop(av);
+    LOG("evolution: exited avatar mating BT node %08X (%s)", node, why);
 }
 // BUG-1245 (players' video: the host's mating call, then a black screen for 25+ s on which the mating scene and the egg
 // laying came again and again, 6 eggs): the Cell game asks for its editor after the mating scene; while the vote holds
@@ -482,6 +571,7 @@ bool SK_THISCALL h_StageMsg(void* self, uint32_t id, void* msg)
 bool g_own_editor = false; // the own editor was requested and the player has not left it yet
 bool g_own_editor_charge_due = false; // BUG-0466: the own editor opened; its result charges once
 static float g_own_editor_dna_before = -1.f; // BUG-1687 / vote.cpp: DNA at own-editor open so mid-editor gains are not charged
+static bool g_own_editor_entered = false;    // Audit #316 P2 #3: latch g_own_editor_dna_before at kEditor/kEdit entry
 // BUG-0811: a refused Submit cleared g_own_editor but left the price due (the next editor result without the evolution
 // tag was charged as the own editor's), and the session end reset neither (the next editor of a later session waived the
 // part-list error). The game's own Submit (0x5A92C0) always returns 1: only the mod's hook refuses (its test capture),
@@ -637,11 +727,13 @@ bool open_own_editor(uint32_t editor_id)
         callguard::Hold vote_bypass(g_vote_bypass);
         g_own_editor = true; // the editor loads the creature after Submit, on a later frame
         g_own_editor_charge_due = true; // BUG-0466: its result charges the price
-        g_own_editor_dna_before = game::dna(); // record pre-editor DNA so mid-editor gains are not subtracted
+        g_own_editor_entered = false;   // Audit #316 P2 #3: refresh snapshot until OnModeChange enters kEditor/kEdit
+        g_own_editor_dna_before = game::dna();
         r = skg::cdecl_call<bool>(submit, req);
     }
     if (!r) {
         g_own_editor = false;
+        g_own_editor_entered = false;
         if (g_own_editor_flags_fix)
             g_own_editor_charge_due = false; // BUG-0811: no editor, no price
     }
@@ -707,7 +799,15 @@ void post_editor_budget(int budget)
 
 bool submit_now(void* req)
 {
-    int budget = game::mode_id() == modes::kCell ? cellsync::editor_budget() : -1;
+    const uint32_t mode = game::mode_id();
+    const uint32_t req_editor = req && skg::readable(req, 0x10) ? skg::field<uint32_t>(req, 0xC) : 0u;
+    const uint32_t req_tag = req && skg::readable(req, 0x94) ? skg::field<uint32_t>(req, 0x90) : 0u;
+    const bool req_stage_end = (mode == modes::kCreature && req_tag == kTagStageEnd) ||
+                               (mode == modes::kTribe && tribe_civ_editor(req_editor)) ||
+                               (mode == modes::kCiv && req_editor == designs::kShipEditor);
+    if (req && !req_stage_end && (mode == modes::kCreature || mode == modes::kTribe || mode == modes::kCiv))
+        clear_stage_end_flag(mode, "held in-stage editor submitted");
+    int budget = mode == modes::kCell ? cellsync::editor_budget() : -1;
     bool r{};
     host_busy_long_wait("a held editor request goes to the game"); // BUG-1419: before the editor's load stands us
     host_busy_guest_editor_wait(true);                             // BUG-1879: guest -> host pre-editor long-wait hint
@@ -971,6 +1071,7 @@ bool SK_THISCALL h_CreatureGameMsg(void* self, uint32_t id, void* data)
         LOG("own editor result: tag %08X remaining DNA %d cancelled %u, DNA here %.0f", tag, left, (unsigned)cancelled, now);
         if (tag != 0x64AA168u && tag != 0x12191CAu) {
             g_own_editor_charge_due = false;
+            g_own_editor_entered = false;
             float base = g_own_editor_dna_before >= 0.f ? g_own_editor_dna_before : now;
             g_own_editor_dna_before = -1.f;
             float delta = (float)left - base;
@@ -1091,6 +1192,13 @@ bool SK_CDECL h_Submit(void* req)
     if (!g_vote_bypass && req &&
         (g_submit_later || g_submit_queued || H->time_seconds() - g_editor_submitted_at < 5.0)) {
         g_vote_stats.submits_repeated++;
+        g_evo_flag_refused = true;
+        if (req_stage_end) {
+            if (mode == modes::kCiv && req_editor == designs::kShipEditor)
+                unwind_civ_ship_launch("repeat Civ ship request while submit pending");
+            else if (!g_req_own_stage_end)
+                clear_stage_end_flag(mode, "repeat stage-end request while submit pending");
+        }
         return false;
     }
     if (req && mode == modes::kCell && g_sess.connected())
@@ -1099,8 +1207,14 @@ bool SK_CDECL h_Submit(void* req)
         ((mode == modes::kCell && cellsync::downed()) || (mode == modes::kCreature && revive::down()))) {
         // BUG-1685 (#2): block editor entry and stage advance while Knocked Out (prevents free self-revive).
         g_evo_flag_refused = true;
-        if (req_stage_end)
-            clear_stage_end_flag(mode, "blocked while knocked out (BUG-1685)");
+        if (req_stage_end) {
+            if (mode == modes::kCiv && req_editor == designs::kShipEditor)
+                unwind_civ_ship_launch("blocked while knocked out (BUG-1685)");
+            else
+                clear_stage_end_flag(mode, "blocked while knocked out (BUG-1685)");
+        }
+        if (mode == modes::kCreature)
+            exit_avatar_mating_bt("blocked while knocked out (BUG-1685)");
         feed(i18n::tr("You cannot open the editor or evolve while knocked out!",
                       "Нельзя открыть редактор или эволюционировать, пока вы без сознания!"));
         return false;
@@ -1140,6 +1254,7 @@ bool SK_CDECL h_Submit(void* req)
             g_evo_flag_refused = true;
             if (req_stage_end)
                 clear_stage_end_flag(mode, "downed player editor request refused");
+            exit_avatar_mating_bt("downed player editor request refused");
             feed(i18n::tr("Cannot enter editor while downed", "Нельзя войти в редактор, пока вы без сознания"));
             return false;
         }
@@ -1157,6 +1272,7 @@ bool SK_CDECL h_Submit(void* req)
                 g_evo_flag_refused = true;
                 g_own_editor_due = editor;
                 g_own_editor_due_at = g_own_editor_due_first = H->time_seconds();
+                exit_avatar_mating_bt("Rivals guest mating rerouted to own editor");
                 LOG("evolution: Rivals stage (Creature): guest mating call opens own editor %08X without ready/vote (BUG-1579)",
                     editor);
                 return false;
@@ -1167,7 +1283,10 @@ bool SK_CDECL h_Submit(void* req)
         } else if (rivals_stage && req_stage_end && g_sess.role() == net::Role::Host &&
                    (rivals::is_catchup_active() || rivals::draft_state().active)) {
             g_evo_flag_refused = true;
-            clear_stage_end_flag(mode, "Rivals catch-up/draft held stage end");
+            if (mode == modes::kCiv && editor == designs::kShipEditor)
+                unwind_civ_ship_launch("Rivals catch-up/draft held Civ stage end");
+            else
+                clear_stage_end_flag(mode, "Rivals catch-up/draft held stage end");
             if (rivals::draft_state().active) {
                 LOG("evolution: Rivals stage (%s): host stage-end editor %08X held until winner draft finishes",
                     modes::mode_name(mode), editor);
@@ -1199,6 +1318,8 @@ bool SK_CDECL h_Submit(void* req)
             g_refused_mate_due = g_refused_mate_fix && mode == modes::kCell; // BUG-1265
             if (req_stage_end)
                 clear_stage_end_flag(mode, "creature.mode host refused guest stage end");
+            if (mode == modes::kCreature)
+                exit_avatar_mating_bt("creature.mode host refused guest mating");
             return false;
         } else if (cell_now) {
             g_cell_now++;
@@ -1213,8 +1334,16 @@ bool SK_CDECL h_Submit(void* req)
             feed(host_msg);
             chat_log("* " + host_msg);
         } else if (g_sess.role() == net::Role::Host) {
-            if (g_submit_later || g_submit_queued)
+            if (g_submit_later || g_submit_queued) {
+                g_evo_flag_refused = true;
+                if (req_stage_end) {
+                    if (mode == modes::kCiv && editor == designs::kShipEditor)
+                        unwind_civ_ship_launch("host repeat Civ ship request while submit queued");
+                    else if (!g_req_own_stage_end)
+                        clear_stage_end_flag(mode, "host repeat stage-end request while submit queued");
+                }
                 return false; // BUG-2020: ignore repeat clicks while the voted editor is already opening
+            }
             if (!g_vote.active) {
                 if (stage_end && own_progress::hold_stage_end(false, false)) { // BUG-1469: every player's own bar first
                     LOG("evolution: the end of the Creature stage waits until every player's own bar is full (BUG-1469)");
@@ -1237,13 +1366,25 @@ bool SK_CDECL h_Submit(void* req)
                     start_vote(req, g_name +
                                         i18n::tr(design_stage(mode) ? " wants to edit a design (" : " wants to evolve (") +
                                         modes::mode_name(mode) + ")");
+            } else {
+                // Audit #316 #3: request refused while another vote is already active; clear flags/locks set by caller.
+                g_evo_flag_refused = true;
+                if (req_stage_end) {
+                    if (mode == modes::kCiv && editor == designs::kShipEditor)
+                        unwind_civ_ship_launch("host Civ ship request refused during active vote");
+                    else if (!g_vote_stage_end)
+                        clear_stage_end_flag(mode, "host stage-end request refused during active vote");
+                }
             }
             return false; // runs when the vote is over
         } else if (req_stage_end && host_world_now() == host_world::HostWorld::Same) {
             // BUG-1085 / BUG-1749: a guest cannot change the stage alone (Creature->Tribe, Tribe->Civ, or Civ->Space)
             g_vote_stats.stage_end_guest_refused++;
             g_evo_flag_refused = true; // BUG-0920: the game sets its "editor pending" flag after this call
-            clear_stage_end_flag(mode, "guest stage-end request refused");
+            if (mode == modes::kCiv && editor == designs::kShipEditor)
+                unwind_civ_ship_launch("guest Civ ship stage-end request refused");
+            else
+                clear_stage_end_flag(mode, "guest stage-end request refused");
             if (g_vote.active) {
                 LOG("evolution: this guest's stage-end request is its I'm ready (BUG-1085)");
                 set_ready(true);
@@ -1292,8 +1433,12 @@ bool SK_CDECL h_Submit(void* req)
             LOG("evolution: this guest's own editor %08X is refused: %s (BUG-1158)", editor, why.c_str());
             feed(why);
             g_evo_flag_refused = true; // BUG-0920
-            if (req_stage_end)
-                clear_stage_end_flag(mode, "guest stage-end design editor refused");
+            if (req_stage_end) {
+                if (mode == modes::kCiv && editor == designs::kShipEditor)
+                    unwind_civ_ship_launch("guest stage-end design editor refused");
+                else
+                    clear_stage_end_flag(mode, "guest stage-end design editor refused");
+            }
             return false;
         } else if (g_own_mating_fix && mode == modes::kCreature && in_stage && host_world_now() == host_world::HostWorld::Same &&
                    guest_plays_own_creation()) {
@@ -1308,6 +1453,7 @@ bool SK_CDECL h_Submit(void* req)
             g_evo_flag_refused = true; // BUG-0920: the game sets its "editor pending" flag after this call
             g_own_editor_due = editor;
             g_own_editor_due_at = g_own_editor_due_first = H->time_seconds();
+            exit_avatar_mating_bt("Together guest mating rerouted to own editor");
             LOG("evolution: this guest plays its own creation: its mating call opens its own editor %08X (BUG-1222)", editor);
             return false;
         } else {
@@ -1567,6 +1713,7 @@ bool g_cellswitch_after_quit;    // tests (coop.cellswitch quit): h_SimMsg calls
 
 void SK_CDECL h_CellToCreature()
 {
+    parts::snapshot_cell_transition(); // Audit #316 #8: capture Cell parts_mask & leftover DNA before leaving Cell
     if (g_sess.connected() && cellsync::downed() && !g_switch_go) {
         // BUG-1685 (#2): block Cell->Creature stage advance while Knocked Out.
         feed(i18n::tr("You cannot advance to Creature Stage while knocked out!",
@@ -1596,6 +1743,7 @@ void SK_CDECL h_CellToCreature()
 // BUG-1269: History's check (the end sequence); see above
 void SK_CDECL h_CellStageEnd()
 {
+    parts::snapshot_cell_transition(); // Audit #316 #8: capture Cell parts_mask & leftover DNA before leaving Cell
     if (g_sess.connected() && cellsync::downed() && !g_end_go && !g_switch_go) {
         // BUG-1685 (#2): block Cell stage-end sequence while Knocked Out.
         feed(i18n::tr("You cannot advance to Creature Stage while knocked out!",
@@ -1842,6 +1990,7 @@ void drop_vote(const char* why)
     g_held_mate = 0;
     void* req = g_vote.request;
     uint32_t dropped_mode = g_vote.mode;
+    uint32_t dropped_editor = g_vote.editor;
     bool dropped_stage_end = g_vote_stage_end;
     g_vote = Vote{};
     g_vote_stage_end = false;
@@ -1849,8 +1998,12 @@ void drop_vote(const char* why)
     g_vote_next_stage = (uint8_t)rivals::Stage::None;
     g_vote_action = nullptr;
     g_vote_stuck_asked.clear();
-    if (dropped_stage_end)
-        clear_stage_end_flag(dropped_mode, "stage-end vote dropped");
+    if (dropped_stage_end) {
+        if (dropped_mode == modes::kCiv && dropped_editor == designs::kShipEditor)
+            unwind_civ_ship_launch("Civ stage-end ship vote dropped");
+        else
+            clear_stage_end_flag(dropped_mode, "stage-end vote dropped");
+    }
     // on purpose with editor = 0 (g_vote was reset): the guests open no own editor for a cancelled
     // vote (BUG-0234); finish_vote broadcasts with the id. Do not keep the id here.
     broadcast_vote();
@@ -2146,12 +2299,23 @@ void evo_flag_tick(double now)
     bool refused = g_evo_flag_refused;
     g_evo_flag_refused = false;
     uintptr_t f = g_evo_flag_fix ? H->sym("SporeCoop::CreatureEvolutionPending_flag") : 0;
-    if (!f || !*(uint8_t*)f || !stage_mode(game::mode_id()) || g_vote.active || g_submit_later || g_submit_queued ||
-        g_own_editor_due || g_own_editor_queued || mode_switch_pending() || now - g_editor_submitted_at < 15.0) {
+    if (!f || !*(uint8_t*)f || !stage_mode(game::mode_id())) {
         g_evo_flag_idle_since = 0;
         return;
     }
-    if (!refused) { // not the mod's own refusal: only after the state held for a second
+    if (refused) {
+        // Audit #316 #3: an explicitly refused request must clear 0x01686AF0 even if an unrelated vote or
+        // deferred own-editor is pending (only skip if an actual mode switch or queued submit is in flight).
+        if (mode_switch_pending() || g_submit_queued) {
+            g_evo_flag_idle_since = 0;
+            return;
+        }
+    } else {
+        if (g_vote.active || g_submit_later || g_submit_queued || g_own_editor_due || g_own_editor_queued ||
+            mode_switch_pending() || now - g_editor_submitted_at < 15.0) {
+            g_evo_flag_idle_since = 0;
+            return;
+        }
         if (!g_evo_flag_idle_since)
             g_evo_flag_idle_since = now;
         if (now - g_evo_flag_idle_since < 1.0)
@@ -2173,6 +2337,16 @@ double g_own_editor_last_tick = 0;
 
 void own_editor_tick(double now)
 {
+    // Audit #316 P2 #3: keep g_own_editor_dna_before synced with live Creature DNA until OnModeChange
+    // actually enters kEditor/kEdit so mid-window MSG_DNA gains before editor entry are never misclassified
+    // as part-removal refunds (+2 delta).
+    if (g_own_editor_charge_due && !g_own_editor_entered) {
+        if (g_mode == modes::kEditor || g_mode == modes::kEdit) {
+            g_own_editor_entered = true;
+        } else if (g_mode == modes::kCreature) {
+            g_own_editor_dna_before = game::dna();
+        }
+    }
     void* av = g_mode == modes::kCreature ? game::avatar() : nullptr;
     if (av != g_settle_avatar) {
         g_settle_avatar = av;
@@ -2260,6 +2434,7 @@ SESSION_STATE("core.vote_switch", nullptr,
                   coop_core::g_vote_is_action_remote = false;
                   coop_core::g_vote_is_sw_remote = false;
                   coop_core::g_vote_stuck_asked.clear();
+                  coop_core::g_own_editor_entered = false;
               },
               []() -> size_t {
                   return (coop_core::g_switch_go || coop_core::g_end_go || coop_core::g_switch_passed_at > 0) ? 1 : 0;

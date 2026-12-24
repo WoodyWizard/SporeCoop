@@ -6,11 +6,76 @@
 #include <string>
 
 #ifndef OWN_CAPTAIN_PORTABLE_ONLY
+#include "creations.h"
 #include "net/session.h"
 #include "sporekit.h"
 #endif
 
 namespace own_captain {
+
+inline constexpr bool is_ephemeral_captain_inst(uint32_t inst)
+{
+    uint32_t hi = inst & 0xFF000000u;
+    return hi == 0x7A000000u || hi == 0x7B000000u || hi == 0x7C000000u || hi == 0x7D000000u;
+}
+
+// Decide whether cEmpire::mCaptainKey should be restored during save_start() or on_session_end().
+// In Space Together, always restore non-ephemeral world captain orig_inst when cur_inst == mine_inst
+// (or whenever cur_inst is ephemeral). In unified Space Rivals, keep non-ephemeral own captains,
+// but ALWAYS restore ephemeral (0x7A..0x7D) captain keys to real_own_inst (or orig_inst fallback)
+// so session-ephemeral packages never bake into .spo saves or unmount live under cEmpire+0xC4.
+inline constexpr bool should_restore_captain_on_save_or_end(bool is_spacerivals, bool is_space_other,
+                                                            uint32_t cur_inst, uint32_t mine_inst,
+                                                            uint32_t orig_inst, uint32_t real_own_inst,
+                                                            uint32_t& out_inst)
+{
+    out_inst = 0;
+    const bool cur_eph = is_ephemeral_captain_inst(cur_inst);
+    const bool orig_ok = orig_inst != 0 && !is_ephemeral_captain_inst(orig_inst);
+    const bool real_ok = real_own_inst != 0 && !is_ephemeral_captain_inst(real_own_inst);
+    if (is_space_other) {
+        if (cur_eph && real_ok) {
+            out_inst = real_own_inst;
+            return true;
+        }
+        return false;
+    }
+    if (is_spacerivals) {
+        if (!cur_eph)
+            return false;
+        if (real_ok) {
+            out_inst = real_own_inst;
+            return true;
+        }
+        if (orig_ok) {
+            out_inst = orig_inst;
+            return true;
+        }
+        return false;
+    }
+    if (mine_inst != 0 && cur_inst == mine_inst) {
+        if (orig_ok) {
+            out_inst = orig_inst;
+            return true;
+        }
+        if (cur_eph && real_ok) {
+            out_inst = real_own_inst;
+            return true;
+        }
+        return false;
+    }
+    if (cur_eph) {
+        if (orig_ok) {
+            out_inst = orig_inst;
+            return true;
+        }
+        if (real_ok) {
+            out_inst = real_own_inst;
+            return true;
+        }
+    }
+    return false;
+}
 
 // Space modes across which own_captain state (g_epoch, g_world, g_orig, g_mine) must be preserved
 // so visiting the Space Captain Outfitter or an adventure never wipes g_orig before adoption runs.
@@ -42,6 +107,7 @@ inline constexpr bool note_overrides_mode_gates(uint32_t note) { return note != 
 #ifndef OWN_CAPTAIN_PORTABLE_ONLY
 void init(const SkHost* host, SkMod* mod, net::Session* sess);
 void tick(double now); // every frame, main thread (it acts twice a second)
+creations::Key real_own_captain_for_shadow(const creations::Key& k);
 std::string status();
 #endif
 

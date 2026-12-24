@@ -46,6 +46,9 @@ void record_civ_outcome(uint8_t player, uint8_t spec_1_based);      // 1=militar
 uint32_t player_card(uint8_t player, int stage);                    // player 0: live cPlayer card; guest: recorded card
 bool player_has_own_tribe(uint8_t player);
 void host_sync_now();
+// Audit #311 #3 + #320 #1 & #2: refresh stage consequence unlocks/passives outside frame
+// (Creature/Tribe cPlayer+0x698 cache + AbilityBar, Civ Civilization_RefreshUnlocks, Space [sg+0xC4]).
+void refresh_stage_unlocks(uint32_t mode);
 
 // BUG-1565 / GD-40 (BUG-1817): per-player one-time starting evolutionary path / Space philosophy picker for missed prior stages
 bool midgame_pick_enabled();
