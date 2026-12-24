@@ -1169,4 +1169,14 @@ inline bool is_non_hp_civ_damage_type(int dmg_type)
     return dmg_type == 0x4 || dmg_type == 0xA || dmg_type == 0xB || dmg_type == 0xE || dmg_type == 0xF ||
            dmg_type == 0x10;
 }
+
+// Pass 2 (#302 P2 #7): Only cancel mid-claim cCommodityNode (mMineState == 1) on synced Guests, NEVER on Host
+// (even during on_session_end after g_sess.leave() has cleared role() to None).
+inline bool should_cancel_guest_claiming_nodes(bool is_guest_now, bool local_play_now, bool was_synced_guest,
+                                               bool on_disconnect)
+{
+    if (is_guest_now && !local_play_now)
+        return true;
+    return on_disconnect && was_synced_guest;
+}
 } // namespace civlogic

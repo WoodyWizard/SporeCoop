@@ -649,16 +649,25 @@ static bool guest_cities(net::Reader& r) // false: the list does not fit the mes
 
 // BUG-2043: Guest receiver for spice geyser 5s capture bar, beam VFX, and hostile derrick takeover bars.
 static std::vector<game::LiveRef> g_guest_claiming_nodes;
+static bool g_was_synced_guest = false;
 LIFECYCLE_STATE(
     "civ.guest_claiming_nodes", lifecycle::kSession | lifecycle::kWorld, nullptr,
-    [] { g_guest_claiming_nodes.clear(); },
-    []() -> size_t { return g_guest_claiming_nodes.size(); });
+    [] {
+        g_guest_claiming_nodes.clear();
+        g_was_synced_guest = false;
+    },
+    []() -> size_t { return g_guest_claiming_nodes.size() + (g_was_synced_guest ? 1u : 0u); });
 
-// Pass 2 (#302 P2 #7): Cancel any Guest mid-claim spice geyser (mMineState +0x1EC == 1) via
+// Pass 2 (#302 P2 #7): Cancel any synced Guest mid-claim spice geyser (mMineState +0x1EC == 1) via
 // cCommodityNode_CancelClaiming (EP1 0x00BFE610) on save or disconnect so solo reload cannot auto-claim it.
-void guest_cancel_claiming_nodes()
+// Never cancels Host's own live geyser claims (including during on_session_end after g_sess.leave()).
+void guest_cancel_claiming_nodes(bool on_disconnect)
 {
-    if (!a_NodeCancelClaiming) {
+    bool do_cancel =
+        civlogic::should_cancel_guest_claiming_nodes(is_guest(), local_play(), g_was_synced_guest, on_disconnect);
+    if (on_disconnect)
+        g_was_synced_guest = false;
+    if (!do_cancel || !a_NodeCancelClaiming) {
         g_guest_claiming_nodes.clear();
         return;
     }
@@ -1550,6 +1559,8 @@ void guest_state(net::Reader& r)
 
 void guest_tick(double now)
 {
+    if (is_guest())
+        g_was_synced_guest = !local_play();
     guest_fire(now); // BUG-0477
     host_buildings_tick(now); // BUG-0670
     // C1 (BUG-1140): the registry's deferred list (it drops a vehicle that is gone or a mirror again)

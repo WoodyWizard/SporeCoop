@@ -296,7 +296,7 @@ static void species_save_start()
                 world = *(const skg::ResourceKey*)((const uint8_t*)pc + kCivSpeciesKey);
                 if (a_CivGetSpeciesProfile) {
                     void* sp = thiscall<void*>(a_CivGetSpeciesProfile, (void*)pc);
-                    if (sp && !IsBadReadPtr(sp, 0x510) && !IsBadReadPtr(*(void**)sp, 8))
+                    if (sp && !IsBadReadPtr(sp, 0x510))
                         world_prof = sp;
                 }
             }
@@ -308,8 +308,7 @@ static void species_save_start()
             void* sp = emp && a_emp_sp ? thiscall<void*>(a_emp_sp, emp) : nullptr;
             if (sp && !IsBadReadPtr(sp, 0x510)) {
                 world = F<skg::ResourceKey>(sp, 0x504);
-                if (!IsBadReadPtr(*(void**)sp, 8))
-                    world_prof = sp;
+                world_prof = sp;
             }
             if (!world.instance || species::is_line_key({world.instance, world.type, world.group})) {
                 creations::Key hk = creations::player_key(0, creations::kCreature);
@@ -341,11 +340,11 @@ static void species_save_start()
             if (!ours)
                 return true; // (the game's own species: the civilization's, an NPC's, a tribe member's)
             // Pass 2 (#278 #1): cSPCreatureBase::Write overwrites +0xB28 from mpSpecies (+0xB20) + 0x504 right
-            // before serializing. Swap mpSpecies (+0xB20) with balanced AddRef/Release alongside +0xB28.
+            // before serializing. cSpeciesProfile is a plain non-polymorphic struct (no vtable, no refcount;
+            // EP1 CreatureBase_SetSpeciesProfile 0x00C2245F writes [esi+0xB20] raw), so swap the raw pointer.
             void* wp = ((U*)p)->world_prof;
             void* swapped_prof = nullptr;
-            if (wp && wp != old_prof && !IsBadReadPtr(wp, 4) && !IsBadReadPtr(*(void**)wp, 8)) {
-                vcall<void>(wp, 0); // AddRef
+            if (wp && wp != old_prof && !IsBadReadPtr(wp, 0x510)) {
                 F<void*>(o, kSpeciesProfOff) = wp;
                 swapped_prof = wp;
             }
@@ -362,16 +361,9 @@ static void species_save_end()
 {
     for (auto& x : g_stripped) {
         if (game::listed(x.c, kCitizenNoun) && !IsBadReadPtr(x.c, game::kSpeciesKeyOff + 12)) {
-            if (x.swapped_prof) {
+            if (x.swapped_prof)
                 F<void*>(x.c, kSpeciesProfOff) = x.old_prof;
-                if (!IsBadReadPtr(x.swapped_prof, 4) && !IsBadReadPtr(*(void**)x.swapped_prof, 8))
-                    vcall<void>(x.swapped_prof, 1); // Release our temporary AddRef
-            }
             F<skg::ResourceKey>(x.c, game::kSpeciesKeyOff) = x.k;
-        } else if (x.swapped_prof && x.old_prof && !IsBadReadPtr(x.old_prof, 4) &&
-                   !IsBadReadPtr(*(void**)x.old_prof, 8)) {
-            // Citizen died during save, so its destructor released x.swapped_prof; release x.old_prof to match.
-            vcall<void>(x.old_prof, 1);
         }
     }
     g_stripped.clear();

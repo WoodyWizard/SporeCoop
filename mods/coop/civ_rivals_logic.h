@@ -557,6 +557,33 @@ inline bool steal_geyser_easy_protected(int difficulty, int owner_cities, int at
     return difficulty <= 0 && owner_cities <= attacker_cities;
 }
 
+// Pass 2 (#303 #4): Whether cPlayer+0x10FC/+0x1100/+0x1104 should be swapped to target_card.
+// When guest_owns is true (Guest has received its own history record), swap even when target_card == 0 so a
+// Guest with a blank/Wanderer card never inherits Host's non-zero card.
+inline bool should_swap_guest_card(bool guest_owns, uint32_t target_card, uint32_t current_card)
+{
+    if (target_card == current_card)
+        return false;
+    return guest_owns || target_card != 0u;
+}
+
+// Pass 2 (#278 #10): Apply Guest DiploDervish (SW 11) 90 s friendly floor without injecting permanent kRelDelta.
+inline float apply_diplo_dervish_floor_score(bool has_entry, double now, double until, float raw_score, float rm_floor,
+                                             float default_floor, bool* expired_out = nullptr)
+{
+    if (expired_out)
+        *expired_out = false;
+    if (!has_entry || !std::isfinite(raw_score))
+        return raw_score;
+    if (now > until) {
+        if (expired_out)
+            *expired_out = true;
+        return raw_score;
+    }
+    float floor_v = (std::isfinite(rm_floor) && rm_floor >= 1.0f) ? rm_floor : default_floor;
+    return raw_score < floor_v ? floor_v : raw_score;
+}
+
 // P1-36: Pure equivalent of SPCivComm::IsAllied (EP1 0x00CFEA90): returns true iff actor is already allied
 // (attitude >= 4) with at least one OTHER civilization (other_pol != actor_pol && other_pol != speaker_pol).
 inline bool is_allied_with_other_civ(uint32_t actor_pol, uint32_t speaker_pol,

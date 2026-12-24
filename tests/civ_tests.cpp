@@ -1396,6 +1396,16 @@ int main()
             CHECK(is_non_hp_civ_damage_type(0xF));   // Non-HP status
             CHECK(is_non_hp_civ_damage_type(0x10));  // DiploDervish duration
         }
+
+        // Pass 2 (#302 P2 #7): Mid-claim geyser cancellation runs ONLY on synced Guests, never on Host
+        {
+            CHECK(should_cancel_guest_claiming_nodes(true, false, true, false));   // Guest save
+            CHECK(!should_cancel_guest_claiming_nodes(true, true, false, false));  // Guest local_play save
+            CHECK(!should_cancel_guest_claiming_nodes(false, false, false, false));// Host save -> never cancel
+            CHECK(!should_cancel_guest_claiming_nodes(false, false, false, true)); // Host disconnect -> never cancel
+            CHECK(should_cancel_guest_claiming_nodes(false, false, true, true));   // Guest disconnect after g_sess.leave()
+            CHECK(should_cancel_guest_claiming_nodes(true, false, false, true));   // Guest disconnect while role still Client
+        }
     }
     printf(g_fail ? "civ_tests: %d FAILED\n" : "civ_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;

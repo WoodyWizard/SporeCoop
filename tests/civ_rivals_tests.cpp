@@ -1399,6 +1399,28 @@ static void test_pass2_civ_and_rivals_fixes()
     assert(steal_geyser_easy_protected(0, 2, 2));
     assert(!steal_geyser_easy_protected(0, 3, 2));
     assert(!steal_geyser_easy_protected(1, 1, 2)); // Normal difficulty not protected
+
+    // #303 #4: Guest card swap supports blank/Wanderer (0) cards when guest_owns is true
+    assert(should_swap_guest_card(true, 0u, 0x1111u));       // Guest owns blank card -> overwrite Host non-zero card
+    assert(!should_swap_guest_card(true, 0x1111u, 0x1111u)); // Same card -> no-op
+    assert(should_swap_guest_card(true, 0x2222u, 0x1111u));  // Different owned card -> swap
+    assert(!should_swap_guest_card(false, 0u, 0x1111u));     // Without guest_owns, 0 means unknown -> keep
+    assert(should_swap_guest_card(false, 0x2222u, 0x1111u)); // Non-zero card -> swap
+
+    // #278 #10: Timed Guest DiploDervish floor applies cleanly without permanent kRelDelta and expires naturally
+    {
+        bool exp = false;
+        assert(std::fabs(apply_diplo_dervish_floor_score(true, 10.0, 100.0, -6.0f, 3.5f, 3.0f, &exp) - 3.5f) < 1e-4f);
+        assert(!exp);
+        assert(std::fabs(apply_diplo_dervish_floor_score(true, 10.0, 100.0, 7.0f, 3.5f, 3.0f, &exp) - 7.0f) < 1e-4f);
+        assert(!exp);
+        assert(std::fabs(apply_diplo_dervish_floor_score(true, 10.0, 100.0, -6.0f, 0.0f, 3.0f, &exp) - 3.0f) < 1e-4f);
+        assert(!exp);
+        assert(std::fabs(apply_diplo_dervish_floor_score(true, 101.0, 100.0, -6.0f, 3.5f, 3.0f, &exp) - (-6.0f)) < 1e-4f);
+        assert(exp);
+        assert(std::fabs(apply_diplo_dervish_floor_score(false, 10.0, 100.0, -6.0f, 3.5f, 3.0f, &exp) - (-6.0f)) < 1e-4f);
+        assert(!exp);
+    }
 }
 
 int main()

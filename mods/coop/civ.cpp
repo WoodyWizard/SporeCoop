@@ -2470,7 +2470,7 @@ static void* SK_THISCALL h_PlannerSpawnVeh(void* planner, uint32_t design_id)
 static uintptr_t a_TurretRepairCost = 0;
 static uintptr_t a_CityCaptureFromTalk = 0;
 static uintptr_t a_PieMenuHideUTF = 0;
-static uintptr_t a_VehGetTarget = 0;
+uintptr_t a_VehGetTarget = 0;
 static void* city_of_building(void* b);
 
 static void hide_civ_pie_menu()
@@ -6741,7 +6741,7 @@ static void clear_coop_tables(bool restore_speed)
 
 void on_session_end()
 {
-    guest_cancel_claiming_nodes(); // pass2 (#302 P2 #7): cancel mid-claim geysers on disconnect
+    guest_cancel_claiming_nodes(true); // pass2 (#302 P2 #7): cancel Guest mid-claim geysers on disconnect (never Host)
     took_clear(); // BUG-1416
     planner_out_clear(); // BUG-1417
     g_held.clear(); // BUG-0693
