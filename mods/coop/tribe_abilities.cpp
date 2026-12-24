@@ -170,7 +170,7 @@ struct HostSocialEdge {
     uint8_t last_state = 0;
     uint8_t last_can = 0;
     uint8_t last_out = 0;
-    void* last_ss = nullptr;
+    uint32_t last_ss_idx = tribe_logic::kNoSocialSession;
 };
 static HostSocialEdge g_hsoc_riv[8];
 PLAYER_STATE(
@@ -186,7 +186,7 @@ PLAYER_STATE(
         if (id >= 8)
             return 0;
         size_t n = (g_cons_active[id].chief || g_cons_active[id].tribe) ? 1 : 0;
-        if (g_hsoc_riv[id].was_active || g_hsoc_riv[id].last_ss)
+        if (g_hsoc_riv[id].was_active || g_hsoc_riv[id].last_ss_idx != tribe_logic::kNoSocialSession)
             n++;
         for (int s = 0; s < tribe_logic::kConsAbilitySlots; s++)
             if (g_guest_cons_cd.ready_at[id][s] > 0.0)
@@ -465,6 +465,13 @@ bool host_consequence_ability(uint8_t from, int ab_type, const net::Vec3& /*pos*
                     ab_idx = -1;
             }
         }
+    }
+    // P0-13: In Together mode, if Host's Chieftain (playerTribe+0x11C) is dead/null and BT_Beastmaster isolation
+    // hook is unavailable, refuse Guest Beastmaster so cTribeUI+0x94 cannot be left populated with null +0x11C.
+    if (!rivals_on && ab_type == tribe_logic::kConsAbilityBeastmaster &&
+        (!orig_tribe_chief || game::is_dead(orig_tribe_chief)) && !beastmaster_isolated_ready()) {
+        chief = nullptr;
+        ab_idx = -1;
     }
     void* dummy_chief_slot = nullptr;
     void*& tribe_chief_slot = (temp_swap_chief && target_tribe && skg::readable(target_tribe, 0x120))
@@ -754,7 +761,7 @@ struct SessionAudioCounts {
     int maracas = 0;
     int didg = 0;
 };
-static std::unordered_map<void*, SessionAudioCounts> g_together_audio_counts;
+static std::unordered_map<uint32_t, SessionAudioCounts> g_together_audio_counts;
 static void* g_guest_bar_tribe = nullptr;
 static uint32_t g_guest_bar_tool_mask = 0xFFFFFFFFu;
 static uint32_t g_guest_bar_cell_card = 0xFFFFFFFFu;  // BUG-1857: rebuild AbilityBar when Guest cards arrive
@@ -899,6 +906,7 @@ LIFECYCLE_STATE("tribe.guest_social", lifecycle::kSession | lifecycle::kWorld, &
                 []() -> size_t { return (g_gsoc.active ? 1u : 0u) + g_together_audio_counts.size(); });
 
 struct ActiveSocialSession {
+    uint32_t ss_idx = tribe_logic::kNoSocialSession;
     uint8_t* ss = nullptr;
     void* target_tribe = nullptr;
     std::vector<GuestTribePerf> perfs;
@@ -907,9 +915,10 @@ struct ActiveSocialSession {
 static void tribe_social_send_session(double now, void* pt, uint8_t target_pid, bool rivals_on,
                                       const ActiveSocialSession* sess, HostSocialEdge& st)
 {
+    uint32_t ss_idx = sess ? sess->ss_idx : tribe_logic::kNoSocialSession;
     uint8_t* ss = sess ? sess->ss : nullptr;
     void* target_tribe = sess ? sess->target_tribe : nullptr;
-    bool active_now = ss != nullptr;
+    bool active_now = ss != nullptr && ss_idx != tribe_logic::kNoSocialSession;
     uint8_t state = active_now ? (uint8_t)std::clamp(F<int>(ss, 4), 0, 255) : 0;
     uint8_t can_play = active_now ? F<uint8_t>(ss, 0x51) : 0;
     int8_t req_inst = active_now ? (int8_t)std::clamp(F<int>(ss, 0x1DC), -1, 10) : -1;
@@ -917,11 +926,12 @@ static void tribe_social_send_session(double now, void* pt, uint8_t target_pid, 
     float progress = (ui && skg::readable(ui, 0x80)) ? F<float>(ui, 0x68) : 0.f;
     uint8_t ui_failed = (ui && skg::readable(ui, 0x80)) ? F<uint8_t>(ui, 0x7C) : 0;
     const bool use_snap = active_now && tribe_logic::should_isolate_social_session(
-                                            rivals_on, pt == player_tribe(), g_live_together_soc_ss != nullptr,
-                                            ss == g_live_together_soc_ss);
+                                            rivals_on, pt == player_tribe(),
+                                            g_live_together_soc_idx != tribe_logic::kNoSocialSession,
+                                            ss_idx == g_live_together_soc_idx);
     if (use_snap) {
-        // BUG-1644 / BUG-1863: Read this isolated session's own progress snapshot (never Host's live [ui+0x68]).
-        if (auto sit = g_social_snaps.find(ss); sit != g_social_snaps.end()) {
+        // BUG-1644 / BUG-1863 / P0-11: Read this isolated session's own progress snapshot by stable pool index.
+        if (auto sit = g_social_snaps.find(ss_idx); sit != g_social_snaps.end()) {
             progress = sit->second.progress;
             ui_failed = sit->second.failed;
         } else {
@@ -948,7 +958,7 @@ static void tribe_social_send_session(double now, void* pt, uint8_t target_pid, 
         }
     }
     bool edge = (active_now != st.was_active) || (can_play != st.last_can) || (outcome != st.last_out) ||
-                (ss != st.last_ss) ||
+                (ss_idx != st.last_ss_idx) ||
                 ((state >= tribe_logic::kSocialMeterMinOpenState) !=
                  (st.last_state >= tribe_logic::kSocialMeterMinOpenState));
     if (!active_now && !st.was_active)
@@ -959,7 +969,7 @@ static void tribe_social_send_session(double now, void* pt, uint8_t target_pid, 
     st.last_state = state;
     st.last_can = can_play;
     st.last_out = outcome;
-    st.last_ss = ss;
+    st.last_ss_idx = ss_idx;
     st.sent_at = now;
     net::Writer w;
     w.u8(tribe_logic::kAnimTribeSocial);
@@ -1018,12 +1028,14 @@ static void collect_tribe_social_sessions(void* pt, uint8_t default_owner, bool 
         uint8_t* blk = F<uint8_t*>(ai, 0x600);
         if (!blk || !skg::readable(blk, 0x1AC))
             continue;
-        uint8_t* s = skg::cdecl_call<uint8_t*>(a_SessionGet, F<int>(blk, 0x1A8));
-        if (!s || !skg::readable(s, 0x1E4))
+        uint32_t handle = F<uint32_t>(blk, 0x1A8);
+        uint32_t ss_idx = tribe_logic::social_band_index_from_handle(handle);
+        uint8_t* s = skg::cdecl_call<uint8_t*>(a_SessionGet, (int)handle);
+        if (!s || ss_idx == tribe_logic::kNoSocialSession || !skg::readable(s, 0x1E4))
             continue;
         ActiveSocialSession* slot = nullptr;
         for (auto& e : out) {
-            if (e.ss == s) {
+            if (e.ss_idx == ss_idx) {
                 slot = &e;
                 break;
             }
@@ -1031,7 +1043,7 @@ static void collect_tribe_social_sessions(void* pt, uint8_t default_owner, bool 
         if (!slot) {
             if (out.size() >= 8)
                 continue;
-            out.push_back({s, F<void*>(s, 0xC), {}});
+            out.push_back({ss_idx, s, F<void*>(s, 0xC), {}});
             slot = &out.back();
         }
         HEntry* hm = hm_of(c);
@@ -1113,16 +1125,15 @@ void tribe_social_host_tick(double now)
     std::vector<ActiveSocialSession> sessions;
     collect_tribe_social_sessions(pt, 0, false, sessions);
     if (sessions.empty()) {
-        g_live_together_soc_ss = nullptr; // BUG-1863: release primary HUD slot once all Together sessions end
+        g_live_together_soc_idx = tribe_logic::kNoSocialSession; // BUG-1863 / P0-11: release primary HUD slot
         g_together_audio_counts.clear();
     } else {
-        // BUG-1986: If a late-joining player brings a new instrument type into an active Together session
-        // (state >= 4), re-emit updated EA Snd stem counts so the new instrument joins the mix immediately.
-        std::unordered_set<void*> seen_ss;
+        // BUG-1986 / P0-11: Key Together instrument stem counts by stable pool index (ss_idx).
+        std::unordered_set<uint32_t> seen_ss;
         for (const auto& sess : sessions) {
-            if (!sess.ss || !skg::readable((const uint8_t*)sess.ss + 0x04, 4))
+            if (!sess.ss || sess.ss_idx == tribe_logic::kNoSocialSession || !skg::readable((const uint8_t*)sess.ss + 0x04, 4))
                 continue;
-            seen_ss.insert(sess.ss);
+            seen_ss.insert(sess.ss_idx);
             int state = F<int>(sess.ss, 0x04);
             if (state < 4)
                 continue;
@@ -1135,9 +1146,9 @@ void tribe_social_host_tick(double now)
                 else if (perf.tool == 6)
                     cur.didg++;
             }
-            auto it = g_together_audio_counts.find(sess.ss);
+            auto it = g_together_audio_counts.find(sess.ss_idx);
             if (it == g_together_audio_counts.end()) {
-                g_together_audio_counts[sess.ss] = cur;
+                g_together_audio_counts[sess.ss_idx] = cur;
             } else {
                 if (cur.horns > it->second.horns)
                     social_audio_emit_prop(0xE491E7A0u, (float)cur.horns);

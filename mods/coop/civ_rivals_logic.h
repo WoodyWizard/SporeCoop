@@ -2248,6 +2248,29 @@ inline bool together_guest_comm_blocked(uint32_t act)
     }
 }
 
+// P0-15: Exact UpdateHolomessiah (SPCity.cpp:16136-16169, EP1 0x00BEAD00) spherical wave cone check for Fanatical
+// Uprising (SW 5). Returns > 0.0f iff target_pos lies inside the expanding wave cap at elapsed `secs` (< 20 s).
+inline float holomessiah_wave_dot(float cx, float cy, float cz, float min_alt, float secs, float tx, float ty, float tz)
+{
+    if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(cz) || !std::isfinite(min_alt) ||
+        !std::isfinite(secs) || !std::isfinite(tx) || !std::isfinite(ty) || !std::isfinite(tz))
+        return -1.0f;
+    float inv = 1.0f / std::sqrt(cx * cx + cy * cy + cz * cz + 1e-8f);
+    float fwd_x = cx * inv, fwd_y = cy * inv, fwd_z = cz * inv;
+    float ang = secs * 0.05f * 1.5707964f;
+    float s = (1.0f - std::cos(ang)) * min_alt * 2.1f;
+    float px = cx - fwd_x * s, py = cy - fwd_y * s, pz = cz - fwd_z * s;
+    float dx = tx - px, dy = ty - py, dz = tz - pz;
+    float d = 1.0f / std::sqrt(dx * dx + dy * dy + dz * dz + 1e-8f);
+    return (dx * fwd_x + dy * fwd_y + dz * fwd_z) * d;
+}
+
+// P0-15: Whether a Fanatical Uprising (SW 5) wave tick should apply f762=1 + Swarm VFX 0xBBC37988 + ForceChange.
+inline bool holomessiah_should_affect_city(bool same_owner, bool capture_blocked, float wave_dot)
+{
+    return !same_owner && !capture_blocked && wave_dot > 0.0f;
+}
+
 // BUG-2074: Incoming NPC-initiated Civ diplomacy option-picker dialog IDs (file 0xDBF385BF) that should be
 // suppressed on Guests in Together mode (where diplomacy is Host-controlled), while preserving NPC Surrender
 // offers (0x6B6AD65E / 0xD9597CC9), City-Buy negotiation (0xE05D0481), and player-opened comm screens (0x942BFB93).

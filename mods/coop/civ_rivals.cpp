@@ -160,6 +160,8 @@ static uintptr_t a_CivSetHiredTarget = 0;
 static uintptr_t a_CivRequestTrade = 0;
 static uintptr_t a_CityRemoveTradeByPol = 0;
 static uintptr_t a_CityCaptureFromTalk = 0;
+static uintptr_t a_UpdateHolomessiah = 0; // P0-15: cCity::UpdateHolomessiah (EP1 0x00BEAD00, GOG16 0x00BEACE0 = CaptureFromTalk + 0xF00)
+static uintptr_t a_ClockElapsed_riv = 0;  // P0-15: SporeCoop::Clock_Elapsed (EP1 0x00BC3300)
 static uintptr_t a_IsAirUnlocked = 0;
 static uintptr_t a_CanBuyCity = 0;
 static uintptr_t a_CommMgrGet = 0;
@@ -216,6 +218,7 @@ static CanTargetSW_t o_CanTargetSW = nullptr;
 static LaunchGlobalSW_t o_LaunchGlobalSW = nullptr;
 static LaunchGlobalSW_t o_LaunchFanaticalFrenzy = nullptr;
 static LaunchGlobalSW_t o_LaunchGlobalMerger = nullptr;
+static LaunchGlobalSW_t o_UpdateHolomessiah = nullptr;
 static TradeDelivery_t o_TradeDelivery = nullptr;
 static CivDtor_t o_CivDtor = nullptr;
 static CivScalarDtor_t o_CivScalarDtor = nullptr;
@@ -2347,6 +2350,112 @@ static void SK_THISCALL h_LaunchFanaticalFrenzy(void* city)
     o_LaunchFanaticalFrenzy(city);
 }
 
+// P0-15: Hook cCity::UpdateHolomessiah (EP1 0x00BEAD00, GOG16 0x00BEACE0, SPCity.cpp:16129-16212).
+// During the 20 s Fanatical Uprising (SW 5) wave, vanilla iterates every city with pol != me, sets v->f762 = 1,
+// spawns Swarm VFX 0xBBC37988, and calls ForceChange every tick. On protected rival capitals / non-War cities
+// (where capture is blocked), pol != me stays true for all 20 s -> 1200 stacked Swarm VFX + f762=1 stranding.
+// Skip blocked cities cleanly during the < 20 s wave; delegate >= 20 s finish (ClearCultureState + final pass,
+// where h_CityCaptureFromTalk blocks protected cities) to vanilla.
+static void SK_THISCALL h_UpdateHolomessiah(void* caster_city)
+{
+    if (!active() || !is_host() || !caster_city || !a_ClockElapsed_riv || !a_CityCaptureFromTalk) {
+        o_UpdateHolomessiah(caster_city);
+        return;
+    }
+    // cSPTimer::IsRunning (EP1 0x00FEB920: mov al, [ecx+0x18]; ret) on caster_city + 0x770
+    if (!skg::readable((const uint8_t*)caster_city + 0x770, 0x20) || F<uint8_t>(caster_city, 0x788) == 0) {
+        o_UpdateHolomessiah(caster_city);
+        return;
+    }
+    uint64_t ticks = thiscall<uint64_t>(a_ClockElapsed_riv, (uint8_t*)caster_city + 0x770);
+    float secs = (float)ticks * 0.001f;
+    if (!std::isfinite(secs) || secs >= 20.0f) {
+        o_UpdateHolomessiah(caster_city);
+        return;
+    }
+    uint32_t me = civ::pol_of(caster_city);
+    auto cities = civ::all_cities();
+    bool any_blocked = false;
+    for (void* v : cities) {
+        if (v && civ::pol_of(v) != me && block_capture(v, me)) {
+            any_blocked = true;
+            break;
+        }
+    }
+    if (!any_blocked) {
+        o_UpdateHolomessiah(caster_city);
+        return;
+    }
+    if (!skg::readable((const uint8_t*)caster_city + kCitySpatialOff, 4))
+        return;
+    const float* cpos = vcall<const float*>((uint8_t*)caster_city + kCitySpatialOff, 0x2C / 4);
+    if (!cpos || !skg::readable(cpos, 12))
+        return;
+    float cx = cpos[0], cy = cpos[1], cz = cpos[2];
+    float min_alt = game::ground_radius({cx, cy, cz});
+    if (!std::isfinite(min_alt) || min_alt <= 1.0f)
+        min_alt = std::sqrt(cx * cx + cy * cy + cz * cz + 1e-8f);
+    void* caster_civ = skg::readable((const uint8_t*)caster_city + 0x590, 4) ? F<void*>(caster_city, 0x590) : nullptr;
+    float rgb[3] = {1.0f, 1.0f, 1.0f};
+    bool has_rgb = caster_civ && skg::readable((const uint8_t*)caster_civ + 0xC4, 12);
+    if (has_rgb) {
+        rgb[0] = F<float>(caster_civ, 0xC4);
+        rgb[1] = F<float>(caster_civ, 0xC8);
+        rgb[2] = F<float>(caster_civ, 0xCC);
+    }
+    for (void* v : cities) {
+        if (!v || !skg::readable((const uint8_t*)v + kCitySpatialOff, 4))
+            continue;
+        bool same_owner = (civ::pol_of(v) == me);
+        bool blocked = !same_owner && block_capture(v, me);
+        if (same_owner || blocked)
+            continue;
+        const float* vpos = vcall<const float*>((uint8_t*)v + kCitySpatialOff, 0x2C / 4);
+        if (!vpos || !skg::readable(vpos, 12))
+            continue;
+        float dot = civ_rivals_logic::holomessiah_wave_dot(cx, cy, cz, min_alt, secs, vpos[0], vpos[1], vpos[2]);
+        if (!civ_rivals_logic::holomessiah_should_affect_city(same_owner, blocked, dot))
+            continue;
+        if (skg::readable((const uint8_t*)v + 0x762, 1))
+            F<uint8_t>(v, 0x762) = 1;
+        uint8_t xf[0x44] = {};
+        *(uint16_t*)xf = 7; // pos | scale | rot
+        *(uint16_t*)(xf + 2) = 2;
+        float* f = (float*)(xf + 4);
+        f[0] = vpos[0];
+        f[1] = vpos[1];
+        f[2] = vpos[2];
+        f[3] = 1.0f;
+        const float* vq = vcall<const float*>((uint8_t*)v + kCitySpatialOff, 0x30 / 4);
+        if (vq && skg::readable(vq, 16)) {
+            // Verified against Spore Matrix3FromQuaternion (EP1 0x0059C190): row-vector RenderWare convention.
+            float x = vq[0], y = vq[1], z = vq[2], w = vq[3];
+            f[4] = 1.0f - 2.0f * (y * y + z * z);
+            f[5] = 2.0f * (x * y + z * w);
+            f[6] = 2.0f * (x * z - y * w);
+            f[7] = 2.0f * (x * y - z * w);
+            f[8] = 1.0f - 2.0f * (x * x + z * z);
+            f[9] = 2.0f * (y * z + x * w);
+            f[10] = 2.0f * (x * z + y * w);
+            f[11] = 2.0f * (y * z - x * w);
+            f[12] = 1.0f - 2.0f * (x * x + y * y);
+        } else {
+            f[4] = 1.0f;
+            f[8] = 1.0f;
+            f[12] = 1.0f;
+        }
+        if (void* fx = game::create_local_effect(0xBBC37988u, xf)) {
+            if (has_rgb && skg::readable(fx, 4)) {
+                void** vt = *(void***)fx;
+                if (vt && skg::readable(vt, 0x48))
+                    vcall<void>(fx, 0x44 / 4, 5, rgb, 3);
+            }
+            game::release_world_effect(fx);
+        }
+        thiscall<void>(a_CityCaptureFromTalk, v, me, 1, 0, 0);
+    }
+}
+
 static void SK_THISCALL h_LaunchGlobalMerger(void* city)
 {
     if (active()) {
@@ -3049,48 +3158,14 @@ static void host_send_npc_comm_alert(uint8_t target_pid, uint32_t npc_pol, civlo
     rivals::send_faction_to(target_pid, rivals::Stage::Civ, kSkNpcCommAlert, w);
 }
 
-static civlogic::NpcAlertKind npc_alert_kind_for_dialog(uint32_t dialog_id)
-{
-    if (dialog_id == civlogic::npc_alert_dialog_id(civlogic::NpcAlertKind::WarDeclared))
-        return civlogic::NpcAlertKind::WarDeclared;
-    if (dialog_id == civlogic::npc_alert_dialog_id(civlogic::NpcAlertKind::Peace))
-        return civlogic::NpcAlertKind::Peace;
-    if (dialog_id == civlogic::npc_alert_dialog_id(civlogic::NpcAlertKind::Allied))
-        return civlogic::NpcAlertKind::Allied;
-    if (dialog_id == civlogic::npc_alert_dialog_id(civlogic::NpcAlertKind::Hostile))
-        return civlogic::NpcAlertKind::Hostile;
-    return civlogic::NpcAlertKind::Custom;
-}
-
 static void* SK_THISCALL h_CreateCivCommEvent(void* cm, void* src, void* target, uint32_t planet_id, uint32_t file_id,
                                               uint32_t dialog_id, uint32_t priority)
 {
+    // P0-14: CreateCivCommEvent ALWAYS addresses GetPlayerCivilization() (Host); arg2 (`target`) is the discussed
+    // topic cCity* (or nullptr for civ-level dialogs), NEVER a recipient player. Do NOT suppress Host dialogs or
+    // forward Host-private/city-targeted events to Guests here; Guest NPC alerts are emitted solely from Host-side
+    // NPC-vs-Guest relation transitions (host_sync_npc_relations -> host_send_npc_comm_alert).
     void* ev = o_CreateCivCommEvent(cm, src, target, planet_id, file_id, dialog_id, priority);
-    if (g_fix_rivals_npc_comm_alerts && active() && is_host() && src && skg::readable(src, civ::kPol + 4)) {
-        uint32_t spol = civ::pol_of(src);
-        if (spol && spol != 0xFFFFFFFFu && player_of_pol(spol) < 0) {
-            civlogic::NpcAlertKind kind = npc_alert_kind_for_dialog(dialog_id);
-            if (target == nullptr) {
-                // Civ-level event with no specific city target: forward to all assigned rival guests.
-                for (uint8_t p = 1; p < kMaxPlayers; p++) {
-                    if (g_nations[p].assigned)
-                        host_send_npc_comm_alert(p, spol, kind, file_id, dialog_id);
-                }
-            } else if (target != src && skg::readable(target, civ::kPol + 4)) {
-                uint32_t tpol = civ::pol_of(target);
-                int tpid = player_of_pol(tpol);
-                if (tpid >= 1 && tpid < kMaxPlayers) {
-                    host_send_npc_comm_alert((uint8_t)tpid, spol, kind, file_id, dialog_id);
-                    // Suppress Host display cleanly in h_ShowCommEvent instead of returning nullptr here.
-                    if (ev) {
-                        if (g_suppressed_host_comm_events.size() >= 128)
-                            g_suppressed_host_comm_events.clear();
-                        g_suppressed_host_comm_events.insert(ev);
-                    }
-                }
-            }
-        }
-    }
     // BUG-2074: In Civ Together mode, suppress phantom incoming NPC diplomatic option-picker prompts
     // generated by local Guest NPC AI (declare-war requests, trade-route proposals, tribute demands, favors)
     // via h_ShowCommEvent + cCommManager_RemoveCommEventPtr, while keeping NPC Surrender / City-Buy / player talk.
@@ -4963,16 +5038,26 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
             void* npc_civ = civ_by_pol(alert.npc_pol);
             if (!npc_civ)
                 return;
-            // Trigger native flashing Civ Comm alert icon when cCommManager and active planet record are ready.
-            // Pass nullptr for arg2 (ev+0x24 is cCity*; passing cCivilization* causes type confusion at 0x00CFF0AA),
-            // then invoke ShowCommEvent so the alert actually renders instead of leaking in [cm+0x24].
-            if (a_CommMgrGet && o_CreateCivCommEvent && o_ShowCommEvent && a_GetActivePlanetRec) {
+            // P0-14: Resolve a live topic cCity* from npc_civ (never passing a cCivilization* or invalid pointer) and
+            // coerce relation-transition alerts to the safe non-$city civ greeting dialog (0x942BFB93) so DoCivCommAction
+            // can never dereference nullptr city->GetCivilization().
+            void* topic_city = nullptr;
+            auto npc_cities = civ::vec_of((uint8_t*)npc_civ + civ::kCivCities);
+            for (void* c : npc_cities) {
+                if (c && skg::readable(c, civ::kCitySpecialty + 4)) {
+                    topic_city = c;
+                    break;
+                }
+            }
+            uint32_t safe_dialog = civlogic::resolve_guest_npc_alert_dialog(
+                (civlogic::NpcAlertKind)alert.kind, alert.dialog_id, topic_city != nullptr);
+            if (safe_dialog != 0u && a_CommMgrGet && o_CreateCivCommEvent && o_ShowCommEvent && a_GetActivePlanetRec) {
                 void* cm = skg::cdecl_call<void*>(a_CommMgrGet);
                 void* prec = skg::cdecl_call<void*>(a_GetActivePlanetRec);
                 if (cm && prec && skg::readable(prec, 0x188)) {
                     uint32_t pid = a_GetPlanetID ? thiscall<uint32_t>(a_GetPlanetID, prec) : F<uint32_t>(prec, 0x184);
                     if (pid != 0) {
-                        void* ev = o_CreateCivCommEvent(cm, npc_civ, nullptr, pid, alert.file_id, alert.dialog_id, 0u);
+                        void* ev = o_CreateCivCommEvent(cm, npc_civ, topic_city, pid, alert.file_id, safe_dialog, 0u);
                         if (ev)
                             o_ShowCommEvent(cm, ev);
                     }
@@ -5484,6 +5569,18 @@ void init()
     a_CivRequestTrade = H->sym("SporeCoop::Civ_RequestTradeRoute");
     a_CityRemoveTradeByPol = H->sym("SporeCoop::City_RemoveTradeRouteByPol");
     a_CityCaptureFromTalk = H->sym("SporeCoop::cCity_CaptureFromTalk");
+    a_ClockElapsed_riv = H->sym("SporeCoop::Clock_Elapsed");
+    // P0-15: Derive cCity::UpdateHolomessiah (EP1-2024 0x00BEAD00, GOG-2016 0x00BEACE0 = cCity_CaptureFromTalk + 0xF00)
+    // verified against exact 16-byte prologue shared by both EP1-2024 and GOG-2016.
+    if (a_CityCaptureFromTalk) {
+        static constexpr uint8_t kHoloPrologue[16] = {
+            0x81, 0xEC, 0xAC, 0x00, 0x00, 0x00, 0x53, 0x8B, 0xD9, 0x56, 0x8D, 0xB3, 0x70, 0x07, 0x00, 0x00};
+        uintptr_t cand = a_CityCaptureFromTalk + 0xF00u;
+        if (skg::readable((const void*)cand, sizeof(kHoloPrologue)) &&
+            std::memcmp((const void*)cand, kHoloPrologue, sizeof(kHoloPrologue)) == 0) {
+            a_UpdateHolomessiah = cand;
+        }
+    }
     // BUG-2032: Resolve GameCiv_IsAirUnlocked (0x00CF7760) directly or via byte-verified offset from GameCiv_IsPlanetOwned (+0x30).
     a_IsAirUnlocked = H->sym("SporeCoop::GameCiv_IsAirUnlocked");
     if (!a_IsAirUnlocked) {
@@ -5521,6 +5618,8 @@ void init()
     if (a_LaunchFanaticalFrenzy)
         H->hook_create(M, (void*)a_LaunchFanaticalFrenzy, (void*)h_LaunchFanaticalFrenzy,
                        (void**)&o_LaunchFanaticalFrenzy);
+    if (a_UpdateHolomessiah) // P0-15: skip blocked cities in 20 s SW 5 wave (no Swarm VFX spam or f762=1 stranding)
+        H->hook_create(M, (void*)a_UpdateHolomessiah, (void*)h_UpdateHolomessiah, (void**)&o_UpdateHolomessiah);
     if (a_LaunchGlobalMerger)
         H->hook_create(M, (void*)a_LaunchGlobalMerger, (void*)h_LaunchGlobalMerger, (void**)&o_LaunchGlobalMerger);
     if (a_TradeDelivery)

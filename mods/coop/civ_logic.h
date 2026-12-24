@@ -959,6 +959,9 @@ enum class NpcAlertKind : uint8_t {
 };
 
 constexpr uint32_t kCivCommDialogFileID = 0xDBF385BFu;
+// P0-14: Standard civ-level non-$city diplomacy/greeting dialog in 0xDBF385BF (verified _at_00ae0000.cpp:6148
+// and _at_00bf0000.cpp:2109). Adapts to live relationship and works safely with either a valid cCity* or nullptr.
+constexpr uint32_t kCivCommGreetingDialogID = 0x942BFB93u;
 
 inline NpcAlertKind detect_npc_comm_alert(float old_rel, float new_rel)
 {
@@ -975,20 +978,56 @@ inline NpcAlertKind detect_npc_comm_alert(float old_rel, float new_rel)
     return NpcAlertKind::None;
 }
 
+// P0-14: Dialog IDs in 0xDBF385BF that require a non-null topic cCity* (for $city token or DoCivCommAction
+// city->GetCivilization() dereferences, SPCivComm.cpp:613..800). Never send these with target == nullptr.
+inline bool is_city_topic_comm_dialog(uint32_t dialog_id)
+{
+    switch (dialog_id) {
+    case 0x1583D650u: // post-action reply: hired war on $city
+    case 0x92C5EBBCu: // post-action reply: alliance joined against $city
+    case 0x16952A08u: // post-action reply: alliance against $city
+    case 0x9C22B3AEu: // post-action reply: broke alliance against $city
+    case 0x1C89B8DAu: // post-action reply: joined alliance against $city
+    case 0x1AA5BFF0u: // NPC offer to attack $city
+    case 0x18371572u: // NPC request to declare war on $city
+    case 0x2FC95198u: // tribute/hire cost prompt for $city
+    case 0x832B3AA4u: // incoming trade route proposal for $city
+    case 0xE05D0481u: // city-buy negotiation for $city
+        return true;
+    default:
+        return false;
+    }
+}
+
 inline uint32_t npc_alert_dialog_id(NpcAlertKind kind)
 {
     switch (kind) {
     case NpcAlertKind::WarDeclared:
-        return 0x92C5EBBCu;
     case NpcAlertKind::Peace:
-        return 0x16952A08u;
     case NpcAlertKind::Allied:
-        return 0x9C22B3AEu;
     case NpcAlertKind::Hostile:
-        return 0x1583D650u;
+    case NpcAlertKind::Custom:
+        return kCivCommGreetingDialogID;
+    case NpcAlertKind::None:
     default:
-        return 0x1583D650u;
+        return 0u;
     }
+}
+
+// P0-14: Resolve a safe Guest comm dialog ID for an incoming NpcCommAlertMsg.
+// Relation-transition alerts (War/Peace/Allied/Hostile) always use the civ-level greeting dialog (never legacy
+// post-action $city reply IDs); custom alerts requiring a $city topic fall back when no valid cCity* is available.
+inline uint32_t resolve_guest_npc_alert_dialog(NpcAlertKind kind, uint32_t wire_dialog_id, bool has_topic_city)
+{
+    if (kind == NpcAlertKind::None)
+        return 0u;
+    if (kind != NpcAlertKind::Custom)
+        return kCivCommGreetingDialogID;
+    if (wire_dialog_id == 0u)
+        return kCivCommGreetingDialogID;
+    if (is_city_topic_comm_dialog(wire_dialog_id) && !has_topic_city)
+        return kCivCommGreetingDialogID;
+    return wire_dialog_id;
 }
 
 struct NpcCommAlertMsg {

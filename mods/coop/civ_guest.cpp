@@ -289,18 +289,23 @@ void guest_building_hp(net::Reader& r)
 // alone did not) while a cinematic plays (its actors are the game's raw pointers, CLAUDE.md 2)
 static bool hold_removal(void* v) { return civlogic::hold_removal(planner_moves(v), movie_playing()); }
 
-// BUG-0470: the guest's mirror vehicles are the host's world, not this one's: a save of the guest's
+// BUG-0470 / P0-02: the guest's mirror vehicles are the host's world, not this one's: a save of the guest's
 // game keeps them out (savestrip writes a null reference; the civilization's vehicle lists are cleaned
 // of nulls on load, savestrip.cpp).
-// The civilizations' vehicle vector (+0xB0) and selectable vector (+0xD4, the vehicles' spatial
-// interfaces) read null entries back on load and faulted (0xBF2BF2): the mirrors leave both lists
-// while the save is written and come back on the next frame (savestrip::add_save_hooks).
+// The civilizations' vehicle vector (+0xB0), selectable vector (+0xD4, the vehicles' spatial interfaces),
+// and cCulturalTarget::mAttackers (+0x1F4, noun 0x03D5C325, SPCity.cpp:2569/16486) read null entries back on
+// load and fault unconditionally (0xBF2BF2, +0xC50, +0x508): mirrors leave all three vectors while the save
+// is written and return on the next frame (savestrip::add_save_hooks).
+constexpr uint32_t kCulturalTargetNoun = 0x03D5C325u;
+constexpr uintptr_t kCulturalAttackersOff = 0x1F4u;
 struct Took {
-    void* civ;
+    void* owner;           // cCivilization* (owner_noun == 0) or cCulturalTarget* (owner_noun == kCulturalTargetNoun)
+    uint32_t owner_noun;   // 0 = cCivilization, kCulturalTargetNoun = cCulturalTarget
+    uint32_t owner_serial; // cGameData::mID for cCulturalTarget liveness verification on save_end
     uintptr_t off;
     void* p;
-    void* v;         // the vehicle (p is its spatial interface in the selectable vector)
-    uint32_t serial; // its cGameData::mID when it was taken out
+    void* v;               // the vehicle (p is its spatial interface in 0xD4, direct cVehicle* in 0xB0 / 0x1F4)
+    uint32_t serial;       // its cGameData::mID when it was taken out
 };
 static std::vector<Took> g_took;
 // BUG-1416 (audit CIV-1): save_start runs inside the save's first write, save_end only on the next frame's
@@ -314,7 +319,7 @@ COOP_FIX_UNSAFE("civ.save_took_listed", "BUG-1416", g_took_check_fix,
                 "civ: a guest's save puts back only the mirror vehicles the game still has (one removed during the save stays out)");
 static bool g_debug_save_kill; // tests (coop.civ savekill): the next save_end first removes a taken mirror
 uint32_t g_took_back, g_took_gone, g_took_cleared;
-// BUG-1826: keep the vehicle and selectable vectors consistent with save_filter even after address reuse.
+// BUG-1826: keep the vehicle, selectable, and cultural-attacker vectors consistent with save_filter even after address reuse.
 static bool is_mirror(void* v) { return g_gvr.owns_live(v, kVehicleNoun, true); }
 static void host_buildings_keys(bool own);
 void save_start()
@@ -339,7 +344,7 @@ void save_start()
             for (void** it = b; it != e; ++it) {
                 void* v = *it ? (off == 0xB0 ? *it : (uint8_t*)*it - kVSpatial) : nullptr;
                 if (is_mirror(v))
-                    g_took.push_back({civ, off, *it, v, game::object_serial(v)});
+                    g_took.push_back({civ, 0u, 0u, off, *it, v, game::object_serial(v)});
                 else
                     *w++ = *it;
             }
@@ -347,6 +352,35 @@ void save_start()
                 *it = nullptr;
             e = w;
         }
+    // P0-02: Also walk live cCulturalTarget (noun 0x03D5C325) objects and temporarily compact stripped mirror
+    // vehicles out of mAttackers (+0x1F4, eastl::vector<AutoRefCount<cVehicle>>) so save never writes null entries.
+    game::for_each_live_object(
+        [](void* obj, uint32_t noun, void*) -> bool {
+            if (noun != kCulturalTargetNoun || !obj || !skg::readable((const uint8_t*)obj + kCulturalAttackersOff, 12))
+                return true;
+            void**& b = F<void**>(obj, kCulturalAttackersOff);
+            void**& e = F<void**>(obj, kCulturalAttackersOff + 4);
+            if (!b || e < b)
+                return true;
+            size_t cnt = (size_t)(e - b);
+            if (cnt == 0 || cnt > 256 || !skg::readable(b, cnt * sizeof(void*)))
+                return true;
+            uint32_t ct_serial = game::object_serial(obj);
+            void** w = b;
+            for (void** it = b; it != e; ++it) {
+                void* v = *it;
+                if (is_mirror(v))
+                    g_took.push_back({obj, kCulturalTargetNoun, ct_serial, kCulturalAttackersOff, v, v,
+                                      game::object_serial(v)});
+                else
+                    *w++ = *it;
+            }
+            for (void** it = w; it != e; ++it)
+                *it = nullptr;
+            e = w;
+            return true;
+        },
+        nullptr);
 }
 void save_end()
 {
@@ -368,19 +402,25 @@ void save_end()
         civs = vec_of(thiscall<void*>(a_GetAllCivs, n));
     for (auto& t : g_took) { // back at the end of the list (the capacity is the one they left)
         if (g_took_check_fix) {
-            bool civ_here = std::find(civs.begin(), civs.end(), t.civ) != civs.end();
-            bool veh_here = civ_here && exists_for_save(t.v);
-            if (!civlogic::took_goes_back(civ_here, veh_here,
+            bool owner_here = false;
+            if (t.owner_noun == kCulturalTargetNoun)
+                owner_here = game::alive(game::LiveRef{t.owner, t.owner_serial, kCulturalTargetNoun});
+            else
+                owner_here = std::find(civs.begin(), civs.end(), t.owner) != civs.end();
+            bool veh_here = owner_here && exists_for_save(t.v);
+            if (!civlogic::took_goes_back(owner_here, veh_here,
                                           veh_here && game::object_serial(t.v) == t.serial)) {
                 g_took_gone++;
                 H->log(M, SK_INFO, "civ: a mirror vehicle %p taken out for the save is gone: not put back (BUG-1416)", t.v);
                 continue;
             }
         }
-        if (!t.civ || !skg::readable((const uint8_t*)t.civ + t.off, 12))
+        if (!t.owner || !skg::readable((const uint8_t*)t.owner + t.off, 12))
             continue;
-        void**& e = F<void**>(t.civ, t.off + 4);
-        if (e < F<void**>(t.civ, t.off + 8)) {
+        void** b = F<void**>(t.owner, t.off);
+        void**& e = F<void**>(t.owner, t.off + 4);
+        void** cap = F<void**>(t.owner, t.off + 8);
+        if (b && e >= b && e < cap && std::find(b, e, t.p) == e) {
             *e++ = t.p;
             g_took_back++;
         }

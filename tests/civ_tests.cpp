@@ -1303,6 +1303,30 @@ int main()
             // Rivals mode: always overrides
             CHECK(should_override_planner_tile_with_own_design(true, 0x4E3F7777u, kShared, 1));
         }
+
+        // P0-02 & P0-14: CulturalTarget save-strip restore gate & safe Civ comm dialog classification
+        {
+            // P0-02: cCulturalTarget::mAttackers (+0x1F4) entries follow took_goes_back: restored only if both the
+            // cCulturalTarget owner and the vehicle (with matching serial) are still live on save_end.
+            CHECK(took_goes_back(true, true, true));
+            CHECK(!took_goes_back(false, true, true));  // cCulturalTarget destroyed mid-save
+            CHECK(!took_goes_back(true, false, false)); // mirror vehicle removed mid-save
+            CHECK(!took_goes_back(true, true, false));  // ABA vehicle address reuse mid-save
+
+            // P0-14: Post-action $city reply IDs and city-targeted offer IDs are recognized and never paired with null topic
+            CHECK(is_city_topic_comm_dialog(0x1583D650u));
+            CHECK(is_city_topic_comm_dialog(0x92C5EBBCu));
+            CHECK(is_city_topic_comm_dialog(0x16952A08u));
+            CHECK(is_city_topic_comm_dialog(0x9C22B3AEu));
+            CHECK(is_city_topic_comm_dialog(0x1AA5BFF0u));
+            CHECK(is_city_topic_comm_dialog(0x18371572u));
+            CHECK(!is_city_topic_comm_dialog(kCivCommGreetingDialogID));
+            CHECK(resolve_guest_npc_alert_dialog(NpcAlertKind::WarDeclared, 0x92C5EBBCu, false) == kCivCommGreetingDialogID);
+            CHECK(resolve_guest_npc_alert_dialog(NpcAlertKind::WarDeclared, 0x92C5EBBCu, true) == kCivCommGreetingDialogID);
+            CHECK(resolve_guest_npc_alert_dialog(NpcAlertKind::Custom, 0x1AA5BFF0u, false) == kCivCommGreetingDialogID);
+            CHECK(resolve_guest_npc_alert_dialog(NpcAlertKind::Custom, 0x1AA5BFF0u, true) == 0x1AA5BFF0u);
+            CHECK(resolve_guest_npc_alert_dialog(NpcAlertKind::None, 0x942BFB93u, true) == 0u);
+        }
     }
     printf(g_fail ? "civ_tests: %d FAILED\n" : "civ_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;

@@ -901,6 +901,19 @@ void host_command(uint8_t from, net::Reader& r)
         g_last_cmd += tgt.kind == 1 && g_host.members.has(tgt.id) ? " rejected: the target is gone (BUG-1053)" : " rejected: no such target here";
         return; // the object is gone on the host
     }
+    // P0-12: Gate Action 26 (social performance) on non-null sender_tribe+0x11C (mpLeader) so CommunityApproach::Start
+    // (NULL+0xC0) and SOCIAL_BAND_PLAY_Tick (NULL+0xB20) cannot crash Host when Chieftain is dead/respawning.
+    if (kind == CMD_ACTION && action == 26) {
+        const bool has_leader = sender_tribe && skg::readable((const uint8_t*)sender_tribe + 0x11C, 4) &&
+                                F<void*>(sender_tribe, 0x11C) != nullptr;
+        if (!tribe_logic::can_dispatch_social_action(has_leader)) {
+            g_cmds_rejected++;
+            g_last_cmd += " rejected: tribe has no chieftain (+0x11C null, P0-12)";
+            H->log(M, SK_WARN, "tribe: rejected player %u social order (action 26): tribe %p has null +0x11C (P0-12)",
+                   from, sender_tribe);
+            return;
+        }
+    }
     // BUG-1986: In Tribe Together, merge Action 26 (socialize) into an existing active SocialSession on the same
     // enemy tribe so Host and Guest villagers always join ONE shared performance regardless of which villager they clicked.
     if (kind == CMD_ACTION && action == 26 && target && !rivals_on) {

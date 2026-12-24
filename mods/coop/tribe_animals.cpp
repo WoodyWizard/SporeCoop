@@ -122,7 +122,7 @@ LIFECYCLE_STATE(
         // BUG-1998: LIFECYCLE_STATE resets must stay pure mod state (no game calls; may run inside g_sess.update()
         // or after world teardown). Live trap proxies are destroyed in on_session_end() (needs_game = true, order -50).
         g_social_snaps.clear();
-        g_live_together_soc_ss = nullptr;
+        g_live_together_soc_idx = tribe_logic::kNoSocialSession;
         g_trap_owners.clear();
         g_guest_trap_proxies.clear();
         g_recent_fireworks.clear();
@@ -288,13 +288,17 @@ static int SK_CDECL h_BTBundleNodeTick(void* c, uint32_t a1, uint32_t a2, uint32
     return o_BTBundleNodeTick(c, a1, a2, a3, a4, a5);
 }
 
+// P0-13: cCreatureBase::ReselectBT (EP1-2024 0x00C04440, GOG-2016 0x00C04400 = Citizen_BTTerminate - 0x90C0),
+// called at EP1 0x00CDF884 inside cTribeModeStrategy::HandleSimulationUpdate Beastmaster expiry cleanup.
+static uintptr_t a_ReselectBT = 0;
+
 static void unenchant_beastmaster_animal(void* a, void* guest_tribe)
 {
     if (!a || !game::listed(a, 0x18EB45Eu) || !skg::readable(a, 0xE40))
         return;
     if (F<uint8_t>(a, 0x135) == 0 || game::is_dead(a))
         return;
-    // Replicate cTribeUI::Update (0x00CDF840..0x00CDF8C1) expiry cleanup.
+    // Replicate cTribeModeStrategy::HandleSimulationUpdate (EP1 0x00CDF840..0x00CDF8A9) expiry cleanup.
     if (a_BTTerminate)
         skg::cdecl_call<void>(a_BTTerminate, a);
     bool is_dom_flag = skg::readable((const uint8_t*)a + 0xB65, 1) && F<uint8_t>(a, 0xB65) != 0;
@@ -306,6 +310,8 @@ static void unenchant_beastmaster_animal(void* a, void* guest_tribe)
     if (!is_dom_flag && (!dom_h || ah != dom_h))
         game::set_political_id(a, 0xFFFFFFFFu);
     F<uint32_t>(a, 0xB58) &= ~0x4000u;
+    if (a_ReselectBT)
+        thiscall<void>(a_ReselectBT, a);
     F<int>(a, 0xE3C) = -1;
     game::idle_refresh(a, true);
     game::stop_effect(a, 0x0ADFF412u);
@@ -313,15 +319,23 @@ static void unenchant_beastmaster_animal(void* a, void* guest_tribe)
 
 static BTCallback_t o_BTBeastmaster = nullptr;
 static uintptr_t a_TribeUIGet_early = 0;
+bool beastmaster_isolated_ready() { return o_BTBeastmaster != nullptr && a_TribeUIGet_early != 0; }
+
 static int SK_CDECL h_BTBeastmaster(void* c, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5)
 {
-    // BUG-1643 / BUG-1716: Isolate Guest Beastmaster enchanted animal vector (TribeUI+0x94) and timer (+0x1A0)
-    // from Host's list under an RAII/lend-ledger guard and enforce the native 4-animal cap per owner.
-    if (!is_host() || !tribe_rivals::active() || !is_citizen(c) || !a_TribeUIGet_early)
+    // BUG-1643 / BUG-1716 / P0-13: Isolate Guest Beastmaster enchanted animal vector (TribeUI+0x94) and timer (+0x1A0)
+    // in both Tribe Rivals and Tribe Together so Guest casts never leave cTribeUI+0x94 non-empty while Host's
+    // playerTribe+0x11C is null/dead (cTribeModeStrategy::HandleSimulationUpdate NULL+0xB5E crash) and enforce the
+    // native 4-animal cap per owner.
+    if (!is_host() || !active() || !is_citizen(c) || !a_TribeUIGet_early)
         return o_BTBeastmaster(c, a1, a2, a3, a4, a5);
+    const bool rivals_on = tribe_rivals::active();
     void* ct = skg::readable((const uint8_t*)c + kOwnerTribeOff, 4) ? F<void*>(c, kOwnerTribeOff) : nullptr;
-    uint8_t owner = ct ? tribe_rivals::owner_of_tribe(ct) : 0xFF;
-    if (owner == 0 || owner >= 8)
+    uint8_t owner = rivals_on ? (ct ? tribe_rivals::owner_of_tribe(ct) : 0xFF) : owner_of(c);
+    void* pt = player_tribe();
+    void* pt_leader = (pt && skg::readable((const uint8_t*)pt + 0x11C, 4)) ? F<void*>(pt, 0x11C) : nullptr;
+    bool pt_leader_live = pt_leader && game::listed(pt_leader, kMemberNoun) && !game::is_dead(pt_leader);
+    if (!tribe_logic::should_isolate_beastmaster(true, rivals_on, owner, pt_leader_live))
         return o_BTBeastmaster(c, a1, a2, a3, a4, a5);
     void* ui = skg::cdecl_call<void*>(a_TribeUIGet_early);
     if (!ui || !skg::readable((const uint8_t*)ui + 0x94, 12) || !skg::readable((const uint8_t*)ui + 0x1A0, 4))
@@ -363,8 +377,9 @@ static int SK_CDECL h_BTBeastmaster(void* c, uint32_t a1, uint32_t a2, uint32_t 
 
     int r = 0;
     {
-        ScopedTribePtr pt_guard(g_spoof_get_player_tribe, ct, true, "tribe.bm_pt");
-        ScopedTribePtr own_guard(g_spoof_player_tribe, ct, true, "tribe.bm_own");
+        const bool spoof_rivals = rivals_on && ct && ct != pt;
+        ScopedTribePtr pt_guard(g_spoof_get_player_tribe, ct, spoof_rivals, "tribe.bm_pt");
+        ScopedTribePtr own_guard(g_spoof_player_tribe, ct, spoof_rivals, "tribe.bm_own");
         r = o_BTBeastmaster(c, a1, a2, a3, a4, a5);
     }
 
@@ -811,9 +826,14 @@ static void flush_bm_unenchant_task(void*)
         if (game::alive(cref))
             game::stop_effect(cref.p, 0x1D491515u);
     }
-    // If cTribeUI+0x94 is currently empty and already has capacity, hand non-domesticated animals to Spore's
-    // native cTribeUI::Update expiry pass (which also calls ReselectBT 0x00C04440); otherwise un-enchant directly.
-    void* ui = a_TribeUIGet_early ? skg::cdecl_call<void*>(a_TribeUIGet_early) : nullptr;
+    // P0-13: Only use the cTribeUI+0x94 expiry fast-path when Host's player_tribe()+0x11C (mpLeader) is non-null and
+    // live, because cTribeModeStrategy::HandleSimulationUpdate dereferences mpLeader (+0xB5E / vcall) unconditionally
+    // whenever cTribeUI+0x94 is non-empty. Otherwise fall back directly to unenchant_beastmaster_animal + ReselectBT.
+    void* pt = player_tribe();
+    void* pt_leader = (pt && skg::readable((const uint8_t*)pt + 0x11C, 4)) ? F<void*>(pt, 0x11C) : nullptr;
+    bool pt_leader_live = pt_leader && game::listed(pt_leader, kMemberNoun) && !game::is_dead(pt_leader) &&
+                          skg::readable(pt_leader, 0xB60);
+    void* ui = (pt_leader_live && a_TribeUIGet_early) ? skg::cdecl_call<void*>(a_TribeUIGet_early) : nullptr;
     void** vec_b = (ui && skg::readable((const uint8_t*)ui + 0x94, 12) && skg::readable((const uint8_t*)ui + 0x1A0, 4))
                        ? F<void**>(ui, 0x94)
                        : nullptr;
@@ -826,7 +846,8 @@ static void flush_bm_unenchant_task(void*)
         if (!game::alive(aref) || game::is_dead(aref.p))
             continue;
         bool is_dom = skg::readable((const uint8_t*)aref.p + 0xB65, 1) && F<uint8_t>(aref.p, 0xB65) != 0;
-        if (!is_dom && ui_pushed < ui_cap && vtable_ok(aref.p, 0x08)) {
+        if (tribe_logic::should_use_tribe_ui_bm_expiry(pt_leader_live, ui_pushed, ui_cap, is_dom) &&
+            vtable_ok(aref.p, 0x08)) {
             vcall<void>(aref.p, 0); // AddRef for intrusive_ptr in cTribeUI+0x94
             vec_b[ui_pushed++] = aref.p;
         } else {
@@ -842,7 +863,7 @@ static void flush_bm_unenchant_task(void*)
 
 void beastmaster_host_tick(double now)
 {
-    if (!is_host() || !active() || !tribe_rivals::active())
+    if (!is_host() || !active())
         return;
     bool queued_any = false;
     for (size_t owner = 1; owner < 8; owner++) {
@@ -1071,6 +1092,18 @@ void animals_init()
 void animals_coop_init()
 {
     a_SetupDomHerd = H->sym("SporeCoop::cTribe_SetupDomesticatedHerd"); // BUG-1642 / BUG-1660
+    // P0-13: Derive cCreatureBase::ReselectBT (EP1-2024 0x00C04440, GOG-2016 0x00C04400 = Citizen_BTTerminate - 0x90C0)
+    // verified against exact 24-byte prologue shared by both EP1-2024 and GOG-2016.
+    if (a_BTTerminate > 0x90C0u) {
+        static constexpr uint8_t kReselectPrologue[24] = {
+            0x56, 0x8B, 0xF1, 0x8B, 0x46, 0x58, 0x8B, 0x50, 0x14, 0x8D, 0x4E, 0x58,
+            0x6A, 0x01, 0xFF, 0xD2, 0x8B, 0x86, 0x58, 0x0B, 0x00, 0x00, 0x8B, 0xC8};
+        uintptr_t cand = a_BTTerminate - 0x90C0u;
+        if (skg::readable((const void*)cand, sizeof(kReselectPrologue)) &&
+            std::memcmp((const void*)cand, kReselectPrologue, sizeof(kReselectPrologue)) == 0) {
+            a_ReselectBT = cand;
+        }
+    }
     a_SpecRelMgrGet_ani = H->sym("Simulator::cSpeciesRelationshipManager::Get"); // BUG-2042
     a_SpecRelRecord_ani = H->sym("SporeCoop::SpeciesRelationMap_Record"); // BUG-2042
     a_BundleMgrGet = H->sym("Simulator::cBundleManager::Get");          // BUG-1661
