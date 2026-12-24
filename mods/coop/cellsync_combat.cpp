@@ -11,7 +11,8 @@
 namespace cellsync {
 bool is_pvp_puppet_damageable(uint8_t* c);
 bool mirror_cloud_owner(uint32_t hidx, uint8_t* out_owner);
-void rivals_report_pvp_kill(uint8_t killer, const net::Vec3& pos, float scale, int victim_level);
+void rivals_report_pvp_kill(uint8_t killer, const net::Vec3& pos, float scale, int victim_level, uint8_t cause = 0);
+int rivals_reported_food(uint8_t id);
 void rivals_hint_declare_war(int target_id);
 bool rivals_wscale_puppet_unsafe(uint8_t* pup);
 bool rivals_peer_scale_diverged(uint8_t peer_id, float peer_scale_override = 0.f);
@@ -22,20 +23,28 @@ void note_guest_local_break(uint8_t* c);
 bool cell_singletons_ready();
 }
 
-// BUG-0899: Cell_IsDamageable (0xE52940, custom ESI = cell*, bool in AL) rejects puppets because they share the
-// avatar's resource (ai.type == 0) while having idx != avatar_idx. When Cell friendly fire is on, allow live
-// partner puppets to pass IsDamageable so the game's own jaw/spike/electric combat runs against them.
+// BUG-0899 & VA-P1-09: Cell_IsDamageable (0xE52940, custom ESI = cell*, bool in AL) rejects puppets because they
+// share the avatar's resource (ai.type == 0) while having idx != avatar_idx. Scope the puppet override strictly
+// to local avatar PvP paths (h_Pair, h_ExecInter, h_Bite, h_Spike, h_Zap, avatar StepAI) via a callguard depth
+// counter so NPC electric cells (sFindZapTargets 0xE690C6) and AI targeting (0xE71052) never zap War/FF puppets.
 extern "C" {
-uint8_t cell_ff_damageable_on = 0;
+int cell_ff_damageable_depth = 0;
 void* cell_o_IsDamageable = nullptr;
 bool __cdecl cell_puppet_damageable(uint8_t* c) { return cellsync::is_pvp_puppet_damageable(c); }
+void __cdecl cell_ff_scope_enter() { cell_ff_damageable_depth++; }
+void __cdecl cell_ff_scope_exit()
+{
+    if (cell_ff_damageable_depth > 0)
+        cell_ff_damageable_depth--;
+}
 void cell_h_IsDamageable();
 }
+CALL_GUARD_DEPTH("cell.ff_damageable_depth", cell_ff_damageable_depth);
 __asm__(".text\n"
         ".globl _cell_h_IsDamageable\n"
         "_cell_h_IsDamageable:\n"
-        "  cmpb $0, _cell_ff_damageable_on\n"
-        "  je 1f\n"
+        "  cmpl $0, _cell_ff_damageable_depth\n"
+        "  jle 1f\n"
         "  pushl %ecx\n"
         "  pushl %edx\n"
         "  pushl %esi\n"
@@ -331,13 +340,15 @@ bool can_pvp_any()
 
 void cell_ff_sync_flag()
 {
-    cell_ff_damageable_on = (can_pvp_any() && in_cell() && C.sess && C.sess->connected()) ? 1 : 0;
+    // VA-P1-09: never enable cell_ff_damageable_depth globally; clear any stray depth outside Cell.
+    if (!in_cell() || !C.sess || !C.sess->connected())
+        cell_ff_damageable_depth = 0;
 }
 
 void pvp_reset()
 {
     memset(g_pvp_last_hit, 0, sizeof g_pvp_last_hit);
-    cell_ff_damageable_on = 0;
+    cell_ff_damageable_depth = 0;
 }
 
 void cell_ff_install_hook()
@@ -456,6 +467,10 @@ static bool our_avatar_cloud(uint8_t* maker)
 }
 void SK_CDECL h_Cloud(uint8_t* maker, int size, void* at)
 {
+    // VA-P1-08: Host mirrors already replicate Host NPC poison clouds via MSG_CELL_STATE; never let a Guest
+    // mirror spawn unmirrored local poison clouds that kill other mirrors or emit bogus ACT_KILL packets.
+    if (in_cell() && is_guest() && !g_solo && maker && g_host_of.count(F<uint32_t>(maker, 0)))
+        return;
     if (g_test_no_own_cloud && in_cell() && maker && maker == avatar() && !modes::cell_is_puppet(maker)) {
         // (puppet_poison lends a partner's puppet the avatar index for its step: that cloud is the partner's)
         g_n.own_clouds_held++;
@@ -526,6 +541,9 @@ uintptr_t a_Zap;
 // puppet cell, lab 20261118-102744; docs/re/cell.md#cell-partner-attack-anim)
 void SK_CDECL h_Zap(uint8_t* att, uint32_t a2, uint32_t* first)
 {
+    // VA-P1-08: Guest mirrors must not run local electric chain zaps against other mirrors.
+    if (in_cell() && is_guest() && !g_solo && att && g_host_of.count(F<uint32_t>(att, 0)))
+        return;
     if (in_cell() && att && modes::cell_is_puppet(att))
         g_n.puppet_zaps++;
     if (in_cell() && att && att == avatar())
@@ -585,7 +603,12 @@ void SK_CDECL h_Zap(uint8_t* att, uint32_t a2, uint32_t* first)
             F<uint8_t>(pc, kInvuln) = 0;
         }
     }
-    o_Zap(att, a2, first);
+    if (track_puppets) {
+        callguard::Depth ff_scope(cell_ff_damageable_depth);
+        o_Zap(att, a2, first);
+    } else {
+        o_Zap(att, a2, first);
+    }
     if (av_before && avatar() == av_before && F<int>(av_before, kHp) < av_hp_before)
         note_avatar_hurt(); // BUG-1807 (GD-25)
     for (auto& [c, hp] : around) {
@@ -825,8 +848,10 @@ bool SK_CDECL h_DamageCell(uint8_t* victim, uint8_t* attacker, const float* dir,
         }
         if (rivals_poison_pvp && was_alive &&
             (F<int>(victim, kHp) <= 0 || F<uint8_t>(victim, kDying) || F<uint8_t>(victim, kDead))) {
-            // BUG-1552: lethal war poison cloud kill drops 3 physical meat chunks and records kill like bite/spike/electric
-            rivals_report_pvp_kill(rivals_poison_owner, death_pos, death_scale, death_lvl);
+            // BUG-1552 & Pass 2C P2 #4: lethal war poison cloud kill drops 3 physical meat chunks and records kill
+            // with explicit poison cause so Host accepts Guest-vs-Guest poison kills even in Editor / scale-solo.
+            rivals_report_pvp_kill(rivals_poison_owner, death_pos, death_scale, death_lvl,
+                                   cell_rivals_logic::kPvpKillCausePoison);
         }
         if (lost > 0 && is_guest() && attacker) {
             // a mirror bit us: on the host that NPC only touched our puppet (no bite there), so it
@@ -962,7 +987,9 @@ bool SK_CDECL h_KillCell(uint8_t* c, uint32_t killer, void* res, bool by_player,
         // creature lived on. The host kills it; its death and loot come back with the state.
         g_n.mirror_kills++;
         g_destroy_callers[((uintptr_t)__builtin_return_address(0) - H->rebase(0)) | 0x20000000u]++;
-        if (!F<uint8_t>(c, kDying) && !F<uint8_t>(c, kDead)) {
+        // VA-P1-08: only relay ACT_KILL when our own avatar/player caused the mirror's death.
+        if (cell_logic::should_send_mirror_kill(by_player, killer, avatar_idx(), F<uint8_t>(c, kDying) != 0,
+                                                F<uint8_t>(c, kDead) != 0)) {
             if (kill_send_first(hidx, H->time_seconds())) {
                 send_act(hidx, ACT_KILL, (uint8_t)type, 0, false);
                 g_n.kills_sent++;
@@ -1360,10 +1387,12 @@ void SK_CDECL h_ExecInter(uint32_t* in, float dt)
                 memcpy(normal, in + 9, sizeof normal);
                 send_cell_interact((uint8_t)in[2], it->second, in[3], in[4], hit_pos, normal);
             }
-            if (in[2] == 0x06u) {
-                uint8_t* av = avatar();
-                if (av && cell_singletons_ready() && a_CellPlayAnim && F<uint32_t>(av, 0x248))
-                    skg::cdecl_call<float>(a_CellPlayAnim, av, 0, 0x1C, F<int>(av, 0x1B0));
+            if (cell_logic::should_downgrade_guest_mirror_interact(in[2])) {
+                if (in[2] == 0x06u) {
+                    uint8_t* av = avatar();
+                    if (av && cell_singletons_ready() && a_CellPlayAnim && F<uint32_t>(av, 0x248))
+                        skg::cdecl_call<float>(a_CellPlayAnim, av, 0, 0x1C, F<int>(av, 0x1B0));
+                }
                 uint32_t k = in[2];
                 in[2] = 1;
                 o_ExecInter(in, dt);
@@ -1372,7 +1401,7 @@ void SK_CDECL h_ExecInter(uint32_t* in, float dt)
             }
         }
     }
-    // P0-07: downgrade swallow / proboscis interactions on puppets and partner mate copies to plain
+    // P0-07 & VA-P1-11: downgrade swallow / proboscis interactions on puppets and partner mate copies to plain
     // contact push (1) so sAttach (+0x168/+0x36C/+0x370) never glue-locks them.
     if (in && in_cell() && in[2] != 1) {
         uint8_t* att = modes::cell_at(in[0]);
@@ -1384,12 +1413,16 @@ void SK_CDECL h_ExecInter(uint32_t* in, float dt)
         if (cell_logic::should_downgrade_attach_inter(in[2], att_puppet, att_mate, vic_puppet, vic_mate)) {
             if (vic_mate)
                 mate_copy_refuse(vic);
-            if (vic_puppet && (in[2] == 9u || in[2] == 10u) && att == avatar() && !g_downed && C.puppet_owner) {
+            if (vic_puppet &&
+                (in[2] == 9u || in[2] == 10u || in[2] == 11u || in[2] == 12u || in[2] == 13u) &&
+                att == avatar() && !g_downed && C.puppet_owner) {
                 int vo = C.puppet_owner(vic);
                 if (vo >= 0) {
-                    if (can_pvp_hurt(vo))
-                        send_pvp_hit(vo, 2, 4);
-                    else if (rivals_active())
+                    if (can_pvp_hurt(vo)) {
+                        const bool is_prob = (in[2] == 11u || in[2] == 12u || in[2] == 13u);
+                        int dmg = is_prob ? (a_GetDamage ? skg::cdecl_call<int>(a_GetDamage, att, vic) : 1) : 2;
+                        send_pvp_hit(vo, dmg, is_prob ? 6 : 4);
+                    } else if (rivals_active())
                         rivals_hint_declare_war(vo);
                 }
             }
@@ -1421,6 +1454,15 @@ void SK_CDECL h_ExecInter(uint32_t* in, float dt)
             in[2] = 1;
             o_ExecInter(in, dt);
             in[2] = k;
+            return;
+        }
+    }
+    // VA-P1-09: scope Cell_IsDamageable puppet override only when our avatar interacts with a damageable War/FF puppet.
+    if (in && in_cell() && avatar() && in[0] == avatar_idx()) {
+        uint8_t* vic = modes::cell_at(in[1]);
+        if (vic && is_pvp_puppet_damageable(vic)) {
+            callguard::Depth ff_scope(cell_ff_damageable_depth);
+            o_ExecInter(in, dt);
             return;
         }
     }
@@ -1482,7 +1524,11 @@ std::vector<std::pair<double, std::function<void()>>> g_food_q;
 bool in_cell();
 void food_in_step(std::function<void()> f)
 {
-    if (!g_fix_food_in_step || !in_cell()) {
+    if (!in_cell()) {
+        f();
+        return;
+    }
+    if (!g_fix_food_in_step && avatar()) {
         f();
         return;
     }
@@ -1491,12 +1537,12 @@ void food_in_step(std::function<void()> f)
 double g_test_food_hold_until; // tests (BUG-1431): no drain until then, as while the host's cell step does not run
 void food_drain(bool late_only)
 {
-    if (g_food_q.empty())
-        return;
-    double now = H->time_seconds();
-    if (now < g_test_food_hold_until)
-        return;
-    if (late_only && now - g_food_q.front().first < 0.5)
+    // VA-P0-05: AddFoodPoints (EP1 0x00E7CE10) crashes +60.4 MB OOB when mAvatarCellIndex == 0.
+    // Hold deferred food lambdas in g_food_q until in_cell() && avatar() != nullptr.
+    const double now = H ? H->time_seconds() : 0.0;
+    const double front_at = g_food_q.empty() ? 0.0 : g_food_q.front().first;
+    if (!cell_logic::can_drain_food_queue(in_cell(), avatar() != nullptr, g_food_q.empty(), now,
+                                          g_test_food_hold_until, late_only, front_at))
         return;
     auto q = std::move(g_food_q);
     g_food_q.clear();
@@ -1505,6 +1551,9 @@ void food_drain(bool late_only)
 }
 void SK_CDECL h_AddFood(int amount, bool plant)
 {
+    // VA-P0-05: refuse AddFoodPoints when in Cell without a live avatar (mAvatarCellIndex == 0).
+    if (in_cell() && !avatar())
+        return;
     // BUG-1469 (own progress, cell.level_together): an own meal over the next level line while a partner is still below
     // it waits (banked) until that partner gets there (the one pool is populated at the host's level); the network's
     // totals, the released bank and the test setups come with the food guard or the bypass
@@ -1714,8 +1763,53 @@ bool SK_CDECL h_Bite(uint32_t att, uint32_t vic, void* p, void* d, int x, float 
             return false;
         }
         g_n.bite_events++;
+        // VA-P1-09: scope Cell_IsDamageable puppet override strictly to our avatar biting a War/FF puppet.
+        uint8_t* vc = modes::cell_at(vic);
+        if (vc && is_pvp_puppet_damageable(vc)) {
+            callguard::Depth ff_scope(cell_ff_damageable_depth);
+            return o_Bite(att, vic, p, d, x, dt);
+        }
     }
     return o_Bite(att, vic, p, d, x, dt);
+}
+
+// VA-P1-09: Spike (verified EP1 0x00E7B280, Event 4 callback, cdecl bool(void* msg, float dt),
+// att = *(u32*)(msg+0x28), vic = *(u32*)(msg+0x2C)). Scope Cell_IsDamageable puppet override strictly
+// to our avatar spiking a War/FF puppet (and block downed avatar spikes).
+Spike_t o_Spike;
+bool SK_CDECL h_Spike(uint8_t* msg, float dt)
+{
+    if (!o_Spike)
+        return false;
+    if (in_cell() && msg && skg::readable(msg + 0x28, 8)) {
+        const uint32_t att = F<uint32_t>(msg, 0x28);
+        const uint32_t vic = F<uint32_t>(msg, 0x2C);
+        if (att == avatar_idx()) {
+            if (g_downed) {
+                g_n.ko_bites_blocked++;
+                return false;
+            }
+            uint8_t* vc = modes::cell_at(vic);
+            if (vc && is_pvp_puppet_damageable(vc)) {
+                callguard::Depth ff_scope(cell_ff_damageable_depth);
+                return o_Spike(msg, dt);
+            }
+        }
+    }
+    return o_Spike(msg, dt);
+}
+
+// VA-P2-03: sCreateLeakAttachment (verified EP1 0x00E76AF0, cdecl u32(cell* vic, const float* pos, u32 src_lvl,
+// void* res1b, int attach_idx)). Suppress unmirrored local 0x1B leak attachments on Guest Host mirrors;
+// Host spawns the authoritative synced leak attachment in guest_attack below.
+CreateLeakAttachment_t o_CreateLeakAttachment;
+uint32_t SK_CDECL h_CreateLeakAttachment(uint8_t* vic, const float* pos, uint32_t src_lvl, void* res, int attach_idx)
+{
+    if (!o_CreateLeakAttachment)
+        return 0;
+    if (in_cell() && is_guest() && !g_solo && vic && skg::readable(vic, 4) && g_host_of.count(F<uint32_t>(vic, 0)))
+        return 0;
+    return o_CreateLeakAttachment(vic, pos, src_lvl, res, attach_idx);
 }
 
 // BUG-0714 (class BUG-0428): the host applied a guest's bites by hand: a copy of DamageCell's gate and
@@ -1776,6 +1870,28 @@ bool guest_attack(uint32_t from, uint8_t* c, uint8_t* pc, int dmg, int t, bool l
     g_guest_attack_types[(lethal ? 4 : t) & 7]++;
     bool died = F<uint8_t>(c, kDying) || F<uint8_t>(c, kDead) || F<int>(c, kHp) <= 0;
     bool hurt = died || F<int>(c, kHp) < hp0;
+    // VA-P2-03: Host guest_attack calls DamageCell directly for non-lethal bites (4) & spikes (5), skipping
+    // Bite/Spike's ScaleDiff >= 3 -> sCreateLeakAttachment(c, at, LevelOfFood(food), GetSpecialRes(0x1B), -1) path.
+    if (o_CreateLeakAttachment && a_GetSpecialRes && a_LevelOfFood && S()) {
+        int remote_lvl = remote_level_for((uint8_t)from);
+        int sdiff = (remote_lvl >= 0)
+                        ? cell_logic::scale_diff_levels(remote_lvl, F<int>(c, kLevel))
+                        : (a_ScaleDiff ? skg::cdecl_call<int>(a_ScaleDiff, pc, c)
+                                       : cell_logic::scale_diff_levels(F<int>(pc, kLevel), F<int>(c, kLevel)));
+        if (cell_logic::should_spawn_epic_leak(lethal, hurt, died, t, sdiff)) {
+            int food = F<int32_t>(S(), 0x1C);
+            if (rivals_active() && from < 8) {
+                int rf = rivals_reported_food((uint8_t)from);
+                if (rf >= 0)
+                    food = rf;
+            }
+            using LevelOfFood_t = uint32_t(__fastcall*)(int, int);
+            uint32_t src_lvl = ((LevelOfFood_t)a_LevelOfFood)(0, std::clamp(food, 0, 1000));
+            void* res1b = skg::cdecl_call<void*>(a_GetSpecialRes, 0x1B);
+            if (res1b)
+                o_CreateLeakAttachment(c, at, src_lvl, res1b, -1);
+        }
+    }
     g_n.guest_attacks_spared += !hurt;
     g_n.guest_attack_kills += died;
     trace::ev("bite", hurt ? "applied" : "spared", "from %u c%u (%s) dmg=%d type=%d%s through the game: hp %d -> %d%s anim=%X", from,
@@ -1812,7 +1928,10 @@ void SK_CDECL h_Pair(uint8_t* a, uint8_t* b, float dt)
             }
             F<uint8_t>(pup, kInvuln) = 0;
             own_probe("before a collision", pup);
-            o_Pair(a, b, dt);
+            {
+                callguard::Depth ff_scope(cell_ff_damageable_depth);
+                o_Pair(a, b, dt);
+            }
             F<uint8_t>(pup, kInvuln) = saved_invuln;
             F<int>(pup, kHp) = saved_hp;
             F<uint8_t>(pup, kDead) = 0;

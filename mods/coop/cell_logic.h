@@ -726,11 +726,19 @@ inline int clamp_spent(int spent, int dna_for_food, bool fix)
 // Before BUG-1538, `own_spent` expired at 5.0 s while wsync cached `host_spent` for 6.0 s (kForget), so a 5-6 s gap
 // (host in editor) added `pending` onto `host_spent` and drove DNA negative; with `fix_nonneg`, `own_spent` outlives
 // wsync's cache (`max_age = 7.0`) and the result is capped at `dna_for_food`.
+constexpr int kMinCellEditorSpend = -500;
+constexpr int kMaxCellEditorSpend = 10000;
+
+inline bool valid_cell_editor_spend(int spent)
+{
+    return spent != 0 && spent >= kMinCellEditorSpend && spent < kMaxCellEditorSpend;
+}
+
 inline int guest_want_spent(int host_spent, int own_spent, double own_age, int pending, bool fix_guest_spend,
-                            bool fix_nonneg, int dna_for_food, bool* clamped = nullptr)
+                            bool fix_nonneg, int dna_for_food, bool* clamped = nullptr, bool own_known = false)
 {
     const double max_age = fix_nonneg ? 7.0 : 5.0;
-    int base = (own_spent >= 0 && own_age < max_age) ? own_spent : host_spent;
+    int base = ((own_known || own_spent >= 0) && own_age < max_age) ? own_spent : host_spent;
     int raw = fix_guest_spend ? base + pending : base;
     int out = clamp_spent(raw, dna_for_food, fix_nonneg);
     if (clamped)
@@ -988,13 +996,13 @@ inline Quat blend_mirror_rot(Quat cur, Quat target, float dt)
                            w0 * cur.z + w1 * target.z, w0 * cur.w + w1 * target.w});
 }
 
-// P0-05: FUN_00e59e80 (EP1 0x00E59E80) runs memset(cell + 0x16C, 0, 0x44) every SimUpdate before
-// SP_sUpdateCells -> FUN_00e7a190 (EP1 0x00E7A190), wiping kAiLock (+0x16C).
+// P0-05 & VA-P1-08: FUN_00e59e80 (EP1 0x00E59E80) runs memset(cell + 0x16C, 0, 0x44) every SimUpdate before
+// SP_sUpdateCells -> FUN_00e7a190 (EP1 0x00E7A190), wiping kAiLock (+0x16C). FUN_00e7a190 also invokes
+// FUN_00e76a80 (electric + poison step) BEFORE checking kDead (+0x112) and kAiLock (+0x16C).
 // Policy for FUN_00e7a190:
 //   SkipAll    - return immediately before FUN_00e76a80 (electric/poison) and the AI switch
-//                (Host mate copies, Guest mate mirrors, and partner puppets).
-//   LockAiOnly - re-assert kAiLock (+0x16C) = 1 before orig so dead anim & electric steps still run
-//                while the NPC AI switch (0x1001..0x100E) is skipped (Guest non-mate mirrors).
+//                (Host mate copies, Guest mirrors incl. mate mirrors, and partner puppets).
+//   LockAiOnly - re-assert kAiLock (+0x16C) = 1 before orig (kept in enum for API compatibility).
 //   RunNormal  - vanilla behavior (local avatar, Host NPCs, Guest solo pool).
 enum class CellStepAction : uint8_t {
     RunNormal = 0,
@@ -1010,11 +1018,96 @@ inline CellStepAction cell_step_policy(bool in_cell, bool is_host, bool is_guest
         return CellStepAction::RunNormal;
     if (is_host && is_mate_copy_host)
         return CellStepAction::SkipAll;
-    if (is_guest && !solo && is_mirror)
-        return is_mirror_mate ? CellStepAction::SkipAll : CellStepAction::LockAiOnly;
+    if (is_guest && !solo && is_mirror) {
+        (void)is_mirror_mate;
+        return CellStepAction::SkipAll;
+    }
     if (is_puppet)
         return CellStepAction::SkipAll;
     return CellStepAction::RunNormal;
+}
+
+// VA-P0-05: AddFoodPoints (EP1 0x00E7CE10) dereferences cell_at(G->mAvatarCellIndex) without a null check;
+// never drain deferred food lambdas when not in Cell or while mAvatarCellIndex == 0.
+inline bool can_drain_food_queue(bool in_cell, bool has_avatar, bool queue_empty, double now,
+                                 double hold_until, bool late_only, double front_at)
+{
+    if (queue_empty || !in_cell || !has_avatar || !std::isfinite(now))
+        return false;
+    if (std::isfinite(hold_until) && now < hold_until)
+        return false;
+    if (late_only && (!std::isfinite(front_at) || (now - front_at) < 0.5))
+        return false;
+    return true;
+}
+
+// VA-P1-08: Only emit ACT_KILL for a Guest mirror when our local avatar/player caused the kill,
+// preventing stray NPC/mirror poison or electric deaths from killing Host NPCs.
+inline bool should_send_mirror_kill(bool by_player, uint32_t killer_idx, uint32_t avatar_idx, bool dying, bool dead)
+{
+    if (dying || dead)
+        return false;
+    return by_player || (avatar_idx != 0 && killer_idx == avatar_idx);
+}
+
+// VA-P1-09: Only scope Cell_IsDamageable puppet override during local avatar PvP paths,
+// never globally (otherwise NPC electric cells zap War/FF puppets via sFindZapTargets 0x00E690C6).
+inline bool should_scope_step_ai_ff(bool in_cell, bool is_avatar, bool can_pvp_any)
+{
+    return in_cell && is_avatar && can_pvp_any;
+}
+
+// VA-P1-12: UpdateCallWave (EP1 0x00E63BF0) uses "cell_call_mate" and clamps off-screen waves onto the
+// screen-edge ellipse (0x00E5BD30) whenever *pCell != G->mAvatarCellIndex. Aliasing mAvatarCellIndex for
+// partner puppets, Host mate copies, and Guest mate mirrors renders their waves at world position without
+// clamping onto the local player's screen edge (while keeping the local player's own mate clamped).
+inline bool should_alias_call_wave_as_avatar(bool in_cell, bool create, bool is_puppet,
+                                             bool is_mate_copy, bool is_mirror_mate)
+{
+    return in_cell && create && (is_puppet || is_mate_copy || is_mirror_mate);
+}
+
+// VA-P2-03: Host guest_attack spawns the Epic leak attachment (sCreateLeakAttachment 0x00E76AF0) on
+// non-lethal bite (4) or spike (5) hits against ScaleDiff >= 3 Epics, matching vanilla Bite/Spike.
+inline bool should_spawn_epic_leak(bool lethal, bool hurt, bool died, int dmg_type, int scale_diff)
+{
+    return !lethal && hurt && !died && (dmg_type == 4 || dmg_type == 5) && scale_diff >= 3;
+}
+
+// VA-P2-05: Validate ExecuteInteraction sub_kind 0x15 (a_SpecialGrab) against GetSpecialRes(0x15),
+// and downgrade 0x06/0x15 locally on Guest mirrors so Guest does not double-fire alongside Host relay.
+inline bool special_grab_valid(const void* vres, const void* res15)
+{
+    return vres != nullptr && res15 != nullptr && vres == res15;
+}
+
+inline bool should_downgrade_guest_mirror_interact(uint32_t kind)
+{
+    return kind == 0x06u || kind == 0x15u;
+}
+
+// VA-P2-06: AvatarEat (EP1 0x00E7D1D0) sets S+0x69 (mHasMatingCall) when food reaches 150,
+// while AddFoodPoints (0x00E7CE10) does not. Check on synced/restored food updates.
+constexpr int kMatingCallFoodThreshold = 150;
+
+inline bool should_unlock_mating_call(int food, bool already_has)
+{
+    return !already_has && food >= kMatingCallFoodThreshold;
+}
+
+// Pass 2C #6: Clamp optional post-1000 Cell diet overflow counters (S+0x24 / S+0x28).
+constexpr int32_t kMaxExtraFoodCounter = 100000;
+
+inline int32_t clamp_extra_food_counter(int32_t v)
+{
+    return std::clamp<int32_t>(v, 0, kMaxExtraFoodCounter);
+}
+
+// Pass 2C P2 #1: Pass puppet cell index (or 0 to skip cleanly in 0x00E5C8E0) to h_KillCell,
+// never avatar_idx() which records a suicide entry in Cell History Timeline.
+inline uint32_t kill_cell_attacker_idx(uint32_t puppet_idx, uint32_t avatar_idx)
+{
+    return (puppet_idx != 0 && puppet_idx != avatar_idx) ? puppet_idx : 0u;
 }
 
 // P0-06: Mating call heart wave (+0x18B) and animation (+0x18C = 0x43) TTL tracking.
@@ -1046,7 +1139,7 @@ struct MatingCallWave {
     bool expired(double now) const { return !std::isfinite(now) || now >= mate_wave_until; }
 };
 
-// P0-07: Prevent permanent sAttach glue-locks (+0x168/+0x36C/+0x370) on puppets and mate copies in
+// P0-07 & VA-P1-11: Prevent permanent sAttach glue-locks (+0x168/+0x36C/+0x370) on puppets and mate copies in
 // ExecuteInteraction (kinds 9/10 swallow, 11/12/13 proboscis) and on early returns in chunk/eat/swallow/go_down.
 inline bool should_downgrade_attach_inter(uint32_t kind, bool eater_is_puppet, bool eater_is_mate_copy,
                                           bool victim_is_puppet, bool victim_is_mate_copy)
@@ -1059,7 +1152,7 @@ inline bool should_downgrade_attach_inter(uint32_t kind, bool eater_is_puppet, b
         return true;
     if (is_swallow && (eater_is_puppet || victim_is_puppet))
         return true;
-    if (is_proboscis && eater_is_puppet)
+    if (is_proboscis && (eater_is_puppet || victim_is_puppet))
         return true;
     return false;
 }

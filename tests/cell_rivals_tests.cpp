@@ -1144,6 +1144,130 @@ int main()
         CHECK(cell_rivals_logic::peer_needed_parts_mask(host_mask, gmasks, none_present, reported, 4) == 0,
               "BUG-1822: no connected Guests -> 0");
     }
+    // Pass 2C #7: Exact rejoin restore lowers food and re-locks Host-only parts when trailing Guest rejoins ahead Host
+    {
+        using namespace cell_rivals_logic;
+        SavedCellEntry saved{150, (uint16_t)(1u << 3), 1, 100}; // Guest had 150 food, 100 plant, Filter Mouth only
+        ProgressMsg host_clone{600, 120, (uint16_t)((1u << 2) | (1u << 5) | (1u << 6)), 0};
+        CHECK(rejoin_progress_differs(saved, host_clone, 100, 30),
+              "Pass 2C #7: trailing Guest inheriting Host save differs in food/parts/plant/spent");
+
+        ExactRejoinRestore ex;
+        // First report on world 50 arms exact restore
+        CHECK(ex.evaluate(true, true, 50u, saved, host_clone, 100, 30) && ex.active,
+              "Pass 2C #7: arms exact restore when saved < reported and extra Host parts present");
+        // Retries before Guest applies restore stay armed even if Guest eats 1 speck on spawn
+        ProgressMsg ate_speck = host_clone;
+        ate_speck.food = 605;
+        CHECK(ex.evaluate(false, true, 50u, saved, ate_speck, 100, 30),
+              "Pass 2C #7: stays armed until Guest actually applies saved state");
+        // Intermediate report where food restored (150) but parts still not re-locked stays armed
+        ProgressMsg partial{150, 50, host_clone.parts_mask, 100};
+        CHECK(ex.evaluate(false, true, 50u, saved, partial, 30, 30),
+              "Pass 2C #7: stays armed while Host-only parts still need re-locking");
+        // Once Guest reports exact saved food, plant, spent, and parts, exact restore settles cleanly
+        ProgressMsg restored{150, 50, saved.parts_mask, 100};
+        CHECK(!ex.evaluate(false, true, 50u, saved, restored, 30, 30) && !ex.active,
+              "Pass 2C #7: settles once Guest reports exact saved values");
+        // Subsequent legitimate meal after settle does NOT re-trigger restore
+        ProgressMsg next_meal{170, 55, saved.parts_mask, 100};
+        CHECK(!ex.evaluate(false, true, 50u, saved, next_meal, 30, 30),
+              "Pass 2C #7: post-restore meals are accepted normally");
+        // Window expiry disarms restore cleanly (legacy guest fallback)
+        CHECK(ex.evaluate(true, true, 51u, saved, host_clone, 100, 30),
+              "Pass 2C #7: re-arms exact restore on a new loaded world");
+        CHECK(!ex.evaluate(false, false, 51u, saved, host_clone, 100, 30) && !ex.active,
+              "Pass 2C #7: expired rejoin window disarms restore");
+    }
+    // Pass 2C #8: Cell->Creature carryover (12 EP1 0x01485FE8 twins, DNA delta, wire codec, ledger across disconnect/draft)
+    {
+        using namespace cell_rivals_logic;
+        CHECK(kCellToCreatureTwinCount == 12, "Pass 2C #8: exactly 12 Cell->Creature twin entries");
+        // Guest owns Jaw(2) + Electric(6) + Eyes(11); currently unlocked from Host save: Filter(3) + Poison(5) + Electric(6)
+        uint16_t guest_mask = (uint16_t)((1u << 2) | (1u << 6) | (1u << 11));
+        // Twin indices in kCellToCreatureTwins: 0..2=Eyes(11), 3=Electric(6), 4=Poison(5), 10=Jaw(2), 11=Filter(3)
+        uint16_t host_twin_bits = (uint16_t)((1u << 3) | (1u << 4) | (1u << 11));
+        std::vector<uint32_t> to_unlock, to_lock;
+        compute_creature_twin_deltas(guest_mask, host_twin_bits, to_unlock, to_lock);
+        CHECK(to_unlock.size() == 4, "Pass 2C #8: unlocks 3 Eyes twins + Jaw twin (Electric already unlocked)");
+        CHECK(to_lock.size() == 2, "Pass 2C #8: locks Host-only Poison + Filter Mouth twins");
+        CHECK(to_unlock[0] == 0x02B3EDDBu && to_unlock[1] == 0x7E262CF0u && to_unlock[2] == 0xBE830BDEu &&
+                  to_unlock[3] == 0xFE534766u,
+              "Pass 2C #8: exact EP1 0x01485FE8 unlock instance IDs");
+        CHECK(to_lock[0] == 0xB70894B6u && to_lock[1] == 0x3A3C49A5u,
+              "Pass 2C #8: exact EP1 0x01485FE8 lock instance IDs");
+
+        // Leftover Cell DNA carryover replaces Host leftover with Guest leftover
+        int32_t delta = 0;
+        float cre_dna = compute_carryover_creature_dna(120.f, 95, 70, &delta);
+        CHECK(delta == 25 && std::fabs(cre_dna - 145.f) < 1e-4f, "Pass 2C #8: higher Guest leftover adds +25");
+        cre_dna = compute_carryover_creature_dna(120.f, 20, 70, &delta);
+        CHECK(delta == -50 && std::fabs(cre_dna - 70.f) < 1e-4f, "Pass 2C #8: lower Guest leftover subtracts 50");
+        cre_dna = compute_carryover_creature_dna(30.f, 0, 100, &delta);
+        CHECK(delta == -100 && std::fabs(cre_dna - 0.f) < 1e-4f, "Pass 2C #8: Creature DNA clamps at 0");
+
+        // Wire codec round-trip & bounds
+        net::Writer cw;
+        write_cell_carryover(cw, {guest_mask, (uint16_t)((1u << 3) | (1u << 5)), 95, 70});
+        net::Reader cr(cw.data.data(), cw.data.size());
+        CellCarryoverMsg cm{};
+        CHECK(read_cell_carryover(cr, cm) && cm.guest_parts_mask == guest_mask && cm.guest_leftover_dna == 95 &&
+                  cm.host_leftover_dna == 70 && !cr.left(),
+              "Pass 2C #8: CellCarryoverMsg round-trip");
+
+        net::Writer aw;
+        write_cell_carryover_ack(aw, -50);
+        net::Reader ar(aw.data.data(), aw.data.size());
+        int32_t ack_delta = 0;
+        CHECK(read_cell_carryover_ack(ar, ack_delta) && ack_delta == -50, "Pass 2C #8: signed carryover ACK round-trip");
+
+        // Carryover ledger preserves draft-won parts against stale SK_PROGRESS and survives disconnect/rejoin
+        CellCarryoverLedger led;
+        led.record_host((uint16_t)(1u << 2), 70);
+        led.record_guest("k:bob", (uint16_t)(1u << 3), 95);
+        led.add_guest_part("k:bob", 6); // Bob won Electric in Cell draft
+        led.record_guest("k:bob", (uint16_t)(1u << 3), 95); // Stale SK_PROGRESS before draft apply
+        CellCarryoverMsg out{};
+        CHECK(led.peek_delivery(1, "k:bob", out) && out.guest_parts_mask == ((1u << 3) | (1u << 6)) &&
+                  out.host_parts_mask == (1u << 2) && out.guest_leftover_dna == 95 && out.host_leftover_dna == 70,
+              "Pass 2C #8: ledger preserves draft-won part across stale progress report");
+        led.mark_sent(1, "k:bob");
+        CHECK(!led.peek_delivery(1, "k:bob", out), "Pass 2C #8: no duplicate send on same connection");
+        led.on_slot_disconnect(1);
+        CHECK(led.peek_delivery(2, "k:bob", out), "Pass 2C #8: redelivers to rejoined slot after disconnect");
+        led.mark_sent(2, "k:bob");
+        CHECK(!led.ack(1, "k:bob") && led.ack(2, "k:bob") && !led.peek_delivery(2, "k:bob", out),
+              "Pass 2C #8: exact-slot ACK clears carryover entry");
+    }
+    // Pass 2C P2 #4: Guest-vs-Guest poison-cloud kSubPvpKill accepted when Host is in Editor or scale-diverged
+    {
+        using namespace cell_rivals_logic;
+        const uint16_t has_poison = (uint16_t)(1u << 5);
+        const uint16_t no_poison = (uint16_t)(1u << 2);
+        // Host in Cell Editor (!host_in_cell) + Poison cause + killer owns Poison -> allowed
+        CHECK(allow_pvp_kill_away_poison(kPvpKillCausePoison, false, false, 1, 2, true, true, false, has_poison),
+              "Pass 2C P2 #4: Guest-vs-Guest poison kill accepted while Host is in Editor");
+        // Host in Cell but scale-diverged (g_solo) + Poison cause + killer owns Poison -> allowed
+        CHECK(allow_pvp_kill_away_poison(kPvpKillCausePoison, true, true, 1, 2, true, true, false, has_poison),
+              "Pass 2C P2 #4: Guest-vs-Guest poison kill accepted while Host is scale-diverged");
+        // Host in Cell at matching scale -> must use Host's own cloud proximity check (not away bypass)
+        CHECK(!allow_pvp_kill_away_poison(kPvpKillCausePoison, true, false, 1, 2, true, true, false, has_poison),
+              "Pass 2C P2 #4: away bypass disabled when Host shares the Cell scale");
+        // Direct (non-poison) cause rejected without recent_hit
+        CHECK(!allow_pvp_kill_away_poison(kPvpKillCauseDirect, false, false, 1, 2, true, true, false, has_poison),
+              "Pass 2C P2 #4: direct kill cannot bypass recent_hit check");
+        // Anti-spoof: killer without Poison part (slot 5) rejected
+        CHECK(!allow_pvp_kill_away_poison(kPvpKillCausePoison, false, false, 1, 2, true, true, false, no_poison),
+              "Pass 2C P2 #4: killer without Poison slot 5 rejected");
+        // Killer & victim scale-diverged from each other -> rejected
+        CHECK(!allow_pvp_kill_away_poison(kPvpKillCausePoison, false, false, 1, 2, true, true, true, has_poison),
+              "Pass 2C P2 #4: scale-diverged killer/victim pair rejected");
+        // Self-kill or non-Cell participant -> rejected
+        CHECK(!allow_pvp_kill_away_poison(kPvpKillCausePoison, false, false, 1, 1, true, true, false, has_poison),
+              "Pass 2C P2 #4: self-kill rejected");
+        CHECK(!allow_pvp_kill_away_poison(kPvpKillCausePoison, false, false, 1, 2, false, true, false, has_poison),
+              "Pass 2C P2 #4: killer outside Cell rejected");
+    }
     printf("cell_rivals_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

@@ -871,12 +871,13 @@ int main(int argc, char** argv)
         CHECK(cellsync::format_downed_partner_tag(NAN).empty());
         CHECK(cellsync::format_downed_partner_tag(INFINITY).empty());
     }
-    // P0-05: FUN_00e7a190 cell step policy (Host mate copies & puppets skip all; Guest mirrors lock AI / mate skips all)
+    // P0-05 & VA-P1-08: FUN_00e7a190 cell step policy (Host mate copies, puppets, and all Guest mirrors skip all
+    // before FUN_00e76a80 electric/poison step; Guest solo pool and Host NPCs run normally)
     {
         CHECK(cell_step_policy(false, true, false, false, true, false, false, false) == CellStepAction::RunNormal);
         CHECK(cell_step_policy(true, true, false, false, true, false, false, false) == CellStepAction::SkipAll);
         CHECK(cell_step_policy(true, true, false, false, false, false, false, false) == CellStepAction::RunNormal);
-        CHECK(cell_step_policy(true, false, true, false, false, true, false, false) == CellStepAction::LockAiOnly);
+        CHECK(cell_step_policy(true, false, true, false, false, true, false, false) == CellStepAction::SkipAll);
         CHECK(cell_step_policy(true, false, true, false, false, true, true, false) == CellStepAction::SkipAll);
         CHECK(cell_step_policy(true, false, true, true, false, true, false, false) == CellStepAction::RunNormal);
         CHECK(cell_step_policy(true, false, true, false, false, false, false, false) == CellStepAction::RunNormal);
@@ -924,14 +925,15 @@ int main(int argc, char** argv)
             CHECK(should_downgrade_attach_inter(k, false, true, false, false));
             CHECK(should_downgrade_attach_inter(k, false, false, false, true));
         }
-        // Puppets downgrade swallow (9/10) on either side and proboscis (11/12/13) as eater,
-        // while keeping avatar->puppet proboscis (12/13) enabled for PvP hit + FreeAttachment cleanup
+        // Puppets downgrade both swallow (9/10) and proboscis (11/12/13) on either side (VA-P1-11)
         CHECK(should_downgrade_attach_inter(9u, false, false, true, false));
         CHECK(should_downgrade_attach_inter(10u, false, false, true, false));
         CHECK(should_downgrade_attach_inter(9u, true, false, false, false));
+        CHECK(should_downgrade_attach_inter(11u, true, false, false, false));
         CHECK(should_downgrade_attach_inter(12u, true, false, false, false));
-        CHECK(!should_downgrade_attach_inter(12u, false, false, true, false));
-        CHECK(!should_downgrade_attach_inter(13u, false, false, true, false));
+        CHECK(should_downgrade_attach_inter(11u, false, false, true, false));
+        CHECK(should_downgrade_attach_inter(12u, false, false, true, false));
+        CHECK(should_downgrade_attach_inter(13u, false, false, true, false));
 
         // Child attachment (+0x370 / +0x36C) matching rules
         CHECK(!should_free_child_attachment(0u, 10u, 10u, true));
@@ -1004,6 +1006,95 @@ int main(int argc, char** argv)
     {
         CHECK(cellsync::spare_particle_owner(0x00010042) == 0x00010042);
         CHECK(cellsync::spare_particle_owner(0) == 1);
+    }
+    // VA-P0-05: food_drain must never execute deferred AddFoodPoints lambdas while avatar is absent (mAvatarCellIndex == 0)
+    {
+        CHECK(can_drain_food_queue(true, true, false, 10.0, 0.0, false, 9.8));
+        CHECK(!can_drain_food_queue(true, false, false, 10.0, 0.0, false, 9.8)); // missing avatar blocked
+        CHECK(!can_drain_food_queue(false, true, false, 10.0, 0.0, false, 9.8)); // outside Cell blocked
+        CHECK(!can_drain_food_queue(true, true, true, 10.0, 0.0, false, 9.8));   // empty queue
+        CHECK(!can_drain_food_queue(true, true, false, 10.0, 12.0, false, 9.8)); // foodhold active
+        CHECK(!can_drain_food_queue(true, true, false, 10.0, 0.0, true, 9.7));   // late_only < 0.5 s
+        CHECK(can_drain_food_queue(true, true, false, 10.0, 0.0, true, 9.4));    // late_only >= 0.5 s
+        CHECK(!can_drain_food_queue(true, true, false, NAN, 0.0, false, 9.0));   // NaN clock
+    }
+    // VA-P1-08: h_KillCell mirror ACT_KILL gate requires by_player or killer == avatar_idx
+    {
+        CHECK(should_send_mirror_kill(true, 0u, 10u, false, false));
+        CHECK(should_send_mirror_kill(false, 10u, 10u, false, false));
+        CHECK(!should_send_mirror_kill(false, 22u, 10u, false, false)); // another mirror/NPC killed it
+        CHECK(!should_send_mirror_kill(false, 0u, 0u, false, false));   // zero avatar never matches zero killer
+        CHECK(!should_send_mirror_kill(true, 10u, 10u, true, false));   // already dying
+        CHECK(!should_send_mirror_kill(true, 10u, 10u, false, true));   // already dead
+    }
+    // VA-P1-09: StepAI FF scope must apply only to local avatar when PvP is allowed, never NPCs
+    {
+        CHECK(should_scope_step_ai_ff(true, true, true));
+        CHECK(!should_scope_step_ai_ff(true, false, true)); // NPC electric cell never gets FF scope
+        CHECK(!should_scope_step_ai_ff(true, true, false)); // PvP off
+        CHECK(!should_scope_step_ai_ff(false, true, true)); // not in Cell
+    }
+    // VA-P1-10: Guest simultaneous type-6 part tokens protected from mGoldenCell eviction in SoftBodyLod
+    {
+        CHECK(cellsync::should_protect_golden_in_soft_lod(10u, 20u, false, false, false, false, true));
+        CHECK(!cellsync::should_protect_golden_in_soft_lod(10u, 10u, false, false, false, false, true));
+        CHECK(!cellsync::should_protect_golden_in_soft_lod(10u, 0u, false, false, false, false, true));
+    }
+    // VA-P1-12: UpdateCallWave avatar-alias policy (world-space waves for puppets, mate copies, and Guest mate mirrors)
+    {
+        CHECK(should_alias_call_wave_as_avatar(true, true, true, false, false));  // partner puppet
+        CHECK(should_alias_call_wave_as_avatar(true, true, false, true, false));  // Host partner mate copy
+        CHECK(should_alias_call_wave_as_avatar(true, true, false, false, true));  // Guest partner mate mirror
+        CHECK(!should_alias_call_wave_as_avatar(true, true, false, false, false)); // local own mate stays clamped
+        CHECK(!should_alias_call_wave_as_avatar(true, false, true, true, true));   // teardown call (create=0)
+        CHECK(!should_alias_call_wave_as_avatar(false, true, true, true, true));   // outside Cell
+    }
+    // Pass 2C #6 & #10: post-1000 diet overflow clamp and signed Cell editor part-sale refunds
+    {
+        CHECK(clamp_extra_food_counter(-5) == 0);
+        CHECK(clamp_extra_food_counter(250) == 250);
+        CHECK(clamp_extra_food_counter(999999) == kMaxExtraFoodCounter);
+
+        CHECK(valid_cell_editor_spend(25));
+        CHECK(valid_cell_editor_spend(-15));
+        CHECK(valid_cell_editor_spend(kMinCellEditorSpend));
+        CHECK(!valid_cell_editor_spend(0));
+        CHECK(!valid_cell_editor_spend(kMinCellEditorSpend - 1));
+        CHECK(!valid_cell_editor_spend(kMaxCellEditorSpend));
+
+        // Negative own_spent is preserved when own_known == true, while legacy unknown (-1, own_known=false) falls back
+        bool clamped = false;
+        CHECK(guest_want_spent(40, -15, 1.0, 0, true, true, 100, &clamped, true) == -15 && !clamped);
+        CHECK(guest_want_spent(40, -15, 1.0, -10, true, true, 100, &clamped, true) == -25 && !clamped);
+        CHECK(guest_want_spent(40, -1, 1.0, 0, true, true, 100, &clamped, false) == 40);
+    }
+    // VA-P2-03, VA-P2-05, VA-P2-06, Pass 2C P2 #1: Epic leaks, SpecialGrab validation, Call Mate unlock, KillCell attacker
+    {
+        CHECK(should_spawn_epic_leak(false, true, false, 4, 3));  // non-lethal bite on ScaleDiff 3 Epic
+        CHECK(should_spawn_epic_leak(false, true, false, 5, 4));  // non-lethal spike on ScaleDiff 4 Epic
+        CHECK(!should_spawn_epic_leak(false, true, false, 4, 2)); // not an Epic (ScaleDiff < 3)
+        CHECK(!should_spawn_epic_leak(true, true, false, 4, 3));  // lethal bite uses o_Bite
+        CHECK(!should_spawn_epic_leak(false, false, false, 4, 3)); // spared
+        CHECK(!should_spawn_epic_leak(false, true, true, 4, 3));  // died
+        CHECK(!should_spawn_epic_leak(false, true, false, 1, 3)); // electric, not bite/spike
+
+        int dummy_a = 1, dummy_b = 2;
+        CHECK(special_grab_valid(&dummy_a, &dummy_a));
+        CHECK(!special_grab_valid(&dummy_a, &dummy_b));
+        CHECK(!special_grab_valid(nullptr, &dummy_a));
+        CHECK(!special_grab_valid(&dummy_a, nullptr));
+        CHECK(should_downgrade_guest_mirror_interact(0x06u));
+        CHECK(should_downgrade_guest_mirror_interact(0x15u));
+        CHECK(!should_downgrade_guest_mirror_interact(0x14u));
+
+        CHECK(!should_unlock_mating_call(149, false));
+        CHECK(should_unlock_mating_call(150, false));
+        CHECK(should_unlock_mating_call(500, false));
+        CHECK(!should_unlock_mating_call(200, true));
+
+        CHECK(kill_cell_attacker_idx(77u, 10u) == 77u);
+        CHECK(kill_cell_attacker_idx(10u, 10u) == 0u); // never log suicide
+        CHECK(kill_cell_attacker_idx(0u, 10u) == 0u);  // fallback cleanly skips
     }
     if (g_fail) {
         printf("cell_tests: %d FAILED\n", g_fail);

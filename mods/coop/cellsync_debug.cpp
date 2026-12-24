@@ -338,6 +338,8 @@ std::string debug(const std::vector<std::string>& a)
         return "small";
     }
     if (a.size() >= 2 && a[0] == "foodlocal") { // our total only, as a total the host sent and we missed
+        if (!in_cell() || !avatar())
+            return "not in the cell stage";
         {
             callguard::Hold food_guard(g_food_guard);
             o_AddFood(atoi(a[1].c_str()), false);
@@ -944,7 +946,9 @@ std::string debug(const std::vector<std::string>& a)
     }
     if (a.size() >= 2 && a[0] == "food") { // the game's AddFoodPoints (hooked: shared), exactly N (test setups)
         int n = atoi(a[1].c_str());
-        food_in_step([n] { // BUG-0633: in the cell step, as a meal
+        food_in_step([n] { // BUG-0633 & VA-P0-05: in the cell step, only while avatar is live
+            if (!in_cell() || !avatar())
+                return;
             dna_pace::g_bypass = true;
             h_AddFood(n, false);
             dna_pace::g_bypass = false;

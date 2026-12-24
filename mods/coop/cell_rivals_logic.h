@@ -31,6 +31,15 @@ constexpr uint8_t kSubFoodRollback = 17;     // host -> guest: chunk already eat
 constexpr uint8_t kSubRestoreProgress = 18;  // host -> guest: restore persisted Cell Rivals food & unlocked parts after rejoin (BUG-1603)
 constexpr uint8_t kSubPayoutAck = 19;        // guest -> host: ACK after applying Cell draft Creature DNA payout (EARLY-03)
 constexpr uint8_t kSubPvpMeat = 20;          // host -> guests in solo pool: spawn rival PvP kill meat locally (BUG-1649)
+constexpr uint8_t kSubCellCarryover = 21;    // host -> guest: final Cell parts & leftover Cell DNA for Cell->Creature transition
+constexpr uint8_t kSubCellCarryoverAck = 22; // guest -> host: ACK after applying Cell->Creature carryover
+
+// Optional trailing cause byte on kSubPvpKill (older guests omit it and default to direct).
+constexpr uint8_t kPvpKillCauseDirect = 0;
+constexpr uint8_t kPvpKillCausePoison = 1;
+
+// Optional trailing flag byte on kSubRestoreProgress (after guest_world): exact restore lowers food and relocks Host-only parts.
+constexpr uint8_t kRestoreFlagExact = 1;
 
 // Operations carried by wire::rivals_faction::SK_DRAFT_APPLY (7) for Stage::Cell.
 constexpr uint8_t kDraftOpUnlockPart = 1; // u32 part_idx (0..12)
@@ -1166,6 +1175,275 @@ struct DraftPayoutLedger {
         if (it->second == 0)
             by_key.erase(it);
         return credited;
+    }
+};
+
+// Pass 2C P2 #4: Allow Guest-vs-Guest (or Host-in-Editor lingering) poison-cloud kSubPvpKill when Host
+// cannot observe the killer's poison cloud in Host's own Cell pool (Host in Editor or scale-diverged),
+// verified against Poison part unlock (slot 5) and matching peer growth scales.
+inline bool allow_pvp_kill_away_poison(uint8_t kill_cause, bool host_in_cell, bool host_scale_diverged,
+                                       uint8_t killer_id, uint8_t victim_id, bool killer_in_cell,
+                                       bool victim_in_cell, bool killer_victim_scale_diverged,
+                                       uint16_t killer_parts_mask)
+{
+    if (kill_cause != kPvpKillCausePoison)
+        return false;
+    if (!rivals::valid_player(killer_id) || !rivals::valid_player(victim_id) || killer_id == victim_id)
+        return false;
+    if (host_in_cell && !host_scale_diverged)
+        return false;
+    if (!killer_in_cell || !victim_in_cell || killer_victim_scale_diverged)
+        return false;
+    return (killer_parts_mask & (1u << 5)) != 0; // slot 5 = Poison (SporeApp.exe 0x01483DD8)
+}
+
+// Pass 2C #7: Detect whether a rejoined guest's first post-rejoin SK_PROGRESS differs from its saved state
+// in ANY field (food higher OR lower, extra Host-only parts OR missing saved parts, plant diet, or spent DNA).
+inline bool rejoin_progress_differs(const SavedCellEntry& saved, const ProgressMsg& report,
+                                    std::optional<int32_t> report_spent, std::optional<int32_t> saved_spent)
+{
+    if (saved.food != report.food)
+        return true;
+    if ((uint16_t)(saved.parts_mask & kValidPartsMask) != (uint16_t)(report.parts_mask & kValidPartsMask))
+        return true;
+    if (saved.plant >= 0 && report.plant >= 0 && saved.plant != report.plant)
+        return true;
+    if (saved_spent && report_spent && *saved_spent != *report_spent)
+        return true;
+    return false;
+}
+
+// Pass 2C #7: Exact rejoin restore state machine on Host (extends EqualRestore to also lower food and
+// re-lock Host-only parts when a trailing Guest reconnects onto a Host save that is ahead).
+struct ExactRejoinRestore {
+    bool active = false;
+    uint32_t guest_world = 0;
+
+    void reset()
+    {
+        active = false;
+        guest_world = 0;
+    }
+
+    // Evaluate whether Host should send an exact restore of `saved` instead of accepting `report`.
+    // Arms on `first` (initial post-join or post-load report) whenever `saved != report`, and stays active
+    // across retries within the rejoin window until the guest reports values matching `saved`.
+    bool evaluate(bool first, bool in_window, uint32_t cur_guest_world, const SavedCellEntry& saved,
+                  const ProgressMsg& report, std::optional<int32_t> report_spent,
+                  std::optional<int32_t> saved_spent)
+    {
+        if (first) {
+            active = in_window && rejoin_progress_differs(saved, report, report_spent, saved_spent);
+            guest_world = cur_guest_world;
+            return active;
+        }
+        if (!active)
+            return false;
+        if (!in_window || (guest_world != 0 && cur_guest_world != 0 && cur_guest_world != guest_world)) {
+            reset();
+            return false;
+        }
+        if (!rejoin_progress_differs(saved, report, report_spent, saved_spent)) {
+            reset();
+            return false;
+        }
+        return true;
+    }
+};
+
+// Pass 2C #8: Retail EP1 0x01483DD8 (Cell part slot) paired 1-to-1 with 0x01485FE8 (TranslateCellToCreature
+// 0x00E83910 gVerbTable Creature twin instance IDs, group 0x40626000).
+constexpr uint32_t kCreaturePartGroup = 0x40626000u;
+
+struct CellToCreatureTwin {
+    uint8_t cell_slot;
+    uint32_t creature_inst;
+};
+
+constexpr size_t kCellToCreatureTwinCount = 12;
+inline constexpr CellToCreatureTwin kCellToCreatureTwins[kCellToCreatureTwinCount] = {
+    {11, 0x02B3EDDBu}, // Eyes (Eyespot / Button Eye / Beady Eye share Cell slot 11)
+    {11, 0x7E262CF0u},
+    {11, 0xBE830BDEu},
+    {6, 0x4908E576u},  // Electric
+    {5, 0xB70894B6u},  // Poison
+    {7, 0xC5744537u},  // Spike
+    {8, 0x1610AD94u},  // Cilia
+    {10, 0x30E66572u}, // Jet
+    {9, 0xDEF1C7FFu},  // Flagella
+    {4, 0x32AC9620u},  // Proboscis
+    {2, 0xFE534766u},  // Jaw
+    {3, 0x3A3C49A5u},  // Filter Mouth
+};
+
+struct CellCarryoverMsg {
+    uint16_t guest_parts_mask = 0; // Guest's final Cell parts (slots 2..11, incl. Cell draft unlocks)
+    uint16_t host_parts_mask = 0;  // Host's final Cell parts (slots 2..11)
+    int32_t guest_leftover_dna = 0;
+    int32_t host_leftover_dna = 0;
+};
+
+inline void write_cell_carryover(net::Writer& w, const CellCarryoverMsg& m)
+{
+    w.u16((uint16_t)(m.guest_parts_mask & kValidPartsMask));
+    w.u16((uint16_t)(m.host_parts_mask & kValidPartsMask));
+    w.u32((uint32_t)std::clamp<int32_t>(m.guest_leftover_dna, 0, kMaxDna));
+    w.u32((uint32_t)std::clamp<int32_t>(m.host_leftover_dna, 0, kMaxDna));
+}
+
+inline bool read_cell_carryover(net::Reader& r, CellCarryoverMsg& out)
+{
+    uint16_t gm = r.u16();
+    uint16_t hm = r.u16();
+    int32_t gd = (int32_t)r.u32();
+    int32_t hd = (int32_t)r.u32();
+    if (!r.ok() || gd < 0 || gd > kMaxDna || hd < 0 || hd > kMaxDna)
+        return false;
+    out.guest_parts_mask = (uint16_t)(gm & kValidPartsMask);
+    out.host_parts_mask = (uint16_t)(hm & kValidPartsMask);
+    out.guest_leftover_dna = gd;
+    out.host_leftover_dna = hd;
+    return true;
+}
+
+inline void write_cell_carryover_ack(net::Writer& w, int32_t applied_dna_delta)
+{
+    w.u32((uint32_t)std::clamp<int32_t>(applied_dna_delta, -kMaxDna, kMaxDna));
+}
+
+inline bool read_cell_carryover_ack(net::Reader& r, int32_t& out_dna_delta)
+{
+    int32_t d = (int32_t)r.u32();
+    if (!r.ok() || d < -kMaxDna || d > kMaxDna)
+        return false;
+    out_dna_delta = d;
+    return true;
+}
+
+// Compute the exact Creature starting DNA after replacing Host's Cell leftover DNA with Guest's own leftover DNA.
+inline float compute_carryover_creature_dna(float cur_creature_dna, int32_t guest_leftover_dna,
+                                            int32_t host_leftover_dna, int32_t* out_delta = nullptr)
+{
+    const int32_t g = std::clamp<int32_t>(guest_leftover_dna, 0, kMaxDna);
+    const int32_t h = std::clamp<int32_t>(host_leftover_dna, 0, kMaxDna);
+    const int32_t delta = g - h;
+    if (out_delta)
+        *out_delta = delta;
+    if (!std::isfinite(cur_creature_dna))
+        return std::max(0.0f, (float)g);
+    return std::clamp(cur_creature_dna + (float)delta, 0.0f, (float)kMaxDna);
+}
+
+// Compute unlock / lock twin lists for a Guest transitioning from Cell to Creature.
+// `current_unlocked_bits` is a 12-bit bitmask of kCellToCreatureTwins[i] currently unlocked on Guest.
+inline void compute_creature_twin_deltas(uint16_t guest_parts_mask, uint16_t current_unlocked_bits,
+                                         std::vector<uint32_t>& out_unlock, std::vector<uint32_t>& out_lock)
+{
+    out_unlock.clear();
+    out_lock.clear();
+    const uint16_t gm = (uint16_t)(guest_parts_mask & kValidPartsMask);
+    for (size_t i = 0; i < kCellToCreatureTwinCount; i++) {
+        const bool want = (gm & (uint16_t)(1u << kCellToCreatureTwins[i].cell_slot)) != 0;
+        const bool have = (current_unlocked_bits & (uint16_t)(1u << i)) != 0;
+        if (want && !have)
+            out_unlock.push_back(kCellToCreatureTwins[i].creature_inst);
+        else if (!want && have)
+            out_lock.push_back(kCellToCreatureTwins[i].creature_inst);
+    }
+}
+
+// Stable-keyed per-player Cell->Creature carryover ledger on Host (persists across Cell->Creature world change,
+// survives Guest disconnect/rejoin until ACKed, mirrors DraftPayoutLedger).
+struct CellCarryoverLedger {
+    struct Entry {
+        uint16_t parts_mask = 0;
+        uint16_t draft_parts_mask = 0;
+        int32_t leftover_dna = 0;
+        bool valid = false;
+    };
+    Entry host;
+    std::map<std::string, Entry> by_key;
+    struct Delivery {
+        std::string key;
+        bool sent = false;
+    };
+    Delivery in_flight[rivals::kMaxPlayers];
+
+    void clear()
+    {
+        host = {};
+        by_key.clear();
+        for (auto& d : in_flight)
+            d = {};
+    }
+
+    void record_host(uint16_t parts_mask, int32_t leftover_dna)
+    {
+        host.parts_mask = (uint16_t)((parts_mask | host.draft_parts_mask) & kValidPartsMask);
+        host.leftover_dna = std::clamp<int32_t>(leftover_dna, 0, kMaxDna);
+        host.valid = true;
+    }
+
+    void record_guest(const std::string& key, uint16_t parts_mask, int32_t leftover_dna)
+    {
+        if (key.empty())
+            return;
+        auto& e = by_key[key];
+        e.parts_mask = (uint16_t)((parts_mask | e.draft_parts_mask) & kValidPartsMask);
+        e.leftover_dna = std::clamp<int32_t>(leftover_dna, 0, kMaxDna);
+        e.valid = true;
+    }
+
+    void add_guest_part(const std::string& key, int part_slot)
+    {
+        if (key.empty() || !is_valid_part_slot(part_slot))
+            return;
+        auto& e = by_key[key];
+        e.draft_parts_mask |= (uint16_t)(1u << part_slot);
+        e.parts_mask |= (uint16_t)(1u << part_slot);
+        e.valid = true;
+    }
+
+    bool peek_delivery(uint8_t pid, const std::string& key, CellCarryoverMsg& out) const
+    {
+        if (!host.valid || !rivals::valid_player(pid) || pid == 0 || key.empty() || in_flight[pid].sent)
+            return false;
+        for (const auto& d : in_flight)
+            if (d.sent && d.key == key)
+                return false;
+        auto it = by_key.find(key);
+        if (it == by_key.end() || !it->second.valid)
+            return false;
+        out.guest_parts_mask = (uint16_t)((it->second.parts_mask | it->second.draft_parts_mask) & kValidPartsMask);
+        out.host_parts_mask = (uint16_t)((host.parts_mask | host.draft_parts_mask) & kValidPartsMask);
+        out.guest_leftover_dna = it->second.leftover_dna;
+        out.host_leftover_dna = host.leftover_dna;
+        return true;
+    }
+
+    void mark_sent(uint8_t pid, const std::string& key)
+    {
+        CellCarryoverMsg tmp{};
+        if (peek_delivery(pid, key, tmp))
+            in_flight[pid] = {key, true};
+    }
+
+    void on_slot_disconnect(uint8_t pid)
+    {
+        if (rivals::valid_player(pid))
+            in_flight[pid] = {};
+    }
+
+    bool ack(uint8_t pid, const std::string& key)
+    {
+        if (!rivals::valid_player(pid) || pid == 0 || key.empty())
+            return false;
+        auto& d = in_flight[pid];
+        if (!d.sent || d.key != key)
+            return false;
+        d = {};
+        by_key.erase(key);
+        return true;
     }
 };
 

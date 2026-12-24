@@ -63,6 +63,8 @@ struct Wallet {
 
 constexpr float kMaxStep = 100000.f; // a bar step bigger than this is no gain (a broken read)
 constexpr float kMaxValue = 1.0e7f;
+// Pass 2C #10: bounded negative Cell spent floor for legitimate Cell editor part-sale refunds.
+constexpr float kMinCellSpent = -500.f;
 
 // GD-55 (BUG-1809): minimum starting DNA floor for a first-sight late-joiner in own-wallet Creature mode,
 // keyed by Host's brain level (0..4) so joining right after Host spends to 0 never leaves a newcomer broke.
@@ -200,7 +202,7 @@ public:
         bool m = p.world != world;
         if (m) {
             p.world = world;
-            p.value = (float)std::max(0, host_spent);
+            p.value = (float)std::clamp(host_spent, (int)kMinCellSpent, (int)kMaxValue);
         }
         if (made)
             *made = m;
@@ -211,7 +213,8 @@ public:
         spent(key, world, host_spent);
         Purse& p = w[key].cell;
         float hi = max_spent >= 0 ? std::min(kMaxValue, (float)max_spent) : kMaxValue;
-        p.value = std::clamp(p.value + (float)d, 0.f, hi);
+        float lo = std::min(kMinCellSpent, hi);
+        p.value = std::clamp(p.value + (float)d, lo, hi);
         return (int)p.value;
     }
 
@@ -250,7 +253,7 @@ inline bool decode(const std::vector<uint8_t>& d, Wallet& out)
     x.cell.world = r.u32();
     x.cell.value = (float)(int32_t)r.u32();
     if (!r.ok() || !std::isfinite(x.creature.value) || x.creature.value < 0 || x.creature.value > kMaxValue ||
-        x.cell.value < 0 || x.cell.value > kMaxValue)
+        x.cell.value < kMinCellSpent || x.cell.value > kMaxValue)
         return false;
     out = x;
     return true;

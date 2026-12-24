@@ -21,13 +21,17 @@ namespace effects {
 void reassert_cell_electric_vfx(); // P0-06: re-assert active +0x18A/+0x160/+0x190/+0x174 after FUN_00e59e80
 }
 
-// P0-05: FUN_00e7a190 (verified EP1 0x00E7A190, single caller 0x00E7CA47 in SP_sUpdateCells 0x00E7C8C0)
-// uses custom calling convention: ECX = cell* (self), EAX = resData* (other), [esp+4] = float dt,
-// plain ret (caller cleans 4 bytes via `add esp, 4`). Save EAX/ECX/EDX, run C pre-check, skip
-// immediately for Host mate copies / Guest mate mirrors / puppets, or tail-jump to orig.
+// P0-05, VA-P1-08 & VA-P1-09: FUN_00e7a190 (verified EP1 0x00E7A190, single caller 0x00E7CA47 in
+// SP_sUpdateCells 0x00E7C8C0) uses custom calling convention: ECX = cell* (self), EAX = resData* (other),
+// [esp+4] = float dt, plain ret (caller cleans 4 bytes via `add esp, 4`). Save EAX/ECX/EDX, run C pre-check:
+//   0 = run orig normally (tail-jump)
+//   1 = skip immediately (Host mate copies, Guest mirrors, partner puppets)
+//   2 = run orig with scoped cell_ff_damageable_depth (local avatar only when can_pvp_any())
 extern "C" {
 void* cell_o_StepAI = nullptr;
-bool __cdecl cell_step_ai_pre(uint8_t* c) { return cellsync::on_cell_step_ai_pre(c); }
+void __cdecl cell_ff_scope_enter();
+void __cdecl cell_ff_scope_exit();
+uint8_t __cdecl cell_step_ai_pre(uint8_t* c) { return cellsync::on_cell_step_ai_pre(c); }
 void cell_h_StepAI();
 }
 __asm__(".text\n"
@@ -39,13 +43,30 @@ __asm__(".text\n"
         "  pushl %ecx\n"
         "  call _cell_step_ai_pre\n"
         "  addl $4, %esp\n"
-        "  testb %al, %al\n"
+        "  cmpb $1, %al\n"
+        "  je 1f\n"
+        "  cmpb $2, %al\n"
+        "  je 2f\n"
         "  popl %edx\n"
         "  popl %ecx\n"
         "  popl %eax\n"
-        "  jnz 1f\n"
         "  jmp *_cell_o_StepAI\n"
         "1:\n"
+        "  popl %edx\n"
+        "  popl %ecx\n"
+        "  popl %eax\n"
+        "  ret\n"
+        "2:\n"
+        "  call _cell_ff_scope_enter\n"
+        "  popl %edx\n"
+        "  popl %ecx\n"
+        "  popl %eax\n"
+        "  pushl 4(%esp)\n"
+        "  call *_cell_o_StepAI\n"
+        "  addl $4, %esp\n"
+        "  pushl %eax\n"
+        "  call _cell_ff_scope_exit\n"
+        "  popl %eax\n"
         "  ret\n");
 
 namespace cellsync {
@@ -57,7 +78,7 @@ Ctx C;
 static bool g_ok;
 uintptr_t a_Wipe, a_Cine, a_Pair, a_GetData, a_DamageCell, a_KillCell, a_Break, a_Destroy, a_AddFood, a_Populate, a_Rollover, a_GetDamage,
     a_RefCreate, a_Serializer, a_S, a_Fnv, a_Effect, a_TargetParams, a_IsPrey, a_IsThreat, a_ScaleDiff, a_NoAttack, a_Alert, a_React, a_Rest,
-    a_Soft, a_ChunkA, a_ChunkB, a_Bite, a_SpawnLoot, a_EatFood, a_ModelData, a_CellUI, a_DnaFor,
+    a_Soft, a_ChunkA, a_ChunkB, a_Bite, a_SpawnLoot, a_EatFood, a_ModelData, a_CellUI, a_DnaFor, a_LevelOfFood,
     a_CellPlayAnim, a_SpikeBud, a_EpicWeakPart, a_SpecialGrab, a_GetSpecialRes;
 static uintptr_t a_CellHurtAudio, a_CellQueueEvent;
 static bool g_fix_hurt_feedback = true;
@@ -938,7 +959,8 @@ static void downed_tick(uint8_t* a, double now, double dt)
             C.notice(C.my_name() + i18n::tr(" was not revived in time"));
         {
             callguard::Hold ko_dying(g_ko_dying);
-            h_KillCell(a, avatar_idx(), F<void*>(a, kRes), false, 0, 0.f);
+            // Pass 2C P2 #1: pass 0u (not avatar_idx()) so 0x00E5C8E0 skips instead of recording suicide in Timeline.
+            h_KillCell(a, 0u, F<void*>(a, kRes), false, 0, 0.f);
         }
         return;
     }
@@ -1188,6 +1210,72 @@ static uintptr_t resolve_cell_free_attachment()
     return a;
 }
 
+// VA-P1-09: Verified EP1 Spike (Event 4 callback) at VA 0x00E7B280 (cdecl bool(void* msg, float dt),
+// plain ret 0x00E7B2BE/0x00E7B376). Prologue: 8B 0D [gspCellGame] 83 EC 0C 53 56 57.
+static uintptr_t resolve_cell_spike()
+{
+    if (!H)
+        return 0;
+    const uintptr_t a = H->rebase(0x00E7B280u);
+    if (!a || !skg::readable((const void*)a, 12))
+        return 0;
+    const auto* b = (const uint8_t*)a;
+    uint32_t gptr = 0;
+    memcpy(&gptr, b + 2, 4);
+    static constexpr uint8_t kTail[6] = {0x83, 0xEC, 0x0C, 0x53, 0x56, 0x57};
+    if (b[0] != 0x8B || b[1] != 0x0D || gptr != (uint32_t)H->rebase(0x016B3C04u) ||
+        memcmp(b + 6, kTail, sizeof kTail) != 0)
+        return 0;
+    return a;
+}
+
+// VA-P2-03: Verified EP1 sCreateLeakAttachment at VA 0x00E76AF0 (cdecl u32(cell*, const float*, u32, void*, int),
+// plain ret 0x00E76D6D). Prologue: 81 EC 90 00 00 00 F3 0F 10 05 [0x015A7C34].
+static uintptr_t resolve_cell_create_leak()
+{
+    if (!H)
+        return 0;
+    const uintptr_t a = H->rebase(0x00E76AF0u);
+    if (!a || !skg::readable((const void*)a, 14))
+        return 0;
+    const auto* b = (const uint8_t*)a;
+    static constexpr uint8_t kHead[10] = {0x81, 0xEC, 0x90, 0x00, 0x00, 0x00, 0xF3, 0x0F, 0x10, 0x05};
+    uint32_t dptr = 0;
+    memcpy(&dptr, b + 10, 4);
+    if (memcmp(b, kHead, sizeof kHead) != 0 || dptr != (uint32_t)H->rebase(0x015A7C34u))
+        return 0;
+    return a;
+}
+
+// VA-P1-12: Verified EP1 UpdateCallWave at VA 0x00E63BF0 (cdecl void(cell*, int, int*, u16*, u8),
+// plain ret 0x00E63CE4/0x00E63D07). Prologue: 83 EC 38 80 7C 24 4C 00 56 8B 74 24 48.
+static uintptr_t resolve_cell_update_call_wave()
+{
+    if (!H)
+        return 0;
+    const uintptr_t a = H->rebase(0x00E63BF0u);
+    if (!a || !skg::readable((const void*)a, 13))
+        return 0;
+    const auto* b = (const uint8_t*)a;
+    static constexpr uint8_t kHead[13] = {0x83, 0xEC, 0x38, 0x80, 0x7C, 0x24, 0x4C, 0x00, 0x56, 0x8B, 0x74, 0x24, 0x48};
+    if (memcmp(b, kHead, sizeof kHead) != 0)
+        return 0;
+    return a;
+}
+
+// VA-P2-06: AvatarEat (EP1 0x00E7D1D0..0x00E7D1F0) sets S+0x69 (mHasMatingCall) and G+0x51D0 = 6.0f
+// when food reaches 150, while AddFoodPoints (0x00E7CE10) does not.
+static void sync_mating_call_unlock(uint8_t* s)
+{
+    if (!s || !skg::readable(s + 0x1C, 0x4E))
+        return;
+    if (cell_logic::should_unlock_mating_call(F<int32_t>(s, 0x1C), F<uint8_t>(s, 0x69) != 0)) {
+        F<uint8_t>(s, 0x69) = 1;
+        if (uint8_t* g = G(); g && skg::readable(g + 0x51D0, 4))
+            F<float>(g, 0x51D0) = 6.0f;
+    }
+}
+
 static void SK_CDECL h_ClearFrameFlags()
 {
     o_ClearFrameFlags();
@@ -1209,10 +1297,10 @@ static void SK_CDECL h_ClearFrameFlags()
     effects::reassert_cell_electric_vfx();
 }
 
-bool on_cell_step_ai_pre(uint8_t* c)
+uint8_t on_cell_step_ai_pre(uint8_t* c)
 {
-    if (!c || !in_cell() || !skg::readable(c, kAiLock + 1))
-        return false;
+    if (!c || !in_cell() || !skg::readable(c, 0x190))
+        return 0;
     const uint32_t idx = F<uint32_t>(c, 0);
     const bool host = is_host();
     const bool guest = is_guest();
@@ -1230,11 +1318,21 @@ bool on_cell_step_ai_pre(uint8_t* c)
     const bool is_pup = modes::cell_is_puppet(c);
     const auto act = cell_logic::cell_step_policy(true, host, guest, g_solo, mate_copy_host, is_mirror,
                                                   is_mirror_mate, is_pup);
-    if (act == cell_logic::CellStepAction::SkipAll)
-        return true;
-    if (act == cell_logic::CellStepAction::LockAiOnly)
+    if (act == cell_logic::CellStepAction::SkipAll) {
+        // VA-P1-08: preserve vanilla dead-cell anim (+0x18C = 0xA at EP1 0x00E7A209) for non-mate Guest mirrors
+        // without running FUN_00e76a80 (electric + poison clouds).
+        if (is_mirror && !is_mirror_mate && F<uint8_t>(c, kDead) != 0 && F<int>(c, 0x18C) != 8)
+            F<int>(c, 0x18C) = 0xA;
+        return 1;
+    }
+    if (act == cell_logic::CellStepAction::LockAiOnly) {
         F<uint8_t>(c, kAiLock) = 1;
-    return false;
+        return 0;
+    }
+    // VA-P1-09: scope Cell_IsDamageable puppet override strictly to our own avatar's StepAI electric scan.
+    if (cell_logic::should_scope_step_ai_ff(true, c == avatar(), can_pvp_any()))
+        return 2;
+    return 0;
 }
 
 using CellEndTrigger_t = void(SK_CDECL*)(bool);
@@ -1266,6 +1364,7 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_Rollover = H->sym("Simulator::Cell::ShowHealthRollover");
     a_CellUI = H->sym("Simulator::Cell::cCellUI::_ptr"); // rollover_of (tests), camera_snap (BUG-0343)
     a_DnaFor = H->sym("Simulator::Cell::DNAForFood"); // BUG-0351 diagnostics (dna_note)
+    a_LevelOfFood = H->sym("Simulator::Cell::LevelOfFood"); // VA-P2-03: sCreateLeakAttachment source level
     a_GetDamage = H->sym("Simulator::Cell::GetDamageAmount");
     a_TargetParams = H->sym("Simulator::Cell::GetTargetSearchParams");
     a_IsPrey = H->sym("Simulator::Cell::IsPrey");
@@ -1345,6 +1444,12 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
     if (a_StepAI)
         H->hook_create(M, (void*)a_StepAI, (void*)&cell_h_StepAI, &cell_o_StepAI);
     a_FreeAttachment = resolve_cell_free_attachment();
+    if (uintptr_t a = resolve_cell_spike()) // VA-P1-09: scoped FF puppet override for Event 4 Spike
+        H->hook_create(M, (void*)a, (void*)h_Spike, (void**)&o_Spike);
+    if (uintptr_t a = resolve_cell_create_leak()) // VA-P2-03: suppress Guest mirror 0x1B leak, spawn on Host
+        H->hook_create(M, (void*)a, (void*)h_CreateLeakAttachment, (void**)&o_CreateLeakAttachment);
+    if (uintptr_t a = resolve_cell_update_call_wave()) // VA-P1-12: world-space partner/mate call waves
+        H->hook_create(M, (void*)a, (void*)h_UpdateCallWave, (void**)&o_UpdateCallWave);
     if (a_Wipe)
         H->hook_create(M, (void*)a_Wipe, (void*)h_Wipe, (void**)&o_Wipe);
     if (a_NoAttack)
@@ -1507,7 +1612,16 @@ void hurt_avatar(int dmg, int type, uint8_t attacker_id)
         return;
     }
     F<int>(a, kHp) = 0;
-    h_KillCell(a, avatar_idx(), F<void*>(a, kRes), false, type, 0.f); // the pack may save us
+    // Pass 2C P2 #1: pass attacker's puppet cell idx (0 fallback, never avatar_idx()) so 0x00E5C8E0 never logs suicide.
+    uint32_t att_idx = 0;
+    void* att_res = F<void*>(a, kRes);
+    if (attacker_id < 8) {
+        if (uint8_t* att = puppet_cell(attacker_id); att && skg::readable(att, kRes + 4)) {
+            att_idx = F<uint32_t>(att, 0);
+            att_res = F<void*>(att, kRes);
+        }
+    }
+    h_KillCell(a, cell_logic::kill_cell_attacker_idx(att_idx, avatar_idx()), att_res, false, type, 0.f); // the pack may save us
 }
 
 // The mirrors live in the cell pool: once the stage is left (the editor's Creature switch, a
@@ -1744,13 +1858,15 @@ static unsigned g_spends_sent, g_spends_got, g_spends_owed_paid, g_spends_acked;
 // S+0x2C stays its own editors' spends. A guest that reads the row shows DNAForFood(food) - its own count; an older guest
 // ignores the row and plays the host's count (the shared pool, and its spends come off the host's count as in 0.7.15).
 static int g_host_spent_last = 0;      // host: S+0x2C in the last tick in Cell (first sight of a guest in an editor)
-static int g_own_spent_heard = -1;     // guest: our own count from the host's last row cell_spent_own (-1: none)
+static int g_own_spent_heard = -1;     // guest: our own count from the host's last row cell_spent_own
+static bool g_own_spent_heard_ok = false; // Pass 2C #10: distinguish unheard (-1) from a valid negative refund
 static double g_own_spent_at = -100;
 static unsigned g_own_spent_rows = 0;  // tests
 
 static void spend_in(int from, int spent, uint32_t meal, bool cell)
 {
-    if (!is_host() || !g_fix_guest_spend || spent <= 0 || own_progress::active() || rivals_active()) // BUG-1469 / BUG-1546 / BUG-2011: guest's own DNA or non-positive spend
+    if (!is_host() || !g_fix_guest_spend || !cell_logic::valid_cell_editor_spend(spent) || own_progress::active() ||
+        rivals_active()) // BUG-1469 / BUG-1546 / Pass 2C #10: accept bounded signed part-sale refunds (d < 0)
         return;
     if (meal != 0) {
         if (auto it = g_spend_acked.find(from); it != g_spend_acked.end() && (int32_t)(meal - it->second) <= 0)
@@ -1779,7 +1895,7 @@ static void spend_in(int from, int spent, uint32_t meal, bool cell)
         return;
     }
     int before = F<int32_t>(s, 0x2C);
-    int raw = before + spent;
+    int raw = std::max(cell_logic::kMinCellEditorSpend, before + spent);
     int next = cell_logic::clamp_spent(raw, dna_for_food_now(), g_fix_dna_nonneg);
     if (next != raw)
         g_dna_clamped++;
@@ -1822,7 +1938,7 @@ static void spend_tick(bool cell, bool was_in_cell)
             int max_sp = dna_for_food_now();
             for (auto& [id, o] : g_spend_owed) {
                 int before = F<int32_t>(s, 0x2C);
-                int raw = before + o.spent;
+                int raw = std::max(cell_logic::kMinCellEditorSpend, before + o.spent);
                 int next = cell_logic::clamp_spent(raw, max_sp, g_fix_dna_nonneg);
                 if (next != raw)
                     g_dna_clamped++;
@@ -1874,14 +1990,15 @@ void spend_measure()
         H->log(M, SK_INFO, "cell: our own editor's spend of %d DNA is our own world's: not sent (BUG-1507)", d);
         return;
     }
+    int send_d = std::clamp(d, cell_logic::kMinCellEditorSpend, cell_logic::kMaxCellEditorSpend - 1);
     net::Writer w;
     w.u32(0); // no food
     w.u8(0);
     g_spend_meal = g_meals.sent(0);
     w.u32(g_spend_meal);
-    w.u32((uint32_t)d);
+    w.u32((uint32_t)send_d);
     C.sess->send_reliable_to(0, net::MSG_CELL_FOOD, w);
-    g_spend_pending += d;
+    g_spend_pending += send_d;
     g_spends_sent++;
 }
 
@@ -1902,7 +2019,8 @@ int spent_guest_want(int host_spent)
         return host_spent;
     bool clamped = false;
     int w = cell_logic::guest_want_spent(host_spent, g_own_spent_heard, H->time_seconds() - g_own_spent_at,
-                                         g_spend_pending, g_fix_guest_spend, g_fix_dna_nonneg, dna_for_food_now(), &clamped);
+                                         g_spend_pending, g_fix_guest_spend, g_fix_dna_nonneg, dna_for_food_now(),
+                                         &clamped, g_own_spent_heard_ok);
     if (clamped)
         g_dna_clamped++;
     return w;
@@ -1912,6 +2030,7 @@ int spent_guest_want(int host_spent)
 void own_spent_heard(int v)
 {
     g_own_spent_heard = v;
+    g_own_spent_heard_ok = true;
     g_own_spent_at = H->time_seconds();
     g_own_spent_rows++;
 }
@@ -1961,6 +2080,7 @@ static void spend_reset()
     g_own_ed_due = g_spent_seen_ok = false;
     g_spend_pending = 0;
     g_own_spent_heard = -1;
+    g_own_spent_heard_ok = false;
 }
 std::string spend_status()
 {
@@ -2067,7 +2187,8 @@ static FoodMsg read_food(net::Reader& r)
     m.has_meal = r.ok();
     if (m.has_meal) {
         m.spent = (int)r.u32();
-        m.has_spent = r.ok() && m.spent >= 0 && m.spent < 10000; // BUG-2011: forbid negative editor spends
+        // Pass 2C #10: accept bounded signed part-sale refunds (d < 0) in addition to positive spends.
+        m.has_spent = r.ok() && cell_logic::valid_cell_editor_spend(m.spent);
     }
     return m;
 }
@@ -2334,7 +2455,12 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 trace::ev("eat", "from shrink", "from %u shrink c%u (%s) to level %d food=%d: %s", from, idx, what, (int)arg,
                           food, shrunk ? "applied" : !g_fix_plant_shrink ? "cell.plant_shrink off" : is_plant ? "refused" : "not a plant");
                 if (shrunk && food && !own_progress::active() && !rivals_active())
-                    food_in_step([food, plant = e.plant] { o_AddFood(food, plant); });
+                    food_in_step([food, plant = e.plant] {
+                        if (!in_cell() || !avatar())
+                            return;
+                        o_AddFood(food, plant);
+                        sync_mating_call_unlock(S());
+                    });
             }
             if (!shrunk && food) { // eaten/shrunk first or refused: no points for it (rollback)
                 g_n.eats_late++;
@@ -2387,7 +2513,12 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 g_n.eats_in++;
                 o_Destroy(idx, arg & 1, 0.f, 0); // with the loot the game asked for on the guest
                 if (food && !own_progress::active() && !rivals_active()) // BUG-1469 / BUG-1546: guest's meal is its own food
-                    food_in_step([food, plant] { o_AddFood(food, plant); });
+                    food_in_step([food, plant] {
+                        if (!in_cell() || !avatar())
+                            return;
+                        o_AddFood(food, plant);
+                        sync_mating_call_unlock(S());
+                    });
             } else if (food) {
                 // somebody ate it first (or refused): no points for it. Roll back.
                 g_n.eats_late++;
@@ -2436,9 +2567,12 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             bool food_ok = f.valid && f.amount > 0 && f.amount < 1000;
             if (food_ok && !own_progress::active() && !rivals_active()) // BUG-1469 / BUG-1546: guest's meal is its own food
                 food_in_step([from, f] {
+                    if (!in_cell() || !avatar())
+                        return;
                     uint8_t* s0 = S();
                     int before = s0 ? F<int32_t>(s0, 0x1C) : 0;
                     o_AddFood(f.amount, f.plant);
+                    sync_mating_call_unlock(s0);
                     if (C.food_cause && s0 && f.amount != 0)
                         C.food_cause(from, before, f.amount);
                 });
@@ -2455,12 +2589,26 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             bool has_ack = r.ok();
             if (C.pace_heard) // BUG-0510: the host's pace divisor (an older host sends none: the full sum)
                 C.pace_heard(r.ok() && r.left() >= 1 ? r.u8() : 1);
+            // Pass 2C #6: optional trailing post-1000 diet overflow counters (S+0x24 mExtraPlantFood, S+0x28 mExtraMeatFood).
+            bool has_extra = false;
+            int32_t extra_plant = 0, extra_meat = 0;
+            if (r.ok() && r.left() >= 8) {
+                int32_t ep = (int32_t)r.u32();
+                int32_t em = (int32_t)r.u32();
+                if (r.ok()) {
+                    has_extra = true;
+                    extra_plant = cell_logic::clamp_extra_food_counter(ep);
+                    extra_meat = cell_logic::clamp_extra_food_counter(em);
+                }
+            }
             if (own_progress::active() || rivals_active()) { // BUG-1469 / BUG-1546: our food is our own
                 g_meals.diff(food, has_ack, ack, 0, 0, g_fix_foodseq);
                 return;
             }
             // the difference is taken when it is applied (in the step): two totals before a step apply once
-            food_in_step([food, plant, ack, has_ack] {
+            food_in_step([food, plant, ack, has_ack, has_extra, extra_plant, extra_meat] {
+                if (!in_cell() || !avatar())
+                    return;
                 uint8_t* s = S();
                 if (!s)
                     return;
@@ -2490,6 +2638,14 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                     }
                 }
                 F<int32_t>(s, 0x20) = plant;
+                if (has_extra) {
+                    F<int32_t>(s, 0x24) = extra_plant;
+                    F<int32_t>(s, 0x28) = extra_meat;
+                } else if (F<int32_t>(s, 0x1C) < 1000) {
+                    F<int32_t>(s, 0x24) = 0;
+                    F<int32_t>(s, 0x28) = 0;
+                }
+                sync_mating_call_unlock(s);
             });
         }
     }
@@ -2838,6 +2994,8 @@ bool set_food_and_spent(int food, std::optional<int> spent, int plant)
     if (!(in_cell() && S() && avatar()))
         return false;
     food_in_step([food, spent, plant] {
+        if (!in_cell() || !avatar())
+            return;
         uint8_t* s = S();
         if (!s)
             return;
@@ -2866,6 +3024,10 @@ bool set_food_and_spent(int food, std::optional<int> spent, int plant)
             }
         }
         F<int32_t>(s, 0x20) = std::clamp(want_plant, 0, std::max(0, F<int32_t>(s, 0x1C)));
+        // Pass 2C #6: clear stale Host post-1000 diet overflow counters (S+0x24 / S+0x28).
+        F<int32_t>(s, 0x24) = 0;
+        F<int32_t>(s, 0x28) = 0;
+        sync_mating_call_unlock(s);
         // BUG-1903: a negative editor result is a refund, including -1. Only a missing value preserves local spent.
         if (spent) {
             int next = cell_logic::clamp_spent(*spent, dna_for_food_now(), g_fix_dna_nonneg);
@@ -2893,6 +3055,8 @@ bool set_food_preserve_dna(int food)
     if (!(in_cell() && S() && avatar()))
         return false;
     food_in_step([food] {
+        if (!in_cell() || !avatar())
+            return;
         uint8_t* s = S();
         if (!s)
             return;
@@ -2919,6 +3083,10 @@ bool set_food_preserve_dna(int food)
         }
         int after_food = F<int32_t>(s, 0x1C);
         F<int32_t>(s, 0x20) = std::clamp(want_plant, 0, std::max(0, after_food));
+        // Pass 2C #6: clear stale post-1000 overflow counters and VA-P2-06 unlock mating call if >= 150.
+        F<int32_t>(s, 0x24) = 0;
+        F<int32_t>(s, 0x28) = 0;
+        sync_mating_call_unlock(s);
         int dna_after = (a_DnaFor && after_food >= 0 && after_food <= 1000) ? ((DnaFor_t)a_DnaFor)(after_food) : -1;
         int next_spent = cell_rivals_logic::host_unlock_adjusted_spent(cur_spent, dna_before, dna_after);
         if (g_fix_dna_nonneg && dna_after >= 0) {
