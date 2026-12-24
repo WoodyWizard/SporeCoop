@@ -1851,6 +1851,181 @@ static void test_wave2_ga_p1_44_45_46_47()
     CHECK(!talk_bubble_target_allowed(false, false, false, false, true));// unlisted object
 }
 
+static void test_pass2_ga_play_audit_fixes()
+{
+    using namespace adventure;
+
+    // P0 #278 #4: Mind Meld (0x49) skips AB_POSSE_RECRUIT emission when creature+0xE68 != 0.
+    CHECK(should_emit_posse_recruit(false));
+    CHECK(!should_emit_posse_recruit(true));
+
+    // P1 #278 #28: g_suppress_goal_credit blocks mirrored CreditGoal double-credits (0 -> 2).
+    CHECK(!should_suppress_credit_goal(false));
+    CHECK(should_suppress_credit_goal(true));
+
+    // P0 #302 #2: GA vehicle HP sync predicate (paired with g_buildings[lser].hp refresh).
+    CHECK(should_sync_vehicle_hp(100.f, 80.f));
+    CHECK(should_sync_vehicle_hp(80.f, 80.1f));
+    CHECK(!should_sync_vehicle_hp(80.f, 80.02f));
+    CHECK(!should_sync_vehicle_hp(80.f, 0.f));
+    CHECK(!should_sync_vehicle_hp(80.f, std::numeric_limits<float>::quiet_NaN()));
+
+    // P0 #302 #3: Kind6HoldTracker prevents Bring X to Y / Proximity Hold ping-pong.
+    {
+        Kind6HoldTracker k6;
+        // Single-count (required = 1): Peer 1 enters; Peer 0 outside tries uncredit -> suppressed.
+        k6.add_hold(0, 2, 1, 1);
+        CHECK(k6.peer_holds(0, 2, 1));
+        CHECK(!k6.peer_holds(0, 2, 0));
+        CHECK(k6.any_holds(0, 2));
+        CHECK(k6.peer_mask(0, 2) == (uint8_t)(1u << 1));
+        CHECK(!k6.remove_hold(0, 2, 0, 1)); // Peer 0 did not hold -> suppressed!
+        // Peer 0 also enters; Peer 1 leaves -> still held by Peer 0 -> suppressed!
+        k6.add_hold(0, 2, 0, 1);
+        CHECK(k6.peer_mask(0, 2) == (uint8_t)((1u << 0) | (1u << 1)));
+        CHECK(!k6.remove_hold(0, 2, 1, 1));
+        CHECK(k6.any_holds(0, 2));
+        // Peer 0 leaves -> nobody holds -> uncredit fires!
+        CHECK(k6.remove_hold(0, 2, 0, 1));
+        CHECK(!k6.any_holds(0, 2));
+
+        // Multi-count (required = 2): Leader brings 2 items; Peer 1 outside suppressed; dropping 1 uncredits.
+        k6.add_hold(1, 0, 0, 2);
+        k6.add_hold(1, 0, 0, 2);
+        CHECK(k6.total_holds(1, 0) == 2u);
+        CHECK(!k6.remove_hold(1, 0, 1, 2));
+        CHECK(k6.remove_hold(1, 0, 0, 2)); // 2 -> 1 (< required)
+        CHECK(k6.remove_hold(1, 0, 0, 2)); // 1 -> 0
+        CHECK(!k6.any_holds(1, 0));
+
+        // Departing peer holding Kind 6 drops effective credit on clear_peer.
+        k6.add_hold(0, 3, 2, 1);
+        k6.add_hold(0, 4, 2, 1);
+        k6.add_hold(0, 4, 0, 1);
+        auto dropped = k6.clear_peer(2);
+        CHECK(dropped.size() == 1u);
+        CHECK(dropped[0].act == 0u && dropped[0].slot == 3u && dropped[0].drop_count == 1u);
+        CHECK(!k6.any_holds(0, 3));
+        CHECK(k6.any_holds(0, 4)); // Peer 0 still holds slot 4
+    }
+    {
+        // FollowerProposalDedup::clear_goal lets a follower re-propose immediately after leaving/re-entering.
+        FollowerProposalDedup dedup;
+        CHECK(dedup.accept(10, 0, 2, 0x100u, 1, 1.0));
+        CHECK(!dedup.accept(10, 0, 2, 0x100u, 1, 1.1));
+        dedup.clear_goal(0, 2);
+        CHECK(dedup.accept(10, 0, 2, 0x100u, 1, 1.1));
+    }
+
+    // P0 #303 #4: GA Esc menu (state == 4) under no-MP-pause is live play, while state==3-gated jobs defer.
+    CHECK(is_live_play_state(3, false));
+    CHECK(is_live_play_state(3, true));
+    CHECK(!is_live_play_state(4, false));
+    CHECK(is_live_play_state(4, true));
+    CHECK(!is_live_play_state(5, true));
+    CHECK(!is_live_play_state(6, true));
+    CHECK(!is_live_play_state(0, true));
+
+    CHECK(adv_job_requires_state3(1));                 // CreditGoal
+    CHECK(adv_job_requires_state3(2));                 // UncreditGoal
+    CHECK(!adv_job_requires_state3(3));                // KillBuilding (live sim)
+    CHECK(adv_job_requires_state3(4));                 // ApplyOutcome (must defer, never discard!)
+    CHECK(adv_job_requires_state3(5, ext::PROP_GATE_OPEN));
+    CHECK(!adv_job_requires_state3(5, ext::PROP_EXPLODE));
+    CHECK(!adv_job_requires_state3(6));                // AbilityFx
+    CHECK(!adv_job_requires_state3(7));                // SpawnMissingActor
+    CHECK(!adv_job_requires_state3(10));               // VehicleKill
+    CHECK(adv_job_requires_state3(12));                // SyncTimers
+    CHECK(!adv_job_requires_state3(13));               // TimeSync
+
+    // P1 #278 #30: Poison DoT dedup, 0.25 s cadence, damageType = 7, inclusive final tick; Charge 0x1F 10.0f & !baby.
+    CHECK(kPoisonDotDamageType == 7);
+    CHECK(std::fabs(kPoisonDotRateSec - 0.25) < 1e-9);
+    {
+        PoisonDotTracker pd;
+        for (int i = 0; i < 10; i++)
+            pd.apply_or_refresh(77u, 500u, 20.f, 2.0, 10.0);
+        CHECK(pd.size() == 1u); // deduplicated, never stacked 10x!
+        float total_dmg = 0.f;
+        int total_ticks = 0;
+        for (int ms = 250; ms <= 2500; ms += 250) {
+            auto due = pd.step(77u, 10.0 + (double)ms / 1000.0);
+            for (const auto& t : due) {
+                CHECK(t.target_serial == 500u);
+                CHECK(std::fabs(t.damage - 5.f) < 1e-4f); // 20 dps * 0.25 s = 5 dmg/tick
+                total_dmg += t.damage;
+                total_ticks++;
+            }
+        }
+        CHECK(total_ticks == 8); // inclusive final tick at t=12.0 s!
+        CHECK(std::fabs(total_dmg - 40.f) < 1e-4f);
+        CHECK(pd.empty());
+
+        // Run change prunes stale DoTs.
+        pd.apply_or_refresh(77u, 501u, 10.f, 2.0, 20.0);
+        CHECK(pd.step(78u, 20.25).empty());
+        CHECK(pd.empty());
+    }
+    CHECK(std::fabs(charge_knockback_strength(100.f, false) - 10.f) < 1e-5f);
+    CHECK(std::fabs(charge_knockback_strength(50.f, false) - 5.f) < 1e-5f);
+    CHECK(std::fabs(charge_knockback_strength(5.f, false) - 1.f) < 1e-5f);
+    CHECK(std::fabs(charge_knockback_strength(500.f, false) - 10.f) < 1e-5f);
+    CHECK(charge_knockback_strength(100.f, true) == 0.f); // avatar/baby skipped!
+    CHECK(charge_knockback_strength(std::numeric_limits<float>::quiet_NaN(), false) == 0.f);
+
+    // P1 #302 #16: GoalVisitedTracker deduplicates Kind 1 (Move To) & Kind 9 (Give/Deliver) per (act, slot, obj_id).
+    {
+        GoalVisitedTracker gv;
+        CHECK(gv.mark_visited(0, 1, 0xABCDu));
+        CHECK(!gv.mark_visited(0, 1, 0xABCDu)); // duplicate visit blocked!
+        CHECK(gv.is_visited(0, 1, 0xABCDu));
+        CHECK(gv.mark_visited(0, 1, 0xABCEu));  // different landmark allowed
+        CHECK(gv.mark_visited(0, 2, 0xABCDu));  // different goal slot allowed
+        CHECK(gv.mark_visited(1, 1, 0xABCDu));  // different act allowed
+        CHECK(gv.mark_visited(0, 1, 0u));       // obj_id == 0 never blocked
+        CHECK(gv.mark_visited(0, 1, 0u));
+    }
+
+    // P1 #303 #2 (ga-side): Unified GA party difficulty for solo-in-GA & Space Rivals runs,
+    // plus Host vs Guest party_tuning resolution (Guests still scale even when party::percent_now() == 100).
+    CHECK(adventure_party_percent(3 /*k200*/, 1, false) == 100); // solo-in-GA -> 100%
+    CHECK(adventure_party_percent(4 /*kAuto*/, 1, false) == 100);
+    CHECK(adventure_party_percent(3 /*k200*/, 4, true) == 100);  // Space Rivals -> 100%
+    CHECK(adventure_party_percent(4 /*kAuto*/, 4, true) == 100); // Space Rivals -> 100%
+    CHECK(adventure_party_percent(4 /*kAuto*/, 2, false) == 125);
+    CHECK(adventure_party_percent(4 /*kAuto*/, 4, false) == 175);
+    CHECK(adventure_party_percent(3 /*k200*/, 2, false) == 200);
+
+    // Guest (elected Run Leader or Follower) with party::percent_now() == 100 still scales 125%-200% in 2p-4p GA.
+    CHECK(resolve_ga_party_percent(false, 4 /*kAuto*/, 2, 100, false) == 125);
+    CHECK(resolve_ga_party_percent(false, 4 /*kAuto*/, 3, 100, false) == 150);
+    CHECK(resolve_ga_party_percent(false, 4 /*kAuto*/, 4, 100, false) == 175);
+    CHECK(resolve_ga_party_percent(false, 3 /*k200*/, 2, 100, false) == 200);
+    // Guest stays 100% in solo-in-GA and Space Rivals.
+    CHECK(resolve_ga_party_percent(false, 4 /*kAuto*/, 1, 100, false) == 100);
+    CHECK(resolve_ga_party_percent(false, 3 /*k200*/, 1, 100, false) == 100);
+    CHECK(resolve_ga_party_percent(false, 4 /*kAuto*/, 4, 100, true) == 100);
+    CHECK(resolve_ga_party_percent(false, 3 /*k200*/, 4, 100, true) == 100);
+    // Host respects core.party_tuning off (party_percent_now == 100 with choice != k100) and scales when enabled.
+    CHECK(resolve_ga_party_percent(true, 4 /*kAuto*/, 2, 100, false) == 100);
+    CHECK(resolve_ga_party_percent(true, 3 /*k200*/, 2, 100, false) == 100);
+    CHECK(resolve_ga_party_percent(true, 4 /*kAuto*/, 2, 125, false) == 125);
+    CHECK(resolve_ga_party_percent(true, 4 /*kAuto*/, 4, 200, false) == 175);
+    CHECK(resolve_ga_party_percent(true, 3 /*k200*/, 2, 200, false) == 200);
+    CHECK(resolve_ga_party_percent(true, 4 /*kAuto*/, 1, 200, false) == 100); // solo-in-GA on Host -> 100%
+    CHECK(resolve_ga_party_percent(true, 3 /*k200*/, 4, 200, true) == 100);  // Space Rivals on Host -> 100%
+
+    // NPC->avatar pre-scale compensation: 4p lobby pre-scaled 20 dmg -> 40 dmg (200%), solo-in-GA restores 20 dmg (100%).
+    CHECK(std::fabs(scale_npc_hit_player_compensation(40.f, 100, 200) - 20.f) < 1e-4f);
+    // 2p GA in 4p auto lobby: pre-scaled 20 -> 35 (175%), compensated to 25 (125%).
+    CHECK(std::fabs(scale_npc_hit_player_compensation(35.f, 125, 175) - 25.f) < 1e-4f);
+    // Equal pct is exact no-op.
+    CHECK(scale_npc_hit_player_compensation(20.f, 100, 100) == 20.f);
+    // Leader->NPC compensation cancels 4p lobby npc_pct=200 back to 100% for solo-in-GA.
+    float comp_hit = scale_leader_direct_hit_compensation(20.f, 100, 200);
+    CHECK(std::fabs(scale_player_hit_npc(comp_hit, 200) - 20.f) < 1e-4f);
+}
+
 int main()
 {
     test_marker_sig();
@@ -1877,6 +2052,7 @@ int main()
     test_bug2049_2050_hud_timers_dialog_and_downed();
     test_p0_22_23_gate_unlink_and_ability_hit();
     test_wave2_ga_p1_44_45_46_47();
+    test_pass2_ga_play_audit_fixes();
     // Audit 0.8.10: GuestRespawnState with allow_zero_lives transitions cleanly to downed instead of returning false
     {
         adventure::GuestRespawnState grs;

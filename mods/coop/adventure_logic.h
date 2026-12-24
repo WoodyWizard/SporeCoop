@@ -33,7 +33,11 @@ constexpr float kLegacyPuppetScaleK = 1.15f;          // BUG-1254 legacy Creatur
 constexpr uint32_t kScenarioObjectTypeCreature = 0xE34E8A60u; // cScenarioClass::GetObjectType value for creatures
 
 // Goal kinds in Spore Galactic Adventures (docs/re/adventure.md)
+constexpr uint32_t kGoalKindMoveTo = 1;
 constexpr uint32_t kGoalKindDefeat = 3;
+constexpr uint32_t kGoalKindBring = 6;
+constexpr uint32_t kGoalKindCollect = 7;
+constexpr uint32_t kGoalKindGive = 9;
 constexpr uint32_t kAdventureResourceType = 0x366A930Du;
 constexpr uint32_t kAdventureGroup = 0x408A0000u;
 // Spore registered "gameplay" pause token (slot 1, flags 3) for cGameTimeManager::Pause/Resume (BUG-1696).
@@ -237,6 +241,13 @@ struct FollowerProposalDedup {
     {
         last_run = 0;
         recent.clear();
+    }
+
+    void clear_goal(uint32_t act, uint32_t slot)
+    {
+        recent.erase(std::remove_if(recent.begin(), recent.end(),
+                                    [act, slot](const Entry& e) { return e.act == act && e.slot == slot; }),
+                     recent.end());
     }
 
     // Returns true if this proposal should be sent, false if it is a duplicate to suppress.
@@ -487,9 +498,10 @@ struct PartyLivesState {
 // Computes the scaling percentage from `all.party_difficulty` and active adventure participant count so Host and
 // Guests (including when a Guest is elected Run Leader) scale identically. Under `auto` (choice == 4), applies
 // +25% per extra captain (1p=100%, 2p=125%, 3p=150%, 4p=175%, cap 200%); fixed choices support 100%..300%.
-inline int adventure_party_percent(int choice, int active_players)
+// Suppressed to 100% for solo-in-GA runs (active_players <= 1) and Space Rivals sessions.
+inline int adventure_party_percent(int choice, int active_players, bool rivals_mode = false)
 {
-    if (active_players <= 1)
+    if (rivals_mode || active_players <= 1)
         return 100;
     switch (choice) {
     case 0: return 100; // party::k100
@@ -501,6 +513,21 @@ inline int adventure_party_percent(int choice, int active_players)
     case 6: return 300; // party::k300
     default: return 100;
     }
+}
+
+// Resolves active GA party difficulty percent on Host or Guest:
+// - Suppressed to 100% for solo-in-GA (active_players <= 1) and Space Rivals sessions.
+// - On Host only, respects `coop.fix core.party_tuning off` (party::percent_now() == 100 despite choice != k100).
+// - On Guests, never gated on party::percent_now() == 100 so elected Guest Leaders and Guest Followers
+//   still scale cleanly in 2p-4p co-op GA runs.
+inline int resolve_ga_party_percent(bool is_host, int choice, int active_players, int party_percent_now,
+                                    bool rivals_mode = false)
+{
+    if (rivals_mode || active_players <= 1)
+        return 100;
+    if (is_host && choice != 0 && party_percent_now == 100)
+        return 100;
+    return adventure_party_percent(choice, active_players, rivals_mode);
 }
 
 inline float scale_player_hit_npc(float damage, int pct)
@@ -517,6 +544,15 @@ inline float scale_leader_direct_hit_compensation(float damage, int want_pct, in
     if (!std::isfinite(damage) || damage <= 0.f || want_pct <= 0 || npc_pct <= 0 || want_pct == npc_pct)
         return damage;
     return damage * (float)npc_pct / (float)want_pct;
+}
+
+// Adjusts an NPC->avatar hit in adventure::damage_filter after npc.cpp applied party::npc_hits_player at `npc_pct`
+// so solo-in-GA and Space Rivals runs stay at 100% and co-op GA runs match `want_pct` symmetrically.
+inline float scale_npc_hit_player_compensation(float damage, int want_pct, int npc_pct)
+{
+    if (!std::isfinite(damage) || damage <= 0.f || want_pct <= 0 || npc_pct <= 0 || want_pct == npc_pct)
+        return damage;
+    return damage * (float)want_pct / (float)npc_pct;
 }
 
 // Per-captain powerups: MedKit (1) and EnergyKit (2) are never broadcast as destructive deletions so every captain
@@ -585,6 +621,274 @@ inline uint32_t mind_meld_duration_ms(float duration_sec)
     float clamped = std::clamp(duration_sec, 1.f, 60.f);
     return (uint32_t)std::lround(clamped * 1000.f);
 }
+
+// Mind Meld (0x49) calls cPosseSimulator::AddMember internally while creature+0xE68 != 0.
+// Skip emitting AB_POSSE_RECRUIT on mind-melded targets so receivers do not apply Mind Meld twice and
+// underflow mnUncountedMembers.
+inline bool should_emit_posse_recruit(bool is_mind_melded) { return !is_mind_melded; }
+
+// Suppresses native CreditGoal calls triggered as side effects of mirrored AB_SOCIAL_SUCCESS, AB_POSSE_RECRUIT,
+// AB_CHARM, or PROP_GATE_OPEN so multi-count Befriend/Ally/Bring goals do not double-credit (0 -> 2).
+inline bool should_suppress_credit_goal(bool suppress_flag) { return suppress_flag; }
+
+// Vehicle HP sync threshold in follower_apply_vehicles: any update also refreshes g_buildings[lser].hp so
+// poll_building_deaths does not echo PROP_DAMAGE back to the leader.
+inline bool should_sync_vehicle_hp(float local_hp, float remote_hp)
+{
+    return std::isfinite(local_hp) && std::isfinite(remote_hp) && remote_hp > 0.f &&
+           std::fabs(local_hp - remote_hp) > 0.05f;
+}
+
+// Under no-MP-pause (pause_guard), GA Esc menu (state == 4) keeps live simulation running;
+// treat it as live play while deferring native state==3-gated jobs (CreditGoal/UncreditGoal/ApplyOutcome/
+// PROP_GATE_OPEN/SyncTimers) until Esc closes instead of discarding them.
+inline bool is_live_play_state(int32_t state, bool no_mp_pause)
+{
+    return state == 3 || (state == 4 && no_mp_pause);
+}
+
+inline bool adv_job_requires_state3(uint8_t job_kind, uint8_t prop_subtype = 0)
+{
+    // AdvJobKind: 1=CreditGoal, 2=UncreditGoal, 4=ApplyOutcome, 5=PropEvent, 12=SyncTimers; PROP_GATE_OPEN=4
+    if (job_kind == 1u || job_kind == 2u || job_kind == 4u || job_kind == 12u)
+        return true;
+    if (job_kind == 5u && prop_subtype == 4u)
+        return true;
+    return false;
+}
+
+// Charge (0x1F) knockback matches retail EP1 sKnockbackScale (0x01582ED0 = 10.0f) and skips
+// avatar-flagged (+0xB58 & 0x200) or baby (+0xB34 == 0) targets (EP1 0x00C20768).
+constexpr float kChargeKnockbackScale = 10.0f;
+inline float charge_knockback_strength(float power, bool is_avatar_or_baby)
+{
+    if (is_avatar_or_baby || !std::isfinite(power))
+        return 0.f;
+    return std::clamp(power * 0.01f, 0.1f, 1.0f) * kChargeKnockbackScale;
+}
+
+// Poison Blade DoT (SPCreatureBase.cpp:8242): deduplicated per target (refreshes active entry instead of
+// stacking), ticks every 0.25 s dealing dps * 0.25f with damageType = 7 (kPoison) inclusive of final tick.
+constexpr double kPoisonDotRateSec = 0.25;
+constexpr int kPoisonDotDamageType = 7;
+
+struct PoisonDotEntry {
+    uint32_t run_id = 0;
+    uint32_t target_serial = 0;
+    float dps = 0.f;
+    double next_tick = 0.0;
+    double end_at = 0.0;
+};
+
+struct PoisonDotTracker {
+    static constexpr size_t kMaxEntries = 32;
+    std::vector<PoisonDotEntry> entries;
+
+    void clear() { entries.clear(); }
+    bool empty() const { return entries.empty(); }
+    size_t size() const { return entries.size(); }
+
+    void apply_or_refresh(uint32_t run_id, uint32_t target_serial, float dps, double duration_sec, double now)
+    {
+        if (run_id == 0 || target_serial == 0 || !std::isfinite(dps) || dps <= 0.f ||
+            !std::isfinite(duration_sec) || duration_sec <= 0.f)
+            return;
+        float clamped_dps = std::clamp(dps, 0.5f, 200.f);
+        double clamped_dur = std::clamp(duration_sec, kPoisonDotRateSec, 30.0);
+        double end_at = now + clamped_dur;
+        for (auto& e : entries) {
+            if (e.target_serial == target_serial) {
+                e.run_id = run_id;
+                e.dps = clamped_dps;
+                if (e.next_tick <= now || e.next_tick > now + kPoisonDotRateSec)
+                    e.next_tick = now + kPoisonDotRateSec;
+                e.end_at = end_at;
+                return;
+            }
+        }
+        if (entries.size() >= kMaxEntries)
+            return;
+        entries.push_back({run_id, target_serial, clamped_dps, now + kPoisonDotRateSec, end_at});
+    }
+
+    struct DueTick {
+        uint32_t target_serial = 0;
+        float damage = 0.f;
+    };
+
+    std::vector<DueTick> step(uint32_t active_run_id, double now)
+    {
+        std::vector<DueTick> due;
+        for (auto it = entries.begin(); it != entries.end();) {
+            if (it->run_id != active_run_id) {
+                it = entries.erase(it);
+                continue;
+            }
+            while (it->next_tick <= now + 1e-6 && it->next_tick <= it->end_at + 1e-6) {
+                due.push_back({it->target_serial, it->dps * (float)kPoisonDotRateSec});
+                it->next_tick += kPoisonDotRateSec;
+            }
+            if (it->next_tick > it->end_at + 1e-6)
+                it = entries.erase(it);
+            else
+                ++it;
+        }
+        return due;
+    }
+
+    void erase_target(uint32_t target_serial)
+    {
+        entries.erase(std::remove_if(entries.begin(), entries.end(),
+                                     [target_serial](const PoisonDotEntry& e) {
+                                         return e.target_serial == target_serial;
+                                     }),
+                      entries.end());
+    }
+};
+
+// Tracks per-(act, slot) per-peer hold counts for Goal Kind 6 ("Bring X to Y" / Proximity Hold) so Leader
+// never uncredits while any peer still holds satisfaction and Followers never uncredit a slot they did not hold.
+struct Kind6HoldTracker {
+    static constexpr uint8_t kMaxPeers = 8;
+    struct SlotCounts {
+        uint8_t by_peer[kMaxPeers] = {};
+        uint32_t required = 1;
+    };
+    std::map<uint64_t, SlotCounts> slots;
+
+    static uint64_t key(uint32_t act, uint32_t slot) { return ((uint64_t)act << 32) | slot; }
+
+    void reset() { slots.clear(); }
+
+    bool peer_holds(uint32_t act, uint32_t slot, uint8_t peer_id) const
+    {
+        if (peer_id >= kMaxPeers)
+            return false;
+        auto it = slots.find(key(act, slot));
+        return it != slots.end() && it->second.by_peer[peer_id] > 0;
+    }
+
+    uint32_t total_holds(uint32_t act, uint32_t slot) const
+    {
+        auto it = slots.find(key(act, slot));
+        if (it == slots.end())
+            return 0;
+        uint32_t sum = 0;
+        for (uint8_t c : it->second.by_peer)
+            sum += c;
+        return sum;
+    }
+
+    bool any_holds(uint32_t act, uint32_t slot) const { return total_holds(act, slot) > 0; }
+
+    uint8_t peer_mask(uint32_t act, uint32_t slot) const
+    {
+        auto it = slots.find(key(act, slot));
+        if (it == slots.end())
+            return 0;
+        uint8_t m = 0;
+        for (uint8_t i = 0; i < kMaxPeers; i++)
+            if (it->second.by_peer[i] > 0)
+                m |= (uint8_t)(1u << i);
+        return m;
+    }
+
+    // Records `peer_id` satisfying (act, slot). For single-count goals (required <= 1), each peer caps at 1 hold;
+    // for multi-count goals (required > 1), allows up to `required` holds per peer.
+    void add_hold(uint32_t act, uint32_t slot, uint8_t peer_id, uint32_t required = 1)
+    {
+        if (peer_id >= kMaxPeers)
+            return;
+        auto& sc = slots[key(act, slot)];
+        uint32_t cap = std::clamp(required > 0 ? required : 1u, 1u, 255u);
+        sc.required = std::max(sc.required, cap);
+        if (sc.by_peer[peer_id] < cap)
+            sc.by_peer[peer_id]++;
+    }
+
+    // Removes one hold from `peer_id`. Returns true ONLY if `peer_id` held satisfaction AND removing it should
+    // decrement the authoritative goal count (total becomes 0 for required <= 1, or drops below required for > 1).
+    bool remove_hold(uint32_t act, uint32_t slot, uint8_t peer_id, uint32_t required = 1)
+    {
+        if (peer_id >= kMaxPeers)
+            return false;
+        auto it = slots.find(key(act, slot));
+        if (it == slots.end() || it->second.by_peer[peer_id] == 0)
+            return false;
+        it->second.by_peer[peer_id]--;
+        uint32_t req = std::max(required > 0 ? required : 1u, it->second.required);
+        uint32_t sum = 0;
+        for (uint8_t c : it->second.by_peer)
+            sum += c;
+        if (sum == 0)
+            slots.erase(it);
+        return req <= 1u ? (sum == 0) : (sum < req);
+    }
+
+    struct DroppedHold {
+        uint32_t act = 0;
+        uint32_t slot = 0;
+        uint32_t drop_count = 0;
+    };
+
+    // Clears all holds owned by a departing peer and reports any (act, slot) whose effective credit dropped.
+    std::vector<DroppedHold> clear_peer(uint8_t peer_id)
+    {
+        std::vector<DroppedHold> out;
+        if (peer_id >= kMaxPeers)
+            return out;
+        for (auto it = slots.begin(); it != slots.end();) {
+            uint8_t had = it->second.by_peer[peer_id];
+            if (had == 0) {
+                ++it;
+                continue;
+            }
+            uint32_t req = std::max(1u, it->second.required);
+            uint32_t before_sum = 0;
+            for (uint8_t c : it->second.by_peer)
+                before_sum += c;
+            it->second.by_peer[peer_id] = 0;
+            uint32_t after_sum = before_sum - had;
+            uint32_t before_eff = std::min(before_sum, req);
+            uint32_t after_eff = std::min(after_sum, req);
+            if (after_eff < before_eff) {
+                out.push_back({(uint32_t)(it->first >> 32), (uint32_t)(it->first & 0xFFFFFFFFu),
+                               before_eff - after_eff});
+            }
+            if (after_sum == 0)
+                it = slots.erase(it);
+            else
+                ++it;
+        }
+        return out;
+    }
+};
+
+// Tracks visited scenario object identities per (act, slot) on Leader so multi-count Move-To (Kind 1)
+// and Give/Deliver (Kind 9) goals never double-credit when two captains visit/deliver the same object.
+struct GoalVisitedTracker {
+    std::map<uint64_t, std::unordered_set<uint32_t>> visited;
+
+    static uint64_t key(uint32_t act, uint32_t slot) { return ((uint64_t)act << 32) | slot; }
+
+    void reset() { visited.clear(); }
+
+    // Returns true if this object_id was not yet visited for (act, slot) (or obj_id == 0).
+    bool mark_visited(uint32_t act, uint32_t slot, uint32_t obj_id)
+    {
+        if (obj_id == 0)
+            return true;
+        return visited[key(act, slot)].insert(obj_id).second;
+    }
+
+    bool is_visited(uint32_t act, uint32_t slot, uint32_t obj_id) const
+    {
+        if (obj_id == 0)
+            return false;
+        auto it = visited.find(key(act, slot));
+        return it != visited.end() && it->second.count(obj_id) != 0;
+    }
+};
 
 // P0-23: ApplyAttackEffect (EP1 0x00C20390) returns bTargetDead (true ONLY when target died).
 // Ability FX tracking must run on both lethal and non-lethal hits whenever want_track is true.
@@ -2058,7 +2362,8 @@ enum ExtKind : uint8_t {
     K_ED_LEADER = 8,      // host -> peers (R): deterministic leader_id for draft_key
     K_ED_RELAY = 9,       // peer -> host -> target/draft peers (R/U): guest-to-guest editor relay without host
     K_ED_BLOB_CHUNK = 10, // any -> leader / leader -> followers (R): chunked cScenarioResource / Terraform PropertyList blob
-    K_ED_TEST_PLAY = 11,  // leader -> followers (R): synchronized Test Play transition (0x00EF12D0)
+    K_ED_TEST_PLAY = 11,  // leader -> followers (R): synchronized Test Play enter (1) & exit back to Edit Mode (0)
+    K_ED_META = 12,       // any -> leader / leader -> followers (R): Adventure Title / Description / Tags UTF-16 strings
 };
 
 enum BlobKind : uint8_t {
@@ -2222,6 +2527,62 @@ struct TestPlayMsg {
         session_id = r.u32();
         entering_play = r.u8();
         return r.ok() && session_id != 0 && entering_play <= 1u;
+    }
+};
+
+// Synchronizes cScenarioData +0x4C (mName), +0x5C (mDescription), +0x6C (mTags) UTF-16 strings,
+// which live outside cScenarioResource and are omitted by cScenarioResource::Write.
+struct AdventureMeta {
+    static constexpr size_t kMaxNameUnits = 128;
+    static constexpr size_t kMaxDescUnits = 256;
+    static constexpr size_t kMaxTagsUnits = 128;
+
+    wire::Key3 draft_key;
+    uint32_t session_id = 0;
+    uint8_t actor_id = 0;
+    std::vector<uint16_t> name;
+    std::vector<uint16_t> description;
+    std::vector<uint16_t> tags;
+
+    static void write_u16_vec(net::Writer& w, const std::vector<uint16_t>& v, size_t cap)
+    {
+        uint16_t n = (uint16_t)std::min(v.size(), cap);
+        w.u16(n);
+        for (uint16_t i = 0; i < n; i++)
+            w.u16(v[i]);
+    }
+
+    static bool read_u16_vec(net::Reader& r, std::vector<uint16_t>& v, size_t cap)
+    {
+        v.clear();
+        uint16_t n = r.u16();
+        if (!r.ok() || n > cap || r.left() < (size_t)n * 2u)
+            return false;
+        v.reserve(n);
+        for (uint16_t i = 0; i < n; i++)
+            v.push_back(r.u16());
+        return r.ok();
+    }
+
+    void write(net::Writer& w) const
+    {
+        wire::put_key(w, draft_key);
+        w.u32(session_id);
+        w.u8(actor_id);
+        write_u16_vec(w, name, kMaxNameUnits);
+        write_u16_vec(w, description, kMaxDescUnits);
+        write_u16_vec(w, tags, kMaxTagsUnits);
+    }
+
+    bool read(net::Reader& r)
+    {
+        draft_key = wire::get_key(r);
+        session_id = r.u32();
+        actor_id = r.u8();
+        if (!r.ok() || session_id == 0)
+            return false;
+        return read_u16_vec(r, name, kMaxNameUnits) && read_u16_vec(r, description, kMaxDescUnits) &&
+               read_u16_vec(r, tags, kMaxTagsUnits);
     }
 };
 

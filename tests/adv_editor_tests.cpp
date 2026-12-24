@@ -1532,6 +1532,255 @@ static void test_p2_08_marker_pool_ui_entry_gate()
     CHECK(can_enter_marker_clone(false, 1024u, 1024u));
 }
 
+static void test_pass2_ga_editor_audit_fixes()
+{
+    using namespace wire::adv_editor;
+
+    // P0 #302 #4: RemoveClass & prune_missing_classes purge deleted-class markers, elevations, and leases before Pass D.
+    {
+        HostEditor host;
+        MarkerRec m1;
+        m1.uid = 1; m1.class_id = 10; m1.pos[0] = 1.f; m1.scale = 1.f;
+        MarkerRec m2;
+        m2.uid = 2; m2.class_id = 20; m2.pos[0] = 2.f; m2.scale = 1.f;
+        MarkerRec m3;
+        m3.uid = 3; m3.class_id = 10; m3.pos[0] = 3.f; m3.scale = 1.f;
+        host.start_session({{1u, 2u, 3u}}, 100u, 1, 0, {{0u, 0u, 0u}}, {m1, m2, m3}, 0);
+        host.state.set_elevation(1, 5.f);
+        host.state.set_elevation(2, 7.f);
+        host.state.set_elevation(3, 9.f);
+        host.leases.acquire_or_renew(1, 1, 10.0);
+        host.leases.acquire_or_renew(2, 1, 10.0);
+
+        auto removed = host.on_class_removed(10);
+        CHECK(removed.size() == 2u);
+        CHECK(host.state.markers.size() == 1u);
+        CHECK(host.state.markers.count(2) == 1u);
+        CHECK(host.state.marker_elevations.count(1) == 0u);
+        CHECK(host.state.marker_elevations.count(3) == 0u);
+        CHECK(host.leases.holder_of(1, 10.0) == kNoOwner);
+        CHECK(host.leases.holder_of(2, 10.0) == 1u);
+
+        auto pruned = host.prune_missing_classes([](int32_t cid) { return cid != 20; });
+        CHECK(pruned.size() == 1u && pruned[0] == 2u);
+        CHECK(host.state.markers.empty());
+        CHECK(host.leases.holder_of(2, 10.0) == kNoOwner);
+    }
+
+    // P1 #278 #31 + #278 #32 + #302 #19 + #302 #20: CancelHistoryEntry, CancelOnly, non-history SetCaptainAsset,
+    // and Terraform parent resolution predicate.
+    {
+        UndoRouter ur;
+        // CancelHistoryEntry clears leaked pending_synced_gesture so next native edit commits as Native.
+        ur.on_native_start(2u);
+        ur.mark_synced_gesture();
+        ur.on_cancel_history();
+        CHECK(!ur.pending_synced_gesture && !ur.has_native_start_rev);
+        ur.on_native_start(2u);
+        CHECK(ur.on_commit_history(2u) == UndoRoute::Native);
+        CHECK(ur.undo_stack.size() == 1u);
+
+        // Lease-denied / Follower-denied edit sets CancelOnly: CommitHistory returns CancelOnly without pushing
+        // onto undo_stack or wiping redo_stack, and action cancels pending snapshot without o_CommitHistory or dirty bump.
+        ur.consume_undo(UndoRoute::Native);
+        CHECK(ur.redo_stack.size() == 1u);
+        ur.on_native_start(2u);
+        ur.mark_cancel_only();
+        UndoRoute r = ur.on_commit_history(2u);
+        CHECK(r == UndoRoute::CancelOnly);
+        CHECK(ur.undo_stack.empty());
+        CHECK(ur.redo_stack.size() == 1u); // redo stack preserved!
+        CommitHistoryAction ca = decide_commit_history_action(r);
+        CHECK(!ca.run_native_commit && ca.cancel_pending_entry && !ca.bump_dirty_counter);
+
+        // Non-history SetCaptainAsset callers (0x00ED108C / 0x00EF1F33) are never treated as history-wrapped.
+        CHECK(is_history_wrapped_captain_set(true, false));
+        CHECK(!is_history_wrapped_captain_set(true, true));
+        CHECK(!is_history_wrapped_captain_set(false, false));
+
+        // Terraform parent restore predicate preserves new Planet Theme parent (0x00B2CCCB).
+        CHECK(!should_restore_orig_terraform_parent(true, true));
+        CHECK(should_restore_orig_terraform_parent(true, false));
+        CHECK(!should_restore_orig_terraform_parent(false, false));
+        CHECK(!should_restore_orig_terraform_parent(false, true));
+    }
+
+    // P1 #278 #31 + #311 #4: PendingCreateTracker tracks Paste moves and invalid Paste/drop cancellations.
+    {
+        PendingCreateTracker pct;
+        pct.add(10u, 7u);
+        const float p_new[3] = {12.f, 34.f, 56.f};
+        const float q_new[4] = {0.f, 0.f, 0.f, 1.f};
+        CHECK(pct.update_transform(7u, p_new, q_new, 1.5f, 4.25f));
+        PendingLocalCreate taken;
+        CHECK(pct.take(10u, taken));
+        CHECK(!taken.cancelled && taken.transform_updated);
+        CHECK(taken.pos[0] == 12.f && taken.pos[1] == 34.f && taken.pos[2] == 56.f);
+        CHECK(taken.scale == 1.5f && taken.elevation == 4.25f);
+
+        // Invalid Paste / quick drop: cancelled before K_OP_APPLIED; subsequent reuse of same slot stays distinct.
+        pct.add(11u, 7u);
+        CHECK(pct.mark_cancelled_by_slot(7u));
+        pct.add(12u, 7u);
+        CHECK(pct.find_by_slot(7u) && pct.find_by_slot(7u)->client_op_id == 12u);
+        PendingLocalCreate t11, t12;
+        CHECK(pct.take(11u, t11) && t11.cancelled);
+        CHECK(pct.take(12u, t12) && !t12.cancelled);
+    }
+
+    // P1 #302 #20: mElevation (+0x220) & clone_src_uid wire tails, snapshot elevations, and Undo/Redo fidelity.
+    {
+        // OpExtra round-trip & legacy compatibility
+        OpExtra tx{true, 13.75f, 42u};
+        net::Writer w;
+        write_op_extra_tail(w, tx);
+        net::Reader r(w.data.data(), w.data.size());
+        OpExtra rx;
+        read_op_extra_tail(r, rx);
+        CHECK(rx.has_elevation && std::fabs(rx.elevation - 13.75f) < 1e-4f && rx.clone_src_uid == 42u);
+
+        // Legacy 0-byte tail decodes cleanly to defaults
+        net::Reader r_empty(nullptr, 0);
+        OpExtra rx_empty;
+        read_op_extra_tail(r_empty, rx_empty);
+        CHECK(!rx_empty.has_elevation && rx_empty.clone_src_uid == 0u);
+
+        // DragPreview elevation tail round-trip
+        net::Writer wp;
+        write_preview_elevation_tail(wp, -6.5f);
+        net::Reader rp(wp.data.data(), wp.data.size());
+        float pe = 0.f;
+        bool has_pe = false;
+        read_preview_elevation_tail(rp, pe, has_pe);
+        CHECK(has_pe && std::fabs(pe - (-6.5f)) < 1e-4f);
+
+        // Host -> Guest Clone + Transform + Undo/Redo + Snapshot elevation sync
+        HostEditor host;
+        GuestEditor guest;
+        guest.my_id = 1;
+        host.start_session({{10u, 20u, 30u}}, 777u, 2, 0, {{0u, 0u, 0u}}, {}, 0);
+
+        OpData c_op;
+        c_op.kind = OP_CREATE_MARKER;
+        c_op.class_id = 3;
+        c_op.pos[0] = 5.f; c_op.scale = 1.f;
+        OpExtra c_ex{true, 8.5f, 0u};
+        OpApplied a1; OpReject rej; OpExtra a1_ex;
+        CHECK(host.apply_op(0, 1, c_op, 1.0, a1, rej, nullptr, nullptr, &c_ex, &a1_ex));
+        CHECK(std::fabs(host.state.elevation_of(a1.op.uid) - 8.5f) < 1e-4f);
+
+        // Clone inherits source elevation and carries clone_src_uid
+        OpData cl_op = c_op;
+        cl_op.pos[0] = 9.f;
+        OpExtra cl_ex{false, 0.f, a1.op.uid};
+        OpApplied a2; OpExtra a2_ex;
+        CHECK(host.apply_op(0, 2, cl_op, 2.0, a2, rej, nullptr, nullptr, &cl_ex, &a2_ex));
+        CHECK(a2_ex.clone_src_uid == a1.op.uid);
+        CHECK(a2_ex.has_elevation && std::fabs(a2_ex.elevation - 8.5f) < 1e-4f);
+        CHECK(std::fabs(host.state.elevation_of(a2.op.uid) - 8.5f) < 1e-4f);
+
+        // Snapshot chunks carry elevations cleanly to Guest
+        auto chunks = host.build_snapshot_chunks();
+        CHECK(chunks.size() == 1u);
+        auto elevs = host.elevations_for_chunk(chunks[0]);
+        net::Writer ws;
+        chunks[0].write(ws);
+        write_snapshot_elevations_tail(ws, elevs);
+        net::Reader rs(ws.data.data(), ws.data.size());
+        SnapshotChunk sc_rx;
+        CHECK(sc_rx.read(rs));
+        std::vector<float> elevs_rx;
+        read_snapshot_elevations_tail(rs, sc_rx.markers.size(), elevs_rx);
+        CHECK(elevs_rx.size() == 2u);
+        CHECK(guest.on_snapshot_chunk(sc_rx, &elevs_rx));
+        CHECK(std::fabs(guest.state.elevation_of(a1.op.uid) - 8.5f) < 1e-4f);
+        CHECK(std::fabs(guest.state.elevation_of(a2.op.uid) - 8.5f) < 1e-4f);
+
+        // Transform updates elevation; Undo restores old elevation; Redo re-applies new elevation
+        OpData t_op;
+        t_op.kind = OP_TRANSFORM_MARKER;
+        t_op.uid = a1.op.uid;
+        t_op.pos[0] = 6.f; t_op.scale = 1.f;
+        OpExtra t_ex{true, 22.0f, 0u};
+        OpApplied a3; OpExtra a3_ex;
+        CHECK(host.apply_op(0, 3, t_op, 3.0, a3, rej, nullptr, nullptr, &t_ex, &a3_ex));
+        CHECK(std::fabs(host.state.elevation_of(a1.op.uid) - 22.0f) < 1e-4f);
+
+        std::vector<OpApplied> ready;
+        std::vector<OpExtra> ready_ex;
+        guest.on_op_applied(a3, ready, &a3_ex, &ready_ex);
+        CHECK(ready.size() == 1u && ready_ex.size() == 1u);
+        CHECK(std::fabs(guest.state.elevation_of(a1.op.uid) - 22.0f) < 1e-4f);
+
+        OpData u_op; u_op.kind = OP_UNDO;
+        OpApplied a4; OpExtra a4_ex;
+        CHECK(host.apply_op(0, 4, u_op, 4.0, a4, rej, nullptr, nullptr, nullptr, &a4_ex));
+        CHECK(std::fabs(host.state.elevation_of(a1.op.uid) - 8.5f) < 1e-4f);
+        CHECK(a4_ex.has_elevation && std::fabs(a4_ex.elevation - 8.5f) < 1e-4f);
+    }
+
+    // P1 #302 #21: ScenarioMode_SwitchToEditMode (Test Play exit back to Edit Mode) gating & Host relay.
+    {
+        TestPlayReturnCtx ctx;
+        ctx.active = true;
+        ctx.was_leader = false;
+        ctx.leader_id = 0;
+        ctx.session_id = 555u;
+        CHECK(should_follower_exit_test_play(ctx, 0, 555u, 0u, true));
+        CHECK(!should_follower_exit_test_play(ctx, 0, 555u, 1u, true));   // entering_play == 1
+        CHECK(!should_follower_exit_test_play(ctx, 0, 555u, 0u, false));  // not in Test Play
+        CHECK(!should_follower_exit_test_play(ctx, 1, 555u, 0u, true));   // wrong sender
+        CHECK(!should_follower_exit_test_play(ctx, 0, 556u, 0u, true));   // wrong session
+        ctx.was_leader = true;
+        CHECK(!should_follower_exit_test_play(ctx, 0, 555u, 0u, true));   // leader does not self-trigger
+
+        // Elected Guest Leader (peer 1) exiting Test Play: Host intercepts entering_play == 0 regardless of
+        // whether Host is in Edit Mode, Space, or Test Play, and relays to other editor peers (e.g. Guest 2).
+        CHECK(should_intercept_exit_test_play(true, 0u));
+        CHECK(!should_intercept_exit_test_play(true, 1u));
+        CHECK(!should_intercept_exit_test_play(false, 0u));
+        CHECK(should_host_relay_exit_test_play(true, 1u, 0u));   // Host relays Guest 1's exit even in Edit Mode
+        CHECK(!should_host_relay_exit_test_play(true, 0u, 0u));  // Host does not re-relay self
+        CHECK(!should_host_relay_exit_test_play(true, 1u, 1u));  // entering_play == 1 handled by Edit Mode dispatch
+        CHECK(!should_host_relay_exit_test_play(false, 1u, 0u)); // Guests do not relay
+
+        // Host in Edit Mode (in_tp == false) relays to Guest 2 without exiting itself;
+        // Host as Follower in Test Play of Guest 1 (in_tp == true) both relays and exits Test Play.
+        TestPlayReturnCtx host_ctx;
+        host_ctx.active = true;
+        host_ctx.was_leader = false;
+        host_ctx.leader_id = 1u;
+        host_ctx.session_id = 777u;
+        CHECK(!should_follower_exit_test_play(host_ctx, 1u, 777u, 0u, false)); // Host in Edit Mode stays in Edit Mode
+        CHECK(should_follower_exit_test_play(host_ctx, 1u, 777u, 0u, true));    // Host in Test Play exits to Edit Mode
+    }
+
+    // P2 #302 #5: AdventureMeta UTF-16 wire codec (Title / Description / Tags).
+    {
+        adv_editor_ext::AdventureMeta tx;
+        tx.draft_key = {{0xAAu, 0xBBu, 0xCCu}};
+        tx.session_id = 9001u;
+        tx.actor_id = 1u;
+        tx.name = {'M', 'y', ' ', 0x041F, 0x0440}; // ASCII + Cyrillic UTF-16
+        tx.description = {'D', 'e', 's', 'c'};
+        tx.tags = {'c', 'o', 'o', 'p', ',', 'g', 'a'};
+
+        net::Writer w;
+        tx.write(w);
+        CHECK(w.data.size() <= adventure::ext::kMaxRelayPayload);
+        net::Reader r(w.data.data(), w.data.size());
+        adv_editor_ext::AdventureMeta rx;
+        CHECK(rx.read(r));
+        CHECK(rx.draft_key == tx.draft_key && rx.session_id == 9001u && rx.actor_id == 1u);
+        CHECK(rx.name == tx.name && rx.description == tx.description && rx.tags == tx.tags);
+
+        // Truncated packet rejected cleanly
+        net::Reader r_trunc(w.data.data(), w.data.size() - 3u);
+        adv_editor_ext::AdventureMeta rx_bad;
+        CHECK(!rx_bad.read(r_trunc));
+    }
+}
+
 int main()
 {
     test_family_gating();
@@ -1553,6 +1802,7 @@ int main()
     test_bug6_leader_native_resource_rev_bump_and_bug7_follower_can_undo_redo();
     test_p0_21_synced_commit_history_action();
     test_p2_08_marker_pool_ui_entry_gate();
+    test_pass2_ga_editor_audit_fixes();
     printf("adv_editor_tests: %d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }
