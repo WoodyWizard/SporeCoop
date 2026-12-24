@@ -1491,6 +1491,7 @@ struct DramaQuery {
 //  - Tribe Rivals:
 //    * Kind 7 (creature_attack) -> BlockEvent (host-centric wild animal village raids must not
 //      unfairly target a rival player's converted NPC village)
+//    * Kind 0 (food_raid) on Guest -> BlockEvent (host owns symmetric Tribe Rivals food raids)
 //  - Together mode or fix disabled -> Allow (vanilla/Together behavior unchanged).
 inline DramaAction evaluate_rivals_drama(const DramaQuery& q)
 {
@@ -1506,7 +1507,7 @@ inline DramaAction evaluate_rivals_drama(const DramaQuery& q)
                 return DramaAction::BlockRelay;
         }
     }
-    if (q.tribe_rivals && (q.kind == 0 || q.kind == 7))
+    if (q.tribe_rivals && (q.kind == 7 || (q.kind == 0 && q.is_guest)))
         return DramaAction::BlockEvent;
     return DramaAction::Allow;
 }

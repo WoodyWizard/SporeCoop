@@ -683,7 +683,7 @@ static GuestRingSlot* g_guest_ring_ptrs[8][6];
 static uint32_t g_guest_ring_serial[8][6] = {};
 static bool g_guest_ring_init[8] = {};
 
-static void release_guest_ring_slot(uint8_t owner, int idx)
+static void release_guest_ring_slot(uint8_t owner, int idx, bool defer_release = false)
 {
     if (owner >= 8 || idx < 0 || idx >= 6)
         return;
@@ -692,7 +692,24 @@ static void release_guest_ring_slot(uint8_t owner, int idx)
     uint32_t ser = g_guest_ring_serial[owner][idx];
     s.occupant = nullptr;
     g_guest_ring_serial[owner][idx] = 0;
-    if (old && game::creature_listed(old) && (ser == 0 || game::object_serial(old) == ser) &&
+    if (!old)
+        return;
+    if (defer_release) {
+        if (ser != 0 && H && H->run_outside_frame) {
+            const game::LiveRef ref{old, ser, kCreatureNoun};
+            H->run_outside_frame(
+                [](void* ud) {
+                    auto* r = (game::LiveRef*)ud;
+                    void* live_c = game::live(*r);
+                    if (live_c && skg::readable(live_c, 4) && skg::readable(*(void**)live_c, 8))
+                        skg::vcall<int>(live_c, 0x04 / 4); // EA Object::Release
+                    delete r;
+                },
+                new game::LiveRef(ref));
+        }
+        return;
+    }
+    if (game::creature_listed(old) && (ser == 0 || game::object_serial(old) == ser) &&
         skg::readable(old, 4) && skg::readable(*(void**)old, 8))
         skg::vcall<int>(old, 0x04 / 4); // EA Object::Release
 }
@@ -716,7 +733,7 @@ static void clear_guest_ring(uint8_t owner)
     if (owner >= 8)
         return;
     for (int i = 0; i < 6; ++i)
-        release_guest_ring_slot(owner, i);
+        release_guest_ring_slot(owner, i, true);
     g_guest_ring_init[owner] = false;
 }
 
@@ -1282,15 +1299,14 @@ static uint8_t active_avatar_owner_host()
     return 0u;
 }
 
-// VA-P1-19: Isolate GetPosseMembers() in ALLY_IN_NEED_FIGHT_Decide (EP1 0x00D8F1C0) per posse owner so Host,
-// Guest, and Neutral Rival packmates never cross-aggro.
+// VA-P1-19: Isolate GetPosseMembers() in ALLY_IN_NEED_FIGHT_Decide (EP1 0x00D8F1C0) per active avatar owner.
+// Retail 0x00D8F305 checks ebp (the attacker from c's 0x200 stimulus) for bit 0x200 and enumerates
+// GetPosseMembers() (0x00D8F34F) to pick an enemy from the attacker's posse, not c's own posse.
 static float SK_CDECL h_AllyInNeedDecide(void* c, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4,
                                          uintptr_t a5, uintptr_t a6, uintptr_t a7)
 {
     if (is_host() && c && game::in_creature_stage()) {
-        uint8_t owner = pack_owner_of_creature(c);
-        if (owner >= 8)
-            owner = active_avatar_owner_host();
+        const uint8_t owner = active_avatar_owner_host();
         float res = 0.f;
         with_owner_posse_only(owner, [&] { res = o_AllyInNeedDecide(c, a1, a2, a3, a4, a5, a6, a7); });
         return res;
@@ -1313,6 +1329,8 @@ static void* SK_CDECL h_FightPickNearest(void* self, void* target, uintptr_t a2,
             }
         } else if (target == game::avatar()) {
             target_owner = active_avatar_owner_host();
+        } else if (!game::is_puppet(target) && creature_is_avatar_flag(target)) {
+            target_owner = 0u;
         } else {
             uint8_t po = pack_owner_of_creature(target);
             if (po < 8)
@@ -6276,7 +6294,7 @@ static float ga_npc_hits_player(float damage)
     }
     const int choice = settings::get(settings::kPartyDifficulty);
     bool tuning_on = true;
-    if (is_host() && choice != party::k100 && choice != party::kAuto && party::percent_now() == 100)
+    if (is_host() && active_ga >= 2 && party::percent(choice, active_ga) != 100 && party::percent_now() == 100)
         tuning_on = false;
     const int pct = npc_logic::ga_npc_damage_percent(false, tuning_on, choice, active_ga);
     return party::scale(damage, party::Side::Player, party::Side::Npc, pct);

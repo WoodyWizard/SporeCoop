@@ -1072,12 +1072,23 @@ int main()
         assert(t.is_extinct(sp[0]) && t.by_player[1][sp[0]].killed == 5u);
         assert(t.by_player[0][sp[0]].extinct && t.by_player[0][sp[0]].killed == 0u);
     }
-    // pass2 #18: Tribe Rivals blocks BOTH kind 0 (food_raid) and kind 7 (creature_attack)
+    // pass2 #18: Tribe Rivals blocks kind 7 (creature_attack) on both Host & Guest, and blocks kind 0 (food_raid)
+    // on Guests while allowing Host to run symmetric Tribe Rivals food raids.
     {
         DramaQuery q{};
         q.fix_enabled = true;
         q.tribe_rivals = true;
         q.is_host = true;
+        q.is_guest = false;
+        q.kind = 0;
+        assert(evaluate_rivals_drama(q) == DramaAction::Allow);
+        q.kind = 7;
+        assert(evaluate_rivals_drama(q) == DramaAction::BlockEvent);
+        q.kind = 2;
+        assert(evaluate_rivals_drama(q) == DramaAction::Allow);
+
+        q.is_host = false;
+        q.is_guest = true;
         q.kind = 0;
         assert(evaluate_rivals_drama(q) == DramaAction::BlockEvent);
         q.kind = 7;

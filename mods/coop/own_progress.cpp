@@ -588,6 +588,70 @@ static void host_tick(double now)
         g_gate.pending = false;
 }
 
+// VA-P1-16: refresh cPosseSimulator::mnMaxPosseSize (+0x18), evolution button (+0xDC / 0x06455B55),
+// normalizing scale, avatar scale, and HP clamp outside Present() (BUG-1735).
+static void apply_brain_refresh(int level, uint32_t expected_world)
+{
+    if (!game::in_creature_stage() || modes::current_world() != expected_world)
+        return;
+    void* av = game::avatar();
+    if (!av)
+        return;
+    if (a_PosseGet) {
+        if (void* posse = skg::cdecl_call<void*>(a_PosseGet);
+            posse && skg::readable(posse, 0x1C) && !IsBadWritePtr((uint8_t*)posse + 0x18, 4))
+            skg::field<int>(posse, 0x18) = brain_max_posse_size(level);
+    }
+    const uint8_t show_evolve = brain_evolve_button_visible(level) ? 1u : 0u;
+    if (a_StrategyGet) {
+        if (void* strat = skg::cdecl_call<void*>(a_StrategyGet); strat && skg::readable(strat, 0xE0)) {
+            if (!IsBadWritePtr((uint8_t*)strat + 0xDC, 1))
+                skg::field<uint8_t>(strat, 0xDC) = show_evolve;
+            void* ui = skg::field<void*>(strat, 0x68);
+            if (ui && a_SetPartVisible && skg::readable(ui, 0x60)) {
+                skg::thiscall<void>(a_SetPartVisible, ui, 0x06455B55u, show_evolve);
+                skg::thiscall<void>(a_SetPartVisible, ui, 0x0652A628u, show_evolve);
+            }
+        }
+    }
+    if (a_CalcNormScale)
+        skg::cdecl_call<void>(a_CalcNormScale);
+    if (skg::readable(av, 4)) {
+        void** vt = *(void***)av;
+        if (vt && skg::readable(vt, 0x84) && vt[0x80 / 4]) {
+            float s = skg::vcall<float>(av, 0x80 / 4, 0);
+            if (std::isfinite(s) && s > 0.05f && s < 50.f) {
+                game::set_scale(av, s);
+                if (a_UpdateScale)
+                    skg::thiscall<void>(a_UpdateScale, av);
+            }
+        }
+    }
+    float mh = game::max_health(av);
+    if (mh > 0.f && game::health(av) > mh)
+        game::set_health(av, mh);
+}
+
+static void schedule_brain_refresh(int level, uint32_t expected_world)
+{
+    if (H && H->run_outside_frame) {
+        struct Req {
+            int level;
+            uint32_t world;
+        };
+        auto* req = new Req{level, expected_world};
+        H->run_outside_frame(
+            [](void* ud) {
+                auto* r = (Req*)ud;
+                apply_brain_refresh(r->level, r->world);
+                delete r;
+            },
+            req);
+    } else {
+        apply_brain_refresh(level, expected_world);
+    }
+}
+
 // ---- guest: our values back after a copy of the host's world opened, then the reports
 static bool apply_values(const Values& want, const Values& cur)
 {
@@ -611,43 +675,7 @@ static bool apply_values(const Values& want, const Values& cur)
     if (a.level >= 0) {
         if (!game::set_brain_level(a.level))
             return false;
-        // VA-P1-16: refresh cPosseSimulator::mnMaxPosseSize (+0x18), evolution button (+0xDC / 0x06455B55),
-        // and avatar scale whenever brain level is lowered directly.
-        if (a_PosseGet) {
-            if (void* posse = skg::cdecl_call<void*>(a_PosseGet);
-                posse && skg::readable(posse, 0x1C) && !IsBadWritePtr((uint8_t*)posse + 0x18, 4))
-                skg::field<int>(posse, 0x18) = brain_max_posse_size(a.level);
-        }
-        const uint8_t show_evolve = brain_evolve_button_visible(a.level) ? 1u : 0u;
-        if (a_StrategyGet) {
-            if (void* strat = skg::cdecl_call<void*>(a_StrategyGet); strat && skg::readable(strat, 0xE0)) {
-                if (!IsBadWritePtr((uint8_t*)strat + 0xDC, 1))
-                    skg::field<uint8_t>(strat, 0xDC) = show_evolve;
-                void* ui = skg::field<void*>(strat, 0x68);
-                if (ui && a_SetPartVisible && skg::readable(ui, 0x60)) {
-                    skg::thiscall<void>(a_SetPartVisible, ui, 0x06455B55u, show_evolve);
-                    skg::thiscall<void>(a_SetPartVisible, ui, 0x0652A628u, show_evolve);
-                }
-            }
-        }
-        if (a_CalcNormScale)
-            skg::cdecl_call<void>(a_CalcNormScale);
-        if (void* av = game::avatar()) {
-            if (skg::readable(av, 4)) {
-                void** vt = *(void***)av;
-                if (vt && skg::readable(vt, 0x84) && vt[0x80 / 4]) {
-                    float s = skg::vcall<float>(av, 0x80 / 4, 0);
-                    if (std::isfinite(s) && s > 0.05f && s < 50.f) {
-                        game::set_scale(av, s);
-                        if (a_UpdateScale)
-                            skg::thiscall<void>(a_UpdateScale, av);
-                    }
-                }
-            }
-            float mh = game::max_health(av);
-            if (mh > 0.f && game::health(av) > mh)
-                game::set_health(av, mh);
-        }
+        schedule_brain_refresh(a.level, modes::current_world());
     }
     H->log(M, SK_INFO, "own progress: own Creature values back: DNA %.0f -> %.0f, bar %.0f -> %.0f, brain %d -> %d",
            cur.dna, want.dna, cur.bar, want.bar, (int)cur.level, a.level >= 0 ? a.level : (int)cur.level);

@@ -209,16 +209,22 @@ LIFECYCLE_HOOK("drama.flock_owners_player", lifecycle::kPlayerLeave, 0,
                },
                false);
 
-static void shutdown_flock_event(void* ev)
+static void shutdown_flock_event(void* mgr, void* ev)
 {
     if (!ev || !skg::readable(ev, 0x38))
         return;
     if (((const uint8_t*)ev)[0xC] == 0)
         return;
+    const uint32_t kind = *(const uint32_t*)((const uint8_t*)ev + 0x14);
     ((uint8_t*)ev)[0xC] = 0;
     void* vt = *(void**)ev;
     if (vt && skg::readable((const uint8_t*)vt + 0x34, 4))
         skg::vcall<void>(ev, 0x34 / 4); // cDramaEvent::ShutdownEvent
+    if (mgr && kind < 9u && skg::readable(mgr, 0x70)) {
+        const bool still_active = a_IsEventActive && skg::thiscall<bool>(a_IsEventActive, mgr, kind);
+        if (!still_active)
+            *(uint32_t*)((uint8_t*)mgr + 0x6C) &= ~(1u << kind);
+    }
 }
 
 // VA-P2-11: scope cDramaManager::Update so creature_rivals::override_relationship does not expose Neutral
@@ -260,7 +266,7 @@ static void SK_THISCALL h_TickDramaEvents(void* mgr, float dt)
         auto pending = std::move(g_flock_shutdown_pending);
         g_flock_shutdown_pending.clear();
         for (void* ev : pending)
-            shutdown_flock_event(ev);
+            shutdown_flock_event(mgr, ev);
     }
     struct ReqSave {
         void* ev;
@@ -278,7 +284,7 @@ static void SK_THISCALL h_TickDramaEvents(void* mgr, float dt)
         }
         void* pup = game::live(it->second.puppet);
         if (!pup || !game::is_puppet(pup) || game::is_dead(pup)) {
-            shutdown_flock_event(ev);
+            shutdown_flock_event(mgr, ev);
             it = g_flock_owners.erase(it);
             continue;
         }
