@@ -285,4 +285,42 @@ inline PackTether pack_tether_action(float dist_m)
     return PackTether::None;
 }
 
+// VA-P0-03: Savestrip filter decision for npc.cpp so herdless non-posse Guest packmates and Guest proxies
+// never serialize into .spo saves.
+inline bool should_savestrip_creature(bool is_host, bool is_guest, bool in_pack_save_suspended,
+                                      bool is_guest_pack_non_posse, bool in_guest_my_pack,
+                                      bool in_guest_pack_suspended, bool in_away_pack_local, bool is_proxy)
+{
+    if (is_host)
+        return in_pack_save_suspended || is_guest_pack_non_posse;
+    if (is_guest)
+        return is_proxy || in_guest_my_pack || in_guest_pack_suspended || in_away_pack_local;
+    return false;
+}
+
+// VA-P1-17: cPosseSimulator::RemoveMember passes (a=1, b=0) on user dismiss / death, and (a=0, b=1) on RemoveOwner.
+// Only explicit user dismisses (a != 0) should transmit social::send_dismiss to Host.
+inline bool is_user_posse_dismiss(uint32_t a, uint32_t b)
+{
+    return a != 0u && b == 0u;
+}
+
+// pass2 #25 (#303 #2): Unified GA party difficulty percentage matching adventure_logic.h::adventure_party_percent.
+// Suppresses scaling for Space Rivals, disabled party_tuning, and solo-in-GA runs (active_ga_players <= 1).
+inline int ga_npc_damage_percent(bool space_rivals, bool party_tuning_on, int choice, int active_ga_players)
+{
+    if (space_rivals || !party_tuning_on || active_ga_players <= 1)
+        return 100;
+    switch (choice) {
+    case 0: return 100;
+    case 1: return 125;
+    case 2: return 150;
+    case 3: return 200;
+    case 4: return std::min(200, 100 + 25 * (active_ga_players - 1));
+    case 5: return 250;
+    case 6: return 300;
+    default: return 100;
+    }
+}
+
 } // namespace npc_logic

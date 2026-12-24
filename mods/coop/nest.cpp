@@ -108,14 +108,29 @@ constexpr float kEggRelevanceTribe = 400.f;
 constexpr double kSnapInterval = 1.0, kStale = 3.5;
 
 static uintptr_t a_NounGet, a_CreateInstance, a_DestroyInstance, a_SetState, a_Snap, a_Surface, a_PlanetGet, a_PostStim,
-    a_RelMgrGet, a_RelEvent, a_GoalMgrGet, a_GoalFind;
+    a_RelMgrGet, a_RelEvent, a_GoalMgrGet, a_GoalFind, a_GoalComplete, a_DramaMgrGet, a_DramaSetPropTheme;
 
-// BUG-1652 / BUG-1685: cEgg::SetState hook blocks Host from eating Neutral/Allied Guest home-nest eggs in Rivals
-// and blocks eating eggs while knocked out.
+static uintptr_t resolve_ep1_bytes(uint32_t va, const uint8_t* sig, size_t n)
+{
+    if (!H || !H->rebase)
+        return 0;
+    uintptr_t p = H->rebase(va);
+    if (!p || !skg::readable((const void*)p, n))
+        return 0;
+    return std::memcmp((const void*)p, sig, n) == 0 ? p : 0;
+}
+
+// BUG-1652 / BUG-1685 / pass2 #13: cEgg::SetState + cEgg::TakeDamage hooks protect Neutral/Allied Guest home-nest eggs
+// and Together family eggs from the local avatar across crack states 1/2/4 without blocking wild NPC egg raids.
 typedef void(SK_THISCALL* EggSetState_t)(void*, int);
 static EggSetState_t o_SetState;
 static bool g_in_egg_set = false;
 CALL_GUARD("nest.egg_set", g_in_egg_set);
+
+typedef void(SK_THISCALL* EggTakeDamage_t)(void*, float, uint32_t, int, const void*, void*);
+static EggTakeDamage_t o_EggTakeDamage;
+static bool g_in_egg_dmg_other = false;
+CALL_GUARD("nest.egg_dmg_other", g_in_egg_dmg_other);
 
 static void call_set_state(void* egg, int state)
 {
@@ -131,30 +146,119 @@ static void call_set_state(void* egg, int state)
 static bool is_host();
 static bool is_guest();
 
+static bool egg_protected_from_local_player(void* egg, uint8_t* out_owner = nullptr)
+{
+    if (out_owner)
+        *out_owner = 255;
+    if (!egg || !skg::readable(egg, kEggHerd + 4))
+        return false;
+    if (!(is_host() || is_guest()) || !game::in_creature_stage())
+        return false;
+    void* herd = field<void*>(egg, kEggHerd);
+    if (creature_rivals::active()) {
+        uint8_t me = C.sess ? C.sess->my_id() : 0;
+        uint8_t owner = herd ? creature_rivals::herd_owner(herd) : 255;
+        if (owner != 255 && (owner == me || !creature_rivals::allow_pvp_damage(me, owner, true))) {
+            if (out_owner)
+                *out_owner = owner;
+            return true;
+        }
+        return false;
+    }
+    if (is_guest() && herd && skg::readable(herd, 0x88) && field<uint8_t>(herd, 0x84) != 0)
+        return true;
+    return false;
+}
+
+static bool local_avatar_acting_on_egg(void* egg)
+{
+    void* av = game::avatar();
+    if (!av || !egg || !skg::readable(av, 0xE80))
+        return false;
+    void* target_comb = field<void*>(av, 0xE7C);
+    if (target_comb && target_comb == (void*)((uint8_t*)egg + 0x120))
+        return true;
+    net::Vec3 ep{};
+    if (!game::object_position(egg, ep))
+        return false;
+    float av_d = net::dist(game::position(av), ep);
+    if (av_d > 7.5f)
+        return false;
+    // If another live creature is much closer to the egg than our avatar (e.g. wild nest raider), let it eat.
+    struct Q {
+        void* av;
+        net::Vec3 ep;
+        float av_d;
+        bool closer_other;
+    } q{av, ep, av_d, false};
+    game::for_each_object(
+        [](void* c, uint32_t noun, void* u) {
+            auto* q = (Q*)u;
+            if (noun != 0x18EB45Eu || !c || c == q->av || game::is_dead(c))
+                return true;
+            float cd = net::dist(game::position(c), q->ep);
+            if (cd < 3.5f && cd + 0.5f < q->av_d) {
+                q->closer_other = true;
+                return false;
+            }
+            return true;
+        },
+        &q);
+    return !q.closer_other;
+}
+
+static void SK_THISCALL h_EggTakeDamage(void* comb, float dmg, uint32_t pol, int type, const void* push,
+                                        void* attackerComb)
+{
+    void* egg = comb ? (uint8_t*)comb - 0x120 : nullptr;
+    void* av = game::avatar();
+    const bool by_local_av = (av && attackerComb && attackerComb == (void*)((uint8_t*)av + game::kCombatOff));
+    if (egg && by_local_av) {
+        if (revive::down())
+            return;
+        uint8_t owner = 255;
+        if (should_protect_egg_from_attacker(true, egg_protected_from_local_player(egg, &owner))) {
+            if (H && M) {
+                uint8_t me = C.sess ? C.sess->my_id() : 0;
+                if (owner != 255)
+                    H->log(M, SK_INFO,
+                           "nest: blocked player %u cracking/eating protected player %u home-nest egg",
+                           (unsigned)me, (unsigned)owner);
+                else
+                    H->log(M, SK_INFO, "nest: blocked Guest cracking/eating Together family egg locally");
+            }
+            return;
+        }
+    }
+    if (!by_local_av) {
+        callguard::Hold guard(g_in_egg_dmg_other);
+        o_EggTakeDamage(comb, dmg, pol, type, push, attackerComb);
+        return;
+    }
+    o_EggTakeDamage(comb, dmg, pol, type, push, attackerComb);
+}
+
 static void SK_THISCALL h_SetState(void* egg, int state)
 {
-    if (!g_in_egg_set && state == 4 && egg && skg::readable(egg, kEggHerd + 4)) {
-        if (revive::down())
+    if (!g_in_egg_set && !g_in_egg_dmg_other && is_egg_crack_or_eat_state(state) && egg &&
+        skg::readable(egg, kEggHerd + 4)) {
+        const bool by_local_av = local_avatar_acting_on_egg(egg);
+        if (by_local_av && revive::down())
             return; // BUG-1685: knocked-out player cannot eat/break eggs
         // BUG-1652 / BUG-1710 (CRE-10): protect Neutral/Allied/preserved rival home-nest eggs and Together
-        // family eggs on BOTH Host and Guest so Guests cannot locally eat protected eggs for food.
-        if ((is_host() || is_guest()) && game::in_creature_stage()) {
-            void* herd = field<void*>(egg, kEggHerd);
-            if (creature_rivals::active()) {
+        // family eggs from the local avatar across crack states 1/2/4 without blocking wild NPC raids.
+        uint8_t owner = 255;
+        if (should_protect_egg_from_attacker(by_local_av, egg_protected_from_local_player(egg, &owner))) {
+            if (H && M) {
                 uint8_t me = C.sess ? C.sess->my_id() : 0;
-                uint8_t owner = herd ? creature_rivals::herd_owner(herd) : 255;
-                if (owner != 255 && (owner == me || !creature_rivals::allow_pvp_damage(me, owner, true))) {
-                    if (H && M)
-                        H->log(M, SK_INFO,
-                               "nest: blocked player %u eating protected player %u home-nest egg (BUG-1652/BUG-1710)",
-                               (unsigned)me, (unsigned)owner);
-                    return;
-                }
-            } else if (is_guest() && herd && skg::readable(herd, 0x88) && field<uint8_t>(herd, 0x84) != 0) {
-                if (H && M)
+                if (owner != 255)
+                    H->log(M, SK_INFO,
+                           "nest: blocked player %u eating protected player %u home-nest egg (BUG-1652/BUG-1710)",
+                           (unsigned)me, (unsigned)owner);
+                else
                     H->log(M, SK_INFO, "nest: blocked Guest eating Together family egg locally (BUG-1710)");
-                return;
             }
+            return;
         }
     }
     o_SetState(egg, state);
@@ -299,9 +403,9 @@ static float active_migration_goal_dna(uint32_t* out_goal_id = nullptr)
         if (out_goal_id)
             *out_goal_id = mg.id;
         if (skg::readable((const uint8_t*)goal + 0x84, 4)) {
-            float d = field<float>(goal, 0x84);
-            if (std::isfinite(d) && d > 0.f)
-                return std::min(d, kMaxMigrateDna);
+            int32_t amt = field<int32_t>(goal, 0x84);
+            if (amt > 0)
+                return std::min((float)amt, kMaxMigrateDna);
         }
         return mg.fallback;
     }
@@ -504,6 +608,9 @@ static std::vector<std::pair<void*, HostEgg>> host_eggs()
         [](void* o, uint32_t noun, void* p) {
             auto* v = (std::vector<std::pair<void*, HostEgg>>*)p;
             if (noun != kEggNoun || IsBadReadPtr(o, 0x228))
+                return true;
+            // Never mirror or treat a pending avatar-hatching egg (kEggToHatch != null or state == 5) as an ordinary egg.
+            if (is_avatar_hatching_egg(field<void*>(o, kEggToHatch) != nullptr, field<int>(o, kEggState)))
                 return true;
             void* herd = field<void*>(o, kEggHerd);
             if (!herd || IsBadReadPtr(herd, 0x220))
@@ -761,8 +868,8 @@ static bool sent_egg_changed()
         if (!o)
             return true; // gone (eaten up, the herd removed it)
         int st = field<int>(o, kEggState);
-        if (st != e.state && (st == 3 || st == 4))
-            return true; // hatched / eaten here
+        if (is_syncable_egg_state_change(e.state, st))
+            return true; // cracked, hatched, or eaten here
     }
     return false;
 }
@@ -834,6 +941,9 @@ static void cleanup_tribe_orphan_eggs()
     game::for_each_live_object(
         [](void* o, uint32_t noun, void* u) {
             if (noun != kEggNoun || IsBadReadPtr(o, 0x228))
+                return true;
+            // Never mirror or treat a pending avatar-hatching egg (kEggToHatch != null or state == 5) as an ordinary egg.
+            if (is_avatar_hatching_egg(field<void*>(o, kEggToHatch) != nullptr, field<int>(o, kEggState)))
                 return true;
             void* herd = field<void*>(o, kEggHerd);
             bool bad_herd = !herd || IsBadReadPtr(herd, 0x220) || !game::listed(herd, game::kHerdNoun) ||
@@ -914,8 +1024,13 @@ static bool own_family_egg(const HostEgg& e)
     if (it != g_own.end()) {
         if (void* o = game::live(it->second.ref); o && !IsBadReadPtr(o, 0x228)) {
             int st = field<int>(o, kEggState);
-            if ((e.state == 3 || e.state == 4) && st != 3 && st != 4)
-                call_set_state(o, (int)e.state); // hatched or eaten on the host
+            if (is_avatar_hatching_egg(field<void*>(o, kEggToHatch) != nullptr, st)) {
+                g_own.erase(it);
+                return false;
+            }
+            if ((e.state == 1 || e.state == 2 || e.state == 3 || e.state == 4) && st != (int)e.state &&
+                st != 3 && st != 4)
+                call_set_state(o, (int)e.state); // cracked, hatched, or eaten on the host
             net::Vec3 q;
             OwnEgg& b = it->second;
             if (st != 3 && st != 4 && game::object_position(o, q) &&
@@ -945,6 +1060,8 @@ static bool own_family_egg(const HostEgg& e)
             auto* f = (F*)p;
             net::Vec3 q;
             if (noun != kEggNoun || IsBadReadPtr(o, 0x228) || !game::object_position(o, q))
+                return true;
+            if (is_avatar_hatching_egg(field<void*>(o, kEggToHatch) != nullptr, field<int>(o, kEggState)))
                 return true;
             void* herd = field<void*>(o, kEggHerd);
             if (!herd || IsBadReadPtr(herd, 0x220) || !field<uint8_t>(herd, 0x84) || net::dist(q, f->at) >= f->best)
@@ -1023,11 +1140,12 @@ static void on_snapshot(net::Reader& r, double now)
         m.seen = now;
         if (net::dist(m.pos, e.pos) > 0.3f)
             place_mirror(m, e.pos);
-        if (e.state != m.state && (e.state == 3 || e.state == 4)) { // hatched or eaten on the host
+        if (e.state != m.state && (e.state == 1 || e.state == 2 || e.state == 3 || e.state == 4)) {
+            // cracked, hatched, or eaten on the host
             if (field<int>(m.egg, kEggState) != e.state)
                 call_set_state(m.egg, (int)e.state);
             m.state = e.state;
-        } else if (m.state == 4 && (e.state == 5 || e.state == 6)) {
+        } else if (m.state == 4 && is_live_eatable_egg_state(e.state)) {
             // BUG-1710 (CRE-10): Host refused Guest's kKindEat and reports the egg is still whole -> restore mirror egg
             remove_mirror(m);
             Mirror fresh;
@@ -1057,7 +1175,7 @@ static void on_eat(uint8_t from, net::Reader& r)
     net::Vec3 ppos{};
     bool have_pos = C.player_pos && C.player_pos(from, ppos) && !(ppos.x == 0 && ppos.y == 0 && ppos.z == 0);
     for (auto& [o, e] : host_eggs())
-        if (e.id == id && (e.state == 5 || e.state == 6)) {
+        if (e.id == id && is_live_eatable_egg_state(e.state)) {
             // EARLY-11: verify proximity to eating player (generous tolerance for network latency)
             if (have_pos && net::dist(ppos, e.pos) > 25.f) {
                 H->log(M, SK_INFO, "nest: player %u ate egg %u too far away (%.1f m): refused (EARLY-11)", from, id,
@@ -1157,7 +1275,7 @@ static void ground_tick(double now)
         return;
     net::Vec3 me = game::position(av);
     for (auto& [o, e] : host_eggs()) {
-        if ((e.state != 5 && e.state != 6) || net::dist(e.pos, me) > kGroundNear)
+        if (!is_live_eatable_egg_state(e.state) || net::dist(e.pos, me) > kGroundNear)
             continue;
         Still& st = g_still[e.id];
         st.n = st.seen > 0 && net::dist(st.pos, e.pos) < kStill ? st.n + 1 : 0;
@@ -1277,15 +1395,36 @@ static bool apply_migrate(uint8_t from, const net::Vec3& pos, float dna_awarded,
         // On Guest in own_progress::active(), never double-credit synchronously before Spore's async cGoal::GrantDna
         // (~10-25 s after CRG_ClaimNest); arm a deferred fallback that grants once (debt-aware) only if native goal never fires.
         const float dna_before = game::dna();
-        uint32_t guest_goal_id = 0;
+        uint32_t active_goal_id = 0;
         const uint8_t mig_done_before = is_guest() ? completed_migration_goals_mask() : 0;
-        if (is_guest())
-            (void)active_migration_goal_dna(&guest_goal_id);
+        (void)active_migration_goal_dna(&active_goal_id);
+        uint32_t guest_goal_id = is_guest() ? active_goal_id : 0;
+        void* old_nest_raw = cur_herd ? game::herd_nest(cur_herd) : nullptr;
+        game::LiveRef old_nest_ref = old_nest_raw ? game::live_ref(old_nest_raw, kNestNoun) : game::LiveRef{};
+        bool joined = false;
         if (is_host()) {
             actor::Scope act(0);
-            o_JoinNestHerd(nestObj);
+            joined = o_JoinNestHerd(nestObj);
         } else {
-            o_JoinNestHerd(nestObj);
+            joined = o_JoinNestHerd(nestObj);
+        }
+        if (joined) {
+            if (void* old_nest = game::live(old_nest_ref);
+                old_nest && skg::readable(old_nest, 0x124) && !IsBadWritePtr((uint8_t*)old_nest + 0x120, 1))
+                field<uint8_t>(old_nest, 0x120) = 1;
+            if (skg::readable(nestObj, 0x124) && !IsBadWritePtr((uint8_t*)nestObj + 0x120, 1))
+                field<uint8_t>(nestObj, 0x120) = 1;
+            if (a_DramaMgrGet && a_DramaSetPropTheme) {
+                if (void* dm = cdecl_call<void*>(a_DramaMgrGet); dm && skg::readable(dm, 0x48)) {
+                    uint32_t cur_theme = field<uint32_t>(dm, 0x44);
+                    if (cur_theme < 3u)
+                        thiscall<void>(a_DramaSetPropTheme, dm, cur_theme + 1u);
+                }
+            }
+            if (active_goal_id != 0 && a_GoalMgrGet && a_GoalComplete) {
+                if (void* gm = cdecl_call<void*>(a_GoalMgrGet))
+                    thiscall<bool>(a_GoalComplete, gm, active_goal_id);
+            }
         }
         clear_stale_mate_near(nest_pos);
         const float dna_after = game::dna();
@@ -1410,25 +1549,23 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             return;
         g_mate_call_rx[from] = now;
         pos = game::position(sender);
-        // BUG-1659: Guest mating call triggers heart VFX & stimulus 0x800 on Host's nest mate / nearest family creature.
+        // BUG-1659 / VA-P2-07: Guest mating call picks a non-mate adult family member first because drama::mate()
+        // carries mFlagsB58 bit 0x10 and SPCreatureMate walks it toward Host's avatar instead of the calling Guest.
         void* mate = drama::mate();
         void* target_herd = creature_rivals::active() ? creature_rivals::player_herd(from) : game::avatar_herd();
         void* best = nullptr;
+        bool best_is_drama_mate = false;
         float best_d = 45.f;
-        if (mate && game::creature_listed(mate) && !game::is_dead(mate)) {
-            float d = net::dist(game::position(mate), pos);
-            if (d < best_d && (!target_herd || game::herd_of(mate) == target_herd)) {
-                best = mate;
-                best_d = d;
-            }
-        }
-        if (!best && target_herd && skg::readable(target_herd, 0x48)) {
+        if (target_herd && skg::readable(target_herd, 0x48)) {
             void** mb = field<void**>(target_herd, 0x40);
             void** me = field<void**>(target_herd, 0x44);
             for (void** it = mb; mb && me > mb && it < me && it - mb < 32; ++it) {
                 void* c = *it;
-                if (!c || c == game::avatar() || game::is_puppet(c) || !game::creature_listed(c) || game::is_dead(c))
+                if (!c || c == mate || c == game::avatar() || game::is_puppet(c) || !game::creature_listed(c) ||
+                    game::is_dead(c))
                     continue;
+                if (skg::readable(c, 0xB38) && field<int32_t>(c, 0xB34) == 0)
+                    continue; // skip babies
                 float d = net::dist(game::position(c), pos);
                 if (d < best_d) {
                     best = c;
@@ -1436,10 +1573,21 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 }
             }
         }
+        if (!best && mate && game::creature_listed(mate) && !game::is_dead(mate)) {
+            float d = net::dist(game::position(mate), pos);
+            if (d < best_d && (!target_herd || game::herd_of(mate) == target_herd)) {
+                best = mate;
+                best_d = d;
+                best_is_drama_mate = true;
+            }
+        }
         if (best && skg::readable(best, 0xB50)) {
-            uint8_t* ai = field<uint8_t*>(best, 0xB4C);
-            if (ai && a_PostStim)
-                skg::thiscall<void>(a_PostStim, ai + 8, 0x800u, 0u, 10.0f, sender);
+            if (!best_is_drama_mate) {
+                uint8_t* ai = field<uint8_t*>(best, 0xB4C);
+                if (ai && a_PostStim)
+                    skg::thiscall<void>(a_PostStim, ai + 8, 0x800u, 0u, 10.0f, sender);
+                game::move_to(best, pos, 3.5f);
+            }
             // BUG-1846: start 0x4EC6CD85 as keyed pool-3 attached effect (matching BT_MatingReply)
             // so native BT_MatingReplyExit (StopAttachedEffect) stops it cleanly, with a 10 s fallback timer.
             int bone = game::creature_bone_ok(best, 1) ? 1 : (game::creature_bone_ok(best, 0) ? 0 : -1);
@@ -1774,6 +1922,14 @@ void init(const SkHost* host, SkMod* mod, const Ctx& ctx)
     a_RelEvent = H->sym("Simulator::cSpeciesRelationshipManager::ApplyEvent");
     a_GoalMgrGet = H->sym("SporeCoop::CreatureGoalManager_Get");
     a_GoalFind = H->sym("SporeCoop::GoalManager_FindGoal");
+    a_DramaMgrGet = H->sym("SporeCoop::DramaManager_Get");
+    static const uint8_t kSigGoalComplete[] = {0x83, 0xEC, 0x08, 0x8B, 0x44, 0x24, 0x0C, 0x56, 0x57, 0x8B, 0xF9};
+    a_GoalComplete = resolve_ep1_bytes(0x00B708A0u, kSigGoalComplete, sizeof kSigGoalComplete);
+    static const uint8_t kSigDramaPropTheme[] = {0x8B, 0x44, 0x24, 0x04, 0x83, 0xF8, 0x03, 0x77, 0x03, 0x89, 0x41, 0x44};
+    a_DramaSetPropTheme = resolve_ep1_bytes(0x00D4AF20u, kSigDramaPropTheme, sizeof kSigDramaPropTheme);
+    static const uint8_t kSigEggTakeDamage[] = {0x56, 0x8B, 0xF1, 0x8D, 0x8E, 0xE0, 0xFE, 0xFF, 0xFF, 0xE8, 0x82, 0xF3};
+    if (uintptr_t a = resolve_ep1_bytes(0x00C6B4F0u, kSigEggTakeDamage, sizeof kSigEggTakeDamage))
+        H->hook_create(M, (void*)a, (void*)h_EggTakeDamage, (void**)&o_EggTakeDamage);
     if (a_SetState)
         H->hook_create(M, (void*)a_SetState, (void*)h_SetState, (void**)&o_SetState);
     if (uintptr_t a = H->sym("SporeCoop::CreatureGame_JoinNestHerd"))

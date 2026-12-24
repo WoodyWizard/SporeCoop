@@ -1,10 +1,13 @@
 // Own progress in the Cell and Creature stages (own_progress.h, BUG-1469; idea from PR #209 by IltonBJSilva).
 #include "own_progress.h"
 
+#include <windows.h>
+
 #include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <map>
 #include <set>
 #include <vector>
@@ -21,6 +24,7 @@
 #include "revive_logic.h"
 #include "rivals.h"
 #include "settings.h"
+#include "sporekit_game.hpp"
 #include "store.h"
 #include "world.h"
 
@@ -194,11 +198,30 @@ static int g_level_told = -1;
 static unsigned g_asks, g_sets, g_applied, g_reports_in, g_reports_out, g_gains_out, g_gains_in, g_holds, g_forced,
     g_resumes, g_tables_in, g_full_notices, g_all_notices, g_waits_told, g_loaded, g_saved, g_clipped, g_released;
 
+static uintptr_t a_PosseGet, a_StrategyGet, a_CalcNormScale, a_SetPartVisible, a_UpdateScale;
+
+static uintptr_t resolve_ep1_bytes(uint32_t va, const uint8_t* sig, size_t n)
+{
+    if (!H || !H->rebase)
+        return 0;
+    uintptr_t p = H->rebase(va);
+    if (!p || !skg::readable((const void*)p, n))
+        return 0;
+    return std::memcmp((const void*)p, sig, n) == 0 ? p : 0;
+}
+
 void init(const SkHost* host, SkMod* mod, const Ctx& ctx)
 {
     H = host;
     M = mod;
     C = ctx;
+    a_PosseGet = H ? H->sym("SporeCoop::cPosseSimulator_Get") : 0;
+    a_StrategyGet = H ? H->sym("App::cCreatureModeStrategy::Get") : 0;
+    a_CalcNormScale = H ? H->sym("Simulator::cCreatureGameData::CalculateAvatarNormalizingScale") : 0;
+    static const uint8_t kSigSetPartVis[] = {0x8B, 0x49, 0x58, 0x85, 0xC9, 0x74, 0x36, 0x56, 0x8B, 0x74, 0x24, 0x08};
+    a_SetPartVisible = resolve_ep1_bytes(0x00D2B6E0u, kSigSetPartVis, sizeof kSigSetPartVis);
+    static const uint8_t kSigUpdateScale[] = {0x56, 0x8B, 0xF1, 0xE8, 0xC8, 0x16, 0xF3, 0xFF, 0x6A, 0x01, 0x56, 0x8B};
+    a_UpdateScale = resolve_ep1_bytes(0x00C0BD40u, kSigUpdateScale, sizeof kSigUpdateScale);
 }
 
 static std::string key_of(uint8_t id)
@@ -588,7 +611,39 @@ static bool apply_values(const Values& want, const Values& cur)
     if (a.level >= 0) {
         if (!game::set_brain_level(a.level))
             return false;
+        // VA-P1-16: refresh cPosseSimulator::mnMaxPosseSize (+0x18), evolution button (+0xDC / 0x06455B55),
+        // and avatar scale whenever brain level is lowered directly.
+        if (a_PosseGet) {
+            if (void* posse = skg::cdecl_call<void*>(a_PosseGet);
+                posse && skg::readable(posse, 0x1C) && !IsBadWritePtr((uint8_t*)posse + 0x18, 4))
+                skg::field<int>(posse, 0x18) = brain_max_posse_size(a.level);
+        }
+        const uint8_t show_evolve = brain_evolve_button_visible(a.level) ? 1u : 0u;
+        if (a_StrategyGet) {
+            if (void* strat = skg::cdecl_call<void*>(a_StrategyGet); strat && skg::readable(strat, 0xE0)) {
+                if (!IsBadWritePtr((uint8_t*)strat + 0xDC, 1))
+                    skg::field<uint8_t>(strat, 0xDC) = show_evolve;
+                void* ui = skg::field<void*>(strat, 0x68);
+                if (ui && a_SetPartVisible && skg::readable(ui, 0x60)) {
+                    skg::thiscall<void>(a_SetPartVisible, ui, 0x06455B55u, show_evolve);
+                    skg::thiscall<void>(a_SetPartVisible, ui, 0x0652A628u, show_evolve);
+                }
+            }
+        }
+        if (a_CalcNormScale)
+            skg::cdecl_call<void>(a_CalcNormScale);
         if (void* av = game::avatar()) {
+            if (skg::readable(av, 4)) {
+                void** vt = *(void***)av;
+                if (vt && skg::readable(vt, 0x84) && vt[0x80 / 4]) {
+                    float s = skg::vcall<float>(av, 0x80 / 4, 0);
+                    if (std::isfinite(s) && s > 0.05f && s < 50.f) {
+                        game::set_scale(av, s);
+                        if (a_UpdateScale)
+                            skg::thiscall<void>(a_UpdateScale, av);
+                    }
+                }
+            }
             float mh = game::max_health(av);
             if (mh > 0.f && game::health(av) > mh)
                 game::set_health(av, mh);

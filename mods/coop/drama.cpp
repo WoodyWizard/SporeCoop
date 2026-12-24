@@ -35,9 +35,9 @@ static const SkHost* H;
 static SkMod* M;
 static const net::Session* S;
 
-// event kinds of cDramaManager (0xD4E020): 0 ?, 1 night predator, 2 UFO abduction, 3 meteor strike,
+// event kinds of cDramaManager (0xD4E020): 0 food raid (Tribe), 1 night predator, 2 UFO abduction, 3 meteor strike,
 // 4 baby game, 5 rain storm, 6 sea monster, 7 creature attack, 8 summon creature
-static const char* kKind[9] = {"kind0", "night_predator", "ufo", "meteor", "baby_game", "rain",
+static const char* kKind[9] = {"food_raid", "night_predator", "ufo", "meteor", "baby_game", "rain",
                                "sea_monster", "creature_attack", "summon"};
 static unsigned g_mask = 1u << 2;
 // BUG-1282 (found by the Lineages fork (PR #196), its BUG-9131): the meteor strike (3), the rain storm (5) and the night
@@ -171,21 +171,190 @@ static void drop_stale_attack_tribe(void* ev, const char* why)
 }
 
 static uintptr_t a_Get, a_StartKind;
-static uintptr_t a_PosseGet, a_PosseRemove;
-// BUG-1674: per-event LiveRef puppet map (replaces single raw g_flock_event/g_flock_puppet pair) with lifecycle cleanup.
+static uintptr_t a_IsEventActive;
+
+static uintptr_t resolve_ep1_bytes(uint32_t va, const uint8_t* sig, size_t n)
+{
+    if (!H || !H->rebase)
+        return 0;
+    uintptr_t p = H->rebase(va);
+    if (!p || !skg::readable((const void*)p, n))
+        return 0;
+    return std::memcmp((const void*)p, sig, n) == 0 ? p : 0;
+}
+
+// BUG-1674 / pass2 #17: per-event LiveRef puppet map with lifecycle cleanup and clean shutdown on owner leave.
 struct FlockOwner {
     game::LiveRef puppet;
     uint8_t player = 0;
 };
 static std::unordered_map<void*, FlockOwner> g_flock_owners;
-LIFECYCLE_STATE("drama.flock_owners", lifecycle::kSession | lifecycle::kWorld, nullptr, [] { g_flock_owners.clear(); },
-                []() -> size_t { return g_flock_owners.size(); });
+static std::vector<void*> g_flock_shutdown_pending;
+LIFECYCLE_STATE("drama.flock_owners", lifecycle::kSession | lifecycle::kWorld, nullptr,
+                [] {
+                    g_flock_owners.clear();
+                    g_flock_shutdown_pending.clear();
+                },
+                []() -> size_t { return g_flock_owners.size() + g_flock_shutdown_pending.size(); });
 LIFECYCLE_HOOK("drama.flock_owners_player", lifecycle::kPlayerLeave, 0,
                [](const lifecycle::Ctx& c) {
-                   for (auto it = g_flock_owners.begin(); it != g_flock_owners.end();)
-                       it = it->second.player == c.player ? g_flock_owners.erase(it) : std::next(it);
+                   for (auto it = g_flock_owners.begin(); it != g_flock_owners.end();) {
+                       if (it->second.player == c.player) {
+                           g_flock_shutdown_pending.push_back(it->first);
+                           it = g_flock_owners.erase(it);
+                       } else {
+                           ++it;
+                       }
+                   }
                },
                false);
+
+static void shutdown_flock_event(void* ev)
+{
+    if (!ev || !skg::readable(ev, 0x38))
+        return;
+    if (((const uint8_t*)ev)[0xC] == 0)
+        return;
+    ((uint8_t*)ev)[0xC] = 0;
+    void* vt = *(void**)ev;
+    if (vt && skg::readable((const uint8_t*)vt + 0x34, 4))
+        skg::vcall<void>(ev, 0x34 / 4); // cDramaEvent::ShutdownEvent
+}
+
+// VA-P2-11: scope cDramaManager::Update so creature_rivals::override_relationship does not expose Neutral
+// Guest family members as relationship 3 (causing cDramaManager::Update to pull them into mgr+0x4C).
+using DramaUpdate_t = void(SK_THISCALL*)(void*, uint64_t);
+static DramaUpdate_t o_DramaUpdate;
+static bool g_in_drama_update = false;
+CALL_GUARD("drama.in_update", g_in_drama_update);
+
+bool in_update() { return g_in_drama_update; }
+
+static void SK_THISCALL h_DramaUpdate(void* mgr, uint64_t ms)
+{
+    {
+        callguard::Hold hold(g_in_drama_update);
+        o_DramaUpdate(mgr, ms);
+    }
+    if (creature_rivals::active() && is_host() && mgr && skg::readable(mgr, 0x50)) {
+        void*& pulled = *(void**)((uint8_t*)mgr + 0x4C);
+        if (pulled && game::creature_listed(pulled)) {
+            uint8_t owner = creature_rivals::creature_family_owner(pulled);
+            if (owner != 255 && owner != 0) {
+                void* rel = pulled;
+                pulled = nullptr;
+                if (skg::readable(rel, 4) && skg::readable(*(void**)rel, 8))
+                    skg::vcall<int>(rel, 0x04 / 4); // EA Object::Release
+            }
+        }
+    }
+}
+
+// pass2 #17: hook cSPDramaManager::TickDramaEvents (EP1 0x00D4E450) to shut down orphaned Guest flocks cleanly
+// and prevent Host death or Editor entry (mbRequiresAvatar +0x30) from cancelling live Guest flocks.
+using TickDramaEvents_t = void(SK_THISCALL*)(void*, float);
+static TickDramaEvents_t o_TickDramaEvents;
+static void SK_THISCALL h_TickDramaEvents(void* mgr, float dt)
+{
+    if (!g_flock_shutdown_pending.empty()) {
+        auto pending = std::move(g_flock_shutdown_pending);
+        g_flock_shutdown_pending.clear();
+        for (void* ev : pending)
+            shutdown_flock_event(ev);
+    }
+    struct ReqSave {
+        void* ev;
+        uint8_t prev;
+    };
+    std::vector<ReqSave> saved;
+    size_t ledger_mark = 0;
+    size_t ledger_own = 0;
+    const bool use_ledger = game::lend_ledger_on();
+    for (auto it = g_flock_owners.begin(); it != g_flock_owners.end();) {
+        void* ev = it->first;
+        if (!ev || !skg::readable(ev, 0x38) || ((const uint8_t*)ev)[0xC] == 0) {
+            it = g_flock_owners.erase(it);
+            continue;
+        }
+        void* pup = game::live(it->second.puppet);
+        if (!pup || !game::is_puppet(pup) || game::is_dead(pup)) {
+            shutdown_flock_event(ev);
+            it = g_flock_owners.erase(it);
+            continue;
+        }
+        uint8_t* req_ptr = (uint8_t*)ev + 0x30; // cDramaEvent::mbRequiresAvatar
+        if (*req_ptr != 0) {
+            if (use_ledger) {
+                size_t m = game::swap_open(game::swap_undo_u8, req_ptr, (uintptr_t)*req_ptr, "flock req_av");
+                if (ledger_own == 0)
+                    ledger_mark = m;
+                ledger_own++;
+            }
+            saved.push_back({ev, *req_ptr});
+            *req_ptr = 0;
+        }
+        ++it;
+    }
+    o_TickDramaEvents(mgr, dt);
+    for (const auto& s : saved) {
+        if (skg::readable(s.ev, 0x34))
+            ((uint8_t*)s.ev)[0x30] = s.prev;
+    }
+    if (use_ledger && ledger_own > 0)
+        game::swap_close(ledger_mark, ledger_own);
+}
+
+// pass2 P2 #8: hook cSPDramaManager::AssignBabyTeacher (EP1 0x00D4B1D0) so partner puppets are never chosen.
+using AssignBabyTeacher_t = void(SK_THISCALL*)(void*);
+static AssignBabyTeacher_t o_AssignBabyTeacher;
+static void SK_THISCALL h_AssignBabyTeacher(void* mgr)
+{
+    if (mgr && skg::readable(mgr, 0x18)) {
+        void*& cur = *(void**)((uint8_t*)mgr + 0x14);
+        if (cur && game::creature_listed(cur) && game::is_puppet(cur) && !npc::is_proxy(cur)) {
+            void* rel = cur;
+            cur = nullptr;
+            if (skg::readable(rel, 4) && skg::readable(*(void**)rel, 8))
+                skg::vcall<int>(rel, 0x04 / 4); // EA Object::Release
+        }
+    }
+    struct FlagSave {
+        uint32_t* ptr;
+        uint32_t prev;
+    };
+    std::vector<FlagSave> saved;
+    size_t ledger_mark = 0;
+    size_t ledger_own = 0;
+    const bool use_ledger = game::lend_ledger_on();
+    void* herd = game::avatar_herd();
+    if (herd && skg::readable(herd, 0x48)) {
+        void** mb = skg::field<void**>(herd, 0x40);
+        void** me = skg::field<void**>(herd, 0x44);
+        for (void** it = mb; mb && me > mb && it < me && it - mb < 64; ++it) {
+            void* c = *it;
+            if (!c || !game::creature_listed(c) || !game::is_puppet(c) || npc::is_proxy(c))
+                continue;
+            if (!skg::readable(c, game::kFlagsOff + 4))
+                continue;
+            uint32_t* fl = (uint32_t*)((uint8_t*)c + game::kFlagsOff);
+            if ((*fl & 0x200u) == 0) {
+                if (use_ledger) {
+                    size_t m = game::swap_open(game::swap_undo_u32, fl, (uintptr_t)*fl, "baby_teacher pup");
+                    if (ledger_own == 0)
+                        ledger_mark = m;
+                    ledger_own++;
+                }
+                saved.push_back({fl, *fl});
+                *fl |= 0x200u; // IsPlayerOwned (vt+0x58) makes AssignBabyTeacher skip this puppet
+            }
+        }
+    }
+    o_AssignBabyTeacher(mgr);
+    for (const auto& s : saved)
+        *s.ptr = s.prev;
+    if (use_ledger && ledger_own > 0)
+        game::swap_close(ledger_mark, ledger_own);
+}
 static void forget_flock(void* ev, const char* why)
 {
     if (g_flock_owners.erase(ev)) {
@@ -231,19 +400,19 @@ static void SK_THISCALL h_Start(void* mgr, void* ev, int arg)
                 return;
             }
         }
-        if (kind == 7) {
-            if (is_host()) {
+        if (kind == 0 || kind == 7) {
+            if (kind == 7 && is_host()) {
                 void* t = attack_tribe(ev);
                 if (t && tribe_rivals::is_player_owned_tribe(t) && a_EvSetObj)
                     skg::thiscall<void>(a_EvSetObj, ev, kAttackTribeKey, (void*)nullptr);
             }
             g_rivals_blocked++;
             if (g_refused[kind]++ < 5)
-                H->log(M, SK_INFO, "drama: creature_attack blocked in Tribe Rivals (rivals.drama_isolate, BUG-1566)");
+                H->log(M, SK_INFO, "drama: %s blocked in Tribe Rivals (rivals.drama_isolate, BUG-1566)", kKind[kind]);
             return;
         }
     }
-    bool tribe_attack = g_guest_attacks_fix && kind == 7 && game::mode_id() == modes::kTribe;
+    bool tribe_attack = g_guest_attacks_fix && (kind == 0 || kind == 7) && game::mode_id() == modes::kTribe;
     if (g_flock_relay && kind == 8 && is_guest() && !host_away() && game::in_creature_stage()) {
         g_flock_refused++; // BUG-0736: the host makes it (player_rules sent the ability)
         return;
@@ -320,6 +489,10 @@ void from_host(uint8_t kind) // BUG-1282 (player_rules K_DRAMA, from the host)
 
 bool meteor_active()
 {
+    if (a_Get && a_IsEventActive) {
+        if (void* mgr = skg::cdecl_call<void*>(a_Get))
+            return skg::thiscall<bool>(a_IsEventActive, mgr, 3u);
+    }
     void* ev = g_last_event[3];
     return ev && skg::readable(ev, 0x10) && ((const uint8_t*)ev)[0xC] != 0;
 }
@@ -377,8 +550,6 @@ void init(const SkHost* host, SkMod* mod, const net::Session* sess)
     uintptr_t a = H->sym("SporeCoop::DramaManager_StartEvent");
     a_Get = H->sym("SporeCoop::DramaManager_Get");
     a_StartKind = H->sym("SporeCoop::DramaManager_StartKind");
-    a_PosseGet = H->sym("SporeCoop::cPosseSimulator_Get");
-    a_PosseRemove = H->sym("SporeCoop::cPosseSimulator_RemoveMember");
     a_EvGetObj = H->sym("SporeCoop::DramaEvent_GetObject"); // BUG-1078
     a_EvSetObj = H->sym("SporeCoop::DramaEvent_SetObject");
     if (!a_EvGetObj || !a_EvSetObj)
@@ -393,6 +564,16 @@ void init(const SkHost* host, SkMod* mod, const net::Session* sess)
         H->log(M, SK_WARN, "drama: SporeCoop::SummonEvent_Update missing: a flock summoned for a partner follows the host's avatar, not the partner");
     if (uintptr_t mc = H->sym("SporeCoop::DramaManager_IsMateCandidate"))
         H->hook_create(M, (void*)mc, (void*)h_IsMateCand, (void**)&o_IsMateCand);
+    if (uintptr_t du = H->sym("SporeCoop::DramaManager_Update"))
+        H->hook_create(M, (void*)du, (void*)h_DramaUpdate, (void**)&o_DramaUpdate);
+    static const uint8_t kSigIsEventActive[] = {0x8B, 0x44, 0x24, 0x04, 0x6A, 0x01, 0x50, 0xE8, 0x94, 0xFF, 0xFF, 0xFF};
+    a_IsEventActive = resolve_ep1_bytes(0x00D4CAE0u, kSigIsEventActive, sizeof kSigIsEventActive);
+    static const uint8_t kSigTickDramaEvents[] = {0x83, 0xEC, 0x28, 0x53, 0x8B, 0xD9, 0xE8, 0x25, 0xF0, 0xDE, 0xFF, 0xF6};
+    if (uintptr_t td = resolve_ep1_bytes(0x00D4E450u, kSigTickDramaEvents, sizeof kSigTickDramaEvents))
+        H->hook_create(M, (void*)td, (void*)h_TickDramaEvents, (void**)&o_TickDramaEvents);
+    static const uint8_t kSigAssignBabyTeacher[] = {0x51, 0x55, 0x56, 0x8B, 0xF1, 0x8B, 0x46, 0x14, 0x8D, 0x6E, 0x14, 0x50};
+    if (uintptr_t abt = resolve_ep1_bytes(0x00D4B1D0u, kSigAssignBabyTeacher, sizeof kSigAssignBabyTeacher))
+        H->hook_create(M, (void*)abt, (void*)h_AssignBabyTeacher, (void**)&o_AssignBabyTeacher);
 }
 
 bool summon_for(void* puppet, uint8_t owner)
@@ -413,12 +594,6 @@ bool summon_for(void* puppet, uint8_t owner)
         return false;
     }
     bool isolate_flock = (ract == creature_rivals_logic::DramaAction::IsolateFlock);
-    if (isolate_flock && (!a_PosseGet || !a_PosseRemove)) {
-        g_rivals_flock_isolated++;
-        g_rivals_blocked++;
-        H->log(M, SK_WARN, "drama: rival guest Summon Flock blocked (cPosseSimulator symbols missing)");
-        return false;
-    }
     void* mgr = a_Get ? skg::cdecl_call<void*>(a_Get) : nullptr;
     void* nm = game::noun_manager();
     if (!mgr || !a_StartKind || !nm || !puppet || !game::is_puppet(puppet) || is_guest())
@@ -487,16 +662,11 @@ bool summon_for(void* puppet, uint8_t owner)
                 return true;
             },
             &dctx);
-        void* posse = (isolate_flock && a_PosseGet) ? skg::cdecl_call<void*>(a_PosseGet) : nullptr;
         for (void* c : dctx.added) {
             if (npc::register_guest_flock_member(c, owner))
                 assigned++;
-            // BUG-1698 / BUG-1861: in Creature Rivals, detach from Host's native mPosseMembers while keeping
-            // transient Summon Flock follower ownership in npc.cpp so the flock still follows & defends Guest.
-            if (isolate_flock && posse && a_PosseRemove) {
-                skg::thiscall<void>(a_PosseRemove, posse, c, (uint32_t)0, (uint32_t)0);
-                detached++;
-            }
+            // pass2 #17: keep Creature Rivals Summon Flock members in Posse BT (do NOT call a_PosseRemove);
+            // npc.cpp's with_host_posse_only, PosseSim::OnTick, RingPlacer, and combat AI hooks isolate them from Host.
         }
     }
     if (isolate_flock) {
@@ -517,9 +687,13 @@ bool summon_for(void* puppet, uint8_t owner)
     return ok;
 }
 
-// GD-52 (BUG-1808): true when the shared cSummonCreatureEvent (kind 8) is currently active (+0xC != 0).
+// GD-52 (BUG-1808) / pass2 P2 #7: query cSPDramaManager::IsDramaEventActive(8) so save-loaded flocks are detected.
 bool flock_active()
 {
+    if (a_Get && a_IsEventActive) {
+        if (void* mgr = skg::cdecl_call<void*>(a_Get))
+            return skg::thiscall<bool>(a_IsEventActive, mgr, 8u);
+    }
     void* ev = g_last_event[8];
     return ev && skg::readable(ev, 0x10) && ((const uint8_t*)ev)[0xC] != 0;
 }

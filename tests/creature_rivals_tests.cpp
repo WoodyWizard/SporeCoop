@@ -325,21 +325,28 @@ static void test_war_pvp_hover_collision_and_settings()
     assert(should_pass_through_puppet(false, false, true));
     assert(!should_pass_through_puppet(false, true, false));
 
-    // Cursor targeting symmetry (GD-02, BUG-1808):
-    // Guest or Host hovering War rival family in combat stance -> Attack (7)
-    assert(evaluate_pvp_cursor_override(true, false, 1, 0, TargetKind::PlayerFamily, true, true, 0x10) == 7);
-    assert(evaluate_pvp_cursor_override(true, false, 0, 1, TargetKind::PlayerFamily, true, true, 0x10) == 7);
-    // In Creature Rivals, Neutral rival with FF ON must NOT show Attack cursor (7 -> 0x1C walk, 0x10 unchanged)
-    assert(evaluate_pvp_cursor_override(true, true, 1, 0, TargetKind::PlayerAvatar, false, true, 7) == 0x1C);
-    assert(evaluate_pvp_cursor_override(true, true, 1, 0, TargetKind::PlayerAvatar, false, true, 0x10) == -1);
-    // In Together mode, FF ON still allows Attack (7)
-    assert(evaluate_pvp_cursor_override(false, true, 1, 0, TargetKind::PlayerAvatar, false, true, 0x10) == 7);
-    // Host or Guest hovering partner with FF OFF (and not at War) when native tried Attack (7) -> Walk (0x1C) symmetrically!
-    assert(evaluate_pvp_cursor_override(false, false, 0, 1, TargetKind::PlayerAvatar, false, true, 7) == 0x1C);
-    assert(evaluate_pvp_cursor_override(false, false, 1, 0, TargetKind::PlayerAvatar, false, true, 7) == 0x1C);
-    assert(evaluate_pvp_cursor_override(true, false, 0, 1, TargetKind::PlayerFamily, false, true, 7) == 0x1C);
-    // Social stance does not force Attack cursor
-    assert(evaluate_pvp_cursor_override(true, true, 1, 0, TargetKind::PlayerFamily, true, false, 0x10) == -1);
+    // Cursor targeting symmetry (GD-02, BUG-1808, VA-P1-13):
+    // Cursor 7 = Select Target (!is_target), 0x11 = Combat Attack (is_target && combat_stance), 0x1C = Walk.
+    // Targeted War rival family in combat stance -> Combat Attack (0x11); untargeted -> Select Target (7).
+    assert(evaluate_pvp_cursor_override(true, false, 1, 0, TargetKind::PlayerFamily, true, true, 0x10, true) == 0x11);
+    assert(evaluate_pvp_cursor_override(true, false, 0, 1, TargetKind::PlayerFamily, true, true, 0x1C, true) == 0x11);
+    assert(evaluate_pvp_cursor_override(true, false, 1, 0, TargetKind::PlayerFamily, true, true, 0x1C, false) == 7);
+    // In Creature Rivals, Neutral rival or own family: preserve Select Target (7), block Combat Attack (0x11, incl. Tab).
+    assert(evaluate_pvp_cursor_override(true, true, 1, 0, TargetKind::PlayerAvatar, false, true, 7, false) == -1);
+    assert(evaluate_pvp_cursor_override(true, true, 1, 0, TargetKind::PlayerAvatar, false, true, 0x11, true) == 0x1C);
+    assert(evaluate_pvp_cursor_override(true, false, 1, 1, TargetKind::PlayerFamily, false, true, 7, false) == -1);
+    assert(evaluate_pvp_cursor_override(true, false, 1, 1, TargetKind::PlayerFamily, false, true, 0x11, true) == 0x1C);
+    assert(evaluate_pvp_cursor_override(true, true, 1, 0, TargetKind::PlayerAvatar, false, true, 0x10, true) == -1);
+    // In Together mode, FF ON allows Combat Attack (0x11) when targeted and Select Target (7) when untargeted.
+    assert(evaluate_pvp_cursor_override(false, true, 1, 0, TargetKind::PlayerAvatar, false, true, 0x10, true) == 0x11);
+    assert(evaluate_pvp_cursor_override(false, true, 1, 0, TargetKind::PlayerAvatar, false, true, 0x1C, false) == 7);
+    // Host or Guest hovering partner with FF OFF (and not at War): preserve 7, block 0x11 -> 0x1C symmetrically!
+    assert(evaluate_pvp_cursor_override(false, false, 0, 1, TargetKind::PlayerAvatar, false, true, 0x11, true) == 0x1C);
+    assert(evaluate_pvp_cursor_override(false, false, 1, 0, TargetKind::PlayerAvatar, false, true, 0x11, true) == 0x1C);
+    assert(evaluate_pvp_cursor_override(false, false, 0, 1, TargetKind::PlayerAvatar, false, true, 7, false) == -1);
+    assert(evaluate_pvp_cursor_override(true, false, 0, 1, TargetKind::PlayerFamily, false, true, 0x11, true) == 0x1C);
+    // Social stance does not force Combat Attack cursor
+    assert(evaluate_pvp_cursor_override(true, true, 1, 0, TargetKind::PlayerFamily, true, false, 0x10, true) == -1);
 
     // Co-op pack bonuses must be disabled in Rivals (settings_core.h)
     assert(settings::kDefs[settings::kPackRescue].off_in_rivals);
@@ -1053,6 +1060,30 @@ int main()
         // War rival nest is NEVER friendly (even if allied flag were stale)
         assert(!creature_rivals::is_friendly_player_nest(0, 1, false, true));
         assert(!creature_rivals::is_friendly_player_nest(0, 1, true, true));
+    }
+    // VA-P1-32: mark_extinct raises killer's kill count to ext_need when empty-nest completion triggers extinction
+    {
+        PerPlayerSpeciesTables t;
+        const uint32_t sp[3] = {0x7777u, 0x2B978C46u, 0x40626200u};
+        t.record_kill(1, sp, 5u);
+        t.record_kill(1, sp, 5u);
+        assert(!t.is_extinct(sp[0]) && t.by_player[1][sp[0]].killed == 2u);
+        t.mark_extinct(sp, 1, 5u);
+        assert(t.is_extinct(sp[0]) && t.by_player[1][sp[0]].killed == 5u);
+        assert(t.by_player[0][sp[0]].extinct && t.by_player[0][sp[0]].killed == 0u);
+    }
+    // pass2 #18: Tribe Rivals blocks BOTH kind 0 (food_raid) and kind 7 (creature_attack)
+    {
+        DramaQuery q{};
+        q.fix_enabled = true;
+        q.tribe_rivals = true;
+        q.is_host = true;
+        q.kind = 0;
+        assert(evaluate_rivals_drama(q) == DramaAction::BlockEvent);
+        q.kind = 7;
+        assert(evaluate_rivals_drama(q) == DramaAction::BlockEvent);
+        q.kind = 2;
+        assert(evaluate_rivals_drama(q) == DramaAction::Allow);
     }
     std::printf("creature_rivals_tests: all passed\n");
     return 0;

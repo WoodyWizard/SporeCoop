@@ -268,6 +268,17 @@ inline CreatureApply creature_apply(float game_bar, int game_level, const Values
     return a;
 }
 
+// VA-P1-16: side effects to synchronize whenever Creature brain level is set directly.
+inline int brain_max_posse_size(int brain_level)
+{
+    return std::clamp(brain_level, 0, 3);
+}
+
+inline bool brain_evolve_button_visible(int brain_level)
+{
+    return brain_level >= kCreatureFull;
+}
+
 // BUG-1894: only acknowledge a restore when the target stage is readable and accepted the write.
 // A false result leaves the guest waiting for the next kAsk, including during a missing-avatar gap.
 template <typename Apply>

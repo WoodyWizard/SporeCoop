@@ -76,6 +76,7 @@ bool allow_pvp_damage(uint8_t attacker, uint8_t victim, bool is_family);
 bool block_shared_parts();
 bool use_own_progress();
 bool bypass_nest_family_match();
+uint8_t local_player_id();
 
 // R3 native Creature -> Tribe transition helper (host, outside the frame)
 bool trigger_native_tribe_transition();

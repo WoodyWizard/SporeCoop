@@ -523,19 +523,41 @@ inline bool apply_event_needs_herd(int event)
     return event == 0 || event == 3 || event == 5;
 }
 
-// P1-13: Sanitize cSpeciesArchetype::mNumKillsForExtinction (+0x400) and apply fallback record transitions,
-// including zeroing rec[3] (kills) on event == 3 (matching EP1 ApplyEvent 0x00BA4B54 -> 0x00BA4480).
+// P1-13 / VA-P1-22: Sanitize cSpeciesArchetype thresholds (+0x400 kills, +0x404 neutral, +0x408 friendly,
+// +0x40C allied) and apply fallback record transitions including Friendly (4), rec[1]++ on entry to 4,
+// and zeroing rec[3] (kills) on event == 3 (matching EP1 ApplyEvent 0x00BA4B54 -> 0x00BA4480).
 inline uint32_t sanitize_extinction_kills(uint32_t raw_ext)
 {
     return (raw_ext >= 1u && raw_ext <= 64u) ? raw_ext : 3u;
 }
 
-inline void apply_species_record_step(int event, uint32_t ext_need, uint32_t& rel, uint32_t& imp, uint32_t& kills)
+struct SpeciesThresholds {
+    uint32_t ext_kills = 3u;
+    uint32_t imp_neutral = 1u;
+    uint32_t imp_friendly = 2u;
+    uint32_t imp_allied = 3u;
+};
+
+inline SpeciesThresholds sanitize_species_thresholds(uint32_t raw_ext, uint32_t raw_neut, uint32_t raw_friend,
+                                                     uint32_t raw_ally)
+{
+    SpeciesThresholds th{};
+    th.ext_kills = sanitize_extinction_kills(raw_ext);
+    if (raw_ally >= 1u && raw_ally <= 64u) {
+        th.imp_allied = raw_ally;
+        th.imp_friendly = (raw_friend <= raw_ally) ? raw_friend : 0u;
+        th.imp_neutral = (raw_neut <= raw_ally) ? raw_neut : 0u;
+    }
+    return th;
+}
+
+inline void apply_species_record_step_ex(int event, const SpeciesThresholds& th, uint32_t& rel,
+                                         uint32_t& friendly_cnt, uint32_t& imp, uint32_t& kills)
 {
     if (event == 0 || event == 5) {
         kills++;
         if (static_cast<int32_t>(rel) != 5) {
-            if (ext_need > 0u && kills >= ext_need)
+            if (th.ext_kills > 0u && kills >= th.ext_kills)
                 rel = 5u;
             else if (rel == 0u)
                 rel = 1u;
@@ -543,13 +565,28 @@ inline void apply_species_record_step(int event, uint32_t ext_need, uint32_t& re
     } else if (event == 3) {
         kills = 0u;
         imp++;
-        if (static_cast<int32_t>(rel) != 6) {
-            if (imp >= 3u)
-                rel = 6u;
-            else if (static_cast<int32_t>(rel) < 3)
-                rel = 3u;
+        const uint32_t old_rel = rel;
+        uint32_t nx = rel;
+        if (th.imp_allied > 0u && imp >= th.imp_allied) {
+            nx = 6u;
+        } else if (th.imp_friendly > 0u && imp >= th.imp_friendly) {
+            if (nx < 4u || nx == 5u)
+                nx = 4u;
+        } else if (th.imp_neutral > 0u && imp >= th.imp_neutral) {
+            if (nx < 3u || nx == 5u)
+                nx = 3u;
         }
+        if (nx != old_rel && nx == 4u)
+            friendly_cnt++;
+        rel = nx;
     }
+}
+
+inline void apply_species_record_step(int event, uint32_t ext_need, uint32_t& rel, uint32_t& imp, uint32_t& kills)
+{
+    uint32_t dummy_friendly = 0u;
+    SpeciesThresholds th{ext_need, 1u, 2u, 3u};
+    apply_species_record_step_ex(event, th, rel, dummy_friendly, imp, kills);
 }
 
 // P1-14: Keep Siren Song stimulus/goal timer >= 1.0 s while Guest social is active, and apply vanilla's
@@ -567,19 +604,20 @@ inline float apply_siren_song_score(float pts, bool has_siren, float mult)
     return pts * safe_mult;
 }
 
-// P1-15: Mirror vanilla CanHunt (EP1 0x00C03010) social-target suppression for active Guest socials.
+// P1-15 / VA-P1-25: Mirror vanilla CanHunt (EP1 0x00C03010) social-target suppression using a player bitmask
+// (bit 1u << player) so 3-4p simultaneous socials on the same species never abort each other.
 inline bool should_suppress_can_hunt(bool is_host, bool in_creature, bool hunter_is_player_or_pack,
-                                     bool target_is_exact_guest_social, uint8_t target_species_social_guest,
+                                     bool target_is_exact_guest_social, uint32_t target_species_social_mask,
                                      bool rivals_active, uint8_t hunter_owner)
 {
     if (!is_host || !in_creature || !hunter_is_player_or_pack)
         return false;
     if (target_is_exact_guest_social)
         return true;
-    if (target_species_social_guest != 0u) {
+    if (target_species_social_mask != 0u) {
         if (!rivals_active)
             return true;
-        return hunter_owner == target_species_social_guest;
+        return hunter_owner < 32u && ((target_species_social_mask & (1u << hunter_owner)) != 0u);
     }
     return false;
 }

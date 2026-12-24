@@ -2,6 +2,40 @@
 #pragma once
 
 #include <cstdint>
+
+namespace nest {
+
+// Pure predicates for cEgg state machine (EP1 SPNest.cpp).
+// State 0=Fresh, 1=Cracked1, 2=Cracked2, 3=Hatched, 4=Broken/Eaten, 5=AvatarHatching, 6=Idle.
+inline bool is_avatar_hatching_egg(bool has_creature_to_hatch, int state)
+{
+    return has_creature_to_hatch || state == 5;
+}
+
+inline bool is_live_eatable_egg_state(int state)
+{
+    return state == 0 || state == 1 || state == 2 || state == 6;
+}
+
+inline bool is_egg_crack_or_eat_state(int state)
+{
+    return state == 1 || state == 2 || state == 4;
+}
+
+inline bool is_syncable_egg_state_change(int prev_state, int cur_state)
+{
+    return cur_state != prev_state && (cur_state == 1 || cur_state == 2 || cur_state == 3 || cur_state == 4);
+}
+
+inline bool should_protect_egg_from_attacker(bool is_local_avatar_attack, bool is_protected_egg)
+{
+    return is_local_avatar_attack && is_protected_egg;
+}
+
+} // namespace nest
+
+#ifndef NEST_PURE_HELPERS_ONLY
+
 #include <functional>
 #include <string>
 
@@ -30,3 +64,5 @@ bool consume_migrate_dna(float delta); // BUG-1847: matches deferred cGoal::Gran
 std::string status();
 
 } // namespace nest
+
+#endif // NEST_PURE_HELPERS_ONLY
