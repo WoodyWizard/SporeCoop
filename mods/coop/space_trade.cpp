@@ -528,12 +528,36 @@ static float spice_value(const Key& k)
 
 static int unit_price(const Key& k) { return (int)std::lround(spice_value(k) * (spaceext::rivals() ? kOfferPremium : kSalePremium)); }
 
+// Pass 2 (#302 #3): Check exact free capacity before calling cSpaceInventory::AddItem, which
+// clamps overflow stacks to 99 while still returning true (silently discarding spice/cargo).
+static bool inventory_can_fit_exact(void* inv, int type, const Key& key, int n)
+{
+    if (!inv || n <= 0)
+        return false;
+    int idx = vcall<int>(inv, 0x64 / 4, type, key.v); // IndexOf(type, key)
+    int existing = 0;
+    if (idx >= 0) {
+        void* it = vcall<void*>(inv, 0x60 / 4, idx);
+        existing = it ? F<int>(it, 0x10) : 0;
+    }
+    int free_slots = 0;
+    int total = vcall<int>(inv, 0x5C / 4);
+    for (int i = 0; i < total && i < 256; i++) {
+        void* it = vcall<void*>(inv, 0x60 / 4, i);
+        if (it && F<int>(it, 0x14) == 3 && vcall<bool>(inv, 0x98 / 4, it)) // IsSlotFree
+            free_slots++;
+    }
+    return spacelogic::cargo_can_fit_exact(existing, free_slots, n);
+}
+
 // add n spice of `key` to the cargo hold (stacks on the same spice, else needs a free slot)
 static bool add_spice(const Key& key, int n)
 {
     void* inv = inventory();
     void* tr = inv && a_Trading ? cdecl_call<void*>(a_Trading) : nullptr;
     if (!inv || !tr || !a_CreateTrading || n <= 0)
+        return false;
+    if (!inventory_can_fit_exact(inv, 4, key, n))
         return false;
     void* item = nullptr;
     thiscall<void>(a_CreateTrading, tr, &item, key.v, n, 0.f);
@@ -1704,7 +1728,9 @@ static void* make_cargo(uint8_t type, const Key& k, int n)
 static bool add_cargo(uint8_t type, const Key& k, int n)
 {
     void* inv = inventory();
-    void* it = inv && n > 0 ? make_cargo(type, k, n) : nullptr;
+    if (!inv || n <= 0 || !inventory_can_fit_exact(inv, (int)type, k, n))
+        return false;
+    void* it = make_cargo(type, k, n);
     if (!it)
         return false;
     bool ok = vcall<bool>(inv, 0x80 / 4, it, (void*)nullptr, true); // AddItem

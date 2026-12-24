@@ -1088,9 +1088,13 @@ bool on_hit(void* ufo, void* attacker, float dmg, int type, const float* dir)
         g_puppet_hits++; // (tests: any hit on a partner's ship here, also by NPCs or with no attacker)
         g_last_hit_type = type;
         bool from_me = attacker && attacker == me_u;
-        // BUG-1769 (SPACE-08): relay War hits from our own empire's posse/defenders/colony turrets too.
-        bool from_own_emp = !from_me && attacker && my_pol != 0xFFFFFFFFu && my_pol != 0 &&
-                            skg::readable(attacker, kPol + 4) && F<uint32_t>(attacker, kPol) == my_pol;
+        // BUG-1769 (SPACE-08) & Pass 2 (#278 P2 #5): relay War hits from our own empire's defenders/turrets
+        // AND allied Posse UFOs (mUFOType == 3 at +0x714, which retain their ally empire's political ID).
+        uint32_t att_pol = (attacker && skg::readable(attacker, kPol + 4)) ? F<uint32_t>(attacker, kPol) : 0xFFFFFFFFu;
+        bool att_is_ufo = attacker && game::ufo_listed(attacker) && skg::readable(attacker, 0x718);
+        int att_ufo_type = att_is_ufo ? F<int>(attacker, 0x714) : -1;
+        bool from_own_emp = spacelogic::is_own_empire_or_posse_attacker(from_me, att_pol, my_pol, att_is_ufo,
+                                                                        att_ufo_type);
         g_last_hit_att = from_me ? 1 : attacker ? 2 : 0;
         if (type == 10 || (!from_me && !from_own_emp))
             return false;

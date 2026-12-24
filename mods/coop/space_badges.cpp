@@ -25,10 +25,13 @@
 
 #include "call_guard.h"
 #include "fixes.h"
+#include "game.h"
+#include "lifecycle.h"
 #include "modes.h"
 #include "net/protocol.h"
 #include "own_world.h"
 #include "player_life.h"
+#include "space_allies.h"
 #include "space_ext.h"
 #include "space_logic.h"
 #include "space_rivals.h"
@@ -52,11 +55,21 @@ enum Kind : uint8_t {
 static const SkHost* H;
 static SkMod* M;
 static uintptr_t a_SpaceGame, a_MapBadge, a_MapStage, a_MapEvent, a_FreeNodes, a_Next, a_Progress, a_Rank,
-    a_Trading, a_MarkNPCStores;
-// Verified EP1 VA (SporebinEP1/SporeApp.exe dc04aee5, rebased via H->rebase in init):
-// cSPSpaceTrading::MarkNPCStores(bool bAll) = 0x01039B10 (thiscall void(void*, uint8_t), ret 4;
-// called by cBadgeManager rank-up at 0x00FE5D9F with bAll=1 to mark all cached NPC stores dirty).
+    a_Trading, a_MarkNPCStores, a_ShowBadgeCard, a_PlayerUFOGet, a_CalcMaxTravelDistance, a_SetToolPaletteBit;
+// Verified EP1 VAs (SporebinEP1/SporeApp.exe dc04aee5, rebased via H->rebase in init):
+// - cSPSpaceTrading::MarkNPCStores(bool bAll) = 0x01039B10 (thiscall void(void*, uint8_t), ret 4;
+//   called by cBadgeManager rank-up at 0x00FE5D9F with bAll=1 to mark all cached NPC stores dirty).
+// - cBadgeManager::ShowBadgeCard(uint32_t badge) = 0x00FE3CB0 (thiscall void(void*, uint32_t), ret 4 at 0x00FE3CF7;
+//   removes old card from cUIMissionCardPanel and adds new card; decomp 0x00FE3CC0 is mid-function in EP1).
+// - cSPSimulatorPlayerUFO::CalcMaxTravelDistance() = 0x00FFC580 (thiscall void(void*), plain ret;
+//   called by GiveBadge at 0x00FE5CBA).
+// - cGameDataUFO::SetToolPaletteBit(int idx, bool on) = 0x00C38B20 (thiscall void(void*, int, uint8_t), ret 8;
+//   called by cSPUISpace 0x0106B2E8/0x0106B2FF with idx=4,6 and on=1 to refresh Space palettes 4 & 6).
 constexpr uintptr_t kEP1_SpaceTrading_MarkNPCStores = 0x01039B10u;
+constexpr uintptr_t kEP1_BadgeManager_ShowBadgeCard = 0x00FE3CB0u;
+constexpr uintptr_t kEP1_PlayerUFO_CalcMaxTravelDistance = 0x00FFC580u;
+constexpr uintptr_t kEP1_GameDataUFO_SetToolPaletteBit = 0x00C38B20u;
+static spacelogic::MirrorProtectorDedup g_protector_dedup;
 using AddProgress_t = void(SK_THISCALL*)(void*, int, int);
 static AddProgress_t o_Progress;
 static bool g_applying_progress = false;
@@ -138,6 +151,60 @@ static void write_map(void* mgr, uintptr_t off, uintptr_t at, const std::vector<
     }
 }
 
+// Lookup badge_id in cBadgeManager's property list map (+0x10) and check bool prop 0x05D25642 (max posse +1).
+// Verified against EP1 0x00FE59D0..0x00FE5BF0: anchor at mgr+0x14, root at mgr+0x1C, node +0 right, +4 left,
+// +0x10 key, +0x14 cPropertyList*.
+static bool badge_grants_posse_slot(void* mgr, uint32_t badge_id)
+{
+    if (!mgr || !skg::readable(mgr, 0x28))
+        return false;
+    void* anchor = (uint8_t*)mgr + 0x14;
+    void* cur = F<void*>(mgr, 0x1C);
+    void* best = anchor;
+    for (int depth = 0; depth < 64 && cur && cur != anchor; depth++) {
+        if (!skg::readable(cur, 0x18))
+            return false;
+        uint32_t k = F<uint32_t>(cur, 0x10);
+        if (k < badge_id) {
+            cur = F<void*>(cur, 0x00);
+        } else {
+            best = cur;
+            cur = F<void*>(cur, 0x04);
+        }
+    }
+    if (!best || best == anchor || !skg::readable(best, 0x18) || F<uint32_t>(best, 0x10) != badge_id)
+        return false;
+    void* plist = F<void*>(best, 0x14);
+    if (!plist || !skg::readable(plist, 4))
+        return false;
+    void* vt = *(void**)plist;
+    if (!vt || !skg::readable(vt, 0x28))
+        return false;
+    void* prop = nullptr;
+    if (!skg::vcall<bool>(plist, 0x24 / 4, 0x05D25642u, &prop) || !prop || !skg::readable(prop, 0x14))
+        return false;
+    if (F<uint16_t>(prop, 0x12) != 1u)
+        return false;
+    uint8_t* bp = (F<uint8_t>(prop, 0x10) & 0x30u) ? F<uint8_t*>(prop, 0x00) : (uint8_t*)prop;
+    return bp && skg::readable(bp, 1) && *bp != 0;
+}
+
+static void recompute_max_posse_from_badges(void* mgr, const Badges& b)
+{
+    void* nm = game::noun_manager();
+    void* pl = (nm && skg::readable(nm, 0x78)) ? F<void*>(nm, 0x74) : nullptr;
+    if (!pl || !skg::readable(pl, 0x1254))
+        return;
+    int32_t earned_posse = 0;
+    for (const auto& [badge_id, state] : b.badge) {
+        // In mStatus (+0x2C), 1 = current earned tier and 0 = superseded previously-earned tier.
+        if ((state == 0 || state == 1) && badge_grants_posse_slot(mgr, badge_id))
+            earned_posse++;
+    }
+    int32_t temp_posse = F<int32_t>(pl, 0x1250);
+    F<int32_t>(pl, 0x124C) = spacelogic::compute_max_posse_size(earned_posse, temp_posse);
+}
+
 static bool write_badges(const Badges& b)
 {
     void* m = manager();
@@ -146,7 +213,27 @@ static bool write_badges(const Badges& b)
     write_map(m, kBadgeMap, a_MapBadge, b.badge);
     write_map(m, kStageMap, a_MapStage, b.stage);
     write_map(m, kEventMap, a_MapEvent, b.event);
-    F<uint32_t>(m, kCard) = b.card;
+    // Pass 2 (#303 #6): Call ShowBadgeCard (EP1 0x00FE3CB0) instead of raw-writing +0xA4 so the old
+    // card is cleanly removed from cUIMissionCardPanel and the restored card is added.
+    if (a_ShowBadgeCard)
+        thiscall<void>(a_ShowBadgeCard, m, b.card);
+    else
+        F<uint32_t>(m, kCard) = b.card;
+    // Pass 2 (#278 #21): Recompute cPlayer::mMaxPosseSize (+0x124C) from earned 0x5d25642 badges + mTempPosseCount.
+    recompute_max_posse_from_badges(m, b);
+    // Refresh CalcMaxTravelDistance() and Space tool palettes 4 & 6 (matching EP1 0x00FE5CBA & 0x0106B2E8/0x0106B2FF).
+    if (a_PlayerUFOGet) {
+        if (void* um = cdecl_call<void*>(a_PlayerUFOGet); um && skg::readable(um, 0x44)) {
+            if (a_CalcMaxTravelDistance)
+                thiscall<void>(a_CalcMaxTravelDistance, um);
+            void* ufo = F<void*>(um, 0x40);
+            if (ufo && a_SetToolPaletteBit && skg::readable(ufo, 0x7E0)) {
+                thiscall<void>(a_SetToolPaletteBit, ufo, 4, (uint8_t)1);
+                thiscall<void>(a_SetToolPaletteBit, ufo, 6, (uint8_t)1);
+            }
+        }
+    }
+    F<uint8_t>(m, 0xA0) = 1;
     {
         callguard::Hold guard(g_applying_progress);
         if (o_Progress)
@@ -164,10 +251,19 @@ static bool write_badges(const Badges& b)
 
 static void SK_THISCALL h_AddProgress(void* mgr, int event_id, int delta)
 {
-    o_Progress(mgr, event_id, delta);
-    if (g_applying_progress || spaceext::applying_remote_action() || !g_coop_badges_fix || !spaceext::in_space() ||
-        !spaceext::connected() || spaceext::rivals() || spacerivals::active() || own_world::space_other() ||
-        delta <= 0 || !spacelogic::is_syncable_badge_event((uint32_t)event_id) || mgr != manager())
+    bool coop_share = !g_applying_progress && !spaceext::applying_remote_action() && g_coop_badges_fix &&
+                      spaceext::in_space() && spaceext::connected() && !spaceext::rivals() && !spacerivals::active() &&
+                      !own_world::space_other() && delta > 0 && mgr == manager();
+    bool suppress_local = false;
+    bool suppress_broadcast = false;
+    if (coop_share && event_id == 0x12) {
+        // Pass 2 (#302 #12): Prevent Protector (0x12) 2x double-counting on mirror-colony raid defense.
+        double now = H ? H->time_seconds() : 0.0;
+        g_protector_dedup.on_local(now, spaceallies::on_mirror_planet(), delta, suppress_local, suppress_broadcast);
+    }
+    if (!suppress_local)
+        o_Progress(mgr, event_id, delta);
+    if (!coop_share || suppress_broadcast || !spacelogic::is_syncable_badge_event((uint32_t)event_id))
         return;
     int clamped = std::min(delta, 25);
     net::Writer w;
@@ -417,10 +513,16 @@ static void flush_badge_progress(void*)
     auto todo = g_pending_badge_prog.take_if_epoch(spaceext::world_epoch());
     if (!g_coop_badges_fix || spaceext::rivals() || own_world::space_other() || !o_Progress)
         return;
+    double now = H ? H->time_seconds() : 0.0;
     for (const auto& item : todo) {
+        int apply_delta = item.delta;
+        if (item.event_id == 0x12)
+            apply_delta = g_protector_dedup.on_remote(now, spaceallies::on_mirror_planet(), apply_delta);
+        if (apply_delta <= 0)
+            continue;
         g_prog_rx++;
         callguard::Hold guard(g_applying_progress);
-        o_Progress(m, item.event_id, item.delta);
+        o_Progress(m, item.event_id, apply_delta);
     }
 }
 
@@ -549,7 +651,11 @@ static void on_session_end()
     g_pending_kept = {};
     g_kept_apply_queued = false;
     g_badge_rate.clear();
+    g_protector_dedup.clear();
 }
+
+LIFECYCLE_HOOK("space_badges.world", lifecycle::kWorldChange, -35,
+               [](const lifecycle::Ctx&) { g_protector_dedup.clear(); }, true);
 
 static std::string status()
 {
@@ -622,6 +728,10 @@ static bool init(const SkHost* h, SkMod* m)
     a_Rank = H->sym("SporeCoop::BadgeManager_GetRank");
     a_Trading = H->sym("Simulator::cSpaceTrading::Get");
     a_MarkNPCStores = H->rebase(kEP1_SpaceTrading_MarkNPCStores);
+    a_ShowBadgeCard = H->rebase(kEP1_BadgeManager_ShowBadgeCard);
+    a_PlayerUFOGet = H->sym("Simulator::cSimulatorPlayerUFO::Get");
+    a_CalcMaxTravelDistance = H->rebase(kEP1_PlayerUFO_CalcMaxTravelDistance);
+    a_SetToolPaletteBit = H->rebase(kEP1_GameDataUFO_SetToolPaletteBit);
     if (a_Progress)
         H->hook_create(M, (void*)a_Progress, (void*)h_AddProgress, (void**)&o_Progress);
     return a_SpaceGame && a_MapBadge && a_MapStage && a_MapEvent && a_FreeNodes && a_Next && a_Progress && a_Rank;

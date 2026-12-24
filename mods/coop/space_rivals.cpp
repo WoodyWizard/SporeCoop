@@ -90,7 +90,14 @@ static uintptr_t a_StarMgr, a_GetEmpire, a_RequirePlanets, a_GetPlanets, a_Playe
     a_OnUseTool, a_DestroyPlanet, a_CaptureSystem, a_TransferStar, a_SetCaptureProgress, a_DestroyCity, a_NounMgr,
     a_NearRebuild, a_NearVt, a_GetAllCities, a_GetAllVehicles, a_DestroyInstance, a_VehicleRemove,
     a_CityChangeOwner, a_CitySetPlayerOwned, a_CivByPol, a_CombatantSetHealth, a_MissionMgr, a_SetFlightSchool,
-    a_SetMission201, a_KeyVecInsert, a_PlantMgr, a_PlantFind, a_PlantClass, a_CalcMaxTravelDistance;
+    a_SetMission201, a_MarkMissionCompleted, a_MsgMgrGet,
+    a_KeyVecInsert, a_PlantMgr, a_PlantFind, a_PlantClass, a_CalcMaxTravelDistance;
+// Verified EP1 VA (SporebinEP1/SporeApp.exe dc04aee5, rebased via H->rebase in init):
+// cMissionManager::SetTutorialMissionState3(uint32_t id): thiscall void, ret 4 (sets mm+0x5C[id] = 3 = completed)
+constexpr uintptr_t kEP1_MissionMgr_MarkCompleted = 0x00FEDD10u;
+constexpr uint32_t kMissionFlight101 = 0x2AB57FACu;
+constexpr uint32_t kMissionStory201 = 0x7BDBB97Du;
+constexpr uint32_t kMsgColonyRemoved = 0x055BD8F7u;
 
 // ---- R7 Hook originals ----
 using OnUseTool_t = bool(SK_THISCALL*)(void*, void*, const float*, int);
@@ -962,7 +969,10 @@ static void SK_THISCALL h_DestroyCity(void* self, void* city, uint32_t attacker_
             if (g_r7_guard_fix)
                 restore_protected_city_hp(city);
             g_capture_blocked++;
-            bool has_attacker = (attacker_pol != my_pol());
+            // Pass 2 (#320 #8a): Fix inverted has_attacker check so the attacker receives the R7 notice.
+            bool has_attacker = r7_destroy_has_attacker(attacker_pol, my_pol(),
+                                                        spaceext::allies_mirror_pol(attacker_pol),
+                                                        spaceext::applying_remote_action());
             emit_prot_notice(0, false, has_attacker);
             return;
         }
@@ -1526,6 +1536,9 @@ static void apply_emig_unlocks()
                 thiscall<void>(a_SetFlightSchool, mm, (uint32_t)1);
             else
                 mm[0x17] = 1;
+            // Pass 2 (#302 #13): Populate mTutorialMissionStates (+0x5C) for Flight101.
+            if (a_MarkMissionCompleted)
+                thiscall<void>(a_MarkMissionCompleted, mm, kMissionFlight101);
             applied++;
         }
         if (plan.set_mission201) {
@@ -1533,6 +1546,9 @@ static void apply_emig_unlocks()
                 thiscall<void>(a_SetMission201, mm, (uint32_t)1);
             else
                 mm[0x18] = 1;
+            // Pass 2 (#302 #13): Populate mTutorialMissionStates (+0x5C) for Story201.
+            if (a_MarkMissionCompleted)
+                thiscall<void>(a_MarkMissionCompleted, mm, kMissionStory201);
             applied++;
         }
     }
@@ -1702,6 +1718,19 @@ static void rebuild_near_stars()
         thiscall<void>(a_NearRebuild, ns);
 }
 
+// Pass 2 (#320 #8c, Guardrail #6): Match vanilla RemoveColony (EP1 0x00C3444D..0x00C3446C) by
+// resetting cEmpire::mWeaponryLevel (+0xD8 = -1) and broadcasting 0x055BD8F7 via IMessageManager.
+// NEVER touch [sg+0x188]+0x48 (lives on cAppModeSpace, not cSimulatorSpaceGame).
+static void notify_colony_removed(void* emp)
+{
+    if (emp && readable(emp, 0xDC))
+        F<int32_t>(emp, 0xD8) = -1;
+    if (a_MsgMgrGet) {
+        if (void* mm = cdecl_call<void*>(a_MsgMgrGet))
+            skg::vcall<void>(mm, 0x14 / 4, kMsgColonyRemoved, (void*)nullptr, (void*)nullptr);
+    }
+}
+
 static bool relinquish_host_home_now()
 {
     if (!g_my_emig.valid() || !g_my_emig.orig_home_star || !g_my_emig.orig_home_planet)
@@ -1772,6 +1801,7 @@ static bool relinquish_host_home_now()
     }
     if (g_relinquish_clean_fix)
         rebuild_near_stars();
+    notify_colony_removed(emp);
     g_relinquished_host_home_star = g_my_emig.orig_home_star;
     g_relinquished_host_home_planet = g_my_emig.orig_home_planet;
     if (g_relinquished_host_home_planet != 0)
@@ -2129,8 +2159,10 @@ static void drain_pending_colony_losses_task(void*)
                    loss.star_id, loss.planet_id, (unsigned)loss.winner_id);
     }
     g_pending_colony_losses = std::move(deferred);
-    if (removed_any)
+    if (removed_any) {
         rebuild_near_stars();
+        notify_colony_removed(emp);
+    }
 }
 
 static void queue_lost_colony(uint32_t star_id, uint32_t planet_id, uint8_t winner_id)
@@ -3292,7 +3324,22 @@ static void tick(double now)
         uint32_t epoch = spaceext::world_epoch();
         void* emp = player_empire();
         uint32_t cur_hp = readable(emp, 0xB8) ? F<uint32_t>(emp, 0xB4) : 0;
-        if (g_emig_sm.needs_task(epoch, g_my_emig, cur_hp, context(), active_planet_id(), active_star_id()) &&
+        int cur_ctx = context();
+        uint32_t act_pl = active_planet_id();
+        uint32_t act_st = active_star_id();
+        // Pass 2 (#320 #8b): Match relinquish_host_home_now's check for landing on any other owned Host colony
+        // in emp+0x88 != new_home_star so needs_task() does not spin at 60 Hz until liftoff.
+        bool on_other_host_colony = false;
+        if (!g_emig_sm.host_relinquished && cur_ctx == 0 && act_st != 0 && act_st != g_my_emig.new_home_star &&
+            readable(emp, 0x94)) {
+            for (void* st : ptr_vec((uint8_t*)emp + 0x88, 1024)) {
+                if (readable(st, 0x74) && F<uint32_t>(st, 0x70) == act_st) {
+                    on_other_host_colony = true;
+                    break;
+                }
+            }
+        }
+        if (g_emig_sm.needs_task(epoch, g_my_emig, cur_hp, cur_ctx, act_pl, act_st, on_other_host_colony) &&
             (!g_emig_sm.host_relinquished || now >= g_emig_teleport_retry_at)) {
             g_my_emig_pending = true;
             H->run_outside_frame(apply_guest_emigration_task, nullptr);
@@ -3919,6 +3966,8 @@ static bool init(const SkHost* h, SkMod* m)
     a_MissionMgr = S("Simulator::cMissionManager::Get");
     a_SetFlightSchool = S("SporeCoop::MissionManager_SetFlightSchoolFinished");
     a_SetMission201 = S("SporeCoop::MissionManager_SetMission201Finished");
+    a_MarkMissionCompleted = H->rebase(kEP1_MissionMgr_MarkCompleted);
+    a_MsgMgrGet = S("App::IMessageManager::Get");
     a_KeyVecInsert = S("SporeCoop::KeyVector_InsertValue");
     a_PlantMgr = S("SporeCoop::PlantCargo_Manager");
     a_PlantFind = S("SporeCoop::PlantCargo_Template");

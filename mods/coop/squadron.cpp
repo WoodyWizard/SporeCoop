@@ -47,7 +47,13 @@ static const SkHost* H;
 static SkMod* M;
 static Ctx C;
 static bool g_ok;
-static uintptr_t a_GetAllUFOs, a_TakeDamage, a_FireTool, a_SpawnUFO, a_PlayerUFOGet, a_PlayerEmpireID, a_ToolLoad, a_ShowRollover;
+static uintptr_t a_GetAllUFOs, a_TakeDamage, a_FireTool, a_SpawnUFO, a_PlayerUFOGet, a_PlayerEmpireID, a_ToolLoad,
+    a_ShowRollover, a_RemovePolID;
+// Verified EP1 VA (SporebinEP1/SporeApp.exe dc04aee5, rebased via H->rebase in init):
+// cSPSimulatorPlayerUFO::RemovePoliticalID(uint32_t pol, uint8_t silent): thiscall void, ret 8
+constexpr uintptr_t kEP1_PlayerUFO_RemovePoliticalID = 0x010015A0u;
+constexpr uint32_t kGameDataType = 0x017F243Bu; // cGameData::TYPE via cSpatialObject vt+0xB8 Cast
+constexpr uint32_t kSpatialType = 0x01186577u;  // cSpatialObject::TYPE via Object::Cast (game::cast)
 static bool g_ufo_rollover_fix = true;
 COOP_FIX("space.ufo_combat_rollover", "BUG-2047", g_ufo_rollover_fix,
          "space: show native floating ship combat HP bars when hitting enemy mirror UFOs, rival player ships, and escorts");
@@ -348,21 +354,74 @@ static bool readable_vt(const void* obj, size_t obj_sz, size_t vt_sz)
     return in_image(vt) && skg::readable((const void*)vt, vt_sz);
 }
 
+static void release_fx_tool_entry(FxToolEntry& e, void*& mgr)
+{
+    if (!tool_ok(e.tool))
+        return;
+    if (e.active && a_ToolMouseUp && a_ToolMgrGet && F<uint8_t>(e.tool, 0x80)) {
+        if (!mgr)
+            mgr = skg::cdecl_call<void*>(a_ToolMgrGet);
+        if (mgr)
+            thiscall<int>(a_ToolMouseUp, mgr, e.tool);
+    }
+    void* vt = *(void**)e.tool;
+    if (vt && skg::readable(vt, 12))
+        skg::vcall<uint32_t>(e.tool, 2); // DefaultRefCounted::Release (slot 2; slot 1 is AddRef)
+}
+
+static std::vector<FxToolEntry> g_fx_tools_retire;
+static bool g_fx_retire_scheduled = false;
+static void flush_retired_fx_tools(void*)
+{
+    g_fx_retire_scheduled = false;
+    void* mgr = nullptr;
+    auto batch = std::move(g_fx_tools_retire);
+    g_fx_tools_retire.clear();
+    for (auto& e : batch)
+        release_fx_tool_entry(e, mgr);
+}
+
+static void evict_fx_tools_for_player(uint8_t id)
+{
+    bool moved = false;
+    for (auto it = g_fx_tools.begin(); it != g_fx_tools.end();) {
+        if (squadron_logic::fx_tool_belongs_to(it->first, id)) {
+            g_fx_tools_retire.push_back(it->second);
+            it = g_fx_tools.erase(it);
+            moved = true;
+        } else {
+            ++it;
+        }
+    }
+    if (moved && H && !g_fx_retire_scheduled) {
+        g_fx_retire_scheduled = true;
+        H->run_outside_frame(flush_retired_fx_tools, nullptr);
+    }
+}
+
+// Pass 2 (#320 #3b): Release cached cSpaceToolData entries (and their tool+0x114 puppet refcounts)
+// whenever a partner disconnects/leaves the session.
+PLAYER_STATE("squadron.fx_tools", [](uint8_t id) { evict_fx_tools_for_player(id); },
+             [](uint8_t id) -> size_t {
+                 size_t n = 0;
+                 for (const auto& kv : g_fx_tools)
+                     if (squadron_logic::fx_tool_belongs_to(kv.first, id))
+                         n++;
+                 return n;
+             });
+
 static void clear_fx_tools(bool release)
 {
     if (release) {
-        void* mgr = (a_ToolMouseUp && a_ToolMgrGet) ? skg::cdecl_call<void*>(a_ToolMgrGet) : nullptr;
-        for (auto& [k, e] : g_fx_tools) {
-            if (tool_ok(e.tool)) {
-                if (mgr && e.active && F<uint8_t>(e.tool, 0x80))
-                    thiscall<int>(a_ToolMouseUp, mgr, e.tool);
-                void* vt = *(void**)e.tool;
-                if (vt && skg::readable(vt, 12))
-                    skg::vcall<uint32_t>(e.tool, 2); // DefaultRefCounted::Release (slot 2; slot 1 is AddRef)
-            }
-        }
+        void* mgr = nullptr;
+        for (auto& [k, e] : g_fx_tools)
+            release_fx_tool_entry(e, mgr);
+        for (auto& e : g_fx_tools_retire)
+            release_fx_tool_entry(e, mgr);
     }
     g_fx_tools.clear();
+    g_fx_tools_retire.clear();
+    g_fx_retire_scheduled = false;
     g_replayed_aoe_until = -100.0;
 }
 
@@ -703,6 +762,22 @@ static bool shot_target_listed(void* t)
     return ok;
 }
 
+// Pass 2 (#320 #3a): Resolve parent cGameData noun from any cSpatialObject* target via
+// cSpatialObject::Cast(kGameDataType = 0x017F243B) at vt+0xB8 (verified EP1 0x01050196..0x010501A5),
+// handling cCity (+0x120), cCreatureBase (+0xC0), cOrnament (+0x70), and +0x34 nouns safely.
+static void* spatial_to_game_data(void* sp)
+{
+    if (!sp || !skg::readable(sp, 4))
+        return nullptr;
+    uintptr_t vt = *(const uintptr_t*)sp;
+    if (in_image(vt) && skg::readable((const void*)vt, 0xBC)) {
+        if (void* gd = vcall<void*>(sp, 0xB8 / 4, kGameDataType))
+            return gd;
+    }
+    void* fallback = (uint8_t*)sp - kLoco;
+    return shot_target_listed(fallback) ? fallback : nullptr;
+}
+
 // BUG-0677 (host): a shot one of the listed NPC ships made
 static void ship_fired(void* tool, void* u, const float* aim, int dp, int a5, void* target)
 {
@@ -723,9 +798,9 @@ static void ship_fired(void* tool, void* u, const float* aim, int dp, int a5, vo
     s.dp = dp;
     s.a5 = a5;
     if (target) {
-        void* t = (uint8_t*)target - kLoco;
-        uint16_t tid = leader_id(t);
-        int owner = t == player_ufo() ? (int)C.sess->my_id() : C.puppet_owner ? C.puppet_owner(t) : -1;
+        void* t = spatial_to_game_data(target);
+        uint16_t tid = t ? leader_id(t) : 0;
+        int owner = !t ? -1 : (t == player_ufo() ? (int)C.sess->my_id() : C.puppet_owner ? C.puppet_owner(t) : -1);
         if (tid) {
             s.tkind = 1;
             s.tid = tid;
@@ -734,7 +809,7 @@ static void ship_fired(void* tool, void* u, const float* aim, int dp, int a5, vo
             s.tkind = 2;
             s.tid = (uint16_t)owner;
             s.tpos = pos_of(t);
-        } else if (shot_target_listed(t) && game::object_alive(t) && game::object_position(t, s.tpos)) {
+        } else if (t && shot_target_listed(t) && game::object_alive(t) && game::object_position(t, s.tpos)) {
             s.tkind = 3;
             s.tnoun = game::noun_id(t);
         } else
@@ -974,6 +1049,7 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_ToolMouseUp = H->sym("Simulator::cToolManager::OnMouseUp");
     a_ToolLoad = H->sym("Simulator::cToolManager::LoadTool");       // BUG-1668
     a_ShowRollover = H->sym("SporeCoop::Combatant_ShowRollover");   // BUG-2047
+    a_RemovePolID = H->rebase(kEP1_PlayerUFO_RemovePoliticalID);    // Pass 2 (#278 #14)
     g_ok = a_GetAllUFOs && a_TakeDamage && a_FireTool && a_SpawnUFO && a_PlayerUFOGet && a_PlayerEmpireID;
     if (!g_ok) {
         H->log(M, SK_WARN, "squadron: symbols missing, space co-op disabled");
@@ -1348,6 +1424,18 @@ static void guest_fire(double now)
             g_shots_notarget++;
             continue;
         }
+        // Pass 2 (#320 #3a): Resolve cSpatialObject* dynamically via Object::Cast(kSpatialType)
+        // instead of assuming target + 0x34 (prevents crash at EP1 0x01050196 on cCity/cCreature/cOrnament).
+        void* target_sp = nullptr;
+        if (t) {
+            target_sp = game::cast(t, kSpatialType);
+            if (!target_sp && (s.tkind == 1 || s.tkind == 2))
+                target_sp = (uint8_t*)t + kLoco;
+            if (!target_sp) {
+                g_shots_notarget++;
+                continue;
+            }
+        }
         net::Vec3 ap = s.aim;
         if (t) { // the host aimed at its copy of the target: the same offset from this game's copy
             net::Vec3 tp;
@@ -1360,7 +1448,7 @@ static void guest_fire(double now)
                 g_shot_at_me_until = now + 1.5;
         }
         float aim[3] = {ap.x, ap.y, ap.z};
-        int fired = o_FireTool(mgr, tool, (uint8_t*)u + kLoco, aim, s.dp, s.a5, t ? (uint8_t*)t + kLoco : nullptr, 0);
+        int fired = o_FireTool(mgr, tool, (uint8_t*)u + kLoco, aim, s.dp, s.a5, target_sp, 0);
         if (fired & 0xFF) {
             s.done++;
             g_shots_fired++;
@@ -2173,7 +2261,15 @@ static void enforce_posse_cap_task(void*)
     std::sort(own.begin(), own.end(),
               [](void* a, void* b) { return game::object_serial(a) < game::object_serial(b); });
     int removed = 0;
+    void* ufo_mgr = (a_PlayerUFOGet && a_RemovePolID) ? skg::cdecl_call<void*>(a_PlayerUFOGet) : nullptr;
     for (size_t i = (size_t)cap; i < own.size(); i++) {
+        // Pass 2 (#278 #14): Unlink excess posse UFO from cSPSimulatorPlayerUFO::mPosse (+0x70),
+        // decrement Mini-U temp cap, and remove its HUD card via RemovePoliticalID(pol, 1) before RemoveNoun.
+        if (ufo_mgr && skg::readable(own[i], kPol + 4)) {
+            uint32_t pol = F<uint32_t>(own[i], kPol);
+            if (pol != 0u && pol != 0xFFFFFFFFu)
+                thiscall<void>(a_RemovePolID, ufo_mgr, pol, (uint8_t)1);
+        }
         destroy_mirror(own[i], false);
         removed++;
     }
@@ -2404,6 +2500,77 @@ bool is_mirroring_leader(uint8_t pid)
     return pid == 0 && C.with_host && C.with_host();
 }
 
+// Pass 2 (#320 #3b): Defer guest_state (SpawnUFO / Teleport / RemoveNoun) and guest_fire (FireTool)
+// out of D3D9 Present() onto the game's main loop via H->run_outside_frame.
+struct PendingGuestState {
+    uint32_t epoch = 0;
+    uint32_t world = 0;
+    uint8_t leader = squadron_logic::kHostId;
+    bool guest_led = false;
+    std::vector<uint8_t> body;
+};
+static std::deque<PendingGuestState> g_pending_guest_states;
+static bool g_guest_state_flush_scheduled = false;
+static bool g_guest_fire_scheduled = false;
+static uint32_t g_guest_fire_epoch = 0;
+
+static void flush_pending_guest_states(void*)
+{
+    g_guest_state_flush_scheduled = false;
+    auto batch = std::move(g_pending_guest_states);
+    g_pending_guest_states.clear();
+    if (!g_ok || !in_space() || !player_ufo() || !is_guest() ||
+        !squadron_logic::allow_space_fleet_sync(is_host(), own_world::space_other()))
+        return;
+    uint32_t cur_epoch = spaceext::world_epoch();
+    sync_role();
+    for (auto& item : batch) {
+        if (item.epoch != cur_epoch)
+            continue;
+        if (item.guest_led) {
+            if (g_role != squadron_logic::FleetRole::Mirror || g_leader != item.leader ||
+                g_cur_place.world != item.world)
+                continue;
+        }
+        net::Reader body(item.body.data(), item.body.size());
+        guest_state(body, item.guest_led);
+    }
+}
+
+static void queue_guest_state(net::Reader& r, bool guest_led_body, uint8_t leader_id_val, uint32_t world_val)
+{
+    if (!H)
+        return;
+    size_t rem = r.left();
+    if (rem == 0 || rem > wire::space_ufo::kMaxStateBody + 64u)
+        return;
+    PendingGuestState item;
+    item.epoch = spaceext::world_epoch();
+    item.world = world_val;
+    item.leader = leader_id_val;
+    item.guest_led = guest_led_body;
+    const uint8_t* cur = r.cur();
+    item.body.assign(cur, cur + rem);
+    r.skip(rem);
+    if (g_pending_guest_states.size() >= 64)
+        g_pending_guest_states.pop_front();
+    g_pending_guest_states.push_back(std::move(item));
+    if (!g_guest_state_flush_scheduled) {
+        g_guest_state_flush_scheduled = true;
+        H->run_outside_frame(flush_pending_guest_states, nullptr);
+    }
+}
+
+static void run_guest_fire_task(void*)
+{
+    g_guest_fire_scheduled = false;
+    if (!g_ok || !in_space() || !player_ufo() || !is_guest() || spaceext::world_epoch() != g_guest_fire_epoch ||
+        !squadron_logic::allow_space_fleet_sync(is_host(), own_world::space_other()))
+        return;
+    if (mirror_here())
+        guest_fire(H ? H->time_seconds() : 0.0);
+}
+
 void tick(double now)
 {
     modes::space_retired_tick(); // BUG-0218 (reads the UFO list only, before it touches a ship)
@@ -2431,10 +2598,15 @@ void tick(double now)
         leader_send_shots(now); // BUG-0677
     } else if (is_guest()) {
         guest_tick(now);
-        if (mirror_here())
-            guest_fire(now); // BUG-0677
-        else
+        if (mirror_here()) {
+            if (!g_ship_shots_in.empty() && !g_guest_fire_scheduled && H) {
+                g_guest_fire_epoch = spaceext::world_epoch();
+                g_guest_fire_scheduled = true;
+                H->run_outside_frame(run_guest_fire_task, nullptr);
+            }
+        } else {
             g_ship_shots_in.clear();
+        }
     }
     escort_tick(now); // BUG-1645: guest allied escort fleet sync
     posse_cap_tick(now); // GD-46: Space Together per-player posse cap
@@ -2594,7 +2766,7 @@ static void guest_lead(uint8_t from, net::Reader& r)
             return;
         }
         net::Reader body(m.body.data(), m.body.size());
-        guest_state(body, true);
+        queue_guest_state(body, true, m.leader, m.world);
         g_lead_state_rx++;
     } else if (kind == u::K_HIT) {
         u::LeadHit m;
@@ -2632,7 +2804,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     if (is_guest())
         sync_role(); // BUG-1288: the host's state only once this game mirrors the host (a guest leader's ids went first)
     if (type == net::MSG_UFO_STATE && is_guest()) {
-        guest_state(r);
+        queue_guest_state(r, false, squadron_logic::kHostId, g_cur_place.world);
     } else if (type == net::MSG_UFO_HIT && is_host()) {
         uint16_t id = r.u16();
         float dmg = r.f32();
@@ -2669,6 +2841,10 @@ void on_session_end()
     g_cycle_ids.clear();
     g_posse_cap_queued = false;
     g_posse_cap_epoch = 0;
+    g_pending_guest_states.clear();
+    g_guest_state_flush_scheduled = false;
+    g_guest_fire_scheduled = false;
+    g_guest_fire_epoch = 0;
     g_rx.reset(); // (its counters stay)
     g_drop_left = 0;
     // BUG-1288: the mirrors of a guest leader went above with the host's, wherever this game is (an editor too: the
@@ -2701,6 +2877,10 @@ static void on_world_change()
     g_cycle_ids.clear();
     g_posse_cap_queued = false;
     g_posse_cap_epoch = 0;
+    g_pending_guest_states.clear();
+    g_guest_state_flush_scheduled = false;
+    g_guest_fire_scheduled = false;
+    g_guest_fire_epoch = 0;
     g_rx.reset();
     g_drop_left = 0;
     g_role = squadron_logic::FleetRole::None;
@@ -2729,7 +2909,7 @@ void replay_player_fx(uint8_t origin, uint32_t place, uint32_t tool_inst, const 
     void* mgr = skg::cdecl_call<void*>(a_ToolMgrGet);
     if (!mgr)
         return;
-    uint64_t fkey = ((uint64_t)origin << 32) | tool_inst;
+    uint64_t fkey = squadron_logic::make_fx_tool_key(origin, tool_inst);
     FxToolEntry* entry = nullptr;
     auto it = g_fx_tools.find(fkey);
     if (it != g_fx_tools.end()) {
@@ -2753,6 +2933,12 @@ void replay_player_fx(uint8_t origin, uint32_t place, uint32_t tool_inst, const 
     uint32_t strat = F<uint32_t>(entry->tool, 0x178);
     if (!spacelogic::is_broadcastable_player_fx_tool(strat, tool_inst))
         return;
+    // Pass 2 (#278 P2 #3): Refill cached cSpaceToolData::mCurrentAmmoCount (+0x7C) before firing
+    // and pass show = 0 so ammo weapon FX never exhaust and never spam Ui_spg_target_error.
+    if (skg::readable(entry->tool, 0x80)) {
+        int max_ammo = F<int>(entry->tool, 0x78);
+        F<int>(entry->tool, 0x7C) = squadron_logic::fx_tool_refill_ammo(max_ammo);
+    }
     double now = H ? H->time_seconds() : 0.0;
     entry->strat = strat;
     entry->last_fired = now;
@@ -2761,7 +2947,7 @@ void replay_player_fx(uint8_t origin, uint32_t place, uint32_t tool_inst, const 
         g_replayed_aoe_until = now + 1.5;
     g_player_fx_rx++;
     callguard::Hold fx(g_replaying_player_fx);
-    o_FireTool(mgr, entry->tool, (uint8_t*)pup + kLoco, aim, dp, a5, nullptr, 1);
+    o_FireTool(mgr, entry->tool, (uint8_t*)pup + kLoco, aim, dp, a5, nullptr, 0);
 }
 LIFECYCLE_HOOK("squadron.session", lifecycle::kSessionEnd, -42, [](const lifecycle::Ctx&) { on_session_end(); }, true); // C2 (BUG-1141): end_session
 LIFECYCLE_HOOK("squadron.world", lifecycle::kWorldChange, -42,

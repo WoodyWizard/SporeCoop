@@ -79,5 +79,8 @@ std::string debug(const std::vector<std::string>& args);
 void set_raid_listener(std::function<void(void* mission, uint32_t place, int state)> fn);
 // BUG-1614: peer synced RequirePlanetsForStar mission template & 0x1000 flag (K_STAR_GEN 82)
 void on_star_gen(uint8_t origin, uint32_t star, uint8_t flags, const uint32_t tpl[3]);
+// Pass 2 (#302 #2, #302 #5): true while remote terraforming or Genesis wave is completing on the active
+// planet so space_diplomacy suppresses duplicate N-times NPC terraforming diplomacy (0x526e531/0x526e535).
+bool suppress_remote_terra_diplo(uint32_t ev);
 
 } // namespace spacecoop

@@ -256,6 +256,32 @@ static bool g_terra_finite_fix = true;
 COOP_FIX("space.terra_finite", "BUG-1489", g_terra_finite_fix,
          "space: a partner's terraforming change with a non-finite value is refused, a huge one clamped");
 uint32_t g_terra_refused;
+static std::unordered_map<uint32_t, double> g_remote_terra_diplo_until; // Pass 2 (#302 #5): planet_id -> expiry
+
+void clear_remote_terra_diplo()
+{
+    g_remote_terra_diplo_until.clear();
+}
+
+bool suppress_remote_terra_diplo(uint32_t ev)
+{
+    if (!spacelogic::is_terra_diplo_event(ev))
+        return false;
+    if (g_applying || is_remote_genesis_active())
+        return true;
+    uint32_t pid = active_planet_id_now();
+    if (!pid || !H)
+        return false;
+    auto it = g_remote_terra_diplo_until.find(pid);
+    if (it == g_remote_terra_diplo_until.end())
+        return false;
+    double now = H->time_seconds();
+    if (now <= it->second)
+        return true;
+    g_remote_terra_diplo_until.erase(it);
+    return false;
+}
+
 void apply_terra(uint32_t planet_place, const float d_in[3])
 {
     const float* d = d_in;
@@ -284,6 +310,13 @@ void apply_terra(uint32_t planet_place, const float d_in[3])
             if (data && !IsBadReadPtr(data, 0x2034) && !F<uint8_t>(data, 0x2030)) {
                 thiscall<void>(a_TerraSetActive, data, 1);
                 g_terra_enabled++;
+            }
+            // Pass 2 (#302 #5): Suppress duplicate NPC terraforming diplomacy (0x526e531/0x526e535)
+            // fired locally when mbFinishPending (+0x2030) completes on this partner's copy.
+            if (H) {
+                if (g_remote_terra_diplo_until.size() >= 64)
+                    g_remote_terra_diplo_until.clear();
+                g_remote_terra_diplo_until[planet_place & 0x3FFFFFFFu] = H->time_seconds() + 20.0;
             }
         }
     }
@@ -331,12 +364,34 @@ bool apply_terra_rec(uint32_t planet_place, const float v[3])
         rec = active_planet_record();
     } else
         rec = planet_record_checked(planet_place & 0x3FFFFFFFu);
-    if (!rec || IsBadWritePtr(rec, 0xBC))
+    if (!rec || IsBadWritePtr(rec, 0xDC))
         return false; // not generated here / outside Space (BUG-1155: waits)
+    int old_t = a_TScore ? cdecl_call<int>(a_TScore, F<float>(rec, 0xB0), F<float>(rec, 0xB4)) : -1;
     for (int i = 0; i < 3; i++)
         if (std::isfinite(v[i]))
             F<float>(rec, 0xB0 + 4 * i) =
                 (i == 2) ? spacelogic::sanitize_terra_water(v[i]) : std::min(1.f, std::max(0.f, v[i]));
+    // Pass 2 (#302 #4): Update cPlanetRecord::mType (+0x28 = t + 2, SPSimPlanetLowLOD.cpp:2960-2968)
+    // and trim excess off-planet plant (+0xBC) / animal (+0xD0) species lists when T-score drops.
+    if (a_TScore) {
+        int new_t = cdecl_call<int>(a_TScore, F<float>(rec, 0xB0), F<float>(rec, 0xB4));
+        if (new_t >= 0 && new_t <= 3) {
+            if (F<int>(rec, 0x28) >= 2)
+                F<int>(rec, 0x28) = new_t + 2;
+            if (old_t > new_t && mine != planet_place) {
+                size_t max_keep = (size_t)new_t * 3u;
+                for (uintptr_t vec_off : {uintptr_t(0xBC), uintptr_t(0xD0)}) {
+                    uint8_t* b = F<uint8_t*>(rec, vec_off);
+                    uint8_t* e = F<uint8_t*>(rec, vec_off + 4);
+                    if (b && e > b && ((uintptr_t)(e - b) % 12u) == 0u) {
+                        size_t cnt = (size_t)(e - b) / 12u;
+                        if (cnt > max_keep && cnt <= 64u)
+                            F<uint8_t*>(rec, vec_off + 4) = b + max_keep * 12u;
+                    }
+                }
+            }
+        }
+    }
     g_terra_rec_set++;
     return true;
 }

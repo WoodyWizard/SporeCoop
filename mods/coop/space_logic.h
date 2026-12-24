@@ -703,6 +703,7 @@ constexpr uint32_t kBundleNoun = 0x018C431Cu;
 constexpr uint32_t kFruitNoun = 0x02C9CC91u;
 constexpr uint32_t kOrnamentNoun = 0x018C88E4u;
 constexpr uint32_t kPropNoun = 0x03A2511Eu;
+constexpr uint32_t kToolObjectNoun = 0x04E3FAB5u;
 constexpr uint32_t kCityType = 0xEE9B2232u;
 constexpr uint32_t kCombatantType = 0x013F94D4u;
 
@@ -769,6 +770,7 @@ inline bool is_colony_building_noun(uint32_t noun)
 }
 
 // Strict whitelist of non-UFO (noun, cCombatant subobject offset) pairs accepted by WC_DAMAGE (BUG-1702).
+// Pass 2 (#302 #7): Include cToolObject (0x04E3FAB5) and cVehicle (0x018C6DE8) whose cCombatant lives at +0x508.
 inline bool is_valid_world_combat_target(uint32_t noun, uint16_t off)
 {
     if (noun == kUfoNoun)
@@ -776,6 +778,8 @@ inline bool is_valid_world_combat_target(uint32_t noun, uint16_t off)
     if (off == 0x120u) {
         return is_colony_building_noun(noun) || noun == kCityNoun || noun == kTribeHutNoun || noun == kTribeToolNoun;
     }
+    if (off == 0x508u)
+        return noun == kToolObjectNoun || noun == kVehicleNoun;
     if (off == 0x588u)
         return noun == kTurretNoun;
     if (off == 0x5A8u)
@@ -1654,6 +1658,8 @@ struct AbductCandidate {
     uint32_t epoch = 0;
     uint32_t noun = 0;
     float pos[3] = {};
+    uint32_t art_key[3] = {};
+    uint32_t art_flag638 = 0;
     double started_at = 0.0;
     double last_beam_at = 0.0;
 };
@@ -1669,7 +1675,7 @@ struct AbductTracker {
     void clear() { entries.clear(); }
 
     void note(uintptr_t ptr, uint32_t serial, uint32_t pid, uint32_t epoch, uint32_t noun, const float pos[3],
-              double now)
+              double now, const uint32_t art_key[3] = nullptr, uint32_t art_flag638 = 0)
     {
         if (!ptr || !pid || !noun || !pos)
             return;
@@ -1690,6 +1696,12 @@ struct AbductTracker {
         c.pos[0] = pos[0];
         c.pos[1] = pos[1];
         c.pos[2] = pos[2];
+        if (art_key) {
+            c.art_key[0] = art_key[0];
+            c.art_key[1] = art_key[1];
+            c.art_key[2] = art_key[2];
+        }
+        c.art_flag638 = art_flag638;
         c.started_at = now;
         c.last_beam_at = now;
         entries.push_back(c);
@@ -1789,5 +1801,366 @@ inline constexpr TeleportPreflight check_teleport_preflight(bool paused, bool sa
         return TeleportPreflight::SameStar;
     return TeleportPreflight::Ok;
 }
+
+// Pass 2 (#302 #1): All 6 Interstellar Drive tiers (base + upgrades 1..5). Upgrading removes Tier 1.
+inline constexpr uint32_t kInterstellarDriveTools[6] = {
+    kToolInterstellarDrive, kToolInterstellarUp1, kToolInterstellarUp2,
+    kToolInterstellarUp3,   kToolInterstellarUp4, kToolInterstellarUp5,
+};
+
+template <class HasToolFn>
+inline bool has_any_interstellar_drive(HasToolFn&& has_tool_fn)
+{
+    for (uint32_t id : kInterstellarDriveTools)
+        if (has_tool_fn(id))
+            return true;
+    return false;
+}
+
+// Pass 2 (#303 #9): Under pause_guard, tm+0x48 bit 0 is 0 while Colony Planner, Space Comm screen,
+// or a native modal is open. Gate scripted Space transits so planets are never unloaded under live UI.
+inline constexpr bool space_transit_ui_blocked(bool planner_open, bool comm_active, bool modal_up)
+{
+    return planner_open || comm_active || modal_up;
+}
+
+// Pass 2 (#278 #21): Recompute cPlayer::mMaxPosseSize (+0x124C) from earned 0x05D25642 badges + mTempPosseCount (+0x1250).
+inline constexpr int32_t compute_max_posse_size(int32_t earned_posse_badges, int32_t temp_posse_count)
+{
+    int32_t total = (earned_posse_badges > 0 ? earned_posse_badges : 0) +
+                    (temp_posse_count > 0 ? temp_posse_count : 0);
+    return total > 5 ? 5 : total;
+}
+
+// Pass 2 (#302 #12): Prevent Protector badge (0x12) 2x double-counting on mirror-colony defense.
+// On a partner's mirror planet, Helper earns local +1 via IsAllied while Owner also earns +1 and
+// broadcasts K_BADGE_PROGRESS(0x12). Suppress broadcast from mirror-planet completions and deduplicate
+// local vs remote credits within a short window regardless of arrival order.
+struct MirrorProtectorDedup {
+    static constexpr double kWindowSecs = 30.0;
+    int pending_local = 0;
+    double local_at = -1000.0;
+    int pending_remote = 0;
+    double remote_at = -1000.0;
+
+    void clear()
+    {
+        pending_local = 0;
+        local_at = -1000.0;
+        pending_remote = 0;
+        remote_at = -1000.0;
+    }
+
+    void on_local(double now, bool on_mirror, int delta, bool& suppress_local, bool& suppress_broadcast)
+    {
+        suppress_local = false;
+        suppress_broadcast = false;
+        if (!on_mirror || delta <= 0)
+            return;
+        suppress_broadcast = true;
+        if (pending_remote > 0 && (now - remote_at) <= kWindowSecs) {
+            int used = delta < pending_remote ? delta : pending_remote;
+            pending_remote -= used;
+            if (used >= delta) {
+                suppress_local = true;
+                return;
+            }
+            delta -= used;
+        }
+        pending_local += delta;
+        local_at = now;
+    }
+
+    int on_remote(double now, bool on_mirror, int delta)
+    {
+        if (delta <= 0)
+            return 0;
+        if (pending_local > 0 && (now - local_at) <= kWindowSecs) {
+            int used = delta < pending_local ? delta : pending_local;
+            pending_local -= used;
+            delta -= used;
+        }
+        if (delta > 0 && on_mirror) {
+            pending_remote += delta;
+            remote_at = now;
+        }
+        return delta;
+    }
+};
+
+// Pass 2 (#278 #26, #302 P2 #4): All 7 cSPRaidEvent mission IDs verified against SPMissionManager.cpp:2854-2859
+// and SPEmpireGrowthSim.cpp:1109.
+inline constexpr bool is_raid_mission_id(uint32_t id)
+{
+    switch (id) {
+    case 0xA4B0A2DFu: // Pirate raid
+    case 0xC4956AA7u: // Pirate raid (variant)
+    case 0xD646C543u: // Allied colony pirate raid
+    case 0x77184BAEu: // AI empire raid on player
+    case 0x56AFE39Du: // Grox raid
+    case 0x25089345u: // Empire war raid
+    case 0xBBAE6B99u: // Hired / empire-vs-empire raid
+        return true;
+    default:
+        return false;
+    }
+}
+
+// Pass 2 (#278 P2 #5): Own-empire attackers in Space Rivals include both ships carrying my_pol
+// and allied Posse UFOs (mUFOType == 3, which retain their ally empire's political ID).
+inline constexpr bool is_own_empire_or_posse_attacker(bool from_me, uint32_t att_pol, uint32_t my_pol,
+                                                      bool att_is_ufo, int att_ufo_type)
+{
+    if (from_me)
+        return false;
+    if (my_pol != 0xFFFFFFFFu && my_pol != 0u && att_pol == my_pol)
+        return true;
+    return att_is_ufo && att_ufo_type == 3;
+}
+
+// Pass 2 (#311 #5): Find matching 0x2C-byte Wildlife Sanctuary species entry in cPlanetRecord::mPlanetObjects (+0x134)
+// where flags byte (+0x28) has bit 0x40 set and key instance (+0x00) matches species_inst.
+// Returns byte offset from begin, or -1 if not found.
+inline ptrdiff_t find_sanctuary_species_obj(const uint8_t* begin, const uint8_t* end, uint32_t species_inst)
+{
+    if (!begin || !end || end <= begin || species_inst == 0u || ((size_t)(end - begin) % 0x2Cu) != 0)
+        return -1;
+    for (const uint8_t* p = begin; p + 0x2C <= end; p += 0x2C) {
+        if ((p[0x28] & 0x40u) == 0)
+            continue;
+        uint32_t inst = 0u;
+        std::memcpy(&inst, p, 4);
+        if (inst == species_inst)
+            return p - begin;
+    }
+    return -1;
+}
+
+// Pass 2 (#302 #3): Check whether cSpaceInventory has capacity to accept `add_n` stackable items of
+// `(type, existing_count)` without hitting cSpaceInventory::AddItem's silent 99-stack clamp.
+// Vanilla Spore caps each cargo stack at 99 and returns true even when excess units are discarded.
+inline constexpr int kMaxCargoStack = 99;
+inline constexpr bool cargo_can_fit_exact(int existing_count, int free_slots, int add_n)
+{
+    if (add_n <= 0)
+        return false;
+    if (existing_count > 0) {
+        int room_in_existing = kMaxCargoStack - existing_count;
+        if (room_in_existing < 0)
+            room_in_existing = 0;
+        if (add_n <= room_in_existing)
+            return true;
+        // cSpaceInventory::AddItem merges into the first matching stack and clamps to 99 without
+        // spilling into a second slot, so any amount exceeding 99 - existing_count would be lost.
+        return false;
+    }
+    return free_slots > 0 && add_n <= kMaxCargoStack;
+}
+
+// Pass 2 (#302 #1): Upper bound for PO_BUILDING health parameter (Spore's GetColonyObjectHealth is 10000.0f).
+inline constexpr float kPoBuildingMaxHealth = 1000000.0f;
+
+// Pass 2 (#311 #1): Live noun types belonging to a partner's mirror empire that must be stripped
+// during SaveGame so unapplied mirror m.pol nouns are never baked into .spo saves.
+inline constexpr bool is_mirror_save_strip_noun(uint32_t noun)
+{
+    return noun == kCityNoun || is_colony_building_noun(noun) || noun == kTurretNoun ||
+           noun == kVehicleNoun || noun == kUfoNoun;
+}
+
+// Pass 2 (#278 #22): Spore cSpaceTradeRouteManager::mfProgress runs on [0.0f, 100.0f] (not [0.0f, 1.0f]).
+inline constexpr float kTradeRouteProgressMax = 100.0f;
+inline bool valid_trade_route_progress(float prog)
+{
+    return std::isfinite(prog) && prog >= 0.0f && prog <= kTradeRouteProgressMax;
+}
+inline float clamp_trade_route_progress(float prog)
+{
+    if (!std::isfinite(prog) || prog < 0.0f)
+        return 0.0f;
+    return prog > kTradeRouteProgressMax ? kTradeRouteProgressMax : prog;
+}
+
+// Pass 2 (#278 #23): Space comm action keys restricted for Guests in Space Together (GD-47).
+// Blocking inside h_CommAction before o_CommAction prevents Sporebucks charges (Hire Attack)
+// and -50 Break Alliance diplomacy broadcasts before reaching the inner hooks.
+inline constexpr bool is_gd47_restricted_comm_action(uint32_t action_key)
+{
+    return action_key == 0x4C113574u || // Hire Attack
+           action_key == 0xD95019BDu || // Break Alliance
+           action_key == 0x8A43C6D9u;   // Cancel Trade Route
+}
+
+// Pass 2 (#302 #2, #302 #5): NPC terraforming diplomacy events fired locally by cSimPlanetLowLOD
+// when mbFinishPending (+0x2030) or Genesis Device completes on-planet.
+inline constexpr bool is_terra_diplo_event(uint32_t ev)
+{
+    return ev == 0x0526E531u || ev == 0x0526E535u;
+}
+
+// Pass 2 (#278 #19): Check whether cPlanetRecord::mPlanetObjects (+0x134, 0x2C-byte stride) already
+// contains a tool-object entry (flags byte +0x28 & 1) matching `prop_id` (and optionally position).
+inline bool has_tool_object_entry(const uint8_t* begin, const uint8_t* end, uint32_t prop_id,
+                                  const float pos[3], bool check_pos, float radius = 2.0f)
+{
+    if (!begin || !end || end <= begin || prop_id == 0u || ((size_t)(end - begin) % 0x2Cu) != 0)
+        return false;
+    float r2 = radius * radius;
+    for (const uint8_t* p = begin; p + 0x2C <= end; p += 0x2C) {
+        if ((p[0x28] & 0x01u) == 0)
+            continue;
+        uint32_t id = 0u;
+        std::memcpy(&id, p, 4);
+        if (id != prop_id)
+            continue;
+        if (!check_pos || !pos)
+            return true;
+        float ox = 0.0f, oy = 0.0f, oz = 0.0f;
+        std::memcpy(&ox, p + 0x04, 4);
+        std::memcpy(&oy, p + 0x08, 4);
+        std::memcpy(&oz, p + 0x0C, 4);
+        float dx = ox - pos[0], dy = oy - pos[1], dz = oz - pos[2];
+        if (dx * dx + dy * dy + dz * dz <= r2)
+            return true;
+    }
+    return false;
+}
+
+// Pass 2 (#278 #15): Check whether cPlanetRecord::mPlanetObjects (+0x134, 0x2C-byte stride) already
+// contains an artifact entry (flags byte +0x28 & 0x20) with matching key instance (+0x00) and flag638 (+0x10).
+inline bool has_artifact_entry(const uint8_t* begin, const uint8_t* end, uint32_t key_inst, uint16_t flag638)
+{
+    if (!begin || !end || end <= begin || key_inst == 0u || ((size_t)(end - begin) % 0x2Cu) != 0)
+        return false;
+    for (const uint8_t* p = begin; p + 0x2C <= end; p += 0x2C) {
+        if ((p[0x28] & 0x20u) == 0)
+            continue;
+        uint32_t id = 0u;
+        uint16_t f = 0u;
+        std::memcpy(&id, p, 4);
+        std::memcpy(&f, p + 0x10, 2);
+        if (id == key_inst && f == flag638)
+            return true;
+    }
+    return false;
+}
+
+// Pass 2 (#302 #14): Check whether cMissionTerraform (0xD85005E9 Terraforming 101) Phase 3 should
+// advance/finish on a partner-colonized planet in Space Together.
+inline constexpr uint32_t kTerraform101MissionId = 0xD85005E9u;
+inline constexpr bool terraform_mission_partner_eligible(bool fix_on, bool in_space, bool connected, bool rivals,
+                                                       int state, uint32_t phase, uint32_t mission_id,
+                                                       bool target_by_partner)
+{
+    return fix_on && in_space && connected && !rivals && state == 3 && phase == 3u &&
+           mission_id == kTerraform101MissionId && target_by_partner;
+}
+
+// Pass 2 (#302 P2 #3): Exclude Flight101 (0x509CC23F) from eco-disaster tracking.
+inline constexpr uint32_t kFlight101MissionId = 0x509CC23Fu;
+inline constexpr bool is_eco_disaster_mission_allowed(uint32_t noun_id, uint32_t eco_type, uint32_t mission_id)
+{
+    if (mission_id == kFlight101MissionId)
+        return false;
+    if (noun_id == 0x0437444Bu) // cMissionBiosphere
+        return true;
+    if (noun_id == 0x02F99994u) // cMissionEradicate
+        return eco_type == 0x389683F8u;
+    return false;
+}
+
+// Pass 2 (#302 #11): Award Missionista badge (0x0E) to co-op partners on real completed shared missions
+// (not starter-tool-on-accept messages and not tutorial-sync sentinels).
+inline constexpr bool should_award_missionista_badge(bool accept_tools_only, uint32_t mission_id)
+{
+    uint8_t dummy_mask = 0;
+    if (accept_tools_only || mission_id == 0u)
+        return false;
+    return !is_tutorial_sync_mission_id(mission_id, dummy_mask);
+}
+
+// Pass 2 (#278 #20): Bounded chunked .adventure DBPF reassembler for Space Stage K_ADV_MISSION transfers.
+struct AdvDbpfAsm {
+    static constexpr size_t kMaxEntries = 8;
+    static constexpr size_t kMaxBytes = 1536u * 1024u;
+    static constexpr size_t kChunkBytes = 900u;
+    static constexpr double kTtlSecs = 30.0;
+
+    struct Entry {
+        uint32_t scenario_id = 0;
+        uint32_t group_id = 0;
+        uint32_t hash = 0;
+        uint32_t total = 0;
+        uint32_t chunks_needed = 0;
+        uint32_t chunks_got = 0;
+        double updated_at = 0.0;
+        std::vector<uint8_t> data;
+        std::vector<uint8_t> got_chunk;
+    };
+
+    std::map<uint32_t, Entry> entries;
+
+    void clear() { entries.clear(); }
+
+    void prune(double now)
+    {
+        for (auto it = entries.begin(); it != entries.end();)
+            it = (now - it->second.updated_at > kTtlSecs) ? entries.erase(it) : std::next(it);
+    }
+
+    static uint32_t fnv1a(const uint8_t* p, size_t n)
+    {
+        uint32_t h = 0x811C9DC5u;
+        for (size_t i = 0; i < n; i++)
+            h = (h ^ p[i]) * 0x01000193u;
+        return h;
+    }
+
+    bool add_chunk(uint32_t scenario_id, uint32_t group_id, uint32_t hash, uint32_t total, uint32_t offset,
+                   const uint8_t* bytes, size_t len, double now, std::vector<uint8_t>& out_complete)
+    {
+        out_complete.clear();
+        if (!scenario_id || !total || total > kMaxBytes || !bytes || !len || len > kChunkBytes ||
+            offset >= total || offset + len > total || (offset % kChunkBytes) != 0)
+            return false;
+        size_t expected_len = std::min<size_t>(kChunkBytes, total - offset);
+        if (len != expected_len)
+            return false;
+        prune(now);
+        auto it = entries.find(scenario_id);
+        if (it == entries.end() || it->second.hash != hash || it->second.total != total ||
+            it->second.group_id != group_id) {
+            if (it == entries.end() && entries.size() >= kMaxEntries)
+                entries.erase(entries.begin());
+            Entry e;
+            e.scenario_id = scenario_id;
+            e.group_id = group_id;
+            e.hash = hash;
+            e.total = total;
+            e.chunks_needed = (total + (uint32_t)kChunkBytes - 1u) / (uint32_t)kChunkBytes;
+            e.data.assign(total, 0u);
+            e.got_chunk.assign(e.chunks_needed, 0u);
+            e.updated_at = now;
+            it = entries.insert_or_assign(scenario_id, std::move(e)).first;
+        }
+        Entry& e = it->second;
+        e.updated_at = now;
+        uint32_t idx = offset / (uint32_t)kChunkBytes;
+        if (idx >= e.chunks_needed)
+            return false;
+        if (!e.got_chunk[idx]) {
+            std::memcpy(e.data.data() + offset, bytes, len);
+            e.got_chunk[idx] = 1u;
+            e.chunks_got++;
+        }
+        if (e.chunks_got < e.chunks_needed)
+            return false;
+        bool ok = (fnv1a(e.data.data(), e.data.size()) == e.hash);
+        if (ok)
+            out_complete = std::move(e.data);
+        entries.erase(it);
+        return ok;
+    }
+};
 
 } // namespace spacelogic

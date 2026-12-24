@@ -66,9 +66,15 @@ static const SkHost* H;
 static SkMod* M;
 static uintptr_t a_ActivePlanet, a_StarMgr, a_GetPlanetRec, a_AddPlant, a_AddAnimal, a_EcoLevel, a_Insert, a_SpawnHerd,
     a_HerdMgr, a_TScore, a_PlayerUFOGet, a_PlantMgr, a_PlantFind, a_PlantClass, a_DropAnimal, a_SetDiscovered,
-    a_HomePlanet, a_Eradicate;
+    a_HomePlanet, a_Eradicate, a_EradicatePlant, a_PlanetObjErase;
+// Verified EP1 VAs (SporebinEP1/SporeApp.exe dc04aee5, rebased via H->rebase in init):
+// - EradicatePlantSpecies = 0x00BBC6B0 (__stdcall void(const uint32_t* key, void* planet), ret 8 at 0x00BBC78E).
+// - cPlanetRecord::mPlanetObjects::erase = 0x00B8E690 (thiscall void*(void* vec, void* elem), ret 4;
+//   shifts 0x2C-byte entries and subtracts 0x2C from end; safe off-planet, unlike 0x01043C70).
+constexpr uintptr_t kEP1_PlanetEco_EradicatePlant = 0x00BBC6B0u;
+constexpr uintptr_t kEP1_PlanetObjects_Erase = 0x00B8E690u;
 using Eradicate_t = void(__stdcall*)(const uint32_t*, void*);
-static Eradicate_t o_Eradicate;
+static Eradicate_t o_Eradicate, o_EradicatePlant;
 static bool g_applying_eradicate = false;
 CALL_GUARD("space_eco.applying_eradicate", g_applying_eradicate);
 [[maybe_unused]] static uint32_t g_erad_tx, g_erad_rx;
@@ -1020,35 +1026,58 @@ static bool rivals_eco_mutate_allowed(uint8_t origin, uint32_t pid)
     return spacerivals::allow_rivals_world_packet(riv, prot, sender_owns, target_rival_owned, at_war);
 }
 
-static void __stdcall h_Eradicate(const uint32_t* key, void* planet)
+static uint32_t resolve_eradicate_pid(void* planet)
 {
-    if (!g_applying_eradicate && g_fix && spaceext::in_space() && spaceext::connected() && !own_world::space_other()) {
-        uint32_t place = my_place();
-        if (place & 0x40000000u) {
-            uint32_t pid = place & 0x3FFFFFFFu;
-            if (pid && !rivals_eco_mutate_allowed(spaceext::my_id(), pid))
-                return;
-        }
+    void* target_pl = (planet && skg::readable(planet, 0x140)) ? planet : active_planet();
+    if (void* rec = record_of(target_pl); rec && skg::readable(rec, 0x188)) {
+        uint32_t pid = F<uint32_t>(rec, 0x184);
+        if (pid)
+            return pid;
     }
-    o_Eradicate(key, planet);
+    if (!planet) {
+        uint32_t place = my_place();
+        if (place & 0x40000000u)
+            return place & 0x3FFFFFFFu;
+    }
+    return 0u;
+}
+
+static void handle_eradicate_hook(const uint32_t* key, void* planet, bool is_plant, Eradicate_t orig)
+{
+    uint32_t pid = resolve_eradicate_pid(planet);
+    if (!g_applying_eradicate && g_fix && spaceext::in_space() && spaceext::connected() && !own_world::space_other()) {
+        if (pid && !rivals_eco_mutate_allowed(spaceext::my_id(), pid))
+            return;
+    }
+    orig(key, planet);
     if (g_applying_eradicate || !g_fix || !spaceext::in_space() || !spaceext::connected() || own_world::space_other() ||
-        !key || !skg::readable(key, 12))
+        !key || !skg::readable(key, 12) || !pid)
         return;
-    uint32_t place = my_place();
-    if (!(place & 0x40000000u))
-        return;
-    uint32_t pid = place & 0x3FFFFFFFu;
     net::Writer w;
     w.u32(pid);
     w.u32(key[0]); w.u32(key[1]); w.u32(key[2]);
+    w.u8(is_plant ? 1u : 0u); // optional tail: 1 = plant eradication, 0 = animal eradication
     spaceext::send(K_ECO_MUTATE, w);
     g_erad_tx++;
-    spaceext::sync_eco_active_planet_now();
+    uint32_t place = my_place();
+    if ((place & 0x40000000u) && (place & 0x3FFFFFFFu) == pid)
+        spaceext::sync_eco_active_planet_now();
+}
+
+static void __stdcall h_Eradicate(const uint32_t* key, void* planet)
+{
+    handle_eradicate_hook(key, planet, false, o_Eradicate);
+}
+
+static void __stdcall h_EradicatePlant(const uint32_t* key, void* planet)
+{
+    handle_eradicate_hook(key, planet, true, o_EradicatePlant);
 }
 
 struct PendingEradicate {
     uint32_t pid = 0;
     uint32_t key[3] = {};
+    uint8_t kind = 2; // 0 = animal, 1 = plant, 2 = unknown (legacy sender)
 };
 static spacelogic::EpochQueue<PendingEradicate> g_pending_eradicates;
 static bool g_eradicate_queued = false;
@@ -1058,7 +1087,7 @@ static void flush_eradicates(void*)
 {
     g_eradicate_queued = false;
     auto todo = g_pending_eradicates.take_if_epoch(spaceext::world_epoch());
-    if (todo.empty() || !o_Eradicate || !spaceext::in_space() || own_world::space_other())
+    if (todo.empty() || (!o_Eradicate && !o_EradicatePlant) || !spaceext::in_space() || own_world::space_other())
         return;
     uint32_t place = my_place();
     if (!(place & 0x40000000u))
@@ -1070,9 +1099,21 @@ static void flush_eradicates(void*)
         void* p = active_planet();
         if (!p)
             break;
+        bool use_plant = (item.kind == 1u);
+        if (item.kind == 2u) {
+            if (void* rec = record_of(p)) {
+                wire::Key3 k;
+                memcpy(k.v, item.key, 12);
+                auto pl = list_of(rec, 0xBC);
+                use_plant = std::any_of(pl.begin(), pl.end(), [&](const we::Species& s) { return s.key == k; });
+            }
+        }
+        Eradicate_t fn = (use_plant && o_EradicatePlant) ? o_EradicatePlant : o_Eradicate;
+        if (!fn)
+            continue;
         g_erad_rx++;
         callguard::Hold guard(g_applying_eradicate);
-        o_Eradicate(item.key, p);
+        fn(item.key, p);
     }
 }
 
@@ -1098,6 +1139,18 @@ static bool apply_offplanet_eradicate(uint32_t pid, const wire::Key3& k)
             set_list(rec, 0xD0, an);
         g_set++;
     }
+    // Pass 2 (#311 #5, Guardrail #5): On Wildlife Sanctuary planets (+0x2C & 0x800), erase the matching
+    // 0x2C-byte species object ((entry+0x28) & 0x40) directly from rec+0x134 via EP1 0x00B8E690.
+    // NEVER call 0x01043C70 off-planet (derefs [cSPUI+0x31C] and deletes nouns on the active planet).
+    if (a_PlanetObjErase && skg::readable(rec, 0x140) && (F<uint32_t>(rec, 0x2C) & 0x800u) != 0u) {
+        uint8_t* ob = F<uint8_t*>(rec, 0x134);
+        uint8_t* oe = F<uint8_t*>(rec, 0x138);
+        if (ob && oe > ob && (size_t)(oe - ob) <= 512u * 0x2Cu && skg::readable(ob, (size_t)(oe - ob))) {
+            ptrdiff_t off = spacelogic::find_sanctuary_species_obj(ob, oe, k.v[0]);
+            if (off >= 0)
+                thiscall<void*>(a_PlanetObjErase, (uint8_t*)rec + 0x134, ob + off);
+        }
+    }
     if (auto it = g_spot_list.find(pid); it != g_spot_list.end()) {
         it->second.erase(std::remove_if(it->second.begin(), it->second.end(),
                                         [&](const Spot& sp) { return sp.s.key == k; }),
@@ -1122,15 +1175,18 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
     if (kind == K_ECO_MUTATE) {
         uint32_t pid = r.u32();
         uint32_t key[3] = {r.u32(), r.u32(), r.u32()};
+        uint8_t is_plant = 2u;
+        if (r.ok() && r.left() >= 1)
+            is_plant = r.u8() ? 1u : 0u;
         // BUG-1785 (SPACE-17): accept K_ECO_MUTATE while off-Space (editor/adventure) and queue in g_pending_erad_by_planet.
         if (!r.ok() || !pid || !(key[0] | key[1] | key[2]))
             return;
         if (!rivals_eco_mutate_allowed(origin, pid))
             return;
         uint32_t place = spaceext::in_space() ? my_place() : 0;
-        if (spaceext::in_space() && o_Eradicate && (place & 0x40000000u) && (place & 0x3FFFFFFFu) == pid &&
-            active_planet()) {
-            PendingEradicate pe{pid, {key[0], key[1], key[2]}};
+        if (spaceext::in_space() && (o_Eradicate || o_EradicatePlant) && (place & 0x40000000u) &&
+            (place & 0x3FFFFFFFu) == pid && active_planet()) {
+            PendingEradicate pe{pid, {key[0], key[1], key[2]}, is_plant};
             g_pending_eradicates.push(spaceext::world_epoch(), pe, kPendingEradicateMax);
             if (!g_eradicate_queued && H) {
                 g_eradicate_queued = true;
@@ -1670,12 +1726,16 @@ static bool init(const SkHost* h, SkMod* m)
     a_SetDiscovered = S("SporeCoop::cPlanet_SetSpeciesDiscovered");
     a_HomePlanet = S("SporeCoop::GetPlayerHomePlanetRecord");
     a_Eradicate = S("SporeCoop::PlanetEco_EradicateSpecies");
+    a_EradicatePlant = H->rebase(kEP1_PlanetEco_EradicatePlant);
+    a_PlanetObjErase = H->rebase(kEP1_PlanetObjects_Erase);
     if (a_AddPlant)
         H->hook_create(M, (void*)a_AddPlant, (void*)h_AddPlant, (void**)&o_AddPlant);
     if (a_AddAnimal)
         H->hook_create(M, (void*)a_AddAnimal, (void*)h_AddAnimal, (void**)&o_AddAnimal);
     if (a_Eradicate)
         H->hook_create(M, (void*)a_Eradicate, (void*)h_Eradicate, (void**)&o_Eradicate);
+    if (a_EradicatePlant)
+        H->hook_create(M, (void*)a_EradicatePlant, (void*)h_EradicatePlant, (void**)&o_EradicatePlant);
     return a_ActivePlanet && a_StarMgr && a_GetPlanetRec && o_AddPlant && o_AddAnimal && a_Insert;
 }
 

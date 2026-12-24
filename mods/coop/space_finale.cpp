@@ -24,12 +24,15 @@
 #include <string>
 #include <vector>
 
+#include "coop_ui.h"
 #include "fixes.h"
 #include "game.h"
 #include "lifecycle.h"
 #include "modes.h"
 #include "own_world.h"
+#include "pause_guard_rt.h"
 #include "space_ext.h"
+#include "space_logic.h"
 #include "space_map.h"
 #include "space_rivals.h"
 #include "spacecoop.h"
@@ -57,14 +60,13 @@ constexpr uint32_t kMsgCoreTools = 0x06526395;    // "player gets tools" (sent b
 constexpr uint32_t kAchievement42 = 0xF88C1342;   // achievement "42" (spg-42.prop)
 // (while SPG_CenterOfGalaxy plays: cCinematicManager +0x148 = 0x2F7C7BDA, the `cin` of the status)
 constexpr uint32_t kToolStaff = 0x72E076A7;       // genesisdevice = the Staff of Life
-constexpr uint32_t kToolDrive = 0x2569FAE8;       // interstellardrive
 constexpr int kStarCore = 1;                      // cStarRecord +0x48 type: the galactic core
 
 static const SkHost* H;
 static SkMod* M;
 static uintptr_t a_Enter, a_HasFlag, a_StarMgr, a_Context, a_ActiveStarRec, a_PlayerUFOGet, a_Teleport, a_ModeSpace,
     a_EnterSystem, a_MsgMgr, a_AchMgr, a_AchAdd,
-    a_CinematicMgr, a_SpaceGame, a_TimeMgr, a_GetTool;
+    a_CinematicMgr, a_SpaceGame, a_TimeMgr, a_GetTool, a_CommMgr, a_CommActive;
 
 struct Peer {
     uint8_t zone = Z_NONE, flags = 0;
@@ -148,12 +150,23 @@ static bool cinematic_playing(uint32_t* id = nullptr)
     return cm && F<uint32_t>(cm, 0x2C) != 0;
 }
 
+static bool comm_screen_active()
+{
+    if (!a_CommMgr || !a_CommActive)
+        return false;
+    void* cm = cdecl_call<void*>(a_CommMgr);
+    return cm && skg::readable(cm, 0x24) && thiscall<bool>(a_CommActive, cm);
+}
+
 // a cinematic or caption plays, or the game is paused (cGameTimeManager +0x48 bit 0, the check of
-// the native zoom-out 0x10423E0): no view changes then (a switch under a tutorial caption crashed
-// the game in the UI later, 2026-10-23)
+// the native zoom-out 0x10423E0), or a live planner / comm screen / modal is up under pause_guard:
+// no view changes then (a switch under a tutorial caption or live planner crashed the game in UI)
 static bool busy()
 {
     if (cinematic_playing())
+        return true;
+    if (spacelogic::space_transit_ui_blocked(pause_guard::any_planner_open(), comm_screen_active(),
+                                             coop_ui::game_modal_up()))
         return true;
     void* tm = a_TimeMgr ? cdecl_call<void*>(a_TimeMgr) : nullptr;
     return tm && (F<uint8_t>(tm, 0x48) & 1);
@@ -544,7 +557,11 @@ static void reward_tick(double now)
 }
 
 // ---------------- flying to a partner at the core ----------------
-static bool has_drive() { return tool_charges(kToolDrive) >= 0; }
+// Pass 2 (#302 #1): Check all Interstellar Drive tiers 1-5 (upgrading removes Tier-1 0x2569FAE8 from mInventoryItems).
+static bool has_drive()
+{
+    return spacelogic::has_any_interstellar_drive([](uint32_t id) { return tool_charges(id) >= 0; });
+}
 
 static void fly_step(void*)
 {
@@ -1064,6 +1081,8 @@ static bool init(const SkHost* h, SkMod* m)
     a_SpaceGame = S("Simulator::cSimulatorSpaceGame::ptr");
     a_TimeMgr = S("Simulator::cGameTimeManager::Get");
     a_GetTool = S("Simulator::cPlayerInventory::GetTool");
+    a_CommMgr = S("Simulator::cCommManager::Get");
+    a_CommActive = S("Simulator::cCommManager::IsCommScreenActive");
     if (!a_Enter || !a_HasFlag || !a_StarMgr || !a_Context || !a_ActiveStarRec || !a_PlayerUFOGet || !a_Teleport ||
         !a_ModeSpace || !a_EnterSystem || !a_MsgMgr || !a_SpaceGame)
         return false;

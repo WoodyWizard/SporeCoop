@@ -14,6 +14,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "coop_ui.h"
 #include "creations.h"
 #include "game.h"
 #include "i18n.h"
@@ -21,6 +22,7 @@
 #include "net/utf8.h"
 #include "net/validate.h"
 #include "own_world.h"
+#include "pause_guard_rt.h"
 #include "rivals.h"
 #include "space_allies.h"
 #include "space_ext.h"
@@ -155,6 +157,45 @@ float filter_own_damage(void* ufo, float dmg, int type)
     return std::max(0.f, hp - 1.f);
 }
 
+// Pass 2 (#303 P2 #3): Defer end_down(false) StartPlayerDeathSequence and end_down(true) AddHealth
+// out of Present() via run_outside_frame with a cinematic_playing() guard and world-epoch check.
+static bool g_down_end_queued = false;
+static bool g_down_death_pending = false;
+static bool g_down_end_rescued = false;
+static uint32_t g_down_end_epoch = 0;
+
+static void run_deferred_down_end(void*)
+{
+    g_down_end_queued = false;
+    if (!in_space() || spaceext::world_epoch() != g_down_end_epoch) {
+        g_down_death_pending = false;
+        return;
+    }
+    void* u = my_ufo();
+    if (!u || !game::ufo_listed(u) || !skg::readable(u, kInvincible + 4)) {
+        g_down_death_pending = false;
+        return;
+    }
+    if (g_down_end_rescued) {
+        F<uint8_t>(u, kInvincible) = 0;
+        if (a_AddHealth)
+            thiscall<void>(a_AddHealth, (uint8_t*)u + kCombat, F<float>(u, kMaxHp) * 0.5f);
+        return;
+    }
+    if (cinematic_playing()) {
+        // Defer death sequence until the active cinematic finishes so it never interrupts a cutscene.
+        g_down_death_pending = true;
+        return;
+    }
+    g_down_death_pending = false;
+    F<uint8_t>(u, kInvincible) = 0;
+    if (a_SetHealth)
+        thiscall<void>(a_SetHealth, (uint8_t*)u + kCombat, 0.f);
+    F<int>(u, kState) = 2;
+    if (a_Destroyed)
+        thiscall<void>(a_Destroyed, u);
+}
+
 static void end_down(bool rescued)
 {
     void* u = my_ufo();
@@ -171,22 +212,20 @@ static void end_down(bool rescued)
     }
     if (!u)
         return;
-    F<uint8_t>(u, kInvincible) = 0;
     if (rescued) {
         g_rescues++;
-        if (a_AddHealth)
-            thiscall<void>(a_AddHealth, (uint8_t*)u + kCombat, F<float>(u, kMaxHp) * 0.5f);
         if (C.notice)
             C.notice(i18n::tr("your ship is repaired"));
-        return;
+    } else {
+        g_lost++;
     }
-    // nobody came: the native death (cinematic, respawn at the nearest colony)
-    g_lost++;
-    if (a_SetHealth)
-        thiscall<void>(a_SetHealth, (uint8_t*)u + kCombat, 0.f);
-    F<int>(u, kState) = 2;
-    if (a_Destroyed)
-        thiscall<void>(a_Destroyed, u);
+    g_down_end_rescued = rescued;
+    g_down_end_epoch = spaceext::world_epoch();
+    g_down_death_pending = !rescued;
+    if (!g_down_end_queued && H) {
+        g_down_end_queued = true;
+        H->run_outside_frame(run_deferred_down_end, nullptr);
+    }
 }
 
 // BUG-0098: the rescue ends outside Space too (left the stage, a load, the session ended): the
@@ -241,6 +280,15 @@ void down_world_tick(double now)
     static double last = now;
     double dt = std::min(0.5, std::max(0.0, now - last));
     last = now;
+    if (g_down_death_pending) {
+        if (!in_space() || spaceext::world_epoch() != g_down_end_epoch) {
+            g_down_death_pending = false;
+        } else if (!cinematic_playing() && !g_down_end_queued && H) {
+            g_down_end_rescued = false;
+            g_down_end_queued = true;
+            H->run_outside_frame(run_deferred_down_end, nullptr);
+        }
+    }
     if (!g_down || !g_down_world_fix)
         return;
     if (g_down_ship.epoch != spaceext::world_epoch()) {
@@ -349,10 +397,22 @@ COOP_FIX("space.dead_no_cinematic_respawn", "BUG-1618", g_dead_respawn_fix,
          "space: invoke ExitToSpace directly if the ship stays dead (hp<=0 or state=2) with no cinematic (kCinematic==0)");
 static bool g_exit_to_space_queued = false;
 
+static bool rescue_ui_blocked()
+{
+    static uintptr_t comm_active = H ? H->sym("Simulator::cCommManager::IsCommScreenActive") : 0;
+    bool comm = false;
+    if (a_CommMgrGet && comm_active) {
+        void* cm = cdecl_call<void*>(a_CommMgrGet);
+        comm = cm && skg::readable(cm, 0x24) && thiscall<bool>(comm_active, cm);
+    }
+    return spacelogic::space_transit_ui_blocked(pause_guard::any_planner_open(), comm, coop_ui::game_modal_up());
+}
+
 static void run_direct_exit_to_space(void*)
 {
     g_exit_to_space_queued = false;
-    if (!g_dead_respawn_fix || !a_UFOExitToSpace || !in_space() || cinematic_playing() || g_down)
+    if (!g_dead_respawn_fix || !a_UFOExitToSpace || !in_space() || cinematic_playing() || g_down ||
+        rescue_ui_blocked())
         return;
     void* u = my_ufo();
     if (!u || !game::ufo_listed(u) || !skg::readable(u, kCinematic + 4))
@@ -386,7 +446,7 @@ void respawn_tick(double now)
 {
     static double stuck_since;
     void* u = my_ufo();
-    if (!u || cinematic_playing()) {
+    if (!u || cinematic_playing() || rescue_ui_blocked()) {
         stuck_since = 0;
         return;
     }
