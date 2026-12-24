@@ -400,18 +400,69 @@ static std::unordered_map<uint16_t, MirrorRosterUi> g_mirror_roster_ui;
 static std::unordered_map<uint16_t, MirrorRosterUi> g_host_roster_sent;
 static double g_last_roster_ui_tx = 0.0;
 static double g_last_roster_ui_full = 0.0;
+static uintptr_t a_TribeUIGet_sel = 0;
+static uintptr_t a_DisplayStartKO = 0;
+static uintptr_t a_DisplayUpdateKO = 0;
+static uintptr_t a_DisplayEndKO = 0;
+static uintptr_t a_ChiefRespawnSec_sel = 0;
+static std::unordered_set<uint16_t> g_guest_ko_rings;
+static bool g_guest_ko_rings_queued = false;
 LIFECYCLE_STATE(
     "tribe.roster_ui_sync", lifecycle::kSession | lifecycle::kWorld, &g_roster_and_rings_ui_fix,
     [] {
         g_mirror_roster_ui.clear();
         g_host_roster_sent.clear();
         g_roster_refused_citizens.clear();
+        g_guest_ko_rings.clear();
+        g_guest_ko_rings_queued = false;
         g_last_roster_ui_tx = 0.0;
         g_last_roster_ui_full = 0.0;
     },
     []() -> size_t {
-        return g_mirror_roster_ui.size() + g_host_roster_sent.size() + g_roster_refused_citizens.size();
+        return g_mirror_roster_ui.size() + g_host_roster_sent.size() + g_roster_refused_citizens.size() +
+               g_guest_ko_rings.size();
     });
+
+static void flush_guest_ko_rings_task(void*)
+{
+    g_guest_ko_rings_queued = false;
+    if (!g_roster_and_rings_ui_fix || !is_guest() || local_play() || game::mode_id() != modes::kTribe ||
+        !a_TribeUIGet_sel || !a_DisplayStartKO || !a_DisplayUpdateKO || !a_DisplayEndKO)
+        return;
+    void* ui = skg::cdecl_call<void*>(a_TribeUIGet_sel);
+    if (!ui || !vtable_ok(ui, 0x70))
+        return;
+    void* disp = vcall<void*>(ui, 0x6C / 4);
+    if (!disp || !skg::readable(disp, 0x80))
+        return;
+    for (const auto& [id, rec] : g_mirror_roster_ui) {
+        void* mirror = member_mirror(id);
+        if (!mirror || !game::listed(mirror, kMemberNoun))
+            continue;
+        bool is_ko = tribe_logic::unpack_roster_is_ko(rec.flags);
+        bool was_ko = g_guest_ko_rings.count(id) != 0;
+        if (is_ko) {
+            if (!was_ko) {
+                thiscall<void>(a_DisplayStartKO, disp, mirror);
+                g_guest_ko_rings.insert(id);
+            }
+            float pct = tribe_logic::unpack_baby_growth_pct(rec.baby_pct);
+            thiscall<void>(a_DisplayUpdateKO, disp, mirror, pct * 100.0f);
+        } else if (was_ko) {
+            thiscall<void>(a_DisplayEndKO, disp, mirror);
+            g_guest_ko_rings.erase(id);
+        }
+    }
+    for (auto it = g_guest_ko_rings.begin(); it != g_guest_ko_rings.end();) {
+        if (!g_mirror_roster_ui.count(*it)) {
+            if (void* mirror = member_mirror(*it); mirror && game::listed(mirror, kMemberNoun))
+                thiscall<void>(a_DisplayEndKO, disp, mirror);
+            it = g_guest_ko_rings.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
 
 // Verified EP1 0x00CCA550 (caller 0x00CCC918: push edi; mov ecx, ebp; call 0x00CCA550) is __thiscall
 // int(cTribeRosterUI*, cCreatureCitizen*). Body overwrites ecx at 0x00CCA564 before reading it, so Host may pass nullptr.
@@ -485,14 +536,24 @@ static void host_send_roster_ui_tribe(void* t, uint8_t target_pid, bool full_ref
                       : 0;
         // P1-28: citizen+0x629 is cCombatant::mIsHighlighting (local hover), NOT combat; leave bit 4 clear on wire.
         bool is_baby = skg::readable((const uint8_t*)c + kAgeOff, 4) && F<int>(c, kAgeOff) == 0;
+        bool is_ko = !is_baby && is_leader(c) && citizen_knocked_out(c);
         uint8_t baby_pct = 0u;
-        if (is_baby && o_BabyGrowth && baby_mgr)
+        if (is_baby && o_BabyGrowth && baby_mgr) {
             baby_pct = tribe_logic::pack_baby_growth_pct(o_BabyGrowth(baby_mgr, c));
-        MirrorRosterUi cur{tribe_logic::pack_roster_ui_flags(act, false, is_baby), baby_pct};
+        } else if (is_ko && skg::readable((const uint8_t*)t + 0x2C8, 4)) {
+            float rem = F<float>(t, 0x2C8);
+            float total = (a_ChiefRespawnSec_sel && skg::readable((const void*)a_ChiefRespawnSec_sel, 4))
+                              ? *(const float*)a_ChiefRespawnSec_sel
+                              : 90.0f;
+            if (!std::isfinite(total) || total <= 1.0f)
+                total = 90.0f;
+            baby_pct = tribe_logic::pack_baby_growth_pct(tribe_logic::chief_ko_progress_fraction(rem, total));
+        }
+        MirrorRosterUi cur{tribe_logic::pack_roster_ui_flags(act, false, is_baby, is_ko), baby_pct};
         auto it = g_host_roster_sent.find(hm->id);
         int baby_diff = (it != g_host_roster_sent.end()) ? ((int)cur.baby_pct - (int)it->second.baby_pct) : 0;
         bool changed = (it == g_host_roster_sent.end()) || (it->second.flags != cur.flags) ||
-                       (is_baby && (baby_diff >= 2 || baby_diff <= -2));
+                       ((is_baby || is_ko) && (baby_diff >= 2 || baby_diff <= -2));
         if (changed)
             g_host_roster_sent[hm->id] = cur;
         if ((changed || full_refresh) && batch.size() < 64)
@@ -548,6 +609,7 @@ void on_roster_ui_msg(net::Reader& r)
     uint8_t n = r.u8();
     if (!r.ok() || n > 64)
         return;
+    bool need_ko_flush = !g_guest_ko_rings.empty();
     for (uint8_t i = 0; i < n && r.ok(); i++) {
         uint16_t id = r.u16();
         uint8_t flags = r.u8();
@@ -555,6 +617,12 @@ void on_roster_ui_msg(net::Reader& r)
         if (!r.ok())
             return;
         g_mirror_roster_ui[id] = {flags, baby_pct};
+        if (tribe_logic::unpack_roster_is_ko(flags))
+            need_ko_flush = true;
+    }
+    if (need_ko_flush && H && !g_guest_ko_rings_queued) {
+        g_guest_ko_rings_queued = true;
+        H->run_outside_frame(flush_guest_ko_rings_task, nullptr);
     }
 }
 
@@ -563,6 +631,27 @@ void selection_init()
     H->hook_create(M, (void*)a_SetSelected, (void*)h_SetSelected, (void**)&o_SetSelected);
     a_TribeRosterPostCard = H->sym("SporeCoop::TribeRoster_PostCardState"); // BUG-1987
     a_TerrainCursorGet_sel = H->sym("SporeCoop::TerrainCursor_Get");
+    a_TribeUIGet_sel = H->sym("SporeCoop::cTribeUI_Get");
+    a_ChiefRespawnSec_sel = H->rebase(0x01581228u);
+    // Pass 2 #302 P1 #29: Resolve KO portrait ring helpers (EP1 0x00CC9ED0 / 0x00CCA180 / 0x00CC9FA0).
+    if (uintptr_t a = H->rebase(0x00CC9ED0u); a && skg::readable((const void*)a, 16)) {
+        static constexpr uint8_t kSig[16] = {0x56, 0x8B, 0xF1, 0x8B, 0x4E, 0x70, 0x57, 0x8B,
+                                             0x7C, 0x24, 0x0C, 0x85, 0xC9, 0x74, 0x0A, 0x6A};
+        if (std::memcmp((const void*)a, kSig, sizeof(kSig)) == 0)
+            a_DisplayStartKO = a;
+    }
+    if (uintptr_t a = H->rebase(0x00CCA180u); a && skg::readable((const void*)a, 16)) {
+        static constexpr uint8_t kSig[16] = {0x56, 0x8B, 0x74, 0x24, 0x08, 0x57, 0x8B, 0x79,
+                                             0x78, 0x8B, 0xCE, 0xE8, 0x40, 0x17, 0xF4, 0xFF};
+        if (std::memcmp((const void*)a, kSig, sizeof(kSig)) == 0)
+            a_DisplayUpdateKO = a;
+    }
+    if (uintptr_t a = H->rebase(0x00CC9FA0u); a && skg::readable((const void*)a, 16)) {
+        static constexpr uint8_t kSig[16] = {0x83, 0xEC, 0x2C, 0x53, 0x56, 0x8B, 0x74, 0x24,
+                                             0x38, 0x57, 0x8B, 0xF9, 0x33, 0xDB, 0x39, 0x5F};
+        if (std::memcmp((const void*)a, kSig, sizeof(kSig)) == 0)
+            a_DisplayEndKO = a;
+    }
     if (uintptr_t a = H->sym("SporeCoop::TribeRoster_SyncCitizenCard")) // BUG-1987
         H->hook_create(M, (void*)a, (void*)h_TribeRosterSyncCard, (void**)&o_TribeRosterSyncCard);
     if (uintptr_t a = H->sym("SporeCoop::TribeRoster_HandleMessage")) // BUG-1987

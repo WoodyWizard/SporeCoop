@@ -687,10 +687,13 @@ static void test_bug1580_alliance_buy_influence_sell_and_ko()
     CHECK(can_buy_influence(true, true, true, 10, 10));
     CHECK(can_buy_influence(true, true, true, 50, 15));
 
-    // Tool sell refund (TRIBE-08: stock Spore costs 25 for tools 1..6, 20 for 7..9)
-    CHECK(tool_sell_refund(1) == 25);
-    CHECK(tool_sell_refund(3) == 25);
-    CHECK(tool_sell_refund(9) == 20);
+    // Tool sell refund (Pass 2 #302 P1 #30: retail (cost - repair_cost) * 0.75 formula)
+    CHECK(tool_sell_refund(1) == 18);          // (25 - 0) * 0.75
+    CHECK(tool_sell_refund(3, 5) == 15);       // (25 - 5) * 0.75
+    CHECK(tool_sell_refund(3, 25) == 0);       // 0-HP broken shack: 0 refund
+    CHECK(tool_sell_refund(9) == 15);          // (20 - 0) * 0.75
+    CHECK(tool_sell_refund(9, 10) == 7);       // (20 - 10) * 0.75 = 7
+    CHECK(tool_sell_refund(9, 30) == 0);       // repair > cost clamped to 0
     CHECK(tool_sell_refund(0) == 0);
     CHECK(tool_sell_refund(10) == 0);
 
@@ -1444,6 +1447,102 @@ int main()
             CHECK(normalize_tribe_rel_pair(true, true, 0u, 200u, 1, kNoOwner) == RelPairNorm::Passthrough);
             CHECK(normalize_tribe_rel_pair(true, false, 100u, 200u, 1, kNoOwner) == RelPairNorm::Passthrough); // guest
             CHECK(normalize_tribe_rel_pair(false, true, 100u, 200u, 1, kNoOwner) == RelPairNorm::Passthrough); // Together
+        }
+
+        // Pass 2 #320 P1 #4: Symmetric mInitialRelationship (+0x2C4) spoof selection for CalculateRelationshipAbsolute.
+        {
+            CHECK(initial_rel_spoof_guest(true, true, 1, kNoOwner) == 1);        // (guest 1, npc) -> spoof guest 1
+            CHECK(initial_rel_spoof_guest(true, true, kNoOwner, 2) == 2);        // (npc, guest 2) -> spoof guest 2
+            CHECK(initial_rel_spoof_guest(true, true, 0, kNoOwner) == kNoOwner); // (host, npc) -> native
+            CHECK(initial_rel_spoof_guest(true, true, kNoOwner, 0) == kNoOwner); // (npc, host) -> native
+            CHECK(initial_rel_spoof_guest(true, true, 1, 2) == kNoOwner);        // PvP -> NEVER spoof
+            CHECK(initial_rel_spoof_guest(true, true, 0, 1) == kNoOwner);        // Host vs Guest PvP -> NEVER spoof
+            CHECK(initial_rel_spoof_guest(true, true, kNoOwner, kNoOwner) == kNoOwner);
+            CHECK(initial_rel_spoof_guest(true, false, 1, kNoOwner) == kNoOwner); // Guest side -> no spoof
+            CHECK(initial_rel_spoof_guest(false, true, 1, kNoOwner) == kNoOwner); // Together -> no spoof
+        }
+
+        // Pass 2 #278 P1 #5 + #311 Guardrail B: Isolated per-player Guest gift/Fireworks decay timer table.
+        {
+            GuestGiftDecayTable tbl;
+            tbl.arm(0, 0x100u, 10.0f); // Host 0 ignored (handled natively via npc+0x2CC)
+            CHECK(tbl.entries.empty());
+            tbl.arm(1, 0x100u, 10.0f);
+            tbl.arm(2, 0x100u, 20.0f);
+            tbl.arm(1, 0x200u, 15.0f);
+            CHECK(tbl.entries.size() == 3u);
+            // Re-arming updates existing entry without duplication.
+            tbl.arm(1, 0x100u, 5.0f);
+            CHECK(tbl.entries.size() == 3u);
+            auto exp1 = tbl.tick(6.0f);
+            CHECK(exp1.size() == 1u && exp1[0].first == 1 && exp1[0].second == 0x100u);
+            CHECK(tbl.entries.size() == 2u);
+            tbl.clear_npc(0x200u);
+            CHECK(tbl.entries.size() == 1u);
+            tbl.clear_player(2);
+            CHECK(tbl.entries.empty());
+
+            // Pass 2 #346 #4: Retail gift decay stops on Allied (lvl == 4), decays lvl 1..3 down to floor,
+            // re-arms strictly when after_lvl != 4 && after_lvl > init_lvl, and sentinel detects same-value re-arms.
+            auto s_allied = evaluate_guest_gift_decay_step(4, 100.0f, -10.0f, 0.0f, 25.0f);
+            CHECK(!s_allied.apply_decay);
+            auto s_l3 = evaluate_guest_gift_decay_step(3, 40.0f, -10.0f, 0.0f, 25.0f);
+            CHECK(s_l3.apply_decay && std::fabs(s_l3.delta - (-15.0f)) < 1e-4f);
+            auto s_l2_floor = evaluate_guest_gift_decay_step(2, -5.0f, -10.0f, 0.0f, 25.0f);
+            CHECK(!s_l2_floor.apply_decay);
+            CHECK(!should_rearm_guest_gift_decay(4, 2)); // Allied never re-arms
+            CHECK(!should_rearm_guest_gift_decay(3, 3)); // Blue NPC (init_lvl=3) stops at 3, never over-decays
+            CHECK(should_rearm_guest_gift_decay(1, 0));  // Red NPC (init_lvl=0) continues decaying from 1 toward 0
+            CHECK(!should_rearm_guest_gift_decay(0, 0)); // Reached init_lvl=0 -> stop
+            CHECK(std::fabs(extract_armed_gift_decay_timer(-1.0f) - 0.0f) < 1e-5f); // untouched sentinel
+            CHECK(std::fabs(extract_armed_gift_decay_timer(120.0f) - 120.0f) < 1e-5f); // re-armed even if same as Host
+
+            // Pass 2 #346 #5: Mid-KO reload timer preservation (never reset remaining <= player_sec back to 90s).
+            CHECK(should_override_guest_ko_timer(0.0f, 150.0f, 90.0f));   // fresh KO -> override 150s -> 90s
+            CHECK(should_override_guest_ko_timer(42.0f, 150.0f, 90.0f));  // NPC wrote >90s -> clamp to 90s
+            CHECK(!should_override_guest_ko_timer(42.0f, 42.0f, 90.0f));  // mid-KO reload at 42s -> preserve 42s
+        }
+
+        // Pass 2 #320 P1 #5 + Rare Drama Event Parity + #346 #1: FoodRaid defended-skip/per-player timer, UFO RR, vignettes.
+        {
+            TribeDramaParityState dr;
+            const uint8_t mask3 = (1u << 0) | (1u << 1) | (1u << 2);
+            // Food raid away timers track each player independently.
+            dr.tick_food_raid_player(0, true, true, 10.0f);  // Host defended -> 0s
+            dr.tick_food_raid_player(1, true, false, 12.0f); // Guest 1 unattended 12s
+            dr.tick_food_raid_player(2, true, false, 20.0f); // Guest 2 unattended 20s
+            CHECK(dr.select_food_raid_candidate(mask3, (1u << 0)) == 2); // highest unattended wins
+            // Eval order NEVER includes defended Host (0) or 0-food players!
+            auto ord = dr.build_food_raid_eval_order(mask3, (1u << 0));
+            CHECK(ord.size() == 2u && ord[0] == 2 && ord[1] == 1);
+            CHECK(std::fabs(dr.max_unattended_food_raid_sec(mask3, (1u << 0)) - 20.0f) < 1e-4f);
+            // If all live food players are defended, eval order is empty (prevents wiping mFloatMap[0]).
+            CHECK(dr.build_food_raid_eval_order(mask3, mask3).empty());
+            CHECK(std::fabs(dr.max_unattended_food_raid_sec(mask3, mask3) - 0.0f) < 1e-4f);
+            // 0-food unattended player excluded even when undefended.
+            auto ord_nofood = dr.build_food_raid_eval_order((1u << 0) | (1u << 1), (1u << 0));
+            CHECK(ord_nofood.size() == 1u && ord_nofood[0] == 1);
+            dr.note_food_raid_triggered(2);
+            CHECK(dr.food_raid_away_sec[2] == 0.0f);
+            CHECK(dr.select_food_raid_candidate(mask3, (1u << 0)) == 1); // next unattended Guest 1 wins
+            // When Guest 1 returns home, timer resets.
+            dr.tick_food_raid_player(1, true, true, 1.0f);
+            CHECK(dr.food_raid_away_sec[1] == 0.0f);
+            // UFO / Night Predator fair round-robin cycles through all live players (0 -> 1 -> 2 -> 0).
+            CHECK(dr.next_ufo_target(mask3) == 0);
+            CHECK(dr.next_ufo_target(mask3) == 1);
+            CHECK(dr.next_ufo_target(mask3) == 2);
+            CHECK(dr.next_ufo_target(mask3) == 0);
+            // Skips wiped/missing players cleanly.
+            const uint8_t only_g2 = (1u << 2);
+            CHECK(dr.next_ufo_target(only_g2) == 2);
+            CHECK(dr.next_ufo_target(0u) == kNoOwner);
+            // Tribal vignettes: player-owned citizen spoofs to its own tribe; NPC citizen prefers nearest live player.
+            CHECK(dr.select_vignette_spoof_owner(1, 0, mask3) == 1);
+            CHECK(dr.select_vignette_spoof_owner(0, 2, mask3) == 0);
+            CHECK(dr.select_vignette_spoof_owner(kNoOwner, 2, mask3) == 2);
+            CHECK(dr.select_vignette_spoof_owner(kNoOwner, kNoOwner, mask3) == 0);
+            CHECK(dr.select_vignette_spoof_owner(kNoOwner, kNoOwner, mask3) == 1);
         }
     }
     if (g_fail) {

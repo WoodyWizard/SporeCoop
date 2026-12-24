@@ -1359,16 +1359,17 @@ inline double consequence_guard_cooldown(float native_recharge_sec)
     return ConsCooldowns::kMinGuardSec;
 }
 
-// BUG-1677 / BUG-1660 / BUG-1643: Citizen actions / BT nodes where a Guest rival tribe citizen on Host needs
-// IsPlayerOwned spoofed to its own tribe (never during knockout 0x05CA7FA7).
+// BUG-1677 / BUG-1660 / BUG-1643 / Pass 2 #278 #3 / #302 P2 #8: Citizen actions / BT nodes where a Guest rival
+// tribe citizen on Host needs IsPlayerOwned spoofed to its own tribe (never during knockout 0x05CA7FA7 or death
+// 0x04861814). Includes Fishing (1), Gathering (2), and PickLeader leader/tool emotes (0xB5399D36).
 inline bool should_spoof_rivals_citizen_bt(int active_action, uint32_t bt_node)
 {
-    if (bt_node == 0x05CA7FA7u) // chieftain knockout: never spoof
+    if (bt_node == 0x05CA7FA7u || bt_node == 0x04861814u) // chieftain knockout or citizen death: never spoof
         return false;
-    if (active_action == 22 || active_action == 9 || active_action == 15 || active_action == 7 ||
-        active_action == 10 || active_action == 27)
+    if (active_action == 1 || active_action == 2 || active_action == 22 || active_action == 9 ||
+        active_action == 15 || active_action == 7 || active_action == 10 || active_action == 27)
         return true;
-    if (bt_node == 0x05218BB3u || bt_node == 0x0462855Eu) // BT_Combat / BT_GiftFood
+    if (bt_node == 0x05218BB3u || bt_node == 0x0462855Eu || bt_node == 0xB5399D36u) // BT_Combat / BT_GiftFood / PickLeader
         return true;
     return false;
 }
@@ -1959,16 +1960,20 @@ inline size_t totem_segments_to_add(size_t local_count, size_t host_count, size_
     return capped_host > local_count ? (capped_host - local_count) : 0u;
 }
 
+// BUG-2040 / Pass 2 #302 #22: 0x0575E6E1..3 are one-shot TRG_Upgrade cinematic trigger flags (consumed by
+// 0x575116e..70), NOT persistent Outfitter unlock flags. Return 0 so we never inject bogus cinematic triggers.
 inline uint8_t outfitter_flags_for_tier(uint32_t hut_tier)
 {
-    return hut_tier > 0u ? 0x07u : 0x00u;
+    (void)hut_tier;
+    return 0x00u;
 }
 
-// BUG-2041: Tribal roster activity badge (4-bit), under-attack glow (1-bit), baby growth %, and target rings.
-inline uint8_t pack_roster_ui_flags(int activity, bool in_combat, bool is_baby)
+// BUG-2041 / Pass 2 #302 #29: Tribal roster activity badge (4-bit), under-attack glow (bit 4), baby flag (bit 5),
+// and chieftain KO ring flag (bit 6).
+inline uint8_t pack_roster_ui_flags(int activity, bool in_combat, bool is_baby, bool is_ko = false)
 {
     uint8_t act = (uint8_t)(std::clamp(activity, 0, 15) & 0x0F);
-    return (uint8_t)(act | (in_combat ? 0x10u : 0u) | (is_baby ? 0x20u : 0u));
+    return (uint8_t)(act | (in_combat ? 0x10u : 0u) | (is_baby ? 0x20u : 0u) | (is_ko ? 0x40u : 0u));
 }
 
 inline int unpack_roster_activity(uint8_t flags)
@@ -1984,6 +1989,11 @@ inline bool unpack_roster_in_combat(uint8_t flags)
 inline bool unpack_roster_is_baby(uint8_t flags)
 {
     return (flags & 0x20u) != 0u;
+}
+
+inline bool unpack_roster_is_ko(uint8_t flags)
+{
+    return (flags & 0x40u) != 0u;
 }
 
 inline uint8_t pack_baby_growth_pct(float progress)
@@ -2191,6 +2201,157 @@ inline bool should_post_roster_card_clear(bool was_refused, bool has_prev, uint3
     if (was_refused && (!has_prev || prev_state == want_state))
         return true;
     return false;
+}
+
+// Pass 2 #278 P0 #1: Find nearest cCommunityLayout slot index (matching EP1 cCommunityLayout::FindSlotIndex 0x00AFAAF0)
+// so synced/moved tool shacks reserve their matching slot and Village Planner StartObjectPlacement never hits mSlots[-1].
+struct LayoutSlotPos {
+    float x = 0.f, y = 0.f, z = 0.f;
+};
+inline int find_nearest_layout_slot(const std::vector<LayoutSlotPos>& slots, float x, float y, float z)
+{
+    if (slots.empty() || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
+        return -1;
+    int best = -1;
+    float best_d2 = 1e30f;
+    for (size_t i = 0; i < slots.size(); i++) {
+        float dx = x - slots[i].x;
+        float dy = y - slots[i].y;
+        float dz = z - slots[i].z;
+        float d2 = dx * dx + dy * dy + dz * dz;
+        if (std::isfinite(d2) && d2 < best_d2) {
+            best_d2 = d2;
+            best = (int)i;
+        }
+    }
+    return best;
+}
+
+// Pass 2 #278 P0 #2: Guard temporary cTribe::mpLeader (+0x11C) swaps against dead/KO/death-BT citizens and balance
+// EA::AutoRefCount AddRef/Release even if cTribe::SetLeader(nullptr) or SetLeader(other) ran inside the scope.
+constexpr uint32_t kBtNodeCitizenDeath = 0x04861814u;
+constexpr uint32_t kBtNodeChieftainKo = 0x05CA7FA7u;
+
+inline bool should_swap_together_chief_in_bt(bool ac_together, bool rivals_on, bool is_self_leader, bool self_dead,
+                                             float self_hp, bool self_ko, uint32_t bt_node)
+{
+    if (!ac_together || rivals_on || is_self_leader)
+        return false;
+    if (self_dead || !std::isfinite(self_hp) || self_hp <= 0.0f || self_ko)
+        return false;
+    if (bt_node == kBtNodeCitizenDeath || bt_node == kBtNodeChieftainKo)
+        return false;
+    return true;
+}
+
+struct LeaderSwapRestorePlan {
+    bool write_prev = false;   // restore slot = prev (transfers guard's owned ref on prev back to slot)
+    bool release_prev = false; // slot changed permanently; release guard's owned ref on prev
+    bool release_next = false; // slot still held next; release the extra AddRef guard placed on next
+};
+
+inline LeaderSwapRestorePlan decide_leader_swap_restore(const void* prev, const void* next, const void* cur,
+                                                        bool prev_still_valid)
+{
+    LeaderSwapRestorePlan p{};
+    if (cur == next) {
+        p.write_prev = true;
+        p.release_next = (next != nullptr);
+        return p;
+    }
+    if (cur == nullptr) {
+        // SetLeader(nullptr) already called next->Release(); never double-release next.
+        if (prev != nullptr && prev_still_valid) {
+            p.write_prev = true;
+        } else {
+            p.release_prev = (prev != nullptr);
+        }
+        return p;
+    }
+    // SetLeader(other) already released next and AddRef'd cur; leave cur intact and release our held ref on prev.
+    p.release_prev = (prev != nullptr);
+    return p;
+}
+
+// Pass 2 #280 VA-P1-04: UTFWin IWindow* (+0x04 WindowAreaLayout) stores mFlags at +0x28, visibility bit 0 (& 1u).
+inline bool window_flag_visible(uint32_t mflags) { return (mflags & 1u) != 0u; }
+
+// Pass 2 #278 P1 #7: Merge Host's cTribeUI+0x94 animals with Guest isolated Beastmaster animals in Together mode
+// (preserving order and deduplicating pointers) for SOCIAL_BAND_Activate.
+inline std::vector<void*> merge_together_beastmaster_animals(const std::vector<void*>& host_animals,
+                                                             const std::vector<void*>& guest_animals)
+{
+    std::vector<void*> out;
+    out.reserve(host_animals.size() + guest_animals.size());
+    auto push_uniq = [&](void* a) {
+        if (!a)
+            return;
+        for (void* e : out)
+            if (e == a)
+                return;
+        out.push_back(a);
+    };
+    for (void* a : host_animals)
+        push_uniq(a);
+    for (void* a : guest_animals)
+        push_uniq(a);
+    return out;
+}
+
+// Pass 2 #302 P1 #31: cAnimalTrap starts armed at mState == 2, fires 3 charges (2->3->4->5), and is exhausted at >= 5.
+// Never erase g_trap_owners on mp114->IsRunning() no-ops or triggers 1-2.
+constexpr int kTribeTrapArmedState = 2;
+constexpr int kTribeTrapExhaustedState = 5;
+
+inline bool should_erase_tribe_trap_owner(bool trap_listed, int state_after)
+{
+    return !trap_listed || state_after >= kTribeTrapExhaustedState;
+}
+
+// Pass 2 #278 P2 #1: Clear damaged/fire mState (1 -> 0) at retail 0.9f threshold (SPTribeHut.cpp:1221),
+// and send full-HP repair transitions reliably.
+constexpr float kBuildingClearDamagedRatio = 0.9f;
+
+inline bool should_clear_building_damaged_state(int cur_state, float healed_hp, float max_hp)
+{
+    if (cur_state != 1 || !std::isfinite(healed_hp) || !std::isfinite(max_hp) || max_hp <= 0.0f)
+        return false;
+    return healed_hp >= max_hp * kBuildingClearDamagedRatio;
+}
+
+inline bool is_building_full_repair_transition(float prev_hp, float cur_hp, float max_hp)
+{
+    if (!std::isfinite(prev_hp) || !std::isfinite(cur_hp) || !std::isfinite(max_hp) || max_hp <= 0.0f)
+        return false;
+    return (prev_hp < max_hp - 0.5f) && (cur_hp >= max_hp - 0.5f);
+}
+
+// Pass 2 #302 P2 #6: Never call DomesticateAnimal or dispatch Action 25 once pen has >= 3 live pets (EP1 0x00DB5EC5
+// ret=1 bug when count >= 3), and always convert WalkOnly to walk regardless of existing pen.
+constexpr size_t kMaxDomesticatedPets = 3;
+
+inline bool can_domesticate_with_pen_count(size_t live_pen_pets)
+{
+    return live_pen_pets < kMaxDomesticatedPets;
+}
+
+// Pass 2 #302 P1 #29: Compute [0..1] chieftain KO respawn progress fraction for Guest roster portrait ring (0x00CCA180).
+inline float chief_ko_progress_fraction(float remaining_sec, float total_sec)
+{
+    if (!std::isfinite(remaining_sec) || !std::isfinite(total_sec) || total_sec <= 0.0f)
+        return 0.0f;
+    return std::clamp((total_sec - remaining_sec) / total_sec, 0.0f, 1.0f);
+}
+
+// Pass 2 #280 P1 #4 & #320 P1 #5: Determine whether a Tribal theme/party sound in Tribe Rivals should be routed to
+// a given peer mask when falling back to defending village owner.
+inline uint8_t tribe_rivals_party_peer_mask(bool rivals_on, uint8_t firepit_owner, uint8_t connected_guest_mask)
+{
+    if (!rivals_on)
+        return connected_guest_mask;
+    if (firepit_owner >= 1u && firepit_owner < 8u)
+        return (uint8_t)(connected_guest_mask & (uint8_t)(1u << firepit_owner));
+    return 0u;
 }
 
 } // namespace tribe_logic

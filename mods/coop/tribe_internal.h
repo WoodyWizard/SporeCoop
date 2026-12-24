@@ -852,6 +852,66 @@ struct ScopedTribePtr {
     ScopedTribePtr& operator=(const ScopedTribePtr&) = delete;
 };
 
+// Pass 2 #278 P0 #2: Owning EA::AutoRefCount<cCreatureCitizen> swap guard for cTribe::mpLeader (+0x11C).
+// Balances AddRef/Release so cTribe::SetLeader(nullptr) inside the scope never underflows refcounts (UAF),
+// restores prev only when still valid, and guards cTribe+0x2C8 (chieftain KO timer) during Together co-chief swaps.
+struct ScopedTribeLeader {
+    void* tribe = nullptr;
+    void* prev = nullptr;
+    void* next = nullptr;
+    float saved_ko_timer = 0.0f;
+    bool guard_ko_timer = false;
+    bool active = false;
+    ScopedTribeLeader(void* t, void* want, bool enable, const char* what, bool preserve_ko_timer = false)
+    {
+        (void)what;
+        if (!enable || !t || !skg::readable(t, 0x120))
+            return;
+        void* cur = F<void*>(t, 0x11C);
+        if (cur == want)
+            return;
+        tribe = t;
+        prev = cur;
+        next = want;
+        if (preserve_ko_timer && skg::readable(t, 0x2CC)) {
+            saved_ko_timer = F<float>(t, 0x2C8);
+            guard_ko_timer = true;
+        }
+        if (next && vtable_ok(next, 0x08))
+            vcall<void>(next, 0); // AddRef owning slot reference for tribe+0x11C
+        F<void*>(tribe, 0x11C) = next;
+        active = true;
+    }
+    ~ScopedTribeLeader()
+    {
+        if (!active)
+            return;
+        if (!skg::readable(tribe, 0x120)) {
+            if (prev && vtable_ok(prev, 0x08))
+                vcall<void>(prev, 1);
+            return;
+        }
+        void* cur = F<void*>(tribe, 0x11C);
+        bool prev_valid = prev != nullptr && game::listed(prev, kMemberNoun) && !game::is_dead(prev) &&
+                          skg::readable((const uint8_t*)prev + kOwnerTribeOff, 4) &&
+                          F<void*>(prev, kOwnerTribeOff) == tribe;
+        auto plan = tribe_logic::decide_leader_swap_restore(prev, next, cur, prev_valid);
+        if (plan.write_prev)
+            F<void*>(tribe, 0x11C) = prev;
+        if (plan.release_prev && prev && vtable_ok(prev, 0x08))
+            vcall<void>(prev, 1);
+        if (plan.release_next && next && vtable_ok(next, 0x08))
+            vcall<void>(next, 1);
+        if (guard_ko_timer && skg::readable(tribe, 0x2CC)) {
+            float now_ko = F<float>(tribe, 0x2C8);
+            if (saved_ko_timer <= 0.0f && now_ko > 0.0f)
+                F<float>(tribe, 0x2C8) = saved_ko_timer;
+        }
+    }
+    ScopedTribeLeader(const ScopedTribeLeader&) = delete;
+    ScopedTribeLeader& operator=(const ScopedTribeLeader&) = delete;
+};
+
 struct ScopedTribeInt {
     int* slot = nullptr;
     int prev = 0;
@@ -897,6 +957,7 @@ struct RecentTribeEvent {
 // Shared from tribe.cpp
 extern void* g_spoof_get_player_tribe;
 extern void* g_spoof_player_tribe;
+extern int g_spoof_all_players_owned;
 extern void* g_ending_social_perf_tribe;
 extern uint32_t g_cmds_sent;
 extern bool g_world_map_fix;
@@ -935,6 +996,8 @@ void on_building_hp_msg(net::Reader& r); // BUG-2039
 void planner_totem_host_tick(double now); // BUG-2040
 void on_planner_totem_msg(net::Reader& r); // BUG-2040
 void sync_outfitter_flags_for_tier(uint32_t tier); // BUG-2040
+bool ensure_tribe_totem_pole(void* tribe);         // Pass 2 #302 P1 #22
+void apply_tribe_hut_upgrade_visuals(void* tribe); // Pass 2 #302 P1 #28
 void frame_tool_run();
 std::string stable_player_key(uint8_t pid);
 extern std::unordered_map<uint8_t, double> g_tool_owner_notice_at;
@@ -943,6 +1006,7 @@ extern std::unordered_map<uint8_t, double> g_tool_owner_notice_at;
 void animals_init();
 void animals_coop_init();
 bool beastmaster_isolated_ready();
+void clear_host_tribe_ui_beastmaster(); // Pass 2 #278 P0 #3
 void animals_save_strip(std::unordered_set<void*>& strip_now);
 void animals_session_end();
 void pen_eggs_host_tick(double now);
@@ -961,6 +1025,7 @@ void record_recent_tribe_event(std::vector<RecentTribeEvent>& list, void* tribe,
 void abilities_init();
 void* cons_spoof_tribe_for_citizen(void* c);
 bool cons_active_match(void* self, void* bt_tribe, double now, bool& out_together);
+void* active_consequence_caster(int ab_type, void** out_chief = nullptr); // Pass 2 #278 P1 #4
 bool citizen_knocked_out(void* c);
 bool member_in_combat(void* c);
 bool guest_social_allowed();
@@ -982,6 +1047,11 @@ void tribe_social_ui_set_visible(void* ui, bool show);
 void note_together_audio_clear();
 extern uintptr_t a_BTPostStimulus, a_TribeAbilities, a_CreatureAbilityIndex, a_BarStatus;
 extern bool g_guest_social_fix, g_rivals_social_fix;
+
+// tribe.cpp & tribe_anims.cpp helpers (Pass 2)
+bool ensure_live_player_leader(); // Pass 2 #278 P0 #3
+void defeat_audio_host_stop();    // Pass 2 #303 P2 #2
+void defeat_audio_guest_stop();   // Pass 2 #303 P2 #2
 
 // tribe_epic.cpp
 void epic_init();

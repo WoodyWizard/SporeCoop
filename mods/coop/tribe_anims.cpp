@@ -713,10 +713,31 @@ static bool g_theme_relaying; // guest: our own call of the game's functions
 CALL_GUARD("tribe.theme_relaying", g_theme_relaying); // BUG-1047
 static double g_theme_moved_at[24];
 static int g_theme_local[24]; // guest: host slot -> this game's slot (0 none)
-static uint32_t g_theme_host_slots = 0; // BUG-1720: bitmask of Host theme slots relayed so stops fire even outside kTribe
-static uint8_t g_theme_host_peers[24];  // BUG-2017: bitmask of guest peer IDs (1..7) relayed for each host slot
+static uint32_t g_theme_host_slots = 0;       // BUG-1720: bitmask of Host theme slots relayed so stops fire even outside kTribe
+static uint32_t g_theme_host_local_slots = 0; // Pass 2 #303 P2 #2: all active Host theme slots including un-relayed local slots
+static uint8_t g_theme_host_peers[24];        // BUG-2017: bitmask of guest peer IDs (1..7) relayed for each host slot
 
-static uint8_t theme_rivals_mask()
+static uint8_t nearest_rivals_owner_at(float x, float y, float z, float max_dist)
+{
+    if (!tribe_rivals::active() || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
+        return 0xFFu;
+    net::Vec3 p{x, y, z};
+    uint8_t best_owner = 0xFFu;
+    float best_d = max_dist;
+    for (uint8_t pid = 0; pid < 8u; pid++) {
+        void* t = tribe_rivals::tribe_of_player(pid);
+        if (!t)
+            continue;
+        float d = net::dist(tribe_pos(t), p);
+        if (d < best_d) {
+            best_d = d;
+            best_owner = pid;
+        }
+    }
+    return best_owner;
+}
+
+static uint8_t theme_rivals_mask(float x = 0.0f, float y = 0.0f, float z = 0.0f, bool has_pos = false)
 {
     if (!C.sess)
         return 0;
@@ -728,6 +749,10 @@ static uint8_t theme_rivals_mask()
         return m;
     }
     uint8_t owner = g_bt_current_tribe ? tribe_rivals::owner_of_tribe(g_bt_current_tribe) : 0xFFu;
+    // Pass 2 #320 P1 #5: When a wild animal or NPC initiates combat/raid near a Guest village,
+    // g_bt_current_tribe is null or NPC (owner >= 8); route theme music by the defending player tribe.
+    if (owner >= 8u && has_pos)
+        owner = nearest_rivals_owner_at(x, y, z, 90.0f);
     if (owner >= 8u)
         return 0;
     uint8_t m = 0;
@@ -760,7 +785,8 @@ static int SK_THISCALL h_ThemePlay(void* mgr, uint32_t sound, float x, float y, 
 {
     int slot = o_ThemePlay(mgr, sound, x, y, z);
     if (slot > 0 && slot < 24 && !g_theme_relaying && theme_host()) {
-        uint8_t mask = theme_rivals_mask();
+        g_theme_host_local_slots |= (1u << slot);
+        uint8_t mask = theme_rivals_mask(x, y, z, true);
         uint8_t prev = g_theme_host_peers[slot];
         if (uint8_t stale = (uint8_t)(prev & ~mask)) {
             net::Writer sw;
@@ -788,7 +814,7 @@ static void SK_THISCALL h_ThemeMove(void* mgr, int slot, float x, float y, float
 {
     o_ThemeMove(mgr, slot, x, y, z);
     if (slot > 0 && slot < 24 && !g_theme_relaying && theme_host()) {
-        uint8_t mask = tribe_rivals::active() ? (uint8_t)(theme_rivals_mask() & g_theme_host_peers[slot]) : 0xFFu;
+        uint8_t mask = tribe_rivals::active() ? (uint8_t)(theme_rivals_mask(x, y, z, true) & g_theme_host_peers[slot]) : 0xFFu;
         if (!mask)
             return;
         double now = H->time_seconds();
@@ -807,6 +833,7 @@ static void SK_THISCALL h_ThemeStop(void* mgr, int slot)
         bool was_relayed = (g_theme_host_slots & (1u << slot)) != 0;
         uint8_t peers = g_theme_host_peers[slot];
         g_theme_host_slots &= ~(1u << slot);
+        g_theme_host_local_slots &= ~(1u << slot);
         g_theme_host_peers[slot] = 0;
         // BUG-1720 / BUG-2017: Relay theme stops even after Host leaves kTribe (Outfitter or Civ transition),
         // scoped in Tribe Rivals to the peers that received this slot (or current owner/allies).
@@ -1030,6 +1057,7 @@ static void host_emit_theme_stops()
 void theme_forget() // a world change: the slots were the old theme manager's
 {
     host_emit_theme_stops();
+    g_theme_host_local_slots = 0;
     social_audio_forget(); // BUG-1986
     memset(g_theme_local, 0, sizeof g_theme_local);
     memset(g_theme_later, 0, sizeof g_theme_later);
@@ -1042,6 +1070,7 @@ void theme_session_end()
     memset(g_theme_local, 0, sizeof g_theme_local);
     memset(g_theme_host_peers, 0, sizeof g_theme_host_peers);
     g_theme_host_slots = 0;
+    g_theme_host_local_slots = 0;
 }
 void theme_stop_outside(net::Reader& r) // guest, kind 6 while this game is not in Tribe
 {
@@ -1060,8 +1089,12 @@ void theme_tick() // every frame (also after the session): mode-exit audio clean
     const uint32_t prev_mode = g_audio_prev_mode;
     g_audio_prev_mode = cur_mode;
     if (prev_mode == modes::kTribe && cur_mode != modes::kTribe) {
-        // BUG-2017: Opening Tribal Outfitter (or leaving Tribe without kWorldChange) must immediately silence
-        // Guest social/party tracks and force-end Host social audio so Tribe music does not loop over Outfitter.
+        // BUG-2017 + Pass 2 #280 VA-P1-06: Opening Tribal Outfitter calls TribeTheme_StopAll (0x00BC2330)
+        // bypassing h_ThemeStop; emit Host theme stops and clear local/deferred guest slots immediately.
+        host_emit_theme_stops();
+        g_theme_host_local_slots = 0;
+        memset(g_theme_local, 0, sizeof g_theme_local);
+        memset(g_theme_later, 0, sizeof g_theme_later);
         social_audio_end();
         party_stop_local();
     }
@@ -1135,21 +1168,29 @@ static bool g_party_relaying;            // guest: our own call of the game's fu
 CALL_GUARD("tribe.party_relaying", g_party_relaying); // BUG-1047
 static constexpr size_t kMaxPartyTracks = 16;
 static std::unordered_set<uint32_t> g_party_host_tracks;          // BUG-1720: support concurrent Rivals fire-pit parties
+static std::unordered_map<uint32_t, uint8_t> g_party_host_peers;  // Pass 2 #320 P1 #5: peer mask per relayed party track
 static std::unordered_map<uint32_t, uint32_t> g_party_local_tracks; // BUG-1779 (VIS-17): guest host_track -> local_track
 static uint32_t g_party_own;                                      // guest: a party music track its own game plays
 
-static void party_send(uint8_t kind, uint32_t track, uint32_t sound, float x, float y, float z);
+static void party_send(uint8_t kind, uint32_t track, uint32_t sound, float x, float y, float z, uint8_t peer_mask = 0xFFu);
 static void party_stop_local();
 static void host_emit_party_stops()
 {
     // BUG-1779 (VIS-17 / TRIBE-19): Emit kind-8 stops for active host fire-pit parties BEFORE clearing on kWorldChange.
     if (!g_party_host_tracks.empty() && g_ok && g_party_fix && C.sess && C.sess->connected() && is_host()) {
         auto tracks = std::move(g_party_host_tracks);
+        auto peers = std::move(g_party_host_peers);
         g_party_host_tracks.clear();
-        for (uint32_t track : tracks)
-            party_send(8, track, 0, 0, 0, 0);
+        g_party_host_peers.clear();
+        for (uint32_t track : tracks) {
+            auto it = peers.find(track);
+            uint8_t mask = (it != peers.end()) ? it->second : 0xFFu;
+            if (mask)
+                party_send(8, track, 0, 0, 0, 0, mask);
+        }
     } else {
         g_party_host_tracks.clear();
+        g_party_host_peers.clear();
     }
 }
 
@@ -1163,26 +1204,29 @@ LIFECYCLE_STATE(
         g_max_hp_refresh_at = 0;
         g_last_drawn_anim.clear();
         host_emit_theme_stops();
+        g_theme_host_local_slots = 0;
         host_emit_party_stops();
         party_stop_local();
         g_party_own = 0;
     },
     []() -> size_t {
         return g_air_last.size() + g_member_anim_out.size() + g_sent_max_hp.size() + g_last_drawn_anim.size() +
-               g_party_host_tracks.size() + g_party_local_tracks.size();
+               g_party_host_tracks.size() + g_party_host_peers.size() + g_party_local_tracks.size();
     });
 
-// BUG-2030: Silence upbeat Tribal theme, fire-pit party, and social performance music on Tribal defeat.
+// BUG-2030 + Pass 2 #303 P2 #2: Silence upbeat Tribal theme (including Host-local slots), fire-pit party, and social music.
 void defeat_audio_host_stop()
 {
-    if (g_theme_host_slots && o_ThemeStop && game::mode_id() == modes::kTribe) {
+    uint32_t stop_slots = g_theme_host_slots | g_theme_host_local_slots;
+    if (stop_slots && o_ThemeStop && game::mode_id() == modes::kTribe) {
         if (void* mgr = theme_mgr()) {
             callguard::Hold theme_relaying(g_theme_relaying);
             for (uint8_t slot = 1; slot < 24; slot++)
-                if (g_theme_host_slots & (1u << slot))
+                if (stop_slots & (1u << slot))
                     o_ThemeStop(mgr, slot);
         }
     }
+    g_theme_host_local_slots = 0;
     if (!g_party_host_tracks.empty() && o_StopAudio) {
         callguard::Hold party_relaying(g_party_relaying);
         for (uint32_t track : g_party_host_tracks)
@@ -1214,17 +1258,23 @@ static bool party_host() { return g_ok && g_party_fix && C.sess && is_host() && 
 bool g_party_stop_fix = true;
 COOP_FIX("tribe.party_stop", "BUG-0890", g_party_stop_fix, "tribe: the end of the dance music reaches the guest also when the host or the guest is not in Tribe at that moment");
 uint32_t g_party_stops_outside; // stops sent or taken outside Tribe (tests)
-static void party_send(uint8_t kind, uint32_t track, uint32_t sound, float x, float y, float z)
+static void party_send(uint8_t kind, uint32_t track, uint32_t sound, float x, float y, float z, uint8_t peer_mask)
 {
+    if (!peer_mask || !C.sess)
+        return;
     net::Writer w;
     w.u8(kind); w.u32(track);
     if (kind == 7) {
         w.u32(sound); w.f32(x); w.f32(y); w.f32(z);
     }
+    bool sent_any = false;
     for (auto& p : C.sess->players())
-        if (p.id != 0)
+        if (p.id != 0 && p.id < 8u && (peer_mask & (1u << p.id))) {
             anim_send(p.id, w, true);
-    g_anim.party_sent++;
+            sent_any = true;
+        }
+    if (sent_any)
+        g_anim.party_sent++;
 }
 static void SK_CDECL h_PlayProc(uint32_t sound, uint32_t track, float x, float y, float z)
 {
@@ -1232,9 +1282,19 @@ static void SK_CDECL h_PlayProc(uint32_t sound, uint32_t track, float x, float y
     if (sound != kPartyMusic || g_party_relaying || !g_ok)
         return;
     if (party_host()) {
-        if (g_party_host_tracks.size() < 16)
+        uint8_t online_mask = 0;
+        if (C.sess)
+            for (const auto& p : C.sess->players())
+                if (p.id > 0 && p.id < 8u)
+                    online_mask |= (uint8_t)(1u << p.id);
+        uint8_t owner = tribe_rivals::active() ? nearest_rivals_owner_at(x, y, z, 40.0f) : 0u;
+        uint8_t mask = tribe_logic::tribe_rivals_party_peer_mask(tribe_rivals::active(), owner, online_mask);
+        if (g_party_host_tracks.size() < 16) {
             g_party_host_tracks.insert(track);
-        party_send(7, track, sound, x, y, z);
+            g_party_host_peers[track] = mask;
+        }
+        if (mask)
+            party_send(7, track, sound, x, y, z, mask);
     } else if (is_guest()) {
         g_party_own = track;
     }
@@ -1245,11 +1305,17 @@ static void SK_CDECL h_StopAudio(uint32_t track, int how)
     if (!track || g_party_relaying || !g_ok)
         return;
     if (g_party_host_tracks.erase(track) > 0) {
-        if (party_host())
-            party_send(8, track, 0, 0, 0, 0);
-        else if (g_party_stop_fix && g_party_fix && C.sess && is_host()) { // BUG-0890: relayed before, stopped outside Tribe
-            party_send(8, track, 0, 0, 0, 0);
-            g_party_stops_outside++;
+        auto pit = g_party_host_peers.find(track);
+        uint8_t mask = (pit != g_party_host_peers.end()) ? pit->second : 0xFFu;
+        if (pit != g_party_host_peers.end())
+            g_party_host_peers.erase(pit);
+        if (mask) {
+            if (party_host())
+                party_send(8, track, 0, 0, 0, 0, mask);
+            else if (g_party_stop_fix && g_party_fix && C.sess && is_host()) { // BUG-0890: relayed before, stopped outside Tribe
+                party_send(8, track, 0, 0, 0, 0, mask);
+                g_party_stops_outside++;
+            }
         }
     } else if (track == g_party_own) {
         g_party_own = 0;

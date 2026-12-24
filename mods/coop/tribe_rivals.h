@@ -59,6 +59,10 @@ int32_t player_food(uint8_t pid);
 bool spend_player_food(uint8_t pid, int32_t cost);
 void sync_player_food(uint8_t pid);
 
+// Host: called when a Guest (pid 1..7) triggers an NPC gift/Fireworks/SocialBand decay timer on npc_tribe.
+// Isolated from Host's native npc_tribe+0x2CC timer so Guest actions never penalize Host.
+void note_guest_gift_decay(uint8_t pid, void* npc_tribe, float duration_sec);
+
 // Diagnostics and console subcommands (`coop.tribe rivals ...`).
 std::string status_summary();
 std::string debug_cmd(const std::vector<std::string>& args);

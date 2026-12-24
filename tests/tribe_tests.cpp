@@ -918,15 +918,15 @@ static void bug1775_to_1779_tribe_wave1b_fixes()
     CHECK(!should_sync_npc_rel_level(NpcRel::Neutral, NpcRel::Hostile, true, true)); // conquered tribe ignored
     CHECK(!should_sync_npc_rel_level(NpcRel::Conquered, NpcRel::Hostile, false, true)); // Conquered never overwritten
 
-    // BUG-1777 (TRIBE-08): Stock Spore tool buy costs, sell refunds, and tool names
+    // BUG-1777 (TRIBE-08) + Pass 2 #302 P1 #30: Stock Spore tool buy costs and 75% retail sell refunds
     for (int k = 1; k <= 6; k++) {
         CHECK(tribe_rivals::tool_buy_cost(k, false) == 25);
-        CHECK(tribe_rivals::tool_sell_refund(k) == 25);
+        CHECK(tribe_rivals::tool_sell_refund(k) == 18); // (25 - 0) * 0.75 = 18
         CHECK(tribe_rivals::tool_buy_cost(k, true) == 0);
     }
     for (int k = 7; k <= 9; k++) {
         CHECK(tribe_rivals::tool_buy_cost(k, false) == 20);
-        CHECK(tribe_rivals::tool_sell_refund(k) == 20);
+        CHECK(tribe_rivals::tool_sell_refund(k) == 15); // (20 - 0) * 0.75 = 15
         CHECK(tribe_rivals::tool_buy_cost(k, true) == 0);
     }
     CHECK(tribe_rivals::tool_buy_cost(10, false) == 0);
@@ -1503,9 +1503,10 @@ static void bug2038_to_2042_tribe_ui_gaps()
     CHECK(totem_segments_to_add(3, 8) == 2u); // hard-capped at 5 slots
     CHECK(totem_segments_to_add(5, 5) == 0u);
     CHECK(totem_segments_to_add(4, 2) == 0u);
+    // Pass 2 #302 P1 #22: 0x0575E6E1..3 are one-shot TRG_Upgrade cinematic flags, NOT Outfitter unlocks.
     CHECK(outfitter_flags_for_tier(0u) == 0x00u);
-    CHECK(outfitter_flags_for_tier(1u) == 0x07u);
-    CHECK(outfitter_flags_for_tier(3u) == 0x07u);
+    CHECK(outfitter_flags_for_tier(1u) == 0x00u);
+    CHECK(outfitter_flags_for_tier(3u) == 0x00u);
 
     // BUG-2041: Roster UI bit packing (activity 4-bit, in_combat 1-bit, is_baby 1-bit), baby %, card state, target rings
     {
@@ -1676,6 +1677,130 @@ static void wave2_tribe_fixes()
     CHECK(should_post_roster_card_clear(false, true, 1u, true, 1u, 0u));  // stale mUiState != want -> post
 }
 
+static void pass2_tribe_audit_fixes()
+{
+    using namespace tribe_logic;
+
+    // Pass 2 #278 P0 #1: Layout slot nearest-center lookup for mToolLayout slot reservation.
+    {
+        const std::vector<LayoutSlotPos> slots = {{0.f, 0.f, 0.f}, {10.f, 0.f, 0.f}, {0.f, 20.f, 0.f}};
+        CHECK(find_nearest_layout_slot(slots, 9.5f, 0.2f, 0.f) == 1);
+        CHECK(find_nearest_layout_slot(slots, 0.1f, 19.8f, 0.f) == 2);
+        CHECK(find_nearest_layout_slot(slots, 0.0f, 0.0f, 0.f) == 0);
+        CHECK(find_nearest_layout_slot({}, 0.f, 0.f, 0.f) == -1);
+    }
+
+    // Pass 2 #278 P0 #2: ScopedTribeLeader refcount restoration matrix and death-BT guard.
+    {
+        int a = 1, b = 2, c = 3;
+        // Normal unchanged exit (cur == next): write_prev and release_next, never release_prev.
+        auto p1 = decide_leader_swap_restore(&a, &b, &b, true);
+        CHECK(p1.write_prev && !p1.release_prev && p1.release_next);
+        // Normal unchanged exit when prev was nullptr (temporary fallback leader): restore nullptr & release_next.
+        auto p2 = decide_leader_swap_restore(nullptr, &b, &b, false);
+        CHECK(p2.write_prev && !p2.release_prev && p2.release_next);
+        // SetLeader(nullptr) ran inside scope (cur == nullptr): never double-release next!
+        auto p3 = decide_leader_swap_restore(&a, &b, nullptr, true);
+        CHECK(p3.write_prev && !p3.release_prev && !p3.release_next);
+        auto p4 = decide_leader_swap_restore(&a, &b, nullptr, false);
+        CHECK(!p4.write_prev && p4.release_prev && !p4.release_next);
+        auto p5 = decide_leader_swap_restore(nullptr, &b, nullptr, false);
+        CHECK(!p5.write_prev && !p5.release_prev && !p5.release_next);
+        // SetLeader(other) ran inside scope (cur == &c): leave &c intact, release held ref on prev, never release next.
+        auto p6 = decide_leader_swap_restore(&a, &b, &c, true);
+        CHECK(!p6.write_prev && p6.release_prev && !p6.release_next);
+
+        // Together co-chief BT swap skips dead/0-HP/KO/death-BT citizens.
+        CHECK(should_swap_together_chief_in_bt(true, false, false, false, 50.0f, false, 0x05524115u));
+        CHECK(!should_swap_together_chief_in_bt(true, false, false, true, 50.0f, false, 0x05524115u));
+        CHECK(!should_swap_together_chief_in_bt(true, false, false, false, 0.0f, false, 0x05524115u));
+        CHECK(!should_swap_together_chief_in_bt(true, false, false, false, 50.0f, true, 0x05524115u));  // KO flag
+        CHECK(!should_swap_together_chief_in_bt(true, false, false, false, 50.0f, false, 0x04861814u)); // BT_CitizenDeath
+        CHECK(!should_swap_together_chief_in_bt(true, false, false, false, 50.0f, false, 0x05CA7FA7u)); // KO
+        CHECK(!should_swap_together_chief_in_bt(true, true, false, false, 50.0f, false, 0x05524115u));  // Rivals
+        CHECK(!should_swap_together_chief_in_bt(true, false, true, false, 50.0f, false, 0x05524115u));  // already leader
+        CHECK(!should_swap_together_chief_in_bt(false, false, false, false, 50.0f, false, 0x05524115u));
+    }
+
+    // Pass 2 #280 VA-P1-04: IWindow mFlags (+0x28) visibility bit 0.
+    {
+        CHECK(!window_flag_visible(0x00u));
+        CHECK(window_flag_visible(0x01u));
+        CHECK(window_flag_visible(0x00000105u));
+        CHECK(!window_flag_visible(0xFFFFFFFEu));
+    }
+
+    // Pass 2 #278 P1 #3 + #302 P2 #8: should_spoof_rivals_citizen_bt covers Fishing (1), Gathering (2), PickLeader,
+    // and strictly excludes Death (0x04861814) and KO (0x05CA7FA7).
+    {
+        CHECK(should_spoof_rivals_citizen_bt(1, 0u));           // Fishing
+        CHECK(should_spoof_rivals_citizen_bt(2, 0u));           // Gathering
+        CHECK(should_spoof_rivals_citizen_bt(0, 0xB5399D36u));  // PickLeader
+        CHECK(!should_spoof_rivals_citizen_bt(1, 0x04861814u)); // death BT never spoofed
+        CHECK(!should_spoof_rivals_citizen_bt(2, 0x05CA7FA7u)); // KO BT never spoofed
+        CHECK(!should_spoof_rivals_citizen_bt(4, 0u));          // normal walk not spoofed
+    }
+
+    // Pass 2 #278 P1 #7: Together Beastmaster animal merge preserves order and deduplicates.
+    {
+        int a1 = 1, a2 = 2, a3 = 3;
+        auto m = merge_together_beastmaster_animals({&a1, &a2, nullptr}, {&a2, &a3, nullptr, &a1});
+        CHECK(m.size() == 3u && m[0] == &a1 && m[1] == &a2 && m[2] == &a3);
+    }
+
+    // Pass 2 #302 P1 #29: Roster KO flag bit 6 and KO respawn progress fraction.
+    {
+        uint8_t fk = pack_roster_ui_flags(7, false, false, true);
+        CHECK(unpack_roster_activity(fk) == 7);
+        CHECK(!unpack_roster_is_baby(fk));
+        CHECK(unpack_roster_is_ko(fk));
+        uint8_t fn = pack_roster_ui_flags(7, false, false, false);
+        CHECK(!unpack_roster_is_ko(fn));
+        CHECK(std::fabs(chief_ko_progress_fraction(90.0f, 90.0f) - 0.0f) < 1e-5f);
+        CHECK(std::fabs(chief_ko_progress_fraction(45.0f, 90.0f) - 0.5f) < 1e-5f);
+        CHECK(std::fabs(chief_ko_progress_fraction(0.0f, 90.0f) - 1.0f) < 1e-5f);
+    }
+
+    // Pass 2 #302 P1 #31: Animal trap keeps owner through all 3 charges (states 2, 3, 4) and erases at >= 5 or unlisted.
+    {
+        CHECK(!should_erase_tribe_trap_owner(true, 2));
+        CHECK(!should_erase_tribe_trap_owner(true, 3));
+        CHECK(!should_erase_tribe_trap_owner(true, 4));
+        CHECK(should_erase_tribe_trap_owner(true, 5));
+        CHECK(should_erase_tribe_trap_owner(false, 2));
+    }
+
+    // Pass 2 #278 P2 #1: Building damaged state clears at retail 0.9f threshold and full repair sends reliably.
+    {
+        CHECK(!should_clear_building_damaged_state(1, 89.9f, 100.0f));
+        CHECK(should_clear_building_damaged_state(1, 90.0f, 100.0f));
+        CHECK(should_clear_building_damaged_state(1, 100.0f, 100.0f));
+        CHECK(!should_clear_building_damaged_state(0, 100.0f, 100.0f));
+        CHECK(!should_clear_building_damaged_state(1, 50.0f, 0.0f));
+        CHECK(is_building_full_repair_transition(80.0f, 100.0f, 100.0f));
+        CHECK(!is_building_full_repair_transition(100.0f, 100.0f, 100.0f));
+        CHECK(!is_building_full_repair_transition(60.0f, 85.0f, 100.0f));
+    }
+
+    // Pass 2 #302 P2 #6: Actual domesticated pen count (< 3) cap check.
+    {
+        CHECK(can_domesticate_with_pen_count(0));
+        CHECK(can_domesticate_with_pen_count(2));
+        CHECK(!can_domesticate_with_pen_count(3));
+        CHECK(!can_domesticate_with_pen_count(4));
+    }
+
+    // Pass 2 #320 P1 #5: Party campfire audio routing mask in Tribe Rivals vs Together.
+    {
+        const uint8_t online = (1u << 1) | (1u << 2) | (1u << 3);
+        CHECK(tribe_rivals_party_peer_mask(false, 0, online) == online);      // Together: broadcast to all guests
+        CHECK(tribe_rivals_party_peer_mask(true, 0, online) == 0u);           // Rivals Host campfire: do not relay
+        CHECK(tribe_rivals_party_peer_mask(true, 2, online) == (1u << 2));    // Rivals Guest 2: only Guest 2
+        CHECK(tribe_rivals_party_peer_mask(true, 4, online) == 0u);           // Offline Guest 4: none
+        CHECK(tribe_rivals_party_peer_mask(true, 0xFFu, online) == 0u);       // Unowned NPC campfire: none
+    }
+}
+
 int main(int argc, char** argv)
 {
     g_nofix = argc > 1 && !strcmp(argv[1], "--nofix");
@@ -1709,6 +1834,7 @@ int main(int argc, char** argv)
     bug2038_to_2042_tribe_ui_gaps();
     wave1_tribe_p0_fixes();
     wave2_tribe_fixes();
+    pass2_tribe_audit_fixes();
     if (g_fail) {
         printf("tribe_tests: %d FAILED\n", g_fail);
         return 1;
