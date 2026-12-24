@@ -12,15 +12,51 @@
 // act), not a message of its own.
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
+
+#ifndef WOBJ_PORTABLE_ONLY
 #include <functional>
 #include <string>
 
 #include "net/session.h"
 #include "sporekit.h"
+#endif
 
 namespace wobj {
 
+// Audit #316 #22: cap city_ornament relocation radius so decorations never teleport across planets/cities.
+constexpr float kCityOrnMaxRelocate = 60.f;
+
+inline bool city_ornament_relocate_ok(float dist_to_city)
+{
+    return std::isfinite(dist_to_city) && dist_to_city >= 0.f && dist_to_city <= kCityOrnMaxRelocate;
+}
+
+// Audit #316 P2 #6: pick a tree fruit slot for fruit_make(). Prefer an empty slot (already scale 0,
+// zero visual impact on hanging fruit); only if all valid slots are occupied, use slot 0 and flag
+// need_regrow so Tree_RegrowFruit restores its hanging fruit scale to 1.0f.
+inline int pick_fruit_drop_slot(uint32_t lo, uint32_t hi, bool& need_regrow)
+{
+    int nslots = 0;
+    uint32_t tmp = hi;
+    while (tmp) {
+        nslots += (int)(tmp & 1u);
+        tmp >>= 1;
+    }
+    nslots = std::clamp(nslots, 1, 32);
+    for (int s = 0; s < nslots; ++s) {
+        if ((lo & (1u << s)) == 0) {
+            need_regrow = false;
+            return s;
+        }
+    }
+    need_regrow = true;
+    return 0;
+}
+
+#ifndef WOBJ_PORTABLE_ONLY
 struct Ctx {
     net::Session* sess = nullptr;
     std::function<bool(uint8_t id, net::Vec3& pos)> player_pos; // host: where guest `id` is (false: not in the world)
@@ -45,5 +81,6 @@ void for_each_body(void (*row)(const char* key, const net::Vec3& p, void* u), vo
 // BUG-0617 (census): where a food bundle (noun 0x18C431C) is: "ground" (the bundle manager's ground container),
 // "carried" (a creature's or citizen's own container: *carrier set), "held" (another container: a food mat's ...)
 const char* bundle_holder(void* bundle, void** carrier);
+#endif
 
 } // namespace wobj

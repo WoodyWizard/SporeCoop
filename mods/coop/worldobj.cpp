@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <deque>
 #include <map>
 #include <set>
 #include <vector>
@@ -137,9 +138,89 @@ struct Kind {
     uint8_t extra_stages = 0;
     bool* extra_stages_fix = nullptr;
 };
+// Audit #319 #5: defer ALL synchronous noun/Havok/model/layout mutations out of D3D9 Present() onto
+// H->run_outside_frame with LiveRef / serial / world_epoch / mode validation.
+struct DeferredOp {
+    enum class Type : uint8_t {
+        FruitEat,
+        FruitPlace,
+        TreeApply,
+        TreeAct,
+        FruitMake,
+        OrnApply,
+        HerdApply,
+        ToolApply,
+        ToolPlace,
+        ToolAct,
+        ToolMake,
+        ToolBuy,
+        BundleApply,
+        BundleAct,
+        BundleMake,
+        CultPlace,
+        CornPlace,
+        CornApply,
+        CornMake,
+        CitizenPlace,
+        SpaceCitizenPlace,
+    } type{};
+    uint32_t gen = 0;
+    uint32_t epoch = 0;
+    uint32_t mode = 0;
+    game::LiveRef ref{};
+    net::Vec3 pos{};
+    net::Vec3 aux{};
+    uint32_t a = 0;
+    uint32_t b = 0;
+    uint32_t c = 0;
+    uint8_t from = 0;
+};
+static std::deque<DeferredOp> g_ops;
+static uint32_t g_op_gen = 0;
+static bool g_ops_queued = false;
+static constexpr size_t kMaxDeferredOps = 256;
+static void drain_ops_task(void*);
+
+static void enqueue_op(DeferredOp op)
+{
+    if (!H)
+        return;
+    op.gen = g_op_gen;
+    op.epoch = game::world_epoch();
+    op.mode = game::mode_id();
+    for (auto& existing : g_ops) {
+        if (existing.type == op.type && existing.gen == op.gen && existing.epoch == op.epoch &&
+            existing.mode == op.mode) {
+            if (op.ref && existing.ref.p == op.ref.p && existing.ref.serial == op.ref.serial) {
+                existing = op;
+                return;
+            }
+            if (!op.ref && net::dist(existing.pos, op.pos) < 0.25f && existing.a == op.a && existing.b == op.b &&
+                existing.from == op.from) {
+                existing = op;
+                return;
+            }
+        }
+    }
+    if (g_ops.size() >= kMaxDeferredOps)
+        g_ops.pop_front();
+    g_ops.push_back(op);
+    if (!g_ops_queued) {
+        g_ops_queued = true;
+        H->run_outside_frame(drain_ops_task, nullptr);
+    }
+}
+
+static bool orn_take(void* o);
+static void orn_collect(Items& out);
+
 static bool kind_on(const Kind& K) { return !K.fix || *K.fix; }
 static bool kind_in_stage(const Kind& K, uint8_t sb)
 {
+    // Audit #316 #20: isolate interactive_ornament in Creature Rivals so TierBoneCleanup & digs
+    // never globally wipe other rivals' part skeletons.
+    if (K.collect == orn_collect && creature_rivals::active())
+        return false;
     return wobj_corn::stage_active(K.stages, K.extra_stages, K.extra_stages_fix && *K.extra_stages_fix, sb);
 }
 constexpr uint32_t kGone = 0xFFFFFFFFu; // the state of an object the host's game no longer has
@@ -197,9 +278,17 @@ static void fruit_eat(void* o)
     thiscall<void>(a_FruitSetState, o, 5, 0); // what the eat node 0xD87590 does when the meal ends
 }
 static bool fruit_behind(uint32_t local, uint32_t host) { return fruit_done(host) && !fruit_done(local); }
-static void fruit_apply(const Item& l, uint32_t) { fruit_eat(l.p); }
+static void fruit_apply(const Item& l, uint32_t)
+{
+    if (game::LiveRef r = game::live_ref(l.p, kFruitNoun))
+        enqueue_op({DeferredOp::Type::FruitEat, 0, 0, 0, r});
+}
 static bool fruit_acted(uint32_t was, uint32_t now, uint32_t host) { return !fruit_done(was) && fruit_done(now) && !fruit_done(host); }
-static void fruit_act(const Item& o, uint32_t) { fruit_eat(o.p); }
+static void fruit_act(const Item& o, uint32_t)
+{
+    if (game::LiveRef r = game::live_ref(o.p, kFruitNoun))
+        enqueue_op({DeferredOp::Type::FruitEat, 0, 0, 0, r});
+}
 
 // ---------------------------------------------------------------- kind: tree (the fruit on the trees, BUG-0472)
 // cTreeData (not in the noun list, the flora's patches: docs/re/tribe.md trees) +0x10 position (the planet's:
@@ -247,28 +336,48 @@ static void tree_drop(void* t, uint32_t bits)
 // BUG-1661: sync both fruit removal (1 -> 0) and Refreshing Storm fruit regrowth (0 -> 1, restoring visual scale 1.0f).
 static uint32_t tree_mask(uint32_t s) { return s == kGone ? 0 : s; }
 static bool tree_behind(uint32_t local, uint32_t host) { return tree_mask(local) != tree_mask(host); }
-static void tree_apply(const Item& l, uint32_t host)
+static void tree_apply_now(void* t, uint32_t host)
 {
-    uint32_t lm = tree_mask(l.st), hm = tree_mask(host);
+    if (!is_tree(t))
+        return;
+    uint32_t lm = tree_mask(field<uint32_t>(t, 0x48)), hm = tree_mask(host);
     if (uint32_t drop = lm & ~hm)
-        tree_drop(l.p, drop);
-    if (uint32_t grow = hm & ~lm; grow && is_tree(l.p)) {
+        tree_drop(t, drop);
+    if (uint32_t grow = hm & ~lm; grow && is_tree(t)) {
         void* fl = a_FloraGet ? cdecl_call<void*>(a_FloraGet) : nullptr;
         if (fl && a_TreeRegrow) {
             // Temporarily set non-Host bits so native Tree_RegrowFruit (0x00B03310, thiscall on Flora*)
             // only regrows and restores scale=1.0f for bits in (hm & ~lm), then write exact Host mask.
-            uint32_t prev_lo = field<uint32_t>(l.p, 0x48);
-            field<uint32_t>(l.p, 0x48) = prev_lo | ~hm;
-            thiscall<void>(a_TreeRegrow, fl, l.p);
-            if (is_tree(l.p))
-                field<uint32_t>(l.p, 0x48) = (prev_lo | grow) & hm;
+            uint32_t prev_lo = field<uint32_t>(t, 0x48);
+            field<uint32_t>(t, 0x48) = prev_lo | ~hm;
+            thiscall<void>(a_TreeRegrow, fl, t);
+            if (is_tree(t))
+                field<uint32_t>(t, 0x48) = (prev_lo | grow) & hm;
         } else {
-            field<uint32_t>(l.p, 0x48) |= grow;
+            field<uint32_t>(t, 0x48) |= grow;
         }
     }
 }
+static void tree_apply(const Item& l, uint32_t host)
+{
+    DeferredOp op{};
+    op.type = DeferredOp::Type::TreeApply;
+    op.pos = l.pos;
+    op.a = host;
+    enqueue_op(op);
+}
 static bool tree_acted(uint32_t was, uint32_t now, uint32_t host) { return (tree_mask(was) & ~tree_mask(now) & tree_mask(host)) != 0; }
-static void tree_act(const Item& o, uint32_t now) { tree_drop(o.p, tree_mask(o.st) & ~tree_mask(now)); }
+static void tree_act(const Item& o, uint32_t now)
+{
+    uint32_t drop_bits = tree_mask(o.st) & ~tree_mask(now);
+    if (!drop_bits)
+        return;
+    DeferredOp op{};
+    op.type = DeferredOp::Type::TreeAct;
+    op.pos = o.pos;
+    op.a = drop_bits;
+    enqueue_op(op);
+}
 
 // BUG-0497 (0.7.9 L2): a fruit on the ground in the host's game lies at the same place in a guest's. Each game's
 // fruit roll their own way when they fall (the same drop from the same tree came to rest 13 m apart, lab lane 7,
@@ -280,16 +389,31 @@ static void tree_act(const Item& o, uint32_t now) { tree_drop(o.p, tree_mask(o.s
 // (Flora_DropFruit 0xB09AE0 checks it and 0xB09790 makes the falling cFruit from the free fruit) and the tree's
 // mask is put back as it was (no fruit lost from the tree), then the fruit is put at the host's place.
 static bool fruit_rest(uint32_t s) { return s == 1 || s == 2; } // falling or on the ground (not held, not hidden)
+static bool fruit_place_now(void* o, const net::Vec3& hp, uint32_t host_st)
+{
+    if (!fruit_rest(host_st) || !fruit_rest(fruit_state(o)))
+        return false;
+    return game::set_object_position(o, hp);
+}
 static bool fruit_place(const Item& l, const net::Vec3& hp, uint32_t host_st)
 {
     if (!fruit_rest(host_st) || !fruit_rest(fruit_state(l.p)))
         return false;
-    return game::set_object_position(l.p, hp);
+    game::LiveRef r = game::live_ref(l.p, kFruitNoun);
+    if (!r)
+        return false;
+    DeferredOp op{};
+    op.type = DeferredOp::Type::FruitPlace;
+    op.ref = r;
+    op.pos = hp;
+    op.a = host_st;
+    enqueue_op(op);
+    return true;
 }
 static void tree_collect(Items& out);
 static bool is_tree(void* t);
 static uint32_t g_fruit_made_drops, g_fruit_made_fail;
-static int fruit_make(const net::Vec3& pos, uint32_t host)
+static int fruit_make_now(const net::Vec3& pos, uint32_t host)
 {
     if (!fruit_rest(host) || !a_FloraGet || !a_DropFruit)
         return 0;
@@ -304,16 +428,23 @@ static int fruit_make(const net::Vec3& pos, uint32_t host)
     for (auto& t : trees) {
         if (net::dist(t.pos, pos) > 60.f || tried++ >= 4)
             break;
-        // slot 0 (every tree with fruit slots has it: DropFruit rejects a slot beyond the tree's count, 0xB05850):
-        // its bit set for the drop (a full tree has no free slot), the mask put back exactly right after, so the
-        // tree keeps the fruit it had (the hanging ones are drawn from the mask)
+        // Audit #316 P2 #6: prefer an empty slot (already scale 0, no visual damage to hanging fruit);
+        // only if all slots are full, drop slot 0 and restore its hanging fruit scale via Tree_RegrowFruit.
         uint32_t lo = field<uint32_t>(t.p, 0x48), hi = field<uint32_t>(t.p, 0x4C);
-        const int s = 0;
-        field<uint32_t>(t.p, 0x48) = lo | 1u;
+        bool need_regrow = false;
+        const int s = pick_fruit_drop_slot(lo, hi, need_regrow);
+        const uint32_t bit = 1u << s;
+        field<uint32_t>(t.p, 0x48) = lo | bit;
         void* f = thiscall<void*>(a_DropFruit, fl, t.p, s, 1);
         if (is_tree(t.p)) {
-            field<uint32_t>(t.p, 0x48) = lo;
-            field<uint32_t>(t.p, 0x4C) = hi;
+            if (need_regrow && a_TreeRegrow) {
+                field<uint32_t>(t.p, 0x48) = ~bit;
+                thiscall<void>(a_TreeRegrow, fl, t.p);
+            }
+            if (is_tree(t.p)) {
+                field<uint32_t>(t.p, 0x48) = lo;
+                field<uint32_t>(t.p, 0x4C) = hi;
+            }
         }
         if (!f)
             continue; // no slots, or no fruit to take (TakeFruitForDrop): the next tree
@@ -323,13 +454,25 @@ static int fruit_make(const net::Vec3& pos, uint32_t host)
                 g_fruit_made_fail++;
                 return 0;
             }
-            H->log(M, SK_INFO, "wobj: made the host's fruit at (%.1f %.1f %.1f) from tree slot %d", pos.x, pos.y, pos.z, s);
+            H->log(M, SK_INFO, "wobj: made the host's fruit at (%.1f %.1f %.1f) from tree slot %d (regrow=%d)",
+                   pos.x, pos.y, pos.z, s, (int)need_regrow);
             return 1;
         }
     }
     H->log(M, SK_INFO, "wobj: could not make the host's fruit at (%.1f %.1f %.1f): %zu trees, nearest %.1f m, %d tried", pos.x, pos.y,
            pos.z, trees.size(), nearest, tried);
     return 0;
+}
+static int fruit_make(const net::Vec3& pos, uint32_t host)
+{
+    if (!fruit_rest(host) || !a_FloraGet || !a_DropFruit)
+        return 0;
+    DeferredOp op{};
+    op.type = DeferredOp::Type::FruitMake;
+    op.pos = pos;
+    op.a = host;
+    enqueue_op(op);
+    return 1;
 }
 
 // ---------------------------------------------------------------- kind: interactive ornament (BUG-0459 / BUG-0473)
@@ -360,13 +503,73 @@ static void* reward_handler() // the listener of cCreatureModeStrategy that pays
             return *it;
     return nullptr;
 }
+// Audit #280 VA-P2-09: read-only lookup into CreatureStageRewardHandler::mMap (handler+0x08, EP1 0x00D46B20 /
+// 0x00D475E0) so orn_collect/orn_take never pin every planet ornament via AddRef or append duplicate mSlots.
+static std::set<std::pair<void*, uint32_t>> g_orn_no_reward;
+static uint32_t g_orn_cache_epoch = 0;
+
+static uint8_t* orn_reward_readonly(void* h, void* o, bool* in_map)
+{
+    if (in_map)
+        *in_map = false;
+    if (!h || !o || !skg::readable(h, 0x18) || !skg::readable(o, 0x260))
+        return nullptr;
+    uint8_t** buckets = field<uint8_t**>(h, 0x0C); // mMap + 0x04
+    uint32_t nbuckets = field<uint32_t>(h, 0x10);  // mMap + 0x08
+    if (!buckets || nbuckets == 0 || nbuckets > 65536 || !skg::readable(buckets, (size_t)nbuckets * sizeof(void*)))
+        return nullptr;
+    const uint32_t oid = field<uint32_t>(o, 0x24);
+    uint8_t* node = buckets[oid % nbuckets];
+    int steps = 0;
+    while (node && steps++ < 64 && skg::readable(node, 0x188)) {
+        if (field<uint32_t>(node, 0x00) == oid) {
+            if (in_map)
+                *in_map = true;
+            uint8_t* beg = field<uint8_t*>(node, 0x08);
+            uint8_t* end = field<uint8_t*>(node, 0x0C);
+            if (!beg || end < beg || (size_t)(end - beg) > 0x2C * 64 || !skg::readable(beg, (size_t)(end - beg)))
+                return nullptr;
+            for (uint8_t* r = beg; r + 0x2C <= end; r += 0x2C) {
+                uint32_t trig = field<uint32_t>(r, 0x0C);
+                if (trig == kOrnMsg || trig == 0xA07DDE8Fu)
+                    return r;
+            }
+            return nullptr;
+        }
+        node = field<uint8_t*>(node, 0x184);
+    }
+    return nullptr;
+}
+
 static uint8_t* orn_reward(void* o)
 {
     void* h = reward_handler();
     if (!h || !a_RewardFind || IsBadReadPtr(o, 0x260))
         return nullptr;
-    uint8_t* r = thiscall<uint8_t*>(a_RewardFind, h, kOrnMsg, o);
-    return r && !IsBadReadPtr(r, 0x2C) ? r : nullptr;
+    if (uint32_t ep = game::world_epoch(); ep != g_orn_cache_epoch) {
+        g_orn_cache_epoch = ep;
+        g_orn_no_reward.clear();
+    }
+    bool in_map = false;
+    uint8_t* r = orn_reward_readonly(h, o, &in_map);
+    if (in_map)
+        return r; // Already indexed in mMap: never re-enter GetTrigger (prevents duplicate mSlots & AddRef)
+    std::pair<void*, uint32_t> key{o, game::object_serial(o)};
+    if (g_orn_no_reward.count(key))
+        return nullptr;
+    if (field<uint8_t>(o, 0xA3) == 0) {
+        // Non-interactable ornament not in mMap: avoid pinning scenic rocks/decorations in RewardHandler.
+        if (g_orn_no_reward.size() < 4096)
+            g_orn_no_reward.insert(key);
+        return nullptr;
+    }
+    r = thiscall<uint8_t*>(a_RewardFind, h, kOrnMsg, o);
+    if (!r || IsBadReadPtr(r, 0x2C)) {
+        if (g_orn_no_reward.size() < 4096)
+            g_orn_no_reward.insert(key);
+        return nullptr;
+    }
+    return r;
 }
 static_assert(kGone == wobj_orn::kGone, "wobj_orn::kGone mismatch");
 static bool is_guest();
@@ -434,13 +637,24 @@ static void orn_fade(void* o) // BUG-1261: fade out and destroy (0.5 s delay + 3
     thiscall<void>(a_OrnFadeOut, o, 0.5f, true);
     g_orn_fades++;
 }
+static void orn_apply_state_now(void* o, uint32_t local_st, uint32_t remote)
+{
+    wobj_orn::Plan p = wobj_orn::apply_plan(local_st, remote, g_orn_fade_fix);
+    if (p.use)
+        orn_use(o);
+    if (p.fade)
+        orn_fade(o);
+}
 static void orn_apply_state(const Item& l, uint32_t remote)
 {
-    wobj_orn::Plan p = wobj_orn::apply_plan(l.st, remote, g_orn_fade_fix);
-    if (p.use)
-        orn_use(l.p);
-    if (p.fade)
-        orn_fade(l.p);
+    if (game::LiveRef r = game::live_ref(l.p, kOrnNoun)) {
+        DeferredOp op{};
+        op.type = DeferredOp::Type::OrnApply;
+        op.ref = r;
+        op.a = l.st;
+        op.b = remote;
+        enqueue_op(op);
+    }
 }
 // guest: kGone only when the host's list is trusted (review finding 6); a host gets kGone from a guest's act only for a
 // copy that faded on the guest (acted)
@@ -495,19 +709,32 @@ static void herd_collect(Items& out)
 }
 // host state: bit 0 herd +0x190, bit 1 nest +0x120 (BUG-1682 #5: bidirectional 0->1 and 1->0 revert).
 static bool herd_behind(uint32_t local, uint32_t host) { return host != kGone && ((local & 3u) != (host & 3u)); }
-static void herd_apply(const Item& l, uint32_t host)
+static void herd_apply_now(void* h, uint32_t local_st, uint32_t host)
 {
-    if ((host & 1) && !(l.st & 1)) {
+    if (!h || !game::listed(h, game::kHerdNoun) || IsBadReadPtr(h, 0x220))
+        return;
+    if ((host & 1) && !(local_st & 1)) {
         if (host & 2)
-            thiscall<void>(a_HerdSetExtinct, l.p); // both, as the species' extinction does
+            thiscall<void>(a_HerdSetExtinct, h); // both, as the species' extinction does
         else
-            thiscall<void>(a_HerdSetExtinctFlag, l.p, true);
-    } else if (!(host & 1) && (l.st & 1)) {
-        thiscall<void>(a_HerdSetExtinctFlag, l.p, false);
+            thiscall<void>(a_HerdSetExtinctFlag, h, true);
+    } else if (!(host & 1) && (local_st & 1)) {
+        thiscall<void>(a_HerdSetExtinctFlag, h, false);
     }
-    void* nest = field<void*>(l.p, 0x160);
+    void* nest = field<void*>(h, 0x160);
     if (nest && !IsBadReadPtr(nest, 0x130))
         field<uint8_t>(nest, 0x120) = (host & 2) ? 1 : 0;
+}
+static void herd_apply(const Item& l, uint32_t host)
+{
+    if (game::LiveRef r = game::live_ref(l.p, game::kHerdNoun)) {
+        DeferredOp op{};
+        op.type = DeferredOp::Type::HerdApply;
+        op.ref = r;
+        op.a = l.st;
+        op.b = host;
+        enqueue_op(op);
+    }
 }
 static bool herd_acted(uint32_t, uint32_t, uint32_t) { return false; }
 static void herd_act(const Item&, uint32_t) {}
@@ -696,26 +923,58 @@ static bool tool_behind(uint32_t local, uint32_t host)
         return true;
     return host != kGone && local != kGone && tool_yaw_delta(local, host) > 8;
 }
-static void tool_apply(const Item& l, uint32_t host)
+constexpr uint32_t kTribeToolNoun = 0x018C8F0Cu;
+static void tool_apply_now(void* t, const net::Vec3& pos, uint32_t local_st, uint32_t host)
 {
+    if (!t || !game::listed(t, kTribeToolNoun))
+        return;
     if (host == kGone) {
-        if (!tribe::remove_tool(l.p))
+        if (!tribe::remove_tool(t))
             return;
         g_tools_removed++;
-        H->log(M, SK_INFO, "wobj: removed a tribe tool type %u the host has not at (%.1f %.1f %.1f)", l.st & 0xFF, l.pos.x, l.pos.y, l.pos.z);
+        H->log(M, SK_INFO, "wobj: removed a tribe tool type %u the host has not at (%.1f %.1f %.1f)", local_st & 0xFF, pos.x, pos.y, pos.z);
         return;
     }
-    tool_apply_yaw(l.p, l.pos, host);
+    tool_apply_yaw(t, pos, host);
+}
+static void tool_apply(const Item& l, uint32_t host)
+{
+    if (game::LiveRef r = game::live_ref(l.p, kTribeToolNoun)) {
+        DeferredOp op{};
+        op.type = DeferredOp::Type::ToolApply;
+        op.ref = r;
+        op.pos = l.pos;
+        op.a = l.st;
+        op.b = host;
+        enqueue_op(op);
+    }
+}
+static bool tool_place_now(void* o, uint32_t id, const net::Vec3& hp, uint32_t local_st, uint32_t host_st)
+{
+    if ((local_st & 0xFFFFu) != (host_st & 0xFFFFu))
+        return false;
+    if (!game::set_object_position(o, hp))
+        return false;
+    record_tool_last_pos(o, id, hp);
+    tool_apply_yaw(o, hp, host_st);
+    return true;
 }
 static bool tool_place(const Item& l, const net::Vec3& hp, uint32_t host_st)
 {
-    // BUG-1662 (#1): relocate only matching tool type & tribe index, and apply Host yaw orientation.
+    // BUG-1662 (#1): relocate only matching tool type & tribe index, and apply Host yaw orientation outside frame.
     if ((l.st & 0xFFFFu) != (host_st & 0xFFFFu))
         return false;
-    if (!game::set_object_position(l.p, hp))
+    game::LiveRef r = game::live_ref(l.p, kTribeToolNoun);
+    if (!r)
         return false;
-    record_tool_last_pos(l.p, l.id, hp);
-    tool_apply_yaw(l.p, hp, host_st);
+    DeferredOp op{};
+    op.type = DeferredOp::Type::ToolPlace;
+    op.ref = r;
+    op.pos = hp;
+    op.a = l.st;
+    op.b = host_st;
+    op.c = l.id;
+    enqueue_op(op);
     return true;
 }
 static bool tool_acted(uint32_t was, uint32_t now, uint32_t host)
@@ -726,17 +985,23 @@ static bool tool_acted(uint32_t was, uint32_t now, uint32_t host)
 }
 static void tool_act(const Item& o, uint32_t now)
 {
-    if (now != kGone)
-        tool_apply_yaw(o.p, o.pos, now);
+    if (now == kGone)
+        return;
+    if (game::LiveRef r = game::live_ref(o.p, kTribeToolNoun)) {
+        DeferredOp op{};
+        op.type = DeferredOp::Type::ToolAct;
+        op.ref = r;
+        op.pos = o.pos;
+        op.a = now;
+        enqueue_op(op);
+    }
 }
 // 1 made, 0 failed (a try), -1 not now (no try counted)
-static int tool_make(const net::Vec3& pos, uint32_t host)
+static int tool_make_now(const net::Vec3& pos, uint32_t host)
 {
     int type = (int)(host & 0xFF), ix = (int)(host >> 8 & 0xFF);
     if (host == kGone || type < 1 || type > 10)
         return 0;
-    // this game's tribe has one of the type elsewhere (its own, to be removed, or one the palette drags:
-    // a guest's purchase on its way to the host): one per type, as the palette keeps it
     int has = tribe::has_tool_type(ix, type);
     if (has != 0)
         return -1; // (-1: no such tribe here yet)
@@ -750,6 +1015,20 @@ static int tool_make(const net::Vec3& pos, uint32_t host)
     if (t)
         H->log(M, SK_INFO, "wobj: made the host's tribe tool type %d (tribe %d) at (%.1f %.1f %.1f)", type, ix, pos.x, pos.y, pos.z);
     return t ? 1 : 0;
+}
+static int tool_make(const net::Vec3& pos, uint32_t host)
+{
+    int type = (int)(host & 0xFF), ix = (int)(host >> 8 & 0xFF);
+    if (host == kGone || type < 1 || type > 10)
+        return 0;
+    if (tribe::has_tool_type(ix, type) != 0)
+        return -1;
+    DeferredOp op{};
+    op.type = DeferredOp::Type::ToolMake;
+    op.pos = pos;
+    op.a = host;
+    enqueue_op(op);
+    return 1;
 }
 static void send_act(int k, uint32_t id, const net::Vec3& pos, uint32_t now);
 static int tool_kind();
@@ -786,10 +1065,9 @@ static bool tool_own(const Item& l, double now)
     }
     return true;
 }
-// host: a guest's purchase or planner move/rotate
-static void tool_buy(uint8_t from, const net::Vec3& pos, uint32_t st)
+// host: a guest's purchase or planner move/rotate (deferred outside frame via DeferredOp::ToolBuy)
+static void tool_buy_now(uint8_t from, const net::Vec3& pos, uint32_t st)
 {
-    g_tool_buys_rx++;
     if (!(st & kToolPlayer))
         return;
     int type = (int)(st & 0xFF);
@@ -877,6 +1155,21 @@ static void tool_buy(uint8_t from, const net::Vec3& pos, uint32_t st)
         g_tool_buys_done++;
         H->log(M, SK_INFO, "wobj: player %u bought a tribe tool type %u at (%.1f %.1f %.1f): placed here too", from, st & 0xFF, pos.x, pos.y, pos.z);
     }
+}
+static void tool_buy(uint8_t from, const net::Vec3& pos, uint32_t st)
+{
+    g_tool_buys_rx++;
+    if (!(st & kToolPlayer))
+        return;
+    int type = (int)(st & 0xFF);
+    if (type < 1 || type > 10 || !std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z))
+        return;
+    DeferredOp op{};
+    op.type = DeferredOp::Type::ToolBuy;
+    op.from = from;
+    op.pos = pos;
+    op.a = st;
+    enqueue_op(op);
 }
 
 // ---------------------------------------------------------------- kind: game bundle (BUG-0548, 0.7.9 L2)
@@ -1027,6 +1320,22 @@ static bool bundle_behind(uint32_t local, uint32_t host)
 {
     return host == kGone || std::fabs(bundle_amt(local) - bundle_amt(host)) > 0.25f;
 }
+static void bundle_apply_now(void* b, uint32_t cls, uint32_t host)
+{
+    if (carried_left_alone(cls)) {
+        if (host == kGone)
+            g_bundles_left_alone++;
+        return;
+    }
+    if (host == kGone) {
+        bundle_remove(b);
+        return;
+    }
+    float ha = bundle_amt(host);
+    if (ha > 0.f && game::listed(b, kBundleNoun) && !IsBadReadPtr(b, 0x138) &&
+        !IsBadWritePtr((uint8_t*)b + 0x134, 4))
+        field<float>(b, 0x134) = ha;
+}
 static void bundle_apply(const Item& l, uint32_t host)
 {
     if (carried_left_alone(l.cls)) {
@@ -1034,14 +1343,14 @@ static void bundle_apply(const Item& l, uint32_t host)
             g_bundles_left_alone++;
         return;
     }
-    if (host == kGone) {
-        bundle_remove(l.p);
-        return;
+    if (game::LiveRef r = game::live_ref(l.p, kBundleNoun)) {
+        DeferredOp op{};
+        op.type = DeferredOp::Type::BundleApply;
+        op.ref = r;
+        op.a = l.cls;
+        op.b = host;
+        enqueue_op(op);
     }
-    float ha = bundle_amt(host);
-    if (ha > 0.f && game::listed(l.p, kBundleNoun) && !IsBadReadPtr(l.p, 0x138) &&
-        !IsBadWritePtr((uint8_t*)l.p + 0x134, 4))
-        field<float>(l.p, 0x134) = ha;
 }
 static bool bundle_acted(uint32_t was, uint32_t now, uint32_t host)
 {
@@ -1050,18 +1359,31 @@ static bool bundle_acted(uint32_t was, uint32_t now, uint32_t host)
     float na = bundle_amt(now), wa = bundle_amt(was), ha = bundle_amt(host);
     return now != kGone && host != kGone && na + 0.25f < wa && na + 0.25f < ha;
 }
+static void bundle_act_now(void* b, uint32_t cls, uint32_t now)
+{
+    if (cls & kBundleCarried)
+        return;
+    if (now == kGone) {
+        bundle_remove(b); // a player of the guest's game took it from the ground
+        return;
+    }
+    float na = bundle_amt(now);
+    if (na > 0.f && game::listed(b, kBundleNoun) && !IsBadReadPtr(b, 0x138) &&
+        na < field<float>(b, 0x134) && !IsBadWritePtr((uint8_t*)b + 0x134, 4))
+        field<float>(b, 0x134) = na;
+}
 static void bundle_act(const Item& o, uint32_t now)
 {
     if (o.cls & kBundleCarried)
         return;
-    if (now == kGone) {
-        bundle_remove(o.p); // a player of the guest's game took it from the ground
-        return;
+    if (game::LiveRef r = game::live_ref(o.p, kBundleNoun)) {
+        DeferredOp op{};
+        op.type = DeferredOp::Type::BundleAct;
+        op.ref = r;
+        op.a = o.cls;
+        op.b = now;
+        enqueue_op(op);
     }
-    float na = bundle_amt(now);
-    if (na > 0.f && game::listed(o.p, kBundleNoun) && !IsBadReadPtr(o.p, 0x138) &&
-        na < field<float>(o.p, 0x134) && !IsBadWritePtr((uint8_t*)o.p + 0x134, 4))
-        field<float>(o.p, 0x134) = na;
 }
 // guest: a bundle its own creature carries stays (its member's own load: the host gets the food through the shared food)
 // BUG-0617 (docs/re/tribe.md#tribe-carried-bundles): a guest's copy of a carried bundle is carried by the guest's copy of
@@ -1086,7 +1408,7 @@ static bool bundle_own(const Item& l, double)
     return carried_left_alone(l.cls);
 }
 static float bundle_tol(uint32_t cls) { return (cls & kBundleCarried) ? kCarriedTol : 3.f; }
-static int bundle_make(const net::Vec3& pos, uint32_t host, uint32_t cls, const net::Vec3& aux)
+static int bundle_make_now(const net::Vec3& pos, uint32_t host, uint32_t cls, const net::Vec3& aux)
 {
     if (host == kGone || !a_CreateBundles || !bundle_mgr())
         return 0;
@@ -1135,6 +1457,27 @@ static int bundle_make(const net::Vec3& pos, uint32_t host, uint32_t cls, const 
            amt, cls & 0xFF, pos.x, pos.y, pos.z);
     return 1;
 }
+static int bundle_make(const net::Vec3& pos, uint32_t host, uint32_t cls, const net::Vec3& aux)
+{
+    if (host == kGone || !a_CreateBundles || !bundle_mgr())
+        return 0;
+    if (carried_left_alone(cls)) {
+        g_bundles_left_alone++;
+        return 0;
+    }
+    float amt;
+    memcpy(&amt, &host, 4);
+    if (!std::isfinite(amt) || amt <= 0.f || amt > 1000.f)
+        return 0;
+    DeferredOp op{};
+    op.type = DeferredOp::Type::BundleMake;
+    op.pos = pos;
+    op.aux = aux;
+    op.a = host;
+    op.b = cls;
+    enqueue_op(op);
+    return 1;
+}
 
 // ---------------------------------------------------------------- kind: cultural target (BUG-0540, 0.7.9 L2b)
 // cCulturalTarget (noun 0x3D5C325): the points of a city its religious attackers aim at. The city setup 0xBE7D40
@@ -1147,7 +1490,19 @@ static int bundle_make(const net::Vec3& pos, uint32_t host, uint32_t cls, const 
 constexpr uint32_t kCultTargetNoun = 0x03D5C325;
 static uint32_t cult_state(void*) { return 0; }
 static void cult_collect(Items& out) { collect_noun(kCultTargetNoun, out, cult_state); }
-static bool cult_place(const Item& l, const net::Vec3& hp, uint32_t) { return game::set_object_position(l.p, hp); }
+static bool cult_place_now(void* o, const net::Vec3& hp) { return game::set_object_position(o, hp); }
+static bool cult_place(const Item& l, const net::Vec3& hp, uint32_t)
+{
+    game::LiveRef r = game::live_ref(l.p, kCultTargetNoun);
+    if (!r)
+        return false;
+    DeferredOp op{};
+    op.type = DeferredOp::Type::CultPlace;
+    op.ref = r;
+    op.pos = hp;
+    enqueue_op(op);
+    return true;
+}
 
 // ---------------------------------------------------------------- kind: city ornament (BUG-0541, 0.7.9 L2b)
 // A city's decorations (noun 0x18C88E4, the model instance 0x2AE5BA7 at obj +0x228, its group at +0x22C): the city
@@ -1169,7 +1524,8 @@ static bool cult_place(const Item& l, const net::Vec3& hp, uint32_t) { return ga
 constexpr uint32_t kOrnamentNoun = wobj_corn::kOrnamentNoun, kCityOrnModel = wobj_corn::kCityOrnModel;
 static uintptr_t a_PlanetModelGet, a_PlanetUpAt, a_CityDecorate, a_LayoutClear, a_VecErase;
 constexpr uint32_t kCityNounW = 0x018C43E8;
-constexpr uintptr_t kCityDecor = 0x308, kCityLayout = 0x4B4;
+// Audit #316 #19: cCity::mDecorationsLayout is at +0x450 (0x4B4 was mTurretsLayout!).
+constexpr uintptr_t kCityDecor = 0x308, kCityLayout = 0x450;
 static uint32_t g_corn_sets, g_corn_removed, g_corn_models;
 // BUG-1456: city_ornament was Space-only and left the decoration model variant (+0x22C: lamp post, tree planter,
 // fountain, brazier) per game. On: city_ornament runs in Civ as well and updates a bound decoration's model variant
@@ -1181,11 +1537,17 @@ static uint32_t corn_state(void* o) { return wobj_corn::encode_state(field<uint3
 static bool corn_take(void* o) { return !IsBadReadPtr(o, 0x230) && field<uint32_t>(o, 0x228) == kCityOrnModel; }
 static uint32_t corn_class(void* o) { return field<uint32_t>(o, 0x22C); }
 static void corn_collect(Items& out) { collect_noun(kOrnamentNoun, out, corn_state, corn_take, corn_class); }
-static bool corn_place(const Item& l, const net::Vec3& hp, uint32_t)
+static void* decor_city(void* o);
+static bool corn_place_now(void* o, const net::Vec3& hp)
 {
-    if (!corn_take(l.p) || game::noun_id(l.p) != kOrnamentNoun)
+    if (!corn_take(o) || game::noun_id(o) != kOrnamentNoun)
         return false;
-    void* sp = (uint8_t*)l.p + 0x70; // the spatial interface (0xBD97B0 / 0xFF96B0)
+    // Audit #316 #22: never relocate a decoration more than kCityOrnMaxRelocate (60 m) away from its owning city.
+    void* c = decor_city(o);
+    net::Vec3 cp{};
+    if (!c || !game::object_position(c, cp) || !city_ornament_relocate_ok(net::dist(cp, hp)))
+        return false;
+    void* sp = (uint8_t*)o + 0x70; // the spatial interface (0xBD97B0 / 0xFF96B0)
     float p[3] = {hp.x, hp.y, hp.z};
     vcall<void>(sp, 0x38 / 4, (void*)p);
     void* pm = a_PlanetModelGet && a_PlanetUpAt ? cdecl_call<void*>(a_PlanetModelGet) : nullptr;
@@ -1194,6 +1556,26 @@ static bool corn_place(const Item& l, const net::Vec3& hp, uint32_t)
         void* qr = thiscall<void*>(a_PlanetUpAt, pm, (void*)q, (void*)p);
         vcall<void>(sp, 0x3C / 4, qr ? qr : (void*)q);
     }
+    return true;
+}
+static bool corn_place(const Item& l, const net::Vec3& hp, uint32_t)
+{
+    if (!corn_take(l.p) || game::noun_id(l.p) != kOrnamentNoun)
+        return false;
+    // Validate 60 m city ownership synchronously so guest_tick does not bind out-of-range ornaments,
+    // then run the spatial SetPosition/SetOrientation mutation outside Present().
+    void* c = decor_city(l.p);
+    net::Vec3 cp{};
+    if (!c || !game::object_position(c, cp) || !city_ornament_relocate_ok(net::dist(cp, hp)))
+        return false;
+    game::LiveRef r = game::live_ref(l.p, kOrnamentNoun);
+    if (!r)
+        return false;
+    DeferredOp op{};
+    op.type = DeferredOp::Type::CornPlace;
+    op.ref = r;
+    op.pos = hp;
+    enqueue_op(op);
     return true;
 }
 static std::vector<void*> cities()
@@ -1226,30 +1608,40 @@ static void* decor_city(void* o)
     return nullptr;
 }
 static bool corn_behind(uint32_t local, uint32_t host) { return wobj_corn::behind(local, host, g_civ_corn_fix); }
-static void corn_apply(const Item& l, uint32_t host)
+static void corn_apply_now(void* o, uint32_t local_st, uint32_t host)
 {
-    if (!corn_take(l.p) || game::noun_id(l.p) != kOrnamentNoun)
+    if (!o || !game::listed(o, kOrnamentNoun) || !corn_take(o))
         return;
-    if (wobj_corn::should_set_model(l.st, host, g_civ_corn_fix)) {
-        field<uint32_t>(l.p, 0x22C) = host;
+    if (wobj_corn::should_set_model(local_st, host, g_civ_corn_fix)) {
+        field<uint32_t>(o, 0x22C) = host;
         uint32_t key[3];
         wobj_corn::model_key(host, key);
-        vcall<void>((uint8_t*)l.p + 0x70, 0x94 / 4, (const uint32_t*)key); // cSpatialObject::SetModelKey (0xC889A0)
+        vcall<void>((uint8_t*)o + 0x70, 0x94 / 4, (const uint32_t*)key); // cSpatialObject::SetModelKey (0xC889A0)
         g_corn_models++;
         return;
     }
     if (host != kGone || !a_LayoutClear || !a_VecErase)
         return;
-    void* c = decor_city(l.p);
+    void* c = decor_city(o);
     if (!c)
         return; // not a city's (left alone)
-    void* o = l.p;
     thiscall<void>(a_LayoutClear, (uint8_t*)c + kCityLayout, o);
     game::destroy_instance(o); // (the vector's reference keeps it until the erase)
     cdecl_call<int>(a_VecErase, (uint8_t*)c + kCityDecor, (void*)&o);
     g_corn_removed++;
 }
-static int corn_make(const net::Vec3& pos, uint32_t)
+static void corn_apply(const Item& l, uint32_t host)
+{
+    if (game::LiveRef r = game::live_ref(l.p, kOrnamentNoun)) {
+        DeferredOp op{};
+        op.type = DeferredOp::Type::CornApply;
+        op.ref = r;
+        op.a = l.st;
+        op.b = host;
+        enqueue_op(op);
+    }
+}
+static int corn_make_now(const net::Vec3& pos, uint32_t)
 {
     if (!a_CityDecorate)
         return 0;
@@ -1273,6 +1665,137 @@ static int corn_make(const net::Vec3& pos, uint32_t)
     g_corn_sets++;
     H->log(M, SK_INFO, "wobj: the city at %.0f m from the host's decoration at (%.1f %.1f %.1f) got its decorations", bd, pos.x, pos.y, pos.z);
     return 1;
+}
+static int corn_make(const net::Vec3& pos, uint32_t host)
+{
+    if (!a_CityDecorate)
+        return 0;
+    void* best = nullptr;
+    float bd = 120.f;
+    for (void* c : cities()) {
+        net::Vec3 cp;
+        if (game::object_position(c, cp) && net::dist(cp, pos) < bd) {
+            bd = net::dist(cp, pos);
+            best = c;
+        }
+    }
+    if (!best)
+        return 0;
+    void **b, **e;
+    if (!decor_ok(best, &b, &e))
+        return 0;
+    if (b != e)
+        return -1;
+    DeferredOp op{};
+    op.type = DeferredOp::Type::CornMake;
+    op.pos = pos;
+    op.a = host;
+    enqueue_op(op);
+    return 1;
+}
+
+static void citizen_place_now(void* o, const net::Vec3& hp);
+static void space_citizen_place_now(void* o, const net::Vec3& hp);
+
+static void drain_ops_task(void*)
+{
+    g_ops_queued = false;
+    std::deque<DeferredOp> todo;
+    todo.swap(g_ops);
+    const uint32_t cur_epoch = game::world_epoch();
+    const uint32_t cur_mode = game::mode_id();
+    for (const auto& op : todo) {
+        if (op.gen != g_op_gen || op.epoch != cur_epoch || op.mode != cur_mode)
+            continue;
+        switch (op.type) {
+        case DeferredOp::Type::FruitEat:
+            if (void* o = game::live(op.ref))
+                fruit_eat(o);
+            break;
+        case DeferredOp::Type::FruitPlace:
+            if (void* o = game::live(op.ref))
+                fruit_place_now(o, op.pos, op.a);
+            break;
+        case DeferredOp::Type::TreeApply:
+        case DeferredOp::Type::TreeAct: {
+            Items trees;
+            tree_collect(trees);
+            for (const auto& t : trees) {
+                if (net::dist(t.pos, op.pos) < 0.5f && is_tree(t.p)) {
+                    if (op.type == DeferredOp::Type::TreeApply)
+                        tree_apply_now(t.p, op.a);
+                    else
+                        tree_drop(t.p, op.a);
+                    break;
+                }
+            }
+            break;
+        }
+        case DeferredOp::Type::FruitMake:
+            fruit_make_now(op.pos, op.a);
+            break;
+        case DeferredOp::Type::OrnApply:
+            if (void* o = game::live(op.ref))
+                orn_apply_state_now(o, op.a, op.b);
+            break;
+        case DeferredOp::Type::HerdApply:
+            if (void* o = game::live(op.ref))
+                herd_apply_now(o, op.a, op.b);
+            break;
+        case DeferredOp::Type::ToolApply:
+            if (void* o = game::live(op.ref))
+                tool_apply_now(o, op.pos, op.a, op.b);
+            break;
+        case DeferredOp::Type::ToolPlace:
+            if (void* o = game::live(op.ref))
+                tool_place_now(o, op.c, op.pos, op.a, op.b);
+            break;
+        case DeferredOp::Type::ToolAct:
+            if (void* o = game::live(op.ref))
+                tool_apply_yaw(o, op.pos, op.a);
+            break;
+        case DeferredOp::Type::ToolMake:
+            tool_make_now(op.pos, op.a);
+            break;
+        case DeferredOp::Type::ToolBuy:
+            tool_buy_now(op.from, op.pos, op.a);
+            break;
+        case DeferredOp::Type::BundleApply:
+            if (void* o = game::live(op.ref))
+                bundle_apply_now(o, op.a, op.b);
+            break;
+        case DeferredOp::Type::BundleAct:
+            if (void* o = game::live(op.ref))
+                bundle_act_now(o, op.a, op.b);
+            break;
+        case DeferredOp::Type::BundleMake:
+            bundle_make_now(op.pos, op.a, op.b, op.aux);
+            break;
+        case DeferredOp::Type::CultPlace:
+            if (void* o = game::live(op.ref))
+                cult_place_now(o, op.pos);
+            break;
+        case DeferredOp::Type::CornPlace:
+            if (void* o = game::live(op.ref))
+                corn_place_now(o, op.pos);
+            break;
+        case DeferredOp::Type::CornApply:
+            if (void* o = game::live(op.ref))
+                corn_apply_now(o, op.a, op.b);
+            break;
+        case DeferredOp::Type::CornMake:
+            corn_make_now(op.pos, op.a);
+            break;
+        case DeferredOp::Type::CitizenPlace:
+            if (void* o = game::live(op.ref))
+                citizen_place_now(o, op.pos);
+            break;
+        case DeferredOp::Type::SpaceCitizenPlace:
+            if (void* o = game::live(op.ref))
+                space_citizen_place_now(o, op.pos);
+            break;
+        }
+    }
 }
 
 // ---------------------------------------------------------------- the table
@@ -1529,11 +2052,22 @@ static bool g_cit_rebind_fix = true;
 COOP_FIX("civ.citizen_rebind", "BUG-1221", g_cit_rebind_fix,
          "civ: after a load every city citizen near a guest finds its partner (nearest pairs, the guest's free citizen within 120 m moved there)");
 static uint32_t g_cit_relocs;
+static void citizen_place_now(void* o, const net::Vec3& hp)
+{
+    game::stop(o);
+    game::place(o, hp, game::orientation(o));
+    g_cit_relocs++;
+}
 static bool citizen_place(const Item& l, const net::Vec3& hp, uint32_t)
 {
-    game::stop(l.p);
-    game::place(l.p, hp, game::orientation(l.p));
-    g_cit_relocs++;
+    game::LiveRef r = game::live_ref(l.p, kCitizenNoun);
+    if (!r)
+        return false;
+    DeferredOp op{};
+    op.type = DeferredOp::Type::CitizenPlace;
+    op.ref = r;
+    op.pos = hp;
+    enqueue_op(op);
     return true;
 }
 
@@ -1584,10 +2118,21 @@ static void space_citizen_drive(const Item& l, const net::Vec3& hp, const net::V
 static bool g_space_cit_relocate_fix = true;
 COOP_FIX("space.citizen_relocate", "BUG-1210", g_space_cit_relocate_fix,
          "space: a host's colony citizen with no guest citizen near takes the guest's nearest free one (no citizen stands elsewhere)");
+static void space_citizen_place_now(void* o, const net::Vec3& hp)
+{
+    game::stop(o);
+    game::place(o, hp, game::orientation(o));
+}
 static bool space_citizen_place(const Item& l, const net::Vec3& hp, uint32_t)
 {
-    game::stop(l.p);
-    game::place(l.p, hp, game::orientation(l.p));
+    game::LiveRef r = game::live_ref(l.p, kCitizenNoun);
+    if (!r)
+        return false;
+    DeferredOp op{};
+    op.type = DeferredOp::Type::SpaceCitizenPlace;
+    op.ref = r;
+    op.pos = hp;
+    enqueue_op(op);
     return true;
 }
 static bool g_space_veh_fix = true;
@@ -1727,7 +2272,7 @@ static Kind g_kinds[] = {
     // (Space always; Civ while civ.city_ornament is on; one packet holds 56, 6 cities' sets)
     {.name = "city_ornament", .stages = kStSpace, .tol = 1.5f, .range = 2500.f, .max = 56,
      .collect = corn_collect, .behind = corn_behind, .apply = corn_apply, .acted = none_acted, .act = none_act,
-     .gone_acted = false, .drop_own = true, .make = corn_make, .place = corn_place, .relocate = 2500.f, .place_eps = 0.5f,
+     .gone_acted = false, .drop_own = true, .make = corn_make, .place = corn_place, .relocate = kCityOrnMaxRelocate, .place_eps = 0.5f,
      .extra_stages = kStCiv, .extra_stages_fix = &g_civ_corn_fix},
     // BUG-0485: the planet's spice nodes (static, the whole planet), the host's scale
     {.name = "node", .stages = kStCreature | kStTribe | kStCiv, .tol = 3.f, .range = 3000.f, .max = 48,
@@ -1803,6 +2348,9 @@ static Stat g_st[kKinds];
 
 static void guest_reset()
 {
+    ++g_op_gen;
+    g_ops.clear();
+    g_orn_no_reward.clear();
     g_tool_buys.clear();
     g_tool_base.clear();
     g_tool_last_pos.clear();

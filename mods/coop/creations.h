@@ -9,6 +9,8 @@
 #pragma once
 
 #include <cstdint>
+
+#ifndef CREATIONS_PORTABLE_ONLY
 #include <functional>
 #include <string>
 #include <vector>
@@ -16,9 +18,29 @@
 #include "net/dbpf.h"
 #include "net/session.h"
 #include "sporekit.h"
+#endif
 
 namespace creations {
 
+constexpr uint32_t kOutfitPartGroup = 0x40686000u; // Creature Outfitter / Tribal / Civ / Captain accessories
+
+// True if instance ID belongs to a session-ephemeral SporeCoop namespace (0x7A captain copy,
+// 0x7B species line / shadowed captain, 0x7C player creation copy, 0x7D host remap / design copy).
+inline constexpr bool is_ephemeral_instance(uint32_t inst)
+{
+    uint32_t hi = inst & 0xFF000000u;
+    return hi == 0x7A000000u || hi == 0x7B000000u || hi == 0x7C000000u || hi == 0x7D000000u;
+}
+
+// Pure decision helper for retiring a previously registered read-only DBPF package:
+// never Close/Release mid-stage while background baker/async reads can hold raw PFRecordRead::mpParent.
+inline constexpr bool dbpf_retire_fence_ready(bool in_menu, bool baker_busy, bool held, int ref_count,
+                                              double menu_idle_s, double min_grace_s = 5.0)
+{
+    return in_menu && !baker_busy && !held && ref_count == 1 && menu_idle_s >= min_grace_s;
+}
+
+#ifndef CREATIONS_PORTABLE_ONLY
 enum Kind : uint8_t { kCreature = 0, kCell = 1, kUfo = 2, kKinds = 3 };
 // BUG-0469: every kind of model this game can be asked to build for the mod, not only a player's
 // creation: a civ mirror vehicle or a building of a city, a host ship. (Kind stays the creations'
@@ -33,6 +55,7 @@ constexpr uint8_t kKindLibList = 13;     // WP-Q2 (BUG-0873, creations 1.3): sha
 constexpr uint8_t kKindLibPng = 14;      // WP-Q2 (BUG-0873, creations 1.3): shared creations library PNG card transfer
 constexpr uint8_t kKindPeerSpeciesAsk = 15; // bidirectional world species ask (host <-> guest, peer <-> peer)
 constexpr uint8_t kKindPeerSpecies = 16;    // bidirectional world species bundle (host <-> guest, peer <-> peer)
+
 using Key = dbpf::Key;
 
 struct Option {
@@ -100,6 +123,7 @@ void world_species_out(uint8_t peer, const std::vector<const std::vector<uint8_t
 bool world_species_busy(uint8_t peer); // host: true while paced world_species_out bundles are still draining for peer (BUG-1704)
 Key local_species(const Key& k); // guest: the host's key of a species -> the key its NPCs use here
 Key host_species(const Key& k);  // guest: ours -> the host's
+Key ephemeral_orig(const Key& k); // process-lifetime reverse map for any 0x7A/0x7B/0x7C/0x7D ephemeral key -> real non-ephemeral key
 
 // BUG-0469: the model a caller may build from `model` (docs/re/creations.md#creations-content-all-kinds):
 //  - kSame: this game has the model and every part / paint it names, build it from that key
@@ -185,5 +209,6 @@ std::string line_status();
 void flush_slot_cache(const std::string& host, const std::string& planet);
 void mount_slot_cache(const std::string& host, const std::string& planet);
 void unmount_slot_cache();
+#endif
 
 } // namespace creations

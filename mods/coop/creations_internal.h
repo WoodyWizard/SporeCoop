@@ -169,8 +169,10 @@ bool read_file_at(HANDLE f, uint64_t off, uint32_t n, std::vector<uint8_t>& buf)
 unsigned ensure_content(std::vector<dbpf::Record>& recs, ModelKind k, const std::string& whose);
 bool unpack(const std::vector<uint8_t>& d, Bundle& b);
 void drop_package(void* db);
+void note_ephemeral_orig(uint32_t eph_inst, const Key& orig);
 bool is_crt(const Key& k);
 constexpr uint32_t kPartDescGroup = 0x7C0DE5C1; // a part's description in a bundle (never registered)
+bool captain_package_held(void* db);
 bool captain_kind_on(uint8_t kind); // MSG_CREATION kind 10 / 11 with its switch on
 void captain_message(uint8_t kind, uint8_t owner, uint32_t id, const std::vector<uint8_t>& data);
 void captain_tick(double now);

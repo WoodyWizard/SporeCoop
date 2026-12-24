@@ -1,11 +1,20 @@
 // Native tests for the species line's portable part (species_line_core.h, WP-0 of docs/plan-0.7.16.md, BUG-1270): the
 // rules of each stage, what the host sends of a row, the wire / store format and the store record.
 // make test (built with AddressSanitizer).
+#include <cmath>
 #include <cstdio>
 #include <set>
 #include <string>
 #include <vector>
 
+#define CREATIONS_PORTABLE_ONLY
+#include "creations.h"
+#define OWN_CAPTAIN_PORTABLE_ONLY
+#include "own_captain.h"
+#define PARTS_PORTABLE_ONLY
+#include "parts.h"
+#define WOBJ_PORTABLE_ONLY
+#include "worldobj.h"
 #include "player_store.h"
 #include "species_line_core.h"
 
@@ -330,6 +339,117 @@ static void test_session_reg_cache_reset()
     CHECK(cache.needs_register(shared_missing));
 }
 
+static void test_ephemeral_keys_and_dbpf_retire_fence()
+{
+    printf("ephemeral keys, outfit group, and DBPF retirement fence (pass2)\n");
+    CHECK(creations::kOutfitPartGroup == 0x40686000u);
+    CHECK(creations::is_ephemeral_instance(0x7A000001u));
+    CHECK(creations::is_ephemeral_instance(0x7B123456u));
+    CHECK(creations::is_ephemeral_instance(0x7CABCDEFu));
+    CHECK(creations::is_ephemeral_instance(0x7D999999u));
+    CHECK(!creations::is_ephemeral_instance(0u));
+    CHECK(!creations::is_ephemeral_instance(0x06543210u));
+    CHECK(!creations::is_ephemeral_instance(0x79FFFFFFu));
+    CHECK(!creations::is_ephemeral_instance(0x7E000000u));
+
+    // DBPF retirement fence: never Close/Release mid-stage, while baker busy, held, refcount != 1, or before grace
+    CHECK(!creations::dbpf_retire_fence_ready(false, false, false, 1, 10.0));
+    CHECK(!creations::dbpf_retire_fence_ready(true, true, false, 1, 10.0));
+    CHECK(!creations::dbpf_retire_fence_ready(true, false, true, 1, 10.0));
+    CHECK(!creations::dbpf_retire_fence_ready(true, false, false, 2, 10.0));
+    CHECK(!creations::dbpf_retire_fence_ready(true, false, false, 0, 10.0));
+    CHECK(!creations::dbpf_retire_fence_ready(true, false, false, 1, 4.9));
+    CHECK(creations::dbpf_retire_fence_ready(true, false, false, 1, 5.0));
+    CHECK(creations::dbpf_retire_fence_ready(true, false, false, 1, 12.0));
+}
+
+static void test_own_captain_restore_rules()
+{
+    printf("own_captain save/session-end restore rules (pass2 #303 #1)\n");
+    uint32_t out = 0;
+    // Space Together: restore world orig when mine is active (non-ephemeral or ephemeral)
+    CHECK(own_captain::should_restore_captain_on_save_or_end(false, false, 0x06111111u, 0x06111111u, 0x06999999u,
+                                                             0x06111111u, out));
+    CHECK(out == 0x06999999u);
+    CHECK(own_captain::should_restore_captain_on_save_or_end(false, false, 0x7B123456u, 0x7B123456u, 0x06999999u,
+                                                             0x06222222u, out));
+    CHECK(out == 0x06999999u);
+    // Space Together with ephemeral key when orig is unknown/ephemeral falls back to real_own
+    CHECK(own_captain::should_restore_captain_on_save_or_end(false, false, 0x7C123456u, 0x7C123456u, 0x7D000001u,
+                                                             0x06222222u, out));
+    CHECK(out == 0x06222222u);
+
+    // Unified Space Rivals: keep non-ephemeral own captain across saves/session end
+    CHECK(!own_captain::should_restore_captain_on_save_or_end(true, false, 0x06222222u, 0x06222222u, 0x06999999u,
+                                                              0x06222222u, out));
+    // Unified Space Rivals: ALWAYS restore ephemeral 0x7B/0x7C/0x7D captain back to real_own before unmount/save!
+    CHECK(own_captain::should_restore_captain_on_save_or_end(true, false, 0x7B555555u, 0x7B555555u, 0x06999999u,
+                                                             0x06222222u, out));
+    CHECK(out == 0x06222222u);
+    CHECK(own_captain::should_restore_captain_on_save_or_end(true, false, 0x7C555555u, 0x7C555555u, 0x06999999u,
+                                                             0u, out));
+    CHECK(out == 0x06999999u);
+
+    // Separate own Space save: never touch real captain, still unshadow stray ephemeral key
+    CHECK(!own_captain::should_restore_captain_on_save_or_end(false, true, 0x06222222u, 0x06222222u, 0x06999999u,
+                                                              0x06222222u, out));
+    CHECK(own_captain::should_restore_captain_on_save_or_end(false, true, 0x7B555555u, 0x7B555555u, 0x06999999u,
+                                                             0x06222222u, out));
+    CHECK(out == 0x06222222u);
+}
+
+static void test_cell_creature_twins_and_wobj_helpers()
+{
+    printf("Cell->Creature twin parts, DNA carryover, city_ornament cap, fruit_make slots (pass2)\n");
+    std::vector<parts::Key> unl, lck;
+    parts::partition_cell_creature_twins(0u, unl, lck);
+    CHECK(unl.empty() && lck.size() == 12u);
+
+    // Eyes slot 11 unlocks all 3 eye twins; Jaw slot 2 unlocks Jaw twin
+    parts::partition_cell_creature_twins((1u << 11) | (1u << 2), unl, lck);
+    CHECK(unl.size() == 4u && lck.size() == 8u);
+    for (const auto& k : unl)
+        CHECK(k.second == parts::kCreaturePartGroup);
+
+    // Full Cell parts mask (bits 2..11) unlocks all 12 twins
+    uint32_t all_cell = 0;
+    for (int s = 2; s <= 11; ++s)
+        all_cell |= (1u << s);
+    parts::partition_cell_creature_twins(all_cell, unl, lck);
+    CHECK(unl.size() == 12u && lck.empty());
+
+    // Cell leftover DNA carryover
+    CHECK(parts::cell_carryover_dna(0) == 50);
+    CHECK(parts::cell_carryover_dna(-25) == 50);
+    CHECK(parts::cell_carryover_dna(75) == 125);
+
+    // Non-Rivals Cell->Creature DNA carryover policy (allows both lowering and raising DNA, skips Cell Rivals)
+    float dna_out = 0.f;
+    CHECK(!parts::should_apply_cell_carryover_dna(true, true, 0, 150.f, 75, dna_out));
+    CHECK(!parts::should_apply_cell_carryover_dna(false, false, 0, 150.f, 75, dna_out));
+    CHECK(!parts::should_apply_cell_carryover_dna(false, true, 1, 150.f, 75, dna_out));
+    CHECK(parts::should_apply_cell_carryover_dna(false, true, 0, 150.f, 75, dna_out) && dna_out == 75.f);
+    CHECK(parts::should_apply_cell_carryover_dna(false, true, 0, 50.f, 125, dna_out) && dna_out == 125.f);
+    CHECK(!parts::should_apply_cell_carryover_dna(false, true, 0, 100.2f, 100, dna_out));
+    CHECK(parts::should_apply_cell_carryover_dna(false, true, 0, 100.f, 999, dna_out) && dna_out == 500.f);
+    CHECK(parts::should_apply_cell_carryover_dna(false, true, 0, 100.f, 10, dna_out) && dna_out == 50.f);
+
+    // city_ornament 60 m relocate cap
+    CHECK(wobj::city_ornament_relocate_ok(0.f));
+    CHECK(wobj::city_ornament_relocate_ok(60.f));
+    CHECK(!wobj::city_ornament_relocate_ok(60.1f));
+    CHECK(!wobj::city_ornament_relocate_ok(2500.f));
+    CHECK(!wobj::city_ornament_relocate_ok(-1.f));
+    CHECK(!wobj::city_ornament_relocate_ok(NAN));
+
+    // fruit_make slot picker: prefer empty slot (no regrow); fallback to slot 0 + regrow when full
+    bool regrow = true;
+    CHECK(wobj::pick_fruit_drop_slot(0b0101u, 0b1111u, regrow) == 1 && !regrow);
+    CHECK(wobj::pick_fruit_drop_slot(0b0000u, 0b1111u, regrow) == 0 && !regrow);
+    CHECK(wobj::pick_fruit_drop_slot(0b1111u, 0b1111u, regrow) == 0 && regrow);
+    CHECK(wobj::pick_fruit_drop_slot(0b0001u, 0u, regrow) == 0 && regrow);
+}
+
 int main()
 {
     test_rules();
@@ -340,6 +460,9 @@ int main()
     test_creature_starter_filtering();
     test_store_reoffer_guard();
     test_session_reg_cache_reset();
+    test_ephemeral_keys_and_dbpf_retire_fence();
+    test_own_captain_restore_rules();
+    test_cell_creature_twins_and_wobj_helpers();
     if (g_fail) {
         printf("species_tests: %d FAILED\n", g_fail);
         return 1;

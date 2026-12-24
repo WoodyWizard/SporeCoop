@@ -52,6 +52,7 @@ struct K3 {
     uint32_t i = 0, t = 0, g = 0;
 };
 static K3 g_orig, g_mine;             // the world's captain, ours (instance 0: none set)
+static K3 g_save_prev, g_save_written; // exact key swapped out/in during save_start -> save_end
 static uint32_t g_epoch, g_world;     // the Space world they belong to
 static uint32_t g_note_world;         // world crc where g_adopted captain was last persisted
 static uint32_t g_note_remap_src;     // cached shadowed captain note instance -> unshadowed local key
@@ -83,6 +84,36 @@ static K3 unmap_host_captain(const K3& k)
         return k;
     creations::Key orig = creations::host_captain_orig({k.i, k.t, k.g});
     return {orig.instance, orig.type, orig.group};
+}
+
+creations::Key real_own_captain_for_shadow(const creations::Key& k)
+{
+    if (!k.instance || !creations::is_ephemeral_instance(k.instance))
+        return {};
+    if (g_note_remap_src && !creations::is_ephemeral_instance(g_note_remap_src) &&
+        g_note_remap_dst.instance == k.instance) {
+        return {g_note_remap_src, k.type ? k.type : g_note_remap_dst.type,
+                k.group ? k.group : g_note_remap_dst.group};
+    }
+    creations::Key orig = creations::ephemeral_orig(k);
+    if (orig.instance && !creations::is_ephemeral_instance(orig.instance))
+        return orig;
+    if (g_mine.i == k.instance) {
+        creations::Option mo = creations::mine(creations::kCreature);
+        if (!mo.from_host && mo.key.instance && !creations::is_ephemeral_instance(mo.key.instance))
+            return mo.key;
+    }
+    return {};
+}
+
+static uint32_t persistable_captain_inst(const K3& k)
+{
+    if (!k.i)
+        return 0;
+    if (!creations::is_ephemeral_instance(k.i))
+        return k.i;
+    creations::Key real = real_own_captain_for_shadow({k.i, k.t, k.g});
+    return real.instance && !creations::is_ephemeral_instance(real.instance) ? real.instance : 0u;
 }
 
 static bool guest() { return S && S->role() == net::Role::Client && S->connected() && !own_world::space_other(); }
@@ -170,13 +201,26 @@ static K3 wanted()
 // the world's captain back (session end, the switch turned off)
 static void put_back()
 {
-    // BUG-1786 (SPACE-19): only unified Space Rivals (spacerivals::active()) has an emigrated own empire;
-    // legacy F9 Rivals shares the host save and must still restore g_orig on save / session end.
-    // Never touch cEmpire+0xC4 while this guest is playing its own separate Space save.
-    uint8_t* e = g_mine.i && !spacerivals::active() && !own_world::space_other() ? empire() : nullptr;
-    if (e && same(at(e), g_mine) && g_orig.i && !is_remapped_host_key(g_orig)) {
-        write(e, g_orig);
-        g_puts++;
+    // BUG-1786 (SPACE-19) & audit #303 #1: in Space Together restore g_orig; in unified Space Rivals
+    // keep non-ephemeral own captains, but ALWAYS restore ephemeral (0x7A..0x7D) captain keys back to
+    // their real non-ephemeral My Creations key before creations::on_session_end (-46) drops g_line_pkgs.
+    uint8_t* e = empire();
+    if (e) {
+        const K3 cur = at(e);
+        const creations::Key real = real_own_captain_for_shadow({cur.i, cur.t, cur.g});
+        uint32_t target_i = 0;
+        if (should_restore_captain_on_save_or_end(spacerivals::active(), own_world::space_other(), cur.i, g_mine.i,
+                                                  g_orig.i, real.instance, target_i)) {
+            K3 dst = cur;
+            if (target_i == g_orig.i && g_orig.i)
+                dst = g_orig;
+            else if (target_i == real.instance && real.instance)
+                dst = {real.instance, real.type ? real.type : cur.t, real.group ? real.group : cur.g};
+            else
+                dst.i = target_i;
+            write(e, dst);
+            g_puts++;
+        }
     }
     g_mine = {};
     g_note_remap_src = 0;
@@ -223,9 +267,12 @@ void tick(double now)
     if (g_world == 0)
         g_world = modes::current_world();
     if (g_adopted && g_mine.i && g_world != 0 && g_note_world != g_world) {
-        creations::world_note_set("captain", g_world, g_mine.i);
-        g_note_world = g_world;
-        H->log(M, SK_INFO, "own captain: saved adopted guest captain %08X for world %08X (BUG-1475)", g_mine.i, g_world);
+        if (uint32_t save_i = persistable_captain_inst(g_mine)) {
+            creations::world_note_set("captain", g_world, save_i);
+            g_note_world = g_world;
+            H->log(M, SK_INFO, "own captain: saved adopted guest captain %08X for world %08X (BUG-1475)", save_i,
+                   g_world);
+        }
     }
     uint8_t* e = empire();
     if (!e)
@@ -273,14 +320,16 @@ void tick(double now)
                    g_orig.i);
         break;
     case captain::Own::kAdopt: // the game made a new captain for us (the outfitter): ours
-        if (cur_remapped || cur_is_host_cap)
-            break; // never adopt a host captain key (raw or 0x7D remapped) as our own
+        if (cur_remapped || cur_is_host_cap || creations::is_ephemeral_instance(cur.i))
+            break; // never adopt a host captain or ephemeral key as our own
         g_mine = cur;
         g_adopted = true;
         g_adopts++;
         if (g_world != 0) {
-            creations::world_note_set("captain", g_world, cur.i);
-            g_note_world = g_world;
+            if (uint32_t save_i = persistable_captain_inst(cur)) {
+                creations::world_note_set("captain", g_world, save_i);
+                g_note_world = g_world;
+            }
         }
         H->log(M, SK_INFO, "own captain: guest's edited captain %08X adopted and saved for world %08X (BUG-1475)", cur.i,
                g_world);
@@ -294,23 +343,37 @@ void tick(double now)
     }
 }
 
-// savestrip's save hooks (main thread): the world's captain for the save, ours after it
+// savestrip's save hooks (main thread): non-ephemeral captain for the save, ours after it
 static void save_start()
 {
-    if (spacerivals::active() || own_world::space_other()) // BUG-1786 (SPACE-19)
+    uint8_t* e = empire();
+    if (!e)
         return;
-    uint8_t* e = g_mine.i && g_orig.i && !is_remapped_host_key(g_orig) ? empire() : nullptr;
-    if (e && same(at(e), g_mine)) {
-        write(e, g_orig);
-        g_saving = true;
-        g_saves++;
-    }
+    const K3 cur = at(e);
+    const creations::Key real = real_own_captain_for_shadow({cur.i, cur.t, cur.g});
+    uint32_t target_i = 0;
+    if (!should_restore_captain_on_save_or_end(spacerivals::active(), own_world::space_other(), cur.i, g_mine.i,
+                                               g_orig.i, real.instance, target_i))
+        return;
+    K3 dst = cur;
+    if (target_i == g_orig.i && g_orig.i)
+        dst = g_orig;
+    else if (target_i == real.instance && real.instance)
+        dst = {real.instance, real.type ? real.type : cur.t, real.group ? real.group : cur.g};
+    else
+        dst.i = target_i;
+    g_save_prev = cur;
+    g_save_written = dst;
+    write(e, dst);
+    g_saving = true;
+    g_saves++;
 }
 static void save_end()
 {
     uint8_t* e = g_saving ? empire() : nullptr;
-    if (e && same(at(e), g_orig))
-        write(e, g_mine);
+    if (e && same(at(e), g_save_written))
+        write(e, g_save_prev);
+    g_save_prev = g_save_written = {};
     g_saving = false;
 }
 
@@ -318,6 +381,7 @@ static void on_session_end()
 {
     put_back();
     g_orig = {};
+    g_save_prev = g_save_written = {};
     g_orig_read = false;
     g_adopted = false;
     g_epoch = 0;

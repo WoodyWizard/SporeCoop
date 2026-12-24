@@ -19,6 +19,7 @@
 #include "lifecycle.h"
 #include "modes.h"
 #include "net/protocol.h"
+#include "own_progress.h"
 #include "sporekit_game.hpp"
 
 namespace coop_core {
@@ -580,9 +581,114 @@ static void cell_send(uint8_t kind, uint32_t world, uint32_t mask, bool to_host)
         C.sess->broadcast_reliable(net::MSG_PARTS, w);
 }
 
+// Audit #316 #8: preserve Guest's own Cell parts_mask & leftover Cell DNA across non-Rivals Cell->Creature
+// transitions (Cell Rivals carryover is handled exclusively by cell_rivals.cpp::CellCarryoverLedger).
+// Verified EP1 cCollectableItems::SetState4 / Lock (0x00596D70, thiscall(items, lo, hi) ret 8, prologue 56 8B F1 8D 44 24 08)
+// and cCollectableItems::ClearNewFlags (0x005942E0, thiscall(items) plain ret, prologue 8B 91 04 4D 00 00 8B 02).
+constexpr uintptr_t kCollectableSetState4VA = 0x00596D70u;
+constexpr uintptr_t kCollectableClearNewFlagsVA = 0x005942E0u;
+static bool g_cell_carry_valid = false;
+static bool g_cell_carry_own_mode = false;
+static uint32_t g_cell_carry_mask = 0;
+static int g_cell_carry_dna = 0;
+static uint32_t g_cell_carry_applied_epoch = 0;
+static bool g_cell_carry_queued = false;
+
+void snapshot_cell_transition()
+{
+    if (cellsync::rivals_active()) {
+        // Cell Rivals uses its own Host-authoritative CellCarryoverLedger (including post-Cell Winner Draft).
+        g_cell_carry_valid = false;
+        g_cell_carry_own_mode = false;
+        g_cell_carry_mask = 0;
+        g_cell_carry_dna = 0;
+        return;
+    }
+    if (!is_guest() || game::mode_id() != modes::kCell)
+        return;
+    int* st = cell_states();
+    if (!st)
+        return;
+    g_cell_carry_mask = cell_mask(st);
+    g_cell_carry_dna = cell_carryover_dna(cellsync::editor_budget());
+    g_cell_carry_own_mode = own_progress::active();
+    g_cell_carry_valid = true;
+}
+
+static void apply_cell_carryover_task(void*)
+{
+    g_cell_carry_queued = false;
+    if (cellsync::rivals_active()) {
+        g_cell_carry_valid = false;
+        return;
+    }
+    if (!g_cell_carry_valid || !is_guest() || game::mode_id() != modes::kCreature || !game::avatar())
+        return;
+    void* items = C.items ? C.items() : nullptr;
+    if (!items || !a_IsUnlocked || !a_UnlockPart)
+        return;
+    const uint32_t ep = game::world_epoch();
+    if (ep && ep == g_cell_carry_applied_epoch)
+        return;
+    std::vector<Key> to_unlock, to_lock;
+    partition_cell_creature_twins(g_cell_carry_mask, to_unlock, to_lock);
+    int unlocked = 0, locked = 0;
+    for (const Key& k : to_unlock) {
+        if (!thiscall<bool>(a_IsUnlocked, items, k.first, k.second)) {
+            thiscall<bool>(a_UnlockPart, items, k.first, k.second, 0);
+            unlocked++;
+        }
+    }
+    if (g_cell_carry_own_mode && H) {
+        uintptr_t lock_fn = H->rebase(kCollectableSetState4VA);
+        if (lock_fn && readable((const void*)lock_fn, 7)) {
+            const auto* b = (const uint8_t*)lock_fn;
+            if (b[0] == 0x56 && b[1] == 0x8B && b[2] == 0xF1 && b[3] == 0x8D) {
+                for (const Key& k : to_lock) {
+                    if (thiscall<bool>(a_IsUnlocked, items, k.first, k.second)) {
+                        thiscall<void>(lock_fn, items, k.first, k.second);
+                        locked++;
+                    }
+                }
+            }
+        }
+        // Apply leftover Cell DNA carryover on fresh Brain 0 Creature entry when Guest owns independent progress,
+        // matching both upward and downward deltas so Guest does not inherit Host's surplus.
+        float cur = game::dna();
+        float target = cur;
+        if (std::isfinite(cur) &&
+            should_apply_cell_carryover_dna(false, own_progress::active(), game::brain_level(), cur,
+                                            g_cell_carry_dna, target)) {
+            game::dna_set_raw(target);
+        }
+    }
+    if ((unlocked > 0 || locked > 0) && H) {
+        uintptr_t clr_fn = H->rebase(kCollectableClearNewFlagsVA);
+        if (clr_fn && readable((const void*)clr_fn, 8)) {
+            const auto* cb = (const uint8_t*)clr_fn;
+            if (cb[0] == 0x8B && cb[1] == 0x91 && cb[2] == 0x04 && cb[3] == 0x4D &&
+                cb[4] == 0x00 && cb[5] == 0x00 && cb[6] == 0x8B && cb[7] == 0x02) {
+                thiscall<void>(clr_fn, items);
+            }
+        }
+    }
+    g_cell_carry_applied_epoch = ep;
+    g_cell_carry_valid = false;
+    if (H && M)
+        H->log(M, SK_INFO,
+               "parts: applied Cell->Creature carryover (mask=%04X own=%d unlocked=%d locked=%d dna=%d)",
+               g_cell_carry_mask, (int)g_cell_carry_own_mode, unlocked, locked, g_cell_carry_dna);
+}
+
 static void cell_tick(double now)
 {
-    if (!g_cell_fix || cellsync::rivals_active() || !a_CellCollect || now - g_cell_last_poll < kPoll)
+    if (cellsync::rivals_active()) {
+        g_cell_carry_valid = false;
+        return;
+    }
+    if (is_guest())
+        snapshot_cell_transition();
+    if (!g_cell_fix || !a_CellCollect || now - g_cell_last_poll < kPoll)
         return;
     int* st = cell_states();
     uint32_t world = C.world ? C.world() : 0;
@@ -617,6 +723,9 @@ static void cell_tick(double now)
         return;
     if (uint32_t want = g_cell_host & ~mine)
         cell_queue(want, 0);
+    // Audit #316 #1: pause Cell kKindCellFound sends/retries while Host is away (in editor/loading) so retries are not burned.
+    if (coop_core::is_host_away())
+        return;
     uint32_t extra = 0;
     for (int i = 0; i < kCellParts; i++)
         if ((mine & ~g_cell_host & (1u << i)) && g_cell_tries[i] < kMaxTries)
@@ -658,6 +767,14 @@ void tick(double now)
 {
     if (C.sess && game::mode_id() == modes::kCell)
         cell_tick(now); // BUG-0467
+    if (C.sess && is_guest() && game::mode_id() == modes::kCreature && game::avatar() &&
+        g_cell_carry_valid && !g_cell_carry_queued &&
+        (!g_cell_carry_own_mode || own_progress::guest_synced() || !own_progress::active())) {
+        if (C.items && C.items()) {
+            g_cell_carry_queued = true;
+            H->run_outside_frame(apply_cell_carryover_task, nullptr);
+        }
+    }
     if (!g_fix || !C.sess || !a_IsUnlocked || !a_UnlockPart)
         return;
     if (game::mode_id() != modes::kCreature || !game::avatar() || now - g_last_poll < kPoll)
@@ -696,7 +813,15 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 mask |= 1u << k.first;
         if (is_host() && kind == kKindCellFound && from != 0) {
             g_cell_rx_found++;
-            if (world == 0 || world != (C.world ? C.world() : 0)) {
+            // Audit #316 #1: accept kKindCellFound while Host is in kCell OR temporarily in kEditor/kEdit
+            // for the active Cell stage world (matching kKindFound handling).
+            const uint32_t m = game::mode_id();
+            const bool ok_mode = (m == modes::kCell) || (m == modes::kEditor) || (m == modes::kEdit);
+            const uint32_t cur_world = C.world ? C.world() : 0;
+            const uint32_t stage_world = coop_core::current_stage_world();
+            const bool world_ok = (world != 0) && ((cur_world != 0 && world == cur_world) ||
+                                                   (stage_world != 0 && world == stage_world));
+            if (!ok_mode || !world_ok) {
                 g_stale++;
                 return;
             }
@@ -778,6 +903,11 @@ void on_session_end()
     g_cell_have = false;
     memset(g_cell_tries, 0, sizeof g_cell_tries);
     g_cell_last_full = g_cell_last_poll = g_cell_last_tx = -100;
+    g_cell_carry_valid = false;
+    g_cell_carry_own_mode = false;
+    g_cell_carry_mask = 0;
+    g_cell_carry_dna = 0;
+    g_cell_carry_applied_epoch = 0;
 }
 LIFECYCLE_HOOK("parts.session", lifecycle::kSessionEnd, -80, [](const lifecycle::Ctx&) { on_session_end(); }, true); // C2 (BUG-1141): end_session
 

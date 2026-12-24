@@ -15,7 +15,9 @@
 #include "share_logic.h"
 #include "space_ext.h"
 #include "space_rivals.h"
+#include "species_line.h"
 #include "species_line_core.h"
+#include "sui.h"
 #include "world_name.h"
 
 namespace creations {
@@ -59,7 +61,8 @@ constexpr uint8_t kAskDesign = 6, kOwnDesign = 7, kDesignNotOwn = 8;
 // the host's world owns is never the own one (a pinned one is ignored, an own creation under such
 // a key is used under its shared remapped key), and the co-op window offers "the world's own".
 
-uintptr_t a_GetDb, a_OpNew, a_DbCtor, a_RmPtr, a_SetSpecies, a_GetEmpire, a_SetSpacecraft, a_CellPreload;
+uintptr_t a_GetDb, a_OpNew, a_DbCtor, a_RmPtr, a_SetSpecies, a_GetEmpire, a_SetSpacecraft, a_CellPreload,
+    a_CreatureModeGet, a_BakeMgrGet;
 
 // ---- own creations (My Creations = EditorSaves.package) ----
 std::wstring g_es_path, g_dir; // EditorSaves.package and our folder next to it
@@ -279,8 +282,40 @@ static std::map<uint32_t, uint32_t> g_remap, g_unmap;   // guest: host instance 
 static unsigned g_own_out, g_own_in;
 static std::unordered_map<uint64_t, uint32_t> g_line_orig_to_shared; // (group<<32)|orig -> shared (BUG-1622)
 static std::map<uint32_t, void*> g_line_pkgs;                         // shared instance -> our line package
+static std::vector<void*> g_model_pkgs;                               // ensure_model kPrioModel packages (unmounted at session end)
+// Process-lifetime reverse map for session-ephemeral instances (0x7A/0x7B/0x7C/0x7D) -> real non-ephemeral Key.
+// Never cleared on session end so a later save after disconnect can still strip any residual ephemeral key.
+static std::map<uint32_t, Key> g_ephemeral_orig;
+static unsigned g_save_eph_stripped;
 constexpr size_t kPartDescCacheMax = 1024;
 static std::map<std::pair<uint32_t, uint32_t>, std::vector<uint8_t>> g_part_desc_cache; // (group, id) -> prop bytes
+
+void note_ephemeral_orig(uint32_t eph_inst, const Key& orig)
+{
+    if (!is_ephemeral_instance(eph_inst) || !orig.instance || is_ephemeral_instance(orig.instance))
+        return;
+    g_ephemeral_orig[eph_inst] = orig;
+}
+
+Key ephemeral_orig(const Key& k)
+{
+    if (!k.instance || !is_ephemeral_instance(k.instance))
+        return {};
+    if (auto it = g_ephemeral_orig.find(k.instance); it != g_ephemeral_orig.end()) {
+        const Key& o = it->second;
+        if (o.instance && !is_ephemeral_instance(o.instance))
+            return {o.instance, o.type ? o.type : k.type, o.group ? o.group : k.group};
+    }
+    if (auto it = g_unmap.find(k.instance);
+        it != g_unmap.end() && it->second && !is_ephemeral_instance(it->second)) {
+        return {it->second, k.type, k.group};
+    }
+    for (const auto& [ok, ap] : g_applied) {
+        if (ap.key.instance == k.instance && ap.orig.instance && !is_ephemeral_instance(ap.orig.instance))
+            return {ap.orig.instance, ap.orig.type ? ap.orig.type : k.type, ap.orig.group ? ap.orig.group : k.group};
+    }
+    return {};
+}
 
 // Patch big-endian self-instance ID at +0x14..+0x17 of pollen_metadata (0x030BDEE3) when remapping an instance.
 static void patch_meta_instance(dbpf::Record& r, uint32_t from_inst, uint32_t to_inst)
@@ -658,7 +693,12 @@ static double g_catalogue_ms;
 
 static bool is_part_group(uint32_t g)
 {
-    return g == kPartGroup || g == kCellPartGroup || g == kUfoPartGroup || g == 0x40636000;
+    return g == kPartGroup || g == kOutfitPartGroup || g == kCellPartGroup || g == kUfoPartGroup || g == 0x40636000u;
+}
+
+static bool model_has_part_group(ModelKind k, uint32_t g)
+{
+    return g == part_group(k) || (k == kMkCreature && g == kOutfitPartGroup);
 }
 
 bool read_file_at(HANDLE f, uint64_t off, uint32_t n, std::vector<uint8_t>& buf)
@@ -756,6 +796,48 @@ bool part_prop_bytes(uint32_t id, uint32_t group, std::vector<uint8_t>& out)
     return false;
 }
 
+// Verified EP1 EA::Thread::Mutex::Lock (0x00922440, thiscall(mutex, const uint32_t* timeout) ret 4)
+// and Unlock (0x00922500, thiscall(mutex) plain ret) for synchronizing cResourceManager +0x2C DB list access.
+constexpr uintptr_t kEaMutexLockVA = 0x00922440u;
+constexpr uintptr_t kEaMutexUnlockVA = 0x00922500u;
+
+class RmListLock {
+    void* mutex_ = nullptr;
+    uintptr_t unlock_ = 0;
+
+public:
+    explicit RmListLock(void* rm)
+    {
+        if (!H || !rm || !skg::readable(rm, 0x30))
+            return;
+        uint8_t* list = *(uint8_t**)((uint8_t*)rm + 0x2C);
+        if (!list || !skg::readable(list, 0x30))
+            return;
+        uintptr_t lock_fn = H->rebase(kEaMutexLockVA);
+        uintptr_t unlock_fn = H->rebase(kEaMutexUnlockVA);
+        if (!lock_fn || !unlock_fn || !skg::readable((const void*)lock_fn, 8) ||
+            !skg::readable((const void*)unlock_fn, 7))
+            return;
+        const auto* lb = (const uint8_t*)lock_fn;
+        const auto* ub = (const uint8_t*)unlock_fn;
+        if (lb[0] != 0x53 || lb[1] != 0x56 || lb[2] != 0x8B || lb[3] != 0xF1 ||
+            ub[0] != 0xFF || ub[1] != 0x49 || ub[2] != 0x20)
+            return;
+        void* m = list + 0x10;
+        const uint32_t kInfinite = 0xFFFFFFFFu;
+        skg::thiscall<int>(lock_fn, m, &kInfinite);
+        mutex_ = m;
+        unlock_ = unlock_fn;
+    }
+    ~RmListLock()
+    {
+        if (mutex_ && unlock_)
+            skg::thiscall<int>(unlock_, mutex_);
+    }
+    RmListLock(const RmListLock&) = delete;
+    RmListLock& operator=(const RmListLock&) = delete;
+};
+
 // every part of `group` this game has: the part props of the packages the resource manager searches
 // (its list RM+0x2C, highest priority first, as FindDatabase walks it: node {next, Database*}), the
 // first package with an id answers for it. Built once per session (the packages do not change).
@@ -772,15 +854,23 @@ static const std::vector<partprops::Part>& catalogue(uint32_t group)
     QueryPerformanceCounter(&f0);
     std::set<uint32_t> seen;
     unsigned files = 0, bad = 0;
-    void** head = *(void***)((uint8_t*)rm + 0x2C);
-    for (void** node = head ? (void**)*head : nullptr; node && files < 512; node = (void**)node[0]) {
-        if (IsBadReadPtr(node, 8))
-            break;
-        std::wstring path;
-        if (!file_location(node[1], path))
-            continue;
-        if (path.find(L"\\SporeCoop\\") != std::wstring::npos)
-            continue; // our own packages (received creations, model copies): no parts
+    std::vector<std::wstring> pkg_paths;
+    {
+        RmListLock lock(rm);
+        void** head = skg::readable(rm, 0x30) ? *(void***)((uint8_t*)rm + 0x2C) : nullptr;
+        for (void** node = (head && skg::readable(head, 4)) ? (void**)*head : nullptr;
+             node && pkg_paths.size() < 512; node = (void**)node[0]) {
+            if (IsBadReadPtr(node, 8))
+                break;
+            std::wstring path;
+            if (!file_location(node[1], path))
+                continue;
+            if (path.find(L"\\SporeCoop\\") != std::wstring::npos)
+                continue; // our own packages (received creations, model copies): no parts
+            pkg_paths.push_back(std::move(path));
+        }
+    }
+    for (const auto& path : pkg_paths) {
         files++;
         const PartFile& pf = part_file(path);
         std::vector<const dbpf::Entry*> want;
@@ -812,6 +902,15 @@ static const std::vector<partprops::Part>& catalogue(uint32_t group)
     return out;
 }
 
+static uint32_t outfit_part_fallback()
+{
+    for (const auto& p : catalogue(kOutfitPartGroup)) {
+        if (p.id && part_known(p.id, kOutfitPartGroup))
+            return p.id;
+    }
+    return 0;
+}
+
 // the descriptions of the parts the bundle's models use, from this game's part props (the sender has them)
 static void add_part_descs(const Key& key, std::vector<dbpf::Record>& recs)
 {
@@ -824,18 +923,22 @@ static void add_part_descs(const Key& key, std::vector<dbpf::Record>& recs)
                 group = mi.parts;
     if (!group)
         return;
-    std::set<uint32_t> ids;
+    std::vector<uint32_t> groups = {group};
+    if (group == kPartGroup)
+        groups.push_back(kOutfitPartGroup); // Audit #278 #33: also ship descriptions for Outfitter/Captain accessories
+    std::set<std::pair<uint32_t, uint32_t>> ids;
     for (auto& r : recs)
         if (r.key.type == kBem)
-            for (auto& ref : model_part_refs(r.data, group))
-                ids.insert(ref.id);
+            for (uint32_t g : groups)
+                for (auto& ref : model_part_refs(r.data, g))
+                    ids.insert({g, ref.id});
     size_t total = 0;
-    for (uint32_t id : ids) {
-        auto k = std::make_pair(group, id);
+    for (const auto& [g, id] : ids) {
+        auto k = std::make_pair(g, id);
         auto it = g_part_desc_cache.find(k);
         if (it == g_part_desc_cache.end()) {
             std::vector<uint8_t> d;
-            if (!part_prop_bytes(id, group, d) || d.size() > 16384)
+            if (!part_prop_bytes(id, g, d) || d.size() > 16384)
                 d.clear();
             while (g_part_desc_cache.size() >= kPartDescCacheMax)
                 g_part_desc_cache.erase(g_part_desc_cache.begin());
@@ -906,14 +1009,18 @@ static uint32_t lookalike_of(uint32_t id, uint32_t group, const std::vector<uint
 std::vector<uint32_t> unknown_part_ids(const std::vector<dbpf::Record>& recs, ModelKind k)
 {
     std::vector<uint32_t> out;
-    uint32_t group = part_group(k);
+    std::vector<uint32_t> groups = {part_group(k)};
+    if (k == kMkCreature)
+        groups.push_back(kOutfitPartGroup); // Audit #278 #33: also validate Outfitter/Captain accessories
     for (auto& r : recs) {
         if (r.key.type != kBem)
             continue;
-        for (auto& ref : model_part_refs(r.data, group)) {
-            bool unknown = !part_known(ref.id, group);
-            if (unknown && std::find(out.begin(), out.end(), ref.id) == out.end())
-                out.push_back(ref.id);
+        for (uint32_t g : groups) {
+            for (auto& ref : model_part_refs(r.data, g)) {
+                bool unknown = !part_known(ref.id, g);
+                if (unknown && std::find(out.begin(), out.end(), ref.id) == out.end())
+                    out.push_back(ref.id);
+            }
         }
     }
     return out;
@@ -972,7 +1079,6 @@ static unsigned substitute_parts(std::vector<dbpf::Record>& recs, ModelKind k, c
                                  const std::map<uint32_t, std::vector<uint8_t>>* descs = nullptr)
 {
     (void)whose;
-    uint32_t group = part_group(k);
     unsigned n = 0, fb = 0;
     for (auto& r : recs) {
         if (r.key.type != kBem)
@@ -987,27 +1093,27 @@ static unsigned substitute_parts(std::vector<dbpf::Record>& recs, ModelKind k, c
                 break;
             uint32_t bg = model_paint::read_u32_le(bem.blocks.data() + off);
             uint32_t bid = model_paint::read_u32_le(bem.blocks.data() + off + 4);
-            if (bg != group || !bid || part_known(bid, group))
+            if (!model_has_part_group(k, bg) || !bid || part_known(bid, bg))
                 continue;
             int fe = fe_count(bid);
             uint32_t sub = 0;
             if (descs) { // BUG-0559: the sender's description of the part
                 auto d = descs->find(bid);
                 if (d != descs->end()) {
-                    uint32_t s = lookalike_of(bid, group, d->second);
-                    if (s && part_known(s, group)) {
+                    uint32_t s = lookalike_of(bid, bg, d->second);
+                    if (s && part_known(s, bg)) {
                         sub = s;
                         g_lookalikes++;
                     }
                 }
             }
-            if (!sub && k == kMkCreature) { // the Creepy & Cute table first (creature parts)
+            if (!sub && bg == kPartGroup) { // the Creepy & Cute table first (creature parts)
                 uint32_t s = substitute_of(bid);
                 if (s && part_known(s, kPartGroup))
                     sub = s;
             }
             if (!sub) {
-                uint32_t s = part_fallback(k, fe);
+                uint32_t s = (bg == kOutfitPartGroup) ? outfit_part_fallback() : part_fallback(k, fe);
                 if (s) {
                     sub = s;
                     fb++;
@@ -1254,15 +1360,17 @@ static void align_species_data(std::vector<dbpf::Record>& recs, ModelKind k, con
 {
     if (k != kMkCreature)
         return;
-    std::map<uint32_t, uint32_t> parts;       // the bem's part ids: before -> after
+    std::map<std::pair<uint32_t, uint32_t>, uint32_t> parts; // (group, before_id) -> after_id
     std::vector<std::pair<std::array<uint32_t, 3>, std::array<uint32_t, 3>>> paints; // the three effects
     for (size_t i = 0; i < recs.size() && i < before.size(); i++) {
         if (recs[i].key.type != kBem || before[i].key.type != kBem)
             continue;
-        auto a = model_part_refs(before[i].data, kPartGroup), b = model_part_refs(recs[i].data, kPartGroup);
-        for (size_t j = 0; j < a.size() && j < b.size(); j++)
-            if (a[j].at == b[j].at && a[j].id != b[j].id)
-                parts[a[j].id] = b[j].id;
+        for (uint32_t grp : {kPartGroup, kOutfitPartGroup}) {
+            auto a = model_part_refs(before[i].data, grp), b = model_part_refs(recs[i].data, grp);
+            for (size_t j = 0; j < a.size() && j < b.size(); j++)
+                if (a[j].at == b[j].at && a[j].id != b[j].id)
+                    parts[{grp, a[j].id}] = b[j].id;
+        }
         uint32_t e0[3] = {}, e1[3] = {};
         size_t at[3], len[3];
         if (model_effects(before[i].data, e0, at, len) && model_effects(recs[i].data, e1, at, len) &&
@@ -1327,11 +1435,21 @@ static void align_species_data(std::vector<dbpf::Record>& recs, ModelKind k, con
             }
         }
         size_t scan_from = cd_ok ? cd.tail_off : 0;
+        auto match_cd_group = [](const std::vector<uint8_t>& buf, size_t off) -> uint32_t {
+            if (buf[off] == 0x00 && buf[off + 1] == 0x60 && buf[off + 3] == 0x40) {
+                if (buf[off + 2] == 0x62)
+                    return kPartGroup;
+                if (buf[off + 2] == 0x68)
+                    return kOutfitPartGroup;
+            }
+            return 0;
+        };
         for (size_t i = scan_from; i + 8 <= d.size(); i++) {
-            if (d[i] != 0x00 || d[i + 1] != 0x60 || d[i + 2] != 0x62 || d[i + 3] != 0x40)
+            uint32_t grp = match_cd_group(d, i);
+            if (!grp)
                 continue;
             uint32_t id = model_paint::read_u32_le(d.data() + i + 4);
-            auto p = parts.find(id);
+            auto p = parts.find({grp, id});
             if (p != parts.end()) {
                 model_paint::put_u32_le(d.data() + i + 4, p->second);
                 n++;
@@ -1339,12 +1457,14 @@ static void align_species_data(std::vector<dbpf::Record>& recs, ModelKind k, con
         }
         // a part id it names that this game still lacks: the record goes (the game makes its own)
         uint32_t missing = 0;
-        for (size_t i = scan_from; i + 8 <= d.size() && !missing; i++)
-            if (d[i] == 0x00 && d[i + 1] == 0x60 && d[i + 2] == 0x62 && d[i + 3] == 0x40) {
+        for (size_t i = scan_from; i + 8 <= d.size() && !missing; i++) {
+            uint32_t grp = match_cd_group(d, i);
+            if (grp) {
                 uint32_t id = model_paint::read_u32_le(d.data() + i + 4);
-                if (id && std::find(unknown.begin(), unknown.end(), id) != unknown.end() && !part_known(id, kPartGroup))
+                if (id && std::find(unknown.begin(), unknown.end(), id) != unknown.end() && !part_known(id, grp))
                     missing = id;
             }
+        }
         if (missing) {
             g_species_data_dropped++;
             H->log(M, SK_INFO, "creations: %s: its species data names part %08X this game does not have: left out "
@@ -1397,9 +1517,21 @@ unsigned ensure_content(std::vector<dbpf::Record>& recs, ModelKind k, const std:
     // dereference PropManager directly at 0x0046C82A without calling EditorRigblock::Load.
     std::vector<uint32_t> remaining = unknown_part_ids(recs, k);
     if (!remaining.empty() && k == kMkCreature && gamefixes::rigblock_part_guard_active()) {
-        uint32_t group = part_group(k);
         std::vector<uint32_t> unguarded;
         for (uint32_t id : remaining) {
+            uint32_t group = kPartGroup;
+            for (const auto& r : recs) {
+                if (r.key.type != kBem)
+                    continue;
+                for (const auto& ref : model_part_refs(r.data, kOutfitPartGroup)) {
+                    if (ref.id == id && !part_known(id, kOutfitPartGroup)) {
+                        group = kOutfitPartGroup;
+                        break;
+                    }
+                }
+                if (group == kOutfitPartGroup)
+                    break;
+            }
             if (runtime_part_substitute(id, group) != 0)
                 H->log(M, SK_INFO,
                        "creations: %s: part %08X (group %08X) could not be patched in-place; will substitute at bake time (BUG-1616)",
@@ -1433,6 +1565,8 @@ uint32_t runtime_part_substitute(uint32_t id, uint32_t group)
         if (uint32_t s = substitute_of(id); s && part_known(s, kPartGroup))
             return s;
     }
+    if (group == kOutfitPartGroup)
+        return outfit_part_fallback();
     ModelKind mk = kMkCreature;
     if (group == kCellPartGroup)
         mk = kMkCell;
@@ -1837,32 +1971,69 @@ struct Closing {
 };
 static std::vector<Closing> g_closing;
 static bool g_close_queued;
+static double g_menu_idle_since = -1.0;
 static unsigned g_pkgs_closed, g_pkgs_close_kept, g_pkg_renames;
-static bool package_held(void* db); // (below: g_pkgs, g_applied, g_world_pkgs)
-// our last reference to a package nobody uses: closed and released (true), or left as it is (false)
-static bool release_package(void* db)
+static bool package_held(void* db); // (below: g_pkgs, g_applied, g_world_pkgs, g_species_db, g_model_pkgs, captain)
+
+static bool baker_busy()
 {
-    if (!db || package_held(db) || vcall<int>(db, 0x10 / 4) != 1) // GetRefCount: someone else still holds it
+    if (!a_BakeMgrGet)
+        return true; // fail safe when IBakeManager::Get is unavailable
+    void* bm = cdecl_call<void*>(a_BakeMgrGet);
+    if (!bm || !skg::readable(bm, 0x2D0))
         return false;
-    vcall<bool>(db, 0x1C / 4);            // Close
-    vcall<int>((uint8_t*)db + 4, 1);      // Release -> 0: the deleting dtor
+    // Verified EP1 IBakeManager vt+0x28 (0x00416EA0) returns active (+0x259/+0x2C4) + queued (+0xC8) bake count.
+    if (void* vt = *(void**)bm; vt && skg::readable((uint8_t*)vt + 0x28, 4))
+        return vcall<int>(bm, 0x28 / 4) > 0;
+    return *(const uint8_t*)((const uint8_t*)bm + 0x259) != 0 ||
+           *(const uint8_t*)((const uint8_t*)bm + 0x2C4) != 0;
+}
+
+// Immediate close/release ONLY for a DBPF that failed Open/RegisterDatabase before any worker thread could see it.
+static bool release_unexposed_package(void* db)
+{
+    if (!db || package_held(db) || vcall<int>(db, 0x10 / 4) != 1)
+        return false;
+    vcall<bool>(db, 0x1C / 4);       // Close
+    vcall<int>((uint8_t*)db + 4, 1); // Release -> 0: deleting dtor
     g_pkgs_closed++;
     return true;
 }
+
+// Safe retirement of a previously registered read-only DBPF: never Close/Release mid-stage while
+// SPEditorBaker or GetResourceAsync can hold raw PFRecordRead::mpParent without AddRef (audit #319 #2).
+static bool release_retired_package(void* db, double menu_idle_s)
+{
+    if (!db)
+        return false;
+    const bool in_menu = game::mode_id() == modes::kMenu;
+    const bool held = package_held(db);
+    const int refs = vcall<int>(db, 0x10 / 4);
+    if (!dbpf_retire_fence_ready(in_menu, baker_busy(), held, refs, menu_idle_s))
+        return false;
+    vcall<bool>(db, 0x1C / 4);       // Close
+    vcall<int>((uint8_t*)db + 4, 1); // Release -> 0: deleting dtor
+    g_pkgs_closed++;
+    return true;
+}
+
 static void close_run(void*)
 {
     g_close_queued = false;
     double now = H->time_seconds();
+    if (game::mode_id() != modes::kMenu || baker_busy()) {
+        g_menu_idle_since = -1.0;
+        return;
+    }
+    if (g_menu_idle_since < 0.0)
+        g_menu_idle_since = now;
+    const double menu_idle_s = now - g_menu_idle_since;
     for (auto it = g_closing.begin(); it != g_closing.end();) {
         if (now < it->at) {
             ++it;
             continue;
         }
-        if (release_package(it->db) || ++it->tries >= 10) {
-            if (it->tries >= 10) {
-                g_pkgs_close_kept++;
-                H->log(M, SK_WARN, "creations: a dropped package %p is still held by the game: kept open (BUG-0996)", it->db);
-            }
+        if (release_retired_package(it->db, menu_idle_s)) {
             it = g_closing.erase(it);
         } else {
             it->at = now + kCloseAfter;
@@ -1872,7 +2043,13 @@ static void close_run(void*)
 }
 static void close_tick(double now)
 {
-    if (g_close_queued || g_closing.empty())
+    if (game::mode_id() != modes::kMenu || baker_busy()) {
+        g_menu_idle_since = -1.0;
+        return;
+    }
+    if (g_menu_idle_since < 0.0)
+        g_menu_idle_since = now;
+    if (g_close_queued || g_closing.empty() || now - g_menu_idle_since < 5.0)
         return;
     for (auto& c : g_closing)
         if (now >= c.at) {
@@ -1897,13 +2074,18 @@ static void* register_package(const std::wstring& path, int priority)
     if (!vcall<bool>(db, 0x18 / 4, 1, 6, false)) { // Open(read, default, not lazy)
         g_last_error = "Open failed";
         if (g_pkg_close_fix)
-            release_package(db); // BUG-0996 (only ours: nobody else saw it)
+            release_unexposed_package(db); // BUG-0996 (never registered: nobody else saw it)
         return nullptr;
     }
-    if (!vcall<bool>(rm, 0x50 / 4, true, db, priority)) { // RegisterDatabase
+    bool ok = false;
+    {
+        RmListLock lock(rm); // Audit #319 #2: serialize RegisterDatabase scan/insert with RM+0x2C mutex
+        ok = vcall<bool>(rm, 0x50 / 4, true, db, priority);
+    }
+    if (!ok) {
         g_last_error = "RegisterDatabase failed";
         if (g_pkg_close_fix)
-            release_package(db); // BUG-0996
+            release_unexposed_package(db); // BUG-0996 (not registered: nobody else saw it)
         return nullptr;
     }
     g_registered++;
@@ -1913,8 +2095,10 @@ static void* register_package(const std::wstring& path, int priority)
 static void unregister_package(void* db)
 {
     void* rm = a_RmPtr ? *(void**)a_RmPtr : nullptr;
-    if (rm && db)
+    if (rm && db) {
+        RmListLock lock(rm); // Audit #319 #2: guard lockless RegisterDatabase(false) walk at EP1 0x008E1000
         vcall<bool>(rm, 0x50 / 4, false, db, 0);
+    }
 }
 
 // Packages we registered, by file: a bundle applied again (the same version after a rejoin) uses
@@ -2019,8 +2203,12 @@ static void unreg_packages_task(void*)
         if (!db)
             continue;
         unregister_package(db);
-        if (g_pkg_close_fix && H) // BUG-0996: released a little later, outside the frame, once nobody holds it
-            g_closing.push_back({db, close_at});
+        if (g_pkg_close_fix && H) { // BUG-0996 & audit #319 #4: deduplicate before queueing for menu-fence retirement
+            bool already = std::any_of(g_closing.begin(), g_closing.end(),
+                                       [db](const Closing& c) { return c.db == db; });
+            if (!already)
+                g_closing.push_back({db, close_at});
+        }
     }
 }
 
@@ -2175,12 +2363,20 @@ static bool package_held(void* db)
     for (auto& [k, w] : g_world_pkgs)
         if (w.db == db)
             return true;
+    for (auto& [inst, d] : g_species_db)
+        if (d == db)
+            return true;
     for (auto& [sh, d] : g_line_pkgs)
+        if (d == db)
+            return true;
+    for (void* d : g_model_pkgs)
         if (d == db)
             return true;
     for (void* d : g_slot_cache_dbs)
         if (d == db)
             return true;
+    if (captain_package_held(db))
+        return true;
     return false;
 }
 
@@ -2312,13 +2508,18 @@ Model ensure_model(const Key& model, ModelKind kind, bool /*allow_copy*/)
     std::vector<dbpf::Record> copy = recs;
     std::wstring path = g_dir + L"\\model_" + std::to_wstring((int)kind) + L"_" + std::to_wstring(model.instance) +
                         L".package", used = path;
-    bool shadowed = package_for(path, copy, kPrioModel, &used) && model_shadow_answers(used, model);
+    void* db = package_for(path, copy, kPrioModel, &used);
+    bool shadowed = db && model_shadow_answers(used, model);
     if (!shadowed) {
+        if (db)
+            drop_package(db);
         g_last_error = "cannot put the model's copy above the game's own record";
         H->log(M, SK_WARN, "creations: content: %s model %08X: %s (%s): not built here", name, model.instance,
                g_last_error.c_str(), slotfs::narrow(used).c_str());
         return refuse();
     }
+    if (std::find(g_model_pkgs.begin(), g_model_pkgs.end(), db) == g_model_pkgs.end())
+        g_model_pkgs.push_back(db);
     Model m{Model::kSubstituted, model}; // the model's own key: the game builds our copy of it
     g_models_substituted++;
     H->log(M, SK_INFO, "creations: content: %s model %08X: %u id(s) shown as substitutes, our copy answers its key",
@@ -2495,6 +2696,7 @@ static void apply(uint8_t owner, Kind k, uint32_t id, const std::vector<uint8_t>
                 return;
             }
             use.instance = inst;
+            note_ephemeral_orig(inst, b.key);
         }
     } else if (b.key.instance) {
         // Empty-records bundle (premade or guest playing host's world species).
@@ -3397,6 +3599,7 @@ static void apply_own_species(const std::vector<uint8_t>& data)
     record_slot_cache("species_" + hex8(b.key.instance) + ".package", b.recs);
     g_remap[b.key.instance] = ours;
     g_unmap[ours] = b.key.instance;
+    note_ephemeral_orig(ours, b.key);
     g_own_in++;
     // the species profile now (the game keeps profiles for the whole process): the first proxy of
     // it does not wait for its creaturedata
@@ -3570,6 +3773,7 @@ static void apply_own_design(uint8_t kind, const std::vector<uint8_t>& data)
         return;
     }
     d.ours = ours;
+    note_ephemeral_orig(ours, b.key);
     d.not_own = false;
     d.not_own_until = 0;
     for (uint8_t mk = 0; mk < (uint8_t)kMkKinds; ++mk)
@@ -3883,9 +4087,54 @@ static double g_cell_rebuild_at, g_cell_last_rebuild;
 static double g_cell_since;
 static uint64_t g_cell_since_frame;
 static uint32_t g_cell_epoch_seen = 0xFFFFFFFFu;
+static Key g_cell_orig;
+static Key g_cell_save_prev;
+static bool g_cell_saving = false;
 static bool g_cell_was_in_cell, g_cell_in_editor, g_cell_adopt_after_editor; // BUG-1686 (#3)
 static double g_cell_editor_back_at;
 static bool creation_exceeds_live_tier(Kind k, const Key& key, void* live_prof = nullptr);
+
+static void cell_save_start()
+{
+    if (game::mode_id() != modes::kCell)
+        return;
+    uint8_t* s = cell_S();
+    if (!s)
+        return;
+    Key cur = cell_key();
+    if (!cur.instance || !is_ephemeral_instance(cur.instance))
+        return;
+    Key dst = ephemeral_orig(cur);
+    if (!dst.instance || is_ephemeral_instance(dst.instance))
+        dst = g_cell_orig;
+    if (!dst.instance || is_ephemeral_instance(dst.instance))
+        dst = player_orig(0, kCell);
+    if (!dst.instance || is_ephemeral_instance(dst.instance))
+        return;
+    g_cell_save_prev = cur;
+    auto* d = (uint32_t*)(s + 0x10);
+    d[0] = dst.instance;
+    d[1] = dst.type ? dst.type : cur.type;
+    d[2] = dst.group ? dst.group : cur.group;
+    g_cell_saving = true;
+}
+
+static void cell_save_end()
+{
+    if (!g_cell_saving)
+        return;
+    g_cell_saving = false;
+    if (game::mode_id() != modes::kCell || !g_cell_save_prev.instance)
+        return;
+    uint8_t* s = cell_S();
+    if (!s)
+        return;
+    auto* d = (uint32_t*)(s + 0x10);
+    d[0] = g_cell_save_prev.instance;
+    d[1] = g_cell_save_prev.type;
+    d[2] = g_cell_save_prev.group;
+    g_cell_save_prev = {};
+}
 
 struct PendingCellSwap {
     bool active = false;
@@ -3945,8 +4194,16 @@ static void apply_own_cell()
         g_cell_since_frame = H->frame_index();
         // BUG-0349: a new Cell world: its avatar has the world's model again
         g_cell_set = {};
+        g_cell_orig = {};
         g_cell_rebuilding = false;
         g_cell_adopt_after_editor = false;
+    }
+    if (g_cell_saving)
+        return;
+    if (!g_cell_orig.instance) {
+        Key c0 = cell_key();
+        if (c0.instance && !is_ephemeral_instance(c0.instance))
+            g_cell_orig = c0;
     }
     if (g_cell_rebuilding) { // wait for the new avatar with the new model, then join the partner
         uint8_t* av = modes::cell_at(*(uint32_t*)(g + 0x411C));
@@ -4147,6 +4404,41 @@ struct PendingAvatarSwap {
 };
 static PendingAvatarSwap g_avatar_swap;
 
+// Audit #303 P2 #1: verified EP1 cCreatureDisplayStrategy::UpdateAfterEditor (0x00D2C000, thiscall(disp, bool skipStance) ret 4).
+// Refreshes avatar portrait, packmate portraits, diet icon, ability bar, and stance after live SetSpecies swaps.
+constexpr uintptr_t kCreatureDisplayUpdateAfterEditorVA = 0x00D2C000u;
+
+static void refresh_creature_display_after_swap()
+{
+    if (!H || !a_CreatureModeGet || game::mode_id() != modes::kCreature)
+        return;
+    void* av = game::avatar();
+    if (!av || !skg::readable(av, 0xB24))
+        return;
+    void* sp = skg::field<void*>(av, 0xB20);
+    if (!sp || !skg::readable(sp, 0x510))
+        return;
+    uintptr_t fn = H->rebase(kCreatureDisplayUpdateAfterEditorVA);
+    if (!fn || !skg::readable((const void*)fn, 8))
+        return;
+    const auto* b = (const uint8_t*)fn;
+    if (b[0] != 0x83 || b[1] != 0xEC || b[2] != 0x18 || b[3] != 0x55 || b[4] != 0x56 || b[5] != 0x57)
+        return;
+    void* cms = cdecl_call<void*>(a_CreatureModeGet);
+    if (!cms || !skg::readable(cms, 0x6C))
+        return;
+    void* disp = skg::field<void*>(cms, 0x68);
+    if (!disp || !skg::readable(disp, 0x60) || !skg::field<void*>(disp, 0x58))
+        return;
+    // Retail EP1 0x00D2C16F..0x00D2C1AA unconditionally dereferences 0x0578F7F8 -> Cast(0x0105A93D) -> Cast(0xEEEE8218).
+    sui::Win root = sui::main_window();
+    sui::Win diet = root ? sui::find(root, 0x0578F7F8u) : nullptr;
+    void* iface = diet ? game::cast(diet, 0x0105A93Du) : nullptr;
+    if (!iface || !game::cast(iface, 0xEEEE8218u))
+        return;
+    thiscall<void>(fn, disp, (uint8_t)0);
+}
+
 static void apply_avatar_swap_task(void*)
 {
     g_avatar_swap.queued = false;
@@ -4174,6 +4466,7 @@ static void apply_avatar_swap_task(void*)
     float hp0 = game::health(av), max0 = game::max_health(av);
     thiscall<bool>(a_SetSpecies, av, prof, age, true);
     swap_health(av, hp0, max0);
+    refresh_creature_display_after_swap();
     g_replace_pending[kCreature] = false;
     g_swap_at = now;
     g_swap_frame = H ? H->frame_index() : 0;
@@ -4384,6 +4677,7 @@ void bar_rebuild_task(void*)
     void* av = game::avatar();
     if (!a_BarRebuild || !av || !bar_table())
         return;
+    refresh_creature_display_after_swap();
     cdecl_call<void>(a_BarRebuild);
     g_bar_rebuilds++;
     BarState st = bar_state(av);
@@ -4595,6 +4889,40 @@ static void ufo_save_end()
     g_ufo_saving = false;
 }
 
+// Audit #303 #1 & #280 VA-P1-01: strip any session-ephemeral (0x7A/0x7B/0x7C/0x7D) key from .spo save streams.
+// Species-line 0x7B creature keys are delegated to species_line::save_key_filter so Tribe/Civ saves substitute
+// the world's species rather than a peer's local instance ID.
+static bool creations_save_key_filter(uint32_t k[3])
+{
+    if (!k[0] || !is_ephemeral_instance(k[0]))
+        return false;
+    if (k[1] == kInfo[kCreature].type && (k[0] & 0xFF000000u) == 0x7B000000u &&
+        species::is_line_key({k[0], k[1], k[2]}))
+        return false;
+    Key orig = ephemeral_orig({k[0], k[1], k[2]});
+    if (!orig.instance || is_ephemeral_instance(orig.instance)) {
+        if (k[1] == kInfo[kCreature].type)
+            orig = player_orig(0, kCreature);
+        else if (k[1] == kInfo[kCell].type)
+            orig = g_cell_orig.instance ? g_cell_orig : player_orig(0, kCell);
+        else if (k[1] == kInfo[kUfo].type)
+            orig = g_ufo_orig.instance ? g_ufo_orig : player_orig(0, kUfo);
+    }
+    if (orig.instance && !is_ephemeral_instance(orig.instance)) {
+        k[0] = orig.instance;
+        if (orig.type)
+            k[1] = orig.type;
+        if (orig.group)
+            k[2] = orig.group;
+    } else {
+        k[0] = 0;
+        k[1] = 0;
+        k[2] = 0;
+    }
+    g_save_eph_stripped++;
+    return true;
+}
+
 // ---- api ----
 bool init(const SkHost* host, SkMod* mod, Ctx ctx)
 {
@@ -4612,12 +4940,16 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_CellPreload = H->sym("Simulator::Cell::PreloadModel");
     a_BarPtr = H->sym("SporeCoop::AbilityBar_ptr");
     a_BarRebuild = H->sym("SporeCoop::AbilityBar_Rebuild");
+    a_CreatureModeGet = H->sym("App::cCreatureModeStrategy::Get");
+    a_BakeMgrGet = H->sym("Editors::IBakeManager::Get");
     if (uintptr_t fp = H->rebase(kSpeciesFindProfileVA)) {
         if (H->hook_create(M, (void*)fp, (void*)&h_SpeciesFindProfile, (void**)&o_SpeciesFindProfile) != 0)
             H->log(M, SK_WARN, "creations: failed to hook cSPEditorSpeciesManager::FindProfile (0x%08X)",
                    (unsigned)kSpeciesFindProfileVA);
     }
     savestrip::add_save_hooks(ufo_save_start, ufo_save_end);
+    savestrip::add_save_hooks(cell_save_start, cell_save_end);
+    savestrip::add_key_filter(creations_save_key_filter);
     captain_init(); // BUG-1279: the property list save guard
     library_init(); // BUG-0873: persistent shared creations library
     return a_GetDb && a_OpNew && a_DbCtor && a_RmPtr;
@@ -5261,6 +5593,25 @@ void on_session_end()
             }
         g_world_pkgs.clear();
     }
+    // Audit #303 #1: restore ephemeral Cell s+0x10 before session packages drop.
+    if (game::mode_id() == modes::kCell) {
+        if (uint8_t* s = cell_S()) {
+            Key cur = cell_key();
+            if (cur.instance && is_ephemeral_instance(cur.instance)) {
+                Key dst = ephemeral_orig(cur);
+                if (!dst.instance || is_ephemeral_instance(dst.instance))
+                    dst = g_cell_orig;
+                if (!dst.instance || is_ephemeral_instance(dst.instance))
+                    dst = player_orig(0, kCell);
+                if (dst.instance && !is_ephemeral_instance(dst.instance)) {
+                    auto* d = (uint32_t*)(s + 0x10);
+                    d[0] = dst.instance;
+                    d[1] = dst.type ? dst.type : cur.type;
+                    d[2] = dst.group ? dst.group : cur.group;
+                }
+            }
+        }
+    }
     for (auto& [inst, db] : g_species_db)
         if (db)
             drop_package(db);
@@ -5269,6 +5620,10 @@ void on_session_end()
         if (db)
             drop_package(db);
     g_line_pkgs.clear();
+    for (void* db : g_model_pkgs)
+        if (db)
+            drop_package(db);
+    g_model_pkgs.clear();
     g_part_desc_cache.clear();
     g_rx_descs.clear(); // BUG-1746: do not leak peer part descriptions across sessions
     g_rx_descs_bytes = 0;
@@ -5310,6 +5665,9 @@ void on_session_end()
     g_pre_bake = -2;
     g_ufo_apply_force = false;
     g_cell_set = {};
+    g_cell_orig = {};
+    g_cell_save_prev = {};
+    g_cell_saving = false;
     g_cell_rebuilding = false;
     g_was_in_editor = false;
     g_adopt_until = 0;
@@ -5508,7 +5866,7 @@ static PartSummary creation_part_summary(Kind k, const Key& key)
     if (!bem.empty()) {
         uint32_t grp = k == kCell ? kCellPartGroup : kPartGroup;
         auto refs = model_part_refs(bem, grp);
-        if (k == kCreature && !model_part_refs(bem, 0x40636000u).empty())
+        if (k == kCreature && !model_part_refs(bem, kOutfitPartGroup).empty())
             out.has_outfit = true;
         for (const auto& ref : refs) {
             auto pk = std::make_pair(grp, ref.id);
@@ -5728,9 +6086,9 @@ std::string status()
     snprintf(b, sizeof b, "  own prebake: fix=%d asks=%u waits=%u swap_bake=%d baked=%u unbaked=%u (BUG-1237)\n",
              (int)g_prebake_fix, g_pre_asks, g_pre_waits, g_swap_bake, g_swap_baked, g_swap_unbaked);
     s += b;
-    snprintf(b, sizeof b, "  packages: open=%zu closing=%zu closed=%u kept=%u renamed=%u close_fix=%d slot_cache=%zu(key=%s,w=%u,m=%u)\n",
+    snprintf(b, sizeof b, "  packages: open=%zu closing=%zu closed=%u kept=%u renamed=%u close_fix=%d eph_stripped=%u slot_cache=%zu(key=%s,w=%u,m=%u)\n",
              g_pkgs.size(), g_closing.size(), g_pkgs_closed, g_pkgs_close_kept, g_pkg_renames, (int)g_pkg_close_fix,
-             g_slot_cache_dbs.size(), g_mounted_cache_key.empty() ? "-" : g_mounted_cache_key.c_str(),
+             g_save_eph_stripped, g_slot_cache_dbs.size(), g_mounted_cache_key.empty() ? "-" : g_mounted_cache_key.c_str(),
              g_slot_cache_written, g_slot_cache_mounted); // BUG-0996
     s += b;
     snprintf(b, sizeof b, "  meta_only: fix=%d filled=%u waits=%u refused=%u peer_species tx=%u rx=%u asks=%u\n",
@@ -5950,6 +6308,7 @@ Key line_register(const std::vector<uint8_t>& bundle, uint32_t shared, const std
     }
     g_line_pkgs[shared] = db;
     g_line_orig_to_shared[((uint64_t)b.key.group << 32) | b.key.instance] = shared;
+    note_ephemeral_orig(shared, b.key);
     g_line_registered++;
     {
         std::string lname, lauthor;
