@@ -1034,7 +1034,23 @@ void host_command(uint8_t from, net::Reader& r)
                 }
             }
         }
-        bool walk_only_no_pen = false;
+        bool walk_only_order = false;
+        auto count_live_dom_pets = [](void* tribe) -> size_t {
+            if (!tribe || !skg::readable((const uint8_t*)tribe + 0x19CC, 4))
+                return 0;
+            void* dom_h = F<void*>(tribe, 0x19CC);
+            if (!dom_h || !skg::readable((const uint8_t*)dom_h + 0x40, 8))
+                return 0;
+            void** hb = F<void**>(dom_h, 0x40);
+            void** he = F<void**>(dom_h, 0x44);
+            if (!hb || he < hb || (size_t)(he - hb) > 16 || !skg::readable(hb, (size_t)(he - hb) * sizeof(void*)))
+                return 0;
+            size_t cnt = 0;
+            for (void** it = hb; it < he; ++it)
+                if (*it && game::listed(*it, 0x18EB45Eu) && !game::is_dead(*it))
+                    cnt++;
+            return cnt;
+        };
         if (game::noun_id(target) == 0x18EB45Eu && !is_domesticated_animal(target, sender_tribe)) {
             auto dom_dec = tribe_logic::decide_domesticate_order(live_adult_n, is_epic_animal(target),
                                                                  animal_species_rel(target), min_d);
@@ -1047,12 +1063,21 @@ void host_command(uint8_t from, net::Reader& r)
                 eff_action = tribe_logic::kActionFeedWild;
                 g_last_cmd += " (rewritten Friendly tame -> FeedWild action 20: BUG-2028)";
             } else if (dom_dec == tribe_logic::DomesticateAction::DomesticateNow) {
-                (void)domesticate_animal(target, sender_tribe);
+                // Pass 2 #302 P2 #6: Enforce actual pen capacity (< 3 live pets) and verify domestication succeeded.
+                if (!tribe_logic::can_domesticate_with_pen_count(count_live_dom_pets(sender_tribe))) {
+                    g_cmds_rejected++;
+                    g_last_cmd += " rejected: animal pen full (3/3 pets)";
+                    return;
+                }
+                if (!domesticate_animal(target, sender_tribe) || !is_domesticated_animal(target, sender_tribe)) {
+                    g_cmds_rejected++;
+                    g_last_cmd += " rejected: domesticate_animal failed";
+                    return;
+                }
             } else if (dom_dec == tribe_logic::DomesticateAction::WalkOnly) {
-                const bool has_pen_now = skg::readable((const uint8_t*)sender_tribe + 0x19C4, 4) &&
-                                         F<void*>(sender_tribe, 0x19C4) != nullptr;
-                if (!has_pen_now)
-                    walk_only_no_pen = true;
+                // Pass 2 #302 P2 #6: Always convert distant (>80m) undomesticated pet clicks to CMD_WALK even when
+                // the pen already exists, matching retail DoActionGeneric instead of running Action 25 on a wild pet.
+                walk_only_order = true;
             }
         }
         if (eff_action == 25) {
@@ -1061,8 +1086,7 @@ void host_command(uint8_t from, net::Reader& r)
                 g_last_cmd += " rejected: no live adult for tame (BUG-2028)";
                 return;
             }
-            if (walk_only_no_pen) {
-                // First pet is >80 m away and pen +0x19C4 does not exist yet: walk closer instead of crashing Action 25.
+            if (walk_only_order) {
                 eff_kind = CMD_WALK;
                 eff_pos = tpos;
             } else {

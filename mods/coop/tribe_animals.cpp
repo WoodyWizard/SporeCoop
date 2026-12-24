@@ -242,7 +242,7 @@ static void SK_THISCALL h_TribeTrapTrigger(void* trap)
     if (is_guest() && active() && !local_play())
         return;
     void* spoof = nullptr;
-    bool erase_after = false;
+    bool had_owner = false;
     uint32_t expected_serial = 0;
     if (is_host() && tribe_rivals::active() && trap) {
         auto it = g_trap_owners.find(trap);
@@ -252,7 +252,7 @@ static void SK_THISCALL h_TribeTrapTrigger(void* trap)
                 if (game::alive(game::LiveRef{it->second.tribe, it->second.tribe_serial, kTribeNoun}) &&
                     it->second.tribe != player_tribe())
                     spoof = it->second.tribe;
-                erase_after = true;
+                had_owner = true;
                 expected_serial = cur_serial;
             } else {
                 // BUG-1716: Stale ABA pointer entry; discard without spoofing.
@@ -265,10 +265,16 @@ static void SK_THISCALL h_TribeTrapTrigger(void* trap)
         ScopedTribePtr own_guard(g_spoof_player_tribe, spoof, spoof != nullptr, "tribe.trap_own");
         o_TribeTrapTrigger(trap);
     }
-    if (erase_after) {
-        auto it = g_trap_owners.find(trap);
-        if (it != g_trap_owners.end() && it->second.trap_serial == expected_serial)
-            g_trap_owners.erase(it);
+    // Pass 2 #302 P1 #31: Animal traps have 3 charges (mState 2 -> 3 -> 4 -> 5) and no-op while mp114->IsRunning().
+    // Keep g_trap_owners[trap] until the trap is destroyed or reaches exhausted state >= 5.
+    if (had_owner) {
+        bool still_listed = game::listed(trap, 0x061494BEu);
+        int state_after = (still_listed && skg::readable((const uint8_t*)trap + 0x108, 4)) ? F<int>(trap, 0x108) : 5;
+        if (tribe_logic::should_erase_tribe_trap_owner(still_listed, state_after)) {
+            auto it = g_trap_owners.find(trap);
+            if (it != g_trap_owners.end() && it->second.trap_serial == expected_serial)
+                g_trap_owners.erase(it);
+        }
     }
 }
 
@@ -277,15 +283,98 @@ static BTCallback_t o_BTFireworksReaction = nullptr;
 static int SK_CDECL h_BTFireworksReaction(void* c, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5)
 {
     void* spoof = nullptr;
+    void* npc_tribe = nullptr;
+    uint8_t guest_owner = 0xFEu;
+    bool guard_decay = false;
+    float saved_decay = 0.0f;
     if (is_host() && tribe_rivals::active() && is_citizen(c)) {
         double now = H ? H->time_seconds() : 0.0;
         void* caster = find_recent_tribe_event(g_recent_fireworks, game::position(c), now, 90.0f);
-        if (caster && caster != player_tribe())
+        if (caster && caster != player_tribe()) {
             spoof = caster;
+            guest_owner = tribe_rivals::owner_of_tribe(caster);
+            if (guest_owner >= 1u && guest_owner < 8u && skg::readable((const uint8_t*)c + kOwnerTribeOff, 4)) {
+                void* ct = F<void*>(c, kOwnerTribeOff);
+                if (ct && game::listed(ct, kTribeNoun) && !tribe_rivals::is_player_owned_tribe(ct) &&
+                    skg::readable(ct, 0x2D0)) {
+                    npc_tribe = ct;
+                    saved_decay = F<float>(npc_tribe, 0x2CC);
+                    guard_decay = true;
+                }
+            }
+        }
     }
-    ScopedTribePtr pt_guard(g_spoof_get_player_tribe, spoof, spoof != nullptr, "tribe.fw_pt");
-    ScopedTribePtr own_guard(g_spoof_player_tribe, spoof, spoof != nullptr, "tribe.fw_own");
-    return o_BTFireworksReaction(c, a1, a2, a3, a4, a5);
+    int r = 0;
+    {
+        ScopedTribePtr pt_guard(g_spoof_get_player_tribe, spoof, spoof != nullptr, "tribe.fw_pt");
+        ScopedTribePtr own_guard(g_spoof_player_tribe, spoof, spoof != nullptr, "tribe.fw_own");
+        r = o_BTFireworksReaction(c, a1, a2, a3, a4, a5);
+    }
+    // Pass 2 #278 P1 #5: Isolate npc_tribe+0x2CC (mGiftRelationshipDecayTimer) from Guest Fireworks.
+    if (guard_decay && game::listed(npc_tribe, kTribeNoun) && skg::readable(npc_tribe, 0x2D0)) {
+        float after_decay = F<float>(npc_tribe, 0x2CC);
+        if (after_decay != saved_decay) {
+            F<float>(npc_tribe, 0x2CC) = saved_decay;
+            if (std::isfinite(after_decay) && after_decay > 0.0f)
+                tribe_rivals::note_guest_gift_decay(guest_owner, npc_tribe, after_decay);
+        }
+    }
+    return r;
+}
+
+// Pass 2 #278 P1 #5 + #311 Guardrail B: Hook BT_DeliverGift (EP1 0x00DBB7D0, write at 0x00DBC28F) so Guest gift
+// deliveries do not arm Host's shared npc_tribe+0x2CC decay timer.
+using BTDeliverGift_t = bool(SK_CDECL*)(void*, uint32_t, uint32_t, uint32_t, uint32_t, void*, uint32_t, float);
+static BTDeliverGift_t o_BTDeliverGift = nullptr;
+static bool SK_CDECL h_BTDeliverGift(void* c, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, void* state,
+                                     uint32_t a6, float dt)
+{
+    void* npc_tribe = nullptr;
+    uint8_t guest_owner = 0xFEu;
+    bool guard_decay = false;
+    float saved_decay = 0.0f;
+    if (is_host() && tribe_rivals::active() && is_citizen(c) && state && skg::readable((const uint8_t*)state + 8, 4) &&
+        skg::readable((const uint8_t*)c + kOwnerTribeOff, 4)) {
+        void* ct = F<void*>(c, kOwnerTribeOff);
+        if (ct && ct != player_tribe() && tribe_rivals::is_player_owned_tribe(ct)) {
+            guest_owner = tribe_rivals::owner_of_tribe(ct);
+            void* target_npc = F<void*>(state, 8);
+            if (guest_owner >= 1u && guest_owner < 8u && target_npc && game::listed(target_npc, kTribeNoun) &&
+                !tribe_rivals::is_player_owned_tribe(target_npc) && skg::readable(target_npc, 0x2D0)) {
+                npc_tribe = target_npc;
+                saved_decay = F<float>(npc_tribe, 0x2CC);
+                guard_decay = true;
+            }
+        }
+    }
+    bool r = o_BTDeliverGift(c, a1, a2, a3, a4, state, a6, dt);
+    if (guard_decay && game::listed(npc_tribe, kTribeNoun) && skg::readable(npc_tribe, 0x2D0)) {
+        float after_decay = F<float>(npc_tribe, 0x2CC);
+        if (after_decay != saved_decay) {
+            F<float>(npc_tribe, 0x2CC) = saved_decay;
+            if (std::isfinite(after_decay) && after_decay > 0.0f)
+                tribe_rivals::note_guest_gift_decay(guest_owner, npc_tribe, after_decay);
+        }
+    }
+    return r;
+}
+
+// Pass 2 #278 P1 #6: Hook Fireworks OrderNode dtor (EP1 0x00DB3BA0) to attribute Tribe_AllianceCelebration to the
+// exact caster tribe recorded in g_recent_fireworks (including Host's own Fireworks casts).
+using FireworksOrderDtor_t = bool(SK_CDECL*)(void*);
+static FireworksOrderDtor_t o_FireworksOrderDtor = nullptr;
+static bool SK_CDECL h_FireworksOrderDtor(void* order_node)
+{
+    void* caster = nullptr;
+    if (is_host() && tribe_rivals::active() && order_node && skg::readable((const uint8_t*)order_node + 0x1A8, 4)) {
+        void* target_tribe = F<void*>(order_node, 0x1A8);
+        if (target_tribe && game::listed(target_tribe, kTribeNoun)) {
+            double now = H ? H->time_seconds() : 0.0;
+            caster = find_recent_tribe_event(g_recent_fireworks, tribe_pos(target_tribe), now, 110.0f);
+        }
+    }
+    ScopedTribePtr end_perf(g_ending_social_perf_tribe, caster, caster != nullptr, "tribe.fw_end_perf");
+    return o_FireworksOrderDtor(order_node);
 }
 
 static BTCallback_t o_BTBundleNodeTick = nullptr;
@@ -340,6 +429,52 @@ static void unenchant_beastmaster_animal(void* a, void* guest_tribe)
 static BTCallback_t o_BTBeastmaster = nullptr;
 static uintptr_t a_TribeUIGet_early = 0;
 bool beastmaster_isolated_ready() { return o_BTBeastmaster != nullptr && a_TribeUIGet_early != 0; }
+
+// Pass 2 #278 P0 #3: Unenchant and clear cTribeUI+0x94 whenever Host's player_tribe()+0x11C is null/dead so
+// cTribeModeStrategy::HandleSimulationUpdate (EP1 0x00CDF080) never dereferences mpLeader+0xB5E on a null leader.
+void clear_host_tribe_ui_beastmaster()
+{
+    if (!a_TribeUIGet_early || game::mode_id() != modes::kTribe)
+        return;
+    void* ui = skg::cdecl_call<void*>(a_TribeUIGet_early);
+    if (!ui || !skg::readable((const uint8_t*)ui + 0x94, 12) || !skg::readable((const uint8_t*)ui + 0x1A0, 4))
+        return;
+    void** vec_b = F<void**>(ui, 0x94);
+    void** vec_e = F<void**>(ui, 0x98);
+    if (!vec_b || !vec_e || vec_e <= vec_b || (size_t)(vec_e - vec_b) > 64 ||
+        !skg::readable(vec_b, (size_t)(vec_e - vec_b) * sizeof(void*)))
+        return;
+    void* pt = player_tribe();
+    for (void** it = vec_b; it < vec_e; ++it) {
+        void* a = *it;
+        if (a) {
+            unenchant_beastmaster_animal(a, pt);
+            if (vtable_ok(a, 0x08))
+                vcall<void>(a, 1); // Release intrusive_ptr held by cTribeUI+0x94
+            *it = nullptr;
+        }
+    }
+    F<void**>(ui, 0x98) = vec_b;
+    F<float>(ui, 0x1A0) = 0.0f;
+}
+
+using TribeSimUpdate_t = void(SK_THISCALL*)(void*, float, float);
+static TribeSimUpdate_t o_TribeSimUpdate = nullptr;
+static void SK_THISCALL h_TribeSimUpdate(void* self, float dt, float real_dt)
+{
+    if (game::mode_id() == modes::kTribe && self && skg::readable((const uint8_t*)self + 0x94, 8)) {
+        void** b = F<void**>(self, 0x94);
+        void** e = F<void**>(self, 0x98);
+        if (b && e && e > b) {
+            void* pt = player_tribe();
+            void* ldr = (pt && skg::readable(pt, 0x120)) ? F<void*>(pt, 0x11C) : nullptr;
+            bool ldr_ok = ldr && game::listed(ldr, kMemberNoun) && !game::is_dead(ldr) && skg::readable(ldr, 0xB60);
+            if (!ldr_ok)
+                clear_host_tribe_ui_beastmaster();
+        }
+    }
+    o_TribeSimUpdate(self, dt, real_dt);
+}
 
 static int SK_CDECL h_BTBeastmaster(void* c, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5)
 {
@@ -409,6 +544,7 @@ static int SK_CDECL h_BTBeastmaster(void* c, uint32_t a1, uint32_t a2, uint32_t 
     if (new_b && new_e && new_e > new_b && (size_t)(new_e - new_b) <= 64 &&
         skg::readable(new_b, (size_t)(new_e - new_b) * sizeof(void*))) {
         double now = H ? H->time_seconds() : 0.0;
+        bool added_any = false;
         for (void** it = new_b; it < new_e; ++it) {
             void* a = *it;
             if (a) {
@@ -423,6 +559,9 @@ static int SK_CDECL h_BTBeastmaster(void* c, uint32_t a1, uint32_t a2, uint32_t 
                 if (!already) {
                     if (tribe_logic::beastmaster_cap_room(bm.animals.size()) > 0) {
                         bm.animals.push_back(game::LiveRef{a, ser, 0x18EB45Eu});
+                        // Pass 2 #278 P1 #7: Start Beastmaster animal aura VFX immediately when isolated.
+                        game::start_effect(a, {0x0ADFF412u, 0x0ADFF412u, 1, false});
+                        added_any = true;
                     } else {
                         // BUG-1716: Enforce native 4-animal cap; un-enchant overflow animal immediately.
                         unenchant_beastmaster_animal(a, ct);
@@ -435,6 +574,8 @@ static int SK_CDECL h_BTBeastmaster(void* c, uint32_t a1, uint32_t a2, uint32_t 
                 *it = nullptr;
             }
         }
+        if (added_any)
+            game::start_effect(c, {0x1D491515u, 0x1D491515u, 1, false});
         float nt = F<float>(ui, 0x1A0);
         bm.chief = game::live_ref(c, kMemberNoun);
         bm.tribe = game::live_ref(ct, kTribeNoun);
@@ -544,9 +685,49 @@ using SocialBandActivate_t = bool(SK_CDECL*)(void*);
 static SocialBandActivate_t o_SocialBandActivate = nullptr;
 static bool SK_CDECL h_SocialBandActivate(void* c)
 {
-    if (!is_host() || !active() || !tribe_rivals::active() || !c)
+    if (!is_host() || !active() || !c)
         return o_SocialBandActivate(c);
     void* pt = player_tribe();
+    // Pass 2 #278 P1 #7: In Together mode, temporarily merge Guest isolated g_beastmaster[1..7].animals into
+    // cTribeUI+0x94 so Beastmaster animals enchanted by Guests also join the social band.
+    if (!tribe_rivals::active()) {
+        if (!is_citizen(c) || !a_TribeUIGet_early || g_bm_band_swap.ui != nullptr)
+            return o_SocialBandActivate(c);
+        std::vector<void*> guest_animals;
+        for (int p = 1; p < 8; p++) {
+            for (const auto& ref : g_beastmaster[p].animals) {
+                if (game::alive(ref) && !game::is_dead(ref.p) && skg::readable((const uint8_t*)ref.p + 0xB4C, 4) &&
+                    F<void*>(ref.p, 0xB4C) != nullptr)
+                    guest_animals.push_back(ref.p);
+            }
+        }
+        if (guest_animals.empty())
+            return o_SocialBandActivate(c);
+        void* ui = skg::cdecl_call<void*>(a_TribeUIGet_early);
+        if (!ui || !skg::readable((const uint8_t*)ui + 0x94, 8))
+            return o_SocialBandActivate(c);
+        void** orig_b = F<void**>(ui, 0x94);
+        void** orig_e = F<void**>(ui, 0x98);
+        std::vector<void*> host_animals;
+        if (orig_b && orig_e && orig_e > orig_b && (size_t)(orig_e - orig_b) <= 64 &&
+            skg::readable(orig_b, (size_t)(orig_e - orig_b) * sizeof(void*)))
+            host_animals.assign(orig_b, orig_e);
+        std::vector<void*> merged = tribe_logic::merge_together_beastmaster_animals(host_animals, guest_animals);
+        g_bm_band_swap = {ui, orig_b, orig_e};
+        size_t mark = game::swap_open(undo_bm_band_swap, ui, 0, "tribe.soc_bm_together");
+        struct BmBandGuard {
+            void* ui = nullptr;
+            size_t mark = 0;
+            ~BmBandGuard()
+            {
+                undo_bm_band_swap(ui, 0);
+                game::swap_close(mark);
+            }
+        } guard{ui, mark};
+        F<void**>(ui, 0x94) = merged.empty() ? nullptr : merged.data();
+        F<void**>(ui, 0x98) = merged.empty() ? nullptr : (merged.data() + merged.size());
+        return o_SocialBandActivate(c);
+    }
     if (!is_citizen(c)) {
         void* bm_tribe = nullptr;
         for (int p = 1; p < 8; p++) {
@@ -666,7 +847,9 @@ static void flush_pen_setups_task(void*)
         }
     }
 
-    // BUG-2042: Replicate domesticated pets into Guest tribe+0x19CC herd so pen count (0/3..3/3) stays live.
+    // BUG-2042 + Pass 2 #302 P1 #32: Replicate domesticated pets into Guest tribe+0x19CC herd so pen count
+    // (0/3..3/3) stays live while skipping already-full pens, duplicate species, and suppressing Host/Guest
+    // EventLog/timeline/achievement spam via IsPlayerOwned() == false inside SP::DomesticateAnimal (0x00DB5E10).
     if (!pets.empty() && !g_dom_applying) {
         callguard::Hold hold(g_dom_applying);
         for (const auto& item : pets) {
@@ -680,6 +863,27 @@ static void flush_pen_setups_task(void*)
             void* dom_h = F<void*>(item.tribe.p, 0x19CC);
             if (!cur_herd || (dom_h && cur_herd == dom_h))
                 continue;
+            if (dom_h && skg::readable((const uint8_t*)dom_h + 0x40, 8)) {
+                void** hb = F<void**>(dom_h, 0x40);
+                void** he = F<void**>(dom_h, 0x44);
+                size_t live_n = 0;
+                bool dup_species = false;
+                void* proxy_prof = skg::readable((const uint8_t*)proxy + 0xB20, 4) ? F<void*>(proxy, 0xB20) : nullptr;
+                if (hb && he > hb && (size_t)(he - hb) <= 16 && skg::readable(hb, (size_t)(he - hb) * sizeof(void*))) {
+                    for (void** it = hb; it < he; ++it) {
+                        void* a = *it;
+                        if (!a || !game::listed(a, 0x18EB45Eu) || game::is_dead(a))
+                            continue;
+                        live_n++;
+                        if (proxy_prof && skg::readable((const uint8_t*)a + 0xB20, 4) &&
+                            F<void*>(a, 0xB20) == proxy_prof)
+                            dup_species = true;
+                    }
+                }
+                if (!tribe_logic::can_domesticate_with_pen_count(live_n) || dup_species)
+                    continue;
+            }
+            ScopedTribePtr quiet(g_spoof_player_tribe, (void*)(uintptr_t)0x1u, true, "tribe.dom_quiet");
             (void)domesticate_animal(proxy, item.tribe.p);
         }
     }
@@ -899,6 +1103,7 @@ void on_pen_eggs_msg(net::Reader& r)
 // ---------------- BUG-1661: Off-camera Flying Fish deterministic Host spawn + BUG-1643 Trap sync ----------------
 static uintptr_t a_BundleMgrGet = 0;
 static uintptr_t a_BundleCreate = 0;
+static uintptr_t a_AnimalTrapSetState = 0;
 static double g_last_traps_tx = 0.0;
 static std::vector<net::Vec3> g_pending_guest_traps;
 static bool g_guest_traps_queued = false;
@@ -966,6 +1171,12 @@ void beastmaster_host_tick(double now)
 {
     if (!is_host() || !active())
         return;
+    // Pass 2 #278 P0 #3: Also clear Host's own cTribeUI+0x94 immediately if player_tribe()+0x11C died/became null.
+    if (void* pt = player_tribe(); pt && skg::readable(pt, 0x120)) {
+        void* ldr = F<void*>(pt, 0x11C);
+        if (!ldr || !game::listed(ldr, kMemberNoun) || game::is_dead(ldr))
+            clear_host_tribe_ui_beastmaster();
+    }
     bool queued_any = false;
     for (size_t owner = 1; owner < 8; owner++) {
         auto& bm = g_beastmaster[owner];
@@ -1143,7 +1354,18 @@ static void flush_guest_traps_task(void*)
                 if (void* sp = game::cast(trap, 0x1186577u); sp && vtable_ok(sp, 0x40)) {
                     float p[3] = {wp.x, wp.y, wp.z};
                     vcall<void>(sp, 0x38 / 4, (const float*)p);
+                    // Pass 2 #302 P1 #31: Arm visual trap proxy (state 2, active flag +0x110 = 1, armed model).
+                    if (vtable_ok(sp, 0x98)) {
+                        static const uint32_t kArmedTrapKey[3] = {0x1E42E0C5u, 0u, 0xF37C24E6u};
+                        vcall<void>(sp, 0x94 / 4, (const uint32_t*)kArmedTrapKey);
+                    }
                 }
+                if (a_AnimalTrapSetState)
+                    thiscall<void>(a_AnimalTrapSetState, trap, 2);
+                else if (skg::readable((const uint8_t*)trap + 0x108, 4))
+                    F<int>(trap, 0x108) = 2;
+                if (skg::readable((const uint8_t*)trap + 0x110, 4))
+                    F<uint32_t>(trap, 0x110) = 1u;
                 g_guest_trap_proxies.push_back(game::LiveRef{trap, game::object_serial(trap), 0x061494BEu});
             }
     }
@@ -1194,6 +1416,34 @@ void animals_init()
                                                      0x24, 0x20, 0x56, 0x57, 0x85, 0xDB};
         if (std::memcmp((const void*)a, kSbaPrologue, sizeof(kSbaPrologue)) == 0)
             H->hook_create(M, (void*)a, (void*)h_SocialBandActivate, (void**)&o_SocialBandActivate);
+    }
+    // Pass 2 #278 P0 #3: Hook cTribeModeStrategy::HandleSimulationUpdate (EP1 0x00CDF080) to guard null leader +0x94.
+    if (uintptr_t a = H->rebase(0x00CDF080u); a && skg::readable((const void*)a, 15)) {
+        static constexpr uint8_t kSimSig[15] = {0x81, 0xEC, 0x90, 0x00, 0x00, 0x00, 0xF3, 0x0F,
+                                                0x10, 0x8C, 0x24, 0x98, 0x00, 0x00, 0x00};
+        if (std::memcmp((const void*)a, kSimSig, sizeof(kSimSig)) == 0)
+            H->hook_create(M, (void*)a, (void*)h_TribeSimUpdate, (void**)&o_TribeSimUpdate);
+    }
+    // Pass 2 #278 P1 #5 + #311 Guardrail B: Hook BT_DeliverGift (EP1 0x00DBB7D0) to isolate npc+0x2CC decay timer.
+    if (uintptr_t a = H->rebase(0x00DBB7D0u); a && skg::readable((const void*)a, 16)) {
+        static constexpr uint8_t kDgSig[16] = {0x83, 0xEC, 0x58, 0x53, 0x55, 0x56, 0x8B, 0x74,
+                                               0x24, 0x7C, 0x83, 0x3E, 0x01, 0x57, 0x8B, 0x7C};
+        if (std::memcmp((const void*)a, kDgSig, sizeof(kDgSig)) == 0)
+            H->hook_create(M, (void*)a, (void*)h_BTDeliverGift, (void**)&o_BTDeliverGift);
+    }
+    // Pass 2 #278 P1 #6: Hook Fireworks OrderNode dtor (EP1 0x00DB3BA0) to pass exact caster tribe to Celebration.
+    if (uintptr_t a = H->rebase(0x00DB3BA0u); a && skg::readable((const void*)a, 16)) {
+        static constexpr uint8_t kFwSig[16] = {0x56, 0x8B, 0x74, 0x24, 0x08, 0x8B, 0x86, 0xA8,
+                                               0x01, 0x00, 0x00, 0x85, 0xC0, 0x74, 0x09, 0x50};
+        if (std::memcmp((const void*)a, kFwSig, sizeof(kFwSig)) == 0)
+            H->hook_create(M, (void*)a, (void*)h_FireworksOrderDtor, (void**)&o_FireworksOrderDtor);
+    }
+    // Pass 2 #302 P1 #31: Resolve cAnimalTrap::SetState (EP1 0x00BCBAD0) for armed Guest trap proxy state.
+    if (uintptr_t a = H->rebase(0x00BCBAD0u); a && skg::readable((const void*)a, 16)) {
+        static constexpr uint8_t kTrapSig[16] = {0x8B, 0x44, 0x24, 0x04, 0x89, 0x81, 0x08, 0x01,
+                                                 0x00, 0x00, 0x83, 0xF8, 0x05, 0x75, 0x0A, 0xC7};
+        if (std::memcmp((const void*)a, kTrapSig, sizeof(kTrapSig)) == 0)
+            a_AnimalTrapSetState = a;
     }
 }
 

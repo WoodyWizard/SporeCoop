@@ -50,8 +50,11 @@ struct ActiveConsAbility {
     game::LiveRef tribe;
     double until = 0.0;
     bool together = false;
+    int ab_type = 0;
 };
 static ActiveConsAbility g_cons_active[8];
+static bool g_in_guest_cons_use = false;
+CALL_GUARD("tribe.guest_cons_use", g_in_guest_cons_use);
 LIFECYCLE_STATE("tribe.cons_active", lifecycle::kSession | lifecycle::kWorld, nullptr,
                 [] {
                     for (auto& ac : g_cons_active)
@@ -64,6 +67,29 @@ LIFECYCLE_STATE("tribe.cons_active", lifecycle::kSession | lifecycle::kWorld, nu
                             n++;
                     return n;
                 });
+
+void* active_consequence_caster(int ab_type, void** out_chief)
+{
+    if (out_chief)
+        *out_chief = nullptr;
+    if (!is_host())
+        return nullptr;
+    double now = H ? H->time_seconds() : 0.0;
+    const ActiveConsAbility* best = nullptr;
+    for (const auto& ac : g_cons_active) {
+        if (now >= ac.until || !game::alive(ac.tribe) || !game::alive(ac.chief))
+            continue;
+        if (ab_type != 0 && ac.ab_type != ab_type)
+            continue;
+        if (!best || ac.until > best->until)
+            best = &ac;
+    }
+    if (!best)
+        return nullptr;
+    if (out_chief)
+        *out_chief = best->chief.p;
+    return best->tribe.p;
+}
 
 bool cons_active_match(void* self, void* bt_tribe, double now, bool& out_together)
 {
@@ -125,6 +151,29 @@ uintptr_t a_TribeAbilities, a_CreatureAbilityIndex, a_BTPostStimulus, a_BarStatu
 static uintptr_t a_BarPtr, a_BarRebuild, a_BarAbility, a_RemoveProp,
     a_SocialMeterVis, a_PerfSucceeded, a_TribeUIGet, a_RelMgrGet, a_RelCalc, a_RelLevel;
 static uintptr_t a_AbilityUse; // BUG-1564
+using AbilityUse_t = void(SK_CDECL*)(void*, int);
+static AbilityUse_t o_AbilityUse = nullptr;
+static void SK_CDECL h_AbilityUse(void* c, int ab_idx)
+{
+    if (!g_in_guest_cons_use && is_host() && active() && game::mode_id() == modes::kTribe && c && is_citizen(c) &&
+        ab_idx >= 0 && vtable_ok(c, 0xB8) && skg::readable((const uint8_t*)c + kOwnerTribeOff, 4)) {
+        void* ct = F<void*>(c, kOwnerTribeOff);
+        if (ct && ct == player_tribe()) {
+            void* ab = vcall<void*>(c, 0xB4 / 4, ab_idx);
+            if (ab && skg::readable(ab, 0x10)) {
+                int ab_type = F<int>(ab, 0x08);
+                if (tribe_logic::is_consequence_ability_type(ab_type)) {
+                    double now = H ? H->time_seconds() : 0.0;
+                    g_cons_active[0] = {game::live_ref(c, kMemberNoun), game::live_ref(ct, kTribeNoun), now + 20.0,
+                                        false, ab_type};
+                    if (ab_type == tribe_logic::kConsAbilityFireworks)
+                        record_recent_tribe_event(g_recent_fireworks, ct, game::position(c), now, 25.0);
+                }
+            }
+        }
+    }
+    o_AbilityUse(c, ab_idx);
+}
 using BarStatus_t = int(SK_CDECL*)(int);
 static BarStatus_t o_BarStatus;
 using SelectedCD_t = float(SK_CDECL*)(int); // BUG-2038
@@ -395,7 +444,7 @@ bool host_consequence_ability(uint8_t from, int ab_type, const net::Vec3& /*pos*
                 }
                 int idx = -1;
                 {
-                    ScopedTribePtr probe(F<void*>(target_tribe, 0x11C), cand, true, "tribe.cons_probe");
+                    ScopedTribeLeader probe(target_tribe, cand, true, "tribe.cons_probe", true);
                     ScopedTribeInt staff_guard(held_slot, 0xB, need_staff, "tribe.cons_probe_staff");
                     idx = chieftain_ability_index_for_type(cand, ab_type);
                     // BUG-1857 / BUG-1864 / BUG-2029: Grow +0xC28 while cand holds tribe+0x11C + temporary 0xB staff slot
@@ -473,12 +522,8 @@ bool host_consequence_ability(uint8_t from, int ab_type, const net::Vec3& /*pos*
         chief = nullptr;
         ab_idx = -1;
     }
-    void* dummy_chief_slot = nullptr;
-    void*& tribe_chief_slot = (temp_swap_chief && target_tribe && skg::readable(target_tribe, 0x120))
-                                  ? F<void*>(target_tribe, 0x11C)
-                                  : dummy_chief_slot;
-    ScopedTribePtr chief_swap_guard(tribe_chief_slot, chief, temp_swap_chief && target_tribe != nullptr,
-                                    "tribe.cons_chief");
+    ScopedTribeLeader chief_swap_guard(target_tribe, chief, temp_swap_chief && target_tribe != nullptr,
+                                       "tribe.cons_chief", true);
     int dummy_use_held = 0;
     bool chief_need_staff = chief && skg::readable((const uint8_t*)chief + kHeldToolOff, 4) &&
                             tribe_logic::needs_staff_slot_for_consequence(F<int>(chief, kHeldToolOff));
@@ -504,7 +549,7 @@ bool host_consequence_ability(uint8_t from, int ab_type, const net::Vec3& /*pos*
     }
     if (from < 8)
         g_cons_active[from] = {game::live_ref(chief, kMemberNoun), game::live_ref(target_tribe, kTribeNoun),
-                               now + 20.0, temp_swap_chief};
+                               now + 20.0, temp_swap_chief, ab_type};
     if (temp_swap_chief && ab_idx >= 0 && ab_idx < 88 && skg::readable((uint8_t*)chief + 0xBF8, 0x38)) {
         // BUG-1864: Non-leader citizens are not recharged on consequence slots by cCreatureBase::Update (0x00C15540),
         // so clear stale native recharging bit/pct once g_cons_cd already approved this cast.
@@ -522,7 +567,11 @@ bool host_consequence_ability(uint8_t from, int ab_type, const net::Vec3& /*pos*
     {
         ScopedTribePtr spoof_guard(g_spoof_player_tribe, target_tribe,
                                    rivals_on && target_tribe && target_tribe != player_tribe(), "tribe.cons_spoof");
-        skg::cdecl_call<void>(a_AbilityUse, chief, ab_idx);
+        callguard::Hold guest_cons_hold(g_in_guest_cons_use);
+        if (o_AbilityUse)
+            o_AbilityUse(chief, ab_idx);
+        else
+            skg::cdecl_call<void>(a_AbilityUse, chief, ab_idx);
     }
     double cd_sec = tribe_logic::consequence_guard_cooldown(chieftain_ability_recharge_sec(chief, ab_idx));
     g_cons_cd.mark_used_key(pkey, ab_type, now, cd_sec);
@@ -1745,6 +1794,8 @@ void abilities_init()
     a_RelMgrGet = H->sym("Simulator::cRelationshipManager::Get");
     a_RelCalc = H->sym("Simulator::cRelationshipManager::CalculateRelationship");
     a_RelLevel = H->sym("Simulator::cRelationshipManager::GetRelationshipLevel");
+    if (a_AbilityUse) // Pass 2 #278 P1 #4/#6: record Host Fireworks & consequence casts
+        H->hook_create(M, (void*)a_AbilityUse, (void*)h_AbilityUse, (void**)&o_AbilityUse);
     if (a_BarStatus) // BUG-1561
         H->hook_create(M, (void*)a_BarStatus, (void*)h_BarStatus, (void**)&o_BarStatus);
     if (uintptr_t a = H->sym("SporeCoop::TribeAbility_SelectedCD")) // BUG-2038

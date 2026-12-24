@@ -1016,12 +1016,22 @@ inline size_t community_sell_cast_slot(bool fix_on)
     return fix_on ? kSpatialCastVtableSlot : (0x0C / 4);
 }
 
-inline int32_t tool_sell_refund(int tool_type)
+// Pass 2 #302 P1 #30: Match retail cCommunityEditor refund formula (EP1 0x00D0AD7B..0x00D0AE28):
+// max(0, (cost - tool->GetRefundMoney()) * 0.75f), where GetRefundMoney() returns damage repair deduction.
+constexpr float kToolSellRefundScale = 0.75f;
+
+inline int32_t tool_sell_refund(int tool_type, int32_t repair_cost = 0, float refund_scale = kToolSellRefundScale)
 {
     if (tool_type < kMinToolKind || tool_type > kMaxToolKind)
         return 0;
     int32_t c = tool_buy_cost(tool_type, false);
-    return c > 0 ? c : 0;
+    if (c <= 0 || !std::isfinite(refund_scale) || refund_scale <= 0.0f)
+        return 0;
+    int32_t rc = repair_cost > 0 ? repair_cost : 0;
+    float net = (float)c - (float)rc;
+    if (net <= 0.0f)
+        return 0;
+    return (int32_t)(net * refund_scale);
 }
 
 // A knocked-out chieftain has +0xB58 bit 0x800 set and/or BT node 0x05CA7FA7 even while HP > 0 (0.3f floor).
@@ -2000,5 +2010,178 @@ inline RelPairNorm normalize_tribe_rel_pair(bool rivals_active, bool is_host, ui
         return RelPairNorm::Keep;
     return RelPairNorm::Passthrough;
 }
+
+// Pass 2 #320 P1 #4: Determine whether CalculateRelationshipAbsolute (EP1 0x00D05BF5) should spoof GetPlayerTribe()
+// to a Rival Guest tribe so cTribe::mInitialRelationship (+0x2C4) applies symmetrically to Guest-vs-NPC pairs.
+// Never spoofs PvP pairs or Host-vs-NPC pairs (prevents Civ/Tribe mutual-spoof recursion).
+inline uint8_t initial_rel_spoof_guest(bool rivals_active, bool is_host, uint8_t owner_a, uint8_t owner_b)
+{
+    if (!rivals_active || !is_host)
+        return kNoOwner;
+    const bool a_guest = rivals::valid_player(owner_a) && owner_a != 0;
+    const bool b_guest = rivals::valid_player(owner_b) && owner_b != 0;
+    const bool a_player = rivals::valid_player(owner_a);
+    const bool b_player = rivals::valid_player(owner_b);
+    if (a_guest && !b_player)
+        return owner_a;
+    if (b_guest && !a_player)
+        return owner_b;
+    return kNoOwner;
+}
+
+// Pass 2 #278 P1 #5 + #311 Guardrail B: Per-player Gift/Fireworks relationship decay timer table on Host so Guest
+// gifts (BT_DeliverGift 0x00DBB7D0) and Fireworks (BT_FireworksReaction 0x00DAE910) decay strictly against the
+// casting Guest instead of arming shared npc_tribe+0x2CC against Host.
+struct GuestGiftDecayEntry {
+    uint8_t pid = kNoOwner;
+    uint32_t npc_pol = 0;
+    float remaining = 0.0f;
+};
+
+struct GuestGiftDecayTable {
+    std::vector<GuestGiftDecayEntry> entries;
+
+    void clear() { entries.clear(); }
+
+    void arm(uint8_t pid, uint32_t npc_pol, float duration_sec)
+    {
+        if (!rivals::valid_player(pid) || pid == 0 || npc_pol == 0 || !std::isfinite(duration_sec) ||
+            duration_sec <= 0.0f)
+            return;
+        for (auto& e : entries) {
+            if (e.pid == pid && e.npc_pol == npc_pol) {
+                e.remaining = duration_sec;
+                return;
+            }
+        }
+        if (entries.size() < 128)
+            entries.push_back({pid, npc_pol, duration_sec});
+    }
+
+    void clear_pair(uint8_t pid, uint32_t npc_pol)
+    {
+        std::erase_if(entries, [&](const GuestGiftDecayEntry& e) { return e.pid == pid && e.npc_pol == npc_pol; });
+    }
+
+    void clear_player(uint8_t pid)
+    {
+        std::erase_if(entries, [&](const GuestGiftDecayEntry& e) { return e.pid == pid; });
+    }
+
+    void clear_npc(uint32_t npc_pol)
+    {
+        std::erase_if(entries, [&](const GuestGiftDecayEntry& e) { return e.npc_pol == npc_pol; });
+    }
+
+    std::vector<std::pair<uint8_t, uint32_t>> tick(float dt)
+    {
+        std::vector<std::pair<uint8_t, uint32_t>> expired;
+        if (!std::isfinite(dt) || dt <= 0.0f)
+            return expired;
+        for (auto it = entries.begin(); it != entries.end();) {
+            it->remaining -= dt;
+            if (it->remaining <= 0.0f) {
+                expired.push_back({it->pid, it->npc_pol});
+                it = entries.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        return expired;
+    }
+};
+
+// Pass 2 #320 P1 #5 + Rare Drama Event Parity: Per-player unattended timer for cTribeFoodRaidEvent (0x00D4EDD0 /
+// 0x00D4F050 / 0x00D4F210), fair round-robin target selection for cNightPredatorEvent / cUFOAbductionEvent
+// (0x00D4F8A0) + UFO_FOLLOW_AVATAR_Tick (0x00DC26B0), and symmetric Tribal vignette target selection (0x00DB60C0 /
+// 0x00DB6530).
+struct TribeDramaParityState {
+    float food_raid_away_sec[rivals::kMaxPlayers] = {};
+    uint8_t food_raid_rr = 0;
+    uint8_t ufo_rr = 0;
+    uint8_t vignette_rr = 0;
+
+    void clear()
+    {
+        for (float& s : food_raid_away_sec)
+            s = 0.0f;
+        food_raid_rr = 0;
+        ufo_rr = 0;
+        vignette_rr = 0;
+    }
+
+    void clear_player(uint8_t pid)
+    {
+        if (rivals::valid_player(pid))
+            food_raid_away_sec[pid] = 0.0f;
+    }
+
+    void tick_food_raid_player(uint8_t pid, bool live_village, bool has_defender_home, float dt)
+    {
+        if (!rivals::valid_player(pid) || !std::isfinite(dt) || dt < 0.0f)
+            return;
+        if (!live_village || has_defender_home)
+            food_raid_away_sec[pid] = 0.0f;
+        else
+            food_raid_away_sec[pid] += dt;
+    }
+
+    // Pick the live unattended player tribe with the highest away_sec (breaking ties round-robin from food_raid_rr).
+    uint8_t select_food_raid_candidate(uint8_t live_mask, uint8_t defended_mask) const
+    {
+        uint8_t best_pid = kNoOwner;
+        float best_sec = -1.0f;
+        for (int off = 0; off < rivals::kMaxPlayers; off++) {
+            uint8_t pid = (uint8_t)((food_raid_rr + off) % rivals::kMaxPlayers);
+            if ((live_mask & (1u << pid)) == 0u)
+                continue;
+            if ((defended_mask & (1u << pid)) != 0u)
+                continue;
+            float s = food_raid_away_sec[pid];
+            if (s > best_sec + 1e-4f) {
+                best_sec = s;
+                best_pid = pid;
+            }
+        }
+        return best_pid;
+    }
+
+    void note_food_raid_triggered(uint8_t pid)
+    {
+        if (rivals::valid_player(pid)) {
+            food_raid_away_sec[pid] = 0.0f;
+            food_raid_rr = (uint8_t)((pid + 1) % rivals::kMaxPlayers);
+        }
+    }
+
+    static uint8_t select_round_robin_player(uint8_t& rr_cursor, uint8_t live_mask)
+    {
+        if (live_mask == 0u)
+            return kNoOwner;
+        for (int off = 0; off < rivals::kMaxPlayers; off++) {
+            uint8_t pid = (uint8_t)((rr_cursor + off) % rivals::kMaxPlayers);
+            if ((live_mask & (1u << pid)) != 0u) {
+                rr_cursor = (uint8_t)((pid + 1) % rivals::kMaxPlayers);
+                return pid;
+            }
+        }
+        return kNoOwner;
+    }
+
+    uint8_t next_ufo_target(uint8_t live_mask) { return select_round_robin_player(ufo_rr, live_mask); }
+
+    // For Tribal vignettes (0x00DB60C0 / 0x00DB6530): player-owned villages spoof to themselves so Guest villages
+    // evaluate rel = -1 (player-village vignettes) just like Host; NPC villages pick nearest active player tribe
+    // (or round-robin fallback if no distance winner) so NPC relationship vignettes reflect Rival Guests too.
+    uint8_t select_vignette_spoof_owner(uint8_t citizen_tribe_owner, uint8_t nearest_live_player,
+                                        uint8_t live_mask)
+    {
+        if (rivals::valid_player(citizen_tribe_owner))
+            return citizen_tribe_owner;
+        if (rivals::valid_player(nearest_live_player) && (live_mask & (1u << nearest_live_player)) != 0u)
+            return nearest_live_player;
+        return select_round_robin_player(vignette_rr, live_mask);
+    }
+};
 
 } // namespace tribe_rivals
