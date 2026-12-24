@@ -2761,28 +2761,32 @@ static void SK_THISCALL h_CivRefreshUnlocks(void* civ)
                 uint32_t o1 = F<uint32_t>(pl, 0x1100);
                 uint32_t o2 = F<uint32_t>(pl, 0x1104);
                 size_t m0 = 0, m1 = 0, m2 = 0;
+                bool s0 = false, s1 = false, s2 = false;
                 if (should_swap_guest_card(owns_cards, c0, o0)) {
                     m0 = game::swap_open(game::swap_undo_u32, (uint8_t*)pl + 0x10FC, o0, "civ.sw_card_cell");
+                    s0 = true;
                     F<uint32_t>(pl, 0x10FC) = c0;
                 }
                 if (should_swap_guest_card(owns_cards, c1, o1)) {
                     m1 = game::swap_open(game::swap_undo_u32, (uint8_t*)pl + 0x1100, o1, "civ.sw_card_crea");
+                    s1 = true;
                     F<uint32_t>(pl, 0x1100) = c1;
                 }
                 if (should_swap_guest_card(owns_cards, c2, o2)) {
                     m2 = game::swap_open(game::swap_undo_u32, (uint8_t*)pl + 0x1104, o2, "civ.sw_card_tribe");
+                    s2 = true;
                     F<uint32_t>(pl, 0x1104) = c2;
                 }
                 o_CivRefreshUnlocks(civ);
-                if (m2) {
+                if (s2) {
                     F<uint32_t>(pl, 0x1104) = o2;
                     game::swap_close(m2);
                 }
-                if (m1) {
+                if (s1) {
                     F<uint32_t>(pl, 0x1100) = o1;
                     game::swap_close(m1);
                 }
-                if (m0) {
+                if (s0) {
                     F<uint32_t>(pl, 0x10FC) = o0;
                     game::swap_close(m0);
                 }
@@ -2810,28 +2814,32 @@ static int SK_CDECL h_GetSuperweaponKind(uint32_t btn_id)
                 uint32_t o1 = F<uint32_t>(pl, 0x1100);
                 uint32_t o2 = F<uint32_t>(pl, 0x1104);
                 size_t m0 = 0, m1 = 0, m2 = 0;
+                bool s0 = false, s1 = false, s2 = false;
                 if (should_swap_guest_card(owns_cards, c0, o0)) {
                     m0 = game::swap_open(game::swap_undo_u32, (uint8_t*)pl + 0x10FC, o0, "civ.sw_kind_cell");
+                    s0 = true;
                     F<uint32_t>(pl, 0x10FC) = c0;
                 }
                 if (should_swap_guest_card(owns_cards, c1, o1)) {
                     m1 = game::swap_open(game::swap_undo_u32, (uint8_t*)pl + 0x1100, o1, "civ.sw_kind_crea");
+                    s1 = true;
                     F<uint32_t>(pl, 0x1100) = c1;
                 }
                 if (should_swap_guest_card(owns_cards, c2, o2)) {
                     m2 = game::swap_open(game::swap_undo_u32, (uint8_t*)pl + 0x1104, o2, "civ.sw_kind_tribe");
+                    s2 = true;
                     F<uint32_t>(pl, 0x1104) = c2;
                 }
                 int r = o_GetSuperweaponKind(btn_id);
-                if (m2) {
+                if (s2) {
                     F<uint32_t>(pl, 0x1104) = o2;
                     game::swap_close(m2);
                 }
-                if (m1) {
+                if (s1) {
                     F<uint32_t>(pl, 0x1100) = o1;
                     game::swap_close(m1);
                 }
-                if (m0) {
+                if (s0) {
                     F<uint32_t>(pl, 0x10FC) = o0;
                     game::swap_close(m0);
                 }
@@ -2926,27 +2934,31 @@ static float SK_THISCALL h_RelCalcAbs(void* rm, uint32_t polA, uint32_t polB, in
     callguard::Hold reentry(g_in_rel_calc_abs);
     uint8_t prev_is_player = 0;
     size_t m_player = 0;
+    bool sw_player = false;
     if (guest_civ && skg::readable(guest_civ, kCivIsPlayer + 1) && F<uint8_t>(guest_civ, kCivIsPlayer) == 0) {
         prev_is_player = 0;
         m_player = game::swap_open(game::swap_undo_u8, (uint8_t*)guest_civ + kCivIsPlayer, 0, "civ.rel_abs_guest");
+        sw_player = true;
         F<uint8_t>(guest_civ, kCivIsPlayer) = 1;
     }
     int prev_npc_4b8 = 0;
     size_t m_4b8 = 0;
+    bool sw_4b8 = false;
     if (npc_civ && skg::readable(npc_civ, 0x4BC) && F<int>(npc_civ, 0x4B8) > 0) {
         prev_npc_4b8 = F<int>(npc_civ, 0x4B8);
         m_4b8 = game::swap_open(game::swap_undo_u32, (uint8_t*)npc_civ + 0x4B8, (uint32_t)prev_npc_4b8,
                                 "civ.rel_abs_4b8");
+        sw_4b8 = true;
         F<int>(npc_civ, 0x4B8) = 0;
     }
 
     float r = o_RelCalcAbs(rm, polA, polB, flag);
 
-    if (m_4b8) {
+    if (sw_4b8) {
         F<int>(npc_civ, 0x4B8) = prev_npc_4b8;
         game::swap_close(m_4b8);
     }
-    if (m_player) {
+    if (sw_player) {
         F<uint8_t>(guest_civ, kCivIsPlayer) = prev_is_player;
         game::swap_close(m_player);
     }

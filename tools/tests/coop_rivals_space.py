@@ -350,7 +350,9 @@ def main():
             ck('ok' in sm_out and h_rel2_after is not None and h_rel2_before is not None and h_rel2_after > h_rel2_before,
                f'Influence SmoothOver: raised host relation with hostile {npc2} ({h_rel2_before:.2f} -> {h_rel2_after:.2f})')
 
-            # 4d. Protect by guest blocks host's TurnAgainst on npc1
+            # 4d. Protect by guest requires alliance (GD-41, BUG-2056) and blocks host's TurnAgainst on npc1
+            sp(guest, f'diplomacy ally 0x{npc1}')
+            time.sleep(2.5)  # wait for guest kNpcRelSyncOp (2 s cadence) to report allied status to host
             guest.call(f'coop.rivals influence protect 0x{npc1}')
             wait(lambda: 'prots=1' in rivals_out(host), 10, 0.3)
             turn_blk = host.call(f'coop.rivals influence turn 0x{npc1} 1').get('out') or ''
@@ -402,16 +404,20 @@ def main():
            'F9 Rivals UI displays Space Rivals homeworld protection & progress rows')
 
         # ---- 6. Chronicle Galaxy Core Finale & Winner Summary ----
-        # GD-43: Galaxy Core finale awards +150 pts; give host 100 prior points so guest wins (150 > 100)
+        # GD-43: Galaxy Core finale awards +150 pts; give host 100 prior points so guest wins (guest_pre + 150 > 100)
+        m_pre = re.search(r'totals=\[(\d+),(\d+),', rivals_out(host))
+        h_pre = int(m_pre.group(1)) if m_pre else 0
+        g_pre = int(m_pre.group(2)) if m_pre else 0
         host.call('coop.rivals chronicle add 0 100 prior_stage')
         time.sleep(0.5)
+        exp_totals = f'totals=[{h_pre + 100},{g_pre + 150},0,0] leader=1'
         sp(guest, 'rivals test_core 1')
         fin_synced = wait(
             lambda: (
                 sr_status(host).get('finale_awarded') == '1'
                 and sr_status(guest).get('finale_awarded') == '1'
-                and 'totals=[100,150,0,0] leader=1' in rivals_out(host)
-                and 'totals=[100,150,0,0] leader=1' in rivals_out(guest)
+                and exp_totals in rivals_out(host)
+                and exp_totals in rivals_out(guest)
             ),
             15,
             0.5,
@@ -422,7 +428,7 @@ def main():
         # Second player entering core does NOT receive a duplicate bonus
         sp(host, 'rivals test_core 0')
         time.sleep(1.0)
-        ck('totals=[100,150,0,0] leader=1' in rivals_out(host),
+        ck(exp_totals in rivals_out(host),
            'Chronicle Galaxy Core finale: second core entry does not duplicate bonus')
 
         hs_fin = sr_status(host)['text']

@@ -1704,7 +1704,9 @@ WORLD_STATE(
         g_combat_music_mismatch_streak = 0;
         g_combat_music_meteor_was_active = false;
     },
-    []() -> size_t { return g_combat_music_need_reset ? 1u : 0u; });
+    []() -> size_t {
+        return (g_combat_music_mismatch_streak > 0 ? 1u : 0u) + (g_combat_music_meteor_was_active ? 1u : 0u);
+    });
 
 bool has_bt_node(void* c, uint32_t node_id)
 {
