@@ -33,6 +33,122 @@ inline bool peer_supports(const std::vector<net::FamilyRev>& fams, bool has)
     return net::compat::has_minor(fams, has, (uint8_t)net::Family::creature, 1, wire::adv_editor::kCreatureMinor);
 }
 
+struct OpExtra {
+    bool has_elevation = false;
+    float elevation = 0.f;
+    uint32_t clone_src_uid = 0;
+};
+
+constexpr uint16_t kOpExtTag = 0xAE20u;
+constexpr uint16_t kSnapElevTag = 0xAE21u;
+
+inline bool valid_elevation(float e)
+{
+    return std::isfinite(e) && std::fabs(e) <= wire::adv_editor::kMaxCoord;
+}
+
+inline void write_op_extra_tail(net::Writer& w, const OpExtra& ex)
+{
+    uint8_t flags = 0;
+    if (ex.has_elevation && valid_elevation(ex.elevation))
+        flags |= 1u;
+    if (ex.clone_src_uid != 0)
+        flags |= 2u;
+    if (flags == 0)
+        return;
+    w.u16(kOpExtTag);
+    w.u8(flags);
+    if (flags & 1u)
+        w.f32(ex.elevation);
+    if (flags & 2u)
+        w.u32(ex.clone_src_uid);
+}
+
+inline void read_op_extra_tail(net::Reader& r, OpExtra& out)
+{
+    out = OpExtra{};
+    if (r.left() < 3)
+        return;
+    uint16_t tag = r.u16();
+    uint8_t flags = r.u8();
+    if (!r.ok() || tag != kOpExtTag || (flags & ~3u) != 0) {
+        out = OpExtra{};
+        return;
+    }
+    if (flags & 1u) {
+        if (r.left() < 4) {
+            out = OpExtra{};
+            return;
+        }
+        float e = r.f32();
+        if (r.ok() && valid_elevation(e)) {
+            out.has_elevation = true;
+            out.elevation = e;
+        }
+    }
+    if (flags & 2u) {
+        if (r.left() < 4) {
+            out = OpExtra{};
+            return;
+        }
+        uint32_t src = r.u32();
+        if (r.ok())
+            out.clone_src_uid = src;
+    }
+}
+
+inline void write_preview_elevation_tail(net::Writer& w, float elevation)
+{
+    if (!valid_elevation(elevation))
+        return;
+    w.u16(kOpExtTag);
+    w.f32(elevation);
+}
+
+inline void read_preview_elevation_tail(net::Reader& r, float& out_elev, bool& out_has)
+{
+    out_elev = 0.f;
+    out_has = false;
+    if (r.left() < 6)
+        return;
+    uint16_t tag = r.u16();
+    float e = r.f32();
+    if (r.ok() && tag == kOpExtTag && valid_elevation(e)) {
+        out_elev = e;
+        out_has = true;
+    }
+}
+
+inline void write_snapshot_elevations_tail(net::Writer& w, const std::vector<float>& elevs)
+{
+    if (elevs.empty() || elevs.size() > wire::adv_editor::kMaxMarkersPerChunk)
+        return;
+    w.u16(kSnapElevTag);
+    w.u8((uint8_t)elevs.size());
+    for (float e : elevs)
+        w.f32(valid_elevation(e) ? e : 0.f);
+}
+
+inline void read_snapshot_elevations_tail(net::Reader& r, size_t expected_count, std::vector<float>& out)
+{
+    out.clear();
+    if (expected_count == 0 || r.left() < 3 + expected_count * 4u)
+        return;
+    uint16_t tag = r.u16();
+    uint8_t n = r.u8();
+    if (!r.ok() || tag != kSnapElevTag || (size_t)n != expected_count)
+        return;
+    out.reserve(n);
+    for (uint8_t i = 0; i < n; i++) {
+        float e = r.f32();
+        if (!r.ok() || !valid_elevation(e)) {
+            out.clear();
+            return;
+        }
+        out.push_back(e);
+    }
+}
+
 struct DraftState {
     wire::Key3 draft_key;
     uint32_t session_id = 0;
@@ -41,6 +157,7 @@ struct DraftState {
     uint8_t current_act = 0;
     wire::Key3 captain_key;
     std::map<uint32_t, wire::adv_editor::MarkerRec> markers;
+    std::unordered_map<uint32_t, float> marker_elevations;
 
     void reset()
     {
@@ -51,13 +168,59 @@ struct DraftState {
         current_act = 0;
         captain_key = {};
         markers.clear();
+        marker_elevations.clear();
     }
 
     bool active() const { return session_id != 0; }
+
+    float elevation_of(uint32_t uid) const
+    {
+        auto it = marker_elevations.find(uid);
+        return it == marker_elevations.end() ? 0.f : it->second;
+    }
+
+    void set_elevation(uint32_t uid, float elev)
+    {
+        if (uid != 0 && valid_elevation(elev))
+            marker_elevations[uid] = elev;
+    }
+
+    // Removes all markers belonging to `class_id` (used on cScenarioData::RemoveClass).
+    std::vector<uint32_t> prune_class(int32_t class_id)
+    {
+        std::vector<uint32_t> removed;
+        for (auto it = markers.begin(); it != markers.end();) {
+            if (it->second.class_id == class_id) {
+                removed.push_back(it->first);
+                marker_elevations.erase(it->first);
+                it = markers.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        return removed;
+    }
+
+    // Removes markers whose class_id no longer exists in the reloaded resource before Pass D reconciliation.
+    template <class ExistsFn>
+    std::vector<uint32_t> prune_missing_classes(ExistsFn&& class_exists)
+    {
+        std::vector<uint32_t> removed;
+        for (auto it = markers.begin(); it != markers.end();) {
+            if (!class_exists(it->second.class_id)) {
+                removed.push_back(it->first);
+                marker_elevations.erase(it->first);
+                it = markers.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        return removed;
+    }
 };
 
 // Applies a validated concrete delta op (never OP_UNDO/OP_REDO) to `st`. Returns false if invalid.
-inline bool apply_concrete_op(DraftState& st, const wire::adv_editor::OpData& op)
+inline bool apply_concrete_op(DraftState& st, const wire::adv_editor::OpData& op, const OpExtra* extra = nullptr)
 {
     using namespace wire::adv_editor;
     switch (op.kind) {
@@ -75,6 +238,10 @@ inline bool apply_concrete_op(DraftState& st, const wire::adv_editor::OpData& op
             m.rot[i] = op.rot[i];
         m.scale = op.scale;
         st.markers[m.uid] = m;
+        if (extra && extra->has_elevation && valid_elevation(extra->elevation))
+            st.marker_elevations[m.uid] = extra->elevation;
+        else
+            st.marker_elevations.erase(m.uid);
         return true;
     }
     case OP_DELETE_MARKER: {
@@ -82,6 +249,7 @@ inline bool apply_concrete_op(DraftState& st, const wire::adv_editor::OpData& op
         if (it == st.markers.end())
             return false;
         st.markers.erase(it);
+        st.marker_elevations.erase(op.uid);
         return true;
     }
     case OP_TRANSFORM_MARKER: {
@@ -93,6 +261,8 @@ inline bool apply_concrete_op(DraftState& st, const wire::adv_editor::OpData& op
         for (int i = 0; i < 4; i++)
             it->second.rot[i] = op.rot[i];
         it->second.scale = op.scale;
+        if (extra && extra->has_elevation && valid_elevation(extra->elevation))
+            st.marker_elevations[op.uid] = extra->elevation;
         return true;
     }
     case OP_ADD_ACT: {
@@ -467,6 +637,7 @@ enum class UndoRoute : uint8_t {
     None = 0,
     Native = 1,
     Synced = 2,
+    CancelOnly = 3,
 };
 
 // Routes Ctrl+Z / Ctrl+Y between the shared Adventure Editor op log and Spore's native ScenarioEditHistory
@@ -480,6 +651,7 @@ struct UndoRouter {
     std::vector<uint32_t> undo_revs;
     std::vector<uint32_t> redo_revs;
     bool pending_synced_gesture = false;
+    bool pending_cancel_only = false;
     bool had_synced_commit = false;
     bool has_native_start_rev = false;
     uint32_t native_start_rev = 0;
@@ -492,6 +664,7 @@ struct UndoRouter {
         undo_revs.clear();
         redo_revs.clear();
         pending_synced_gesture = false;
+        pending_cancel_only = false;
         had_synced_commit = false;
         has_native_start_rev = false;
         native_start_rev = 0;
@@ -509,19 +682,43 @@ struct UndoRouter {
     // so any remote commit arriving between StartHistory and CommitHistory marks the entry stale (GD-50).
     void on_native_start(uint32_t cur_remote_rev = 0)
     {
+        pending_cancel_only = false;
         has_native_start_rev = true;
         native_start_rev = std::max(cur_remote_rev, last_remote_rev);
     }
 
+    // Called from h_CancelHistory (EP1 0x00F3BF50) so aborted gestures never leak pending_synced_gesture
+    // onto the next native Goal/Cast/Dialogue/Act edit.
+    void on_cancel_history()
+    {
+        pending_synced_gesture = false;
+        pending_cancel_only = false;
+        has_native_start_rev = false;
+    }
+
     // Called when any synced edit hook fires (Create/Clone/Delete/Transform marker, Add/Delete Act, SetCaptain).
-    void mark_synced_gesture() { pending_synced_gesture = true; }
+    void mark_synced_gesture()
+    {
+        pending_synced_gesture = true;
+        pending_cancel_only = false;
+    }
+
+    // Called when a history-wrapped hook denies a local edit (lease-denied Delete/Drag, Follower-denied
+    // DeleteAct/SetCaptain) so h_CommitHistory invokes CancelHistoryEntry without o_CommitHistory or BLOB_RESOURCE.
+    void mark_cancel_only() { pending_cancel_only = true; }
 
     // Called from h_CommitHistory after flushing dirty transforms.
-    // Records whether this history commit belonged to a synced op or a native-only edit.
+    // Records whether this history commit belonged to a synced op, a cancelled denial, or a native-only edit.
     UndoRoute on_commit_history(uint32_t cur_remote_rev = 0)
     {
+        if (pending_cancel_only && !pending_synced_gesture) {
+            pending_cancel_only = false;
+            has_native_start_rev = false;
+            return UndoRoute::CancelOnly;
+        }
         UndoRoute kind = pending_synced_gesture ? UndoRoute::Synced : UndoRoute::Native;
         pending_synced_gesture = false;
+        pending_cancel_only = false;
         uint32_t rev = std::max(cur_remote_rev, last_remote_rev);
         if (kind == UndoRoute::Native && has_native_start_rev)
             rev = native_start_rev;
@@ -537,6 +734,7 @@ struct UndoRouter {
     void on_native_commit(uint32_t cur_remote_rev = 0)
     {
         pending_synced_gesture = false;
+        pending_cancel_only = false;
         has_native_start_rev = false;
         push_undo(UndoRoute::Native, std::max(cur_remote_rev, last_remote_rev));
     }
@@ -796,7 +994,128 @@ inline CommitHistoryAction decide_commit_history_action(UndoRoute route)
         return {true, false, false};
     if (route == UndoRoute::Synced)
         return {false, true, true};
+    // UndoRoute::CancelOnly and UndoRoute::None: cancel pending native snapshot without pushing Undo or bumping dirty.
     return {false, true, false};
+}
+
+// Non-history callers of SetCaptainAsset (EP1 0x00ED108C, 0x00EF1F33) must not poison UndoRouter.
+inline bool is_history_wrapped_captain_set(bool history_open, bool is_known_non_history_caller)
+{
+    return history_open && !is_known_non_history_caller;
+}
+
+// Restore receiver's old terraform parent PropertyList ONLY if the incoming blob did not resolve a new
+// Planet Theme parent (0x00B2CCCB via cPropertyManager::ApplyParentProperty).
+inline bool should_restore_orig_terraform_parent(bool has_orig_parent, bool has_new_parent)
+{
+    return has_orig_parent && !has_new_parent;
+}
+
+// Tracks Follower UI marker creates awaiting Leader K_OP_APPLIED / K_OP_REJECT so:
+//   - Cursor moves during Paste (Ctrl+C/Ctrl+V) update the pending slot transform instead of snapping back to P_old;
+//   - Invalid Paste / quick invalid drop (local h_DeleteMarker before K_OP_APPLIED) marks the pending create cancelled
+//     so K_OP_APPLIED immediately emits OP_DELETE_MARKER instead of respawning a permanent ghost marker.
+struct PendingLocalCreate {
+    uint32_t client_op_id = 0;
+    uint32_t slot_idx = 0;
+    bool cancelled = false;
+    bool transform_updated = false;
+    float pos[3] = {};
+    float rot[4] = {0.f, 0.f, 0.f, 1.f};
+    float scale = 1.f;
+    float elevation = 0.f;
+};
+
+struct PendingCreateTracker {
+    std::unordered_map<uint32_t, PendingLocalCreate> by_op;
+
+    void clear() { by_op.clear(); }
+    bool empty() const { return by_op.empty(); }
+    size_t size() const { return by_op.size(); }
+
+    void add(uint32_t client_op_id, uint32_t slot_idx)
+    {
+        if (client_op_id == 0)
+            return;
+        PendingLocalCreate e;
+        e.client_op_id = client_op_id;
+        e.slot_idx = slot_idx;
+        by_op[client_op_id] = e;
+    }
+
+    PendingLocalCreate* find_by_slot(uint32_t slot_idx)
+    {
+        PendingLocalCreate* best = nullptr;
+        for (auto& [cid, e] : by_op) {
+            if (!e.cancelled && e.slot_idx == slot_idx) {
+                if (!best || cid > best->client_op_id)
+                    best = &e;
+            }
+        }
+        return best;
+    }
+
+    bool update_transform(uint32_t slot_idx, const float pos[3], const float rot[4], float scale, float elevation = 0.f)
+    {
+        PendingLocalCreate* e = find_by_slot(slot_idx);
+        if (!e)
+            return false;
+        e->transform_updated = true;
+        for (int i = 0; i < 3; i++)
+            e->pos[i] = pos[i];
+        for (int i = 0; i < 4; i++)
+            e->rot[i] = rot[i];
+        e->scale = scale;
+        e->elevation = valid_elevation(elevation) ? elevation : 0.f;
+        return true;
+    }
+
+    bool mark_cancelled_by_slot(uint32_t slot_idx)
+    {
+        PendingLocalCreate* e = find_by_slot(slot_idx);
+        if (!e)
+            return false;
+        e->cancelled = true;
+        return true;
+    }
+
+    bool take(uint32_t client_op_id, PendingLocalCreate& out)
+    {
+        auto it = by_op.find(client_op_id);
+        if (it == by_op.end())
+            return false;
+        out = it->second;
+        by_op.erase(it);
+        return true;
+    }
+};
+
+// Tracks Test Play session identity across Edit Mode -> Test Play -> Edit Mode transitions so when the
+// Editor Leader exits Test Play (ScenarioMode_SwitchToEditMode 0x00EF1280), Followers return cleanly too.
+struct TestPlayReturnCtx {
+    bool active = false;
+    bool was_leader = false;
+    bool entered_play = false;
+    uint8_t leader_id = kNoOwner;
+    wire::Key3 draft_key;
+    uint32_t session_id = 0;
+
+    void reset()
+    {
+        active = false;
+        was_leader = false;
+        entered_play = false;
+        leader_id = kNoOwner;
+        draft_key = {};
+        session_id = 0;
+    }
+};
+
+inline bool should_follower_exit_test_play(const TestPlayReturnCtx& ctx, uint8_t from_peer, uint32_t msg_session_id,
+                                           uint8_t entering_play, bool in_test_play_submode)
+{
+    return entering_play == 0u && in_test_play_submode && ctx.active && !ctx.was_leader &&
+           from_peer == ctx.leader_id && msg_session_id != 0 && msg_session_id == ctx.session_id;
 }
 
 // ---------------------------------------------------------------- Per-Player Undo/Redo & Host Authority
@@ -814,6 +1133,8 @@ struct DeletedActSnapshot {
 struct GestureEntry {
     wire::adv_editor::OpData forward;
     wire::adv_editor::OpData inverse;
+    OpExtra forward_extra;
+    OpExtra inverse_extra;
     DeletedActSnapshot deleted_act;
 };
 
@@ -835,6 +1156,7 @@ struct HostEditor {
     LeaseTable leases;
     std::unordered_map<uint8_t, PlayerHistory> history;
     std::vector<wire::adv_editor::OpApplied> op_log;
+    std::vector<OpExtra> op_extra_log;
     uint32_t next_uid = 1;
     uint8_t leader_id = 0;
 
@@ -849,6 +1171,7 @@ struct HostEditor {
         leases.clear();
         history.clear();
         op_log.clear();
+        op_extra_log.clear();
         next_uid = 1;
         leader_id = 0;
     }
@@ -928,6 +1251,35 @@ struct HostEditor {
         return chunks;
     }
 
+    // Prunes all markers of a deleted cast class and releases their leases (cScenarioData::RemoveClass).
+    std::vector<uint32_t> on_class_removed(int32_t class_id)
+    {
+        auto removed = state.prune_class(class_id);
+        for (uint32_t uid : removed)
+            leases.force_clear(uid);
+        return removed;
+    }
+
+    // Prunes markers whose class no longer exists in the reloaded resource before Pass D reconciliation.
+    template <class ExistsFn>
+    std::vector<uint32_t> prune_missing_classes(ExistsFn&& class_exists)
+    {
+        auto removed = state.prune_missing_classes(std::forward<ExistsFn>(class_exists));
+        for (uint32_t uid : removed)
+            leases.force_clear(uid);
+        return removed;
+    }
+
+    // Returns elevations matching `chunk.markers` in exact order for optional K_SNAPSHOT trailing tail.
+    std::vector<float> elevations_for_chunk(const wire::adv_editor::SnapshotChunk& chunk) const
+    {
+        std::vector<float> out;
+        out.reserve(chunk.markers.size());
+        for (const auto& m : chunk.markers)
+            out.push_back(state.elevation_of(m.uid));
+        return out;
+    }
+
     // Bumps rev out-of-band (e.g. after full cScenarioResource blob reload) and clears op_log so
     // ops_since never returns non-contiguous deltas across the reload boundary (BUG-1790).
     void bump_rev_snapshot_only()
@@ -936,6 +1288,7 @@ struct HostEditor {
             return;
         state.rev++;
         op_log.clear();
+        op_extra_log.clear();
     }
 
     bool is_stale_resource_blob(uint8_t actor_id, uint8_t local_id, bool has_base_rev, uint32_t base_rev) const
@@ -945,9 +1298,12 @@ struct HostEditor {
 
     // If `last_rev` is reachable contiguously in `op_log` up to `state.rev`, returns the exact delta ops
     // after `last_rev`; else returns false (caller should send a full chunked snapshot).
-    bool ops_since(uint32_t last_rev, std::vector<wire::adv_editor::OpApplied>& out) const
+    bool ops_since(uint32_t last_rev, std::vector<wire::adv_editor::OpApplied>& out,
+                   std::vector<OpExtra>* out_extras = nullptr) const
     {
         out.clear();
+        if (out_extras)
+            out_extras->clear();
         if (!active())
             return false;
         if (last_rev == state.rev)
@@ -957,18 +1313,25 @@ struct HostEditor {
         if (op_log.front().rev > last_rev + 1)
             return false;
         uint32_t expected_rev = last_rev + 1;
-        for (const auto& a : op_log) {
+        for (size_t i = 0; i < op_log.size(); i++) {
+            const auto& a = op_log[i];
             if (a.rev <= last_rev)
                 continue;
             if (a.rev != expected_rev) {
                 out.clear();
+                if (out_extras)
+                    out_extras->clear();
                 return false;
             }
             out.push_back(a);
+            if (out_extras)
+                out_extras->push_back(i < op_extra_log.size() ? op_extra_log[i] : OpExtra{});
             expected_rev++;
         }
         if (expected_rev != state.rev + 1) {
             out.clear();
+            if (out_extras)
+                out_extras->clear();
             return false;
         }
         return true;
@@ -980,13 +1343,16 @@ struct HostEditor {
     bool apply_op(uint8_t actor, uint32_t client_op_id, const wire::adv_editor::OpData& req, double now,
                   wire::adv_editor::OpApplied& out_applied, wire::adv_editor::OpReject& out_reject,
                   const std::vector<uint8_t>* pre_delete_blob = nullptr,
-                  std::vector<uint8_t>* out_restore_blob = nullptr)
+                  std::vector<uint8_t>* out_restore_blob = nullptr, const OpExtra* req_extra = nullptr,
+                  OpExtra* out_applied_extra = nullptr)
     {
         using namespace wire::adv_editor;
         out_applied = {};
         out_reject = {{state.draft_key, state.session_id}, client_op_id, REJECT_NONE, kNoOwner, req.uid};
         if (out_restore_blob)
             out_restore_blob->clear();
+        if (out_applied_extra)
+            *out_applied_extra = OpExtra{};
         if (!active()) {
             out_reject.reason = REJECT_INVALID;
             return false;
@@ -995,10 +1361,12 @@ struct HostEditor {
 
         if (req.kind == OP_UNDO || req.kind == OP_REDO)
             return apply_undo_redo(actor, client_op_id, req.kind == OP_UNDO, now, out_applied, out_reject,
-                                   out_restore_blob);
+                                   out_restore_blob, out_applied_extra);
 
         OpData concrete = req;
         OpData inverse = {};
+        OpExtra fwd_extra = req_extra ? *req_extra : OpExtra{};
+        OpExtra inv_extra;
         DeletedActSnapshot del_snap;
         switch (req.kind) {
         case OP_CREATE_MARKER: {
@@ -1012,6 +1380,13 @@ struct HostEditor {
                 next_uid = concrete.uid + 1;
             if (concrete.act >= state.num_acts)
                 concrete.act = 0;
+            if (!fwd_extra.has_elevation && fwd_extra.clone_src_uid != 0) {
+                auto eit = state.marker_elevations.find(fwd_extra.clone_src_uid);
+                if (eit != state.marker_elevations.end()) {
+                    fwd_extra.has_elevation = true;
+                    fwd_extra.elevation = eit->second;
+                }
+            }
             inverse.kind = OP_DELETE_MARKER;
             inverse.uid = concrete.uid;
             break;
@@ -1038,6 +1413,8 @@ struct HostEditor {
             for (int i = 0; i < 4; i++)
                 inverse.rot[i] = m.rot[i];
             inverse.scale = m.scale;
+            inv_extra.has_elevation = true;
+            inv_extra.elevation = state.elevation_of(m.uid);
             leases.force_clear(req.uid);
             break;
         }
@@ -1060,6 +1437,8 @@ struct HostEditor {
             for (int i = 0; i < 4; i++)
                 inverse.rot[i] = m.rot[i];
             inverse.scale = m.scale;
+            inv_extra.has_elevation = true;
+            inv_extra.elevation = state.elevation_of(m.uid);
             break;
         }
         case OP_ADD_ACT: {
@@ -1104,19 +1483,21 @@ struct HostEditor {
             return false;
         }
 
-        if (!apply_concrete_op(state, concrete)) {
+        if (!apply_concrete_op(state, concrete, &fwd_extra)) {
             out_reject.reason = REJECT_INVALID;
             return false;
         }
-        history[actor].push_gesture({concrete, inverse, std::move(del_snap)});
-        record_applied(actor, client_op_id, 0, concrete, out_applied);
+        if (out_applied_extra)
+            *out_applied_extra = fwd_extra;
+        history[actor].push_gesture({concrete, inverse, fwd_extra, inv_extra, std::move(del_snap)});
+        record_applied(actor, client_op_id, 0, concrete, fwd_extra, out_applied);
         return true;
     }
 
   private:
     bool apply_undo_redo(uint8_t actor, uint32_t client_op_id, bool is_undo, double now,
                          wire::adv_editor::OpApplied& out_applied, wire::adv_editor::OpReject& out_reject,
-                         std::vector<uint8_t>* out_restore_blob = nullptr)
+                         std::vector<uint8_t>* out_restore_blob = nullptr, OpExtra* out_applied_extra = nullptr)
     {
         using namespace wire::adv_editor;
         auto& ph = history[actor];
@@ -1128,6 +1509,7 @@ struct HostEditor {
         }
         GestureEntry g = src.back();
         const OpData& target = is_undo ? g.inverse : g.forward;
+        const OpExtra& target_extra = is_undo ? g.inverse_extra : g.forward_extra;
         out_reject.uid = target.uid;
 
         // Validate target against current state and leases before popping
@@ -1153,10 +1535,12 @@ struct HostEditor {
                 return false;
             }
         }
-        if (!apply_concrete_op(state, target)) {
+        if (!apply_concrete_op(state, target, &target_extra)) {
             out_reject.reason = REJECT_INVALID;
             return false;
         }
+        if (out_applied_extra)
+            *out_applied_extra = target_extra;
         if (is_undo && g.forward.kind == OP_DELETE_ACT && g.deleted_act.valid) {
             if (state.num_acts > 0) {
                 state.current_act = std::min<uint8_t>(g.deleted_act.prev_current_act, (uint8_t)(state.num_acts - 1));
@@ -1173,12 +1557,13 @@ struct HostEditor {
         if (dst.size() >= kMaxUndoPerPlayer)
             dst.erase(dst.begin());
         dst.push_back(std::move(g));
-        record_applied(actor, client_op_id, is_undo ? kAppliedFlagFromUndo : kAppliedFlagFromRedo, target, out_applied);
+        record_applied(actor, client_op_id, is_undo ? kAppliedFlagFromUndo : kAppliedFlagFromRedo, target, target_extra,
+                       out_applied);
         return true;
     }
 
     void record_applied(uint8_t actor, uint32_t client_op_id, uint8_t flags, const wire::adv_editor::OpData& op,
-                        wire::adv_editor::OpApplied& out)
+                        const OpExtra& extra, wire::adv_editor::OpApplied& out)
     {
         state.rev++;
         out.hdr = {state.draft_key, state.session_id};
@@ -1189,9 +1574,13 @@ struct HostEditor {
         out.actor_undo_depth = undo_depth(actor);
         out.actor_redo_depth = redo_depth(actor);
         out.op = op;
-        if (op_log.size() >= kMaxOpHistory)
+        if (op_log.size() >= kMaxOpHistory) {
             op_log.erase(op_log.begin());
+            if (!op_extra_log.empty())
+                op_extra_log.erase(op_extra_log.begin());
+        }
         op_log.push_back(out);
+        op_extra_log.push_back(extra);
     }
 };
 
@@ -1207,6 +1596,7 @@ struct GuestEditor {
     uint8_t my_undo_depth = 0;
     uint8_t my_redo_depth = 0;
     std::map<uint32_t, wire::adv_editor::OpApplied> pending_ops;
+    std::map<uint32_t, OpExtra> pending_op_extras;
 
     // Draft key adopted from host when host saves an unsaved draft or Save-As's a shared draft
     wire::Key3 adopted_draft_key;
@@ -1226,6 +1616,7 @@ struct GuestEditor {
     wire::Key3 snap_captain_key;
     uint8_t snap_total = 0;
     std::map<uint8_t, std::vector<wire::adv_editor::MarkerRec>> snap_chunks;
+    std::map<uint8_t, std::vector<float>> snap_chunk_elevs;
 
     static bool is_empty_key(const wire::Key3& k) { return k.v[0] == 0 && k.v[1] == 0 && k.v[2] == 0; }
 
@@ -1275,6 +1666,7 @@ struct GuestEditor {
         my_undo_depth = 0;
         my_redo_depth = 0;
         pending_ops.clear();
+        pending_op_extras.clear();
         adopted_draft_key = {};
         has_adopted_draft_key = false;
         last_synced_draft_key = {};
@@ -1318,10 +1710,11 @@ struct GuestEditor {
         snap_captain_key = {};
         snap_total = 0;
         snap_chunks.clear();
+        snap_chunk_elevs.clear();
     }
 
     // Feeds one K_SNAPSHOT chunk. Returns true when all chunks for this snapshot have arrived and `state` is updated.
-    bool on_snapshot_chunk(const wire::adv_editor::SnapshotChunk& c)
+    bool on_snapshot_chunk(const wire::adv_editor::SnapshotChunk& c, const std::vector<float>* elevs = nullptr)
     {
         if (c.hdr.session_id == 0 || c.chunk_total == 0 || c.chunk_idx >= c.chunk_total)
             return false;
@@ -1336,6 +1729,10 @@ struct GuestEditor {
             snap_total = c.chunk_total;
         }
         snap_chunks[c.chunk_idx] = c.markers;
+        if (elevs && elevs->size() == c.markers.size())
+            snap_chunk_elevs[c.chunk_idx] = *elevs;
+        else
+            snap_chunk_elevs.erase(c.chunk_idx);
         if (snap_chunks.size() < snap_total)
             return false;
 
@@ -1346,6 +1743,7 @@ struct GuestEditor {
             my_undo_depth = 0;
             my_redo_depth = 0;
             pending_ops.clear();
+            pending_op_extras.clear();
         }
         state.draft_key = snap_draft_key;
         state.session_id = snap_session_id;
@@ -1354,28 +1752,42 @@ struct GuestEditor {
         state.current_act = snap_cur_act;
         state.captain_key = snap_captain_key;
         state.markers.clear();
-        for (const auto& [idx, vec] : snap_chunks)
-            for (const auto& m : vec)
-                if (m.uid != 0 && state.markers.size() < wire::adv_editor::kMaxMarkers)
+        state.marker_elevations.clear();
+        for (const auto& [idx, vec] : snap_chunks) {
+            auto eit = snap_chunk_elevs.find(idx);
+            const bool has_e = (eit != snap_chunk_elevs.end() && eit->second.size() == vec.size());
+            for (size_t i = 0; i < vec.size(); i++) {
+                const auto& m = vec[i];
+                if (m.uid != 0 && state.markers.size() < wire::adv_editor::kMaxMarkers) {
                     state.markers[m.uid] = m;
+                    if (has_e && valid_elevation(eit->second[i]))
+                        state.marker_elevations[m.uid] = eit->second[i];
+                }
+            }
+        }
         clear_snap();
         synced = true;
         last_synced_draft_key = state.draft_key;
         has_last_synced_draft_key = true;
         // Drop any pending ops already covered by the snapshot or from a different session
         for (auto it = pending_ops.begin(); it != pending_ops.end();) {
-            if (it->first <= state.rev || it->second.hdr.session_id != state.session_id)
+            if (it->first <= state.rev || it->second.hdr.session_id != state.session_id) {
+                pending_op_extras.erase(it->first);
                 it = pending_ops.erase(it);
-            else
+            } else {
                 ++it;
+            }
         }
         return true;
     }
 
     // Buffers an incoming K_OP_APPLIED and drains all contiguous ready ops (`rev == state.rev + 1`) into `out_ready`.
-    void on_op_applied(const wire::adv_editor::OpApplied& a, std::vector<wire::adv_editor::OpApplied>& out_ready)
+    void on_op_applied(const wire::adv_editor::OpApplied& a, std::vector<wire::adv_editor::OpApplied>& out_ready,
+                       const OpExtra* extra = nullptr, std::vector<OpExtra>* out_ready_extras = nullptr)
     {
         out_ready.clear();
+        if (out_ready_extras)
+            out_ready_extras->clear();
         if (!synced || a.hdr.session_id != state.session_id)
             return;
         if (a.rev <= state.rev)
@@ -1385,16 +1797,26 @@ struct GuestEditor {
         if (pending_ops.size() >= kMaxPendingOps) {
             if (a.rev >= pending_ops.rbegin()->first)
                 return;
+            uint32_t drop_rev = pending_ops.rbegin()->first;
+            pending_op_extras.erase(drop_rev);
             pending_ops.erase(std::prev(pending_ops.end()));
         }
         pending_ops[a.rev] = a;
+        if (extra && (extra->has_elevation || extra->clone_src_uid != 0))
+            pending_op_extras[a.rev] = *extra;
         while (true) {
             auto it = pending_ops.find(state.rev + 1);
             if (it == pending_ops.end())
                 break;
+            uint32_t cur_rev = it->first;
             wire::adv_editor::OpApplied cur = std::move(it->second);
             pending_ops.erase(it);
-            apply_concrete_op(state, cur.op);
+            OpExtra cur_ex;
+            if (auto eit = pending_op_extras.find(cur_rev); eit != pending_op_extras.end()) {
+                cur_ex = eit->second;
+                pending_op_extras.erase(eit);
+            }
+            apply_concrete_op(state, cur.op, &cur_ex);
             state.rev = cur.rev;
             if (cur.actor_id == my_id) {
                 my_undo_depth = cur.actor_undo_depth;
@@ -1403,6 +1825,8 @@ struct GuestEditor {
             if (cur.op.kind == wire::adv_editor::OP_DELETE_MARKER)
                 leases.force_clear(cur.op.uid);
             out_ready.push_back(std::move(cur));
+            if (out_ready_extras)
+                out_ready_extras->push_back(cur_ex);
         }
     }
 
