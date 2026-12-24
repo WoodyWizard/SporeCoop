@@ -15,9 +15,9 @@ using namespace skg;
 
 namespace sk {
 
-typedef int(SK_THISCALL* PreInit_t)(void*, int, int);
-typedef int(SK_THISCALL* Init1_t)(void*, int);
-typedef int(SK_THISCALL* Shutdown_t)(void*);
+typedef bool(SK_THISCALL* PreInit_t)(void*, int, int);
+typedef bool(SK_THISCALL* Init1_t)(void*, int);
+typedef bool(SK_THISCALL* Shutdown_t)(void*);
 
 static PreInit_t o_PreInit;
 static Init1_t o_AppSysInit, o_SporeAppInit;
@@ -105,29 +105,29 @@ static void log_preinit_failure()
           fmt_attr(sibling_data).c_str());
 }
 
-static int SK_THISCALL h_PreInit(void* self, int a, int b)
+static bool SK_THISCALL h_PreInit(void* self, int a, int b)
 {
     watchdog_mark("PreInit");
-    int r = o_PreInit(self, a, b);
+    bool r = o_PreInit(self, a, b);
     watchdog_mark("PreInit done");
-    SKLOG(SK_INFO, "App::cAppSystem::PreInit -> %d", r);
+    SKLOG(SK_INFO, "App::cAppSystem::PreInit -> %d", (int)r);
     if (!r)
         log_preinit_failure();
     fire(SK_EV_APP_PREINIT, nullptr);
     return r;
 }
 
-static int SK_THISCALL h_AppSysInit(void* self, int a)
+static bool SK_THISCALL h_AppSysInit(void* self, int a)
 {
     watchdog_mark("AppSystem::Init");
-    int r = o_AppSysInit(self, a);
+    bool r = o_AppSysInit(self, a);
     watchdog_mark("AppSystem::Init done");
-    SKLOG(SK_INFO, "App::cAppSystem::Init -> %d", r);
+    SKLOG(SK_INFO, "App::cAppSystem::Init -> %d", (int)r);
     fire(SK_EV_APP_INIT, nullptr);
     return r;
 }
 
-static int SK_THISCALL h_SporeAppInit(void* self, int a)
+static bool SK_THISCALL h_SporeAppInit(void* self, int a)
 {
     // tests (BUG-0521): mods\test-initfail-<instance> (read and removed here) makes the game's start fail
     // as it did on a player's PC: Init returns 0 before doing anything (a 0 after a full Init makes the
@@ -150,11 +150,11 @@ static int SK_THISCALL h_SporeAppInit(void* self, int a)
         SKLOG(SK_WARN, "tests: this start is made to fail (BUG-0521, initfail %s)", g_fix_initfail.on ? "on" : "off");
     }
     watchdog_mark("SporeApp::Init");
-    int r = fail_test ? 0 : o_SporeAppInit(self, a);
+    bool r = fail_test ? false : o_SporeAppInit(self, a);
     watchdog_mark("SporeApp::Init done");
-    SKLOG(SK_INFO, "App::cSporeApp::Init -> %d", r);
+    SKLOG(SK_INFO, "App::cSporeApp::Init -> %d", (int)r);
     if (!r)
-        diag_init_failed(r); // BUG-0521
+        diag_init_failed(r ? 1 : 0); // BUG-0521
     // BUG-1021: "main menu ready" only after a start that worked: a subscriber would run on a half-initialised game
     // that is about to exit. `kit.fix postinit 0`: fired whatever Init returned, as before
     if (r || !fixed(g_fix_postinit)) {
@@ -165,19 +165,19 @@ static int SK_THISCALL h_SporeAppInit(void* self, int a)
     return r;
 }
 
-// App::Canvas::Tick: thiscall(canvas), plain ret, once per pass of the game loop (it pumps the
+// App::Canvas::Tick: thiscall(canvas), plain ret, returns bool (AL), once per pass of the game loop (it pumps the
 // window messages; minimized it sleeps 200 ms). The frame source when Present is lost (d3d9hook.cpp).
-typedef int(SK_THISCALL* CanvasTick_t)(void*);
+typedef bool(SK_THISCALL* CanvasTick_t)(void*);
 static CanvasTick_t o_CanvasTick;
-static int SK_THISCALL h_CanvasTick(void* self)
+static bool SK_THISCALL h_CanvasTick(void* self)
 {
-    int r = o_CanvasTick(self);
+    bool r = o_CanvasTick(self);
     watchdog_loop_tick();
     frame_from_game_loop();
     return r;
 }
 
-static int SK_THISCALL h_Shutdown(void* self)
+static bool SK_THISCALL h_Shutdown(void* self)
 {
     SKLOG(SK_INFO, "App::cSporeApp::Shutdown");
     fire(SK_EV_SHUTDOWN, nullptr);

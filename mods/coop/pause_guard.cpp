@@ -35,6 +35,7 @@ static SkMod* M = nullptr;
 static PauseTracker g_tracker;
 static bool g_trace = false;
 
+static uintptr_t a_TimeMgrGet = 0;
 static uintptr_t a_GetPauseCount = 0;
 static uintptr_t a_PlannerInstance = 0;
 static uintptr_t a_CommMgrGet = 0;
@@ -119,12 +120,16 @@ using TimeReason_t = int(SK_THISCALL*)(void*, uint32_t);
 static TimeReason_t o_TimePause = nullptr;
 static TimeReason_t o_TimeResume = nullptr;
 static TimeReason_t o_TimeToggle = nullptr;
+static TimeReason_t o_GetPauseCount = nullptr;
 
 using ClearAllPauses_t = void(SK_THISCALL*)(void*);
 static ClearAllPauses_t o_ClearAllPauses = nullptr;
 
 using GlobalUiMsg_t = uint8_t(SK_THISCALL*)(void*, uint32_t, void*);
 static GlobalUiMsg_t o_GlobalUiMsg = nullptr;
+
+using CityInputMsg_t = bool(SK_THISCALL*)(void*, uint32_t, void*);
+static CityInputMsg_t o_CityInputMsg = nullptr;
 
 using CellSetPauseBit_t = void(__cdecl*)(uint32_t, uint8_t);
 static CellSetPauseBit_t o_CellSetPauseBit = nullptr;
@@ -447,45 +452,99 @@ static PauseContext current_ctx()
     return ctx;
 }
 
+static uint32_t canonical_ep1_va(uintptr_t addr)
+{
+    if (!H)
+        return 0;
+    uintptr_t lo = H->rebase(kEp1TextStart);
+    uintptr_t hi = H->rebase(kEp1TextEnd);
+    if (addr < lo || addr >= hi)
+        return 0;
+    return (uint32_t)(kEp1TextStart + (addr - lo));
+}
+
 static int real_pause_count(void* tm, uint32_t reason)
 {
-    if (!tm || !a_GetPauseCount)
+    if (!tm)
+        return 0;
+    if (o_GetPauseCount)
+        return o_GetPauseCount(tm, reason);
+    if (!a_GetPauseCount)
         return 0;
     return skg::thiscall<int>(a_GetPauseCount, tm, reason);
+}
+
+static int SK_THISCALL h_GetPauseCount(void* tm, uint32_t reason)
+{
+    uintptr_t ret = (uintptr_t)__builtin_return_address(0);
+    int real = o_GetPauseCount(tm, reason);
+    uint32_t canon_ret = canonical_ep1_va(ret);
+    int eff = effective_pause_count(reason, real, g_tracker.suppressed_of(reason), canon_ret);
+    if (g_trace && eff != real && H && M)
+        H->log(M, SK_INFO, "pauses: GetPauseCount(%08X) real=%d -> eff=%d from %08X (P1-01/02/03)", reason, real, eff,
+               canon_ret ? canon_ret : (unsigned)ret);
+    return eff;
 }
 
 static int SK_THISCALL h_TimePause(void* tm, uint32_t reason)
 {
     uintptr_t ret = (uintptr_t)__builtin_return_address(0);
+    uint32_t canon_ret = canonical_ep1_va(ret);
     PauseContext ctx = current_ctx();
+    if (reason == kReasonGameplay && is_noncritical_gameplay_ui_pause_ret(canon_ret))
+        ctx.in_gameplay_ui = true;
     if (g_tracker.on_pause(reason, ctx) == Action::Suppress) {
         int cur = real_pause_count(tm, reason);
         if (g_trace && H && M)
             H->log(M, SK_INFO, "pauses: Pause(%08X) SUPPRESSED (real=%d sup=%d) from %08X (BUG-2034)", reason, cur,
-                   g_tracker.suppressed_of(reason), (unsigned)ret);
+                   g_tracker.suppressed_of(reason), canon_ret ? canon_ret : (unsigned)ret);
         return cur;
     }
     int n = o_TimePause(tm, reason);
     if (g_trace && H && M)
-        H->log(M, SK_INFO, "pauses: Pause(%08X) -> %d from %08X (BUG-1101 trace)", reason, n, (unsigned)ret);
+        H->log(M, SK_INFO, "pauses: Pause(%08X) -> %d from %08X (BUG-1101 trace)", reason, n,
+               canon_ret ? canon_ret : (unsigned)ret);
     return n;
 }
 
 static int SK_THISCALL h_TimeResume(void* tm, uint32_t reason)
 {
     uintptr_t ret = (uintptr_t)__builtin_return_address(0);
+    uint32_t canon_ret = canonical_ep1_va(ret);
     int cur = real_pause_count(tm, reason);
-    bool sup_owner = g_in_suppressed_resume > 0;
+    bool sup_owner = g_in_suppressed_resume > 0 ||
+                     (reason == kReasonGameplay && is_noncritical_gameplay_ui_resume_ret(canon_ret));
     if (g_tracker.on_resume(reason, cur, sup_owner) == Action::Suppress) {
         if (g_trace && H && M)
             H->log(M, SK_INFO, "pauses: Resume(%08X) SUPPRESSED (real=%d sup=%d owner=%d) from %08X (BUG-2034)", reason,
-                   cur, g_tracker.suppressed_of(reason), (int)sup_owner, (unsigned)ret);
+                   cur, g_tracker.suppressed_of(reason), (int)sup_owner, canon_ret ? canon_ret : (unsigned)ret);
         return cur;
     }
     int n = o_TimeResume(tm, reason);
     if (g_trace && H && M)
-        H->log(M, SK_INFO, "pauses: Resume(%08X) -> %d from %08X (BUG-1101 trace)", reason, n, (unsigned)ret);
+        H->log(M, SK_INFO, "pauses: Resume(%08X) -> %d from %08X (BUG-1101 trace)", reason, n,
+               canon_ret ? canon_ret : (unsigned)ret);
     return n;
+}
+
+static bool SK_THISCALL h_CityInputMsg(void* self, uint32_t msgId, void* pMsg)
+{
+    constexpr uint32_t kMsgCivCalloutEnd = 0x0154B4EEu;
+    if (msgId != kMsgCivCalloutEnd)
+        return o_CityInputMsg(self, msgId, pMsg);
+    void* tm = a_TimeMgrGet ? skg::cdecl_call<void*>(a_TimeMgrGet) : nullptr;
+    bool real_paused = tm && skg::readable(tm, 0x4C) && (skg::field<uint32_t>(tm, 0x48) & 1u) != 0;
+    uint32_t resumes_before = g_tracker.resumes_matched;
+    bool r = o_CityInputMsg(self, msgId, pMsg);
+    bool resume_called = g_tracker.resumes_matched != resumes_before;
+    if (should_drain_conditional_gameplay_resume(real_paused, resume_called,
+                                                 g_tracker.suppressed_of(kReasonGameplay))) {
+        g_tracker.on_resume(kReasonGameplay, real_pause_count(tm, kReasonGameplay), true);
+        if (g_trace && H && M)
+            H->log(M, SK_INFO, "pauses: CityInputStrategy(0x0154B4EE) drained suppressed 0x04BF38A7 (sup=%d) (P1-02)",
+                   g_tracker.suppressed_of(kReasonGameplay));
+    }
+    return r;
 }
 
 static int SK_THISCALL h_TimeToggle(void* tm, uint32_t reason)
@@ -713,6 +772,7 @@ void init(const SkHost* host, SkMod* mod)
     M = mod;
     if (!H || !M)
         return;
+    a_TimeMgrGet = H->sym("Simulator::cGameTimeManager::Get");
     a_GetPauseCount = H->sym("Simulator::cGameTimeManager::GetPauseCount");
     a_PlannerInstance = H->sym("SporeCoop::Planner_Instance");
     a_CommMgrGet = H->sym("Simulator::cCommManager::Get");
@@ -725,6 +785,8 @@ void init(const SkHost* host, SkMod* mod)
     a_PlayerUfoGet = H->sym("Simulator::cSimulatorPlayerUFO::Get");
 
     int ok = 0;
+    if (a_GetPauseCount)
+        ok += H->hook_create(M, (void*)a_GetPauseCount, (void*)&h_GetPauseCount, (void**)&o_GetPauseCount) == 0;
     if (uintptr_t a = H->sym("Simulator::cGameTimeManager::Pause"))
         ok += H->hook_create(M, (void*)a, (void*)&h_TimePause, (void**)&o_TimePause) == 0;
     if (uintptr_t a = H->sym("Simulator::cGameTimeManager::Resume"))
@@ -735,6 +797,8 @@ void init(const SkHost* host, SkMod* mod)
         ok += H->hook_create(M, (void*)a, (void*)&h_ClearAllPauses, (void**)&o_ClearAllPauses) == 0;
     if (uintptr_t a = H->sym("SporeCoop::GlobalUI_HandleMessage"))
         ok += H->hook_create(M, (void*)a, (void*)&h_GlobalUiMsg, (void**)&o_GlobalUiMsg) == 0;
+    if (uintptr_t a = H->rebase(kEp1CityInputHandleMsgVA))
+        ok += H->hook_create(M, (void*)a, (void*)&h_CityInputMsg, (void**)&o_CityInputMsg) == 0;
     if (uintptr_t a = H->sym("SporeCoop::Cell_SetPauseBit"))
         ok += H->hook_create(M, (void*)a, (void*)&h_CellSetPauseBit, (void**)&o_CellSetPauseBit) == 0;
     if (uintptr_t a = H->sym("SporeCoop::CommunityEditor_Enter"))
@@ -748,7 +812,7 @@ void init(const SkHost* host, SkMod* mod)
     if (uintptr_t a = H->sym("SporeCoop::City_RemoveTurret"))
         ok += H->hook_create(M, (void*)a, (void*)&h_RemoveTurret, (void**)&o_RemoveTurret) == 0;
 
-    H->log(M, SK_INFO, "pause_guard: installed %d/11 multiplayer zero-pause & live overlay hooks (BUG-2034)", ok);
+    H->log(M, SK_INFO, "pause_guard: installed %d/13 multiplayer zero-pause & live overlay hooks (BUG-2034)", ok);
 }
 
 std::string status()

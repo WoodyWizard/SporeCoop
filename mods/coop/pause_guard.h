@@ -21,9 +21,124 @@ constexpr uint32_t kReasonEditor      = 0x04BF38A6u; // slot 3, flags=1: externa
 constexpr uint32_t kReasonComm        = 0x04D02E35u; // slot 4, flags=3: Civ/Space Diplomacy & Comm screens
 constexpr uint32_t kReasonAdvDialog   = 0x07E9E4B7u; // slot 5, flags=1: Space Captain beam-down/mission dialog
 constexpr uint32_t kReasonUserToggle  = 0x04BF38A8u; // slot 6, flags=7: P / backtick / HUD Pause button
-constexpr uint32_t kReasonGameplay    = 0x04BF38A7u; // slot 7, flags=3: SaveGame, stage bake, specialty/buy modals, GA
-constexpr uint32_t kReasonUiToggle    = 0x04BF38A4u; // slot 8, flags=3: Esc options, My Collections, History/Timeline, GA menu
+constexpr uint32_t kReasonGameplay    = 0x04BF38A7u; // slot 7, flags=3: SaveGame, stage bake, UI hints/modals, Timeline, GA
+constexpr uint32_t kReasonUiToggle    = 0x04BF38A4u; // slot 8, flags=3: Esc options, My Collections, GA menu
 constexpr uint32_t kReasonModalDialog = 0x04BF38A9u; // slot 9, flags=3: persistence/Space confirmation modals
+
+// Verified retail EP1 (dc04aee5) .text bounds and hook/return addresses (always rebased via H->rebase at runtime).
+constexpr uint32_t kEp1TextStart                    = 0x00401000u;
+constexpr uint32_t kEp1TextEnd                      = 0x013CC000u;
+constexpr uint32_t kEp1CityInputHandleMsgVA         = 0x00CF56A0u; // cCityInputStrategy::HandleMessage (case 0x0154B4EE)
+constexpr uint32_t kEp1ProgressBarTickPauseCountRet = 0x00F18F66u; // cScenarioPlayProgressBar::Tick GetPauseCount(0x4BF38A7)
+
+// P1-02: Complete verified census of non-critical UI Pause(0x04BF38A7) return addresses (call_va + 5) in
+// retail EP1 SporeApp.exe (dc04aee5). Engine-critical 0x04BF38A7 callers (SaveGame 0x00B29A3B, stage
+// entry/bake 0x00CDEEBA/0x00CFE36E/0x00D1C001/0x00D45581/0x00EF2543/0x00FDF46E/0x00FE0BA8, Civ Win/Lose
+// 0x00CFDC48/0x00CFDCD6, GlobalUI Quit/Save&Quit 0x00E01D72/0x00E01EBF/0x00E01F84, GA outro/reward
+// 0x00F185C3/0x00F1FCB8/0x00F1FE4E, and external DLL callers like host_busy/adventure returning 0) are
+// intentionally excluded so critical engine pauses are NEVER suppressed.
+inline bool is_noncritical_gameplay_ui_pause_ret(uint32_t ret_va)
+{
+    switch (ret_va) {
+    case 0x00BD93A5u: // SPCity.cpp:7616 cCity::ShowTransitionWarning (city specialty modal)
+    case 0x00CD6C23u: // SPTribeModeStrategy.cpp:6759 RaiseEvent Tribe hint
+    case 0x00CD6F15u: // SPTribeModeStrategy.cpp:6780 RaiseEvent Tribe hint
+    case 0x00CD84A1u: // SPTribeModeStrategy.cpp:7573 TRG_Begin Tribe hint
+    case 0x00CD85D3u: // SPTribeModeStrategy.cpp:7581 TRG_FirstBaby Tribe hint
+    case 0x00CD8685u: // SPTribeModeStrategy.cpp:7588 TRG_PRE_FirstTribeAppears hint
+    case 0x00CD8CC0u: // SPTribeModeStrategy.cpp:7688 totem complete Tribe hint
+    case 0x00CF5B47u: // SPCityInputStrategy.cpp:3743 HandleMessage(0x4E52FDA) Buy/Disband callout
+    case 0x00CF7691u: // SPCityModeStrategy.cpp:1597 Civ hint
+    case 0x00CF7B17u: // SPCityModeStrategy.cpp:1785 Civ hint
+    case 0x00CF866Bu: // SPCityModeStrategy.cpp:4005 Civ vehicle hint
+    case 0x00CF9F7Eu: // SPCityModeStrategy.cpp:2463 Civ CheckEvents hint
+    case 0x00CFA053u: // SPCityModeStrategy.cpp:2479 Civ CheckEvents hint
+    case 0x00CFDB34u: // SPCityModeStrategy.cpp:3399 Civ sea vehicle hint
+    case 0x00CFDBF9u: // SPCityModeStrategy.cpp:3443 Civ CVG_UnlockSea/Air hint
+    case 0x00CFE131u: // SPCityModeStrategy.cpp:3558 Civ relations strip hint
+    case 0x00D1375Au: // SPCommunityEditor.cpp:3373 Planner first-time hint #1
+    case 0x00D13AA6u: // SPCommunityEditor.cpp:3373 Planner first-time hint #2
+    case 0x00D431CFu: // SPCreatureModeStrategy.cpp:10789 CRG_TargetedCreature hint
+    case 0x00D4334Du: // SPCreatureModeStrategy.cpp:10815 CLG2CRG hint
+    case 0x00D434A0u: // SPCreatureModeStrategy.cpp:10828 CRG_BrainUpgrade1 hint
+    case 0x00D43548u: // SPCreatureModeStrategy.cpp:10838 CRG_BrainUpgrade4 hint
+    case 0x00D43693u: // SPCreatureModeStrategy.cpp:10867 CRG_SpeciesMigrate hint
+    case 0x00D436FBu: // SPCreatureModeStrategy.cpp:10872 CRG_FirstPartUnlock hint
+    case 0x00DD17CFu: // SPUIBanningContent.cpp:822 ToggleBanningContent overlay
+    case 0x00E09A0Au: // SPUIBanningContent.cpp:1158 Spyglass inspect overlay
+    case 0x00E1DB56u: // _at_00e10000.cpp:1603 ScenarioNameCaptain dialog
+    case 0x00E3E6A2u: // SPUITimeline.cpp:5714 cSPUITimeline::Activate (History/Timeline)
+    case 0x00EF737Cu: // _at_00ef0000.cpp:7823 GA playmode hint overlay
+    case 0x00EFA8A9u: // s00efa1b0.cpp:280 GA step hint 0x71
+    case 0x00EFA8F7u: // s00efa1b0.cpp:283 GA step hint 0x72
+    case 0x00EFA945u: // s00efa1b0.cpp:286 GA step hint 0x73
+    case 0x00EFA993u: // s00efa1b0.cpp:289 GA step hint 0x74
+    case 0x00F0697Cu: // SPSubModeMovie.cpp:4901 BeginRecording (photo/movie capture)
+    case 0x00F1ABC8u: // _at_00f10000.cpp:8493 cScenarioPlayMode::SetState(4) (GA Esc menu)
+    case 0x00F1F98Du: // _at_00f10000.cpp:11185 GA AssetBrowser open
+    case 0x010749A4u: // SPUISpace.cpp:12151 Space UI hint queue
+        return true;
+    default:
+        return false;
+    }
+}
+
+// P1-02: Paired non-critical UI Resume(0x04BF38A7) return addresses (call_va + 5) in retail EP1 SporeApp.exe.
+// Marking these callers as suppressed owners ensures closing a suppressed UI modal during a concurrent real
+// SaveGame/bake pause consumes the suppressed balance instead of unpausing the critical engine pause early.
+inline bool is_noncritical_gameplay_ui_resume_ret(uint32_t ret_va)
+{
+    switch (ret_va) {
+    case 0x00BE79F1u: // SPCity.cpp:15200 city specialty modal close
+    case 0x00CD6994u: // SPTribeModeStrategy.cpp:6623 Tribe hint close
+    case 0x00CF1003u: // SPCityInputStrategy.cpp:1022 Civ callout close
+    case 0x00CF5D39u: // SPCityInputStrategy.cpp:3787 Civ 0x0154B4EE close
+    case 0x00CF6F61u: // SPCityModeStrategy.cpp:1296 Civ hint close
+    case 0x00CFA4D1u: // SPCityModeStrategy.cpp:2600 Civ hint close
+    case 0x00CFA522u: // SPCityModeStrategy.cpp:2613 Civ hint close
+    case 0x00D08FB1u: // SPCommunityEditor.cpp:4837 Planner hint close
+    case 0x00D38CB1u: // SPCreatureModeStrategy.cpp:4856 Creature hint close
+    case 0x00DD1818u: // SPUIBanningContent.cpp:836 EndBanMode
+    case 0x00E09A83u: // SPUIBanningContent.cpp:1175 Spyglass close
+    case 0x00E1DC7Au: // _at_00e10000.cpp:1654 ScenarioNameCaptain close
+    case 0x00E3E731u: // SPUITimeline.cpp:5724 cSPUITimeline::Activate(0) close
+    case 0x00EF7C6Eu: // _at_00ef0000.cpp:8200 GA playmode hint close
+    case 0x00F071D4u: // SPSubModeMovie.cpp:5190 PhotoHandler close
+    case 0x00F1D282u: // _at_00f10000.cpp:9717 GA Esc close
+    case 0x00F1F9A9u: // _at_00f10000.cpp:11189 GA AssetBrowser close
+    case 0x010687C1u: // SPUISpace.cpp:8402 Space hint queue close
+        return true;
+    default:
+        return false;
+    }
+}
+
+// P1-01 / P1-02 / P1-03: Effective count reported by hooked cGameTimeManager::GetPauseCount.
+// - kReasonTutorial (0x064BEB65): include suppressed count so Tribe tutorial unlock decrements
+//   cGameInputManager::m110 (P/~ hotkey lock) and Civ teardown drains suppressed tutorial pauses.
+// - kReasonModalDialog (0x04BF38A9): include suppressed count so Tribe OnInput swallows world
+//   hotkeys while a modal dialog is open.
+// - kReasonGameplay (0x04BF38A7): include suppressed count ONLY for cScenarioPlayProgressBar::Tick
+//   (EP1 ret 0x00F18F66) so conditional DecPauseGate drains suppressed UI pauses without confusing
+//   GA outro HasFlag (0x00F18EDA) or SporeCoop callers (host_busy, vote, adventure).
+inline int effective_pause_count(uint32_t reason, int real_count, int suppressed_count, uint32_t canonical_ret)
+{
+    if (suppressed_count <= 0)
+        return real_count;
+    if (reason == kReasonTutorial || reason == kReasonModalDialog)
+        return real_count + suppressed_count;
+    if (reason == kReasonGameplay && canonical_ret == kEp1ProgressBarTickPauseCountRet)
+        return real_count + suppressed_count;
+    return real_count;
+}
+
+// P1-02: SPCityInputStrategy::HandleMessage (case 0x0154B4EE, EP1 0x00CF5D22) guards DecPauseGate(0x04BF38A7)
+// on (cGameTimeManager::mPauseFlags & 1). When Pause(0x04BF38A7) was suppressed and no real pause holds bit 0,
+// native code skips DecPauseGate; drain one suppressed entry so suppressed[0x04BF38A7] never leaks.
+inline bool should_drain_conditional_gameplay_resume(bool real_pause_flag_set, bool resume_called, int suppressed_gameplay)
+{
+    return !real_pause_flag_set && !resume_called && suppressed_gameplay > 0;
+}
 
 struct PauseContext {
     bool mp_active = false;          // active connected multiplayer session AND core.no_mp_pause enabled
