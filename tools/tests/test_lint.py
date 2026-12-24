@@ -6,7 +6,7 @@
             `# suite: none (<reason>)` (a measurement tool, a probe run by hand)
   counter   a check (`ck(...)`) whose condition rests on a counter of the mod (a `key=` of a mod status line
             printed from a g_ variable: `acts_sent=`, `cmds_done=`, ...) instead of the game's own state on the
-            other machine (CLAUDE.md 3: "check what the other player sees, not our bookkeeping"). Such a check
+            other machine (AGENTS.md 3: "assert player-visible game state, not internal mod counters"). Such a check
             needs a reason: `# counter: <reason>` on the check's line, or an entry of COUNTER_ALLOW below (the
             checks that were there when the lint came, each with why it may stay or what should replace it)
   names     every suite entry has a name of its own: the lab keys results, logs and flaky counts by name, a second

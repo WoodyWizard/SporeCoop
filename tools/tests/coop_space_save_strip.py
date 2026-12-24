@@ -3,7 +3,7 @@
 
 A Space guest shows the partners as Defender UFOs of its own empire (the puppets, modes.cpp
 space_spawn: SpawnUFO, invincible) and the host's NPC ships as mirrors (squadron.cpp guest_state).
-They are the session's, not the guest's world (CLAUDE.md 2): a save of the guest must not hold them.
+They are the session's, not the guest's world (AGENTS.md 2): a save of the guest must not hold them.
 
 1. The host plays the `space` fixture (Bob joins on the main lane); Carol joins on a second lane and
    loads the host's world. The host's game makes a Defender of its empire next to its ship

@@ -729,7 +729,7 @@ def run_one(t, lane, tree, logdir, warm, suffix=''):
         mem = {}
         rc = run_cmd(t['cmd'], tree, env, f, t.get('timeout') or TIMEOUT, lane, mem)
     xwl = xw.result()
-    # a crash after the checks is still a crash (CLAUDE.md 3, BUG-0036): a game that answered at the
+    # a crash after the checks is still a crash (AGENTS.md 3, BUG-0036): a game that answered at the
     # end must still answer a few seconds later, and no new crash / hang report may appear
     alive0 = lane_alive(lane)
     time.sleep(AFTER if any(alive0.values()) else 1.0)

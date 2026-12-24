@@ -16,7 +16,7 @@
 // How a game learns that a partner is in its editor: the partner's own player state (mode Editor, the same world)
 // that every SporeCoop sends 20 times a second; no new message (a 0.7.15.2 partner in its editor is shown in the
 // cocoon too; a 0.7.15.2 game hides the partner as before).
-// Lifetime (CLAUDE.md 2): no game object of ours outlives the puppet: the effects are stopped and released with it, and
+// Lifetime (AGENTS.md 2): no game object of ours outlives the puppet: the effects are stopped and released with it, and
 // only while this game is still in the mode and world they were made in (after a stage or world change the game tore
 // them down: the pointers are dropped without a call, as effects.cpp does, BUG-0451 review item 7); the held pose leaves
 // with the puppet (game::puppet_unregister). Nothing of this goes into a save (world effects and the puppet's scale).

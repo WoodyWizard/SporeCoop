@@ -764,7 +764,7 @@ static void test_interp_gap()
 }
 
 // K4 (BUG-0674, BUG-0675, BUG-0651, BUG-0680): SPORE_FIX_OFF=<switch>[,...] keeps that fix off on the fix's side of
-// test_lead_fall too, so the run FAILs (the twin-switch check of CLAUDE.md 3 for the unit test)
+// test_lead_fall too, so the run FAILs (the twin-switch check of AGENTS.md 3 for the unit test)
 static bool k4_on(const char* name)
 {
     const char* e = std::getenv("SPORE_FIX_OFF");

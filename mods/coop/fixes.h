@@ -1,6 +1,6 @@
 // One registry of the bug fixes' test switches (BUG-0116, docs/06-testing.md#testing-fix-registry).
 //
-// A test you never saw fail proves nothing (CLAUDE.md 3): a fix keeps its old behaviour behind a
+// A test you never saw fail proves nothing (AGENTS.md 3): a fix keeps its old behaviour behind a
 // bool, on (the fixed code) by default. Each module registers its bool next to its definition:
 //
 //   static bool g_fix_x = true;

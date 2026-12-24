@@ -215,7 +215,7 @@ static void registry_sweep()
     CHECK(reg.consistent());
 }
 
-// the save filter (CLAUDE.md 2): tribe strips the mirrors it made (not the game's own members bound as mirrors),
+// the save filter (AGENTS.md 2): tribe strips the mirrors it made (not the game's own members bound as mirrors),
 // civ every bound vehicle and every deferred one (civ save_filter: g_gv_of or g_kill_later)
 static void registry_save_filter()
 {

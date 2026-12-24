@@ -438,7 +438,7 @@ def triage(name, text, opt=None):
     print(f'build      {b["build"]} (exe {b["exe"]}), SporeKit {b["kit"]}, coop {clean(coop.group(1)) if coop else "?"}, '
           f'mode {clean(mode.group(1)) if mode else "?"}')
     if b['exe'] in UNSUPPORTED:
-        print('action     not supported: GOG 2016 (no crash analysis, CLAUDE.md "Builds"); answer: "this game version '
+        print('action     not supported: GOG 2016 (no crash analysis, AGENTS.md "Supported game build"); answer: "this game version '
               '(GOG 2016) is not supported, please update to the current GOG or Steam version" (BUG-1125)')
         return
     if not fl:

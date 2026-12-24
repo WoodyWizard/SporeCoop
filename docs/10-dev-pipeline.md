@@ -3,7 +3,7 @@
 How SporeCoop is developed and tested so that a release works for a normal player: many short
 feedback loops on the developer's machine, every change tested on real game instances in
 parallel, random players (bots) that do what nobody planned, and written-down knowledge.
-Rules for every contributor and agent: [CLAUDE.md](../CLAUDE.md).
+Rules for every contributor and agent: [AGENTS.md](../AGENTS.md).
 
 ## 10.1 Where the time goes (measured 2026-10-22, Ryzen 5 7500F, 2 instances per lane)
 
@@ -168,13 +168,13 @@ in their prompt.
 <a id="pipeline-agent-brief"></a>
 
 Player reports and work packages are handed to parallel agents, one per branch, worktree and lane.
-The steps an agent follows are in the skill `.claude/skills/fix-player-report` (the orchestrator's
-merge steps: `.claude/skills/merge-batch`), so a brief only says what is specific:
+The steps an agent follows are in the skill `.agents/skills/fix-player-report` (the orchestrator's
+merge steps: `.agents/skills/merge-batch`), so a brief only says what is specific:
 
 ```
 Fix player report BUG-NNNN: <one line> (source: issue #N | report zip path | screenshot text below)
 Branch fix/<name>, worktree ../SporeCoop-wt/fix/<name>, lane <N> only.
-Follow .claude/skills/fix-player-report and return its report format.
+Follow .agents/skills/fix-player-report and return its report format.
 Context: <known-issues anchor, docs/re anchor, tools/crash_triage.py output (skill triage-crash)>
 Others in this batch: <branches and the files or areas they own>
 ```
@@ -184,7 +184,7 @@ Agents append one line per finding to `out/findings.md` in the main checkout (no
 same batch do not find the same thing twice; the orchestrator folds the lines into the docs when it
 merges. Practices taken over from a review of another co-op modding project (2026-10-25): unnumbered
 sections with anchors, CORRECTION lines, union merges of shared files, "a test you never saw fail
-proves nothing", oracles on the other machine, crash triage by signature (CLAUDE.md).
+proves nothing", oracles on the other machine, crash triage by signature (AGENTS.md).
 
 ## Dev tools never touch the owner's game (2026-10-28, fix/w4-tools)
 <a id="pipeline-owner-safety"></a>
@@ -381,7 +381,7 @@ error). B2's commits are the worked example (git log --grep BUG-1128).
 ## Retiring fix switches (2026-11-15, feat/w51-retire)
 <a id="pipeline-fix-retire"></a>
 
-Every bug fix keeps its old code behind a `coop.fix` switch (CLAUDE.md 3, docs/06-testing.md#testing-fix-registry),
+Every bug fix keeps its old code behind a `coop.fix` switch (AGENTS.md 3, docs/06-testing.md#testing-fix-registry),
 so the lab can show that its test catches the bug. Kept forever, the off paths pile up: 779 switches in 0.7.14, none
 ever removed, and an old switch's off side becomes a mix of code nobody shipped (docs/audit-0.7.15/core.md CORE-1).
 Owner decision 4 of docs/plan-0.7.15.md: retire them by a rule, in batches (B1, BUG-1138).

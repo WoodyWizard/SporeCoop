@@ -358,7 +358,7 @@ int outfit_sync(const std::vector<Val>& want, bool apply)
     g_out.host_model = hm;
     g_out.here = here;
     g_out_queued = true;
-    H->run_outside_frame(apply_outfit, nullptr); // a model rebuild: outside the frame (CLAUDE.md 2)
+    H->run_outside_frame(apply_outfit, nullptr); // a model rebuild: outside the frame (AGENTS.md 2)
     return 1;
 }
 

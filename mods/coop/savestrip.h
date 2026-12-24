@@ -1,4 +1,4 @@
-// Our objects never go into a save (CLAUDE.md 2, BUG-0020, docs/re/creature.md#creature-save-strip).
+// Our objects never go into a save (AGENTS.md 2, BUG-0020, docs/re/creature.md#creature-save-strip).
 //
 // Every save of the game writes the world through the generic COM serializer: the roots (the noun
 // manager's list of every live noun, the simulator subsystems) and then everything they refer to,

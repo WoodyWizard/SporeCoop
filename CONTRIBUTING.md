@@ -6,7 +6,7 @@ the [SporeCoop Discord](https://discord.gg/7Yre7u4b8x).
 For code and research:
 
 1. Open an issue first for anything bigger than a small fix, so we can agree on the approach.
-2. Read [CLAUDE.md](CLAUDE.md): it holds the project's rules for everybody (people and AI agents):
+2. Read [AGENTS.md](AGENTS.md): it holds the project's rules for everybody (humans and AI agents):
    knowledge first, checking game code before calling it, tests, git.
 3. Every feature and every bug fix needs a test on two game instances
    ([docs/06-testing.md](docs/06-testing.md), [docs/10-dev-pipeline.md](docs/10-dev-pipeline.md)); a bug

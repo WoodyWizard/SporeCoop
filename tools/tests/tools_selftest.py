@@ -495,9 +495,9 @@ def test_triage():
     print('triage: crash_triage.py on a made-up report of a known crash')
     tool = TRIAGE
     if not os.path.exists(tool):
-        check(False, 'tools/crash_triage.py exists (CLAUDE.md 5 and the fix-player-report skill name it)')
+        check(False, 'tools/crash_triage.py exists (AGENTS.md 5 and the fix-player-report skill name it)')
         return
-    check(os.path.exists(os.path.join(ROOT, '.claude', 'skills', 'triage-crash', 'SKILL.md')),
+    check(os.path.exists(os.path.join(ROOT, '.agents', 'skills', 'triage-crash', 'SKILL.md')),
           'the triage-crash skill exists')
     rep = os.path.join(TMP, 'crash-20261025-000000-i2.txt')
     open(rep, 'w').write('SporeCoop crash 20261025-000000 (unhandled exception)\n\n== Environment\n'

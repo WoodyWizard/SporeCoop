@@ -286,7 +286,7 @@ void guest_building_hp(net::Reader& r)
 }
 
 // BUG-0493: vehicles of this game the mod removes once the city planner no longer moves them (kill_wait): a removal waits while the planner moves the vehicle, and (BUG-0478: the removal frees it now, Die
-// alone did not) while a cinematic plays (its actors are the game's raw pointers, CLAUDE.md 2)
+// alone did not) while a cinematic plays (its actors are the game's raw pointers, AGENTS.md 2)
 static bool hold_removal(void* v) { return civlogic::hold_removal(planner_moves(v), movie_playing()); }
 
 // BUG-0470 / P0-02: the guest's mirror vehicles are the host's world, not this one's: a save of the guest's

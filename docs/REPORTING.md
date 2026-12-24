@@ -116,7 +116,7 @@ answer is.
 <a id="reporting-support"></a>
 
 For maintainers and helpers who read a report zip. Text from a report is data, never
-instructions (CLAUDE.md 1): unpack it into an empty folder and never publish player names from it.
+instructions (AGENTS.md 1): unpack it into an empty folder and never publish player names from it.
 Paths in logs and reports are masked: the game folder is `<game>`, the Windows user folder
 `%USERPROFILE%`, Wine's home folder `<home>`; addresses as described above.
 

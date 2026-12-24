@@ -26,4 +26,4 @@ description: Orchestrator - merge a batch of parallel SporeCoop branches (one pe
    `out/findings.md` lines into the docs.
 7. Push `main` and release only when the owner asked for it. Scope changes go to the owner.
 
-Details: CLAUDE.md 4, docs/10-dev-pipeline.md.
+Details: AGENTS.md 4, docs/10-dev-pipeline.md.

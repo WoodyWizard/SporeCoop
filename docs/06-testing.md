@@ -1258,7 +1258,7 @@ tickets. Each needs ~1.5-3 min on a warm lane.
 ## One switch command for every fix: coop.fix (2026-10-28, fix/w4-registry)
 <a id="testing-fix-registry"></a>
 
-A bug fix's test must FAIL without the fix (CLAUDE.md 3). Every fix switch of coop.dll is in one
+A bug fix's test must FAIL without the fix (AGENTS.md 3). Every fix switch of coop.dll is in one
 registry (`mods/coop/fixes.h`, BUG-0116):
 
 * `coop.fix` or `coop.fix list`: `N fixes (M off)`, then one line per switch:
@@ -2750,7 +2750,7 @@ active, see [testing-monitor-fields](#testing-monitor-fields); the list below is
 ## Release rule: what must have run on the release commit (2026-11-01, feat/w30-lab-gates)
 <a id="testing-release-rule"></a>
 
-Before a tag `vX.Y.Z` (CLAUDE.md 4):
+Before a tag `vX.Y.Z` (AGENTS.md 4):
 
 1. On the release commit itself, with the log gates on (`SPORE_GATES` unset): `smoke`, `full` and
    `multi` passed (allowed findings are fine, each has its ticket). Check:
@@ -3640,7 +3640,7 @@ on a guest, compared, so unsynced systems are found by the lab, not by players.
   host (`coop.npc forget <id>`); 10 s later each must be a creature of the guest's game again, alive as on the
   host and within 6 m. With the fix the spawn is back within about a second. Twin: npc.resync off failed (retired in 0.7.15, BUG-1138: FAIL run 20261103-124409:npc_resync).
 * Pitfall met on the way: a shell loop `until ! pgrep -f <script>` waits for itself (its own command line
-  holds the pattern), the same trap as `pkill -f` (CLAUDE.md 3): wait on the background task, not on pgrep.
+  holds the pattern), the same trap as `pkill -f` (AGENTS.md 3): wait on the background task, not on pgrep.
 ## World objects owned by the host (2026-11-03, fix/w40-world-objects)
 <a id="testing-world-objects"></a>
 
@@ -8147,7 +8147,7 @@ branches and the integration runs between merges only: **the final check and the
 
 * The change: `git diff <merge base of base and HEAD>` plus uncommitted and untracked files. Default base: of `main`
   and the local `rel/*` branches the one with the nearest merge base (a branch made from rel/0.7.15 gets rel/0.7.15).
-* How the map is built (in this order, labimpact.select): docs / *.md / .claude: nothing; a changed `add(...)` line of
+* How the map is built (in this order, labimpact.select): docs / *.md / .agents / .claude: nothing; a changed `add(...)` line of
   suite.py: that test; the lab's own tools (lab.py, labcov, labverdict, labimpact, loggates, tickets, the lints, the
   *_selftest.py): `unit`; a test script or helper under tools/: every suite entry whose script is it or imports it,
   transitively (the `import` lines of tools/*.py and tools/tests/*.py); tests/*: `unit`; a stage module

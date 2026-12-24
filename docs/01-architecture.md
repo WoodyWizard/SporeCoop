@@ -74,7 +74,7 @@ App::cCheatManager::AddCheat=0x0067FC10 ; high m17=0x0067FC10
 * Addresses are given for base `0x400000`; under ASLR they are rebased (the exe has `DYNAMIC_BASE` set).
 * The confidence: `high` / `medium` / `low` in the generated file; every function the mod calls has
   an entry in `data/symbols/overrides_dc04aee5.sym` (it wins over the generated one) with
-  `verified` / `likely` / `unknown` and its signature (CLAUDE.md 1, `tools/re_lint.py`).
+  `verified` / `likely` / `unknown` and its signature (AGENTS.md 1, `tools/re_lint.py`).
 * A known build that is not supported (GOG 2016, `922af7c7`) loads no symbols and no mod; the log and
   the overlay say "this game version (GOG 2016) is not supported" (BUG-1125).
 * A mod declares the symbols it needs as a list; if any required one is missing, the mod reports

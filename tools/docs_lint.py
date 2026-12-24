@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Docs lint (in `make test`, CLAUDE.md 1 and 4):
+"""Docs lint (in `make test`, AGENTS.md 1 and 4):
 
 * no em dash (U+2014) in any tracked text file;
 * every Markdown link to `<file>.md#<anchor>` (and `#<anchor>` inside a file) resolves: to an

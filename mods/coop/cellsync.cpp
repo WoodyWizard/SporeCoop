@@ -207,7 +207,7 @@ COOP_FIX("pool.leave", "BUG-0028", g_leave_fix, "cell: a guest leaving the sessi
 bool voluntary_leave_cleanup_enabled() { return g_leave_fix; }
 
 // Fixes of bug wave 2 with their old behaviour kept for the tests (`coop.pool fix <name>|all 0|1`):
-// a test that never failed proves nothing (CLAUDE.md 3).
+// a test that never failed proves nothing (AGENTS.md 3).
 bool g_fix_purge = true;    // BUG-0032: mirrors removed only after a complete state round
 bool g_fix_hostof = true;   // BUG-0088: a recreated mirror drops its old local index
 bool g_fix_foodseq = true;  // BUG-0051: the guest keeps its meals the host has not counted yet

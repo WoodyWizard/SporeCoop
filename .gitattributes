@@ -1,4 +1,4 @@
-# Append-only shared files: parallel branches add to them, git keeps both sides (CLAUDE.md 4).
+# Append-only shared files: parallel branches add to them, git keeps both sides (AGENTS.md 4).
 CHANGELOG.md          merge=union
 docs/known-issues.md  merge=union
 docs/archive/known-issues-2026.md merge=union

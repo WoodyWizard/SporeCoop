@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Creature stage: our objects never go into a save (BUG-0020, CLAUDE.md 2).
+"""Creature stage: our objects never go into a save (BUG-0020, AGENTS.md 2).
 
 1. Two games play together: the host has the guest's puppet and the herd made for it.
 2. The host saves (`coop.save`, the game's SaveGame: the world through the COM serializer).

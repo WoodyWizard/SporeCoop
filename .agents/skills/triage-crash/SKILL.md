@@ -17,7 +17,7 @@ description: Turn a SporeCoop crash report (crash-*.txt, sporekit.log, a player'
      report to the ticket (History, signature) and hand it to fix-player-report.
 3. **New**: `tools/tickets.py new "<symptom> (<signature>)" --kind crash --stage <stage>`; fill in
    Report (what the player did, in our words), the signature and the chain. Then fix-player-report.
-4. **GOG 2016** (`922af7c7`): not supported (CLAUDE.md); since 0.7.15 the mod does not run there at all.
+4. **GOG 2016** (`922af7c7`): not supported (AGENTS.md); since 0.7.15 the mod does not run there at all.
    The answer is "this game version (GOG 2016) is not supported, please update to the current GOG or
    Steam version"; no ticket unless the same crash is also on GOG 2024.
 5. A `coop.dll+0x...` / `sporekit.dll+0x...` place: the `symbol` lines name function+offset and source

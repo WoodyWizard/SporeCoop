@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Project tickets: one Markdown file per bug report, crash or task in docs/tickets/ (CLAUDE.md 1).
+"""Project tickets: one Markdown file per bug report, crash or task in docs/tickets/ (AGENTS.md 1).
 
   tickets.py new "<title>" --kind crash --stage Creature [--source ...] [--role guest]
                                          create the next BUG-NNNN file and print its path

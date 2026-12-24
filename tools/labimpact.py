@@ -9,7 +9,7 @@ The change: `git diff <merge-base of base and HEAD>` (committed and uncommitted)
 `main` and the local `rel/*` branches the one with the nearest merge base (a branch of rel/0.7.15 gets rel/0.7.15).
 
 How a changed file maps to tests (map(), in this order):
-  docs, *.md, .claude/, CHANGELOG         nothing beyond the always set
+  docs, *.md, .agents/, CHANGELOG         nothing beyond the always set
   tools/tests/suite.py                    the entries whose add(...) lines changed
   a test script or helper (tools/tests/*.py, tools/*.py)
                                           every suite entry whose script is it or imports it (transitively, by its
@@ -238,7 +238,7 @@ FEATURE_TOKENS = {
     'effects': {'effect', 'effects', 'fx', 'audio', 'music', 'sound', 'sounds', 'footsteps', 'impacts', 'bone', 'rings'},
 }
 
-NOTHING = ['docs/*', '*.md', '.claude/*', '.github/ISSUE_TEMPLATE/*', 'LICENSE', '.gitattributes', '.gitignore']
+NOTHING = ['docs/*', '*.md', '.agents/*', '.claude/*', '.github/ISSUE_TEMPLATE/*', 'LICENSE', '.gitattributes', '.gitignore']
 LAB_TOOLS = ['tools/lab.py', 'tools/labcov.py', 'tools/labverdict.py', 'tools/labimpact.py', 'tools/loggates.py',
              'tools/visual_audit.py', 'tools/log_audit.py',
              'tools/tickets.py', 'tools/docs_lint.py', 'tools/re_lint.py', 'tools/glyph_lint.py', 'tools/wt_gc.py',

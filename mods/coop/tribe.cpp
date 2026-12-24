@@ -4278,7 +4278,7 @@ void conquer_on_host(uint8_t from, const net::Vec3& p); // BUG-0879 (below)
 
 // BUG-0495: the objects the mod makes on a guest (the members it spawns as mirrors of the host's, and the
 // NPC tribes it makes for the host's with SpawnNpcTribe, BUG-0381) are the host's world, not the guest's:
-// they never go into the guest's saves (CLAUDE.md 2). A savestrip filter writes a null reference for them,
+// they never go into the guest's saves (AGENTS.md 2). A savestrip filter writes a null reference for them,
 // and while the save is written they leave the lists that hold them (a tribe's member vector +0x340 and
 // selectable vector +0x354, citizen+0xC0) so no null is read back there on load (BUG-0470's rule). A made
 // tribe goes out with its hut (+0x368), its tools (+0x36C, +0x380) and its food mat. Members of the guest's

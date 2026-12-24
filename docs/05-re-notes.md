@@ -10,7 +10,7 @@ build known to Spore ModAPI (Disk: 24 904 192 / 24 909 584; March2017: 24 885 24
 
 ### 5.1.1 The GOG 2024 build (dc04aee5)
 
-**The only supported build** (CLAUDE.md "Builds"). `overrides_922af7c7.sym` and `gog2016_922af7c7.sym`
+**The only supported build** (AGENTS.md "Supported game build"). `overrides_922af7c7.sym` and `gog2016_922af7c7.sym`
 (GOG 2016) were frozen from 0.7.8 and removed in 0.7.15 (BUG-1125), with `frozen_off_922af7c7.txt` and
 `tools/addrport/port_modapi.py`; the GOG 2016 facts below are history (git history has the files).
 

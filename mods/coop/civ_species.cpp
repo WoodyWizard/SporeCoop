@@ -245,7 +245,7 @@ void species_tick(double now)
         return;
     g_check_at = now;
     g_check_queued = true;
-    H->run_outside_frame(check_task, nullptr); // SetSpeciesProfile rebuilds models: outside the frame (CLAUDE.md 2)
+    H->run_outside_frame(check_task, nullptr); // SetSpeciesProfile rebuilds models: outside the frame (AGENTS.md 2)
 }
 
 // Saves (owner decision 2026-11-18: the host's save holds the host's species only). The city citizens near the camera

@@ -16,7 +16,7 @@
 //              again next pass) or Defer (the entry goes now, its object waits in the deferred list until the
 //              hold predicate lets it go: a cinematic, the planner, an editor; Civ's g_kill_later).
 //   pump       the deferred list, once a frame: gone objects are dropped, held ones wait, the rest are destroyed.
-//   ours       the save filter (CLAUDE.md 2: our objects never go into a save): an object bound and made by the
+//   ours       the save filter (AGENTS.md 2: our objects never go into a save): an object bound and made by the
 //              mod (or, with all_bound, any bound one) or waiting in the deferred list.
 //   stats      for coop.status / the stage's debug line (status()).
 // Rules: the registry holds no game call; every callback runs in the caller's frame (main thread); a stage keeps its
