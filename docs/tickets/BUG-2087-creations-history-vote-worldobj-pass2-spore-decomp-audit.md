@@ -8,7 +8,7 @@ reported: 2026-12-24
 source: spore-decomp Pass 2 cross-audit (#303 P0 #1, #319 P0 #1, VA-P1-01, #278 P1 #33, #302 P1 #17, #311 P1 #2, #316 P1 #1..#5/#8/#9/#19/#20/#22, #319 P1 #4/#5/#6, #320 P1 #2, VA-P2-09, #316 P2 #2/#3/#6)
 role: both
 versions: 0.8.11
-fixed_in: unreleased
+fixed_in: 0.8.12
 branch: main
 commits: 596e4371 a9160990
 tests: make test, make test-win, cell_coop, creature, tribe_coop, civ_coop, space_coop, rivals_cell, rivals_creature, rivals_civ, rivals_space
@@ -40,3 +40,4 @@ no-fail-run: engine-internal Pass 2 audit fixes verified against retail EP1 disa
 
 ## History
 - 2026-12-24: identified in Pass 2 spore-decomp audit and fixed in `596e4371` and `a9160990`.
+- 2026-12-24: released in 0.8.12.

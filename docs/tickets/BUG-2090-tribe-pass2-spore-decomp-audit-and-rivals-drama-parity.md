@@ -8,7 +8,7 @@ reported: 2026-12-24
 source: spore-decomp Pass 2 cross-audit (#278 P0 #1..#3, VA-P1-04, VA-P1-06, #278 P1 #1..#7, #302 P1 #22/#23/#28..#32, #311 P1 #1, #316 P1 #18, #320 P1 #4/#5, #278 P2 #1, #302 P2 #6/#8, #303 P2 #2) + Tribe Rivals rare drama parity
 role: both
 versions: 0.8.11
-fixed_in: unreleased
+fixed_in: 0.8.12
 branch: main
 commits: 50494f5e 71a170a9 75471767
 tests: make test, make test-win, tribe_coop, rivals_tribe, rivals_tribe_abilities_pets
@@ -37,3 +37,4 @@ no-fail-run: engine-internal Pass 2 audit fixes verified against retail EP1 disa
 
 ## History
 - 2026-12-24: identified in Pass 2 spore-decomp audit and fixed in `50494f5e`, `71a170a9`, and `75471767`.
+- 2026-12-24: released in 0.8.12.

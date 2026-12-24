@@ -8,7 +8,7 @@ reported: 2026-12-24
 source: spore-decomp Pass 2 cross-audit (#303 P0 #3, #302 P0 #5/#6, VA-P1-07, #278 P1 #1/#2/#8..#13, #302 P1 #24..#27, #303 P1 #4, #320 P1 #6, #278 P2 #2, #302 P2 #7, #320 P2 #2)
 role: both
 versions: 0.8.11
-fixed_in: unreleased
+fixed_in: 0.8.12
 branch: main
 commits: 52387f93 3e861ba8 75471767 5ff0f711
 tests: make test, make test-win, civ_coop, rivals_civ, rivals_civ_spec_sw
@@ -37,3 +37,4 @@ no-fail-run: engine-internal Pass 2 audit fixes verified against retail EP1 disa
 
 ## History
 - 2026-12-24: identified in Pass 2 spore-decomp audit and fixed in `52387f93`, `3e861ba8`, `75471767`, and `5ff0f711`.
+- 2026-12-24: released in 0.8.12.

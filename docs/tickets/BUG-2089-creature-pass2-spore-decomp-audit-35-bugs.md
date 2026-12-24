@@ -8,7 +8,7 @@ reported: 2026-12-24
 source: spore-decomp Pass 2 cross-audit (VA-P0-03, #316 P0 #1, VA-P1-13..VA-P1-33, #316 P1 #11..#17/#21, #319 P1 #7, VA-P2-07/#08/#10/#11, #316 P2 #7/#8)
 role: both
 versions: 0.8.11
-fixed_in: unreleased
+fixed_in: 0.8.12
 branch: main
 commits: eaa8732b dcbb6c34
 tests: make test, make test-win, creature, rivals_creature
@@ -36,3 +36,4 @@ no-fail-run: engine-internal Pass 2 audit fixes verified against retail EP1 disa
 
 ## History
 - 2026-12-24: identified in Pass 2 spore-decomp audit and fixed in `eaa8732b` and `dcbb6c34`.
+- 2026-12-24: released in 0.8.12.

@@ -8,7 +8,7 @@ reported: 2026-12-24
 source: spore-decomp Pass 2 cross-audit (VA-P0-05, VA-P1-08..VA-P1-12, #316 P1 #6/#7/#10, VA-P2-03/#05/#06, #316 P2 #1/#4)
 role: both
 versions: 0.8.11
-fixed_in: unreleased
+fixed_in: 0.8.12
 branch: main
 commits: b345f390 87f62418
 tests: make test, make test-win, cell_coop, rivals_cell
@@ -38,3 +38,4 @@ no-fail-run: engine-internal Pass 2 audit fixes verified against retail EP1 disa
 
 ## History
 - 2026-12-24: identified in Pass 2 spore-decomp audit and fixed in `b345f390` and `87f62418`.
+- 2026-12-24: released in 0.8.12.

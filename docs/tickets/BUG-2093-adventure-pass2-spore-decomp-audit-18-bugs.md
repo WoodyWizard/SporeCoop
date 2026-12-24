@@ -8,7 +8,7 @@ reported: 2026-12-24
 source: spore-decomp Pass 2 cross-audit (#278 P0 #4/#5, #302 P0 #2/#3/#4, #303 P0 #4, #278 P1 #28..#32, #302 P1 #15/#16/#18..#21, #311 P1 #3, #278 P2 #6, #302 P2 #5)
 role: both
 versions: 0.8.11
-fixed_in: unreleased
+fixed_in: 0.8.12
 branch: main
 commits: ee8840d2 9981f40c
 tests: make test, make test-win, adventure_save, adventure_duo, adv_editor
@@ -39,3 +39,4 @@ no-fail-run: engine-internal Pass 2 audit fixes verified against retail EP1 disa
 
 ## History
 - 2026-12-24: identified in Pass 2 spore-decomp audit and fixed in `ee8840d2` and `9981f40c`.
+- 2026-12-24: released in 0.8.12.

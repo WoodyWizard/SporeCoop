@@ -8,7 +8,7 @@ reported: 2026-12-24
 source: spore-decomp Pass 2 cross-audit (#302 P0 #1, #311 P0 #1, #278 P1 #14..#27, #302 P1 #1..#14, #303 P1 #6/#9, #320 P1 #3a/#3b, #278 P2 #3..#5, #302 P2 #1..#4, #303 P2 #3, #311 P2 #1, #320 P2 #3)
 role: both
 versions: 0.8.11
-fixed_in: unreleased
+fixed_in: 0.8.12
 branch: main
 commits: 4f23bb5e 45f0b6fa 5ff0f711
 tests: make test, make test-win, space_coop, rivals_space
@@ -35,3 +35,4 @@ no-fail-run: engine-internal Pass 2 audit fixes verified against retail EP1 disa
 
 ## History
 - 2026-12-24: identified in Pass 2 spore-decomp audit and fixed in `4f23bb5e`, `45f0b6fa`, and `5ff0f711`.
+- 2026-12-24: released in 0.8.12.

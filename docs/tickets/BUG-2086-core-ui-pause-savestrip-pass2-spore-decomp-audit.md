@@ -8,7 +8,7 @@ reported: 2026-12-24
 source: spore-decomp Pass 2 cross-audit (VA-P0-01, VA-P0-02, VA-P0-04, #303 P0 #2, VA-P1-02, VA-P1-03, VA-P1-05, #303 P1 #1/#2/#3/#5/#7/#8/#10, VA-P2-01, VA-P2-02, VA-P2-04, #303 P2 #1/#4, #316 P2 #5)
 role: both
 versions: 0.8.11
-fixed_in: unreleased
+fixed_in: 0.8.12
 branch: main
 commits: bc3d29ad 75471767 5ff0f711
 tests: make test, make test-win, editor_depth, cell_coop, creature, tribe_coop, civ_coop, space_coop, adventure_duo
@@ -40,3 +40,4 @@ no-fail-run: engine-internal Pass 2 audit fixes verified against retail EP1 `Spo
 
 ## History
 - 2026-12-24: identified in Pass 2 spore-decomp audit and fixed in `bc3d29ad`, `75471767`, and `5ff0f711`.
+- 2026-12-24: released in 0.8.12.
