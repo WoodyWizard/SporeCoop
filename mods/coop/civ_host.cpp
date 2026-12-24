@@ -2087,8 +2087,10 @@ void host_command(uint8_t from, net::Reader& r)
         if (kind == 7) {
             uint32_t pc_pol = pol_of(pc);
             bool host_near_cap = skg::readable(city, 0x760) &&
-                                 ((F<float>(city, kCityCapture) >= 95.0f && F<uint32_t>(city, kCityCapture + 4) == pc_pol) ||
-                                  (F<float>(city, 0x750) >= 190.0f && F<uint32_t>(city, 0x754) == pc_pol));
+                                 civlogic::host_near_capture_threshold(F<float>(city, kCityCapture),
+                                                                       F<uint32_t>(city, kCityCapture + 4),
+                                                                       F<float>(city, 0x750),
+                                                                       F<uint32_t>(city, 0x754), pc_pol);
             if (!host_away_capture_window(H->time_seconds()) && !host_near_cap) {
                 snprintf(why, sizeof why, " (city %u: unsolicited capture outside away handover)", (unsigned)ci);
                 return reject();
