@@ -471,6 +471,10 @@ static void* attacker_object(void* attacker)
     return vcall<void*>(attacker, 0x0C / 4); // cCombatant -> its object (ToGameData)
 }
 
+static thread_local int t_cur_damage_type = -1;
+
+int current_own_damage_type() { return t_cur_damage_type; }
+
 static int SK_THISCALL h_TakeDamage(void* combatant, float dmg, uint32_t pol, int type, const void* pos, void* attacker)
 {
     if (!combatant || !o_TakeDamage)
@@ -478,9 +482,16 @@ static int SK_THISCALL h_TakeDamage(void* combatant, float dmg, uint32_t pol, in
     void* self = (uint8_t*)combatant - kCombatOff;
     void* att = attacker_object(attacker);
     uintptr_t ret = (uintptr_t)__builtin_return_address(0);
-    if (g_damage_filter && !g_damage_filter(self, dmg, type, att)) {
-        dmglog_add(self, att, dmg, type, ret, 0);
-        return 0;
+    if (g_damage_filter) {
+        struct ScopedDamageType {
+            int prev;
+            explicit ScopedDamageType(int t) : prev(t_cur_damage_type) { t_cur_damage_type = t; }
+            ~ScopedDamageType() { t_cur_damage_type = prev; }
+        } dmg_type_scope(type);
+        if (!g_damage_filter(self, dmg, type, att)) {
+            dmglog_add(self, att, dmg, type, ret, 0);
+            return 0;
+        }
     }
     dmglog_add(self, att, dmg, type, ret, 1);
     return o_TakeDamage(combatant, dmg, pol, type, pos, attacker);
@@ -1361,7 +1372,7 @@ static void* SK_THISCALL h_CreateFx1(void* self, uint32_t id)
     if (!on_main())
         return fx;
     if (g_fx_log) { FxFrom f = fx_from(); H->log(M, SK_INFO, "fx1: self %p avatar %p id %08X from %X,%X,%X,%X", self, avatar(), id, f.a[0], f.a[1], f.a[2], f.a[3]); }
-    if (fx && g_fx_relay_on.load(std::memory_order_relaxed)) {
+    if (fx && !g_in_relay && g_fx_relay_on.load(std::memory_order_relaxed)) {
         if (FxCreated* e = fx_find(fx))
             e->relayed = true;
         report_effect(self, {id, id, 1, false});
@@ -1375,7 +1386,7 @@ static void* SK_THISCALL h_CreateFx1Keyed(void* self, uint32_t id, uint32_t key)
     if (!on_main())
         return fx;
     if (g_fx_log) { FxFrom f = fx_from(); H->log(M, SK_INFO, "fx1k: self %p avatar %p id %08X key %08X from %X,%X,%X,%X", self, avatar(), id, key, f.a[0], f.a[1], f.a[2], f.a[3]); }
-    if (fx && g_fx_relay_on.load(std::memory_order_relaxed)) {
+    if (fx && !g_in_relay && g_fx_relay_on.load(std::memory_order_relaxed)) {
         if (FxCreated* e = fx_find(fx))
             e->relayed = true;
         report_effect(self, {id, key, 1, false});
@@ -1389,7 +1400,7 @@ static void* SK_THISCALL h_CreateFx2Keyed(void* self, uint32_t id, uint32_t key)
     if (!on_main())
         return fx;
     if (g_fx_log) { FxFrom f = fx_from(); H->log(M, SK_INFO, "fx2k: self %p avatar %p id %08X key %08X from %X,%X,%X,%X", self, avatar(), id, key, f.a[0], f.a[1], f.a[2], f.a[3]); }
-    if (fx && g_fx_relay_on.load(std::memory_order_relaxed)) {
+    if (fx && !g_in_relay && g_fx_relay_on.load(std::memory_order_relaxed)) {
         if (FxCreated* e = fx_find(fx))
             e->relayed = true;
         report_effect(self, {id, key, 2, false});
@@ -1400,7 +1411,7 @@ static void* SK_THISCALL h_CreateFx2Keyed(void* self, uint32_t id, uint32_t key)
 static bool SK_THISCALL h_StopFx(void* self, uint32_t key, uint32_t arg)
 {
     bool r = o_StopFx(self, key, arg);
-    if (r && on_main() && g_fx_relay_on.load(std::memory_order_relaxed))
+    if (r && on_main() && !g_in_relay && g_fx_relay_on.load(std::memory_order_relaxed))
         report_effect(self, {0, key, 0, true});
     return r;
 }
@@ -1460,7 +1471,13 @@ void* start_effect(void* c, const EffectEvent& ev)
                                           : o_StartStopFx1 ? o_StartStopFx1(c, 1, ev.id, ev.key) : nullptr;
 }
 
-bool stop_effect(void* c, uint32_t key) { return c && o_StopFx && o_StopFx(c, key, 0); }
+bool stop_effect(void* c, uint32_t key)
+{
+    if (!c || !o_StopFx)
+        return false;
+    callguard::Hold relay(g_in_relay);
+    return o_StopFx(c, key, 0);
+}
 
 void* effect_from_pools(void* c, uint32_t key) { return c && o_GetFx ? o_GetFx(c, key) : nullptr; }
 
@@ -1511,6 +1528,14 @@ bool tribe_food_visuals(void* tribe, float change)
         return false;
     }
     skg::thiscall<void>(f, tribe, change);
+    return true;
+}
+
+bool add_ref_world_effect(void* effect)
+{
+    if (!effect_callable(effect))
+        return false;
+    vcall<int>(effect, 0x0 / 4); // IVisualEffect::AddRef (vtable slot 0x0)
     return true;
 }
 
@@ -1744,12 +1769,20 @@ using CreatureExecuteAction_t = void(SK_THISCALL*)(void*, uint32_t, void*);
 static CreatureExecuteAction_t o_CreatureExecuteAction = nullptr;
 static void SK_THISCALL h_CreatureExecuteAction(void* self, uint32_t msg_id, void* msg)
 {
-    // BUG-1985: Guard [cCreatureModeStrategy + 0x24] against unsigned underflow (0 -> 0xFFFFFFFF -> infight=4.29e9).
+    // BUG-1985: Guard [cCreatureModeStrategy + 0x24] against signed/unsigned underflow (0 -> 0xFFFFFFFF -> infight=4.29e9).
     if (g_combat_music_fix && msg_id == 0xD3353637u && self && msg && skg::readable(msg, 12) &&
-        ((const uint32_t*)msg)[2] == 0u && skg::readable((uint8_t*)self + 0x24, 4) &&
-        field<uint32_t>(self, 0x24) == 0u) {
-        g_combat_music_underflows++;
-        return;
+        skg::readable((uint8_t*)self + 0x24, 4)) {
+        int32_t cur = field<int32_t>(self, 0x24);
+        if (((const uint32_t*)msg)[2] == 0u) {
+            if (combat_music_should_block_dec(cur)) {
+                if (cur < 0)
+                    field<uint32_t>(self, 0x24) = 0u;
+                g_combat_music_underflows++;
+                return;
+            }
+        } else if (cur < 0) {
+            field<uint32_t>(self, 0x24) = 0u;
+        }
     }
     o_CreatureExecuteAction(self, msg_id, msg);
 }
@@ -1794,7 +1827,19 @@ static void combat_music_tick()
         uintptr_t av_hi;
         void* av;
         uint32_t count;
-    } q{(uintptr_t)av, (uintptr_t)av + 0x1700u, av, 0};
+        uint8_t* active_grps[64];
+        size_t active_grps_n;
+        uint8_t* flagged_grps[64];
+        size_t flagged_grps_n;
+        static void add_unique(uint8_t** arr, size_t& n, uint8_t* grp)
+        {
+            for (size_t i = 0; i < n; i++)
+                if (arr[i] == grp)
+                    return;
+            if (n < 64)
+                arr[n++] = grp;
+        }
+    } q{(uintptr_t)av, (uintptr_t)av + 0x1700u, av, 0, {}, 0, {}, 0};
     for_each_object(
         [](void* c, uint32_t noun, void* u) {
             if (noun != 0x18EB45Eu || !c)
@@ -1810,6 +1855,7 @@ static void combat_music_tick()
             uint8_t* grp = *(uint8_t**)(ai + 0x600);
             if (!grp || !skg::readable(grp + 0x1A8, 1) || *(uint8_t*)(grp + 0x1A8) == 0)
                 return true;
+            Q::add_unique(q->flagged_grps, q->flagged_grps_n, grp);
             uintptr_t tgt = (uintptr_t)field<void*>(c, 0xE7C);
             if (tgt < q->av_lo || tgt >= q->av_hi)
                 return true;
@@ -1817,15 +1863,33 @@ static void combat_music_tick()
                 uint8_t* frame = ai + 0x1E0 + k * 0xAC;
                 if (*(uint32_t*)(frame + 0x00) == 0x02D852E6u && *(uint32_t*)(frame + 0x2C + 0x18) == 1u) {
                     q->count++;
+                    Q::add_unique(q->active_grps, q->active_grps_n, grp);
                     break;
                 }
             }
             return true;
         },
         &q);
-    if (cur_cnt != q.count) {
-        if (++g_combat_music_mismatch_streak >= 2) {
+    const bool underflowed = (int32_t)cur_cnt < 0;
+    if (underflowed || cur_cnt != q.count) {
+        if (underflowed || ++g_combat_music_mismatch_streak >= 2) {
             field<uint32_t>(strat, 0x24) = q.count;
+            // Clear stale CombatGroup::mByte1A8 flags on groups no longer fighting the local avatar so
+            // FightMem::Release() cannot later fire a stray decrement into 0 -> 0xFFFFFFFF underflow.
+            for (size_t i = 0; i < q.flagged_grps_n; i++) {
+                uint8_t* grp = q.flagged_grps[i];
+                bool active = false;
+                for (size_t j = 0; j < q.active_grps_n; j++) {
+                    if (q.active_grps[j] == grp) {
+                        active = true;
+                        break;
+                    }
+                }
+                if (!active && skg::readable(grp + 0x1A8, 1))
+                    *(uint8_t*)(grp + 0x1A8) = 0;
+            }
+            if (underflowed)
+                g_combat_music_underflows++;
             g_combat_music_heals++;
             g_combat_music_mismatch_streak = 0;
             if (q.count == 0)
@@ -3200,14 +3264,45 @@ int brain_level()
 }
 
 // BUG-1469: a guest's own lower brain level back after a load of the host's save (the save holds the host's level).
-// Only the global (the setter 0xC02AB0, avatar vt 0xDC, writes nothing else): the avatar's size and health follow at
-// its next brain upgrade (PR #209's runtime note, docs/re/creature.md#creature-own-progress)
+// Update g_BrainLevel along with cPosseSimulator::mnMaxPosseSize (+0x18), the Tribal evolution button
+// (cCreatureModeStrategy +0xDC and UI controls 0x06455B55 / 0x0652A628 via EP1 0x00D2B6E0), and avatar scale.
 bool set_brain_level(int level)
 {
     uintptr_t a = H->sym("SporeCoop::g_BrainLevel");
     if (!a || level < 0 || level > 5 || !in_creature_stage() || !skg::readable((void*)a, 4))
         return false;
+    const int old_level = *(int*)a;
     *(int*)a = level;
+    if (uintptr_t a_posse = H->sym("SporeCoop::cPosseSimulator_Get")) {
+        void* posse = cdecl_call<void*>(a_posse);
+        if (posse && skg::readable(posse, 0x1C))
+            field<int>(posse, 0x18) = std::clamp(level, 0, 3);
+    }
+    if (a_CreatureStrategyGet) {
+        void* strat = cdecl_call<void*>(a_CreatureStrategyGet);
+        if (strat && skg::readable(strat, 0xE0)) {
+            const uint8_t vis = (level >= 4) ? 1u : 0u;
+            field<uint8_t>(strat, 0xDC) = vis;
+            void* ui = field<void*>(strat, 0x68);
+            constexpr uintptr_t kEp1CreatureUiSetWindowVisible = 0x00D2B6E0u; // thiscall(ui, ctrlId, vis) ret 8
+            uintptr_t a_ui_vis = H->rebase(kEp1CreatureUiSetWindowVisible);
+            if (ui && a_ui_vis && skg::readable(ui, 0x5C)) {
+                thiscall<void>(a_ui_vis, ui, 0x06455B55u, vis);
+                thiscall<void>(a_ui_vis, ui, 0x0652A628u, vis);
+            }
+        }
+    }
+    if (old_level != level) {
+        if (uintptr_t a_calc_norm = H->sym("Simulator::cCreatureGameData::CalculateAvatarNormalizingScale"))
+            cdecl_call<void>(a_calc_norm);
+        void* av = avatar();
+        uintptr_t a_compute_scale = H->sym("SporeCoop::cCreatureAnimal_ComputeScale");
+        if (av && a_compute_scale && skg::readable(av, kFlagsOff + 4)) {
+            float ns = thiscall<float>(a_compute_scale, av, false);
+            if (std::isfinite(ns) && ns > 0.05f && ns < 20.0f)
+                set_scale(av, ns);
+        }
+    }
     return true;
 }
 

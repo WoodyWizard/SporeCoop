@@ -8,7 +8,49 @@
 // null entry in the noun list is skipped on load (cGameNounManager::Read 0xB1FBD0).
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+
+namespace savestrip {
+
+constexpr uint32_t kCreatureResType = 0x2B978C46u;
+constexpr uint32_t kVehicleResType  = 0x24682294u;
+constexpr uint32_t kBuildingResType = 0x2399BE55u;
+constexpr uint32_t kCellResType     = 0x3D97A8E4u;
+
+// Resource types that may hold session-ephemeral species/design line keys in raw dword arrays or event logs.
+// Includes Cell (0x3D97A8E4) so Cell avatar keys are rewritten alongside Creature/Vehicle/Building keys.
+inline bool is_line_key_type(uint32_t t)
+{
+    return t == kCreatureResType || t == kVehicleResType || t == kBuildingResType || t == kCellResType;
+}
+
+// In-place null/predicate compaction for eastl::vector<T*> buffers (e.g. cHerd::mHerd +0x40..+0x44).
+// Preserves pointer order and capacity, zeroes trailing slots, updates `end`, and returns removed count.
+template <typename ShouldStripFn>
+inline size_t compact_ptr_span(void** begin, void**& end, ShouldStripFn&& should_strip)
+{
+    if (!begin || !end || end <= begin)
+        return 0;
+    void** w = begin;
+    size_t removed = 0;
+    for (void** p = begin; p != end; ++p) {
+        if (should_strip(*p)) {
+            removed++;
+        } else {
+            *w++ = *p;
+        }
+    }
+    for (void** p = w; p != end; ++p)
+        *p = nullptr;
+    end = w;
+    return removed;
+}
+
+} // namespace savestrip
+
+#ifndef SAVESTRIP_PURE_HELPERS_ONLY
+
 #include <string>
 
 #include "sporekit.h"
@@ -48,3 +90,5 @@ bool save_game_hooked();
 void add_save_game_hooks(void (*before)(), void (*after)(bool wrote));
 
 } // namespace savestrip
+
+#endif // SAVESTRIP_PURE_HELPERS_ONLY

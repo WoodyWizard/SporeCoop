@@ -171,6 +171,75 @@ void test_edge_cases_zero_overflow_top_and_bogus()
     assert(!skg::check_readable_span(0x80000, 16, &cache, bogus));
 }
 
+void test_generation_invalidation_on_virtual_free()
+{
+    FakeOS os{{{0x60000, 0x70000, true}, {0x90000, 0xA0000, true}}, 0};
+    auto q = [&](uintptr_t a, uintptr_t& b, uintptr_t& e) { return os.query(a, b, e); };
+    skg::ReadRegionCache cache_a, cache_b;
+    bool cached = false;
+
+    assert(skg::check_readable_span(0x61000, 0x40, &cache_a, q, &cached));
+    assert(!cached);
+    assert(skg::check_readable_span(0x61000, 0x40, &cache_b, q, &cached));
+    assert(!cached);
+    assert(os.queries == 2);
+
+    // Both caches serve positive hits before VirtualFree.
+    assert(skg::check_readable_span(0x62000, 0x40, &cache_a, q, &cached));
+    assert(cached);
+    assert(skg::check_readable_span(0x62000, 0x40, &cache_b, q, &cached));
+    assert(cached);
+    assert(os.queries == 2);
+
+    // Simulate mid-frame VirtualFree(MEM_DECOMMIT | MEM_RELEASE) on another thread (LightMemPool::Trim).
+    os.regions[0].readable = false;
+    skg::bump_readable_cache_generation();
+
+    // Both frame-wide caches MUST immediately drop stale positive MEM_COMMIT hits and re-query OS.
+    assert(!skg::check_readable_span(0x62000, 0x40, &cache_a, q, &cached));
+    assert(!cached);
+    assert(!skg::check_readable_span(0x62000, 0x40, &cache_b, q, &cached));
+    assert(!cached);
+    assert(os.queries == 4);
+
+    // Remaining live region still queries and caches cleanly under the new generation.
+    assert(skg::check_readable_span(0x91000, 0x20, &cache_a, q, &cached));
+    assert(!cached);
+    assert(skg::check_readable_span(0x91000, 0x20, &cache_a, q, &cached));
+    assert(cached);
+    assert(os.queries == 5);
+}
+
+void test_invalidate_range()
+{
+    skg::ReadRegionCache cache;
+    cache.insert(0x10000, 0x20000);
+    cache.insert(0x30000, 0x40000);
+    cache.insert(0x50000, 0x60000);
+    assert(cache.count == 3);
+
+    // Non-overlapping range preserves all entries.
+    cache.invalidate_range(0x20000, 0x10000);
+    assert(cache.count == 3);
+
+    // Partial overlap evicts only the overlapping entry.
+    cache.invalidate_range(0x35000, 0x2000);
+    assert(cache.count == 2);
+    uintptr_t end = 0;
+    assert(cache.find(0x15000, end) && end == 0x20000);
+    assert(!cache.find(0x35000, end));
+    assert(cache.find(0x55000, end) && end == 0x60000);
+
+    // MEM_RELEASE with size == 0 conservatively clears all cached entries.
+    cache.invalidate_range(0x10000, 0);
+    assert(cache.count == 0);
+
+    // Address wrap-around also clears conservatively.
+    cache.insert(0x10000, 0x20000);
+    cache.invalidate_range(~uintptr_t(0) - 0x10, 0x100);
+    assert(cache.count == 0);
+}
+
 } // namespace
 
 int main()
@@ -180,6 +249,8 @@ int main()
     test_invalidation_on_free_or_protect();
     test_more_than_64_regions_eviction();
     test_edge_cases_zero_overflow_top_and_bogus();
+    test_generation_invalidation_on_virtual_free();
+    test_invalidate_range();
     std::printf("readable_cache_tests: ALL OK\n");
     return 0;
 }

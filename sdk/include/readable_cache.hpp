@@ -4,10 +4,24 @@
 // Header-only, no Windows dependencies so native Linux unit tests exercise the exact same logic.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
 namespace skg {
+
+// Global monotonic generation counter bumped on VirtualFree (MEM_DECOMMIT / MEM_RELEASE) from any
+// thread so frame-wide ReadRegionScopes never serve stale positive MEM_COMMIT hits after mid-frame frees.
+inline std::atomic<uint32_t>& readable_cache_generation()
+{
+    static std::atomic<uint32_t> gen{1u};
+    return gen;
+}
+
+inline void bump_readable_cache_generation()
+{
+    readable_cache_generation().fetch_add(1u, std::memory_order_release);
+}
 
 struct ReadRegionCache {
     static constexpr size_t kCap = 256;
@@ -20,12 +34,50 @@ struct ReadRegionCache {
     uint16_t count = 0;
     uint16_t next = 0;
     uint16_t last = 0;
+    uint32_t gen = 0;
 
     void clear()
     {
         count = 0;
         next = 0;
         last = 0;
+    }
+
+    void sync_generation(uint32_t cur_gen)
+    {
+        if (gen != cur_gen) {
+            clear();
+            gen = cur_gen;
+        }
+    }
+
+    // Evict any cached region overlapping [start, start + size). When size == 0 (e.g. MEM_RELEASE
+    // freeing an unknown-length allocation) or the range wraps, drop all entries conservatively.
+    void invalidate_range(uintptr_t start, size_t size)
+    {
+        if (count == 0)
+            return;
+        if (size == 0) {
+            clear();
+            return;
+        }
+        uintptr_t range_end = start + size;
+        if (range_end <= start) {
+            clear();
+            return;
+        }
+        uint16_t out = 0;
+        for (uint16_t i = 0; i < count; i++) {
+            const Entry& e = entries[i];
+            const bool overlaps = (e.end == 0 || start < e.end) && (e.base < range_end);
+            if (!overlaps)
+                entries[out++] = e;
+        }
+        count = out;
+        if (last >= count)
+            last = 0;
+        if (next >= kCap)
+            next = 0;
     }
 
     // Look up address `a` in cached positive (readable MEM_COMMIT) regions.
@@ -82,6 +134,8 @@ inline bool check_readable_span(uintptr_t addr, size_t n, ReadRegionCache* cache
     uintptr_t end = addr + n;
     if (end < addr && end != 0) // address arithmetic overflow past top of address space
         return false;
+    if (cache)
+        cache->sync_generation(readable_cache_generation().load(std::memory_order_acquire));
     uintptr_t a = addr;
     bool queried = false;
     bool hit = false;

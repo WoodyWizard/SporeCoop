@@ -1,4 +1,7 @@
 // Native unit tests for the Creature editor depth handle pure logic (editor_depth_logic.h, BUG-0871).
+#define EDITOR_DEPTH_PURE_HELPERS_ONLY
+#include "editor_depth.h"
+#undef EDITOR_DEPTH_PURE_HELPERS_ONLY
 #include "editor_depth_logic.h"
 
 #include <cmath>
@@ -232,6 +235,24 @@ static void test_cube_metrics_and_hit_consistency()
     NEAR(ax.dy_px, -ppu, 1e-3f);
 }
 
+static void test_input_guards_and_capture_loss()
+{
+    // Only allow starting depth drag when input is enabled, no manipulator is active, and no mouse button is down
+    CK(can_start_depth_drag(false, false, 0));
+    CK(!can_start_depth_drag(true, false, 0));
+    CK(!can_start_depth_drag(false, true, 0));
+    CK(!can_start_depth_drag(false, false, 0x3E8));
+    CK(!can_start_depth_drag(true, true, 0x3E8));
+
+    // Clear stuck drag on lost LBUTTON capture, input disabled, active manipulator, or modal dialog
+    CK(!should_clear_depth_drag(false, false, true, true, true));
+    CK(!should_clear_depth_drag(true, true, false, false, false));
+    CK(should_clear_depth_drag(true, false, false, false, false));
+    CK(should_clear_depth_drag(true, true, true, false, false));
+    CK(should_clear_depth_drag(true, true, false, true, false));
+    CK(should_clear_depth_drag(true, true, false, false, true));
+}
+
 int main()
 {
     test_eligibility();
@@ -240,6 +261,7 @@ int main()
     test_drag_and_tracker();
     test_cube_geometry_and_colors();
     test_cube_metrics_and_hit_consistency();
+    test_input_guards_and_capture_loss();
     if (g_fail) {
         fprintf(stderr, "editor_depth_tests: %d FAILED\n", g_fail);
         return 1;

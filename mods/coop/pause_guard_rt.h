@@ -26,6 +26,8 @@ void before_city_owner_change(void* city);
 // Thread-local RAII scope guards for distinguishing exact caller contexts without fragile return addresses.
 void push_planner_op();
 void pop_planner_op();
+void push_suppressed_resume();
+void pop_suppressed_resume();
 void push_gameplay_ui();
 void pop_gameplay_ui();
 void push_save_game();
@@ -36,6 +38,13 @@ struct ScopedPlannerOp {
     ~ScopedPlannerOp() { pop_planner_op(); }
     ScopedPlannerOp(const ScopedPlannerOp&) = delete;
     ScopedPlannerOp& operator=(const ScopedPlannerOp&) = delete;
+};
+
+struct ScopedSuppressedResume {
+    ScopedSuppressedResume() { push_suppressed_resume(); }
+    ~ScopedSuppressedResume() { pop_suppressed_resume(); }
+    ScopedSuppressedResume(const ScopedSuppressedResume&) = delete;
+    ScopedSuppressedResume& operator=(const ScopedSuppressedResume&) = delete;
 };
 
 struct ScopedGameplayUi {

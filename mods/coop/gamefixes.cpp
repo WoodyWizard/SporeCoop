@@ -204,14 +204,15 @@ static bool executable(uintptr_t a)
            pr == PAGE_EXECUTE_WRITECOPY;
 }
 
-static bool modal_alive(const void* w)
+bool modal_alive(const void* w)
 {
     if (!readable(w, 4))
         return false;
     uintptr_t vt = *(const uintptr_t*)w;
     if (!readable((const void*)vt, 0xFC))
         return false;
-    return executable(((const uintptr_t*)vt)[0xC4 / 4]) && executable(((const uintptr_t*)vt)[0xF8 / 4]);
+    return executable(((const uintptr_t*)vt)[0x10 / 4]) && executable(((const uintptr_t*)vt)[0xC4 / 4]) &&
+           executable(((const uintptr_t*)vt)[0xF8 / 4]);
 }
 
 // BUG-0956: the windows under the modal one (the list +0x81C, node {next, prev, window, handler}) can hold a destroyed
@@ -225,7 +226,6 @@ static bool g_dead_modal_list_fix = true;
 COOP_FIX("game.dead_modal_list", "BUG-0956", g_dead_modal_list_fix,
          "gamefixes: a destroyed window in the window manager's list of modal windows is dropped before PopModal makes it the modal one");
 static std::atomic<unsigned> g_dead_modal_listed{0};
-static bool modal_alive(const void* w);
 static void drop_dead_listed(uint8_t* m, const char* when)
 {
     if (!g_dead_modal_list_fix || !m)
@@ -2965,6 +2965,32 @@ static void* __fastcall uilayout_find_guard(void* layout, void*, uint32_t id, bo
     return g_uilayout_find_orig(layout, id, recursive);
 }
 
+// Verified retail EP1 cCityMusicEditor::SetVisibility (0x00E9FFF0, thiscall void(void*, uint8_t) ret 4):
+// When Init() fails (e.g. cNPCCityMusic on Civ Rivals Guests), mpLayout (+0xDC) has mpObjectCollection (+0x14)
+// == nullptr so UILayout::IsVisible() always returns false. Calling SetVisibility(1) then permanently sets
+// global audio duck 0x1D3D023A = 1.0f and registers 12 audio VU monitors while SetVisibility(0) early-returns.
+constexpr uintptr_t kEp1CityMusicEditorSetVisibility = 0x00E9FFF0u;
+using CityMusicVisFn = void(__thiscall*)(void*, uint8_t);
+static CityMusicVisFn g_city_music_vis_orig = nullptr;
+static std::atomic<unsigned> g_city_music_vis_guarded{0};
+
+static void __fastcall city_music_vis_guard(void* self, void*, uint8_t visible)
+{
+    if (g_uilayout_find_null_fix && self && readable(self, 0xE0)) {
+        void* layout = *(void**)((uint8_t*)self + 0xDC);
+        if (!layout || !readable(layout, 0x18) || *(void**)((uint8_t*)layout + 0x14) == nullptr) {
+            unsigned n = ++g_city_music_vis_guarded;
+            if (n <= 8 || (n & 0xFFu) == 0)
+                H->log(M, SK_WARN,
+                       "game fixes: skipped cCityMusicEditor::SetVisibility(%u) with uninitialized mpLayout "
+                       "(self=%p layout=%p mode=%08X, #%u)",
+                       (unsigned)visible, self, layout, game::mode_id(), n);
+            return;
+        }
+    }
+    g_city_music_vis_orig(self, visible);
+}
+
 static int c_uilayoutguard(void*, int argc, const char* const* argv, SkOut* out)
 {
     if (argc > 1 && !strcmp(argv[1], "probe")) {
@@ -3683,6 +3709,22 @@ bool sim_readable_cache_active()
     return g_in_sim_update && skg::active_readable_cache() != nullptr;
 }
 
+// Invalidate frame-wide ReadRegionScopes on any mid-frame VirtualFree (e.g. LightMemPool::Trim / Pool::FreeBlock)
+// so positive MEM_COMMIT cache hits never outlive decommitted or released virtual pages.
+using VirtualFreeFn = BOOL(WINAPI*)(LPVOID, SIZE_T, DWORD);
+static VirtualFreeFn g_virtual_free_orig = nullptr;
+static std::atomic<unsigned> g_virtual_free_invalidations{0};
+
+static BOOL WINAPI virtual_free_guard(LPVOID addr, SIZE_T size, DWORD free_type)
+{
+    BOOL ok = g_virtual_free_orig(addr, size, free_type);
+    if (ok && (free_type & (MEM_DECOMMIT | MEM_RELEASE)) != 0) {
+        skg::bump_readable_cache_generation();
+        g_virtual_free_invalidations.fetch_add(1u, std::memory_order_relaxed);
+    }
+    return ok;
+}
+
 static void __fastcall app_update_guard(void* self, void*, uint32_t dt_ms)
 {
     volatile uintptr_t anchor = 0;
@@ -4174,8 +4216,13 @@ void init(const SkHost* host, SkMod* mod)
     bool uif_ok = uif && H->hook_create(M, (void*)uif, (void*)&uilayout_find_guard, (void**)&g_uilayout_find_orig) == 0;
     if (!uif_ok)
         g_uilayout_find_orig = nullptr;
-    H->log(M, SK_INFO, "game fixes: UTFWin::UILayout::FindWindowByID null layout guard %s (BUG-1602)",
-           uif_ok ? "on" : "off");
+    uintptr_t cmv = H->rebase(kEp1CityMusicEditorSetVisibility);
+    bool cmv_ok = cmv && H->hook_create(M, (void*)cmv, (void*)&city_music_vis_guard, (void**)&g_city_music_vis_orig) == 0;
+    if (!cmv_ok)
+        g_city_music_vis_orig = nullptr;
+    H->log(M, SK_INFO,
+           "game fixes: UTFWin::UILayout::FindWindowByID null layout guard %s, cCityMusicEditor::SetVisibility guard %s (BUG-1602)",
+           uif_ok ? "on" : "off", cmv_ok ? "on" : "off");
     H->command_add(M, "coop.uilayoutguard",
                    "coop.uilayoutguard [probe] - UTFWin::UILayout::FindWindowByID null layout guard (BUG-1602)",
                    c_uilayoutguard, nullptr, SK_CMD_MAIN_THREAD);
@@ -4286,12 +4333,23 @@ void init(const SkHost* host, SkMod* mod)
     H->command_add(M, "coop.plantguard",
                    "coop.plantguard [probe] - PlantCargo_Template / SizeClass missing-flora fallback guard (BUG-1820)",
                    c_plantguard, nullptr, SK_CMD_MAIN_THREAD);
+    void* vf_addr = nullptr;
+    if (HMODULE kb = GetModuleHandleA("kernelbase.dll"))
+        vf_addr = (void*)GetProcAddress(kb, "VirtualFree");
+    if (!vf_addr) {
+        if (HMODULE k32 = GetModuleHandleA("kernel32.dll"))
+            vf_addr = (void*)GetProcAddress(k32, "VirtualFree");
+    }
+    bool vf_ok = vf_addr && H->hook_create(M, vf_addr, (void*)&virtual_free_guard, (void**)&g_virtual_free_orig) == 0;
+    if (!vf_ok)
+        g_virtual_free_orig = nullptr;
     uintptr_t app_upd = H->sym("App::cAppSystem::Update");
     bool app_upd_ok = app_upd && H->hook_create(M, (void*)app_upd, (void*)&app_update_guard,
                                                 (void**)&g_app_update_orig) == 0;
     if (!app_upd_ok)
         g_app_update_orig = nullptr;
-    H->log(M, SK_INFO, "game fixes: frame-wide simulation ReadRegionScope %s (BUG-1821)", app_upd_ok ? "on" : "off");
+    H->log(M, SK_INFO, "game fixes: frame-wide simulation ReadRegionScope %s (VirtualFree invalidation=%s, BUG-1821)",
+           app_upd_ok ? "on" : "off", vf_ok ? "on" : "off");
     uintptr_t ct = H->sym("SporeCoop::cPlayer_GetConsequenceTrait");
     bool ct_ok = ct && H->hook_create(M, (void*)ct, (void*)&consequence_trait_guard,
                                       (void**)&g_consequence_trait_orig) == 0;
@@ -4350,6 +4408,7 @@ std::string status()
            std::to_string(g_bone_xf_guarded.load()) + "/" + std::to_string(g_bone_attach_guarded.load()) +
            ", city walls nulls guarded " + std::to_string(g_city_radius_guarded.load()) +
            ", null UILayouts guarded " + std::to_string(g_uilayout_find_guarded.load()) +
+           ", uninitialized city music vis guarded " + std::to_string(g_city_music_vis_guarded.load()) +
            ", degenerate BVH packs guarded " + std::to_string(g_bvh_pack_guarded.load()) +
            ", spatial bbox null models guarded " + std::to_string(g_spatial_bbox_guarded.load()) +
            ", missing rigblock parts guarded " + std::to_string(g_rigblock_part_guarded.load()) +
@@ -4362,7 +4421,8 @@ std::string status()
            std::to_string(g_missing_plant_substituted.load()) + " (null sizeclass " +
            std::to_string(g_plant_sizeclass_null_guarded.load()) + "), null player traits guarded " +
            std::to_string(g_trait_without_player_guarded.load()) + ", sim readable cache " +
-           (g_app_update_orig ? "on" : "off") + ", " +
+           (g_app_update_orig ? "on" : "off") + " (VirtualFree invalidations " +
+           std::to_string(g_virtual_free_invalidations.load()) + "), " +
            reset_status() + "\n";
 }
 

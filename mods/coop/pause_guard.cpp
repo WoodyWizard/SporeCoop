@@ -46,6 +46,10 @@ static uintptr_t a_StarMgrGet = 0;
 static uintptr_t a_StarGetEmpire = 0;
 static uintptr_t a_ActivePlanet = 0;
 static uintptr_t a_PlayerUfoGet = 0;
+static uintptr_t a_SpaceGamePtr = 0;
+static uintptr_t a_MsgMgrGet = 0;
+static uintptr_t a_CommReleaseSelected = 0;
+static uintptr_t a_SpaceTradingDeactivate = 0;
 
 constexpr uintptr_t kUfoCombat = 0x508;
 
@@ -151,10 +155,22 @@ static RemoveTurret_t o_RemoveTurret = nullptr;
 
 constexpr uintptr_t kEdCommunity = 0x40;
 constexpr uintptr_t kEdHeld = 0xC0;
+constexpr uintptr_t kEdSelected = 0xC4;      // mpSelectedObject (raw non-refcounted ptr, VA-P0-02)
 constexpr uintptr_t kEdDisplaced = 0xC8;
 constexpr uintptr_t kEdMovedAnchor = 0x118;
 constexpr uintptr_t kEdMovedSize = 0x128;
+constexpr uintptr_t kEdPreBuildings = 0x130; // mPreExistingBuildings eastl::vector<void*>
+constexpr uintptr_t kEdPreNouns = 0x144;     // mPreExistingNouns eastl::vector<void*>
+constexpr uintptr_t kEdPreTools = 0x1DC;     // mPreExistingTools/Turrets eastl::vector<void*>
+constexpr uintptr_t kEdPrePlaced = 0x1F0;    // mPreExistingPlacedVehicles/Tools eastl::vector<void*>
+constexpr uintptr_t kEdActivationMode = 0x204; // mActivationMode (1 = Planner -> Editor handoff, VA-P1-03)
+constexpr uintptr_t kEdHeldAlt = 0x278;      // mpManipulatedObject_278 (VA-P0-02)
 constexpr uint32_t kCityType = 0xEE9B2232u;
+constexpr uint32_t kTribeType = 0x4F396A66u; // Simulator::cTribe Cast type ID (VA-P0-02)
+constexpr uintptr_t kTribeHut = 0x368;       // cTribe::mpHut
+constexpr uintptr_t kTribeTools = 0x36C;     // cTribe::mTools eastl::vector<AutoRefCount<cTribeTool>>
+constexpr uintptr_t kTribeSocialTools = 0x380; // cTribe::mSocialTools
+constexpr uintptr_t kTribeAbandoned = 0x556; // cTribe::mAbandoned (Main Hut destroyed without RemoveNoun)
 constexpr uint32_t kCivNoun = 0x018C816Au;
 constexpr uint32_t kCityNoun = 0x018C43E8u;
 constexpr uintptr_t kCityPol = 0x30;   // cGameData::mPoliticalID (verified in civ_internal.h:69, game.h:338)
@@ -167,6 +183,12 @@ void pop_planner_op()
 {
     if (!callguard::unwound(&g_in_planner_op) && g_in_planner_op > 0)
         g_in_planner_op--;
+}
+void push_suppressed_resume() { g_in_suppressed_resume++; }
+void pop_suppressed_resume()
+{
+    if (!callguard::unwound(&g_in_suppressed_resume) && g_in_suppressed_resume > 0)
+        g_in_suppressed_resume--;
 }
 void push_gameplay_ui() { g_in_gameplay_ui++; }
 void pop_gameplay_ui()
@@ -264,9 +286,55 @@ static bool safe_close_comm(void* cm, const char* why, bool notify_user)
     if (H && M)
         H->log(M, SK_INFO, "pause_guard: safely closing live Comm Screen (%s, BUG-2034, #%u)", why,
                g_comm_auto_closed);
+    // VA-P0-04: match vanilla SPUICommScreen leave path (EP1 0x00DD5783..0x00DD5898):
+    // 1) deactivate SpaceGame+0x18 (cSPUISpaceTrading) if active in Space;
+    // 2) call OnShutdown0 / a_CommClose(cm) + MessagePost(0x0490D429, 0, 0, 0);
+    // 3) call ReleaseSelected(cm, ev) (EP1 0x00AEA7D0) ONLY when ev is in cm->mVec (+0x24..+0x28),
+    //    otherwise clear [cm+0x20] and Release() ev so cm+0x20 never stays permanently non-null.
+    if (game::mode_id() == modes::kSpace && a_SpaceGamePtr && a_SpaceTradingDeactivate &&
+        skg::readable((void*)a_SpaceGamePtr, 4)) {
+        void* sg = *(void**)a_SpaceGamePtr;
+        if (sg && skg::readable((uint8_t*)sg + 0x18, 4)) {
+            void* trading = skg::field<void*>(sg, 0x18);
+            if (trading && skg::readable((uint8_t*)trading + 0x11C, 1) &&
+                skg::field<uint8_t>(trading, 0x11C) != 0) {
+                skg::thiscall<void>(a_SpaceTradingDeactivate, trading);
+            }
+        }
+    }
+    void* ev = skg::readable((uint8_t*)cm + 0x20, 4) ? skg::field<void*>(cm, 0x20) : nullptr;
     {
         callguard::Depth sup_res(g_in_suppressed_resume);
         skg::thiscall<void>(a_CommClose, cm);
+    }
+    if (a_MsgMgrGet) {
+        if (void* mm = skg::cdecl_call<void*>(a_MsgMgrGet);
+            mm && skg::readable(mm, 4) && skg::readable(*(void**)mm, 0x1C)) {
+            constexpr uint32_t kMsgCommClosed = 0x0490D429u;
+            skg::vcall<void>(mm, 0x18 / 4, kMsgCommClosed, (void*)nullptr, (void*)nullptr, (void*)nullptr);
+        }
+    }
+    if (ev && skg::readable((uint8_t*)cm + 0x20, 0x0C)) {
+        bool in_mvec = false;
+        void** b = skg::field<void**>(cm, 0x24);
+        void** e = skg::field<void**>(cm, 0x28);
+        if (b && e > b && (size_t)(e - b) <= 256u && skg::readable(b, (size_t)(e - b) * sizeof(void*))) {
+            for (void** p = b; p < e; ++p) {
+                if (*p == ev) {
+                    in_mvec = true;
+                    break;
+                }
+            }
+        }
+        bool still_sel = skg::field<void*>(cm, 0x20) == ev;
+        CommReleaseMode mode = decide_comm_release(ev != nullptr, in_mvec, still_sel);
+        if (mode == CommReleaseMode::ReleaseSelected && a_CommReleaseSelected) {
+            skg::thiscall<void>(a_CommReleaseSelected, cm, ev);
+        } else if (mode == CommReleaseMode::ClearAndRelease && !IsBadWritePtr((uint8_t*)cm + 0x20, 4)) {
+            skg::field<void*>(cm, 0x20) = nullptr;
+            if (skg::readable(ev, 4) && skg::readable(*(void**)ev, 8))
+                skg::vcall<int>(ev, 0x04 / 4); // Release()
+        }
     }
     if (notify_user && H)
         coop_core::feed(i18n::tr("Diplomacy screen closed: speaker is no longer available",
@@ -334,6 +402,20 @@ static bool spatial_matches_obj(void* sp, void* obj)
     return b == a + kSpatialOff || (b > a && b - a < 0x80u);
 }
 
+static bool vec_matches_obj(void* base, uintptr_t off, void* obj, size_t max_elems = 256u)
+{
+    if (!base || !obj || !skg::readable((uint8_t*)base + off, 8))
+        return false;
+    void** b = skg::field<void**>(base, off);
+    void** e = skg::field<void**>(base, off + 4);
+    if (!b || e <= b || (size_t)(e - b) > max_elems || !skg::readable(b, (size_t)(e - b) * sizeof(void*)))
+        return false;
+    for (void** p = b; p < e; ++p)
+        if (spatial_matches_obj(*p, obj))
+            return true;
+    return false;
+}
+
 static bool planner_references_object(void* ed, void* obj)
 {
     if (!ed || !obj || !skg::readable(ed, kEdMovedSize + 4))
@@ -345,8 +427,18 @@ static bool planner_references_object(void* ed, void* obj)
         return true;
     if (spatial_matches_obj(skg::field<void*>(ed, kEdHeld), obj))
         return true;
+    if (spatial_matches_obj(skg::field<void*>(ed, kEdSelected), obj)) // VA-P0-02: raw mpSelectedObject (+0xC4)
+        return true;
     if (spatial_matches_obj(skg::field<void*>(ed, kEdDisplaced), obj))
         return true;
+    if (skg::readable((uint8_t*)ed + kEdHeldAlt, 4) &&
+        spatial_matches_obj(skg::field<void*>(ed, kEdHeldAlt), obj)) // VA-P0-02: mpManipulatedObject_278 (+0x278)
+        return true;
+    // VA-P0-02: inspect mPreExistingBuildings/Nouns/Tools/PlacedVehicles (+0x130/+0x144/+0x1DC/+0x1F0).
+    for (uintptr_t off : {kEdPreBuildings, kEdPreNouns, kEdPreTools, kEdPrePlaced}) {
+        if (vec_matches_obj(ed, off, obj, 256u))
+            return true;
+    }
     // Check if obj is a building or turret belonging to the edited cCity (avoids adjacency-link null deref 0xD122A8).
     if (void* city = game::cast(comm, kCityType)) {
         if (city == obj)
@@ -356,15 +448,20 @@ static bool planner_references_object(void* ed, void* obj)
             return true;
         // Also check cBuilding's mpCity / layout occupant list via cCity mBuildings (+0x340) & mTurrets (+0x354).
         for (uintptr_t off : {uintptr_t(0x340), uintptr_t(0x354)}) {
-            if (skg::readable(city, off + 8)) {
-                void** b = skg::field<void**>(city, off);
-                void** e = skg::field<void**>(city, off + 4);
-                if (b && e > b && (size_t)(e - b) <= 128u && skg::readable(b, (size_t)(e - b) * sizeof(void*))) {
-                    for (void** p = b; p < e; ++p)
-                        if (*p == obj)
-                            return true;
-                }
-            }
+            if (vec_matches_obj(city, off, obj, 128u))
+                return true;
+        }
+    }
+    // VA-P0-02: check cTribe (0x4F396A66) Main Hut (+0x368), Tools (+0x36C), and SocialTools (+0x380).
+    if (void* tribe = game::cast(comm, kTribeType)) {
+        if (tribe == obj)
+            return true;
+        if (skg::readable((uint8_t*)tribe + kTribeHut, 4) &&
+            spatial_matches_obj(skg::field<void*>(tribe, kTribeHut), obj))
+            return true;
+        for (uintptr_t off : {kTribeTools, kTribeSocialTools}) {
+            if (vec_matches_obj(tribe, off, obj, 256u))
+                return true;
         }
     }
     // Walk mMovedObjects (eastl::map<cSpatialObject*, Vector3> anchored at +0x118, size at +0x128).
@@ -599,6 +696,11 @@ static void __cdecl h_CellSetPauseBit(uint32_t bit, uint8_t set)
 
 static uintptr_t SK_THISCALL h_CommEdEnter(void* ed, void* comm, uint8_t flag)
 {
+    int act_mode = (ed && skg::readable((uint8_t*)ed + kEdActivationMode, 4))
+                       ? skg::field<int>(ed, kEdActivationMode)
+                       : 0;
+    if (comm)
+        g_tracker.on_planner_reactivate_handoff(act_mode == 1);
     callguard::Depth enter_d(g_in_planner_enter);
     callguard::Depth op_d(g_in_planner_op);
     return o_CommEdEnter(ed, comm, flag);
@@ -606,9 +708,22 @@ static uintptr_t SK_THISCALL h_CommEdEnter(void* ed, void* comm, uint8_t flag)
 
 static uintptr_t SK_THISCALL h_CommEdExit(void* ed, int a1, uint8_t a2)
 {
-    callguard::Depth op_d(g_in_planner_op);
-    callguard::Depth sup_d(g_in_suppressed_resume);
-    return o_CommEdExit(ed, a1, a2);
+    bool was_open = ed && skg::readable((uint8_t*)ed + kEdCommunity, 4) &&
+                    skg::field<void*>(ed, kEdCommunity) != nullptr;
+    uint32_t resumes_before = g_tracker.resumes_matched;
+    uintptr_t r = 0;
+    {
+        callguard::Depth op_d(g_in_planner_op);
+        callguard::Depth sup_d(g_in_suppressed_resume);
+        r = o_CommEdExit(ed, a1, a2);
+    }
+    // VA-P1-03: Deactivate(a1 != 0, ...) skips DecPauseGate(0x4BF38A6) on Planner -> Editor transition.
+    if (was_open && a1 != 0 && g_tracker.resumes_matched == resumes_before) {
+        if (g_tracker.on_planner_deactivate_handoff() && g_trace && H && M)
+            H->log(M, SK_INFO, "pauses: CommunityEditor::Deactivate(%d, %u) drained handoff 0x04BF38A6 (sup=%d)",
+                   a1, (unsigned)a2, g_tracker.suppressed_of(kReasonEditor));
+    }
+    return r;
 }
 
 static void SK_THISCALL h_ShowSpecBox(void* city)
@@ -668,6 +783,19 @@ static void check_live_overlays(double)
         } else if (m == modes::kCiv) {
             if (comm && !game::listed(comm))
                 defer_exit_planner(ed, "edited city no longer listed", true);
+        } else if (m == modes::kTribe) {
+            // VA-P0-02: Main Hut destruction sets cTribe+0x556 mAbandoned = 1 without RemoveNoun(tribe).
+            if (comm) {
+                bool is_listed = game::listed(comm);
+                uint8_t abandoned = 0;
+                if (is_listed) {
+                    void* tribe = game::cast(comm, kTribeType);
+                    if (tribe && skg::readable((uint8_t*)tribe + kTribeAbandoned, 1))
+                        abandoned = skg::field<uint8_t>(tribe, kTribeAbandoned);
+                }
+                if (should_exit_tribe_planner(is_listed, abandoned))
+                    defer_exit_planner(ed, abandoned ? "edited tribe abandoned" : "edited tribe no longer listed", true);
+            }
         }
     }
 
@@ -783,6 +911,10 @@ void init(const SkHost* host, SkMod* mod)
     a_StarGetEmpire = H->sym("Simulator::cStarManager::GetEmpire");
     a_ActivePlanet = H->sym("SporeCoop::Space_GetActivePlanet");
     a_PlayerUfoGet = H->sym("Simulator::cSimulatorPlayerUFO::Get");
+    a_SpaceGamePtr = H->sym("Simulator::cSimulatorSpaceGame::ptr");
+    a_MsgMgrGet = H->sym("App::IMessageManager::Get");
+    a_CommReleaseSelected = H->rebase(kEp1CommReleaseSelectedVA);
+    a_SpaceTradingDeactivate = H->rebase(kEp1SpaceTradingDeactivateVA);
 
     int ok = 0;
     if (a_GetPauseCount)

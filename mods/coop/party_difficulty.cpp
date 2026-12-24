@@ -16,6 +16,7 @@ namespace party {
 static const SkHost* H;
 static SkMod* M;
 static net::Session* S;
+static std::function<int()> g_scenario_players;
 
 // `coop.fix core.party_tuning off`: the twin of coop_party_difficulty.py (the hits are the game's own at any setting)
 static bool g_fix = true;
@@ -38,14 +39,24 @@ int percent_now()
     // GD-65 (BUG-1817) + BUG-2076: allow party_difficulty scaling on Guest Cell / Space / GA runs when players > 1.
     if (!active_for_role(is_host, is_guest, players, m, modes::kSpace, modes::kScenario, false, modes::kCell))
         return 100;
-    // BUG-1680 (#2): no co-op party HP/damage scaling in Rivals stages.
-    if (rivals::active_in_mode(m) || (m == modes::kSpace && spaceext::rivals()))
+    // BUG-1680 (#2): no co-op party HP/damage scaling in Rivals stages (including Space Rivals GA runs).
+    const bool sp_rivals = spaceext::rivals();
+    if (rivals::active_in_mode(m) || ((m == modes::kSpace || m == modes::kScenario) && sp_rivals))
         return 100;
-    int pct = percent(settings::get(settings::kPartyDifficulty), players);
+    const int choice = settings::get(settings::kPartyDifficulty);
+    int eff_players = players;
+    int pct = 100;
+    if (m == modes::kScenario) {
+        // Unify GA party size with active co-op participants in the same adventure (solo-in-GA stays 100%).
+        eff_players = g_scenario_players ? g_scenario_players() : 1;
+        pct = scenario_percent(choice, eff_players, sp_rivals);
+    } else {
+        pct = percent(choice, players);
+    }
     if (pct != g_logged && H) {
         H->log(M, SK_INFO, "party difficulty: %d %% now (%s, %d players, %s)", pct,
-               settings::value_text(settings::kPartyDifficulty, settings::get(settings::kPartyDifficulty)).c_str(),
-               players, is_host ? "host" : "guest");
+               settings::value_text(settings::kPartyDifficulty, choice).c_str(), eff_players,
+               is_host ? "host" : "guest");
         g_logged = pct;
     }
     return pct;
@@ -93,11 +104,12 @@ static int command(void*, int argc, const char* const* argv, SkOut* out)
     return 0;
 }
 
-void init(const SkHost* host, SkMod* mod, net::Session* sess)
+void init(const SkHost* host, SkMod* mod, net::Session* sess, std::function<int()> scenario_players)
 {
     H = host;
     M = mod;
     S = sess;
+    g_scenario_players = std::move(scenario_players);
     H->command_add(M, "coop.party", "coop.party [reset] - the host's party difficulty (all.party_difficulty, BUG-1473): "
                    "the percentage in force and the hits it scaled", command, nullptr, SK_CMD_MAIN_THREAD);
 }

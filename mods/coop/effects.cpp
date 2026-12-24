@@ -470,9 +470,10 @@ static const char* who(void* c)
 // there may allocate, call game code other than the hook itself, or send on the network. The hooks
 // only copy the event into this fixed ring; effects::tick (main thread) decides and sends.
 struct Pending {
-    void* creature = nullptr;
+    game::LiveRef creature_ref;
     game::EffectEvent ev;
     bool world = false;
+    bool fx_ref = false; // true when on_world_effect AddRef'd `fx` across OnIdle()
     uint32_t id = 0;
     void* fx = nullptr;
     bool hit = false; // BUG-0603: an attack's per-target hit impact at `pos`
@@ -513,13 +514,26 @@ static bool q_pop(Pending& p)
     return ok;
 }
 
-// BUG-1761: discard queued raw fx/creature pointers across session end or mode/world teardown
-static void q_clear()
+// BUG-1761: discard queued fx/creature entries across session end or mode/world teardown.
+// Release AddRef'd world effects outside g_qlock only when the effect world is still live (same_world).
+static void q_clear(bool release_fx = false)
 {
+    void* to_release[256];
+    size_t rel_n = 0;
     while (g_qlock.test_and_set(std::memory_order_acquire)) {
+    }
+    if (release_fx) {
+        while (g_qt != g_qh) {
+            const Pending& p = g_q[g_qt];
+            if (p.world && p.fx_ref && p.fx && rel_n < 256)
+                to_release[rel_n++] = p.fx;
+            g_qt = (g_qt + 1) & 255;
+        }
     }
     g_qh = g_qt = 0;
     g_qlock.clear(std::memory_order_release);
+    for (size_t i = 0; i < rel_n; i++)
+        game::release_world_effect(to_release[i]);
 }
 
 static void on_local_effect(void* creature, const game::EffectEvent& ev)
@@ -527,7 +541,8 @@ static void on_local_effect(void* creature, const game::EffectEvent& ev)
     if (!creature || !H)
         return;
     Pending p;
-    p.creature = creature;
+    // Capture serial immediately so tick() validates liveness via game::alive() after OnIdle() EraseNouns.
+    p.creature_ref = {creature, game::object_serial(creature), 0u};
     p.ev = ev;
     q_push(p);
 }
@@ -633,11 +648,13 @@ static size_t g_cell_zap_sent_n;
 static double g_cell_elec_field_tx_at;
 static uint32_t g_cell_elec_tx, g_cell_elec_rx;
 
-static bool cell_pool_info(uint8_t*& data, uint32_t& count, uint32_t& av_idx)
+static bool cell_pool_info(uint8_t*& data, uint32_t& count, uint32_t& av_idx, void** fg_group_out = nullptr)
 {
     data = nullptr;
     count = 0;
     av_idx = 0;
+    if (fg_group_out)
+        *fg_group_out = nullptr;
     if (game::mode_id() != modes::kCell || modes::cell_leaving())
         return false;
     uint8_t* g = modes::cell_game();
@@ -655,6 +672,8 @@ static bool cell_pool_info(uint8_t*& data, uint32_t& count, uint32_t& av_idx)
     data = d;
     count = n;
     av_idx = *(uint32_t*)(g + 0x411C);
+    if (fg_group_out)
+        *fg_group_out = *(void**)(g + 0x40FC);
     return true;
 }
 
@@ -887,7 +906,8 @@ static void apply_cell_electric_rx(uint8_t player, uint32_t id, const uint8_t* x
         net::Vec3 tpos{fp[0], fp[1], fp[2]};
         uint8_t* data = nullptr;
         uint32_t count = 0, av_idx = 0;
-        if (cell_pool_info(data, count, av_idx)) {
+        void* fg_group = nullptr;
+        if (cell_pool_info(data, count, av_idx, &fg_group)) {
             uint8_t* best_c = nullptr;
             uint32_t best_idx = 0;
             float best_d = std::max(3.5f, pup_sz * 3.0f);
@@ -896,6 +916,8 @@ static void apply_cell_electric_rx(uint8_t player, uint32_t id, const uint8_t* x
                 uint32_t idx = *(uint32_t*)c;
                 if (!idx || (idx & 0xFFFFu) != i || idx == pup_idx)
                     continue;
+                if (fg_group && *(void**)(c + 0x35C) != fg_group)
+                    continue; // ignore background decoration layer cells
                 if (*(uint8_t*)(c + 0x112) != 0)
                     continue;
                 net::Vec3 cp{*(float*)(c + 0x4C), *(float*)(c + 0x50), *(float*)(c + 0x54)};
@@ -927,12 +949,17 @@ static void on_world_effect(void* fx, uint32_t id)
         return;
     if (own_only(id))
         g_own_only_made++;
+    // Hold an IVisualEffect reference while queued across OnIdle() so EraseNouns cannot free fx before tick().
+    if (!game::add_ref_world_effect(fx))
+        return;
     Pending p;
     p.world = true;
+    p.fx_ref = true;
     p.fx = fx;
     p.id = id;
     p.in_cinematic = world::cinematic_playing();
-    q_push(p);
+    if (!q_push(p))
+        game::release_world_effect(fx);
 }
 
 // BUG-0603: the hit impact of an attack animation on one of its targets (game.cpp's hook of the animation event
@@ -1107,7 +1134,8 @@ static void process_world(void* fx, uint32_t id, bool in_cinematic)
         if (game::mode_id() == modes::kCell && held_id(id)) {
             uint8_t* data = nullptr;
             uint32_t count = 0, av_idx = 0;
-            if (cell_pool_info(data, count, av_idx) && av_idx) {
+            void* fg_group = nullptr;
+            if (cell_pool_info(data, count, av_idx, &fg_group) && av_idx) {
                 uint8_t* av = modes::cell_at(av_idx);
                 if (av && modes::cell_usable(av) && skg::readable(av, 0x194)) {
                     if (held_electric_field(id)) {
@@ -1125,6 +1153,8 @@ static void process_world(void* fx, uint32_t id, bool in_cinematic)
                             uint8_t* c = data + (size_t)i * 0x398u;
                             uint32_t idx = *(uint32_t*)c;
                             if (!idx || (idx & 0xFFFFu) != i || *(uint32_t*)(c + 0x190) != av_idx)
+                                continue;
+                            if (fg_group && *(void**)(c + 0x35C) != fg_group)
                                 continue;
                             net::Vec3 cp{*(float*)(c + 0x4C), *(float*)(c + 0x50), *(float*)(c + 0x54)};
                             if (!net::finite3(&cp.x))
@@ -1631,12 +1661,15 @@ void tick(double)
     uint64_t rx = 0;
     while (q_pop(p)) {
         rx++;
-        if (p.hit)
+        if (p.hit) {
             process_hit(p.id, p.pos);
-        else if (p.world)
+        } else if (p.world) {
             process_world(p.fx, p.id, p.in_cinematic);
-        else
-            process_local(p.creature, p.ev);
+            if (p.fx_ref && p.fx)
+                game::release_world_effect(p.fx);
+        } else if (game::alive(p.creature_ref)) {
+            process_local(p.creature_ref.p, p.ev);
+        }
     }
     double t2 = H ? H->time_seconds() : 0;
     live_tick(t0, cur_mode, cur_world);
@@ -2032,14 +2065,14 @@ void on_session_end()
     g_last_rx_start.clear();
     g_last_rx_from = 0xFF;
     g_sent_n = 0;
-    q_clear();
+    bool same_world = g_live_init && game::mode_id() == g_live_mode && (C.world ? C.world() : 0) == g_live_world;
+    q_clear(same_world);
     g_watch_own_snap = WatchSnap{};
     g_watch_rx_snap = WatchSnap{};
     world_sent_clear();
     // the session ends: stop and release what the relay holds, but only while the world those effects
     // live in is still the one being played (a session can end during a world teardown: then the list
     // is dropped like on a stage change, never called into)
-    bool same_world = g_live_init && game::mode_id() == g_live_mode && (C.world ? C.world() : 0) == g_live_world;
     cell_elec_clear(same_world);
     for (size_t i = 0; i < g_live_n && same_world; i++) {
         if (g_live[i].attach_key != 0) {

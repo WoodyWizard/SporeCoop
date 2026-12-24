@@ -31,6 +31,11 @@ inline float creature_dna_popup_direct(bool fix, float raw_gain, float bar_step)
     return raw_gain;
 }
 
+// Guard cCreatureModeStrategy +0x24 combat-music counter against signed/unsigned underflow
+// (0 -> 0xFFFFFFFF from FightMem::Release after combat_music_tick reconciliation).
+inline bool combat_music_should_block_dec(int32_t cur_cnt) { return cur_cnt <= 0; }
+inline uint32_t combat_music_clamp_nonneg(int32_t cur_cnt) { return cur_cnt <= 0 ? 0u : (uint32_t)cur_cnt; }
+
 } // namespace game
 
 #ifndef GAME_PURE_HELPERS_ONLY
@@ -291,6 +296,8 @@ void* effect_from_pools(void* c, uint32_t key);
 bool effect_active(void* effect);
 // stop a world effect the relay created (IVisualEffect vt 0xC with 0); false if the object is not callable
 bool stop_world_effect(void* effect);
+// hold a reference on a world effect queued across OnIdle() (IVisualEffect vt 0x0, AddRef)
+bool add_ref_world_effect(void* effect);
 // drop the reference the relay holds on a created world effect (IVisualEffect vt 0x4, Release)
 bool release_world_effect(void* effect);
 // the tribe's "+N / -N food" over its food mat (Simulator::cTribe::UpdateFoodVisuals); false when the game would
@@ -342,6 +349,8 @@ void set_political_id(void* c, uint32_t pol); // cGameData::SetPoliticalID (vt 0
 // return false to drop the hit; the filter may change the damage
 using DamageFilter = bool (*)(void* creature, float& damage, int type, void* attacker_creature);
 void set_damage_filter(DamageFilter fn);
+// Current TakeDamage damageType while inside a DamageFilter callback (-1 outside TakeDamage).
+int current_own_damage_type();
 void apply_damage(void* c, float damage, int type, void* attacker_creature); // bypasses the filter
 void hit(void* c, float damage, int type, void* attacker_creature);          // goes through the filter
 // the same with a push (knockback impulse, the 4th TakeDamage argument; tests: a charge's throw, BUG-0383)

@@ -3,7 +3,45 @@
 // (with legacy BeginUpdate/EndUpdate/GetCameraToPoint hooks kept for `coop.fix creature.fov_update off`).
 #pragma once
 
+#include <cmath>
 #include <cstdint>
+
+#include "fov_logic.h"
+
+namespace fov {
+
+// Pure restoration rule for Update-scoped FOV widening:
+// - Exact match (cur == applied): restore saved stock `base`.
+// - SetAspectRatio x-only mutation (cur.y == applied.y, cur.x != applied.x): compute stock x for the new aspect
+//   ratio as cur.x * (base.y / applied.y) and restore base.y so FOV never compounds after resize/aspect updates.
+// - Otherwise (y changed externally): return false and do not overwrite native projection changes.
+inline bool resolve_restore_window(fov_logic::ViewWindow cur, fov_logic::ViewWindow base,
+                                   fov_logic::ViewWindow applied, fov_logic::ViewWindow& out)
+{
+    if (!std::isfinite(cur.x) || !std::isfinite(cur.y) || !(cur.x > 0.f) || !(cur.y > 0.f))
+        return false;
+    if (!std::isfinite(base.x) || !std::isfinite(base.y) || !(base.x > 0.f) || !(base.y > 0.f))
+        return false;
+    if (!std::isfinite(applied.x) || !std::isfinite(applied.y) || !(applied.x > 0.f) || !(applied.y > 0.f))
+        return false;
+    if (cur.x == applied.x && cur.y == applied.y) {
+        out = base;
+        return true;
+    }
+    if (cur.y == applied.y) {
+        float stock_x = cur.x * (base.y / applied.y);
+        if (std::isfinite(stock_x) && stock_x > 0.f) {
+            out = {stock_x, base.y};
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace fov
+
+#ifndef FOV_PURE_HELPERS_ONLY
+
 #include <functional>
 #include <string>
 
@@ -28,3 +66,5 @@ void after_camera_update(void* mgr);
 void restore_now();
 
 } // namespace fov
+
+#endif // FOV_PURE_HELPERS_ONLY

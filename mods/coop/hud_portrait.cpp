@@ -26,9 +26,12 @@ static std::function<bool()> g_creature_now;
 static double g_next = 0;
 static bool g_queued = false;
 static uint32_t g_sets, g_checks;
-static uintptr_t a_set_by_key, a_get_image, a_image_vt;
+static uintptr_t a_set_by_key, a_get_image, a_image_vt, a_creature_strat_get, a_update_after_editor;
 
-constexpr uint32_t kPortraitWin = 0x03D99151, kPngType = 0x2F7D0004;
+constexpr uint32_t kPortraitWin = 0x03D99151, kDietIconWin = 0x0578F7F8, kPngType = 0x2F7D0004;
+// Verified retail EP1 cCreatureDisplayStrategy::UpdateAfterEditor (0x00D2C000, thiscall void(disp*, uint8_t) ret 4):
+// Refreshes avatar portrait (0x03D99151), packmate portraits (+0x5C), diet icon (0x0578F7F8), and initial stance.
+constexpr uintptr_t kEp1UpdateAfterEditor = 0x00D2C000u;
 
 bool g_portrait_fix = true;
 COOP_FIX("creature.hud_portrait", "BUG-0937", g_portrait_fix, "creature: the HUD portrait shows the creature the player plays now (after its own creature or the host's new one replaced the first)");
@@ -77,6 +80,28 @@ static int shows(sui::Win w, const uint32_t key[3], void** shown_img = nullptr)
     return same ? 1 : 0;
 }
 
+static bool try_update_after_editor()
+{
+    if (!a_creature_strat_get || !a_update_after_editor)
+        return false;
+    void* strat = cdecl_call<void*>(a_creature_strat_get);
+    if (!strat || !readable(strat, 0x6C))
+        return false;
+    void* disp = field<void*>(strat, 0x68);
+    if (!disp || !readable(disp, 0x60) || !field<void*>(disp, 0x58))
+        return false;
+    // Guard against unchecked Cast(0x0105A93D)->Cast(0xEEEE8218) deref at EP1 0x00D2C1AA.
+    sui::Win root = sui::main_window();
+    sui::Win diet = root ? sui::find(root, kDietIconWin) : nullptr;
+    if (!diet)
+        return false;
+    void* iface = game::cast(diet, 0x0105A93Du);
+    if (!iface || !game::cast(iface, 0xEEEE8218u))
+        return false;
+    thiscall<void>(a_update_after_editor, disp, (uint8_t)0);
+    return true;
+}
+
 static void task(void*)
 {
     g_queued = false;
@@ -90,8 +115,10 @@ static void task(void*)
     int same = shows(w, want);
     if (!g_portrait_fix || !a_set_by_key || same != 0) // (-1: the png is not there: the game's own picture stays)
         return;
-    // UTFWin::Image::SetBackgroundByKey(IWindow*, const ResourceKey&, int index): cdecl, the HUD refresh passes -1
-    cdecl_call<bool>(a_set_by_key, w, (const uint32_t*)want, -1);
+    if (!try_update_after_editor() || shows(w, want) == 0) {
+        // UTFWin::Image::SetBackgroundByKey(IWindow*, const ResourceKey&, int index): cdecl, the HUD refresh passes -1
+        cdecl_call<bool>(a_set_by_key, w, (const uint32_t*)want, -1);
+    }
     g_sets++;
 }
 
@@ -126,6 +153,8 @@ void init(const SkHost* host, SkMod* mod, std::function<bool()> creature_now)
     a_set_by_key = H->sym("UTFWin::Image::SetBackgroundByKey");
     a_get_image = H->sym("UTFWin::Image::GetImage");
     a_image_vt = H->sym("UTFWin::ImageDrawable::vftable"); // BUG-1426 (UIFX-3): rebased with the exe
+    a_creature_strat_get = H->sym("App::cCreatureModeStrategy::Get");
+    a_update_after_editor = H->rebase(kEp1UpdateAfterEditor);
     H->command_add(M, "coop.portrait",
                    "coop.portrait - BUG-0937: the Creature HUD portrait's image key against the avatar's species",
                    command, nullptr, SK_CMD_OUTSIDE_FRAME);

@@ -31,6 +31,7 @@
 #include "civ_rivals.h"
 #include "civ_wallet.h"
 #include "creations.h"
+#include "gamefixes.h"
 #include "i18n.h"
 #include "rivals.h"
 #include "settings.h"
@@ -647,18 +648,69 @@ static int input_lock()
 // out/lab/20261103-224540). The locked paths (buttons, text lines) take any such box too.
 static unsigned g_modal_seen; // tests: frames with a modal box of the game seen under a click
 
-static void* game_modal()
+static uint8_t* window_manager_raw()
 {
     uintptr_t get = H ? H->sym("UTFWin::IWindowManager::Get") : 0;
     using Get_t = uint8_t*(__cdecl*)();
-    uint8_t* wm = get ? ((Get_t)get)() : nullptr;
+    return get ? ((Get_t)get)() : nullptr;
+}
+
+static bool window_in_subtree(Win w, Win root)
+{
+    if (!w || !root)
+        return false;
+    for (int guard = 0; w && guard < 64; guard++) {
+        if (w == root)
+            return true;
+        if (!gamefixes::modal_alive(w))
+            return false;
+        w = sui::parent(w);
+    }
+    return false;
+}
+
+static void* game_modal()
+{
+    uint8_t* wm = window_manager_raw();
     void* m = wm && !IsBadReadPtr(wm + 0x82C, 4) ? *(void**)(wm + 0x82C) : nullptr;
-    if (!m)
+    if (!m || !gamefixes::modal_alive(m))
         return nullptr;
-    for (Win w = (Win)m; w; w = sui::parent(w)) // our own window is no box of the game
-        if (w == D.root)
+    for (int guard = 0; guard < 64; guard++) {
+        // Walk checked inside window_in_subtree; never invoke sui::parent on an unvalidated window.
+        if (D.root && window_in_subtree((Win)m, D.root))
             return nullptr;
+        break;
+    }
     return m;
+}
+
+static bool modal_occludes_point(Win modal, int cx, int cy)
+{
+    if (!modal || !gamefixes::modal_alive(modal))
+        return false;
+    Rect mr = sui::screen_rect(modal);
+    return modal_rect_contains_point(cx, cy, mr.x1, mr.y1, mr.x2, mr.y2);
+}
+
+// Verified EP1 cWindowManager vtable 0x01440868 slot 0x48 (0x00957D10): IWindow* GetFocus(int context) ret 4.
+// Context 1 holds keyboard focus (used by UTFWin::TextEdit and keyboard-modal dialogs).
+static bool native_modal_holds_focus(Win modal)
+{
+    if (!modal || !gamefixes::modal_alive(modal))
+        return false;
+    uint8_t* wm = window_manager_raw();
+    if (!wm || !skg::readable(wm, 4) || !skg::readable(*(void**)wm, 0x4C))
+        return false;
+    Win kb_focus = skg::vcall<Win>(wm, 0x48 / 4, 1);
+    if (kb_focus && window_in_subtree(kb_focus, modal))
+        return true;
+    Win ptr_focus = skg::vcall<Win>(wm, 0x48 / 4, 0);
+    if (ptr_focus && window_in_subtree(ptr_focus, modal)) {
+        // Check if context-0 focus is a native ITextEdit (0xCF428691) inside the modal.
+        if (gamefixes::modal_alive(ptr_focus) && skg::vcall<void*>(ptr_focus, 0x0C / 4, 0xCF428691u) != nullptr)
+            return true;
+    }
+    return false;
 }
 
 // BUG-0599: the window steps aside (hidden for a moment) while the mod clicks the game's "game saved" box under it
@@ -746,6 +798,9 @@ static void locked_click_tick(bool clicked)
         return;
     int cx = 0, cy = 0;
     mouse::last_click(cx, cy);
+    // Reject locked clicks when the cursor hits a live native Spore modal overlapping F9.
+    if (Win modal = (Win)game_modal(); modal && modal_occludes_point(modal, cx, cy))
+        return;
     if (g_dd_open) {
         for (int i = 0; i < D.dd_count && i < Dialog::kDropdownMax; i++) {
             Win w = D.dd_opt[i];
@@ -846,6 +901,12 @@ static void locked_edit_tick(bool clicked)
 {
     std::u16string after;
     std::u16string chars = mouse::take_chars(&after);
+    Win modal = (Win)game_modal();
+    const bool modal_focused = native_modal_holds_focus(modal);
+    if (modal_focused) {
+        g_locked_edit = nullptr;
+        return;
+    }
     if (clicked && g_locked_edit && mouse::last_click_own())
         clicked = false; // the mod confirmed the game's box: the player goes on typing
     if (clicked) {
@@ -853,16 +914,19 @@ static void locked_edit_tick(bool clicked)
         if (mouse::g_fix && g_want_open && !g_dd_open && D.root && sui::visible(D.root) && clicks_locked()) {
             int cx = 0, cy = 0;
             mouse::last_click(cx, cy);
-            for (auto& [w, n] : g_edit_max) {
-                if (!sui::visible(w) || !(sui::flags(w) & sui::kFlagEnabled))
-                    continue;
-                Rect r = sui::screen_rect(w);
-                if (cx >= r.x1 && cx < r.x2 && cy >= r.y1 && cy < r.y2) {
-                    g_locked_edit = w;
-                    g_locked_text = sui::edit_text(w);
-                    H->log(M, SK_INFO, "ui: a click on a co-op text line while the game's input is locked (a caption): "
-                                       "the mod takes the typing");
-                    break;
+            const bool occluded = modal && modal_occludes_point(modal, cx, cy);
+            if (!should_suppress_locked_edit(modal_focused, occluded)) {
+                for (auto& [w, n] : g_edit_max) {
+                    if (!sui::visible(w) || !(sui::flags(w) & sui::kFlagEnabled))
+                        continue;
+                    Rect r = sui::screen_rect(w);
+                    if (cx >= r.x1 && cx < r.x2 && cy >= r.y1 && cy < r.y2) {
+                        g_locked_edit = w;
+                        g_locked_text = sui::edit_text(w);
+                        H->log(M, SK_INFO, "ui: a click on a co-op text line while the game's input is locked (a caption): "
+                                           "the mod takes the typing");
+                        break;
+                    }
                 }
             }
         }
@@ -3918,9 +3982,7 @@ static void tooltip_clear()
 static void tooltip_tick(double now, bool clicked)
 {
     if (!g_tooltips_fix || !g_want_open || !D.root || !sui::visible(D.root)) {
-        g_chat_wrap.reset();
-    g_chat_scroll = 0;
-    tooltip_clear();
+        tooltip_clear();
         g_tip_clicked = false;
         return;
     }

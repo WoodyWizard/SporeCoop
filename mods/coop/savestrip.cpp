@@ -45,11 +45,16 @@ constexpr uint32_t kBehaviorAgentIID = 0x011C0BA3u; // what cGameBehaviorManager
 // - 0x00B0D830 writes primary vtable 0x0145CBB8 at base+0x00, ISimulatorStrategy vtable 0x0145CB68 at base+0x04,
 //   and initializes the job vector at base+0x24/+0x28/+0x2C (i.e. subobject (base+4)+0x20/+0x24/+0x28)
 // - Write 0x00B0D1B0, Read 0x00B0E570, and Update 0x00B0EA40 take subobject base+4 and read sub+0x20/+0x24
+// - 0x00C69FF0 (cHerd::Read): primary vtable 0x01471B80 +0x24 (thiscall bool(cHerd*, ISerializerStream*) ret 4);
+//   deserializes mHerd (+0x40..+0x44) via Read_00acde50 (cHerd_sAttributes at 0x01577BC8)
 constexpr uintptr_t kBehaviorMgrGetVA = 0x00B3D360u;
 constexpr uintptr_t kBehaviorMgrSubVtableVA = 0x0145CB68u;
+constexpr uintptr_t kHerdReadVA = 0x00C69FF0u;
 static uintptr_t a_BhvMgrGet;
 static bool g_rebuilt_in_start = false;
 static uint32_t g_bhv_stripped = 0;
+static uint32_t g_kept_herds_compacted = 0;
+static uint32_t g_herd_read_nulls = 0;
 
 void add_filter(Filter fn) { g_filters.push_back(fn); }
 static void (*g_write_watch)();
@@ -158,11 +163,10 @@ static void* SK_CDECL h_WriteKey(void* stream, const uint32_t* key)
 // Tribe save, lab 20261119-112418). Only blocks of 3 dwords or more while a save is written are looked at.
 using WriteInt32_t = bool(SK_CDECL*)(void*, const uint32_t*, int, int);
 static WriteInt32_t o_WriteInt32;
-constexpr uint32_t kCreatureType = 0x2B978C46u;
 // BUG-1274 (lab 20261119-141949 civ_own_designs): an event of the host's main stream named the guest's vehicle design
 // {0x24682294, 7BE222FB, 0x40646200}: the dword blocks and the event lists are looked at for the design kinds of a line
-// too (vehicle and building models), the filters decide
-static bool line_key_type(uint32_t t) { return t == kCreatureType || t == 0x24682294u || t == 0x2399BE55u; }
+// too (creature, cell 0x3D97A8E4, vehicle, and building models), the filters decide
+static bool line_key_type(uint32_t t) { return is_line_key_type(t); }
 static bool SK_CDECL h_WriteInt32(void* s, const uint32_t* p, int count, int endian)
 {
     if (count < 3 || count > 0x10000 || !p || g_key_filters.empty() || !saving_now() || !game::on_main() ||
@@ -312,6 +316,8 @@ static void key_save_done()
 }
 
 static void avatar_herd_save_end();
+static void kept_herds_save_start();
+static void kept_herds_save_end();
 static void behavior_mgr_save_start();
 static void behavior_mgr_save_end();
 static void rebuild();
@@ -321,6 +327,7 @@ static void end_hooks()
     if (!g_eventlog_kept.empty())
         eventlog_restore_from(0);
     g_rebuilt_in_start = false;
+    kept_herds_save_end();
     behavior_mgr_save_end();
     if (!g_hooks_ended) {
         g_hooks_ended = true;
@@ -342,6 +349,7 @@ static void start_hooks()
         rebuild();
         g_rebuilt_in_start = true;
         behavior_mgr_save_start();
+        kept_herds_save_start();
     }
 }
 
@@ -673,6 +681,79 @@ static void behavior_mgr_save_end()
     g_bhv_removed.clear();
 }
 
+// VA-P0-01: temporarily compact every creature in g_ours (plus any pre-existing null) out of every kept
+// cHerd::mHerd (+0x40..+0x44) around save so cHerd::Write never bakes nullptr entries into mixed
+// own_kind_herd / nest / domesticated herds (which otherwise crash frame-1 cHerd::Update on reload).
+// Tracks removed members by LiveRef so SEH unwind recovery never restores into freed herds or dead creatures.
+struct KeptHerdRemoved {
+    game::LiveRef herd{};
+    std::vector<game::LiveRef> removed;
+};
+static std::vector<KeptHerdRemoved> g_kept_herds_removed;
+
+static void kept_herds_save_start()
+{
+    if (!g_on || g_ours.empty() || !g_kept_herds_removed.empty())
+        return;
+    game::for_each_object(
+        [](void* h, uint32_t noun, void*) {
+            if (noun != game::kHerdNoun || !h || g_ours.count(h))
+                return true;
+            if (IsBadReadPtr((uint8_t*)h + 0x40, 12))
+                return true;
+            void** b = *(void***)((uint8_t*)h + 0x40);
+            void**& e = *(void***)((uint8_t*)h + 0x44);
+            if (!b || e <= b || (size_t)(e - b) > 4096u ||
+                IsBadWritePtr(b, (size_t)((uint8_t*)e - (uint8_t*)b)))
+                return true;
+            game::LiveRef href = game::live_ref(h, game::kHerdNoun);
+            if (!href)
+                return true;
+            KeptHerdRemoved entry;
+            entry.herd = href;
+            size_t dropped = compact_ptr_span(b, e, [&](void* c) {
+                if (!c)
+                    return true;
+                if (!g_ours.count(c))
+                    return false;
+                if (game::LiveRef cr = game::live_ref(c, kCreatureNoun))
+                    entry.removed.push_back(cr);
+                return true;
+            });
+            if (dropped > 0) {
+                g_kept_herds_compacted += (uint32_t)dropped;
+                if (!entry.removed.empty())
+                    g_kept_herds_removed.push_back(std::move(entry));
+            }
+            return true;
+        },
+        nullptr);
+}
+
+static void kept_herds_save_end()
+{
+    for (const KeptHerdRemoved& entry : g_kept_herds_removed) {
+        void* h = game::live(entry.herd);
+        if (!h || entry.removed.empty() || IsBadReadPtr((uint8_t*)h + 0x40, 12))
+            continue;
+        void** b = *(void***)((uint8_t*)h + 0x40);
+        void**& e = *(void***)((uint8_t*)h + 0x44);
+        void** cap = *(void***)((uint8_t*)h + 0x48);
+        std::vector<void*> restore;
+        restore.reserve(entry.removed.size());
+        for (const game::LiveRef& r : entry.removed) {
+            if (game::alive(r))
+                restore.push_back(r.p);
+        }
+        if (!restore.empty() && b && e >= b && cap >= e && (size_t)(cap - e) >= restore.size() &&
+            !IsBadWritePtr(e, restore.size() * sizeof(void*))) {
+            for (void* p : restore)
+                *e++ = p;
+        }
+    }
+    g_kept_herds_removed.clear();
+}
+
 static void rebuild()
 {
     g_ours.clear();
@@ -749,6 +830,7 @@ static bool SK_THISCALL h_Write(void* self, void* stream, void* obj)
         } else {
             rebuild();
             behavior_mgr_save_start();
+            kept_herds_save_start();
         }
         g_saves++;
         g_last_count = (uint32_t)g_ours.size();
@@ -793,6 +875,26 @@ static int SK_THISCALL h_BhvRead(void* mgr, void* stream)
     return r;
 }
 
+// VA-P0-01 backstop: cHerd::Read (verified retail EP1 0x00C69FF0, thiscall bool(cHerd*, stream) ret 4)
+// pushes nullptr entries into mHerd (+0x40..+0x44) if an older save baked a stripped creature reference.
+// Compact any nulls out immediately after Read so frame-1 cHerd::Update never dereferences nullptr.
+using HerdRead_t = bool(SK_THISCALL*)(void*, void*);
+static HerdRead_t o_HerdRead;
+static bool SK_THISCALL h_HerdRead(void* herd, void* stream)
+{
+    bool r = o_HerdRead(herd, stream);
+    if (!g_on || !herd || IsBadReadPtr((uint8_t*)herd + 0x40, 8))
+        return r;
+    void** b = *(void***)((uint8_t*)herd + 0x40);
+    void**& e = *(void***)((uint8_t*)herd + 0x44);
+    if (!b || e <= b || (size_t)(e - b) > 4096u || IsBadWritePtr(b, (size_t)((uint8_t*)e - (uint8_t*)b)))
+        return r;
+    size_t dropped = compact_ptr_span(b, e, [](void* c) { return c == nullptr; });
+    if (dropped > 0)
+        g_herd_read_nulls += (uint32_t)dropped;
+    return r;
+}
+
 void tick()
 {
     g_frame++;
@@ -809,6 +911,8 @@ void tick()
     if (!g_hooks_ended && !g_world_saving)
         end_hooks();
     else {
+        if (!g_kept_herds_removed.empty())
+            kept_herds_save_end();
         if (g_bhv_sub || !g_bhv_removed.empty())
             behavior_mgr_save_end();
         if (g_ah_herd)
@@ -826,11 +930,13 @@ void tick()
 
 std::string status()
 {
-    char b[500];
+    char b[560];
     snprintf(b, sizeof b,
-             "savestrip=%d saves=%u last_ours=%u nulled=%u offthread=%u behavior_stripped=%u behavior_nulls_dropped=%u empty_herds_stripped=%u "
+             "savestrip=%d saves=%u last_ours=%u nulled=%u offthread=%u behavior_stripped=%u behavior_nulls_dropped=%u "
+             "kept_herds_compacted=%u herd_read_nulls=%u empty_herds_stripped=%u "
              "empty_game_herds_kept=%u fallback_stripped=%u max_save_frames=%u keys=%d line_keys=%u rewritten=%u early=%u raw=%u events=%u kept_off=%u\n",
-             (int)g_on, g_saves, g_last_count, g_nulled, g_offthread, g_bhv_stripped, g_bhv_nulls, g_empty_stripped, g_empty_kept_game,
+             (int)g_on, g_saves, g_last_count, g_nulled, g_offthread, g_bhv_stripped, g_bhv_nulls,
+             g_kept_herds_compacted, g_herd_read_nulls, g_empty_stripped, g_empty_kept_game,
              g_fallback_stripped, g_max_span, (int)g_key_fix, g_key_seen, g_key_rewritten, g_key_early, g_key_raw,
              g_key_events, g_key_off);
     return b;
@@ -875,6 +981,10 @@ bool init(const SkHost* host, SkMod* mod)
     if (uintptr_t wi = H->sym("IO::WriteInt32")) // BUG-1315: keys in raw arrays
         if (H->hook_create(M, (void*)wi, (void*)&h_WriteInt32, (void**)&o_WriteInt32) != 0)
             H->log(M, SK_WARN, "savestrip: no hook on IO::WriteInt32: keys of a species line in raw arrays may reach saves");
+    if (uintptr_t hr = H->rebase(kHerdReadVA)) {
+        if (H->hook_create(M, (void*)hr, (void*)&h_HerdRead, (void**)&o_HerdRead) != 0)
+            H->log(M, SK_WARN, "savestrip: no hook on cHerd::Read (0x00C69FF0): null-compaction backstop inactive");
+    }
     uintptr_t a = H->sym("Simulator::COMSerializer::Write");
     if (!a || H->hook_create(M, (void*)a, (void*)&h_Write, (void**)&o_Write) != 0) {
         H->log(M, SK_WARN, "savestrip: no hook on COMSerializer::Write: our objects go into saves");

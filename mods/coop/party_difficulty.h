@@ -4,16 +4,37 @@
 // `coop.fix core.party_tuning off`: every hit is the game's own (0.7.16.1), whatever the setting says.
 #pragma once
 
+#include "party_difficulty_logic.h"
+
+namespace party {
+
+// Galactic Adventures scaling percentage unified with adventure_logic.h::adventure_party_percent:
+// - Suppressed (100%) in Space Rivals or when running GA solo (ga_players <= 1).
+// - Under kAuto, applies +25% per extra active GA captain (2p=125%, 3p=150%, 4p=175%, cap 200%).
+// - Fixed choices use party::percent(choice, ga_players).
+inline int scenario_percent(int choice, int ga_players, bool space_rivals)
+{
+    if (space_rivals || ga_players <= 1)
+        return 100;
+    if (choice == kAuto)
+        return std::min(kAutoMaxPercent, 100 + 25 * (ga_players - 1));
+    return percent(choice, ga_players);
+}
+
+} // namespace party
+
+#ifndef PARTY_DIFFICULTY_PURE_HELPERS_ONLY
+
 #include <cstdint>
+#include <functional>
 #include <string>
 
 #include "net/session.h"
-#include "party_difficulty_logic.h"
 #include "sporekit.h"
 
 namespace party {
 
-void init(const SkHost* host, SkMod* mod, net::Session* sess);
+void init(const SkHost* host, SkMod* mod, net::Session* sess, std::function<int()> scenario_players = {});
 
 // the percentage in force on this game: the host's setting (auto: by the session's players); 100 on a guest, alone,
 // with the switch off
@@ -29,3 +50,5 @@ float hit(float damage, Side victim, Side attacker);
 std::string status(); // `coop.party`
 
 } // namespace party
+
+#endif // PARTY_DIFFICULTY_PURE_HELPERS_ONLY
