@@ -8,7 +8,7 @@ reported: 2026-12-23
 source: spore-decomp cross-audit (P0-05, P0-06, P0-07, P1-08, P1-09, P1-10, P2-02)
 role: both
 versions: 0.8.10.2
-fixed_in: unreleased
+fixed_in: 0.8.11
 branch: main
 commits: e38b6ee7 aa5b479a
 tests: make test, cell_coop
@@ -45,3 +45,4 @@ no-fail-run: engine audit fixes verified against retail EP1 disassembly, unit te
 
 ## History
 - 2026-12-23: identified via spore-decomp audit and fixed in `e38b6ee7` (Wave 1) and `aa5b479a` (Wave 2).
+- 2026-12-23: released in 0.8.11.

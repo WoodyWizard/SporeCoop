@@ -8,7 +8,7 @@ reported: 2026-12-23
 source: Discord #bug-reports (leandrocrl, crash-20261223-214450.txt/.dmp)
 role: guest
 versions: 0.8.10.2
-fixed_in: unreleased
+fixed_in: 0.8.11
 branch: main
 commits: de62a646 c5d0d5db
 tests: make test, tribe_coop
@@ -33,3 +33,4 @@ no-fail-run: crash reproduced directly from user minidump `crash-20261223-214450
 
 ## History
 - 2026-12-23: triaged from Discord #bug-reports crash dump (`leandrocrl`, v0.8.10.2), fixed in `de62a646` and documented in `c5d0d5db`.
+- 2026-12-23: released in 0.8.11.

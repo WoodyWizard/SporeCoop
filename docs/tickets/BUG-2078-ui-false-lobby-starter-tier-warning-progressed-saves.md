@@ -8,7 +8,7 @@ reported: 2026-12-23
 source: Discord #help (leandrocrl)
 role: host
 versions: 0.8.10.2
-fixed_in: unreleased
+fixed_in: 0.8.11
 branch: main
 commits: 155127d2
 tests: make test
@@ -32,3 +32,4 @@ no-fail-run: UI condition defect verified by code inspection and unit tests in `
 
 ## History
 - 2026-12-23: opened from Discord #help question (`leandrocrl`) and fixed in `155127d2`.
+- 2026-12-23: released in 0.8.11.

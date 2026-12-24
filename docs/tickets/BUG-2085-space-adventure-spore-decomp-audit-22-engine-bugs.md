@@ -8,7 +8,7 @@ reported: 2026-12-23
 source: spore-decomp cross-audit (P0-16..P0-23, P1-38..P1-47, P2-06, P2-07, P2-08, P2-11)
 role: both
 versions: 0.8.10.2
-fixed_in: unreleased
+fixed_in: 0.8.11
 branch: main
 commits: c473b91c 96155f24 17092fc1 8c9474c2 7c7e1c63
 tests: make test, space_coop, adventure_save
@@ -40,3 +40,4 @@ no-fail-run: engine audit fixes verified against retail EP1 disassembly, unit te
 
 ## History
 - 2026-12-23: identified via spore-decomp audit and fixed in `c473b91c`, `96155f24`, `17092fc1`, `8c9474c2`, and `7c7e1c63`.
+- 2026-12-23: released in 0.8.11.

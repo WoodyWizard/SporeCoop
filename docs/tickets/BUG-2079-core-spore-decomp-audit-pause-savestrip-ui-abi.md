@@ -8,7 +8,7 @@ reported: 2026-12-23
 source: spore-decomp cross-audit (P0-01, P0-04, P1-01..P1-07, P2-01, P2-03, P2-09)
 role: both
 versions: 0.8.10.2
-fixed_in: unreleased
+fixed_in: 0.8.11
 branch: main
 commits: 155127d2 323e4f1c
 tests: make test
@@ -48,3 +48,4 @@ no-fail-run: engine-internal audit fixes verified against retail EP1 `SporeApp.e
 
 ## History
 - 2026-12-23: identified via spore-decomp audit and fixed in `155127d2` (Wave 1) and `323e4f1c` (Wave 2).
+- 2026-12-23: released in 0.8.11.

@@ -8,7 +8,7 @@ reported: 2026-12-23
 source: spore-decomp cross-audit (P0-02, P0-14, P0-15, P1-31..P1-37, P2-04, P2-05)
 role: both
 versions: 0.8.10.2
-fixed_in: unreleased
+fixed_in: 0.8.11
 branch: main
 commits: de62a646 baad2eef
 tests: make test, civ_coop
@@ -49,3 +49,4 @@ no-fail-run: engine audit fixes verified against retail EP1 disassembly, unit te
 
 ## History
 - 2026-12-23: identified via spore-decomp audit and fixed in `de62a646` (Wave 1) and `baad2eef` (Wave 2).
+- 2026-12-23: released in 0.8.11.
