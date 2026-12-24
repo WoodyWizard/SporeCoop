@@ -91,6 +91,10 @@ void note_guest_city_owner(void* city, uint32_t new_pol); // BUG-1725: keep g_my
 bool host_npc_surrender_allowed(void* speaker_civ, void* actor_civ, uint8_t from); // BUG-1723: verify NPC surrender eligibility
 void on_allied_trade(uint8_t a, uint8_t b, int gain);
 void on_rel_apply(uint32_t polA, uint32_t polB, uint32_t event_id, float value);
+bool block_advance_to_space();
+void on_guest_diplo_dervish(void* city, uint32_t caster_pol, float duration_s);
+bool block_geyser_takeover(uint32_t attacker_pol, void* node);
+void apply_buy_city_diplo(uint32_t owner_pol, uint32_t buyer_pol, uint32_t event_id, float scale);
 
 // Vehicles across all player-assigned nations (for civ_own_designs.cpp)
 std::vector<void*> all_player_vehicles();

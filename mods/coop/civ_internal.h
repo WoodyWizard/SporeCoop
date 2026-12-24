@@ -622,7 +622,11 @@ extern uint8_t g_roster_spawning_owner;
 extern bool g_fix_geyser_capture_ui;
 extern bool g_fix_roster_order_badges;
 extern bool g_fix_trade_cash_vfx;
+extern bool g_suppress_sw_camera;
 void add_vehicle_to_civ_ui_roster(void* veh);
+void remove_vehicle_from_civ_ui_roster(void* veh);
+void sync_vehicle_roster_owner_change(void* veh, uint8_t old_owner, uint8_t new_owner);
+void guest_cancel_claiming_nodes();
 void rivals_rebuild_guest_roster(uint32_t my_pol);
 void host_send_node_captures(double now);
 void guest_node_captures(net::Reader& r);
@@ -740,4 +744,10 @@ void note_vehicle_spawned(void* city);
 bool is_city_sw_fx_protected(void* city, uint32_t attacker_pol);
 bool guest_swap_applied();
 uint32_t guest_my_pol();
+bool block_advance_to_space();
+void on_guest_diplo_dervish(void* city, uint32_t caster_pol, float duration_s);
+bool is_pos_in_protected_capital(const net::Vec3& pos, uint8_t victim_pid, uint32_t victim_pol,
+                                 bool* out_reserved = nullptr);
+bool block_geyser_takeover(uint32_t attacker_pol, void* node);
+void apply_buy_city_diplo(uint32_t owner_pol, uint32_t buyer_pol, uint32_t event_id, float scale);
 } // namespace civ_rivals

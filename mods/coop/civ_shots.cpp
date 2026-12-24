@@ -71,6 +71,8 @@ static bool g_in_guest_fire;
 CALL_GUARD("civ.guest_fire", g_in_guest_fire); // BUG-1047
 bool g_in_guest_sw_fx = false;
 CALL_GUARD("civ.guest_sw_fx", g_in_guest_sw_fx);
+bool g_suppress_sw_camera = false;
+CALL_GUARD("civ.suppress_sw_camera", g_suppress_sw_camera);
 static double g_guest_sw_fx_until = -100.0; // BUG-1726: suppress delayed local SW detonation/heal/debuff side effects
 LIFECYCLE_STATE("civ.guest_sw_fx_window", lifecycle::kSession | lifecycle::kWorld, &g_fix_shot_fired,
                 [] { g_guest_sw_fx_until = -100.0; },
@@ -78,11 +80,22 @@ LIFECYCLE_STATE("civ.guest_sw_fx_window", lifecycle::kSession | lifecycle::kWorl
 bool guest_sw_fx_recent(double now) { return now <= g_guest_sw_fx_until; }
 using LaunchSw_t = void(SK_THISCALL*)(void*, int, const float*);
 static LaunchSw_t o_LaunchSuperweapon;
-static uintptr_t a_LaunchTargetedSW, a_CivGetSwTool;
+static uintptr_t a_LaunchTargetedSW, a_CivGetSwTool, a_LaunchGlobalSW_fx, a_LaunchFanatical_fx, a_LaunchMerger_fx;
 
 static void SK_THISCALL h_LaunchSuperweapon(void* city, int sw_type, const float* target)
 {
-    o_LaunchSuperweapon(city, sw_type, target);
+    // Pass 2 (#278 #9): Suppress Host camera hijack on Guest SW 2/5/8 launches by dispatching the global
+    // launcher directly (skipping cCity::LaunchSuperweapon's camera framing at EP1 0x00BE5D6E..0x00BE5E55).
+    if (is_host() && active() && g_suppress_sw_camera && city &&
+        (sw_type == 2 || sw_type == 5 || sw_type == 8)) {
+        uintptr_t direct = sw_type == 2 ? a_LaunchGlobalSW_fx : (sw_type == 5 ? a_LaunchFanatical_fx : a_LaunchMerger_fx);
+        if (direct)
+            thiscall<void>(direct, city);
+        else
+            o_LaunchSuperweapon(city, sw_type, target);
+    } else {
+        o_LaunchSuperweapon(city, sw_type, target);
+    }
     if (!is_host() || !active() || !city || sw_type < 0 || sw_type > 11 || !C.sess)
         return;
     int ci = host_index_of_city(city);
@@ -110,6 +123,9 @@ void sw_fx_init()
 {
     a_LaunchTargetedSW = H->sym("SporeCoop::City_LaunchTargetedSW");
     a_CivGetSwTool = H->sym("SporeCoop::Civ_GetSwTool");
+    a_LaunchGlobalSW_fx = H->sym("SporeCoop::City_LaunchGlobalSuperweapon");
+    a_LaunchFanatical_fx = H->sym("SporeCoop::City_LaunchFanaticalFrenzy");
+    a_LaunchMerger_fx = H->sym("SporeCoop::City_LaunchGlobalMerger");
     if (uintptr_t a = H->sym("SporeCoop::City_LaunchSuperweapon"))
         H->hook_create(M, (void*)a, (void*)h_LaunchSuperweapon, (void**)&o_LaunchSuperweapon);
 }
@@ -369,28 +385,104 @@ void guest_sw_fx(net::Reader& r)
         g_guest_sw_fx_until = H->time_seconds() + 15.0; // BUG-1726: cover delayed detonation/healing/conversion/debuff window
         callguard::Hold fx_hold(g_in_guest_sw_fx);
         callguard::Hold fire_hold(g_in_guest_fire);
-        if (sw_type == 2 || sw_type == 5 || sw_type == 8) {
-            // Global superweapons: fire the visual tool at each foreign city directly so no local capture/money/diplo runs
+        if (sw_type == 5) {
+            // Pass 2 (#278 #8): Fanatical Uprising (SW 5) uses Swarm VFX 0xB332DE96 at caster city and
+            // 0xBBC37988 tinted by caster_civ+0xC4..+0xCC at affected foreign cities (not a_FireTool).
+            auto build_city_xf = [](void* c_obj, void* rot_spatial, uint8_t xf[0x44]) -> bool {
+                std::memset(xf, 0, 0x44);
+                if (!c_obj || !skg::readable((const uint8_t*)c_obj + 0x120, 4))
+                    return false;
+                const float* pos = vcall<const float*>((uint8_t*)c_obj + 0x120, 0x2C / 4);
+                if (!pos || !skg::readable(pos, 12))
+                    return false;
+                *(uint16_t*)xf = 7;
+                *(uint16_t*)(xf + 2) = 2;
+                float* f = (float*)(xf + 4);
+                f[0] = pos[0];
+                f[1] = pos[1];
+                f[2] = pos[2];
+                f[3] = 1.0f;
+                const float* q = (rot_spatial && skg::readable(rot_spatial, 4))
+                                     ? vcall<const float*>(rot_spatial, 0x30 / 4)
+                                     : nullptr;
+                if (q && skg::readable(q, 16)) {
+                    float x = q[0], y = q[1], z = q[2], w = q[3];
+                    f[4] = 1.0f - 2.0f * (y * y + z * z);
+                    f[5] = 2.0f * (x * y + z * w);
+                    f[6] = 2.0f * (x * z - y * w);
+                    f[7] = 2.0f * (x * y - z * w);
+                    f[8] = 1.0f - 2.0f * (x * x + z * z);
+                    f[9] = 2.0f * (y * z + x * w);
+                    f[10] = 2.0f * (x * z + y * w);
+                    f[11] = 2.0f * (y * z - x * w);
+                    f[12] = 1.0f - 2.0f * (x * x + y * y);
+                } else {
+                    f[4] = 1.0f;
+                    f[8] = 1.0f;
+                    f[12] = 1.0f;
+                }
+                return true;
+            };
+            void* hall = skg::readable(live_city, 0x324) ? F<void*>(live_city, 0x320) : nullptr;
+            void* rot_sp = hall ? (uint8_t*)hall + kVSpatial : (uint8_t*)live_city + 0x120;
+            uint8_t cxf[0x44];
+            if (build_city_xf(live_city, rot_sp, cxf)) {
+                if (void* fx = game::create_local_effect(0xB332DE96u, cxf))
+                    game::release_world_effect(fx);
+            }
+            float rgb[3] = {1.0f, 1.0f, 1.0f};
+            bool has_rgb = civ && skg::readable((const uint8_t*)civ + 0xC4, 12);
+            if (has_rgb) {
+                rgb[0] = F<float>(civ, 0xC4);
+                rgb[1] = F<float>(civ, 0xC8);
+                rgb[2] = F<float>(civ, 0xCC);
+            }
+            uint32_t src_pol = pol_of(live_city);
+            for (void* fc : all_cities()) {
+                if (!fc || fc == live_city || pol_of(fc) == src_pol)
+                    continue;
+                if (civ_rivals::is_city_sw_fx_protected(fc, src_pol))
+                    continue;
+                net::Vec3 fp = city_pos(fc);
+                if ((!my_pol || pol_of(fc) != my_pol) && sw_fx_far_from_camera(have_cam, cam, fp))
+                    continue;
+                uint8_t fxf[0x44];
+                if (build_city_xf(fc, (uint8_t*)fc + 0x120, fxf)) {
+                    if (void* fx = game::create_local_effect(0xBBC37988u, fxf)) {
+                        if (has_rgb && skg::readable(fx, 4)) {
+                            void** vt = *(void***)fx;
+                            if (vt && skg::readable(vt, 0x48))
+                                vcall<void>(fx, 0x44 / 4, 5, rgb, 3);
+                        }
+                        game::release_world_effect(fx);
+                    }
+                }
+            }
+        } else if (sw_type == 2 || sw_type == 8) {
+            // Pass 2 (#278 #8): Match EP1 0x00BE4300 (SW 2 ICBM, +10m radial) & 0x00BE4550 (SW 8 Global Merger,
+            // +60m radial) launching from hall+0x34 with target=nullptr, show=1.
             if (!a_FireTool || !a_ToolMgrGet || !a_CivGetSwTool)
                 return;
             void* mgr = skg::cdecl_call<void*>(a_ToolMgrGet);
             void* tool = thiscall<void*>(a_CivGetSwTool, civ, (int)sw_type);
             if (!mgr || !tool)
                 return;
+            void* hall = skg::readable(live_city, 0x324) ? F<void*>(live_city, 0x320) : nullptr;
+            void* owner_sp = hall ? (uint8_t*)hall + kVSpatial : (uint8_t*)live_city + 0x120;
+            float lift = (sw_type == 2) ? 10.0f : 60.0f;
             uint32_t src_pol = pol_of(live_city);
             for (void* fc : all_cities()) {
                 if (!fc || fc == live_city || pol_of(fc) == src_pol)
                     continue;
-                // GD-36: skip exempt player capitals & non-War rival cities in global superweapon visual FX replay.
                 if (civ_rivals::is_city_sw_fx_protected(fc, src_pol))
                     continue;
                 net::Vec3 fp = city_pos(fc);
-                // BUG-2032: cull distant foreign-city whiteout flashes outside Guest's camera view.
                 if ((!my_pol || pol_of(fc) != my_pol) && sw_fx_far_from_camera(have_cam, cam, fp))
                     continue;
-                float aim[3] = {fp.x, fp.y, fp.z};
-                thiscall<int>(a_FireTool, mgr, tool, (uint8_t*)live_city + 0x120, (const float*)aim, -1, 0,
-                              (uint8_t*)fc + 0x120, 0);
+                float len = std::sqrt(fp.x * fp.x + fp.y * fp.y + fp.z * fp.z);
+                float inv = len > 1e-4f ? (1.0f / len) : 0.0f;
+                float aim[3] = {fp.x + fp.x * inv * lift, fp.y + fp.y * inv * lift, fp.z + fp.z * inv * lift};
+                thiscall<int>(a_FireTool, mgr, tool, owner_sp, (const float*)aim, -1, 0, (void*)nullptr, 1);
             }
         } else if (sw_type == 1) {
             // BUG-1726: Gadget Bomb (SW 1) inside a_LaunchTargetedSW (0x00BDC412) runs an unhooked planet-wide
@@ -1150,7 +1242,12 @@ int SK_THISCALL h_VTakeDamage(void* s, float d, uint32_t pol, int t, const void*
                     if (pp >= 0)
                         att_p = (uint8_t)pp;
                 }
-                auto rg = civ_rivals::damage_gate(att_p, v.h->owner, false, t);
+                // Pass 2 (#278 #9): Protect vehicles defending within kCapitalSwProtectRadius of a rival or
+                // reserved capital from superweapon AoE/debuff damage types (including 0xD ICBM).
+                bool vic_reserved = false;
+                bool in_cap = civ_rivals::is_pos_in_protected_capital(veh_pos(v.v), v.h->owner, v.h->pol,
+                                                                      &vic_reserved);
+                auto rg = civ_rivals::damage_gate(att_p, v.h->owner, in_cap, t, vic_reserved);
                 if (rg == civ_rivals_logic::CombatGate::Block) {
                     g_n.ff_blocked++;
                     return 0;
@@ -1172,13 +1269,15 @@ int SK_THISCALL h_VTakeDamage(void* s, float d, uint32_t pol, int t, const void*
                 }
             }
         }
+        // Pass 2 (#278 #11): Exclude non-HP Civ damage types (debuffs/cultural/bribe) from Military Governor and party::hit.
+        bool non_hp = civlogic::is_non_hp_civ_damage_type(t);
         // GD-58: apply Military Governor +25% vehicle damage bonus to both PvE and FF hits in Together mode.
-        if (!civ_rivals::active() && ap < net::kMaxPlayers && role(ap) == 1 && d > 0.0f) {
+        if (!non_hp && !civ_rivals::active() && ap < net::kMaxPlayers && role(ap) == 1 && d > 0.0f) {
             d = civlogic::vehicle_military_damage(d, false, ap, 1, (uint8_t)net::kMaxPlayers);
             g_n.military_hits++;
         }
         // WP-D1 (BUG-1473) / BUG-1680: all.party_difficulty applies in Together only, never in Civ Rivals
-        if (!is_ff_hit && !civ_rivals::active()) {
+        if (!non_hp && !is_ff_hit && !civ_rivals::active()) {
             party::Side vs = !v ? party::Side::Other : v.h->owner < net::kMaxPlayers ? party::Side::Player : party::Side::Npc;
             party::Side as = ap < net::kMaxPlayers ? party::Side::Player : a ? party::Side::Npc : party::Side::Other;
             d = party::hit(d, vs, as);

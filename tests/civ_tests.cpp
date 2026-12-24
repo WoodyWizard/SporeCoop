@@ -1362,6 +1362,40 @@ int main()
             CHECK(host_near_capture_threshold(96.0f, kActor, 0.0f, 0xFFFFFFFFu, kActor));  // military >= 95% passes
             CHECK(!host_near_capture_threshold(std::nanf(""), kActor, std::nanf(""), kActor, kActor));
         }
+
+        // Pass 2 (#302 #5): Advance-to-Space click gate (EP1 0x00CF82C0)
+        {
+            CHECK(!advance_to_space_blocked(false, true, false, false, false)); // inactive session allowed
+            CHECK(advance_to_space_blocked(true, true, false, false, false));   // Together Guest blocked
+            CHECK(!advance_to_space_blocked(true, true, true, false, false));   // Together Guest in local_play allowed
+            CHECK(!advance_to_space_blocked(true, false, false, false, false)); // Together Host allowed
+            CHECK(advance_to_space_blocked(true, false, false, true, true));    // Rivals Host blocked during catchup/draft
+            CHECK(!advance_to_space_blocked(true, false, false, true, false));  // Rivals Host allowed once transition ready
+            CHECK(advance_to_space_blocked(true, true, false, true, true));     // Rivals Guest blocked
+        }
+
+        // Pass 2 (#280 VA-P1-07): Together right-rail vehicle roster owner-change tile actions
+        {
+            CHECK(roster_owner_change_action(false, 0, 1, 1) == RosterTileAction::Add);    // Host gave to Guest (on Guest)
+            CHECK(roster_owner_change_action(false, 0, 1, 0) == RosterTileAction::Remove); // Host gave to Guest (on Host)
+            CHECK(roster_owner_change_action(false, 1, 0, 0) == RosterTileAction::Add);    // Orphan reclaimed by Host
+            CHECK(roster_owner_change_action(false, 1, 2, 0) == RosterTileAction::None);   // Between two other players
+            CHECK(roster_owner_change_action(false, 1, 1, 1) == RosterTileAction::None);   // Unchanged owner
+            CHECK(roster_owner_change_action(true, 0, 1, 1) == RosterTileAction::None);    // Disabled in Civ Rivals
+        }
+
+        // Pass 2 (#278 #11): Non-HP Civ damage types excluded from Military Governor & party::hit scaling
+        {
+            CHECK(!is_non_hp_civ_damage_type(0));    // Normal weapon damage scaled
+            CHECK(!is_non_hp_civ_damage_type(0xC));  // Direct SW damage scaled
+            CHECK(!is_non_hp_civ_damage_type(0xD));  // ICBM damage scaled
+            CHECK(is_non_hp_civ_damage_type(0x4));   // Religious / cultural
+            CHECK(is_non_hp_civ_damage_type(0xA));   // Debuff / effect
+            CHECK(is_non_hp_civ_damage_type(0xB));   // Freeze / stun SW
+            CHECK(is_non_hp_civ_damage_type(0xE));   // Economic / bribe SW
+            CHECK(is_non_hp_civ_damage_type(0xF));   // Non-HP status
+            CHECK(is_non_hp_civ_damage_type(0x10));  // DiploDervish duration
+        }
     }
     printf(g_fail ? "civ_tests: %d FAILED\n" : "civ_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;

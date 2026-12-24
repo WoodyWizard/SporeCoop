@@ -1129,4 +1129,44 @@ inline bool host_near_capture_threshold(float cap_pct, uint32_t cap_pol, float c
     bool rel_near = std::isfinite(conv_pct) && conv_pct >= 95.0f && conv_pol == actor_pol;
     return mil_near || rel_near;
 }
+
+// Pass 2 (#302 #5): Gate Advance-to-Space button (0x06453746 -> EP1 0x00CF82C0) BEFORE CVG_UnlockUFO
+// increments mLockCount / pauses 0x04BF38A6:
+// - Civ Together Guests (synced to Host) cannot advance the Host's planet to Space.
+// - Civ Rivals players cannot advance while catch-up timer or Civ Draft is active (or on Guest).
+inline bool advance_to_space_blocked(bool active, bool is_guest, bool local_play, bool rivals_active,
+                                     bool rivals_blocked)
+{
+    if (!active)
+        return false;
+    if (rivals_active)
+        return rivals_blocked;
+    return is_guest && !local_play;
+}
+
+// Pass 2 (#280 VA-P1-07): Right-rail vehicle roster tile action when a Together vehicle changes owner
+// (F9 Give, orphan reassignment, or reconnect reclaim).
+enum class RosterTileAction : uint8_t { None = 0, Add = 1, Remove = 2 };
+
+inline RosterTileAction roster_owner_change_action(bool rivals_active, uint8_t old_owner, uint8_t new_owner,
+                                                   uint8_t my_id)
+{
+    if (rivals_active || old_owner == new_owner)
+        return RosterTileAction::None;
+    bool was_mine = owns(old_owner, my_id);
+    bool is_mine = owns(new_owner, my_id);
+    if (!was_mine && is_mine)
+        return RosterTileAction::Add;
+    if (was_mine && !is_mine)
+        return RosterTileAction::Remove;
+    return RosterTileAction::None;
+}
+
+// Pass 2 (#278 #11): Non-HP Civ damage types (cultural/conversion, debuff/duration, economic/bribe, DiploDervish)
+// that must NOT be multiplied by Together Military Governor (*1.25f) or party::hit() difficulty scaling.
+inline bool is_non_hp_civ_damage_type(int dmg_type)
+{
+    return dmg_type == 0x4 || dmg_type == 0xA || dmg_type == 0xB || dmg_type == 0xE || dmg_type == 0xF ||
+           dmg_type == 0x10;
+}
 } // namespace civlogic

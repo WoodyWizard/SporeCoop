@@ -20,7 +20,7 @@ namespace civ_rivals_logic {
 
 constexpr int kMaxPlayers = rivals::kMaxPlayers;
 constexpr float kCapitalMatchRadius = 35.0f;       // position match radius for a player's capital city
-constexpr float kCapitalSwProtectRadius = 120.0f;  // targeted superweapon exclusion radius around any rival capital
+constexpr float kCapitalSwProtectRadius = 155.0f;  // targeted superweapon exclusion radius around any rival capital (covers 150m+ SW AoE)
 constexpr float kNpcRelMin = -10.0f;
 constexpr float kNpcRelMax = 10.0f;
 constexpr float kNpcRelStep = 2.5f;                // TurnAgainst (-2.5) and SmoothOver (+2.5) shift
@@ -498,8 +498,64 @@ inline float catalog_max_building_cost(uint32_t noun)
 
 inline bool valid_vehicle_order_type(int type) { return type >= 0 && type <= 11; }
 
-// BUG-1725: include type 8 (derrick/target capture/raid order) alongside 1, 2, 3 in Civ Rivals attack gating.
-inline bool is_hostile_vehicle_order(int type) { return type == 1 || type == 2 || type == 3 || type == 8; }
+// BUG-1725 / pass2: include type 8 (derrick/target capture/raid) and 11 (economic geyser buyout/bribe) in Civ Rivals attack gating.
+inline bool is_hostile_vehicle_order(int type)
+{
+    return type == 1 || type == 2 || type == 3 || type == 8 || type == 11;
+}
+
+// Spice geyser hostile takeover gate (cCommodityNode::TakeDamage / Economic OfferToBuyCityOrder 11):
+// blocks Peace/Alliance PvP geyser attacks/buyouts and offline-reserved geyser takeovers.
+inline bool geyser_hostile_takeover_blocked(int attacker_pid, int owner_pid, bool at_war, bool owner_reserved)
+{
+    if (owner_reserved && owner_pid < 0)
+        return attacker_pid >= 0 && attacker_pid < kMaxPlayers;
+    if (attacker_pid >= 0 && attacker_pid < kMaxPlayers && owner_pid >= 0 && owner_pid < kMaxPlayers &&
+        attacker_pid != owner_pid)
+        return !at_war;
+    return false;
+}
+
+// CommRelPanel slot safety (EP1 AssignFreeCommRelPanel 0x00E06610 / AssignCommRelPanel 0x00E064D0):
+// GlobalCivUI holds exactly 4 slots at +0x90..+0xBC; slot >= 4 overwrites mpProgressBarC0 (+0xC0) / mpFieldC4 (+0xC4).
+inline bool comm_rel_panel_slot_allowed(int slot_idx, bool is_guest_rivals, bool is_my_civ)
+{
+    if (slot_idx < 0 || slot_idx >= 4)
+        return false;
+    if (is_guest_rivals && is_my_civ)
+        return false;
+    return true;
+}
+
+inline bool comm_rel_panel_has_free_slot(const bool active_slots[4])
+{
+    for (int i = 0; i < 4; i++)
+        if (!active_slots[i])
+            return true;
+    return false;
+}
+
+// Guardrail #4 (CalculateRelationshipAbsolute EP1 0x00D05A60):
+// Spoof mIsPlayerOwned (+0x89) = 1 STRICTLY when exactly ONE side is a Guest/reserved nation and the other is an NPC.
+// NEVER spoof both sides of a PvP pair (triggers mutual recursion at 0x00D05AF4 -> stack overflow).
+// Returns 0 = none, 1 = spoof side A, 2 = spoof side B.
+inline int rel_calc_abs_spoof_side(bool a_guest_or_res, bool a_any_player, bool b_guest_or_res, bool b_any_player)
+{
+    if (a_any_player && b_any_player)
+        return 0;
+    if (a_guest_or_res && !b_any_player)
+        return 1;
+    if (b_guest_or_res && !a_any_player)
+        return 2;
+    return 0;
+}
+
+// EP1 StealEnemySpiceGeyser (0x00BF9FB0) Easy-mode protection: Easy (difficulty <= 0) protects player geysers
+// while the owner has <= attacker's city count.
+inline bool steal_geyser_easy_protected(int difficulty, int owner_cities, int attacker_cities)
+{
+    return difficulty <= 0 && owner_cities <= attacker_cities;
+}
 
 // P1-36: Pure equivalent of SPCivComm::IsAllied (EP1 0x00CFEA90): returns true iff actor is already allied
 // (attitude >= 4) with at least one OTHER civilization (other_pol != actor_pol && other_pol != speaker_pol).
@@ -1104,12 +1160,20 @@ inline bool is_capital_city_pos(const Vec3& city_pos, const std::array<PlayerNat
 }
 
 // ---------------- R7: Combat, capture & superweapon protection ----------------
-// Cross-player damage gate for vehicles and buildings (dmg_type 0xC / 0xD are superweapon damage types).
+// Superweapon / debuff damage types blocked on protected capitals:
+// 0x4 (religious/cultural), 0xB (SW debuff/freeze), 0xC (targeted SW), 0xD (ICBM/AoE SW), 0xE (economic/bribe SW), 0x10 (DiploDervish).
+inline bool is_capital_blocked_sw_damage_type(int dmg_type)
+{
+    return dmg_type == 0x4 || dmg_type == 0xB || dmg_type == 0xC || dmg_type == 0xD || dmg_type == 0xE ||
+           dmg_type == 0x10;
+}
+
+// Cross-player damage gate for vehicles and buildings.
 inline CombatGate pvp_damage_gate(uint8_t attacker_pid, uint8_t victim_pid, bool at_war, bool victim_is_capital,
                                   int dmg_type = 0)
 {
-    if (victim_is_capital && (dmg_type == 0xC || dmg_type == 0xD))
-        return CombatGate::Block; // superweapon damage never hurts any player's capital
+    if (victim_is_capital && is_capital_blocked_sw_damage_type(dmg_type))
+        return CombatGate::Block; // superweapon damage/debuffs never hurt any player's capital
     if (attacker_pid >= kMaxPlayers || victim_pid >= kMaxPlayers || attacker_pid == victim_pid)
         return CombatGate::Pass;
     return at_war ? CombatGate::Allow : CombatGate::Block;
@@ -1540,16 +1604,16 @@ inline int vehicle_design_specialty(uint32_t design_id)
 {
     switch (design_id) {
     case 0x7D433FADu: // Military Land
-    case 0x441CD3E6u: // Military Sea
-    case 0x8F963DCBu: // Military Air
+    case 0x8F963DCBu: // Military Sea (EP1 table 0x0147496C)
+    case 0x441CD3E6u: // Military Air (EP1 table 0x0147496C)
         return kCitySpecMilitary;
     case 0x9AD7D4AAu: // Religious Land
-    case 0x449C040Fu: // Religious Sea
-    case 0x1F2A25B6u: // Religious Air
+    case 0x1F2A25B6u: // Religious Sea (EP1 table 0x0147496C)
+    case 0x449C040Fu: // Religious Air (EP1 table 0x0147496C)
         return kCitySpecReligious;
     case 0xF670AA43u: // Economic Land
-    case 0x1A4E0708u: // Economic Sea
-    case 0x2A5147A9u: // Economic Air
+    case 0x2A5147A9u: // Economic Sea (EP1 table 0x0147496C)
+    case 0x1A4E0708u: // Economic Air (EP1 table 0x0147496C)
         return kCitySpecEconomic;
     default:
         return -1;
@@ -1560,8 +1624,8 @@ inline int vehicle_design_loco(uint32_t design_id)
 {
     switch (design_id) {
     case 0x7D433FADu: case 0x9AD7D4AAu: case 0xF670AA43u: return 0; // Land
-    case 0x441CD3E6u: case 0x449C040Fu: case 0x1A4E0708u: return 1; // Sea
-    case 0x8F963DCBu: case 0x1F2A25B6u: case 0x2A5147A9u: return 2; // Air
+    case 0x8F963DCBu: case 0x1F2A25B6u: case 0x2A5147A9u: return 1; // Sea (EP1 0x0147496C)
+    case 0x441CD3E6u: case 0x449C040Fu: case 0x1A4E0708u: return 2; // Air (EP1 0x0147496C)
     default: return -1;
     }
 }
@@ -1571,7 +1635,7 @@ inline bool civ_air_unlocked_level(int civ_level) { return civ_level >= 3; }
 
 inline bool is_air_vehicle_design(uint32_t design_id)
 {
-    return design_id == 0x8F963DCBu || design_id == 0x1F2A25B6u || design_id == 0x2A5147A9u;
+    return design_id == 0x441CD3E6u || design_id == 0x449C040Fu || design_id == 0x1A4E0708u;
 }
 
 // BUG-1688 / BUG-1690: cCity +0x32C harbor Vec3 is non-zero iff the city is coastal (RolloverCivCity 0x00E2BC14).
@@ -1854,12 +1918,12 @@ inline const std::vector<DraftDesignSpec>& civ_draft_specs()
         {0x7D433FADu, 1, "Military Land Vehicle"},
         {0x9AD7D4AAu, 1, "Religious Land Vehicle"},
         {0xF670AA43u, 1, "Economic Land Vehicle"},
-        {0x441CD3E6u, 1, "Military Sea Vehicle"},
-        {0x449C040Fu, 1, "Religious Sea Vehicle"},
-        {0x1A4E0708u, 1, "Economic Sea Vehicle"},
-        {0x8F963DCBu, 1, "Military Air Vehicle"},
-        {0x1F2A25B6u, 1, "Religious Air Vehicle"},
-        {0x2A5147A9u, 1, "Economic Air Vehicle"},
+        {0x8F963DCBu, 1, "Military Sea Vehicle"},
+        {0x1F2A25B6u, 1, "Religious Sea Vehicle"},
+        {0x2A5147A9u, 1, "Economic Sea Vehicle"},
+        {0x441CD3E6u, 1, "Military Air Vehicle"},
+        {0x449C040Fu, 1, "Religious Air Vehicle"},
+        {0x1A4E0708u, 1, "Economic Air Vehicle"},
         {0x4E3F7777u, 2, "House Building"},
         {0x47C10953u, 2, "Factory Building"},
         {0x72C49181u, 2, "Entertainment Building"},
@@ -2227,6 +2291,69 @@ inline bool read_pie_action(net::Reader& r, PieActionMsg& out)
         return false;
     out = {(PieOp)op, ci, noun, pos};
     return true;
+}
+
+// EP1 0x00CFFCA3..0x00CFFD75: Economic City-Buy discrete bid tiers (32k/24k/16k/8k/4k), acceptance floor
+// (real_price - 1200.0f), and BuyCityUnder (0x0526E50A, -1.0f) / BuyCityOver (0x0526E4F5, +2.0f) diplo events.
+constexpr uint32_t kEventBuyCityUnder = 0x0526E50Au;
+constexpr uint32_t kEventBuyCityOver = 0x0526E4F5u;
+constexpr float kBuyCityTiers[5] = {32000.0f, 24000.0f, 16000.0f, 8000.0f, 4000.0f};
+
+struct BuyCityBidResult {
+    bool accepted = false;
+    float charge = 0.0f;
+    uint32_t diplo_event = 0;
+    float diplo_scale = 0.0f;
+};
+
+inline bool is_discrete_buy_city_tier(float price)
+{
+    if (!std::isfinite(price))
+        return false;
+    for (float tier : kBuyCityTiers)
+        if (std::fabs(price - tier) <= 0.5f)
+            return true;
+    return false;
+}
+
+inline BuyCityBidResult validate_buy_city_bid(float wire_price, float real_price)
+{
+    BuyCityBidResult out;
+    if (!std::isfinite(real_price) || real_price <= 0.0f || !std::isfinite(wire_price) || wire_price < 0.0f)
+        return out;
+    // Legacy/debug callers passing 0.0f or exact real_price pay real_price with no under/over diplo event.
+    if (wire_price == 0.0f) {
+        out.accepted = true;
+        out.charge = real_price;
+        return out;
+    }
+    if (!is_discrete_buy_city_tier(wire_price)) {
+        if (std::fabs(wire_price - real_price) <= 1.0f) {
+            out.accepted = true;
+            out.charge = real_price;
+        }
+        return out;
+    }
+    // Snap to exact tier value and evaluate EP1 acceptance and diplomacy thresholds against real_price.
+    float tier_val = wire_price;
+    for (float tier : kBuyCityTiers) {
+        if (std::fabs(wire_price - tier) <= 0.5f) {
+            tier_val = tier;
+            break;
+        }
+    }
+    if (tier_val < real_price - 1200.0f)
+        return out; // rejected underbid
+    out.accepted = true;
+    out.charge = tier_val;
+    if (tier_val < real_price - 120.0f) {
+        out.diplo_event = kEventBuyCityUnder;
+        out.diplo_scale = -1.0f;
+    } else if (tier_val >= real_price + 1200.0f) {
+        out.diplo_event = kEventBuyCityOver;
+        out.diplo_scale = 2.0f;
+    }
+    return out;
 }
 
 // Classifier for FUN_00CFF010 (CivCommAction_Apply) hashes relayed from Guest to Host (BUG-1640).

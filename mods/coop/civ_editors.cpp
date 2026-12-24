@@ -28,6 +28,7 @@
 #include <deque>
 
 #include "civ.h"
+#include "call_guard.h"
 #include "civ_logic.h"
 #include "civ_rivals.h"
 #include "civ_rivals_logic.h"
@@ -82,12 +83,19 @@ using Tile_t = bool(SK_THISCALL*)(void*, uint32_t, const uint32_t*, const uint32
 using Msg_t = int(SK_THISCALL*)(void*, uint32_t, void*);
 using Submit_t = void(SK_THISCALL*)(void*, void*);
 using EditorReturn_t = void(SK_THISCALL*)(void*, int);
+using SetSpeciesKey_t = void(SK_THISCALL*)(void*, const skg::ResourceKey*);
 static Apply_t o_Apply;
 static Tile_t o_Tile;
 static Msg_t o_PlannerMsg, o_CivMsg;
 static Submit_t o_Submit;
 static EditorReturn_t o_EditorReturn;
+static SetSpeciesKey_t o_SetSpeciesKey;
 static uintptr_t a_SetDesign, a_Planner, a_GetAllCivs, a_SetSpeciesKey;
+// Pass 2 (#278 P2 #2): Block Civ_SetSpeciesKey writes on non-owning civs during ContinueLoading (o_EditorReturn)
+// BEFORE cCastingManager::FUN_00ac8c10(city, 0) rebuilds visualized city citizens.
+static bool g_in_rivals_editor_return = false;
+CALL_GUARD("civedit.rivals_editor_return", g_in_rivals_editor_return);
+static void* g_rivals_editor_owner = nullptr;
 
 static unsigned g_applies_skipped, g_picks_back, g_outfits_dropped, g_requests, g_keys_started, g_tiles, g_taken,
     g_take_failed, g_civ_sync_takes;
@@ -429,9 +437,16 @@ static void restore_other_civ_species(const std::vector<CivSpeciesSnap>& snaps)
     }
 }
 
-// P1-32: Guard cCivModeStrategy::ContinueLoading (EP1 0x00CFBD70) in Civ Rivals so returning from the
-// Civ Outfitter (mEditorResult +0x100 with creature type 0x2B978C46) only updates the local player's own
-// civilization and never overwrites Host/Guest/NPC nations' +0x268 species keys.
+static void SK_THISCALL h_SetSpeciesKey(void* civ, const skg::ResourceKey* rk)
+{
+    if (g_in_rivals_editor_return && civ && civ != g_rivals_editor_owner)
+        return;
+    o_SetSpeciesKey(civ, rk);
+}
+
+// P1-32 / pass2 (#278 P2 #2): Guard cCivModeStrategy::ContinueLoading (EP1 0x00CFBD70) in Civ Rivals so returning
+// from the Civ Outfitter (mEditorResult +0x100 with creature type 0x2B978C46) only updates the local player's own
+// civilization and blocks Civ_SetSpeciesKey on non-owning civs before cCastingManager rebuilds city citizens.
 static void SK_THISCALL h_EditorReturn(void* game, int param)
 {
     if (civ_rivals_return() && R(game, 0x104)) {
@@ -439,7 +454,16 @@ static void SK_THISCALL h_EditorReturn(void* game, int param)
         if (R(res, 0x24) && F<uint32_t>(res, 0x1C) == kCreatureType) {
             void* owner = civ_rivals_owner_civ();
             auto snaps = snapshot_other_civ_species(owner);
-            o_EditorReturn(game, param);
+            void* prev_owner = g_rivals_editor_owner;
+            size_t mark = game::swap_open(game::swap_undo_u32, &g_rivals_editor_owner, (uint32_t)(uintptr_t)prev_owner,
+                                          "civedit.rivals_editor_owner");
+            g_rivals_editor_owner = owner;
+            {
+                callguard::Hold guard(g_in_rivals_editor_return);
+                o_EditorReturn(game, param);
+            }
+            g_rivals_editor_owner = prev_owner;
+            game::swap_close(mark);
             restore_other_civ_species(snaps);
             return;
         }
@@ -783,6 +807,8 @@ void init(const SkHost* host, SkMod* mod, net::Session* sess)
         H->hook_create(M, (void*)a, (void*)h_CivMsg, (void**)&o_CivMsg);
     if (uintptr_t a = H->sym("SporeCoop::CivGame_EditorReturn")) // P1-32: guard ContinueLoading outfitter loop
         H->hook_create(M, (void*)a, (void*)h_EditorReturn, (void**)&o_EditorReturn);
+    if (a_SetSpeciesKey) // pass2 (#278 P2 #2): block non-owning civ species writes during o_EditorReturn
+        H->hook_create(M, (void*)a_SetSpeciesKey, (void*)h_SetSpeciesKey, (void**)&o_SetSpeciesKey);
     if (uintptr_t a = H->sym("Simulator::cGameModeManager::SubmitEditorRequest"))
         H->hook_create(M, (void*)a, (void*)h_Submit, (void**)&o_Submit);
     H->command_add(M, "coop.civedit",
