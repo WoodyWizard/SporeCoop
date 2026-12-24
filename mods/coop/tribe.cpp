@@ -666,12 +666,13 @@ void* g_ending_social_perf_tribe = nullptr; // P1-24/25/26: session+0x08 perform
 // BUG-1677: ScopedTribePtr / ScopedTribeInt live in tribe_internal.h (BUG-2000).
 
 static int g_in_fish_action = 0;
+int g_spoof_all_players_owned = 0;
 
 static bool SK_THISCALL h_TribeIsPlayerOwned(void* tribe_spatial)
 {
     if (g_spoof_player_tribe)
         return tribe_spatial && ((uint8_t*)tribe_spatial - 0x120) == g_spoof_player_tribe;
-    if (g_in_fish_action && is_host() && tribe_rivals::active())
+    if ((g_in_fish_action || g_spoof_all_players_owned) && is_host() && tribe_rivals::active())
         return tribe_spatial && tribe_rivals::is_player_owned_tribe((uint8_t*)tribe_spatial - 0x120);
     return o_TribeIsPlayerOwned(tribe_spatial);
 }
@@ -1087,14 +1088,14 @@ static bool SK_CDECL h_SocialBandDestroy(void* order_node)
     }
     ScopedTribePtr end_perf_guard(g_ending_social_perf_tribe, perf_tribe, perf_tribe != nullptr, "tribe.soc_end_perf");
     ScopedSocialUi end_ui_guard(soc_ui, isolate_end && soc_ui != nullptr, "tribe.soc_end_ui");
+    if (guard_npc_decay)
+        F<float>(target_tribe, 0x2CC) = -1.0f; // sentinel so same-value re-arms are still detected
     bool r = o_SocialBandDestroy(order_node);
     if (guard_npc_decay && game::listed(target_tribe, kTribeNoun) && skg::readable(target_tribe, 0x2D0)) {
-        float after_decay = F<float>(target_tribe, 0x2CC);
-        if (after_decay != saved_npc_decay) {
-            F<float>(target_tribe, 0x2CC) = saved_npc_decay;
-            if (std::isfinite(after_decay) && after_decay > 0.0f)
-                tribe_rivals::note_guest_gift_decay(perf_owner, target_tribe, after_decay);
-        }
+        float armed = tribe_rivals::extract_armed_gift_decay_timer(F<float>(target_tribe, 0x2CC));
+        F<float>(target_tribe, 0x2CC) = saved_npc_decay;
+        if (armed > 0.0f)
+            tribe_rivals::note_guest_gift_decay(perf_owner, target_tribe, armed);
     }
     if (is_host() && ss_idx != tribe_logic::kNoSocialSession) {
         g_social_snaps.erase(ss_idx);
@@ -1333,6 +1334,7 @@ static int SK_CDECL h_BTTick(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                 soc_perf_owner = tribe_rivals::owner_of_tribe(g_bt_current_tribe);
                 if (soc_perf_owner >= 1u && soc_perf_owner < 8u) {
                     saved_soc_decay = F<float>(soc_target_npc, 0x2CC);
+                    F<float>(soc_target_npc, 0x2CC) = -1.0f; // sentinel so same-value re-arms are still detected
                     guard_soc_decay = true;
                 }
             }
@@ -1349,12 +1351,10 @@ static int SK_CDECL h_BTTick(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
             }
             r = o_BTTick(a0, a1, a2, a3, self, a5, a6, a7, a8);
             if (guard_soc_decay && game::listed(soc_target_npc, kTribeNoun) && skg::readable(soc_target_npc, 0x2D0)) {
-                float after_decay = F<float>(soc_target_npc, 0x2CC);
-                if (after_decay != saved_soc_decay) {
-                    F<float>(soc_target_npc, 0x2CC) = saved_soc_decay;
-                    if (std::isfinite(after_decay) && after_decay > 0.0f)
-                        tribe_rivals::note_guest_gift_decay(soc_perf_owner, soc_target_npc, after_decay);
-                }
+                float armed = tribe_rivals::extract_armed_gift_decay_timer(F<float>(soc_target_npc, 0x2CC));
+                F<float>(soc_target_npc, 0x2CC) = saved_soc_decay;
+                if (armed > 0.0f)
+                    tribe_rivals::note_guest_gift_decay(soc_perf_owner, soc_target_npc, armed);
             }
             if (soc_swap_ui && soc_ss_idx != tribe_logic::kNoSocialSession && soc_ui && skg::readable(soc_ui, 0xA8)) {
                 // BUG-1863: Drain newly pushed [ui+0x10..0x14] progress chunks directly into this session's snapshot

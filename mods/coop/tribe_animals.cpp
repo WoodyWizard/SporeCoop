@@ -306,24 +306,24 @@ static int SK_CDECL h_BTFireworksReaction(void* c, uint32_t a1, uint32_t a2, uin
     }
     int r = 0;
     {
+        if (guard_decay)
+            F<float>(npc_tribe, 0x2CC) = -1.0f; // sentinel so same-value re-arms are still detected
         ScopedTribePtr pt_guard(g_spoof_get_player_tribe, spoof, spoof != nullptr, "tribe.fw_pt");
         ScopedTribePtr own_guard(g_spoof_player_tribe, spoof, spoof != nullptr, "tribe.fw_own");
         r = o_BTFireworksReaction(c, a1, a2, a3, a4, a5);
     }
-    // Pass 2 #278 P1 #5: Isolate npc_tribe+0x2CC (mGiftRelationshipDecayTimer) from Guest Fireworks.
+    // Pass 2 #278 P1 #5 + #346 #4: Isolate npc_tribe+0x2CC (mGiftRelationshipDecayTimer) from Guest Fireworks.
     if (guard_decay && game::listed(npc_tribe, kTribeNoun) && skg::readable(npc_tribe, 0x2D0)) {
-        float after_decay = F<float>(npc_tribe, 0x2CC);
-        if (after_decay != saved_decay) {
-            F<float>(npc_tribe, 0x2CC) = saved_decay;
-            if (std::isfinite(after_decay) && after_decay > 0.0f)
-                tribe_rivals::note_guest_gift_decay(guest_owner, npc_tribe, after_decay);
-        }
+        float armed = tribe_rivals::extract_armed_gift_decay_timer(F<float>(npc_tribe, 0x2CC));
+        F<float>(npc_tribe, 0x2CC) = saved_decay;
+        if (armed > 0.0f)
+            tribe_rivals::note_guest_gift_decay(guest_owner, npc_tribe, armed);
     }
     return r;
 }
 
-// Pass 2 #278 P1 #5 + #311 Guardrail B: Hook BT_DeliverGift (EP1 0x00DBB7D0, write at 0x00DBC28F) so Guest gift
-// deliveries do not arm Host's shared npc_tribe+0x2CC decay timer.
+// Pass 2 #278 P1 #5 + #311 Guardrail B + #346 #4: Hook BT_DeliverGift (EP1 0x00DBB7D0, write at 0x00DBC28F) so Guest
+// gift deliveries do not arm Host's shared npc_tribe+0x2CC decay timer.
 using BTDeliverGift_t = bool(SK_CDECL*)(void*, uint32_t, uint32_t, uint32_t, uint32_t, void*, uint32_t, float);
 static BTDeliverGift_t o_BTDeliverGift = nullptr;
 static bool SK_CDECL h_BTDeliverGift(void* c, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, void* state,
@@ -343,18 +343,17 @@ static bool SK_CDECL h_BTDeliverGift(void* c, uint32_t a1, uint32_t a2, uint32_t
                 !tribe_rivals::is_player_owned_tribe(target_npc) && skg::readable(target_npc, 0x2D0)) {
                 npc_tribe = target_npc;
                 saved_decay = F<float>(npc_tribe, 0x2CC);
+                F<float>(npc_tribe, 0x2CC) = -1.0f; // sentinel so same-value re-arms are still detected
                 guard_decay = true;
             }
         }
     }
     bool r = o_BTDeliverGift(c, a1, a2, a3, a4, state, a6, dt);
     if (guard_decay && game::listed(npc_tribe, kTribeNoun) && skg::readable(npc_tribe, 0x2D0)) {
-        float after_decay = F<float>(npc_tribe, 0x2CC);
-        if (after_decay != saved_decay) {
-            F<float>(npc_tribe, 0x2CC) = saved_decay;
-            if (std::isfinite(after_decay) && after_decay > 0.0f)
-                tribe_rivals::note_guest_gift_decay(guest_owner, npc_tribe, after_decay);
-        }
+        float armed = tribe_rivals::extract_armed_gift_decay_timer(F<float>(npc_tribe, 0x2CC));
+        F<float>(npc_tribe, 0x2CC) = saved_decay;
+        if (armed > 0.0f)
+            tribe_rivals::note_guest_gift_decay(guest_owner, npc_tribe, armed);
     }
     return r;
 }

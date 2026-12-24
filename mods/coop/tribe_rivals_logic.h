@@ -2038,6 +2038,61 @@ struct GuestGiftDecayEntry {
     float remaining = 0.0f;
 };
 
+struct GuestGiftDecayStep {
+    bool apply_decay = false;
+    float delta = 0.0f;
+};
+
+// Pass 2 #278 P1 #5 + #346 #4: Match retail cNpcTribeController::OnTick (EP1 0x00CC6E08..0x00CC6F17):
+// stop immediately on Allied (lvl == 4), compute delta = floor - rel_abs for lvl 1..3, and re-arm iff
+// after_lvl != 4 && after_lvl > init_lvl (where init_lvl = GetRelationshipLevel(npc->mInitialRelationship +0x2C4)).
+inline GuestGiftDecayStep evaluate_guest_gift_decay_step(int cur_lvl, float rel_abs, float floor_l1, float floor_l2,
+                                                         float floor_l3)
+{
+    GuestGiftDecayStep out{};
+    if (cur_lvl == 4 || !std::isfinite(rel_abs))
+        return out;
+    float floor_val = 0.0f;
+    if (cur_lvl == 1)
+        floor_val = floor_l1;
+    else if (cur_lvl == 2)
+        floor_val = floor_l2;
+    else if (cur_lvl == 3)
+        floor_val = floor_l3;
+    else
+        return out;
+    float d = floor_val - rel_abs;
+    if (std::isfinite(d) && d < 0.0f) {
+        out.apply_decay = true;
+        out.delta = d;
+    }
+    return out;
+}
+
+inline bool should_rearm_guest_gift_decay(int after_lvl, int init_lvl)
+{
+    return after_lvl != 4 && after_lvl > init_lvl;
+}
+
+// Sentinel helper for isolating npc_tribe+0x2CC across Guest gift/Fireworks/SocialBand calls:
+// caller writes -1.0f before the hooked call and restores saved_decay afterward; any positive value written
+// during the call means the Guest armed the timer (even if Host already had the exact same duration).
+inline float extract_armed_gift_decay_timer(float observed_after_sentinel)
+{
+    return (std::isfinite(observed_after_sentinel) && observed_after_sentinel > 0.0f) ? observed_after_sentinel : 0.0f;
+}
+
+// Pass 2 #302 P1 #29 + #346 #5: Match retail BT_ChieftainKO_Start (EP1 0x00DB1B54) so mid-KO reloads with an
+// existing remaining timer <= player_sec (e.g. 42s) are not reset back to 90s.
+inline bool should_override_guest_ko_timer(float pre_ko_timer, float post_ko_timer, float player_sec)
+{
+    if (!std::isfinite(player_sec) || player_sec <= 0.0f)
+        return false;
+    if (!std::isfinite(pre_ko_timer) || pre_ko_timer <= 0.0f)
+        return true;
+    return !std::isfinite(post_ko_timer) || post_ko_timer > player_sec;
+}
+
 struct GuestGiftDecayTable {
     std::vector<GuestGiftDecayEntry> entries;
 
@@ -2144,6 +2199,38 @@ struct TribeDramaParityState {
             }
         }
         return best_pid;
+    }
+
+    // Pass 2 #346 #1: Ordered evaluation list of strictly unattended + has-food candidates for h_FoodRaidShouldAct.
+    // Never includes any player in defended_mask or missing from food_live_mask, preventing retail ShouldActivate
+    // from wiping ev->mFloatMap[0] on a defended player.
+    std::vector<uint8_t> build_food_raid_eval_order(uint8_t food_live_mask, uint8_t defended_mask) const
+    {
+        std::vector<uint8_t> out;
+        uint8_t elig = (uint8_t)(food_live_mask & (uint8_t)~defended_mask);
+        if (elig == 0u)
+            return out;
+        uint8_t pref = select_food_raid_candidate(food_live_mask, defended_mask);
+        if (rivals::valid_player(pref) && (elig & (1u << pref)) != 0u)
+            out.push_back(pref);
+        for (int off = 0; off < rivals::kMaxPlayers; off++) {
+            uint8_t pid = (uint8_t)((food_raid_rr + off) % rivals::kMaxPlayers);
+            if ((elig & (1u << pid)) == 0u || pid == pref)
+                continue;
+            out.push_back(pid);
+        }
+        return out;
+    }
+
+    float max_unattended_food_raid_sec(uint8_t food_live_mask, uint8_t defended_mask) const
+    {
+        uint8_t elig = (uint8_t)(food_live_mask & (uint8_t)~defended_mask);
+        float best = 0.0f;
+        for (int p = 0; p < rivals::kMaxPlayers; p++) {
+            if ((elig & (1u << p)) != 0u && food_raid_away_sec[p] > best)
+                best = food_raid_away_sec[p];
+        }
+        return best;
     }
 
     void note_food_raid_triggered(uint8_t pid)

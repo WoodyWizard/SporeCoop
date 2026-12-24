@@ -957,6 +957,7 @@ struct RecentTribeEvent {
 // Shared from tribe.cpp
 extern void* g_spoof_get_player_tribe;
 extern void* g_spoof_player_tribe;
+extern int g_spoof_all_players_owned;
 extern void* g_ending_social_perf_tribe;
 extern uint32_t g_cmds_sent;
 extern bool g_world_map_fix;
