@@ -1509,6 +1509,29 @@ static void test_p0_21_synced_commit_history_action()
     CHECK(a2.run_native_commit && !a2.cancel_pending_entry && !a2.bump_dirty_counter);
 }
 
+static void test_p2_08_marker_pool_ui_entry_gate()
+{
+    // Placement gate (CanPlaceClass EP1 0x00F3EB30): allows below limit, blocks at/above limit when hooks_active.
+    CHECK(can_enter_marker_placement(true, 0, 0u, 1024u));
+    CHECK(can_enter_marker_placement(true, 5, 1023u, 1024u));
+    CHECK(!can_enter_marker_placement(true, 5, 1024u, 1024u));
+    CHECK(!can_enter_marker_placement(true, 5, 1025u, 1024u));
+    CHECK(!can_enter_marker_placement(true, 0, 16u, 16u));
+
+    // Captain placement (class_id == -2, 0xFFFFFFFE) uses 0x00F432C0 and does not allocate from the marker pool.
+    CHECK(can_enter_marker_placement(true, -2, 1024u, 1024u));
+
+    // Inactive hooks do not override native complexity checks.
+    CHECK(can_enter_marker_placement(false, 5, 1024u, 1024u));
+
+    // Clone gate (CanCloneObject EP1 0x00F40D40 / Alt+drag ApplyPlacementEx): blocks at/above limit when hooks_active.
+    CHECK(can_enter_marker_clone(true, 0u, 1024u));
+    CHECK(can_enter_marker_clone(true, 1023u, 1024u));
+    CHECK(!can_enter_marker_clone(true, 1024u, 1024u));
+    CHECK(!can_enter_marker_clone(true, 1025u, 1024u));
+    CHECK(can_enter_marker_clone(false, 1024u, 1024u));
+}
+
 int main()
 {
     test_family_gating();
@@ -1529,6 +1552,7 @@ int main()
     test_v0882_bug1816_editor_design();
     test_bug6_leader_native_resource_rev_bump_and_bug7_follower_can_undo_redo();
     test_p0_21_synced_commit_history_action();
+    test_p2_08_marker_pool_ui_entry_gate();
     printf("adv_editor_tests: %d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

@@ -160,7 +160,11 @@ static MatchesBehaviorTarget_t o_MatchesBehaviorTarget;
 static ExplosionDelayExpiry_t o_ExplosionDelayExpiry;
 static CompleteAct_t o_CompleteAct;
 static ShowTalkBubble_t o_ShowTalkBubble;
-static uintptr_t g_match_ret[4] = {};
+// P1-44: Verified EP1 SporeApp.exe (dc04aee5) return addresses of MatchesBehaviorTarget (0x00C7D230) callers:
+// 0x00EC0CF5 (0x00EC0C90 case 1 nearby trigger), 0x00EC0D49 (0x00EC0C90 case 2 attacked-by trigger for Retaliate),
+// 0x00EC0E92 (0x00EC0C90 case 5 alert-range trigger), 0x00EC0F70 / 0x00EC0F8F / 0x00EC1032 (0x00EC0F00 Attack),
+// 0x00EC14F7 (0x00EC1490 Retaliate, decomp FUN_00ec1500), 0x00EC16BA (0x00EC1600 Follow/Flee/Socialize, decomp FUN_00ec1670).
+static uintptr_t g_match_ret[8] = {};
 static uintptr_t a_JumpToAct;
 static uintptr_t a_CompleteAct;
 static uintptr_t a_GetNumActs;
@@ -179,6 +183,33 @@ static uintptr_t a_OpenGate;
 // called by ActivateGate (0x00F23AB0) at 0x00F23B02 to credit Kind 6 and clear goal+0x01 on Kind 6 & Kind 8 goals.
 constexpr uintptr_t kEp1ScenarioPlayUnlink = 0x00F1B140u;
 static uintptr_t a_ScenarioPlayUnlink;
+// P1-43: Verified EP1 SporeApp.exe (dc04aee5) teleporter helpers (delta -0x130 vs decomp FUN_00f21310 / FUN_00f23300):
+// FindTeleporterDest (0x00F211E0): cdecl bool(void* pwu, float out_pos[3], float out_orient[4]) plain ret (0xF21279/0xF212BA).
+// TeleportCreature (0x00F231D0): cdecl void(void* pwu, void* creature, const float pos[3], const float orient[4], uint32_t is_player)
+// plain ret (0xF23271); moves and plays arrival FX for one creature only without iterating GetPosseMembers().
+constexpr uintptr_t kEp1FindTeleporterDest = 0x00F211E0u;
+constexpr uintptr_t kEp1TeleportCreature = 0x00F231D0u;
+static uintptr_t a_FindTeleporterDest;
+static uintptr_t a_TeleportCreature;
+static uintptr_t a_GameDataScenarioObj;
+// P1-45: Verified EP1 SporeApp.exe (dc04aee5) 0x00F1B610 (decomp PB::SetMode 0x00F1B730, delta -0x120):
+// thiscall void(cScenarioPlayMode* pm, int32_t goal_slot, void* goal_ptr, int32_t fail_reason) ret 0xC (0xF1B6DE).
+// Writes *(int*)(cScenarioMode->f7c + 0x0C) = goal_slot, fills ws54 for fail reasons 0..3, sets f_b0, and calls SetState(6).
+constexpr uintptr_t kEp1ScenarioPlaySetFailMode = 0x00F1B610u;
+static uintptr_t a_SetFailMode;
+// P1-46: Verified EP1 SporeApp.exe (dc04aee5) cScenarioData mTabA (+0x90) / mTabB (+0xB0) helpers:
+// FindMarkerObj (0x00F3D620): thiscall void*(void* data, void* marker) ret 4 (0xF3D676).
+// MapObjToKeyOp (0x00B475C0): thiscall uint32_t*(void* mTabA, void** pObj) ret 4 (0xB47617).
+// MapKeyToObjOp (0x00B70020): thiscall void**(void* mTabB, const uint32_t* pKey) ret 4 (0xB70096).
+// IntrusivePtrAssign (0x00B5FAB0): thiscall void**(void** pSlot, void* newObj) ret 4 (0xB5FADF).
+constexpr uintptr_t kEp1FindMarkerObj = 0x00F3D620u;
+constexpr uintptr_t kEp1MapObjToKeyOp = 0x00B475C0u;
+constexpr uintptr_t kEp1MapKeyToObjOp = 0x00B70020u;
+constexpr uintptr_t kEp1IntrusivePtrAssign = 0x00B5FAB0u;
+static uintptr_t a_FindMarkerObj;
+static uintptr_t a_MapObjToKeyOp;
+static uintptr_t a_MapKeyToObjOp;
+static uintptr_t a_IntrusivePtrAssign;
 static uintptr_t a_ApplyImpulse;
 static uintptr_t a_CreatureStun;
 static uintptr_t a_OnBefriend;
@@ -331,6 +362,14 @@ struct DrivenActor {
 static ActorPairing g_pairing;
 static std::unordered_map<uint32_t, DrivenActor> g_driven; // host_key -> driven state
 static UnpairedHostTracker g_unpaired_hosts;
+// P1-46: Tracks SpawnMissingActor creatures by act so unregistered spawns are destroyed cleanly on act changes.
+struct SpawnedMissingRef {
+    int32_t act = 0;
+    uint32_t host_key = 0;
+    game::LiveRef ref;
+    bool registered_in_tab = false;
+};
+static std::vector<SpawnedMissingRef> g_spawned_missing;
 static double g_now = 0.0;
 
 // Deferred outside-frame native simulation queue (BUG-1740: never run spawns/explosions/UTFWin/SetState inside Present)
@@ -358,6 +397,8 @@ struct AdvNativeJob {
     uint8_t outcome_state = 0;
     int32_t fail_reason = 0;
     bool has_fail_reason = false;
+    int32_t fail_goal_slot = -1;
+    int32_t fail_goal_type = 0;
     int32_t act_timer_ms = 0;
     int32_t elapsed_ms = 0;
     ext::PropEvent prop;
@@ -401,25 +442,35 @@ static uint32_t g_target_matches = 0, g_stale_explosions_blocked = 0;
 [[maybe_unused]] static uint32_t g_talk_bubbles_tx = 0, g_talk_bubbles_rx = 0;
 [[maybe_unused]] static uint32_t g_timer_syncs_tx = 0, g_timer_syncs_rx = 0;
 
-// BUG-2049 / BUG-2050: act timer sync, defeat fail reason, and local downed revive progress state.
+// BUG-2049 / BUG-2050 / P1-45: act timer sync, defeat fail reason & goal metadata, and local downed revive progress state.
 static double g_last_timer_sync_tx = -1e9;
 static int32_t g_host_outcome_fail_reason = 0;
+static int32_t g_host_outcome_fail_goal_slot = -1;
+static int32_t g_host_outcome_fail_goal_type = 0;
 static int32_t g_guest_outcome_fail_reason = 0;
 static bool g_guest_has_fail_reason = false;
+static int32_t g_guest_outcome_fail_goal_slot = -1;
+static int32_t g_guest_outcome_fail_goal_type = 0;
 static float g_local_revive_pct = 0.f;
 
 static void reset_hud_dialog_sync_state()
 {
     g_last_timer_sync_tx = -1e9;
     g_host_outcome_fail_reason = 0;
+    g_host_outcome_fail_goal_slot = -1;
+    g_host_outcome_fail_goal_type = 0;
     g_guest_outcome_fail_reason = 0;
     g_guest_has_fail_reason = false;
+    g_guest_outcome_fail_goal_slot = -1;
+    g_guest_outcome_fail_goal_type = 0;
     g_local_revive_pct = 0.f;
 }
 LIFECYCLE_STATE("adventure.hud_sync", lifecycle::kSession | lifecycle::kWorld, &g_hud_dialog_sync_fix,
                 reset_hud_dialog_sync_state, []() -> size_t {
                     return (g_guest_has_fail_reason ? 1u : 0u) + (g_local_revive_pct > 0.f ? 1u : 0u);
                 });
+LIFECYCLE_STATE("adventure.spawned_missing", lifecycle::kSession | lifecycle::kWorld, &g_host_actors_fix,
+                []() { g_spawned_missing.clear(); }, []() -> size_t { return g_spawned_missing.size(); });
 
 // Quick Play adventure invite state (BUG-1607)
 struct HostAdvInvite {
@@ -870,17 +921,24 @@ static void send_journal_entry(uint8_t peer, const JournalEntry& e, bool broadca
     case EntryKind::Outcome: {
         struct OutcomeWithReason {
             wire::adventure::Outcome base;
-            bool include_reason = false;
-            int32_t fail_reason = 0;
+            OutcomeFailDetail detail;
             void write(net::Writer& w) const
             {
                 base.write(w);
-                if (include_reason)
-                    w.u32((uint32_t)fail_reason);
+                write_outcome_fail_tail(w, base.state, detail);
             }
         };
-        OutcomeWithReason msg{{hdr, e.seq, e.outcome_state}, g_hud_dialog_sync_fix && e.outcome_state == 6u,
-                              g_host_outcome_fail_reason};
+        OutcomeFailDetail detail;
+        if (g_hud_dialog_sync_fix && e.outcome_state == 6u) {
+            detail.has_reason = true;
+            detail.fail_reason = g_host_outcome_fail_reason;
+            if (outcome_uses_set_fail_mode(g_host_outcome_fail_reason)) {
+                detail.has_goal = true;
+                detail.goal_slot = g_host_outcome_fail_goal_slot;
+                detail.goal_type = g_host_outcome_fail_goal_type;
+            }
+        }
+        OutcomeWithReason msg{{hdr, e.seq, e.outcome_state}, detail};
         if (broadcast)
             broadcast_adv(wire::adventure::K_OUTCOME, msg, true);
         else
@@ -1041,6 +1099,33 @@ static void follower_send_party_life(uint8_t op)
     send_to_peer_u8(run_leader_peer(), ext::K_PARTY_LIVES, msg, true);
 }
 
+static uint8_t* goal_slot_ptr(void* pm, uint32_t slot, uint32_t* out_count);
+
+// P1-45: Reads cScenarioPlayMode+0xB0 (fail_reason) and, for Defend-Failed (2) / Impossible-Goal (3),
+// reads the failed goal slot from *(int*)(cScenarioMode->f7c + 0x0C) and its goal type at slot+0x24.
+static void capture_host_fail_details(void* pm)
+{
+    g_host_outcome_fail_reason = (pm && skg::readable(pm, 0xB4)) ? skg::field<int32_t>(pm, 0xB0) : 0;
+    g_host_outcome_fail_goal_slot = -1;
+    g_host_outcome_fail_goal_type = 0;
+    if (!outcome_uses_set_fail_mode(g_host_outcome_fail_reason))
+        return;
+    if (a_ScenarioModePtr && skg::readable((void*)a_ScenarioModePtr, 4)) {
+        void* sm = *(void**)a_ScenarioModePtr;
+        if (sm && skg::readable(sm, 0x80)) {
+            void* f7c = skg::field<void*>(sm, 0x7C);
+            if (f7c && skg::readable(f7c, 0x10)) {
+                int32_t slot = skg::field<int32_t>(f7c, 0x0C);
+                if (slot >= 0 && slot <= (int32_t)wire::adventure::kMaxGoalSlot) {
+                    g_host_outcome_fail_goal_slot = slot;
+                    if (uint8_t* gp = goal_slot_ptr(pm, (uint32_t)slot, nullptr))
+                        g_host_outcome_fail_goal_type = skg::field<int32_t>(gp, 0x24);
+                }
+            }
+        }
+    }
+}
+
 static void trigger_leader_mission_fail(const char* why, bool out_of_lives)
 {
     if (!is_run_leader() || !g_host_journal.active() || g_host_journal.outcome != 0)
@@ -1049,7 +1134,7 @@ static void trigger_leader_mission_fail(const char* why, bool out_of_lives)
     g_guest_respawn.eliminated = false;
     if (const JournalEntry* e = g_host_journal.commit_outcome(6u)) {
         void* cur_pm = modes::adventure_play_mode();
-        g_host_outcome_fail_reason = (cur_pm && skg::readable(cur_pm, 0xB4)) ? skg::field<int32_t>(cur_pm, 0xB0) : 0;
+        capture_host_fail_details(cur_pm);
         g_outcomes_sent++;
         send_journal_entry(0, *e, true);
         if (C.feed) {
@@ -1065,6 +1150,8 @@ static void trigger_leader_mission_fail(const char* why, bool out_of_lives)
         job.outcome_state = 6u;
         job.fail_reason = g_host_outcome_fail_reason;
         job.has_fail_reason = true;
+        job.fail_goal_slot = g_host_outcome_fail_goal_slot;
+        job.fail_goal_type = g_host_outcome_fail_goal_type;
         queue_adv_job(std::move(job));
         H->log(M, SK_INFO, "adventure: leader failing mission (%s, lives=%u downed_mask=%02X seq=%u)",
                why, (unsigned)g_party_lives.lives_remaining, (unsigned)g_party_lives.downed_mask, e->seq);
@@ -1121,6 +1208,7 @@ static void reset_guest_run_state(void* pm, bool reset_journal, bool preserve_li
     g_local_bldg_deaths.clear();
     g_mirrored_bldg_deaths.clear();
     g_unpaired_hosts.reset();
+    g_spawned_missing.clear();
     if (!preserve_lives) {
         g_guest_respawn.reset();
         g_party_lives.reset();
@@ -1158,6 +1246,7 @@ static void reset_adventure_state(const char* why)
     g_proposal_dedup.reset();
     g_adv_jobs.clear();
     g_unpaired_hosts.reset();
+    g_spawned_missing.clear();
     g_guest_respawn.reset();
     g_party_lives.reset();
     g_leader_speed_idx = 0;
@@ -1823,7 +1912,8 @@ static void __cdecl h_DestroyCollectedItem(void* obj, void* spatial)
         o_DestroyCollectedItem(obj, spatial);
 }
 
-// BUG-1880: Match living partner captain puppets for authored player-team behavior targets on the run leader.
+// BUG-1880 / P1-44: Match living partner captain puppets for authored player-team (kind 1) and
+// "The Captain" (kind 8) behavior targets across Attack, Trigger, Retaliate, and Follow/Flee/Socialize.
 static bool SK_CDECL h_MatchesBehaviorTarget(void* candidate, const void* target)
 {
     const uintptr_t caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
@@ -1832,34 +1922,45 @@ static bool SK_CDECL h_MatchesBehaviorTarget(void* candidate, const void* target
         return native_res;
     if (!in_scenario() || !host_ai_targets_partners() || !candidate || !target)
         return false;
-    if (caller != g_match_ret[0] && caller != g_match_ret[1] && caller != g_match_ret[2] && caller != g_match_ret[3])
+    bool caller_ok = false;
+    for (uintptr_t r : g_match_ret) {
+        if (r && caller == r) {
+            caller_ok = true;
+            break;
+        }
+    }
+    if (!caller_ok)
         return false;
     if (!skg::readable(target, 8))
         return false;
     const auto* twords = static_cast<const uint32_t*>(target);
-    if (twords[0] != 1u)
+    const uint32_t kind = twords[0];
+    if (kind != 1u && kind != 8u)
         return false;
     if (!game::is_puppet(candidate) || !game::listed(candidate) || !skg::readable(candidate, game::kDeadOff + 1) ||
         game::is_dead(candidate))
         return false;
+    bool downed = false;
     if (C.sess && C.puppet_of) {
         const uint8_t me = my_id();
         for (const auto& p : C.sess->players()) {
             if (p.id != me && C.puppet_of(p.id) == candidate) {
-                if (g_party_lives.is_downed(p.id))
-                    return false;
+                downed = g_party_lives.is_downed(p.id);
                 break;
             }
         }
     }
-    void* av = game::avatar();
-    if (!av || !skg::readable(av, 4))
-        return false;
-    uintptr_t av_vt = *(const uintptr_t*)av;
-    if (!av_vt || !skg::readable(reinterpret_cast<const void*>(av_vt + 0x4Cu), 4))
-        return false;
-    const uint32_t target_id = twords[1];
-    if (game::political_id(av) != target_id)
+    uint32_t avatar_pol = 0u;
+    if (kind == 1u) {
+        void* av = game::avatar();
+        if (!av || !skg::readable(av, 4))
+            return false;
+        uintptr_t av_vt = *(const uintptr_t*)av;
+        if (!av_vt || !skg::readable(reinterpret_cast<const void*>(av_vt + 0x4Cu), 4))
+            return false;
+        avatar_pol = game::political_id(av);
+    }
+    if (!should_match_partner_behavior_target(kind, twords[1], avatar_pol, true, downed))
         return false;
     g_target_matches++;
     return true;
@@ -2524,13 +2625,14 @@ static void SK_THISCALL h_CompleteAct(void* play)
     o_CompleteAct(play);
 }
 
-// BUG-2049: relay Talk-To story NPC speech dialog bubbles across GA teammates.
+// BUG-2049 / P1-47: relay Talk-To speech dialog bubbles for any listed scenario object
+// (creatures, buildings, vehicles, gates, props) across GA teammates.
 static void SK_CDECL h_ShowTalkBubble(void* npc)
 {
     if (o_ShowTalkBubble)
         o_ShowTalkBubble(npc);
     if (!game::on_main() || g_applying_talk || !g_hud_dialog_sync_fix || !play_full_enabled() || !connected() ||
-        !scenario_active_play() || !npc || !game::listed(npc, kCreatureNoun))
+        !scenario_active_play() || !npc || !game::listed(npc))
         return;
     wire::adventure::RunHeader hdr;
     if (!active_run_hdr(hdr))
@@ -2540,11 +2642,21 @@ static void SK_CDECL h_ShowTalkBubble(void* npc)
     if (!read_scenario_identity(npc, mh, cls))
         return;
     uint32_t hk = 0;
-    if (is_run_leader()) {
-        hk = game::object_serial(npc);
-    } else if (is_run_follower()) {
-        uint32_t ser = game::object_serial(npc);
-        hk = ser ? g_pairing.host_for_local(ser) : 0u;
+    if (game::listed(npc, kCreatureNoun)) {
+        if (is_run_leader()) {
+            hk = game::object_serial(npc);
+        } else if (is_run_follower()) {
+            uint32_t ser = game::object_serial(npc);
+            hk = ser ? g_pairing.host_for_local(ser) : 0u;
+        }
+    } else if (game::listed(npc, kVehicleNoun)) {
+        if (is_run_leader()) {
+            hk = game::object_serial(npc);
+        } else if (is_run_follower()) {
+            uint32_t ser = game::object_serial(npc);
+            auto it = ser ? g_vehicle_local_to_host.find(ser) : g_vehicle_local_to_host.end();
+            hk = (it != g_vehicle_local_to_host.end()) ? it->second : 0u;
+        }
     }
     if (!hk)
         hk = mh;
@@ -2573,6 +2685,27 @@ static void SK_THISCALL h_SetCurrentAct(void* play, int act, bool skip_setup)
         if (o_SetCurrentAct)
             o_SetCurrentAct(play, act, skip_setup);
         return;
+    }
+    // P1-46: Destroy any unregistered SpawnMissingActor creatures from other acts before SetCurrentAct
+    // rebuilds the act cast so spawner/overflow creatures never leak across act transitions.
+    if (in_scenario() && is_run_follower() && !g_spawned_missing.empty()) {
+        for (auto it = g_spawned_missing.begin(); it != g_spawned_missing.end();) {
+            void* c = game::live(it->ref);
+            if (!c) {
+                it = g_spawned_missing.erase(it);
+                continue;
+            }
+            if (should_prune_spawned_missing_for_act(it->act, act, it->registered_in_tab)) {
+                game::destroy_creature(c);
+                if (it->host_key != 0) {
+                    g_driven.erase(it->host_key);
+                    g_pairing.unpair_host(it->host_key);
+                }
+                it = g_spawned_missing.erase(it);
+                continue;
+            }
+            ++it;
+        }
     }
     // Despawn partner captain puppets from avatar_herd before SetCurrentAct rebuilds the scenario cast.
     // Leaving a co-op puppet inside avatar_herd across SetCurrentAct causes a pure virtual call (R6025)
@@ -2730,8 +2863,13 @@ static void SK_THISCALL h_SetState(void* play, int state)
         } else if (state == 5 || state == 6) {
             host_ensure_run(pm, act, state);
             if (const JournalEntry* e = g_host_journal.commit_outcome((uint8_t)state)) {
-                g_host_outcome_fail_reason =
-                    (state == 6 && skg::readable(pm, 0xB4)) ? skg::field<int32_t>(pm, 0xB0) : 0;
+                if (state == 6)
+                    capture_host_fail_details(pm);
+                else {
+                    g_host_outcome_fail_reason = 0;
+                    g_host_outcome_fail_goal_slot = -1;
+                    g_host_outcome_fail_goal_type = 0;
+                }
                 g_outcomes_sent++;
                 send_journal_entry(0, *e, true);
                 H->log(M, SK_INFO, "adventure: leader outcome=%u (seq=%u)", e->outcome_state, e->seq);
@@ -3278,16 +3416,28 @@ static void apply_prop_event_native(void* pm, const ext::PropEvent& ev)
         break;
     }
     case ext::PROP_PAD_FX: {
-        if (ev.actor_id == my_id() || !C.puppet_of || !o_ReactToPowerup)
+        if (ev.actor_id == my_id() || !C.puppet_of)
             return;
         void* pup = C.puppet_of(ev.actor_id);
         void* pad = find_scenario_object_near(ev.obj_id, ev.class_id, ev.pos);
-        if (pup && pad && game::creature_listed(pup)) {
+        if (pup && pad && game::creature_listed(pup) && !game::is_dead(pup)) {
             void* pw_a = game::cast(pad, kPowerupTypeA);
-            uint32_t pkind = (pw_a && skg::readable(pw_a, 0x3C)) ? skg::field<uint32_t>(pw_a, 0x38) : 0u;
-            if (pkind == 7u || pkind == 8u) {
+            uint32_t pkind = (pw_a && skg::readable(pw_a, 0x50)) ? skg::field<uint32_t>(pw_a, 0x38) : 0u;
+            if (pkind == 7u && o_ReactToPowerup) {
                 uint32_t contact_buf[16] = {};
                 o_ReactToPowerup(pad, pup, contact_buf);
+            } else if (pkind == 8u && a_FindTeleporterDest && a_TeleportCreature && a_GameDataScenarioObj) {
+                // P1-43: Never call o_ReactToPowerup for Teleporters (pkind 8) on partner puppets; ActivateTeleporter
+                // (EP1 0x00F23280) unconditionally teleports the local player's entire GetPosseMembers() list.
+                // Invoke FindTeleporterDest (0x00F211E0) + TeleportCreature (0x00F231D0, flag=0) on `pup` directly.
+                void* pwu = (uint8_t*)pw_a + 0x34;
+                void* sc = skg::thiscall<void*>(a_GameDataScenarioObj, pad);
+                if (sc && skg::readable(sc, 0x4C) && skg::readable(pwu, 0x1C) && skg::readable(pup, 0x600)) {
+                    float dest_pos[3] = {};
+                    float dest_orient[4] = {0.f, 0.f, 0.f, 1.f};
+                    if (skg::cdecl_call<bool>(a_FindTeleporterDest, pwu, dest_pos, dest_orient))
+                        skg::cdecl_call<void>(a_TeleportCreature, pwu, pup, dest_pos, dest_orient, (uint32_t)0);
+                }
             }
         }
         break;
@@ -3481,11 +3631,31 @@ static void apply_ability_fx_native(void* pm, const ext::AbilityFx& fx, uint8_t 
         void* target = find_creature_for_fx(fx.target_host_key, fx.class_id);
         if (!target && fx.ability_type != 0 && fx.ability_type != fx.target_host_key)
             target = find_creature_for_fx(fx.ability_type, fx.class_id);
-        if (target && game::listed(target, kCreatureNoun) && !game::is_dead(target) &&
-            skg::cdecl_call<bool>(a_CanShowTalkBubble, target)) {
-            callguard::Hold talk_guard(g_applying_talk);
-            o_ShowTalkBubble(target);
-            g_talk_bubbles_rx++;
+        if (!target && is_run_follower() && fx.target_host_key != 0) {
+            if (auto vit = g_paired_vehicles.find(fx.target_host_key); vit != g_paired_vehicles.end())
+                target = game::live(vit->second);
+        }
+        // P1-47: Fall back to non-creature scenario objects (buildings, vehicles, gates, props) near fx.dir.
+        if (!target) {
+            uint32_t obj_mh = fx.ability_type ? fx.ability_type : fx.target_host_key;
+            target = find_scenario_object_near(obj_mh, fx.class_id, fx.dir);
+            if (!target && fx.target_host_key != 0 && fx.target_host_key != obj_mh)
+                target = find_scenario_object_near(fx.target_host_key, fx.class_id, fx.dir);
+        }
+        if (target) {
+            const bool is_cre = game::listed(target, kCreatureNoun);
+            const bool is_any = is_cre || game::listed(target);
+            const bool cre_dead = is_cre ? game::is_dead(target) : false;
+            const bool obj_dest = is_any ? game::is_destroyed(target) : true;
+            uint32_t tmh = 0;
+            int32_t tcls = -1;
+            const bool has_id = is_any && read_scenario_identity(target, tmh, tcls);
+            if (talk_bubble_target_allowed(is_any, is_cre, cre_dead, obj_dest, has_id) &&
+                skg::cdecl_call<bool>(a_CanShowTalkBubble, target)) {
+                callguard::Hold talk_guard(g_applying_talk);
+                o_ShowTalkBubble(target);
+                g_talk_bubbles_rx++;
+            }
         }
         break;
     }
@@ -3935,6 +4105,51 @@ static void seed_driven_actor(uint32_t host_key, uint32_t marker_hash, int32_t c
     d.buf.push(ps, now);
 }
 
+// P1-46: Registers a marker-backed SpawnMissingActor object in cScenarioData::mTabA (+0x90) and
+// mTabB (+0xB0) when the marker's mTabB slot is vacant so CollectObjectsForClass (0x00F40BA0)
+// goal scans and SetCurrentAct (0x00F1EE70) visibility/cleanup passes see it natively.
+static bool register_spawned_marker_obj(void* data, void* mk, void* obj)
+{
+    if (!data || !mk || !obj || !a_FindMarkerObj || !a_MapObjToKeyOp || !a_MapKeyToObjOp || !a_IntrusivePtrAssign)
+        return false;
+    if (!skg::readable(data, 0xD0))
+        return false;
+    uint8_t* res = skg::field<uint8_t*>(data, 0x10);
+    if (!res || !skg::readable(res, 0x2C2C))
+        return false;
+    uint8_t* mb = skg::field<uint8_t*>(res, 0x2C10);
+    uint8_t* me = skg::field<uint8_t*>(res, 0x2C14);
+    if (!mb || !me || me < mb)
+        return false;
+    const uintptr_t mk_addr = reinterpret_cast<uintptr_t>(mk);
+    const uintptr_t mb_addr = reinterpret_cast<uintptr_t>(mb);
+    const uintptr_t me_addr = reinterpret_cast<uintptr_t>(me);
+    if (mk_addr < mb_addr + 4u || mk_addr + 0x22Cu > me_addr)
+        return false;
+    const uintptr_t rel = mk_addr - 4u - mb_addr;
+    if (rel % 0x238u != 0)
+        return false;
+    const uint32_t slot_idx = (uint32_t)(rel / 0x238u);
+    if (slot_idx >= 1024u || !skg::readable(reinterpret_cast<void*>(mk_addr - 4u), 0x238u))
+        return false;
+    if ((*(const uint32_t*)(mk_addr - 4u) & 0x80000000u) != 0)
+        return false;
+    auto* p_key = reinterpret_cast<uint32_t*>((uint8_t*)mk + 0x228);
+    const uint32_t prev_key = *p_key;
+    *p_key = slot_idx;
+    void* existing = skg::thiscall<void*>(a_FindMarkerObj, data, mk);
+    if (existing && game::listed(existing) && !game::is_destroyed(existing)) {
+        *p_key = prev_key;
+        return false;
+    }
+    void* obj_key = obj;
+    if (uint32_t* p_val = skg::thiscall<uint32_t*>(a_MapObjToKeyOp, (uint8_t*)data + 0x90, &obj_key))
+        *p_val = slot_idx;
+    if (void** p_slot = skg::thiscall<void**>(a_MapKeyToObjOp, (uint8_t*)data + 0xB0, &slot_idx))
+        skg::thiscall<void*>(a_IntrusivePtrAssign, p_slot, obj);
+    return true;
+}
+
 // Drains deferred GA Play native mutations outside D3D9 Present (BUG-1740).
 static void drain_adv_jobs_task(void*)
 {
@@ -3973,14 +4188,32 @@ static void drain_adv_jobs_task(void*)
         case AdvJobKind::ApplyOutcome:
             set_remote_time_pause(false);
             if (state == 3 && o_SetState) {
-                if (g_hud_dialog_sync_fix && job.outcome_state == 6u && job.has_fail_reason && a_SetFailReason)
-                    skg::thiscall<void>(a_SetFailReason, pm, job.fail_reason);
-                g_scenario_tearing_down = true;
-                callguard::Hold applying_outcome(g_adv_applying_outcome);
-                o_SetState(pm, (int)job.outcome_state);
+                if (g_hud_dialog_sync_fix && job.outcome_state == 6u && job.has_fail_reason &&
+                    outcome_uses_set_fail_mode(job.fail_reason) && a_SetFailMode) {
+                    // P1-45: PB::SetText (0x00F1B520) leaves ws54 blank for fail reasons 2 & 3; invoke
+                    // PB::SetMode (EP1 0x00F1B610), which sets f7c+0x0C, fills ws54/f_b0, and calls SetState(6).
+                    int32_t gslot = (job.fail_goal_slot >= 0 && job.fail_goal_slot <= (int32_t)wire::adventure::kMaxGoalSlot)
+                                        ? job.fail_goal_slot
+                                        : 0;
+                    uint8_t* gp = (job.fail_goal_slot >= 0) ? goal_slot_ptr(pm, (uint32_t)job.fail_goal_slot) : nullptr;
+                    alignas(4) uint8_t synth_goal[0x30] = {};
+                    if (!gp) {
+                        *(int32_t*)(synth_goal + 0x24) = job.fail_goal_type;
+                        gp = synth_goal;
+                    }
+                    g_scenario_tearing_down = true;
+                    callguard::Hold applying_outcome(g_adv_applying_outcome);
+                    skg::thiscall<void>(a_SetFailMode, pm, gslot, (void*)gp, job.fail_reason);
+                } else {
+                    if (g_hud_dialog_sync_fix && job.outcome_state == 6u && job.has_fail_reason && a_SetFailReason)
+                        skg::thiscall<void>(a_SetFailReason, pm, job.fail_reason);
+                    g_scenario_tearing_down = true;
+                    callguard::Hold applying_outcome(g_adv_applying_outcome);
+                    o_SetState(pm, (int)job.outcome_state);
+                }
                 g_outcomes_applied++;
-                H->log(M, SK_INFO, "adventure: applied run outcome=%u (leader=%d)", job.outcome_state,
-                       (int)is_run_leader());
+                H->log(M, SK_INFO, "adventure: applied run outcome=%u (leader=%d, reason=%d, goal_slot=%d)",
+                       job.outcome_state, (int)is_run_leader(), job.fail_reason, job.fail_goal_slot);
             }
             break;
         case AdvJobKind::PropEvent:
@@ -4034,19 +4267,22 @@ static void drain_adv_jobs_task(void*)
             uint32_t lid = game::object_serial(obj);
             if (!lid || game::is_dead(obj))
                 break;
+            // P1-46: Register marker-backed spawns in cScenarioData mTabA/mTabB when vacant, and track in per-act list.
+            bool registered_in_tab = register_spawned_marker_obj(data, mk, obj);
             game::place(obj, {pos[0], pos[1], pos[2]}, {rot[0], rot[1], rot[2], rot[3]});
             if (u.hp > 0.f && std::isfinite(u.hp))
                 game::set_health(obj, u.hp);
             g_pairing.force_pair(u.host_key, lid);
             g_unpaired_hosts.mark_paired(u.host_key);
             game::LiveRef ref = game::live_ref(obj, kCreatureNoun);
+            g_spawned_missing.push_back({act, u.host_key, ref, registered_in_tab});
             double now = H ? H->time_seconds() : g_now;
             seed_driven_actor(u.host_key, u.marker_hash, u.class_id, ref, pos, rot, u.vel, u.hp, u.max_hp, u.flags,
                               u.time_ms, now);
             g_missing_spawned++;
             H->log(M, SK_INFO,
-                   "adventure: spawned missing host creature host_key=%u local=%u class=%d marker=%08X pos=(%.1f %.1f %.1f)",
-                   u.host_key, lid, u.class_id, u.marker_hash, pos[0], pos[1], pos[2]);
+                   "adventure: spawned missing host creature host_key=%u local=%u class=%d marker=%08X reg=%d pos=(%.1f %.1f %.1f)",
+                   u.host_key, lid, u.class_id, u.marker_hash, (int)registered_in_tab, pos[0], pos[1], pos[2]);
             break;
         }
         case AdvJobKind::DestroyExtraCreature: {
@@ -4550,6 +4786,8 @@ static void guest_journal_tick(double now, void* pm, int32_t state, int32_t act)
             job.outcome_state = a.entry.outcome_state;
             job.fail_reason = g_guest_outcome_fail_reason;
             job.has_fail_reason = g_guest_has_fail_reason;
+            job.fail_goal_slot = g_guest_outcome_fail_goal_slot;
+            job.fail_goal_type = g_guest_outcome_fail_goal_type;
             queue_adv_job(std::move(job));
             break;
         }
@@ -4790,12 +5028,18 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
             return;
         if (msg.hdr.mission != m || msg.hdr.run_id != g_guest_journal.run_id)
             return;
-        if (g_hud_dialog_sync_fix && msg.state == 6u && r.left() >= 4) {
-            g_guest_outcome_fail_reason = (int32_t)r.u32();
-            g_guest_has_fail_reason = true;
+        if (g_hud_dialog_sync_fix) {
+            OutcomeFailDetail detail;
+            read_outcome_fail_tail(r, msg.state, detail);
+            g_guest_outcome_fail_reason = detail.fail_reason;
+            g_guest_has_fail_reason = detail.has_reason;
+            g_guest_outcome_fail_goal_slot = detail.has_goal ? detail.goal_slot : -1;
+            g_guest_outcome_fail_goal_type = detail.goal_type;
         } else {
             g_guest_outcome_fail_reason = 0;
             g_guest_has_fail_reason = false;
+            g_guest_outcome_fail_goal_slot = -1;
+            g_guest_outcome_fail_goal_type = 0;
         }
         g_guest_journal.host_state = msg.state;
         JournalEntry e;
@@ -5853,6 +6097,14 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_HoldObject = H->sym("SporeCoop::Creature_HoldObject");
     a_OpenGate = H->sym("SporeCoop::ScenarioPowerup_OpenGate");
     a_ScenarioPlayUnlink = H->rebase(kEp1ScenarioPlayUnlink);
+    a_FindTeleporterDest = H->rebase(kEp1FindTeleporterDest);
+    a_TeleportCreature = H->rebase(kEp1TeleportCreature);
+    a_GameDataScenarioObj = H->sym("SporeCoop::cGameData_ScenarioObject");
+    a_SetFailMode = H->rebase(kEp1ScenarioPlaySetFailMode);
+    a_FindMarkerObj = H->rebase(kEp1FindMarkerObj);
+    a_MapObjToKeyOp = H->rebase(kEp1MapObjToKeyOp);
+    a_MapKeyToObjOp = H->rebase(kEp1MapKeyToObjOp);
+    a_IntrusivePtrAssign = H->rebase(kEp1IntrusivePtrAssign);
     a_ApplyImpulse = H->sym("SporeCoop::cCreatureBase_ApplyImpulse");
     a_CreatureStun = H->sym("SporeCoop::CreatureStun");
     a_OnBefriend = H->sym("SporeCoop::ScenarioPlay_OnBefriend");
@@ -5906,10 +6158,14 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     if (uintptr_t a = H->sym("SporeCoop::GameTimeManager_SetSpeed"))
         H->hook_create(M, (void*)a, (void*)h_SetSpeed, (void**)&o_SetSpeed);
     if (uintptr_t a = H->sym("SporeCoop::MatchesBehaviorTarget")) {
-        g_match_ret[0] = H->rebase(0x00EC0CF5u);
-        g_match_ret[1] = H->rebase(0x00EC0F70u);
-        g_match_ret[2] = H->rebase(0x00EC0F8Fu);
-        g_match_ret[3] = H->rebase(0x00EC1032u);
+        g_match_ret[0] = H->rebase(0x00EC0CF5u); // 0x00EC0C90 case 1: nearby trigger
+        g_match_ret[1] = H->rebase(0x00EC0D49u); // 0x00EC0C90 case 2: attacked-by trigger (Retaliate precondition)
+        g_match_ret[2] = H->rebase(0x00EC0E92u); // 0x00EC0C90 case 5: alert-range trigger
+        g_match_ret[3] = H->rebase(0x00EC0F70u); // 0x00EC0F00 Attack: attacker trigger
+        g_match_ret[4] = H->rebase(0x00EC0F8Fu); // 0x00EC0F00 Attack: attacker target
+        g_match_ret[5] = H->rebase(0x00EC1032u); // 0x00EC0F00 Attack: nearby target
+        g_match_ret[6] = H->rebase(0x00EC14F7u); // 0x00EC1490 Retaliate (decomp FUN_00ec1500)
+        g_match_ret[7] = H->rebase(0x00EC16BAu); // 0x00EC1600 Follow/Flee/Socialize (decomp FUN_00ec1670)
         H->hook_create(M, (void*)a, (void*)h_MatchesBehaviorTarget, (void**)&o_MatchesBehaviorTarget);
     }
     if (uintptr_t a = H->sym("SporeCoop::ExplosionDelayExpiry"))

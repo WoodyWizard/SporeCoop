@@ -73,6 +73,8 @@ constexpr double kNoticeThrottleSec = 1.5;
 // ---------------- Trampolines & Function Addresses ----------------
 typedef void*(SK_THISCALL* CreateMarker_t)(void* data, int class_id, const float* pos, const float* rot, float scale);
 typedef void*(SK_THISCALL* CloneMarker_t)(void* data, void* src_marker);
+typedef bool(SK_THISCALL* CanPlaceClass_t)(void* data, int class_id);
+typedef bool(SK_THISCALL* CanCloneObject_t)(void* data, void* obj);
 typedef void(SK_THISCALL* DeleteMarker_t)(void* data, void* marker);
 typedef void(SK_THISCALL* SyncMarkerTransform_t)(void* data, void* marker, bool snap);
 typedef int(SK_THISCALL* AddAct_t)(void* data, int insert_index);
@@ -88,6 +90,8 @@ typedef void(SK_THISCALL* SwitchToPlayMode_t)(void* sm, uint32_t arg1);
 
 static CreateMarker_t o_CreateMarker;
 static CloneMarker_t o_CloneMarker;
+static CanPlaceClass_t o_CanPlaceClass;
+static CanCloneObject_t o_CanCloneObject;
 static DeleteMarker_t o_DeleteMarker;
 static SyncMarkerTransform_t o_SyncMarkerTransform;
 static AddAct_t o_AddAct;
@@ -119,6 +123,15 @@ static uintptr_t a_EditHistorySingleton;
 // cdecl void() plain ret (0xF3BF7B): when [0x016065F8]==0, clears & Releases [0x016065FC] and restores [0x016065F8]=1.
 constexpr uintptr_t kEp1CancelHistoryEntry = 0x00F3BF50u;
 static uintptr_t a_CancelHistory;
+// P2-08: Verified EP1 SporeApp.exe (dc04aee5) UI complexity / placement / clone gates:
+// CanPlaceClass (0x00F3EB30, decomp F3EC90 delta -0x160): thiscall bool(cScenarioData*, int class_id) ret 4 (0xF3EB42/0xF3EB47),
+// called by UI::ApplyPlacement (0x00F0067C), Paste/Duplicate (0x00F003E8), and Palette tooltip (0x00ECFE6D).
+// CanCloneObject (0x00F40D40): thiscall bool(cScenarioData*, cGameData* obj) ret 4 (0xF40D63/0xF40D68),
+// called by UI::CanCloneObject (0x00EFC585) before Alt+drag CloneMarker in UI::ApplyPlacementEx (0x00F00888).
+constexpr uintptr_t kEp1CanPlaceClass = 0x00F3EB30u;
+constexpr uintptr_t kEp1CanCloneObject = 0x00F40D40u;
+constexpr uintptr_t kEp1CanPlacePaletteRet = 0x00ECFE72u;
+static uintptr_t a_CanPlacePaletteRet;
 // BUG-1671 verified GOG 2024 serialization & scene rebuild addresses
 static uintptr_t a_TerraformWriteProps;
 static uintptr_t a_TerraformLoadProps;
@@ -598,17 +611,19 @@ static size_t native_occupied_marker_slots(void* data, size_t* out_limit = nullp
     return occupied;
 }
 
-static bool marker_pool_at_limit(void* data, const char* where)
+static bool marker_pool_at_limit(void* data, const char* where, bool quiet = false)
 {
     size_t limit = wire::adv_editor::kMaxMarkers;
     size_t occupied = native_occupied_marker_slots(data, &limit);
     if (occupied >= limit) {
-        if (H)
-            H->log(M, SK_WARN,
-                   "adv_editor: refusing %s at native marker pool limit (%zu/%zu; BUG-1880 prevents pool reallocation AV)",
-                   where, occupied, limit);
-        throttled_feed(i18n::tr("Adventure Editor: marker limit reached (1024)",
-                                "Редактор приключений: достигнут лимит объектов (1024)"));
+        if (!quiet) {
+            if (H)
+                H->log(M, SK_WARN,
+                       "adv_editor: refusing %s at native marker pool limit (%zu/%zu; BUG-1880 prevents pool reallocation AV)",
+                       where, occupied, limit);
+            throttled_feed(i18n::tr("Adventure Editor: marker limit reached (1024)",
+                                    "Редактор приключений: достигнут лимит объектов (1024)"));
+        }
         return true;
     }
     return false;
@@ -2084,12 +2099,40 @@ static bool hooks_active()
            (is_ed_leader() ? g_host.active() : g_guest.synced);
 }
 
+// P2-08: Gate marker pool limit at UI placement/clone entry instead of returning nullptr from
+// CreateMarker/CloneMarker (whose callers dereference 0x00000228 inside FindMarkerObj 0x00F3D620).
+static bool SK_THISCALL h_CanPlaceClass(void* data, int class_id)
+{
+    const uintptr_t caller = reinterpret_cast<uintptr_t>(__builtin_return_address(0));
+    if (game::on_main() && hooks_active()) {
+        size_t limit = wire::adv_editor::kMaxMarkers;
+        size_t occupied = native_occupied_marker_slots(data, &limit);
+        if (!can_enter_marker_placement(true, class_id, occupied, limit)) {
+            const bool quiet = (a_CanPlacePaletteRet != 0 && caller == a_CanPlacePaletteRet);
+            (void)marker_pool_at_limit(data, "CanPlaceClass", quiet);
+            return false;
+        }
+    }
+    return o_CanPlaceClass ? o_CanPlaceClass(data, class_id) : false;
+}
+
+static bool SK_THISCALL h_CanCloneObject(void* data, void* obj)
+{
+    if (game::on_main() && hooks_active()) {
+        size_t limit = wire::adv_editor::kMaxMarkers;
+        size_t occupied = native_occupied_marker_slots(data, &limit);
+        if (!can_enter_marker_clone(true, occupied, limit)) {
+            (void)marker_pool_at_limit(data, "CanCloneObject", false);
+            return false;
+        }
+    }
+    return o_CanCloneObject ? o_CanCloneObject(data, obj) : false;
+}
+
 static void* SK_THISCALL h_CreateMarker(void* data, int class_id, const float* pos, const float* rot, float scale)
 {
     if (!hooks_active())
         return o_CreateMarker(data, class_id, pos, rot, scale);
-    if (marker_pool_at_limit(data, "CreateMarker"))
-        return nullptr;
 
     void* created = nullptr;
     {
@@ -2135,8 +2178,6 @@ static void* SK_THISCALL h_CloneMarker(void* data, void* src_marker)
 {
     if (!hooks_active())
         return o_CloneMarker(data, src_marker);
-    if (marker_pool_at_limit(data, "CloneMarker"))
-        return nullptr;
 
     void* created = nullptr;
     {
@@ -3380,6 +3421,7 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_CanSave = H->sym("SporeCoop::ScenarioData_CanSave");
     a_EditHistorySingleton = H->sym("SporeCoop::ScenarioEditHistory_Singleton");
     a_CancelHistory = H->rebase(kEp1CancelHistoryEntry);
+    a_CanPlacePaletteRet = H->rebase(kEp1CanPlacePaletteRet);
 
     a_TerraformWriteProps = H->sym("SporeCoop::ScenarioTerraform_WriteProps");
     a_TerraformLoadProps = H->sym("SporeCoop::ScenarioTerraform_LoadProps");
@@ -3404,6 +3446,10 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_UpdateModels = H->sym("SporeCoop::GameNounManager_UpdateModels");
     a_AppMessageMgrGet = H->sym("SporeCoop::App_MessageManager_Get");
 
+    if (uintptr_t a = H->rebase(kEp1CanPlaceClass))
+        H->hook_create(M, (void*)a, (void*)h_CanPlaceClass, (void**)&o_CanPlaceClass);
+    if (uintptr_t a = H->rebase(kEp1CanCloneObject))
+        H->hook_create(M, (void*)a, (void*)h_CanCloneObject, (void**)&o_CanCloneObject);
     if (uintptr_t a = H->sym("SporeCoop::ScenarioData_CreateMarker"))
         H->hook_create(M, (void*)a, (void*)h_CreateMarker, (void**)&o_CreateMarker);
     if (uintptr_t a = H->sym("SporeCoop::ScenarioData_CloneMarker"))
