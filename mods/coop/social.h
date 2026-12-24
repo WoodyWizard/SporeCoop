@@ -47,6 +47,8 @@ bool drop_social_hit(uint16_t proxy_id);
 bool suppress_proxy_anim(uint16_t proxy_id, double now);
 // host (BUG-1842/1843): true when c is actively engaged in a guest social game (pause native AI)
 bool is_guest_social_npc(void* c);
+// guest (P1-14): true when c is the proxy currently engaged in this guest's active social game
+bool is_guest_engaged_proxy(void* c);
 // host (BUG-1843): true when host avatar is currently socializing with c (keep mpAvatar on host)
 bool host_is_socializing_with(void* c, double now);
 // guest (BUG-1842 / BUG-1990): send early pre-engage hold to host when clicking a wild proxy in social stance,

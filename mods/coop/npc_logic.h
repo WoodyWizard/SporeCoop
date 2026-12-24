@@ -249,6 +249,23 @@ inline bool away_packmate_confirmed_dead(bool listed, bool is_dead, float health
     return listed && (is_dead || !std::isfinite(health) || health <= 0.f);
 }
 
+// P1-18: Cone-splash damage (ApplyAttackEffect case 3, EP1 0x00C20390) invokes TakeDamage with
+// damageType == 2 (kMelee) and pAttacker == nullptr while h_AttackTarget holds player_rules::hit_attacker().
+inline bool should_substitute_hit_attacker(const void* attacker, int damage_type, const void* hit_attacker,
+                                           const void* victim)
+{
+    return attacker == nullptr && damage_type == 2 && hit_attacker != nullptr && hit_attacker != victim;
+}
+
+// P1-19: Spit / Poison DoT (FUN_00c0ccc0, damageType == 7) passes a non-null attacker with ability == 0
+// from cAgentOrderManager::Tick and must bypass melee sneak/distance/unspawned-melee drops.
+constexpr int kDamageTypePoisonDot = 7;
+
+inline bool should_apply_melee_distance_checks(bool has_dot_src, int damage_type)
+{
+    return !has_dot_src && damage_type != kDamageTypePoisonDot;
+}
+
 inline bool pack_should_freeze_missing_owner(double now, double last_live_at)
 {
     return !std::isfinite(now) || !std::isfinite(last_live_at) || last_live_at <= 0.0 ||

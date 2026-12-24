@@ -18,6 +18,31 @@
 #pragma once
 
 #include <cstdint>
+
+namespace player_rules {
+
+// P1-20: Roar/Siren avatar check must test avatar-only bit 0x200 (not mLoco::IsPlayerOwned vt[0x58] = 0x300
+// which also matches packmates 0x100 and wrongly spared War rival packmates).
+inline bool roar_skip_by_avatar_flag(uint32_t creature_flags)
+{
+    return (creature_flags & 0x200u) != 0u;
+}
+
+// P1-20: Shared Roar / Siren Song target exclusion filter for Host roar_one and Guest siren_on_guest.
+inline bool roar_should_skip_target(bool rivals_active, uint8_t caster, uint8_t target_owner, bool target_is_avatar,
+                                    bool target_is_together_pack_or_home, bool allow_pvp)
+{
+    if (target_is_avatar)
+        return true;
+    if (!rivals_active)
+        return target_is_together_pack_or_home;
+    return target_owner != 255u && (target_owner == caster || !allow_pvp);
+}
+
+} // namespace player_rules
+
+#ifndef PLAYER_RULES_PURE_HELPERS_ONLY
+
 #include <functional>
 #include <string>
 
@@ -42,6 +67,7 @@ std::string status();
 void tick(double now); // once a frame: the host's drama UFOs to the guests, their mirrors on a guest (BUG-0558)
 bool air_hit_now(); // host: inside a melee hit on an airborne partner's puppet: carry no damage to the partner (BUG-0555)
 uint32_t hit_ability_type(); // the ability type (+8) of the creature ability hit running now, 0 none (BUG-0555)
+void* hit_attacker();        // P1-18: the attacker of the CreatureAttackTarget call running now, or nullptr
 // guest, MSG_DAMAGE: the hit of a melee ability from an NPC 1 m or more away while the own creature is in the air (BUG-0555)
 bool guest_drops_air_hit(void* avatar, void* attacker, uint32_t ability);
 // BUG-1282: host: its game started a meteor strike or a rain storm (drama.cpp): K_DRAMA to every guest
@@ -54,3 +80,5 @@ bool in_throw_contact();
 void send_pack_cmd(uint32_t lo, uint32_t hi, uint16_t target_npc = 0xFFFF, uint8_t target_player = 0xFF);
 
 } // namespace player_rules
+
+#endif // PLAYER_RULES_PURE_HELPERS_ONLY

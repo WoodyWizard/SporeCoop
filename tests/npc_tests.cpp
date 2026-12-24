@@ -27,6 +27,8 @@
 #include "party_difficulty_logic.h"
 #include "social_logic.h"
 #include "editor_depth_logic.h"
+#define PLAYER_RULES_PURE_HELPERS_ONLY
+#include "player_rules.h"
 
 static int g_fail = 0;
 #define CHECK(c)                                                         \
@@ -1362,6 +1364,41 @@ int main(int argc, char** argv)
     CHECK(npc_logic::pack_tether_action(90.f) == npc_logic::PackTether::WalkPull);
     CHECK(npc_logic::pack_tether_action(91.f) == npc_logic::PackTether::Teleport);
     CHECK(npc_logic::pack_tether_action(-5.f) == npc_logic::PackTether::None);
+    // P1-18: Cone-splash null attacker recovery (type == 2 -> substitute hit_attacker unless self)
+    {
+        int a = 1, b = 2, c = 3;
+        CHECK(npc_logic::should_substitute_hit_attacker(nullptr, 2, &a, &b));
+        CHECK(!npc_logic::should_substitute_hit_attacker(&c, 2, &a, &b));       // explicit attacker kept
+        CHECK(!npc_logic::should_substitute_hit_attacker(nullptr, 6, &a, &b));  // thrown rock uses throw_hit
+        CHECK(!npc_logic::should_substitute_hit_attacker(nullptr, 7, &a, &b));  // poison DoT not type 2
+        CHECK(!npc_logic::should_substitute_hit_attacker(nullptr, 2, nullptr, &b));
+        CHECK(!npc_logic::should_substitute_hit_attacker(nullptr, 2, &b, &b));  // never self-attribute
+    }
+    // P1-19: Spit / Poison DoT (damageType == 7) exempt from melee sneak/distance/unspawned-melee checks
+    {
+        CHECK(npc_logic::should_apply_melee_distance_checks(false, 2));
+        CHECK(!npc_logic::should_apply_melee_distance_checks(true, 2));
+        CHECK(!npc_logic::should_apply_melee_distance_checks(false, npc_logic::kDamageTypePoisonDot));
+        CHECK(!npc_logic::should_apply_melee_distance_checks(true, npc_logic::kDamageTypePoisonDot));
+    }
+    // P1-20: Roar / Siren avatar-only flag (0x200, not 0x100 pack) and Together/Rivals exclusion rules
+    {
+        CHECK(player_rules::roar_skip_by_avatar_flag(0x200u));
+        CHECK(player_rules::roar_skip_by_avatar_flag(0x300u));
+        CHECK(!player_rules::roar_skip_by_avatar_flag(0x100u)); // packmate bit alone is NOT avatar
+        CHECK(!player_rules::roar_skip_by_avatar_flag(0x000u));
+
+        // Together mode: skip avatar and Together pack/home, allow wild NPCs
+        CHECK(player_rules::roar_should_skip_target(false, 0, 255, true, false, false));
+        CHECK(player_rules::roar_should_skip_target(false, 0, 255, false, true, false));
+        CHECK(!player_rules::roar_should_skip_target(false, 0, 255, false, false, false));
+
+        // Creature Rivals: skip own pack/family and non-War rival pack/family, ALLOW War rival pack/family & wild NPCs
+        CHECK(player_rules::roar_should_skip_target(true, 0, 0, false, false, true));   // own pack/family
+        CHECK(player_rules::roar_should_skip_target(true, 0, 1, false, false, false));  // Neutral/Allied rival
+        CHECK(!player_rules::roar_should_skip_target(true, 0, 1, false, false, true));  // War rival pack/family affected
+        CHECK(!player_rules::roar_should_skip_target(true, 0, 255, false, false, false)); // wild NPC affected
+    }
     printf(g_fail ? "npc tests: %d FAILED\n" : "npc tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

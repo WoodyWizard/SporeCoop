@@ -5,6 +5,29 @@
 #pragma once
 
 #include <cstdint>
+
+namespace creature_rivals {
+
+// P1-11: Never strip the local player's active mpAvatarHerd (on Host OR Guest) back to a displaced wild
+// species/brain range during save_start() / restore_nest_herd().
+inline bool should_strip_rival_herd_on_save(bool is_avatar_herd)
+{
+    return !is_avatar_herd;
+}
+
+// P1-12: In Creature Rivals, a player-owned nest is friendly (healing / safe-nest audio / beacon) strictly for
+// its own player or an Allied (non-War) rival, never for a Neutral or War rival (even if sharing species).
+inline bool is_friendly_player_nest(uint8_t me, uint8_t nest_owner, bool allied, bool at_war)
+{
+    if (nest_owner == me)
+        return true;
+    return allied && !at_war;
+}
+
+} // namespace creature_rivals
+
+#ifndef CREATURE_RIVALS_PURE_HELPERS_ONLY
+
 #include <functional>
 #include <string>
 #include <vector>
@@ -62,3 +85,5 @@ int command(void*, int argc, const char* const* argv, SkOut* out);
 std::string status_summary();
 
 } // namespace creature_rivals
+
+#endif // CREATURE_RIVALS_PURE_HELPERS_ONLY

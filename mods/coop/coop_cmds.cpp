@@ -1142,7 +1142,7 @@ int c_team(void*, int argc, const char* const* argv, SkOut* out)
         return 1;
     }
     if (argc > 1 && !strcmp(argv[1], "die") && local_now() && g_mode == modes::kCreature) { // tests: a lethal hit
-        game::apply_damage(local_now(), 1e6f, 0, nullptr); // the game's damage path (death, caption, respawn)
+        game::apply_damage(local_now(), 1e6f, 2, nullptr); // P1-17: kMelee (2), not kExplosive (0)
         SAY("lethal hit applied");
         return 0;
     }

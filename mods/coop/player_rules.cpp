@@ -27,6 +27,8 @@
 #include "revive.h"
 #include "rivals.h"
 #include "settings.h"
+#include "social.h"
+#include "social_logic.h"
 #include "sporekit_game.hpp"
 #include "tribe_logic.h"
 
@@ -270,6 +272,7 @@ static bool ranged_type(uint32_t t) { return t == 0x20 || t == 0x3D || t == 0x42
 static void* g_hit_attacker = nullptr;
 static uint32_t g_hit_idx = 0; // its ability index
 static void* g_hit_attacker_fwd() { return g_hit_attacker; }
+void* hit_attacker() { return g_hit_attacker; }
 
 static bool hit_body(void* attacker, void* target, uint32_t idx, uint32_t a4);
 static void spit_after_hit(void* attacker, void* victim, uint32_t idx); // BUG-0641 (below)
@@ -571,6 +574,13 @@ static void proxy_siren_tick(double now)
             it = g_proxy_siren.erase(it);
             continue;
         }
+        // P1-14: Pause Siren Song expiration on Guest while actively socializing with this proxy.
+        if (!game::is_dead(px) && social::is_guest_engaged_proxy(px)) {
+            if (it->expires_at < now + 1.0)
+                it->expires_at = now + 1.0;
+            ++it;
+            continue;
+        }
         if (now >= it->expires_at || game::is_dead(px)) {
             clear_siren_goal(px);
             it = g_proxy_siren.erase(it);
@@ -621,9 +631,13 @@ static void siren_on_guest(uint8_t caster, float range, float secs, const net::V
         net::Vec3 at;
         float range, secs;
         uint32_t roarer_sp;
+        uint8_t caster;
+        uint8_t my_id;
+        bool crivals;
         double expires_at;
         uint32_t hit;
-    } q{at, range, secs, roarer_sp, H->time_seconds() + std::clamp(secs, 1.f, 120.f), 0};
+    } q{at, range, secs, roarer_sp, caster, own_id_early(), creature_rivals::active(),
+        H->time_seconds() + std::clamp(secs, 1.f, 120.f), 0};
     game::for_each_object(
         [](void* o, uint32_t noun, void* u) {
             auto* q = (Q*)u;
@@ -631,6 +645,25 @@ static void siren_on_guest(uint8_t caster, float range, float secs, const net::V
             if (noun != kCreatureNoun || !npc::is_proxy(o) || !game::creature_listed(o) || !skg::readable(t, 0xB60))
                 return true;
             if (t[0xB5E] || skg::thiscall<bool>(a_IsEpic, t))
+                return true;
+            // P1-20: Apply Together-pack and Creature Rivals peace/own-family exclusions on Guest Siren Song.
+            const bool is_av = roar_skip_by_avatar_flag(*(const uint32_t*)(t + game::kFlagsOff));
+            const int pxid = npc::proxy_id(o);
+            const bool together_pack_or_home =
+                !q->crivals &&
+                ((game::avatar_herd() && game::herd_of(o) == game::avatar_herd()) || game::pack_member(o) ||
+                 (pxid >= 0 && npc::pack_owner_of((uint16_t)pxid) != social_logic::kNoOwner));
+            uint8_t owner = 255u;
+            bool allow_pvp = false;
+            if (q->crivals) {
+                const uint8_t po = npc::pack_owner_of_creature(o);
+                owner = (po < rivals::kMaxPlayers) ? po : creature_rivals::creature_family_owner(o);
+                if (owner == 255u && game::avatar_herd() && game::herd_of(o) == game::avatar_herd())
+                    owner = q->my_id;
+                if (owner < rivals::kMaxPlayers)
+                    allow_pvp = creature_rivals::allow_pvp_damage(q->caster, owner, true);
+            }
+            if (roar_should_skip_target(q->crivals, q->caster, owner, is_av, together_pack_or_home, allow_pvp))
                 return true;
             if (q->roarer_sp && *(uint32_t*)(t + 0xB20) == q->roarer_sp)
                 return true;
@@ -688,11 +721,27 @@ static int ability_index(void* c, uint32_t type)
     return -1;
 }
 
+struct RoarQ {
+    void* roarer;
+    uint8_t from;
+    uint32_t type;
+    net::Vec3 at;
+    float range, secs;
+    uint32_t hit;
+};
+static bool roar_one(void* o, uint32_t noun, void* u);
+
 static int __cdecl h_AbilityTick(void* c, int a2, int a3, int a4, int a5, uint32_t* st)
 {
     if (c && c == game::avatar() && revive::down())
         return 0; // BUG-1685: block special abilities while knocked out
     bool track_guest_siren = false;
+    bool host_rivals_filter = false;
+    bool guest_rivals_filter = false;
+    uint8_t* filter_ab = nullptr;
+    uint32_t filter_abt = 0;
+    float filter_range = 0.f, filter_secs = 0.f;
+    net::Vec3 filter_at{};
     float guest_siren_range = 0.f, guest_siren_secs = 0.f;
     net::Vec3 guest_siren_at{};
     if (c && st && st[1] == 0 && c == game::avatar() && game::in_creature_stage()) {
@@ -701,6 +750,29 @@ static int __cdecl h_AbilityTick(void* c, int a2, int a3, int a4, int a5, uint32
         if (is_host() && abt == 0x33 && drama::flock_active()) {
             // GD-52 (BUG-1808): inform Host when the single shared Summon Flock event is already active ("none idle").
             notify_flock_busy();
+        }
+        // P1-20: In Creature Rivals, suppress o_AbilityTick's unfiltered target loop (0x00D8E906) on Host and Guest
+        // while keeping native cooldown/animation/wave/state setup intact, then run roar_one / siren_on_guest instead.
+        if (creature_rivals::active() && ab && (abt == kRoar || abt == kSirenSong) && !IsBadWritePtr(ab + 8, 4)) {
+            float range = *(float*)(ab + 0xA8) + *(float*)(ab + 0xF4), secs = *(float*)(ab + 0xA0);
+            if (std::isfinite(range) && range > 0.f && range <= 100.f &&
+                std::isfinite(secs) && secs > 0.f && secs <= 120.f) {
+                if (is_host() && a_PostStim && a_GoalStart && a_StimClear && a_GoalFind && a_GoalEnd && a_IsEpic) {
+                    host_rivals_filter = true;
+                    filter_ab = ab;
+                    filter_abt = abt;
+                    filter_range = range;
+                    filter_secs = secs;
+                    filter_at = game::position(c);
+                } else if (is_guest() && a_GoalStart && a_GoalFind && a_GoalEnd && a_IsEpic) {
+                    guest_rivals_filter = true;
+                    filter_ab = ab;
+                    filter_abt = abt;
+                    filter_range = range;
+                    filter_secs = secs;
+                    filter_at = game::position(c);
+                }
+            }
         }
         // BUG-1860: relay Host Siren Song (0x32) to Guests so Guests apply timed BT goal (2, 1) on nearby proxies.
         if (is_host() && abt == kSirenSong && C.sess) {
@@ -740,7 +812,7 @@ static int __cdecl h_AbilityTick(void* c, int a2, int a3, int a4, int a5, uint32
                 C.sess->send_reliable_to(0, net::MSG_PLAYER_RULE, w);
                 g_roar_sent++;
                 g_roar_last_type = abt;
-                if (abt == kSirenSong) {
+                if (abt == kSirenSong && !guest_rivals_filter) {
                     track_guest_siren = true;
                     guest_siren_range = range;
                     guest_siren_secs = secs;
@@ -749,7 +821,23 @@ static int __cdecl h_AbilityTick(void* c, int a2, int a3, int a4, int a5, uint32
             }
         }
     }
-    int r = o_AbilityTick(c, a2, a3, a4, a5, st);
+    int r = 0;
+    if ((host_rivals_filter || guest_rivals_filter) && filter_ab) {
+        *(uint32_t*)(filter_ab + 8) = 0u;
+        r = o_AbilityTick(c, a2, a3, a4, a5, st);
+        *(uint32_t*)(filter_ab + 8) = filter_abt;
+        if (host_rivals_filter) {
+            RoarQ q{c, 0u, filter_abt, filter_at, filter_range, filter_secs, 0};
+            game::for_each_object(roar_one, &q);
+            g_roar_played++;
+            g_roar_hit += q.hit;
+            g_roar_last_type = filter_abt;
+        } else if (guest_rivals_filter && filter_abt == kSirenSong) {
+            siren_on_guest(own_id_early(), filter_range, filter_secs, &filter_at);
+        }
+    } else {
+        r = o_AbilityTick(c, a2, a3, a4, a5, st);
+    }
     // BUG-1860: record any AI-less proxies that just received BT goal (2, 1) from local Guest Siren Song
     // so proxy_siren_tick clears the FLT_MAX goal after `secs` expires.
     if (track_guest_siren)
@@ -757,38 +845,35 @@ static int __cdecl h_AbilityTick(void* c, int a2, int a3, int a4, int a5, uint32
     return r;
 }
 
-struct RoarQ {
-    void* roarer;
-    uint8_t from;
-    uint32_t type;
-    net::Vec3 at;
-    float range, secs;
-    uint32_t hit;
-};
-
 static bool roar_one(void* o, uint32_t noun, void* u)
 {
     auto* q = (RoarQ*)u;
     uint8_t* t = (uint8_t*)o;
-    if (noun != kCreatureNoun || o == q->roarer || !game::object_alive(o) || !skg::readable(t, 0xB60))
+    if (noun != kCreatureNoun || o == q->roarer || game::is_puppet(o) || !game::object_alive(o) ||
+        !skg::readable(t, 0xB60))
         return true;
-    // the node's filter (0xD8EBCA..0xD8EC0A): not the avatar, alive, another species, not epic
-    if (skg::vcall<bool>(t + 0xC0, 0x58 / 4) || t[0xB5E] || skg::thiscall<bool>(a_IsEpic, t))
+    // P1-20: Check avatar-only flag 0x200 (not mLoco::IsPlayerOwned vt[0x58] = 0x300, which also matches
+    // packmates 0x100 and wrongly exempted War rival packmates), plus adult/non-epic checks.
+    const bool is_av = roar_skip_by_avatar_flag(*(const uint32_t*)(t + game::kFlagsOff));
+    if (is_av || t[0xB5E] || skg::thiscall<bool>(a_IsEpic, t))
         return true;
-    // BUG-1680: in Together mode (own species), skip Host's home nestmates and shared pack members.
-    if (!creature_rivals::active()) {
-        if ((game::avatar_herd() && game::herd_of(o) == game::avatar_herd()) || game::pack_member(o))
-            return true;
-    } else {
+    const bool crivals = creature_rivals::active();
+    const bool together_pack_or_home =
+        !crivals && ((game::avatar_herd() && game::herd_of(o) == game::avatar_herd()) || game::pack_member(o));
+    uint8_t owner = 255u;
+    bool allow_pvp = false;
+    if (crivals) {
         // BUG-1773 (EARLY-14 / DESIGN-10): in Creature Rivals, skip the caller's own AND any non-hostile
         // (Neutral / Allied) rival's home family herd and recruited pack members.
-        uint8_t po = npc::pack_owner_of_creature(o);
-        uint8_t owner = (po < rivals::kMaxPlayers) ? po : creature_rivals::creature_family_owner(o);
-        if (owner == 255 && game::avatar_herd() && game::herd_of(o) == game::avatar_herd())
-            owner = 0;
-        if (owner != 255 && (owner == q->from || !creature_rivals::allow_pvp_damage(q->from, owner, true)))
-            return true;
+        const uint8_t po = npc::pack_owner_of_creature(o);
+        owner = (po < rivals::kMaxPlayers) ? po : creature_rivals::creature_family_owner(o);
+        if (owner == 255u && game::avatar_herd() && game::herd_of(o) == game::avatar_herd())
+            owner = 0u;
+        if (owner < rivals::kMaxPlayers)
+            allow_pvp = creature_rivals::allow_pvp_damage(q->from, owner, true);
     }
+    if (roar_should_skip_target(crivals, q->from, owner, is_av, together_pack_or_home, allow_pvp))
+        return true;
     uint32_t roarer_sp = *(uint32_t*)((uint8_t*)q->roarer + 0xB20);
     if (*(uint32_t*)(t + 0xB20) == roarer_sp)
         return true;

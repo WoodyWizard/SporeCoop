@@ -581,29 +581,26 @@ void play_hurt_feedback(uint8_t* victim, uint32_t attacker_idx, uint32_t attacke
     dur = std::clamp(dur, 0.0f, 5.0f);
     const uint32_t victim_idx = F<uint32_t>(victim, 0);
     const uint32_t att_idx = attacker_idx ? attacker_idx : victim_idx;
-    // 0x00E59010 dereferences arg 6 as const float[3] knockback/recoil direction (0xE590CF..0xE590D9).
+    // 0x00E59010 dereferences arg 6 as const float[3] and negates it into c+0x1A0..+0x1A8 (0xE590CF..0xE590FD),
+    // so pass victim -> attacker (normalize(ap - vp)) matching vanilla SP::Bite (0x00E7B0A0).
+    // Also remap chunk PvP dmg_type 6 -> 4 because 0x00E59068..0x00E59070 only handles 1..5 (P1-10).
+    const int eff_dmg_type = remap_hurt_feedback_dmg_type(dmg_type);
     float dir[3] = {1.0f, 0.0f, 0.0f};
     if (att_idx != victim_idx) {
         if (uint8_t* att = modes::cell_at(att_idx); att && skg::readable(att, 0x58)) {
             net::Vec3 vp = pos_of(victim), ap = pos_of(att);
-            float dx = vp.x - ap.x, dy = vp.y - ap.y, dz = vp.z - ap.z;
-            float len = std::sqrt(dx * dx + dy * dy + dz * dz);
-            if (std::isfinite(len) && len > 1e-4f) {
-                dir[0] = dx / len;
-                dir[1] = dy / len;
-                dir[2] = dz / len;
-            }
+            hurt_recoil_dir(vp.x, vp.y, vp.z, ap.x, ap.y, ap.z, dir);
         }
     }
     // Mirror DamageCell (0x00E7A930..0x00E7A9D8): queue deferred Event 2 for hurt VFX/audio,
     // then apply recoil/i-frame state via Cell_PlayHurtAudio (0x00E59010).
     if (a_CellQueueEvent) {
-        skg::cdecl_call<uint32_t>(a_CellQueueEvent, (int)2, dur, victim_idx, att_idx, (int)-1, (int)-1, dmg_type,
+        skg::cdecl_call<uint32_t>(a_CellQueueEvent, (int)2, dur, victim_idx, att_idx, (int)-1, (int)-1, eff_dmg_type,
                                   attacker_res, 0.0f, 0.0f, (const float*)dir, (const float*)nullptr,
                                   (const float*)nullptr, (uint32_t)0, (uint8_t)(is_player_att ? 1 : 0), (uint32_t)0);
     }
     if (a_CellHurtAudio)
-        skg::cdecl_call<void>(a_CellHurtAudio, victim_idx, att_idx, dmg_type, (int)1, 0.0f, (const float*)dir);
+        skg::cdecl_call<void>(a_CellHurtAudio, victim_idx, att_idx, eff_dmg_type, (int)1, 0.0f, (const float*)dir);
 }
 
 void note_ff_attacker(uint8_t attacker_id)

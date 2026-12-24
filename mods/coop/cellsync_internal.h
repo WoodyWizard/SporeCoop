@@ -5,6 +5,93 @@
 // C8 of 0.7.15 (BUG-1183): moved out of cellsync.cpp without edits; docs/01-architecture.md#arch-cell-files.
 #pragma once
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+
+namespace cellsync {
+
+// P1-08: Host SoftBodyLod ActiveBox exemption for off-screen partner puppets, partner-visible poison clouds (5),
+// and partner-visible poison-capable NPCs (cellType == 2 with modelData +0x1270 != 0).
+inline bool soft_lod_keep_in_active_box(bool is_puppet, int cell_type, bool is_poison_npc, bool in_partner_view_box)
+{
+    return is_puppet || ((cell_type == 5 || is_poison_npc) && in_partner_view_box);
+}
+
+// P1-09: Exact EP1 SP::sDropLoot (0x00E7730C..0x00E77408) inner-75% ActiveBox test on ViewBoxes[0..5].
+inline bool point_in_inner_active_box(const float pos[3], const float vb[6])
+{
+    if (!pos || !vb)
+        return false;
+    for (int i = 0; i < 3; i++) {
+        if (!std::isfinite(pos[i]) || !std::isfinite(vb[i]) || !std::isfinite(vb[i + 3]))
+            return false;
+        const float c = (vb[i] + vb[i + 3]) * 0.5f;
+        const float lo = (vb[i] - c) * 0.75f + c;
+        const float hi = (vb[i + 3] - c) * 0.75f + c;
+        if (pos[i] < lo || pos[i] > hi)
+            return false;
+    }
+    return true;
+}
+
+// P1-09: Recenter ActiveBox vb[0..5] on pos while preserving half-extents (with a safe positive floor).
+inline void center_active_box_on_point(float vb[6], const float pos[3])
+{
+    if (!vb || !pos)
+        return;
+    for (int i = 0; i < 3; i++) {
+        if (!std::isfinite(pos[i]))
+            continue;
+        float h = (std::isfinite(vb[i]) && std::isfinite(vb[i + 3])) ? std::fabs(vb[i + 3] - vb[i]) * 0.5f : 2.f;
+        if (!(h >= 1.f) || !std::isfinite(h))
+            h = 2.f;
+        vb[i] = pos[i] - h;
+        vb[i + 3] = pos[i] + h;
+    }
+}
+
+// P1-09: Protect peer-needed or partner-visible type-6 part tokens from mGoldenCell (G+0x516C) mutual eviction.
+inline bool should_protect_golden_in_soft_lod(uint32_t cell_id, uint32_t golden_id, bool cell_peer_needed,
+                                              bool golden_peer_needed, bool cell_in_partner_view,
+                                              bool golden_in_partner_view)
+{
+    return golden_id != 0 && golden_id != cell_id &&
+           (cell_peer_needed || golden_peer_needed || cell_in_partner_view || golden_in_partner_view);
+}
+
+// P1-10: Cell_PlayHurtAudio (EP1 0x00E59010) switch handles only 1..5; remap chunk PvP dmg_type 6 -> 4.
+inline int remap_hurt_feedback_dmg_type(int dmg_type)
+{
+    return (dmg_type == 6) ? 4 : dmg_type;
+}
+
+// P1-10: Cell_PlayHurtAudio (EP1 0x00E590DD..0x00E590FD) negates dir into c+0x1A0..+0x1A8, so pass
+// normalize(attacker - victim) (victim -> attacker), matching vanilla SP::Bite (0x00E7B0A0).
+inline void hurt_recoil_dir(float vx, float vy, float vz, float ax, float ay, float az, float out[3])
+{
+    out[0] = 1.0f;
+    out[1] = 0.0f;
+    out[2] = 0.0f;
+    const float dx = ax - vx, dy = ay - vy, dz = az - vz;
+    const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (std::isfinite(len) && len > 1e-4f) {
+        out[0] = dx / len;
+        out[1] = dy / len;
+        out[2] = dz / len;
+    }
+}
+
+// P2-02: SP_sUpdateFluidParticles (EP1 0x00E5A044) wraps any particle whose owner[i] (parts + 0x18E74 + 4*i) == 0.
+inline int spare_particle_owner(int cell)
+{
+    return cell ? cell : 1;
+}
+
+} // namespace cellsync
+
+#ifndef CELLSYNC_INTERNAL_PURE_ONLY
+
 #include "cellsync.h"
 #include "call_guard.h"
 #include "lifecycle.h"
@@ -458,6 +545,8 @@ extern uint32_t g_boxes_frame;
 extern uint32_t g_area_skips0;
 extern uint32_t g_sim_frame;
 extern uintptr_t a_CullRet;
+bool pos_in_partner_view(const float pos[3], float radius = 0.f);
+bool in_partner_view(uint8_t* c);
 extern Destroy_t o_Destroy;
 extern std::map<uintptr_t, uint32_t> g_dbg_destroy_by;
 extern uint32_t g_mate_gone_by; // tests (BUG-1186): the return address (rebased) of the DestroyCell of our mate G+0x51D4
@@ -731,3 +820,5 @@ static void for_each_cell(Fn fn)
 }
 
 } // namespace cellsync
+
+#endif // CELLSYNC_INTERNAL_PURE_ONLY

@@ -7,6 +7,8 @@
 #include <vector>
 
 #include "creature_rivals_logic.h"
+#define CREATURE_RIVALS_PURE_HELPERS_ONLY
+#include "creature_rivals.h"
 #include "settings_core.h"
 
 using namespace creature_rivals_logic;
@@ -1033,6 +1035,24 @@ int main()
         std::memcpy(words, &ro, sizeof words);
         assert(words[2] == 0u);
         assert(words[4] == 42u);
+    }
+    // P1-11: save_start / restore_nest_herd must never strip the local active mpAvatarHerd (Host OR Guest)
+    {
+        assert(!creature_rivals::should_strip_rival_herd_on_save(true));
+        assert(creature_rivals::should_strip_rival_herd_on_save(false));
+    }
+    // P1-12: cNest::IsFriendlyNest (EP1 0x00C6ABF0) ownership & War/Ally rules for player-owned nests
+    {
+        // Own nest is always friendly
+        assert(creature_rivals::is_friendly_player_nest(0, 0, false, false));
+        assert(creature_rivals::is_friendly_player_nest(1, 1, false, false));
+        // Allied (non-War) rival nest is friendly
+        assert(creature_rivals::is_friendly_player_nest(0, 1, true, false));
+        // Neutral rival nest is NOT friendly (even if sharing species profile)
+        assert(!creature_rivals::is_friendly_player_nest(0, 1, false, false));
+        // War rival nest is NEVER friendly (even if allied flag were stale)
+        assert(!creature_rivals::is_friendly_player_nest(0, 1, false, true));
+        assert(!creature_rivals::is_friendly_player_nest(0, 1, true, true));
     }
     std::printf("creature_rivals_tests: all passed\n");
     return 0;

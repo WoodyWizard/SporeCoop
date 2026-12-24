@@ -108,6 +108,7 @@ static uintptr_t a_DramaUpdate = 0;    // BUG-1678: return-address split in h_Ne
 static uintptr_t a_MatingCallTick = 0;
 static uintptr_t a_MateTick = 0;
 static uintptr_t a_IsAlliedWith = 0;     // P0-09: EP1 0x00C0EA30 cSPCreatureBase::IsAlliedWith
+static uintptr_t a_IsFriendlyNest = 0;   // P1-12: EP1 0x00C6ABF0 cNest::IsFriendlyNest
 static uintptr_t a_StdMsgCtor = 0;       // P0-10: EP1 0x00421C40 StandardMessage::Ctor
 static uintptr_t a_StdMsgDtor = 0;       // P0-10: EP1 0x00421CB0 StandardMessage::Dtor
 
@@ -122,6 +123,8 @@ typedef void*(SK_CDECL* NestHerdFor_t)(bool);
 static NestHerdFor_t o_NestHerdFor = nullptr;
 typedef uint8_t(SK_THISCALL* IsAlliedWith_t)(void*, void*, int);
 static IsAlliedWith_t o_IsAlliedWith = nullptr;
+typedef uint8_t(SK_THISCALL* IsFriendlyNest_t)(void*);
+static IsFriendlyNest_t o_IsFriendlyNest = nullptr;
 
 // Call guard to avoid re-entrancy inside GetRelationship / MakeExtinct hooks
 static bool g_in_rel_hook = false;
@@ -154,6 +157,8 @@ struct PlayerNest {
 struct SavedRivalHerd {
     game::LiveRef herd;
     void* prev_profile = nullptr;
+    bool restore_owner_key = false;
+    uint32_t prev_owner_key[3] = {0, 0, 0};
     bool restore_evo = false;
     uint8_t prev_should_evolve = 0;
     float prev_evo_threshold = 0.0f;
@@ -256,7 +261,7 @@ static uint32_t g_home_extinct_blocked = 0;
 static uint32_t g_draft_unlocked = 0, g_draft_payouts = 0;
 static uint32_t g_wins_detected = 0, g_transitions_triggered = 0;
 static uint32_t g_family_spawns = 0, g_starter_guards = 0, g_cursor_overrides = 0, g_nest_herd_overrides = 0,
-                g_is_allied_overrides = 0;
+                g_is_allied_overrides = 0, g_friendly_nest_overrides = 0;
 static std::vector<SpeciesEntry> g_guest_last_table; // guest: last received personal species table
 
 static bool connected() { return C.sess && C.sess->connected(); }
@@ -622,6 +627,22 @@ static bool species_key_of_profile(void* sp, uint32_t out[3])
     out[1] = field<uint32_t>(sp, 0x508);
     out[2] = field<uint32_t>(sp, 0x50C);
     return out[0] != 0;
+}
+
+// P1-12: Mirror cSpeciesProfile +0x504..+0x50C into cHerd::mOwnerSpeciesKey (+0x98..+0xA0) whenever updating
+// or restoring cHerd::mpSpeciesProfile (+0xA4) so cNest::IsFriendlyNest (0x00C6ABF0) and cDramaManager::OnTick
+// never read stale displaced wild species keys.
+static void set_herd_species_profile(void* herd, void* sp)
+{
+    if (!herd || !sp || !readable(herd, 0xA8))
+        return;
+    field<void*>(herd, 0xA4) = sp;
+    uint32_t sk[3] = {};
+    if (species_key_of_profile(sp, sk) && sk[0] != 0) {
+        field<uint32_t>(herd, 0x98) = sk[0];
+        field<uint32_t>(herd, 0x9C) = sk[1];
+        field<uint32_t>(herd, 0xA0) = sk[2];
+    }
 }
 
 static bool is_epic_herd(void* herd)
@@ -1217,8 +1238,8 @@ static void swap_herd_species(void* herd, void* sp, uint8_t pid)
             field<float>(herd, 0x150) = 1.0f;
         }
     }
-    // Set herd's species profile (raw non-owning pointer verified in CreateHerd 0xB2395C)
-    field<void*>(herd, 0xA4) = sp;
+    // Set herd's species profile (+0xA4) and mirror mOwnerSpeciesKey (+0x98..+0xA0) (P1-12)
+    set_herd_species_profile(herd, sp);
     // Keep herd alive, non-extinct, enabled, with preserved family size >= 3 (R7)
     field<uint8_t>(herd, 0x190) = 0; // mbExtinct = 0
     if (void* ns = game::herd_nest(herd); ns && readable(ns, 0x124))
@@ -1846,7 +1867,7 @@ static void guest_apply_perspective()
         }
     }
     if (void* sp = game::species_profile(av); sp && game::herd_species(target_herd) != sp)
-        field<void*>(target_herd, 0xA4) = sp;
+        set_herd_species_profile(target_herd, sp);
 
     creations::Key want = creations::own_here(creations::kCreature);
     bool av_swapped = (want.instance == 0) || (game::species_key(av).instance == want.instance);
@@ -1913,7 +1934,7 @@ static void restore_nest_herd(PlayerNest& nest)
         void* herd = game::live(nest.herd);
         if (!herd && finite3(nest.nest_pos.x, nest.nest_pos.y, nest.nest_pos.z))
             herd = find_herd_near(nest.nest_pos, 10.0f);
-        if (herd && (!is_host() || herd != game::avatar_herd()) && readable(herd, 0x220)) {
+        if (herd && should_strip_rival_herd_on_save(herd == game::avatar_herd()) && readable(herd, 0x220)) {
             uint32_t okey[3] = {
                 nest.orig_species_key[0] ? nest.orig_species_key[0] : nest.orig_species_inst,
                 nest.orig_species_key[1] ? nest.orig_species_key[1] : 0x2B978C46u,
@@ -1923,7 +1944,7 @@ static void restore_nest_herd(PlayerNest& nest)
             if (!orig_sp && okey[0] != 0)
                 orig_sp = game::species_by_key({okey[0], okey[1], okey[2]});
             if (orig_sp && game::herd_species(herd) != orig_sp)
-                field<void*>(herd, 0xA4) = orig_sp;
+                set_herd_species_profile(herd, orig_sp);
             if (nest.saved_evo) {
                 field<uint8_t>(herd, 0x85) = nest.orig_should_evolve;
                 field<float>(herd, 0x94) = nest.orig_evo_threshold;
@@ -1989,7 +2010,7 @@ static void* prepare_guest_migration_target()
     auto stamp_target = [&](void* h) {
         if (!readable(h, 0x220))
             return;
-        field<void*>(h, 0xA4) = sp;
+        set_herd_species_profile(h, sp);
         field<int32_t>(h, 0x120) = brain;
         field<int32_t>(h, 0x124) = kMaxBrainLevel;
         field<uint8_t>(h, 0x85) = 0;
@@ -2249,7 +2270,7 @@ static void guest_sync_own_herd_species()
                 game::set_scale(av, ns);
         }
         if (game::herd_species(target_herd) != sp) {
-            field<void*>(target_herd, 0xA4) = sp;
+            set_herd_species_profile(target_herd, sp);
             g_nests[me].species_swapped = true;
             // BUG-1687: register Guest's own species in native table so nestmates never trigger "Met another species".
             uint32_t own_sk[3] = {};
@@ -2805,7 +2826,9 @@ static void save_start()
         void* herd = game::live(nest.herd);
         if (!herd && finite3(nest.nest_pos.x, nest.nest_pos.y, nest.nest_pos.z))
             herd = find_herd_near(nest.nest_pos, 10.0f);
-        if (!herd || (is_host() && herd == game::avatar_herd()) || !readable(herd, 0x220))
+        // P1-11: Preserve the active mpAvatarHerd on BOTH Host and Guest so Guest's own saved avatar herd
+        // keeps Guest's species (+0xA4/+0x98) and valid brain range [0..4] instead of reverting to wild orig_sp.
+        if (!herd || !should_strip_rival_herd_on_save(herd == game::avatar_herd()) || !readable(herd, 0x220))
             return;
         uint32_t okey[3] = {
             nest.orig_species_key[0] ? nest.orig_species_key[0] : nest.orig_species_inst,
@@ -2822,7 +2845,11 @@ static void save_start()
             void* cur_hsp = game::herd_species(herd);
             if (cur_hsp != orig_sp) {
                 sh.prev_profile = cur_hsp;
-                field<void*>(herd, 0xA4) = orig_sp;
+                sh.restore_owner_key = true;
+                sh.prev_owner_key[0] = field<uint32_t>(herd, 0x98);
+                sh.prev_owner_key[1] = field<uint32_t>(herd, 0x9C);
+                sh.prev_owner_key[2] = field<uint32_t>(herd, 0xA0);
+                set_herd_species_profile(herd, orig_sp);
                 touched = true;
             }
         }
@@ -2881,6 +2908,13 @@ static void save_start()
         }
     };
 
+    if (is_guest()) {
+        // P1-11 / P1-12: keep Guest's active avatar_herd mOwnerSpeciesKey (+0x98..+0xA0) consistent with +0xA4.
+        if (void* ah = game::avatar_herd(); ah && readable(ah, 0x220)) {
+            if (void* ah_sp = game::herd_species(ah))
+                set_herd_species_profile(ah, ah_sp);
+        }
+    }
     for (uint8_t p = 1; p < rivals::kMaxPlayers; p++)
         strip_nest(g_nests[p]);
     for (const auto& [pkey, sp] : g_saved_players) {
@@ -2902,7 +2936,12 @@ static void save_end()
     for (const auto& sh : g_save_herds) {
         if (void* herd = game::live(sh.herd); herd && readable(herd, 0x220)) {
             if (sh.prev_profile)
-                field<void*>(herd, 0xA4) = sh.prev_profile;
+                set_herd_species_profile(herd, sh.prev_profile);
+            if (sh.restore_owner_key && sh.prev_owner_key[0] != 0) {
+                field<uint32_t>(herd, 0x98) = sh.prev_owner_key[0];
+                field<uint32_t>(herd, 0x9C) = sh.prev_owner_key[1];
+                field<uint32_t>(herd, 0xA0) = sh.prev_owner_key[2];
+            }
             if (sh.restore_evo) {
                 field<uint8_t>(herd, 0x85) = sh.prev_should_evolve;
                 field<float>(herd, 0x94) = sh.prev_evo_threshold;
@@ -3142,6 +3181,41 @@ static uintptr_t resolve_std_msg_dtor()
         memcmp((const void*)a, kPrologue, sizeof kPrologue) != 0)
         return 0;
     return a;
+}
+
+// P1-12: Verified EP1 cNest::IsFriendlyNest at VA 0x00C6ABF0 (SporeBin 0x00C6AA50 + 0x1A0;
+// __thiscall uint8_t(void* nest), plain ret at 0x00C6AC45/0x00C6AC4A).
+// Prologue: 56 8B F1 57 8B BE 28 01 00 00 E8 91 64 79 FF.
+static uintptr_t resolve_is_friendly_nest()
+{
+    if (!H)
+        return 0;
+    const uintptr_t a = H->rebase(0x00C6ABF0u);
+    static constexpr uint8_t kPrologue[15] = {0x56, 0x8B, 0xF1, 0x57, 0x8B, 0xBE, 0x28, 0x01,
+                                              0x00, 0x00, 0xE8, 0x91, 0x64, 0x79, 0xFF};
+    if (!a || !readable((const void*)a, sizeof kPrologue) ||
+        memcmp((const void*)a, kPrologue, sizeof kPrologue) != 0)
+        return 0;
+    return a;
+}
+
+static uint8_t SK_THISCALL h_IsFriendlyNest(void* nest)
+{
+    if (g_pvp_symmetry_fix && active() && game::in_creature_stage() && game::on_main() && nest &&
+        readable(nest, 0x12C)) {
+        void* herd = field<void*>(nest, 0x128);
+        if (herd && readable(herd, 0x220)) {
+            const uint8_t owner = herd_owner(herd);
+            if (owner < rivals::kMaxPlayers) {
+                const uint8_t me = my_id();
+                const bool allied = rivals::valid_player(me) && rivals::valid_player(owner) && rivals::allied(me, owner);
+                const bool war = rivals::valid_player(me) && rivals::valid_player(owner) && rivals::at_war(me, owner);
+                g_friendly_nest_overrides++;
+                return is_friendly_player_nest(me, owner, allied, war) ? 1u : 0u;
+            }
+        }
+    }
+    return o_IsFriendlyNest(nest);
 }
 
 static uint8_t SK_THISCALL h_IsAlliedWith(void* self, void* other, int relation_kind)
@@ -4211,14 +4285,14 @@ std::string status_summary()
     bool has_ah = ah && herd_nest_pos(ah, ah_pos);
     snprintf(b, sizeof b,
              "crivals: fix=%d active=%d role=%s me=%u dist=%s assign_tx=%u assign_rx=%u rel_tx=%u rel_rx=%u "
-             "persp_swaps=%u herd_swaps=%u fam_spawns=%u starter_guards=%u cursor_ov=%u allied_ov=%u mate_nest_ov=%u inf_earned=%u inf_acts=%u inf_buys=%u pvp_allow=%u pvp_block=%u "
+             "persp_swaps=%u herd_swaps=%u fam_spawns=%u starter_guards=%u cursor_ov=%u allied_ov=%u nest_ov=%u mate_nest_ov=%u inf_earned=%u inf_acts=%u inf_buys=%u pvp_allow=%u pvp_block=%u "
              "home_ext_block=%u wins=%u draft_unlock=%u draft_pay=%u trans=%u save_strips=%u\n"
              "own_nest: assigned=%d swapped=%d persp=%d target=(%.1f %.1f %.1f) avatar_herd=%p avatar_nest=(%.1f %.1f %.1f) "
              "brain=%d dna=%.0f\n",
              (int)g_creature_rivals_fix, (int)active(), is_host() ? "host" : (is_guest() ? "guest" : "none"),
              (unsigned)me, rivals::distance_name(rivals::base_distance()), g_assigns_tx, g_assigns_rx, g_rels_tx,
              g_rels_rx, g_persp_swaps, g_herd_swaps, g_family_spawns, g_starter_guards, g_cursor_overrides,
-             g_is_allied_overrides, g_nest_herd_overrides, g_inf_earned, g_inf_actions, g_inf_buys, g_pvp_allowed, g_pvp_blocked,
+             g_is_allied_overrides, g_friendly_nest_overrides, g_nest_herd_overrides, g_inf_earned, g_inf_actions, g_inf_buys, g_pvp_allowed, g_pvp_blocked,
              g_home_extinct_blocked,
              g_wins_detected, g_draft_unlocked, g_draft_payouts, g_transitions_triggered, g_save_strips,
              (int)g_nests[me].assigned,
@@ -4445,6 +4519,7 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_MatingCallTick = H->sym("SporeCoop::BT_MatingCallTick");
     a_MateTick = H->sym("SporeCoop::BT_MateTick");
     a_IsAlliedWith = resolve_is_allied_with();
+    a_IsFriendlyNest = resolve_is_friendly_nest();
     a_StdMsgCtor = resolve_std_msg_ctor();
     a_StdMsgDtor = resolve_std_msg_dtor();
 
@@ -4458,6 +4533,8 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
         H->hook_create(M, (void*)a_NestHerdFor, (void*)h_NestHerdFor, (void**)&o_NestHerdFor);
     if (a_IsAlliedWith)
         H->hook_create(M, (void*)a_IsAlliedWith, (void*)h_IsAlliedWith, (void**)&o_IsAlliedWith);
+    if (a_IsFriendlyNest)
+        H->hook_create(M, (void*)a_IsFriendlyNest, (void*)h_IsFriendlyNest, (void**)&o_IsFriendlyNest);
 
     rivals::register_faction_handler(rivals::Stage::Creature, on_faction_msg);
     rivals::register_npc_influence_callback(rivals::Stage::Creature, on_npc_influence);
