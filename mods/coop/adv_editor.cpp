@@ -154,6 +154,7 @@ constexpr uintptr_t kEp1TerraformSetMusic = 0x00F339F0u;     // thiscall void(tf
 constexpr uintptr_t kEp1ClearAdventure = 0x00F44C70u;        // thiscall void(cScenarioData*) plain ret (0xF44E7D)
 constexpr uintptr_t kEp1PropManagerGet = 0x0067DDF0u;        // cdecl void*() returns [0x015FD8A8]
 constexpr uintptr_t kEp1PropManagerApplyParent = 0x006A3DE0u; // thiscall void(propMgr*, propList*) ret 4 (0x6A3F00)
+constexpr uintptr_t kEp1PropertyListHasProperty = 0x006A2470u; // thiscall bool(propList*, uint32_t propId) ret 4 (0x6A24AB)
 constexpr uintptr_t kEp1SetCaptainRetInit = 0x00ED1091u;     // caller 0x00ED108C (non-history init)
 constexpr uintptr_t kEp1SetCaptainRetMode = 0x00EF1F38u;     // caller 0x00EF1F33 (non-history mode setup)
 constexpr uintptr_t kEp1ScenarioDataSetName = 0x00F3CC00u;   // thiscall void(data+4, const uint16_t*) ret 4 (0xF3CC80)
@@ -188,6 +189,7 @@ static uintptr_t a_EditStatePtr;
 static uintptr_t a_PropertyListCtor;
 static uintptr_t a_PropertyListWrite;
 static uintptr_t a_PropertyListRead;
+static uintptr_t a_PropertyListHasProperty;
 static uintptr_t a_PropertyListSetParent;
 static uintptr_t a_MemoryStreamCtor;
 static uintptr_t a_MemoryStreamSetOption;
@@ -195,6 +197,7 @@ static uintptr_t a_MemoryStreamGetData;
 static uintptr_t a_FixedMemoryStreamCtor;
 static uintptr_t a_UpdateModels;
 static uintptr_t a_AppMessageMgrGet;
+static uintptr_t a_IMessageMgrGet;
 
 // Echo & re-entrancy guards
 static bool g_applying = false;
@@ -746,13 +749,33 @@ static bool is_native_history_open()
     return skg::field<uint8_t>(hist, 0x20) == 0u;
 }
 
-static void restore_lock_captain_if_pending(void* data)
+static void post_lock_captain_ui_refresh_task(void*)
+{
+    if (!in_edit_mode())
+        return;
+    // SGA-34: Re-post 0x07A12A49 via IMessageManager (vt+0x14, matching EP1 0x00ED3AEB..0x00ED3B00)
+    // so denied Follower's Lock Captain UI checkbox visually reflects the restored res+0x14C value.
+    uintptr_t mm_get = a_IMessageMgrGet ? a_IMessageMgrGet : a_AppMessageMgrGet;
+    if (!mm_get)
+        return;
+    void* mm = skg::cdecl_call<void*>(mm_get);
+    if (mm && skg::readable(mm, 4))
+        skg::vcall<void>(mm, 0x14 / 4, 0x07A12A49u, (void*)nullptr, (void*)nullptr);
+}
+
+static void restore_lock_captain_if_pending(void* data, bool from_tick = false)
 {
     if (!g_restore_lock_captain_valid)
         return;
     g_restore_lock_captain_valid = false;
     if (void* res = scenario_resource(data))
         skg::field<uint8_t>(res, kResLockCaptainOff) = g_restore_lock_captain_val;
+    if (from_tick) {
+        if (H)
+            H->run_outside_frame(post_lock_captain_ui_refresh_task, nullptr);
+    } else {
+        post_lock_captain_ui_refresh_task(nullptr);
+    }
 }
 
 // Safely reads an eastl::string16 {beg, end, cap} at `data + off` into UTF-16 code units.
@@ -1223,62 +1246,60 @@ static void broadcast_resource_blob_from_native_edit(const std::vector<uint8_t>&
 static void rebind_markers_after_reload(void* data)
 {
     auto native = scan_native_markers(data);
-    DraftState* stp = is_ed_leader() ? (g_host.active() ? &g_host.state : nullptr)
-                                     : (g_guest.synced ? &g_guest.state : nullptr);
+    const bool leader = is_ed_leader();
+    DraftState* stp = leader ? (g_host.active() ? &g_host.state : nullptr)
+                             : (g_guest.synced ? &g_guest.state : nullptr);
+    std::unordered_map<uint32_t, uint32_t> prev_slot_to_uid = std::move(g_slot_to_uid);
     g_uid_to_slot.clear();
     g_slot_to_uid.clear();
     if (!stp)
         return;
-    stp->num_acts = (uint8_t)native_num_acts(data);
-    stp->captain_key = native_captain_key(data);
 
-    std::map<uint32_t, wire::adv_editor::MarkerRec> fresh;
-    std::unordered_map<uint32_t, float> fresh_elevs;
-    uint32_t next_id = is_ed_leader() ? g_host.next_uid : 1u;
-    for (const auto& [uid, _] : stp->markers)
-        next_id = std::max(next_id, uid + 1u);
-    std::unordered_map<uint32_t, bool> used_uid;
-    uint8_t fallback_act = (uint8_t)std::clamp(native_current_act(), 0, std::max(0, (int)stp->num_acts - 1));
+    std::vector<wire::adv_editor::MarkerRec> recs;
+    std::vector<float> elevs;
+    std::vector<uint32_t> pref_uids;
+    recs.reserve(native.size());
+    elevs.reserve(native.size());
+    pref_uids.reserve(native.size());
     for (const auto& info : native) {
-        uint32_t best_uid = 0;
-        uint8_t preserved_act = fallback_act;
-        float best_d2 = 0.25f * 0.25f;
-        for (const auto& [uid, m] : stp->markers) {
-            if (used_uid[uid] || m.class_id != info.class_id)
-                continue;
-            float dx = m.pos[0] - info.pos[0], dy = m.pos[1] - info.pos[1], dz = m.pos[2] - info.pos[2];
-            float d2 = dx * dx + dy * dy + dz * dz;
-            if (d2 < best_d2) {
-                best_d2 = d2;
-                best_uid = uid;
-                preserved_act = std::min<uint8_t>(m.act, (uint8_t)std::max(0, (int)stp->num_acts - 1));
-            }
-        }
-        if (best_uid == 0) {
-            best_uid = next_id++;
-            if (best_uid == 0)
-                best_uid = next_id++;
-            preserved_act = std::min<uint8_t>(info.act, (uint8_t)std::max(0, (int)stp->num_acts - 1));
-        }
-        used_uid[best_uid] = true;
         wire::adv_editor::MarkerRec r;
-        r.uid = best_uid;
         r.class_id = info.class_id;
         r.class_key = info.class_key;
-        r.act = preserved_act;
+        r.act = info.act;
         for (int i = 0; i < 3; i++)
             r.pos[i] = info.pos[i];
         for (int i = 0; i < 4; i++)
             r.rot[i] = info.rot[i];
         r.scale = info.scale;
-        fresh[best_uid] = r;
-        fresh_elevs[best_uid] = info.elevation;
-        bind_uid_slot(best_uid, info.slot_idx);
+        recs.push_back(r);
+        elevs.push_back(info.elevation);
+        auto pit = prev_slot_to_uid.find(info.slot_idx);
+        pref_uids.push_back(pit != prev_slot_to_uid.end() ? pit->second : 0u);
     }
-    stp->markers = std::move(fresh);
-    stp->marker_elevations = std::move(fresh_elevs);
-    if (is_ed_leader())
+
+    uint32_t next_id = leader ? g_host.next_uid : 1u;
+    LeaseTable* leases = leader ? &g_host.leases : &g_guest.leases;
+    uint8_t n_acts = (uint8_t)native_num_acts(data);
+    uint8_t fb_act = (uint8_t)std::clamp(native_current_act(), 0, std::max(0, (int)n_acts - 1));
+    auto assigned = rebind_draft_markers(*stp, leases, next_id, recs, elevs, n_acts, fb_act,
+                                         native_captain_key(data), &pref_uids);
+    for (size_t i = 0; i < native.size() && i < assigned.size(); i++)
+        bind_uid_slot(assigned[i], native[i].slot_idx);
+    if (leader)
         g_host.next_uid = std::max(g_host.next_uid, next_id);
+
+    for (auto it = g_dirty_xforms.begin(); it != g_dirty_xforms.end();) {
+        if (stp->markers.find(it->first) == stp->markers.end())
+            it = g_dirty_xforms.erase(it);
+        else
+            ++it;
+    }
+    for (auto it = g_drag_leases.active.begin(); it != g_drag_leases.active.end();) {
+        if (stp->markers.find(it->first) == stp->markers.end())
+            it = g_drag_leases.active.erase(it);
+        else
+            ++it;
+    }
 }
 
 static bool serialize_authoritative_resource_for_broadcast(void* data, std::vector<uint8_t>& out)
@@ -1441,8 +1462,13 @@ static void apply_terraform_props_blob(const std::vector<uint8_t>& bytes, uint8_
             skg::field<uint32_t>(tf, 0xFC),
         };
         // PropertyList::Read leaves pl->mpParent (+0x30) null even when property 0x00B2CCCB (Planet Theme parent)
-        // is present in mPropertyMap. Resolve 0x00B2CCCB via cPropertyManager::ApplyParentProperty (EP1 0x006A3DE0)
-        // BEFORE ScenarioTerraform_LoadProps, and restore orig_parent ONLY if LoadProps left mpParent null.
+        // is present in mPropertyMap. SGA-35: Check PropertyList::HasProperty(0x00B2CCCB) BEFORE ApplyParentProperty
+        // so we restore orig_parent ONLY when 0x00B2CCCB existed in pl yet failed to resolve (never when switching
+        // to a legitimately parentless base theme / Default Theme).
+        const bool blob_had_parent_prop =
+            a_PropertyListHasProperty
+                ? skg::thiscall<bool>(a_PropertyListHasProperty, (void*)pl, 0x00B2CCCBu)
+                : (skg::readable(pl, 4) && skg::vcall<bool>(pl, 0x1C / 4, 0x00B2CCCBu));
         if (a_PropManagerGet && a_PropManagerApplyParent) {
             if (void* pm = skg::cdecl_call<void*>(a_PropManagerGet))
                 skg::thiscall<void>(a_PropManagerApplyParent, pm, (void*)pl);
@@ -1456,8 +1482,8 @@ static void apply_terraform_props_blob(const std::vector<uint8_t>& bytes, uint8_
         skg::thiscall<void>(a_TerraformLoadProps, tf, (void*)pl);
         void* new_parent = (tf_pl && skg::readable(tf_pl, 0x38)) ? skg::field<void*>(tf_pl, 0x30) : nullptr;
         if (orig_parent) {
-            if (should_restore_orig_terraform_parent(true, new_parent != nullptr) && a_PropertyListSetParent && tf_pl &&
-                skg::readable(tf_pl, 0x38))
+            if (should_restore_orig_terraform_parent(true, blob_had_parent_prop, new_parent != nullptr) &&
+                a_PropertyListSetParent && tf_pl && skg::readable(tf_pl, 0x38))
                 skg::thiscall<void>(a_PropertyListSetParent, tf_pl, orig_parent);
             skg::vcall<uint32_t>(orig_parent, 0x04 / 4); // Release our guard ref
         }
@@ -1544,12 +1570,16 @@ static void apply_op_native_now(void* data, const wire::adv_editor::OpApplied& a
             PendingLocalCreate plc;
             if (g_pending_local_creates.take(a.client_op_id, plc)) {
                 if (plc.cancelled) {
-                    // Local invalid Paste / quick invalid drop already deleted the local slot before K_OP_APPLIED
-                    // arrived: emit OP_DELETE_MARKER instead of respawning a permanent ghost marker.
+                    // SGA-24: Local invalid Paste / quick invalid drop already deleted the local slot before
+                    // K_OP_APPLIED arrived: emit a non-history cancel-create OP_DELETE_MARKER so Leader deletes
+                    // uid and erases the matching OP_CREATE_MARKER from history[actor].undo without pushing a
+                    // second phantom undo entry.
                     OpData del;
                     del.kind = OP_DELETE_MARKER;
                     del.uid = op.uid;
-                    guest_send_op_req(del);
+                    OpExtra del_ex;
+                    del_ex.cancel_create = true;
+                    guest_send_op_req(del, &del_ex);
                     return;
                 }
                 if (void* m = find_native_marker_by_slot(data, plc.slot_idx)) {
@@ -2769,12 +2799,24 @@ static void SK_THISCALL h_SetCaptainAsset(void* data, const uint32_t* key)
         }
         return;
     }
+    const bool lock_captain_set =
+        hist_open && [&]() {
+            void* res = scenario_resource(data);
+            return res != nullptr && skg::field<uint8_t>(res, kResLockCaptainOff) != 0u;
+        }();
     wire::adv_editor::OpData op;
     op.kind = wire::adv_editor::OP_SET_CAPTAIN;
     op.key.v[0] = key[0];
     op.key.v[1] = key[1];
     op.key.v[2] = key[2];
     o_SetCaptainAsset(data, key);
+    // SGA-34: When Lock Captain (res+0x14C) is set on Leader during a history-wrapped SetCaptainAsset,
+    // EP1 0x00ED3ABF clears res+0x14C = 0 right after we return. Leave UndoRouter as Native so CommitHistory
+    // broadcasts BLOB_RESOURCE carrying both captain_key and mbLockCaptain = 0 (and native Undo restores both).
+    if (should_route_captain_set_native(hist_open, lock_captain_set, g_editor_full_fix)) {
+        g_host.state.captain_key = op.key;
+        return;
+    }
     if (!hist_open && op.key == g_host.state.captain_key)
         return;
     if (host_commit_and_broadcast(my_id(), 0, op, false)) {
@@ -3213,8 +3255,10 @@ static void SK_THISCALL h_Undo(void* hist)
             callguard::Hold applying(g_applying);
             o_Undo(hist);
             data = scenario_data();
+            // SGA-23: Re-snapshot DraftState from native markers instead of reconcile_snapshot_native_now
+            // so Pass C never deletes restored RemoveClass markers and K_SNAPSHOT stays aligned with BLOB_RESOURCE.
             if (data)
-                reconcile_snapshot_native_now(data);
+                rebind_markers_after_reload(data);
         }
         if (g_editor_full_fix && data) {
             // BUG-1790 (GAW-12): Only send BLOB_RESOURCE when scenario resource bytes actually changed
@@ -3236,6 +3280,9 @@ static void SK_THISCALL h_Undo(void* hist)
                     }
                 }
             }
+        } else if (data && is_ed_leader() && g_host.active() && connected()) {
+            g_host.bump_rev_snapshot_only();
+            broadcast_snapshot_chunks();
         }
         return;
     }
@@ -3305,8 +3352,10 @@ static void SK_THISCALL h_Redo(void* hist)
             callguard::Hold applying(g_applying);
             o_Redo(hist);
             data = scenario_data();
+            // SGA-23: Re-snapshot DraftState from native markers instead of reconcile_snapshot_native_now
+            // so Pass C never deletes restored RemoveClass markers and K_SNAPSHOT stays aligned with BLOB_RESOURCE.
             if (data)
-                reconcile_snapshot_native_now(data);
+                rebind_markers_after_reload(data);
         }
         if (g_editor_full_fix && data) {
             // BUG-1790 (GAW-12): Only send BLOB_RESOURCE when scenario resource bytes actually changed.
@@ -3327,6 +3376,9 @@ static void SK_THISCALL h_Redo(void* hist)
                     }
                 }
             }
+        } else if (data && is_ed_leader() && g_host.active() && connected()) {
+            g_host.bump_rev_snapshot_only();
+            broadcast_snapshot_chunks();
         }
         return;
     }
@@ -4007,7 +4059,7 @@ void tick(double now)
     if (g_test_play_ctx.active && g_test_play_ctx.entered_play && !has_pending_test_play_job())
         g_test_play_ctx.reset();
     if (g_restore_lock_captain_valid && !is_native_history_open())
-        restore_lock_captain_if_pending(data);
+        restore_lock_captain_if_pending(data, /*from_tick=*/true);
 
     wire::Key3 dk = current_draft_key();
     wire::Key3 eff_dk = is_guest() ? g_guest.effective_draft_key(dk) : dk;
@@ -4135,6 +4187,7 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_PropertyListCtor = H->sym("SporeCoop::PropertyList_Ctor");
     a_PropertyListWrite = H->sym("SporeCoop::PropertyList_Write");
     a_PropertyListRead = H->sym("SporeCoop::PropertyList_Read");
+    a_PropertyListHasProperty = H->rebase(kEp1PropertyListHasProperty);
     a_PropertyListSetParent = H->sym("App::PropertyList::SetParent");
     a_MemoryStreamCtor = H->sym("SporeCoop::MemoryStream_Ctor");
     a_MemoryStreamSetOption = H->sym("SporeCoop::MemoryStream_SetOption");
@@ -4142,6 +4195,7 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_FixedMemoryStreamCtor = H->sym("SporeCoop::FixedMemoryStream_Ctor");
     a_UpdateModels = H->sym("SporeCoop::GameNounManager_UpdateModels");
     a_AppMessageMgrGet = H->sym("SporeCoop::App_MessageManager_Get");
+    a_IMessageMgrGet = H->sym("App::IMessageManager::Get");
 
     if (uintptr_t a = H->rebase(kEp1CanPlaceClass))
         H->hook_create(M, (void*)a, (void*)h_CanPlaceClass, (void**)&o_CanPlaceClass);

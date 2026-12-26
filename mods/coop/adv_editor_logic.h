@@ -37,6 +37,7 @@ struct OpExtra {
     bool has_elevation = false;
     float elevation = 0.f;
     uint32_t clone_src_uid = 0;
+    bool cancel_create = false; // SGA-24: non-history delete of a cancelled Follower create
 };
 
 constexpr uint16_t kOpExtTag = 0xAE20u;
@@ -54,6 +55,8 @@ inline void write_op_extra_tail(net::Writer& w, const OpExtra& ex)
         flags |= 1u;
     if (ex.clone_src_uid != 0)
         flags |= 2u;
+    if (ex.cancel_create)
+        flags |= 4u;
     if (flags == 0)
         return;
     w.u16(kOpExtTag);
@@ -71,7 +74,7 @@ inline void read_op_extra_tail(net::Reader& r, OpExtra& out)
         return;
     uint16_t tag = r.u16();
     uint8_t flags = r.u8();
-    if (!r.ok() || tag != kOpExtTag || (flags & ~3u) != 0) {
+    if (!r.ok() || tag != kOpExtTag || (flags & ~7u) != 0) {
         out = OpExtra{};
         return;
     }
@@ -95,6 +98,8 @@ inline void read_op_extra_tail(net::Reader& r, OpExtra& out)
         if (r.ok())
             out.clone_src_uid = src;
     }
+    if (flags & 4u)
+        out.cancel_create = true;
 }
 
 inline void write_preview_elevation_tail(net::Writer& w, float elevation)
@@ -1004,11 +1009,109 @@ inline bool is_history_wrapped_captain_set(bool history_open, bool is_known_non_
     return history_open && !is_known_non_history_caller;
 }
 
-// Restore receiver's old terraform parent PropertyList ONLY if the incoming blob did not resolve a new
-// Planet Theme parent (0x00B2CCCB via cPropertyManager::ApplyParentProperty).
-inline bool should_restore_orig_terraform_parent(bool has_orig_parent, bool has_new_parent)
+// SGA-34: On Leader during a history-wrapped SetCaptainAsset with Lock Captain (res+0x14C) currently set,
+// EP1 0x00ED3ABF unconditionally clears res+0x14C = 0 right after SetCaptainAsset returns. Leave UndoRouter
+// as Native so CommitHistory broadcasts BLOB_RESOURCE carrying both captain_key and mbLockCaptain = 0.
+inline bool should_route_captain_set_native(bool hist_open, bool lock_captain_set, bool editor_full_enabled = true)
 {
-    return has_orig_parent && !has_new_parent;
+    return hist_open && lock_captain_set && editor_full_enabled;
+}
+
+// SGA-35: Restore receiver's old terraform parent PropertyList ONLY if the incoming blob actually carried
+// property 0x00B2CCCB (Planet Theme parent) and ApplyParentProperty + LoadProps failed to resolve it on
+// the receiver (never re-attach orig_parent when switching to a legitimately parentless base theme).
+inline bool should_restore_orig_terraform_parent(bool has_orig_parent, bool blob_had_parent_prop, bool has_new_parent)
+{
+    return has_orig_parent && blob_had_parent_prop && !has_new_parent;
+}
+
+// SGA-23: Re-snapshots a DraftState from native markers after a full-resource reload or native Undo/Redo
+// (such as Undoing RemoveClass), preserving UIDs for existing matching markers, adopting restored markers
+// instead of deleting them, and pruning leases for markers removed by Redo.
+inline std::vector<uint32_t> rebind_draft_markers(DraftState& st, LeaseTable* leases, uint32_t& next_uid,
+                                                  const std::vector<wire::adv_editor::MarkerRec>& native_markers,
+                                                  const std::vector<float>& native_elevs, uint8_t num_acts,
+                                                  uint8_t fallback_act, const wire::Key3& captain_key,
+                                                  const std::vector<uint32_t>* preferred_uids = nullptr)
+{
+    st.num_acts = std::clamp<uint8_t>(num_acts, 1, wire::adv_editor::kMaxActs);
+    if (st.current_act >= st.num_acts)
+        st.current_act = (uint8_t)(st.num_acts - 1);
+    st.captain_key = captain_key;
+
+    uint32_t next_id = std::max<uint32_t>(next_uid, 1u);
+    for (const auto& [uid, _] : st.markers)
+        next_id = std::max(next_id, uid + 1u);
+
+    std::map<uint32_t, wire::adv_editor::MarkerRec> fresh;
+    std::unordered_map<uint32_t, float> fresh_elevs;
+    std::unordered_map<uint32_t, bool> used_uid;
+    std::vector<uint32_t> assigned;
+    assigned.reserve(native_markers.size());
+
+    const uint8_t clamped_fb = (uint8_t)std::min<int>((int)fallback_act, std::max(0, (int)st.num_acts - 1));
+    for (size_t i = 0; i < native_markers.size(); i++) {
+        const auto& info = native_markers[i];
+        uint32_t best_uid = 0;
+        uint8_t preserved_act = clamped_fb;
+        if (preferred_uids && i < preferred_uids->size() && (*preferred_uids)[i] != 0) {
+            uint32_t puid = (*preferred_uids)[i];
+            auto pit = st.markers.find(puid);
+            if (!used_uid[puid] && pit != st.markers.end() && pit->second.class_id == info.class_id) {
+                float dx = pit->second.pos[0] - info.pos[0];
+                float dy = pit->second.pos[1] - info.pos[1];
+                float dz = pit->second.pos[2] - info.pos[2];
+                if (dx * dx + dy * dy + dz * dz < 0.25f * 0.25f) {
+                    best_uid = puid;
+                    preserved_act = std::min<uint8_t>(pit->second.act, (uint8_t)(st.num_acts - 1));
+                }
+            }
+        }
+        if (best_uid == 0) {
+            float best_d2 = 0.25f * 0.25f;
+            for (const auto& [uid, m] : st.markers) {
+                if (used_uid[uid] || m.class_id != info.class_id)
+                    continue;
+                float dx = m.pos[0] - info.pos[0];
+                float dy = m.pos[1] - info.pos[1];
+                float dz = m.pos[2] - info.pos[2];
+                float d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 < best_d2) {
+                    best_d2 = d2;
+                    best_uid = uid;
+                    preserved_act = std::min<uint8_t>(m.act, (uint8_t)(st.num_acts - 1));
+                }
+            }
+        }
+        if (best_uid == 0) {
+            best_uid = next_id++;
+            if (best_uid == 0)
+                best_uid = next_id++;
+            preserved_act = std::min<uint8_t>(info.act, (uint8_t)(st.num_acts - 1));
+        }
+        used_uid[best_uid] = true;
+        wire::adv_editor::MarkerRec r = info;
+        r.uid = best_uid;
+        r.act = preserved_act;
+        fresh[best_uid] = r;
+        float elev = (i < native_elevs.size() && valid_elevation(native_elevs[i])) ? native_elevs[i] : 0.f;
+        fresh_elevs[best_uid] = elev;
+        assigned.push_back(best_uid);
+    }
+
+    if (leases) {
+        for (auto it = leases->leases.begin(); it != leases->leases.end();) {
+            if (fresh.find(it->first) == fresh.end())
+                it = leases->leases.erase(it);
+            else
+                ++it;
+        }
+    }
+
+    st.markers = std::move(fresh);
+    st.marker_elevations = std::move(fresh_elevs);
+    next_uid = std::max(next_uid, next_id);
+    return assigned;
 }
 
 // Tracks Follower UI marker creates awaiting Leader K_OP_APPLIED / K_OP_REJECT so:
@@ -1381,6 +1484,8 @@ struct HostEditor {
         OpExtra fwd_extra = req_extra ? *req_extra : OpExtra{};
         OpExtra inv_extra;
         DeletedActSnapshot del_snap;
+        bool cancel_create_erase = false;
+        size_t cancel_create_idx = 0;
         switch (req.kind) {
         case OP_CREATE_MARKER: {
             if (state.markers.size() >= kMaxMarkers) {
@@ -1415,19 +1520,40 @@ struct HostEditor {
                 out_reject.holder_id = leases.holder_of(req.uid, now);
                 return false;
             }
-            const MarkerRec& m = it->second;
-            inverse.kind = OP_CREATE_MARKER;
-            inverse.uid = m.uid;
-            inverse.class_id = m.class_id;
-            inverse.key = m.class_key;
-            inverse.act = m.act;
-            for (int i = 0; i < 3; i++)
-                inverse.pos[i] = m.pos[i];
-            for (int i = 0; i < 4; i++)
-                inverse.rot[i] = m.rot[i];
-            inverse.scale = m.scale;
-            inv_extra.has_elevation = true;
-            inv_extra.elevation = state.elevation_of(m.uid);
+            if (fwd_extra.cancel_create) {
+                // SGA-24: Non-history cancel-create cleanup for an aborted Follower create.
+                // Require a matching OP_CREATE_MARKER(req.uid) in history[actor].undo so peers cannot
+                // abuse cancel_create to delete other players' markers without history tracking.
+                auto hit = history.find(actor);
+                if (hit != history.end()) {
+                    const auto& uvec = hit->second.undo;
+                    for (size_t i = uvec.size(); i-- > 0;) {
+                        if (uvec[i].forward.kind == OP_CREATE_MARKER && uvec[i].forward.uid == req.uid) {
+                            cancel_create_erase = true;
+                            cancel_create_idx = i;
+                            break;
+                        }
+                    }
+                }
+                if (!cancel_create_erase) {
+                    out_reject.reason = REJECT_INVALID;
+                    return false;
+                }
+            } else {
+                const MarkerRec& m = it->second;
+                inverse.kind = OP_CREATE_MARKER;
+                inverse.uid = m.uid;
+                inverse.class_id = m.class_id;
+                inverse.key = m.class_key;
+                inverse.act = m.act;
+                for (int i = 0; i < 3; i++)
+                    inverse.pos[i] = m.pos[i];
+                for (int i = 0; i < 4; i++)
+                    inverse.rot[i] = m.rot[i];
+                inverse.scale = m.scale;
+                inv_extra.has_elevation = true;
+                inv_extra.elevation = state.elevation_of(m.uid);
+            }
             leases.force_clear(req.uid);
             break;
         }
@@ -1500,9 +1626,16 @@ struct HostEditor {
             out_reject.reason = REJECT_INVALID;
             return false;
         }
+        if (cancel_create_erase) {
+            auto& uvec = history[actor].undo;
+            if (cancel_create_idx < uvec.size())
+                uvec.erase(uvec.begin() + (ptrdiff_t)cancel_create_idx);
+            fwd_extra.cancel_create = false;
+        } else {
+            history[actor].push_gesture({concrete, inverse, fwd_extra, inv_extra, std::move(del_snap)});
+        }
         if (out_applied_extra)
             *out_applied_extra = fwd_extra;
-        history[actor].push_gesture({concrete, inverse, fwd_extra, inv_extra, std::move(del_snap)});
         record_applied(actor, client_op_id, 0, concrete, fwd_extra, out_applied);
         return true;
     }

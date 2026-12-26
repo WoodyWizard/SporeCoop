@@ -1598,11 +1598,13 @@ static void test_pass2_ga_editor_audit_fixes()
         CHECK(!is_history_wrapped_captain_set(true, true));
         CHECK(!is_history_wrapped_captain_set(false, false));
 
-        // Terraform parent restore predicate preserves new Planet Theme parent (0x00B2CCCB).
-        CHECK(!should_restore_orig_terraform_parent(true, true));
-        CHECK(should_restore_orig_terraform_parent(true, false));
-        CHECK(!should_restore_orig_terraform_parent(false, false));
-        CHECK(!should_restore_orig_terraform_parent(false, true));
+        // Terraform parent restore predicate (SGA-35): only restore orig_parent when incoming blob
+        // actually carried 0x00B2CCCB yet failed to resolve; parentless base themes never restore orig_parent.
+        CHECK(!should_restore_orig_terraform_parent(true, true, true));
+        CHECK(should_restore_orig_terraform_parent(true, true, false));
+        CHECK(!should_restore_orig_terraform_parent(true, false, false));
+        CHECK(!should_restore_orig_terraform_parent(false, true, false));
+        CHECK(!should_restore_orig_terraform_parent(false, false, false));
     }
 
     // P1 #278 #31 + #311 #4: PendingCreateTracker tracks Paste moves and invalid Paste/drop cancellations.
@@ -1781,6 +1783,198 @@ static void test_pass2_ga_editor_audit_fixes()
     }
 }
 
+static void test_pass3_sga_editor_fixes()
+{
+    using namespace wire::adv_editor;
+
+    // SGA-23: Native Ctrl+Z / Ctrl+Y of RemoveClass re-snapshots DraftState from native markers
+    // instead of letting Pass C delete restored markers, keeping K_SNAPSHOT aligned with BLOB_RESOURCE.
+    {
+        HostEditor host;
+        MarkerRec m1 = mk_marker(1, 10, 1.f, 0.f, 0.f);
+        MarkerRec m2 = mk_marker(2, 20, 2.f, 0.f, 0.f);
+        MarkerRec m3 = mk_marker(3, 10, 3.f, 0.f, 0.f);
+        host.start_session(mk_key(0x555u), 200u, 2, 0, mk_key(0x99u), {m1, m2, m3}, 0);
+        host.state.set_elevation(1, 4.f);
+        host.state.set_elevation(2, 6.f);
+        host.state.set_elevation(3, 8.f);
+        host.leases.acquire_or_renew(1, 1, 10.0);
+        host.leases.acquire_or_renew(2, 1, 10.0);
+
+        // RemoveClass(10) prunes m1 and m3 from DraftState.
+        auto removed = host.on_class_removed(10);
+        CHECK(removed.size() == 2u);
+        CHECK(host.state.markers.size() == 1u && host.state.markers.count(2) == 1u);
+
+        // Native Ctrl+Z restores m1, m2, m3 in the native pool: rebind_draft_markers adopts m1 & m3 back!
+        std::vector<MarkerRec> restored_native = {m1, m2, m3};
+        std::vector<float> restored_elevs = {4.f, 6.f, 8.f};
+        std::vector<uint32_t> pref_uids = {0u, 2u, 0u};
+        auto assigned = rebind_draft_markers(host.state, &host.leases, host.next_uid, restored_native,
+                                             restored_elevs, 2, 0, mk_key(0x99u), &pref_uids);
+        CHECK(assigned.size() == 3u);
+        CHECK(assigned[1] == 2u);                         // surviving marker kept UID 2
+        CHECK(assigned[0] != 0u && assigned[0] != 2u);    // restored m1 got fresh valid UID
+        CHECK(assigned[2] != 0u && assigned[2] != 2u && assigned[2] != assigned[0]);
+        CHECK(host.state.markers.size() == 3u);           // ALL restored markers preserved (never deleted!)
+        CHECK(host.leases.holder_of(2, 10.0) == 1u);      // surviving lease intact
+        CHECK(std::fabs(host.state.elevation_of(assigned[0]) - 4.f) < 1e-4f);
+        CHECK(std::fabs(host.state.elevation_of(assigned[2]) - 8.f) < 1e-4f);
+
+        // K_SNAPSHOT chunks now carry all 3 markers cleanly aligned with BLOB_RESOURCE.
+        host.bump_rev_snapshot_only();
+        auto chunks = host.build_snapshot_chunks();
+        CHECK(chunks.size() == 1u && chunks[0].markers.size() == 3u);
+
+        // Native Ctrl+Y re-deletes Class 10 (only m2 remains): leases on removed UIDs are pruned.
+        host.leases.acquire_or_renew(assigned[0], 1, 10.0);
+        std::vector<MarkerRec> redo_native = {m2};
+        std::vector<float> redo_elevs = {6.f};
+        std::vector<uint32_t> redo_pref = {2u};
+        auto redo_assigned = rebind_draft_markers(host.state, &host.leases, host.next_uid, redo_native,
+                                                  redo_elevs, 2, 0, mk_key(0x99u), &redo_pref);
+        CHECK(redo_assigned.size() == 1u && redo_assigned[0] == 2u);
+        CHECK(host.state.markers.size() == 1u);
+        CHECK(host.leases.holder_of(assigned[0], 10.0) == kNoOwner);
+        CHECK(host.leases.holder_of(2, 10.0) == 1u);
+    }
+
+    // SGA-24: Cancelled Follower create emits non-history cancel-create OP_DELETE_MARKER, erasing the
+    // matching OP_CREATE_MARKER from history[actor].undo without pushing a second phantom undo entry.
+    {
+        // Wire compatibility of OpExtra::cancel_create tail (bit 4u).
+        OpExtra tx_cancel;
+        tx_cancel.cancel_create = true;
+        net::Writer wc;
+        write_op_extra_tail(wc, tx_cancel);
+        CHECK(wc.data.size() == 3u);
+        net::Reader rc(wc.data.data(), wc.data.size());
+        OpExtra rx_cancel;
+        read_op_extra_tail(rc, rx_cancel);
+        CHECK(rx_cancel.cancel_create && !rx_cancel.has_elevation && rx_cancel.clone_src_uid == 0u);
+
+        // Combined flags round-trip.
+        OpExtra tx_all{true, 9.5f, 77u, true};
+        net::Writer wa;
+        write_op_extra_tail(wa, tx_all);
+        net::Reader ra(wa.data.data(), wa.data.size());
+        OpExtra rx_all;
+        read_op_extra_tail(ra, rx_all);
+        CHECK(rx_all.has_elevation && std::fabs(rx_all.elevation - 9.5f) < 1e-4f &&
+              rx_all.clone_src_uid == 77u && rx_all.cancel_create);
+
+        // Case 1: Zero prior edits -> cancelled Follower create leaves undo_depth == 0 & redo_depth == 0.
+        HostEditor host;
+        GuestEditor guest;
+        guest.my_id = 1;
+        host.start_session(mk_key(0x700u), 300u, 1, 0, mk_key(0u), {}, 0);
+        auto snap = host.build_snapshot_chunks();
+        CHECK(snap.size() == 1u && guest.on_snapshot_chunk(snap[0]));
+
+        OpData create_bad = mk_create(5, 10.f, 20.f, 0.f);
+        OpApplied a_create;
+        OpReject rej;
+        OpExtra a_create_ex;
+        CHECK(host.apply_op(1, 101u, create_bad, 1.0, a_create, rej, nullptr, nullptr, nullptr, &a_create_ex));
+        CHECK(a_create.actor_undo_depth == 1u);
+        std::vector<OpApplied> ready;
+        guest.on_op_applied(a_create, ready, &a_create_ex);
+        CHECK(guest.my_undo_depth == 1u);
+
+        // Follower sends cancel_create delete for the aborted create UID.
+        OpData del_cancel;
+        del_cancel.kind = OP_DELETE_MARKER;
+        del_cancel.uid = a_create.op.uid;
+        OpExtra del_ex;
+        del_ex.cancel_create = true;
+        OpApplied a_del;
+        OpExtra a_del_ex;
+        CHECK(host.apply_op(1, 102u, del_cancel, 1.1, a_del, rej, nullptr, nullptr, &del_ex, &a_del_ex));
+        CHECK(host.state.markers.empty());
+        CHECK(host.undo_depth(1) == 0u && host.redo_depth(1) == 0u);
+        CHECK(a_del.actor_undo_depth == 0u && a_del.actor_redo_depth == 0u);
+        CHECK(!a_del_ex.cancel_create); // outgoing K_OP_APPLIED is standard OP_DELETE_MARKER
+
+        guest.on_op_applied(a_del, ready, &a_del_ex);
+        CHECK(guest.state.markers.empty());
+        CHECK(guest.my_undo_depth == 0u && guest.my_redo_depth == 0u);
+
+        // Ctrl+Z on Follower must NOT resurrect the cancelled marker!
+        UndoRouter ur;
+        ur.on_native_start(0u);
+        ur.mark_synced_gesture();
+        ur.on_cancel_history();
+        CHECK(ur.peek_undo(guest.my_undo_depth, false) == UndoRoute::None);
+        OpData undo_op;
+        undo_op.kind = OP_UNDO;
+        OpApplied a_undo;
+        CHECK(!host.apply_op(1, 103u, undo_op, 1.2, a_undo, rej));
+        CHECK(rej.reason == REJECT_NOTHING_TO_UNDO);
+
+        // Case 2: Prior real edit A followed by cancelled create B -> Ctrl+Z undoes real edit A (never resurrects B!).
+        OpData create_a = mk_create(3, 1.f, 2.f, 0.f);
+        OpApplied a_real;
+        CHECK(host.apply_op(1, 201u, create_a, 2.0, a_real, rej));
+        CHECK(host.undo_depth(1) == 1u);
+
+        OpData create_b = mk_create(4, 99.f, 99.f, 0.f);
+        OpApplied a_bad2;
+        CHECK(host.apply_op(1, 202u, create_b, 2.1, a_bad2, rej));
+        CHECK(host.undo_depth(1) == 2u);
+
+        // Security check: Follower 2 cannot abuse cancel_create to delete Follower 1's marker!
+        OpData spoof;
+        spoof.kind = OP_DELETE_MARKER;
+        spoof.uid = a_real.op.uid;
+        OpApplied a_spoof;
+        CHECK(!host.apply_op(2, 301u, spoof, 2.15, a_spoof, rej, nullptr, nullptr, &del_ex));
+        CHECK(rej.reason == REJECT_INVALID);
+        CHECK(host.state.markers.count(a_real.op.uid) == 1u);
+
+        // Follower 1 cancels B cleanly -> undo_depth drops 2 -> 1; next Undo removes A!
+        OpData cancel_b;
+        cancel_b.kind = OP_DELETE_MARKER;
+        cancel_b.uid = a_bad2.op.uid;
+        OpApplied a_cb;
+        CHECK(host.apply_op(1, 203u, cancel_b, 2.2, a_cb, rej, nullptr, nullptr, &del_ex));
+        CHECK(host.undo_depth(1) == 1u && host.state.markers.size() == 1u);
+        CHECK(host.state.markers.count(a_real.op.uid) == 1u);
+        CHECK(host.state.markers.count(a_bad2.op.uid) == 0u);
+
+        CHECK(host.apply_op(1, 204u, undo_op, 2.3, a_undo, rej));
+        CHECK(a_undo.op.kind == OP_DELETE_MARKER && a_undo.op.uid == a_real.op.uid);
+        CHECK(host.state.markers.empty() && host.undo_depth(1) == 0u);
+    }
+
+    // SGA-34: Leader SetCaptainAsset with Lock Captain (res+0x14C != 0) routes through Native CommitHistory
+    // so BLOB_RESOURCE syncs both captain_key and mbLockCaptain = 0 (and native Undo restores both).
+    {
+        CHECK(should_route_captain_set_native(true, true, true));
+        CHECK(!should_route_captain_set_native(true, false, true));
+        CHECK(!should_route_captain_set_native(false, true, true));
+        CHECK(!should_route_captain_set_native(true, true, false));
+
+        UndoRouter ur;
+        ur.on_native_start(0u);
+        // When routed native, h_SetCaptainAsset does NOT call mark_synced_gesture():
+        CHECK(ur.on_commit_history(0u) == UndoRoute::Native);
+        CHECK(ur.peek_undo(0u, true) == UndoRoute::Native);
+    }
+
+    // SGA-35: apply_terraform_props_blob only restores orig_parent when blob carried 0x00B2CCCB and failed to resolve.
+    {
+        // Switching from child theme (has_orig=true) to parentless base theme (had_prop=false, has_new=false):
+        // must NOT restore orig_parent!
+        CHECK(!should_restore_orig_terraform_parent(true, false, false));
+        // Switching to a child theme whose parent resolved cleanly: must NOT restore orig_parent.
+        CHECK(!should_restore_orig_terraform_parent(true, true, true));
+        // Switching to a child theme whose custom mod parent is missing on receiver: MUST restore orig_parent.
+        CHECK(should_restore_orig_terraform_parent(true, true, false));
+        // Receiver had no orig_parent: never restores.
+        CHECK(!should_restore_orig_terraform_parent(false, true, false));
+    }
+}
+
 int main()
 {
     test_family_gating();
@@ -1803,6 +1997,7 @@ int main()
     test_p0_21_synced_commit_history_action();
     test_p2_08_marker_pool_ui_entry_gate();
     test_pass2_ga_editor_audit_fixes();
+    test_pass3_sga_editor_fixes();
     printf("adv_editor_tests: %d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

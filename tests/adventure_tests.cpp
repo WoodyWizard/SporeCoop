@@ -1926,17 +1926,30 @@ static void test_pass2_ga_play_audit_fixes()
     CHECK(!is_live_play_state(6, true));
     CHECK(!is_live_play_state(0, true));
 
+    // SGA-05: ALL g_adv_jobs entries defer FIFO-intact while Esc menu (state == 4) is open under no-MP-pause.
+    CHECK(should_hold_adv_jobs_queue(4, true));
+    CHECK(!should_hold_adv_jobs_queue(4, false));
+    CHECK(!should_hold_adv_jobs_queue(3, true));
+    CHECK(!should_hold_adv_jobs_queue(5, true));
+    CHECK(!should_hold_adv_jobs_queue(6, true));
+    CHECK(!should_hold_adv_jobs_queue(0, true));
+
+    CHECK(!adv_job_requires_state3(0));
     CHECK(adv_job_requires_state3(1));                 // CreditGoal
     CHECK(adv_job_requires_state3(2));                 // UncreditGoal
-    CHECK(!adv_job_requires_state3(3));                // KillBuilding (live sim)
+    CHECK(adv_job_requires_state3(3));                 // KillBuilding (must defer on state == 4!)
     CHECK(adv_job_requires_state3(4));                 // ApplyOutcome (must defer, never discard!)
     CHECK(adv_job_requires_state3(5, ext::PROP_GATE_OPEN));
-    CHECK(!adv_job_requires_state3(5, ext::PROP_EXPLODE));
-    CHECK(!adv_job_requires_state3(6));                // AbilityFx
-    CHECK(!adv_job_requires_state3(7));                // SpawnMissingActor
-    CHECK(!adv_job_requires_state3(10));               // VehicleKill
+    CHECK(adv_job_requires_state3(5, ext::PROP_EXPLODE)); // PROP_EXPLODE (must defer on state == 4!)
+    CHECK(adv_job_requires_state3(6));                 // AbilityFx (must defer on state == 4!)
+    CHECK(adv_job_requires_state3(7));                 // SpawnMissingActor
+    CHECK(adv_job_requires_state3(10));                // VehicleKill (must defer on state == 4!)
     CHECK(adv_job_requires_state3(12));                // SyncTimers
-    CHECK(!adv_job_requires_state3(13));               // TimeSync
+    CHECK(adv_job_requires_state3(13));                // TimeSync
+    CHECK(adv_job_requires_state3(14));                // ApplyHit (SGA-05 / SGA-22 / PRB-08)
+    CHECK(adv_job_requires_state3(15));                // MirrorCreatureDeath (SGA-22)
+    CHECK(adv_job_requires_state3(16));                // PlayActorAnim (PRB-08)
+    CHECK(adv_job_requires_state3(17));                // SyncVehicles (PRB-08)
 
     // P1 #278 #30: Poison DoT dedup, 0.25 s cadence, damageType = 7, inclusive final tick; Charge 0x1F 10.0f & !baby.
     CHECK(kPoisonDotDamageType == 7);
@@ -2026,6 +2039,131 @@ static void test_pass2_ga_play_audit_fixes()
     CHECK(std::fabs(scale_player_hit_npc(comp_hit, 200) - 20.f) < 1e-4f);
 }
 
+static void test_pass3_sga_play_fixes()
+{
+    printf("adventure: Pass 3 SGA-05, SGA-21, SGA-25 fixes\n");
+    using namespace adventure;
+
+    // SGA-05: Freeze PoisonDotTracker timer accumulation while Esc menu (state == 4) is open under no-MP-pause.
+    {
+        PoisonDotTracker pd;
+        pd.apply_or_refresh(99u, 700u, 20.f, 2.0, 10.0); // 8 ticks of 5 dmg from 10.25 to 12.00
+        auto d1 = pd.step(99u, 10.25);
+        auto d2 = pd.step(99u, 10.50);
+        CHECK(d1.size() == 1u && d2.size() == 1u);
+
+        // Esc opens at t = 10.60 and stays open for 10.0 s (until t = 20.60).
+        pd.pause(10.60);
+        CHECK(pd.paused);
+        pd.pause(15.00); // repeated pause calls while state == 4 must not reset paused_at!
+        pd.pause(20.00);
+
+        // Esc closes at t = 20.60: shifted next_tick = 10.75 + 10.0 = 20.75, end_at = 22.00.
+        // Zero ticks burst at t = 20.60!
+        auto d_resume = pd.step(99u, 20.60);
+        CHECK(!pd.paused);
+        CHECK(d_resume.empty());
+
+        // Remaining 6 ticks fire cleanly at 20.75..22.00 (no lost ticks, no burst!).
+        int rem_ticks = 0;
+        float rem_dmg = 0.f;
+        for (int ms = 750; ms <= 2500; ms += 250) {
+            auto due = pd.step(99u, 20.0 + (double)ms / 1000.0);
+            for (const auto& t : due) {
+                CHECK(t.target_serial == 700u);
+                rem_ticks++;
+                rem_dmg += t.damage;
+            }
+        }
+        CHECK(rem_ticks == 6);
+        CHECK(std::fabs(rem_dmg - 30.f) < 1e-4f);
+        CHECK(pd.empty());
+
+        // Applying a new DoT while paused shifts existing entries up to now without over-shifting the new entry.
+        pd.apply_or_refresh(99u, 701u, 10.f, 1.0, 30.0); // next=30.25, end=31.00
+        pd.pause(30.10);
+        pd.apply_or_refresh(99u, 702u, 10.f, 1.0, 35.10); // 701 shifted +5.0 -> 35.25..36.00; 702 -> 35.35..36.10
+        auto d_at_38_10 = pd.step(99u, 38.10);            // resumed after +3.0 -> 701: 38.25, 702: 38.35
+        CHECK(d_at_38_10.empty());
+        auto d_at_38_25 = pd.step(99u, 38.25);
+        CHECK(d_at_38_25.size() == 1u && d_at_38_25[0].target_serial == 701u);
+        auto d_at_38_35 = pd.step(99u, 38.35);
+        CHECK(d_at_38_35.size() == 1u && d_at_38_35[0].target_serial == 702u);
+
+        pd.pause(39.0);
+        pd.clear();
+        CHECK(!pd.paused && pd.empty());
+    }
+
+    // SGA-21: Unified GA party scaling directly respects core.party_tuning on both Host and Guests
+    // (no double-scaling and no is_host()-only tuning probe).
+    {
+        // core.party_tuning off -> always 100% on both Host and Guests across all choices and party sizes.
+        CHECK(resolve_ga_party_percent_tuned(false, 4 /*kAuto*/, 2, false) == 100);
+        CHECK(resolve_ga_party_percent_tuned(false, 4 /*kAuto*/, 4, false) == 100);
+        CHECK(resolve_ga_party_percent_tuned(false, 3 /*k200*/, 4, false) == 100);
+        CHECK(resolve_ga_party_percent_tuned(false, 6 /*k300*/, 4, false) == 100);
+
+        // core.party_tuning on -> exact unified scaling for active GA participants; 100% solo or Space Rivals.
+        CHECK(resolve_ga_party_percent_tuned(true, 4 /*kAuto*/, 1, false) == 100);
+        CHECK(resolve_ga_party_percent_tuned(true, 3 /*k200*/, 1, false) == 100);
+        CHECK(resolve_ga_party_percent_tuned(true, 4 /*kAuto*/, 4, true) == 100);
+        CHECK(resolve_ga_party_percent_tuned(true, 6 /*k300*/, 4, true) == 100);
+        CHECK(resolve_ga_party_percent_tuned(true, 4 /*kAuto*/, 2, false) == 125);
+        CHECK(resolve_ga_party_percent_tuned(true, 4 /*kAuto*/, 3, false) == 150);
+        CHECK(resolve_ga_party_percent_tuned(true, 4 /*kAuto*/, 4, false) == 175);
+        CHECK(resolve_ga_party_percent_tuned(true, 3 /*k200*/, 2, false) == 200);
+        CHECK(resolve_ga_party_percent_tuned(true, 6 /*k300*/, 2, false) == 300);
+
+        // Single-scaling check: 20 raw NPC damage at 200% must scale once to 40 (never squared to 80).
+        const int pct = resolve_ga_party_percent_tuned(true, 3 /*k200*/, 2, false);
+        const float scaled_once = 20.f * (float)pct / 100.f;
+        CHECK(std::fabs(scaled_once - 40.f) < 1e-4f);
+    }
+
+    // SGA-25: Spawner-created instance detection and visited-object ID resolution for Kind 1 / Kind 9 goals.
+    {
+        // Marker-placed object: readable marker whose class_id at +0x00 matches obj+0x1C.
+        CHECK(!is_spawner_created_instance(true, 7, 7));
+        // Spawner-created object: null/unreadable marker OR spawner marker class_id != spawned class_id.
+        CHECK(is_spawner_created_instance(false, -1, 7));
+        CHECK(is_spawner_created_instance(true, 2 /*spawner*/, 7 /*spawned creature*/));
+
+        uint8_t spawner_mk[0x24] = {};
+        int32_t spawner_cls = 2;
+        std::memcpy(spawner_mk, &spawner_cls, sizeof(spawner_cls));
+        const uint32_t shared_sig = marker_sig(spawner_mk, 7);
+        CHECK(shared_sig != 0u);
+
+        // Non-spawner object preserves exact marker_sig and still deduplicates repeated credits on same landmark.
+        const uint32_t landmark_id = resolve_goal_visited_object_id(shared_sig, false, 1001u);
+        CHECK(landmark_id == shared_sig);
+        GoalVisitedTracker gv;
+        CHECK(gv.mark_visited(0, 0, landmark_id));
+        CHECK(!gv.mark_visited(0, 0, landmark_id));
+
+        // Paired spawner-created creatures (#1 host_key=1001, #2 host_key=1002, #3 host_key=1003) sharing
+        // the exact same spawner marker_sig resolve to distinct stable IDs across Leader and Follower!
+        const uint32_t sp1 = resolve_goal_visited_object_id(shared_sig, true, 1001u);
+        const uint32_t sp2 = resolve_goal_visited_object_id(shared_sig, true, 1002u);
+        const uint32_t sp3 = resolve_goal_visited_object_id(shared_sig, true, 1003u);
+        CHECK(sp1 != 0u && sp2 != 0u && sp3 != 0u);
+        CHECK(sp1 != sp2 && sp2 != sp3 && sp1 != sp3);
+        CHECK(gv.mark_visited(0, 1, sp1));  // 1st spawned creature credited
+        CHECK(!gv.mark_visited(0, 1, sp1)); // same spawned creature #1 still deduplicated across peers!
+        CHECK(gv.mark_visited(0, 1, sp2));  // 2nd spawned creature accepted (never dropped!)
+        CHECK(gv.mark_visited(0, 1, sp3));  // 3rd spawned creature accepted
+
+        // Non-creature / unpaired spawner instances (paired_host_key == 0) bypass marker_sig dedup (object_id == 0)
+        // so 2nd+ Follower Move-To / Give/Deliver credits are never dropped.
+        const uint32_t prop_id = resolve_goal_visited_object_id(shared_sig, true, 0u);
+        CHECK(prop_id == 0u);
+        CHECK(gv.mark_visited(0, 2, prop_id));
+        CHECK(gv.mark_visited(0, 2, prop_id));
+        CHECK(gv.mark_visited(0, 2, prop_id));
+    }
+}
+
 int main()
 {
     test_marker_sig();
@@ -2053,6 +2191,7 @@ int main()
     test_p0_22_23_gate_unlink_and_ability_hit();
     test_wave2_ga_p1_44_45_46_47();
     test_pass2_ga_play_audit_fixes();
+    test_pass3_sga_play_fixes();
     // Audit 0.8.10: GuestRespawnState with allow_zero_lives transitions cleanly to downed instead of returning false
     {
         adventure::GuestRespawnState grs;

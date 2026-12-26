@@ -155,6 +155,30 @@ inline uint32_t marker_sig(const void* marker_bytes_36, int32_t class_id)
     return h ? h : 1u;
 }
 
+// SGA-25: Detects spawner-created scenario instances (EP1 0x00F21EE1..0x00F21F0A -> 0x00EEDD40).
+// Spawner-created objects carry either a null marker (+0x18) or the spawner's own cScenarioMarker*
+// whose class_id at marker+0x00 differs from the spawned instance's class_id at obj+0x1C.
+inline bool is_spawner_created_instance(bool has_readable_marker, int32_t marker_class_id, int32_t obj_class_id)
+{
+    return !has_readable_marker || marker_class_id != obj_class_id;
+}
+
+// SGA-25: Computes a stable visited-tracking object ID for Kind 1 (Move To) and Kind 9 (Give/Deliver) goals.
+// Marker-placed instances use their unique marker_sig; spawner-created instances share the spawner's single
+// marker_sig, so identify them by paired host_key (domain-mixed so it never collides with marker_sig) or
+// return 0 to bypass marker_sig deduplication for unpaired/non-creature spawns.
+inline uint32_t resolve_goal_visited_object_id(uint32_t marker_hash, bool spawner_created,
+                                               uint32_t paired_host_key = 0)
+{
+    if (!spawner_created)
+        return marker_hash;
+    if (paired_host_key != 0) {
+        uint32_t h = fmix32(paired_host_key ^ 0x5A3C96A5u);
+        return h ? h : 1u;
+    }
+    return 0u;
+}
+
 inline bool peer_supports(const std::vector<net::FamilyRev>& fams, bool has)
 {
     return net::compat::has_minor(fams, has, (uint8_t)net::Family::creature, 1, wire::adventure::kCreatureMinor);
@@ -530,6 +554,15 @@ inline int resolve_ga_party_percent(bool is_host, int choice, int active_players
     return adventure_party_percent(choice, active_players, rivals_mode);
 }
 
+// SGA-21: Unified GA party scaling resolver driven directly by the core.party_tuning switch on both Host and Guests.
+// Returns 100 whenever tuning is disabled, in Space Rivals, or when running GA solo (active_players <= 1).
+inline int resolve_ga_party_percent_tuned(bool tuning_on, int choice, int active_players, bool rivals_mode = false)
+{
+    if (!tuning_on)
+        return 100;
+    return adventure_party_percent(choice, active_players, rivals_mode);
+}
+
 inline float scale_player_hit_npc(float damage, int pct)
 {
     if (!std::isfinite(damage) || damage <= 0.f || pct <= 0 || pct == 100)
@@ -640,21 +673,22 @@ inline bool should_sync_vehicle_hp(float local_hp, float remote_hp)
 }
 
 // Under no-MP-pause (pause_guard), GA Esc menu (state == 4) keeps live simulation running;
-// treat it as live play while deferring native state==3-gated jobs (CreditGoal/UncreditGoal/ApplyOutcome/
-// PROP_GATE_OPEN/SyncTimers) until Esc closes instead of discarding them.
+// SGA-05: Hold the entire g_adv_jobs queue FIFO-intact while state == 4 && no_mp_pause so destructive kills,
+// befriends/allies, prop explosions, building/vehicle kills, and goal credits never execute while Spore's
+// native state==3 gates (0x00F1ACF6, 0x00F1C83A, 0x00F1D316, 0x00F1D3E6, 0x00F1B474) silently drop credits.
 inline bool is_live_play_state(int32_t state, bool no_mp_pause)
 {
     return state == 3 || (state == 4 && no_mp_pause);
 }
 
-inline bool adv_job_requires_state3(uint8_t job_kind, uint8_t prop_subtype = 0)
+inline bool should_hold_adv_jobs_queue(int32_t state, bool no_mp_pause)
 {
-    // AdvJobKind: 1=CreditGoal, 2=UncreditGoal, 4=ApplyOutcome, 5=PropEvent, 12=SyncTimers; PROP_GATE_OPEN=4
-    if (job_kind == 1u || job_kind == 2u || job_kind == 4u || job_kind == 12u)
-        return true;
-    if (job_kind == 5u && prop_subtype == 4u)
-        return true;
-    return false;
+    return state == 4 && no_mp_pause;
+}
+
+inline bool adv_job_requires_state3(uint8_t job_kind, uint8_t /*prop_subtype*/ = 0)
+{
+    return job_kind != 0u;
 }
 
 // Charge (0x1F) knockback matches retail EP1 sKnockbackScale (0x01582ED0 = 10.0f) and skips
@@ -683,16 +717,57 @@ struct PoisonDotEntry {
 struct PoisonDotTracker {
     static constexpr size_t kMaxEntries = 32;
     std::vector<PoisonDotEntry> entries;
+    bool paused = false;
+    double paused_at = 0.0;
 
-    void clear() { entries.clear(); }
+    void clear()
+    {
+        entries.clear();
+        paused = false;
+        paused_at = 0.0;
+    }
     bool empty() const { return entries.empty(); }
     size_t size() const { return entries.size(); }
+
+    void shift_entries(double dt)
+    {
+        if (!std::isfinite(dt) || dt <= 0.0)
+            return;
+        for (auto& e : entries) {
+            e.next_tick += dt;
+            e.end_at += dt;
+        }
+    }
+
+    // SGA-05: Freeze DoT timer accumulation while Esc menu (state == 4) is open under no-MP-pause so
+    // ticks neither fire during state == 4 nor burst all at once on Esc resume.
+    void pause(double now)
+    {
+        if (!paused && std::isfinite(now)) {
+            paused = true;
+            paused_at = now;
+        }
+    }
+
+    void resume(double now)
+    {
+        if (!paused)
+            return;
+        if (std::isfinite(now))
+            shift_entries(now - paused_at);
+        paused = false;
+        paused_at = 0.0;
+    }
 
     void apply_or_refresh(uint32_t run_id, uint32_t target_serial, float dps, double duration_sec, double now)
     {
         if (run_id == 0 || target_serial == 0 || !std::isfinite(dps) || dps <= 0.f ||
-            !std::isfinite(duration_sec) || duration_sec <= 0.f)
+            !std::isfinite(duration_sec) || duration_sec <= 0.f || !std::isfinite(now))
             return;
+        if (paused) {
+            shift_entries(now - paused_at);
+            paused_at = now;
+        }
         float clamped_dps = std::clamp(dps, 0.5f, 200.f);
         double clamped_dur = std::clamp(duration_sec, kPoisonDotRateSec, 30.0);
         double end_at = now + clamped_dur;
@@ -718,6 +793,8 @@ struct PoisonDotTracker {
 
     std::vector<DueTick> step(uint32_t active_run_id, double now)
     {
+        if (paused)
+            resume(now);
         std::vector<DueTick> due;
         for (auto it = entries.begin(); it != entries.end();) {
             if (it->run_id != active_run_id) {

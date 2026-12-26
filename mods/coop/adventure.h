@@ -46,8 +46,15 @@ bool should_skip_ai(void* creature);
 // Called by npc.cpp ai_target: true allows host NPC AI to target partner captain puppets in kScenario.
 bool host_ai_targets_partners();
 
-// Called by npc.cpp on host: true when `from` is the authoritative GA run leader for `target` in the same mission.
+// Called by npc.cpp: true when `from` is the authoritative GA run leader for `target` in the same mission.
 bool is_leader_of(uint8_t from, uint8_t target);
+
+// Unified GA party difficulty scaling percent for active mission participants (100 when solo, Space Rivals,
+// not in scenario, or core.party_tuning is off). Used by npc.cpp::ga_npc_hits_player() (SGA-21).
+int current_ga_party_percent();
+
+// Called by player_rules.cpp h_AbilityUse: true while local captain is in GA downed state (SGA-36).
+bool local_downed();
 
 // Called by npc.cpp damage_filter when in kScenario: returns false if damage was consumed/forwarded by adventure sync.
 bool damage_filter(void* creature, float& damage, int type, void* attacker);
