@@ -906,11 +906,12 @@ std::string drawn_cam_command(const char* arg)
            (g_settransform_hooks.any() ? "" : " (SetTransform not hooked)");
 }
 
-static void latch_device(IDirect3DDevice9* dev, HWND cand_hwnd, const D3DPRESENT_PARAMETERS* pp);
+static void latch_device(IDirect3DDevice9* dev, HWND cand_hwnd, const D3DPRESENT_PARAMETERS* pp,
+                         bool emit_reset = true);
 
 // INF-02: if CreateDevice/Ex failed after clearing g_dev, re-latch the previous device only once
 // the game actually invokes Present/Reset on that exact pointer (never AddRef/deref on failure).
-static bool try_relatch_prev_device(IDirect3DDevice9* dev)
+static bool try_relatch_prev_device(IDirect3DDevice9* dev, bool emit_reset = true)
 {
     if (!dev || g_prev_dev_on_fail.load(std::memory_order_acquire) != dev)
         return false;
@@ -924,7 +925,7 @@ static bool try_relatch_prev_device(IDirect3DDevice9* dev)
         g_prev_hwnd_on_fail = nullptr;
     }
     SKLOG(SK_WARN, "d3d9: re-latching previous device %p after failed CreateDevice", (void*)dev);
-    latch_device(dev, prev_hwnd, nullptr);
+    latch_device(dev, prev_hwnd, nullptr, emit_reset);
     return true;
 }
 
@@ -975,7 +976,7 @@ static HRESULT WINAPI h_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp)
     Reset_t orig = g_reset_hooks.find(vt(dev)[16]);
     if (!orig)
         return D3DERR_INVALIDCALL;
-    if (dev != g_dev && !try_relatch_prev_device(dev))
+    if (dev != g_dev && !try_relatch_prev_device(dev, false))
         return orig(dev, pp);
     log_pp("device Reset asks for", pp);
     vsync_apply(pp);
@@ -1113,7 +1114,7 @@ static void release_old_device_before_create()
     if (tri_sb) tri_sb->Release();
 }
 
-static void latch_device(IDirect3DDevice9* dev, HWND cand_hwnd, const D3DPRESENT_PARAMETERS* pp)
+static void latch_device(IDirect3DDevice9* dev, HWND cand_hwnd, const D3DPRESENT_PARAMETERS* pp, bool emit_reset)
 {
     int bb_w = pp ? (int)pp->BackBufferWidth : 0;
     int bb_h = pp ? (int)pp->BackBufferHeight : 0;
@@ -1169,7 +1170,9 @@ static void latch_device(IDirect3DDevice9* dev, HWND cand_hwnd, const D3DPRESENT
     focus_attach_window(cand_hwnd);
     if (pp)
         borderless_video_mode(pp->Windowed != 0); // BUG-0865
-    if (g_device_lost_notified.exchange(false, std::memory_order_acq_rel))
+    if (emit_reset && g_device_lost_notified.load(std::memory_order_acquire) &&
+        dev->TestCooperativeLevel() == D3D_OK &&
+        g_device_lost_notified.exchange(false, std::memory_order_acq_rel))
         fire(SK_EV_DEVICE_RESET, dev);
 }
 

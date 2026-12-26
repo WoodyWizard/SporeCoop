@@ -496,6 +496,10 @@ static int c_mods(void*, int, const char* const*, SkOut* o)
 
 static int c_mod_op(void* user, int argc, const char* const* argv, SkOut* o)
 {
+    if (!unsafe_commands_allowed()) {
+        outf(o, "mod load/reload/unload is disabled outside dev/lab mode");
+        return 1;
+    }
     NEED(2, "mod.<reload|load|unload> <name>");
     std::string err;
     int op = (int)(intptr_t)user;
@@ -650,6 +654,10 @@ static int c_hang(void*, int, const char* const*, SkOut* o)
 
 static int c_probe(void*, int argc, const char* const* argv, SkOut* o)
 {
+    if (!unsafe_commands_allowed()) {
+        outf(o, "probe is disabled outside dev/lab mode");
+        return 1;
+    }
     NEED(2, "probe <addr|sym> - record calls (this, args, callers)");
     uintptr_t a;
     if (!parse_addr(argv[1], a)) { outf(o, "bad address"); return 1; }
