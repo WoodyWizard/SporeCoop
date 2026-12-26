@@ -307,9 +307,8 @@ COOP_FIX("civ.local_play_gate", "BUG-1478", g_local_play_gate_fix,
          "civ: a guest playing another Civ world of its own keeps its own income, growth, captures and superweapons");
 bool guest_holds()
 {
-    return !local_play() &&
-           civlogic::guest_holds(g_local_play_gate_fix, is_guest(), game::mode_id() == modes::kCiv,
-                                 own_world::elsewhere());
+    return civlogic::guest_holds_civ_action(g_local_play_gate_fix, is_guest(), game::mode_id() == modes::kCiv,
+                                            own_world::elsewhere(), local_play());
 }
 
 void* nm() { return game::noun_manager(); }

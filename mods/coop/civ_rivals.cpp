@@ -1964,10 +1964,11 @@ static void reset_state(bool defer_native = false)
 {
     // Pass 3 NET-16 + TC-04: Snapshot pending native restores and clear all mod state immediately, then
     // defer native engine calls outside Present() via H->run_outside_frame (synchronous on EndPath::Unload).
+    // Note: kSessionEnd runs AFTER g_sess.leave() has cleared role() to None, so never gate these restores
+    // on is_host().
     restore_guest_sw_tools();
     const bool was_swapped = g_swap_applied;
     const uint32_t saved_orig_host_pol = g_orig_host_pol;
-    const bool was_host = is_host();
     const bool in_save = g_in_save;
     const uint32_t wepoch = game::world_epoch();
 
@@ -2013,7 +2014,7 @@ static void reset_state(bool defer_native = false)
     const creations::Key host_sp_orig = g_host_species_orig.instance ? g_host_species_orig : g_host_species_want;
 
     std::vector<uint32_t> guest_pols_clear;
-    if (was_host) {
+    if (!was_swapped) {
         for (int i = 1; i < kMaxPlayers; i++) {
             if (g_nations[i].assigned && g_nations[i].pol_id)
                 guest_pols_clear.push_back(g_nations[i].pol_id);
@@ -2024,7 +2025,7 @@ static void reset_state(bool defer_native = false)
         if (pt.target_city.p)
             trade_clears.push_back({sp_pol, pt.target_city.p});
 
-    auto do_native_restore = [was_swapped, saved_orig_host_pol, was_host, in_save, wepoch,
+    auto do_native_restore = [was_swapped, saved_orig_host_pol, in_save, wepoch,
                               applied_to_restore = std::move(applied_to_restore),
                               saved_air_restore = std::move(saved_air_restore), host_sp_applied, host_sp_orig,
                               guest_pols_clear = std::move(guest_pols_clear),
@@ -2082,15 +2083,16 @@ static void reset_state(bool defer_native = false)
                     }
                 }
             }
-            if (was_host) {
-                void* orig_pc = orig_player_civ();
-                for (uint32_t pol : guest_pols_clear) {
-                    if (void* gc = civ_by_pol(pol); gc && gc != orig_pc && skg::readable(gc, kCivIsPlayer + 1))
-                        F<uint8_t>(gc, kCivIsPlayer) = 0;
+            if (!was_swapped && !guest_pols_clear.empty()) {
+                if (void* orig_pc = orig_player_civ()) {
+                    for (uint32_t pol : guest_pols_clear) {
+                        if (void* gc = civ_by_pol(pol); gc && gc != orig_pc && skg::readable(gc, kCivIsPlayer + 1))
+                            F<uint8_t>(gc, kCivIsPlayer) = 0;
+                    }
                 }
-                for (const auto& [sp_pol, cp] : trade_clears)
-                    clear_sender_trade_state_if_matching(sp_pol, cp);
             }
+            for (const auto& [sp_pol, cp] : trade_clears)
+                clear_sender_trade_state_if_matching(sp_pol, cp);
         }
     };
 
@@ -2291,14 +2293,12 @@ static void on_lifecycle_event(const lifecycle::Ctx& c)
                                         trade_clears = std::move(trade_clears)]() mutable {
                     if (game::world_epoch() != wepoch)
                         return;
-                    if (was_host) {
-                        for (const auto& [sp_pol, cp] : trade_clears)
-                            clear_sender_trade_state_if_matching(sp_pol, cp);
-                    }
+                    for (const auto& [sp_pol, cp] : trade_clears)
+                        clear_sender_trade_state_if_matching(sp_pol, cp);
                     if (!pol || player_of_pol(pol) >= 0)
                         return;
                     void* gc = (game::mode_id() == modes::kCiv && civ::nm()) ? civ_by_pol(pol) : nullptr;
-                    if (was_host && gc && skg::readable(gc, kCivIsPlayer + 1))
+                    if (was_host && gc && gc != orig_player_civ() && skg::readable(gc, kCivIsPlayer + 1))
                         F<uint8_t>(gc, kCivIsPlayer) = 0;
                     if (has_s || !drecs.empty()) {
                         if (gc)
