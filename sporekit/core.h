@@ -49,6 +49,7 @@ extern SkMod g_kit_mod;
 const std::wstring& game_dir();  // ...\SporebinEP1 (no trailing slash)
 const std::wstring& mods_dirw(); // ...\SporebinEP1\mods
 int instance_id();
+bool dev_mode();
 int ini_int(const std::wstring& file, const char* section, const char* key, int def);
 std::string ini_str(const std::wstring& file, const char* section, const char* key,
                     const char* def);

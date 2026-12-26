@@ -784,11 +784,67 @@ std::string diag_write_bundle_with(const char* reason, const std::string& existi
     for (auto& f : newest(reps, 3))
         add(dir + L"\\" + f, "reports/" + narrow(f), kLogCap, true);
     std::wstring mods = mods_dirw();
+    std::vector<std::string> packed_inis;
+    auto sanitize_ini_name = [&](const std::wstring& wf) -> std::string {
+        std::string raw = narrow(wf);
+        // Strip trailing .ini (case-insensitive)
+        if (raw.size() >= 4) {
+            std::string ext = lower(raw.substr(raw.size() - 4));
+            if (ext == ".ini")
+                raw.resize(raw.size() - 4);
+        }
+        std::string stem;
+        stem.reserve(raw.size());
+        for (unsigned char ch : raw) {
+            if (ch >= 'A' && ch <= 'Z')
+                ch = (unsigned char)(ch + ('a' - 'A'));
+            bool ok = ch >= 0x20 && ch <= 0x7E && !strchr("/\\:*?\"<>|", (char)ch);
+            stem.push_back(ok ? (char)ch : '_');
+        }
+        // Collapse ".." sequences and strip leading/trailing dots or spaces (matches net/sreport.h plain_file)
+        while (true) {
+            size_t dd = stem.find("..");
+            if (dd == std::string::npos)
+                break;
+            stem.replace(dd, 2, "_");
+        }
+        while (!stem.empty() && (stem.front() == '.' || stem.front() == ' '))
+            stem.erase(stem.begin());
+        while (!stem.empty() && (stem.back() == '.' || stem.back() == ' '))
+            stem.pop_back();
+        if (stem.empty())
+            stem = "mod";
+        // Avoid Windows reserved device names
+        auto is_reserved_stem = [](const std::string& s) {
+            std::string base = s.substr(0, s.find('.'));
+            if (base == "con" || base == "prn" || base == "aux" || base == "nul")
+                return true;
+            if (base.size() == 4 &&
+                (base.compare(0, 3, "com") == 0 || base.compare(0, 3, "lpt") == 0) &&
+                base[3] >= '1' && base[3] <= '9')
+                return true;
+            return false;
+        };
+        if (is_reserved_stem(stem))
+            stem = "ini_" + stem;
+        if (stem.size() > 108)
+            stem.resize(108);
+        while (!stem.empty() && (stem.back() == '.' || stem.back() == ' '))
+            stem.pop_back();
+        if (stem.empty())
+            stem = "mod";
+        std::string cand = stem + ".ini";
+        for (int n = 2; std::find(packed_inis.begin(), packed_inis.end(), cand) != packed_inis.end(); n++)
+            cand = stem + "-" + std::to_string(n) + ".ini";
+        packed_inis.push_back(cand);
+        return cand;
+    };
     for (auto& f : files_in(mods, L"*.ini")) {
         std::vector<uint8_t> d;
         if (read_file_tail(mods + L"\\" + f, 1u << 20, d)) {
-            total += d.size();
-            z.push_back({"settings/" + narrow(f), redacted_ini(d)});
+            std::vector<uint8_t> red = redacted_ini(d);
+            total += red.size();
+            z.push_back({"settings/" + sanitize_ini_name(f), std::move(red)});
         }
     }
     for (auto& f : newest(files_in(dir + L"\\previous", L"*.log"), 6))
@@ -1132,31 +1188,108 @@ static DWORD WINAPI crash_report_thread(void* p)
     return 0;
 }
 
-// BUG-0056: a stack overflow leaves the crashed thread about one page of stack; creating a thread
-// there (or formatting, logging) overflows again and Windows ends the game without a report. This
-// thread is made at boot and waits: the filter only signals it and waits for it.
+// BUG-0056 / INF-03: pre-allocated standby thread and pre-cached logs paths so unhandled
+// exceptions (stack overflow, OOM, heap corruption, Loader Lock faults) perform zero heap
+// allocations and zero Loader Lock calls on the crashed thread and still persist a short report.
 static CrashJob g_so_job;
 static HANDLE g_so_go, g_so_done;
 static const char* g_so_what = "stack overflow"; // BUG-0956: the same thread writes the report of an off-stack fault
+static wchar_t g_logs_dir_w[MAX_PATH * 2];
+static char g_logs_dir_u8[MAX_PATH * 3];
+
+static void write_emergency_short_report(char* base_out, size_t base_cap)
+{
+    if (!base_out || base_cap < 32)
+        return;
+    base_out[0] = '\0';
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    int inst = instance_id();
+    int bn = inst > 1 ? snprintf(base_out, base_cap, "crash-%04d%02d%02d-%02d%02d%02d-i%d", st.wYear, st.wMonth,
+                                 st.wDay, st.wHour, st.wMinute, st.wSecond, inst)
+                      : snprintf(base_out, base_cap, "crash-%04d%02d%02d-%02d%02d%02d", st.wYear, st.wMonth,
+                                 st.wDay, st.wHour, st.wMinute, st.wSecond);
+    if (bn <= 0 || (size_t)bn >= base_cap || !g_logs_dir_w[0])
+        return;
+    wchar_t path_w[MAX_PATH * 2 + 80];
+    size_t dlen = wcslen(g_logs_dir_w);
+    if (dlen + (size_t)bn + 8 >= (sizeof path_w / sizeof path_w[0]))
+        return;
+    memcpy(path_w, g_logs_dir_w, dlen * sizeof(wchar_t));
+    size_t pos = dlen;
+    path_w[pos++] = L'\\';
+    for (int i = 0; i < bn; i++)
+        path_w[pos++] = (wchar_t)(unsigned char)base_out[i];
+    path_w[pos++] = L'.';
+    path_w[pos++] = L't';
+    path_w[pos++] = L'x';
+    path_w[pos++] = L't';
+    path_w[pos] = L'\0';
+
+    DWORD code = (g_so_job.ep && g_so_job.ep->ExceptionRecord) ? g_so_job.ep->ExceptionRecord->ExceptionCode : 0;
+    uintptr_t eip = (g_so_job.ep && g_so_job.ep->ContextRecord) ? g_so_job.ep->ContextRecord->Eip : 0;
+    const char* bname = g_build_name_cached.load(std::memory_order_acquire);
+    if (!bname || !*bname)
+        bname = "unknown build";
+    char msg[512];
+    int mlen = snprintf(msg, sizeof msg,
+                        "SporeCoop crash %s (short: the full report is being written over this file)\n"
+                        "SporeKit " SK_VERSION ", game %s\n"
+                        "exception 0x%08lX %s at 0x%08X ? (thread %lu)\n",
+                        base_out, bname, code, code_name(code), (unsigned)eip, g_so_job.tid);
+    if (mlen > 0) {
+        size_t nwrite = (size_t)mlen < sizeof msg ? (size_t)mlen : sizeof msg - 1;
+        HANDLE f = CreateFileW(path_w, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, 0, nullptr);
+        if (f != INVALID_HANDLE_VALUE) {
+            DWORD w = 0;
+            WriteFile(f, msg, (DWORD)nwrite, &w, nullptr);
+            CloseHandle(f);
+        }
+    }
+    // Also record last-problem.txt with zero heap allocations in case later steps stall on heap/Loader Lock.
+    if (g_logs_dir_u8[0]) {
+        wchar_t lp_w[MAX_PATH * 2 + 32];
+        static const wchar_t kLpTail[] = L"\\last-problem.txt";
+        size_t tlen = (sizeof kLpTail / sizeof kLpTail[0]) - 1;
+        if (dlen + tlen + 1 < (sizeof lp_w / sizeof lp_w[0])) {
+            memcpy(lp_w, g_logs_dir_w, dlen * sizeof(wchar_t));
+            memcpy(lp_w + dlen, kLpTail, (tlen + 1) * sizeof(wchar_t));
+            char lp_txt[MAX_PATH * 3 + 96];
+            int lplen = snprintf(lp_txt, sizeof lp_txt, "crashed\n%s\\%s.txt\n", g_logs_dir_u8, base_out);
+            if (lplen > 0) {
+                size_t lpw = (size_t)lplen < sizeof lp_txt ? (size_t)lplen : sizeof lp_txt - 1;
+                HANDLE lf = CreateFileW(lp_w, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, 0, nullptr);
+                if (lf != INVALID_HANDLE_VALUE) {
+                    DWORD w = 0;
+                    WriteFile(lf, lp_txt, (DWORD)lpw, &w, nullptr);
+                    CloseHandle(lf);
+                }
+            }
+        }
+    }
+}
 
 static DWORD WINAPI so_report_thread(void*)
 {
     WaitForSingleObject(g_so_go, INFINITE);
+    char base_buf[64] = "";
+    write_emergency_short_report(base_buf, sizeof base_buf);
     report_step("the short report", [&] {
-        g_so_job.base = report_base(true);
+        g_so_job.base = base_buf[0] ? std::string(base_buf) : report_base(true);
         DWORD code = g_so_job.ep->ExceptionRecord->ExceptionCode;
         uintptr_t eip = g_so_job.ep->ContextRecord->Eip;
         char b[512];
         std::string bname = build_name_str();
+        std::string w = where(eip);
         snprintf(b, sizeof b,
                  "SporeCoop crash %s (short: the full report is being written over this file)\n"
                  "SporeKit " SK_VERSION ", game %s\nexception 0x%08lX %s at 0x%08X %s (thread %lu)\n",
-                 g_so_job.base.c_str(), bname.c_str(), code, code_name(code), (unsigned)eip, where(eip).c_str(),
+                 g_so_job.base.c_str(), bname.c_str(), code, code_name(code), (unsigned)eip, w.c_str(),
                  g_so_job.tid);
         CreateDirectoryW(logs_dir().c_str(), nullptr);
         write_text(logs_dir() + L"\\" + widen(g_so_job.base) + L".txt", b);
         logf(&g_kit_mod, SK_ERROR, "the game crashed: exception 0x%08lX (%s) at 0x%08X %s, thread %lu", code, g_so_what,
-             (unsigned)eip, where(eip).c_str(), g_so_job.tid);
+             (unsigned)eip, w.c_str(), g_so_job.tid);
     });
     if (!g_so_job.base.empty())
         crash_report_thread(&g_so_job);
@@ -1183,10 +1316,12 @@ void diag_offstack_report(EXCEPTION_POINTERS* ep)
 
 static LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep)
 {
-    if (ep && ep->ExceptionRecord && ep->ExceptionRecord->ExceptionCode == EXCEPTION_STACK_OVERFLOW && g_so_go &&
-        fixed(g_fix_stackov)) {
-        // nothing but a signal and a wait on this stack (BUG-0056)
+    bool is_so = ep && ep->ExceptionRecord && ep->ExceptionRecord->ExceptionCode == EXCEPTION_STACK_OVERFLOW;
+    bool use_standby = g_so_go && g_so_done && (!is_so || fixed(g_fix_stackov));
+    if (ep && ep->ExceptionRecord && ep->ContextRecord && use_standby) {
+        // BUG-0056 / INF-03: nothing but a copy, signal, and wait on the crashed thread (zero heap / Loader Lock).
         if (g_crashed++ == 0) {
+            g_so_what = code_name(ep->ExceptionRecord->ExceptionCode);
             job_take(g_so_job, ep); // BUG-1020 (two memcpy, no stack of note)
             g_so_job.tid = GetCurrentThreadId();
             SetEvent(g_so_go);
@@ -1197,33 +1332,35 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep)
         return g_next_filter ? g_next_filter(ep) : EXCEPTION_CONTINUE_SEARCH;
     }
     if (g_crashed++ == 0 && ep && ep->ExceptionRecord && ep->ContextRecord) {
-        DWORD code = ep->ExceptionRecord->ExceptionCode;
-        uintptr_t eip = ep->ContextRecord->Eip;
-        std::string w = where(eip);
-        // a short report at once (no locks but the file system's), before the log: the crashed
-        // thread may hold the log's lock (BUG-0115; the log drops lines re-entered on one thread)
-        static CrashJob job;
-        job.base = report_base(true);
-        job_take(job, ep); // BUG-1020
-        job.tid = GetCurrentThreadId();
-        char b[512];
-        std::string bname = build_name_str();
-        snprintf(b, sizeof b,
-                 "SporeCoop crash %s (short: the full report is being written over this file)\n"
-                 "SporeKit " SK_VERSION ", game %s\nexception 0x%08lX %s at 0x%08X %s\n",
-                 job.base.c_str(), bname.c_str(), code, code_name(code), (unsigned)eip, w.c_str());
-        CreateDirectoryW(logs_dir().c_str(), nullptr);
-        write_text(logs_dir() + L"\\" + widen(job.base) + L".txt", b);
-        logf(&g_kit_mod, SK_ERROR, "the game crashed: exception 0x%08lX at 0x%08X %s", code, (unsigned)eip, w.c_str());
-        HANDLE t = CreateThread(nullptr, 0, crash_report_thread, &job, 0, nullptr);
-        if (t) {
-            DWORD wr = WaitForSingleObject(t, kReportWaitMs);
-            if (wr == WAIT_TIMEOUT && g_rtss_dialog_open.load(std::memory_order_acquire) != 0)
-                wr = WaitForSingleObject(t, kRtssDialogWaitMs);
-            if (wr != WAIT_OBJECT_0)
-                logf(&g_kit_mod, SK_ERROR, "the full crash report did not finish in %lu s (the short one stays)",
-                     (unsigned long)(kReportWaitMs / 1000));
-            CloseHandle(t);
+        try {
+            DWORD code = ep->ExceptionRecord->ExceptionCode;
+            uintptr_t eip = ep->ContextRecord->Eip;
+            std::string w = where(eip);
+            static CrashJob job;
+            job.base = report_base(true);
+            job_take(job, ep); // BUG-1020
+            job.tid = GetCurrentThreadId();
+            char b[512];
+            std::string bname = build_name_str();
+            snprintf(b, sizeof b,
+                     "SporeCoop crash %s (short: the full report is being written over this file)\n"
+                     "SporeKit " SK_VERSION ", game %s\nexception 0x%08lX %s at 0x%08X %s\n",
+                     job.base.c_str(), bname.c_str(), code, code_name(code), (unsigned)eip, w.c_str());
+            CreateDirectoryW(logs_dir().c_str(), nullptr);
+            write_text(logs_dir() + L"\\" + widen(job.base) + L".txt", b);
+            logf(&g_kit_mod, SK_ERROR, "the game crashed: exception 0x%08lX at 0x%08X %s", code, (unsigned)eip,
+                 w.c_str());
+            HANDLE t = CreateThread(nullptr, 0, crash_report_thread, &job, 0, nullptr);
+            if (t) {
+                DWORD wr = WaitForSingleObject(t, kReportWaitMs);
+                if (wr == WAIT_TIMEOUT && g_rtss_dialog_open.load(std::memory_order_acquire) != 0)
+                    wr = WaitForSingleObject(t, kRtssDialogWaitMs);
+                if (wr != WAIT_OBJECT_0)
+                    logf(&g_kit_mod, SK_ERROR, "the full crash report did not finish in %lu s (the short one stays)",
+                         (unsigned long)(kReportWaitMs / 1000));
+                CloseHandle(t);
+            }
+        } catch (...) {
         }
     }
     return g_next_filter ? g_next_filter(ep) : EXCEPTION_CONTINUE_SEARCH;
@@ -1443,6 +1580,18 @@ void diag_install()
     if (void* e = k32 ? (void*)GetProcAddress(k32, "TerminateProcess") : nullptr)
         hook_create(&g_kit_mod, e, (void*)h_TerminateProcess, (void**)&o_TerminateProcess);
     logf(&g_kit_mod, SK_INFO, "%s; %s", os_text().c_str(), memory_text().c_str());
+    // Pre-cache logs_dir paths at boot for zero-allocation emergency crash reporting (INF-03).
+    std::wstring ld = logs_dir();
+    CreateDirectoryW(ld.c_str(), nullptr);
+    if (ld.size() < (sizeof g_logs_dir_w / sizeof g_logs_dir_w[0]) - 1) {
+        wcsncpy(g_logs_dir_w, ld.c_str(), (sizeof g_logs_dir_w / sizeof g_logs_dir_w[0]) - 1);
+        g_logs_dir_w[(sizeof g_logs_dir_w / sizeof g_logs_dir_w[0]) - 1] = L'\0';
+    }
+    std::string ld_u8 = narrow(ld);
+    if (ld_u8.size() < sizeof g_logs_dir_u8 - 1) {
+        strncpy(g_logs_dir_u8, ld_u8.c_str(), sizeof g_logs_dir_u8 - 1);
+        g_logs_dir_u8[sizeof g_logs_dir_u8 - 1] = '\0';
+    }
     // Preload dbghelp.dll once at boot so write_minidump() never takes the Loader Lock during a crash (BUG-1757).
     g_dbghelp = LoadLibraryW(L"dbghelp.dll");
     g_minidump_fn = g_dbghelp ? (MiniDumpWriteDump_t)(void*)GetProcAddress(g_dbghelp, "MiniDumpWriteDump") : nullptr;

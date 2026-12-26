@@ -104,6 +104,10 @@ static VtableHookList<SwapPresent_t> g_swappresent_hooks;
 static VtableHookList<SetTransform_t> g_settransform_hooks;
 
 static IDirect3DDevice9* g_dev;
+static std::atomic<IDirect3DDevice9*> g_prev_dev_on_fail{nullptr};
+static HWND g_prev_hwnd_on_fail = nullptr;
+static std::atomic<bool> g_device_lost_notified{false};
+static bool g_fonts_lost = false;
 static HWND g_hwnd;
 static uint64_t g_frame;
 static double g_fps, g_last_t;
@@ -833,6 +837,8 @@ void frame_from_game_loop()
     events_cut_off(sp); // BUG-1758: no event dispatch of this thread is running here either
     if ((g_in_frame || g_in_loop_frame) && !g_present_depth)
         frame_cut_off(sp);
+    if (!g_in_frame && !g_in_loop_frame && !g_present_depth)
+        outside_tasks_resume(); // INF-04: drain deferred outside tasks even while unfocused/minimized
     if (!g_dev || g_in_frame || g_in_loop_frame || g_present_depth)
         return;
     bool forced = frames_mode_read() == 1;
@@ -900,16 +906,39 @@ std::string drawn_cam_command(const char* arg)
            (g_settransform_hooks.any() ? "" : " (SetTransform not hooked)");
 }
 
+static void latch_device(IDirect3DDevice9* dev, HWND cand_hwnd, const D3DPRESENT_PARAMETERS* pp);
+
+// INF-02: if CreateDevice/Ex failed after clearing g_dev, re-latch the previous device only once
+// the game actually invokes Present/Reset on that exact pointer (never AddRef/deref on failure).
+static bool try_relatch_prev_device(IDirect3DDevice9* dev)
+{
+    if (!dev || g_prev_dev_on_fail.load(std::memory_order_acquire) != dev)
+        return false;
+    HWND prev_hwnd = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_d3d_mu);
+        if (g_dev != nullptr || g_prev_dev_on_fail.load(std::memory_order_relaxed) != dev)
+            return false;
+        g_prev_dev_on_fail.store(nullptr, std::memory_order_release);
+        prev_hwnd = g_prev_hwnd_on_fail;
+        g_prev_hwnd_on_fail = nullptr;
+    }
+    SKLOG(SK_WARN, "d3d9: re-latching previous device %p after failed CreateDevice", (void*)dev);
+    latch_device(dev, prev_hwnd, nullptr);
+    return true;
+}
+
 static HRESULT WINAPI h_Present(IDirect3DDevice9* dev, const RECT* a, const RECT* b, HWND w,
                                 const RGNDATA* r)
 {
+    Present_t orig = g_present_hooks.find(vt(dev)[17]);
+    if (dev != g_dev && !try_relatch_prev_device(dev))
+        return orig ? orig(dev, a, b, w, r) : D3DERR_INVALIDCALL;
     present_cut_off((uintptr_t)__builtin_frame_address(0)); // BUG-1024
-    if (dev == g_dev && g_present_depth == 0)
+    if (g_present_depth == 0)
         on_frame_begin_present();
     present_enter((uintptr_t)__builtin_frame_address(0));
-    if (dev == g_dev)
-        present_fault_test(1);
-    Present_t orig = g_present_hooks.find(vt(dev)[17]);
+    present_fault_test(1);
     HRESULT hr = orig ? orig(dev, a, b, w, r) : D3DERR_INVALIDCALL;
     g_present_depth--;
     if (!g_present_depth && !g_in_frame && !g_in_loop_frame)
@@ -920,21 +949,20 @@ static HRESULT WINAPI h_Present(IDirect3DDevice9* dev, const RECT* a, const RECT
 static HRESULT WINAPI h_SwapPresent(IDirect3DSwapChain9* sc, const RECT* a, const RECT* b, HWND w,
                                     const RGNDATA* r, DWORD f)
 {
-    present_cut_off((uintptr_t)__builtin_frame_address(0)); // BUG-1024
-    bool ours = false;
-    if (g_present_depth == 0) {
-        IDirect3DDevice9* dev = nullptr;
-        if (SUCCEEDED(sc->GetDevice(&dev))) {
-            ours = (dev == g_dev);
-            dev->Release();
-        }
-        if (ours)
-            on_frame_begin_present();
-    }
-    present_enter((uintptr_t)__builtin_frame_address(0));
-    if (ours)
-        present_fault_test(1);
     SwapPresent_t orig = g_swappresent_hooks.find(vt(sc)[3]);
+    IDirect3DDevice9* dev = nullptr;
+    bool ours = false;
+    if (SUCCEEDED(sc->GetDevice(&dev)) && dev) {
+        ours = (dev == g_dev) || try_relatch_prev_device(dev);
+        dev->Release();
+    }
+    if (!ours)
+        return orig ? orig(sc, a, b, w, r, f) : D3DERR_INVALIDCALL;
+    present_cut_off((uintptr_t)__builtin_frame_address(0)); // BUG-1024
+    if (g_present_depth == 0)
+        on_frame_begin_present();
+    present_enter((uintptr_t)__builtin_frame_address(0));
+    present_fault_test(1);
     HRESULT hr = orig ? orig(sc, a, b, w, r, f) : D3DERR_INVALIDCALL;
     g_present_depth--;
     if (!g_present_depth && !g_in_frame && !g_in_loop_frame)
@@ -947,38 +975,51 @@ static HRESULT WINAPI h_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp)
     Reset_t orig = g_reset_hooks.find(vt(dev)[16]);
     if (!orig)
         return D3DERR_INVALIDCALL;
-    if (dev != g_dev)
+    if (dev != g_dev && !try_relatch_prev_device(dev))
         return orig(dev, pp);
     log_pp("device Reset asks for", pp);
     vsync_apply(pp);
     overlay_cut_off(); // BUG-1756: release any backbuffer left held by an SK_EV_OVERLAY SEH unwind before Reset
-    fire(SK_EV_DEVICE_LOST, dev);
+    if (!g_device_lost_notified.exchange(true, std::memory_order_acq_rel))
+        fire(SK_EV_DEVICE_LOST, dev);
     ov_sb_release();
     tri_release(); // a state block holds no D3DPOOL_DEFAULT resource, but is made anew after a Reset anyway
-    if (g_font)
-        ((HRESULT(WINAPI*)(void*))vt(g_font)[16])(g_font); // OnLostDevice
-    if (g_font_cjk)
-        ((HRESULT(WINAPI*)(void*))vt(g_font_cjk)[16])(g_font_cjk);
+    if (!g_fonts_lost) {
+        if (g_font)
+            ((HRESULT(WINAPI*)(void*))vt(g_font)[16])(g_font); // OnLostDevice
+        if (g_font_cjk)
+            ((HRESULT(WINAPI*)(void*))vt(g_font_cjk)[16])(g_font_cjk);
+        if (g_font || g_font_cjk)
+            g_fonts_lost = true;
+    }
     HRESULT hr = orig(dev, pp);
-    if (SUCCEEDED(hr))
+    bool reset_ok = SUCCEEDED(hr);
+    bool still_coop = !reset_ok && dev->TestCooperativeLevel() == D3D_OK;
+    if (reset_ok) {
         g_ov_sb_failed = false;
-    if (SUCCEEDED(hr) && fixed(g_fix_trireset) && g_tri_failed) { // BUG-1026: the shapes get another try
-        g_tri_failed = false;
-        SKLOG(SK_INFO, "overlay: the shapes are tried again after the Reset (BUG-1026)");
+        if (fixed(g_fix_trireset) && g_tri_failed) { // BUG-1026: the shapes get another try
+            g_tri_failed = false;
+            SKLOG(SK_INFO, "overlay: the shapes are tried again after the Reset (BUG-1026)");
+        }
+        if (pp) {
+            g_bb_w = pp->BackBufferWidth;
+            g_bb_h = pp->BackBufferHeight;
+            if (g_bb_w <= 0 || g_bb_h <= 0)
+                refresh_bb_size_dev(dev);
+            borderless_video_mode(pp->Windowed != 0); // BUG-0865
+        }
     }
-    if (SUCCEEDED(hr) && pp) {
-        g_bb_w = pp->BackBufferWidth;
-        g_bb_h = pp->BackBufferHeight;
-        if (g_bb_w <= 0 || g_bb_h <= 0)
-            refresh_bb_size_dev(dev);
-        borderless_video_mode(pp->Windowed != 0); // BUG-0865
+    if (reset_ok || still_coop) {
+        if (g_fonts_lost) {
+            if (g_font)
+                ((HRESULT(WINAPI*)(void*))vt(g_font)[17])(g_font); // OnResetDevice
+            if (g_font_cjk)
+                ((HRESULT(WINAPI*)(void*))vt(g_font_cjk)[17])(g_font_cjk);
+            g_fonts_lost = false;
+        }
+        if (g_device_lost_notified.exchange(false, std::memory_order_acq_rel))
+            fire(SK_EV_DEVICE_RESET, dev);
     }
-    if (g_font && SUCCEEDED(hr))
-        ((HRESULT(WINAPI*)(void*))vt(g_font)[17])(g_font); // OnResetDevice
-    if (g_font_cjk && SUCCEEDED(hr))
-        ((HRESULT(WINAPI*)(void*))vt(g_font_cjk)[17])(g_font_cjk);
-    if (SUCCEEDED(hr))
-        fire(SK_EV_DEVICE_RESET, dev);
     SKLOG(SK_INFO, "device Reset -> 0x%08lX (%ux%u)", hr, pp ? pp->BackBufferWidth : 0,
           pp ? pp->BackBufferHeight : 0);
     return hr;
@@ -1034,6 +1075,9 @@ static void release_old_device_before_create()
         // BEFORE o_CreateDevice so DXVK/D3D9 does not pin the old device or deadlock on re-entry.
         old_dev = g_dev;
         g_dev = nullptr;
+        g_prev_dev_on_fail.store(nullptr, std::memory_order_release);
+        g_prev_hwnd_on_fail = nullptr;
+        g_fonts_lost = false;
         ov_bb = g_ov_bb; g_ov_bb = nullptr;
         ov_rt = g_ov_rt; g_ov_rt = nullptr;
         ov_ds = g_ov_ds; g_ov_ds = nullptr;
@@ -1095,6 +1139,9 @@ static void latch_device(IDirect3DDevice9* dev, HWND cand_hwnd, const D3DPRESENT
     {
         std::lock_guard<std::mutex> lk(g_d3d_mu);
         g_dev = dev;
+        g_prev_dev_on_fail.store(nullptr, std::memory_order_release);
+        g_prev_hwnd_on_fail = nullptr;
+        g_fonts_lost = false;
         g_last_present_t = now_seconds(); // the frame source fallback counts from here
         if (bb_w > 0 && bb_h > 0) {
             g_bb_w = bb_w;
@@ -1122,6 +1169,8 @@ static void latch_device(IDirect3DDevice9* dev, HWND cand_hwnd, const D3DPRESENT
     focus_attach_window(cand_hwnd);
     if (pp)
         borderless_video_mode(pp->Windowed != 0); // BUG-0865
+    if (g_device_lost_notified.exchange(false, std::memory_order_acq_rel))
+        fire(SK_EV_DEVICE_RESET, dev);
 }
 
 static HRESULT WINAPI h_CreateDevice(IDirect3D9* d3d, UINT ad, D3DDEVTYPE t, HWND w, DWORD f,
@@ -1155,6 +1204,12 @@ static HRESULT WINAPI h_CreateDevice(IDirect3D9* d3d, UINT ad, D3DDEVTYPE t, HWN
             return hr;
         }
         latch_device(*out, cand_hwnd, pp);
+    } else if (!ignore_probe && FAILED(hr) && cur_dev) {
+        std::lock_guard<std::mutex> lk(g_d3d_mu);
+        if (g_dev == nullptr) {
+            g_prev_dev_on_fail.store(cur_dev, std::memory_order_release);
+            g_prev_hwnd_on_fail = cur_hwnd;
+        }
     }
     return hr;
 }
@@ -1191,6 +1246,12 @@ static HRESULT WINAPI h_CreateDeviceEx(IDirect3D9Ex* d3d, UINT ad, D3DDEVTYPE t,
             return hr;
         }
         latch_device(*out, cand_hwnd, pp);
+    } else if (!ignore_probe && FAILED(hr) && cur_dev) {
+        std::lock_guard<std::mutex> lk(g_d3d_mu);
+        if (g_dev == nullptr) {
+            g_prev_dev_on_fail.store(cur_dev, std::memory_order_release);
+            g_prev_hwnd_on_fail = cur_hwnd;
+        }
     }
     return hr;
 }

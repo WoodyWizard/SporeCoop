@@ -153,13 +153,23 @@ public:
         if (!g_release_lock_fix) {
             if (info_.ok && !i.ok)
                 return false;
+            std::vector<Release> prev_releases;
+            if (i.releases.empty() && !info_.releases.empty())
+                prev_releases = std::move(info_.releases);
             info_ = i;
+            if (!prev_releases.empty())
+                info_.releases = std::move(prev_releases);
             return true;
         }
         std::lock_guard<std::mutex> l(mu_);
         if (info_.ok && !i.ok)
             return false;
+        std::vector<Release> prev_releases;
+        if (i.releases.empty() && !info_.releases.empty())
+            prev_releases = std::move(info_.releases);
         info_ = i;
+        if (!prev_releases.empty())
+            info_.releases = std::move(prev_releases);
         return true;
     }
 

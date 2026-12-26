@@ -228,8 +228,22 @@ static int c_mem_commit(void*, int, const char* const*, SkOut* o)
     return 0;
 }
 
+static bool unsafe_commands_allowed()
+{
+    if (dev_mode())
+        return true;
+    static int allow_ini = -1;
+    if (allow_ini < 0)
+        allow_ini = ini_int(mods_dirw() + L"\\sporekit.ini", "sporekit", "allow_unsafe_commands", 0) != 0 ? 1 : 0;
+    return allow_ini != 0;
+}
+
 static int c_mem_write(void*, int argc, const char* const* argv, SkOut* o)
 {
+    if (!unsafe_commands_allowed()) {
+        outf(o, "mem.write is disabled outside dev/lab mode");
+        return 1;
+    }
     NEED(3, "mem.write <addr> <hexbytes>");
     uintptr_t a;
     if (!parse_addr(argv[1], a)) { outf(o, "bad address"); return 1; }
@@ -264,6 +278,10 @@ static int c_mem_ptr(void*, int argc, const char* const* argv, SkOut* o)
 // call <addr> <cdecl|stdcall|thiscall> [args]  args: 123, 0x10, f:1.5, s:text, @addr(sym)
 static int c_call(void*, int argc, const char* const* argv, SkOut* o)
 {
+    if (!unsafe_commands_allowed()) {
+        outf(o, "call is disabled outside dev/lab mode");
+        return 1;
+    }
     NEED(3, "call <addr|sym> <cdecl|stdcall|thiscall> [args: 12 0x1 f:1.5 s:text @Sym]");
     uintptr_t a;
     if (!parse_addr(argv[1], a)) { outf(o, "bad address"); return 1; }
@@ -1067,6 +1085,10 @@ void register_builtin_commands()
                 c_test_hang, nullptr, A);
     command_add(k, "kit.test.loadlib", "kit.test.loadlib <file> - load a DLL from the game folder (tests: a stand-in for another program's hooks DLL, BUG-0782)",
                 [](void*, int argc, const char* const* argv, SkOut* out) {
+                    if (!unsafe_commands_allowed()) {
+                        outf(out, "kit.test.loadlib is disabled outside dev/lab mode");
+                        return 1;
+                    }
                     if (argc < 2 || strpbrk(argv[1], "\\/:"))
                         return 1; // a file name in the game folder only
                     std::wstring p = game_dir() + L"\\" + widen(argv[1]);

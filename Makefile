@@ -69,7 +69,7 @@ $(B)/obj/%_rc.o: %.rc installer/version.rc $(B)/version.h
 
 $(B)/obj/%.o: %.c
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -I$(MINHOOK)/include -c $< -o $@
+	$(CC) $(CFLAGS) -I$(MINHOOK)/include -c $< -o $@ -MMD -MP
 
 $(B)/obj/%.o: %.cpp
 	@mkdir -p $(dir $@)
@@ -318,4 +318,4 @@ fuzz:
 toolchain-path:
 	@echo $(LLVM_MINGW)
 
--include $(KIT_OBJ:.o=.d) $(COOP_OBJ:.o=.d) $(UNIT_CPP_DEPS)
+-include $(KIT_OBJ:.o=.d) $(MH_OBJ:.o=.d) $(COOP_OBJ:.o=.d) $(UNIT_CPP_DEPS)

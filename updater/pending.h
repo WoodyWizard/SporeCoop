@@ -40,6 +40,17 @@ static void sc_append_u32(wchar_t *dst, DWORD v)
     dst[len] = 0;
 }
 
+/* Clear FILE_ATTRIBUTE_READONLY on an existing file (pure Win32, zero CRT for loader.c; INF-06). */
+static void sc_clear_readonly(const wchar_t *p)
+{
+    DWORD a;
+    if (!p || !*p)
+        return;
+    a = GetFileAttributesW(p);
+    if (a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY) && (a & FILE_ATTRIBUTE_READONLY))
+        SetFileAttributesW(p, a & ~FILE_ATTRIBUTE_READONLY);
+}
+
 /* pick <target>.sporecoop-old when free/deletable, else <target>.<pid>-<n>.sporecoop-old (BUG-1763) */
 static void sc_pick_old_path(const wchar_t *target, wchar_t *old_out)
 {
@@ -48,7 +59,10 @@ static void sc_pick_old_path(const wchar_t *target, wchar_t *old_out)
     int tries;
     lstrcpyW(old_out, target);
     lstrcatW(old_out, SC_OLD_SUFFIX);
-    if (GetFileAttributesW(old_out) == INVALID_FILE_ATTRIBUTES || DeleteFileW(old_out))
+    if (GetFileAttributesW(old_out) == INVALID_FILE_ATTRIBUTES)
+        return;
+    sc_clear_readonly(old_out);
+    if (DeleteFileW(old_out))
         return;
     pid = GetCurrentProcessId();
     for (tries = 0; tries < 256; tries++) {
@@ -131,14 +145,23 @@ static int sc_apply_pending_unlocked(const wchar_t *root, int delete_old)
             sc_pick_old_path(target, old);
             if (GetFileAttributesW(fresh) != INVALID_FILE_ATTRIBUTES) {
                 int had = GetFileAttributesW(target) != INVALID_FILE_ATTRIBUTES;
+                sc_clear_readonly(old);
+                if (had)
+                    sc_clear_readonly(target);
                 if (had && !MoveFileExW(target, old, MOVEFILE_REPLACE_EXISTING)) {
                     waits = 1; /* still open somewhere: the next start */
-                } else if (!MoveFileExW(fresh, target, MOVEFILE_REPLACE_EXISTING)) {
-                    if (had)
-                        MoveFileExW(old, target, MOVEFILE_REPLACE_EXISTING); /* keep the game working */
-                    waits = 1;
-                } else if (delete_old && had) {
-                    DeleteFileW(old);
+                } else {
+                    sc_clear_readonly(target);
+                    if (!MoveFileExW(fresh, target, MOVEFILE_REPLACE_EXISTING)) {
+                        if (had) {
+                            sc_clear_readonly(target);
+                            MoveFileExW(old, target, MOVEFILE_REPLACE_EXISTING); /* keep the game working */
+                        }
+                        waits = 1;
+                    } else if (delete_old && had) {
+                        sc_clear_readonly(old);
+                        DeleteFileW(old);
+                    }
                 }
             }
             if (waits) {
@@ -158,6 +181,7 @@ static int sc_apply_pending_unlocked(const wchar_t *root, int delete_old)
         int wrote = 0;
         lstrcpyW(tmp, list);
         lstrcatW(tmp, L".sporecoop-tmp");
+        sc_clear_readonly(tmp);
         f = CreateFileW(tmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
         if (f != INVALID_HANDLE_VALUE) {
             if (WriteFile(f, kept, kept_len, &written, NULL) && written == kept_len) {
@@ -166,13 +190,18 @@ static int sc_apply_pending_unlocked(const wchar_t *root, int delete_old)
             }
             CloseHandle(f);
             if (wrote) {
-                if (!MoveFileExW(tmp, list, MOVEFILE_REPLACE_EXISTING))
+                sc_clear_readonly(list);
+                if (!MoveFileExW(tmp, list, MOVEFILE_REPLACE_EXISTING)) {
+                    sc_clear_readonly(tmp);
                     DeleteFileW(tmp);
+                }
             } else {
+                sc_clear_readonly(tmp);
                 DeleteFileW(tmp);
             }
         }
     } else {
+        sc_clear_readonly(list);
         DeleteFileW(list);
     }
     HeapFree(GetProcessHeap(), 0, buf);

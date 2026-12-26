@@ -16,7 +16,7 @@ namespace sk {
 // BUG-1016: written by the console thread (`bg`), read by the window hooks on the game's threads
 static std::atomic<bool> g_background{true};
 static bool g_test_run; // started with a test profile or as instance 2+
-static std::atomic<WNDPROC> o_WndProc{nullptr};
+static constexpr const wchar_t* kOrigWndProcProp = L"SporeKitOrigWndProc";
 static HWND g_sub_hwnd;
 
 std::atomic<bool> g_vcursor_active{false};
@@ -111,10 +111,15 @@ static LRESULT CALLBACK h_WndProc(HWND w, UINT m, WPARAM wp, LPARAM lp)
             break;
         }
     }
-    WNDPROC orig = o_WndProc.load(std::memory_order_acquire);
-    if (!orig || orig == h_WndProc)
-        return DefWindowProcW(w, m, wp, lp);
-    return CallWindowProcW(orig, w, m, wp, lp);
+    WNDPROC orig = (WNDPROC)GetPropW(w, kOrigWndProcProp);
+    LRESULT res = (!orig || orig == h_WndProc) ? DefWindowProcW(w, m, wp, lp)
+                                               : CallWindowProcW(orig, w, m, wp, lp);
+    if (m == WM_NCDESTROY) {
+        RemovePropW(w, kOrigWndProcProp);
+        if (g_sub_hwnd == w)
+            g_sub_hwnd = nullptr;
+    }
+    return res;
 }
 
 void focus_install_hooks()
@@ -383,7 +388,7 @@ void maintain_borderless()
 {
     borderless_ensure_loaded();
     HWND w = (HWND)game_window();
-    if (!w || !IsWindow(w))
+    if (!w || !IsWindow(w) || IsIconic(w))
         return;
     uint32_t cur_style = (uint32_t)GetWindowLongW(w, GWL_STYLE);
     uint32_t cur_ex = (uint32_t)GetWindowLongW(w, GWL_EXSTYLE);
@@ -414,7 +419,10 @@ void maintain_borderless()
         SKLOG(SK_INFO, "borderless: applied (%d,%d)-(%d,%d) style=0x%08X", mon.left, mon.top, mon.right, mon.bottom,
               ns);
     } else if (act == skdisp::BorderlessAction::Restore) {
-        SetWindowLongW(w, GWL_STYLE, (LONG)g_bl.saved_style);
+        // When SetWindowPlacement restores SW_SHOWMAXIMIZED, strip WS_MAXIMIZE from saved_style first so
+        // SetWindowPlacement performs the clean normal->maximized transition and keeps rcNormalPosition.
+        uint32_t restore_style = g_bl.have_saved ? (g_bl.saved_style & ~skdisp::kStyleMaximize) : g_bl.saved_style;
+        SetWindowLongW(w, GWL_STYLE, (LONG)restore_style);
         SetWindowLongW(w, GWL_EXSTYLE, (LONG)g_bl.saved_exstyle);
         if (g_bl.have_saved)
             SetWindowPlacement(w, &g_bl_wp);
@@ -430,7 +438,7 @@ void maintain_borderless_if_needed()
 {
     borderless_ensure_loaded();
     HWND w = (HWND)game_window();
-    if (!w || !IsWindow(w))
+    if (!w || !IsWindow(w) || IsIconic(w))
         return;
     uint32_t cur_style = (uint32_t)GetWindowLongW(w, GWL_STYLE);
     RECT wr{};
@@ -498,25 +506,34 @@ void focus_attach_window(void* hwnd)
     if (!target || !IsWindow(target) || g_sub_hwnd == target)
         return;
     if (g_sub_hwnd) {
-        WNDPROC prev = o_WndProc.load(std::memory_order_acquire);
-        if (IsWindow(g_sub_hwnd) && prev && prev != h_WndProc &&
-            (WNDPROC)GetWindowLongPtrW(g_sub_hwnd, GWLP_WNDPROC) == h_WndProc) {
-            SetWindowLongPtrW(g_sub_hwnd, GWLP_WNDPROC, (LONG_PTR)prev);
+        if (IsWindow(g_sub_hwnd)) {
+            WNDPROC prev = (WNDPROC)GetPropW(g_sub_hwnd, kOrigWndProcProp);
+            if (prev && prev != h_WndProc &&
+                (WNDPROC)GetWindowLongPtrW(g_sub_hwnd, GWLP_WNDPROC) == h_WndProc) {
+                SetWindowLongPtrW(g_sub_hwnd, GWLP_WNDPROC, (LONG_PTR)prev);
+                RemovePropW(g_sub_hwnd, kOrigWndProcProp);
+            }
+            // If an overlay subclassed on top of h_WndProc, keep kOrigWndProcProp on the old HWND so
+            // h_WndProc continues forwarding its messages to its own original WndProc until WM_NCDESTROY.
         }
         g_sub_hwnd = nullptr;
-        o_WndProc.store(nullptr, std::memory_order_release);
+    }
+    if (GetPropW(target, kOrigWndProcProp)) {
+        g_sub_hwnd = target;
+        return;
     }
     WNDPROC cur = (WNDPROC)GetWindowLongPtrW(target, GWLP_WNDPROC);
     if (!cur || cur == h_WndProc)
         return;
-    o_WndProc.store(cur, std::memory_order_release);
+    if (!SetPropW(target, kOrigWndProcProp, (HANDLE)cur))
+        return;
     WNDPROC prev = (WNDPROC)SetWindowLongPtrW(target, GWLP_WNDPROC, (LONG_PTR)h_WndProc);
     if (!prev) {
-        o_WndProc.store(nullptr, std::memory_order_release);
+        RemovePropW(target, kOrigWndProcProp);
         return;
     }
     if (prev != cur && prev != h_WndProc)
-        o_WndProc.store(prev, std::memory_order_release);
+        SetPropW(target, kOrigWndProcProp, (HANDLE)prev);
     g_sub_hwnd = target;
     SKLOG(SK_INFO, "window %p subclassed (background mode %s)", hwnd, g_background.load() ? "on" : "off");
 }

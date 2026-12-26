@@ -8,6 +8,7 @@
 #include "core.h"
 #include "task_drop.h"
 
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <map>
@@ -73,13 +74,12 @@ void run_outside_frame_from(const void* code, std::function<void()> fn)
 // (kit.fix frameunwind clears it after App::Canvas::Tick, but Canvas::Tick's PeekMessage loop got the reposted message
 // back every time and never returned: no frame ran again). With kit.fix outpump the tasks wait for the frame's end
 // (d3d9hook.cpp: the end of a frame, of Present, or the cut-off), which posts the message again.
-static bool g_out_deferred;
+static std::atomic<bool> g_out_deferred{false};
 
 void outside_tasks_resume()
 {
-    if (!g_out_deferred)
+    if (!g_out_deferred.exchange(false, std::memory_order_acq_rel))
         return;
-    g_out_deferred = false;
     if (HWND w = (HWND)game_window())
         PostMessageW(w, WM_SK_PUMP_OUT, 0, 0);
 }
@@ -89,7 +89,7 @@ void pump_outside_tasks()
     command_tasks_cut_off((uintptr_t)__builtin_frame_address(0)); // BUG-0966
     if (in_frame()) { // called from a message dispatched inside Present: try again later
         if (fixed(g_fix_outpump)) {
-            g_out_deferred = true;
+            g_out_deferred.store(true, std::memory_order_release);
             return;
         }
         if (HWND w = (HWND)game_window())
@@ -138,7 +138,7 @@ void pump_outside_tasks()
     }
     if (more) {
         if (fixed(g_fix_outpump))
-            g_out_deferred = true;
+            g_out_deferred.store(true, std::memory_order_release);
         else if (HWND w = (HWND)game_window())
             PostMessageW(w, WM_SK_PUMP_OUT, 0, 0);
     }
@@ -554,6 +554,47 @@ static std::string json_reply(int rc, const std::string& out)
            ",\"out\":\"" + json_escape(out) + "\"}\n";
 }
 
+static bool starts_with_icase(const std::string& s, size_t off, const char* prefix)
+{
+    for (size_t i = 0; prefix[i]; i++) {
+        if (off + i >= s.size())
+            return false;
+        unsigned char a = (unsigned char)s[off + i];
+        unsigned char b = (unsigned char)prefix[i];
+        if (a >= 'A' && a <= 'Z')
+            a = (unsigned char)(a + ('a' - 'A'));
+        if (b >= 'A' && b <= 'Z')
+            b = (unsigned char)(b + ('a' - 'A'));
+        if (a != b)
+            return false;
+    }
+    return true;
+}
+
+// Reject HTTP request smuggling (cross-origin browser POST/GET/etc. or HTTP header lines).
+static bool is_http_smuggling_line(const std::string& line)
+{
+    size_t i = 0;
+    while (i < line.size() && (line[i] == ' ' || line[i] == '\t'))
+        i++;
+    static const char* const kMethods[] = {"GET",    "POST",  "PUT",     "HEAD",  "OPTIONS",
+                                           "DELETE", "PATCH", "CONNECT", "TRACE"};
+    for (const char* m : kMethods) {
+        size_t len = strlen(m);
+        if (starts_with_icase(line, i, m) && i + len < line.size() &&
+            (line[i + len] == ' ' || line[i + len] == '\t'))
+            return true;
+    }
+    static const char* const kHeaders[] = {"Host:",        "Content-",   "Origin:",     "Referer:",
+                                           "User-Agent:",  "Accept:",    "Accept-",     "Cookie:",
+                                           "Connection:",  "Sec-Fetch-", "Transfer-Encoding:"};
+    for (const char* h : kHeaders) {
+        if (starts_with_icase(line, i, h))
+            return true;
+    }
+    return false;
+}
+
 static std::mutex g_done_mu; // protects pending_* written by the main thread
 
 static void start_next(Client& c)
@@ -561,6 +602,13 @@ static void start_next(Client& c)
     while (!c.pending_done && !c.queue.empty()) {
         std::string line = c.queue.front();
         c.queue.pop_front();
+        if (is_http_smuggling_line(line)) {
+            SKLOG(SK_WARN, "console: rejected HTTP-like input and closed connection");
+            c.send_err = true;
+            c.queue.clear();
+            c.outbuf.clear();
+            return;
+        }
         auto args = split_args(line);
         if (args.empty())
             continue;
@@ -670,6 +718,15 @@ static DWORD WINAPI server_thread(void*)
                         c.in.erase(0, nl + 1);
                         if (!line.empty() && line.back() == '\r')
                             line.pop_back();
+                        if (is_http_smuggling_line(line)) {
+                            SKLOG(SK_WARN, "console: rejected HTTP-like input and closed connection");
+                            recv_err = true;
+                            c.send_err = true;
+                            c.in.clear();
+                            c.queue.clear();
+                            c.outbuf.clear();
+                            break;
+                        }
                         if (!line.empty())
                             c.queue.push_back(line);
                     }
@@ -720,8 +777,16 @@ static DWORD WINAPI server_thread(void*)
     return 0;
 }
 
+#ifndef SO_EXCLUSIVEADDRUSE
+#define SO_EXCLUSIVEADDRUSE ((int)(~SO_REUSEADDR))
+#endif
+
 bool console_start(int port)
 {
+    if (port <= 0 || port > 65535) {
+        SKLOG(SK_INFO, "console: disabled (port %d)", port);
+        return false;
+    }
     WSADATA wd;
     if (WSAStartup(MAKEWORD(2, 2), &wd) != 0) {
         SKLOG(SK_ERROR, "WSAStartup failed");
@@ -731,7 +796,7 @@ bool console_start(int port)
     if (g_listen == INVALID_SOCKET)
         return false;
     BOOL yes = TRUE;
-    setsockopt(g_listen, SOL_SOCKET, SO_REUSEADDR, (const char*)&yes, sizeof yes);
+    setsockopt(g_listen, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char*)&yes, sizeof yes);
     sockaddr_in a{};
     a.sin_family = AF_INET;
     a.sin_port = htons((u_short)port);

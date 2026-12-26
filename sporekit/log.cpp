@@ -2,9 +2,11 @@
 #include "path_mask.h"
 
 #include <shlobj.h>
+#include <share.h>
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <climits>
 #include <cstdarg>
 #include <cstdio>
@@ -104,8 +106,10 @@ std::string mask_paths(const std::string& s) { return g_masks.apply(s); }
 // each name (sporekit, sporekit.2, ...)
 static const int kKeep = 10;
 
-static void keep_previous(const std::wstring& path)
+static void keep_previous(const std::wstring& path, bool* busy_out)
 {
+    if (busy_out)
+        *busy_out = false;
     WIN32_FILE_ATTRIBUTE_DATA fa;
     if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa) || (!fa.nFileSizeLow && !fa.nFileSizeHigh))
         return;
@@ -120,7 +124,14 @@ static void keep_previous(const std::wstring& path)
     wchar_t name[96];
     swprintf(name, 96, L"-%04d%02d%02d-%02d%02d%02d.log", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute,
              st.wSecond);
-    MoveFileExW(path.c_str(), (dir + L"\\" + stem + name).c_str(), MOVEFILE_REPLACE_EXISTING);
+    if (!MoveFileExW(path.c_str(), (dir + L"\\" + stem + name).c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DWORD err = GetLastError();
+        if (err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION) {
+            if (busy_out)
+                *busy_out = true;
+            return;
+        }
+    }
     // the oldest go (names sort by time)
     std::vector<std::wstring> old;
     WIN32_FIND_DATAW fd;
@@ -140,11 +151,26 @@ void log_init(const std::wstring& path)
 {
     ThreadFlag tf(SK_TF_IN_LOG);
     std::lock_guard<std::mutex> lk(g_mu);
-    if (g_file)
+    if (g_file) {
         fclose(g_file);
+        g_file = nullptr;
+    }
     init_masks();
-    keep_previous(path);
-    g_file = _wfopen(path.c_str(), L"w");
+    // INF-09: deny concurrent writers so an accidental double-launch never truncates a live session's log.
+    bool busy = false;
+    keep_previous(path, &busy);
+    if (!busy) {
+        g_file = _wfsopen(path.c_str(), L"w", _SH_DENYWR);
+        if (!g_file && errno == EACCES)
+            busy = true;
+    }
+    if (busy || !g_file) {
+        size_t dot = path.rfind(L".log");
+        std::wstring alt = (dot != std::wstring::npos)
+                               ? (path.substr(0, dot) + L".pid" + std::to_wstring(GetCurrentProcessId()) + L".log")
+                               : (path + L".pid" + std::to_wstring(GetCurrentProcessId()) + L".log");
+        g_file = _wfsopen(alt.c_str(), L"w", _SH_DENYWR);
+    }
 }
 
 void logv(SkMod* mod, int level, const char* fmt, va_list ap)
