@@ -259,6 +259,10 @@ static void sync_persisted_from_state()
                 g_slot_keys[id_a] = ka;
                 if (g_state.chronicle.totals[id_a] != 0 || g_persisted.chronicle_by_key.count(ka))
                     g_persisted.chronicle_by_key[ka] = g_state.chronicle.totals[id_a];
+                if (g_state.chronicle.stage_wins[id_a] > 0 || g_persisted.stage_wins_by_key.count(ka))
+                    g_persisted.stage_wins_by_key[ka] = g_state.chronicle.stage_wins[id_a];
+                if (g_state.chronicle.core_finisher[id_a] || g_persisted.core_finisher_by_key.count(ka))
+                    g_persisted.core_finisher_by_key[ka] = g_state.chronicle.core_finisher[id_a];
                 // GD-17: persist Influence balance & buys (with stage), protections, finish rank, and draft payout.
                 if (g_state.inf.balance[id_a] != 0 || g_state.inf.buys[id_a] != 0)
                     g_persisted.inf_by_key[ka] = {g_state.inf.balance[id_a], g_state.inf.buys[id_a], cur_st};
@@ -339,6 +343,10 @@ static void persist_slot_before_leave(uint8_t id)
         }
         if (g_state.chronicle.totals[id] != 0 || g_persisted.chronicle_by_key.count(ka))
             g_persisted.chronicle_by_key[ka] = g_state.chronicle.totals[id];
+        if (g_state.chronicle.stage_wins[id] > 0 || g_persisted.stage_wins_by_key.count(ka))
+            g_persisted.stage_wins_by_key[ka] = g_state.chronicle.stage_wins[id];
+        if (g_state.chronicle.core_finisher[id] || g_persisted.core_finisher_by_key.count(ka))
+            g_persisted.core_finisher_by_key[ka] = g_state.chronicle.core_finisher[id];
         if (g_state.inf.balance[id] != 0 || g_state.inf.buys[id] != 0)
             g_persisted.inf_by_key[ka] = {g_state.inf.balance[id], g_state.inf.buys[id], cur_st};
         else
@@ -423,6 +431,15 @@ static void apply_persisted_for_present_players()
                 g_state.chronicle.totals[id_a] = it->second;
             else
                 g_state.chronicle.totals[id_a] = 0; // CORE-03: reset newcomers absent from g_persisted
+            // CC-27: restore explicit tie-break counters (with fallback from history for older saves).
+            if (auto sit = g_persisted.stage_wins_by_key.find(ka); sit != g_persisted.stage_wins_by_key.end())
+                g_state.chronicle.stage_wins[id_a] = sit->second;
+            else
+                g_state.chronicle.stage_wins[id_a] = 0;
+            if (auto cit = g_persisted.core_finisher_by_key.find(ka); cit != g_persisted.core_finisher_by_key.end())
+                g_state.chronicle.core_finisher[id_a] = cit->second;
+            else
+                g_state.chronicle.core_finisher[id_a] = false;
             // GD-17: restore Influence balance & buys (resetting buys & capping carryover if stage advanced).
             if (auto iit = g_persisted.inf_by_key.find(ka); iit != g_persisted.inf_by_key.end()) {
                 int32_t bal = iit->second.balance;
@@ -480,21 +497,12 @@ static void apply_persisted_for_present_players()
                         g_state.race.rank1_claimed = true;
                         g_state.race.winner = id_a;
                     }
+                    g_stage_rewarded_keys.insert({g_state.race.stage, ka});
                     uint8_t fc = 0;
                     for (int r = 0; r < kMaxPlayers; r++)
                         if (g_state.race.players[r].finish_rank > 0)
                             fc++;
                     g_state.race.finished_count = fc;
-                    if (want_rank == 1 && !g_state.race.stage_finished && !g_state.race.catchup_active &&
-                        active_player_count() > g_state.race.present_finished_count()) {
-                        double cu = (g_fast_timers && g_fast_catchup_secs > 0.0) ? g_fast_catchup_secs
-                                                                                : (double)g_state.config.catchup_secs;
-                        if (cu > 0.0) {
-                            g_state.race.catchup_active = true;
-                            g_state.race.catchup_ends_at = now + cu;
-                            g_state.race.catchup_remaining_secs = cu;
-                        }
-                    }
                 }
             }
             if (auto pit = g_persisted.payout_by_key.find(ka); pit != g_persisted.payout_by_key.end()) {
@@ -533,6 +541,28 @@ static void apply_persisted_for_present_players()
     }
     PersistedWorld::remap_history_ids(g_state.chronicle.history, key_to_id);
     PersistedWorld::remap_history_ids(g_persisted.history, key_to_id);
+    // CC-27: seed stage_wins / core_finisher from remapped history when loading older saves without swin/core lines.
+    for (const auto& [ka, id_a] : key_to_id) {
+        if (!g_persisted.stage_wins_by_key.count(ka)) {
+            int hw = 0;
+            for (const auto& e : g_state.chronicle.history)
+                if (e.player_id == id_a && e.reason == "stage win")
+                    hw++;
+            g_state.chronicle.stage_wins[id_a] = std::max<int32_t>(g_state.chronicle.stage_wins[id_a], hw);
+        }
+        if (!g_persisted.core_finisher_by_key.count(ka)) {
+            for (const auto& e : g_state.chronicle.history)
+                if (e.player_id == id_a && Chronicle::is_core_reason(e.stage, e.reason))
+                    g_state.chronicle.core_finisher[id_a] = true;
+        }
+    }
+    // CC-26: reconcile stage_finished / catchup_active AFTER all present players' persisted finish_ranks are restored.
+    // Never re-award Chronicle points or re-start completed drafts on reload.
+    {
+        double cu = (g_fast_timers && g_fast_catchup_secs > 0.0) ? g_fast_catchup_secs
+                                                                : (double)g_state.config.catchup_secs;
+        reconcile_persisted_race_state(g_state.race, active_player_count(), cu, now);
+    }
     g_host_persisted_applied = true;
 }
 
@@ -1320,6 +1350,32 @@ static std::string host_apply_influence(uint8_t actor, InfluenceAction action, u
     return "";
 }
 
+// CC-25: Re-check unanimous catch-up skips whenever a player skips, finishes, or disconnects.
+static bool host_maybe_end_catchup_from_skips()
+{
+    if (!g_rivals_core_fix || !is_host())
+        return false;
+    if (!all_remaining_catchup_skipped(g_state.race, g_catchup_skipped))
+        return false;
+    for (int i = 0; i < kMaxPlayers; i++)
+        g_catchup_skipped[i] = false;
+    g_state.race.catchup_active = false;
+    g_state.race.catchup_remaining_secs = 0.0;
+    g_state.race.stage_finished = true;
+    if (!valid_player(g_state.race.winner) || !g_state.race.players[g_state.race.winner].present ||
+        g_state.race.players[g_state.race.winner].finish_rank == 0)
+        g_state.race.winner = g_state.race.best_present_finisher();
+    host_broadcast(true);
+    if (valid_player(g_state.race.winner) && g_state.race.players[g_state.race.winner].present) {
+        std::string msg = render_rivals_event(0, wire::rivals::E_RACE, g_state.race.winner, 0, 0, "");
+        emit_notice(msg);
+        send_event_to_guests(wire::rivals::E_RACE, g_state.race.winner, 0, 0, msg);
+        if (auto* hk = active_stage_hooks(g_state.race.stage); hk && hk->on_stage_race_end)
+            hk->on_stage_race_end(g_state.race.winner);
+    }
+    return true;
+}
+
 static std::string host_apply_catchup_skip(uint8_t actor)
 {
     if (!g_rivals_core_fix)
@@ -1331,31 +1387,7 @@ static std::string host_apply_catchup_skip(uint8_t actor)
     if (!g_state.race.catchup_active || g_state.race.players[actor].finish_rank > 0)
         return "";
     g_catchup_skipped[actor] = true;
-    bool all_done = true;
-    for (int i = 0; i < kMaxPlayers; i++) {
-        if (g_state.race.players[i].present && g_state.race.players[i].finish_rank == 0 && !g_catchup_skipped[i]) {
-            all_done = false;
-            break;
-        }
-    }
-    if (all_done) {
-        for (int i = 0; i < kMaxPlayers; i++)
-            g_catchup_skipped[i] = false;
-        g_state.race.catchup_active = false;
-        g_state.race.catchup_remaining_secs = 0.0;
-        g_state.race.stage_finished = true;
-        if (!valid_player(g_state.race.winner) || !g_state.race.players[g_state.race.winner].present ||
-            g_state.race.players[g_state.race.winner].finish_rank == 0)
-            g_state.race.winner = g_state.race.best_present_finisher();
-        host_broadcast(true);
-        if (valid_player(g_state.race.winner) && g_state.race.players[g_state.race.winner].present) {
-            std::string msg = render_rivals_event(0, wire::rivals::E_RACE, g_state.race.winner, 0, 0, "");
-            emit_notice(msg);
-            send_event_to_guests(wire::rivals::E_RACE, g_state.race.winner, 0, 0, msg);
-            if (auto* hk = active_stage_hooks(g_state.race.stage); hk && hk->on_stage_race_end)
-                hk->on_stage_race_end(g_state.race.winner);
-        }
-    } else {
+    if (!host_maybe_end_catchup_from_skips()) {
         char buf[160];
         if (actor == 0)
             emit_notice(tr("You skipped the catch-up timer", "Вы пропустили таймер догона"));
@@ -1398,6 +1430,19 @@ static std::string host_apply_draft(uint8_t actor, bool skip, uint32_t item_id)
         return "rivals.core is off";
     if (!is_host())
         return "not host";
+    // CC-28: run read-only stage pre-check BEFORE g_state.draft.pick consumes a pick or pays winner DNA (GD-53).
+    if (!skip && g_state.draft.active) {
+        if (auto* hk = active_stage_hooks(g_state.draft.stage); hk && hk->can_draft_pick) {
+            for (const auto& it : g_state.draft.items) {
+                if (it.id == item_id) {
+                    std::string pre_err = hk->can_draft_pick(actor, it.id, it.kind, it.label);
+                    if (!pre_err.empty())
+                        return pre_err;
+                    break;
+                }
+            }
+        }
+    }
     int32_t payout = 0;
     std::string err = skip ? g_state.draft.skip(actor) : g_state.draft.pick(actor, item_id, &payout);
     if (!err.empty())
@@ -1692,6 +1737,9 @@ void on_player_leave(uint8_t id)
         send_event_to_guests(wire::rivals::E_RACE, race_winner, 0, 1, msg);
         if (auto* hk = active_stage_hooks(g_state.race.stage); hk && hk->on_stage_race_end)
             hk->on_stage_race_end(race_winner);
+    } else {
+        // CC-25: if the leaving player was the last non-skipping unfinished player, end catch-up immediately.
+        host_maybe_end_catchup_from_skips();
     }
     if (draft_ended) {
         std::string msg = render_rivals_event(0, wire::rivals::E_DRAFT, draft_winner, 252, draft_payout, "");
@@ -1994,6 +2042,9 @@ uint8_t report_stage_complete(uint8_t player_id)
             if (g_state.race.stage_finished) {
                 if (auto* hk = active_stage_hooks(g_state.race.stage); hk && hk->on_stage_race_end)
                     hk->on_stage_race_end(g_state.race.winner);
+            } else {
+                // CC-25: if the newly finished player was the last non-skipping unfinished player, end catch-up immediately.
+                host_maybe_end_catchup_from_skips();
             }
         }
     }
@@ -2291,6 +2342,10 @@ std::vector<uint8_t> export_handoff_blob()
             std::string ka = key_for(id_a);
             if (g_state.chronicle.totals[id_a] != 0)
                 pw.chronicle_by_key[ka] = g_state.chronicle.totals[id_a];
+            if (g_state.chronicle.stage_wins[id_a] > 0)
+                pw.stage_wins_by_key[ka] = g_state.chronicle.stage_wins[id_a];
+            if (g_state.chronicle.core_finisher[id_a])
+                pw.core_finisher_by_key[ka] = true;
             if (g_state.inf.balance[id_a] != 0 || g_state.inf.buys[id_a] != 0)
                 pw.inf_by_key[ka] = {g_state.inf.balance[id_a], g_state.inf.buys[id_a], cur_st};
             if (valid_stage(g_state.race.stage) && g_state.race.players[id_a].finish_rank > 0)

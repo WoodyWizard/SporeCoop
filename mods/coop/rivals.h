@@ -54,6 +54,9 @@ struct NpcUiEntry {
 struct StageHooks {
     // Called on host when `actor` buys influence; return false to reject (e.g. insufficient DNA/food/money).
     std::function<bool(uint8_t actor, int32_t price, int32_t gain)> on_buy_influence;
+    // CC-28: Optional read-only pre-check on host BEFORE g_state.draft.pick mutates state or pays winner DNA.
+    // Return non-empty error string to reject the pick cleanly.
+    std::function<std::string(uint8_t actor, uint32_t item_id, uint8_t kind, const std::string& label)> can_draft_pick;
     // Called on host when `actor` picks a draft item (to apply/forward the copied unlock).
     std::function<void(uint8_t actor, uint32_t item_id, uint8_t kind, const std::string& label)> on_draft_pick;
     // Called on host when catch-up timer ends or every player finishes the stage (R3 forced transition / draft start).

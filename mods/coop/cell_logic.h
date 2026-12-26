@@ -1167,4 +1167,26 @@ inline bool should_free_child_attachment(uint32_t child_att_handle, uint32_t chi
     return child_parent_id == 0 || (other_id != 0 && child_parent_id == other_id);
 }
 
+// Pass 3 (CC-05): non-eat DestroyCell callers on Guest mirrored cells (SoftBodyLod poison/unlocked-part cull
+// 0x00E78C37, golden-cell mutual evictions 0x00E78C95 / 0x00E78CC6, or RemoveCellsOfOldScale level wipe) must never
+// emit ACT_GONE even if Guest touched the mirror within the last 1 s.
+inline bool guest_destroy_is_non_eat_cull(bool in_wipe, uintptr_t ra, uintptr_t poison_cull_ret,
+                                          uintptr_t soft_lod_base)
+{
+    if (in_wipe)
+        return true;
+    if (poison_cull_ret && ra == poison_cull_ret)
+        return true;
+    if (soft_lod_base && (ra == soft_lod_base + 0x37u || ra == soft_lod_base + 0x95u || ra == soft_lod_base + 0xC6u))
+        return true;
+    return false;
+}
+
+// Pass 3 (CC-05): mask S->unlockedParts[unlockType] to 0 on Guest inside SoftBodyLod ONLY for mirrored type-6 part
+// fragments so already-owned shared fragments still create a soft body and never trigger 0x00E78C25 DestroyCell.
+inline bool should_mask_guest_mirrored_part(bool guest_cell, int cell_type, bool is_mirrored_host_cell, int unlock_type)
+{
+    return guest_cell && cell_type == 6 && is_mirrored_host_cell && unlock_type >= 0 && unlock_type < 13;
+}
+
 } // namespace cell_logic

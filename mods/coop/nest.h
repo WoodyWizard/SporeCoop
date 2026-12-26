@@ -32,6 +32,34 @@ inline bool should_protect_egg_from_attacker(bool is_local_avatar_attack, bool i
     return is_local_avatar_attack && is_protected_egg;
 }
 
+// Pass 3 (CC-17): egg damage protection across local avatar, packmates, Guest puppets, and null-attacker AoE.
+// Wild NPC attackers (attacker_owner == 255) are always allowed; War rivals (war_allowed == true) can damage enemy
+// War nests; own/Neutral/Allied/preserved (254) nests and Together family eggs are protected from player-side damage.
+inline bool should_block_egg_damage(bool rivals_active, uint8_t attacker_owner, bool null_attacker_protected_aoe,
+                                    uint8_t egg_owner, bool is_together_family_egg, bool war_allowed)
+{
+    if (rivals_active) {
+        if (egg_owner == 255u)
+            return false; // wild nest egg
+        if (attacker_owner == 255u)
+            return null_attacker_protected_aoe; // wild NPC allowed; protected null-attacker AoE blocked
+        if (egg_owner == 254u)
+            return true; // preserved disconnected player's nest: never attackable by any player
+        return attacker_owner == egg_owner || !war_allowed;
+    }
+    if (!is_together_family_egg)
+        return false;
+    if (attacker_owner == 255u)
+        return null_attacker_protected_aoe;
+    return true; // Together family egg protected from all player avatars, packmates, and Guest puppets
+}
+
+// Pass 3 (CC-14): allow Host's a_GoalComplete migration DNA through dna.cpp when Guest sent wire_dna == 0.
+inline bool relayed_migrate_should_drop_dna(bool is_guest, float wire_dna)
+{
+    return is_guest || wire_dna > 0.f;
+}
+
 } // namespace nest
 
 #ifndef NEST_PURE_HELPERS_ONLY
@@ -58,7 +86,8 @@ void tick(double now);                                // every frame
 void on_message(uint8_t type, uint8_t from, net::Reader& r);
 void on_session_end();
 void on_world_change();
-bool in_relayed_migrate(); // BUG-1772 (EARLY-06): true while applying relayed Together nest migration
+bool in_relayed_migrate();          // BUG-1772 (EARLY-06): true while applying relayed Together nest migration
+bool relayed_migrate_drops_dna();   // Pass 3 (CC-14): true when relayed migration already had DNA forwarded on wire
 bool in_local_migrate();   // BUG-1847: true while running local JoinNestHerd (skip 1/N dna_pace cut on +25/+50 milestone)
 bool consume_migrate_dna(float delta); // BUG-1847: matches deferred cGoal::GrantDna (+25/+50) arriving after CRG_ClaimNest
 std::string status();

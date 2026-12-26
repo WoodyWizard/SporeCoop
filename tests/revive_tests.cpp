@@ -355,13 +355,24 @@ int main()
         CHECK(rescue_readiness(true, 0, true, 120.f, true) == RescueReadiness::PartnerInEditor);
         CHECK(rescue_readiness(true, 0, true, 20.f, true) == RescueReadiness::Ready); // nearby non-editor partner wins
     }
-    // pass2 #15, #16, P2 #5: sea monster hatchling respawn, interrupted watch expiry/resume peer check, HP damage types
+    // pass2 #15, #16, P2 #5 + Pass 3 (CC-03, CC-35): sea monster hatchling respawn (no bare 0x800 camera-fade false positive!),
+    // interrupted watch expiry/resume peer check, HP damage types, and non-downed cooldown clear
     {
-        CHECK(sea_monster_respawned(0x800u, false, 1));
-        CHECK(sea_monster_respawned(0x800u, true, 0));
-        CHECK(sea_monster_respawned(0u, false, 0)); // adult became hatchling
-        CHECK(!sea_monster_respawned(0u, true, 0)); // was already baby
+        // CC-03: bare +0xB58 & 0x800 (camera proximity fade at EP1 0x00D2600D) must NOT trigger respawn on adult OR baby
+        CHECK(!sea_monster_respawned(0x800u, false, 1));
+        CHECK(!sea_monster_respawned(0x800u, true, 0));
+        CHECK(!sea_monster_respawned(0x800u, true, 0, false, 0.8f));
+        CHECK(sea_monster_respawned(0x800u, true, 0, true, 0.8f));   // baby + 0x800 + genuine hatching egg
+        CHECK(sea_monster_respawned(0x800u, true, 0, false, 0.15f)); // baby + 0x800 + hatchling scale < 0.25
+        CHECK(sea_monster_respawned(0u, false, 0));                  // adult became hatchling (age_b34 == 0)
+        CHECK(!sea_monster_respawned(0u, true, 0));                  // was already baby
         CHECK(!sea_monster_respawned(0u, false, 1));
+
+        // CC-35: non-downed Sea Monster hatchling respawn clears cooldown only in the same world
+        CHECK(non_downed_sea_monster_respawn(true, false, 0));
+        CHECK(!non_downed_sea_monster_respawn(false, false, 0)); // new world load at age 0 must NOT clear CD
+        CHECK(!non_downed_sea_monster_respawn(true, true, 0));   // was already baby
+        CHECK(!non_downed_sea_monster_respawn(true, false, 1));  // still adult
 
         Watch w{7, true, 100.0, -1.0, false, {"s:guest", 9, true}};
         w.lose_state();

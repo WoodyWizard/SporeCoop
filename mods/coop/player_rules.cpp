@@ -1,4 +1,5 @@
 #include "player_rules.h"
+#include "actor_scope.h"
 #include "call_guard.h"
 #include "lifecycle.h"
 #include "savestrip.h"
@@ -128,6 +129,8 @@ static bool host_attacker_may_affect_player(void* attacker, uint8_t target_pid, 
     if (creature_rivals::active()) {
         uint8_t po = npc::pack_owner_of_creature(attacker);
         uint8_t att_owner = (po < rivals::kMaxPlayers) ? po : creature_rivals::creature_family_owner(attacker);
+        if (att_owner == creature_rivals_logic::kPreservedNestOwner)
+            return false;
         if (att_owner != 255)
             return att_owner != target_pid && creature_rivals::allow_pvp_damage(att_owner, target_pid, true);
         return true;
@@ -202,7 +205,8 @@ static uint8_t rivals_owner_of(void* c)
     if (po < rivals::kMaxPlayers)
         return po;
     uint8_t fo = creature_rivals::creature_family_owner(c);
-    if (fo < rivals::kMaxPlayers)
+    // CC-21: preserve kPreservedNestOwner (254) explicitly so departed-player nests never fall through to 255 (wild).
+    if (fo < rivals::kMaxPlayers || fo == creature_rivals_logic::kPreservedNestOwner)
         return fo;
     if (game::avatar_herd() && game::herd_of(c) == game::avatar_herd())
         return own_id_early();
@@ -235,16 +239,15 @@ static void SK_THISCALL h_Stun(void* c, float secs)
                 g_stun_last = secs;
                 return;
             }
-            // VA-P1-30: block stuns on Neutral/Allied rival family & packmates during peace on Host.
+            // VA-P1-30 / CC-21: block stuns on preserved nests (254) and Neutral/Allied rival family & packmates on Host.
             if (creature_rivals::active() && game::in_creature_stage() && c) {
                 uint8_t vic_owner = rivals_owner_of(c);
-                if (vic_owner < rivals::kMaxPlayers) {
-                    void* att = g_hit_attacker_fwd();
-                    uint8_t att_owner = g_in_throw_contact ? 0u : rivals_owner_of(att);
-                    if (att_owner < rivals::kMaxPlayers &&
-                        (att_owner == vic_owner || !creature_rivals::allow_pvp_damage(att_owner, vic_owner, true)))
-                        return;
-                }
+                void* att = g_hit_attacker_fwd();
+                uint8_t att_owner = g_in_throw_contact ? 0u : rivals_owner_of(att);
+                bool allow_pvp = (att_owner < rivals::kMaxPlayers && vic_owner < rivals::kMaxPlayers) &&
+                                 creature_rivals::allow_pvp_damage(att_owner, vic_owner, true);
+                if (rivals_target_protected(att_owner, vic_owner, allow_pvp))
+                    return;
             }
             int nid = g_stun_proxy_fix ? npc::host_id(c) : -1;
             if (nid >= 0) { // BUG-0700: the guests' proxies of this NPC show it too
@@ -280,12 +283,13 @@ static void SK_THISCALL h_Stun(void* c, float secs)
             if (id != 0xFFFF && !local_cause)
                 return; // a proxy has no AI: nothing here to stun
             if (id != 0xFFFF) { // a host NPC's mirror: the host's game stuns the NPC
-                // VA-P1-30: block Guest stuns on own/Neutral/Allied rival family & packmates during peace.
+                // VA-P1-30 / CC-21: block Guest stuns on preserved nests (254) and own/Neutral/Allied rival family & packmates.
                 if (creature_rivals::active() && game::in_creature_stage()) {
                     uint8_t me = own_id_early();
                     uint8_t vic_owner = rivals_owner_of(c);
-                    if (vic_owner < rivals::kMaxPlayers &&
-                        (vic_owner == me || !creature_rivals::allow_pvp_damage(me, vic_owner, true)))
+                    bool allow_pvp = (vic_owner < rivals::kMaxPlayers) &&
+                                     creature_rivals::allow_pvp_damage(me, vic_owner, true);
+                    if (rivals_target_protected(me, vic_owner, allow_pvp))
                         return;
                 }
                 net::Writer w;
@@ -342,92 +346,202 @@ static bool SK_THISCALL h_AttackTarget(void* attacker, void* target, uint32_t id
     return r;
 }
 
+static bool g_in_war_cone_splash = false;
+CALL_GUARD("player_rules.war_cone_splash", g_in_war_cone_splash);
+
+static uint8_t* ability_of(void* c, int idx);
+
 static bool hit_body(void* attacker, void* target, uint32_t idx, uint32_t a4)
 {
     if (target && attacker && creature_rivals::active() && game::in_creature_stage()) {
         void* victim = (uint8_t*)target - game::kCombatOff;
         uint8_t att_owner = rivals_owner_of(attacker);
         uint8_t vic_owner = rivals_owner_of(victim);
-        // VA-P1-30: gate attacks on own / Neutral / Allied rival family & packmates during peace.
-        if (att_owner < rivals::kMaxPlayers && vic_owner < rivals::kMaxPlayers &&
-            (att_owner == vic_owner || !creature_rivals::allow_pvp_damage(att_owner, vic_owner, true)))
+        bool allow_pvp = (att_owner < rivals::kMaxPlayers && vic_owner < rivals::kMaxPlayers) &&
+                         creature_rivals::allow_pvp_damage(att_owner, vic_owner, true);
+        // VA-P1-30 / CC-21: protect preserved nests (254) and own / Neutral / Allied rival family & packmates.
+        if (rivals_target_protected(att_owner, vic_owner, allow_pvp))
             return false;
     }
-    if (target && attacker && is_host() && C.airborne && game::in_creature_stage()) {
-        void* victim = (uint8_t*)target - game::kCombatOff;
-        uint8_t p = puppet_player(victim);
-        if (p != 0xFF && C.airborne(p)) {
-            uint8_t* ab = (int)idx < skg::vcall<int>(attacker, 0xB0 / 4) ? skg::vcall<uint8_t*>(attacker, 0xB4 / 4, (int)idx)
-                                                                         : nullptr;
-            uint32_t type = ab && skg::readable(ab, 0xC) ? *(uint32_t*)(ab + 8) : 0;
-            float d = net::dist(game::position(attacker), game::position(victim));
-            if (!ranged_type(type) && d >= 1.f) {
-                // the game's hit runs (it ends a charge: dropping the call left a charging NPC flying on towards the
-                // puppet in the air, 82 m up, lab 20261104-212957), only its damage and stun are not carried to the
-                // partner (npc.cpp damage_filter, h_Stun): the attack node would not have picked it
-                g_air_dropped++;
-                bool r{};
-                {
-                    callguard::Hold air_hit(g_air_hit);
-                    r = o_AttackTarget(attacker, target, idx, a4);
-                }
-                return r;
-            }
-            g_air_passed++;
+    // CC-12: scope actor::current() to Guest owner when a Guest puppet or Guest packmate attacks on Host so
+    // npc::damage_filter preserves the original knockback push_dir vector instead of rerouting with zeroed push.
+    uint8_t guest_actor_pid = actor::kNone;
+    if (is_host() && attacker && game::in_creature_stage() && actor::current() == actor::kNone) {
+        uint8_t pp = puppet_player(attacker);
+        if (pp >= 1 && pp < rivals::kMaxPlayers) {
+            guest_actor_pid = pp;
+        } else {
+            uint8_t po = npc::pack_owner_of_creature(attacker);
+            if (po >= 1 && po < rivals::kMaxPlayers)
+                guest_actor_pid = po;
         }
     }
-    // VA-P1-30: vanilla Cone-Splash (ApplyAttackEffect case 3) skips IsPlayerOwned() (+0xB58 & 0x300).
-    // Temporarily clear pack bit 0x100 on nearby War rival packmates so Cone-Splash hits them on Host.
-    if (is_host() && attacker && creature_rivals::active() && game::in_creature_stage()) {
-        uint8_t att_owner = rivals_owner_of(attacker);
-        if (att_owner < rivals::kMaxPlayers) {
-            net::Vec3 att_pos = game::position(attacker);
-            struct Q {
+    auto run_attack = [&]() -> bool {
+        if (target && attacker && is_host() && C.airborne && game::in_creature_stage()) {
+            void* victim = (uint8_t*)target - game::kCombatOff;
+            uint8_t p = puppet_player(victim);
+            if (p != 0xFF && C.airborne(p)) {
+                uint8_t* ab = (int)idx < skg::vcall<int>(attacker, 0xB0 / 4)
+                                  ? skg::vcall<uint8_t*>(attacker, 0xB4 / 4, (int)idx)
+                                  : nullptr;
+                uint32_t type = ab && skg::readable(ab, 0xC) ? *(uint32_t*)(ab + 8) : 0;
+                float d = net::dist(game::position(attacker), game::position(victim));
+                if (!ranged_type(type) && d >= 1.f) {
+                    // the game's hit runs (it ends a charge: dropping the call left a charging NPC flying on towards the
+                    // puppet in the air, 82 m up, lab 20261104-212957), only its damage and stun are not carried to the
+                    // partner (npc.cpp damage_filter, h_Stun): the attack node would not have picked it
+                    g_air_dropped++;
+                    bool r{};
+                    {
+                        callguard::Hold air_hit(g_air_hit);
+                        r = o_AttackTarget(attacker, target, idx, a4);
+                    }
+                    return r;
+                }
+                g_air_passed++;
+            }
+        }
+        // CC-21: Direct War PvP Cone-Splash (EP1 ApplyAttackEffect cases 3/4, 0x00C20D55..0x00C20FFF).
+        // Never mutate +0xB58 bit 0x100 or hold raw pointers across o_AttackTarget (which broke GetPoliticalID
+        // matching and could resurrect 0x100 on killed/removed packmates). Instead, run native o_AttackTarget
+        // untouched and fan out cone-splash via LiveRef only to War rivals native 0x00C20F29..0x00C20F71 skipped.
+        bool check_war_cone = false;
+        bool has_cone_dmg = false;
+        bool has_cone_stun = false;
+        float fwd_off = 0.f;
+        float splash_r = 0.f;
+        float stun_s = 0.f;
+        float ab_base_dmg = 0.f;
+        uint8_t att_owner = 255u;
+        void* primary_victim = target ? ((uint8_t*)target - game::kCombatOff) : nullptr;
+        uint32_t att_flags = 0;
+        uint32_t pri_flags = 0;
+        void* att_sp = nullptr;
+        net::Vec3 att_pos{};
+        net::Vec3 pri_pos{};
+        if (!g_in_war_cone_splash && is_host() && attacker && primary_victim && creature_rivals::active() &&
+            game::in_creature_stage() && skg::readable(attacker, game::kFlagsOff + 4) &&
+            skg::readable(primary_victim, game::kFlagsOff + 4)) {
+            att_owner = rivals_owner_of(attacker);
+            if (att_owner < rivals::kMaxPlayers) {
+                uint8_t* ab = ability_of(attacker, (int)idx);
+                if (ab && skg::readable(ab, 0xD4)) {
+                    uint32_t* ek0 = *(uint32_t**)(ab + 0xB8);
+                    uint32_t* ek1 = *(uint32_t**)(ab + 0xBC);
+                    float* ec0 = *(float**)(ab + 0xCC);
+                    float* ec1 = *(float**)(ab + 0xD0);
+                    ptrdiff_t n = (ek0 && ek1 > ek0) ? (ek1 - ek0) : 0;
+                    if (n > 0 && n <= 16 && ec0 && ec1 >= ec0 + n && skg::readable(ek0, (size_t)n * 4) &&
+                        skg::readable(ec0, (size_t)n * 4)) {
+                        for (ptrdiff_t i = 0; i < n; i++) {
+                            if (std::isfinite(ec0[i]) && ec0[i] > 0.f) {
+                                if (ek0[i] == 3u)
+                                    has_cone_dmg = true;
+                                else if (ek0[i] == 4u)
+                                    has_cone_stun = true;
+                            }
+                        }
+                    }
+                    if (has_cone_dmg || has_cone_stun) {
+                        fwd_off = *(float*)(ab + 0x94);
+                        splash_r = *(float*)(ab + 0x98);
+                        stun_s = *(float*)(ab + 0x80);
+                        ab_base_dmg = *(float*)(ab + 0x44);
+                        if (std::isfinite(splash_r) && splash_r > 0.f && splash_r <= 40.f) {
+                            check_war_cone = true;
+                            att_flags = *(uint32_t*)((uint8_t*)attacker + game::kFlagsOff);
+                            pri_flags = *(uint32_t*)((uint8_t*)primary_victim + game::kFlagsOff);
+                            att_sp = game::species_profile(attacker);
+                            att_pos = game::position(attacker);
+                            pri_pos = game::position(primary_victim);
+                        }
+                    }
+                }
+            }
+        }
+        if (check_war_cone)
+            npc::begin_hit_damage_capture(primary_victim);
+        bool r = o_AttackTarget(attacker, target, idx, a4);
+        float captured_dmg = check_war_cone ? npc::end_hit_damage_capture() : 0.f;
+        if (r && check_war_cone && game::creature_listed(attacker) && !game::is_dead(attacker)) {
+            float dx = pri_pos.x - att_pos.x;
+            float dy = pri_pos.y - att_pos.y;
+            float dz = pri_pos.z - att_pos.z;
+            float dlen = std::sqrt(dx * dx + dy * dy + dz * dz);
+            float step = std::isfinite(fwd_off) ? std::clamp(fwd_off, 0.f, 15.f) : 0.f;
+            net::Vec3 center = att_pos;
+            if (dlen > 0.01f) {
+                center.x += (dx / dlen) * step;
+                center.y += (dy / dlen) * step;
+                center.z += (dz / dlen) * step;
+            }
+            struct ConeQ {
                 void* attacker;
+                void* primary_victim;
                 uint8_t att_owner;
-                net::Vec3 att_pos;
-                bool use_ledger;
-                size_t mark;
-                size_t own;
-                std::vector<uint32_t*> cleared;
-            } q{attacker, att_owner, att_pos, game::lend_ledger_on(), 0, 0, {}};
+                uint32_t att_flags;
+                uint32_t pri_flags;
+                void* att_sp;
+                net::Vec3 center;
+                float max_r;
+                std::vector<game::LiveRef> targets;
+            } cq{attacker, primary_victim, att_owner, att_flags, pri_flags, att_sp, center, splash_r + 1.5f, {}};
             game::for_each_object(
                 [](void* c, uint32_t noun, void* u) {
-                    auto* q = (Q*)u;
-                    if (noun != 0x18EB45Eu || !c || c == q->attacker || game::is_dead(c) ||
+                    auto* q = (ConeQ*)u;
+                    if (noun != 0x18EB45Eu || !c || c == q->attacker || c == q->primary_victim || game::is_dead(c) ||
                         !skg::readable(c, game::kFlagsOff + 4))
                         return true;
-                    uint32_t* fl = (uint32_t*)((uint8_t*)c + game::kFlagsOff);
-                    if ((*fl & 0x100u) == 0 || (*fl & 0x200u) != 0)
+                    uint8_t vo = rivals_owner_of(c);
+                    if (vo >= rivals::kMaxPlayers || vo == q->att_owner ||
+                        !creature_rivals::allow_pvp_damage(q->att_owner, vo, true))
                         return true;
-                    uint8_t po = npc::pack_owner_of_creature(c);
-                    if (po >= rivals::kMaxPlayers || po == q->att_owner ||
-                        !creature_rivals::allow_pvp_damage(q->att_owner, po, true))
+                    uint32_t vflags = *(uint32_t*)((uint8_t*)c + game::kFlagsOff);
+                    bool same_sp = (q->att_sp != nullptr && game::species_profile(c) == q->att_sp);
+                    if (!war_cone_splash_native_skipped(q->att_flags, q->pri_flags, vflags, same_sp))
                         return true;
-                    if (net::dist(game::position(c), q->att_pos) > 18.f)
+                    if (net::dist(game::position(c), q->center) > q->max_r)
                         return true;
-                    if (q->use_ledger) {
-                        size_t m = game::swap_open(game::swap_undo_or32, fl, 0x100u, "cone war pack");
-                        if (q->own == 0)
-                            q->mark = m;
-                        q->own++;
-                    }
-                    *fl &= ~0x100u;
-                    q->cleared.push_back(fl);
+                    if (game::LiveRef ref = game::live_ref(c, 0x18EB45Eu))
+                        q->targets.push_back(ref);
                     return true;
                 },
-                &q);
-            if (!q.cleared.empty()) {
-                bool r = o_AttackTarget(attacker, target, idx, a4);
-                for (uint32_t* fl : q.cleared)
-                    *fl |= 0x100u;
-                if (q.use_ledger && q.own > 0)
-                    game::swap_close(q.mark, q.own);
-                return r;
+                &cq);
+            if (!cq.targets.empty()) {
+                callguard::Hold cone_hold(g_in_war_cone_splash);
+                float splash_dmg = (captured_dmg > 0.f && std::isfinite(captured_dmg))
+                                       ? captured_dmg
+                                       : ((std::isfinite(ab_base_dmg) && ab_base_dmg > 0.f) ? ab_base_dmg : 0.f);
+                for (const auto& ref : cq.targets) {
+                    void* vc = game::live(ref);
+                    if (!vc || game::is_dead(vc))
+                        continue;
+                    if (has_cone_dmg && splash_dmg > 0.f && skg::readable((uint8_t*)vc + game::kCombatOff, 4)) {
+                        // Invoke cCombatant::TakeDamage (vt+0x18, matching EP1 0x00C20FC0..0x00C20FE6) so cone-splash
+                        // routes through h_TakeDamage -> npc::damage_filter (forwarding MSG_PVP_HIT on Guest puppets,
+                        // enforcing revive::guard on Host avatar, and crediting War packmate kills).
+                        void* vcomb = (uint8_t*)vc + game::kCombatOff;
+                        void* vt = *(void**)vcomb;
+                        if (vt && skg::readable(vt, 0x1C)) {
+                            const net::Vec3 zero_push{0.f, 0.f, 0.f};
+                            void* acomb = (uint8_t*)attacker + game::kCombatOff;
+                            skg::vcall<int>(vcomb, 0x18 / 4, splash_dmg, game::political_id(attacker), 2, &zero_push,
+                                            acomb);
+                        }
+                    }
+                    if (has_cone_stun && std::isfinite(stun_s) && stun_s > 0.f && o_Stun && game::live(ref) &&
+                        !game::is_dead(vc))
+                        h_Stun(vc, stun_s);
+                }
             }
         }
+        return r;
+    };
+    if (guest_actor_pid != actor::kNone) {
+        actor::Scope guest_act(guest_actor_pid);
+        return run_attack();
     }
-    return o_AttackTarget(attacker, target, idx, a4);
+    return run_attack();
 }
 
 // ---------------------------------------------------------------- BUG-0641
@@ -602,6 +716,8 @@ static bool SK_THISCALL h_Friendly(void* c)
         // VA-P1-28: override BOTH true and false for player-owned puppets/packs/families on Rivals Guests so
         // War Host or same-species rivals are never mislabeled Friendly/Allied.
         uint8_t owner = rivals_owner_of(c);
+        if (owner == creature_rivals_logic::kPreservedNestOwner)
+            return false;
         if (owner < rivals::kMaxPlayers) {
             uint8_t my = own_id_early();
             bool ans = rivals_friendly_override(my, owner, rivals::allied(my, owner));
@@ -1196,6 +1312,7 @@ struct Carried {        // the partner's copy of an object a player carries (or 
     game::LiveRef ref{};
     bool held = false;
     bool dropped = false; // the player let go of it: released here at its first rest point
+    double dropped_at = 0.0; // CC-23: auto-release fallback timer if K_PUT never arrives
 };
 static std::map<uint8_t, Carried> g_carried; // player id -> its object here
 // BUG-0814 (not reproduced, docs/re/creature.md#creature-freed-block-reuse): the game's destroy of a holding puppet
@@ -1207,6 +1324,7 @@ struct Thrown {          // this game's own object after the own creature let go
     net::Vec3 last{};       // where it was at still_since
     net::Vec3 sent{1e9f, 0, 0}; // the position sent last
     double t_moved = 0;         // when it last moved 5 cm or more
+    bool put_sent = false;      // CC-23: ensure at least one K_PUT is sent if object disappears < 0.1 s
 };
 static std::vector<Thrown> g_thrown;
 struct Put {             // the partner's copy put where the thrower's object rests: held there for 3 s (its own fall
@@ -1481,6 +1599,12 @@ static void carry_tick(double now)
     for (auto it = g_thrown.begin(); it != g_thrown.end();) { // own thrown objects: where they come to rest
         net::Vec3 p;
         if (!game::alive(it->ref) || !game::object_position(it->ref.p, p)) {
+            // CC-23: if the dropped/thrown object disappeared before 0.1 s (fruit eaten, destroyed, Editor exit),
+            // send a final K_PUT at its last known position so the partner puppet never keeps it glued in hand.
+            if (!it->put_sent && C.sess && C.sess->connected() && (is_host() || is_guest())) {
+                carry_send(K_PUT, own_id(), it->ref.noun, &it->last);
+                g_put_tx++;
+            }
             it = g_thrown.erase(it);
             continue;
         }
@@ -1501,6 +1625,7 @@ static void carry_tick(double now)
                 carry_send(K_PUT, own_id(), it->ref.noun, &p);
                 g_put_tx++;
                 it->sent = p;
+                it->put_sent = true;
                 if (it->ref.serial)
                     g_synced[it->ref.serial] = {it->ref, p};
             }
@@ -1509,6 +1634,24 @@ static void carry_tick(double now)
             it = g_thrown.erase(it);
         else
             ++it;
+    }
+    // CC-23: receiver-side 0.5 s auto-release fallback after K_DROP when K_PUT never arrives.
+    if (game::in_creature_stage() && o_Release) {
+        for (auto& [pid, cr] : g_carried) {
+            if (!carry_auto_release_due(cr.held, cr.dropped, now, cr.dropped_at, 0.5))
+                continue;
+            if (game::alive(cr.ref)) {
+                void* pup = relay_puppet(pid);
+                if (pup && game::is_puppet(pup)) {
+                    if (void* sp = game::cast(cr.ref.p, 0x1186577)) {
+                        callguard::Hold in_relay(g_in_relay);
+                        o_Release(pup, sp, 0, 0);
+                    }
+                }
+            }
+            cr.held = false;
+            cr.dropped = false;
+        }
     }
     for (auto it = g_puts.begin(); it != g_puts.end();) {
         void* sp = game::alive(it->ref) ? game::cast(it->ref.p, 0x1186577) : nullptr;
@@ -1603,6 +1746,7 @@ static void carry_rx(uint8_t kind, uint8_t from, net::Reader& r)
     } else if (kind == K_DROP) {
         g_drop_rx++; // the copy stays in the puppet's hand until the thrower's object rests (K_PUT): no flight here
         cr.dropped = true;
+        cr.dropped_at = H ? H->time_seconds() : 0.0;
     } else if (kind == K_PUT) {
         g_put_rx++;
         if (cr.held && cr.dropped && game::alive(cr.ref)) {
@@ -1611,6 +1755,7 @@ static void carry_rx(uint8_t kind, uint8_t from, net::Reader& r)
                     o_Release(pup, sp, 0, 0);
             }
             cr.held = false;
+            cr.dropped = false;
         }
         if (cr.ref && !cr.held && game::alive(cr.ref)) { // (the copy stays the player's for the next rest point)
             for (auto it = g_puts.begin(); it != g_puts.end();)
@@ -1698,18 +1843,33 @@ static double g_ufo_rx_at = -1e9, g_ufo_tx_at = 0, g_ufo_had_at = -1e9;
 static uint32_t g_ufo_tx, g_ufo_rx, g_ufo_made, g_ufo_gone, g_ufo_freed;
 static unsigned g_ufo_stripped; // BUG-0817: saves' references to a mirror written as null
 static uintptr_t a_SpawnEventUFO;
-LIFECYCLE_STATE(
-    "player_rules.ufo_mirrors", lifecycle::kSession | lifecycle::kWorld, nullptr,
-    [] {
+static bool g_ufo_spawn_queued = false;
+static uint32_t g_ufo_defer_gen = 1;
+static uint32_t g_ufo_spawn_mode = 0;
+static uint32_t g_ufo_spawn_epoch = 0;
+
+// NET-16: keep native engine destruction out of pure LIFECYCLE_STATE (which runs during coop.testreset);
+// destroy live UFO mirrors in a needs_game=true LIFECYCLE_HOOK before order-0 LIFECYCLE_STATE clears state.
+LIFECYCLE_HOOK(
+    "player_rules.ufo_mirrors_destroy", lifecycle::kSessionEnd | lifecycle::kWorldChange, -10,
+    [](const lifecycle::Ctx&) {
         for (auto& m : g_ufo_mirrors) {
             if (!game::leaving_stage() && ufo_stage() && game::alive(m.ref)) {
                 game::destroy_creature(m.ref.p);
                 g_ufo_gone++;
             }
         }
+    },
+    true);
+
+LIFECYCLE_STATE(
+    "player_rules.ufo_mirrors", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    [] {
         g_ufo_mirrors.clear();
         g_ufo_rx_at = -1e9;
         g_ufo_had_at = -1e9;
+        g_ufo_spawn_queued = false;
+        g_ufo_defer_gen++;
     },
     []() -> size_t { return g_ufo_mirrors.size(); });
 
@@ -1756,6 +1916,40 @@ static void ufo_mirror_drop(size_t i)
         g_ufo_gone++;
     }
     g_ufo_mirrors.erase(g_ufo_mirrors.begin() + (long)i);
+}
+
+static void ufo_place(void* u, const net::Vec3& p, const net::Quat& r);
+
+// CC-04: spawn mirrored drama UFOs outside Present() via H->run_outside_frame (never calling
+// UFOAbductionEvent_SpawnUFO 0x00D4C150 synchronously inside IDirect3DDevice9::Present()).
+static void spawn_ufo_mirrors_task(void* u)
+{
+    g_ufo_spawn_queued = false;
+    const uint32_t gen = (uint32_t)(uintptr_t)u;
+    const uint32_t cur_mode = game::mode_id();
+    const uint32_t cur_epoch = game::in_creature_stage() ? game::world_epoch() : game::stage_epoch(cur_mode);
+    if (gen != g_ufo_defer_gen || !is_guest() || !ufo_stage() || !a_SpawnEventUFO || game::leaving_stage() ||
+        cur_mode != g_ufo_spawn_mode || cur_epoch != g_ufo_spawn_epoch)
+        return;
+    using Spawn_t = void*(SK_STDCALL*)(const void*, float, bool);
+    for (auto& m : g_ufo_mirrors) {
+        if (m.ref && game::alive(m.ref))
+            continue;
+        m.ref = {};
+        struct { float x, y, z; } vp{m.pos.x, m.pos.y, m.pos.z};
+        void* ufo = ((Spawn_t)a_SpawnEventUFO)(&vp, 0.f, false);
+        if (ufo) {
+            game::note_created();
+            m.ref = game::live_ref(ufo, kUfoNounM);
+            if (!m.ref && skg::readable(ufo, 0x28) && game::object_alive(ufo))
+                m.ref = game::LiveRef{ufo, game::object_serial(ufo), kUfoNounM};
+            g_ufo_made++;
+            if (m.ref)
+                ufo_place(m.ref.p, m.pos, m.rot);
+            H->log(M, SK_INFO, "rules: the host's UFO is shown here at (%.1f %.1f %.1f) (%s)", m.pos.x, m.pos.y,
+                   m.pos.z, game::in_creature_stage() ? "creature.ufo_mirror" : "tribe.ufo_mirror");
+        }
+    }
 }
 
 static void ufo_mirror_rx(const std::vector<std::pair<net::Vec3, net::Quat>>& v)
@@ -1880,27 +2074,22 @@ void tick(double now)
             ufo_mirror_drop(g_ufo_mirrors.size() - 1);
         return;
     }
+    bool need_spawn = false;
     for (auto& m : g_ufo_mirrors) {
         if (m.ref && !game::alive(m.ref)) { // freed by the game (a load, a cleanup)
             m.ref = {};
             g_ufo_freed++;
         }
-        if (!m.ref && a_SpawnEventUFO) {
-            struct { float x, y, z; } vp{m.pos.x, m.pos.y, m.pos.z};
-            using Spawn_t = void*(SK_STDCALL*)(const void*, float, bool);
-            void* u = ((Spawn_t)a_SpawnEventUFO)(&vp, 0.f, false);
-            if (u) {
-                game::note_created();
-                m.ref = game::live_ref(u, kUfoNounM);
-                if (!m.ref && skg::readable(u, 0x28) && game::object_alive(u))
-                    m.ref = game::LiveRef{u, game::object_serial(u), kUfoNounM};
-                g_ufo_made++;
-                H->log(M, SK_INFO, "rules: the host's UFO is shown here at (%.1f %.1f %.1f) (%s)", m.pos.x, m.pos.y,
-                       m.pos.z, game::in_creature_stage() ? "creature.ufo_mirror" : "tribe.ufo_mirror");
-            }
-        }
+        if (!m.ref && a_SpawnEventUFO)
+            need_spawn = true;
         if (m.ref)
             ufo_place(m.ref.p, m.pos, m.rot);
+    }
+    if (need_spawn && H && !g_ufo_spawn_queued) {
+        g_ufo_spawn_queued = true;
+        g_ufo_spawn_mode = game::mode_id();
+        g_ufo_spawn_epoch = game::in_creature_stage() ? game::world_epoch() : game::stage_epoch(g_ufo_spawn_mode);
+        H->run_outside_frame(spawn_ufo_mirrors_task, (void*)(uintptr_t)g_ufo_defer_gen);
     }
 }
 
@@ -1990,7 +2179,8 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         if (creature_rivals::active()) {
             uint8_t po = npc::pack_owner_of_creature(c);
             uint8_t owner = (po < rivals::kMaxPlayers) ? po : creature_rivals::creature_family_owner(c);
-            if (owner != 255 && (owner == from || !creature_rivals::allow_pvp_damage(from, owner, true)))
+            bool allow_pvp = (owner < rivals::kMaxPlayers) && creature_rivals::allow_pvp_damage(from, owner, true);
+            if (rivals_target_protected(from, owner, allow_pvp))
                 return;
         } else if (creature_hp::drop_partner_hit(c) || npc::pack_owner_of_creature(c) < 8) {
             return;
@@ -2065,7 +2255,8 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             if (creature_rivals::active()) {
                 uint8_t po = npc::pack_owner_of_creature(c);
                 uint8_t owner = (po < rivals::kMaxPlayers) ? po : creature_rivals::creature_family_owner(c);
-                if (owner != 255 && (owner == from || !creature_rivals::allow_pvp_damage(from, owner, true)))
+                bool allow_pvp = (owner < rivals::kMaxPlayers) && creature_rivals::allow_pvp_damage(from, owner, true);
+                if (rivals_target_protected(from, owner, allow_pvp))
                     return;
             } else if (creature_hp::drop_partner_hit(c) || npc::pack_owner_of_creature(c) < 8) {
                 return;
@@ -2105,13 +2296,17 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         g_flock_got++;
         void* p = relay_puppet(from); // BUG-1501
         if (p && !game::is_dead(p)) {
-            if (!drama::summon_for(p, from)) {
-                // GD-52 (BUG-1808): notify casting Guest when a_StartKind fails ("none idle") instead of silent fail.
-                net::Writer w;
-                w.u8(K_FLOCK);
-                w.u8(0);
-                C.sess->send_reliable_to(from, net::MSG_PLAYER_RULE, w);
-            }
+            // CC-04 + GD-52 (BUG-1808): drama::summon_for runs StartKind(8) outside Present() and reports result asynchronously.
+            auto on_flock_done = [from](bool ok) {
+                if (!ok && is_host() && C.sess && C.sess->connected()) {
+                    net::Writer w;
+                    w.u8(K_FLOCK);
+                    w.u8(0);
+                    C.sess->send_reliable_to(from, net::MSG_PLAYER_RULE, w);
+                }
+            };
+            if (!drama::summon_for(p, from, on_flock_done))
+                on_flock_done(false);
         }
     } else if (kind == K_ROAR) {
         uint32_t t = r.u32();
@@ -2148,14 +2343,27 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         if (!r.ok() || from == 0 || from >= 8 || !is_host() || !game::in_creature_stage())
             return;
         npc::set_guest_pack_stance(from, sprint != 0, on != 0);
-    } else if (kind == K_FRUIT_STIM) { // BUG-1658: Guest thrown fruit impact stimulus (0x800) on Host NPC
+    } else if (kind == K_FRUIT_STIM) { // BUG-1658 / CC-33: Guest thrown fruit impact stimulus (0x800) on Host NPC
         uint16_t id = r.u16();
-        if (!r.ok() || from == 0 || !is_host() || !game::in_creature_stage() || !a_PostStim)
+        if (!r.ok() || from == 0 || from >= rivals::kMaxPlayers || !is_host() || !game::in_creature_stage() || !a_PostStim)
             return;
         void* c = npc::host_npc(id);
-        if (c && !game::is_dead(c) && skg::readable(c, 0xB50)) {
+        void* sender = relay_puppet(from);
+        if (!c || game::is_dead(c) || !sender || game::is_dead(sender) ||
+            net::dist(game::position(sender), game::position(c)) > 80.f)
+            return;
+        if (creature_rivals::active()) {
+            uint8_t po = npc::pack_owner_of_creature(c);
+            uint8_t owner = (po < rivals::kMaxPlayers) ? po : creature_rivals::creature_family_owner(c);
+            bool allow_pvp = (owner < rivals::kMaxPlayers) && creature_rivals::allow_pvp_damage(from, owner, true);
+            if (rivals_target_protected(from, owner, allow_pvp))
+                return;
+        } else if (creature_hp::drop_partner_hit(c) || npc::pack_owner_of_creature(c) < 8) {
+            return;
+        }
+        if (skg::readable(c, 0xB50)) {
             uint8_t* ai = *(uint8_t**)((uint8_t*)c + 0xB4C);
-            if (ai)
+            if (ai && skg::readable(ai, 0x20))
                 skg::thiscall<void>(a_PostStim, ai + 8, 0u, 0x800u, 5.0f, (void*)nullptr);
         }
     } else if (kind == K_PACK_CMD) { // BUG-1650 / BUG-1659: Guest pack commands relayed to Guest's pack on Host

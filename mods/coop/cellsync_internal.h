@@ -730,6 +730,7 @@ bool not_host_world();
 void spend_fake(int n); // tests (BUG-1507)
 std::string tiles_shadow_status(); // tests (BUG-1510)
 std::string audit_status(); // the counters of the Cell audit fixes of 0.7.17 (coop.pool, cellsync_combat.cpp)
+int& kin_pop_depth();
 void kin_pop_enter();
 void kin_pop_leave();
 void kin_before_pass();

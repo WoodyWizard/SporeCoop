@@ -210,10 +210,21 @@ inline bool is_hp_damage_type(int type)
     }
 }
 
-// cSeaMonsterEvent replaces the downed avatar with a nest hatchling (+0xB58 bit 0x800 or age 0 on an adult).
-inline bool sea_monster_respawned(uint32_t flags_b58, bool was_baby, int32_t age_b34)
+// Pass 3 (CC-03): EP1 cCreatureCamera::Update (0x00D2600D) sets +0xB58 & 0x800 on ordinary camera proximity fade;
+// never treat bare (flags_b58 & 0x800) as Sea Monster death. For adults, SetupHatchAtNest drops age to 0; for baby
+// avatars, require +0xB58 & 0x800 AND a genuine hatching egg (mToHatch == avatar) / hatchling scale < 0.25f.
+inline bool sea_monster_respawned(uint32_t flags_b58, bool was_baby, int32_t age_b34,
+                                  bool has_hatching_egg = false, float scale = 1.0f)
 {
-    return ((flags_b58 & 0x800u) != 0) || (!was_baby && age_b34 == 0);
+    if (!was_baby)
+        return age_b34 == 0;
+    return ((flags_b58 & 0x800u) != 0) && (has_hatching_egg || (std::isfinite(scale) && scale > 0.f && scale < 0.25f));
+}
+
+// Pass 3 (CC-35): detect non-downed Sea Monster hatchling respawn (age drops to 0 on an adult in the same world).
+inline bool non_downed_sea_monster_respawn(bool same_world, bool was_baby, int32_t age_b34)
+{
+    return same_world && !was_baby && age_b34 == 0;
 }
 
 inline bool interrupted_expired(const Watch& w, double now, double window)
@@ -365,8 +376,9 @@ inline bool sane_debt(float d) { return std::isfinite(d) && d >= 0 && d <= kMaxD
 //   K_RESULT  host -> guest: u32 knockout, u8 result (1 revived, 2 expired), u8 price kind, f32 price
 //   K_LINES   host -> guests: u8 n, n x {u8 player, u16 tenths left, u8 revive %}: every second while a window is
 //             open and once with n = 0 when the last one closed (the "DOWN" tags over the downed creatures)
+//   K_CLEAR_CD guest -> host: u32 1         (CC-35: non-downed Sea Monster hatchling respawn cleared local revive CD)
 // A peer before creature 1.3 drops the type (unknown), and is sent none.
-enum Kind : uint8_t { K_DOWN = 0, K_GIVE_UP = 1, K_RESULT = 2, K_LINES = 3, K_CANCEL = 4 };
+enum Kind : uint8_t { K_DOWN = 0, K_GIVE_UP = 1, K_RESULT = 2, K_LINES = 3, K_CANCEL = 4, K_CLEAR_CD = 5 };
 enum Result : uint8_t { R_REVIVED = 1, R_EXPIRED = 2 };
 constexpr uint16_t kMaxTenths = 600; // a minute
 

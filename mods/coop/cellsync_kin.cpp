@@ -41,6 +41,7 @@ constexpr double kFollowWindow = 15.0;
 static cell_logic::OwnCellFollow g_follow; // this game's own cell (S+0x10) at the last population, the one before
 
 static int g_pop_depth;           // inside PopulateMarker (recursive)
+CALL_GUARD_DEPTH("cellsync.kin_pop_depth", g_pop_depth);
 static const float* g_new_pos;    // the position of the gameplay cell the population is making now (CreateCellObject)
 static int g_new_level = -1;      // BUG-1477: its level argument (the cell's +0x358)
 static void* g_new_res;           // BUG-1477: its resource reference
@@ -49,6 +50,7 @@ static struct {
     uint32_t per_player[8] = {};
 } g_kin;
 
+int& kin_pop_depth() { return g_pop_depth; }
 void kin_pop_enter() { g_pop_depth++; }
 void kin_pop_leave() { g_pop_depth--; }
 

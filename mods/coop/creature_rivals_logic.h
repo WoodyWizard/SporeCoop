@@ -792,29 +792,39 @@ inline bool should_pass_through_puppet(bool rivals_active, bool friendly_fire_se
     return !friendly_fire_setting;
 }
 
-// Creature cursor override decision for PvP targeting symmetry (BUG-1583 / VA-P1-13):
+// Creature cursor override decision for PvP targeting symmetry (BUG-1583 / VA-P1-13 / CC-22):
 // Spore cursor IDs (SPCreatureInputStrategy.cpp:2912-2986, 3781-3865):
 //   7    = Select Target (SetCreatureTarget, when !is_target)
+//   0x0A = Packmate Interact (EP1 0x00D30376 checks +0xB58 & 0x100 BEFORE Combat Stance / Throwable!)
+//   0x0D = Throw At Target (when holding a throwable rock/ornament/fruit)
 //   0x11 = Combat Attack (when is_target && combat_stance)
 //   0x1C = Walk
 // Returns:
-//   0x11 (Combat Attack) when combat_stance && is_target && can_hit and native fell back to 0 / 0x1C / 0x10,
-//   7 (Select Target) when combat_stance && !is_target && can_hit and native fell back to 0 / 0x1C / 0x10,
-//   0x1C (Walk) when native cursor tried Combat Attack (0x11) on own family or a non-hostile player/family,
-//   -1 when native cursor should stay unchanged (preserving cursor 7 Select Target on peaceful/own-family).
+//   0x0D when native returned 0x0A on a War rival packmate while holding a throwable,
+//   0x11 (Combat Attack) when combat_stance && is_target && can_hit and native fell back to 0 / 0x1C / 0x10 / 0x0A,
+//   7 (Select Target) when combat_stance && !is_target && can_hit and native fell back to 0 / 0x1C / 0x10 / 0x0A,
+//   0x1C (Walk) when native cursor tried 0x11 on own/non-hostile target OR 0x0A on a rival's packmate when not attacking,
+//   -1 when native cursor should stay unchanged (preserving 0x0A on own packmates and 7 on peaceful/own-family).
 inline int evaluate_pvp_cursor_override(bool rivals_active, bool friendly_fire_setting, uint8_t viewer,
                                         uint8_t target_owner, TargetKind kind, bool at_war, bool combat_stance,
-                                        int native_cursor, bool is_target = true)
+                                        int native_cursor, bool is_target = true, bool holding_throwable = false)
 {
     if (kind == TargetKind::WildNpc || target_owner == 255 || viewer == 255)
         return -1;
     if (viewer == target_owner) {
         if (native_cursor == 0x11)
             return 0x1C;
-        return -1;
+        return -1; // Keep 0x0A untouched on viewer's own packmates
     }
     bool can_hit = allow_creature_damage(rivals_active, friendly_fire_setting, viewer, target_owner, kind, at_war);
     if (can_hit) {
+        if (native_cursor == 0x0A) {
+            if (holding_throwable)
+                return 0x0D;
+            if (combat_stance)
+                return is_target ? 0x11 : 7;
+            return 0x1C; // Never show Packmate Interact on a War rival's packmate
+        }
         if (combat_stance) {
             if (is_target) {
                 if (native_cursor == 0 || native_cursor == 0x1C || native_cursor == 0x10)
@@ -826,9 +836,22 @@ inline int evaluate_pvp_cursor_override(bool rivals_active, bool friendly_fire_s
         }
         return -1;
     }
-    if (native_cursor == 0x11)
-        return 0x1C; // Block Combat Attack cursor (including Tab-targeted) when FF OFF and not at War
+    if (native_cursor == 0x11 || native_cursor == 0x0A)
+        return 0x1C; // Block Combat Attack and Packmate Interact on Neutral/Allied/preserved rival packmates
     return -1;
+}
+
+// CC-24: Determine whether a wild species cHerd still represents living population that prevents extinction.
+// Unloaded distant herds have mbExtinction (+0x190) == 0, mbEnabled (+0x218) == 0, and mHead (+0xF4) > 0 with
+// empty materialized mHerd (+0x40..+0x44); live non-eaten/non-hatched eggs (mEggs +0x54..+0x58, state != 3 && != 4)
+// also keep a nest alive.
+inline bool herd_has_remaining_life(bool extinct, bool enabled, int32_t m_head, int alive_members, int live_eggs)
+{
+    if (extinct)
+        return false;
+    if (alive_members > 0 || live_eggs > 0)
+        return true;
+    return !enabled && m_head > 0;
 }
 
 // EARLY-08 (fix BUG-1606 regression): SporeApp CreatureSocialMode (0x00C0E917) returns 4 (recruit into pack)

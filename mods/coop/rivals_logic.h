@@ -1444,12 +1444,23 @@ struct Chronicle {
     };
 
     int32_t totals[kMaxPlayers] = {};
+    int32_t stage_wins[kMaxPlayers] = {};  // CC-27: explicit tie-break counter immune to 32-entry history eviction
+    bool core_finisher[kMaxPlayers] = {};  // CC-27: explicit Galaxy Core finisher flag immune to history eviction
     std::vector<Entry> history;
+
+    static bool is_core_reason(Stage stage, const std::string& reason)
+    {
+        return stage == Stage::Space &&
+               (reason.find("core") != std::string::npos || reason.find("Core") != std::string::npos);
+    }
 
     void reset()
     {
-        for (int i = 0; i < kMaxPlayers; i++)
+        for (int i = 0; i < kMaxPlayers; i++) {
             totals[i] = 0;
+            stage_wins[i] = 0;
+            core_finisher[i] = false;
+        }
         history.clear();
     }
 
@@ -1468,6 +1479,10 @@ struct Chronicle {
         e.player_id = player_id;
         e.points = points;
         e.reason = reason.size() > kMaxReasonLen ? reason.substr(0, kMaxReasonLen) : reason;
+        if (e.reason == "stage win")
+            stage_wins[player_id]++;
+        if (is_core_reason(stage, e.reason))
+            core_finisher[player_id] = true;
         if ((int)history.size() >= kMaxChronicleHistory)
             history.erase(history.begin());
         history.push_back(std::move(e));
@@ -1486,7 +1501,9 @@ struct Chronicle {
         }
     }
 
-    // GD-43 (BUG-1817): fair Chronicle tie-break: total points -> Galaxy Core finisher -> stage wins -> -1 (shared tie).
+    // GD-43 (BUG-1817) / CC-27: fair Chronicle tie-break: total points -> Galaxy Core finisher -> stage wins -> -1 (shared tie).
+    // Uses explicit stage_wins / core_finisher counters immune to kMaxChronicleHistory (32) FIFO eviction,
+    // with fallback to history entries for backward compatibility with older snapshots/saves.
     int leader_id() const
     {
         int32_t best_pts = 0;
@@ -1496,19 +1513,20 @@ struct Chronicle {
         if (best_pts <= 0)
             return -1;
         auto is_core_finisher = [&](uint8_t pid) -> bool {
+            if (core_finisher[pid])
+                return true;
             for (const auto& e : history) {
-                if (e.player_id == pid && e.stage == Stage::Space &&
-                    (e.reason.find("core") != std::string::npos || e.reason.find("Core") != std::string::npos))
+                if (e.player_id == pid && is_core_reason(e.stage, e.reason))
                     return true;
             }
             return false;
         };
-        auto stage_wins = [&](uint8_t pid) -> int {
+        auto wins_of = [&](uint8_t pid) -> int {
             int n = 0;
             for (const auto& e : history)
                 if (e.player_id == pid && e.reason == "stage win")
                     n++;
-            return n;
+            return std::max<int>((int)stage_wins[pid], n);
         };
         int best = -1;
         int best_core = -1;
@@ -1518,7 +1536,7 @@ struct Chronicle {
             if (totals[i] != best_pts)
                 continue;
             int c = is_core_finisher((uint8_t)i) ? 1 : 0;
-            int w = stage_wins((uint8_t)i);
+            int w = wins_of((uint8_t)i);
             if (best < 0 || c > best_core || (c == best_core && w > best_wins)) {
                 best = i;
                 best_core = c;
@@ -1559,13 +1577,19 @@ struct State {
         rev = 0;
     }
 
-    // CORE-03 / BUG-2014: wipe all slot-scoped state for a departed player so slot reuse never leaks state.
+    // CORE-03 / BUG-2014 / CC-27: wipe all slot-scoped state for a departed player so slot reuse never leaks state.
     void clear_player_slot(uint8_t id)
     {
         if (!valid_player(id))
             return;
         rel.clear_player(id);
         chronicle.totals[id] = 0;
+        chronicle.stage_wins[id] = 0;
+        chronicle.core_finisher[id] = false;
+        for (auto& e : chronicle.history) {
+            if (e.player_id == id)
+                e.player_id = 255; // preserve e.player_key so returning original player remaps cleanly
+        }
         inf.clear_player(id);
         race.clear_player(id);
         draft.pending_payout[id] = 0;
@@ -1658,6 +1682,9 @@ struct PersistedWorld {
     std::vector<SavedBreakNotice> break_notices_by_key;
     std::map<std::string, SavedFinishRank> finish_rank_by_key;
     std::map<std::string, SavedPayout> payout_by_key;
+    // CC-27: explicit persisted tie-break counters immune to 32-entry Chronicle history FIFO eviction.
+    std::map<std::string, int32_t> stage_wins_by_key;
+    std::map<std::string, bool> core_finisher_by_key;
 
     static std::pair<std::string, std::string> norm_pair(const std::string& a, const std::string& b)
     {
@@ -1699,7 +1726,8 @@ struct PersistedWorld {
                config.draft_picks != kDefaultDraftPicks || config.base_distance != BaseDistance::Middle ||
                !rel_by_key.empty() || !chronicle_by_key.empty() || !history.empty() ||
                !inf_by_key.empty() || !protections_by_key.empty() || !break_notices_by_key.empty() ||
-               !finish_rank_by_key.empty() || !payout_by_key.empty();
+               !finish_rank_by_key.empty() || !payout_by_key.empty() || !stage_wins_by_key.empty() ||
+               !core_finisher_by_key.empty();
     }
 
     // Write whenever non-default data exists OR a record was previously stored on disk
@@ -1773,13 +1801,13 @@ struct PersistedWorld {
             out += buf;
         }
         for (const auto& e : history) {
-            uint8_t pid = valid_player(e.player_id) ? e.player_id : 0;
+            uint8_t pid = valid_player(e.player_id) ? e.player_id : 255;
             std::string sk = sanitize_key(e.player_key, 40);
             if (!sk.empty()) {
                 snprintf(buf, sizeof buf, "hisk %u %u %s %d %s\n", (unsigned)e.stage, (unsigned)pid, sk.c_str(),
                          (int)e.points, sanitize_token(e.reason, kMaxReasonLen).c_str());
             } else {
-                snprintf(buf, sizeof buf, "his %u %u %d %s\n", (unsigned)e.stage, (unsigned)pid,
+                snprintf(buf, sizeof buf, "his %u %u %d %s\n", (unsigned)e.stage, (unsigned)(pid == 255 ? 0 : pid),
                          (int)e.points, sanitize_token(e.reason, kMaxReasonLen).c_str());
             }
             out += buf;
@@ -1823,6 +1851,21 @@ struct PersistedWorld {
             if (sk.empty() || sp.amount <= 0)
                 continue;
             snprintf(buf, sizeof buf, "pay %s %u %d\n", sk.c_str(), (unsigned)sp.stage, (int)sp.amount);
+            out += buf;
+        }
+        // CC-27: optional backward-compatible tie-break counter tail lines (ignored by older decoders).
+        for (const auto& [k, sw] : stage_wins_by_key) {
+            std::string sk = sanitize_key(k, 40);
+            if (sk.empty() || sw <= 0)
+                continue;
+            snprintf(buf, sizeof buf, "swin %s %d\n", sk.c_str(), (int)sw);
+            out += buf;
+        }
+        for (const auto& [k, cf] : core_finisher_by_key) {
+            std::string sk = sanitize_key(k, 40);
+            if (sk.empty() || !cf)
+                continue;
+            snprintf(buf, sizeof buf, "core %s 1\n", sk.c_str());
             out += buf;
         }
         return std::vector<uint8_t>(out.begin(), out.end());
@@ -1870,7 +1913,7 @@ struct PersistedWorld {
                 int pts = 0;
                 int consumed = 0;
                 if (sscanf(line.c_str(), "hisk %u %u %63s %d %n", &st, &pid, pk, &pts, &consumed) >= 4 &&
-                    pid < kMaxPlayers && (st < kStages || st == 255)) {
+                    (pid < kMaxPlayers || pid == 255) && (st < kStages || st == 255)) {
                     Chronicle::Entry e;
                     e.stage = (Stage)st;
                     e.player_id = (uint8_t)pid;
@@ -1939,6 +1982,16 @@ struct PersistedWorld {
                     (st < kStages || st == 255)) {
                     payout_by_key[sanitize_key(k, 40)] = {(Stage)st, amt};
                 }
+            } else if (line.rfind("swin ", 0) == 0) {
+                char k[64] = {};
+                int sw = 0;
+                if (sscanf(line.c_str(), "swin %63s %d", k, &sw) == 2 && sw > 0)
+                    stage_wins_by_key[sanitize_key(k, 40)] = std::min(sw, 10000);
+            } else if (line.rfind("core ", 0) == 0) {
+                char k[64] = {};
+                int cf = 0;
+                if (sscanf(line.c_str(), "core %63s %d", k, &cf) == 2 && cf != 0)
+                    core_finisher_by_key[sanitize_key(k, 40)] = true;
             }
         }
         return saw_cfg;
@@ -1995,6 +2048,14 @@ struct PersistedWorld {
             dst.stage = it->second.stage;
             payout_by_key.erase(it);
         }
+        if (auto it = stage_wins_by_key.find(from); it != stage_wins_by_key.end()) {
+            stage_wins_by_key[to] = std::max(stage_wins_by_key[to], it->second);
+            stage_wins_by_key.erase(it);
+        }
+        if (auto it = core_finisher_by_key.find(from); it != core_finisher_by_key.end()) {
+            core_finisher_by_key[to] = core_finisher_by_key[to] || it->second;
+            core_finisher_by_key.erase(it);
+        }
     }
 
     static void remap_history_ids(std::vector<Chronicle::Entry>& entries,
@@ -2008,5 +2069,45 @@ struct PersistedWorld {
         }
     }
 };
+
+// CC-25: Return true when catch-up should end early because every remaining present unfinished player has skipped.
+inline bool all_remaining_catchup_skipped(const Race& race, const bool skipped[kMaxPlayers])
+{
+    if (!race.catchup_active || race.stage_finished || race.present_finished_count() <= 0)
+        return false;
+    for (int i = 0; i < kMaxPlayers; i++) {
+        if (race.players[i].present && race.players[i].finish_rank == 0 && !skipped[i])
+            return false;
+    }
+    return true;
+}
+
+// CC-26: Reconcile restored persisted finish ranks against present active players on save reload / rejoin.
+// When all active present players already finished the stage, sets stage_finished = true and clears catchup_active
+// with a valid present winner (never starting a fresh catch-up or re-running stage-end rewards/drafts).
+// Otherwise, if a present #1 finisher exists and unfinished players remain, ensures catch-up is opened.
+inline void reconcile_persisted_race_state(Race& race, int active_players, double catchup_secs, double now)
+{
+    if (!valid_stage(race.stage) || race.stage_finished || active_players <= 0)
+        return;
+    const int finished = race.present_finished_count();
+    if (finished <= 0)
+        return;
+    if (finished >= active_players) {
+        race.stage_finished = true;
+        race.catchup_active = false;
+        race.catchup_remaining_secs = 0.0;
+        if (!valid_player(race.winner) || !race.players[race.winner].present ||
+            race.players[race.winner].finish_rank == 0) {
+            race.winner = race.best_present_finisher();
+        }
+        return;
+    }
+    if (race.rank1_claimed && !race.catchup_active && catchup_secs > 0.0) {
+        race.catchup_active = true;
+        race.catchup_ends_at = now + catchup_secs;
+        race.catchup_remaining_secs = catchup_secs;
+    }
+}
 
 } // namespace rivals

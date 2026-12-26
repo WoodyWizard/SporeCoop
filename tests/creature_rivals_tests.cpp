@@ -1096,6 +1096,27 @@ int main()
         q.kind = 2;
         assert(evaluate_rivals_drama(q) == DramaAction::Allow);
     }
+    // Pass 3 (CC-22, CC-24): 0x0A Packmate Interact cursor override on War rival packmates & wild herd remaining-life check
+    {
+        // CC-22: 0x0A stays untouched (-1) for viewer's own packmates
+        assert(evaluate_pvp_cursor_override(true, false, 0, 0, TargetKind::PlayerFamily, false, true, 0x0A, true, false) == -1);
+        assert(evaluate_pvp_cursor_override(true, false, 0, 0, TargetKind::PlayerFamily, false, true, 0x0A, true, true) == -1);
+        // War rival packmate: 0x0A -> 0x11 (targeted combat), 7 (untargeted combat), 0x0D (holding throwable), 0x1C (social stance)
+        assert(evaluate_pvp_cursor_override(true, false, 0, 1, TargetKind::PlayerFamily, true, true, 0x0A, true, false) == 0x11);
+        assert(evaluate_pvp_cursor_override(true, false, 0, 1, TargetKind::PlayerFamily, true, true, 0x0A, false, false) == 7);
+        assert(evaluate_pvp_cursor_override(true, false, 0, 1, TargetKind::PlayerFamily, true, false, 0x0A, false, true) == 0x0D);
+        assert(evaluate_pvp_cursor_override(true, false, 0, 1, TargetKind::PlayerFamily, true, false, 0x0A, true, false) == 0x1C);
+        // Neutral / Allied rival packmate or preserved nest (254): 0x0A -> 0x1C
+        assert(evaluate_pvp_cursor_override(true, false, 0, 1, TargetKind::PlayerFamily, false, true, 0x0A, true, false) == 0x1C);
+        assert(evaluate_pvp_cursor_override(true, false, 0, kPreservedNestOwner, TargetKind::PlayerFamily, true, true, 0x0A, true, false) == 0x1C);
+
+        // CC-24: unloaded distant herds (!enabled && m_head > 0) and herds with live eggs stay alive
+        assert(herd_has_remaining_life(false, false, 4, 0, 0));  // unloaded distant herd with mHead > 0
+        assert(!herd_has_remaining_life(false, true, 4, 0, 0));  // enabled herd with 0 alive members & 0 live eggs -> empty
+        assert(herd_has_remaining_life(false, true, 4, 0, 1));   // enabled herd with live non-eaten egg -> alive
+        assert(herd_has_remaining_life(false, true, 0, 1, 0));   // enabled herd with alive member -> alive
+        assert(!herd_has_remaining_life(true, false, 4, 2, 2));  // already extinct herd -> false
+    }
     std::printf("creature_rivals_tests: all passed\n");
     return 0;
 }

@@ -1096,6 +1096,24 @@ int main(int argc, char** argv)
         CHECK(kill_cell_attacker_idx(10u, 10u) == 0u); // never log suicide
         CHECK(kill_cell_attacker_idx(0u, 10u) == 0u);  // fallback cleanly skips
     }
+    // Pass 3 (CC-05): Guest mirrored type-6 SoftBodyLod unlock-masking & non-eat DestroyCell cull filter
+    {
+        constexpr uintptr_t kSoftLod = 0x00E78C00u;
+        constexpr uintptr_t kPoisonCullRet = 0x00E78C37u;
+        CHECK(guest_destroy_is_non_eat_cull(true, 0x00E70000u, kPoisonCullRet, kSoftLod));
+        CHECK(guest_destroy_is_non_eat_cull(false, kPoisonCullRet, kPoisonCullRet, kSoftLod));
+        CHECK(guest_destroy_is_non_eat_cull(false, kSoftLod + 0x37u, 0u, kSoftLod));
+        CHECK(guest_destroy_is_non_eat_cull(false, kSoftLod + 0x95u, kPoisonCullRet, kSoftLod));
+        CHECK(guest_destroy_is_non_eat_cull(false, kSoftLod + 0xC6u, kPoisonCullRet, kSoftLod));
+        CHECK(!guest_destroy_is_non_eat_cull(false, 0x00E71234u, kPoisonCullRet, kSoftLod)); // real eat/swallow RA
+
+        CHECK(should_mask_guest_mirrored_part(true, 6, true, 5));
+        CHECK(!should_mask_guest_mirrored_part(true, 6, false, 5));  // Guest solo-pool part untouched
+        CHECK(!should_mask_guest_mirrored_part(false, 6, true, 5));  // Host untouched by Guest path
+        CHECK(!should_mask_guest_mirrored_part(true, 5, true, 5));   // poison cloud, not type-6 part
+        CHECK(!should_mask_guest_mirrored_part(true, 6, true, -1));
+        CHECK(!should_mask_guest_mirrored_part(true, 6, true, 13));
+    }
     if (g_fail) {
         printf("cell_tests: %d FAILED\n", g_fail);
         return 1;

@@ -71,6 +71,44 @@ inline bool is_valid_throw_contact(uint32_t noun, uint32_t ornament_subtype, boo
     return vel_sq > 25.0f && dot > 0.0f;
 }
 
+// CC-21: EP1 CreatureAbilityHit Cone-Splash (0x00C20F29..0x00C20F71) skips a splash victim if:
+//  (1) both attacker and victim have IsPlayerOwned() ((flags & 0x300) != 0),
+//  (2) victim->GetPoliticalID() != primary_victim->GetPoliticalID() (pol == 2 iff (flags & 0x300) != 0), or
+//  (3) victim->mpSpeciesProfile == attacker->mpSpeciesProfile.
+// Direct War PvP cone-splash only targets War rivals that native Cone-Splash skipped, avoiding double-hits
+// and avoiding any mutation of +0xB58 bit 0x100.
+inline bool war_cone_splash_native_skipped(uint32_t att_flags, uint32_t primary_flags, uint32_t victim_flags,
+                                           bool same_species_as_attacker)
+{
+    const bool att_pol2 = (att_flags & 0x300u) != 0u;
+    const bool pri_pol2 = (primary_flags & 0x300u) != 0u;
+    const bool vic_pol2 = (victim_flags & 0x300u) != 0u;
+    return (att_pol2 && vic_pol2) || (vic_pol2 != pri_pol2) || same_species_as_attacker;
+}
+
+// CC-21: Return true when a Creature Rivals target owner should be protected from attacker_owner's attack/stun/spit.
+// Preserved departed-player nests (254) are always protected; player-owned creatures (0..7) require War when
+// attacker is player-owned.
+inline bool rivals_target_protected(uint8_t att_owner, uint8_t vic_owner, bool allow_pvp)
+{
+    constexpr uint8_t kPreserved = 254u;
+    constexpr uint8_t kMaxPl = 8u;
+    if (vic_owner == kPreserved)
+        return true;
+    if (att_owner == kPreserved && vic_owner < kMaxPl)
+        return true;
+    if (att_owner < kMaxPl && vic_owner < kMaxPl)
+        return (att_owner == vic_owner) || !allow_pvp;
+    return false;
+}
+
+// CC-23: Receiver-side auto-release fallback after K_DROP when K_PUT never arrives (e.g. fruit eaten or object
+// destroyed/unloaded within < 0.1 s).
+inline bool carry_auto_release_due(bool held, bool dropped, double now, double dropped_at, double timeout_s = 0.5)
+{
+    return held && dropped && (now - dropped_at) >= timeout_s;
+}
+
 } // namespace player_rules
 
 #ifndef PLAYER_RULES_PURE_HELPERS_ONLY

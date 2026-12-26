@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -19,8 +20,8 @@ std::string debug(const std::vector<std::string>& args);
 void* mate();
 // BUG-0736: a guest's own Summon Flock (event kind 8) is the host's to make
 extern bool g_flock_relay;
-// host: the game's summon event started with a partner's puppet as the avatar (the flock comes to it); false: none
-bool summon_for(void* puppet, uint8_t owner = 0);
+// host: queue the game's summon event outside Present() with a partner's puppet as the avatar (false: rejected before queue)
+bool summon_for(void* puppet, uint8_t owner = 0, std::function<void(bool)> on_done = {});
 // BUG-1282: guest: the host started a meteor strike or a rain storm (player_rules K_DRAMA): the same kind starts here
 void from_host(uint8_t kind);
 // BUG-1985: true while a Creature-stage meteor strike event (kind 3) is actively running

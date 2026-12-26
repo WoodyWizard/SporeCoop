@@ -6,6 +6,7 @@
 #include "lifecycle.h"
 #include "player_rules.h"
 #include "revive.h"
+#include "revive_logic.h"
 #include "view_centres.h"
 #include "modes.h"
 #include "tribe.h"
@@ -603,6 +604,7 @@ static std::unordered_map<void*, FlockMember> g_flock_members; // BUG-1861: tran
 static std::vector<PackSaveEntry> g_pack_save_suspended;       // host: guest pack members temporarily stripped during save
 static std::vector<PackSaveEntry> g_pack_save_restore_pending; // BUG-2024: deferred restore when save ends outside Creature Stage
 static std::vector<GuestPackSaveEntry> g_guest_pack_save_suspended; // guest: proxy packmates temporarily stripped during save
+static std::vector<game::LiveRef> g_guest_away_save_suspended; // Pass 3 (CC-02): away-pack locals stripped during save
 static bool g_host_was_in_editor = false;                      // BUG-2022: reset Host g_known on Editor return
 static uint32_t g_pack_ui_blocked = 0, g_pack_ui_leaked = 0;
 static uint32_t g_pack_save_strips = 0, g_pack_rebound = 0, g_pack_orphans_removed = 0, g_pack_temp_fixed = 0;
@@ -614,11 +616,13 @@ LIFECYCLE_STATE("npc.pack_rebind", lifecycle::kSession | lifecycle::kWorld, &g_p
                     g_pack_save_suspended.clear();
                     g_pack_save_restore_pending.clear();
                     g_guest_pack_save_suspended.clear();
+                    g_guest_away_save_suspended.clear();
                     g_host_was_in_editor = false;
                 },
                 []() -> size_t {
                     return g_pack_rebind.size() + g_flock_members.size() + g_pack_save_suspended.size() +
-                           g_pack_save_restore_pending.size() + g_guest_pack_save_suspended.size();
+                           g_pack_save_restore_pending.size() + g_guest_pack_save_suspended.size() +
+                           g_guest_away_save_suspended.size();
                 });
 
 static uintptr_t a_PosseGet, a_PosseAdd, a_PosseRemove, a_PosseRelay, a_PosseCount, a_PosseMax;
@@ -658,6 +662,8 @@ using StoreTransitionCreatures_t = void(SK_THISCALL*)(void*, void*, void*);
 static StoreTransitionCreatures_t o_StoreTransitionCreatures;
 using PosseOnTick_t = void(SK_THISCALL*)(void*, int, int);
 static PosseOnTick_t o_PosseOnTick;
+using PosseShutdown_t = void(SK_THISCALL*)(void*);
+static PosseShutdown_t o_PosseShutdown;
 using RingPlace_t = void*(SK_THISCALL*)(void*, void*, float*);
 static RingPlace_t o_RingPlace;
 using AllyInNeedDecide_t = float(SK_CDECL*)(void*, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
@@ -666,8 +672,8 @@ using FightPickNearest_t = void*(SK_CDECL*)(void*, void*, uintptr_t, uintptr_t);
 static FightPickNearest_t o_FightPickNearest;
 using DramaAlertPosse_t = void(SK_THISCALL*)(void*, float);
 static DramaAlertPosse_t o_DramaAlertPosse;
-static uintptr_t a_StoreTransitionCreatures, a_PosseOnTick, a_RingPlace, a_AllyInNeedDecide, a_FightPickNearest,
-    a_DramaAlertPosse;
+static uintptr_t a_StoreTransitionCreatures, a_PosseOnTick, a_PosseShutdown, a_RingPlace, a_AllyInNeedDecide,
+    a_FightPickNearest, a_DramaAlertPosse;
 static uint32_t g_posse_social_isolated = 0, g_posse_mate_isolated = 0;
 
 // VA-P1-18: Per-owner 6-slot rings matching cPosseSlot ABI (12 bytes: {void* occupant; float angle; float diff;}).
@@ -682,6 +688,27 @@ static GuestRingSlot g_guest_ring_slots[8][6];
 static GuestRingSlot* g_guest_ring_ptrs[8][6];
 static uint32_t g_guest_ring_serial[8][6] = {};
 static bool g_guest_ring_init[8] = {};
+static std::vector<void*> g_guest_ring_pending_releases;
+static bool g_guest_ring_release_scheduled = false;
+
+static void release_ring_com_ptr(void* old)
+{
+    if (old && skg::readable(old, 4) && skg::readable(*(void**)old, 8))
+        skg::vcall<int>(old, 0x04 / 4); // EA Object::Release
+}
+
+static void drain_guest_ring_releases_sync()
+{
+    g_guest_ring_release_scheduled = false;
+    if (g_guest_ring_pending_releases.empty())
+        return;
+    auto list = std::move(g_guest_ring_pending_releases);
+    g_guest_ring_pending_releases.clear();
+    for (void* old : list)
+        release_ring_com_ptr(old);
+}
+
+static void drain_guest_ring_releases_task(void*) { drain_guest_ring_releases_sync(); }
 
 static void release_guest_ring_slot(uint8_t owner, int idx, bool defer_release = false)
 {
@@ -689,32 +716,28 @@ static void release_guest_ring_slot(uint8_t owner, int idx, bool defer_release =
         return;
     GuestRingSlot& s = g_guest_ring_slots[owner][idx];
     void* old = s.occupant;
-    uint32_t ser = g_guest_ring_serial[owner][idx];
+    // Pass 3 (CC-07): clear occupant first to prevent re-entrancy double-release, and release owning COM refs
+    // unconditionally (do not gate on creature_listed, since this owning ref keeps the object alive past unlist).
     s.occupant = nullptr;
     g_guest_ring_serial[owner][idx] = 0;
     if (!old)
         return;
     if (defer_release) {
-        if (ser != 0 && H && H->run_outside_frame) {
-            const game::LiveRef ref{old, ser, kCreatureNoun};
-            H->run_outside_frame(
-                [](void* ud) {
-                    auto* r = (game::LiveRef*)ud;
-                    void* live_c = game::live(*r);
-                    if (live_c && skg::readable(live_c, 4) && skg::readable(*(void**)live_c, 8))
-                        skg::vcall<int>(live_c, 0x04 / 4); // EA Object::Release
-                    delete r;
-                },
-                new game::LiveRef(ref));
+        g_guest_ring_pending_releases.push_back(old);
+        if (H && H->run_outside_frame) {
+            if (!g_guest_ring_release_scheduled) {
+                g_guest_ring_release_scheduled = true;
+                H->run_outside_frame(drain_guest_ring_releases_task, nullptr);
+            }
+        } else {
+            drain_guest_ring_releases_sync();
         }
         return;
     }
-    if (game::creature_listed(old) && (ser == 0 || game::object_serial(old) == ser) &&
-        skg::readable(old, 4) && skg::readable(*(void**)old, 8))
-        skg::vcall<int>(old, 0x04 / 4); // EA Object::Release
+    release_ring_com_ptr(old);
 }
 
-static void remove_from_guest_rings(void* c)
+static void remove_from_guest_rings(void* c, bool defer_release = false)
 {
     if (!c)
         return;
@@ -723,7 +746,7 @@ static void remove_from_guest_rings(void* c)
             continue;
         for (int i = 0; i < 6; ++i) {
             if (g_guest_ring_slots[o][i].occupant == c)
-                release_guest_ring_slot(o, i);
+                release_guest_ring_slot(o, i, defer_release);
         }
     }
 }
@@ -737,13 +760,53 @@ static void clear_guest_ring(uint8_t owner)
     g_guest_ring_init[owner] = false;
 }
 
-static void clear_all_guest_rings()
+static void queue_all_guest_rings_release()
 {
     for (uint8_t o = 0; o < 8; ++o)
         clear_guest_ring(o);
 }
 
-LIFECYCLE_STATE("npc.guest_rings", lifecycle::kSession | lifecycle::kWorld, nullptr, clear_all_guest_rings,
+static void release_all_guest_rings_sync()
+{
+    drain_guest_ring_releases_sync();
+    for (uint8_t o = 0; o < 8; ++o) {
+        for (int i = 0; i < 6; ++i)
+            release_guest_ring_slot(o, i, false);
+        g_guest_ring_init[o] = false;
+    }
+}
+
+static void clear_all_guest_rings_pure()
+{
+    for (uint8_t o = 0; o < 8; ++o) {
+        for (int i = 0; i < 6; ++i) {
+            g_guest_ring_slots[o][i].occupant = nullptr;
+            g_guest_ring_serial[o][i] = 0;
+        }
+        g_guest_ring_init[o] = false;
+    }
+    // Note: keep g_guest_ring_pending_releases intact so priority -10 npc.guest_rings_release's
+    // queued run_outside_frame COM Releases execute cleanly right after Present().
+}
+
+// Pass 3 (CC-07): release owning COM refs synchronously BEFORE cPosseSimulator::Shutdown (EP1 0x00D536E0) tears down.
+static void SK_THISCALL h_PosseShutdown(void* posse)
+{
+    release_all_guest_rings_sync();
+    o_PosseShutdown(posse);
+}
+
+LIFECYCLE_HOOK("npc.guest_rings_release", lifecycle::kSessionEnd | lifecycle::kWorldChange, -10,
+               [](const lifecycle::Ctx& c) {
+                   // EndPath::Unload (1 in coop_state.h): run_outside_frame tasks are dropped before FreeLibrary,
+                   // so release owning COM refs synchronously on unload; defer outside Present() otherwise.
+                   if (c.event == lifecycle::kSessionEnd && c.path == 1u)
+                       release_all_guest_rings_sync();
+                   else
+                       queue_all_guest_rings_release();
+               },
+               true);
+LIFECYCLE_STATE("npc.guest_rings", lifecycle::kSession | lifecycle::kWorld, nullptr, clear_all_guest_rings_pure,
                 []() -> size_t {
                     size_t n = 0;
                     for (uint8_t o = 1; o < 8; ++o)
@@ -752,9 +815,11 @@ LIFECYCLE_STATE("npc.guest_rings", lifecycle::kSession | lifecycle::kWorld, null
                     return n;
                 });
 LIFECYCLE_HOOK("npc.guest_rings_leave", lifecycle::kPlayerLeave, 0,
-               [](const lifecycle::Ctx& c) { clear_guest_ring(c.player); }, false);
+               [](const lifecycle::Ctx& c) { clear_guest_ring(c.player); }, true);
 
 static bool is_away_pack_local_obj(void* obj);
+static bool has_away_pack_locals();
+static bool has_listed_away_pack_local();
 static std::unordered_map<uint16_t, double> g_pack_tether_at; // host: last catch-up teleport timestamp per packmate
 static std::unordered_map<uint16_t, double> g_pack_pull_at;   // host: last walk-pull timestamp per packmate (BUG-2024)
 static net::Vec3 g_lod_centres[8];
@@ -808,18 +873,27 @@ static uint8_t flock_owner_of(void* c)
     if (it == g_flock_members.end())
         return social_logic::kNoOwner;
     if (!game::creature_listed(c) || game::object_serial(c) != it->second.serial || game::is_dead(c)) {
+        remove_from_guest_rings(c, true); // defer COM Release outside Present()
         g_flock_members.erase(it);
         return social_logic::kNoOwner;
     }
     return it->second.owner;
 }
 
-static bool is_guest_pack_creature(void* c)
+static bool is_guest_pack_creature(void* c, bool include_dead_flock = false)
 {
     if (!c)
         return false;
-    if (g_pack_rebind.count(c) || flock_owner_of(c) != social_logic::kNoOwner)
+    if (g_pack_rebind.count(c))
         return true;
+    if (include_dead_flock && !g_flock_members.empty()) {
+        auto fit = g_flock_members.find(c);
+        if (fit != g_flock_members.end() &&
+            (!game::creature_listed(c) || game::object_serial(c) == fit->second.serial))
+            return true;
+    } else if (flock_owner_of(c) != social_logic::kNoOwner) {
+        return true;
+    }
     int hid = host_id(c);
     return hid >= 0 && g_pack_owners.owner_of((uint16_t)hid) != social_logic::kNoOwner;
 }
@@ -927,12 +1001,12 @@ static void SK_THISCALL h_PosseRemove(void* posse, void* c, uint32_t a, uint32_t
 static bool g_in_owner_posse_only = false;
 CALL_GUARD("npc.owner_posse_only", g_in_owner_posse_only);
 
-static void with_owner_posse_only(uint8_t keep_owner, const std::function<void()>& fn)
+static void with_owner_posse_only(uint8_t keep_owner, const std::function<void()>& fn, bool dead_only = false)
 {
     if (!fn)
         return;
     if (is_host() && !g_in_owner_posse_only &&
-        (!g_pack_owners.owners.empty() || !g_pack_rebind.empty() || !g_flock_members.empty())) {
+        (!g_pack_owners.owners.empty() || !g_pack_rebind.empty() || !g_flock_members.empty() || keep_owner == 255u)) {
         void* nm = game::noun_manager();
         if (nm && a_NmRemovePosse && a_NmAddPosse) {
             auto members = read_posse_members(true);
@@ -940,7 +1014,17 @@ static void with_owner_posse_only(uint8_t keep_owner, const std::function<void()
             for (void* m : members) {
                 if (!m)
                     continue;
-                bool strip = (keep_owner == 0) ? is_guest_pack_creature(m) : (pack_owner_of_creature(m) != keep_owner);
+                bool strip = false;
+                if (keep_owner == 255u) {
+                    strip = true;
+                } else if (keep_owner == 0u) {
+                    const bool gp = is_guest_pack_creature(m, dead_only);
+                    strip = dead_only ? npc_logic::should_strip_on_host_posse_tick(gp, game::is_dead(m)) : gp;
+                } else {
+                    strip = (pack_owner_of_creature(m) != keep_owner);
+                    if (dead_only)
+                        strip = strip && game::is_dead(m);
+                }
                 if (!strip)
                     continue;
                 if (game::LiveRef ref = game::live_ref(m, kCreatureNoun))
@@ -954,6 +1038,8 @@ static void with_owner_posse_only(uint8_t keep_owner, const std::function<void()
                     void* m = game::live(ref);
                     if (!m)
                         continue;
+                    if (game::is_dead(m))
+                        remove_from_guest_rings(m); // Pass 3 (CC-07): unpin dead Guest packmates/flocks
                     skg::thiscall<void>(a_NmRemovePosse, nm, m);
                     removed++;
                 }
@@ -967,7 +1053,13 @@ static void with_owner_posse_only(uint8_t keep_owner, const std::function<void()
                 if (nm_after && a_NmAddPosse) {
                     for (const game::LiveRef& ref : stripped) {
                         void* m = game::live(ref);
-                        if (!m || !game::creature_listed(m) || game::is_dead(m) || game::pack_member(m))
+                        if (!m || !game::creature_listed(m))
+                            continue;
+                        if (game::is_dead(m)) {
+                            remove_from_guest_rings(m); // Pass 3 (CC-07)
+                            continue;
+                        }
+                        if (game::pack_member(m))
                             continue;
                         skg::thiscall<void>(a_NmAddPosse, nm_after, m);
                     }
@@ -1101,13 +1193,18 @@ static void SK_THISCALL h_CreatureReturnSM(void* self, uint32_t a1)
 {
     if (is_host() && (!g_pack_owners.owners.empty() || !g_pack_rebind.empty() || !g_flock_members.empty())) {
         // Hide Guest packmates from both mPosseMembers and the +0xB58 bit 0x100 ResetHealth pass (0x00D446FC).
-        std::vector<void*> cleared;
+        // Pass 3 (CC-01): track via LiveRef and restore 0x100 only on alive packmates (so h_PosseOnTick promotes
+        // them cleanly back to Posse BT 0x01590888 on the next tick without healing them during Host Editor exit).
+        std::vector<game::LiveRef> cleared;
         auto clear_one = [&](void* c) {
-            if (c && game::creature_listed(c) && !IsBadWritePtr((uint8_t*)c + game::kFlagsOff, 4)) {
+            if (c && game::creature_listed(c) && !game::is_dead(c) &&
+                !IsBadWritePtr((uint8_t*)c + game::kFlagsOff, 4)) {
                 uint32_t& fl = *(uint32_t*)((uint8_t*)c + game::kFlagsOff);
                 if (fl & 0x100u) {
-                    fl &= ~0x100u;
-                    cleared.push_back(c);
+                    if (game::LiveRef ref = game::live_ref(c, kCreatureNoun)) {
+                        fl &= ~0x100u;
+                        cleared.push_back(ref);
+                    }
                 }
             }
         };
@@ -1118,8 +1215,10 @@ static void SK_THISCALL h_CreatureReturnSM(void* self, uint32_t a1)
         for (auto& [c, fm] : g_flock_members)
             clear_one(c);
         with_host_posse_only([&] { o_CreatureReturnSM(self, a1); });
-        for (void* c : cleared) {
-            if (game::creature_listed(c) && !IsBadWritePtr((uint8_t*)c + game::kFlagsOff, 4))
+        for (const game::LiveRef& ref : cleared) {
+            void* c = game::live(ref);
+            if (c && game::creature_listed(c) && !game::is_dead(c) &&
+                !IsBadWritePtr((uint8_t*)c + game::kFlagsOff, 4))
                 *(uint32_t*)((uint8_t*)c + game::kFlagsOff) |= 0x100u;
         }
         return;
@@ -1194,13 +1293,14 @@ static void SK_THISCALL h_StoreTransitionCreatures(void* self, void* a1, void* a
     o_StoreTransitionCreatures(self, a1, a2);
 }
 
-// VA-P1-17 + #6d + VA-P2-11: Isolate PosseSim::OnTick (EP1 0x00D53740) on BOTH Host (blocking 0xFBF10C5E death
-// SFX/stats, mFlagsB58 |= 0x100, and stimulus 0x20 on Guest/Rival packmates) and Guest (preventing dead-proxy
-// mid-frame RemoveUIForPosseMember, spurious send_dismiss, and BT re-arming on alive proxies).
+// VA-P1-17 + #6d + VA-P2-11 + Pass 3 (CC-01): on Host, strip ONLY dead Guest/Rival packmates and Summon Flock
+// members (blocking 0xFBF10C5E death SFX/stats and native RemoveMember) while keeping alive Guest packmates visible
+// so EP1 cPosseSimulator::Update (0x00D537C7..0x00D537E0) promotes them to Posse BT 0x01590888. Keep Guest stripping
+// unchanged so proxies never trigger RemoveUIForPosseMember / spurious send_dismiss / BT re-arming.
 static void SK_THISCALL h_PosseOnTick(void* posse, int a1, int a2)
 {
     if (is_host()) {
-        with_host_posse_only([&] { o_PosseOnTick(posse, a1, a2); });
+        with_owner_posse_only(0, [&] { o_PosseOnTick(posse, a1, a2); }, true /*dead_only*/);
         return;
     }
     if (is_guest()) {
@@ -1299,14 +1399,80 @@ static uint8_t active_avatar_owner_host()
     return 0u;
 }
 
-// VA-P1-19: Isolate GetPosseMembers() in ALLY_IN_NEED_FIGHT_Decide (EP1 0x00D8F1C0) per active avatar owner.
-// Retail 0x00D8F305 checks ebp (the attacker from c's 0x200 stimulus) for bit 0x200 and enumerates
-// GetPosseMembers() (0x00D8F34F) to pick an enemy from the attacker's posse, not c's own posse.
+// Pass 3 (CC-08): read-only BT stimulus slot scan matching EP1 BT_FindStimulus (0x00BC9810) and
+// ALLY_IN_NEED_FIGHT_Decide (0x00D8F1D3..0x00D8F236) to resolve the true stimulus attacker `ebp`.
+static void* find_bt_stimulus_slot(void* creature, uint32_t mask_lo)
+{
+    if (!creature || !skg::readable((const uint8_t*)creature + 0xB4C, 4))
+        return nullptr;
+    uint8_t* ai = *(uint8_t**)((uint8_t*)creature + 0xB4C);
+    if (!ai || !skg::readable(ai + 8, 0x1C8))
+        return nullptr;
+    uint8_t* stim = ai + 8;
+    if ((*(const uint32_t*)(stim + 0x1C0) & mask_lo) == 0)
+        return nullptr;
+    for (int i = 0; i < 8; ++i) {
+        uint8_t* slot = stim + i * 0x38;
+        if ((*(const uint32_t*)slot & mask_lo) != 0)
+            return slot;
+    }
+    return nullptr;
+}
+
+static void* safe_cast_vt0c(void* raw, uint32_t type_id)
+{
+    if (!raw || !skg::readable(raw, 4))
+        return nullptr;
+    void* vt = *(void**)raw;
+    if (!vt || !skg::readable(vt, 0x10))
+        return nullptr;
+    return game::cast(raw, type_id);
+}
+
+static void* resolve_ally_in_need_attacker(void* c)
+{
+    uint8_t* s200 = (uint8_t*)find_bt_stimulus_slot(c, 0x200u);
+    if (!s200 || !skg::readable(s200, 0x30))
+        return nullptr;
+    if (*(const uint32_t*)(s200 + 0x0C) != 1u)
+        return nullptr;
+    // Match retail EP1 0x00D8F1EB (0x00D998E0): cast s200+0x2C via vt+0x0C to cCreatureAnimal (0xD0036E08).
+    void* ally = safe_cast_vt0c(*(void**)(s200 + 0x2C), 0xD0036E08u);
+    if (!ally)
+        return nullptr;
+    void* ebp = *(void**)(s200 + 0x10);
+    if (!ebp && game::creature_listed(ally)) {
+        // Match retail EP1 0x00D8F231 (0x00D99930): cast s400+0x2C via vt+0x0C to cCreatureBase (0xCE9F6639).
+        uint8_t* s400 = (uint8_t*)find_bt_stimulus_slot(ally, 0x400u);
+        if (s400 && skg::readable(s400, 0x30))
+            ebp = safe_cast_vt0c(*(void**)(s400 + 0x2C), 0xCE9F6639u);
+    }
+    return (ebp && skg::readable(ebp, game::kFlagsOff + 4)) ? ebp : nullptr;
+}
+
+// VA-P1-19 + Pass 3 (CC-08): Isolate GetPosseMembers() in ALLY_IN_NEED_FIGHT_Decide (EP1 0x00D8F1C0) by the
+// actual stimulus attacker `ebp`'s owner (not active GetAvatar()), preventing cross-player pack aggro.
 static float SK_CDECL h_AllyInNeedDecide(void* c, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4,
                                          uintptr_t a5, uintptr_t a6, uintptr_t a7)
 {
     if (is_host() && c && game::in_creature_stage()) {
-        const uint8_t owner = active_avatar_owner_host();
+        void* ebp = resolve_ally_in_need_attacker(c);
+        // Retail EP1 0x00D8F1E4..0x00D8F315 never calls GetPosseMembers() when ebp is null or lacks 0x200;
+        // call o_AllyInNeedDecide directly to avoid per-tick mPosseMembers strip/re-add thrashing on wild NPCs.
+        if (!ebp || !creature_is_avatar_flag(ebp))
+            return o_AllyInNeedDecide(c, a1, a2, a3, a4, a5, a6, a7);
+        uint8_t pup_owner = 255u;
+        const bool is_pup = game::is_puppet(ebp);
+        if (is_pup && C.sess && C.puppet_of) {
+            for (const auto& p : C.sess->players()) {
+                if (p.id != 0 && p.id < 8 && C.puppet_of(p.id) == ebp) {
+                    pup_owner = p.id;
+                    break;
+                }
+            }
+        }
+        const uint8_t po = pack_owner_of_creature(ebp);
+        const uint8_t owner = npc_logic::ally_in_need_owner(true, is_pup, pup_owner, true, po);
         float res = 0.f;
         with_owner_posse_only(owner, [&] { res = o_AllyInNeedDecide(c, a1, a2, a3, a4, a5, a6, a7); });
         return res;
@@ -1729,6 +1895,8 @@ static void host_pack_prune()
             c = host_npc(id);
         }
         if (!c || game::is_dead(c) || !game::pack_member(c)) {
+            if (c)
+                remove_from_guest_rings(c, true); // Pass 3 (CC-07): unpin dead/unpacked Guest packmates outside Present()
             if (g_pack_editor_cap_fix && c && game::is_dead(c) && game::pack_member(c))
                 host_pack_remove_creature(c);
             gone.push_back(id);
@@ -1738,7 +1906,7 @@ static void host_pack_prune()
         g_pack_owners.remove(id);
         g_pack_dirty = true;
     }
-    // BUG-1861: prune expired/dead/unlisted transient Summon Flock members
+    // BUG-1861 + Pass 3 (CC-07): prune expired/dead/unlisted transient Summon Flock members and release guest ring slots
     for (auto it = g_flock_members.begin(); it != g_flock_members.end();) {
         void* c = it->first;
         bool alive = c && game::creature_listed(c) && game::object_serial(c) == it->second.serial && !game::is_dead(c);
@@ -1748,7 +1916,13 @@ static void host_pack_prune()
             if (p.x * p.x + p.y * p.y + p.z * p.z < 2500.f)
                 active_flock = false;
         }
-        it = active_flock ? std::next(it) : g_flock_members.erase(it);
+        if (!active_flock) {
+            if (c)
+                remove_from_guest_rings(c, true); // Pass 3 (CC-07): defer COM Release outside Present()
+            it = g_flock_members.erase(it);
+        } else {
+            ++it;
+        }
     }
 }
 
@@ -1784,13 +1958,18 @@ static void pack_save_start()
 {
     g_pack_save_suspended.clear();
     g_guest_pack_save_suspended.clear();
-    bool guest_has_tracked = !g_guest_my_pack.empty();
+    g_guest_away_save_suspended.clear();
+    // Pass 3 (CC-02): include g_away_pack_locals so away-play local packmates stripped by savestrip never leave NULL
+    // entries in mPosseMembers (+0x5C) causing a Frame-1 AV crash at EP1 0x00D53773 on reload.
+    bool guest_has_tracked = !g_guest_my_pack.empty() || has_away_pack_locals();
     bool guest_listed = game::in_creature_stage();
     if (!guest_listed && guest_has_tracked) {
         g_guest_my_pack.for_each([&](const auto& e) {
             if (!guest_listed && ref_alive(e.ref))
                 guest_listed = true;
         });
+        if (!guest_listed && has_listed_away_pack_local())
+            guest_listed = true;
     }
     if (social_logic::should_strip_guest_pack_on_save(g_pack_editor_cap_fix, is_guest(), guest_listed,
                                                       guest_has_tracked)) {
@@ -1799,16 +1978,21 @@ static void pack_save_start()
             return;
         for (void* c : read_posse_members(true)) {
             uint16_t id;
-            if (!g_guest_my_pack.id_of(c, id) || !g_guest_my_pack.ours(c, kCreatureNoun))
-                continue;
-            uint32_t serial = game::object_serial(c);
-            skg::thiscall<void>(a_NmRemovePosse, nm, c);
-            g_guest_pack_save_suspended.push_back({id, c, serial});
+            if (g_guest_my_pack.id_of(c, id) && g_guest_my_pack.ours(c, kCreatureNoun)) {
+                uint32_t serial = game::object_serial(c);
+                skg::thiscall<void>(a_NmRemovePosse, nm, c);
+                g_guest_pack_save_suspended.push_back({id, c, serial});
+            } else if (is_away_pack_local_obj(c)) {
+                if (game::LiveRef ref = game::live_ref(c, kCreatureNoun)) {
+                    skg::thiscall<void>(a_NmRemovePosse, nm, c);
+                    g_guest_away_save_suspended.push_back(ref);
+                }
+            }
         }
-        if (!g_guest_pack_save_suspended.empty()) {
+        if (!g_guest_pack_save_suspended.empty() || !g_guest_away_save_suspended.empty()) {
             g_pack_save_strips++;
-            H->log(M, SK_INFO, "npc: stripped %zu guest proxy pack member(s) from guest save (H7-a1)",
-                   g_guest_pack_save_suspended.size());
+            H->log(M, SK_INFO, "npc: stripped %zu guest proxy + %zu away-local pack member(s) from guest save (H7-a1/CC-02)",
+                   g_guest_pack_save_suspended.size(), g_guest_away_save_suspended.size());
         }
         return;
     }
@@ -1942,6 +2126,23 @@ static void pack_save_end()
                         std::find(members.begin(), members.end(), e.c) != members.end())
                         continue;
                     skg::thiscall<void>(a_NmAddPosse, nm, e.c);
+                }
+            }
+        }
+    }
+    if (!g_guest_away_save_suspended.empty()) {
+        auto away_list = std::move(g_guest_away_save_suspended);
+        g_guest_away_save_suspended.clear();
+        if (is_guest() && game::in_creature_stage()) {
+            void* nm = game::noun_manager();
+            if (nm && a_NmAddPosse) {
+                auto members = read_posse_members();
+                for (const game::LiveRef& ref : away_list) {
+                    void* c = game::live(ref);
+                    if (!c || !is_away_pack_local_obj(c) || game::is_dead(c) ||
+                        std::find(members.begin(), members.end(), c) != members.end())
+                        continue;
+                    skg::thiscall<void>(a_NmAddPosse, nm, c);
                 }
             }
         }
@@ -2624,6 +2825,7 @@ void init(const SkHost* host, SkMod* mod, const Ctx& ctx)
                                                  0x87, 0x08, 0x03, 0x00, 0x00};
     static constexpr uint8_t kSigPosseOnTick[] = {0x51, 0x55, 0x89, 0x4C, 0x24, 0x04, 0xE8, 0xB5,
                                                   0x9C, 0xDE, 0xFF, 0x8B, 0xC8, 0xE8, 0xAE, 0xC1};
+    static constexpr uint8_t kSigPosseShutdown[] = {0x57, 0x8B, 0xF9, 0xE8, 0x18, 0x9D, 0xDE, 0xFF};
     static constexpr uint8_t kSigRingPlace[] = {0x83, 0xEC, 0x60, 0x53, 0x55, 0x56, 0x8B, 0xE9,
                                                 0x57, 0x89, 0x6C, 0x24, 0x34};
     static constexpr uint8_t kSigAllyInNeed[] = {0x83, 0xEC, 0x38, 0x53, 0x8B, 0x5C, 0x24, 0x40,
@@ -2634,6 +2836,7 @@ void init(const SkHost* host, SkMod* mod, const Ctx& ctx)
                                                  0xF3, 0x0F, 0x5C, 0x44, 0x24, 0x20, 0x0F, 0x57};
     a_StoreTransitionCreatures = resolve_ep1_bytes(0x00CDCFC0u, kSigStoreTrans, sizeof kSigStoreTrans);
     a_PosseOnTick = resolve_ep1_bytes(0x00D53740u, kSigPosseOnTick, sizeof kSigPosseOnTick);
+    a_PosseShutdown = resolve_ep1_bytes(0x00D536E0u, kSigPosseShutdown, sizeof kSigPosseShutdown);
     a_RingPlace = resolve_ep1_bytes(0x00D53B00u, kSigRingPlace, sizeof kSigRingPlace);
     a_AllyInNeedDecide = resolve_ep1_bytes(0x00D8F1C0u, kSigAllyInNeed, sizeof kSigAllyInNeed);
     a_FightPickNearest = resolve_ep1_bytes(0x00D65570u, kSigFightPick, sizeof kSigFightPick);
@@ -2643,6 +2846,8 @@ void init(const SkHost* host, SkMod* mod, const Ctx& ctx)
                        (void**)&o_StoreTransitionCreatures);
     if (a_PosseOnTick)
         H->hook_create(M, (void*)a_PosseOnTick, (void*)h_PosseOnTick, (void**)&o_PosseOnTick);
+    if (a_PosseShutdown)
+        H->hook_create(M, (void*)a_PosseShutdown, (void*)h_PosseShutdown, (void**)&o_PosseShutdown);
     if (a_RingPlace)
         H->hook_create(M, (void*)a_RingPlace, (void*)h_RingPlace, (void**)&o_RingPlace);
     if (a_AllyInNeedDecide)
@@ -5061,6 +5266,17 @@ static bool is_away_pack_local_obj(void* obj)
     }
     return false;
 }
+
+static bool has_away_pack_locals() { return !g_away_pack_locals.empty(); }
+
+static bool has_listed_away_pack_local()
+{
+    for (const auto& m : g_away_pack_locals) {
+        if (m.c && game::creature_listed(m.c) && game::object_serial(m.c) == m.serial)
+            return true;
+    }
+    return false;
+}
 static std::vector<uint16_t> g_away_dead_pack_ids; // BUG-1844: host_ids of away-play packmates that died while host was away
 static double g_away_snap_at = -100;
 static uint32_t g_away_snap_epoch = 0;
@@ -5649,6 +5865,7 @@ void on_world_change()
     g_flock_members.clear();
     g_pack_save_suspended.clear();
     g_guest_pack_save_suspended.clear();
+    g_guest_away_save_suspended.clear();
     g_pack_dirty = false;
     g_guest_pack_owners.clear();
     g_guest_my_pack.clear();
@@ -5709,6 +5926,7 @@ void on_session_end()
     g_pack_save_suspended.clear();
     g_pack_save_restore_pending.clear();
     g_guest_pack_save_suspended.clear();
+    g_guest_away_save_suspended.clear();
     g_pack_dirty = false;
     g_guest_pack_owners.clear();
     g_pack_tether_at.clear();
@@ -6060,7 +6278,9 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
              creature_rivals::is_player_home_species(game::species_instance(npc)));
         if (!home_fam_kill)
             note_last_player_hit(npc, from, hit_now); // BUG-1850: 5 s TTL for DOT / Editor kill attribution
-        if (!game::is_dead(npc) && game::health(npc) > 0 && game::health(npc) <= dmg) {
+        bool pushed_kill_credit = false;
+        const bool hp_dmg_type = revive::is_hp_damage_type(q.type);
+        if (hp_dmg_type && !game::is_dead(npc) && game::health(npc) > 0 && game::health(npc) <= dmg) {
             if (home_fam_kill) {
                 // GD-29 (BUG-1809): suppress kill DNA/evolution gains from killing player home-family species.
                 coop_core::g_home_kill_suppress_count = std::min(coop_core::g_home_kill_suppress_count + 1, 8);
@@ -6068,8 +6288,14 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             } else {
                 if (av)
                     attacker = av;
-                g_kills_credited++;
-                dna_ledger::g_credit.kill(from, hit_now); // BUG-1850: credit even if Host av == nullptr (in Editor)
+                // Pass 3 (CC-11): only pre-push kill credit when damage type subtracts HP and effective attacker is
+                // non-null; pop below if the target survived apply_damage.
+                if (npc_logic::should_push_kill_credit(hp_dmg_type, game::is_dead(npc), game::health(npc), dmg,
+                                                       attacker != nullptr)) {
+                    g_kills_credited++;
+                    dna_ledger::g_credit.kill(from, hit_now);
+                    pushed_kill_credit = true;
+                }
             }
         }
         {
@@ -6097,6 +6323,8 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 if (use_ledger)
                     game::swap_close(fl_mark, 1);
             }
+            if (pushed_kill_credit && !game::is_dead(npc))
+                dna_ledger::g_credit.consume_for(from, hit_now); // Pass 3 (CC-11): target survived, drop dangling credit
         }
         // BUG-1650: command the attacking Guest's recruited pack to attack the NPC target.
         relay_guest_pack_cmd(from, 0x10u, 0u, q.net_id, 0xFFu);
@@ -6275,33 +6503,31 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     }
 }
 
-// pass2 #25 (#303 #2): Unified GA incoming NPC damage scaling matching adventure_logic.h::adventure_party_percent.
-// Suppresses scaling in Space Rivals and for solo captains running a GA without active mission partners.
-static float ga_npc_hits_player(float damage)
+// pass2 #25 (#303 #2) + Pass 3 (CC-32 / SGA-21): delegate directly to party::npc_hits_player(), which handles both
+// Host and Guest GA Run Leaders, honors core.party_tuning on Guests, and suppresses Space Rivals and solo-in-GA runs.
+static float ga_npc_hits_player(float damage) { return party::npc_hits_player(damage); }
+
+static void* g_hit_cap_victim = nullptr;
+static float g_hit_cap_dmg = 0.f;
+
+void begin_hit_damage_capture(void* primary_victim)
 {
-    if (!C.sess || !C.sess->connected() || spaceext::rivals())
-        return damage;
-    const uint8_t my = C.sess->my_id();
-    int active_ga = 1;
-    for (const auto& p : C.sess->players()) {
-        if (p.id == my || p.id >= 8)
-            continue;
-        bool in_mission = (C.puppet_of && C.puppet_of(p.id) != nullptr) ||
-                          (g_peer_mode[p.id] == modes::kScenario &&
-                           (adventure::is_leader_of(my, p.id) || adventure::is_leader_of(p.id, my)));
-        if (in_mission)
-            active_ga++;
-    }
-    const int choice = settings::get(settings::kPartyDifficulty);
-    bool tuning_on = true;
-    if (is_host() && active_ga >= 2 && party::percent(choice, active_ga) != 100 && party::percent_now() == 100)
-        tuning_on = false;
-    const int pct = npc_logic::ga_npc_damage_percent(false, tuning_on, choice, active_ga);
-    return party::scale(damage, party::Side::Player, party::Side::Npc, pct);
+    g_hit_cap_victim = primary_victim;
+    g_hit_cap_dmg = 0.f;
+}
+
+float end_hit_damage_capture()
+{
+    float d = g_hit_cap_dmg;
+    g_hit_cap_victim = nullptr;
+    g_hit_cap_dmg = 0.f;
+    return d;
 }
 
 bool damage_filter(void* c, float& damage, int type, void* attacker)
 {
+    if (g_hit_cap_victim && c == g_hit_cap_victim && damage > 0.f && std::isfinite(damage) && g_hit_cap_dmg <= 0.f)
+        g_hit_cap_dmg = damage;
     if (!g_enabled || !C.sess || !C.sess->connected())
         return true;
     // P1-18: Cone-splash damage (ApplyAttackEffect case 3, EP1 0x00C20390) passes pAttacker == nullptr with
@@ -6559,11 +6785,12 @@ bool damage_filter(void* c, float& damage, int type, void* attacker)
                         note_last_player_hit(c, po, dmg_now);
                 }
             }
-            // BUG-1678 / BUG-1850 / VA-P1-27: route Guest packmate, Guest puppet, and Guest DOT hits through
-            // actor::Scope(credit_pid) on BOTH lethal (including Host-in-Editor av == nullptr) AND non-lethal
-            // Guest packmate/puppet hits so Host's native wild relation table is never polluted.
+            // BUG-1678 / BUG-1850 / VA-P1-27 / Pass 3 (CC-11 & CC-12): route Guest packmate, Guest puppet, and Guest
+            // DOT hits through actor::Scope(credit_pid) while preserving original knockback push_dir when hit_body
+            // already opened actor::Scope(credit_pid) and guarding g_credit.kill() against non-HP stun / null attacker.
+            const bool hp_dmg_type = revive::is_hp_damage_type(type);
             if (!g_in_pack_kill_credit && in_cr && !game::is_dead(c) && game::health(c) > 0) {
-                const bool is_lethal = game::health(c) <= damage;
+                const bool is_lethal = hp_dmg_type && game::health(c) <= damage;
                 uint8_t credit_pid = 255;
                 if (attacker && attacker != av && !game::is_puppet(attacker)) {
                     uint8_t po = pack_owner_of_creature(attacker);
@@ -6583,14 +6810,28 @@ bool damage_filter(void* c, float& damage, int type, void* attacker)
                                 std::min(coop_core::g_home_kill_suppress_count + 1, 8);
                             coop_core::g_home_kill_suppress_until = dmg_now + 0.5;
                         } else {
+                            void* eff_att = av ? av : attacker;
+                            const bool can_pay_dna =
+                                eff_att != nullptr && (eff_att == av || creature_is_avatar_flag(eff_att));
+                            const bool push_credit = npc_logic::should_push_kill_credit(
+                                hp_dmg_type, game::is_dead(c), game::health(c), damage, can_pay_dna);
+                            if (eff_att == attacker && actor::current() == credit_pid && !push_credit)
+                                return true; // CC-12: preserve original push_dir when no attacker swap/credit needed
                             callguard::Hold credit_guard(g_in_pack_kill_credit);
-                            dna_ledger::g_credit.kill(credit_pid, dmg_now);
+                            if (push_credit)
+                                dna_ledger::g_credit.kill(credit_pid, dmg_now);
                             actor::Scope act(credit_pid);
-                            game::apply_damage(c, damage, type, av ? av : attacker);
+                            game::apply_damage(c, damage, type, eff_att);
+                            if (push_credit && !game::is_dead(c))
+                                dna_ledger::g_credit.consume_for(credit_pid, dmg_now); // CC-11: pop if survived
                             g_kills_credited++;
                             return false;
                         }
                     } else if (!home_fam_kill) {
+                        // Pass 3 (CC-12): player_rules::hit_body already wraps Guest packmate & puppet attacks in
+                        // actor::Scope(credit_pid); returning true lets h_TakeDamage pass the original push_dir intact.
+                        if (actor::current() == credit_pid)
+                            return true;
                         callguard::Hold credit_guard(g_in_pack_kill_credit);
                         actor::Scope act(credit_pid);
                         game::apply_damage(c, damage, type, attacker);
@@ -6607,7 +6848,8 @@ bool damage_filter(void* c, float& damage, int type, void* attacker)
                     damage = teamplay::on_player_hit(c, 0, damage);
                 if (!rival_owned)
                     damage = party::player_hits_npc(damage);
-                if (home_fam_kill && !game::is_dead(c) && game::health(c) > 0 && game::health(c) <= damage) {
+                if (home_fam_kill && hp_dmg_type && !game::is_dead(c) && game::health(c) > 0 &&
+                    game::health(c) <= damage) {
                     coop_core::g_home_kill_suppress_count = std::min(coop_core::g_home_kill_suppress_count + 1, 8);
                     coop_core::g_home_kill_suppress_until = dmg_now + 0.5;
                 }

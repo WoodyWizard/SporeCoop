@@ -1662,6 +1662,130 @@ static void test_gd67_handoff_import_paths()
           "post-apply tick/disk_save does not re-trigger");
 }
 
+static void test_pass3_cc25_cc26_cc27()
+{
+    using namespace rivals;
+    // CC-25: catch-up skip unanimity helper after remaining player finishes or disconnects
+    {
+        Race r;
+        r.reset(Stage::Creature);
+        r.players[0].present = true;
+        r.players[1].present = true;
+        r.players[2].present = true;
+        r.players[0].finish_rank = 1;
+        r.winner = 0;
+        r.rank1_claimed = true;
+        r.finished_count = 1;
+        r.catchup_active = true;
+        bool sk[kMaxPlayers] = {};
+        sk[1] = true; // P1 skipped; P2 still racing
+        CHECK(!all_remaining_catchup_skipped(r, sk), "CC-25: P2 still racing prevents skip end");
+        r.players[2].finish_rank = 2; // P2 finishes -> only P1 remains unfinished and skipped!
+        r.finished_count = 2;
+        CHECK(all_remaining_catchup_skipped(r, sk), "CC-25: remaining unfinished players all skipped after P2 finishes");
+        r.players[2].finish_rank = 0;
+        r.players[2].present = false; // or P2 disconnects -> only P1 remains unfinished and skipped!
+        CHECK(all_remaining_catchup_skipped(r, sk), "CC-25: remaining unfinished players all skipped after P2 disconnects");
+        r.players[0].present = false; // zero present finishers -> must NOT declare stage complete
+        CHECK(!all_remaining_catchup_skipped(r, sk), "CC-25: zero present finishers refuses skip end");
+    }
+    // CC-26: reconcile_persisted_race_state sets stage_finished = true on reload when all present players finished
+    {
+        Race r;
+        r.reset(Stage::Creature);
+        r.players[0].present = true;
+        r.players[1].present = true;
+        r.players[0].finish_rank = 1;
+        r.players[1].finish_rank = 2;
+        r.rank1_claimed = true;
+        r.winner = 0;
+        r.finished_count = 2;
+        r.catchup_active = true;
+        reconcile_persisted_race_state(r, 2, 180.0, 50.0);
+        CHECK(r.stage_finished && !r.catchup_active && r.winner == 0,
+              "CC-26: finished reload sets stage_finished=true and clears catchup");
+
+        Race r2;
+        r2.reset(Stage::Creature);
+        r2.players[0].present = true;
+        r2.players[1].present = true;
+        r2.players[0].finish_rank = 1;
+        r2.rank1_claimed = true;
+        r2.winner = 0;
+        r2.finished_count = 1;
+        reconcile_persisted_race_state(r2, 2, 180.0, 50.0);
+        CHECK(!r2.stage_finished && r2.catchup_active && r2.catchup_ends_at == 230.0,
+              "CC-26: partial reload opens catchup when unfinished player remains");
+    }
+    // CC-27: Chronicle explicit stage_wins/core_finisher survive >32 history eviction, clear_player_slot isolates
+    // slot reuse, and PersistedWorld round-trips swin/core & departed player_id=255
+    {
+        State st;
+        st.reset_all();
+        st.chronicle.add_points(0, Stage::Cell, kPtsStageWin, "stage win");     // 100 pts, 1 win
+        st.chronicle.add_points(1, Stage::Cell, kPtsNpcFaction, "species ally"); // 15 pts, 0 wins
+        // Push 40 more entries (> kMaxChronicleHistory=32) so P0's "stage win" is evicted from history, while tying totals
+        for (int i = 0; i < 40; i++) {
+            st.chronicle.add_points(0, Stage::Creature, 1, "minor");
+            st.chronicle.add_points(1, Stage::Creature, 1, "minor");
+        }
+        st.chronicle.add_points(1, Stage::Creature, 85, "bonus"); // ties totals at 140 vs 140
+        CHECK(st.chronicle.totals[0] == st.chronicle.totals[1] && st.chronicle.totals[0] == 140,
+              "CC-27: totals tied after >32 entries");
+        CHECK(st.chronicle.stage_wins[0] == 1 && st.chronicle.stage_wins[1] == 0,
+              "CC-27: explicit stage_wins survives 32-entry FIFO eviction");
+        CHECK(st.chronicle.leader_id() == 0, "CC-27: leader_id tie-breaks using explicit stage_wins");
+
+        // Galaxy Core finisher also survives eviction
+        st.chronicle.add_points(1, Stage::Space, 50, "Galaxy Core");
+        st.chronicle.add_points(0, Stage::Space, 50, "alliance");
+        for (int i = 0; i < 35; i++)
+            st.chronicle.add_points(0, Stage::Space, 1, "tick");
+        st.chronicle.add_points(1, Stage::Space, 35, "catch");
+        CHECK(st.chronicle.totals[0] == st.chronicle.totals[1], "CC-27: core tie");
+        CHECK(st.chronicle.core_finisher[1] && st.chronicle.leader_id() == 1,
+              "CC-27: explicit core_finisher survives 32-entry eviction");
+
+        // clear_player_slot clears tie-break counters & invalidates history player_id=255 while preserving player_key
+        st.chronicle.history.back().player_id = 1;
+        st.chronicle.history.back().player_key = "k:alice";
+        st.clear_player_slot(1);
+        CHECK(st.chronicle.totals[1] == 0 && st.chronicle.stage_wins[1] == 0 && !st.chronicle.core_finisher[1],
+              "CC-27: clear_player_slot wipes totals, stage_wins, core_finisher");
+        bool any_slot1 = false, saw_alice_255 = false;
+        for (const auto& e : st.chronicle.history) {
+            if (e.player_id == 1)
+                any_slot1 = true;
+            if (e.player_key == "k:alice" && e.player_id == 255)
+                saw_alice_255 = true;
+        }
+        CHECK(!any_slot1 && saw_alice_255, "CC-27: clear_player_slot sets player_id=255 preserving player_key");
+
+        // PersistedWorld encode/decode round-trip + adopt_key + remap_history_ids
+        PersistedWorld pw;
+        pw.config.stages[0] = StageMode::Rivals;
+        pw.chronicle_by_key["k:alice"] = 190;
+        pw.stage_wins_by_key["k:alice"] = 2;
+        pw.core_finisher_by_key["k:alice"] = true;
+        Chronicle::Entry he{Stage::Space, 255, 50, "Galaxy Core", "k:alice"};
+        pw.history.push_back(he);
+        auto blob = pw.encode();
+        PersistedWorld dec;
+        CHECK(dec.decode(blob), "CC-27: PersistedWorld decode succeeds");
+        CHECK(dec.stage_wins_by_key["k:alice"] == 2 && dec.core_finisher_by_key["k:alice"],
+              "CC-27: swin/core round-trip cleanly");
+        CHECK(dec.history.size() == 1 && dec.history[0].player_id == 255 && dec.history[0].player_key == "k:alice",
+              "CC-27: hisk pid=255 round-trips cleanly");
+        dec.adopt_key("k:alice", "s:alice");
+        CHECK(dec.stage_wins_by_key["s:alice"] == 2 && dec.core_finisher_by_key["s:alice"] &&
+                  dec.history[0].player_key == "s:alice",
+              "CC-27: adopt_key moves swin/core/history");
+        std::map<std::string, uint8_t> k2i{{"s:alice", 2}};
+        PersistedWorld::remap_history_ids(dec.history, k2i);
+        CHECK(dec.history[0].player_id == 2, "CC-27: remap_history_ids restores returning player from 255 -> 2");
+    }
+}
+
 int main()
 {
     test_stage_modes_and_config();
@@ -1685,6 +1809,7 @@ int main()
     test_bug2014_draft_clear_player_slot();
     test_bug2020_2021_rivals_guards();
     test_gd67_handoff_import_paths();
+    test_pass3_cc25_cc26_cc27();
     printf("rivals_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }
