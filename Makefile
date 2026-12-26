@@ -186,10 +186,11 @@ unit-fuzz: sanitizer-probe
 UNIT_CPP_SIMPLE := validate_tests cell_tests cell_rivals_tests npc_tests social_tests space_tests civ_tests store_tests \
 	species_tests core_tests dna_tests own_progress_tests revive_tests party_tests display_fov_tests adventure_tests rivals_tests \
 	adv_editor_tests creature_rivals_tests civ_rivals_tests space_rivals_tests history_rivals_tests \
-	editor_depth_tests library_tests tribe_tests tribe_rivals_tests wire_tests text_tests
+	editor_depth_tests library_tests tribe_tests tribe_rivals_tests wire_tests text_tests \
+	wire_golden_tests i18n_golden_tests rivals_equivalence_tests
 UNIT_CPP_BINS := $(addprefix $(HOST_UNIT_DIR)/,$(UNIT_CPP_SIMPLE)) \
 	$(HOST_UNIT_DIR)/path_mask_tests $(HOST_UNIT_DIR)/jpeg_tests $(HOST_UNIT_DIR)/fixes_tests $(HOST_UNIT_DIR)/readable_cache_tests \
-	$(HOST_UNIT_DIR)/sim_chaos_tests
+	$(HOST_UNIT_DIR)/sim_chaos_tests $(HOST_UNIT_DIR)/infra_crypto_equivalence_tests
 UNIT_CPP_DEPS := $(addsuffix .d,$(UNIT_CPP_BINS))
 
 $(addprefix $(HOST_UNIT_DIR)/,$(UNIT_CPP_SIMPLE)): $(HOST_UNIT_DIR)/%: tests/%.cpp $(HOST_CFG_STAMP) | $(HOST_UNIT_DIR)
@@ -210,6 +211,9 @@ $(HOST_UNIT_DIR)/readable_cache_tests: tests/readable_cache_tests.cpp $(HOST_CFG
 $(HOST_UNIT_DIR)/sim_chaos_tests: tests/sim_chaos_tests.cpp tests/sim_harness.h $(wildcard mods/coop/net/*.cpp mods/coop/net/*.h) updater/sha256.cpp $(HOST_CFG_STAMP) | $(HOST_UNIT_DIR)
 	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -MMD -MP -MF $@.d -o $@ mods/coop/net/*.cpp updater/sha256.cpp tests/sim_chaos_tests.cpp
 
+$(HOST_UNIT_DIR)/infra_crypto_equivalence_tests: tests/infra_crypto_equivalence_tests.cpp mods/coop/net/crc32.cpp updater/sha256.cpp $(HOST_CFG_STAMP) | $(HOST_UNIT_DIR)
+	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -MMD -MP -MF $@.d -o $@ tests/infra_crypto_equivalence_tests.cpp mods/coop/net/crc32.cpp updater/sha256.cpp
+
 $(HOST_UNIT_DIR):
 	@mkdir -p $(HOST_UNIT_DIR)/jpeg
 
@@ -223,6 +227,7 @@ unit-cpp: sanitizer-probe $(UNIT_CPP_BINS)
 	$(HOST_UNIT_DIR)/fixes_tests $(wildcard mods/coop/*.cpp mods/coop/*.h mods/coop/net/*.cpp mods/coop/net/*.h updater/*.cpp updater/*.h)
 	$(HOST_UNIT_DIR)/readable_cache_tests
 	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 $(HOST_UNIT_DIR)/sim_chaos_tests
+	ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 $(HOST_UNIT_DIR)/infra_crypto_equivalence_tests
 
 unit-lint:
 	@mkdir -p $(B)/host
@@ -250,6 +255,9 @@ unit-tools:
 	python3 tools/tests/harness_selftest.py
 	python3 tools/tests/mcp_selftest.py
 	python3 tools/tests/binary_truth_check.py
+	python3 tools/tests/i18n_audit_check.py --verify
+	python3 tools/refactor_oracle.py --verify
+	python3 tools/refactor_oracle.py --self-test
 
 # B5 (BUG-1123): crash_triage.py symbolises coop.dll / sporekit.dll frames with the debug symbols of the
 # report's version (symbols_pack.sh of the local build, a fake gh for the download; no network)
