@@ -312,6 +312,7 @@ struct PeerInviteInfo {
 };
 static std::unordered_map<uint8_t, PeerInviteInfo> g_peer_invites; // Host: guest-started invites when Host is outside
 static uint8_t g_leader_id = kNoLeader;                            // local peer's current mission leader
+static uint8_t g_election_member_count = 0;                        // latest K_LEADER_INFO mission participant count
 static bool g_seen_v087_leader = false;                            // true once v0.8.7+ K_LEADER_INFO received this session
 static wire::Key3 g_presence_sent_mission;
 static bool g_presence_sent_active = false;
@@ -366,6 +367,7 @@ struct DrivenActor {
     double last_drop_at = -1e9;
     bool host_ever_held = false;
     bool death_mirrored = false;
+    bool death_queued = false;
 };
 static ActorPairing g_pairing;
 static std::unordered_map<uint32_t, DrivenActor> g_driven; // host_key -> driven state
@@ -380,7 +382,8 @@ struct SpawnedMissingRef {
 static std::vector<SpawnedMissingRef> g_spawned_missing;
 static double g_now = 0.0;
 
-// Deferred outside-frame native simulation queue (BUG-1740: never run spawns/explosions/UTFWin/SetState inside Present)
+// Deferred outside-frame native simulation queue (BUG-1740, SGA-05, SGA-22, PRB-08:
+// never run spawns/explosions/UTFWin/SetState/apply_damage/play_death/anims/vehicles inside Present)
 enum class AdvJobKind : uint8_t {
     CreditGoal = 1,
     UncreditGoal = 2,
@@ -395,6 +398,17 @@ enum class AdvJobKind : uint8_t {
     ShowRollover = 11,
     SyncTimers = 12,
     TimeSync = 13,
+    ApplyHit = 14,
+    MirrorCreatureDeath = 15,
+    PlayActorAnim = 16,
+    SyncVehicles = 17,
+};
+struct DeferredActorAnim {
+    game::LiveRef ref;
+    uint32_t anim = 0;
+    uint8_t how = 0;
+    uint8_t a = 0;
+    int32_t b = 0;
 };
 struct AdvNativeJob {
     AdvJobKind kind = AdvJobKind::CreditGoal;
@@ -418,23 +432,136 @@ struct AdvNativeJob {
     int32_t spawn_act = 0;
     game::LiveRef target_ref;
     uint32_t local_id = 0;
+    uint8_t hit_from_peer = 0xFF;
+    float hit_damage = 0.f;
+    int hit_dmg_type = 0;
+    bool hit_from_poison = false;
+    uint32_t hit_target_serial = 0;
+    net::Vec3 vec_pos{};
+    net::Quat vec_rot{0.f, 0.f, 0.f, 1.f};
+    std::vector<DeferredActorAnim> actor_anims;
+    ext::VehicleBatch vehicles;
 };
 constexpr size_t kMaxAdvNativeJobs = 256;
 static std::deque<AdvNativeJob> g_adv_jobs;
 static bool g_adv_drain_queued = false;
 static void drain_adv_jobs_task(void*);
-static void queue_adv_job(AdvNativeJob job)
+static bool queue_adv_job(AdvNativeJob job)
 {
-    if (g_adv_jobs.size() >= kMaxAdvNativeJobs) {
-        if (job.kind != AdvJobKind::ApplyOutcome)
-            return;
-        g_adv_jobs.pop_front();
+    // SGA-05: Clear stale jobs immediately whenever run_id changes.
+    if (job.run_id != 0 && !g_adv_jobs.empty()) {
+        for (auto it = g_adv_jobs.begin(); it != g_adv_jobs.end();) {
+            if (it->run_id != 0 && it->run_id != job.run_id)
+                it = g_adv_jobs.erase(it);
+            else
+                ++it;
+        }
     }
-    g_adv_jobs.push_back(std::move(job));
-    if (!g_adv_drain_queued && H) {
+
+    // Coalesce idempotent/snapshot jobs in place so long Esc pauses (state == 4) never overflow
+    // kMaxAdvNativeJobs and drop combat, goal, or outcome jobs.
+    bool coalesced = false;
+    if (job.kind == AdvJobKind::SyncVehicles) {
+        for (auto& existing : g_adv_jobs) {
+            if (existing.kind == AdvJobKind::SyncVehicles && existing.run_id == job.run_id) {
+                std::unordered_map<uint32_t, ext::VehicleSample> merged;
+                merged.reserve(existing.vehicles.vehicles.size() + job.vehicles.vehicles.size());
+                for (const auto& s : existing.vehicles.vehicles)
+                    merged[s.host_key] = s;
+                for (const auto& s : job.vehicles.vehicles) {
+                    auto mit = merged.find(s.host_key);
+                    if (mit != merged.end() && (mit->second.flags & wire::adventure::kActorFlagDead) != 0) {
+                        ext::VehicleSample keep = s;
+                        keep.flags |= wire::adventure::kActorFlagDead;
+                        mit->second = keep;
+                    } else {
+                        merged[s.host_key] = s;
+                    }
+                }
+                existing.vehicles.time_ms = job.vehicles.time_ms;
+                existing.vehicles.vehicles.clear();
+                for (const auto& kv : merged) {
+                    if (existing.vehicles.vehicles.size() >= ext::kMaxVehiclesPerBatch)
+                        break;
+                    existing.vehicles.vehicles.push_back(kv.second);
+                }
+                coalesced = true;
+                break;
+            }
+        }
+    } else if (job.kind == AdvJobKind::PlayActorAnim) {
+        for (auto& existing : g_adv_jobs) {
+            if (existing.kind == AdvJobKind::PlayActorAnim && existing.run_id == job.run_id) {
+                existing.actor_anims = std::move(job.actor_anims);
+                coalesced = true;
+                break;
+            }
+        }
+    } else if (job.kind == AdvJobKind::SyncTimers) {
+        for (auto& existing : g_adv_jobs) {
+            if (existing.kind == AdvJobKind::SyncTimers && existing.run_id == job.run_id) {
+                existing.act_timer_ms = job.act_timer_ms;
+                existing.elapsed_ms = job.elapsed_ms;
+                coalesced = true;
+                break;
+            }
+        }
+    } else if (job.kind == AdvJobKind::ShowRollover) {
+        for (const auto& existing : g_adv_jobs) {
+            if (existing.kind == AdvJobKind::ShowRollover && existing.run_id == job.run_id &&
+                existing.target_ref.serial == job.target_ref.serial) {
+                coalesced = true;
+                break;
+            }
+        }
+    } else if (job.kind == AdvJobKind::SpawnMissingActor) {
+        for (const auto& existing : g_adv_jobs) {
+            if (existing.kind == AdvJobKind::SpawnMissingActor && existing.run_id == job.run_id &&
+                existing.spawn_actor.host_key == job.spawn_actor.host_key) {
+                coalesced = true;
+                break;
+            }
+        }
+    } else if (job.kind == AdvJobKind::DestroyExtraCreature) {
+        for (const auto& existing : g_adv_jobs) {
+            if (existing.kind == AdvJobKind::DestroyExtraCreature && existing.run_id == job.run_id &&
+                existing.local_id == job.local_id) {
+                coalesced = true;
+                break;
+            }
+        }
+    } else if (job.kind == AdvJobKind::DropNpcItem) {
+        for (const auto& existing : g_adv_jobs) {
+            if (existing.kind == AdvJobKind::DropNpcItem && existing.run_id == job.run_id &&
+                existing.target_ref.serial == job.target_ref.serial) {
+                coalesced = true;
+                break;
+            }
+        }
+    } else if (job.kind == AdvJobKind::MirrorCreatureDeath) {
+        for (const auto& existing : g_adv_jobs) {
+            if (existing.kind == AdvJobKind::MirrorCreatureDeath && existing.run_id == job.run_id &&
+                existing.obj_id == job.obj_id) {
+                coalesced = true;
+                break;
+            }
+        }
+    }
+
+    if (!coalesced) {
+        if (g_adv_jobs.size() >= kMaxAdvNativeJobs) {
+            if (job.kind != AdvJobKind::ApplyOutcome)
+                return false;
+            g_adv_jobs.pop_front();
+        }
+        g_adv_jobs.push_back(std::move(job));
+    }
+    if (!g_adv_drain_queued && H &&
+        !should_hold_adv_jobs_queue(play_state_now(), pause_guard::no_mp_pause_enabled())) {
         g_adv_drain_queued = true;
         H->run_outside_frame(drain_adv_jobs_task, nullptr);
     }
+    return true;
 }
 
 // Diagnostics counters
@@ -764,14 +891,23 @@ static bool valid_prop_event(const ext::PropEvent& ev)
 
 // Reads scenario creature/object identity: marker (+0x18) + class (+0x1C).
 // Returns false for non-scenario objects (class < 0).
-static bool read_scenario_identity(void* obj, uint32_t& marker_hash, int32_t& class_id)
+// SGA-25: Optionally reports whether the object is a spawner-created instance (marker == null or
+// *(int32_t*)marker != class_id at kMarkerClassOff = 0x00).
+static bool read_scenario_identity(void* obj, uint32_t& marker_hash, int32_t& class_id,
+                                   bool* out_spawner_created = nullptr)
 {
+    if (out_spawner_created)
+        *out_spawner_created = false;
     if (!obj || !skg::readable(obj, 0x28))
         return false;
     class_id = skg::field<int32_t>(obj, kScenarioClassOff);
     if (class_id < 0)
         return false;
     void* marker = skg::field<void*>(obj, kScenarioMarkerOff);
+    const bool has_marker_cls = (marker && skg::readable(marker, 4));
+    const int32_t marker_cls = has_marker_cls ? *(const int32_t*)marker : -1;
+    if (out_spawner_created)
+        *out_spawner_created = is_spawner_created_instance(has_marker_cls, marker_cls, class_id);
     const void* mbytes = (marker && skg::readable(marker, 0x24)) ? marker : nullptr;
     marker_hash = marker_sig(mbytes, class_id);
     return true;
@@ -1063,7 +1199,8 @@ static void refresh_party_active_members()
         }
     } else if (is_run_follower()) {
         uint8_t ldr = run_leader_peer();
-        if (ldr < PartyLivesState::kMaxPlayers && session_ids.count(ldr))
+        if (ldr < PartyLivesState::kMaxPlayers && session_ids.count(ldr) &&
+            (g_guest_journal.run_id != 0 || (g_leader_id != kNoLeader && g_leader_id == ldr)))
             mask |= (uint8_t)(1u << ldr);
     }
 
@@ -1169,6 +1306,12 @@ static void trigger_leader_mission_fail(const char* why, bool out_of_lives)
     }
 }
 
+static bool party_tuning_enabled()
+{
+    const fix::Info* fi = fix::find("core.party_tuning");
+    return !fi || !fi->on || *fi->on;
+}
+
 static int active_adventure_players()
 {
     refresh_party_active_members();
@@ -1179,18 +1322,21 @@ static int active_adventure_players()
         wire::Key3 mk = current_mission();
         if (!PeerElection::is_empty_key(mk))
             n = std::max(n, (int)g_host_election.members_of(mk).size());
+    } else if (g_election_member_count > 0 && C.sess) {
+        int capped = std::min<int>((int)g_election_member_count, std::max<int>(1, (int)C.sess->players().size()));
+        n = std::max(n, capped);
     }
     n = std::max(n, 1 + (int)g_host_visitors.size());
     return n;
 }
 
-static int current_ga_party_percent()
+int current_ga_party_percent()
 {
-    if (!connected() || spaceext::rivals())
+    if (!in_scenario() || !connected() || spaceext::rivals())
         return 100;
-    int choice = settings::get(settings::kPartyDifficulty);
-    return resolve_ga_party_percent(is_host(), choice, active_adventure_players(), party::percent_now(),
-                                    spaceext::rivals());
+    const int choice = settings::get(settings::kPartyDifficulty);
+    return resolve_ga_party_percent_tuned(party_tuning_enabled(), choice, active_adventure_players(),
+                                          spaceext::rivals());
 }
 
 static float scale_ga_player_hit_npc(float damage)
@@ -1266,6 +1412,7 @@ static void reset_adventure_state(const char* why)
     g_poison_dots.clear();
     g_poison_dot_refs.clear();
     g_leader_id = kNoLeader;
+    g_election_member_count = 0;
     g_last_playmode = nullptr;
     g_last_completed = -1;
     g_last_play_state = -1;
@@ -1301,6 +1448,7 @@ static void on_session_end()
     g_peer_invites.clear();
     g_presence_sent_active = false;
     g_presence_sent_mission = {};
+    g_election_member_count = 0;
     g_seen_v087_leader = false;
     clear_invite_state();
     reset_adventure_state("session end");
@@ -1464,6 +1612,27 @@ static bool read_goal_row(void* pm, void* goal, uint32_t act, wire::adventure::G
     return true;
 }
 
+static uint32_t scenario_object_host_key(void* obj)
+{
+    uint32_t ser = game::object_serial(obj);
+    if (!ser)
+        return 0u;
+    if (game::listed(obj, kCreatureNoun)) {
+        if (is_run_leader())
+            return ser;
+        if (is_run_follower())
+            return g_pairing.host_for_local(ser);
+    } else if (game::listed(obj, kVehicleNoun)) {
+        if (is_run_leader())
+            return ser;
+        if (is_run_follower()) {
+            auto it = g_vehicle_local_to_host.find(ser);
+            return it != g_vehicle_local_to_host.end() ? it->second : 0u;
+        }
+    }
+    return 0u;
+}
+
 static uint32_t extract_spatial_object_id(void* spatial)
 {
     if (!spatial || !skg::readable(spatial, 0x80))
@@ -1473,9 +1642,11 @@ static uint32_t extract_spatial_object_id(void* spatial)
         gd_obj = spatial;
     uint32_t mh = 0;
     int32_t cls = -1;
-    if (read_scenario_identity(gd_obj, mh, cls))
-        return mh;
-    return 0u;
+    bool spawner_created = false;
+    if (!read_scenario_identity(gd_obj, mh, cls, &spawner_created))
+        return 0u;
+    uint32_t hk = spawner_created ? scenario_object_host_key(gd_obj) : 0u;
+    return resolve_goal_visited_object_id(mh, spawner_created, hk);
 }
 
 static void* find_any_scenario_object_by_id(uint32_t obj_id, int32_t class_hint)
@@ -1493,7 +1664,12 @@ static void* find_any_scenario_object_by_id(uint32_t obj_id, int32_t class_hint)
             auto* q = static_cast<Q*>(u);
             uint32_t mh = 0;
             int32_t cls = -1;
-            if (!read_scenario_identity(obj, mh, cls) || mh != q->obj_id)
+            bool spawner_created = false;
+            if (!read_scenario_identity(obj, mh, cls, &spawner_created))
+                return true;
+            uint32_t hk = spawner_created ? scenario_object_host_key(obj) : 0u;
+            uint32_t resolved = resolve_goal_visited_object_id(mh, spawner_created, hk);
+            if (resolved == 0u || resolved != q->obj_id)
                 return true;
             if (q->class_hint >= 0 && cls == q->class_hint) {
                 q->exact = obj;
@@ -3949,14 +4125,23 @@ static void apply_ability_fx_native(void* pm, const ext::AbilityFx& fx, uint8_t 
 
 static void tick_poison_dots(double now, int32_t state)
 {
-    if (!is_run_leader() || !is_live_play(state) || !g_host_journal.active() || g_poison_dots.empty()) {
+    if (!is_run_leader() || !is_live_play(state) || !g_host_journal.active()) {
         if (!is_live_play(state)) {
             g_poison_dots.clear();
             g_poison_dot_refs.clear();
         }
         return;
     }
-    void* av = game::avatar();
+    // SGA-05: Freeze DoT timer accumulation while Esc menu (state == 4) is open under core.no_mp_pause
+    // so poison ticks neither kill targets while state==3 goal credit gates reject credits nor burst on resume.
+    if (should_hold_adv_jobs_queue(state, pause_guard::no_mp_pause_enabled())) {
+        g_poison_dots.pause(now);
+        return;
+    }
+    if (g_poison_dots.empty()) {
+        g_poison_dots.resume(now);
+        return;
+    }
     auto due = g_poison_dots.step(g_host_journal.run_id, now);
     for (const auto& t : due) {
         auto rit = g_poison_dot_refs.find(t.target_serial);
@@ -3966,13 +4151,17 @@ static void tick_poison_dots(double now, int32_t state)
             g_poison_dot_refs.erase(t.target_serial);
             continue;
         }
-        // BUG-1816 (GD-44): Apply symmetric party difficulty scaling to 0.25 s Poison Blade DoT ticks (damageType = 7).
-        float dmg = scale_ga_player_hit_npc(t.damage);
-        game::apply_damage(c, dmg, kPoisonDotDamageType, av);
-        if (game::is_dead(c)) {
-            g_poison_dots.erase_target(t.target_serial);
-            g_poison_dot_refs.erase(t.target_serial);
-        }
+        // SGA-22: Route Poison Blade DoT ticks through g_adv_jobs (run_outside_frame with LiveRef + run_id)
+        // instead of calling game::apply_damage synchronously inside D3D9 Present.
+        AdvNativeJob job;
+        job.kind = AdvJobKind::ApplyHit;
+        job.run_id = g_host_journal.run_id;
+        job.target_ref = rit->second;
+        job.hit_damage = t.damage;
+        job.hit_dmg_type = kPoisonDotDamageType;
+        job.hit_from_poison = true;
+        job.hit_target_serial = t.target_serial;
+        queue_adv_job(std::move(job));
     }
     for (auto it = g_poison_dot_refs.begin(); it != g_poison_dot_refs.end();) {
         bool active = false;
@@ -4392,6 +4581,7 @@ static void seed_driven_actor(uint32_t host_key, uint32_t marker_hash, int32_t c
         d.buf.smooth_max = 8.f;
         d.host_ever_held = false;
         d.death_mirrored = false;
+        d.death_queued = false;
     }
     if (ref && !game::alive(d.ref))
         d.ref = ref;
@@ -4460,7 +4650,7 @@ static bool register_spawned_marker_obj(void* data, void* mk, void* obj)
     return true;
 }
 
-// Drains deferred GA Play native mutations outside D3D9 Present (BUG-1740).
+// Drains deferred GA Play native mutations outside D3D9 Present (BUG-1740, SGA-05, SGA-22, PRB-08).
 static void drain_adv_jobs_task(void*)
 {
     g_adv_drain_queued = false;
@@ -4468,30 +4658,44 @@ static void drain_adv_jobs_task(void*)
         g_adv_jobs.clear();
         return;
     }
-    std::deque<AdvNativeJob> deferred;
+    void* pm0 = nullptr;
+    int32_t state0 = -1, act0 = -1, comp0 = -1;
+    if (!play_info(pm0, state0, act0, comp0)) {
+        g_adv_jobs.clear();
+        return;
+    }
+    // SGA-05: Hold the entire g_adv_jobs queue FIFO-intact while Esc menu (state == 4) is open under
+    // core.no_mp_pause so destructive/goal-coupled jobs never execute while Spore's state==3 gates drop
+    // credits, preserving strict causal order when state returns to 3.
+    if (should_hold_adv_jobs_queue(state0, pause_guard::no_mp_pause_enabled())) {
+        uint32_t cur_run = is_run_leader() ? g_host_journal.run_id : g_guest_journal.run_id;
+        for (auto it = g_adv_jobs.begin(); it != g_adv_jobs.end();) {
+            if (it->run_id != 0 && it->run_id != cur_run)
+                it = g_adv_jobs.erase(it);
+            else
+                ++it;
+        }
+        return;
+    }
     while (!g_adv_jobs.empty()) {
-        AdvNativeJob job = std::move(g_adv_jobs.front());
-        g_adv_jobs.pop_front();
         if (!in_scenario() || !connected()) {
             g_adv_jobs.clear();
             return;
         }
         void* pm = nullptr;
         int32_t state = -1, act = -1, completed = -1;
-        if (!play_info(pm, state, act, completed))
-            continue;
+        if (!play_info(pm, state, act, completed)) {
+            g_adv_jobs.clear();
+            return;
+        }
+        if (should_hold_adv_jobs_queue(state, pause_guard::no_mp_pause_enabled()))
+            return;
+        AdvNativeJob job = std::move(g_adv_jobs.front());
+        g_adv_jobs.pop_front();
         uint32_t cur_run = is_run_leader() ? g_host_journal.run_id : g_guest_journal.run_id;
         if (job.run_id != 0 && job.run_id != cur_run)
             continue;
         const bool live = is_live_play(state);
-        // Under no-MP-pause, GA Esc menu (state == 4) keeps simulation alive while Spore's native
-        // CreditGoal/UncreditGoal/SetState(5/6)/Unlink/TimerUI early-return unless state == 3.
-        // Defer state==3-gated jobs until Esc closes instead of permanently discarding them.
-        if (state == 4 && pause_guard::no_mp_pause_enabled() &&
-            adv_job_requires_state3((uint8_t)job.kind, job.prop.subtype)) {
-            deferred.push_back(std::move(job));
-            continue;
-        }
         switch (job.kind) {
         case AdvJobKind::CreditGoal:
             if (state == 3 && act >= 0 && (uint32_t)act == job.goal.act)
@@ -4690,11 +4894,76 @@ static void drain_adv_jobs_task(void*)
                 apply_time_sync_native(job.time_sync, job.time_sync_from);
             break;
         }
+        case AdvJobKind::ApplyHit: {
+            if (state != 3 || !is_run_leader() || !g_host_journal.active())
+                break;
+            void* target = game::live(job.target_ref);
+            if (!target || game::is_dead(target)) {
+                if (job.hit_from_poison && job.hit_target_serial != 0) {
+                    g_poison_dots.erase_target(job.hit_target_serial);
+                    g_poison_dot_refs.erase(job.hit_target_serial);
+                }
+                break;
+            }
+            void* av = game::avatar();
+            float dmg = scale_ga_player_hit_npc(job.hit_damage);
+            if (job.hit_from_poison) {
+                game::apply_damage(target, dmg, job.hit_dmg_type, av);
+                if (game::is_dead(target) && job.hit_target_serial != 0) {
+                    g_poison_dots.erase_target(job.hit_target_serial);
+                    g_poison_dot_refs.erase(job.hit_target_serial);
+                }
+            } else {
+                void* pup = (C.puppet_of && job.hit_from_peer != 0xFF) ? C.puppet_of(job.hit_from_peer) : nullptr;
+                if (pup && !game::creature_listed(pup))
+                    pup = nullptr;
+                float hp = game::health(target);
+                void* attacker = (av && hp > 0.f && hp <= dmg) ? av : (pup ? pup : av);
+                game::apply_damage(target, dmg, job.hit_dmg_type, attacker);
+                g_hits_applied++;
+            }
+            break;
         }
-    }
-    if (!deferred.empty()) {
-        for (auto& dj : deferred)
-            g_adv_jobs.push_back(std::move(dj));
+        case AdvJobKind::MirrorCreatureDeath: {
+            if (state != 3 || !is_run_follower())
+                break;
+            void* c = game::live(job.target_ref);
+            if (c && !game::is_dead(c)) {
+                game::place(c, job.vec_pos, job.vec_rot);
+                float hp = game::health(c);
+                {
+                    callguard::Hold dm(g_in_damage_mirror);
+                    if (hp > 0.f)
+                        game::apply_damage(c, hp + 100.f, 2, game::avatar());
+                }
+                if (!game::is_dead(c))
+                    game::play_death(c);
+                auto dit = g_driven.find(job.obj_id);
+                if (dit != g_driven.end() && !dit->second.death_mirrored) {
+                    dit->second.death_mirrored = true;
+                    g_deaths_mirrored++;
+                }
+            }
+            break;
+        }
+        case AdvJobKind::PlayActorAnim: {
+            if (!live || !is_run_follower())
+                break;
+            for (const auto& ea : job.actor_anims) {
+                void* c = game::live(ea.ref);
+                if (!c || game::is_dead(c))
+                    continue;
+                game::play_behaviour_anim(c, ea.anim, ea.how, ea.a, ea.b);
+            }
+            break;
+        }
+        case AdvJobKind::SyncVehicles: {
+            if (!live || !is_run_follower() || !play_full_enabled())
+                break;
+            follower_apply_vehicles(job.vehicles);
+            break;
+        }
+        }
     }
 }
 
@@ -4763,22 +5032,20 @@ static void guest_drive_actors(double now, int32_t state, int32_t act)
             continue;
         }
 
-        // Mirror host Die
+        // Mirror host Die (SGA-22: deferred outside D3D9 Present via g_adv_jobs with LiveRef + run_id)
         bool host_dead = (d.last_flags & wire::adventure::kActorFlagDead) != 0 || d.last_hp <= 0.f;
         if (host_dead) {
             if (!game::is_dead(c)) {
-                game::place(c, d.last_pos, d.last_rot);
-                float hp = game::health(c);
-                {
-                    callguard::Hold dm(g_in_damage_mirror);
-                    if (hp > 0.f)
-                        game::apply_damage(c, hp + 100.f, 2, game::avatar());
-                }
-                if (!game::is_dead(c))
-                    game::play_death(c);
-                if (!d.death_mirrored) {
-                    d.death_mirrored = true;
-                    g_deaths_mirrored++;
+                if (!d.death_queued) {
+                    AdvNativeJob job;
+                    job.kind = AdvJobKind::MirrorCreatureDeath;
+                    job.run_id = g_guest_journal.run_id;
+                    job.obj_id = d.host_key;
+                    job.target_ref = d.ref;
+                    job.vec_pos = d.last_pos;
+                    job.vec_rot = d.last_rot;
+                    if (queue_adv_job(std::move(job)))
+                        d.death_queued = true;
                 }
             } else {
                 // Keep corpse at host's corpse spot if far
@@ -4788,6 +5055,7 @@ static void guest_drive_actors(double now, int32_t state, int32_t act)
             ++it;
             continue;
         }
+        d.death_queued = false;
 
         // Alive paired creature: sample interpolated state and drive with puppet/kinematic driver
         net::PlayerState s;
@@ -5598,7 +5866,12 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
             return;
         if (batch.hdr.mission != m || batch.hdr.run_id != g_guest_journal.run_id || !is_live_play(state))
             return;
-        follower_apply_vehicles(batch);
+        // PRB-08: Defer vehicle SetPosition/SetOrientation/HP updates outside D3D9 Present via g_adv_jobs.
+        AdvNativeJob job;
+        job.kind = AdvJobKind::SyncVehicles;
+        job.run_id = g_guest_journal.run_id;
+        job.vehicles = std::move(batch);
+        queue_adv_job(std::move(job));
         break;
     }
     case wire::adventure::K_HIT: {
@@ -5636,15 +5909,16 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
         if (!find.target || game::is_dead(find.target))
             return;
 
-        void* pup = C.puppet_of ? C.puppet_of(from) : nullptr;
-        if (pup && !game::creature_listed(pup))
-            pup = nullptr;
-        // BUG-1816 (GD-44): Apply symmetric party difficulty scaling to Follower hits on scenario NPCs.
-        float dmg = scale_ga_player_hit_npc(msg.damage);
-        float hp = game::health(find.target);
-        void* attacker = (av && hp > 0.f && hp <= dmg) ? av : (pup ? pup : av);
-        game::apply_damage(find.target, dmg, msg.dmg_type, attacker);
-        g_hits_applied++;
+        // SGA-05 + SGA-22 + PRB-08: Route Follower hits through g_adv_jobs (outside Present, held FIFO-intact on Esc state == 4).
+        AdvNativeJob job;
+        job.kind = AdvJobKind::ApplyHit;
+        job.run_id = g_host_journal.run_id;
+        job.target_ref = game::live_ref(find.target, kCreatureNoun);
+        job.hit_from_peer = from;
+        job.hit_damage = msg.damage;
+        job.hit_dmg_type = msg.dmg_type;
+        job.hit_from_poison = false;
+        queue_adv_job(std::move(job));
         break;
     }
     case wire::adventure::K_ACTORS: {
@@ -5711,14 +5985,21 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
             return;
         if (batch.hdr.mission != m || batch.hdr.run_id != g_guest_journal.run_id || !is_live_play(state))
             return;
+        // PRB-08: Defer play_behaviour_anim outside D3D9 Present via g_adv_jobs with LiveRef + run_id.
+        std::vector<DeferredActorAnim> anims;
+        anims.reserve(batch.anims.size());
         for (const auto& e : batch.anims) {
             auto dit = g_driven.find(e.host_key);
-            if (dit == g_driven.end())
+            if (dit == g_driven.end() || !dit->second.ref)
                 continue;
-            void* c = game::live(dit->second.ref);
-            if (!c || game::is_dead(c))
-                continue;
-            game::play_behaviour_anim(c, e.anim, e.how, e.a, e.b);
+            anims.push_back({dit->second.ref, e.anim, e.how, e.a, e.b});
+        }
+        if (!anims.empty()) {
+            AdvNativeJob job;
+            job.kind = AdvJobKind::PlayActorAnim;
+            job.run_id = g_guest_journal.run_id;
+            job.actor_anims = std::move(anims);
+            queue_adv_job(std::move(job));
         }
         break;
     }
@@ -5765,6 +6046,7 @@ void on_message(uint8_t from, net::Reader& r)
         bool was_leader = is_run_leader();
         uint8_t prev_ldr = g_leader_id;
         g_leader_id = info.leader_id;
+        g_election_member_count = info.active_count;
         void* pm = nullptr;
         int32_t state = -1, act = -1, completed = -1;
         if (play_info(pm, state, act, completed)) {
@@ -5963,15 +6245,39 @@ bool host_ai_targets_partners()
 
 bool is_leader_of(uint8_t from, uint8_t target)
 {
-    if (!connected() || !is_host() || from == target)
+    if (!connected() || from == target)
         return false;
-    auto fit = g_host_election.peer_group.find(from);
-    auto tit = g_host_election.peer_group.find(target);
-    if (fit == g_host_election.peer_group.end() || tit == g_host_election.peer_group.end())
+    if (is_host()) {
+        auto fit = g_host_election.peer_group.find(from);
+        auto tit = g_host_election.peer_group.find(target);
+        if (fit == g_host_election.peer_group.end() || tit == g_host_election.peer_group.end())
+            return false;
+        if (!(fit->second == tit->second))
+            return false;
+        return g_host_election.leader_of(fit->second) == from;
+    }
+    // SGA-21: Support Guest-side queries while in an active GA scenario so npc.cpp never diverges
+    // from adventure::current_ga_party_percent() when partner puppets rebuild across SetCurrentAct.
+    if (!in_scenario())
         return false;
-    if (!(fit->second == tit->second))
+    const uint8_t me = my_id();
+    if (is_run_leader() && from == me) {
+        if (g_host_visitors.count(target) != 0)
+            return true;
+        if (target < PartyLivesState::kMaxPlayers && (g_party_lives.active_mask & (1u << target)) != 0)
+            return true;
+        if (C.puppet_of) {
+            void* pup = C.puppet_of(target);
+            if (pup && game::creature_listed(pup))
+                return true;
+        }
         return false;
-    return g_host_election.leader_of(fit->second) == from;
+    }
+    if (is_run_follower() && target == me) {
+        uint8_t ldr = run_leader_peer();
+        return from == ldr && (g_guest_journal.run_id != 0 || (g_leader_id != kNoLeader && g_leader_id == ldr));
+    }
+    return false;
 }
 
 bool damage_filter(void* creature, float& damage, int type, void* attacker)
@@ -5982,16 +6288,6 @@ bool damage_filter(void* creature, float& damage, int type, void* attacker)
         return true;
 
     void* av = game::avatar();
-    // Unify GA party difficulty scaling for NPC->avatar hits: npc.cpp already scaled by party::percent_now()
-    // before invoking adventure::damage_filter; compensate back to current_ga_party_percent() so solo-in-GA
-    // and Space Rivals runs stay at 100% and co-op GA runs match active participant count cleanly.
-    if (av && creature == av && attacker && attacker != av && !game::is_puppet(attacker) && damage > 0.f &&
-        std::isfinite(damage)) {
-        int want_pct = current_ga_party_percent();
-        int npc_pct = party::percent_now();
-        damage = scale_npc_hit_player_compensation(damage, want_pct, npc_pct);
-    }
-
     if (!host_actors_enabled())
         return true;
 
@@ -6543,7 +6839,12 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     game::set_ai_skip(should_skip_ai);
 }
 
-// ---------------- Shared Overlay HUD Queries (BUG-2050, BUG-2051) ----------------
+// ---------------- Shared Overlay HUD & Downed Queries (BUG-2050, BUG-2051, SGA-36) ----------------
+bool local_downed()
+{
+    return in_scenario() && connected() && play_full_enabled() && g_guest_respawn.downed;
+}
+
 bool local_downed_hud(float& rem_secs, float& revive_pct, bool& can_revive)
 {
     rem_secs = 0.f;
