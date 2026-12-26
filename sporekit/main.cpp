@@ -11,10 +11,12 @@ SkMod g_kit_mod;
 static std::wstring g_game_dir, g_mods_dir;
 static std::string g_mods_dir_utf8;
 static int g_instance = 1;
+static bool g_dev_mode = false;
 
 const std::wstring& game_dir() { return g_game_dir; }
 const std::wstring& mods_dirw() { return g_mods_dir; }
 int instance_id() { return g_instance; }
+bool dev_mode() { return g_dev_mode; }
 
 // mods\*.ini in Unicode (BUG-0142, sporekit/inifile.h; kit.fix iniutf 0: the old ANSI files)
 int ini_int(const std::wstring& file, const char* section, const char* key, int def)
@@ -344,12 +346,19 @@ extern "C" __declspec(dllexport) int __cdecl sporekit_boot(HMODULE loader)
     CreateDirectoryW((g_mods_dir + L"\\logs").c_str(), nullptr);
 
     char env[16] = {0};
-    if (GetEnvironmentVariableA("SPOREKIT_INSTANCE", env, sizeof env))
+    bool has_env_instance = GetEnvironmentVariableA("SPOREKIT_INSTANCE", env, sizeof env) > 0 && env[0] != '\0';
+    if (has_env_instance)
         g_instance = atoi(env) > 0 ? atoi(env) : 1;
     // Bottles filters environment variables, so also accept a command line switch:
     //   SporeApp.exe -sporekit-instance:2
-    if (const wchar_t* p = wcsstr(GetCommandLineW(), L"-sporekit-instance:"))
+    const wchar_t* cmdline = GetCommandLineW();
+    bool has_cli_instance = false;
+    if (const wchar_t* p = cmdline ? wcsstr(cmdline, L"-sporekit-instance:") : nullptr) {
+        has_cli_instance = true;
         g_instance = _wtoi(p + 19) > 0 ? _wtoi(p + 19) : 1;
+    }
+    bool has_cli_profile = cmdline && wcsstr(cmdline, L"-sporekit-profile:") != nullptr;
+    g_dev_mode = has_env_instance || has_cli_instance || has_cli_profile;
 
     g_kit_mod.name = "sporekit";
     g_kit_mod.builtin = true;
@@ -383,9 +392,20 @@ extern "C" __declspec(dllexport) int __cdecl sporekit_boot(HMODULE loader)
         gamehooks_install();
     register_builtin_commands();
     cheats_register_builtin();
-    int port = ini_int(ini, "sporekit", "console_port", 47800) + (g_instance - 1);
+    // Disabled by default for normal play; auto-enabled in lab/dev runs (-sporekit-profile,
+    // -sporekit-instance, SPOREKIT_INSTANCE) or when console_enable=1 is explicitly set.
+    int cfg_port = ini_int(ini, "sporekit", "console_port", 0);
+    bool cfg_enable = ini_int(ini, "sporekit", "console_enable", 0) != 0;
+    int port = 0;
+    if ((g_dev_mode || cfg_enable) && cfg_port >= 0) {
+        int base_port = cfg_port > 0 ? cfg_port : 47800;
+        port = base_port + (g_instance - 1);
+    }
     watchdog_mark("console");
-    console_start(port);
+    if (port > 0 && port <= 65535)
+        console_start(port);
+    else
+        SKLOG(SK_INFO, "console: disabled (normal play; set console_enable=1 or start with -sporekit-profile / -sporekit-instance to enable)");
     if (late && late_boot_install()) {
         SKLOG(SK_INFO, "boot complete (the game-specific part waits for the game's code)");
         return 0;

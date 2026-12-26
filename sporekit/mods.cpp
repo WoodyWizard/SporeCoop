@@ -151,6 +151,11 @@ static void unload_from(SkMod* m)
 
 bool mod_load(const std::string& name, std::string& err)
 {
+    if (name.empty() || name.find_first_of("\\/:") != std::string::npos ||
+        name.find("..") != std::string::npos) {
+        err = "invalid mod name";
+        return false;
+    }
     if (*unsupported_build_text()) { // BUG-1125: a game build that is not supported (GOG 2016) runs no mod
         err = unsupported_build_text();
         return false;

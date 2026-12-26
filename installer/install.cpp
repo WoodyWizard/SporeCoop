@@ -4,6 +4,7 @@
 
 #include <vector>
 
+#include "../updater/pending.h"
 #include "../updater/sha256.h"
 
 namespace inst {
@@ -357,7 +358,7 @@ Result do_install(const std::wstring& root, const Options& opt, upd::ReleaseBox&
                 }
                 ri.ok = ri.done = true;
                 ri.err.clear();
-                box.set(ri);
+                box.merge(ri); // INF-11: preserve check_thread's releases list if already fetched
             }
             if (check_older(ri.rel.version))
                 return Result::Older;
@@ -483,6 +484,8 @@ bool do_uninstall(const std::wstring& root, std::string& msg)
         if (sa_there) {
             // BUG-1763: unique .sporecoop-old backup name if prior .sporecoop-old is mapped in running Spore
             std::wstring old = upd::unique_old_path(sa);
+            sc_clear_readonly(old.c_str());
+            sc_clear_readonly(sa.c_str());
             bool moved = MoveFileExW(sa.c_str(), old.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
             if (moved && upd::g_swap_delay_ms > 0) // tests (BUG-0139): a wide window between the two moves
                 Sleep((DWORD)upd::g_swap_delay_ms);
@@ -490,14 +493,21 @@ bool do_uninstall(const std::wstring& root, std::string& msg)
                 msg = "cannot restore steam_api.dll (run as administrator? is Spore closed?). Nothing was changed.";
                 return false;
             }
+            sc_clear_readonly(sa.c_str());
+            sc_clear_readonly(orig.c_str());
             if (!MoveFileExW(orig.c_str(), sa.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                sc_clear_readonly(sa.c_str());
                 MoveFileExW(old.c_str(), sa.c_str(), MOVEFILE_REPLACE_EXISTING); // the loader back: the game starts
                 msg = "cannot restore steam_api.dll (run as administrator? is Spore closed?). Nothing was changed.";
                 return false;
             }
-        } else if (!MoveFileExW(orig.c_str(), sa.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            msg = "cannot restore steam_api.dll from steam_api_orig.dll (run as administrator?). Nothing was changed.";
-            return false;
+        } else {
+            sc_clear_readonly(sa.c_str());
+            sc_clear_readonly(orig.c_str());
+            if (!MoveFileExW(orig.c_str(), sa.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                msg = "cannot restore steam_api.dll from steam_api_orig.dll (run as administrator?). Nothing was changed.";
+                return false;
+            }
         }
     }
     // only SporeCoop's own files (BUG-0851: every *.sym was deleted, also a player's or another mod's)
@@ -508,6 +518,7 @@ bool do_uninstall(const std::wstring& root, std::string& msg)
     size_t prefix_len = root.size() + ((!root.empty() && (root.back() == L'\\' || root.back() == L'/')) ? 0 : 1);
     std::string failed;
     auto try_delete = [&](const std::wstring& f) {
+        sc_clear_readonly(f.c_str());
         if (!DeleteFileW(f.c_str())) {
             DWORD e = GetLastError();
             if (e != ERROR_FILE_NOT_FOUND && e != ERROR_PATH_NOT_FOUND)
@@ -519,6 +530,41 @@ bool do_uninstall(const std::wstring& root, std::string& msg)
     // BUG-1767: delete sporecoop.version ONLY when all earlier deletions succeeded so Uninstall stays enabled
     if (failed.empty())
         try_delete(bin + L"\\mods\\sporecoop.version");
+    // INF-11: clean SporeCoop's own orphan .new / .sporecoop-tmp staging files (never wildcard-deleting other mods)
+    std::vector<std::wstring> staging_bases = {
+        sa,
+        bin + L"\\sporekit.dll",
+        bin + L"\\mods\\coop.dll",
+        bin + L"\\mods\\coop.ini",
+        bin + L"\\mods\\sporekit.ini",
+        bin + L"\\mods\\sporecoop.version",
+        bin + L"\\mods\\sporecoop.pending",
+        join_root(root, L"\\Data\\SporeCoop.package"),
+    };
+    for (const char* n : upd::kSymbolFiles)
+        staging_bases.push_back(bin + L"\\mods\\sporekit\\symbols\\" + upd::widen(n));
+    for (const auto& base : staging_bases) {
+        for (const wchar_t* suf : {L".new", L".sporecoop-tmp"}) {
+            std::wstring p = base + suf;
+            sc_clear_readonly(p.c_str());
+            DeleteFileW(p.c_str());
+        }
+    }
+    // INF-11: clean SporeKit shadow-copied DLLs in mods\.shadow\* and remove the folder when empty
+    std::wstring shadow = bin + L"\\mods\\.shadow";
+    WIN32_FIND_DATAW sfd;
+    HANDLE sh = FindFirstFileW((shadow + L"\\*").c_str(), &sfd);
+    if (sh != INVALID_HANDLE_VALUE) {
+        do {
+            if (sfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+                continue;
+            std::wstring sf = shadow + L"\\" + sfd.cFileName;
+            sc_clear_readonly(sf.c_str());
+            DeleteFileW(sf.c_str());
+        } while (FindNextFileW(sh, &sfd));
+        FindClose(sh);
+    }
+    RemoveDirectoryW(shadow.c_str());
     upd::cleanup_old(root);
     if (!failed.empty()) {
         msg = "The game's steam_api.dll is back, but these files could not be removed (in use? is Spore closed?): " +

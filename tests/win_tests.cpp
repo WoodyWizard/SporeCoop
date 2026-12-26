@@ -2142,6 +2142,61 @@ static void test_uninstall()
     // (g) not a game folder
     std::wstring nog = fresh_dir(L"un_g");
     CHECK(!inst::do_uninstall(nog, msg));
+    // (h) INF-06 + INF-11: read-only installed files, mods\.shadow\*, and SporeCoop-owned staging siblings
+    g = installed_game(L"un_ro_shadow"), bin = g + L"\\SporebinEP1";
+    std::wstring shadow = bin + L"\\mods\\.shadow";
+    CreateDirectoryW(shadow.c_str(), nullptr);
+    put(shadow + L"\\coop.i1.1.dll", "shadow dll");
+    put(bin + L"\\sporekit.dll.new", "orphan new");
+    put(bin + L"\\mods\\coop.dll.sporecoop-tmp", "orphan tmp");
+    put(bin + L"\\mods\\sporekit\\symbols\\mine.sym.new", "other mod staging");
+    SetFileAttributesW((bin + L"\\sporekit.dll").c_str(), FILE_ATTRIBUTE_READONLY);
+    SetFileAttributesW((bin + L"\\mods\\coop.dll").c_str(), FILE_ATTRIBUTE_READONLY);
+    SetFileAttributesW((g + L"\\Data\\SporeCoop.package").c_str(), FILE_ATTRIBUTE_READONLY);
+    SetFileAttributesW((shadow + L"\\coop.i1.1.dll").c_str(), FILE_ATTRIBUTE_READONLY);
+    SetFileAttributesW((bin + L"\\sporekit.dll.new").c_str(), FILE_ATTRIBUTE_READONLY);
+    ok = inst::do_uninstall(g, msg);
+    printf("  (h) read-only + .shadow + staging: %d, %s\n", ok, msg.c_str());
+    CHECK(ok);
+    CHECK(!exists(bin + L"\\sporekit.dll") && !exists(bin + L"\\mods\\coop.dll"));
+    CHECK(!exists(g + L"\\Data\\SporeCoop.package"));
+    CHECK(!exists(shadow + L"\\coop.i1.1.dll") && !exists(shadow));
+    CHECK(!exists(bin + L"\\sporekit.dll.new") && !exists(bin + L"\\mods\\coop.dll.sporecoop-tmp"));
+    CHECK(get(bin + L"\\mods\\sporekit\\symbols\\mine.sym") == "the player's own");
+    CHECK(get(bin + L"\\mods\\sporekit\\symbols\\mine.sym.new") == "other mod staging");
+
+    // (i) INF-06: read-only targets during apply_pack and sc_apply_pending
+    g = installed_game(L"ro_upd"), bin = g + L"\\SporebinEP1";
+    SetFileAttributesW((bin + L"\\sporekit.dll").c_str(), FILE_ATTRIBUTE_READONLY);
+    SetFileAttributesW((bin + L"\\mods\\coop.dll").c_str(), FILE_ATTRIBUTE_READONLY);
+    std::string uerr;
+    CHECK(upd::apply_pack(g, make_pack("0.9.1"), uerr) && all_of_version(g, "0.9.1"));
+    std::wstring pkg = g + L"\\Data\\SporeCoop.package";
+    put(pkg + L".new", "PENDING_NEW_PKG");
+    put(bin + L"\\mods\\sporecoop.pending", "Data/SporeCoop.package\n");
+    SetFileAttributesW(pkg.c_str(), FILE_ATTRIBUTE_READONLY);
+    SetFileAttributesW((bin + L"\\mods\\sporecoop.pending").c_str(), FILE_ATTRIBUTE_READONLY);
+    CHECK(sc_apply_pending(g.c_str(), 1) == 0 && get(pkg) == "PENDING_NEW_PKG");
+    CHECK(!exists(bin + L"\\mods\\sporecoop.pending"));
+
+    // (j) INF-11: ReleaseBox::merge preserves populated releases list when merging a latest-only ReleaseInfo
+    {
+        upd::ReleaseBox rbox;
+        upd::ReleaseInfo full;
+        full.ok = full.done = true;
+        full.rel.version = "0.9.0";
+        full.releases.push_back(full.rel);
+        upd::Release old_r;
+        old_r.version = "0.8.0";
+        full.releases.push_back(old_r);
+        rbox.set(full);
+        upd::ReleaseInfo latest_only;
+        latest_only.ok = latest_only.done = true;
+        latest_only.rel.version = "0.9.1";
+        CHECK(rbox.merge(latest_only));
+        upd::ReleaseInfo merged = rbox.get();
+        CHECK(merged.ok && merged.rel.version == "0.9.1" && merged.releases.size() == 2);
+    }
 }
 
 // BUG-0851: uninstall.bat copied steam_api_orig.dll over any steam_api.dll (also one Steam had put

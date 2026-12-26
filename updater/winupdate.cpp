@@ -3,6 +3,10 @@
 #include <windows.h>
 #include <winhttp.h>
 
+#ifndef WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
+#define WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY 4
+#endif
+
 #include <algorithm>
 
 #include "../mods/coop/fix_switch.h"
@@ -140,8 +144,12 @@ static bool request_once(const std::string& url, bool follow, std::vector<uint8_
         return false;
     }
     bool https = uc.nScheme == INTERNET_SCHEME_HTTPS;
-    HINTERNET s = WinHttpOpen(L"SporeCoop-updater", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
+    // INF-05: honor Windows 10/11 system/user proxy and PAC settings; fall back to DEFAULT_PROXY on Win7/older Wine.
+    HINTERNET s = WinHttpOpen(L"SporeCoop-updater", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
                               WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!s)
+        s = WinHttpOpen(L"SporeCoop-updater", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
+                        WINHTTP_NO_PROXY_BYPASS, 0);
     if (!s) {
         err = "no network (WinHTTP)";
         return false;
@@ -532,6 +540,7 @@ static void make_dirs(const std::wstring& file)
 
 static bool write_all(const std::wstring& p, const std::vector<uint8_t>& d)
 {
+    sc_clear_readonly(p.c_str());
     HANDLE f = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE)
         return false;
@@ -541,6 +550,7 @@ static bool write_all(const std::wstring& p, const std::vector<uint8_t>& d)
     DWORD e = ok ? 0 : GetLastError();
     CloseHandle(f);
     if (!ok) {
+        sc_clear_readonly(p.c_str());
         DeleteFileW(p.c_str()); // BUG-1763: never leave partial files on write failure
         SetLastError(e);
     }
@@ -552,7 +562,10 @@ std::wstring unique_old_path(const std::wstring& target)
     if (!g_old_suffix_fix)
         return target + L".old";
     std::wstring base = target + SC_OLD_SUFFIX;
-    if (!exists(base) || DeleteFileW(base.c_str()))
+    if (!exists(base))
+        return base;
+    sc_clear_readonly(base.c_str());
+    if (DeleteFileW(base.c_str()))
         return base;
     // BUG-1763: existing .sporecoop-old is mapped in running Spore (ERROR_ACCESS_DENIED); use a unique name
     static std::atomic<uint32_t> counter{0};
@@ -627,11 +640,15 @@ bool apply_pack(const std::wstring& root, const Pack& p, std::string& err, int* 
             sc_update_unlock(lock);
             return false;
         }
-        if (!CopyFileW(sa.c_str(), orig.c_str(), exists(orig) ? FALSE : TRUE)) {
+        bool orig_exists = exists(orig);
+        if (orig_exists)
+            sc_clear_readonly(orig.c_str());
+        if (!CopyFileW(sa.c_str(), orig.c_str(), orig_exists ? FALSE : TRUE)) {
             err = why("cannot keep the original", sa);
             sc_update_unlock(lock);
             return false;
         }
+        sc_clear_readonly(orig.c_str());
     }
     struct Step {
         std::wstring target, staged, fresh, fresh_old, old;
@@ -655,8 +672,10 @@ bool apply_pack(const std::wstring& root, const Pack& p, std::string& err, int* 
         make_dirs(s.target);
         if (!write_all(s.staged, f.data)) {
             err = why("cannot write", s.staged);
-            for (auto& d : steps)
+            for (auto& d : steps) {
+                sc_clear_readonly(d.staged.c_str());
                 DeleteFileW(d.staged.c_str());
+            }
             sc_update_unlock(lock);
             return false;
         }
@@ -671,6 +690,8 @@ bool apply_pack(const std::wstring& root, const Pack& p, std::string& err, int* 
         }
         if (s.had) {
             s.old = unique_old_path(s.target);
+            sc_clear_readonly(s.old.c_str());
+            sc_clear_readonly(s.target.c_str());
             if (!MoveFileExW(s.target.c_str(), s.old.c_str(), MOVEFILE_REPLACE_EXISTING)) {
                 if (GetLastError() == ERROR_SHARING_VIOLATION) { // open in the game: next start
                     s.deferred = true;
@@ -686,8 +707,11 @@ bool apply_pack(const std::wstring& root, const Pack& p, std::string& err, int* 
         }
         // BUG-1763: omit MOVEFILE_REPLACE_EXISTING for kOnlyIfMissing so a concurrently created user config stays
         DWORD move_flags = s.only_if_missing ? 0 : MOVEFILE_REPLACE_EXISTING;
+        if (!s.only_if_missing)
+            sc_clear_readonly(s.target.c_str());
         if (!MoveFileExW(s.staged.c_str(), s.target.c_str(), move_flags)) {
             if (s.only_if_missing && GetLastError() == ERROR_ALREADY_EXISTS) {
+                sc_clear_readonly(s.staged.c_str());
                 DeleteFileW(s.staged.c_str());
                 continue;
             }
@@ -760,28 +784,37 @@ bool apply_pack(const std::wstring& root, const Pack& p, std::string& err, int* 
             // BUG-1792 (CORE-09): back up any pre-existing .new so rollback restores it instead of leaving mixed versions
             if (exists(s.fresh)) {
                 s.fresh_old = s.fresh + L".sporecoop-old";
+                sc_clear_readonly(s.fresh_old.c_str());
+                sc_clear_readonly(s.fresh.c_str());
                 if (!MoveFileExW(s.fresh.c_str(), s.fresh_old.c_str(), MOVEFILE_REPLACE_EXISTING)) {
                     err = why("cannot back up", s.fresh);
+                    sc_clear_readonly(list_tmp.c_str());
                     DeleteFileW(list_tmp.c_str());
                     goto rollback;
                 }
                 s.had_old_fresh = true;
             }
+            sc_clear_readonly(s.fresh.c_str());
             if (!MoveFileExW(s.staged.c_str(), s.fresh.c_str(), MOVEFILE_REPLACE_EXISTING)) {
                 err = why("cannot stage", s.fresh);
+                sc_clear_readonly(list_tmp.c_str());
                 DeleteFileW(list_tmp.c_str());
                 goto rollback;
             }
             s.promoted_fresh = true;
         }
+        sc_clear_readonly(list.c_str());
         if (!MoveFileExW(list_tmp.c_str(), list.c_str(), MOVEFILE_REPLACE_EXISTING)) {
             err = why("cannot write", list);
+            sc_clear_readonly(list_tmp.c_str());
             DeleteFileW(list_tmp.c_str());
             goto rollback;
         }
         for (auto& s : steps) {
-            if (s.had_old_fresh)
+            if (s.had_old_fresh) {
+                sc_clear_readonly(s.fresh_old.c_str());
                 DeleteFileW(s.fresh_old.c_str());
+            }
         }
     }
     sc_update_unlock(lock);
@@ -794,15 +827,22 @@ bool apply_pack(const std::wstring& root, const Pack& p, std::string& err, int* 
 rollback:
     for (auto& s : steps) {
         // BUG-1763: never DeleteFileW(s.target) before restoring s.old; only delete newly created targets
-        if (s.moved_old)
+        if (s.moved_old) {
+            sc_clear_readonly(s.target.c_str());
             MoveFileExW(s.old.c_str(), s.target.c_str(), MOVEFILE_REPLACE_EXISTING);
-        else if (s.placed)
+        } else if (s.placed) {
+            sc_clear_readonly(s.target.c_str());
             DeleteFileW(s.target.c_str());
+        }
         // BUG-1792 (CORE-09): roll back any promoted .new files and restore pre-existing .new backups
-        if (s.had_old_fresh)
+        if (s.had_old_fresh) {
+            sc_clear_readonly(s.fresh.c_str());
             MoveFileExW(s.fresh_old.c_str(), s.fresh.c_str(), MOVEFILE_REPLACE_EXISTING);
-        else if (s.promoted_fresh)
+        } else if (s.promoted_fresh) {
+            sc_clear_readonly(s.fresh.c_str());
             DeleteFileW(s.fresh.c_str());
+        }
+        sc_clear_readonly(s.staged.c_str());
         DeleteFileW(s.staged.c_str());
         s.deferred = false;
     }
@@ -879,8 +919,10 @@ static void cleanup_old_unlocked(const std::wstring& root)
                 ours = n.size() > 4 && _wcsicmp(n.c_str() + n.size() - 4, L".old") == 0;
             else if (!ours)
                 ours = own_legacy_backup(dir, n, _wcsicmp(n.c_str(), L"steam_api.dll.old") == 0 && is_loader(p));
-            if (ours)
+            if (ours) {
+                sc_clear_readonly(p.c_str());
                 DeleteFileW(p.c_str()); // still loaded: removed next time
+            }
         } while (FindNextFileW(h, &fd));
         FindClose(h);
     }

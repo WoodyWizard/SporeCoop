@@ -33,12 +33,17 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BASELINE = os.path.join('tools', 'ratchet_baseline.json')
 
-GUARD_NAME = re.compile(r'^(g_in_\w+|\w*_applying|\w*_depth|g_inside\w*|\w*_relaying|\w*_guard|\w*_bypass)$')
+GUARD_NAME = re.compile(r'^(g_in_\w+|\w*_applying|\w*_depth|g_inside\w*|\w*_relaying|\w*_guard|\w*_bypass|g_reapplying_\w+)$')
 LIFE_NAME = re.compile(r'^on_(session_\w+|world_(?:change|end|reset|start)|player_join|player_leave|disconnect|disconnected)$')
 LIFE_MACROS = re.compile(r'\b(LIFECYCLE_STATE|SESSION_STATE|WORLD_STATE|LIFECYCLE_HOOK)\s*\(')
 O_CALL = re.compile(r'(?<![\w.>:])o_[A-Za-z]\w*\s*\(')
+CALLGUARD_USE = re.compile(r'\bcallguard::(Hold|Depth)\s+\w+\s*[({]\s*((?:[\w]+::)*(\w+))(\s*\(\s*\))?')
+GUARD_ACCESSOR = re.compile(r'\b(?:bool|int)\s*&\s*(\w+)\s*\(\s*\)\s*\{\s*return\s+(?:[\w]+::)*(\w+)\s*;\s*\}')
 GUARD_MARK = 'not a call guard:'
 LIFE_MARK = 'lifecycle-exempt:'
+# Pre-merge PRB-04 allowlist: g_reapplying_landed is registered on branch pass3/space.
+# Prints a warning while unregistered and becomes a no-op once CALL_GUARD is merged.
+PRE_MERGE_HOLD_ALLOW = {('mods/coop/space_allies.cpp', 'g_reapplying_landed')}
 
 
 # ---------------- source model ----------------
@@ -259,24 +264,103 @@ def held_until(body, m, name):
     return c.start() if c else len(body)
 
 
+def guard_accessors(srcs):
+    """reference-returning guard accessors `int& fn() { return g_var; }`: fn_name -> [(src, var_name)]"""
+    acc = {}
+    for s in srcs:
+        for m in GUARD_ACCESSOR.finditer(s.code):
+            acc.setdefault(m.group(1), []).append((s, m.group(2)))
+    return acc
+
+
+def all_var_defs(srcs):
+    """all namespace-scope scalar/atomic variable definitions: name -> [(src, ns, line)]"""
+    defs = {}
+    for s in srcs:
+        for a, b, ns in s.ns_spans:
+            text = s.code[a:b]
+            for stm in re.finditer(r'[^;]*;', text):
+                st = stm.group(0)
+                if re.search(r'\b(thread_local|extern|typedef|using|return)\b', st) or '(' in st.split('=')[0]:
+                    continue
+                for m in re.finditer(r'\b(?:bool|int|unsigned|long|short|u?int\d+_t|size_t|std::atomic<[^>]+>)\s+(\w+)\s*(?=[;=,\[{])', st):
+                    name = m.group(1)
+                    pos = a + stm.start() + m.start(1)
+                    defs.setdefault(name, []).append((s, ns, s.line_at(pos)))
+    return defs
+
+
 def check_guard(srcs):
-    defs = guard_defs(srcs)
+    all_defs = all_var_defs(srcs)
+    defs = {n: v for n, v in all_defs.items() if GUARD_NAME.match(n)}
     reg = registered_guards(srcs)
+    acc = guard_accessors(srcs)
     names = sorted(defs)
-    if not names:
-        return {}, []
-    set_re = re.compile(r'(?<![\w.>])(?:[\w]+::)*(' + '|'.join(map(re.escape, names)) + r')\s*(?:=\s*(?:true|1)\b|\+\+|\+=)'
-                        r'|\+\+\s*(?:[\w]+::)*(' + '|'.join(map(re.escape, names)) + r')\b'
-                        r'|callguard::(?:Hold|Depth)\s+\w+\s*[({]\s*(?:[\w]+::)*(' + '|'.join(map(re.escape, names)) + r')\b')
+    set_re = (
+        re.compile(r'(?<![\w.>])(?:[\w]+::)*(' + '|'.join(map(re.escape, names)) + r')\s*(?:=\s*(?:true|1)\b|\+\+|\+=)'
+                   r'|\+\+\s*(?:[\w]+::)*(' + '|'.join(map(re.escape, names)) + r')\b'
+                   r'|callguard::(?:Hold|Depth)\s+\w+\s*[({]\s*(?:[\w]+::)*(' + '|'.join(map(re.escape, names)) + r')\b')
+        if names else None
+    )
     found = {}
     detail = []
     for s in srcs:
         for a, b, ns, _ in s.bodies:
             body = s.code[a:b]
+            seen = set()
+            # PRB-04: every callguard::Hold / callguard::Depth target must be registered with
+            # CALL_GUARD / CALL_GUARD_DEPTH regardless of variable name or whether o_Xxx() is in the same body.
+            for m in CALLGUARD_USE.finditer(body):
+                kind, full, var, is_call = m.group(1), m.group(2), m.group(3), bool(m.group(4))
+                line = s.line_at(a + m.start())
+                if GUARD_MARK in s.comment(line):
+                    continue
+                if is_call:
+                    targets = acc.get(var, [])
+                    if targets and any((asrc.rel, avar) in reg for asrc, avar in targets):
+                        continue
+                    target_src, target_ns, target_line, target_var = s, ns, line, var
+                    if targets:
+                        asrc, avar = targets[0]
+                        target_src, target_var = asrc, avar
+                        adefs = [d for d in all_defs.get(avar, []) if d[0] is asrc]
+                        if adefs:
+                            target_ns, target_line = adefs[0][1], adefs[0][2]
+                else:
+                    target_var = var
+                    if '::' in full:
+                        cand = all_defs.get(var, [])
+                        if any((d[0].rel, var) in reg for d in cand) or any(r[1] == var for r in reg):
+                            continue
+                        dsrc, dns, dline = cand[0] if cand else (s, ns, line)
+                    else:
+                        if (s.rel, var) in reg:
+                            continue
+                        mine = [d for d in all_defs.get(var, []) if d[0] is s]
+                        if not mine:
+                            continue  # local variable or parameter, not a namespace-scope guard
+                        dsrc, dns, dline = mine[0]
+                    target_src, target_ns, target_line = dsrc, dns, dline
+                if GUARD_MARK in target_src.comment(target_line) or GUARD_MARK in target_src.comment(target_line - 1):
+                    continue
+                if (target_src.rel, target_var) in PRE_MERGE_HOLD_ALLOW:
+                    print(f'ratchet_lint guard: WARN (pre-merge PRB-04) {s.rel}:{line}: '
+                          f'callguard::{kind} target {target_var} is not yet registered with CALL_GUARD')
+                    seen.add(target_var)
+                    continue
+                if target_var in seen:
+                    continue
+                seen.add(target_var)
+                k = key(target_ns, target_src, target_var)
+                found[k] = found.get(k, 0) + 1
+                detail.append((k, f'{s.rel}:{line}: {target_var} is held by callguard::{kind} but is no '
+                                  f'CALL_GUARD (defined {target_src.rel}:{target_line})'))
+
+            if not set_re:
+                continue
             calls = [m.start() for m in O_CALL.finditer(body)]
             if not calls:
                 continue
-            seen = set()
             for m in set_re.finditer(body):
                 name = m.group(1) or m.group(2) or m.group(3)
                 if name in seen:
@@ -466,6 +550,9 @@ PLANTS = {
                                         'int h_Ev(int x)\n{\n    ++g_hook_depth;\n    int r = o_Ev(x);\n    g_hook_depth--;\n'
                                         '    return r;\n}\n}\n',
                     'ratchet_lint guard: FAIL mods/coop/c2.cpp:6: g_hook_depth'),
+    'guard_hold': ('mods/coop/c3.cpp', 'namespace c3 {\nstatic bool g_custom_reapply = false;\n'
+                                       'void helper()\n{\n    callguard::Hold h(g_custom_reapply);\n}\n}\n',
+                   'ratchet_lint guard: FAIL mods/coop/c3.cpp:5: g_custom_reapply'),
     'lifecycle': ('mods/coop/d.cpp', 'namespace d {\nstatic int g_n;\nvoid on_player_leave(int id)\n{\n    g_n = id;\n}\n}\n',
                   'ratchet_lint lifecycle: FAIL mods/coop/d.cpp:3: d::on_player_leave'),
 }

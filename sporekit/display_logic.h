@@ -147,6 +147,9 @@ inline int64_t timer_sleep_100ns(int64_t wait_ns, bool high_res_timer)
 // ---- Borderless windowed mode logic ----
 // Matches Win32 WS_OVERLAPPEDWINDOW (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX)
 constexpr uint32_t kStyleOverlappedWindow = 0x00CF0000u;
+// Matches Win32 WS_MAXIMIZE (must be cleared in borderless so DWM does not apply maximized frame margins)
+constexpr uint32_t kStyleMaximize = 0x01000000u;
+constexpr uint32_t kStyleBorderlessStripMask = kStyleOverlappedWindow | kStyleMaximize;
 constexpr uint32_t kStylePopup = 0x80000000u;
 // WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE
 constexpr uint32_t kExBorderMask = 0x00020301u;
@@ -163,11 +166,11 @@ struct RectI {
     bool operator!=(const RectI& o) const { return !(*this == o); }
 };
 
-inline uint32_t borderless_style(uint32_t style) { return style & ~kStyleOverlappedWindow; }
+inline uint32_t borderless_style(uint32_t style) { return style & ~kStyleBorderlessStripMask; }
 
 inline uint32_t borderless_exstyle(uint32_t exstyle) { return exstyle & ~kExBorderMask; }
 
-inline bool has_window_borders(uint32_t style) { return (style & kStyleOverlappedWindow) != 0; }
+inline bool has_window_borders(uint32_t style) { return (style & kStyleBorderlessStripMask) != 0; }
 
 inline bool needs_borderless_apply(uint32_t cur_style, const RectI& cur_rect, const RectI& mon_rect)
 {

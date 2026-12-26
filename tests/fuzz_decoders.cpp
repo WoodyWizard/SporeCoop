@@ -60,12 +60,21 @@
 #include "wire/space_trade.h"
 #include "wire/space_ufo.h"
 #include "adventure_logic.h"
+#include "adv_editor_logic.h"
 #include "cell_rivals_logic.h"
 #include "civ_logic.h"
 #include "civ_rivals_logic.h"
 #include "creature_rivals_logic.h"
+#include "dna_own.h"
+#include "find_core.h"
+#include "own_progress_logic.h"
+#include "revive_logic.h"
+#include "settings_core.h"
+#include "space_allies.h"
+#include "space_logic.h"
 #include "tribe_logic.h"
 #include "tribe_rivals_logic.h"
+#include "world_resume.h"
 
 using namespace net;
 
@@ -1228,6 +1237,38 @@ struct RivalsFactionHdr {
     +[](Reader& r) -> bool { creature_rivals_logic::ProgressMsg x; return creature_rivals_logic::read_progress(r, x); },
     +[](Reader& r) -> bool { creature_rivals_logic::DraftApplyMsg x; return creature_rivals_logic::read_draft_apply(r, x); },
     +[](Reader& r) -> bool { creature_rivals_logic::PvpHitMsg x; return creature_rivals_logic::read_pvp_hit(r, x); },
+    // PRB-10: v0.8.12 and core portable wire decoders
+    +[](Reader& r) -> bool {
+        std::vector<uint8_t> d(r.cur(), r.cur() + r.left());
+        r.skip(r.left());
+        std::vector<wire::space_map::City> v;
+        std::vector<spaceallies::CityExtra> ex;
+        return spaceallies::get_cities_v2(d, v, ex);
+    },
+    wire_dec<world_resume::WorldDone>,
+    +[](Reader& r) -> bool { return dna_own::Tail::read(r).has; },
+    +[](Reader& r) -> bool { own_progress::Values v; return own_progress::read_values(r, v); },
+    +[](Reader& r) -> bool { bool a = false; std::vector<own_progress::Player> p; return own_progress::read_table(r, a, p); },
+    +[](Reader& r) -> bool { revive::Verdict v; return revive::read_verdict(r, v); },
+    +[](Reader& r) -> bool { std::vector<revive::Line> l; return revive::read_lines(r, l); },
+    +[](Reader& r) -> bool { settings::Values g; bool s[settings::kCount]{}; bool st = false; return settings::read_msg(r, g, s, st); },
+    +[](Reader& r) -> bool { findx::Colors c; return findx::read_table(r, c); },
+    +[](Reader& r) -> bool { civlogic::GeyserCaptureRow row; return civlogic::read_geyser_capture_row(r, row); },
+    +[](Reader& r) -> bool { civlogic::NpcCommAlertMsg msg; return civlogic::read_npc_comm_alert(r, msg); },
+    +[](Reader& r) -> bool { cell_rivals_logic::CellCarryoverMsg m; return cell_rivals_logic::read_cell_carryover(r, m); },
+    +[](Reader& r) -> bool { int32_t d = 0; return cell_rivals_logic::read_cell_carryover_ack(r, d); },
+    +[](Reader& r) -> bool { adventure::OutcomeFailDetail d; adventure::read_outcome_fail_tail(r, 6u, d); return d.has_reason; },
+    wire_dec<adv_editor_ext::AdventureMeta>,
+    +[](Reader& r) -> bool { adv_editor::OpExtra ex; adv_editor::read_op_extra_tail(r, ex); return ex.has_elevation || ex.clone_src_uid != 0; },
+    +[](Reader& r) -> bool { float e = 0.f; bool h = false; adv_editor::read_preview_elevation_tail(r, e, h); return h; },
+    +[](Reader& r) -> bool {
+        uint8_t n = r.u8();
+        if (!r.ok() || n == 0 || n > wire::adv_editor::kMaxMarkersPerChunk)
+            return false;
+        std::vector<float> el;
+        adv_editor::read_snapshot_elevations_tail(r, n, el);
+        return !el.empty();
+    },
 };
 
 // fuzz_struct with a rule per prefix length instead of one base length (MSG_RES: the head alone is an older host's
@@ -2616,6 +2657,67 @@ static void fuzz_v087_logic(uint64_t seed, int iters)
         },
         [](Writer& w, const cre::PvpHitMsg& m) { cre::write_pvp_hit(w, m); },
         [](Reader& r, cre::PvpHitMsg& out) { return cre::read_pvp_hit(r, out); });
+
+    // PRB-10: Space colony v2 cities and AdvDbpfAsm chunk reassembler
+    {
+        std::vector<std::vector<uint8_t>> city_corpus;
+        for (int i = 0; i < 32; i++) {
+            std::vector<wire::space_map::City> cities;
+            std::vector<spaceallies::CityExtra> extras;
+            int nc = 1 + (int)R.below(4);
+            for (int c = 0; c < nc; c++) {
+                wire::space_map::City ct{};
+                ct.pos[0] = fin(R, -100.f, 100.f);
+                ct.pos[1] = fin(R, -100.f, 100.f);
+                ct.pos[2] = fin(R, -100.f, 100.f);
+                ct.wall = R.u32();
+                ct.name = R.str(16);
+                cities.push_back(ct);
+                spaceallies::CityExtra ex{};
+                for (size_t s = 0; s < spaceallies::kCitySummaryCount; s++)
+                    ex.summary[s] = (uint16_t)R.below(8);
+                int no = (int)R.below(4);
+                for (int o = 0; o < no; o++) {
+                    std::array<uint8_t, spaceallies::kCityOrnamentBytes> orn{};
+                    for (auto& b : orn)
+                        b = R.u8();
+                    ex.ornaments.push_back(orn);
+                }
+                extras.push_back(std::move(ex));
+            }
+            auto blob = spaceallies::put_cities_v2(cities, extras);
+            std::vector<wire::space_map::City> dec_c;
+            std::vector<spaceallies::CityExtra> dec_e;
+            CHECK(spaceallies::get_cities_v2(blob, dec_c, dec_e) && dec_c.size() == cities.size(),
+                  "get_cities_v2 round trip failed");
+            city_corpus.push_back(std::move(blob));
+        }
+        for (int i = 0; i < iters; i++) {
+            auto m = mutate(R, city_corpus[R.below((uint32_t)city_corpus.size())]);
+            std::vector<wire::space_map::City> dec_c;
+            std::vector<spaceallies::CityExtra> dec_e;
+            if (spaceallies::get_cities_v2(m, dec_c, dec_e)) {
+                auto re = spaceallies::put_cities_v2(dec_c, dec_e);
+                std::vector<wire::space_map::City> dec_c2;
+                std::vector<spaceallies::CityExtra> dec_e2;
+                CHECK(spaceallies::get_cities_v2(re, dec_c2, dec_e2), "get_cities_v2 re-decode failed");
+            }
+        }
+        spacelogic::AdvDbpfAsm dbpf_asm;
+        std::vector<uint8_t> done_buf;
+        for (int i = 0; i < iters / 2; i++) {
+            uint32_t sid = R.below(4) ? (1u + R.below(12)) : R.u32();
+            uint32_t gid = R.u32();
+            uint32_t total = R.below(4) ? (1u + R.below(4096)) : R.u32();
+            uint32_t off = R.below(2) ? (R.below(6) * (uint32_t)spacelogic::AdvDbpfAsm::kChunkBytes) : R.u32();
+            size_t len = R.below(spacelogic::AdvDbpfAsm::kChunkBytes + 16);
+            std::vector<uint8_t> chunk(len);
+            for (auto& b : chunk)
+                b = R.u8();
+            uint32_t hash = R.below(2) ? spacelogic::AdvDbpfAsm::fnv1a(chunk.data(), chunk.size()) : R.u32();
+            dbpf_asm.add_chunk(sid, gid, hash, total, off, chunk.data(), chunk.size(), (double)(i % 60), done_buf);
+        }
+    }
 }
 
 #ifdef FUZZ_LIBFUZZER
@@ -2626,7 +2728,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
         return 0;
     std::vector<uint8_t> v(data + 1, data + size);
     Reader r(v.data(), v.size());
-    switch (data[0] % 14) {
+    switch (data[0] % 21) {
     case 0: { Hello x; x.read(r); break; }
     case 1: { Welcome x; x.read(r); break; }
     case 2: { PlayerState x; x.read(r); break; }
@@ -2644,7 +2746,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
         rx.on_packet(v.data(), v.size(), 1000, [](uint8_t, Reader& pr) { std::vector<uint8_t> s(pr.left()); pr.raw(s.data(), s.size()); });
         break;
     }
-    case 12: { // a game module payload (mods/coop/wire): the next byte picks the struct
+    case 12: { // a game module payload (mods/coop/wire + portable logic codecs): the next byte picks the struct
         constexpr size_t n = sizeof kWireDecoders / sizeof kWireDecoders[0];
         if (v.empty())
             break;
@@ -2660,6 +2762,106 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
         library::decode_index(v.data(), v.size(), idx);
         library::decode_list(v.data(), v.size(), lm);
         library::decode_png_msg(v.data(), v.size(), pm);
+        break;
+    }
+    case 14: { // net::diag (MSG_DIAG payloads)
+        if (v.empty())
+            break;
+        Reader rd(v.data() + 1, v.size() - 1);
+        switch (v[0] % 4) {
+        case 0: { net::diag::Mark m; m.read(rd); break; }
+        case 1: { net::diag::ClockAns a; a.read(rd); break; }
+        case 2: { net::diag::ResultMsg m; m.read(rd); break; }
+        case 3: { net::diag::Digest d; d.read(rd); break; }
+        }
+        break;
+    }
+    case 15: { // net::sreport (check_zip + Round state machine)
+        namespace sr = net::sreport;
+        std::string why;
+        sr::check_zip(v.data(), v.size(), &why);
+        sr::Round rd;
+        rd.id = 1;
+        rd.guests.push_back(sr::Guest{1, "g"});
+        rd.on_answer(1, sr::Answer{1, true, (uint32_t)v.size()}, 1.0);
+        for (size_t off = 0; off < v.size(); off += sr::kChunkBytes) {
+            sr::Piece p{};
+            p.round = 1;
+            p.offset = (uint32_t)off;
+            p.n = (uint16_t)std::min<size_t>(sr::kChunkBytes, v.size() - off);
+            p.data = v.data() + off;
+            rd.on_piece(1, p, 2.0);
+        }
+        rd.on_done(1, sr::Done{1, sr::crc32(v.data(), v.size())}, 3.0);
+        break;
+    }
+    case 16: { // misc (lobby table, creation chunk_add, snapshot_time, utf8 helpers)
+        std::vector<LobbyEntry> lob;
+        bool roles = false;
+        Reader rl(v.data(), v.size());
+        read_lobby(rl, lob, roles, true);
+        Reader rt(v.data(), v.size());
+        (void)snapshot_time(rt, v.empty() ? 0 : (v[0] % 64));
+        ChunkRx crx;
+        if (v.size() >= 12) {
+            Reader rc(v.data(), v.size());
+            uint32_t id = rc.u32(), total = rc.u32(), off = rc.u32();
+            chunk_add(crx, id, total, off, rc.cur(), rc.left(), 900, 1u << 16);
+        }
+        std::string s(v.begin(), v.end());
+        (void)utf8::player_name(s);
+        (void)utf8::cut_bytes(s, v.empty() ? 0 : v[0]);
+        (void)utf8::head(s, v.empty() ? 0 : (v[0] & 31));
+        (void)utf8::columns(s);
+        break;
+    }
+    case 17: { // partprops
+        partprops::Part p;
+        if (partprops::parse(v.data(), v.size(), 0x12345678u, p)) {
+            std::vector<partprops::Part> have{p};
+            (void)partprops::nearest(p, have);
+        }
+        break;
+    }
+    case 18: { // Session datagram fuzzing (host or guest)
+        if (v.empty())
+            break;
+        FakeTransport tr;
+        Session s;
+        s.set_transport(&tr);
+        s.clock = fake_clock;
+        s.timeout_ms = 3000;
+        std::string err;
+        bool as_guest = (v[0] & 1) != 0;
+        bool ok = as_guest ? s.join("127.0.0.1", "guest", err) : s.host(kDefaultPort, "host", err);
+        if (ok) {
+            g_clock += 16;
+            Endpoint from{0x0100007F, as_guest ? kDefaultPort : (uint16_t)40001};
+            tr.in.emplace_back(from, std::vector<uint8_t>(v.begin() + 1, v.end()));
+            s.update();
+            s.leave("end");
+        }
+        break;
+    }
+    case 19: { // spaceallies::get_cities_v2
+        std::vector<wire::space_map::City> cities;
+        std::vector<spaceallies::CityExtra> extras;
+        if (spaceallies::get_cities_v2(v, cities, extras)) {
+            auto re = spaceallies::put_cities_v2(cities, extras);
+            std::vector<wire::space_map::City> c2;
+            std::vector<spaceallies::CityExtra> e2;
+            spaceallies::get_cities_v2(re, c2, e2);
+        }
+        break;
+    }
+    case 20: { // spacelogic::AdvDbpfAsm
+        if (v.size() < 20)
+            break;
+        Reader ra(v.data(), v.size());
+        uint32_t sid = ra.u32(), gid = ra.u32(), hash = ra.u32(), total = ra.u32(), off = ra.u32();
+        spacelogic::AdvDbpfAsm dbpf_asm;
+        std::vector<uint8_t> done_buf;
+        dbpf_asm.add_chunk(sid, gid, hash, total, off, ra.cur(), ra.left(), 1.0, done_buf);
         break;
     }
     }

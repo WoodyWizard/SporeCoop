@@ -189,9 +189,17 @@ static void test_borderless_logic()
     st.saved_rect = win_rect;
     CHECK(decide_borderless(st, true, stripped, mon_rect, mon_rect) == BorderlessAction::None);
 
-    // Spore restores borders or resizes window -> maintain_borderless triggers Apply again
+    // Spore restores borders, maximizes, or resizes window -> maintain_borderless triggers Apply again
     CHECK(decide_borderless(st, true, normal_style, mon_rect, mon_rect) == BorderlessAction::Apply);
+    CHECK(decide_borderless(st, true, stripped | kStyleMaximize, mon_rect, mon_rect) == BorderlessAction::Apply);
     CHECK(decide_borderless(st, true, stripped, win_rect, mon_rect) == BorderlessAction::Apply);
+
+    // INF-08: borderless_style must strip WS_MAXIMIZE alongside WS_OVERLAPPEDWINDOW
+    const uint32_t max_style = normal_style | kStyleMaximize;
+    CHECK(has_window_borders(max_style));
+    CHECK(has_window_borders(stripped | kStyleMaximize));
+    CHECK((borderless_style(max_style) & kStyleMaximize) == 0);
+    CHECK(borderless_style(max_style) == stripped);
 
     // Exclusive fullscreen -> never touch window
     st.video_windowed = false;
