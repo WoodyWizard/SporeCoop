@@ -693,7 +693,10 @@ static bool modal_occludes_point(Win modal, int cx, int cy)
 }
 
 // Verified EP1 cWindowManager vtable 0x01440868 slot 0x48 (0x00957D10): IWindow* GetFocus(int context) ret 4.
-// Context 1 holds keyboard focus (used by UTFWin::TextEdit and keyboard-modal dialogs).
+// CORE-05: Context 0 holds keyboard focus (BeginModal sets GetFocus(0) = modal; clicks set GetFocus(0) = child);
+// context 1 holds mouse hover focus (UpdateCursorWindow forces GetFocus(1) into modal's subtree every frame).
+// Return true ONLY when GetFocus(0) is a live native UTFWin::ITextEdit (0xCF428691) inside modal's subtree so
+// non-overlapping OK-only modals (e.g. "Game saved", BUG-0482/BUG-0551) never suppress F9 typing.
 static bool native_modal_holds_focus(Win modal)
 {
     if (!modal || !gamefixes::modal_alive(modal))
@@ -701,13 +704,10 @@ static bool native_modal_holds_focus(Win modal)
     uint8_t* wm = window_manager_raw();
     if (!wm || !skg::readable(wm, 4) || !skg::readable(*(void**)wm, 0x4C))
         return false;
-    Win kb_focus = skg::vcall<Win>(wm, 0x48 / 4, 1);
-    if (kb_focus && window_in_subtree(kb_focus, modal))
-        return true;
-    Win ptr_focus = skg::vcall<Win>(wm, 0x48 / 4, 0);
-    if (ptr_focus && window_in_subtree(ptr_focus, modal)) {
-        // Check if context-0 focus is a native ITextEdit (0xCF428691) inside the modal.
-        if (gamefixes::modal_alive(ptr_focus) && skg::vcall<void*>(ptr_focus, 0x0C / 4, 0xCF428691u) != nullptr)
+    Win kb_focus = skg::vcall<Win>(wm, 0x48 / 4, 0);
+    if (kb_focus && window_in_subtree(kb_focus, modal)) {
+        if (gamefixes::modal_alive(kb_focus) && skg::readable(*(void**)kb_focus, 0x10) &&
+            skg::vcall<void*>(kb_focus, 0x0C / 4, 0xCF428691u) != nullptr)
             return true;
     }
     return false;

@@ -39,6 +39,8 @@ void init(const SkHost* host, SkMod* mod, net::Session* sess, std::function<int(
 // the percentage in force on this game: the host's setting (auto: by the session's players); 100 on a guest, alone,
 // with the switch off
 int percent_now();
+// SGA-21: true when the core.party_tuning fix switch is enabled on this game (works on both Host and Guests).
+bool tuning_enabled();
 
 // host: a player's hit on an NPC (an NPC victim, a player's attacker): the damage to apply
 float player_hits_npc(float damage);

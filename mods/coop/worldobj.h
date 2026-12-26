@@ -81,6 +81,10 @@ void for_each_body(void (*row)(const char* key, const net::Vec3& p, void* u), vo
 // BUG-0617 (census): where a food bundle (noun 0x18C431C) is: "ground" (the bundle manager's ground container),
 // "carried" (a creature's or citizen's own container: *carrier set), "held" (another container: a food mat's ...)
 const char* bundle_holder(void* bundle, void** carrier);
+// CORE-01: callback hook so relocating an existing Tribe tool shack also syncs cTribe::mToolLayout
+// (+0x3B4/+0x404) without duplicating MinHooks or evicting occupied layout slots.
+using ToolLayoutSyncFn = bool (*)(void* tool, const net::Vec3& pos);
+void set_tool_layout_sync_fn(ToolLayoutSyncFn fn);
 #endif
 
 } // namespace wobj

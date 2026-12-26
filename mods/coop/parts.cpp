@@ -416,6 +416,9 @@ static void host_tick(double now)
 
 static void guest_tick(double now)
 {
+    // CORE-11: skip syncing Host parts in non-Rivals Own Progress (matching apply_cell_carryover_task).
+    if (!should_sync_guest_creature_parts(creature_rivals::block_shared_parts(), own_progress::active()))
+        return;
     uint32_t world = C.world ? C.world() : 0;
     if (!g_have_set || !world || world != g_host_world || !C.guest_in_host_world || !C.guest_in_host_world())
         return;
@@ -590,18 +593,34 @@ constexpr uintptr_t kCollectableClearNewFlagsVA = 0x005942E0u;
 static bool g_cell_carry_valid = false;
 static bool g_cell_carry_own_mode = false;
 static uint32_t g_cell_carry_mask = 0;
+static uint32_t g_cell_carry_world = 0;
 static int g_cell_carry_dna = 0;
 static uint32_t g_cell_carry_applied_epoch = 0;
 static bool g_cell_carry_queued = false;
+
+static void clear_cell_carryover()
+{
+    g_cell_carry_valid = false;
+    g_cell_carry_own_mode = false;
+    g_cell_carry_mask = 0;
+    g_cell_carry_world = 0;
+    g_cell_carry_dna = 0;
+}
+
+LIFECYCLE_HOOK("parts.cell_carry_world", lifecycle::kWorldChange, 0,
+               [](const lifecycle::Ctx& ctx) {
+                   // CORE-11: clear pending Cell->Creature carryover on switch to Tribe(2)/Civ(3)/Space(4),
+                   // while keeping it across kCell(0) -> kEditor -> kLoad(-1) -> kCreature(1) graduation.
+                   if (ctx.to_stage >= 2)
+                       clear_cell_carryover();
+               },
+               false);
 
 void snapshot_cell_transition()
 {
     if (cellsync::rivals_active()) {
         // Cell Rivals uses its own Host-authoritative CellCarryoverLedger (including post-Cell Winner Draft).
-        g_cell_carry_valid = false;
-        g_cell_carry_own_mode = false;
-        g_cell_carry_mask = 0;
-        g_cell_carry_dna = 0;
+        clear_cell_carryover();
         return;
     }
     if (!is_guest() || game::mode_id() != modes::kCell)
@@ -610,6 +629,7 @@ void snapshot_cell_transition()
     if (!st)
         return;
     g_cell_carry_mask = cell_mask(st);
+    g_cell_carry_world = C.world ? C.world() : 0;
     g_cell_carry_dna = cell_carryover_dna(cellsync::editor_budget());
     g_cell_carry_own_mode = own_progress::active();
     g_cell_carry_valid = true;
@@ -619,10 +639,16 @@ static void apply_cell_carryover_task(void*)
 {
     g_cell_carry_queued = false;
     if (cellsync::rivals_active()) {
-        g_cell_carry_valid = false;
+        clear_cell_carryover();
         return;
     }
-    if (!g_cell_carry_valid || !is_guest() || game::mode_id() != modes::kCreature || !game::avatar())
+    const uint32_t cur_mode = game::mode_id();
+    const uint32_t cur_world = C.world ? C.world() : 0;
+    if (should_clear_cell_carryover(cur_mode, g_cell_carry_world, cur_world)) {
+        clear_cell_carryover();
+        return;
+    }
+    if (!g_cell_carry_valid || !is_guest() || cur_mode != modes::kCreature || !game::avatar())
         return;
     void* items = C.items ? C.items() : nullptr;
     if (!items || !a_IsUnlocked || !a_UnlockPart)
@@ -765,9 +791,15 @@ std::string cell_debug(const std::vector<std::string>& a)
 
 void tick(double now)
 {
-    if (C.sess && game::mode_id() == modes::kCell)
+    const uint32_t mode = game::mode_id();
+    if (g_cell_carry_valid) {
+        const uint32_t cur_world = C.world ? C.world() : 0;
+        if (should_clear_cell_carryover(mode, g_cell_carry_world, cur_world))
+            clear_cell_carryover();
+    }
+    if (C.sess && mode == modes::kCell)
         cell_tick(now); // BUG-0467
-    if (C.sess && is_guest() && game::mode_id() == modes::kCreature && game::avatar() &&
+    if (C.sess && is_guest() && mode == modes::kCreature && game::avatar() &&
         g_cell_carry_valid && !g_cell_carry_queued &&
         (!g_cell_carry_own_mode || own_progress::guest_synced() || !own_progress::active())) {
         if (C.items && C.items()) {
@@ -777,7 +809,7 @@ void tick(double now)
     }
     if (!g_fix || !C.sess || !a_IsUnlocked || !a_UnlockPart)
         return;
-    if (game::mode_id() != modes::kCreature || !game::avatar() || now - g_last_poll < kPoll)
+    if (mode != modes::kCreature || !game::avatar() || now - g_last_poll < kPoll)
         return;
     if (creature_rivals::block_shared_parts()) // WP-R3 (BUG-1547): each rival keeps own collected parts
         return;
@@ -903,10 +935,7 @@ void on_session_end()
     g_cell_have = false;
     memset(g_cell_tries, 0, sizeof g_cell_tries);
     g_cell_last_full = g_cell_last_poll = g_cell_last_tx = -100;
-    g_cell_carry_valid = false;
-    g_cell_carry_own_mode = false;
-    g_cell_carry_mask = 0;
-    g_cell_carry_dna = 0;
+    clear_cell_carryover();
     g_cell_carry_applied_epoch = 0;
 }
 LIFECYCLE_HOOK("parts.session", lifecycle::kSessionEnd, -80, [](const lifecycle::Ctx&) { on_session_end(); }, true); // C2 (BUG-1141): end_session

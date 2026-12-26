@@ -448,6 +448,41 @@ static void test_cell_creature_twins_and_wobj_helpers()
     CHECK(wobj::pick_fruit_drop_slot(0b0000u, 0b1111u, regrow) == 0 && !regrow);
     CHECK(wobj::pick_fruit_drop_slot(0b1111u, 0b1111u, regrow) == 0 && regrow);
     CHECK(wobj::pick_fruit_drop_slot(0b0001u, 0u, regrow) == 0 && regrow);
+
+    // CORE-07: ephemeral->orig ownership & save-key delegation for 0x7B vehicles/buildings and 0x7C line creatures
+    CHECK(creations::is_local_or_host_owner(0, 1, true));
+    CHECK(creations::is_local_or_host_owner(1, 1, true));
+    CHECK(!creations::is_local_or_host_owner(2, 1, true));
+    CHECK(!creations::is_local_or_host_owner(1, 0, true));
+    CHECK(creations::is_local_or_host_owner(0, 0, false));
+    CHECK(!creations::is_local_or_host_owner(1, 1, false));
+    CHECK(creations::should_delegate_save_key_to_line(0x7B000001u, 0x2B978C46u, true));  // 0x7B creature
+    CHECK(creations::should_delegate_save_key_to_line(0x7B000002u, 0x24682294u, true));  // 0x7B vehicle
+    CHECK(creations::should_delegate_save_key_to_line(0x7B000003u, 0x2399BE55u, true));  // 0x7B building
+    CHECK(creations::should_delegate_save_key_to_line(0x7C000004u, 0x2B978C46u, true));  // 0x7C line creature
+    CHECK(!creations::should_delegate_save_key_to_line(0x7B000002u, 0x24682294u, false));
+    CHECK(!creations::should_delegate_save_key_to_line(0x7D000005u, 0x24682294u, true));
+    CHECK(!creations::should_delegate_save_key_to_line(0x7A000006u, 0x2B978C46u, true));
+
+    // CORE-11: Guest Creature parts sync gating in Own Progress + Cell->Creature carryover world-switch hygiene
+    CHECK(parts::should_sync_guest_creature_parts(false, false));
+    CHECK(!parts::should_sync_guest_creature_parts(true, false));
+    CHECK(!parts::should_sync_guest_creature_parts(false, true));
+    CHECK(!parts::should_sync_guest_creature_parts(true, true));
+    // Preserve across Cell -> Editor -> Load -> Creature (same world)
+    CHECK(!parts::should_clear_cell_carryover(0x01654C00u, 0x1111u, 0x1111u)); // kCell
+    CHECK(!parts::should_clear_cell_carryover(0x00DBDBA1u, 0x1111u, 0x1111u)); // kEditor
+    CHECK(!parts::should_clear_cell_carryover(0x00DBDBA0u, 0x1111u, 0x1111u)); // kEdit
+    CHECK(!parts::should_clear_cell_carryover(0x01654C10u, 0x1111u, 0u));      // kLoad
+    CHECK(!parts::should_clear_cell_carryover(0x01654C01u, 0x1111u, 0x1111u)); // kCreature same world
+    CHECK(!parts::should_clear_cell_carryover(0x01654C01u, 0x1111u, 0u));      // kCreature world unknown yet
+    // Clear on Menu / Tribe / Civ / Space / Scenario or different Creature world
+    CHECK(parts::should_clear_cell_carryover(0x01654C01u, 0x1111u, 0x2222u));  // kCreature different world
+    CHECK(parts::should_clear_cell_carryover(0x01654C07u, 0x1111u, 0u));       // kMenu
+    CHECK(parts::should_clear_cell_carryover(0x01654C02u, 0x1111u, 0x1111u));  // kTribe
+    CHECK(parts::should_clear_cell_carryover(0x01654C04u, 0x1111u, 0x1111u));  // kCiv
+    CHECK(parts::should_clear_cell_carryover(0x01654C05u, 0x1111u, 0x1111u));  // kSpace
+    CHECK(parts::should_clear_cell_carryover(0x01654C06u, 0x1111u, 0x1111u));  // kScenario
 }
 
 int main()

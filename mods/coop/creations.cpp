@@ -34,7 +34,8 @@ const KindInfo kInfo[kKinds] = {
     {"cell", 0x3D97A8E4, 0x40616200},     // cll
     {"ufo", 0x476A98C7, 0x40656200},      // ufo
 };
-constexpr uint32_t kEditorSavesArea = 0x11AC199;
+constexpr uint32_t kEditorSavesArea = 0x011AC199u;
+constexpr uint32_t kPollinationArea = 0x011AC19Cu; // retail EP1 CaptainProps_Save (0x005BF266) fallback DB
 constexpr int kPrioSlotCache = 500; // below EditorSaves (1000): fills missing host species/designs without shadowing local creations
 constexpr int kPrioPlayer = 1000, kPrioWorld = 2000; // EditorSaves is 1000; the list is searched highest first
 // MSG_CREATION kinds after the player creations (older versions drop kind >= kKinds): a species of
@@ -311,10 +312,143 @@ Key ephemeral_orig(const Key& k)
         return {it->second, k.type, k.group};
     }
     for (const auto& [ok, ap] : g_applied) {
+        if (!is_local_or_host_owner(ok.first, C.sess ? C.sess->my_id() : 0u, C.sess != nullptr))
+            continue;
         if (ap.key.instance == k.instance && ap.orig.instance && !is_ephemeral_instance(ap.orig.instance))
             return {ap.orig.instance, ap.orig.type ? ap.orig.type : k.type, ap.orig.group ? ap.orig.group : k.group};
     }
     return {};
+}
+
+// CORE-06: Read a single DBPF record directly from a known package file path (bypassing RM FindRecord,
+// which can be shadowed by Host's kPrioWorld=2000 \SporeCoop\ packages).
+static bool read_record_from_package_file(const std::wstring& path, const Key& rk, std::vector<uint8_t>& out,
+                                          size_t max_bytes = (256u << 10))
+{
+    out.clear();
+    if (path.empty())
+        return false;
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0,
+                           nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return false;
+    std::vector<uint8_t> hdr, idx, raw;
+    dbpf::IndexInfo info;
+    std::vector<dbpf::Entry> all;
+    bool ok = read_file_at(f, 0, 96, hdr) && dbpf::index_info(hdr.data(), hdr.size(), info) && info.size < (64u << 20) &&
+              read_file_at(f, info.offset, info.size, idx) && dbpf::parse_index(idx.data(), idx.size(), info, all);
+    bool found = false;
+    if (ok) {
+        for (const auto& e : all) {
+            if (e.key.instance == rk.instance && e.key.type == rk.type && e.key.group == rk.group &&
+                e.size <= max_bytes && read_file_at(f, e.offset, e.size, raw) && dbpf::decode(e, raw.data(), out) &&
+                !out.empty()) {
+                found = true;
+                break;
+            }
+        }
+    }
+    CloseHandle(f);
+    return found;
+}
+
+static bool package_file_has_creation(const std::wstring& path, const Key& k)
+{
+    if (path.empty() || !k.instance)
+        return false;
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0,
+                           nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return false;
+    std::vector<uint8_t> hdr, idx;
+    dbpf::IndexInfo info;
+    std::vector<dbpf::Entry> all;
+    bool ok = read_file_at(f, 0, 96, hdr) && dbpf::index_info(hdr.data(), hdr.size(), info) && info.size < (64u << 20) &&
+              read_file_at(f, info.offset, info.size, idx) && dbpf::parse_index(idx.data(), idx.size(), info, all);
+    bool found = false;
+    const uint32_t pg = captain::prop_group(k.group);
+    if (ok) {
+        for (const auto& e : all) {
+            if (e.key.instance != k.instance)
+                continue;
+            const bool model_match =
+                (e.key.group == k.group && (e.key.type == kBem || e.key.type == k.type || e.key.type == kMeta));
+            const bool prop_match = (e.key.type == captain::kPropType && e.key.group == pg);
+            if (model_match || prop_match) {
+                found = true;
+                break;
+            }
+        }
+    }
+    CloseHandle(f);
+    return found;
+}
+
+// CORE-06: Locate the real owning database (EditorSaves 0x011AC199 or Pollination 0x011AC19C) for a local
+// creation directly, without calling RM FindRecord (which hits Host's kPrioWorld=2000 \SporeCoop\ package).
+void* find_own_creation_db(const Key& real)
+{
+    if (!real.instance || !a_GetDb)
+        return nullptr;
+    const uint32_t pg = captain::prop_group(real.group);
+    if (void* es_db = cdecl_call<void*>(a_GetDb, kEditorSavesArea)) {
+        if (g_es_ok &&
+            (g_es.find({real.instance, kBem, real.group}) || g_es.find({real.instance, real.type, real.group}) ||
+             g_es.find({real.instance, kMeta, real.group}) || g_es.find({real.instance, captain::kPropType, pg})))
+            return es_db;
+        std::wstring es_path;
+        if (file_location(es_db, es_path) && package_file_has_creation(es_path, real))
+            return es_db;
+    }
+    if (void* pol_db = cdecl_call<void*>(a_GetDb, kPollinationArea)) {
+        std::wstring pol_path;
+        if (file_location(pol_db, pol_path) && package_file_has_creation(pol_path, real))
+            return pol_db;
+    }
+    return nullptr;
+}
+
+void invalidate_editor_saves_cache() { g_opts_read = -100; }
+
+// CORE-06: Read a local creature/captain's .prop record ({instance, 0x00B1B104, prop_group}) directly from
+// EditorSaves.package on disk FIRST (never stale 10 s g_es RAM cache, never Host's \SporeCoop\ packages),
+// falling back to g_es only if the EditorSaves file location cannot be queried, then Pollination.package,
+// and strip kPropNewer.
+bool read_own_captain_prop(const Key& real, std::vector<uint8_t>& clean_out)
+{
+    clean_out.clear();
+    if (!real.instance || !captain::is_creature(real.type, real.group))
+        return false;
+    const Key pk{real.instance, captain::kPropType, captain::prop_group(real.group)};
+    std::vector<uint8_t> raw;
+    bool es_loc_ok = false;
+    if (a_GetDb) {
+        if (void* es_db = cdecl_call<void*>(a_GetDb, kEditorSavesArea)) {
+            std::wstring es_path;
+            if (file_location(es_db, es_path)) {
+                es_loc_ok = true;
+                read_record_from_package_file(es_path, pk, raw);
+            }
+        }
+    }
+    if (raw.empty() && !es_loc_ok && !g_es_path.empty()) {
+        es_loc_ok = true;
+        read_record_from_package_file(g_es_path, pk, raw);
+    }
+    if (raw.empty() && !es_loc_ok && g_es_ok) {
+        if (const dbpf::Entry* pe = g_es.find(pk); pe && pe->size <= (256u << 10))
+            g_es.read(*pe, raw);
+    }
+    if (raw.empty() && a_GetDb) {
+        if (void* pol_db = cdecl_call<void*>(a_GetDb, kPollinationArea)) {
+            std::wstring pol_path;
+            if (file_location(pol_db, pol_path))
+                read_record_from_package_file(pol_path, pk, raw);
+        }
+    }
+    if (raw.empty())
+        return false;
+    return captain::strip_prop(raw, captain::kPropNewer, clean_out) && !clean_out.empty();
 }
 
 // Patch big-endian self-instance ID at +0x14..+0x17 of pollen_metadata (0x030BDEE3) when remapping an instance.
@@ -1915,6 +2049,23 @@ bool make_bundle(Kind k, const Key& key, Bundle& b)
         if (!record_db_location(key, loc) || !is_base_game_package(loc))
             records_from_game(key, b.recs);
     }
+    // CORE-06: include the captain's .prop record ({instance, 0x00B1B104, prop_group}, with kPropNewer stripped)
+    // from EditorSaves/Pollination so 0x7C shadow packages preserve captain rank/XP/stats/gear.
+    if (k == kCreature) {
+        const uint32_t pg = captain::prop_group(kInfo[k].group);
+        bool has_prop = false;
+        for (const auto& r : b.recs) {
+            if (r.key.instance == key.instance && r.key.type == captain::kPropType && r.key.group == pg) {
+                has_prop = true;
+                break;
+            }
+        }
+        if (!has_prop) {
+            std::vector<uint8_t> clean_prop;
+            if (read_own_captain_prop({key.instance, kInfo[k].type, kInfo[k].group}, clean_prop))
+                b.recs.push_back({{key.instance, captain::kPropType, pg}, std::move(clean_prop)});
+        }
+    }
     bool model = has_bem() || has_xml_model(); // pictures alone are no creation
     if (!model && g_meta_only_fix && !b.recs.empty()) { // BUG-0802: metadata without its model
         std::vector<dbpf::Record> found;
@@ -2677,14 +2828,21 @@ static void apply(uint8_t owner, Kind k, uint32_t id, const std::vector<uint8_t>
             } else if (owner == 0 && C.sess && C.sess->role() == net::Role::Client) {
                 WorldPkg& wp = g_world_pkgs[{(uint8_t)k, b.key.instance}];
                 if (wp.id != id) {
+                    // CORE-06: never put captain .prop into kPrioWorld=2000 world package (it would shadow Guest's
+                    // own EditorSaves .prop at priority 1000; Host captain .prop uses kKindHostProps at prio 500).
+                    std::vector<dbpf::Record> world_recs;
+                    world_recs.reserve(b.recs.size());
+                    for (const auto& r : b.recs)
+                        if (r.key.type != captain::kPropType)
+                            world_recs.push_back(r);
                     std::wstring path = g_dir + L"\\world_" + std::to_wstring(k) + L"_" + std::to_wstring(id) + L".package";
-                    if (void* wdb = package_for(path, b.recs, kPrioWorld)) {
+                    if (void* wdb = package_for(path, world_recs, kPrioWorld)) {
                         if (wp.db && wp.db != wdb) {
                             drop_package(wp.db);
                             g_world_swaps++;
                         }
                         wp = {id, wdb};
-                        record_slot_cache("world_" + std::to_string(k) + "_" + hex8(b.key.instance) + ".package", b.recs);
+                        record_slot_cache("world_" + std::to_string(k) + "_" + hex8(b.key.instance) + ".package", world_recs);
                     }
                 }
             }
@@ -2696,7 +2854,9 @@ static void apply(uint8_t owner, Kind k, uint32_t id, const std::vector<uint8_t>
                 return;
             }
             use.instance = inst;
-            note_ephemeral_orig(inst, b.key);
+            // CORE-07: only map local/Host world keys into g_ephemeral_orig, never remote peers' private EditorSaves IDs.
+            if (is_local_or_host_owner(owner, C.sess ? C.sess->my_id() : 0u, C.sess != nullptr))
+                note_ephemeral_orig(inst, b.key);
         }
     } else if (b.key.instance) {
         // Empty-records bundle (premade or guest playing host's world species).
@@ -4889,15 +5049,15 @@ static void ufo_save_end()
     g_ufo_saving = false;
 }
 
-// Audit #303 #1 & #280 VA-P1-01: strip any session-ephemeral (0x7A/0x7B/0x7C/0x7D) key from .spo save streams.
-// Species-line 0x7B creature keys are delegated to species_line::save_key_filter so Tribe/Civ saves substitute
-// the world's species rather than a peer's local instance ID.
+// Audit #303 #1, #280 VA-P1-01 & CORE-07: strip any session-ephemeral (0x7A/0x7B/0x7C/0x7D) key from .spo save
+// streams. Delegate species-line keys (0x7B creatures/vehicles/buildings and 0x7C line creatures) to
+// species_line::save_key_filter and civ_own_designs::save_key_filter so saves substitute the world's species/culture
+// design rather than a remote peer's private EditorSaves ID.
 static bool creations_save_key_filter(uint32_t k[3])
 {
     if (!k[0] || !is_ephemeral_instance(k[0]))
         return false;
-    if (k[1] == kInfo[kCreature].type && (k[0] & 0xFF000000u) == 0x7B000000u &&
-        species::is_line_key({k[0], k[1], k[2]}))
+    if (should_delegate_save_key_to_line(k[0], k[1], species::is_line_key({k[0], k[1], k[2]})))
         return false;
     Key orig = ephemeral_orig({k[0], k[1], k[2]});
     if (!orig.instance || is_ephemeral_instance(orig.instance)) {
@@ -6252,6 +6412,23 @@ bool line_pack(const Key& own, std::vector<uint8_t>& out, uint32_t& content)
     bool model = has_model();
     if (!model) // (never a creation without its model, BUG-0802)
         return false;
+    // CORE-06: pack the captain's .prop record ({instance, 0x00B1B104, prop_group}, kPropNewer stripped)
+    // directly from EditorSaves/Pollination so 0x7B shadow packages preserve captain rank/XP/stats/gear.
+    if (captain::is_creature(own.type, own.group)) {
+        const uint32_t pg = captain::prop_group(own.group);
+        bool has_prop = false;
+        for (const auto& r : b.recs) {
+            if (r.key.instance == own.instance && r.key.type == captain::kPropType && r.key.group == pg) {
+                has_prop = true;
+                break;
+            }
+        }
+        if (!has_prop) {
+            std::vector<uint8_t> clean_prop;
+            if (read_own_captain_prop(own, clean_prop))
+                b.recs.push_back({{own.instance, captain::kPropType, pg}, std::move(clean_prop)});
+        }
+    }
     out = pack(b);
     content = line_hash(b);
     g_line_packed++;
@@ -6264,7 +6441,7 @@ uint32_t line_content(const std::vector<uint8_t>& bundle)
     return unpack(bundle, b) && !b.recs.empty() ? line_hash(b) : 0;
 }
 
-Key line_register(const std::vector<uint8_t>& bundle, uint32_t shared, const std::string& whose)
+Key line_register(const std::vector<uint8_t>& bundle, uint32_t shared, const std::string& whose, bool local_own)
 {
     Bundle b;
     if (!unpack(bundle, b) || b.recs.empty() || !find_paths()) {
@@ -6290,10 +6467,16 @@ Key line_register(const std::vector<uint8_t>& bundle, uint32_t shared, const std
     for (auto& r : b.recs) {
         if (r.key.instance != b.key.instance || r.key.group == kPartDescGroup)
             continue;
-        recs.push_back(r);
-        dbpf::Record& n = recs.back();
+        dbpf::Record n = r;
         n.key.instance = shared;
+        if (n.key.type == captain::kPropType) {
+            std::vector<uint8_t> clean;
+            if (!captain::is_prop_key(n.key.type, n.key.group) || !captain::strip_prop(r.data, captain::kPropNewer, clean))
+                continue;
+            n.data.swap(clean);
+        }
         patch_meta_instance(n, b.key.instance, shared);
+        recs.push_back(std::move(n));
     }
     if (recs.empty()) {
         g_line_refused++;
@@ -6308,7 +6491,9 @@ Key line_register(const std::vector<uint8_t>& bundle, uint32_t shared, const std
     }
     g_line_pkgs[shared] = db;
     g_line_orig_to_shared[((uint64_t)b.key.group << 32) | b.key.instance] = shared;
-    note_ephemeral_orig(shared, b.key);
+    // CORE-07: only record ephemeral->orig for local shadowed own creations (e.g. own_captain), never remote peers.
+    if (local_own)
+        note_ephemeral_orig(shared, b.key);
     g_line_registered++;
     {
         std::string lname, lauthor;

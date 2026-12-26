@@ -375,8 +375,10 @@ static void out_write_host()
 }
 static void emp_culture_save_start();
 static void emp_culture_save_end();
-static void emp_culture_session_end();
+static void emp_culture_restore_live();
+static void emp_culture_clear_state();
 static void civ_apply_cancel();
+static void oo_apply_cancel();
 static void save_start()
 {
     emp_culture_save_start();
@@ -397,27 +399,39 @@ static void save_end()
         memcpy(g_out.prof + kProfModel, g_save_keep, 12);
 }
 
+// CORE-15: restore live process-persistent cSpeciesProfile+0x510 and cEmpire+0x108 ephemeral 0x7D keys back
+// to Host's raw keys before order-0 WORLD_STATE clears the restore maps (or on session end).
+static void restore_live_ephemeral_keys()
+{
+    if (g_save_swapped) {
+        // While g_save_swapped is true, cSpeciesProfile+0x510 already holds g_out.host_model.
+        g_save_swapped = false;
+    } else if (out_ours_now() && !IsBadWritePtr(g_out.prof + kProfModel, 12)) {
+        out_write_host();
+        g_out_restored++;
+    }
+    emp_culture_restore_live();
+}
+
+LIFECYCLE_HOOK("designs.world_restore", lifecycle::kWorldChange, -10,
+               [](const lifecycle::Ctx&) { restore_live_ephemeral_keys(); }, true);
+
 // lifecycle-exempt: writes the game's tribe profile (the host's model key back), called by wsync::on_session_end
 void on_session_end()
 {
     // the guest plays on alone in its copy of the host's world: its later saves name the host's keys (the profile
     // keeps the look it has; the remapped package of ours stays registered for this process, creations.cpp)
-    if (g_save_swapped)
-        save_end();
     civ_apply_cancel();
-    emp_culture_session_end();
-    if (out_ours_now()) {
-        out_write_host();
-        g_out_restored++;
-    }
+    oo_apply_cancel();
+    restore_live_ephemeral_keys();
+    emp_culture_clear_state();
     g_out = Applied{};
     g_out_wait_key = 0;
 }
 static void out_reset()
 {
-    // BUG-1748: never leave g_save_swapped latched across a world reset
-    if (g_save_swapped)
-        save_end();
+    // Pure mod state only (CORE-15: live profile/empire restoration runs in designs.world_restore at order -10).
+    g_save_swapped = false;
     g_out = Applied{};
     g_out_wait_key = 0;
     g_out_wait_since = -1;
@@ -622,10 +636,14 @@ static void emp_culture_save_end()
     g_emp_save_prev.clear();
 }
 
-static void emp_culture_session_end()
+static void emp_culture_restore_live()
 {
-    if (g_emp_save_swapped)
-        emp_culture_save_end();
+    if (g_emp_save_swapped) {
+        // While g_emp_save_swapped is true, cEmpire+0x108 already holds g_emp_culture_orig.
+        g_emp_save_swapped = false;
+        g_emp_save_prev.clear();
+        return;
+    }
     void* emp = player_empire();
     if (emp && emp == g_emp_culture_emp) {
         for (const auto& [did, set_k] : g_emp_culture_set) {
@@ -633,18 +651,24 @@ static void emp_culture_session_end()
             if (oit == g_emp_culture_orig.end())
                 continue;
             uint32_t* slot = find_design_mut_at(emp, kEmpireCulture, did);
-            if (slot && slot[0] == set_k[0] && slot[1] == set_k[1] && slot[2] == set_k[2]) {
+            if (slot && !IsBadWritePtr(slot, 12) && slot[0] == set_k[0] && slot[1] == set_k[1] &&
+                slot[2] == set_k[2]) {
                 slot[0] = oit->second[0];
                 slot[1] = oit->second[1];
                 slot[2] = oit->second[2];
             }
         }
     }
+}
+
+static void emp_culture_clear_state()
+{
     g_emp_culture_emp = nullptr;
     g_emp_culture_orig.clear();
     g_emp_culture_set.clear();
     g_space_guest_own.clear();
     g_emp_save_prev.clear();
+    g_emp_save_swapped = false;
     g_host_culture.clear();
     g_host_inst_raw.clear();
 }
@@ -655,6 +679,36 @@ static int space_empire_culture_sync(const std::vector<Val>& want, bool apply)
     uintptr_t pick = sym("Simulator::cCultureSet::PickCreation");
     if (!emp || !pick || g_emp_save_swapped)
         return 0;
+    // CORE-10: dry-run probe (apply == false, called synchronously in Present) MUST be strictly read-only:
+    // zero map mutations, zero creations::host_design/ensure_model DBPF writes, zero species::set_design calls.
+    if (!apply) {
+        int n = 0;
+        const bool same_emp = (g_emp_culture_emp == emp);
+        for (const auto& w : want) {
+            if (!w.v[0])
+                continue;
+            if (!same_emp) {
+                n++;
+                continue;
+            }
+            std::array<uint32_t, 3> expect = {w.v[0], w.v[1], w.v[2]};
+            auto oit = g_emp_culture_orig.find(w.key);
+            auto sit = g_emp_culture_set.find(w.key);
+            if (oit != g_emp_culture_orig.end() && sit != g_emp_culture_set.end() && oit->second[0] == w.v[0] &&
+                oit->second[1] == w.v[1] && oit->second[2] == w.v[2])
+                expect = sit->second;
+            const uint32_t* cur = find_design_mut_at(emp, kEmpireCulture, w.key);
+            if (cur && cur[0] == expect[0] && cur[1] == expect[1] && cur[2] == expect[2])
+                continue;
+            auto seen_it = g_civ_seen.find(w.key);
+            auto own_it = g_space_guest_own.find(w.key);
+            if (seen_it != g_civ_seen.end() && seen_it->second == w.v[0] && cur && cur[0] != 0 &&
+                own_it != g_space_guest_own.end() && own_it->second == cur[0])
+                continue;
+            n++;
+        }
+        return n;
+    }
     if (g_emp_culture_emp != emp) {
         g_emp_culture_emp = emp;
         g_emp_culture_orig.clear();
@@ -698,8 +752,6 @@ static int space_empire_culture_sync(const std::vector<Val>& want, bool apply)
         }
         g_space_guest_own.erase(w.key);
         n++;
-        if (!apply)
-            continue;
         uint32_t* slot = thiscall<uint32_t*>(pick, (uint8_t*)emp + kEmpireCulture, w.key);
         if (!R(slot, 12))
             continue;
@@ -724,10 +776,10 @@ static int space_empire_culture_sync(const std::vector<Val>& want, bool apply)
 
 static int civ_sync_now(const std::vector<Val>& want, bool apply)
 {
-    if (is_guest() && !want.empty())
+    if (apply && is_guest() && !want.empty())
         g_host_culture = want;
     if (space_rivals_on()) {
-        if (!want.empty())
+        if (apply && !want.empty())
             g_rivals_skipped++;
         return 0;
     }
@@ -736,7 +788,7 @@ static int civ_sync_now(const std::vector<Val>& want, bool apply)
     const bool riv = civ_rivals_on();
     void* civ = nullptr;
     if (riv) {
-        if (!want.empty())
+        if (apply)
             g_rivals_skipped++;
         // In Civ Rivals, guest's player_civ() is swapped to guest's rival nation; apply Host's designs only to Host's
         // original cCivilization (orig_player_civ_ptr()).
@@ -754,7 +806,8 @@ static int civ_sync_now(const std::vector<Val>& want, bool apply)
     for (auto& w : want) {
         const uint32_t* cur = find_design(civ, w.key);
         if (cur && cur[0] == w.v[0] && cur[1] == w.v[1] && cur[2] == w.v[2]) {
-            g_civ_seen[w.key] = w.v[0];
+            if (apply)
+                g_civ_seen[w.key] = w.v[0];
             continue;
         }
         n++;
@@ -862,9 +915,16 @@ static void apply_civ_designs_task(void*)
 
 int civ_sync(const std::vector<Val>& want, bool apply)
 {
+    if (apply && is_guest() && !want.empty())
+        g_host_culture = want;
     const int n = civ_sync_now(want, false);
     if (!apply)
         return n;
+    if (space_rivals_on()) {
+        if (!want.empty())
+            g_rivals_skipped++;
+        return 0;
+    }
     const double now = H ? H->time_seconds() : 0.0;
     const bool veh_due = g_veh_until > now && now - g_veh_at >= 1.0;
     if (n <= 0 && !veh_due)
@@ -920,6 +980,41 @@ static double g_oo_result_at = -100, g_oo_try_at = -100;
 static bool g_oo_held;                        // BUG-1298: the result waits for the next session
 static unsigned g_oo_opened, g_oo_returns, g_oo_skipped, g_oo_cancelled, g_oo_set, g_oo_set_failed, g_oo_offline,
     g_oo_acked, g_oo_resent;
+static bool g_oo_apply_queued = false;        // CORE-10: defer set_tribe_outfit (line_pack + line_register) out of Present
+static uint32_t g_oo_apply_gen = 1;
+static uint32_t g_oo_apply_req_gen = 0;
+static creations::Key g_oo_apply_key{};
+
+static void oo_apply_cancel()
+{
+    ++g_oo_apply_gen;
+    g_oo_apply_key = {};
+}
+
+static void apply_oo_outfit_task(void*)
+{
+    g_oo_apply_queued = false;
+    const uint32_t req_gen = g_oo_apply_req_gen;
+    const creations::Key want = g_oo_apply_key;
+    g_oo_apply_key = {};
+    if (req_gen != g_oo_apply_gen || !want.instance || !(want == g_oo_result))
+        return;
+    const double now = H ? H->time_seconds() : 0.0;
+    if (species::set_tribe_outfit(want)) {
+        g_oo_set++;
+        H->log(M, SK_INFO, "designs: our tribe outfit is %08X: every game dresses our members in it (BUG-1272)",
+               want.instance);
+        coop_core::feed(i18n::tr("your tribe members wear your new outfit (on every game)"));
+        if (g_own_offline_fix)
+            g_oo_sent = want;
+        g_oo_result = {};
+    } else if (now - g_oo_result_at > 30.0 || !is_guest()) { // (its records not readable here: the editor's file)
+        g_oo_set_failed++;
+        H->log(M, SK_WARN, "designs: our outfit %08X could not be shared (BUG-1272)", want.instance);
+        coop_core::feed(i18n::tr("your new outfit could not be shared: your members keep their look"));
+        g_oo_result = {};
+    }
+}
 using EditorReturn_t = void(SK_THISCALL*)(void*);
 static EditorReturn_t o_EditorReturn;
 // BUG-1316 (lab 20261119-111652 tribe_own_outfitter: returns=1 skipped=0, the guest's slot reloaded with its outfit):
@@ -1049,24 +1144,22 @@ void tick(double now)
         return;
     }
     g_oo_held = false;
-    if (species::set_tribe_outfit(g_oo_result)) {
-        g_oo_set++;
-        H->log(M, SK_INFO, "designs: our tribe outfit is %08X: every game dresses our members in it (BUG-1272)",
-               g_oo_result.instance);
-        coop_core::feed(i18n::tr("your tribe members wear your new outfit (on every game)"));
-        if (g_own_offline_fix)
-            g_oo_sent = g_oo_result;
-        g_oo_result = {};
-    } else if (now - g_oo_result_at > 30.0 || !is_guest()) { // (its records not readable here: the editor's file)
-        g_oo_set_failed++;
-        H->log(M, SK_WARN, "designs: our outfit %08X could not be shared (BUG-1272)", g_oo_result.instance);
-        coop_core::feed(i18n::tr("your new outfit could not be shared: your members keep their look"));
-        g_oo_result = {};
+    // CORE-10: defer species::set_tribe_outfit (which calls line_pack + line_register DBPF I/O) out of Present().
+    if (!g_oo_apply_queued) {
+        g_oo_apply_key = g_oo_result;
+        g_oo_apply_req_gen = g_oo_apply_gen;
+        if (H && H->run_outside_frame) {
+            g_oo_apply_queued = true;
+            H->run_outside_frame(apply_oo_outfit_task, nullptr);
+        } else {
+            apply_oo_outfit_task(nullptr);
+        }
     }
 }
 
 static void oo_reset()
 {
+    oo_apply_cancel();
     if (g_own_offline_fix) { // BUG-1298: an open editor stays ours, a result waits for the next session
         if (g_oo_sent.instance && !g_oo_result.instance)
             g_oo_result = g_oo_sent;

@@ -32,6 +32,7 @@ constexpr uint32_t kEp1CityInputHandleMsgVA         = 0x00CF56A0u; // cCityInput
 constexpr uint32_t kEp1ProgressBarTickPauseCountRet = 0x00F18F66u; // cScenarioPlayProgressBar::Tick GetPauseCount(0x4BF38A7) - NOT inflated (Guardrail #1)
 constexpr uint32_t kEp1CommReleaseSelectedVA        = 0x00AEA7D0u; // cCommManager::ReleaseSelected(cCommEvent*) ret 4
 constexpr uint32_t kEp1SpaceTradingDeactivateVA     = 0x01075F20u; // cSPUISpaceTrading::Deactivate() plain ret
+constexpr uint32_t kEp1SetSpeedMultiplierVA         = 0x00B323D0u; // cGameTimeManager::SetSpeedMultiplier(float) ret 4
 
 // P1-02: Complete verified census of non-critical UI Pause(0x04BF38A7) return addresses (call_va + 5) in
 // retail EP1 SporeApp.exe (dc04aee5). Engine-critical 0x04BF38A7 callers (SaveGame 0x00B29A3B, stage

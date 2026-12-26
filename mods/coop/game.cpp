@@ -25,6 +25,11 @@
 #include "bone_rules.h"
 #include "social.h"
 
+namespace modes {
+int cell_scope_enter_guard_reset(bool& in_root_cell);
+void cell_scope_leave_guard_reset(bool in_root_cell, int leaked_cell, bool reset_on);
+} // namespace modes
+
 using namespace skg;
 
 namespace game {
@@ -1642,11 +1647,15 @@ static bool g_call_guard_fix = true;
 COOP_FIX("core.call_guard_reset", "BUG-1047", g_call_guard_fix, "core: a module's call guard (g_applying and the like) left set by a fault the game caught is cleared on the next frame, the module's relay goes on");
 static int live_scope_enter_guard_reset(bool& in_root_live);
 static void live_scope_leave_guard_reset(bool in_root_live, int leaked_live, bool reset_on);
+static bool in_live_frame_scope();
 static void reset_call_guards()
 {
     bool in_root_live = false;
+    bool in_root_cell = false;
     int leaked_live = live_scope_enter_guard_reset(in_root_live);
+    int leaked_cell = modes::cell_scope_enter_guard_reset(in_root_cell);
     callguard::reset(g_call_guard_fix);
+    modes::cell_scope_leave_guard_reset(in_root_cell, leaked_cell, g_call_guard_fix);
     live_scope_leave_guard_reset(in_root_live, leaked_live, g_call_guard_fix);
     // WP-H1 (actor_scope.h): an Actor scope a caught fault unwound past ends here, so a guest is never credited for the
     // host's own acts of the next frames (core.call_guard_reset, as the modules' guards)
@@ -3265,30 +3274,38 @@ int brain_level()
     return skg::vcall<int>(av, 0xD8 / 4);
 }
 
-// BUG-1469: a guest's own lower brain level back after a load of the host's save (the save holds the host's level).
-// Update g_BrainLevel along with cPosseSimulator::mnMaxPosseSize (+0x18), the Tribal evolution button
-// (cCreatureModeStrategy +0xDC and UI controls 0x06455B55 / 0x0652A628 via EP1 0x00D2B6E0), and avatar scale.
+// BUG-1469 / CORE-03: a guest's own lower brain level back after a load of the host's save (the save holds the
+// host's level). Always write g_BrainLevel safely; when called inside Present() (active LiveScope, e.g.
+// own_progress.cpp:676 which immediately schedules schedule_brain_refresh outside frame), skip synchronous UTFWin
+// and scale mutations. When called outside Present() (e.g. world.cpp:2410), update posse size, Tribal evolution
+// button (with prologue byte-sig validation on EP1 0x00D2B6E0), avatar scale, and cCreatureBase::UpdateScale (0x00C0BD40).
 bool set_brain_level(int level)
 {
     uintptr_t a = H->sym("SporeCoop::g_BrainLevel");
-    if (!a || level < 0 || level > 5 || !in_creature_stage() || !skg::readable((void*)a, 4))
+    if (!a || level < 0 || level > 5 || !in_creature_stage() || !skg::readable((void*)a, 4) ||
+        IsBadWritePtr((void*)a, 4))
         return false;
     const int old_level = *(int*)a;
     *(int*)a = level;
+    if (in_live_frame_scope())
+        return true;
     if (uintptr_t a_posse = H->sym("SporeCoop::cPosseSimulator_Get")) {
         void* posse = cdecl_call<void*>(a_posse);
-        if (posse && skg::readable(posse, 0x1C))
+        if (posse && skg::readable(posse, 0x1C) && !IsBadWritePtr((uint8_t*)posse + 0x18, 4))
             field<int>(posse, 0x18) = std::clamp(level, 0, 3);
     }
     if (a_CreatureStrategyGet) {
         void* strat = cdecl_call<void*>(a_CreatureStrategyGet);
         if (strat && skg::readable(strat, 0xE0)) {
             const uint8_t vis = (level >= 4) ? 1u : 0u;
-            field<uint8_t>(strat, 0xDC) = vis;
+            if (!IsBadWritePtr((uint8_t*)strat + 0xDC, 1))
+                field<uint8_t>(strat, 0xDC) = vis;
             void* ui = field<void*>(strat, 0x68);
             constexpr uintptr_t kEp1CreatureUiSetWindowVisible = 0x00D2B6E0u; // thiscall(ui, ctrlId, vis) ret 8
+            static const uint8_t kSigUiVis[] = {0x8B, 0x49, 0x58, 0x85, 0xC9, 0x74, 0x36, 0x56, 0x8B, 0x74, 0x24, 0x08};
             uintptr_t a_ui_vis = H->rebase(kEp1CreatureUiSetWindowVisible);
-            if (ui && a_ui_vis && skg::readable(ui, 0x5C)) {
+            if (ui && a_ui_vis && skg::readable((const void*)a_ui_vis, sizeof kSigUiVis) &&
+                std::memcmp((const void*)a_ui_vis, kSigUiVis, sizeof kSigUiVis) == 0 && skg::readable(ui, 0x5C)) {
                 thiscall<void>(a_ui_vis, ui, 0x06455B55u, vis);
                 thiscall<void>(a_ui_vis, ui, 0x0652A628u, vis);
             }
@@ -3301,8 +3318,17 @@ bool set_brain_level(int level)
         uintptr_t a_compute_scale = H->sym("SporeCoop::cCreatureAnimal_ComputeScale");
         if (av && a_compute_scale && skg::readable(av, kFlagsOff + 4)) {
             float ns = thiscall<float>(a_compute_scale, av, false);
-            if (std::isfinite(ns) && ns > 0.05f && ns < 20.0f)
+            if (std::isfinite(ns) && ns > 0.05f && ns < 20.0f) {
                 set_scale(av, ns);
+                constexpr uintptr_t kEp1UpdateScale = 0x00C0BD40u; // cCreatureBase::UpdateScale(this) plain ret
+                static const uint8_t kSigUpdateScale[] = {0x56, 0x8B, 0xF1, 0xE8, 0xC8, 0x16,
+                                                          0xF3, 0xFF, 0x6A, 0x01, 0x56, 0x8B};
+                uintptr_t a_update_scale = H->rebase(kEp1UpdateScale);
+                if (a_update_scale && skg::readable((const void*)a_update_scale, sizeof kSigUpdateScale) &&
+                    std::memcmp((const void*)a_update_scale, kSigUpdateScale, sizeof kSigUpdateScale) == 0) {
+                    thiscall<void>(a_update_scale, av);
+                }
+            }
         }
     }
     return true;
@@ -3409,6 +3435,7 @@ static bool g_live_dirty = true;
 static int g_live_scope; // LiveScope depth: inside the mod's frame tick
 CALL_GUARD_DEPTH("game.live_scope", g_live_scope); // BUG-1754 (GAME-01)
 static uint64_t g_live_scope_frame = ~0ull;
+static bool in_live_frame_scope() { return g_live_scope > 0; }
 static int live_scope_enter_guard_reset(bool& in_root_live)
 {
     // swap_guard_tick() runs inside on_frame()'s root LiveScope (coop.cpp:1359), so depth 1 on the current frame is

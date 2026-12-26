@@ -10,6 +10,7 @@
 #include <unordered_set>
 
 #include "adventure_logic.h"
+#include "call_guard.h"
 #include "cell_logic.h"
 #include "cellsync.h"
 #include "creations.h"
@@ -1187,17 +1188,40 @@ COOP_FIX_UNSAFE("pool.cellat", "BUG-0083", cell_at_fix, "cell: modes::cell_at re
 // them; coop.cpp's local_now() / puppet_now() do the same for every mode before a command or a
 // network callback reads the entities our last frame found.
 static int g_scope_depth;
+CALL_GUARD_DEPTH("modes.cell_scope", g_scope_depth); // PRB-04: recover from Win32 SEH unwinds past CellScope
+static uint64_t g_scope_frame = ~0ull;
 static uint8_t* g_scope_data;   // the block found mapped in this scope
 static uint32_t g_scope_bytes;
 static CellGoneStats g_gone;
 static uint8_t* g_gone_logged; // the freed block already logged
 
+int cell_scope_enter_guard_reset(bool& in_root_cell)
+{
+    // swap_guard_tick() runs inside on_frame()'s root CellScope (coop.cpp:1435), so depth 1 on the current frame is
+    // the active frame's own CellScope. Subtract 1 around callguard::reset() so normal frames do not falsely clear
+    // modes.cell_scope, while any leaked depth from an SEH unwind is caught, counted, and cleared.
+    in_root_cell = (g_scope_depth > 0 && g_host_for_modes && g_scope_frame == g_host_for_modes->frame_index());
+    if (in_root_cell)
+        g_scope_depth--;
+    return g_scope_depth;
+}
+
+void cell_scope_leave_guard_reset(bool in_root_cell, int leaked_cell, bool reset_on)
+{
+    if (leaked_cell > 0 && reset_on)
+        g_scope_data = nullptr;
+    if (in_root_cell)
+        g_scope_depth++;
+}
+
 void cell_scope(bool enter)
 {
     if (enter) {
+        if (g_host_for_modes)
+            g_scope_frame = g_host_for_modes->frame_index();
         if (g_scope_depth++ == 0)
             g_scope_data = nullptr; // the game ran since the last scope: check again
-    } else if (g_scope_depth > 0) {
+    } else if (!callguard::unwound(&g_scope_depth) && g_scope_depth > 0) {
         g_scope_depth--;
     }
 }
