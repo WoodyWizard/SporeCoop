@@ -26,6 +26,7 @@
 #define GAME_PURE_HELPERS_ONLY
 #include "game.h"
 #undef GAME_PURE_HELPERS_ONLY
+#include "i18n.h"
 #include "lifecycle.h"
 #include "lobby_state.h"
 #include "mirror_registry.h"
@@ -2130,6 +2131,148 @@ int main()
         CHECK(game::combat_music_clamp_nonneg(0) == 0u);
         CHECK(game::combat_music_clamp_nonneg(-1) == 0u);
         CHECK(game::combat_music_clamp_nonneg(3) == 3u);
+    }
+    // Pass 3 Net/Core pure tests (NET-16, NET-27, NET-28, NET-31)
+    {
+        // NET-16: lifecycle::run_event purges stale queued game hooks on kSessionEnd and kWorldChange
+        {
+            static int s_leave_runs = 0, s_world_runs = 0, s_end_runs = 0;
+            s_leave_runs = s_world_runs = s_end_runs = 0;
+            auto& f = lifecycle::fanout();
+            f = lifecycle::Fanout{};
+            f.hooks.push_back({"test.leave", lifecycle::kPlayerLeave, 0,
+                               [](const lifecycle::Ctx&) { s_leave_runs++; }, true});
+            f.hooks.push_back({"test.world", lifecycle::kWorldChange, 0,
+                               [](const lifecycle::Ctx&) { s_world_runs++; }, true});
+            f.hooks.push_back({"test.end", lifecycle::kSessionEnd, 0,
+                               [](const lifecycle::Ctx&) { s_end_runs++; }, true});
+            // Queue kPlayerLeave while !game_ok, then end session while !game_ok -> kPlayerLeave must be purged
+            lifecycle::Ctx e_leave;
+            e_leave.event = lifecycle::kPlayerLeave;
+            e_leave.player = 2;
+            lifecycle::fire(e_leave, false);
+            CHECK(f.game_queue.size() == 1);
+
+            lifecycle::Ctx e_end;
+            e_end.event = lifecycle::kSessionEnd;
+            lifecycle::fire(e_end, false);
+            CHECK(f.game_queue.size() == 1); // only kSessionEnd remains
+            lifecycle::pump_game();
+            CHECK(s_leave_runs == 0 && s_end_runs == 1);
+
+            // Queue kPlayerLeave while !game_ok, then kWorldChange while !game_ok -> kPlayerLeave purged
+            lifecycle::fire(e_leave, false);
+            lifecycle::Ctx e_world;
+            e_world.event = lifecycle::kWorldChange;
+            lifecycle::fire(e_world, false);
+            CHECK(f.game_queue.size() == 1);
+            lifecycle::pump_game();
+            CHECK(s_leave_runs == 0 && s_world_runs == 1);
+
+            // EndPath::Unload style (game_ok=true) still drains synchronously
+            lifecycle::fire(e_end, true);
+            CHECK(f.game_queue.empty() && s_end_runs == 2);
+            f = lifecycle::Fanout{};
+        }
+
+        // NET-27: ClientRoleSync double-click preserves pre-request cooldown & RoleTracker::total_held()
+        {
+            role_logic::ClientRoleSync crs;
+            const role_logic::RoleCooldownRecord orig_cd{true, 1, 10.0};
+            const role_logic::RoleCooldownRecord mut_cd{true, 2, 12.0};
+            uint16_t seq1 = crs.begin_request(1, 2, orig_cd, 12.0);
+            CHECK(crs.is_pending() && seq1 != 0);
+            // Double-click before host replies must NOT overwrite original prev_cd (10.0)
+            uint16_t seq2 = crs.begin_request(2, 3, mut_cd, 12.5);
+            CHECK(seq2 != seq1);
+            CHECK(crs.prev_cooldown().window_start == 10.0 && crs.prev_cooldown().last_role == 1);
+            uint8_t out_role = 0;
+            CHECK(crs.on_host_lobby(1, seq2, true, 12.6, out_role) == role_logic::ClientSyncOutcome::Rejected);
+            CHECK(!crs.is_pending() && out_role == 1);
+            CHECK(crs.prev_cooldown().window_start == 10.0);
+
+            role_logic::RoleTracker rt;
+            CHECK(rt.total_held() == 0);
+            CHECK(rt.try_change(1, "pk1", 2, 100.0, 1));
+            CHECK(rt.total_held() == 2); // 1 active slot + 1 saved_by_key_
+            rt.reset();
+            CHECK(rt.total_held() == 0);
+        }
+
+        // NET-28: MsHistogram >60000 ms overflow bucket + PhaseTracker per-frame nesting subtraction
+        {
+            diag_perf::MsHistogram h;
+            h.record(75000.0);
+            CHECK(h.count() == 1);
+            CHECK(h.abs_max_ms() == 75000.0);
+            auto hs = h.summarize();
+            CHECK(hs.count == 1 && hs.max_ms == 75000.0 && hs.p99_ms == 60000.0 && hs.over200 == 1);
+
+            diag_perf::PhaseTracker pt;
+            pt.begin_frame();
+            pt.enter_phase(diag_perf::Phase::World, 1.000);
+            pt.enter_phase(diag_perf::Phase::NPC, 1.002);
+            pt.leave_phase(diag_perf::Phase::NPC, 1.007);   // 5 ms NPC
+            pt.leave_phase(diag_perf::Phase::World, 1.010); // 10 ms total - 5 ms NPC = 5 ms exclusive World
+            pt.enter_phase(diag_perf::Phase::Networking, 1.010);
+            pt.leave_phase(diag_perf::Phase::Networking, 1.013); // 3 ms
+            pt.enter_phase(diag_perf::Phase::World, 1.013);
+            pt.leave_phase(diag_perf::Phase::World, 1.015);      // +2 ms World -> 7 ms total this frame
+            pt.enter_phase(diag_perf::Phase::Networking, 1.015);
+            pt.leave_phase(diag_perf::Phase::Networking, 1.017); // +2 ms Networking -> 5 ms total this frame
+            pt.commit_frame();
+
+            auto w = pt.summary(diag_perf::Phase::World);
+            auto n = pt.summary(diag_perf::Phase::NPC);
+            auto netp = pt.summary(diag_perf::Phase::Networking);
+            CHECK(w.count == 1 && w.avg_ms > 6.9 && w.avg_ms < 7.1);
+            CHECK(n.count == 1 && n.avg_ms > 4.9 && n.avg_ms < 5.1);
+            CHECK(netp.count == 1 && netp.avg_ms > 4.9 && netp.avg_ms < 5.1);
+        }
+
+        // NET-31: redact_ip_error labels, commas, short raw_addr safety, 5-language resolve prefixes, and kStrings coverage
+        {
+            std::string labeled = i18n::redact_ip_error(
+                "Friends connect to: secret.home.dyndns.org:47810, backup.vpn.net:47810",
+                "Friends connect to: secret.home.dyndns.org:47810, backup.vpn.net:47810");
+            CHECK(labeled.find("Friends") != std::string::npos);
+            CHECK(labeled.find("secret") == std::string::npos);
+            CHECK(labeled.find("backup.vpn.net") == std::string::npos);
+            CHECK(labeled.find(":47810") != std::string::npos);
+
+            std::string short_safe = i18n::redact_ip_error("cannot connect (disconnected)", "co");
+            CHECK(short_safe == "cannot connect (disconnected)");
+
+            std::string label_bare = i18n::redact_ip_error("Connecting to my-private-vpn...", "Host address: my-private-vpn");
+            CHECK(label_bare == "Connecting to ***.***.***.***...");
+
+            // All 5 localized "cannot resolve " prefixes redact without raw_addr
+            CHECK(i18n::redact_ip_error("cannot resolve secret.host (timeout)") ==
+                  "cannot resolve ***.***.***.*** (timeout)");
+            CHECK(i18n::redact_ip_error("не удалось найти адрес secret.host (DNS-сервер не отвечает)") ==
+                  "не удалось найти адрес ***.***.***.*** (DNS-сервер не отвечает)");
+            CHECK(i18n::redact_ip_error("nem oldható fel: secret.host (a névszerver nem válaszol)") ==
+                  "nem oldható fel: ***.***.***.*** (a névszerver nem válaszol)");
+            CHECK(i18n::redact_ip_error("no se puede resolver secret.host (sin respuesta)") ==
+                  "no se puede resolver ***.***.***.*** (sin respuesta)");
+            CHECK(i18n::redact_ip_error("无法解析地址 secret.host (域名服务器无响应)") ==
+                  "无法解析地址 ***.***.***.*** (域名服务器无响应)");
+
+            // Newly added 5-language kStrings entries translate across Ru/Hu/Es/Zh
+            const char* added[] = {
+                "CAPTAIN DOWN ",
+                "%s nation declared war on you!",
+                "Only the Host can advance the planet to the Space stage.",
+                "the city was not bought: offer rejected",
+                "City/Village Planner closed: target changed during live gameplay",
+            };
+            for (const char* k : added) {
+                for (i18n::Lang l : {i18n::Lang::Ru, i18n::Lang::Hu, i18n::Lang::Es, i18n::Lang::Zh}) {
+                    std::string tr = i18n::tr_lang(l, k);
+                    CHECK(!tr.empty() && tr != k);
+                }
+            }
+        }
     }
     if (g_fail) {
         printf("core_tests: %d FAILED\n", g_fail);

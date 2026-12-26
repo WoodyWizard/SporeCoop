@@ -1047,6 +1047,11 @@ void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
             Chat c;
             if (!c.read(r))
                 return;
+            if (c.text.size() > 4000)
+                c.text.resize(utf8::cut_bytes(c.text, 4000));
+            c.text = utf8::clean_text(c.text, 2000);
+            if (c.text.empty())
+                return;
             c.id = p.id;
             if (cb.chat)
                 cb.chat(c.id, c.text);
@@ -1257,7 +1262,12 @@ void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
     }
     case MSG_CHAT: {
         Chat c;
-        if (c.read(r) && cb.chat)
+        if (!c.read(r) || c.id >= kMaxPlayers)
+            break;
+        if (c.text.size() > 4000)
+            c.text.resize(utf8::cut_bytes(c.text, 4000));
+        c.text = utf8::clean_text(c.text, 2000);
+        if (!c.text.empty() && cb.chat)
             cb.chat(c.id, c.text);
         break;
     }

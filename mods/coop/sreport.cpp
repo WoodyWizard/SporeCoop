@@ -4,10 +4,12 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <new>
 #include <set>
 #include <memory>
 #include <mutex>
@@ -62,19 +64,94 @@ static std::wstring widen(const std::string& s)
     return w;
 }
 
+static bool stat_file_size(const std::string& path, uint64_t& size_out)
+{
+    HANDLE f = CreateFileW(widen(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return false;
+    LARGE_INTEGER sz{};
+    bool ok = GetFileSizeEx(f, &sz) && sz.QuadPart >= 0;
+    CloseHandle(f);
+    if (ok)
+        size_out = (uint64_t)sz.QuadPart;
+    return ok;
+}
+
+static bool scan_file_crc(const std::string& path, size_t cap, uint32_t& size_out, uint32_t& crc_out)
+{
+    HANDLE f = CreateFileW(widen(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return false;
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(f, &sz) || sz.QuadPart < 0 || (uint64_t)sz.QuadPart > cap) {
+        CloseHandle(f);
+        return false;
+    }
+    uint64_t expect = (uint64_t)sz.QuadPart, total = 0;
+    uint32_t crc = 0;
+    uint8_t buf[65536];
+    bool ok = true;
+    while (total < expect) {
+        DWORD want = (DWORD)std::min<uint64_t>(sizeof buf, expect - total);
+        DWORD got = 0;
+        if (!ReadFile(f, buf, want, &got, nullptr) || got == 0) {
+            ok = false;
+            break;
+        }
+        crc = crc32(buf, got, crc);
+        total += got;
+    }
+    CloseHandle(f);
+    if (!ok || total != expect)
+        return false;
+    size_out = (uint32_t)expect;
+    crc_out = crc;
+    return true;
+}
+
+static bool stream_file_chunks(const std::string& path, uint32_t expect,
+                               const std::function<bool(const uint8_t*, size_t)>& sink)
+{
+    HANDLE f = CreateFileW(widen(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+        return false;
+    uint32_t rem = expect;
+    uint8_t buf[65536];
+    bool ok = true;
+    while (rem > 0) {
+        DWORD want = (DWORD)std::min<uint32_t>(sizeof buf, rem);
+        DWORD got = 0;
+        if (!ReadFile(f, buf, want, &got, nullptr) || got == 0 || !sink(buf, got)) {
+            ok = false;
+            break;
+        }
+        rem -= got;
+    }
+    CloseHandle(f);
+    return ok && rem == 0;
+}
+
 static bool read_file(const std::string& path, std::vector<uint8_t>& out, size_t cap)
 {
     HANDLE f = CreateFileW(widen(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE)
         return false;
     LARGE_INTEGER sz{};
-    bool ok = GetFileSizeEx(f, &sz) && (uint64_t)sz.QuadPart <= cap;
+    bool ok = GetFileSizeEx(f, &sz) && sz.QuadPart >= 0 && (uint64_t)sz.QuadPart <= cap;
     if (ok) {
-        out.resize((size_t)sz.QuadPart);
-        DWORD got = 0;
-        ok = out.empty() || (ReadFile(f, out.data(), (DWORD)out.size(), &got, nullptr) && got == out.size());
+        try {
+            out.resize((size_t)sz.QuadPart);
+        } catch (const std::bad_alloc&) {
+            ok = false;
+        }
+        if (ok) {
+            DWORD got = 0;
+            ok = out.empty() || (ReadFile(f, out.data(), (DWORD)out.size(), &got, nullptr) && got == out.size());
+        }
     }
     CloseHandle(f);
+    if (!ok)
+        std::vector<uint8_t>().swap(out);
     return ok;
 }
 
@@ -152,6 +229,8 @@ struct WriteJob {
 };
 static std::mutex g_job_mx;
 static WriteJob* g_job_done; // a finished job the main thread takes (tick)
+static std::atomic<int> g_workers_active{0};
+static std::atomic<bool> g_unloading{false};
 static unsigned g_jobs_worker, g_jobs_main;
 static double g_last_write_ms;
 
@@ -162,84 +241,112 @@ static void do_write(WriteJob& j)
     QueryPerformanceFrequency(&f0);
     QueryPerformanceCounter(&t0);
     Round& rr = *j.r;
-    std::set<std::string> taken;
-    struct E {
-        std::string name;
-        std::vector<uint8_t>* data;
-    };
-    std::vector<uint8_t> host_data;
-    std::vector<E> entries;
-    std::string text = "SporeCoop session report " + stamp() + "\n";
-    text += j.host_zip.empty() ? "Asked by the host (\"Ask the players for their reports\"), without the host's own report.\n"
-                               : "The host's \"Report a problem\": the host's report and every guest's it asked for.\n";
-    text += "Each report is stored here exactly as it was received (never unpacked). Paths and the Windows user name\n"
-            "are masked in every report; no player's network address is written into this file.\n\n";
-    if (!j.versions.empty()) // B6: both versions (and the message families) of every player
-        text += "Versions (the host's game; wire = message family revisions, net/messages.def):\n" + j.versions + "\n";
-    if (!j.host_zip.empty()) {
-        if (read_file(j.host_zip, host_data, 64u << 20)) {
-            std::string n = entry_name("Host-", j.host_name, 0, taken);
-            entries.push_back({n, &host_data});
-            text += n + "  the host's own report (" + std::to_string((host_data.size() + 1023) / 1024) + " KB)\n";
-        } else
-            text += "the host's own report could not be read: " + file_of(j.host_zip) + "\n";
-    }
-    for (auto& g : rr.guests) {
-        if (g.st == State::Sent) {
-            std::string n = entry_name("Guest-", g.name, g.id, taken);
-            entries.push_back({n, &g.data});
-            text += n + "  " + rr.line_of(g) + "\n";
-        } else
-            text += "(no file)  " + rr.line_of(g) + "\n";
-    }
-    if (entries.empty()) {
-        j.line = std::string(i18n::tr_lang(j.lang, "No report came: ")) + summary_line(rr);
-        j.ui_line = i18n::tr_lang(j.lang, "No report came (see the chat)");
-        j.log = "session report: round " + std::to_string(rr.id) + ": nothing to write (" + summary_line(rr) + ")";
-    } else {
-        std::string base = "SporeCoop-session-report-" + stamp(), name = base + ".zip";
-        for (int k = 2; GetFileAttributesW(widen(j.dir + "\\" + name).c_str()) != INVALID_FILE_ATTRIBUTES; k++)
-            name = base + "-" + std::to_string(k) + ".zip";
-        std::string path = j.dir + "\\" + name, part = path + ".part";
-        FILE* f = _wfopen(widen(part).c_str(), L"wb");
-        ZipOut z;
-        SYSTEMTIME t;
-        GetLocalTime(&t);
-        z.dtime = (uint16_t)((t.wHour << 11) | (t.wMinute << 5) | (t.wSecond / 2));
-        z.ddate = (uint16_t)(((t.wYear - 1980) << 9) | (t.wMonth << 5) | t.wDay);
-        size_t written = 0;
-        int delay = j.delay_ms;
-        z.out = [f, &written, delay](const uint8_t* p, size_t n) {
-            size_t before = written >> 20;
-            bool first = written == 0;
-            written += n;
-            if (delay > 0 && (first || (written >> 20) != before)) // (also before the first byte: a small zip waits too)
-                Sleep((DWORD)delay); // tests: a slow disk
-            return f && fwrite(p, 1, n, f) == n;
+    FILE* open_f = nullptr;
+    std::string open_part;
+    try {
+        std::set<std::string> taken;
+        struct E {
+            std::string name;
+            std::vector<uint8_t>* data = nullptr;
+            std::string file_path; // non-empty: streamed in 64 KB chunks instead of holding up to 64 MB in VA
+            uint32_t file_size = 0;
+            uint32_t file_crc = 0;
         };
-        std::vector<std::string> names;
-        for (auto& e : entries) {
-            z.add(e.name, e.data->data(), e.data->size());
-            names.push_back(e.name);
+        std::vector<E> entries;
+        std::string text = "SporeCoop session report " + stamp() + "\n";
+        text += j.host_zip.empty() ? "Asked by the host (\"Ask the players for their reports\"), without the host's own report.\n"
+                                   : "The host's \"Report a problem\": the host's report and every guest's it asked for.\n";
+        text += "Each report is stored here exactly as it was received (never unpacked). Paths and the Windows user name\n"
+                "are masked in every report; no player's network address is written into this file.\n\n";
+        if (!j.versions.empty()) // B6: both versions (and the message families) of every player
+            text += "Versions (the host's game; wire = message family revisions, net/messages.def):\n" + j.versions + "\n";
+        if (!j.host_zip.empty()) {
+            uint32_t hsz = 0, hcrc = 0;
+            if (scan_file_crc(j.host_zip, 64u << 20, hsz, hcrc)) {
+                std::string n = entry_name("Host-", j.host_name, 0, taken);
+                entries.push_back({n, nullptr, j.host_zip, hsz, hcrc});
+                text += n + "  the host's own report (" + std::to_string((hsz + 1023u) / 1024u) + " KB)\n";
+            } else
+                text += "the host's own report could not be read: " + file_of(j.host_zip) + "\n";
         }
-        z.add("SESSION.txt", (const uint8_t*)text.data(), text.size());
-        names.push_back("SESSION.txt");
-        bool ok = z.finish();
-        if (f)
-            ok = fclose(f) == 0 && ok;
-        if (ok && MoveFileExW(widen(part).c_str(), widen(path).c_str(), MOVEFILE_REPLACE_EXISTING)) {
-            j.path = path;
-            j.names = names;
-            j.line = std::string(i18n::tr_lang(j.lang, "Session report saved: ")) + name + " - " + summary_line(rr);
-            j.ui_line = std::string(i18n::tr_lang(j.lang, "Session report saved: ")) + name;
-            j.log = "session report: round " + std::to_string(rr.id) + ": " + path + " (" + std::to_string(z.entries()) +
-                    " entries, " + std::to_string(z.bytes() >> 10) + " KB): " + summary_line(rr);
+        for (auto& g : rr.guests) {
+            if (g.st == State::Sent) {
+                std::string n = entry_name("Guest-", g.name, g.id, taken);
+                entries.push_back({n, &g.data, {}, 0, 0});
+                text += n + "  " + rr.line_of(g) + "\n";
+            } else
+                text += "(no file)  " + rr.line_of(g) + "\n";
+        }
+        if (entries.empty()) {
+            j.line = std::string(i18n::tr_lang(j.lang, "No report came: ")) + summary_line(rr);
+            j.ui_line = i18n::tr_lang(j.lang, "No report came (see the chat)");
+            j.log = "session report: round " + std::to_string(rr.id) + ": nothing to write (" + summary_line(rr) + ")";
         } else {
-            DeleteFileW(widen(part).c_str()); // no partial file
-            j.line = std::string(i18n::tr_lang(j.lang, "The session report could not be written (")) + summary_line(rr) + ")";
-            j.ui_line = i18n::tr_lang(j.lang, "The session report could not be written (see the chat)");
-            j.err = "session report: cannot write " + path;
+            std::string base = "SporeCoop-session-report-" + stamp(), name = base + ".zip";
+            for (int k = 2; GetFileAttributesW(widen(j.dir + "\\" + name).c_str()) != INVALID_FILE_ATTRIBUTES; k++)
+                name = base + "-" + std::to_string(k) + ".zip";
+            std::string path = j.dir + "\\" + name, part = path + ".part";
+            open_part = part;
+            FILE* f = _wfopen(widen(part).c_str(), L"wb");
+            open_f = f;
+            ZipOut z;
+            SYSTEMTIME t;
+            GetLocalTime(&t);
+            z.dtime = (uint16_t)((t.wHour << 11) | (t.wMinute << 5) | (t.wSecond / 2));
+            z.ddate = (uint16_t)(((t.wYear - 1980) << 9) | (t.wMonth << 5) | t.wDay);
+            size_t written = 0;
+            int delay = j.delay_ms;
+            z.out = [f, &written, delay](const uint8_t* p, size_t n) {
+                size_t before = written >> 20;
+                bool first = written == 0;
+                written += n;
+                if (delay > 0 && (first || (written >> 20) != before)) // (also before the first byte: a small zip waits too)
+                    Sleep((DWORD)delay); // tests: a slow disk
+                return f && fwrite(p, 1, n, f) == n;
+            };
+            std::vector<std::string> names;
+            for (auto& e : entries) {
+                if (!e.file_path.empty()) {
+                    z.add_stream(e.name, e.file_size, e.file_crc, [&](const auto& sink) {
+                        return stream_file_chunks(e.file_path, e.file_size, sink);
+                    });
+                } else {
+                    z.add(e.name, e.data->data(), e.data->size());
+                }
+                names.push_back(e.name);
+            }
+            z.add("SESSION.txt", (const uint8_t*)text.data(), text.size());
+            names.push_back("SESSION.txt");
+            bool ok = z.finish();
+            if (f) {
+                ok = fclose(f) == 0 && ok;
+                open_f = nullptr;
+            }
+            if (ok && MoveFileExW(widen(part).c_str(), widen(path).c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                open_part.clear();
+                j.path = path;
+                j.names = names;
+                j.line = std::string(i18n::tr_lang(j.lang, "Session report saved: ")) + name + " - " + summary_line(rr);
+                j.ui_line = std::string(i18n::tr_lang(j.lang, "Session report saved: ")) + name;
+                j.log = "session report: round " + std::to_string(rr.id) + ": " + path + " (" + std::to_string(z.entries()) +
+                        " entries, " + std::to_string(z.bytes() >> 10) + " KB): " + summary_line(rr);
+            } else {
+                DeleteFileW(widen(part).c_str()); // no partial file
+                j.line = std::string(i18n::tr_lang(j.lang, "The session report could not be written (")) + summary_line(rr) + ")";
+                j.ui_line = i18n::tr_lang(j.lang, "The session report could not be written (see the chat)");
+                j.err = "session report: cannot write " + path;
+            }
         }
+    } catch (const std::bad_alloc&) {
+        if (open_f) {
+            fclose(open_f);
+            open_f = nullptr;
+        }
+        if (!open_part.empty())
+            DeleteFileW(widen(open_part).c_str());
+        j.line = i18n::tr_lang(j.lang, "The session report could not be written (see the chat)");
+        j.ui_line = j.line;
+        j.err = "session report: out of memory while writing round " + std::to_string(rr.id);
     }
     QueryPerformanceCounter(&t1);
     j.ms = (t1.QuadPart - t0.QuadPart) * 1000.0 / f0.QuadPart;
@@ -280,14 +387,29 @@ static void write_worker(void* p)
 {
     auto* j = static_cast<WriteJob*>(p);
     do_write(*j);
-    std::lock_guard<std::mutex> lk(g_job_mx);
-    g_job_done = j;
+    if (g_unloading.load()) {
+        delete j;
+    } else {
+        std::lock_guard<std::mutex> lk(g_job_mx);
+        if (g_unloading.load()) {
+            delete j;
+        } else {
+            if (g_job_done)
+                delete g_job_done;
+            g_job_done = j;
+        }
+    }
+    g_workers_active.fetch_sub(1);
 }
 
 // outside the frame on the main thread (core.sreport_write_worker off, or no thread could be started)
 static void write_main(void* p)
 {
     auto* j = static_cast<WriteJob*>(p);
+    if (g_unloading.load()) {
+        delete j;
+        return;
+    }
     do_write(*j);
     g_jobs_main++;
     finish_write(j, "main thread");
@@ -316,9 +438,13 @@ static void start_write()
     j->epoch = g_session_epoch;
     j->delay_ms = g_write_delay_ms;
     g_writing = true;
-    if (g_write_worker_fix && net::g_spawn_thread && net::g_spawn_thread(write_worker, j)) {
-        g_jobs_worker++;
-        return;
+    if (g_write_worker_fix && net::g_spawn_thread) {
+        g_workers_active.fetch_add(1);
+        if (net::g_spawn_thread(write_worker, j)) {
+            g_jobs_worker++;
+            return;
+        }
+        g_workers_active.fetch_sub(1);
     }
     H->run_outside_frame(write_main, j);
 }
@@ -459,7 +585,7 @@ enum class GState { Idle, Asked, Making, Sending, Done };
 static GState g_gs = GState::Idle;
 static uint32_t g_ask_round;
 static std::string g_ask_host;
-static double g_ask_at, g_make_until;
+static double g_ask_at, g_make_until, g_send_since, g_send_progress_at;
 static std::vector<uint8_t> g_out; // the zip being sent
 static uint32_t g_out_size;        // announced (tests may send more)
 static size_t g_out_off;
@@ -513,24 +639,55 @@ static void make_and_send(void*)
     if (g_gs != GState::Making || !is_guest())
         return;
     std::string p = C.make_report ? C.make_report("asked by the host for the session report") : "";
-    std::vector<uint8_t> d;
-    if (p.empty() || !read_file(p, d, 64u << 20)) {
+    uint64_t fsz = 0;
+    if (p.empty() || !stat_file_size(p, fsz) || fsz > (64u << 20)) {
         LOG("session report: my report could not be made or read ('%s')", p.c_str());
         send_answer(false, 0);
         g_gs = GState::Done;
         g_guest_line = i18n::tr("Your report could not be made (SporeKit too old?)");
         return;
     }
-    if (g_test != "none")
-        apply_test_hook(d);
-    g_out_size = (uint32_t)std::min<size_t>(d.size(), 0xFFFFFFFFu);
-    if (g_test == "overrun") // announces its real size, then sends more than that
-        d.resize(d.size() + 256 * 1024, 0x77);
+    // Check file size BEFORE allocating 26-64 MB on 32-bit low-VA systems when no test hook overrides it.
+    if (fsz > kMaxReport && g_test == "none") {
+        std::vector<uint8_t>().swap(g_out);
+        g_out_size = (uint32_t)std::min<uint64_t>(fsz, 0xFFFFFFFFull);
+        g_out_off = 0;
+        g_send_since = g_send_progress_at = now_s();
+        send_answer(true, g_out_size);
+        g_gs = GState::Sending;
+        g_guest_line = i18n::tr("Your report is too big to send (over 25 MB)");
+        LOG("session report: my report %s (%u KB) exceeds 25 MB cap; skipped reading into RAM", file_of(p).c_str(),
+            g_out_size >> 10);
+        return;
+    }
+    std::vector<uint8_t> d;
+    if (!read_file(p, d, 64u << 20)) {
+        LOG("session report: my report could not be made or read ('%s')", p.c_str());
+        send_answer(false, 0);
+        g_gs = GState::Done;
+        g_guest_line = i18n::tr("Your report could not be made (SporeKit too old?)");
+        return;
+    }
+    try {
+        if (g_test != "none")
+            apply_test_hook(d);
+        g_out_size = (uint32_t)std::min<size_t>(d.size(), 0xFFFFFFFFu);
+        if (g_test == "overrun") // announces its real size, then sends more than that
+            d.resize(d.size() + 256 * 1024, 0x77);
+    } catch (const std::bad_alloc&) {
+        std::vector<uint8_t>().swap(d);
+        LOG("session report: out of memory preparing report '%s'", p.c_str());
+        send_answer(false, 0);
+        g_gs = GState::Done;
+        g_guest_line = i18n::tr("Your report could not be made (SporeKit too old?)");
+        return;
+    }
     g_out = std::move(d);
     g_out_off = 0;
+    g_send_since = g_send_progress_at = now_s();
     send_answer(true, g_out_size);
-    if (g_out_size > kMaxReport) { // the host refuses it: nothing is sent (it says so with a kStop)
-        g_out.clear();
+    if (g_out_size > kMaxReport) { // the host refuses it: release buffer capacity immediately
+        std::vector<uint8_t>().swap(g_out);
         g_out_off = 0;
     }
     g_gs = GState::Sending;
@@ -599,6 +756,7 @@ static void guest_message(uint8_t kind, net::Reader& r)
             g_reasked++;
             if (g_gs == GState::Sending) {
                 g_out_off = 0;
+                g_send_since = g_send_progress_at = now_s();
                 send_answer(true, g_out_size);
                 g_guest_line = i18n::tr("Sending your report zip to the host...");
             }
@@ -647,8 +805,24 @@ static void guest_tick()
     }
     if (g_gs != GState::Sending)
         return;
-    if (g_out_size > kMaxReport) { // too big to send: the host's kStop ends it
+    const double tnow = now_s();
+    if (g_out_size > kMaxReport) { // too big to send: wait briefly for host kStop, then exit Sending cleanly
         g_guest_line = i18n::tr("Your report is too big to send (over 25 MB)");
+        if (tnow - g_send_since > 15.0) {
+            std::vector<uint8_t>().swap(g_out);
+            g_out_off = 0;
+            g_gs = GState::Done;
+            g_guest_refused = true;
+            LOG("session report: oversized report exited Sending after 15 s without kStop");
+        }
+        return;
+    }
+    if (g_test != "stall" && tnow - g_send_progress_at > kStallWait + 30.0) {
+        std::vector<uint8_t>().swap(g_out);
+        g_out_off = 0;
+        g_gs = GState::Done;
+        g_guest_line = i18n::tr("The host's request for your report ran out");
+        LOG("session report: guest upload timed out in Sending");
         return;
     }
     int rtt = C.sess->rtt_of(0);
@@ -668,6 +842,7 @@ static void guest_tick()
         p.write(w);
         C.sess->send_reliable_to(0, net::MSG_REPORT, w);
         g_out_off += p.n;
+        g_send_progress_at = tnow;
     }
     if (g_out_off >= g_out.size()) {
         Done d;
@@ -762,6 +937,26 @@ void on_session_end()
     g_ui_line.clear();
     if (!g_writing)
         g_host_zip.clear();
+}
+
+void on_unload()
+{
+    g_unloading.store(true);
+    // Bounded wait for any active write_worker (pinned via spawn_pinned) to finish cleanly.
+    for (int i = 0; i < 500 && g_workers_active.load() > 0; i++)
+        Sleep(10);
+    WriteJob* leftover = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_job_mx);
+        std::swap(leftover, g_job_done);
+    }
+    delete leftover;
+    g_round.reset();
+    g_writing = false;
+    g_host_zip.clear();
+    std::vector<uint8_t>().swap(g_out);
+    g_out_off = 0;
+    g_gs = GState::Idle;
 }
 
 std::string status()

@@ -1,11 +1,14 @@
 // The rejoin token file (BUG-0235), see rejoin.h.
 #include "rejoin.h"
 #include "fixes.h"
+#include "net/protocol.h"
+#include "net/udp.h"
 #include "rejoin_kept.h"
 
 #include <windows.h>
 #include <shlobj.h>
 
+#include <cctype>
 #include <cstdio>
 #include <ctime>
 #include <string>
@@ -16,6 +19,7 @@ namespace rejoin {
 static HANDLE g_slot = INVALID_HANDLE_VALUE;
 static bool g_tried = false;
 static uint64_t g_mem = 0; // the token of this process when the file cannot be used
+static std::string g_mem_host, g_mem_name; // prevents g_mem from leaking across hosts when g_slot is unavailable
 // BUG-1001: the token of the current join and where it went; the end of that session keeps it in memory for the same
 // host address and name (a few of them: a refused join under another name does not push the player's own out)
 static uint64_t g_cur = 0;
@@ -183,22 +187,61 @@ static uint64_t kept_for(const std::string& host, const std::string& name)
     return 0;
 }
 
-static uint64_t join_token(int instance, uint64_t kept, uint64_t pair)
+static std::string trim_addr(const std::string& raw)
+{
+    size_t a = 0, b = raw.size();
+    while (a < b && isspace((unsigned char)raw[a]))
+        a++;
+    while (b > a && isspace((unsigned char)raw[b - 1]))
+        b--;
+    return raw.substr(a, b - a);
+}
+
+// Canonicalize join address to lowercase host:port (appending default port when omitted)
+// so "192.168.1.5", "192.168.1.5:47810", and " MyHost.local " map to one rejoin identity.
+static std::string canonical_addr(const std::string& raw)
+{
+    net::Endpoint ep;
+    std::string err, name;
+    if (net::Endpoint::parse_numeric(raw, net::kDefaultPort, ep, err, &name))
+        return ep.str();
+    if (!name.empty() && ep.port != 0) {
+        for (auto& c : name)
+            c = (char)tolower((unsigned char)c);
+        return name + ":" + std::to_string(ep.port);
+    }
+    return trim_addr(raw);
+}
+
+static uint64_t join_token(int instance, const std::string& canon, const std::string& name, uint64_t kept,
+                           uint64_t pair, uint64_t legacy_pair)
 {
     open_slot(instance);
     if (g_slot == INVALID_HANDLE_VALUE) {
+        if (g_mem_host != canon || g_mem_name != name)
+            g_mem = 0;
         if (kept)
             g_mem = kept;
         if (!g_mem)
             g_mem = fresh();
+        g_mem_host = canon;
+        g_mem_name = name;
         return g_mem;
     }
     if (uint64_t t = read_slot(pair))
         return t; // a crash (or a join before) to this host under this name left it: the host may still hold our entry
+    if (legacy_pair && legacy_pair != pair) {
+        if (uint64_t t = read_slot(legacy_pair))
+            return t;
+    }
     uint64_t t = kept ? kept : fresh();
     if (!write_slot(t, pair)) {
+        if (g_mem_host != canon || g_mem_name != name)
+            g_mem = 0;
         if (!g_mem)
             g_mem = t;
+        g_mem_host = canon;
+        g_mem_name = name;
         return g_mem;
     }
     return t;
@@ -211,19 +254,30 @@ bool test_other_on() { return g_other; }
 
 uint64_t token_for_join(int instance, const std::string& host, const std::string& name)
 {
+    const std::string canon = canonical_addr(host);
+    const std::string trimmed = trim_addr(host);
     g_cur_other = g_other;
     if (g_other) { // a token of its own, never written to the slot and never kept for this host and name
         g_cur = fresh();
-        g_cur_host = host;
+        g_cur_host = canon;
         g_cur_name = name;
         return g_cur;
     }
     open_slot(instance); // the disk file belongs to the slot
-    uint64_t kept = kept_for(host, name);
+    // Look up canonical host:port first, then fall back to trimmed/raw address for existing kept files.
+    uint64_t kept = kept_for(canon, name);
+    if (!kept && trimmed != canon)
+        kept = kept_for(trimmed, name);
     if (!kept)
-        kept = disk_find(host, name); // BUG-1135: the same game after a restart
-    g_cur = join_token(instance, kept, SlotLine::pair_of(host, name));
-    g_cur_host = host;
+        kept = disk_find(canon, name); // BUG-1135: the same game after a restart
+    if (!kept && trimmed != canon)
+        kept = disk_find(trimmed, name);
+    if (!kept && host != trimmed && host != canon)
+        kept = disk_find(host, name);
+    const uint64_t pair = SlotLine::pair_of(canon, name);
+    const uint64_t legacy_pair = (trimmed != canon) ? SlotLine::pair_of(trimmed, name) : 0;
+    g_cur = join_token(instance, canon, name, kept, pair, legacy_pair);
+    g_cur_host = canon;
     g_cur_name = name;
     return g_cur;
 }
@@ -244,7 +298,11 @@ void clear(bool keep)
         disk_put(g_cur_host, g_cur_name, g_cur); // BUG-1135: also across a restart of the game
     }
     g_cur = 0;
+    g_cur_host.clear();
+    g_cur_name.clear();
     g_mem = 0;
+    g_mem_host.clear();
+    g_mem_name.clear();
     if (g_slot != INVALID_HANDLE_VALUE)
         write_slot(0);
 }

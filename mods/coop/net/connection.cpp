@@ -228,9 +228,19 @@ bool Connection::build_packet(uint32_t now, std::vector<uint8_t>& out)
         count++;
     }
     w.data[count_pos] = count;
-    sent_.push_back(std::move(sp));
-    while (sent_.size() > 1024)
-        sent_.pop_front();
+    if (!sp.rel_ids.empty()) {
+        sent_rel_.push_back(std::move(sp));
+        while (!sent_rel_.empty() && sent_rel_.front().acked)
+            sent_rel_.pop_front();
+        while (sent_rel_.size() > kRelSentCap)
+            sent_rel_.pop_front();
+    } else {
+        sent_unrel_.push_back(std::move(sp));
+        while (!sent_unrel_.empty() && sent_unrel_.front().acked)
+            sent_unrel_.pop_front();
+        while (sent_unrel_.size() > kUnrelSentCap)
+            sent_unrel_.pop_front();
+    }
     stats.bytes_sent += w.data.size();
     out = std::move(w.data);
     last_send_ms_ = now;
@@ -332,23 +342,29 @@ bool Connection::on_packet(const uint8_t* data, size_t n, uint32_t now, const De
             recv_bits_.set(diff - 1u);
     }
 
-    // acks for our packets
-    for (auto& p : sent_) {
-        if (p.acked)
-            continue;
-        if (p.seq == ack) {
-            ack_packet(p, now);
-            continue;
+    // acks for our packets (reliable and unreliable tracked separately so bursts never evict unacked reliable SentPkts)
+    auto check_acks = [&](std::deque<SentPkt>& q) {
+        for (auto& p : q) {
+            if (p.acked)
+                continue;
+            if (p.seq == ack) {
+                ack_packet(p, now);
+                continue;
+            }
+            uint16_t diff = (uint16_t)(ack - p.seq);
+            if (diff >= 1 && diff <= kAckWindow && ackbits.test(diff - 1u))
+                ack_packet(p, now);
+            else if (!p.lost && diff >= kLostAfter && diff <= kAckWindow) { // counted once (support statistics);
+                // further back the ack bits say nothing (a bulk transfer outruns them): not counted
+                p.lost = true;
+                stats.lost++;
+            }
         }
-        uint16_t diff = (uint16_t)(ack - p.seq);
-        if (diff >= 1 && diff <= kAckWindow && ackbits.test(diff - 1u))
-            ack_packet(p, now);
-        else if (!p.lost && diff >= kLostAfter && diff <= kAckWindow) { // counted once (support statistics);
-            // further back the ack bits say nothing (a bulk transfer outruns them): not counted
-            p.lost = true;
-            stats.lost++;
-        }
-    }
+        while (!q.empty() && q.front().acked)
+            q.pop_front();
+    };
+    check_acks(sent_rel_);
+    check_acks(sent_unrel_);
 
     for (int i = 0; i < count; i++) {
         uint8_t type = r.u8();

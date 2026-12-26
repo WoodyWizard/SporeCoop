@@ -218,7 +218,7 @@ struct Snapshot {
         for (const auto& it : st.draft.items) {
             if ((int)sn.draft_items.size() >= ::rivals::kMaxDraftItems)
                 break;
-            std::string lbl = it.label.size() > ::rivals::kMaxDraftLabelLen ? it.label.substr(0, ::rivals::kMaxDraftLabelLen) : it.label;
+            std::string lbl = it.label.substr(0, utf8::cut_bytes(it.label, ::rivals::kMaxDraftLabelLen));
             sn.draft_items.push_back({it.id, it.kind, std::move(lbl)});
         }
         for (int i = 0; i < ::rivals::kMaxPlayers; i++) {
@@ -235,7 +235,7 @@ struct Snapshot {
         for (const auto& e : st.chronicle.history) {
             if ((int)sn.chronicle_history.size() >= ::rivals::kMaxChronicleHistory)
                 break;
-            std::string rs = e.reason.size() > ::rivals::kMaxReasonLen ? e.reason.substr(0, ::rivals::kMaxReasonLen) : e.reason;
+            std::string rs = e.reason.substr(0, utf8::cut_bytes(e.reason, ::rivals::kMaxReasonLen));
             sn.chronicle_history.push_back({(uint8_t)e.stage, e.player_id, e.points, std::move(rs)});
         }
         return sn;
@@ -383,9 +383,7 @@ struct Snapshot {
         for (uint8_t i = 0; i < in; i++) {
             w.u32(draft_items[i].id);
             w.u8(draft_items[i].kind);
-            std::string lbl = draft_items[i].label.size() > ::rivals::kMaxDraftLabelLen
-                                  ? draft_items[i].label.substr(0, ::rivals::kMaxDraftLabelLen)
-                                  : draft_items[i].label;
+            std::string lbl = draft_items[i].label.substr(0, utf8::cut_bytes(draft_items[i].label, ::rivals::kMaxDraftLabelLen));
             w.str8(lbl);
         }
         for (int i = 0; i < ::rivals::kMaxPlayers; i++) {
@@ -406,9 +404,7 @@ struct Snapshot {
             w.u8(chronicle_history[i].stage);
             w.u8(chronicle_history[i].player_id);
             w.u32((uint32_t)chronicle_history[i].points);
-            std::string rs = chronicle_history[i].reason.size() > ::rivals::kMaxReasonLen
-                                 ? chronicle_history[i].reason.substr(0, ::rivals::kMaxReasonLen)
-                                 : chronicle_history[i].reason;
+            std::string rs = chronicle_history[i].reason.substr(0, utf8::cut_bytes(chronicle_history[i].reason, ::rivals::kMaxReasonLen));
             w.str8(rs);
         }
     }
@@ -634,7 +630,7 @@ struct Event {
         w.u8(a);
         w.u8(b);
         w.u32((uint32_t)value);
-        std::string t = text.size() > 128 ? text.substr(0, 128) : text;
+        std::string t = text.substr(0, utf8::cut_bytes(text, 128));
         w.str8(t);
     }
     bool read(net::Reader& r)

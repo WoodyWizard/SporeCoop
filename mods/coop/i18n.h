@@ -136,49 +136,141 @@ inline std::string mask_ip_address(const std::string& raw)
     return std::string("***.***.***.***") + port;
 }
 
-// BUG-1760: Redact raw IP addresses and typed hostnames from error/status lines when streamer mode (Hide IP) is active.
+// BUG-1760 / NET-31: Redact raw IP addresses and typed hostnames from error/status lines when streamer mode (Hide IP) is active.
 inline std::string redact_ip_error(const std::string& msg, const std::string& raw_addr = {})
 {
     if (msg.empty())
         return {};
     std::string out = msg;
+    auto is_word = [](unsigned char c) {
+        return std::isalnum(c) || c == '-' || c == '_';
+    };
     auto replace_all = [](std::string& s, const std::string& from, const std::string& to) {
         if (from.empty())
             return;
         for (size_t pos = 0; (pos = s.find(from, pos)) != std::string::npos; pos += to.size())
             s.replace(pos, from.size(), to);
     };
-    if (!raw_addr.empty()) {
-        std::string trimmed = raw_addr;
-        while (!trimmed.empty() && std::isspace((unsigned char)trimmed.front()))
-            trimmed.erase(trimmed.begin());
-        while (!trimmed.empty() && std::isspace((unsigned char)trimmed.back()))
-            trimmed.pop_back();
-        if (!trimmed.empty()) {
-            replace_all(out, trimmed, mask_ip_address(trimmed));
-            std::string host = trimmed;
-            size_t colon = host.rfind(':');
-            size_t rbr = host.rfind(']');
-            if (colon != std::string::npos && (rbr == std::string::npos || colon > rbr))
+    auto replace_bounded = [&](std::string& s, const std::string& from, const std::string& to) {
+        if (from.empty())
+            return;
+        for (size_t pos = 0; (pos = s.find(from, pos)) != std::string::npos;) {
+            size_t end = pos + from.size();
+            bool ok_l = (pos == 0) || !is_word((unsigned char)s[pos - 1]);
+            bool ok_r = (end == s.size()) || !is_word((unsigned char)s[end]);
+            if (ok_l && ok_r) {
+                s.replace(pos, from.size(), to);
+                pos += to.size();
+            } else {
+                pos += 1;
+            }
+        }
+    };
+    auto redact_token = [&](const std::string& tok) {
+        if (tok.empty())
+            return;
+        bool has_sep = (tok.find(':') != std::string::npos || tok.find('.') != std::string::npos);
+        if (has_sep && tok.size() >= 3)
+            replace_all(out, tok, mask_ip_address(tok));
+        else if (!has_sep && tok.size() >= 3)
+            replace_bounded(out, tok, mask_ip_address(tok));
+
+        std::string host = tok;
+        size_t colon = host.rfind(':');
+        size_t rbr = host.rfind(']');
+        if (colon != std::string::npos && (rbr == std::string::npos || colon > rbr)) {
+            std::string port_s = host.substr(colon + 1);
+            bool all_digits = !port_s.empty();
+            for (unsigned char c : port_s)
+                if (!std::isdigit(c))
+                    all_digits = false;
+            if (all_digits)
                 host.resize(colon);
-            if (host.size() >= 2 && host.front() == '[' && host.back() == ']')
-                host = host.substr(1, host.size() - 2);
-            if (host.size() >= 2)
-                replace_all(out, host, "***.***.***.***");
+        }
+        if (host.size() >= 2 && host.front() == '[' && host.back() == ']')
+            host = host.substr(1, host.size() - 2);
+        if (host.size() < 3)
+            return;
+        bool host_has_sep = (host.find(':') != std::string::npos || host.find('.') != std::string::npos);
+        if (host_has_sep)
+            replace_all(out, host, "***.***.***.***");
+        else
+            replace_bounded(out, host, "***.***.***.***");
+    };
+
+    if (!raw_addr.empty()) {
+        // Parse comma/semicolon-separated address entries and strip leading "Label: " prefixes (BUG-0236).
+        size_t pos = 0;
+        while (pos < raw_addr.size()) {
+            size_t sep = raw_addr.find_first_of(",;", pos);
+            std::string part = (sep == std::string::npos) ? raw_addr.substr(pos) : raw_addr.substr(pos, sep - pos);
+            pos = (sep == std::string::npos) ? raw_addr.size() : sep + 1;
+            while (!part.empty() && std::isspace((unsigned char)part.front()))
+                part.erase(part.begin());
+            while (!part.empty() && std::isspace((unsigned char)part.back()))
+                part.pop_back();
+            if (part.empty())
+                continue;
+            // If the entry has whitespace (e.g. "Friends connect to: host:47810"), strip any leading "Label: "
+            // prefix and inspect address-shaped words so label text like "Friends" is never redacted.
+            size_t label_end = part.rfind(": ");
+            if (label_end != std::string::npos && label_end + 2 < part.size()) {
+                part = part.substr(label_end + 2);
+                while (!part.empty() && std::isspace((unsigned char)part.front()))
+                    part.erase(part.begin());
+            }
+            bool has_space = false;
+            for (unsigned char c : part)
+                if (std::isspace(c)) {
+                    has_space = true;
+                    break;
+                }
+            if (!has_space) {
+                redact_token(part);
+            } else {
+                size_t wpos = 0;
+                bool first_word = true;
+                while (wpos < part.size()) {
+                    while (wpos < part.size() && std::isspace((unsigned char)part[wpos]))
+                        wpos++;
+                    size_t wend = wpos;
+                    while (wend < part.size() && !std::isspace((unsigned char)part[wend]))
+                        wend++;
+                    if (wend > wpos) {
+                        std::string w = part.substr(wpos, wend - wpos);
+                        bool addr_like = (w.find('.') != std::string::npos) ||
+                                         (w.find(':') != std::string::npos && w.back() != ':');
+                        if (addr_like || (first_word && label_end != std::string::npos))
+                            redact_token(w);
+                        first_word = false;
+                    }
+                    wpos = wend;
+                }
+            }
         }
     }
-    // Redact "cannot resolve <host>" regardless of whether raw_addr was passed
-    const std::string pfx = "cannot resolve ";
-    for (size_t pos = 0; (pos = out.find(pfx, pos)) != std::string::npos;) {
-        size_t start = pos + pfx.size();
-        size_t end = start;
-        while (end < out.size() && !std::isspace((unsigned char)out[end]) && out[end] != ')' && out[end] != ',')
-            end++;
-        if (end > start) {
-            out.replace(start, end - start, "***.***.***.***");
-            pos = start + 15;
-        } else {
-            pos = start;
+    // Redact localized "cannot resolve <host>" in all 5 supported languages regardless of whether raw_addr was passed
+    static constexpr const char* kResolvePrefixes[] = {
+        "cannot resolve ",
+        "не удалось найти адрес ",
+        "nem oldható fel: ",
+        "no se puede resolver ",
+        "无法解析地址 ",
+    };
+    for (const char* cpfx : kResolvePrefixes) {
+        const std::string pfx(cpfx);
+        for (size_t pos = 0; (pos = out.find(pfx, pos)) != std::string::npos;) {
+            size_t start = pos + pfx.size();
+            size_t end = start;
+            while (end < out.size() && !std::isspace((unsigned char)out[end]) && out[end] != ')' &&
+                   out[end] != '(' && out[end] != ',')
+                end++;
+            if (end > start) {
+                out.replace(start, end - start, "***.***.***.***");
+                pos = start + 15;
+            } else {
+                pos = start;
+            }
         }
     }
     // Redact any literal IPv4 dotted-quad (preserving an optional :port suffix)
@@ -2908,6 +3000,102 @@ inline const Entry kStrings[] = {
     {"Cannot buy out a rival city without War", "Нельзя выкупить город соперника без войны",
      "Rivális város nem vásárolható fel háború nélkül", "No se puede comprar una ciudad rival sin estar en guerra",
      "未处于战争状态时无法收购对手城市"},
+
+    // NET-31: complete 5-language coverage for remaining 2-arg i18n::tr strings
+    {"  |  DOWN ", "  |  ПОВЕРЖЕН ", "  |  KIÜTVE ", "  |  CAÍDO ", "  |  倒地 "},
+    {"  |  REVIVING ", "  |  ПОДНЯТИЕ ", "  |  FELÉLESZTÉS ", "  |  REVIVIENDO ", "  |  正在复活 "},
+    {" more)", " ещё)", " további)", " más)", " 个)"},
+    {" unlocked part: ", " открыл(а) деталь: ", " feloldott egy részt: ", " desbloqueó una pieza: ", " 解锁了部件: "},
+    {" unlocked parts: ", " открыл(а) детали: ", " feloldott részeket: ", " desbloqueó piezas: ", " 解锁了部件: "},
+    {"%s nation declared war on you!", "Нация %s объявила вам войну!", "A(z) %s nemzet hadat üzent neked!",
+     "¡La nación %s te ha declarado la guerra!", "%s 国家向你宣战了！"},
+    {"%s nation is hostile toward you", "Нация %s враждебно настроена к вам", "A(z) %s nemzet ellenséges veled szemben",
+     "La nación %s es hostil hacia ti", "%s 国家对你抱有敌意"},
+    {"%s nation is now your Ally!", "Нация %s стала вашим союзником!", "A(z) %s nemzet mostantól a szövetségesed!",
+     "¡La nación %s ahora es tu aliada!", "%s 国家现在是你的盟友了！"},
+    {"%s nation made peace with you", "Нация %s заключила с вами мир", "A(z) %s nemzet békét kötött veled",
+     "La nación %s hizo las paces contigo", "%s 国家与你缔结了和平"},
+    {": a teammate nearby can revive you", ": напарник рядом может поднять вас", ": egy közeli csapattárs feléleszthet",
+     ": un compañero cercano puede revivirte", ": 附近的队友可以复活你"},
+    {": cancelled (alone)", ": отменено (вы один)", ": visszavonva (egyedül)", ": cancelado (solo)", ": 已取消 (仅你一人)"},
+    {": respawning using a shared life", ": возрождение за общую жизнь", ": újraéledés közös életből",
+     ": reapareciendo con una vida compartida", ": 消耗共享生命重生"},
+    {"Adventure Editor: only the Editor Leader can clear the adventure",
+     "Редактор приключений: очистить приключение может только лидер редактора",
+     "Kalandszerkesztő: csak a szerkesztő vezetője ürítheti ki a kalandot",
+     "Editor de aventuras: solo el líder del editor puede limpiar la aventura",
+     "冒险编辑器: 只有编辑器队长可以清空冒险"},
+    {"Building plan saved to your designs (the shared capital keeps the host's designs; capture or receive your own city via F9 to use yours).",
+     "План здания сохранен в ваши дизайны (общая столица использует дизайны хоста; захватите или получите свой город через F9, чтобы применялись ваши).",
+     "Épületterv elmentve a terveid közé (a közös főváros a szerver terveit tartja meg; foglalj vagy kapj saját várost az F9-en át, hogy a tieid jelenjenek meg).",
+     "Plano de edificio guardado en tus diseños (la capital compartida conserva los diseños del anfitrión; captura o recibe tu propia ciudad mediante F9 para usar los tuyos).",
+     "建筑蓝图已保存到你的设计中 (共享首都保留房主的设计；通过 F9 占领或接收自己的城市即可使用你的设计)。"},
+    {"Building plan saved: your own cities show it for all players (the shared capital keeps the host's designs).",
+     "План здания сохранен: ваши города показывают его у всех игроков (общая столица использует дизайны хоста).",
+     "Épületterv elmentve: a saját városaid minden játékosnál ezt mutatják (a közös főváros a szerver terveit tartja meg).",
+     "Plano de edificio guardado: tus propias ciudades lo muestran a todos los jugadores (la capital compartida conserva los diseños del anfitrión).",
+     "建筑蓝图已保存: 你的城市会向所有玩家显示该设计 (共享首都保留房主的设计)。"},
+    {"CAPTAIN DOWN ", "КАПИТАН ПОВЕРЖЕН ", "KAPITÁNY KIÜTVE ", "CAPITÁN CAÍDO ", "队长倒地 "},
+    {"Cannot advance to Space yet: wait for the Host and any active catch-up or draft.",
+     "Переход в космос пока недоступен: дождитесь хоста и окончания догона/драфта.",
+     "Még nem léphetsz az Űr szakaszba: várd meg a szervert és az aktív felzárkózást vagy draftot.",
+     "Aún no puedes avanzar a Espacio: espera al anfitrión y a cualquier alcance o draft activo.",
+     "暂时无法进入太空阶段: 请等待房主以及当前追赶倒计时或选秀结束。"},
+    {"Captain downed (0 shared lives left)! A teammate must revive nearby within 5 s",
+     "Капитан повержен (общих жизней не осталось)! Напарник должен поднять рядом за 5 с",
+     "Kapitány kiütve (0 közös élet maradt)! Egy csapattársnak 5 mp-en belül fel kell élesztenie a közelben",
+     "¡Capitán caído (quedan 0 vidas compartidas)! Un compañero debe revivirlo cerca en 5 s",
+     "队长倒地 (剩余 0 条共享生命)！队友必须在 5 秒内靠近复活"},
+    {"Captain downed (0 shared lives left, revive on cooldown)!",
+     "Капитан повержен (общих жизней не осталось, поднятие на перезарядке)!",
+     "Kapitány kiütve (0 közös élet maradt, az újraélesztés töltődik)!",
+     "¡Capitán caído (quedan 0 vidas compartidas, revivir en enfriamiento)!",
+     "队长倒地 (剩余 0 条共享生命，复活冷却中)！"},
+    {"City/Village Planner closed: target changed during live gameplay",
+     "Планировщик закрыт: объект изменился во время игры",
+     "Város-/Falu-tervező bezárva: a célpont megváltozott játék közben",
+     "Planificador de ciudad/aldea cerrado: el objetivo cambió durante la partida",
+     "城市/村庄规划器已关闭: 目标在实时游玩中发生变化"},
+    {"DOWN", "ПОВЕРЖЕН", "KIÜTVE", "CAÍDO", "倒地"},
+    {"Diplomacy screen closed: speaker is no longer available",
+     "Окно дипломатии закрыто: собеседник больше недоступен",
+     "Diplomácia ablak bezárva: a tárgyalópartner már nem elérhető",
+     "Pantalla de diplomacia cerrada: el interlocutor ya no está disponible",
+     "外交界面已关闭: 对话方已不可用"},
+    {"Incoming diplomatic message from %s nation", "Входящее дипломатическое сообщение от нации %s",
+     "Bejövő diplomáciai üzenet a(z) %s nemzettől", "Mensaje diplomático entrante de la nación %s",
+     "收到来自 %s 国家的外交消息"},
+    {"Lives: ", "Жизни: ", "Életek: ", "Vidas: ", "生命: "},
+    {"NPC", "ИИ", "MI", "PNJ", "AI"},
+    {"Only the Host can advance the planet to the Space stage.",
+     "Перевести планету в этап Космос может только хост.",
+     "Csak a szerver léptetheti a bolygót az Űr szakaszba.",
+     "Solo el anfitrión puede avanzar el planeta a la fase Espacial.",
+     "只有房主可以将星球推进到太空阶段。"},
+    {"Restored Rivals state and your Own-Progress snapshot from co-op copy; other players' Own-Progress records still live on the original host's PC.",
+     "Состояние Соперников и ваш Свой прогресс восстановлены из копии мира; записи Своего прогресса других игроков остаются на ПК исходного хоста.",
+     "A Riválisok állapota és a Saját haladás pillanatképed visszaállítva a co-op másolatból; a többi játékos Saját haladás adatai az eredeti szerver gépén maradtak.",
+     "Estado de Rivales y tu instantánea de Progreso propio restaurados desde la copia cooperativa; los registros de Progreso propio de otros jugadores siguen en el PC del anfitrión original.",
+     "已从联机副本恢复对手模式状态与你的独立进度快照；其他玩家的独立进度记录仍保存在原房主的电脑上。"},
+    {"Restored your Own-Progress snapshot from this co-op copy; other players' Own-Progress records still live on the original host's PC.",
+     "Ваш Свой прогресс восстановлен из копии мира; записи Своего прогресса других игроков остаются на ПК исходного хоста.",
+     "A Saját haladás pillanatképed visszaállítva ebből a co-op másolatból; a többi játékos Saját haladás adatai az eredeti szerver gépén maradtak.",
+     "Tu instantánea de Progreso propio ha sido restaurada desde esta copia cooperativa; los registros de Progreso propio de otros jugadores siguen en el PC del anfitrión original.",
+     "已从此联机副本恢复你的独立进度快照；其他玩家的独立进度记录仍保存在原房主的电脑上。"},
+    {"Reviving ", "Поднятие ", "Felélesztés ", "Reviviendo ", "正在复活 "},
+    {"Vehicle design saved: your vehicles show it for all players (the host's vehicles keep the host's designs).",
+     "Дизайн техники сохранен: ваша техника показывает его у всех игроков (техника хоста сохраняет дизайны хоста).",
+     "Járműterv elmentve: a járműveid minden játékosnál ezt mutatják (a szerver járművei a szerver terveit tartják meg).",
+     "Diseño de vehículo guardado: tus vehículos lo muestran a todos los jugadores (los vehículos del anfitrión conservan sus diseños).",
+     "载具设计已保存: 你的载具会向所有玩家显示该设计 (房主的载具保留房主的设计)。"},
+    {"Your Civ outfit is saved: your cities' citizens wear it for all players.",
+     "Ваш костюм этапа Цивилизации сохранен: жители ваших городов носят его у всех игроков.",
+     "A Civilizáció öltözéked elmentve: a városaid lakói minden játékosnál ezt viselik.",
+     "Tu atuendo de Civilización está guardado: los ciudadanos de tus ciudades lo llevan para todos los jugadores.",
+     "你的文明阶段服装已保存: 你的城市居民会向所有玩家展示该服装。"},
+    {"the city was not bought: offer rejected", "город не куплен: предложение отклонено",
+     "a város nem került megvásárlásra: ajánlat elutasítva", "la ciudad no fue comprada: oferta rechazada",
+     "未能买下城市: 提议被拒绝"},
 };
 
 struct SettingTr {

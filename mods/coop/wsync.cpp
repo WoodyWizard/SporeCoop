@@ -1290,7 +1290,7 @@ static void deferred_tribe_upgrade_task(void*)
     if (!H || game::mode_id() != modes::kTribe || game::world_epoch() != req.epoch)
         return;
     void* t = game::live(req.tribe_ref);
-    if (!t || !R(t, 0x374))
+    if (!t || !R(t, 0x18D0) || F<uint32_t>(t, 0x38) > 2)
         return;
     // ChooseNewHutModel dereferences tribe+0x368 (mpHut) without a null check: guard mpHut != nullptr.
     if (F<void*>(t, 0x368) != nullptr) {
@@ -1319,7 +1319,7 @@ static int s_tlevel(const Table& want, bool apply)
     if (!tribe_rivals::wsync_policy(tribe_rivals::active(), false).apply_tribe_level)
         return 0; // BUG-1554: guest owns its own swapped tribe (independent hut level & pop cap)
     void* t = player_tribe();
-    if (want.empty() || !t || want[0].v[0] >= 8)
+    if (want.empty() || !t || want[0].v[0] > 2)
         return 0;
     uint32_t w = want[0].v[0];
     uintptr_t capf = S("SporeCoop::cTribe_MaxPopulation"), hudp = S("SporeCoop::TribeHud_ptr");
@@ -1526,6 +1526,16 @@ static void deferred_herd_evo_task(void*)
         return;
     uintptr_t evolved = S("SporeCoop::cHerd_EvolvedSpecies");
     uintptr_t apply_prof = S("SporeCoop::cHerd_ApplyProfile");
+    uintptr_t sp_mgr_get = S("Editors::cSpeciesManager::Get");
+    void* sp_mgr = sp_mgr_get ? skg::cdecl_call<void*>(sp_mgr_get) : nullptr;
+    constexpr uintptr_t kSpeciesMgrGetArchetypeVA = 0x004E00C0u;
+    uintptr_t get_arch = H ? H->rebase(kSpeciesMgrGetArchetypeVA) : 0;
+    static constexpr uint8_t kArchSig[15] = {
+        0x55, 0x8B, 0xEC, 0x81, 0xEC, 0xB4, 0x00, 0x00, 0x00, 0x89, 0x8D, 0x4C, 0xFF, 0xFF, 0xFF
+    };
+    if (!get_arch || !R((void*)get_arch, sizeof(kArchSig)) ||
+        memcmp((const void*)get_arch, kArchSig, sizeof(kArchSig)) != 0)
+        get_arch = 0;
     const uint32_t cur_epoch = game::world_epoch();
     for (const auto& op : ops) {
         if (op.epoch != cur_epoch)
@@ -1553,8 +1563,11 @@ static void deferred_herd_evo_task(void*)
                     if (ns_inst == op.host_key || ns_host == op.host_key) {
                         *(int32_t*)(p + 0xF0) = op.gen;
                         *(void**)(p + 0xA4) = ns;
-                        if (apply_prof)
-                            skg::thiscall<void>(apply_prof, h, ns, (uint8_t)1);
+                        if (apply_prof && sp_mgr && get_arch) {
+                            void* arch = skg::thiscall<void*>(get_arch, sp_mgr, F<uint32_t>(h, 0x88), (uint32_t)op.gen);
+                            if (arch && R(arch, 0x3E0))
+                                skg::thiscall<void>(apply_prof, h, arch, (uint8_t)1);
+                        }
                         // Audit #316 #5: update live non-player mHerdMembers (+0x1004..+0x100C) as 0x00D45E48..0x00D45E9D does.
                         void** mb = F<void**>(h, 0x40);
                         void** me = F<void**>(h, 0x44);

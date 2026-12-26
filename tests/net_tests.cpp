@@ -34,7 +34,12 @@
 #include "net/session.h"
 #include "net/ipmask.h"
 #include "net/kick.h"
+#include "net/sreport.h"
 #include "net/utf8.h"
+#include "wire/adventure.h"
+#include "wire/rivals.h"
+#include "wire/space_diplomacy.h"
+#include "wire/space_map.h"
 #include "recent_servers.h"
 #include "world_resume.h"
 
@@ -6267,6 +6272,337 @@ static void test_bug1801_pre_welcome_and_diag_nan()
     }
 }
 
+// NET-02: large burst of reliable + unreliable packets (>1024) before ACKs arrive must not evict unacked SentPkt records
+static void test_net02_sent_cap_burst()
+{
+    printf("NET-02: burst >1024 reliable + unreliable packets without SentPkt eviction\n");
+    Connection a, b;
+    a.conn_id = b.conn_id = 0x51A2u;
+    uint32_t now = 1000;
+    const int kRelCount = 1400;
+    for (int i = 0; i < kRelCount; i++) {
+        Writer w;
+        w.u32((uint32_t)i);
+        a.send_reliable(MSG_CHAT, w);
+    }
+    // Queue 500 unreliable packets in parallel to try to crowd out reliable SentPkt tracking
+    for (int i = 0; i < 500; i++) {
+        Writer w;
+        w.u32((uint32_t)i);
+        a.send_unreliable(MSG_WORLD_TIME, w);
+    }
+    std::vector<std::vector<uint8_t>> flight;
+    std::vector<uint8_t> pkt;
+    for (int tick = 0; tick < 200; tick++) {
+        now += 2;
+        while (a.build_packet(now, pkt))
+            flight.push_back(pkt);
+        if (flight.size() >= 1500)
+            break;
+    }
+    // Deliver buffered flight after a short delay, then exchange ACKs cleanly
+    now += 80;
+    int got_rel = 0;
+    int expected_next = 0;
+    auto on_b = [&](uint8_t type, Reader& r) {
+        if (type == MSG_CHAT) {
+            uint32_t idx = r.u32();
+            CHECK(r.ok() && (int)idx == expected_next);
+            expected_next++;
+            got_rel++;
+        }
+    };
+    for (const auto& p : flight)
+        b.on_packet(p.data(), p.size(), now, on_b);
+    for (int step = 0; step < 300 && (got_rel < kRelCount || a.pending_reliable() > 0); step++) {
+        now += 15;
+        while (b.build_packet(now, pkt))
+            a.on_packet(pkt.data(), pkt.size(), now, [](uint8_t, Reader&) {});
+        while (a.build_packet(now, pkt))
+            b.on_packet(pkt.data(), pkt.size(), now, on_b);
+    }
+    CHECK(got_rel == kRelCount);
+    CHECK(a.pending_reliable() == 0);
+    CHECK(a.rtt_ms > 0.f);
+}
+
+// NET-19: sreport zip validation rejects deflate bombs, EOCD comments, local/central mismatches,
+// data-descriptor flags, inter-entry/trailing gaps, Windows reserved stems, and CI duplicates,
+// while accepting case-insensitive .INI files in settings/.
+static void test_net19_sreport_zip_hardening()
+{
+    printf("NET-19: sreport check_zip hardening and case-insensitive .INI\n");
+    auto make_zip = [](const std::vector<std::pair<std::string, std::string>>& entries) {
+        std::vector<uint8_t> buf;
+        sreport::ZipOut z;
+        z.out = [&](const uint8_t* p, size_t n) {
+            buf.insert(buf.end(), p, p + n);
+            return true;
+        };
+        for (const auto& kv : entries)
+            z.add(kv.first, reinterpret_cast<const uint8_t*>(kv.second.data()), kv.second.size());
+        z.finish();
+        return buf;
+    };
+    auto wr16 = [](std::vector<uint8_t>& v, size_t off, uint16_t x) {
+        v[off] = (uint8_t)(x & 0xFF);
+        v[off + 1] = (uint8_t)(x >> 8);
+    };
+    auto wr32 = [](std::vector<uint8_t>& v, size_t off, uint32_t x) {
+        for (int i = 0; i < 4; i++)
+            v[off + i] = (uint8_t)((x >> (8 * i)) & 0xFF);
+    };
+
+    // Valid zip including uppercase settings/COOP.INI
+    {
+        auto ok_zip = make_zip({{"logs/sporekit.log", "ok"}, {"settings/COOP.INI", "lang=en\n"}});
+        std::string why;
+        std::vector<std::string> names;
+        CHECK(sreport::check_zip(ok_zip.data(), ok_zip.size(), &why, &names));
+        CHECK(names.size() == 2);
+    }
+    // Windows reserved device stems rejected
+    CHECK(!sreport::allowed_name("logs/CON.log"));
+    CHECK(!sreport::allowed_name("settings/COM1.ini"));
+    CHECK(!sreport::allowed_name("logs/nul.txt"));
+    CHECK(!sreport::allowed_name("logs/LPT9.dmp"));
+    CHECK(sreport::allowed_name("settings/COOP.INI"));
+    CHECK(sreport::allowed_name("logs/console.log"));
+
+    // Case-insensitive duplicate rejected
+    {
+        auto dup = make_zip({{"logs/App.log", "a"}, {"logs/app.log", "b"}});
+        std::string why;
+        CHECK(!sreport::check_zip(dup.data(), dup.size(), &why));
+    }
+    // EOCD comment rejected
+    {
+        auto z = make_zip({{"logs/a.log", "hello"}});
+        size_t eocd = z.size() - 22;
+        wr16(z, eocd + 20, 4);
+        z.insert(z.end(), {'J', 'U', 'N', 'K'});
+        std::string why;
+        CHECK(!sreport::check_zip(z.data(), z.size(), &why));
+    }
+    // Local header mismatch (mutate local header uncompressed size) rejected
+    {
+        auto z = make_zip({{"logs/a.log", "hello"}});
+        wr32(z, 22, 99); // local header usize != central usize (5)
+        std::string why;
+        CHECK(!sreport::check_zip(z.data(), z.size(), &why));
+    }
+    // Data descriptor flag (0x0008) rejected
+    {
+        auto z = make_zip({{"logs/a.log", "hello"}});
+        size_t eocd = z.size() - 22;
+        uint32_t cd_off = (uint32_t)z[eocd + 16] | ((uint32_t)z[eocd + 17] << 8) | ((uint32_t)z[eocd + 18] << 16) |
+                          ((uint32_t)z[eocd + 19] << 24);
+        wr16(z, 6, 0x0808);
+        wr16(z, cd_off + 8, 0x0808);
+        std::string why;
+        CHECK(!sreport::check_zip(z.data(), z.size(), &why));
+    }
+    // Deflate zip bomb (method=8, small csize, huge usize > 64 MB) rejected
+    {
+        auto z = make_zip({{"logs/a.log", "hello"}});
+        size_t eocd = z.size() - 22;
+        uint32_t cd_off = (uint32_t)z[eocd + 16] | ((uint32_t)z[eocd + 17] << 8) | ((uint32_t)z[eocd + 18] << 16) |
+                          ((uint32_t)z[eocd + 19] << 24);
+        const uint32_t bomb = 70u << 20;
+        wr16(z, 8, 8);             // local method = deflate
+        wr32(z, 22, bomb);         // local usize
+        wr16(z, cd_off + 10, 8);   // central method = deflate
+        wr32(z, cd_off + 24, bomb);// central usize
+        std::string why;
+        CHECK(!sreport::check_zip(z.data(), z.size(), &why));
+    }
+    // Total uncompressed cap across multiple deflate entries (> 256 MB) rejected
+    {
+        std::vector<std::pair<std::string, std::string>> ents;
+        for (int i = 0; i < 5; i++)
+            ents.push_back({"logs/f" + std::to_string(i) + ".log", "x"});
+        auto z = make_zip(ents);
+        size_t eocd = z.size() - 22;
+        uint32_t cd_off = (uint32_t)z[eocd + 16] | ((uint32_t)z[eocd + 17] << 8) | ((uint32_t)z[eocd + 18] << 16) |
+                          ((uint32_t)z[eocd + 19] << 24);
+        const uint32_t each = 60u << 20; // 5 * 60 MB = 300 MB > 256 MB
+        size_t cp = cd_off;
+        for (int i = 0; i < 5; i++) {
+            uint32_t loc = (uint32_t)z[cp + 42] | ((uint32_t)z[cp + 43] << 8) | ((uint32_t)z[cp + 44] << 16) |
+                           ((uint32_t)z[cp + 45] << 24);
+            uint16_t nlen = (uint16_t)z[cp + 28] | ((uint16_t)z[cp + 29] << 8);
+            wr16(z, loc + 8, 8);
+            wr32(z, loc + 22, each);
+            wr16(z, cp + 10, 8);
+            wr32(z, cp + 24, each);
+            cp += 46 + nlen;
+        }
+        std::string why;
+        CHECK(!sreport::check_zip(z.data(), z.size(), &why));
+    }
+    // Trailing gap before central directory rejected
+    {
+        auto z = make_zip({{"logs/a.log", "hello"}});
+        size_t eocd = z.size() - 22;
+        uint32_t cd_off = (uint32_t)z[eocd + 16] | ((uint32_t)z[eocd + 17] << 8) | ((uint32_t)z[eocd + 18] << 16) |
+                          ((uint32_t)z[eocd + 19] << 24);
+        z.insert(z.begin() + (ptrdiff_t)cd_off, 8, 0xAA);
+        size_t new_eocd = z.size() - 22;
+        wr32(z, new_eocd + 16, cd_off + 8);
+        std::string why;
+        CHECK(!sreport::check_zip(z.data(), z.size(), &why));
+    }
+}
+
+// NET-20 (chat sanitization/length cap) + NET-27 (lobby role clamping)
+static void test_net20_chat_and_net27_lobby_clamp()
+{
+    printf("NET-20/NET-27: MSG_CHAT sanitize/cap and read_lobby role clamp\n");
+    // NET-27: read_lobby clamps out-of-range roles (>= 4) to 0 in both fix and legacy paths
+    for (bool fix : {false, true}) {
+        Writer w;
+        w.u8(2);
+        w.u8(0); w.u8(1); w.u16(10);
+        w.u8(1); w.u8(0); w.u16(25);
+        w.u8(99); // invalid role for player 0
+        w.u8(2);  // valid role for player 1
+        Reader r(w.data.data(), w.size());
+        std::vector<LobbyEntry> rows;
+        bool has_roles = false;
+        CHECK(read_lobby(r, rows, has_roles, fix));
+        CHECK(has_roles && rows.size() == 2 && rows[0].role == 0 && rows[1].role == 2);
+    }
+
+    // NET-20: Session chat strips control characters, drops control-only messages, caps long payloads
+    Session h, g;
+    std::string err;
+    CHECK(h.host(0, "Host", err));
+    std::string a = "127.0.0.1:" + std::to_string(h.port());
+    CHECK(g.join(a, "Guest", err));
+    std::vector<std::string> h_got, g_got;
+    h.cb.chat = [&](uint8_t id, const std::string& t) {
+        if (id != h.my_id())
+            h_got.push_back(t);
+    };
+    g.cb.chat = [&](uint8_t id, const std::string& t) {
+        if (id != g.my_id())
+            g_got.push_back(t);
+    };
+    tick({&h, &g}, 400);
+    CHECK(g.connected());
+
+    g.send_chat("\r\n\x07\x1B");
+    g.send_chat("hi\r\nthere\x01!");
+    std::string huge(5000, 'A');
+    g.send_chat(huge);
+    h.send_chat("\r\n\x07");
+    h.send_chat("host\r\nline\x02!");
+    h.send_chat(huge);
+    tick({&h, &g}, 400);
+
+    CHECK(h_got.size() == 2);
+    CHECK(g_got.size() == 2);
+    if (h_got.size() == 2) {
+        CHECK(h_got[0].find('\r') == std::string::npos && h_got[0].find('\n') == std::string::npos);
+        CHECK(h_got[0].find('\x01') == std::string::npos);
+        CHECK(h_got[1].size() <= 2000 && h_got[1].size() > 0);
+    }
+    if (g_got.size() == 2) {
+        CHECK(g_got[0].find('\r') == std::string::npos && g_got[0].find('\n') == std::string::npos);
+        CHECK(g_got[0].find('\x02') == std::string::npos);
+        CHECK(g_got[1].size() <= 2000 && g_got[1].size() > 0);
+    }
+    h.leave();
+    g.leave();
+}
+
+// NET-21: strict UTF-8 decoder (reject 0xF5..0xFF, overlongs, surrogates, >U+10FFFF) and wire UTF-8 safe truncation
+static void test_net21_utf8_and_wire_truncation()
+{
+    printf("NET-21: strict utf8::next validation and wire UTF-8 safe truncation\n");
+    auto cp_of = [](const std::string& s) {
+        size_t i = 0;
+        uint32_t cp = utf8::next(s, i);
+        return std::pair<uint32_t, size_t>{cp, i};
+    };
+    // Reject invalid 4-byte leads (0xF5..0xFF), overlongs, UTF-16 surrogates, and >U+10FFFF
+    CHECK(!utf8::valid(std::string("\xF5\x80\x80\x80", 4)));
+    CHECK(!utf8::valid(std::string("\xFF\x80\x80\x80", 4)));
+    CHECK(!utf8::valid(std::string("\xC0\xAF", 2)));             // overlong '/'
+    CHECK(!utf8::valid(std::string("\xC1\xBF", 2)));             // overlong
+    CHECK(!utf8::valid(std::string("\xE0\x80\xAF", 3)));         // overlong 3-byte
+    CHECK(!utf8::valid(std::string("\xF0\x80\x80\xAF", 4)));     // overlong 4-byte
+    CHECK(!utf8::valid(std::string("\xED\xA0\x80", 3)));         // U+D800 high surrogate
+    CHECK(!utf8::valid(std::string("\xED\xBF\xBF", 3)));         // U+DFFF low surrogate
+    CHECK(!utf8::valid(std::string("\xF4\x90\x80\x80", 4)));     // U+110000 out of range
+    CHECK(cp_of(std::string("\xF5\x80\x80\x80", 4)).first == 0xFFFDu);
+    CHECK(cp_of(std::string("\xED\xA0\x80", 3)).first == 0xFFFDu);
+    // Valid boundary codepoints still pass
+    CHECK(utf8::valid(std::string("\xF4\x8F\xBF\xBF", 4)));      // U+10FFFF
+    CHECK(cp_of(std::string("\xF4\x8F\xBF\xBF", 4)).first == 0x10FFFFu);
+    CHECK(utf8::valid(std::string("\xED\x9F\xBF", 3)));          // U+D7FF
+    CHECK(utf8::valid(std::string("\xEE\x80\x80", 3)));          // U+E000
+
+    // Long multi-byte CJK (3 bytes/char) across wire structs must truncate strictly on UTF-8 codepoint boundaries
+    std::string long_cjk;
+    for (int i = 0; i < 60; i++)
+        long_cjk += "\xE6\x98\x9F"; // U+661F (3 bytes) -> 180 bytes
+
+    // wire::space_map::put_colony / get_colony (caps 64, 64, 32 -> 63, 63, 30 bytes)
+    {
+        spacemap::Colony c;
+        c.planet = 0x01020304u;
+        c.name = long_cjk;
+        c.star_name = long_cjk;
+        c.spice_name = long_cjk;
+        Writer w;
+        wire::space_map::put_colony(w, c);
+        Reader r(w.data.data(), w.size());
+        spacemap::Colony got = wire::space_map::get_colony(r);
+        CHECK(r.ok());
+        CHECK(got.name.size() == 63 && utf8::valid(got.name));
+        CHECK(got.star_name.size() == 63 && utf8::valid(got.star_name));
+        CHECK(got.spice_name.size() == 30 && utf8::valid(got.spice_name));
+    }
+    // wire::adventure::HostAdventure (cap kMaxTitleLen = 96 -> 96 bytes, 32 CJK chars)
+    {
+        wire::adventure::HostAdventure ha;
+        ha.active = 1;
+        ha.title = long_cjk;
+        Writer w;
+        ha.write(w);
+        Reader r(w.data.data(), w.size());
+        wire::adventure::HostAdventure got;
+        CHECK(got.read(r));
+        CHECK(got.title.size() <= wire::adventure::kMaxTitleLen && utf8::valid(got.title));
+    }
+    // wire::rivals::Event (cap 128 -> 126 bytes, 42 CJK chars)
+    {
+        wire::rivals::Event ev;
+        ev.code = 1;
+        ev.text = long_cjk;
+        Writer w;
+        ev.write(w);
+        Reader r(w.data.data(), w.size());
+        wire::rivals::Event got;
+        CHECK(got.read(r));
+        CHECK(got.text.size() == 126 && utf8::valid(got.text));
+    }
+    // wire::space_diplomacy::Tribute (cap 64 -> 63 bytes, 21 CJK chars)
+    {
+        wire::space_diplomacy::Tribute tr;
+        tr.npc = 77;
+        tr.action = wire::space_diplomacy::Tribute::kStart;
+        tr.name = long_cjk;
+        Writer w;
+        tr.write(w);
+        Reader r(w.data.data(), w.size());
+        wire::space_diplomacy::Tribute got;
+        CHECK(got.read(r));
+        CHECK(got.name.size() == 63 && utf8::valid(got.name));
+    }
+}
+
 int main(int argc, char** argv)
 {
     if (argc == 2 && std::string(argv[1]) == "--fakepeer-host")
@@ -6451,6 +6787,10 @@ int main(int argc, char** argv)
         {"test_bug1742_session_reentrancy_and_relay_cap", test_bug1742_session_reentrancy_and_relay_cap},
         {"test_bug1743_handshake_roster_and_nan_state", test_bug1743_handshake_roster_and_nan_state},
         {"test_bug1801_pre_welcome_and_diag_nan", test_bug1801_pre_welcome_and_diag_nan},
+        {"test_net02_sent_cap_burst", test_net02_sent_cap_burst},
+        {"test_net19_sreport_zip_hardening", test_net19_sreport_zip_hardening},
+        {"test_net20_chat_and_net27_lobby_clamp", test_net20_chat_and_net27_lobby_clamp},
+        {"test_net21_utf8_and_wire_truncation", test_net21_utf8_and_wire_truncation},
     };
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {
         if (!run_this(tests[i].first, i))

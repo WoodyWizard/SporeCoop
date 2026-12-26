@@ -64,8 +64,10 @@ inline bool read_lobby(Reader& r, std::vector<LobbyEntry>& out, bool& has_roles,
         return true;
     has_roles = true;
     if (fix) {
-        for (auto& e : out)
-            e.role = r.u8();
+        for (auto& e : out) {
+            uint8_t rv = r.u8();
+            e.role = rv < 4 ? rv : 0;
+        }
         if (r.left() >= out.size() * 2) {
             for (auto& e : out)
                 e.role_ack = r.u16();
@@ -77,8 +79,10 @@ inline bool read_lobby(Reader& r, std::vector<LobbyEntry>& out, bool& has_roles,
         for (auto& e : out)
             by_id.push_back(&e);
         std::stable_sort(by_id.begin(), by_id.end(), [](LobbyEntry* a, LobbyEntry* b) { return a->id < b->id; });
-        for (auto* e : by_id)
-            e->role = r.u8();
+        for (auto* e : by_id) {
+            uint8_t rv = r.u8();
+            e->role = rv < 4 ? rv : 0;
+        }
     }
     return r.ok();
 }

@@ -28,6 +28,7 @@
 #include "pause_guard_rt.h"
 #include "i18n.h"
 #include "own_progress.h"
+#include "own_world.h"
 #include "rivals.h"
 #include "settings.h"
 #include "sporekit_game.hpp"
@@ -2434,9 +2435,11 @@ static void handoff_own_progress_tick()
     if (!g_handoff_own_pending && !g_handoff_own_seed_store)
         return;
     const uint32_t m = game::mode_id();
-    if (!g_sw.slot.empty() && !same_slot_path(g_sw.slot, g_handoff_own_slot) && m != modes::kMenu && m != modes::kLoad) {
+    const std::wstring live_slot = current_db_dir(false);
+    if (!live_slot.empty() && !same_slot_path(live_slot, g_handoff_own_slot) && m != modes::kMenu && m != modes::kLoad) {
         g_handoff_own_pending = false;
         g_handoff_own_seed_store = false;
+        g_handoff_own_loaded_slot.clear();
         return;
     }
     if (g_handoff_own_pending) {
@@ -2454,6 +2457,7 @@ static void handoff_own_progress_tick()
             // Loaded into another stage (e.g. evolved since snapshot): drop stale handoff apply.
             g_handoff_own_pending = false;
             g_handoff_own_seed_store = false;
+            g_handoff_own_loaded_slot.clear();
             return;
         }
     }
@@ -2488,6 +2492,8 @@ static void persist_guest_handoff_state(const std::wstring& slot, bool force)
 {
     if (slot.empty())
         return;
+    if (!force && own_world::elsewhere())
+        return;
     if (rivals::enabled() &&
         (rivals::config().any_rivals() || rivals::active_in_stage() || rivals::lobby_any_rivals())) {
         uint32_t rev = rivals::handoff_rev();
@@ -2497,7 +2503,7 @@ static void persist_guest_handoff_state(const std::wstring& slot, bool force)
                 g_handoff_rivals_rev = rev;
         }
     }
-    if (own_progress::active()) {
+    if (own_progress::active() && !own_world::elsewhere() && own_progress::guest_synced()) {
         own_progress::Values v;
         if (own_progress::local_values(v)) {
             char buf[192];
@@ -3051,7 +3057,9 @@ void tick(net::Session& s)
     g_cheat_is_host = s.connected() && s.role() == net::Role::Host;
     g_cheat_is_guest = s.connected() && s.role() == net::Role::Client;
     update_rivals_editor_tracker();
+    const uint32_t cur_mode = game::mode_id();
     if (!g_cheat_is_guest && g_sw.m.coop && !g_sw.slot.empty() && !g_sw.m.host.empty() &&
+        cur_mode != 0 && cur_mode != modes::kMenu && cur_mode != modes::kLoad &&
         g_sw.m.host != s.name_of(0)) {
         try_import_handoff_for_slot(g_sw.slot, g_sw.m.host, false);
     }
@@ -3595,6 +3603,7 @@ static bool load_now(const std::wstring& slot, const std::string& planet_file, s
             skg::thiscall<void>(readstars, sm);
     // the menu intro must not survive into the stage (see end_menu_intro); in the menu nothing else plays
     end_menu_intro(game::mode_id() == modes::kMenu, "at the load");
+    g_sw.next = 0; // force immediate slot_tick refresh on next frame so g_sw.slot tracks the newly opened slot
     skg::thiscall<void>(loadby, mgr, name.c_str());
     H->log(M, SK_INFO, "world: loading %s from %s", planet_file.c_str(), narrow(slot).c_str());
     return true;
@@ -3649,9 +3658,23 @@ static void finish(const std::string& host_name, const std::string& host_addr, u
     }
     if (!note.empty())
         g_feed(note);
+    auto is_ignored_sidecar = [](const std::string& rel) {
+        size_t sl = rel.find_last_of("/\\");
+        std::string name = sl == std::string::npos ? rel : rel.substr(sl + 1);
+        for (auto& ch : name)
+            ch = (char)tolower((unsigned char)ch);
+        if (name.size() >= 13 && name.compare(0, 9, "sporecoop") == 0 && name.compare(name.size() - 4, 4, ".txt") == 0)
+            return true;
+        if (name.size() >= 4 && name.compare(name.size() - 4, 4, ".tmp") == 0)
+            return true;
+        return false;
+    };
     std::vector<const File*> files;
-    for (auto& [i, f] : g_in.files)
+    for (auto& [i, f] : g_in.files) {
+        if (is_ignored_sidecar(f.rel))
+            continue;
         files.push_back(&f);
+    }
     std::string werr;
     bool moved = false;
     bool wrote = slotfs::write_or_fallback(games_dir(), slot, current_db_dir(), files, host_name, g_in.offer.planet,
@@ -3676,6 +3699,13 @@ static void finish(const std::string& host_name, const std::string& host_addr, u
         g_in = In{};
         return;
     }
+    const bool is_rivals = rivals::enabled() &&
+                           (rivals::config().any_rivals() || rivals::active_in_stage() || rivals::lobby_any_rivals());
+    const bool is_own_prog = own_progress::active() || settings::get(settings::kSharedDna) == 2;
+    if (!is_rivals)
+        DeleteFileW((slot + L"\\sporecoop_rivals.txt").c_str());
+    if (!is_own_prog)
+        DeleteFileW((slot + L"\\sporecoop_own_progress.txt").c_str());
     append_coop_mode_marker(slot);
     persist_guest_handoff_state(slot, true);
     creations::flush_slot_cache(host_name, g_in.offer.planet);

@@ -15,11 +15,11 @@ namespace wire::space_map {
 inline void put_colony(net::Writer& w, const spacemap::Colony& c)
 {
     w.u32(c.planet);
-    w.str8(c.name.substr(0, 64));
-    w.str8(c.star_name.substr(0, 64));
+    w.str8(c.name.substr(0, utf8::cut_bytes(c.name, 64)));
+    w.str8(c.star_name.substr(0, utf8::cut_bytes(c.star_name, 64)));
     for (uint32_t k : c.spice)
         w.u32(k);
-    w.str8(c.spice_name.substr(0, 32));
+    w.str8(c.spice_name.substr(0, utf8::cut_bytes(c.spice_name, 32)));
     w.u16(c.cities);
     w.u8(c.home ? 1 : 0);
 }
@@ -49,8 +49,8 @@ inline void put_head(net::Writer& w, const spacemap::Roster& r, bool with_pos)
     w.f32(with_pos ? r.galaxy_pos.x : 0.f);
     w.f32(with_pos ? r.galaxy_pos.y : 0.f);
     w.f32(with_pos ? r.galaxy_pos.z : 0.f);
-    w.str8(r.empire_name.substr(0, 64));
-    w.str8(r.star_now_name.substr(0, 64));
+    w.str8(r.empire_name.substr(0, utf8::cut_bytes(r.empire_name, 64)));
+    w.str8(r.star_now_name.substr(0, utf8::cut_bytes(r.star_now_name, 64)));
     w.u32(r.color);
     w.u32(r.political_id);
     w.u32((uint32_t)r.money);
@@ -185,7 +185,7 @@ inline std::vector<uint8_t> put_cities(const std::vector<City>& v)
         w.f32(c.happy);
         w.u32((uint32_t)c.specialty);
         w.u32(c.wall);
-        w.str8(c.name.substr(0, std::min<size_t>(c.name.size(), 64)));
+        w.str8(c.name.substr(0, utf8::cut_bytes(c.name, 64)));
         uint8_t nb = (uint8_t)std::min<size_t>(c.buildings.size(), kBuildingMax);
         w.u8(nb);
         for (uint8_t b = 0; b < nb; b++) {

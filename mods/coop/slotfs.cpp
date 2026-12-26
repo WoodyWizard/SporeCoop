@@ -203,6 +203,24 @@ static bool read_whole(const std::wstring& p, uint64_t expect, std::vector<uint8
     return true;
 }
 
+static bool skip_share_file(const std::wstring& rel, const std::wstring& name, const std::wstring& skip)
+{
+    auto lower = [](std::wstring s) {
+        for (auto& ch : s)
+            ch = towlower(ch);
+        return s;
+    };
+    std::wstring lr = lower(rel), ln = lower(name);
+    if (!skip.empty() && lr == lower(skip))
+        return true;
+    // Skip SporeCoop sidecars (sporecoop*.txt) and temporary files (*.tmp) case-insensitively.
+    if (ln.size() >= 13 && ln.compare(0, 9, L"sporecoop") == 0 && ln.compare(ln.size() - 4, 4, L".txt") == 0)
+        return true;
+    if (ln.size() >= 4 && ln.compare(ln.size() - 4, 4, L".tmp") == 0)
+        return true;
+    return false;
+}
+
 static bool collect_dir(const std::wstring& root, const std::wstring& rel, std::vector<File>& out, uint64_t& total,
                         std::string& err, const std::wstring& skip)
 {
@@ -226,7 +244,7 @@ static bool collect_dir(const std::wstring& root, const std::wstring& rel, std::
                 break;
             continue;
         }
-        if (r == skip)
+        if (skip_share_file(r, n, skip))
             continue;
         std::string s = narrow(r);
         for (auto& c : s)

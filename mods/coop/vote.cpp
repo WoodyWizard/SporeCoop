@@ -237,9 +237,12 @@ constexpr uintptr_t kCreatureResetStateVA = 0x00C02D80u;
 
 int pause_reason_count(uint32_t reason);
 
-static void unwind_civ_ship_launch(const char* why)
+static void unwind_civ_ship_launch(const char* why, bool clear_stage_flag = true)
 {
-    clear_stage_end_flag(modes::kCiv, why);
+    if (game::mode_id() != modes::kCiv)
+        return;
+    if (clear_stage_flag)
+        clear_stage_end_flag(modes::kCiv, why);
     uintptr_t tm_get = H->sym("Simulator::cGameTimeManager::Get");
     uintptr_t tm_res = H->sym("Simulator::cGameTimeManager::Resume");
     if (void* tm = tm_get ? skg::cdecl_call<void*>(tm_get) : nullptr) {
@@ -255,17 +258,20 @@ static void unwind_civ_ship_launch(const char* why)
                 lock--;
         }
     }
-    if (uintptr_t cm_get = H->rebase(kSimCameraMgrGetVA); cm_get && skg::readable((const void*)cm_get, 6)) {
-        const auto* cb = (const uint8_t*)cm_get;
-        if (cb[0] == 0xA1 && cb[5] == 0xC3) {
-            if (void* cm = skg::cdecl_call<void*>(cm_get); cm && skg::readable((uint8_t*)cm + 0x364, 1))
-                skg::field<uint8_t>(cm, 0x364) = 1;
+    if (clear_stage_flag) {
+        if (uintptr_t cm_get = H->rebase(kSimCameraMgrGetVA); cm_get && skg::readable((const void*)cm_get, 6)) {
+            const auto* cb = (const uint8_t*)cm_get;
+            if (cb[0] == 0xA1 && cb[5] == 0xC3) {
+                if (void* cm = skg::cdecl_call<void*>(cm_get); cm && skg::readable((uint8_t*)cm + 0x364, 1))
+                    skg::field<uint8_t>(cm, 0x364) = 1;
+            }
         }
+        if (uintptr_t f = H->sym("SporeCoop::CreatureEvolutionPending_flag"); f && skg::readable((void*)f, 1))
+            *(uint8_t*)f = 0;
+        g_evo_flag_refused = true;
     }
-    if (uintptr_t f = H->sym("SporeCoop::CreatureEvolutionPending_flag"); f && skg::readable((void*)f, 1))
-        *(uint8_t*)f = 0;
-    g_evo_flag_refused = true;
-    LOG("evolution: unwound Civ Advance-to-Space pause/input/camera/flag state (%s)", why);
+    LOG("evolution: unwound Civ Advance-to-Space pause/input%s state (%s)",
+        clear_stage_flag ? "/camera/flag" : " refcount", why);
 }
 
 // Audit #280 VA-P1-23: cleanly exit avatar BT 0x02D852F0 (kMating) / 0xD23FE7CA (kMatingAtNest)
@@ -1193,7 +1199,7 @@ bool SK_CDECL h_Submit(void* req)
         g_evo_flag_refused = true;
         if (req_stage_end) {
             if (mode == modes::kCiv && req_editor == designs::kShipEditor)
-                unwind_civ_ship_launch("repeat Civ ship request while submit pending");
+                unwind_civ_ship_launch("repeat Civ ship request while submit pending", !g_req_own_stage_end);
             else if (!g_req_own_stage_end)
                 clear_stage_end_flag(mode, "repeat stage-end request while submit pending");
         }
@@ -1336,7 +1342,7 @@ bool SK_CDECL h_Submit(void* req)
                 g_evo_flag_refused = true;
                 if (req_stage_end) {
                     if (mode == modes::kCiv && editor == designs::kShipEditor)
-                        unwind_civ_ship_launch("host repeat Civ ship request while submit queued");
+                        unwind_civ_ship_launch("host repeat Civ ship request while submit queued", !g_req_own_stage_end);
                     else if (!g_req_own_stage_end)
                         clear_stage_end_flag(mode, "host repeat stage-end request while submit queued");
                 }
@@ -1369,7 +1375,7 @@ bool SK_CDECL h_Submit(void* req)
                 g_evo_flag_refused = true;
                 if (req_stage_end) {
                     if (mode == modes::kCiv && editor == designs::kShipEditor)
-                        unwind_civ_ship_launch("host Civ ship request refused during active vote");
+                        unwind_civ_ship_launch("host Civ ship request refused during active vote", !g_vote_stage_end);
                     else if (!g_vote_stage_end)
                         clear_stage_end_flag(mode, "host stage-end request refused during active vote");
                 }
@@ -1556,8 +1562,8 @@ static bool switch_hold(bool at_end, void* from)
     g_vote_stats.switch_votes++;
     if (start_action_vote(g_name + i18n::tr(" wants to move on to the Creature stage"),
                           i18n::tr("the Creature stage starts"), [at_end] {
-        if (game::mode_id() != modes::kCell) {
-            LOG("the Creature stage: the vote passed out of the Cell stage, nothing to start");
+        if (!g_sess.connected() || game::mode_id() != modes::kCell) {
+            LOG("the Creature stage: the vote passed out of the Cell stage or offline, nothing to start");
             return;
         }
         g_switch_passed_at = H->time_seconds();
@@ -1773,15 +1779,41 @@ std::function<void()> g_vote_action_due;
 busy::Wait g_vote_action_wait;
 bool g_vote_action_told = false;
 uint32_t g_vote_action_mode = 0;
+uint32_t g_vote_action_epoch = 0;
+uint64_t g_vote_action_gen = 1;
+
+struct QueuedVoteAction {
+    uint64_t gen = 0;
+    std::function<void()> fn;
+};
+
+void vote_action_cancel()
+{
+    ++g_vote_action_gen;
+    g_vote_action_due = nullptr;
+    g_vote_action_wait = {};
+    g_vote_action_told = false;
+    g_vote_action_mode = 0;
+    g_vote_action_epoch = 0;
+}
+
+LIFECYCLE_STATE("core.vote_action", lifecycle::kSession | lifecycle::kWorld, nullptr,
+                [] { vote_action_cancel(); },
+                []() -> size_t { return g_vote_action_due ? 1 : 0; });
 
 void vote_action_tick(double now)
 {
     if (!g_vote_action_due)
         return;
+    if (!g_sess.connected() || (g_vote_action_epoch && game::world_epoch() != g_vote_action_epoch)) {
+        LOG("the vote's action is dropped: the session or world changed");
+        vote_action_cancel();
+        return;
+    }
     unsigned all = game_busy();
     if (game::mode_id() != g_vote_action_mode && !(all & (busy::kLoading | busy::kEditor))) {
         LOG("the vote's action is dropped: the stage was left");
-        g_vote_action_due = nullptr;
+        vote_action_cancel();
         return;
     }
     unsigned b = all & busy::kActionGate;
@@ -1793,12 +1825,22 @@ void vote_action_tick(double now)
         }
         return;
     }
-    static std::function<void()> run;
-    run = std::move(g_vote_action_due);
+    auto* qa = new QueuedVoteAction{g_vote_action_gen, std::move(g_vote_action_due)};
     g_vote_action_due = nullptr;
     g_vote_action_wait = {};
     g_vote_action_told = false;
-    H->run_outside_frame([](void*) { g_vote_stats.vote_actions_run++; if (run) run(); }, nullptr);
+    g_vote_action_mode = 0;
+    g_vote_action_epoch = 0;
+    H->run_outside_frame(
+        [](void* arg) {
+            std::unique_ptr<QueuedVoteAction> act(static_cast<QueuedVoteAction*>(arg));
+            if (!act || act->gen != g_vote_action_gen || !g_sess.connected())
+                return;
+            g_vote_stats.vote_actions_run++;
+            if (act->fn)
+                act->fn();
+        },
+        qa);
 }
 
 void finish_vote(const char* why)
@@ -1836,6 +1878,7 @@ void finish_vote(const char* why)
         g_vote_action_wait = {};
         g_vote_action_told = false;
         g_vote_action_mode = game::mode_id();
+        g_vote_action_epoch = game::world_epoch();
         vote_action_tick(H->time_seconds());
     }
     if (req) { // the editor opens from submit_tick (outside the frame) once no world save is written
@@ -2133,12 +2176,13 @@ void vote_tick(double now)
             }
         }
     bool all = true;
-    int away = 0, editing = 0, onway = 0, arriving = 0;
+    int away = 0, editing = 0, onway = 0, arriving = 0, in_world = 0;
     for (auto& p : g_sess.players()) {
-        if (p.id != 0 && g_vote_present_fix && !g_vote_superweapon && own_world::peer_elsewhere((uint8_t)p.id)) {
+        if (p.id != 0 && g_vote_present_fix && own_world::peer_elsewhere((uint8_t)p.id)) {
             away++; // BUG-0801: plays another world, ignores the vote (BUG-0702): not waited for
             continue;
         }
+        in_world++;
         if (p.id != 0 && g_vote.arrival && !g_lobby.is_ready(p.id) &&
             peer_takes_arrival_editor((uint8_t)p.id)) {
             if (g_arrival_wait_fix) { // BUG-1336: a quick arrival is waited for
@@ -2193,8 +2237,8 @@ void vote_tick(double now)
         g_vote_away_last = away;
         trace::line("vote", "%d player(s) in another world: not waited for (BUG-0801)", away);
     }
-    if (g_vote_start_fix && g_vote_superweapon && g_sess.players().size() <= 1) {
-        // BUG-1946: never auto-fire a superweapon solo if the other player left before voting.
+    if (g_vote_start_fix && g_vote_superweapon && in_world <= 1) {
+        // BUG-1946: never auto-fire a superweapon solo if no other in-world player can vote.
         notice(g_vote.text + i18n::tr(": cancelled (alone)", ": отменено (вы один)"), -1);
         drop_vote("alone");
     } else if (all)

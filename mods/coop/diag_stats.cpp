@@ -21,6 +21,7 @@
 namespace support {
 
 void sync_set_interval(double s); // diag_sync.cpp
+void sync_on_player_leave(uint8_t id); // diag_sync.cpp
 
 #define SLOG(...) g_H->log(g_M, SK_INFO, __VA_ARGS__)
 #define SWARN(...) g_H->log(g_M, SK_WARN, __VA_ARGS__)
@@ -51,6 +52,10 @@ static diag_perf::PhaseTracker g_phase_hist;
 
 void record_mod_frame_ms(double ms) { g_mod_hist.record(ms); }
 void record_phase_ms(diag_perf::Phase phase, double ms) { g_phase_hist.record(phase, ms); }
+void frame_phases_begin() { g_phase_hist.begin_frame(); }
+void frame_phase_enter(diag_perf::Phase phase, double t_sec) { g_phase_hist.enter_phase(phase, t_sec); }
+void frame_phase_leave(diag_perf::Phase phase, double t_sec) { g_phase_hist.leave_phase(phase, t_sec); }
+void frame_phases_commit() { g_phase_hist.commit_frame(); }
 
 // BUG-1529 (the tearing report, out/research/dc-report-tearing-20261116.md): Spore stops drawing and pauses itself while
 // its window is minimized or not in the foreground (an Alt+Tab, an overlay, Explorer over a full-screen game); every such
@@ -798,6 +803,7 @@ void on_player_leave(uint8_t id, uint8_t reason)
     else
         SLOG("net: player %u left: %s", id, reason == 1 ? "timed out" : "said goodbye or rejoined");
     g_net.erase(id);
+    sync_on_player_leave(id);
 }
 
 // lifecycle-exempt: takes redacted disconnect reason string; diagnostics logger called by session_glue.cpp cb.disconnected
