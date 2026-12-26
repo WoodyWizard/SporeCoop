@@ -35,6 +35,9 @@ static std::map<uint32_t, std::pair<uint8_t, std::vector<uint8_t>>> g_store; // 
 static std::vector<lineage::Cand> g_pool;   // host: the cells spawns may take
 static std::set<uint32_t> g_registered;     // shared keys registered on this game
 static std::set<uint32_t> g_preloaded;      // preloaded in this Cell stage
+static std::vector<uint32_t> g_preload_queue; // Pass 3 (CC-30): keys queued for run_outside_frame preload
+static bool g_preload_scheduled;
+static uint32_t g_preload_gen;
 static bool g_consent;                      // guest: the co-op window's box
 static double g_offer_at = -100, g_send_at = -100;
 static unsigned g_share = lineage::kSharePercent;
@@ -211,20 +214,21 @@ static void send_tick(double now)
     }
 }
 
-// both, in Cell: every registered cell's model loaded for the cell graphics before a cell of it is drawn, as the
-// editor does for the avatar (#211: PreloadModel and cCellGFX::PreloadCreature)
-static void preload_tick()
+static void preload_cells_task(void* arg)
 {
-    if (game::mode_id() != modes::kCell || !modes::cell_game()) {
-        g_preloaded.clear();
+    const uint32_t gen = (uint32_t)(uintptr_t)arg;
+    g_preload_scheduled = false;
+    if (gen != g_preload_gen || !session() || game::mode_id() != modes::kCell || !modes::cell_game()) {
+        g_preload_queue.clear();
         return;
     }
-    // PreloadCreature reads the cell graphics (*cCellGFX::_ptr)+0x58 without a check: only while they exist
     uint8_t* gfx = a_GfxPtr ? *(uint8_t**)a_GfxPtr : nullptr;
-    if (!gfx || !*(void**)(gfx + 0x58))
+    if (!gfx || !skg::readable(gfx + 0x58, 4) || !*(void**)(gfx + 0x58))
         return;
-    for (uint32_t k : g_registered) {
-        if (g_preloaded.count(k) || g_preloaded.size() >= 256)
+    std::vector<uint32_t> batch;
+    batch.swap(g_preload_queue);
+    for (uint32_t k : batch) {
+        if (g_preloaded.size() >= 256 || !g_registered.count(k) || g_preloaded.count(k))
             continue;
         g_preloaded.insert(k);
         if (a_PreloadModel)
@@ -232,6 +236,31 @@ static void preload_tick()
         if (a_PreloadCreature)
             skg::cdecl_call<void>(a_PreloadCreature, k);
         g_preloads++;
+    }
+}
+
+// both, in Cell: every registered cell's model loaded for the cell graphics before a cell of it is drawn, as the
+// editor does for the avatar (#211: PreloadModel and cCellGFX::PreloadCreature); deferred outside Present (CC-30).
+static void preload_tick()
+{
+    if (game::mode_id() != modes::kCell || !modes::cell_game()) {
+        g_preloaded.clear();
+        g_preload_queue.clear();
+        return;
+    }
+    // PreloadCreature reads the cell graphics (*cCellGFX::_ptr)+0x58 without a check: only while they exist
+    uint8_t* gfx = a_GfxPtr ? *(uint8_t**)a_GfxPtr : nullptr;
+    if (!gfx || !skg::readable(gfx + 0x58, 4) || !*(void**)(gfx + 0x58))
+        return;
+    for (uint32_t k : g_registered) {
+        if (g_preloaded.count(k) || g_preloaded.size() + g_preload_queue.size() >= 256)
+            continue;
+        if (std::find(g_preload_queue.begin(), g_preload_queue.end(), k) == g_preload_queue.end())
+            g_preload_queue.push_back(k);
+    }
+    if (!g_preload_queue.empty() && !g_preload_scheduled && H) {
+        g_preload_scheduled = true;
+        H->run_outside_frame(preload_cells_task, (void*)(uintptr_t)g_preload_gen);
     }
 }
 
@@ -308,10 +337,15 @@ void on_session_end()
     g_store.clear();
     g_mine.clear();
     g_sent_host.clear();
+    // Pass 3 (CC-30): creations::on_session_end drops g_line_pkgs, so clear registered/preloaded 0x7B keys too.
+    g_registered.clear();
+    g_preloaded.clear();
+    g_preload_queue.clear();
+    g_preload_scheduled = false;
+    g_preload_gen++;
     g_offered_last = false;
     g_consent = false; // asked again in every session
     g_offer_at = -100;
-    // (the registered packages stay, as the line creations': nothing of a player's own answers for a 0x7B key)
 }
 
 int box()
@@ -373,7 +407,12 @@ bool pick(bool any_diet, bool native_carn, bool native_herb, int (*diet_of)(uint
 }
 
 bool is_lineage(uint32_t instance) { return g_registered.count(instance) != 0; }
-void cell_left() { g_preloaded.clear(); }
+void cell_left()
+{
+    g_preloaded.clear();
+    g_preload_queue.clear();
+    g_preload_gen++;
+}
 void count_swap(bool swapped) { g_swaps_seen += swapped; }
 
 std::string status()

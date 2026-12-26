@@ -482,13 +482,24 @@ std::string debug(const std::vector<std::string>& a)
                          "strays=%u (keepalive %u, dying/dead %u) keepalive=%u dying=%u dead=%u stray_levels=",
                          cells_live(), used, live, own, fg, other_q, mirrors, (unsigned)g_mirrors.size(), puppets, strays,
                          stray_keep, stray_dying, keep, dying, dead);
+        if (n < 0)
+            n = 0;
+        else if ((size_t)n >= sizeof b)
+            n = (int)(sizeof b - 1);
+        auto append = [&](const char* fmt, auto... args) {
+            if (n < 0 || (size_t)n >= sizeof b - 1)
+                return;
+            int w = snprintf(b + n, sizeof b - (size_t)n, fmt, args...);
+            if (w > 0)
+                n = std::min<int>(n + w, (int)(sizeof b - 1));
+        };
         for (auto& [lv, k] : stray_levels)
-            n += snprintf(b + n, sizeof b - std::min<size_t>(n, sizeof b), "%d:%u ", lv, k);
-        n += snprintf(b + n, sizeof b - std::min<size_t>(n, sizeof b), " background=%u (over 150 m %u, keepalive %u, mirrors %u) bg_culled=%u leave_writes=%u leave_dropped=%u bg_levels=",
-                      bg, bg_far, bg_keep, bg_host, g_n.bg_culled, g_n.leave_writes, g_n.leave_dropped);
+            append("%d:%u ", lv, k);
+        append(" background=%u (over 150 m %u, keepalive %u, mirrors %u) bg_culled=%u leave_writes=%u leave_dropped=%u bg_levels=",
+               bg, bg_far, bg_keep, bg_host, g_n.bg_culled, g_n.leave_writes, g_n.leave_dropped);
         for (auto& [lv, k] : bg_levels)
-            n += snprintf(b + n, sizeof b - std::min<size_t>(n, sizeof b), "%d:%u ", lv, k);
-        n = std::min<int>(n, (int)sizeof b - 1);
+            append("%d:%u ", lv, k);
+        b[std::clamp(n, 0, (int)(sizeof b - 1))] = '\0';
         return std::string(b) + "\n";
     }
     if (!a.empty() && a[0] == "mirrors") { // live local pool indices, for checking cleanup after leave

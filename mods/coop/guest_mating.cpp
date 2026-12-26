@@ -12,7 +12,9 @@
 // Evolve now route). Once per mating action. Off: the creature waits in its mating action (0.7.15).
 // docs/re/creature.md#creature-guest-mating.
 #include "coop_state.h"
+#include "creature_rivals.h"
 #include "drama.h"
+#include "lifecycle.h"
 #include "revive.h"
 
 namespace coop_core {
@@ -31,7 +33,18 @@ constexpr double kRequestWait = 8.0; // s for the game's request after the messa
 static double g_since = -1, g_near_since = -1, g_sent_at = -1;
 static int g_sent; // messages sent in this mating action
 static uint32_t g_prev_mode = 0;
+static double g_editor_return_until = -1.0; // Pass 3 (CC-18): persists across kLoad and av==nullptr frames
 static uint32_t g_ended, g_ended_far, g_bt_exits; // tests (coop.cocoon)
+
+LIFECYCLE_STATE(
+    "guest_mating.state", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    [] {
+        g_since = g_near_since = g_sent_at = -1.0;
+        g_sent = 0;
+        g_prev_mode = 0;
+        g_editor_return_until = -1.0;
+    },
+    []() -> size_t { return (g_sent > 0 ? 1u : 0u) + (g_editor_return_until > 0.0 ? 1u : 0u); });
 
 static uint32_t avatar_node(void* av)
 {
@@ -62,25 +75,34 @@ static void send_done(void*)
         return;
     bool r = o_CreatureGameMsg(g_creature_game, kMatingDone, nullptr);
     LOG("guest mating: the creature game's mating-done message 0x%08X -> %d (BUG-1305)", kMatingDone, (int)r);
-    // VA-P1-23: NotifyWantToGoToEditor(1) arms the timer without requiring kMating; exit BT cleanly so a refused
-    // or rerouted own-editor transition never leaves the avatar stuck in kMating / heart loop.
-    exit_mating_bt(nullptr);
+    // Pass 3 (CC-18): do NOT call exit_mating_bt here; doing so cleared `mating` immediately on the next tick and
+    // turned the g_sent < 2 retry branch into dead code. Editor return and retry timeout exit kMating cleanly.
 }
 
 void guest_mating_tick(double now)
 {
-    const bool returned_from_editor =
-        g_mode == modes::kCreature && (g_prev_mode == modes::kEditor || g_prev_mode == modes::kEdit);
+    // Pass 3 (CC-18): latch an editor-return window whenever leaving kEditor/kEdit so intervening kLoad and
+    // av == nullptr frames never discard the return signal before the avatar spawns in Creature Stage.
+    if ((g_prev_mode == modes::kEditor || g_prev_mode == modes::kEdit) &&
+        g_mode != modes::kEditor && g_mode != modes::kEdit) {
+        g_editor_return_until = now + 10.0;
+    }
     g_prev_mode = g_mode;
     void* av = g_mode == modes::kCreature ? game::avatar() : nullptr;
     const uint32_t node = av ? avatar_node(av) : 0;
     const bool mating = node == kMating || node == kMatingAtNest;
-    if (returned_from_editor && mating && g_guest_mating_fix && g_sess.role() == net::Role::Client &&
-        g_sess.connected()) {
-        g_since = g_near_since = g_sent_at = -1;
-        g_sent = 0;
-        H->run_outside_frame(exit_mating_bt, nullptr);
-        return;
+    if (g_editor_return_until > 0.0) {
+        if (now > g_editor_return_until) {
+            g_editor_return_until = -1.0;
+        } else if (g_mode == modes::kCreature && av != nullptr) {
+            g_editor_return_until = -1.0;
+            if (mating && g_guest_mating_fix && g_sess.role() == net::Role::Client && g_sess.connected()) {
+                g_since = g_near_since = g_sent_at = -1;
+                g_sent = 0;
+                H->run_outside_frame(exit_mating_bt, nullptr);
+                return;
+            }
+        }
     }
     if (!g_guest_mating_fix || !mating || revive::down() || g_sess.role() != net::Role::Client || !g_sess.connected()) {
         g_since = g_near_since = g_sent_at = -1;
@@ -90,16 +112,19 @@ void guest_mating_tick(double now)
     if (g_since < 0)
         g_since = now;
     void* mate = drama::mate();
-    // BUG-1710 (CRE-15): accept game::is_puppet(mate) as defense-in-depth alongside DramaManager_IsMateCandidate hook
-    if (!mate || (!npc::is_proxy(mate) && !game::is_puppet(mate))) // (a mate of this game's own runs its own AI)
+    const bool remote_mate = mate && (npc::is_proxy(mate) || game::is_puppet(mate));
+    // Pass 3 (CC-18): include local family mates when in Creature Rivals or Host-away so a refused editor entry
+    // cannot trap the avatar in kMating (wait full kStall before acting on a local AI mate).
+    const bool local_fallback_mate = mate && !remote_mate && (creature_rivals::active() || g_wstate.host_away);
+    if (!remote_mate && !local_fallback_mate)
         return;
     const float d = net::dist(game::position(av), game::position(mate));
-    if (d <= kNear) {
+    if (remote_mate && d <= kNear) {
         if (g_near_since < 0)
             g_near_since = now;
     } else
         g_near_since = -1;
-    const bool met = g_near_since >= 0 && now - g_near_since >= kNearFor;
+    const bool met = remote_mate && g_near_since >= 0 && now - g_near_since >= kNearFor;
     if (g_sent >= 2) {
         if (g_sent_at >= 0 && now - g_sent_at >= kRequestWait) {
             // Refused or timed out after retries: exit kMating so hearts/editor loop never stick.

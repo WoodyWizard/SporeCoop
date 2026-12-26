@@ -103,7 +103,7 @@ static void test_hits()
             CHECK(t.size() <= 7);
     }
     teamplay::HitTable t(6.0);
-    char a, b;
+    char a = 0, b = 0;
     CHECK(!t.hit(&a, 0, 0));
     CHECK(t.hit(&a, 1, 2));  // another player within the window: joint
     CHECK(!t.hit(&b, 1, 2));
@@ -1477,6 +1477,63 @@ int main(int argc, char** argv)
         CHECK(nest::should_protect_egg_from_attacker(true, true));
         CHECK(!nest::should_protect_egg_from_attacker(false, true)); // wild NPC allowed to raid egg
         CHECK(!nest::should_protect_egg_from_attacker(true, false));
+    }
+    // Pass 3 (CC-01, CC-08, CC-11, CC-14, CC-17, CC-21, CC-23)
+    {
+        // CC-01: Host PosseOnTick strips ONLY dead Guest/Rival packmates and dead Summon Flocks
+        CHECK(npc_logic::should_strip_on_host_posse_tick(true, true));
+        CHECK(!npc_logic::should_strip_on_host_posse_tick(true, false));  // alive Guest packmate stays visible for Posse BT
+        CHECK(!npc_logic::should_strip_on_host_posse_tick(false, true));  // Host's own packmate untouched
+        CHECK(!npc_logic::should_strip_on_host_posse_tick(false, false));
+
+        // CC-08: AllyInNeed owner resolved strictly from stimulus attacker ebp
+        CHECK(npc_logic::ally_in_need_owner(false, false, 255u, false, 255u) == 255u); // null attacker
+        CHECK(npc_logic::ally_in_need_owner(true, false, 255u, true, 255u) == 0u);     // Host avatar
+        CHECK(npc_logic::ally_in_need_owner(true, true, 2u, true, 255u) == 2u);        // Guest 2 puppet (even with 0x200)
+        CHECK(npc_logic::ally_in_need_owner(true, false, 255u, false, 3u) == 3u);      // Guest 3 packmate
+        CHECK(npc_logic::ally_in_need_owner(true, false, 255u, false, 255u) == 255u);  // wild attacker
+
+        // CC-11: kill DNA credit requires HP damage type, alive lethal target, and effective avatar attacker
+        CHECK(npc_logic::should_push_kill_credit(true, false, 10.f, 15.f, true));
+        CHECK(!npc_logic::should_push_kill_credit(false, false, 10.f, 15.f, true));  // stun type 3 rejected
+        CHECK(!npc_logic::should_push_kill_credit(true, true, 10.f, 15.f, true));    // already dead
+        CHECK(!npc_logic::should_push_kill_credit(true, false, 20.f, 15.f, true));   // non-lethal
+        CHECK(!npc_logic::should_push_kill_credit(true, false, 10.f, 15.f, false));  // null attacker
+
+        // CC-14: relayed migration drops Host a_GoalComplete DNA only when Guest already sent wire_dna > 0
+        CHECK(nest::relayed_migrate_should_drop_dna(true, 0.f));
+        CHECK(nest::relayed_migrate_should_drop_dna(true, 25.f));
+        CHECK(nest::relayed_migrate_should_drop_dna(false, 25.f));
+        CHECK(!nest::relayed_migrate_should_drop_dna(false, 0.f));
+
+        // CC-17: egg damage protection across local avatar, packmates, Guest puppets, AoE, War rivals, and wild NPCs
+        CHECK(nest::should_block_egg_damage(true, 0u, false, 0u, false, false));    // own Rivals nest blocked
+        CHECK(nest::should_block_egg_damage(true, 0u, false, 1u, false, false));    // Neutral/Allied rival nest blocked
+        CHECK(!nest::should_block_egg_damage(true, 0u, false, 1u, false, true));    // War rival nest allowed
+        CHECK(nest::should_block_egg_damage(true, 0u, false, 254u, false, true));   // preserved nest (254) ALWAYS blocked
+        CHECK(!nest::should_block_egg_damage(true, 255u, false, 0u, false, false)); // wild NPC allowed
+        CHECK(nest::should_block_egg_damage(true, 255u, true, 0u, false, false));   // protected null-attacker AoE blocked
+        CHECK(!nest::should_block_egg_damage(true, 0u, false, 255u, false, false)); // wild nest egg allowed
+        CHECK(nest::should_block_egg_damage(false, 1u, false, 255u, true, false));  // Together family egg blocked for Guest
+        CHECK(!nest::should_block_egg_damage(false, 255u, false, 255u, true, false)); // wild NPC raids Together egg
+        CHECK(nest::should_block_egg_damage(false, 255u, true, 255u, true, false)); // null-attacker AoE blocked on Together egg
+
+        // CC-21: War PvP cone-splash native-skip detector & preserved nest (254) protection
+        CHECK(player_rules::war_cone_splash_native_skipped(0x200u, 0u, 0x100u, false));  // Host avatar -> War Guest packmate
+        CHECK(!player_rules::war_cone_splash_native_skipped(0u, 0x200u, 0x100u, false)); // War Guest puppet -> Host packmate (native hits!)
+        CHECK(player_rules::war_cone_splash_native_skipped(0u, 0x200u, 0x100u, true));   // same-species War Guest puppet -> Host packmate (native skips!)
+        CHECK(player_rules::war_cone_splash_native_skipped(0x100u, 0x100u, 0x200u, false)); // War Guest packmate -> Host avatar (both IsPlayerOwned)
+        CHECK(player_rules::rivals_target_protected(0u, 254u, true));
+        CHECK(player_rules::rivals_target_protected(254u, 0u, true));
+        CHECK(player_rules::rivals_target_protected(0u, 1u, false));
+        CHECK(!player_rules::rivals_target_protected(0u, 1u, true));
+        CHECK(!player_rules::rivals_target_protected(0u, 255u, false));
+
+        // CC-23: carry receiver auto-release fallback after 0.5 s without K_PUT
+        CHECK(!player_rules::carry_auto_release_due(true, false, 10.0, 9.0, 0.5));
+        CHECK(!player_rules::carry_auto_release_due(true, true, 9.4, 9.0, 0.5));
+        CHECK(player_rules::carry_auto_release_due(true, true, 9.5, 9.0, 0.5));
+        CHECK(!player_rules::carry_auto_release_due(false, true, 10.0, 9.0, 0.5));
     }
     printf(g_fail ? "npc tests: %d FAILED\n" : "npc tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;

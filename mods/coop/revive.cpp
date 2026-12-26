@@ -212,15 +212,163 @@ static void set_down_pose(void* body, double now, bool force = false)
 
 static bool g_down_was_baby = false;
 static bool g_local_was_dead = false;
+static bool g_local_was_baby = false;       // Pass 3 (CC-35): track non-downed Sea Monster hatchling respawn
+static uint32_t g_local_baby_world = 0;
 static std::array<bool, kMaxPlayers> g_peer_was_dead{};
+
+// Pass 3 (CC-04): defer Present()-originated lethal apply_damage and dna_set_raw mutations onto run_outside_frame.
+static uint32_t g_defer_gen = 1;
+static game::LiveRef g_pending_kill_ref{};
+static uint32_t g_pending_kill_epoch = 0;
+static uint32_t g_pending_kill_gen = 0;
+static bool g_kill_task_queued = false;
+static float g_pending_dna_deduct = 0.f;
+static uint32_t g_pending_dna_world = 0;
+static uint32_t g_pending_dna_epoch = 0;
+static uint32_t g_pending_dna_gen = 0;
+static bool g_dna_deduct_queued = false;
+
+static bool alive(void* c);
+
+static bool has_avatar_hatching_egg(void* av)
+{
+    if (!av)
+        return false;
+    struct Q {
+        void* av;
+        bool found;
+    } q{av, false};
+    game::for_each_live_object(
+        [](void* o, uint32_t noun, void* u) {
+            auto* q = (Q*)u;
+            if (noun != 0x02A034CDu || !skg::readable(o, 0x220))
+                return true;
+            if (skg::field<void*>(o, 0x218) == q->av) {
+                q->found = true;
+                return false;
+            }
+            return true;
+        },
+        &q);
+    return q.found;
+}
+
+static bool avatar_sea_monster_respawned(void* body, bool was_baby)
+{
+    if (!body)
+        return false;
+    uint32_t fl = skg::readable((const uint8_t*)body + game::kFlagsOff, 4)
+                      ? skg::field<uint32_t>(body, game::kFlagsOff)
+                      : 0u;
+    int32_t age = skg::readable((const uint8_t*)body + 0xB34, 4) ? skg::field<int32_t>(body, 0xB34) : 1;
+    if (!was_baby)
+        return sea_monster_respawned(fl, false, age);
+    if ((fl & 0x800u) == 0)
+        return false;
+    const bool egg = has_avatar_hatching_egg(body);
+    const float sc = game::scale(body);
+    return sea_monster_respawned(fl, true, age, egg, sc);
+}
+
+static void apply_lethal_kill_task(void*)
+{
+    g_kill_task_queued = false;
+    const uint32_t gen = g_pending_kill_gen;
+    const uint32_t ep = g_pending_kill_epoch;
+    const game::LiveRef ref = g_pending_kill_ref;
+    g_pending_kill_ref = {};
+    if (gen != g_defer_gen || !in_creature() || game::leaving_stage())
+        return;
+    if (ep && game::world_epoch() != ep)
+        return;
+    void* body = game::live(ref);
+    if (!body || game::avatar() != body || !alive(body)) {
+        g_kill_body = nullptr;
+        g_kill_serial = 0;
+        g_kill_was_baby = false;
+        return;
+    }
+    // P1-17: use damageType = 2 (kMelee) instead of 0 (kExplosive), which launches corpses skyward with locoMode = 3.
+    game::apply_damage(body, 1e6f, 2, nullptr);
+    if (!alive(body)) {
+        g_kill_body = nullptr;
+        g_kill_serial = 0;
+        g_kill_was_baby = false;
+    }
+}
+
+static void queue_lethal_kill(void* body)
+{
+    if (!body)
+        return;
+    g_pending_kill_ref = game::live_ref(body, 0x18EB45Eu);
+    g_pending_kill_epoch = game::world_epoch();
+    g_pending_kill_gen = g_defer_gen;
+    if (H && H->run_outside_frame) {
+        if (!g_kill_task_queued) {
+            g_kill_task_queued = true;
+            H->run_outside_frame(apply_lethal_kill_task, nullptr);
+        }
+    } else {
+        apply_lethal_kill_task(nullptr);
+    }
+}
+
+static void apply_dna_deduct_task(void*)
+{
+    g_dna_deduct_queued = false;
+    const float amt = g_pending_dna_deduct;
+    const uint32_t w = g_pending_dna_world;
+    const uint32_t ep = g_pending_dna_epoch;
+    const uint32_t gen = g_pending_dna_gen;
+    g_pending_dna_deduct = 0.f;
+    if (!(amt > 0.f) || gen != g_defer_gen || !is_host() || !in_creature() || !game::avatar() || game::leaving_stage())
+        return;
+    if (w && modes::current_world() && modes::current_world() != w)
+        return;
+    if (ep && game::world_epoch() != ep)
+        return;
+    const float cur = game::dna();
+    const float take = std::min(std::max(0.f, cur), amt);
+    if (take > 0.f)
+        game::dna_set_raw(cur - take);
+}
+
+static void queue_dna_deduct(float amt)
+{
+    if (!std::isfinite(amt) || !(amt > 0.f))
+        return;
+    const uint32_t w = modes::current_world();
+    if (g_pending_dna_deduct > 0.f && g_pending_dna_world && w && g_pending_dna_world != w)
+        g_pending_dna_deduct = 0.f;
+    g_pending_dna_deduct += amt;
+    g_pending_dna_world = w;
+    g_pending_dna_epoch = game::world_epoch();
+    g_pending_dna_gen = g_defer_gen;
+    if (H && H->run_outside_frame) {
+        if (!g_dna_deduct_queued) {
+            g_dna_deduct_queued = true;
+            H->run_outside_frame(apply_dna_deduct_task, nullptr);
+        }
+    } else {
+        apply_dna_deduct_task(nullptr);
+    }
+}
 
 static void forget(bool clear_cooldowns = true)
 {
     clear_down_pose(false);
+    ++g_defer_gen;
+    g_pending_kill_ref = {};
+    g_kill_task_queued = false;
+    g_pending_dna_deduct = 0.f;
+    g_dna_deduct_queued = false;
     g_body = nullptr;
     g_local_id = 0;
     g_down_was_baby = false;
     g_local_was_dead = false;
+    g_local_was_baby = false;
+    g_local_baby_world = 0;
     g_peer_was_dead = {};
     g_protect_until = 0;
     g_cd_note_at = 0;
@@ -453,15 +601,14 @@ static void resolve(const Verdict& v)
     }
     g_revive_cd_until = 0; // actual death clears the cooldown for the fresh respawn
     g_revive_cd_world = 0;
-    // P1-17: use damageType = 2 (kMelee) instead of 0 (kExplosive), which launches corpses skyward with locoMode = 3.
-    game::apply_damage(body, 1e6f, 2, nullptr); // the game's own death: the caption, the respawn at the nest
-    if (alive(body)) { // the game takes no damage now (a pausing caption): again until it does
-        g_kill_body = body;
-        g_kill_serial = game::object_serial(body);
-        g_kill_was_baby = skg::readable((uint8_t*)body + 0xB34, 4) && skg::field<int>(body, 0xB34) == 0;
-        g_kill_next = H->time_seconds() + 1;
-        g_kill_until = H->time_seconds() + 120;
-    }
+    // Pass 3 (CC-04): arm g_kill_body before deferring lethal apply_damage via run_outside_frame so down()
+    // stays latched until apply_lethal_kill_task kills the avatar (no 1-frame race / no Present() mutation).
+    g_kill_body = body;
+    g_kill_serial = game::object_serial(body);
+    g_kill_was_baby = skg::readable((uint8_t*)body + 0xB34, 4) && skg::field<int>(body, 0xB34) == 0;
+    g_kill_next = H->time_seconds() + 1;
+    g_kill_until = H->time_seconds() + 120;
+    queue_lethal_kill(body);
 }
 
 static void kill_tick(void* avatar, double now)
@@ -471,11 +618,7 @@ static void kill_tick(void* avatar, double now)
     // Stop if the creature actually died, timed out, or respawned into a fresh body / hatchling
     // (never cancel just because passive regen ticked health > 2 HP before the retry fired).
     bool same_body = (g_kill_body == avatar) && (g_kill_serial == 0 || game::object_serial(avatar) == g_kill_serial);
-    uint32_t kill_fl = skg::readable((const uint8_t*)avatar + game::kFlagsOff, 4)
-                           ? skg::field<uint32_t>(avatar, game::kFlagsOff)
-                           : 0u;
-    int32_t kill_age = skg::readable((const uint8_t*)avatar + 0xB34, 4) ? skg::field<int32_t>(avatar, 0xB34) : 1;
-    bool became_hatchling = sea_monster_respawned(kill_fl, g_kill_was_baby, kill_age);
+    bool became_hatchling = avatar_sea_monster_respawned(avatar, g_kill_was_baby);
     if (!same_body || !alive(avatar) || became_hatchling || now > g_kill_until) {
         g_kill_body = nullptr;
         g_kill_serial = 0;
@@ -487,7 +630,7 @@ static void kill_tick(void* avatar, double now)
         return;
     g_kill_next = now + 1;
     g_kill_retries++;
-    game::apply_damage(avatar, 1e6f, 2, nullptr); // P1-17: kMelee (2), not kExplosive (0)
+    queue_lethal_kill(avatar);
 }
 
 bool guard(void* avatar, float& damage)
@@ -662,7 +805,7 @@ static Price charge(uint8_t v)
                    p.amount, g_deferred_pool_charge);
             break;
         }
-        game::dna_set_raw(game::dna() - p.amount); // the host's total (shared: every game follows it)
+        queue_dna_deduct(p.amount); // Pass 3 (CC-04): defer dna_set_raw outside Present()
         break;
     case kPriceWallet:
         if (v == me()) {
@@ -674,7 +817,7 @@ static Price charge(uint8_t v)
                        p.amount, g_deferred_pool_charge);
                 break;
             }
-            game::dna_set_raw(game::dna() - p.amount); // the host's own DNA (own wallet: nobody else's)
+            queue_dna_deduct(p.amount); // Pass 3 (CC-04): defer dna_set_raw outside Present()
         } else if (C.charge_wallet)
             C.charge_wallet(v, -p.amount);
         break;
@@ -1022,10 +1165,11 @@ void tick(double now)
         const uint32_t cur_world = modes::current_world();
         if (g_deferred_pool_charge > 0.f) {
             if (g_deferred_world == 0 || g_deferred_world == cur_world) {
-                const float take = std::min(game::dna(), g_deferred_pool_charge);
+                const float take = std::min(std::max(0.f, game::dna()), g_deferred_pool_charge);
                 if (take > 0.f)
-                    game::dna_set_raw(game::dna() - take);
-                H->log(M, SK_INFO, "revive: applied deferred %.0f DNA death charge on editor return (GD-07)", take);
+                    queue_dna_deduct(take); // Pass 3 (CC-04): defer dna_set_raw outside Present()
+                H->log(M, SK_INFO, "revive: queued deferred %.0f DNA death charge on editor return (GD-07/CC-04)",
+                       take);
             }
             g_deferred_pool_charge = 0.f;
             g_deferred_world = 0;
@@ -1055,14 +1199,29 @@ void tick(double now)
                 g_host_cd_until.erase(player_cd_key(me()));
         }
         g_local_was_dead = local_dead_now;
+        // Pass 3 (CC-35): clear local and Host revive cooldown when a non-downed player is eaten by cSeaMonsterEvent
+        // (which respawns the avatar as an age-0 hatchling in the same world without setting mbDead/PF_DEAD).
+        const int32_t cur_age =
+            skg::readable((const uint8_t*)avatar + 0xB34, 4) ? skg::field<int32_t>(avatar, 0xB34) : 1;
+        const uint32_t cur_w = modes::current_world();
+        const bool same_w = (g_local_baby_world != 0 && cur_w != 0 && g_local_baby_world == cur_w);
+        if (!g_body && !g_kill_body && non_downed_sea_monster_respawn(same_w, g_local_was_baby, cur_age)) {
+            const bool had_cd = on_cooldown(now, g_revive_cd_until, g_cooldown_fix);
+            g_revive_cd_until = 0;
+            g_revive_cd_world = 0;
+            if (is_host())
+                g_host_cd_until.erase(player_cd_key(me()));
+            else if (is_guest() && host_reads())
+                send(0, K_CLEAR_CD, 1u);
+            if (had_cd)
+                H->log(M, SK_INFO, "revive: cleared revive cooldown on non-downed Sea Monster respawn (CC-35)");
+        }
+        if (cur_w != 0) {
+            g_local_was_baby = (cur_age == 0);
+            g_local_baby_world = cur_w;
+        }
     }
     if (g_body) {
-        uint32_t body_fl = skg::readable((const uint8_t*)g_body + game::kFlagsOff, 4)
-                               ? skg::field<uint32_t>(g_body, game::kFlagsOff)
-                               : 0u;
-        int32_t body_age = skg::readable((const uint8_t*)g_body + 0xB34, 4)
-                               ? skg::field<int32_t>(g_body, 0xB34)
-                               : 1;
         if (!on()) { // switched off meanwhile: the creature is the game's again (H10-C)
             clear_down_pose(true);
             g_body = nullptr;
@@ -1070,7 +1229,7 @@ void tick(double now)
             g_down_was_baby = false;
             g_watch[me()] = {};
             g_lines_next = 0;
-        } else if (!alive(g_body) || sea_monster_respawned(body_fl, g_down_was_baby, body_age))
+        } else if (!alive(g_body) || avatar_sea_monster_respawned(g_body, g_down_was_baby))
             died_while_down();
         else
             hold(g_body);
@@ -1172,6 +1331,10 @@ void on_message(uint8_t from, net::Reader& r)
         g_watch[from].cancel();
         g_lines_next = 0;
         H->log(M, SK_INFO, "revive: player %u cancelled knockout %u without a price (H10-A)", from, id);
+    } else if (kind == K_CLEAR_CD && !g_watch[from].active && !g_watch[from].interrupted) {
+        // Pass 3 (CC-35): non-downed Guest respawned via Sea Monster without PF_DEAD; clear persistent cooldown.
+        g_host_cd_until.erase(player_cd_key(from));
+        H->log(M, SK_INFO, "revive: cleared player %u cooldown on non-downed Sea Monster respawn (CC-35)", from);
     }
 }
 

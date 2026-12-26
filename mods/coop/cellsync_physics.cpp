@@ -379,6 +379,29 @@ int SK_CDECL h_SoftLod(uint8_t* c, void* res)
     const bool is_any_part = (host_cell || guest_cell) && cell_type == 6;
     PeerPartsUnlockMaskScope peer_parts_scope(is_host_part);
 
+    // Pass 3 (CC-05): on Guest, mask S->unlockedParts[unlockType] to 0 ONLY for mirrored type-6 part fragments so
+    // EP1 SoftBodyLod (0x00E78C57) does not cull already-owned shared fragments invisible before CreateSoftBody.
+    int* guest_part_slot = nullptr;
+    int saved_guest_part_state = 0;
+    size_t guest_part_mark = 0;
+    bool masked_guest_part = false;
+    if (guest_cell && cell_type == 6 && skg::readable(c, 4)) {
+        const uint32_t cid = F<uint32_t>(c, 0);
+        const int unlock_type = F<int>(res, 0xB8);
+        if (cell_logic::should_mask_guest_mirrored_part(guest_cell, cell_type, g_host_of.count(cid) != 0,
+                                                        unlock_type)) {
+            if (int* st = part_states(); st && st[unlock_type] != 0) {
+                guest_part_slot = &st[unlock_type];
+                saved_guest_part_state = *guest_part_slot;
+                guest_part_mark = game::swap_open(game::swap_undo_u32, guest_part_slot,
+                                                  (uintptr_t)(uint32_t)saved_guest_part_state,
+                                                  "cell guest mirrored part unlock mask");
+                *guest_part_slot = 0;
+                masked_guest_part = true;
+            }
+        }
+    }
+
     // P1-08: exempt off-screen partner puppets, partner-visible poison clouds (cellType == 5), and partner-visible
     // poison-capable NPCs from Host ActiveBox GFX strip (0x00E66010) and type-5 cull (0x00E78C25).
     float* vb = nullptr;
@@ -453,6 +476,10 @@ int SK_CDECL h_SoftLod(uint8_t* c, void* res)
     }
     if (expanded_vb && vb)
         memcpy(vb, saved_vb, sizeof saved_vb);
+    if (masked_guest_part && guest_part_slot) {
+        *guest_part_slot = saved_guest_part_state;
+        game::swap_close(guest_part_mark);
+    }
     return r;
 }
 

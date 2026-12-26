@@ -125,6 +125,10 @@ typedef void*(SK_CDECL* NestHerdFor_t)(bool);
 typedef void(SK_THISCALL* UpdateAwareness_t)(void*);
 static UpdateAwareness_t o_UpdateAwareness = nullptr;
 static void* g_awareness_creature = nullptr;
+LIFECYCLE_STATE(
+    "creature_rivals.awareness", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    [] { g_awareness_creature = nullptr; },
+    []() -> size_t { return g_awareness_creature ? 1u : 0u; });
 static NestHerdFor_t o_NestHerdFor = nullptr;
 typedef uint8_t(SK_THISCALL* IsAlliedWith_t)(void*, void*, int);
 static IsAlliedWith_t o_IsAlliedWith = nullptr;
@@ -207,6 +211,9 @@ struct PendingGuestCharge {
 };
 static std::vector<PendingGuestCharge> g_pending_guest_charges; // BUG-2015: deferred while Guest is outside Creature stage
 static std::vector<int32_t> g_pending_draft_payouts;            // BUG-2015: deferred while Guest is outside Creature stage
+static std::vector<PartKey> g_pending_draft_parts;              // CC-28: deferred drafted part unlocks (Host & Guest)
+static bool g_draft_parts_queued = false;                       // CC-28: dedup run_outside_frame drain
+static uint32_t g_draft_parts_gen = 1;                          // CC-28: invalidate queued drain on session/world reset
 static std::set<uint32_t> g_applied_charge_seqs;                // BUG-2015: deduplicate kSkChargeDna by seq
 static uint32_t g_store_serial = 0;                             // BUG-2015: per-player store serial for creature.rivals
 static std::map<uint32_t, std::array<uint32_t, 3>> g_known_wild_keys; // species_inst -> full ResourceKey
@@ -343,6 +350,9 @@ static void reset_state()
     g_pending_migrations.clear();
     g_pending_guest_charges.clear();
     g_pending_draft_payouts.clear();
+    g_pending_draft_parts.clear();
+    g_draft_parts_queued = false;
+    g_draft_parts_gen++;
     g_applied_charge_seqs.clear();
     g_store_serial = 0;
     g_tables.reset();
@@ -375,7 +385,7 @@ SESSION_STATE(
     []() -> size_t {
         size_t n = g_known_wild_keys.size() + g_proxy_family_owner.size() + g_draft_keys.size() +
                    g_guest_last_table.size() + g_saved_players.size() + g_pending_guest_charges.size() +
-                   g_pending_draft_payouts.size() + g_applied_charge_seqs.size();
+                   g_pending_draft_payouts.size() + g_pending_draft_parts.size() + g_applied_charge_seqs.size();
         for (int i = 0; i < rivals::kMaxPlayers; i++)
             n += (g_nests[i].assigned ? 1 : 0) + g_dna_charges[i].size();
         return n;
@@ -1002,7 +1012,34 @@ int32_t player_species_relation(uint8_t player_id, uint32_t species_inst)
 {
     if (!active() || !rivals::valid_player(player_id) || species_inst == 0)
         return kRelNone;
-    return g_tables.get_relation(player_id, species_inst);
+    int32_t rel = g_tables.get_relation(player_id, species_inst);
+    // CC-15: fall back to cSpeciesArchetype default relation (tuning+0x390) when player has no recorded
+    // relation yet (kRelNone == 0), never overriding an explicit non-zero earned relation.
+    if (rel == kRelNone && game::in_creature_stage()) {
+        struct DefQ {
+            uint32_t sp;
+            int32_t def_rel;
+        } dq{species_inst, kRelNone};
+        game::for_each_object(
+            [](void* o, uint32_t noun, void* u) {
+                auto* q = (DefQ*)u;
+                if (noun != 0x18EB45Eu || !o || !readable(o, 0xE88) || game::species_instance(o) != q->sp)
+                    return true;
+                void* tun = field<void*>(o, 0xE84);
+                if (tun && readable(tun, 0x394)) {
+                    int32_t dr = field<int32_t>(tun, 0x390);
+                    if (dr >= 1 && dr <= 5) {
+                        q->def_rel = dr;
+                        return false;
+                    }
+                }
+                return true;
+            },
+            &dq);
+        if (dq.def_rel != kRelNone)
+            rel = dq.def_rel;
+    }
+    return rel;
 }
 
 bool is_species_extinct(uint32_t species_inst)
@@ -1796,6 +1833,9 @@ static void host_assign_nests(bool force_reassign = false)
                 field<float>(herd, 0x94) = 1.0e9f;
             if (std::fabs(field<float>(herd, 0x150) - 1.0f) > 1e-4f)
                 field<float>(herd, 0x150) = 1.0f;
+            // CC-33: also normalize cHerd::mDamageScale (+0x158) = 1.0f (EP1 CreatureAbilityHit 0x00C205F6; covered by readable(herd, 0x220)).
+            if (std::fabs(field<float>(herd, 0x158) - 1.0f) > 1e-4f)
+                field<float>(herd, 0x158) = 1.0f;
             if (field<uint8_t>(herd, 0x190) != 0)
                 field<uint8_t>(herd, 0x190) = 0;
             if (void* ns = game::herd_nest(herd); ns && readable(ns, 0x124) && field<uint8_t>(ns, 0x120) != 0)
@@ -2051,6 +2091,8 @@ static void* prepare_guest_migration_target()
         if (void* ns = game::herd_nest(h); ns && readable(ns, 0x124))
             field<uint8_t>(ns, 0x120) = 0;
         field<float>(h, 0x150) = 1.0f;
+        // CC-33: normalize cHerd::mDamageScale (+0x158) = 1.0f on migration destination herd (covered by readable(h, 0x220)).
+        field<float>(h, 0x158) = 1.0f;
         if (a_HerdSetEnabled && !field<uint8_t>(h, 0x218))
             thiscall<void>(a_HerdSetEnabled, h, true);
     };
@@ -2479,7 +2521,9 @@ static void host_write_player0_entry(uint32_t inst)
     social::write_native_record(e.key, e.relation, e.x, e.impressed, e.killed);
 }
 
-// BUG-1687: check if every herd of wild species `sp_inst` has zero remaining live members (ignoring `dying`).
+// BUG-1687 / CC-24: check if every herd of wild species `sp_inst` has zero remaining live members (ignoring `dying`),
+// zero live non-eaten eggs (mEggs +0x54..+0x58, state != 3 && state != 4), and zero unloaded distant active herds
+// (mbExtinction +0x190 == 0 && mbEnabled +0x218 == 0 && mHead +0xF4 > 0).
 static bool wild_species_nests_empty(uint32_t sp_inst, void* dying)
 {
     if (!sp_inst || !game::in_creature_stage())
@@ -2500,6 +2544,10 @@ static bool wild_species_nests_empty(uint32_t sp_inst, void* dying)
             if (!species_key_of_profile(sp, sk) || sk[0] != q->sp)
                 return true;
             q->saw_herd = true;
+            const bool extinct = (field<uint8_t>(o, 0x190) != 0);
+            const bool enabled = (field<uint8_t>(o, 0x218) != 0);
+            const int32_t m_head = field<int32_t>(o, 0xF4);
+            int alive_members = 0;
             void** mb = field<void**>(o, 0x40);
             void** me = field<void**>(o, 0x44);
             int cnt = (mb && me > mb && (me - mb) <= 64 && readable(mb, (size_t)(me - mb) * sizeof(void*)))
@@ -2508,9 +2556,32 @@ static bool wild_species_nests_empty(uint32_t sp_inst, void* dying)
             for (int i = 0; i < cnt; i++) {
                 void* m = mb[i];
                 if (m && m != q->dying && game::creature_listed(m) && !game::is_dead(m)) {
-                    q->any_alive = true;
-                    return false;
+                    alive_members++;
+                    break;
                 }
+            }
+            int live_eggs = 0;
+            if (!extinct && alive_members == 0) {
+                void** eb = field<void**>(o, 0x54);
+                void** ee = field<void**>(o, 0x58);
+                int ecnt = (eb && ee > eb && (ee - eb) <= 64 && readable(eb, (size_t)(ee - eb) * sizeof(void*)))
+                               ? (int)(ee - eb)
+                               : 0;
+                for (int i = 0; i < ecnt; i++) {
+                    void* egg = eb[i];
+                    // cEgg mState (+0x1E8): 3 = hatched/gone, 4 = eaten. Any other live state keeps the nest alive.
+                    if (egg && game::listed(egg, 0x02A034CDu) && readable(egg, 0x1EC)) {
+                        int st = field<int>(egg, 0x1E8);
+                        if (st != 3 && st != 4) {
+                            live_eggs++;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (herd_has_remaining_life(extinct, enabled, m_head, alive_members, live_eggs)) {
+                q->any_alive = true;
+                return false;
             }
             return true;
         },
@@ -2595,15 +2666,28 @@ bool handle_host_rel_event(int event, const uint32_t key[3], void* creature, uin
                 g_tables.mark_extinct(key, 0, ext_need);
                 ko.became_extinct = true;
             }
-            // BUG-1711 (CRE-05): on shared-kill extinction (where Guest dealt earlier kills swallowed from Host's
-            // native table and Host dealt the final kill), explicitly update Host's native table and mark herds extinct.
+            // BUG-1711 (CRE-05) / CC-20: on extinction (including shared-kill extinction), broadcast to Guests and
+            // prepare Host's native table so o_RelEvent transitions native.killed cleanly from ext_need - 1 -> ext_need
+            // (satisfying EP1 cSPCreatureSpeciesMission::Update 0x00C2F01C `==` check) and fires MakeExtinct ONCE.
             if (ko.became_extinct) {
                 award_extinct_once(0, key[0]);
-                host_write_player0_entry(key[0]);
-                mark_species_herds_extinct(key[0], creature);
                 for (const auto& p : C.sess->players())
                     if (p.id != 0)
                         host_send_rels_to(p.id);
+                if (creature) {
+                    const uint32_t prep_kills = ext_need > 0u ? (ext_need - 1u) : 0u;
+                    uint32_t prep_x = 0u, prep_imp = 0u;
+                    if (auto it = g_tables.by_player[0].find(key[0]); it != g_tables.by_player[0].end()) {
+                        prep_x = it->second.x;
+                        prep_imp = it->second.impressed;
+                    }
+                    // Ensure native relation != 5 so ApplyEvent writes rec[0]=5 and notifies SpeciesMission/cards.
+                    social::write_native_record(key, 1, prep_x, prep_imp, prep_kills);
+                    return false;
+                }
+                host_write_player0_entry(key[0]);
+                mark_species_herds_extinct(key[0], nullptr);
+                return true;
             }
         }
         return false; // let host's native table apply host's own act
@@ -3204,7 +3288,26 @@ static int SK_CDECL h_CursorKind(void* obj)
     bool at_war = crivals && rivals::at_war(me, target_owner);
     void* av = game::avatar();
     bool is_target = av && readable(av, 0xE80) && field<void*>(av, 0xE7C) == (void*)((uint8_t*)gd + game::kCombatOff);
-    int ov = evaluate_pvp_cursor_override(crivals, ff, me, target_owner, kind, at_war, combat_stance, native, is_target);
+    // CC-22: detect whether local avatar currently holds a throwable object (rock/ornament/fruit at av+0xE40..0xE44)
+    // so native 0x0A (Packmate Interact) on a War rival's packmate converts to 0x0D (Throw At Target).
+    bool holding_throwable = false;
+    if (native == 0x0A && av && readable(av, 0xE48)) {
+        uint8_t* v0 = field<uint8_t*>(av, 0xE40);
+        uint8_t* v1 = field<uint8_t*>(av, 0xE44);
+        for (uint8_t* s = v0; s && s < v1 && (s - v0) < 0x24 * 8 && readable(s, 0x24); s += 0x24) {
+            void* held_sp = *(void**)(s + 0x20);
+            void* held_gd = held_sp ? game::cast(held_sp, 0x17F243Bu) : nullptr;
+            if (held_gd) {
+                uint32_t hn = game::noun_id(held_gd);
+                if (hn == 0x018EB3F5u || hn == 0x03A2511Eu || hn == 0x02C9CC91u) {
+                    holding_throwable = true;
+                    break;
+                }
+            }
+        }
+    }
+    int ov = evaluate_pvp_cursor_override(crivals, ff, me, target_owner, kind, at_war, combat_stance, native, is_target,
+                                          holding_throwable);
     if (ov >= 0 && ov != native) {
         g_cursor_overrides++;
         return ov;
@@ -3305,12 +3408,25 @@ static uintptr_t resolve_update_awareness()
     return a;
 }
 
+static void awareness_undo_ptr(void* p, uintptr_t v)
+{
+    if (p)
+        *(void**)p = (void*)v;
+}
+
 static void SK_THISCALL h_UpdateAwareness(void* loco)
 {
     void* prev = g_awareness_creature;
+    const bool use_ledger = game::lend_ledger_on();
+    size_t mark = 0;
+    if (use_ledger)
+        mark = game::swap_open(awareness_undo_ptr, &g_awareness_creature, (uintptr_t)prev,
+                               "creature_rivals.awareness");
     g_awareness_creature = loco ? (uint8_t*)loco - 0xC0 : nullptr;
     o_UpdateAwareness(loco);
     g_awareness_creature = prev;
+    if (use_ledger)
+        game::swap_close(mark, 1);
 }
 
 static uint8_t SK_THISCALL h_IsFriendlyNest(void* nest)
@@ -3633,6 +3749,74 @@ static void on_stage_race_end(uint8_t winner)
     }
 }
 
+// CC-28: Drain queued drafted part unlocks outside Present() once in Creature stage with a live avatar and
+// collected_parts() available; any key where parts::unlock_key returns false remains queued for retry.
+static void drain_pending_draft_parts_task(void* u)
+{
+    g_draft_parts_queued = false;
+    const uint32_t gen = (uint32_t)(uintptr_t)u;
+    if (gen != g_draft_parts_gen || !active() || !game::in_creature_stage() || !game::avatar() ||
+        g_pending_draft_parts.empty())
+        return;
+    std::vector<PartKey> keep;
+    for (const auto& pk : g_pending_draft_parts) {
+        if (parts::unlock_key(pk)) {
+            g_draft_unlocked++;
+            if (is_guest() && C.feed)
+                C.feed(ru() ? "Скопированная часть драфта разблокирована!" : "Copied draft creature part unlocked!");
+        } else {
+            keep.push_back(pk);
+        }
+    }
+    g_pending_draft_parts = std::move(keep);
+}
+
+static void schedule_draft_parts_drain()
+{
+    if (!H || g_draft_parts_queued || g_pending_draft_parts.empty() || !game::in_creature_stage() || !game::avatar())
+        return;
+    g_draft_parts_queued = true;
+    H->run_outside_frame(drain_pending_draft_parts_task, (void*)(uintptr_t)g_draft_parts_gen);
+}
+
+static void queue_draft_part_unlock(PartKey pk)
+{
+    if (pk.first == 0 && pk.second == 0)
+        return;
+    if (std::find(g_pending_draft_parts.begin(), g_pending_draft_parts.end(), pk) == g_pending_draft_parts.end() &&
+        g_pending_draft_parts.size() < 64) {
+        g_pending_draft_parts.push_back(pk);
+    }
+    schedule_draft_parts_drain();
+}
+
+// CC-28: Read-only pre-check invoked BEFORE g_state.draft.pick mutates picks or pays winner DNA (GD-53).
+static std::string can_draft_pick(uint8_t actor, uint32_t item_id, uint8_t /*kind*/, const std::string& /*label*/)
+{
+    if (!is_host() || !active())
+        return "draft unavailable";
+    if (item_id == 0 || item_id > g_draft_keys.size())
+        return "invalid draft item";
+    PartKey pk = g_draft_keys[item_id - 1];
+    if (pk.first == 0 && pk.second == 0)
+        return "invalid draft item";
+    if (actor == 0) {
+        if (std::find(g_pending_draft_parts.begin(), g_pending_draft_parts.end(), pk) != g_pending_draft_parts.end())
+            return "already own this part";
+        int u = 0, ul = 0;
+        uint32_t h = 0;
+        std::vector<PartKey> owned;
+        if (parts::census(u, h, ul, nullptr, &owned) &&
+            std::find(owned.begin(), owned.end(), pk) != owned.end())
+            return "already own this part";
+    } else if (rivals::valid_player(actor)) {
+        const auto& gp = g_guest_prog[actor].parts;
+        if (std::find(gp.begin(), gp.end(), pk) != gp.end())
+            return "already own this part";
+    }
+    return "";
+}
+
 static void on_draft_pick(uint8_t actor, uint32_t item_id, uint8_t /*kind*/, const std::string& /*label*/)
 {
     if (!is_host() || !active() || item_id == 0 || item_id > g_draft_keys.size())
@@ -3641,8 +3825,8 @@ static void on_draft_pick(uint8_t actor, uint32_t item_id, uint8_t /*kind*/, con
     if (pk.first == 0 && pk.second == 0)
         return;
     if (actor == 0) {
-        if (parts::unlock_key(pk))
-            g_draft_unlocked++;
+        // CC-28: queue unlock outside Present() and retry across Editor / loading screens until collected_parts() exists.
+        queue_draft_part_unlock(pk);
     } else if (rivals::valid_player(actor)) {
         // GD-53: skip redundant unlock if picker already owns this part; record unlocked part to prevent duplicates.
         auto& gp = g_guest_prog[actor].parts;
@@ -3950,11 +4134,8 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
         if (!read_draft_apply(r, dm))
             return;
         if (dm.op == kDraftOpUnlockPart && (dm.lo != 0 || dm.hi != 0)) {
-            if (parts::unlock_key({dm.lo, dm.hi})) {
-                g_draft_unlocked++;
-                if (C.feed)
-                    C.feed(ru() ? "Скопированная часть драфта разблокирована!" : "Copied draft creature part unlocked!");
-            }
+            // CC-28: queue drafted part unlock outside Present() and retry once Guest returns from Editor/load.
+            queue_draft_part_unlock({dm.lo, dm.hi});
         } else if (dm.op == kDraftOpPayoutDna && dm.amount > 0 && dm.amount <= 100000) {
             // BUG-2015: defer payout until Guest is in Creature stage with a live avatar.
             if (game::in_creature_stage() && game::avatar()) {
@@ -4226,6 +4407,10 @@ void tick(double now)
             g_nests[i].perspective_applied = false;
         }
     }
+
+    // CC-28: drain queued drafted part unlocks on both Host and Guest once Creature stage + avatar are live.
+    if (!g_pending_draft_parts.empty() && game::avatar())
+        schedule_draft_parts_drain();
 
     // Minimap rival nest blips (1 Hz outside the frame)
     if (!g_map_queued && now >= g_next_map_sync) {
@@ -4668,6 +4853,7 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     rivals::register_npc_influence_callback(rivals::Stage::Creature, on_npc_influence);
     rivals::StageHooks hk;
     hk.on_buy_influence = on_buy_influence;
+    hk.can_draft_pick = can_draft_pick;
     hk.on_draft_pick = on_draft_pick;
     hk.on_stage_race_end = on_stage_race_end;
     hk.on_extra_ui_rows = on_extra_ui_rows;

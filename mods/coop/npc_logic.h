@@ -323,4 +323,37 @@ inline int ga_npc_damage_percent(bool space_rivals, bool party_tuning_on, int ch
     }
 }
 
+// Pass 3 (CC-01): on Host inside cPosseSimulator::Update (0x00D53740), strip ONLY dead Guest/Rival packmates and
+// dead Summon Flock members (preserving Host death SFX/stats isolation) while keeping alive Guest packmates visible
+// so EP1 0x00D537C7..0x00D537E0 promotes them to Posse BT 0x01590888.
+inline bool should_strip_on_host_posse_tick(bool is_guest_pack_or_flock, bool is_dead)
+{
+    return is_guest_pack_or_flock && is_dead;
+}
+
+// Pass 3 (CC-08): resolve the owner to keep in mPosseMembers for ALLY_IN_NEED_FIGHT_Decide (0x00D8F1C0) from the
+// actual stimulus attacker `ebp` rather than active GetAvatar(). Returns 0..7 for a player owner, or 255 to strip all
+// posse members when `ebp` is null or a wild creature.
+inline uint8_t ally_in_need_owner(bool has_attacker, bool attacker_is_puppet, uint8_t puppet_owner,
+                                  bool attacker_has_avatar_flag, uint8_t attacker_pack_owner)
+{
+    if (!has_attacker)
+        return 255u;
+    if (attacker_is_puppet && puppet_owner >= 1 && puppet_owner < 8)
+        return puppet_owner;
+    if (!attacker_is_puppet && attacker_has_avatar_flag)
+        return 0u;
+    if (attacker_pack_owner < 8)
+        return attacker_pack_owner;
+    return 255u;
+}
+
+// Pass 3 (CC-11): only pre-push a Guest kill DNA credit when damage type subtracts HP (not stun type 3), the
+// target is alive with hp <= dmg, and the effective attacker can actually trigger EP1 AddEvolutionPoints (0x00C07B76).
+inline bool should_push_kill_credit(bool hp_damage_type, bool target_dead, float target_hp, float damage,
+                                    bool has_effective_avatar_attacker)
+{
+    return hp_damage_type && !target_dead && target_hp > 0.f && target_hp <= damage && has_effective_avatar_attacker;
+}
+
 } // namespace npc_logic

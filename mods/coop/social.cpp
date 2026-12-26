@@ -34,6 +34,12 @@
 
 using namespace skg;
 
+namespace coop_core {
+bool own_dna_on();
+void dna_apply_own_wallet_gain(float raw, float bar_step);
+void dna_defer_host_add_raw(float delta);
+} // namespace coop_core
+
 namespace social {
 
 unsigned g_stage_msg_win = 0; // coop.cpp h_StageMsg: 0x60B4123 seen by the creature-stage handler (tests)
@@ -161,6 +167,23 @@ static bool g_host_was_away = false;
 static double g_host_returned_at = -1e9;
 static uint32_t g_host_away_epoch = 0;
 static std::set<std::tuple<uint8_t, uint32_t, uint8_t>> g_solo_dedup;
+// CC-04: defer K_SOLO ApplyEvent / fallback and own_progress goal DNA writes out of Present().
+struct PendingSoloEntry {
+    uint8_t from = 0;
+    uint32_t world = 0;
+    uint32_t gen = 0;
+    social_logic::SoloEvent e{};
+};
+struct PendingOwnGoalDna {
+    float dna = 0.f;
+    uint32_t world = 0;
+    uint32_t gen = 0;
+};
+static std::vector<PendingSoloEntry> g_pending_solo;
+static bool g_pending_solo_queued = false;
+static std::vector<PendingOwnGoalDna> g_pending_own_goal_dna;
+static bool g_pending_own_goal_queued = false;
+static uint32_t g_social_defer_gen = 1;
 // (the events of one world and session only)
 LIFECYCLE_STATE(
     "social.solo", lifecycle::kSession | lifecycle::kWorld, &g_solo_fix,
@@ -171,8 +194,13 @@ LIFECYCLE_STATE(
         g_host_returned_at = -1e9;
         g_host_away_epoch = 0;
         g_solo_dedup.clear();
+        g_pending_solo.clear();
+        g_pending_solo_queued = false;
+        g_pending_own_goal_dna.clear();
+        g_pending_own_goal_queued = false;
+        g_social_defer_gen++;
     },
-    []() -> size_t { return g_solo.v.size() + g_solo_dedup.size(); });
+    []() -> size_t { return g_solo.v.size() + g_solo_dedup.size() + g_pending_solo.size() + g_pending_own_goal_dna.size(); });
 static bool host_away() { return C.host_away && C.host_away(); }
 static void send_solo(double now);
 static bool enforce_ok(double now)
@@ -875,13 +903,51 @@ static void share_own_progress_goal(int outcome, float dna, uint8_t include_gues
     }
 }
 
+static void drain_own_progress_goal_dna_task(void*)
+{
+    g_pending_own_goal_queued = false;
+    auto v = std::move(g_pending_own_goal_dna);
+    g_pending_own_goal_dna.clear();
+    if (!is_host() || !game::in_creature_stage() || !game::avatar() || !own_progress::active() ||
+        creature_rivals::active())
+        return;
+    const uint32_t cur_world = game::world_epoch();
+    for (const auto& op : v) {
+        if (op.gen != g_social_defer_gen || op.world != cur_world || !std::isfinite(op.dna) || op.dna <= 0.f)
+            continue;
+        const float left = own_progress::pay_debt(op.dna);
+        if (left < op.dna)
+            game::dna_set_and_bar(std::max(0.f, game::dna() + left), op.dna);
+        else
+            game::dna_add_raw(op.dna);
+    }
+}
+
 static void pay_host_own_progress_goal(float dna)
 {
-    const float left = own_progress::pay_debt(dna);
-    if (left < dna)
-        game::dna_set_and_bar(std::max(0.f, game::dna() + left), dna);
-    else
-        game::dna_add_raw(dna);
+    if (!std::isfinite(dna) || dna <= 0.f || !H)
+        return;
+    g_pending_own_goal_dna.push_back({dna, game::world_epoch(), g_social_defer_gen});
+    if (!g_pending_own_goal_queued) {
+        g_pending_own_goal_queued = true;
+        H->run_outside_frame(drain_own_progress_goal_dna_task, nullptr);
+    }
+}
+
+// CC-16 + CC-04: Host-side Together DNA credit for Guest social wins and relayed Goal Cards.
+// Own Wallet (all.shared_dna == 0): full raw wallet DNA + paced evolution bar step (already deferred outside Present).
+// Shared Pool (all.shared_dna == 1): paced pool + bar via deferred host DNA add (outside Present).
+static float pay_host_together_dna(float raw)
+{
+    if (!std::isfinite(raw) || raw <= 0.f || raw >= 10000.f)
+        return 0.f;
+    const float paced = C.pace ? C.pace(raw) : raw;
+    if (coop_core::own_dna_on()) {
+        coop_core::dna_apply_own_wallet_gain(raw, paced);
+        return raw;
+    }
+    coop_core::dna_defer_host_add_raw(paced);
+    return paced;
 }
 
 static void swap_undo_ptr(void* p, uintptr_t v)
@@ -2063,6 +2129,27 @@ static uint8_t SK_THISCALL h_CanHunt(void* self, void* target)
             }
         }
     }
+    // CC-19: in Creature Rivals on Host, native cCreatureBase::CanHunt (0x00C03010) suppresses hunting for any
+    // creature with pack bit 0x100 when Host's avatar is socializing with that species. Temporarily clear 0x100
+    // on Guest packmates (pack_owner in 1..7) across o_CanHunt so Host socializing never blocks rival Guests'
+    // packmates; NEVER clear 0x100 on Host's own packmates (pack_owner == 0).
+    if (is_host() && creature_rivals::active() && game::in_creature_stage() && self &&
+        skg::readable(self, game::kFlagsOff + 4)) {
+        uint32_t* fl = (uint32_t*)((uint8_t*)self + game::kFlagsOff);
+        const uint8_t po = npc::pack_owner_of_creature(self);
+        if (social_logic::should_unmask_pack_for_can_hunt(true, true, true, po, (*fl & 0x100u) != 0u)) {
+            const bool use_ledger = game::lend_ledger_on();
+            size_t mark = 0;
+            if (use_ledger)
+                mark = game::swap_open(game::swap_undo_or32, fl, 0x100u, "social.can_hunt_guest_pack");
+            *fl &= ~0x100u;
+            uint8_t r = o_CanHunt(self, target);
+            *fl |= 0x100u;
+            if (use_ledger)
+                game::swap_close(mark, 1);
+            return r;
+        }
+    }
     return o_CanHunt(self, target);
 }
 
@@ -2153,16 +2240,43 @@ static bool npc_impressed_for(uint8_t player, uint16_t id, void* c)
     return game::impressed(c);
 }
 
+// CC-15: EP1 cCreatureAnimal_IsEpic (0x00C0C240): tuning = [c+0xE84], IsEpic = *(uint8_t*)(tuning + 0x388) != 0.
+static bool is_epic_creature(void* c)
+{
+    if (!c || !skg::readable(c, 0xE88))
+        return false;
+    void* tuning = field<void*>(c, 0xE84);
+    return tuning && skg::readable(tuning, 0x394) && field<uint8_t>(tuning, 0x388) != 0;
+}
+
+// CC-15: when player_species_relation returns kRelNone (0) for an undiscovered wild species, fall back to
+// cSpeciesArchetype default relation (tuning+0x390) without ever overriding a non-zero earned relation.
+static int32_t rivals_relation_with_default(uint8_t player, void* c)
+{
+    if (!c)
+        return 0;
+    int32_t rel = creature_rivals::player_species_relation(player, game::species_instance(c));
+    if (rel == 0 && skg::readable(c, 0xE88)) {
+        void* tuning = field<void*>(c, 0xE84);
+        if (tuning && skg::readable(tuning, 0x394)) {
+            int32_t def_rel = field<int32_t>(tuning, 0x390);
+            if (def_rel >= 1 && def_rel <= 5)
+                rel = def_rel;
+        }
+    }
+    return rel;
+}
+
 static bool can_impress_in_rivals(uint8_t player, void* c)
 {
-    if (!c || game::is_dead(c))
+    if (!c || game::is_dead(c) || is_epic_creature(c))
         return false;
     if (creature_rivals::creature_family_owner(c) != 255)
         return false; // player home families cannot be impressed as wild species
     uint32_t sp = game::species_instance(c);
     if (sp == 0 || creature_rivals::is_species_extinct(sp))
         return false;
-    int32_t rel = creature_rivals::player_species_relation(player, sp);
+    int32_t rel = rivals_relation_with_default(player, c);
     return (!creature_rivals_logic::is_hostile_rel(rel) || has_siren_song(c)) &&
            !creature_rivals_logic::is_allied_rel(rel);
 }
@@ -2172,7 +2286,7 @@ static int host_npc_relation(void* c, uint8_t from)
     if (!c)
         return 0;
     if (creature_rivals::active())
-        return creature_rivals::player_species_relation(from, game::species_instance(c));
+        return rivals_relation_with_default(from, c);
     void* mgr = rel_mgr();
     void* av = game::avatar();
     return (mgr && a_RelGet && av) ? thiscall<int>(a_RelGet, mgr, (uint8_t*)c + game::kSpeciesKeyOff, c, av) : 0;
@@ -2344,16 +2458,16 @@ static void apply_success(uint8_t player, uint16_t id, bool recruit, uint16_t se
             C.feed(C.sess->name_of(player) + i18n::tr(" recruited a pack member"));
         return;
     }
-    if (!c || !mgr || !a_RelEvent || game::is_dead(c) || npc_impressed_for(player, id, c)) {
+    if (!c || !mgr || !a_RelEvent || game::is_dead(c) || is_epic_creature(c) || npc_impressed_for(player, id, c)) {
         release_finishing_game(player, id, false);
-        g_refused++; // gone, died or impressed already meanwhile
+        g_refused++; // gone, died, epic, or impressed already meanwhile
         send_result(id, player, false, 0, 0, seq);
         return;
     }
     void* av = game::avatar();
     void* key = (uint8_t*)c + game::kSpeciesKeyOff;
     const bool crivals = creature_rivals::active();
-    int rel = crivals ? creature_rivals::player_species_relation(player, game::species_instance(c))
+    int rel = crivals ? rivals_relation_with_default(player, c)
                       : ((a_RelGet && av) ? thiscall<int>(a_RelGet, mgr, key, c, av) : 0); // BUG-1673: null av guard
     // BUG-1843 / VA-P1-24: ApplyEvent(3) (0xBA4B44) silently no-ops when old_rel == 5 (hostile) without Siren Song;
     // in Rivals, hostile wild species also require Siren Song. Refuse instead of claiming a false impress.
@@ -2390,16 +2504,18 @@ static void apply_success(uint8_t player, uint16_t id, bool recruit, uint16_t se
     clear_combat_aggro(c);
     float dna = 0;
     if (mode != 4 && a_DnaWorth) {
-        dna = thiscall<float>(a_DnaWorth, c, 1);
+        const float raw_dna = thiscall<float>(a_DnaWorth, c, 1);
+        dna = raw_dna;
         // BUG-1471: the game's social win adds the creature's DNA worth to the winner's social progress (0xD9BD36);
         // this replica of it paid nobody's: now the guest's own (own history) or the party's (core.trait_credit)
-        if (dna > 0 && dna < 10000)
-            history::social_win(player, dna);
-        if (dna > 0 && dna < 10000 && C.pace)
-            dna = C.pace(dna); // BUG-0510: the party's pace (a guest's friend, as the host's own are in on_dna)
-        if (dna > 0 && dna < 10000 && !own_progress::active())
-            game::dna_add_raw(dna); // the host's pool, shared with everybody (MSG_DNA)
-        // BUG-1469 (own progress, PR #209's social-win credit): the friend is that guest's: its DNA goes with the
+        if (raw_dna > 0 && raw_dna < 10000)
+            history::social_win(player, raw_dna);
+        if (raw_dna > 0 && raw_dna < 10000 && !own_progress::active()) {
+            // CC-16: in Together Own Wallet (all.shared_dna == 0), grant 100% raw spendable wallet DNA while
+            // pacing the evolution bar step (matching Host social wins & Guest kills); in Shared Pool, pace pool + bar.
+            dna = pay_host_together_dna(raw_dna);
+        }
+        // BUG-1469 (own progress, PR #209's social-win credit): the friend is that guest's: its raw DNA goes with the
         // result below, into its own game (the host's game pays nothing)
     }
     if (crivals)
@@ -2597,7 +2713,7 @@ static void host_pre_engage(uint8_t from, uint16_t id, int pack_limit = -1)
     if (pack_limit >= 0)
         g_guest_pack_cap[from] = std::clamp(pack_limit, 0, social_logic::kMaxPackSize);
     void* c = npc::host_npc(id);
-    if (!c || game::is_dead(c))
+    if (!c || game::is_dead(c) || is_epic_creature(c))
         return;
     void* pup = C.puppet_of ? C.puppet_of(from) : nullptr;
     if (!pup || !game::creature_listed(pup) || game::is_dead(pup) ||
@@ -2689,7 +2805,7 @@ static void host_engage(uint8_t from, uint16_t id, int pack_limit, uint16_t seq 
     if (pack_limit >= 0)
         g_guest_pack_cap[from] = std::clamp(pack_limit, 0, social_logic::kMaxPackSize);
     void* c = npc::host_npc(id);
-    if (!c || game::is_dead(c)) {
+    if (!c || game::is_dead(c) || is_epic_creature(c)) {
         send_result(id, from, false, 0, 0, seq);
         return;
     }
@@ -3266,11 +3382,12 @@ void tick(double now)
         g_goal_owed.clear();
         for (auto& o : owed)
             if (!own_world::peer_elsewhere(o.from) && goal_outcome(o.k) == o.outcome && host_goal_pay(o.k, o.outcome)) {
+                float shown_dna = o.dna;
                 if (own_progress::active() && !creature_rivals::active()) {
                     pay_host_own_progress_goal(o.dna);
                     share_own_progress_goal(o.outcome, o.dna, o.from);
                 } else {
-                    game::dna_add_raw(o.dna);
+                    shown_dna = pay_host_together_dna(o.dna); // CC-04 + CC-16
                 }
                 g_goal_owed_paid++;
                 if (C.feed) {
@@ -3278,7 +3395,7 @@ void tick(double now)
                     snprintf(b, sizeof b,
                              o.outcome == 6 ? i18n::tr("A species became our ally: +%d DNA")
                                             : i18n::tr("A goal was reached: +%d DNA"),
-                             (int)(o.dna + 0.5f));
+                             (int)(shown_dna + 0.5f));
                     C.feed(b);
                 }
             }
@@ -3441,9 +3558,45 @@ static bool apply_species_record_fallback(void* mgr, int event, const ResourceKe
     social_logic::SpeciesThresholds th{};
     if (arch && skg::readable(arch, 0x410)) {
         th = social_logic::sanitize_species_thresholds(field<uint32_t>(arch, 0x400), field<uint32_t>(arch, 0x404),
-                                                       field<uint32_t>(arch, 0x408), field<uint32_t>(arch, 0x40C));
+                                                       field<uint32_t>(arch, 0x408), field<uint32_t>(arch, 0x40C),
+                                                       field<uint32_t>(arch, 0x3FC));
     }
     social_logic::apply_species_record_step_ex(event, th, rec[0], rec[1], rec[2], rec[3]);
+    // CC-37: keep matching herds' mbBestFriends (+0x191) and mbExtinction (+0x190) synchronized with fallback record
+    // updates (matching EP1 ApplyEvent 0x00BA4CE1..0x00BA4CF1 and 0x00BA4C1B / 0x00BA4CB7).
+    const bool rel_changed = ((int32_t)rec[0] != r0);
+    const bool became_extinct = (event == 0 || event == 5) && th.ext_kills > 0u && rec[3] >= th.ext_kills &&
+                                k0 < th.ext_kills &&
+                                !(creature_rivals::active() && creature_rivals::is_player_home_species(k.instance));
+    if (H && (rel_changed || became_extinct)) {
+        uintptr_t set_bf = rel_changed ? H->sym("SporeCoop::cHerd_SetBestFriends") : 0;
+        uintptr_t set_ext = became_extinct ? H->sym("SporeCoop::cHerd_SetExtinct") : 0;
+        if (set_bf || set_ext) {
+            void* sp = game::species_by_key({k.instance, k.type, k.group});
+            struct Q {
+                uint32_t inst;
+                void* sp;
+                bool allied;
+                uintptr_t set_bf;
+                uintptr_t set_ext;
+            } q{k.instance, sp, rec[0] == 6u, set_bf, set_ext};
+            game::for_each_object(
+                [](void* o, uint32_t noun, void* u) {
+                    if (noun != game::kHerdNoun || !skg::readable(o, 0x194))
+                        return true;
+                    auto* q = (Q*)u;
+                    const bool match = (q->sp && game::herd_species(o) == q->sp) || field<uint32_t>(o, 0x98) == q->inst;
+                    if (!match)
+                        return true;
+                    if (q->set_bf && (field<uint8_t>(o, 0x191) != 0) != q->allied)
+                        thiscall<void>(q->set_bf, o, (int)q->allied);
+                    if (q->set_ext && field<uint8_t>(o, 0x190) == 0)
+                        thiscall<void>(q->set_ext, o);
+                    return true;
+                },
+                &q);
+        }
+    }
     H->run_outside_frame(refresh_cards, nullptr);
     H->log(M, SK_INFO, "social: species event %d species %08X (no live herd creature loaded): relation %d -> %d, impressed %u -> %u, killed %u -> %u",
            event, k.instance, r0, (int32_t)rec[0], i0, rec[2], k0, rec[3]);
@@ -3462,6 +3615,45 @@ static bool apply_species_event(void* mgr, int event, const ResourceKey& k)
     }
     apply_species_record_fallback(mgr, event, k);
     return false;
+}
+
+// CC-04: replay K_SOLO outside Present() so ApplyEvent / SetBestFriends / SetExtinct / creature_rivals never
+// mutate engine/UI state inside IDirect3DDevice9::Present().
+static void drain_pending_solo_task(void*)
+{
+    g_pending_solo_queued = false;
+    auto v = std::move(g_pending_solo);
+    g_pending_solo.clear();
+    if (!is_host() || !game::in_creature_stage() || !game::avatar())
+        return;
+    const uint32_t cur_world = game::world_epoch();
+    const bool crivals = creature_rivals::active();
+    void* mgr = rel_mgr();
+    if (!crivals && (!mgr || !a_RelEvent))
+        return;
+    for (const auto& p : v) {
+        if (p.gen != g_social_defer_gen || p.world != cur_world || own_world::peer_elsewhere(p.from))
+            continue;
+        const auto& e = p.e;
+        if (crivals) {
+            uint32_t karr[3] = {e.key[0], e.key[1], e.key[2]};
+            for (uint16_t i = 0; i < e.count; i++)
+                creature_rivals::handle_host_rel_event((int)e.event, karr, nullptr, p.from);
+            g_solo_applied += e.count;
+            H->log(M, SK_INFO, "social: player %u's own rivals event %u x%u on species %08X while host was away (EARLY-09)",
+                   p.from, e.event, e.count, e.key[0]);
+            continue;
+        }
+        ResourceKey k{e.key[0], e.key[1], e.key[2]};
+        {
+            actor::Scope act(p.from);
+            for (uint16_t i = 0; i < e.count; i++)
+                apply_species_event(mgr, (int)e.event, k);
+        }
+        g_solo_applied += e.count;
+        H->log(M, SK_INFO, "social: player %u's own event %u x%u on species %08X while this host was away (BUG-1527)",
+               p.from, e.event, e.count, e.key[0]);
+    }
 }
 
 // host: a guest's own events replayed through the game's ApplyEvent (the extinction, the alliance, the cards follow)
@@ -3486,6 +3678,8 @@ static void host_solo(uint8_t from, net::Reader& r)
         g_solo_refused++;
         return;
     }
+    const uint32_t world = game::world_epoch();
+    bool queued_any = false;
     for (auto& e : v) {
         if (!social_logic::entry_ok(e)) {
             g_solo_refused++;
@@ -3495,26 +3689,14 @@ static void host_solo(uint8_t from, net::Reader& r)
             g_solo_refused++;
             continue;
         }
-        if (crivals) {
-            // EARLY-09: in Creature Rivals, route K_SOLO through creature_rivals for player `from`
-            // (respecting R7 home-species protection) without mutating the host's native table.
-            uint32_t karr[3] = {e.key[0], e.key[1], e.key[2]};
-            for (uint16_t i = 0; i < e.count; i++)
-                creature_rivals::handle_host_rel_event((int)e.event, karr, nullptr, from);
-            g_solo_applied += e.count;
-            H->log(M, SK_INFO, "social: player %u's own rivals event %u x%u on species %08X while host was away (EARLY-09)",
-                   from, e.event, e.count, e.key[0]);
-            continue;
+        if (g_pending_solo.size() < 128) {
+            g_pending_solo.push_back({from, world, g_social_defer_gen, e});
+            queued_any = true;
         }
-        ResourceKey k{e.key[0], e.key[1], e.key[2]};
-        {
-            actor::Scope act(from);
-            for (uint16_t i = 0; i < e.count; i++)
-                apply_species_event(mgr, (int)e.event, k);
-        }
-        g_solo_applied += e.count;
-        H->log(M, SK_INFO, "social: player %u's own event %u x%u on species %08X while this host was away (BUG-1527)", from,
-               e.event, e.count, e.key[0]);
+    }
+    if (queued_any && H && !g_pending_solo_queued) {
+        g_pending_solo_queued = true;
+        H->run_outside_frame(drain_pending_solo_task, nullptr);
     }
 }
 
@@ -3753,18 +3935,19 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             return;
         }
         if (sane && goal_outcome(k) == outcome && game::avatar() && host_goal_pay(k, outcome)) {
+            float shown_dna = dna;
             if (own_progress::active()) {
                 pay_host_own_progress_goal(dna);
                 share_own_progress_goal(outcome, dna, from);
             } else {
-                game::dna_add_raw(dna);
+                shown_dna = pay_host_together_dna(dna); // CC-04 + CC-16
             }
             if (C.feed) {
                 char b[200];
                 snprintf(b, sizeof b,
                          outcome == 6 ? i18n::tr("A species became our ally: +%d DNA")
                                       : i18n::tr("A goal was reached: +%d DNA"),
-                         (int)(dna + 0.5f));
+                         (int)(shown_dna + 0.5f));
                 C.feed(b);
             }
         }

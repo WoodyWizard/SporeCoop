@@ -1086,7 +1086,8 @@ void SK_CDECL h_Break(uint8_t* victim, uint8_t* attacker, float f)
 // Off: 0.7.9 (only the host's view is kept).
 static bool g_fix_levelup_keep = true;
 COOP_FIX("cell.levelup_keep", "BUG-0635", g_fix_levelup_keep, "cell: a level change on the host keeps the cells on a partner's screen, as a single player keeps the cells in its view (they vanished on the guest and new ones came)");
-bool g_in_wipe; // host: inside RemoveCellsOfOldScale
+bool g_in_wipe; // inside RemoveCellsOfOldScale (Host and Guest)
+CALL_GUARD("cellsync.in_wipe", g_in_wipe);
 std::unordered_map<uint32_t, AreaMark> g_area_mark;
 float g_centre_err_max, g_centre_err_moving; // tests (BUG-1064): the farthest a partner's view centre was from its cell (settled / scale moving)
 AreaCull g_area_cull[4];
@@ -1195,6 +1196,13 @@ void SK_CDECL h_Destroy(uint32_t idx, bool loot, float f, int x)
         auto it = g_host_of.find(idx);
         if (it != g_host_of.end()) {
             uintptr_t ra = (uintptr_t)__builtin_return_address(0);
+            // Pass 3 (CC-05): reject SoftBodyLod culls (0x00E78C37/95/C6) and RemoveCellsOfOldScale wipes from
+            // treating a recently touched mirrored cell as eaten (prevents deleting Host's shared part/poison).
+            if (cell_logic::guest_destroy_is_non_eat_cull(g_in_wipe, ra, a_PoisonCullRet, a_SoftLod)) {
+                g_destroy_callers[ra]++;
+                g_n.kept++;
+                return;
+            }
             auto t = g_touched.find(idx);
             bool touched = t != g_touched.end() && H->time_seconds() - t->second <= 1.0;
             // BUG-0827: a mirror our avatar swallowed whole is destroyed at the end of its "eaten" animation (event 7)

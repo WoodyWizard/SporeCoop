@@ -5,17 +5,20 @@
 
 #include "cellsync_internal.h"
 #include "cell_rivals_logic.h"
+#include "creature_rivals.h"
 #include "i18n.h"
 #include "notify.h"
 #include "own_progress.h"
 #include "rivals.h"
+#include "settings.h"
 #include "store.h"
 #include "wire/rivals_faction.h"
 #include "world_id.h"
 
 namespace coop_core {
 void feed(const std::string& s);
-void dna_credit_guest_bonus(uint8_t pid, float amt); // dna.cpp (BUG-1771 EARLY-01)
+void dna_credit_guest_bonus(uint8_t pid, float amt);        // dna.cpp (BUG-1771 EARLY-01)
+void dna_adjust_guest_own_wallet(uint8_t pid, float delta); // dna.cpp (Pass 3 CC-06)
 uint32_t peer_mode(uint8_t id);
 }
 
@@ -146,6 +149,28 @@ static cell_rivals_logic::PvpMeatLimiter g_pvp_meat_limiter; // BUG-1807 (GD-24)
 static double g_last_war_hint_at = 0.0;
 static double g_last_scale_hint_at = 0.0; // BUG-1807 (GD-05): throttled scale-divergence PvP HUD hint
 
+// Pass 3 (CC-04 / PRB-08): defer Present()-originated PvP damage and physical meat spawns onto run_outside_frame.
+struct DeferredPvpHit {
+    uint8_t attacker = 0;
+    uint8_t dmg = 0;
+    uint8_t type = 0;
+    uint32_t world_epoch = 0;
+    uint32_t gen = 0;
+};
+struct DeferredMeatDrop {
+    net::Vec3 pos{};
+    int victim_level = 0;
+    bool guest_local = false;
+    int max_chunks = 0;
+    uint32_t world_epoch = 0;
+    uint32_t gen = 0;
+};
+static std::vector<DeferredPvpHit> g_deferred_pvp_hits;
+static bool g_deferred_pvp_scheduled = false;
+static std::vector<DeferredMeatDrop> g_deferred_meat_drops;
+static bool g_deferred_meat_scheduled = false;
+static uint32_t g_deferred_gen = 1;
+
 static void rivals_reset_world(bool clear_payouts)
 {
     for (int i = 0; i < rivals::kMaxPlayers; i++) {
@@ -183,6 +208,11 @@ static void rivals_reset_world(bool clear_payouts)
     g_overscaled_puppets_mask = 0;
     g_last_war_hint_at = 0.0;
     g_last_scale_hint_at = 0.0;
+    ++g_deferred_gen;
+    g_deferred_pvp_hits.clear();
+    g_deferred_pvp_scheduled = false;
+    g_deferred_meat_drops.clear();
+    g_deferred_meat_scheduled = false;
     if (clear_payouts) {
         g_queued_creature_dna = 0;
         g_paid_creature_dna = 0;
@@ -207,7 +237,7 @@ SESSION_STATE(
                    (g_host_stage_end_unlocked ? 1 : 0) + (g_unlock_queue ? 1 : 0) + (g_relock_queue ? 1 : 0) +
                    (g_queued_creature_dna > 0 ? 1 : 0) + (g_carryover_pending ? 1 : 0) +
                    g_saved_prog.by_key.size() + g_payout_ledger.by_key.size() + g_carryover_ledger.by_key.size() +
-                   g_pending_rollbacks.size();
+                   g_pending_rollbacks.size() + g_deferred_pvp_hits.size() + g_deferred_meat_drops.size();
         for (int i = 0; i < rivals::kMaxPlayers; i++)
             if (g_rp[i].reported)
                 n++;
@@ -622,10 +652,16 @@ static void apply_cell_carryover_task(void*)
 
     int32_t dna_delta = 0;
     const float cur_dna = game::dna();
-    const float want_dna = compute_carryover_creature_dna(cur_dna, g_carryover_msg.guest_leftover_dna,
-                                                          g_carryover_msg.host_leftover_dna, &dna_delta);
-    if (dna_delta != 0 && std::isfinite(want_dna))
-        game::dna_set_raw(want_dna);
+    // Pass 3 (CC-06): in Shared Pool Creature Together (all.shared_dna == 1), players share one pool;
+    // personal Cell carryover DNA adjustments apply only in Own Wallet / Own Progress / Creature Rivals.
+    const bool shared_pool_together = !own_progress::active() && !creature_rivals::use_own_progress() &&
+                                      settings::get(settings::kSharedDna) == own_progress::kShared;
+    if (!shared_pool_together) {
+        const float want_dna = compute_carryover_creature_dna(cur_dna, g_carryover_msg.guest_leftover_dna,
+                                                              g_carryover_msg.host_leftover_dna, &dna_delta);
+        if (dna_delta != 0 && std::isfinite(want_dna))
+            game::dna_set_raw(want_dna);
+    }
 
     g_carryover_applied = true;
     g_carryover_pending = false;
@@ -745,12 +781,47 @@ static int drop_rival_meat_pool(const net::Vec3& pos, int victim_level, bool gue
     return spawned;
 }
 
+static void drain_rival_meat_drops_task(void*)
+{
+    g_deferred_meat_scheduled = false;
+    std::vector<DeferredMeatDrop> batch;
+    batch.swap(g_deferred_meat_drops);
+    for (const auto& d : batch) {
+        if (d.gen != g_deferred_gen || !rivals_active() || !in_cell() || !avatar() || game::leaving_stage())
+            continue;
+        if (d.world_epoch && game::world_epoch() != d.world_epoch)
+            continue;
+        if (!d.guest_local && !is_host())
+            continue;
+        drop_rival_meat_pool(d.pos, d.victim_level, d.guest_local, d.max_chunks);
+    }
+}
+
+static void queue_rival_meat_drop(const net::Vec3& pos, int victim_level, bool guest_local,
+                                  int max_chunks = cell_rivals_logic::kPvpMeatChunks)
+{
+    if (!std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z) || max_chunks <= 0)
+        return;
+    if (g_deferred_meat_drops.size() >= 32)
+        return;
+    g_deferred_meat_drops.push_back({pos, victim_level, guest_local, max_chunks, game::world_epoch(), g_deferred_gen});
+    if (H) {
+        if (!g_deferred_meat_scheduled) {
+            g_deferred_meat_scheduled = true;
+            H->run_outside_frame(drain_rival_meat_drops_task, nullptr);
+        }
+    } else {
+        drain_rival_meat_drops_task(nullptr);
+    }
+}
+
 static int drop_rival_meat(const net::Vec3& pos, int victim_level,
                            int max_chunks = cell_rivals_logic::kPvpMeatChunks)
 {
     if (!is_host())
         return 0;
-    return drop_rival_meat_pool(pos, victim_level, false, max_chunks);
+    queue_rival_meat_drop(pos, victim_level, false, max_chunks);
+    return std::clamp(max_chunks, 0, cell_rivals_logic::kPvpMeatChunks);
 }
 
 static std::string cell_player_key(uint8_t pid)
@@ -897,6 +968,37 @@ static void apply_rivals_pvp_damage(uint8_t attacker, int dmg, int type)
         }
     }
     h_KillCell(a, cell_logic::kill_cell_attacker_idx(att_idx, avatar_idx()), att_res, false, type, 0.f);
+}
+
+static void drain_rivals_pvp_damage_task(void*)
+{
+    g_deferred_pvp_scheduled = false;
+    std::vector<DeferredPvpHit> batch;
+    batch.swap(g_deferred_pvp_hits);
+    for (const auto& h : batch) {
+        if (h.gen != g_deferred_gen || !rivals_active() || !in_cell() || !avatar() || game::leaving_stage())
+            continue;
+        if (h.world_epoch && game::world_epoch() != h.world_epoch)
+            continue;
+        if (!C.sess || !C.sess->connected() || !rivals::at_war(h.attacker, C.sess->my_id()))
+            continue;
+        apply_rivals_pvp_damage(h.attacker, h.dmg, h.type);
+    }
+}
+
+static void queue_rivals_pvp_damage(uint8_t attacker, uint8_t dmg, uint8_t type)
+{
+    if (dmg == 0 || g_deferred_pvp_hits.size() >= 32)
+        return;
+    g_deferred_pvp_hits.push_back({attacker, dmg, type, game::world_epoch(), g_deferred_gen});
+    if (H) {
+        if (!g_deferred_pvp_scheduled) {
+            g_deferred_pvp_scheduled = true;
+            H->run_outside_frame(drain_rivals_pvp_damage_task, nullptr);
+        }
+    } else {
+        drain_rivals_pvp_damage_task(nullptr);
+    }
 }
 
 // B10.2: show a clear rate-limited localized hint when a player tries to bite/attack a non-war rival in Cell Rivals.
@@ -1411,7 +1513,7 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
             if (act == WarHitAction::HurtHost) {
                 g_rv.pvp_in++;
                 g_n.pvp_in++;
-                apply_rivals_pvp_damage(from, hm.dmg, hm.type);
+                queue_rivals_pvp_damage(from, hm.dmg, hm.type);
             } else {
                 net::Writer w;
                 write_pvp_hit(w, {from, hm.victim, hm.dmg, hm.type});
@@ -1444,7 +1546,7 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
             }
             g_rv.pvp_in++;
             g_n.pvp_in++;
-            apply_rivals_pvp_damage(hm.attacker, hm.dmg, hm.type);
+            queue_rivals_pvp_damage(hm.attacker, hm.dmg, hm.type);
         }
         return;
     }
@@ -1557,7 +1659,7 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
             convert_scale_coord(km.y, km.scale, own_sc),
             convert_scale_coord(km.z, km.scale, own_sc),
         };
-        drop_rival_meat_pool(drop_pos, (int)km.level, true, want_chunks);
+        queue_rival_meat_drop(drop_pos, (int)km.level, true, want_chunks);
         return;
     }
     if (subkind == wire::rivals_faction::SK_DRAFT_APPLY) {
@@ -1742,8 +1844,8 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
             return;
         const std::string pkey = cell_player_key(from);
         if (g_carryover_ledger.ack(from, pkey)) {
-            if (dna_delta > 0)
-                coop_core::dna_credit_guest_bonus(from, (float)dna_delta);
+            if (dna_delta != 0)
+                coop_core::dna_adjust_guest_own_wallet(from, (float)dna_delta);
             H->log(M, SK_INFO, "cell_rivals: player %u (%s) ACKed Cell->Creature carryover (dna_delta=%+d)",
                    (unsigned)from, pkey.c_str(), (int)dna_delta);
         }

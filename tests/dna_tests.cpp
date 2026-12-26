@@ -5,6 +5,7 @@
 
 #include "dna_ledger.h"
 #include "dna_own.h"
+#include "dna_pace.h"
 #define GAME_PURE_HELPERS_ONLY
 #include "game.h"
 #include "own_progress_logic.h"
@@ -424,6 +425,23 @@ static void creature_dna_popup_full()
     CHECK(near(game::creature_dna_popup_direct(true, NAN, 0.f), 0.f));
 }
 
+// Pass 3 (CC-31, CC-32): Gain::Solo away bar pacing in Own Wallet + kMinCellSpent (-500) floor
+static void solo_away_bar_and_cell_spent_clamp()
+{
+    CHECK(near(dna_pace::solo_away_bar_step(20.f, true, true, 2), 10.f));
+    CHECK(near(dna_pace::solo_away_bar_step(20.f, true, true, 4), 5.f));
+    CHECK(near(dna_pace::solo_away_bar_step(20.f, true, false, 2), 20.f)); // pace off -> unpaced
+    CHECK(near(dna_pace::solo_away_bar_step(20.f, false, true, 2), 20.f)); // Shared Pool -> untouched
+    CHECK(near(dna_pace::solo_away_bar_step(20.f, true, true, 1), 20.f));
+    CHECK(near(dna_pace::solo_away_bar_step(0.f, true, true, 2), 0.f));
+
+    // CC-32: negative host_spent (Cell->Creature surplus carryover) clamps to kMinCellSpent (-500), not 0
+    CHECK(near(dna_own::kMinCellSpent, -500.f));
+    float neg = std::clamp(-120.f, dna_own::kMinCellSpent, dna_own::kMaxValue);
+    CHECK(near(neg, -120.f));
+    CHECK(near(std::clamp(-900.f, dna_own::kMinCellSpent, dna_own::kMaxValue), -500.f));
+}
+
 int main()
 {
     who();
@@ -439,6 +457,7 @@ int main()
     credit_queue();
     away_dna_cap_and_late_join_floor();
     creature_dna_popup_full();
+    solo_away_bar_and_cell_spent_clamp();
     if (g_fail) {
         printf("dna_tests: %d FAILED\n", g_fail);
         return 1;

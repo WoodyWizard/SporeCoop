@@ -172,6 +172,26 @@ static void drop_stale_attack_tribe(void* ev, const char* why)
 
 static uintptr_t a_Get, a_StartKind;
 static uintptr_t a_IsEventActive;
+static uintptr_t a_ClearStimulus;           // Pass 3 (CC-36): SporeCoop::BT_ClearStimulus (0x00BC9A60)
+static uintptr_t a_ShutdownAllTeardownRet;  // Pass 3 (CC-13): EP1 0x00D4E30B (cSPDramaManager::Dispose caller)
+static uintptr_t a_ShutdownAllEnterEdRet;   // Pass 3 (CC-13): EP1 0x00D3C680 (Host EnterEditor caller)
+static uintptr_t a_ShutdownAllAfterEdRet;   // Pass 3 (CC-13): EP1 0x00D412E5 (Host AfterEditor caller)
+static std::vector<void*> g_summon_started_evs; // Pass 3 (CC-36): all kind-8 events started inside summon_for
+
+// Pass 3 (CC-04): defer Present()-originated StartKind calls from from_host() and summon_for() onto run_outside_frame.
+static uint32_t g_drama_defer_gen = 1;
+static uint32_t g_from_host_pending_mask = 0;
+static uint32_t g_from_host_epoch = 0;
+static bool g_from_host_scheduled = false;
+struct PendingSummonReq {
+    game::LiveRef puppet;
+    uint8_t owner = 0;
+    uint32_t world_epoch = 0;
+    uint32_t gen = 0;
+    std::function<void(bool)> on_done;
+};
+static std::vector<PendingSummonReq> g_pending_summons;
+static bool g_pending_summon_scheduled = false;
 
 static uintptr_t resolve_ep1_bytes(uint32_t va, const uint8_t* sig, size_t n)
 {
@@ -194,8 +214,17 @@ LIFECYCLE_STATE("drama.flock_owners", lifecycle::kSession | lifecycle::kWorld, n
                 [] {
                     g_flock_owners.clear();
                     g_flock_shutdown_pending.clear();
+                    g_summon_started_evs.clear();
+                    ++g_drama_defer_gen;
+                    g_from_host_pending_mask = 0;
+                    g_from_host_scheduled = false;
+                    g_pending_summons.clear();
+                    g_pending_summon_scheduled = false;
                 },
-                []() -> size_t { return g_flock_owners.size() + g_flock_shutdown_pending.size(); });
+                []() -> size_t {
+                    return g_flock_owners.size() + g_flock_shutdown_pending.size() +
+                           (g_from_host_pending_mask ? 1u : 0u) + g_pending_summons.size();
+                });
 LIFECYCLE_HOOK("drama.flock_owners_player", lifecycle::kPlayerLeave, 0,
                [](const lifecycle::Ctx& c) {
                    for (auto it = g_flock_owners.begin(); it != g_flock_owners.end();) {
@@ -249,11 +278,105 @@ static void SK_THISCALL h_DramaUpdate(void* mgr, uint64_t ms)
             if (owner != 255 && owner != 0) {
                 void* rel = pulled;
                 pulled = nullptr;
+                // Pass 3 (CC-36): clear permanent FLT_MAX stimulus (0, 0x80000000) posted by cSPDramaManager::Update
+                // BEFORE releasing the COM reference on `rel`.
+                if (a_ClearStimulus && skg::readable(rel, 0xB50)) {
+                    uint8_t* ai = *(uint8_t**)((uint8_t*)rel + 0xB4C);
+                    if (ai && skg::readable(ai + 8, 4))
+                        skg::thiscall<void>(a_ClearStimulus, ai + 8, 0u, 0x80000000u);
+                }
                 if (skg::readable(rel, 4) && skg::readable(*(void**)rel, 8))
                     skg::vcall<int>(rel, 0x04 / 4); // EA Object::Release
             }
         }
     }
+}
+
+// Pass 3 (CC-13): preserve live Guest Summon Flock events across EP1 cSPDramaManager::ShutdownKind(8) (0x00D4D570,
+// Host death) and cSPDramaManager::ShutdownAllActiveEvents (0x00D4D670, Host Editor entry / AfterEditor) by
+// temporarily hiding ev+0xC=0 under swap_open, then restoring ev+0xC=1 and mgr+0x6C bit 8 (0x100). Dead Guest flocks,
+// Host's own flocks, and stage exit / world unload teardown (0x00D4E30B) shut down normally.
+using ShutdownKind_t = void(SK_THISCALL*)(void*, uint32_t);
+static ShutdownKind_t o_ShutdownKind;
+using ShutdownAllActiveEvents_t = void(SK_THISCALL*)(void*);
+static ShutdownAllActiveEvents_t o_ShutdownAllActiveEvents;
+
+static std::vector<void*> hide_live_guest_flocks_for_shutdown(size_t& out_mark, size_t& out_own)
+{
+    out_mark = 0;
+    out_own = 0;
+    std::vector<void*> kept;
+    const bool use_ledger = game::lend_ledger_on();
+    for (auto it = g_flock_owners.begin(); it != g_flock_owners.end();) {
+        void* ev = it->first;
+        if (!ev || !skg::readable(ev, 0x38) || ((const uint8_t*)ev)[0xC] == 0) {
+            it = g_flock_owners.erase(it);
+            continue;
+        }
+        void* pup = game::live(it->second.puppet);
+        if (!pup || !game::is_puppet(pup) || game::is_dead(pup)) {
+            ++it; // dead/unlisted Guest flock: let native ShutdownKind/ShutdownAll shut it down cleanly
+            continue;
+        }
+        uint8_t* active_ptr = (uint8_t*)ev + 0xC;
+        if (use_ledger) {
+            size_t m = game::swap_open(game::swap_undo_u8, active_ptr, 1u, "flock shutdown hide");
+            if (out_own == 0)
+                out_mark = m;
+            out_own++;
+        }
+        *active_ptr = 0;
+        kept.push_back(ev);
+        ++it;
+    }
+    return kept;
+}
+
+static void restore_live_guest_flocks_after_shutdown(void* mgr, const std::vector<void*>& kept, size_t mark, size_t own)
+{
+    for (void* ev : kept) {
+        if (ev && skg::readable(ev, 0x10))
+            ((uint8_t*)ev)[0xC] = 1;
+    }
+    if (!kept.empty() && mgr && skg::readable(mgr, 0x70))
+        *(uint32_t*)((uint8_t*)mgr + 0x6C) |= (1u << 8);
+    if (game::lend_ledger_on() && own > 0)
+        game::swap_close(mark, own);
+}
+
+static void SK_THISCALL h_ShutdownKind(void* mgr, uint32_t kind)
+{
+    if (is_host() && kind == 8u && !g_flock_owners.empty() && !game::leaving_stage() && game::in_creature_stage()) {
+        size_t mark = 0, own = 0;
+        auto kept = hide_live_guest_flocks_for_shutdown(mark, own);
+        o_ShutdownKind(mgr, kind);
+        restore_live_guest_flocks_after_shutdown(mgr, kept, mark, own);
+        return;
+    }
+    o_ShutdownKind(mgr, kind);
+}
+
+static void SK_THISCALL h_ShutdownAllActiveEvents(void* mgr)
+{
+    const uintptr_t ra = (uintptr_t)__builtin_return_address(0);
+    const bool editor_caller = (a_ShutdownAllEnterEdRet && ra == a_ShutdownAllEnterEdRet) ||
+                               (a_ShutdownAllAfterEdRet && ra == a_ShutdownAllAfterEdRet);
+    const bool stage_teardown = (a_ShutdownAllTeardownRet && ra == a_ShutdownAllTeardownRet) ||
+                                (!editor_caller && (game::leaving_stage() || !game::in_creature_stage()));
+    if (stage_teardown) {
+        g_flock_owners.clear();
+        g_flock_shutdown_pending.clear();
+        o_ShutdownAllActiveEvents(mgr);
+        return;
+    }
+    if (is_host() && !g_flock_owners.empty()) {
+        size_t mark = 0, own = 0;
+        auto kept = hide_live_guest_flocks_for_shutdown(mark, own);
+        o_ShutdownAllActiveEvents(mgr);
+        restore_live_guest_flocks_after_shutdown(mgr, kept, mark, own);
+        return;
+    }
+    o_ShutdownAllActiveEvents(mgr);
 }
 
 // pass2 #17: hook cSPDramaManager::TickDramaEvents (EP1 0x00D4E450) to shut down orphaned Guest flocks cleanly
@@ -451,6 +574,8 @@ static void SK_THISCALL h_Start(void* mgr, void* ev, int arg)
                g_from_host ? ", the host's" : "");
     }
     o_Start(mgr, ev, arg);
+    if (kind == 8 && g_in_summon_for && ev) // Pass 3 (CC-36): record every kind-8 event started by StartKind(8)
+        g_summon_started_evs.push_back(ev);
     if (g_shared_fix && kind < 9 && (kRelay >> kind & 1) && is_host() &&
         game::mode_id() == modes::kCreature) { // BUG-1282: the guests start it too
         if (ract == creature_rivals_logic::DramaAction::BlockRelay) {
@@ -464,7 +589,36 @@ static void SK_THISCALL h_Start(void* mgr, void* ev, int arg)
     }
 }
 
-void from_host(uint8_t kind) // BUG-1282 (player_rules K_DRAMA, from the host)
+static void drain_from_host_task(void* arg)
+{
+    const uint32_t gen = (uint32_t)(uintptr_t)arg;
+    g_from_host_scheduled = false;
+    const uint32_t mask = g_from_host_pending_mask;
+    const uint32_t ep = g_from_host_epoch;
+    g_from_host_pending_mask = 0;
+    if (!mask || gen != g_drama_defer_gen || !g_shared_fix || !is_guest() || game::mode_id() != modes::kCreature ||
+        game::leaving_stage())
+        return;
+    if (ep && game::world_epoch() != ep)
+        return;
+    void* mgr = a_Get ? skg::cdecl_call<void*>(a_Get) : nullptr;
+    if (!mgr || !a_StartKind)
+        return;
+    for (uint8_t kind = 0; kind <= 8; ++kind) {
+        if ((mask & (1u << kind)) == 0)
+            continue;
+        g_relayed_rx[kind]++;
+        unsigned before = g_started[kind];
+        {
+            callguard::Hold host(g_from_host);
+            skg::thiscall<void>(a_StartKind, mgr, (int)kind, 0); // the game's own start of every idle event of the kind
+        }
+        H->log(M, SK_INFO, "drama: the host's %s: %s here too", kKind[kind],
+               g_started[kind] != before ? "started" : "none idle (one runs already)");
+    }
+}
+
+void from_host(uint8_t kind) // BUG-1282 + Pass 3 (CC-04): defer StartKind outside Present()
 {
     if (!g_shared_fix || kind > 8 || !(kRelay >> kind & 1) || !is_guest() || game::mode_id() != modes::kCreature)
         return;
@@ -480,17 +634,16 @@ void from_host(uint8_t kind) // BUG-1282 (player_rules K_DRAMA, from the host)
         H->log(M, SK_INFO, "drama: dropped host %s relay in Creature Rivals (rivals.drama_isolate, BUG-1566)", kKind[kind]);
         return;
     }
-    void* mgr = a_Get ? skg::cdecl_call<void*>(a_Get) : nullptr;
-    if (!mgr || !a_StartKind)
-        return;
-    g_relayed_rx[kind]++;
-    unsigned before = g_started[kind];
-    {
-        callguard::Hold host(g_from_host);
-        skg::thiscall<void>(a_StartKind, mgr, (int)kind, 0); // the game's own start of every idle event of the kind
+    g_from_host_pending_mask |= (1u << kind);
+    g_from_host_epoch = game::world_epoch();
+    if (H && H->run_outside_frame) {
+        if (!g_from_host_scheduled) {
+            g_from_host_scheduled = true;
+            H->run_outside_frame(drain_from_host_task, (void*)(uintptr_t)g_drama_defer_gen);
+        }
+    } else {
+        drain_from_host_task((void*)(uintptr_t)g_drama_defer_gen);
     }
-    H->log(M, SK_INFO, "drama: the host's %s: %s here too", kKind[kind],
-           g_started[kind] != before ? "started" : "none idle (one runs already)");
 }
 
 bool meteor_active()
@@ -558,6 +711,17 @@ void init(const SkHost* host, SkMod* mod, const net::Session* sess)
     a_StartKind = H->sym("SporeCoop::DramaManager_StartKind");
     a_EvGetObj = H->sym("SporeCoop::DramaEvent_GetObject"); // BUG-1078
     a_EvSetObj = H->sym("SporeCoop::DramaEvent_SetObject");
+    a_ClearStimulus = H->sym("SporeCoop::BT_ClearStimulus"); // Pass 3 (CC-36)
+    // Pass 3 (CC-13): verify exact EP1 call sites for ShutdownAllActiveEvents (0x00D4D670)
+    static const uint8_t kCallDispose[] = {0xE8, 0x65, 0xF3, 0xFF, 0xFF};
+    if (uintptr_t cd = resolve_ep1_bytes(0x00D4E306u, kCallDispose, sizeof kCallDispose))
+        a_ShutdownAllTeardownRet = cd + 5;
+    static const uint8_t kCallEnterEd[] = {0xE8, 0xF0, 0x0F, 0x01, 0x00};
+    if (uintptr_t ce = resolve_ep1_bytes(0x00D3C67Bu, kCallEnterEd, sizeof kCallEnterEd))
+        a_ShutdownAllEnterEdRet = ce + 5;
+    static const uint8_t kCallAfterEd[] = {0xE8, 0x8B, 0xC3, 0x00, 0x00};
+    if (uintptr_t ca = resolve_ep1_bytes(0x00D412E0u, kCallAfterEd, sizeof kCallAfterEd))
+        a_ShutdownAllAfterEdRet = ca + 5;
     if (!a_EvGetObj || !a_EvSetObj)
         H->log(M, SK_WARN, "drama: SporeCoop::DramaEvent_GetObject / SetObject missing: a creature attack on a removed village is not held back");
     if (a)
@@ -580,9 +744,16 @@ void init(const SkHost* host, SkMod* mod, const net::Session* sess)
     static const uint8_t kSigAssignBabyTeacher[] = {0x51, 0x55, 0x56, 0x8B, 0xF1, 0x8B, 0x46, 0x14, 0x8D, 0x6E, 0x14, 0x50};
     if (uintptr_t abt = resolve_ep1_bytes(0x00D4B1D0u, kSigAssignBabyTeacher, sizeof kSigAssignBabyTeacher))
         H->hook_create(M, (void*)abt, (void*)h_AssignBabyTeacher, (void**)&o_AssignBabyTeacher);
+    // Pass 3 (CC-13): hook cSPDramaManager::ShutdownKind (0x00D4D570) and ShutdownAllActiveEvents (0x00D4D670)
+    static const uint8_t kSigShutdownKind[] = {0x83, 0xEC, 0x0C, 0x8B, 0x44, 0x24, 0x10, 0x55};
+    if (uintptr_t sk = resolve_ep1_bytes(0x00D4D570u, kSigShutdownKind, sizeof kSigShutdownKind))
+        H->hook_create(M, (void*)sk, (void*)h_ShutdownKind, (void**)&o_ShutdownKind);
+    static const uint8_t kSigShutdownAll[] = {0x51, 0x55, 0x8B, 0xE9, 0x8B, 0x4D, 0x58, 0x8D};
+    if (uintptr_t sa = resolve_ep1_bytes(0x00D4D670u, kSigShutdownAll, sizeof kSigShutdownAll))
+        H->hook_create(M, (void*)sa, (void*)h_ShutdownAllActiveEvents, (void**)&o_ShutdownAllActiveEvents);
 }
 
-bool summon_for(void* puppet, uint8_t owner)
+static bool summon_for_now(void* puppet, uint8_t owner)
 {
     creature_rivals_logic::DramaQuery dq{};
     dq.fix_enabled = g_rivals_drama_fix;
@@ -625,6 +796,7 @@ bool summon_for(void* puppet, uint8_t owner)
     void*& tun = skg::field<void*>(puppet, 0xE84);
     void* lent = !tun ? skg::field<void*>(real, 0xE84) : nullptr;
     unsigned before = g_started[8];
+    g_summon_started_evs.clear();
     size_t mark = 0;
     size_t own = 0;
     if (game::lend_ledger_on()) {
@@ -675,21 +847,86 @@ bool summon_for(void* puppet, uint8_t owner)
             // npc.cpp's with_host_posse_only, PosseSim::OnTick, RingPlacer, and combat AI hooks isolate them from Host.
         }
     }
+    // Pass 3 (CC-36): register ALL kind-8 events started by StartKind(8), not only the single last g_last_event[8].
+    if (ok) {
+        const game::LiveRef pup_ref = game::live_ref(puppet, 0x18EB45Eu);
+        if (!g_summon_started_evs.empty()) {
+            for (void* ev : g_summon_started_evs)
+                g_flock_owners[ev] = {pup_ref, owner};
+        } else if (g_last_event[8]) {
+            g_flock_owners[g_last_event[8]] = {pup_ref, owner};
+        }
+    }
+    g_summon_started_evs.clear();
     if (isolate_flock) {
         g_rivals_flock_isolated++;
-        if (ok && g_last_event[8])
-            g_flock_owners[g_last_event[8]] = {game::live_ref(puppet, 0x18EB45Eu), owner};
         H->log(M, SK_INFO,
                "drama: rival guest %u Summon Flock for puppet %p: %s (assigned=%d detached=%d, rivals.drama_isolate)",
                (unsigned)owner, puppet, ok ? "started" : "none idle", assigned, detached);
         return ok;
     }
     g_flock_relayed += ok;
-    if (ok && g_last_event[8]) {
-        g_flock_owners[g_last_event[8]] = {game::live_ref(puppet, 0x18EB45Eu), owner};
-    }
     H->log(M, SK_INFO, "drama: summon event for a partner's creature: %s (assigned=%d)", ok ? "started" : "none idle",
            assigned);
+    return ok;
+}
+
+static void drain_pending_summons_task(void*)
+{
+    g_pending_summon_scheduled = false;
+    std::vector<PendingSummonReq> batch;
+    batch.swap(g_pending_summons);
+    for (auto& req : batch) {
+        if (req.gen != g_drama_defer_gen || is_guest() || !game::in_creature_stage() || game::leaving_stage())
+            continue;
+        if (req.world_epoch && game::world_epoch() != req.world_epoch)
+            continue;
+        void* pup = game::live(req.puppet);
+        bool ok = false;
+        if (pup && game::is_puppet(pup) && !game::is_dead(pup))
+            ok = summon_for_now(pup, req.owner);
+        if (req.on_done)
+            req.on_done(ok);
+    }
+}
+
+bool summon_for(void* puppet, uint8_t owner, std::function<void(bool)> on_done)
+{
+    creature_rivals_logic::DramaQuery dq{};
+    dq.fix_enabled = g_rivals_drama_fix;
+    dq.creature_rivals = creature_rivals::active();
+    dq.tribe_rivals = tribe_rivals::active();
+    dq.is_host = is_host();
+    dq.is_guest = is_guest();
+    dq.kind = 8;
+    dq.is_summon_for_guest = true;
+    if (creature_rivals_logic::evaluate_rivals_drama(dq) == creature_rivals_logic::DramaAction::BlockEvent) {
+        g_rivals_flock_isolated++;
+        g_rivals_blocked++;
+        H->log(M, SK_INFO, "drama: rival guest Summon Flock blocked on host (rivals.drama_isolate, BUG-1566)");
+        return false;
+    }
+    if (!puppet || !game::is_puppet(puppet) || is_guest() || !a_Get || !a_StartKind)
+        return false;
+    game::LiveRef ref = game::live_ref(puppet, 0x18EB45Eu);
+    if (!ref)
+        return false;
+    // Pass 3 (CC-04): defer StartKind(8) outside Present(); deduplicate pending requests per owner.
+    for (const auto& cur : g_pending_summons) {
+        if (cur.owner == owner)
+            return true;
+    }
+    if (H && H->run_outside_frame) {
+        g_pending_summons.push_back({ref, owner, game::world_epoch(), g_drama_defer_gen, std::move(on_done)});
+        if (!g_pending_summon_scheduled) {
+            g_pending_summon_scheduled = true;
+            H->run_outside_frame(drain_pending_summons_task, nullptr);
+        }
+        return true;
+    }
+    const bool ok = summon_for_now(puppet, owner);
+    if (on_done)
+        on_done(ok);
     return ok;
 }
 

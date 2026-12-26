@@ -536,13 +536,15 @@ struct SpeciesThresholds {
     uint32_t imp_neutral = 1u;
     uint32_t imp_friendly = 2u;
     uint32_t imp_allied = 3u;
+    uint32_t angry_kills = 1u; // CC-37: cSpeciesArchetype+0x3FC mNumKillsForAngry
 };
 
 inline SpeciesThresholds sanitize_species_thresholds(uint32_t raw_ext, uint32_t raw_neut, uint32_t raw_friend,
-                                                     uint32_t raw_ally)
+                                                     uint32_t raw_ally, uint32_t raw_angry = 1u)
 {
     SpeciesThresholds th{};
     th.ext_kills = sanitize_extinction_kills(raw_ext);
+    th.angry_kills = (raw_angry >= 1u && raw_angry <= 64u) ? raw_angry : 1u;
     if (raw_ally >= 1u && raw_ally <= 64u) {
         th.imp_allied = raw_ally;
         th.imp_friendly = (raw_friend <= raw_ally) ? raw_friend : 0u;
@@ -556,11 +558,20 @@ inline void apply_species_record_step_ex(int event, const SpeciesThresholds& th,
 {
     if (event == 0 || event == 5) {
         kills++;
-        if (static_cast<int32_t>(rel) != 5) {
-            if (th.ext_kills > 0u && kills >= th.ext_kills)
-                rel = 5u;
-            else if (rel == 0u)
+        if (event == 5) {
+            // EP1 ApplyEvent (0x00BA4C96..0x00BA4CCC): baby kill always flips relation to Hostile (5).
+            rel = 5u;
+        } else if (th.ext_kills > 0u && kills >= th.ext_kills) {
+            rel = 5u;
+        } else if (th.angry_kills > 0u && kills >= th.angry_kills) {
+            // EP1 ApplyEvent (0x00BA4C38..0x00BA4C57): kills >= mNumKillsForAngry (+0x3FC) flips to
+            // Scared/Annoyed (1) when friendly_cnt <= 1 && rel != 5, otherwise Hostile (5).
+            if (friendly_cnt <= 1u && rel != 5u)
                 rel = 1u;
+            else
+                rel = 5u;
+        } else if (rel == 0u) {
+            rel = 1u;
         }
     } else if (event == 3) {
         kills = 0u;
@@ -585,8 +596,17 @@ inline void apply_species_record_step_ex(int event, const SpeciesThresholds& th,
 inline void apply_species_record_step(int event, uint32_t ext_need, uint32_t& rel, uint32_t& imp, uint32_t& kills)
 {
     uint32_t dummy_friendly = 0u;
-    SpeciesThresholds th{ext_need, 1u, 2u, 3u};
+    SpeciesThresholds th{ext_need, 1u, 2u, 3u, 1u};
     apply_species_record_step_ex(event, th, rel, dummy_friendly, imp, kills);
+}
+
+// CC-19: On Host in Creature Rivals, temporarily clear pack bit 0x100 on Guest packmates (pack_owner in 1..7)
+// across native cCreatureBase::CanHunt (EP1 0x00C03010) so Host socializing with species X does not block
+// rival Guests' packmates from hunting species X. Never clear 0x100 on Host's own packmates (pack_owner == 0).
+inline bool should_unmask_pack_for_can_hunt(bool is_host, bool rivals_active, bool in_creature, uint8_t pack_owner,
+                                            bool has_pack_bit)
+{
+    return is_host && rivals_active && in_creature && pack_owner >= 1u && pack_owner < 8u && has_pack_bit;
 }
 
 // P1-14: Keep Siren Song stimulus/goal timer >= 1.0 s while Guest social is active, and apply vanilla's

@@ -387,7 +387,7 @@ static void test_meter_seq_and_proxy_guards()
         apply_species_record_step(0, 3u, rel, imp, kills);
         assert(kills == 1u && rel == 1u);
         apply_species_record_step(5, 3u, rel, imp, kills);
-        assert(kills == 2u && rel == 1u);
+        assert(kills == 2u && rel == 5u); // CC-37: EP1 0x00BA4C96..0x00BA4CCC baby kill always flips relation to Hostile (5)
         // Impressing resets kills (rec[3] = 0), matching EP1 0x00BA4480
         apply_species_record_step(3, 3u, rel, imp, kills);
         assert(kills == 0u && imp == 1u && rel == 3u);
@@ -446,6 +446,39 @@ static void test_meter_seq_and_proxy_guards()
     assert(should_suppress_can_hunt(true, true, true, false, m_g12, true, 2u));
     assert(!should_suppress_can_hunt(true, true, true, false, m_g12, true, 3u));
     assert(!should_suppress_can_hunt(true, true, true, false, m_g12, true, 0u));
+
+    // Pass 3 (CC-19): unmask pack bit 0x100 across o_CanHunt ONLY for Guest packmates (1..7) on Host in Rivals
+    assert(should_unmask_pack_for_can_hunt(true, true, true, 1u, true));
+    assert(should_unmask_pack_for_can_hunt(true, true, true, 7u, true));
+    assert(!should_unmask_pack_for_can_hunt(true, true, true, 0u, true));   // Host's own packmate MUST keep 0x100
+    assert(!should_unmask_pack_for_can_hunt(true, true, true, 255u, true)); // wild NPC
+    assert(!should_unmask_pack_for_can_hunt(true, false, true, 1u, true));  // Together mode untouched
+    assert(!should_unmask_pack_for_can_hunt(false, true, true, 1u, true));  // Guest untouched
+    assert(!should_unmask_pack_for_can_hunt(true, true, true, 1u, false));  // no 0x100 bit
+
+    // Pass 3 (CC-37): mNumKillsForAngry (+0x3FC) transition and baby-kill hostile flip in fallback record step
+    {
+        auto th = sanitize_species_thresholds(3u, 1u, 2u, 3u, 2u);
+        assert(th.ext_kills == 3u && th.angry_kills == 2u);
+        uint32_t rel = 3u, fcnt = 0u, imp = 0u, kills = 0u;
+        apply_species_record_step_ex(0, th, rel, fcnt, imp, kills); // 1st kill < angry(2): stays neutral (3)
+        assert(kills == 1u && rel == 3u);
+        apply_species_record_step_ex(0, th, rel, fcnt, imp, kills); // 2nd kill >= angry(2), fcnt<=1 -> scared (1)
+        assert(kills == 2u && rel == 1u);
+        apply_species_record_step_ex(0, th, rel, fcnt, imp, kills); // 3rd kill >= ext(3) -> hostile/extinct (5)
+        assert(kills == 3u && rel == 5u);
+
+        // When friendly_cnt > 1, crossing angry_kills flips straight to Hostile (5)
+        rel = 6u; fcnt = 2u; imp = 3u; kills = 0u;
+        auto th1 = sanitize_species_thresholds(3u, 1u, 2u, 3u, 1u);
+        apply_species_record_step_ex(0, th1, rel, fcnt, imp, kills);
+        assert(kills == 1u && rel == 5u);
+
+        // Event 5 (baby kill) always flips straight to Hostile (5)
+        rel = 3u; fcnt = 0u; imp = 0u; kills = 0u;
+        apply_species_record_step_ex(5, th, rel, fcnt, imp, kills);
+        assert(kills == 1u && rel == 5u);
+    }
 }
 
 int main()

@@ -43,4 +43,14 @@ struct Carry {
     void reset() { rest = 0; }
 };
 
+// Pass 3 (CC-31): while Host is away in Own Wallet mode with all.dna_pace on, pace Guest's local evolution bar
+// by the last heard party divisor so it matches Host's 1/N bar advance on kDnaAddSoloAway without overshooting
+// dna_own::kSetbackMax (1.0f). Spendable wallet DNA still increases by the full `allow`.
+inline float solo_away_bar_step(float allow, bool own_wallet, bool pace_on, int pace_heard)
+{
+    if (!(allow > 0.f) || !own_wallet || !pace_on || pace_heard <= 1)
+        return allow;
+    return share(allow, std::clamp(pace_heard, 1, 255));
+}
+
 } // namespace dna_pace

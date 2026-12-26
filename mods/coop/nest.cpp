@@ -4,6 +4,8 @@
 #include "creature_rivals.h"
 #include "drama.h"
 #include "lifecycle.h"
+#include "npc.h"
+#include "player_rules.h"
 #include "revive.h"
 
 #include <windows.h>
@@ -99,7 +101,7 @@ static uint32_t g_family_tx, g_own_bound, g_family_made, g_own_placed;
 
 static bool egg_stage() { return game::in_creature_stage() || game::mode_id() == modes::kTribe; }
 
-constexpr uint8_t kKindSnap = 0, kKindEat = 1, kKindMigrate = 2, kKindMateCall = 3; // BUG-1659: Together migration & Guest mating call
+constexpr uint8_t kKindSnap = 0, kKindEat = 1, kKindMigrate = 2, kKindMateCall = 3, kKindCrack = 4; // BUG-1659 + CC-34: egg crack states 1/2
 constexpr int kMaxSnap = 20;           // eggs per snapshot (49 bytes each, one packet)
 constexpr float kEggRelevance = 110.f; // m around a guest (the NPCs' relevance)
 // Tribe (BUG-0474): a player is a pointer that roams the small map; the camera sees the nests far from it (lane 9:
@@ -108,7 +110,7 @@ constexpr float kEggRelevanceTribe = 400.f;
 constexpr double kSnapInterval = 1.0, kStale = 3.5;
 
 static uintptr_t a_NounGet, a_CreateInstance, a_DestroyInstance, a_SetState, a_Snap, a_Surface, a_PlanetGet, a_PostStim,
-    a_RelMgrGet, a_RelEvent, a_GoalMgrGet, a_GoalFind, a_GoalComplete, a_DramaMgrGet, a_DramaSetPropTheme;
+    a_RelMgrGet, a_RelEvent, a_GoalMgrGet, a_GoalFind, a_GoalComplete, a_DramaMgrGet, a_DramaSetPropTheme, a_NestHerdFor;
 
 static uintptr_t resolve_ep1_bytes(uint32_t va, const uint8_t* sig, size_t n)
 {
@@ -207,25 +209,80 @@ static bool local_avatar_acting_on_egg(void* egg)
     return !q.closer_other;
 }
 
+static void* egg_attacker_creature(void* attackerComb)
+{
+    if (!attackerComb)
+        return nullptr;
+    if (skg::readable(attackerComb, 4) && skg::readable(*(void**)attackerComb, 0x10)) {
+        if (void* obj = vcall<void*>(attackerComb, 0x0C / 4); obj && game::creature_listed(obj))
+            return obj;
+    }
+    void* raw = (uint8_t*)attackerComb - game::kCombatOff;
+    return game::creature_listed(raw) ? raw : nullptr;
+}
+
+static uint8_t egg_attacker_owner(void* att)
+{
+    if (!att)
+        return 255u;
+    void* av = game::avatar();
+    const uint8_t me = C.sess ? C.sess->my_id() : 0u;
+    if (av && att == av)
+        return me;
+    if (game::is_puppet(att) && C.sess && C.puppet_of) {
+        for (const auto& p : C.sess->players()) {
+            if (p.id < 8 && C.puppet_of(p.id) == att)
+                return p.id;
+        }
+    }
+    if (uint8_t po = npc::pack_owner_of_creature(att); po < 8)
+        return po;
+    if (creature_rivals::active()) {
+        uint8_t fo = creature_rivals::creature_family_owner(att);
+        if (fo < 8)
+            return fo;
+    } else if (game::pack_member(att)) {
+        return me;
+    }
+    return 255u;
+}
+
 static void SK_THISCALL h_EggTakeDamage(void* comb, float dmg, uint32_t pol, int type, const void* push,
                                         void* attackerComb)
 {
     void* egg = comb ? (uint8_t*)comb - 0x120 : nullptr;
     void* av = game::avatar();
-    const bool by_local_av = (av && attackerComb && attackerComb == (void*)((uint8_t*)av + game::kCombatOff));
-    if (egg && by_local_av) {
-        if (revive::down())
+    void* att = egg_attacker_creature(attackerComb);
+    if (!att) {
+        if (void* ha = player_rules::hit_attacker(); ha && game::creature_listed(ha))
+            att = ha; // Pass 3 (CC-17): recover Cone-Splash attacker when attackerComb == nullptr
+    }
+    const bool by_local_av = (av && att == av);
+    if (egg && (is_host() || is_guest()) && game::in_creature_stage() && skg::readable(egg, kEggHerd + 4)) {
+        if (by_local_av && revive::down())
             return;
-        uint8_t owner = 255;
-        if (should_protect_egg_from_attacker(true, egg_protected_from_local_player(egg, &owner))) {
+        void* herd = field<void*>(egg, kEggHerd);
+        const bool rivals_on = creature_rivals::active();
+        const uint8_t att_owner = egg_attacker_owner(att);
+        uint8_t egg_owner = 255u;
+        bool together_fam = false;
+        if (rivals_on) {
+            egg_owner = herd ? creature_rivals::herd_owner(herd) : 255u;
+            if (egg_owner == 255u && herd && skg::readable(herd, 0x88) && field<uint8_t>(herd, 0x84) != 0)
+                egg_owner = is_host() ? 0u : (C.sess ? C.sess->my_id() : 0u);
+        } else {
+            together_fam = (herd && skg::readable(herd, 0x88) && field<uint8_t>(herd, 0x84) != 0);
+        }
+        const bool null_aoe_protected =
+            (!att) && (egg_protected_from_local_player(egg) ||
+                       (together_fam && (is_guest() || local_avatar_acting_on_egg(egg))));
+        const bool war_ok = rivals_on && att_owner < 8 && egg_owner < 8 &&
+                            creature_rivals::allow_pvp_damage(att_owner, egg_owner, true);
+        if (should_block_egg_damage(rivals_on, att_owner, null_aoe_protected, egg_owner, together_fam, war_ok)) {
             if (H && M) {
-                uint8_t me = C.sess ? C.sess->my_id() : 0;
-                if (owner != 255)
-                    H->log(M, SK_INFO,
-                           "nest: blocked player %u cracking/eating protected player %u home-nest egg",
-                           (unsigned)me, (unsigned)owner);
-                else
-                    H->log(M, SK_INFO, "nest: blocked Guest cracking/eating Together family egg locally");
+                H->log(M, SK_INFO,
+                       "nest: blocked attacker owner %u damaging protected egg (owner=%u fam=%d rivals=%d, CC-17)",
+                       (unsigned)att_owner, (unsigned)egg_owner, (int)together_fam, (int)rivals_on);
             }
             return;
         }
@@ -269,8 +326,35 @@ typedef bool(SK_CDECL* JoinNestHerd_t)(void*);
 static JoinNestHerd_t o_JoinNestHerd;
 static bool g_in_join_nest = false;
 CALL_GUARD("nest.join_nest", g_in_join_nest);
+static bool g_relayed_migrate_drops_dna = false;
+CALL_GUARD("nest.relayed_migrate_drops_dna", g_relayed_migrate_drops_dna);
 static bool g_in_local_migrate = false;
 CALL_GUARD("nest.local_migrate", g_in_local_migrate);
+
+// Pass 3 (CC-04 / PRB-08): defer Present()-originated apply_migrate and K_MATE_CALL engine mutations onto run_outside_frame.
+static uint32_t g_nest_defer_gen = 1;
+struct DeferredMigrateTask {
+    bool queued = false;
+    uint8_t from = 0;
+    net::Vec3 pos{};
+    float wire_dna = 0.f;
+    double now = 0.0;
+    bool from_pending = false;
+    uint32_t world_epoch = 0;
+    uint32_t gen = 0;
+};
+static DeferredMigrateTask g_defer_migrate;
+struct DeferredMateCall {
+    game::LiveRef best_ref{};
+    game::LiveRef sender_ref{};
+    net::Vec3 pos{};
+    bool best_is_drama_mate = false;
+    double now = 0.0;
+    uint32_t world_epoch = 0;
+    uint32_t gen = 0;
+};
+static std::vector<DeferredMateCall> g_defer_mate_calls;
+static bool g_defer_mate_scheduled = false;
 static constexpr float kMaxMigrateDna = 50.f; // Spore Creature stage migration goals award 25 or 50 DNA
 static constexpr float kMigrateSenderMaxDist = 80.f;
 static constexpr float kMigrateDeferredSenderMaxDist = 120.f;
@@ -320,6 +404,7 @@ static void clear_stale_mate_near(const net::Vec3& new_nest)
 }
 
 bool in_relayed_migrate() { return g_in_join_nest; }
+bool relayed_migrate_drops_dna() { return g_in_join_nest && g_relayed_migrate_drops_dna; }
 bool in_local_migrate() { return g_in_local_migrate; }
 bool consume_migrate_dna(float delta)
 {
@@ -1011,6 +1096,14 @@ static void guest_tick(double now)
             C.sess->send_reliable_to(0, net::MSG_NEST, w);
             m.state = 4;
             g_eats_sent++;
+        } else if ((st == 1 || st == 2) && st != m.state && m.state != 4 && m.state != 3) {
+            // Pass 3 (CC-34): sync crack states 1/2 via backward-compatible kKindCrack (older Hosts ignore safely).
+            net::Writer w;
+            w.u8(kKindCrack);
+            w.u32(it->first);
+            w.u8((uint8_t)st);
+            C.sess->send_reliable_to(0, net::MSG_NEST, w);
+            m.state = (uint8_t)st;
         }
         ++it;
     }
@@ -1140,12 +1233,13 @@ static void on_snapshot(net::Reader& r, double now)
         m.seen = now;
         if (net::dist(m.pos, e.pos) > 0.3f)
             place_mirror(m, e.pos);
+        const int local_st = field<int>(m.egg, kEggState);
         if (e.state != m.state && (e.state == 1 || e.state == 2 || e.state == 3 || e.state == 4)) {
             // cracked, hatched, or eaten on the host
-            if (field<int>(m.egg, kEggState) != e.state)
+            if (local_st != e.state)
                 call_set_state(m.egg, (int)e.state);
             m.state = e.state;
-        } else if (m.state == 4 && is_live_eatable_egg_state(e.state)) {
+        } else if ((m.state == 4 || local_st == 4) && is_live_eatable_egg_state(e.state)) {
             // BUG-1710 (CRE-10): Host refused Guest's kKindEat and reports the egg is still whole -> restore mirror egg
             remove_mirror(m);
             Mirror fresh;
@@ -1155,6 +1249,10 @@ static void on_snapshot(net::Reader& r, double now)
             } else {
                 g_mirrors.erase(it);
             }
+        } else if (is_live_eatable_egg_state(e.state) && local_st != (int)e.state) {
+            // Pass 3 (CC-34): reconcile local partial crack states (1/2) when Host still reports whole (6/0) or vice versa.
+            call_set_state(m.egg, (int)e.state);
+            m.state = e.state;
         }
     }
     for (auto it = g_own.begin(); it != g_own.end();)
@@ -1167,9 +1265,15 @@ static void on_snapshot(net::Reader& r, double now)
             ++it;
 }
 
-static void on_eat(uint8_t from, net::Reader& r)
+static void on_eat(uint8_t from, net::Reader& r, int target_state = 4)
 {
     uint32_t id = r.u32();
+    if (target_state == 0) {
+        uint8_t st = r.u8();
+        if (!r.ok() || (st != 1 && st != 2))
+            return;
+        target_state = (int)st;
+    }
     if (!r.ok() || !g_eggs_fix || !egg_stage() || (game::in_creature_stage() && !game::avatar()))
         return;
     net::Vec3 ppos{};
@@ -1178,8 +1282,8 @@ static void on_eat(uint8_t from, net::Reader& r)
         if (e.id == id && is_live_eatable_egg_state(e.state)) {
             // EARLY-11: verify proximity to eating player (generous tolerance for network latency)
             if (have_pos && net::dist(ppos, e.pos) > 25.f) {
-                H->log(M, SK_INFO, "nest: player %u ate egg %u too far away (%.1f m): refused (EARLY-11)", from, id,
-                       net::dist(ppos, e.pos));
+                H->log(M, SK_INFO, "nest: player %u ate/cracked egg %u too far away (%.1f m): refused (EARLY-11)",
+                       from, id, net::dist(ppos, e.pos));
                 if (g_hatch_now_fix)
                     g_last_snap_tx = 0;
                 return;
@@ -1191,14 +1295,23 @@ static void on_eat(uint8_t from, net::Reader& r)
                     owner = 0; // Host avatar's home nest egg
                 if (owner != 255 && (owner == from || !creature_rivals::allow_pvp_damage(from, owner, true))) {
                     H->log(M, SK_INFO,
-                           "nest: player %u cannot eat player %u's home nest egg %u (not at War in Rivals, EARLY-11/GD-02)",
+                           "nest: player %u cannot crack/eat player %u's home nest egg %u (not at War in Rivals, EARLY-11/GD-02)",
                            from, (unsigned)owner, id);
                     if (g_hatch_now_fix)
                         g_last_snap_tx = 0;
                     return;
                 }
             } else if (e.family) {
-                H->log(M, SK_INFO, "nest: player %u cannot eat family egg %u: refused (EARLY-11)", from, id);
+                H->log(M, SK_INFO, "nest: player %u cannot crack/eat family egg %u: refused (EARLY-11)", from, id);
+                if (g_hatch_now_fix)
+                    g_last_snap_tx = 0;
+                return;
+            }
+            if (target_state != 4) {
+                // Pass 3 (CC-34): monotonic crack progression (whole -> 1 -> 2) without firing eat diplomacy yet.
+                if (e.state == 2 || (target_state == 1 && e.state == 1))
+                    return;
+                call_set_state(o, target_state);
                 if (g_hatch_now_fix)
                     g_last_snap_tx = 0;
                 return;
@@ -1305,7 +1418,7 @@ static bool apply_migrate(uint8_t from, const net::Vec3& pos, float dna_awarded,
         return true;
     if (!is_host() && own_world::elsewhere())
         return true;
-    if (!game::in_creature_stage() || !game::avatar()) {
+    if (!game::in_creature_stage() || !game::avatar() || game::leaving_stage()) {
         if (!from_pending) {
             g_pending_migrate = {true, from, pos, std::clamp(dna_awarded, 0.f, kMaxMigrateDna), now, now + 0.5};
             if (H && M)
@@ -1369,11 +1482,15 @@ static bool apply_migrate(uint8_t from, const net::Vec3& pos, float dna_awarded,
     }
     if (nh == cur_herd)
         return true;
+    const float wire_dna = std::clamp(std::isfinite(dna_awarded) ? dna_awarded : 0.f, 0.f, kMaxMigrateDna);
     uint32_t target_ser = game::object_serial(nh);
     bool already_visited = (target_ser != 0 && g_migrated_herd_serials.count(target_ser) != 0);
+    // Pass 3 (CC-14): EP1 JoinNestHerd (0x00D40D84) only treats a nest as a true migration when nh == NestHerdFor(1).
+    void* mig_target_herd = a_NestHerdFor ? cdecl_call<void*>(a_NestHerdFor, true) : nullptr;
+    const bool is_true_migration = !already_visited && (mig_target_herd != nullptr && nh == mig_target_herd);
     // Authoritatively derive/cap migration DNA on Host (never trust arbitrary wire values from Guest).
     const float host_goal_dna = is_host() ? active_migration_goal_dna() : 0.f;
-    dna_awarded = std::clamp(std::isfinite(dna_awarded) ? dna_awarded : 0.f, 0.f, kMaxMigrateDna);
+    dna_awarded = wire_dna;
     if (is_host() && from != 0) {
         if (host_goal_dna > 0.f)
             dna_awarded = host_goal_dna;
@@ -1391,6 +1508,14 @@ static bool apply_migrate(uint8_t from, const net::Vec3& pos, float dna_awarded,
         send_migrate(nest_pos, from, dna_awarded); // relay canonical nest_pos and validated DNA only after checks pass
     {
         callguard::Hold guard(g_in_join_nest);
+        // Pass 3 (CC-14): on Guest always suppress duplicate local DNA; on Host suppress only when Guest forwarded
+        // wire_dna > 0 via MSG_DNA_ADD so Host's own a_GoalComplete reward is never lost when Guest had no goal.
+        const bool drop_dna = relayed_migrate_should_drop_dna(is_guest(), wire_dna);
+        struct DropDnaScope {
+            bool prev;
+            explicit DropDnaScope(bool v) : prev(g_relayed_migrate_drops_dna) { g_relayed_migrate_drops_dna = v; }
+            ~DropDnaScope() { g_relayed_migrate_drops_dna = prev; }
+        } drop_scope(drop_dna);
         // BUG-1772 (EARLY-06) / BUG-1847: wrap Host relayed migration in actor::Scope(0) so side effects stay Host-owned.
         // On Guest in own_progress::active(), never double-credit synchronously before Spore's async cGoal::GrantDna
         // (~10-25 s after CRG_ClaimNest); arm a deferred fallback that grants once (debt-aware) only if native goal never fires.
@@ -1414,16 +1539,19 @@ static bool apply_migrate(uint8_t from, const net::Vec3& pos, float dna_awarded,
                 field<uint8_t>(old_nest, 0x120) = 1;
             if (skg::readable(nestObj, 0x124) && !IsBadWritePtr((uint8_t*)nestObj + 0x120, 1))
                 field<uint8_t>(nestObj, 0x120) = 1;
-            if (a_DramaMgrGet && a_DramaSetPropTheme) {
-                if (void* dm = cdecl_call<void*>(a_DramaMgrGet); dm && skg::readable(dm, 0x48)) {
-                    uint32_t cur_theme = field<uint32_t>(dm, 0x44);
-                    if (cur_theme < 3u)
-                        thiscall<void>(a_DramaSetPropTheme, dm, cur_theme + 1u);
+            // Pass 3 (CC-14): only advance Drama prop theme & complete migration goal on true migrations.
+            if (is_true_migration) {
+                if (a_DramaMgrGet && a_DramaSetPropTheme) {
+                    if (void* dm = cdecl_call<void*>(a_DramaMgrGet); dm && skg::readable(dm, 0x48)) {
+                        uint32_t cur_theme = field<uint32_t>(dm, 0x44);
+                        if (cur_theme < 3u)
+                            thiscall<void>(a_DramaSetPropTheme, dm, cur_theme + 1u);
+                    }
                 }
-            }
-            if (active_goal_id != 0 && a_GoalMgrGet && a_GoalComplete) {
-                if (void* gm = cdecl_call<void*>(a_GoalMgrGet))
-                    thiscall<bool>(a_GoalComplete, gm, active_goal_id);
+                if (active_goal_id != 0 && a_GoalMgrGet && a_GoalComplete) {
+                    if (void* gm = cdecl_call<void*>(a_GoalMgrGet))
+                        thiscall<bool>(a_GoalComplete, gm, active_goal_id);
+                }
             }
         }
         clear_stale_mate_near(nest_pos);
@@ -1460,6 +1588,58 @@ static bool apply_migrate(uint8_t from, const net::Vec3& pos, float dna_awarded,
     return true;
 }
 
+static void apply_migrate_task(void*)
+{
+    DeferredMigrateTask t = g_defer_migrate;
+    g_defer_migrate.queued = false;
+    if (t.gen != g_nest_defer_gen || !C.sess || !C.sess->connected())
+        return;
+    if (t.world_epoch && game::world_epoch() != t.world_epoch)
+        return;
+    if (apply_migrate(t.from, t.pos, t.wire_dna, t.now, t.from_pending))
+        g_pending_migrate.active = false;
+}
+
+static void queue_apply_migrate(uint8_t from, const net::Vec3& pos, float wire_dna, double now, bool from_pending)
+{
+    const bool already = g_defer_migrate.queued;
+    g_defer_migrate = {true, from, pos, wire_dna, now, from_pending, game::world_epoch(), g_nest_defer_gen};
+    if (H && H->run_outside_frame) {
+        if (!already)
+            H->run_outside_frame(apply_migrate_task, nullptr);
+    } else {
+        apply_migrate_task(nullptr);
+    }
+}
+
+static void drain_mate_calls_task(void*)
+{
+    g_defer_mate_scheduled = false;
+    std::vector<DeferredMateCall> batch;
+    batch.swap(g_defer_mate_calls);
+    for (const auto& mc : batch) {
+        if (mc.gen != g_nest_defer_gen || !is_host() || !game::in_creature_stage() || game::leaving_stage())
+            continue;
+        if (mc.world_epoch && game::world_epoch() != mc.world_epoch)
+            continue;
+        void* best = game::live(mc.best_ref);
+        void* sender = game::live(mc.sender_ref);
+        if (!best || !sender || game::is_dead(best) || game::is_dead(sender) || !skg::readable(best, 0xB50))
+            continue;
+        if (!mc.best_is_drama_mate) {
+            uint8_t* ai = field<uint8_t*>(best, 0xB4C);
+            if (ai && skg::readable(ai, 0x20) && a_PostStim)
+                skg::thiscall<void>(a_PostStim, ai + 8, 0x800u, 0u, 10.0f, sender);
+            game::move_to(best, mc.pos, 3.5f);
+        }
+        int bone = game::creature_bone_ok(best, 1) ? 1 : (game::creature_bone_ok(best, 0) ? 0 : -1);
+        if (bone >= 0 && game::create_creature_effect(best, bone, 0x4EC6CD85u, 0x4EC6CD85u)) {
+            mirror_fx::on_creature_effect(best, {0x4EC6CD85u, (uint32_t)bone, 3, false, 0x4EC6CD85u});
+            mate_reply_fx_note(best, mc.now + 10.0);
+        }
+    }
+}
+
 void tick(double now)
 {
     if (!a_SetState || !a_Snap || !a_CreateInstance || !a_DestroyInstance || !a_NounGet)
@@ -1469,8 +1649,8 @@ void tick(double now)
             g_pending_migrate.active = false;
         } else if (game::in_creature_stage() && game::avatar() && now >= g_pending_migrate.next_try) {
             g_pending_migrate.next_try = now + 0.5;
-            if (apply_migrate(g_pending_migrate.from, g_pending_migrate.pos, g_pending_migrate.dna, now, true))
-                g_pending_migrate.active = false;
+            // Pass 3 (CC-04): defer apply_migrate outside Present().
+            queue_apply_migrate(g_pending_migrate.from, g_pending_migrate.pos, g_pending_migrate.dna, now, true);
         }
     }
     if (is_host()) {
@@ -1496,7 +1676,9 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     if (kind == kKindSnap && !is_host() && from == 0)
         on_snapshot(r, H->time_seconds());
     else if (kind == kKindEat && is_host())
-        on_eat(from, r);
+        on_eat(from, r, 4);
+    else if (kind == kKindCrack && is_host())
+        on_eat(from, r, 0);
     else if (kind == kKindMigrate && !creature_rivals::active() && o_JoinNestHerd) {
         net::Vec3 pos{r.f32(), r.f32(), r.f32()};
         if (!r.ok() || !std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z))
@@ -1514,8 +1696,8 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         if (!is_host() && own_world::elsewhere())
             return;
         double now = H ? H->time_seconds() : 0.0;
-        if (apply_migrate(from, pos, dna_awarded, now, false))
-            g_pending_migrate.active = false;
+        // Pass 3 (CC-04): defer apply_migrate (o_JoinNestHerd + GoalManager_CompleteGoal) outside Present().
+        queue_apply_migrate(from, pos, dna_awarded, now, false);
     } else if (kind == kKindMateCall && is_host() && from != 0 && from < 8 && game::in_creature_stage()) {
         net::Vec3 pos{r.f32(), r.f32(), r.f32()};
         if (!r.ok() || !std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z))
@@ -1582,18 +1764,20 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             }
         }
         if (best && skg::readable(best, 0xB50)) {
-            if (!best_is_drama_mate) {
-                uint8_t* ai = field<uint8_t*>(best, 0xB4C);
-                if (ai && a_PostStim)
-                    skg::thiscall<void>(a_PostStim, ai + 8, 0x800u, 0u, 10.0f, sender);
-                game::move_to(best, pos, 3.5f);
-            }
-            // BUG-1846: start 0x4EC6CD85 as keyed pool-3 attached effect (matching BT_MatingReply)
-            // so native BT_MatingReplyExit (StopAttachedEffect) stops it cleanly, with a 10 s fallback timer.
-            int bone = game::creature_bone_ok(best, 1) ? 1 : (game::creature_bone_ok(best, 0) ? 0 : -1);
-            if (bone >= 0 && game::create_creature_effect(best, bone, 0x4EC6CD85u, 0x4EC6CD85u)) {
-                mirror_fx::on_creature_effect(best, {0x4EC6CD85u, (uint32_t)bone, 3, false, 0x4EC6CD85u});
-                mate_reply_fx_note(best, now + 10.0);
+            // Pass 3 (PRB-08): defer a_PostStim, move_to, and create_creature_effect outside Present() with LiveRefs.
+            game::LiveRef best_ref = game::live_ref(best, 0x18EB45Eu);
+            game::LiveRef sender_ref = game::live_ref(sender, 0x18EB45Eu);
+            if (best_ref && sender_ref && g_defer_mate_calls.size() < 16) {
+                g_defer_mate_calls.push_back(
+                    {best_ref, sender_ref, pos, best_is_drama_mate, now, game::world_epoch(), g_nest_defer_gen});
+                if (H && H->run_outside_frame) {
+                    if (!g_defer_mate_scheduled) {
+                        g_defer_mate_scheduled = true;
+                        H->run_outside_frame(drain_mate_calls_task, nullptr);
+                    }
+                } else {
+                    drain_mate_calls_task(nullptr);
+                }
             }
         }
     }
@@ -1601,6 +1785,10 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
 
 static void reset_nest_caches()
 {
+    ++g_nest_defer_gen;
+    g_defer_migrate = {};
+    g_defer_mate_calls.clear();
+    g_defer_mate_scheduled = false;
     g_still.clear();
     g_sent_eggs.clear();
     g_mate_reply_fx.clear();
@@ -1923,6 +2111,7 @@ void init(const SkHost* host, SkMod* mod, const Ctx& ctx)
     a_GoalMgrGet = H->sym("SporeCoop::CreatureGoalManager_Get");
     a_GoalFind = H->sym("SporeCoop::GoalManager_FindGoal");
     a_DramaMgrGet = H->sym("SporeCoop::DramaManager_Get");
+    a_NestHerdFor = H->sym("SporeCoop::CreatureGame_NestHerdFor");
     static const uint8_t kSigGoalComplete[] = {0x83, 0xEC, 0x08, 0x8B, 0x44, 0x24, 0x0C, 0x56, 0x57, 0x8B, 0xF9};
     a_GoalComplete = resolve_ep1_bytes(0x00B708A0u, kSigGoalComplete, sizeof kSigGoalComplete);
     static const uint8_t kSigDramaPropTheme[] = {0x8B, 0x44, 0x24, 0x04, 0x83, 0xF8, 0x03, 0x77, 0x03, 0x89, 0x41, 0x44};

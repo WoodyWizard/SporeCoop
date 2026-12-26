@@ -13,10 +13,14 @@ void SK_CDECL h_Wipe()
 {
     if (is_guest() && in_cell())
         g_n.wipes++; // h_Destroy keeps the mirrors (not touched by us): the host's state replaces them
-    g_in_wipe = is_host() && in_cell();
     g_n.wipe_calls++;
-    o_Wipe();
-    g_in_wipe = false;
+    // Pass 3 (CC-05): hold g_in_wipe on Guest too so h_Destroy rejects RemoveCellsOfOldScale culls on touched mirrors.
+    if (in_cell()) {
+        callguard::Hold wipe_guard(g_in_wipe);
+        o_Wipe();
+    } else {
+        o_Wipe();
+    }
 }
 
 // BUG-1408: a guest's own pool that starts on tiles made while the population was the host's. The tile pass of
@@ -60,10 +64,8 @@ int SK_CDECL h_Populate(float prob, int layer, int level, void* query, void* bbo
         }
         g_n.solo_spawns++; // BUG-0205: the host is away, our game fills its own pool
     }
-    kin_pop_enter(); // BUG-1257: the population makes these cells (cellsync_kin.cpp)
-    int r = o_Populate(prob, layer, level, query, bbox, marker, x);
-    kin_pop_leave();
-    return r;
+    callguard::Depth pop_guard(kin_pop_depth()); // BUG-1257 / PRB-04: SEH-safe depth around PopulateMarker
+    return o_Populate(prob, layer, level, query, bbox, marker, x);
 }
 
 // ---- BUG-0174: the host keeps the world populated around every player, not only around itself ----

@@ -43,7 +43,12 @@ static void dna_apply_own_wallet_gain_now(float raw, float bar_step);
 void dna_apply_own_wallet_gain(float raw, float bar_step);
 void dna_defer_host_add_raw(float delta);
 void dna_defer_host_set_delta(float delta, float cap);
+void dna_owe_spendable(float amt, uint32_t world = 0);
 static void dna_clear_host_ops();
+// Pass 3 (CC-09 / CC-10): spendable-only owed DNA on Host (Editor part-sale refunds, Cell Draft bonus) paid via
+// dna_defer_host_set_delta so it never advances mEvolutionBar (+0x10F0) and is world-scoped via dna_route::owed.
+static float g_dna_refund_owed = 0.f;
+static uint32_t g_dna_refund_owed_world = 0;
 LIFECYCLE_HOOK("dna.pending_seed", lifecycle::kSessionEnd, 0,
                [](const lifecycle::Ctx&) { g_pending_wallet_seed = false; }, false);
 LIFECYCLE_STATE("dna.gd_caps", lifecycle::kSession | lifecycle::kWorld, nullptr,
@@ -52,9 +57,14 @@ LIFECYCLE_STATE("dna.gd_caps", lifecycle::kSession | lifecycle::kWorld, nullptr,
                     g_home_kill_suppress_count = 0;
                     g_home_kill_suppress_until = 0.0;
                     g_last_dna_mode = -1;
+                    g_dna_refund_owed = 0.f;
+                    g_dna_refund_owed_world = 0;
                     dna_clear_host_ops();
                 },
-                []() -> size_t { return (g_away_cap.active ? 1u : 0u) + (g_home_kill_suppress_count > 0 ? 1u : 0u); });
+                []() -> size_t {
+                    return (g_away_cap.active ? 1u : 0u) + (g_home_kill_suppress_count > 0 ? 1u : 0u) +
+                           (g_dna_refund_owed > 0.f ? 1u : 0u);
+                });
 // BUG-0151: a goal card's reward a guest earns while the host is away is kept like any other DNA
 // (social::goal_dna sent it to a host that drops it); the host keeps a guest's MSG_DNA_ADD that
 // arrives while it has no creature (editor, load) and pays it when it has one again.
@@ -190,9 +200,10 @@ bool on_dna(float& delta)
 {
     if (!g_wstate.host_away && g_away_cap.active)
         g_away_cap.reset();
-    // BUG-1772 (EARLY-06) / GD-27 (BUG-1809): drop duplicate +50 migration DNA on relayed Together migrations
-    // in shared/own-wallet modes, but keep it in own_progress::active() where every player earns independently.
-    if (!own_progress::active() && nest::in_relayed_migrate() && delta > 0.f) {
+    // BUG-1772 (EARLY-06) / GD-27 (BUG-1809) / Pass 3 (CC-14): drop duplicate +25/+50 migration DNA on relayed
+    // Together migrations when the sender already forwarded DNA on the wire, but allow Host's a_GoalComplete DNA
+    // through when a Guest without a local migration goal sent wire_dna == 0.
+    if (!own_progress::active() && nest::relayed_migrate_drops_dna() && delta > 0.f) {
         LOG("dna: dropped duplicate relayed migration DNA +%.0f (EARLY-06)", delta);
         return false;
     }
@@ -274,12 +285,25 @@ bool on_dna(float& delta)
         delta = allow;
         g_wstate.solo_dna += delta; // nobody to send it to: kept here, given to the pack on the host's return
         g_dna_seen += delta;  // BUG-0466: applied here now, not a spend
+        // Pass 3 (CC-31): in Own Wallet mode with all.dna_pace on, pace Guest's local evolution bar by g_pace_heard
+        // to match Host's 1/N bar advance on kDnaAddSoloAway while keeping full spendable wallet DNA.
+        if (g_mode == modes::kCreature) {
+            const bool own_wallet = own_progress::dna_mode() == own_progress::kOwnWallet && g_own_dna_fix &&
+                                    !host_creature_mode();
+            const float bar_step =
+                dna_pace::solo_away_bar_step(delta, own_wallet, settings::on(settings::kDnaPace), g_pace_heard);
+            if (bar_step < delta - 0.001f) {
+                game::dna_set_and_bar(std::min(dna_own::kMaxValue, std::max(0.f, game::dna()) + delta), bar_step);
+                return false;
+            }
+        }
         return true;
     }
     if (social::goal_dna(delta))
         return false; // a goal card's reward: the host pays it into the shared pool once
     const bool local_migrate =
-        nest::in_local_migrate() || nest::consume_migrate_dna(delta); // BUG-1847: never cut +25/+50 migration milestone by 1/N
+        nest::in_local_migrate() || nest::in_relayed_migrate() ||
+        nest::consume_migrate_dna(delta); // BUG-1847 / CC-14: never cut +25/+50 migration milestone by 1/N
     if (g == dna_route::Gain::Local) {
         if (g_sess.role() == net::Role::Host && delta > 0 && g_mode == modes::kCreature && !local_migrate) {
             if (own_dna_on()) {
@@ -530,9 +554,38 @@ float dna_own_budget(uint8_t id)
     }
     return b;
 }
-// BUG-1771 (EARLY-01): Host credits a Guest's Cell Draft Creature DNA payout into Host's authoritative ledger
-// (own wallet g_book when all.shared_dna == 0, or shared pool when all.shared_dna == 1) in Creature Together so
-// Host's periodic MSG_DNA does not overwrite the Guest's payout.
+void dna_owe_spendable(float amt, uint32_t world)
+{
+    if (!std::isfinite(amt) || !(amt > 0.f) || g_dna_refund_owed >= 100000.f)
+        return;
+    const uint32_t w = world ? world : wallet_world();
+    if (g_dna_refund_owed <= 0.f)
+        g_dna_refund_owed_world = w;
+    else if (w && g_dna_refund_owed_world && g_dna_refund_owed_world != w)
+        return;
+    g_dna_refund_owed = std::min(100000.f, g_dna_refund_owed + amt);
+}
+
+// Pass 3 (CC-06): signed Cell->Creature leftover DNA carryover adjustment strictly inside a Guest's Own Wallet
+// (both < 0 and > 0, clamped [0, kMaxValue]). No-op in Shared Pool (all.shared_dna == 1) and Own Progress.
+void dna_adjust_guest_own_wallet(uint8_t pid, float delta)
+{
+    if (g_sess.role() != net::Role::Host || !g_sess.connected() || pid == 0 || pid >= 8 || !std::isfinite(delta) ||
+        delta == 0.f || std::fabs(delta) > 10000.f)
+        return;
+    if (own_progress::active() || creature_rivals::use_own_progress())
+        return;
+    if (!dna_own_wallet(pid, net::Family::creature))
+        return;
+    float before = dna_own_budget(pid);
+    float after = g_book.add(dna_wallet_key(pid), wallet_world(), delta, game::dna(), host_brain_level());
+    LOG("dna: adjusted %s's own Creature wallet by %+.0f (carryover): %.0f -> %.0f (CC-06)",
+        g_sess.name_of(pid).c_str(), delta, before, after);
+}
+
+// BUG-1771 (EARLY-01) / Pass 3 (CC-09): Host credits a Guest's Cell Draft Creature DNA payout into Host's
+// authoritative ledger (own wallet g_book when all.shared_dna == 0, or spendable shared pool when all.shared_dna == 1)
+// in Creature Together so Host's periodic MSG_DNA does not overwrite the Guest's payout.
 void dna_credit_guest_bonus(uint8_t pid, float amt)
 {
     if (g_sess.role() != net::Role::Host || !g_sess.connected() || pid == 0 || pid >= 8 || !(amt > 0.f) || amt > 10000.f)
@@ -549,9 +602,9 @@ void dna_credit_guest_bonus(uint8_t pid, float amt)
         LOG("dna: credited +%.0f guest %u bonus to shared Creature pool (queued outside Present, EARLY-01)", amt,
             (unsigned)pid);
     } else {
-        g_dna_owed += amt;
-        LOG("dna: queued +%.0f guest %u bonus for shared Creature pool while host away (EARLY-01)", amt,
-            (unsigned)pid);
+        dna_owe_spendable(amt, wallet_world());
+        LOG("dna: queued +%.0f spendable guest %u bonus for shared Creature pool while host away (world %08X, CC-09)",
+            amt, (unsigned)pid, wallet_world());
     }
 }
 
@@ -699,7 +752,10 @@ static void flush_host_dna_ops_task(void*)
             continue;
         if (game::mode_id() != modes::kCreature || !game::avatar()) {
             // Host left Creature (editor/load) before run_outside_frame ran: carry into owed pools so nothing is lost.
-            if (op.a > 0.f && g_dna_owed < 100000.f) {
+            // Pass 3 (CC-10): preserve spendable-only SetDeltaRaw ops in g_dna_refund_owed (never advancing bar).
+            if (op.kind == PendingHostDnaOp::Kind::SetDeltaRaw && op.a > 0.f) {
+                dna_owe_spendable(op.a, op.world ? op.world : ww);
+            } else if (op.a > 0.f && g_dna_owed < 100000.f) {
                 if (g_dna_owed <= 0.f)
                     g_dna_owed_world = op.world ? op.world : ww;
                 g_dna_owed = std::min(100000.f, g_dna_owed + op.a);
@@ -781,6 +837,24 @@ void own_dna_tick()
     if (g_sess.role() != net::Role::Host)
         return;
     book_load();
+    // Pass 3 (CC-09 / CC-10): pay world-scoped spendable-only owed DNA (refunds, Cell Draft bonus) via SetDeltaRaw
+    // outside Present so it never advances mEvolutionBar (+0x10F0) or leaks across worlds.
+    if (g_dna_refund_owed > 0.f && g_sess.connected()) {
+        auto o = dna_route::owed(true, g_mode, stage_mode(g_mode), game::avatar() != nullptr, g_world,
+                                 g_dna_refund_owed_world, modes::kCreature);
+        if (o == dna_route::Owed::Pay) {
+            const float pay = g_dna_refund_owed;
+            g_dna_refund_owed = 0.f;
+            g_dna_refund_owed_world = 0;
+            dna_defer_host_set_delta(pay, dna_own::kMaxValue);
+            LOG("dna: paying +%.0f spendable-only owed DNA (queued outside Present, CC-09/CC-10)", pay);
+        } else if (o == dna_route::Owed::Clear) {
+            LOG("dna: spendable owed DNA %.1f dropped: owed in world %08X, now mode %08X world %08X",
+                g_dna_refund_owed, g_dna_refund_owed_world, g_mode, g_world);
+            g_dna_refund_owed = 0.f;
+            g_dna_refund_owed_world = 0;
+        }
+    }
     // BUG-1850 / BUG-1868: handle live flips of all.shared_dna (0 <-> 1) cleanly without zeroing Guest wallets
     // in Editor, Load, or Cell stage; defer Creature seeding until avatar is live and !world::save_busy().
     if (g_sess.connected()) {
@@ -794,9 +868,9 @@ void own_dna_tick()
                     int host_spent = 0;
                     bool have_spent = cellsync::spent_dna(host_spent);
                     const uint32_t ww = wallet_world();
+                    const float clamped = std::clamp((float)host_spent, dna_own::kMinCellSpent, dna_own::kMaxValue);
                     for (auto& [k, x] : g_book.w)
-                        x.cell = (ww && have_spent) ? dna_own::Purse{ww, (float)std::max(0, host_spent)}
-                                                    : dna_own::Purse{};
+                        x.cell = (ww && have_spent) ? dna_own::Purse{ww, clamped} : dna_own::Purse{};
                     g_pending_wallet_seed = false;
                 } else {
                     g_pending_wallet_seed = true;
@@ -813,9 +887,9 @@ void own_dna_tick()
                 int host_spent = 0;
                 bool have_spent = cellsync::spent_dna(host_spent);
                 const uint32_t ww = wallet_world();
+                const float clamped = std::clamp((float)host_spent, dna_own::kMinCellSpent, dna_own::kMaxValue);
                 for (auto& [k, x] : g_book.w)
-                    x.cell = (ww && have_spent) ? dna_own::Purse{ww, (float)std::max(0, host_spent)}
-                                                : dna_own::Purse{};
+                    x.cell = (ww && have_spent) ? dna_own::Purse{ww, clamped} : dna_own::Purse{};
                 g_pending_wallet_seed = false;
                 g_dna_sent_to.clear();
                 g_dna_sent = -1.f;
@@ -923,7 +997,9 @@ bool dna_own_expect_cell(uint8_t id, int host_spent, int& v)
     if (!g_own_dna_gates_fix || g_sess.role() != net::Role::Host || !dna_own_wallet(id, net::Family::npc))
         return false;
     auto it = g_book.w.find(dna_wallet_key(id));
-    v = it != g_book.w.end() && it->second.cell.world == wallet_world() ? (int)it->second.cell.value : std::max(0, host_spent);
+    v = it != g_book.w.end() && it->second.cell.world == wallet_world()
+            ? (int)it->second.cell.value
+            : (int)std::clamp((float)host_spent, dna_own::kMinCellSpent, dna_own::kMaxValue);
     return true;
 }
 // host, the trace line (BUG-1310): " dna_own=<id>:<v>,..." of every guest with its own wallet (Creature), "" for none

@@ -123,15 +123,24 @@ void host_tick(double now)
     for_each_cell([&](uint8_t* c, uint32_t idx) {
         if (modes::cell_is_puppet(c) || !F<void*>(c, kRes))
             return;
-        // BUG-2076: Scale newly spawned NPC combat cells' HP (hp >= 2; skips 1-HP plants/food specks) once on Host.
-        if (party_pct > 100 && c != av && !F<uint8_t>(c, kDead) && !F<uint8_t>(c, kDying) && !F<uint8_t>(c, 0x110)) {
+        // BUG-2076 / CC-29: Scale newly spawned NPC combat cells' HP (hp >= 2; skips 1-HP plants/food specks, mate,
+        // mate copies, and Goldie tutorial cells) once on Host; prune dead cells instead of clearing live entries.
+        const bool skip_hp_scale = is_mate_copy(idx) || (idx != 0 && idx == mate_idx()) || tutorial_cell(c, idx);
+        if (party_pct > 100 && c != av && !skip_hp_scale && !F<uint8_t>(c, kDead) && !F<uint8_t>(c, kDying) &&
+            !F<uint8_t>(c, 0x110)) {
             uint32_t mk = F<uint32_t>(c, kModelKey);
             int hp = F<int>(c, kHp);
             if (mk != 0 && hp >= 2) {
                 auto it = g_cell_hp_scaled.find(idx);
                 if (it == g_cell_hp_scaled.end() || it->second != mk) {
-                    if (g_cell_hp_scaled.size() >= 2048)
-                        g_cell_hp_scaled.clear();
+                    if (g_cell_hp_scaled.size() >= 2048) {
+                        for (auto pit = g_cell_hp_scaled.begin(); pit != g_cell_hp_scaled.end();) {
+                            if (!modes::cell_at(pit->first))
+                                pit = g_cell_hp_scaled.erase(pit);
+                            else
+                                ++pit;
+                        }
+                    }
                     g_cell_hp_scaled[idx] = mk;
                     int scaled = party::scale_cell_npc_hp(hp, party_pct);
                     if (scaled > hp)

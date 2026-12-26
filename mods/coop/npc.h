@@ -59,6 +59,9 @@ void* debug_spawn(uint32_t instance);           // host: an NPC of that crt spec
 void* debug_spawn_epic(uint8_t player, float dist, uint32_t archetype, uint32_t species = 0); // host (tests): an epic near a player's creature
 void* proxy(uint16_t id);                       // guest: local creature mirroring host NPC #id
 bool damage_filter(void* creature, float& damage, int type, void* attacker);
+// CC-21: observe primary TakeDamage amount inside player_rules::h_AttackTarget for direct War PvP cone-splash.
+void begin_hit_damage_capture(void* primary_victim);
+float end_hit_damage_capture();
 std::string status();
 std::string trace_line(const net::Vec3& me, float radius); // support trace: NPCs near `me`
 // the invariant monitor (docs/06-testing.md#testing-monitor), guest: the proxies as drawn, sampled at the
