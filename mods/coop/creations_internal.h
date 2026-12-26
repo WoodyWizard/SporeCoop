@@ -172,6 +172,7 @@ void drop_package(void* db);
 void note_ephemeral_orig(uint32_t eph_inst, const Key& orig);
 void* find_own_creation_db(const Key& real);
 bool read_own_captain_prop(const Key& real, std::vector<uint8_t>& clean_out);
+void invalidate_editor_saves_cache();
 bool is_crt(const Key& k);
 constexpr uint32_t kPartDescGroup = 0x7C0DE5C1; // a part's description in a bundle (never registered)
 bool captain_package_held(void* db);

@@ -408,8 +408,12 @@ void* find_own_creation_db(const Key& real)
     return nullptr;
 }
 
+void invalidate_editor_saves_cache() { g_opts_read = -100; }
+
 // CORE-06: Read a local creature/captain's .prop record ({instance, 0x00B1B104, prop_group}) directly from
-// EditorSaves.package or Pollination.package (never Host's \SporeCoop\ packages) and strip kPropNewer.
+// EditorSaves.package on disk FIRST (never stale 10 s g_es RAM cache, never Host's \SporeCoop\ packages),
+// falling back to g_es only if the EditorSaves file location cannot be queried, then Pollination.package,
+// and strip kPropNewer.
 bool read_own_captain_prop(const Key& real, std::vector<uint8_t>& clean_out)
 {
     clean_out.clear();
@@ -417,16 +421,23 @@ bool read_own_captain_prop(const Key& real, std::vector<uint8_t>& clean_out)
         return false;
     const Key pk{real.instance, captain::kPropType, captain::prop_group(real.group)};
     std::vector<uint8_t> raw;
-    if (g_es_ok) {
-        if (const dbpf::Entry* pe = g_es.find(pk); pe && pe->size <= (256u << 10))
-            g_es.read(*pe, raw);
-    }
-    if (raw.empty() && a_GetDb) {
+    bool es_loc_ok = false;
+    if (a_GetDb) {
         if (void* es_db = cdecl_call<void*>(a_GetDb, kEditorSavesArea)) {
             std::wstring es_path;
-            if (file_location(es_db, es_path))
+            if (file_location(es_db, es_path)) {
+                es_loc_ok = true;
                 read_record_from_package_file(es_path, pk, raw);
+            }
         }
+    }
+    if (raw.empty() && !es_loc_ok && !g_es_path.empty()) {
+        es_loc_ok = true;
+        read_record_from_package_file(g_es_path, pk, raw);
+    }
+    if (raw.empty() && !es_loc_ok && g_es_ok) {
+        if (const dbpf::Entry* pe = g_es.find(pk); pe && pe->size <= (256u << 10))
+            g_es.read(*pe, raw);
     }
     if (raw.empty() && a_GetDb) {
         if (void* pol_db = cdecl_call<void*>(a_GetDb, kPollinationArea)) {

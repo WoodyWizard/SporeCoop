@@ -503,11 +503,14 @@ static bool __cdecl h_props_save(const uint32_t* c, void* props, uint32_t async,
                     uint32_t rk[3] = {real.instance, real.type ? real.type : ck.type,
                                       real.group ? real.group : ck.group};
                     bool ok = g_props_save_orig(rk, props, 0u, target_db);
-                    if (ok && props) {
-                        static uintptr_t get_pm = H->sym("App::IPropManager::Get");
-                        void* pm = get_pm ? skg::cdecl_call<void*>(get_pm) : nullptr;
-                        if (pm && skg::readable(pm, 4) && skg::readable(*(void**)pm, 0x38))
-                            vcall<void>(pm, 0x34 / 4, props, ck.instance, captain::prop_group(ck.group));
+                    if (ok) {
+                        invalidate_editor_saves_cache();
+                        if (props) {
+                            static uintptr_t get_pm = H->sym("App::IPropManager::Get");
+                            void* pm = get_pm ? skg::cdecl_call<void*>(get_pm) : nullptr;
+                            if (pm && skg::readable(pm, 4) && skg::readable(*(void**)pm, 0x38))
+                                vcall<void>(pm, 0x34 / 4, props, ck.instance, captain::prop_group(ck.group));
+                        }
                     }
                     H->log(M, SK_INFO,
                            "creations: redirected shadowed own-captain props save %08X -> %08X (ok=%d)",
