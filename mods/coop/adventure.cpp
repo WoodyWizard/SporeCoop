@@ -538,6 +538,16 @@ static bool queue_adv_job(AdvNativeJob job)
                 break;
             }
         }
+    } else if (job.kind == AdvJobKind::TimeSync) {
+        for (auto& existing : g_adv_jobs) {
+            if (existing.kind == AdvJobKind::TimeSync && existing.run_id == job.run_id &&
+                existing.time_sync.op == job.time_sync.op) {
+                existing.time_sync = job.time_sync;
+                existing.time_sync_from = job.time_sync_from;
+                coalesced = true;
+                break;
+            }
+        }
     } else if (job.kind == AdvJobKind::MirrorCreatureDeath) {
         for (const auto& existing : g_adv_jobs) {
             if (existing.kind == AdvJobKind::MirrorCreatureDeath && existing.run_id == job.run_id &&
@@ -4925,6 +4935,9 @@ static void drain_adv_jobs_task(void*)
             break;
         }
         case AdvJobKind::MirrorCreatureDeath: {
+            auto dit = g_driven.find(job.obj_id);
+            if (dit != g_driven.end())
+                dit->second.death_queued = false;
             if (state != 3 || !is_run_follower())
                 break;
             void* c = game::live(job.target_ref);
@@ -4938,7 +4951,7 @@ static void drain_adv_jobs_task(void*)
                 }
                 if (!game::is_dead(c))
                     game::play_death(c);
-                auto dit = g_driven.find(job.obj_id);
+                dit = g_driven.find(job.obj_id);
                 if (dit != g_driven.end() && !dit->second.death_mirrored) {
                     dit->second.death_mirrored = true;
                     g_deaths_mirrored++;
