@@ -40,6 +40,28 @@ inline constexpr bool dbpf_retire_fence_ready(bool in_menu, bool baker_busy, boo
     return in_menu && !baker_busy && !held && ref_count == 1 && menu_idle_s >= min_grace_s;
 }
 
+// CORE-07: Only record reverse ephemeral->orig mappings for local/Host world keys, never for remote peers'
+// private EditorSaves IDs (which do not exist on this machine or collide with unrelated local creations).
+inline constexpr bool is_local_or_host_owner(uint8_t owner, uint8_t my_id, bool has_sess)
+{
+    return owner == 0u || (has_sess && owner == my_id);
+}
+
+// CORE-07: Delegate species-line keys in .spo saves to species_line::save_key_filter (creatures) and
+// civ_own_designs::save_key_filter (0x7B vehicles and buildings) instead of letting creations_save_key_filter
+// resolve them to a peer's private EditorSaves ID.
+inline constexpr bool should_delegate_save_key_to_line(uint32_t inst, uint32_t type, bool is_line_key)
+{
+    if (!is_line_key || !inst)
+        return false;
+    const uint32_t hi = inst & 0xFF000000u;
+    if (hi == 0x7B000000u)
+        return type == 0x2B978C46u || type == 0x24682294u || type == 0x2399BE55u;
+    if (hi == 0x7C000000u)
+        return type == 0x2B978C46u;
+    return false;
+}
+
 #ifndef CREATIONS_PORTABLE_ONLY
 enum Kind : uint8_t { kCreature = 0, kCell = 1, kUfo = 2, kKinds = 3 };
 // BUG-0469: every kind of model this game can be asked to build for the mod, not only a player's
@@ -201,7 +223,8 @@ Key own_here(Kind k);
 bool host_shadows(Kind k, const Key& key);
 bool line_pack(const Key& own, std::vector<uint8_t>& out, uint32_t& content);
 uint32_t line_content(const std::vector<uint8_t>& bundle);
-Key line_register(const std::vector<uint8_t>& bundle, uint32_t shared, const std::string& whose);
+Key line_register(const std::vector<uint8_t>& bundle, uint32_t shared, const std::string& whose,
+                  bool local_own = false);
 std::string line_status();
 
 // Persistent per-slot cache of host world creation packages (mounted below EditorSaves at priority 500)

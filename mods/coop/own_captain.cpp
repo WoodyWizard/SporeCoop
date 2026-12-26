@@ -57,6 +57,10 @@ static uint32_t g_epoch, g_world;     // the Space world they belong to
 static uint32_t g_note_world;         // world crc where g_adopted captain was last persisted
 static uint32_t g_note_remap_src;     // cached shadowed captain note instance -> unshadowed local key
 static creations::Key g_note_remap_dst;
+static uint32_t g_note_remap_pending; // CORE-10: deferred line_pack/line_register outside Present()
+static uint32_t g_note_remap_failed;
+static bool g_note_remap_queued;
+static uint32_t g_note_remap_gen = 1;
 static double g_since, g_next;
 static bool g_saving;                 // the save hooks put the world's captain in
 static bool g_adopted;                // g_mine is a captain the game made for this player
@@ -118,6 +122,38 @@ static uint32_t persistable_captain_inst(const K3& k)
 
 static bool guest() { return S && S->role() == net::Role::Client && S->connected() && !own_world::space_other(); }
 
+// CORE-10: run creations::line_pack + creations::line_register outside Present() with generation guard.
+static void resolve_saved_captain_task(void* ud)
+{
+    auto* req = (std::pair<uint32_t, uint32_t>*)ud;
+    const uint32_t note = req->first;
+    const uint32_t gen = req->second;
+    delete req;
+    g_note_remap_queued = false;
+    if (gen != g_note_remap_gen || !g_fix || !guest() || game::mode_id() != modes::kSpace || !note ||
+        note != g_note_remap_pending)
+        return;
+    g_note_remap_pending = 0;
+    creations::Key n{note, captain::kCreatureType, captain::kCreatureGroup};
+    if (!creations::host_shadows(creations::kCreature, n))
+        return;
+    std::vector<uint8_t> data;
+    uint32_t content = 0;
+    if (creations::line_pack(n, data, content) && content) {
+        uint32_t shared = species::shared_instance(content);
+        // CORE-07: local_own=true so real_own_captain_for_shadow and save restore resolve our shadowed own captain.
+        creations::Key reg = creations::line_register(data, shared, "our own captain", true);
+        if (reg.instance) {
+            g_note_remap_src = note;
+            g_note_remap_dst = reg;
+            g_note_remap_failed = 0;
+            g_next = 0;
+            return;
+        }
+    }
+    g_note_remap_failed = note;
+}
+
 // Resolve a saved per-world captain note (worlds.ini [captain]) to a loadable unshadowed key.
 static creations::Key resolve_saved_captain(uint32_t note)
 {
@@ -131,16 +167,13 @@ static creations::Key resolve_saved_captain(uint32_t note)
     }
     if (g_note_remap_src == note && g_note_remap_dst.instance && creations::key_known(g_note_remap_dst))
         return g_note_remap_dst;
-    std::vector<uint8_t> data;
-    uint32_t content = 0;
-    if (creations::line_pack(n, data, content) && content) {
-        uint32_t shared = species::shared_instance(content);
-        creations::Key reg = creations::line_register(data, shared, "our own captain");
-        if (reg.instance) {
-            g_note_remap_src = note;
-            g_note_remap_dst = reg;
-            return reg;
-        }
+    if (g_note_remap_failed == note)
+        return {};
+    if (!g_note_remap_queued && H && H->run_outside_frame) {
+        g_note_remap_pending = note;
+        g_note_remap_queued = true;
+        auto* req = new std::pair<uint32_t, uint32_t>(note, g_note_remap_gen);
+        H->run_outside_frame(resolve_saved_captain_task, req);
     }
     return {};
 }
@@ -157,6 +190,10 @@ static K3 wanted()
             game::species_by_key({nk.instance, nk.type, nk.group})) {
             g_why = "";
             return {nk.instance, nk.type, nk.group};
+        }
+        if (g_note_remap_queued && g_note_remap_pending == note) {
+            g_why = "resolving shadowed saved captain";
+            return {};
         }
         if (creations::one_creature() || !creations::plays_own(creations::kCreature)) {
             if (!nk.instance) {
@@ -223,8 +260,11 @@ static void put_back()
         }
     }
     g_mine = {};
+    ++g_note_remap_gen;
     g_note_remap_src = 0;
     g_note_remap_dst = {};
+    g_note_remap_pending = 0;
+    g_note_remap_failed = 0;
 }
 
 void tick(double now)
@@ -250,6 +290,9 @@ void tick(double now)
         return; // keep g_epoch, g_world, g_orig, g_mine across Captain Outfitter / editor / adventure
     const uint32_t ep = game::stage_epoch(modes::kSpace);
     if (ep != g_epoch) { // another Space world: its own captain and empire
+        ++g_note_remap_gen;
+        g_note_remap_pending = 0;
+        g_note_remap_failed = 0;
         g_epoch = ep;
         g_world = modes::current_world();
         g_note_world = 0;

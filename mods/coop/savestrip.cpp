@@ -47,14 +47,19 @@ constexpr uint32_t kBehaviorAgentIID = 0x011C0BA3u; // what cGameBehaviorManager
 // - Write 0x00B0D1B0, Read 0x00B0E570, and Update 0x00B0EA40 take subobject base+4 and read sub+0x20/+0x24
 // - 0x00C69FF0 (cHerd::Read): primary vtable 0x01471B80 +0x24 (thiscall bool(cHerd*, ISerializerStream*) ret 4);
 //   deserializes mHerd (+0x40..+0x44) via Read_00acde50 (cHerd_sAttributes at 0x01577BC8)
+// - 0x00ACDE50 (POSSE_ATTR::Read): cdecl bool(ISerializerStream*, eastl::vector<intrusive_ptr<cCreatureAnimal>>*)
+//   plain ret; deserializes cPosseSimulator::mPosseMembers (+0x1C) and cHerd::mHerd (+0x40), pushing nullptr for
+//   stripped references. Note: clobbers its own arg2 stack slot as a scratch local inside the loop.
 constexpr uintptr_t kBehaviorMgrGetVA = 0x00B3D360u;
 constexpr uintptr_t kBehaviorMgrSubVtableVA = 0x0145CB68u;
 constexpr uintptr_t kHerdReadVA = 0x00C69FF0u;
+constexpr uintptr_t kPosseAttrReadVA = 0x00ACDE50u;
 static uintptr_t a_BhvMgrGet;
 static bool g_rebuilt_in_start = false;
 static uint32_t g_bhv_stripped = 0;
 static uint32_t g_kept_herds_compacted = 0;
 static uint32_t g_herd_read_nulls = 0;
+static uint32_t g_posse_read_nulls = 0;
 
 void add_filter(Filter fn) { g_filters.push_back(fn); }
 static void (*g_write_watch)();
@@ -595,11 +600,12 @@ static bool creature_filter(void* o, uint32_t noun)
     // BUG-0256: a creature waiting for its deferred destroy (a stray removed during the evolution
     // cinematic) is ours too: herds are reused per species, and the herd it shared with the
     // partner's new puppet was kept for it with a null where the puppet was stripped; the guest that
-    // loaded that save faulted every frame in Herd_Update
-    bool ours = !game::pack_member(o) &&
-                (game::is_puppet(o) || npc::is_proxy(o) || (g_pending_fix && game::destroy_pending(o)));
-    (ours ? g_strip_herds : g_keep_herds).insert(h);
-    return ours;
+    // loaded that save faulted every frame in Herd_Update.
+    // CORE-12: g_strip_herds / g_keep_herds are populated in rebuild() AFTER all registered creature
+    // filters have voted on o, so creatures stripped by later filters (e.g. npc.cpp) do not pin an
+    // empty mod-created own_kind_herd into g_keep_herds.
+    return !game::pack_member(o) &&
+           (game::is_puppet(o) || npc::is_proxy(o) || (g_pending_fix && game::destroy_pending(o)));
 }
 
 // P0-01: temporarily compact stripped objects out of cGameBehaviorManager's update vector
@@ -768,8 +774,10 @@ static void rebuild()
         [](void* o, uint32_t noun, void* ctx) {
             if ((noun == game::kHerdNoun) != (*(int*)ctx == 1))
                 return true;
+            bool stripped = false;
             for (Filter f : g_filters)
                 if (f(o, noun)) {
+                    stripped = true;
                     g_ours.insert(o);
                     void* ser = game::cast(o, kSerializableIID);
                     if (ser)
@@ -783,6 +791,14 @@ static void rebuild()
                     }
                     break;
                 }
+            // CORE-12: record herd keep/strip votes AFTER every registered filter has voted on this creature,
+            // preserving g_herd_seen for all creatures and BUG-1067 game::our_herd() for empty herds.
+            if (*(int*)ctx == 0 && noun == kCreatureNoun && !IsBadReadPtr(o, 0x1680)) {
+                void* h = game::herd_of(o);
+                g_herd_seen.insert(h);
+                if (g_owner_fix && own_kind_herd(h))
+                    (stripped ? g_strip_herds : g_keep_herds).insert(h);
+            }
             return true;
         },
         &pass);
@@ -895,6 +911,28 @@ static bool SK_THISCALL h_HerdRead(void* herd, void* stream)
     return r;
 }
 
+// CC-02 defense-in-depth: POSSE_ATTR::Read (verified retail EP1 0x00ACDE50, cdecl bool(stream, vec) plain ret)
+// deserializes eastl::vector<intrusive_ptr<cCreatureAnimal>> (including cPosseSimulator::mPosseMembers) and pushes
+// nullptr entries for stripped references, causing a Frame-1 AV crash at 0x00D53773. Compact any null entries out
+// immediately after Read so already-corrupted .spo saves auto-repair on load.
+using PosseAttrRead_t = bool(__cdecl*)(void*, void*);
+static PosseAttrRead_t o_PosseAttrRead;
+static bool __cdecl h_PosseAttrRead(void* stream, void* vec)
+{
+    void* target_vec = vec; // 0x00ACDE50 reuses its arg2 stack slot as a scratch local pointer
+    bool r = o_PosseAttrRead(stream, target_vec);
+    if (!g_on || !target_vec || IsBadReadPtr(target_vec, 12))
+        return r;
+    void** b = *(void***)((uint8_t*)target_vec + 0x00);
+    void**& e = *(void***)((uint8_t*)target_vec + 0x04);
+    if (!b || e <= b || (size_t)(e - b) > 4096u || IsBadWritePtr(b, (size_t)((uint8_t*)e - (uint8_t*)b)))
+        return r;
+    size_t dropped = compact_ptr_span(b, e, [](void* c) { return c == nullptr; });
+    if (dropped > 0)
+        g_posse_read_nulls += (uint32_t)dropped;
+    return r;
+}
+
 void tick()
 {
     g_frame++;
@@ -930,13 +968,13 @@ void tick()
 
 std::string status()
 {
-    char b[560];
+    char b[600];
     snprintf(b, sizeof b,
              "savestrip=%d saves=%u last_ours=%u nulled=%u offthread=%u behavior_stripped=%u behavior_nulls_dropped=%u "
-             "kept_herds_compacted=%u herd_read_nulls=%u empty_herds_stripped=%u "
+             "kept_herds_compacted=%u herd_read_nulls=%u posse_read_nulls=%u empty_herds_stripped=%u "
              "empty_game_herds_kept=%u fallback_stripped=%u max_save_frames=%u keys=%d line_keys=%u rewritten=%u early=%u raw=%u events=%u kept_off=%u\n",
              (int)g_on, g_saves, g_last_count, g_nulled, g_offthread, g_bhv_stripped, g_bhv_nulls,
-             g_kept_herds_compacted, g_herd_read_nulls, g_empty_stripped, g_empty_kept_game,
+             g_kept_herds_compacted, g_herd_read_nulls, g_posse_read_nulls, g_empty_stripped, g_empty_kept_game,
              g_fallback_stripped, g_max_span, (int)g_key_fix, g_key_seen, g_key_rewritten, g_key_early, g_key_raw,
              g_key_events, g_key_off);
     return b;
@@ -984,6 +1022,14 @@ bool init(const SkHost* host, SkMod* mod)
     if (uintptr_t hr = H->rebase(kHerdReadVA)) {
         if (H->hook_create(M, (void*)hr, (void*)&h_HerdRead, (void**)&o_HerdRead) != 0)
             H->log(M, SK_WARN, "savestrip: no hook on cHerd::Read (0x00C69FF0): null-compaction backstop inactive");
+    }
+    if (uintptr_t pr = H->rebase(kPosseAttrReadVA); pr && skg::readable((const void*)pr, 13)) {
+        // Verified retail EP1 0x00ACDE50 prologue: push ecx; push ebp; push esi; mov esi,[esp+0x14]; mov eax,[esi+4]; mov ecx,[esi]; push edi
+        static const uint8_t kSig[] = {0x51, 0x55, 0x56, 0x8B, 0x74, 0x24, 0x14, 0x8B, 0x46, 0x04, 0x8B, 0x0E, 0x57};
+        if (memcmp((const void*)pr, kSig, sizeof kSig) == 0) {
+            if (H->hook_create(M, (void*)pr, (void*)&h_PosseAttrRead, (void**)&o_PosseAttrRead) != 0)
+                H->log(M, SK_WARN, "savestrip: no hook on POSSE_ATTR::Read (0x00ACDE50): null-compaction backstop inactive");
+        }
     }
     uintptr_t a = H->sym("Simulator::COMSerializer::Write");
     if (!a || H->hook_create(M, (void*)a, (void*)&h_Write, (void**)&o_Write) != 0) {

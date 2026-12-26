@@ -115,16 +115,34 @@ static float g_drag_world_step = kAxisWorldStep;
 static Vec3 g_drag_normal{};
 static DepthLimits g_drag_limits{};
 static void* g_drag_rigblock = nullptr;
+static void* g_drag_editor = nullptr;
+static void* g_drag_model = nullptr;
+static bool g_swallow_next_lbutton_up = false;
 static float g_cube_ppu = 0.0f; // BUG-1884: cube screen pixels per world unit for vertical fallback scaling
 static unsigned g_commits = 0;
 static unsigned g_cube_draws = 0;
 static unsigned g_axis_fallbacks = 0;
+
+struct PendingCommit {
+    bool pending = false;
+    uint32_t gen = 0;
+    void* editor = nullptr;
+    void* model = nullptr;
+    void* rigblock = nullptr;
+    float offset = 0.0f;
+    Vec3 normal{};
+    DepthLimits limits{};
+};
+static PendingCommit g_pending_commit{};
+static uint32_t g_commit_gen = 1;
 
 static void cancel_drag()
 {
     g_dragging = false;
     g_drag_moved = false;
     g_drag_rigblock = nullptr;
+    g_drag_editor = nullptr;
+    g_drag_model = nullptr;
 }
 
 static bool modal_dialog_up()
@@ -153,7 +171,11 @@ static int editor_mouse_button_down(void* ed)
     return (ed && skg::readable(ed, 0x38)) ? *(int*)((uint8_t*)ed + 0x34) : 0;
 }
 
-static bool lbutton_held() { return (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0; }
+static bool lbutton_held()
+{
+    const int vk = primary_mouse_button_vk(GetSystemMetrics(SM_SWAPBUTTON) != 0);
+    return (GetAsyncKeyState(vk) & 0x8000) != 0;
+}
 
 static void* current_editor()
 {
@@ -330,7 +352,51 @@ static bool update_cube_metrics(ActiveHandle& h, float (*out_proj)[2] = nullptr,
     return true;
 }
 
-static void refresh_handle()
+static void deferred_commit_task(void*)
+{
+    PendingCommit req = g_pending_commit;
+    g_pending_commit.pending = false;
+    if (!req.pending || req.gen != g_commit_gen || !g_depth_fix || modal_dialog_up())
+        return;
+    void* ed = current_editor();
+    if (!ed || ed != req.editor || editor_input_disabled(ed) || editor_has_manipulator(ed))
+        return;
+    int mode = *(int*)((uint8_t*)ed + 0x31C);
+    void* em = *(void**)((uint8_t*)ed + 0x98);
+    if (mode != kEditorModeBuild || !em || em != req.model || !skg::readable((uint8_t*)em, 0x60))
+        return;
+    if (*(uint32_t*)((uint8_t*)em + 0x58) != kCreatureEditorModelType)
+        return;
+    std::vector<void*> all;
+    if (!collect_rigblocks(em, all))
+        return;
+    if (std::find(all.begin(), all.end(), req.rigblock) == all.end() || !is_part_eligible(req.rigblock))
+        return;
+    void* twin = symmetric_twin(em, req.rigblock, all);
+    apply_depth_offset(ed, em, req.rigblock, twin, req.offset, req.normal, req.limits, true);
+}
+
+static void schedule_deferred_commit(void* ed)
+{
+    if (!g_depth_fix || !ed || ed != g_drag_editor || !g_drag_model || !g_drag_rigblock)
+        return;
+    int mode = *(int*)((uint8_t*)ed + 0x31C);
+    void* em = *(void**)((uint8_t*)ed + 0x98);
+    void* sel = *(void**)((uint8_t*)ed + 0xD4);
+    if (mode != kEditorModeBuild || em != g_drag_model || sel != g_drag_rigblock ||
+        !skg::readable((uint8_t*)em, 0x60) || *(uint32_t*)((uint8_t*)em + 0x58) != kCreatureEditorModelType)
+        return;
+    std::vector<void*> all;
+    if (!collect_rigblocks(em, all) || std::find(all.begin(), all.end(), sel) == all.end() || !is_part_eligible(sel))
+        return;
+    g_pending_commit = {true, g_commit_gen, ed, em, sel, g_tracker.offset, g_drag_normal, g_drag_limits};
+    if (H && H->run_outside_frame)
+        H->run_outside_frame(deferred_commit_task, nullptr);
+    else
+        deferred_commit_task(nullptr);
+}
+
+static void refresh_handle(bool check_button = true)
 {
     g_cur = ActiveHandle{};
     bool modal = modal_dialog_up();
@@ -344,8 +410,14 @@ static void refresh_handle()
         g_tracker.reset();
         return;
     }
-    if (should_clear_depth_drag(g_dragging, lbutton_held(), editor_input_disabled(ed), editor_has_manipulator(ed),
-                                modal)) {
+    const bool lbtn = check_button ? lbutton_held() : true;
+    const bool inp_dis = editor_input_disabled(ed);
+    const bool has_manip = editor_has_manipulator(ed);
+    if (should_clear_depth_drag(g_dragging, lbtn, inp_dis, has_manip, modal, check_button)) {
+        if (check_button && should_defer_commit_on_button_up(g_dragging, g_drag_moved, lbtn, inp_dis, has_manip, modal)) {
+            schedule_deferred_commit(ed);
+            g_swallow_next_lbutton_up = true;
+        }
         cancel_drag();
     }
     int mode = *(int*)((uint8_t*)ed + 0x31C);
@@ -479,6 +551,8 @@ static bool hit_handle(float mx, float my)
 
 static bool SK_THISCALL h_OnMouseDown(void* ed, int button, float mx, float my, int state)
 {
+    if (button == kMouseButtonLeft)
+        g_swallow_next_lbutton_up = false;
     if (g_depth_fix && button == kMouseButtonLeft) {
         if (!can_start_depth_drag(editor_input_disabled(ed), editor_has_manipulator(ed),
                                   editor_mouse_button_down(ed))) {
@@ -486,9 +560,13 @@ static bool SK_THISCALL h_OnMouseDown(void* ed, int button, float mx, float my, 
         }
         refresh_handle();
         if (ed == g_cur.editor && hit_handle(mx, my)) {
+            ++g_commit_gen;
+            g_pending_commit.pending = false;
             g_dragging = true;
             g_drag_moved = false;
             g_drag_rigblock = g_cur.rigblock;
+            g_drag_editor = g_cur.editor;
+            g_drag_model = g_cur.model;
             g_drag_start_mx = mx;
             g_drag_start_my = my;
             g_drag_start_offset = g_tracker.offset;
@@ -508,21 +586,16 @@ static bool SK_THISCALL h_OnMouseDown(void* ed, int button, float mx, float my, 
 static bool SK_THISCALL h_OnMouseMove(void* ed, float mx, float my, int state)
 {
     if (g_depth_fix && g_dragging && ed == g_cur.editor) {
-        if (should_clear_depth_drag(g_dragging, lbutton_held(), editor_input_disabled(ed),
-                                    editor_has_manipulator(ed), modal_dialog_up())) {
-            cancel_drag();
-        } else {
-            refresh_handle();
-            if (g_dragging && g_cur.visible && g_cur.rigblock == g_drag_rigblock) {
-                float delta = drag_delta(mx - g_drag_start_mx, my - g_drag_start_my, g_drag_axis_dx, g_drag_axis_dy,
-                                         g_drag_world_step);
-                float target = g_drag_start_offset + delta;
-                if (apply_depth_offset(g_cur.editor, g_cur.model, g_cur.rigblock, g_cur.twin, target, g_drag_normal,
-                                       g_drag_limits, false)) {
-                    g_drag_moved = true;
-                }
-                return true;
+        refresh_handle(true);
+        if (g_dragging && g_cur.visible && g_cur.rigblock == g_drag_rigblock) {
+            float delta = drag_delta(mx - g_drag_start_mx, my - g_drag_start_my, g_drag_axis_dx, g_drag_axis_dy,
+                                     g_drag_world_step);
+            float target = g_drag_start_offset + delta;
+            if (apply_depth_offset(g_cur.editor, g_cur.model, g_cur.rigblock, g_cur.twin, target, g_drag_normal,
+                                   g_drag_limits, false)) {
+                g_drag_moved = true;
             }
+            return true;
         }
     }
     bool r = o_OnMouseMove(ed, mx, my, state);
@@ -535,12 +608,15 @@ static bool SK_THISCALL h_OnMouseMove(void* ed, float mx, float my, int state)
 static bool SK_THISCALL h_OnMouseUp(void* ed, int button, float mx, float my, int state)
 {
     if (g_dragging && button == kMouseButtonLeft) {
+        g_swallow_next_lbutton_up = false;
         bool moved = g_drag_moved;
         void* drag_rb = g_drag_rigblock;
         float final_off = g_tracker.offset;
         Vec3 norm = g_drag_normal;
         DepthLimits lim = g_drag_limits;
-        refresh_handle();
+        // CORE-04: keep modal / input_disabled / manipulator / selection checks, but pass check_button=false
+        // because the physical button is already released when WM_LBUTTONUP is dispatched.
+        refresh_handle(false);
         bool still_valid = g_dragging && g_cur.visible && g_cur.editor == ed && g_cur.model && g_cur.rigblock == drag_rb;
         void* commit_ed = g_cur.editor;
         void* commit_em = g_cur.model;
@@ -550,6 +626,10 @@ static bool SK_THISCALL h_OnMouseUp(void* ed, int button, float mx, float my, in
         if (g_depth_fix && moved && still_valid) {
             apply_depth_offset(commit_ed, commit_em, commit_rb, commit_twin, final_off, norm, lim, true);
         }
+        return true;
+    }
+    if (button == kMouseButtonLeft && g_swallow_next_lbutton_up) {
+        g_swallow_next_lbutton_up = false;
         return true;
     }
     return o_OnMouseUp(ed, button, mx, my, state);
@@ -647,6 +727,9 @@ void draw()
 
 void shutdown()
 {
+    ++g_commit_gen;
+    g_pending_commit = PendingCommit{};
+    g_swallow_next_lbutton_up = false;
     cancel_drag();
     g_tracker.reset();
     g_cur = ActiveHandle{};

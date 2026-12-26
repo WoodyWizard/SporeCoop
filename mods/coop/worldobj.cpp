@@ -467,6 +467,9 @@ static int fruit_make(const net::Vec3& pos, uint32_t host)
 {
     if (!fruit_rest(host) || !a_FloraGet || !a_DropFruit)
         return 0;
+    // CORE-13: keep read-only precondition check so unavailable flora returns -1 without burning G.made tries.
+    if (!cdecl_call<void*>(a_FloraGet))
+        return -1;
     DeferredOp op{};
     op.type = DeferredOp::Type::FruitMake;
     op.pos = pos;
@@ -949,11 +952,25 @@ static void tool_apply(const Item& l, uint32_t host)
         enqueue_op(op);
     }
 }
+static ToolLayoutSyncFn g_sync_tool_layout = nullptr;
+void set_tool_layout_sync_fn(ToolLayoutSyncFn fn) { g_sync_tool_layout = fn; }
+
+static bool move_tool_shack(void* tool, const net::Vec3& pos)
+{
+    if (!game::set_object_position(tool, pos))
+        return false;
+    // CORE-01: sync cTribe::mToolLayout after moving an existing tool shack so Village Planner
+    // StartObjectPlacement never indexes mSlots[-1].
+    if (g_sync_tool_layout)
+        g_sync_tool_layout(tool, pos);
+    return true;
+}
+
 static bool tool_place_now(void* o, uint32_t id, const net::Vec3& hp, uint32_t local_st, uint32_t host_st)
 {
     if ((local_st & 0xFFFFu) != (host_st & 0xFFFFu))
         return false;
-    if (!game::set_object_position(o, hp))
+    if (!move_tool_shack(o, hp))
         return false;
     record_tool_last_pos(o, id, hp);
     tool_apply_yaw(o, hp, host_st);
@@ -1123,7 +1140,8 @@ static void tool_buy_now(uint8_t from, const net::Vec3& pos, uint32_t st)
     if (q.hit) {
         if (!q.riv && !tribe::can_modify_together_tool(from, q.hit, true))
             return; // GD-56: non-owner Guest cannot move/rotate another player's shack in Together mode
-        game::set_object_position(q.hit, pos);
+        if (!move_tool_shack(q.hit, pos))
+            return;
         tool_apply_yaw(q.hit, pos, st);
         g_tool_buys_done++;
         H->log(M, SK_INFO, "wobj: player %u moved/rotated tribe tool type %d to (%.1f %.1f %.1f)", from, type, pos.x, pos.y, pos.z);
@@ -1408,19 +1426,8 @@ static bool bundle_own(const Item& l, double)
     return carried_left_alone(l.cls);
 }
 static float bundle_tol(uint32_t cls) { return (cls & kBundleCarried) ? kCarriedTol : 3.f; }
-static int bundle_make_now(const net::Vec3& pos, uint32_t host, uint32_t cls, const net::Vec3& aux)
+static void* find_bundle_container(uint32_t cls, const net::Vec3& aux)
 {
-    if (host == kGone || !a_CreateBundles || !bundle_mgr())
-        return 0;
-    if (carried_left_alone(cls)) { // BUG-0684: no hand of the guest's own creatures gets the host's carried food
-        g_bundles_left_alone++;
-        return 0;
-    }
-    float amt;
-    memcpy(&amt, &host, 4);
-    if (!std::isfinite(amt) || amt <= 0.f || amt > 1000.f)
-        return 0;
-    void* cont = nullptr;
     if (cls & kBundleCarried) { // the guest's copy of the carrier: the nearest creature with an empty hand
         struct Q {
             net::Vec3 at;
@@ -1440,14 +1447,26 @@ static int bundle_make_now(const net::Vec3& pos, uint32_t host, uint32_t cls, co
                 return true;
             },
             &q);
-        if (!q.c)
-            return -1; // (its copy is not here yet)
-        cont = (uint8_t*)q.c + 0x34;
-    } else {
-        cont = ground_container();
-        if (!container_ok(cont))
-            return -1;
+        return q.c ? (uint8_t*)q.c + 0x34 : nullptr;
     }
+    void* cont = ground_container();
+    return container_ok(cont) ? cont : nullptr;
+}
+static int bundle_make_now(const net::Vec3& pos, uint32_t host, uint32_t cls, const net::Vec3& aux)
+{
+    if (host == kGone || !a_CreateBundles || !bundle_mgr())
+        return 0;
+    if (carried_left_alone(cls)) { // BUG-0684: no hand of the guest's own creatures gets the host's carried food
+        g_bundles_left_alone++;
+        return 0;
+    }
+    float amt;
+    memcpy(&amt, &host, 4);
+    if (!std::isfinite(amt) || amt <= 0.f || amt > 1000.f)
+        return 0;
+    void* cont = find_bundle_container(cls, aux);
+    if (!cont)
+        return -1;
     void* b = thiscall<void*>(a_CreateBundles, bundle_mgr(), amt, cont, (int)(cls & 0xFF));
     if (!b || IsBadReadPtr(b, 0x138) || game::noun_id(b) != kBundleNoun)
         return 0;
@@ -1469,6 +1488,10 @@ static int bundle_make(const net::Vec3& pos, uint32_t host, uint32_t cls, const 
     memcpy(&amt, &host, 4);
     if (!std::isfinite(amt) || amt <= 0.f || amt > 1000.f)
         return 0;
+    // CORE-13: keep strictly read-only carrier/ground container precondition check before enqueueing so
+    // lagging carriers return -1 instead of burning the 3-try G.made cap.
+    if (!find_bundle_container(cls, aux))
+        return -1;
     DeferredOp op{};
     op.type = DeferredOp::Type::BundleMake;
     op.pos = pos;

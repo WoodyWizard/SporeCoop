@@ -84,6 +84,25 @@ inline bool should_apply_cell_carryover_dna(bool cell_rivals_on, bool own_progre
     return true;
 }
 
+// CORE-11: In non-Rivals Own Progress (all.shared_dna == 2), skip syncing Host Creature parts on Guest
+// (matching apply_cell_carryover_task, which isolates Guest's Cell->Creature twins).
+inline bool should_sync_guest_creature_parts(bool block_shared_parts, bool own_progress_on)
+{
+    return !block_shared_parts && !own_progress_on;
+}
+
+// CORE-11: Clear stale Cell->Creature carryover on switches to Menu/Tribe/Civ/Space/Scenario or to a
+// different Creature world, while keeping it across kCell -> kEditor -> kLoad -> kCreature graduation
+// of the same world.
+inline bool should_clear_cell_carryover(uint32_t mode, uint32_t carry_world, uint32_t cur_world)
+{
+    if (mode == 0u || mode == 0x01654C00u || mode == 0x00DBDBA1u || mode == 0x00DBDBA0u || mode == 0x01654C10u)
+        return false;
+    if (mode == 0x01654C01u)
+        return carry_world != 0u && cur_world != 0u && cur_world != carry_world;
+    return true;
+}
+
 #ifndef PARTS_PORTABLE_ONLY
 struct Ctx {
     net::Session* sess = nullptr;

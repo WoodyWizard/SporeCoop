@@ -251,6 +251,26 @@ static void test_input_guards_and_capture_loss()
     CK(should_clear_depth_drag(true, true, true, false, false));
     CK(should_clear_depth_drag(true, true, false, true, false));
     CK(should_clear_depth_drag(true, true, false, false, true));
+
+    // CORE-04: h_OnMouseUp passes check_button=false so physical LBUTTON release does NOT cancel drag before
+    // CommitEditHistory, while modal / input_disabled / active manipulator STILL cancel drag safely.
+    CK(!should_clear_depth_drag(true, false, false, false, false, false));
+    CK(should_clear_depth_drag(true, false, true, false, false, false));
+    CK(should_clear_depth_drag(true, false, false, true, false, false));
+    CK(should_clear_depth_drag(true, false, false, false, true, false));
+
+    // CORE-04: deferred commit triggers only when dragging && moved && button released with no modal/manipulator/lock.
+    CK(should_defer_commit_on_button_up(true, true, false, false, false, false));
+    CK(!should_defer_commit_on_button_up(false, true, false, false, false, false));
+    CK(!should_defer_commit_on_button_up(true, false, false, false, false, false));
+    CK(!should_defer_commit_on_button_up(true, true, true, false, false, false));
+    CK(!should_defer_commit_on_button_up(true, true, false, true, false, false));
+    CK(!should_defer_commit_on_button_up(true, true, false, false, true, false));
+    CK(!should_defer_commit_on_button_up(true, true, false, false, false, true));
+
+    // CORE-04: left-handed SM_SWAPBUTTON mapping (VK_LBUTTON=0x01, VK_RBUTTON=0x02)
+    CK(primary_mouse_button_vk(false) == 0x01);
+    CK(primary_mouse_button_vk(true) == 0x02);
 }
 
 int main()

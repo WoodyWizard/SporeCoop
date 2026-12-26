@@ -601,6 +601,46 @@ static bool in_host_planet_stage()
            !own_world::elsewhere() && !own_world::host_left();
 }
 
+// CORE-10: defer line_pack / line_register DBPF writes and RegisterDatabase out of Present() via run_outside_frame
+// with session generation tokens, preserving strict bundle->row send ordering.
+struct PendingRxReg {
+    uint32_t gen = 0;
+    uint8_t from = 0;
+    uint8_t owner = 0;
+    uint32_t shared = 0;
+    std::vector<uint8_t> data;
+};
+static std::deque<PendingRxReg> g_pending_rx_reg;
+static bool g_rx_reg_queued = false;
+static bool g_own_pack_queued = false;
+static uint32_t g_line_gen = 1;
+static uint32_t g_own_pack_gen = 0;
+
+static void own_pack_pending_task(void*)
+{
+    g_own_pack_queued = false;
+    if (g_own_pack_gen != g_line_gen || !g_line_fix || !is_guest() || !g_stored_seen)
+        return;
+    auto pack_ref = [&](Ref& f) {
+        if (!f.set() || g_own_bundles.count(f.shared))
+            return;
+        uint32_t sh = own_pack(key_of_ref(f));
+        if (!sh) {
+            H->log(M, SK_WARN, "species: our line creation %08X is not on this game any more: dropped", f.own);
+            f = {};
+            return;
+        }
+        f.shared = sh;
+    };
+    pack_ref(g_own.tribe);
+    pack_ref(g_own.civ);
+    for (auto it = g_own.designs.begin(); it != g_own.designs.end();) {
+        pack_ref(it->second);
+        it = it->second.set() ? std::next(it) : g_own.designs.erase(it);
+    }
+    g_own_next = 0;
+}
+
 // the owner: its bundles, then its row (after the host's kStored answer)
 static void own_tick(double now)
 {
@@ -614,29 +654,41 @@ static void own_tick(double now)
     }
     g_own_next = now + 1.0;
     g_own.creature = own_creature();
-    auto ensure = [&](Ref& f) {
-        if (!f.set())
-            return;
-        if (!g_own_bundles.count(f.shared)) { // (a stored row: its creation packed again from this game)
-            uint32_t sh = own_pack(key_of_ref(f));
-            if (!sh) {
-                H->log(M, SK_WARN, "species: our line creation %08X is not on this game any more: dropped", f.own);
-                f = {};
-                return;
+    // CORE-10: if any stored row ref lacks a packed local bundle, defer own_pack() (line_pack + line_register)
+    // outside Present() before queueing bundles and row so bundle->row send ordering stays intact.
+    bool need_pack = (g_own.tribe.set() && !g_own_bundles.count(g_own.tribe.shared)) ||
+                     (g_own.civ.set() && !g_own_bundles.count(g_own.civ.shared));
+    if (!need_pack) {
+        for (const auto& [did, ref] : g_own.designs)
+            if (ref.set() && !g_own_bundles.count(ref.shared)) {
+                need_pack = true;
+                break;
             }
-            f.shared = sh;
+    }
+    if (need_pack) {
+        if (!g_own_pack_queued) {
+            g_own_pack_gen = g_line_gen;
+            if (H && H->run_outside_frame) {
+                g_own_pack_queued = true;
+                H->run_outside_frame(own_pack_pending_task, nullptr);
+            } else {
+                own_pack_pending_task(nullptr);
+            }
         }
+        return;
+    }
+    auto ensure_sent = [&](const Ref& f) {
+        if (!f.set() || !g_own_bundles.count(f.shared))
+            return;
         if (!g_own_bundles_sent.count(f.shared)) {
             queue_bundle(0, S->my_id(), f.shared, g_own_bundles[f.shared]);
             g_own_bundles_sent.insert(f.shared);
         }
     };
-    ensure(g_own.tribe);
-    ensure(g_own.civ);
-    for (auto it = g_own.designs.begin(); it != g_own.designs.end();) {
-        ensure(it->second);
-        it = it->second.set() ? std::next(it) : g_own.designs.erase(it);
-    }
+    ensure_sent(g_own.tribe);
+    ensure_sent(g_own.civ);
+    for (const auto& [did, ref] : g_own.designs)
+        ensure_sent(ref);
     std::vector<uint8_t> bytes = encode(g_own);
     if (!g_own_sent_any || bytes != g_own_sent) {
         queue_row(0, kRow, S->my_id(), bytes);
@@ -809,6 +861,45 @@ static void host_prune()
 }
 
 // ---- receiving ----
+static void drain_rx_reg_task(void*)
+{
+    g_rx_reg_queued = false;
+    while (!g_pending_rx_reg.empty()) {
+        PendingRxReg op = std::move(g_pending_rx_reg.front());
+        g_pending_rx_reg.pop_front();
+        if (op.gen != g_line_gen || !g_line_fix || !S || !S->connected())
+            continue;
+        if (is_host() && !g_reg.count(op.shared) && g_reg_by[op.from] >= kMaxRegPerPlayer) {
+            g_bundles_dropped++;
+            continue;
+        }
+        if (should_register_shared_bundle(g_reg.count(op.shared) != 0, g_reg_failed.count(op.shared) != 0)) {
+            if (is_host())
+                g_reg_by[op.from]++;
+            Key k = creations::line_register(op.data, op.shared, "player " + std::to_string(op.owner) + "'s line creation");
+            if (k.instance) {
+                g_reg[op.shared] = k;
+                g_res_next = 0;
+            } else {
+                g_reg_failed.insert(op.shared);
+            }
+        }
+        if (is_host() && g_reg.count(op.shared)) { // (one the host cannot build goes nowhere: its rows go out without it)
+            for (auto& p : S->players())
+                if (p.id != 0 && p.id != op.owner) {
+                    queue_bundle(p.id, op.owner, op.shared, op.data);
+                    drain_out_peer(p.id);
+                }
+            g_bundles[op.shared] = {op.owner, std::move(op.data)};
+            unsigned mine = 0;
+            for (auto& [sh, b] : g_bundles)
+                mine += b.owner == op.owner;
+            if (mine > kMaxDesigns + 2)
+                host_prune(); // (more than a row can name: only the named ones stay)
+        }
+    }
+}
+
 static void take_bundle(uint8_t from, net::Reader& r)
 {
     uint8_t owner = r.u8();
@@ -834,31 +925,26 @@ static void take_bundle(uint8_t from, net::Reader& r)
     std::vector<uint8_t> data = std::move(rx.data);
     g_rx.erase(from);
     g_bundles_in++;
-    if (is_host() && !g_reg.count(shared) && g_reg_by[from] >= kMaxRegPerPlayer) {
+    unsigned queued_from = 0;
+    for (const auto& q : g_pending_rx_reg) {
+        if (q.shared == shared)
+            return; // already queued for outside-frame registration
+        if (q.from == from)
+            queued_from++;
+    }
+    if (is_host() && !g_reg.count(shared) && g_reg_by[from] + queued_from >= kMaxRegPerPlayer) {
         g_bundles_dropped++; // (a guest that sends more line creations than a line holds)
         return;
     }
-    if (should_register_shared_bundle(g_reg.count(shared) != 0, g_reg_failed.count(shared) != 0)) {
-        if (is_host())
-            g_reg_by[from]++;
-        Key k = creations::line_register(data, shared, "player " + std::to_string(owner) + "'s line creation");
-        if (k.instance)
-            g_reg[shared] = k;
-        else
-            g_reg_failed.insert(shared);
-    }
-    if (is_host() && g_reg.count(shared)) { // (one the host cannot build goes nowhere: its rows go out without it)
-        for (auto& p : S->players())
-            if (p.id != 0 && p.id != owner) {
-                queue_bundle(p.id, owner, shared, data);
-                drain_out_peer(p.id);
-            }
-        g_bundles[shared] = {owner, std::move(data)};
-        unsigned mine = 0;
-        for (auto& [sh, b] : g_bundles)
-            mine += b.owner == owner;
-        if (mine > kMaxDesigns + 2)
-            host_prune(); // (more than a row can name: only the named ones stay)
+    // CORE-10: defer creations::line_register() DBPF disk write + RegisterDatabase out of Present().
+    g_pending_rx_reg.push_back({g_line_gen, from, owner, shared, std::move(data)});
+    if (H && H->run_outside_frame) {
+        if (!g_rx_reg_queued) {
+            g_rx_reg_queued = true;
+            H->run_outside_frame(drain_rx_reg_task, nullptr);
+        }
+    } else {
+        drain_rx_reg_task(nullptr);
     }
 }
 
@@ -1000,6 +1086,8 @@ void tick(double now)
 // ---- state ----
 static void session_reset()
 {
+    ++g_line_gen;
+    g_pending_rx_reg.clear();
     g_rows.clear();
     g_reg.clear();
     g_own = Row{};
@@ -1023,7 +1111,7 @@ static void session_reset()
 }
 SESSION_STATE("species.line", nullptr, session_reset, []() -> size_t {
     return g_rows.size() + g_reg.size() + g_reg_failed.size() + g_own_bundles.size() + g_bundles.size() +
-           g_offered.size() + g_rx.size() + g_out_q.size() + (g_own.empty() ? 0 : 1) +
+           g_offered.size() + g_rx.size() + g_out_q.size() + g_pending_rx_reg.size() + (g_own.empty() ? 0 : 1) +
            (g_stored_creature ? 1 : 0);
 });
 PLAYER_STATE("species.line", [](uint8_t id) {
@@ -1034,6 +1122,8 @@ PLAYER_STATE("species.line", [](uint8_t id) {
         g_reg_by.erase(id);
         g_seen_at.erase(id);
         g_out_q.erase(id);
+        for (auto it = g_pending_rx_reg.begin(); it != g_pending_rx_reg.end();)
+            it = (it->from == id || it->owner == id) ? g_pending_rx_reg.erase(it) : std::next(it);
         host_prune();
         g_res_next = 0;
     },

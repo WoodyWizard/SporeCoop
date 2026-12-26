@@ -12,6 +12,7 @@
 #include <windows.h>
 
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 #include "call_guard.h"
@@ -128,6 +129,9 @@ static TimeReason_t o_GetPauseCount = nullptr;
 
 using ClearAllPauses_t = void(SK_THISCALL*)(void*);
 static ClearAllPauses_t o_ClearAllPauses = nullptr;
+
+using SetSpeedMultiplier_t = void(SK_THISCALL*)(void*, float);
+static SetSpeedMultiplier_t o_SetSpeedMultiplier = nullptr;
 
 using GlobalUiMsg_t = uint8_t(SK_THISCALL*)(void*, uint32_t, void*);
 static GlobalUiMsg_t o_GlobalUiMsg = nullptr;
@@ -667,6 +671,23 @@ static void SK_THISCALL h_ClearAllPauses(void* tm)
     o_ClearAllPauses(tm);
 }
 
+// CORE-02: retail EP1 cGameTimeManager::SetSpeedMultiplier (0x00B323D0) inlines a toggle of
+// kReasonUserToggle (0x04BF38A8) whenever [tm+0x48] & 1 is set, bypassing h_TimeToggle.
+// Snapshot was_user_zero before calling original; if MP no-pause is enabled and kReasonUserToggle
+// rose from 0 to >0 across the call, call o_TimeResume directly (bypassing h_TimeResume).
+static void SK_THISCALL h_SetSpeedMultiplier(void* tm, float mult)
+{
+    const bool mp = mp_session_active();
+    const bool was_user_zero = mp && tm && (real_pause_count(tm, kReasonUserToggle) == 0);
+    o_SetSpeedMultiplier(tm, mult);
+    if (mp && was_user_zero && tm && o_TimeResume && real_pause_count(tm, kReasonUserToggle) > 0) {
+        o_TimeResume(tm, kReasonUserToggle);
+        if (g_trace && H && M)
+            H->log(M, SK_INFO, "pauses: SetSpeedMultiplier(%.2f) leaked 0x04BF38A8 pause -> resumed directly (CORE-02)",
+                   mult);
+    }
+}
+
 static uint8_t SK_THISCALL h_GlobalUiMsg(void* self, uint32_t msgId, void* msg)
 {
     constexpr uint32_t kMsgSporepediaOpen = 0x539A4CEu;
@@ -927,6 +948,12 @@ void init(const SkHost* host, SkMod* mod)
         ok += H->hook_create(M, (void*)a, (void*)&h_TimeToggle, (void**)&o_TimeToggle) == 0;
     if (uintptr_t a = H->sym("SporeCoop::GameTimeManager_ClearAllPauses"))
         ok += H->hook_create(M, (void*)a, (void*)&h_ClearAllPauses, (void**)&o_ClearAllPauses) == 0;
+    if (uintptr_t a = H->rebase(kEp1SetSpeedMultiplierVA); a && skg::readable((const void*)a, 13)) {
+        // Verified retail EP1 0x00B323D0 prologue: push ebp; mov ebp,esp; and esp,-8; sub esp,0x10; push ebx; push esi; mov esi,ecx
+        static const uint8_t kSig[] = {0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF8, 0x83, 0xEC, 0x10, 0x53, 0x56, 0x8B, 0xF1};
+        if (std::memcmp((const void*)a, kSig, sizeof kSig) == 0)
+            ok += H->hook_create(M, (void*)a, (void*)&h_SetSpeedMultiplier, (void**)&o_SetSpeedMultiplier) == 0;
+    }
     if (uintptr_t a = H->sym("SporeCoop::GlobalUI_HandleMessage"))
         ok += H->hook_create(M, (void*)a, (void*)&h_GlobalUiMsg, (void**)&o_GlobalUiMsg) == 0;
     if (uintptr_t a = H->rebase(kEp1CityInputHandleMsgVA))
@@ -944,7 +971,7 @@ void init(const SkHost* host, SkMod* mod)
     if (uintptr_t a = H->sym("SporeCoop::City_RemoveTurret"))
         ok += H->hook_create(M, (void*)a, (void*)&h_RemoveTurret, (void**)&o_RemoveTurret) == 0;
 
-    H->log(M, SK_INFO, "pause_guard: installed %d/13 multiplayer zero-pause & live overlay hooks (BUG-2034)", ok);
+    H->log(M, SK_INFO, "pause_guard: installed %d/14 multiplayer zero-pause & live overlay hooks (BUG-2034)", ok);
 }
 
 std::string status()

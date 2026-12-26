@@ -493,15 +493,27 @@ static bool __cdecl h_props_save(const uint32_t* c, void* props, uint32_t async,
                         real = mo.key;
                 }
             }
-            if (real.instance && !is_ephemeral_instance(real.instance) && whose(real) == 3) {
-                uint32_t rk[3] = {real.instance, real.type ? real.type : ck.type, real.group ? real.group : ck.group};
-                bool ok = g_props_save_orig(rk, props, async, nullptr);
-                queue_prop_evict({ck.instance, captain::kPropType, captain::prop_group(ck.group)});
-                queue_prop_evict({rk[0], captain::kPropType, captain::prop_group(rk[2])});
-                H->log(M, SK_INFO,
-                       "creations: redirected shadowed own-captain props save %08X -> %08X (ok=%d)",
-                       ck.instance, rk[0], (int)ok);
-                return ok;
+            if (real.instance && !is_ephemeral_instance(real.instance)) {
+                // CORE-06: resolve owning DB directly in EditorSaves (0x011AC199) / Pollination (0x011AC19C)
+                // instead of whose(real) (which calls RM FindRecord and hits Host's kPrioWorld=2000 \SporeCoop\).
+                // Pass explicit target_db (never nullptr, which falls back to Pollination.package at 0x005BF266),
+                // write synchronously (async=0) so disk write finishes before re-registering props under ck,
+                // and do NOT evict ck (evicting ck without an updated shadow .prop wipes live rank/XP/gear).
+                if (void* target_db = find_own_creation_db(real)) {
+                    uint32_t rk[3] = {real.instance, real.type ? real.type : ck.type,
+                                      real.group ? real.group : ck.group};
+                    bool ok = g_props_save_orig(rk, props, 0u, target_db);
+                    if (ok && props) {
+                        static uintptr_t get_pm = H->sym("App::IPropManager::Get");
+                        void* pm = get_pm ? skg::cdecl_call<void*>(get_pm) : nullptr;
+                        if (pm && skg::readable(pm, 4) && skg::readable(*(void**)pm, 0x38))
+                            vcall<void>(pm, 0x34 / 4, props, ck.instance, captain::prop_group(ck.group));
+                    }
+                    H->log(M, SK_INFO,
+                           "creations: redirected shadowed own-captain props save %08X -> %08X (ok=%d)",
+                           ck.instance, rk[0], (int)ok);
+                    return ok;
+                }
             }
         }
         bool ours = captain::is_copy(c[0]) || w == 2;
@@ -943,7 +955,7 @@ static void take_captain(uint8_t owner, uint32_t id, const std::vector<uint8_t>&
         drop_package(old);
     cp = Copy{};
     cp.id = id, cp.key = {inst, b.key.type, b.key.group}, cp.orig = b.key, cp.db = db, cp.name = name;
-    note_ephemeral_orig(inst, b.key);
+    // CORE-07: do NOT call note_ephemeral_orig for remote partner's 0x7A captain (b.key is peer's private EditorSaves ID).
     g_cap_in++;
     H->log(M, SK_INFO, "creations: player %u's captain '%s' (%08X there) is %08X here (%u records, BUG-1262)", owner,
            name.c_str(), b.key.instance, inst, (unsigned)recs.size());
@@ -1221,6 +1233,12 @@ void captain_end()
     g_cap_next = g_bake_at = 0;
     g_cap_tries = 0;
     g_look_due = 0;
+    // CORE-14: creations::tick() returns early when disconnected before guest_space_captain_tick() runs,
+    // so reset Guest Space captain broadcast dedup state here on session end.
+    g_guest_space_cap_key = {};
+    g_guest_space_cap_hash = 0;
+    g_guest_space_cap_mode = 0;
+    g_guest_space_cap_next = 0;
 }
 
 void captain_init()

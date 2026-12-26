@@ -28,6 +28,8 @@ static uint32_t g_to_npc = 0, g_to_player = 0;     // hits scaled (diagnostics)
 static double g_dealt_npc = 0, g_game_npc = 0;     // the damage dealt to NPCs, and what the game's would have been
 static double g_dealt_player = 0, g_game_player = 0;
 
+bool tuning_enabled() { return g_fix; }
+
 int percent_now()
 {
     if (!g_fix || !S || !S->connected())
