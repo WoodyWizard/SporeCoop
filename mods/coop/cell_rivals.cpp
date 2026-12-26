@@ -150,11 +150,12 @@ static double g_last_war_hint_at = 0.0;
 static double g_last_scale_hint_at = 0.0; // BUG-1807 (GD-05): throttled scale-divergence PvP HUD hint
 
 // Pass 3 (CC-04 / PRB-08): defer Present()-originated PvP damage and physical meat spawns onto run_outside_frame.
+// Use game::stage_epoch(modes::kCell) (game::world_epoch() only increments in Creature stage).
 struct DeferredPvpHit {
     uint8_t attacker = 0;
     uint8_t dmg = 0;
     uint8_t type = 0;
-    uint32_t world_epoch = 0;
+    uint32_t cell_epoch = 0;
     uint32_t gen = 0;
 };
 struct DeferredMeatDrop {
@@ -162,7 +163,7 @@ struct DeferredMeatDrop {
     int victim_level = 0;
     bool guest_local = false;
     int max_chunks = 0;
-    uint32_t world_epoch = 0;
+    uint32_t cell_epoch = 0;
     uint32_t gen = 0;
 };
 static std::vector<DeferredPvpHit> g_deferred_pvp_hits;
@@ -786,10 +787,11 @@ static void drain_rival_meat_drops_task(void*)
     g_deferred_meat_scheduled = false;
     std::vector<DeferredMeatDrop> batch;
     batch.swap(g_deferred_meat_drops);
+    const uint32_t cur_epoch = game::stage_epoch(modes::kCell);
     for (const auto& d : batch) {
         if (d.gen != g_deferred_gen || !rivals_active() || !in_cell() || !avatar() || game::leaving_stage())
             continue;
-        if (d.world_epoch && game::world_epoch() != d.world_epoch)
+        if (d.cell_epoch && cur_epoch != d.cell_epoch)
             continue;
         if (!d.guest_local && !is_host())
             continue;
@@ -804,7 +806,8 @@ static void queue_rival_meat_drop(const net::Vec3& pos, int victim_level, bool g
         return;
     if (g_deferred_meat_drops.size() >= 32)
         return;
-    g_deferred_meat_drops.push_back({pos, victim_level, guest_local, max_chunks, game::world_epoch(), g_deferred_gen});
+    g_deferred_meat_drops.push_back(
+        {pos, victim_level, guest_local, max_chunks, game::stage_epoch(modes::kCell), g_deferred_gen});
     if (H) {
         if (!g_deferred_meat_scheduled) {
             g_deferred_meat_scheduled = true;
@@ -975,10 +978,11 @@ static void drain_rivals_pvp_damage_task(void*)
     g_deferred_pvp_scheduled = false;
     std::vector<DeferredPvpHit> batch;
     batch.swap(g_deferred_pvp_hits);
+    const uint32_t cur_epoch = game::stage_epoch(modes::kCell);
     for (const auto& h : batch) {
         if (h.gen != g_deferred_gen || !rivals_active() || !in_cell() || !avatar() || game::leaving_stage())
             continue;
-        if (h.world_epoch && game::world_epoch() != h.world_epoch)
+        if (h.cell_epoch && cur_epoch != h.cell_epoch)
             continue;
         if (!C.sess || !C.sess->connected() || !rivals::at_war(h.attacker, C.sess->my_id()))
             continue;
@@ -990,7 +994,7 @@ static void queue_rivals_pvp_damage(uint8_t attacker, uint8_t dmg, uint8_t type)
 {
     if (dmg == 0 || g_deferred_pvp_hits.size() >= 32)
         return;
-    g_deferred_pvp_hits.push_back({attacker, dmg, type, game::world_epoch(), g_deferred_gen});
+    g_deferred_pvp_hits.push_back({attacker, dmg, type, game::stage_epoch(modes::kCell), g_deferred_gen});
     if (H) {
         if (!g_deferred_pvp_scheduled) {
             g_deferred_pvp_scheduled = true;

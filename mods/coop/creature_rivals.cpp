@@ -3290,18 +3290,26 @@ static int SK_CDECL h_CursorKind(void* obj)
     bool is_target = av && readable(av, 0xE80) && field<void*>(av, 0xE7C) == (void*)((uint8_t*)gd + game::kCombatOff);
     // CC-22: detect whether local avatar currently holds a throwable object (rock/ornament/fruit at av+0xE40..0xE44)
     // so native 0x0A (Packmate Interact) on a War rival's packmate converts to 0x0D (Throw At Target).
+    // EP1 0x00D2EDEA / 0x00C20F08: cSpatialObject::Cast is at vt+0xB8 (NOT vt+0x0C), and kRockNoun is 0x02A8FB3F.
     bool holding_throwable = false;
     if (native == 0x0A && av && readable(av, 0xE48)) {
         uint8_t* v0 = field<uint8_t*>(av, 0xE40);
         uint8_t* v1 = field<uint8_t*>(av, 0xE44);
-        for (uint8_t* s = v0; s && s < v1 && (s - v0) < 0x24 * 8 && readable(s, 0x24); s += 0x24) {
-            void* held_sp = *(void**)(s + 0x20);
-            void* held_gd = held_sp ? game::cast(held_sp, 0x17F243Bu) : nullptr;
-            if (held_gd) {
-                uint32_t hn = game::noun_id(held_gd);
-                if (hn == 0x018EB3F5u || hn == 0x03A2511Eu || hn == 0x02C9CC91u) {
-                    holding_throwable = true;
-                    break;
+        if (v0 && v1 > v0 && ((uintptr_t)(v1 - v0) % 0x24u) == 0u) {
+            for (uint8_t* s = v0; s < v1 && (s - v0) < 0x24 * 8 && readable(s, 0x24); s += 0x24) {
+                void* held_sp = *(void**)(s + 0x20);
+                if (!held_sp || !readable(held_sp, 4))
+                    continue;
+                void* vt = *(void**)held_sp;
+                if (!vt || !readable(vt, 0xBC))
+                    continue;
+                void* held_gd = skg::vcall<void*>(held_sp, 0xB8 / 4, 0x17F243Bu);
+                if (held_gd) {
+                    uint32_t hn = game::noun_id(held_gd);
+                    if (hn == 0x02A8FB3Fu || hn == 0x03A2511Eu || hn == 0x02C9CC91u) {
+                        holding_throwable = true;
+                        break;
+                    }
                 }
             }
         }

@@ -737,7 +737,7 @@ static void release_guest_ring_slot(uint8_t owner, int idx, bool defer_release =
     release_ring_com_ptr(old);
 }
 
-static void remove_from_guest_rings(void* c)
+static void remove_from_guest_rings(void* c, bool defer_release = false)
 {
     if (!c)
         return;
@@ -746,7 +746,7 @@ static void remove_from_guest_rings(void* c)
             continue;
         for (int i = 0; i < 6; ++i) {
             if (g_guest_ring_slots[o][i].occupant == c)
-                release_guest_ring_slot(o, i);
+                release_guest_ring_slot(o, i, defer_release);
         }
     }
 }
@@ -873,7 +873,7 @@ static uint8_t flock_owner_of(void* c)
     if (it == g_flock_members.end())
         return social_logic::kNoOwner;
     if (!game::creature_listed(c) || game::object_serial(c) != it->second.serial || game::is_dead(c)) {
-        remove_from_guest_rings(c);
+        remove_from_guest_rings(c, true); // defer COM Release outside Present()
         g_flock_members.erase(it);
         return social_logic::kNoOwner;
     }
@@ -1419,6 +1419,16 @@ static void* find_bt_stimulus_slot(void* creature, uint32_t mask_lo)
     return nullptr;
 }
 
+static void* safe_cast_vt0c(void* raw, uint32_t type_id)
+{
+    if (!raw || !skg::readable(raw, 4))
+        return nullptr;
+    void* vt = *(void**)raw;
+    if (!vt || !skg::readable(vt, 0x10))
+        return nullptr;
+    return game::cast(raw, type_id);
+}
+
 static void* resolve_ally_in_need_attacker(void* c)
 {
     uint8_t* s200 = (uint8_t*)find_bt_stimulus_slot(c, 0x200u);
@@ -1426,14 +1436,16 @@ static void* resolve_ally_in_need_attacker(void* c)
         return nullptr;
     if (*(const uint32_t*)(s200 + 0x0C) != 1u)
         return nullptr;
+    // Match retail EP1 0x00D8F1EB (0x00D998E0): cast s200+0x2C via vt+0x0C to cCreatureAnimal (0xD0036E08).
+    void* ally = safe_cast_vt0c(*(void**)(s200 + 0x2C), 0xD0036E08u);
+    if (!ally)
+        return nullptr;
     void* ebp = *(void**)(s200 + 0x10);
-    if (!ebp) {
-        void* ally = *(void**)(s200 + 0x2C);
-        if (ally && game::creature_listed(ally)) {
-            uint8_t* s400 = (uint8_t*)find_bt_stimulus_slot(ally, 0x400u);
-            if (s400 && skg::readable(s400, 0x30))
-                ebp = *(void**)(s400 + 0x2C);
-        }
+    if (!ebp && game::creature_listed(ally)) {
+        // Match retail EP1 0x00D8F231 (0x00D99930): cast s400+0x2C via vt+0x0C to cCreatureBase (0xCE9F6639).
+        uint8_t* s400 = (uint8_t*)find_bt_stimulus_slot(ally, 0x400u);
+        if (s400 && skg::readable(s400, 0x30))
+            ebp = safe_cast_vt0c(*(void**)(s400 + 0x2C), 0xCE9F6639u);
     }
     return (ebp && skg::readable(ebp, game::kFlagsOff + 4)) ? ebp : nullptr;
 }
@@ -1445,8 +1457,12 @@ static float SK_CDECL h_AllyInNeedDecide(void* c, uintptr_t a1, uintptr_t a2, ui
 {
     if (is_host() && c && game::in_creature_stage()) {
         void* ebp = resolve_ally_in_need_attacker(c);
+        // Retail EP1 0x00D8F1E4..0x00D8F315 never calls GetPosseMembers() when ebp is null or lacks 0x200;
+        // call o_AllyInNeedDecide directly to avoid per-tick mPosseMembers strip/re-add thrashing on wild NPCs.
+        if (!ebp || !creature_is_avatar_flag(ebp))
+            return o_AllyInNeedDecide(c, a1, a2, a3, a4, a5, a6, a7);
         uint8_t pup_owner = 255u;
-        const bool is_pup = ebp && game::is_puppet(ebp);
+        const bool is_pup = game::is_puppet(ebp);
         if (is_pup && C.sess && C.puppet_of) {
             for (const auto& p : C.sess->players()) {
                 if (p.id != 0 && p.id < 8 && C.puppet_of(p.id) == ebp) {
@@ -1455,9 +1471,8 @@ static float SK_CDECL h_AllyInNeedDecide(void* c, uintptr_t a1, uintptr_t a2, ui
                 }
             }
         }
-        const bool has_av_flag = ebp && creature_is_avatar_flag(ebp);
-        const uint8_t po = ebp ? pack_owner_of_creature(ebp) : 255u;
-        const uint8_t owner = npc_logic::ally_in_need_owner(ebp != nullptr, is_pup, pup_owner, has_av_flag, po);
+        const uint8_t po = pack_owner_of_creature(ebp);
+        const uint8_t owner = npc_logic::ally_in_need_owner(true, is_pup, pup_owner, true, po);
         float res = 0.f;
         with_owner_posse_only(owner, [&] { res = o_AllyInNeedDecide(c, a1, a2, a3, a4, a5, a6, a7); });
         return res;
@@ -1881,7 +1896,7 @@ static void host_pack_prune()
         }
         if (!c || game::is_dead(c) || !game::pack_member(c)) {
             if (c)
-                remove_from_guest_rings(c); // Pass 3 (CC-07): unpin dead/unpacked Guest packmates even if 0x100 was cleared
+                remove_from_guest_rings(c, true); // Pass 3 (CC-07): unpin dead/unpacked Guest packmates outside Present()
             if (g_pack_editor_cap_fix && c && game::is_dead(c) && game::pack_member(c))
                 host_pack_remove_creature(c);
             gone.push_back(id);
@@ -1903,7 +1918,7 @@ static void host_pack_prune()
         }
         if (!active_flock) {
             if (c)
-                remove_from_guest_rings(c);
+                remove_from_guest_rings(c, true); // Pass 3 (CC-07): defer COM Release outside Present()
             it = g_flock_members.erase(it);
         } else {
             ++it;

@@ -516,8 +516,19 @@ static bool hit_body(void* attacker, void* target, uint32_t idx, uint32_t a4)
                     void* vc = game::live(ref);
                     if (!vc || game::is_dead(vc))
                         continue;
-                    if (has_cone_dmg && splash_dmg > 0.f)
-                        game::apply_damage(vc, splash_dmg, 2, attacker);
+                    if (has_cone_dmg && splash_dmg > 0.f && skg::readable((uint8_t*)vc + game::kCombatOff, 4)) {
+                        // Invoke cCombatant::TakeDamage (vt+0x18, matching EP1 0x00C20FC0..0x00C20FE6) so cone-splash
+                        // routes through h_TakeDamage -> npc::damage_filter (forwarding MSG_PVP_HIT on Guest puppets,
+                        // enforcing revive::guard on Host avatar, and crediting War packmate kills).
+                        void* vcomb = (uint8_t*)vc + game::kCombatOff;
+                        void* vt = *(void**)vcomb;
+                        if (vt && skg::readable(vt, 0x1C)) {
+                            const net::Vec3 zero_push{0.f, 0.f, 0.f};
+                            void* acomb = (uint8_t*)attacker + game::kCombatOff;
+                            skg::vcall<int>(vcomb, 0x18 / 4, splash_dmg, game::political_id(attacker), 2, &zero_push,
+                                            acomb);
+                        }
+                    }
                     if (has_cone_stun && std::isfinite(stun_s) && stun_s > 0.f && o_Stun && game::live(ref) &&
                         !game::is_dead(vc))
                         h_Stun(vc, stun_s);
@@ -1834,7 +1845,8 @@ static unsigned g_ufo_stripped; // BUG-0817: saves' references to a mirror writt
 static uintptr_t a_SpawnEventUFO;
 static bool g_ufo_spawn_queued = false;
 static uint32_t g_ufo_defer_gen = 1;
-static uint32_t g_ufo_spawn_world = 0;
+static uint32_t g_ufo_spawn_mode = 0;
+static uint32_t g_ufo_spawn_epoch = 0;
 
 // NET-16: keep native engine destruction out of pure LIFECYCLE_STATE (which runs during coop.testreset);
 // destroy live UFO mirrors in a needs_game=true LIFECYCLE_HOOK before order-0 LIFECYCLE_STATE clears state.
@@ -1914,8 +1926,10 @@ static void spawn_ufo_mirrors_task(void* u)
 {
     g_ufo_spawn_queued = false;
     const uint32_t gen = (uint32_t)(uintptr_t)u;
-    if (gen != g_ufo_defer_gen || !is_guest() || !ufo_stage() || !a_SpawnEventUFO ||
-        game::world_epoch() != g_ufo_spawn_world)
+    const uint32_t cur_mode = game::mode_id();
+    const uint32_t cur_epoch = game::in_creature_stage() ? game::world_epoch() : game::stage_epoch(cur_mode);
+    if (gen != g_ufo_defer_gen || !is_guest() || !ufo_stage() || !a_SpawnEventUFO || game::leaving_stage() ||
+        cur_mode != g_ufo_spawn_mode || cur_epoch != g_ufo_spawn_epoch)
         return;
     using Spawn_t = void*(SK_STDCALL*)(const void*, float, bool);
     for (auto& m : g_ufo_mirrors) {
@@ -2073,7 +2087,8 @@ void tick(double now)
     }
     if (need_spawn && H && !g_ufo_spawn_queued) {
         g_ufo_spawn_queued = true;
-        g_ufo_spawn_world = game::world_epoch();
+        g_ufo_spawn_mode = game::mode_id();
+        g_ufo_spawn_epoch = game::in_creature_stage() ? game::world_epoch() : game::stage_epoch(g_ufo_spawn_mode);
         H->run_outside_frame(spawn_ufo_mirrors_task, (void*)(uintptr_t)g_ufo_defer_gen);
     }
 }

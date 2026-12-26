@@ -1488,11 +1488,14 @@ static bool apply_migrate(uint8_t from, const net::Vec3& pos, float dna_awarded,
     // Pass 3 (CC-14): EP1 JoinNestHerd (0x00D40D84) only treats a nest as a true migration when nh == NestHerdFor(1).
     void* mig_target_herd = a_NestHerdFor ? cdecl_call<void*>(a_NestHerdFor, true) : nullptr;
     const bool is_true_migration = !already_visited && (mig_target_herd != nullptr && nh == mig_target_herd);
-    // Authoritatively derive/cap migration DNA on Host (never trust arbitrary wire values from Guest).
-    const float host_goal_dna = is_host() ? active_migration_goal_dna() : 0.f;
+    // Authoritatively derive/cap migration DNA on Host (never trust arbitrary wire values from Guest,
+    // and never grant/relay migration DNA or burn g_migrate_dna_grants on non-migration nest claims).
+    const float host_goal_dna = (is_host() && is_true_migration) ? active_migration_goal_dna() : 0.f;
     dna_awarded = wire_dna;
     if (is_host() && from != 0) {
-        if (host_goal_dna > 0.f)
+        if (!is_true_migration)
+            dna_awarded = 0.f;
+        else if (host_goal_dna > 0.f)
             dna_awarded = host_goal_dna;
         else if (!own_progress::active())
             dna_awarded = 0.f;
@@ -1502,7 +1505,7 @@ static bool apply_migrate(uint8_t from, const net::Vec3& pos, float dna_awarded,
     g_migrate_rx_at = now;
     if (target_ser != 0)
         g_migrated_herd_serials.insert(target_ser);
-    if (dna_awarded > 0.f)
+    if (dna_awarded > 0.f && (!is_host() || is_true_migration))
         g_migrate_dna_grants++;
     if (is_host() && from != 0)
         send_migrate(nest_pos, from, dna_awarded); // relay canonical nest_pos and validated DNA only after checks pass
@@ -1556,7 +1559,7 @@ static bool apply_migrate(uint8_t from, const net::Vec3& pos, float dna_awarded,
         }
         clear_stale_mate_near(nest_pos);
         const float dna_after = game::dna();
-        if (is_host() && H) {
+        if (is_host() && is_true_migration && H) {
             const float mig_dna = std::min(std::max(dna_awarded, host_goal_dna), kMaxMigrateDna);
             if (mig_dna > 0.f && dna_after <= dna_before + 0.5f) {
                 g_pending_migrate_dna = mig_dna;

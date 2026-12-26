@@ -279,10 +279,10 @@ static void SK_THISCALL h_DramaUpdate(void* mgr, uint64_t ms)
                 void* rel = pulled;
                 pulled = nullptr;
                 // Pass 3 (CC-36): clear permanent FLT_MAX stimulus (0, 0x80000000) posted by cSPDramaManager::Update
-                // BEFORE releasing the COM reference on `rel`.
+                // BEFORE releasing the COM reference on `rel` (BT_ClearStimulus 0x00BC9A60 reads ai+8+0x1C4).
                 if (a_ClearStimulus && skg::readable(rel, 0xB50)) {
                     uint8_t* ai = *(uint8_t**)((uint8_t*)rel + 0xB4C);
-                    if (ai && skg::readable(ai + 8, 4))
+                    if (ai && skg::readable(ai + 8, 0x1C8))
                         skg::thiscall<void>(a_ClearStimulus, ai + 8, 0u, 0x80000000u);
                 }
                 if (skg::readable(rel, 4) && skg::readable(*(void**)rel, 8))
