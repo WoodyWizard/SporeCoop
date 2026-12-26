@@ -1512,10 +1512,11 @@ static void handle_dna_message(net::Reader& r)
         g_own_totals_ignored++;
         return;
     }
-    if (r.ok() && g_solo_await > 0) { // BUG-0829
+    if (r.ok() && g_solo_await > 0) { // BUG-0829 / CC-31
         bool paid = false;
         for (auto& p : parts)
-            paid = paid || (p.cause == dna_ledger::Cause::Earned && p.player == g_sess.my_id() &&
+            paid = paid || (((p.cause == dna_ledger::Cause::Earned && p.player == g_sess.my_id()) ||
+                             p.cause == dna_ledger::Cause::Owed) &&
                             p.amount >= g_solo_await * 0.5f);
         if (paid || H->time_seconds() > g_solo_await_until)
             g_solo_await = 0;
@@ -1658,10 +1659,8 @@ static void handle_dna_add_message(uint8_t from, net::Reader& r)
                 if (add == dna_route::Add::Pay) {
                     dna_host_gain({dna_ledger::Cause::Earned, from, rem}, game::dna());
                     dna_defer_host_set_delta(rem, 100000.f);
-                } else if (add == dna_route::Add::Owe && g_dna_owed < 100000.f) {
-                    if (g_dna_owed <= 0.f)
-                        g_dna_owed_world = g_wstate.stage_world;
-                    g_dna_owed += rem;
+                } else if (add == dna_route::Add::Owe) {
+                    dna_owe_spendable(rem, g_wstate.stage_world); // CC-10: spendable-only owed refund (no bar advance)
                 }
             }
         }

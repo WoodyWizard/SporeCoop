@@ -451,6 +451,7 @@ extern uint32_t g_dna_own;
 extern uint32_t g_dna_rx;
 extern uint32_t g_dna_spends_got;
 extern uint32_t g_dna_spends_sent;
+void dna_owe_spendable(float amt, uint32_t world = 0);
 extern uint32_t g_paced;
 extern uint32_t g_solo_stale_totals;
 bool on_dna(float& delta);

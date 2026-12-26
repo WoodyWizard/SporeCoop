@@ -41,9 +41,8 @@ CALLGUARD_USE = re.compile(r'\bcallguard::(Hold|Depth)\s+\w+\s*[({]\s*((?:[\w]+:
 GUARD_ACCESSOR = re.compile(r'\b(?:bool|int)\s*&\s*(\w+)\s*\(\s*\)\s*\{\s*return\s+(?:[\w]+::)*(\w+)\s*;\s*\}')
 GUARD_MARK = 'not a call guard:'
 LIFE_MARK = 'lifecycle-exempt:'
-# Pre-merge PRB-04 allowlist: g_reapplying_landed is registered on branch pass3/space.
-# Prints a warning while unregistered and becomes a no-op once CALL_GUARD is merged.
-PRE_MERGE_HOLD_ALLOW = {('mods/coop/space_allies.cpp', 'g_reapplying_landed')}
+# Post-merge PRB-04: all callguard::Hold/Depth targets must be registered with CALL_GUARD/CALL_GUARD_DEPTH.
+PRE_MERGE_HOLD_ALLOW = set()
 
 
 # ---------------- source model ----------------

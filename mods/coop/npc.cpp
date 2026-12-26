@@ -6503,9 +6503,13 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     }
 }
 
-// pass2 #25 (#303 #2) + Pass 3 (CC-32 / SGA-21): delegate directly to party::npc_hits_player(), which handles both
-// Host and Guest GA Run Leaders, honors core.party_tuning on Guests, and suppresses Space Rivals and solo-in-GA runs.
-static float ga_npc_hits_player(float damage) { return party::npc_hits_player(damage); }
+// pass2 #25 (#303 #2) + Pass 3 (CC-32 / SGA-21): use adventure::current_ga_party_percent() directly so GA NPC->player
+// hits share the exact unified participant count, Space Rivals suppression, and core.party_tuning gate on Host & Guest.
+static float ga_npc_hits_player(float damage)
+{
+    const int pct = adventure::current_ga_party_percent();
+    return party::scale(damage, party::Side::Player, party::Side::Npc, pct);
+}
 
 static void* g_hit_cap_victim = nullptr;
 static float g_hit_cap_dmg = 0.f;

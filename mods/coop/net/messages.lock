@@ -8,7 +8,7 @@ npc 1 3 60c5bd83a76c2822
 cell 1 4 4d5fadf56a9c5360
 tribe 1 3 d3d7c2074c68ce9c
 civ 1 4 e803fd08f81279f4
-space 1 13 868b86941ab20e79
+space 1 13 7fcd958c6d4e98d7
 shared 1 0 c29c6202f6ae9b35
 creations 1 3 5697a36d2f4ea1fd
 # rebased space: C6 (BUG-1133): the Space wire structs join the lock; golden bytes identical (tests/wire_tests.cpp)
@@ -47,3 +47,4 @@ creations 1 3 5697a36d2f4ea1fd
 # rebased creature: NET-21 UTF-8 safe truncation in wire/adventure.h + PRB-09 register wire/creature_social.h and own_progress_logic.h; wire bytes unchanged
 # rebased npc: PRB-09 register fields_wire.h; wire bytes unchanged
 # rebased tribe: PRB-09 register wire/tribe_cmd.h; wire bytes unchanged
+# rebased space: PRB-02/PRB-09: track space_allies.h under space 1.13

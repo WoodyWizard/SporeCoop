@@ -43,7 +43,6 @@ static void dna_apply_own_wallet_gain_now(float raw, float bar_step);
 void dna_apply_own_wallet_gain(float raw, float bar_step);
 void dna_defer_host_add_raw(float delta);
 void dna_defer_host_set_delta(float delta, float cap);
-void dna_owe_spendable(float amt, uint32_t world = 0);
 static void dna_clear_host_ops();
 // Pass 3 (CC-09 / CC-10): spendable-only owed DNA on Host (Editor part-sale refunds, Cell Draft bonus) paid via
 // dna_defer_host_set_delta so it never advances mEvolutionBar (+0x10F0) and is world-scoped via dna_route::owed.

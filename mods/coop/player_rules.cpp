@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "adventure.h"
 #include "creature_hp.h"
 #include "creature_rivals.h"
 #include "creations.h"
@@ -1373,8 +1374,8 @@ typedef void(SK_CDECL* AbilityUse_t)(void*, int);
 static AbilityUse_t o_AbilityUse;
 static void SK_CDECL h_AbilityUse(void* c, int idx)
 {
-    if (c && c == game::avatar() && revive::down())
-        return; // BUG-1685: knocked-out player cannot trigger abilities, mating call, or attacks
+    if (c && c == game::avatar() && (revive::down() || adventure::local_downed()))
+        return; // BUG-1685 / SGA-36: knocked-out player cannot trigger abilities, mating call, or attacks
     uint32_t abt = (c && c == game::avatar() && game::in_creature_stage()) ? ability_type(c, idx) : 0;
     bool is_sneak = (abt == 0x0Du || abt == 0x52u);
     bool is_sprint = (abt == 0x27u || abt == 0x50u);
