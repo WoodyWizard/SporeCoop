@@ -1529,7 +1529,9 @@ static void deferred_herd_evo_task(void*)
     uintptr_t sp_mgr_get = S("Editors::cSpeciesManager::Get");
     void* sp_mgr = sp_mgr_get ? skg::cdecl_call<void*>(sp_mgr_get) : nullptr;
     constexpr uintptr_t kSpeciesMgrGetArchetypeVA = 0x004E00C0u;
-    uintptr_t get_arch = H ? H->rebase(kSpeciesMgrGetArchetypeVA) : 0;
+    uintptr_t get_arch = S("SporeCoop::cSpeciesManager_GetTuning");
+    if (!get_arch && H)
+        get_arch = H->rebase(kSpeciesMgrGetArchetypeVA);
     static constexpr uint8_t kArchSig[15] = {
         0x55, 0x8B, 0xEC, 0x81, 0xEC, 0xB4, 0x00, 0x00, 0x00, 0x89, 0x8D, 0x4C, 0xFF, 0xFF, 0xFF
     };
@@ -1565,7 +1567,7 @@ static void deferred_herd_evo_task(void*)
                         *(void**)(p + 0xA4) = ns;
                         if (apply_prof && sp_mgr && get_arch) {
                             void* arch = skg::thiscall<void*>(get_arch, sp_mgr, F<uint32_t>(h, 0x88), (uint32_t)op.gen);
-                            if (arch && R(arch, 0x3E0))
+                            if (arch && R(arch, 0x3E4))
                                 skg::thiscall<void>(apply_prof, h, arch, (uint8_t)1);
                         }
                         // Audit #316 #5: update live non-player mHerdMembers (+0x1004..+0x100C) as 0x00D45E48..0x00D45E9D does.

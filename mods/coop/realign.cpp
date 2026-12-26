@@ -276,7 +276,7 @@ static void drain_deferred_ops_task(void*)
     ops.swap(g_deferred_ops);
     if (!is_guest() || game::mode_id() != modes::kTribe || game::leaving_stage())
         return;
-    const uint32_t cur_epoch = game::world_epoch();
+    const uint32_t cur_epoch = game::stage_epoch(modes::kTribe);
     const uint32_t cur_serial = world_id::tracker().cur.serial;
     for (const auto& op : ops) {
         if (op.gen != g_deferred_gen || op.epoch != cur_epoch || op.world_serial != cur_serial)
@@ -325,7 +325,8 @@ static bool queue_deferred_op(DeferredOp::Act act, void* p, uint32_t noun, float
     for (const auto& q : g_deferred_ops)
         if (q.act == act && q.ref.p == ref.p && q.ref.serial == ref.serial && q.ref.noun == ref.noun)
             return true; // deduplicate across consecutive frames
-    g_deferred_ops.push_back({act, g_deferred_gen, game::world_epoch(), world_id::tracker().cur.serial, ref, x, y, z});
+    g_deferred_ops.push_back(
+        {act, g_deferred_gen, game::stage_epoch(modes::kTribe), world_id::tracker().cur.serial, ref, x, y, z});
     if (!g_deferred_queued) {
         g_deferred_queued = true;
         H->run_outside_frame(drain_deferred_ops_task, nullptr);

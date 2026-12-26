@@ -640,14 +640,14 @@ static void make_and_send(void*)
         return;
     std::string p = C.make_report ? C.make_report("asked by the host for the session report") : "";
     uint64_t fsz = 0;
-    if (p.empty() || !stat_file_size(p, fsz) || fsz > (64u << 20)) {
+    if (p.empty() || !stat_file_size(p, fsz)) {
         LOG("session report: my report could not be made or read ('%s')", p.c_str());
         send_answer(false, 0);
         g_gs = GState::Done;
         g_guest_line = i18n::tr("Your report could not be made (SporeKit too old?)");
         return;
     }
-    // Check file size BEFORE allocating 26-64 MB on 32-bit low-VA systems when no test hook overrides it.
+    // Check file size BEFORE allocating 26-64+ MB on 32-bit low-VA systems when no test hook overrides it.
     if (fsz > kMaxReport && g_test == "none") {
         std::vector<uint8_t>().swap(g_out);
         g_out_size = (uint32_t)std::min<uint64_t>(fsz, 0xFFFFFFFFull);

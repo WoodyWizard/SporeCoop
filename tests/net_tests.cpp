@@ -6361,9 +6361,11 @@ static void test_net19_sreport_zip_hardening()
         CHECK(sreport::check_zip(ok_zip.data(), ok_zip.size(), &why, &names));
         CHECK(names.size() == 2);
     }
-    // Windows reserved device stems rejected
+    // Windows reserved device stems rejected (including trailing spaces before extension)
     CHECK(!sreport::allowed_name("logs/CON.log"));
+    CHECK(!sreport::allowed_name("logs/CON .log"));
     CHECK(!sreport::allowed_name("settings/COM1.ini"));
+    CHECK(!sreport::allowed_name("settings/COM1   .ini"));
     CHECK(!sreport::allowed_name("logs/nul.txt"));
     CHECK(!sreport::allowed_name("logs/LPT9.dmp"));
     CHECK(sreport::allowed_name("settings/COOP.INI"));

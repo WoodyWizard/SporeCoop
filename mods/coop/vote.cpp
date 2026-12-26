@@ -20,6 +20,7 @@
 #include "parts.h"
 #include "rivals.h"
 #include "cell_rivals_logic.h"
+#include "world_id.h"
 
 namespace coop_core {
 
@@ -1196,7 +1197,8 @@ bool SK_CDECL h_Submit(void* req)
     if (!g_vote_bypass && req &&
         (g_submit_later || g_submit_queued || H->time_seconds() - g_editor_submitted_at < 5.0)) {
         g_vote_stats.submits_repeated++;
-        g_evo_flag_refused = true;
+        if (!(req_stage_end && g_req_own_stage_end))
+            g_evo_flag_refused = true;
         if (req_stage_end) {
             if (mode == modes::kCiv && req_editor == designs::kShipEditor)
                 unwind_civ_ship_launch("repeat Civ ship request while submit pending", !g_req_own_stage_end);
@@ -1339,7 +1341,8 @@ bool SK_CDECL h_Submit(void* req)
             chat_log("* " + host_msg);
         } else if (g_sess.role() == net::Role::Host) {
             if (g_submit_later || g_submit_queued) {
-                g_evo_flag_refused = true;
+                if (!(req_stage_end && g_req_own_stage_end))
+                    g_evo_flag_refused = true;
                 if (req_stage_end) {
                     if (mode == modes::kCiv && editor == designs::kShipEditor)
                         unwind_civ_ship_launch("host repeat Civ ship request while submit queued", !g_req_own_stage_end);
@@ -1372,7 +1375,8 @@ bool SK_CDECL h_Submit(void* req)
                                         modes::mode_name(mode) + ")");
             } else {
                 // Audit #316 #3: request refused while another vote is already active; clear flags/locks set by caller.
-                g_evo_flag_refused = true;
+                if (!(req_stage_end && g_vote_stage_end))
+                    g_evo_flag_refused = true;
                 if (req_stage_end) {
                     if (mode == modes::kCiv && editor == designs::kShipEditor)
                         unwind_civ_ship_launch("host Civ ship request refused during active vote", !g_vote_stage_end);
@@ -1779,11 +1783,15 @@ std::function<void()> g_vote_action_due;
 busy::Wait g_vote_action_wait;
 bool g_vote_action_told = false;
 uint32_t g_vote_action_mode = 0;
-uint32_t g_vote_action_epoch = 0;
+uint32_t g_vote_action_stage_epoch = 0;
+uint32_t g_vote_action_world_serial = 0;
 uint64_t g_vote_action_gen = 1;
 
 struct QueuedVoteAction {
     uint64_t gen = 0;
+    uint32_t mode = 0;
+    uint32_t stage_epoch = 0;
+    uint32_t world_serial = 0;
     std::function<void()> fn;
 };
 
@@ -1794,7 +1802,8 @@ void vote_action_cancel()
     g_vote_action_wait = {};
     g_vote_action_told = false;
     g_vote_action_mode = 0;
-    g_vote_action_epoch = 0;
+    g_vote_action_stage_epoch = 0;
+    g_vote_action_world_serial = 0;
 }
 
 LIFECYCLE_STATE("core.vote_action", lifecycle::kSession | lifecycle::kWorld, nullptr,
@@ -1805,7 +1814,9 @@ void vote_action_tick(double now)
 {
     if (!g_vote_action_due)
         return;
-    if (!g_sess.connected() || (g_vote_action_epoch && game::world_epoch() != g_vote_action_epoch)) {
+    if (!g_sess.connected() ||
+        (g_vote_action_world_serial && world_id::tracker().cur.serial != g_vote_action_world_serial) ||
+        (g_vote_action_stage_epoch && game::stage_epoch(g_vote_action_mode) != g_vote_action_stage_epoch)) {
         LOG("the vote's action is dropped: the session or world changed");
         vote_action_cancel();
         return;
@@ -1825,16 +1836,20 @@ void vote_action_tick(double now)
         }
         return;
     }
-    auto* qa = new QueuedVoteAction{g_vote_action_gen, std::move(g_vote_action_due)};
+    auto* qa = new QueuedVoteAction{g_vote_action_gen, g_vote_action_mode, g_vote_action_stage_epoch,
+                                    g_vote_action_world_serial, std::move(g_vote_action_due)};
     g_vote_action_due = nullptr;
     g_vote_action_wait = {};
     g_vote_action_told = false;
     g_vote_action_mode = 0;
-    g_vote_action_epoch = 0;
+    g_vote_action_stage_epoch = 0;
+    g_vote_action_world_serial = 0;
     H->run_outside_frame(
         [](void* arg) {
             std::unique_ptr<QueuedVoteAction> act(static_cast<QueuedVoteAction*>(arg));
-            if (!act || act->gen != g_vote_action_gen || !g_sess.connected())
+            if (!act || act->gen != g_vote_action_gen || !g_sess.connected() ||
+                (act->world_serial && world_id::tracker().cur.serial != act->world_serial) ||
+                (act->stage_epoch && game::stage_epoch(act->mode) != act->stage_epoch))
                 return;
             g_vote_stats.vote_actions_run++;
             if (act->fn)
@@ -1878,7 +1893,8 @@ void finish_vote(const char* why)
         g_vote_action_wait = {};
         g_vote_action_told = false;
         g_vote_action_mode = game::mode_id();
-        g_vote_action_epoch = game::world_epoch();
+        g_vote_action_stage_epoch = game::stage_epoch(g_vote_action_mode);
+        g_vote_action_world_serial = world_id::tracker().cur.serial;
         vote_action_tick(H->time_seconds());
     }
     if (req) { // the editor opens from submit_tick (outside the frame) once no world save is written

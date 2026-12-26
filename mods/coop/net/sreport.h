@@ -20,6 +20,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cctype>
@@ -105,23 +106,25 @@ struct Stop {
     bool read(Reader& r) { round = r.u32(); why = (Why)r.u8(); return r.ok(); }
 };
 
-// ---------------- crc32 (the zip's; header-only for the unit tests) ----------------
+// ---------------- crc32 (the zip's; header-only, constexpr table for thread-safety) ----------------
+inline constexpr std::array<uint32_t, 256> make_crc32_table()
+{
+    std::array<uint32_t, 256> t{};
+    for (uint32_t i = 0; i < 256; i++) {
+        uint32_t c = i;
+        for (int k = 0; k < 8; k++)
+            c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+        t[i] = c;
+    }
+    return t;
+}
+
 inline uint32_t crc32(const uint8_t* p, size_t n, uint32_t crc = 0)
 {
-    static uint32_t table[256];
-    static bool init = false;
-    if (!init) {
-        for (uint32_t i = 0; i < 256; i++) {
-            uint32_t c = i;
-            for (int k = 0; k < 8; k++)
-                c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
-            table[i] = c;
-        }
-        init = true;
-    }
+    static constexpr std::array<uint32_t, 256> kTable = make_crc32_table();
     crc = ~crc;
     for (size_t i = 0; i < n; i++)
-        crc = table[(crc ^ p[i]) & 0xFF] ^ (crc >> 8);
+        crc = kTable[(crc ^ p[i]) & 0xFF] ^ (crc >> 8);
     return ~crc;
 }
 
@@ -150,6 +153,8 @@ inline bool is_reserved_win_name(const std::string& f)
 {
     size_t dot = f.find('.');
     std::string stem = dot == std::string::npos ? f : f.substr(0, dot);
+    while (!stem.empty() && stem.back() == ' ')
+        stem.pop_back();
     for (auto& ch : stem)
         ch = (char)toupper((unsigned char)ch);
     if (stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL")

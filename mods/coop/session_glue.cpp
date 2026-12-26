@@ -1501,6 +1501,13 @@ static void handle_dna_message(net::Reader& r)
         tail = dna_own::Tail::read(r);
     } else
         dna_pace_heard(1);
+    if (r.ok()) {
+        // Live MSG_DNA supersedes any older total cached while elsewhere so host_away_tick never overwrites it.
+        g_dna_pending = -1.f;
+        g_dna_pending_tail = {};
+        g_dna_pending_parts.clear();
+        g_dna_pending_pace = 1;
+    }
     if (own_progress::active()) { // BUG-1469: our DNA and bar are our own (a host total is the host's)
         g_own_totals_ignored++;
         return;
