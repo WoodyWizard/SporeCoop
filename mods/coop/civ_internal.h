@@ -73,7 +73,7 @@ constexpr uintptr_t kCityPos = 0x124, kCitySpecialty = 0x540, kCitySlots = 0x43C
 constexpr uint8_t kShared = 0xFD; // a city everybody may use (the capital while cities < players)
 constexpr uintptr_t kCivCities = 0x9C;
 constexpr uint32_t kMsgActivated = 0x287259F6, kBtnLand = 0x62D6902, kBtnWater = 0x62D6908, kBtnAir = 0x62D690F,
-                   kBtnPlanner = 0x62D5618, kBuildingType = 0x0E9CB8BA;
+                   kBtnPlanner = 0x62D5618, kBuildingType = 0x0E9CB8BA, kCityNoun = 0x018C43E8u;
 
 template <typename T>
 static T& F(void* p, uintptr_t off) { return *(T*)((uint8_t*)p + off); }

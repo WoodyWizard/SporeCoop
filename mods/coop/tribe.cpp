@@ -733,8 +733,26 @@ bool ensure_live_player_leader()
     }
     if (!cand) {
         void* spawned = spawn_member(pt, 1);
-        if (usable(spawned))
+        if (usable(spawned)) {
+            // Pass 3 TC-13: cTribe::CreateCitizen (EP1 0x00C8E763..0x00C8E7A1) spawns age==1 adults at (0,0,0)
+            // planet core skipping SetPosition; teleport onto village surface + set_grounded before SetChieftain.
+            net::Vec3 centre = tribe_pos(pt);
+            net::Vec3 spot{};
+            tribe_logic::village_surface_offset_point(centre.x, centre.y, centre.z, 0, 6.0f, spot.x, spot.y, spot.z);
+            float g = game::ground_radius(spot);
+            float pr = std::sqrt(spot.x * spot.x + spot.y * spot.y + spot.z * spot.z);
+            if (g > 1.0f && pr > 1.0f)
+                spot = {spot.x * g / pr, spot.y * g / pr, spot.z * g / pr};
+            if (std::isfinite(spot.x) && std::isfinite(spot.y) && std::isfinite(spot.z) &&
+                (spot.x != 0.0f || spot.y != 0.0f || spot.z != 0.0f)) {
+                game::teleport(spawned, spot, upright(spot));
+                game::set_grounded(spawned, true);
+            }
+            float mx = game::max_health(spawned);
+            if (mx > 0.0f && game::health(spawned) <= 0.0f)
+                game::set_health(spawned, mx);
             cand = spawned;
+        }
     }
     if (!cand)
         return false;
@@ -1092,10 +1110,12 @@ static bool SK_CDECL h_SocialBandDestroy(void* order_node)
         F<float>(target_tribe, 0x2CC) = -1.0f; // sentinel so same-value re-arms are still detected
     bool r = o_SocialBandDestroy(order_node);
     if (guard_npc_decay && game::listed(target_tribe, kTribeNoun) && skg::readable(target_tribe, 0x2D0)) {
-        float armed = tribe_rivals::extract_armed_gift_decay_timer(F<float>(target_tribe, 0x2CC));
+        auto dres = tribe_rivals::classify_gift_decay_sentinel(F<float>(target_tribe, 0x2CC));
         F<float>(target_tribe, 0x2CC) = saved_npc_decay;
-        if (armed > 0.0f)
-            tribe_rivals::note_guest_gift_decay(perf_owner, target_tribe, armed);
+        if (dres.action == tribe_rivals::GiftDecaySentinelAction::Arm)
+            tribe_rivals::note_guest_gift_decay(perf_owner, target_tribe, dres.duration);
+        else if (dres.action == tribe_rivals::GiftDecaySentinelAction::Clear)
+            tribe_rivals::clear_guest_gift_decay(perf_owner, target_tribe);
     }
     if (is_host() && ss_idx != tribe_logic::kNoSocialSession) {
         g_social_snaps.erase(ss_idx);
@@ -1351,10 +1371,12 @@ static int SK_CDECL h_BTTick(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
             }
             r = o_BTTick(a0, a1, a2, a3, self, a5, a6, a7, a8);
             if (guard_soc_decay && game::listed(soc_target_npc, kTribeNoun) && skg::readable(soc_target_npc, 0x2D0)) {
-                float armed = tribe_rivals::extract_armed_gift_decay_timer(F<float>(soc_target_npc, 0x2CC));
+                auto dres = tribe_rivals::classify_gift_decay_sentinel(F<float>(soc_target_npc, 0x2CC));
                 F<float>(soc_target_npc, 0x2CC) = saved_soc_decay;
-                if (armed > 0.0f)
-                    tribe_rivals::note_guest_gift_decay(soc_perf_owner, soc_target_npc, armed);
+                if (dres.action == tribe_rivals::GiftDecaySentinelAction::Arm)
+                    tribe_rivals::note_guest_gift_decay(soc_perf_owner, soc_target_npc, dres.duration);
+                else if (dres.action == tribe_rivals::GiftDecaySentinelAction::Clear)
+                    tribe_rivals::clear_guest_gift_decay(soc_perf_owner, soc_target_npc);
             }
             if (soc_swap_ui && soc_ss_idx != tribe_logic::kNoSocialSession && soc_ui && skg::readable(soc_ui, 0xA8)) {
                 // BUG-1863: Drain newly pushed [ui+0x10..0x14] progress chunks directly into this session's snapshot
@@ -6345,7 +6367,10 @@ LIFECYCLE_STATE(
         g_hut_last_ptr = nullptr;
         g_hut_last_hp = -1.f;
     },
-    []() -> size_t { return 0; });
+    []() -> size_t {
+        return (size_t)(g_member_any_dmg_at > -1e8) + (size_t)(g_hut_last_dmg_at > -1e8) +
+               (size_t)(g_hut_last_ptr != nullptr) + (size_t)(g_hut_last_hp >= 0.f);
+    });
 
 static void update_hut_dmg_watch(void* pt, double now)
 {
@@ -6539,33 +6564,87 @@ std::string tribe_hunt_status()
 static bool g_village_stamp_fix = true;
 COOP_FIX("tribe.village_load_stamp", "BUG-0947", g_village_stamp_fix,
          "tribe: a village made during play gets the ground stamp a load of the world gives it (a rejoining guest's ground round it was 5-8 m off)");
+static std::unordered_map<void*, double> g_village_stamp_seen; // tribe -> first seen without its stamp
+static std::vector<game::LiveRef> g_pending_village_stamps;
+static bool g_village_stamps_queued = false;
+static uint32_t g_village_stamps_epoch = 0;
+LIFECYCLE_STATE(
+    "tribe.village_stamps", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    [] {
+        g_village_stamp_seen.clear();
+        g_pending_village_stamps.clear();
+        g_village_stamps_queued = false;
+        g_village_stamps_epoch = 0;
+    },
+    []() -> size_t {
+        return g_village_stamp_seen.size() + g_pending_village_stamps.size() + (g_village_stamps_queued ? 1u : 0u);
+    });
+
+static void flush_village_stamps_task(void*)
+{
+    g_village_stamps_queued = false;
+    auto list = std::move(g_pending_village_stamps);
+    g_pending_village_stamps.clear();
+    if (!g_village_stamp_fix || !a_TribeGroundStamp || game::mode_id() != modes::kTribe ||
+        game::stage_epoch(modes::kTribe) != g_village_stamps_epoch || world::save_busy())
+        return;
+    for (const auto& ref : list) {
+        if (!game::alive(ref))
+            continue;
+        void* t = ref.p;
+        if (!skg::readable((uint8_t*)t + kTribeStampOff, 4) || F<uint32_t>(t, kTribeStampOff) ||
+            !F<void*>(t, kTribeStampPropOff))
+            continue;
+        thiscall<void>(a_TribeGroundStamp, t);
+        net::Vec3 p = tribe_pos(t);
+        H->log(M, SK_INFO,
+               "tribe: the village at (%.0f %.0f %.0f) made during play gets the ground stamp a load gives it: id %u (BUG-0947)",
+               p.x, p.y, p.z, F<uint32_t>(t, kTribeStampOff));
+    }
+}
+
 static void village_stamps_tick(double now)
 {
     static double last;
-    static std::unordered_map<void*, double> seen; // tribe -> first seen without its stamp
     if (now - last < 0.5 && now >= last)
         return;
     last = now;
     if (!g_village_stamp_fix || !a_TribeGroundStamp || game::mode_id() != modes::kTribe) {
-        seen.clear();
+        g_village_stamp_seen.clear();
         return;
     }
     std::unordered_map<void*, double> next;
     for (void* t : all_tribes()) {
-        if (!skg::readable((uint8_t*)t + kTribeStampOff, 4) || F<uint32_t>(t, kTribeStampOff) || !F<void*>(t, kTribeStampPropOff))
+        if (!skg::readable((uint8_t*)t + kTribeStampOff, 4) || F<uint32_t>(t, kTribeStampOff) ||
+            !F<void*>(t, kTribeStampPropOff))
             continue;
-        auto it = seen.find(t);
-        double since = it == seen.end() ? now : it->second;
-        if (now - since < 1.0) { // (the live change makes it itself right after the village)
+        auto it = g_village_stamp_seen.find(t);
+        double since = it == g_village_stamp_seen.end() ? now : it->second;
+        if (now - since < 1.0 || world::save_busy() || !H) { // (the live change makes it itself right after the village)
             next[t] = since;
             continue;
         }
-        thiscall<void>(a_TribeGroundStamp, t);
-        net::Vec3 p = tribe_pos(t);
-        H->log(M, SK_INFO, "tribe: the village at (%.0f %.0f %.0f) made during play gets the ground stamp a load gives it: id %u (BUG-0947)",
-               p.x, p.y, p.z, F<uint32_t>(t, kTribeStampOff));
+        // Pass 3 TC-09: Defer a_TribeGroundStamp out of Present() via H->run_outside_frame with LiveRef + epoch.
+        game::LiveRef ref = game::live_ref(t, kTribeNoun);
+        if (!ref)
+            continue;
+        bool already = false;
+        for (const auto& existing : g_pending_village_stamps) {
+            if (existing.p == ref.p && existing.serial == ref.serial) {
+                already = true;
+                break;
+            }
+        }
+        if (!already && g_pending_village_stamps.size() < 32)
+            g_pending_village_stamps.push_back(ref);
+        next[t] = since;
     }
-    seen.swap(next);
+    g_village_stamp_seen.swap(next);
+    if (!g_pending_village_stamps.empty() && !g_village_stamps_queued && H) {
+        g_village_stamps_epoch = game::stage_epoch(modes::kTribe);
+        g_village_stamps_queued = true;
+        H->run_outside_frame(flush_village_stamps_task, nullptr);
+    }
 }
 
 void tick(double now)

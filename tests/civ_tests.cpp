@@ -1406,6 +1406,38 @@ int main()
             CHECK(should_cancel_guest_claiming_nodes(false, false, true, true));   // Guest disconnect after g_sess.leave()
             CHECK(should_cancel_guest_claiming_nodes(true, false, false, true));   // Guest disconnect while role still Client
         }
+
+        // Pass 3 TC-08 & TC-11: Combined guest_holds() && !local_play() action gate + >= 100.0f meter clear threshold
+        {
+            // Synced Guest on Host Civ planet -> held
+            CHECK(guest_holds_civ_action(true, true, true, false, false));
+            // Guest on own Civ planet (elsewhere) -> NOT held (Pie Menu & captures work locally!)
+            CHECK(!guest_holds_civ_action(true, true, true, true, false));
+            // Host-away local_play -> NOT held (even though bare civlogic::guest_holds() is true!)
+            CHECK(guest_holds(true, true, true, false));
+            CHECK(!guest_holds_civ_action(true, true, true, false, true));
+            // Host or non-Civ -> NOT held
+            CHECK(!guest_holds_civ_action(true, false, true, false, false));
+            CHECK(!guest_holds_civ_action(true, true, false, false, false));
+
+            // Capture / conversion meter clearing strictly requires pct >= 100.0f
+            CHECK(!should_clear_blocked_city_capture_meter(0.0f));
+            CHECK(!should_clear_blocked_city_capture_meter(50.0f));
+            CHECK(!should_clear_blocked_city_capture_meter(99.9f));
+            CHECK(!should_clear_blocked_city_capture_meter(std::numeric_limits<float>::quiet_NaN()));
+            CHECK(should_clear_blocked_city_capture_meter(100.0f));
+            CHECK(should_clear_blocked_city_capture_meter(112.5f));
+        }
+
+        // Pass 3 NET-13: Latched Space Rivals flag prevents kSessionEnd UFO restore after spacecoop.session clears live flags
+        {
+            CHECK(should_restore_guest_ufo_on_session_end(false, false, false, true, 0x1111u, 0x2222u, true));
+            CHECK(!should_restore_guest_ufo_on_session_end(true, false, false, true, 0x1111u, 0x2222u, true));
+            CHECK(!should_restore_guest_ufo_on_session_end(false, true, false, true, 0x1111u, 0x2222u, true));
+            CHECK(!should_restore_guest_ufo_on_session_end(false, false, true, true, 0x1111u, 0x2222u, true));
+            CHECK(!should_restore_guest_ufo_on_session_end(false, false, false, false, 0x1111u, 0x2222u, true));
+            CHECK(!should_restore_guest_ufo_on_session_end(false, false, false, true, 0x1111u, 0x2222u, false));
+        }
     }
     printf(g_fail ? "civ_tests: %d FAILED\n" : "civ_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;

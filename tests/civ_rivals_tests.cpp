@@ -1423,6 +1423,118 @@ static void test_pass2_civ_and_rivals_fixes()
     }
 }
 
+static void test_pass3_civ_and_rivals_fixes()
+{
+    printf("test_pass3_civ_and_rivals_fixes\n");
+
+    // Pass 3 TC-03: Backward-compatible TMV1 moved-turrets tail, existing-turret cap, and $0 move spend/refund math
+    {
+        PlannerSyncMsg m;
+        m.ci = 2;
+        m.turret_delta = 0;
+        m.net_spend = 0.0f;
+        m.added_turrets.push_back({10.f, 20.f, 30.f});
+        m.moved_turrets.push_back({{1.f, 2.f, 3.f}, {4.f, 5.f, 6.f}});
+        m.moved_turrets.push_back({{7.f, 8.f, 9.f}, {11.f, 12.f, 13.f}});
+
+        net::Writer w;
+        write_planner_sync(w, m);
+        net::Reader r(w.data.data(), w.data.size());
+        assert(r.u8() == kCmdPlannerSync);
+        PlannerSyncMsg dec;
+        assert(read_planner_sync(r, dec));
+        assert(dec.ci == 2 && dec.turret_delta == 0);
+        assert(dec.added_turrets.size() == 1u);
+        assert(dec.moved_turrets.size() == 2u);
+        assert(std::fabs(dec.moved_turrets[0].from.x - 1.f) < 1e-4f &&
+               std::fabs(dec.moved_turrets[0].to.z - 6.f) < 1e-4f);
+        assert(std::fabs(dec.moved_turrets[1].from.y - 8.f) < 1e-4f &&
+               std::fabs(dec.moved_turrets[1].to.x - 11.f) < 1e-4f);
+
+        // Legacy packet without TMV1 tail decodes cleanly with moved_turrets empty.
+        PlannerSyncMsg leg;
+        leg.ci = 1;
+        net::Writer lw;
+        write_planner_sync(lw, leg);
+        net::Reader lr(lw.data.data(), lw.data.size());
+        assert(lr.u8() == kCmdPlannerSync);
+        PlannerSyncMsg leg_dec;
+        assert(read_planner_sync(lr, leg_dec));
+        assert(leg_dec.moved_turrets.empty());
+
+        // Corrupt TMV1 tail (count > 32) rejected.
+        net::Writer bad;
+        write_planner_sync(bad, leg);
+        bad.u32(kPlannerTurretMoveMagic);
+        bad.u8(33);
+        net::Reader br(bad.data.data(), bad.data.size());
+        assert(br.u8() == kCmdPlannerSync);
+        PlannerSyncMsg bad_dec;
+        assert(!read_planner_sync(br, bad_dec));
+
+        // Moved turret cap prevents spoofed payloads from minting free turrets.
+        assert(cap_moved_turrets(10, 2) == 2);
+        assert(cap_moved_turrets(2, 5) == 2);
+        assert(cap_moved_turrets(3, 0) == 0);
+
+        // Moving 2 turrets leaves turrets_removed_ok == 0 and turrets_added_ok == 0 -> $0 on Easy/Normal/Hard!
+        assert(std::fabs(authoritative_planner_net_spend(0.0f, 0.0f, 0.0f)) < 1e-4f);
+        // Genuine sell + buy on Normal (0.75) and Hard (0.50) still enforces +$125 / +$250 spread.
+        assert(std::fabs(authoritative_planner_net_spend(0.0f, 500.0f, 375.0f) - 125.0f) < 1e-4f);
+        assert(std::fabs(authoritative_planner_net_spend(0.0f, 500.0f, 250.0f) - 250.0f) < 1e-4f);
+    }
+
+    // Pass 3 TC-04: Pending trade prompt sweep covers timeout, disconnect, owner change, dead city, and missing vehicle
+    {
+        // Active valid prompt with proposing vehicle -> keep
+        assert(!should_expire_trade_prompt(10.0, 9.0, 189.0, false, true, true, true, true));
+        // Within 2s creation grace without vehicle yet -> keep
+        assert(!should_expire_trade_prompt(10.5, 9.0, 189.0, false, true, true, true, false));
+        // Past 2s creation grace with proposing vehicle dead/reordered -> expire
+        assert(should_expire_trade_prompt(12.0, 9.0, 189.0, false, true, true, true, false));
+        // Responded prompt whose proposing vehicle died before consuming -> expire immediately
+        assert(should_expire_trade_prompt(10.0, 9.0, 15.0, true, true, true, true, false));
+        // Timed out -> expire
+        assert(should_expire_trade_prompt(190.0, 9.0, 189.0, false, true, true, true, true));
+        // Disconnected target player -> expire
+        assert(should_expire_trade_prompt(10.0, 9.0, 189.0, false, false, true, true, true));
+        // Dead target city or owner changed -> expire
+        assert(should_expire_trade_prompt(10.0, 9.0, 189.0, false, true, false, true, true));
+        assert(should_expire_trade_prompt(10.0, 9.0, 189.0, false, true, true, false, true));
+
+        // Slot reset strictly requires exact pointer match (never clobbers Host's live cCommEvent)
+        int guest_city = 1, host_city = 2;
+        assert(can_reset_sender_trade_slot(&guest_city, &guest_city));
+        assert(!can_reset_sender_trade_slot(&host_city, &guest_city));
+        assert(!can_reset_sender_trade_slot(nullptr, &guest_city));
+        assert(!can_reset_sender_trade_slot(&guest_city, nullptr));
+    }
+
+    // Pass 3 TC-05: DiploDervish bypass reads true unfloored score while gameplay/UI/AI keeps the floor
+    {
+        bool exp = false;
+        // Gameplay/UI/AI (bypass=false) still sees the temporary +3.5 floor on a -5.0 hostile NPC.
+        float floored = effective_diplo_dervish_score(false, true, 10.0, 100.0, -5.0f, 3.5f, 3.0f, &exp);
+        assert(std::fabs(floored - 3.5f) < 1e-4f && !exp);
+
+        // Diplomacy sync / rel_set / Influence (bypass=true) sees raw -5.0 without expiring timer or poisoning g_npc_rels.
+        float unfloored = effective_diplo_dervish_score(true, true, 10.0, 100.0, -5.0f, 3.5f, 3.0f, &exp);
+        assert(std::fabs(unfloored - (-5.0f)) < 1e-4f && !exp);
+
+        // Feeding unfloored value into NpcRelTable produces zero ReadBack and zero phantom Influence!
+        NpcRelationTable tbl;
+        tbl.ensure_npc(0x5555u, -5.0f);
+        auto init_r = tbl.sync_native_slot(0x5555u, 1, -5.0f);
+        assert(init_r.action == NativeSyncAction::ReadInit && init_r.influence_award == 0);
+        auto sync_r = tbl.sync_native_slot(0x5555u, 1, unfloored);
+        assert(sync_r.action == NativeSyncAction::None && sync_r.influence_award == 0);
+        // SmoothOver works on true -5.0 hostile score even while DiploDervish floor is active.
+        float nv = 0.0f;
+        assert(tbl.apply_smooth_over(0x5555u, 1, kNpcRelStep, &nv));
+        assert(std::fabs(nv - (-5.0f + kNpcRelStep)) < 1e-4f);
+    }
+}
+
 int main()
 {
     test_base_distance_selection();
@@ -1450,6 +1562,7 @@ int main()
     test_rivals_npc_comm_alert_transitions_and_codec();
     test_p0_15_holomessiah_wave_and_capture_guard();
     test_pass2_civ_and_rivals_fixes();
+    test_pass3_civ_and_rivals_fixes();
     printf("civ_rivals_tests: all passed\n");
     return 0;
 }

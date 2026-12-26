@@ -129,6 +129,9 @@ int has_tool_type(int tribe, int type);
 // the game's cTribe::RemoveTool (vt 0xB8: out of the village's layout slots and tool lists, destroyed), as the
 // palette does with a tool that is sold or placed again
 bool remove_tool(void* tool);
+// Pass 3 TC-01 / CORE-01: move a tool to `pos` and keep its owning tribe's mToolLayout slot synchronized
+// so Village Planner StartObjectPlacement never hits mSlots[-1].
+bool sync_tool_layout_for(void* tool, const net::Vec3& pos);
 // BUG-0524 (host): a guest bought a tool of `type` for the player tribe and placed it at `pos`: the same here (a
 // tool of that type elsewhere goes, as the palette's placement of a type the tribe has); false: nothing done
 bool buy_player_tool(int type, const net::Vec3& pos);

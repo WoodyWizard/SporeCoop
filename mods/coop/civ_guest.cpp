@@ -674,7 +674,7 @@ void guest_cancel_claiming_nodes(bool on_disconnect)
     callguard::Hold applying(g_applying);
     for (const auto& lr : g_guest_claiming_nodes) {
         void* node = game::live(lr);
-        if (node && exists(node) && skg::readable(node, 0x1F0) && F<uint32_t>(node, 0x1EC) == 1u)
+        if (node && game::listed(node, kNodeNoun) && skg::readable(node, 0x1F0) && F<uint32_t>(node, 0x1EC) == 1u)
             thiscall<void>(a_NodeCancelClaiming, node);
     }
     g_guest_claiming_nodes.clear();
@@ -695,7 +695,7 @@ static void clamp_guest_claiming_nodes()
         return;
     for (auto it = g_guest_claiming_nodes.begin(); it != g_guest_claiming_nodes.end();) {
         void* node = game::live(*it);
-        if (!node || !exists(node) || !skg::readable(node, 0x210) || F<uint32_t>(node, 0x1EC) != 1u) {
+        if (!node || !game::listed(node, kNodeNoun) || !skg::readable(node, 0x210) || F<uint32_t>(node, 0x1EC) != 1u) {
             it = g_guest_claiming_nodes.erase(it);
             continue;
         }
@@ -738,7 +738,7 @@ void guest_node_captures(net::Reader& r)
         callguard::Hold applying(g_applying);
         for (const auto& row : rows) {
             void* node = game::find_object(kNodeNoun, {row.x, row.y, row.z}, 5.f);
-            if (!node || !exists(node) || !skg::readable(node, 0x230))
+            if (!node || !game::listed(node, kNodeNoun) || !skg::readable(node, 0x230))
                 continue;
             uint32_t cur_state = F<uint32_t>(node, 0x1EC);
             void* cur_veh = F<void*>(node, 0x1E0);

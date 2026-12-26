@@ -1179,4 +1179,30 @@ inline bool should_cancel_guest_claiming_nodes(bool is_guest_now, bool local_pla
         return true;
     return on_disconnect && was_synced_guest;
 }
+
+// Pass 3 TC-08 / TC-11: Combined Guest Civ action gate (civlogic::guest_holds does NOT include !local_play()).
+// Guest hooks intercepting world Pie Menu actions or city capture completion must pass through during both
+// Guest's own Civ world (elsewhere) and Host-away local_play().
+inline bool guest_holds_civ_action(bool gate_fix, bool is_guest, bool in_civ, bool elsewhere, bool is_local_play)
+{
+    return !is_local_play && guest_holds(gate_fix, is_guest, in_civ, elsewhere);
+}
+
+// Pass 3 TC-11: Retail cCity::MilitaryCapture (0x00BE9B04) and ReligiousCapture (0x00BEABB5) preserve capture
+// and conversion meters strictly below 100.0f. Blocked Guest hooks must only clear meters at >= 100.0f.
+inline bool should_clear_blocked_city_capture_meter(float pct)
+{
+    return std::isfinite(pct) && pct >= 100.0f;
+}
+
+// Pass 3 NET-13: Restore Space Together Guest UFO override on kSessionEnd only when NOT latched/live in Space
+// Rivals and NOT in own_world::space_other().
+inline bool should_restore_guest_ufo_on_session_end(bool latched_rivals, bool live_rivals, bool space_other,
+                                                    bool applied, uint32_t orig_inst, uint32_t pending_inst,
+                                                    bool in_space)
+{
+    if (latched_rivals || live_rivals || space_other)
+        return false;
+    return applied && orig_inst != 0u && pending_inst != 0u && in_space;
+}
 } // namespace civlogic

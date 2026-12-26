@@ -2082,6 +2082,26 @@ inline float extract_armed_gift_decay_timer(float observed_after_sentinel)
     return (std::isfinite(observed_after_sentinel) && observed_after_sentinel > 0.0f) ? observed_after_sentinel : 0.0f;
 }
 
+// Pass 3 TC-07: Distinguish sentinel -1.0f remaining unchanged vs overwritten by exact finite 0.0f
+// (EP1 0x00DA356B SocialBand winning performance cancels gift/Fireworks decay permanently) vs armed > 0.0f.
+enum class GiftDecaySentinelAction : uint8_t { Unchanged = 0, Arm = 1, Clear = 2 };
+
+struct GiftDecaySentinelResult {
+    GiftDecaySentinelAction action = GiftDecaySentinelAction::Unchanged;
+    float duration = 0.0f;
+};
+
+inline GiftDecaySentinelResult classify_gift_decay_sentinel(float observed_after_sentinel)
+{
+    if (!std::isfinite(observed_after_sentinel))
+        return {};
+    if (observed_after_sentinel > 0.0f)
+        return {GiftDecaySentinelAction::Arm, observed_after_sentinel};
+    if (observed_after_sentinel == 0.0f)
+        return {GiftDecaySentinelAction::Clear, 0.0f};
+    return {};
+}
+
 // Pass 2 #302 P1 #29 + #346 #5: Match retail BT_ChieftainKO_Start (EP1 0x00DB1B54) so mid-KO reloads with an
 // existing remaining timer <= player_sec (e.g. 42s) are not reset back to 90s.
 inline bool should_override_guest_ko_timer(float pre_ko_timer, float post_ko_timer, float player_sec)

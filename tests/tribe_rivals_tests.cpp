@@ -1545,6 +1545,33 @@ int main()
             CHECK(dr.select_vignette_spoof_owner(kNoOwner, kNoOwner, mask3) == 1);
         }
     }
+    // Pass 3 TC-07: Rival Guest Social Performance win (npc+0x2CC overwritten -1.0f -> 0.0f) clears g_guest_gift_decay.
+    {
+        auto r_unchanged = classify_gift_decay_sentinel(-1.0f);
+        CHECK(r_unchanged.action == GiftDecaySentinelAction::Unchanged);
+        auto r_arm = classify_gift_decay_sentinel(120.0f);
+        CHECK(r_arm.action == GiftDecaySentinelAction::Arm && std::fabs(r_arm.duration - 120.0f) < 1e-4f);
+        auto r_clear = classify_gift_decay_sentinel(0.0f);
+        CHECK(r_clear.action == GiftDecaySentinelAction::Clear);
+        auto r_neg_zero = classify_gift_decay_sentinel(-0.0f);
+        CHECK(r_neg_zero.action == GiftDecaySentinelAction::Clear);
+        auto r_nan = classify_gift_decay_sentinel(std::numeric_limits<float>::quiet_NaN());
+        CHECK(r_nan.action == GiftDecaySentinelAction::Unchanged);
+        auto r_inf = classify_gift_decay_sentinel(std::numeric_limits<float>::infinity());
+        CHECK(r_inf.action == GiftDecaySentinelAction::Unchanged);
+
+        GuestGiftDecayTable tbl;
+        tbl.arm(1, 0x1001u, 120.0f);
+        tbl.arm(2, 0x1001u, 120.0f);
+        tbl.arm(1, 0x1002u, 120.0f);
+        if (r_clear.action == GiftDecaySentinelAction::Clear)
+            tbl.clear_pair(1, 0x1001u);
+        auto exp = tbl.tick(125.0f);
+        // Guest 1 + NPC 0x1001 must NOT decay after SocialBand win; Guest 2 + 0x1001 and Guest 1 + 0x1002 still decay.
+        CHECK(exp.size() == 2u);
+        for (const auto& [pid, np] : exp)
+            CHECK(!(pid == 1 && np == 0x1001u));
+    }
     if (g_fail) {
         printf("tribe_rivals_tests: %d FAILED\n", g_fail);
         return 1;

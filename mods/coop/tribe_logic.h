@@ -835,6 +835,7 @@ inline bool is_relayed_tribe_event(uint32_t group_id, uint32_t instance_id)
     case 0x166B09F6u: // NPC raid start
     case 0xB87901DEu: // food raid
     case 0xA52DEB66u: // food stolen
+    case 0xE2DEF8B4u: // wild-animal food raid alert (cTribeFoodRaidEvent::TriggerEvent EP1 0x00D4F02C)
         return true;
     default:
         return false;
@@ -2227,6 +2228,176 @@ inline int find_nearest_layout_slot(const std::vector<LayoutSlotPos>& slots, flo
     return best;
 }
 
+// Pass 3 TC-01: Never blindly overwrite a layout slot occupied by another live tool (which orphans the evicted
+// tool and causes EP1 StartObjectPlacement 0x00D0FE52 to underflow mSlots[-1]). Plan the full slot transition
+// first: relocate an undragged occupant into the mover's vacated slot (or nearest free slot), never touch a
+// dragged occupant (move the incoming tool to a free slot instead), and abort rather than evicting if full.
+struct LayoutSlotState {
+    float x = 0.f, y = 0.f, z = 0.f;
+    bool occupied = false;
+    bool is_self = false;
+    bool is_live_other = false;
+    bool other_dragged = false;
+};
+
+struct LayoutSyncPlan {
+    bool valid = false;
+    bool clear_self_old = false;
+    bool clear_stale_occupant = false;
+    int tool_dst_idx = -1;
+    int relocate_other_from = -1;
+    int relocate_other_to = -1;
+};
+
+inline LayoutSyncPlan plan_tool_layout_sync(const std::vector<LayoutSlotState>& slots, int target_idx, float pos_x,
+                                            float pos_y, float pos_z)
+{
+    LayoutSyncPlan plan{};
+    if (slots.empty() || target_idx < 0 || (size_t)target_idx >= slots.size() || !std::isfinite(pos_x) ||
+        !std::isfinite(pos_y) || !std::isfinite(pos_z))
+        return plan;
+
+    int prev_idx = -1;
+    size_t self_count = 0;
+    for (size_t i = 0; i < slots.size(); i++) {
+        if (slots[i].is_self) {
+            if (prev_idx < 0)
+                prev_idx = (int)i;
+            self_count++;
+        }
+    }
+
+    auto find_free = [&](int pref_idx, float rx, float ry, float rz, int exclude_idx) -> int {
+        auto is_open = [&](size_t i) {
+            return (int)i != exclude_idx && (!slots[i].occupied || slots[i].is_self);
+        };
+        if (pref_idx >= 0 && (size_t)pref_idx < slots.size() && is_open((size_t)pref_idx))
+            return pref_idx;
+        int best = -1;
+        float best_d2 = 1e30f;
+        for (size_t i = 0; i < slots.size(); i++) {
+            if (!is_open(i))
+                continue;
+            float dx = rx - slots[i].x, dy = ry - slots[i].y, dz = rz - slots[i].z;
+            float d2 = dx * dx + dy * dy + dz * dz;
+            if (std::isfinite(d2) && d2 < best_d2) {
+                best_d2 = d2;
+                best = (int)i;
+            }
+        }
+        if (best >= 0)
+            return best;
+        // Fallback: reuse a slot holding only a dead/stale non-live occupant.
+        for (size_t i = 0; i < slots.size(); i++) {
+            if ((int)i == exclude_idx || slots[i].is_live_other)
+                continue;
+            float dx = rx - slots[i].x, dy = ry - slots[i].y, dz = rz - slots[i].z;
+            float d2 = dx * dx + dy * dy + dz * dz;
+            if (std::isfinite(d2) && d2 < best_d2) {
+                best_d2 = d2;
+                best = (int)i;
+            }
+        }
+        return best;
+    };
+
+    const auto& dst = slots[(size_t)target_idx];
+    if (dst.is_self) {
+        plan.valid = true;
+        plan.tool_dst_idx = target_idx;
+        plan.clear_self_old = self_count > 1;
+        return plan;
+    }
+    if (!dst.occupied) {
+        plan.valid = true;
+        plan.clear_self_old = self_count > 0;
+        plan.tool_dst_idx = target_idx;
+        return plan;
+    }
+    if (!dst.is_live_other) {
+        plan.valid = true;
+        plan.clear_self_old = self_count > 0;
+        plan.clear_stale_occupant = true;
+        plan.tool_dst_idx = target_idx;
+        return plan;
+    }
+    if (!dst.other_dragged) {
+        int reloc = find_free(prev_idx, dst.x, dst.y, dst.z, target_idx);
+        if (reloc < 0)
+            return plan; // layout full: refuse to evict another live tool
+        plan.valid = true;
+        plan.clear_self_old = self_count > 0;
+        plan.relocate_other_from = target_idx;
+        plan.relocate_other_to = reloc;
+        plan.tool_dst_idx = target_idx;
+        return plan;
+    }
+    // Target slot holds a live tool currently being dragged: never touch it; place incoming tool in a free slot.
+    int alt = find_free(prev_idx, pos_x, pos_y, pos_z, target_idx);
+    if (alt < 0)
+        return plan;
+    plan.valid = true;
+    plan.clear_self_old = self_count > 0;
+    plan.tool_dst_idx = alt;
+    return plan;
+}
+
+// Pass 3 TC-13: Compute a tangent-plane point `radius_m` away from village center (cx, cy, cz) on a spherical planet.
+inline void village_surface_offset_point(float cx, float cy, float cz, int slot_idx, float radius_m, float& ox,
+                                         float& oy, float& oz)
+{
+    ox = cx;
+    oy = cy;
+    oz = cz;
+    float r = std::sqrt(cx * cx + cy * cy + cz * cz);
+    if (!std::isfinite(r) || r < 1.0f || !std::isfinite(radius_m))
+        return;
+    float nx = cx / r, ny = cy / r, nz = cz / r;
+    float rx = (std::fabs(ny) < 0.9f) ? 0.0f : 1.0f;
+    float ry = (std::fabs(ny) < 0.9f) ? 1.0f : 0.0f;
+    float rz = 0.0f;
+    float e1x = ny * rz - nz * ry;
+    float e1y = nz * rx - nx * rz;
+    float e1z = nx * ry - ny * rx;
+    float e1l = std::sqrt(e1x * e1x + e1y * e1y + e1z * e1z);
+    if (e1l > 1e-4f) {
+        e1x /= e1l;
+        e1y /= e1l;
+        e1z /= e1l;
+    }
+    float e2x = ny * e1z - nz * e1y;
+    float e2y = nz * e1x - nx * e1z;
+    float e2z = nx * e1y - ny * e1x;
+    float ang = 1.5707963f * (float)(slot_idx & 3) + 0.4f;
+    float cs = std::cos(ang) * radius_m, sn = std::sin(ang) * radius_m;
+    ox = cx + e1x * cs + e2x * sn;
+    oy = cy + e1y * cs + e2y * sn;
+    oz = cz + e1z * cs + e2z * sn;
+}
+
+// Pass 3 TC-12: Drain a departing player's Beastmaster animal & chief refs into deferred unenchant queues without
+// calling any native game functions (pure mod state, safe in PLAYER_STATE and kPlayerLeave hooks).
+template <class AnimalRef, class TribeRef, class PendingItem>
+inline bool drain_beastmaster_leave_refs(std::vector<AnimalRef>& animals, AnimalRef& chief, const TribeRef& tribe,
+                                         std::vector<PendingItem>& pending_animals,
+                                         std::vector<AnimalRef>& pending_chiefs)
+{
+    bool moved = false;
+    for (const auto& a : animals) {
+        if (a.p) {
+            pending_animals.push_back({a, tribe});
+            moved = true;
+        }
+    }
+    if (chief.p) {
+        pending_chiefs.push_back(chief);
+        moved = true;
+    }
+    animals.clear();
+    chief = AnimalRef{};
+    return moved;
+}
+
 // Pass 2 #278 P0 #2: Guard temporary cTribe::mpLeader (+0x11C) swaps against dead/KO/death-BT citizens and balance
 // EA::AutoRefCount AddRef/Release even if cTribe::SetLeader(nullptr) or SetLeader(other) ran inside the scope.
 constexpr uint32_t kBtNodeCitizenDeath = 0x04861814u;
@@ -2246,7 +2417,8 @@ inline bool should_swap_together_chief_in_bt(bool ac_together, bool rivals_on, b
 
 struct LeaderSwapRestorePlan {
     bool write_prev = false;   // restore slot = prev (transfers guard's owned ref on prev back to slot)
-    bool release_prev = false; // slot changed permanently; release guard's owned ref on prev
+    bool write_null = false;   // clear slot = nullptr (prev died/was removed while swapped out, Pass 3 TC-06)
+    bool release_prev = false; // slot changed permanently or prev became invalid; release guard's owned ref on prev
     bool release_next = false; // slot still held next; release the extra AddRef guard placed on next
 };
 
@@ -2255,6 +2427,14 @@ inline LeaderSwapRestorePlan decide_leader_swap_restore(const void* prev, const 
 {
     LeaderSwapRestorePlan p{};
     if (cur == next) {
+        if (prev != nullptr && !prev_still_valid) {
+            // Pass 3 TC-06: cTribe::RemoveMember skips SetLeader(nullptr) when tribe+0x11C is swapped to next;
+            // never resurrect a dead/removed prev back into tribe+0x11C.
+            p.write_null = true;
+            p.release_prev = true;
+            p.release_next = (next != nullptr);
+            return p;
+        }
         p.write_prev = true;
         p.release_next = (next != nullptr);
         return p;

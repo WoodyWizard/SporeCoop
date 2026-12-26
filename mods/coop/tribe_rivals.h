@@ -62,6 +62,8 @@ void sync_player_food(uint8_t pid);
 // Host: called when a Guest (pid 1..7) triggers an NPC gift/Fireworks/SocialBand decay timer on npc_tribe.
 // Isolated from Host's native npc_tribe+0x2CC timer so Guest actions never penalize Host.
 void note_guest_gift_decay(uint8_t pid, void* npc_tribe, float duration_sec);
+// Pass 3 TC-07: Host cancels a Guest's isolated gift/Fireworks decay timer on a SocialBand win (EP1 0x00DA356B).
+void clear_guest_gift_decay(uint8_t pid, void* npc_tribe);
 
 // Pass 2 #320 P1 #4: Shared with civ_rivals's single hook on cRelationshipManager::CalculateRelationshipAbsolute
 // (EP1 0x00D05A60). Runs orig_fn with GetPlayerTribe() spoofed to a Rival Guest tribe when active in Tribe mode.

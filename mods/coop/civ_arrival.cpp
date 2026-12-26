@@ -31,6 +31,7 @@
 #include "coop_state.h"
 #include "civ.h"
 #include "civ_editors.h"
+#include "civ_logic.h"
 #include "civ_rivals.h"
 #include "designs.h"
 #include "host_busy.h"
@@ -729,6 +730,7 @@ static double g_guest_ufo_since = 0;
 static double g_guest_ufo_next = 0;
 static bool g_guest_ufo_orig_read = false;
 static bool g_guest_ufo_applied = false;
+static bool g_guest_ufo_in_rivals = false; // Pass 3 NET-13: latched while UFO override is active in Space Rivals
 static bool g_guest_ufo_saving = false;
 static bool g_guest_ufo_apply_queued = false;
 static bool g_guest_was_in_space = false;
@@ -765,6 +767,7 @@ static void guest_ufo_apply_task(void*)
     GuestUfoKey cur = read_empire_ufo(e);
     if (ufo_same(cur, g_pending_guest_ufo)) {
         g_guest_ufo_applied = true;
+        g_guest_ufo_in_rivals = g_guest_ufo_in_rivals || spaceext::rivals() || spacerivals::active();
         return;
     }
     if (!g_guest_ufo_orig_read) {
@@ -778,6 +781,7 @@ static void guest_ufo_apply_task(void*)
     else
         write_empire_ufo_raw(e, g_pending_guest_ufo);
     g_guest_ufo_applied = true;
+    g_guest_ufo_in_rivals = g_guest_ufo_in_rivals || spaceext::rivals() || spacerivals::active();
     g_guest_ufo_sets++;
     LOG("civ ship editor: applied guest spaceship %08X/%08X/%08X to cEmpire::mUFOKey (world's %08X, sets=%u, BUG-1531)",
         g_pending_guest_ufo.i, g_pending_guest_ufo.t, g_pending_guest_ufo.g, g_guest_ufo_orig.i, g_guest_ufo_sets);
@@ -830,11 +834,14 @@ static void guest_ufo_tick(double now)
         g_guest_ufo_orig = {};
         g_guest_ufo_orig_read = false;
         g_guest_ufo_applied = false;
+        g_guest_ufo_in_rivals = false;
         g_guest_adopt_after_editor = false;
     }
     if (g_guest_ufo_world == 0)
         g_guest_ufo_world = modes::current_world();
     const bool in_rivals = spaceext::rivals() || spacerivals::active();
+    if (in_rivals && g_guest_ufo_applied)
+        g_guest_ufo_in_rivals = true;
     // BUG-1768: restore persisted guest spaceship for this world after crash/restart rejoin in Space Together.
     if (!g_pending_guest_ufo.i && g_guest_ufo_world != 0 && g_guest_ufo_note_world != g_guest_ufo_world && !in_rivals) {
         uint32_t saved = creations::world_note(kGuestUfoNote, g_guest_ufo_world);
@@ -863,6 +870,7 @@ static void guest_ufo_tick(double now)
             ship_editor::is_persistable_guest_ufo(cur.i)) {
             g_pending_guest_ufo = cur;
             g_guest_ufo_applied = true;
+            g_guest_ufo_in_rivals = g_guest_ufo_in_rivals || in_rivals;
             g_guest_adopt_after_editor = false;
             if (g_guest_ufo_world != 0 && !in_rivals) {
                 creations::world_note_set(kGuestUfoNote, g_guest_ufo_world, cur.i);
@@ -877,12 +885,14 @@ static void guest_ufo_tick(double now)
         g_guest_adopt_after_editor = false;
         if (cur.i && ufo_same(cur, g_pending_guest_ufo)) {
             g_guest_ufo_applied = true;
+            g_guest_ufo_in_rivals = g_guest_ufo_in_rivals || in_rivals;
             return;
         }
         if (cur.i && ufo_same(cur, g_guest_ufo_orig) && g_pending_guest_ufo.i) {
             // Guest returned from Space editor with the original world ship selected: do not revert it.
             g_pending_guest_ufo = {};
             g_guest_ufo_applied = false;
+            g_guest_ufo_in_rivals = false;
             if (g_guest_ufo_world != 0 && !in_rivals)
                 creations::world_note_set(kGuestUfoNote, g_guest_ufo_world, 0);
             return;
@@ -894,6 +904,7 @@ static void guest_ufo_tick(double now)
         return; // let Space settle before refreshing the spacecraft model
     if (ufo_same(cur, g_pending_guest_ufo)) {
         g_guest_ufo_applied = true;
+        g_guest_ufo_in_rivals = g_guest_ufo_in_rivals || in_rivals;
         return;
     }
     // If our ship was already applied in this epoch and the game changed mUFOKey to a third key,
@@ -916,7 +927,7 @@ static void guest_ufo_tick(double now)
 static void guest_ufo_save_start()
 {
     if (!g_ship_fix || !g_guest_ufo_applied || !g_guest_ufo_orig.i || !g_pending_guest_ufo.i ||
-        spaceext::rivals() || spacerivals::active() || own_world::space_other())
+        g_guest_ufo_in_rivals || spaceext::rivals() || spacerivals::active() || own_world::space_other())
         return;
     // BUG-2005: Save & Quit / Editor-exit saves can run after mode_id() has already left kSpace.
     uint8_t* e = guest_player_empire();
@@ -1013,6 +1024,7 @@ void civ_ship_editor_result(const void* data)
         g_guest_ufo_orig = {};
         g_guest_ufo_orig_read = false;
         g_guest_ufo_applied = false;
+        g_guest_ufo_in_rivals = false;
         g_guest_ufo_epoch = 0;
         g_guest_ufo_note_world = 0;
         g_guest_in_space_editor = false;
@@ -1090,17 +1102,39 @@ static int c_civship(void*, int, const char* const*, SkOut* out)
     return 0;
 }
 
+// Pass 3 NET-13: Run native cEmpire::mUFOKey restore in a needs_game=true LIFECYCLE_HOOK at order -50
+// (before spacecoop.session at -40 clears spaceext::rivals() and before SESSION_STATE at 0), deferring outside
+// Present() via H->run_outside_frame except during EndPath::Unload.
+static void restore_guest_ufo_on_session_end(const lifecycle::Ctx& c)
+{
+    if (!civlogic::should_restore_guest_ufo_on_session_end(
+            g_guest_ufo_in_rivals, spaceext::rivals() || spacerivals::active(), own_world::space_other(),
+            g_guest_ufo_applied, g_guest_ufo_orig.i, g_pending_guest_ufo.i, game::mode_id() == modes::kSpace))
+        return;
+    GuestUfoKey expect = g_pending_guest_ufo;
+    GuestUfoKey orig = g_guest_ufo_orig;
+    uint32_t wepoch = game::world_epoch();
+    auto do_restore = [expect, orig, wepoch]() {
+        if (game::mode_id() != modes::kSpace || game::world_epoch() != wepoch)
+            return;
+        if (uint8_t* e = guest_player_empire(); e && ufo_same(read_empire_ufo(e), expect))
+            write_empire_ufo_raw(e, orig);
+    };
+    if (c.path == (uint8_t)EndPath::Unload || !H || !H->run_outside_frame)
+        do_restore();
+    else
+        H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
+                             new std::function<void()>(std::move(do_restore)));
+}
+LIFECYCLE_HOOK("civ.guest_ship_editor_restore", lifecycle::kSessionEnd, -50, restore_guest_ufo_on_session_end, true);
+
 static void ship_reset()
 {
-    if (!spaceext::rivals() && !spacerivals::active() && !own_world::space_other() && g_guest_ufo_applied &&
-        g_guest_ufo_orig.i && game::mode_id() == modes::kSpace) {
-        if (uint8_t* e = guest_player_empire(); e && ufo_same(read_empire_ufo(e), g_pending_guest_ufo))
-            write_empire_ufo_raw(e, g_guest_ufo_orig);
-    }
     g_pending_guest_ufo = {};
     g_guest_ufo_orig = {};
     g_guest_ufo_orig_read = false;
     g_guest_ufo_applied = false;
+    g_guest_ufo_in_rivals = false;
     g_guest_ufo_saving = false;
     g_guest_ufo_epoch = 0;
     g_guest_ufo_world = 0;
@@ -1112,7 +1146,10 @@ static void ship_reset()
     if (g_ship.phase != ship_editor::Phase::Open)
         g_ship_queued = false;
 }
-static size_t ship_held() { return (g_ship.held() || g_pending_guest_ufo.i) ? 1 : 0; }
+static size_t ship_held()
+{
+    return (g_ship.held() || g_pending_guest_ufo.i || g_guest_ufo_applied || g_guest_ufo_in_rivals) ? 1 : 0;
+}
 SESSION_STATE("civ.guest_ship_editor", &g_ship_fix, ship_reset, ship_held);
 
 void civ_arrival_init()

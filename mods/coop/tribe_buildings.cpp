@@ -143,6 +143,8 @@ static void clear_tool_layout_slot(void* tribe, void* tool)
     }
 }
 
+static bool tool_dragged(void* tool) { return skg::readable((const uint8_t*)tool + kToolDragOff, 1) && F<uint8_t>(tool, kToolDragOff) != 0; }
+
 static void sync_tool_layout_slot(void* tribe, void* tool, const net::Vec3& pos)
 {
     if (!tribe || !tool || !a_LayoutSlotSet || !std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z))
@@ -155,29 +157,133 @@ static void sync_tool_layout_slot(void* tribe, void* tool, const net::Vec3& pos)
     void* gd = game::cast(tool, 0x017F243Bu);
     if (!gd)
         gd = tool;
-    if (a_LayoutSlotRemove) {
+
+    int target_idx = -1;
+    float p[3] = {pos.x, pos.y, pos.z};
+    if (a_LayoutFindSlot) {
+        target_idx = thiscall<int>(a_LayoutFindSlot, layout, (const float*)p);
+    } else {
+        std::vector<tribe_logic::LayoutSlotPos> sps;
+        sps.reserve(count);
         for (size_t i = 0; i < count; i++) {
+            const float* c = (const float*)(beg + i * 24u + 0x0Cu);
+            sps.push_back({c[0], c[1], c[2]});
+        }
+        target_idx = tribe_logic::find_nearest_layout_slot(sps, pos.x, pos.y, pos.z);
+    }
+    if (target_idx < 0 || (size_t)target_idx >= count)
+        return;
+
+    auto live_tools = tribe_tools(tribe);
+    std::vector<std::pair<void*, void*>> live_pairs;
+    live_pairs.reserve(live_tools.size());
+    for (void* lt : live_tools) {
+        if (!lt)
+            continue;
+        void* lgd = game::cast(lt, 0x017F243Bu);
+        live_pairs.push_back({lt, lgd ? lgd : lt});
+    }
+
+    std::vector<tribe_logic::LayoutSlotState> slot_states(count);
+    std::vector<void*> slot_live_tools(count, nullptr);
+    for (size_t i = 0; i < count; i++) {
+        uint8_t* slot = beg + i * 24u;
+        const float* c = (const float*)(slot + 0x0Cu);
+        void* occ = F<void*>(slot, 4);
+        auto& st = slot_states[i];
+        st.x = c[0];
+        st.y = c[1];
+        st.z = c[2];
+        st.occupied = (occ != nullptr);
+        if (occ == gd || occ == tool) {
+            st.is_self = true;
+        } else if (occ != nullptr) {
+            for (const auto& [lt, lgd] : live_pairs) {
+                if (lt == tool || lgd == gd)
+                    continue;
+                if (occ == lt || occ == lgd) {
+                    st.is_live_other = true;
+                    st.other_dragged = tool_dragged(lt);
+                    slot_live_tools[i] = lt;
+                    break;
+                }
+            }
+        }
+    }
+
+    // Pass 3 TC-01: Plan slot relocation before mutating mToolLayout so no live tool is ever evicted/orphaned.
+    auto plan = tribe_logic::plan_tool_layout_sync(slot_states, target_idx, pos.x, pos.y, pos.z);
+    if (!plan.valid || plan.tool_dst_idx < 0 || (size_t)plan.tool_dst_idx >= count)
+        return;
+    if ((plan.clear_self_old || plan.clear_stale_occupant || plan.relocate_other_from >= 0) && !a_LayoutSlotRemove)
+        return;
+
+    if (plan.clear_self_old) {
+        for (size_t i = 0; i < count; i++) {
+            if ((int)i == plan.tool_dst_idx)
+                continue;
             uint8_t* slot = beg + i * 24u;
-            void* obj = F<void*>(slot, 4);
-            if (obj == gd || obj == tool)
+            void* occ = F<void*>(slot, 4);
+            if (occ == gd || occ == tool)
                 thiscall<void>(a_LayoutSlotRemove, slot);
         }
     }
-    int slot_idx = -1;
-    float p[3] = {pos.x, pos.y, pos.z};
-    if (a_LayoutFindSlot) {
-        slot_idx = thiscall<int>(a_LayoutFindSlot, layout, (const float*)p);
-    } else {
-        std::vector<tribe_logic::LayoutSlotPos> slots;
-        slots.reserve(count);
-        for (size_t i = 0; i < count; i++) {
-            const float* c = (const float*)(beg + i * 24u + 0x0Cu);
-            slots.push_back({c[0], c[1], c[2]});
+
+    if (plan.relocate_other_from >= 0 && plan.relocate_other_to >= 0 &&
+        (size_t)plan.relocate_other_from < count && (size_t)plan.relocate_other_to < count) {
+        uint8_t* src_slot = beg + (size_t)plan.relocate_other_from * 24u;
+        uint8_t* dst_slot = beg + (size_t)plan.relocate_other_to * 24u;
+        void* other_occ = F<void*>(src_slot, 4);
+        void* other_tool = slot_live_tools[(size_t)plan.relocate_other_from];
+        if (other_occ) {
+            if (F<void*>(dst_slot, 4) != nullptr)
+                thiscall<void>(a_LayoutSlotRemove, dst_slot);
+            thiscall<void>(a_LayoutSlotSet, dst_slot, other_occ); // AddRef before RemoveObject to preserve refcount
+            thiscall<void>(a_LayoutSlotRemove, src_slot);
+            const float* rc = (const float*)(dst_slot + 0x0Cu);
+            if (other_tool && std::isfinite(rc[0]) && std::isfinite(rc[1]) && std::isfinite(rc[2]))
+                game::set_object_position(other_tool, {rc[0], rc[1], rc[2]});
         }
-        slot_idx = tribe_logic::find_nearest_layout_slot(slots, pos.x, pos.y, pos.z);
+    } else if (plan.clear_stale_occupant) {
+        uint8_t* dst_slot = beg + (size_t)plan.tool_dst_idx * 24u;
+        if (F<void*>(dst_slot, 4) != nullptr)
+            thiscall<void>(a_LayoutSlotRemove, dst_slot);
     }
-    if (slot_idx >= 0 && (size_t)slot_idx < count)
-        thiscall<void>(a_LayoutSlotSet, beg + (size_t)slot_idx * 24u, gd);
+
+    uint8_t* dst_slot = beg + (size_t)plan.tool_dst_idx * 24u;
+    void* cur_occ = F<void*>(dst_slot, 4);
+    if (cur_occ != gd && cur_occ != tool) {
+        if (cur_occ != nullptr) {
+            if (!a_LayoutSlotRemove)
+                return;
+            thiscall<void>(a_LayoutSlotRemove, dst_slot);
+        }
+        thiscall<void>(a_LayoutSlotSet, dst_slot, gd);
+    }
+    if (plan.tool_dst_idx != target_idx) {
+        const float* dc = (const float*)(dst_slot + 0x0Cu);
+        if (std::isfinite(dc[0]) && std::isfinite(dc[1]) && std::isfinite(dc[2]))
+            game::set_object_position(tool, {dc[0], dc[1], dc[2]});
+    }
+}
+
+bool sync_tool_layout_for(void* tool, const net::Vec3& pos)
+{
+    if (!tool || !std::isfinite(pos.x) || !std::isfinite(pos.y) || !std::isfinite(pos.z))
+        return false;
+    if (!game::set_object_position(tool, pos))
+        return false;
+    void* owner_tribe = nullptr;
+    if (skg::readable((const uint8_t*)tool + 0x1F8, 4)) {
+        void* cand = F<void*>(tool, 0x1F8);
+        if (cand && game::listed(cand, kTribeNoun))
+            owner_tribe = cand;
+    }
+    if (!owner_tribe && g_ok)
+        owner_tribe = player_tribe();
+    if (owner_tribe)
+        sync_tool_layout_slot(owner_tribe, tool, pos);
+    return true;
 }
 
 void* make_player_tool(int type, const net::Vec3& pos)
@@ -223,7 +329,6 @@ std::vector<void*> tribe_tools(void* t)
             v.push_back(*it);
     return v;
 }
-static bool tool_dragged(void* tool) { return F<uint8_t>(tool, kToolDragOff) != 0; }
 void* g_test_dragged; // tests: the tool `coop.tribe buy` drags
 
 // this game's tribe of the host's index i (the host: its own list; a guest: the mapping of the last tribe state)
@@ -583,7 +688,20 @@ LIFECYCLE_STATE(
         for (double& t : g_move_tool_rx_at)
             t = 0.0;
     },
-    []() -> size_t { return 0; });
+    []() -> size_t {
+        size_t n = 0;
+        if (g_last_rotate_tx > -9.0)
+            n++;
+        if (g_last_rotate_pos.x != 0.f || g_last_rotate_pos.y != 0.f || g_last_rotate_pos.z != 0.f)
+            n++;
+        if (g_last_rotate_rot.x != 0.f || g_last_rotate_rot.y != 0.f || g_last_rotate_rot.z != 0.f ||
+            g_last_rotate_rot.w != 1.f)
+            n++;
+        for (double t : g_move_tool_rx_at)
+            if (t != 0.0)
+                n++;
+        return n;
+    });
 
 static void host_broadcast_tool_pose(void* tribe, int kind, const net::Vec3& old_pos, const net::Vec3& new_pos,
                                      const net::Quat& rot, uint8_t skip_pid = 0xFF, bool reliable = true)
@@ -650,18 +768,53 @@ void on_tool_pose_msg(net::Reader& r)
         tool_set_pose(best_tool, new_pos, rot);
 }
 
-static void* planner_held_tool(void* editor)
+static void* planner_tool_at(void* editor, uintptr_t off)
 {
-    if (!editor || !skg::readable((const uint8_t*)editor + 0xC4, 4))
+    if (!editor || !skg::readable((const uint8_t*)editor + off, 4))
         return nullptr;
-    void* spatial = F<void*>(editor, 0xC4);
+    void* spatial = F<void*>(editor, off);
     if (!vtable_ok(spatial, 0xBC))
         return nullptr;
     void* gd = vcall<void*>(spatial, 0xB8 / 4, (uint32_t)0x0116D858u); // kTribeToolTypeId
     return (gd && game::listed(gd, kToolNoun) && skg::readable(gd, 0x1FC)) ? gd : nullptr;
 }
 
-static void relay_or_broadcast_tool_move(void* tool, const net::Vec3& old_pos, bool reliable = true)
+static void* planner_held_tool(void* editor) { return planner_tool_at(editor, 0xC4); }
+
+static bool find_tool_layout_slot_center(void* tribe, void* tool, int preferred_slot, net::Vec3& out_pos)
+{
+    uint8_t* layout = nullptr;
+    uint8_t* beg = nullptr;
+    size_t count = 0;
+    if (!tribe || !tool || !read_tribe_layout_slots(tribe, layout, beg, count))
+        return false;
+    void* gd = game::cast(tool, 0x017F243Bu);
+    if (!gd)
+        gd = tool;
+    auto try_slot = [&](size_t idx) -> bool {
+        if (idx >= count)
+            return false;
+        uint8_t* slot = beg + idx * 24u;
+        void* occ = F<void*>(slot, 4);
+        if (occ != gd && occ != tool)
+            return false;
+        const float* c = (const float*)(slot + 0x0Cu);
+        if (!std::isfinite(c[0]) || !std::isfinite(c[1]) || !std::isfinite(c[2]))
+            return false;
+        out_pos = {c[0], c[1], c[2]};
+        return true;
+    };
+    if (preferred_slot >= 0 && try_slot((size_t)preferred_slot))
+        return true;
+    for (size_t i = 0; i < count; i++) {
+        if (try_slot(i))
+            return true;
+    }
+    return false;
+}
+
+static void relay_or_broadcast_tool_move_pose(void* tool, const net::Vec3& old_pos, const net::Vec3& new_pos,
+                                              const net::Quat& rot, bool reliable = true)
 {
     if (!active() || game::mode_id() != modes::kTribe || !tool || !game::listed(tool, kToolNoun))
         return;
@@ -669,9 +822,8 @@ static void relay_or_broadcast_tool_move(void* tool, const net::Vec3& old_pos, b
     int kind = tool_type(tool);
     if (!tt || !tribe_logic::valid_tribe_tool_kind(kind))
         return;
-    net::Vec3 new_pos;
-    net::Quat rot;
-    if (!tool_get_pose(tool, new_pos, rot))
+    if (!std::isfinite(new_pos.x) || !std::isfinite(new_pos.y) || !std::isfinite(new_pos.z) ||
+        !std::isfinite(rot.x) || !std::isfinite(rot.y) || !std::isfinite(rot.z) || !std::isfinite(rot.w))
         return;
     if (is_host()) {
         host_broadcast_tool_pose(tt, kind, old_pos, new_pos, rot, 0xFF, reliable);
@@ -699,19 +851,52 @@ static void relay_or_broadcast_tool_move(void* tool, const net::Vec3& old_pos, b
     }
 }
 
+static void relay_or_broadcast_tool_move(void* tool, const net::Vec3& old_pos, bool reliable = true)
+{
+    if (!active() || game::mode_id() != modes::kTribe || !tool || !game::listed(tool, kToolNoun))
+        return;
+    net::Vec3 new_pos;
+    net::Quat rot;
+    if (!tool_get_pose(tool, new_pos, rot))
+        return;
+    relay_or_broadcast_tool_move_pose(tool, old_pos, new_pos, rot, reliable);
+}
+
 using CommunityEditorDrop_t = int(SK_THISCALL*)(void*, int, int);
 static CommunityEditorDrop_t o_CommunityEditorDrop = nullptr;
 static int SK_THISCALL h_CommunityEditorDrop(void* editor, int a1, int a2)
 {
     pause_guard::ScopedPlannerOp op;
-    void* tool = (active() && game::mode_id() == modes::kTribe) ? planner_held_tool(editor) : nullptr;
+    const bool in_tribe = active() && game::mode_id() == modes::kTribe;
+    void* tool = in_tribe ? planner_held_tool(editor) : nullptr;
     uint32_t ser = tool ? game::object_serial(tool) : 0;
     net::Vec3 old_pos{};
     net::Quat old_rot{};
     bool had = tool && tool_get_pose(tool, old_pos, old_rot);
+    // Pass 3 TC-01: Snapshot mpSwapObject (editor+0xC8) and mSlotIndex (editor+0xF8) before EndObjectPlacement
+    // clears mpSwapObject and starts animating it into mSlots[orig_slot] via mAnimatedObjectMap (EP1 0x00D11302).
+    void* swap_tool = in_tribe ? planner_tool_at(editor, 0xC8) : nullptr;
+    if (swap_tool == tool)
+        swap_tool = nullptr;
+    uint32_t swap_ser = swap_tool ? game::object_serial(swap_tool) : 0;
+    net::Vec3 swap_old_pos{};
+    net::Quat swap_old_rot{};
+    bool had_swap = swap_tool && tool_get_pose(swap_tool, swap_old_pos, swap_old_rot);
+    int orig_slot = (in_tribe && editor && skg::readable((const uint8_t*)editor + 0xF8, 4)) ? F<int>(editor, 0xF8) : -1;
     int res = o_CommunityEditorDrop(editor, a1, a2);
     if (had && game::alive(game::LiveRef{tool, ser, kToolNoun}))
         relay_or_broadcast_tool_move(tool, old_pos, true);
+    if (had_swap && game::alive(game::LiveRef{swap_tool, swap_ser, kToolNoun})) {
+        void* swap_tribe = F<void*>(swap_tool, 0x1F8);
+        net::Vec3 cur_swap_pos{};
+        net::Quat swap_rot = swap_old_rot;
+        (void)tool_get_pose(swap_tool, cur_swap_pos, swap_rot);
+        net::Vec3 dst_pos{};
+        if (find_tool_layout_slot_center(swap_tribe, swap_tool, orig_slot, dst_pos) &&
+            net::dist(swap_old_pos, dst_pos) > 0.05f) {
+            relay_or_broadcast_tool_move_pose(swap_tool, swap_old_pos, dst_pos, swap_rot, true);
+        }
+    }
     return res;
 }
 

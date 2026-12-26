@@ -1801,6 +1801,116 @@ static void pass2_tribe_audit_fixes()
     }
 }
 
+static void pass3_tribe_audit_fixes()
+{
+    using namespace tribe_logic;
+
+    // Pass 3 TC-01: plan_tool_layout_sync never evicts/orphans live tools and skips dragged occupants.
+    {
+        // Village Planner swap: self in slot 0 moves into slot 1 held by live undragged other -> other relocates to slot 0.
+        std::vector<LayoutSlotState> swap_slots = {
+            {0.f, 0.f, 0.f, true, true, false, false},
+            {10.f, 0.f, 0.f, true, false, true, false},
+            {20.f, 0.f, 0.f, false, false, false, false},
+        };
+        auto p_swap = plan_tool_layout_sync(swap_slots, 1, 10.f, 0.f, 0.f);
+        CHECK(p_swap.valid && p_swap.clear_self_old && p_swap.tool_dst_idx == 1 &&
+              p_swap.relocate_other_from == 1 && p_swap.relocate_other_to == 0);
+
+        // New tool (no prior slot) collides with live undragged other in slot 1 -> other relocates to nearest free slot (2).
+        std::vector<LayoutSlotState> col_slots = {
+            {-50.f, 0.f, 0.f, false, false, false, false},
+            {10.f, 0.f, 0.f, true, false, true, false},
+            {14.f, 0.f, 0.f, false, false, false, false},
+        };
+        auto p_col = plan_tool_layout_sync(col_slots, 1, 10.f, 0.f, 0.f);
+        CHECK(p_col.valid && !p_col.clear_self_old && p_col.tool_dst_idx == 1 &&
+              p_col.relocate_other_from == 1 && p_col.relocate_other_to == 2);
+
+        // Target slot holds a live DRAGGED tool -> never touch/relocate it; place incoming tool in free slot.
+        std::vector<LayoutSlotState> drag_slots = {
+            {0.f, 0.f, 0.f, true, true, false, false},
+            {10.f, 0.f, 0.f, true, false, true, true},
+            {12.f, 0.f, 0.f, false, false, false, false},
+        };
+        auto p_drag = plan_tool_layout_sync(drag_slots, 1, 10.f, 0.f, 0.f);
+        CHECK(p_drag.valid && p_drag.relocate_other_from == -1 && p_drag.relocate_other_to == -1 &&
+              p_drag.tool_dst_idx == 0);
+
+        // Completely full layout (all slots held by live other tools) -> refuse rather than evict.
+        std::vector<LayoutSlotState> full_slots = {
+            {0.f, 0.f, 0.f, true, false, true, false},
+            {10.f, 0.f, 0.f, true, false, true, false},
+        };
+        auto p_full = plan_tool_layout_sync(full_slots, 1, 10.f, 0.f, 0.f);
+        CHECK(!p_full.valid);
+
+        // Stale non-live occupant -> cleared cleanly and slot assigned to incoming tool.
+        std::vector<LayoutSlotState> stale_slots = {
+            {0.f, 0.f, 0.f, true, false, false, false},
+            {10.f, 0.f, 0.f, false, false, false, false},
+        };
+        auto p_stale = plan_tool_layout_sync(stale_slots, 0, 0.f, 0.f, 0.f);
+        CHECK(p_stale.valid && p_stale.clear_stale_occupant && p_stale.tool_dst_idx == 0 &&
+              p_stale.relocate_other_from == -1);
+    }
+
+    // Pass 3 TC-06: decide_leader_swap_restore writes nullptr and releases prev+next when cur==next & !prev_still_valid.
+    {
+        int a = 1, b = 2;
+        auto p_dead = decide_leader_swap_restore(&a, &b, &b, false);
+        CHECK(!p_dead.write_prev && p_dead.write_null && p_dead.release_prev && p_dead.release_next);
+        auto p_dead_null_next = decide_leader_swap_restore(&a, nullptr, nullptr, false);
+        CHECK(!p_dead_null_next.write_prev && p_dead_null_next.write_null && p_dead_null_next.release_prev &&
+              !p_dead_null_next.release_next);
+        auto p_alive = decide_leader_swap_restore(&a, &b, &b, true);
+        CHECK(p_alive.write_prev && !p_alive.write_null && !p_alive.release_prev && p_alive.release_next);
+    }
+
+    // Pass 3 TC-10: Wild-animal food raid EventLog alert (0xE2DEF8B4) is whitelisted for tribe event relay.
+    {
+        CHECK(is_relayed_tribe_event(kTribeEventGroup, 0xE2DEF8B4u));
+        CHECK(is_relayed_tribe_event(kTribeEventGroup, 0x166B09F6u));
+        CHECK(!is_relayed_tribe_event(0x11111111u, 0xE2DEF8B4u));
+    }
+
+    // Pass 3 TC-12: Pure mod-state Beastmaster drain on kPlayerLeave preserves animals + chief refs for deferred unenchant.
+    {
+        struct FakeRef {
+            void* p = nullptr;
+            uint32_t s = 0;
+        };
+        struct FakePending {
+            FakeRef animal;
+            FakeRef tribe;
+        };
+        int a1 = 1, a2 = 2, ch = 3, tr = 4;
+        std::vector<FakeRef> animals = {{&a1, 10}, {nullptr, 0}, {&a2, 11}};
+        FakeRef chief = {&ch, 12};
+        FakeRef tribe = {&tr, 13};
+        std::vector<FakePending> pending_a;
+        std::vector<FakeRef> pending_c;
+        CHECK(drain_beastmaster_leave_refs(animals, chief, tribe, pending_a, pending_c));
+        CHECK(animals.empty() && chief.p == nullptr);
+        CHECK(pending_a.size() == 2u && pending_a[0].animal.p == &a1 && pending_a[1].animal.p == &a2 &&
+              pending_a[0].tribe.p == &tr);
+        CHECK(pending_c.size() == 1u && pending_c[0].p == &ch);
+        CHECK(!drain_beastmaster_leave_refs(animals, chief, tribe, pending_a, pending_c));
+    }
+
+    // Pass 3 TC-13: Fallback chieftain spawn point sits ~6m on tangent plane from village center (never at (0,0,0)).
+    {
+        float ox = 0.f, oy = 0.f, oz = 0.f;
+        village_surface_offset_point(500.f, 0.f, 0.f, 0, 6.0f, ox, oy, oz);
+        float d = std::sqrt((ox - 500.f) * (ox - 500.f) + oy * oy + oz * oz);
+        CHECK(std::isfinite(ox) && std::isfinite(oy) && std::isfinite(oz) && std::fabs(d - 6.0f) < 0.05f);
+        // Near planet pole (|ny| >= 0.9) uses alternate reference axis without NaN.
+        village_surface_offset_point(0.f, 500.f, 0.f, 1, 6.0f, ox, oy, oz);
+        float dp = std::sqrt(ox * ox + (oy - 500.f) * (oy - 500.f) + oz * oz);
+        CHECK(std::isfinite(ox) && std::isfinite(oy) && std::isfinite(oz) && std::fabs(dp - 6.0f) < 0.05f);
+    }
+}
+
 int main(int argc, char** argv)
 {
     g_nofix = argc > 1 && !strcmp(argv[1], "--nofix");
@@ -1835,6 +1945,7 @@ int main(int argc, char** argv)
     wave1_tribe_p0_fixes();
     wave2_tribe_fixes();
     pass2_tribe_audit_fixes();
+    pass3_tribe_audit_fixes();
     if (g_fail) {
         printf("tribe_tests: %d FAILED\n", g_fail);
         return 1;

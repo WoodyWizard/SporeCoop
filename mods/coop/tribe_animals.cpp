@@ -169,12 +169,35 @@ LIFECYCLE_STATE(
                g_pending_fish_tasks.size() + bm_n;
     });
 
+static void flush_bm_unenchant_task(void*);
+
+// Pass 3 TC-12: Pure mod-state drain of a departing player's active Beastmaster animals & chief aura VFX into
+// deferred unenchant queues (zero native calls, safe in PLAYER_STATE inside g_sess.update()).
+static void drain_beastmaster_state_pure(uint8_t id)
+{
+    if (id >= 8)
+        return;
+    auto& bm = g_beastmaster[id];
+    (void)tribe_logic::drain_beastmaster_leave_refs(bm.animals, bm.chief, bm.tribe, g_pending_bm_unenchant,
+                                                    g_pending_bm_chief_fx);
+    bm = BeastmasterState{};
+}
+
+LIFECYCLE_HOOK(
+    "tribe.beastmaster_leave", lifecycle::kPlayerLeave, -10,
+    [](const lifecycle::Ctx& c) {
+        drain_beastmaster_state_pure(c.player);
+        if (is_host() && H && !g_bm_unenchant_queued &&
+            (!g_pending_bm_unenchant.empty() || !g_pending_bm_chief_fx.empty())) {
+            g_bm_unenchant_queued = true;
+            H->run_outside_frame(flush_bm_unenchant_task, nullptr);
+        }
+    },
+    true);
+
 PLAYER_STATE(
     "tribe.beastmaster",
-    [](uint8_t id) {
-        if (id < 8)
-            g_beastmaster[id] = BeastmasterState{};
-    },
+    [](uint8_t id) { drain_beastmaster_state_pure(id); },
     [](uint8_t id) -> size_t {
         if (id >= 8)
             return 0;
@@ -1176,7 +1199,6 @@ void beastmaster_host_tick(double now)
         if (!ldr || !game::listed(ldr, kMemberNoun) || game::is_dead(ldr))
             clear_host_tribe_ui_beastmaster();
     }
-    bool queued_any = false;
     for (size_t owner = 1; owner < 8; owner++) {
         auto& bm = g_beastmaster[owner];
         if (bm.animals.empty() && bm.expires_at <= 0.0)
@@ -1192,11 +1214,9 @@ void beastmaster_host_tick(double now)
             if (game::alive(bm.chief))
                 g_pending_bm_chief_fx.push_back(bm.chief);
             bm = BeastmasterState{};
-            queued_any = true;
         }
     }
-    if (queued_any && H && !g_bm_unenchant_queued &&
-        (!g_pending_bm_unenchant.empty() || !g_pending_bm_chief_fx.empty())) {
+    if (H && !g_bm_unenchant_queued && (!g_pending_bm_unenchant.empty() || !g_pending_bm_chief_fx.empty())) {
         g_bm_unenchant_queued = true;
         H->run_outside_frame(flush_bm_unenchant_task, nullptr);
     }

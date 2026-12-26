@@ -336,6 +336,36 @@ struct PendingRivalsSpecies {
 static std::vector<PendingRivalsSpecies> g_pending_rivals_species;
 static bool g_rivals_species_queued = false;
 static AwayFoodBudget g_away_food_budget;
+// Pass 3 TC-09: Deferred outside-Present() queues and dedup flags for Tribe Rivals world mutations.
+enum class HostDeferredKind : uint8_t { BuyMember = 0, SellTool = 1, FoodDelta = 2, Gift = 3, RaidFood = 4 };
+struct PendingHostFactionOp {
+    HostDeferredKind kind = HostDeferredKind::BuyMember;
+    uint8_t from = 0;
+    uint8_t to = 0;
+    GiftKind gift_kind = GiftKind::Food;
+    int32_t value = 0;
+    double at = 0.0;
+    bool away_grace = false;
+    uint32_t epoch = 0;
+};
+struct PendingGuestFoodTotal {
+    bool pending = false;
+    int32_t value = 0;
+    uint32_t tools_mask = 0;
+    uint32_t epoch = 0;
+};
+static std::vector<PendingHostFactionOp> g_pending_host_faction_ops;
+static bool g_host_faction_ops_queued = false;
+static PendingGuestFoodTotal g_pending_guest_food_total;
+static bool g_guest_food_total_queued = false;
+static bool g_host_away_drain_queued = false;
+static uint32_t g_host_away_drain_epoch = 0;
+static bool g_host_wipe_queued = false;
+static uint32_t g_host_wipe_epoch = 0;
+static bool g_host_unlock_advance_queued = false;
+static bool g_host_unlock_advance_pending = false;
+static uint32_t g_host_unlock_advance_epoch = 0;
+
 LIFECYCLE_STATE(
     "tribe_rivals.tool_ui_unlocks", lifecycle::kSession | lifecycle::kWorld, nullptr,
     [] {
@@ -344,8 +374,25 @@ LIFECYCLE_STATE(
         g_pending_rivals_species.clear();
         g_rivals_species_queued = false;
         g_away_food_budget.clear();
+        g_pending_host_faction_ops.clear();
+        g_host_faction_ops_queued = false;
+        g_pending_guest_food_total = PendingGuestFoodTotal{};
+        g_guest_food_total_queued = false;
+        g_host_away_drain_queued = false;
+        g_host_away_drain_epoch = 0;
+        g_host_wipe_queued = false;
+        g_host_wipe_epoch = 0;
+        g_host_unlock_advance_queued = false;
+        g_host_unlock_advance_pending = false;
+        g_host_unlock_advance_epoch = 0;
     },
-    []() -> size_t { return g_pending_tool_ui_unlocks.size() + g_pending_rivals_species.size(); });
+    []() -> size_t {
+        return g_pending_tool_ui_unlocks.size() + g_pending_rivals_species.size() + g_pending_host_faction_ops.size() +
+               (g_pending_guest_food_total.pending ? 1u : 0u) + (g_host_faction_ops_queued ? 1u : 0u) +
+               (g_guest_food_total_queued ? 1u : 0u) + (g_host_away_drain_queued ? 1u : 0u) +
+               (g_host_wipe_queued ? 1u : 0u) + (g_host_unlock_advance_queued ? 1u : 0u) +
+               (g_host_unlock_advance_pending ? 1u : 0u);
+    });
 
 static void flush_tool_ui_unlocks_task(void*)
 {
@@ -696,6 +743,15 @@ void note_guest_gift_decay(uint8_t pid, void* npc_tribe, float duration_sec)
     uint32_t np = tribe_pol(npc_tribe);
     if (np)
         g_guest_gift_decay.arm(pid, np, duration_sec);
+}
+
+void clear_guest_gift_decay(uint8_t pid, void* npc_tribe)
+{
+    if (!is_host() || !active() || !rivals::valid_player(pid) || pid == 0 || !npc_tribe)
+        return;
+    uint32_t np = tribe_pol(npc_tribe);
+    if (np)
+        g_guest_gift_decay.clear_pair(pid, np);
 }
 
 static bool has_recent_pvp_kill(uint8_t att, uint8_t vic, double now)
@@ -3116,7 +3172,7 @@ static std::string request_gift(uint8_t to, GiftKind kind, int32_t value)
 }
 
 // ---- R3 forced transition helper (unlocks host Tribe -> Civ advance button) ----
-static void host_unlock_stage_advance()
+static void host_unlock_stage_advance_now()
 {
     uintptr_t get_mm = H ? H->sym("App::IMessageManager::Get") : 0;
     void* nm = game::noun_manager();
@@ -3134,6 +3190,40 @@ static void host_unlock_stage_advance()
     vcall<void>(mm, 0x18 / 4, 0x5CC2589u, (void*)nullptr, (void*)nullptr, 0);
     if (H && M)
         H->log(M, SK_INFO, "tribe_rivals: unlocked Tribe->Civ advance button (R3 forced transition)");
+}
+
+static void host_unlock_stage_advance_task(void*)
+{
+    g_host_unlock_advance_queued = false;
+    if (!is_host() || !active() || game::mode_id() != modes::kTribe ||
+        game::stage_epoch(modes::kTribe) != g_host_unlock_advance_epoch)
+        return;
+    if (world::save_busy()) {
+        g_host_unlock_advance_pending = true;
+        return;
+    }
+    g_host_unlock_advance_pending = false;
+    host_unlock_stage_advance_now();
+}
+
+static void host_unlock_stage_advance()
+{
+    if (!is_host() || !active() || game::mode_id() != modes::kTribe)
+        return;
+    // Pass 3 TC-09: Defer ensure_live_player_leader() + MessageSend(0x5CC2589) outside Present().
+    if (world::save_busy()) {
+        g_host_unlock_advance_pending = true;
+        return;
+    }
+    if (H && H->run_outside_frame) {
+        if (g_host_unlock_advance_queued)
+            return;
+        g_host_unlock_advance_epoch = game::stage_epoch(modes::kTribe);
+        g_host_unlock_advance_queued = true;
+        H->run_outside_frame(host_unlock_stage_advance_task, nullptr);
+    } else {
+        host_unlock_stage_advance_now();
+    }
 }
 
 static bool host_in_editor_tribe_rivals();
@@ -3532,6 +3622,106 @@ static void host_drain_away_ops(double now)
     }
 }
 
+static void host_drain_away_ops_task(void*)
+{
+    g_host_away_drain_queued = false;
+    if (!is_host() || !active() || game::mode_id() != modes::kTribe ||
+        game::stage_epoch(modes::kTribe) != g_host_away_drain_epoch || world::save_busy() ||
+        world::cinematic_playing())
+        return;
+    host_drain_away_ops(H ? H->time_seconds() : 0.0);
+}
+
+static void queue_host_drain_away_ops(uint32_t ep)
+{
+    if (g_away_ops.empty() || g_host_away_drain_queued || !is_host() || !active() || world::save_busy() || !H)
+        return;
+    g_host_away_drain_epoch = ep;
+    g_host_away_drain_queued = true;
+    H->run_outside_frame(host_drain_away_ops_task, nullptr);
+}
+
+static void host_faction_ops_task(void*)
+{
+    g_host_faction_ops_queued = false;
+    if (g_pending_host_faction_ops.empty())
+        return;
+    if (!is_host() || !active() || game::mode_id() != modes::kTribe) {
+        g_pending_host_faction_ops.clear();
+        return;
+    }
+    if (world::save_busy() || world::cinematic_playing())
+        return; // keep queued until save/cinematic finishes; tick() will reschedule
+    uint32_t cur_ep = game::stage_epoch(modes::kTribe);
+    auto ops = std::move(g_pending_host_faction_ops);
+    g_pending_host_faction_ops.clear();
+    for (const auto& op : ops) {
+        if (op.epoch != cur_ep)
+            continue;
+        if (op.kind == HostDeferredKind::BuyMember)
+            handle_guest_baby(op.from, 0.f, 0.f, 0.f);
+        else if (op.kind == HostDeferredKind::SellTool && g_tribe_082_fix)
+            host_apply_sell_tool(op.from, op.value);
+        else if (op.kind == HostDeferredKind::FoodDelta)
+            host_apply_food_delta(op.from, op.value, op.at, op.away_grace);
+        else if (op.kind == HostDeferredKind::Gift)
+            (void)host_apply_gift(op.from, op.to, op.gift_kind, op.value);
+        else if (op.kind == HostDeferredKind::RaidFood)
+            host_try_war_food_raid(op.from, op.to, op.value);
+    }
+}
+
+static void queue_host_faction_op(const PendingHostFactionOp& op)
+{
+    if (g_pending_host_faction_ops.size() >= 64)
+        g_pending_host_faction_ops.erase(g_pending_host_faction_ops.begin());
+    g_pending_host_faction_ops.push_back(op);
+    if (H && H->run_outside_frame && !g_host_faction_ops_queued && !world::save_busy() && !world::cinematic_playing()) {
+        g_host_faction_ops_queued = true;
+        H->run_outside_frame(host_faction_ops_task, nullptr);
+    } else if (!H || !H->run_outside_frame) {
+        host_faction_ops_task(nullptr);
+    }
+}
+
+static void guest_food_total_task(void*)
+{
+    g_guest_food_total_queued = false;
+    if (!g_pending_guest_food_total.pending)
+        return;
+    if (!is_guest() || !active() || game::mode_id() != modes::kTribe) {
+        g_pending_guest_food_total = PendingGuestFoodTotal{};
+        return;
+    }
+    if (world::save_busy())
+        return; // retry from tick() once save finishes
+    PendingGuestFoodTotal st = g_pending_guest_food_total;
+    g_pending_guest_food_total = PendingGuestFoodTotal{};
+    if (game::stage_epoch(modes::kTribe) != st.epoch)
+        return;
+    void* mt = tribe_of_player(my_id());
+    if (!mt)
+        return;
+    double now = H ? H->time_seconds() : 0.0;
+    g_guest_away_food.prune_pending(now);
+    if (!tribe::local_play() && !g_guest_away_food.was_away && now >= g_guest_away_food_hold_until)
+        tribe_set_food(mt, std::max<int32_t>(0, st.value - g_guest_away_food.pending_baby_food));
+    for (int k = kMinToolKind; k <= kMaxToolKind; k++)
+        if (st.tools_mask & (1u << k))
+            unlock_tool_local(k, mt);
+}
+
+static void queue_guest_food_total(int32_t value, uint32_t tools_mask)
+{
+    g_pending_guest_food_total = {true, value, tools_mask, game::stage_epoch(modes::kTribe)};
+    if (H && H->run_outside_frame && !g_guest_food_total_queued && !world::save_busy()) {
+        g_guest_food_total_queued = true;
+        H->run_outside_frame(guest_food_total_task, nullptr);
+    } else if (!H || !H->run_outside_frame) {
+        guest_food_total_task(nullptr);
+    }
+}
+
 static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
 {
     if (!g_rivals_tribe_fix)
@@ -3616,7 +3806,14 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
             op.value = m.value;
             host_queue_away_op_ex(op);
         } else {
-            host_apply_gift(from, m.to_pid, m.kind, m.value);
+            PendingHostFactionOp op{};
+            op.kind = HostDeferredKind::Gift;
+            op.from = from;
+            op.to = m.to_pid;
+            op.gift_kind = m.kind;
+            op.value = m.value;
+            op.epoch = game::stage_epoch(modes::kTribe);
+            queue_host_faction_op(op);
         }
         return;
     }
@@ -3639,7 +3836,13 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
             }
             g_last_raid_at[from] = now;
             int32_t want = std::max<int32_t>(1, std::min<int32_t>(10, (int32_t)std::lround(m.amount)));
-            host_try_war_food_raid(from, m.victim_pid, want);
+            PendingHostFactionOp op{};
+            op.kind = HostDeferredKind::RaidFood;
+            op.from = from;
+            op.to = m.victim_pid;
+            op.value = want;
+            op.epoch = game::stage_epoch(modes::kTribe);
+            queue_host_faction_op(op);
         } else if (is_guest() && from == 0 && m.kind == PvpHitKind::RaidFood) {
             g_raids_done++;
         }
@@ -3667,16 +3870,8 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
         if (!read_food_sync(r, m))
             return;
         if (is_guest() && from == 0 && m.op == CustomOp::FoodTotal && m.player_id == my_id()) {
-            void* mt = tribe_of_player(my_id());
-            if (mt) {
-                double now = H ? H->time_seconds() : 0.0;
-                g_guest_away_food.prune_pending(now);
-                if (!tribe::local_play() && !g_guest_away_food.was_away && now >= g_guest_away_food_hold_until)
-                    tribe_set_food(mt, std::max<int32_t>(0, m.value - g_guest_away_food.pending_baby_food));
-                for (int k = kMinToolKind; k <= kMaxToolKind; k++)
-                    if (m.tools_mask & (1u << k))
-                        unlock_tool_local(k, mt);
-            }
+            // Pass 3 TC-09: Defer tribe_set_food / unlock_tool_local outside Present() with coalescing.
+            queue_guest_food_total(m.value, m.tools_mask);
         } else if (is_guest() && from == 0 && m.op == CustomOp::Immunity && rivals::valid_player(m.player_id)) {
             double now = H ? H->time_seconds() : 0.0;
             bool was = is_player_immune(g_wipe[m.player_id], now);
@@ -3694,15 +3889,27 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
                 local_notice(who + i18n::tr(" has a PvP shield for ") + fmt_mmss((double)m.value));
             }
         } else if (is_host() && from != 0 && m.op == CustomOp::BuyMember) {
-            if (host_in_editor_tribe_rivals())
+            if (host_in_editor_tribe_rivals()) {
                 host_queue_away_op(from, m.op, m.value);
-            else
-                handle_guest_baby(from, 0.f, 0.f, 0.f);
+            } else {
+                PendingHostFactionOp op{};
+                op.kind = HostDeferredKind::BuyMember;
+                op.from = from;
+                op.value = m.value;
+                op.epoch = game::stage_epoch(modes::kTribe);
+                queue_host_faction_op(op);
+            }
         } else if (is_host() && from != 0 && m.op == CustomOp::SellTool && g_tribe_082_fix) {
-            if (host_in_editor_tribe_rivals())
+            if (host_in_editor_tribe_rivals()) {
                 host_queue_away_op(from, m.op, m.value);
-            else
-                host_apply_sell_tool(from, m.value);
+            } else {
+                PendingHostFactionOp op{};
+                op.kind = HostDeferredKind::SellTool;
+                op.from = from;
+                op.value = m.value;
+                op.epoch = game::stage_epoch(modes::kTribe);
+                queue_host_faction_op(op);
+            }
         } else if (is_host() && from != 0 && m.op == CustomOp::FoodDelta) {
             double now = H ? H->time_seconds() : 0.0;
             uint32_t cur_world = modes::current_world();
@@ -3713,10 +3920,24 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
                     g_host_away_food_world = cur_world;
                 host_queue_away_op(from, m.op, m.value);
             } else if (m.value < 0) {
-                host_apply_food_delta(from, m.value, now, false);
+                PendingHostFactionOp op{};
+                op.kind = HostDeferredKind::FoodDelta;
+                op.from = from;
+                op.value = m.value;
+                op.at = now;
+                op.away_grace = false;
+                op.epoch = game::stage_epoch(modes::kTribe);
+                queue_host_faction_op(op);
             } else if (now <= g_host_away_food_until &&
                        (!g_host_away_food_world || !cur_world || g_host_away_food_world == cur_world)) {
-                host_apply_food_delta(from, m.value, now, true);
+                PendingHostFactionOp op{};
+                op.kind = HostDeferredKind::FoodDelta;
+                op.from = from;
+                op.value = m.value;
+                op.at = now;
+                op.away_grace = true;
+                op.epoch = game::stage_epoch(modes::kTribe);
+                queue_host_faction_op(op);
             } else if (H && M) {
                 H->log(M, SK_WARN,
                        "tribe_rivals: rejected positive FoodDelta (%+d) from player %u outside editor/grace window (H13-2)",
@@ -5050,6 +5271,36 @@ static void reset_live_pointers_for_editor()
     g_last_rel_tx = 0.0;
     g_stage_entered_at = -1.0;
     g_stage_epoch = 0;
+    g_pending_host_faction_ops.clear();
+    g_host_faction_ops_queued = false;
+    g_pending_guest_food_total = PendingGuestFoodTotal{};
+    g_guest_food_total_queued = false;
+    g_host_away_drain_queued = false;
+    g_host_away_drain_epoch = 0;
+    g_host_wipe_queued = false;
+    g_host_wipe_epoch = 0;
+    g_host_unlock_advance_queued = false;
+    g_host_unlock_advance_pending = false;
+    g_host_unlock_advance_epoch = 0;
+}
+
+static void host_wipe_recovery_task(void*)
+{
+    g_host_wipe_queued = false;
+    if (!wipe_recovery_active() || !is_host() || !S || game::mode_id() != modes::kTribe ||
+        game::stage_epoch(modes::kTribe) != g_host_wipe_epoch || world::save_busy() || world::cinematic_playing())
+        return;
+    host_wipe_recovery_tick(H ? H->time_seconds() : 0.0);
+}
+
+static void queue_host_wipe_recovery(double now, uint32_t ep)
+{
+    if (!wipe_recovery_active() || !is_host() || !S || now - g_last_wipe_tick < 0.5 || g_host_wipe_queued ||
+        world::save_busy() || !H)
+        return;
+    g_host_wipe_epoch = ep;
+    g_host_wipe_queued = true;
+    H->run_outside_frame(host_wipe_recovery_task, nullptr);
 }
 
 static void reset_runtime(bool restore_game)
@@ -5122,6 +5373,17 @@ static void reset_runtime(bool restore_game)
     g_guest_away_food_hold_until = -100.0;
     g_stage_entered_at = -1.0;
     g_stage_epoch = 0;
+    g_pending_host_faction_ops.clear();
+    g_host_faction_ops_queued = false;
+    g_pending_guest_food_total = PendingGuestFoodTotal{};
+    g_guest_food_total_queued = false;
+    g_host_away_drain_queued = false;
+    g_host_away_drain_epoch = 0;
+    g_host_wipe_queued = false;
+    g_host_wipe_epoch = 0;
+    g_host_unlock_advance_queued = false;
+    g_host_unlock_advance_pending = false;
+    g_host_unlock_advance_epoch = 0;
     if (!in_editor_or_load_mode())
         g_away_ops.clear();
 }
@@ -5179,6 +5441,8 @@ LIFECYCLE_HOOK("tribe_rivals.leave", lifecycle::kPlayerLeave, -5,
                    g_last_sub_count[c.player] = 0;
                    g_sub_reached_at[c.player] = 1e18;
                    clear_slot_activity(c.player);
+                   std::erase_if(g_pending_host_faction_ops,
+                                 [pid = c.player](const PendingHostFactionOp& op) { return op.from == pid || op.to == pid; });
                    g_last_assign_tx = 0.0;
                },
                false);
@@ -5239,20 +5503,28 @@ void tick(double now)
         g_conquer_hint_owner = kNoOwner;
         if (now > g_host_away_food_until)
             g_away_food_budget.end_visit();
-        // BUG-1851: Gate tribe formation, species swaps, and pack-pet spawns on !cinematic + stage settle,
-        // and dispatch all D3D9/Simulator mutations outside Present() via H->run_outside_frame().
+        // BUG-1851 / Pass 3 TC-09: Gate tribe formation, species swaps, pack-pet spawns, away-op drain,
+        // and wipe recovery on settled && !save_busy(), dispatching all world mutations outside Present().
         if (settled) {
             // Observe deaths while the body is still listed, even if nobody raids immediately.
             if (!g_recent_pvp_targets.empty())
                 poll_pvp_kills(now);
             queue_host_ensure_assignments(now);
             queue_host_spawn_pack_pets(now);
+            if (!world::save_busy()) {
+                queue_host_drain_away_ops(ep);
+                queue_host_wipe_recovery(now, ep);
+                if (g_host_unlock_advance_pending && !g_host_unlock_advance_queued)
+                    host_unlock_stage_advance();
+                if (!g_pending_host_faction_ops.empty() && !g_host_faction_ops_queued && H) {
+                    g_host_faction_ops_queued = true;
+                    H->run_outside_frame(host_faction_ops_task, nullptr);
+                }
+            }
         }
-        host_drain_away_ops(now);
         host_deliver_creature_payouts();
         host_tribe_ai_and_peace_tick(now); // BUG-1580
         host_tick_guest_gift_decay(now);   // Pass 2 #278 P1 #5 + #311 Guardrail B
-        host_wipe_recovery_tick(now); // BUG-1571
         host_eval_tick(now);
         if (now - g_last_food_tx >= 0.5) {
             g_last_food_tx = now;
@@ -5268,6 +5540,10 @@ void tick(double now)
         // dispatching all world/camera/D3D9 mutations outside Present().
         if (settled && (!g_swapped || !g_camera_centered || tribe::player_tribe() != tribe_of_player(my_id())))
             queue_guest_perspective();
+        if (g_pending_guest_food_total.pending && !g_guest_food_total_queued && !world::save_busy() && H) {
+            g_guest_food_total_queued = true;
+            H->run_outside_frame(guest_food_total_task, nullptr);
+        }
         // Preserve guest's own tribe food delta accumulated while host was temporarily away/in editor (H5-1).
         bool away_now = tribe::local_play();
         if (void* mt = tribe_of_player(my_id())) {

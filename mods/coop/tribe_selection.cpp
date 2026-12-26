@@ -99,7 +99,9 @@ LIFECYCLE_STATE(
         g_shared_chief_notice_at = -1e9;
         g_shared_chief_noticed = false;
     },
-    []() -> size_t { return 0; });
+    []() -> size_t {
+        return (size_t)(g_shared_chief_notice_at > -1e8) + (size_t)(g_shared_chief_noticed ? 1u : 0u);
+    });
 
 bool can_share_chieftain(uint8_t me, uint8_t target_owner)
 {
