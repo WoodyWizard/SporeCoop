@@ -62,6 +62,26 @@ inline constexpr bool should_delegate_save_key_to_line(uint32_t inst, uint32_t t
     return false;
 }
 
+// BUG-1848 / BUG-0076: Decide whether Host's stored species-line creature should be restored for the current planet.
+// Allows restoring when worlds.ini has no record (even if global choices.ini from a prior run held 00000000),
+// but never overrides an explicit "none / world's own" choice made in this run or a starter-tier session reset.
+inline constexpr bool should_restore_world_creature(uint32_t inst, uint32_t local_world_rec, bool cur_from_host,
+                                                    uint32_t cur_inst, bool explicit_none, bool chosen,
+                                                    uint32_t choice_inst, bool session_reset)
+{
+    if (!inst)
+        return false;
+    if (local_world_rec != 0)
+        return false;
+    if (!cur_from_host && cur_inst != 0)
+        return false;
+    if (explicit_none && chosen && choice_inst == 0)
+        return false;
+    if (session_reset)
+        return false;
+    return true;
+}
+
 #ifndef CREATIONS_PORTABLE_ONLY
 enum Kind : uint8_t { kCreature = 0, kCell = 1, kUfo = 2, kKinds = 3 };
 // BUG-0469: every kind of model this game can be asked to build for the mod, not only a player's

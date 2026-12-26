@@ -64,6 +64,7 @@ std::string debug(const std::vector<std::string>& a)
         int k = a[1] == "cell" ? kCell : a[1] == "ufo" ? kUfo : kCreature;
         g_chosen[k] = false;
         g_choice[k] = {};
+        g_explicit_none[k] = false;
         if (find_paths())
             WritePrivateProfileStringW(L"creations", wide(kInfo[k].name).c_str(), nullptr, (g_dir + L"\\choices.ini").c_str());
         g_last_check = 0;

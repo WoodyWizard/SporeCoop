@@ -483,6 +483,16 @@ static void test_cell_creature_twins_and_wobj_helpers()
     CHECK(parts::should_clear_cell_carryover(0x01654C04u, 0x1111u, 0x1111u));  // kCiv
     CHECK(parts::should_clear_cell_carryover(0x01654C05u, 0x1111u, 0x1111u));  // kSpace
     CHECK(parts::should_clear_cell_carryover(0x01654C06u, 0x1111u, 0x1111u));  // kScenario
+
+    // BUG-1848 / BUG-0076: restore host-stored creature on clean rejoin, but never override explicit "none" in this run
+    // or an active starter-tier session reset.
+    CHECK(creations::should_restore_world_creature(0x290225CDu, 0u, true, 0x065CBE70u, false, true, 0u, false));
+    CHECK(creations::should_restore_world_creature(0x290225CDu, 0u, true, 0x065CBE70u, false, false, 0u, false));
+    CHECK(!creations::should_restore_world_creature(0u, 0u, true, 0x065CBE70u, false, false, 0u, false));
+    CHECK(!creations::should_restore_world_creature(0x290225CDu, 0x11111111u, true, 0x065CBE70u, false, false, 0u, false));
+    CHECK(!creations::should_restore_world_creature(0x290225CDu, 0u, false, 0x22222222u, false, false, 0u, false));
+    CHECK(!creations::should_restore_world_creature(0x290225CDu, 0u, true, 0x065CBE70u, true, true, 0u, false));
+    CHECK(!creations::should_restore_world_creature(0x290225CDu, 0u, true, 0x065CBE70u, false, true, 0u, true));
 }
 
 int main()

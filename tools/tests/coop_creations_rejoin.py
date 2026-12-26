@@ -29,7 +29,10 @@ def main():
             host.call(f'coop.fix {sw} off')
         print('  fix switches off on the host')
     # BUG-0345: a guest plays its own creature by default only in a world it played it in: choose it,
-    # then wait until the host has it (not the world's species it may have announced first)
+    # then wait until the host has it (not the world's species it may have announced first).
+    # BUG-1849: the test profile's newest creature can exceed Brain 0 starter budget, so lift the
+    # live tier guard on this test guest (matching tools/tests/own_creature.py) and restore at exit.
+    guest.call('coop.fix creations.live_swap_guard off')
     st0 = creations_state.save(guest)
     print('  guest profile before:', st0, '| chose', creations_state.choose_own(guest))
     w_av = field(host.call('coop.avatar')['out'], r'key=0x([0-9A-F]{8})')
@@ -84,6 +87,7 @@ def main():
     if without:
         for sw in ('core.creations_leave', 'core.id_reuse'):
             host.call(f'coop.fix {sw} on')
+    guest.call('coop.fix creations.live_swap_guard on')
     creations_state.restore(guest, st0)  # the profile as it was (BUG-0345)
     ck.faults(host=host, guest=guest)
     return ck.result()

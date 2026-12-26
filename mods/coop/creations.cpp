@@ -84,6 +84,7 @@ static uint32_t choice_epoch_now(int k)
     return game::stage_epoch(k == 1 ? modes::kCell : k == 2 ? modes::kSpace : modes::kCreature);
 }
 bool g_chosen[kKinds]; // the player chose (even "none")
+bool g_explicit_none[kKinds]; // player explicitly chose "none / world's own" in this run (do not clobber via kStored)
 static uint32_t g_replace_gen[kKinds];  // bumped on editor "Save & Replace" (same instanceId, new content)
 static uint32_t g_replace_inst[kKinds]; // original instanceId that was replaced in-place
 static bool g_replace_pending[kKinds];  // force apply_own_avatar / apply_own_cell to re-apply after Replace
@@ -5906,6 +5907,7 @@ void choose(Kind k, const Key& key)
     }
     g_chosen[k] = true;
     g_choice[k] = key;
+    g_explicit_none[k] = (key.instance == 0);
     g_choice_epoch[k] = choice_epoch_now(k);
     g_session_host_epoch[k] = kNoEpoch;
     if (k == kUfo) {
@@ -5955,11 +5957,13 @@ bool restore_world_creature(uint32_t inst)
     uint32_t w = modes::current_world();
     if (!w)
         return false;
-    if (world_record(kCreature, w) != 0)
-        return false; // local worlds.ini already records a creature for this planet
     Option cur = mine(kCreature);
-    if (!cur.from_host && cur.key.instance != 0)
-        return false; // guest already plays an own creature here
+    const bool session_reset = g_session_host_epoch[kCreature] != kNoEpoch &&
+                               g_session_host_epoch[kCreature] == choice_epoch_now(kCreature);
+    if (!should_restore_world_creature(inst, world_record(kCreature, w), cur.from_host, cur.key.instance,
+                                       g_explicit_none[kCreature], g_chosen[kCreature], g_choice[kCreature].instance,
+                                       session_reset))
+        return false;
     double now = H ? H->time_seconds() : 0.0;
     refresh_options(now);
     Key target{inst, kInfo[kCreature].type, kInfo[kCreature].group};

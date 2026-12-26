@@ -88,6 +88,8 @@ def main():
     ck('selected=1' in r, f'guest selects its own member ({r})')
 
     # walk order: guest -> host -> the member walks on both machines
+    hp_m = re.search(rf'#{mine[0]} \S+ owner=1 age=\d+ sel=\d+ hp=([\d.]+)', host.call('coop.tribe')['out'])
+    hp0 = float(hp_m.group(1)) if hp_m else 100.0
     start_pos = hm[mine[0]][2]
     others = [v[2] for i, v in hm.items() if v[3] == 'player' and i != mine[0]]
     dest = others[0] if others else start_pos
@@ -143,6 +145,10 @@ def main():
                 ck(d < 3, f'the hunted animal\'s body lies where the host has it ({d:.1f} m)')
         else:
             print('  (the hunted animal did not die within 45 s)')
+        # At 135% party difficulty, solo-hunting a 4-animal pack can leave the guest's only adult near death
+        # while the surviving pack animals retaliate during the fruit-tree and gift-cooldown steps. Restore HP
+        # (without clearing the real combat damage timestamp) so the gift-cooldown test exercises survival cleanly.
+        host.call(f'coop.tribe sethp {mine[0]} {hp0:.1f}')
     # gathering from a fruit tree by a real right-click: trees are cTreeData (no game object), the
     # host finds its own tree by position (before 2026-10-23 every such order was rejected)
     gm = members(guest)
@@ -199,6 +205,12 @@ def main():
     if mine:
         for i in gm:
             guest.call(f'coop.tribe select {i} 0')
+        # Pull the guest member back to the village and top HP so surviving pack animals from the earlier hunt
+        # do not kill it (or perpetually reset the 15 s combat-gift cooldown) during the gift verification.
+        host.call(f'coop.tribe sethp {mine[0]} {hp0:.1f}')
+        guest.call(f'coop.tribe select {mine[0]} 1')
+        guest.call('coop.tribe walk %.2f %.2f %.2f x' % start_pos)
+        time.sleep(2)
         # BUG-1887: The hunt can wound the giver's only citizen. Retry only a confirmed
         # combat refusal (15 s for damage, 60 s for a rescued chief, BUG-1810).
         for attempt in range(5):
@@ -213,6 +225,7 @@ def main():
                 break
             ck(members(guest).get(mine[0], (None,))[0] == 1, 'the giver keeps the member during combat cooldown')
             print('  waiting for the combat gift cooldown', flush=True)
+            host.call(f'coop.tribe sethp {mine[0]} {hp0:.1f}')
             time.sleep(15)
         ck(hm.get(mine[0], (None,))[0] == 0, f'the host owns the gifted member #{mine[0]} now')
         time.sleep(1)

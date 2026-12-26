@@ -109,6 +109,7 @@ extern uintptr_t a_RmPtr;
 extern std::wstring g_dir;
 extern Key g_choice[3];
 extern bool g_chosen[3];
+extern bool g_explicit_none[3];
 extern bool g_guest_world_fix;
 extern std::set<std::tuple<int, uint32_t, uint32_t>> g_own_told;
 extern unsigned int g_world_records;
