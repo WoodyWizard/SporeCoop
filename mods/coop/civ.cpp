@@ -1804,7 +1804,8 @@ static void planner_out_tick(double now)
                 }
             }
 
-            // 3. Diff turrets (added, moved, or removed in planner; BUG-1782 / CIV-16: record added turret positions)
+            // 3. Diff turrets (added, moved, or removed in planner; BUG-1782 / CIV-16 + Pass 3 TC-03: encode moved
+            // turrets in the dedicated free moved_turrets tail so sell_ratio never taxes moves or corrupts Together wallet)
             std::unordered_set<void*> snap_turret_ptrs;
             for (const auto& ot : snap.turrets) {
                 snap_turret_ptrs.insert(ot.ptr);
@@ -1813,8 +1814,7 @@ static void planner_out_tick(double now)
                     if (tp == ot.ptr) {
                         still_in = true;
                         if (net::dist(pos, ot.pos) > 1.0f) {
-                            msg.removed_turrets.push_back({ot.pos.x, ot.pos.y, ot.pos.z});
-                            msg.added_turrets.push_back({pos.x, pos.y, pos.z});
+                            msg.moved_turrets.push_back({{ot.pos.x, ot.pos.y, ot.pos.z}, {pos.x, pos.y, pos.z}});
                         }
                         break;
                     }
@@ -1866,12 +1866,13 @@ static void planner_out_tick(double now)
             msg.net_spend = snap.start_wealth - cur_w;
 
             bool has_changes = !msg.removed.empty() || !msg.moved.empty() || !msg.added.empty() ||
-                               msg.turret_delta != 0 || !msg.removed_turrets.empty() || msg.wall_style != 0 ||
-                               !msg.removed_ornaments.empty() || !msg.added_ornaments.empty();
+                               msg.turret_delta != 0 || !msg.removed_turrets.empty() || !msg.moved_turrets.empty() ||
+                               msg.wall_style != 0 || !msg.removed_ornaments.empty() || !msg.added_ornaments.empty();
             if (has_changes) {
                 bool use_atomic = civ_rivals::active() || !msg.removed.empty() || !msg.moved.empty() ||
-                                  msg.turret_delta != 0 || !msg.removed_turrets.empty() || msg.wall_style != 0 ||
-                                  !msg.removed_ornaments.empty() || !msg.added_ornaments.empty() ||
+                                  msg.turret_delta != 0 || !msg.removed_turrets.empty() || !msg.moved_turrets.empty() ||
+                                  msg.wall_style != 0 || !msg.removed_ornaments.empty() ||
+                                  !msg.added_ornaments.empty() ||
                                   std::any_of(msg.added.begin(), msg.added.end(),
                                               [](const auto& ab) { return ab.has_rot; });
                 if (use_atomic) {
@@ -1879,7 +1880,7 @@ static void planner_out_tick(double now)
                     civ_rivals_logic::write_planner_sync(w, msg);
                     send_cmd(w);
                     g_planner_sent_at[snap.city] = now;
-                    if (msg.turret_delta != 0 || !msg.removed_turrets.empty())
+                    if (msg.turret_delta != 0 || !msg.removed_turrets.empty() || !msg.moved_turrets.empty())
                         g_turret_sent_at[snap.city] = now;
                     H->log(M, SK_INFO,
                            "civ: planner sync city %d: -%u ~%u +%u buildings, turrets %+d (-%u), spend=%.0f (BUG-1581)",
@@ -2510,7 +2511,9 @@ using CivPieCmd_t = uint32_t(SK_THISCALL*)(void*, uint32_t);
 static CivPieCmd_t o_CivPieCmd;
 static uint32_t SK_THISCALL h_CivPieCmd(void* ui, uint32_t cmd_id)
 {
-    if (!g_applying && is_guest() && active() && ui && skg::readable(ui, 0x11C)) {
+    // Pass 3 TC-08: Gate on guest_holds() (which checks !local_play() && civlogic::guest_holds(...)) so
+    // world Pie Menu building/turret actions continue working on Guest's own Civ planet and Host-away local play.
+    if (!g_applying && guest_holds() && active() && ui && skg::readable(ui, 0x11C)) {
         using civ_rivals_logic::PieActionMsg;
         using civ_rivals_logic::PieOp;
         if (cmd_id == 0x037EAF29u && civedit::active()) {
@@ -2754,9 +2757,13 @@ static ReligiousCapture_t o_ReligiousCapture;
 static void SK_THISCALL h_MilitaryCapture(void* city, int arg)
 {
     if (city && skg::readable(city, 0x750)) {
-        if (!g_applying && is_guest() && game::mode_id() == modes::kCiv && !local_play()) {
-            F<float>(city, kCityCapture) = 0.0f;
-            F<uint32_t>(city, kCityCapture + 4) = 0xFFFFFFFFu;
+        // Pass 3 TC-11: Gate on guest_holds() (includes !local_play() && !elsewhere()) and preserve < 100.0f meters.
+        if (!g_applying && guest_holds()) {
+            float pct = F<float>(city, kCityCapture);
+            if (civlogic::should_clear_blocked_city_capture_meter(pct)) {
+                F<float>(city, kCityCapture) = 0.0f;
+                F<uint32_t>(city, kCityCapture + 4) = 0xFFFFFFFFu;
+            }
             return;
         }
         if (is_host() && active() && game::mode_id() == modes::kCiv) {
@@ -2775,9 +2782,13 @@ static void SK_THISCALL h_MilitaryCapture(void* city, int arg)
 static void SK_THISCALL h_ReligiousCapture(void* city)
 {
     if (city && skg::readable(city, 0x758)) {
-        if (!g_applying && is_guest() && game::mode_id() == modes::kCiv && !local_play()) {
-            F<float>(city, 0x750) = 0.0f;
-            F<uint32_t>(city, 0x754) = 0xFFFFFFFFu;
+        // Pass 3 TC-11: Gate on guest_holds() (includes !local_play() && !elsewhere()) and preserve < 100.0f meters.
+        if (!g_applying && guest_holds()) {
+            float pct = F<float>(city, 0x750);
+            if (civlogic::should_clear_blocked_city_capture_meter(pct)) {
+                F<float>(city, 0x750) = 0.0f;
+                F<uint32_t>(city, 0x754) = 0xFFFFFFFFu;
+            }
             return;
         }
         if (is_host() && active() && game::mode_id() == modes::kCiv) {
@@ -5912,6 +5923,49 @@ static void host_apply_planner_sync(uint8_t from, void* city, const civ_rivals_l
             if (best) {
                 thiscall<void>(a_RemoveTurret, city, best, 0);
                 turrets_removed_ok++;
+            }
+        }
+        // Pass 3 TC-03: Apply free moved turrets outside turrets_removed_ok/turrets_added_ok spend/refund math.
+        // Capped to existing city turrets and matched 1-for-1 against actually removed turrets (no free minting).
+        if (!msg.moved_turrets.empty()) {
+            const size_t existing_cnt = turrets_of(city).size();
+            const size_t move_cap = civ_rivals_logic::cap_moved_turrets(msg.moved_turrets.size(), existing_cnt);
+            std::vector<civ_rivals_logic::PlannerTurretMoveItem> removed_for_move;
+            removed_for_move.reserve(move_cap);
+            for (size_t i = 0; i < move_cap; i++) {
+                const auto& mt = msg.moved_turrets[i];
+                auto ts = turrets_of(city);
+                void* best = nullptr;
+                float bd = 12.0f;
+                net::Vec3 want_from{mt.from.x, mt.from.y, mt.from.z};
+                for (auto& [t, p] : ts) {
+                    float d = net::dist(p, want_from);
+                    if (d < bd) {
+                        bd = d;
+                        best = t;
+                    }
+                }
+                if (best) {
+                    thiscall<void>(a_RemoveTurret, city, best, 0);
+                    removed_for_move.push_back(mt);
+                }
+            }
+            for (const auto& mt : removed_for_move) {
+                bool placed = false;
+                if (a_PlaceTurretSlot) {
+                    net::Vec3 want_to{mt.to.x, mt.to.y, mt.to.z};
+                    int slot_idx = find_free_turret_slot_near(city, want_to);
+                    if (slot_idx >= 0)
+                        placed = thiscall<uint8_t>(a_PlaceTurretSlot, city, slot_idx) != 0;
+                    if (!placed) {
+                        net::Vec3 want_from{mt.from.x, mt.from.y, mt.from.z};
+                        int orig_idx = find_free_turret_slot_near(city, want_from);
+                        if (orig_idx >= 0)
+                            placed = thiscall<uint8_t>(a_PlaceTurretSlot, city, orig_idx) != 0;
+                    }
+                }
+                if (!placed)
+                    (void)o_AddTurret(city);
             }
         }
     }

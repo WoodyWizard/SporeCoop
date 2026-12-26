@@ -191,17 +191,37 @@ struct TradeCashFx {
     uint32_t world = 0;
 };
 static std::vector<TradeCashFx> g_trade_cash_fx;
-LIFECYCLE_STATE(
-    "civ.trade_cash_fx", lifecycle::kSession | lifecycle::kWorld, nullptr,
-    [] {
-        const uint32_t cur_world = modes::current_world();
-        const bool in_civ = game::mode_id() == modes::kCiv;
-        for (const auto& it : g_trade_cash_fx) {
-            if (it.fx && in_civ && it.world == cur_world)
+
+// Pass 3 NET-16: Split native game::release_world_effect out of LIFECYCLE_STATE into a needs_game=true
+// LIFECYCLE_HOOK (order -45) so LIFECYCLE_STATE stays pure mod state and never calls engine code in g_sess.update().
+static void release_trade_cash_fx_hook(const lifecycle::Ctx& c)
+{
+    if (g_trade_cash_fx.empty())
+        return;
+    auto list = std::move(g_trade_cash_fx);
+    g_trade_cash_fx.clear();
+    const uint32_t cur_world = modes::current_world();
+    const uint32_t wepoch = game::world_epoch();
+    auto do_release = [list = std::move(list), cur_world, wepoch]() {
+        if (game::mode_id() != modes::kCiv || game::world_epoch() != wepoch)
+            return;
+        for (const auto& it : list) {
+            if (it.fx && it.world == cur_world)
                 game::release_world_effect(it.fx);
         }
-        g_trade_cash_fx.clear();
-    },
+    };
+    constexpr uint8_t kEndPathUnload = 1; // EndPath::Unload in coop_state.h
+    if ((c.event == lifecycle::kSessionEnd && c.path == kEndPathUnload) || !H || !H->run_outside_frame)
+        do_release();
+    else
+        H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
+                             new std::function<void()>(std::move(do_release)));
+}
+LIFECYCLE_HOOK("civ.trade_cash_fx_release", lifecycle::kSessionEnd | lifecycle::kWorldChange, -45,
+               release_trade_cash_fx_hook, true);
+LIFECYCLE_STATE(
+    "civ.trade_cash_fx", lifecycle::kSession | lifecycle::kWorld, nullptr,
+    [] { g_trade_cash_fx.clear(); },
     []() -> size_t { return g_trade_cash_fx.size(); });
 
 static void* spawn_upright_world_effect(const net::Vec3& at, uint32_t id, float scale = 1.0f)
@@ -427,7 +447,7 @@ void guest_sw_fx(net::Reader& r)
             void* rot_sp = hall ? (uint8_t*)hall + kVSpatial : (uint8_t*)live_city + 0x120;
             uint8_t cxf[0x44];
             if (build_city_xf(live_city, rot_sp, cxf)) {
-                if (void* fx = game::create_local_effect(0xB332DE96u, cxf))
+                if (void* fx = game::create_world_effect(0xB332DE96u, cxf))
                     game::release_world_effect(fx);
             }
             float rgb[3] = {1.0f, 1.0f, 1.0f};
@@ -448,7 +468,7 @@ void guest_sw_fx(net::Reader& r)
                     continue;
                 uint8_t fxf[0x44];
                 if (build_city_xf(fc, (uint8_t*)fc + 0x120, fxf)) {
-                    if (void* fx = game::create_local_effect(0xBBC37988u, fxf)) {
+                    if (void* fx = game::create_world_effect(0xBBC37988u, fxf)) {
                         if (has_rgb && skg::readable(fx, 4)) {
                             void** vt = *(void***)fx;
                             if (vt && skg::readable(vt, 0x48))
@@ -911,6 +931,11 @@ void guest_tribes(net::Reader& r)
     // stage change), not a raid of all of them; and never more than two per list (a raid takes one at a time)
     if (hp.empty() && here.size() > 2)
         return;
+    struct PendingTribeRemove {
+        game::LiveRef ref;
+        net::Vec3 pos;
+    };
+    std::vector<PendingTribeRemove> to_remove;
     int removed = 0;
     std::unordered_map<void*, int> seen;
     for (auto& [t, p] : here) {
@@ -927,16 +952,40 @@ void guest_tribes(net::Reader& r)
             seen[t] = n;
             continue;
         }
-        removed++;
-        {
-            callguard::Hold applying(g_applying);
-            thiscall<void>(a_DestroyInst, nm(), t);
+        if (game::LiveRef tref = game::live_ref(t, kTribeNoun); tref) {
+            removed++;
+            to_remove.push_back({tref, p});
         }
-        g_n.tribes_removed++;
-        H->log(M, SK_INFO, "civ: the old tribe village at (%.0f %.0f %.0f) is gone on the host: removed here (BUG-0539)", p.x,
-               p.y, p.z);
     }
     g_tribe_extra_seen = std::move(seen);
+    // Pass 3 PRB-08: Defer a_DestroyInst out of Present() via H->run_outside_frame with LiveRef + world_epoch.
+    if (!to_remove.empty()) {
+        const uint32_t wepoch = game::world_epoch();
+        const uint32_t cepoch = game::stage_epoch(modes::kCiv);
+        auto do_remove = [wepoch, cepoch, to_remove = std::move(to_remove)]() {
+            if (!a_DestroyInst || local_play() || game::mode_id() != modes::kCiv || game::leaving_stage() ||
+                game::world_epoch() != wepoch || game::stage_epoch(modes::kCiv) != cepoch)
+                return;
+            void* n = nm();
+            if (!n)
+                return;
+            callguard::Hold applying(g_applying);
+            for (const auto& item : to_remove) {
+                if (!game::alive(item.ref))
+                    continue;
+                thiscall<void>(a_DestroyInst, n, item.ref.p);
+                g_n.tribes_removed++;
+                H->log(M, SK_INFO,
+                       "civ: the old tribe village at (%.0f %.0f %.0f) is gone on the host: removed here (BUG-0539)",
+                       item.pos.x, item.pos.y, item.pos.z);
+            }
+        };
+        if (H && H->run_outside_frame)
+            H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
+                                 new std::function<void()>(std::move(do_remove)));
+        else
+            do_remove();
+    }
 }
 
 static void tribe_count_log(double now)

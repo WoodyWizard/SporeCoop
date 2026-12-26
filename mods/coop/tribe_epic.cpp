@@ -439,6 +439,21 @@ bool epic_listed()
     return game::alive({g_epic, g_epic_serial, 0x18EB45Eu});
 }
 
+static bool g_epic_spawn_queued = false;
+static uint32_t g_epic_spawn_epoch = 0;
+
+static void spawn_epic_task(void*)
+{
+    g_epic_spawn_queued = false;
+    if (!is_host() || !active() || game::mode_id() != modes::kTribe ||
+        game::stage_epoch(modes::kTribe) != g_epic_spawn_epoch)
+        return;
+    if (g_epic || world::save_busy() || world::cinematic_playing() || !C.sess ||
+        C.sess->players().size() < 2 || !settings::on(settings::kTribeEpic))
+        return;
+    spawn_epic();
+}
+
 void epic_tick(double now)
 {
     if (tribe_rivals::active()) // BUG-1554: co-op epic spawning is Together-only
@@ -478,9 +493,12 @@ void epic_tick(double now)
     }
     if (!g_epic_next)
         g_epic_next = now + 480; // the first one after 8 minutes together
-    if (!g_epic && now > g_epic_next && C.sess->players().size() >= 2 && settings::on(settings::kTribeEpic)) { // F3
+    if (!g_epic && now > g_epic_next && C.sess->players().size() >= 2 && settings::on(settings::kTribeEpic) &&
+        !g_epic_spawn_queued && !world::save_busy() && !world::cinematic_playing() && H) { // F3 / Pass 3 TC-09
         g_epic_next = now + 600;
-        spawn_epic();
+        g_epic_spawn_epoch = game::stage_epoch(modes::kTribe);
+        g_epic_spawn_queued = true;
+        H->run_outside_frame(spawn_epic_task, nullptr);
     }
 }
 
@@ -509,10 +527,12 @@ LIFECYCLE_STATE(
         g_epic_stash = StashedEpic{};
         g_epic_restore_pending = StashedEpic{};
         g_epic_restore_queued = false;
+        g_epic_spawn_queued = false;
+        g_epic_spawn_epoch = 0;
     },
     []() -> size_t {
         return (g_epic_stash.valid ? 1 : 0) + (g_epic_restore_pending.valid ? 1 : 0) +
-               (g_epic_restore_queued ? 1 : 0);
+               (g_epic_restore_queued ? 1 : 0) + (g_epic_spawn_queued ? 1 : 0);
     });
 
 static bool restore_stashed_epic(const StashedEpic& st)

@@ -425,6 +425,7 @@ constexpr uint8_t kCmdCommSurrender = 15; // BUG-1640: Together-mode Accept NPC 
 constexpr uint32_t kPlannerOrnMagic = 0x4F524E31u; // "ORN1" optional backward-compatible ornament/wall tail
 constexpr uint32_t kPlannerRotMagic = 0x524F5431u; // "ROT1" optional backward-compatible building rotation tail (BUG-1726)
 constexpr uint32_t kPlannerTurretMagic = 0x54555231u; // "TUR1" optional backward-compatible added turret positions tail (BUG-1782)
+constexpr uint32_t kPlannerTurretMoveMagic = 0x544D5631u; // "TMV1" optional backward-compatible free moved turrets tail (Pass 3 TC-03)
 constexpr uint8_t kSkDiploGift = 17; // MSG_RIVALS_FACTION subkind: vanilla diplomacy Sporebucks gift
 constexpr uint8_t kSkSpecPick = 18;  // MSG_RIVALS_FACTION subkind: guest starting specialty choice (BUG-1590)
 constexpr uint8_t kSkDiploSpend = 19; // MSG_RIVALS_FACTION subkind: vanilla diplomacy spend (mercenary/tribute/peace/NPC gift, BUG-1612)
@@ -729,6 +730,11 @@ struct PlannerOrnamentItem {
     Vec3 pos{};
 };
 
+struct PlannerTurretMoveItem {
+    Vec3 from{};
+    Vec3 to{};
+};
+
 struct PlannerSyncMsg {
     uint8_t ci = 0;
     std::vector<PlannerBuildingItem> removed;
@@ -743,6 +749,8 @@ struct PlannerSyncMsg {
     std::vector<PlannerOrnamentItem> added_ornaments;
     // Optional backward-compatible tail (BUG-1782 / CIV-16): placed turret positions
     std::vector<Vec3> added_turrets;
+    // Optional backward-compatible tail (Pass 3 TC-03): free moved turret pairs (excluded from spend/refund math)
+    std::vector<PlannerTurretMoveItem> moved_turrets;
 };
 
 inline bool finite_vec3(const Vec3& v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
@@ -846,6 +854,19 @@ inline void write_planner_sync(net::Writer& w, const PlannerSyncMsg& m)
             w.f32(m.added_turrets[i].x);
             w.f32(m.added_turrets[i].y);
             w.f32(m.added_turrets[i].z);
+        }
+    }
+    if (!m.moved_turrets.empty()) {
+        uint8_t nmt = (uint8_t)std::min<size_t>(m.moved_turrets.size(), 32);
+        w.u32(kPlannerTurretMoveMagic);
+        w.u8(nmt);
+        for (uint8_t i = 0; i < nmt; i++) {
+            w.f32(m.moved_turrets[i].from.x);
+            w.f32(m.moved_turrets[i].from.y);
+            w.f32(m.moved_turrets[i].from.z);
+            w.f32(m.moved_turrets[i].to.x);
+            w.f32(m.moved_turrets[i].to.y);
+            w.f32(m.moved_turrets[i].to.z);
         }
     }
 }
@@ -979,7 +1000,63 @@ inline bool read_planner_sync(net::Reader& r, PlannerSyncMsg& out)
             }
         }
     }
+    if (r.left() >= 4) {
+        net::Reader peek = r;
+        if (peek.u32() == kPlannerTurretMoveMagic) {
+            r.u32();
+            uint8_t nmt = r.u8();
+            if (!r.ok() || nmt > 32)
+                return false;
+            out.moved_turrets.resize(nmt);
+            for (uint8_t i = 0; i < nmt; i++) {
+                out.moved_turrets[i].from = {r.f32(), r.f32(), r.f32()};
+                out.moved_turrets[i].to = {r.f32(), r.f32(), r.f32()};
+                if (!r.ok() || !finite_vec3(out.moved_turrets[i].from) || !finite_vec3(out.moved_turrets[i].to))
+                    return false;
+            }
+        }
+    }
     return true;
+}
+
+// Pass 3 TC-03: Cap free moved turrets to the city's existing turret count so spoofed TMV1 tails cannot mint turrets.
+inline size_t cap_moved_turrets(size_t requested, size_t existing_city_turrets)
+{
+    return std::min(requested, existing_city_turrets);
+}
+
+// Pass 3 TC-04: Decide when a pending Guest trade prompt must be swept and sender_civ+0x434/+0x438 cleared.
+inline bool should_expire_trade_prompt(double now, double created_at, double expires_at, bool responded,
+                                       bool target_player_assigned, bool target_city_live,
+                                       bool target_city_owner_matches, bool has_proposing_vehicle)
+{
+    if (!std::isfinite(now) || !std::isfinite(expires_at) || now > expires_at)
+        return true;
+    if (!target_player_assigned || !target_city_live || !target_city_owner_matches)
+        return true;
+    if ((responded || (std::isfinite(created_at) && now - created_at >= 2.0)) && !has_proposing_vehicle)
+        return true;
+    return false;
+}
+
+// Pass 3 TC-04: Only reset sender_civ+0x434/+0x438 when +0x438 still points to the swept Guest prompt's target city
+// (never clobbering a live Host-targeted native cCommEvent).
+inline bool can_reset_sender_trade_slot(const void* cur_pending_city, const void* expected_city)
+{
+    return expected_city != nullptr && cur_pending_city == expected_city;
+}
+
+// Pass 3 TC-05: Apply temporary DiploDervish floor for gameplay/UI/AI/turrets while bypassing cleanly for unfloored
+// diplomacy sync, rel_set, and NPC Influence reads.
+inline float effective_diplo_dervish_score(bool bypass_floor, bool has_timer, double now, double until, float raw_score,
+                                           float rm_floor, float fallback_floor, bool* out_expired = nullptr)
+{
+    if (bypass_floor) {
+        if (out_expired)
+            *out_expired = false;
+        return raw_score;
+    }
+    return apply_diplo_dervish_floor_score(has_timer, now, until, raw_score, rm_floor, fallback_floor, out_expired);
 }
 
 inline float clamp_planner_net_spend(float reported_spend, float max_charge, float max_refund)

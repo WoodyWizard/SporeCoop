@@ -852,61 +852,117 @@ struct ScopedTribePtr {
     ScopedTribePtr& operator=(const ScopedTribePtr&) = delete;
 };
 
-// Pass 2 #278 P0 #2: Owning EA::AutoRefCount<cCreatureCitizen> swap guard for cTribe::mpLeader (+0x11C).
+void clear_host_tribe_ui_beastmaster(); // Pass 2 #278 P0 #3
+
+// Pass 2 #278 P0 #2 + Pass 3 TC-06: Owning EA::AutoRefCount<cCreatureCitizen> swap guard for cTribe::mpLeader (+0x11C).
 // Balances AddRef/Release so cTribe::SetLeader(nullptr) inside the scope never underflows refcounts (UAF),
-// restores prev only when still valid, and guards cTribe+0x2C8 (chieftain KO timer) during Together co-chief swaps.
-struct ScopedTribeLeader {
+// never resurrects a dead/removed prev when cur == next, clears Host UI beastmaster if player_tribe() becomes null,
+// guards cTribe+0x2C8 (chieftain KO timer) during Together co-chief swaps, and registers a LIFO game::swap_open
+// Win32 SEH unwind callback using a static slot pool (never passing a stack pointer into swap_ledger).
+struct LeaderSwapUndoState {
     void* tribe = nullptr;
     void* prev = nullptr;
     void* next = nullptr;
     float saved_ko_timer = 0.0f;
     bool guard_ko_timer = false;
+    bool in_use = false;
+};
+
+inline std::array<LeaderSwapUndoState, 32>& leader_swap_pool()
+{
+    static std::array<LeaderSwapUndoState, 32> pool{};
+    return pool;
+}
+
+inline void restore_tribe_leader_swap(const LeaderSwapUndoState& st)
+{
+    if (!st.tribe || !skg::readable(st.tribe, 0x120)) {
+        if (st.prev && vtable_ok(st.prev, 0x08))
+            vcall<void>(st.prev, 1);
+        return;
+    }
+    void* cur = F<void*>(st.tribe, 0x11C);
+    bool prev_valid = st.prev != nullptr && game::listed(st.prev, kMemberNoun) && !game::is_dead(st.prev) &&
+                      skg::readable((const uint8_t*)st.prev + kOwnerTribeOff, 4) &&
+                      F<void*>(st.prev, kOwnerTribeOff) == st.tribe;
+    auto plan = tribe_logic::decide_leader_swap_restore(st.prev, st.next, cur, prev_valid);
+    if (plan.write_prev)
+        F<void*>(st.tribe, 0x11C) = st.prev;
+    else if (plan.write_null)
+        F<void*>(st.tribe, 0x11C) = nullptr;
+    if (plan.release_prev && st.prev && vtable_ok(st.prev, 0x08))
+        vcall<void>(st.prev, 1);
+    if (plan.release_next && st.next && vtable_ok(st.next, 0x08))
+        vcall<void>(st.next, 1);
+    if ((plan.write_null || F<void*>(st.tribe, 0x11C) == nullptr) && st.tribe == player_tribe())
+        clear_host_tribe_ui_beastmaster();
+    if (st.guard_ko_timer && skg::readable(st.tribe, 0x2CC)) {
+        float now_ko = F<float>(st.tribe, 0x2C8);
+        if (st.saved_ko_timer <= 0.0f && now_ko > 0.0f)
+            F<float>(st.tribe, 0x2C8) = st.saved_ko_timer;
+    }
+}
+
+inline void undo_tribe_leader_slot(void* p, uintptr_t)
+{
+    auto* rec = static_cast<LeaderSwapUndoState*>(p);
+    if (!rec || !rec->in_use)
+        return;
+    LeaderSwapUndoState st = *rec;
+    rec->in_use = false;
+    restore_tribe_leader_swap(st);
+}
+
+struct ScopedTribeLeader {
+    LeaderSwapUndoState* rec = nullptr;
+    LeaderSwapUndoState fallback{};
+    size_t mark = 0;
+    bool has_mark = false;
     bool active = false;
     ScopedTribeLeader(void* t, void* want, bool enable, const char* what, bool preserve_ko_timer = false)
     {
-        (void)what;
         if (!enable || !t || !skg::readable(t, 0x120))
             return;
         void* cur = F<void*>(t, 0x11C);
         if (cur == want)
             return;
-        tribe = t;
-        prev = cur;
-        next = want;
+        LeaderSwapUndoState st{};
+        st.tribe = t;
+        st.prev = cur;
+        st.next = want;
         if (preserve_ko_timer && skg::readable(t, 0x2CC)) {
-            saved_ko_timer = F<float>(t, 0x2C8);
-            guard_ko_timer = true;
+            st.saved_ko_timer = F<float>(t, 0x2C8);
+            st.guard_ko_timer = true;
         }
-        if (next && vtable_ok(next, 0x08))
-            vcall<void>(next, 0); // AddRef owning slot reference for tribe+0x11C
-        F<void*>(tribe, 0x11C) = next;
+        if (st.next && vtable_ok(st.next, 0x08))
+            vcall<void>(st.next, 0); // AddRef owning slot reference for tribe+0x11C
+        F<void*>(st.tribe, 0x11C) = st.next;
+        st.in_use = true;
+        for (auto& slot : leader_swap_pool()) {
+            if (!slot.in_use) {
+                slot = st;
+                rec = &slot;
+                break;
+            }
+        }
+        if (rec) {
+            mark = game::swap_open(undo_tribe_leader_slot, rec, 0, what ? what : "tribe.leader_swap");
+            has_mark = true;
+        } else {
+            fallback = st;
+        }
         active = true;
     }
     ~ScopedTribeLeader()
     {
         if (!active)
             return;
-        if (!skg::readable(tribe, 0x120)) {
-            if (prev && vtable_ok(prev, 0x08))
-                vcall<void>(prev, 1);
-            return;
-        }
-        void* cur = F<void*>(tribe, 0x11C);
-        bool prev_valid = prev != nullptr && game::listed(prev, kMemberNoun) && !game::is_dead(prev) &&
-                          skg::readable((const uint8_t*)prev + kOwnerTribeOff, 4) &&
-                          F<void*>(prev, kOwnerTribeOff) == tribe;
-        auto plan = tribe_logic::decide_leader_swap_restore(prev, next, cur, prev_valid);
-        if (plan.write_prev)
-            F<void*>(tribe, 0x11C) = prev;
-        if (plan.release_prev && prev && vtable_ok(prev, 0x08))
-            vcall<void>(prev, 1);
-        if (plan.release_next && next && vtable_ok(next, 0x08))
-            vcall<void>(next, 1);
-        if (guard_ko_timer && skg::readable(tribe, 0x2CC)) {
-            float now_ko = F<float>(tribe, 0x2C8);
-            if (saved_ko_timer <= 0.0f && now_ko > 0.0f)
-                F<float>(tribe, 0x2C8) = saved_ko_timer;
-        }
+        LeaderSwapUndoState st = rec ? *rec : fallback;
+        if (rec)
+            rec->in_use = false;
+        restore_tribe_leader_swap(st);
+        if (has_mark)
+            game::swap_close(mark);
     }
     ScopedTribeLeader(const ScopedTribeLeader&) = delete;
     ScopedTribeLeader& operator=(const ScopedTribeLeader&) = delete;

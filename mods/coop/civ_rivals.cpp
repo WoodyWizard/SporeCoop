@@ -276,6 +276,10 @@ static EstablishTradeRouteOrder_t o_EstablishTradeRouteOrder = nullptr;
 static StealEnemySpiceGeyser_t o_StealEnemySpiceGeyser = nullptr;
 static bool g_in_rel_calc_abs = false;
 CALL_GUARD("civ_rivals.rel_calc_abs", g_in_rel_calc_abs);
+// Pass 3 TC-05: RAII bypass flag for reading true unfloored diplomacy in host_sync_native_diplomacy / rel_set / on_npc_influence
+// while keeping apply_diplo_dervish_floor active in h_RelCalcAbs for gameplay, UI, AI, and city turrets.
+static bool g_bypass_diplo_dervish_floor = false;
+CALL_GUARD("civ_rivals.bypass_dd_floor", g_bypass_diplo_dervish_floor);
 static bool g_in_trade_route_tick = false;
 CALL_GUARD("civ_rivals.trade_route_tick", g_in_trade_route_tick);
 // Pass 2 (#278 #10): Per-(npc_pol, guest_pol) 90 s friendly floor for Guest DiploDervish (SW 11) launches.
@@ -419,11 +423,14 @@ struct DeferredRestore {
     std::vector<std::pair<uint32_t, AppliedDesign>> designs;
 };
 static std::vector<DeferredRestore> g_deferred_restores;
-// BUG-1723: Host-side authoritative comm/trade/gift state tracking.
+// BUG-1723 / Pass 3 TC-04: Host-side authoritative comm/trade/gift state tracking with LiveRef target_city.
 struct PendingTradePrompt {
     uint8_t target_pid = 0xFF;
     uint8_t city_idx = 0xFF;
+    game::LiveRef target_city{};
+    double created_at = 0.0;
     double expires_at = 0.0;
+    bool responded = false;
 };
 struct PendingNpcOffer {
     uint8_t target_pid = 0xFF;
@@ -432,6 +439,7 @@ struct PendingNpcOffer {
     double expires_at = 0.0;
 };
 static std::unordered_map<uint32_t, PendingTradePrompt> g_pending_trade_prompts; // speaker_pol -> pending trade prompt
+static double g_last_trade_prompt_sweep = -100.0;
 static std::unordered_map<uint32_t, PendingNpcOffer> g_pending_npc_offers;       // speaker_pol -> pending NPC offer
 static std::map<std::pair<uint8_t, uint32_t>, double> g_npc_offer_cooldown;      // BUG-1780 (CIV-01): (actor, npc_pol) -> last offer time
 static double g_last_gift_inf_at[kMaxPlayers] = {-100.0, -100.0, -100.0, -100.0};
@@ -598,6 +606,55 @@ static Vec3 to_vec3(const net::Vec3& v) { return {v.x, v.y, v.z}; }
 
 static void* rel_mgr() { return a_RelMgrGet ? skg::cdecl_call<void*>(a_RelMgrGet) : nullptr; }
 
+// Pass 3 TC-05: RAII guard that bypasses both Guest g_diplo_dervish_until floor and Host retail npc+0x4B8 floor
+// (under SEH-safe LIFO game::swap_open) so diplomacy sync, rel_set, and Influence actions read/write true underlying
+// scores without poisoning g_npc_rels or minting free Influence.
+struct ScopedUnflooredRel {
+    struct Slot4B8 {
+        void* civ = nullptr;
+        int prev = 0;
+        size_t mark = 0;
+    };
+    callguard::Hold bypass;
+    Slot4B8 slots[2]{};
+    int count = 0;
+
+    ScopedUnflooredRel(uint32_t a, uint32_t b) : bypass(g_bypass_diplo_dervish_floor)
+    {
+        auto maybe_zero = [&](uint32_t pol) {
+            void* c = civ_by_pol(pol);
+            if (!c || !skg::readable(c, 0x4BC))
+                return;
+            for (int i = 0; i < count; i++)
+                if (slots[i].civ == c)
+                    return;
+            int prev = F<int>(c, 0x4B8);
+            if (prev > 0 && count < 2) {
+                size_t m = game::swap_open(game::swap_undo_u32, (uint8_t*)c + 0x4B8, (uint32_t)prev,
+                                           "civ.rel_unfloored_4b8");
+                F<int>(c, 0x4B8) = 0;
+                slots[count++] = {c, prev, m};
+            }
+        };
+        maybe_zero(a);
+        if (b != a)
+            maybe_zero(b);
+    }
+
+    ~ScopedUnflooredRel()
+    {
+        for (int i = count - 1; i >= 0; i--) {
+            if (slots[i].civ && skg::readable(slots[i].civ, 0x4BC))
+                F<int>(slots[i].civ, 0x4B8) = slots[i].prev;
+            game::swap_close(slots[i].mark);
+        }
+    }
+
+    bool zeroed_any() const { return count > 0; }
+    ScopedUnflooredRel(const ScopedUnflooredRel&) = delete;
+    ScopedUnflooredRel& operator=(const ScopedUnflooredRel&) = delete;
+};
+
 static float rel_get(uint32_t a, uint32_t b)
 {
     void* mgr = rel_mgr();
@@ -607,21 +664,82 @@ static float rel_get(uint32_t a, uint32_t b)
     return std::isfinite(v) ? v : 0.0f;
 }
 
+static float rel_get_unfloored(uint32_t a, uint32_t b)
+{
+    void* mgr = rel_mgr();
+    if (!mgr || !a_RelCalc || !a || !b || a == 0xFFFFFFFFu || b == 0xFFFFFFFFu)
+        return 0.0f;
+    float v = 0.0f;
+    bool had_host_dd = false;
+    {
+        ScopedUnflooredRel unfloor(a, b);
+        had_host_dd = unfloor.zeroed_any();
+        v = thiscall<float>(a_RelCalc, mgr, a, b, 0);
+    }
+    // Restore cached *rel_data float to the floored value for cached readers (city turrets) when Host DiploDervish is active.
+    if (had_host_dd)
+        (void)thiscall<float>(a_RelCalc, mgr, a, b, 0);
+    return std::isfinite(v) ? v : 0.0f;
+}
+
 static void rel_set(uint32_t a, uint32_t b, float target)
 {
     void* mgr = rel_mgr();
     if (!mgr || !a_RelApply || !a_RelCalc || !a || !b || a == b || a == 0xFFFFFFFFu || b == 0xFFFFFFFFu)
         return;
     target = clamp_rel(target);
-    float cur = thiscall<float>(a_RelCalc, mgr, a, b, 0);
-    if (!std::isfinite(cur) || std::fabs(cur - target) < 0.05f)
+    bool changed = false;
+    bool had_host_dd = false;
+    {
+        ScopedUnflooredRel unfloor(a, b);
+        had_host_dd = unfloor.zeroed_any();
+        float cur = thiscall<float>(a_RelCalc, mgr, a, b, 0);
+        if (std::isfinite(cur) && std::fabs(cur - target) >= 0.05f) {
+            float abs_v = a_RelCalcAbs ? thiscall<float>(a_RelCalcAbs, mgr, a, b, 0) : cur;
+            float base = std::isfinite(abs_v) ? abs_v : cur;
+            thiscall<float>(a_RelApply, mgr, a, b, kRelDelta, target - base);
+            changed = true;
+        }
+    }
+    // Refresh cached cRelationshipData float (*rel_data) WITHOUT bypass so cached readers (city turrets, UI, AI)
+    // see the updated score plus any active DiploDervish floor.
+    if (changed || had_host_dd)
+        (void)thiscall<float>(a_RelCalc, mgr, a, b, 0);
+}
+
+// Pass 3 TC-04: Clear sender_civ+0x434/+0x438 ONLY when +0x438 still matches the swept Guest prompt's target city
+// (never clobbering a live Host-targeted native cCommEvent).
+static void clear_sender_trade_state_if_matching(uint32_t sender_pol, void* expected_city)
+{
+    if (!sender_pol || !expected_city || game::mode_id() != modes::kCiv || !civ::nm())
         return;
-    float abs_v = a_RelCalcAbs ? thiscall<float>(a_RelCalcAbs, mgr, a, b, 0) : cur;
-    float base = std::isfinite(abs_v) ? abs_v : cur;
-    thiscall<float>(a_RelApply, mgr, a, b, kRelDelta, target - base);
-    // Refresh cached cRelationshipData float (*rel_data) immediately so cached readers
-    // (0xD00BD0 / 0xAE2DA0 used by Civ city turrets in 0xAE4F50) never see a stale Neutral value.
-    (void)thiscall<float>(a_RelCalc, mgr, a, b, 0);
+    void* sc = civ_by_pol(sender_pol);
+    if (!sc || !skg::readable(sc, 0x43C))
+        return;
+    if (can_reset_sender_trade_slot(F<void*>(sc, 0x438), expected_city)) {
+        F<uint32_t>(sc, 0x434) = 0xFFFFFFFFu;
+        F<void*>(sc, 0x438) = nullptr;
+    }
+}
+
+static bool sender_has_proposing_trade_vehicle(uint32_t sender_pol, void* target_city)
+{
+    if (!sender_pol || !target_city || !civ::a_VehGetTarget)
+        return true; // conservative when symbol missing
+    for (void* veh : civ::all_vehicles()) {
+        if (!veh || civ::pol_of(veh) != sender_pol)
+            continue;
+        if (skg::readable((const uint8_t*)veh + civ::kVDead, 1) && F<uint8_t>(veh, civ::kVDead) != 0)
+            continue;
+        void** tgt_slot = thiscall<void**>(civ::a_VehGetTarget, veh);
+        void* tgt = (tgt_slot && skg::readable(tgt_slot, sizeof(void*))) ? *tgt_slot : nullptr;
+        if (!tgt || !skg::readable(tgt, 4) || !skg::readable(*(void**)tgt, 0x10))
+            continue;
+        void* city = vcall<void*>(tgt, 0xC / 4, 0xEE9B2232u);
+        if (city == target_city)
+            return true;
+    }
+    return false;
 }
 
 // Pass 2 (#302 #25): Mirror (guest_pol, npc_pol) bidirectionally alongside (npc_pol, guest_pol) so
@@ -1842,44 +1960,142 @@ static void apply_guest_perspective(bool force_sweep = false)
     }
 }
 
-static void reset_state()
+static void reset_state(bool defer_native = false)
 {
-    restore_perspective();
-    // BUG-1727: Host never has g_swap_applied==true, so restore_perspective() returns early without
-    // restoring g_applied_species / g_applied_designs on Host! Always restore them here before clearing.
-    restore_all_applied();
-    // BUG-1783 (CIV-18): restore orig_player_civ() + kCivSpeciesKey on Guest (do not gate on is_guest(),
-    // because g_sess.leave() runs before kSessionEnd).
-    if (game::mode_id() == modes::kCiv && civ::nm() && g_species_applied[0].instance) {
-        creations::Key orig_hk = g_host_species_orig.instance ? g_host_species_orig : g_host_species_want;
-        if (orig_hk.instance && orig_hk.instance != g_species_applied[0].instance) {
-            if (void* hc = orig_player_civ(); hc && skg::readable(hc, kCivSpeciesKey + 12)) {
-                uint32_t* sk = &F<uint32_t>(hc, kCivSpeciesKey);
-                if (sk[0] == g_species_applied[0].instance) {
-                    if (a_CivSetSpeciesKey) {
-                        skg::ResourceKey rk{orig_hk.instance, orig_hk.type, orig_hk.group};
-                        thiscall<void>(a_CivSetSpeciesKey, hc, &rk);
-                    } else {
-                        sk[0] = orig_hk.instance;
-                        sk[1] = orig_hk.type;
-                        sk[2] = orig_hk.group;
+    // Pass 3 NET-16 + TC-04: Snapshot pending native restores and clear all mod state immediately, then
+    // defer native engine calls outside Present() via H->run_outside_frame (synchronous on EndPath::Unload).
+    restore_guest_sw_tools();
+    const bool was_swapped = g_swap_applied;
+    const uint32_t saved_orig_host_pol = g_orig_host_pol;
+    const bool was_host = is_host();
+    const bool in_save = g_in_save;
+    const uint32_t wepoch = game::world_epoch();
+
+    g_swap_applied = false;
+    g_my_city_ptrs.clear();
+    g_last_persp_sweep = -100.0;
+    g_last_persp_civ = nullptr;
+    g_last_persp_pol = 0;
+    g_last_persp_my_cities = 0;
+
+    std::vector<std::tuple<uint32_t, AppliedSpecies, bool, std::vector<std::pair<uint32_t, AppliedDesign>>>>
+        applied_to_restore;
+    {
+        std::set<uint8_t> pids;
+        for (const auto& [pid, _] : g_applied_species)
+            pids.insert(pid);
+        for (const auto& [k, _] : g_applied_designs)
+            pids.insert(k.first);
+        for (uint8_t pid : pids) {
+            uint32_t pol = (pid < kMaxPlayers && g_nations[pid].assigned) ? g_nations[pid].pol_id : 0u;
+            AppliedSpecies srec{};
+            bool has_s = false;
+            if (auto sit = g_applied_species.find(pid); sit != g_applied_species.end()) {
+                if (!pol || sit->second.pol == pol) {
+                    srec = sit->second;
+                    has_s = true;
+                    if (!pol)
+                        pol = srec.pol;
+                }
+            }
+            std::vector<std::pair<uint32_t, AppliedDesign>> drecs;
+            for (const auto& [k, d] : g_applied_designs)
+                if (k.first == pid)
+                    drecs.push_back({k.second, d});
+            if (pol && (has_s || !drecs.empty()))
+                applied_to_restore.push_back({pol, srec, has_s, std::move(drecs)});
+        }
+    }
+    auto saved_air_restore = std::move(g_saved_air_designs);
+    g_saved_air_designs.clear();
+
+    const uint32_t host_sp_applied = g_species_applied[0].instance;
+    const creations::Key host_sp_orig = g_host_species_orig.instance ? g_host_species_orig : g_host_species_want;
+
+    std::vector<uint32_t> guest_pols_clear;
+    if (was_host) {
+        for (int i = 1; i < kMaxPlayers; i++) {
+            if (g_nations[i].assigned && g_nations[i].pol_id)
+                guest_pols_clear.push_back(g_nations[i].pol_id);
+        }
+    }
+    std::vector<std::pair<uint32_t, void*>> trade_clears;
+    for (const auto& [sp_pol, pt] : g_pending_trade_prompts)
+        if (pt.target_city.p)
+            trade_clears.push_back({sp_pol, pt.target_city.p});
+
+    auto do_native_restore = [was_swapped, saved_orig_host_pol, was_host, in_save, wepoch,
+                              applied_to_restore = std::move(applied_to_restore),
+                              saved_air_restore = std::move(saved_air_restore), host_sp_applied, host_sp_orig,
+                              guest_pols_clear = std::move(guest_pols_clear),
+                              trade_clears = std::move(trade_clears)]() {
+        if (game::world_epoch() != wepoch || !civ::nm())
+            return;
+        if (was_swapped) {
+            callguard::Hold bypass(g_bypass_swap);
+            void* orig_pc = orig_player_civ();
+            uint32_t orig_pol = orig_pc ? civ::pol_of(orig_pc) : saved_orig_host_pol;
+            for (void* c : all_civs()) {
+                if (c && skg::readable(c, kCivIsPlayer + 1))
+                    F<uint8_t>(c, kCivIsPlayer) = (c == orig_pc) ? 1 : 0;
+            }
+            for (void* city : civ::all_cities()) {
+                if (!city)
+                    continue;
+                bool own = orig_pol && civ::pol_of(city) == orig_pol;
+                if (a_CitySetPlayerOwned)
+                    thiscall<void>(a_CitySetPlayerOwned, city, own);
+                else if (skg::readable(city, kCityIsPlayer + 1))
+                    F<uint8_t>(city, kCityIsPlayer) = own ? 1 : 0;
+            }
+            if (game::mode_id() == modes::kCiv && orig_pc && a_TerrainCursorGet && a_TerrainCursorSetObj) {
+                if (void* cur = skg::cdecl_call<void*>(a_TerrainCursorGet))
+                    thiscall<void>(a_TerrainCursorSetObj, cur, (uint8_t*)orig_pc + kCivSelectable);
+            }
+        }
+        if (!in_save && game::mode_id() == modes::kCiv) {
+            for (const auto& [pol, srec, has_s, drecs] : applied_to_restore) {
+                if (void* gc = civ_by_pol(pol))
+                    restore_applied_entries(gc, has_s ? &srec : nullptr, drecs);
+            }
+            if (!saved_air_restore.empty() && civ::a_DesignKey) {
+                for (const auto& [pk, orig] : saved_air_restore) {
+                    if (void* gc = civ_by_pol(pk.first)) {
+                        uint32_t* slot = thiscall<uint32_t*>(civ::a_DesignKey, gc, (int)pk.second);
+                        if (slot && skg::readable(slot, 12) && !slot[0] && !slot[1] && !slot[2])
+                            memcpy(slot, orig.data(), 12);
                     }
                 }
             }
+            if (host_sp_applied && host_sp_orig.instance && host_sp_orig.instance != host_sp_applied) {
+                if (void* hc = orig_player_civ(); hc && skg::readable(hc, kCivSpeciesKey + 12)) {
+                    uint32_t* sk = &F<uint32_t>(hc, kCivSpeciesKey);
+                    if (sk[0] == host_sp_applied) {
+                        if (a_CivSetSpeciesKey) {
+                            skg::ResourceKey rk{host_sp_orig.instance, host_sp_orig.type, host_sp_orig.group};
+                            thiscall<void>(a_CivSetSpeciesKey, hc, &rk);
+                        } else {
+                            sk[0] = host_sp_orig.instance;
+                            sk[1] = host_sp_orig.type;
+                            sk[2] = host_sp_orig.group;
+                        }
+                    }
+                }
+            }
+            if (was_host) {
+                void* orig_pc = orig_player_civ();
+                for (uint32_t pol : guest_pols_clear) {
+                    if (void* gc = civ_by_pol(pol); gc && gc != orig_pc && skg::readable(gc, kCivIsPlayer + 1))
+                        F<uint8_t>(gc, kCivIsPlayer) = 0;
+                }
+                for (const auto& [sp_pol, cp] : trade_clears)
+                    clear_sender_trade_state_if_matching(sp_pol, cp);
+            }
         }
-    }
+    };
+
     g_spec_hint_shown = false;
     g_camera_centered = false;
-    // On host, restore mIsPlayerOwned = 0 on guest-assigned nations if leaving session/mode
-    if (is_host() && game::mode_id() == modes::kCiv && civ::nm()) {
-        void* orig_pc = orig_player_civ();
-        for (int i = 1; i < kMaxPlayers; i++) {
-            if (!g_nations[i].assigned)
-                continue;
-            if (void* gc = civ_by_pol(g_nations[i].pol_id); gc && gc != orig_pc && skg::readable(gc, kCivIsPlayer + 1))
-                F<uint8_t>(gc, kCivIsPlayer) = 0;
-        }
-    }
     for (int i = 0; i < kMaxPlayers; i++) {
         g_nations[i] = PlayerNation{(uint8_t)i, 0, {}, 0.0f, false};
         g_slot_key[i].clear();
@@ -1916,6 +2132,7 @@ static void reset_state()
     g_applied_species.clear();
     g_deferred_restores.clear();
     g_pending_trade_prompts.clear();
+    g_last_trade_prompt_sweep = -100.0;
     g_pending_npc_offers.clear();
     g_npc_offer_cooldown.clear();
     g_pending_draft_applies.clear();
@@ -1933,7 +2150,6 @@ static void reset_state()
     }
     g_key_takeover_at.clear();
     g_key_extra_vehs.clear();
-    g_saved_air_designs.clear();
     g_diplo_dervish_until.clear();
     g_last_sw_cap_notice = -100.0;
     g_last_buy_block_notice = -100.0;
@@ -1945,11 +2161,6 @@ static void reset_state()
     g_diplo_spend_hold_until = -100.0;
     g_isolated_sw_timers.clear();
     g_capture_toast_at.clear();
-    g_my_city_ptrs.clear();
-    g_last_persp_sweep = -100.0;
-    g_last_persp_civ = nullptr;
-    g_last_persp_pol = 0;
-    g_last_persp_my_cities = 0;
     g_had_rivals_peer = false;
     g_ever_had_contestable = false;
     g_civ_rivals_eval_start = -100.0;
@@ -1967,17 +2178,32 @@ static void reset_state()
     g_away_npc_infs.clear();
     g_away_drain_queued = false;
     g_away_drain_gen++;
+
+    if (defer_native && H && H->run_outside_frame)
+        H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
+                             new std::function<void()>(std::move(do_native_restore)));
+    else
+        do_native_restore();
 }
 
 static void on_lifecycle_event(const lifecycle::Ctx& c)
 {
     if (c.event == lifecycle::kPlayerLeave) {
         if (c.player >= 1 && c.player < kMaxPlayers) {
-            // BUG-1701: always drop queued away operations for a departing slot so a future player reusing
-            // this slot never inherits stale away ops.
+            // BUG-1701 / Pass 3 TC-04 + NET-16: drop queued away ops and sweep leaving player's pending trade
+            // prompts, resetting sender_civ+0x434/+0x438 and restoring species/designs safely outside Present().
             uint8_t pid = c.player;
             cancel_away_gifts(g_away_gifts, g_away_diplo_gifts, g_nations, pid);
-            std::erase_if(g_pending_trade_prompts, [pid](const auto& it) { return it.second.target_pid == pid; });
+            std::vector<std::pair<uint32_t, void*>> trade_clears;
+            for (auto it = g_pending_trade_prompts.begin(); it != g_pending_trade_prompts.end();) {
+                if (it->second.target_pid == pid) {
+                    if (it->second.target_city.p)
+                        trade_clears.push_back({it->first, it->second.target_city.p});
+                    it = g_pending_trade_prompts.erase(it);
+                } else {
+                    ++it;
+                }
+            }
             std::erase_if(g_pending_npc_offers, [pid](const auto& it) { return it.second.target_pid == pid; });
             g_last_gift_inf_at[pid] = -100.0;
             g_last_allied_trade_inf_at[pid] = -100.0;
@@ -1999,14 +2225,34 @@ static void on_lifecycle_event(const lifecycle::Ctx& c)
             if (g_pending_race_winner == pid)
                 g_pending_race_winner = 255;
 
+            uint32_t pol = 0;
+            AppliedSpecies srec{};
+            bool has_s = false;
+            std::vector<std::pair<uint32_t, AppliedDesign>> drecs;
+            const bool was_host = is_host();
+            const uint32_t wepoch = game::world_epoch();
+
             if (g_nations[pid].assigned) {
-                uint32_t pol = g_nations[pid].pol_id;
+                pol = g_nations[pid].pol_id;
                 void* gc = (game::mode_id() == modes::kCiv && civ::nm() && pol) ? civ_by_pol(pol) : nullptr;
-                if (is_host() && gc && skg::readable(gc, kCivIsPlayer + 1))
-                    F<uint8_t>(gc, kCivIsPlayer) = 0;
-                // BUG-1701 / BUG-1727: restore original species and designs on BOTH Host and Guest 1,
-                // deferring into g_deferred_restores if currently in an Editor/Load mode.
-                restore_applied_for_player(pid, pol, gc);
+                // Extract applied species/designs now so mod tables are clean immediately.
+                if (auto sit = g_applied_species.find(pid); sit != g_applied_species.end()) {
+                    if (!pol || sit->second.pol == pol) {
+                        srec = sit->second;
+                        has_s = true;
+                        if (!pol)
+                            pol = srec.pol;
+                    }
+                    g_applied_species.erase(sit);
+                }
+                for (auto it = g_applied_designs.begin(); it != g_applied_designs.end();) {
+                    if (it->first.first == pid) {
+                        drecs.push_back({it->first.second, it->second});
+                        it = g_applied_designs.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
                 // BUG-1581 / BUG-2031: persist player_key -> pol_id and spec_pick_locked across disconnect/reconnect!
                 if (g_fix_civ_rejoin_nation) {
                     std::string pkey = !g_slot_key[pid].empty() ? g_slot_key[pid] : player_stable_key(pid);
@@ -2039,14 +2285,44 @@ static void on_lifecycle_event(const lifecycle::Ctx& c)
                 g_pending_takeover[pid] = PendingTakeoverNotice{};
                 g_assign_dirty = true;
             }
+
+            if (!trade_clears.empty() || pol != 0) {
+                auto do_leave_native = [wepoch, was_host, pol, srec, has_s, drecs = std::move(drecs),
+                                        trade_clears = std::move(trade_clears)]() mutable {
+                    if (game::world_epoch() != wepoch)
+                        return;
+                    if (was_host) {
+                        for (const auto& [sp_pol, cp] : trade_clears)
+                            clear_sender_trade_state_if_matching(sp_pol, cp);
+                    }
+                    if (!pol || player_of_pol(pol) >= 0)
+                        return;
+                    void* gc = (game::mode_id() == modes::kCiv && civ::nm()) ? civ_by_pol(pol) : nullptr;
+                    if (was_host && gc && skg::readable(gc, kCivIsPlayer + 1))
+                        F<uint8_t>(gc, kCivIsPlayer) = 0;
+                    if (has_s || !drecs.empty()) {
+                        if (gc)
+                            restore_applied_entries(gc, has_s ? &srec : nullptr, drecs);
+                        else if (is_civ_editor_or_load_mode(game::mode_id()) && g_deferred_restores.size() < 16)
+                            g_deferred_restores.push_back({pol, srec, has_s, std::move(drecs)});
+                    }
+                };
+                if (H && H->run_outside_frame)
+                    H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
+                                         new std::function<void()>(std::move(do_leave_native)));
+                else
+                    do_leave_native();
+            }
         }
         return;
     }
-    reset_state();
+    constexpr uint8_t kEndPathUnload = 1; // EndPath::Unload in coop_state.h
+    bool defer_native = !(c.event == lifecycle::kSessionEnd && c.path == kEndPathUnload);
+    reset_state(defer_native);
 }
 
 LIFECYCLE_HOOK("civ_rivals.lifecycle", lifecycle::kSessionEnd | lifecycle::kWorldChange | lifecycle::kPlayerLeave, -20,
-               on_lifecycle_event, false);
+               on_lifecycle_event, true);
 
 // BUG-1581: store persistence for player_key -> rival nation pol_id across host saves/reloads.
 static void load_saved_nations_from_store()
@@ -2649,7 +2925,7 @@ static void SK_THISCALL h_UpdateHolomessiah(void* caster_city)
             f[8] = 1.0f;
             f[12] = 1.0f;
         }
-        if (void* fx = game::create_local_effect(0xBBC37988u, xf)) {
+        if (void* fx = game::create_world_effect(0xBBC37988u, xf)) {
             if (has_rgb && skg::readable(fx, 4)) {
                 void** vt = *(void***)fx;
                 if (vt && skg::readable(vt, 0x48))
@@ -2881,7 +3157,7 @@ static void SK_THISCALL h_AssignFreeCommRelPanel(void* global_ui, void* p_civ)
 
 static float apply_diplo_dervish_floor(void* rm, uint32_t polA, uint32_t polB, float r)
 {
-    if (g_diplo_dervish_until.empty())
+    if (g_bypass_diplo_dervish_floor || g_diplo_dervish_until.empty())
         return r;
     auto ddit = g_diplo_dervish_until.find({polA, polB});
     if (ddit == g_diplo_dervish_until.end())
@@ -2890,7 +3166,8 @@ static float apply_diplo_dervish_floor(void* rm, uint32_t polA, uint32_t polB, f
         return r;
     float rm_floor = (rm && skg::readable(rm, 0x1C)) ? F<float>(rm, 0x18) : kNpcAllyThreshold;
     bool expired = false;
-    float out = apply_diplo_dervish_floor_score(true, now_s(), ddit->second, r, rm_floor, kNpcAllyThreshold, &expired);
+    float out = effective_diplo_dervish_score(g_bypass_diplo_dervish_floor, true, now_s(), ddit->second, r, rm_floor,
+                                              kNpcAllyThreshold, &expired);
     if (expired)
         g_diplo_dervish_until.erase(ddit);
     return out;
@@ -3057,11 +3334,15 @@ static int host_difficulty_level()
     return a_PlayerDiff ? thiscall<int>(a_PlayerDiff, pl) : F<int>(pl, 0x1248);
 }
 
-// P1-33 / P2-05: SEH-safe scoped spoof of Guest and offline-reserved nations' +0x89 (mIsPlayerOwned) = 1,
+// P1-33 / P2-05 / Pass 3 PRB-03: SEH-safe scoped spoof of Guest and offline-reserved nations' +0x89 (mIsPlayerOwned) = 1,
 // plus optional city+0x33C (kCityIsPlayer) = 1 on Easy for the city-count attack shield in PickAttackTarget.
+// Stored in one unified vector so swap_close unwinds in strict reverse LIFO order.
 struct GuestParitySpoof {
-    std::vector<std::pair<void*, size_t>> civs;
-    std::vector<std::pair<void*, size_t>> cities;
+    struct Entry {
+        uint8_t* ptr = nullptr;
+        size_t mark = 0;
+    };
+    std::vector<Entry> entries;
 
     GuestParitySpoof(void* self_civ, const char* civ_tag, bool spoof_easy_cities)
     {
@@ -3069,17 +3350,19 @@ struct GuestParitySpoof {
             if (!gc || gc == self_civ || !skg::readable(gc, kCivIsPlayer + 1))
                 return;
             if (F<uint8_t>(gc, kCivIsPlayer) == 0) {
-                size_t m = game::swap_open(game::swap_undo_u8, (uint8_t*)gc + kCivIsPlayer, 0, civ_tag);
-                F<uint8_t>(gc, kCivIsPlayer) = 1;
-                civs.push_back({gc, m});
+                uint8_t* p = (uint8_t*)gc + kCivIsPlayer;
+                size_t m = game::swap_open(game::swap_undo_u8, p, 0, civ_tag);
+                *p = 1;
+                entries.push_back({p, m});
             }
             if (spoof_easy_cities) {
                 for (void* c : civ::vec_of((uint8_t*)gc + civ::kCivCities)) {
                     if (!c || !skg::readable(c, kCityIsPlayer + 1) || F<uint8_t>(c, kCityIsPlayer) != 0)
                         continue;
-                    size_t cm = game::swap_open(game::swap_undo_u8, (uint8_t*)c + kCityIsPlayer, 0, "civ.ai_att_city");
-                    F<uint8_t>(c, kCityIsPlayer) = 1;
-                    cities.push_back({c, cm});
+                    uint8_t* cp = (uint8_t*)c + kCityIsPlayer;
+                    size_t cm = game::swap_open(game::swap_undo_u8, cp, 0, "civ.ai_att_city");
+                    *cp = 1;
+                    entries.push_back({cp, cm});
                 }
             }
         };
@@ -3098,13 +3381,10 @@ struct GuestParitySpoof {
 
     ~GuestParitySpoof()
     {
-        for (int i = (int)cities.size() - 1; i >= 0; i--) {
-            F<uint8_t>(cities[i].first, kCityIsPlayer) = 0;
-            game::swap_close(cities[i].second);
-        }
-        for (int i = (int)civs.size() - 1; i >= 0; i--) {
-            F<uint8_t>(civs[i].first, kCivIsPlayer) = 0;
-            game::swap_close(civs[i].second);
+        for (int i = (int)entries.size() - 1; i >= 0; i--) {
+            if (entries[i].ptr && skg::readable(entries[i].ptr, 1))
+                *entries[i].ptr = 0;
+            game::swap_close(entries[i].mark);
         }
     }
 };
@@ -3407,21 +3687,43 @@ static void host_apply_comm_action(uint8_t from, const CommActionMsg& m)
     if (act == 0xCADAC8A0u || act == 0x1125D6A9u) {
         if (!speaker_civ || !a_CivRespondTrade)
             return;
-        void* pending_city = skg::readable(speaker_civ, 0x43C) ? F<void*>(speaker_civ, 0x438) : nullptr;
+        void* raw_pending_city = skg::readable(speaker_civ, 0x43C) ? F<void*>(speaker_civ, 0x438) : nullptr;
+        void* pending_city = (raw_pending_city && game::listed(raw_pending_city, civ::kCityNoun)) ? raw_pending_city : nullptr;
         void* tcity = (m.city_idx != 0xFF) ? civ::host_city(m.city_idx) : pending_city;
-        // BUG-1723: verify target city belongs to actor_pol and matches an active trade prompt for `from`.
-        if (!tcity || civ::pol_of(tcity) != actor_pol)
-            return;
         double now = now_s();
         auto pit = g_pending_trade_prompts.find(m.speaker_pol);
-        bool prompt_ok = (pit != g_pending_trade_prompts.end() && pit->second.target_pid == from &&
-                          now <= pit->second.expires_at) ||
-                         (pending_city == tcity);
-        if (!prompt_ok)
+        // Pass 3 TC-04: Validate ownership and clear sender_civ+0x434/+0x438 on early reject if this player's
+        // tracked trade prompt is expired or its target city died/changed owner.
+        if (!tcity || !game::listed(tcity, civ::kCityNoun) || civ::pol_of(tcity) != actor_pol) {
+            if (pit != g_pending_trade_prompts.end() && pit->second.target_pid == from) {
+                clear_sender_trade_state_if_matching(m.speaker_pol, pit->second.target_city.p);
+                g_pending_trade_prompts.erase(pit);
+            }
             return;
-        if (pit != g_pending_trade_prompts.end())
-            g_pending_trade_prompts.erase(pit);
+        }
+        bool tracked_for_from = (pit != g_pending_trade_prompts.end() && pit->second.target_pid == from);
+        bool prompt_ok = (tracked_for_from && !pit->second.responded && now <= pit->second.expires_at &&
+                          (!pit->second.target_city.p || game::live(pit->second.target_city) == tcity)) ||
+                         (pit == g_pending_trade_prompts.end() && pending_city == tcity);
+        if (!prompt_ok) {
+            if (tracked_for_from && !pit->second.responded) {
+                clear_sender_trade_state_if_matching(m.speaker_pol, pit->second.target_city.p);
+                g_pending_trade_prompts.erase(pit);
+            }
+            return;
+        }
+        bool has_veh = sender_has_proposing_trade_vehicle(m.speaker_pol, tcity);
         thiscall<void>(a_CivRespondTrade, speaker_civ, tcity, act == 0xCADAC8A0u ? 1 : 2);
+        if (!has_veh) {
+            // No live proposing vehicle will tick EstablishTradeRouteOrder_Tick to consume +0x434=1/2; reset now.
+            clear_sender_trade_state_if_matching(m.speaker_pol, tcity);
+            if (pit != g_pending_trade_prompts.end())
+                g_pending_trade_prompts.erase(pit);
+        } else if (pit != g_pending_trade_prompts.end()) {
+            // Keep brief grace window so if the proposing vehicle dies before consuming +0x434, 1 Hz sweep clears it.
+            pit->second.responded = true;
+            pit->second.expires_at = std::min(pit->second.expires_at, now + 5.0);
+        }
         if (H && M)
             H->log(M, SK_INFO, "civ_rivals: P%u %s trade route from pol=0x%08X (BUG-1640/1723)", (unsigned)from,
                    act == 0xCADAC8A0u ? "accepted" : "declined", (unsigned)m.speaker_pol);
@@ -3430,16 +3732,21 @@ static void host_apply_comm_action(uint8_t from, const CommActionMsg& m)
     if (act == 0x6BA64250u) {
         if (!speaker_civ || !a_CivDismissComm)
             return;
-        // BUG-1723: only allow dismissing a pending comm addressed to this player.
-        void* pending_city = skg::readable(speaker_civ, 0x43C) ? F<void*>(speaker_civ, 0x438) : nullptr;
+        // BUG-1723 / Pass 3 TC-04: Validate raw sender_civ+0x438 via game::listed(kCityNoun) before pol_of(),
+        // and reset sender_civ+0x434/+0x438 cleanly for dismissed Guest trade prompts.
+        void* raw_pending_city = skg::readable(speaker_civ, 0x43C) ? F<void*>(speaker_civ, 0x438) : nullptr;
+        void* pending_city = (raw_pending_city && game::listed(raw_pending_city, civ::kCityNoun)) ? raw_pending_city : nullptr;
         auto pit = g_pending_trade_prompts.find(m.speaker_pol);
-        bool owns_comm = (pit != g_pending_trade_prompts.end() && pit->second.target_pid == from) ||
-                         (pending_city && civ::pol_of(pending_city) == actor_pol);
+        bool tracked_for_from = (pit != g_pending_trade_prompts.end() && pit->second.target_pid == from);
+        bool owns_comm = tracked_for_from || (pending_city && civ::pol_of(pending_city) == actor_pol);
         if (!owns_comm)
             return;
-        if (pit != g_pending_trade_prompts.end())
+        void* expected_city = tracked_for_from ? pit->second.target_city.p : pending_city;
+        if (tracked_for_from)
             g_pending_trade_prompts.erase(pit);
         thiscall<void>(a_CivDismissComm, speaker_civ);
+        if (expected_city)
+            clear_sender_trade_state_if_matching(m.speaker_pol, expected_city);
         return;
     }
 
@@ -3662,7 +3969,10 @@ static void SK_THISCALL h_CivRequestTrade(void* sender_civ, void* target_city)
                 if (ci >= 0 && ci < 255 && sp_pol) {
                     F<uint32_t>(sender_civ, 0x434) = 0;
                     F<void*>(sender_civ, 0x438) = target_city;
-                    g_pending_trade_prompts[sp_pol] = {(uint8_t)pid, (uint8_t)ci, now_s() + 180.0};
+                    double now = now_s();
+                    g_pending_trade_prompts[sp_pol] = {(uint8_t)pid, (uint8_t)ci,
+                                                       game::live_ref(target_city, civ::kCityNoun), now, now + 180.0,
+                                                       false};
                     net::Writer w;
                     write_trade_prompt(w, {sp_pol, (uint8_t)ci});
                     rivals::send_faction_to((uint8_t)pid, rivals::Stage::Civ, kSkTradePrompt, w);
@@ -4429,7 +4739,7 @@ static void host_sync_native_diplomacy(double now)
             continue;
         live_npcs.insert(pol);
         if (!g_npc_rels.has_npc(pol)) {
-            float init_rel = g_nations[0].assigned ? rel_get(pol, g_nations[0].pol_id) : 0.0f;
+            float init_rel = g_nations[0].assigned ? rel_get_unfloored(pol, g_nations[0].pol_id) : 0.0f;
             g_npc_rels.ensure_npc(pol, init_rel);
             g_npcrel_dirty = true;
         }
@@ -4440,11 +4750,11 @@ static void host_sync_native_diplomacy(double now)
             if (auto hit = g_npc_rels.has_native.find(pol); hit != g_npc_rels.has_native.end())
                 had_native = hit->second[p];
             float prev_rel = g_npc_rels.get(pol, (uint8_t)p);
-            float native_val = rel_get(pol, g_nations[p].pol_id);
+            float native_val = rel_get_unfloored(pol, g_nations[p].pol_id);
             NativeSyncResult sr = g_npc_rels.sync_native_slot(pol, (uint8_t)p, native_val);
             if (sr.action == NativeSyncAction::PushNative) {
                 rel_set_bidir(pol, g_nations[p].pol_id, sr.target_native);
-                g_npc_rels.confirm_native_push(pol, (uint8_t)p, rel_get(pol, g_nations[p].pol_id));
+                g_npc_rels.confirm_native_push(pol, (uint8_t)p, rel_get_unfloored(pol, g_nations[p].pol_id));
                 if (g_fix_rivals_npc_comm_alerts && p >= 1 && had_native) {
                     civlogic::NpcAlertKind ak = civlogic::detect_npc_comm_alert(prev_rel, sr.target_native);
                     if (ak != civlogic::NpcAlertKind::None)
@@ -5840,7 +6150,7 @@ static float civ_npc_rel_for_player(uint32_t npc_id, uint8_t pid, bool live)
     if (pid >= kMaxPlayers || !g_nations[pid].assigned)
         return 0.0f;
     if (live && rel_mgr() && a_RelCalc && !g_npc_rels.is_dirty_native(npc_id, pid))
-        return clamp_rel(rel_get(npc_id, g_nations[pid].pol_id));
+        return clamp_rel(rel_get_unfloored(npc_id, g_nations[pid].pol_id));
     return clamp_rel(g_npc_rels.get(npc_id, pid));
 }
 
@@ -5885,12 +6195,12 @@ static bool on_npc_influence(rivals::Stage stage, rivals::InfluenceAction action
         return false;
     if (action == rivals::InfluenceAction::TurnAgainst) {
         if (rel_mgr() && a_RelCalc && !g_npc_rels.is_dirty_native(npc_id, rival_id))
-            g_npc_rels.set(npc_id, rival_id, rel_get(npc_id, g_nations[rival_id].pol_id), false);
+            g_npc_rels.set(npc_id, rival_id, rel_get_unfloored(npc_id, g_nations[rival_id].pol_id), false);
         float nv = 0.0f;
         if (!g_npc_rels.apply_turn_against(npc_id, rival_id, kNpcRelStep, &nv))
             return false;
         rel_set_bidir(npc_id, g_nations[rival_id].pol_id, nv);
-        g_npc_rels.confirm_native_push(npc_id, rival_id, rel_get(npc_id, g_nations[rival_id].pol_id));
+        g_npc_rels.confirm_native_push(npc_id, rival_id, rel_get_unfloored(npc_id, g_nations[rival_id].pol_id));
         g_st.inf_turned++;
         g_npcrel_dirty = true;
         host_send_npc_rels(now_s());
@@ -5902,12 +6212,12 @@ static bool on_npc_influence(rivals::Stage stage, rivals::InfluenceAction action
     }
     if (action == rivals::InfluenceAction::SmoothOver) {
         if (rel_mgr() && a_RelCalc && !g_npc_rels.is_dirty_native(npc_id, actor))
-            g_npc_rels.set(npc_id, actor, rel_get(npc_id, g_nations[actor].pol_id), false);
+            g_npc_rels.set(npc_id, actor, rel_get_unfloored(npc_id, g_nations[actor].pol_id), false);
         float nv = 0.0f;
         if (!g_npc_rels.apply_smooth_over(npc_id, actor, kNpcRelStep, &nv))
             return false;
         rel_set_bidir(npc_id, g_nations[actor].pol_id, nv);
-        g_npc_rels.confirm_native_push(npc_id, actor, rel_get(npc_id, g_nations[actor].pol_id));
+        g_npc_rels.confirm_native_push(npc_id, actor, rel_get_unfloored(npc_id, g_nations[actor].pol_id));
         g_st.inf_smoothed++;
         g_npcrel_dirty = true;
         host_send_npc_rels(now_s());
@@ -6654,6 +6964,38 @@ void tick_any_stage(double /*now*/)
         restore_perspective();
 }
 
+// Pass 3 TC-04: 1 Hz sweep of pending Guest trade prompts so expired, disconnected, owner-changed,
+// or vehicle-less proposals never strand sender_civ+0x434/+0x438 permanently.
+static void host_sweep_trade_prompts(double now)
+{
+    if (g_pending_trade_prompts.empty() || now - g_last_trade_prompt_sweep < 1.0)
+        return;
+    g_last_trade_prompt_sweep = now;
+    for (auto it = g_pending_trade_prompts.begin(); it != g_pending_trade_prompts.end();) {
+        uint32_t sp_pol = it->first;
+        const auto& pt = it->second;
+        bool player_assigned = pt.target_pid >= 1 && pt.target_pid < kMaxPlayers && g_nations[pt.target_pid].assigned;
+        void* live_city = game::live(pt.target_city);
+        bool city_live = live_city != nullptr;
+        bool owner_matches =
+            player_assigned && city_live && civ::pol_of(live_city) == g_nations[pt.target_pid].pol_id;
+        // If sender_civ+0x438 was already consumed/cleared by EstablishTradeRouteOrder_Tick, just drop tracking.
+        void* sc = civ_by_pol(sp_pol);
+        if (!sc || !skg::readable(sc, 0x43C) || !can_reset_sender_trade_slot(F<void*>(sc, 0x438), pt.target_city.p)) {
+            it = g_pending_trade_prompts.erase(it);
+            continue;
+        }
+        bool has_veh = city_live && sender_has_proposing_trade_vehicle(sp_pol, live_city);
+        if (should_expire_trade_prompt(now, pt.created_at, pt.expires_at, pt.responded, player_assigned, city_live,
+                                       owner_matches, has_veh)) {
+            clear_sender_trade_state_if_matching(sp_pol, pt.target_city.p);
+            it = g_pending_trade_prompts.erase(it);
+            continue;
+        }
+        ++it;
+    }
+}
+
 void tick(double now)
 {
     drain_deferred_restores();
@@ -6669,6 +7011,7 @@ void tick(double now)
     if (is_host()) {
         host_ensure_assignments(now);
         host_schedule_drain_away_ops();
+        host_sweep_trade_prompts(now);
         host_sync_guest_designs(now);
         host_sync_host_species(now);
         host_deliver_tribe_draft_payouts();
@@ -6857,7 +7200,7 @@ std::string debug(const std::vector<std::string>& a)
         g_npc_rels.scores[npc_pol][pid] = val;
         g_npc_rels.dirty_native[npc_pol][pid] = true;
         rel_set_bidir(npc_pol, g_nations[pid].pol_id, val);
-        g_npc_rels.confirm_native_push(npc_pol, (uint8_t)pid, rel_get(npc_pol, g_nations[pid].pol_id));
+        g_npc_rels.confirm_native_push(npc_pol, (uint8_t)pid, rel_get_unfloored(npc_pol, g_nations[pid].pol_id));
         g_npcrel_dirty = true;
         host_send_npc_rels(now_s());
         snprintf(b, sizeof b, "setrel p=%d pol=0x%08X val=%.2f\n", pid, (unsigned)npc_pol, val);
