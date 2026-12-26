@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <set>
 #include <vector>
@@ -23,6 +24,7 @@
 #include "tribe_logic.h"
 #include "tribe_rivals.h"
 #include "world.h"
+#include "world_id.h"
 
 namespace tribe {
 extern bool g_cycle_order_fix; // net.cycle_order (BUG-0612, BUG-0886)
@@ -244,8 +246,97 @@ static double g_settle_until;
 static uint32_t g_own_epoch;
 static bool g_log_next;
 
+struct DeferredOp {
+    enum class Act : uint8_t { ConquerVillage, FellHut, RemoveVillage, DestroyNest };
+    Act act;
+    uint64_t gen = 0;
+    uint32_t epoch = 0;
+    uint32_t world_serial = 0;
+    game::LiveRef ref{};
+    float x = 0.f, y = 0.f, z = 0.f;
+};
+static std::deque<DeferredOp> g_deferred_ops;
+static bool g_deferred_queued = false;
+static uint64_t g_deferred_gen = 1;
+
+static void clear_deferred_ops()
+{
+    ++g_deferred_gen;
+    g_deferred_ops.clear();
+}
+
+LIFECYCLE_STATE("realign.deferred", lifecycle::kSession | lifecycle::kWorld, nullptr,
+                [] { clear_deferred_ops(); },
+                []() -> size_t { return g_deferred_ops.size(); });
+
+static void drain_deferred_ops_task(void*)
+{
+    g_deferred_queued = false;
+    std::deque<DeferredOp> ops;
+    ops.swap(g_deferred_ops);
+    if (!is_guest() || game::mode_id() != modes::kTribe || game::leaving_stage())
+        return;
+    const uint32_t cur_epoch = game::stage_epoch(modes::kTribe);
+    const uint32_t cur_serial = world_id::tracker().cur.serial;
+    for (const auto& op : ops) {
+        if (op.gen != g_deferred_gen || op.epoch != cur_epoch || op.world_serial != cur_serial)
+            continue;
+        void* obj = game::live(op.ref);
+        if (!obj)
+            continue;
+        switch (op.act) {
+        case DeferredOp::Act::ConquerVillage:
+            if (tribe::conquer_village(obj) > 0 && g_huts_felled++ < 8)
+                H->log(M, SK_INFO, "realign: the village at (%.0f %.0f %.0f) was conquered in the host's game: here too (BUG-0777)",
+                       op.x, op.y, op.z);
+            break;
+        case DeferredOp::Act::FellHut:
+            if (tribe::fell_hut(obj) > 0 && g_huts_felled++ < 8)
+                H->log(M, SK_INFO, "realign: the hut at (%.0f %.0f %.0f) fell in the host's game: it falls here (BUG-0777)",
+                       op.x, op.y, op.z);
+            break;
+        case DeferredOp::Act::RemoveVillage:
+            if (tribe::remove_village(obj) > 0) {
+                g_removed[kVillage]++;
+                H->log(M, SK_INFO, "realign: the village at (%.0f %.0f %.0f) is not in the host's world: removed here (BUG-0564)",
+                       op.x, op.y, op.z);
+            }
+            break;
+        case DeferredOp::Act::DestroyNest:
+            if (!world::cinematic_playing() && game::listed(obj, kDefs[kNest].noun)) {
+                game::destroy_instance(obj);
+                g_removed[kNest]++;
+                H->log(M, SK_INFO,
+                       "realign: excess nest at (%.0f %.0f %.0f) is not in the host's Tribe world: removed here (BUG-1858)",
+                       op.x, op.y, op.z);
+            }
+            break;
+        }
+    }
+}
+
+static bool queue_deferred_op(DeferredOp::Act act, void* p, uint32_t noun, float x, float y, float z)
+{
+    if (!H || !p || g_deferred_ops.size() >= 64)
+        return false;
+    game::LiveRef ref = game::live_ref(p, noun);
+    if (!ref)
+        return false;
+    for (const auto& q : g_deferred_ops)
+        if (q.act == act && q.ref.p == ref.p && q.ref.serial == ref.serial && q.ref.noun == ref.noun)
+            return true; // deduplicate across consecutive frames
+    g_deferred_ops.push_back(
+        {act, g_deferred_gen, game::stage_epoch(modes::kTribe), world_id::tracker().cur.serial, ref, x, y, z});
+    if (!g_deferred_queued) {
+        g_deferred_queued = true;
+        H->run_outside_frame(drain_deferred_ops_task, nullptr);
+    }
+    return true;
+}
+
 static void guest_reset()
 {
+    clear_deferred_ops();
     for (auto& s : g_streak)
         s.clear();
     g_pending = false;
@@ -324,9 +415,7 @@ static void compare(double now)
         // the state of bound pairs
         for (auto& [hi, li] : m.bound) {
             if (k == kVillage && g_fix_hut_fall && (h[hi].fl & kFlDown) && !(l[li].fl & kFlDown)) { // BUG-0777
-                if (tribe::conquer_village(lp[li]->p) > 0 && g_huts_felled++ < 8)
-                    H->log(M, SK_INFO, "realign: the village at (%.0f %.0f %.0f) was conquered in the host's game: here too (BUG-0777)",
-                           l[li].x, l[li].y, l[li].z);
+                queue_deferred_op(DeferredOp::Act::ConquerVillage, lp[li]->p, kDefs[kVillage].noun, l[li].x, l[li].y, l[li].z);
                 continue;
             }
             if (k == kVillage && g_fix_hut_fall && !(h[hi].fl & kFlDown) && (l[li].fl & kFlDown)) { // BUG-1677: 1->0 revert
@@ -339,9 +428,7 @@ static void compare(double now)
                 auto act = tribe_logic::decide_hut_realign(true, (h[hi].fl & kFlDown) != 0, (l[li].fl & kFlDown) != 0,
                                                            (l[li].fl & kFlPlayer) != 0, g_fix_own_hut);
                 if (act == tribe_logic::HutRealignAction::Fell) { // BUG-0777
-                    if (tribe::fell_hut(lp[li]->p) > 0 && g_huts_felled++ < 8)
-                        H->log(M, SK_INFO, "realign: the hut at (%.0f %.0f %.0f) fell in the host's game: it falls here (BUG-0777)",
-                               l[li].x, l[li].y, l[li].z);
+                    queue_deferred_op(DeferredOp::Act::FellHut, lp[li]->p, kDefs[kHut].noun, l[li].x, l[li].y, l[li].z);
                     continue;
                 }
                 if (act == tribe_logic::HutRealignAction::RevertUp) { // BUG-1677: 1->0 hut revert on save reload
@@ -427,13 +514,9 @@ static void compare(double now)
                     break;
                 for (int li : m.extra)
                     if ((uint64_t)(uintptr_t)lp[li]->p == key) {
-                        int r = tribe::remove_village(lp[li]->p);
-                        if (r > 0) {
+                        if (queue_deferred_op(DeferredOp::Act::RemoveVillage, lp[li]->p, kDefs[kVillage].noun,
+                                              l[li].x, l[li].y, l[li].z))
                             done++;
-                            g_removed[k]++;
-                            H->log(M, SK_INFO, "realign: the village at (%.0f %.0f %.0f) is not in the host's world: removed here (BUG-0564)",
-                                   l[li].x, l[li].y, l[li].z);
-                        }
                         break;
                     }
             }
@@ -446,14 +529,10 @@ static void compare(double now)
                 for (int li : m.extra)
                     if ((uint64_t)(uintptr_t)lp[li]->p == key) {
                         void* no = lp[li]->p;
-                        if (no && game::listed(no, kDefs[kNest].noun)) {
-                            game::destroy_instance(no);
+                        if (no && game::listed(no, kDefs[kNest].noun) &&
+                            queue_deferred_op(DeferredOp::Act::DestroyNest, no, kDefs[kNest].noun,
+                                              l[li].x, l[li].y, l[li].z))
                             done++;
-                            g_removed[k]++;
-                            H->log(M, SK_INFO,
-                                   "realign: excess nest at (%.0f %.0f %.0f) is not in the host's Tribe world: removed here (BUG-1858)",
-                                   l[li].x, l[li].y, l[li].z);
-                        }
                         break;
                     }
             }

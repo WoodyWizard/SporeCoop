@@ -73,6 +73,7 @@ class RoleTracker {
     }
 
     size_t held(uint8_t id) const { return slots_.count(id); }
+    size_t total_held() const { return slots_.size() + saved_by_key_.size(); }
 
     uint8_t role_of(uint8_t id) const
     {
@@ -226,12 +227,14 @@ class ClientRoleSync {
         next_seq_++;
         if (next_seq_ == 0)
             next_seq_ = 1;
+        if (!pending_) {
+            prev_role_ = prev_role;
+            prev_cd_ = prev_cd;
+        }
         pending_ = true;
-        prev_role_ = prev_role;
         pending_role_ = want_role;
         pending_seq_ = next_seq_;
         pending_at_ = now;
-        prev_cd_ = prev_cd;
         return pending_seq_;
     }
 

@@ -42,6 +42,10 @@ constexpr unsigned kAckWindow = 128;
 // this far past the oldest unacknowledged one, so the buffer can never overflow (it used to drop the
 // message of a packet it still acknowledged: lost for good, the world transfer stalled forever)
 constexpr unsigned kRelWindow = 2048;
+// Sender-side tracking caps: reliable packets are tracked separately from unreliable RTT probes
+// so burst transfers and frame hitches never evict unacknowledged SentPkt records.
+constexpr size_t kRelSentCap = kRelWindow + 1024;
+constexpr size_t kUnrelSentCap = 1024;
 
 struct ConnStats {
     uint32_t packets_sent = 0, packets_recv = 0, resends = 0, acked = 0;
@@ -171,7 +175,8 @@ private:
     uint16_t newest_acked_seq_ = 0;
     bool any_acked_ = false;
 
-    std::deque<SentPkt> sent_;
+    std::deque<SentPkt> sent_rel_;
+    std::deque<SentPkt> sent_unrel_;
     uint16_t next_rel_id_ = 0;
     std::deque<OutMsg> rel_out_;
     size_t rel_out_bytes_ = 0; // the payload bytes in rel_out_ (BUG-1108)

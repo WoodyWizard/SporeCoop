@@ -298,6 +298,8 @@ bool all_full(std::string* waiting)
     return own_progress::all_full(players_now(), m, C.sess->my_id(), waiting);
 }
 
+static std::string g_recs_store_world;
+
 // ---- host: the store record `progress` (docs/01-architecture.md#arch-player-store)
 static void recs_load()
 {
@@ -306,7 +308,12 @@ static void recs_load()
     if (!s || ser == g_store_serial)
         return;
     g_store_serial = ser;
-    std::map<std::string, Record> keep; // a player seen since the last save, without a stored record, stays
+    const std::string cur_world_name = store::world_name();
+    if (cur_world_name != g_recs_store_world) {
+        g_recs.clear();
+        g_recs_store_world = cur_world_name;
+    }
+    std::map<std::string, Record> keep; // a player seen since the last save in this world, without a stored record, stays
     for (auto& [k, r] : g_recs)
         if (!s->get(k, pstore::kRecProgress))
             keep[k] = r;
@@ -322,15 +329,18 @@ static void recs_load()
     }
     g_loaded += n;
     if (n && H && M)
-        H->log(M, SK_INFO, "own progress: %d player record(s) read from the store of %s", n, store::world_name().c_str());
+        H->log(M, SK_INFO, "own progress: %d player record(s) read from the store of %s", n, cur_world_name.c_str());
 }
 static void recs_save(pstore::Store& s, int64_t now)
 {
     if (!C.sess || C.sess->role() != net::Role::Host)
         return;
+    const uint32_t cur_w = world_now();
     for (auto& [k, r] : g_recs) {
         if (!sane(r.v) || (k.rfind("s:", 0) != 0 && k != "host"))
             continue; // no stable key: memory only (the host's own record holds its revive debt, WP-R1)
+        if (cur_w && r.world != cur_w)
+            continue;
         std::string name;
         for (auto& p : C.sess->players())
             if (p.id != 0 && store::key_of(p.id) == k)
@@ -683,7 +693,18 @@ static bool apply_values(const Values& want, const Values& cur)
     return true;
 }
 
-static void credit_gain(float gross, const char* why)
+struct DeferredGain {
+    uint32_t gen = 0;
+    uint32_t epoch = 0;
+    uint32_t world = 0;
+    float gross = 0.f;
+    const char* why = "deed";
+};
+static std::vector<DeferredGain> g_deferred_gains;
+static bool g_deferred_gains_queued = false;
+static uint32_t g_deferred_gains_gen = 1;
+
+static void credit_gain_now(float gross, const char* why)
 {
     // BUG-1868: a revive debt reduces spendable DNA only.
     const float left = pay_debt(gross);
@@ -692,6 +713,35 @@ static void credit_gain(float gross, const char* why)
     else
         game::dna_add_raw(gross);
     H->log(M, SK_INFO, "own progress: +%.0f DNA (bar +%.0f) of our %s (paid on the host's game)", left, gross, why);
+}
+
+static void flush_deferred_gains_task(void*)
+{
+    g_deferred_gains_queued = false;
+    std::vector<DeferredGain> ops;
+    ops.swap(g_deferred_gains);
+    const uint32_t cur_epoch = game::world_epoch();
+    for (const auto& op : ops) {
+        if (op.gen != g_deferred_gains_gen || op.epoch != cur_epoch || !active() ||
+            game::mode_id() != modes::kCreature || !game::avatar() || own_world::elsewhere() ||
+            (op.world && modes::current_world() && modes::current_world() != op.world))
+            continue;
+        credit_gain_now(op.gross, op.why);
+    }
+}
+
+static void credit_gain(float gross, const char* why)
+{
+    if (!H) {
+        credit_gain_now(gross, why);
+        return;
+    }
+    if (g_deferred_gains.size() < 64)
+        g_deferred_gains.push_back({g_deferred_gains_gen, game::world_epoch(), modes::current_world(), gross, why});
+    if (!g_deferred_gains_queued) {
+        g_deferred_gains_queued = true;
+        H->run_outside_frame(flush_deferred_gains_task, nullptr);
+    }
 }
 
 static void guest_tick(double now)
@@ -1176,7 +1226,10 @@ void on_message(uint8_t from, net::Reader& r)
 static void on_session_end()
 {
     g_recs.clear();      // BUG-1751: never leak non-stable "id:N" records or debt across sessions
+    g_recs_store_world.clear();
     g_store_serial = 0;  // BUG-1751: force re-hydration from per-world store on next hosted session
+    ++g_deferred_gains_gen;
+    g_deferred_gains.clear();
     g_live.clear();
     g_left_food.clear();
     g_decided = g_effective = false;
@@ -1205,6 +1258,8 @@ static void on_session_end()
 LIFECYCLE_HOOK("own_progress.session", lifecycle::kSessionEnd, -10, [](const lifecycle::Ctx&) { on_session_end(); }, false);
 WORLD_STATE("own_progress.world", nullptr,
             [] {
+                ++g_deferred_gains_gen;
+                g_deferred_gains.clear();
                 g_live.clear(); // BUG-1893: no revive fee or progress from a previous world.
                 g_table.clear();
                 g_table_got = -100;
@@ -1221,8 +1276,8 @@ WORLD_STATE("own_progress.world", nullptr,
                 g_level_told_at = -1e9;
             },
             []() -> size_t {
-                return g_live.size() + g_table.size() + g_gate.pending + g_left_food.size() + (g_bank > 0) +
-                       (g_guest_gains.awaiting_debt ? 1 : 0) + (g_guest_gains.owed > 0.f ? 1 : 0) +
+                return g_deferred_gains.size() + g_live.size() + g_table.size() + g_gate.pending + g_left_food.size() +
+                       (g_bank > 0) + (g_guest_gains.awaiting_debt ? 1 : 0) + (g_guest_gains.owed > 0.f ? 1 : 0) +
                        (g_debt > 0.f ? 1 : 0) + g_debt_guard.size();
             });
 // registered below (kPlayerJoin, BUG-1533); with core.player_events off session_glue.cpp's cb.player_join calls it

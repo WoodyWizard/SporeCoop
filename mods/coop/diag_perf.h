@@ -53,7 +53,7 @@ public:
 
     void record(double ms)
     {
-        if (!std::isfinite(ms) || ms < 0.0 || ms > 60000.0)
+        if (!std::isfinite(ms) || ms < 0.0 || ms > 3600000.0)
             return;
         count_++;
         sum_ms_ += ms;
@@ -205,11 +205,64 @@ inline const char* phase_tag(Phase p)
 class PhaseTracker {
 public:
     static constexpr size_t kCount = (size_t)Phase::Count;
+    static constexpr size_t kMaxStack = 16;
 
     void reset()
     {
         for (auto& h : hist_)
             h.reset();
+        frame_ms_.fill(0.0);
+        frame_active_.fill(false);
+        stack_depth_ = 0;
+    }
+
+    void begin_frame()
+    {
+        frame_ms_.fill(0.0);
+        frame_active_.fill(false);
+        stack_depth_ = 0;
+    }
+
+    // Nesting-aware per-frame accumulation: child phases (NPC, Social, Tribe, Civ, Space) are
+    // subtracted from their enclosing parent phase (World), and multiple spans of the same phase
+    // within one frame sum into a single per-frame sample committed by commit_frame().
+    void enter_phase(Phase p, double t_sec)
+    {
+        if (stack_depth_ < kMaxStack)
+            stack_[stack_depth_] = {p, t_sec, 0.0};
+        stack_depth_++;
+    }
+
+    void leave_phase(Phase p, double t_sec)
+    {
+        if (stack_depth_ == 0)
+            return;
+        stack_depth_--;
+        if (stack_depth_ >= kMaxStack)
+            return;
+        const FrameSpan sp = stack_[stack_depth_];
+        double total_ms = (t_sec - sp.t0) * 1000.0;
+        if (!std::isfinite(total_ms) || total_ms < 0.0)
+            total_ms = 0.0;
+        double self_ms = std::max(0.0, total_ms - sp.child_ms);
+        size_t idx = (size_t)p;
+        if (idx < kCount) {
+            frame_ms_[idx] += self_ms;
+            frame_active_[idx] = true;
+        }
+        if (stack_depth_ > 0)
+            stack_[stack_depth_ - 1].child_ms += total_ms;
+    }
+
+    void commit_frame()
+    {
+        for (size_t i = 0; i < kCount; i++) {
+            if (frame_active_[i])
+                hist_[i].record(frame_ms_[i]);
+        }
+        frame_ms_.fill(0.0);
+        frame_active_.fill(false);
+        stack_depth_ = 0;
     }
 
     void record(Phase p, double ms)
@@ -267,7 +320,16 @@ public:
     }
 
 private:
+    struct FrameSpan {
+        Phase phase = Phase::Networking;
+        double t0 = 0.0;
+        double child_ms = 0.0;
+    };
     std::array<MsHistogram, kCount> hist_{};
+    std::array<double, kCount> frame_ms_{};
+    std::array<bool, kCount> frame_active_{};
+    std::array<FrameSpan, kMaxStack> stack_{};
+    size_t stack_depth_ = 0;
 };
 
 } // namespace diag_perf

@@ -20,6 +20,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cctype>
@@ -41,6 +42,8 @@ constexpr size_t kChunkBytes = 1000;       // one packet each
 constexpr double kAnswerWait = 120.0;      // s a guest has to answer before it is listed "no answer"
 constexpr double kStallWait = 60.0;        // s without a piece of a report being sent: "timed out"
 constexpr size_t kMaxEntries = 4096;       // entries of a received zip
+constexpr uint64_t kMaxEntryUncompressed = 64ull << 20;  // 64 MB per entry (blocks deflate zip bombs)
+constexpr uint64_t kMaxTotalUncompressed = 256ull << 20; // 256 MB total uncompressed across archive
 
 enum class Why : uint8_t {
     None = 0,
@@ -103,23 +106,25 @@ struct Stop {
     bool read(Reader& r) { round = r.u32(); why = (Why)r.u8(); return r.ok(); }
 };
 
-// ---------------- crc32 (the zip's; header-only for the unit tests) ----------------
+// ---------------- crc32 (the zip's; header-only, constexpr table for thread-safety) ----------------
+inline constexpr std::array<uint32_t, 256> make_crc32_table()
+{
+    std::array<uint32_t, 256> t{};
+    for (uint32_t i = 0; i < 256; i++) {
+        uint32_t c = i;
+        for (int k = 0; k < 8; k++)
+            c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+        t[i] = c;
+    }
+    return t;
+}
+
 inline uint32_t crc32(const uint8_t* p, size_t n, uint32_t crc = 0)
 {
-    static uint32_t table[256];
-    static bool init = false;
-    if (!init) {
-        for (uint32_t i = 0; i < 256; i++) {
-            uint32_t c = i;
-            for (int k = 0; k < 8; k++)
-                c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
-            table[i] = c;
-        }
-        init = true;
-    }
+    static constexpr std::array<uint32_t, 256> kTable = make_crc32_table();
     crc = ~crc;
     for (size_t i = 0; i < n; i++)
-        crc = table[(crc ^ p[i]) & 0xFF] ^ (crc >> 8);
+        crc = kTable[(crc ^ p[i]) & 0xFF] ^ (crc >> 8);
     return ~crc;
 }
 
@@ -133,6 +138,32 @@ inline bool ends_with(const std::string& s, const char* e)
     size_t n = strlen(e);
     return s.size() >= n && s.compare(s.size() - n, n, e) == 0;
 }
+inline bool ends_with_ci(const std::string& s, const char* e)
+{
+    size_t n = strlen(e);
+    if (s.size() < n)
+        return false;
+    size_t off = s.size() - n;
+    for (size_t i = 0; i < n; i++)
+        if (tolower((unsigned char)s[off + i]) != tolower((unsigned char)e[i]))
+            return false;
+    return true;
+}
+inline bool is_reserved_win_name(const std::string& f)
+{
+    size_t dot = f.find('.');
+    std::string stem = dot == std::string::npos ? f : f.substr(0, dot);
+    while (!stem.empty() && stem.back() == ' ')
+        stem.pop_back();
+    for (auto& ch : stem)
+        ch = (char)toupper((unsigned char)ch);
+    if (stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL")
+        return true;
+    if (stem.size() == 4 && (stem.compare(0, 3, "COM") == 0 || stem.compare(0, 3, "LPT") == 0) &&
+        stem[3] >= '1' && stem[3] <= '9')
+        return true;
+    return false;
+}
 inline bool plain_file(const std::string& f)
 {
     if (f.empty() || f.size() > 120 || f[0] == '.' || f[0] == ' ' || f.back() == ' ' || f.back() == '.')
@@ -142,6 +173,8 @@ inline bool plain_file(const std::string& f)
     for (unsigned char ch : f)
         if (ch < 0x20 || ch > 0x7E || strchr("/\\:*?\"<>|", ch))
             return false;
+    if (is_reserved_win_name(f))
+        return false;
     return true;
 }
 inline bool allowed_name(const std::string& name)
@@ -166,7 +199,7 @@ inline bool allowed_name(const std::string& name)
     if (dir == "shots")
         return ends_with(file, ".jpg");
     if (dir == "settings")
-        return ends_with(file, ".ini");
+        return ends_with_ci(file, ".ini");
     return false;
 }
 
@@ -184,15 +217,9 @@ inline bool check_zip(const uint8_t* d, size_t n, std::string* why, std::vector<
     };
     if (n < 22 || n > kMaxReport)
         return no("size " + std::to_string(n));
-    // the end of central directory record: the archive ends with it (the comment exactly up to the end)
-    size_t eocd = SIZE_MAX;
-    size_t lo = n >= 22 + 65535 ? n - 22 - 65535 : 0;
-    for (size_t i = n - 22 + 1; i-- > lo;)
-        if (rd32(d + i) == 0x06054B50 && i + 22 + rd16(d + i + 20) == n) {
-            eocd = i;
-            break;
-        }
-    if (eocd == SIZE_MAX)
+    // the end of central directory record: must sit exactly at the end with zero comment bytes
+    size_t eocd = n - 22;
+    if (rd32(d + eocd) != 0x06054B50 || rd16(d + eocd + 20) != 0)
         return no("no end of central directory");
     const uint8_t* e = d + eocd;
     uint32_t disk = rd16(e + 4), cd_disk = rd16(e + 6), here = rd16(e + 8), total = rd16(e + 10);
@@ -203,6 +230,7 @@ inline bool check_zip(const uint8_t* d, size_t n, std::string* why, std::vector<
         return no("central directory not before its end record");
     std::set<std::string> seen;
     std::vector<std::pair<uint64_t, uint64_t>> spans; // [start, end) of every local header + data
+    uint64_t total_usize = 0;
     size_t p = cd_off;
     for (uint32_t k = 0; k < total; k++) {
         if (p + 46 > eocd || rd32(d + p) != 0x02014B50)
@@ -211,28 +239,37 @@ inline bool check_zip(const uint8_t* d, size_t n, std::string* why, std::vector<
         uint32_t flags = rd16(c + 8), method = rd16(c + 10), crc = rd32(c + 16), csize = rd32(c + 20),
                  usize = rd32(c + 24), nlen = rd16(c + 28), xlen = rd16(c + 30), clen = rd16(c + 32),
                  dstart = rd16(c + 34), loc = rd32(c + 42);
-        if (flags & 0x0041) // encrypted / strong encryption
-            return no("encrypted entry");
+        if (flags & 0x0049) // encrypted, strong encryption, or streaming data descriptor
+            return no("unsupported entry flags");
         if (method != 0 && method != 8)
             return no("method " + std::to_string(method));
         if (csize == 0xFFFFFFFFu || usize == 0xFFFFFFFFu || loc == 0xFFFFFFFFu || dstart)
             return no("zip64 / multi-disk entry");
+        if (usize > kMaxEntryUncompressed || total_usize + usize > kMaxTotalUncompressed)
+            return no("uncompressed size too big");
+        total_usize += usize;
+        if (clen != 0)
+            return no("entry comment");
         if (nlen == 0 || p + 46 + nlen + xlen + clen > eocd)
             return no("central entry name");
         std::string name((const char*)c + 46, nlen);
         if (!allowed_name(name))
             return no("entry name not of a report");
-        if (!seen.insert(name).second)
+        std::string lower_name = name;
+        for (auto& ch : lower_name)
+            ch = (char)tolower((unsigned char)ch);
+        if (!seen.insert(lower_name).second)
             return no("entry twice");
         if (method == 0 && csize != usize)
             return no("stored entry sizes");
         if ((uint64_t)loc + 30 > cd_off || rd32(d + loc) != 0x04034B50)
             return no("local header");
         const uint8_t* l = d + loc;
-        uint32_t lnlen = rd16(l + 26), lxlen = rd16(l + 28);
-        if (rd16(l + 6) & 0x0041 || lnlen != nlen || (uint64_t)loc + 30 + lnlen + lxlen > cd_off ||
-            memcmp(l + 30, name.data(), nlen) != 0)
-            return no("local header name");
+        uint32_t lflags = rd16(l + 6), lmethod = rd16(l + 8), lcrc = rd32(l + 14), lcsize = rd32(l + 18),
+                 lusize = rd32(l + 22), lnlen = rd16(l + 26), lxlen = rd16(l + 28);
+        if ((lflags & 0x0049) || lmethod != method || lcrc != crc || lcsize != csize || lusize != usize ||
+            lnlen != nlen || (uint64_t)loc + 30 + lnlen + lxlen > cd_off || memcmp(l + 30, name.data(), nlen) != 0)
+            return no("local header mismatch");
         uint64_t data = (uint64_t)loc + 30 + lnlen + lxlen;
         if (data + csize > cd_off)
             return no("entry data past the central directory");
@@ -246,9 +283,16 @@ inline bool check_zip(const uint8_t* d, size_t n, std::string* why, std::vector<
     if (p != eocd)
         return no("central directory size");
     std::sort(spans.begin(), spans.end());
-    for (size_t i = 1; i < spans.size(); i++)
+    if (spans.empty() || spans[0].first != 0)
+        return no("leading gap");
+    for (size_t i = 1; i < spans.size(); i++) {
         if (spans[i].first < spans[i - 1].second)
             return no("entries overlap");
+        if (spans[i].first != spans[i - 1].second)
+            return no("gap between entries");
+    }
+    if (spans.back().second != cd_off)
+        return no("trailing gap before central directory");
     return true;
 }
 
@@ -259,11 +303,11 @@ public:
     uint16_t dtime = 0, ddate = 0x21;                // DOS time / date of every entry
     bool ok = true;
 
-    bool add(const std::string& name, const uint8_t* data, size_t n)
+    bool add_stream(const std::string& name, uint32_t size, uint32_t crc,
+                    const std::function<bool(const std::function<bool(const uint8_t*, size_t)>&)>& stream_fn)
     {
-        if (!ok || n > 0xFFFFFFF0u || count_ >= 0xFFFF)
+        if (!ok || size > 0xFFFFFFF0u || count_ >= 0xFFFF || !out)
             return ok = false;
-        uint32_t crc = crc32(data, n), size = (uint32_t)n;
         std::vector<uint8_t> h;
         put32(h, 0x04034B50);
         put16(h, 20);
@@ -295,10 +339,30 @@ public:
         put32(central_, 0);
         put32(central_, offset_);
         central_.insert(central_.end(), name.begin(), name.end());
-        ok = out && out(h.data(), h.size()) && (n == 0 || out(data, n));
-        offset_ += (uint32_t)(h.size() + n);
+        if (!out(h.data(), h.size()))
+            return ok = false;
+        size_t sent = 0;
+        auto sink = [&](const uint8_t* p, size_t n) -> bool {
+            if (n == 0)
+                return true;
+            if (sent + n > size || !out(p, n))
+                return false;
+            sent += n;
+            return true;
+        };
+        if (size > 0 && (!stream_fn || !stream_fn(sink) || sent != size))
+            return ok = false;
+        offset_ += (uint32_t)(h.size() + size);
         count_++;
         return ok;
+    }
+
+    bool add(const std::string& name, const uint8_t* data, size_t n)
+    {
+        if (!ok || n > 0xFFFFFFF0u || count_ >= 0xFFFF)
+            return ok = false;
+        uint32_t crc = crc32(data, n), size = (uint32_t)n;
+        return add_stream(name, size, crc, [&](const auto& sink) { return sink(data, n); });
     }
     bool finish()
     {

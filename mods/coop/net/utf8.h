@@ -51,15 +51,20 @@ inline std::string head(const std::string& s, size_t n)
 inline uint32_t next(const std::string& s, size_t& i)
 {
     unsigned char c = (unsigned char)s[i++];
-    int more = c < 0x80 ? 0 : c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : -1;
+    if (c < 0x80)
+        return c;
+    int more = (c >= 0xF0 && c <= 0xF4) ? 3 : (c >= 0xE0 && c < 0xF0) ? 2 : (c >= 0xC2 && c < 0xE0) ? 1 : -1;
     if (more < 0)
         return 0xFFFD;
-    uint32_t cp = more == 0 ? c : more == 1 ? (c & 0x1F) : more == 2 ? (c & 0x0F) : (c & 0x07);
+    uint32_t cp = more == 1 ? (c & 0x1F) : more == 2 ? (c & 0x0F) : (c & 0x07);
     for (int k = 0; k < more; k++) {
         if (i >= s.size() || !cont((unsigned char)s[i]))
             return 0xFFFD;
         cp = (cp << 6) | ((unsigned char)s[i++] & 0x3F);
     }
+    if ((more == 1 && cp < 0x80) || (more == 2 && cp < 0x800) ||
+        (more == 3 && (cp < 0x10000 || cp > 0x10FFFF)) || (cp >= 0xD800 && cp <= 0xDFFF))
+        return 0xFFFD;
     return cp;
 }
 

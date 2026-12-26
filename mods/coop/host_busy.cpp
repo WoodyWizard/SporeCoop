@@ -96,7 +96,15 @@ static double g_rivals_barrier_since = 0.0;
 // BUG-1879: Guest -> Host pre-editor long-wait hint (wire-compatible reuse of MSG_HOST_BUSY).
 static constexpr double kGuestLongMax = 600.0;
 static std::map<uint8_t, double> g_guest_long; // host: peer id -> timestamp when guest signaled Editor/Loading
+static std::map<uint8_t, uint16_t> g_guest_long_seq; // host: peer id -> last accepted Guest->Host MSG_HOST_BUSY seq
 static uint32_t g_guest_long_rx = 0, g_guest_long_tx = 0;
+PLAYER_STATE(
+    "host_busy.guest_long",
+    [](uint8_t id) {
+        g_guest_long.erase(id);
+        g_guest_long_seq.erase(id);
+    },
+    [](uint8_t id) -> size_t { return g_guest_long.count(id) + g_guest_long_seq.count(id); });
 static bool g_guest_editor_wait_sent = false;
 static bool g_guest_saw_editor = false;
 static uint16_t g_guest_busy_seq = 0;
@@ -254,7 +262,9 @@ static void host_rivals_barrier_tick(double now)
                          rivals::active_in_mode(modes::kCiv);
     if (!in_civ_rivals) {
         rivals_barrier_release("left Civ Rivals");
-        if (game::mode_id() != modes::kCiv || !g_sess.connected()) {
+        const uint32_t m = game::mode_id();
+        const bool in_editor = (m == modes::kEditor || m == modes::kEdit);
+        if ((!in_editor && m != modes::kCiv) || !g_sess.connected()) {
             g_rivals_barrier_epoch = 0;
             g_rivals_barrier_done = false;
         }
@@ -276,8 +286,9 @@ static void host_rivals_barrier_tick(double now)
             continue;
         guests++;
         auto it = g_remotes.find(p.id);
+        const uint32_t pm = (it != g_remotes.end() && !it->second.buf.empty()) ? it->second.buf.latest().mode : 0u;
         bool ready = it != g_remotes.end() && !it->second.buf.empty() &&
-                     it->second.buf.latest().mode == modes::kCiv && !it->second.load_wait &&
+                     (pm == modes::kCiv || pm == modes::kEditor || pm == modes::kEdit) && !it->second.load_wait &&
                      !it->second.needs_world && !world::share_in_flight(p.id);
         if (!ready)
             all_in_civ = false;
@@ -393,9 +404,10 @@ static void prune_guest_long(double now)
 {
     if (g_sess.role() != net::Role::Host) {
         g_guest_long.clear();
+        g_guest_long_seq.clear();
         return;
     }
-    if (g_guest_long.empty())
+    if (g_guest_long.empty() && g_guest_long_seq.empty())
         return;
     auto pl = g_sess.players();
     for (auto it = g_guest_long.begin(); it != g_guest_long.end();) {
@@ -413,6 +425,15 @@ static void prune_guest_long(double now)
         } else {
             ++it;
         }
+    }
+    for (auto it = g_guest_long_seq.begin(); it != g_guest_long_seq.end();) {
+        bool present = false;
+        for (const auto& p : pl)
+            if (p.id == it->first) {
+                present = true;
+                break;
+            }
+        it = present ? std::next(it) : g_guest_long_seq.erase(it);
     }
 }
 
@@ -497,6 +518,7 @@ static void guest_tick(double now)
         host_live_civ = it->second.buf.latest().mode == modes::kCiv;
     bool civ_planner_wait = !no_mp_pause && g_space_planner_fix && g_civ_fix && g_mode == modes::kCiv && g_view.heard &&
                             g_view.last.mode == modes::kCiv && g_view.last.state == busy_model::State::Editor &&
+                            (g_view.last.why & busy_model::kWhyPlanner) != 0 &&
                             !g_wstate.host_away && host_live_civ && in_host_world() && !game::leaving_stage();
     // GD-03 (BUG-1817): in Civ Rivals, cap Host City Planner pause at 60 s with a 30 s cooldown
     // so Host cannot freeze Civ Rivals Guests indefinitely.
@@ -645,6 +667,12 @@ void host_busy_message(uint8_t from, net::Reader& r)
             g_rx_dropped++;
             return;
         }
+        if (auto sit = g_guest_long_seq.find(from);
+            sit != g_guest_long_seq.end() && (int16_t)(m.seq - sit->second) <= 0) {
+            g_rx_dropped++;
+            return;
+        }
+        g_guest_long_seq[from] = m.seq;
         g_rx++;
         const bool is_long = m.state == busy_model::State::Editor ||
                              (m.state == busy_model::State::Away && (m.why & busy_model::kWhyLoad) != 0) ||
@@ -726,14 +754,19 @@ bool civ_planner_holding() { return coop_core::g_civ_planner_holding; }
 bool rivals_barrier_holding() { return coop_core::g_rivals_barrier_holding; }
 } // namespace host_busy
 
-// the session's end: what the host told and the guest heard was that session's;
-// BUG-1751: also release any active wait pause / Cell hold so mod unload never leaves the game paused
+// Native pause/barrier teardown runs in a needs_game=true LIFECYCLE_HOOK so SESSION_STATE stays pure mod state
+// (never calling cGameTimeManager::Resume / modes::set_cell_hold inside g_sess.update() or coop.testreset).
+LIFECYCLE_HOOK("core.host_busy_end", lifecycle::kSessionEnd, -15,
+               [](const lifecycle::Ctx&) {
+                   if (coop_core::g_hold != coop_core::Hold::None)
+                       coop_core::hold(false, -1, "session end");
+                   coop_core::rivals_barrier_release("session end");
+               },
+               true);
+
 SESSION_STATE(
     "core.host_busy", nullptr,
     [] {
-        if (coop_core::g_hold != coop_core::Hold::None)
-            coop_core::hold(false, -1, "session end");
-        coop_core::rivals_barrier_release("session end");
         coop_core::g_rivals_barrier_epoch = 0;
         coop_core::g_rivals_barrier_done = false;
         coop_core::g_planner_toast_debounce.reset();
@@ -744,13 +777,24 @@ SESSION_STATE(
         coop_core::g_civ_planner_holding = false;
         coop_core::g_rivals_planner_budget.reset();
         coop_core::g_guest_long.clear();
+        coop_core::g_guest_long_seq.clear();
         coop_core::g_guest_editor_wait_sent = false;
         coop_core::g_guest_saw_editor = false;
         coop_core::g_guest_editor_wait_at = 0.0;
         coop_core::g_guest_busy_seq = 0;
     },
     []() -> size_t {
-        return (coop_core::g_view.heard ? 1 : 0) + (coop_core::g_hold != coop_core::Hold::None ? 1 : 0) +
-               (coop_core::g_rivals_barrier_holding ? 1 : 0) + (coop_core::g_civ_planner_holding ? 1 : 0) +
-               coop_core::g_guest_long.size() + (coop_core::g_guest_editor_wait_sent ? 1 : 0);
+        return (coop_core::g_view.heard ? 1 : 0) + (coop_core::g_civ_planner_holding ? 1 : 0) +
+               coop_core::g_guest_long.size() + coop_core::g_guest_long_seq.size() +
+               (coop_core::g_guest_editor_wait_sent ? 1 : 0);
+    });
+
+WORLD_STATE(
+    "core.host_busy_barrier", nullptr,
+    [] {
+        coop_core::g_rivals_barrier_epoch = 0;
+        coop_core::g_rivals_barrier_done = false;
+    },
+    []() -> size_t {
+        return (coop_core::g_rivals_barrier_epoch != 0 ? 1u : 0u) + (coop_core::g_rivals_barrier_done ? 1u : 0u);
     });

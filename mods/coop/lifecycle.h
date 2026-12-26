@@ -18,6 +18,7 @@
 // docs/01-architecture.md#arch-lifecycle-registry.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -275,6 +276,16 @@ inline std::vector<size_t> hooks_of(uint8_t event)
 inline void run_event(const Ctx& c, bool game_ok)
 {
     Fanout& f = fanout();
+    // Purge obsolete queued needs_game hooks when a broader lifecycle boundary runs
+    // (e.g. stale kPlayerLeave hooks must never fire after kSessionEnd tore down the session).
+    if (c.event == kSessionEnd) {
+        f.game_queue.clear();
+    } else if (c.event == kWorldChange) {
+        f.game_queue.erase(
+            std::remove_if(f.game_queue.begin(), f.game_queue.end(),
+                           [](const std::pair<size_t, Ctx>& e) { return e.second.event != kSessionEnd; }),
+            f.game_queue.end());
+    }
     f.fired[event_slot(c.event)]++;
     uint8_t scope = c.event == kSessionEnd ? kSession : c.event == kWorldChange ? kWorld : 0;
     bool states_done = !scope;

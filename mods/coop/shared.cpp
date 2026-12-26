@@ -496,6 +496,8 @@ void tick(net::Session& s, uint32_t mode, double now, bool elsewhere)
     g_mode = mode;
     if (is_stage_mode(mode))
         g_last_stage_mode = mode;
+    else if (mode == modes::kMenu)
+        g_last_stage_mode = 0;
     g_hold = g_elsewhere_fix && elsewhere && s.role() == net::Role::Client;
     if (s.role() == net::Role::None) {
         g_cause_sums.clear();
@@ -654,11 +656,13 @@ void on_message(net::Session& s, uint8_t type, uint8_t from, net::Reader& rd)
         if (own_budget(r))
             return; // a total or a change sent before the switch to rivals mode: not shared any more
         if (type == net::MSG_RES_ADD && s.role() == net::Role::Host) {
-            // BUG-1750: require matching stage mode (or same-stage editor/load for owed) and sender in host's world
+            // BUG-1750: require matching stage mode (or same-stage editor/load/Space GA for owed) and sender in host's world
             const bool mode_ok = is_stage_mode(g_mode)
                                      ? (r.mode == g_mode)
-                                     : ((g_mode == modes::kEditor || g_mode == modes::kEdit || g_mode == modes::kLoad) &&
-                                        r.mode == g_last_stage_mode);
+                                     : (((g_mode == modes::kEditor || g_mode == modes::kEdit || g_mode == modes::kLoad) &&
+                                         r.mode == g_last_stage_mode) ||
+                                        (g_mode == modes::kScenario && g_last_stage_mode == modes::kSpace &&
+                                         r.mode == modes::kSpace));
             if (!mode_ok || own_world::peer_elsewhere(from))
                 return;
             // BUG-2014: reject duplicate/replayed seq already acknowledged for this guest.

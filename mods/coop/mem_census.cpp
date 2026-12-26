@@ -59,6 +59,8 @@ typedef LONG(NTAPI* NtFreeFn)(HANDLE, PVOID*, PSIZE_T, ULONG);
 static NtAllocFn o_alloc;
 static NtFreeFn o_free;
 static void* g_alloc_target;
+static void* g_free_target;
+static std::atomic<int> g_in_hook{0};
 
 static uint32_t slot_of(uintptr_t b) { return (uint32_t)((b >> 16) * 2654435761u) & (kSlots - 1); }
 
@@ -70,14 +72,15 @@ static bool is_sys(uintptr_t a)
     return false;
 }
 
-// a return address: in an image's committed code and right after a call instruction
+// a return address: in an image's committed readable code and right after a call instruction
 static bool is_ret(uintptr_t a)
 {
     if (a < 0x10000 || a >= 0xFFFF0000u)
         return false;
     MEMORY_BASIC_INFORMATION mbi;
     if (!VirtualQuery((void*)(a - 8), &mbi, sizeof mbi) || mbi.State != MEM_COMMIT || mbi.Type != MEM_IMAGE ||
-        !(mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
+        (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) ||
+        !(mbi.Protect & (PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
         return false;
     if ((uintptr_t)mbi.BaseAddress + mbi.RegionSize < a)
         return false;
@@ -100,9 +103,12 @@ __attribute__((noinline)) static void callers(uint32_t* out)
     uintptr_t* sp = (uintptr_t*)__builtin_frame_address(0);
     uintptr_t self_ret = (uintptr_t)__builtin_return_address(0); // into h_alloc: not a caller
     MEMORY_BASIC_INFORMATION mbi;
-    uintptr_t top = (uintptr_t)sp + 16384;
-    if (VirtualQuery(sp, &mbi, sizeof mbi))
-        top = std::min<uintptr_t>(top, (uintptr_t)mbi.BaseAddress + mbi.RegionSize);
+    if (!VirtualQuery(sp, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT ||
+        (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
+        memset(out, 0, sizeof(uint32_t) * kCallers);
+        return;
+    }
+    uintptr_t top = std::min<uintptr_t>((uintptr_t)sp + 16384, (uintptr_t)mbi.BaseAddress + mbi.RegionSize);
     int n = 0;
     for (uintptr_t* p = sp; (uintptr_t)(p + 1) <= top && n < kCallers; p++) {
         uintptr_t v = *p;
@@ -181,32 +187,38 @@ static bool self_process(HANDLE h) { return h == (HANDLE)-1 || GetProcessId(h) =
 
 static LONG NTAPI h_alloc(HANDLE proc, PVOID* base, ULONG_PTR zero, PSIZE_T size, ULONG type, ULONG prot)
 {
+    g_in_hook.fetch_add(1, std::memory_order_acquire);
     PVOID want = base ? *base : nullptr;
     LONG r = o_alloc(proc, base, zero, size, type, prot);
-    if (r >= 0 && g_on && (type & MEM_RESERVE) && base && *base && size && proc == (HANDLE)-1 &&
-        !TlsGetValue(g_tls)) {
+    if (r >= 0 && g_on.load(std::memory_order_acquire) && (type & MEM_RESERVE) && base && *base && size &&
+        proc == (HANDLE)-1 && g_tls != TLS_OUT_OF_INDEXES && !TlsGetValue(g_tls)) {
         TlsSetValue(g_tls, (void*)1);
         // a reservation at an address asked for inside an existing allocation is not a new one
         MEMORY_BASIC_INFORMATION mbi;
         if (VirtualQuery(*base, &mbi, sizeof mbi) && mbi.AllocationBase == *base) {
             uint32_t who[kCallers];
             callers(who);
-            remember((uintptr_t)*base, *size, who);
+            if (g_on.load(std::memory_order_acquire) && g_tab && g_cs_init)
+                remember((uintptr_t)*base, *size, who);
         }
         (void)want;
         TlsSetValue(g_tls, nullptr);
     }
+    g_in_hook.fetch_sub(1, std::memory_order_release);
     return r;
 }
 
 static LONG NTAPI h_free(HANDLE proc, PVOID* base, PSIZE_T size, ULONG type)
 {
+    g_in_hook.fetch_add(1, std::memory_order_acquire);
     PVOID b = base ? *base : nullptr;
     LONG r = o_free(proc, base, size, type);
     // BUG-1060: idle while the tracker is off (it tested g_tab: every release of the process took the lock after
     // `track off`); a later `track on` starts with an empty table
-    if (r >= 0 && g_on && (type & MEM_RELEASE) && b && proc == (HANDLE)-1)
+    if (r >= 0 && g_on.load(std::memory_order_acquire) && (type & MEM_RELEASE) && b && proc == (HANDLE)-1 &&
+        g_tab && g_cs_init)
         forget((uintptr_t)(base && *base ? *base : b));
+    g_in_hook.fetch_sub(1, std::memory_order_release);
     return r;
 }
 
@@ -294,6 +306,7 @@ static std::string track_locked(bool on)
             return "tracker: the NtFreeVirtualMemory hook failed\n";
         }
         g_alloc_target = a;
+        g_free_target = f;
     }
     g_on = true;
     return "tracker on\n";
@@ -466,7 +479,35 @@ void init(const SkHost* host, SkMod* mod)
 
 void on_unload()
 {
-    g_on = false;
+    std::lock_guard<std::mutex> lk(g_track_mu);
+    g_on.store(false, std::memory_order_release);
+    if (H && M) {
+        if (g_alloc_target) {
+            H->hook_remove(M, g_alloc_target);
+            g_alloc_target = nullptr;
+        }
+        if (g_free_target) {
+            H->hook_remove(M, g_free_target);
+            g_free_target = nullptr;
+        }
+    }
+    // Wait briefly for any in-flight NtAllocateVirtualMemory / NtFreeVirtualMemory calls to exit before freeing.
+    for (int i = 0; i < 500 && g_in_hook.load(std::memory_order_acquire) > 0; i++)
+        Sleep(1);
+    if (g_in_hook.load(std::memory_order_acquire) == 0) {
+        if (g_tab) {
+            VirtualFree(g_tab, 0, MEM_RELEASE);
+            g_tab = nullptr;
+        }
+        if (g_tls != TLS_OUT_OF_INDEXES) {
+            TlsFree(g_tls);
+            g_tls = TLS_OUT_OF_INDEXES;
+        }
+        if (g_cs_init) {
+            DeleteCriticalSection(&g_cs);
+            g_cs_init = false;
+        }
+    }
 }
 
 } // namespace memcensus

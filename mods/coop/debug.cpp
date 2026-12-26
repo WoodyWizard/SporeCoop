@@ -878,13 +878,12 @@ int c_sample(void*, int argc, const char* const* argv, SkOut* out)
     auto* nt = (IMAGE_NT_HEADERS32*)(base + dos->e_lfanew);
     uintptr_t lo = base + 0x1000, hi = base + nt->OptionalHeader.SizeOfImage;
     auto va = [&](uintptr_t a) { return (unsigned)(a - base + 0x400000); };
-    // the main thread's stack top (its TEB's StackBase): the copy below stays inside its stack
+    // the main thread's stack bounds (TEB StackBase [1] and StackLimit [2]): copy stays strictly inside committed stack
     struct { LONG status; void* teb; uintptr_t pid, tid, mask; LONG prio, base; } tbi{};
     using NtQIT = LONG(WINAPI*)(HANDLE, int, void*, ULONG, ULONG*);
     auto qit = (NtQIT)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryInformationThread");
-    uintptr_t stack_top = 0;
-    if (qit && qit(th, 0 /* ThreadBasicInformation */, &tbi, sizeof tbi, nullptr) == 0 && tbi.teb)
-        stack_top = ((uintptr_t*)tbi.teb)[1];
+    if (!qit || qit(th, 0 /* ThreadBasicInformation */, &tbi, sizeof tbi, nullptr) != 0)
+        tbi.teb = nullptr;
     std::unordered_map<uintptr_t, uint32_t> self, stack;
     self.reserve(4096);
     stack.reserve(16384);
@@ -892,7 +891,7 @@ int c_sample(void*, int argc, const char* const* argv, SkOut* out)
     DWORD t0 = GetTickCount();
     std::vector<uintptr_t> seen;
     seen.reserve(512);
-    static uint32_t words[512];
+    uint32_t words[512];
     while (GetTickCount() - t0 < (DWORD)ms) {
         // nothing that takes a lock while the thread is suspended (it may hold the heap's or
         // Wine's virtual memory lock): no allocation, no ReadProcessMemory, only a plain copy
@@ -902,9 +901,13 @@ int c_sample(void*, int argc, const char* const* argv, SkOut* out)
         ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
         size_t got = 0;
         bool ok = GetThreadContext(th, &ctx);
-        if (ok && stack_top > ctx.Esp && stack_top - ctx.Esp >= 4) {
-            got = std::min<size_t>(sizeof words, (stack_top - ctx.Esp) & ~(size_t)3);
-            memcpy(words, (void*)(uintptr_t)ctx.Esp, got);
+        if (ok && tbi.teb) {
+            const uintptr_t cur_top = ((const volatile uintptr_t*)tbi.teb)[1];
+            const uintptr_t cur_lim = ((const volatile uintptr_t*)tbi.teb)[2];
+            if (cur_top > cur_lim && ctx.Esp >= cur_lim && ctx.Esp < cur_top && cur_top - ctx.Esp >= 4) {
+                got = std::min<size_t>(sizeof words, (cur_top - ctx.Esp) & ~(size_t)3);
+                memcpy(words, (void*)(uintptr_t)ctx.Esp, got);
+            }
         }
         ResumeThread(th);
         if (ok) {

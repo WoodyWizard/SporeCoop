@@ -1,14 +1,14 @@
 # The wire lock of each message family (B6 of 0.7.15, BUG-1137): family rev minor hash. Written by
 # tools/msg_manifest.py lock after a bump; `make test` (msg_manifest.py check) fails when a family's rows
 # or wire files changed and its rev / minor in net/messages.def did not.
-session 1 6 3a8369f751d8c2f2
+session 1 6 8788342ab44fc05c
 world 1 2 ebb05ec2367469ae
-creature 1 8 245f12c35d079dee
-npc 1 3 9581b24c163e42bc
+creature 1 8 6aa2b70966785d3a
+npc 1 3 60c5bd83a76c2822
 cell 1 4 4d5fadf56a9c5360
-tribe 1 3 2672c19856efe3fe
+tribe 1 3 d3d7c2074c68ce9c
 civ 1 4 e803fd08f81279f4
-space 1 12 a574c572f83abba3
+space 1 13 868b86941ab20e79
 shared 1 0 c29c6202f6ae9b35
 creations 1 3 5697a36d2f4ea1fd
 # rebased space: C6 (BUG-1133): the Space wire structs join the lock; golden bytes identical (tests/wire_tests.cpp)
@@ -43,3 +43,7 @@ creations 1 3 5697a36d2f4ea1fd
 # rebased cell: BUG-2011: MSG_CELL_MATE allows Host->Guest kind 2 mating call wave relay (wire bytes unchanged)
 # rebased space: BUG-2012: add std::isfinite checks in wire/space_allies.h and wire/space_planets.h (same wire bytes)
 # rebased creations: BUG-2068: add session-scoped RegCache and should_register_shared_bundle helpers in species_line_core.h; wire bytes unchanged
+# rebased session: NET-21 UTF-8 safe truncation in wire/rivals.h + PRB-09 register settings_core.h; wire bytes unchanged
+# rebased creature: NET-21 UTF-8 safe truncation in wire/adventure.h + PRB-09 register wire/creature_social.h and own_progress_logic.h; wire bytes unchanged
+# rebased npc: PRB-09 register fields_wire.h; wire bytes unchanged
+# rebased tribe: PRB-09 register wire/tribe_cmd.h; wire bytes unchanged

@@ -54,6 +54,7 @@ namespace coop_core {
 void dna_apply_own_wallet_gain(float raw, float bar_step); // defined in dna.cpp (BUG-1850, deferred outside Present)
 void dna_defer_host_add_raw(float delta);                  // defined in dna.cpp
 void dna_defer_host_set_delta(float delta, float cap);     // defined in dna.cpp
+void vote_action_cancel();                                 // defined in vote.cpp
 
 // BUG-0019: the world sent after an evolution was saved while the host's game played the
 // cinematic of the evolution (CRG_SpeciesMigrate, a caption waiting for OK): the creature in it is
@@ -762,6 +763,20 @@ PLAYER_STATE(
             g_role_tracker.on_leave(id);
     },
     [](uint8_t id) -> size_t { return g_role_tracker.held(id); });
+SESSION_STATE(
+    "session.lobby_roles", &g_role_fix,
+    [] {
+        g_lobby.clear_roles();
+        g_role_tracker.reset();
+        g_role_client_sync.reset();
+    },
+    []() -> size_t {
+        size_t n = g_role_tracker.total_held() + (g_role_client_sync.is_pending() ? 1u : 0u);
+        for (const auto& [id, pl] : g_lobby.players)
+            if (pl.role != 0)
+                n++;
+        return n;
+    });
 
 static const char* role_display_name(uint8_t role)
 {
@@ -885,14 +900,21 @@ static void vote_end()
 {
     if (g_vote_scope_fix)
         drop_vote("the session ended");
-    g_vote_action_due = nullptr; // BUG-0404: a result still waiting at the busy gate ends with its session
+    vote_action_cancel(); // BUG-0404: a result still waiting at the busy gate or queued outside frame ends with its session
     g_puppet_hold = false; // tests (coop.puppet hold, BUG-0251)
     g_puppet_hide_until = 0; // tests (coop.puppet respawn <s>, BUG-0453)
 }
+static dna_own::Tail g_dna_pending_tail;
+static std::vector<dna_ledger::Part> g_dna_pending_parts;
+static int g_dna_pending_pace = 1;
+
 // the core's own session state (DNA, editors, shares' waits, settings, the session report)
 static void core_state_end()
 {
     g_dna_pending = -1;
+    g_dna_pending_tail = {};
+    g_dna_pending_parts.clear();
+    g_dna_pending_pace = 1;
     if (g_host_away_fix) { // BUG-0085
         g_wstate.host_away = false;
         g_wstate.host_away_since = -1;
@@ -951,7 +973,8 @@ void end_session(EndPath path, bool cell)
     c.path = (uint8_t)path;
     c.flags = cell ? lifecycle::kCellToo : 0;
     lifecycle::fanout().state_resets = g_lifecycle_fix; // BUG-1055: every SESSION_STATE (mod state only)
-    lifecycle::fire(c, true);
+    // Disconnect fires inside g_sess.update(): defer needs_game teardown hooks to lifecycle::pump_game().
+    lifecycle::fire(c, path != EndPath::Disconnect);
     if (g_lifecycle_fix) {
         const std::string& rem = lifecycle::left(lifecycle::kSession);
         if (!rem.empty())
@@ -1300,6 +1323,13 @@ static void handle_world_transfer_on_join(const net::PlayerInfo& p, Remote& r)
                                " переподключился к миру Клетки (без перезагрузки)"));
         return;
     }
+    if (g_share_cine_fix && (game_busy() & busy::kShareGate) != 0) {
+        r.needs_world = true;
+        r.cine_wait_since = H->time_seconds();
+        LOG("world share for %s deferred on join: %s (BUG-0019)", p.name.c_str(),
+            busy::names(game_busy() & busy::kShareGate).c_str());
+        return;
+    }
     std::string err;
     bool save = g_save_on_share && g_adapter; // only while playing, not from menus
     r.world_sent = ((uint64_t)g_mode << 32) | modes::current_world();
@@ -1381,6 +1411,8 @@ struct PendingGuestDna {
     bool queued = false;
     uint32_t gen = 0;
     uint32_t epoch = 0;
+    uint32_t world_epoch = 0;
+    bool require_host_here = false;
     float total = 0.f;
     dna_own::Tail tail{};
     std::vector<dna_ledger::Part> parts;
@@ -1397,7 +1429,9 @@ static void flush_guest_dna_task(void*)
     g_guest_dna_pending = PendingGuestDna{};
     if (req.gen != g_guest_dna_gen || !g_sess.connected() || g_sess.role() != net::Role::Client ||
         own_progress::active() || game::mode_id() != modes::kCreature ||
-        game::stage_epoch(modes::kCreature) != req.epoch)
+        game::stage_epoch(modes::kCreature) != req.epoch ||
+        (req.world_epoch && game::world_epoch() != req.world_epoch) ||
+        (req.require_host_here && !host_here()))
         return;
     if (dna_route::host_total(false, g_wstate.host_away, game::avatar() != nullptr) != dna_route::Total::Apply)
         return;
@@ -1467,6 +1501,13 @@ static void handle_dna_message(net::Reader& r)
         tail = dna_own::Tail::read(r);
     } else
         dna_pace_heard(1);
+    if (r.ok()) {
+        // Live MSG_DNA supersedes any older total cached while elsewhere so host_away_tick never overwrites it.
+        g_dna_pending = -1.f;
+        g_dna_pending_tail = {};
+        g_dna_pending_parts.clear();
+        g_dna_pending_pace = 1;
+    }
     if (own_progress::active()) { // BUG-1469: our DNA and bar are our own (a host total is the host's)
         g_own_totals_ignored++;
         return;
@@ -1492,6 +1533,8 @@ static void handle_dna_message(net::Reader& r)
         g_guest_dna_pending.active = true;
         g_guest_dna_pending.gen = g_guest_dna_gen;
         g_guest_dna_pending.epoch = game::stage_epoch(modes::kCreature);
+        g_guest_dna_pending.world_epoch = game::world_epoch();
+        g_guest_dna_pending.require_host_here = false;
         g_guest_dna_pending.total = total;
         g_guest_dna_pending.tail = tail;
         for (const auto& p : parts) {
@@ -1507,6 +1550,45 @@ static void handle_dna_message(net::Reader& r)
         } else {
             flush_guest_dna_task(nullptr);
         }
+    }
+}
+
+void dna_flush_pending_guest()
+{
+    if (g_dna_pending < 0.f)
+        return;
+    const float total = g_dna_pending;
+    dna_own::Tail tail = g_dna_pending_tail;
+    std::vector<dna_ledger::Part> parts = std::move(g_dna_pending_parts);
+    const int pace = g_dna_pending_pace;
+    g_dna_pending = -1.f;
+    g_dna_pending_tail = {};
+    g_dna_pending_parts.clear();
+    g_dna_pending_pace = 1;
+    if (own_progress::active()) {
+        g_own_totals_ignored++;
+        return;
+    }
+    dna_pace_heard(pace);
+    g_guest_dna_pending.active = true;
+    g_guest_dna_pending.gen = g_guest_dna_gen;
+    g_guest_dna_pending.epoch = game::stage_epoch(modes::kCreature);
+    g_guest_dna_pending.world_epoch = game::world_epoch();
+    g_guest_dna_pending.require_host_here = true;
+    g_guest_dna_pending.total = total;
+    g_guest_dna_pending.tail = tail;
+    for (const auto& p : parts) {
+        if (g_guest_dna_pending.parts.size() < 16)
+            g_guest_dna_pending.parts.push_back(p);
+    }
+    g_dna_rx++;
+    if (H) {
+        if (!g_guest_dna_pending.queued) {
+            g_guest_dna_pending.queued = true;
+            H->run_outside_frame(flush_guest_dna_task, nullptr);
+        }
+    } else {
+        flush_guest_dna_task(nullptr);
     }
 }
 
@@ -1651,7 +1733,7 @@ LIFECYCLE_STATE(
         g_world_time_slew_at = 0.0;
         g_offer_received_at = 0.0;
     },
-    []() -> size_t { return 0; });
+    []() -> size_t { return (g_world_time_slew_at != 0.0 ? 1u : 0u) + (g_offer_received_at != 0.0 ? 1u : 0u); });
 
 static void handle_world_time_message(net::Reader& r)
 {
@@ -1934,8 +2016,28 @@ static void handle_custom_message(uint8_t type, uint8_t from, net::Reader& r)
     if (from == 0 && gate_drops(type)) {
         if (type == net::MSG_DNA) {
             float total = r.f32();
-            if (r.ok() && std::isfinite(total) && total >= 0.f && total <= 1e7f)
-                g_dna_pending = total;
+            if (r.ok() && std::isfinite(total) && total >= 0.f && total <= 1e7f) {
+                std::vector<dna_ledger::Part> parts;
+                int pace = 1;
+                dna_own::Tail tail;
+                if (r.ok() && r.left() >= 1) {
+                    unsigned n = r.u8();
+                    for (unsigned i = 0; i < n && r.left() >= 6; i++) {
+                        uint8_t c = r.u8(), pl = r.u8();
+                        float a = r.f32();
+                        if (c >= 1 && c <= 4 && std::isfinite(a) && std::fabs(a) < 100000)
+                            parts.push_back({(dna_ledger::Cause)c, pl, a});
+                    }
+                    pace = r.ok() && r.left() >= 1 ? (int)r.u8() : 1;
+                    tail = dna_own::Tail::read(r);
+                }
+                if (r.ok()) {
+                    g_dna_pending = total;
+                    g_dna_pending_tail = tail;
+                    g_dna_pending_parts = std::move(parts);
+                    g_dna_pending_pace = pace;
+                }
+            }
         }
         g_wstate.place_dropped++;
         return;
@@ -2107,6 +2209,7 @@ void end_open_session()
 {
     if (g_sess.role() != net::Role::None) {
         g_sess.leave("restart");
+        rejoin::clear(net::g_fix.join_seen);
         end_session(EndPath::Restart, true);
     }
 }
@@ -2134,8 +2237,10 @@ bool do_join(const std::string& addr, std::string& err)
     g_joining_addr = recent::clean_address(addr);
     g_sess.rejoin_token = rejoin::token_for_join(H->instance_id(), addr, g_name); // BUG-0235, BUG-1001
     g_sess.resume_receipt = world::resume_receipt_for_join(addr);                 // BUG-0869
-    if (!g_sess.join(addr, g_name, err))
+    if (!g_sess.join(addr, g_name, err)) {
+        rejoin::clear(false);
         return false;
+    }
     { // the chat log goes into problem reports: no public address there; streamer mode hides all IP octets (BUG-1692)
         if (coop_ui::mask_ip_now()) {
             chat_log(std::string("* ") + i18n::tr("joining ***.***.***.***", "подключение к ***.***.***.***"));

@@ -144,7 +144,7 @@ struct Tribute {
     {
         w.u32(npc);
         w.u8(action);
-        w.str8(name.size() > kMaxName ? name.substr(0, kMaxName) : name);
+        w.str8(name.substr(0, utf8::cut_bytes(name, kMaxName)));
     }
     bool read(net::Reader& r)
     {

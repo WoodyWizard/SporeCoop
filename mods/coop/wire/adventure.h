@@ -379,7 +379,7 @@ struct HostAdventure {
         w.u8(active ? 1u : 0u);
         put_key(w, raw_key);
         put_key(w, mission);
-        std::string t = title.size() > kMaxTitleLen ? title.substr(0, kMaxTitleLen) : title;
+        std::string t = title.substr(0, utf8::cut_bytes(title, kMaxTitleLen));
         w.str8(t);
     }
     bool read(net::Reader& r)

@@ -116,6 +116,12 @@ bool downed_partner_tag(uint8_t id, std::string& out);
 #include "host_world.h"
 #include "own_world.h"
 #include "diag_coop.h"
+namespace support {
+void frame_phases_begin();
+void frame_phase_enter(diag_perf::Phase p, double now);
+void frame_phase_leave(diag_perf::Phase p, double now);
+void frame_phases_commit();
+} // namespace support
 #include "trace.h"
 #include "view_centres.h"
 #include "coop_state.h"
@@ -623,73 +629,76 @@ static bool g_away_editor_fix = true;
 COOP_FIX("core.away_through_editor", "BUG-1422", g_away_editor_fix,
          "creature: the DNA a guest earned while the host was away is kept through the guest's own editor (it went lost when the guest evolved before the host was back)");
 void dna_apply_own_wallet_gain(float raw, float bar_step); // defined in dna.cpp (BUG-1850 / BUG-1868)
+void dna_defer_host_add_raw(float delta);                  // defined in dna.cpp
+void dna_flush_pending_guest();                            // defined in session_glue.cpp
 void host_away_tick(double now)
 {
     if (stage_mode(g_mode) && g_world)
         g_wstate.stage_world = g_world;
     if (g_dna_owed > 0 && g_sess.role() == net::Role::Host) {
-        auto o = dna_route::owed(g_away_dna_stage_fix, g_mode, stage_mode(g_mode), game::avatar() != nullptr, g_world,
-                                 g_dna_owed_world, modes::kCreature);
-        if (o == dna_route::Owed::Pay) {
-            dna_host_gain({dna_ledger::Cause::Owed, 0, g_dna_owed}, game::dna());
-            if (own_dna_on() && g_mode == modes::kCreature) {
-                // BUG-1868: in Own Wallet mode with all.dna_pace, pace shared evolution_bar while crediting full wallet DNA.
-                const float bar_step = dna_pace_gain(g_dna_owed);
-                if (bar_step < g_dna_owed - 0.001f)
-                    dna_apply_own_wallet_gain(g_dna_owed, bar_step);
-                else
-                    game::dna_add_raw(g_dna_owed);
-            } else {
-                game::dna_add_raw(g_dna_owed);
+        if (own_progress::active()) {
+            g_dna_owed = 0;
+        } else {
+            auto o = dna_route::owed(g_away_dna_stage_fix, g_mode, stage_mode(g_mode), game::avatar() != nullptr, g_world,
+                                     g_dna_owed_world, modes::kCreature);
+            if (o == dna_route::Owed::Pay) {
+                dna_host_gain({dna_ledger::Cause::Owed, 0, g_dna_owed}, game::dna());
+                if (own_dna_on() && g_mode == modes::kCreature) {
+                    // BUG-1868: in Own Wallet mode with all.dna_pace, pace shared evolution_bar while crediting full wallet DNA.
+                    const float bar_step = dna_pace_gain(g_dna_owed);
+                    if (bar_step < g_dna_owed - 0.001f)
+                        dna_apply_own_wallet_gain(g_dna_owed, bar_step);
+                    else
+                        dna_defer_host_add_raw(g_dna_owed);
+                } else {
+                    dna_defer_host_add_raw(g_dna_owed);
+                }
+                feed(std::string(i18n::tr("DNA your partners earned meanwhile: +", "ДНК, заработанные напарниками: +")) +
+                     std::to_string((int)g_dna_owed));
+                g_dna_owed = 0;
+                g_dna_owed_paid++;
+            } else if (o == dna_route::Owed::Clear) { // BUG-0233: another stage or world
+                LOG("owed DNA %.1f dropped: owed in world %08X, now mode %08X world %08X", g_dna_owed, g_dna_owed_world,
+                    g_mode, g_world);
+                g_dna_owed = 0;
+                g_wstate.owed_dropped++;
             }
-            feed(std::string(i18n::tr("DNA your partners earned meanwhile: +", "ДНК, заработанные напарниками: +")) +
-                 std::to_string((int)g_dna_owed));
-            g_dna_owed = 0;
-            g_dna_owed_paid++;
-        } else if (o == dna_route::Owed::Clear) { // BUG-0233: another stage or world
-            LOG("owed DNA %.1f dropped: owed in world %08X, now mode %08X world %08X", g_dna_owed, g_dna_owed_world,
-                g_mode, g_world);
-            g_dna_owed = 0;
-            g_wstate.owed_dropped++;
         }
     }
     if (g_dna_spend_owed < 0 && g_sess.role() == net::Role::Host) {
-        // CORE-14 (BUG-1506): the spend is taken off in the world it was owed in only (as g_dna_owed, BUG-0233)
-        auto o = g_spend_owed_world_fix
-                     ? dna_route::owed(true, g_mode, stage_mode(g_mode), game::avatar() != nullptr, g_world,
-                                       g_dna_spend_owed_world, modes::kCreature)
-                     : (g_mode == modes::kCreature && game::avatar() ? dna_route::Owed::Pay : dna_route::Owed::Keep);
-        if (o == dna_route::Owed::Pay) {
-            float avail = std::max(0.f, game::dna());
-            if (avail > 0.5f) {
-                float d = std::max(g_dna_spend_owed, -avail); // BUG-0466: never below 0
-                dna_host_gain({dna_ledger::Cause::Earned, 0, d}, game::dna());
-                game::dna_add_raw(d);
-                // GD-28 (BUG-1817): retain any unpaid shared-pool shortfall for future DNA gains instead of forgiving it.
-                if (settings::get(settings::kSharedDna) == 1) {
-                    g_dna_spend_owed -= d;
-                    if (g_dna_spend_owed > -0.5f)
+        if (own_progress::active()) {
+            g_dna_spend_owed = 0.f;
+        } else {
+            // CORE-14 (BUG-1506): the spend is taken off in the world it was owed in only (as g_dna_owed, BUG-0233)
+            auto o = g_spend_owed_world_fix
+                         ? dna_route::owed(true, g_mode, stage_mode(g_mode), game::avatar() != nullptr, g_world,
+                                           g_dna_spend_owed_world, modes::kCreature)
+                         : (g_mode == modes::kCreature && game::avatar() ? dna_route::Owed::Pay : dna_route::Owed::Keep);
+            if (o == dna_route::Owed::Pay) {
+                float avail = std::max(0.f, game::dna());
+                if (avail > 0.5f) {
+                    float d = std::max(g_dna_spend_owed, -avail); // BUG-0466: never below 0
+                    dna_host_gain({dna_ledger::Cause::Earned, 0, d}, game::dna());
+                    dna_defer_host_add_raw(d);
+                    // GD-28 (BUG-1817): retain any unpaid shared-pool shortfall for future DNA gains instead of forgiving it.
+                    if (settings::get(settings::kSharedDna) == 1) {
+                        g_dna_spend_owed -= d;
+                        if (g_dna_spend_owed > -0.5f)
+                            g_dna_spend_owed = 0.f;
+                    } else {
                         g_dna_spend_owed = 0.f;
-                } else {
-                    g_dna_spend_owed = 0.f;
+                    }
                 }
+            } else if (o == dna_route::Owed::Clear) {
+                LOG("owed spend %.1f dropped: owed in world %08X, now mode %08X world %08X (BUG-1506)", g_dna_spend_owed,
+                    g_dna_spend_owed_world, g_mode, g_world);
+                g_dna_spend_owed = 0;
+                g_spend_owed_dropped++;
             }
-        } else if (o == dna_route::Owed::Clear) {
-            LOG("owed spend %.1f dropped: owed in world %08X, now mode %08X world %08X (BUG-1506)", g_dna_spend_owed,
-                g_dna_spend_owed_world, g_mode, g_world);
-            g_dna_spend_owed = 0;
-            g_spend_owed_dropped++;
         }
     }
-    if (g_dna_pending >= 0 && g_sess.role() == net::Role::Client && host_here() && game::avatar() && !g_wstate.host_away) {
-        float d = g_dna_pending - game::dna(); // the host's total, once we play its world
-        if (d != 0 && g_own_heard && g_dna_bar_set_fix)
-            game::dna_set_raw(g_dna_pending); // WP-D: our own DNA (the bar follows the host's next total)
-        else if (d != 0)
-            game::dna_add_raw(d);
-        g_dna_pending = -1;
-        g_dna_rx++;
-    }
+    if (g_dna_pending >= 0 && g_sess.role() == net::Role::Client && host_here() && game::avatar() && !g_wstate.host_away)
+        dna_flush_pending_guest();
     // away: in the main menu for 1.5 s (not a passing state between two worlds); back: in our world
     // with its creature for 1 s (a guest gain sent while the host loads is dropped there)
     if (g_host_away_fix && g_wstate.host_away && !g_sess.connected()) {
@@ -1138,6 +1147,23 @@ static void frame_votes_and_ui(double now)
     menu_tick(now);
 }
 
+namespace {
+struct FramePhase {
+    const SkHost* host;
+    diag_perf::Phase phase;
+    FramePhase(const SkHost* h, diag_perf::Phase p) : host(h), phase(p)
+    {
+        if (host)
+            support::frame_phase_enter(phase, host->time_seconds());
+    }
+    ~FramePhase()
+    {
+        if (host)
+            support::frame_phase_leave(phase, host->time_seconds());
+    }
+};
+} // namespace
+
 // on_frame, phase: the host's world (share, save strip) and the modules that tick before the mode is read again
 static void frame_world_ticks(double now)
 {
@@ -1149,7 +1175,7 @@ static void frame_world_ticks(double now)
     copy_notice_tick();                                     // BUG-1434
     savestrip::tick();
     {
-        support::PhaseScope sc(H, diag_perf::Phase::NPC);
+        FramePhase sc(H, diag_perf::Phase::NPC);
         npc::tick(now);
     }
     player_rules::tick(now); // BUG-0558: the host's UFO on the guests
@@ -1161,7 +1187,7 @@ static void frame_world_ticks(double now)
     parts::tick(now); // BUG-0401
     effects::tick(now); // BUG-0451: sends the queued effects on the main thread
     {
-        support::PhaseScope sc(H, diag_perf::Phase::Social);
+        FramePhase sc(H, diag_perf::Phase::Social);
         social::tick(now);
     }
     creature_rivals::tick(now); // WP-R3 (BUG-1547): Creature Rivals nests, per-player species tables, race & draft
@@ -1334,7 +1360,7 @@ static void frame_stage_ticks(double now)
     dna_spend_tick(now); // BUG-0466
     dna_notices_tick(now);
     {
-        support::PhaseScope sc(H, diag_perf::Phase::Tribe);
+        FramePhase sc(H, diag_perf::Phase::Tribe);
         tribe::tick(now);
     }
     bool walk_done = !gamefixes::leave_walk_armed();
@@ -1345,13 +1371,13 @@ static void frame_stage_ticks(double now)
         }, &walk_done);
     cellsync::tick(now);
     {
-        support::PhaseScope sc(H, diag_perf::Phase::Civ);
+        FramePhase sc(H, diag_perf::Phase::Civ);
         civ::tick(now);
         civ_wallet::tick(now); // BUG-1468: every player's own Civ money (civ.own_money)
         civ::planner_probe_tick(); // BUG-0682 tests (off unless `coop.civ planner_probe on`)
     }
     {
-        support::PhaseScope sc(H, diag_perf::Phase::Space);
+        FramePhase sc(H, diag_perf::Phase::Space);
         squadron::tick(now);
         autoupdate::tick();
         spacecoop::tick(now);
@@ -1435,39 +1461,41 @@ void on_frame(void*, int, void*)
     modes::CellScope cell_scope; // BUG-0271: no game code runs in here, the pool check holds for it
     game::LiveScope live_scope;  // BUG-0426: the object list of this frame (game::listed) holds in here
     double now = H->time_seconds();
+    support::frame_phases_begin();
     {
-        support::PhaseScope sc(H, diag_perf::Phase::World);
+        FramePhase sc(H, diag_perf::Phase::World);
         frame_observe(now);
     }
     {
-        support::PhaseScope sc(H, diag_perf::Phase::Networking);
+        FramePhase sc(H, diag_perf::Phase::Networking);
         frame_receive(now);
     }
     {
-        support::PhaseScope sc(H, diag_perf::Phase::UI);
+        FramePhase sc(H, diag_perf::Phase::UI);
         frame_votes_and_ui(now);
     }
     {
-        support::PhaseScope sc(H, diag_perf::Phase::World);
+        FramePhase sc(H, diag_perf::Phase::World);
         frame_world_ticks(now);
     }
     {
-        support::PhaseScope sc(H, diag_perf::Phase::Networking);
+        FramePhase sc(H, diag_perf::Phase::Networking);
         frame_send_totals(now);
     }
     {
-        support::PhaseScope sc(H, diag_perf::Phase::World);
+        FramePhase sc(H, diag_perf::Phase::World);
         frame_local_update(now);
         frame_stage_ticks(now);
     }
     {
-        support::PhaseScope sc(H, diag_perf::Phase::Networking);
+        FramePhase sc(H, diag_perf::Phase::Networking);
         frame_send_state(now);
     }
     {
-        support::PhaseScope sc(H, diag_perf::Phase::World);
+        FramePhase sc(H, diag_perf::Phase::World);
         frame_drive(now);
     }
+    support::frame_phases_commit();
     support::record_mod_frame_ms((H->time_seconds() - now) * 1000.0);
 }
 
@@ -3141,6 +3169,8 @@ void on_unload()
     editor_depth::shutdown();
     creations::unmount_slot_cache();
     creations::library_shutdown();
+    sreport::on_unload();
+    memcensus::on_unload();
     support::on_unload();
     fov::shutdown();
     gamefixes::shutdown();
@@ -3641,9 +3671,9 @@ static void init_player_modules()
         sc.world_name = [] { return modes::current_world_name(); };
         // BUG-1680: gate spaceext::rivals() on kSpace so sticky Space Rivals never breaks non-Space Together systems
         sc.rivals = [] { return (g_mode == modes::kSpace && spaceext::rivals()) || rivals::active_in_stage() || pfind::g_test_rivals; }; // (tests: coop.find rivals 1)
-        sc.holds_world = [] { // BUG-1502: an editor or a load keeps the world (and the session) started
+        sc.holds_world = [] { // BUG-1502: an editor, load, or Space Galactic Adventure keeps the open world started
             uint32_t m = game::mode_id();
-            return m == modes::kEditor || m == modes::kEdit || m == modes::kLoad;
+            return m == modes::kEditor || m == modes::kEdit || m == modes::kLoad || m == modes::kScenario;
         };
         sc.feed = feed;
         settings::init(H, M, sc);

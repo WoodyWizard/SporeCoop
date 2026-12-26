@@ -931,17 +931,22 @@ void sync_tick(double now)
         g_P.sess->send_reliable_to(p.id, net::MSG_DIAG, w);
         break;
     }
-    for (auto it = g_guests.begin(); it != g_guests.end();) { // players that left
-        bool here = false;
-        for (auto& p : g_P.sess->players())
-            here |= p.id == it->first;
-        it = here ? std::next(it) : g_guests.erase(it);
-    }
+}
+
+void sync_on_player_leave(uint8_t id)
+{
+    if (!g_rejoin_grace_fix)
+        return;
+    g_guests.erase(id);
+    g_guest_paths.erase(id);
+    g_guest_path_time.erase(id);
 }
 
 void sync_on_session_end()
 {
     g_guests.clear();
+    g_guest_paths.clear();
+    g_guest_path_time.clear();
     g_host_totals.clear();
     g_mark_last.clear();
     g_guest_told_place = 0;

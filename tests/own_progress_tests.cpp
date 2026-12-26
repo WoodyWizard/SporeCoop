@@ -113,6 +113,11 @@ static void queued_rewards()
     gains.queue(5, 2);
     CHECK(!gains.flush(2, report, pay, [](Values&) { return false; }));
     CHECK(gains.owed == 0 && game.dna == 120); // Failed read suppresses this report without a second payout.
+
+    // NET-23 / PRB-08: world mismatch suppresses stale deferred gains without mutating game state
+    gains.queue(25, 2);
+    CHECK(gains.flush(3, report, pay, read));
+    CHECK(gains.owed == 0 && game.dna == 120);
 }
 
 int main()
