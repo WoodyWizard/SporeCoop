@@ -348,7 +348,7 @@ static void test_space_npc_ui_list()
 
     auto list = build_space_npc_ui_list(snaps, true);
     CHECK(list.size() == 4, "all 4 NPC empires included");
-    // Allied first (sorted by name: "" before "Zealot Empire"), then neutral, then hostile
+    // Pass 3 (SGA-18): Allied first ("" before "Zealot Empire"), then Hostile ("Grox"), then Neutral ("Trader League")
     CHECK(list[0].npc_id == 0x80000004u && list[0].allied && !list[0].hostile && list[0].can_protect &&
               !list[0].can_smooth && list[0].can_turn,
           "maxed allied empire has can_protect=true and can_smooth=false");
@@ -360,19 +360,19 @@ static void test_space_npc_ui_list()
     CHECK(list[1].label.find("Zealot Empire") != std::string::npos && list[1].label.find("Ally") != std::string::npos,
           "allied label shows readable name and Ally");
 
-    CHECK(list[2].npc_id == 0x80000002u && !list[2].allied && !list[2].hostile && !list[2].can_protect &&
+    CHECK(list[2].npc_id == 0x80000003u && !list[2].allied && list[2].hostile && !list[2].can_protect &&
               list[2].can_smooth && list[2].can_turn,
-          "neutral Trader League flags correct");
-
-    CHECK(list[3].npc_id == 0x80000003u && !list[3].allied && list[3].hostile && !list[3].can_protect &&
-              list[3].can_smooth && list[3].can_turn,
-          "hostile Grox sorted last with hostile=true");
-    CHECK(list[3].label.find("Grox") != std::string::npos && list[3].label.find("War") != std::string::npos,
+          "hostile Grox sorted ahead of neutral with hostile=true");
+    CHECK(list[2].label.find("Grox") != std::string::npos && list[2].label.find("War") != std::string::npos,
           "hostile label shows readable name and War");
+
+    CHECK(list[3].npc_id == 0x80000002u && !list[3].allied && !list[3].hostile && !list[3].can_protect &&
+              list[3].can_smooth && list[3].can_turn,
+          "neutral Trader League flags correct");
 
     // Without rival: can_turn is false
     auto solo = build_space_npc_ui_list(snaps, false);
-    CHECK(!solo[0].can_turn && !solo[2].can_turn, "can_turn disabled when no rival present");
+    CHECK(!solo[0].can_turn && !solo[3].can_turn, "can_turn disabled when no rival present");
 
     // Cap at kMaxSpaceNpcUiEntries (16)
     std::vector<SpaceNpcSnapshot> many;
@@ -1068,6 +1068,107 @@ static void test_pass2_space_rivals_fixes()
           "SkipRivalEmbassy never takes Uber Turret persistence path");
 }
 
+static void test_pass3_space_rivals_fixes()
+{
+    printf("space_rivals: Pass 3 fixes (SGA-03, SGA-18, SGA-20, SGA-33)\n");
+    using namespace spacerivals;
+
+    // SGA-03: Colony-loss drain task avoids 60 Hz spin when all queued losses are on the landed star.
+    CHECK(!has_drainable_colony_loss({}, 0u), "empty colony loss queue needs no drain");
+    CHECK(!has_drainable_colony_loss({101u}, 101u), "queued loss on landed star does not spin");
+    CHECK(has_drainable_colony_loss({101u}, 0u), "queued loss drains once lifted off");
+    CHECK(has_drainable_colony_loss({101u, 202u}, 101u), "another off-planet queued loss still drains");
+
+    // SGA-18: Hostile NPC survives 20+ Neutral empires; allied strictly requires flag_ally; sync list uncapped from 16.
+    std::vector<SpaceNpcSnapshot> crowded;
+    for (uint32_t i = 1; i <= 20; i++)
+        crowded.push_back({0x80002000u + i, "Neutral-" + std::to_string(i), 10.0f, false, false});
+    crowded.push_back({0x80002900u, "FriendlyNoAllyFlag", 85.0f, false, false}); // rel >= 70 but NO alliance flag
+    crowded.push_back({0x80002901u, "HostileEnemy", -60.0f, false, true});
+    crowded.push_back({0x80002902u, "TrueAlly", 75.0f, true, false});
+
+    auto ui_list = build_space_npc_ui_list(crowded, true);
+    CHECK(ui_list.size() == kMaxSpaceNpcUiEntries, "UI list capped at 16");
+    CHECK(ui_list[0].npc_id == 0x80002902u && ui_list[0].allied && ui_list[0].can_protect,
+          "true ally (flag_ally) ranked #1 with can_protect=true");
+    CHECK(ui_list[1].npc_id == 0x80002901u && ui_list[1].hostile && !ui_list[1].allied,
+          "hostile NPC ranked #2 ahead of 20 neutral empires (not evicted)");
+
+    auto sync_list = build_space_npc_list_capped(crowded, true, 64);
+    CHECK(sync_list.size() == 23, "guest_sync_npc_rels list keeps all 23 met NPCs beyond 16-entry UI cap");
+    bool checked_no_flag = false;
+    for (const auto& item : sync_list) {
+        if (item.npc_id == 0x80002900u) {
+            CHECK(!item.allied && !item.can_protect, "rel >= 70 without flag_ally is NOT allied / protectable");
+            checked_no_flag = true;
+        }
+    }
+    CHECK(checked_no_flag, "high-rel non-allied empire found in sync list");
+
+    // SGA-20: space.rivals.emig v2 persists FinaleState + SpaceChronicleTracker (even when emig store empty),
+    // while remaining backward-compatible with v1 emig-only blobs.
+    EmigrationStore emig;
+    EmigrationRecord er;
+    er.orig_home_star = 100u;
+    er.orig_home_planet = 0x01000064u;
+    er.new_home_star = 200u;
+    er.new_home_planet = 0x020000C8u;
+    er.target_cities = 3;
+    er.old_planet_name = "Earth";
+    er.new_planet_name = "Mars";
+    er.colony_pack_granted = true;
+    emig.by_key["guestA"] = er;
+
+    FinaleState fin;
+    CHECK(fin.claim_first(1), "player 1 claims core first");
+    fin.winner = 1;
+    fin.bonus = kPtsCoreFinale;
+    fin.totals[0] = 100;
+    fin.totals[1] = 290;
+
+    SpaceChronicleTracker chr;
+    CHECK(chr.note_colony(0, 0x01000333u, false) == ::rivals::kPtsSpaceColony, "note colony");
+    CHECK(chr.note_ally(1, 0x80000055u) == ::rivals::kPtsSpaceAlly, "note ally");
+    CHECK(chr.note_war_capture(1, 777u, false) == ::rivals::kPtsWarWon, "note war capture");
+    CHECK(chr.has_any(), "chronicle tracker reports non-empty state");
+
+    auto v2_blob = encode_space_rivals_store_v2(emig, fin, chr);
+    EmigrationStore out_emig;
+    FinaleState out_fin;
+    SpaceChronicleTracker out_chr;
+    CHECK(decode_space_rivals_store(2u, v2_blob, out_emig, out_fin, out_chr), "v2 blob decodes cleanly");
+    CHECK(out_emig.by_key.count("guestA") == 1 && out_emig.by_key["guestA"].new_home_star == 200u,
+          "v2 preserves emigration store");
+    CHECK(out_fin.awarded && out_fin.first_player == 1 && out_fin.winner == 1 && out_fin.totals[1] == 290,
+          "v2 preserves FinaleState");
+    CHECK(!out_fin.claim_first(0), "reloaded FinaleState rejects second Core +150 claim");
+    CHECK(out_chr.note_war_capture(1, 777u, false) == 0, "reloaded wars_won rejects duplicate war capture award");
+    CHECK(out_chr.note_colony(0, 0x01000333u, false) == 0, "reloaded colonies rejects duplicate colony award");
+    CHECK(out_chr.note_ally(1, 0x80000055u) == 0, "reloaded allies rejects duplicate ally award");
+
+    // Empty emig store with FinaleState still roundtrips in v2
+    EmigrationStore empty_emig;
+    auto fin_only_blob = encode_space_rivals_store_v2(empty_emig, fin, SpaceChronicleTracker{});
+    CHECK(decode_space_rivals_store(2u, fin_only_blob, out_emig, out_fin, out_chr), "finale-only v2 decodes");
+    CHECK(out_emig.by_key.empty() && out_fin.awarded && out_fin.first_player == 1, "finale-only v2 preserved");
+
+    // Legacy v1 blob fallback
+    auto v1_blob = emig.encode();
+    CHECK(decode_space_rivals_store(1u, v1_blob, out_emig, out_fin, out_chr), "v1 fallback decodes cleanly");
+    CHECK(out_emig.by_key.count("guestA") == 1 && !out_fin.awarded && !out_chr.has_any(),
+          "v1 fallback restores emig with clean finale/chronicle");
+
+    // SGA-33: RecentStarOwnership validates ownership + grace window and rejects spoofed stars.
+    RecentStarOwnership own;
+    own.note(1, 555u, 100.0);
+    CHECK(own.owned_recently(1, 555u, 110.0), "owned star valid within 15s grace window");
+    CHECK(!own.owned_recently(1, 555u, 116.0), "expired star rejected after 15s grace window");
+    CHECK(!own.owned_recently(1, 999u, 110.0), "unowned spoofed star rejected");
+    CHECK(!own.owned_recently(2, 555u, 110.0), "other player's star rejected");
+    own.on_leave(1);
+    CHECK(own.count_for(1) == 0u && !own.owned_recently(1, 555u, 110.0), "on_leave clears recent star ownership");
+}
+
 int main()
 {
     test_r5_emigration_filtering_and_scoring();
@@ -1087,6 +1188,7 @@ int main()
     test_bug14_pending_host_money();
     test_p2_11_shrink_city_ptrs();
     test_pass2_space_rivals_fixes();
+    test_pass3_space_rivals_fixes();
     printf("space_rivals_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

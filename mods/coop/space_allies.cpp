@@ -33,7 +33,9 @@
 #include "designs.h"
 #include "game.h"
 #include "modes.h"
+#include "net/compat.h"
 #include "own_world.h"
+#include "pause_guard_rt.h"
 #include "rivals.h"
 #include "savestrip.h"
 #include "space_allies.h"
@@ -673,6 +675,16 @@ static void restore_planet(Mirror& m, uint32_t id)
     if (it == m.planets.end() || !it->second.on)
         return;
     it->second.on = false;
+    // Pass 3 (SGA-03): Never wipe cCivData or revert fields on a rival star conquered by local player.
+    uint32_t sid = id & 0xFFFFFFu;
+    void* star = spacecoop::star_record(sid);
+    uint32_t cur_owner = readable(star, 0x58) ? F<uint32_t>(star, 0x54) : 0xFFFFFFFFu;
+    uint32_t snap_owner = m.stars.count(sid) ? m.stars[sid].emp : 0xFFFFFFFFu;
+    if (should_skip_mirror_restore_for_owner(it->second.own, cur_owner, snap_owner, my_pol())) {
+        it->second.civ.clear();
+        it->second.kept_host_home = false;
+        return;
+    }
     if (void* rec = it->second.rec) {
         PlanetSnap& s = it->second;
         auto civ = ptr_vec((uint8_t*)rec + 0x15C, 64);
@@ -681,8 +693,8 @@ static void restore_planet(Mirror& m, uint32_t id)
         s.civ.assign(civ.begin() + std::min(s.civ_before, civ.size()), civ.end());
         void** b = F<void**>(rec, 0x15C);
         F<void**>(rec, 0x160) = b + std::min(s.civ_before, civ.size());
-        if (should_restore_host_home_civ(s.kept_host_home, m.id, spacerivals::is_relinquished_host_home(id),
-                                         s.civ_before)) {
+        if (should_restore_host_home_civ(s.kept_host_home, m.online ? m.id : (uint8_t)0xFF,
+                                         spacerivals::is_relinquished_host_home(id), s.civ_before)) {
             uint32_t mp = my_pol();
             for (size_t i = 0; i < std::min(s.civ_before, civ.size()); i++)
                 if (readable(civ[i], 0x18))
@@ -705,12 +717,62 @@ static void restore_star(Mirror& m, uint32_t id)
         return;
     if (void* s = spacecoop::star_record(id)) {
         StarSnap& z = it->second;
+        uint32_t cur_owner = readable(s, 0x58) ? F<uint32_t>(s, 0x54) : 0xFFFFFFFFu;
+        // Pass 3 (SGA-03): Guard against reverting a star conquered by local player back to unowned tech-0.
+        if (should_skip_mirror_restore_for_owner(false, cur_owner, z.emp, my_pol())) {
+            if (m.emp)
+                erase_from_vec((uint8_t*)m.emp + 0x88, s);
+            return;
+        }
         F<uint32_t>(s, 0x54) = z.emp;
         F<uint32_t>(s, 0x4C) = z.tech;
         F<uint32_t>(s, 0x5C) = z.flags;
         memcpy((uint8_t*)s + 0x74, z.species, 12);
         if (m.emp)
             erase_from_vec((uint8_t*)m.emp + 0x88, s); // cEmpire::mStars
+    }
+}
+
+static void free_detached_civs(std::vector<void*>& civs);
+
+// Pass 3 (SGA-03): Detach conquered rival mirror star/planets from mirror tables without restoring
+// star/planet fields or freeing the winner's conquered cCivData.
+void release_captured_mirror_star(uint32_t star_id, uint32_t /*new_pol*/)
+{
+    if (!star_id)
+        return;
+    void* star = spacecoop::star_record(star_id);
+    void* ap = context() == 0 ? active_planet_record() : nullptr;
+    for (auto& [n, m] : g_m) {
+        bool touched = false;
+        if (m.stars.erase(star_id) > 0) {
+            if (m.emp && star)
+                erase_from_vec((uint8_t*)m.emp + 0x88, star);
+            touched = true;
+        }
+        for (auto it = m.planets.begin(); it != m.planets.end();) {
+            if ((it->first & 0xFFFFFFu) == star_id && !it->second.own) {
+                if (!it->second.on && !it->second.civ.empty() && it->second.rec != ap)
+                    free_detached_civs(it->second.civ);
+                else
+                    it->second.civ.clear(); // Winner's rec+0x15C now owns the conquered cCivData.
+                if (it->second.rec)
+                    vcall<void>(it->second.rec, 1);
+                it = m.planets.erase(it);
+                touched = true;
+            } else {
+                ++it;
+            }
+        }
+        m.wanted.erase(std::remove_if(m.wanted.begin(), m.wanted.end(),
+                                      [star_id](uint32_t pid) { return (pid & 0xFFFFFFu) == star_id; }),
+                       m.wanted.end());
+        for (auto it = m.raids.begin(); it != m.raids.end();)
+            it = ((it->first & 0xFFFFFFu) == star_id) ? m.raids.erase(it) : std::next(it);
+        for (auto it = m.helper_announcements.begin(); it != m.helper_announcements.end();)
+            it = ((it->first & 0xFFFFFFu) == star_id) ? m.helper_announcements.erase(it) : std::next(it);
+        if (touched && H && M)
+            H->log(M, SK_INFO, "allies: detached conquered mirror star %u from '%s'", star_id, m.name.c_str());
     }
 }
 
@@ -843,7 +905,7 @@ static bool add_star(Mirror& m, void* s)
 
 static const std::vector<uint8_t>* mirror_city_blob(const Mirror& m, uint32_t planet)
 {
-    if (m.id < net::kMaxPlayers) {
+    if (m.online && m.id < net::kMaxPlayers) {
         if (const auto* b = spacemap::partner_city_blob(m.id, planet))
             return b;
     }
@@ -871,7 +933,7 @@ static void add_planet(Mirror& m, void* rec)
     s.flags = F<uint32_t>(rec, 0x2C);
     s.civ_before = ptr_vec((uint8_t*)rec + 0x15C, 64).size();
     cdecl_call<void>(a_PlanetTech, rec, 5);
-    bool keep_host_home = (m.id == 0 && spacerivals::is_relinquished_host_home(id) && s.civ_before > 0);
+    bool keep_host_home = (m.online && m.id == 0 && spacerivals::is_relinquished_host_home(id) && s.civ_before > 0);
     s.kept_host_home = keep_host_home;
     const std::vector<uint8_t>* pblob = mirror_city_blob(m, id);
     uint32_t pblob_hash = pblob ? blob_fnv1a(*pblob) : 0u;
@@ -979,6 +1041,7 @@ static void add_planet_own(Mirror& m, void* rec)
 
 static const char* kOwnStar = "your own star system";
 static bool g_reapplying_landed = false;
+CALL_GUARD("space_allies.reapplying_landed", g_reapplying_landed); // Pass 3 (PRB-04)
 static bool g_mirror_save_strip_fix = true;
 COOP_FIX("allies.mirror_save_strip", "BUG-1675", g_mirror_save_strip_fix,
          "space: temporarily unapply a landed partner mirror empire around SaveGame so synthetic mirror state never leaks into saves");
@@ -1014,7 +1077,7 @@ static std::string blocked(Mirror& m, uint32_t planet, void*& rec, void*& star)
     if (F<uint32_t>(star, 0x5C) & 3)
         return "a home star";
     bool on = m.planets.count(planet) && m.planets[planet].on;
-    bool relinq = (m.id == 0 && spacerivals::is_relinquished_host_home(planet));
+    bool relinq = (m.online && m.id == 0 && spacerivals::is_relinquished_host_home(planet));
     if (!on && !relinq && F<uint32_t>(rec, 0x194) >= 4)
         return "a civilization lives there";
     void* ap = active_planet_record();
@@ -1064,18 +1127,26 @@ static void apply_mirror_appearance(Mirror& m, bool force_species)
 {
     if (!m.emp)
         return;
-    bool from_partner = false;
-    void* want_sp = resolve_partner_species(m.id, from_partner);
-    if (want_sp && (force_species || want_sp != m.species_set)) {
-        thiscall<void>(a_SetSpecies, m.emp, want_sp);
-        m.species_set = want_sp;
-        m.species_is_partner = from_partner;
+    // Pass 3 (SGA-19): Offline frozen mirrors keep their previously applied species/designs and never
+    // read a potentially reused player slot ID.
+    uint8_t active_id = (m.online && m.id < net::kMaxPlayers) ? m.id : (uint8_t)0xFF;
+    if (active_id < net::kMaxPlayers || !m.species_set) {
+        bool from_partner = false;
+        void* want_sp = resolve_partner_species(active_id, from_partner);
+        if (want_sp && (force_species || want_sp != m.species_set)) {
+            thiscall<void>(a_SetSpecies, m.emp, want_sp);
+            m.species_set = want_sp;
+            m.species_is_partner = from_partner;
+        }
+        if (active_id < net::kMaxPlayers)
+            m.species_key_seen = creations::player_key(active_id, creations::kCreature).instance;
+        str_assign((uint8_t*)m.emp + 0x3C, utf16(empire_name(m))); // SetSpeciesProfile renames it
     }
-    m.species_key_seen = m.id < net::kMaxPlayers ? creations::player_key(m.id, creations::kCreature).instance : 0;
-    str_assign((uint8_t*)m.emp + 0x3C, utf16(empire_name(m))); // SetSpeciesProfile renames it
+    if (active_id >= net::kMaxPlayers)
+        return;
 
-    if (m.id < net::kMaxPlayers && readable((uint8_t*)m.emp + 0xB8, 12)) {
-        creations::Key uk = creations::player_key(m.id, creations::kUfo);
+    if (readable((uint8_t*)m.emp + 0xB8, 12)) {
+        creations::Key uk = creations::player_key(active_id, creations::kUfo);
         if (uk.instance && creations::key_known(uk)) {
             m.ufo_key_seen = uk.instance;
             creations::Model um = creations::ensure_model(uk, creations::kMkUfo);
@@ -1088,7 +1159,7 @@ static void apply_mirror_appearance(Mirror& m, bool force_species)
         }
     }
 
-    if (m.id < net::kMaxPlayers && a_PickCreation && readable((uint8_t*)m.emp + 0x108, 0x20)) {
+    if (a_PickCreation && readable((uint8_t*)m.emp + 0x108, 0x20)) {
         std::set<uint32_t> active_dids;
         auto write_design = [&](uint32_t did, const creations::Key& resolved, creations::ModelKind mk) {
             creations::Model dm = creations::ensure_model(resolved, mk);
@@ -1109,15 +1180,15 @@ static void apply_mirror_appearance(Mirror& m, bool force_species)
             }
             active_dids.insert(did);
         };
-        for (uint32_t did : species::design_ids(m.id)) {
-            creations::Key dk = species::design(m.id, did);
+        for (uint32_t did : species::design_ids(active_id)) {
+            creations::Key dk = species::design(active_id, did);
             if (!dk.instance || !creations::key_known(dk))
                 continue;
             creations::ModelKind mk = dk.type == 0x2399BE55u ? creations::kMkBuilding : creations::kMkVehicle;
             write_design(did, dk, mk);
         }
         // Host's building/vehicle designs come from wsync civ_design (designs::host_culture()), not species::design_ids(0).
-        if (m.id == 0 && !spaceext::is_host()) {
+        if (active_id == 0 && !spaceext::is_host()) {
             const auto hc = designs::host_culture();
             m.host_culture_seen = hash_host_culture(hc);
             m.host_culture_pending = false;
@@ -1139,7 +1210,7 @@ static void apply_mirror_appearance(Mirror& m, bool force_species)
         // Restore any design entry that the partner cleared or that is no longer active (e.g. host mode).
         for (auto it = m.culture_set.begin(); it != m.culture_set.end();) {
             uint32_t did = it->first;
-            if (active_dids.count(did) || (m.id == 0 && m.host_culture_pending)) {
+            if (active_dids.count(did) || (active_id == 0 && m.host_culture_pending)) {
                 ++it;
                 continue;
             }
@@ -1316,14 +1387,23 @@ static Mirror* g_landed_unapplied = nullptr;
 static std::set<uint32_t> g_saving_mirror_pols;
 [[maybe_unused]] static uint32_t g_mirror_nouns_stripped = 0;
 
-// Pass 2 (#311 #1): Strip live mirror cCity/cBuilding/cTurret/cVehicle/cGameDataUFO nouns carrying
-// active or unapplied mirror political IDs during SaveGame so they are never baked into .spo saves
-// while stars.db holds the reverted unowned planet record.
+// Pass 2 (#311 #1) + Pass 3 (SGA-04): Strip live mirror cCivilization/cCity/cBuilding/cTurret/
+// cVehicle/cGameDataUFO/cCityWalls/cCityTerritory/cOrnament/cCreatureCitizen nouns carrying active
+// or unapplied mirror political IDs during SaveGame so neither mirror nouns nor cCivilization with
+// nullptr mCities slots are baked into .spo saves. Never strips cCommodityNode or unowned planet
+// flora/decor cOrnaments (only checks 1-hop mpGameDataOwner +0x2C when +0x30 == 0xFFFFFFFF).
 static bool strip_mirror_nouns(void* obj, uint32_t noun)
 {
     if (!g_ok || !obj || !spacelogic::is_mirror_save_strip_noun(noun) || !readable(obj, 0x34))
         return false;
-    uint32_t pol = F<uint32_t>(obj, 0x30);
+    uint32_t own_pol = F<uint32_t>(obj, 0x30);
+    uint32_t owner_pol = 0xFFFFFFFFu;
+    if (own_pol == 0xFFFFFFFFu) {
+        void* owner = F<void*>(obj, 0x2C);
+        if (owner && owner != obj && readable(owner, 0x34))
+            owner_pol = F<uint32_t>(owner, 0x30);
+    }
+    uint32_t pol = spacelogic::resolve_mirror_strip_pol(own_pol, owner_pol);
     if (pol == 0u || pol == 0xFFFFFFFFu)
         return false;
     uint32_t mp = my_pol();
@@ -1637,7 +1717,7 @@ int owner_of_pol(uint32_t pol)
     if (pol == 0 || pol == 0xFFFFFFFFu)
         return -1;
     for (auto& [n, m] : g_m)
-        if (m.emp && m.applied && m.pol == pol && m.id < net::kMaxPlayers)
+        if (m.emp && m.applied && m.pol == pol && m.online && m.id < net::kMaxPlayers)
             return (int)m.id;
     return -1;
 }
@@ -1649,7 +1729,7 @@ int owner_of_own_mirror_planet(uint32_t planet)
         return -1;
     for (auto& [n, m] : g_m) {
         auto it = m.planets.find(planet);
-        if (it != m.planets.end() && it->second.on && it->second.own && m.id < net::kMaxPlayers)
+        if (it != m.planets.end() && it->second.on && it->second.own && m.online && m.id < net::kMaxPlayers)
             return (int)m.id;
     }
     return -1;
@@ -1852,8 +1932,8 @@ static void helper_raids()
         if (id)
             raided.insert(id);
         Mirror* m = mirror_of_planet(id);
-        bool allied = m && !spacerivals::stage_rivals_wanted() && !spacerivals::active() &&
-                      spacerivals::can_jump_to_partner(m->id);
+        bool allied = m && m->online && m->id < net::kMaxPlayers && !spacerivals::stage_rivals_wanted() &&
+                      !spacerivals::active() && spacerivals::can_jump_to_partner(m->id);
         bool keep_live_fight = allied && id == here && ships.count(mi) && ships[mi] > 0 && spaceext::is_host();
         if (m && (!allied || id != here || (!m->raids.count(id) && !keep_live_fight)) && a_SetState) {
             thiscall<void>(a_SetState, mi, 7); // aborted
@@ -1865,8 +1945,8 @@ static void helper_raids()
     if (!ap || spacerivals::stage_rivals_wanted() || spacerivals::active())
         return;
     for (auto& [n, m] : g_m) {
-        if (!m.applied || !spacerivals::can_jump_to_partner(m.id) || !m.planets.count(here) || !m.planets[here].on ||
-            !m.raids.count(here))
+        if (!m.applied || !m.online || m.id >= net::kMaxPlayers || !spacerivals::can_jump_to_partner(m.id) ||
+            !m.planets.count(here) || !m.planets[here].on || !m.raids.count(here))
             continue;
         const spacemap::Roster* r = m.online ? spacemap::roster_of(m.id) : nullptr;
         // BUG-1645 / BUG-1647: only skip starting a helper raid when the raid owner is actually leading
@@ -1954,8 +2034,8 @@ static void watch_raids()
         Mirror* m = mirror_of_planet(w.planet);
         if (m)
             m->helper_announcements.erase(w.planet);
-        if (aborted || left || !w.had_ships || !m || !spacerivals::can_jump_to_partner(m->id) ||
-            !m->raids.count(w.planet))
+        if (aborted || left || !w.had_ships || !m || !m->online || m->id >= net::kMaxPlayers ||
+            !spacerivals::can_jump_to_partner(m->id) || !m->raids.count(w.planet))
             continue;
         if (g_defended_raid_fix && w.announcement != m->raids.at(w.planet).announcement)
             continue;
@@ -2071,6 +2151,7 @@ static void sync_from_rosters()
     for (auto& [n, m] : g_m)
         if (!seen.count(n) && m.online && m.id != 0xFF) {
             m.online = false; // left: a frozen ally until the session ends (or the partner is back)
+            m.id = 0xFF;      // Pass 3 (SGA-19): clear player slot so slot reuse cannot hijack this frozen mirror
             m.raids.clear();
             m.helper_announcements.clear();
         }
@@ -2084,11 +2165,64 @@ static bool any_applied()
     return false;
 }
 
+static bool g_prev_planner_open = false;
+static bool g_landed_city_flush_queued = false;
+static uint32_t g_landed_city_flush_planet = 0;
+static double g_last_landed_city_flush_at = -100.0;
+static bool g_in_landed_city_flush = false;
+CALL_GUARD("space_allies.in_landed_city_flush", g_in_landed_city_flush);
+
+static void flush_landed_city_data_task(void*)
+{
+    g_landed_city_flush_queued = false;
+    uint32_t pid = g_landed_city_flush_planet;
+    g_landed_city_flush_planet = 0;
+    if (!g_ok || !spaceext::in_space() || context() != 0 || !a_WriteCityData || !a_NounMgr || !a_AllCities)
+        return;
+    void* ap = active_planet_record();
+    if (!ap || !readable(ap, 0x188))
+        return;
+    uint32_t ap_id = F<uint32_t>(ap, 0x184);
+    if (!ap_id || (pid && pid != ap_id))
+        return;
+    uint32_t mp = my_pol();
+    if (mp == 0u || mp == 0xFFFFFFFFu)
+        return;
+    void* nm = cdecl_call<void*>(a_NounMgr);
+    void* vec = nm ? thiscall<void*>(a_AllCities, nm) : nullptr;
+    bool flushed = false;
+    for (void* city : ptr_vec(vec, 256)) {
+        if (!readable(city, 0x348) || F<uint32_t>(city, 0x30) != mp)
+            continue;
+        void* cd = F<void*>(city, 0x2F0);
+        if (!readable(cd, 0xC4))
+            continue;
+        thiscall<void>(a_WriteCityData, city);
+        flushed = true;
+    }
+    if (H)
+        g_last_landed_city_flush_at = H->time_seconds();
+    if (flushed) {
+        callguard::Hold guard(g_in_landed_city_flush);
+        spacemap::sync_colony_cities_now(ap_id);
+    }
+}
+
+static void schedule_landed_city_flush(uint32_t pid)
+{
+    if (!pid || !H || g_landed_city_flush_queued)
+        return;
+    g_landed_city_flush_planet = pid;
+    g_landed_city_flush_queued = true;
+    H->run_outside_frame(flush_landed_city_data_task, nullptr);
+}
+
 static void tick(double now)
 {
     if (!g_ok)
         return;
     if (!spaceext::in_space()) {
+        g_prev_planner_open = false;
         // the galaxy may be gone (a load, the menu): forget the applied state; the save hook took
         // the mirror out of any save made on the way
         for (auto& [n, m] : g_m)
@@ -2143,10 +2277,19 @@ static void tick(double now)
                 flush_host_shared_colonies(nullptr);
         }, nullptr);
     }
+    // Pass 3 (SGA-32): When Colony Planner closes while landed on our own colony, flush live
+    // cCity -> cCityData via WriteCityData outside Present() so populated-colony edits sync immediately.
+    bool cur_planner = pause_guard::any_planner_open();
+    if (g_prev_planner_open && !cur_planner && context() == 0 && spaceext::connected()) {
+        if (void* ap = active_planet_record(); readable(ap, 0x188))
+            schedule_landed_city_flush(F<uint32_t>(ap, 0x184));
+    }
+    g_prev_planner_open = cur_planner;
+
     if (!g_hold && spaceext::connected() && now >= g_next_appearance_check) {
         g_next_appearance_check = now + 1.0;
         for (const auto& [n, m] : g_m) {
-            if (!m.applied || m.id >= net::kMaxPlayers)
+            if (!m.applied || !m.online || m.id >= net::kMaxPlayers)
                 continue;
             uint32_t ck = creations::player_key(m.id, creations::kCreature).instance;
             uint32_t uk = creations::player_key(m.id, creations::kUfo).instance;
@@ -2322,6 +2465,10 @@ static void forget_all()
         forget(m);
     g_m.clear();
     g_watch.clear();
+    g_prev_planner_open = false;
+    g_landed_city_flush_queued = false;
+    g_landed_city_flush_planet = 0;
+    g_last_landed_city_flush_at = -100.0;
     if (g_aborted_fix)
         g_aborted.clear();
     g_raid_quiet.clear();
@@ -2372,16 +2519,23 @@ static std::vector<spaceext::Row> rows()
                  empire_name(m).c_str(), mirrored(m), rel,
                  m.online ? "" : spaceext::tr(", away", ", не в игре"));
         r.text = b;
-        bool can_fly = spacerivals::can_jump_to_partner(m.id);
+        bool can_fly = (m.online && m.id < net::kMaxPlayers)
+                           ? spacerivals::can_jump_to_partner(m.id)
+                           : (!spacerivals::active() && !spacerivals::stage_rivals_wanted() && !spaceext::rivals() &&
+                              m.rel == spaceext::Relation::Ally);
         if (!m.planets.empty() && can_fly) {
             uint32_t star = m.planets.begin()->first & 0xFFFFFFu;
             for (auto& [p, s] : m.planets)
                 if (m.raids.count(p))
                     star = p & 0xFFFFFFu;
-            uint8_t pid = m.id;
+            uint8_t pid = m.online ? m.id : (uint8_t)0xFF;
+            bool was_online = m.online;
             r.button = spaceext::tr("Fly there", "Лететь");
-            r.on_click = [star, pid] {
-                if (!spacerivals::can_jump_to_partner(pid)) {
+            r.on_click = [star, pid, was_online] {
+                bool allowed = was_online ? spacerivals::can_jump_to_partner(pid)
+                                          : (!spacerivals::active() && !spacerivals::stage_rivals_wanted() &&
+                                             !spaceext::rivals());
+                if (!allowed) {
                     spaceext::notice(spaceext::tr("can't fly: allies only in Rivals mode",
                                                   "нельзя лететь: в режиме соперников только к союзникам"));
                     return;
@@ -2392,7 +2546,7 @@ static std::vector<spaceext::Row> rows()
             };
         }
         v.push_back(std::move(r));
-        if (can_fly)
+        if (can_fly && m.online && m.id < net::kMaxPlayers)
             for (auto& [p, b2] : m.raids)
                 if (m.planets.count(p)) {
                     spaceext::Row q;
@@ -2585,22 +2739,62 @@ static void* my_civ(void* rec)
     return nullptr;
 }
 
+bool peer_supports_cities_v2(uint8_t peer_id)
+{
+    if (!spaceext::connected() || !spaceext::ctx().sess)
+        return false;
+    bool has = false;
+    std::vector<net::FamilyRev> fam;
+    if (spaceext::is_host()) {
+        if (peer_id == spaceext::my_id())
+            return true;
+        return spaceext::peer_families(peer_id, has, fam) &&
+               net::compat::has_minor(fam, has, (uint8_t)net::Family::space, 1, kCitiesV2SpaceMinor);
+    }
+    return spaceext::ctx().sess->host_families(has, fam) &&
+           net::compat::has_minor(fam, has, (uint8_t)net::Family::space, 1, kCitiesV2SpaceMinor);
+}
+
+bool all_peers_support_cities_v2()
+{
+    if (!spaceext::connected() || !spaceext::ctx().sess)
+        return false;
+    if (spaceext::is_host()) {
+        uint8_t me = spaceext::my_id();
+        for (const auto& pl : spaceext::ctx().sess->players()) {
+            if (pl.id == me)
+                continue;
+            if (!peer_supports_cities_v2(pl.id))
+                return false;
+        }
+        return true;
+    }
+    bool has = false;
+    std::vector<net::FamilyRev> fam;
+    return spaceext::ctx().sess->host_families(has, fam) &&
+           net::compat::has_minor(fam, has, (uint8_t)net::Family::space, 1, kCitiesV2SpaceMinor);
+}
+
 static std::vector<uint8_t> cities_read(uint32_t id)
 {
     void* rec = planet_record(id);
     void* civ = rec ? my_civ(rec) : nullptr;
     if (!civ)
         return {};
-    if (context() == 0 && active_planet_record() == rec && a_WriteCityData && a_NounMgr && a_AllCities) {
+    if (!g_in_landed_city_flush && context() == 0 && active_planet_record() == rec && a_WriteCityData && a_NounMgr &&
+        a_AllCities) {
         void* nm = cdecl_call<void*>(a_NounMgr);
         void* vec = nm ? thiscall<void*>(a_AllCities, nm) : nullptr;
         uint32_t mp = my_pol();
+        bool has_own_city = false;
+        bool urgent_flush = false;
         for (void* city : ptr_vec(vec, 256)) {
             if (!readable(city, 0x348) || F<uint32_t>(city, 0x30) != mp)
                 continue;
             void* cd = F<void*>(city, 0x2F0);
             if (!readable(cd, 0xC4))
                 continue;
+            has_own_city = true;
             bool bad_pose = spaceallies::city_pose_needs_sanitize(F<float>(cd, 0x00), F<float>(cd, 0x04),
                                                                   F<float>(cd, 0x08), F<float>(cd, 0x0C),
                                                                   F<float>(cd, 0x10), F<float>(cd, 0x14),
@@ -2609,9 +2803,16 @@ static std::vector<uint8_t> cities_read(uint32_t id)
             uint8_t* ce = F<uint8_t*>(cd, 0x80);
             size_t cd_blds = (cb && ce > cb) ? (size_t)(ce - cb) / wire::space_map::kBuildingBytes : 0;
             size_t live_blds = ptr_vec((uint8_t*)city + 0x340, 256).size();
-            if (bad_pose || (cd_blds == 0 && live_blds > 0))
-                thiscall<void>(a_WriteCityData, city);
+            if (bad_pose || (cd_blds == 0 && live_blds > 0)) {
+                urgent_flush = true;
+                break;
+            }
         }
+        // Pass 3 (SGA-32): Flush WriteCityData outside Present() for populated landed colony edits
+        // (rate-limited to >= 2.0 s between non-urgent periodic syncs, plus immediate on planner exit).
+        double now = H ? H->time_seconds() : 0.0;
+        if (urgent_flush || (has_own_city && now - g_last_landed_city_flush_at >= 2.0))
+            schedule_landed_city_flush(id);
     }
     std::vector<wire::space_map::City> v;
     std::vector<CityExtra> extras;
@@ -2654,7 +2855,8 @@ static std::vector<uint8_t> cities_read(uint32_t id)
     if (v.empty())
         return {};
     g_cities_read++;
-    return put_cities_v2(v, extras);
+    // Pass 3 (PRB-02 / SGA-32): Gate v2 on all connected peers supporting space >= 1.13.
+    return put_cities_v2(v, extras, all_peers_support_cities_v2());
 }
 
 static int popcount8(uint8_t v)
@@ -2702,7 +2904,8 @@ static std::string cities_apply_into(void* rec, void* civ, const std::vector<uin
         return "off";
     std::vector<wire::space_map::City> v;
     std::vector<CityExtra> extras;
-    if (!get_cities_v2(blob, v, extras) || v.empty())
+    bool is_v2 = false;
+    if (!get_cities_v2(blob, v, extras, &is_v2) || v.empty())
         return "no cities in the record";
     if (!rec)
         return "no such planet";
@@ -2785,16 +2988,18 @@ static std::string cities_apply_into(void* rec, void* civ, const std::vector<uin
             end += 0x38;
         }
         F<uint8_t*>(c, 0x80) = end;
-        // Pass 2 (#302 #6): Apply cCityData::mSummary[14] (+0x60..+0x7B) and mOrnaments (+0x90, 0x34-byte POD).
-        if (i < extras.size()) {
-            const CityExtra& ex = extras[i];
+        // Pass 2 (#302 #6) + Pass 3 (PRB-02 / SGA-32): Apply cCityData::mSummary[14] (+0x60..+0x7B)
+        // and mOrnaments (+0x90, 0x34-byte POD) when receiving a v2 blob (including clearing stale
+        // summary/ornaments when empty); never wipe them when receiving a legacy v0.8.11 v1 blob.
+        if (is_v2) {
+            const CityExtra empty_ex{};
+            const CityExtra& ex = i < extras.size() ? extras[i] : empty_ex;
             memcpy((uint8_t*)c + 0x60, ex.summary.data(), kCitySummaryCount * sizeof(uint16_t));
-            if (a_OrnamentReserve) {
-                F<uint8_t*>(c, 0x94) = F<uint8_t*>(c, 0x90);
+            F<uint8_t*>(c, 0x94) = F<uint8_t*>(c, 0x90);
+            if (!ex.ornaments.empty() && a_OrnamentReserve) {
                 thiscall<void>(a_OrnamentReserve, (uint8_t*)c + 0x90, (uint32_t)ex.ornaments.size());
                 uint8_t* oend = F<uint8_t*>(c, 0x94);
-                if (ex.ornaments.empty() ||
-                    (oend && F<uint8_t*>(c, 0x98) >= oend + ex.ornaments.size() * kCityOrnamentBytes)) {
+                if (oend && F<uint8_t*>(c, 0x98) >= oend + ex.ornaments.size() * kCityOrnamentBytes) {
                     for (const auto& oe : ex.ornaments) {
                         memcpy(oend, oe.data(), kCityOrnamentBytes);
                         oend += kCityOrnamentBytes;

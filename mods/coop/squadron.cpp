@@ -74,7 +74,7 @@ static uint32_t g_last_player_fx_tool = 0;
 static double g_replayed_aoe_until = -100.0;
 static double g_local_aoe_at = -100.0;
 [[maybe_unused]] static uint32_t g_player_fx_tx, g_player_fx_rx;
-static void clear_fx_tools(bool release);
+static void clear_fx_tools(bool release, bool defer = false);
 
 // ---- cGameDataUFO (docs/re/space.md) ----
 // kNextPos / kDest are not read yet: kept as the known layout (A4: [[maybe_unused]])
@@ -268,12 +268,23 @@ static uint32_t g_created, g_removed, g_hits_sent, g_damage_in, g_local_removed,
 static bool g_friendly_fix = true;
 COOP_FIX("space.friendly_hits", "BUG-0420", g_friendly_fix, "space: shots between the players' empire and its own escorts are not relayed as hits");
 static uint32_t g_friendly_dropped;
+static uint16_t mirror_id(void* u);
+static bool is_escort_mirror(void* u);
+
+// Pass 3 (SGA-08): Local type == 3 posse UFOs (not gated on g_keep_posse; excluding mirrors,
+// escort mirrors, puppets, and retired UFOs).
+static bool is_local_posse_ufo(void* u)
+{
+    return u && game::ufo_listed(u) && skg::readable(u, kType + 4) && F<int>(u, kType) == 3 && !mirror_id(u) &&
+           !is_escort_mirror(u) && (!C.puppet_owner || C.puppet_owner(u) < 0) && !modes::space_retired(u);
+}
+
 static bool friendly(void* ship)
 {
     if (!g_friendly_fix || !ship || !skg::readable((uint8_t*)ship + kPol, 4))
         return false;
     uint32_t mine = a_PlayerEmpireID ? skg::cdecl_call<uint32_t>(a_PlayerEmpireID) : 0xFFFFFFFFu;
-    return mine != 0xFFFFFFFFu && mine != 0 && F<uint32_t>(ship, kPol) == mine;
+    return squadron_logic::is_friendly_ufo(g_friendly_fix, F<uint32_t>(ship, kPol), mine, is_local_posse_ufo(ship));
 }
 // BUG-1032: the BUG-0420 filter was written for Allies; in Rivals a guest at War with the host is an enemy of the host's
 // empire (its puppet has no empire, space_rivalry.cpp puppets_tick), and the host's escorts and Defenders attack it. The
@@ -410,9 +421,48 @@ PLAYER_STATE("squadron.fx_tools", [](uint8_t id) { evict_fx_tools_for_player(id)
                  return n;
              });
 
-static void clear_fx_tools(bool release)
+static std::vector<uint64_t> g_pending_fx_mouse_up;
+static uint32_t g_fx_mouse_up_epoch = 0;
+static bool g_fx_mouse_up_scheduled = false;
+
+static void flush_fx_mouse_up_task(void*)
+{
+    g_fx_mouse_up_scheduled = false;
+    auto keys = std::move(g_pending_fx_mouse_up);
+    g_pending_fx_mouse_up.clear();
+    if (!a_ToolMouseUp || !a_ToolMgrGet || spaceext::world_epoch() != g_fx_mouse_up_epoch)
+        return;
+    void* mgr = nullptr;
+    for (uint64_t fkey : keys) {
+        auto it = g_fx_tools.find(fkey);
+        if (it == g_fx_tools.end() || it->second.active)
+            continue;
+        if (tool_ok(it->second.tool) && F<uint8_t>(it->second.tool, 0x80)) {
+            if (!mgr)
+                mgr = skg::cdecl_call<void*>(a_ToolMgrGet);
+            if (mgr)
+                thiscall<int>(a_ToolMouseUp, mgr, it->second.tool);
+        }
+    }
+}
+
+static void clear_fx_tools(bool release, bool defer)
 {
     if (release) {
+        if (defer && H) {
+            for (auto& [k, e] : g_fx_tools)
+                g_fx_tools_retire.push_back(e);
+            g_fx_tools.clear();
+            if (!g_fx_tools_retire.empty() && !g_fx_retire_scheduled) {
+                g_fx_retire_scheduled = true;
+                H->run_outside_frame(flush_retired_fx_tools, nullptr);
+            }
+            g_pending_fx_mouse_up.clear();
+            g_fx_mouse_up_scheduled = false;
+            g_fx_mouse_up_epoch = 0;
+            g_replayed_aoe_until = -100.0;
+            return;
+        }
         void* mgr = nullptr;
         for (auto& [k, e] : g_fx_tools)
             release_fx_tool_entry(e, mgr);
@@ -422,6 +472,9 @@ static void clear_fx_tools(bool release)
     g_fx_tools.clear();
     g_fx_tools_retire.clear();
     g_fx_retire_scheduled = false;
+    g_pending_fx_mouse_up.clear();
+    g_fx_mouse_up_scheduled = false;
+    g_fx_mouse_up_epoch = 0;
     g_replayed_aoe_until = -100.0;
 }
 
@@ -429,19 +482,22 @@ static void fx_tools_tick(double now)
 {
     if (g_fx_tools.empty() || !a_ToolMouseUp || !a_ToolMgrGet)
         return;
-    void* mgr = nullptr;
+    bool queued = false;
     for (auto& [k, e] : g_fx_tools) {
         if (!e.active)
             continue;
         if (!in_space() || now - e.last_fired >= 0.3) {
-            if (tool_ok(e.tool) && F<uint8_t>(e.tool, 0x80)) {
-                if (!mgr)
-                    mgr = skg::cdecl_call<void*>(a_ToolMgrGet);
-                if (mgr)
-                    thiscall<int>(a_ToolMouseUp, mgr, e.tool);
-            }
             e.active = false;
+            // Pass 3 (SGA-09): Defer a_ToolMouseUp out of Present() via map key lookup (no raw tool pointer).
+            if (g_pending_fx_mouse_up.size() < 128)
+                g_pending_fx_mouse_up.push_back(k);
+            queued = true;
         }
+    }
+    if (queued && H && !g_fx_mouse_up_scheduled) {
+        g_fx_mouse_up_epoch = spaceext::world_epoch();
+        g_fx_mouse_up_scheduled = true;
+        H->run_outside_frame(flush_fx_mouse_up_task, nullptr);
     }
 }
 
@@ -1003,6 +1059,8 @@ static void prune_released_ufos(const std::vector<void*>& ufos)
         it = live_serials.count(*it) ? std::next(it) : g_released_ufos.erase(it);
 }
 
+static bool is_deferred_destroy_ufo(void* u, uint32_t ser);
+
 static void ufo_save_start()
 {
     g_strip_ufos.clear();
@@ -1015,6 +1073,7 @@ static void ufo_save_start()
     for (void* u : ufos) {
         uint32_t ser = game::object_serial(u);
         if (u != me && (mirror_id(u) || is_escort_mirror(u) || (ser && g_released_ufos.count(ser)) ||
+                        is_deferred_destroy_ufo(u, ser) ||
                         (C.puppet_owner && C.puppet_owner(u) >= 0) || modes::space_retired(u)))
             g_strip_ufos.insert(u);
     }
@@ -1723,6 +1782,57 @@ static void release_all_mirrors_to_ai()
         H->log(M, SK_INFO, "space: leader entered an editor: released %u mirrored ship(s) to local AI", released);
 }
 
+struct DeferredMirrorDestroy {
+    game::LiveRef ref;
+    uint32_t epoch = 0;
+    bool explode = false;
+};
+static std::vector<DeferredMirrorDestroy> g_deferred_destroys;
+static bool g_deferred_destroy_scheduled = false;
+
+static bool is_deferred_destroy_ufo(void* u, uint32_t ser)
+{
+    if (!u || !ser)
+        return false;
+    for (const auto& d : g_deferred_destroys)
+        if (d.ref.p == u && d.ref.serial == ser)
+            return true;
+    return false;
+}
+
+static void flush_deferred_destroys_task(void*)
+{
+    g_deferred_destroy_scheduled = false;
+    auto batch = std::move(g_deferred_destroys);
+    g_deferred_destroys.clear();
+    uint32_t cur_ep = spaceext::world_epoch();
+    if (!in_space() || !cur_ep)
+        return;
+    for (const auto& d : batch) {
+        if (d.epoch != cur_ep)
+            continue;
+        if (void* u = game::live(d.ref))
+            destroy_mirror(u, d.explode);
+    }
+}
+
+static void defer_destroy_mirror(void* u, bool explode)
+{
+    if (!u)
+        return;
+    game::LiveRef ref = game::live_ref(u, kUfoNoun);
+    if (!ref)
+        return;
+    if (ref.serial)
+        g_released_ufos.insert(ref.serial); // Keep stripped from SaveGame until deferred destroy completes.
+    if (g_deferred_destroys.size() < 256)
+        g_deferred_destroys.push_back({ref, spaceext::world_epoch(), explode});
+    if (H && !g_deferred_destroy_scheduled) {
+        g_deferred_destroy_scheduled = true;
+        H->run_outside_frame(flush_deferred_destroys_task, nullptr);
+    }
+}
+
 static void guest_tick(double now)
 {
     bool here = mirror_here();
@@ -1772,7 +1882,7 @@ static void guest_tick(double now)
                     bool ours = live_mirror(id, m.u);
                     forget_mirror(id, m.u);
                     if (ours)
-                        destroy_mirror(m.u, false);
+                        defer_destroy_mirror(m.u, false); // Pass 3 (SGA-09): defer RemoveNoun out of Present()
                 }
             g_mirrors.clear();
         }
@@ -1856,7 +1966,7 @@ static void drop_all_mirrors()
 {
     for (auto& [id, m] : g_mirrors)
         if (m.u && live_mirror(id, m.u))
-            destroy_mirror(m.u, false);
+            defer_destroy_mirror(m.u, false); // Pass 3 (SGA-09): defer RemoveNoun out of Present()
     g_mirrors.clear();
     g_mirror_of.clear();
     g_ship_shots_in.clear();
@@ -1873,7 +1983,7 @@ static void clear_leader_ids()
     g_shot_new = false;
 }
 
-static void clear_escort_mirrors(bool destroy);
+static void clear_escort_mirrors(bool destroy, bool defer = false);
 
 // this game's role from the host's table (a guest) and what changes with it (squadron_logic.h step_role: the
 // host-led changes of 0.7.16 do nothing here)
@@ -1889,7 +1999,7 @@ static void sync_role()
         g_rx.reset();
         g_cycle_ids.clear();
         g_rx_cycle = 0xFFFF;
-        clear_escort_mirrors(true);
+        clear_escort_mirrors(true, true); // Pass 3 (SGA-09): defer RemoveNoun out of Present()
         g_role = squadron_logic::FleetRole::None;
         g_leader = squadron_logic::kNoLeader;
         g_cur_place = place;
@@ -1995,8 +2105,11 @@ static void relay_escort_mirror_hit(void* u, void* att_ufo, void* attacker_comba
     uint32_t mine = a_PlayerEmpireID ? skg::cdecl_call<uint32_t>(a_PlayerEmpireID) : 0xFFFFFFFFu;
     void* att_gd = att_ufo ? (mirror_id(att_ufo) ? nullptr : att_ufo) : resolve_attacker_gamedata(attacker_combat);
     bool from_me = att_gd && att_gd == me;
-    bool from_own_emp = !from_me && att_gd && mine != 0xFFFFFFFFu && mine != 0 && skg::readable(att_gd, kPol + 4) &&
-                        F<uint32_t>(att_gd, kPol) == mine;
+    // Pass 3 (SGA-08): Include local type == 3 allied posse UFOs in from_own_emp.
+    bool from_own_emp = !from_me && att_gd &&
+                        ((mine != 0xFFFFFFFFu && mine != 0 && skg::readable(att_gd, kPol + 4) &&
+                          F<uint32_t>(att_gd, kPol) == mine) ||
+                         (att_ufo && att_gd == att_ufo && is_local_posse_ufo(att_ufo)));
     if (!from_me && !from_own_emp)
         return;
     dmg = net::sane_damage(dmg, 100000.f);
@@ -2137,12 +2250,16 @@ static bool resolve_escort_model(uint8_t origin, uint32_t key[3], bool& pending_
     return pirate_model(key);
 }
 
-static void clear_escort_mirrors(bool destroy)
+static void clear_escort_mirrors(bool destroy, bool defer)
 {
     if (destroy) {
         for (auto& [k, em] : g_escort_mirrors)
-            if (void* u = game::live(em.ref))
-                destroy_mirror(u, false);
+            if (void* u = game::live(em.ref)) {
+                if (defer)
+                    defer_destroy_mirror(u, false);
+                else
+                    destroy_mirror(u, false);
+            }
     }
     g_escort_mirrors.clear();
     g_escort_mirror_of.clear();
@@ -2309,7 +2426,7 @@ static void escort_tick(double now)
     if (!g_escort_sync_fix || !in_space() || !C.sess || !C.sess->connected())
         return;
     if (!squadron_logic::allow_space_fleet_sync(is_host(), own_world::space_other())) {
-        clear_escort_mirrors(true);
+        clear_escort_mirrors(true, true); // Pass 3 (SGA-09): defer RemoveNoun out of Present()
         return;
     }
     squadron_logic::Place pl = current_place();
@@ -2327,7 +2444,7 @@ static void escort_tick(double now)
             if (em.ref) {
                 forget_escort_mirror(em.ref);
                 if (u)
-                    destroy_mirror(u, false);
+                    defer_destroy_mirror(u, false); // Pass 3 (SGA-09): defer RemoveNoun out of Present()
             }
             it = g_escort_mirrors.erase(it);
             continue;
@@ -2680,6 +2797,75 @@ static void apply_damage(uint8_t leader, float dmg, int t, float dir[3], uint16_
     g_damage_in++;
 }
 
+// Pass 3 (SGA-09): Defer MSG_UFO_HIT, MSG_UFO_DAMAGE, and MSG_UFO_LEAD K_HIT/K_DAMAGE combat
+// application (o_TakeDamage / h_TakeDamage) out of Present() with world_epoch validation.
+struct PendingCombatHit {
+    uint32_t epoch = 0;
+    uint8_t from = 0;
+    uint16_t id = 0;
+    float dmg = 0.f;
+    int type = 0;
+    float dir[3] = {};
+};
+struct PendingCombatDamage {
+    uint32_t epoch = 0;
+    uint8_t leader = 0;
+    float dmg = 0.f;
+    int type = 0;
+    float dir[3] = {};
+    uint16_t att = 0;
+};
+static std::vector<PendingCombatHit> g_pending_combat_hits;
+static std::vector<PendingCombatDamage> g_pending_combat_damages;
+static bool g_combat_flush_scheduled = false;
+
+static void flush_pending_combat_task(void*)
+{
+    g_combat_flush_scheduled = false;
+    auto hits = std::move(g_pending_combat_hits);
+    auto dmgs = std::move(g_pending_combat_damages);
+    g_pending_combat_hits.clear();
+    g_pending_combat_damages.clear();
+    if (!g_ok || !in_space() || !C.sess || !C.sess->connected() || !player_ufo() ||
+        !squadron_logic::allow_space_fleet_sync(is_host(), own_world::space_other()))
+        return;
+    uint32_t cur_ep = spaceext::world_epoch();
+    if (leads_fleet()) {
+        for (auto& h : hits) {
+            if (h.epoch == cur_ep)
+                apply_hit(h.from, h.id, h.dmg, h.type, h.dir);
+        }
+    }
+    if (is_guest()) {
+        for (auto& d : dmgs) {
+            if (d.epoch == cur_ep)
+                apply_damage(d.leader, d.dmg, d.type, d.dir, d.att);
+        }
+    }
+}
+
+static void queue_combat_hit(uint8_t from, uint16_t id, float dmg, int type, const float dir[3])
+{
+    if (g_pending_combat_hits.size() >= 128)
+        g_pending_combat_hits.erase(g_pending_combat_hits.begin());
+    g_pending_combat_hits.push_back({spaceext::world_epoch(), from, id, dmg, type, {dir[0], dir[1], dir[2]}});
+    if (H && !g_combat_flush_scheduled) {
+        g_combat_flush_scheduled = true;
+        H->run_outside_frame(flush_pending_combat_task, nullptr);
+    }
+}
+
+static void queue_combat_damage(uint8_t leader, float dmg, int type, const float dir[3], uint16_t att)
+{
+    if (g_pending_combat_damages.size() >= 128)
+        g_pending_combat_damages.erase(g_pending_combat_damages.begin());
+    g_pending_combat_damages.push_back({spaceext::world_epoch(), leader, dmg, type, {dir[0], dir[1], dir[2]}, att});
+    if (H && !g_combat_flush_scheduled) {
+        g_combat_flush_scheduled = true;
+        H->run_outside_frame(flush_pending_combat_task, nullptr);
+    }
+}
+
 // BUG-1288, the host: a guest's MSG_UFO_LEAD, checked against the table (a leader of an active row, a follower in that
 // place, the victim there; squadron_logic.h can_forward_*) and passed on. Wherever the host is: the guests elsewhere.
 static void host_relay(uint8_t from, net::Reader& r)
@@ -2774,7 +2960,7 @@ static void guest_lead(uint8_t from, net::Reader& r)
             g_lead_dropped++;
             return;
         }
-        apply_hit(m.shooter, m.ship_id, m.dmg, (int)m.type, m.dir);
+        queue_combat_hit(m.shooter, m.ship_id, m.dmg, (int)m.type, m.dir); // Pass 3 (SGA-09)
         g_lead_hits_rx++;
     } else if (kind == u::K_DAMAGE) {
         u::LeadDamage m;
@@ -2783,7 +2969,7 @@ static void guest_lead(uint8_t from, net::Reader& r)
             g_lead_dropped++;
             return;
         }
-        apply_damage(m.leader, m.dmg, (int)m.type, m.dir, m.attacker);
+        queue_combat_damage(m.leader, m.dmg, (int)m.type, m.dir, m.attacker); // Pass 3 (SGA-09)
         g_lead_damage_rx++;
     } else
         g_lead_dropped++;
@@ -2811,23 +2997,43 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         int t = (int)r.u32();
         float dir[3] = {r.f32(), r.f32(), r.f32()};
         if (r.ok() && std::isfinite(dmg) && net::finite3(dir))
-            apply_hit(from, id, dmg, t, dir);
+            queue_combat_hit(from, id, dmg, t, dir); // Pass 3 (SGA-09)
     } else if (type == net::MSG_UFO_DAMAGE && is_guest()) {
         float dmg = r.f32();
         int t = (int)r.u32();
         float dir[3] = {r.f32(), r.f32(), r.f32()};
         uint16_t att = r.u16();
         if (r.ok() && std::isfinite(dmg) && net::finite3(dir))
-            apply_damage(0, dmg, t, dir, att);
+            queue_combat_damage(0, dmg, t, dir, att); // Pass 3 (SGA-09)
     }
 }
 
 static std::string status_ships();
-void on_session_end()
+void on_session_end(bool defer)
 {
-    for (auto& [id, m] : g_mirrors)
-        if (m.u && live_mirror(id, m.u))
-            destroy_mirror(m.u, false);
+    // Pass 3 (SGA-09): Defer mirror/escort/fx-tool teardown out of Present() on in-game session end;
+    // run synchronously on EndPath::Unload so FreeLibrary never drops queued cleanup tasks.
+    if (!defer) {
+        auto batch = std::move(g_deferred_destroys);
+        g_deferred_destroys.clear();
+        g_deferred_destroy_scheduled = false;
+        uint32_t cur_ep = spaceext::world_epoch();
+        if (in_space() && cur_ep) {
+            for (const auto& d : batch) {
+                if (d.epoch == cur_ep)
+                    if (void* u = game::live(d.ref))
+                        destroy_mirror(u, d.explode);
+            }
+        }
+    }
+    for (auto& [id, m] : g_mirrors) {
+        if (m.u && live_mirror(id, m.u)) {
+            if (defer)
+                defer_destroy_mirror(m.u, false);
+            else
+                destroy_mirror(m.u, false);
+        }
+    }
     g_mirrors.clear();
     g_mirror_of.clear();
     g_hid.clear();
@@ -2845,6 +3051,9 @@ void on_session_end()
     g_guest_state_flush_scheduled = false;
     g_guest_fire_scheduled = false;
     g_guest_fire_epoch = 0;
+    g_pending_combat_hits.clear();
+    g_pending_combat_damages.clear();
+    g_combat_flush_scheduled = false;
     g_rx.reset(); // (its counters stay)
     g_drop_left = 0;
     // BUG-1288: the mirrors of a guest leader went above with the host's, wherever this game is (an editor too: the
@@ -2854,11 +3063,10 @@ void on_session_end()
     g_cur_place = {};
     g_leads.clear();
     g_leads_sent = -100;
-    g_released_ufos.clear(); // H4-2 / H15-3
     g_seen_models.clear();
     g_unknown_logged.clear();
-    clear_escort_mirrors(true);
-    clear_fx_tools(true);
+    clear_escort_mirrors(true, defer);
+    clear_fx_tools(true, defer);
 }
 static void on_world_change()
 {
@@ -2881,6 +3089,11 @@ static void on_world_change()
     g_guest_state_flush_scheduled = false;
     g_guest_fire_scheduled = false;
     g_guest_fire_epoch = 0;
+    g_pending_combat_hits.clear();
+    g_pending_combat_damages.clear();
+    g_combat_flush_scheduled = false;
+    g_deferred_destroys.clear();
+    g_deferred_destroy_scheduled = false;
     g_rx.reset();
     g_drop_left = 0;
     g_role = squadron_logic::FleetRole::None;
@@ -2949,7 +3162,9 @@ void replay_player_fx(uint8_t origin, uint32_t place, uint32_t tool_inst, const 
     callguard::Hold fx(g_replaying_player_fx);
     o_FireTool(mgr, entry->tool, (uint8_t*)pup + kLoco, aim, dp, a5, nullptr, 0);
 }
-LIFECYCLE_HOOK("squadron.session", lifecycle::kSessionEnd, -42, [](const lifecycle::Ctx&) { on_session_end(); }, true); // C2 (BUG-1141): end_session
+// coop_state.h: enum class EndPath { Leave = 0, Unload = 1, Restart = 2, Disconnect = 3 };
+LIFECYCLE_HOOK("squadron.session", lifecycle::kSessionEnd, -42,
+               [](const lifecycle::Ctx& c) { on_session_end(c.path != 1u); }, true); // C2 (BUG-1141): end_session
 LIFECYCLE_HOOK("squadron.world", lifecycle::kWorldChange, -42,
                [](const lifecycle::Ctx& c) {
                    if (c.from_stage >= 0)

@@ -302,4 +302,18 @@ inline constexpr bool fx_tool_belongs_to(uint64_t key, uint8_t player_id)
     return (uint8_t)(key >> 32) == player_id;
 }
 
+// Pass 3 (SGA-08): Allied posse UFOs (mUFOType == 3) carry their ally empire's mPoliticalID
+// (verified in EP1 0x010015A0), not GetPlayerEmpireID(). Count local non-mirror/non-puppet/
+// non-retired type == 3 posse UFOs as friendly for party_hit, Together friendly-fire immunity,
+// and War escort hits.
+inline constexpr bool is_friendly_ufo(bool friendly_fix_on, uint32_t ship_pol, uint32_t my_pol,
+                                      bool is_local_posse)
+{
+    if (!friendly_fix_on)
+        return false;
+    if (my_pol != 0xFFFFFFFFu && my_pol != 0u && ship_pol == my_pol)
+        return true;
+    return is_local_posse;
+}
+
 } // namespace squadron_logic

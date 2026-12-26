@@ -78,6 +78,9 @@ constexpr uintptr_t kEP1_TradeRoute_GetProgress = 0x01037DE0u;
 constexpr uintptr_t kEP1_ClearStarCityCapture = 0x00C8CB60u;
 // cPlanetRecord::ClearCivData() = 0x00B8DFB0 (thiscall void(void* rec), plain ret)
 constexpr uintptr_t kEP1_PlanetRecord_ClearCivData = 0x00B8DFB0u;
+// SpacePlayerData::RemoveColony(cPlanetRecord* rec) = 0x010219A0 (thiscall void(void* spd, void* rec), ret 4)
+constexpr uintptr_t kEP1_SpacePlayerData_RemoveColony = 0x010219A0u;
+constexpr uint32_t kMsgColonyRemovedDip = 0x055BD8F7u;
 
 template <typename T>
 static T& F(void* p, uintptr_t off) { return *(T*)((uint8_t*)p + off); }
@@ -86,6 +89,7 @@ static uintptr_t a_RelGet, a_Apply, a_ApplyEv, a_War, a_Ally, a_Peace, a_Break, 
     a_StarMgr, a_GetEmpire, a_StarRec, a_GetPlanetRec, a_GetPlanets, a_ActivePlanet, a_SpaceContext, a_PlanetTech,
     a_Contact, a_Spoken, a_NounMgr, a_PlayerEmpire, a_PlayerPol,
     a_PlayerSetFlag20, a_TrGetProgress, a_ClearStarCapture, a_PlanetClearCiv,
+    a_SpacePlayerData, a_SpdRemoveColony,
     a_StartTribute, a_ClearTribute, a_ClearTributePayRet, a_ExpireTribute, a_GetHomeStar, a_RequireHomePlanet, a_GetPlanetID,
     a_CommGet, a_CommRemove, a_CommCreate8, a_CommAction, a_CommClose, a_MsgMgrGet,
     a_TransferStar, a_BuyStar, a_TrEstablish, a_TrCancel, a_TrSetProgress, a_HireAttack;
@@ -115,6 +119,15 @@ CALL_GUARD_DEPTH("space_diplomacy.star_internal", g_star_internal_depth);
 static bool g_applying_star;
 CALL_GUARD("space_diplomacy.applying_star", g_applying_star);
 static spacelogic::PendingStarPurchase g_pending_buy_star; // P0-20: deferred TryPurchaseOffer -> OnShutdown0()
+// Pass 3 (SGA-16): Non-surviving colonies whose planet was actively landed on during K_STAR_OWNER
+// mode == 1 capture wait until liftoff before calling ClearCivData + RemoveColony + mWeaponryLevel=-1 + 0x055BD8F7.
+struct PendingLiftoffDowngrade {
+    uint32_t pid = 0;
+    uint8_t tech = 0;
+    uint32_t epoch = 0;
+};
+static std::vector<PendingLiftoffDowngrade> g_pending_liftoff_downgrades;
+static bool g_liftoff_downgrade_queued = false;
 static bool g_applying_tr;
 CALL_GUARD("space_diplomacy.applying_tr", g_applying_tr);
 static bool g_applying_raid;
@@ -985,9 +998,10 @@ static void state_hook(State_t orig, uint8_t what, void* mgr, void* e1, void* e2
             return;
         }
     }
-    // GD-47 (BUG-1814): In Space Together, block unilateral Guest War declarations (e1 == me) and breaking alliances.
+    // GD-47 (BUG-1814) + Pass 3 (SGA-17): Block Guest BreakAlliance locally; Insult/Refuse Tribute
+    // are blocked pre-call in h_CommAction via is_gd47_restricted_comm_action.
     if (!g_applying && g_depth == 0 && me && mgr == rel_mgr() && (e1 == me) != (other == me)) {
-        if ((what == W_WAR && e1 == me) || what == W_BREAK) {
+        if (what == W_BREAK) {
             if (block_guest_together_diplo())
                 return;
         }
@@ -1003,6 +1017,10 @@ static void state_hook(State_t orig, uint8_t what, void* mgr, void* e1, void* e2
         return;
     if (flags_with(e1, other) == before)
         return; // nothing changed (war again, peace without a war, ...)
+    // Pass 3 (SGA-17): In Space Together, Guests never unilaterally push K_STATE(W_WAR); Host applies
+    // legitimate Guest combat K_EVENTs and declares war authoritatively via UpdateEmpireAlliancesAndWars.
+    if (what == W_WAR && !spaceext::is_host())
+        return;
     uint32_t npc = pol_of(e1 == me ? other : e1);
     if (!local_mirror(npc))
         g_out.push_back({K_STATE, npc, (uint8_t)(e1 == me), what, 0, {}});
@@ -1545,13 +1563,18 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
             wire::space_diplomacy::Event e;
             if (!e.read(r) || !spacelogic::is_valid_dip_event_scale(e.scale))
                 return;
+            // Pass 3 (SGA-17): Reject Guest Insult (0x05F62736) and Refuse Tribute (0x0594AFFF) in Space Together
+            // while keeping legitimate Guest combat K_EVENTs so Host declares war authoritatively.
+            if (origin != 0 && spacelogic::is_gd47_restricted_diplo_event(e.ev))
+                return;
             m = Out{kind, e.npc, e.first, e.ev, e.scale, std::move(e.name)};
         } else {
             wire::space_diplomacy::State st;
             if (!st.read(r) || st.what < W_WAR || st.what > W_RESET_RECONTACT)
                 return;
-            // GD-47 (BUG-1814): enforce Host-only War declarations and Alliance breaks in Space Together.
-            if (origin != 0 && ((st.what == W_WAR && st.first != 0) || st.what == W_BREAK))
+            // GD-47 (BUG-1814) + Pass 3 (SGA-17): Enforce Host-only War declarations (regardless of st.first,
+            // since retail EP1 DeclareWar 0x00D065E0 always passes (npcEmpire, playerEmpire)) and Alliance breaks.
+            if (origin != 0 && (st.what == W_WAR || st.what == W_BREAK))
                 return;
             m = Out{kind, st.npc, st.first, st.what, 0, std::move(st.name)};
         }
@@ -1670,6 +1693,40 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
                     return;
                 }
             }
+            // Pass 3 (SGA-16): Match vanilla EP1 CaptureSystem (0x00C8D1D9 -> 0x00C8D1E3): clear cCivData
+            // and downgrade non-surviving off-planet colonies BEFORE TransferStarOwnership so AddStar never
+            // registers destroyed colonies into SpacePlayerData+0x20. Queue ap_rec for liftoff cleanup.
+            if (mode == 1) {
+                void* ap = (a_SpaceContext && a_ActivePlanet && cdecl_call<int>(a_SpaceContext) == 0)
+                               ? cdecl_call<void*>(a_ActivePlanet)
+                               : nullptr;
+                void* ap_rec = (ap && skg::readable(ap, 0x140)) ? F<void*>(ap, 0x13C) : nullptr;
+                uint32_t cur_ep = spaceext::world_epoch();
+                for (const auto& [pid, capt_tech] : planet_techs) {
+                    if (capt_tech >= 5)
+                        continue;
+                    void* rec = planet_of_safe(pid);
+                    if (!rec || F<uint32_t>(rec, 0x194) < 5)
+                        continue;
+                    if (rec == ap_rec) {
+                        bool dup = false;
+                        for (const auto& q : g_pending_liftoff_downgrades)
+                            if (q.pid == pid) {
+                                dup = true;
+                                break;
+                            }
+                        if (!dup && g_pending_liftoff_downgrades.size() < 32)
+                            g_pending_liftoff_downgrades.push_back({pid, capt_tech, cur_ep});
+                        continue;
+                    }
+                    if (a_PlanetClearCiv)
+                        thiscall<void>(a_PlanetClearCiv, rec);
+                    if (a_PlanetTech)
+                        cdecl_call<void>(a_PlanetTech, rec, (uint32_t)capt_tech);
+                    else
+                        F<uint32_t>(rec, 0x194) = capt_tech;
+                }
+            }
             {
                 callguard::Hold gs(g_applying_star);
                 callguard::Depth gd(g_star_internal_depth);
@@ -1677,8 +1734,7 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
             }
             // Pass 2 (#278 #24 + Guardrail #5): NEVER call CaptureSystem (0x00C8D190) blindly.
             // Drain stored spice on mode=1 and mode=2, remove ALL trade routes for this star,
-            // clear city capture progress via EP1 0x00C8CB60, and align non-surviving colonies
-            // from the capturer's planet tech list when off-planet.
+            // and clear city capture progress via EP1 0x00C8CB60.
             if (mode == 1 || mode == 2) {
                 drain_star_stored_spice(star);
                 if (o_TrCancel) {
@@ -1688,27 +1744,8 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
                     }
                 }
             }
-            if (mode == 1) {
-                if (a_ClearStarCapture)
-                    cdecl_call<void>(a_ClearStarCapture, star);
-                void* ap = (a_SpaceContext && a_ActivePlanet && cdecl_call<int>(a_SpaceContext) == 0)
-                               ? cdecl_call<void*>(a_ActivePlanet)
-                               : nullptr;
-                void* ap_rec = (ap && skg::readable(ap, 0x140)) ? F<void*>(ap, 0x13C) : nullptr;
-                for (const auto& [pid, capt_tech] : planet_techs) {
-                    if (capt_tech >= 5)
-                        continue;
-                    void* rec = planet_of_safe(pid);
-                    if (!rec || rec == ap_rec || F<uint32_t>(rec, 0x194) < 5)
-                        continue;
-                    if (a_PlanetClearCiv)
-                        thiscall<void>(a_PlanetClearCiv, rec);
-                    if (a_PlanetTech)
-                        cdecl_call<void>(a_PlanetTech, rec, (uint32_t)capt_tech);
-                    else
-                        F<uint32_t>(rec, 0x194) = capt_tech;
-                }
-            }
+            if (mode == 1 && a_ClearStarCapture)
+                cdecl_call<void>(a_ClearStarCapture, star);
             log_line("synced star " + std::to_string(star_id) + " ownership transfer");
         });
     } else if (kind == K_TRADE_ROUTE) {
@@ -1776,6 +1813,51 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
     }
 }
 
+static void flush_liftoff_downgrades_task(void*)
+{
+    g_liftoff_downgrade_queued = false;
+    if (!spaceext::in_space() || g_pending_liftoff_downgrades.empty())
+        return;
+    uint32_t cur_ep = spaceext::world_epoch();
+    void* ap2 = (a_SpaceContext && a_ActivePlanet && cdecl_call<int>(a_SpaceContext) == 0)
+                    ? cdecl_call<void*>(a_ActivePlanet)
+                    : nullptr;
+    void* ap_rec2 = (ap2 && skg::readable(ap2, 0x140)) ? F<void*>(ap2, 0x13C) : nullptr;
+    void* spd = a_SpacePlayerData ? *(void**)a_SpacePlayerData : nullptr;
+    void* emp = my_empire();
+    bool removed_any = false;
+    std::vector<PendingLiftoffDowngrade> keep;
+    for (const auto& q : g_pending_liftoff_downgrades) {
+        if (q.epoch && cur_ep && q.epoch != cur_ep)
+            continue;
+        void* rec = planet_of_safe(q.pid);
+        if (!rec || F<uint32_t>(rec, 0x194) < 5)
+            continue;
+        if (rec == ap_rec2) {
+            keep.push_back(q);
+            continue;
+        }
+        if (spd && a_SpdRemoveColony && skg::readable(spd, 0x2C))
+            thiscall<void>(a_SpdRemoveColony, spd, rec);
+        if (a_PlanetClearCiv)
+            thiscall<void>(a_PlanetClearCiv, rec);
+        if (a_PlanetTech)
+            cdecl_call<void>(a_PlanetTech, rec, (uint32_t)q.tech);
+        else
+            F<uint32_t>(rec, 0x194) = q.tech;
+        removed_any = true;
+    }
+    g_pending_liftoff_downgrades = std::move(keep);
+    if (removed_any) {
+        if (emp && skg::readable(emp, 0xDC))
+            F<int32_t>(emp, 0xD8) = -1;
+        if (a_MsgMgrGet) {
+            if (void* mm = cdecl_call<void*>(a_MsgMgrGet))
+                skg::vcall<void>(mm, 0x14 / 4, kMsgColonyRemovedDip, (void*)nullptr, (void*)nullptr);
+        }
+    }
+}
+
 static void tick(double now)
 {
     bool sp = spaceext::in_space();
@@ -1793,6 +1875,26 @@ static void tick(double now)
     }
     if (g_kept_away && (!g_in.empty() || !g_ops_in.empty()) && !g_in_task)
         schedule(); // back in Space: the partners' changes kept meanwhile (BUG-0544 / BUG-1733)
+    // Pass 3 (SGA-16): Once lifted off a non-surviving captured planet, downgrade it off-planet via a
+    // dedicated outside-frame callback (never latches queued if g_ops_in is cleared).
+    if (!g_pending_liftoff_downgrades.empty() && !g_liftoff_downgrade_queued && H) {
+        void* ap = (a_SpaceContext && a_ActivePlanet && cdecl_call<int>(a_SpaceContext) == 0)
+                       ? cdecl_call<void*>(a_ActivePlanet)
+                       : nullptr;
+        void* ap_rec = (ap && skg::readable(ap, 0x140)) ? F<void*>(ap, 0x13C) : nullptr;
+        uint32_t ap_pid = (ap_rec && skg::readable(ap_rec, 0x188)) ? F<uint32_t>(ap_rec, 0x184) : 0u;
+        bool ready = false;
+        for (const auto& q : g_pending_liftoff_downgrades) {
+            if (!ap_pid || q.pid != ap_pid) {
+                ready = true;
+                break;
+            }
+        }
+        if (ready) {
+            g_liftoff_downgrade_queued = true;
+            H->run_outside_frame(flush_liftoff_downgrades_task, nullptr);
+        }
+    }
     if (spaceext::rivals() || spacerivals::active()) { // BUG-1786 (SPACE-20)
         g_out.clear();
         return;
@@ -1847,6 +1949,8 @@ static void on_session_end()
     g_tribute_active_npcs.clear();
     g_tribute_noop_clears = 0;
     g_pending_buy_star.clear();
+    g_pending_liftoff_downgrades.clear();
+    g_liftoff_downgrade_queued = false;
     g_was_space = false;
 }
 
@@ -2080,6 +2184,8 @@ static bool init(const SkHost* h, SkMod* m)
     a_TrGetProgress = H->rebase(kEP1_TradeRoute_GetProgress);
     a_ClearStarCapture = H->rebase(kEP1_ClearStarCityCapture);
     a_PlanetClearCiv = H->rebase(kEP1_PlanetRecord_ClearCivData);
+    a_SpacePlayerData = S("Simulator::SpacePlayerData::ptr");
+    a_SpdRemoveColony = H->rebase(kEP1_SpacePlayerData_RemoveColony);
     a_StartTribute = S("SporeCoop::cEmpire_StartTributeTimer");
     a_ClearTribute = S("SporeCoop::cEmpire_ClearTributeDemand");
     a_ClearTributePayRet = S("SporeCoop::cEmpire_ClearTributeDemand_PayRet");

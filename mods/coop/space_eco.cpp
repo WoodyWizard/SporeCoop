@@ -1042,6 +1042,32 @@ static uint32_t resolve_eradicate_pid(void* planet)
     return 0u;
 }
 
+// Pass 3 (SGA-11): Remove an eradicated species key from spot/owed/kept caches on ALL eradication
+// paths (local hook, on-planet flush, and off-planet record update) so revisiting never resurrects it.
+static void prune_eradicated_caches(uint32_t pid, const wire::Key3& k)
+{
+    if (!pid || !(k.v[0] | k.v[1] | k.v[2]))
+        return;
+    if (auto it = g_spot_list.find(pid); it != g_spot_list.end()) {
+        it->second.erase(std::remove_if(it->second.begin(), it->second.end(),
+                                        [&](const Spot& sp) { return sp.s.key == k; }),
+                         it->second.end());
+    }
+    if (auto it = g_owed.find(pid); it != g_owed.end()) {
+        it->second.erase(std::remove_if(it->second.begin(), it->second.end(),
+                                        [&](const we::Species& s) { return s.key == k; }),
+                         it->second.end());
+    }
+    if (auto it = g_kept.find(pid); it != g_kept.end()) {
+        auto rm = [&](std::vector<we::Species>& list) {
+            list.erase(std::remove_if(list.begin(), list.end(), [&](const we::Species& s) { return s.key == k; }),
+                       list.end());
+        };
+        rm(it->second.plants);
+        rm(it->second.animals);
+    }
+}
+
 static void handle_eradicate_hook(const uint32_t* key, void* planet, bool is_plant, Eradicate_t orig)
 {
     uint32_t pid = resolve_eradicate_pid(planet);
@@ -1053,6 +1079,12 @@ static void handle_eradicate_hook(const uint32_t* key, void* planet, bool is_pla
     if (g_applying_eradicate || !g_fix || !spaceext::in_space() || !spaceext::connected() || own_world::space_other() ||
         !key || !skg::readable(key, 12) || !pid)
         return;
+    // Pass 3 (SGA-11): Reject empty {0,0,0} keys emitted by EradicateTScoreRow for unfilled slots.
+    if (!(key[0] | key[1] | key[2]))
+        return;
+    wire::Key3 ek;
+    memcpy(ek.v, key, 12);
+    prune_eradicated_caches(pid, ek);
     net::Writer w;
     w.u32(pid);
     w.u32(key[0]); w.u32(key[1]); w.u32(key[2]);
@@ -1094,31 +1126,36 @@ static void flush_eradicates(void*)
         return;
     uint32_t cur_pid = place & 0x3FFFFFFFu;
     for (const auto& item : todo) {
-        if (item.pid != cur_pid)
+        if (item.pid != cur_pid || !(item.key[0] | item.key[1] | item.key[2]))
             continue;
         void* p = active_planet();
         if (!p)
             break;
+        wire::Key3 ek;
+        memcpy(ek.v, item.key, 12);
         bool use_plant = (item.kind == 1u);
         if (item.kind == 2u) {
             if (void* rec = record_of(p)) {
-                wire::Key3 k;
-                memcpy(k.v, item.key, 12);
                 auto pl = list_of(rec, 0xBC);
-                use_plant = std::any_of(pl.begin(), pl.end(), [&](const we::Species& s) { return s.key == k; });
+                use_plant = std::any_of(pl.begin(), pl.end(), [&](const we::Species& s) { return s.key == ek; });
             }
         }
         Eradicate_t fn = (use_plant && o_EradicatePlant) ? o_EradicatePlant : o_Eradicate;
         if (!fn)
             continue;
         g_erad_rx++;
-        callguard::Hold guard(g_applying_eradicate);
-        fn(item.key, p);
+        {
+            callguard::Hold guard(g_applying_eradicate);
+            fn(item.key, p);
+        }
+        prune_eradicated_caches(item.pid, ek); // Pass 3 (SGA-11)
     }
 }
 
 static bool apply_offplanet_eradicate(uint32_t pid, const wire::Key3& k)
 {
+    if (!(k.v[0] | k.v[1] | k.v[2]))
+        return true;
     void* rec = record_checked(pid);
     if (!rec)
         return false;
@@ -1139,32 +1176,22 @@ static bool apply_offplanet_eradicate(uint32_t pid, const wire::Key3& k)
             set_list(rec, 0xD0, an);
         g_set++;
     }
-    // Pass 2 (#311 #5, Guardrail #5): On Wildlife Sanctuary planets (+0x2C & 0x800), erase the matching
-    // 0x2C-byte species object ((entry+0x28) & 0x40) directly from rec+0x134 via EP1 0x00B8E690.
-    // NEVER call 0x01043C70 off-planet (derefs [cSPUI+0x31C] and deletes nouns on the active planet).
+    // Pass 2 (#311 #5, Guardrail #5) + Pass 3 (SGA-10): On Wildlife Sanctuary planets (+0x2C & 0x800),
+    // match the full 12-byte species ResourceKey at entry +0x1C/+0x20/+0x24 in a bounded loop and erase
+    // via EP1 0x00B8E690. NEVER call 0x01043C70 off-planet.
     if (a_PlanetObjErase && skg::readable(rec, 0x140) && (F<uint32_t>(rec, 0x2C) & 0x800u) != 0u) {
-        uint8_t* ob = F<uint8_t*>(rec, 0x134);
-        uint8_t* oe = F<uint8_t*>(rec, 0x138);
-        if (ob && oe > ob && (size_t)(oe - ob) <= 512u * 0x2Cu && skg::readable(ob, (size_t)(oe - ob))) {
-            ptrdiff_t off = spacelogic::find_sanctuary_species_obj(ob, oe, k.v[0]);
-            if (off >= 0)
-                thiscall<void*>(a_PlanetObjErase, (uint8_t*)rec + 0x134, ob + off);
+        for (int guard = 0; guard < 32; ++guard) {
+            uint8_t* ob = F<uint8_t*>(rec, 0x134);
+            uint8_t* oe = F<uint8_t*>(rec, 0x138);
+            if (!ob || oe <= ob || (size_t)(oe - ob) > 512u * 0x2Cu || !skg::readable(ob, (size_t)(oe - ob)))
+                break;
+            ptrdiff_t off = spacelogic::find_sanctuary_species_obj(ob, oe, k.v);
+            if (off < 0)
+                break;
+            thiscall<void*>(a_PlanetObjErase, (uint8_t*)rec + 0x134, ob + off);
         }
     }
-    if (auto it = g_spot_list.find(pid); it != g_spot_list.end()) {
-        it->second.erase(std::remove_if(it->second.begin(), it->second.end(),
-                                        [&](const Spot& sp) { return sp.s.key == k; }),
-                         it->second.end());
-    }
-    if (auto it = g_owed.find(pid); it != g_owed.end()) {
-        it->second.erase(std::remove_if(it->second.begin(), it->second.end(),
-                                        [&](const we::Species& s) { return s.key == k; }),
-                         it->second.end());
-    }
-    if (auto it = g_kept.find(pid); it != g_kept.end()) {
-        remove_key(it->second.plants);
-        remove_key(it->second.animals);
-    }
+    prune_eradicated_caches(pid, k);
     return true;
 }
 

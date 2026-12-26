@@ -30,6 +30,7 @@
 #include "modes.h"
 #include "own_world.h"
 #include "space_ext.h"
+#include "space_rivals.h"
 #include "sporekit_game.hpp"
 #include "wire/space_planets.h"
 
@@ -139,9 +140,15 @@ static std::vector<Colony> colonies(uint32_t pol, bool host_side = false, bool c
     return out;
 }
 
+// Pass 3 (SGA-13): Unified Space Rivals gate across space_planets, space_trade, and space_badges.
+static bool is_rivals_mode()
+{
+    return spaceext::rivals() || spacerivals::active() || spacerivals::stage_rivals_wanted();
+}
+
 static bool active()
 {
-    return g_fix && spaceext::connected() && spaceext::in_space() && !spaceext::rivals() && !own_world::space_other();
+    return g_fix && spaceext::connected() && spaceext::in_space() && !is_rivals_mode() && !own_world::space_other();
 }
 
 // ---- host
@@ -316,11 +323,11 @@ static void gc_fresh()
     if (!g_gc_epoch_fix)
         return;
     uint32_t e = spaceext::world_epoch();
-    if (spaceext::rivals() || e != g_gc_epoch) {
+    if (is_rivals_mode() || e != g_gc_epoch) {
         if (!g_gc.empty())
             g_gc_dropped++;
         g_gc.clear();
-        g_gc_epoch = spaceext::rivals() ? 0 : e;
+        g_gc_epoch = is_rivals_mode() ? 0 : e;
     }
 }
 
@@ -654,7 +661,7 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
     }
     // BUG-0822: the host out of Space in a session (an editor, an adventure) keeps a guest's collection for later
     if (kind == K_SPICE_TAKEN && spaceext::is_host() && !active() && g_away_fix && g_fix && spaceext::connected() &&
-        !spaceext::rivals() && spaceext::world_epoch() && !(origin != 0 && own_world::peer_elsewhere(origin))) {
+        !is_rivals_mode() && spaceext::world_epoch() && !(origin != 0 && own_world::peer_elsewhere(origin))) {
         Taken t;
         if (read_taken(origin, r, t) && g_taken_wait.size() < 256) {
             g_taken_wait.push_back(std::move(t));
@@ -673,10 +680,13 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         if (read_taken(origin, r, t))
             apply_taken(t, true);
     } else if (kind == K_SPICE_TAKEN && !spaceext::is_host() && g_spice_delta_fix && origin != spaceext::my_id()) {
-        // BUG-1682: apply another guest's relayed K_SPICE_TAKEN immediately (prevents 2x-3x spice dupe while host is in editor).
+        // BUG-1682 + Pass 3 (SGA-15): Flush any local unsent spice pickup BEFORE apply_taken overwrites gc.last[].
         Taken t;
-        if (read_taken(origin, r, t))
+        if (read_taken(origin, r, t)) {
+            if (H)
+                guest_check(H->time_seconds(), true);
             apply_taken(t, false);
+        }
     }
 }
 

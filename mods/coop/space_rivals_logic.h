@@ -1094,7 +1094,8 @@ inline std::string format_space_npc_label(const SpaceNpcSnapshot& s, int ordinal
     // BUG-1601: replace empty or literal "unknown" empire placeholder strings with a clean "Empire #N" label.
     std::string nm = is_missing_name(s.name) ? ("Empire #" + std::to_string(ordinal)) : s.name;
     float r = std::isfinite(s.rel) ? s.rel : 0.0f;
-    bool ally = s.flag_ally || r >= kSpaceNpcAllyRel;
+    // Pass 3 (SGA-18): Gate allied status strictly on flag_ally (flags & 2), matching allied_npc_pols().
+    bool ally = s.flag_ally;
     bool war = s.flag_war || (!ally && r <= kSpaceNpcHostileRel);
     char tail[64];
     if (ally)
@@ -1106,15 +1107,18 @@ inline std::string format_space_npc_label(const SpaceNpcSnapshot& s, int ordinal
     return nm + tail;
 }
 
-inline std::vector<SpaceNpcUiItem> build_space_npc_ui_list(std::vector<SpaceNpcSnapshot> snaps, bool has_rival)
+inline std::vector<SpaceNpcUiItem> build_space_npc_list_capped(std::vector<SpaceNpcSnapshot> snaps, bool has_rival,
+                                                               size_t max_entries)
 {
+    // Pass 3 (SGA-18): Prioritize Allied (0) and Hostile/War (1) ahead of Neutral (2) so Hostile NPCs
+    // are never evicted by neutral discoveries from either the F9 UI list or guest_sync_npc_rels.
     auto rank_of = [](const SpaceNpcSnapshot& s) -> int {
         float r = std::isfinite(s.rel) ? s.rel : 0.0f;
-        if (s.flag_ally || r >= kSpaceNpcAllyRel)
+        if (s.flag_ally)
             return 0; // allied first
         if (s.flag_war || r <= kSpaceNpcHostileRel)
-            return 2; // hostile last
-        return 1;     // neutral middle
+            return 1; // hostile second (ahead of neutral)
+        return 2;     // neutral last
     };
     std::sort(snaps.begin(), snaps.end(), [&](const SpaceNpcSnapshot& a, const SpaceNpcSnapshot& b) {
         int ra = rank_of(a), rb = rank_of(b);
@@ -1129,13 +1133,13 @@ inline std::vector<SpaceNpcUiItem> build_space_npc_ui_list(std::vector<SpaceNpcS
     for (const auto& s : snaps) {
         if (!s.pol_id)
             continue;
-        if (out.size() >= kMaxSpaceNpcUiEntries)
+        if (out.size() >= max_entries)
             break;
         float r = std::isfinite(s.rel) ? s.rel : 0.0f;
         SpaceNpcUiItem item;
         item.npc_id = s.pol_id;
         item.label = format_space_npc_label(s, ord++);
-        item.allied = s.flag_ally || r >= kSpaceNpcAllyRel;
+        item.allied = s.flag_ally; // Pass 3 (SGA-18): strictly flags & 2
         item.hostile = s.flag_war || (!item.allied && r <= kSpaceNpcHostileRel);
         item.can_turn = has_rival;
         item.can_protect = item.allied;
@@ -1143,6 +1147,11 @@ inline std::vector<SpaceNpcUiItem> build_space_npc_ui_list(std::vector<SpaceNpcS
         out.push_back(std::move(item));
     }
     return out;
+}
+
+inline std::vector<SpaceNpcUiItem> build_space_npc_ui_list(std::vector<SpaceNpcSnapshot> snaps, bool has_rival)
+{
+    return build_space_npc_list_capped(std::move(snaps), has_rival, kMaxSpaceNpcUiEntries);
 }
 
 // ---------------- Space Race Progress & Chronicle Galaxy Core Finale ----------------
@@ -1250,6 +1259,72 @@ struct SpaceChronicleTracker {
         if (!wars_won[winner_id].insert(star_id).second)
             return 0;
         return ::rivals::kPtsWarWon;
+    }
+
+    bool has_any() const
+    {
+        for (int i = 0; i < ::rivals::kMaxPlayers; i++)
+            if (!colonies[i].empty() || !allies[i].empty() || !wars_won[i].empty())
+                return true;
+        return false;
+    }
+};
+
+// Pass 3 (SGA-03): Gate tick() colony-loss task scheduling on at least one queued star_id != landed star.
+inline bool has_drainable_colony_loss(const std::vector<uint32_t>& pending_star_ids, uint32_t landed_star_id)
+{
+    for (uint32_t sid : pending_star_ids)
+        if (sid != 0u && (landed_star_id == 0u || sid != landed_star_id))
+            return true;
+    return false;
+}
+
+// Pass 3 (SGA-33): Track recent per-player owned colony stars on Host with a bounded grace window so
+// OP_COLONY_CAPTURED rejects spoofed star IDs while tolerating concurrent roster drops during capture.
+struct RecentStarOwnership {
+    static constexpr double kGraceSecs = 15.0;
+    static constexpr size_t kMaxStarsPerPlayer = 128;
+
+    std::map<uint32_t, double> by_player[::rivals::kMaxPlayers];
+
+    void clear()
+    {
+        for (int i = 0; i < ::rivals::kMaxPlayers; i++)
+            by_player[i].clear();
+    }
+
+    void on_leave(uint8_t pid)
+    {
+        if (::rivals::valid_player(pid))
+            by_player[pid].clear();
+    }
+
+    size_t count_for(uint8_t pid) const
+    {
+        return ::rivals::valid_player(pid) ? by_player[pid].size() : 0u;
+    }
+
+    void note(uint8_t pid, uint32_t star_id, double now)
+    {
+        if (!::rivals::valid_player(pid) || !star_id || star_id == 0xFFFFFFFFu)
+            return;
+        auto& m = by_player[pid];
+        if (!m.count(star_id) && m.size() >= kMaxStarsPerPlayer) {
+            for (auto it = m.begin(); it != m.end();)
+                it = (now - it->second > kGraceSecs) ? m.erase(it) : std::next(it);
+            if (m.size() >= kMaxStarsPerPlayer)
+                return;
+        }
+        m[star_id] = now;
+    }
+
+    bool owned_recently(uint8_t pid, uint32_t star_id, double now) const
+    {
+        if (!::rivals::valid_player(pid) || !star_id)
+            return false;
+        const auto& m = by_player[pid];
+        auto it = m.find(star_id);
+        return it != m.end() && now - it->second <= kGraceSecs;
     }
 };
 
@@ -1458,6 +1533,95 @@ inline void partition_pending_host_money(const std::vector<PendingHostMoney>& it
         else
             remaining_out.push_back(item);
     }
+}
+
+// Pass 3 (SGA-20): Space Rivals persistent store v2 (backward-compatible with v1 emig-only blobs).
+// Persists EmigrationStore, FinaleState (+150 Core award), and SpaceChronicleTracker dedup sets.
+inline std::vector<uint8_t> encode_space_rivals_store_v2(const EmigrationStore& emig, const FinaleState& finale,
+                                                         const SpaceChronicleTracker& chr)
+{
+    std::vector<uint8_t> base = emig.encode();
+    std::string out(base.begin(), base.end());
+    char buf[192];
+    if (finale.awarded) {
+        snprintf(buf, sizeof buf, "finale 1 %u %u %d %d %d %d %d\n", (unsigned)finale.first_player,
+                 (unsigned)finale.winner, (int)finale.bonus, (int)finale.totals[0], (int)finale.totals[1],
+                 (int)finale.totals[2], (int)finale.totals[3]);
+        out += buf;
+    }
+    for (int p = 0; p < ::rivals::kMaxPlayers; p++) {
+        for (uint32_t pl : chr.colonies[p]) {
+            snprintf(buf, sizeof buf, "chr_col %d %u\n", p, (unsigned)pl);
+            out += buf;
+        }
+        for (uint32_t npc : chr.allies[p]) {
+            snprintf(buf, sizeof buf, "chr_ally %d %u\n", p, (unsigned)npc);
+            out += buf;
+        }
+        for (uint32_t st : chr.wars_won[p]) {
+            snprintf(buf, sizeof buf, "chr_war %d %u\n", p, (unsigned)st);
+            out += buf;
+        }
+    }
+    return std::vector<uint8_t>(out.begin(), out.end());
+}
+
+inline bool decode_space_rivals_store(uint32_t ver, const std::vector<uint8_t>& blob, EmigrationStore& emig_out,
+                                      FinaleState& finale_out, SpaceChronicleTracker& chr_out)
+{
+    emig_out.by_key.clear();
+    finale_out.reset();
+    chr_out.reset();
+    if (ver != 1u && ver != 2u)
+        return false;
+    bool any = emig_out.decode(blob);
+    if (ver == 1u)
+        return any;
+    std::string text(blob.begin(), blob.end());
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t nl = text.find('\n', pos);
+        std::string line = nl == std::string::npos ? text.substr(pos) : text.substr(pos, nl - pos);
+        pos = nl == std::string::npos ? text.size() : nl + 1;
+        if (line.rfind("finale ", 0) == 0) {
+            unsigned aw = 0, fp = 255, win = 255;
+            int bonus = kPtsCoreFinale, t0 = 0, t1 = 0, t2 = 0, t3 = 0;
+            if (sscanf(line.c_str(), "finale %u %u %u %d %d %d %d %d", &aw, &fp, &win, &bonus, &t0, &t1, &t2, &t3) == 8 &&
+                aw != 0 && ::rivals::valid_player((uint8_t)fp)) {
+                finale_out.awarded = true;
+                finale_out.first_player = (uint8_t)fp;
+                finale_out.winner = ::rivals::valid_player((uint8_t)win) ? (uint8_t)win : (uint8_t)fp;
+                finale_out.bonus = bonus;
+                finale_out.totals[0] = t0;
+                finale_out.totals[1] = t1;
+                finale_out.totals[2] = t2;
+                finale_out.totals[3] = t3;
+                any = true;
+            }
+        } else if (line.rfind("chr_col ", 0) == 0) {
+            unsigned p = 0, pl = 0;
+            if (sscanf(line.c_str(), "chr_col %u %u", &p, &pl) == 2 && ::rivals::valid_player((uint8_t)p) && pl != 0 &&
+                chr_out.colonies[p].size() < SpaceChronicleTracker::kMaxColonyAwardsPerPlayer) {
+                chr_out.colonies[p].insert(pl);
+                any = true;
+            }
+        } else if (line.rfind("chr_ally ", 0) == 0) {
+            unsigned p = 0, npc = 0;
+            if (sscanf(line.c_str(), "chr_ally %u %u", &p, &npc) == 2 && ::rivals::valid_player((uint8_t)p) &&
+                npc != 0 && chr_out.allies[p].size() < SpaceChronicleTracker::kMaxAllyAwardsPerPlayer) {
+                chr_out.allies[p].insert(npc);
+                any = true;
+            }
+        } else if (line.rfind("chr_war ", 0) == 0) {
+            unsigned p = 0, st = 0;
+            if (sscanf(line.c_str(), "chr_war %u %u", &p, &st) == 2 && ::rivals::valid_player((uint8_t)p) && st != 0 &&
+                chr_out.wars_won[p].size() < SpaceChronicleTracker::kMaxWarAwardsPerPlayer) {
+                chr_out.wars_won[p].insert(st);
+                any = true;
+            }
+        }
+    }
+    return any;
 }
 
 } // namespace spacerivals

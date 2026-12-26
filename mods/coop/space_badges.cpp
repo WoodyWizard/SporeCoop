@@ -249,10 +249,16 @@ static bool write_badges(const Badges& b)
     return true;
 }
 
+// Pass 3 (SGA-13): Unified Space Rivals gate across space_badges, space_planets, and space_trade.
+static bool is_rivals_mode()
+{
+    return spaceext::rivals() || spacerivals::active() || spacerivals::stage_rivals_wanted();
+}
+
 static void SK_THISCALL h_AddProgress(void* mgr, int event_id, int delta)
 {
     bool coop_share = !g_applying_progress && !spaceext::applying_remote_action() && g_coop_badges_fix &&
-                      spaceext::in_space() && spaceext::connected() && !spaceext::rivals() && !spacerivals::active() &&
+                      spaceext::in_space() && spaceext::connected() && !is_rivals_mode() &&
                       !own_world::space_other() && delta > 0 && mgr == manager();
     bool suppress_local = false;
     bool suppress_broadcast = false;
@@ -511,7 +517,7 @@ static void flush_badge_progress(void*)
     if (!m)
         return;
     auto todo = g_pending_badge_prog.take_if_epoch(spaceext::world_epoch());
-    if (!g_coop_badges_fix || spaceext::rivals() || own_world::space_other() || !o_Progress)
+    if (!g_coop_badges_fix || is_rivals_mode() || own_world::space_other() || !o_Progress)
         return;
     double now = H ? H->time_seconds() : 0.0;
     for (const auto& item : todo) {
@@ -532,7 +538,7 @@ static void maybe_schedule_badge_progress()
         return;
     // An editor retains the Space world, a menu or another save does not.
     if (!spaceext::space_open() || g_pending_badge_prog.epoch != spaceext::world_epoch() ||
-        !g_coop_badges_fix || spaceext::rivals() || own_world::space_other()) {
+        !g_coop_badges_fix || is_rivals_mode() || own_world::space_other()) {
         g_pending_badge_prog.clear();
         return;
     }
@@ -584,7 +590,7 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
 {
     if (kind == K_BADGE_PROGRESS) {
         int event_id = (int)r.u32(), delta = (int)r.u32();
-        if (!r.ok() || !g_coop_badges_fix || !spaceext::space_open() || spaceext::rivals() || spacerivals::active() ||
+        if (!r.ok() || !g_coop_badges_fix || !spaceext::space_open() || is_rivals_mode() ||
             own_world::space_other() || (spaceext::is_host() && origin != 0 && own_world::peer_elsewhere(origin)) ||
             delta <= 0 || delta > kMaxBadgeProgressDelta || !spacelogic::is_syncable_badge_event((uint32_t)event_id) ||
             !o_Progress)

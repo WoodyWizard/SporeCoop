@@ -867,6 +867,10 @@ static void session_end()
 
 LIFECYCLE_HOOK("space_finale.world", lifecycle::kWorldChange, -35,
                [](const lifecycle::Ctx&) {
+                   // Pass 3 (SGA-12): Clear session core-reach/reward state on world switch so loading
+                   // a fresh Space save never inherits Staff of Life / Achievement "42" from a prior save.
+                   g_peer.clear();
+                   g_reached_by.clear();
                    g_core = 0;
                    g_core_epoch = 0;
                    g_core_scan = 0;
@@ -879,6 +883,10 @@ LIFECYCLE_HOOK("space_finale.world", lifecycle::kWorldChange, -35,
                    g_fly = Fly();
                    g_reward_next = 0;
                    g_reward_fails = 0;
+                   g_reward_held = false;
+                   g_reward_held_world = 0;
+                   g_reward_from.clear();
+                   g_entries = 0;
                    g_sent_zone = g_sent_flags = 0xFF;
                    g_next_eval = g_next_send = 0;
                },

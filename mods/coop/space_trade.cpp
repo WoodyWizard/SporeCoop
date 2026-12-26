@@ -404,10 +404,15 @@ static bool gift_denied_for(uint32_t inst, bool check_receiver_rank, bool riv)
     return spacelogic::is_gift_denied_tool(inst, riv, rank);
 }
 
+// Pass 3 (SGA-13): Unified Space Rivals gate across space_trade, space_planets, and space_badges.
+static bool is_rivals_mode()
+{
+    return spaceext::rivals() || spacerivals::active() || spacerivals::stage_rivals_wanted();
+}
+
 static bool gift_denied(uint32_t inst, bool check_receiver_rank = false)
 {
-    bool riv = spaceext::rivals() || spacerivals::active() || spacerivals::stage_rivals_wanted();
-    return gift_denied_for(inst, check_receiver_rank, riv);
+    return gift_denied_for(inst, check_receiver_rank, is_rivals_mode());
 }
 
 struct ToolInfo {
@@ -526,7 +531,7 @@ static float spice_value(const Key& k)
     return base * mult;
 }
 
-static int unit_price(const Key& k) { return (int)std::lround(spice_value(k) * (spaceext::rivals() ? kOfferPremium : kSalePremium)); }
+static int unit_price(const Key& k) { return (int)std::lround(spice_value(k) * (is_rivals_mode() ? kOfferPremium : kSalePremium)); }
 
 // Pass 2 (#302 #3): Check exact free capacity before calling cSpaceInventory::AddItem, which
 // clamps overflow stacks to 99 while still returning true (silently discarding spice/cargo).
@@ -739,7 +744,7 @@ static bool best_deal(Deal& d, std::string* why = nullptr)
     double now = H->time_seconds();
     bool found = false;
     for (auto& c : cols) {
-        int left = spaceext::rivals() ? kSaleStep : demand_left(c.planet, now);
+        int left = is_rivals_mode() ? kSaleStep : demand_left(c.planet, now);
         if (left <= 0) {
             if (why)
                 *why = spaceext::name_of(c.owner) + spaceext::tr("'s colony has all the spice it needs for now",
@@ -851,7 +856,7 @@ struct SaleButton {
 
     bool matches(const Deal& d) const
     {
-        return epoch == spaceext::world_epoch() && rivals == spaceext::rivals() && owner == d.col.owner &&
+        return epoch == spaceext::world_epoch() && rivals == is_rivals_mode() && owner == d.col.owner &&
                partner == spaceext::kept_key(owner) && planet == d.col.planet && spice == d.spice.key &&
                price == d.price && n == d.n;
     }
@@ -878,7 +883,7 @@ static std::string sell(int n_max, const SaleButton* shown = nullptr)
     int n = std::min(d.n, n_max);
     if (!take_spice(d.spice.key, n))
         return "the spice is gone";
-    bool rivals = spaceext::rivals();
+    bool rivals = is_rivals_mode();
     Out o{new_id(), rivals ? K_OFFER : K_SELL, d.col.owner, d.spice.key, n, d.price, d.col.planet, d.spice.name,
           H->time_seconds()};
     o.emp = empire();
@@ -942,7 +947,7 @@ static void pay_now(const Out& o, int n, const std::string& why)
 
 static bool offer_allowed(uint8_t from)
 {
-    return spaceext::rivals() && partner_here(from) && spacerivals::can_jump_to_partner(from);
+    return is_rivals_mode() && partner_here(from) && spacerivals::can_jump_to_partner(from);
 }
 
 static void answer_offer(uint32_t id, bool accept, int from = -1)
@@ -1296,7 +1301,7 @@ static void defer_trade_msg(uint8_t kind, uint8_t origin, const uint8_t* data, s
     pm.from_waiting = held_epoch != 0;
     pm.solo_guest = !spaceext::is_host() && own_world::space_other();
     pm.allowed = !trade_disabled() && spacerivals::can_jump_to_partner(origin);
-    pm.rivals = spaceext::rivals() || spacerivals::active() || spacerivals::stage_rivals_wanted();
+    pm.rivals = is_rivals_mode();
     pm.from_name = spaceext::name_of(origin);
     pm.payload.assign(data, data + n);
     g_pending_trade.push_back(std::move(pm));
@@ -1313,14 +1318,14 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
     // sellers cannot bypass kDemand, and reconcile K_SELL_ACK on third-party observers so failed/partial
     // sales undo the unfilled demand (n - got) rather than locking third parties out of selling spice.
     const bool solo_guest = !spaceext::is_host() && own_world::space_other();
-    if (kind == K_SELL && h.to != spaceext::my_id() && !spaceext::rivals() && !solo_guest) {
+    if (kind == K_SELL && h.to != spaceext::my_id() && !is_rivals_mode() && !solo_guest) {
         net::Reader sp = r;
         tw::Sell sm;
         if (sm.read(sp) && sm.n > 0 && H)
             g_demand.note_observed_sell(origin, sm.to, sm.id, sm.planet, sm.n, H->time_seconds(), kDemandWindow);
         return;
     }
-    if (kind == K_SELL_ACK && h.to != spaceext::my_id() && !spaceext::rivals() && !solo_guest) {
+    if (kind == K_SELL_ACK && h.to != spaceext::my_id() && !is_rivals_mode() && !solo_guest) {
         net::Reader sp = r;
         tw::SellAck sa;
         if (sa.read(sp))
@@ -1449,7 +1454,7 @@ static void handle(uint8_t kind, uint8_t origin, net::Reader& r, bool reject_del
         tw::Sell m;
         if (!m.read(r))
             return;
-        if (reject_delivery || spaceext::rivals() || !spacerivals::can_jump_to_partner(origin)) {
+        if (reject_delivery || is_rivals_mode() || !spacerivals::can_jump_to_partner(origin)) {
             // SP-17 / BUG-1786 (SPACE-04): in Space Rivals players have separate budgets and non-allies cannot trade.
             tw::SellAck a;
             a.to = origin;
@@ -2257,13 +2262,15 @@ static void inv_tick(double now)
     if (e != g_inv_epoch_seen)
         g_inv_epoch_seen = e, g_inv_epoch_t = now;
     if (fresh && g_keep_local_fix && g_keep_items_fix && e != g_win.applied && !g_restore_hold) {
-        // BUG-0679: this player's own record of the host world: its hold at once (after 2 s of the world, so the
-        // game's load has settled), the host's kept one is not needed; the hold goes to the host as not fresh
+        // BUG-0679 + Pass 3 (SGA-29): Always wait 2.0 s for the loaded world to settle before sending
+        // fresh K_INV (and up to 5.0 s in Space Rivals while campaign_home_star() == 0 waiting on
+        // K_ROSTER / K_HOMES) so Guest never overwrites its local disk hold with Host's save.
+        if (spacelogic::should_wait_trade_inv_settle(fresh, now - g_inv_epoch_t, is_rivals_mode(),
+                                                     campaign_home_star() != 0))
+            return;
         std::string key = rec_key_now();
         Inv own;
         if (!key.empty() && rec_read(key, own)) {
-            if (now - g_inv_epoch_t < 2.0)
-                return;
             // Defer apply_inv out of Present onto the main loop.
             if (!g_pending_local_inv.valid || g_pending_local_inv.epoch != e) {
                 g_pending_local_inv = {true, e, std::move(key), std::move(own)};
@@ -2632,7 +2639,7 @@ static void tick(double now)
             continue;
         }
         // unanswered for too long, or the host ended rivals mode (one budget again: nothing to pay)
-        if (now - g_offers[i].t > g_offer_life || !spaceext::rivals() ||
+        if (now - g_offers[i].t > g_offer_life || !is_rivals_mode() ||
             (g_offer_alliance_fix && !spacerivals::can_jump_to_partner(g_offers[i].from))) {
             answer_offer(g_offers[i].id, false, g_offers[i].from); // erases it
             continue;
@@ -2653,7 +2660,7 @@ static void tick_off(double now)
             continue;
         }
         if (!spaceext::connected() || !partner_here(g_offers[i].from) || now - g_offers[i].t > g_offer_life ||
-            !spaceext::rivals()) {
+            !is_rivals_mode()) {
             g_offers.erase(g_offers.begin() + i);
             continue;
         }
@@ -2874,7 +2881,7 @@ static std::vector<spaceext::Row> rows()
     std::string why;
     if (best_deal(d, &why)) {
         spaceext::Row r;
-        bool rivals = spaceext::rivals();
+        bool rivals = is_rivals_mode();
         r.text = spaceext::name_of(d.col.owner) + tr("'s ", ": ") + (d.col.name.empty() ? tr("colony", "колония") : d.col.name) +
                  tr(" buys ", " купит ") + d.spice.name + " $" + std::to_string(d.price) +
                  (rivals ? tr(" (1.5x market)", " (1,5x рынка)") : tr(" (2x market)", " (2x рынка)"));

@@ -567,14 +567,21 @@ static uint32_t layout_hash(const std::vector<uint8_t>& d)
 {
     std::vector<wire::space_map::City> v;
     std::vector<spaceallies::CityExtra> extras;
-    if (!spaceallies::get_cities_v2(d, v, extras) || v.empty())
+    bool is_v2 = false;
+    if (!spaceallies::get_cities_v2(d, v, extras, &is_v2) || v.empty())
         return blob_hash(d);
     for (auto& c : v)
         c.spice = 0.0f;
-    return blob_hash(spaceallies::put_cities_v2(v, extras));
+    return blob_hash(spaceallies::put_cities_v2(v, extras, is_v2));
 }
-static void send_cities(uint8_t kind, uint8_t to, uint32_t planet, const std::vector<uint8_t>& blob)
+static void send_cities(uint8_t kind, uint8_t to, uint32_t planet, const std::vector<uint8_t>& raw_blob)
 {
+    // Pass 3 (PRB-02): Downgrade v2 city blobs to v1 if any connected peer is <= space 1.12.
+    std::vector<uint8_t> compat;
+    const std::vector<uint8_t>& blob =
+        (!raw_blob.empty() && raw_blob[0] == 2 && !spaceallies::all_peers_support_cities_v2())
+            ? (compat = spaceallies::downgrade_cities_to_v1(raw_blob))
+            : raw_blob;
     if (blob.size() > wire::space_map::kBlobMax)
         return;
     uint32_t h = blob_hash(blob);
@@ -591,8 +598,14 @@ static void send_cities(uint8_t kind, uint8_t to, uint32_t planet, const std::ve
         spaceext::send(kind, w);
     }
 }
-static void send_cities_to(uint8_t peer, uint8_t kind, uint8_t to, uint32_t planet, const std::vector<uint8_t>& blob)
+static void send_cities_to(uint8_t peer, uint8_t kind, uint8_t to, uint32_t planet, const std::vector<uint8_t>& raw_blob)
 {
+    // Pass 3 (PRB-02): Downgrade v2 city blobs to v1 for target peers on space <= 1.12.
+    std::vector<uint8_t> compat;
+    const std::vector<uint8_t>& blob =
+        (!raw_blob.empty() && raw_blob[0] == 2 && !spaceallies::peer_supports_cities_v2(peer))
+            ? (compat = spaceallies::downgrade_cities_to_v1(raw_blob))
+            : raw_blob;
     if (blob.size() > wire::space_map::kBlobMax)
         return;
     uint32_t h = blob_hash(blob);
@@ -1206,8 +1219,10 @@ static void kept_tick(double now)
         g_cities_next = now + 2.5;
         const Roster* me = roster_of(spaceext::my_id());
         const Roster* host = roster_of(0);
-        bool keep_rival_home = g_keep_reload_fix && spacerivals::active();
-        bool shared_mode = !spaceext::rivals() && !spacerivals::active();
+        // Pass 3 (SGA-30): Align with Host's stage_rivals_wanted() check and use layout_hash() so
+        // ticking spice does not flood K_COLONY every 2.5 s.
+        bool keep_rival_home = g_keep_reload_fix && (spacerivals::active() || spacerivals::stage_rivals_wanted());
+        bool shared_mode = !spaceext::rivals() && !spacerivals::active() && !spacerivals::stage_rivals_wanted();
         uint32_t my_place = spaceext::ctx().my_place ? spaceext::ctx().my_place() : 0u;
         uint32_t landed_planet = (my_place & 0x40000000u) ? (my_place & 0x3FFFFFFFu) : 0u;
         if (me && host)
@@ -1220,7 +1235,7 @@ static void kept_tick(double now)
                 if (!edited_shared && ((!keep_rival_home && c.home) || is_host_col))
                     continue;
                 std::vector<uint8_t> blob = spaceext::colony_cities(c.planet);
-                uint32_t h = blob_hash(blob);
+                uint32_t h = layout_hash(blob);
                 if (!blob.empty() && g_cities_sent_hash[c.planet] != h) {
                     g_cities_sent_hash[c.planet] = h;
                     send_cities(K_COLONY, 0, c.planet, blob);
@@ -1252,6 +1267,16 @@ static void on_kept(uint8_t origin, net::Reader& r, bool done)
     wire::space_map::Kept m;
     if (!m.read(r) || m.to != spaceext::my_id() || spaceext::is_host())
         return;
+    // Pass 3 (SGA-30): Short-circuit duplicate/retried K_KEPT when restore already completed for this
+    // world epoch so newly placed Guest buildings are never overwritten.
+    uint32_t wep = spaceext::world_epoch();
+    if (wep != 0u && g_restore_completed_epoch == wep) {
+        wire::space_map::KeptDone d;
+        net::Writer w;
+        d.write(w);
+        spaceext::send(K_KEPT_DONE, w);
+        return;
+    }
     g_restore = std::move(m.planets);
     g_restore_on = true;
     g_restore_wait_until = H->time_seconds() + 2.5;
