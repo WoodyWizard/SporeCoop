@@ -164,16 +164,19 @@ static bool g_down_death_pending = false;
 static bool g_down_end_rescued = false;
 static uint32_t g_down_end_epoch = 0;
 
+static bool rescue_ui_blocked();
+
 static void run_deferred_down_end(void*)
 {
     g_down_end_queued = false;
     if (!in_space() || spaceext::world_epoch() != g_down_end_epoch) {
-        g_down_death_pending = false;
+        // Pass 3 (SGA-28): Preserve owed invincibility clear if Space exited before deferred rescue ran.
+        clear_down_invincible();
         return;
     }
     void* u = my_ufo();
     if (!u || !game::ufo_listed(u) || !skg::readable(u, kInvincible + 4)) {
-        g_down_death_pending = false;
+        clear_down_invincible();
         return;
     }
     if (g_down_end_rescued) {
@@ -190,8 +193,8 @@ static void run_deferred_down_end(void*)
         clear_down_invincible();
         return;
     }
-    if (cinematic_playing()) {
-        // Defer death sequence until the active cinematic finishes so it never interrupts a cutscene.
+    if (cinematic_playing() || rescue_ui_blocked()) {
+        // Pass 3 (SGA-28): Wait for both active cinematics and planner/comm/modal UI before a_Destroyed.
         g_down_death_pending = true;
         return;
     }
@@ -215,10 +218,8 @@ static void end_down(bool rescued)
     wire::space_core::Down{(uint8_t)(rescued ? 2 : 3), 0}.write(w);
     send(K_DOWN, w);
     g_invincible_owed = false;
-    if (rescued)
-        g_down_ship = {};
-    else if (u)
-        note_down_ship(u); // Keep tracked until deferred death runs or session end clears invincibility.
+    if (u)
+        note_down_ship(u); // Pass 3 (SGA-28): Keep tracked until run_deferred_down_end clears kInvincible.
     if (rescued && H) {
         g_last_down = H->time_seconds(); // GD-46: start 60s cooldown when rescue completes
         g_last_down_epoch = spaceext::world_epoch();
@@ -306,7 +307,7 @@ void down_world_tick(double now)
         if (!connected() || !in_space() || spaceext::world_epoch() != g_down_end_epoch) {
             g_down_death_pending = false;
             clear_down_invincible();
-        } else if (!cinematic_playing() && !g_down_end_queued && H) {
+        } else if (!cinematic_playing() && !rescue_ui_blocked() && !g_down_end_queued && H) {
             g_down_end_rescued = false;
             g_down_end_queued = true;
             H->run_outside_frame(run_deferred_down_end, nullptr);

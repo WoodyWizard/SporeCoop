@@ -702,6 +702,10 @@ constexpr uint32_t kPlanetaryArtifactNoun = 0x02DD8C42u;
 constexpr uint32_t kBundleNoun = 0x018C431Cu;
 constexpr uint32_t kFruitNoun = 0x02C9CC91u;
 constexpr uint32_t kOrnamentNoun = 0x018C88E4u;
+constexpr uint32_t kCivilizationNoun = 0x018C816Au;
+constexpr uint32_t kCityWallsNoun = 0x018C7C97u;
+constexpr uint32_t kCityTerritoryNoun = 0x0244FB08u;
+constexpr uint32_t kCommodityNodeNoun = 0x0403DF5Cu;
 constexpr uint32_t kPropNoun = 0x03A2511Eu;
 constexpr uint32_t kToolObjectNoun = 0x04E3FAB5u;
 constexpr uint32_t kCityType = 0xEE9B2232u;
@@ -1457,6 +1461,26 @@ inline constexpr bool contract_accept_allowed(uint8_t state, uint8_t offered_sta
     return state == offered_state;
 }
 
+// Pass 3 (SGA-31): Allow 3rd and 4th players to join an S_ACTIVE Space contract while zero
+// objective progress has occurred, preserving GD-45 anti-freeloading once progress begins.
+inline constexpr bool contract_accept_allowed(uint8_t state, uint8_t offered_state, uint8_t active_state,
+                                              bool zero_progress)
+{
+    return state == offered_state || (state == active_state && zero_progress);
+}
+
+// Pass 3 (SGA-29): Settle wait before sending fresh K_INV from a Guest. Always wait at least 2.0 s
+// for the loaded world to settle, and up to 5.0 s in Space Rivals while campaign_home_star() is 0.
+inline constexpr bool should_wait_trade_inv_settle(bool fresh, double elapsed_s, bool rivals_mode,
+                                                   bool has_home_star)
+{
+    if (!fresh)
+        return false;
+    if (elapsed_s < 2.0)
+        return true;
+    return rivals_mode && !has_home_star && elapsed_s < 5.0;
+}
+
 // GD-46 (BUG-1814): AOE Repair sync throttle (~7% Max HP/s) and disabled-ship velocity damping.
 constexpr double kAoeRepairCooldownSecs = 1.0;
 constexpr float kAoeRepairHealFrac = 0.07f;
@@ -1918,19 +1942,23 @@ inline constexpr bool is_own_empire_or_posse_attacker(bool from_me, uint32_t att
     return att_is_ufo && att_ufo_type == 3;
 }
 
-// Pass 2 (#311 #5): Find matching 0x2C-byte Wildlife Sanctuary species entry in cPlanetRecord::mPlanetObjects (+0x134)
-// where flags byte (+0x28) has bit 0x40 set and key instance (+0x00) matches species_inst.
+// Pass 3 (SGA-10): Find matching 0x2C-byte Wildlife Sanctuary species entry in cPlanetRecord::mPlanetObjects (+0x134)
+// where flags byte (+0x28) has bit 0x40 set and the 12-byte species ResourceKey at +0x1C/+0x20/+0x24
+// (verified in EP1 RemoveSanctuarySpecies 0x01043C70..0x01043CC0) matches key[0..2].
 // Returns byte offset from begin, or -1 if not found.
-inline ptrdiff_t find_sanctuary_species_obj(const uint8_t* begin, const uint8_t* end, uint32_t species_inst)
+inline ptrdiff_t find_sanctuary_species_obj(const uint8_t* begin, const uint8_t* end, const uint32_t key[3])
 {
-    if (!begin || !end || end <= begin || species_inst == 0u || ((size_t)(end - begin) % 0x2Cu) != 0)
+    if (!begin || !end || end <= begin || !key || (key[0] == 0u && key[1] == 0u && key[2] == 0u) ||
+        ((size_t)(end - begin) % 0x2Cu) != 0)
         return -1;
     for (const uint8_t* p = begin; p + 0x2C <= end; p += 0x2C) {
         if ((p[0x28] & 0x40u) == 0)
             continue;
-        uint32_t inst = 0u;
-        std::memcpy(&inst, p, 4);
-        if (inst == species_inst)
+        uint32_t k0 = 0u, k1 = 0u, k2 = 0u;
+        std::memcpy(&k0, p + 0x1C, 4);
+        std::memcpy(&k1, p + 0x20, 4);
+        std::memcpy(&k2, p + 0x24, 4);
+        if (k0 == key[0] && k1 == key[1] && k2 == key[2])
             return p - begin;
     }
     return -1;
@@ -1957,15 +1985,53 @@ inline constexpr bool cargo_can_fit_exact(int existing_count, int free_slots, in
     return free_slots > 0 && add_n <= kMaxCargoStack;
 }
 
-// Pass 2 (#302 #1): Upper bound for PO_BUILDING health parameter (Spore's GetColonyObjectHealth is 10000.0f).
+// Pass 2 (#302 #1) + Pass 3 (SGA-06): Bounds and default health for PO_BUILDING tool objects
+// (Spore's GetColonyObjectHealth is 10000.0f; persisting 0.0f spawns dead on Planet_Enter).
+inline constexpr float kPoBuildingDefaultHealth = 10000.0f;
 inline constexpr float kPoBuildingMaxHealth = 1000000.0f;
+inline float sanitize_tool_object_health(float health)
+{
+    if (!std::isfinite(health) || health <= 0.0f)
+        return kPoBuildingDefaultHealth;
+    return health > kPoBuildingMaxHealth ? kPoBuildingMaxHealth : health;
+}
 
-// Pass 2 (#311 #1): Live noun types belonging to a partner's mirror empire that must be stripped
-// during SaveGame so unapplied mirror m.pol nouns are never baked into .spo saves.
+// Pass 3 (SGA-26): Mind Erase broadcast and receiver amnesia-bubble caps.
+inline constexpr size_t kMaxCityMindEraseBubbles = 16u;
+inline constexpr bool should_broadcast_mind_erase(bool ok, size_t bubbles_before, size_t bubbles_after)
+{
+    return ok && bubbles_after > bubbles_before;
+}
+inline constexpr bool allow_mind_erase_bubble_push(size_t current_count)
+{
+    return current_count < kMaxCityMindEraseBubbles;
+}
+
+// Pass 3 (SGA-27): Off-planet K_TERRA_REC only clears species vectors when T-score reaches T0;
+// partial T3->T2->T1 dips defer to authoritative space_eco K_ECO_MUTATE / K_ECO sync so
+// Wildlife Sanctuaries (+0x2C & 0x800) and mCollapseTimer grace periods are preserved.
+inline constexpr bool should_clear_offplanet_species_on_terra(int old_t, int new_t, bool same_planet)
+{
+    return old_t > new_t && !same_planet && new_t == 0;
+}
+
+// Pass 2 (#311 #1) + Pass 3 (SGA-04): Live noun types belonging to a partner's mirror empire that
+// must be stripped during SaveGame so unapplied mirror m.pol nouns (and cCivilization owning
+// stripped cities/vehicles) are never baked into .spo saves. Never includes cCommodityNode.
 inline constexpr bool is_mirror_save_strip_noun(uint32_t noun)
 {
-    return noun == kCityNoun || is_colony_building_noun(noun) || noun == kTurretNoun ||
-           noun == kVehicleNoun || noun == kUfoNoun;
+    return noun == kCivilizationNoun || noun == kCityNoun || is_colony_building_noun(noun) ||
+           noun == kTurretNoun || noun == kVehicleNoun || noun == kUfoNoun ||
+           noun == kCityWallsNoun || noun == kCityTerritoryNoun ||
+           noun == kOrnamentNoun || noun == kCitizenNoun;
+}
+
+// Pass 3 (SGA-04): Resolve the effective political ID for mirror save-strip ownership checks.
+// Only falls back to 1-hop mpGameDataOwner (+0x2C) when the noun's own mPoliticalID (+0x30) is unset
+// (0xFFFFFFFF), so unowned planet flora/decor cOrnaments are never stripped.
+inline constexpr uint32_t resolve_mirror_strip_pol(uint32_t own_pol, uint32_t owner_pol)
+{
+    return (own_pol != 0xFFFFFFFFu) ? own_pol : owner_pol;
 }
 
 // Pass 2 (#278 #22): Spore cSpaceTradeRouteManager::mfProgress runs on [0.0f, 100.0f] (not [0.0f, 1.0f]).
@@ -1981,14 +2047,23 @@ inline float clamp_trade_route_progress(float prog)
     return prog > kTradeRouteProgressMax ? kTradeRouteProgressMax : prog;
 }
 
-// Pass 2 (#278 #23): Space comm action keys restricted for Guests in Space Together (GD-47).
-// Blocking inside h_CommAction before o_CommAction prevents Sporebucks charges (Hire Attack)
-// and -50 Break Alliance diplomacy broadcasts before reaching the inner hooks.
+// Pass 2 (#278 #23) + Pass 3 (SGA-17): Space comm action keys restricted for Guests in Space Together (GD-47).
+// Blocking inside h_CommAction before o_CommAction prevents Sporebucks charges (Hire Attack),
+// -50 Break Alliance, and unilateral war declarations via Insult / Refuse Tribute.
 inline constexpr bool is_gd47_restricted_comm_action(uint32_t action_key)
 {
     return action_key == 0x4C113574u || // Hire Attack
            action_key == 0xD95019BDu || // Break Alliance
-           action_key == 0x8A43C6D9u;   // Cancel Trade Route
+           action_key == 0x8A43C6D9u || // Cancel Trade Route
+           action_key == 0x2125A82Au || // Insult / Declare War
+           action_key == 0x1A771205u;   // Refuse Tribute
+}
+
+// Pass 3 (SGA-17): Diplomacy relationship events emitted by Insult (0x2125A82A) and Refuse Tribute (0x1A771205).
+inline constexpr bool is_gd47_restricted_diplo_event(uint32_t ev)
+{
+    return ev == 0x05F62736u || // Insult / Declare War
+           ev == 0x0594AFFFu;   // Refuse Tribute
 }
 
 // Pass 2 (#302 #2, #302 #5): NPC terraforming diplomacy events fired locally by cSimPlanetLowLOD
@@ -2079,7 +2154,8 @@ inline constexpr bool should_award_missionista_badge(bool accept_tools_only, uin
     return !is_tutorial_sync_mission_id(mission_id, dummy_mask);
 }
 
-// Pass 2 (#278 #20): Bounded chunked .adventure DBPF reassembler for Space Stage K_ADV_MISSION transfers.
+// Pass 2 (#278 #20) + Pass 3 (PRB-01): Bounded chunked .adventure DBPF reassembler for Space Stage
+// K_ADV_MISSION transfers. Stores received chunks incrementally (zero upfront total-size allocation).
 struct AdvDbpfAsm {
     static constexpr size_t kMaxEntries = 8;
     static constexpr size_t kMaxBytes = 1536u * 1024u;
@@ -2092,15 +2168,22 @@ struct AdvDbpfAsm {
         uint32_t hash = 0;
         uint32_t total = 0;
         uint32_t chunks_needed = 0;
-        uint32_t chunks_got = 0;
         double updated_at = 0.0;
-        std::vector<uint8_t> data;
-        std::vector<uint8_t> got_chunk;
+        std::map<uint32_t, std::vector<uint8_t>> chunks;
     };
 
     std::map<uint32_t, Entry> entries;
 
     void clear() { entries.clear(); }
+
+    size_t buffered_bytes() const
+    {
+        size_t sum = 0;
+        for (const auto& kv : entries)
+            for (const auto& ck : kv.second.chunks)
+                sum += ck.second.size();
+        return sum;
+    }
 
     void prune(double now)
     {
@@ -2138,8 +2221,6 @@ struct AdvDbpfAsm {
             e.hash = hash;
             e.total = total;
             e.chunks_needed = (total + (uint32_t)kChunkBytes - 1u) / (uint32_t)kChunkBytes;
-            e.data.assign(total, 0u);
-            e.got_chunk.assign(e.chunks_needed, 0u);
             e.updated_at = now;
             it = entries.insert_or_assign(scenario_id, std::move(e)).first;
         }
@@ -2148,16 +2229,22 @@ struct AdvDbpfAsm {
         uint32_t idx = offset / (uint32_t)kChunkBytes;
         if (idx >= e.chunks_needed)
             return false;
-        if (!e.got_chunk[idx]) {
-            std::memcpy(e.data.data() + offset, bytes, len);
-            e.got_chunk[idx] = 1u;
-            e.chunks_got++;
-        }
-        if (e.chunks_got < e.chunks_needed)
+        if (!e.chunks.count(idx))
+            e.chunks.emplace(idx, std::vector<uint8_t>(bytes, bytes + len));
+        if (e.chunks.size() < e.chunks_needed)
             return false;
-        bool ok = (fnv1a(e.data.data(), e.data.size()) == e.hash);
+        std::vector<uint8_t> assembled(e.total, 0u);
+        for (const auto& ck : e.chunks) {
+            size_t off = (size_t)ck.first * kChunkBytes;
+            if (off + ck.second.size() > assembled.size()) {
+                entries.erase(it);
+                return false;
+            }
+            std::memcpy(assembled.data() + off, ck.second.data(), ck.second.size());
+        }
+        bool ok = (fnv1a(assembled.data(), assembled.size()) == e.hash);
         if (ok)
-            out_complete = std::move(e.data);
+            out_complete = std::move(assembled);
         entries.erase(it);
         return ok;
     }

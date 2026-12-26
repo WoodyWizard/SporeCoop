@@ -680,7 +680,12 @@ struct PendingContractResult {
 };
 static std::vector<PendingContractResult> g_pending_results; // BUG-1785 (SPACE-03): defer reward mutations out of Present
 static bool g_results_queued = false;
-static std::vector<std::pair<uint32_t, void*>> g_pending_aborts; // (epoch, cMission*) deferred SetState(7)
+struct PendingRaidAbort {
+    uint32_t epoch = 0;
+    void* mission = nullptr;
+    uint32_t planet = 0;
+};
+static std::vector<PendingRaidAbort> g_pending_aborts; // deferred SetState(7) outside Present()
 static bool g_aborts_queued = false;
 struct PendingHostRaid {
     bool valid = false;
@@ -975,10 +980,34 @@ double limit_of(uint8_t type)
     return type == T_ARMADA ? 600 : 900;
 }
 
+static uint8_t g_remote_armada_leader = 0xFF;
+
+// Pass 3 (SGA-31): Check whether the active contract still has zero objective progress so 3rd/4th
+// players can join an S_ACTIVE contract before work begins (preserving GD-45 anti-freeloading).
+static bool contract_has_zero_progress()
+{
+    if (g.state == S_OFFERED)
+        return true;
+    if (g.state != S_ACTIVE)
+        return false;
+    if (g.type == T_ARMADA) {
+        if (g.wave > 1 || g.up > 0 || g.left > 0)
+            return false;
+        if (host() && (g_wave_on || g_remote_armada_leader != 0xFF || g_wave_ships))
+            return false;
+        return true;
+    }
+    for (const auto& tg : g.targets)
+        if (tg.done)
+            return false;
+    return true;
+}
+
 void accept(uint8_t who)
 {
-    // GD-45 (BUG-1814): Lock accept() once a contract is S_ACTIVE so players cannot join late for free rewards.
-    if (!host() || !spacelogic::contract_accept_allowed(g.state, S_OFFERED) || g.has(who))
+    // GD-45 (BUG-1814) + Pass 3 (SGA-31): Allow 3rd/4th players to join while 0 objective progress.
+    if (!host() || !spacelogic::contract_accept_allowed(g.state, S_OFFERED, S_ACTIVE, contract_has_zero_progress()) ||
+        g.has(who))
         return;
     g.crew.push_back(who);
     if (g.state == S_OFFERED && g.crew.size() >= g.needed) {
@@ -995,7 +1024,7 @@ std::string accept_mine()
 {
     if (!host() && own_world::space_other())
         return "in solo space save";
-    if (!spacelogic::contract_accept_allowed(g.state, S_OFFERED))
+    if (!spacelogic::contract_accept_allowed(g.state, S_OFFERED, S_ACTIVE, contract_has_zero_progress()))
         return "no contract to accept";
     if (g.has(spaceext::my_id()))
         return "already in the crew";
@@ -1076,20 +1105,46 @@ static void flush_pending_aborts(void*)
     if (!a_SetState || !spaceext::in_space())
         return;
     uint32_t cur_ep = spaceext::world_epoch();
-    auto live_raids = raids_on_target();
-    for (const auto& [ep, m] : list) {
-        if (ep == cur_ep && m && live_raids.count(m)) {
-            thiscall<void>(a_SetState, m, 7); // aborted
-            n_aborted++;
-        }
+    // Pass 3 (SGA-14): Scan live raid missions directly without depending on g.targets still being populated
+    // so aborting g_wave_mission on contract end/cancel/Wave 1->2 works even after g is cleared.
+    std::map<void*, uint32_t> live_raids;
+    for (void* m : spaceext::game_missions()) {
+        if (!m || IsBadReadPtr(m, 0x1F0) || F<uint32_t>(m, 0x78) != kRaidMission)
+            continue;
+        int st = F<int>(m, 0x84);
+        if (st != 2 && st != 3)
+            continue;
+        void* planet = F<void*>(m, 0x1E8);
+        void* rec = planet && !IsBadReadPtr(planet, 0x140) ? F<void*>(planet, 0x13C) : nullptr;
+        uint32_t pid = rec && !IsBadReadPtr(rec, 0x188) ? F<uint32_t>(rec, 0x184) : 0u;
+        live_raids[m] = pid;
+    }
+    for (const auto& item : list) {
+        if (item.epoch != cur_ep || !item.mission)
+            continue;
+        auto it = live_raids.find(item.mission);
+        if (it == live_raids.end())
+            continue;
+        if (item.planet != 0u && it->second != item.planet)
+            continue;
+        thiscall<void>(a_SetState, item.mission, 7); // aborted
+        n_aborted++;
     }
 }
 
-static void defer_abort_mission(void* m)
+static uint32_t g_guest_wave_planet = 0;
+
+static void defer_abort_mission(void* m, uint32_t planet = 0)
 {
     if (!m || !a_SetState || !H)
         return;
-    g_pending_aborts.emplace_back(spaceext::world_epoch(), m);
+    if (planet == 0u) {
+        if (g_guest_wave_planet)
+            planet = g_guest_wave_planet;
+        else if (!g.targets.empty())
+            planet = g.targets[0].planet;
+    }
+    g_pending_aborts.push_back({spaceext::world_epoch(), m, planet});
     if (!g_aborts_queued) {
         g_aborts_queued = true;
         H->run_outside_frame(flush_pending_aborts, nullptr);
@@ -1118,11 +1173,9 @@ bool start_raid(int bombers)
 // BUG-1647: Guest-to-Guest Armada contract wave delegation when Host is not on the target planet.
 // K_ARMADA_WAVE ops: 1 = Host -> Guest leader START (u32 cid, u8 leader, u32 planet, u8 wave, u8 bombers);
 //                    2 = Guest leader -> Host PROGRESS (u32 cid, u8 wave, u8 alive, u8 status: 0=run 1=won 2=lost 3=left).
-static uint8_t g_remote_armada_leader = 0xFF;
 static double g_remote_armada_start_t = 0.0;
 static bool g_guest_wave_on = false;
 static uint32_t g_guest_wave_cid = 0;
-static uint32_t g_guest_wave_planet = 0;
 static uint8_t g_guest_wave_num = 0;
 static double g_guest_wave_t = 0.0;
 static double g_guest_wave_last_alive = 0.0;
@@ -1226,6 +1279,14 @@ static void guest_armada_tick(double t)
     if (!g_guest_wave_on)
         return;
     if (g.state != S_ACTIVE || g.type != T_ARMADA || g.id != g_guest_wave_cid || g.targets.empty()) {
+        // Pass 3 (SGA-14): Abort lingering delegated wave raid when contract ends or cancels.
+        if (g_wave_mission) {
+            defer_abort_mission(g_wave_mission);
+            g_wave_mission = nullptr;
+        }
+        g_wave_away_result = 0;
+        g_wave_resumed = false;
+        g_toughened.clear();
         g_guest_wave_on = false;
         g_seen.clear();
         g_alive.clear();
@@ -1291,6 +1352,14 @@ static void guest_armada_tick(double t)
         bool won = g_guest_wave_result != 6;
         uint32_t cid = g_guest_wave_cid;
         uint8_t wave = g_guest_wave_num;
+        // Pass 3 (SGA-14): Abort and clear g_wave_mission on delegated wave finish/timeout.
+        if (g_wave_mission) {
+            defer_abort_mission(g_wave_mission);
+            g_wave_mission = nullptr;
+        }
+        g_wave_away_result = 0;
+        g_wave_resumed = false;
+        g_toughened.clear();
         g_guest_wave_on = false;
         g_seen.clear();
         g_alive.clear();
@@ -1425,6 +1494,17 @@ void armada_tick(double t)
                 // (no end state 30 s after the last ship: taken as won, the ships are gone)
                 bool won = g_wave_result != 6;
                 H->log(M, SK_INFO, "contracts: wave %d over: raid state %d", g.wave, g_wave_result);
+                // Pass 3 (SGA-14): Abort lingering Wave 1 mission via defer_abort_mission and clear wave state
+                // before transitioning to Wave 2 (or finishing) so stale Wave 1 events never corrupt Wave 2.
+                if (g_wave_mission) {
+                    defer_abort_mission(g_wave_mission);
+                    g_wave_mission = nullptr;
+                }
+                g_wave_away_result = 0;
+                g_wave_resumed = false;
+                g_toughened.clear();
+                g_seen.clear();
+                g_alive.clear();
                 g_wave_on = false;
                 if (!won) {
                     finish(false, R_PLUNDERED);
@@ -1750,6 +1830,22 @@ void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         announce(g, c);
         g = c;
         g_contract_epoch = c.state != S_NONE ? spaceext::world_epoch() : 0;
+        // Pass 3 (SGA-14): Abort lingering delegated wave mission immediately when contract ends/cancels on Guest.
+        if (c.state != S_ACTIVE || c.type != T_ARMADA || c.id != g_guest_wave_cid) {
+            if (g_wave_mission) {
+                defer_abort_mission(g_wave_mission, g_guest_wave_planet);
+                g_wave_mission = nullptr;
+            }
+            if (g_guest_wave_on) {
+                g_guest_wave_on = false;
+                g_seen.clear();
+                g_alive.clear();
+            }
+            g_pending_armada = {};
+            g_wave_away_result = 0;
+            g_wave_resumed = false;
+            g_toughened.clear();
+        }
     } else if (kind == K_ACCEPT && host()) {
         wire::space_contracts::Accept m;
         if (m.read(r) && m.id == g.id)
@@ -1819,9 +1915,12 @@ void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
                 return;
             g_pending_armada = {};
             if (g_wave_mission) {
-                defer_abort_mission(g_wave_mission);
+                defer_abort_mission(g_wave_mission, g_guest_wave_planet);
                 g_wave_mission = nullptr;
             }
+            g_wave_away_result = 0;
+            g_wave_resumed = false;
+            g_toughened.clear();
             g_guest_wave_on = false;
             g_seen.clear();
             g_alive.clear();
@@ -1880,7 +1979,7 @@ std::vector<spaceext::Row> rows()
         }
     };
     auto accept_row = [&](spaceext::Row& r) {
-        if (!in && spacelogic::contract_accept_allowed(g.state, S_OFFERED)) {
+        if (!in && spacelogic::contract_accept_allowed(g.state, S_OFFERED, S_ACTIVE, contract_has_zero_progress())) {
             r.button = tr("Accept", "Принять");
             r.on_click = [current] {
                 if (current())

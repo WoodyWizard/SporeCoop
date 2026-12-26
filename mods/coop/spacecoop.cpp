@@ -1306,11 +1306,82 @@ constexpr uint32_t kAdventureResourceType = 0x366A930Du;
 constexpr uint32_t kAdventureGroupFallback = 0x408A0000u;
 constexpr uint8_t kAdvDbpfSubAsk = 1u;
 constexpr uint8_t kAdvDbpfSubChunk = 2u;
+constexpr size_t kMaxAdvMountedDbs = 32u;
 static uintptr_t a_AdvAssetGroupPtr;
 static uintptr_t a_RmPtrSpace, a_OpNewSpace, a_DbCtorSpace;
 static spacelogic::AdvDbpfAsm g_adv_dbpf_asm;
 static std::unordered_map<uint32_t, double> g_adv_dbpf_asked;
 static std::unordered_map<uint32_t, void*> g_adv_mounted_dbs; // kept alive for process/session safety (#319)
+static void defer_world_op(std::function<void()> fn);
+
+// Pass 3 (PRB-01 / SGA-07): Mirror creations.cpp RmListLock (EP1 EA::Thread::Mutex::Lock/Unlock
+// at 0x00922440 / 0x00922500) to serialize cResourceManager::RegisterDatabase (0x008E1000) against
+// background resource loader threads.
+class SpaceRmListLock {
+    void* mutex_ = nullptr;
+    uintptr_t unlock_ = 0;
+
+public:
+    explicit SpaceRmListLock(void* rm)
+    {
+        if (!H || !rm || !skg::readable(rm, 0x30))
+            return;
+        uint8_t* list = *(uint8_t**)((uint8_t*)rm + 0x2C);
+        if (!list || !skg::readable(list, 0x30))
+            return;
+        uintptr_t lock_fn = H->rebase(0x00922440u);
+        uintptr_t unlock_fn = H->rebase(0x00922500u);
+        if (!lock_fn || !unlock_fn || !skg::readable((const void*)lock_fn, 8) ||
+            !skg::readable((const void*)unlock_fn, 7))
+            return;
+        const auto* lb = (const uint8_t*)lock_fn;
+        const auto* ub = (const uint8_t*)unlock_fn;
+        if (lb[0] != 0x53 || lb[1] != 0x56 || lb[2] != 0x8B || lb[3] != 0xF1 ||
+            ub[0] != 0xFF || ub[1] != 0x49 || ub[2] != 0x20)
+            return;
+        void* m = list + 0x10;
+        const uint32_t kInfinite = 0xFFFFFFFFu;
+        skg::thiscall<int>(lock_fn, m, &kInfinite);
+        mutex_ = m;
+        unlock_ = unlock_fn;
+    }
+    ~SpaceRmListLock()
+    {
+        if (mutex_ && unlock_)
+            skg::thiscall<int>(unlock_, mutex_);
+    }
+    SpaceRmListLock(const SpaceRmListLock&) = delete;
+    SpaceRmListLock& operator=(const SpaceRmListLock&) = delete;
+};
+
+static void release_unexposed_adv_db(void* db)
+{
+    if (!db)
+        return;
+    if (vcall<int>(db, 0x10 / 4) != 1)
+        return;
+    vcall<bool>(db, 0x1C / 4);       // Close
+    vcall<int>((uint8_t*)db + 4, 1); // Release -> 0: deleting dtor
+}
+
+static bool validate_adventure_dbpf_pkg(uint32_t scenario_id, uint32_t expected_group,
+                                        const std::vector<uint8_t>& pkg_bytes)
+{
+    if (!scenario_id || pkg_bytes.size() < 96u || pkg_bytes.size() > spacelogic::AdvDbpfAsm::kMaxBytes)
+        return false;
+    dbpf::Package pkg;
+    if (!pkg.load(pkg_bytes) || pkg.entries().empty() || pkg.entries().size() > 256u)
+        return false;
+    for (const auto& e : pkg.entries()) {
+        if (e.key.instance == scenario_id && e.key.type == kAdventureResourceType &&
+            (expected_group == 0u || e.key.group == expected_group)) {
+            std::vector<uint8_t> dec;
+            if (pkg.read(e, dec) && !dec.empty())
+                return true;
+        }
+    }
+    return false;
+}
 
 static uint32_t adventure_asset_group()
 {
@@ -1423,6 +1494,17 @@ static bool mount_adventure_dbpf(uint32_t scenario_id, const std::vector<uint8_t
         return false;
     if (g_adv_mounted_dbs.count(scenario_id))
         return true;
+    if (g_adv_mounted_dbs.size() >= kMaxAdvMountedDbs) {
+        H->log(M, SK_WARN, "space: refused mounting adventure %08X: mounted DBPF cap (%u) reached",
+               scenario_id, (unsigned)kMaxAdvMountedDbs);
+        return false;
+    }
+    // Pass 3 (PRB-01): Validate DBPF structure and required kAdventureResourceType record BEFORE disk write.
+    if (!validate_adventure_dbpf_pkg(scenario_id, adventure_asset_group(), pkg_bytes)) {
+        H->log(M, SK_WARN, "space: rejected invalid adventure DBPF %08X (%u bytes)",
+               scenario_id, (unsigned)pkg_bytes.size());
+        return false;
+    }
     void* rm = *(void**)a_RmPtrSpace;
     if (!rm)
         return false;
@@ -1451,11 +1533,21 @@ static bool mount_adventure_dbpf(uint32_t scenario_id, const std::vector<uint8_t
     thiscall<void*>(a_DbCtorSpace, db, (const wchar_t*)path.c_str(), (void*)nullptr);
     vcall<int>((uint8_t*)db + 4, 0); // AddRef
     vcall<bool>(db, 0x04 / 4);       // Initialize
-    if (!vcall<bool>(db, 0x18 / 4, 1, 6, false))
+    if (!vcall<bool>(db, 0x18 / 4, 1, 6, false)) {
+        release_unexposed_adv_db(db); // Pass 3 (PRB-01 / SGA-07): free unexposed DBPF on Open failure
         return false;
-    if (!vcall<bool>(rm, 0x50 / 4, true, db, 2500)) // RegisterDatabase
+    }
+    bool reg_ok = false;
+    {
+        SpaceRmListLock lock(rm); // Pass 3 (PRB-01 / SGA-07): serialize RegisterDatabase against RM+0x2C threads
+        reg_ok = vcall<bool>(rm, 0x50 / 4, true, db, 2500);
+    }
+    if (!reg_ok) {
+        release_unexposed_adv_db(db); // Pass 3 (PRB-01 / SGA-07): free unexposed DBPF on RegisterDatabase failure
         return false;
+    }
     g_adv_mounted_dbs[scenario_id] = db;
+    g_adv_dbpf_asked.erase(scenario_id);
     H->log(M, SK_INFO, "space: mounted transferred adventure %08X (%u bytes)", scenario_id, (unsigned)pkg_bytes.size());
     return true;
 }
@@ -1568,50 +1660,75 @@ static void adv_mission_tick(double now)
                    p.msg.scenario_id, kAdventureResourceType, adventure_asset_group());
             continue;
         }
-        void* target_rec = resolve_planet_record_gen(p.msg.target_planet);
-        if (!target_rec) {
-            H->log(M, SK_WARN, "space: adv mission sync skipped: target planet %08X not found", p.msg.target_planet);
-            continue;
-        }
-        void* owner_emp = nullptr;
-        if (p.msg.owner_empire != 0 && p.msg.owner_empire != 0xFFFFFFFFu && a_SmGetEmpire)
-            owner_emp = thiscall<void*>(a_SmGetEmpire, sm, p.msg.owner_empire);
-        if (!owner_emp && a_PlayerEmpire)
-            owner_emp = cdecl_call<void*>(a_PlayerEmpire);
-        void* owner_rec = p.msg.owner_planet ? resolve_planet_record_gen(p.msg.owner_planet) : nullptr;
-        if (!owner_rec && owner_emp && a_EmpireRequireHome)
-            owner_rec = thiscall<void*>(a_EmpireRequireHome, owner_emp);
-        if (!owner_rec && a_HomePlanetRec)
-            owner_rec = cdecl_call<void*>(a_HomePlanetRec);
-        if (!owner_rec || !owner_emp) {
-            H->log(M, SK_WARN, "space: adv mission sync skipped: missing owner empire/planet (%08X/%08X)",
-                   p.msg.owner_empire, p.msg.owner_planet);
-            continue;
-        }
-        note_adv_mission({p.msg.mission_id, p.msg.target_planet, p.msg.scenario_id});
-        void* created = nullptr;
-        {
-            callguard::Hold sync(g_in_mission_sync);
-            created = thiscall<void*>(a_CreateMission, mm, p.msg.mission_id, owner_rec, owner_emp, 0);
-            if (created && skg::readable(created, 0x1F8)) {
-                g_remote_adv_missions.insert(created); // P1-41: never bounce this remotely-synced mission back in h_SetState
-                thiscall<void>(a_MissionSetTarget, created, target_rec);
-                F<uint32_t>(created, 0x1F4) = p.msg.scenario_id;
-                thiscall<void>(a_MissionAccept, created);
+        // Pass 3 (SGA-07): Defer native RequirePlanetsForStar / CreateMission / MissionAccept out of Present().
+        defer_world_op([p]() {
+            if (!g_adv_mission_fix || space_rivals_active() || !in_space() || !connected() ||
+                !a_MissionMgr || !a_CreateMission || !a_MissionSetTarget || !a_MissionAccept || !a_StarMgr)
+                return;
+            uint32_t cur_ep = spaceext::world_epoch();
+            if (p.epoch != 0 && cur_ep != 0 && p.epoch != cur_ep)
+                return;
+            if (!adventure_locally_installed(p.msg.scenario_id))
+                return;
+            for (void* m : spaceext::game_missions()) {
+                if (!is_adventure_mission(m))
+                    continue;
+                int st = F<int>(m, 0x84);
+                if (st != 2 && st != 3)
+                    continue;
+                if (F<uint32_t>(m, 0x78) == p.msg.mission_id && F<uint32_t>(m, 0x1F4) == p.msg.scenario_id &&
+                    mission_target_pid(m) == p.msg.target_planet)
+                    return;
             }
-        }
-        if (!created) {
-            H->log(M, SK_WARN, "space: adv mission CreateMission(%08X) returned null", p.msg.mission_id);
-            continue;
-        }
-        g_adv_missions_applied++;
-        std::string pname = planet_name_utf8(target_rec, p.msg.target_planet);
-        H->log(M, SK_INFO, "space: synced adventure mission id=%08X scenario=%08X target=%08X (%s) from %s",
-               p.msg.mission_id, p.msg.scenario_id, p.msg.target_planet, pname.c_str(), name(p.origin).c_str());
-        if (C.notice)
-            C.notice(name(p.origin) + spaceext::tr(" accepted an adventure mission on ",
-                                                   " принял(а) задание-приключение на планете ") +
-                     pname);
+            void* mm_now = cdecl_call<void*>(a_MissionMgr);
+            void* sm_now = cdecl_call<void*>(a_StarMgr);
+            if (!mm_now || !sm_now)
+                return;
+            void* target_rec = resolve_planet_record_gen(p.msg.target_planet);
+            if (!target_rec) {
+                H->log(M, SK_WARN, "space: adv mission sync skipped: target planet %08X not found", p.msg.target_planet);
+                return;
+            }
+            void* owner_emp = nullptr;
+            if (p.msg.owner_empire != 0 && p.msg.owner_empire != 0xFFFFFFFFu && a_SmGetEmpire)
+                owner_emp = thiscall<void*>(a_SmGetEmpire, sm_now, p.msg.owner_empire);
+            if (!owner_emp && a_PlayerEmpire)
+                owner_emp = cdecl_call<void*>(a_PlayerEmpire);
+            void* owner_rec = p.msg.owner_planet ? resolve_planet_record_gen(p.msg.owner_planet) : nullptr;
+            if (!owner_rec && owner_emp && a_EmpireRequireHome)
+                owner_rec = thiscall<void*>(a_EmpireRequireHome, owner_emp);
+            if (!owner_rec && a_HomePlanetRec)
+                owner_rec = cdecl_call<void*>(a_HomePlanetRec);
+            if (!owner_rec || !owner_emp) {
+                H->log(M, SK_WARN, "space: adv mission sync skipped: missing owner empire/planet (%08X/%08X)",
+                       p.msg.owner_empire, p.msg.owner_planet);
+                return;
+            }
+            note_adv_mission({p.msg.mission_id, p.msg.target_planet, p.msg.scenario_id});
+            void* created = nullptr;
+            {
+                callguard::Hold sync(g_in_mission_sync);
+                created = thiscall<void*>(a_CreateMission, mm_now, p.msg.mission_id, owner_rec, owner_emp, 0);
+                if (created && skg::readable(created, 0x1F8)) {
+                    g_remote_adv_missions.insert(created); // P1-41: never bounce this remotely-synced mission back in h_SetState
+                    thiscall<void>(a_MissionSetTarget, created, target_rec);
+                    F<uint32_t>(created, 0x1F4) = p.msg.scenario_id;
+                    thiscall<void>(a_MissionAccept, created);
+                }
+            }
+            if (!created) {
+                H->log(M, SK_WARN, "space: adv mission CreateMission(%08X) returned null", p.msg.mission_id);
+                return;
+            }
+            g_adv_missions_applied++;
+            std::string pname = planet_name_utf8(target_rec, p.msg.target_planet);
+            H->log(M, SK_INFO, "space: synced adventure mission id=%08X scenario=%08X target=%08X (%s) from %s",
+                   p.msg.mission_id, p.msg.scenario_id, p.msg.target_planet, pname.c_str(), name(p.origin).c_str());
+            if (C.notice)
+                C.notice(name(p.origin) + spaceext::tr(" accepted an adventure mission on ",
+                                                       " принял(а) задание-приключение на планете ") +
+                         pname);
+        });
     }
     if (!waiting.empty()) {
         for (auto& w : waiting)
@@ -2190,9 +2307,10 @@ static int SK_THISCALL h_TerraformUpdate(void* m, float dt)
     if (!has_factory && a_NounMgrSpace && a_AllCitiesSpace) {
         void* nm = cdecl_call<void*>(a_NounMgrSpace);
         void* list = nm ? thiscall<void*>(a_AllCitiesSpace, nm) : nullptr;
-        if (list && skg::readable(list, 12)) {
-            void** lb = F<void**>(list, 4);
-            void** le = F<void**>(list, 8);
+        // Pass 3 (SGA-02): GetAllCities (0x00ACE200) already adds +4; begin/end are at +0/+4.
+        if (list && skg::readable(list, 8)) {
+            void** lb = F<void**>(list, 0);
+            void** le = F<void**>(list, 4);
             if (lb && le > lb && le - lb <= 64 && skg::readable(lb, (size_t)(le - lb) * sizeof(void*))) {
                 for (void** it = lb; it < le; ++it) {
                     void* city = *it;
@@ -2336,12 +2454,14 @@ constexpr uintptr_t kEP1_RaidEvent_SetTargetEmpire = 0x00C5B510u;
 constexpr uintptr_t kEP1_RaidEvent_GenerateBomberCount = 0x00C5B6D0u;
 constexpr uintptr_t kEP1_PlaceEmbassyPropPtr = 0x016DB738u;
 constexpr uintptr_t kEP1_PlaceUber_PlanetEnterRet = 0x00FF9DDBu;
+constexpr uintptr_t kEP1_PlaceBldg_PlanetEnterCall = 0x00FF9BF6u;
+constexpr uintptr_t kEP1_PlaceBldg_PlanetEnterRet = 0x00FF9BFBu;
 constexpr uint32_t kMissionFlight101Tut = 0x2AB57FACu;
 constexpr uint32_t kMissionStory201Tut = 0x7BDBB97Du;
 static uintptr_t a_CalcMaxTravelDistance, a_CityRemoveBuilding, a_CityRemoveTurret, a_CityUpdate,
     a_IsUpgradedTool, a_RemoveArtifact, a_AddArtifact, a_UpliftPushSlow, a_CityBubblesPush,
     a_RaidSetTargetEmp, a_RaidGenBombers, a_PlaceEmbassyPtr, a_PlaceUberPlanetEnterRet,
-    a_BadgeAddProgress, a_AllUFOsSpace;
+    a_PlaceBldgPlanetEnterRet, a_BadgeAddProgress, a_AllUFOsSpace;
 
 static void refresh_ufo_drive_cache()
 {
@@ -2755,6 +2875,8 @@ static void peer_replay_tick(double now)
 
 // BUG-1155: pending records once the planet exists here; the host's kept records for a partner that joins (all) or
 // enters a star system (that star's)
+static bool g_terra_pending_flush_queued = false;
+
 static void terra_late_tick(double now)
 {
     if (now - g_terra_late_last < 1.0)
@@ -2766,18 +2888,26 @@ static void terra_late_tick(double now)
         g_terra_pending.clear();
         g_terra_partner_star.clear();
         g_peer_replay.clear();
+        g_terra_pending_flush_queued = false;
         g_terra_epoch = ep;
     }
     if (!g_terra_late_fix || !connected())
         return;
-    if (in_space()) {
-        for (auto it = g_terra_pending.begin(); it != g_terra_pending.end();) {
-            if (apply_terra_rec(it->first | 0x40000000u, it->second.v)) {
-                g_terra_pend_applied++;
-                it = g_terra_pending.erase(it);
-            } else
-                ++it;
-        }
+    // Pass 3 (SGA-09): Defer pending off-planet apply_terra_rec mutations out of Present().
+    if (in_space() && !g_terra_pending.empty() && !g_terra_pending_flush_queued) {
+        g_terra_pending_flush_queued = true;
+        defer_world_op([]() {
+            g_terra_pending_flush_queued = false;
+            if (!g_terra_late_fix || !connected() || !in_space())
+                return;
+            for (auto it = g_terra_pending.begin(); it != g_terra_pending.end();) {
+                if (apply_terra_rec(it->first | 0x40000000u, it->second.v)) {
+                    g_terra_pend_applied++;
+                    it = g_terra_pending.erase(it);
+                } else
+                    ++it;
+            }
+        });
     }
     if (!spaceext::is_host() || !C.partners)
         return;
@@ -2943,6 +3073,7 @@ struct QueuedDestroyCity {
 };
 static std::vector<QueuedDestroyCity> g_pending_destroy_cities;
 static std::unordered_map<uint8_t, double> g_aoe_repair_rx_at; // GD-46: receiver-side AOE Repair 1.0s throttle per sender
+static std::unordered_map<uint8_t, double> g_mind_erase_rx_at; // Pass 3 (SGA-26): receiver-side Mind Erase throttle per sender
 static spacelogic::EpochQueue<std::function<void()>> g_deferred_world_ops;
 static bool g_deferred_world_ops_queued = false;
 constexpr size_t kDeferredWorldOpsMax = 128;
@@ -3286,10 +3417,47 @@ static void SK_THISCALL h_SoothingSong(void* player)
     g_tfx_tx++;
 }
 
+// Pass 3 (SGA-26): Count total cCity::mBubbles (+0x2B8, 0x14-byte stride) across active planet cities
+// using GetAllCities (+0/+4) so h_MindEraseHit / h_GlobalMindEraseFire only broadcast when the native
+// strategy actually appended an amnesia bubble (EP1 0x0105BCF0 and 0x01059010 unconditionally return 1).
+static size_t count_planet_city_bubbles()
+{
+    if (!a_NounMgrSpace || !a_AllCitiesSpace)
+        return 0u;
+    void* nm = cdecl_call<void*>(a_NounMgrSpace);
+    void* vec = nm ? thiscall<void*>(a_AllCitiesSpace, nm) : nullptr;
+    if (!vec || !skg::readable(vec, 8))
+        return 0u;
+    void** b = F<void**>(vec, 0);
+    void** e = F<void**>(vec, 4);
+    if (!b || !e || e <= b)
+        return 0u;
+    size_t n = std::min<size_t>((size_t)(e - b), 256u);
+    if (!skg::readable(b, n * sizeof(void*)))
+        return 0u;
+    size_t total = 0u;
+    for (size_t i = 0; i < n; i++) {
+        void* city = b[i];
+        if (!city || !skg::readable(city, 0x2C4))
+            continue;
+        uint8_t* bb = F<uint8_t*>(city, 0x2B8);
+        uint8_t* be = F<uint8_t*>(city, 0x2BC);
+        if (bb && be > bb && ((size_t)(be - bb) % 0x14u) == 0u) {
+            size_t cnt = (size_t)(be - bb) / 0x14u;
+            if (cnt <= 1024u)
+                total += cnt;
+        }
+    }
+    return total;
+}
+
 static uint8_t SK_THISCALL h_MindEraseHit(void* strat, void* tool, const float* pos, int hit, int a4)
 {
+    bool check = !g_applying_tool_fx && g_tools_sync_fix && in_space() && connected();
+    size_t before = check ? count_planet_city_bubbles() : 0u;
     uint8_t ok = o_MindEraseHit(strat, tool, pos, hit, a4);
-    if (ok && !g_applying_tool_fx && g_tools_sync_fix && in_space() && connected() && pos && skg::readable(pos, 12) &&
+    size_t after = check ? count_planet_city_bubbles() : 0u;
+    if (check && spacelogic::should_broadcast_mind_erase(ok != 0, before, after) && pos && skg::readable(pos, 12) &&
         net::finite3(pos)) {
         uint32_t pid = active_planet_id_now();
         if (pid) {
@@ -3307,8 +3475,11 @@ static uint8_t SK_THISCALL h_MindEraseHit(void* strat, void* tool, const float* 
 
 static uint8_t SK_THISCALL h_GlobalMindEraseFire(void* strat, void* tool, const float* aim, int dt)
 {
+    bool check = !g_applying_tool_fx && g_tools_sync_fix && in_space() && connected();
+    size_t before = check ? count_planet_city_bubbles() : 0u;
     uint8_t ok = o_GlobalMindEraseFire(strat, tool, aim, dt);
-    if (ok && !g_applying_tool_fx && g_tools_sync_fix && in_space() && connected()) {
+    size_t after = check ? count_planet_city_bubbles() : 0u;
+    if (check && spacelogic::should_broadcast_mind_erase(ok != 0, before, after)) {
         uint32_t pid = active_planet_id_now();
         if (pid) {
             net::Writer w;
@@ -3801,6 +3972,14 @@ static void SK_THISCALL h_GenesisUpdate(void* highLOD, uint32_t dtLo, uint32_t d
 
 static void __cdecl h_PlaceBldg(uint32_t prop_id, const float* pos, float health)
 {
+    // Pass 3 (SGA-06): Skip homeworld block and network broadcast when Planet_Enter (0x00FF9BF6 -> 0x00FF9BFB)
+    // spawns persisted planetary buildings on planet entry.
+    bool from_planet_enter = a_PlaceBldgPlanetEnterRet &&
+                             (uintptr_t)__builtin_return_address(0) == a_PlaceBldgPlanetEnterRet;
+    if (from_planet_enter) {
+        o_PlaceBldg(prop_id, pos, health);
+        return;
+    }
     if (!g_applying_world_tool && in_space() && connected() && block_non_owner_homeworld(active_planet_id_now()))
         return;
     o_PlaceBldg(prop_id, pos, health);
@@ -3820,9 +3999,9 @@ static void __cdecl h_PlaceBldg(uint32_t prop_id, const float* pos, float health
     g_po_tx++;
 }
 
-// Pass 2 (#302 #8): PlaceUberTurret (EP1 0x0102B790; GetPlayerEmpire at 0x0102B870) hardcodes
-// local GetPlayerEmpire(). Snapshot GetAllUFOs before/after o_PlaceUber and re-stamp any newly
-// spawned type == 1 Uber Turret UFO's mPoliticalID (+0x30) to target_pol.
+// Pass 2 (#302 #8) + Pass 3 (SGA-01): PlaceUberTurret (EP1 0x0102B790; GetPlayerEmpire at 0x0102B870)
+// hardcodes local GetPlayerEmpire(). Snapshot GetAllUFOs (__thiscall on cGameNounManager, +0/+4 vector)
+// before/after o_PlaceUber and re-stamp any newly spawned type == 1 Uber Turret UFO's mPoliticalID (+0x30).
 static void place_uber_and_restamp(uint32_t prop_id, const float* pos, uint32_t target_pol)
 {
     if (!o_PlaceUber)
@@ -3831,34 +4010,28 @@ static void place_uber_and_restamp(uint32_t prop_id, const float* pos, uint32_t 
         o_PlaceUber(prop_id, pos);
         return;
     }
+    auto for_each_ufo = [](auto&& fn) {
+        if (!a_NounMgrSpace || !a_AllUFOsSpace)
+            return;
+        void* nm = cdecl_call<void*>(a_NounMgrSpace);
+        void* list = nm ? thiscall<void*>(a_AllUFOsSpace, nm) : nullptr;
+        if (!list || !skg::readable(list, 8))
+            return;
+        void** b = F<void**>(list, 0);
+        void** e = F<void**>(list, 4);
+        if (!b || e <= b || e - b > 512 || !skg::readable(b, (size_t)(e - b) * sizeof(void*)))
+            return;
+        for (void** it = b; it < e; ++it)
+            if (*it)
+                fn(*it);
+    };
     std::unordered_set<void*> before_ufos;
-    if (a_AllUFOsSpace) {
-        void* list = cdecl_call<void*>(a_AllUFOsSpace);
-        if (list && skg::readable(list, 12)) {
-            void** b = F<void**>(list, 4);
-            void** e = F<void**>(list, 8);
-            if (b && e > b && e - b <= 512 && skg::readable(b, (size_t)(e - b) * sizeof(void*))) {
-                for (void** it = b; it < e; ++it)
-                    if (*it)
-                        before_ufos.insert(*it);
-            }
-        }
-    }
+    for_each_ufo([&](void* u) { before_ufos.insert(u); });
     o_PlaceUber(prop_id, pos);
-    if (a_AllUFOsSpace) {
-        void* list = cdecl_call<void*>(a_AllUFOsSpace);
-        if (list && skg::readable(list, 12)) {
-            void** b = F<void**>(list, 4);
-            void** e = F<void**>(list, 8);
-            if (b && e > b && e - b <= 512 && skg::readable(b, (size_t)(e - b) * sizeof(void*))) {
-                for (void** it = b; it < e; ++it) {
-                    void* u = *it;
-                    if (u && !before_ufos.count(u) && skg::readable(u, 0x718) && F<int>(u, 0x714) == 1)
-                        F<uint32_t>(u, 0x30) = target_pol;
-                }
-            }
-        }
-    }
+    for_each_ufo([&](void* u) {
+        if (!before_ufos.count(u) && skg::readable(u, 0x718) && F<int>(u, 0x714) == 1)
+            F<uint32_t>(u, 0x30) = target_pol;
+    });
 }
 
 static void __cdecl h_PlaceUber(uint32_t prop_id, const float* pos)
@@ -3899,10 +4072,11 @@ static void __cdecl h_PlaceUber(uint32_t prop_id, const float* pos)
     g_po_tx++;
 }
 
-// Pass 2 (#278 #19): Persist 0x2C-byte cToolObjectData (+0x00=prop_id, +0x04..+0x0C=pos, +0x28=1)
-// directly into cPlanetRecord::mPlanetObjects (+0x134) off-planet so raids/saves keep Uber Turrets
-// and planetary colony buildings even when never landed on that planet.
-static void persist_planet_tool_object(void* rec, uint32_t prop_id, const float pos[3], bool check_pos)
+// Pass 2 (#278 #19) + Pass 3 (SGA-06): Persist 0x2C-byte cToolObjectData (+0x00=prop_id, +0x04..+0x0C=pos,
+// +0x14=health, +0x28=1) directly into cPlanetRecord::mPlanetObjects (+0x134) off-planet so raids/saves
+// keep Uber Turrets and planetary colony buildings alive on Planet_Enter.
+static void persist_planet_tool_object(void* rec, uint32_t prop_id, const float pos[3], bool check_pos,
+                                       float health = spacelogic::kPoBuildingDefaultHealth)
 {
     if (!rec || !prop_id || !pos || !net::finite3(pos) || !a_PlanetObjPushBack || !skg::readable(rec, 0x148))
         return;
@@ -3912,8 +4086,10 @@ static void persist_planet_tool_object(void* rec, uint32_t prop_id, const float 
         spacelogic::has_tool_object_entry(ob, oe, prop_id, pos, check_pos))
         return;
     alignas(4) uint8_t rbuf[0x2C] = {};
+    float safe_hp = spacelogic::sanitize_tool_object_health(health);
     memcpy(rbuf + 0x00, &prop_id, 4);
     memcpy(rbuf + 0x04, pos, 12);
+    memcpy(rbuf + 0x14, &safe_hp, 4);
     rbuf[0x28] = 1u;
     thiscall<void>(a_PlanetObjPushBack, (uint8_t*)rec + 0x134, rbuf);
 }
@@ -5128,14 +5304,22 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     }
     case K_TERRA: {
         wire::space_core::Terra msg;
-        if (msg.read(r) && rivals_world_packet_allowed(origin, msg.place & 0x3FFFFFFFu))
-            apply_terra(msg.place, msg.v);
+        if (msg.read(r) && rivals_world_packet_allowed(origin, msg.place & 0x3FFFFFFFu)) {
+            std::array<float, 3> v{msg.v[0], msg.v[1], msg.v[2]};
+            uint32_t place = msg.place;
+            // Pass 3 (SGA-09): Defer live terraforming deltas out of Present().
+            defer_world_op([place, v]() { apply_terra(place, v.data()); });
+        }
         break;
     }
     case K_TERRA_REC: { // BUG-0883
         wire::space_core::TerraRec msg;
-        if (msg.read(r) && rivals_world_packet_allowed(origin, msg.place & 0x3FFFFFFFu))
-            on_terra_rec(msg.place, msg.v);
+        if (msg.read(r) && rivals_world_packet_allowed(origin, msg.place & 0x3FFFFFFFu)) {
+            std::array<float, 3> v{msg.v[0], msg.v[1], msg.v[2]};
+            uint32_t place = msg.place;
+            // Pass 3 (SGA-09): Defer planet record terraforming updates out of Present().
+            defer_world_op([place, v]() { on_terra_rec(place, v.data()); });
+        }
         break;
     }
     case K_SCULPT: { // BUG-0763 / BUG-1734
@@ -5163,13 +5347,18 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         break;
     }
     case K_ADV_MISSION: {
-        // Pass 2 (#278 #20): Check for mission_id == 0 sentinel carrying .adventure DBPF ask/chunk transfer.
+        // Pass 2 (#278 #20) + Pass 3 (PRB-01): Gate mission_id == 0 DBPF sub-protocol on
+        // g_adv_mission_fix && !space_rivals_active() && relation == Ally, and only accept chunks
+        // for scenario IDs we explicitly requested in g_adv_dbpf_asked.
         if (r.left() >= 5) {
             uint32_t peek_id = 0u;
             memcpy(&peek_id, r.cur(), 4);
             if (peek_id == 0u) {
                 (void)r.u32(); // consume 0 sentinel
                 uint8_t sub = r.u8();
+                if (!g_adv_mission_fix || !C.sess || space_rivals_active() ||
+                    spaceext::relation(C.sess->my_id(), origin) != spaceext::Relation::Ally)
+                    break;
                 if (sub == kAdvDbpfSubAsk) {
                     uint8_t target = r.u8();
                     uint32_t sid = r.u32(), gid = r.u32();
@@ -5183,6 +5372,11 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                     if (r.ok() && target == C.sess->my_id() && len > 0 && r.left() >= len) {
                         const uint8_t* bytes = r.cur();
                         r.skip(len);
+                        auto ask_it = g_adv_dbpf_asked.find(sid);
+                        if (ask_it == g_adv_dbpf_asked.end() ||
+                            now - ask_it->second > spacelogic::AdvDbpfAsm::kTtlSecs ||
+                            g_adv_mounted_dbs.count(sid) || g_adv_mounted_dbs.size() >= kMaxAdvMountedDbs)
+                            break;
                         std::vector<uint8_t> complete;
                         if (g_adv_dbpf_asm.add_chunk(sid, gid, hash, total, off, bytes, len, now, complete)) {
                             defer_world_op([sid, pkg = std::move(complete)]() { mount_adventure_dbpf(sid, pkg); });
@@ -5400,10 +5594,18 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 break;
             }
             if (q.op == PO_BUILDING && riv_act == spacerivals::RivalPlaceObjAction::ApplyNative) {
+                // Pass 3 (SGA-06): Persist with sanitized health and only fall back to g_pending_place_objs
+                // when planet_record_checked(q.planet) == nullptr so Planet_Enter never spawns duplicates.
                 defer_world_op([q]() {
-                    if (void* rec = planet_record_checked(q.planet))
-                        persist_planet_tool_object(rec, q.prop_id, q.pos, true);
+                    if (void* rec = planet_record_checked(q.planet)) {
+                        persist_planet_tool_object(rec, q.prop_id, q.pos, true, q.health);
+                        if (q.prop_id == kPropWildlifeSanctuary && skg::readable(rec, 0x30))
+                            F<uint32_t>(rec, 0x2C) |= 0x800u;
+                        return;
+                    }
+                    spacelogic::try_push_capped_map(g_pending_place_objs, q.planet, q, 128, 32);
                 });
+                break;
             }
             spacelogic::try_push_capped_map(g_pending_place_objs, q.planet, q, 128, 32);
         }
@@ -5633,14 +5835,18 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             uint32_t cur_pid = (a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
             if (cur_pid != pid)
                 break;
+            // Pass 3 (SGA-26): Rate-limit incoming Mind Erase packets per sender.
+            double& last_me = g_mind_erase_rx_at.emplace(origin, -100.0).first->second;
+            if (now - last_me < 0.25)
+                break;
+            last_me = now;
             defer_world_op([pid, is_global, pos]() {
                 if (!g_tools_sync_fix || !a_Context || cdecl_call<int>(a_Context) != 0 || active_planet_id_now() != pid)
                     return;
                 callguard::Depth ra(spaceext::remote_action_depth());
                 callguard::Hold g(g_applying_tool_fx);
-                // Pass 2 (#278 #17): Push native 0x14-byte amnesia bubble onto cCity::mBubbles (+0x2B8)
-                // via EP1 0x00BDF530 and zero city+0x2CC / +0x2D0 panic/anger counters on global Mind Erase,
-                // in addition to clearing combatant last-attacker pointers on affected cities/UFOs.
+                // Pass 2 (#278 #17) + Pass 3 (SGA-26): Push bounded 0x14-byte amnesia bubble onto
+                // cCity::mBubbles (+0x2B8) via EP1 0x00BDF530 and zero city+0x2CC / +0x2D0 counters on global.
                 struct Wipe {
                     bool global;
                     net::Vec3 at;
@@ -5650,6 +5856,13 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 } wipe{is_global != 0, pos, my_ufo()};
                 auto push_amnesia_bubble = [](void* city, const net::Vec3& bpos, float fade) {
                     if (!city || !a_CityBubblesPush || !skg::readable(city, 0x2D4))
+                        return;
+                    uint8_t* bb0 = F<uint8_t*>(city, 0x2B8);
+                    uint8_t* be0 = F<uint8_t*>(city, 0x2BC);
+                    size_t cnt = (bb0 && be0 > bb0 && ((size_t)(be0 - bb0) % 0x14u) == 0u)
+                                     ? ((size_t)(be0 - bb0) / 0x14u)
+                                     : 0u;
+                    if (!spacelogic::allow_mind_erase_bubble_push(cnt))
                         return;
                     thiscall<void>(a_CityBubblesPush, (uint8_t*)city + 0x2B8);
                     uint8_t* be = F<uint8_t*>(city, 0x2BC);
@@ -5686,16 +5899,23 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                                 F<int32_t>(o, 0x2CC) = 0;
                                 F<int32_t>(o, 0x2D0) = 0;
                                 if (a_CityBubblesPush && has_pos) {
-                                    thiscall<void>(a_CityBubblesPush, (uint8_t*)o + 0x2B8);
-                                    uint8_t* be = F<uint8_t*>(o, 0x2BC);
-                                    uint8_t* bb = F<uint8_t*>(o, 0x2B8);
-                                    if (bb && be > bb && (size_t)(be - bb) >= 0x14u && skg::readable(be - 0x14, 0x14)) {
-                                        uint8_t* elem = be - 0x14;
-                                        F<float>(elem, 0x00) = p.x;
-                                        F<float>(elem, 0x04) = p.y;
-                                        F<float>(elem, 0x08) = p.z;
-                                        F<float>(elem, 0x0C) = 1000.0f;
-                                        F<uint32_t>(elem, 0x10) = 0u;
+                                    uint8_t* bb0 = F<uint8_t*>(o, 0x2B8);
+                                    uint8_t* be0 = F<uint8_t*>(o, 0x2BC);
+                                    size_t cnt = (bb0 && be0 > bb0 && ((size_t)(be0 - bb0) % 0x14u) == 0u)
+                                                     ? ((size_t)(be0 - bb0) / 0x14u)
+                                                     : 0u;
+                                    if (spacelogic::allow_mind_erase_bubble_push(cnt)) {
+                                        thiscall<void>(a_CityBubblesPush, (uint8_t*)o + 0x2B8);
+                                        uint8_t* be = F<uint8_t*>(o, 0x2BC);
+                                        uint8_t* bb = F<uint8_t*>(o, 0x2B8);
+                                        if (bb && be > bb && (size_t)(be - bb) >= 0x14u && skg::readable(be - 0x14, 0x14)) {
+                                            uint8_t* elem = be - 0x14;
+                                            F<float>(elem, 0x00) = p.x;
+                                            F<float>(elem, 0x04) = p.y;
+                                            F<float>(elem, 0x08) = p.z;
+                                            F<float>(elem, 0x0C) = 1000.0f;
+                                            F<uint32_t>(elem, 0x10) = 0u;
+                                        }
                                     }
                                 }
                             }
@@ -5987,6 +6207,47 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     }
 }
 
+// Pass 3 (SGA-09): Defer all K_GIFT / K_GIFT_BACK / owed-gift add_spice inventory mutations out of Present().
+static std::deque<std::function<void()>> g_deferred_gift_ops;
+static bool g_deferred_gift_ops_queued = false;
+static bool g_gift_owed_flush_queued = false;
+
+static void flush_deferred_gift_ops(void*)
+{
+    g_deferred_gift_ops_queued = false;
+    auto ops = std::move(g_deferred_gift_ops);
+    g_deferred_gift_ops.clear();
+    for (auto& fn : ops)
+        fn();
+}
+
+static void defer_gift_op(std::function<void()> fn)
+{
+    if (g_deferred_gift_ops.size() >= 256)
+        return;
+    g_deferred_gift_ops.push_back(std::move(fn));
+    if (!g_deferred_gift_ops_queued && H) {
+        g_deferred_gift_ops_queued = true;
+        H->run_outside_frame(flush_deferred_gift_ops, nullptr);
+    }
+}
+
+static void send_gift_back(uint8_t origin, const Key& k, int n, bool show_no_room)
+{
+    if (connected()) {
+        net::Writer w;
+        wire::space_core::Gift gm{origin, {}, n};
+        memcpy(gm.key.v, k.v, sizeof gm.key.v);
+        gm.write(w);
+        send(K_GIFT_BACK, w);
+    }
+    if (show_no_room && C.notice) {
+        char b[200];
+        snprintf(b, sizeof b, i18n::tr("no free cargo slot for %s's spice"), name(origin).c_str());
+        C.notice(b);
+    }
+}
+
 // a gift (K_GIFT) or a gift that came back (K_GIFT_BACK) for us
 static void on_gift(uint8_t kind, uint8_t origin, const Key& k, int n)
 {
@@ -6021,7 +6282,7 @@ static void on_gift(uint8_t kind, uint8_t origin, const Key& k, int n)
         g_gifts_out.erase(it); // before anything is paid: once
         // BUG-0225: another Space world in memory now (or guest in a solo Space save): gift_owed_tick decides
         bool other_world = other_save || (spaceext::owed_id() && g.epoch != spaceext::world_epoch());
-        if (other_world || spaceext::hold_grants() || !add_spice(k, n)) { // BUG-1415: not into the replaced hold
+        if (other_world || spaceext::hold_grants()) { // BUG-1415: not into the replaced hold
             g_gifts_owed.push_back({k, n, g.epoch, g.tag});
             g_gift_back_owed++;
             if (C.notice && gift_ally(origin)) {
@@ -6032,20 +6293,54 @@ static void on_gift(uint8_t kind, uint8_t origin, const Key& k, int n)
             }
             return;
         }
-        g_gift_back_paid++;
-        if (C.notice) {
-            char b[200];
-            if (gift_ally(origin))
-                snprintf(b, sizeof b, i18n::tr("%s had no room: %d spice came back"), name(origin).c_str(), n);
-            else
-                snprintf(b, sizeof b, i18n::tr("%d spice came back to your cargo hold"), n);
-            C.notice(b);
-        }
+        uint32_t ep = spaceext::world_epoch();
+        defer_gift_op([ep, origin, k, n, g]() {
+            bool cur_other_save = !spaceext::is_host() && own_world::space_other();
+            bool cur_other_world = cur_other_save ||
+                                   (spaceext::owed_id() ? (g.epoch != spaceext::world_epoch())
+                                                        : (ep != 0u && ep != spaceext::world_epoch()));
+            if (cur_other_world || spaceext::hold_grants() || !add_spice(k, n)) {
+                g_gifts_owed.push_back({k, n, g.epoch, g.tag});
+                g_gift_back_owed++;
+                if (C.notice && gift_ally(origin)) {
+                    char b[220];
+                    snprintf(b, sizeof b, i18n::tr("%s had no room: %d spice comes back to your cargo hold in Space"),
+                             name(origin).c_str(), n);
+                    C.notice(b);
+                }
+                return;
+            }
+            g_gift_back_paid++;
+            if (C.notice) {
+                char b[200];
+                if (gift_ally(origin))
+                    snprintf(b, sizeof b, i18n::tr("%s had no room: %d spice came back"), name(origin).c_str(), n);
+                else
+                    snprintf(b, sizeof b, i18n::tr("%d spice came back to your cargo hold"), n);
+                C.notice(b);
+            }
+        });
         return;
     }
-    {
-        // A full waiting queue must take the same return path as a full inventory.
-        if (!blocked && !(restoring && g_gift_full_fix) && !(kind == K_GIFT && g_gift_noroom) && add_spice(k, n)) {
+    if (blocked || (restoring && g_gift_full_fix) || (kind == K_GIFT && g_gift_noroom)) {
+        if (kind == K_GIFT)
+            send_gift_back(origin, k, n, !blocked);
+        return;
+    }
+    uint32_t ep = spaceext::world_epoch();
+    defer_gift_op([ep, kind, origin, k, n]() {
+        const bool cur_other_save = !spaceext::is_host() && own_world::space_other();
+        const bool cur_blocked =
+            kind == K_GIFT && (!connected() || !gift_ally(origin) || cur_other_save ||
+                               (ep != 0u && spaceext::world_epoch() != ep));
+        const bool cur_restoring = kind == K_GIFT && !cur_blocked && spaceext::hold_grants();
+        if (cur_restoring && g_gifts_wait.size() < 64) {
+            g_gifts_wait.push_back({{origin, k, n}, spaceext::world_epoch()});
+            g_gift_waited++;
+            return;
+        }
+        if (!cur_blocked && !(cur_restoring && g_gift_full_fix) && !(kind == K_GIFT && g_gift_noroom) &&
+            add_spice(k, n)) {
             if (kind == K_GIFT)
                 g_gifts_got++;
             if (C.notice) {
@@ -6056,36 +6351,39 @@ static void on_gift(uint8_t kind, uint8_t origin, const Key& k, int n)
                          name(origin).c_str(), n);
                 C.notice(b);
             }
-        } else if (kind == K_GIFT) { // no alliance or no free cargo slot: send it back
-            net::Writer w;
-            wire::space_core::Gift gm{origin, {}, n};
-            memcpy(gm.key.v, k.v, sizeof gm.key.v);
-            gm.write(w);
-            send(K_GIFT_BACK, w);
-            if (!blocked && C.notice) {
-                char b[200];
-                snprintf(b, sizeof b, i18n::tr("no free cargo slot for %s's spice"), name(origin).c_str());
-                C.notice(b);
-            }
+        } else if (kind == K_GIFT) {
+            // Pass 3 (SGA-09): Emit K_GIFT_BACK from the deferred callback when add_spice fails.
+            send_gift_back(origin, k, n, !cur_blocked);
         }
-    }
+    });
 }
 
-// BUG-0226: owed spice, back in Space (also after the session ended)
-static void gift_owed_tick()
+static void flush_gift_owed_task(void*)
 {
-    if (!spaceext::is_host() && own_world::space_other())
+    g_gift_owed_flush_queued = false;
+    if ((!spaceext::is_host() && own_world::space_other()) || !in_space() || !inventory() || spaceext::hold_grants())
         return;
-    if (!g_gifts_wait.empty() && in_space() && inventory() && !spaceext::hold_grants()) { // BUG-1415: the restore is done
+    if (!g_gifts_wait.empty()) { // BUG-1415: the restore is done
         auto wait = std::move(g_gifts_wait);
         g_gifts_wait.clear();
-        for (auto& w : wait)
-            if (w.epoch == spaceext::world_epoch())
-                on_gift(K_GIFT, w.g.origin, w.g.key, w.g.n);
-            else {
+        for (auto& w : wait) {
+            if (w.epoch == spaceext::world_epoch()) {
+                const bool blocked = !connected() || !gift_ally(w.g.origin);
+                if (!blocked && !g_gift_noroom && add_spice(w.g.key, w.g.n)) {
+                    g_gifts_got++;
+                    if (C.notice) {
+                        char b[200];
+                        snprintf(b, sizeof b, i18n::tr("%s gave you %d spice"), name(w.g.origin).c_str(), w.g.n);
+                        C.notice(b);
+                    }
+                } else {
+                    send_gift_back(w.g.origin, w.g.key, w.g.n, !blocked);
+                }
+            } else {
                 g_gift_wait_dropped++;
                 H->log(M, SK_INFO, "space: %d spice that waited for the restore dropped: another Space world", w.g.n);
             }
+        }
     }
     if (g_gifts_owed.empty() || !in_space() || !inventory() || spaceext::hold_grants()) // BUG-1415
         return;
@@ -6128,6 +6426,19 @@ static void gift_owed_tick()
     while (g_gifts_owed.size() > spacelogic::kOwedKeepMax) {
         g_gift_back_dropped++;
         g_gifts_owed.erase(g_gifts_owed.begin());
+    }
+}
+
+// BUG-0226: owed spice, back in Space (also after the session ended); Pass 3 (SGA-09): deferred outside Present().
+static void gift_owed_tick()
+{
+    if (!spaceext::is_host() && own_world::space_other())
+        return;
+    if ((g_gifts_wait.empty() && g_gifts_owed.empty()) || !in_space() || !inventory() || spaceext::hold_grants())
+        return;
+    if (!g_gift_owed_flush_queued && H) {
+        g_gift_owed_flush_queued = true;
+        H->run_outside_frame(flush_gift_owed_task, nullptr);
     }
 }
 
@@ -6283,6 +6594,8 @@ void on_session_end()
     cancel_down_death_on_session_end();
     g_down_has_pos = false;
     g_aoe_repair_rx_at.clear();
+    g_mind_erase_rx_at.clear();
+    g_terra_pending_flush_queued = false;
     g_pending_destroy_cities.clear();
     g_partner_down.clear();
     g_last_star.clear();
@@ -6369,6 +6682,8 @@ LIFECYCLE_HOOK("spacecoop.mission_world", lifecycle::kWorldChange, -38,
                    g_rally_flag_epoch = 0;
                    g_deferred_world_ops.clear();
                    g_deferred_world_ops_queued = false;
+                   g_terra_pending_flush_queued = false;
+                   g_mind_erase_rx_at.clear();
                    g_pending_missions.clear();
                    g_tool_listener = nullptr;
                    g_tool_listener_probed_epoch = 0;
@@ -6390,6 +6705,7 @@ LIFECYCLE_HOOK("spacecoop.ufo_flags_leave", lifecycle::kPlayerLeave, 10,
                    g_partner_ufo_flags.erase(c.player);
                    g_partner_ufo_flags_applied.erase(c.player);
                    g_aoe_repair_rx_at.erase(c.player);
+                   g_mind_erase_rx_at.erase(c.player);
                }, false);
 
 bool init(const SkHost* host, SkMod* mod, Ctx ctx)
@@ -6416,6 +6732,15 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_RaidGenBombers = H->rebase(kEP1_RaidEvent_GenerateBomberCount);
     a_PlaceEmbassyPtr = H->rebase(kEP1_PlaceEmbassyPropPtr);
     a_PlaceUberPlanetEnterRet = H->rebase(kEP1_PlaceUber_PlanetEnterRet);
+    // Pass 3 (SGA-06): Byte-signature verify EP1 0x00FF9BF6 (call 0x00FF8410; add esp, 0xC)
+    // before latching Planet_Enter return VA 0x00FF9BFB for h_PlaceBldg.
+    if (uintptr_t pb_call = H->rebase(kEP1_PlaceBldg_PlanetEnterCall);
+        pb_call && skg::readable((const void*)pb_call, 8)) {
+        const auto* b = (const uint8_t*)pb_call;
+        if (b[0] == 0xE8 && b[1] == 0x15 && b[2] == 0xE8 && b[3] == 0xFF &&
+            b[4] == 0xFF && b[5] == 0x83 && b[6] == 0xC4 && b[7] == 0x0C)
+            a_PlaceBldgPlanetEnterRet = H->rebase(kEP1_PlaceBldg_PlanetEnterRet);
+    }
     a_TerraformFinish = H->rebase(kEP1_MissionTerraform_Finish);
     a_MissionTriggerUI = H->rebase(kEP1_Mission_TriggerUIUpdate);
     a_BadgeAddProgress = S("Simulator::cBadgeManager::AddToBadgeProgress");

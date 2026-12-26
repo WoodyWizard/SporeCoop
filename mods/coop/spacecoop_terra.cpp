@@ -371,22 +371,22 @@ bool apply_terra_rec(uint32_t planet_place, const float v[3])
         if (std::isfinite(v[i]))
             F<float>(rec, 0xB0 + 4 * i) =
                 (i == 2) ? spacelogic::sanitize_terra_water(v[i]) : std::min(1.f, std::max(0.f, v[i]));
-    // Pass 2 (#302 #4): Update cPlanetRecord::mType (+0x28 = t + 2, SPSimPlanetLowLOD.cpp:2960-2968)
-    // and trim excess off-planet plant (+0xBC) / animal (+0xD0) species lists when T-score drops.
+    // Pass 2 (#302 #4) + Pass 3 (SGA-27): Update cPlanetRecord::mType (+0x28 = t + 2, SPSimPlanetLowLOD.cpp:2960-2968).
+    // Only clear off-planet species vectors (+0xBC/+0xD0) when T-score drops all the way to T0 so
+    // Wildlife Sanctuaries (+0x2C & 0x800), mCollapseTimer grace periods, and slot types are preserved.
     if (a_TScore) {
         int new_t = cdecl_call<int>(a_TScore, F<float>(rec, 0xB0), F<float>(rec, 0xB4));
         if (new_t >= 0 && new_t <= 3) {
             if (F<int>(rec, 0x28) >= 2)
                 F<int>(rec, 0x28) = new_t + 2;
-            if (old_t > new_t && mine != planet_place) {
-                size_t max_keep = (size_t)new_t * 3u;
+            if (spacelogic::should_clear_offplanet_species_on_terra(old_t, new_t, mine == planet_place)) {
                 for (uintptr_t vec_off : {uintptr_t(0xBC), uintptr_t(0xD0)}) {
                     uint8_t* b = F<uint8_t*>(rec, vec_off);
                     uint8_t* e = F<uint8_t*>(rec, vec_off + 4);
                     if (b && e > b && ((uintptr_t)(e - b) % 12u) == 0u) {
                         size_t cnt = (size_t)(e - b) / 12u;
-                        if (cnt > max_keep && cnt <= 64u)
-                            F<uint8_t*>(rec, vec_off + 4) = b + max_keep * 12u;
+                        if (cnt <= 64u)
+                            F<uint8_t*>(rec, vec_off + 4) = b;
                     }
                 }
             }

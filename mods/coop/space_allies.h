@@ -47,6 +47,15 @@ inline constexpr bool should_restore_host_home_civ(bool kept_host_home, uint8_t 
 // ConvertPlanetOwner and corrupts star+0x54 and civ[0]+0x14).
 inline constexpr bool restore_planet_pol_needed(bool own) { return own; }
 
+// Pass 3 (SGA-03): Never let mirror restore_star / restore_planet overwrite or free cCivData of a
+// rival star/planet that the local player has conquered (cur_star_owner == my_pol != snap_star_owner).
+inline constexpr bool should_skip_mirror_restore_for_owner(bool own_star_mirror, uint32_t cur_star_owner,
+                                                           uint32_t snap_star_owner, uint32_t my_pol)
+{
+    return !own_star_mirror && my_pol != 0u && my_pol != 0xFFFFFFFFu && cur_star_owner == my_pol &&
+           snap_star_owner != my_pol;
+}
+
 // Pure decision helper for space_map kept_tick(): wait up to wait_until while any planet in K_KEPT
 // is still waiting for its K_KEPT_COLONY city blob to finish arriving before calling colonize_own().
 inline constexpr bool should_wait_for_kept_cities(bool cities_on, bool any_missing_blob, double now, double wait_until)
@@ -159,9 +168,12 @@ inline size_t shrink_city_ptrs(void** begin, size_t cur_count, size_t want_count
     return want_count;
 }
 
-// Pass 2 (#302 #6): Extended city blob v2 carrying cCityData::mSummary[14] (+0x60..+0x7B) and
-// cCityData::mOrnaments (+0x90, 0x34-byte POD entries) alongside the v1 wire::space_map::City list.
-// Fully backwards-compatible with v1 blobs (version byte 1) and bounded by wire::space_map::kBlobMax.
+// Pass 2 (#302 #6) + Pass 3 (PRB-02 / SGA-32): Extended city blob v2 carrying cCityData::mSummary[14]
+// (+0x60..+0x7B) and cCityData::mOrnaments (+0x90, 0x34-byte POD entries) alongside the v1 City list.
+// Gated on all connected peers supporting net::Family::space >= 1.13 (kCitiesV2SpaceMinor).
+// When use_v2 == true, always emits v2 even with empty ornaments/mSummary so receivers clear stale extras;
+// when use_v2 == false (any connected peer <= 1.12), emits legacy v1 for full v0.8.11 compatibility.
+inline constexpr uint16_t kCitiesV2SpaceMinor = 13;
 inline constexpr size_t kCitySummaryCount = 14;
 inline constexpr size_t kCityOrnamentBytes = 0x34;
 inline constexpr size_t kCityOrnamentMax = 64;
@@ -182,19 +194,12 @@ struct CityExtra {
 };
 
 inline std::vector<uint8_t> put_cities_v2(const std::vector<wire::space_map::City>& cities,
-                                          const std::vector<CityExtra>& extras)
+                                          const std::vector<CityExtra>& extras, bool use_v2 = true)
 {
     std::vector<uint8_t> v1 = wire::space_map::put_cities(cities);
-    bool any_extra = false;
-    size_t count = std::min(cities.size(), wire::space_map::kCityMax);
-    for (size_t i = 0; i < count && i < extras.size(); i++) {
-        if (extras[i].has_data()) {
-            any_extra = true;
-            break;
-        }
-    }
-    if (!any_extra || v1.empty())
+    if (!use_v2 || v1.empty())
         return v1;
+    size_t count = std::min(cities.size(), wire::space_map::kCityMax);
     net::Writer w;
     w.u8(2); // v2 container: v1 payload followed by per-city mSummary[14] + mOrnaments
     w.u32((uint32_t)v1.size());
@@ -215,10 +220,12 @@ inline std::vector<uint8_t> put_cities_v2(const std::vector<wire::space_map::Cit
 }
 
 inline bool get_cities_v2(const std::vector<uint8_t>& blob, std::vector<wire::space_map::City>& cities,
-                          std::vector<CityExtra>& extras)
+                          std::vector<CityExtra>& extras, bool* out_is_v2 = nullptr)
 {
     cities.clear();
     extras.clear();
+    if (out_is_v2)
+        *out_is_v2 = false;
     if (blob.empty())
         return false;
     if (blob[0] == 1)
@@ -264,12 +271,32 @@ inline bool get_cities_v2(const std::vector<uint8_t>& blob, std::vector<wire::sp
         extras.clear();
         return false;
     }
+    if (out_is_v2)
+        *out_is_v2 = true;
     return true;
+}
+
+// Strip v2 city container down to its embedded v1 payload when relaying to a legacy (space <= 1.12) peer.
+inline std::vector<uint8_t> downgrade_cities_to_v1(const std::vector<uint8_t>& blob)
+{
+    if (blob.size() < 6 || blob[0] != 2)
+        return blob;
+    uint32_t v1_len = 0;
+    std::memcpy(&v1_len, blob.data() + 1, 4);
+    if (v1_len == 0 || (size_t)v1_len > blob.size() - 5u || v1_len > wire::space_map::kBlobMax)
+        return blob;
+    return std::vector<uint8_t>(blob.begin() + 5, blob.begin() + 5 + v1_len);
 }
 
 // Runtime cross-TU notifications implemented in mods/coop/space_allies.cpp.
 void free_city_data(void* c);
 void on_partner_cities_updated(uint8_t owner, uint32_t planet);
+// Pass 3 (SGA-03): Detach a conquered rival mirror star and its planets from mirror tables without
+// restoring star/planet fields or freeing the winner's conquered cCivData.
+void release_captured_mirror_star(uint32_t star_id, uint32_t new_pol);
+// Pass 3 (PRB-02): True when all connected peers support net::Family::space >= 1.13 (v2 city blobs).
+bool all_peers_support_cities_v2();
+bool peer_supports_cities_v2(uint8_t peer_id);
 std::string apply_shared_colony_cities(uint32_t planet, const std::vector<uint8_t>& blob);
 bool is_ally_mirror_pol(uint32_t pol);
 int owner_of_pol(uint32_t pol);

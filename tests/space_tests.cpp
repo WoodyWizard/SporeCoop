@@ -2168,8 +2168,11 @@ int main()
             CHECK(!(1000001.0f <= spacelogic::kPoBuildingMaxHealth));
         }
 
-        // Pass 2 (#311 #1 P0): SaveStrip mirror noun filter covers cCity/cBuilding/cTurret/cVehicle/cGameDataUFO
+        // Pass 2 (#311 #1 P0) + Pass 3 (SGA-04): SaveStrip mirror noun filter covers cCivilization +
+        // companion city/wall/territory/ornament/citizen nouns while NEVER stripping cCommodityNode,
+        // wild creatures, or planetary artifacts. 1-hop mpGameDataOwner resolves unset +0x30 only.
         {
+            CHECK(spacelogic::is_mirror_save_strip_noun(spacelogic::kCivilizationNoun));
             CHECK(spacelogic::is_mirror_save_strip_noun(spacelogic::kCityNoun));
             CHECK(spacelogic::is_mirror_save_strip_noun(spacelogic::kCityHallNoun));
             CHECK(spacelogic::is_mirror_save_strip_noun(spacelogic::kHouseNoun));
@@ -2179,9 +2182,17 @@ int main()
             CHECK(spacelogic::is_mirror_save_strip_noun(spacelogic::kTurretNoun));
             CHECK(spacelogic::is_mirror_save_strip_noun(spacelogic::kVehicleNoun));
             CHECK(spacelogic::is_mirror_save_strip_noun(spacelogic::kUfoNoun));
+            CHECK(spacelogic::is_mirror_save_strip_noun(spacelogic::kCityWallsNoun));
+            CHECK(spacelogic::is_mirror_save_strip_noun(spacelogic::kCityTerritoryNoun));
+            CHECK(spacelogic::is_mirror_save_strip_noun(spacelogic::kOrnamentNoun));
+            CHECK(spacelogic::is_mirror_save_strip_noun(spacelogic::kCitizenNoun));
+            CHECK(!spacelogic::is_mirror_save_strip_noun(spacelogic::kCommodityNodeNoun));
             CHECK(!spacelogic::is_mirror_save_strip_noun(spacelogic::kCreatureNoun));
-            CHECK(!spacelogic::is_mirror_save_strip_noun(spacelogic::kOrnamentNoun));
             CHECK(!spacelogic::is_mirror_save_strip_noun(spacelogic::kPlanetaryArtifactNoun));
+            // Own pol wins when set; 0xFFFFFFFF falls back to 1-hop owner pol; unowned stays 0xFFFFFFFF.
+            CHECK(spacelogic::resolve_mirror_strip_pol(0x80000010u, 0x80000099u) == 0x80000010u);
+            CHECK(spacelogic::resolve_mirror_strip_pol(0xFFFFFFFFu, 0x80000099u) == 0x80000099u);
+            CHECK(spacelogic::resolve_mirror_strip_pol(0xFFFFFFFFu, 0xFFFFFFFFu) == 0xFFFFFFFFu);
         }
 
         // Pass 2 (#278 #15, #278 #19): AbductTracker artifact metadata, has_artifact_entry, has_tool_object_entry
@@ -2239,6 +2250,10 @@ int main()
             // Bad hash rejected
             CHECK(!assem.add_chunk(0x9999u, 0x408A0000u, h ^ 1u, 100, 0, payload.data(), 100, 2.0, done));
             CHECK(done.empty());
+            // Pass 3 (PRB-01): Incremental buffering (no upfront total-size allocation DoS).
+            CHECK(!assem.add_chunk(0x7777u, 0x408A0000u, 0x12345678u, (uint32_t)spacelogic::AdvDbpfAsm::kMaxBytes, 0,
+                                   payload.data(), spacelogic::AdvDbpfAsm::kChunkBytes, 3.0, done));
+            CHECK(assem.buffered_bytes() == spacelogic::AdvDbpfAsm::kChunkBytes);
             // Unaligned offset rejected
             CHECK(!assem.add_chunk(0x9999u, 0x408A0000u, h, 2000, 10, payload.data(), 900, 2.0, done));
         }
@@ -2281,7 +2296,12 @@ int main()
             CHECK(spacelogic::is_gd47_restricted_comm_action(0x4C113574u));
             CHECK(spacelogic::is_gd47_restricted_comm_action(0xD95019BDu));
             CHECK(spacelogic::is_gd47_restricted_comm_action(0x8A43C6D9u));
+            CHECK(spacelogic::is_gd47_restricted_comm_action(0x2125A82Au)); // Pass 3 (SGA-17): Insult / Declare War
+            CHECK(spacelogic::is_gd47_restricted_comm_action(0x1A771205u)); // Pass 3 (SGA-17): Refuse Tribute
             CHECK(!spacelogic::is_gd47_restricted_comm_action(0x39A2E1BCu));
+            CHECK(spacelogic::is_gd47_restricted_diplo_event(0x05F62736u)); // Insult event
+            CHECK(spacelogic::is_gd47_restricted_diplo_event(0x0594AFFFu)); // Refuse Tribute event
+            CHECK(!spacelogic::is_gd47_restricted_diplo_event(0x0526E51Fu)); // Normal event allowed
         }
 
         // Pass 2 (#278 #26, #302 P2 #4): All 7 cSPRaidEvent mission IDs
@@ -2335,18 +2355,32 @@ int main()
                 orn[i] = (uint8_t)(i + 1);
             ex.ornaments.push_back(orn);
 
-            auto blob = spaceallies::put_cities_v2({c}, {ex});
+            auto blob = spaceallies::put_cities_v2({c}, {ex}, true);
             CHECK(!blob.empty() && blob[0] == 2);
             std::vector<wire::space_map::City> out_c;
             std::vector<spaceallies::CityExtra> out_ex;
-            CHECK(spaceallies::get_cities_v2(blob, out_c, out_ex));
-            CHECK(out_c.size() == 1 && out_c[0] == c);
+            bool is_v2 = false;
+            CHECK(spaceallies::get_cities_v2(blob, out_c, out_ex, &is_v2));
+            CHECK(is_v2 && out_c.size() == 1 && out_c[0] == c);
             CHECK(out_ex.size() == 1 && out_ex[0] == ex);
 
-            // Empty extras emit compact v1 blob and still decode cleanly
-            auto v1_blob = spaceallies::put_cities_v2({c}, {{}});
-            CHECK(!v1_blob.empty() && v1_blob[0] == 1);
-            CHECK(spaceallies::get_cities_v2(v1_blob, out_c, out_ex) && out_c.size() == 1 && out_ex.empty());
+            // Pass 3 (SGA-32): When peer supports v2 (space >= 1.13), empty extras STILL emit v2
+            // so receivers clear stale mSummary / mOrnaments.
+            auto empty_v2 = spaceallies::put_cities_v2({c}, {{}}, true);
+            CHECK(!empty_v2.empty() && empty_v2[0] == 2);
+            CHECK(spaceallies::get_cities_v2(empty_v2, out_c, out_ex, &is_v2) && is_v2 && out_c.size() == 1 &&
+                  out_ex.size() == 1 && !out_ex[0].has_data());
+
+            // Pass 3 (PRB-02): When any connected peer is <= space 1.12, use_v2=false emits legacy v1
+            // even when ornaments/mSummary are present, and downgrade_cities_to_v1 strips v2 cleanly.
+            auto legacy_v1 = spaceallies::put_cities_v2({c}, {ex}, false);
+            CHECK(!legacy_v1.empty() && legacy_v1[0] == 1);
+            CHECK(spaceallies::get_cities_v2(legacy_v1, out_c, out_ex, &is_v2) && !is_v2 && out_c.size() == 1 &&
+                  out_ex.empty());
+            auto downgraded = spaceallies::downgrade_cities_to_v1(blob);
+            CHECK(!downgraded.empty() && downgraded[0] == 1);
+            CHECK(wire::space_map::get_cities(downgraded, out_c) && out_c.size() == 1 && out_c[0] == c);
+            CHECK(spaceallies::kCitiesV2SpaceMinor == 13);
 
             // Truncated v2 blob refused
             auto bad = blob;
@@ -2394,20 +2428,78 @@ int main()
             CHECK(!spacelogic::is_own_empire_or_posse_attacker(false, 0x80000099u, 0x80000001u, true, 6));
             CHECK(!spacelogic::is_own_empire_or_posse_attacker(true, 0x80000001u, 0x80000001u, true, 3));
 
-            uint8_t sbuf[2 * 0x2C] = {};
-            uint32_t sp1 = 0xAAAABBBBu, sp2 = 0xCCCCDDDDu;
-            memcpy(sbuf + 0x00, &sp1, 4);
-            sbuf[0x28] = 0x04u; // non-sanctuary
-            memcpy(sbuf + 0x2C + 0x00, &sp2, 4);
-            sbuf[0x2C + 0x28] = 0x40u; // Wildlife Sanctuary species bit
+            // Pass 3 (SGA-10): find_sanctuary_species_obj compares full 12-byte ResourceKey at +0x1C/+0x20/+0x24.
+            uint8_t sbuf[3 * 0x2C] = {};
+            const uint32_t sp1[3] = {0xAAAABBBBu, 0x2B978C46u, 0x40626200u};
+            const uint32_t sp2[3] = {0xCCCCDDDDu, 0x2B978C46u, 0x40626200u};
+            const uint32_t sp2_wrong_grp[3] = {0xCCCCDDDDu, 0x2B978C46u, 0x40636200u};
+            const uint32_t zero_key[3] = {0u, 0u, 0u};
+            memcpy(sbuf + 0x1C, sp1, 12);
+            sbuf[0x28] = 0x04u; // non-sanctuary bit
+            memcpy(sbuf + 0x2C + 0x00, &sp2[0], 4); // stale +0x00 object type must NOT match
+            sbuf[0x2C + 0x28] = 0x40u;
+            memcpy(sbuf + 2 * 0x2C + 0x1C, sp2, 12);
+            sbuf[2 * 0x2C + 0x28] = 0x40u; // Wildlife Sanctuary species bit + key at +0x1C
             CHECK(spacelogic::find_sanctuary_species_obj(sbuf, sbuf + sizeof(sbuf), sp1) == -1);
-            CHECK(spacelogic::find_sanctuary_species_obj(sbuf, sbuf + sizeof(sbuf), sp2) == 0x2C);
+            CHECK(spacelogic::find_sanctuary_species_obj(sbuf, sbuf + sizeof(sbuf), sp2) == 2 * 0x2C);
+            CHECK(spacelogic::find_sanctuary_species_obj(sbuf, sbuf + sizeof(sbuf), sp2_wrong_grp) == -1);
+            CHECK(spacelogic::find_sanctuary_species_obj(sbuf, sbuf + sizeof(sbuf), zero_key) == -1);
 
             CHECK(squadron_logic::fx_tool_refill_ammo(5) == 5);
             CHECK(squadron_logic::fx_tool_refill_ammo(0) == 10);
             uint64_t fk = squadron_logic::make_fx_tool_key(3, 0x12345678u);
             CHECK(squadron_logic::fx_tool_belongs_to(fk, 3));
             CHECK(!squadron_logic::fx_tool_belongs_to(fk, 2));
+        }
+
+        // Pass 3 (SGA-03, SGA-06, SGA-08, SGA-26, SGA-27, SGA-29, SGA-31): Core Space & Squadron helpers
+        {
+            // SGA-03: Conquered rival mirror star skips restore_star/restore_planet
+            CHECK(spaceallies::should_skip_mirror_restore_for_owner(false, 0x80000001u, 0xFFFFFFFFu, 0x80000001u));
+            CHECK(!spaceallies::should_skip_mirror_restore_for_owner(false, 0x80000099u, 0xFFFFFFFFu, 0x80000001u));
+            CHECK(!spaceallies::should_skip_mirror_restore_for_owner(true, 0x80000001u, 0x80000001u, 0x80000001u));
+
+            // SGA-06: PO_BUILDING off-planet health defaults to 10000.0f when <= 0 or non-finite
+            CHECK(spacelogic::sanitize_tool_object_health(0.0f) == 10000.0f);
+            CHECK(spacelogic::sanitize_tool_object_health(-50.0f) == 10000.0f);
+            CHECK(spacelogic::sanitize_tool_object_health(std::numeric_limits<float>::quiet_NaN()) == 10000.0f);
+            CHECK(spacelogic::sanitize_tool_object_health(5000.0f) == 5000.0f);
+            CHECK(spacelogic::sanitize_tool_object_health(5000000.0f) == spacelogic::kPoBuildingMaxHealth);
+
+            // SGA-08: Local type == 3 allied posse UFOs are friendly even with ally empire mPoliticalID
+            CHECK(squadron_logic::is_friendly_ufo(true, 0x80000099u, 0x80000001u, true));
+            CHECK(!squadron_logic::is_friendly_ufo(true, 0x80000099u, 0x80000001u, false));
+            CHECK(squadron_logic::is_friendly_ufo(true, 0x80000001u, 0x80000001u, false));
+            CHECK(!squadron_logic::is_friendly_ufo(false, 0x80000001u, 0x80000001u, true));
+
+            // SGA-26: Mind Erase broadcasts only on real bubble count delta and caps receiver pushes
+            CHECK(!spacelogic::should_broadcast_mind_erase(true, 3, 3));
+            CHECK(spacelogic::should_broadcast_mind_erase(true, 3, 4));
+            CHECK(!spacelogic::should_broadcast_mind_erase(false, 3, 4));
+            CHECK(spacelogic::allow_mind_erase_bubble_push(0));
+            CHECK(spacelogic::allow_mind_erase_bubble_push(spacelogic::kMaxCityMindEraseBubbles - 1));
+            CHECK(!spacelogic::allow_mind_erase_bubble_push(spacelogic::kMaxCityMindEraseBubbles));
+
+            // SGA-27: Off-planet K_TERRA_REC only clears species vectors at new_t == 0
+            CHECK(spacelogic::should_clear_offplanet_species_on_terra(1, 0, false));
+            CHECK(spacelogic::should_clear_offplanet_species_on_terra(3, 0, false));
+            CHECK(!spacelogic::should_clear_offplanet_species_on_terra(3, 2, false));
+            CHECK(!spacelogic::should_clear_offplanet_species_on_terra(2, 1, false));
+            CHECK(!spacelogic::should_clear_offplanet_species_on_terra(1, 0, true));
+
+            // SGA-29: Trade K_INV settle wait hoisted outside rec_key check (+ 5s Rivals home-star wait)
+            CHECK(spacelogic::should_wait_trade_inv_settle(true, 0.5, false, false));
+            CHECK(!spacelogic::should_wait_trade_inv_settle(true, 2.1, false, false));
+            CHECK(spacelogic::should_wait_trade_inv_settle(true, 3.5, true, false));
+            CHECK(!spacelogic::should_wait_trade_inv_settle(true, 3.5, true, true));
+            CHECK(!spacelogic::should_wait_trade_inv_settle(true, 5.1, true, false));
+            CHECK(!spacelogic::should_wait_trade_inv_settle(false, 0.5, true, false));
+
+            // SGA-31: 3rd/4th players can join S_ACTIVE contracts while zero progress occurred
+            CHECK(spacelogic::contract_accept_allowed(1, 1, 2, false));  // S_OFFERED always allowed
+            CHECK(spacelogic::contract_accept_allowed(2, 1, 2, true));   // S_ACTIVE with 0 progress allowed
+            CHECK(!spacelogic::contract_accept_allowed(2, 1, 2, false)); // S_ACTIVE locked once progress starts
+            CHECK(!spacelogic::contract_accept_allowed(3, 1, 2, true));  // S_DONE/S_FAILED never allowed
         }
     }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);
