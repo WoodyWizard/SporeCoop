@@ -1813,6 +1813,51 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
     }
 }
 
+static void flush_liftoff_downgrades_task(void*)
+{
+    g_liftoff_downgrade_queued = false;
+    if (!spaceext::in_space() || g_pending_liftoff_downgrades.empty())
+        return;
+    uint32_t cur_ep = spaceext::world_epoch();
+    void* ap2 = (a_SpaceContext && a_ActivePlanet && cdecl_call<int>(a_SpaceContext) == 0)
+                    ? cdecl_call<void*>(a_ActivePlanet)
+                    : nullptr;
+    void* ap_rec2 = (ap2 && skg::readable(ap2, 0x140)) ? F<void*>(ap2, 0x13C) : nullptr;
+    void* spd = a_SpacePlayerData ? *(void**)a_SpacePlayerData : nullptr;
+    void* emp = my_empire();
+    bool removed_any = false;
+    std::vector<PendingLiftoffDowngrade> keep;
+    for (const auto& q : g_pending_liftoff_downgrades) {
+        if (q.epoch && cur_ep && q.epoch != cur_ep)
+            continue;
+        void* rec = planet_of_safe(q.pid);
+        if (!rec || F<uint32_t>(rec, 0x194) < 5)
+            continue;
+        if (rec == ap_rec2) {
+            keep.push_back(q);
+            continue;
+        }
+        if (spd && a_SpdRemoveColony && skg::readable(spd, 0x2C))
+            thiscall<void>(a_SpdRemoveColony, spd, rec);
+        if (a_PlanetClearCiv)
+            thiscall<void>(a_PlanetClearCiv, rec);
+        if (a_PlanetTech)
+            cdecl_call<void>(a_PlanetTech, rec, (uint32_t)q.tech);
+        else
+            F<uint32_t>(rec, 0x194) = q.tech;
+        removed_any = true;
+    }
+    g_pending_liftoff_downgrades = std::move(keep);
+    if (removed_any) {
+        if (emp && skg::readable(emp, 0xDC))
+            F<int32_t>(emp, 0xD8) = -1;
+        if (a_MsgMgrGet) {
+            if (void* mm = cdecl_call<void*>(a_MsgMgrGet))
+                skg::vcall<void>(mm, 0x14 / 4, kMsgColonyRemovedDip, (void*)nullptr, (void*)nullptr);
+        }
+    }
+}
+
 static void tick(double now)
 {
     bool sp = spaceext::in_space();
@@ -1830,9 +1875,9 @@ static void tick(double now)
     }
     if (g_kept_away && (!g_in.empty() || !g_ops_in.empty()) && !g_in_task)
         schedule(); // back in Space: the partners' changes kept meanwhile (BUG-0544 / BUG-1733)
-    // Pass 3 (SGA-16): Once lifted off a non-surviving captured planet, downgrade it off-planet and
-    // invoke SpacePlayerData::RemoveColony (0x010219A0) + emp+0xD8 = -1 + 0x055BD8F7.
-    if (!g_pending_liftoff_downgrades.empty() && !g_liftoff_downgrade_queued) {
+    // Pass 3 (SGA-16): Once lifted off a non-surviving captured planet, downgrade it off-planet via a
+    // dedicated outside-frame callback (never latches queued if g_ops_in is cleared).
+    if (!g_pending_liftoff_downgrades.empty() && !g_liftoff_downgrade_queued && H) {
         void* ap = (a_SpaceContext && a_ActivePlanet && cdecl_call<int>(a_SpaceContext) == 0)
                        ? cdecl_call<void*>(a_ActivePlanet)
                        : nullptr;
@@ -1847,49 +1892,7 @@ static void tick(double now)
         }
         if (ready) {
             g_liftoff_downgrade_queued = true;
-            queue_op([] {
-                g_liftoff_downgrade_queued = false;
-                if (!spaceext::in_space() || g_pending_liftoff_downgrades.empty())
-                    return;
-                uint32_t cur_ep = spaceext::world_epoch();
-                void* ap2 = (a_SpaceContext && a_ActivePlanet && cdecl_call<int>(a_SpaceContext) == 0)
-                                ? cdecl_call<void*>(a_ActivePlanet)
-                                : nullptr;
-                void* ap_rec2 = (ap2 && skg::readable(ap2, 0x140)) ? F<void*>(ap2, 0x13C) : nullptr;
-                void* spd = a_SpacePlayerData ? *(void**)a_SpacePlayerData : nullptr;
-                void* emp = my_empire();
-                bool removed_any = false;
-                std::vector<PendingLiftoffDowngrade> keep;
-                for (const auto& q : g_pending_liftoff_downgrades) {
-                    if (q.epoch && cur_ep && q.epoch != cur_ep)
-                        continue;
-                    void* rec = planet_of_safe(q.pid);
-                    if (!rec || F<uint32_t>(rec, 0x194) < 5)
-                        continue;
-                    if (rec == ap_rec2) {
-                        keep.push_back(q);
-                        continue;
-                    }
-                    if (spd && a_SpdRemoveColony && skg::readable(spd, 0x2C))
-                        thiscall<void>(a_SpdRemoveColony, spd, rec);
-                    if (a_PlanetClearCiv)
-                        thiscall<void>(a_PlanetClearCiv, rec);
-                    if (a_PlanetTech)
-                        cdecl_call<void>(a_PlanetTech, rec, (uint32_t)q.tech);
-                    else
-                        F<uint32_t>(rec, 0x194) = q.tech;
-                    removed_any = true;
-                }
-                g_pending_liftoff_downgrades = std::move(keep);
-                if (removed_any) {
-                    if (emp && skg::readable(emp, 0xDC))
-                        F<int32_t>(emp, 0xD8) = -1;
-                    if (a_MsgMgrGet) {
-                        if (void* mm = cdecl_call<void*>(a_MsgMgrGet))
-                            skg::vcall<void>(mm, 0x14 / 4, kMsgColonyRemovedDip, (void*)nullptr, (void*)nullptr);
-                    }
-                }
-            });
+            H->run_outside_frame(flush_liftoff_downgrades_task, nullptr);
         }
     }
     if (spaceext::rivals() || spacerivals::active()) { // BUG-1786 (SPACE-20)

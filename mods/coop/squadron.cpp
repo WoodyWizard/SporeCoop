@@ -1059,6 +1059,8 @@ static void prune_released_ufos(const std::vector<void*>& ufos)
         it = live_serials.count(*it) ? std::next(it) : g_released_ufos.erase(it);
 }
 
+static bool is_deferred_destroy_ufo(void* u, uint32_t ser);
+
 static void ufo_save_start()
 {
     g_strip_ufos.clear();
@@ -1071,6 +1073,7 @@ static void ufo_save_start()
     for (void* u : ufos) {
         uint32_t ser = game::object_serial(u);
         if (u != me && (mirror_id(u) || is_escort_mirror(u) || (ser && g_released_ufos.count(ser)) ||
+                        is_deferred_destroy_ufo(u, ser) ||
                         (C.puppet_owner && C.puppet_owner(u) >= 0) || modes::space_retired(u)))
             g_strip_ufos.insert(u);
     }
@@ -1786,6 +1789,16 @@ struct DeferredMirrorDestroy {
 };
 static std::vector<DeferredMirrorDestroy> g_deferred_destroys;
 static bool g_deferred_destroy_scheduled = false;
+
+static bool is_deferred_destroy_ufo(void* u, uint32_t ser)
+{
+    if (!u || !ser)
+        return false;
+    for (const auto& d : g_deferred_destroys)
+        if (d.ref.p == u && d.ref.serial == ser)
+            return true;
+    return false;
+}
 
 static void flush_deferred_destroys_task(void*)
 {
@@ -2996,12 +3009,31 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
 }
 
 static std::string status_ships();
-void on_session_end()
+void on_session_end(bool defer)
 {
-    // Pass 3 (SGA-09): Defer mirror/escort/fx-tool teardown out of Present() on session end.
-    for (auto& [id, m] : g_mirrors)
-        if (m.u && live_mirror(id, m.u))
-            defer_destroy_mirror(m.u, false);
+    // Pass 3 (SGA-09): Defer mirror/escort/fx-tool teardown out of Present() on in-game session end;
+    // run synchronously on EndPath::Unload so FreeLibrary never drops queued cleanup tasks.
+    if (!defer) {
+        auto batch = std::move(g_deferred_destroys);
+        g_deferred_destroys.clear();
+        g_deferred_destroy_scheduled = false;
+        uint32_t cur_ep = spaceext::world_epoch();
+        if (in_space() && cur_ep) {
+            for (const auto& d : batch) {
+                if (d.epoch == cur_ep)
+                    if (void* u = game::live(d.ref))
+                        destroy_mirror(u, d.explode);
+            }
+        }
+    }
+    for (auto& [id, m] : g_mirrors) {
+        if (m.u && live_mirror(id, m.u)) {
+            if (defer)
+                defer_destroy_mirror(m.u, false);
+            else
+                destroy_mirror(m.u, false);
+        }
+    }
     g_mirrors.clear();
     g_mirror_of.clear();
     g_hid.clear();
@@ -3033,8 +3065,8 @@ void on_session_end()
     g_leads_sent = -100;
     g_seen_models.clear();
     g_unknown_logged.clear();
-    clear_escort_mirrors(true, true);
-    clear_fx_tools(true, true);
+    clear_escort_mirrors(true, defer);
+    clear_fx_tools(true, defer);
 }
 static void on_world_change()
 {
@@ -3130,7 +3162,9 @@ void replay_player_fx(uint8_t origin, uint32_t place, uint32_t tool_inst, const 
     callguard::Hold fx(g_replaying_player_fx);
     o_FireTool(mgr, entry->tool, (uint8_t*)pup + kLoco, aim, dp, a5, nullptr, 0);
 }
-LIFECYCLE_HOOK("squadron.session", lifecycle::kSessionEnd, -42, [](const lifecycle::Ctx&) { on_session_end(); }, true); // C2 (BUG-1141): end_session
+// coop_state.h: enum class EndPath { Leave = 0, Unload = 1, Restart = 2, Disconnect = 3 };
+LIFECYCLE_HOOK("squadron.session", lifecycle::kSessionEnd, -42,
+               [](const lifecycle::Ctx& c) { on_session_end(c.path != 1u); }, true); // C2 (BUG-1141): end_session
 LIFECYCLE_HOOK("squadron.world", lifecycle::kWorldChange, -42,
                [](const lifecycle::Ctx& c) {
                    if (c.from_stage >= 0)

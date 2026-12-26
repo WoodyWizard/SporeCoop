@@ -783,15 +783,20 @@ static void on_result_now(const PendingContractResult& result)
     say(s);
 }
 
+static void defer_abort_mission(void* m, uint32_t planet = 0);
+
 void finish(bool ok, uint8_t reason)
 {
     g.state = ok ? S_DONE : S_FAILED;
     g.reason = reason;
     g.up = 0;
     g.deadline = now() + kShowEnd;
-    g_wave_on = false; // (a raid still running goes on as an ordinary raid of the game)
+    g_wave_on = false;
     g_seen.clear();
-    g_wave_mission = nullptr;
+    if (g_wave_mission) {
+        defer_abort_mission(g_wave_mission); // Pass 3 (SGA-14): abort lingering wave raid on finish/cancel/timeout
+        g_wave_mission = nullptr;
+    }
     g_toughened.clear();
     g_wave_resumed = false;
     g_wave_away_result = 0;
@@ -1134,12 +1139,12 @@ static void flush_pending_aborts(void*)
 
 static uint32_t g_guest_wave_planet = 0;
 
-static void defer_abort_mission(void* m, uint32_t planet = 0)
+static void defer_abort_mission(void* m, uint32_t planet)
 {
     if (!m || !a_SetState || !H)
         return;
     if (planet == 0u) {
-        if (g_guest_wave_planet)
+        if (!host() && g_guest_wave_planet)
             planet = g_guest_wave_planet;
         else if (!g.targets.empty())
             planet = g.targets[0].planet;
@@ -1281,13 +1286,15 @@ static void guest_armada_tick(double t)
     if (g.state != S_ACTIVE || g.type != T_ARMADA || g.id != g_guest_wave_cid || g.targets.empty()) {
         // Pass 3 (SGA-14): Abort lingering delegated wave raid when contract ends or cancels.
         if (g_wave_mission) {
-            defer_abort_mission(g_wave_mission);
+            defer_abort_mission(g_wave_mission, g_guest_wave_planet);
             g_wave_mission = nullptr;
         }
         g_wave_away_result = 0;
         g_wave_resumed = false;
         g_toughened.clear();
         g_guest_wave_on = false;
+        g_guest_wave_cid = 0;
+        g_guest_wave_planet = 0;
         g_seen.clear();
         g_alive.clear();
         return;
@@ -1300,10 +1307,12 @@ static void guest_armada_tick(double t)
         uint32_t cid = g_guest_wave_cid;
         uint8_t wave = g_guest_wave_num;
         if (g_wave_mission) {
-            defer_abort_mission(g_wave_mission);
+            defer_abort_mission(g_wave_mission, g_guest_wave_planet);
             g_wave_mission = nullptr;
         }
         g_guest_wave_on = false;
+        g_guest_wave_cid = 0;
+        g_guest_wave_planet = 0;
         g_seen.clear();
         g_alive.clear();
         guest_armada_send_progress(cid, wave, 0, 3); // left planet or Host took over
@@ -1339,11 +1348,13 @@ static void guest_armada_tick(double t)
     uint8_t n = (uint8_t)std::min<size_t>(alive.size(), 255);
     if (!g_guest_wave_ships && t - g_guest_wave_t > 30.0) {
         if (g_wave_mission)
-            defer_abort_mission(g_wave_mission);
+            defer_abort_mission(g_wave_mission, g_guest_wave_planet);
         g_wave_mission = nullptr;
         uint32_t cid = g_guest_wave_cid;
         uint8_t wave = g_guest_wave_num;
         g_guest_wave_on = false;
+        g_guest_wave_cid = 0;
+        g_guest_wave_planet = 0;
         guest_armada_send_progress(cid, wave, 0, 3);
         return;
     }
@@ -1354,13 +1365,15 @@ static void guest_armada_tick(double t)
         uint8_t wave = g_guest_wave_num;
         // Pass 3 (SGA-14): Abort and clear g_wave_mission on delegated wave finish/timeout.
         if (g_wave_mission) {
-            defer_abort_mission(g_wave_mission);
+            defer_abort_mission(g_wave_mission, g_guest_wave_planet);
             g_wave_mission = nullptr;
         }
         g_wave_away_result = 0;
         g_wave_resumed = false;
         g_toughened.clear();
         g_guest_wave_on = false;
+        g_guest_wave_cid = 0;
+        g_guest_wave_planet = 0;
         g_seen.clear();
         g_alive.clear();
         guest_armada_send_progress(cid, wave, 0, won ? 1 : 2);
@@ -1841,6 +1854,8 @@ void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
                 g_seen.clear();
                 g_alive.clear();
             }
+            g_guest_wave_cid = 0;
+            g_guest_wave_planet = 0;
             g_pending_armada = {};
             g_wave_away_result = 0;
             g_wave_resumed = false;
@@ -1922,6 +1937,8 @@ void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
             g_wave_resumed = false;
             g_toughened.clear();
             g_guest_wave_on = false;
+            g_guest_wave_cid = 0;
+            g_guest_wave_planet = 0;
             g_seen.clear();
             g_alive.clear();
         }

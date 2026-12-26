@@ -2877,6 +2877,20 @@ static void peer_replay_tick(double now)
 // enters a star system (that star's)
 static bool g_terra_pending_flush_queued = false;
 
+static void flush_terra_pending_task(void*)
+{
+    g_terra_pending_flush_queued = false;
+    if (!g_terra_late_fix || !connected() || !in_space() || g_terra_epoch != spaceext::world_epoch())
+        return;
+    for (auto it = g_terra_pending.begin(); it != g_terra_pending.end();) {
+        if (apply_terra_rec(it->first | 0x40000000u, it->second.v)) {
+            g_terra_pend_applied++;
+            it = g_terra_pending.erase(it);
+        } else
+            ++it;
+    }
+}
+
 static void terra_late_tick(double now)
 {
     if (now - g_terra_late_last < 1.0)
@@ -2893,21 +2907,11 @@ static void terra_late_tick(double now)
     }
     if (!g_terra_late_fix || !connected())
         return;
-    // Pass 3 (SGA-09): Defer pending off-planet apply_terra_rec mutations out of Present().
-    if (in_space() && !g_terra_pending.empty() && !g_terra_pending_flush_queued) {
+    // Pass 3 (SGA-09): Defer pending off-planet apply_terra_rec mutations out of Present() via a
+    // dedicated run_outside_frame callback that unconditionally resets g_terra_pending_flush_queued.
+    if (in_space() && !g_terra_pending.empty() && !g_terra_pending_flush_queued && H) {
         g_terra_pending_flush_queued = true;
-        defer_world_op([]() {
-            g_terra_pending_flush_queued = false;
-            if (!g_terra_late_fix || !connected() || !in_space())
-                return;
-            for (auto it = g_terra_pending.begin(); it != g_terra_pending.end();) {
-                if (apply_terra_rec(it->first | 0x40000000u, it->second.v)) {
-                    g_terra_pend_applied++;
-                    it = g_terra_pending.erase(it);
-                } else
-                    ++it;
-            }
-        });
+        H->run_outside_frame(flush_terra_pending_task, nullptr);
     }
     if (!spaceext::is_host() || !C.partners)
         return;
