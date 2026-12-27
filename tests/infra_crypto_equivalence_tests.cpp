@@ -455,12 +455,15 @@ void test_sreport_zip_and_round()
         zip_stream.insert(zip_stream.end(), p, p + n);
         return true;
     };
-    for (const auto& [name, body] : valid_files) {
+    for (const auto& entry : valid_files) {
+        const auto& name = entry.first;
+        const auto& body = entry.second;
         const auto* ptr = reinterpret_cast<const uint8_t*>(body.data());
-        CHECK(za.add(name, ptr, body.size()));
-        uint32_t crc = net::crc32_update(0, ptr, body.size());
-        CHECK(zs.add_stream(name, (uint32_t)body.size(), crc,
-                            [&](const auto& sink) { return sink(ptr, body.size()); }));
+        const size_t body_sz = body.size();
+        CHECK(za.add(name, ptr, body_sz));
+        uint32_t crc = net::crc32_update(0, ptr, body_sz);
+        CHECK(zs.add_stream(name, (uint32_t)body_sz, crc,
+                            [ptr, body_sz](const auto& sink) { return sink(ptr, body_sz); }));
     }
     CHECK(za.finish());
     CHECK(zs.finish());
