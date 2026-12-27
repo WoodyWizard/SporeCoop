@@ -521,15 +521,15 @@ static std::vector<spaceext::Row> squad_rows()
         if (down == g_partner_down.end())
             continue; // where the partner is: the row of space_map.cpp
         if (s && s == here)
-            r.text = p.name + spaceext::tr(": in your system", ": в вашей системе");
+            r.text = p.name + spaceext::tr(": in your system");
         else if (!p.place)
-            r.text = p.name + spaceext::tr(": in the galaxy view", ": на карте галактики");
+            r.text = p.name + spaceext::tr(": in the galaxy view");
         else
-            r.text = p.name + spaceext::tr(": in another star system", ": в другой звёздной системе");
-        r.text += spaceext::tr(" - ship disabled!", " - корабль подбит!");
+            r.text = p.name + spaceext::tr(": in another star system");
+        r.text += spaceext::tr(" - ship disabled!");
         r.color = 0xFFFF6040;
         if (s && s != here && (!g_jump_ally_fix || !space_rivals_active() || partner_is_jump_ally(C.sess->my_id(), p.id))) {
-            r.button = spaceext::tr("Jump there", "Прыгнуть");
+            r.button = spaceext::tr("Jump there");
             uint8_t id = p.id;
             r.on_click = [id, until = down->second] {
                 auto current = g_partner_down.find(id);

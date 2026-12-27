@@ -155,7 +155,7 @@ static int g_rivals_total; // cached row count for safe pager clamping (BUG-1694
 static int g_rivals_last_stage = -1;
 static int g_set_total;    // cached settings entry count for safe pager clamping
 
-static const char* T(const char* en, const char* ru) { return i18n::tr(en, ru); }
+static const char* T(const char* en, const char* ru = nullptr) { return i18n::tr(en, ru); }
 
 // ---------------- widgets with cached state ----------------
 struct Cache {
@@ -357,7 +357,7 @@ static void ensure_menu_button()
     // built detached and added to the menu last: changing the drawable of a window that is already
     // in the galaxy menu made the game render its planet view synchronously from here (outside the
     // frame), and DXVK deadlocked the main thread right after a stage was left (frames stopped)
-    Win b = sui::button_like(nullptr, share, r, T("Co-op", "Кооператив"));
+    Win b = sui::button_like(nullptr, share, r, T("Co-op"));
     if (!b)
         return;
     sui::set_ids(b, kIdMenuButton, kIdMenuButton);
@@ -968,7 +968,7 @@ void session_event(bool connected, const std::string& why)
         set_status("", kYellow);
     else {
         std::string shown = mask_ip_now() ? i18n::redact_ip_error(why, g_join_addr) : why;
-        set_status(std::string(T("Disconnected: ", "Отключено: ")) + shown, kRed, 30);
+        set_status(std::string(T("Disconnected: ")) + shown, kRed, 30);
     }
 }
 
@@ -984,8 +984,8 @@ static void save_str(const char* section, const char* key, const std::string& v)
     // BUG-0245: SporeKit refuses a value that is not ASCII when the file could not be made Unicode
     // (it became "????" before): say so instead of losing the typed text silently at the next start
     if (H->config_set_str && H->config_set_str(M, section, key, v.c_str()) != 0)
-        notify::show(std::string(T("Could not save setting: ", "Не удалось сохранить настройку: ")) + key +
-                         T(", try again", ", попробуйте ещё раз"),
+        notify::show(std::string(T("Could not save setting: ")) + key +
+                         T(", try again"),
                      "danger");
 }
 static std::string load_str(const char* section, const char* key, const char* def)
@@ -1004,11 +1004,11 @@ static void do_name_ok()
     while (!n.empty() && n.front() == ' ')
         n.erase(0, 1);
     if (n.empty()) {
-        set_status(T("Type the name the other players will see", "Введите имя, которое увидят другие игроки"), kRed, 8);
+        set_status(T("Type the name the other players will see"), kRed, 8);
         return;
     }
     if (A.role() != 0) { // (the name step is not shown in a session; a console join meanwhile)
-        set_status(T("Leave the session to change your name", "Чтобы сменить имя, выйдите из игры"), kRed, 8);
+        set_status(T("Leave the session to change your name"), kRed, 8);
         return;
     }
     if (n != A.name())
@@ -1054,8 +1054,8 @@ static std::string format_address_line(bool host, const std::string& raw)
     if (raw.empty())
         return {};
     std::string addr = mask_addr_text(raw);
-    std::string pfx = host ? T("Friends connect to: ", "Друзья подключаются к: ")
-                           : T("Host address: ", "Адрес хоста: ");
+    std::string pfx = host ? T("Friends connect to: ")
+                           : T("Host address: ");
     std::string line = pfx + addr;
     // BUG-1853 / BUG-2018: when hosting on private RFC1918 LAN IPs only (no VPN/public IP),
     // avoid misleading "LAN only" wording so port-forwarded custom-port hosts see accurate public IP / VPN guidance.
@@ -1072,8 +1072,8 @@ static std::string format_address_line(bool host, const std::string& raw)
                 port_suf = ":" + std::to_string(parsed);
         }
         std::string lan_pfx = "LAN: ";
-        std::string hint = std::string(T(" (internet: public IP", " (интернет: внешний IP")) + port_suf +
-                           T(" or VPN)", " или VPN)");
+        std::string hint = std::string(T(" (internet: public IP")) + port_suf +
+                           T(" or VPN)");
         std::string full = lan_pfx + addr + hint;
         if (text_width(full) <= 680.f) {
             line = full;
@@ -1082,7 +1082,7 @@ static std::string format_address_line(bool host, const std::string& raw)
             if (text_width(one) <= 680.f) {
                 line = one;
             } else {
-                std::string shint = T(" (internet: public IP/VPN)", " (интернет: внешний IP/VPN)");
+                std::string shint = T(" (internet: public IP/VPN)");
                 line = text_width(lan_pfx + first + shint) <= 680.f ? (lan_pfx + first + shint) : (lan_pfx + first);
             }
         }
@@ -1101,8 +1101,7 @@ static void do_join(const std::string& address)
     while (!addr.empty() && addr.back() == ' ')
         addr.pop_back();
     if (addr.empty()) {
-        set_status(T("Type the host's address, e.g. 192.168.1.5 or sporecoop.local",
-                     "Введите адрес хоста, например 192.168.1.5 или sporecoop.local"),
+        set_status(T("Type the host's address, e.g. 192.168.1.5 or sporecoop.local"),
                    kRed);
         return;
     }
@@ -1112,13 +1111,13 @@ static void do_join(const std::string& address)
     std::string err;
     if (!A.join(addr, err)) {
         std::string shown_err = mask_ip_now() ? i18n::redact_ip_error(err, addr) : err;
-        set_status(std::string(T("Cannot join: ", "Не удалось подключиться: ")) + shown_err, kRed, g_status_fix ? 30 : 0);
+        set_status(std::string(T("Cannot join: ")) + shown_err, kRed, g_status_fix ? 30 : 0);
         return;
     }
     save_str("ui", "last_address", addr);
     // a name or an address without a port: the session uses the default port (net::kDefaultPort)
     bool port = addr.find(':') != std::string::npos;
-    g_join_line = std::string(T("Connecting to ", "Подключение к ")) + mask_addr_text(addr) +
+    g_join_line = std::string(T("Connecting to ")) + mask_addr_text(addr) +
                   (port ? "" : ":" + std::to_string(net::kDefaultPort)) + "...";
     set_status(g_join_line, kYellow);
 }
@@ -1127,8 +1126,7 @@ static void do_host()
 {
     uint16_t port = A.default_port;
     if (D.port_edit && !parse_port_strict(sui::edit_text(D.port_edit), port)) {
-        set_status(T("Invalid UDP port: enter a number from 1 to 65535",
-                     "Некорректный UDP-порт: введите число от 1 до 65535"),
+        set_status(T("Invalid UDP port: enter a number from 1 to 65535"),
                    kRed);
         return;
     }
@@ -1136,7 +1134,7 @@ static void do_host()
         A.set_password(sui::edit_text(D.host_pw_edit));
     std::string err;
     if (!A.host(port, err)) {
-        set_status(std::string(T("Cannot host: ", "Не удалось создать игру: ")) + err, kRed);
+        set_status(std::string(T("Cannot host: ")) + err, kRed);
         return;
     }
     save_str("ui", "host_port", std::to_string(port));
@@ -1274,22 +1272,19 @@ static void finish_report(void*)
     bool shot = g_report_shot > 0 && A.report_shot_state && A.report_shot_state() == 0;
     std::string p = A.report ? A.report() : "";
     if (p.empty()) {
-        set_status(T("This SporeKit cannot write reports (update SporeCoop)", "Этот SporeKit не умеет писать отчёты (обновите SporeCoop)"),
+        set_status(T("This SporeKit cannot write reports (update SporeCoop)"),
                    kRed);
         return;
     }
     bool round = A.report_round && A.report_round(); // F4: the host's report asked every guest for its report too
-    set_status(std::string(T("Report saved: ", "Отчёт сохранён: ")) + p.substr(p.find_last_of("\\/") + 1) +
-                   (round ? T(" - asking the players for theirs: the session report follows",
-                              " - игроков попросили прислать свои: будет общий отчёт")
-                          : T(" - attach it to an issue on GitHub; the other players should send theirs too",
-                              " - приложите его к issue на GitHub; другие игроки пусть пришлют свои")) +
-                   (shot ? T(". A screenshot of the game is included (coop.ini [report] screenshot=0 turns it off)",
-                             ". В отчёт входит снимок экрана игры (отключить: coop.ini [report] screenshot=0)")
+    set_status(std::string(T("Report saved: ")) + p.substr(p.find_last_of("\\/") + 1) +
+                   (round ? T(" - asking the players for theirs: the session report follows")
+                          : T(" - attach it to an issue on GitHub; the other players should send theirs too")) +
+                   (shot ? T(". A screenshot of the game is included (coop.ini [report] screenshot=0 turns it off)")
                          : ""),
                kGreen);
     if (!g_want_open) // the pause menu's item: the window is closed, a panel says where the report is
-        notify::show(std::string(T("Report saved: ", "Отчёт сохранён: ")) + p.substr(p.find_last_of("\\/") + 1));
+        notify::show(std::string(T("Report saved: ")) + p.substr(p.find_last_of("\\/") + 1));
     std::wstring w(p.begin(), p.end()); // the path is ASCII-safe enough for /select; UTF-8 below if not
     int n = MultiByteToWideChar(CP_UTF8, 0, p.c_str(), -1, nullptr, 0);
     if (n > 0) {
@@ -1299,10 +1294,9 @@ static void finish_report(void*)
     }
     if (g_report_fs_fix && game_fills_screen()) { // BUG-1528: Explorer would minimize the game
         H->log(M, SK_INFO, "ui: report: the folder is not opened: the game fills the screen (BUG-1528)");
-        set_status(std::string(T("Report saved in SporebinEP1\\mods\\logs: ", "Отчёт сохранён в SporebinEP1\\mods\\logs: ")) +
+        set_status(std::string(T("Report saved in SporebinEP1\\mods\\logs: ")) +
                        p.substr(p.find_last_of("\\/") + 1) +
-                       T(" (the folder is not opened while the game is in full screen)",
-                         " (папка не открывается, пока игра во весь экран)"),
+                       T(" (the folder is not opened while the game is in full screen)"),
                    kGreen);
         return;
     }
@@ -1319,7 +1313,7 @@ static void do_report()
     if (g_report_shot > 0) {
         H->log(M, SK_INFO, "ui: report: waiting for its screenshot");
         g_report_wait_until = H->time_seconds() + kReportShotWait;
-        set_status(T("Making the report...", "Создаю отчёт..."), kYellow);
+        set_status(T("Making the report..."), kYellow);
         return;
     }
     finish_report(nullptr);
@@ -1508,10 +1502,10 @@ static void build_dialog()
     place_window(root);
 
     std::vector<Win> common;
-    D.subtitle = add_label(common, {0, 70, kW, 96}, T("CO-OP", "КООПЕРАТИВ"), kGold, sui::kAlignCenter);
+    D.subtitle = add_label(common, {0, 70, kW, 96}, T("CO-OP"), kGold, sui::kAlignCenter);
     // every page: which SporeCoop and game build run, and a report for bug reports
     D.version = add_label(common, {40, 608, 500, 630}, A.version_line ? format_footer_version(A.version_line()) : "", kDim);
-    D.report_btn = add_button(common, "report", {510, 602, 720, 634}, T("Report a problem", "Сообщить об ошибке"),
+    D.report_btn = add_button(common, "report", {510, 602, 720, 634}, T("Report a problem"),
                               do_report);
 
     // ---- step 1: the name (first start) ----
@@ -1522,22 +1516,22 @@ static void build_dialog()
     add_static_label(N, {40, 184, 720, 210}, "You can change it later.", "Его можно сменить позже.", kDim);
     add_static_label(N, {40, 240, 225, 268}, "Your name", "Ваше имя", kWhite);
     D.name_edit = add_edit(N, "name", {230, 236, 520, 268}, A.name(), 24);
-    D.name_ok = add_button(N, "nameok", {540, 232, 720, 272}, T("Continue", "Далее"), do_name_ok);
+    D.name_ok = add_button(N, "nameok", {540, 232, 720, 272}, T("Continue"), do_name_ok);
 
     // ---- step 2: Host or Join ----
     auto& C = D.page_choose;
     D.me_line = add_label(C, {40, 112, 520, 140}, "", kWhite);
-    add_button(C, "rename", {540, 106, 720, 142}, T("Change name", "Сменить имя"), [] {
+    add_button(C, "rename", {540, 106, 720, 142}, T("Change name"), [] {
         g_step = kStepName;
         sui::set_edit_text(D.name_edit, A.name());
         set_status("", kYellow);
     });
     add_static_label(C, {40, 176, 720, 204}, "What would you like to do?", "Что вы хотите сделать?", kGold);
-    add_button(C, "gohost", {40, 214, 360, 264}, T("Host a game", "Создать игру"), [] {
+    add_button(C, "gohost", {40, 214, 360, 264}, T("Host a game"), [] {
         g_step = kStepHost;
         set_status("", kYellow);
     });
-    add_button(C, "gojoin", {400, 214, 720, 264}, T("Join a game", "Подключиться к игре"), [] {
+    add_button(C, "gojoin", {400, 214, 720, 264}, T("Join a game"), [] {
         g_step = kStepJoin;
         g_lan_first = 0;
         set_status("", kYellow);
@@ -1556,7 +1550,7 @@ static void build_dialog()
             if (worlds.size() == 1 && !non_def && A.resume_pick) {
                 std::string said;
                 bool ok = A.resume_pick(worlds[0].slot, worlds[0].planet, said);
-                set_status(ok ? std::string(T("Loading ", "Загружается ")) + worlds[0].planet + "..." : said,
+                set_status(ok ? std::string(T("Loading ")) + worlds[0].planet + "..." : said,
                            ok ? kYellow : kRed, 8);
                 g_dirty = true;
                 return;
@@ -1578,23 +1572,22 @@ static void build_dialog()
         HP, {340, 170, 720, 198},
         []() {
             return std::string("(") + std::to_string(net::kDefaultPort) +
-                   T(" if you are not sure)", ", если не уверены)");
+                   T(" if you are not sure)");
         },
         kDim);
-    D.host_pw_lbl = add_label(HP, {40, 216, 225, 244}, T("Password", "Пароль"), kWhite);
+    D.host_pw_lbl = add_label(HP, {40, 216, 225, 244}, T("Password"), kWhite);
     D.host_pw_edit = add_edit(HP, "hostpw", {230, 212, 520, 244}, "", 64);
     if (D.host_pw_edit)
         sui::set_edit_password(D.host_pw_edit, !g_host_pw_show);
-    D.host_pw_eye = add_button(HP, "hostpweye", {540, 210, 720, 246}, T("Show", "Показать"), [] {
+    D.host_pw_eye = add_button(HP, "hostpweye", {540, 210, 720, 246}, T("Show"), [] {
         g_host_pw_show = !g_host_pw_show;
         if (D.host_pw_edit)
             sui::set_edit_password(D.host_pw_edit, !g_host_pw_show);
         g_dirty = true;
     });
-    D.host_btn = add_button(HP, "host", {540, 258, 720, 298}, T("Host", "Создать"), do_host);
+    D.host_btn = add_button(HP, "host", {540, 258, 720, 298}, T("Host"), do_host);
     D.host_lan_note = add_label(HP, {40, 314, 720, 338},
-                                T("Friends on your network find your game in their list.",
-                                  "Друзья в вашей сети увидят игру в списке."),
+                                T("Friends on your network find your game in their list."),
                                 kDim);
     add_static_label(HP, {40, 340, 720, 364}, "Over the internet: forward the UDP port on your router,",
                      "Через интернет: откройте UDP-порт на роутере", kDim);
@@ -1606,7 +1599,7 @@ static void build_dialog()
     auto& J = D.page_join;
     add_static_label(J, {200, 108, 720, 134}, "Join a game", "Подключиться к игре", kGold);
     D.lan_hdr = add_label(J, {40, 144, 590, 168}, "", kDim);
-    D.lan_more = add_button(J, "lanmore", {600, 140, 720, 170}, T("More >", "Ещё >"), [] {
+    D.lan_more = add_button(J, "lanmore", {600, 140, 720, 170}, T("More >"), [] {
         g_lan_first += 3; // refresh_connect wraps it to the first page
         g_dirty = true;
     });
@@ -1618,8 +1611,7 @@ static void build_dialog()
                 sui::set_edit_text(D.addr_edit, D.lan_addr[i]);
                 if (D.lan_locked[i] && net::g_fix.session_password && D.join_pw_edit &&
                     sui::edit_text(D.join_pw_edit).empty()) {
-                    set_status(T("This server requires a password - enter it below and click Join",
-                                 "Для входа нужен пароль - введите его ниже и нажмите Подключиться"),
+                    set_status(T("This server requires a password - enter it below and click Join"),
                                kYellow, 15);
                     return;
                 }
@@ -1632,13 +1624,13 @@ static void build_dialog()
     D.addr_edit = add_edit(J, "address", {230, 316, 520, 348}, load_str("ui", "last_address", ""), 64);
     if (D.addr_edit)
         sui::set_edit_password(D.addr_edit, mask_ip_now()); // CORE-06, BUG-1692: mask visible IP in streamer mode
-    D.join_btn = add_button(J, "join", {540, 314, 720, 350}, T("Join", "Подключиться"),
+    D.join_btn = add_button(J, "join", {540, 314, 720, 350}, T("Join"),
                             [] { do_join(sui::edit_text(D.addr_edit)); });
-    D.join_pw_lbl = add_label(J, {40, 360, 225, 388}, T("Password", "Пароль"), kWhite);
+    D.join_pw_lbl = add_label(J, {40, 360, 225, 388}, T("Password"), kWhite);
     D.join_pw_edit = add_edit(J, "joinpw", {230, 356, 520, 388}, "", 64);
     if (D.join_pw_edit)
         sui::set_edit_password(D.join_pw_edit, !g_join_pw_show);
-    D.join_pw_eye = add_button(J, "joinpweye", {540, 354, 720, 390}, T("Show", "Показать"), [] {
+    D.join_pw_eye = add_button(J, "joinpweye", {540, 354, 720, 390}, T("Show"), [] {
         g_join_pw_show = !g_join_pw_show;
         if (D.join_pw_edit)
             sui::set_edit_password(D.join_pw_edit, !g_join_pw_show);
@@ -1647,13 +1639,13 @@ static void build_dialog()
     add_static_label_fn(
         J, {40, 396, 720, 418},
         []() {
-            return std::string(T("IP or host name (default port ", "IP или имя хоста (порт по умолчанию ")) +
-                   std::to_string(net::kDefaultPort) + T(", e.g. 192.168.1.5)", ", например 192.168.1.5)");
+            return std::string(T("IP or host name (default port ")) +
+                   std::to_string(net::kDefaultPort) + T(", e.g. 192.168.1.5)");
         },
         kDim);
     D.rec_hdr = add_label(J, {40, 424, 590, 448}, "", kDim);
     g_named["rechdr"] = D.rec_hdr;
-    D.rec_more = add_button(J, "recmore", {600, 420, 720, 450}, T("More >", "Ещё >"), [] {
+    D.rec_more = add_button(J, "recmore", {600, 420, 720, 450}, T("More >"), [] {
         g_rec_first += (g_compact_footer ? 2 : 3);
         g_dirty = true;
     });
@@ -1663,7 +1655,7 @@ static void build_dialog()
         D.rec_rows[i] = add_button(J, nm, {40, 454.f + i * 30, 720, 482.f + i * 30}, "", [i] {
             if (!D.rec_addr[i].empty()) {
                 sui::set_edit_text(D.addr_edit, D.rec_addr[i]);
-                set_status(std::string(T("Selected ", "Выбран ")) + mask_addr_text(D.rec_addr[i]), kYellow, 8);
+                set_status(std::string(T("Selected ")) + mask_addr_text(D.rec_addr[i]), kYellow, 8);
                 g_dirty = true;
             }
         });
@@ -1671,7 +1663,7 @@ static void build_dialog()
 
     // shared by the connect steps: Back (Host / Join), the status line and the update button
     std::vector<Win> steps;
-    D.back_btn = add_button(steps, "back", {40, 104, 180, 136}, T("< Back", "< Назад"), [] {
+    D.back_btn = add_button(steps, "back", {40, 104, 180, 136}, T("< Back"), [] {
         g_step = kStepChoose;
         set_status("", kYellow);
     });
@@ -1684,7 +1676,7 @@ static void build_dialog()
 
     // ---- lobby page ----
     auto& L = D.page_lobby;
-    D.settings_btn = add_button(L, "settings", {40, 66, 250, 98}, T("Settings", "Настройки"), [] {
+    D.settings_btn = add_button(L, "settings", {40, 66, 250, 98}, T("Settings"), [] {
         g_settings_page = true;
         g_set_line.clear();
         g_dirty = true;
@@ -1692,7 +1684,7 @@ static void build_dialog()
     D.session = add_label(L, {40, 104, 720, 130}, "", kWhite);
     add_static_label(L, {40, 138, 280, 162}, "Player", "Игрок", kDim);
     add_static_label(L, {280, 138, 345, 162}, "Colour", "Цвет", kDim);
-    D.stage_hdr = add_label(L, {345, 138, 540, 162}, T("Stage", "Этап"), kDim);
+    D.stage_hdr = add_label(L, {345, 138, 540, 162}, T("Stage"), kDim);
     add_static_label(L, {540, 138, 620, 162}, "Ping", "Пинг", kDim);
     add_static_label(L, {620, 138, 720, 162}, "Ready", "Готов", kDim);
     for (int i = 0; i < 4; i++) {
@@ -1770,13 +1762,13 @@ static void build_dialog()
             A.lineage_toggle();
         g_dirty = true;
     });
-    D.space_btn = add_button(L, "space", {520, 66, 720, 98}, T("Space >", "Космос >"), [] {
+    D.space_btn = add_button(L, "space", {520, 66, 720, 98}, T("Space >"), [] {
         g_space_page = true;
         g_rivals_page = false;
         g_dirty = true;
     });
     // WP-R1 (BUG-0794): dedicated Rivals / Race page button in the lobby top bar (200 px wide so RU "Соперники >" fits on one line)
-    D.rivals_btn = add_button(L, "rivals", {520, 66, 720, 98}, T("Rivals >", "Соперники >"), [] {
+    D.rivals_btn = add_button(L, "rivals", {520, 66, 720, 98}, T("Rivals >"), [] {
         g_rivals_page = true;
         g_space_page = false;
         g_settings_page = false;
@@ -1789,20 +1781,20 @@ static void build_dialog()
         g_dirty = true;
     });
     D.chat_edit = add_edit(L, "chatedit", {40, 466, 560, 498}, "", 120);
-    D.send_btn = add_button(L, "send", {570, 462, 720, 502}, T("Send", "Отправить"), do_send_chat);
+    D.send_btn = add_button(L, "send", {570, 462, 720, 502}, T("Send"), do_send_chat);
     D.ready_btn = add_button(L, "ready", {40, 510, 240, 550}, "", [] {
         A.set_ready(!A.ready());
         g_dirty = true;
     });
     // GD-66 (BUG-1818): "Not yet" / superweapon "Veto" button shown next to "I'm ready" only while a vote is active
-    D.vote_reject_btn = add_button(L, "votereject", {260, 510, 480, 550}, T("Not yet", "Не сейчас"), [] {
+    D.vote_reject_btn = add_button(L, "votereject", {260, 510, 480, 550}, T("Not yet"), [] {
         if (A.vote_reject)
             A.vote_reject();
         g_dirty = true;
     });
     if (D.vote_reject_btn)
         show(D.vote_reject_btn, false);
-    D.share_btn = add_button(L, "share", {260, 510, 480, 550}, T("Send my world", "Отправить мир"), [] {
+    D.share_btn = add_button(L, "share", {260, 510, 480, 550}, T("Send my world"), [] {
         // BUG-1946: never turn a vote click into a world transfer or vice versa.
         if (g_share_mode == ShareBtnMode::StartNow) {
             if (A.start_vote_now)
@@ -1815,10 +1807,10 @@ static void build_dialog()
         if (g_share_mode == ShareBtnMode::JoinAdventure && A.role() == 2) { // BUG-1607: guest 1-click Join Adventure in Galaxy Menu
             std::string err;
             if (A.join_adventure_do && A.join_adventure_do(err)) {
-                set_status(T("Joining host's adventure...", "Вход в приключение хоста..."), kYellow, 8);
+                set_status(T("Joining host's adventure..."), kYellow, 8);
                 open(false);
             } else {
-                set_status(err.empty() ? T("Cannot join adventure right now", "Сейчас нельзя войти в приключение") : err,
+                set_status(err.empty() ? T("Cannot join adventure right now") : err,
                            kRed, 8);
             }
             g_dirty = true;
@@ -1830,20 +1822,18 @@ static void build_dialog()
         std::string planet, said;
         if (why == 1 && A.resume && A.resume(planet) && A.resume_do) { // BUG-1434: Continue <planet>
             bool ok = A.resume_do(said);
-            set_status(ok ? std::string(T("Loading ", "Загружается ")) + planet + "..." : said, ok ? kYellow : kRed, 8);
+            set_status(ok ? std::string(T("Loading ")) + planet + "..." : said, ok ? kYellow : kRed, 8);
             g_dirty = true;
             return;
         }
         if (why) { // BUG-0597: say why nothing is sent (the button is greyed out, a locked click still comes here)
-            set_status(why == 1 ? T("Start or load a game first: friends who join get it by themselves",
-                                    "Сначала начните игру: вошедшие друзья получат её сами")
-                                : T("Nobody has joined yet: friends who join get your world by themselves",
-                                    "Пока никто не вошёл: друзья получат ваш мир сами"),
+            set_status(why == 1 ? T("Start or load a game first: friends who join get it by themselves")
+                                : T("Nobody has joined yet: friends who join get your world by themselves"),
                        kYellow, 8);
             return;
         }
         A.share_world();
-        set_status(T("Sending the world to everyone...", "Мир отправляется всем..."), kYellow, g_status_fix ? 5 : 0);
+        set_status(T("Sending the world to everyone..."), kYellow, g_status_fix ? 5 : 0);
     });
     {
         std::vector<Win> more_dyn;
@@ -1859,14 +1849,13 @@ static void build_dialog()
     }
     D.leave_btn = add_button(L, "leave", {500, 510, 720, 550}, "", [] {
         A.leave();
-        set_status(T("Left the session", "Вы вышли из игры"), kYellow, g_status_fix ? 5 : 0);
+        set_status(T("Left the session"), kYellow, g_status_fix ? 5 : 0);
     });
     // the host: ask every guest for its problem report (F4 of 0.7.12 does the asking), any time
     D.ask_btn = add_button(L, "askreports", {40, 558, 440, 592},
-                           T("Ask the players for their reports", "Попросить у игроков их отчёты"), [] {
+                           T("Ask the players for their reports"), [] {
                                std::string line = A.ask_reports ? A.ask_reports()
-                                                                : T("Not available in this version yet",
-                                                                    "В этой версии пока недоступно");
+                                                                : T("Not available in this version yet");
                                if (!line.empty())
                                    set_status(line, kYellow, 10);
                            });
@@ -1875,11 +1864,11 @@ static void build_dialog()
         std::string err;
         bool ok = A.civ_send_money_do && A.civ_send_money_do(err);
         if (!ok)
-            set_status(err.empty() ? T("Transfer failed", "Перевод не выполнен") : err, kRed, 5);
+            set_status(err.empty() ? T("Transfer failed") : err, kRed, 5);
         else if (civ_wallet::sends_request())
-            set_status(T("Transfer requested", "Запрос на перевод отправлен"), kYellow, 5);
+            set_status(T("Transfer requested"), kYellow, 5);
         else
-            set_status(T("Sent $500", "Отправлено $500"), kGreen, 5);
+            set_status(T("Sent $500"), kGreen, 5);
         g_dirty = true;
     });
     D.civ_send_next = add_button(L, "civsendnext", {680, 558, 720, 592}, ">", [] {
@@ -1897,12 +1886,12 @@ static void build_dialog()
     g_named["rask"] = D.rask;
     D.rline = add_label(L, {450, 562, 720, 590}, "", kYellow);
     g_named["rline"] = D.rline;
-    D.rsend = add_button(L, "rsend", {410, 558, 560, 592}, T("Send", "Отправить"), [] {
+    D.rsend = add_button(L, "rsend", {410, 558, 560, 592}, T("Send"), [] {
         if (A.report_answer)
             A.report_answer(true);
         g_dirty = true;
     });
-    D.rnosend = add_button(L, "rnosend", {570, 558, 720, 592}, T("Don't send", "Отказаться"), [] {
+    D.rnosend = add_button(L, "rnosend", {570, 558, 720, 592}, T("Don't send"), [] {
         if (A.report_answer)
             A.report_answer(false);
         g_dirty = true;
@@ -1910,7 +1899,7 @@ static void build_dialog()
 
     // ---- settings page (settings_core.h kDefs by group; docs/07-modes.md#modes-session-settings) ----
     auto& G = D.page_settings;
-    D.set_title = add_label(G, {40, 104, 720, 130}, T("Session settings", "Настройки сессии"), kGold);
+    D.set_title = add_label(G, {40, 104, 720, 130}, T("Session settings"), kGold);
     D.set_note = add_label(G, {40, 130, 720, 154}, "", kDim);
     for (int i = 0; i < kSetRows; i++) {
         float y = 160.f + i * 27;
@@ -1923,7 +1912,7 @@ static void build_dialog()
         D.set_id[i] = -1;
     }
     D.set_line = add_label(G, {40, 514, 720, 538}, "", kDim);
-    D.set_back = add_button(G, "setback", {40, 548, 240, 588}, T("< Lobby", "< Лобби"), [] {
+    D.set_back = add_button(G, "setback", {40, 548, 240, 588}, T("< Lobby"), [] {
         g_settings_page = false;
         g_dirty = true;
     });
@@ -1940,7 +1929,7 @@ static void build_dialog()
 
     // ---- Space page ----
     auto& S = D.page_space;
-    D.space_title = add_label(S, {40, 104, 720, 130}, T("Your galaxy together", "Галактика вместе"), kGold);
+    D.space_title = add_label(S, {40, 104, 720, 130}, T("Your galaxy together"), kGold);
     for (int i = 0; i < kSpaceRows; i++) {
         float y = 136.f + i * 29;
         char nm[16];
@@ -1960,7 +1949,7 @@ static void build_dialog()
             g_dirty = true;
         });
     }
-    D.space_back = add_button(S, "sback", {40, 548, 240, 588}, T("< Lobby", "< Лобби"), [] {
+    D.space_back = add_button(S, "sback", {40, 548, 240, 588}, T("< Lobby"), [] {
         g_space_page = false;
         g_dirty = true;
     });
@@ -1978,7 +1967,7 @@ static void build_dialog()
 
     // ---- Rivals / Race page (WP-R1, BUG-0794) ----
     auto& R = D.page_rivals;
-    D.rivals_title = add_label(R, {40, 104, 720, 130}, T("Rivals & Race", "Соперники и гонка"), kGold);
+    D.rivals_title = add_label(R, {40, 104, 720, 130}, T("Rivals & Race"), kGold);
     for (int i = 0; i < kRivalsRows; i++) {
         float y = 136.f + i * 29;
         char nm[16];
@@ -1999,7 +1988,7 @@ static void build_dialog()
             g_dirty = true;
         });
     }
-    D.rivals_back = add_button(R, "rback", {40, 548, 240, 588}, T("< Lobby", "< Лобби"), [] {
+    D.rivals_back = add_button(R, "rback", {40, 548, 240, 588}, T("< Lobby"), [] {
         g_rivals_page = false;
         g_dirty = true;
     });
@@ -2178,11 +2167,11 @@ static void refresh_connect()
     show(D.host_pw_lbl, hosting_step && pw_on);
     show(D.host_pw_edit, hosting_step && pw_on);
     show(D.host_pw_eye, hosting_step && pw_on);
-    text(D.host_pw_eye, g_host_pw_show ? T("Hide", "Скрыть") : T("Show", "Показать"));
+    text(D.host_pw_eye, g_host_pw_show ? T("Hide") : T("Show"));
     show(D.join_pw_lbl, scanning && pw_on);
     show(D.join_pw_edit, scanning && pw_on);
     show(D.join_pw_eye, scanning && pw_on);
-    text(D.join_pw_eye, g_join_pw_show ? T("Hide", "Скрыть") : T("Show", "Показать"));
+    text(D.join_pw_eye, g_join_pw_show ? T("Hide") : T("Show"));
     bool choose_step = A.role() == 0 && g_step == kStepChoose && in_menu();
     if (D.saves_btn) {
         auto worlds = choose_step && A.coop_worlds ? A.coop_worlds() : std::vector<SavedWorld>{};
@@ -2196,17 +2185,17 @@ static void refresh_connect()
                 std::string pl = worlds[0].planet;
                 if (utf8::count(pl) > 18)
                     pl = utf8::head(pl, 17) + ".";
-                cap = std::string(T("Continue ", "Продолжить ")) + pl + " (" + worlds[0].slot + ")";
+                cap = std::string(T("Continue ")) + pl + " (" + worlds[0].slot + ")";
             } else if (!worlds.empty()) {
-                cap = std::string(T("Saved co-op worlds (", "Сохранённые кооп-миры (")) +
+                cap = std::string(T("Saved co-op worlds (")) +
                       std::to_string(worlds.size()) + ")";
             } else {
-                cap = std::string(T("Return to Game0 (now ", "Вернуться в Game0 (сейчас ")) + cur_slot + ")";
+                cap = std::string(T("Return to Game0 (now ")) + cur_slot + ")";
             }
             text(D.saves_btn, cap);
         }
     }
-    text(D.me_line, std::string(T("Your name: ", "Ваше имя: ")) + A.name());
+    text(D.me_line, std::string(T("Your name: ")) + A.name());
     auto games = A.lan_games ? A.lan_games() : std::vector<LanGame>{};
     // BUG-0183: only the first three answers were listed; with more hosts on the network (lab lanes,
     // a LAN party) the others could not be joined from the list. "More >" shows the next three.
@@ -2214,14 +2203,14 @@ static void refresh_connect()
     if (!pages || g_lan_first >= (int)games.size() || g_lan_first < 0)
         g_lan_first = 0;
     if (games.empty())
-        text(D.lan_hdr, T("Games on your network: searching...", "Игры в вашей сети: поиск..."));
+        text(D.lan_hdr, T("Games on your network: searching..."));
     else if (pages) {
         char b[160];
-        snprintf(b, sizeof b, T("Games on your network: %d-%d of %d (click to join)", "Игры в сети: %d-%d из %d (нажмите, чтобы войти)"),
+        snprintf(b, sizeof b, T("Games on your network: %d-%d of %d (click to join)"),
                  g_lan_first + 1, std::min(g_lan_first + 3, (int)games.size()), (int)games.size());
         text(D.lan_hdr, b);
     } else
-        text(D.lan_hdr, T("Games on your network (click to join):", "Игры в вашей сети (нажмите, чтобы войти):"));
+        text(D.lan_hdr, T("Games on your network (click to join):"));
     show(D.lan_more, pages && scanning);
     if (D.addr_edit)
         sui::set_edit_password(D.addr_edit, mask_ip_now()); // BUG-1692: keep join address edit synced with mask_ip_now()
@@ -2234,7 +2223,7 @@ static void refresh_connect()
             std::string info = localize_lan_info(g.info);
             char b[280];
             snprintf(b, sizeof b, "%s%s  -  %s  -  %d/%d  -  %s",
-                     g.locked ? T("[Locked] ", "[Пароль] ") : "",
+                     g.locked ? T("[Locked] ") : "",
                      g.name.c_str(), info.c_str(), g.players, g.max_players, shown.c_str());
             text(D.lan_rows[i], b);
             D.lan_addr[i] = g.address;
@@ -2256,11 +2245,11 @@ static void refresh_connect()
     if (!recs.empty()) {
         if (rec_pages) {
             char b[160];
-            snprintf(b, sizeof b, T("Recent servers: %d-%d of %d (click to fill)", "Недавние серверы: %d-%d из %d (нажмите)"),
+            snprintf(b, sizeof b, T("Recent servers: %d-%d of %d (click to fill)"),
                      g_rec_first + 1, std::min(g_rec_first + rec_per_page, (int)recs.size()), (int)recs.size());
             text(D.rec_hdr, b);
         } else {
-            text(D.rec_hdr, T("Recent servers (click to fill address):", "Недавние серверы (нажмите, чтобы подставить):"));
+            text(D.rec_hdr, T("Recent servers (click to fill address):"));
         }
     }
     for (int i = 0; i < 3; i++) {
@@ -2279,17 +2268,14 @@ static void refresh_connect()
     bool port_ok = !D.port_edit || parse_port_strict(raw_port, parsed_port);
     if (D.host_lan_note) {
         if (!port_ok) {
-            text(D.host_lan_note, T("Enter a valid UDP port (1-65535).",
-                                    "Введите корректный UDP-порт (1-65535)."));
+            text(D.host_lan_note, T("Enter a valid UDP port (1-65535)."));
             color(D.host_lan_note, kRed);
         } else if (parsed_port != net::kDefaultPort) {
             text(D.host_lan_note,
-                 T("Custom port: friends connect via IP:port (LAN scan covers 47810-47829).",
-                   "Свой порт: вход по IP:порт (автопоиск LAN сканирует 47810-47829)."));
+                 T("Custom port: friends connect via IP:port (LAN scan covers 47810-47829)."));
             color(D.host_lan_note, kYellow);
         } else {
-            text(D.host_lan_note, T("Friends on your network find your game in their list.",
-                                    "Друзья в вашей сети увидят игру в списке."));
+            text(D.host_lan_note, T("Friends on your network find your game in their list."));
             color(D.host_lan_note, kDim);
         }
     }
@@ -2359,15 +2345,15 @@ static void refresh_lobby()
         if (caption_width(sline) + 30.f > 680.f) {
             std::string host_pfx = std::string(i18n::tr("Hosting on UDP port")) + " ";
             if (sline.rfind(host_pfx, 0) == 0)
-                sline.replace(0, host_pfx.size(), T("Host UDP ", "Сервер UDP "));
+                sline.replace(0, host_pfx.size(), T("Host UDP "));
             else if (sline.rfind("Hosting on UDP port ", 0) == 0)
-                sline.replace(0, 20, T("Host UDP ", "Сервер UDP "));
+                sline.replace(0, 20, T("Host UDP "));
             std::string pl_tok = std::string(" ") + i18n::tr("players");
             size_t pl = sline.find(pl_tok);
             if (pl != std::string::npos && caption_width(sline) + 30.f > 680.f)
-                sline.replace(pl, pl_tok.size(), T(" pl.", " игр."));
+                sline.replace(pl, pl_tok.size(), T(" pl."));
             else if ((pl = sline.find(" players")) != std::string::npos && caption_width(sline) + 30.f > 680.f)
-                sline.replace(pl, 8, T(" pl.", " игр."));
+                sline.replace(pl, 8, T(" pl."));
             static const char kRuAutoFull[] = " (\xD0\xB0\xD0\xB2\xD1\x82\xD0\xBE\xD1\x81\xD0\xBE\xD1\x85\xD1\x80\xD0\xB0\xD0\xBD\xD0\xB5\xD0\xBD\xD0\xB8\xD0\xB5)";
             size_t as = sline.find(kRuAutoFull);
             if (as != std::string::npos && caption_width(sline) + 30.f > 680.f)
@@ -2393,9 +2379,9 @@ static void refresh_lobby()
         const auto& p = rows[i];
         std::string n = p.name;
         if (p.host)
-            n += p.me ? T(" (host, you)", " (хост, вы)") : T(" (host)", " (хост)");
+            n += p.me ? T(" (host, you)") : T(" (host)");
         else if (p.me)
-            n += T(" (you)", " (вы)");
+            n += T(" (you)");
         text(D.row_name[i], n);
         color(D.row_name[i], p.me ? kGold : kWhite);
         // the player's colour (F2 of 0.7.12 assigns it): a swatch in that colour, "-" while it has none
@@ -2411,8 +2397,8 @@ static void refresh_lobby()
             }
         }
         text(D.row_stage[i], p.stage);
-        text(D.row_ping[i], p.me ? "" : (p.ping_ms >= 0 ? std::to_string(p.ping_ms) + T(" ms", " мс") : "?"));
-        text(D.row_ready[i], p.ready ? T("ready", "готов") : "-");
+        text(D.row_ping[i], p.me ? "" : (p.ping_ms >= 0 ? std::to_string(p.ping_ms) + T(" ms") : "?"));
+        text(D.row_ready[i], p.ready ? T("ready") : "-");
         color(D.row_ready[i], p.ready ? kGreen : kDim);
     }
     show(D.color_btn, own_row >= 0 && A.color_next);
@@ -2420,10 +2406,8 @@ static void refresh_lobby()
     int share_why = share_blocked();
     if (wl.empty() && g_status.empty() && share_why) // BUG-0597: a host alone can play now
         wl = share_why == 1 && rows.size() <= 1
-                 ? T("Start or load a game now: friends can join any time",
-                     "Начните или загрузите игру: друзья войдут когда угодно")
-             : share_why == 2 ? T("Nobody has joined yet: friends who join get your world by themselves",
-                                  "Пока никто не вошёл: друзья получат ваш мир сами")
+                 ? T("Start or load a game now: friends can join any time")
+             : share_why == 2 ? T("Nobody has joined yet: friends who join get your world by themselves")
                               : "";
     // BUG-1852: clamp D.world to 680 px so vote banners never wrap onto 2 lines and overlap D.address or chat.
     std::string wtxt = wl.empty() ? g_status : wl;
@@ -2441,21 +2425,21 @@ static void refresh_lobby()
     if (A.creation && A.creation(ck, cname, cown)) {
         if (one && ck != 2)
             cown = 0;
-        cl = ck == 1 ? T("My cell: ", "Моя клетка: ") : ck == 2 ? T("My ship: ", "Мой корабль: ") : T("My creature: ", "Моё существо: ");
+        cl = ck == 1 ? T("My cell: ") : ck == 2 ? T("My ship: ") : T("My creature: ");
         bool me_host = A.role() == 1;
         if (!cname.empty())
             cl += cname;
         else // BUG-0598: say whose it is
-            cl += ck == 2 ? T("your empire's ship", "корабль вашей империи")
-                  : me_host ? T("your world's species", "вид вашего мира") : T("the host's species", "вид хоста");
+            cl += ck == 2 ? T("your empire's ship")
+                  : me_host ? T("your world's species") : T("the host's species");
         if (one && ck != 2)
-            cl += T(" (the host evolves it for everybody)", " (хост развивает его для всех)");
+            cl += T(" (the host evolves it for everybody)");
         else if (ck == 1 && cown > 0 && A.creation_premades && A.creation_premades()) // BUG-1476
-            cl += std::string(T("  (game cells: ", "  (клетки игры: ")) + std::to_string(cown) + ")";
+            cl += std::string(T("  (game cells: ")) + std::to_string(cown) + ")";
         else if (ck != 2 && cown > 0)
-            cl += std::string(T("  (in My Creations: ", "  (своих: ")) + std::to_string(cown) + ")";
+            cl += std::string(T("  (in My Creations: ")) + std::to_string(cown) + ")";
         else if (ck != 2 && !me_host) { // no arrows: how to get a choice
-            cl += T(" (make one in an editor to pick it)", " (создайте своё в редакторе)");
+            cl += T(" (make one in an editor to pick it)");
             hint = true;
         }
         // BUG-2021 / Discord #help (leandrocrl): warn Guest in Lobby (kMenu) ONLY when Host's current stage
@@ -2488,28 +2472,28 @@ static void refresh_lobby()
     // Creature) the row showed the Tribe / Civ hint "Select your units to give them to a partner"
     bool giving = A.give && !gto.empty() && (cl.empty() || space) && (!gwhat.empty() || !g_give_hint_fix);
     if (space && gn < 0) // BUG-1943: an unavailable gift is different from an empty cargo hold.
-        cl = std::string(T("Partner", "Партнёр")) + ": " + gto;
+        cl = std::string(T("Partner")) + ": " + gto;
     else if (space) // the ship can't be changed in flight: the row is for the cargo
-        cl = gn ? std::string(T("Spice in cargo: ", "Специи в трюме: ")) + std::to_string(gn)
-                : T("No spice in cargo to give", "В трюме нет специи");
+        cl = gn ? std::string(T("Spice in cargo: ")) + std::to_string(gn)
+                : T("No spice in cargo to give");
     else if (giving) {
-        const char* w = gwhat == "city" ? T("the city whose menu you opened", "город, меню которого открыто")
-                        : gwhat == "vehicle" ? T("selected vehicles: ", "выбрано машин: ")
-                                             : T("selected tribe members: ", "выбрано жителей: ");
+        const char* w = gwhat == "city" ? T("the city whose menu you opened")
+                        : gwhat == "vehicle" ? T("selected vehicles: ")
+                                             : T("selected tribe members: ");
         cl = gn ? std::string(w) + (gwhat == "city" ? "" : std::to_string(gn))
-                : T("Select your units to give them to a partner", "Выделите свои юниты, чтобы отдать напарнику");
+                : T("Select your units to give them to a partner");
     }
     bool roles = giving && gn == 0 && A.civ_role && A.mode && A.mode() == 0x1654C04 && !civ_rivals_on; // Civ Together only
     int role_cd = (roles && A.civ_role_cooldown) ? A.civ_role_cooldown() : 0;
     if (roles) {
         int r = A.civ_role();
-        const char* rn[4] = {T("none (governor role - pick)", "нет (выберите)"),
-                             T("military (stronger vehicles)", "военная (сильнее машины)"),
-                             T("economic (trade earns more)", "торговая (выгоднее торговля)"),
-                             T("religious (faster conversion)", "религия (быстрее обращение)")};
-        cl = std::string(T("My role: ", "Роль губернатора: ")) + rn[r & 3];
+        const char* rn[4] = {T("none (governor role - pick)"),
+                             T("military (stronger vehicles)"),
+                             T("economic (trade earns more)"),
+                             T("religious (faster conversion)")};
+        cl = std::string(T("My role: ")) + rn[r & 3];
         if (role_cd > 0)
-            cl += std::string(" (") + std::to_string(role_cd) + T(" s)", " с)");
+            cl += std::string(" (") + std::to_string(role_cd) + T(" s)");
     }
     if (!up_row.empty() && !roles) { // no role row here (no partner to give to): the creature row keeps its place
         cl.swap(up_row);
@@ -2517,7 +2501,7 @@ static void refresh_lobby()
     }
     const bool warn_up = g_creation_starter_warn && up_row.empty() && !giving && !roles;
     if (warn_up) {
-        std::string tag = T(" [high tier: blocked at start]", " [высокий уровень: заблокируется на старте]");
+        std::string tag = T(" [high tier: blocked at start]");
         up_row = (!tag.empty() && tag.front() == ' ') ? tag.substr(1) : tag;
     }
     const bool two_rows = !up_row.empty();
@@ -2545,17 +2529,17 @@ static void refresh_lobby()
     text(D.creation, cl);
     color(D.creation, (g_creation_starter_warn && !giving && !roles) ? kOrange : kGold);
     show(D.give_btn, giving && gn > 0);
-    std::string give_prefix = T("Give to ", "Отдать ");
+    std::string give_prefix = T("Give to ");
     if (space) {
         char prefix[96];
         int count = g_cargo_amount_fix && gn > 0 ? std::min(gn, kSpiceGiftLimit) : kSpiceGiftLimit;
-        snprintf(prefix, sizeof prefix, T("Give %d to ", "Дать %d: "), count);
+        snprintf(prefix, sizeof prefix, T("Give %d to "), count);
         give_prefix = prefix;
     }
     std::string give_cap = give_prefix + gto;
     std::string jto;
     bool jump = A.jump && A.jump(jto);
-    std::string jump_cap = std::string(T("Jump to ", "К звезде: ")) + jto;
+    std::string jump_cap = std::string(T("Jump to ")) + jto;
     // BUG-1050 / BUG-1654: in 3-4p Space show ">" target picker for Jump even when cargo spice == 0.
     bool multi_choices = A.give_choices && A.give_choices() > 1;
     bool pick_give = giving && gn > 0 && multi_choices;
@@ -2580,7 +2564,7 @@ static void refresh_lobby()
         float right_lim = (giving && gn > 0) ? r_give.x1 : (pick_space ? r_next.x1 : 720.f);
         float jx2 = std::min(r_jump.x2, right_lim - 5.f);
         if (g_give_clamp_fix && jx2 - need(jump_cap, 115.f) < kJumpMinX1) // BUG-1518
-            jump_cap = cut_caption(T("Jump to ", "К звезде: "), jto, jx2 - kJumpMinX1);
+            jump_cap = cut_caption(T("Jump to "), jto, jx2 - kJumpMinX1);
         r_jump = Rect{jx2 - need(jump_cap, 115.f), 430, jx2, 460};
     }
     place(D.give_next, r_next);
@@ -2630,9 +2614,9 @@ static void refresh_lobby()
     bool host = A.role() == 1;
     int offer = A.evolve_offer && !one ? A.evolve_offer() : 0; // BUG-0516: the host evolves now, this guest may follow
     if (offer > 0)
-        text(D.ready_btn, T("Evolve now", "Эволюция"));
+        text(D.ready_btn, T("Evolve now"));
     else
-        text(D.ready_btn, A.ready() ? T("Not ready", "Не готов") : T("I'm ready", "Я готов"));
+        text(D.ready_btn, A.ready() ? T("Not ready") : T("I'm ready"));
     std::string adv_join_title;
     bool vote_now = A.vote_active && A.vote_active();
     bool can_start = vote_now && host && A.can_start_vote_now && A.can_start_vote_now();
@@ -2658,13 +2642,13 @@ static void refresh_lobby()
     const float sy1 = g_compact_footer ? 504.f : 510.f, sy2 = g_compact_footer ? 534.f : 550.f;
     bool sw_vote = vote_now && A.vote_is_superweapon && A.vote_is_superweapon();
     if (vote_now) {
-        std::string reject_cap = sw_vote ? T("Veto", "Вето") : T("Not yet", "Не сейчас");
+        std::string reject_cap = sw_vote ? T("Veto") : T("Not yet");
         if (can_start) {
             // BUG-2018: size the 4-button vote row dynamically from measured caption widths so RU/HU/ES never clip.
-            std::string ready_cap = (offer > 0) ? std::string(T("Evolve now", "Эволюция"))
-                                                : std::string(A.ready() ? T("Not ready", "Не готов") : T("I'm ready", "Я готов"));
-            std::string start_cap = T("Start now", "Начать сейчас");
-            std::string leave_cap = host ? T("Close session", "Закрыть сессию") : T("Leave", "Выйти");
+            std::string ready_cap = (offer > 0) ? std::string(T("Evolve now"))
+                                                : std::string(A.ready() ? T("Not ready") : T("I'm ready"));
+            std::string start_cap = T("Start now");
+            std::string leave_cap = host ? T("Close session") : T("Leave");
             constexpr float kRowX1 = 40.f, kRowX2 = 720.f, kGap = 8.f;
             constexpr float kAvail = (kRowX2 - kRowX1) - 3.f * kGap; // 656 px
             float w[4] = {
@@ -2713,17 +2697,17 @@ static void refresh_lobby()
                                   : ShareBtnMode::SendWorld;
     std::string share_cap;
     if (guest_join_adv) {
-        share_cap = T("Join Adventure", "В приключение");
+        share_cap = T("Join Adventure");
     } else if (vote_now) {
-        share_cap = T("Start now", "Начать сейчас");
+        share_cap = T("Start now");
     } else if (can_resume) {
         float share_room = show_more ? (442.f - 260.f) : (480.f - 260.f);
-        share_cap = cut_caption(T("Continue ", "Продолжить "), resume, share_room);
+        share_cap = cut_caption(T("Continue "), resume, share_room);
     } else {
-        share_cap = T("Send my world", "Отправить мир");
+        share_cap = T("Send my world");
     }
     text(D.share_btn, share_cap);
-    text(D.leave_btn, host ? T("Close session", "Закрыть сессию") : T("Leave", "Выйти"));
+    text(D.leave_btn, host ? T("Close session") : T("Leave"));
     std::string vm_label;
     bool show_vm = host && rivals::enabled() && A.vote_next_stage_mode && A.vote_next_stage_mode(vm_label);
     bool round = host && A.report_round && A.report_round();
@@ -2744,8 +2728,8 @@ static void refresh_lobby()
         const bool in_space = A.mode && A.mode() == modes::kSpace;
         show(D.lineage_btn, !in_space && !asked && lb >= 0);
         if (lb >= 0) {
-            text(D.lineage_btn, lb ? T("[x] My old cells as wild species", "[x] Мои старые клетки как дикие виды")
-                                   : T("[ ] My old cells as wild species", "[ ] Мои старые клетки как дикие виды"));
+            text(D.lineage_btn, lb ? T("[x] My old cells as wild species")
+                                   : T("[ ] My old cells as wild species"));
         }
     }
     enable(D.ask_btn, !round);
@@ -2769,7 +2753,7 @@ static void refresh_lobby()
             set_btn_rect(D.civ_send_btn, {450, vy1, sx2, vy2});
             if (show_civ_next)
                 set_btn_rect(D.civ_send_next, {680, vy1, 720, vy2});
-            std::string pfx = T("Send $500 to ", "Отпр. $500: ");
+            std::string pfx = T("Send $500 to ");
             std::string scap = pfx + send_to;
             float max_w = sx2 - 450.f;
             if (caption_width(scap) + 48.f > max_w)
@@ -2778,8 +2762,7 @@ static void refresh_lobby()
         }
     }
     std::string rl = host ? (A.report_line ? A.report_line() : "")
-                   : asked ? T("Sent: zip with logs, summary, screenshots, crash files (paths masked)",
-                               "Отправится .zip: логи, сводка, снимки, сбои (пути скрыты)")
+                   : asked ? T("Sent: zip with logs, summary, screenshots, crash files (paths masked)")
                            : rq;
     if (round)
         text(D.rline, rl);
@@ -2803,11 +2786,11 @@ static void refresh_lobby()
                    settings::get((settings::Id)i) != active_setting_default(i, rivals_base);
     char sb[80];
     if (changed && g_layout_fix) // BUG-0904: the long caption wrapped out of the button; the page marks them with *
-        snprintf(sb, sizeof sb, T("Settings (%d)", "Настройки (%d)"), changed);
+        snprintf(sb, sizeof sb, T("Settings (%d)"), changed);
     else if (changed)
-        snprintf(sb, sizeof sb, T("Settings (%d changed)", "Настройки (изменено: %d)"), changed);
+        snprintf(sb, sizeof sb, T("Settings (%d changed)"), changed);
     else
-        snprintf(sb, sizeof sb, "%s", T("Settings", "Настройки"));
+        snprintf(sb, sizeof sb, "%s", T("Settings"));
     text(D.settings_btn, sb);
 }
 
@@ -2900,7 +2883,7 @@ static std::vector<DdOption> setting_options(int id)
         int cur = A.frame_target ? A.frame_target() : 0;
         for (int i = 0; i < skdisp::kFpsPresetCount && i < Dialog::kDropdownMax; i++) {
             int p = skdisp::kFpsPresets[i];
-            std::string lb = p == 0 ? T("Auto", "Авто") : std::to_string(p) + T(" fps", " к/с");
+            std::string lb = p == 0 ? T("Auto") : std::to_string(p) + T(" fps");
             opts.push_back({p, lb, p == cur});
         }
         return opts;
@@ -2908,7 +2891,7 @@ static std::vector<DdOption> setting_options(int id)
     if (id == kLocalFov) {
         int cur = A.fov_step ? A.fov_step() : 0;
         for (int s = 0; s <= 6 && s < Dialog::kDropdownMax; s++) {
-            std::string lb = s == 0 ? T("Default", "Обычный") : "+" + std::to_string(s * 3) + "\xC2\xB0";
+            std::string lb = s == 0 ? T("Default") : "+" + std::to_string(s * 3) + "\xC2\xB0";
             opts.push_back({s, lb, s == cur});
         }
         return opts;
@@ -2916,7 +2899,7 @@ static std::vector<DdOption> setting_options(int id)
     if (id == kLocalLang) {
         static const i18n::Lang kLangs[5] = {i18n::Lang::En, i18n::Lang::Ru, i18n::Lang::Hu, i18n::Lang::Es, i18n::Lang::Zh};
         int cur = i18n::is_auto() ? 0 : ((int)i18n::lang() + 1);
-        opts.push_back({0, T("Auto", "Авто"), cur == 0});
+        opts.push_back({0, T("Auto"), cur == 0});
         for (int i = 0; i < 5; i++)
             opts.push_back({i + 1, i18n::lang_display(kLangs[i]), cur == i + 1});
         return opts;
@@ -2957,8 +2940,8 @@ static void apply_set_value(int id, int nv)
     if (id == kLocalFps) {
         if (A.set_frame_target)
             nv = A.set_frame_target(nv);
-        g_set_line = std::string(T("Frame rate cap: ", "Ограничение FPS: ")) +
-                     (nv == 0 ? T("Auto", "Авто") : std::to_string(nv) + T(" fps", " к/с"));
+        g_set_line = std::string(T("Frame rate cap: ")) +
+                     (nv == 0 ? T("Auto") : std::to_string(nv) + T(" fps"));
         g_set_line_color = kGreen;
         trace::line("ui", "display.frame_target -> %d", nv);
         g_dirty = true;
@@ -2966,8 +2949,8 @@ static void apply_set_value(int id, int nv)
     }
     if (id == kLocalBorderless) {
         bool nv_b = A.set_borderless ? A.set_borderless(nv != 0) : (nv != 0);
-        g_set_line = std::string(T("Borderless window: ", "Окно без рамки: ")) +
-                     (nv_b ? T("On", "Вкл") : T("Off", "Выкл"));
+        g_set_line = std::string(T("Borderless window: ")) +
+                     (nv_b ? T("On") : T("Off"));
         g_set_line_color = kGreen;
         trace::line("ui", "display.borderless -> %d", nv_b ? 1 : 0);
         g_dirty = true;
@@ -2978,8 +2961,8 @@ static void apply_set_value(int id, int nv)
             nv = A.set_fov_step(nv);
         else if (A.cycle_fov)
             nv = A.cycle_fov();
-        g_set_line = std::string(T("Third-person FOV: ", "Обзор от 3-го лица: ")) +
-                     (nv == 0 ? T("Default", "Обычный") : "+" + std::to_string(nv * 3) + "\xC2\xB0");
+        g_set_line = std::string(T("Third-person FOV: ")) +
+                     (nv == 0 ? T("Default") : "+" + std::to_string(nv * 3) + "\xC2\xB0");
         g_set_line_color = kGreen;
         trace::line("ui", "display.fov -> %d", nv);
         g_dirty = true;
@@ -2987,8 +2970,8 @@ static void apply_set_value(int id, int nv)
     }
     if (id == kLocalHideIp) {
         set_hide_ip(nv != 0);
-        g_set_line = std::string(T("Hide IP (streamer mode): ", "Скрывать IP (режим стримера): ")) +
-                     (g_hide_ip ? T("On", "Вкл") : T("Off", "Выкл"));
+        g_set_line = std::string(T("Hide IP (streamer mode): ")) +
+                     (g_hide_ip ? T("On") : T("Off"));
         g_set_line_color = kGreen;
         trace::line("ui", "display.hide_ip -> %d", g_hide_ip ? 1 : 0);
         g_dirty = true;
@@ -2999,8 +2982,8 @@ static void apply_set_value(int id, int nv)
         int idx = std::max(0, std::min(5, nv));
         set_lang(kOrder[idx]);
         save_str("ui", "lang", kOrder[idx]);
-        g_set_line = std::string(T("Language: ", "Язык интерфейса: ")) +
-                     (i18n::is_auto() ? std::string(T("Auto", "Авто")) + " (" + i18n::lang_display(i18n::lang()) + ")"
+        g_set_line = std::string(T("Language: ")) +
+                     (i18n::is_auto() ? std::string(T("Auto")) + " (" + i18n::lang_display(i18n::lang()) + ")"
                                       : std::string(i18n::lang_display(i18n::lang())));
         g_set_line_color = kGreen;
         trace::line("ui", "display.lang -> %s", kOrder[idx]);
@@ -3011,10 +2994,10 @@ static void apply_set_value(int id, int nv)
     std::string why;
     auto r = set_refusal(id, nv);
     if (r != settings::Refusal::None || !settings::set((settings::Id)id, nv, false, &why)) {
-        g_set_line = r == settings::Refusal::Guest ? T("Only the host changes the settings", "Настройки меняет только хост")
+        g_set_line = r == settings::Refusal::Guest ? T("Only the host changes the settings")
                      : r == settings::Refusal::SessionStarted
-                         ? T("Locked: a session setting changes only before the start", "Закрыто: меняется только в меню галактики до старта")
-                         : std::string(T("Not changed: ", "Не изменено: ")) + why;
+                         ? T("Locked: a session setting changes only before the start")
+                         : std::string(T("Not changed: ")) + why;
         g_set_line_color = kRed;
     } else {
         g_set_line = std::string(i18n::setting_label(d.key, d.label)) + ": " + value_label(id, nv);
@@ -3129,7 +3112,7 @@ static void open_worlds_dropdown(Win anchor, const std::vector<SavedWorld>& worl
     D.dd_game0_idx = -1;
     if (add_g0) {
         D.dd_game0_idx = nw;
-        labels.push_back(T("My own galaxy (Game0)", "Моя галактика (Game0)"));
+        labels.push_back(T("My own galaxy (Game0)"));
     }
     Rect br = sui::area(anchor);
     float pad = i18n::lang() == i18n::Lang::En ? 68.f : 78.f;
@@ -3190,11 +3173,11 @@ static void do_dropdown_pick(int idx)
         std::string said;
         if (idx == g0_idx && A.return_to_game0) {
             bool ok = A.return_to_game0(said);
-            set_status(ok ? T("Switched galaxy menu back to Game0", "Галактика переключена обратно на Game0") : said,
+            set_status(ok ? T("Switched galaxy menu back to Game0") : said,
                        ok ? kGreen : kRed, 8);
         } else if (!picked.slot.empty() && A.resume_pick) {
             bool ok = A.resume_pick(picked.slot, picked.planet, said);
-            set_status(ok ? std::string(T("Loading ", "Загружается ")) + picked.planet + "..." : said,
+            set_status(ok ? std::string(T("Loading ")) + picked.planet + "..." : said,
                        ok ? kYellow : kRed, 8);
         }
         g_dirty = true;
@@ -3226,8 +3209,8 @@ static void do_set_click(int row)
         bool riv_stage = !masked && setting_stage_is_rivals(id);
         if (masked || riv_stage) {
             close_dropdown();
-            g_set_line = masked ? T("Disabled during an active Rivals stage", "Отключено на активном этапе в режиме Соперников")
-                                : T("Disabled in Rivals mode", "Отключено в режиме Соперников");
+            g_set_line = masked ? T("Disabled during an active Rivals stage")
+                                : T("Disabled in Rivals mode");
             g_set_line_color = kDim;
             g_dirty = true;
             return;
@@ -3271,12 +3254,9 @@ static void refresh_settings()
         g_set_first = (pages - 1) * kSetRows;
     bool guest = A.role() == 2, started = settings::started();
     const bool rivals_base = active_base_is_rivals();
-    std::string note = guest ? T("The host decides these settings: you see them here.",
-                                 "Эти настройки выбирает хост, здесь они видны вам.")
-                       : started ? T("Live settings change now; the others are locked in play.",
-                                     "«На лету» меняются в игре, остальные - до старта.")
-                                 : T("Click to change. Live settings can change in play too.",
-                                     "Нажмите для смены. «На лету» меняются и в игре.");
+    std::string note = guest ? T("The host decides these settings: you see them here.")
+                       : started ? T("Live settings change now; the others are locked in play.")
+                                 : T("Click to change. Live settings can change in play too.");
     if (text_width(note) > 680.f)
         note = cut_caption("", note, 680.f + 18.f);
     text(D.set_note, note);
@@ -3322,7 +3302,7 @@ static void refresh_settings()
         if (box_changed)
             fit(D.set_label[i], c);
         if (id == kLocalHdr) {
-            text(D.set_label[i], T("Display (this PC)", "Экран и интерфейс (этот ПК)"));
+            text(D.set_label[i], T("Display (this PC)"));
             color(D.set_label[i], kGold);
             continue;
         }
@@ -3335,33 +3315,33 @@ static void refresh_settings()
             std::string bcap;
             if (id == kLocalFps) {
                 int fps = A.frame_target ? A.frame_target() : 0;
-                text(D.set_label[i], std::string(T("Frame rate cap", "Ограничение FPS")) + (fps ? " *" : ""));
+                text(D.set_label[i], std::string(T("Frame rate cap")) + (fps ? " *" : ""));
                 color(D.set_label[i], fps ? kYellow : kWhite);
-                bcap = fps == 0 ? T("Auto", "Авто") : std::to_string(fps) + T(" fps", " к/с");
+                bcap = fps == 0 ? T("Auto") : std::to_string(fps) + T(" fps");
             } else if (id == kLocalBorderless) {
                 bool bl = A.borderless ? A.borderless() : false;
-                text(D.set_label[i], std::string(T("Borderless window", "Окно без рамки")) + (bl ? " *" : ""));
+                text(D.set_label[i], std::string(T("Borderless window")) + (bl ? " *" : ""));
                 color(D.set_label[i], bl ? kYellow : kWhite);
-                bcap = bl ? T("On", "Вкл") : T("Off", "Выкл");
+                bcap = bl ? T("On") : T("Off");
             } else if (id == kLocalFov) {
                 int st = A.fov_step ? A.fov_step() : 0;
-                text(D.set_label[i], std::string(T("Third-person FOV", "Обзор от 3-го лица")) + (st ? " *" : ""));
+                text(D.set_label[i], std::string(T("Third-person FOV")) + (st ? " *" : ""));
                 color(D.set_label[i], st ? kYellow : kWhite);
-                bcap = st == 0 ? T("Default", "Обычный") : "+" + std::to_string(st * 3) + "\xC2\xB0";
+                bcap = st == 0 ? T("Default") : "+" + std::to_string(st * 3) + "\xC2\xB0";
             } else if (id == kLocalHideIp) {
-                text(D.set_label[i], std::string(T("Hide IP (streamer mode)", "Скрывать IP (режим стримера)")) + (g_hide_ip ? " *" : ""));
+                text(D.set_label[i], std::string(T("Hide IP (streamer mode)")) + (g_hide_ip ? " *" : ""));
                 color(D.set_label[i], g_hide_ip ? kYellow : kWhite);
-                bcap = g_hide_ip ? T("On", "Вкл") : T("Off", "Выкл");
+                bcap = g_hide_ip ? T("On") : T("Off");
             } else {
                 bool custom = !i18n::is_auto();
-                text(D.set_label[i], std::string(T("Language", "Язык интерфейса")) + (custom ? " *" : ""));
+                text(D.set_label[i], std::string(T("Language")) + (custom ? " *" : ""));
                 color(D.set_label[i], custom ? kYellow : kWhite);
-                bcap = i18n::is_auto() ? std::string(T("Auto", "Авто")) : std::string(i18n::lang_display(i18n::lang()));
+                bcap = i18n::is_auto() ? std::string(T("Auto")) : std::string(i18n::lang_display(i18n::lang()));
             }
             text(D.set_btn[i], bcap);
             fit_set_btn(i, bcap);
             enable(D.set_btn[i], true);
-            text(D.set_tag[i], T("local", "локально"));
+            text(D.set_tag[i], T("local"));
             color(D.set_tag[i], kGreen);
             continue;
         }
@@ -3385,15 +3365,14 @@ static void refresh_settings()
         enable(D.set_btn[i], !off_riv && r == settings::Refusal::None);
         bool live = settings::is_live((settings::Id)id);
         bool locked = (!live || (id == settings::kSharedDna && settings::get(settings::kSharedDna) == 2)) && started; // (a guest too: the host's started flag)
-        text(D.set_tag[i], off_riv ? T("off (Rivals)", "выкл. (Соперн.)")
-                           : locked ? T("locked", "закрыто")
-                           : live   ? T("live", "на лету")
-                                    : T("session", "до старта"));
+        text(D.set_tag[i], off_riv ? T("off (Rivals)")
+                           : locked ? T("locked")
+                           : live   ? T("live")
+                                    : T("session"));
         color(D.set_tag[i], off_riv ? kDim : locked ? kRed : live ? kGreen : kDim);
     }
     text(D.set_line, !g_set_line.empty() ? g_set_line
-                     : T("* differs from the default. Live: the host can change it in play.",
-                         "* отличается от стандарта. На лету: хост меняет и в игре."));
+                     : T("* differs from the default. Live: the host can change it in play."));
     color(D.set_line, !g_set_line.empty() ? g_set_line_color : kDim);
     show(D.set_prev, pages > 1);
     show(D.set_next, pages > 1);
@@ -3459,7 +3438,7 @@ static void refresh_space()
         }
     }
     if (rows.empty())
-        text(D.space_text[0], T("Nothing here yet", "Пока ничего"));
+        text(D.space_text[0], T("Nothing here yet"));
     show(D.space_text[0], true);
     show(D.space_prev, pages > 1);
     show(D.space_next, pages > 1);
@@ -3479,9 +3458,8 @@ static void refresh_rivals()
         int cur = civ_rivals::my_capital_specialty();
         const char* cur_en = civ_rivals_logic::civ_specialty_name(cur);
         const char* cur_ru = civ_rivals_logic::civ_specialty_name_ru(cur);
-        const char* cur_lbl = cur_en[0] ? T(cur_en, cur_ru) : T("None", "Нет");
-        std::string hdr = std::string(T("Starting Specialty (before 2nd city): ",
-                                        "Стартовая специализация (до 2-го города): ")) +
+        const char* cur_lbl = cur_en[0] ? T(cur_en, cur_ru) : T("None");
+        std::string hdr = std::string(T("Starting Specialty (before 2nd city): ")) +
                           cur_lbl;
         std::vector<rivals::UiRow> top;
         top.push_back({hdr, "", nullptr, kGold});
@@ -3498,7 +3476,7 @@ static void refresh_rivals()
         for (int sp = 0; sp <= 2; sp++) {
             bool active_sp = (cur == sp);
             top.push_back({T(kSpecEn[sp], kSpecRu[sp]),
-                           active_sp ? "" : T("Choose", "Выбрать"),
+                           active_sp ? "" : T("Choose"),
                            active_sp ? std::function<void()>(nullptr) : std::function<void()>([sp] {
                                std::string err = civ_rivals::request_spec_pick(sp);
                                if (!err.empty())
@@ -3517,24 +3495,22 @@ static void refresh_rivals()
                            : m == modes::kCreature ? history::kCreature
                                                    : -1;
         if (cur_st > history::kCell) {
-            rows.push_back({T("Starting Path (Mid-Game)", "Начальный путь (с середины игры)"), "", nullptr, kGold});
+            rows.push_back({T("Starting Path (Mid-Game)"), "", nullptr, kGold});
             if (cur_st == history::kSpace) {
                 bool any_unlocked = false;
                 for (int st = 0; st < 4; st++)
                     any_unlocked |= !history::stage_pick_locked(st);
                 const uint32_t sp = history::guest_card(history::kSpace);
-                std::string label = std::string(T("Space Philosophy: ", "Философия в Космосе: ")) +
+                std::string label = std::string(T("Space Philosophy: ")) +
                                     T(history::card_label(history::kSpace, sp, false),
                                       history::card_label(history::kSpace, sp, true)) +
-                                    (any_unlocked ? "" : T(" (locked)", " (закрыто)"));
-                rows.push_back({label, any_unlocked ? T("Next >", "Далее >") : "",
+                                    (any_unlocked ? "" : T(" (locked)"));
+                rows.push_back({label, any_unlocked ? T("Next >") : "",
                                 any_unlocked ? std::function<void()>([] { history::cycle_philosophy(); }) : nullptr,
                                 any_unlocked ? kWhite : kDim,
                                 any_unlocked
-                                    ? T("One-time Space philosophy preset for missed prior stages (locks once chosen).",
-                                        "Одноразовый выбор философии Космоса за пропущенные этапы (фиксируется после выбора).")
-                                    : T("Locked: your Space philosophy has already been chosen or earned.",
-                                        "Закрыто: ваша философия в Космосе уже выбрана или заработана.")});
+                                    ? T("One-time Space philosophy preset for missed prior stages (locks once chosen).")
+                                    : T("Locked: your Space philosophy has already been chosen or earned.")});
             }
             static const char* const kStageEn[4] = {"Cell", "Creature", "Tribe", "Civ"};
             static const char* const kStageRu[4] = {"Клетка", "Существо", "Племя", "Цивилизация"};
@@ -3543,16 +3519,14 @@ static void refresh_rivals()
                 const uint32_t c = history::guest_card(st);
                 std::string label = std::string(T(kStageEn[st], kStageRu[st])) + ": " +
                                     T(history::card_label(st, c, false), history::card_label(st, c, true)) +
-                                    (locked ? T(" (locked)", " (закрыто)") : "");
-                rows.push_back({label, locked ? "" : T("Change", "Сменить"),
+                                    (locked ? T(" (locked)") : "");
+                rows.push_back({label, locked ? "" : T("Change"),
                                 locked ? std::function<void()>(nullptr)
                                        : std::function<void()>([st] { history::cycle_stage_card(st); }),
                                 kDim,
                                 locked
-                                    ? T("Locked: this stage's consequence card was already earned or picked once.",
-                                        "Закрыто: карточка последствий этого этапа уже получена или выбрана.")
-                                    : T("Pick this missed stage's consequence card (one-time choice).",
-                                        "Выберите карточку последствий за пропущенный этап (одноразовый выбор).")});
+                                    ? T("Locked: this stage's consequence card was already earned or picked once.")
+                                    : T("Pick this missed stage's consequence card (one-time choice).")});
             }
         }
     }
@@ -3569,8 +3543,8 @@ static void refresh_rivals()
     if (g_rivals_first >= n)
         g_rivals_first = (pages - 1) * kRivalsRows;
     bool in_stage = rivals::valid_stage(rivals::current_stage());
-    text(D.rivals_title, in_stage ? T("Race, Relations & Chronicle", "Гонка, отношения и хроника")
-                                  : T("Rivals Stage Modes", "Режимы этапов: Соперники"));
+    text(D.rivals_title, in_stage ? T("Race, Relations & Chronicle")
+                                  : T("Rivals Stage Modes"));
     for (int i = 0; i < kRivalsRows; i++) {
         int k = g_rivals_first + i;
         bool have = k < n;
@@ -3610,7 +3584,7 @@ static void refresh_rivals()
         }
     }
     if (rows.empty())
-        text(D.rivals_text[0], T("Nothing here yet", "Пока ничего"));
+        text(D.rivals_text[0], T("Nothing here yet"));
     show(D.rivals_text[0], true);
     show(D.rivals_prev, pages > 1);
     show(D.rivals_next, pages > 1);
@@ -3693,7 +3667,7 @@ static void pause_menu_tick()
         place(mine, r);
         if (g_pause_lang_rev != g_lang_rev + 1) {
             g_pause_lang_rev = g_lang_rev + 1;
-            sui::set_caption(mine, T("Report a problem", "Сообщить об ошибке"));
+            sui::set_caption(mine, T("Report a problem"));
         }
         return;
     }
@@ -3703,7 +3677,7 @@ static void pause_menu_tick()
             like = b;
     if (!like)
         like = btns.front();
-    Win b = sui::button_like(nullptr, like, r, T("Report a problem", "Сообщить об ошибке"));
+    Win b = sui::button_like(nullptr, like, r, T("Report a problem"));
     if (!b)
         return;
     sui::set_ids(b, kIdPauseReport, kIdPauseReport);
@@ -3758,66 +3732,61 @@ static void apply_test_nudges()
 static std::string tooltip_for(const std::string& name)
 {
     if (name == "nameok")
-        return T("Save your display name and continue", "Сохранить имя и продолжить");
+        return T("Save your display name and continue");
     if (name == "rename")
-        return T("Change the name other players see", "Изменить имя, которое видят игроки");
+        return T("Change the name other players see");
     if (name == "gohost")
-        return T("Host a co-op session in your world", "Создать совместную игру в своём мире");
+        return T("Host a co-op session in your world");
     if (name == "gojoin")
-        return T("Join a friend's co-op session", "Подключиться к совместной игре друга");
+        return T("Join a friend's co-op session");
     if (name == "back")
-        return T("Return to Host or Join", "Вернуться к выбору: создать или войти");
+        return T("Return to Host or Join");
     if (name == "host")
-        return T("Start hosting on this UDP port", "Открыть сервер на этом UDP-порту");
+        return T("Start hosting on this UDP port");
     if (name == "hostpweye")
-        return T("Show or hide the session password", "Показать или скрыть пароль сессии");
+        return T("Show or hide the session password");
     if (name == "join")
-        return T("Connect to the host address", "Подключиться по указанному адресу");
+        return T("Connect to the host address");
     if (name == "joinpweye")
-        return T("Show or hide the server password", "Показать или скрыть пароль сервера");
+        return T("Show or hide the server password");
     if (name == "lanmore")
-        return T("Show more games found on your network", "Показать другие игры в локальной сети");
+        return T("Show more games found on your network");
     if (name == "recmore")
-        return T("Show more recently joined servers", "Показать другие недавние серверы");
+        return T("Show more recently joined servers");
     if (name == "lan0" || name == "lan1" || name == "lan2")
-        return T("Click to join this game on your network", "Нажмите, чтобы войти в эту сетевую игру");
+        return T("Click to join this game on your network");
     if (name == "rec0" || name == "rec1" || name == "rec2")
-        return T("Click to fill the host address field", "Нажмите, чтобы подставить адрес хоста");
+        return T("Click to fill the host address field");
     if (name == "update")
-        return T("Download and install the new SporeCoop version", "Скачать и установить новую версию SporeCoop");
+        return T("Download and install the new SporeCoop version");
     if (name == "report")
-        return T("Save a zip with logs and diagnostics for bug reports", "Сохранить архив с логами для отчёта об ошибке");
+        return T("Save a zip with logs and diagnostics for bug reports");
     if (name == "settings")
-        return T("View or change session rules and display options", "Правила сессии и настройки экрана");
+        return T("View or change session rules and display options");
     if (name == "ready")
-        return T("Mark yourself ready for stage transitions and votes", "Отметить готовность к переходам и голосованиям");
+        return T("Mark yourself ready for stage transitions and votes");
     if (name == "share") {
         switch (g_share_mode) {
         case ShareBtnMode::JoinAdventure:
-            return T("Launch and join the host's active Galactic Adventure",
-                     "Запустить и присоединиться к активному приключению хоста");
+            return T("Launch and join the host's active Galactic Adventure");
         case ShareBtnMode::StartNow:
-            return T("Start the pending evolution or stage transition now",
-                     "Запустить ожидающую эволюцию или переход этапа сейчас");
+            return T("Start the pending evolution or stage transition now");
         case ShareBtnMode::ContinueWorld:
-            return T("Load and resume your last co-op world",
-                     "Загрузить и продолжить ваш последний кооп-мир");
+            return T("Load and resume your last co-op world");
         default:
-            return T("Send your current world save to all joined players",
-                     "Отправить сохранение мира всем игрокам");
+            return T("Send your current world save to all joined players");
         }
     }
     if (name == "leave")
-        return T("Close this session or disconnect from the host", "Закрыть сессию или отключиться от хоста");
+        return T("Close this session or disconnect from the host");
     if (name == "askreports")
-        return T("Ask all joined players to send their problem reports", "Попросить всех игроков прислать отчёты");
+        return T("Ask all joined players to send their problem reports");
     if (name == "send")
-        return T("Send your chat message to everyone in the session", "Отправить сообщение в чат всем игрокам");
+        return T("Send your chat message to everyone in the session");
     if (name == "space")
-        return T("Open the Space stage co-op status and actions", "Открыть окно совместного этапа Космос");
+        return T("Open the Space stage co-op status and actions");
     if (name == "rivals")
-        return T("Open Rivals mode settings, race progress, relations, and influence",
-                 "Открыть настройки режима Соперники, прогресс гонки, отношения и влияние");
+        return T("Open Rivals mode settings, race progress, relations, and influence");
     if (is_rivals_tip(name) && g_rivals_page) {
         // BUG-1694: whole-row localized tooltips for ALL Rivals rows for both Host and Guest
         int row = atoi(name.c_str() + 4);
@@ -3825,30 +3794,24 @@ static std::string tooltip_for(const std::string& name)
             return D.rivals_tip[row];
     }
     if (name == "votemode")
-        return T("Toggle Together or Rivals mode for the next stage",
-                 "Переключить режим Вместе или Соперники для следующего этапа");
+        return T("Toggle Together or Rivals mode for the next stage");
     if (name == "votereject") {
         bool sw_vote = A.vote_is_superweapon && A.vote_is_superweapon();
-        return sw_vote ? T("Veto and cancel this superweapon vote immediately",
-                           "Наложить вето и немедленно отменить запуск супероружия")
-                       : T("Vote Not yet (marks you not ready and notifies the lobby)",
-                           "Проголосовать «Не сейчас» (снимает готовность и уведомляет лобби)");
+        return sw_vote ? T("Veto and cancel this superweapon vote immediately")
+                       : T("Vote Not yet (marks you not ready and notifies the lobby)");
     }
     if (name == "civsend")
-        return T("Send $500 from your own Civilization wallet to this partner",
-                 "Отправить $500 из вашего кошелька Цивилизации этому напарнику");
+        return T("Send $500 from your own Civilization wallet to this partner");
     if (name == "civsendnext")
-        return T("Pick another partner to send $500 to", "Выбрать другого напарника для отправки $500");
+        return T("Pick another partner to send $500 to");
     if (name == "colour")
-        return T("Pick your next player colour", "Выбрать следующий цвет игрока");
+        return T("Pick your next player colour");
     auto starter_warn_tip = []() -> std::string {
         char tb[320];
-        const char* outf = g_creation_warn_outfit ? T(", outfit parts", ", детали одежды") : "";
+        const char* outf = g_creation_warn_outfit ? T(", outfit parts") : "";
         snprintf(tb, sizeof tb,
                  T("Starter-tier warning: this creation exceeds starting limits (DNA cost %d, ability lv %d%s) "
-                   "and will be blocked when the world starts. Pick a starter creature or the host's species.",
-                   "Предупреждение уровня: существо превышает стартовый лимит (стоимость ДНК %d, ур. навыка %d%s) "
-                   "и будет заблокировано при старте мира. Выберите стартовое существо или вид хоста."),
+                   "and will be blocked when the world starts. Pick a starter creature or the host's species."),
                  g_creation_warn_cost, g_creation_warn_abil, outf);
         return tb;
     };
@@ -3867,15 +3830,14 @@ static std::string tooltip_for(const std::string& name)
             if (rcd > 0) {
                 char tb[128];
                 snprintf(tb, sizeof tb,
-                         T("Governor role change on cooldown (%d s remaining)",
-                           "Смена роли губернатора на перезарядке (осталось %d с)"),
+                         T("Governor role change on cooldown (%d s remaining)"),
                          rcd);
                 return tb;
             }
         }
         if (g_row_creation && g_creation_starter_warn)
             return starter_warn_tip();
-        return T("Choose a different creation or role", "Выбрать другое творение или роль");
+        return T("Choose a different creation or role");
     }
     if (name == "cupprev" || name == "cupnext") {
         if (A.creation_locked_reason) {
@@ -3883,52 +3845,47 @@ static std::string tooltip_for(const std::string& name)
             if (!why.empty())
                 return why;
         }
-        return T("Choose a different creature from My Creations", "Выбрать другое существо из Моих творений");
+        return T("Choose a different creature from My Creations");
     }
     if (name == "give")
-        return T("Transfer the selected units or spice to this partner", "Передать выбранные юниты или специю напарнику");
+        return T("Transfer the selected units or spice to this partner");
     if (name == "givenext")
-        return T("Pick another partner for Give or Jump to", "Выбрать другого напарника для передачи или перелёта");
+        return T("Pick another partner for Give or Jump to");
     if (name == "jump")
-        return T("Fly to your partner's star system", "Перелететь в звёздную систему напарника");
+        return T("Fly to your partner's star system");
     if (name == "rsend")
-        return T("Pack and send your logs (.zip) to the host's report", "Собрать и отправить архив (.zip) с логами в отчёт хоста");
+        return T("Pack and send your logs (.zip) to the host's report");
     if (name == "rnosend")
-        return T("Decline sending your report this time", "Не отправлять ваш отчёт в этот раз");
+        return T("Decline sending your report this time");
     if (name == "setback" || name == "sback" || name == "rback")
-        return T("Return to the co-op lobby", "Вернуться в лобби кооператива");
+        return T("Return to the co-op lobby");
     if (name == "close")
-        return T("Close the co-op window (press F9 to reopen)", "Закрыть окно кооператива (F9 - открыть снова)");
+        return T("Close the co-op window (press F9 to reopen)");
     // BUG-1575, BUG-1584: detailed multi-line localized hover tooltips on every Settings row (label, value button, tag)
     if (is_setting_tip(name)) {
         int row = atoi(name.c_str() + 3);
         int id = row >= 0 && row < kSetRows ? D.set_id[row] : -1;
         std::string title, scope, help;
         if (id == kLocalFps) {
-            title = T("Frame rate cap", "Ограничение FPS");
-            scope = T("local", "локально");
-            help = T("Cap the game's frame rate (60-240 FPS) to reduce stutter, GPU heat, and physics quirks. Auto uses Spore's default cap. Saved on this PC only.",
-                     "Ограничивает частоту кадров игры (60-240 FPS), снижая нагрев видеокарты, фризы и проблемы физики. Авто: стандартное ограничение Spore. Сохраняется локально.");
+            title = T("Frame rate cap");
+            scope = T("local");
+            help = T("Cap the game's frame rate (60-240 FPS) to reduce stutter, GPU heat, and physics quirks. Auto uses Spore's default cap. Saved on this PC only.");
         } else if (id == kLocalBorderless) {
-            title = T("Borderless window", "Окно без рамки");
-            scope = T("local", "локально");
-            help = T("On: stretches Spore into a borderless fullscreen window for instant Alt-Tab without minimizing or flicker. Off: normal game display mode. Local to this PC.",
-                     "Вкл: запускает Spore в окне без рамки на весь экран для мгновенного Alt-Tab без сворачивания и мерцаний. Выкл: стандартный режим окна игры. Только для этого ПК.");
+            title = T("Borderless window");
+            scope = T("local");
+            help = T("On: stretches Spore into a borderless fullscreen window for instant Alt-Tab without minimizing or flicker. Off: normal game display mode. Local to this PC.");
         } else if (id == kLocalFov) {
-            title = T("Third-person FOV", "Обзор от 3-го лица");
-            scope = T("local", "локально");
-            help = T("Widens the 3rd-person camera field of view (+3 to +18 deg) in Creature and Galactic Adventures stages. Default keeps Spore's original camera angle. Local to this PC.",
-                     "Увеличивает угол обзора камеры от 3-го лица (+3..+18°) на этапах Существо и Приключения. Обычный: стандартный угол камеры Spore. Применяется только на этом ПК.");
+            title = T("Third-person FOV");
+            scope = T("local");
+            help = T("Widens the 3rd-person camera field of view (+3 to +18 deg) in Creature and Galactic Adventures stages. Default keeps Spore's original camera angle. Local to this PC.");
         } else if (id == kLocalHideIp) {
-            title = T("Hide IP (streamer mode)", "Скрывать IP (режим стримера)");
-            scope = T("local", "локально");
-            help = T("On: hides IP addresses as ***.***.***.*** in the lobby, join list, and during vote popups (ideal for streams and recordings). Off: shows real IP addresses.",
-                     "Вкл: скрывает IP-адреса в виде ***.***.***.*** в лобби, списке серверов и при автооткрытии голосований (удобно для стримов и записей). Выкл: показываются реальные IP.");
+            title = T("Hide IP (streamer mode)");
+            scope = T("local");
+            help = T("On: hides IP addresses as ***.***.***.*** in the lobby, join list, and during vote popups (ideal for streams and recordings). Off: shows real IP addresses.");
         } else if (id == kLocalLang) {
-            title = T("Language", "Язык интерфейса");
-            scope = T("local", "локально");
-            help = T("Switch the SporeCoop interface language between Auto (system language), English, Russian, Hungarian, Spanish, and Chinese. Saved in coop.ini.",
-                     "Переключает язык интерфейса SporeCoop: Авто (язык системы), English, Русский, Magyar, Español или Китайский. Выбор сохраняется в coop.ini и применяется сразу.");
+            title = T("Language");
+            scope = T("local");
+            help = T("Switch the SporeCoop interface language between Auto (system language), English, Russian, Hungarian, Spanish, and Chinese. Saved in coop.ini.");
         } else if (id >= 0 && id < settings::kCount) {
             const auto& d = settings::kDefs[id];
             bool live = settings::is_live((settings::Id)id);
@@ -3936,10 +3893,10 @@ static std::string tooltip_for(const std::string& name)
             bool masked = setting_masked_by_rivals(id);
             bool riv_stage = !masked && setting_stage_is_rivals(id);
             title = i18n::setting_label(d.key, d.label);
-            scope = (masked || riv_stage) ? T("off in Rivals", "выкл. в Соперниках")
-                    : locked ? T("locked", "закрыто")
-                    : live   ? T("live", "на лету")
-                             : T("session", "до старта");
+            scope = (masked || riv_stage) ? T("off in Rivals")
+                    : locked ? T("locked")
+                    : live   ? T("live")
+                             : T("session");
             if (i18n::lang() == i18n::Lang::En && !strcmp(d.key, "all.shared_dna"))
                 help = "own wallet: shared evolution bar, each player spends only their own DNA in the editor; "
                        "shared: one DNA pool for the party; own progress: separate evolution bar and wallet per player "
@@ -3949,13 +3906,11 @@ static std::string tooltip_for(const std::string& name)
             if (masked || riv_stage) {
                 if (!help.empty())
                     help += "\n";
-                help += masked ? T("Disabled in Rivals mode (always Off during an active Rivals stage).",
-                                   "Отключено в режиме Соперников (всегда Выкл на активном этапе Соперников).")
-                               : T("Off in Rivals stages (your value is kept if switched back to Together).",
-                                   "Выкл. на этапах Соперников (значение сохранится при возврате в режим Вместе).");
+                help += masked ? T("Disabled in Rivals mode (always Off during an active Rivals stage).")
+                               : T("Off in Rivals stages (your value is kept if switched back to Together).");
                 std::string kept = value_label(id, settings::get((settings::Id)id));
                 char kb[160];
-                snprintf(kb, sizeof kb, T("Kept for Together: %s", "Сохранено для Вместе: %s"), kept.c_str());
+                snprintf(kb, sizeof kb, T("Kept for Together: %s"), kept.c_str());
                 help += "\n";
                 help += kb;
             }
@@ -4193,7 +4148,7 @@ static void refresh_static_labels()
         return;
     // Update static button/header labels on live language switch (BUG-1575) and widen Report button (BUG-1579:
     // +72 px accounts for Spore's 46 px pill borders + Cyrillic glyph width so "Сообщить об ошибке" never clips).
-    std::string rcap = T("Report a problem", "Сообщить об ошибке");
+    std::string rcap = T("Report a problem");
     text(D.report_btn, rcap);
     if (D.report_btn) {
         float want_w = i18n::lang() == i18n::Lang::En
@@ -4214,39 +4169,39 @@ static void refresh_static_labels()
             }
         }
     }
-    text(D.settings_btn, T("Settings", "Настройки"));
-    text(D.space_btn, T("Space >", "Космос >"));
-    text(D.rivals_btn, T("Rivals >", "Соперники >"));
-    text(D.send_btn, T("Send", "Отправить"));
-    text(D.ask_btn, T("Ask the players for their reports", "Попросить у игроков их отчёты"));
-    text(D.rsend, T("Send", "Отправить"));
-    text(D.rnosend, T("Don't send", "Отказаться"));
-    text(D.set_title, T("Session settings", "Настройки сессии"));
-    text(D.set_back, T("< Lobby", "< Лобби"));
-    text(D.space_title, T("Your galaxy together", "Галактика вместе"));
-    text(D.space_back, T("< Lobby", "< Лобби"));
-    text(D.rivals_title, T("Rivals & Race", "Соперники и гонка"));
-    text(D.rivals_back, T("< Lobby", "< Лобби"));
-    text(D.stage_hdr, T("Stage", "Этап"));
-    text(D.back_btn, T("< Back", "< Назад"));
-    text(D.lan_more, T("More >", "Ещё >"));
-    text(D.rec_more, T("More >", "Ещё >"));
-    text(D.name_ok, T("Continue", "Далее"));
-    text(D.host_btn, T("Host", "Создать"));
-    text(D.host_pw_lbl, T("Password", "Пароль"));
-    text(D.join_btn, T("Join", "Подключиться"));
-    text(D.join_pw_lbl, T("Password", "Пароль"));
+    text(D.settings_btn, T("Settings"));
+    text(D.space_btn, T("Space >"));
+    text(D.rivals_btn, T("Rivals >"));
+    text(D.send_btn, T("Send"));
+    text(D.ask_btn, T("Ask the players for their reports"));
+    text(D.rsend, T("Send"));
+    text(D.rnosend, T("Don't send"));
+    text(D.set_title, T("Session settings"));
+    text(D.set_back, T("< Lobby"));
+    text(D.space_title, T("Your galaxy together"));
+    text(D.space_back, T("< Lobby"));
+    text(D.rivals_title, T("Rivals & Race"));
+    text(D.rivals_back, T("< Lobby"));
+    text(D.stage_hdr, T("Stage"));
+    text(D.back_btn, T("< Back"));
+    text(D.lan_more, T("More >"));
+    text(D.rec_more, T("More >"));
+    text(D.name_ok, T("Continue"));
+    text(D.host_btn, T("Host"));
+    text(D.host_pw_lbl, T("Password"));
+    text(D.join_btn, T("Join"));
+    text(D.join_pw_lbl, T("Password"));
     if (auto it = g_named.find("rename"); it != g_named.end())
-        text(it->second, T("Change name", "Сменить имя"));
+        text(it->second, T("Change name"));
     if (auto it = g_named.find("gohost"); it != g_named.end())
-        text(it->second, T("Host a game", "Создать игру"));
+        text(it->second, T("Host a game"));
     if (auto it = g_named.find("gojoin"); it != g_named.end())
-        text(it->second, T("Join a game", "Подключиться к игре"));
+        text(it->second, T("Join a game"));
     for (const auto& sl : D.static_labels)
         if (sl.w && sl.text_fn)
             text(sl.w, sl.text_fn());
     if (g_menu_btn && in_menu())
-        sui::set_caption(g_menu_btn, T("Co-op", "Кооператив"));
+        sui::set_caption(g_menu_btn, T("Co-op"));
 }
 
 static void refresh()
@@ -4357,10 +4312,10 @@ static void refresh()
         show(D.rivals_btn, show_rbtn);
         if (show_rbtn) {
             bool in_rivals_stage = rivals::valid_stage(rivals::current_stage()) && rivals::active_in_stage();
-            std::string rcap = in_rivals_stage ? T("Race >", "Гонка >") : T("Rivals >", "Соперники >");
+            std::string rcap = in_rivals_stage ? T("Race >") : T("Rivals >");
             text(D.rivals_btn, rcap);
             if (show_sbtn) {
-                std::string scap = T("Space >", "Космос >");
+                std::string scap = T("Space >");
                 float pad = i18n::lang() == i18n::Lang::En ? 60.f : 68.f;
                 float sw = std::max(116.f, std::min(144.f, std::round(caption_width(scap) + pad)));
                 float rw = std::max(128.f, std::min(172.f, std::round(caption_width(rcap) + pad)));
@@ -4381,12 +4336,12 @@ static void refresh()
         show(D.chat_up, false);
         show(D.chat_down, false);
     }
-    text(D.subtitle, lobby && g_space_page ? T("CO-OP: SPACE", "КООПЕРАТИВ: КОСМОС")
-                     : rpage               ? T("CO-OP: RIVALS", "КООПЕРАТИВ: СОПЕРНИКИ")
-                     : sett                ? T("CO-OP: SETTINGS", "КООПЕРАТИВ: НАСТРОЙКИ")
-                     : lobby && show_sbtn && rivals_on && i18n::lang() != i18n::Lang::En ? T("LOBBY", "ЛОББИ")
-                     : lobby               ? T("CO-OP LOBBY", "ЛОББИ КООПЕРАТИВА")
-                                           : T("CO-OP", "КООПЕРАТИВ"));
+    text(D.subtitle, lobby && g_space_page ? T("CO-OP: SPACE")
+                     : rpage               ? T("CO-OP: RIVALS")
+                     : sett                ? T("CO-OP: SETTINGS")
+                     : lobby && show_sbtn && rivals_on && i18n::lang() != i18n::Lang::En ? T("LOBBY")
+                     : lobby               ? T("CO-OP LOBBY")
+                                           : T("CO-OP"));
     if (A.version_line)
         text(D.version, format_footer_version(A.version_line()));
     if (A.lan_scan)

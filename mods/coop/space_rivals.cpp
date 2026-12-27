@@ -849,8 +849,7 @@ static bool SK_THISCALL h_OnUseTool(void* mgr, void* tool, const float* aim_pos,
             if (now - last_gc_notice > 2.0) {
                 last_gc_notice = now;
                 spaceext::notice(spaceext::tr(
-                    "Only the host can declare war, break alliances, or use Galactic Code superweapons in Together mode",
-                    "Только хозяин может объявлять войну, разрывать союзы и применять супероружие Галактического кодекса в режиме «Вместе»"));
+                    "Only the host can declare war, break alliances, or use Galactic Code superweapons in Together mode"));
             }
             return false;
         }
@@ -2212,7 +2211,7 @@ static void drain_pending_colony_losses_task(void*)
             F<uint32_t>(st, 0x4C) = kRelinquishedTechLevel;
         removed_any = true;
         spaceext::notice(spaceext::name_of(loss.winner_id) +
-                         spaceext::tr(" captured your colony in ", " захватил(а) вашу колонию в системе ") +
+                         spaceext::tr(" captured your colony in ") +
                          (sname.empty() ? std::to_string(loss.star_id) : sname));
         if (H && M)
             H->log(M, SK_INFO, "space_rivals: removed War-captured colony star %u planet %08X (winner=%u)",
@@ -2635,9 +2634,9 @@ static void drain_away_ops_task(void*)
                 ename = "NPC";
             std::string notice = st.hostile
                                      ? (spaceext::name_of(st.actor) +
-                                        spaceext::tr(" turned ", " настроил(а) ") + ename +
-                                        spaceext::tr(" against you!", " против вас!"))
-                                     : (spaceext::tr("Smoothed over relations with ", "Отношения улучшены: ") + ename);
+                                        spaceext::tr(" turned ") + ename +
+                                        spaceext::tr(" against you!"))
+                                     : (spaceext::tr("Smoothed over relations with ") + ename);
             apply_local_npc_shift(st.pol, st.hostile, notice);
         }
     }

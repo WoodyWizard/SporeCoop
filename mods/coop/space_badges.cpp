@@ -397,7 +397,7 @@ static bool apply(const Badges& b, uint32_t e, const char* from)
     H->log(M, SK_INFO, "badges: own badges back from %s: %u badges (%u earned), rank %d -> %d (BUG-0786)", from,
            (unsigned)b.badge.size(), (unsigned)std::count_if(b.badge.begin(), b.badge.end(), [](auto& x) { return x.second == 1; }),
            r0, rank());
-    spaceext::notice(spaceext::tr("Your badges and rank are back.", "Ваши значки и звание восстановлены."));
+    spaceext::notice(spaceext::tr("Your badges and rank are back."));
     return true;
 }
 

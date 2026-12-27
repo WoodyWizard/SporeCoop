@@ -1951,10 +1951,9 @@ static void apply_guest_perspective(bool force_sweep = false)
             const char* sp_nm = i18n::tr(civ_specialty_name(sp), civ_specialty_name_ru(sp));
             char nb[220];
             snprintf(nb, sizeof nb, "%s: %s. %s",
-                     i18n::tr("Starting specialty", "Стартовая специализация"),
-                     sp_nm[0] ? sp_nm : i18n::tr("Unknown", "Неизвестно"),
-                     i18n::tr("Choose Military / Religious / Economic in F9 -> Rivals (before 2nd city)",
-                              "Выбрать Военную / Религиозную / Торговую можно в F9 -> Соперники (до 2-го города)"));
+                     i18n::tr("Starting specialty"),
+                     sp_nm[0] ? sp_nm : i18n::tr("Unknown"),
+                     i18n::tr("Choose Military / Religious / Economic in F9 -> Rivals (before 2nd city)"));
             C.feed(nb);
         }
     }
@@ -2563,7 +2562,7 @@ void notify_buy_city_blocked(void* city)
     if (city && (is_player_capital(city) || is_reserved_city(city)))
         C.feed(i18n::tr("Rival capitals cannot be bought out"));
     else
-        C.feed(i18n::tr("Cannot buy out a rival city without War", "Нельзя выкупить город соперника без войны"));
+        C.feed(i18n::tr("Cannot buy out a rival city without War"));
 }
 
 static void notify_sw_capital_protected(int launcher_pid = -1)
@@ -2660,8 +2659,7 @@ void on_rel_apply(uint32_t polA, uint32_t polB, uint32_t event_id, float /*value
                     std::string nm = C.sess->name_of((uint8_t)pa);
                     char buf[220];
                     snprintf(buf, sizeof buf,
-                             i18n::tr("Rivals: you are Allied with %s. Break the alliance (F9 -> Rivals) before attacking.",
-                                      "Соперники: вы союзники с %s. Сначала разорвите союз (F9 -> Соперники)."),
+                             i18n::tr("Rivals: you are Allied with %s. Break the alliance (F9 -> Rivals) before attacking."),
                              nm.c_str());
                     C.feed(buf);
                 }
@@ -2699,7 +2697,7 @@ void on_rel_apply(uint32_t polA, uint32_t polB, uint32_t event_id, float /*value
         if (C.sess) {
             char b[180];
             snprintf(b, sizeof b,
-                     i18n::tr("%s gifted %.0f Sporebucks to %s", "%s подарил(а) %.0f спорлингов игроку %s"),
+                     i18n::tr("%s gifted %.0f Sporebucks to %s"),
                      C.sess->name_of(0).c_str(), amt, C.sess->name_of((uint8_t)target_pid).c_str());
             notify_pair(0, (uint8_t)target_pid, b);
         }
@@ -3890,8 +3888,7 @@ static void SK_CDECL h_CivCommAction(const uint32_t* action_id_ptr, void* speake
             double now = now_s();
             if (C.feed && now - g_last_together_comm_notice >= 3.0) {
                 g_last_together_comm_notice = now;
-                C.feed(i18n::tr("Diplomacy is controlled by the Host in Together mode.",
-                                "В совместном режиме дипломатией управляет хост."));
+                C.feed(i18n::tr("Diplomacy is controlled by the Host in Together mode."));
             }
             close_comm_screen_ui();
             return;
@@ -5347,13 +5344,11 @@ void notify_attack_blocked(uint8_t actor_pid, void* target)
     char buf[220];
     if (rel == rivals::Relation::Ally) {
         snprintf(buf, sizeof buf,
-                 i18n::tr("Rivals: you are Allied with %s. Break the alliance (F9 -> Rivals) before attacking.",
-                          "Соперники: вы союзники с %s. Сначала разорвите союз (F9 -> Соперники)."),
+                 i18n::tr("Rivals: you are Allied with %s. Break the alliance (F9 -> Rivals) before attacking."),
                  nm.c_str());
     } else {
         snprintf(buf, sizeof buf,
-                 i18n::tr("Rivals: you are Neutral with %s. Declare war (F9 -> Rivals) to attack.",
-                          "Соперники: вы в нейтралитете с %s. Объявите войну (F9 -> Соперники), чтобы атаковать."),
+                 i18n::tr("Rivals: you are Neutral with %s. Declare war (F9 -> Rivals) to attack."),
                  nm.c_str());
     }
     C.feed(buf);
@@ -5474,8 +5469,7 @@ bool block_superweapon(uint8_t attacker_pid, int sw_type, const float* target)
         // RTS-14: local feed notice only (never global C.notice broadcast to all players);
         // host_superweapon_request sends targeted MSG_NOTICE to remote guest callers separately.
         if (attacker_pid == my_id() && C.feed)
-            C.feed(i18n::tr("Superweapons cannot target a rival's capital!",
-                            "Супероружие нельзя применять по столице соперника!"));
+            C.feed(i18n::tr("Superweapons cannot target a rival's capital!"));
         if (H && M)
             H->log(M, SK_INFO,
                    "civ_rivals: blocked superweapon type=%d by player %u targeting player %u's capital (BUG-1549/RTS-06)",
@@ -5534,7 +5528,7 @@ void on_city_captured(void* city, uint32_t new_pol)
             g_capture_toast_at[tkey] = now;
             if (C.feed && C.sess) {
                 char b[160];
-                snprintf(b, sizeof b, i18n::tr("%s captured a city", "%s захватил(а) город"),
+                snprintf(b, sizeof b, i18n::tr("%s captured a city"),
                          C.sess->name_of((uint8_t)new_pid).c_str());
                 C.feed(b);
             }
@@ -5632,10 +5626,10 @@ static std::string host_apply_gift(uint8_t from, const GiftMsg& g)
     if (C.sess) {
         char b[180];
         snprintf(b, sizeof b,
-                 i18n::tr("%s sent %.0f %s to ally %s", "%s отправил(а) %.0f (%s) союзнику %s"),
+                 i18n::tr("%s sent %.0f %s to ally %s"),
                  C.sess->name_of(from).c_str(), g.amount,
-                 g.kind == GiftKind::Spice ? i18n::tr("spice value", "пряность")
-                                           : i18n::tr("Sporebucks", "спорлингов"),
+                 g.kind == GiftKind::Spice ? i18n::tr("spice value")
+                                           : i18n::tr("Sporebucks"),
                  C.sess->name_of(g.target_pid).c_str());
         notify_pair(from, g.target_pid, b);
     }
@@ -5702,16 +5696,12 @@ static std::string host_apply_spec_pick(uint8_t pid, int target_spec)
     double elapsed = (g_takeover_at[pid] >= 0.0) ? std::max(0.0, now_s() - g_takeover_at[pid]) : 0.0;
     if (!can_pick_starting_specialty(true, (int)cs.size(), target_spec, already, elapsed, g_extra_spec_vehs[pid])) {
         if (already)
-            return i18n::tr("Starting specialty can only be changed once per Civ match",
-                            "Стартовую специализацию можно сменить только один раз за этап Цивилизации");
+            return i18n::tr("Starting specialty can only be changed once per Civ match");
         if (cs.size() != 1)
-            return i18n::tr("Cannot change starting specialty after capturing another city",
-                            "Нельзя сменить стартовую специализацию после захвата второго города");
+            return i18n::tr("Cannot change starting specialty after capturing another city");
         if (elapsed > kStartingSpecPickWindow)
-            return i18n::tr("Starting specialty window (120 s) has expired",
-                            "Окно смены стартовой специализации (120 с) истекло");
-        return i18n::tr("Cannot change starting specialty after buying extra vehicles",
-                        "Нельзя сменить стартовую специализацию после покупки техники");
+            return i18n::tr("Starting specialty window (120 s) has expired");
+        return i18n::tr("Cannot change starting specialty after buying extra vehicles");
     }
     int old_spec = skg::readable(cs[0], civ::kCitySpecialty + 4) ? F<int>(cs[0], civ::kCitySpecialty) : -1;
     apply_city_specialty(cs[0], gc, target_spec);
@@ -5736,7 +5726,7 @@ static std::string host_apply_spec_pick(uint8_t pid, int target_spec)
     if (C.notice && C.sess) {
         char b[160];
         snprintf(b, sizeof b, "%s: %s (%s)", C.sess->name_of(pid).c_str(),
-                 i18n::tr("starting specialty", "стартовая специализация"),
+                 i18n::tr("starting specialty"),
                  i18n::tr(civ_specialty_name(target_spec), civ_specialty_name_ru(target_spec)));
         C.notice(b);
     }
@@ -5758,10 +5748,8 @@ std::string request_spec_pick(int target_spec)
     if (!can_pick_my_specialty()) {
         uint8_t me = my_id();
         if (me < kMaxPlayers && g_spec_picked_once[me])
-            return i18n::tr("Starting specialty can only be changed once per Civ match",
-                            "Стартовую специализацию можно сменить только один раз за этап Цивилизации");
-        return i18n::tr("Cannot change starting specialty after capturing another city",
-                        "Нельзя сменить стартовую специализацию после захвата второго города");
+            return i18n::tr("Starting specialty can only be changed once per Civ match");
+        return i18n::tr("Cannot change starting specialty after capturing another city");
     }
     net::Writer w;
     write_spec_pick(w, {(uint8_t)target_spec});
@@ -5870,7 +5858,7 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
             if (C.sess) {
                 char b[180];
                 snprintf(b, sizeof b,
-                         i18n::tr("%s gifted %.0f Sporebucks to %s", "%s подарил(а) %.0f спорлингов игроку %s"),
+                         i18n::tr("%s gifted %.0f Sporebucks to %s"),
                          C.sess->name_of(from).c_str(), dg.amount, C.sess->name_of(dg.target_pid).c_str());
                 notify_pair(from, dg.target_pid, b);
             }
@@ -6037,7 +6025,7 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
                     sp = F<int>(cs[0], civ::kCitySpecialty);
                 const char* sp_nm = valid_native_specialty(sp)
                                         ? i18n::tr(civ_specialty_name(sp), civ_specialty_name_ru(sp))
-                                        : i18n::tr("NPC", "ИИ");
+                                        : i18n::tr("NPC");
                 char label[96];
                 if (col && col[0])
                     snprintf(label, sizeof label, "%s %s", col, sp_nm);
@@ -6047,20 +6035,19 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
                 auto kind = (civlogic::NpcAlertKind)alert.kind;
                 if (kind == civlogic::NpcAlertKind::WarDeclared)
                     snprintf(msg, sizeof msg,
-                             i18n::tr("%s nation declared war on you!", "Нация %s объявила вам войну!"), label);
+                             i18n::tr("%s nation declared war on you!"), label);
                 else if (kind == civlogic::NpcAlertKind::Peace)
                     snprintf(msg, sizeof msg,
-                             i18n::tr("%s nation made peace with you", "Нация %s заключила с вами мир"), label);
+                             i18n::tr("%s nation made peace with you"), label);
                 else if (kind == civlogic::NpcAlertKind::Allied)
                     snprintf(msg, sizeof msg,
-                             i18n::tr("%s nation is now your Ally!", "Нация %s стала вашим союзником!"), label);
+                             i18n::tr("%s nation is now your Ally!"), label);
                 else if (kind == civlogic::NpcAlertKind::Hostile)
                     snprintf(msg, sizeof msg,
-                             i18n::tr("%s nation is hostile toward you", "Нация %s враждебно настроена к вам"), label);
+                             i18n::tr("%s nation is hostile toward you"), label);
                 else
                     snprintf(msg, sizeof msg,
-                             i18n::tr("Incoming diplomatic message from %s nation",
-                                      "Входящее дипломатическое сообщение от нации %s"),
+                             i18n::tr("Incoming diplomatic message from %s nation"),
                              label);
                 C.feed(msg);
             }
@@ -6346,9 +6333,8 @@ static std::vector<rivals::UiRow> hook_extra_ui_rows()
         int cur = my_capital_specialty();
         const char* cur_en = civ_specialty_name(cur);
         const char* cur_ru = civ_specialty_name_ru(cur);
-        const char* cur_lbl = cur_en[0] ? i18n::tr(cur_en, cur_ru) : i18n::tr("None", "Нет");
-        std::string hdr = std::string(i18n::tr("Starting Specialty (one-time, before 2nd city): ",
-                                               "Стартовая специализация (1 раз, до 2-го города): ")) +
+        const char* cur_lbl = cur_en[0] ? i18n::tr(cur_en, cur_ru) : i18n::tr("None");
+        std::string hdr = std::string(i18n::tr("Starting Specialty (one-time, before 2nd city): ")) +
                           cur_lbl;
         rows.push_back({hdr, "", nullptr, kGold});
         static const char* const kSpecEn[3] = {
@@ -6364,7 +6350,7 @@ static std::vector<rivals::UiRow> hook_extra_ui_rows()
         for (int sp = 0; sp <= 2; sp++) {
             bool active_sp = (cur == sp);
             rows.push_back({i18n::tr(kSpecEn[sp], kSpecRu[sp]),
-                            active_sp ? "" : i18n::tr("Choose", "Выбрать"),
+                            active_sp ? "" : i18n::tr("Choose"),
                             active_sp ? std::function<void()>(nullptr) : std::function<void()>([sp] {
                                 std::string err = request_spec_pick(sp);
                                 if (!err.empty() && C.feed)
@@ -6373,7 +6359,7 @@ static std::vector<rivals::UiRow> hook_extra_ui_rows()
                             active_sp ? kGreen : 0u});
         }
     }
-    rows.push_back({i18n::tr("Civ Rivals: Nations & Capitals", "Цивилизация Rivals: Нации и столицы"), "", nullptr, kGold});
+    rows.push_back({i18n::tr("Civ Rivals: Nations & Capitals"), "", nullptr, kGold});
     uint8_t me = my_id();
     for (int i = 0; i < kMaxPlayers; i++) {
         if (!g_nations[i].assigned)
@@ -6386,22 +6372,22 @@ static std::vector<rivals::UiRow> hook_extra_ui_rows()
         if (show_wealth) {
             if (sp_nm[0])
                 snprintf(buf, sizeof buf, "  %s [%s]: $%.0f (%s)", nm.c_str(), sp_nm, g_nations[i].wealth,
-                         i18n::tr("capital protected", "столица защищена"));
+                         i18n::tr("capital protected"));
             else
                 snprintf(buf, sizeof buf, "  %s: $%.0f (%s)", nm.c_str(), g_nations[i].wealth,
-                         i18n::tr("capital protected", "столица защищена"));
+                         i18n::tr("capital protected"));
         } else {
             if (sp_nm[0])
                 snprintf(buf, sizeof buf, "  %s [%s]: %s", nm.c_str(), sp_nm,
-                         i18n::tr("capital protected", "столица защищена"));
+                         i18n::tr("capital protected"));
             else
                 snprintf(buf, sizeof buf, "  %s: %s", nm.c_str(),
-                         i18n::tr("capital protected", "столица защищена"));
+                         i18n::tr("capital protected"));
         }
         uint8_t tid = (uint8_t)i;
         bool offer_gift = is_ally && (!g_gift_limit_fix ||
             (me < kMaxPlayers && g_nations[me].wealth >= 500.0f && gift_credit_fits(g_nations[i].wealth, 500.0f)));
-        rows.push_back({buf, offer_gift ? i18n::tr("Gift $500", "Дар $500") : "",
+        rows.push_back({buf, offer_gift ? i18n::tr("Gift $500") : "",
                         offer_gift ? std::function<void()>([tid] { request_gift(tid, GiftKind::Money, 500.0f); }) : nullptr,
                         i == me ? kGreen : 0});
     }

@@ -317,29 +317,27 @@ static std::string rel_name(Relation r, bool ru)
 // ---------------- notices (every machine words its own) ----------------
 static void tell(uint8_t what, uint8_t a, uint8_t b)
 {
-    std::string A = a == me() ? spaceext::tr("you", "вы") : spaceext::name_of(a);
-    std::string B = b == me() ? spaceext::tr("you", "вам") : spaceext::name_of(b);
+    std::string A = a == me() ? spaceext::tr("you") : spaceext::name_of(a);
+    std::string B = b == me() ? spaceext::tr("you") : spaceext::name_of(b);
     std::string t;
     switch (what) {
     case E_RIVALS:
-        t = A + spaceext::tr(" switched to rivals mode: every player is an empire of its own with its own budget",
-                             ": режим соперников, каждый игрок - своя империя со своим бюджетом");
+        t = A + spaceext::tr(" switched to rivals mode: every player is an empire of its own with its own budget");
         break;
     case E_ALLIES:
-        t = A + spaceext::tr(" switched to allies mode: one empire again, the budgets are merged",
-                             ": режим союзников, снова одна империя, бюджеты объединены");
+        t = A + spaceext::tr(" switched to allies mode: one empire again, the budgets are merged");
         break;
     case E_PROPOSE_ALLY:
-        t = A + spaceext::tr(" proposed an alliance to ", " предлагает союз: ") + B +
-            (b == me() ? spaceext::tr(" (accept it on the Space page, F9)", " (принять на странице Космос, F9)") : "");
+        t = A + spaceext::tr(" proposed an alliance to ") + B +
+            (b == me() ? spaceext::tr(" (accept it on the Space page, F9)") : "");
         break;
-    case E_ALLIANCE: t = A + spaceext::tr(" and ", " и ") + B + spaceext::tr(": allies now", ": теперь союзники"); break;
-    case E_WAR: t = A + spaceext::tr(" declared war on ", " объявляет войну: ") + B + "!"; break;
+    case E_ALLIANCE: t = A + spaceext::tr(" and ") + B + spaceext::tr(": allies now"); break;
+    case E_WAR: t = A + spaceext::tr(" declared war on ") + B + "!"; break;
     case E_PROPOSE_PEACE:
-        t = A + spaceext::tr(" proposed peace to ", " предлагает мир: ") + B +
-            (b == me() ? spaceext::tr(" (accept it on the Space page, F9)", " (принять на странице Космос, F9)") : "");
+        t = A + spaceext::tr(" proposed peace to ") + B +
+            (b == me() ? spaceext::tr(" (accept it on the Space page, F9)") : "");
         break;
-    case E_PEACE: t = A + spaceext::tr(" and ", " и ") + B + spaceext::tr(" made peace", ": мир"); break;
+    case E_PEACE: t = A + spaceext::tr(" and ") + B + spaceext::tr(" made peace"); break;
     default: return;
     }
     spaceext::notice(t);
@@ -683,7 +681,7 @@ static void apply_pending_money()
             g_splits++;
             g_win.known = true;
             g_win.applied = ep;
-            spaceext::notice(spaceext::tr("Your own budget: ", "Ваш бюджет: ") + std::to_string(*m));
+            spaceext::notice(spaceext::tr("Your own budget: ") + std::to_string(*m));
         } else {
             // SP-03: this Space world was loaded after the split (e.g. host's already-split save);
             // skip g_split_delta to avoid double-subtracting and let K_ASK/K_SET apply g_split_share.
@@ -747,19 +745,18 @@ static void apply_pending_money_task(void*)
                     add_money(s.v - *m);
                 g_adopted++;
                 spaceext::notice(
-                    spaceext::tr("The host gave you your stored budget: ", "Хост вернул вам ваш сохранённый бюджет: ") +
+                    spaceext::tr("The host gave you your stored budget: ") +
                     std::to_string(*m));
             } else if (s.have == 2) {
                 if (s.v != *m)
                     add_money(s.v - *m);
                 g_newcomers++;
-                spaceext::notice(spaceext::tr("Rivals mode: your own empire starts with a budget of ",
-                                              "Режим соперников: ваша империя начинает с бюджетом ") +
+                spaceext::notice(spaceext::tr("Rivals mode: your own empire starts with a budget of ") +
                                  std::to_string(*m));
             } else if (s.have && s.v != *m) {
                 add_money(s.v - *m);
                 g_restored++;
-                spaceext::notice(spaceext::tr("Your own budget is back: ", "Ваш бюджет восстановлен: ") +
+                spaceext::notice(spaceext::tr("Your own budget is back: ") +
                                  std::to_string(*m));
             }
             g_win.known = true;
@@ -898,9 +895,9 @@ static void apply_pending_pvp_hits(void*)
         double now = H->time_seconds();
         if (F<int>(u, kState) == 2) {
             g_pvp_deaths++;
-            spaceext::notice(spaceext::name_of(h.origin) + spaceext::tr(" destroyed your ship", " уничтожает ваш корабль"));
+            spaceext::notice(spaceext::name_of(h.origin) + spaceext::tr(" destroyed your ship"));
         } else if (now - g_last_attacked > 15) {
-            spaceext::notice(spaceext::name_of(h.origin) + spaceext::tr(" is attacking you!", " атакует вас!"));
+            spaceext::notice(spaceext::name_of(h.origin) + spaceext::tr(" is attacking you!"));
         }
         g_last_attacked = now;
     }
@@ -1301,8 +1298,7 @@ static void tick(double now)
                 spaceext::set_rivals(true);
                 g_mode_resumed++;
                 host_broadcast();
-                spaceext::notice(spaceext::tr("Rivals mode goes on from the last session: every player is an empire of its own again",
-                                              "Режим соперников продолжается с прошлой сессии: каждый игрок снова своя империя"));
+                spaceext::notice(spaceext::tr("Rivals mode goes on from the last session: every player is an empire of its own again"));
             }
         }
     }
@@ -1441,21 +1437,21 @@ static std::vector<spaceext::Row> rows()
     bool ru = spaceext::russian();
     bool riv = spaceext::rivals();
     spaceext::Row mode;
-    mode.text = riv ? spaceext::tr("Mode: Rivals (own empires and budgets)", "Режим: соперники (свои империи и бюджеты)")
-                    : spaceext::tr("Mode: Allies (one empire, shared money)", "Режим: союзники (одна империя, общие деньги)");
+    mode.text = riv ? spaceext::tr("Mode: Rivals (own empires and budgets)")
+                    : spaceext::tr("Mode: Allies (one empire, shared money)");
     if (spaceext::is_host()) {
         if (!mode_switch_locked()) {
-            mode.button = riv ? spaceext::tr("Switch to allies", "Стать союзниками")
-                              : spaceext::tr("Switch to rivals", "Стать соперниками");
+            mode.button = riv ? spaceext::tr("Switch to allies")
+                              : spaceext::tr("Switch to rivals");
             uint8_t a = riv ? A_ALLIES : A_RIVALS;
             mode.on_click = [a] {
                 std::string e = request(a, 0);
                 if (!e.empty())
-                    spaceext::notice(spaceext::tr("can't switch: ", "нельзя переключить: ") + e);
+                    spaceext::notice(spaceext::tr("can't switch: ") + e);
             };
         }
     } else
-        mode.text += spaceext::tr(", the host decides", ", решает хозяин");
+        mode.text += spaceext::tr(", the host decides");
     mode.color = riv ? 0xFFFFB040 : 0;
     v.push_back(std::move(mode));
     if (!riv)
@@ -1499,18 +1495,18 @@ static std::vector<spaceext::Row> rows()
         r.color = rel == Relation::War ? 0xFFFF5040 : rel == Relation::Ally ? 0xFF60FF60 : 0;
         if (in) { // their proposal: accept it here
             spaceext::Row a;
-            a.text = nm + (in->kind == P_ALLY ? spaceext::tr(" proposes an alliance", " предлагает союз")
-                                              : spaceext::tr(" proposes peace", " предлагает мир"));
-            a.button = spaceext::tr("Accept", "Принять");
+            a.text = nm + (in->kind == P_ALLY ? spaceext::tr(" proposes an alliance")
+                                              : spaceext::tr(" proposes peace"));
+            a.button = spaceext::tr("Accept");
             a.on_click = act(A_ACCEPT, id);
             a.color = 0xFFFFD040;
             v.push_back(std::move(a));
         }
         if (rel == Relation::Neutral) {
             if (out)
-                r.text += spaceext::tr(", alliance proposed", ", союз предложен");
+                r.text += spaceext::tr(", alliance proposed");
             else if (!in) {
-                r.button = spaceext::tr("Propose alliance", "Предложить союз");
+                r.button = spaceext::tr("Propose alliance");
                 r.on_click = act(A_PROPOSE_ALLY, id);
             }
             v.push_back(std::move(r));
@@ -1518,19 +1514,19 @@ static std::vector<spaceext::Row> rows()
             // This row can be the first on a page, separate from the alliance row above it.
             if (g_war_target_fix)
                 w.text = nm;
-            w.button = spaceext::tr("Declare war", "Объявить войну");
+            w.button = spaceext::tr("Declare war");
             w.on_click = act(A_WAR, id);
             v.push_back(std::move(w));
         } else if (rel == Relation::Ally) {
-            r.button = spacerivals::active() ? spaceext::tr("Break alliance (60 s)", "Разорвать союз (60 с)")
-                                             : spaceext::tr("Declare war", "Объявить войну");
+            r.button = spacerivals::active() ? spaceext::tr("Break alliance (60 s)")
+                                             : spaceext::tr("Declare war");
             r.on_click = act(A_WAR, id);
             v.push_back(std::move(r));
         } else {
             if (out)
-                r.text += spaceext::tr(", peace proposed", ", мир предложен");
+                r.text += spaceext::tr(", peace proposed");
             else if (!in) {
-                r.button = spaceext::tr("Propose peace", "Предложить мир");
+                r.button = spaceext::tr("Propose peace");
                 r.on_click = act(A_PROPOSE_PEACE, id);
             }
             v.push_back(std::move(r));

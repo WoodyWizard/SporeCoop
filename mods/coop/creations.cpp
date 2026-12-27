@@ -4441,8 +4441,7 @@ static void apply_own_cell()
                 g_choice[kCell] = Key{};
             }
             if (C.feed)
-                C.feed(i18n::tr("Creation locked: parts exceed your current stage tier (evolve at your nest)",
-                                "Существо заблокировано: детали превышают текущий уровень этапа (эволюционируйте у гнезда)"));
+                C.feed(i18n::tr("Creation locked: parts exceed your current stage tier (evolve at your nest)"));
             g_cell_set = cur;
             return;
         }
@@ -4736,8 +4735,7 @@ static void apply_own_avatar()
                     g_choice[kCreature] = Key{};
                 }
                 if (C.feed)
-                    C.feed(i18n::tr("Creation locked: parts exceed your current stage tier (evolve at your nest)",
-                                    "Существо заблокировано: детали превышают текущий уровень этапа (эволюционируйте у гнезда)"));
+                    C.feed(i18n::tr("Creation locked: parts exceed your current stage tier (evolve at your nest)"));
                 g_swapped_avatar = av;
                 g_swapped_epoch = epoch;
                 g_swapped_key = cur;
@@ -5407,8 +5405,7 @@ static void late_tick(double now)
                            g_choice[k].instance, brain, w);
                     reset_session_choice(kCreature);
                     if (C.feed)
-                        C.feed(i18n::tr("Creation locked: parts exceed your current stage tier (evolve at your nest)",
-                                        "Существо заблокировано: детали превышают текущий уровень этапа (эволюционируйте у гнезда)"));
+                        C.feed(i18n::tr("Creation locked: parts exceed your current stage tier (evolve at your nest)"));
                     continue;
                 }
             } else if (k == kCell && m == modes::kCell) {
@@ -5425,8 +5422,7 @@ static void late_tick(double now)
                            g_choice[k].instance, w);
                     reset_session_choice(kCell);
                     if (C.feed)
-                        C.feed(i18n::tr("Creation locked: parts exceed your current stage tier (evolve at your nest)",
-                                        "Существо заблокировано: детали превышают текущий уровень этапа (эволюционируйте у гнезда)"));
+                        C.feed(i18n::tr("Creation locked: parts exceed your current stage tier (evolve at your nest)"));
                     continue;
                 }
             }
@@ -6207,8 +6203,7 @@ void cycle(Kind k, int dir)
             }
         }
         if (C.feed)
-            C.feed(i18n::tr("Creation locked: parts exceed your current stage tier (evolve at your nest)",
-                            "Существо заблокировано: детали превышают текущий уровень этапа (эволюционируйте у гнезда)"));
+            C.feed(i18n::tr("Creation locked: parts exceed your current stage tier (evolve at your nest)"));
         return;
     }
     if (opts.empty())
@@ -6227,8 +6222,7 @@ void cycle(Kind k, int dir)
         }
     }
     if (C.feed)
-        C.feed(i18n::tr("Creation locked: parts exceed your current stage tier (evolve at your nest)",
-                        "Существо заблокировано: детали превышают текущий уровень этапа (эволюционируйте у гнезда)"));
+        C.feed(i18n::tr("Creation locked: parts exceed your current stage tier (evolve at your nest)"));
 }
 
 std::string status()

@@ -235,8 +235,7 @@ static void SK_THISCALL h_Apply(void* planner, uint32_t id, const uint32_t* key)
         if (!rivals_owns_vehicle_specialty(id)) {
             H->log(M, SK_INFO, "civedit: Civ Rivals guest skipped mismatched vehicle specialty design %08X (BUG-1690)",
                    id);
-            coop_core::feed(i18n::tr("That vehicle design does not match any of your cities' specialties.",
-                                     "Этот дизайн техники не подходит по специализации ни одному из ваших городов."));
+            coop_core::feed(i18n::tr("That vehicle design does not match any of your cities' specialties."));
             return;
         }
         o_Apply(planner, id, key);
@@ -644,38 +643,28 @@ void tick(double now)
     if (ok) {
         if (civ_rivals::active() || civ_rivals_return()) {
             coop_core::feed(t.outfit
-                                ? i18n::tr("Your Civ outfit is saved to your nation.",
-                                           "Ваш костюм этапа Цивилизации сохранен для вашей нации.")
-                                : i18n::tr("Your new design is saved to your nation and synced to all players.",
-                                           "Ваш новый дизайн сохранен для вашей нации и отправлен всем игрокам."));
+                                ? i18n::tr("Your Civ outfit is saved to your nation.")
+                                : i18n::tr("Your new design is saved to your nation and synced to all players."));
         } else {
             if (t.outfit) {
                 coop_core::feed(i18n::tr(
-                    "Your Civ outfit is saved: your cities' citizens wear it for all players.",
-                    "Ваш костюм этапа Цивилизации сохранен: жители ваших городов носят его у всех игроков."));
+                    "Your Civ outfit is saved: your cities' citizens wear it for all players."));
             } else if (civlogic::is_civ_building_design(t.id)) {
                 bool owns_city = S && civ::player_owns_any_city(S->my_id());
                 coop_core::feed(
                     owns_city
                         ? i18n::tr("Building plan saved: your own cities show it for all players (the shared capital "
-                                   "keeps the host's designs).",
-                                   "План здания сохранен: ваши города показывают его у всех игроков (общая столица "
-                                   "использует дизайны хоста).")
+                                   "keeps the host's designs).")
                         : i18n::tr("Building plan saved to your designs (the shared capital keeps the host's designs; "
-                                   "capture or receive your own city via F9 to use yours).",
-                                   "План здания сохранен в ваши дизайны (общая столица использует дизайны хоста; "
-                                   "захватите или получите свой город через F9, чтобы применялись ваши)."));
+                                   "capture or receive your own city via F9 to use yours)."));
             } else {
                 coop_core::feed(i18n::tr(
                     "Vehicle design saved: your vehicles show it for all players (the host's vehicles keep the host's "
-                    "designs).",
-                    "Дизайн техники сохранен: ваша техника показывает его у всех игроков (техника хоста сохраняет "
-                    "дизайны хоста)."));
+                    "designs)."));
             }
         }
     } else
-        coop_core::feed(i18n::tr("Your design could not be shared with the other players.",
-                                 "Не удалось отправить ваш дизайн другим игрокам."));
+        coop_core::feed(i18n::tr("Your design could not be shared with the other players."));
     if (ok && designs::g_own_offline_fix)
         g_unacked.push_back(t);
     g_done.push_back({t.outfit, t.id, t.key, ok});

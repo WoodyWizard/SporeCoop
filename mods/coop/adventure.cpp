@@ -1297,10 +1297,8 @@ static void trigger_leader_mission_fail(const char* why, bool out_of_lives)
         send_journal_entry(0, *e, true);
         if (C.feed) {
             C.feed(out_of_lives
-                       ? i18n::tr("No shared party lives remaining - mission failed!",
-                                  "Общие жизни команды закончились - миссия провалена!")
-                       : i18n::tr("All captains downed - mission failed!",
-                                  "Все капитаны повержены - миссия провалена!"));
+                       ? i18n::tr("No shared party lives remaining - mission failed!")
+                       : i18n::tr("All captains downed - mission failed!"));
         }
         AdvNativeJob job;
         job.kind = AdvJobKind::ApplyOutcome;
@@ -2925,8 +2923,7 @@ static void SK_THISCALL h_SetSpeed(void* tm, int speed_idx)
             speed_idx != g_leader_speed_idx) {
             if (C.feed && (g_now - g_speed_notice_at) >= 2.0) {
                 g_speed_notice_at = g_now;
-                C.feed(i18n::tr("Only the Run Leader can change adventure speed",
-                                "Только лидер забега может менять скорость приключения"));
+                C.feed(i18n::tr("Only the Run Leader can change adventure speed"));
             }
             return;
         }
@@ -3213,16 +3210,12 @@ static void SK_THISCALL h_SetState(void* play, int state)
                         if (C.feed) {
                             if (g_party_lives.lives_remaining == 0) {
                                 C.feed(g_guest_respawn.allow_teammate_revive
-                                           ? i18n::tr("Captain downed (0 shared lives left)! A teammate must revive nearby within 5 s",
-                                                      "Капитан повержен (общих жизней не осталось)! Напарник должен поднять рядом за 5 с")
-                                           : i18n::tr("Captain downed (0 shared lives left, revive on cooldown)!",
-                                                      "Капитан повержен (общих жизней не осталось, поднятие на перезарядке)!"));
+                                           ? i18n::tr("Captain downed (0 shared lives left)! A teammate must revive nearby within 5 s")
+                                           : i18n::tr("Captain downed (0 shared lives left, revive on cooldown)!"));
                             } else {
                                 C.feed(g_guest_respawn.allow_teammate_revive
-                                           ? i18n::tr("Captain downed! A teammate can revive nearby or respawn in 5 s",
-                                                      "Капитан повержен! Напарник может поднять рядом или возрождение через 5 с")
-                                           : i18n::tr("Captain downed (revive on cooldown)! Respawning in 5 s using a shared life",
-                                                      "Капитан повержен (поднятие на перезарядке)! Возрождение через 5 с за общую жизнь"));
+                                           ? i18n::tr("Captain downed! A teammate can revive nearby or respawn in 5 s")
+                                           : i18n::tr("Captain downed (revive on cooldown)! Respawning in 5 s using a shared life"));
                             }
                         }
                         if (g_party_lives.should_fail_mission())
@@ -3242,13 +3235,13 @@ static void SK_THISCALL h_SetState(void* play, int state)
                 broadcast_adv_u8(ext::K_TIME_SYNC, ts, true);
                 g_time_syncs++;
                 if (C.feed && active_adventure_players() > 1)
-                    C.feed(i18n::tr("Adventure paused for all teammates", "Приключение на паузе для всех участников"));
+                    C.feed(i18n::tr("Adventure paused for all teammates"));
             } else if (prev_state == 4 && state != 4) {
                 ext::TimeSync ts{{g_host_journal.mission, g_host_journal.run_id}, ext::TIME_PAUSE, 0};
                 broadcast_adv_u8(ext::K_TIME_SYNC, ts, true);
                 g_time_syncs++;
                 if (C.feed && active_adventure_players() > 1)
-                    C.feed(i18n::tr("Adventure resumed for all teammates", "Приключение продолжено для всех участников"));
+                    C.feed(i18n::tr("Adventure resumed for all teammates"));
             }
         }
         if (state == 3 && (prev_state == 5 || prev_state == 6)) {
@@ -4201,8 +4194,8 @@ static void apply_time_sync_native(const ext::TimeSync& ts, uint8_t from_peer = 
         if (changed && C.feed) {
             uint8_t who = from_peer != 0xFF ? from_peer : run_leader_peer();
             C.feed(peer_display_name(who) +
-                   (want ? i18n::tr(" paused the adventure", " поставил(а) приключение на паузу")
-                         : i18n::tr(" resumed the adventure", " возобновил(а) приключение")));
+                   (want ? i18n::tr(" paused the adventure")
+                         : i18n::tr(" resumed the adventure")));
         }
     } else if (ts.op == ext::TIME_SPEED && o_SetSpeed && a_TimeManagerGet && ts.value >= 0 && ts.value <= 2) {
         g_leader_speed_idx = ts.value;
@@ -5248,11 +5241,9 @@ static void tick_captain_respawn(double now, int32_t state)
     g_respawns++;
     if (C.feed) {
         if (was_revive) {
-            C.feed(i18n::tr("Teammate revived your captain at 50% HP!",
-                            "Напарник поднял вашего капитана с 50% здоровья!"));
+            C.feed(i18n::tr("Teammate revived your captain at 50% HP!"));
         } else {
-            C.feed(std::string(i18n::tr("Captain respawned at 50% HP (shared lives left: ",
-                                        "Капитан возродился с 50% здоровья (осталось общих жизней: ")) +
+            C.feed(std::string(i18n::tr("Captain respawned at 50% HP (shared lives left: ")) +
                    std::to_string((unsigned)g_party_lives.lives_remaining) + ")");
         }
     }
@@ -5293,8 +5284,7 @@ static bool gather_follower_to_leader_now(bool force)
     dst.y += std::sin(ang) * 2.5f;
     game::place(av, drive::out_of_ground(drive::on_own_ground(dst), true), game::orientation(av));
     if (C.feed) {
-        C.feed(i18n::tr("Gathered to Run Leader for the new Act",
-                        "Перемещение к лидеру забега для нового акта"));
+        C.feed(i18n::tr("Gathered to Run Leader for the new Act"));
     }
     H->log(M, SK_INFO, "adventure: gathered follower near leader (dist=%.1fm force=%d)", dist, (int)force);
     return true;
@@ -5835,8 +5825,7 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
                     trigger_leader_mission_fail(ool ? "out of shared lives" : "all captains downed", ool);
                 } else if (C.feed) {
                     C.feed(peer_display_name(from) +
-                           i18n::tr(" is downed! Move nearby to revive",
-                                    " повержен(а)! Подойдите ближе, чтобы поднять"));
+                           i18n::tr(" is downed! Move nearby to revive"));
                 }
             } else if (pl.op == ext::LIFE_REVIVED) {
                 g_party_lives.set_downed(from, false);
@@ -5865,8 +5854,7 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
                 for (uint8_t pid = 0; pid < PartyLivesState::kMaxPlayers; pid++) {
                     if (pid != me && (newly_downed & (1u << pid))) {
                         C.feed(peer_display_name(pid) +
-                               i18n::tr(" is downed! Move nearby to revive",
-                                        " повержен(а)! Подойдите ближе, чтобы поднять"));
+                               i18n::tr(" is downed! Move nearby to revive"));
                     }
                 }
             }
@@ -6343,16 +6331,12 @@ bool damage_filter(void* creature, float& damage, int type, void* attacker)
                 if (C.feed) {
                     if (g_party_lives.lives_remaining == 0) {
                         C.feed(g_guest_respawn.allow_teammate_revive
-                                   ? i18n::tr("Captain downed (0 shared lives left)! A teammate must revive nearby within 5 s",
-                                              "Капитан повержен (общих жизней не осталось)! Напарник должен поднять рядом за 5 с")
-                                   : i18n::tr("Captain downed (0 shared lives left, revive on cooldown)!",
-                                              "Капитан повержен (общих жизней не осталось, поднятие на перезарядке)!"));
+                                   ? i18n::tr("Captain downed (0 shared lives left)! A teammate must revive nearby within 5 s")
+                                   : i18n::tr("Captain downed (0 shared lives left, revive on cooldown)!"));
                     } else if (g_guest_respawn.allow_teammate_revive) {
-                        C.feed(i18n::tr("Captain downed! A teammate can revive nearby or respawn in 5 s",
-                                        "Капитан повержен! Напарник может поднять рядом или возрождение через 5 с"));
+                        C.feed(i18n::tr("Captain downed! A teammate can revive nearby or respawn in 5 s"));
                     } else {
-                        C.feed(i18n::tr("Captain downed (revive on cooldown)! Respawning in 5 s using a shared life",
-                                        "Капитан повержен (поднятие на перезарядке)! Возрождение через 5 с за общую жизнь"));
+                        C.feed(i18n::tr("Captain downed (revive on cooldown)! Respawning in 5 s using a shared life"));
                     }
                 }
             }
@@ -6882,7 +6866,7 @@ bool partner_downed_tag(uint8_t peer_id, std::string& out)
         return false;
     if (!g_party_lives.is_downed(peer_id))
         return false;
-    out = i18n::tr("DOWN", "ПОВЕРЖЕН");
+    out = i18n::tr("DOWN");
     return true;
 }
 

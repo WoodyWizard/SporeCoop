@@ -186,37 +186,35 @@ static bool host_apply_transfer(uint8_t from, uint8_t to, double amount, std::st
     void* civ = game::mode_id() == modes::kCiv ? civ::player_civ() : nullptr;
     if (!active() || !host() || !civ) {
         if (err)
-            *err = i18n::tr("Own-money transfer is only available in Civilization stage",
-                            "Перевод денег доступен только на этапе Цивилизации");
+            *err = i18n::tr("Own-money transfer is only available in Civilization stage");
         return false;
     }
     if (from == to || !net::is_player(*C.sess, to) || !(amount >= 1.0) || !civwallet::amount_ok(amount)) {
         if (err)
-            *err = i18n::tr("Invalid transfer target or amount", "Неверный получатель или сумма перевода");
+            *err = i18n::tr("Invalid transfer target or amount");
         return false;
     }
     const uint8_t my = C.sess->my_id();
     if (from != my && !host_has_wallet(from)) {
         if (err)
-            *err = i18n::tr("Wallet not ready yet", "Кошелёк ещё не готов");
+            *err = i18n::tr("Wallet not ready yet");
         return false;
     }
     if (to != my && (!host_has_wallet(to) || own_world::peer_elsewhere(to))) {
         if (err)
-            *err = i18n::tr("Partner has no wallet yet", "У напарника ещё нет кошелька");
+            *err = i18n::tr("Partner has no wallet yet");
         return false;
     }
     double bal = from == my ? money_of(civ) : g_guests[from].led.value();
     if (bal < amount) {
         if (err)
-            *err = i18n::tr("Not enough Sporebucks", "Недостаточно спорлингов");
+            *err = i18n::tr("Not enough Sporebucks");
         return false;
     }
     double recipient = to == my ? money_of(civ) : g_guests[to].led.value();
     if (!civwallet::transfer_fits(bal, recipient, amount)) {
         if (err)
-            *err = i18n::tr("Wallet balance limit or rounding would change the transfer amount",
-                            "Из-за лимита кошелька или округления сумма перевода изменится");
+            *err = i18n::tr("Wallet balance limit or rounding would change the transfer amount");
         return false;
     }
     if (from == my)
@@ -231,7 +229,7 @@ static bool host_apply_transfer(uint8_t from, uint8_t to, double amount, std::st
     H->log(M, SK_INFO, "civ wallet: player %u transferred $%.0f to player %u", (unsigned)from, amount, (unsigned)to);
     if (C.notice) {
         char b[160];
-        snprintf(b, sizeof b, i18n::tr("%s sent $%.0f to %s", "%s отправил(а) $%.0f игроку %s"),
+        snprintf(b, sizeof b, i18n::tr("%s sent $%.0f to %s"),
                  C.sess->name_of(from).c_str(), amount, C.sess->name_of(to).c_str());
         C.notice(b);
     }
@@ -242,26 +240,25 @@ bool transfer(uint8_t to, double amount, std::string* err)
 {
     if (!active() || !in_civ_world()) {
         if (err)
-            *err = i18n::tr("Own-money transfer is only available in Civilization stage",
-                            "Перевод денег доступен только на этапе Цивилизации");
+            *err = i18n::tr("Own-money transfer is only available in Civilization stage");
         return false;
     }
     if (host())
         return host_apply_transfer(C.sess->my_id(), to, amount, err);
     if (!guest_runs() || !g_have) {
         if (err)
-            *err = i18n::tr("Wallet not ready yet", "Кошелёк ещё не готов");
+            *err = i18n::tr("Wallet not ready yet");
         return false;
     }
     if (to == C.sess->my_id() || !net::is_player(*C.sess, to) || !(amount >= 1.0) || !civwallet::amount_ok(amount)) {
         if (err)
-            *err = i18n::tr("Invalid transfer target or amount", "Неверный получатель или сумма перевода");
+            *err = i18n::tr("Invalid transfer target or amount");
         return false;
     }
     void* civ = civ::player_civ();
     if (!civ || money_of(civ) < amount) {
         if (err)
-            *err = i18n::tr("Not enough Sporebucks", "Недостаточно спорлингов");
+            *err = i18n::tr("Not enough Sporebucks");
         return false;
     }
     net::Writer w;
@@ -708,7 +705,7 @@ void on_message(uint8_t from, net::Reader& r)
                 g_n.refused++;
                 if (r.ok() && g_transfer_feedback_fix) {
                     net::Writer reply;
-                    reply.str8(err.empty() ? i18n::tr("Transfer failed", "Перевод не выполнен") : err);
+                    reply.str8(err.empty() ? i18n::tr("Transfer failed") : err);
                     C.sess->send_reliable_to(from, net::MSG_NOTICE, reply);
                 }
             }

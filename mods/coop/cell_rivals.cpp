@@ -348,8 +348,7 @@ void rivals_hint_scale_diverged(int target_id)
     if (!cell_rivals_logic::pvp_scale_hint_ready(now, g_last_scale_hint_at))
         return;
     g_last_scale_hint_at = now;
-    notify::show(i18n::tr("Cell Rivals: rivals are at different growth tiers - PvP is disabled until scales match",
-                          "Соперники (Клетка): соперники на разных стадиях роста - PvP отключено до выравнивания размера"),
+    notify::show(i18n::tr("Cell Rivals: rivals are at different growth tiers - PvP is disabled until scales match"),
                  "info");
 }
 
@@ -1020,12 +1019,10 @@ void rivals_hint_declare_war(int target_id)
         return;
     g_last_war_hint_at = now;
     if (rivals::allied(me, (uint8_t)target_id)) {
-        notify::show(i18n::tr("Cell Rivals: break alliance in F9 -> Rivals to attack this ally",
-                              "Соперники (Клетка): разорвите союз в F9 -> Соперники, чтобы атаковать союзника"),
+        notify::show(i18n::tr("Cell Rivals: break alliance in F9 -> Rivals to attack this ally"),
                      "info");
     } else {
-        notify::show(i18n::tr("Cell Rivals: declare war in F9 -> Rivals to attack rivals",
-                              "Соперники (Клетка): объявите войну в F9 -> Соперники, чтобы атаковать соперников"),
+        notify::show(i18n::tr("Cell Rivals: declare war in F9 -> Rivals to attack rivals"),
                      "info");
     }
 }
@@ -1942,8 +1939,7 @@ static std::vector<rivals::UiRow> on_cell_extra_ui_rows()
     if (!rivals_active())
         return rows;
     uint32_t kGold = 0xFFF2D479, kGreen = 0xFF7BE882, kDim = 0xFFB0BEC8;
-    rows.push_back({i18n::tr("Cell Rivals (war PvP, no KO, no NPC diplomacy)",
-                             "Соперники (Клетка): PvP в войне, без нокаута, без дипломатии NPC"),
+    rows.push_back({i18n::tr("Cell Rivals (war PvP, no KO, no NPC diplomacy)"),
                     "", nullptr, kGold});
     if (C.sess) {
         uint8_t me = C.sess->my_id();
@@ -1958,12 +1954,11 @@ static std::vector<rivals::UiRow> on_cell_extra_ui_rows()
             if (show_private) {
                 int food = (int)std::round(pr.extra);
                 snprintf(b, sizeof b,
-                         i18n::tr("  %s: bar %d%% (%d/1000) DNA %.0f parts=%u kills=%u",
-                                  "  %s: шкала %d%% (%d/1000) ДНК %.0f части=%u убийства=%u"),
+                         i18n::tr("  %s: bar %d%% (%d/1000) DNA %.0f parts=%u kills=%u"),
                          p.name.c_str(), pct, food, pr.secondary, (unsigned)pr.stat_a, (unsigned)pr.stat_b);
             } else {
                 // BUG-1706 (CELL-04): hide exact food, DNA, and part count for non-allied rivals
-                snprintf(b, sizeof b, i18n::tr("  %s: bar %d%% kills=%u", "  %s: шкала %d%% убийства=%u"),
+                snprintf(b, sizeof b, i18n::tr("  %s: bar %d%% kills=%u"),
                          p.name.c_str(), pct, (unsigned)pr.stat_b);
             }
             rows.push_back({b, "", nullptr, pr.finish_rank == 1 ? kGreen : 0});
@@ -1972,8 +1967,7 @@ static std::vector<rivals::UiRow> on_cell_extra_ui_rows()
     if (g_queued_creature_dna > 0) {
         char b[160];
         snprintf(b, sizeof b,
-                 i18n::tr("  Queued Creature DNA draft payout: +%d",
-                          "  Ожидаемая выплата драфта ДНК Существа: +%d"),
+                 i18n::tr("  Queued Creature DNA draft payout: +%d"),
                  (int)g_queued_creature_dna);
         rows.push_back({b, "", nullptr, kDim});
     }

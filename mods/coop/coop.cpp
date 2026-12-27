@@ -653,7 +653,7 @@ void host_away_tick(double now)
                 } else {
                     dna_defer_host_add_raw(g_dna_owed);
                 }
-                feed(std::string(i18n::tr("DNA your partners earned meanwhile: +", "ДНК, заработанные напарниками: +")) +
+                feed(std::string(i18n::tr("DNA your partners earned meanwhile: +")) +
                      std::to_string((int)g_dna_owed));
                 g_dna_owed = 0;
                 g_dna_owed_paid++;
@@ -735,16 +735,14 @@ void host_away_tick(double now)
         auto hi = g_remotes.find(0);
         if (hi != g_remotes.end() && !hi->second.buf.empty() && (hi->second.buf.latest().flags & net::PF_RESYNC)) {
             // BUG-0332: the host's one reload of the new Tribe world
-            feed(host + i18n::tr(" (host) is loading the new world once so everybody has the same ground (~10 s)",
-                                 " (хост) один раз перезагружает мир для синхронизации рельефа (~10 с)"));
+            feed(host + i18n::tr(" (host) is loading the new world once so everybody has the same ground (~10 s)"));
             return;
         }
         // BUG-1858: in Tribe, Host's editor is the Tribal Outfitter (not village-capture-only local play).
         if (why == 'e' && g_mode == modes::kTribe) {
             char b[256];
             snprintf(b, sizeof b,
-                     i18n::tr("%s (host) is in the Tribal Outfitter: you keep playing until %s is back",
-                              "%s (хост) в редакторе снаряжения племени: вы играете дальше, пока %s не вернётся"),
+                     i18n::tr("%s (host) is in the Tribal Outfitter: you keep playing until %s is back"),
                      host.c_str(), host.c_str());
             feed(b);
             return;
@@ -752,15 +750,14 @@ void host_away_tick(double now)
         // GD-68 (BUG-1817): in Civ when Host enters an editor, state clearly what carries over on return.
         if (why == 'e' && g_mode == modes::kCiv) {
             feed(host +
-                 i18n::tr(" (host) is in an editor: you play on alone (only village/city captures carry over when host returns)",
-                          " (хост) в редакторе: вы играете отдельно (при возвращении хоста сохраняются только захваты деревень/городов)"));
+                 i18n::tr(" (host) is in an editor: you play on alone (only village/city captures carry over when host returns)"));
             return;
         }
-        const char* where = why == 'e' ? i18n::tr("is in an editor", "в редакторе")
-                            : why == 'l' ? i18n::tr("is loading", "на загрузке")
-                                         : i18n::tr("left for the main menu", "вышел в меню галактики");
-        feed(host + i18n::tr(" (host) ", " (хост) ") + where +
-             i18n::tr(": you play on alone until the host is back", ": вы играете дальше, пока хост не вернётся"));
+        const char* where = why == 'e' ? i18n::tr("is in an editor")
+                            : why == 'l' ? i18n::tr("is loading")
+                                         : i18n::tr("left for the main menu");
+        feed(host + i18n::tr(" (host) ") + where +
+             i18n::tr(": you play on alone until the host is back"));
         return;
     }
     auto it = g_remotes.find(0);
@@ -781,13 +778,13 @@ void host_away_tick(double now)
         }
     }
     std::string dna = g_wstate.solo_dna >= 1
-                          ? std::string(i18n::tr(": synced +", ": синхронизировано +")) + std::to_string((int)g_wstate.solo_dna) +
-                                i18n::tr(" DNA", " ДНК")
+                          ? std::string(i18n::tr(": synced +")) + std::to_string((int)g_wstate.solo_dna) +
+                                i18n::tr(" DNA")
                           : "";
     if (end == dna_route::SoloEnd::SendBack)
-        feed(host + i18n::tr(" (host) is back", " (хост) вернулся") + dna);
+        feed(host + i18n::tr(" (host) is back") + dna);
     else if (end == dna_route::SoloEnd::Send)
-        feed(host + i18n::tr(" (host) plays again", " (хост) снова в игре") + dna);
+        feed(host + i18n::tr(" (host) plays again") + dna);
     else { // BUG-0233: the host did not come back to this stage (it moved on, or we did)
         LOG("host away ended without its return (host mode %08X): solo DNA %.1f of mode %08X dropped",
             hs ? hs->mode : 0, g_wstate.solo_dna, g_wstate.solo_mode);
@@ -1280,10 +1277,8 @@ std::string creation_pick_locked_reason()
     if (in_grace)
         return {};
     if (rivals::active_in_mode(g_mode))
-        return i18n::tr("Species swap locked during Rivals gameplay (choose in galaxy menu or evolve in-stage)",
-                        "Смена вида заблокирована во время игры Соперников (выбирайте в меню галактики или эволюционируйте на этапе)");
-    return i18n::tr("Species swap locked during play (choose in galaxy menu or evolve at your nest)",
-                    "Смена вида заблокирована во время игры (выбирайте в меню галактики или эволюционируйте у гнезда)");
+        return i18n::tr("Species swap locked during Rivals gameplay (choose in galaxy menu or evolve in-stage)");
+    return i18n::tr("Species swap locked during play (choose in galaxy menu or evolve at your nest)");
 }
 
 // on_frame, phase: this frame's g_mode (on_mode_change), g_adapter, g_world, g_local; settings, HUD helpers, the second avatar check
@@ -1524,7 +1519,7 @@ void add_mark(uint8_t from, const net::Vec3& p, uint32_t mode)
     if (g_marks.size() >= 64)
         g_marks.erase(g_marks.begin());
     g_marks.push_back({"[ ! ] " + g_sess.name_of(from), p, mode, now + 6.0, 0xFFFFD040});
-    feed(g_sess.name_of(from) + i18n::tr(" pings a place", " поставил(а) метку"));
+    feed(g_sess.name_of(from) + i18n::tr(" pings a place"));
 }
 
 void add_beacon(const net::Vec3& p, const std::string& text, double seconds, uint32_t argb)
@@ -1610,18 +1605,18 @@ static std::string tag_hp(const std::string& name, const net::PlayerState& s)
 static const char* hud_mode_name(uint32_t mode)
 {
     switch (mode) {
-    case modes::kCell: return i18n::tr("Cell", "Клетка");
-    case modes::kCreature: return i18n::tr("Creature", "Существо");
-    case modes::kTribe: return i18n::tr("Tribe", "Племя");
-    case modes::kCiv: return i18n::tr("Civilization", "Цивилизация");
-    case modes::kSpace: return i18n::tr("Space", "Космос");
+    case modes::kCell: return i18n::tr("Cell");
+    case modes::kCreature: return i18n::tr("Creature");
+    case modes::kTribe: return i18n::tr("Tribe");
+    case modes::kCiv: return i18n::tr("Civilization");
+    case modes::kSpace: return i18n::tr("Space");
     case modes::kEdit:
-    case modes::kEditor: return i18n::tr("Editor", "Редактор");
-    case modes::kLoad: return i18n::tr("Loading", "Загрузка");
-    case modes::kScenario: return i18n::tr("Adventure", "Приключение");
-    case modes::kMenu: return i18n::tr("Galaxy menu", "Меню галактики");
+    case modes::kEditor: return i18n::tr("Editor");
+    case modes::kLoad: return i18n::tr("Loading");
+    case modes::kScenario: return i18n::tr("Adventure");
+    case modes::kMenu: return i18n::tr("Galaxy menu");
     case 0: return "-";
-    default: return i18n::tr("other", "другое");
+    default: return i18n::tr("other");
     }
 }
 
@@ -1692,7 +1687,7 @@ void draw_owner_tags(int sw, int sh)
                 return;
             if (tribe::is_chief(c)) {
                 std::string n = owner == g_sess.my_id() ? g_name : g_sess.name_of(owner);
-                n = "\u2605 " + n + i18n::tr("'s chief", " (вождь)");
+                n = "\u2605 " + n + i18n::tr("'s chief");
                 float at[3] = {p.x, p.y, p.z};
                 pfind::tag("chief", owner, n, sc[0], sc[1], at, 1); // F2 colour, BUG-0949
                 g_diag_ui.tags_drawn++;
@@ -1722,9 +1717,9 @@ static void draw_downed_tags()
             if (player == g_sess.my_id()) {
                 int sw = 0, sh = 0;
                 H->screen_size(&sw, &sh);
-                std::string t = std::string(i18n::tr("DOWN ", "ПОВЕРЖЕН ")) + std::to_string((int)std::ceil(seconds)) +
-                                i18n::tr("s: a partner next to you revives you", "с: напарник рядом поднимет вас") +
-                                pct + i18n::tr(". Hold G to give up.", ". Удерживайте G, чтобы сдаться.");
+                std::string t = std::string(i18n::tr("DOWN ")) + std::to_string((int)std::ceil(seconds)) +
+                                i18n::tr("s: a partner next to you revives you") +
+                                pct + i18n::tr(". Hold G to give up.");
                 H->overlay_text(sw / 2 - text_width(t) / 2, (int)(sh * 0.42f), 0xFFFF6060, t.c_str());
                 return;
             }
@@ -1734,8 +1729,8 @@ static void draw_downed_tags()
             float w[3] = {p.x + p.x * up, p.y + p.y * up, p.z + p.z * up}, sc[2];
             if (!H->world_to_screen(w, sc))
                 return;
-            std::string t = std::string(i18n::tr("DOWN ", "ПОВЕРЖЕН ")) + std::to_string((int)std::ceil(seconds)) +
-                            i18n::tr("s: ", "с: ") + g_sess.name_of(player) + pct;
+            std::string t = std::string(i18n::tr("DOWN ")) + std::to_string((int)std::ceil(seconds)) +
+                            i18n::tr("s: ") + g_sess.name_of(player) + pct;
             H->overlay_text((int)sc[0] - text_width(t) / 2, (int)sc[1] - 24, 0xFFFF6060, t.c_str());
             g_diag_ui.tags_drawn++;
         },
@@ -1748,17 +1743,17 @@ static void draw_downed_tags()
             int sw = 0, sh = 0;
             H->screen_size(&sw, &sh);
             int rem_i = (int)std::ceil(rem_secs);
-            std::string t = std::string(i18n::tr("CAPTAIN DOWN ", "КАПИТАН ПОВЕРЖЕН ")) + std::to_string(rem_i) +
-                            i18n::tr("s", "с") +
-                            (can_revive ? i18n::tr(": a teammate nearby can revive you", ": напарник рядом может поднять вас")
-                                        : i18n::tr(": respawning using a shared life", ": возрождение за общую жизнь"));
+            std::string t = std::string(i18n::tr("CAPTAIN DOWN ")) + std::to_string(rem_i) +
+                            i18n::tr("s") +
+                            (can_revive ? i18n::tr(": a teammate nearby can revive you")
+                                        : i18n::tr(": respawning using a shared life"));
             int tx = sw / 2 - text_width(t) / 2;
             int ty = (int)(sh * 0.42f);
             H->overlay_text(tx + 1, ty + 1, 0xC0000000u, t.c_str());
             H->overlay_text(tx, ty, 0xFFFF6060u, t.c_str());
             if (can_revive && revive_pct > 0.f) {
                 int filled = (int)std::lround(revive_pct * 10.f);
-                std::string bar = std::string(i18n::tr("Reviving ", "Поднятие "));
+                std::string bar = std::string(i18n::tr("Reviving "));
                 for (int i = 0; i < 10; i++)
                     bar += i < filled ? "■" : "□";
                 bar += " " + std::to_string((int)std::lround(revive_pct * 100.f)) + "%";
@@ -2079,14 +2074,14 @@ static std::vector<pfind::Target> find_targets(float me[3], bool& has_me)
         if (g_mode == modes::kTribe && pk.chief.count(id)) {
             p = pk.chief[id];
             have = true;
-            t.what = i18n::tr("chief", "вождь");
+            t.what = i18n::tr("chief");
         } else if (here && (!fix || find_placed(p, ref_r))) {
             have = true;
             t.flat = r.puppet_adapter->flat;
             if (g_mode == modes::kCreature) { // BUG-1472: a downed partner's arrow says so (where to go to revive it)
                 if (float sl = revive::seconds_left_of(id); sl > 0)
-                    t.what = std::string(i18n::tr("DOWN ", "ПОВЕРЖЕН ")) + std::to_string((int)std::ceil(sl)) +
-                             i18n::tr("s", "с");
+                    t.what = std::string(i18n::tr("DOWN ")) + std::to_string((int)std::ceil(sl)) +
+                             i18n::tr("s");
             } else if (g_mode == modes::kScenario) { // BUG-2050: downed GA partner arrow annotation
                 std::string dtag;
                 if (adventure::partner_downed_tag(id, dtag))
@@ -2099,7 +2094,7 @@ static std::vector<pfind::Target> find_targets(float me[3], bool& has_me)
         } else if (g_mode == modes::kCiv && pk.city.count(id)) {
             p = pk.city[id];
             have = true;
-            t.what = i18n::tr("capital", "столица");
+            t.what = i18n::tr("capital");
         }
         if (!have || !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
             continue;
@@ -2243,13 +2238,13 @@ void on_overlay(void*, int, void*)
     pfind::labels_flush(); // BUG-0949: the tags and arrows of this pass, apart and off the HUD
     std::string head;
     if (g_sess.role() == net::Role::Host)
-        head = coop_ui::demo_text(std::string(i18n::tr("CO-OP host :", "КООП хост :")) + std::to_string(g_sess.port())) + "  " +
+        head = coop_ui::demo_text(std::string(i18n::tr("CO-OP host :")) + std::to_string(g_sess.port())) + "  " +
                std::to_string(g_sess.players().size()) + "/" + std::to_string(g_sess.max_players);
     else if (g_sess.role() == net::Role::Client)
-        head = std::string(i18n::tr("CO-OP guest  ", "КООП гость  ")) +
-               (g_sess.connected() ? i18n::tr("connected", "подключён") : i18n::tr("connecting...", "подключение..."));
+        head = std::string(i18n::tr("CO-OP guest  ")) +
+               (g_sess.connected() ? i18n::tr("connected") : i18n::tr("connecting..."));
     else if (g_diag_ui.echo)
-        head = i18n::tr("CO-OP echo test", "КООП эхо-тест");
+        head = i18n::tr("CO-OP echo test");
     // BUG-0155 / C8: the block is not drawn over the co-op window, a menu, or Editors/Sporepedia Paint Mode
     // (the lobby shows the same), and the notification panels start below it; `coop.fix core.status_block off` = the old way
     // (g_menu_up is only refreshed in a game: in the main menu the window's own flag counts)
@@ -2291,8 +2286,8 @@ void on_overlay(void*, int, void*)
             }
         }
         if (int rcd = revive::local_cooldown_seconds(); rcd > 0) {
-            std::string cdline = std::string(i18n::tr("Revive CD: ", "Перезарядка спасения: ")) +
-                                 std::to_string(rcd) + i18n::tr(" s", " с");
+            std::string cdline = std::string(i18n::tr("Revive CD: ")) +
+                                 std::to_string(rcd) + i18n::tr(" s");
             hud_lines.push_back({y, 0xFFF2C85B, cdline});
             wmax = std::max(wmax, utf8::overlay_width(cdline));
             g_diag_ui.status_drawn_right = std::max(g_diag_ui.status_drawn_right, x + utf8::overlay_width(cdline));
@@ -2300,8 +2295,8 @@ void on_overlay(void*, int, void*)
         }
     } else if (g_sess.connected() && g_mode == modes::kCell) {
         if (int kcd = cellsync::ko_cooldown_seconds(); kcd > 0) {
-            std::string cdline = std::string(i18n::tr("Revive CD: ", "Перезарядка спасения: ")) +
-                                 std::to_string(kcd) + i18n::tr(" s", " с");
+            std::string cdline = std::string(i18n::tr("Revive CD: ")) +
+                                 std::to_string(kcd) + i18n::tr(" s");
             hud_lines.push_back({y, 0xFFF2C85B, cdline});
             wmax = std::max(wmax, utf8::overlay_width(cdline));
             g_diag_ui.status_drawn_right = std::max(g_diag_ui.status_drawn_right, x + utf8::overlay_width(cdline));
@@ -2309,8 +2304,8 @@ void on_overlay(void*, int, void*)
         }
     } else if (g_sess.connected() && g_mode == modes::kSpace) {
         if (int scd = spacecoop::disable_cooldown_seconds(); scd > 0) {
-            std::string cdline = std::string(i18n::tr("Repair CD: ", "Перезарядка ремонта: ")) +
-                                 std::to_string(scd) + i18n::tr(" s", " с");
+            std::string cdline = std::string(i18n::tr("Repair CD: ")) +
+                                 std::to_string(scd) + i18n::tr(" s");
             hud_lines.push_back({y, 0xFFF2C85B, cdline});
             wmax = std::max(wmax, utf8::overlay_width(cdline));
             g_diag_ui.status_drawn_right = std::max(g_diag_ui.status_drawn_right, x + utf8::overlay_width(cdline));
@@ -2319,17 +2314,17 @@ void on_overlay(void*, int, void*)
     } else if (g_sess.connected() && g_mode == modes::kScenario) {
         int lives_rem = 0, lives_max = 0;
         if (adventure::party_lives_hud(lives_rem, lives_max)) {
-            std::string lline = std::string(i18n::tr("Lives: ", "Жизни: ")) + std::to_string(lives_rem) + "/" +
+            std::string lline = std::string(i18n::tr("Lives: ")) + std::to_string(lives_rem) + "/" +
                                 std::to_string(lives_max);
             float rem_s = 0.f, rev_pct = 0.f;
             bool can_rev = false;
             uint32_t lcol = lives_rem <= 1 ? 0xFFFF7A6Au : 0xFF8CF08Cu;
             if (adventure::local_downed_hud(rem_s, rev_pct, can_rev)) {
                 lline += rev_pct > 0.f
-                             ? std::string(i18n::tr("  |  REVIVING ", "  |  ПОДНЯТИЕ ")) +
+                             ? std::string(i18n::tr("  |  REVIVING ")) +
                                    std::to_string((int)std::lround(rev_pct * 100.f)) + "%"
-                             : std::string(i18n::tr("  |  DOWN ", "  |  ПОВЕРЖЕН ")) +
-                                   std::to_string((int)std::ceil(rem_s)) + i18n::tr("s", "с");
+                             : std::string(i18n::tr("  |  DOWN ")) +
+                                   std::to_string((int)std::ceil(rem_s)) + i18n::tr("s");
                 lcol = rev_pct > 0.f ? 0xFF60FF60u : 0xFFFF6060u;
             }
             hud_lines.push_back({y, lcol, lline});
@@ -2348,7 +2343,7 @@ void on_overlay(void*, int, void*)
         } else if (it != g_remotes.end() && !it->second.buf.empty()) {
             const auto& ls = it->second.buf.latest();
             line += std::string("  [") + hud_mode_name(ls.mode) +
-                    (other_world_label(p.id, ls) ? i18n::tr(", other world", ", другой мир") : "") + "]";
+                    (other_world_label(p.id, ls) ? i18n::tr(", other world") : "") + "]";
         }
         hud_lines.push_back({y, 0xFFFFFFFF, line});
         wmax = std::max(wmax, utf8::overlay_width(line));
@@ -2552,8 +2547,8 @@ std::string ui_world_line()
         }
         char b[256];
         char rdy[48];
-        snprintf(rdy, sizeof rdy, i18n::tr("ready %d/%d", "готовы %d/%d"), ready, n);
-        const char* sec = i18n::tr("s", "с");
+        snprintf(rdy, sizeof rdy, i18n::tr("ready %d/%d"), ready, n);
+        const char* sec = i18n::tr("s");
         uint8_t ns = vote_next_stage();
         // BUG-1852: keep stage vote banners concise & localized so they fit within 680 px without wrapping.
         if (ns < rivals::kStages) {
@@ -2607,20 +2602,18 @@ std::string ui_world_line()
                 }
                 if (pname.empty())
                     pname = g_sess.role() == net::Role::Client ? g_sess.name_of(0)
-                                                               : std::string(i18n::tr("Partner", "Партнёр"));
+                                                               : std::string(i18n::tr("Partner"));
             }
-            std::string nm = adv_title.empty() ? std::string(i18n::tr("Adventure", "Приключение")) : adv_title;
+            std::string nm = adv_title.empty() ? std::string(i18n::tr("Adventure")) : adv_title;
             char b[256];
             if (can_join) {
                 snprintf(b, sizeof b,
-                         i18n::tr("%s is playing adventure \"%s\" - click Join Adventure",
-                                  "%s в приключении \"%s\" - нажмите В приключение"),
+                         i18n::tr("%s is playing adventure \"%s\" - click Join Adventure"),
                          pname.c_str(), nm.c_str());
                 return b;
             }
             snprintf(b, sizeof b,
-                     i18n::tr("%s is playing adventure \"%s\" - open the same adventure in Quick Play",
-                              "%s в приключении \"%s\" - откройте его в Быстрой игре"),
+                     i18n::tr("%s is playing adventure \"%s\" - open the same adventure in Quick Play"),
                      pname.c_str(), nm.c_str());
             return b;
         }
@@ -2628,11 +2621,10 @@ std::string ui_world_line()
     if (g_sess.role() == net::Role::Host && g_mode == modes::kScenario && g_sess.players().size() > 1) {
         std::string nm = adventure::own_title();
         if (nm.empty())
-            nm = i18n::tr("Adventure", "Приключение");
+            nm = i18n::tr("Adventure");
         char b[256];
         snprintf(b, sizeof b,
-                 i18n::tr("Playing adventure \"%s\" - guests can join via F9 or Quick Play",
-                          "Приключение \"%s\" - гости могут войти через F9 или Быструю игру"),
+                 i18n::tr("Playing adventure \"%s\" - guests can join via F9 or Quick Play"),
                  nm.c_str());
         return b;
     }
@@ -2640,9 +2632,8 @@ std::string ui_world_line()
         return i18n::tr("Load or start a game: the guests get your world automatically");
     if (g_sess.role() == net::Role::Client && g_sess.connected() && !g_adapter) {
         if (g_mode == modes::kMenu && host_mode == modes::kSpace && g_guest_seen_space)
-            return i18n::tr("Left Space to the galaxy menu - load a Space save or ask the host to click Send my world",
-                            "Вы вышли из Космоса в меню галактики - загрузите сохранение Космоса или попросите хоста нажать Отправить мир");
-        return i18n::tr("Waiting for the host's world...", "Ожидание мира хоста...");
+            return i18n::tr("Left Space to the galaxy menu - load a Space save or ask the host to click Send my world");
+        return i18n::tr("Waiting for the host's world...");
     }
     return "";
 }
@@ -2938,7 +2929,7 @@ void init_ui()
                     return;
                 std::string e = spacecoop::jump(dst);
                 if (!e.empty()) { // only here: the partner does not need to read why we can't jump
-                    std::string msg = std::string(i18n::tr("Cannot jump: ", "Нельзя перелететь: ")) + i18n::tr(e.c_str());
+                    std::string msg = std::string(i18n::tr("Cannot jump: ")) + i18n::tr(e.c_str());
                     feed(msg);
                     chat_log("* " + msg);
                 }
@@ -2966,7 +2957,7 @@ void init_ui()
     a.civ_send_money_do = [](std::string& err) {
         uint8_t tgt = ui_recipient();
         if (tgt == 0xFF || tgt == g_sess.my_id()) {
-            err = i18n::tr("No partner available", "Нет доступного напарника");
+            err = i18n::tr("No partner available");
             return false;
         }
         return civ_wallet::transfer(tgt, 500.0, &err);
@@ -3008,13 +2999,13 @@ void init_ui()
         std::string why;
         if (!pfind::request_color(idx, &why)) {
             g_refused_color = idx;
-            line = std::string(cname) + i18n::tr(": another player has this colour", ": этот цвет у другого игрока");
+            line = std::string(cname) + i18n::tr(": another player has this colour");
             return false;
         }
         g_refused_color = -1;
         line = g_sess.role() == net::Role::Client
-                   ? std::string(i18n::tr("Asked the host for ", "Цвет запрошен у хоста: ")) + cname
-                   : std::string(i18n::tr("Your colour: ", "Ваш цвет: ")) + cname;
+                   ? std::string(i18n::tr("Asked the host for ")) + cname
+                   : std::string(i18n::tr("Your colour: ")) + cname;
         return true;
     };
     a.world_line = ui_world_line;
@@ -3059,9 +3050,9 @@ void init_ui()
             g_vote.left = (int)std::ceil(new_rem);
             g_lobby.dirty = true;
             broadcast_vote(true); // BUG-1960: revoke the guests' former approvals on their screens too.
-            notice(std::string(i18n::tr("Next stage mode changed to ", "Режим следующего этапа изменён на ")) +
+            notice(std::string(i18n::tr("Next stage mode changed to ")) +
                        i18n::tr(rivals::mode_name(next_m, false), rivals::mode_name(next_m, true)) +
-                       i18n::tr(": ready checks reset (+15 s)", ": готовность сброшена (+15 с)"),
+                       i18n::tr(": ready checks reset (+15 s)"),
                    -1);
         }
     };

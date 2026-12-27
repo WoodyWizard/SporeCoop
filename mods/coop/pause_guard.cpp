@@ -276,8 +276,7 @@ static bool safe_exit_planner(void* ed, const char* why, bool notify_user)
         o_CommEdExit(ed, 0, 1);
     }
     if (notify_user && H)
-        coop_core::feed(i18n::tr("City/Village Planner closed: target changed during live gameplay",
-                                 "Планировщик закрыт: объект изменился во время игры"));
+        coop_core::feed(i18n::tr("City/Village Planner closed: target changed during live gameplay"));
     return true;
 }
 
@@ -341,8 +340,7 @@ static bool safe_close_comm(void* cm, const char* why, bool notify_user)
         }
     }
     if (notify_user && H)
-        coop_core::feed(i18n::tr("Diplomacy screen closed: speaker is no longer available",
-                                 "Окно дипломатии закрыто: собеседник больше недоступен"));
+        coop_core::feed(i18n::tr("Diplomacy screen closed: speaker is no longer available"));
     return true;
 }
 

@@ -543,7 +543,7 @@ int draw_arrows(const std::vector<Target>& targets, const float* me)
         if (!a.on_screen && draw) {
             uint32_t col = color_of(t.id);
             std::string label = t.name + (t.what.empty() ? "" : " (" + t.what + ")");
-            std::string d = findx::dist_text(rc.dist, i18n::tr("m", "м"), i18n::tr("km", "км"));
+            std::string d = findx::dist_text(rc.dist, i18n::tr("m"), i18n::tr("km"));
             if (!d.empty())
                 label += "  " + d;
             int tw = utf8::overlay_width(label), lx, ly;

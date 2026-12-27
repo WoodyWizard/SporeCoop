@@ -747,8 +747,7 @@ static bool best_deal(Deal& d, std::string* why = nullptr)
         int left = is_rivals_mode() ? kSaleStep : demand_left(c.planet, now);
         if (left <= 0) {
             if (why)
-                *why = spaceext::name_of(c.owner) + spaceext::tr("'s colony has all the spice it needs for now",
-                                                                 ": колонии пока хватает специй");
+                *why = spaceext::name_of(c.owner) + spaceext::tr("'s colony has all the spice it needs for now");
             continue;
         }
         for (auto& s : sp) {
@@ -762,8 +761,7 @@ static bool best_deal(Deal& d, std::string* why = nullptr)
         }
     }
     if (!found && why && why->empty() && !sp.empty())
-        *why = spaceext::tr("the partner colonies here make the spice you carry",
-                            "колонии партнёров здесь сами делают ваши специи");
+        *why = spaceext::tr("the partner colonies here make the spice you carry");
     return found;
 }
 
@@ -804,13 +802,13 @@ static uint32_t new_id() { return (uint32_t)spaceext::my_id() << 24 | (++g_next_
 static std::string give_tool(const Key& key, int n, uint8_t to)
 {
     if (trade_disabled())
-        return spaceext::tr("trading is disabled", "торговля отключена");
+        return spaceext::tr("trading is disabled");
     if (!spaceext::in_space() || !spaceext::connected())
         return "not in space";
     if (!spaceext::is_host() && own_world::space_other())
         return "in solo space save";
     if (spaceext::hold_outgoing_cargo())
-        return spaceext::tr("your cargo hold is being restored", "ваш трюм восстанавливается");
+        return spaceext::tr("your cargo hold is being restored");
     if (!partner_here(to))
         return "no such partner";
     if (!spacerivals::can_jump_to_partner(to)) // BUG-1786 (SPACE-04)
@@ -838,7 +836,7 @@ static std::string give_tool(const Key& key, int n, uint8_t to)
     send_out(o, w);
     g_gifts_sent++;
     g_charges_sent += n;
-    spaceext::notice(std::to_string(n) + " x " + nm + spaceext::tr(" sent to ", " отправлено: ") + spaceext::name_of(to));
+    spaceext::notice(std::to_string(n) + " x " + nm + spaceext::tr(" sent to ") + spaceext::name_of(to));
     return "";
 }
 
@@ -865,19 +863,19 @@ struct SaleButton {
 static std::string sell(int n_max, const SaleButton* shown = nullptr)
 {
     if (trade_disabled())
-        return spaceext::tr("trading is disabled", "торговля отключена");
+        return spaceext::tr("trading is disabled");
     if (!spaceext::in_space() || !spaceext::connected())
         return "not in space";
     if (!spaceext::is_host() && own_world::space_other())
         return "in solo space save";
     if (spaceext::hold_outgoing_cargo())
-        return spaceext::tr("your cargo hold is being restored", "ваш трюм восстанавливается");
+        return spaceext::tr("your cargo hold is being restored");
     Deal d;
     std::string why;
     if (!best_deal(d, &why))
         return why.empty() ? "no partner colony here buys spice" : why;
     if (g_sale_button_fix && shown && !shown->matches(d))
-        return spaceext::tr("the deal changed, try again", "условия изменились, попробуйте снова");
+        return spaceext::tr("the deal changed, try again");
     if (!spacerivals::can_jump_to_partner(d.col.owner)) // BUG-1786 (SPACE-04)
         return "not allied with that colony";
     int n = std::min(d.n, n_max);
@@ -904,7 +902,7 @@ static std::string sell(int n_max, const SaleButton* shown = nullptr)
     send_out(o, w);
     if (rivals) {
         g_offers_sent++;
-        spaceext::notice(spaceext::tr("Offer sent to ", "Предложение отправлено: ") + spaceext::name_of(o.to) + ": " +
+        spaceext::notice(spaceext::tr("Offer sent to ") + spaceext::name_of(o.to) + ": " +
                          std::to_string(n) + " " + o.name + " x $" + std::to_string(o.price));
     }
     return "";
@@ -940,9 +938,9 @@ static void pay_now(const Out& o, int n, const std::string& why)
     bool ok = o.kind == K_TOOL ? (g_rank_refund_fix || !gift_denied(o.key.v[0], true)) && add_charges(o.key, n) == n
                                : add_spice(o.key, n);
     g_refunds++;
-    spaceext::notice(std::to_string(n) + " x " + o.name + spaceext::tr(" came back", " вернулось") +
+    spaceext::notice(std::to_string(n) + " x " + o.name + spaceext::tr(" came back") +
                      (why.empty() ? "" : " (" + why + ")") +
-                     (ok ? "" : spaceext::tr(": no room, lost", ": нет места, потеряно")));
+                     (ok ? "" : spaceext::tr(": no room, lost")));
 }
 
 static bool offer_allowed(uint8_t from)
@@ -960,8 +958,7 @@ static void answer_offer(uint32_t id, bool accept, int from = -1)
             accept = false;
         if (accept && g_wait_restore_fix && inv_restore_pending()) { // BUG-1034: the hold is not ours yet
             g_offer_waits++;
-            spaceext::notice(spaceext::tr("Your cargo hold is being restored: accept in a moment",
-                                          "Ваш трюм ещё восстанавливается: примите чуть позже"));
+            spaceext::notice(spaceext::tr("Your cargo hold is being restored: accept in a moment"));
             return; // the offer stays
         }
         Offer of = g_offers[i];
@@ -986,9 +983,9 @@ static void answer_offer(uint32_t id, bool accept, int from = -1)
             }
             const char* en[] = {"", "not enough money", "no free cargo slot", "not in space"};
             const char* ru[] = {"", "не хватает денег", "нет места в трюме", "вы не в космосе"};
-            spaceext::notice(got ? spaceext::tr("Bought ", "Куплено: ") + std::to_string(got) + " " + of.name +
-                                       spaceext::tr(" for $", " за $") + std::to_string(total)
-                                 : spaceext::tr("Can't buy: ", "Не купить: ") + std::string(spaceext::tr(en[reason], ru[reason])));
+            spaceext::notice(got ? spaceext::tr("Bought ") + std::to_string(got) + " " + of.name +
+                                       spaceext::tr(" for $") + std::to_string(total)
+                                 : spaceext::tr("Can't buy: ") + std::string(spaceext::tr(en[reason], ru[reason])));
         }
         tw::OfferAck m;
         m.to = of.from;
@@ -1057,8 +1054,8 @@ static void deliver_owed_tool(const Owed& w)
     g_gifts_got++;
     g_charges_got += got;
     if (got > 0) {
-        spaceext::notice(w.why + spaceext::tr(" gave you ", " дарит вам ") + std::to_string(got) + " x " + w.o.name +
-                         (got < w.n ? spaceext::tr(" (the rest did not fit)", " (остальное не поместилось)") : ""));
+        spaceext::notice(w.why + spaceext::tr(" gave you ") + std::to_string(got) + " x " + w.o.name +
+                         (got < w.n ? spaceext::tr(" (the rest did not fit)") : ""));
     }
 }
 static void pay_owed()
@@ -1226,10 +1223,10 @@ static void settle_ack_pure_state(uint8_t kind, uint8_t origin, net::Reader& r, 
         drop(m.id);
         if (m.back > 0) {
             g_charges_back += m.back;
-            defer_or_owe_refund(copy, std::min<int>(m.back, copy.n), from + spaceext::tr(" had no room", ": нет места"));
+            defer_or_owe_refund(copy, std::min<int>(m.back, copy.n), from + spaceext::tr(" had no room"));
         }
         if (m.got > 0)
-            spaceext::notice(from + spaceext::tr(" got ", " получил(а) ") + std::to_string(m.got) + " x " + copy.name);
+            spaceext::notice(from + spaceext::tr(" got ") + std::to_string(m.got) + " x " + copy.name);
     } else if (kind == K_SELL_ACK) {
         tw::SellAck m;
         if (!m.read(r))
@@ -1243,14 +1240,14 @@ static void settle_ack_pure_state(uint8_t kind, uint8_t origin, net::Reader& r, 
         if (got > 0 && !owe_payment(copy, got)) {
             int total = got * copy.price;
             g_pending_end_ops.push_back({PendingEndOp::SalePay, copy, got,
-                                         spaceext::tr("Sold ", "Продано: ") + std::to_string(got) + " " + copy.name +
-                                             spaceext::tr(" to ", ", ") + from + spaceext::tr("'s colony: +$", ": +$") +
+                                         spaceext::tr("Sold ") + std::to_string(got) + " " + copy.name +
+                                             spaceext::tr(" to ") + from + spaceext::tr("'s colony: +$") +
                                              std::to_string(total) +
-                                             spaceext::tr(" (twice the market value)", " (вдвое дороже рынка)")});
+                                             spaceext::tr(" (twice the market value)")});
         }
         if (got < copy.n) {
             g_demand.undo(copy.planet, copy.n - got, copy.t);
-            defer_or_owe_refund(copy, copy.n - got, from + spaceext::tr("'s colony demand is full", ": спрос колонии исчерпан"));
+            defer_or_owe_refund(copy, copy.n - got, from + spaceext::tr("'s colony demand is full"));
         }
     } else if (kind == K_OFFER_ACK) {
         tw::OfferAck m;
@@ -1265,7 +1262,7 @@ static void settle_ack_pure_state(uint8_t kind, uint8_t origin, net::Reader& r, 
         if (got > 0 && !owe_payment(copy, got)) {
             int total = got * copy.price;
             g_pending_end_ops.push_back({PendingEndOp::SalePay, copy, got,
-                                         from + spaceext::tr(" bought ", " купил(а) ") + std::to_string(got) + " " +
+                                         from + spaceext::tr(" bought ") + std::to_string(got) + " " +
                                              copy.name + ": +$" + std::to_string(total)});
         }
         const char* en[] = {"declined", "not enough money", "no free cargo slot", "not in space"};
@@ -1420,15 +1417,14 @@ static void handle(uint8_t kind, uint8_t origin, net::Reader& r, bool reject_del
         a.write(w);
         spaceext::send(K_TOOL_ACK, w);
         if (got)
-            spaceext::notice(from + spaceext::tr(" gave you ", " дарит вам ") + std::to_string(got) + " x " + nm +
-                             (got < n ? spaceext::tr(" (the rest did not fit)", " (остальное не поместилось)") : ""));
+            spaceext::notice(from + spaceext::tr(" gave you ") + std::to_string(got) + " x " + nm +
+                             (got < n ? spaceext::tr(" (the rest did not fit)") : ""));
         else if (denied_rank)
-            spaceext::notice(from + spaceext::tr("'s gift (", ": подарок (") + nm +
-                             spaceext::tr(") requires higher Empire Rank or is restricted: it goes back",
-                                          ") требует более высокого ранга империи или ограничен и вернётся"));
+            spaceext::notice(from + spaceext::tr("'s gift (") + nm +
+                             spaceext::tr(") requires higher Empire Rank or is restricted: it goes back"));
         else
-            spaceext::notice(from + spaceext::tr("'s gift (", ": подарок (") + nm +
-                             spaceext::tr(") did not fit: it goes back", ") не поместился и вернётся"));
+            spaceext::notice(from + spaceext::tr("'s gift (") + nm +
+                             spaceext::tr(") did not fit: it goes back"));
         break;
     }
     case K_TOOL_ACK: {
@@ -1444,10 +1440,10 @@ static void handle(uint8_t kind, uint8_t origin, net::Reader& r, bool reject_del
         drop(id);
         if (back > 0) {
             g_charges_back += back;
-            refund(copy, std::min(back, copy.n), from + spaceext::tr(" had no room", ": нет места"));
+            refund(copy, std::min(back, copy.n), from + spaceext::tr(" had no room"));
         }
         if (got > 0)
-            spaceext::notice(from + spaceext::tr(" got ", " получил(а) ") + std::to_string(got) + " x " + copy.name);
+            spaceext::notice(from + spaceext::tr(" got ") + std::to_string(got) + " x " + copy.name);
         break;
     }
     case K_SELL: {
@@ -1483,12 +1479,10 @@ static void handle(uint8_t kind, uint8_t origin, net::Reader& r, bool reject_del
         net::Writer w;
         a.write(w);
         spaceext::send(K_SELL_ACK, w);
-        spaceext::notice(got ? from + spaceext::tr(" sold ", " продал(а) вашей колонии ") + std::to_string(got) + " " + nm +
-                                   spaceext::tr(" to your colony: the galaxy paid $",
-                                                ": галактика заплатила $") +
+        spaceext::notice(got ? from + spaceext::tr(" sold ") + std::to_string(got) + " " + nm +
+                                   spaceext::tr(" to your colony: the galaxy paid $") +
                                    std::to_string((long long)got * price)
-                             : from + spaceext::tr(" wanted to sell spice to your colony: demand is full for now",
-                                                   " хотел(а) продать специи вашей колонии: спрос пока исчерпан"));
+                             : from + spaceext::tr(" wanted to sell spice to your colony: demand is full for now"));
         break;
     }
     case K_SELL_ACK: {
@@ -1510,13 +1504,13 @@ static void handle(uint8_t kind, uint8_t origin, net::Reader& r, bool reject_del
             g_sales++;
             g_sold += got;
             g_earned += total;
-            spaceext::notice(spaceext::tr("Sold ", "Продано: ") + std::to_string(got) + " " + copy.name + spaceext::tr(" to ", ", ") +
-                             from + spaceext::tr("'s colony: +$", ": +$") + std::to_string(total) +
-                             spaceext::tr(" (twice the market value)", " (вдвое дороже рынка)"));
+            spaceext::notice(spaceext::tr("Sold ") + std::to_string(got) + " " + copy.name + spaceext::tr(" to ") +
+                             from + spaceext::tr("'s colony: +$") + std::to_string(total) +
+                             spaceext::tr(" (twice the market value)"));
         }
         if (got < copy.n) {
             g_demand.undo(copy.planet, copy.n - got, copy.t);
-            refund(copy, copy.n - got, from + spaceext::tr("'s colony demand is full", ": спрос колонии исчерпан"));
+            refund(copy, copy.n - got, from + spaceext::tr("'s colony demand is full"));
         }
         break;
     }
@@ -1546,8 +1540,8 @@ static void handle(uint8_t kind, uint8_t origin, net::Reader& r, bool reject_del
         }
         g_offers.push_back({id, origin, k, n, price, planet, nm, H->time_seconds()});
         g_offers_got++;
-        spaceext::notice(from + spaceext::tr(" offers ", " предлагает ") + std::to_string(n) + " " + nm + spaceext::tr(" for $", " за $") +
-                         std::to_string(sum) + spaceext::tr(": accept on the Space page (F9)", ": принять на странице Космос (F9)"));
+        spaceext::notice(from + spaceext::tr(" offers ") + std::to_string(n) + " " + nm + spaceext::tr(" for $") +
+                         std::to_string(sum) + spaceext::tr(": accept on the Space page (F9)"));
         break;
     }
     case K_OFFER_ACK: {
@@ -1570,7 +1564,7 @@ static void handle(uint8_t kind, uint8_t origin, net::Reader& r, bool reject_del
             g_sales++;
             g_sold += got;
             g_earned += total;
-            spaceext::notice(from + spaceext::tr(" bought ", " купил(а) ") + std::to_string(got) + " " + copy.name + ": +$" +
+            spaceext::notice(from + spaceext::tr(" bought ") + std::to_string(got) + " " + copy.name + ": +$" +
                              std::to_string(total));
         }
         const char* en[] = {"declined", "not enough money", "no free cargo slot", "not in space"};
@@ -2370,7 +2364,7 @@ static void inv_message(uint8_t kind, uint8_t origin, net::Reader& r)
         rec_own(e); // BUG-0679
         g_inv_last.clear(); // the hold now, at once
         g_inv_next = 0;
-        spaceext::notice(spaceext::tr("Your cargo hold is back.", "Ваш трюм восстановлен."));
+        spaceext::notice(spaceext::tr("Your cargo hold is back."));
     } else if (e != g_win.applied && g_keep_items_fix)
         return; // not in this world yet: the host sends it again
     tw::InvDone d;
@@ -2452,7 +2446,7 @@ static void pay_owed_sales()
         g_sold += o.n;
         g_earned += o.total;
         g_sales_owed_paid++;
-        spaceext::notice(spaceext::tr("Sold ", "Продано: ") + std::to_string(o.n) + " " + o.name + ": +$" + std::to_string(o.total));
+        spaceext::notice(spaceext::tr("Sold ") + std::to_string(o.n) + " " + o.name + ": +$" + std::to_string(o.total));
     }
     while (g_owed_sales.size() > spacelogic::kOwedKeepMax) {
         g_sales_owed_dropped++;
@@ -2493,7 +2487,7 @@ static void apply_pending_local_inv()
         rec_own(e);
         g_inv_last.clear();
         g_inv_next = 0;
-        spaceext::notice(spaceext::tr("Your cargo hold is back.", "Ваш трюм восстановлен."));
+        spaceext::notice(spaceext::tr("Your cargo hold is back."));
         H->log(M, SK_INFO, "trade: own hold from this game's record of %s (BUG-0679)", p.key.c_str());
     }
 }
@@ -2534,9 +2528,9 @@ static void flush_pending_end_ops()
                 g_gifts_got++;
                 g_charges_got += got;
                 if (got > 0) {
-                    spaceext::notice(op.why + spaceext::tr(" gave you ", " дарит вам ") + std::to_string(got) + " x " +
+                    spaceext::notice(op.why + spaceext::tr(" gave you ") + std::to_string(got) + " x " +
                                      op.o.name +
-                                     (got < op.n ? spaceext::tr(" (the rest did not fit)", " (остальное не поместилось)")
+                                     (got < op.n ? spaceext::tr(" (the rest did not fit)")
                                                  : ""));
                 }
             } else {
@@ -2550,9 +2544,9 @@ static void flush_pending_end_ops()
             int got = spaceext::in_space() ? g_demand.take(op.o.planet, op.n, now, kDemand, kDemandWindow) : 0;
             g_bought += got;
             if (got > 0) {
-                spaceext::notice(op.why + spaceext::tr(" sold ", " продал(а) вашей колонии ") + std::to_string(got) +
+                spaceext::notice(op.why + spaceext::tr(" sold ") + std::to_string(got) +
                                  " " + op.o.name +
-                                 spaceext::tr(" to your colony: the galaxy paid $", ": галактика заплатила $") +
+                                 spaceext::tr(" to your colony: the galaxy paid $") +
                                  std::to_string((long long)got * op.o.price));
             }
         }
@@ -2574,7 +2568,7 @@ static void tick_pending_outside_frame(double now)
             Out o = g_out[i]; // BUG-1491: the partner never took it (its own list declines an offer after kOfferLife)
             g_out.erase(g_out.begin() + i);
             g_offers_unanswered++;
-            refund(o, o.n, spaceext::name_of(o.to) + spaceext::tr(" did not answer", " не ответил(а)"));
+            refund(o, o.n, spaceext::name_of(o.to) + spaceext::tr(" did not answer"));
             continue;
         }
         if (partner_here(g_out[i].to)) {
@@ -2604,7 +2598,7 @@ static void tick_pending_outside_frame(double now)
         }
         if (o.kind == K_SELL)
             g_demand.undo(o.planet, o.n, o.t);
-        refund(o, o.n, spaceext::name_of(o.to) + spaceext::tr(" left", " вышел(а)"));
+        refund(o, o.n, spaceext::name_of(o.to) + spaceext::tr(" left"));
     }
 }
 
@@ -2783,16 +2777,16 @@ static std::vector<spaceext::Row> rows()
     // rivals: offers to us first (they wait for an answer)
     for (auto& of : g_offers) {
         spaceext::Row r;
-        r.text = spaceext::name_of(of.from) + tr(" offers ", " предлагает ") + std::to_string(of.n) + " " + of.name + " $" +
+        r.text = spaceext::name_of(of.from) + tr(" offers ") + std::to_string(of.n) + " " + of.name + " $" +
                  std::to_string(of.n * of.price);
         r.color = 0xFFFFD040;
-        r.button = tr("Accept", "Принять");
+        r.button = tr("Accept");
         uint32_t id = of.id;
         r.on_click = [id] { answer_offer(id, true); };
         v.push_back(std::move(r));
         spaceext::Row d;
-        d.text = tr("  (declined by itself after 2 minutes)", "  (через 2 минуты отклонится само)");
-        d.button = tr("Decline", "Отказаться");
+        d.text = tr("  (declined by itself after 2 minutes)");
+        d.button = tr("Decline");
         d.on_click = [id] { answer_offer(id, false); };
         v.push_back(std::move(d));
         break; // one at a time
@@ -2801,10 +2795,10 @@ static std::vector<spaceext::Row> rows()
     for (auto& o : g_out)
         if (o.kind == K_OFFER) {
             spaceext::Row r;
-            r.text = tr("Offer to ", "Предложение: ") + spaceext::name_of(o.to) + ": " + std::to_string(o.n) + " " + o.name +
-                     tr(", waiting", ", ждём ответа");
+            r.text = tr("Offer to ") + spaceext::name_of(o.to) + ": " + std::to_string(o.n) + " " + o.name +
+                     tr(", waiting");
             if (!o.cancel_sent) {
-                r.button = tr("Withdraw", "Отозвать");
+                r.button = tr("Withdraw");
                 uint32_t id = o.id;
                 uint8_t to = o.to;
                 r.on_click = [id, to] {
@@ -2824,7 +2818,7 @@ static std::vector<spaceext::Row> rows()
         }
     if (spaceext::hold_outgoing_cargo()) {
         spaceext::Row r;
-        r.text = tr("Restoring your cargo hold", "Восстанавливаем ваш трюм");
+        r.text = tr("Restoring your cargo hold");
         v.push_back(std::move(r));
         return v;
     }
@@ -2848,20 +2842,20 @@ static std::vector<spaceext::Row> rows()
             // (the button is narrow: the partner's name goes into the text)
             r.text = t.name + " x" + std::to_string(t.ammo) +
                      (ts.size() > 1 ? " (" + std::to_string(ti + 1) + "/" + std::to_string(ts.size()) + ")" : "") +
-                     tr(", for ", ", для: ") + to.name;
-            r.button = tr("Give ", "Дать ") + std::to_string(n);
+                     tr(", for ") + to.name;
+            r.button = tr("Give ") + std::to_string(n);
             Key k = t.key;
             uint8_t id = to.id;
             r.on_click = [k, n, id] {
                 std::string e = give_tool(k, n, id);
                 if (!e.empty())
-                    spaceext::notice(spaceext::tr("Can't give: ", "Не отдать: ") + e);
+                    spaceext::notice(spaceext::tr("Can't give: ") + e);
             };
             v.push_back(std::move(r));
             if (ts.size() > 1) {
                 spaceext::Row nx;
-                nx.text = tr("  more tools to give", "  ещё инструменты для подарка");
-                nx.button = tr("Next tool", "Следующий");
+                nx.text = tr("  more tools to give");
+                nx.button = tr("Next tool");
                 uint32_t next = ts[(ti + 1) % ts.size()].key.v[0];
                 nx.on_click = [next] { g_sel_tool = next; };
                 v.push_back(std::move(nx));
@@ -2869,8 +2863,8 @@ static std::vector<spaceext::Row> rows()
         }
         if (ps.size() > 1) {
             spaceext::Row r;
-            r.text = tr("Gifts go to ", "Подарки получает: ") + to.name;
-            r.button = tr("Other partner", "Другой партнёр");
+            r.text = tr("Gifts go to ") + to.name;
+            r.button = tr("Other partner");
             uint8_t next = ps[(pi + 1) % ps.size()].id;
             r.on_click = [next] { g_sel_to = next; };
             v.push_back(std::move(r));
@@ -2882,17 +2876,17 @@ static std::vector<spaceext::Row> rows()
     if (best_deal(d, &why)) {
         spaceext::Row r;
         bool rivals = is_rivals_mode();
-        r.text = spaceext::name_of(d.col.owner) + tr("'s ", ": ") + (d.col.name.empty() ? tr("colony", "колония") : d.col.name) +
-                 tr(" buys ", " купит ") + d.spice.name + " $" + std::to_string(d.price) +
-                 (rivals ? tr(" (1.5x market)", " (1,5x рынка)") : tr(" (2x market)", " (2x рынка)"));
+        r.text = spaceext::name_of(d.col.owner) + tr("'s ") + (d.col.name.empty() ? tr("colony") : d.col.name) +
+                 tr(" buys ") + d.spice.name + " $" + std::to_string(d.price) +
+                 (rivals ? tr(" (1.5x market)") : tr(" (2x market)"));
         r.color = 0xFF80FF80;
-        r.button = (rivals ? tr("Offer ", "Предложить ") : tr("Sell ", "Продать ")) + std::to_string(d.n);
+        r.button = (rivals ? tr("Offer ") : tr("Sell ")) + std::to_string(d.n);
         SaleButton shown{spaceext::world_epoch(), rivals, d.col.owner, spaceext::kept_key(d.col.owner),
                          d.col.planet, d.spice.key, d.price, d.n};
         r.on_click = [shown] {
             std::string e = sell(kSaleStep, &shown);
             if (!e.empty())
-                spaceext::notice(spaceext::tr("Can't sell: ", "Не продать: ") + e);
+                spaceext::notice(spaceext::tr("Can't sell: ") + e);
         };
         v.push_back(std::move(r));
     } else if (!why.empty()) {

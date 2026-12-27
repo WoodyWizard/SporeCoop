@@ -643,8 +643,7 @@ void stats_tick(double now)
                     reserve_give("the address space runs low");
                 if (now - g_reserve_told > 600 && g_P.feed) { // every 10 minutes while it stays low
                     g_reserve_told = now;
-                    g_P.feed(i18n::tr("Game is running out of memory (32-bit): save and restart soon",
-                                      "Мало памяти (32-бит Spore): сохранитесь и перезапустите игру"));
+                    g_P.feed(i18n::tr("Game is running out of memory (32-bit): save and restart soon"));
                 }
             }
             if (fr >= 0 && (fr < 300 || bl < 48) && now - g_mem_low_told > 300) {

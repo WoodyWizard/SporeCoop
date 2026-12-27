@@ -274,10 +274,10 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         if (changed_count == 1) {
             std::string lbl = i18n::setting_label(kDefs[last_changed].key, kDefs[last_changed].label);
             std::string val = i18n::setting_value(value_text(last_changed, got.v[last_changed]));
-            C.feed(std::string(i18n::tr("The host set ", "Хост изменил: ")) + lbl + ": " + val);
+            C.feed(std::string(i18n::tr("The host set ")) + lbl + ": " + val);
         } else {
             char b[128];
-            snprintf(b, sizeof b, i18n::tr("The host updated %d session settings", "Хост обновил настроек сессии: %d"),
+            snprintf(b, sizeof b, i18n::tr("The host updated %d session settings"),
                      changed_count);
             C.feed(b);
         }

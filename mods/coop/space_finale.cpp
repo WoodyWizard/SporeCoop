@@ -347,11 +347,9 @@ static void __cdecl h_Enter()
             if (!g_waiting) { // (the zoom-in asks every frame while it lasts: say it once)
                 g_waiting = true;
                 g_waits++;
-                spaceext::notice(std::string(spaceext::tr("The galactic core waits for your partners: ",
-                                                          "Ядро галактики ждёт напарников: ")) +
+                spaceext::notice(std::string(spaceext::tr("The galactic core waits for your partners: ")) +
                                  join(miss) +
-                                 spaceext::tr(". Co-op window (F9), Space: \"Enter now\" to go alone.",
-                                              ". Окно co-op (F9), Космос: \"Войти сейчас\", чтобы идти одному."));
+                                 spaceext::tr(". Co-op window (F9), Space: \"Enter now\" to go alone."));
                 spaceext::send(K_WAIT, net::Writer());
             }
             return;
@@ -479,8 +477,7 @@ static void give_reward(void*)
            ok ? "given" : "the game did not take the message", tool_charges(kToolStaff));
     if (ok)
         spaceext::notice(g_reward_from +
-                         spaceext::tr(" reached the galactic core: Steve's gift is yours too, the Staff of Life is in your cargo!",
-                                      " достиг(ла) ядра галактики: дар Стива и ваш, Посох жизни в вашем трюме!"));
+                         spaceext::tr(" reached the galactic core: Steve's gift is yours too, the Staff of Life is in your cargo!"));
     g_next_send = 0;
 }
 
@@ -508,14 +505,14 @@ static void partner_entered(uint8_t id, bool live)
         return;
     void* core = core_record();
     if (live && core && active_star_record() == core && context() >= 1) {
-        spaceext::notice(who + spaceext::tr(" enters the galactic core: together!", " входит в ядро галактики: вместе!"));
+        spaceext::notice(who + spaceext::tr(" enters the galactic core: together!"));
         if (context() == 2 && !g_fly.star) // (a flight to the gate enters the system itself)
             H->run_outside_frame(enter_system, nullptr);
         g_enter_at = H->time_seconds() + (context() == 2 ? 4.0 : 0.0);
         return;
     }
     if (live)
-        spaceext::notice(who + spaceext::tr(" entered the galactic core!", " вошёл(ла) в ядро галактики!"));
+        spaceext::notice(who + spaceext::tr(" entered the galactic core!"));
     // Steve's gift follows from reward_tick
 }
 
@@ -551,7 +548,7 @@ static void reward_tick(double now)
         if (id != spaceext::my_id())
             from = n;
     if (from.empty() && g_flags & F_ENTERED && !g_entries)
-        from = spaceext::tr("Your crew", "Ваш экипаж");
+        from = spaceext::tr("Your crew");
     if (!from.empty())
         schedule_reward(from);
 }
@@ -586,7 +583,7 @@ static void fly_step(void*)
                 std::string e = spacecoop::teleport_in_galaxy(g_fly.star);
                 if (!e.empty()) {
                     g_fly_refused++;
-                    spaceext::notice(std::string(spaceext::tr("Can't fly there: ", "Не долететь: ")) + e);
+                    spaceext::notice(std::string(spaceext::tr("Can't fly there: ")) + e);
                     g_fly = Fly();
                     return;
                 }
@@ -613,13 +610,11 @@ static void fly_step(void*)
         if (e.empty())
             g_flights++;
         else
-            spaceext::notice(std::string(spaceext::tr("Can't fly there: ", "Не долететь: ")) + e);
+            spaceext::notice(std::string(spaceext::tr("Can't fly there: ")) + e);
     }
     if (g_fly.sys)
         spaceext::notice(spaceext::tr("The galactic core is close: zoom out to the galaxy view and fly into it "
-                                      "(or \"Fly to\" again there).",
-                                      "Ядро галактики близко: отдалите камеру до карты галактики и летите в него "
-                                      "(или снова \"Лететь к\" там)."));
+                                      "(or \"Fly to\" again there)."));
     g_fly = Fly();
 }
 
@@ -628,16 +623,15 @@ static std::string fly_to_star(uint32_t star, bool enter, uint32_t sys = 0)
     if (!spaceext::in_space())
         return "not in space";
     if (is_rivals_mode())
-        return spaceext::tr("Core fly-to is disabled in Rivals mode",
-                            "Перелёт к ядру отключён в режиме соперников");
+        return spaceext::tr("Core fly-to is disabled in Rivals mode");
     if (!spacecoop::star_record(star))
         return "no such star";
     if (!has_drive())
-        return spaceext::tr("you need the interstellar drive", "нужен межзвёздный двигатель");
+        return spaceext::tr("you need the interstellar drive");
     if (spacecoop::disabled())
         return "the ship is disabled";
     if (context() != 2 && star == g_core && !spacecoop::star_record(sys))
-        return spaceext::tr("zoom out to the galaxy view first", "сначала отдалите камеру до карты галактики");
+        return spaceext::tr("zoom out to the galaxy view first");
     g_fly = Fly();
     g_fly.star = star;
     g_fly.sys = sys;
@@ -650,14 +644,12 @@ static std::string fly_to_star(uint32_t star, bool enter, uint32_t sys = 0)
 static std::string fly_to(uint8_t id)
 {
     if (is_rivals_mode())
-        return spaceext::tr("Core fly-to is disabled in Rivals mode",
-                            "Перелёт к ядру отключён в режиме соперников");
+        return spaceext::tr("Core fly-to is disabled in Rivals mode");
     if (!spacerivals::can_jump_to_partner(id))
-        return spaceext::tr("cannot fly to a rival (allies only in Rivals mode)",
-                            "нельзя лететь к сопернику (в режиме соперников только к союзникам)");
+        return spaceext::tr("cannot fly to a rival (allies only in Rivals mode)");
     auto it = g_peer.find(id);
     if (it == g_peer.end() || it->second.zone < Z_NEAR || !it->second.star)
-        return spaceext::tr("the partner is not near the core", "напарник не у ядра");
+        return spaceext::tr("the partner is not near the core");
     bool in_system = false;
     if (spaceext::ctx().partners)
         for (auto& p : spaceext::ctx().partners())
@@ -753,13 +745,12 @@ static void on_message(uint8_t kind, uint8_t from, net::Reader& r)
         if (zone >= Z_NEAR && !p.told_near && zone != Z_GATE) {
             p.told_near = true;
             if (can_alert)
-                spaceext::notice(who + spaceext::tr(" approaches the galactic core, Grox space! Fly there: co-op window (F9), Space.",
-                                                    " подлетает к ядру галактики, космос гроксов! Лететь туда: окно co-op (F9), Космос."));
+                spaceext::notice(who + spaceext::tr(" approaches the galactic core, Grox space! Fly there: co-op window (F9), Space."));
         }
         if (zone == Z_GATE && !p.told_gate && !(flags & F_ENTERED)) {
             p.told_gate = p.told_near = true;
             if (can_alert)
-                spaceext::notice(who + spaceext::tr(" is at the gate of the galactic core!", " у врат ядра галактики!"));
+                spaceext::notice(who + spaceext::tr(" is at the gate of the galactic core!"));
         }
         if (zone < Z_NEAR)
             p.told_near = p.told_gate = false;
@@ -774,7 +765,7 @@ static void on_message(uint8_t kind, uint8_t from, net::Reader& r)
                 if (spaceext::is_host())
                     spacerivals::on_core_entered(from);
             } else if (first && !has_flag(kFlagCoreTools) && can_alert) {
-                spaceext::notice(who + spaceext::tr(" has reached the galactic core.", " уже достиг(ла) ядра галактики."));
+                spaceext::notice(who + spaceext::tr(" has reached the galactic core."));
             }
         }
         return;
@@ -784,8 +775,7 @@ static void on_message(uint8_t kind, uint8_t from, net::Reader& r)
             return; // GD-01: no Core wait gate in Space Rivals
         g_peer[from].flags |= F_WAITING;
         if (!has_flag(kFlagEnteredCore) && spacerivals::can_jump_to_partner(from))
-            spaceext::notice(who + spaceext::tr(" waits for you at the galactic core: \"Fly to\" on the Space page (F9).",
-                                                " ждёт вас у ядра галактики: \"Лететь к\" на странице Космос (F9)."));
+            spaceext::notice(who + spaceext::tr(" waits for you at the galactic core: \"Fly to\" on the Space page (F9)."));
         return;
     }
     if (kind == K_REACHED) {
@@ -905,14 +895,14 @@ static std::vector<spaceext::Row> rows()
         std::vector<std::string> who;
         for (auto& [id, n] : g_reached_by)
             who.push_back(n);
-        head.text = std::string(tr("Galactic core: reached", "Ядро галактики: достигнуто")) +
-                    (who.empty() ? "" : std::string(tr(" by ", ": ")) + join(who)) +
-                    (g_flags & F_STAFF ? tr(", you have the Staff of Life", ", Посох жизни у вас") : "");
+        head.text = std::string(tr("Galactic core: reached")) +
+                    (who.empty() ? "" : std::string(tr(" by ")) + join(who)) +
+                    (g_flags & F_STAFF ? tr(", you have the Staff of Life") : "");
         head.color = 0xFF60FF60;
     } else if (g_zone == Z_GATE)
-        head.text = tr("Galactic core: you are at its gate", "Ядро галактики: вы у врат");
+        head.text = tr("Galactic core: you are at its gate");
     else if (g_zone == Z_NEAR)
-        head.text = tr("Galactic core: close, in Grox space", "Ядро галактики: близко, космос гроксов");
+        head.text = tr("Galactic core: close, in Grox space");
     else {
         // far from the core and nobody near it: no row (the page stays short in normal play)
         bool close_by = !rivals_mode && std::any_of(g_peer.begin(), g_peer.end(), [](auto& kv) {
@@ -920,15 +910,15 @@ static std::vector<spaceext::Row> rows()
         });
         if (!close_by)
             return v;
-        head.text = tr("Galactic core: not reached yet", "Ядро галактики: ещё не достигнуто");
+        head.text = tr("Galactic core: not reached yet");
     }
     v.push_back(head);
     if (rivals_mode)
         return v; // GD-01 / GD-20: no Core wait gate or Core fly-to teleport rows in Space Rivals
     if (g_waiting) {
         spaceext::Row w;
-        w.text = std::string(tr("The core waits for: ", "Ядро ждёт: ")) + join(missing());
-        w.button = tr("Enter now", "Войти сейчас");
+        w.text = std::string(tr("The core waits for: ")) + join(missing());
+        w.button = tr("Enter now");
         w.color = 0xFFFFD040;
         w.on_click = [] {
             g_alone = true;
@@ -942,20 +932,20 @@ static std::vector<spaceext::Row> rows()
         spaceext::Row r;
         std::string n = spaceext::name_of(id);
         if (p.zone == Z_GATE)
-            r.text = n + (p.flags & F_WAITING ? tr(": at the core's gate, waiting for you", ": у врат ядра, ждёт вас")
-                                              : tr(": at the gate of the galactic core", ": у врат ядра галактики"));
+            r.text = n + (p.flags & F_WAITING ? tr(": at the core's gate, waiting for you")
+                                              : tr(": at the gate of the galactic core"));
         else
-            r.text = n + tr(": near the galactic core", ": рядом с ядром галактики");
+            r.text = n + tr(": near the galactic core");
         if (p.zone == Z_GATE)
             r.color = 0xFFFFD040;
         bool there = g_zone == Z_GATE && p.zone == Z_GATE;
         if (!there && p.star && p.star != g_star && !(g_flags & F_ENTERED && p.zone == Z_GATE)) {
-            r.button = std::string(tr("Fly to ", "Лететь к ")) + n;
+            r.button = std::string(tr("Fly to ")) + n;
             uint8_t pid = id;
             r.on_click = [pid] {
                 std::string e = fly_to(pid);
                 if (!e.empty())
-                    spaceext::notice(std::string(spaceext::tr("Can't fly there: ", "Не долететь: ")) + e);
+                    spaceext::notice(std::string(spaceext::tr("Can't fly there: ")) + e);
             };
         }
         v.push_back(std::move(r));

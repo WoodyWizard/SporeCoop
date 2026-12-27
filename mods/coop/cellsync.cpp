@@ -569,7 +569,7 @@ bool downed_partner_tag(uint8_t id, std::string& out)
     auto it = g_ko.find((int)id);
     if (it == g_ko.end() || it->second.state != KO_OUT)
         return false;
-    std::string tag = format_downed_partner_tag(it->second.left, i18n::tr("DOWN ", "ПОВЕРЖЕН "), i18n::tr("s", "с"));
+    std::string tag = format_downed_partner_tag(it->second.left, i18n::tr("DOWN "), i18n::tr("s"));
     if (tag.empty())
         return false;
     out = std::move(tag);

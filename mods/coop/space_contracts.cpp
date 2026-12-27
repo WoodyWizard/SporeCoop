@@ -189,7 +189,7 @@ std::string star_name(uint32_t id)
         s = utf8(F<const uint16_t*>(r, 0x60), F<const uint16_t*>(r, 0x64));
     if (s.empty()) {
         char b[24];
-        snprintf(b, sizeof b, "%s %06X", tr("star", "звезда"), id);
+        snprintf(b, sizeof b, "%s %06X", tr("star"), id);
         s = b;
     }
     return s;
@@ -418,7 +418,7 @@ void flush_owed(void*)
             g_owed_paid_off++;
         H->log(M, SK_INFO, "contracts: an owed reward settled (%s): tool %d", o.what.c_str(), (int)tool);
         if (tool || o.type == T_NONE)
-            say(o.what + tr(": the reward you earned while away is yours now", ": награда, заработанная вне космоса, получена"));
+            say(o.what + tr(": the reward you earned while away is yours now"));
     }
 }
 
@@ -510,10 +510,10 @@ std::string title(const Contract& c)
 {
     if (c.type == T_ARMADA)
         return c.targets.empty() ? std::string("?")
-                                 : tr("pirate armada heading for ", "пиратская армада летит к ") +
+                                 : tr("pirate armada heading for ") +
                                        planet_name(c.targets[0].planet) + " (" + star_name(c.targets[0].star) + ")";
     char b[96];
-    snprintf(b, sizeof b, tr("joint survey of %d stars", "совместная разведка %d звёзд"), (int)c.targets.size());
+    snprintf(b, sizeof b, tr("joint survey of %d stars"), (int)c.targets.size());
     return b;
 }
 
@@ -528,11 +528,11 @@ std::string reward_text(const Contract& c)
 std::string reason_text(uint8_t r)
 {
     switch (r) {
-    case R_TIMEOUT: return tr("the time is up", "время вышло");
-    case R_EXPIRED: return tr("nobody took it", "никто не взялся");
-    case R_LEFT: return tr("a partner left", "напарник ушёл");
-    case R_CANCELLED: return tr("cancelled", "отменён");
-    case R_PLUNDERED: return tr("the pirates won a wave", "пираты выиграли волну");
+    case R_TIMEOUT: return tr("the time is up");
+    case R_EXPIRED: return tr("nobody took it");
+    case R_LEFT: return tr("a partner left");
+    case R_CANCELLED: return tr("cancelled");
+    case R_PLUNDERED: return tr("the pirates won a wave");
     }
     return "?";
 }
@@ -619,21 +619,21 @@ bool read_state(net::Reader& r, Contract& c, double t)
 void announce(const Contract& o, const Contract& c)
 {
     if (c.id != o.id && c.state == S_OFFERED) {
-        say(tr("New co-op contract: ", "Новый совместный контракт: ") + title(c) + ", " +
-                         reward_text(c) + tr(". Accept it on the F9 Space page", ". Принять: F9, страница Космос"));
+        say(tr("New co-op contract: ") + title(c) + ", " +
+                         reward_text(c) + tr(". Accept it on the F9 Space page"));
         return;
     }
     if (c.id != o.id || c.state >= S_DONE)
         return; // the result has its own message
     for (uint8_t id : c.crew)
         if (!o.has(id))
-            say(spaceext::name_of(id) + tr(" accepted the contract", " принял(а) контракт"));
+            say(spaceext::name_of(id) + tr(" accepted the contract"));
     if (c.state == S_ACTIVE && o.state == S_OFFERED)
-        say(tr("Contract started: ", "Контракт начался: ") + title(c) + ", " + mmss(c.deadline - now()) +
-                         tr(" to do it", " на выполнение"));
+        say(tr("Contract started: ") + title(c) + ", " + mmss(c.deadline - now()) +
+                         tr(" to do it"));
     if (c.type == T_ARMADA && c.up && !o.up) {
         char b[160];
-        snprintf(b, sizeof b, tr("The armada attacks: wave %d/%d, %d ships", "Армада атакует: волна %d/%d, кораблей: %d"),
+        snprintf(b, sizeof b, tr("The armada attacks: wave %d/%d, %d ships"),
                  c.wave, c.waves, c.up);
         say(b);
     }
@@ -644,7 +644,7 @@ void announce(const Contract& o, const Contract& c)
                 for (auto& t : c.targets)
                     d += t.done;
                 char b[160];
-                snprintf(b, sizeof b, tr("%s surveyed together (%d/%d)", "%s разведана вместе (%d/%d)"),
+                snprintf(b, sizeof b, tr("%s surveyed together (%d/%d)"),
                          star_name(c.targets[i].star).c_str(), d, (int)c.targets.size());
                 say(b);
             }
@@ -738,7 +738,7 @@ static void on_result_now(const PendingContractResult& result)
     const auto& [epoch, id, ok, reason, money_, tool, recipient, crew_names, type] = result;
     const auto [mine, pay, shared] = recipient;
     if (!ok) {
-        say(tr("Contract failed: ", "Контракт провален: ") + reason_text(reason));
+        say(tr("Contract failed: ") + reason_text(reason));
         return;
     }
     if (g_rewarded == id)
@@ -758,7 +758,7 @@ static void on_result_now(const PendingContractResult& result)
         o.type = owe_tool ? type : T_NONE;
         o.hash = owe_tool ? tool : 0;
         o.epoch = spaceext::world_epoch();
-        o.what = tr("Contract", "Контракт");
+        o.what = tr("Contract");
         g_owed.push_back(o);
         H->log(M, SK_INFO, "contracts: reward of contract %u owed (outside Space): money %d tool %08X", id, o.money, o.hash);
     }
@@ -771,15 +771,15 @@ static void on_result_now(const PendingContractResult& result)
     if (got_tool)
         n_tools++;
     n_rewards++;
-    std::string s = tr("Contract done! Reward: $", "Контракт выполнен! Награда: $") + std::to_string(money_);
+    std::string s = tr("Contract done! Reward: $") + std::to_string(money_);
     if (shared)
-        s += tr(" to the shared budget", " в общий бюджет");
+        s += tr(" to the shared budget");
     if (got_tool)
         s += " + " + tool_name(my_tool);
     else if (mine && !plan.wait && tool && has_tool(tool))
-        s += tr(" (the tool is already in your cargo)", " (инструмент у вас уже есть)");
+        s += tr(" (the tool is already in your cargo)");
     if (!mine)
-        s = crew_names + tr(" completed a contract: $", " выполнили контракт: $") + std::to_string(money_);
+        s = crew_names + tr(" completed a contract: $") + std::to_string(money_);
     say(s);
 }
 
@@ -1049,7 +1049,7 @@ std::string jump_to(uint32_t star)
     snprintf(b, sizeof b, "0x%X", star);
     std::string r = spacecoop::debug({"jumpto", b}); // the native travel of spacecoop.cpp (docs/re/space.md 7.3)
     if (r != "jumping")
-        say(tr("Can't jump: ", "Прыжок невозможен: ") + r);
+        say(tr("Can't jump: ") + r);
     return r;
 }
 
@@ -1988,7 +1988,7 @@ std::vector<spaceext::Row> rows()
     };
     auto jump_row = [&](spaceext::Row& r, uint32_t star) {
         if (star && star != here) {
-            r.button = tr("Jump there", "Прыгнуть");
+            r.button = tr("Jump there");
             r.on_click = [current, star] {
                 if (current())
                     jump_to(star);
@@ -1997,7 +1997,7 @@ std::vector<spaceext::Row> rows()
     };
     auto accept_row = [&](spaceext::Row& r) {
         if (!in && spacelogic::contract_accept_allowed(g.state, S_OFFERED, S_ACTIVE, contract_has_zero_progress())) {
-            r.button = tr("Accept", "Принять");
+            r.button = tr("Accept");
             r.on_click = [current] {
                 if (current())
                     accept_mine();
@@ -2007,26 +2007,26 @@ std::vector<spaceext::Row> rows()
     char b[200];
     if (g.state == S_DONE || g.state == S_FAILED) {
         spaceext::Row r;
-        r.text = g.state == S_DONE ? tr("Contract done: ", "Контракт выполнен: ") + reward_text(g)
-                                   : tr("Contract failed: ", "Контракт провален: ") + reason_text(g.reason);
+        r.text = g.state == S_DONE ? tr("Contract done: ") + reward_text(g)
+                                   : tr("Contract failed: ") + reason_text(g.reason);
         r.color = g.state == S_DONE ? 0xFF60FF60 : 0xFFFF6040;
         v.push_back(std::move(r));
         return v;
     }
     if (g.state == S_OFFERED) {
         spaceext::Row r1, r2;
-        snprintf(b, sizeof b, tr(": %d ships needed", ": нужно кораблей: %d"), (int)g.needed);
-        r1.text = tr("Contract: ", "Контракт: ") + title(g) + b;
+        snprintf(b, sizeof b, tr(": %d ships needed"), (int)g.needed);
+        r1.text = tr("Contract: ") + title(g) + b;
         r1.color = 0xFFFFD040;
         accept_row(r1);
         if (in) {
-            snprintf(b, sizeof b, tr(" (accepted, %d more)", " (принят, ещё %d)"), (int)(g.needed - g.crew.size()));
+            snprintf(b, sizeof b, tr(" (accepted, %d more)"), (int)(g.needed - g.crew.size()));
             r1.text += b;
         }
         const char* rew_lbl = spaceext::rivals()
-                                  ? tr("Reward each: ", "Награда каждому: ")
-                                  : tr("Reward (shared budget): ", "Награда (общий бюджет): ");
-        r2.text = rew_lbl + reward_text(g) + ", " + mmss(g.deadline - t) + tr(" to accept", " на ответ");
+                                  ? tr("Reward each: ")
+                                  : tr("Reward (shared budget): ");
+        r2.text = rew_lbl + reward_text(g) + ", " + mmss(g.deadline - t) + tr(" to accept");
         if (g.type == T_ARMADA && !g.targets.empty())
             jump_row(r2, g.targets[0].star);
         v.push_back(std::move(r1));
@@ -2039,11 +2039,11 @@ std::vector<spaceext::Row> rows()
     if (g.type == T_ARMADA && !g.targets.empty()) {
         uint32_t s = g.targets[0].star;
         if (g.up)
-            snprintf(b, sizeof b, tr(": wave %d/%d, %d ships, ", ": волна %d/%d, кораблей %d, "), g.wave, g.waves, g.left);
+            snprintf(b, sizeof b, tr(": wave %d/%d, %d ships, "), g.wave, g.waves, g.left);
         else
-            snprintf(b, sizeof b, tr(": wave %d/%d when %d crew are there, ", ": волна %d/%d, когда там %d из экипажа, "),
+            snprintf(b, sizeof b, tr(": wave %d/%d when %d crew are there, "),
                      g.wave, g.waves, (int)g.needed);
-        r1.text = tr("Armada at ", "Армада у ") + planet_name(g.targets[0].planet) + b + mmss(g.deadline - t);
+        r1.text = tr("Armada at ") + planet_name(g.targets[0].planet) + b + mmss(g.deadline - t);
         jump_row(r1, s);
         // Native Land uses the currently selected planet, which can change after the row was drawn.
         auto at_colony = [planet = g.targets[0].planet] {
@@ -2051,13 +2051,13 @@ std::vector<spaceext::Row> rows()
         };
         int ctx = a_Context ? cdecl_call<int>(a_Context) : -1;
         if (in && here == s && ctx == 1 && at_colony()) {
-            r1.button = tr("Land", "Сесть");
+            r1.button = tr("Land");
             r1.on_click = [current, at_colony] {
                 if (!current() || !at_colony() || (g_contract_button_fix && (g.state != S_ACTIVE || !g.has(spaceext::my_id()))))
                     return;
                 std::string e = spacecoop::debug({"land"});
                 if (e != "landing")
-                    say(tr("Can't land: ", "Посадка невозможна: ") + e);
+                    say(tr("Can't land: ") + e);
             };
         }
         v.push_back(std::move(r1));
@@ -2065,29 +2065,29 @@ std::vector<spaceext::Row> rows()
         int d = 0;
         for (auto& tg : g.targets)
             d += tg.done;
-        snprintf(b, sizeof b, tr("Survey: %d/%d stars, ", "Разведка: %d/%d звёзд, "), d, (int)g.targets.size());
+        snprintf(b, sizeof b, tr("Survey: %d/%d stars, "), d, (int)g.targets.size());
         r1.text = b + mmss(g.deadline - t);
         v.push_back(std::move(r1));
         for (auto& tg : g.targets) {
             spaceext::Row r;
             if (tg.done) {
-                r.text = "  " + star_name(tg.star) + tr(": surveyed", ": разведана");
+                r.text = "  " + star_name(tg.star) + tr(": surveyed");
                 r.color = 0xFF60FF60;
             } else {
                 int n = 0;
                 for (uint8_t id : g.crew)
                     n += star_of_player(id) == tg.star;
-                snprintf(b, sizeof b, tr(": crew here %d/%d", ": экипаж здесь %d/%d"), n, (int)g.crew.size());
+                snprintf(b, sizeof b, tr(": crew here %d/%d"), n, (int)g.crew.size());
                 r.text = "  " + star_name(tg.star) + b;
                 // GD-45 (BUG-1814): Remove free instant "Jump there" teleport on Survey contracts; fly under normal drive/fuel.
                 if (tg.star && tg.star != here)
-                    r.text += tr(" (fly there)", " (летите туда)");
+                    r.text += tr(" (fly there)");
             }
             v.push_back(std::move(r));
         }
     }
     spaceext::Row r2;
-    r2.text = tr("Crew: ", "Экипаж: ") + names(g.crew) + tr(", reward ", ", награда ") + reward_text(g);
+    r2.text = tr("Crew: ") + names(g.crew) + tr(", reward ") + reward_text(g);
     accept_row(r2);
     v.push_back(std::move(r2));
     return v;
@@ -2102,13 +2102,13 @@ void draw_overlay()
     char b[200];
     double left = g.deadline - now();
     if (g.type == T_ARMADA)
-        snprintf(b, sizeof b, tr("CONTRACT  armada wave %d/%d  ships %d  %s", "КОНТРАКТ  армада, волна %d/%d  кораблей %d  %s"),
+        snprintf(b, sizeof b, tr("CONTRACT  armada wave %d/%d  ships %d  %s"),
                  g.wave, g.waves, g.left, mmss(left).c_str());
     else {
         int d = 0;
         for (auto& tg : g.targets)
             d += tg.done;
-        snprintf(b, sizeof b, tr("CONTRACT  survey %d/%d stars  %s", "КОНТРАКТ  разведка %d/%d звёзд  %s"), d,
+        snprintf(b, sizeof b, tr("CONTRACT  survey %d/%d stars  %s"), d,
                  (int)g.targets.size(), mmss(left).c_str());
     }
     H->overlay_text(sw / 2 - utf8::overlay_width(b) / 2, 70, // cells, not bytes (BUG-0159)

@@ -2394,9 +2394,9 @@ static void enforce_posse_cap_task(void*)
         double now = H->time_seconds();
         if (now - g_posse_cap_notice_at >= 30.0) {
             g_posse_cap_notice_at = now;
-            spaceext::notice(spaceext::tr("Co-op fleet limit: max ", "Лимит флота co-op: максимум ") +
+            spaceext::notice(spaceext::tr("Co-op fleet limit: max ") +
                              std::to_string(cap) +
-                             spaceext::tr(" ally ships per player", " кораблей союзников на игрока"));
+                             spaceext::tr(" ally ships per player"));
         }
     }
 }

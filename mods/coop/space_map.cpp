@@ -1147,7 +1147,7 @@ static void flush_kept_restore_task(void*)
     spaceext::send(K_KEPT_DONE, w);
     g_force_send = true; // the roster with them, at once
     if (g_restored)
-        spaceext::notice(spaceext::tr("Your colonies are back in your empire.", "Ваши колонии снова в вашей империи."));
+        spaceext::notice(spaceext::tr("Your colonies are back in your empire."));
 }
 
 static void kept_tick(double now)
@@ -1580,7 +1580,7 @@ static void draw_map()
             else
                 text(v.x - 6, v.y - 10, col, "○");
             if (names || v.home) {
-                std::string t = v.home ? nm + spaceext::tr("'s home", ": дом") : nm;
+                std::string t = v.home ? nm + spaceext::tr("'s home") : nm;
                 text(v.x + 18, v.y - 10, (col & 0x00FFFFFF) | 0xD0000000, t);
                 // only the name is clickable: a click on the star itself stays the game's (its
                 // own flight in range, the star's card)
@@ -1599,7 +1599,7 @@ static void draw_map()
         uint32_t col = player_color(id);
         std::string t = spaceext::name_of(id);
         if (!w.star)
-            t += spaceext::tr(" (flying)", " (в полёте)");
+            t += spaceext::tr(" (flying)");
         int x, y;
         if (project(w.pos, sw, sh, x, y)) {
             std::string s = "▼ " + t; // ▼
@@ -1704,8 +1704,7 @@ static std::string fly_to(uint32_t star, bool pay, uint8_t owner = 0xFF)
     // SP-04: in Space Rivals only allow flying directly to allied partners' colonies.
     if (owner != 0xFF) {
         if (!spacerivals::can_jump_to_partner(owner))
-            return spaceext::tr("cannot fly to a rival (allies only in Rivals mode)",
-                                "нельзя лететь к сопернику (в режиме соперников только к союзникам)");
+            return spaceext::tr("cannot fly to a rival (allies only in Rivals mode)");
     } else if (spaceext::rivals() || spacerivals::active()) {
         uint8_t me = spaceext::my_id();
         bool rival_star = false;
@@ -1721,8 +1720,7 @@ static std::string fly_to(uint32_t star, bool pay, uint8_t owner = 0xFF)
             }
         }
         if (rival_star && !allowed_star)
-            return spaceext::tr("cannot fly to a rival (allies only in Rivals mode)",
-                                "нельзя лететь к сопернику (в режиме соперников только к союзникам)");
+            return spaceext::tr("cannot fly to a rival (allies only in Rivals mode)");
     }
     int cost = 0;
     void* emp = player_empire();
@@ -1736,7 +1734,7 @@ static std::string fly_to(uint32_t star, bool pay, uint8_t owner = 0xFF)
             cost = 0;
         if (cost > F<int>(emp, 0xD0)) {
             char b[96];
-            snprintf(b, sizeof b, "%s %d", spaceext::tr("not enough money for the trip:", "не хватает денег на перелёт:"),
+            snprintf(b, sizeof b, "%s %d", spaceext::tr("not enough money for the trip:"),
                      cost);
             return b;
         }
@@ -1761,8 +1759,7 @@ static std::string go_to_partner(uint8_t id)
 {
     // SP-04: enforce Space Rivals ally-only jump/teleport check even when the partner is in galaxy view (w.star == 0).
     if (!spacerivals::can_jump_to_partner(id))
-        return spaceext::tr("cannot jump to a rival (allies only in Rivals mode)",
-                            "нельзя прыгать к сопернику (в режиме соперников только к союзникам)");
+        return spaceext::tr("cannot jump to a rival (allies only in Rivals mode)");
     Where w;
     if (!where_is(id, w))
         return "the partner's place is not known";
@@ -1800,7 +1797,7 @@ static void click_task(void* p)
     std::string e = t->colony ? fly_to(t->star, true, t->id)
                               : (t->event_beacon && t->star ? fly_to(t->star, false, t->id) : go_to_partner(t->id));
     if (!e.empty())
-        spaceext::notice(spaceext::tr("can't fly there: ", "не долететь: ") + e);
+        spaceext::notice(spaceext::tr("can't fly there: ") + e);
     delete t;
 }
 
@@ -1863,23 +1860,23 @@ static std::string place_text(uint8_t id)
 {
     Where w;
     if (!where_is(id, w))
-        return spaceext::tr("somewhere in space", "где-то в космосе");
+        return spaceext::tr("somewhere in space");
     if (!w.star) {
         uint32_t s = nearest_star(w.pos);
         std::string n = s ? star_name(s) : "";
-        return n.empty() ? spaceext::tr("flying in the galaxy", "летит по галактике")
-                         : std::string(spaceext::tr("flying near ", "летит у ")) + n;
+        return n.empty() ? spaceext::tr("flying in the galaxy")
+                         : std::string(spaceext::tr("flying near ")) + n;
     }
     const Roster* r = roster_of(id);
     std::string n = r && r->star_now == w.star && !r->star_now_name.empty() ? r->star_now_name : star_name(w.star);
     if (n.empty())
-        n = spaceext::tr("a star", "звезда");
+        n = spaceext::tr("a star");
     for (auto& p : spaceext::ctx().partners ? spaceext::ctx().partners() : std::vector<spacecoop::Partner>{})
         if (p.id == id && (p.place & 0x40000000u) && r)
             for (auto& c : r->colonies)
                 if (c.planet == (p.place & 0x3FFFFFFFu) && !c.name.empty())
-                    return spaceext::tr("on ", "на ") + c.name + " (" + n + ")";
-    return spaceext::tr("at ", "у звезды ") + n;
+                    return spaceext::tr("on ") + c.name + " (" + n + ")";
+    return spaceext::tr("at ") + n;
 }
 
 static std::string spice_text(const Colony& c)
@@ -1889,7 +1886,7 @@ static std::string spice_text(const Colony& c)
     if (!c.spice_name.empty())
         return c.spice_name;
     if (!c.spice[0])
-        return spaceext::tr("no spice", "без специй");
+        return spaceext::tr("no spice");
     char b[24];
     snprintf(b, sizeof b, "spice %08X", c.spice[0]);
     return b;
@@ -1916,11 +1913,11 @@ static std::vector<spaceext::Row> rows()
         a.text = nm + ": " + place_text(id);
         a.color = col;
         if (known && (!w.star || w.star != here) && spacerivals::can_jump_to_partner(id)) {
-            a.button = spaceext::tr("Fly there", "Лететь туда");
+            a.button = spaceext::tr("Fly there");
             a.on_click = [id] {
                 std::string e = go_to_partner(id);
                 if (!e.empty())
-                    spaceext::notice(spaceext::tr("can't fly there: ", "не долететь: ") + e);
+                    spaceext::notice(spaceext::tr("can't fly there: ") + e);
             };
         }
         v.push_back(std::move(a));
@@ -1940,10 +1937,10 @@ static std::vector<spaceext::Row> rows()
             pick = 0;
         if (n > 1) {
             spaceext::Row b;
-            b.text = std::string("  ") + nm + spaceext::tr("'s colonies: ", ": колонии ") + std::to_string(pick + 1) +
-                     "/" + std::to_string(n) + spaceext::tr(" (\u25CB on the galaxy map)", " (\u25CB на карте галактики)");
+            b.text = std::string("  ") + nm + spaceext::tr("'s colonies: ") + std::to_string(pick + 1) +
+                     "/" + std::to_string(n) + spaceext::tr(" (\u25CB on the galaxy map)");
             b.color = col;
-            b.button = spaceext::tr("Next", "Дальше");
+            b.button = spaceext::tr("Next");
             b.on_click = [id] { g_col_pick[id]++; };
             v.push_back(std::move(b));
         }
@@ -1951,19 +1948,19 @@ static std::vector<spaceext::Row> rows()
         spaceext::Row cr;
         std::string sn = c.star_name.empty() ? star_name(c.star) : c.star_name;
         std::string cities = std::to_string(c.cities) +
-                             (c.cities == 1 ? spaceext::tr(" city", " город") : spaceext::tr(" cities", " гор."));
-        cr.text = std::string("  ") + (n == 1 ? spaceext::tr("colony ", "колония ") : "") +
-                  (c.name.empty() ? spaceext::tr("a planet", "планета") : c.name) + (sn.empty() ? "" : " (" + sn + ")") +
+                             (c.cities == 1 ? spaceext::tr(" city") : spaceext::tr(" cities"));
+        cr.text = std::string("  ") + (n == 1 ? spaceext::tr("colony ") : "") +
+                  (c.name.empty() ? spaceext::tr("a planet") : c.name) + (sn.empty() ? "" : " (" + sn + ")") +
                   ": " + spice_text(c) + ", " + cities;
         cr.color = col;
         if (c.star != here && spacerivals::can_jump_to_partner(id)) {
-            cr.button = spaceext::tr("Fly there", "Лететь туда");
+            cr.button = spaceext::tr("Fly there");
             uint32_t star = c.star;
             uint8_t owner = id;
             cr.on_click = [star, owner] {
                 std::string e = fly_to(star, true, owner);
                 if (!e.empty())
-                    spaceext::notice(spaceext::tr("can't fly there: ", "не долететь: ") + e);
+                    spaceext::notice(spaceext::tr("can't fly there: ") + e);
             };
         }
         v.push_back(std::move(cr));

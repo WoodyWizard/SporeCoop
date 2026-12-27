@@ -5797,9 +5797,9 @@ static int SK_THISCALL h_CitizenTD(void* comb, float dmg, uint32_t pol, int type
                 g_chief_rescues++;
                 // GD-69: rescue CD visibility in feed notice
                 if (C.notice)
-                    C.notice(C.sess->name_of(rescuer) + " " + i18n::tr("saved", "спас вождя") + " " +
+                    C.notice(C.sess->name_of(rescuer) + " " + i18n::tr("saved") + " " +
                              C.sess->name_of(o) +
-                             i18n::tr("'s chief (60s cooldown)", " (перезарядка 60 с)"));
+                             i18n::tr("'s chief (60s cooldown)"));
                 if (rd.set_hp > 0.f)
                     game::set_health(victim, rd.set_hp);
                 if (rd.block_hit) {

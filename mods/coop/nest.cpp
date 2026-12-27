@@ -576,7 +576,7 @@ static bool SK_CDECL h_JoinNestHerd(void* nestObj)
                 H->log(M, SK_INFO,
                        "nest: blocked Host migrating onto rival Guest's home nest at (%.1f %.1f %.1f) (GD-54)",
                        npos.x, npos.y, npos.z);
-            notify::show(i18n::tr("That nest belongs to another player", "Это гнездо принадлежит другому игроку"),
+            notify::show(i18n::tr("That nest belongs to another player"),
                          "info");
             return false;
         }

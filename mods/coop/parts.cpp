@@ -318,15 +318,15 @@ static void flush_part_notifies_task(void*)
             joined += names[i];
         }
         if (item.keys.size() == 1 && names.size() == 1) {
-            C.feed(item.finder + i18n::tr(" unlocked part: ", " открыл(а) деталь: ") + joined +
+            C.feed(item.finder + i18n::tr(" unlocked part: ") + joined +
                    i18n::parts_in_editor_suffix(1));
         } else if (names.size() >= item.keys.size()) {
-            C.feed(item.finder + i18n::tr(" unlocked parts: ", " открыл(а) детали: ") + joined +
+            C.feed(item.finder + i18n::tr(" unlocked parts: ") + joined +
                    i18n::parts_in_editor_suffix(item.keys.size()));
         } else {
             const size_t extra = item.keys.size() - names.size();
-            C.feed(item.finder + i18n::tr(" unlocked parts: ", " открыл(а) детали: ") + joined + " (+" +
-                   std::to_string(extra) + i18n::tr(" more)", " ещё)") +
+            C.feed(item.finder + i18n::tr(" unlocked parts: ") + joined + " (+" +
+                   std::to_string(extra) + i18n::tr(" more)") +
                    i18n::parts_in_editor_suffix(item.keys.size()));
         }
     }

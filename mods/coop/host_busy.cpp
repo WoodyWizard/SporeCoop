@@ -530,8 +530,7 @@ static void guest_tick(double now)
     }
     g_civ_planner_holding = civ_planner_wait;
     if (planner_capped) {
-        feed(i18n::tr("Rivals: host City Planner pause limit (60 s) reached; resuming your game",
-                      "Соперники: достигнут лимит паузы Планировщика хоста (60 с); игра продолжается"));
+        feed(i18n::tr("Rivals: host City Planner pause limit (60 s) reached; resuming your game"));
     }
     // BUG-1670 / BUG-1789 (GAW-03) / BUG-2034: in GA Play Mode, never pause/double-pause teammates when no_mp_pause is on.
     bool scenario_wait = !no_mp_pause && g_space_fix && ga_play_coop_enabled() && g_mode == modes::kScenario &&
@@ -566,9 +565,8 @@ static void guest_tick(double now)
         if (civ_planner_wait) {
             g_hold_was_planner = true;
             if (g_planner_toast_debounce.step(true, now) == civlogic::PlannerToastEvent::ShowPause)
-                feed(host + i18n::tr(" opened City Planner: your game waits until ",
-                                     " открыл Планировщик города: ваша игра ждёт, пока ") +
-                     host + i18n::tr(" closes it", " его не закроет"));
+                feed(host + i18n::tr(" opened City Planner: your game waits until ") +
+                     host + i18n::tr(" closes it"));
         } else if (g_hold_was_planner) {
             g_planner_toast_debounce.reset();
             g_hold_was_planner = false;

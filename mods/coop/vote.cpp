@@ -714,7 +714,7 @@ static bool guest_plays_own_creation();
 bool open_own_editor(uint32_t editor_id)
 {
     if (g_sess.connected() && game::mode_id() == modes::kCreature && revive::down()) {
-        feed(i18n::tr("Cannot enter editor while downed", "Нельзя войти в редактор, пока вы без сознания"));
+        feed(i18n::tr("Cannot enter editor while downed"));
         return false;
     }
     uintptr_t submit = H->sym("Editors::EditorRequest::Submit");
@@ -1107,8 +1107,8 @@ bool SK_THISCALL h_CreatureGameMsg(void* self, uint32_t id, void* data)
                     g_sess.send_reliable_to(0, net::MSG_DNA_ADD, w);
                 }
                 LOG("own editor refund: +%.0f spendable DNA (now %.0f, GD-51)", refund, game::dna());
-                feed(std::string(i18n::tr("Parts refunded +", "Возврат за детали: +")) +
-                     std::to_string((int)std::lround(refund)) + i18n::tr(" DNA", " ДНК"));
+                feed(std::string(i18n::tr("Parts refunded +")) +
+                     std::to_string((int)std::lround(refund)) + i18n::tr(" DNA"));
             }
         }
     }
@@ -1221,8 +1221,7 @@ bool SK_CDECL h_Submit(void* req)
         }
         if (mode == modes::kCreature)
             exit_avatar_mating_bt("blocked while knocked out (BUG-1685)");
-        feed(i18n::tr("You cannot open the editor or evolve while knocked out!",
-                      "Нельзя открыть редактор или эволюционировать, пока вы без сознания!"));
+        feed(i18n::tr("You cannot open the editor or evolve while knocked out!"));
         return false;
     }
     if (!g_vote_bypass && req && stage_mode(mode) && g_sess.connected() && g_sess.players().size() > 1) {
@@ -1261,7 +1260,7 @@ bool SK_CDECL h_Submit(void* req)
             if (req_stage_end)
                 clear_stage_end_flag(mode, "downed player editor request refused");
             exit_avatar_mating_bt("downed player editor request refused");
-            feed(i18n::tr("Cannot enter editor while downed", "Нельзя войти в редактор, пока вы без сознания"));
+            feed(i18n::tr("Cannot enter editor while downed"));
             return false;
         }
         if (rivals_stage && !req_stage_end) {
@@ -1296,13 +1295,11 @@ bool SK_CDECL h_Submit(void* req)
             if (rivals::draft_state().active) {
                 LOG("evolution: Rivals stage (%s): host stage-end editor %08X held until winner draft finishes",
                     modes::mode_name(mode), editor);
-                feed(i18n::tr("Rivals: wait until the winner draft finishes before advancing to the next stage",
-                              "Соперники: дождитесь окончания драфта победителя перед переходом на следующий этап"));
+                feed(i18n::tr("Rivals: wait until the winner draft finishes before advancing to the next stage"));
             } else {
                 LOG("evolution: Rivals stage (%s): host stage-end editor %08X held until catch-up timer ends",
                     modes::mode_name(mode), editor);
-                feed(i18n::tr("Rivals: wait until the catch-up timer ends before advancing to the next stage",
-                              "Соперники: дождитесь окончания таймера догоняния перед переходом на следующий этап"));
+                feed(i18n::tr("Rivals: wait until the catch-up timer ends before advancing to the next stage"));
             }
             return false;
         } else if (rivals_stage && rivals::active_in_stage() && req_stage_end &&
@@ -1400,18 +1397,15 @@ bool SK_CDECL h_Submit(void* req)
                 if (rivals::draft_state().active) {
                     LOG("evolution: Rivals stage (%s): guest stage-end request waits for winner draft",
                         modes::mode_name(mode));
-                    feed(i18n::tr("Rivals: wait until the winner draft finishes before advancing to the next stage",
-                                  "Соперники: дождитесь окончания драфта победителя перед переходом на следующий этап"));
+                    feed(i18n::tr("Rivals: wait until the winner draft finishes before advancing to the next stage"));
                 } else if (rivals::is_catchup_active()) {
                     LOG("evolution: Rivals stage (%s): guest stage-end request waits for catch-up timer",
                         modes::mode_name(mode));
-                    feed(i18n::tr("Rivals: wait until the catch-up timer ends before advancing to the next stage",
-                                  "Соперники: дождитесь окончания таймера догоняния перед переходом на следующий этап"));
+                    feed(i18n::tr("Rivals: wait until the catch-up timer ends before advancing to the next stage"));
                 } else {
                     LOG("evolution: Rivals stage (%s): guest stage-end request waits for host stage transition",
                         modes::mode_name(mode));
-                    feed(i18n::tr("Rivals: wait for the host to start the next stage transition",
-                                  "Соперники: дождитесь, пока хост начнёт переход на следующий этап"));
+                    feed(i18n::tr("Rivals: wait for the host to start the next stage transition"));
                 }
             } else if (mode == modes::kCreature && own_progress::active()) { // BUG-1469: told who still fills a bar
                 LOG("evolution: this guest's stage-end request waits for every player's bar and the host's vote (BUG-1469)");
@@ -1419,14 +1413,11 @@ bool SK_CDECL h_Submit(void* req)
             } else {
                 LOG("evolution: this guest's stage-end request is not taken: the host moves everybody on (BUG-1085/BUG-1749)");
                 if (mode == modes::kTribe)
-                    feed(i18n::tr("the host moves everybody on to the Civilization stage (after a vote)",
-                                  "Хост переводит всех на этап «Цивилизация» (после голосования)"));
+                    feed(i18n::tr("the host moves everybody on to the Civilization stage (after a vote)"));
                 else if (mode == modes::kCiv)
-                    feed(i18n::tr("the host moves everybody on to the Space stage (after a vote)",
-                                  "Хост переводит всех на этап «Космос» (после голосования)"));
+                    feed(i18n::tr("the host moves everybody on to the Space stage (after a vote)"));
                 else
-                    feed(i18n::tr("the host moves everybody on to the Tribe stage (after a vote)",
-                                  "Хост переводит всех на этап «Племя» (после голосования)"));
+                    feed(i18n::tr("the host moves everybody on to the Tribe stage (after a vote)"));
             }
             return false;
         } else if (designs::own_outfitter(req, mode, editor, host_world_now() != host_world::HostWorld::Same)) {
@@ -1538,12 +1529,10 @@ static bool switch_hold(bool at_end, void* from)
             set_ready(true);
         } else if (cellsync::rivals_active()) {
             LOG("the Creature stage: Cell Rivals guest switch held for host transition (DESIGN-05)");
-            feed(i18n::tr("Cell Rivals: waiting for the host to advance everyone to the Creature stage",
-                          "Соперники (Клетка): ожидание перехода хоста на этап Существо для всех"));
+            feed(i18n::tr("Cell Rivals: waiting for the host to advance everyone to the Creature stage"));
         } else if (!settings::on(settings::kSwitchVote)) {
             LOG("the Creature stage: guest switch held while core.switch_vote is off, host advances everyone (DESIGN-05)");
-            feed(i18n::tr("The host moves everyone on to the Creature stage",
-                          "Хост переведёт всех на этап Существо"));
+            feed(i18n::tr("The host moves everyone on to the Creature stage"));
         } else {
             LOG("the Creature stage: a guest's own switch is not taken, the host starts it for everybody (BUG-0315)");
             feed(i18n::tr("the host moves everybody on to the Creature stage (after a vote)"));
@@ -1647,12 +1636,10 @@ static bool own_end_hold(bool at_end)
             g_own_end_held++;
             if (draft) {
                 LOG("the Creature stage waits until the Cell Rivals draft finishes (BUG-1551, at_end=%d)", (int)at_end);
-                feed(i18n::tr("Cell Rivals: wait until the winner draft finishes before moving on to the Creature stage",
-                              "Соперники (Клетка): дождитесь окончания драфта победителя перед переходом на этап Существо"));
+                feed(i18n::tr("Cell Rivals: wait until the winner draft finishes before moving on to the Creature stage"));
             } else {
                 LOG("the Creature stage waits until the Cell Rivals catch-up timer ends (BUG-1551, at_end=%d)", (int)at_end);
-                feed(i18n::tr("Cell Rivals: wait until the catch-up timer ends before moving on to the Creature stage",
-                              "Соперники (Клетка): дождитесь окончания таймера догоняния перед переходом на этап Существо"));
+                feed(i18n::tr("Cell Rivals: wait until the catch-up timer ends before moving on to the Creature stage"));
             }
             return true;
         }
@@ -1724,8 +1711,7 @@ void SK_CDECL h_CellToCreature()
     parts::snapshot_cell_transition(); // Audit #316 #8: capture Cell parts_mask & leftover DNA before leaving Cell
     if (g_sess.connected() && cellsync::downed() && !g_switch_go) {
         // BUG-1685 (#2): block Cell->Creature stage advance while Knocked Out.
-        feed(i18n::tr("You cannot advance to Creature Stage while knocked out!",
-                      "Нельзя перейти на этап Существо, пока вы без сознания!"));
+        feed(i18n::tr("You cannot advance to Creature Stage while knocked out!"));
         return;
     }
     if (game::leaving_stage() && !g_switch_go) {
@@ -1754,8 +1740,7 @@ void SK_CDECL h_CellStageEnd()
     parts::snapshot_cell_transition(); // Audit #316 #8: capture Cell parts_mask & leftover DNA before leaving Cell
     if (g_sess.connected() && cellsync::downed() && !g_end_go && !g_switch_go) {
         // BUG-1685 (#2): block Cell stage-end sequence while Knocked Out.
-        feed(i18n::tr("You cannot advance to Creature Stage while knocked out!",
-                      "Нельзя перейти на этап Существо, пока вы без сознания!"));
+        feed(i18n::tr("You cannot advance to Creature Stage while knocked out!"));
         return;
     }
     if (own_end_hold(true))
@@ -1949,11 +1934,11 @@ void handle_vote_reject(uint8_t from)
         nm = "P" + std::to_string(from);
     if (g_vote_superweapon) {
         trace::line("vote", "player %u (%s) vetoed superweapon vote '%s'", (unsigned)from, nm.c_str(), g_vote.text.c_str());
-        notice(nm + i18n::tr(" vetoed the superweapon: cancelled", " наложил(а) вето на супероружие: отменено"), -1);
+        notice(nm + i18n::tr(" vetoed the superweapon: cancelled"), -1);
         drop_vote("vetoed");
     } else {
         trace::line("vote", "player %u (%s) voted Not yet on '%s'", (unsigned)from, nm.c_str(), g_vote.text.c_str());
-        notice(nm + i18n::tr(" voted Not yet", " проголосовал(а) «Не сейчас»"), -1);
+        notice(nm + i18n::tr(" voted Not yet"), -1);
     }
 }
 
@@ -2009,7 +1994,7 @@ void offer_take()
     if (!id)
         return;
     if (revive::down()) {
-        feed(i18n::tr("Cannot enter editor while downed", "Нельзя войти в редактор, пока вы без сознания"));
+        feed(i18n::tr("Cannot enter editor while downed"));
         return;
     }
     g_vote_stats.offers_taken++;
@@ -2160,7 +2145,7 @@ void vote_tick(double now)
     if (!g_vote.active || g_sess.role() != net::Role::Host)
         return;
     if (g_vote.guest_requester && !same_requester(g_vote.guest_requester, g_vote.requester_join)) {
-        notice(g_vote.text + i18n::tr(": cancelled (the requester left)", ": отменено (инициатор вышел)"), -1);
+        notice(g_vote.text + i18n::tr(": cancelled (the requester left)"), -1);
         drop_vote("the superweapon requester left");
         return;
     }
@@ -2255,14 +2240,14 @@ void vote_tick(double now)
     }
     if (g_vote_start_fix && g_vote_superweapon && in_world <= 1) {
         // BUG-1946: never auto-fire a superweapon solo if no other in-world player can vote.
-        notice(g_vote.text + i18n::tr(": cancelled (alone)", ": отменено (вы один)"), -1);
+        notice(g_vote.text + i18n::tr(": cancelled (alone)"), -1);
         drop_vote("alone");
     } else if (all)
         finish_vote("everybody is ready");
     else if (g_vote.left <= 0) {
         // GD-15 (BUG-1817): Civ superweapon votes fail closed on timeout instead of auto-firing.
         if (g_vote_superweapon) {
-            notice(g_vote.text + i18n::tr(": cancelled (time is up)", ": отменено (время вышло)"), -1);
+            notice(g_vote.text + i18n::tr(": cancelled (time is up)"), -1);
             drop_vote("time is up");
         } else {
             finish_vote("time is up");

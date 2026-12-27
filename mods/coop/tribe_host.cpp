@@ -743,8 +743,7 @@ void give_on_host(uint8_t from, uint8_t to, const std::vector<uint16_t>& ids)
     }
     else if (!n && blocked && C.notice)
         C.notice(C.sess->name_of(from) + ": " +
-                 i18n::tr("cannot gift a recently damaged member or a chief on rescue cooldown",
-                          "нельзя передать недавно раненого соплеменника или вождя на перезарядке спасения"));
+                 i18n::tr("cannot gift a recently damaged member or a chief on rescue cooldown"));
 }
 // BUG-1068: "a village only guests raided falls without counting for the stage's goal". The goal bar counts a village
 // when its cTribeToTribeMission ends (TribeToTribeMission_Update 0xC2F750 sees the conquered flag +0x556 or the

@@ -697,8 +697,7 @@ static void __cdecl h_CommAction(const uint32_t* action_key, uint32_t npc_pol, v
             if (now - last_notice > 2.0) {
                 last_notice = now;
                 spaceext::notice(spaceext::tr(
-                    "Use the Co-op window (F9 -> Space) to gift, trade, or change diplomacy with a partner",
-                    "Используйте окно Co-op (F9 -> Космос) для подарков, торговли и дипломатии с напарником"));
+                    "Use the Co-op window (F9 -> Space) to gift, trade, or change diplomacy with a partner"));
             }
             close_comm_screen_ui();
             return;
@@ -908,8 +907,7 @@ static bool block_guest_together_diplo()
     if (now - last_notice > 2.0) {
         last_notice = now;
         spaceext::notice(spaceext::tr(
-            "Only the host can declare war, break alliances, or use Galactic Code superweapons in Together mode",
-            "Только хозяин может объявлять войну, разрывать союзы и применять супероружие Галактического кодекса в режиме «Вместе»"));
+            "Only the host can declare war, break alliances, or use Galactic Code superweapons in Together mode"));
     }
     return true;
 }
@@ -1239,7 +1237,7 @@ static void apply_contact(uint8_t from, const Out& m)
              spaceext::name_of(from).c_str(), m.npc, empire_name(e).c_str(), had ? " (known already)" : "");
     log_line(buf);
     if (!had) {
-        g_last_notice = spaceext::name_of(from) + spaceext::tr(" made contact with ", " вступил(а) в контакт: ") +
+        g_last_notice = spaceext::name_of(from) + spaceext::tr(" made contact with ") +
                         shown_name(m.npc, spaceext::name_of(from), m.name);
         spaceext::notice(g_last_notice);
     }

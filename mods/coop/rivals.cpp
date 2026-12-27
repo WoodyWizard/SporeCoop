@@ -105,7 +105,7 @@ static bool is_host() { return C.sess && C.sess->role() == net::Role::Host; }
 static bool is_guest() { return C.sess && C.sess->connected() && C.sess->role() == net::Role::Client; }
 static uint8_t my_id() { return C.sess ? C.sess->my_id() : 0; }
 static bool ru() { return C.russian && C.russian(); }
-static const char* tr(const char* en, const char* r) { return i18n::tr(en, r); }
+static const char* tr(const char* en, const char* r = nullptr) { return i18n::tr(en, r); }
 static const char* tr_stage(Stage s) { return i18n::tr(stage_name(s, false), stage_name(s, true)); }
 static const char* tr_mode(StageMode m) { return i18n::tr(mode_name(m, false), mode_name(m, true)); }
 static const char* tr_preset(Preset p) { return i18n::tr(preset_name(p, false), preset_name(p, true)); }
@@ -115,8 +115,8 @@ static const char* tr_rel(Relation r) { return i18n::tr(relation_name(r, false),
 static const char* stage_currency_label(Stage st)
 {
     switch (st) {
-    case Stage::Creature: return tr("DNA", "ДНК");
-    case Stage::Tribe: return tr("food", "еды");
+    case Stage::Creature: return tr("DNA");
+    case Stage::Tribe: return tr("food");
     case Stage::Civ:
     case Stage::Space: return "$";
     default: return "";
@@ -140,7 +140,7 @@ static std::string npc_display_name(Stage st, uint8_t viewer, uint32_t npc_id)
         }
     }
     char fb[48];
-    snprintf(fb, sizeof fb, "%s #%u", tr("Faction", "Фракция"), (unsigned)((npc_id % 99u) + 1u));
+    snprintf(fb, sizeof fb, "%s #%u", tr("Faction"), (unsigned)((npc_id % 99u) + 1u));
     return fb;
 }
 
@@ -929,19 +929,19 @@ static std::string render_rivals_event(uint8_t viewer, uint8_t code, uint8_t a, 
                                        const std::string& raw_text)
 {
     if (value == -1 && raw_text.rfind("Rivals: ", 0) == 0)
-        return std::string(tr("Rivals: ", "Соперники: ")) + localize_error_text(raw_text.substr(8));
+        return std::string(tr("Rivals: ")) + localize_error_text(raw_text.substr(8));
     char buf[240];
     switch (code) {
     case wire::rivals::E_CONFIG: {
         if (a == 255) {
             Preset p = b <= (uint8_t)Preset::Custom ? (Preset)b : Preset::Custom;
-            snprintf(buf, sizeof buf, "%s: %s", tr("Rivals preset", "Пресет Соперников"), tr_preset(p));
+            snprintf(buf, sizeof buf, "%s: %s", tr("Rivals preset"), tr_preset(p));
             return buf;
         }
         Stage s = (Stage)a;
         StageMode m = b == (uint8_t)StageMode::Rivals ? StageMode::Rivals : StageMode::Together;
         if (valid_stage(s)) {
-            snprintf(buf, sizeof buf, "%s %s: %s", tr("Stage", "Этап"), tr_stage(s), tr_mode(m));
+            snprintf(buf, sizeof buf, "%s %s: %s", tr("Stage"), tr_stage(s), tr_mode(m));
             return buf;
         }
         break;
@@ -950,67 +950,62 @@ static std::string render_rivals_event(uint8_t viewer, uint8_t code, uint8_t a, 
         std::string na = name_of(a), nb = name_of(b);
         if (value == (int32_t)RelAction::ProposeAlly) {
             if (viewer == b)
-                snprintf(buf, sizeof buf, tr("%s proposed an alliance to you (F9 -> Rivals)",
-                                             "%s предлагает вам союз (F9 -> Соперники)"),
+                snprintf(buf, sizeof buf, tr("%s proposed an alliance to you (F9 -> Rivals)"),
                          na.c_str());
             else if (viewer == a)
-                snprintf(buf, sizeof buf, tr("You proposed an alliance to %s", "Вы предложили союз: %s"), nb.c_str());
+                snprintf(buf, sizeof buf, tr("You proposed an alliance to %s"), nb.c_str());
             else
-                snprintf(buf, sizeof buf, tr("%s proposed an alliance to %s", "%s предлагает союз игроку %s"),
+                snprintf(buf, sizeof buf, tr("%s proposed an alliance to %s"),
                          na.c_str(), nb.c_str());
             return buf;
         }
         if (value == (int32_t)RelAction::AcceptAlly) {
-            snprintf(buf, sizeof buf, tr("%s and %s are now allies", "%s и %s теперь союзники"), na.c_str(),
+            snprintf(buf, sizeof buf, tr("%s and %s are now allies"), na.c_str(),
                      nb.c_str());
             return buf;
         }
         if (value == (int32_t)RelAction::DeclineAlly) {
-            snprintf(buf, sizeof buf, tr("%s declined alliance with %s", "%s отклонил(а) союз с %s"), na.c_str(),
+            snprintf(buf, sizeof buf, tr("%s declined alliance with %s"), na.c_str(),
                      nb.c_str());
             return buf;
         }
         if (value == (int32_t)RelAction::DeclareWar) {
-            snprintf(buf, sizeof buf, tr("%s declared war on %s!", "%s объявляет войну игроку %s!"), na.c_str(),
+            snprintf(buf, sizeof buf, tr("%s declared war on %s!"), na.c_str(),
                      nb.c_str());
             return buf;
         }
         if (value == (int32_t)RelAction::BreakAlly) {
-            snprintf(buf, sizeof buf, tr("%s ends alliance with %s: war in %.0f s",
-                                         "%s разрывает союз с %s: война через %.0f с"),
+            snprintf(buf, sizeof buf, tr("%s ends alliance with %s: war in %.0f s"),
                      na.c_str(), nb.c_str(), g_state.rel.break_delay_secs);
             return buf;
         }
         if (value == (int32_t)RelAction::ProposePeace) {
             if (viewer == b)
-                snprintf(buf, sizeof buf, tr("%s proposed peace to you (F9 -> Rivals)",
-                                             "%s предлагает вам мир (F9 -> Соперники)"),
+                snprintf(buf, sizeof buf, tr("%s proposed peace to you (F9 -> Rivals)"),
                          na.c_str());
             else if (viewer == a)
-                snprintf(buf, sizeof buf, tr("You proposed peace to %s", "Вы предложили мир: %s"), nb.c_str());
+                snprintf(buf, sizeof buf, tr("You proposed peace to %s"), nb.c_str());
             else
-                snprintf(buf, sizeof buf, tr("%s proposed peace to %s", "%s предлагает мир игроку %s"), na.c_str(),
+                snprintf(buf, sizeof buf, tr("%s proposed peace to %s"), na.c_str(),
                          nb.c_str());
             return buf;
         }
         if (value == (int32_t)RelAction::AcceptPeace) {
-            snprintf(buf, sizeof buf, tr("%s and %s signed peace", "%s и %s заключили мир"), na.c_str(), nb.c_str());
+            snprintf(buf, sizeof buf, tr("%s and %s signed peace"), na.c_str(), nb.c_str());
             return buf;
         }
         if (value == (int32_t)RelAction::DeclinePeace) {
-            snprintf(buf, sizeof buf, tr("%s declined peace with %s", "%s отклонил(а) мир с %s"), na.c_str(),
+            snprintf(buf, sizeof buf, tr("%s declined peace with %s"), na.c_str(),
                      nb.c_str());
             return buf;
         }
         if (value == 100) {
-            snprintf(buf, sizeof buf, tr("%s and %s: alliance ended, now at war!",
-                                         "%s и %s: союз истёк, началась война!"),
+            snprintf(buf, sizeof buf, tr("%s and %s: alliance ended, now at war!"),
                      na.c_str(), nb.c_str());
             return buf;
         }
         if (value == 101) {
-            snprintf(buf, sizeof buf, tr("%s cancelled the alliance break with %s",
-                                         "%s отменил(а) разрыв союза с %s"),
+            snprintf(buf, sizeof buf, tr("%s cancelled the alliance break with %s"),
                      na.c_str(), nb.c_str());
             return buf;
         }
@@ -1025,37 +1020,37 @@ static std::string render_rivals_event(uint8_t viewer, uint8_t code, uint8_t a, 
                 reason = reason.substr(lp + 1, rp - lp - 1);
             std::string tr_reason = i18n::tr(reason.c_str());
             if (viewer == a)
-                snprintf(buf, sizeof buf, tr("You gained +%d influence (%s)", "Вы получили +%d влияния (%s)"),
+                snprintf(buf, sizeof buf, tr("You gained +%d influence (%s)"),
                          (int)value, tr_reason.c_str());
             else
-                snprintf(buf, sizeof buf, tr("%s +%d influence (%s)", "%s: +%d влияния (%s)"), name_of(a).c_str(),
+                snprintf(buf, sizeof buf, tr("%s +%d influence (%s)"), name_of(a).c_str(),
                          (int)value, tr_reason.c_str());
             return buf;
         }
         if (b == 252) {
             Stage st = current_stage();
             if (viewer == a)
-                snprintf(buf, sizeof buf, tr("You bought +%d influence (%d %s)", "Вы купили +%d влияния (%d %s)"),
+                snprintf(buf, sizeof buf, tr("You bought +%d influence (%d %s)"),
                          (int)kInfluenceBuyGain, (int)value, stage_currency_label(st));
             else
-                snprintf(buf, sizeof buf, tr("%s bought +%d influence (%d %s)", "%s купил(а) +%d влияния (%d %s)"),
+                snprintf(buf, sizeof buf, tr("%s bought +%d influence (%d %s)"),
                          name_of(a).c_str(), (int)kInfluenceBuyGain, (int)value, stage_currency_label(st));
             return buf;
         }
         Stage st = current_stage();
         std::string fname = npc_display_name(st, viewer, (uint32_t)value);
         if (b == 254) {
-            snprintf(buf, sizeof buf, tr("%s protected bond with %s (%.0f s)", "%s защитил(а) союз с %s (%.0f с)"),
+            snprintf(buf, sizeof buf, tr("%s protected bond with %s (%.0f s)"),
                      name_of(a).c_str(), fname.c_str(), g_state.inf.protect_duration_secs);
             return buf;
         }
         if (b == 253) {
-            snprintf(buf, sizeof buf, tr("%s smoothed over relations with %s", "%s улучшил(а) отношения с %s"),
+            snprintf(buf, sizeof buf, tr("%s smoothed over relations with %s"),
                      name_of(a).c_str(), fname.c_str());
             return buf;
         }
         if (valid_player(b)) {
-            snprintf(buf, sizeof buf, tr("%s turned %s against %s", "%s настроил(а) %s против %s"),
+            snprintf(buf, sizeof buf, tr("%s turned %s against %s"),
                      name_of(a).c_str(), fname.c_str(), name_of(b).c_str());
             return buf;
         }
@@ -1064,10 +1059,8 @@ static std::string render_rivals_event(uint8_t viewer, uint8_t code, uint8_t a, 
     case wire::rivals::E_RACE: {
         if (b == 0) {
             if (value == 1)
-                return tr("All remaining players finished! Ready to advance to the next stage.",
-                          "Все оставшиеся игроки финишировали! Можно переходить к следующему этапу.");
-            return tr("Catch-up timer ended! Ready to advance to the next stage.",
-                      "Таймер догона истёк! Можно переходить к следующему этапу.");
+                return tr("All remaining players finished! Ready to advance to the next stage.");
+            return tr("Catch-up timer ended! Ready to advance to the next stage.");
         }
         Stage st = g_state.race.stage != Stage::None ? g_state.race.stage : current_stage();
         if (b == 1) {
@@ -1076,55 +1069,52 @@ static std::string render_rivals_event(uint8_t viewer, uint8_t code, uint8_t a, 
                     const auto& wp = g_state.race.players[a];
                     int need = wp.extra >= 1.0f ? (int)wp.extra : std::max(1, (int)wp.stat_b / 2 + 1);
                     snprintf(buf, sizeof buf, "%s %s %s (%s %.0f, %s %d)! %d %s", name_of(a).c_str(),
-                             tr("wins the", "побеждает на этапе"), tr_stage(st), tr("cap.", "захв."), wp.primary,
-                             tr("goal", "цель"), need, (int)value, tr("s left to catch up", "с на завершение"));
+                             tr("wins the"), tr_stage(st), tr("cap."), wp.primary,
+                             tr("goal"), need, (int)value, tr("s left to catch up"));
                     return buf;
                 }
-                snprintf(buf, sizeof buf, tr("%s wins the %s stage! %d s left to catch up",
-                                             "%s побеждает на этапе %s! Осталось %d с на завершение"),
+                snprintf(buf, sizeof buf, tr("%s wins the %s stage! %d s left to catch up"),
                          name_of(a).c_str(), tr_stage(st), (int)value);
                 return buf;
             }
-            snprintf(buf, sizeof buf, tr("%s wins the %s stage!", "%s побеждает на этапе %s!"), name_of(a).c_str(),
+            snprintf(buf, sizeof buf, tr("%s wins the %s stage!"), name_of(a).c_str(),
                      tr_stage(st));
             return buf;
         }
-        snprintf(buf, sizeof buf, tr("%s finished the %s stage (#%u)", "%s завершил(а) этап %s (#%u)"),
+        snprintf(buf, sizeof buf, tr("%s finished the %s stage (#%u)"),
                  name_of(a).c_str(), tr_stage(st), (unsigned)b);
         return buf;
     }
     case wire::rivals::E_DRAFT: {
         if (b == 250) {
             if (viewer == a)
-                snprintf(buf, sizeof buf, tr("Draft started! Rivals are copying items from you (%d s)",
-                                             "Драфт начался! Соперники копируют награды у вас (%d с)"),
+                snprintf(buf, sizeof buf, tr("Draft started! Rivals are copying items from you (%d s)"),
                          (int)value);
             else
                 snprintf(buf, sizeof buf,
-                         tr("Draft started! Copy items from %s (%d s) (F9 -> Rivals)",
-                            "Драфт начался! Скопируйте награды у %s (%d с) (F9 -> Соперники)"),
+                         tr("Draft started! Copy items from %s (%d s) (F9 -> Rivals)"),
                          name_of(a).c_str(), (int)value);
             return buf;
         }
         if (b == 251) {
             if (viewer == a)
-                return tr("You skipped remaining draft picks", "Вы пропустили оставшиеся выборы драфта");
-            snprintf(buf, sizeof buf, tr("%s skipped remaining draft picks", "%s пропустил(а) оставшиеся выборы драфта"),
+                return tr("You skipped remaining draft picks");
+            snprintf(buf, sizeof buf, tr("%s skipped remaining draft picks"),
                      name_of(a).c_str());
             return buf;
         }
         if (b == 252)
-            return tr("Draft finished!", "Драфт завершён!");
+            return tr("Draft finished!");
         if (valid_player(a) && valid_player(b)) {
             std::string item = raw_text;
             if (viewer == a)
-                snprintf(buf, sizeof buf, tr("You copied %s (%s +%d)", "Вы взяли: %s (%s +%d)"), item.c_str(),
+                snprintf(buf, sizeof buf, tr("You copied %s (%s +%d)"), item.c_str(),
                          name_of(b).c_str(), (int)value);
             else if (viewer == b)
-                snprintf(buf, sizeof buf, tr("%s copied %s (you +%d)", "%s взял(а): %s (вам +%d)"), name_of(a).c_str(),
+                snprintf(buf, sizeof buf, tr("%s copied %s (you +%d)"), name_of(a).c_str(),
                          item.c_str(), (int)value);
             else
-                snprintf(buf, sizeof buf, tr("%s copied %s (%s +%d)", "%s взял(а): %s (%s +%d)"), name_of(a).c_str(),
+                snprintf(buf, sizeof buf, tr("%s copied %s (%s +%d)"), name_of(a).c_str(),
                          item.c_str(), name_of(b).c_str(), (int)value);
             return buf;
         }
@@ -1136,7 +1126,7 @@ static std::string render_rivals_event(uint8_t viewer, uint8_t code, uint8_t a, 
         if (lp != std::string::npos && rp != std::string::npos && rp > lp + 1)
             reason = reason.substr(lp + 1, rp - lp - 1);
         std::string tr_reason = i18n::tr(reason.c_str());
-        snprintf(buf, sizeof buf, tr("Chronicle: %s +%d (%s)", "Хроника: %s +%d (%s)"), name_of(a).c_str(),
+        snprintf(buf, sizeof buf, tr("Chronicle: %s +%d (%s)"), name_of(a).c_str(),
                  (int)value, tr_reason.c_str());
         return buf;
     }
@@ -1390,9 +1380,9 @@ static std::string host_apply_catchup_skip(uint8_t actor)
     if (!host_maybe_end_catchup_from_skips()) {
         char buf[160];
         if (actor == 0)
-            emit_notice(tr("You skipped the catch-up timer", "Вы пропустили таймер догона"));
+            emit_notice(tr("You skipped the catch-up timer"));
         else {
-            snprintf(buf, sizeof buf, tr("%s skipped the catch-up timer", "%s пропустил(а) таймер догона"),
+            snprintf(buf, sizeof buf, tr("%s skipped the catch-up timer"),
                      name_of(actor).c_str());
             emit_notice(buf);
         }
@@ -1418,7 +1408,7 @@ static std::string request_catchup_skip()
         req.write(w);
         C.sess->send_reliable_to(0, net::MSG_RIVALS, w);
         g_tx++;
-        emit_notice(tr("You skipped the catch-up timer", "Вы пропустили таймер догона"));
+        emit_notice(tr("You skipped the catch-up timer"));
         return "";
     }
     return "not connected";
@@ -1936,8 +1926,7 @@ bool set_base_distance(BaseDistance d)
     if (settings::started() && valid_stage(current_stage())) {
         char msg[200];
         snprintf(msg, sizeof msg,
-                 tr("Base distance set to %s (applies to next stage or newly arriving players)",
-                    "Дистанция баз: %s (применится на следующем этапе или для новых игроков)"),
+                 tr("Base distance set to %s (applies to next stage or newly arriving players)"),
                  tr_dist(g_state.config.base_distance));
         emit_notice(msg);
     }
@@ -2304,10 +2293,10 @@ std::string draft_payout_label(Stage draft_stage, int32_t raw_payout)
         return b;
     }
     if (draft_stage == Stage::Creature) {
-        snprintf(b, sizeof b, "%d %s", (int)disp, tr("food", "еды"));
+        snprintf(b, sizeof b, "%d %s", (int)disp, tr("food"));
         return b;
     }
-    snprintf(b, sizeof b, "%d %s", (int)disp, tr("DNA", "ДНК"));
+    snprintf(b, sizeof b, "%d %s", (int)disp, tr("DNA"));
     return b;
 }
 
@@ -2456,10 +2445,9 @@ std::vector<UiRow> ui_rows()
 {
     std::vector<UiRow> rows;
     if (!g_rivals_core_fix) {
-        rows.push_back({tr("Rivals systems are disabled (rivals.core off)", "Режим соперников отключён (rivals.core off)"),
+        rows.push_back({tr("Rivals systems are disabled (rivals.core off)"),
                         "", nullptr, 0xFFE86A6A,
-                        tr("Rivals core systems are turned off by the rivals.core debug switch.",
-                           "Основные системы Соперников отключены отладочным ключом rivals.core.")});
+                        tr("Rivals core systems are turned off by the rivals.core debug switch.")});
         return rows;
     }
     bool host = !connected() || is_host();
@@ -2472,11 +2460,11 @@ std::vector<UiRow> ui_rows()
         // Section: Stage Mode Table & Settings (11.2)
         bool all_riv = g_state.config.preset() == Preset::AllRivals;
         bool can_preset = host && !started;
-        snprintf(buf, sizeof buf, "%s: %s%s", tr("Stage modes preset", "Пресет режимов"),
-                 tr_preset(g_state.config.preset()), (host && started) ? tr(" [locked]", " [закрыто]") : "");
+        snprintf(buf, sizeof buf, "%s: %s%s", tr("Stage modes preset"),
+                 tr_preset(g_state.config.preset()), (host && started) ? tr(" [locked]") : "");
         rows.push_back({buf,
-                        can_preset ? (all_riv ? tr("Set: All together", "Вкл: Все вместе")
-                                              : tr("Set: All rivals", "Вкл: Все соперники"))
+                        can_preset ? (all_riv ? tr("Set: All together")
+                                              : tr("Set: All rivals"))
                                    : "",
                         can_preset ? std::function<void()>([all_riv] {
                             set_preset(all_riv ? Preset::AllTogether : Preset::AllRivals);
@@ -2484,10 +2472,8 @@ std::vector<UiRow> ui_rows()
                                    : nullptr,
                         kGold,
                         started
-                            ? tr("Session mode preset is locked while a world is running (future stages can still be toggled below).",
-                                 "Пресет режимов закрыт во время игры в мире (будущие этапы можно переключать ниже).")
-                            : tr("Session mode preset: Together (shared co-op) or Rivals (competitive race, independent empires, diplomacy). Only the host can switch presets.",
-                                 "Пресет режимов сессии: Вместе (совместная игра) или Соперники (гонка, отдельные империи, дипломатия). Меняет только хост.")});
+                            ? tr("Session mode preset is locked while a world is running (future stages can still be toggled below).")
+                            : tr("Session mode preset: Together (shared co-op) or Rivals (competitive race, independent empires, diplomacy). Only the host can switch presets.")});
 
         for (int i = 0; i < kStages; i++) {
             Stage s = (Stage)i;
@@ -2495,27 +2481,24 @@ std::vector<UiRow> ui_rows()
             bool locked = stage_locked_mid_session(s, cur_st, started);
             bool can_toggle = host && !locked;
             snprintf(buf, sizeof buf, "  %s: %s%s", tr_stage(s), tr_mode(g_state.config.stages[i]),
-                     (host && locked) ? tr(" [locked]", " [закрыто]") : "");
+                     (host && locked) ? tr(" [locked]") : "");
             rows.push_back({buf,
-                            can_toggle ? (riv ? tr("-> Together", "-> Вместе") : tr("-> Rivals", "-> Соперники")) : "",
+                            can_toggle ? (riv ? tr("-> Together") : tr("-> Rivals")) : "",
                             can_toggle ? std::function<void()>([s, riv] {
                                 set_stage_mode(s, riv ? StageMode::Together : StageMode::Rivals);
                             })
                                        : nullptr,
                             locked ? kDim : (riv ? kYellow : 0),
                             locked
-                                ? tr("Locked: stage mode cannot be changed once this stage has started.",
-                                     "Закрыто: режим этапа нельзя менять после его начала.")
-                                : (riv ? tr("This stage runs in Rivals mode: independent progress, race to finish, diplomacy, and PvP at war.",
-                                            "Этот этап идёт в режиме Соперники: раздельный прогресс, гонка за победу, дипломатия и PvP в войне.")
-                                       : tr("This stage runs in Together mode: shared co-op teamwork with no rival race.",
-                                            "Этот этап идёт в режиме Вместе: классический совместный кооператив без соперничества."))});
+                                ? tr("Locked: stage mode cannot be changed once this stage has started.")
+                                : (riv ? tr("This stage runs in Rivals mode: independent progress, race to finish, diplomacy, and PvP at war.")
+                                       : tr("This stage runs in Together mode: shared co-op teamwork with no rival race."))});
         }
 
-        snprintf(buf, sizeof buf, "%s: %u %s", tr("Catch-up timer", "Таймер догона"),
-                 (unsigned)g_state.config.catchup_secs, tr("s", "с"));
+        snprintf(buf, sizeof buf, "%s: %u %s", tr("Catch-up timer"),
+                 (unsigned)g_state.config.catchup_secs, tr("s"));
         rows.push_back({buf,
-                        host ? tr("+60 s", "+60 с") : "",
+                        host ? tr("+60 s") : "",
                         host ? std::function<void()>([] {
                             uint16_t nxt = g_state.config.catchup_secs + 60;
                             if (nxt > kMaxCatchupSecs)
@@ -2524,33 +2507,30 @@ std::vector<UiRow> ui_rows()
                         })
                              : nullptr,
                         kDim,
-                        tr("Seconds remaining players get to finish a stage after the #1 winner crosses the line.",
-                           "Сколько секунд получают остальные игроки, чтобы завершить этап после победы лидера (#1).")});
+                        tr("Seconds remaining players get to finish a stage after the #1 winner crosses the line.")});
 
-        snprintf(buf, sizeof buf, "%s: %u", tr("Draft picks", "Выборов драфта"), (unsigned)g_state.config.draft_picks);
+        snprintf(buf, sizeof buf, "%s: %u", tr("Draft picks"), (unsigned)g_state.config.draft_picks);
         rows.push_back({buf,
-                        host ? tr("Cycle", "Сменить") : "",
+                        host ? tr("Cycle") : "",
                         host ? std::function<void()>([] {
                             set_draft_picks((uint8_t)((g_state.config.draft_picks + 1) % (kMaxDraftPicks + 1)));
                         })
                              : nullptr,
                         kDim,
-                        tr("How many items/parts other players may copy from the stage winner during the end-of-stage Draft.",
-                           "Сколько наград или фрагментов другие игроки могут скопировать у победителя на драфте в конце этапа.")});
+                        tr("How many items/parts other players may copy from the stage winner during the end-of-stage Draft.")});
 
         bool dist_next_stage = started && (cur_st == Stage::Tribe || cur_st == Stage::Civ || cur_st == Stage::Space);
-        snprintf(buf, sizeof buf, "%s: %s%s", tr("Base distance", "Дистанция баз"),
+        snprintf(buf, sizeof buf, "%s: %s%s", tr("Base distance"),
                  tr_dist(g_state.config.base_distance),
-                 dist_next_stage ? tr(" (next stage)", " (след. этап)") : "");
+                 dist_next_stage ? tr(" (next stage)") : "");
         rows.push_back({buf,
-                        host ? tr("Cycle", "Сменить") : "",
+                        host ? tr("Cycle") : "",
                         host ? std::function<void()>([] {
                             set_base_distance((BaseDistance)(((uint8_t)g_state.config.base_distance + 1) % 3));
                         })
                              : nullptr,
                         kDim,
-                        tr("Starting distance between rival nests, villages, or capitals on the planet (Near, Middle, Far).",
-                           "Стартовая дистанция между гнёздами, деревнями или столицами соперников на планете (Близко, Средне, Далеко).")});
+                        tr("Starting distance between rival nests, villages, or capitals on the planet (Near, Middle, Far).")});
     };
 
     const bool active_stage_first = connected() && valid_stage(cur_st);
@@ -2561,40 +2541,37 @@ std::vector<UiRow> ui_rows()
         uint8_t me = my_id();
         auto report_ui_err = [](const std::string& err) {
             if (!err.empty())
-                emit_notice(std::string(tr("Rivals: ", "Соперники: ")) + localize_error_text(err));
+                emit_notice(std::string(tr("Rivals: ")) + localize_error_text(err));
         };
 
         // Section A (BUG-1694, GD-69): Active Draft first so players see urgent picks and next payout immediately on Page 1
         if (g_state.draft.active && valid_player(me)) {
             std::string pay_str = draft_payout_label(g_state.draft.stage, g_state.draft.winner_payout);
             std::string next_pay_str = draft_payout_label(g_state.draft.stage, g_state.draft.next_pick_payout());
-            snprintf(buf, sizeof buf, "%s: %s (%.0f %s, %s=%u, %s=%s)", tr("DRAFT", "ДРАФТ"),
-                     name_of(g_state.draft.winner).c_str(), g_state.draft.remaining_secs, tr("s", "с"),
-                     tr("picks", "выб."), (unsigned)g_state.draft.players[me].picks_left, tr("pay", "нагр."),
+            snprintf(buf, sizeof buf, "%s: %s (%.0f %s, %s=%u, %s=%s)", tr("DRAFT"),
+                     name_of(g_state.draft.winner).c_str(), g_state.draft.remaining_secs, tr("s"),
+                     tr("picks"), (unsigned)g_state.draft.players[me].picks_left, tr("pay"),
                      pay_str.c_str());
             bool can_skip = me != g_state.draft.winner && !g_state.draft.players[me].done;
-            rows.push_back({buf, can_skip ? tr("Skip", "Пропустить") : "",
+            rows.push_back({buf, can_skip ? tr("Skip") : "",
                             can_skip ? std::function<void()>([report_ui_err] { report_ui_err(request_draft_skip()); })
                                      : nullptr,
                             kYellow,
                             me == g_state.draft.winner
-                                ? tr("You won this stage! Rivals can copy your items and pay you bonus rewards.",
-                                     "Вы победили на этапе! Соперники копируют ваши награды, а вы получаете бонусную выплату.")
-                                : tr("Copy items unlocked by the stage winner before the timer runs out, or click Skip.",
-                                     "Скопируйте награды победителя этапа до истечения таймера или нажмите Пропустить.")});
+                                ? tr("You won this stage! Rivals can copy your items and pay you bonus rewards.")
+                                : tr("Copy items unlocked by the stage winner before the timer runs out, or click Skip.")});
             for (const auto& it : g_state.draft.items) {
                 bool picked = std::find(g_state.draft.players[me].picked.begin(),
                                         g_state.draft.players[me].picked.end(), it.id) !=
                               g_state.draft.players[me].picked.end();
                 bool can_pick = can_skip && g_state.draft.players[me].picks_left > 0 && !picked;
                 snprintf(buf, sizeof buf, "  #%u %s%s", (unsigned)it.id, it.label.c_str(),
-                         picked ? tr(" [copied]", " [взято]") : "");
+                         picked ? tr(" [copied]") : "");
                 uint32_t iid = it.id;
-                std::string copy_btn = can_pick ? (std::string(tr("Copy", "Взять")) + " (+" + next_pay_str + ")") : "";
+                std::string copy_btn = can_pick ? (std::string(tr("Copy")) + " (+" + next_pay_str + ")") : "";
                 char tip_buf[256];
                 snprintf(tip_buf, sizeof tip_buf,
-                         tr("Copy this reward from the winner's draft pool (pays winner +%s).",
-                            "Скопировать эту награду из пула победителя (победитель получит +%s)."),
+                         tr("Copy this reward from the winner's draft pool (pays winner +%s)."),
                          next_pay_str.c_str());
                 rows.push_back({buf, copy_btn,
                                 can_pick ? std::function<void()>([iid, report_ui_err] {
@@ -2618,33 +2595,29 @@ std::vector<UiRow> ui_rows()
                 bool in_peace = g_state.rel.has_proposal(p.id, me, ProposalKind::Peace);
                 uint8_t tid = p.id;
                 if (in_ally) {
-                    snprintf(buf, sizeof buf, "%s %s", tr("Alliance offer from", "Предложение союза от"),
+                    snprintf(buf, sizeof buf, "%s %s", tr("Alliance offer from"),
                              p.name.c_str());
-                    rows.push_back({buf, tr("Accept ally", "Принять союз"),
+                    rows.push_back({buf, tr("Accept ally"),
                                     [tid, report_ui_err] { report_ui_err(request_relation(tid, RelAction::AcceptAlly)); },
                                     kGreen,
-                                    tr("Accept this player's alliance offer: shared vision, partner arrows, and no PvP.",
-                                       "Принять союз с игроком: общие стрелки/миникарта, просмотр статистики и запрет PvP.")});
-                    snprintf(buf, sizeof buf, "  %s %s", tr("Decline alliance with", "Отклонить союз с"),
+                                    tr("Accept this player's alliance offer: shared vision, partner arrows, and no PvP.")});
+                    snprintf(buf, sizeof buf, "  %s %s", tr("Decline alliance with"),
                              p.name.c_str());
-                    rows.push_back({buf, tr("Decline", "Отклонить"),
+                    rows.push_back({buf, tr("Decline"),
                                     [tid, report_ui_err] { report_ui_err(request_relation(tid, RelAction::DeclineAlly)); },
                                     kDim,
-                                    tr("Decline the incoming alliance offer and stay Neutral.",
-                                       "Отклонить входящее предложение союза и остаться в нейтралитете.")});
+                                    tr("Decline the incoming alliance offer and stay Neutral.")});
                 } else if (in_peace) {
-                    snprintf(buf, sizeof buf, "%s %s", tr("Peace offer from", "Предложение мира от"), p.name.c_str());
-                    rows.push_back({buf, tr("Accept peace", "Принять мир"),
+                    snprintf(buf, sizeof buf, "%s %s", tr("Peace offer from"), p.name.c_str());
+                    rows.push_back({buf, tr("Accept peace"),
                                     [tid, report_ui_err] { report_ui_err(request_relation(tid, RelAction::AcceptPeace)); },
                                     kYellow,
-                                    tr("Accept peace to end the war and return to Neutral (you can propose an alliance afterwards).",
-                                       "Принять мир, чтобы завершить войну и вернуться к нейтралитету (после этого можно заключить союз).")});
-                    snprintf(buf, sizeof buf, "  %s %s", tr("Decline peace with", "Отклонить мир с"), p.name.c_str());
-                    rows.push_back({buf, tr("Decline", "Отклонить"),
+                                    tr("Accept peace to end the war and return to Neutral (you can propose an alliance afterwards).")});
+                    snprintf(buf, sizeof buf, "  %s %s", tr("Decline peace with"), p.name.c_str());
+                    rows.push_back({buf, tr("Decline"),
                                     [tid, report_ui_err] { report_ui_err(request_relation(tid, RelAction::DeclinePeace)); },
                                     kDim,
-                                    tr("Decline the peace offer and remain at war.",
-                                       "Отклонить предложение мира и продолжить войну.")});
+                                    tr("Decline the peace offer and remain at war.")});
                 }
             }
         }
@@ -2654,31 +2627,27 @@ std::vector<UiRow> ui_rows()
         if (valid_stage(cur_st)) {
         bool show_race = !g_together_relations_guard || stage_is_rivals(cur_st);
         if (!show_race) {
-            rows.push_back({tr("Current stage: Together (no race)", "Текущий этап: Вместе (без гонки)"), "", nullptr,
+            rows.push_back({tr("Current stage: Together (no race)"), "", nullptr,
                             kDim,
-                            tr("This stage is in Together mode: all players progress together as one team.",
-                               "Этот этап идёт в режиме Вместе: все игроки развиваются одной командой.")});
+                            tr("This stage is in Together mode: all players progress together as one team.")});
         } else {
             if (g_state.race.catchup_active) {
                 bool can_skip_cu = valid_player(me) && g_state.race.players[me].finish_rank == 0 && !g_catchup_skipped[me];
-                snprintf(buf, sizeof buf, "%s: %s %s (%.0f %s)", tr("RACE", "ГОНКА"),
-                         name_of(g_state.race.winner).c_str(), tr("won! Catch-up", "победил! Догон"),
-                         g_state.race.catchup_remaining_secs, tr("s", "с"));
+                snprintf(buf, sizeof buf, "%s: %s %s (%.0f %s)", tr("RACE"),
+                         name_of(g_state.race.winner).c_str(), tr("won! Catch-up"),
+                         g_state.race.catchup_remaining_secs, tr("s"));
                 rows.push_back({buf,
-                                can_skip_cu ? tr("Skip catch-up", "Пропустить догон") : "",
+                                can_skip_cu ? tr("Skip catch-up") : "",
                                 can_skip_cu ? std::function<void()>([report_ui_err] { report_ui_err(request_catchup_skip()); })
                                             : nullptr,
                                 kYellow,
-                                tr("The leader finished the stage! Remaining players have until the catch-up timer ends to finish.",
-                                   "Лидер завершил этап! У остальных есть время до конца таймера догона, чтобы финишировать.")});
+                                tr("The leader finished the stage! Remaining players have until the catch-up timer ends to finish.")});
             } else {
-                snprintf(buf, sizeof buf, "%s (%s)", tr("Race progress", "Прогресс гонки"), tr_stage(cur_st));
+                snprintf(buf, sizeof buf, "%s (%s)", tr("Race progress"), tr_stage(cur_st));
                 rows.push_back({buf, "", nullptr, kGold,
                                 cur_st == Stage::Civ
-                                    ? tr("Civilization race: capture >50% of non-capital cities to win. Enemy Sporebucks are hidden unless allied.",
-                                         "Гонка Цивилизации: захватите >50% нестоличных городов для победы. Деньги врагов скрыты до союза.")
-                                    : tr("Current stage race progress for all players. Enemy exact resources are hidden unless allied.",
-                                         "Текущий прогресс гонки всех игроков. Точные ресурсы врагов скрыты, пока вы не союзники.")});
+                                    ? tr("Civilization race: capture >50% of non-capital cities to win. Enemy Sporebucks are hidden unless allied.")
+                                    : tr("Current stage race progress for all players. Enemy exact resources are hidden unless allied.")});
             }
             // BUG-1575 / BUG-1692 / BUG-1694: human-readable progress; hide enemy exact economy unless self or allied
             for (const auto& p : C.sess->players()) {
@@ -2695,61 +2664,53 @@ std::vector<UiRow> ui_rows()
                     int need = pr.extra >= 1.0f ? (int)pr.extra : std::max(1, (int)pr.stat_b / 2 + 1);
                     if (show_econ)
                         snprintf(buf, sizeof buf, "  %s: %s %.0f, %s %d (>50%% NPC) | %s %.0f | %u%s", p.name.c_str(),
-                                 tr("cap.", "захв."), pr.primary, tr("goal", "цель"), need, tr("Food", "Еда"),
+                                 tr("cap."), pr.primary, tr("goal"), need, tr("Food"),
                                  pr.secondary, (unsigned)pr.stat_a, rnk);
                     else
                         snprintf(buf, sizeof buf, "  %s: %s %.0f, %s %d (>50%% NPC)%s", p.name.c_str(),
-                                 tr("cap.", "захв."), pr.primary, tr("goal", "цель"), need, rnk);
+                                 tr("cap."), pr.primary, tr("goal"), need, rnk);
                     row_tip = show_econ
-                                  ? tr("Tribe race: subjugated NPC tribes vs target, food stockpile, and tribe population.",
-                                       "Гонка Племени: покорено племён NPC к цели, запас еды и число соплеменников.")
-                                  : tr("Rival tribe race progress (exact food and population are hidden from non-allies).",
-                                       "Прогресс соперника в Племени (точная еда и численность скрыты от не-союзников).");
+                                  ? tr("Tribe race: subjugated NPC tribes vs target, food stockpile, and tribe population.")
+                                  : tr("Rival tribe race progress (exact food and population are hidden from non-allies).");
                 } else if (cur_st == Stage::Civ) {
                     int need = pr.extra >= 1.0f ? (int)pr.extra : std::max(1, (int)pr.stat_b);
                     int total_cities = pr.stat_a > 0 ? (int)pr.stat_a : ((int)pr.primary + 1);
                     if (show_econ)
                         snprintf(buf, sizeof buf, "  %s: %d %s (%s %.0f, %s %d) | $%.0f%s", p.name.c_str(), total_cities,
-                                 tr("cities", "гор."), tr("cap.", "захв."), pr.primary, tr("goal", "цель"), need,
+                                 tr("cities"), tr("cap."), pr.primary, tr("goal"), need,
                                  pr.secondary, rnk);
                     else
                         snprintf(buf, sizeof buf, "  %s: %d %s (%s %.0f, %s %d)%s", p.name.c_str(), total_cities,
-                                 tr("cities", "гор."), tr("cap.", "захв."), pr.primary, tr("goal", "цель"), need, rnk);
+                                 tr("cities"), tr("cap."), pr.primary, tr("goal"), need, rnk);
                     row_tip = show_econ
-                                  ? tr("Total cities owned (captured non-capital cities / target to win) and Sporebucks.",
-                                       "Всего городов (захвачено нестоличных городов / цель для победы) и спорлинги.")
-                                  : tr("Rival cities owned and captured non-capital cities (exact Sporebucks hidden from non-allies).",
-                                       "Города соперника и захваченные нестоличные города (спорлинги скрыты от не-союзников).");
+                                  ? tr("Total cities owned (captured non-capital cities / target to win) and Sporebucks.")
+                                  : tr("Rival cities owned and captured non-capital cities (exact Sporebucks hidden from non-allies).");
                 } else if (cur_st == Stage::Space) {
                     if (show_econ)
                         snprintf(buf, sizeof buf, "  %s: %.0f %s | $%.0f%s", p.name.c_str(), pr.primary,
-                                 tr("col.", "кол."), pr.secondary, rnk);
+                                 tr("col."), pr.secondary, rnk);
                     else
-                        snprintf(buf, sizeof buf, "  %s: %.0f %s%s", p.name.c_str(), pr.primary, tr("col.", "кол."),
+                        snprintf(buf, sizeof buf, "  %s: %.0f %s%s", p.name.c_str(), pr.primary, tr("col."),
                                  rnk);
                     row_tip = show_econ
-                                  ? tr("Space empire colonies and Sporebucks treasury.",
-                                       "Колонии космической империи и казна спорлингов.")
-                                  : tr("Rival empire colonies (exact Sporebucks and star stats hidden from non-allies).",
-                                       "Колонии соперника (точные спорлинги и статистика скрыты от не-союзников).");
+                                  ? tr("Space empire colonies and Sporebucks treasury.")
+                                  : tr("Rival empire colonies (exact Sporebucks and star stats hidden from non-allies).");
                 } else if (cur_st == Stage::Cell || cur_st == Stage::Creature) {
                     float pct = cur_st == Stage::Creature
                                     ? ((pr.extra > 0.0f ? (pr.primary / pr.extra) : (pr.primary * 0.25f)) * 100.0f)
                                     : (pr.primary * 100.0f);
                     pct = std::clamp(pct, 0.0f, 100.0f);
                     if (show_econ)
-                        snprintf(buf, sizeof buf, "  %s: %.0f%% | %s %.0f%s", p.name.c_str(), pct, tr("DNA", "ДНК"),
+                        snprintf(buf, sizeof buf, "  %s: %.0f%% | %s %.0f%s", p.name.c_str(), pct, tr("DNA"),
                                  pr.secondary, rnk);
                     else
                         snprintf(buf, sizeof buf, "  %s: %.0f%%%s", p.name.c_str(), pct, rnk);
                     row_tip = show_econ
-                                  ? tr("Evolution bar progress and current DNA balance.",
-                                       "Прогресс шкалы эволюции и текущий запас ДНК.")
-                                  : tr("Rival evolution bar progress (exact DNA balance hidden from non-allies).",
-                                       "Прогресс эволюции соперника (точный запас ДНК скрыт от не-союзников).");
+                                  ? tr("Evolution bar progress and current DNA balance.")
+                                  : tr("Rival evolution bar progress (exact DNA balance hidden from non-allies).");
                 } else {
                     snprintf(buf, sizeof buf, "  %s: %.0f%s", p.name.c_str(), pr.primary, rnk);
-                    row_tip = tr("Player race progress.", "Прогресс игрока в гонке.");
+                    row_tip = tr("Player race progress.");
                 }
                 rows.push_back({buf, "", nullptr, pr.finish_rank == 1 ? kGreen : 0, row_tip});
             }
@@ -2758,14 +2719,12 @@ std::vector<UiRow> ui_rows()
 
         // Section D: Player Relations (11.4, BUG-1623: hidden in Together stages)
         if (!rel_active) {
-            rows.push_back({tr("Player relations: Together (allies)", "Отношения игроков: Вместе (союзники)"), "",
+            rows.push_back({tr("Player relations: Together (allies)"), "",
                             nullptr, kDim,
-                            tr("In Together stages all players are permanent allies.",
-                               "На этапах в режиме Вместе все игроки всегда союзники.")});
+                            tr("In Together stages all players are permanent allies.")});
         } else {
-            rows.push_back({tr("Player relations", "Отношения игроков"), "", nullptr, kGold,
-                            tr("Diplomacy between players: Ally (shared arrows/stats, no PvP), Neutral (no PvP), or War (PvP enabled).",
-                               "Дипломатия между игроками: Союз (общие стрелки/статистика, без PvP), Нейтралитет (без PvP) или Война (PvP включено).")});
+            rows.push_back({tr("Player relations"), "", nullptr, kGold,
+                            tr("Diplomacy between players: Ally (shared arrows/stats, no PvP), Neutral (no PvP), or War (PvP enabled).")});
             if (valid_player(me)) {
                 for (const auto& p : C.sess->players()) {
                     if (!valid_player(p.id) || p.id == me)
@@ -2781,60 +2740,51 @@ std::vector<UiRow> ui_rows()
                     RelAction act = RelAction::ProposeAlly;
                     if (bn) {
                         snprintf(buf, sizeof buf, "  %s: %s (%s %.0f %s)", p.name.c_str(), tr_rel(rel),
-                                 tr("war in", "война через"), bn->remaining_secs, tr("s", "с"));
+                                 tr("war in"), bn->remaining_secs, tr("s"));
                         if (bn->initiator == me) {
-                            btn = tr("Cancel break", "Отменить разрыв");
+                            btn = tr("Cancel break");
                             act = RelAction::ProposeAlly;
-                            rtip = tr("You initiated an alliance break: allied intel is already hidden. Click to cancel before war starts.",
-                                      "Вы начали разрыв союза: союзные данные уже скрыты. Нажмите, чтобы отменить до начала войны.");
+                            rtip = tr("You initiated an alliance break: allied intel is already hidden. Click to cancel before war starts.");
                         } else {
-                            btn = tr("War now", "В бой сейчас");
+                            btn = tr("War now");
                             act = RelAction::DeclareWar;
-                            rtip = tr("This ally is breaking the alliance! Click to waive the countdown and escalate to war immediately.",
-                                      "Союзник разрывает союз! Нажмите, чтобы отменить отсчёт и немедленно начать войну.");
+                            rtip = tr("This ally is breaking the alliance! Click to waive the countdown and escalate to war immediately.");
                         }
                     } else if (in_ally) {
                         snprintf(buf, sizeof buf, "  %s: %s (%s)", p.name.c_str(), tr_rel(rel),
-                                 tr("ally offered", "предложен союз"));
-                        btn = tr("Accept ally", "Принять союз");
+                                 tr("ally offered"));
+                        btn = tr("Accept ally");
                         act = RelAction::AcceptAlly;
-                        rtip = tr("This player offered an alliance. Click to accept.",
-                                  "Этот игрок предложил вам союз. Нажмите, чтобы принять.");
+                        rtip = tr("This player offered an alliance. Click to accept.");
                     } else if (in_peace) {
                         snprintf(buf, sizeof buf, "  %s: %s (%s)", p.name.c_str(), tr_rel(rel),
-                                 tr("peace offered", "предложен мир"));
-                        btn = tr("Accept peace", "Принять мир");
+                                 tr("peace offered"));
+                        btn = tr("Accept peace");
                         act = RelAction::AcceptPeace;
-                        rtip = tr("This player offered peace to end the war and return to Neutral.",
-                                  "Этот игрок предложил мир, чтобы прекратить войну и вернуться к нейтралитету.");
+                        rtip = tr("This player offered peace to end the war and return to Neutral.");
                     } else if (out_ally) {
                         snprintf(buf, sizeof buf, "  %s: %s (%s)", p.name.c_str(), tr_rel(rel),
-                                 tr("ally sent", "союз предложен"));
-                        rtip = tr("Waiting for this player to accept or decline your alliance proposal.",
-                                  "Ожидание ответа игрока на ваше предложение союза.");
+                                 tr("ally sent"));
+                        rtip = tr("Waiting for this player to accept or decline your alliance proposal.");
                     } else if (out_peace) {
                         snprintf(buf, sizeof buf, "  %s: %s (%s)", p.name.c_str(), tr_rel(rel),
-                                 tr("peace sent", "мир предложен"));
-                        rtip = tr("Waiting for this player to accept or decline your peace proposal.",
-                                  "Ожидание ответа игрока на ваше предложение мира.");
+                                 tr("peace sent"));
+                        rtip = tr("Waiting for this player to accept or decline your peace proposal.");
                     } else if (rel == Relation::Neutral) {
                         snprintf(buf, sizeof buf, "  %s: %s", p.name.c_str(), tr_rel(rel));
-                        btn = tr("Propose ally", "Предложить союз");
+                        btn = tr("Propose ally");
                         act = RelAction::ProposeAlly;
-                        rtip = tr("You are Neutral (no PvP). Propose an alliance to share arrows, minimap, and stats.",
-                                  "Сейчас Нейтралитет (PvP выкл). Предложите союз, чтобы видеть стрелки, миникарту и статистику.");
+                        rtip = tr("You are Neutral (no PvP). Propose an alliance to share arrows, minimap, and stats.");
                     } else if (rel == Relation::Ally) {
                         snprintf(buf, sizeof buf, "  %s: %s", p.name.c_str(), tr_rel(rel));
-                        btn = tr("Break ally", "Разорвать союз");
+                        btn = tr("Break ally");
                         act = RelAction::BreakAlly;
-                        rtip = tr("You are Allied. Breaking an alliance starts a 60 s warning countdown before war.",
-                                  "Вы союзники. Разрыв союза запускает 60-секундное предупреждение перед началом войны.");
+                        rtip = tr("You are Allied. Breaking an alliance starts a 60 s warning countdown before war.");
                     } else {
                         snprintf(buf, sizeof buf, "  %s: %s", p.name.c_str(), tr_rel(rel));
-                        btn = tr("Propose peace", "Предложить мир");
+                        btn = tr("Propose peace");
                         act = RelAction::ProposePeace;
-                        rtip = tr("You are at War (PvP active). Propose peace to return to Neutral.",
-                                  "Идёт Война (PvP активно). Предложите мир, чтобы вернуться к нейтралитету.");
+                        rtip = tr("You are at War (PvP active). Propose peace to return to Neutral.");
                     }
                     uint8_t tid = p.id;
                     rows.push_back({buf, btn,
@@ -2844,12 +2794,11 @@ std::vector<UiRow> ui_rows()
                                     rel == Relation::War ? kRed : (rel == Relation::Ally ? kGreen : 0), rtip});
                     // BUG-1694: Neutral war action uses muted grey label + explicit "Declare war" button (never confusing red "Hostility: X")
                     if (rel == Relation::Neutral && !bn) {
-                        snprintf(buf, sizeof buf, "    %s %s", tr("Start war with", "Начать войну с"), p.name.c_str());
-                        rows.push_back({buf, tr("Declare war", "Объявить войну"),
+                        snprintf(buf, sizeof buf, "    %s %s", tr("Start war with"), p.name.c_str());
+                        rows.push_back({buf, tr("Declare war"),
                                         [tid, report_ui_err] { report_ui_err(request_relation(tid, RelAction::DeclareWar)); },
                                         kDim,
-                                        tr("Declare immediate PvP war on this Neutral rival (allows attacking their units and bases).",
-                                           "Объявить немедленную PvP-войну нейтральному сопернику (разрешает атаки на его юнитов и базы).")});
+                                        tr("Declare immediate PvP war on this Neutral rival (allows attacking their units and bases).")});
                     }
                 }
             }
@@ -2858,47 +2807,40 @@ std::vector<UiRow> ui_rows()
         // Section E: Influence & NPC Diplomacy (11.4, BUG-1551, BUG-1579, BUG-1623)
         Stage st = current_stage();
         if (st == Stage::Cell) {
-            rows.push_back({tr("Influence: not used in Cell stage", "Влияние: не используется на этапе Клетки"),
+            rows.push_back({tr("Influence: not used in Cell stage"),
                             "", nullptr, kDim,
-                            tr("Influence is used starting from Creature stage to sway NPC tribes, nations, and empires.",
-                               "Влияние используется начиная с этапа Существо для управления отношениями с NPC-фракциями.")});
+                            tr("Influence is used starting from Creature stage to sway NPC tribes, nations, and empires.")});
         } else if (!valid_stage(st)) {
             if (valid_player(me)) {
                 int32_t my_inf = influence_balance(me);
-                snprintf(buf, sizeof buf, "%s: %d (%s)", tr("Influence", "Влияние"), (int)my_inf,
-                         tr("available in active stage", "доступно на активном этапе"));
+                snprintf(buf, sizeof buf, "%s: %d (%s)", tr("Influence"), (int)my_inf,
+                         tr("available in active stage"));
                 rows.push_back({buf, "", nullptr, kDim,
-                                tr("Your Influence balance carries across Rivals stages and can be spent during play.",
-                                   "Ваш запас Влияния переносится между этапами Соперников и тратится во время игры.")});
+                                tr("Your Influence balance carries across Rivals stages and can be spent during play.")});
             }
         } else if (g_together_relations_guard && !stage_is_rivals(st)) {
-            rows.push_back({tr("Influence: available in Rivals stages only",
-                               "Влияние: доступно только в режиме Соперников"),
+            rows.push_back({tr("Influence: available in Rivals stages only"),
                             "", nullptr, kDim,
-                            tr("Influence diplomacy is disabled during Together stages.",
-                               "Дипломатия за Влияние отключена на этапах в режиме Вместе.")});
+                            tr("Influence diplomacy is disabled during Together stages.")});
         } else if (valid_player(me)) {
             int32_t my_inf = influence_balance(me);
             int32_t next_cost = stage_influence_buy_price(st, g_state.inf.buy_cost(me));
-            snprintf(buf, sizeof buf, "%s: %d", tr("Influence", "Влияние"), (int)my_inf);
+            snprintf(buf, sizeof buf, "%s: %d", tr("Influence"), (int)my_inf);
             char bbtn[64];
-            snprintf(bbtn, sizeof bbtn, "%s (%d %s)", tr("Buy +25", "Купить +25"), (int)next_cost,
+            snprintf(bbtn, sizeof bbtn, "%s (%d %s)", tr("Buy +25"), (int)next_cost,
                      stage_currency_label(st));
             rows.push_back({buf, bbtn,
                             [report_ui_err] { report_ui_err(request_influence(InfluenceAction::Buy, 0, 255)); }, kGold,
-                            tr("Spend stage currency (DNA, food, or Sporebucks) to buy +25 Influence. Price increases with each purchase this stage.",
-                               "Потратьте ресурс этапа (ДНК, еду или спорлинги), чтобы купить +25 Влияния. Цена растёт с каждой покупкой на этапе.")});
-            snprintf(buf, sizeof buf, "  %s %d | %s %d | %s %d", tr("Turn", "Ссора"), (int)kCostTurnAgainst,
-                     tr("Protect", "Защита"), (int)kCostProtect, tr("Smooth", "Мир"), (int)kCostSmoothOver);
+                            tr("Spend stage currency (DNA, food, or Sporebucks) to buy +25 Influence. Price increases with each purchase this stage.")});
+            snprintf(buf, sizeof buf, "  %s %d | %s %d | %s %d", tr("Turn"), (int)kCostTurnAgainst,
+                     tr("Protect"), (int)kCostProtect, tr("Smooth"), (int)kCostSmoothOver);
             rows.push_back({buf, "", nullptr, kDim,
-                            tr("Influence action costs: Turn NPC against a rival (30), Protect your NPC alliance (20), Smooth over hostile NPC (25).",
-                               "Стоимость действий Влияния: поссорить NPC с соперником (30), защитить свой союз (20), улучшить отношения с NPC (25).")});
+                            tr("Influence action costs: Turn NPC against a rival (30), Protect your NPC alliance (20), Smooth over hostile NPC (25).")});
         }
 
         // Section F: Chronicle (11.7)
-        rows.push_back({tr("Chronicle (score)", "Хроника (очки)"), "", nullptr, kGold,
-                        tr("Cumulative Rivals campaign score across all stages (wins, milestones, and bonuses).",
-                           "Суммарный счёт кампании Соперников за все этапы (победы, достижения и бонусы).")});
+        rows.push_back({tr("Chronicle (score)"), "", nullptr, kGold,
+                        tr("Cumulative Rivals campaign score across all stages (wins, milestones, and bonuses).")});
         uint8_t ldr = g_state.chronicle.leader();
         int32_t max_pts = 0;
         for (const auto& p : C.sess->players())
@@ -2909,10 +2851,9 @@ std::vector<UiRow> ui_rows()
                 continue;
             bool is_tied_top = (ldr == 255 && max_pts > 0 && g_state.chronicle.totals[p.id] == max_pts);
             snprintf(buf, sizeof buf, "  %s: %d %s%s", p.name.c_str(), (int)g_state.chronicle.totals[p.id],
-                     tr("pts", "очк."), p.id == ldr ? " *" : (is_tied_top ? tr(" (tied)", " (ничья)") : ""));
+                     tr("pts"), p.id == ldr ? " *" : (is_tied_top ? tr(" (tied)") : ""));
             rows.push_back({buf, "", nullptr, (p.id == ldr || is_tied_top) ? kGreen : 0,
-                            tr("Total Chronicle points earned in this world (* marks the current campaign leader).",
-                               "Всего очков Хроники в этом мире (* отмечает текущего лидера кампании).")});
+                            tr("Total Chronicle points earned in this world (* marks the current campaign leader).")});
         }
 
         // Section G: Stage-specific Rivals rows (Wave 2: Cell/Creature/Tribe/Civ/Space)
@@ -2944,9 +2885,8 @@ std::vector<UiRow> ui_rows()
                     return 0.0;
                 };
                 if (!npcs.empty())
-                    rows.push_back({tr("NPC Diplomacy & Influence", "Дипломатия NPC и Влияние"), "", nullptr, kGold,
-                                    tr("Spend Influence on NPC factions to protect alliances, calm hostility, or turn them against rivals.",
-                                       "Тратьте Влияние на NPC-фракции: защищайте союзы, миритесь с врагами или натравливайте их на соперников.")});
+                    rows.push_back({tr("NPC Diplomacy & Influence"), "", nullptr, kGold,
+                                    tr("Spend Influence on NPC factions to protect alliances, calm hostility, or turn them against rivals.")});
                 unsigned npc_num = 0;
                 for (const auto& e : npcs) {
                     npc_num++;
@@ -2954,15 +2894,15 @@ std::vector<UiRow> ui_rows()
                     std::string lbl = e.label;
                     if (lbl.empty()) {
                         char nb[48];
-                        snprintf(nb, sizeof nb, "%s #%u", tr("Faction", "Фракция"), npc_num);
+                        snprintf(nb, sizeof nb, "%s #%u", tr("Faction"), npc_num);
                         lbl = nb;
                     }
                     double my_prot = prot_rem(me, nid);
-                    std::string status = e.allied ? tr("Allied", "Союз")
-                                                  : (e.hostile ? tr("Hostile", "Враг") : tr("Neutral", "Нейтрал"));
+                    std::string status = e.allied ? tr("Allied")
+                                                  : (e.hostile ? tr("Hostile") : tr("Neutral"));
                     if (my_prot > 0.0) {
                         char pb[48];
-                        snprintf(pb, sizeof pb, ", %s %.0f %s", tr("Protected", "Защита"), my_prot, tr("s", "с"));
+                        snprintf(pb, sizeof pb, ", %s %.0f %s", tr("Protected"), my_prot, tr("s"));
                         status += pb;
                     }
                     snprintf(buf, sizeof buf, "  %s [%s]", lbl.c_str(), status.c_str());
@@ -2970,35 +2910,31 @@ std::vector<UiRow> ui_rows()
                     bool offer_smooth = e.can_smooth && e.hostile;
                     uint32_t col = e.allied ? kGreen : (e.hostile ? kRed : 0);
                     if (offer_protect) {
-                        rows.push_back({buf, tr("Protect (20)", "Защита (20)"),
+                        rows.push_back({buf, tr("Protect (20)"),
                                         [nid, report_ui_err] {
                                             report_ui_err(request_influence(InfluenceAction::Protect, nid, 255));
                                         },
                                         col,
-                                        tr("Spend 20 Influence to shield your alliance with this NPC from rival sabotage.",
-                                           "Потратьте 20 Влияния, чтобы защитить свой союз с этим NPC от диверсий соперников.")});
+                                        tr("Spend 20 Influence to shield your alliance with this NPC from rival sabotage.")});
                     } else if (offer_smooth) {
-                        rows.push_back({buf, tr("Smooth (25)", "Мир (25)"),
+                        rows.push_back({buf, tr("Smooth (25)"),
                                         [nid, report_ui_err] {
                                             report_ui_err(request_influence(InfluenceAction::SmoothOver, nid, 255));
                                         },
                                         col,
-                                        tr("Spend 25 Influence to calm this hostile NPC faction and restore neutral relations.",
-                                           "Потратьте 25 Влияния, чтобы успокоить враждебную фракцию NPC и улучшить отношения.")});
+                                        tr("Spend 25 Influence to calm this hostile NPC faction and restore neutral relations.")});
                     } else {
                         rows.push_back({buf, "", nullptr, col,
-                                        tr("Current standing with this NPC faction.",
-                                           "Текущие отношения с этой фракцией NPC.")});
+                                        tr("Current standing with this NPC faction.")});
                     }
                     if (offer_protect && offer_smooth) {
-                        snprintf(buf, sizeof buf, "    %s", tr("Smooth over relations", "Улучшить отношения"));
-                        rows.push_back({buf, tr("Smooth (25)", "Мир (25)"),
+                        snprintf(buf, sizeof buf, "    %s", tr("Smooth over relations"));
+                        rows.push_back({buf, tr("Smooth (25)"),
                                         [nid, report_ui_err] {
                                             report_ui_err(request_influence(InfluenceAction::SmoothOver, nid, 255));
                                         },
                                         kDim,
-                                        tr("Spend 25 Influence to improve relations with this NPC faction.",
-                                           "Потратьте 25 Влияния, чтобы улучшить отношения с этой фракцией NPC.")});
+                                        tr("Spend 25 Influence to improve relations with this NPC faction.")});
                     }
                     if (e.can_turn && !rivals_list.empty()) {
                         for (uint8_t rid : rivals_list) {
@@ -3008,24 +2944,22 @@ std::vector<UiRow> ui_rows()
                                 // BUG-1798 (DESIGN-07) / GD-35: hide exact protection countdown seconds unless self or active allied intel.
                                 bool show_secs = (me == rid) || g_state.rel.effective_allied_intel(me, rid);
                                 if (show_secs)
-                                    snprintf(buf, sizeof buf, "    %s %s (%s %.0f %s)", tr("Turn vs", "Ссора с"),
-                                             rname.c_str(), tr("Protected", "Защита"), rprot, tr("s", "с"));
+                                    snprintf(buf, sizeof buf, "    %s %s (%s %.0f %s)", tr("Turn vs"),
+                                             rname.c_str(), tr("Protected"), rprot, tr("s"));
                                 else
-                                    snprintf(buf, sizeof buf, "    %s %s (%s)", tr("Turn vs", "Ссора с"),
-                                             rname.c_str(), tr("Protected", "Защита"));
+                                    snprintf(buf, sizeof buf, "    %s %s (%s)", tr("Turn vs"),
+                                             rname.c_str(), tr("Protected"));
                                 rows.push_back({buf, "", nullptr, kDim,
-                                                tr("This rival's bond with the NPC is currently protected by Influence.",
-                                                   "Союз соперника с этим NPC сейчас защищён Влиянием.")});
+                                                tr("This rival's bond with the NPC is currently protected by Influence.")});
                             } else {
-                                snprintf(buf, sizeof buf, "    %s %s", tr("Turn vs", "Ссора с"), rname.c_str());
-                                rows.push_back({buf, tr("Turn (30)", "Ссора (30)"),
+                                snprintf(buf, sizeof buf, "    %s %s", tr("Turn vs"), rname.c_str());
+                                rows.push_back({buf, tr("Turn (30)"),
                                                 [nid, rid, report_ui_err] {
                                                     report_ui_err(
                                                         request_influence(InfluenceAction::TurnAgainst, nid, rid));
                                                 },
                                                 kYellow,
-                                                tr("Spend 30 Influence to worsen this NPC's opinion of the rival player.",
-                                                   "Потратьте 30 Влияния, чтобы ухудшить отношение этого NPC к сопернику.")});
+                                                tr("Spend 30 Influence to worsen this NPC's opinion of the rival player.")});
                             }
                         }
                     }

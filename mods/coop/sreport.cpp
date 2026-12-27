@@ -469,8 +469,8 @@ std::string ask(const std::string& host_zip)
             for (auto& g : g_round->guests)
                 n += final_state(g.st);
         return std::string(i18n::tr("Already asking the players: ")) + std::to_string(n) +
-               i18n::tr(" of ", " из ") + std::to_string(g_round ? g_round->guests.size() : 0) +
-               i18n::tr(" answered", " ответили");
+               i18n::tr(" of ") + std::to_string(g_round ? g_round->guests.size() : 0) +
+               i18n::tr(" answered");
     }
     auto r = std::make_unique<Round>();
     r->id = (++g_round_seq << 16) ^ (GetTickCount() & 0xFFFF);
@@ -516,9 +516,9 @@ std::string host_ui_line()
         int done = 0;
         for (auto& g : g_round->guests)
             done += final_state(g.st);
-        return std::string(i18n::tr("Reports: ", "Отчёты: ")) + std::to_string(done) +
-               i18n::tr(" of ", " из ") + std::to_string(g_round->guests.size()) +
-               i18n::tr(" answered", " ответили");
+        return std::string(i18n::tr("Reports: ")) + std::to_string(done) +
+               i18n::tr(" of ") + std::to_string(g_round->guests.size()) +
+               i18n::tr(" answered");
     }
     return g_ui_line;
 }

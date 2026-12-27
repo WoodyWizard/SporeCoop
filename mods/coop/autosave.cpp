@@ -79,7 +79,7 @@ static void try_task(void*)
         g_last_why = why;
         g_by_why[why == "timer" ? 0 : 1]++;
         H->log(M, SK_INFO, "autosave: the host's game saves (%s)", why.c_str());
-        std::string msg = i18n::tr("Autosave completed", "Автосохранение выполнено");
+        std::string msg = i18n::tr("Autosave completed");
         if (g_feed)
             g_feed(msg);
         if (S && S->connected() && S->role() == net::Role::Host) {
@@ -166,21 +166,21 @@ std::string saved_line()
     double s = store::since_save();
     std::string t;
     if (s < 0)
-        t = i18n::tr("not saved yet", "ещё не сохранялась");
+        t = i18n::tr("not saved yet");
     else if (s < 60)
-        t = i18n::tr("saved just now", "сохранена только что");
+        t = i18n::tr("saved just now");
     else {
         int m = (int)(s / 60);
         char b[64];
         if (m < 120)
-            snprintf(b, sizeof b, i18n::tr("saved %d min ago", "сохранена %d мин назад"), m);
+            snprintf(b, sizeof b, i18n::tr("saved %d min ago"), m);
         else
-            snprintf(b, sizeof b, i18n::tr("saved %d h ago", "сохранена %d ч назад"), m / 60);
+            snprintf(b, sizeof b, i18n::tr("saved %d h ago"), m / 60);
         t = b;
     }
     if (!g_clock.running())
         return t;
-    return t + i18n::tr(" (autosave on)", " (автосохранение)");
+    return t + i18n::tr(" (autosave on)");
 }
 
 static int command(void*, int argc, const char* const* argv, SkOut* out)

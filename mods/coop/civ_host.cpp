@@ -1540,21 +1540,21 @@ void* host_buy(void* city, int loco)
 {
     bool riv = civ_rivals::active();
     void* civ = (riv && city) ? F<void*>(city, kCityCiv) : player_civ();
-    g_buy_fail = i18n::tr("no such city", "город не найден");
+    g_buy_fail = i18n::tr("no such city");
     if (!civ || !city)
         return nullptr;
     bool direct_guest = riv && civ != player_civ(); // BUG-1555: guest civ has mIsPlayer==0 on host (SpendMoney refills NPC budget)
     // BUG-1688: enforce Air unlock (civ+0x298 >= 3, i.e. 4+ cities) and Coastal harbor check (city+0x32C)
     if (loco == 2 && (!skg::readable(civ, 0x29C) || !civ_rivals_logic::civ_air_unlocked_level(F<int>(civ, 0x298)))) {
-        g_buy_fail = i18n::tr("air vehicles unlock at 4 cities", "самолеты открываются при 4 городах");
+        g_buy_fail = i18n::tr("air vehicles unlock at 4 cities");
         return nullptr;
     }
     if (loco == 1 && !civ_rivals::city_is_coastal(city)) {
-        g_buy_fail = i18n::tr("this city has no harbor", "у этого города нет порта");
+        g_buy_fail = i18n::tr("this city has no harbor");
         return nullptr;
     }
     int purpose = F<int>(city, kCitySpecialty);
-    g_buy_fail = i18n::tr("no vehicle slot left", "нет свободных слотов техники");
+    g_buy_fail = i18n::tr("no vehicle slot left");
     int raw_slots = 0;
     {
         callguard::Hold buy_hold(g_in_host_buy);
@@ -1567,19 +1567,18 @@ void* host_buy(void* city, int loco)
         uint8_t buyer = g_pending_owner >= 0 ? (uint8_t)g_pending_owner : C.sess->my_id();
         int reserved = together_reserved_slots(civ, purpose, raw_slots, buyer);
         if (reserved > 0 && raw_slots <= reserved) {
-            g_buy_fail = i18n::tr("vehicle slot reserved for another player",
-                                  "слот техники зарезервирован для другого игрока");
+            g_buy_fail = i18n::tr("vehicle slot reserved for another player");
             return nullptr;
         }
     }
     float cost = thiscall<float>(a_VehicleCost, civ, purpose, loco);
     civ_wallet::PayAs pay(riv ? -1 : g_pending_owner); // BUG-1468: Together own-money; Rivals uses the player's own cCivilization
-    g_buy_fail = (riv || pay.paying()) ? i18n::tr("not enough money of your own", "недостаточно спорлингов")
-                                       : i18n::tr("not enough money", "недостаточно спорлингов");
+    g_buy_fail = (riv || pay.paying()) ? i18n::tr("not enough money of your own")
+                                       : i18n::tr("not enough money");
     float avail = direct_guest ? civ_rivals::civ_money(civ) : thiscall<float>(a_GetMoney, civ);
     if (!civlogic::can_pay(avail, cost))
         return nullptr;
-    g_buy_fail = i18n::tr("the city cannot build it", "город не может построить эту технику");
+    g_buy_fail = i18n::tr("the city cannot build it");
     uint32_t* key = thiscall<uint32_t*>(a_DesignKey, civ, skg::cdecl_call<int>(a_DesignId, purpose, loco));
     if (!key)
         return nullptr;
@@ -1992,7 +1991,7 @@ void host_command(uint8_t from, net::Reader& r)
             // the guest's button was enabled (its own count of vehicles may differ for a moment):
             // tell that player why nothing comes
             net::Writer nw;
-            nw.str8(std::string(i18n::tr("no vehicle: ", "техника не построена: ")) + g_buy_fail);
+            nw.str8(std::string(i18n::tr("no vehicle: ")) + g_buy_fail);
             C.sess->send_reliable_to(from, net::MSG_NOTICE, nw);
             g_n.buys_refused++;
             return reject();
@@ -2085,8 +2084,7 @@ void host_command(uint8_t from, net::Reader& r)
                 net::Writer nw;
                 bool is_cap = civ_rivals::is_player_capital(city) || civ_rivals::is_reserved_city(city);
                 nw.str8(is_cap ? i18n::tr("Rival capitals cannot be bought out")
-                               : i18n::tr("Cannot buy out a rival city without War",
-                                          "Нельзя выкупить город соперника без войны"));
+                               : i18n::tr("Cannot buy out a rival city without War"));
                 C.sess->send_reliable_to(from, net::MSG_NOTICE, nw);
                 g_n.city_buys_refused++;
             }
@@ -2134,8 +2132,7 @@ void host_command(uint8_t from, net::Reader& r)
             buy_bid = civ_rivals_logic::validate_buy_city_bid(wire_price, real_price);
             if (!buy_bid.accepted) {
                 net::Writer nw;
-                nw.str8(i18n::tr("the city was not bought: offer rejected",
-                                 "город не куплен: предложение отклонено"));
+                nw.str8(i18n::tr("the city was not bought: offer rejected"));
                 C.sess->send_reliable_to(from, net::MSG_NOTICE, nw);
                 g_n.city_buys_refused++;
                 snprintf(why, sizeof why, " (city %u: invalid or low bid %.0f vs %.0f)", (unsigned)ci, wire_price,

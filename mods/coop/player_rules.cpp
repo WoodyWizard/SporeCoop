@@ -76,8 +76,7 @@ static void notify_flock_busy()
         return;
     g_flock_busy_note_at = now;
     g_flock_busy++;
-    notify::show(i18n::tr("Summon Flock unavailable: another flock is already active",
-                          "Призыв стаи недоступен: другая стая уже активна"),
+    notify::show(i18n::tr("Summon Flock unavailable: another flock is already active"),
                  "info");
 }
 

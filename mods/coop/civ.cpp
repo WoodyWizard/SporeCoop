@@ -1192,9 +1192,8 @@ static void say_host_away(const char* what)
     if (!g_fix_cmd_hold || !C.feed || !g_held.say_due(held_row(), t))
         return;
     if (!local_play() && host_busy::waiting())
-        C.feed(std::string(i18n::tr(what)) + i18n::tr(" waits: ", " ждёт: ") + C.sess->name_of(0) +
-               i18n::tr(" (host) is in City Planner, it is done when the host closes it",
-                        " (хост) в Планировщике города, действие выполнится после закрытия"));
+        C.feed(std::string(i18n::tr(what)) + i18n::tr(" waits: ") + C.sess->name_of(0) +
+               i18n::tr(" (host) is in City Planner, it is done when the host closes it"));
     else {
         char b[256];
         snprintf(b, sizeof b, i18n::tr("%s waits: %s (host) is away, it is done when the host is back"),
@@ -1235,7 +1234,7 @@ static int SK_THISCALL h_UIMessage(void* self, void* win, const uint8_t* msg)
                     s_last_city = city;
                     s_last_at = now;
                     C.feed(i18n::tr("This city belongs to ") + C.sess->name_of(owner) +
-                           i18n::tr(" (owner can transfer it in F9)", " (владелец может передать его в F9)"));
+                           i18n::tr(" (owner can transfer it in F9)"));
                 }
                 return 1;
             }
@@ -2490,11 +2489,9 @@ static void SK_THISCALL h_AdvanceToSpace(void* gc)
                                            civ_rivals::block_advance_to_space())) {
         if (C.feed) {
             if (civ_rivals::active())
-                C.feed(i18n::tr("Cannot advance to Space yet: wait for the Host and any active catch-up or draft.",
-                                "Переход в космос пока недоступен: дождитесь хоста и окончания догона/драфта."));
+                C.feed(i18n::tr("Cannot advance to Space yet: wait for the Host and any active catch-up or draft."));
             else
-                C.feed(i18n::tr("Only the Host can advance the planet to the Space stage.",
-                                "Перевести планету в этап Космос может только хост."));
+                C.feed(i18n::tr("Only the Host can advance the planet to the Space stage."));
         }
         return;
     }
@@ -2517,8 +2514,7 @@ static uint32_t SK_THISCALL h_CivPieCmd(void* ui, uint32_t cmd_id)
         using civ_rivals_logic::PieOp;
         if (cmd_id == 0x037EAF29u && civedit::active()) {
             if (C.feed)
-                C.feed(i18n::tr("Edit building designs from the City Planner so they sync to all players.",
-                                "Редактируйте дизайн зданий через планировщик города, чтобы они синхронизировались."));
+                C.feed(i18n::tr("Edit building designs from the City Planner so they sync to all players."));
             hide_civ_pie_menu();
             return 1;
         }
@@ -2979,8 +2975,7 @@ static void SK_THISCALL h_CityBuy(void* city, uint32_t pol, float price)
         int ci = host_index_of_city(city);
         if (ci < 0) {
             if (C.feed)
-                C.feed(i18n::tr("this city is not in the host's game: not bought",
-                                "этого города нет в игре хоста: покупка отменена"));
+                C.feed(i18n::tr("this city is not in the host's game: not bought"));
             return;
         }
         if (host_holding_cmds())

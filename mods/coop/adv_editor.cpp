@@ -680,8 +680,7 @@ static bool marker_pool_at_limit(void* data, const char* where, bool quiet = fal
                 H->log(M, SK_WARN,
                        "adv_editor: refusing %s at native marker pool limit (%zu/%zu; BUG-1880 prevents pool reallocation AV)",
                        where, occupied, limit);
-            throttled_feed(i18n::tr("Adventure Editor: marker limit reached (1024)",
-                                    "Редактор приключений: достигнут лимит объектов (1024)"));
+            throttled_feed(i18n::tr("Adventure Editor: marker limit reached (1024)"));
         }
         return true;
     }
@@ -1412,7 +1411,7 @@ static void apply_scenario_resource_blob(void* data, const std::vector<uint8_t>&
             // queued/deferred cannot roll back this peer's BLOB_RESOURCE.
             note_remote_editor_commit();
             throttled_feed(player_label(actor_id) +
-                           i18n::tr(" edited Acts / Adventure settings", " изменил(а) акты / настройки приключения"));
+                           i18n::tr(" edited Acts / Adventure settings"));
         }
         // Broadcast merged BLOB_RESOURCE + authoritative K_SNAPSHOT to ALL followers (no except_peer exclusion)
         // so concurrent senders cannot stay stuck on an older interleaved blob and always converge.
@@ -1511,7 +1510,7 @@ static void apply_terraform_props_blob(const std::vector<uint8_t>& bytes, uint8_
             // queued/deferred cannot roll back this peer's BLOB_TERRAFORM.
             note_remote_editor_commit();
             throttled_feed(player_label(actor_id) +
-                           i18n::tr(" edited Terrain / Planet settings", " изменил(а) ландшафт / настройки планеты"));
+                           i18n::tr(" edited Terrain / Planet settings"));
         }
     }
     skg::vcall<void>(pl, 0x08 / 4, 0u);
@@ -1687,7 +1686,7 @@ static void apply_op_native_now(void* data, const wire::adv_editor::OpApplied& a
                     skg::cdecl_call<void>(a_RefreshUI);
             }
             if (a.actor_id != my_id() && a.actor_id != kNoOwner)
-                throttled_feed(player_label(a.actor_id) + i18n::tr(" added an Act", " добавил(а) акт"));
+                throttled_feed(player_label(a.actor_id) + i18n::tr(" added an Act"));
         }
         break;
     }
@@ -1709,7 +1708,7 @@ static void apply_op_native_now(void* data, const wire::adv_editor::OpApplied& a
                     skg::cdecl_call<void>(a_RefreshUI);
             }
             if (a.actor_id != my_id() && a.actor_id != kNoOwner)
-                throttled_feed(player_label(a.actor_id) + i18n::tr(" deleted an Act", " удалил(а) акт"));
+                throttled_feed(player_label(a.actor_id) + i18n::tr(" deleted an Act"));
         }
         break;
     }
@@ -2344,8 +2343,7 @@ static void request_lease_local(uint32_t uid, uint8_t action, bool allow_preempt
                     LeaseMsg deny{{g_host.state.draft_key, g_host.state.session_id}, LEASE_DENY, uid, me,
                                   (uint32_t)(kLeaseTtlSec * 1000.0)};
                     send_to_peer(preempted, K_LEASE, deny, true);
-                    throttled_feed(std::string(i18n::tr("Adventure Editor: overrode lease held by ",
-                                                        "Редактор приключений: перехвачена блокировка игрока ")) +
+                    throttled_feed(std::string(i18n::tr("Adventure Editor: overrode lease held by ")) +
                                    player_label(preempted));
                 }
                 LeaseMsg lm{{g_host.state.draft_key, g_host.state.session_id}, LEASE_GRANT, uid, me,
@@ -2353,8 +2351,7 @@ static void request_lease_local(uint32_t uid, uint8_t action, bool allow_preempt
                 broadcast_editor(K_LEASE, lm, true);
                 g_leases_tx++;
             } else if (holder == kNoOwner) {
-                throttled_feed(i18n::tr("Adventure Editor: lease limit reached (max 16 markers)",
-                                        "Редактор приключений: достигнут лимит блокировок (макс. 16 маркеров)"));
+                throttled_feed(i18n::tr("Adventure Editor: lease limit reached (max 16 markers)"));
             }
         }
     } else if (is_ed_follower() && g_guest.synced) {
@@ -2756,8 +2753,7 @@ static void SK_THISCALL h_DeleteAct(void* data, int act_index)
         // Spore's open history entry so h_CommitHistory does not push bogus Undo or flash BLOB_RESOURCE.
         if (is_native_history_open())
             g_undo_router.mark_cancel_only();
-        throttled_feed(i18n::tr("Adventure Editor: only the Editor Leader can delete acts",
-                                "Редактор приключений: удалять акты может только лидер редактора"));
+        throttled_feed(i18n::tr("Adventure Editor: only the Editor Leader can delete acts"));
         return;
     }
     wire::adv_editor::OpData op;
@@ -2794,8 +2790,7 @@ static void SK_THISCALL h_SetCaptainAsset(void* data, const uint32_t* key)
             g_undo_router.mark_cancel_only();
         }
         if (a_SetCaptainRetMode == 0 || caller != a_SetCaptainRetMode) {
-            throttled_feed(i18n::tr("Adventure Editor: only the Editor Leader can change the adventure captain",
-                                    "Редактор приключений: менять капитана приключения может только лидер редактора"));
+            throttled_feed(i18n::tr("Adventure Editor: only the Editor Leader can change the adventure captain"));
         }
         return;
     }
@@ -2955,8 +2950,7 @@ static void SK_THISCALL h_ClearAdventure(void* data)
         return;
     }
     if (!is_ed_leader()) {
-        throttled_feed(i18n::tr("Adventure Editor: only the Editor Leader can clear the adventure",
-                                "Редактор приключений: очистить приключение может только лидер редактора"));
+        throttled_feed(i18n::tr("Adventure Editor: only the Editor Leader can clear the adventure"));
         return;
     }
     {
@@ -3060,8 +3054,7 @@ static void SK_THISCALL h_SwitchToPlayMode(void* sm, uint32_t arg1)
             wire::adv_editor::DraftHeader hdr{g_guest.state.draft_key, g_guest.state.session_id};
             adv_editor_ext::TestPlayMsg tp{hdr.draft_key, hdr.session_id, 1u};
             send_to_peer_u8(ed_leader_peer(), adv_editor_ext::K_ED_TEST_PLAY, tp, true);
-            throttled_feed(i18n::tr("Adventure Editor: requested Test Play from the Editor Leader",
-                                    "Редактор приключений: отправлен запрос тестового запуска лидеру редактора"));
+            throttled_feed(i18n::tr("Adventure Editor: requested Test Play from the Editor Leader"));
             return;
         }
         if (act == TestPlayAction::LeaderBroadcastAndEnter) {
@@ -3221,8 +3214,7 @@ static void SK_THISCALL h_Undo(void* hist)
         if (g_undo_router.is_native_undo_blocked()) {
             g_undo_router.discard_blocked_native_undo();
             throttled_feed(i18n::tr(
-                "Undo blocked: a teammate committed newer changes (undoing locally would overwrite their work)",
-                "Отмена заблокирована: напарник внёс более новые правки (локальная отмена перезаписала бы их)"));
+                "Undo blocked: a teammate committed newer changes (undoing locally would overwrite their work)"));
             return;
         }
         g_undo_router.consume_undo(UndoRoute::Native);
@@ -3318,8 +3310,7 @@ static void SK_THISCALL h_Redo(void* hist)
         // BUG-1816 (GD-50): Refuse stale native Ctrl+Y that would silently overwrite newer teammate commits.
         if (g_undo_router.is_native_redo_blocked()) {
             g_undo_router.discard_blocked_native_redo();
-            throttled_feed(i18n::tr("Redo blocked: a teammate committed newer changes",
-                                    "Повтор заблокирован: напарник внёс более новые правки"));
+            throttled_feed(i18n::tr("Redo blocked: a teammate committed newer changes"));
             return;
         }
         g_undo_router.consume_redo(UndoRoute::Native);
@@ -3413,16 +3404,13 @@ static void SK_THISCALL h_Save(void* data, bool save_as)
                    (int)is_ed_leader());
             if (C.feed) {
                 if (is_ed_leader()) {
-                    C.feed(std::string(i18n::tr("Adventure Editor: saved draft at rev ",
-                                                "Редактор приключений: черновик сохранён на ревизии ")) +
+                    C.feed(std::string(i18n::tr("Adventure Editor: saved draft at rev ")) +
                            std::to_string(rev));
                 } else {
                     // BUG-1816 (GD-64): Clarify that a Guest save only writes a local backup copy.
-                    C.feed(std::string(i18n::tr("Adventure Editor: saved local backup at rev ",
-                                                "Редактор приключений: сохранена локальная копия на ревизии ")) +
+                    C.feed(std::string(i18n::tr("Adventure Editor: saved local backup at rev ")) +
                            std::to_string(rev) +
-                           i18n::tr(" (only the Host saves the canonical adventure)",
-                                    " (основное приключение сохраняет только хост)"));
+                           i18n::tr(" (only the Host saves the canonical adventure)"));
                 }
             }
         }
@@ -3586,8 +3574,7 @@ static void dispatch_editor_message(uint8_t from, uint8_t kind, net::Reader& r)
                                            eit != g_guest.state.marker_elevations.end());
                 }
                 if (lm.owner_id == kNoOwner) {
-                    throttled_feed(i18n::tr("Adventure Editor: lease limit reached (max 16 markers)",
-                                            "Редактор приключений: достигнут лимит блокировок (макс. 16 маркеров)"));
+                    throttled_feed(i18n::tr("Adventure Editor: lease limit reached (max 16 markers)"));
                 } else {
                     throttled_feed("Adventure Editor: marker locked by " + player_label(lm.owner_id));
                 }
@@ -3758,7 +3745,7 @@ static void dispatch_editor_message(uint8_t from, uint8_t kind, net::Reader& r)
             tp.session_id == g_host.state.session_id) {
             // BUG-1816 (GD-64): Guest Test Play click notifies Leader instead of forcibly entering Test Play.
             if (C.feed)
-                C.feed(player_label(from) + i18n::tr(" wants to Test Play", " хочет запустить тестовую игру"));
+                C.feed(player_label(from) + i18n::tr(" wants to Test Play"));
             H->log(M, SK_INFO, "adv_editor: guest %u requested Test Play (leader stays in Edit Mode)", (unsigned)from);
         } else if (act == TestPlayAction::FollowerEnterFromLeader && g_guest.synced &&
                    tp.session_id == g_guest.state.session_id) {
@@ -4002,8 +3989,7 @@ static void tick_selection_lease(void* data, double now)
     if (step.release_uid != 0)
         request_lease_local(step.release_uid, wire::adv_editor::LEASE_RELEASE);
     if (step.notify_conflict && step.conflict_holder != kNoOwner) {
-        throttled_feed(std::string(i18n::tr("Adventure Editor: selected marker is currently leased by ",
-                                            "Редактор приключений: выбранный маркер сейчас занят игроком ")) +
+        throttled_feed(std::string(i18n::tr("Adventure Editor: selected marker is currently leased by ")) +
                        player_label(step.conflict_holder));
     } else if (step.acquire_uid != 0) {
         request_lease_local(step.acquire_uid, wire::adv_editor::LEASE_ACQUIRE, false);

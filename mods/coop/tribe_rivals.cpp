@@ -651,14 +651,12 @@ static void host_send_local_hint(uint8_t pid, int32_t hint_id)
     if (pid == 0) {
         if (hint_id == 1)
             local_notice(i18n::tr(
-                "To ally with another player in Rivals, use the Rivals Diplomacy panel.",
-                "Чтобы заключить союз с другим игроком в Соперниках, используйте панель дипломатии Rivals."));
+                "To ally with another player in Rivals, use the Rivals Diplomacy panel."));
         else if (hint_id == 2)
             local_notice(i18n::tr("Rival main hut is protected from destruction (attacks raid food instead)."));
         else if (hint_id == 3)
             local_notice(i18n::tr(
-                "Your protected NPC tribe is under attack! (50% damage reduction active)",
-                "Ваше защищённое NPC-племя атаковано! (действует снижение урона на 50%)"));
+                "Your protected NPC tribe is under attack! (50% damage reduction active)"));
         return;
     }
     if (!is_host())
@@ -1732,8 +1730,7 @@ static void SK_THISCALL h_SetConquered(void* t, bool conquered)
                         host_broadcast_immunity(best_p, now);
                         if (tribe::C.notice && S)
                             tribe::C.notice(S->name_of(best_p) +
-                                            i18n::tr(" conquered a tribe: PvP shield ended early!",
-                                                     " захватил племя: PvP-щит снят досрочно!"));
+                                            i18n::tr(" conquered a tribe: PvP shield ended early!"));
                     }
                 }
                 if (!already) {
@@ -3373,8 +3370,8 @@ static std::vector<rivals::UiRow> on_extra_ui_rows()
     void* mt = tribe_of_player(me);
     char b[180];
     snprintf(b, sizeof b, "%s: %s=%d | NPC=%u (%s: %d, >50%% NPC)",
-             i18n::tr("Tribe Rivals", "Племя Rivals"), i18n::tr("own food", "своя еда"),
-             mt ? tribe_food(mt) : 0, g_last_npc_count, i18n::tr("goal", "цель"), g_last_win_needed);
+             i18n::tr("Tribe Rivals"), i18n::tr("own food"),
+             mt ? tribe_food(mt) : 0, g_last_npc_count, i18n::tr("goal"), g_last_win_needed);
     rows.push_back({b, "", {}, 0});
     if (wipe_recovery_active()) {
         double now = H ? H->time_seconds() : 0.0;
@@ -3947,14 +3944,12 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
             // BUG-1644 & GD-57 (BUG-1811): Per-player local hint sent by Host for PvP social/main-hut/protected-NPC feedback.
             if (m.value == 1)
                 local_notice(i18n::tr(
-                    "To ally with another player in Rivals, use the Rivals Diplomacy panel.",
-                    "Чтобы заключить союз с другим игроком в Соперниках, используйте панель дипломатии Rivals."));
+                    "To ally with another player in Rivals, use the Rivals Diplomacy panel."));
             else if (m.value == 2)
                 local_notice(i18n::tr("Rival main hut is protected from destruction (attacks raid food instead)."));
             else if (m.value == 3)
                 local_notice(i18n::tr(
-                    "Your protected NPC tribe is under attack! (50% damage reduction active)",
-                    "Ваше защищённое NPC-племя атаковано! (действует снижение урона на 50%)"));
+                    "Your protected NPC tribe is under attack! (50% damage reduction active)"));
         } else if (is_guest() && from == 0 && m.op == CustomOp::ChiefRespawn && rivals::valid_player(m.player_id)) {
             double now = H ? H->time_seconds() : 0.0;
             bool now_ko = (m.tools_mask & 1u) != 0 && m.value > 0;
@@ -4671,8 +4666,7 @@ static void host_eval_tick(double now)
                     host_broadcast_immunity(0, now);
                     if (tribe::C.notice && S)
                         tribe::C.notice(S->name_of(0) +
-                                        i18n::tr(" conquered a tribe: PvP shield ended early!",
-                                                 " захватил племя: PvP-щит снят досрочно!"));
+                                        i18n::tr(" conquered a tribe: PvP shield ended early!"));
                 }
                 rels_changed = true;
             }
@@ -5233,7 +5227,7 @@ static void host_wipe_recovery_tick(double now)
                         tribe::C.notice(pl.name + i18n::tr("'s tribe respawned! PvP shield active for ") +
                                         fmt_mmss(dec.immune_remaining) + ".");
                     else
-                        tribe::C.notice(pl.name + i18n::tr("'s tribe respawned!", ": племя возродилось!"));
+                        tribe::C.notice(pl.name + i18n::tr("'s tribe respawned!"));
                 }
             } else {
                 // Retry next tick if engine refused spawn for one frame

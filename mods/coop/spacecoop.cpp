@@ -1725,8 +1725,7 @@ static void adv_mission_tick(double now)
             H->log(M, SK_INFO, "space: synced adventure mission id=%08X scenario=%08X target=%08X (%s) from %s",
                    p.msg.mission_id, p.msg.scenario_id, p.msg.target_planet, pname.c_str(), name(p.origin).c_str());
             if (C.notice)
-                C.notice(name(p.origin) + spaceext::tr(" accepted an adventure mission on ",
-                                                       " принял(а) задание-приключение на планете ") +
+                C.notice(name(p.origin) + spaceext::tr(" accepted an adventure mission on ") +
                          pname);
         });
     }
@@ -6127,7 +6126,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 break;
             uint32_t cur_pid = (a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
             if (cur_pid == pid && C.notice)
-                C.notice(spaceext::name_of(origin) + spaceext::tr(" drew a crop circle nearby", " нарисовал(а) круги на полях"));
+                C.notice(spaceext::name_of(origin) + spaceext::tr(" drew a crop circle nearby"));
         } else if (op == TFX_STORE_TRADE) {
             uint32_t sid = r.u32();
             if (!r.ok() || !sid || space_rivals_active())
@@ -6138,7 +6137,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             uint32_t pid = r.u32();
             if (r.ok() && pid && C.notice) {
                 std::string who = spaceext::name_of(origin);
-                C.notice(who + spaceext::tr(" beamed down to the planet surface", " высадился(лась) на поверхность планеты"));
+                C.notice(who + spaceext::tr(" beamed down to the planet surface"));
             }
         } else if (op == TFX_HOLOGRAM) {
             uint32_t pid = r.u32();
@@ -6147,7 +6146,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 break;
             uint32_t cur_pid = (a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
             if (cur_pid == pid && C.notice)
-                C.notice(spaceext::name_of(origin) + spaceext::tr(" deployed a Hologram Scout", " запустил(а) голограмму-разведчика"));
+                C.notice(spaceext::name_of(origin) + spaceext::tr(" deployed a Hologram Scout"));
         }
         break;
     }

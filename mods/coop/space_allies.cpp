@@ -530,7 +530,7 @@ uint32_t mirror_pol_of(uint8_t player_id)
 
 static std::string empire_name(const Mirror& m)
 {
-    return m.name + spaceext::tr("'s empire", ": империя");
+    return m.name + spaceext::tr("'s empire");
 }
 
 // BUG-0038: after a reload of the galaxy the mirror's cEmpire and political id belong to the old
@@ -2045,8 +2045,7 @@ static void watch_raids()
         g_raids_won++;
         m->raids.erase(w.planet);
         g_last = "beat the raid on " + m->name + "'s colony";
-        spaceext::notice(m->name + spaceext::tr("'s colony is safe: you beat the raid",
-                                                ": колония спасена, вы отбили налёт"));
+        spaceext::notice(m->name + spaceext::tr("'s colony is safe: you beat the raid"));
     }
     if (g_aborted_fix) // BUG-0136: an aborted raid never watched (accepted, state 2) leaves the set
         spacelogic::prune_aborted(g_aborted, g_watch);
@@ -2369,8 +2368,7 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
             if (m.online && m.id == origin) {
                 for (auto& [p, b] : raids)
                     if (!m.raids.count(p) && m.planets.count(p))
-                        spaceext::notice(m.name + spaceext::tr("'s colony is raided: fly there and fight in your galaxy",
-                                                               ": налёт на колонию, летите туда и сражайтесь"));
+                        spaceext::notice(m.name + spaceext::tr("'s colony is raided: fly there and fight in your galaxy"));
                 m.raids = raids;
             }
     } else if (kind == K_DEFENDED) {
@@ -2390,7 +2388,7 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         if (spaceext::in_space() && H)
             H->run_outside_frame([](void*) { flush_pending_defended(); }, nullptr);
         spaceext::notice(spaceext::name_of(origin) +
-                         spaceext::tr(" beat the raid on your colony", " отбил налёт на вашу колонию"));
+                         spaceext::tr(" beat the raid on your colony"));
     } else if (kind == K_PLACE_COLONY) {
         wire::space_allies::PlaceColony msg;
         if (!msg.read(r) || origin == spaceext::my_id() || !g_place_colony_fix || spaceext::rivals() ||
@@ -2512,12 +2510,12 @@ static std::vector<spaceext::Row> rows()
             continue; // nothing of that partner is mirrored (all shared, or nothing yet)
         spaceext::Row r;
         char b[200];
-        const char* rel = m.rel == spaceext::Relation::War ? spaceext::tr("at war", "война")
-                          : m.rel == spaceext::Relation::Ally ? spaceext::tr("ally", "союзник")
-                                                               : spaceext::tr("neutral", "нейтралитет");
-        snprintf(b, sizeof b, spaceext::tr("%s: colonies in your galaxy: %d (%s)%s", "%s: колоний в вашей галактике: %d (%s)%s"),
+        const char* rel = m.rel == spaceext::Relation::War ? spaceext::tr("at war")
+                          : m.rel == spaceext::Relation::Ally ? spaceext::tr("ally")
+                                                               : spaceext::tr("neutral");
+        snprintf(b, sizeof b, spaceext::tr("%s: colonies in your galaxy: %d (%s)%s"),
                  empire_name(m).c_str(), mirrored(m), rel,
-                 m.online ? "" : spaceext::tr(", away", ", не в игре"));
+                 m.online ? "" : spaceext::tr(", away"));
         r.text = b;
         bool can_fly = (m.online && m.id < net::kMaxPlayers)
                            ? spacerivals::can_jump_to_partner(m.id)
@@ -2530,14 +2528,13 @@ static std::vector<spaceext::Row> rows()
                     star = p & 0xFFFFFFu;
             uint8_t pid = m.online ? m.id : (uint8_t)0xFF;
             bool was_online = m.online;
-            r.button = spaceext::tr("Fly there", "Лететь");
+            r.button = spaceext::tr("Fly there");
             r.on_click = [star, pid, was_online] {
                 bool allowed = was_online ? spacerivals::can_jump_to_partner(pid)
                                           : (!spacerivals::active() && !spacerivals::stage_rivals_wanted() &&
                                              !spaceext::rivals());
                 if (!allowed) {
-                    spaceext::notice(spaceext::tr("can't fly: allies only in Rivals mode",
-                                                  "нельзя лететь: в режиме соперников только к союзникам"));
+                    spaceext::notice(spaceext::tr("can't fly: allies only in Rivals mode"));
                     return;
                 }
                 std::string e = spacecoop::travel(star);
@@ -2550,15 +2547,14 @@ static std::vector<spaceext::Row> rows()
             for (auto& [p, b2] : m.raids)
                 if (m.planets.count(p)) {
                     spaceext::Row q;
-                    q.text = m.name + spaceext::tr(": colony raided! Defend it on the planet", ": налёт на колонию! Защитите её");
+                    q.text = m.name + spaceext::tr(": colony raided! Defend it on the planet");
                     q.color = 0xFFFF6040;
                     uint32_t star = p & 0xFFFFFFu;
                     uint8_t pid = m.id;
-                    q.button = spaceext::tr("Jump there", "Прыгнуть");
+                    q.button = spaceext::tr("Jump there");
                     q.on_click = [star, pid] {
                         if (!spacerivals::can_jump_to_partner(pid)) {
-                            spaceext::notice(spaceext::tr("can't fly: allies only in Rivals mode",
-                                                          "нельзя лететь: в режиме соперников только к союзникам"));
+                            spaceext::notice(spaceext::tr("can't fly: allies only in Rivals mode"));
                             return;
                         }
                         std::string e = spacecoop::travel(star);

@@ -132,8 +132,7 @@ static void note_shared_chieftain()
     if (!g_shared_chief_noticed || now - g_shared_chief_notice_at >= 30.0) {
         g_shared_chief_noticed = true;
         g_shared_chief_notice_at = now;
-        C.feed(i18n::tr("Shared Chieftain control until new tribe members are born",
-                        "Общее управление вождём, пока не появятся новые соплеменники"));
+        C.feed(i18n::tr("Shared Chieftain control until new tribe members are born"));
     }
 }
 

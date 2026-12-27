@@ -498,8 +498,7 @@ static void notify_tool_shack_denied(uint8_t from)
         return;
     g_tool_owner_notice_at[from] = now;
     C.notice(C.sess->name_of(from) + ": " +
-             i18n::tr("you can only sell or move your own tool shacks",
-                      "вы можете продавать или перемещать только свои хижины инструментов"));
+             i18n::tr("you can only sell or move your own tool shacks"));
 }
 
 bool remove_tool(void* tool)
