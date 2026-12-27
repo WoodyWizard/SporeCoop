@@ -1,5 +1,6 @@
 """Shared setup for two-instance tests: host = instance 1 (profile test) with a fixture save,
 guest = instance 2 (empty profile) that joins from the menu and receives the host world."""
+import contextlib
 import os
 import re
 import subprocess
@@ -523,6 +524,20 @@ def restore_creations(guest=True):
         if os.path.exists(src):
             os.makedirs(d, exist_ok=True)
             shutil.copy(src, os.path.join(d, 'EditorSaves.package'))
+
+
+default_restore_creations = restore_creations
+
+
+@contextlib.contextmanager
+def override_restore_creations(fn):
+    global restore_creations
+    prev = restore_creations
+    restore_creations = fn
+    try:
+        yield prev
+    finally:
+        restore_creations = prev
 
 
 # {'host'|'guest': {'creature'|'cell': '<hex instance>'}}: choices.ini written for a cold start, as

@@ -142,9 +142,9 @@ def pool_num(con, key):
     return int(m.group(1)) if m else None
 
 
-def field(out, pat):
+def field(out, pat, flags=0):
     """group 1 of the pattern in the text, None without a match"""
-    m = re.search(pat, out)
+    m = re.search(pat, out or '', flags)
     return m.group(1) if m else None
 
 

@@ -15,6 +15,7 @@
 #include <mutex>
 #include <vector>
 
+#include "../../sdk/include/sc_winutf.hpp"
 #include "fixes.h"
 #include "i18n.h"
 #include "lifecycle.h"
@@ -54,15 +55,7 @@ static bool is_host() { return C.sess && C.sess->role() == net::Role::Host; }
 static bool is_guest() { return C.sess && C.sess->role() == net::Role::Client && C.sess->connected(); }
 static double now_s() { return H->time_seconds(); }
 
-static std::wstring widen(const std::string& s)
-{
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
-    std::wstring w(n > 0 ? n : 1, L'\0');
-    if (n > 0)
-        MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), n);
-    w.resize(n > 0 ? n - 1 : 0);
-    return w;
-}
+static std::wstring widen(const std::string& s) { return sc::widen(s); }
 
 static bool stat_file_size(const std::string& path, uint64_t& size_out)
 {

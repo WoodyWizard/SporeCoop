@@ -3,25 +3,9 @@
 
 #include <cstdio>
 
-namespace sk {
+#include "../sdk/include/sc_crypto.hpp"
 
-static uint32_t crc_table[256];
-static void crc_init()
-{
-    for (uint32_t n = 0; n < 256; n++) {
-        uint32_t c = n;
-        for (int k = 0; k < 8; k++)
-            c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
-        crc_table[n] = c;
-    }
-}
-static uint32_t crc(uint32_t c, const uint8_t* b, size_t n)
-{
-    c ^= 0xFFFFFFFFu;
-    for (size_t i = 0; i < n; i++)
-        c = crc_table[(c ^ b[i]) & 0xFF] ^ (c >> 8);
-    return c ^ 0xFFFFFFFFu;
-}
+namespace sk {
 
 static void be32(std::vector<uint8_t>& v, uint32_t x)
 {
@@ -37,14 +21,12 @@ static void chunk(FILE* f, const char* type, const std::vector<uint8_t>& data)
     td.insert(td.end(), data.begin(), data.end());
     fwrite(td.data(), 1, td.size(), f);
     std::vector<uint8_t> c;
-    be32(c, crc(0, td.data(), td.size()));
+    be32(c, sc::crc32(td.data(), td.size()));
     fwrite(c.data(), 1, 4, f);
 }
 
 bool png_write_rgb(const std::wstring& path, int w, int h, const uint8_t* rgb)
 {
-    static bool inited = false;
-    if (!inited) { crc_init(); inited = true; }
     FILE* f = _wfopen(path.c_str(), L"wb");
     if (!f)
         return false;

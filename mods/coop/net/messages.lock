@@ -1,16 +1,16 @@
 # The wire lock of each message family (B6 of 0.7.15, BUG-1137): family rev minor hash. Written by
 # tools/msg_manifest.py lock after a bump; `make test` (msg_manifest.py check) fails when a family's rows
 # or wire files changed and its rev / minor in net/messages.def did not.
-session 1 6 8788342ab44fc05c
-world 1 2 ebb05ec2367469ae
-creature 1 8 6aa2b70966785d3a
-npc 1 3 60c5bd83a76c2822
+session 1 6 0eeea49662ed85f3
+world 1 2 3e76419e3af137f0
+creature 1 8 18c6de687809a215
+npc 1 3 ca69f9d05b7e505c
 cell 1 4 4d5fadf56a9c5360
-tribe 1 3 d3d7c2074c68ce9c
+tribe 1 3 121d077db7f26ff8
 civ 1 4 e803fd08f81279f4
-space 1 13 7fcd958c6d4e98d7
-shared 1 0 c29c6202f6ae9b35
-creations 1 3 5697a36d2f4ea1fd
+space 1 13 f4db784b810938f1
+shared 1 0 2063c751b801a9ef
+creations 1 3 c26061e4dd56958d
 # rebased space: C6 (BUG-1133): the Space wire structs join the lock; golden bytes identical (tests/wire_tests.cpp)
 # rebased shared: C6 (BUG-1133): the shared resource wire struct joins the lock; golden bytes identical (tests/wire_tests.cpp)
 # rebased creations: feat/w54-shims: species_line_core.h gets the Cell / Creature rule creation_counts (no wire change, golden bytes of tests/species_tests.cpp identical); MSG_CREATION kind 9 of WP-C2 (never released) removed: the designs ride MSG_SPECIES_LINE; still 1.1, unreleased
@@ -48,3 +48,11 @@ creations 1 3 5697a36d2f4ea1fd
 # rebased npc: PRB-09 register fields_wire.h; wire bytes unchanged
 # rebased tribe: PRB-09 register wire/tribe_cmd.h; wire bytes unchanged
 # rebased space: PRB-02/PRB-09: track space_allies.h under space 1.13
+# rebased session: hash transitive shared wire headers (wire/common.h, net/buffer.h) with unchanged wire bytes
+# rebased world: hash transitive shared wire headers (wire/common.h, net/buffer.h) with unchanged wire bytes
+# rebased creature: hash transitive shared wire headers (wire/common.h, net/buffer.h) with unchanged wire bytes
+# rebased npc: hash transitive shared wire headers (wire/common.h, net/buffer.h) with unchanged wire bytes
+# rebased tribe: hash transitive shared wire headers (wire/common.h, net/buffer.h) with unchanged wire bytes
+# rebased space: hash transitive shared wire headers (wire/common.h, net/buffer.h) with unchanged wire bytes
+# rebased shared: hash transitive shared wire headers (wire/common.h, net/buffer.h) with unchanged wire bytes
+# rebased creations: hash transitive shared wire headers (wire/common.h, net/buffer.h) with unchanged wire bytes

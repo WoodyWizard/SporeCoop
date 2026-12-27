@@ -4,6 +4,7 @@
 #include <cstring>
 
 #include "../mods/coop/fix_switch.h"
+#include "../sdk/include/sc_crypto.hpp"
 #include "sha256.h"
 
 namespace upd {
@@ -1206,57 +1207,13 @@ std::string sums_lookup(const std::string& sums, const std::string& file)
     return {};
 }
 
-// code_sha256 (the definition is in sporekit/sha256.cpp and tools/exe_info.py): ImageBase,
+// code_sha256 (the definition is in sdk/include/sc_crypto.hpp and tools/exe_info.py): ImageBase,
 // AddressOfEntryPoint, then every section but .rsrc (name, address, size, raw bytes).
 // data: data_sha256 instead (no entry point, no .text and no .bind: a packed exe, Steam's DRM)
-// BUG-1766: subtraction-based bounds checks prevent 32-bit size_t wraparound on malformed PEs.
+// BUG-1766: subtraction-based bounds checks live in sc::pe_code_sha256.
 std::string pe_code_sha(const std::vector<uint8_t>& d, bool data)
 {
-    auto u16 = [&](size_t o) -> uint32_t {
-        return o <= d.size() && d.size() - o >= 2 ? (uint32_t)d[o] | ((uint32_t)d[o + 1] << 8) : 0;
-    };
-    auto u32 = [&](size_t o) -> uint32_t {
-        return o <= d.size() && d.size() - o >= 4 ? u16(o) | (u16(o + 2) << 16) : 0;
-    };
-    if (d.size() < 0x40 || u16(0) != 0x5A4D)
-        return {};
-    size_t pe = u32(0x3C);
-    if (pe > d.size() || d.size() - pe < 24 + 32)
-        return {};
-    if (u32(pe) != 0x00004550 || u16(pe + 24) != 0x10B)
-        return {};
-    size_t nsec = u16(pe + 6), opt = pe + 24, opt_sz = u16(pe + 20);
-    if (opt_sz > d.size() - opt)
-        return {};
-    size_t sec = opt + opt_sz;
-    std::vector<uint8_t> m;
-    auto put32 = [&](uint32_t v) {
-        for (int i = 0; i < 4; i++)
-            m.push_back((uint8_t)(v >> (8 * i)));
-    };
-    put32(u32(opt + 28)); // ImageBase
-    if (!data)
-        put32(u32(opt + 16)); // AddressOfEntryPoint
-    for (size_t i = 0; i < nsec; i++) {
-        if (i > (d.size() - sec) / 40)
-            return {};
-        size_t o = sec + i * 40;
-        if (o > d.size() || d.size() - o < 40)
-            return {};
-        if (memcmp(&d[o], ".rsrc\0\0\0", 8) == 0)
-            continue;
-        if (data && (!memcmp(&d[o], ".text\0\0\0", 8) || !memcmp(&d[o], ".bind\0\0\0", 8)))
-            continue;
-        uint32_t vsize = u32(o + 8), va = u32(o + 12), rsize = u32(o + 16), raw = u32(o + 20);
-        uint32_t n = vsize < rsize ? vsize : rsize;
-        if (raw > d.size() || n > d.size() - raw)
-            return {};
-        m.insert(m.end(), d.begin() + o, d.begin() + o + 8);
-        put32(va);
-        put32(vsize);
-        m.insert(m.end(), d.begin() + raw, d.begin() + raw + n);
-    }
-    return sha256_hex(m);
+    return sc::pe_code_sha256(d.data(), d.size(), data);
 }
 
 } // namespace upd

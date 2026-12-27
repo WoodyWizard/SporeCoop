@@ -10,6 +10,7 @@
 #include <algorithm>
 
 #include "../mods/coop/fix_switch.h"
+#include "../sdk/include/sc_winutf.hpp"
 #include "pending.h"
 #include "sha256.h"
 
@@ -69,25 +70,9 @@ static LockResult acquire_update_lock(const std::wstring& root, DWORD wait_ms, H
     return LockResult::Denied;
 }
 
-std::wstring widen(const std::string& s)
-{
-    if (s.empty())
-        return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
-    std::wstring w(n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
-    return w;
-}
+std::wstring widen(const std::string& s) { return sc::widen(s); }
 
-std::string narrow(const std::wstring& w)
-{
-    if (w.empty())
-        return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
-    std::string s(n, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), s.data(), n, nullptr, nullptr);
-    return s;
-}
+std::string narrow(const std::wstring& w) { return sc::narrow(w); }
 
 FIX_SWITCH(g_retry_fix); // update.retry, BUG-0755: transient failures (5xx, 429, broken connections) are retried
 int g_retry_unit_ms = 1000; // not a lab switch: test hook (BUG-0755), the backoff unit (waits 1 and 3 units)

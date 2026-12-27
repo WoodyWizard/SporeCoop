@@ -8,6 +8,7 @@
 #include <set>
 #include <vector>
 
+#include "../sdk/include/sc_winutf.hpp"
 #include "../updater/pending.h"
 
 namespace skini {
@@ -55,35 +56,15 @@ static void log_once(const std::wstring& file, const char* what)
     static std::set<std::wstring> told;
     if (!g_log || !told.insert(file + L"|" + std::wstring(what, what + strlen(what))).second)
         return;
-    int n = WideCharToMultiByte(CP_UTF8, 0, file.c_str(), (int)file.size(), nullptr, 0, nullptr, nullptr);
-    std::string f(n > 0 ? n : 0, 0);
-    if (n > 0)
-        WideCharToMultiByte(CP_UTF8, 0, file.c_str(), (int)file.size(), &f[0], n, nullptr, nullptr);
-    g_log("settings file " + f + ": " + what);
+    g_log("settings file " + sc::narrow(file) + ": " + what);
 }
 
 static std::wstring wide(const std::string& s, UINT cp = CP_UTF8, DWORD flags = 0)
 {
-    if (s.empty())
-        return {};
-    int n = MultiByteToWideChar(cp, flags, s.data(), (int)s.size(), nullptr, 0);
-    if (n <= 0)
-        return {};
-    std::wstring w(n, 0);
-    MultiByteToWideChar(cp, flags, s.data(), (int)s.size(), &w[0], n);
-    return w;
+    return sc::widen_cp(s, cp, flags);
 }
 
-static std::string utf8(const std::wstring& w)
-{
-    if (w.empty())
-        return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
-    std::string s(n > 0 ? n : 0, 0);
-    if (n > 0)
-        WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), &s[0], n, nullptr, nullptr);
-    return s;
-}
+static std::string utf8(const std::wstring& w) { return sc::narrow(w); }
 
 static bool ascii(const std::string& s)
 {

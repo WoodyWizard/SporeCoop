@@ -95,11 +95,43 @@ def parse(root):
     return msgs, fams, kinds, feats, bad
 
 
+INC_RE = re.compile(r'^\s*#\s*include\s*"([^"]+)"', re.M)
+
+
 def strip_code(text):
     """the code of a source without comments and blank space (a comment edit is no wire change)"""
     text = re.sub(r'/\*.*?\*/', ' ', text, flags=re.S)
     text = re.sub(r'//[^\n]*', ' ', text)
     return re.sub(r'\s+', ' ', text).strip()
+
+
+def family_wire_files(root, fam):
+    """Direct wire files from messages.def plus transitive shared wire headers (wire/*, net/buffer.h)."""
+    base = os.path.join(root, 'mods/coop')
+    direct = list(fam['files'])
+    seen = set(direct)
+    extra = set()
+    queue = list(direct)
+    while queue:
+        rel = queue.pop()
+        path = os.path.join(base, rel)
+        if not os.path.exists(path):
+            continue
+        cur_dir = os.path.dirname(rel)
+        for inc in INC_RE.findall(open(path, encoding='utf-8').read()):
+            for cand in (os.path.normpath(os.path.join(cur_dir, inc)), os.path.normpath(inc)):
+                cand = cand.replace(os.sep, '/')
+                if cand.startswith('..'):
+                    continue
+                if not (cand.startswith('wire/') or cand == 'net/buffer.h'):
+                    continue
+                if os.path.exists(os.path.join(base, cand)):
+                    if cand not in seen:
+                        seen.add(cand)
+                        extra.add(cand)
+                        queue.append(cand)
+                    break
+    return direct + sorted(extra)
 
 
 def family_hash(root, fam, msgs, kinds, feats):
@@ -112,7 +144,7 @@ def family_hash(root, fam, msgs, kinds, feats):
             h.update(f'FEATURE {f["name"]} {f["lo"]} {f["hi"]}\n'.encode())
         for k in kinds:
             h.update(f'KIND {k["id"]} {k["feature"]} {k["name"]} {k["dir"]}\n'.encode())
-    for rel in fam['files']:
+    for rel in family_wire_files(root, fam):
         path = os.path.join(root, 'mods/coop', rel)
         h.update(f'FILE {rel}\n'.encode())
         h.update(strip_code(open(path, encoding='utf-8').read()).encode() if os.path.exists(path) else b'(missing)')
@@ -155,8 +187,9 @@ def lock_problems(root, parsed=None):
             continue
         rev, minor, h = lock[n]
         if cur == (rev, minor) and h != hashes[n]:
+            wfiles = family_wire_files(root, f)
             probs.append(f'family {n}: its wire changed (its rows in messages.def{" / space_kinds.def" if n == "space" else ""}'
-                         f'{" or " + ", ".join(f["files"]) if f["files"] else ""}) but rev {rev} minor {minor} did not: bump '
+                         f'{" or " + ", ".join(wfiles) if wfiles else ""}) but rev {rev} minor {minor} did not: bump '
                          f'its minor (older versions still read it) or its rev (they cannot) in net/messages.def, then run '
                          f'tools/msg_manifest.py lock (or `lock --rebase {n} "<why the bytes are the same>"`)')
         elif cur < (rev, minor):
@@ -235,10 +268,11 @@ def lock(root=ROOT, rebase=None, reason=''):
     _, hashes, fams = lock_problems(root, parsed)
     old = read_lock(root)
     refused, notes = [], []
+    rebase_set = {x.strip() for x in (rebase or '').split(',') if x.strip()}
     for f in fams:
         n = f['name']
         if n in old and (f['rev'], f['minor']) == old[n][:2] and old[n][2] != hashes[n]:
-            if n == rebase and reason.strip():
+            if n in rebase_set and reason.strip():
                 notes.append(f'# rebased {n}: {reason.strip()}')
             else:
                 refused.append(n)
@@ -254,8 +288,8 @@ def lock(root=ROOT, rebase=None, reason=''):
 def self_test():
     bad = 0
     with tempfile.TemporaryDirectory() as d:
-        # every family's wire files too (C6's wire/*.h), else they hash as missing and the copy is not the tree
-        wire = sorted({f'mods/coop/{f}' for fam in parse(ROOT)[1] for f in fam['files']})
+        # every family's direct + transitive shared wire files (wire/common.h, net/buffer.h, etc.)
+        wire = sorted({f'mods/coop/{f}' for fam in parse(ROOT)[1] for f in family_wire_files(ROOT, fam)})
         for rel in (f'{NET}/messages.def', f'{NET}/space_kinds.def', f'{NET}/protocol.h', LOCK, DOCS, *wire):
             os.makedirs(os.path.dirname(os.path.join(d, rel)), exist_ok=True)
             shutil.copy(os.path.join(ROOT, rel), os.path.join(d, rel))
@@ -291,6 +325,12 @@ def self_test():
         expect(True, 'a comment of a wire file changed')
         edit(f'{NET}/protocol.h', 'REJ_KICKED = 5,', 'REJ_KICKED = 5, REJ_OTHER = 6,')
         expect(False, 'the code of a wire file changed, no bump')
+        edit(f'{NET}/protocol.h', 'REJ_KICKED = 5, REJ_OTHER = 6,', 'REJ_KICKED = 5,')
+        expect(True, 'protocol.h restored')
+        edit('mods/coop/wire/common.h', 'struct Key3 {', 'struct Key3 { uint8_t extra = 0;')
+        expect(False, 'shared wire/common.h changed, no bump')
+        edit('mods/coop/wire/common.h', 'struct Key3 { uint8_t extra = 0;', 'struct Key3 {')
+        expect(True, 'shared wire/common.h restored')
         edit(DOCS, '| `HELLO` |', '| `HELLO ` |')
         expect(False, 'a docs table edited by hand')
     print('msg_manifest self-test: ' + ('OK' if not bad else f'{bad} FAILED'))
