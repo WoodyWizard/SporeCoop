@@ -377,7 +377,17 @@ static void write_now(bool force, bool sync = false)
     if (!force && !g_cur.records() && GetFileAttributesW(f.c_str()) == INVALID_FILE_ATTRIBUTES)
         return;
     g_cur.saved = now_unix();
-    WriteJob j{f, g_cur.text(), g_cur.world};
+    std::string encoded;
+    if (!g_cur.encode_checked(encoded)) {
+        g_write_fails++;
+        g_last_error = "store exceeds max file size (" + std::to_string(encoded.size()) + " > " +
+                       std::to_string(pstore::kMaxFileBytes) + " bytes)";
+        if (H && M)
+            H->log(M, SK_WARN, "store: world '%s' NOT written: %s (previous file kept)", g_cur.world.c_str(),
+                   g_last_error.c_str());
+        return;
+    }
+    WriteJob j{f, std::move(encoded), g_cur.world};
     if (sync || !H) {
         if (g_write_pending && g_pending_job.file == j.file) {
             g_write_pending = false;

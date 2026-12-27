@@ -1350,12 +1350,12 @@ static void handle_player_join(const net::PlayerInfo& p)
     store::on_player_join(p.id);    // E1: a stored name under a new key: the host is told
     shared::on_player_join(g_sess.role());
     g_wstate.world_announced = 0; // BUG-0933: the newcomer's WELCOME may have named no world (the host in an editor)
+    if (g_player_forget_fix && p.id != g_sess.my_id())
+        player_life::forget_all(p.id); // BUG-0422: clear stale slot state before queuing new player's creations/species
     host_busy_join(p.id); // C3 (BUG-1142): the host's busy state as last told
     creations::on_player_join(p.id);
     adventure::send_invite_to(p.id);
     species::on_player_join(p.id); // WP-0 (BUG-1270): after the creations (the rows name their creatures)
-    if (g_player_forget_fix && p.id != g_sess.my_id())
-        player_life::forget_all(p.id); // BUG-0422: nothing of an earlier player of this id
     if (g_role_fix && p.id != g_sess.my_id()) {
         g_lobby.erase_role(p.id); // BUG-1989: fresh slot before binding the incoming player's stable key
         g_role_tracker.on_join(p.id, g_sess.player_key(p.id));

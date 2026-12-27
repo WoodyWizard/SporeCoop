@@ -135,6 +135,16 @@ inline std::vector<BaseCandidate> filter_best_capital_tier(const std::vector<Bas
     return pool;
 }
 
+// Strict weak ordering distance key (quantized to integer millimeters so nearly-equal candidates
+// never form an intransitive comparator cycle in std::sort across input permutations).
+inline int64_t dist_key_mm(float d)
+{
+    if (!std::isfinite(d))
+        return 0x7FFFFFFFFFFFFFFFLL;
+    double c = std::clamp<double>((double)d, -1e12, 1e12);
+    return (int64_t)std::llround(c * 1000.0);
+}
+
 // Picks a free NPC civilization matching `dist` (Near / Middle / Far) from `host_cap`.
 // When `prefer_large` is true (BUG-1581/BUG-1690), prefers non-small, coastal, larger-slot cities so guests are
 // not stuck in a tiny landlocked city when full-sized coastal cities exist. When `preferred_spec` is 0..2
@@ -147,6 +157,7 @@ inline uint32_t select_base_nation(const Vec3& host_cap, const std::vector<BaseC
     struct Ranked {
         uint32_t pol_id;
         float d;
+        int64_t dq;
         int8_t native_spec;
     };
     std::vector<BaseCandidate> filtered = filter_best_capital_tier(candidates, already_taken, prefer_large);
@@ -154,11 +165,13 @@ inline uint32_t select_base_nation(const Vec3& host_cap, const std::vector<BaseC
         return 0;
     std::vector<Ranked> pool;
     pool.reserve(filtered.size());
-    for (const auto& c : filtered)
-        pool.push_back({c.pol_id, dist3(host_cap, c.cap_pos), c.native_spec});
+    for (const auto& c : filtered) {
+        float d = dist3(host_cap, c.cap_pos);
+        pool.push_back({c.pol_id, d, dist_key_mm(d), c.native_spec});
+    }
     std::sort(pool.begin(), pool.end(), [](const Ranked& a, const Ranked& b) {
-        if (std::fabs(a.d - b.d) > 1e-3f)
-            return a.d < b.d;
+        if (a.dq != b.dq)
+            return a.dq < b.dq;
         return a.pol_id < b.pol_id;
     });
     size_t idx = 0;
@@ -173,16 +186,17 @@ inline uint32_t select_base_nation(const Vec3& host_cap, const std::vector<BaseC
         float band = std::max(40.0f, span * 0.15f);
         float target_d = pool[idx].d;
         size_t best_idx = idx;
-        float best_diff = band + 1.0f;
+        int64_t best_diff_q = dist_key_mm(band + 1.0f);
         for (size_t i = 0; i < pool.size(); i++) {
             if (pool[i].native_spec != preferred_spec)
                 continue;
             float diff = std::fabs(pool[i].d - target_d);
-            if (diff <= band && (diff < best_diff - 1e-3f ||
-                                 (std::fabs(diff - best_diff) <= 1e-3f &&
-                                  ((dist == rivals::BaseDistance::Far && pool[i].d > pool[best_idx].d) ||
-                                   (dist == rivals::BaseDistance::Near && pool[i].d < pool[best_idx].d))))) {
-                best_diff = diff;
+            int64_t diff_q = dist_key_mm(diff);
+            if (diff <= band && (diff_q < best_diff_q ||
+                                 (diff_q == best_diff_q &&
+                                  ((dist == rivals::BaseDistance::Far && pool[i].dq > pool[best_idx].dq) ||
+                                   (dist == rivals::BaseDistance::Near && pool[i].dq < pool[best_idx].dq))))) {
+                best_diff_q = diff_q;
                 best_idx = i;
             }
         }

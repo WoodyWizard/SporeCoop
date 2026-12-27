@@ -369,6 +369,36 @@ static void test_owner_markers()
     CHECK(r.adopt(bob, fresh, "Bob", 400) && r.get(fresh, "tribe.owner") && !r.get(bob, "tribe.owner"));
 }
 
+static void test_checked_limits()
+{
+    using namespace pstore;
+    Store s;
+    s.reset("game0/big.spo");
+    const std::string k = stable_key(42, "t:aaaa");
+    // put_checked distinguishes Invalid, TooLarge, Changed, and Unchanged
+    CHECK(s.put_checked("bad", "A", "space.cities", 1, {1}, 10) == Store::PutStatus::Invalid);
+    CHECK(s.put_checked(k, "A", "BAD FEATURE", 1, {1}, 10) == Store::PutStatus::Invalid);
+    CHECK(s.put_checked(k, "A", "space.cities", 1, std::vector<uint8_t>(kMaxRecordBytes + 1, 7), 10) ==
+          Store::PutStatus::TooLarge);
+    CHECK(s.put_checked(k, "A", "space.cities", 1, {1, 2, 3}, 10) == Store::PutStatus::Changed);
+    CHECK(s.put_checked(k, "A", "space.cities", 1, {1, 2, 3}, 10) == Store::PutStatus::Unchanged);
+    // encode_checked accepts <= 8 MiB and rejects > 8 MiB so write_now never produces an unreadable .bad file
+    std::string enc;
+    CHECK(s.encode_checked(enc) && enc.size() <= kMaxFileBytes);
+    Store parsed;
+    CHECK(parsed.parse(enc, "game0/big.spo") == Parsed::Ok);
+
+    // Build 17 players each with 256 KiB binary record (512 KiB hex each -> > 8.5 MiB total text)
+    std::vector<uint8_t> chunk(kMaxRecordBytes, 0xAB);
+    for (int i = 0; i < 17; i++) {
+        std::string pk = stable_key(42, "t:player" + std::to_string(i));
+        CHECK(s.put_checked(pk, "P" + std::to_string(i), "space.cities", 1, chunk, 100 + i) ==
+              Store::PutStatus::Changed);
+    }
+    CHECK(!s.encode_checked(enc) && enc.size() > kMaxFileBytes);
+    CHECK(parsed.parse(enc, "game0/big.spo") == Parsed::Damaged);
+}
+
 int main()
 {
     test_unreadable();
@@ -380,6 +410,7 @@ int main()
     test_bad_files();
     test_name_fallback();
     test_owner_markers();
+    test_checked_limits();
     test_bounds();
     test_codec();
     test_kept_restore();

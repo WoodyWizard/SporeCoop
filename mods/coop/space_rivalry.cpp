@@ -197,11 +197,7 @@ static uint16_t g_split_seq, g_merge_seq;
 static int g_split_total, g_split_share;
 static std::map<uint8_t, int> g_merge_credit_of; // the budgets the last merge counted
 static std::set<uint8_t> g_merge_fix_pending;    // BUG-2015: one-time K_MERGE_FIX allowance per peer in active merge
-struct PendingMergeFix {
-    uint32_t epoch = 0;
-    int delta = 0;
-};
-static std::vector<PendingMergeFix> g_pending_merge_fixes; // BUG-2015: defer add_money out of Present
+static std::vector<spacerivals::PendingHostMoney> g_pending_merge_fixes; // BUG-2015: defer add_money out of Present
 static bool g_merge_fix_flush_scheduled = false;
 // player key (spaceext::kept_key, BUG-1107) -> its last reported budget (rejoins): space_kept.h (C5)
 static spacekept::KeptStore<int> g_store;
@@ -939,13 +935,12 @@ static void apply_pending_merge_fixes(void*)
     g_merge_fix_flush_scheduled = false;
     auto fixes = std::move(g_pending_merge_fixes);
     g_pending_merge_fixes.clear();
-    if (!spaceext::connected() || !spaceext::is_host() || spaceext::rivals() || !spaceext::in_space())
-        return;
-    uint32_t cur_epoch = spaceext::world_epoch();
-    for (const auto& f : fixes) {
-        if (f.epoch == cur_epoch)
-            add_money(f.delta); // shared.cpp sends the new total
-    }
+    std::vector<int> apply_deltas;
+    spacerivals::partition_pending_merge_fixes(fixes, spaceext::connected(), spaceext::is_host(), spaceext::rivals(),
+                                               spaceext::in_space(), money_ptr() != nullptr, spaceext::world_epoch(),
+                                               apply_deltas, g_pending_merge_fixes);
+    for (int d : apply_deltas)
+        add_money(d); // shared.cpp sends the new total
 }
 
 static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
@@ -1340,6 +1335,12 @@ static void tick(double now)
     if (g_split_pending || g_merge_pending || !g_pending_set_money.empty() ||
         (!g_pending_host_money.empty() && spaceext::in_space() && money_ptr()))
         schedule_pending_money();
+    if (!g_pending_merge_fixes.empty() && !g_merge_fix_flush_scheduled && H &&
+        (!spaceext::connected() || !spaceext::is_host() || spaceext::rivals() ||
+         (spaceext::in_space() && money_ptr()))) {
+        g_merge_fix_flush_scheduled = true;
+        H->run_outside_frame(apply_pending_merge_fixes, nullptr);
+    }
     // a guest in a freshly loaded world (a rejoin loads the host's save): ask the host for its budget
     bool sp = money_ptr() != nullptr;
     if (sp && !g_was_in_space) {

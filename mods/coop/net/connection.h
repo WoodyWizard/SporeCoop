@@ -46,6 +46,9 @@ constexpr unsigned kRelWindow = 2048;
 // so burst transfers and frame hitches never evict unacknowledged SentPkt records.
 constexpr size_t kRelSentCap = kRelWindow + 1024;
 constexpr size_t kUnrelSentCap = 1024;
+// Maximum send-sequence age before an unacknowledged SentPkt expires (< 32768 so 16-bit seq wrap
+// can never match an ancient lost datagram against a newly sent packet and poison SRTT/RTO).
+constexpr uint64_t kSentSeqMaxAge = 16384;
 
 struct ConnStats {
     uint32_t packets_sent = 0, packets_recv = 0, resends = 0, acked = 0;
@@ -151,6 +154,7 @@ private:
     };
     struct SentPkt {
         uint16_t seq;
+        uint64_t seq64 = 0; // monotonic send sequence (wrap-safe expiry before 16-bit seq reuse)
         uint32_t time;
         std::vector<uint16_t> rel_ids;
         bool acked = false;
@@ -158,11 +162,13 @@ private:
     };
 
     void ack_packet(SentPkt& p, uint32_t now);
+    void prune_sent(std::deque<SentPkt>& q, size_t cap);
 
     // BUG-0030: the first packet is seq 1. A peer that has received nothing writes ack 0 (with no ack
     // bits); with a first packet of seq 0 that "acknowledged" it, and a lost first packet of the host
     // (the WELCOME) was never resent: the join failed after 10 s. No wire change.
     uint16_t local_seq_ = 0;
+    uint64_t total_seq_ = 0;
     bool seq_started_ = false;
     uint16_t remote_seq_ = 0;
     AckBits recv_bits_;

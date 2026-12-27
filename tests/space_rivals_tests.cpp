@@ -1167,6 +1167,30 @@ static void test_pass3_space_rivals_fixes()
     CHECK(!own.owned_recently(2, 555u, 110.0), "other player's star rejected");
     own.on_leave(1);
     CHECK(own.count_for(1) == 0u && !own.owned_recently(1, 555u, 110.0), "on_leave clears recent star ownership");
+
+    // Host K_MERGE_FIX deferral while host is in Editor: keep +1500/-1500 until back in same Space world,
+    // drop on new world epoch, Rivals re-enable, or disconnect.
+    {
+        std::vector<PendingHostMoney> q = {{7u, 1500}, {7u, -1500}};
+        std::vector<int> apply;
+        std::vector<PendingHostMoney> rem;
+        // Host in Editor (in_space=false): nothing applied yet, both deltas preserved
+        partition_pending_merge_fixes(q, true, true, false, false, false, 7u, apply, rem);
+        CHECK(apply.empty() && rem.size() == 2u && rem[0].delta == 1500 && rem[1].delta == -1500,
+              "merge fix preserved while host is in editor");
+        // Host returns to same Space world (epoch 7): both deltas applied once
+        partition_pending_merge_fixes(rem, true, true, false, true, true, 7u, apply, rem);
+        CHECK(apply.size() == 2u && apply[0] == 1500 && apply[1] == -1500 && rem.empty(),
+              "merge fix applied once upon return to same Space epoch");
+        // Host enters a different Space world (epoch 8): pending merge fix discarded
+        partition_pending_merge_fixes(q, true, true, false, true, true, 8u, apply, rem);
+        CHECK(apply.empty() && rem.empty(), "merge fix discarded on new Space epoch");
+        // Rivals re-enabled or disconnected: pending merge fix discarded
+        partition_pending_merge_fixes(q, true, true, true, true, true, 7u, apply, rem);
+        CHECK(apply.empty() && rem.empty(), "merge fix discarded if Rivals re-enabled");
+        partition_pending_merge_fixes(q, false, true, false, true, true, 7u, apply, rem);
+        CHECK(apply.empty() && rem.empty(), "merge fix discarded on disconnect");
+    }
 }
 
 int main()

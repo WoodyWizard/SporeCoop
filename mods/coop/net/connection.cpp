@@ -176,6 +176,7 @@ bool Connection::build_packet(uint32_t now, std::vector<uint8_t>& out)
             local_seq_ = 1;
     }
     uint16_t seq = local_seq_++;
+    uint64_t seq64 = ++total_seq_;
     w.u16(seq);
     w.u16(remote_seq_);
     AckBits bits = have_remote_ ? recv_bits_ : AckBits{};
@@ -186,6 +187,7 @@ bool Connection::build_packet(uint32_t now, std::vector<uint8_t>& out)
     uint8_t count = 0;
     SentPkt sp;
     sp.seq = seq;
+    sp.seq64 = seq64;
     sp.time = now;
 
     // unreliable first (latest state matters most); what does not fit goes into the next packet of
@@ -230,16 +232,12 @@ bool Connection::build_packet(uint32_t now, std::vector<uint8_t>& out)
     w.data[count_pos] = count;
     if (!sp.rel_ids.empty()) {
         sent_rel_.push_back(std::move(sp));
-        while (!sent_rel_.empty() && sent_rel_.front().acked)
-            sent_rel_.pop_front();
-        while (sent_rel_.size() > kRelSentCap)
-            sent_rel_.pop_front();
+        prune_sent(sent_rel_, kRelSentCap);
+        prune_sent(sent_unrel_, kUnrelSentCap);
     } else {
         sent_unrel_.push_back(std::move(sp));
-        while (!sent_unrel_.empty() && sent_unrel_.front().acked)
-            sent_unrel_.pop_front();
-        while (sent_unrel_.size() > kUnrelSentCap)
-            sent_unrel_.pop_front();
+        prune_sent(sent_unrel_, kUnrelSentCap);
+        prune_sent(sent_rel_, kRelSentCap);
     }
     stats.bytes_sent += w.data.size();
     out = std::move(w.data);
@@ -248,6 +246,14 @@ bool Connection::build_packet(uint32_t now, std::vector<uint8_t>& out)
     recv_since_send_ = 0;
     stats.packets_sent++;
     return true;
+}
+
+void Connection::prune_sent(std::deque<SentPkt>& q, size_t cap)
+{
+    while (!q.empty() && (q.front().acked || total_seq_ - q.front().seq64 > kSentSeqMaxAge))
+        q.pop_front();
+    while (q.size() > cap)
+        q.pop_front();
 }
 
 void Connection::ack_packet(SentPkt& p, uint32_t now)
@@ -343,7 +349,8 @@ bool Connection::on_packet(const uint8_t* data, size_t n, uint32_t now, const De
     }
 
     // acks for our packets (reliable and unreliable tracked separately so bursts never evict unacked reliable SentPkts)
-    auto check_acks = [&](std::deque<SentPkt>& q) {
+    auto check_acks = [&](std::deque<SentPkt>& q, size_t cap) {
+        prune_sent(q, cap);
         for (auto& p : q) {
             if (p.acked)
                 continue;
@@ -360,11 +367,10 @@ bool Connection::on_packet(const uint8_t* data, size_t n, uint32_t now, const De
                 stats.lost++;
             }
         }
-        while (!q.empty() && q.front().acked)
-            q.pop_front();
+        prune_sent(q, cap);
     };
-    check_acks(sent_rel_);
-    check_acks(sent_unrel_);
+    check_acks(sent_rel_, kRelSentCap);
+    check_acks(sent_unrel_, kUnrelSentCap);
 
     for (int i = 0; i < count; i++) {
         uint8_t type = r.u8();

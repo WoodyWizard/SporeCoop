@@ -21,6 +21,12 @@
 
 namespace rejoin {
 
+// Outcome of reading the on-disk kept-tokens file before updating it: a transient sharing or I/O
+// failure (Unreadable) must never cause disk_put() to overwrite previously saved hosts with one entry.
+enum class DiskRead : uint8_t { Ok, Missing, Unreadable, Corrupt };
+
+inline bool disk_put_may_write(DiskRead st) { return st != DiskRead::Unreadable; }
+
 class KeptFile {
 public:
     static constexpr int64_t kTtl = 24 * 3600;           // s: an entry older than a day is gone (net.rejoin_month off)

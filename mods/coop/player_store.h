@@ -367,6 +367,14 @@ public:
         return o + b;
     }
 
+    // Encode and verify the snapshot fits within kMaxFileBytes so write_now never writes a file
+    // that parse() would immediately reject as Damaged on the next load.
+    bool encode_checked(std::string& out) const
+    {
+        out = text();
+        return out.size() <= kMaxFileBytes;
+    }
+
     // ---- per player ----
     // a player's record (any version: the caller checks r->ver); nullptr = none
     const Record* get(const std::string& key, const std::string& feature) const
@@ -377,14 +385,16 @@ public:
         auto r = p->second.recs.find(feature);
         return r == p->second.recs.end() ? nullptr : &r->second;
     }
-    // true: changed. An empty `data` with `drop_empty` removes the record (a player with nothing left is not written)
-    bool put(const std::string& key, const std::string& name, const std::string& feature, uint16_t ver,
-             std::vector<uint8_t> data, int64_t now, bool drop_empty = false)
+    enum class PutStatus : uint8_t { Unchanged, Changed, Invalid, TooLarge };
+    PutStatus put_checked(const std::string& key, const std::string& name, const std::string& feature, uint16_t ver,
+                          std::vector<uint8_t> data, int64_t now, bool drop_empty = false)
     {
-        if (!key_ok(key) || !feature_ok(feature) || data.size() > kMaxRecordBytes)
-            return false;
+        if (!key_ok(key) || !feature_ok(feature))
+            return PutStatus::Invalid;
+        if (data.size() > kMaxRecordBytes)
+            return PutStatus::TooLarge;
         if (drop_empty && data.empty())
-            return erase(key, feature);
+            return erase(key, feature) ? PutStatus::Changed : PutStatus::Unchanged;
         Player& p = players[key];
         if (!name.empty())
             p.name = name;
@@ -392,10 +402,16 @@ public:
         Record r{ver, std::move(data)};
         auto it = p.recs.find(feature);
         if (it != p.recs.end() && it->second == r)
-            return false;
+            return PutStatus::Unchanged;
         p.recs[feature] = std::move(r);
         prune();
-        return true;
+        return PutStatus::Changed;
+    }
+    // true: changed. An empty `data` with `drop_empty` removes the record (a player with nothing left is not written)
+    bool put(const std::string& key, const std::string& name, const std::string& feature, uint16_t ver,
+             std::vector<uint8_t> data, int64_t now, bool drop_empty = false)
+    {
+        return put_checked(key, name, feature, ver, std::move(data), now, drop_empty) == PutStatus::Changed;
     }
     bool erase(const std::string& key, const std::string& feature)
     {

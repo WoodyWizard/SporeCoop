@@ -2250,4 +2250,108 @@ struct AdvDbpfAsm {
     }
 };
 
+// Multi-part space.cities persistence helpers (BUG-2114): part 0 keeps exact name "space.cities"
+// and binary format [u16 n][u32 planet, u32 len, bytes...] for backward compatibility, spilling
+// overflow planets (>256 KiB, e.g. 161+ planets with 3 cities x 8 buildings) into "space.cities.1", ...
+constexpr size_t kCityStoreMaxParts = 16;
+constexpr size_t kKeptBatchMax = 200;
+
+inline std::string city_record_name(size_t part)
+{
+    return part == 0 ? std::string("space.cities") : ("space.cities." + std::to_string(part));
+}
+
+inline std::vector<std::vector<uint8_t>> pack_city_records(
+    const std::vector<uint32_t>& planets, const std::map<uint32_t, std::vector<uint8_t>>& cities,
+    size_t max_record_bytes)
+{
+    std::vector<std::vector<uint8_t>> out;
+    if (max_record_bytes < 16)
+        return out;
+    std::vector<uint8_t> body;
+    uint16_t count = 0;
+    auto flush = [&]() {
+        if (!count)
+            return;
+        std::vector<uint8_t> rec;
+        rec.reserve(2 + body.size());
+        rec.push_back((uint8_t)(count & 0xFFu));
+        rec.push_back((uint8_t)((count >> 8) & 0xFFu));
+        rec.insert(rec.end(), body.begin(), body.end());
+        out.push_back(std::move(rec));
+        body.clear();
+        count = 0;
+    };
+    auto push_u32 = [](std::vector<uint8_t>& d, uint32_t v) {
+        d.push_back((uint8_t)(v & 0xFFu));
+        d.push_back((uint8_t)((v >> 8) & 0xFFu));
+        d.push_back((uint8_t)((v >> 16) & 0xFFu));
+        d.push_back((uint8_t)((v >> 24) & 0xFFu));
+    };
+    for (uint32_t p : planets) {
+        auto it = cities.find(p);
+        if (it == cities.end() || it->second.empty())
+            continue;
+        size_t entry_bytes = 8u + it->second.size();
+        if (2u + entry_bytes > max_record_bytes)
+            continue; // single malformed blob exceeds record limit
+        if (count > 0 && (2u + body.size() + entry_bytes > max_record_bytes || count == 0xFFFFu)) {
+            if (out.size() + 1 >= kCityStoreMaxParts)
+                break;
+            flush();
+        }
+        push_u32(body, p);
+        push_u32(body, (uint32_t)it->second.size());
+        body.insert(body.end(), it->second.begin(), it->second.end());
+        count++;
+    }
+    flush();
+    return out;
+}
+
+inline void unpack_city_record(const std::vector<uint8_t>& data, size_t max_blob_bytes,
+                               std::map<uint32_t, std::vector<uint8_t>>& out)
+{
+    if (data.size() < 2)
+        return;
+    uint16_t n = (uint16_t)data[0] | ((uint16_t)data[1] << 8);
+    size_t pos = 2;
+    auto read_u32 = [&](uint32_t& v) -> bool {
+        if (pos + 4 > data.size())
+            return false;
+        v = (uint32_t)data[pos] | ((uint32_t)data[pos + 1] << 8) | ((uint32_t)data[pos + 2] << 16) |
+            ((uint32_t)data[pos + 3] << 24);
+        pos += 4;
+        return true;
+    };
+    for (uint16_t i = 0; i < n; i++) {
+        uint32_t p = 0, len = 0;
+        if (!read_u32(p) || !read_u32(len) || len > max_blob_bytes || pos + len > data.size())
+            break;
+        if (!out.count(p))
+            out[p].assign(data.begin() + pos, data.begin() + pos + len);
+        pos += len;
+    }
+}
+
+// Sequential K_KEPT batch helpers (BUG-2116): preserves wire::space_map::Kept's 200-planet per-packet
+// limit while allowing restore of >200 kept colonies (e.g. 201..250+) across multiple K_KEPT messages.
+inline std::vector<uint32_t> kept_batch_slice(const std::vector<uint32_t>& all, size_t offset)
+{
+    if (offset >= all.size())
+        return {};
+    size_t end = std::min(all.size(), offset + kKeptBatchMax);
+    return std::vector<uint32_t>(all.begin() + offset, all.begin() + end);
+}
+
+inline bool kept_batch_has_unrestored(const std::vector<uint32_t>& planets, const std::set<uint32_t>& done_in_epoch)
+{
+    if (planets.empty())
+        return done_in_epoch.empty();
+    for (uint32_t p : planets)
+        if (!done_in_epoch.count(p))
+            return true;
+    return false;
+}
+
 } // namespace spacelogic

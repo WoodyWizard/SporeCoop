@@ -1535,6 +1535,28 @@ inline void partition_pending_host_money(const std::vector<PendingHostMoney>& it
     }
 }
 
+// Preserve accepted Rivals->Allies K_MERGE_FIX deltas while the host is temporarily outside Space
+// (e.g. in an Editor), applying them once back in the same Space world and discarding on disconnect,
+// Rivals re-enable, or world epoch change.
+inline void partition_pending_merge_fixes(const std::vector<PendingHostMoney>& items, bool connected, bool is_host,
+                                          bool rivals_on, bool in_space, bool has_money_ptr, uint32_t cur_epoch,
+                                          std::vector<int>& apply_deltas, std::vector<PendingHostMoney>& remaining_out)
+{
+    std::vector<PendingHostMoney> kept;
+    apply_deltas.clear();
+    if (connected && is_host && !rivals_on) {
+        for (const auto& item : items) {
+            if (cur_epoch != 0 && item.epoch != cur_epoch)
+                continue;
+            if (in_space && has_money_ptr)
+                apply_deltas.push_back(item.delta);
+            else
+                kept.push_back(item);
+        }
+    }
+    remaining_out = std::move(kept);
+}
+
 // Pass 3 (SGA-20): Space Rivals persistent store v2 (backward-compatible with v1 emig-only blobs).
 // Persists EmigrationStore, FinaleState (+150 Core award), and SpaceChronicleTracker dedup sets.
 inline std::vector<uint8_t> encode_space_rivals_store_v2(const EmigrationStore& emig, const FinaleState& finale,

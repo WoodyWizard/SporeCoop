@@ -73,6 +73,16 @@ inline int match_persisted_tribe(const std::vector<TribeSite>& sites, uint32_t s
     return best;
 }
 
+// Strict weak ordering distance key (quantized to integer millimeters so nearly-equal candidates
+// never form an intransitive comparator cycle in std::sort across input permutations).
+inline int64_t dist_key_mm(float d)
+{
+    if (!std::isfinite(d))
+        return 0x7FFFFFFFFFFFFFFFLL;
+    double c = std::clamp<double>((double)d, -1e12, 1e12);
+    return (int64_t)std::llround(c * 1000.0);
+}
+
 // Picks an available NPC cTribe site at the requested base distance from the host's village.
 // Returns index into `sites`, or -1 if no eligible NPC tribe exists.
 inline int pick_rival_tribe(const std::vector<TribeSite>& sites, float host_x, float host_y, float host_z,
@@ -80,7 +90,7 @@ inline int pick_rival_tribe(const std::vector<TribeSite>& sites, float host_x, f
 {
     struct Cand {
         int idx;
-        float d;
+        int64_t dq;
         uint32_t pol;
     };
     std::vector<Cand> cands;
@@ -89,13 +99,13 @@ inline int pick_rival_tribe(const std::vector<TribeSite>& sites, float host_x, f
         const auto& s = sites[i];
         if (!is_eligible_rival_tribe(s))
             continue;
-        cands.push_back({i, dist3(s.x, s.y, s.z, host_x, host_y, host_z), s.pol});
+        cands.push_back({i, dist_key_mm(dist3(s.x, s.y, s.z, host_x, host_y, host_z)), s.pol});
     }
     if (cands.empty())
         return -1;
     std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
-        if (std::fabs(a.d - b.d) > 1e-3f)
-            return a.d < b.d;
+        if (a.dq != b.dq)
+            return a.dq < b.dq;
         return a.pol < b.pol;
     });
     if (dist == rivals::BaseDistance::Near)

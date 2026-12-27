@@ -1533,6 +1533,35 @@ static void test_pass3_civ_and_rivals_fixes()
         assert(tbl.apply_smooth_over(0x5555u, 1, kNpcRelStep, &nv));
         assert(std::fabs(nv - (-5.0f + kNpcRelStep)) < 1e-4f);
     }
+
+    // Strict weak ordering in select_base_nation across all 6 permutations of threshold-spaced candidates
+    {
+        std::vector<BaseCandidate> base = {
+            {0x2003u, {10.00000f, 0.f, 0.f}, 1, 10, false, true, 0},
+            {0x2002u, {10.00075f, 0.f, 0.f}, 1, 10, false, true, 1},
+            {0x2001u, {10.00150f, 0.f, 0.f}, 1, 10, false, true, 2},
+        };
+        std::vector<int> perm = {0, 1, 2};
+        uint32_t expected_near = 0, expected_mid = 0, expected_far = 0;
+        bool first = true;
+        do {
+            std::vector<BaseCandidate> c = {base[perm[0]], base[perm[1]], base[perm[2]]};
+            uint32_t pn = select_base_nation({0.f, 0.f, 0.f}, c, rivals::BaseDistance::Near);
+            uint32_t pm = select_base_nation({0.f, 0.f, 0.f}, c, rivals::BaseDistance::Middle);
+            uint32_t pf = select_base_nation({0.f, 0.f, 0.f}, c, rivals::BaseDistance::Far);
+            if (first) {
+                expected_near = pn;
+                expected_mid = pm;
+                expected_far = pf;
+                first = false;
+            } else {
+                assert(pn == expected_near);
+                assert(pm == expected_mid);
+                assert(pf == expected_far);
+            }
+        } while (std::next_permutation(perm.begin(), perm.end()));
+        assert(expected_near == 0x2003u && expected_mid == 0x2002u && expected_far == 0x2001u);
+    }
 }
 
 int main()

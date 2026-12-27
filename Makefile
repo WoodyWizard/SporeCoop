@@ -191,7 +191,7 @@ UNIT_CPP_SIMPLE := validate_tests cell_tests cell_rivals_tests npc_tests social_
 UNIT_CPP_BINS := $(addprefix $(HOST_UNIT_DIR)/,$(UNIT_CPP_SIMPLE)) \
 	$(HOST_UNIT_DIR)/path_mask_tests $(HOST_UNIT_DIR)/jpeg_tests $(HOST_UNIT_DIR)/fixes_tests $(HOST_UNIT_DIR)/readable_cache_tests \
 	$(HOST_UNIT_DIR)/sim_chaos_tests $(HOST_UNIT_DIR)/infra_crypto_equivalence_tests
-UNIT_CPP_DEPS := $(addsuffix .d,$(UNIT_CPP_BINS))
+UNIT_CPP_DEPS := $(addsuffix .d,$(addprefix $(HOST_UNIT_DIR)/,$(UNIT_CPP_SIMPLE)) $(HOST_UNIT_DIR)/path_mask_tests $(HOST_UNIT_DIR)/readable_cache_tests)
 
 $(addprefix $(HOST_UNIT_DIR)/,$(UNIT_CPP_SIMPLE)): $(HOST_UNIT_DIR)/%: tests/%.cpp $(HOST_CFG_STAMP) | $(HOST_UNIT_DIR)
 	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -MMD -MP -MF $@.d -o $@ $<
@@ -199,20 +199,30 @@ $(addprefix $(HOST_UNIT_DIR)/,$(UNIT_CPP_SIMPLE)): $(HOST_UNIT_DIR)/%: tests/%.c
 $(HOST_UNIT_DIR)/path_mask_tests: tests/path_mask_tests.cpp $(HOST_CFG_STAMP) | $(HOST_UNIT_DIR)
 	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -MMD -MP -MF $@.d -o $@ $<
 
-$(HOST_UNIT_DIR)/jpeg_tests: tests/jpeg_tests.cpp sporekit/jpeg.cpp $(HOST_CFG_STAMP) | $(HOST_UNIT_DIR)
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -MMD -MP -MF $@.d -o $@ tests/jpeg_tests.cpp sporekit/jpeg.cpp
+$(HOST_UNIT_DIR)/obj/%.o: %.cpp $(HOST_CFG_STAMP)
+	@mkdir -p $(dir $@)
+	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -c $< -o $@ -MMD -MP
 
-$(HOST_UNIT_DIR)/fixes_tests: tests/fixes_tests.cpp mods/coop/fixes.cpp $(HOST_CFG_STAMP) | $(HOST_UNIT_DIR)
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -MMD -MP -MF $@.d -o $@ tests/fixes_tests.cpp mods/coop/fixes.cpp
+JPEG_TEST_OBJ := $(patsubst %.cpp,$(HOST_UNIT_DIR)/obj/%.o,tests/jpeg_tests.cpp sporekit/jpeg.cpp)
+FIXES_TEST_OBJ := $(patsubst %.cpp,$(HOST_UNIT_DIR)/obj/%.o,tests/fixes_tests.cpp mods/coop/fixes.cpp)
+SIM_CHAOS_OBJ := $(patsubst %.cpp,$(HOST_UNIT_DIR)/obj/%.o,tests/sim_chaos_tests.cpp $(wildcard mods/coop/net/*.cpp) updater/sha256.cpp)
+INFRA_CRYPTO_OBJ := $(patsubst %.cpp,$(HOST_UNIT_DIR)/obj/%.o,tests/infra_crypto_equivalence_tests.cpp mods/coop/net/crc32.cpp updater/sha256.cpp)
+HOST_UNIT_MULTI_OBJ := $(sort $(JPEG_TEST_OBJ) $(FIXES_TEST_OBJ) $(SIM_CHAOS_OBJ) $(INFRA_CRYPTO_OBJ))
+
+$(HOST_UNIT_DIR)/jpeg_tests: $(JPEG_TEST_OBJ) | $(HOST_UNIT_DIR)
+	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -o $@ $(JPEG_TEST_OBJ)
+
+$(HOST_UNIT_DIR)/fixes_tests: $(FIXES_TEST_OBJ) | $(HOST_UNIT_DIR)
+	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -o $@ $(FIXES_TEST_OBJ)
 
 $(HOST_UNIT_DIR)/readable_cache_tests: tests/readable_cache_tests.cpp $(HOST_CFG_STAMP) | $(HOST_UNIT_DIR)
 	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Isdk/include -MMD -MP -MF $@.d -o $@ $<
 
-$(HOST_UNIT_DIR)/sim_chaos_tests: tests/sim_chaos_tests.cpp tests/sim_harness.h $(wildcard mods/coop/net/*.cpp mods/coop/net/*.h) updater/sha256.cpp $(HOST_CFG_STAMP) | $(HOST_UNIT_DIR)
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -MMD -MP -MF $@.d -o $@ mods/coop/net/*.cpp updater/sha256.cpp tests/sim_chaos_tests.cpp
+$(HOST_UNIT_DIR)/sim_chaos_tests: $(SIM_CHAOS_OBJ) | $(HOST_UNIT_DIR)
+	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -o $@ $(SIM_CHAOS_OBJ)
 
-$(HOST_UNIT_DIR)/infra_crypto_equivalence_tests: tests/infra_crypto_equivalence_tests.cpp mods/coop/net/crc32.cpp updater/sha256.cpp $(HOST_CFG_STAMP) | $(HOST_UNIT_DIR)
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -MMD -MP -MF $@.d -o $@ tests/infra_crypto_equivalence_tests.cpp mods/coop/net/crc32.cpp updater/sha256.cpp
+$(HOST_UNIT_DIR)/infra_crypto_equivalence_tests: $(INFRA_CRYPTO_OBJ) | $(HOST_UNIT_DIR)
+	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -o $@ $(INFRA_CRYPTO_OBJ)
 
 $(HOST_UNIT_DIR):
 	@mkdir -p $(HOST_UNIT_DIR)/jpeg
@@ -295,10 +305,15 @@ test-tsan: sanitizer-probe
 
 # Windows-side unit tests (file handling of the updater and of received worlds), run under Wine in
 # a lane's bottle by tools/tests/win_unit.py (lab test win_unit)
+WIN_TEST_SRC := tests/win_tests.cpp installer/install.cpp mods/coop/slotfs.cpp updater/winupdate.cpp updater/pack.cpp updater/sha256.cpp sporekit/inifile.cpp
+WIN_TEST_OBJ := $(patsubst %.cpp,$(B)/obj/win_tests/%.o,$(WIN_TEST_SRC))
+$(B)/obj/win_tests/%.o: %.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -I$(MINHOOK)/include -Isdk/include -c $< -o $@ -MMD -MP
 test-win: $(B)/win_tests.exe $(B)/SporeCoopSetup.exe
-$(B)/win_tests.exe: tests/win_tests.cpp installer/install.cpp installer/install.h mods/coop/slotfs.cpp mods/coop/slotfs.h updater/winupdate.cpp updater/pending.h updater/pack.cpp updater/sha256.cpp sporekit/inifile.cpp sporekit/inifile.h
+$(B)/win_tests.exe: $(WIN_TEST_OBJ)
 	@mkdir -p $(B)
-	$(CXX) $(CXXFLAGS) -static -o $@ tests/win_tests.cpp installer/install.cpp mods/coop/slotfs.cpp updater/winupdate.cpp updater/pack.cpp updater/sha256.cpp sporekit/inifile.cpp -lwinhttp -lws2_32
+	$(CXX) $(CXXFLAGS) -static -o $@ $^ -lwinhttp -lws2_32
 
 clean:
 	rm -rf $(B)
@@ -326,4 +341,4 @@ fuzz:
 toolchain-path:
 	@echo $(LLVM_MINGW)
 
--include $(KIT_OBJ:.o=.d) $(MH_OBJ:.o=.d) $(COOP_OBJ:.o=.d) $(UNIT_CPP_DEPS)
+-include $(KIT_OBJ:.o=.d) $(MH_OBJ:.o=.d) $(COOP_OBJ:.o=.d) $(UNIT_CPP_DEPS) $(HOST_UNIT_MULTI_OBJ:.o=.d) $(WIN_TEST_OBJ:.o=.d)

@@ -121,21 +121,28 @@ static bool write_slot(uint64_t v, uint64_t pair = 0)
     return true;
 }
 
-static bool disk_load(KeptFile& f)
+static DiskRead disk_load(KeptFile& f)
 {
     f = KeptFile();
     f.ttl = g_month_fix ? KeptFile::kTtlMonth : KeptFile::kTtl;
     if (g_kept_path.empty())
-        return false;
-    HANDLE h = CreateFileW(g_kept_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+        return DiskRead::Missing;
+    HANDLE h = CreateFileW(g_kept_path.c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                            FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE)
-        return false;
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)
+            return DiskRead::Missing;
+        return DiskRead::Unreadable;
+    }
     char b[4096];
     DWORD n = 0;
-    bool ok = ReadFile(h, b, sizeof b - 1, &n, nullptr);
+    bool ok = ReadFile(h, b, sizeof b - 1, &n, nullptr) != 0;
     CloseHandle(h);
-    return ok && f.parse(std::string(b, n));
+    if (!ok)
+        return DiskRead::Unreadable;
+    return f.parse(std::string(b, n)) ? DiskRead::Ok : DiskRead::Corrupt;
 }
 
 static void disk_save(const KeptFile& f)
@@ -163,7 +170,7 @@ static uint64_t disk_find(const std::string& host, const std::string& name)
     if (!g_disk_fix)
         return 0;
     KeptFile f;
-    if (!disk_load(f))
+    if (disk_load(f) != DiskRead::Ok)
         return 0;
     return f.find(host, name, now_unix());
 }
@@ -173,7 +180,11 @@ static void disk_put(const std::string& host, const std::string& name, uint64_t 
     if (!g_disk_fix || g_kept_path.empty())
         return;
     KeptFile f;
-    disk_load(f);
+    DiskRead st = disk_load(f);
+    if (!disk_put_may_write(st))
+        return; // transient read/sharing failure: keep existing saved hosts intact
+    if (st == DiskRead::Corrupt)
+        MoveFileExW(g_kept_path.c_str(), (g_kept_path + L".bad").c_str(), MOVEFILE_REPLACE_EXISTING);
     f.ensure_salt(fresh());
     f.put(host, name, token, now_unix());
     disk_save(f);

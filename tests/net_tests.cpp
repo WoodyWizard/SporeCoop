@@ -6605,6 +6605,84 @@ static void test_net21_utf8_and_wire_truncation()
     }
 }
 
+// Wrap-safe SentPkt expiry (BUG-2117): after a lost reliable packet and a full 65536-packet 16-bit seq wrap
+// under rare reliable traffic (1 in 100 packets), SRTT must stay near true 10 ms RTT and retry delay ~100 ms.
+static void test_seq_wrap_rtt_stability()
+{
+    printf("connection: 16-bit seq wrap does not match stale unacked SentPkt or poison RTT\n");
+    auto run_ratio = [](int rel_every) {
+        Connection a, b;
+        a.conn_id = b.conn_id = 0x51525354u;
+        uint32_t delivered = 0;
+        auto noop = [](uint8_t, Reader&) {};
+        auto count_del = [&](uint8_t type, Reader&) {
+            if (type == MSG_CHAT)
+                delivered++;
+        };
+        uint32_t now = 1000;
+        float max_rtt = 0.f;
+        uint32_t expected_rel = 0;
+        for (int step = 0; step < 66000; step++) {
+            now += 50;
+            Writer w;
+            w.u32((uint32_t)step);
+            bool is_rel = (step % rel_every) == 0;
+            if (is_rel) {
+                a.send_reliable(MSG_CHAT, w);
+                expected_rel++;
+            } else {
+                a.send_unreliable(MSG_PLAYER_STATE, w);
+            }
+            std::vector<uint8_t> pkt;
+            while (a.build_packet(now, pkt)) {
+                // Drop one early reliable packet (step == 0) so an unacked SentPkt would linger across the wrap
+                if (step == 0 && a.stats.packets_sent == 1)
+                    continue;
+                b.on_packet(pkt.data(), pkt.size(), now + 5, count_del);
+            }
+            std::vector<uint8_t> ack;
+            if (b.build_packet(now + 5, ack))
+                a.on_packet(ack.data(), ack.size(), now + 10, noop);
+            if (step > 100 && a.rtt_ms > max_rtt)
+                max_rtt = a.rtt_ms;
+        }
+        // Drain any trailing reliable message
+        for (int k = 0; k < 20; k++) {
+            now += 50;
+            std::vector<uint8_t> pkt, ack;
+            while (a.build_packet(now, pkt))
+                b.on_packet(pkt.data(), pkt.size(), now + 5, count_del);
+            if (b.build_packet(now + 5, ack))
+                a.on_packet(ack.data(), ack.size(), now + 10, noop);
+        }
+        CHECK(delivered == expected_rel);
+        CHECK(max_rtt < 30.f);
+        // Post-wrap reliable loss must resend promptly (~100 ms RTO, never 2550 ms!)
+        Writer probe;
+        probe.u32(0xDEADBEEFu);
+        a.send_reliable(MSG_CHAT, probe);
+        uint32_t t_send = now + 50;
+        std::vector<uint8_t> lost_pkt;
+        CHECK(a.build_packet(t_send, lost_pkt)); // dropped
+        // Send one following packet so peer ACKs past it (evidence of loss)
+        Writer follow;
+        follow.u32(1);
+        a.send_unreliable(MSG_PLAYER_STATE, follow);
+        std::vector<uint8_t> p2, ack2;
+        CHECK(a.build_packet(t_send + 20, p2));
+        b.on_packet(p2.data(), p2.size(), t_send + 25, count_del);
+        CHECK(b.build_packet(t_send + 25, ack2));
+        a.on_packet(ack2.data(), ack2.size(), t_send + 30, noop);
+        // Must be eligible to resend by t_send + 150 ms
+        std::vector<uint8_t> resend_pkt;
+        CHECK(a.build_packet(t_send + 150, resend_pkt));
+        b.on_packet(resend_pkt.data(), resend_pkt.size(), t_send + 155, count_del);
+        CHECK(delivered == expected_rel + 1);
+    };
+    run_ratio(100);
+    run_ratio(10);
+}
+
 int main(int argc, char** argv)
 {
     if (argc == 2 && std::string(argv[1]) == "--fakepeer-host")
@@ -6793,6 +6871,7 @@ int main(int argc, char** argv)
         {"test_net19_sreport_zip_hardening", test_net19_sreport_zip_hardening},
         {"test_net20_chat_and_net27_lobby_clamp", test_net20_chat_and_net27_lobby_clamp},
         {"test_net21_utf8_and_wire_truncation", test_net21_utf8_and_wire_truncation},
+        {"test_seq_wrap_rtt_stability", test_seq_wrap_rtt_stability},
     };
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {
         if (!run_this(tests[i].first, i))

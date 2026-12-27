@@ -1572,6 +1572,34 @@ int main()
         for (const auto& [pid, np] : exp)
             CHECK(!(pid == 1 && np == 0x1001u));
     }
+    // Strict weak ordering in pick_rival_tribe across all 6 permutations of threshold-spaced candidates
+    {
+        std::vector<TribeSite> base = {
+            {0x1003u, 10.00000f, 0.f, 0.f, false, false, false, true, 100.0f},
+            {0x1002u, 10.00075f, 0.f, 0.f, false, false, false, true, 100.0f},
+            {0x1001u, 10.00150f, 0.f, 0.f, false, false, false, true, 100.0f},
+        };
+        std::vector<int> perm = {0, 1, 2};
+        uint32_t expected_near = 0, expected_mid = 0, expected_far = 0;
+        bool first = true;
+        do {
+            std::vector<TribeSite> s = {base[perm[0]], base[perm[1]], base[perm[2]]};
+            uint32_t pn = s[pick_rival_tribe(s, 0.f, 0.f, 0.f, rivals::BaseDistance::Near)].pol;
+            uint32_t pm = s[pick_rival_tribe(s, 0.f, 0.f, 0.f, rivals::BaseDistance::Middle)].pol;
+            uint32_t pf = s[pick_rival_tribe(s, 0.f, 0.f, 0.f, rivals::BaseDistance::Far)].pol;
+            if (first) {
+                expected_near = pn;
+                expected_mid = pm;
+                expected_far = pf;
+                first = false;
+            } else {
+                CHECK(pn == expected_near);
+                CHECK(pm == expected_mid);
+                CHECK(pf == expected_far);
+            }
+        } while (std::next_permutation(perm.begin(), perm.end()));
+        CHECK(expected_near == 0x1003u && expected_mid == 0x1002u && expected_far == 0x1001u);
+    }
     if (g_fail) {
         printf("tribe_rivals_tests: %d FAILED\n", g_fail);
         return 1;

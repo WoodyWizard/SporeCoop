@@ -2501,6 +2501,48 @@ int main()
             CHECK(!spacelogic::contract_accept_allowed(2, 1, 2, false)); // S_ACTIVE locked once progress starts
             CHECK(!spacelogic::contract_accept_allowed(3, 1, 2, true));  // S_DONE/S_FAILED never allowed
         }
+
+        // Rejoin disk read guard (BUG-2113), multi-part city store packing (BUG-2114), and >200 kept batching (BUG-2116)
+        {
+            CHECK(rejoin::disk_put_may_write(rejoin::DiskRead::Ok));
+            CHECK(rejoin::disk_put_may_write(rejoin::DiskRead::Missing));
+            CHECK(rejoin::disk_put_may_write(rejoin::DiskRead::Corrupt));
+            CHECK(!rejoin::disk_put_may_write(rejoin::DiskRead::Unreadable));
+
+            // 160 planets (3 cities x 8 buildings -> ~1630 bytes each) fit in 1 record ("space.cities");
+            // 161..249 planets overflow cleanly into "space.cities.1" without dropping any planet!
+            CHECK(spacelogic::city_record_name(0) == "space.cities");
+            CHECK(spacelogic::city_record_name(1) == "space.cities.1");
+            std::vector<uint32_t> planets;
+            std::map<uint32_t, std::vector<uint8_t>> cities;
+            for (uint32_t i = 1; i <= 249; i++) {
+                planets.push_back(0x01000000u + i);
+                cities[0x01000000u + i].assign(1630, (uint8_t)(i & 0xFFu));
+            }
+            auto parts160 = spacelogic::pack_city_records(std::vector<uint32_t>(planets.begin(), planets.begin() + 160),
+                                                          cities, 256u * 1024u);
+            CHECK(parts160.size() == 1 && parts160[0].size() <= 256u * 1024u);
+            auto parts249 = spacelogic::pack_city_records(planets, cities, 256u * 1024u);
+            CHECK(parts249.size() == 2 && parts249[0].size() <= 256u * 1024u && parts249[1].size() <= 256u * 1024u);
+            std::map<uint32_t, std::vector<uint8_t>> decoded;
+            for (const auto& rec : parts249)
+                spacelogic::unpack_city_record(rec, 60000u, decoded);
+            CHECK(decoded.size() == 249u && decoded[0x01000001u].size() == 1630u && decoded[0x01000000u + 249u][0] == 249u);
+
+            // Multi-batch kept colony restore for 199, 200, 201, and 249 colonies
+            auto b0 = spacelogic::kept_batch_slice(planets, 0);
+            auto b1 = spacelogic::kept_batch_slice(planets, 200);
+            auto b2 = spacelogic::kept_batch_slice(planets, 400);
+            CHECK(b0.size() == 200u && b1.size() == 49u && b2.empty());
+            CHECK(b0.front() == 0x01000001u && b0.back() == 0x01000000u + 200u);
+            CHECK(b1.front() == 0x01000000u + 201u && b1.back() == 0x01000000u + 249u);
+
+            std::set<uint32_t> restored(b0.begin(), b0.end());
+            CHECK(!spacelogic::kept_batch_has_unrestored(b0, restored)); // duplicate retry of batch 0 short-circuits
+            CHECK(spacelogic::kept_batch_has_unrestored(b1, restored));  // batch 1 (201..249) must NOT short-circuit
+            restored.insert(b1.begin(), b1.end());
+            CHECK(!spacelogic::kept_batch_has_unrestored(b1, restored));
+        }
     }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
