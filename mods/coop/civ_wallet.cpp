@@ -62,6 +62,7 @@ static uint32_t g_applied;    // the last host operation applied
 static uint32_t g_asked_epoch; // game::stage_epoch(kCiv) of the wallet asked for / given
 static double g_last_report = -1e9, g_last_ask = -1e9;
 static std::vector<double> g_pending; // BUG-1899: preserve the order of changes during a missing player civilization
+static civwallet::PendingSet g_pending_set; // deferred authoritative K_SET arriving while guest is in an Editor
 // ---- counters (coop.wallet) ----
 static struct {
     uint32_t asks, asks_early, asks_refused, sets, adds, reports, reports_bad, charges, refunds, newcomers, kept_back,
@@ -593,12 +594,31 @@ static void disk_save(pstore::Store& s, int64_t now)
         }
 }
 static bool g_store_reg = store::add({pstore::kRecCivWallet, disk_save, [](const std::string& from, const std::string& to) {
-                                          auto it = g_kept.find(from);
-                                          if (it != g_kept.end()) {
-                                              g_kept[to] = it->second;
-                                              g_kept_name[to] = g_kept_name[from];
-                                              g_kept.erase(it);
-                                              g_kept_name.erase(from);
+                                          auto res = civwallet::adopt_kept(g_kept, g_kept_name, from, to);
+                                          if (!res.moved)
+                                              return;
+                                          for (auto& [p, g] : g_guests) {
+                                              std::string live_key = g.key.empty() ? store::key_of(p) : g.key;
+                                              if (live_key != to)
+                                                  continue;
+                                              g.key = to;
+                                              if (C.sess)
+                                                  g.name = C.sess->name_of(p);
+                                              if (!g.have)
+                                                  continue;
+                                              uint32_t seq = ++g_seq;
+                                              civwallet::apply_adopt_to_ledger(g.led, seq, res.value);
+                                              g.verified_spend_pool = 0.0;
+                                              g.pending_refunds.clear();
+                                              keep(g);
+                                              if (C.sess && host()) {
+                                                  send(p, K_SET, seq, res.value);
+                                                  g_n.sets++;
+                                              }
+                                              if (H)
+                                                  H->log(M, SK_INFO,
+                                                         "civ wallet: adopted stored wallet %.0f applied to active player %u (seq %u)",
+                                                         res.value, p, seq);
                                           }
                                       }});
 
@@ -707,6 +727,11 @@ void on_message(uint8_t from, net::Reader& r)
         g_applied = seq;
         return;
     }
+    if (kind == K_SET && g_have && seq > g_applied && (!civ || game::mode_id() != modes::kCiv)) {
+        g_pending_set = {true, seq, v};
+        g_pending.clear();
+        return;
+    }
     if (!civ || (kind == K_SET && game::mode_id() != modes::kCiv))
         return;
     if (kind == K_SET) {
@@ -714,6 +739,7 @@ void on_message(uint8_t from, net::Reader& r)
         g_have = true;
         g_applied = seq;
         g_pending.clear();
+        g_pending_set = {};
         g_last_report = -1e9;
         g_n.sets++;
         if (C.feed) {
@@ -753,6 +779,7 @@ static void reset_session()
     g_paying_as = false;
     g_pay_swap_marks.clear();
     g_pending.clear();
+    g_pending_set = {};
     g_host_epoch = 0;
 }
 LIFECYCLE_HOOK("civ.wallet", lifecycle::kSessionEnd, -43, [](const lifecycle::Ctx&) { reset_session(); }, false);
@@ -798,11 +825,22 @@ void tick(double now)
         g_asked_epoch = epoch;
         g_have = false;
         g_pending.clear();
+        g_pending_set = {};
         if (own_world::elsewhere())
             return;
     }
     if (!in_civ_world()) // an editor keeps the wallet (the stage's world is the same)
         return;
+    if (g_pending_set.active && g_have) {
+        void* civ = civ::player_civ();
+        if (g_pending_set.seq > g_applied) {
+            set_money(civ, g_pending_set.value);
+            g_applied = g_pending_set.seq;
+            g_last_report = -1e9;
+            g_n.sets++;
+        }
+        g_pending_set = {};
+    }
     if (!g_pending.empty() && g_have) {
         void* civ = civ::player_civ();
         set_money(civ, civwallet::apply_pending(money_of(civ), g_pending));

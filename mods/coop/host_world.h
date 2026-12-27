@@ -60,6 +60,13 @@ inline HostWorld classify(bool connected_guest, uint32_t my_mode, uint32_t my_wo
 }
 
 constexpr uint32_t kSpace = 0x1654C05;
+constexpr uint32_t kEdit = 0x1654C06, kEditor = 0x00DBDBA1, kScenario = 0x1654C10;
+
+// Modes that preserve an open Space world (matches stage_epoch::keeps for Space).
+inline bool space_or_submode(uint32_t mode)
+{
+    return mode == kSpace || mode == kEdit || mode == kEditor || mode == kScenario;
+}
 
 // the world id the host announces in WELCOME: its save in a gated stage; in Space (BUG-0709) the CRC of its save name
 // (`space_save`: the place in Space is the star system, not the save); else 0 (unknown)
@@ -70,11 +77,12 @@ inline uint32_t welcome_world(uint32_t host_mode, uint32_t host_world, uint32_t 
 
 // BUG-0709 (class BUG-0420): a guest in Space plays another Space save than the host's (its own empire, its own
 // money): the shared Space money must not be applied there. Only when both saves are known and the host's latest
-// state (if any) is in Space too; unknown counts as the same (the 0.7.10 behaviour, nothing held).
+// state (if any) is in Space or a Space-preserving submode (Editor / GA, keeping the host's Space save open);
+// unknown counts as the same (the 0.7.10 behaviour, nothing held).
 inline bool space_other(bool connected_guest, uint32_t my_mode, uint32_t my_save, bool has_state, uint32_t st_mode,
                         uint32_t host_save)
 {
-    if (!connected_guest || my_mode != kSpace || (has_state && st_mode != kSpace))
+    if (!connected_guest || my_mode != kSpace || (has_state && !space_or_submode(st_mode)))
         return false;
     return my_save != 0 && host_save != 0 && my_save != host_save;
 }

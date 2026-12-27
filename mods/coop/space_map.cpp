@@ -864,7 +864,8 @@ static bool g_store_reg = store::add({"space.colonies",
                                           if (!g_disk_fix || !g_keep_fix)
                                               return;
                                           g_disk.save(g_store, s, now, true);
-                                          if (!g_disk.serial || g_disk.serial != store::serial() || &s != store::world())
+                                          if (!g_disk.serial || g_disk.serial != store::serial() || !g_cities_serial ||
+                                              g_cities_serial != store::serial() || &s != store::world())
                                               return;
                                           for (auto& [key, e] : g_store.entries()) { // BUG-1151: their cities
                                               if (!e.have || !pstore::key_ok(key))
@@ -1007,11 +1008,13 @@ static void host_disk_sync()
             g_disk.sync(g_store, emptied, spaceext::in_space()); // E1: what the host's disk keeps for this world
         if (emptied) {
             g_cities.clear(); // BUG-1151: the cities of another world's colonies
+            g_cities_serial = 0;
             g_partner_cities.clear();
             g_host_cities_sent_hash.clear();
             g_relayed_partner_hash.clear();
         }
-        if (g_disk_fix && g_keep_fix && g_disk.serial && g_cities_serial != g_disk.serial) { // ... and from the disk
+        if (g_disk_fix && g_keep_fix && spaceext::in_space() && g_disk.serial &&
+            g_disk.serial == store::serial() && g_cities_serial != g_disk.serial) { // ... and from the disk
             g_cities_serial = g_disk.serial;
             if (pstore::Store* w = store::world())
                 for (auto& key : w->keys_with("space.cities"))

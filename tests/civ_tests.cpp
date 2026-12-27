@@ -1438,6 +1438,35 @@ int main()
             CHECK(!should_restore_guest_ufo_on_session_end(false, false, false, false, 0x1111u, 0x2222u, true));
             CHECK(!should_restore_guest_ufo_on_session_end(false, false, false, true, 0x1111u, 0x2222u, false));
         }
+        // Civ wallet adopt (before & after starter wallet + stale K_REPORT rejection + store round-trip)
+        {
+            std::map<std::string, double> kept = {{"s:0000000000000001", 23500.0}};
+            std::map<std::string, std::string> names = {{"s:0000000000000001", "Guest"}};
+            // Case 1: adopt before guest has an active starter wallet
+            auto r1 = civwallet::adopt_kept(kept, names, "s:0000000000000001", "s:0000000000000002");
+            CHECK(r1.moved && r1.value == 23500.0 && kept["s:0000000000000002"] == 23500.0 && !kept.count("s:0000000000000001"));
+
+            // Case 2: adopt after guest already received starter wallet (2500 at seq 1)
+            kept = {{"s:0000000000000001", 23500.0}, {"s:0000000000000002", 2500.0}};
+            names = {{"s:0000000000000001", "Guest"}, {"s:0000000000000002", "Guest"}};
+            civwallet::Ledger active_led;
+            active_led.set(1, 2500.0);
+            auto r2 = civwallet::adopt_kept(kept, names, "s:0000000000000001", "s:0000000000000002");
+            CHECK(r2.moved && r2.value == 23500.0);
+            civwallet::apply_adopt_to_ledger(active_led, 2, r2.value);
+            // Subsequent disk_save reads active_led.value(): must stay 23500 (not 2500!)
+            kept["s:0000000000000002"] = active_led.value();
+            CHECK(kept["s:0000000000000002"] == 23500.0);
+            // Late in-flight K_REPORT from before the guest applied seq 2 must be rejected
+            CHECK(!active_led.report(1, 2500.0));
+            CHECK(active_led.value() == 23500.0);
+            // Fresh K_REPORT after guest applies seq 2 is accepted
+            CHECK(active_led.report(2, 23500.0));
+            CHECK(active_led.value() == 23500.0);
+            // Spending after adopt works normally
+            CHECK(active_led.report(2, 22000.0));
+            CHECK(active_led.value() == 22000.0);
+        }
     }
     printf(g_fail ? "civ_tests: %d FAILED\n" : "civ_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;

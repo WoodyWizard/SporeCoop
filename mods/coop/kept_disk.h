@@ -27,6 +27,8 @@ struct Backend {
     // The values of the store opened now go into the KeptStore (once per store and per Space world)
     void sync(spacekept::KeptStore<T>& st, bool emptied, bool in_space)
     {
+        if (emptied)
+            serial = 0;
         pstore::Store* w = store::world();
         if (!in_space || !w || (!emptied && serial == store::serial()))
             return;

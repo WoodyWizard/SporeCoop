@@ -22,6 +22,7 @@
 #include <deque>
 #include <map>
 #include <set>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -283,6 +284,43 @@ struct Ledger {
 // flush World A's active guest wallets ONLY into World A's kept map (when store_serial has not changed yet);
 // when switching to a new store_serial, clear guest `have` flags WITHOUT copying World A balances into World B.
 inline bool flush_guests_into_kept(bool store_changed) { return !store_changed; }
+
+// Host adoption helper: moves a kept wallet from `from` to `to` and returns the adopted balance so the caller
+// can synchronously update any active Guest ledger (advancing seq to reject in-flight stale K_REPORTs) before
+// store::collect() runs disk_save().
+struct AdoptResult {
+    bool moved = false;
+    double value = 0.0;
+};
+
+inline AdoptResult adopt_kept(std::map<std::string, double>& kept, std::map<std::string, std::string>& kept_name,
+                              const std::string& from, const std::string& to)
+{
+    auto it = kept.find(from);
+    if (from == to || it == kept.end())
+        return {};
+    double val = clamp_money(it->second);
+    kept[to] = val;
+    if (auto nit = kept_name.find(from); nit != kept_name.end()) {
+        if (kept_name[to].empty())
+            kept_name[to] = nit->second;
+        kept_name.erase(nit);
+    }
+    kept.erase(it);
+    return {true, val};
+}
+
+inline void apply_adopt_to_ledger(Ledger& led, uint32_t new_seq, double adopted_value)
+{
+    led.set(new_seq, clamp_money(adopted_value));
+}
+
+// Guest deferred K_SET when an authoritative reset/adopt arrives while the guest is temporarily in an Editor.
+struct PendingSet {
+    bool active = false;
+    uint32_t seq = 0;
+    double value = 0.0;
+};
 
 // ---- who has a wallet ----
 // the host gives guest a wallet: the setting is on, the guest's mod reads MSG_CIV_WALLET (civ minor kMinor or newer, the
