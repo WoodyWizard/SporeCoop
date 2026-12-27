@@ -308,7 +308,7 @@ static void test_i18n_integrity_and_privacy()
 {
     printf("i18n integrity, F9 hotkeys, Hide IP DNS redaction, UTF-8 safe truncation (BUG-1760, BUG-1762)\n");
     std::unordered_set<std::string> seen;
-    for (const auto& e : i18n::kStrings) {
+    for (const auto& e : i18n::strings()) {
         CHECK(e.en && *e.en);
         CHECK(e.ru && *e.ru);
         CHECK(e.hu && *e.hu);
@@ -324,7 +324,7 @@ static void test_i18n_integrity_and_privacy()
             CHECK(sv.find("\xE2\x80\x94") == std::string::npos); // zero U+2014 em dashes
         }
     }
-    for (const auto& st : i18n::kSettingsTr) {
+    for (const auto& st : i18n::settings()) {
         for (int i = 0; i < 4; i++) {
             std::string l = st.label[i] ? st.label[i] : "";
             std::string h = st.help[i] ? st.help[i] : "";

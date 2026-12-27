@@ -37,6 +37,7 @@ def main():
     bad = 0
     cjk_files = {
         os.path.join('mods', 'coop', 'i18n.h'),
+        os.path.join('mods', 'coop', 'i18n.cpp'),
         os.path.join('mods', 'coop', 'notify_text.h'),
     }
     for f in sorted(glob.glob(os.path.join(ROOT, 'mods/coop/*.cpp')) + glob.glob(os.path.join(ROOT, 'mods/coop/*.h'))):

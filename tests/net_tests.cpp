@@ -6683,6 +6683,45 @@ static void test_seq_wrap_rtt_stability()
     run_ratio(10);
 }
 
+// Split receive/flush frame order: update_receive() followed by send_state() + flush_now() delivers
+// freshly queued state in the same frame (0 extra frame delay) without breaking Session::update().
+static void test_session_split_receive_flush()
+{
+    printf("session: update_receive() + send_state() + flush_now() delivers fresh state same frame\n");
+    Session host, guest;
+    std::string err;
+    CHECK(host.host(0, "Host", err));
+    CHECK(guest.join("127.0.0.1:" + std::to_string(host.port()), "Guest", err));
+    // Complete handshake via normal update()
+    for (int i = 0; i < 60 && !guest.connected(); i++) {
+        host.update();
+        guest.update();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(guest.connected());
+    bool got_fresh = false;
+    guest.cb.player_state = [&](const PlayerState& st) {
+        if (st.id == 0 && st.pos.x == 777.f)
+            got_fresh = true;
+    };
+    // Host runs frame receive first, then builds fresh state, then flushes in the SAME frame
+    host.update_receive();
+    PlayerState st{};
+    st.id = 0;
+    st.mode = 0x1654C01;
+    st.pos = {777.f, 2.f, 3.f};
+    host.send_state(st);
+    host.flush_now();
+    for (int i = 0; i < 40 && !got_fresh; i++) {
+        guest.update_receive();
+        if (!got_fresh)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    CHECK(got_fresh);
+    guest.leave("done");
+    host.leave("done");
+}
+
 int main(int argc, char** argv)
 {
     if (argc == 2 && std::string(argv[1]) == "--fakepeer-host")
@@ -6872,6 +6911,7 @@ int main(int argc, char** argv)
         {"test_net20_chat_and_net27_lobby_clamp", test_net20_chat_and_net27_lobby_clamp},
         {"test_net21_utf8_and_wire_truncation", test_net21_utf8_and_wire_truncation},
         {"test_seq_wrap_rtt_stability", test_seq_wrap_rtt_stability},
+        {"test_session_split_receive_flush", test_session_split_receive_flush},
     };
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {
         if (!run_this(tests[i].first, i))

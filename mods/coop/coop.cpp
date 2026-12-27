@@ -1112,7 +1112,7 @@ static void frame_receive(double now)
         g_sess.world = host_world::welcome_world(g_mode, g_world, g_mode == modes::kSpace ? modes::current_world() : 0);
     g_sess.mode = g_mode; // B6 (BUG-1137): the stage whose message families a joining guest must match
     host_save_tick(); // BUG-0933: the host says its save again when it changed; a guest follows it
-    g_sess.update();
+    g_sess.update_receive();
     lifecycle::pump_game(); // BUG-1533: the needs_game hooks of the player events the update fired (game calls allowed here)
     partner_pass_tick(); // BUG-0913: what the collision and hover hooks may skip this frame
     lobby_tick(now);
@@ -1428,6 +1428,7 @@ static void frame_send_state(double now)
         r.buf.push(g_diag_ui.echo_q.front().second, now);
         g_diag_ui.echo_q.pop_front();
     }
+    g_sess.flush_now(); // flush fresh state & stage messages in the same frame instead of delaying 1 frame
 }
 
 // on_frame, phase: every partner's puppet driven (or forgotten without a local entity), then the recorders

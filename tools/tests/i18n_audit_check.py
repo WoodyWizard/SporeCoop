@@ -30,6 +30,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 COOP_DIR = os.path.join(ROOT, "mods", "coop")
 I18N_H = os.path.join(COOP_DIR, "i18n.h")
+I18N_CPP = os.path.join(COOP_DIR, "i18n.cpp")
 SETTINGS_CORE_H = os.path.join(COOP_DIR, "settings_core.h")
 TESTS_DIR = os.path.join(ROOT, "tests")
 DEFAULT_BASELINE = os.path.join(TESTS_DIR, "golden_i18n_baseline.json")
@@ -289,15 +290,22 @@ def extract_printf_tokens(text: str) -> Tuple[List[str], List[str]]:
 
 
 def parse_kstrings(i18n_path: str) -> Tuple[List[Tuple[str, str, str, str, str]], str]:
-    """Parse kStrings[] rows and return (rows, tail_source_after_kStrings)."""
-    with open(i18n_path, encoding="utf-8") as f:
+    """Parse kStrings[] rows from i18n.cpp (fallback i18n.h) and return (rows, i18n.h helper tail)."""
+    table_path = I18N_CPP if (i18n_path == I18N_H and os.path.isfile(I18N_CPP)) else i18n_path
+    with open(table_path, encoding="utf-8") as f:
         raw = f.read()
     clean = strip_cpp_comments(raw)
     m = re.search(r"kStrings\s*\[\s*\]\s*=\s*\{(.*?)\n\};", clean, re.S)
     if not m:
-        raise RuntimeError(f"Could not locate kStrings[] in {i18n_path}")
+        raise RuntimeError(f"Could not locate kStrings[] in {table_path}")
     body = m.group(1)
-    tail = clean[m.end() :]
+    if table_path != I18N_H and os.path.isfile(I18N_H):
+        with open(I18N_H, encoding="utf-8") as hf:
+            hclean = strip_cpp_comments(hf.read())
+        tp = hclean.find("tr_lang(")
+        tail = hclean[tp:] if tp >= 0 else hclean
+    else:
+        tail = clean[m.end() :]
     rows: List[Tuple[str, str, str, str, str]] = []
     i = 0
     n = len(body)
@@ -494,7 +502,7 @@ def scan_coop_sources(
         for fn in sorted(fns):
             if not fn.endswith((".cpp", ".h")):
                 continue
-            if dp == coop_dir and fn == "i18n.h":
+            if dp == coop_dir and fn in ("i18n.h", "i18n.cpp"):
                 continue
             full_path = os.path.join(dp, fn)
             rel_path = os.path.relpath(full_path, coop_dir).replace(os.sep, "/")

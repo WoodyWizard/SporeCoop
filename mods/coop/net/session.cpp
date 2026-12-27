@@ -1468,7 +1468,7 @@ bool Session::discovery_answer(const Endpoint& from, uint32_t now)
     return disc_in_window_++ < kDiscoverPerSecond;
 }
 
-void Session::update()
+void Session::update_receive()
 {
     if (role_ == Role::None)
         return;
@@ -1646,7 +1646,12 @@ void Session::update()
         if (role_ != Role::Host || gen_ != frame_gen)
             return;
     }
-    flush(now);
+}
+
+void Session::update()
+{
+    update_receive();
+    flush_now();
 }
 
 } // namespace net

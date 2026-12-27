@@ -24,6 +24,7 @@
 #include <cstring>
 #include <map>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "fixes.h"
@@ -83,7 +84,7 @@ static bool g_mirror_fix = true;
 COOP_FIX("space.colony_spice_mirror", "BUG-0840", g_mirror_fix,
          "space: a partner's own colony shown in a shared star system is not synced from the host's mirror of it");
 static uint32_t g_mirror_skipped;
-constexpr double kSendEvery = 10.0, kCheckEvery = 0.5, kPendingHold = 4.0;
+constexpr double kSendEvery = 10.0, kHostScanEvery = 0.1, kCheckEvery = 0.5, kPendingHold = 4.0;
 constexpr float kEps = 0.01f;
 
 struct Colony {
@@ -154,16 +155,29 @@ static bool active()
 // ---- host
 static std::map<uint32_t, std::vector<float>> g_sent; // PlanetID -> what was sent last
 static double g_last_send = -100;
+static double g_last_host_scan = -100;
+static bool g_host_dirty = true;
+static uint32_t g_host_scan_epoch = 0;
 static uint32_t g_tx, g_taken_rx, g_taken_applied;
 
 static void host_tick(double now)
 {
+    uint32_t wep = spaceext::world_epoch();
+    if (wep != g_host_scan_epoch) {
+        g_host_scan_epoch = wep;
+        g_host_dirty = true;
+    }
+    if (!g_host_dirty && now - g_last_host_scan < kHostScanEvery && now - g_last_send < kSendEvery)
+        return;
+    g_last_host_scan = now;
+    g_host_dirty = false;
     uint32_t pol = player_pol();
     auto cols = colonies(pol, true);
     bool changed = false;
     std::map<uint32_t, std::vector<float>> now_v;
     for (auto& c : cols) {
         auto& v = now_v[c.id];
+        v.reserve(c.cities.size());
         for (float* p : c.cities)
             v.push_back(std::isfinite(*p) ? *p : 0.f);
         auto s = g_sent.find(c.id);
@@ -180,13 +194,16 @@ static void host_tick(double now)
     g_sent = now_v;
     // in parts of at most kMaxColonies colonies (a guest applies each part to the colonies it names)
     auto it = now_v.begin();
+    size_t rem = now_v.size();
     do {
         net::Writer w;
         wire::space_planets::Spice msg;
         msg.pol = pol;
-        size_t n = std::min<size_t>(kMaxColonies, (size_t)std::distance(it, now_v.end()));
+        size_t n = std::min<size_t>(kMaxColonies, rem);
+        msg.colonies.reserve(n);
         for (size_t k = 0; k < n; k++, ++it)
             msg.colonies.push_back({it->first, it->second});
+        rem -= n;
         msg.write(w);
         spaceext::send(K_SPICE, w);
         g_tx++;
@@ -331,21 +348,18 @@ static void gc_fresh()
     }
 }
 
-static void guest_check(double now, bool force = false)
+static void guest_check_cols(uint32_t pol, const std::vector<Colony>& cols, double now)
 {
-    if (!force && now - g_last_check < kCheckEvery)
-        return;
-    g_last_check = now;
-    gc_fresh(); // BUG-1039
-    uint32_t pol = player_pol();
-    for (auto& c : colonies(pol)) {
+    for (const auto& c : cols) {
         auto it = g_gc.find(c.id);
         if (it == g_gc.end() || it->second.last.size() != c.cities.size())
             continue; // no host value for it yet
         GuestColony& g = it->second;
         bool took = false;
         std::vector<float> v;
+        v.reserve(c.cities.size());
         std::vector<float> deltas;
+        deltas.reserve(c.cities.size());
         for (size_t i = 0; i < c.cities.size(); i++) {
             float cur = *c.cities[i];
             v.push_back(cur);
@@ -367,8 +381,19 @@ static void guest_check(double now, bool force = false)
             g.pending_until = now + kPendingHold;
             H->log(M, SK_INFO, "space planets: this game collected spice of colony %08X: the host is told", c.id);
         }
-        g.last = v;
+        g.last = std::move(v);
     }
+}
+
+static void guest_check(double now, bool force = false)
+{
+    if (!force && now - g_last_check < kCheckEvery)
+        return;
+    g_last_check = now;
+    gc_fresh(); // BUG-1039
+    uint32_t pol = player_pol();
+    auto cols = colonies(pol);
+    guest_check_cols(pol, cols, now);
 }
 
 static void guest_state(net::Reader& r, double now)
@@ -377,14 +402,18 @@ static void guest_state(net::Reader& r, double now)
     if (!msg.read(r) || msg.pol != player_pol()) // another galaxy (the player's empire is not the host's)
         return;
     uint32_t pol = msg.pol;
-    std::map<uint32_t, std::vector<float>> host;
+    std::unordered_map<uint32_t, std::vector<float>> host;
+    host.reserve(msg.colonies.size());
     for (auto& [id, vals] : msg.colonies) {
         auto& v = host[id]; // a planet listed twice: its values one after the other, as before
         v.insert(v.end(), vals.begin(), vals.end());
     }
     g_rx++;
-    guest_check(now, true); // a collection of this game before the host's values are written
-    for (auto& c : colonies(pol)) {
+    g_last_check = now;
+    gc_fresh(); // BUG-1039
+    auto cols = colonies(pol);
+    guest_check_cols(pol, cols, now); // single scan: check local collection before writing host values
+    for (const auto& c : cols) {
         auto h = host.find(c.id);
         if (h == host.end() || h->second.size() != c.cities.size())
             continue;
@@ -677,8 +706,10 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         if (origin != 0 && own_world::peer_elsewhere(origin))
             return;
         Taken t;
-        if (read_taken(origin, r, t))
+        if (read_taken(origin, r, t)) {
             apply_taken(t, true);
+            g_host_dirty = true;
+        }
     } else if (kind == K_SPICE_TAKEN && !spaceext::is_host() && g_spice_delta_fix && origin != spaceext::my_id()) {
         // BUG-1682 + Pass 3 (SGA-15): Flush any local unsent spice pickup BEFORE apply_taken overwrites gc.last[].
         Taken t;
@@ -697,6 +728,9 @@ static void on_session_end()
     g_gc.clear();
     g_gc_epoch = 0;
     g_last_send = -100;
+    g_last_host_scan = -100;
+    g_host_dirty = true;
+    g_host_scan_epoch = 0;
     g_taken_wait.clear();
     g_old_cap = kMaxColonies;
     g_orbit_last_send = -100;
@@ -728,6 +762,7 @@ static std::string debug(const std::vector<std::string>& a)
             if (c.id == id)
                 for (float* p : c.cities)
                     *p = v, n++;
+        g_host_dirty = true;
         snprintf(b, sizeof b, "colony %08X: %d cities set to %.1f\n", id, n, v);
         return b;
     }

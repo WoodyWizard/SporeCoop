@@ -191,10 +191,13 @@ UNIT_CPP_SIMPLE := validate_tests cell_tests cell_rivals_tests npc_tests social_
 UNIT_CPP_BINS := $(addprefix $(HOST_UNIT_DIR)/,$(UNIT_CPP_SIMPLE)) \
 	$(HOST_UNIT_DIR)/path_mask_tests $(HOST_UNIT_DIR)/jpeg_tests $(HOST_UNIT_DIR)/fixes_tests $(HOST_UNIT_DIR)/readable_cache_tests \
 	$(HOST_UNIT_DIR)/sim_chaos_tests $(HOST_UNIT_DIR)/infra_crypto_equivalence_tests
-UNIT_CPP_DEPS := $(addsuffix .d,$(addprefix $(HOST_UNIT_DIR)/,$(UNIT_CPP_SIMPLE)) $(HOST_UNIT_DIR)/path_mask_tests $(HOST_UNIT_DIR)/readable_cache_tests)
+UNIT_CPP_SIMPLE_OBJ := $(patsubst %,$(HOST_UNIT_DIR)/obj/tests/%.o,$(UNIT_CPP_SIMPLE))
+UNIT_I18N_OBJ := $(HOST_UNIT_DIR)/obj/mods/coop/i18n.o
+UNIT_CPP_DEPS := $(addsuffix .d,$(HOST_UNIT_DIR)/path_mask_tests $(HOST_UNIT_DIR)/readable_cache_tests) \
+	$(UNIT_CPP_SIMPLE_OBJ:.o=.d) $(UNIT_I18N_OBJ:.o=.d)
 
-$(addprefix $(HOST_UNIT_DIR)/,$(UNIT_CPP_SIMPLE)): $(HOST_UNIT_DIR)/%: tests/%.cpp $(HOST_CFG_STAMP) | $(HOST_UNIT_DIR)
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -Imods/coop -MMD -MP -MF $@.d -o $@ $<
+$(addprefix $(HOST_UNIT_DIR)/,$(UNIT_CPP_SIMPLE)): $(HOST_UNIT_DIR)/%: $(HOST_UNIT_DIR)/obj/tests/%.o $(UNIT_I18N_OBJ) | $(HOST_UNIT_DIR)
+	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -o $@ $(HOST_UNIT_DIR)/obj/tests/$*.o $(UNIT_I18N_OBJ)
 
 $(HOST_UNIT_DIR)/path_mask_tests: tests/path_mask_tests.cpp $(HOST_CFG_STAMP) | $(HOST_UNIT_DIR)
 	$(HOSTCXX) -std=c++20 -O1 -g -Wall $(SAN) -MMD -MP -MF $@.d -o $@ $<
@@ -296,7 +299,7 @@ test-tsan: sanitizer-probe
 	@mkdir -p $(HOST_TSAN)
 	$(HOSTCXX) -std=c++20 -O1 -g -Wall -fsanitize=thread -o $(HOST_TSAN)/release_tsan tests/release_tsan.cpp updater/pack.cpp updater/sha256.cpp
 	TSAN_OPTIONS=halt_on_error=1 $(TSAN_RUN)$(HOST_TSAN)/release_tsan
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall -fsanitize=thread -Imods/coop -o $(HOST_TSAN)/core_tests_tsan tests/core_tests.cpp
+	$(HOSTCXX) -std=c++20 -O1 -g -Wall -fsanitize=thread -Imods/coop -o $(HOST_TSAN)/core_tests_tsan tests/core_tests.cpp mods/coop/i18n.cpp
 	TSAN_OPTIONS=halt_on_error=1 $(TSAN_RUN)$(HOST_TSAN)/core_tests_tsan
 	$(HOSTCXX) -std=c++20 -O1 -g -Wall -fsanitize=thread -Imods/coop -o $(HOST_TSAN)/net_tests_tsan mods/coop/net/*.cpp updater/pack.cpp updater/sha256.cpp tests/net_tests.cpp
 	TSAN_OPTIONS=halt_on_error=1 python3 tools/tests/shards.py $(NET_SHARDS) $(TSAN_RUN)$(HOST_TSAN)/net_tests_tsan

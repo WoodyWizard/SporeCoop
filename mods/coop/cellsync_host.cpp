@@ -345,6 +345,7 @@ static void send_paced(int dest, GuestPace& gp, const std::vector<SendCell>& lis
     while (gp.next < gp.chunks && gp.pace.may_send()) {
         size_t k = gp.next++;
         net::Writer w;
+        w.data.reserve(9 + per * 63);
         w.u16(gp.cycle);
         w.u8((uint8_t)k);
         w.u8((uint8_t)gp.chunks);

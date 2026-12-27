@@ -1823,7 +1823,7 @@ static void test_i18n_and_privacy()
         }
     }
     // Every UI string entry must be non-empty in all 5 languages and free of U+2014 em dashes
-    for (const auto& e : kStrings) {
+    for (const auto& e : strings()) {
         const char* all[5] = {e.en, e.ru, e.hu, e.es, e.zh};
         for (const char* s : all) {
             CHECK(s && *s);

@@ -3040,6 +3040,8 @@ std::vector<UiRow> ui_rows()
     return rows;
 }
 
+std::vector<Proposal> proposals() { return g_state.rel.proposals; }
+
 std::string status_summary()
 {
     char b[512];

@@ -1473,12 +1473,13 @@ static std::vector<spaceext::Row> rows()
                 spaceext::notice(e);
         };
     };
-    // SP-10: when unified Space Rivals is active, proposals are tracked in rivals:: rather than g_props.
+    // SP-10: when unified Space Rivals is active, read structured Proposal entries directly from rivals::
+    // instead of parsing the diagnostic status_summary() string.
     std::vector<Prop> rivals_props;
     const std::vector<Prop>* active_props = &g_props;
     if (spacerivals::active()) {
-        for (const auto& rp : spacerivals::parse_rivals_proposals(rivals::status_summary()))
-            rivals_props.push_back({rp.from, rp.to, (uint8_t)(rp.peace ? P_PEACE : P_ALLY)});
+        for (const auto& rp : rivals::proposals())
+            rivals_props.push_back({rp.from, rp.to, (uint8_t)(rp.kind == rivals::ProposalKind::Peace ? P_PEACE : P_ALLY)});
         active_props = &rivals_props;
     }
     for (auto& [id, nm] : roster()) {

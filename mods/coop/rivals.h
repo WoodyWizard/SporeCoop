@@ -109,6 +109,7 @@ bool at_war(uint8_t p1, uint8_t p2);
 bool allied(uint8_t p1, uint8_t p2);
 // GD-35 (BUG-1817): false while a BreakAlly notice is pending so betrayer loses allied intel immediately.
 bool allied_intel(uint8_t p1, uint8_t p2);
+std::vector<Proposal> proposals();
 std::string request_relation(uint8_t target, RelAction action);
 void sync_space_rivalry();
 

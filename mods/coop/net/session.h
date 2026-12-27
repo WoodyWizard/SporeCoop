@@ -157,9 +157,10 @@ public:
     bool host(uint16_t port, const std::string& name, std::string& err);
     bool join(const std::string& addr, const std::string& name, std::string& err);
     void leave(const char* why = "left");
-    void update(); // call every frame: receive, timeouts, send
+    void update();         // call outside split frame loop: receive, timeouts, send
+    void update_receive(); // frame receive phase only (receive, urgent acks, timeouts, limits; call flush_now() after queuing state)
     // BUG-1419: what is queued goes out now (no receive, no timeouts): a message told just before the game's main
-    // thread stands for long (host_busy_long_wait)
+    // thread stands for long (host_busy_long_wait), or end-of-frame send flush after frame_send_state
     void flush_now()
     {
         if (role_ != Role::None)

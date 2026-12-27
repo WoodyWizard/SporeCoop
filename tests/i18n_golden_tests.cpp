@@ -189,7 +189,7 @@ void test_kstrings_all_5_langs_and_format_parity()
     size_t entry_count = 0;
     size_t fmt_count = 0;
 
-    for (const auto& e : i18n::kStrings) {
+    for (const auto& e : i18n::strings()) {
         entry_count++;
         const char* cols[5] = {e.en, e.ru, e.hu, e.es, e.zh};
         CHECK(e.en != nullptr && *e.en != '\0');
@@ -245,7 +245,7 @@ void test_kstrings_all_5_langs_and_format_parity()
 
     // Also verify kSettingsTr[] integrity across all 4 non-English columns.
     std::unordered_set<std::string> seen_settings;
-    for (const auto& st : i18n::kSettingsTr) {
+    for (const auto& st : i18n::settings()) {
         CHECK(st.key != nullptr && *st.key != '\0');
         CHECK(seen_settings.insert(st.key).second);
         for (int i = 0; i < 4; i++) {
