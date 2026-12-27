@@ -2,6 +2,35 @@
 
 ## [Unreleased]
 
+## [0.8.14] - 2026-12-26
+
+Stability, persistence, netcode latency, and binary-size release fixing 13 verified state-loss, networking, storage, sorting, and incremental-build defects, cutting the stripped `coop.dll` size by **58.3%** (`29.98 MB -> 12.49 MB`), and hardening protocol/tooling checks.
+
+### Fixed
+- **Space Rivals & Personal Save Isolation**:
+  - Kept `host_world::space_other()` active while the host visits an Editor (`kEditor` / `kEdit`) or Galactic Adventure (`kScenario`), preventing a guest playing their own Space save from having their money overwritten by the host's Rivals budget.
+  - Preserved accepted Rivals-to-Allies `K_MERGE_FIX` budget adjustments when the host is temporarily in an Editor, applying them once upon returning to the same Space world and discarding them on world change, Rivals re-enable, or disconnect.
+  - Replaced `sscanf` parsing of `rivals::status_summary()` in the Space Rivals F9 menu with direct structured access via `rivals::proposals()`.
+- **Civ Together Wallet Adoption**:
+  - Updated active guest ledgers synchronously inside `coop.store adopt` before `store::collect()` / `disk_save()`, bumped the wallet sequence number so late in-flight starter-balance `K_REPORT` packets are rejected, pushed the adopted `K_SET` immediately to the guest, and deferred `K_SET` cleanly if the guest is in an Editor.
+- **Space Colony Persistence, Large Worlds & Restore Limits**:
+  - Reset both `g_disk.serial` and `g_cities_serial` when `world_epoch` changes with an open store, and blocked unhydrated `space.cities` writes so saved colony city layouts are never wiped on reload.
+  - Split large `space.cities` snapshots (> 256 KiB, 161+ multi-city planets) backward-compatibly across `space.cities` and `space.cities.1..15`, added `Store::put_checked()` / `Store::encode_checked()`, and rejected > 8 MiB snapshots before disk write so existing readable store files are never replaced with unreadable `.bad` files.
+  - Batched `K_KEPT` colony restoration in sequential 200-planet chunks without breaking wire compatibility so guests with 201-250+ colonies restore every planet across rejoin/reload.
+- **Rejoin Tokens, Late Join Ordering & Deterministic Rivals Base Selection**:
+  - Distinguished missing files from transient Win32 sharing/read errors (`DiskRead::Unreadable`) in `rejoin.cpp` so a transient read failure never overwrites previously saved hosts with a single entry (corrupt files are backed up to `.bad`).
+  - Moved `player_life::forget_all(p.id)` ahead of `host_busy_join`, `creations::on_player_join`, `adventure::send_invite_to`, and `species::on_player_join` in `session_glue.cpp` so reused player IDs do not wipe queued 5th+ creations or species-line descriptors.
+  - Replaced intransitive `fabs(da - db) > 1e-3f` comparators in Tribe Rivals (`pick_rival_tribe`) and Civ Rivals (`select_base_nation`) with strict weak ordering on integer millimeter distance (`dist_key_mm`), ensuring identical base picks across all candidate permutations.
+- **Long-Session Netcode & Build System**:
+  - Tracked monotonic 64-bit send sequences (`SentPkt::seq64`) and expired unacknowledged `SentPkt` records after `16,384` packets so 16-bit sequence wrap under sparse reliable traffic can never match an ancient lost packet and spike SRTT/RTO.
+  - Fixed incremental dependency tracking in `Makefile` by compiling multi-source host unit tests and `win_tests.exe` via per-TU `.o`/`.d` files (`-MMD -MP`), and added the missing `#include <cstdint>` to `mods/coop/npc_logic.h`.
+
+### Changed & Optimized
+- **58.3% Smaller `coop.dll` (`29.98 MB -> 12.49 MB`, `.rdata` -93.3%)**: Moved the 5-language `kStrings[]` and `kSettingsTr[]` localization tables out of `i18n.h` into a single translation unit (`mods/coop/i18n.cpp`) exposed via `std::span`, and stripped 1,155 redundant 2-argument Russian fallback literals already covered by `kStrings[]` (verified across all 5 languages).
+- **1-Frame Lower Send Latency**: Split `Session::update_receive()` from `Session::flush_now()` in the main frame loop so freshly sampled player state and stage messages flush in the same frame instead of waiting for the next frame's receive pass.
+- **Space Colony Spice & Cell Packing**: Eliminated `O(N)` `std::distance` per chunk in `space_planets.cpp`, throttled idle host spice scans to 10 Hz with immediate dirty wakeups, cut guest `K_SPICE` colony scans in half using `std::unordered_map`, and pre-reserved Cell chunk buffers in `cellsync_host.cpp`.
+- **Shared SDK & Tooling Hardening**: Unified SHA-256, CRC32, ZIP, and UTF-8/UTF-16 helpers into `sdk/include/{sc_crypto,sc_zip,sc_winutf}.hpp`; updated `tools/msg_manifest.py` to hash transitive shared wire headers (`wire/common.h`, `net/buffer.h`); added `tests/test_kit.h` (`CHECK_EQ`, indexed `run_cases`) and `twoinst.override_restore_creations()`.
+
 ## [0.8.13] - 2026-12-26
 
 Major Pass 3 security, crash-elimination, and cross-version compatibility release resolving **153 verified bugs across 7 domain tickets (`BUG-2094` through `BUG-2100`)** from an exhaustive full-codebase audit of all 407 C/C++ source files against decompiled retail Spore (`spore-decomp`) and `SporebinEP1/SporeApp.exe` (`dc04aee5`), plus 30/30 live multi-instance lab verification. Closes a critical localhost console security issue, fixes all 13 P0 crashes/heap-corruptions/softlocks (including v0.8.12 regressions across Space, Creature, Tribe, Civ, WSync, and Galactic Adventures), and restores full wire compatibility with `0.8.6` through `0.8.12` (including `0.8.11` Space colony blobs via `space 1.13`).
