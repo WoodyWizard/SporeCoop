@@ -78,6 +78,12 @@ struct HostDraftPick {
     unsigned attempts = 0;
 };
 
+inline bool same_delivery(const DraftApplyMsg& a, const DraftApplyMsg& b)
+{
+    return a.target_pid == b.target_pid && a.design_id == b.design_id && a.winner_pid == b.winner_pid &&
+           std::equal(a.key, a.key + 3, b.key);
+}
+
 struct HostDraftQueue {
     bool (*apply)(const HostDraftPick&);
     bool (*show)();
@@ -89,6 +95,39 @@ struct HostDraftQueue {
     uint8_t winner = 255;
     std::string owner;
     std::map<uint32_t, dbpf::Key> offered;
+
+    // The reliable transport can deliver to a menu before the buyer opens the world.
+    // Repeat on each entry until the buyer echoes the exact applied offer. Legacy guests
+    // never echo it, so avoid periodic resends while the buyer stays in the same world.
+    struct Delivery {
+        DraftApplyMsg msg;
+        bool here;
+    };
+    std::map<std::pair<uint8_t, uint32_t>, Delivery> unconfirmed;
+
+    void sent(const DraftApplyMsg& msg, bool here)
+    {
+        if (msg.target_pid)
+            unconfirmed[{msg.target_pid, msg.design_id}] = {msg, here};
+    }
+
+    void confirm(uint8_t from, const DraftApplyMsg& msg)
+    {
+        auto it = unconfirmed.find({from, msg.design_id});
+        if (it != unconfirmed.end() && same_delivery(it->second.msg, msg))
+            unconfirmed.erase(it);
+    }
+
+    template <class Here, class Send>
+    void retry(Here here, Send send)
+    {
+        for (auto& [slot, delivery] : unconfirmed) {
+            if (!here(slot.first))
+                delivery.here = false;
+            else if (!delivery.here)
+                delivery.here = send(delivery.msg);
+        }
+    }
 
     // The winner's nation may already have reverted to NPC ownership at delivery.
     template <class ReadKey>
@@ -175,6 +214,7 @@ struct HostDraftQueue {
     void clear()
     {
         pending.clear();
+        unconfirmed.clear();
         winner = 255;
         owner.clear();
         offered.clear();
@@ -184,6 +224,7 @@ struct HostDraftQueue {
 
     void forget(uint8_t pid)
     {
+        std::erase_if(unconfirmed, [pid](const auto& e) { return e.first.first == pid; });
         for (auto& p : pending)
             if (p.actor == pid)
                 p.actor = 255;
@@ -202,11 +243,15 @@ class GuestDraftQueue {
         DraftApplyMsg msg;
         uint8_t winner;
         std::string owner;
+        bool buyer;
         double attempted_at = -1;
         double elapsed = 0;
     };
     using Apply = bool (*)(const DraftApplyMsg&, uint8_t);
     using Owner = std::string (*)(uint8_t);
+    using Ack = void (*)(const DraftApplyMsg&);
+    Ack acknowledge;
+    std::map<uint32_t, DraftApplyMsg> confirmed;
     Apply apply;
     Owner owner;
     std::vector<Pick> pending;
@@ -214,14 +259,26 @@ class GuestDraftQueue {
     uint32_t queued_epoch = 0;
 
 public:
-    explicit GuestDraftQueue(Apply fn, Owner identity = nullptr) : apply(fn), owner(identity) {}
+    explicit GuestDraftQueue(Apply fn, Owner identity = nullptr, Ack ack = nullptr)
+        : acknowledge(ack), apply(fn), owner(identity) {}
 
-    void receive(const DraftApplyMsg& msg, uint8_t fallback_winner)
+    void receive(const DraftApplyMsg& msg, uint8_t fallback_winner, uint8_t me = 255)
     {
+        const bool buyer = acknowledge && msg.target_pid == me;
+        if (buyer) {
+            auto it = confirmed.find(msg.design_id);
+            if (it != confirmed.end() && same_delivery(it->second, msg)) {
+                acknowledge(msg);
+                return;
+            }
+            for (const auto& p : pending)
+                if (same_delivery(p.msg, msg))
+                    return;
+        }
         // BUG-2014: the wire winner survives a disconnect during the draft.
         uint8_t winner = msg.winner_pid < kMaxPlayers ? msg.winner_pid : fallback_winner;
         if (pending.size() < 32)
-            pending.push_back({msg, winner, owner && winner < kMaxPlayers ? owner(winner) : std::string{}});
+            pending.push_back({msg, winner, owner && winner < kMaxPlayers ? owner(winner) : std::string{}, buyer});
     }
 
     bool schedule(uint32_t epoch)
@@ -247,27 +304,37 @@ public:
             }
             // A late package must never pick up a new occupant's species line.
             const bool same = !owner || (!p.owner.empty() && owner(p.winner) == p.owner);
-            if (apply(p.msg, same ? p.winner : 0))
+            if (p.buyer && p.elapsed >= 20.0 && now - p.attempted_at < 1.0)
+                return false; // throttle a very late DBPF without losing the purchase
+            if (apply(p.msg, same ? p.winner : 0)) {
+                if (p.buyer) {
+                    confirmed[p.msg.design_id] = p.msg;
+                    acknowledge(p.msg);
+                }
                 return true;
+            }
             // Charge only time between regular playable retries, never a visit to the editor.
             if (p.attempted_at >= 0)
                 p.elapsed += std::clamp(now - p.attempted_at, 0.0, 0.25);
             p.attempted_at = now;
-            return p.elapsed >= 20.0;
+            return !p.buyer && p.elapsed >= 20.0;
         });
     }
 
     bool empty() const { return pending.empty(); }
     size_t size() const { return pending.size(); }
+    size_t receipts() const { return confirmed.size(); }
     bool scheduled() const { return queued; }
     void cancel_callback() { queued = false; }
     void clear()
     {
         cancel_callback();
+        confirmed.clear();
         pending.clear();
     }
     void forget(uint8_t pid)
     {
+        std::erase_if(confirmed, [pid](const auto& e) { return e.second.target_pid == pid; });
         std::erase_if(pending, [pid](const Pick& p) { return p.msg.target_pid == pid; });
     }
 };
@@ -368,7 +435,12 @@ struct DraftWork {
     size_t obligations() const
     {
         return host.pending.size() + host.show_due + host.shown + host.offered.size() + (host.winner < kMaxPlayers) +
-               guest.size() + applied.size() + (race_winner < kMaxPlayers);
+               host.unconfirmed.size() + guest.size() + guest.receipts() + applied.size() + (race_winner < kMaxPlayers);
+    }
+
+    bool keep_on_change(bool in_session, bool loading, bool in_civ, const std::string& current)
+    {
+        return (in_session || (campaign.empty() && !guest.empty())) && keep_campaign(loading, in_civ, current);
     }
 
     // kLoad closes the engine world even on a vehicle editor return. Retain only campaign data.
@@ -377,6 +449,12 @@ struct DraftWork {
         // The first paid pick can arrive while the guest is already in the editor.
         if (loading) {
             suspended = true;
+            return true;
+        }
+        if (in_civ && campaign.empty() && !guest.empty()) {
+            // First world after reconnect. Wait for the full local slot identity.
+            campaign = current;
+            suspended = current.empty();
             return true;
         }
         if (!in_civ || (!suspended && (campaign.empty() || !obligations())))

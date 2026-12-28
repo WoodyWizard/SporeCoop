@@ -27,6 +27,7 @@
 #include "i18n.h"
 #include "lifecycle.h"
 #include "modes.h"
+#include "own_world.h"
 #include "rivals.h"
 #include "savestrip.h"
 #include "space_rivals.h"
@@ -473,8 +474,16 @@ static void host_drop_draft_pick(const HostDraftPick& pick)
                (unsigned)pick.item_id, (unsigned)pick.actor, pick.attempts);
 }
 
+static bool send_draft_delivery(uint8_t to, const DraftApplyMsg& msg)
+{
+    net::Writer w;
+    write_draft_apply(w, msg);
+    return rivals::send_faction_to(to, rivals::Stage::Civ, wire::rivals_faction::SK_DRAFT_APPLY, w);
+}
+
 static DraftWork g_drafts{{host_apply_draft_pick, host_show_planet_won, host_drop_draft_pick},
-                          GuestDraftQueue(guest_apply_draft, player_stable_key)};
+                          GuestDraftQueue(guest_apply_draft, player_stable_key,
+                                          [](const DraftApplyMsg& msg) { send_draft_delivery(0, msg); })};
 SESSION_STATE("civ_rivals.drafts", nullptr, [] { g_drafts.clear(); }, [] { return g_drafts.held(); });
 WORLD_STATE("civ_rivals.draft_callbacks", nullptr,
             [] { g_drafts.cancel_callbacks(); }, [] { return g_drafts.callbacks(); });
@@ -2281,9 +2290,9 @@ static void on_lifecycle_event(const lifecycle::Ctx& c)
     bool defer_native = !(c.event == lifecycle::kSessionEnd && c.path == kEndPathUnload);
     const bool had_draft = g_drafts.suspended || g_drafts.obligations();
     const auto mode = game::mode_id();
-    const bool keep = c.event == lifecycle::kWorldChange && sess_connected() && g_in_civ_session &&
-                      g_drafts.keep_campaign(mode == modes::kLoad, mode == modes::kCiv,
-                                             mode == modes::kCiv ? world::current_game_key() : "");
+    const bool keep = c.event == lifecycle::kWorldChange && sess_connected() &&
+                      g_drafts.keep_on_change(g_in_civ_session, mode == modes::kLoad, mode == modes::kCiv,
+                                              mode == modes::kCiv ? world::current_game_key() : "");
     reset_state(defer_native, keep, had_draft && c.event == lifecycle::kWorldChange);
 }
 
@@ -6068,12 +6077,13 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
         return;
     }
     if (subkind == SK_DRAFT_APPLY) {
-        if (!is_guest() || from != 0)
-            return;
         DraftApplyMsg dm;
-        if (!read_draft_apply(r, dm) || dm.target_pid >= kMaxPlayers)
+        if (!read_draft_apply(r, dm) || r.left())
             return;
-        g_drafts.guest.receive(dm, rivals::draft_state().winner);
+        if (is_guest() && from == 0)
+            g_drafts.guest.receive(dm, rivals::draft_state().winner, my_id());
+        else if (is_host() && from == dm.target_pid && from && g_nations[from].assigned)
+            g_drafts.host.confirm(from, dm);
         return;
     }
 }
@@ -6196,6 +6206,7 @@ static bool host_apply_draft_pick(const HostDraftPick& pick)
     DraftApplyMsg dm{actor, item_id, {key.instance, key.type, key.group}, source};
     net::Writer w;
     write_draft_apply(w, dm);
+    g_drafts.host.sent(dm, own_world::peer_here(actor));
     rivals::broadcast_faction(rivals::Stage::Civ, wire::rivals_faction::SK_DRAFT_APPLY, w);
     if (H && M)
         H->log(M, SK_INFO, "civ_rivals: draft pick '%s' (0x%08X, key=%08X) copied to player %u", pick.label.c_str(),
@@ -6927,6 +6938,9 @@ void tick(double now)
         host_eval_stage_progress(now);
         g_drafts.host.tick(g_transition_ready, rivals::draft_state().active);
         host_schedule_drain_away_ops();
+        g_drafts.host.retry(own_world::peer_here, [](const DraftApplyMsg& msg) {
+            return send_draft_delivery(msg.target_pid, msg);
+        });
         if (g_assign_dirty || now - g_last_assign_tx >= 2.0)
             host_broadcast_assign(now);
         if (g_npcrel_dirty || now - g_last_npcrel_tx >= 3.0)
@@ -6937,7 +6951,8 @@ void tick(double now)
         guest_sync_player_diplomacy(now);
         schedule_design_sync(now);
         // Neither a ready pick nor a retry may mount a DBPF or rebuild models in Present.
-        if (!g_drafts.guest.empty() && design_ready() && a_CivSetDesign && H && H->run_outside_frame &&
+        if (!g_drafts.guest.empty() && !g_drafts.campaign.empty() && !own_world::elsewhere() &&
+            design_ready() && a_CivSetDesign && H && H->run_outside_frame &&
             g_drafts.guest.schedule(game::stage_epoch(modes::kCiv))) {
             H->run_outside_frame([](void* generation) {
                 if ((uintptr_t)generation != g_drafts.generation)

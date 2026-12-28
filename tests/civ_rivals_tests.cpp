@@ -476,6 +476,83 @@ static void test_applied_draft_reclaim()
     assert(!work.held());
 }
 
+static void test_paid_land_rejoin_through_menu()
+{
+    constexpr uint32_t land = 0x7D433FADu, pol = 0x1001;
+    static const dbpf::Key paid{70, 71, 72};
+    static dbpf::Key visible;
+    static unsigned applications = 0, receipts = 0;
+    static DraftApplyMsg receipt;
+    static bool ready = false;
+    static DraftWork client{{nullptr, nullptr}, GuestDraftQueue([](const DraftApplyMsg& msg, uint8_t) {
+        assert(msg.target_pid == 3 && msg.design_id == land);
+        if (!ready)
+            return false;
+        visible = {msg.key[0], msg.key[1], msg.key[2]};
+        ++applications;
+        return true;
+    }, nullptr, [](const DraftApplyMsg& msg) {
+        receipt = msg;
+        ++receipts;
+    })};
+    static uint32_t paid_picks = 0;
+    static DraftWork server{{[](const HostDraftPick& pick) {
+        assert(pick.actor == 3 && pick.buyer == "buyer" && pick.pol_id == pol);
+        DraftApplyMsg msg{pick.actor, pick.item_id, {70, 71, 72}, 2};
+        server.host.sent(msg, false);
+        client.guest.receive(msg, 0, 3);
+        return true;
+    }, nullptr}, GuestDraftQueue(nullptr)};
+    server.host.snapshot(2, "winner", [](uint32_t id) { return id == land ? paid : dbpf::Key{}; });
+    assert(server.apply(1, land, paid, paid_picks, [](dbpf::Key) { return true; }));
+    server.forget(1, "buyer", pol);
+    server.host.reclaim(3, "buyer", pol);
+    server.host.drain(); // The host restored the nation and sent SK_DRAFT_APPLY to the menu.
+    assert(!client.guest.empty() && server.host.pending.empty());
+    const bool in_civ_session = false;
+    if (!client.keep_on_change(in_civ_session, false, true, {}))
+        client.clear();
+    assert(client.suspended && client.guest.schedule(2));
+    client.guest.drain(1, 2, !client.suspended);
+    assert(!applications && !receipts);
+    assert(client.keep_campaign(false, true, "game0/a.spo") && !client.suspended);
+    unsigned retries = 0;
+    auto retry = [&](bool here) {
+        server.host.retry([&](uint8_t pid) { return here && pid == 3; }, [&](const DraftApplyMsg& msg) {
+            ++retries;
+            client.guest.receive(msg, 0, 3);
+            return true;
+        });
+    };
+    retry(false);
+    retry(true);
+    retry(true);
+    assert(retries == 1 && client.guest.size() == 1);
+    for (int i = 0; i < 100; ++i) {
+        assert(client.guest.schedule(2));
+        client.guest.drain(2 + i * 0.25, 2, true);
+    }
+    assert(!receipts && !applications && client.guest.schedule(2));
+    ready = true;
+    client.guest.drain(30, 2, true);
+    assert(visible == paid && applications == 1 && paid_picks == 1 && client.guest.empty());
+    assert(receipts == 1);
+    server.host.confirm(1, receipt); // impostor
+    auto stale = receipt;
+    ++stale.key[2];
+    server.host.confirm(3, stale);
+    retry(false);
+    retry(true); // first valid ACK was lost
+    assert(retries == 2 && receipts == 2 && applications == 1 && client.guest.empty());
+    server.host.confirm(3, receipt);
+    retry(false);
+    retry(true);
+    assert(retries == 2 && server.host.unconfirmed.empty());
+    assert(!client.keep_campaign(false, true, "game1/a.spo"));
+    client.clear();
+    assert(!client.held());
+}
+
 static void test_draft_visible_models()
 {
     using dbpf::Key;
@@ -2204,6 +2281,7 @@ int main()
     test_draft_save_slots();
     test_draft_buyer_rejoins();
     test_applied_draft_reclaim();
+    test_paid_land_rejoin_through_menu();
     test_draft_visible_models();
     test_paid_draft_and_regular_sync();
     test_first_draft_inside_editor();
