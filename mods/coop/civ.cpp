@@ -2410,7 +2410,7 @@ static void SK_THISCALL h_VehicleRemove(void* v, int refund)
         }
     }
     if (v)
-        pause_guard::before_object_destroyed(v); // BUG-2034: close live Planner if it holds v in mMovedObjects
+        pause_guard::before_object_destroyed(v, kVehicleNoun); // BUG-2034: close live Planner if it holds v in mMovedObjects
     if (is_host() && refund != 0 && !civ_rivals::active()) {
         callguard::Hold rf(g_in_host_personal_refund);
         o_VehicleRemove(v, refund);

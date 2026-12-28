@@ -2973,3 +2973,16 @@ BUG-1549 (WP-R5 of 0.8.0, `docs/11-rivals.md` 11.3.4, 11.4-11.9). Verified by `l
     called from `cCity::LaunchSuperweapon` `0xBE5D30` at `0xBE5EAE`) strikes all cities with `pol != launcher->pol` for global
     types 2/5/8. Hooking `FireSuperweapon` (`0xBF8BB0`), `City_CanTargetSuperweapon` (`0xBDA440`), and
     `City_LaunchGlobalSuperweapon` (`0xBE4300`) blocks both targeted and global superweapons against any rival player's capital.
+
+## Planner owner checks on object removal (2026-12-28, astra/yt-audit)
+<a id="civ-planner-owner-checks"></a>
+
+* Verified on EP1 dc04aee5. The fallback owner check in `pause_guard::before_object_destroyed` receives
+  **all** nouns. A readable page does not establish the size or type of the object.
+* City Hall, factory, house, entertainment and generic building vtables at 0x1467290, 0x14674C8,
+  0x1467708, 0x1467940 and 0x1467BD0 share slot +0x84 at 0xBCEA10, which reads the city at +0x1F0.
+  Slot +0x20 returns 0x018EA1EB, 0x018EA2CC, 0x018EB106, 0x01A56ABA and 0x070703B3 respectively.
+* The turret (noun 0x0436F342) uses +0x688. Turret creation at 0xBE2100 calls 0xBD2460 at 0xBE2190,
+  which writes the owner at 0xBD24B8. See the separate `mpOwnerCity` and `mpCity` attributes in
+  `SPBuildings.cpp`. Keep checking the editor's held objects, moved objects and the city's vectors
+  separately, including for unrelated nouns such as vehicles.

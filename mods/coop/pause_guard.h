@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <map>
 
+#include "space_logic.h"
+
 namespace pause_guard {
 
 // Complete census of all 10 registered Simulator::cGameTimeManager pause reasons in SporeApp.exe
@@ -353,6 +355,16 @@ struct PauseTracker {
         civ_editor_return_pause_leaked = false;
     }
 };
+
+// The Civ and colony planners both hold the edited city during object removal.
+template <class ReadOwner>
+inline bool planner_city_owns(uint32_t noun, const void* city, ReadOwner read_owner)
+{
+    // EP1 reads the building owner at 0xBCEA10 and writes the turret owner at 0xBD24B8.
+    if (spacelogic::is_colony_building_noun(noun))
+        return city && read_owner(0x1F0u) == city;
+    return noun == spacelogic::kTurretNoun && city && read_owner(0x688u) == city;
+}
 
 // VA-P0-02: Tribe Village Planner target health (Main Hut destruction sets cTribe+0x556 mAbandoned = 1
 // without calling RemoveNoun on the tribe itself).

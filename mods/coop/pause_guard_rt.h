@@ -22,7 +22,7 @@ std::string status();
 
 // Pre-mutation crash-safety hooks (called BEFORE destroying/transferring objects while cCommunityEditor
 // or cCommManager may be open live without a pause).
-void before_object_destroyed(void* obj);
+void before_object_destroyed(void* obj, uint32_t noun);
 void before_city_owner_change(void* city);
 
 // Thread-local RAII scope guards for distinguishing exact caller contexts without fragile return addresses.

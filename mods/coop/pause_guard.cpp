@@ -420,7 +420,7 @@ static bool vec_matches_obj(void* base, uintptr_t off, void* obj, size_t max_ele
     return false;
 }
 
-static bool planner_references_object(void* ed, void* obj)
+static bool planner_references_object(void* ed, void* obj, uint32_t noun)
 {
     if (!ed || !obj || !skg::readable(ed, kEdMovedSize + 4))
         return false;
@@ -447,8 +447,9 @@ static bool planner_references_object(void* ed, void* obj)
     if (void* city = game::cast(comm, kCityType)) {
         if (city == obj)
             return true;
-        // cBuilding+0x688 / cTurret+0x688 -> owning cCity* (verified in civ.cpp:2228).
-        if (skg::readable(obj, 0x68C) && skg::field<void*>(obj, 0x688) == city)
+        if (planner_city_owns(noun, city, [obj](uintptr_t off) {
+                return skg::readable(obj, off + sizeof(void*)) ? skg::field<void*>(obj, off) : nullptr;
+            }))
             return true;
         // Also check cBuilding's mpCity / layout occupant list via cCity mBuildings (+0x340) & mTurrets (+0x354).
         for (uintptr_t off : {uintptr_t(0x340), uintptr_t(0x354)}) {
@@ -497,13 +498,13 @@ static bool planner_references_object(void* ed, void* obj)
     return false;
 }
 
-void before_object_destroyed(void* obj)
+void before_object_destroyed(void* obj, uint32_t noun)
 {
     if (!obj || !mp_session_active() || !game::on_main())
         return;
     if (g_in_planner_op == 0) {
         if (void* ed = active_planner()) {
-            if (planner_references_object(ed, obj))
+            if (planner_references_object(ed, obj, noun))
                 safe_exit_planner(ed, "referenced object destroyed", true);
         }
     }

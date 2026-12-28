@@ -2125,6 +2125,23 @@ int main()
         }
         // 6. VA-P0-02 (Tribe Planner exit) and VA-P0-04 (cCommManager::ReleaseSelected safety)
         {
+            // A readable page after a small building can contain an unrelated pointer to the edited city.
+            int edited, other;
+            auto building = [&](uintptr_t off) { return off == 0x1F0u ? &edited : nullptr; };
+            auto turret = [&](uintptr_t off) { return off == 0x688u ? &edited : &other; };
+            for (uint32_t noun : {spacelogic::kHouseNoun, spacelogic::kFactoryNoun, spacelogic::kEntertainmentNoun,
+                                  spacelogic::kCityHallNoun, spacelogic::kBuildingNoun}) {
+                CHECK(pg::planner_city_owns(noun, &edited, building));
+                CHECK(!pg::planner_city_owns(noun, &edited, turret));
+            }
+            CHECK(pg::planner_city_owns(spacelogic::kTurretNoun, &edited, turret));
+            CHECK(!pg::planner_city_owns(spacelogic::kTurretNoun, &edited, building));
+            int reads = 0;
+            auto unrelated = [&](uintptr_t) { ++reads; return &edited; };
+            CHECK(!pg::planner_city_owns(spacelogic::kVehicleNoun, &edited, unrelated));
+            CHECK(!pg::planner_city_owns(0, &edited, unrelated));
+            CHECK(reads == 0);
+
             CHECK(!pg::should_exit_tribe_planner(true, 0));
             CHECK(pg::should_exit_tribe_planner(false, 0));
             CHECK(pg::should_exit_tribe_planner(true, 1));
