@@ -4319,20 +4319,9 @@ bool ours_in(const std::unordered_map<void*, game::LiveRef>& m, void* o)
     auto it = m.find(o);
     return it != m.end() && game::alive(it->second);
 }
-struct TookT {
-    void* t;
-    uintptr_t off;
-    void* p;
-    void* c;         // the citizen (p is c + 0xC0 in the selectable vector)
-    uint32_t serial; // its cGameData serial when it was taken out
-};
-struct TookDom {
-    void* herd;
-    void* animal;
-    uint32_t serial;
-};
+using TookT = tribe_logic::StrippedMember<game::LiveRef>;
 static std::vector<TookT> g_took_t;
-static std::vector<TookDom> g_took_dom;
+static std::vector<TookT> g_took_dom;
 // BUG-1522 (CIV-1's bug, BUG-1416, in Tribe): save_start runs inside the save's first write, save_end only on the next
 // frame's savestrip::tick, after that frame's network receive. A host state in between that no longer names a mirror
 // called remove_member: the mirror was out of every member vector, so tribe_holding found no tribe and the mirror was
@@ -4358,9 +4347,9 @@ static bool in_vector(void* t, uintptr_t off, void* p)
 }
 static void took_put(const TookT& t)
 {
-    void**& e = F<void**>(t.t, t.off + 4);
-    if (e < F<void**>(t.t, t.off + 8))
-        *e++ = t.p;
+    void**& e = F<void**>(t.owner.p, t.off + 4);
+    if (e < F<void**>(t.owner.p, t.off + 8))
+        *e++ = t.slot;
 }
 // a member the host removes while a save has it out of its tribe's vectors: back first (true: it was taken)
 bool took_return(void* c)
@@ -4369,8 +4358,8 @@ bool took_return(void* c)
         return false;
     bool any = false;
     for (auto it = g_took_t.begin(); it != g_took_t.end();)
-        if (it->c == c) {
-            if (game::listed(c, kCitizenNoun) && game::object_serial(c) == it->serial && !in_vector(it->t, it->off, it->p))
+        if (it->member.p == c) {
+            if (tribe_logic::took_goes_back(true, *it, game::alive, in_vector))
                 took_put(*it);
             it = g_took_t.erase(it);
             any = true;
@@ -4483,7 +4472,8 @@ static void save_start()
                 for (void** it = b; it != e; ++it) {
                     void* c = *it ? (off == kMembersOff ? *it : (uint8_t*)*it - 0xC0) : nullptr;
                     if (c && (whole || ours_in(g_ours_c, c))) {
-                        g_took_t.push_back({t, off, *it, c, game::object_serial(c)});
+                        g_took_t.push_back({{t, game::object_serial(t), kTribeNoun},
+                                            {c, game::object_serial(c), kCitizenNoun}, off, *it});
                         g_strip_now.insert(c);
                     } else
                         *w++ = *it;
@@ -4511,7 +4501,8 @@ static void save_start()
         for (void** it = b; it != e; ++it) {
             void* a = *it;
             if (a && (whole || npc::is_proxy(a) || g_strip_now.count(a))) {
-                g_took_dom.push_back({dom_h, a, game::object_serial(a)});
+                g_took_dom.push_back({{dom_h, game::object_serial(dom_h), game::kHerdNoun},
+                                      {a, game::object_serial(a), 0x18EB45Eu}, 0x40, a});
                 g_strip_now.insert(a);
             } else {
                 *w++ = a;
@@ -4557,12 +4548,12 @@ static void save_end()
         g_debug_save_kill = false;
         for (auto& t : g_took_t) {
             uint16_t id;
-            if (t.off != kMembersOff || !g_guest.mirrors.id_of(t.c, id))
+            if (t.off != kMembersOff || !g_guest.mirrors.id_of(t.member.p, id))
                 continue;
-            H->log(M, SK_INFO, "tribe: savekill: the taken mirror #%u %p removed before the save's end (tests, BUG-1522)", id, t.c);
+            H->log(M, SK_INFO, "tribe: savekill: the taken mirror #%u %p removed before the save's end (tests, BUG-1522)", id, t.member.p);
             g_test_gone.insert(id); // (the host's states skip it from now on: no new mirror binds the member again)
             g_guest.mirrors.detach(id);
-            remove_member(t.c); // (as guest_state's sweep: may change g_took_t)
+            remove_member(t.member.p); // (as guest_state's sweep: may change g_took_t)
             g_took_killed++;
             break;
         }
@@ -4572,32 +4563,24 @@ static void save_end()
         tribes = all_tribes();
     for (auto& t : g_took_t) { // back at the end of the list (the capacity is the one they left)
         if (g_took_listed_fix) {
-            bool tribe_here = std::find(tribes.begin(), tribes.end(), t.t) != tribes.end();
-            bool listed = tribe_here && game::listed(t.c, kCitizenNoun);
-            if (!tribe_logic::took_goes_back(true, tribe_here, listed, listed && game::object_serial(t.c) == t.serial,
-                                             listed && in_vector(t.t, t.off, t.p))) {
+            bool tribe_here = std::find(tribes.begin(), tribes.end(), t.owner.p) != tribes.end();
+            if (!tribe_here || !tribe_logic::took_goes_back(true, t, game::alive, in_vector)) {
                 g_took_gone++;
-                H->log(M, SK_INFO, "tribe: a member %p taken out for the save is gone or back already: not put back (BUG-1522)", t.c);
+                H->log(M, SK_INFO, "tribe: a member %p taken out for the save is gone or back already: not put back (BUG-1522)", t.member.p);
                 continue;
             }
             took_put(t);
             g_took_back++;
             continue;
         }
-        void**& e = F<void**>(t.t, t.off + 4);
-        if (game::object_alive(t.t) && e < F<void**>(t.t, t.off + 8))
-            *e++ = t.p;
+        if (game::object_alive(t.owner.p))
+            took_put(t);
     }
     for (const auto& td : g_took_dom) {
-        if (!td.herd || !td.animal || !skg::readable((const uint8_t*)td.herd + 0x40, 12))
+        if (!td.owner.p || !td.member.p || !skg::readable((const uint8_t*)td.owner.p + td.off, 12))
             continue;
-        if (!game::listed(td.animal, 0x18EB45Eu) || game::object_serial(td.animal) != td.serial)
-            continue;
-        if (in_vector(td.herd, 0x40, td.animal))
-            continue;
-        void**& e = F<void**>(td.herd, 0x44);
-        if (e < F<void**>(td.herd, 0x48))
-            *e++ = td.animal;
+        if (tribe_logic::took_goes_back(true, td, game::alive, in_vector))
+            took_put(td);
     }
     g_took_dom.clear();
     g_took_t.clear();

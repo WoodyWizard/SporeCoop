@@ -566,13 +566,29 @@ static void audit_tr()
     CHECK(theme_end(fix, false, false) == (fix ? ThemeEnd::Later : ThemeEnd::Lost));
     CHECK(theme_end(fix, true, false) == ThemeEnd::Stop);
     CHECK(theme_end(false, true, true) == ThemeEnd::Lost && theme_end(false, false, false) == ThemeEnd::Lost);
-    // BUG-1522: a taken member goes back only alive, the same object, its tribe listed, not in the vector yet
-    CHECK(!took_goes_back(fix, true, false, false, false)); // removed during the save (FAILS with --nofix)
-    CHECK(took_goes_back(fix, true, true, true, false));
-    CHECK(took_goes_back(fix, true, true, false, false) == !fix); // another citizen at that address
-    CHECK(took_goes_back(fix, false, true, true, false) == !fix); // its tribe gone
-    CHECK(took_goes_back(fix, true, true, true, true) == !fix);   // already back (put back by the removal itself)
-    CHECK(took_goes_back(false, false, false, false, true));
+    // BUG-1522: one decision for the member, selectable and domestic herd vectors.
+    struct Ref { void* p; unsigned serial; };
+    int owner, member, spatial;
+    StrippedMember<Ref> saved{{&owner, 5}, {&member, 8}, 0x354, &spatial};
+    unsigned owner_serial = 5, member_serial = 8;
+    bool duplicate = false;
+    unsigned reads = 0;
+    auto alive = [&](Ref r) { return r.serial == (r.p == &owner ? owner_serial : member_serial); };
+    auto contains = [&](void* p, uintptr_t off, void* slot) {
+        CHECK(p == &owner && off == 0x354 && slot == &spatial);
+        reads++;
+        return duplicate;
+    };
+    CHECK(took_goes_back(fix, saved, alive, contains));
+    member_serial = 0; // removed during the save (FAILS with --nofix)
+    CHECK(!took_goes_back(fix, saved, alive, contains));
+    member_serial = 9; // another citizen at that address
+    CHECK(took_goes_back(fix, saved, alive, contains) == !fix);
+    member_serial = 8;
+    duplicate = true;
+    CHECK(took_goes_back(fix, saved, alive, contains) == !fix);
+    CHECK(took_goes_back(false, saved, alive, contains));
+    CHECK(reads == (fix ? 2u : 0u));
 }
 
 static void hold_track_and_hand_side()
