@@ -662,30 +662,25 @@ static bool is_guest() { return C.sess && C.sess->role() == net::Role::Client; }
 static uint8_t my_id() { return C.sess ? C.sess->my_id() : 0; }
 static bool in_scenario() { return game::mode_id() == modes::kScenario && modes::adventure_sub_mode() != 1; }
 
-static bool is_run_leader()
-{
-    if (!connected())
-        return false;
-    if (is_host())
-        return true;
-    return g_guest_leader_fix && g_leader_id != kNoLeader && g_leader_id == my_id();
-}
-
-static bool is_run_follower()
-{
-    if (!connected() || is_host())
-        return false;
-    return !is_run_leader();
-}
+static wire::Key3 current_mission();
 
 static uint8_t run_leader_peer()
 {
-    if (is_host())
+    if (!g_guest_leader_fix)
         return 0;
-    if (g_guest_leader_fix && g_leader_id != kNoLeader)
+    if (g_leader_id != kNoLeader)
         return g_leader_id;
+    // Native play hooks can run before the host's first scenario tick.
+    if (is_host() && !g_host_election.groups.empty() && in_scenario()) {
+        const auto incumbent = g_host_election.leader_of(current_mission());
+        if (incumbent != kNoLeader)
+            return incumbent;
+    }
     return 0;
 }
+
+static bool is_run_leader() { return connected() && run_leader_peer() == my_id(); }
+static bool is_run_follower() { return connected() && run_leader_peer() != my_id(); }
 
 static bool shared_enabled() { return g_shared_fix && settings::on(settings::kAdventureShared); }
 static bool host_actors_enabled() { return shared_enabled() && g_host_actors_fix; }
@@ -700,8 +695,11 @@ static bool peer_reads_adv(uint8_t id)
     return C.sess->peer_families(id, has, f) && peer_supports(f, has);
 }
 
-static bool host_reads_adv()
+// Guests send to the host (possibly as relay). A following host talks directly to the leader.
+static bool can_send_adv()
 {
+    if (is_host())
+        return peer_reads_adv(run_leader_peer());
     if (!C.sess)
         return false;
     bool has = false;
@@ -744,7 +742,7 @@ static bool any_guest_reads_adv()
         return false;
     }
     // Elected guest leader: any other player besides host & self (relayed through host)
-    if (is_run_leader() && host_reads_adv())
+    if (is_run_leader() && can_send_adv())
         return C.sess->players().size() > 1;
     return false;
 }
@@ -1001,7 +999,7 @@ static void send_to_peer_u8(uint8_t peer, uint8_t kind, const auto& payload, boo
         send_direct(0, kind, payload, reliable);
         return;
     }
-    if (!g_guest_leader_fix || !host_reads_adv())
+    if (!g_guest_leader_fix || !can_send_adv())
         return;
     net::Writer inner;
     payload.write(inner);
@@ -1035,10 +1033,12 @@ static void broadcast_adv_u8(uint8_t kind, const auto& payload, bool reliable = 
     }
     // Elected guest leader: relay via Host; when excluding an author (`except`), send unicast to each other guest
     // so the author never receives a self-echo (BUG-1697).
-    if (g_guest_leader_fix && host_reads_adv()) {
+    if (g_guest_leader_fix && can_send_adv()) {
         if (except == 0xFF) {
             send_to_peer_u8(0xFF, kind, payload, reliable);
         } else {
+            if (except != 0 && g_visitors.welcomed.count(0))
+                send_direct(0, kind, payload, reliable);
             std::vector<uint8_t> ids;
             const auto& pls = C.sess->players();
             ids.reserve(pls.size());
@@ -1123,6 +1123,8 @@ static void send_journal_entry(uint8_t peer, const JournalEntry& e, bool broadca
     }
 }
 
+static void apply_leader_info(const ext::LeaderInfo& info);
+
 static void host_broadcast_leader_for(const wire::Key3& mission, uint8_t departed_peer = kNoLeader)
 {
     if (!is_host() || !C.sess || PeerElection::is_empty_key(mission))
@@ -1131,11 +1133,13 @@ static void host_broadcast_leader_for(const wire::Key3& mission, uint8_t departe
     uint8_t ldr = g_host_election.leader_of(mission);
     ext::LeaderInfo info{mission, ldr, (uint8_t)std::min<size_t>(members.size(), 16u), departed_peer};
     for (uint8_t pid : members) {
-        if (pid == 0)
-            g_leader_id = ldr;
-        else if (peer_reads_adv(pid))
+        if (pid != 0 && peer_reads_adv(pid))
             send_direct(pid, ext::K_LEADER_INFO, info, true);
     }
+    // Notify guests before a promoted host sends WELCOME. A host following a guest
+    // needs the same HELLO and handoff path as any other captain.
+    if (g_host_election.has_member(mission, 0) && g_leader_id != ldr)
+        apply_leader_info(info);
 }
 
 static void set_remote_time_pause(bool paused)
@@ -1256,7 +1260,7 @@ static void leader_broadcast_party_lives(uint8_t target_peer = 0xFF)
 
 static void follower_send_party_life(uint8_t op)
 {
-    if (!play_full_enabled() || !is_run_follower() || g_guest_journal.run_id == 0 || !host_reads_adv())
+    if (!play_full_enabled() || !is_run_follower() || g_guest_journal.run_id == 0 || !can_send_adv())
         return;
     ext::PartyLifeMsg msg;
     msg.hdr = {g_guest_journal.mission, g_guest_journal.run_id};
@@ -1447,7 +1451,7 @@ static void reset_adventure_state(const char* why)
 
 static void send_guest_hello(const wire::Key3& m, double now)
 {
-    if (!is_run_follower() || !shared_enabled() || !host_reads_adv())
+    if (!is_run_follower() || !shared_enabled() || !can_send_adv())
         return;
     if (!m.v[0] && !m.v[1] && !m.v[2])
         return;
@@ -1858,7 +1862,7 @@ static void send_run_prop_event(const ext::PropEvent& ev)
     if (is_run_leader() && g_host_journal.active()) {
         broadcast_adv_u8(ext::K_PROP_EVENT, ev, true);
         g_props_tx++;
-    } else if (is_run_follower() && g_guest_journal.run_id != 0 && host_reads_adv()) {
+    } else if (is_run_follower() && g_guest_journal.run_id != 0 && can_send_adv()) {
         send_to_peer_u8(run_leader_peer(), ext::K_PROP_EVENT, ev, true);
         g_props_tx++;
     }
@@ -1871,7 +1875,7 @@ static void send_run_ability_fx(const ext::AbilityFx& ev)
     if (is_run_leader() && g_host_journal.active()) {
         broadcast_adv_u8(ext::K_ABILITY_FX, ev, true);
         g_abilities_tx++;
-    } else if (is_run_follower() && g_guest_journal.run_id != 0 && host_reads_adv()) {
+    } else if (is_run_follower() && g_guest_journal.run_id != 0 && can_send_adv()) {
         send_to_peer_u8(run_leader_peer(), ext::K_ABILITY_FX, ev, true);
         g_abilities_tx++;
     }
@@ -2134,7 +2138,7 @@ static void SK_THISCALL h_CreditGoal(void* play, void* goal, void* spatial1, voi
         return;
     }
 
-    if (is_run_follower() && host_reads_adv() && g_guest_journal.run_id != 0) {
+    if (is_run_follower() && can_send_adv() && g_guest_journal.run_id != 0) {
         // Defeat goals (kind 3) of a named spatial object must pass natively on the guest so Spore does not fail the
         // mission ("You can no longer complete this goal"). Leader defeat is already authoritative via E-B / Death.
         if (should_pass_credit_natively(gd.kind, spatial1 != nullptr)) {
@@ -2230,7 +2234,7 @@ static void SK_THISCALL h_UncreditGoal(void* play, void* goal, void* spatial)
         }
         return;
     }
-    if (is_run_follower() && host_reads_adv() && g_guest_journal.run_id != 0 && leader_supports_play_full()) {
+    if (is_run_follower() && can_send_adv() && g_guest_journal.run_id != 0 && leader_supports_play_full()) {
         if (gd.kind == kGoalKindBring) {
             if (!g_kind6_holds.remove_hold(gd.act, gd.slot, my_id(), gd.required))
                 return;
@@ -3331,7 +3335,7 @@ static void SK_THISCALL h_SetState(void* play, int state)
         return;
     }
 
-    if (is_run_follower() && host_reads_adv()) {
+    if (is_run_follower() && can_send_adv()) {
         bool in_run = g_guest_journal.run_id != 0;
         bool has_outcome = g_guest_journal.outcome_applied != 0;
         bool hold = play_full_enabled()
@@ -3482,7 +3486,7 @@ static void report_local_object_death(uint32_t obj_id)
                                                     : g_host_journal.commit_death(obj_id, d);
         if (e)
             send_journal_entry(0, *e, true);
-    } else if (is_run_follower() && g_guest_journal.run_id != 0 && host_reads_adv()) {
+    } else if (is_run_follower() && g_guest_journal.run_id != 0 && can_send_adv()) {
         if (play_full_enabled() && leader_supports_play_full()) {
             ext::DeathDelta msg{{g_guest_journal.mission, g_guest_journal.run_id}, obj_id, 1};
             send_to_peer_u8(run_leader_peer(), ext::K_DEATH_DELTA, msg, true);
@@ -5412,7 +5416,7 @@ static void try_gather_follower_to_leader(double now)
 // ---------------- E-A Follower Tick (Hello + Ordered Journal Replay) ----------------
 static void guest_journal_tick(double now, void* pm, int32_t state, int32_t act)
 {
-    if (!is_run_follower() || !shared_enabled() || !host_reads_adv())
+    if (!is_run_follower() || !shared_enabled() || !can_send_adv())
         return;
     wire::Key3 m = current_mission();
     if (!m.v[0] && !m.v[1] && !m.v[2])
@@ -6113,6 +6117,68 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
     }
 }
 
+static void apply_leader_info(const ext::LeaderInfo& info)
+{
+    if (!in_scenario() || current_mission() != info.mission)
+        return;
+    bool was_leader = is_run_leader();
+    uint8_t prev_ldr = g_leader_id;
+    g_leader_id = info.leader_id;
+    g_election_member_count = info.active_count;
+    void* pm = nullptr;
+    int32_t state = -1, act = -1, completed = -1;
+    if (play_info(pm, state, act, completed)) {
+        const bool preserve_lives = play_full_enabled() && (state == 3 || state == 4);
+        if (!was_leader && is_run_leader()) {
+            // BUG-2016: preserve shared party lives and local downed/respawn state across mid-run leader handoff.
+            const PartyLivesState saved_lives = g_party_lives;
+            const GuestRespawnState saved_respawn = g_guest_respawn;
+            auto saved_holds = g_guest_journal.take_handoff_holds(info.mission, preserve_lives);
+            reset_guest_run_state(pm, true, preserve_lives);
+            host_ensure_run(pm, act >= 0 ? act : 0, state >= 0 ? state : 0);
+            if (preserve_lives) {
+                g_kind6_holds = std::move(saved_holds);
+                g_party_lives = saved_lives;
+                g_guest_respawn = saved_respawn;
+                g_guest_respawn.lives_remaining = g_party_lives.lives_remaining;
+                refresh_party_active_members();
+                if (g_guest_respawn.downed)
+                    g_party_lives.set_downed(my_id(), true);
+            }
+            host_broadcast_welcome(state >= 0 ? state : 0);
+            // The new run id must arrive before the uncredit. Drop the old
+            // leader's items before a possible party wipe seals this journal.
+            const bool departed = info.apply_departure(my_id(), g_host_journal.mission, g_visitors);
+            if (departed)
+                on_run_leave(info.departed_peer);
+            if (preserve_lives) {
+                if (!departed)
+                    leader_broadcast_party_lives();
+                if (state == 3 && g_party_lives.should_fail_mission()) {
+                    bool ool = g_party_lives.exhausted ||
+                               (g_party_lives.lives_remaining == 0 && g_party_lives.all_downed());
+                    trigger_leader_mission_fail(ool ? "out of shared lives" : "all captains downed", ool);
+                }
+            }
+            if (H)
+                H->log(M, SK_INFO, "adventure: peer %u elected as mission leader (members=%u)",
+                       my_id(), (unsigned)info.active_count);
+        } else if (was_leader && !is_run_leader()) {
+            g_host_journal.reset();
+            g_visitors.reset();
+            reset_guest_run_state(pm, true, preserve_lives);
+            send_guest_hello(info.mission, H ? H->time_seconds() : g_now);
+        } else if (is_run_follower() && prev_ldr != g_leader_id) {
+            reset_guest_run_state(pm, true, preserve_lives);
+            send_guest_hello(info.mission, H ? H->time_seconds() : g_now);
+            if (H)
+                H->log(M, SK_INFO, "adventure: follower switched to new mission leader %u", (unsigned)g_leader_id);
+        }
+    }
+    if (info.apply_departure(my_id(), g_host_journal.mission, g_visitors))
+        on_run_leave(info.departed_peer);
+}
+
 void on_message(uint8_t from, net::Reader& r)
 {
     if (!connected())
@@ -6145,64 +6211,7 @@ void on_message(uint8_t from, net::Reader& r)
         if (!is_guest() || from != 0 || !g_guest_leader_fix || !info.read(r))
             return;
         g_seen_v087_leader = true;
-        if (!in_scenario() || current_mission() != info.mission)
-            return;
-        bool was_leader = is_run_leader();
-        uint8_t prev_ldr = g_leader_id;
-        g_leader_id = info.leader_id;
-        g_election_member_count = info.active_count;
-        void* pm = nullptr;
-        int32_t state = -1, act = -1, completed = -1;
-        if (play_info(pm, state, act, completed)) {
-            const bool preserve_lives = play_full_enabled() && (state == 3 || state == 4);
-            if (!was_leader && is_run_leader()) {
-                // BUG-2016: preserve shared party lives and local downed/respawn state across mid-run leader handoff.
-                const PartyLivesState saved_lives = g_party_lives;
-                const GuestRespawnState saved_respawn = g_guest_respawn;
-                auto saved_holds = g_guest_journal.take_handoff_holds(info.mission, preserve_lives);
-                reset_guest_run_state(pm, true, preserve_lives);
-                host_ensure_run(pm, act >= 0 ? act : 0, state >= 0 ? state : 0);
-                if (preserve_lives) {
-                    g_kind6_holds = std::move(saved_holds);
-                    g_party_lives = saved_lives;
-                    g_guest_respawn = saved_respawn;
-                    g_guest_respawn.lives_remaining = g_party_lives.lives_remaining;
-                    refresh_party_active_members();
-                    if (g_guest_respawn.downed)
-                        g_party_lives.set_downed(my_id(), true);
-                }
-                host_broadcast_welcome(state >= 0 ? state : 0);
-                // The new run id must arrive before the uncredit. Drop the old
-                // leader's items before a possible party wipe seals this journal.
-                const bool departed = info.apply_departure(my_id(), g_host_journal.mission, g_visitors);
-                if (departed)
-                    on_run_leave(info.departed_peer);
-                if (preserve_lives) {
-                    if (!departed)
-                        leader_broadcast_party_lives();
-                    if (state == 3 && g_party_lives.should_fail_mission()) {
-                        bool ool = g_party_lives.exhausted ||
-                                   (g_party_lives.lives_remaining == 0 && g_party_lives.all_downed());
-                        trigger_leader_mission_fail(ool ? "out of shared lives" : "all captains downed", ool);
-                    }
-                }
-                if (H)
-                    H->log(M, SK_INFO, "adventure: guest %u elected as mission leader (members=%u)",
-                           my_id(), (unsigned)info.active_count);
-            } else if (was_leader && !is_run_leader()) {
-                g_host_journal.reset();
-                g_visitors.reset();
-                reset_guest_run_state(pm, true, preserve_lives);
-                send_guest_hello(info.mission, H ? H->time_seconds() : g_now);
-            } else if (is_run_follower() && prev_ldr != g_leader_id) {
-                reset_guest_run_state(pm, true, preserve_lives);
-                send_guest_hello(info.mission, H ? H->time_seconds() : g_now);
-                if (H)
-                    H->log(M, SK_INFO, "adventure: follower switched to new mission leader %u", (unsigned)g_leader_id);
-            }
-        }
-        if (info.apply_departure(my_id(), g_host_journal.mission, g_visitors))
-            on_run_leave(info.departed_peer);
+        apply_leader_info(info);
         return;
     }
     if (kind == ext::K_RELAY) {
@@ -6219,6 +6228,10 @@ void on_message(uint8_t from, net::Reader& r)
                 for (uint8_t pid : g_host_election.members_of(m)) {
                     if (pid != 0 && pid != from && peer_reads_adv(pid))
                         send_direct(pid, ext::K_RELAY, env, rel);
+                }
+                if (g_host_election.has_member(m, 0) && g_host_election.leader_of(m) == from) {
+                    net::Reader inner(env.payload.data(), env.payload.size());
+                    dispatch_run_message(from, env.inner_kind, inner);
                 }
             } else if (env.target_peer != 0 && env.target_peer != from && peer_reads_adv(env.target_peer) &&
                        g_host_election.has_member(m, env.target_peer)) {
@@ -6735,7 +6748,7 @@ void tick(double now)
         } else if (connected() && is_guest() && g_presence_sent_active) {
             g_presence_sent_active = false;
             g_presence_sent_mission = {};
-            if (g_guest_leader_fix && host_reads_adv()) {
+            if (g_guest_leader_fix && can_send_adv()) {
                 ext::Presence p;
                 p.active = 0u;
                 send_direct(0, ext::K_PRESENCE, p, true);
@@ -6761,12 +6774,12 @@ void tick(double now)
         wire::Key3 prev_m;
         bool had_prev = g_host_election.group_of(0, prev_m);
         if (!had_prev || prev_m != mk) {
-            g_host_election.join(0, mk);
+            g_host_election.join_mission(0, mk);
             if (had_prev && prev_m != mk)
                 host_broadcast_leader_for(prev_m, 0);
             host_broadcast_leader_for(mk);
         }
-    } else if (is_guest() && g_guest_leader_fix && host_reads_adv() && !PeerElection::is_empty_key(mk)) {
+    } else if (is_guest() && g_guest_leader_fix && can_send_adv() && !PeerElection::is_empty_key(mk)) {
         if (!g_presence_sent_active || g_presence_sent_mission != mk || g_presence_sent_invite != quick_join_open(state) ||
             (now - g_last_presence_sent) >= 5.0) {
             g_presence_sent_active = true;

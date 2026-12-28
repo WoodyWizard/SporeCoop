@@ -1190,9 +1190,8 @@ inline bool talk_bubble_target_allowed(bool is_listed_any, bool is_creature, boo
 
 // ---------------------------------------------------------------- Deterministic Leader Election (BUG-1653, BUG-1671)
 // Elects one authoritative leader per mission / draft among participating peers.
-// Lowest participating peer ID always wins: Host (id 0) wins whenever Host participates, keeping 100% existing
-// Host-authoritative behavior. When Host is outside the adventure/editor, the lowest participating Guest ID
-// (e.g. Guest 1 over Guest 2) is deterministically elected so Guest 1 <-> Guest 2 runs and editing work seamlessly.
+// Drafts always prefer the lowest ID. Missions keep their incumbent until departure,
+// so a new captain starting at Act 0 cannot replace the journal of a running adventure.
 constexpr uint8_t kNoLeader = 0xFF;
 
 struct Key3Less {
@@ -1208,11 +1207,13 @@ struct Key3Less {
 struct PeerElection {
     std::map<wire::Key3, std::set<uint8_t>, Key3Less> groups;
     std::unordered_map<uint8_t, wire::Key3> peer_group;
+    std::map<wire::Key3, uint8_t, Key3Less> incumbents;
 
     void reset()
     {
         groups.clear();
         peer_group.clear();
+        incumbents.clear();
     }
 
     static bool is_empty_key(const wire::Key3& k) { return k.v[0] == 0 && k.v[1] == 0 && k.v[2] == 0; }
@@ -1233,6 +1234,13 @@ struct PeerElection {
         return leader_of(key);
     }
 
+    void join_mission(uint8_t peer_id, const wire::Key3& key)
+    {
+        const auto leader = join(peer_id, key);
+        if (leader != kNoLeader)
+            incumbents[key] = leader;
+    }
+
     // Removes `peer_id` from whichever group it belonged to. Writes the affected key to `out_old_key` if non-null.
     bool leave(uint8_t peer_id, wire::Key3* out_old_key = nullptr)
     {
@@ -1246,8 +1254,12 @@ struct PeerElection {
         auto git = groups.find(old);
         if (git != groups.end()) {
             git->second.erase(peer_id);
-            if (git->second.empty())
+            if (git->second.empty()) {
                 groups.erase(git);
+                incumbents.erase(old);
+            } else if (auto it = incumbents.find(old); it != incumbents.end() && it->second == peer_id) {
+                it->second = *git->second.begin();
+            }
         }
         return true;
     }
@@ -1257,7 +1269,8 @@ struct PeerElection {
         auto git = groups.find(key);
         if (git == groups.end() || git->second.empty())
             return kNoLeader;
-        return *git->second.begin(); // std::set is sorted ascending: 0 (Host) < 1 < 2 < 3
+        auto it = incumbents.find(key);
+        return it != incumbents.end() ? it->second : *git->second.begin();
     }
 
     std::vector<uint8_t> members_of(const wire::Key3& key) const
@@ -1340,7 +1353,7 @@ struct RunVisitors {
             election.leave(peer, &previous);
         else {
             election.group_of(peer, previous);
-            election.join(peer, next);
+            election.join_mission(peer, next);
         }
         bool left = false;
         if (!PeerElection::is_empty_key(run)) {

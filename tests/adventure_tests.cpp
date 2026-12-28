@@ -899,6 +899,40 @@ static void test_guest_leader_mission_exit()
     CHECK(leader_visitors.welcome(2, 38) && !leader_visitors.departed.count(2));
 }
 
+static void test_host_joins_guest_run()
+{
+    printf("adventure: F9 host joins two guests in Act 2 without resetting the run\n");
+    using namespace adventure;
+    const wire::Key3 mission{{11, 22, 33}};
+    PeerElection election;
+    RunVisitors visitors;
+    visitors.presence(election, 2, mission, {});
+    visitors.presence(election, 3, mission, {});
+    HostJournal leader;
+    leader.start_run(mission, 71, 2);
+    GuestJournal existing, joining;
+    CHECK(existing.on_welcome(mission, 71, 2, 3, 0));
+    visitors.presence(election, 0, mission, {});
+    CHECK(election.leader_of(mission) == 2);
+    // A new leader starts a fresh journal from its own native act.
+    if (election.leader_of(mission) == 0)
+        leader.start_run(mission, 72, 0);
+    Kind6HoldTracker holds;
+    leader.broadcast_welcome(holds, 3, true, [&](const auto& msg) {
+        const auto& w = msg.base;
+        const bool reset = existing.on_welcome(mission, w.hdr.run_id, w.act, w.state, w.seq);
+        CHECK(!reset && existing.run_id == 71 && existing.host_act == 2);
+        CHECK(!(reset && should_guest_restart_for_new_run(3, false, 2, 1, w.act)));
+        CHECK(joining.on_welcome(mission, w.hdr.run_id, w.act, w.state, w.seq));
+        const auto action = joining.next_action(0, 3);
+        CHECK(action.kind == GuestJournal::ActionKind::JumpToAct && action.target_act == 2);
+    });
+    visitors.presence(election, 1, mission, {});
+    CHECK(election.leader_of(mission) == 2);
+    CHECK(election.leave(2) && election.leader_of(mission) == 0);
+    CHECK(election.leave(0) && election.leader_of(mission) == 1);
+}
+
 static void test_peer_election_without_host()
 {
     printf("adventure: deterministic PeerElection without Host & failover (BUG-1653)\n");
@@ -939,14 +973,14 @@ static void test_peer_election_without_host()
     CHECK(visitors.departed.empty());
     CHECK(visitors.welcomed.empty());
 
-    // Guest 2 joins first, then Guest 1 joins -> lowest peer_id (1) deterministically wins without Host
+    // Plain join is used by editor drafts, where the lowest ID still wins.
     CHECK(el.join(2, m1) == 2);
     CHECK(el.join(1, m1) == 1);
     CHECK(el.leader_of(m1) == 1);
     auto mem = el.members_of(m1);
     CHECK(mem.size() == 2 && mem[0] == 1 && mem[1] == 2);
 
-    // Host (0) joins same mission -> Host always takes priority
+    // The host takes priority in the draft.
     CHECK(el.join(0, m1) == 0);
     CHECK(el.leader_of(m1) == 0);
 
@@ -955,7 +989,7 @@ static void test_peer_election_without_host()
     CHECK(el.leave(0, &old_k) && old_k == m1);
     CHECK(el.leader_of(m1) == 1);
 
-    // Guest 1 moves to mission m2 -> Guest 2 becomes leader of m1, Guest 1 leads m2
+    // Guest 1 moves to draft m2, leaving Guest 2 in charge of m1.
     CHECK(el.join(1, m2) == 1);
     CHECK(el.leader_of(m1) == 2);
     CHECK(el.leader_of(m2) == 1);
@@ -2881,6 +2915,7 @@ int main()
     test_actor_holding_flag_and_anim_batch();
     test_replay_detector_and_goal_clamp();
     test_guest_leader_mission_exit();
+    test_host_joins_guest_run();
     test_peer_election_without_host();
     test_delta_goals_uncredit_and_deaths();
     test_guest_pause_abort_and_respawn();
