@@ -148,8 +148,63 @@ void apply_colour(uint32_t place, int ramp, uint32_t a, uint32_t b);
 std::u16string utf8_to_u16(const std::string& s);
 void record_custom_rename(uint8_t is_star, uint32_t id, const std::string& name);
 
+// ---------------- Combat & Tool-FX shared state (space_msg_combat.cpp) ----------------
+enum WorldCombatOp : uint8_t { WC_DAMAGE = 1, WC_DESTROY_CITY = 2, WC_COLONY_OP = 3, WC_PLAYER_FX = 4 };
+enum ToolFxOp : uint8_t {
+    TFX_UFO_FLAG = 1,
+    TFX_SOOTHING_SONG = 2,
+    TFX_MIND_ERASE = 3,
+    TFX_ABDUCT = 4,
+    TFX_DROP_CARGO = 5,
+    TFX_AOE_REPAIR = 6,
+    TFX_RALLY_CALL = 7,
+    TFX_STATIC_CLING = 8,
+    TFX_SUPERSIZER = 9,
+    TFX_HOLOGRAM = 10,
+    TFX_CROP_CIRCLE = 11,
+    TFX_BEAM_DOWN = 12,
+    TFX_STORE_TRADE = 13,
+};
+
+struct QueuedDestroyCity {
+    uint32_t epoch = 0;
+    uint32_t pid = 0;
+    uint32_t apol = 0;
+    uint8_t origin = 0;
+    uint8_t is_pl = 0;
+    net::Vec3 pos{};
+};
+
+using UFOSetFlag_t = void(SK_THISCALL*)(void*, uint32_t, uint8_t);
+using SoothingSong_t = void(SK_THISCALL*)(void*);
+
+extern bool g_world_combat_fix;
+extern bool g_tools_sync_fix;
+extern bool g_applying_combat;
+extern bool g_applying_tool_fx;
+extern uint32_t g_wc_rx;
+extern uint32_t g_tfx_rx;
+extern uintptr_t a_DestroyCity;
+extern uintptr_t a_CityRemoveBuilding, a_CityRemoveTurret, a_CityUpdate;
+extern uintptr_t a_NounMgrSpace, a_CityBubblesPush, a_RemoveArtifact, a_AddArtifact;
+extern UFOSetFlag_t o_UFOSetFlag;
+extern SoothingSong_t o_SoothingSong;
+extern std::vector<QueuedDestroyCity> g_pending_destroy_cities;
+extern std::unordered_map<uint8_t, uint16_t> g_partner_ufo_flags;
+extern std::unordered_map<uint8_t, std::pair<void*, uint16_t>> g_partner_ufo_flags_applied;
+extern std::unordered_map<uint8_t, double> g_aoe_repair_rx_at;
+extern std::unordered_map<uint8_t, double> g_mind_erase_rx_at;
+extern double g_rally_flag_until;
+extern uint32_t g_rally_flag_epoch;
+
+bool readable_vt(void* obj, size_t obj_bytes, size_t vt_bytes);
+void flush_active_planet_city_data(uint32_t pid);
+void clear_combatant_last_attacker(void* combat);
+void clear_city_combatant_attackers(void* city);
+
 // ---------------- Stage E3 split dispatch entry points ----------------
 void handle_events_missions_msg(uint8_t kind, uint8_t origin, net::Reader& r, double now);
 void handle_world_msg(uint8_t kind, uint8_t origin, net::Reader& r, double now);
+void handle_combat_tools_msg(uint8_t kind, uint8_t origin, net::Reader& r, double now);
 
 } // namespace spacecoop
