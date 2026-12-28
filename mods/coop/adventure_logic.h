@@ -1641,6 +1641,7 @@ struct HostJournal {
 
 struct GuestJournal {
     static constexpr size_t kMaxPending = 512;
+    static constexpr unsigned kMaxDeathAttempts = 150; // about 2.5 s at 60 active drains per second
 
     wire::Key3 mission;
     uint32_t run_id = 0;
@@ -1653,7 +1654,8 @@ struct GuestJournal {
     uint8_t outcome_applied = 0;
     std::map<uint32_t, JournalEntry> pending;
     Kind6HoldTracker shared_holds;
-    std::unordered_map<uint32_t, uint8_t> skipped_deaths; // cumulative counts from obsolete acts
+    std::unordered_map<uint32_t, uint8_t> skipped_deaths; // cumulative counts from obsolete or missing objects
+    unsigned death_attempts = 0; // only the ordered head can be retried
 
     void reset()
     {
@@ -1666,6 +1668,7 @@ struct GuestJournal {
         pending.clear();
         shared_holds.reset();
         skipped_deaths.clear();
+        death_attempts = 0;
     }
 
     Kind6HoldTracker take_handoff_holds(const wire::Key3& m, bool continuing)
@@ -1742,7 +1745,7 @@ struct GuestJournal {
                 out_entry = it->second;
                 return true;
             }
-            if (it->second.kind != EntryKind::Act)
+            if (it->second.kind != EntryKind::Act && it->second.kind != EntryKind::Death)
                 return false;
         }
     }
@@ -1778,17 +1781,28 @@ struct GuestJournal {
         return it == skipped_deaths.end() ? local : std::max(local, it->second);
     }
 
-    // Keep the entry at the head of the journal until the outside-frame job
-    // sees the right act and the object is present or already dead.
-    bool apply_death(uint32_t seq, uint32_t local_act, auto kill)
+    // Allow delayed spawns after a jump, but concurrent kills of one unique building
+    // can produce an unreachable count. Never wait for spawns after the host finishes.
+    bool apply_death(uint32_t seq, uint32_t local_act, auto kill, JournalEntry* skipped = nullptr)
     {
         auto it = pending.find(seq);
         if (it == pending.end() || seq != applied_seq + 1 || it->second.kind != EntryKind::Death ||
             it->second.act != local_act)
             return false;
         const auto run = run_id;
-        if (!kill(it->second.object_id, it->second.deaths) || run_id != run || !pending.erase(seq))
+        const auto e = it->second;
+        const bool satisfied = kill(e.object_id, e.deaths);
+        if (run_id != run || !pending.count(seq))
             return false;
+        if (!satisfied) {
+            if (host_state != 5 && host_state != 6 && ++death_attempts < kMaxDeathAttempts)
+                return false;
+            skipped_deaths[e.object_id] = death_floor(e.object_id, e.deaths);
+            if (skipped)
+                *skipped = e;
+        }
+        death_attempts = 0;
+        pending.erase(seq);
         applied_seq = seq;
         return true;
     }
@@ -1865,6 +1879,7 @@ struct GuestJournal {
                 // A guest may already have passed the act on join. Never kill its
                 // replacement in the new act. Wire death counts span the whole run.
                 skipped_deaths[e.object_id] = death_floor(e.object_id, e.deaths);
+                death_attempts = 0;
                 applied_seq = e.seq;
                 pending.erase(it);
                 return next_action(local_act, local_state);

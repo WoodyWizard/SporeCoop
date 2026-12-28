@@ -4794,8 +4794,13 @@ static void drain_adv_jobs_task(void*)
         }
         case AdvJobKind::KillBuilding:
             if (job.death_seq) {
-                if (is_run_follower() && state == 3 && act >= 0)
-                    g_guest_journal.apply_death(job.death_seq, (uint32_t)act, kill_building_by_id);
+                if (is_run_follower() && state == 3 && act >= 0) {
+                    JournalEntry skipped;
+                    g_guest_journal.apply_death(job.death_seq, (uint32_t)act, kill_building_by_id, &skipped);
+                    if (skipped.seq && H)
+                        H->log(M, SK_WARN, "adventure: skipped unresolved death seq=%u act=%u object=%u count=%u",
+                               skipped.seq, skipped.act, skipped.object_id, (unsigned)skipped.deaths);
+                }
             } else if (live) {
                 kill_building_by_id(job.obj_id, job.deaths);
             }
@@ -5467,7 +5472,7 @@ static void guest_journal_tick(double now, void* pm, int32_t state, int32_t act)
             job.run_id = g_guest_journal.run_id;
             job.death_seq = a.seq;
             queue_adv_job(std::move(job));
-            break; // No jump past this act until the native kill succeeds.
+            break; // The outside-frame drain resolves or retries this death before a jump.
         } else if (a.kind == GuestJournal::ActionKind::ApplyOutcome) {
             AdvNativeJob job;
             job.kind = AdvJobKind::ApplyOutcome;

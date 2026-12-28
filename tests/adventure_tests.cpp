@@ -2471,6 +2471,55 @@ static void test_paused_departure()
     }
 }
 
+static void test_duplicate_building_death()
+{
+    using namespace adventure;
+    using Kind = GuestJournal::ActionKind;
+    const wire::Key3 mission{{11, 22, 33}};
+    for (uint8_t state : {3, 5, 6}) {
+        HostJournal host;
+        host.start_run(mission, 91);
+        CHECK(host.commit_death_delta(42, 1));
+        CHECK(host.commit_death_delta(42, 1)); // same unique building destroyed concurrently
+        CHECK(host.commit_act(1) == HostJournal::ActResult::Committed);
+        if (state != 3)
+            CHECK(host.commit_outcome(state));
+        GuestJournal guest;
+        CHECK(guest.on_welcome(mission, 91, 1, state, host.next_seq));
+        for (const auto& entry : host.entries)
+            CHECK(guest.enqueue(entry));
+        auto kill = [](uint32_t id, uint8_t count) { return id == 42 && count <= 1; };
+        CHECK(guest.apply_death(guest.next_action(0, 3).seq, 0, kill));
+        const auto duplicate = guest.next_action(0, 3);
+        CHECK(duplicate.kind == Kind::ApplyDeath && duplicate.entry.deaths == 2);
+        // An active mission allows time to spawn. A sealed one must progress on the first miss.
+        for (int i = 0; i < (state == 3 ? 150 : 1) && guest.applied_seq == 1; ++i)
+            guest.apply_death(duplicate.seq, 0, kill);
+        CHECK(guest.applied_seq == 2 && guest.death_floor(42, 1) == 2);
+        if (state == 3) {
+            CHECK(guest.next_action(0, 3).kind == Kind::JumpToAct);
+            CHECK(guest.next_action(1, 3).kind == Kind::None && guest.applied_seq == 3);
+            CHECK(guest.enqueue(*host.commit_outcome(5)));
+            guest.host_state = 5;
+        }
+        auto end = guest.next_action(state == 3 ? 1 : 0, 3);
+        CHECK(end.kind == Kind::ApplyOutcome && end.entry.outcome_state == host.outcome);
+        CHECK(guest.pending.empty() && guest.applied_seq == host.next_seq && guest.outcome_applied == host.outcome);
+    }
+
+    // A late join must not wait to load a finished act just to look for a missing building.
+    HostJournal host;
+    host.start_run(mission, 92);
+    CHECK(host.commit_act(1) == HostJournal::ActResult::Committed);
+    CHECK(host.commit_death(42, 2));
+    CHECK(host.commit_outcome(5));
+    GuestJournal late;
+    CHECK(late.on_welcome(mission, 92, 1, 5, host.next_seq));
+    for (const auto& entry : host.entries)
+        CHECK(late.enqueue(entry));
+    CHECK(late.next_action(0, 3).kind == Kind::ApplyOutcome && late.outcome_applied == 5);
+}
+
 static void test_compact_multi_act_death()
 {
     using namespace adventure;
@@ -2693,6 +2742,7 @@ int main()
 {
     test_bring_leader_handoff();
     test_paused_departure();
+    test_duplicate_building_death();
     test_compact_multi_act_death();
     test_compact_evicted_baseline();
     test_evicted_run_prefix();
