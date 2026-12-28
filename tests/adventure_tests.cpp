@@ -1499,6 +1499,24 @@ static void test_v0882_bug1816_ga_play_design()
         CHECK(!should_gather_on_act_jump(120.0f, true, false));
         CHECK(!should_gather_on_act_jump(120.0f, false, true));
 
+        // On a platform above bare terrain, all four slots must be beside the leader, not below the deck.
+        const net::Vec3 platforms[] = {{500, 0, 0}, {0, -500, 0}, {0, 0, 500}, {180, 240, -400}};
+        for (const auto& p : platforms) {
+            net::Vec3 seats[4]{};
+            for (uint8_t i = 0; i < 4; ++i) {
+                auto& q = seats[i];
+                CHECK(act_gather_destination(p, i, q));
+                float dx = q.x - p.x, dy = q.y - p.y, dz = q.z - p.z;
+                CHECK(std::fabs((p.x * dx + p.y * dy + p.z * dz) / 500.f) < 0.001f);
+                CHECK(std::fabs(std::sqrt(dx * dx + dy * dy + dz * dz) - 2.5f) < 0.001f);
+                for (int j = 0; j < i; ++j)
+                    CHECK(std::hypot(q.x - seats[j].x, q.y - seats[j].y, q.z - seats[j].z) > 3.5f);
+            }
+        }
+        net::Vec3 invalid{};
+        CHECK(!act_gather_destination({}, 1, invalid));
+        CHECK(!act_gather_destination({0, 0, std::numeric_limits<float>::quiet_NaN()}, 1, invalid));
+
         // Quick Join local own captain key filter
         CHECK(!is_local_own_captain_key(0u));
         CHECK(!is_local_own_captain_key(0x7A001234u)); // partner captain copy

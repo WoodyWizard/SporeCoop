@@ -5327,10 +5327,9 @@ static bool gather_follower_to_leader_now(bool force)
         return false;
     if (force && (g_guest_respawn.downed || world::cinematic_playing()))
         return false;
-    float ang = (float)(my_id() & 3u) * 1.5707963f;
-    net::Vec3 dst = target;
-    dst.x += std::cos(ang) * 2.5f;
-    dst.y += std::sin(ang) * 2.5f;
+    net::Vec3 dst{};
+    if (!act_gather_destination(target, my_id(), dst))
+        return false;
     game::place(av, drive::out_of_ground(drive::on_own_ground(dst), true), game::orientation(av));
     if (C.feed) {
         C.feed(i18n::tr("Gathered to Run Leader for the new Act"));
