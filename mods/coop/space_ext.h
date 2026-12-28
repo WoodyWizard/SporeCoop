@@ -34,6 +34,7 @@
 #include "i18n.h"
 #include "net/buffer.h"
 #include "net/protocol.h"
+#include "net/session.h"
 #include "space_logic.h"
 #include "spacecoop.h"
 

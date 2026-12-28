@@ -23,6 +23,7 @@
 #include "i18n.h"
 #include "modes.h"
 #include "net/dbpf.h"
+#include "net/session.h"
 #include "net/utf8.h"
 #include "net/validate.h"
 #include "own_world.h"
