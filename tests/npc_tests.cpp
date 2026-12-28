@@ -22,6 +22,7 @@
 #include "call_guard.h"
 #include "off_main.h"
 #include "npc_logic.h"
+#include "npc_removals.h"
 #include "npc_proxy_rules.h"
 #include "max_hp_rule.h"
 #include "party_difficulty_logic.h"
@@ -40,6 +41,64 @@ static int g_fail = 0;
             g_fail++;                                                    \
         }                                                                \
     } while (0)
+
+static game::LiveRef local_npc;
+bool game::alive(const game::LiveRef& r)
+{
+    return r.p && r.p == local_npc.p && r.serial == local_npc.serial && r.noun == local_npc.noun;
+}
+
+static void test_npc_removals()
+{
+    using Task = void (*)(void*);
+    static npc_rules::RemovalQueue removals;
+    static std::vector<std::pair<Task, void*>> tasks;
+    static uint32_t epoch = 10;
+    static std::vector<uint32_t> destroyed;
+    int slot;
+    local_npc = {&slot, 1, 0x18EB45Eu};
+    auto submit = [] {
+        std::vector<game::LiveRef> updates{local_npc, local_npc};
+        removals.submit(updates, epoch, [](Task task, void* data) { tasks.emplace_back(task, data); },
+                        [](void* data) {
+                            removals.drain(data, epoch, [](game::LiveRef ref) { destroyed.push_back(ref.serial); });
+                        });
+        CHECK(updates.empty());
+    };
+    auto pump = [] {
+        auto batch = std::exchange(tasks, {});
+        for (const auto& [task, data] : batch)
+            task(data);
+    };
+    submit();
+    CHECK(destroyed.empty()); // no RemoveMember or DestroyInstance in Present
+    CHECK(tasks.size() == 1);
+    ++local_npc.serial; // pool slot recycled before the outside-frame pump
+    pump();
+    CHECK(destroyed.empty());
+    destroyed.clear();
+    submit();
+    submit();
+    CHECK(tasks.size() == 1 && removals.size() == 1);
+    pump();
+    CHECK(destroyed == std::vector<uint32_t>{2});
+    destroyed.clear();
+    submit();
+    ++epoch;
+    pump();
+    CHECK(destroyed.empty() && removals.size() == 0);
+    submit();
+    removals.clear(); // session end, then a new session in the same world
+    submit();
+    CHECK(tasks.size() == 2);
+    if (tasks.size() == 2) {
+        tasks[0].first(tasks[0].second);
+        CHECK(destroyed.empty() && removals.size() == 1);
+        tasks.erase(tasks.begin());
+    }
+    pump();
+    CHECK(destroyed == std::vector<uint32_t>{2});
+}
 
 // host_tick's pattern: NPCs come and go, a few live for good. Returns how many times an id was
 // given while a living NPC had it.
@@ -1308,6 +1367,7 @@ int main(int argc, char** argv)
     test_savestrip_rule();
     test_drive();
     test_pull_per_second();
+    test_npc_removals();
     test_ids();
     test_hits();
     test_ledger();
