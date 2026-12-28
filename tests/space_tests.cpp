@@ -748,6 +748,21 @@ static void test_fleet_leads()
     v = {peer(0, B), peer(1, A), peer(2, A)};
     auto t3 = step_leads({}, v, 0, true);
     CHECK(t3.size() == 1 && t3[0].place == A && t3[0].leader == 1 && t3[0].active());
+    // A recycled follower can take over from a legacy leader, even during
+    // grace. The old leader still receives the announcement and mirrors it.
+    auto recycled = v;
+    recycled[1].generation_capable = false;
+    recycled[2].recycled = true;
+    auto takeover = step_leads(t3, recycled, 1, true);
+    CHECK(can_forward_damage(2, 2, 1, A, takeover, recycled));
+    CHECK(local_role(false, 1, A, false, true, true, announced(takeover)).role == FleetRole::Mirror);
+    CHECK(same_announced(takeover, step_leads({}, recycled, 1, true)));
+    recycled[1].world = 0;
+    CHECK(announced(step_leads(t3, recycled, 1, true)).empty());
+    recycled[1].world = A.world;
+    recycled[2].world = B.world;
+    recycled.push_back(peer(3, A));
+    CHECK(can_forward_damage(1, 1, 3, A, step_leads(t3, recycled, 2, true), recycled));
     // the host comes back to A: no row (the host leads, 0.7.16)
     v = {peer(0, A), peer(1, A), peer(2, A)};
     CHECK(step_leads(t3, v, 1, true).empty());

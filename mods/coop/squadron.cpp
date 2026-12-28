@@ -1957,6 +1957,7 @@ static void host_leads_tick(double now)
     if (!is_host())
         return;
     auto peers = host_peers();
+    squadron_logic::fleet_damage_links(*C.sess, peers);
     // BUG-1647: allow guest fleet leadership in Space Rivals too when Host is not in that place.
     auto next = squadron_logic::step_leads(g_leads, peers, now, g_leader_fix);
     bool changed = !squadron_logic::same_announced(g_leads, next);

@@ -198,8 +198,24 @@ struct PeerPlace {
     uint32_t world = 0;
     bool has_state = false;
     bool capable = true;
+    bool generation_capable = true;
+    bool recycled = false;
     Place place() const { return has_state ? Place{mode, world} : Place{}; }
 };
+
+// A generation belongs to a surviving link, not to the replacement's new connection.
+inline void fleet_damage_links(net::Session& host, std::vector<PeerPlace>& peers)
+{
+    for (auto& p : peers) {
+        if (p.id == kHostId || !p.capable)
+            continue;
+        const auto* link = host.conn_to(p.id);
+        p.generation_capable = link && link->peer_seq32;
+        p.recycled = std::any_of(peers.begin(), peers.end(), [&](const PeerPlace& other) {
+            return other.capable && host.pose_generation(other.id, p.id) != 0;
+        });
+    }
+}
 
 inline bool in_place(const PeerPlace& p, const Place& target) { return target.valid() && p.place() == target; }
 
@@ -261,15 +277,21 @@ inline std::vector<Lead> step_leads(const std::vector<Lead>& prev, const std::ve
         it->present++;
     }
     for (auto& l : out) {
+        // Legacy guests still receive the table and can mirror a compatible
+        // leader. Without one, leave native fleets active in this place.
+        const bool needs_generation = std::any_of(peers.begin(), peers.end(), [&](const PeerPlace& p) {
+            return p.capable && p.recycled && in_place(p, l.place);
+        });
+        auto eligible = [&](const PeerPlace& p) { return p.capable && (!needs_generation || p.generation_capable); };
         const Lead* old = find_lead(prev, l.place);
         if (old && old->leader != kNoLeader) {
             const PeerPlace* ld = find_peer(peers, old->leader);
-            if (ld && ld->capable && in_place(*ld, l.place)) {
+            if (ld && eligible(*ld) && in_place(*ld, l.place)) {
                 l.leader = old->leader;
                 continue;
             }
             // Hand over immediately when the current leader enters a Space editor (no kLeaderGrace freeze).
-            if (ld && ld->capable && !ld->place().valid() && !is_editor_mode(ld->mode)) {
+            if (ld && eligible(*ld) && !ld->place().valid() && !is_editor_mode(ld->mode)) {
                 double since = old->away_since >= 0 ? old->away_since : now;
                 if (now - since < kLeaderGrace) {
                     l.leader = old->leader;
@@ -279,7 +301,7 @@ inline std::vector<Lead> step_leads(const std::vector<Lead>& prev, const std::ve
             }
         }
         for (const auto& p : peers)
-            if (p.id != kHostId && p.capable && in_place(p, l.place) && p.id < l.leader)
+            if (p.id != kHostId && eligible(p) && in_place(p, l.place) && p.id < l.leader)
                 l.leader = p.id;
     }
     std::sort(out.begin(), out.end(), [](const Lead& a, const Lead& b) {

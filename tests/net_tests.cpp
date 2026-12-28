@@ -7086,6 +7086,67 @@ struct WorldLink {
     }
 };
 
+static void test_legacy_fleet_rejoin()
+{
+    using namespace squadron_logic;
+    WorldLink link(false); // Guest 1 speaks Space 1.3 but sends only the 33-byte K_DAMAGE.
+    auto& host = link.host;
+    auto join = [&](uint8_t id, uint32_t conn, bool modern) {
+        Hello hello;
+        hello.name = "Guest" + std::to_string(conn);
+        hello.families = host.families;
+        if (!modern)
+            hello.caps &= ~CAP_SEQ32;
+        Writer w;
+        hello.write(w);
+        Connection guest;
+        guest.conn_id = conn;
+        guest.send_reliable(MSG_HELLO, w);
+        std::vector<uint8_t> packet;
+        CHECK(guest.build_packet(g_fake_ms, packet));
+        link.hnet.in.emplace_back(ep4(127, 0, 0, 1, 50000 + conn), std::move(packet));
+        host.update();
+        CHECK(host.conn_to(id) && host.conn_to(id)->peer_seq32 == modern);
+    };
+    join(2, 12, false);
+    const Place A{kSpaceMode, 0x80000011}, B{kSpaceMode, 0x80000022};
+    std::vector<PeerPlace> peers{{0, B.mode, B.world, true}, {1, A.mode, A.world, true}, {2, A.mode, A.world, true}};
+    fleet_damage_links(host, peers);
+    auto table = step_leads({}, peers, 0, true);
+    CHECK(can_forward_damage(1, 1, 2, A, table, peers));
+    RelayedDamage hit{{1, A.mode, A.world, 2, 42.f, 9, {1, 2, 3}, 17}, 100u};
+    Writer old;
+    hit.write(old, false);
+    CHECK(old.size() == 33);
+    join(3, 13, true);
+    CHECK(host.kick(2, "left"));
+    host.update();
+    join(2, 14, false);
+    CHECK(host.pose_generation(1, 2) == 1 && host.pose_generation(3, 2) == 1);
+    Reader stale(old.data.data(), old.size());
+    RelayedDamage decoded;
+    CHECK(!decoded.read(stale, &host));
+
+    // With only old guests in A the victim must keep native NPC damage.
+    fleet_damage_links(host, peers);
+    auto fallback = step_leads(table, peers, 1, true);
+    const auto role = local_role(false, 2, A, false, true, true, announced(fallback));
+    CHECK(role.role == FleetRole::None && step_role(FleetRole::Mirror, 1, A, role.role, role.leader, A).drop_mirrors);
+    // A modern guest arriving in A can echo the replacement's generation.
+    peers.push_back({3, A.mode, A.world, true});
+    fleet_damage_links(host, peers);
+    table = step_leads(table, peers, 2, true);
+    hit.leader = 3;
+    Writer fresh;
+    hit.write(fresh, true, host.pose_generation(3, 2));
+    Reader r(fresh.data.data(), fresh.size());
+    float damage = 0;
+    if (decoded.read(r, &host) && can_forward_damage(3, decoded.leader, decoded.victim, A, table, peers))
+        damage += decoded.dmg;
+    printf("legacy fleet rejoin: fallback=%u leader=%u slot 2 damage=%.0f\n", role.leader, table.front().leader, damage);
+    CHECK(damage == 42 && !can_forward_damage(1, 1, 2, A, table, peers));
+}
+
 static void test_legacy_reordered_world_offer()
 {
     for (bool reversed : {false, true}) {
@@ -8299,6 +8360,7 @@ int main(int argc, char** argv)
     static const std::pair<const char*, void (*)()> tests[] = {
         {"test_buffer", test_buffer},
         {"test_guest_leader_damage_return", test_guest_leader_damage_return},
+        {"test_legacy_fleet_rejoin", test_legacy_fleet_rejoin},
         {"test_unreliable_too_big", test_unreliable_too_big},
         {"test_unreliable_chunks", test_unreliable_chunks},
         {"test_dbpf", test_dbpf},
