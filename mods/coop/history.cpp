@@ -907,22 +907,6 @@ bool pick_philosophy(const std::string& name)
     return pick_cards(p->cards);
 }
 
-bool cycle_philosophy()
-{
-    int idx = philosophy_index_of(guest_card(kSpace));
-    int next = (idx + 1) % kPhilosophyCount;
-    return pick_cards(kPhilosophies[next].cards);
-}
-
-bool cycle_stage_card(int stage)
-{
-    if (stage < 0 || stage >= 4)
-        return false;
-    uint32_t cards[4] = {};
-    cards[stage] = next_stage_card(stage, guest_card(stage));
-    return pick_cards(cards);
-}
-
 // this game's own Cell card now (Cell_GetConsequenceTrait 0xE5C9D0 reads cCellGame +0x5190, its own diet)
 static uint32_t own_cell_card()
 {

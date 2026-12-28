@@ -188,6 +188,11 @@ inline const char* kind_of(const std::string& s)
     return "info";
 }
 
+inline bool expired(const std::string& kind, bool can_answer, double age = 0., double lifetime = 0.)
+{
+    return age > lifetime || (!can_answer && kind == "social_prompt");
+}
+
 inline double life_of(const std::string& kind)
 {
     return kind == "danger" ? 10 : kind == "vote" ? 10 : kind == "chat" ? 8 : 6;

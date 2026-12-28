@@ -21,12 +21,40 @@
 #include <vector>
 
 #include "net/buffer.h"
+#include "net/held_cmds.h"
 
 namespace civlogic {
 
 constexpr uint8_t kNoOwner = 0xFF; // not in a table / no player
 constexpr uint8_t kNpc = 0xFE;     // an NPC nation's vehicle
 constexpr uint8_t kShared = 0xFD;  // the shared capital (a city everybody may use)
+
+constexpr uint8_t kCmdOrder = 0;
+constexpr uint8_t kCmdMove = 1;
+
+// While the host settles after an editor, a live order can beat the earlier orders held for that
+// vehicle. Only accepted live commands supersede them. Replay passes no queue and stays FIFO.
+inline void accepted_vehicle_order(net::HeldCommands* pending, uint8_t from, uint32_t world, uint16_t id)
+{
+    if (!pending)
+        return;
+    std::erase_if(pending->q, [&](const net::HeldCommands::Cmd& c) {
+        if (c.from != from || c.world != world || c.bytes.size() < 3)
+            return false;
+        net::Reader r(c.bytes.data(), c.bytes.size());
+        uint8_t kind = r.u8();
+        return (kind == kCmdOrder || kind == kCmdMove) && r.u16() == id;
+    });
+}
+
+template <class FreeVehicle>
+inline bool planner_holds_order(net::Reader r, bool live, FreeVehicle&& free_vehicle)
+{
+    // A move only replaces this vehicle's route. Targeted orders can affect the edited city.
+    if (!live || r.left() < 3 || r.u8() != kCmdMove)
+        return true;
+    return !free_vehicle(r.u16());
+}
 
 // ---------------- money ----------------
 

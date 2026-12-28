@@ -34,6 +34,24 @@ constexpr uint32_t kCrt = 0x2B978C46, kCrtG = 0x40626200, kVeh = 0x24682294, kVe
 
 static auto all = [](Source) { return true; };
 
+static void test_picker_name()
+{
+    const std::vector<creations::Option> options = {
+        {{44, kCrt, kCrtG}, "Swoop"},
+        {{40, kCrt, kCrtG}, "Puff"},
+        {{39, kCrt, kCrtG}, "Swoop"},
+        {{38, kCrt, kCrtG}, "Swoop"},
+    };
+    using creations::picker_name;
+    CHECK(picker_name(options[0], options) == "[3/3] Swoop");
+    CHECK(picker_name(options[1], options) == "Puff");
+    CHECK(picker_name(options[2], options) == "[2/3] Swoop");
+    CHECK(picker_name(options[3], options) == "[1/3] Swoop");
+    CHECK(picker_name({options[0].key, "", true}, options).empty());
+    CHECK(picker_name({{32, kCrt, kCrtG}, "Swoop"}, options) == "Swoop");
+    CHECK(options[0].name == "Swoop");
+}
+
 static void test_rules()
 {
     printf("rules\n");
@@ -684,6 +702,7 @@ static void test_e1_save_line_keys_and_own_line_snapshot()
 
 int main()
 {
+    test_picker_name();
     test_rules();
     test_creations();
     test_shared();

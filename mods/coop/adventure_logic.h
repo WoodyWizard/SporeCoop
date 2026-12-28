@@ -625,6 +625,23 @@ inline bool should_gather_on_act_jump(float dist_to_leader, bool downed, bool ci
     return !downed && !cinematic && std::isfinite(dist_to_leader) && dist_to_leader > kActJumpGatherDist;
 }
 
+// Offset in the leader's tangent plane. A world XY offset can put a follower 2.5 m
+// below a raised platform, which the terrain-only ground correction cannot see.
+inline bool act_gather_destination(const net::Vec3& target, uint8_t peer, net::Vec3& dst)
+{
+    float r = std::sqrt(target.x * target.x + target.y * target.y + target.z * target.z);
+    if (!std::isfinite(r) || r < 1.f)
+        return false;
+    net::Vec3 up{target.x / r, target.y / r, target.z / r};
+    // Cross a nonparallel axis with up, then rotate odd slots by a quarter turn.
+    net::Vec3 t = std::fabs(up.y) < 0.9f ? net::Vec3{up.z, 0, -up.x} : net::Vec3{0, -up.z, up.y};
+    if (peer & 1u)
+        t = {up.y * t.z - up.z * t.y, up.z * t.x - up.x * t.z, up.x * t.y - up.y * t.x};
+    float k = ((peer & 2u) ? -2.5f : 2.5f) / std::sqrt(t.x * t.x + t.y * t.y + t.z * t.z);
+    dst = {target.x + k * t.x, target.y + k * t.y, target.z + k * t.z};
+    return true;
+}
+
 // Filters out zero and remapped remote-copy instance keys (0x7A...... partner captain, 0x7D...... host world remap)
 // when selecting a joiner's own captain key for Quick Join (BUG-1816 GD-63).
 inline bool is_local_own_captain_key(uint32_t instance)
@@ -633,6 +650,17 @@ inline bool is_local_own_captain_key(uint32_t instance)
         return false;
     uint32_t hi = instance & 0xFF000000u;
     return hi != 0x7A000000u && hi != 0x7D000000u;
+}
+
+enum class QuickJoinCaptain { Mission, Selected, Previous, Search };
+
+inline QuickJoinCaptain quick_join_captain(bool follows_host, bool explicit_choice, bool cached)
+{
+    if (follows_host)
+        return QuickJoinCaptain::Mission;
+    if (explicit_choice)
+        return QuickJoinCaptain::Selected;
+    return cached ? QuickJoinCaptain::Previous : QuickJoinCaptain::Search;
 }
 
 // P0-22: Matches cScenarioPlayMode::Unlink (EP1 0x00F1B140): Kind 6 (Bring Key to Gate) checks unordered
@@ -676,6 +704,9 @@ inline bool should_sync_vehicle_hp(float local_hp, float remote_hp)
     return std::isfinite(local_hp) && std::isfinite(remote_hp) && remote_hp > 0.f &&
            std::fabs(local_hp - remote_hp) > 0.05f;
 }
+
+// Results close Quick Join, but captains still participate in leader election for Play Again.
+inline bool quick_join_open(int32_t state) { return state != 5 && state != 6; }
 
 // Under no-MP-pause (pause_guard), GA Esc menu (state == 4) keeps live simulation running;
 // SGA-05: Hold the entire g_adv_jobs queue FIFO-intact in both Esc modes so destructive kills,
@@ -2386,6 +2417,8 @@ struct Presence {
     wire::Key3 raw_key;
     wire::Key3 mission;
     std::string title;
+
+    bool offers_invite() const { return active && raw_key.v[0] && quick_join_open(state); }
 
     void write(net::Writer& w) const
     {

@@ -5238,3 +5238,18 @@ Verified via `objdump` disassembly (`dc04aee5`, GOG 2024) and `PatchData.package
 CORRECTION (2026-12-28, astra/r2-early-tc): In retail EP1 `dc04aee5`, `0xB182E0` falls inside
 the five-byte call at `0xB182DE`. The `cGameData::IsDestroyed` getter starts at `0xB18310`
 (`8A 41 21 C3`, `mov al, byte ptr [ecx+0x21]` followed by `ret`). This verifies the flag at `+0x21`.
+## Village Planner starter pairs (2026-12-28, astra/yt-audit)
+<a id="tribe-planner-starter-pairs"></a>
+
+* CORRECTION (2026-12-28, astra/yt-audit): the fork's `SPTribeModeStrategy.cpp`
+  `FUN_00cd98e0` describes a different function at that address. In retail EP1
+  `dc04aee5`, 0xCD98E0 calls the diet tests 0xC8E9E0 / 0xC8EA00, reads the trait at
+  player +0x1100, selects an array at 0xCD99F7 and inserts missing keys into
+  `mUnlockedTools` (+0xA8 at 0xCD9A11, lookup at 0xCD9A38, insertion at 0xCD9A44).
+  The fork's `IsObjectAllowed` corresponds to retail 0xCD7070. It tests key presence.
+* Stock PROP instance `0x4553FCC0` in the EP1 data supplies three possible pairs of
+  tool kinds. Array properties `860ED457/F09EDB26/786B78CB` give 3 and 4 (Throwing
+  Spears and Wooden Horns), `848B06D8/C7568CE9/FD5B6DD5` give 2 and 6 (Stone Axes
+  and Didgeridoos), and `B382EEFD/4583FE5C/3E975C0E` give 1 and 5 (Flaming Torches
+  and Maracas). Thus a fresh save can offer kind 3 or 6 before the first hut
+  upgrade, even with no entry in the tribe's purchase history (+0x19D8).

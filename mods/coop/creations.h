@@ -11,14 +11,14 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <string>
 #include <utility>
 #include <vector>
 
+#include "net/dbpf.h"
+
 #ifndef CREATIONS_PORTABLE_ONLY
 #include <functional>
-#include <string>
-
-#include "net/dbpf.h"
 #include "net/session.h"
 #include "sporekit.h"
 #endif
@@ -130,6 +130,33 @@ inline constexpr bool should_restore_world_creature(uint32_t inst, uint32_t loca
     return true;
 }
 
+using Key = dbpf::Key;
+
+struct Option {
+    Key key;
+    std::string name;
+    bool from_host = false; // guest resolved to host/world species, not own My Creations
+};
+
+// The lobby cycles by key. Number same-name revisions from oldest to newest
+// without changing the saved name or the key sent to peers.
+inline std::string picker_name(const Option& selected, const std::vector<Option>& options)
+{
+    if (selected.from_host || selected.name.empty())
+        return selected.name;
+    int count = 0, newer = -1;
+    for (const auto& option : options) { // refresh_options lists descending instance IDs
+        if (option.name != selected.name)
+            continue;
+        if (option.key == selected.key)
+            newer = count;
+        ++count;
+    }
+    if (count < 2 || newer < 0)
+        return selected.name;
+    return "[" + std::to_string(count - newer) + "/" + std::to_string(count) + "] " + selected.name;
+}
+
 #ifndef CREATIONS_PORTABLE_ONLY
 enum Kind : uint8_t { kCreature = 0, kCell = 1, kUfo = 2, kKinds = 3 };
 // BUG-0469: every kind of model this game can be asked to build for the mod, not only a player's
@@ -145,14 +172,6 @@ constexpr uint8_t kKindLibList = 13;     // WP-Q2 (BUG-0873, creations 1.3): sha
 constexpr uint8_t kKindLibPng = 14;      // WP-Q2 (BUG-0873, creations 1.3): shared creations library PNG card transfer
 constexpr uint8_t kKindPeerSpeciesAsk = 15; // bidirectional world species ask (host <-> guest, peer <-> peer)
 constexpr uint8_t kKindPeerSpecies = 16;    // bidirectional world species bundle (host <-> guest, peer <-> peer)
-
-using Key = dbpf::Key;
-
-struct Option {
-    Key key;
-    std::string name;
-    bool from_host = false; // guest resolved to host/world species, not own My Creations
-};
 
 struct Ctx {
     net::Session* sess = nullptr;

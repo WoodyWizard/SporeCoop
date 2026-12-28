@@ -2410,7 +2410,7 @@ static void SK_THISCALL h_VehicleRemove(void* v, int refund)
         }
     }
     if (v)
-        pause_guard::before_object_destroyed(v); // BUG-2034: close live Planner if it holds v in mMovedObjects
+        pause_guard::before_object_destroyed(v, kVehicleNoun); // BUG-2034: close live Planner if it holds v in mMovedObjects
     if (is_host() && refund != 0 && !civ_rivals::active()) {
         callguard::Hold rf(g_in_host_personal_refund);
         o_VehicleRemove(v, refund);
@@ -6709,11 +6709,19 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     }
     else if (type == net::MSG_CIV_CMD && is_host()) {
         if (g_fix_cmd_hold && planner_open() && r.left()) {
-            // BUG-1690 (#1): Host City Planner pauses the Civ simulation; hold Guest unit/economy commands
-            // in g_held until Planner closes (planner syncs use g_held_planner_syncs directly).
+            // BUG-2034: an unpaused planner need not stall movement outside its moved-objects map.
+            // Keep the BUG-1690 hold for paused games, economy, attacks and vehicles in the planner.
             net::Reader peek = r;
             uint8_t cmd = peek.u8();
-            if (cmd != civlogic::kCmdSpacePlannerSync && cmd != civ_rivals_logic::kCmdPlannerSync) {
+            bool live = cmd == CMD_MOVE && pause_guard::no_mp_pause_enabled() && !world::time_paused() &&
+                        !world::save_busy() && !world::load_queued() && !world::cinematic_playing();
+            auto free_vehicle = [from](uint16_t id) {
+                HvRef x = hv_by_id(id);
+                return x && civlogic::owns(x.h->owner, from) && game::alive(game::LiveRef{x.v, x.serial, kVehicleNoun}) &&
+                       !planner_moves(x.v);
+            };
+            if (cmd != civlogic::kCmdSpacePlannerSync && cmd != civ_rivals_logic::kCmdPlannerSync &&
+                civlogic::planner_holds_order(r, live, free_vehicle)) {
                 g_held.hold(held_row(), from, r.cur(), r.left(), g_cmd_world, H->time_seconds());
                 H->log(M, SK_INFO, "civ: holding command %u of player %u while host City Planner is open (queued=%u, BUG-1804)",
                        (unsigned)cmd, (unsigned)from, (unsigned)g_held.q.q.size());
@@ -6721,7 +6729,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             }
         }
         if (!host_handle_extra_cmd(from, r))
-            host_command(from, r);
+            host_command(from, r, &g_held.q);
     }
     else if (type == net::MSG_CIV_CMD && is_guest() && from == 0 && r.left()) { // BUG-0982: the host's question
         if (r.u8() == kCmdSpecialty)

@@ -494,6 +494,7 @@ struct Dialog {
     std::vector<Win> page_rivals;
     Win rivals_title = nullptr, rivals_back = nullptr, rivals_prev = nullptr, rivals_next = nullptr, rivals_pageno = nullptr;
     Win rivals_text[kRivalsRows] = {}, rivals_button[kRivalsRows] = {};
+    history::StartingPathPicker path_picker;
     std::function<void()> rivals_action[kRivalsRows];
     std::string rivals_tip[kRivalsRows]; // BUG-1694: whole-row tooltips for both Host and Guest
     // BUG-1760: static labels & Lobby column headers refreshed on live language switch
@@ -1772,6 +1773,7 @@ static void build_dialog()
     // WP-R1 (BUG-0794): dedicated Rivals / Race page button in the lobby top bar (200 px wide so RU "Соперники >" fits on one line)
     D.rivals_btn = add_button(L, "rivals", {520, 66, 720, 98}, T("Rivals >"), [] {
         g_rivals_page = true;
+        D.path_picker = {};
         g_space_page = false;
         g_settings_page = false;
         g_dirty = true;
@@ -1806,10 +1808,10 @@ static void build_dialog()
         }
         if (A.vote_active && A.vote_active())
             return;
-        if (g_share_mode == ShareBtnMode::JoinAdventure && A.role() == 2) { // BUG-1607: guest 1-click Join Adventure in Galaxy Menu
+        if (g_share_mode == ShareBtnMode::JoinAdventure) { // join_host_adventure rechecks the live offer and mode
             std::string err;
             if (A.join_adventure_do && A.join_adventure_do(err)) {
-                set_status(T("Joining host's adventure..."), kYellow, 8);
+                set_status(T("Joining adventure..."), kYellow, 8);
                 open(false);
             } else {
                 set_status(err.empty() ? T("Cannot join adventure right now") : err,
@@ -1818,7 +1820,7 @@ static void build_dialog()
             g_dirty = true;
             return;
         }
-        if (A.role() != 1 || g_share_mode == ShareBtnMode::JoinAdventure)
+        if (A.role() != 1)
             return;
         int why = share_blocked();
         std::string planet, said;
@@ -2623,10 +2625,11 @@ static void refresh_lobby()
     std::string adv_join_title;
     bool vote_now = A.vote_active && A.vote_active();
     bool can_start = vote_now && host && A.can_start_vote_now && A.can_start_vote_now();
-    bool guest_join_adv = !vote_now && !host && A.join_adventure_offer && A.join_adventure_offer(adv_join_title);
-    show(D.share_btn, vote_now ? can_start : host || guest_join_adv);
+    bool join_adv = show_adventure_join(A.role(), vote_now,
+                                               A.join_adventure_offer && A.join_adventure_offer(adv_join_title));
+    show(D.share_btn, vote_now ? can_start : host || join_adv);
     std::string resume; // BUG-1434: a host in the galaxy menu continues the co-op world it played last
-    bool can_resume = host && share_why == 1 && A.resume && A.resume(resume);
+    bool can_resume = host && !join_adv && share_why == 1 && A.resume && A.resume(resume);
     bool show_more = false;
     if (can_resume) {
         auto worlds = A.coop_worlds ? A.coop_worlds() : std::vector<SavedWorld>{};
@@ -2693,13 +2696,13 @@ static void refresh_lobby()
     }
     if (D.share_more)
         show(D.share_more, show_more && !vote_now);
-    enable(D.share_btn, vote_now ? can_start : guest_join_adv || !share_why || can_resume);
-    g_share_mode = guest_join_adv ? ShareBtnMode::JoinAdventure
+    enable(D.share_btn, vote_now ? can_start : join_adv || !share_why || can_resume);
+    g_share_mode = join_adv ? ShareBtnMode::JoinAdventure
                    : vote_now     ? ShareBtnMode::StartNow
                    : can_resume   ? ShareBtnMode::ContinueWorld
                                   : ShareBtnMode::SendWorld;
     std::string share_cap;
-    if (guest_join_adv) {
+    if (join_adv) {
         share_cap = T("Join Adventure");
     } else if (vote_now) {
         share_cap = T("Start now");
@@ -3497,7 +3500,25 @@ static void refresh_rivals()
                            : m == modes::kTribe ? history::kTribe
                            : m == modes::kCreature ? history::kCreature
                                                    : -1;
-        if (cur_st > history::kCell) {
+        const int target = D.path_picker.stage;
+        if (target >= 0 && ((target < cur_st && !history::stage_pick_locked(target)) ||
+                            (target == history::kSpace && cur_st == history::kSpace))) {
+            // Keep all alternatives and Back on a single page. Opening the picker sends nothing.
+            static_assert(history::kPhilosophyCount + 1 <= kRivalsRows);
+            rows.clear();
+            rows.push_back({T("Choose once. This cannot be undone."), T("< Back"), [] { D.path_picker = {}; }, kGold});
+            uint32_t card = 0;
+            for (int i = 0; i < (target == history::kSpace ? history::kPhilosophyCount : 3); ++i) {
+                card = target == history::kSpace ? history::kPhilosophies[i].space_card
+                                                : history::next_stage_card(target, card);
+                rows.push_back({T(history::card_label(target, card, false), history::card_label(target, card, true)),
+                                T("Choose"), [target, card] {
+                                    if (g_rivals_page && history::can_pick_ui())
+                                        D.path_picker.click(target, card, history::pick_cards);
+                                }, kWhite});
+            }
+        } else if (cur_st > history::kCell) {
+            D.path_picker = {};
             rows.push_back({T("Starting Path (Mid-Game)"), "", nullptr, kGold});
             if (cur_st == history::kSpace) {
                 bool any_unlocked = false;
@@ -3508,8 +3529,10 @@ static void refresh_rivals()
                                     T(history::card_label(history::kSpace, sp, false),
                                       history::card_label(history::kSpace, sp, true)) +
                                     (any_unlocked ? "" : T(" (locked)"));
-                rows.push_back({label, any_unlocked ? T("Next >") : "",
-                                any_unlocked ? std::function<void()>([] { history::cycle_philosophy(); }) : nullptr,
+                rows.push_back({label, any_unlocked ? T("Change") : "",
+                                any_unlocked ? std::function<void()>([] {
+                                    D.path_picker.click(history::kSpace, 0, history::pick_cards);
+                                }) : nullptr,
                                 any_unlocked ? kWhite : kDim,
                                 any_unlocked
                                     ? T("One-time Space philosophy preset for missed prior stages (locks once chosen).")
@@ -3525,7 +3548,7 @@ static void refresh_rivals()
                                     (locked ? T(" (locked)") : "");
                 rows.push_back({label, locked ? "" : T("Change"),
                                 locked ? std::function<void()>(nullptr)
-                                       : std::function<void()>([st] { history::cycle_stage_card(st); }),
+                                       : std::function<void()>([st] { D.path_picker.click(st, 0, history::pick_cards); }),
                                 kDim,
                                 locked
                                     ? T("Locked: this stage's consequence card was already earned or picked once.")
@@ -3771,7 +3794,7 @@ static std::string tooltip_for(const std::string& name)
     if (name == "share") {
         switch (g_share_mode) {
         case ShareBtnMode::JoinAdventure:
-            return T("Launch and join the host's active Galactic Adventure");
+            return T("Join your partner's Galactic Adventure");
         case ShareBtnMode::StartNow:
             return T("Start the pending evolution or stage transition now");
         case ShareBtnMode::ContinueWorld:

@@ -724,6 +724,64 @@ static void test_friendly_fire()
     CHECK(ff_combat_step(30.f, 45.f, 10.0, 9.0, 10.5) == FfStep::Wait);
 }
 
+static void test_move_while_host_edits_city()
+{
+    net::Writer move;
+    move.u8(kCmdMove);
+    move.u16(273);
+    move.f32(4.f);
+    move.f32(-5.f);
+    move.f32(7.f);
+    move.u32(1);
+    auto held = [&](bool live, uint16_t free_id) {
+        return planner_holds_order(net::Reader(move.data.data(), move.size()), live,
+                                   [=](uint16_t id) { return id == free_id; });
+    };
+    CHECK(!held(true, 273)); // guest's free vehicle can move while host simulation runs
+    CHECK(held(true, 17));   // held by the planner, gone or another player's
+    CHECK(held(false, 273)); // legacy global pause
+    move.data[0] = kCmdOrder;
+    CHECK(held(true, 273)); // attack may target the city being edited
+    move.data[0] = 2;
+    CHECK(held(true, 273)); // purchase
+}
+
+static void test_vehicle_retarget_after_planner()
+{
+    for (uint8_t latest : {kCmdMove, kCmdOrder}) {
+        net::HeldCommands held;
+        auto queue = [&](uint8_t from, uint8_t kind, uint16_t id, uint32_t world) {
+            net::Writer w;
+            w.u8(kind);
+            w.u16(id);
+            w.data.resize(kind == kCmdMove ? 19 : 30);
+            held.push(from, w.data.data(), w.size(), world, 1.0);
+        };
+        // The host closes the planner. A fresh order executes before the three-second settle time runs out.
+        queue(2, latest, 273, 11);
+        queue(2, latest == kCmdMove ? kCmdOrder : kCmdMove, 273, 11);
+        queue(2, kCmdOrder, 17, 11);
+        queue(3, kCmdMove, 273, 11);
+        queue(2, 2, 273, 11); // buy, same byte prefix after the kind
+        queue(2, kCmdMove, 273, 12);
+        accepted_vehicle_order(nullptr, 2, 11, 273); // replay must leave later entries in the queue
+        CHECK(held.q.size() == 6);
+        accepted_vehicle_order(&held, 2, 11, 273);
+        uint8_t current = latest;
+        unsigned replayed = 0;
+        held.drain(11, 5.0, [&](const net::HeldCommands::Cmd& c) {
+            net::Reader r(c.bytes.data(), c.bytes.size());
+            uint8_t kind = r.u8();
+            if (c.from == 2 && r.u16() == 273 && (kind == kCmdOrder || kind == kCmdMove))
+                current = kind;
+            replayed++;
+        });
+        CHECK(current == latest);
+        CHECK(replayed == 3);
+        CHECK(held.dropped == 1); // the other world
+    }
+}
+
 static void test_wp3_planner_turret_sell()
 {
     printf("wp3 planner/turret/sell (BUG-1581)\n");
@@ -904,6 +962,8 @@ int main()
     test_guest_ship_editor();
     test_citizen_gestures();
     test_friendly_fire();
+    test_move_while_host_edits_city();
+    test_vehicle_retarget_after_planner();
     test_wp3_planner_turret_sell();
     test_space_planner_sync();
     // BUG-1634: Civ Together city ownership lockout detection

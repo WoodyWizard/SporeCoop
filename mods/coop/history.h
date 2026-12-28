@@ -57,7 +57,5 @@ bool stage_pick_locked(int stage);
 uint32_t guest_card(int stage);
 bool pick_cards(const uint32_t cards[4]);
 bool pick_philosophy(const std::string& name);
-bool cycle_philosophy();
-bool cycle_stage_card(int stage);
 
 } // namespace history

@@ -318,6 +318,7 @@ static uint8_t g_election_member_count = 0;                        // latest K_L
 static bool g_seen_v087_leader = false;                            // true once v0.8.7+ K_LEADER_INFO received this session
 static wire::Key3 g_presence_sent_mission;
 static bool g_presence_sent_active = false;
+static bool g_presence_sent_invite = false;
 static double g_last_presence_sent = -1e9;
 
 // Captain downed/respawn, shared party lives, Poison Blade DoT ticks, & GA time/gather state (BUG-1653, BUG-1670, BUG-1816)
@@ -1466,6 +1467,7 @@ static void on_session_end()
     g_host_election.reset();
     g_peer_invites.clear();
     g_presence_sent_active = false;
+    g_presence_sent_invite = false;
     g_presence_sent_mission = {};
     g_election_member_count = 0;
     g_seen_v087_leader = false;
@@ -1489,15 +1491,9 @@ static void host_set_local_invite(const PeerInviteInfo* src, uint8_t origin_peer
     g_host_adv.title = src->title;
     g_host_adv.have_local = has_local_adventure(src->raw_key);
     if (changed && !in_scenario() && C.feed) {
-        std::string partner = C.sess ? C.sess->name_of(origin_peer) : "Partner";
-        std::string nm = g_host_adv.title.empty() ? (is_ru() ? "Приключение" : "Adventure") : g_host_adv.title;
-        if (g_host_adv.have_local) {
-            C.feed(is_ru() ? (partner + " начал приключение \"" + nm + "\" - нажмите F9 -> Войти в приключение")
-                           : (partner + " started adventure \"" + nm + "\" - press F9 -> Join Adventure"));
-        } else {
-            C.feed(is_ru() ? (partner + " начал приключение \"" + nm + "\" - откройте его в Быстрой игре")
-                           : (partner + " started adventure \"" + nm + "\" - open the same adventure in Quick Play"));
-        }
+        std::string partner = C.sess ? C.sess->name_of(origin_peer) : i18n::tr("Partner");
+        C.feed(i18n::adventure_invite_text(true, g_host_adv.have_local, partner,
+                                           g_host_adv.title.empty() ? i18n::tr("Adventure") : g_host_adv.title));
         if (H)
             H->log(M, SK_INFO,
                    "adventure: host received guest(%u) invite raw=%08X/%08X mission=%08X/%08X title='%s' have_local=%d",
@@ -5384,10 +5380,9 @@ static bool gather_follower_to_leader_now(bool force)
         return false;
     if (force && (g_guest_respawn.downed || world::cinematic_playing()))
         return false;
-    float ang = (float)(my_id() & 3u) * 1.5707963f;
-    net::Vec3 dst = target;
-    dst.x += std::cos(ang) * 2.5f;
-    dst.y += std::sin(ang) * 2.5f;
+    net::Vec3 dst{};
+    if (!act_gather_destination(target, my_id(), dst))
+        return false;
     game::place(av, drive::out_of_ground(drive::on_own_ground(dst), true), game::orientation(av));
     if (C.feed) {
         C.feed(i18n::tr("Gathered to Run Leader for the new Act"));
@@ -5502,7 +5497,7 @@ static void host_relay_guest_invite(uint8_t origin_peer, const ext::Presence& ms
 {
     if (!is_host() || !g_quick_join_fix || !g_guest_leader_fix || !C.sess)
         return;
-    if (msg.active && msg.raw_key.v[0]) {
+    if (msg.offers_invite()) {
         PeerInviteInfo& entry = g_peer_invites[origin_peer];
         entry = {msg.raw_key, msg.mission, msg.title};
         if (!in_scenario()) {
@@ -5542,15 +5537,9 @@ static void handle_host_adv(uint8_t from, net::Reader& r)
     g_host_adv.title = msg.title;
     g_host_adv.have_local = has_local_adventure(msg.raw_key);
     if (changed && !in_scenario() && C.feed) {
-        std::string host_nm = C.sess ? C.sess->name_of(0) : "Host";
-        std::string nm = g_host_adv.title.empty() ? (is_ru() ? "Приключение" : "Adventure") : g_host_adv.title;
-        if (g_host_adv.have_local) {
-            C.feed(is_ru() ? (host_nm + " / партнёр начал приключение \"" + nm + "\" - нажмите F9 -> Войти в приключение")
-                           : (host_nm + " / partner started adventure \"" + nm + "\" - press F9 -> Join Adventure"));
-        } else {
-            C.feed(is_ru() ? (host_nm + " / партнёр начал приключение \"" + nm + "\" - откройте его в Быстрой игре")
-                           : (host_nm + " / partner started adventure \"" + nm + "\" - open the same adventure in Quick Play"));
-        }
+        // A host can relay another player's invitation.
+        C.feed(i18n::adventure_invite_text(true, g_host_adv.have_local, i18n::tr("Partner"),
+                                           g_host_adv.title.empty() ? i18n::tr("Adventure") : g_host_adv.title));
         H->log(M, SK_INFO, "adventure: received adventure invite raw=%08X/%08X mission=%08X/%08X title='%s' have_local=%d",
                g_host_adv.raw_key.v[0], g_host_adv.raw_key.v[2], g_host_adv.mission.v[0], g_host_adv.mission.v[2],
                g_host_adv.title.c_str(), (int)g_host_adv.have_local);
@@ -6547,8 +6536,8 @@ void send_invite_to(uint8_t id)
 {
     if (!g_quick_join_fix || !is_host())
         return;
-    if (in_scenario() && g_host_adv_sent.active) {
-        send_host_adv_to(id, true);
+    if (in_scenario()) {
+        send_host_adv_to(id, g_host_adv_sent.active);
         return;
     }
     if (g_guest_leader_fix && !g_peer_invites.empty() && id != 0 && peer_reads_adv(id)) {
@@ -6573,6 +6562,8 @@ bool host_invite(std::string& title, bool& can_join)
     can_join = (game::mode_id() == modes::kMenu) && g_host_adv.have_local && a_ScenarioRequestReset && a_StateManagerGet;
     return true;
 }
+
+bool own_invite_active() { return g_quick_join_fix && g_host_adv_sent.active; }
 
 std::string own_title()
 {
@@ -6602,26 +6593,31 @@ static creations::Key pick_local_captain_for_quick_join()
         creations::Key pk{n.instance, kPropType, (n.group & 0xFFFFE5FFu) | 0xE500u};
         return creations::key_known(pk);
     };
-    if (usable(g_last_own_captain))
+    const auto opt = creations::mine(creations::kCreature);
+    const auto source = quick_join_captain(creations::one_creature() || opt.from_host,
+                                           creations::explicitly_chosen(creations::kCreature), usable(g_last_own_captain));
+    // A host's creature key is profile-local. Leave the request empty to keep the mission's own captain.
+    if (source == QuickJoinCaptain::Mission)
+        return {};
+    if (source == QuickJoinCaptain::Previous)
         return normalize(g_last_own_captain);
-    if (!creations::one_creature()) {
-        creations::Key oh = creations::own_here(creations::kCreature);
-        if (usable(oh) && has_captain_prop(oh))
-            return normalize(oh);
-        creations::Option opt = creations::mine(creations::kCreature);
-        if (!opt.from_host && usable(opt.key) && has_captain_prop(opt.key))
-            return normalize(opt.key);
-        if (!creations::premades_listed(creations::kCreature)) {
-            for (const auto& o : creations::options(creations::kCreature)) {
-                if (!o.from_host && usable(o.key) && has_captain_prop(o.key))
-                    return normalize(o.key);
-            }
+    creations::Key oh = creations::own_here(creations::kCreature);
+    if (source == QuickJoinCaptain::Selected)
+        return usable(oh) ? normalize(oh) : creations::Key{};
+    if (usable(oh) && has_captain_prop(oh))
+        return normalize(oh);
+    if (usable(opt.key) && has_captain_prop(opt.key))
+        return normalize(opt.key);
+    if (!creations::premades_listed(creations::kCreature)) {
+        for (const auto& o : creations::options(creations::kCreature)) {
+            if (!o.from_host && usable(o.key) && has_captain_prop(o.key))
+                return normalize(o.key);
         }
-        if (usable(oh))
-            return normalize(oh);
-        if (!opt.from_host && usable(opt.key))
-            return normalize(opt.key);
     }
+    if (usable(oh))
+        return normalize(oh);
+    if (usable(opt.key))
+        return normalize(opt.key);
     return {};
 }
 
@@ -6726,13 +6722,13 @@ void tick(double now)
         }
     }
     if (!connected() || !in_scenario()) {
-        if (!connected() && (g_host_adv.active || g_host_adv_sent.active || g_adv_join_queued))
+        if (!connected() && (g_host_adv.active || g_host_adv_sent.raw_key.v[0] || g_adv_join_queued))
             clear_invite_state();
         if (connected() && is_host()) {
             wire::Key3 prev_m;
             if (g_host_election.leave(0, &prev_m))
                 host_broadcast_leader_for(prev_m, 0);
-            if (g_host_adv_sent.active) {
+            if (g_host_adv_sent.raw_key.v[0]) {
                 g_host_adv_sent = {};
                 host_broadcast_fallback_invite();
             }
@@ -6771,14 +6767,17 @@ void tick(double now)
             host_broadcast_leader_for(mk);
         }
     } else if (is_guest() && g_guest_leader_fix && host_reads_adv() && !PeerElection::is_empty_key(mk)) {
-        if (!g_presence_sent_active || g_presence_sent_mission != mk || (now - g_last_presence_sent) >= 5.0) {
+        if (!g_presence_sent_active || g_presence_sent_mission != mk || g_presence_sent_invite != quick_join_open(state) ||
+            (now - g_last_presence_sent) >= 5.0) {
             g_presence_sent_active = true;
+            g_presence_sent_invite = quick_join_open(state);
             g_presence_sent_mission = mk;
             g_last_presence_sent = now;
             ext::Presence p;
             p.active = 1u;
             p.state = state >= 0 ? (uint8_t)state : 0u;
-            p.raw_key = rk;
+            // Legacy hosts gate invites on the raw key, election only on active and mission.
+            p.raw_key = g_presence_sent_invite ? rk : wire::Key3{};
             p.mission = mk;
             p.title = current_adventure_title(rk);
             send_direct(0, ext::K_PRESENCE, p, true);
@@ -6788,7 +6787,12 @@ void tick(double now)
     if (is_host() && g_quick_join_fix) {
         if (g_host_adv.active)
             g_host_adv = {};
-        if (rk.v[0] && (!g_host_adv_sent.active || g_host_adv_sent.raw_key != rk || g_host_adv_sent.mission != mk)) {
+        if (!quick_join_open(state)) {
+            if (g_host_adv_sent.active) {
+                g_host_adv_sent.active = false; // keep the key to restore guest invites on exit
+                send_host_adv_to(0xFF, false);
+            }
+        } else if (rk.v[0] && (!g_host_adv_sent.active || g_host_adv_sent.raw_key != rk || g_host_adv_sent.mission != mk)) {
             g_host_adv_sent.active = true;
             g_host_adv_sent.raw_key = rk;
             g_host_adv_sent.mission = mk;

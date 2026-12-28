@@ -538,7 +538,7 @@ bool guest_space_other() { return guest_space_world_now() == host_world::SpaceWo
 // guest about the host (guest_space_other); other rows say nothing there (BUG-1063).
 static bool other_world_label(uint8_t id, const net::PlayerState& ls)
 {
-    if (ls.mode != g_mode)
+    if (!coop_ui::can_compare_worlds(g_adapter != nullptr, g_mode, ls.mode))
         return false;
     if (g_mode != modes::kSpace)
         return !same_place(ls);
@@ -940,13 +940,12 @@ static void last_problem_tick(double now)
     if (p.empty())
         return;
     std::string what = p.substr(0, p.find('\n')), zip = p.substr(p.find('\n') + 1);
+    const char* reason = i18n::tr(what.c_str());
     zip = zip.substr(zip.find_last_of("\\/") + 1);
     char b[320];
-    snprintf(b, sizeof b,
-             i18n::tr("SporeCoop: the last game %s. A report to send is ready: mods\\logs\\%s (F9, \"Report a problem\" opens the folder)"),
-             what.c_str(), zip.c_str());
+    snprintf(b, sizeof b, i18n::tr("F9 -> Report a problem. Your last game %s."), reason);
     feed(b);
-    snprintf(b, sizeof b, i18n::tr("* the last game %s: mods\\logs\\%s"), what.c_str(), zip.c_str());
+    snprintf(b, sizeof b, i18n::tr("* the last game %s: mods\\logs\\%s"), reason, zip.c_str());
     chat_log(b);
 }
 
@@ -1082,7 +1081,7 @@ static void frame_observe(double now)
         squadron::frame_start(st, clock_ok); // BUG-0378 tests: the ships as drawn, before any write of ours
     }
     diag_tick(now);
-    notify::tick(now);
+    notify::tick(now, g_mode == modes::kCreature && !world::load_queued() && g_sess.connected());
     gamefixes::frame(); // BUG-0506: once
     game::world_epoch(); // BUG-0119: sees every frame outside the creature stage
     game::stage_epoch_tick(); // BUG-0217: before any message or module tick of this frame
@@ -2496,7 +2495,7 @@ std::vector<coop_ui::PlayerRow> ui_players()
             if (it != g_remotes.end() && !it->second.buf.empty()) {
                 const auto& ls = it->second.buf.latest();
                 r.stage = hud_mode_name(ls.mode);
-                if (other_world_label(p.id, ls) && g_adapter)
+                if (other_world_label(p.id, ls))
                     r.stage += i18n::tr(", other world");
             } else
                 r.stage = "...";
@@ -2596,20 +2595,12 @@ std::string ui_world_line()
                                                                : std::string(i18n::tr("Partner"));
             }
             std::string nm = adv_title.empty() ? std::string(i18n::tr("Adventure")) : adv_title;
-            char b[256];
-            if (can_join) {
-                snprintf(b, sizeof b,
-                         i18n::tr("%s is playing adventure \"%s\" - click Join Adventure"),
-                         pname.c_str(), nm.c_str());
-                return b;
-            }
-            snprintf(b, sizeof b,
-                     i18n::tr("%s is playing adventure \"%s\" - open the same adventure in Quick Play"),
-                     pname.c_str(), nm.c_str());
-            return b;
+            return i18n::adventure_invite_text(have_invite, can_join, pname, nm);
         }
     }
     if (g_sess.role() == net::Role::Host && g_mode == modes::kScenario && g_sess.players().size() > 1) {
+        if (!adventure::own_invite_active())
+            return i18n::tr("Adventure");
         std::string nm = adventure::own_title();
         if (nm.empty())
             nm = i18n::tr("Adventure");
@@ -2622,9 +2613,8 @@ std::string ui_world_line()
     if (g_sess.role() == net::Role::Host && g_sess.players().size() > 1 && !(g_adapter && g_local))
         return i18n::tr("Load or start a game: the guests get your world automatically");
     if (g_sess.role() == net::Role::Client && g_sess.connected() && !g_adapter) {
-        if (g_mode == modes::kMenu && host_mode == modes::kSpace && g_guest_seen_space)
-            return i18n::tr("Left Space to the galaxy menu - load a Space save or ask the host to click Send my world");
-        return i18n::tr("Waiting for the host's world...");
+        const bool left_space = g_mode == modes::kMenu && host_mode == modes::kSpace && g_guest_seen_space;
+        return i18n::tr(coop_ui::guest_world_status_key(g_mode == modes::kLoad, world::load_queued(), left_space));
     }
     return "";
 }
@@ -2963,8 +2953,9 @@ void init_ui()
                             : g_mode == modes::kSpace ? creations::kUfo : creations::kCreature;
         creations::Option o = creations::mine(k);
         kind = k;
-        name = o.name;
-        own = (int)creations::options(k).size();
+        const auto options = creations::options(k);
+        name = k == creations::kUfo ? o.name : creations::picker_name(o, options);
+        own = (int)options.size();
         return true;
     };
     a.creation_premades = [] { return g_mode == modes::kCell && creations::premades_listed(creations::kCell); };
@@ -3698,6 +3689,7 @@ static void init_player_modules()
         sreport::init(H, M, rc);
     }
     social::Ctx sc;
+    sc.prompt = [](const std::string& s) { feed_kind(s, "social_prompt"); };
     sc.sess = &g_sess;
     sc.feed = feed;
     sc.notice = [](const std::string& t) { notice(t, -1); };

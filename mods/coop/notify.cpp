@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <deque>
 #include <mutex>
+#include <string_view>
 #include <vector>
 
 #include "notify_text.h"
@@ -25,6 +26,7 @@ static bool g_build_queued, g_anim_queued;
 static std::atomic<double> g_last_frame{0};
 // BUG-1023: set by shutdown (the mod's unload): a build / animate task queued before it does nothing
 static std::atomic<bool> g_closed{false};
+static std::atomic<bool> g_can_answer{false};
 static unsigned g_shown, g_failed;
 
 constexpr float kW = 560, kH = 58, kGap = 8, kMargin = 24;
@@ -179,6 +181,8 @@ static void build(void*)
     // BUG-2020: reserve extra wrap headroom so wide Cyrillic/uppercase lines never clip at the right edge
     float wrap_px = std::max(90.f, label_max - 48.f);
     for (auto& [text, given] : q) {
+        if (notify_text::expired(given, g_can_answer.load()))
+            continue;
         if (refresh_visible(text))
             continue;
         while (g_toasts.size() >= kMaxVisible) {
@@ -187,7 +191,7 @@ static void build(void*)
         }
         std::string kind = given.empty() ? kind_of(text) : given;
         char name[32];
-        snprintf(name, sizeof name, "toast_%s", kind.c_str());
+        snprintf(name, sizeof name, "toast_%s", kind == "social_prompt" ? "info" : kind.c_str());
         uint32_t font = g_font && g_font() ? g_font() : kDialogFont;
         auto lines = lines_of(text, wrap_px);
         float card_h = notify_text::card_height_px(lines.size());
@@ -265,7 +269,7 @@ static void animate(void*)
             snapped = true;
         }
         double age = now - t.t0;
-        if (age > t.life + kOut) {
+        if (notify_text::expired(t.kind, g_can_answer.load(), age, t.life + kOut)) {
             remove(t);
             g_toasts.erase(g_toasts.begin() + i);
             continue;
@@ -332,9 +336,13 @@ void show(const std::string& text, const char* kind)
             return;
         }
     }
-    if (g_recent.size() >= kMaxRecent)
-        g_recent.erase(g_recent.begin());
-    g_recent.emplace_back(text, now);
+    // A prompt may have been dismissed by a world load before the dedup window ends.
+    // Let build() refresh a still visible one or recreate it for the next encounter.
+    if (!kind || std::string_view(kind) != "social_prompt") {
+        if (g_recent.size() >= kMaxRecent)
+            g_recent.erase(g_recent.begin());
+        g_recent.emplace_back(text, now);
+    }
     g_queue.emplace_back(text, kind && notify_text::g_fix ? kind : "");
     while (g_queue.size() > kMaxVisible)
         g_queue.pop_front();
@@ -344,8 +352,9 @@ void show(const std::string& text, const char* kind)
     }
 }
 
-void tick(double now)
+void tick(double now, bool can_answer)
 {
+    g_can_answer = can_answer;
     g_last_frame = now;
     {
         std::lock_guard<std::mutex> lk(g_mu);

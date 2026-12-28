@@ -11,7 +11,8 @@
    - While guest is immune, host PvP citizen damage, hut damage, and food raid are ALL blocked (`immune_blocked >= 3`).
    - Guest can immediately buy a baby (`coop.tribe rivals baby 1`), increasing member count and spending 10 food.
 3. Phase 2 (anti-exploit + host full wipe):
-   - Guest attacks host (`hit_member 1 0 1`): breaks guest's own PvP shield early (`immune_broken >= 1`, guest immune=0).
+   - A hit without a player order cannot hurt the host or drop the guest's shield.
+   - Guest orders an attack against a host citizen. This ends the guest's own shield early.
    - Guest kills all host tribe members + chieftain (`wipe_all 1 0`).
    - Native `TRG_PRE_PopDestroyed` Game Over is blocked on host (`pop_go_blocked >= 1`), host stays in Tribe without
      input lock/Game Over caption, and guest is NOT paused by `tribe.gameover_wait`.
@@ -28,6 +29,7 @@ import time
 
 from coop_rivals_tribe import parse_assign, parse_int, rv_out, tr_out, wait_for
 from harness import num
+from play_tribe import tribe_state
 import twoinst
 from twoinst import Checks, start
 
@@ -40,6 +42,21 @@ def parse_live(text, pid):
 def parse_immune(text, pid):
     m = re.search(rf'assign pid={pid} .*?\bimmune=(-?\d+)', text)
     return int(m.group(1)) if m else -1
+
+
+def issue_attack(con, sender, rival):
+    """Use the same input hook as a right-click on a rival villager."""
+    def living(pid):
+        return next((mid for mid, m in tribe_state(con).items()
+                     if m['owner'] == pid and m['age'] > 0 and m['hp'] > 0), None)
+
+    victim = wait_for(lambda: living(rival), 5.0)
+    attacker = wait_for(lambda: living(sender), 5.0)
+    if not victim or not attacker:
+        return None
+    if 'selected=1' not in con.call(f'coop.tribe select {attacker} 1')['out']:
+        return None
+    return con.call(f'coop.tribe act 7 {victim}')['out'].strip()
 
 
 def main():
@@ -113,12 +130,19 @@ def main():
 
     # 3. Phase 2: Guest attacking host breaks guest's own shield early, then guest kills HOST members one by one
     # (1.5 s apart so each fallen member leaves cTribe +0x354 up-list and the final fall fires native 0x5C80207 PopDestroyed)
-    brk_out = (host.call('coop.tribe rivals hit_member 1 0 1').get('out') or '').strip()
-    ib_brk = parse_int(tr_out(host), 'immune_broken')
-    g_imm_after_atk = parse_immune(tr_out(host), 1)
-    print(f'  Phase 2 anti-exploit: hit_member 1->0=[{brk_out}] immune_broken={ib_brk} guest_immune={g_imm_after_atk}', flush=True)
-    ck(ib_brk >= 1 and g_imm_after_atk == 0,
-       f'attacking a rival broke shielded player own PvP immunity early (immune_broken={ib_brk}, immune={g_imm_after_atk})')
+    # A damage callback without an explicit command simulates a counterattack after respawn.
+    counter = (host.call('coop.tribe rivals hit_member 1 0 1').get('out') or '').strip()
+    hp = re.search(r'member hp ([0-9.]+) -> ([0-9.]+)', counter)
+    ck(hp is not None and float(hp[1]) > 0 and hp[1] == hp[2] and parse_immune(tr_out(host), 1) > 0,
+       f'unordered retaliation preserves both the rival HP and the guest shield ({counter})')
+
+    order = issue_attack(guest, 1, 0)
+    ck(bool(order), f'guest issues an attack order ({order})')
+    if not order:
+        return ck.result()
+    dropped = wait_for(lambda: parse_immune(tr_out(host), 1) == 0 and parse_immune(tr_out(guest), 1) == 0, 5.0)
+    ck(bool(dropped) and parse_int(tr_out(host), 'immune_broken') >= 1,
+       f'explicit guest attack order ends immunity on both peers ({order})')
 
     last_kill = ''
     for step in range(10):
@@ -154,6 +178,10 @@ def main():
     ib2_after = parse_int(tr_out(host), 'immune_blocked')
     ck(ib2_after > ib2_before,
        f'host 5-min PvP shield blocked guest attack ({hm2_out}, immune_blocked {ib2_before}->{ib2_after})')
+
+    order = issue_attack(host, 0, 1)
+    dropped = wait_for(lambda: parse_immune(tr_out(host), 0) == 0 and parse_immune(tr_out(guest), 0) == 0, 5.0)
+    ck(bool(order and dropped), f'explicit host attack order ends immunity on both peers ({order})')
 
     # 4. Phase 3 (BUG-1585): Destroying a free NPC tribe's hut MUST NOT be blocked by h_TribeGoalListener!
     # It must run cTribe_SetConquered (+0x556=1), mark the NPC conquered for the attacker, and NOT increment pop_go_blocked.

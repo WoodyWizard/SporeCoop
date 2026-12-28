@@ -35,6 +35,16 @@ static void test_pick_rival_tribe()
     CHECK(pick_rival_tribe(sites, 0.f, 0.f, 0.f, rivals::BaseDistance::Middle) == 2);
     CHECK(pick_rival_tribe(sites, 0.f, 0.f, 0.f, rivals::BaseDistance::Far) == 3);
 
+    // A fresh takeover resets the hut to tier zero, even for an advanced NPC village.
+    sites[1].population = 8;
+    sites[2].population = 6;
+    sites[3].population = 9;
+    for (auto dist : {rivals::BaseDistance::Near, rivals::BaseDistance::Middle, rivals::BaseDistance::Far})
+        CHECK(pick_rival_tribe(sites, 0.f, 0.f, 0.f, dist) == 2);
+    CHECK(match_persisted_tribe(sites, 0x200, 0.f, 0.f, 0.f) == 1);
+    sites[2].population = 7;
+    CHECK(pick_rival_tribe(sites, 0.f, 0.f, 0.f, rivals::BaseDistance::Near) == 1);
+
     sites[1].taken = true;
     sites[2].taken = true;
     sites[3].taken = true;
@@ -276,6 +286,24 @@ static void test_guest_tool_buy_routing()
     // Tribe Rivals: guest buys Flaming Torches (1, cost 25) near own hut with sufficient food
     auto g_ok = plan_tool_buy(true, 1, 1, 25.f, false, 30, true);
     CHECK(g_ok.ok && g_ok.target_owner == 1 && g_ok.food_cost == 25);
+
+    // The native tier-zero Village Planner can offer Spears or Didgeridoos before any conquest.
+    constexpr uint16_t spears_horns = (1u << 2) | (1u << 3);
+    constexpr uint16_t axes_didgeridoos = (1u << 1) | (1u << 5);
+    constexpr uint16_t torches_maracas = (1u << 0) | (1u << 4);
+    auto spears = plan_tool_buy(true, 1, 3, 25.f, false, 139, true, rival_tool_unlocked(3, 0, spears_horns));
+    CHECK(spears.ok && spears.target_owner == 1 && spears.food_cost == 25);
+    CHECK(rival_tool_unlocked(6, 0, axes_didgeridoos));
+    CHECK(!rival_tool_unlocked(3, 0, torches_maracas));
+    CHECK(!rival_tool_unlocked(6, 0, spears_horns));
+    CHECK(!rival_tool_unlocked(3, 0, 0));
+    CHECK(!rival_tool_unlocked(3, 0, (1u << 2)));
+    CHECK(!rival_tool_unlocked(3, 0, torches_maracas | spears_horns));
+    CHECK(!rival_tool_unlocked(6, 0, spears_horns | axes_didgeridoos));
+    CHECK(!rival_tool_unlocked(9, 0, spears_horns));
+    CHECK(!rival_tool_unlocked(9, 0, 0x1FF));
+    CHECK(rival_tool_unlocked(3, 1, 0) && rival_tool_unlocked(6, 1, 0) && rival_tool_unlocked(9, 1, 0));
+    CHECK(!rival_tool_unlocked(0, 1, 0) && !rival_tool_unlocked(11, 1, 0));
 
     // Tribe Rivals: guest buys Throwing Spears (3, cost 25) with insufficient food -> rejected
     auto g_poor = plan_tool_buy(true, 1, 3, 25.f, false, 20, true);
@@ -529,9 +557,20 @@ static void test_wipe_recovery_and_immunity()
     CHECK(raid_steal_amount(10, 15, false, true) == 0);
     CHECK(raid_steal_amount(10, 15, false, false) == 10);
 
-    // Attacking a rival while immune breaks own immunity early (anti-exploit)
+    // A newly respawned citizen can strike back without a player order. The hit must neither
+    // damage a rival nor end the shield. The same applies to a projectile still in flight.
+    bool protected_attacker = is_player_immune(st, 140.0);
+    CHECK(protected_attacker);
+    CHECK(decide_damage(true, 1, 0, true, false, false, protected_attacker) == DamageDecision::Block);
+    CHECK(decide_damage(true, 0, 1, true, true, false, protected_attacker) == DamageDecision::Block);
+    CHECK(decide_damage(true, 1, kNoOwner, false, false, false, protected_attacker) == DamageDecision::Passthrough);
+    CHECK(is_player_immune(st, 140.0));
+
+    // A deliberate attack order on a vulnerable rival at war drops the shield before impact.
+    CHECK(decide_host_order(true, 7, 1, 0, true, false) == OrderDecision::AllowNative);
     CHECK(break_immunity_on_attack(st, 200.0));
     CHECK(!is_player_immune(st, 200.0));
+    CHECK(decide_damage(true, 1, 0, true, false, false, is_player_immune(st, 201.0)) == DamageDecision::AllowPvp);
     CHECK(!break_immunity_on_attack(st, 200.0)); // idempotent
 
     // Immunity expiration after 300s reports immunity_changed
@@ -1080,6 +1119,14 @@ static void test_wp_d3_softlock_slot_reuse_away_baby_and_wire_bounds()
 
 int main()
 {
+    i18n::set_lang(i18n::Lang::Ru);
+    CHECK(gift_notice("A", "B", GiftKind::Food, 25) == "A подарил(а) 25 еды игроку B");
+    CHECK(gift_notice("A", "B", GiftKind::Tool, 2) == "A подарил(а) каменные топоры игроку B");
+    CHECK(wipe_notice("A", 15, "2:00").ends_with("15с (2:00)."));
+    CHECK(wipe_notice("A", 15, "").ends_with("15с."));
+    i18n::set_lang(i18n::Lang::En);
+    CHECK(gift_notice("A", "B", GiftKind::Food, 25) == "A gifted 25 food to B");
+    CHECK(wipe_notice("A", 15, "2:00").ends_with("15s (2:00)."));
     test_pick_rival_tribe();
     test_npc_relations_and_influence();
     test_stage_end_condition();

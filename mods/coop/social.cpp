@@ -3940,15 +3940,15 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 }
             }
         }
-        if (C.feed && id == g_engaged) {
+        if (C.prompt && id == g_engaged) {
             const char* kname = g_social_sync_fix ? social_logic::social_kind_name(key) : "";
             if (g_social_sync_fix && *kname) {
                 std::string msg = std::string(i18n::tr("Answer it: ")) + i18n::tr(kname);
                 if (n > 1)
                     msg += " (" + std::to_string(i + 1) + "/" + std::to_string(n) + ")";
-                C.feed(msg);
+                C.prompt(msg);
             } else if (n > 1) {
-                C.feed(std::string(i18n::tr("Answer it: ")) + std::to_string(i + 1) + "/" + std::to_string(n));
+                C.prompt(std::string(i18n::tr("Answer it: ")) + std::to_string(i + 1) + "/" + std::to_string(n));
             }
         }
         return;

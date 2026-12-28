@@ -2367,6 +2367,23 @@ int main()
         }
         // 6. VA-P0-02 (Tribe Planner exit) and VA-P0-04 (cCommManager::ReleaseSelected safety)
         {
+            // A readable page after a small building can contain an unrelated pointer to the edited city.
+            int edited, other;
+            auto building = [&](uintptr_t off) { return off == 0x1F0u ? &edited : nullptr; };
+            auto turret = [&](uintptr_t off) { return off == 0x688u ? &edited : &other; };
+            for (uint32_t noun : {spacelogic::kHouseNoun, spacelogic::kFactoryNoun, spacelogic::kEntertainmentNoun,
+                                  spacelogic::kCityHallNoun, spacelogic::kBuildingNoun}) {
+                CHECK(pg::planner_city_owns(noun, &edited, building));
+                CHECK(!pg::planner_city_owns(noun, &edited, turret));
+            }
+            CHECK(pg::planner_city_owns(spacelogic::kTurretNoun, &edited, turret));
+            CHECK(!pg::planner_city_owns(spacelogic::kTurretNoun, &edited, building));
+            int reads = 0;
+            auto unrelated = [&](uintptr_t) { ++reads; return &edited; };
+            CHECK(!pg::planner_city_owns(spacelogic::kVehicleNoun, &edited, unrelated));
+            CHECK(!pg::planner_city_owns(0, &edited, unrelated));
+            CHECK(reads == 0);
+
             CHECK(!pg::should_exit_tribe_planner(true, 0));
             CHECK(pg::should_exit_tribe_planner(false, 0));
             CHECK(pg::should_exit_tribe_planner(true, 1));
@@ -2402,6 +2419,30 @@ int main()
         void** empty_end = buf;
         CHECK(savestrip::compact_ptr_span(buf, empty_end, [](void*) { return true; }) == 0);
         CHECK(empty_end == buf);
+
+        // Identical menu modes have no world to compare, unlike two players in Creature.
+        constexpr uint32_t menu = 0x2CCD1D2u, creature = 0x1654C01u;
+        CHECK(!coop_ui::can_compare_worlds(false, menu, menu));
+        CHECK(!coop_ui::can_compare_worlds(false, 0, 0));
+        CHECK(!coop_ui::can_compare_worlds(true, creature, menu));
+        CHECK(coop_ui::can_compare_worlds(true, creature, creature));
+
+        // A partner can start Quick Play while the host is in the galaxy menu (BUG-1789).
+        for (int role : {1, 2}) {
+            CHECK(coop_ui::show_adventure_join(role, false, true));
+            CHECK(!coop_ui::show_adventure_join(role, true, true));
+            CHECK(!coop_ui::show_adventure_join(role, false, false));
+        }
+        CHECK(!coop_ui::show_adventure_join(0, false, true));
+
+        // A finished download moves to a queued and then an active load, without waiting again.
+        using coop_ui::guest_world_status_key;
+        CHECK(!strcmp(guest_world_status_key(false, false, false), "Waiting for the host's world..."));
+        CHECK(!strcmp(guest_world_status_key(false, true, false), "Loading"));
+        CHECK(!strcmp(guest_world_status_key(true, false, false), "Loading"));
+        CHECK(!strcmp(guest_world_status_key(false, true, true), "Loading"));
+        CHECK(!strcmp(guest_world_status_key(false, false, true),
+                      "Left Space to the galaxy menu - load a Space save or ask the host to click Send my world"));
 
         // Coop UI: modal occlusion and edit suppression
         CHECK(coop_ui::modal_rect_contains_point(150, 200, 100.f, 100.f, 300.f, 300.f));

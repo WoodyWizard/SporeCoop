@@ -22,6 +22,27 @@ inline bool starter_warn_host_mode_allows(uint32_t host_mode, int kind)
     return false;
 }
 
+// Both the HUD and F9 compare places only when this mode has a world.
+inline bool can_compare_worlds(bool has_adapter, uint32_t local_mode, uint32_t peer_mode)
+{
+    return has_adapter && local_mode == peer_mode;
+}
+
+inline bool show_adventure_join(int role, bool voting, bool offered)
+{
+    return (role == 1 || role == 2) && !voting && offered;
+}
+
+// Guest lobby after network progress disappears and before a stage adapter takes over.
+inline const char* guest_world_status_key(bool loading, bool load_queued, bool left_space)
+{
+    if (loading || load_queued)
+        return "Loading";
+    if (left_space)
+        return "Left Space to the galaxy menu - load a Space save or ask the host to click Send my world";
+    return "Waiting for the host's world...";
+}
+
 // Pure occlusion & focus helpers for locked F9 clicks/typing when a native Spore modal overlaps F9.
 inline bool modal_rect_contains_point(int cx, int cy, float x1, float y1, float x2, float y2)
 {

@@ -340,6 +340,10 @@ static double g_last_spawn_req = -100.0;
 static double g_last_rel_sync = -100.0;
 static double g_last_guest_rel_sync = -100.0;
 static double g_last_attack_block_notice = -100.0;
+static std::array<double, kMaxPlayers> g_next_offline_order_notice{};
+PLAYER_STATE("civ_rivals.offline_order_notice",
+             [](uint8_t id) { if (id < kMaxPlayers) g_next_offline_order_notice[id] = 0.0; },
+             [](uint8_t id) -> size_t { return id < kMaxPlayers && g_next_offline_order_notice[id] > 0.0; });
 static std::array<rivals::Relation, rivals::kRelPairs> g_last_synced_rels = {};
 static bool g_have_synced_rels = false;
 static bool g_race_ended = false;
@@ -1916,14 +1920,7 @@ static void apply_guest_perspective(bool force_sweep = false)
         // BUG-1590, BUG-1595: local-only toast via C.feed (never C.notice, which broadcasts to all peers).
         if (g_fix_civ_spec_pick && !g_spec_hint_shown && can_pick_my_specialty() && C.feed) {
             g_spec_hint_shown = true;
-            int sp = my_capital_specialty();
-            const char* sp_nm = i18n::tr(civ_specialty_name(sp), civ_specialty_name_ru(sp));
-            char nb[220];
-            snprintf(nb, sizeof nb, "%s: %s. %s",
-                     i18n::tr("Starting specialty"),
-                     sp_nm[0] ? sp_nm : i18n::tr("Unknown"),
-                     i18n::tr("Choose Military / Religious / Economic in F9 -> Rivals (before 2nd city)"));
-            C.feed(nb);
+            C.feed(specialty_hint(my_capital_specialty()));
         }
     }
 }
@@ -2093,6 +2090,7 @@ static void reset_state(bool defer_native, bool keep_draft, bool discard_native)
     g_npcrel_dirty = false;
     g_last_guest_rel_sync = -100.0;
     g_last_attack_block_notice = -100.0;
+    g_next_offline_order_notice.fill(0.0);
     g_last_synced_rels.fill(rivals::Relation::Neutral);
     g_have_synced_rels = false;
     for (int i = 0; i < kMaxPlayers; i++)
@@ -4400,9 +4398,8 @@ static void host_ensure_assignments(double now)
             return (left > 0 && left <= 64) ? (int)left : 0;
         };
         auto has_large_coastal_cand = [&]() -> bool {
-            for (const auto& bc : cands) {
-                if (g_fix_civ_rejoin_nation && g_saved_nations.is_reserved_pol(bc.pol_id))
-                    continue;
+            auto pool = g_fix_civ_rejoin_nation ? g_saved_nations.fresh_candidates("", cands, taken) : cands;
+            for (const auto& bc : pool) {
                 if (!bc.is_small && bc.is_coastal)
                     return true;
             }
@@ -4453,16 +4450,7 @@ static void host_ensure_assignments(double now)
             if (pref_h >= 0)
                 want_native = history::history_spec_to_native_city((uint8_t)(pref_h + 1));
 
-            // Exclude nations reserved for OTHER disconnected players when unreserved NPCs exist (BUG-1581)
-            std::vector<BaseCandidate> pool;
-            if (g_fix_civ_rejoin_nation) {
-                for (const auto& bc : cands)
-                    if (!g_saved_nations.is_reserved_for_other(bc.pol_id, pkey))
-                        pool.push_back(bc);
-            }
-            if (pool.empty())
-                pool = cands;
-
+            auto pool = g_fix_civ_rejoin_nation ? g_saved_nations.fresh_candidates(pkey, cands, taken) : cands;
             pick = select_base_nation(host_cap, pool, rivals::base_distance(), taken, g_fix_civ_large_start,
                                       own_tribe ? want_native : -1);
         }
@@ -5322,14 +5310,26 @@ bool block_attack_order(uint8_t actor_pid, void* target)
 
 void notify_attack_blocked(uint8_t actor_pid, void* target)
 {
-    if (!active() || !target || actor_pid != my_id() || !C.feed || !C.sess)
+    if (!active() || !target || !C.sess)
         return;
     double now = now_s();
-    if (now - g_last_attack_block_notice < 4.0)
+    int vic_pid = player_of_pol(civ::pol_of(target));
+    // Only the host can reject an order against a reserved offline capital or geyser.
+    // Its owner has no active player ID, so the guest cannot explain the rejection locally.
+    if (vic_pid < 0 && is_host()) {
+        if (const char* key = offline_order_notice(g_next_offline_order_notice, actor_pid, now)) {
+            if (actor_pid != my_id()) {
+                net::Writer w;
+                w.str8(key);
+                C.sess->send_reliable_to(actor_pid, net::MSG_NOTICE, w);
+            } else if (C.feed) {
+                C.feed(i18n::tr(key));
+            }
+        }
         return;
-    uint32_t tpol = civ::pol_of(target);
-    int vic_pid = player_of_pol(tpol);
-    if (vic_pid < 0 || vic_pid >= kMaxPlayers || vic_pid == (int)actor_pid)
+    }
+    if (actor_pid != my_id() || !C.feed || now - g_last_attack_block_notice < 4.0 ||
+        vic_pid < 0 || vic_pid >= kMaxPlayers || vic_pid == (int)actor_pid)
         return;
     rivals::Relation rel = rivals::relation(actor_pid, (uint8_t)vic_pid);
     if (rel == rivals::Relation::War)

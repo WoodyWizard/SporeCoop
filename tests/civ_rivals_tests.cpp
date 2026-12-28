@@ -7,6 +7,7 @@
 #include "civ_draft_logic.h"
 #include "civ_logic.h"
 #include "civ_rivals_logic.h"
+#include "notify_text.h"
 #include "swap_ledger.h"
 #include "lifecycle.h"
 
@@ -37,6 +38,39 @@ static void test_base_distance_selection()
     };
     assert(select_base_nation(host, tied, rivals::BaseDistance::Near) == 0x3001);
     assert(select_base_nation(host, tied, rivals::BaseDistance::Far) == 0x3002);
+}
+
+static void test_offline_order_notice()
+{
+    // After a disconnect the host alone knows that the old capital and spice geysers are protected.
+    NationMemory claims;
+    Vec3 capital{300, 200, 100};
+    claims.remember("former_guest", 0x2282, capital, kCitySpecEconomic);
+    assert(claims.is_reserved_offline_capital(0x2282, capital, true));
+    assert(geyser_hostile_takeover_blocked(2, -1, false, claims.is_reserved_pol(0x2282)));
+
+    std::array<double, kMaxPlayers> next{};
+    const char* key = offline_order_notice(next, 2, 10.0);
+    assert(key && std::string(key).find("offline") != std::string::npos);
+    assert(!offline_order_notice(next, 2, 10.0)); // remaining vehicles in the same group
+    assert(!offline_order_notice(next, 2, 13.99));
+    assert(offline_order_notice(next, 0, 11.0)); // host and other guests have separate cooldowns
+    assert(offline_order_notice(next, 1, 11.0));
+    assert(offline_order_notice(next, 2, 14.0));
+    assert(!offline_order_notice(next, 255, 15.0));
+
+    // The guest translates the host's MSG_NOTICE key in its own language.
+    net::Writer w;
+    w.str8(key);
+    net::Reader r(w.data.data(), w.data.size());
+    auto received = r.str8();
+    assert(r.ok() && received == key);
+    for (auto lang : {i18n::Lang::Ru, i18n::Lang::Hu, i18n::Lang::Es, i18n::Lang::Zh}) {
+        i18n::set_lang(lang);
+        std::string text = i18n::tr(received.c_str());
+        assert(!text.empty() && text != received);
+    }
+    i18n::set_lang(i18n::Lang::En);
 }
 
 static void test_combat_capture_and_capital_inviolability()
@@ -976,6 +1010,25 @@ static void test_rejoin_nation_memory_and_store_codec()
         {0x3010u, {-200.0f, 50.0f, 100.0f}, 1, 10, false},
     };
     assert(mem.find_reclaim("dermogen", reloaded, {}) == 0x3009u);
+
+    const auto& original = mem.by_key.begin()->first;
+    // A newcomer joining first must leave the saved capital for its returning owner, even with a new ID.
+    auto newcomer = [&](const std::vector<BaseCandidate>& candidates) {
+        auto pool = mem.fresh_candidates("new", candidates, {});
+        return select_base_nation({100.f, 200.f, 310.f}, pool, rivals::BaseDistance::Near);
+    };
+    assert(newcomer(live) == 0x2285u);
+    assert(newcomer(reloaded) == 0x3010u);
+    assert(newcomer({live.front()}) == 0u);
+    assert(newcomer({reloaded.front()}) == 0u);
+    assert(mem.find_reclaim(original, reloaded, {newcomer(reloaded)}) == 0x3009u);
+
+    // A location fallback cannot override a different owner's exact nation ID.
+    NationMemory overlap = mem;
+    overlap.remember("returning", 0x3009u, reloaded.front().cap_pos, kCitySpecEconomic);
+    assert(overlap.find_reclaim(original, reloaded, {}) == 0u);
+    assert(overlap.find_reclaim("returning", reloaded, {}) == 0x3009u);
+    assert(newcomer({reloaded.back()}) == 0x3010u);
 
     // Zero-city (eliminated) nation is not reclaimed
     std::vector<BaseCandidate> dead = {
@@ -2105,8 +2158,22 @@ static void test_pass4_ver_game_01_swap_ledger_borrow_unwind()
 
 int main()
 {
+    for (int n = 0; n < (int)i18n::Lang::Count; ++n) {
+        i18n::set_lang((i18n::Lang)n);
+        for (int sp = 0; sp <= 2; ++sp) {
+            auto hint = specialty_hint(sp);
+            auto lines = notify_text::lines_of(hint, 432.f);
+            assert(!lines.back().ends_with("..."));
+            assert(lines.front().find("F9") != std::string::npos);
+            assert(hint.find("120") != std::string::npos);
+            assert(hint.find(i18n::tr(civ_specialty_name(sp), civ_specialty_name_ru(sp))) != std::string::npos);
+        }
+    }
+    i18n::set_lang(i18n::Lang::En);
+
     test_base_distance_selection();
     test_combat_capture_and_capital_inviolability();
+    test_offline_order_notice();
     test_npc_relations_and_influence();
     test_gifts_and_stage_win();
     test_host_draft_dispatch();

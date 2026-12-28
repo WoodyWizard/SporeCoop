@@ -12,6 +12,7 @@
 
 #include "i18n.h"
 #include "net/utf8.h"
+#include "notify_text.h"
 
 static int g_fail = 0;
 
@@ -836,6 +837,72 @@ void test_space_hud_5_lang_coverage()
     }
 }
 
+// SporeKit supplies the English reason separately from the localized toast and chat templates.
+void test_previous_game_reasons()
+{
+    const char* const reasons[] = {
+        "crashed", "stopped responding", "stopped with an error message", "kept faulting",
+        "could not start", "closed right after an error", "closed with an error code",
+    };
+    for (const char* reason : reasons) {
+        for (auto lang : kAllLangs) {
+            const char* translated = i18n::tr_lang(lang, reason);
+            CHECK(translated && *translated);
+            CHECK((std::strcmp(translated, reason) == 0) == (lang == i18n::Lang::En));
+        }
+    }
+}
+
+void test_loading_silence()
+{
+    auto saved = i18n::lang();
+    for (auto lang : kAllLangs) {
+        i18n::set_lang(lang);
+        CHECK(std::strcmp(i18n::peer_silence_text(false), i18n::peer_silence_text(true)) != 0);
+        CHECK(std::strcmp(i18n::peer_silence_text(false), i18n::tr(" is not responding (game minimized or frozen?)")) == 0);
+    }
+    i18n::set_lang(i18n::Lang::Ru);
+    CHECK(std::strstr(i18n::peer_silence_text(true), "загруз") != nullptr);
+    i18n::set_lang(saved);
+}
+
+void test_adventure_invite()
+{
+    auto saved = i18n::lang();
+    for (auto lang : kAllLangs) {
+        i18n::set_lang(lang);
+        std::string player(45, 'W'), title(180, 'W');
+        std::string invite = i18n::adventure_invite_text(true, true, player, title);
+        auto lines = notify_text::lines_of(invite, 432.f);
+        CHECK(lines.front().find(i18n::tr("Join Adventure")) != std::string::npos);
+        CHECK(invite.ends_with(player));
+        CHECK(i18n::adventure_invite_text(true, false, player, title).starts_with(i18n::tr("Quick Play")));
+        CHECK(i18n::adventure_invite_text(false, false, player, title).find(title) == std::string::npos);
+    }
+    i18n::set_lang(saved);
+}
+
+void test_previous_game_toast()
+{
+    // Render the actual report notification at the panel width from notify::show.
+    int found = 0;
+    for (const auto& e : i18n::strings()) {
+        if (!std::strstr(e.en, "last game %s") || !std::strstr(e.en, "F9"))
+            continue;
+        ++found;
+        for (auto lang : kAllLangs) {
+            char text[320];
+            std::snprintf(text, sizeof text, i18n::tr_lang(lang, e.en), i18n::tr_lang(lang, "crashed"),
+                          "SporeCoop-report-20261228-201500.zip");
+            auto lines = notify_text::lines_of(text, 560.f - 80.f - 48.f);
+            CHECK(lines.front().starts_with("F9"));
+            CHECK(!lines.back().ends_with("..."));
+            CHECK(!std::strstr(text, "mods"));
+        }
+    }
+    CHECK(found == 1);
+}
+
 } // namespace
 
 int main()
@@ -847,6 +914,10 @@ int main()
     test_redact_ip_error_exhaustive();
     test_utf8_exhaustive();
     test_space_hud_5_lang_coverage();
+    test_previous_game_reasons();
+    test_loading_silence();
+    test_adventure_invite();
+    test_previous_game_toast();
 
     std::printf(g_fail ? "FAILED (%d)\n" : "ALL OK\n", g_fail);
     return g_fail ? 1 : 0;

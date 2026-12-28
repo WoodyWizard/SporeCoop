@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "i18n.h"
 #include "net/buffer.h"
 #include "rivals_logic.h"
 
@@ -35,6 +36,7 @@ struct TribeSite {
     bool taken = false;
     bool has_live_hut = true;
     float hut_hp = 100.0f;
+    int population = 0;
 };
 
 inline bool is_eligible_rival_tribe(const TribeSite& s)
@@ -83,6 +85,8 @@ inline int64_t dist_key_mm(float d)
     return (int64_t)std::llround(c * 1000.0);
 }
 
+inline int tribe_pop_cap(uint32_t hut_tier);
+
 // Picks an available NPC cTribe site at the requested base distance from the host's village.
 // Returns index into `sites`, or -1 if no eligible NPC tribe exists.
 inline int pick_rival_tribe(const std::vector<TribeSite>& sites, float host_x, float host_y, float host_z,
@@ -103,6 +107,14 @@ inline int pick_rival_tribe(const std::vector<TribeSite>& sites, float host_x, f
     }
     if (cands.empty())
         return -1;
+    // Only fresh assignments reset the hut. Preserve distance ordering among villages
+    // that fit the new cap, and keep the old fallback if no such village exists.
+    auto fits = [&](const Cand& c) {
+        int pop = sites[c.idx].population;
+        return pop > 0 && pop <= tribe_pop_cap(0);
+    };
+    if (std::any_of(cands.begin(), cands.end(), fits))
+        std::erase_if(cands, [&](const Cand& c) { return !fits(c); });
     std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
         if (a.dq != b.dq)
             return a.dq < b.dq;
@@ -674,13 +686,13 @@ inline int32_t raid_steal_amount(int32_t avail_food, int32_t want_amount, bool v
 
 enum class DamageDecision : uint8_t {
     Passthrough = 0, // not rivals, or NPC target, or self
-    Block = 1,       // player-vs-player while Neutral, Allied, or victim has wipe PvP immunity
+    Block = 1,       // player-vs-player while Neutral, Allied, or either player has wipe PvP immunity
     AllowPvp = 2,    // player-vs-player at War (member or extra tool hut)
     ClampMainHut = 3 // main village hut of any player tribe: clamp HP above floor, never conquer
 };
 
 inline DamageDecision decide_damage(bool rivals_active, uint8_t att_owner, uint8_t vic_owner, bool at_war,
-                                    bool is_main_hut, bool vic_immune = false)
+                                    bool is_main_hut, bool vic_immune = false, bool att_immune = false)
 {
     if (!rivals_active)
         return DamageDecision::Passthrough;
@@ -689,7 +701,9 @@ inline DamageDecision decide_damage(bool rivals_active, uint8_t att_owner, uint8
     if (rivals::valid_player(att_owner)) {
         if (att_owner == vic_owner)
             return DamageDecision::Passthrough;
-        if (!at_war || vic_immune)
+        // Explicit orders already ended the attacker's shield. A damage callback alone
+        // can be an automatic counterattack or a delayed hit from before the wipe.
+        if (!at_war || vic_immune || att_immune)
             return DamageDecision::Block;
         return is_main_hut ? DamageDecision::ClampMainHut : DamageDecision::AllowPvp;
     }
@@ -775,6 +789,25 @@ inline OrderDecision decide_host_order(bool rivals_active, int action, uint8_t s
 }
 
 // ---------------- BUG-1554 & BUG-1777 (TRIBE-08): Guest tool/hut purchase routing & food cost ----------------
+// The Village Planner on a fresh save offers one weapon/instrument pair. Check the host's
+// map for a unique complete pair so individual or ambiguous host rewards cannot grant a rack.
+// See docs/re/tribe.md#tribe-planner-starter-pairs.
+inline bool rival_tool_unlocked(int type, uint32_t tier, uint16_t planner)
+{
+    if (type < kMinToolKind || type > kMaxToolKind)
+        return false;
+    if (tier >= 1u || type == 1 || type == 2 || type == 4 || type == 5 || type == 7 || type == 8)
+        return true;
+    constexpr uint16_t spears_horns = (1u << 2) | (1u << 3);
+    constexpr uint16_t axes_didgeridoos = (1u << 1) | (1u << 5);
+    constexpr uint16_t torches_maracas = (1u << 0) | (1u << 4);
+    bool spears = (planner & spears_horns) == spears_horns;
+    bool didgeridoos = (planner & axes_didgeridoos) == axes_didgeridoos;
+    if (spears == didgeridoos || (planner & torches_maracas) == torches_maracas)
+        return false;
+    return type == (spears ? 3 : 6);
+}
+
 // Verified stock Spore costs: weapons (1..3) and instruments (4..6) cost 25 food; gathering/fishing/healing (7..9) cost 20 food.
 inline int32_t tool_buy_cost(int tool_type, bool replacing)
 {
@@ -1165,6 +1198,21 @@ inline const char* tribe_tool_name(int kind)
     case 9: return "Healing Rods";
     default: return "Tribe Tool";
     }
+}
+
+inline std::string gift_notice(const std::string& from, const std::string& to, GiftKind kind, int value)
+{
+    std::string item = kind == GiftKind::Food ? std::to_string(value) + " " + i18n::tr("food")
+                                              : i18n::tr(tribe_tool_name(value));
+    char msg[256];
+    std::snprintf(msg, sizeof msg, i18n::tr("%s gifted %s to %s"), from.c_str(), item.c_str(), to.c_str());
+    return msg;
+}
+
+inline std::string wipe_notice(const std::string& name, int delay, const std::string& shield)
+{
+    return name + i18n::tr("'s tribe was wiped out! Respawning in ") +
+           std::to_string(delay) + i18n::tr("s") + (shield.empty() ? "." : " (" + shield + ").");
 }
 
 inline std::vector<rivals::Draft::Item> build_tribe_draft_items(uint32_t winner_tools_mask)

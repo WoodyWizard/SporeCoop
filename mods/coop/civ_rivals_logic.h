@@ -271,7 +271,7 @@ struct NationMemory {
         uint32_t best_pol = 0;
         float best_d = kCapitalMatchRadius;
         for (const auto& c : live_civs) {
-            if (!c.pol_id || c.city_count <= 0 || is_taken(c.pol_id))
+            if (!c.pol_id || c.city_count <= 0 || is_taken(c.pol_id) || is_reserved_for_other(c.pol_id, key))
                 continue;
             float d = dist3(c.cap_pos, sv.cap_pos);
             if (d <= best_d) {
@@ -291,6 +291,22 @@ struct NationMemory {
             if (sv.pol_id == pol_id && k != requester_key)
                 return true;
         return false;
+    }
+
+    std::vector<BaseCandidate> fresh_candidates(const std::string& key,
+                                                const std::vector<BaseCandidate>& live_civs,
+                                                const std::vector<uint32_t>& taken) const
+    {
+        // Apply the same ID and capital matching as a rejoin, regardless of roster order.
+        // Leave an empty pool empty so the host can spawn a new site.
+        auto pool = live_civs;
+        for (const auto& [owner, saved] : by_key) {
+            if (owner == "host" || owner == key || std::find(taken.begin(), taken.end(), saved.pol_id) != taken.end())
+                continue;
+            if (uint32_t pol = find_reclaim(owner, live_civs, taken))
+                std::erase_if(pool, [pol](const BaseCandidate& c) { return c.pol_id == pol; });
+        }
+        return pool;
     }
 
     // True if ANY remembered player owns `pol_id` (keeps NPC AI paused during brief disconnects).
@@ -529,6 +545,16 @@ inline bool geyser_hostile_takeover_blocked(int attacker_pid, int owner_pid, boo
         attacker_pid != owner_pid)
         return !at_war;
     return false;
+}
+
+// Only called for blocked orders against offline rivals. A group issues one command per vehicle.
+// Send the English key so the receiver uses its own language in handle_notice_message.
+inline const char* offline_order_notice(std::array<double, kMaxPlayers>& next, uint8_t actor, double now)
+{
+    if (actor >= kMaxPlayers || now < next[actor])
+        return nullptr;
+    next[actor] = now + 4.0;
+    return "Order blocked. This player's capital and spice geysers are protected while they are offline.";
 }
 
 // CommRelPanel slot safety (EP1 AssignFreeCommRelPanel 0x00E06610 / AssignCommRelPanel 0x00E064D0):
@@ -1799,6 +1825,15 @@ inline int parse_civ_specialty_arg(const char* s)
 }
 
 constexpr double kStartingSpecPickWindow = 120.0; // GD-37: 120 s window after nation assignment/takeover
+
+inline std::string specialty_hint(int sp)
+{
+    const char* sp_nm = i18n::tr(civ_specialty_name(sp), civ_specialty_name_ru(sp));
+    char nb[256];
+    std::snprintf(nb, sizeof nb, i18n::tr("F9 -> Rivals: %s. Change once in %d s, before buying a vehicle or taking a 2nd city."),
+                  sp_nm[0] ? sp_nm : i18n::tr("Unknown"), (int)kStartingSpecPickWindow);
+    return nb;
+}
 
 // BUG-1590 / GD-37: each player (Host or Guest) may change starting specialty AT MOST ONCE per Civ match,
 // only while owning 1 city (their capital), within 120 s of takeover, and with 0 extra purchased specialty vehicles.

@@ -1071,6 +1071,21 @@ static void test_ext_wire_codecs()
     {
         Presence pr{1, 3, mission, mission, "Test Adventure"};
         check_roundtrip_and_prefixes(pr);
+        CHECK(pr.offers_invite());
+        pr.state = 4;
+        CHECK(pr.offers_invite()); // Esc
+        for (uint8_t state : {5, 6}) {
+            pr.state = state;
+            CHECK(!pr.offers_invite()); // a legacy sender still advertises its key at the result screen
+            CHECK(pr.active && pr.mission == mission);
+        }
+        pr.state = 3;
+        CHECK(pr.offers_invite()); // Play Again
+        pr.active = 0;
+        CHECK(!pr.offers_invite());
+        pr.active = 1;
+        pr.raw_key = {};
+        CHECK(!pr.offers_invite());
     }
     {
         LeaderInfo li{mission, 1, 3};
@@ -1640,6 +1655,32 @@ static void test_v0882_bug1816_ga_play_design()
         CHECK(should_gather_on_act_jump(50.1f, false, false));
         CHECK(!should_gather_on_act_jump(120.0f, true, false));
         CHECK(!should_gather_on_act_jump(120.0f, false, true));
+
+        // On a platform above bare terrain, all four slots must be beside the leader, not below the deck.
+        const net::Vec3 platforms[] = {{500, 0, 0}, {0, -500, 0}, {0, 0, 500}, {180, 240, -400}};
+        for (const auto& p : platforms) {
+            net::Vec3 seats[4]{};
+            for (uint8_t i = 0; i < 4; ++i) {
+                auto& q = seats[i];
+                CHECK(act_gather_destination(p, i, q));
+                float dx = q.x - p.x, dy = q.y - p.y, dz = q.z - p.z;
+                CHECK(std::fabs((p.x * dx + p.y * dy + p.z * dz) / 500.f) < 0.001f);
+                CHECK(std::fabs(std::sqrt(dx * dx + dy * dy + dz * dz) - 2.5f) < 0.001f);
+                for (int j = 0; j < i; ++j)
+                    CHECK(std::hypot(q.x - seats[j].x, q.y - seats[j].y, q.z - seats[j].z) > 3.5f);
+            }
+        }
+        net::Vec3 invalid{};
+        CHECK(!act_gather_destination({}, 1, invalid));
+        CHECK(!act_gather_destination({0, 0, std::numeric_limits<float>::quiet_NaN()}, 1, invalid));
+
+        // A previous mission's hero must not shadow the current lobby selection.
+        CHECK(quick_join_captain(false, true, true) == QuickJoinCaptain::Selected);
+        CHECK(quick_join_captain(false, true, false) == QuickJoinCaptain::Selected);
+        CHECK(quick_join_captain(true, false, true) == QuickJoinCaptain::Mission);
+        CHECK(quick_join_captain(true, false, false) == QuickJoinCaptain::Mission);
+        CHECK(quick_join_captain(false, false, true) == QuickJoinCaptain::Previous);
+        CHECK(quick_join_captain(false, false, false) == QuickJoinCaptain::Search);
 
         // Quick Join local own captain key filter
         CHECK(!is_local_own_captain_key(0u));

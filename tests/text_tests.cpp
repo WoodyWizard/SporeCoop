@@ -106,6 +106,17 @@ static void test_notify_lines()
     for (auto& l : notify_text::lines_of(cjk))
         ok &= utf8::valid(l);
     CHECK(ok);
+    // An unanswered prompt must not follow the player into a world load, even if a modal delayed the panel.
+    CHECK(!notify_text::expired("social_prompt", true, 1., 6.));
+    CHECK(notify_text::expired("social_prompt", false, 1., 6.));
+    CHECK(notify_text::expired("social_prompt", false, 0., 0.));
+    for (const char* kind : {"info", "chat", "vote", "join", "danger", "good", "leave"}) {
+        const double life = notify_text::life_of(kind);
+        CHECK(!notify_text::expired(kind, false, 0., 0.));
+        CHECK(!notify_text::expired(kind, false, life, life));
+        CHECK(notify_text::expired(kind, false, life + 1., life));
+        CHECK(notify_text::expired(kind, true, life + 1., life));
+    }
     // system lines with a colon are not chat; chat has its kind given by the caller
     CHECK(std::string(notify_text::kind_of("Offer sent: Bob: 5 spice")) != "chat");
     // the co-op window's chat: every part of a long line is kept

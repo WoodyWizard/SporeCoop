@@ -35,6 +35,7 @@ void send_invite_to(uint8_t id); // host: send active adventure invite to newly 
 // `title` is the host adventure's UTF-8 title (may be empty if unknown); `can_join` is true when guest is in
 // Galaxy Menu and has the adventure locally for 1-click launch.
 bool host_invite(std::string& title, bool& can_join);
+bool own_invite_active();
 // Host's own active adventure title (empty when not in Play-mode adventure).
 std::string own_title();
 // Guest 1-click launch of host's Quick Play adventure from Galaxy Menu via ScenarioRequest_Reset (BUG-1607).

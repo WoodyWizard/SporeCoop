@@ -24,6 +24,7 @@ namespace social {
 struct Ctx {
     net::Session* sess = nullptr;
     std::function<void(const std::string&)> feed;      // own notification
+    std::function<void(const std::string&)> prompt;    // only while playing the Creature stage
     std::function<void(const std::string&)> notice;    // everybody's notification
     std::function<void*(uint8_t id)> puppet_of;        // host: the creature of player `id`
     std::function<bool()> blocked;                     // a menu / the co-op window takes the keys
