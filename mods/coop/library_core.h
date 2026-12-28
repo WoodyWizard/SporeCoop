@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <set>
 #include <string>
@@ -367,6 +368,60 @@ inline void relay_received(std::map<uint64_t, RelayAsk>& asks, uint64_t hash, ui
             if (ask.holder == from)
                 ask.asked_at = now;
     asks.erase(done);
+}
+
+constexpr size_t kMaxPassRelayQueue = 32u;     // BUG-1745: bounded paced pass-through foreign PNG relay queue
+struct PassRelay {
+    uint8_t peer = 0;
+    uint32_t wid = 0;
+    std::vector<uint8_t> data;
+};
+
+using PendingWants = std::map<uint64_t, std::set<uint8_t>>;
+using RelayWants = std::map<uint8_t, std::vector<uint64_t>>;
+
+inline void queue_relay(PendingWants& pending, std::deque<PassRelay>& queue, uint64_t hash, uint8_t from,
+                        uint32_t wid, const std::vector<uint8_t>& data, auto readable)
+{
+    auto pw = pending.find(hash);
+    if (pw == pending.end())
+        return;
+    std::erase_if(pw->second, [&](uint8_t peer) {
+        if (!peer || peer == from || !readable(peer))
+            return false;
+        for (const auto& pr : queue)
+            if (pr.peer == peer && pr.wid == wid && pr.data == data)
+                return true;
+        if (queue.size() >= kMaxPassRelayQueue)
+            return false; // Keep this recipient for a later request.
+        queue.push_back({peer, wid, data});
+        return true;
+    });
+    if (pw->second.empty())
+        pending.erase(pw);
+}
+
+inline RelayWants plan_relays(size_t queued, const PendingWants& pending, const std::set<uint64_t>& writing,
+                             std::map<uint64_t, RelayAsk>& asks, double now, auto holder_for)
+{
+    // Reserve one slot per recipient across all holders, including replies
+    // waiting for disk writes that could fall back to pass-through.
+    for (const auto& [hash, peers] : pending)
+        if (asks.count(hash) || writing.count(hash))
+            queued += peers.size();
+    RelayWants wants;
+    for (const auto& [hash, peers] : pending) {
+        if (queued >= kMaxPassRelayQueue)
+            break;
+        if (queued + peers.size() > kMaxPassRelayQueue || asks.count(hash) || writing.count(hash) || peers.empty())
+            continue;
+        if (uint8_t holder = holder_for(hash, *peers.begin())) {
+            queued += peers.size();
+            asks[hash] = RelayAsk{holder, now, {}};
+            wants[holder].push_back(hash);
+        }
+    }
+    return wants;
 }
 
 struct Entry {

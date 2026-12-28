@@ -118,18 +118,12 @@ constexpr size_t kMaxSendQueue = kMaxListItems * 3u; // CORE-05: hold up to 3 gu
 constexpr size_t kMaxPendingWants = 512u;
 constexpr size_t kMaxPeerHave = 4096u;         // BUG-1745: cap per-peer Have metadata
 constexpr size_t kMaxSessionOriginOwn = 16384u; // BUG-1745: cap session-wide origin_own map
-constexpr size_t kMaxPassRelayQueue = 32u;     // BUG-1745: bounded paced pass-through foreign PNG relay queue
 constexpr size_t kLibQueueBudget = 160u;       // BUG-1745: do not pile PNGs onto a congested peer link
-struct PassRelay {
-    uint8_t peer = 0;
-    uint32_t wid = 0;
-    std::vector<uint8_t> data;
-};
 static std::deque<PeerWant> g_send_queue;
 static std::deque<PassRelay> g_pass_relay_q;
 static PeerHave g_peer_have;
 static std::set<uint8_t> g_have_sent_to;
-static std::map<uint64_t, std::set<uint8_t>> g_pending_wants; // CORE-05: wants held until host receives the PNG from another guest
+static PendingWants g_pending_wants; // CORE-05: wants held until host receives the PNG from another guest
 static std::map<uint64_t, uint8_t> g_session_origin_own;      // CORE-05: hashes owned by an active participant in this session
 static std::map<uint64_t, RelayAsk> g_relay_asked;            // BUG-1654 / BUG-1701: hash -> active relay holder + TTL/fallback state
 
@@ -861,19 +855,13 @@ static void send_lib_payload(int to, uint8_t kind, uint32_t id, const std::vecto
     }
 }
 
-using RelayWants = std::map<uint8_t, std::vector<uint64_t>>;
-
-static void request_from_holder(uint64_t hash, uint8_t requester, RelayWants& wants)
+static uint8_t request_from_holder(uint64_t hash, uint8_t requester)
 {
     if (!g_pending_wants.count(hash) && g_pending_wants.size() >= kMaxPendingWants)
-        return;
+        return 0;
     auto it = g_session_origin_own.find(hash);
     uint8_t preferred = it != g_session_origin_own.end() ? it->second : 0;
-    uint8_t holder = g_state.request_relay(hash, requester, preferred, g_peer_have, g_pending_wants, peer_reads_lib);
-    if (holder && !g_relay_asked.count(hash)) {
-        g_relay_asked[hash] = RelayAsk{holder, H ? H->time_seconds() : 0.0, {}};
-        wants[holder].push_back(hash);
-    }
+    return g_state.request_relay(hash, requester, preferred, g_peer_have, g_pending_wants, peer_reads_lib);
 }
 
 static void send_relay_wants(const RelayWants& wants)
@@ -992,20 +980,8 @@ static bool g_disk_flush_queued = false;
 // the local disk cannot accept a repair. Keep pass-through sends paced.
 static void relay_without_cache(uint64_t hash, uint8_t from, const std::vector<uint8_t>& data)
 {
-    auto pw = g_pending_wants.find(hash);
-    if (!is_host() || !C.sess || pw == g_pending_wants.end())
-        return;
-    uint32_t wid = fnv(data.data(), data.size());
-    for (uint8_t peer : pw->second) {
-        if (peer == 0 || peer == from || !peer_reads_lib(peer))
-            continue;
-        const bool dup = std::any_of(g_pass_relay_q.begin(), g_pass_relay_q.end(), [&](const PassRelay& pr) {
-            return pr.peer == peer && pr.wid == wid;
-        });
-        if (!dup && g_pass_relay_q.size() < kMaxPassRelayQueue)
-            g_pass_relay_q.push_back({peer, wid, data});
-    }
-    g_pending_wants.erase(pw);
+    if (is_host() && C.sess)
+        queue_relay(g_pending_wants, g_pass_relay_q, hash, from, fnv(data.data(), data.size()), data, peer_reads_lib);
 }
 
 static void flush_disk_writes_task(void*)
@@ -1243,6 +1219,8 @@ void library_tick(double now)
             }
         }
         send_relay_wants(retry_wants);
+        send_relay_wants(plan_relays(g_pass_relay_q.size(), g_pending_wants, g_pending_png_hashes,
+                                     g_relay_asked, now, request_from_holder));
     } else if (!g_have_sent_to.count(0) && host_reads_lib()) {
         announce_have_to(0);
     }
@@ -1267,7 +1245,6 @@ void library_tick(double now)
             }
         }
         if (!sent_one && !g_send_queue.empty()) {
-            RelayWants relay_wants;
             for (size_t i = 0; i < g_send_queue.size(); i++) {
                 PeerWant pw = g_send_queue.front();
                 g_send_queue.pop_front();
@@ -1286,9 +1263,8 @@ void library_tick(double now)
                 // The file may have vanished or failed validation since Have.
                 // Preserve this Want and use the same relay as a cache miss.
                 if (is_host())
-                    request_from_holder(pw.hash, pw.peer, relay_wants);
+                    request_from_holder(pw.hash, pw.peer);
             }
-            send_relay_wants(relay_wants);
         }
     }
 }
@@ -1332,16 +1308,14 @@ void library_message(uint8_t kind, uint8_t from, uint8_t owner, const std::vecto
             return;
         }
         if (m.subkind == kListWant) {
-            RelayWants relay_wants;
             for (uint64_t h : m.want) {
                 if (g_state.can_supply_png(h)) {
                     if (!enqueue_send(from, h))
                         break;
                 } else if (is_host()) {
-                    request_from_holder(h, from, relay_wants);
+                    request_from_holder(h, from);
                 }
             }
-            send_relay_wants(relay_wants);
             return;
         }
         return;

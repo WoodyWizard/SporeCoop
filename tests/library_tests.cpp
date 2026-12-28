@@ -417,8 +417,75 @@ static void test_paced_foreign_relay_and_late_join()
     CK(self.have.empty() && after_leave.have.empty());
 }
 
+static void test_relay_pressure(unsigned holders, unsigned per_holder)
+{
+    LibraryState host;
+    PeerHave have;
+    PendingWants pending;
+    std::map<uint64_t, RelayAsk> asks;
+    std::map<uint64_t, std::vector<uint8_t>> cards;
+    std::deque<PassRelay> queue;
+    std::map<uint8_t, std::deque<uint64_t>> replies;
+    std::map<uint8_t, LibraryState> guests;
+    auto readable = [](uint8_t) { return true; };
+    auto request = [&](uint64_t hash, uint8_t peer) {
+        return host.request_relay(hash, peer, 0, have, pending, readable);
+    };
+    for (unsigned i = 0; i < holders * per_holder; ++i) {
+        auto png = make_fake_png((uint8_t)i);
+        auto hash = content_hash64(png.data(), png.size());
+        const uint8_t holder = 1 + i % holders;
+        have[holder][hash] = {hash, 0x40626200u, 0};
+        cards[hash] = encode_png_msg({hash, 0x40626200u, 0, "A", "Card", png});
+        for (uint8_t peer = holders + 1; peer <= 3; ++peer)
+            CK(request(hash, peer) == holder);
+    }
+
+    // Each holder answers once per tick but the host can only drain one recipient.
+    bool within_budget = true;
+    for (unsigned tick = 0; tick < 400 && (!pending.empty() || !queue.empty()); ++tick) {
+        const double now = tick * kSendPaceSec;
+        for (auto& [holder, hashes] : plan_relays(queue.size(), pending, {}, asks, now, request))
+            replies[holder].insert(replies[holder].end(), hashes.begin(), hashes.end());
+        within_budget &= queue.size() + asks.size() * (3 - holders) <= kMaxPassRelayQueue;
+        for (auto& [holder, hashes] : replies) {
+            if (hashes.empty())
+                continue;
+            auto h = hashes.front();
+            hashes.pop_front();
+            CK(asks.count(h) && !asks.at(h).expired(now));
+            relay_received(asks, h, holder, now);
+            queue_relay(pending, queue, h, holder, (uint32_t)h, cards.at(h), readable);
+        }
+        if (!queue.empty()) {
+            const auto& out = queue.front();
+            PngMsg msg;
+            CK(decode_png_msg(out.data.data(), out.data.size(), msg) && cards.at(msg.hash) == out.data);
+            CK(guests[out.peer].ingest(msg.hash, msg.group, false, msg.sender, msg.name));
+            queue.pop_front();
+        }
+    }
+    CK(within_budget && pending.empty() && asks.empty() && queue.empty());
+    for (uint8_t peer = holders + 1; peer <= 3; ++peer) {
+        printf("relay %u holder(s), peer %u received %zu/%zu PNGs\n", holders, peer, guests[peer].entries.size(), cards.size());
+        CK(guests[peer].entries.size() == cards.size());
+    }
+
+    // A second recipient may appear after the request was issued with only one slot free.
+    pending[42] = {2, 3};
+    queue.resize(kMaxPassRelayQueue - 1);
+    queue_relay(pending, queue, 42, 1, 42, cards.begin()->second, readable);
+    CK(queue.size() == kMaxPassRelayQueue && queue.back().peer == 2);
+    CK(pending.count(42) && pending.at(42) == std::set<uint8_t>{3});
+    queue.pop_front();
+    queue_relay(pending, queue, 42, 1, 42, cards.begin()->second, readable);
+    CK(queue.back().peer == 3 && pending.empty());
+}
+
 int main()
 {
+    test_relay_pressure(1, 40);
+    test_relay_pressure(2, 80);
     test_paced_foreign_relay_and_late_join();
     test_relay_and_repair_bad_cache();
     test_png_validation_and_filenames();
