@@ -169,6 +169,9 @@ struct Watch {
     GuestAccount guest{};
     bool interrupted = false;
 
+    // A state gap hides the line, but the guest is still down until a verdict or cancellation.
+    bool pending() const { return active || interrupted; }
+
     // BUG-1924: a stale or missing position ends proximity credit only. A retry of this knockout
     // may resume the original timer until the guest's own fallback deadline.
     void lose_state()

@@ -120,6 +120,26 @@ static void interrupted_knockouts()
     CHECK(!w.awaiting_retry(105) && !w.resume(1, "s:guest", 7, 105) && !begin_ok(w, 1));
 }
 
+static void interrupted_helpers()
+{
+    Watch helper{1, true, 10, -1, false, {"s:guest", 7, true}};
+    Watch victim{2, true, 11, -1, false};
+    CHECK(helper.pending());
+    helper.lose_state();
+    // The first fresh position reports the held 1 HP. Until K_DOWN resumes, that does not
+    // make the knocked-out player a standing helper or let the host save the world.
+    CHECK(helper.pending());
+    CHECK(step(victim, !helper.pending(), 14, kWindowS) == Step::Waiting);
+    CHECK(step(victim, !helper.pending(), 14 + kHoldS, kWindowS) == Step::Waiting);
+    CHECK(victim.near_since < 0);
+    CHECK(helper.resume(1, "s:guest", 7, 16));
+    CHECK(helper.pending());
+    helper.cancel();
+    CHECK(!helper.pending());
+    CHECK(step(victim, !helper.pending(), 17, kWindowS) == Step::Waiting);
+    CHECK(step(victim, !helper.pending(), 17 + kHoldS, kWindowS) == Step::Revived);
+}
+
 static void wipe()
 {
     double since = -1;
@@ -275,6 +295,7 @@ int main()
 {
     downed_departures();
     interrupted_knockouts();
+    interrupted_helpers();
     knockout_identity();
     catching();
     window_and_revive();

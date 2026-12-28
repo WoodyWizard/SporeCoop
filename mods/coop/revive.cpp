@@ -457,7 +457,7 @@ bool is_down(uint8_t player)
     if (C.sess && C.sess->connected() && player == me())
         return down();
     if (is_host())
-        return player < kMaxPlayers && g_watch[player].active;
+        return player < kMaxPlayers && g_watch[player].pending();
     return seconds_left_of(player) > 0.f;
 }
 
@@ -510,7 +510,7 @@ bool pending()
     if (down())
         return true;
     for (const auto& w : g_watch)
-        if (w.active)
+        if (w.pending())
             return true;
     const double now = H ? H->time_seconds() : 0;
     for (const auto& x : g_remote)
@@ -875,7 +875,7 @@ static void host_tick(double now, void* avatar, const std::vector<net::PlayerSta
     if (!on()) {
         bool had_any = g_lines_open;
         for (auto& w : g_watch) {
-            if (w.active || w.interrupted) {
+            if (w.pending()) {
                 w.cancel();
                 had_any = true;
             }
@@ -898,7 +898,7 @@ static void host_tick(double now, void* avatar, const std::vector<net::PlayerSta
             continue;
         const net::PlayerState* ps = peer(v);
         const bool dead_now = ps && (ps->flags & net::PF_DEAD) != 0;
-        if (dead_now && !g_peer_was_dead[v] && !g_watch[v].active && !g_watch[v].interrupted)
+        if (dead_now && !g_peer_was_dead[v] && !g_watch[v].pending())
             g_host_cd_until.erase(player_cd_key(v));
         g_peer_was_dead[v] = dead_now;
     }
@@ -914,9 +914,14 @@ static void host_tick(double now, void* avatar, const std::vector<net::PlayerSta
     bool any = false, standing_any = host_counts_standing(host_standing, host_in_editor, host_respawn_grace);
     for (const auto& w : g_watch)
         any |= w.active;
+    // Use the same standing peers throughout this tick. A verdict for an earlier slot
+    // cannot turn its pre-verdict position into a helper for another player.
+    std::array<bool, kMaxPlayers> helpers{};
     for (const auto& p : peers)
-        if (standing(p) && !(p.id < kMaxPlayers && g_watch[p.id].active))
+        if (p.id < kMaxPlayers && standing(p) && !g_watch[p.id].pending()) {
+            helpers[p.id] = true;
             standing_any = true;
+        }
     if (wipe_due(g_wipe_since, any, standing_any, now)) {
         for (auto& w : g_watch)
             if (w.active)
@@ -980,7 +985,7 @@ static void host_tick(double now, void* avatar, const std::vector<net::PlayerSta
         bool near = v != my && host_standing && can_revive_pair(my, v, now) &&
                     net::dist(game::position(avatar), at) <= kReachM;
         for (const auto& p : peers)
-            if (!near && p.id != v && standing(p) && !(p.id < kMaxPlayers && g_watch[p.id].active) &&
+            if (!near && p.id != v && p.id < kMaxPlayers && helpers[p.id] &&
                 can_revive_pair(p.id, v, now) && net::dist(p.pos, at) <= kReachM)
                 near = true;
         const bool gave_up = w.gave_up;
@@ -1073,7 +1078,7 @@ void tick(double now)
     if (!H || !C.sess)
         return;
     if (!C.sess->connected()) {
-        if (g_body || g_kill_body || g_lines_open || !g_remote.empty())
+        if (pending() || g_lines_open || !g_remote.empty())
             forget(false);
         g_prev_tick_at = -1.0;
         return;
@@ -1129,7 +1134,7 @@ void tick(double now)
             const uint8_t my = me();
             bool had_any = g_lines_open;
             for (uint8_t v = 0; v < kMaxPlayers; ++v) {
-                if (v != my && g_watch[v].active) {
+                if (v != my && g_watch[v].pending()) {
                     send_free_expire(v, g_watch[v].id);
                     had_any = true;
                 }
@@ -1139,7 +1144,7 @@ void tick(double now)
         } else if (is_guest() && g_body && g_local_id) {
             send(0, K_CANCEL, g_local_id);
         }
-        if (g_body || g_kill_body || g_lines_open || !g_remote.empty())
+        if (pending() || g_lines_open || !g_remote.empty())
             forget(false);
         return;
     }
@@ -1308,13 +1313,13 @@ void on_message(uint8_t from, net::Reader& r)
         w = {id, true, now, -1, false, {pkey, world, C.has_wallet && C.has_wallet(from)}};
         g_lines_next = 0;
         H->log(M, SK_INFO, "revive: player %u down (knockout %u)", from, id);
-    } else if (kind == K_GIVE_UP && g_watch[from].id == id && (g_watch[from].active || g_watch[from].interrupted)) {
+    } else if (kind == K_GIVE_UP && g_watch[from].id == id && g_watch[from].pending()) {
         g_watch[from].gave_up = true;
-    } else if (kind == K_CANCEL && g_watch[from].id == id && (g_watch[from].active || g_watch[from].interrupted)) {
+    } else if (kind == K_CANCEL && g_watch[from].id == id && g_watch[from].pending()) {
         g_watch[from].cancel();
         g_lines_next = 0;
         H->log(M, SK_INFO, "revive: player %u cancelled knockout %u without a price (H10-A)", from, id);
-    } else if (kind == K_CLEAR_CD && !g_watch[from].active && !g_watch[from].interrupted) {
+    } else if (kind == K_CLEAR_CD && !g_watch[from].pending()) {
         // Pass 3 (CC-35): non-downed Guest respawned via Sea Monster without PF_DEAD; clear persistent cooldown.
         g_host_cd_until.erase(player_cd_key(from));
         H->log(M, SK_INFO, "revive: cleared player %u cooldown on non-downed Sea Monster respawn (CC-35)", from);
