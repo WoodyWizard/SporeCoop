@@ -1241,6 +1241,20 @@ static void deferred_bodies()
         queue.drain(world, [](LiveRef) { return true; }, drop, remove);
     CHECK(detached == 1 && retired == 1 && destroyed == 1);
     CHECK(queue.cinematic_count() == 1 && queue.entries.size() == 1);
+    // baby_game can clear mpAvatar or replace it while the same cocoon proxy is still listed.
+    auto live_proxy = [&](LiveRef r) { return r.p == proxy.p && r.serial == proxy.serial && r.noun == proxy.noun; };
+    token.av = nullptr;
+    queue.drain(world, live_proxy, drop, remove);
+    CHECK(queue.find(proxy.p, proxy.serial) && queue.cinematic_count() == 1);
+    token.av = addr(6);
+    ++token.epoch;
+    queue.drain(world, live_proxy, drop, remove);
+    CHECK(owned(proxy.p) && detached == 1);
+    queue.drain(world, live_proxy, drop, [&](const LaterDestroy&) { ++destroyed; return true; });
+    CHECK(queue.entries.empty() && destroyed == 2);
+    // Before a world serial exists, retain the conservative avatar and epoch checks.
+    CHECK((WorldToken{addr(5), 10, 0} != WorldToken{nullptr, 10, 0}));
+    CHECK((WorldToken{addr(5), 10, 0} != WorldToken{addr(5), 11, 0}));
     pump.queued = true;
     const auto ticket = pump.generation;
     pump.reset();

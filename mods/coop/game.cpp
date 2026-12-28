@@ -2420,11 +2420,9 @@ void* spawn_creature(const net::Vec3& pos, void* species, void* herd, bool reuse
 // guest's own game claimed the nest when it arrived there and cast the family the update filter
 // was removing, docs/re/creature.md 16). Creatures we remove while a cinematic plays go when it is
 // over.
-// the creature world the pointers belong to: the noun manager's avatar (it stays through the
-// editors, a load or a stage change replaces it) and the world counter (BUG-0119: a reused avatar
-// address is not the same world)
 bool inside_frame() { return sk_inside_frame(H); }
 
+// Use the avatar and Creature epoch only until the world tracker has a serial.
 static WorldToken world_now()
 {
     void* nm = g_ready ? cdecl_call<void*>(a_NounGet) : nullptr;

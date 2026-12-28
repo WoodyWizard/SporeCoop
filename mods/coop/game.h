@@ -83,7 +83,11 @@ struct WorldToken {
     void* av = nullptr;
     uint32_t epoch = 0;
     uint32_t world_serial = 0;
-    bool operator==(const WorldToken&) const = default;
+    bool operator==(const WorldToken& other) const
+    {
+        // mpAvatar may disappear or change during a cinematic. LiveRef still checks the noun and serial.
+        return world_serial == other.world_serial && (world_serial || (av == other.av && epoch == other.epoch));
+    }
 };
 
 struct LaterDestroy {

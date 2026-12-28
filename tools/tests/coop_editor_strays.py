@@ -10,7 +10,7 @@ Before the fix two things went wrong when the players came back from the editor:
   surface. An NPC of such a herd searched land around that home and read past the planet's cube
   map (the host's crash). Both are checked here with `coop.npc herds`.
 
-The checks wait until the host's evolution cinematic is over and the world after the evolution is settled
+The checks wait until both evolution cinematics are over and the world after the evolution is settled
 (BUG-0018 holds the removal of the old puppet until the cinematic is over): checked earlier, the guest may
 be in its galaxy menu and the old puppet still waits (BUG-0212). Since BUG-0508 (0.7.4) the host sends its
 world after an evolution only when it needs to (a migration started, the guest left the world, or its avatar
@@ -87,6 +87,20 @@ def in_place(host):
     return tuple(int(g) for g in m.groups()) if m else (0, 0, 1)
 
 
+def cinematics_settled(hs, gs):
+    """The guest can still be holding a cocoon after the host finishes.
+
+    >>> cinematics_settled('', 'cinematic baby_game playing')
+    False
+    >>> cinematics_settled('', 'destroys during cinematics: deferred=2 pending=1')
+    False
+    >>> cinematics_settled('destroys during cinematics: pending=0', '')
+    True
+    """
+    return all(not re.search(r'cinematic \w+ playing', status) and
+               not re.search(r'destroys during cinematics: .*pending=[1-9]', status) for status in (hs, gs))
+
+
 def wait_settled(host, guest, shares0, loads0, kept0, t=180):
     """After an evolution the host's game plays its cinematic (CRG_SpeciesMigrate): creatures we
     remove meanwhile go when it is over (BUG-0018). Then the host either sends its world (BUG-0019 holds
@@ -96,13 +110,13 @@ def wait_settled(host, guest, shares0, loads0, kept0, t=180):
     t0 = time.time()
     while time.time() - t0 < t:
         hs = host.call('coop.status')['out']
+        gs = guest.call('coop.status')['out']
         kept, sent, checking = in_place(host)
         shared = host_shares(host) > shares0 and guest_loads() > loads0
         # kept in place, and no world after all (a world sent after all must arrive and load: `shared`)
         kept_here = kept > kept0[0] and sent == kept0[1] and not checking
-        if (shared or kept_here) and not re.search(r'cinematic \w+ playing', hs) and \
-                not re.search(r'destroys during cinematics: .*pending=[1-9]', hs) and 'sending world to' not in hs and \
-                'Creature' in mode(guest) and 'receiving world' not in guest.call('coop.status')['out']:
+        if ((shared or kept_here) and cinematics_settled(hs, gs) and 'sending world to' not in hs and
+                'Creature' in mode(guest) and 'receiving world' not in gs):
             return 'shared' if shared else 'in place'
         time.sleep(2)
     return None
