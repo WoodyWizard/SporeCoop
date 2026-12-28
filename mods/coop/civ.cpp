@@ -5809,7 +5809,7 @@ static void host_apply_planner_sync(uint8_t from, void* city, const civ_rivals_l
         g_city_owner[city] = from;
     uint8_t co = city ? owner_of_city(city) : 0xFF;
 
-    if (!city || (co != from && co != kShared)) {
+    if (!city || (co != from && co != kShared) || host_city_transfer_pending(city)) {
         if (riv)
             civ_rivals::host_broadcast_assign_now();
         // BUG-1724: never refund invalid city indices or unowned cities from wire-supplied prices.

@@ -1074,13 +1074,19 @@ static void test_held_vehicle_gift_slot_reuse()
     }
 }
 
-static void test_gift_before_building_sale()
+static void test_gift_before_building_sale(bool planner)
 {
     using namespace civ_rivals_logic;
     constexpr uint8_t guest = 1, recipient = 2;
     const uint8_t gift[] = {kCmdGive, 1, recipient, 1, 3, 0};
     net::Writer sell;
-    write_pie_action(sell, {PieOp::SellBuilding, 3, 0x018EB106, {1, 2, 3}}); // house
+    if (planner) {
+        PlannerSyncMsg msg;
+        msg.ci = 3;
+        msg.removed.push_back({0x018EB106, {1, 2, 3}, 800.f});
+        write_planner_sync(sell, msg);
+    } else
+        write_pie_action(sell, {PieOp::SellBuilding, 3, 0x018EB106, {1, 2, 3}}); // house
     const auto& row = *busy_model::row_of(stage_epoch::index_of(stage_epoch::kCiv));
     int city;
     current = {&city, 17, 0x018C43E8};
@@ -1098,9 +1104,15 @@ static void test_gift_before_building_sale()
                                      [&](void* t) { ticket = t; }));
                 return;
             }
-            PieActionMsg msg;
-            CHECK(read_pie_action(r, msg) && msg.op == PieOp::SellBuilding && msg.ci == 3 &&
-                  catalog_max_building_cost(msg.noun) >= 800.f);
+            if (planner) {
+                PlannerSyncMsg msg;
+                CHECK(read_planner_sync(r, msg) && msg.ci == 3 && msg.removed.size() == 1 &&
+                      msg.removed[0].noun == 0x018EB106);
+            } else {
+                PieActionMsg msg;
+                CHECK(read_pie_action(r, msg) && msg.op == PieOp::SellBuilding && msg.ci == 3 &&
+                      catalog_max_building_cost(msg.noun) >= 800.f);
+            }
             if (owner == c.from && !orders.transfer_pending(&city, 7)) {
                 building = false;
                 refund = building_sell_refund(800.f, false, 0.5f);
@@ -1109,14 +1121,18 @@ static void test_gift_before_building_sale()
         // The unpaused host is editing another city. Replay both clicks before the outside-frame pump.
         if (gift_first)
             CHECK(held.hold(row, guest, gift, sizeof gift, 11, 1.0));
-        CHECK(held.hold(row, guest, sell.data.data(), sell.size(), 11, 1.1));
+        // Closing the guest Planner while Host edits another city normally applies the sync immediately.
+        if (!planner || (city_order(sell.data.data(), sell.size()) && city_order_waiting(held.q)))
+            CHECK(held.hold(row, guest, sell.data.data(), sell.size(), 11, 1.1));
+        else
+            dispatch({guest, 11, 1.1, sell.data});
         if (!gift_first)
             CHECK(held.hold(row, guest, gift, sizeof gift, 11, 1.2));
         held.tick(row, false, 11, 2, dispatch);
-        CHECK(!ticket && building);
+        CHECK(!ticket && building == (!planner || gift_first));
         for (int t = 3; t <= 7; ++t)
             held.tick(row, true, 11, t, dispatch);
-        CHECK(held.q.run == 2 && ticket && owner == guest);
+        CHECK(held.q.run == (planner && !gift_first ? 1u : 2u) && ticket && owner == guest);
         int other_city;
         CHECK(!orders.transfer_pending(&other_city, 7) && !orders.transfer_pending(&city, 8));
         ++current.serial;
@@ -1386,7 +1402,8 @@ int main()
     test_city_order_fifo();
     test_held_city_gift_slot_reuse();
     test_held_vehicle_gift_slot_reuse();
-    test_gift_before_building_sale();
+    test_gift_before_building_sale(false); // pie action
+    test_gift_before_building_sale(true);  // Planner sync
     test_deferred_air_buy();
     test_vehicle_retarget_after_planner();
     test_wp3_planner_turret_sell();

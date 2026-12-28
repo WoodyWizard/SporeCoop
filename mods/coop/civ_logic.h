@@ -53,7 +53,7 @@ inline auto held_for_player(uint8_t id)
 
 inline bool city_order(const uint8_t* p, size_t n)
 {
-    return (n && p[0] == kCmdBuy) || city_gift(p, n) ||
+    return (n && (p[0] == kCmdBuy || p[0] == civ_rivals_logic::kCmdPlannerSync)) || city_gift(p, n) ||
            (n >= 2 && p[0] == civ_rivals_logic::kCmdPieAction && p[1] == (uint8_t)civ_rivals_logic::PieOp::SellBuilding);
 }
 
