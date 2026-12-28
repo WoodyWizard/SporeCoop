@@ -4145,6 +4145,42 @@ static void test_name_clean()
     }
 }
 
+static void test_full_length_unique_names()
+{
+    printf("session: name suffixes survive WELCOME and PLAYER_JOIN at the UTF-8 limit\n");
+    std::string prefix, err;
+    for (size_t i = 0; i < utf8::kNameMax - 2; i++)
+        prefix += "星";
+    const std::string full = prefix + "🌙🌙";
+    Session host, guest;
+    FakeNet hnet, gnet;
+    host.set_transport(&hnet);
+    guest.set_transport(&gnet);
+    host.clock = guest.clock = fake_ms;
+    Endpoint h = ep4(127, 0, 0, 1, 47810), a = ep4(127, 0, 0, 1, 50000);
+    CHECK(host.host(h.port, full, err) && guest.join("127.0.0.1:47810", full, err));
+    auto pump_frame = [&] {
+        guest.update();
+        for (auto& pkt : gnet.out)
+            hnet.in.push_back({a, std::move(pkt.second)});
+        gnet.out.clear();
+        host.update();
+        for (auto& pkt : hnet.out)
+            if (pkt.first == a)
+                gnet.in.push_back({h, std::move(pkt.second)});
+        hnet.out.clear();
+        guest.update_receive();
+    };
+    pump_frame();
+    CHECK(guest.connected() && guest.my_id() == 1 && guest.name_of(0) == full);
+    hnet.in.push_back({ep4(127, 0, 0, 1, 50001), hello_datagram(77, full, 0)});
+    pump_frame();
+    CHECK(host.players().size() == 3 && guest.players().size() == 3);
+    CHECK(host.name_of(1) == prefix + " 2" && guest.name_of(1) == host.name_of(1));
+    CHECK(host.name_of(2) == prefix + " 3" && guest.name_of(2) == host.name_of(2));
+    CHECK(guest.player_key(0) != guest.player_key(1) && guest.player_key(1) != guest.player_key(2));
+}
+
 // BUG-0776: a host with its port open to the internet answered a 6-byte discovery query from any address (up to
 // 520 bytes back: a reflector, and the host's name, players and world for any scanner)
 static void test_discovery_source()
@@ -7553,6 +7589,7 @@ int main(int argc, char** argv)
         {"test_diag_terrain_diff", test_diag_terrain_diff},
         {"test_diag_session", test_diag_session},
         {"test_diag_conn_stats", test_diag_conn_stats},
+        {"test_full_length_unique_names", test_full_length_unique_names},
         {"test_name_clean", test_name_clean},
         {"test_discovery_source", test_discovery_source},
         {"test_halfopen", test_halfopen},

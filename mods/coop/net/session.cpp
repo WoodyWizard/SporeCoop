@@ -972,8 +972,12 @@ void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
                     return false;
                 };
                 std::string base = p.name;
-                for (int k = 2; taken(p.name) && k < 300; k++)
-                    p.name = base + " " + std::to_string(k);
+                for (int k = 2; taken(p.name) && k < 300; k++) {
+                    // Clients cap roster names at kNameMax code points. Keep the
+                    // ASCII suffix inside that limit so their player keys agree.
+                    const std::string suffix = " " + std::to_string(k);
+                    p.name = utf8::head(base, utf8::kNameMax - suffix.size()) + suffix;
+                }
             }
             p.accepted = true;
             // BUG-1742: arm relay token bucket immediately so same-frame burst datagrams cannot bypass net.relay_budget
