@@ -416,6 +416,7 @@ static const Entry kStrings[] = {
     {"Race >", "Гонка >", "Verseny >", "Carrera >", "竞赛 >"},
     {"Joining adventure...", "Вход в приключение...", "Csatlakozás a kalandhoz...", "Uniéndose a la aventura...", "正在加入冒险..."},
     {"Join your partner's Galactic Adventure", "Войти в приключение напарника", "Csatlakozz társad kalandjához", "Únete a la aventura de tu compañero", "加入队友的银河冒险"},
+    {"Quick Play", "Быстрая игра", "Gyorsjáték", "Partida rápida", "快速游玩"},
     {"Join Adventure", "В приключение", "Kalandba lépés", "Unirse", "加入冒险"},
     {"Joining host's adventure...", "Вход в приключение хоста...", "Csatlakozás a szerver kalandjához...", "Uniéndose a la aventura del anfitrión...", "正在加入房主的冒险..."},
     {"Cannot join adventure right now", "Сейчас нельзя войти в приключение", "Most nem lehet csatlakozni a kalandhoz", "No se puede unir a la aventura ahora", "当前无法加入冒险"},

@@ -1482,15 +1482,9 @@ static void host_set_local_invite(const PeerInviteInfo* src, uint8_t origin_peer
     g_host_adv.title = src->title;
     g_host_adv.have_local = has_local_adventure(src->raw_key);
     if (changed && !in_scenario() && C.feed) {
-        std::string partner = C.sess ? C.sess->name_of(origin_peer) : "Partner";
-        std::string nm = g_host_adv.title.empty() ? (is_ru() ? "Приключение" : "Adventure") : g_host_adv.title;
-        if (g_host_adv.have_local) {
-            C.feed(is_ru() ? (partner + " начал приключение \"" + nm + "\" - нажмите F9 -> Войти в приключение")
-                           : (partner + " started adventure \"" + nm + "\" - press F9 -> Join Adventure"));
-        } else {
-            C.feed(is_ru() ? (partner + " начал приключение \"" + nm + "\" - откройте его в Быстрой игре")
-                           : (partner + " started adventure \"" + nm + "\" - open the same adventure in Quick Play"));
-        }
+        std::string partner = C.sess ? C.sess->name_of(origin_peer) : i18n::tr("Partner");
+        C.feed(i18n::adventure_invite_text(true, g_host_adv.have_local, partner,
+                                           g_host_adv.title.empty() ? i18n::tr("Adventure") : g_host_adv.title));
         if (H)
             H->log(M, SK_INFO,
                    "adventure: host received guest(%u) invite raw=%08X/%08X mission=%08X/%08X title='%s' have_local=%d",
@@ -5484,15 +5478,9 @@ static void handle_host_adv(uint8_t from, net::Reader& r)
     g_host_adv.title = msg.title;
     g_host_adv.have_local = has_local_adventure(msg.raw_key);
     if (changed && !in_scenario() && C.feed) {
-        std::string host_nm = C.sess ? C.sess->name_of(0) : "Host";
-        std::string nm = g_host_adv.title.empty() ? (is_ru() ? "Приключение" : "Adventure") : g_host_adv.title;
-        if (g_host_adv.have_local) {
-            C.feed(is_ru() ? (host_nm + " / партнёр начал приключение \"" + nm + "\" - нажмите F9 -> Войти в приключение")
-                           : (host_nm + " / partner started adventure \"" + nm + "\" - press F9 -> Join Adventure"));
-        } else {
-            C.feed(is_ru() ? (host_nm + " / партнёр начал приключение \"" + nm + "\" - откройте его в Быстрой игре")
-                           : (host_nm + " / partner started adventure \"" + nm + "\" - open the same adventure in Quick Play"));
-        }
+        // A host can relay another player's invitation.
+        C.feed(i18n::adventure_invite_text(true, g_host_adv.have_local, i18n::tr("Partner"),
+                                           g_host_adv.title.empty() ? i18n::tr("Adventure") : g_host_adv.title));
         H->log(M, SK_INFO, "adventure: received adventure invite raw=%08X/%08X mission=%08X/%08X title='%s' have_local=%d",
                g_host_adv.raw_key.v[0], g_host_adv.raw_key.v[2], g_host_adv.mission.v[0], g_host_adv.mission.v[2],
                g_host_adv.title.c_str(), (int)g_host_adv.have_local);
@@ -6499,6 +6487,8 @@ bool host_invite(std::string& title, bool& can_join)
     can_join = (game::mode_id() == modes::kMenu) && g_host_adv.have_local && a_ScenarioRequestReset && a_StateManagerGet;
     return true;
 }
+
+bool own_invite_active() { return g_quick_join_fix && g_host_adv_sent.active; }
 
 std::string own_title()
 {

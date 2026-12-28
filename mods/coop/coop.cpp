@@ -2602,20 +2602,12 @@ std::string ui_world_line()
                                                                : std::string(i18n::tr("Partner"));
             }
             std::string nm = adv_title.empty() ? std::string(i18n::tr("Adventure")) : adv_title;
-            char b[256];
-            if (can_join) {
-                snprintf(b, sizeof b,
-                         i18n::tr("%s is playing adventure \"%s\" - click Join Adventure"),
-                         pname.c_str(), nm.c_str());
-                return b;
-            }
-            snprintf(b, sizeof b,
-                     i18n::tr("%s is playing adventure \"%s\" - open the same adventure in Quick Play"),
-                     pname.c_str(), nm.c_str());
-            return b;
+            return i18n::adventure_invite_text(have_invite, can_join, pname, nm);
         }
     }
     if (g_sess.role() == net::Role::Host && g_mode == modes::kScenario && g_sess.players().size() > 1) {
+        if (!adventure::own_invite_active())
+            return i18n::tr("Adventure");
         std::string nm = adventure::own_title();
         if (nm.empty())
             nm = i18n::tr("Adventure");

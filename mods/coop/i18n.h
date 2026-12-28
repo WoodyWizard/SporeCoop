@@ -404,6 +404,15 @@ inline std::string setting_value(const std::string& val_en, Lang l = g_lang)
     return tr_lang(l, val_en.c_str());
 }
 
+// Keep the exact F9 button caption visible even if a long title or player name is clipped.
+inline std::string adventure_invite_text(bool active, bool can_join, const std::string& player, const std::string& title)
+{
+    if (!active)
+        return std::string(tr("Adventure")) + " - " + player;
+    std::string action = can_join ? std::string("F9 -> ") + tr("Join Adventure") : tr("Quick Play");
+    return action + " - " + title + " - " + player;
+}
+
 // BUG-2020: Russian plural agreement (0 = 1/21/31..., 1 = 2-4/22-24..., 2 = 0/5-20/25-30...)
 // and localized parts unlock phrases + singular/plural editor suffix.
 inline int ru_plural_form(size_t n)

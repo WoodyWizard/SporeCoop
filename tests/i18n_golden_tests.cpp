@@ -853,6 +853,22 @@ void test_previous_game_reasons()
     }
 }
 
+void test_adventure_invite()
+{
+    auto saved = i18n::lang();
+    for (auto lang : kAllLangs) {
+        i18n::set_lang(lang);
+        std::string player(45, 'W'), title(180, 'W');
+        std::string invite = i18n::adventure_invite_text(true, true, player, title);
+        auto lines = notify_text::lines_of(invite, 432.f);
+        CHECK(lines.front().find(i18n::tr("Join Adventure")) != std::string::npos);
+        CHECK(invite.ends_with(player));
+        CHECK(i18n::adventure_invite_text(true, false, player, title).starts_with(i18n::tr("Quick Play")));
+        CHECK(i18n::adventure_invite_text(false, false, player, title).find(title) == std::string::npos);
+    }
+    i18n::set_lang(saved);
+}
+
 void test_previous_game_toast()
 {
     // Render the actual report notification at the panel width from notify::show.
@@ -886,6 +902,7 @@ int main()
     test_utf8_exhaustive();
     test_space_hud_5_lang_coverage();
     test_previous_game_reasons();
+    test_adventure_invite();
     test_previous_game_toast();
 
     std::printf(g_fail ? "FAILED (%d)\n" : "ALL OK\n", g_fail);
