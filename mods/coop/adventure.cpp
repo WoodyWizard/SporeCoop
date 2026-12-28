@@ -634,16 +634,18 @@ struct HostAdvInvite {
 };
 static HostAdvInvite g_host_adv_sent; // host: last K_HOST_ADV broadcast
 static HostAdvInvite g_host_adv;      // guest: latest K_HOST_ADV received from host
-static bool g_adv_join_queued = false;
-static uint32_t g_adv_join_key[3] = {};
-static uint32_t g_adv_join_captain[3] = {};
+static DeferredAdventureJoin g_adv_join;
+
+static void withdraw_invite()
+{
+    g_host_adv = {};
+    g_adv_join.queued = false;
+}
 
 static void clear_invite_state()
 {
     g_host_adv_sent = {};
-    g_host_adv = {};
-    g_adv_join_queued = false;
-    g_adv_join_captain[0] = g_adv_join_captain[1] = g_adv_join_captain[2] = 0u;
+    withdraw_invite();
 }
 
 SESSION_STATE("adventure.invite", nullptr, clear_invite_state,
@@ -1484,11 +1486,14 @@ LIFECYCLE_HOOK("adventure.session", lifecycle::kSessionEnd, -55, [](const lifecy
 static void host_set_local_invite(const PeerInviteInfo* src, uint8_t origin_peer)
 {
     if (!src || !src->raw_key.v[0]) {
-        g_host_adv = {};
+        withdraw_invite();
         return;
     }
-    bool changed = !g_host_adv.active || g_host_adv.raw_key != src->raw_key || g_host_adv.mission != src->mission ||
-                   g_host_adv.title != src->title;
+    const bool new_target = !g_host_adv.active || g_host_adv.raw_key != src->raw_key ||
+                            g_host_adv.mission != src->mission;
+    const bool changed = new_target || g_host_adv.title != src->title;
+    if (new_target)
+        g_adv_join.queued = false;
     g_host_adv.active = true;
     g_host_adv.raw_key = src->raw_key;
     g_host_adv.mission = src->mission;
@@ -5530,11 +5535,14 @@ static void handle_host_adv(uint8_t from, net::Reader& r)
     if (!is_guest() || from != 0 || !msg.read(r) || !g_quick_join_fix)
         return;
     if (!msg.active) {
-        g_host_adv = {};
+        withdraw_invite();
         return;
     }
-    bool changed = !g_host_adv.active || g_host_adv.raw_key != msg.raw_key || g_host_adv.mission != msg.mission ||
-                   g_host_adv.title != msg.title;
+    const bool new_target = !g_host_adv.active || g_host_adv.raw_key != msg.raw_key ||
+                            g_host_adv.mission != msg.mission;
+    const bool changed = new_target || g_host_adv.title != msg.title;
+    if (new_target)
+        g_adv_join.queued = false;
     g_host_adv.active = true;
     g_host_adv.raw_key = msg.raw_key;
     g_host_adv.mission = msg.mission;
@@ -6659,36 +6667,33 @@ bool join_host_adventure(std::string& err)
         err = "ScenarioRequest_Reset or IStateManager unavailable";
         return false;
     }
-    if (g_adv_join_queued)
+    if (g_adv_join.queued)
         return true;
-    g_adv_join_key[0] = g_host_adv.raw_key.v[0];
-    g_adv_join_key[1] = g_host_adv.raw_key.v[1] ? g_host_adv.raw_key.v[1] : kAdventureResourceType;
-    g_adv_join_key[2] = g_host_adv.raw_key.v[2] ? g_host_adv.raw_key.v[2] : kAdventureGroup;
-    // BUG-1816 (GD-63): Fill req[6..8] with joiner's own local captain key when available instead of zeroing it.
-    creations::Key cap = pick_local_captain_for_quick_join();
-    g_adv_join_captain[0] = cap.instance;
-    g_adv_join_captain[1] = cap.type;
-    g_adv_join_captain[2] = cap.group;
-    g_adv_join_queued = true;
-    H->log(M, SK_INFO, "adventure: guest launching adventure raw=%08X/%08X/%08X captain=%08X/%08X/%08X title='%s' (BUG-1607 BUG-1816)",
-           g_adv_join_key[0], g_adv_join_key[1], g_adv_join_key[2],
-           g_adv_join_captain[0], g_adv_join_captain[1], g_adv_join_captain[2], g_host_adv.title.c_str());
+    const auto cap = pick_local_captain_for_quick_join();
+    void* ticket = g_adv_join.queue(lifecycle::resets(lifecycle::kSession), g_host_adv,
+                                    {{cap.instance, cap.type, cap.group}});
+    const auto& key = g_adv_join.raw_key.v;
+    H->log(M, SK_INFO, "adventure: queued adventure raw=%08X/%08X/%08X captain=%08X/%08X/%08X title='%s' (BUG-1607 BUG-1816)",
+           key[0], key[1], key[2], cap.instance, cap.type, cap.group, g_host_adv.title.c_str());
     H->run_outside_frame(
-        [](void*) {
-            g_adv_join_queued = false;
+        [](void* token) {
+            if (!g_adv_join.take(token, lifecycle::resets(lifecycle::kSession), connected(), g_host_adv))
+                return;
             if (game::mode_id() != modes::kMenu || !a_ScenarioRequestReset || !a_StateManagerGet)
                 return;
+            const auto raw = g_adv_join.raw_key;
+            const auto captain = g_adv_join.captain;
             world::end_cinematic("before adventure launch");
             uint32_t* req = skg::cdecl_call<uint32_t*>(a_ScenarioRequestReset);
             if (!req || !skg::readable(req, 0x30))
                 return;
-            req[0] = g_adv_join_key[0];
-            req[1] = g_adv_join_key[1];
-            req[2] = g_adv_join_key[2];
-            if (g_adv_join_captain[0] != 0) {
-                req[6] = g_adv_join_captain[0];
-                req[7] = g_adv_join_captain[1];
-                req[8] = g_adv_join_captain[2];
+            req[0] = raw.v[0];
+            req[1] = raw.v[1] ? raw.v[1] : kAdventureResourceType;
+            req[2] = raw.v[2] ? raw.v[2] : kAdventureGroup;
+            if (captain.v[0] != 0) {
+                req[6] = captain.v[0];
+                req[7] = captain.v[1];
+                req[8] = captain.v[2];
             }
             req[0x24 / 4] = 2u; // subMode = 2 (Play Mode, verified in GAMenu_Play 0xDFBDE9)
             req[0x28 / 4] = 1u; // entryKind = 1 (Play-only entry from Galaxy Menu, 0xDFBDF0)
@@ -6701,7 +6706,7 @@ bool join_host_adventure(std::string& err)
             uintptr_t fn = *(uintptr_t*)(vt + 0x28);
             skg::thiscall<void>(fn, stm, 0x21851EBEu);
         },
-        nullptr);
+        ticket);
     return true;
 }
 
@@ -6735,7 +6740,7 @@ void tick(double now)
         }
     }
     if (!connected() || !in_scenario()) {
-        if (!connected() && (g_host_adv.active || g_host_adv_sent.raw_key.v[0] || g_adv_join_queued))
+        if (!connected() && (g_host_adv.active || g_host_adv_sent.raw_key.v[0] || g_adv_join.queued))
             clear_invite_state();
         if (connected() && is_host()) {
             wire::Key3 prev_m;
@@ -6799,7 +6804,7 @@ void tick(double now)
 
     if (is_host() && g_quick_join_fix) {
         if (g_host_adv.active)
-            g_host_adv = {};
+            withdraw_invite();
         if (!quick_join_open(state)) {
             if (g_host_adv_sent.active) {
                 g_host_adv_sent.active = false; // keep the key to restore guest invites on exit

@@ -899,6 +899,32 @@ static void test_guest_leader_mission_exit()
     CHECK(leader_visitors.welcome(2, 38) && !leader_visitors.departed.count(2));
 }
 
+static void test_deferred_adventure_join()
+{
+    using namespace adventure;
+    const wire::adventure::HostAdventure invite{1, {{42, 1, 2}}, {{4, 5, 6}}, "quest"};
+    const wire::Key3 captain{{7, 8, 9}};
+    DeferredAdventureJoin pending;
+    auto queue = [&] { return pending.queue(11, invite, captain); };
+    auto withdrawn = invite;
+    withdrawn.active = 0;
+    CHECK(!pending.take(queue(), 11, true, withdrawn));
+    CHECK(!pending.take(queue(), 11, false, invite));
+    CHECK(!pending.take(queue(), 12, true, invite)); // same invitation in a new session
+    auto other = invite;
+    ++other.raw_key.v[2];
+    CHECK(!pending.take(queue(), 11, true, other));
+    other = invite;
+    ++other.mission.v[0];
+    CHECK(!pending.take(queue(), 11, true, other));
+    auto old = queue();
+    pending.queued = false;
+    auto fresh = pending.queue(12, invite, captain);
+    CHECK(!pending.take(old, 12, true, invite) && pending.queued);
+    CHECK(pending.take(fresh, 12, true, invite) && pending.captain == captain);
+    CHECK(!pending.take(fresh, 12, true, invite));
+}
+
 static void test_host_joins_guest_run()
 {
     printf("adventure: F9 host joins two guests in Act 2 without resetting the run\n");
@@ -2915,6 +2941,7 @@ int main()
     test_actor_holding_flag_and_anim_batch();
     test_replay_detector_and_goal_clamp();
     test_guest_leader_mission_exit();
+    test_deferred_adventure_join();
     test_host_joins_guest_run();
     test_peer_election_without_host();
     test_delta_goals_uncredit_and_deaths();

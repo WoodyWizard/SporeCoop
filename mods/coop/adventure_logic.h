@@ -705,6 +705,34 @@ inline bool should_sync_vehicle_hp(float local_hp, float remote_hp)
            std::fabs(local_hp - remote_hp) > 0.05f;
 }
 
+// A callback can outlive its invite, even across reconnects to the same mission.
+// A superseded callback must not consume a newer click.
+struct DeferredAdventureJoin {
+    bool queued = false;
+    uintptr_t ticket = 0;
+    uint32_t session = 0;
+    wire::Key3 raw_key, mission, captain;
+
+    void* queue(uint32_t generation, const auto& invite, wire::Key3 chosen)
+    {
+        queued = true;
+        session = generation;
+        raw_key = invite.raw_key;
+        mission = invite.mission;
+        captain = chosen;
+        return reinterpret_cast<void*>(++ticket);
+    }
+
+    bool take(void* token, uint32_t generation, bool connected, const auto& invite)
+    {
+        if (!queued || reinterpret_cast<uintptr_t>(token) != ticket)
+            return false;
+        queued = false;
+        return session == generation && connected && invite.active &&
+               invite.raw_key == raw_key && invite.mission == mission;
+    }
+};
+
 // Results close Quick Join, but captains still participate in leader election for Play Again.
 inline bool quick_join_open(int32_t state) { return state != 5 && state != 6; }
 
