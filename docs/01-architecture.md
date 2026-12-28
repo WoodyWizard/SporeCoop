@@ -1021,7 +1021,7 @@ BUG-1257 in modes.cpp's GetModelKeyForCellResource hook).
 * Saves: nothing of ours: the population's cells are not in a Cell save (#211's RE; coop_lineage_cells.py checks a
   fresh host save for the 0x7B keys).
 
-## Module dependency boundaries, global-state containment, and frame order (2026-12-28, cq/w2-arch-e1-e2)
+## Module dependency boundaries, global-state containment, and frame order (2026-12-28, cq/w2-arch-e1-e2 / cq/w2-e1-finish)
 <a id="arch-quality-e1-e2"></a>
 
 Stages E1 and E2 of `docs/plan-coop-quality.md` enforce measurable object-level dependency boundaries, contained
@@ -1031,14 +1031,31 @@ core state, explicit frame-order tests, and minimal header fan-out.
   the toolchain's `llvm-nm` (`T`/`B`/`D`/`R` external definitions vs `U` undefined references, excluding self-edges,
   external libraries, and ambiguous definitions), computes Tarjan SCCs (both full and excluding the composition roots
   `coop.cpp`, `game.cpp`, and `session_glue.cpp`), verifies `net/` independence (`net_out_edges=0`), exports optional
-  TSV `(caller, callee, symbols)`, checks `--forbid SRC:DST` invariants, reports `.d` header fan-in (`--includes`), and
-  validates itself on synthetic and compiled fixtures (`--self-test`).
+  TSV `(caller, callee, symbols)`, enforces `--forbid SRC:DST` invariants (all three Stage E1 edges:
+  `store.cpp:world.cpp`, `creations.cpp:species_line.cpp`, and `space_map.cpp:spacecoop.cpp`), reports `.d` header
+  fan-in (`--includes`), and validates itself on synthetic and compiled fixtures (`--self-test`).
+* **One-way store slot-identity boundary (`world.cpp -> store.cpp`, Stage E1).** `store.cpp` and `store.h` no longer
+  include `world.h` or call `world::current_game_key()` (verified by
+  `tools/dep_cycles.py --forbid store.cpp:world.cpp`), and no callback back into `world.cpp` is introduced. Instead,
+  the orchestration callers (`coop.cpp` in `frame_local_update` and the `coop.store` command handler, `savestrip.cpp`
+  in `h_SaveGame`, and `space_map.cpp` in `host_disk_sync`) resolve the normalized slot key
+  `pstore::world_of_game_key(world::current_game_key())` and pass it by value to `store::tick(resolved_slot)`,
+  `store::after_save(resolved_slot)`, and `store::command(..., resolved_slot)`. Filesystem operations and codecs in
+  `store.cpp` and `player_store.h` remain unaware of world discovery while `world.cpp -> store.cpp` stays one-way.
 * **One-way lineage boundary (`species_line.cpp -> creations.cpp`, Stage E1).** `creations.cpp` no longer includes
   `species_line.h` or calls back into `species::*` (verified by `tools/dep_cycles.py --forbid creations.cpp:species_line.cpp`).
   Instead, `species_line.cpp` owns `creations::mine` queries, computes immutable `creations::SaveLineKeys` once per
   save at the `savestrip` save-hook boundary (`creations::set_save_line_keys` / `clear_save_line_keys`), and pushes
   deduplicated `creations::OwnLineSnapshot` updates (`creations::set_own_line_snapshot`) whenever local lineage state
   changes. Both value types live in `creations.h` and are covered natively in `tests/species_tests.cpp`.
+* **One-way Space map-event boundary (`spacecoop.cpp -> space_map.cpp`, Stage E1).** `space_map.cpp` no longer queries
+  `spacecoop::events_and_eco_ui_enabled()` or `spacecoop::active_map_events()` (verified by
+  `tools/dep_cycles.py --forbid space_map.cpp:spacecoop.cpp`). Instead, `spacecoop::draw_overlay()` packs the toggle
+  state and active partner map events into a short-lived read-only `spaceext::OverlayInput`
+  (`spacelogic::MapOverlayInput` / `spacelogic::MapEventInfo` in `space_logic.h`) and passes it by `const` reference
+  through `spaceext::overlay_all(overlay)` into `spacemap::draw_map(const spaceext::OverlayInput&)`. `space_ext.cpp`
+  keeps zero outgoing edges to `spacecoop.cpp` and `space_map.cpp`, while immediate city synchronization requests
+  (`spacemap::sync_colony_cities_now`) continue flowing strictly toward `space_map.cpp`.
 * **`coop_state.h` ownership and containment (Stage E2).** Single-TU globals, hook trampolines, and internal structs
   are kept `static` in their owning TUs (`vote.cpp`, `puppets.cpp`, `session_glue.cpp`, `host_busy.cpp`, `coop.cpp`)
   and exposed only through narrow value or `const`-reference accessors (reducing `coop_state.h` `extern` declarations
@@ -1053,7 +1070,36 @@ core state, explicit frame-order tests, and minimal header fan-out.
   unwind safety on phase exceptions.
 * **Header hygiene (Stage E2).** Redundant `#include "space_ext.h"` imports were removed from `cellsync_internal.h`,
   `tribe_internal.h`, `tribe*.cpp`, and `coop_state.h` (`space_ext.h` fan-in reduced from 66 to 36 TUs), `rivals.h`
-  forward-declares `namespace net { class Session; }`, and 41 unused includes were moved out of `coop_state.h` to the
-  specific core TUs that need them (cutting total `.d` include edges across 140 TUs from 5,619 to 5,260). Public and
-  internal headers touched in E1/E2 (`rivals.h`, `creations.h`, `coop_state.h`, `cellsync_internal.h`,
-  `tribe_internal.h`) compile standalone with `-fsyntax-only`.
+  and `spacecoop.h` forward-declare `namespace net { class Session; }`, and 41 unused includes were moved out of
+  `coop_state.h` to the specific core TUs that need them (cutting total `.d` include edges across 140 TUs from 5,619
+  to 5,260). Public and internal headers touched in E1/E2 (`rivals.h`, `spacecoop.h`, `store.h`, `space_logic.h`,
+  `space_ext.h`, `creations.h`, `coop_state.h`, `cellsync_internal.h`, `tribe_internal.h`) compile standalone with
+  `-fsyntax-only`.
+
+## Space message dispatch split (2026-12-28, cq/w2-space-e3)
+<a id="arch-space-dispatch-e3"></a>
+
+Stage E3 of `docs/plan-coop-quality.md` split the ~1,075-line `spacecoop::on_message` handler along existing
+`MSG_SPACE` protocol boundaries without changing wire bytes, hooks, settings, commands, or lifecycle registrations.
+
+* **Portable envelope and relay decision (`mods/coop/space_dispatch_logic.h`).** `spacedispatch::decide_envelope`,
+  `classify_host_relay`, and `classify_family` centralize `MSG_SPACE` header validation (`kind`, `origin`),
+  `net::space_origin_ok` sender/direction checks (`g_dir_table`), Host relay routing (`BroadcastReliable`,
+  `UnreliableAll` for ephemeral `WC_PLAYER_FX` and non-empty `K_ESCORT_STATE` poses 1..8, and `UnicastReliable` for
+  `.adventure` DBPF ask/chunk packets via `spaceadv::unicast_relay_target`), self-echo suppression, and guest
+  other-save filtering (`spacelogic::space_msg_allowed_in_other_save`). Characterization tests in
+  `tests/space_rivals_tests.cpp` lock host, guest, wrong-sender, wrong-world, duplicate, truncated, and extension-range
+  traces.
+* **Single-entry dispatcher (`mods/coop/spacecoop.cpp`).** `spacecoop::on_message` remains the sole `MSG_SPACE` entry
+  point: it evaluates `spacedispatch::decide_envelope`, performs the selected Host relay once, and routes each accepted
+  packet once via `switch (env.family)` to its owning handler family (never registering a second handler for any kind
+  range).
+
+| File | Entry point / role | MSG_SPACE kinds owned |
+|---|---|---|
+| `space_dispatch_logic.h` | `spacedispatch::decide_envelope`, `classify_host_relay`, `classify_family` | Common header, direction, relay, solo-save, and family routing |
+| `space_dispatch_internal.h` | Shared internal declarations for split handler TUs | Shared between `spacecoop.cpp` and `space_msg_*.cpp` only |
+| `space_msg_events.cpp` | `spacecoop::handle_events_missions_msg` | `K_DOWN` (1), `K_RAID` (2), `K_MISSION` (3), `K_ADV_MISSION` (95), `K_MISSION_CLAIM` (96) |
+| `space_msg_world.cpp` | `spacecoop::handle_world_msg` | `K_TERRA` (4), `K_SCULPT` (7), `K_COLOUR` (8), `K_TERRA_REC` (9), `K_SUPERWEAPON` (97), `K_PLACE_OBJECT` (98), `K_ENTITY_RENAME` (101) |
+| `space_msg_combat.cpp` | `spacecoop::handle_combat_tools_msg` | `K_WORLD_COMBAT` (99), `K_TOOL_FX` (100) |
+| `spacecoop.cpp` | `spacecoop::on_message` (inline Gift/Escort/Extension dispatch) | `K_GIFT` (5), `K_GIFT_BACK` (6), `K_ESCORT_STATE` (102 -> `squadron::on_escort_state`), and `spaceext::dispatch` (10..94) |
