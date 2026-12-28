@@ -1057,6 +1057,8 @@ static void broadcast_adv(wire::adventure::Kind kind, const auto& payload, bool 
 static void send_journal_entry(uint8_t peer, const JournalEntry& e, bool broadcast = false)
 {
     wire::adventure::RunHeader hdr{g_host_journal.mission, g_host_journal.run_id};
+    if (broadcast && (e.kind == EntryKind::Goal || e.kind == EntryKind::GoalUncredit) && e.goal.kind == kGoalKindBring)
+        g_kind6_holds.changed = false; // the reliable tail below includes all current holders
     switch (e.kind) {
     case EntryKind::Goal: {
         WithBringHolds<wire::adventure::Commit> msg{{hdr, e.seq, e.goal}, g_kind6_holds, g_host_journal.current_act};
@@ -1372,7 +1374,7 @@ static void reset_guest_run_state(void* pm, bool reset_journal, bool preserve_li
     g_paired_vehicles.clear();
     g_vehicle_local_to_host.clear();
     g_proposal_dedup.reset();
-    g_kind6_holds.reset();
+    g_guest_journal.reset_local_holds(g_kind6_holds, my_id(), preserve_lives);
     g_goal_visited.reset();
     g_adv_jobs.clear();
     g_buildings.clear();
@@ -1535,12 +1537,28 @@ static void host_broadcast_fallback_invite()
     }
 }
 
+// A saturated Bring goal can change owners without a journal entry.
+static void host_broadcast_welcome(int32_t state, bool force = true)
+{
+    if (is_run_leader())
+        g_host_journal.broadcast_welcome(g_kind6_holds, state, force, [](const auto& msg) {
+            broadcast_adv(wire::adventure::K_WELCOME, msg, true);
+        });
+}
+
+// Flush before returning, including when another player still holds the goal
+// and the normal credit or uncredit broadcast is suppressed.
+struct FlushBringHolds {
+    int32_t state;
+    ~FlushBringHolds() { host_broadcast_welcome(state, false); }
+};
+
 static void on_run_leave(uint8_t id)
 {
     g_party_lives.set_active(id, false);
     auto dropped_k6 = g_kind6_holds.clear_peer(id);
     if (is_run_leader() && g_host_journal.active() && g_host_journal.outcome == 0 && play_full_enabled()) {
-        if (!dropped_k6.empty()) {
+        if (g_kind6_holds.changed) {
             void* pm = nullptr;
             int32_t st = -1, act = -1, comp = -1;
             if (play_info(pm, st, act, comp) && act >= 0) {
@@ -1559,6 +1577,7 @@ static void on_run_leave(uint8_t id)
                         send_journal_entry(0, *e, true);
                     }
                 }
+                host_broadcast_welcome(st, false);
             }
         }
         refresh_party_active_members();
@@ -1836,19 +1855,6 @@ static void queue_jump_to_act(int32_t act)
 }
 
 // ---------------- Native Hooks (E-A) ----------------
-static void host_broadcast_welcome(int32_t state)
-{
-    if (!is_run_leader() || !g_host_journal.active())
-        return;
-    wire::adventure::Welcome w;
-    w.hdr = {g_host_journal.mission, g_host_journal.run_id};
-    w.visitor_id = 0;
-    w.act = g_host_journal.current_act;
-    w.state = state >= 0 ? (uint32_t)state : 0u;
-    w.seq = g_host_journal.next_seq;
-    broadcast_adv(wire::adventure::K_WELCOME, WithBringHolds{w, g_kind6_holds, w.act}, true);
-}
-
 static void send_run_prop_event(const ext::PropEvent& ev)
 {
     if (!play_full_enabled() || !connected())
@@ -2069,6 +2075,7 @@ static void SK_THISCALL h_CreditGoal(void* play, void* goal, void* spatial1, voi
 
     if (is_run_leader()) {
         host_ensure_run(pm, act, state);
+        FlushBringHolds flush{state};
         int32_t before = skg::field<int32_t>(goal, 0x04);
         if (should_hold_adv_jobs_queue(state, pause_guard::no_mp_pause_enabled())) {
             // SGA-16: Under core.no_mp_pause, Esc menu keeps [pm+0x90] == 4 while native simulation
@@ -2077,12 +2084,12 @@ static void SK_THISCALL h_CreditGoal(void* play, void* goal, void* spatial1, voi
             // dropping Defeat/native goal credits until CheckGoalProgress fails the adventure.
             // Commit the delta to g_host_journal now and defer native application via g_adv_jobs
             // (drained synchronously on 4 -> 3 right after call_set_state(play, 3)).
+            if (gd.kind == kGoalKindBring && !g_kind6_holds.peer_holds(gd.act, gd.slot, my_id()))
+                g_kind6_holds.add_hold(gd.act, gd.slot, my_id(), gd.required);
             if (skg::field<uint8_t>(goal, 0x00) != 0)
                 return;
             gd.required = std::min(gd.required, wire::adventure::kMaxGoalCount);
             g_host_journal.seed_goal_count(gd.act, gd.slot, (uint32_t)std::max(0, before));
-            if (gd.kind == kGoalKindBring && !g_kind6_holds.peer_holds(gd.act, gd.slot, my_id()))
-                g_kind6_holds.add_hold(gd.act, gd.slot, my_id(), gd.required);
             if ((gd.kind == kGoalKindMoveTo || gd.kind == kGoalKindGive) && gd.object_id != 0) {
                 if (!g_goal_visited.mark_visited(gd.act, gd.slot, gd.object_id))
                     return;
@@ -2202,6 +2209,7 @@ static void SK_THISCALL h_UncreditGoal(void* play, void* goal, void* spatial)
     }
     if (is_run_leader()) {
         host_ensure_run(pm, act, state);
+        FlushBringHolds flush{state};
         if (gd.kind == kGoalKindBring) {
             const uint8_t me = my_id();
             // Suppress local UncreditGoal when another peer still holds satisfaction for this Kind 6 goal,
@@ -5636,6 +5644,7 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
             return;
         if (!is_live_play(state) || act < 0 || msg.goal.act != (uint32_t)act)
             return;
+        FlushBringHolds flush{state};
         if (msg.goal.kind == kGoalKindBring)
             g_kind6_holds.add_hold(msg.goal.act, msg.goal.slot, from, msg.goal.required);
         if ((msg.goal.kind == kGoalKindMoveTo || msg.goal.kind == kGoalKindGive) && msg.goal.object_id != 0 &&
@@ -5662,6 +5671,7 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
             return;
         if (!is_live_play(state) || act < 0 || msg.goal.act != (uint32_t)act)
             return;
+        FlushBringHolds flush{state};
         if (msg.goal.kind == kGoalKindBring) {
             if (msg.delta > 0) {
                 g_kind6_holds.add_hold(msg.goal.act, msg.goal.slot, from, msg.goal.required);

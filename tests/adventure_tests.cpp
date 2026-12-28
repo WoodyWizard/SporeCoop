@@ -2445,6 +2445,84 @@ static void test_bring_leader_handoff()
     CHECK(received.read(old) && follower.shared_holds.read_tail(old) && follower.shared_holds.slots.empty());
 }
 
+static void test_saturated_bring_handoff()
+{
+    using namespace adventure;
+    const wire::Key3 mission{{11, 22, 33}};
+    HostJournal leader;
+    leader.start_run(mission, 71, 1);
+    Kind6HoldTracker holds;
+    GuestJournal follower;
+    unsigned snapshots = 0;
+    auto receive = [&](const auto& msg) {
+        auto bytes = encode_msg(msg);
+        net::Reader r(bytes.data(), bytes.size());
+        wire::adventure::Welcome w;
+        CHECK(w.read(r));
+        follower.on_welcome(w.hdr.mission, w.hdr.run_id, w.act, w.state, w.seq, false);
+        CHECK(follower.shared_holds.read_tail(r) && !r.left());
+        ++snapshots;
+    };
+    wire::adventure::GoalData goal{1, 0, kGoalKindBring, 12, 0, 1, 0, 0};
+    holds.add_hold(1, 0, 1);
+    CHECK(leader.commit_goal_delta(goal, 1));
+    leader.broadcast_welcome(holds, 3, true, receive);
+    CHECK(follower.shared_holds.peer_holds(1, 0, 1));
+
+    // The second holder has no count delta to broadcast. Replicate ownership exactly once.
+    holds.add_hold(1, 0, 2);
+    CHECK(!leader.commit_goal_delta(goal, 1));
+    leader.broadcast_welcome(holds, 3, false, receive);
+    holds.add_hold(1, 0, 2);
+    leader.broadcast_welcome(holds, 3, false, receive);
+    CHECK(snapshots == 2 && leader.next_seq == 1 && follower.host_seq == 1);
+    auto inherited = follower.take_handoff_holds(mission, true);
+    HostJournal next;
+    next.start_run(mission, 72, 1);
+    next.seed_goal_count(1, 0, 1);
+    for (const auto& drop : inherited.clear_peer(1))
+        next.commit_departure(drop, goal, 3, false);
+    CHECK(inherited.peer_holds(1, 0, 2) && next.goal_counts.at(HostJournal::goal_key(1, 0)) == 1);
+    CHECK(next.entries.empty());
+
+    // A drop and a departure while still saturated must also refresh the snapshot.
+    CHECK(!holds.remove_hold(1, 0, 2));
+    leader.broadcast_welcome(holds, 3, false, receive);
+    CHECK(snapshots == 3 && !follower.shared_holds.peer_holds(1, 0, 2));
+    holds.add_hold(1, 0, 2);
+    leader.broadcast_welcome(holds, 3, false, receive);
+    CHECK(holds.clear_peer(1).empty());
+    leader.broadcast_welcome(holds, 3, false, receive);
+    CHECK(snapshots == 5 && follower.shared_holds.peer_mask(1, 0) == (1u << 2));
+}
+
+static void test_bring_welcome_own_holds()
+{
+    using namespace adventure;
+    const wire::Key3 mission{{11, 22, 33}};
+    Kind6HoldTracker holds, local;
+    holds.add_hold(1, 0, 2);
+    holds.add_hold(1, 0, 3);
+    holds.add_hold(1, 1, 3, 2);
+    holds.add_hold(1, 1, 3, 2);
+    GuestJournal follower;
+    CHECK(follower.on_welcome(mission, 71, 1, 3, 1));
+    wire::adventure::Welcome welcome{{mission, 72}, 0, 1, 3, 0};
+    auto bytes = encode_msg(WithBringHolds{welcome, holds, 1u});
+    net::Reader r(bytes.data(), bytes.size());
+    CHECK(welcome.read(r));
+    CHECK(follower.on_welcome(welcome.hdr.mission, welcome.hdr.run_id, welcome.act, welcome.state, welcome.seq, false));
+    CHECK(follower.shared_holds.read_tail(r));
+    follower.reset_local_holds(local, 3, true);
+    CHECK(local.peer_mask(1, 0) == (1u << 3));
+    CHECK(local.remove_hold(1, 0, 3)); // must send -1 even when another peer holds the same goal
+    CHECK(!local.remove_hold(1, 0, 3));
+    CHECK(local.remove_hold(1, 1, 3, 2) && local.remove_hold(1, 1, 3, 2));
+    CHECK(follower.shared_holds.total_holds(1, 0) == 2);
+    follower.reset_local_holds(local, 3, false);
+    CHECK(local.slots.empty());
+}
+
 static void test_paused_departure()
 {
     using namespace adventure;
@@ -2741,6 +2819,8 @@ static void test_evicted_run_prefix()
 int main()
 {
     test_bring_leader_handoff();
+    test_saturated_bring_handoff();
+    test_bring_welcome_own_holds();
     test_paused_departure();
     test_duplicate_building_death();
     test_compact_multi_act_death();

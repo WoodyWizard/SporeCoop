@@ -837,10 +837,15 @@ struct Kind6HoldTracker {
         uint32_t required = 1;
     };
     std::map<uint64_t, SlotCounts> slots;
+    bool changed = false;
 
     static uint64_t key(uint32_t act, uint32_t slot) { return ((uint64_t)act << 32) | slot; }
 
-    void reset() { slots.clear(); }
+    void reset()
+    {
+        slots.clear();
+        changed = false;
+    }
 
     bool peer_holds(uint32_t act, uint32_t slot, uint8_t peer_id) const
     {
@@ -884,8 +889,10 @@ struct Kind6HoldTracker {
         auto& sc = slots[key(act, slot)];
         uint32_t cap = std::clamp(required > 0 ? required : 1u, 1u, 255u);
         sc.required = std::max(sc.required, cap);
-        if (sc.by_peer[peer_id] < cap)
+        if (sc.by_peer[peer_id] < cap) {
             sc.by_peer[peer_id]++;
+            changed = true;
+        }
     }
 
     // Removes one hold from `peer_id`. Returns true ONLY if `peer_id` held satisfaction AND removing it should
@@ -898,6 +905,7 @@ struct Kind6HoldTracker {
         if (it == slots.end() || it->second.by_peer[peer_id] == 0)
             return false;
         it->second.by_peer[peer_id]--;
+        changed = true;
         uint32_t req = std::max(required > 0 ? required : 1u, it->second.required);
         uint32_t sum = 0;
         for (uint8_t c : it->second.by_peer)
@@ -977,6 +985,7 @@ struct Kind6HoldTracker {
             for (uint8_t c : it->second.by_peer)
                 before_sum += c;
             it->second.by_peer[peer_id] = 0;
+            changed = true;
             uint32_t after_sum = before_sum - had;
             uint32_t before_eff = std::min(before_sum, req);
             uint32_t after_eff = std::min(after_sum, req);
@@ -1459,6 +1468,15 @@ struct HostJournal {
 
     bool active() const { return run_id != 0; }
 
+    void broadcast_welcome(Kind6HoldTracker& holds, int32_t state, bool force, auto send) const
+    {
+        if (!active() || (!force && (!holds.changed || outcome)))
+            return;
+        wire::adventure::Welcome w{{mission, run_id}, 0, current_act, (uint32_t)std::max(0, state), next_seq};
+        send(WithBringHolds{w, holds, current_act});
+        holds.changed = false;
+    }
+
     bool needs_restart(int32_t act, int32_t state, bool outcome_queued = false) const
     {
         // A party failure can seal the journal one frame before native SetState runs.
@@ -1669,6 +1687,21 @@ struct GuestJournal {
         shared_holds.reset();
         skipped_deaths.clear();
         death_attempts = 0;
+    }
+
+    void reset_local_holds(Kind6HoldTracker& local, uint8_t peer, bool continuing) const
+    {
+        local.reset();
+        if (!continuing || peer >= Kind6HoldTracker::kMaxPeers)
+            return;
+        // Follower drops must propose -1 independently of other peers' holds.
+        for (const auto& [key, counts] : shared_holds.slots) {
+            if (!counts.by_peer[peer])
+                continue;
+            auto& own = local.slots[key];
+            own.required = counts.required;
+            own.by_peer[peer] = counts.by_peer[peer];
+        }
     }
 
     Kind6HoldTracker take_handoff_holds(const wire::Key3& m, bool continuing)
