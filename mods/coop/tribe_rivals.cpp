@@ -4569,6 +4569,8 @@ static void host_ensure_assignments(double now)
             bool live_hut = tribe_has_live_hut(t, &hut_hp);
             sites.push_back(
                 {tribe_pol(t), p.x, p.y, p.z, t == pt, tribe_conquered(t), is_player_owned_tribe(t), live_hut, hut_hp});
+            if (is_eligible_rival_tribe(sites.back()))
+                sites.back().population = counted_tribe_members(t);
         }
         // Try persisted assignment by stable player key first (matches pol first, then pos; rejects dead-hut/conquered).
         void* picked = nullptr;

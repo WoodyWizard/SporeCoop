@@ -35,6 +35,16 @@ static void test_pick_rival_tribe()
     CHECK(pick_rival_tribe(sites, 0.f, 0.f, 0.f, rivals::BaseDistance::Middle) == 2);
     CHECK(pick_rival_tribe(sites, 0.f, 0.f, 0.f, rivals::BaseDistance::Far) == 3);
 
+    // A fresh takeover resets the hut to tier zero, even for an advanced NPC village.
+    sites[1].population = 8;
+    sites[2].population = 6;
+    sites[3].population = 9;
+    for (auto dist : {rivals::BaseDistance::Near, rivals::BaseDistance::Middle, rivals::BaseDistance::Far})
+        CHECK(pick_rival_tribe(sites, 0.f, 0.f, 0.f, dist) == 2);
+    CHECK(match_persisted_tribe(sites, 0x200, 0.f, 0.f, 0.f) == 1);
+    sites[2].population = 7;
+    CHECK(pick_rival_tribe(sites, 0.f, 0.f, 0.f, rivals::BaseDistance::Near) == 1);
+
     sites[1].taken = true;
     sites[2].taken = true;
     sites[3].taken = true;

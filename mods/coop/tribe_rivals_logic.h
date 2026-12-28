@@ -36,6 +36,7 @@ struct TribeSite {
     bool taken = false;
     bool has_live_hut = true;
     float hut_hp = 100.0f;
+    int population = 0;
 };
 
 inline bool is_eligible_rival_tribe(const TribeSite& s)
@@ -84,6 +85,8 @@ inline int64_t dist_key_mm(float d)
     return (int64_t)std::llround(c * 1000.0);
 }
 
+inline int tribe_pop_cap(uint32_t hut_tier);
+
 // Picks an available NPC cTribe site at the requested base distance from the host's village.
 // Returns index into `sites`, or -1 if no eligible NPC tribe exists.
 inline int pick_rival_tribe(const std::vector<TribeSite>& sites, float host_x, float host_y, float host_z,
@@ -104,6 +107,14 @@ inline int pick_rival_tribe(const std::vector<TribeSite>& sites, float host_x, f
     }
     if (cands.empty())
         return -1;
+    // Only fresh assignments reset the hut. Preserve distance ordering among villages
+    // that fit the new cap, and keep the old fallback if no such village exists.
+    auto fits = [&](const Cand& c) {
+        int pop = sites[c.idx].population;
+        return pop > 0 && pop <= tribe_pop_cap(0);
+    };
+    if (std::any_of(cands.begin(), cands.end(), fits))
+        std::erase_if(cands, [&](const Cand& c) { return !fits(c); });
     std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
         if (a.dq != b.dq)
             return a.dq < b.dq;
