@@ -1459,11 +1459,14 @@ static void flush_guest_dna_task(void*)
         return;
     if (dna_route::host_total(false, g_wstate.host_away, game::avatar() != nullptr) != dna_route::Total::Apply)
         return;
+    const auto target = req.target(g_world);
+    if (target == wire::dna::Target::Ignore)
+        return;
     dna_spend_sample(); // BUG-0466: a spend since the last tick is ours, not undone by this total
     float total = std::max(0.f, req.total + g_dna_spend); // a spend not sent yet stays off
     float before = game::dna(), d = total - before;
-    bool own = req.target(g_world) == wire::dna::Target::Own;
-    bool has_bar = req.tail.has && req.matches_world(g_world) && std::isfinite(req.tail.bar);
+    bool own = target == wire::dna::Target::Own;
+    bool has_bar = req.tail.has && std::isfinite(req.tail.bar);
     g_own_heard = own;
     g_own_bar_heard = req.tail.has ? req.tail.bar : NAN;
     if (own && g_dna_bar_set_fix) {
@@ -1530,7 +1533,7 @@ static void queue_guest_dna(const wire::dna::Total& msg, bool require_host_here)
 static void handle_dna_message(net::Reader& r)
 {
     wire::dna::Total msg;
-    if (!msg.read(r))
+    if (!msg.read(r) || !msg.matches_world(g_world))
         return;
     dna_pace_heard(msg.pace);
     // A live total supersedes any older total cached while elsewhere.
@@ -1567,6 +1570,8 @@ void dna_flush_pending_guest()
         return;
     auto msg = std::move(g_away_total);
     g_away_total = {};
+    if (!msg.matches_world(g_world))
+        return;
     if (own_progress::active()) {
         g_own_totals_ignored++;
         return;

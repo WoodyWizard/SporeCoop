@@ -142,6 +142,22 @@ static void tail()
     net::Reader current(live.data.data(), live.size());
     CHECK(total.read(current) && total.target(0x99) == wire::dna::Target::Own);
     CHECK(total.total == 88 && total.pace == 2 && total.tail.bar == 640);
+    CHECK(total.target(0x77) == wire::dna::Target::Ignore);
+    CHECK(total.target(0) == wire::dna::Target::Own);
+    total.tail.flags = 0;
+    CHECK(total.target(0x77) == wire::dna::Target::Ignore);
+    CHECK(total.target(0x99) == wire::dna::Target::Shared);
+    // Only complete legacy layouts may end early. A partial cause or wallet loses the world tag.
+    net::Writer one;
+    wire::dna::write(one, 80, {{dna_ledger::Cause::Earned, 1, 10}}, 2, t);
+    for (size_t n = 0; n <= one.size(); ++n) {
+        net::Reader r(one.data.data(), n);
+        bool accepted = total.read(r);
+        CHECK(accepted == (n == 4 || n == 11 || n == 12 || n == 21));
+        if (accepted && n < 21)
+            CHECK(total.target(0x99) == wire::dna::Target::Shared);
+    }
+    CHECK(total.parts.size() == 1 && total.parts[0].amount == 10 && total.tail.world == 0x99);
     {   // a 0.7.15 guest reads total, causes, pace and stops: the tail does not disturb it
         net::Reader r(w.data.data(), w.data.size());
         float total = r.f32();

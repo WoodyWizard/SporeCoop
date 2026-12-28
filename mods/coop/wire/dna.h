@@ -37,7 +37,9 @@ struct Total {
         if (!r.left())
             return true;
         unsigned n = r.u8();
-        for (unsigned i = 0; i < n && r.left() >= 6; i++) {
+        if (r.left() < n * 6u)
+            return false;
+        for (unsigned i = 0; i < n; i++) {
             uint8_t cause = r.u8(), player = r.u8();
             float amount = r.f32();
             if (cause >= 1 && cause <= 4 && std::isfinite(amount) && std::fabs(amount) < 100000)
@@ -45,14 +47,20 @@ struct Total {
         }
         if (r.left())
             pace = r.u8();
-        tail = dna_own::Tail::read(r);
+        if (r.left()) {
+            tail = dna_own::Tail::read(r);
+            if (!tail.has)
+                return false;
+        }
         return r.ok();
     }
 
     bool matches_world(uint32_t world) const { return !tail.world || !world || tail.world == world; }
     Target target(uint32_t world) const
     {
-        return tail.own() && matches_world(world) ? Target::Own : Target::Shared;
+        if (!matches_world(world))
+            return Target::Ignore;
+        return tail.own() ? Target::Own : Target::Shared;
     }
 };
 
