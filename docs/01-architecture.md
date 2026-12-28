@@ -6,7 +6,9 @@
 * Game functions are called through a **symbol database** (data), not addresses hardcoded in code:
   supporting another exe version = a new `.sym` file.
 * Mods are separate DLLs and can be **reloaded without restarting the game**.
-* Everything is controlled and checked from outside (a TCP console), for fast tests and RE.
+* Optional external control and inspection via a devkit TCP console (disabled by default in normal play;
+  enabled explicitly via `[sporekit] console_enable=1` in `sporekit.ini` or in lab/dev instances via
+  `-sporekit-profile`, `-sporekit-instance`, or `SPOREKIT_INSTANCE`), for fast tests and RE.
 
 ## 1.2 Layers
 
@@ -21,7 +23,7 @@
  sporekit.dll  (sporekit/)
    │  • log, config, symbol database (data/symbols/*.sym), address rebasing
    │  • hook engine (MinHook), game lifecycle hooks and D3D9 Present
-   │  • main-thread task queue, TCP console (devkit), commands
+   │  • main-thread task queue, optional TCP console (devkit, off by default), commands
    │  • mod manager: mods/*.dll, hot reload
    ▼
  mods/coop.dll, mods/<others>.dll   - C ABI (sdk/include/sporekit.h)
@@ -89,7 +91,7 @@ SporebinEP1/
   steam_api_orig.dll        ← GOG original (renamed on install)
   sporekit.dll
   mods/
-    sporekit.ini            config (console port, mod list, log)
+    sporekit.ini            config (console opt-in/port, mod list, log)
     sporekit/symbols/*.sym
     coop.dll
     coop.ini
@@ -145,13 +147,14 @@ behaviour changed (the proof: docs/10-dev-pipeline.md#pipeline-refactor-proof).
 | puppets.cpp | the partners' puppets (make, drive, despawn, forget, strays), the local state that is sent, partner pass-through, animations, the recorders (coop.track, coop.bodyrec, the monitor's fields, the support trace) |
 | session_glue.cpp | the session callbacks (`setup_callbacks`, the message dispatch), `end_session`, host / join / leave, roles and ready flags, the host's world for its guests (on_mode_change, follow_phase, share retries and waits, the evolution in place, the lobby) |
 | host_busy.cpp | C3 (BUG-1142): the host's busy state for its guests (busy_model.h: classify, Announcer, MSG_HOST_BUSY, HostView) and the guest's wait for the host's pause (docs/01-architecture.md#arch-c2c3-wiring) |
-| coop_state.h | what more than one of these files uses: the shared types, constants and one declaration per shared global or function, grouped by the file that defines it. Only these six files include it |
+| coop_state.h | what more than one of the core files uses: the portable `run_frame_phases` template, shared types, constants, narrow accessors/read-only views, and declarations grouped by defining TU. Included by the 10 core TUs (`coop.cpp`, `coop_cmds.cpp`, `dna.cpp`, `vote.cpp`, `puppets.cpp`, `session_glue.cpp`, `host_busy.cpp`, `civ_arrival.cpp`, `guest_mating.cpp`, `pause_guard.cpp`) |
 
-Rules: the six files are one namespace, `coop_core` (it was coop.cpp's anonymous namespace; coop_state.h has the
-using-directive an anonymous namespace has). What only one file uses stays `static` there; a new shared name gets
-its declaration in coop_state.h under its file. Static initialisation does not cross files: the registrations
-(`COOP_FIX`, `CALL_GUARD`, `PLAYER_STATE`) only store pointers, and their order across files (the link order) is
-used by nothing; `g_sess` and `g_remotes` stay defined next to each other in coop.cpp.
+Rules: the core files share namespace `coop_core` (originally coop.cpp's anonymous namespace; coop_state.h has the
+using-directive an anonymous namespace has). State private to one TU stays `static` in that TU and is exposed only
+through narrow value or `const`-reference accessors where another core TU reads it (no god-context). Static
+initialisation does not cross files: the registrations (`COOP_FIX`, `CALL_GUARD`, `PLAYER_STATE`) only store pointers,
+and their order across files (the link order) is used by nothing; `g_sess` and `g_remotes` stay defined next to each
+other in coop.cpp.
 
 ### The start: sporekit_mod_main
 
@@ -176,20 +179,23 @@ where they were, SporeKit keeps the commands by name):
 
 ### Order of a frame: on_frame
 
-The frame-wide scopes (`modes::CellScope`, BUG-0271; `game::LiveScope`, BUG-0426) and `now` are on_frame's; the
-phases run in this order, and the order is part of the fixes named:
+The frame-wide scopes (`skg::ReadRegionScope`, BUG-0791; `modes::CellScope`, BUG-0271; `game::LiveScope`, BUG-0426)
+and `now` are `on_frame`'s; `on_frame` dispatches the 9 phases through `coop_core::run_frame_phases` (in
+`coop_state.h`, also tested natively in `tests/core_tests.cpp`) with `diag_perf::Phase` timing scopes
+(`World -> Networking -> UI -> World -> Networking -> World -> Networking -> World`). The order is part of the fixes
+named:
 
 | # | Phase | Contract |
 |---|---|---|
 | 1 | frame_observe | before any message: frame timing and the session clock (support::tick first), the stage counters (`game::stage_epoch_tick`, BUG-0217: before any message or module tick), the world identity (`world_id_tick`, C2: the world-change hooks and the WORLD_STATE resets, BUG-0217 / BUG-0223 / BUG-1055, #arch-c2c3-wiring), the puppets forgotten when the local entity went (`avatar_change_check`, BUG-0091), the puppets / proxies / bodies read as drawn (monitor, bodyrec) |
-| 2 | frame_receive | `g_sess.update()`: every message of this update; the host's WELCOME world and every handler see the last frame's `g_mode` / `g_world` / `g_local` (BUG-0231); then the partner pass-through list and the lobby |
+| 2 | frame_receive | `g_sess.update_receive()`: receives incoming packets and sends urgent ACKs immediately when `ack_urgent()` is armed without running a normal flush; the host's WELCOME world and every handler see the last frame's `g_mode` / `g_world` / `g_local` (BUG-0231); then `lifecycle::pump_game()`, the partner pass-through list, and the lobby |
 | 3 | frame_votes_and_ui | the guest's latency for the drive (BUG-0425, BUG-0651), votes, the own editor, offers, the co-op window, the menu |
-| 4 | frame_world_ticks | the host's world share tick (a guest: a received world waiting), the save strip, npc, player_rules, nest, fields (after the modules that make mirrors), wsync, worldobj, realign, parts, effects, social, the evolution keys, creature_hp, shared resources |
+| 4 | frame_world_ticks | the host's world share tick (a guest: a received world waiting), the save strip, npc, player_rules, nest, fields (after the modules that make mirrors), wsync, worldobj, realign, parts, effects, social, creature_rivals, the evolution keys, creature_hp, shared resources |
 | 5 | frame_send_totals | host: the DNA total (on a change, every 2 s) and the time of day (every 1 s) |
-| 6 | frame_local_update | this frame's `g_mode` (on_mode_change), `g_adapter`, `g_world`, `g_local`; settings, the HUD helpers, the probes, the second avatar check, join apart (BUG-0989) |
-| 7 | frame_stage_ticks | strays, follow_phase, the share wait, host away, the host's busy state and a guest's wait (host_busy_tick, C3), DNA spends and notices, Tribe, Cell, Civ, the squadron, the updater, Space, teamplay |
-| 8 | frame_send_state | our player state (`net::state_due`: every 0.05 s, a stop at once, BUG-1093) and the echo test remote |
-| 9 | frame_drive | every partner's puppet driven (forgotten without a local entity), then coop.track and the support trace |
+| 6 | frame_local_update | this frame's `g_mode` (on_mode_change), `g_adapter`, `g_world`, `g_local`, `g_local_flags`; settings, store, autosave, the HUD helpers, the probes, the second avatar check, join apart (BUG-0989) |
+| 7 | frame_stage_ticks | strays, follow_phase, the share wait, own DNA, host away, `pause_guard::tick`, the host's busy state and a guest's wait (host_busy_tick, C3), guest mating, own progress, DNA spends and notices, Tribe, Cell, Civ, the squadron, the updater, Space, teamplay, revive, fov, adventure, adv_editor |
+| 8 | frame_send_state | fresh local player state (`net::state_due`: every 0.05 s, a stop at once, BUG-1093) using this frame's `frame_local_update` values, echo test remote, and the single normal `g_sess.flush_now()` carrying stage messages and fresh state in the same frame |
+| 9 | frame_drive | every partner's puppet driven (forgotten without a local entity), cocoon cleanup, then coop.track and the support trace |
 
 The keepalive path (a modal dialog stops the frames, the window still pumps messages; `keepalive_task`, outside the
 frame) runs only `g_sess.update()` and, on the host, `world::tick`: none of phases 1 and 3-9 (no stage counters, no
@@ -205,8 +211,9 @@ off it.
 
 **The main thread** (the game's own, the one that calls `IDirect3DDevice9::Present`) runs:
 * SporeKit's boot and the mod's `sporekit_mod_main` (game::init notes the thread id there);
-* `SK_EV_FRAME` callbacks (coop.cpp `on_frame`, inside Present): every module tick, `g_sess.update()` (sends and
-  receives), the lifecycle resets, the call-guard reset;
+* `SK_EV_FRAME` callbacks (coop.cpp `on_frame`, inside Present): every module tick, `g_sess.update_receive()` (phase 2,
+  receiving packets and sending urgent ACKs) and `g_sess.flush_now()` (phase 8, single end-of-frame send flush), the
+  lifecycle resets, the call-guard reset;
 * the task queues of SporeKit (sporekit/console.cpp): `run_on_main` (between frames; a `WM_SK_PUMP` message wakes the
   window procedure, so tasks also run during loading screens) and `run_outside_frame` (`WM_SK_PUMP_OUT`, outside
   Present: UI, fonts, editors, saves, anything that creates D3D resources); console commands with
@@ -229,7 +236,7 @@ one was 0 until the effects module ran).
 | Auto-update (autoupdate.cpp) | the update check / download | WinHTTP, files in the mod folder, its state under `g_mu` | the main thread polls the state under `g_mu` |
 | Memory walk (diag_stats.cpp `mem_walk`) | the support report's memory census | VirtualQuery of the process, its own counters | the main thread reads the result after the thread ended |
 | Support report writer (sreport.cpp) | a problem report | files of the report, its job under `g_job_mx` | `g_job_done`, taken by the main thread's tick |
-| SporeKit console server (sporekit/console.cpp) | SporeKit boot | runs `SK_CMD_ANY_THREAD` commands inline: they read only atomics or state under a lock (`coop.threads`, `coop.sample`); `SK_CMD_NOT_ON_MAIN` ones wait for frames | queues every other command with `run_on_main` / `run_outside_frame` |
+| SporeKit console server (sporekit/console.cpp) | SporeKit boot (only when enabled via `[sporekit] console_enable=1` or lab flags `-sporekit-profile`, `-sporekit-instance`, `SPOREKIT_INSTANCE`; disabled by default in normal play) | runs `SK_CMD_ANY_THREAD` commands inline: they read only atomics or state under a lock (`coop.threads`, `coop.sample`); `SK_CMD_NOT_ON_MAIN` ones wait for frames | queues every other command with `run_on_main` / `run_outside_frame` |
 | SporeKit watchdog, crash report, stack-overflow and report-screenshot threads (watchdog.cpp, diag.cpp, reportshot.cpp) | SporeKit | the frame counter, the fault record, files; the crash report reads coop's diag text under `g_diag_mu` (BUG-1022) | nothing (they report) |
 | The game's UI skinner render thread (Skinner::cSkinPainterPipeline, Tribe / Civ) | the game | calls our effect hooks: a hook body only calls the original and returns (`if (!game::on_main())`), effects.cpp's ring (`g_qlock`) is filled only from the main thread | nothing |
 | The game's planet generation / name threads (Space, BUG-0123) | the game | the seeding hooks keep per-thread state (`t_gen`), nothing else | nothing |
@@ -1013,3 +1020,40 @@ BUG-1257 in modes.cpp's GetModelKeyForCellResource hook).
   cCellGFX::PreloadCreature).
 * Saves: nothing of ours: the population's cells are not in a Cell save (#211's RE; coop_lineage_cells.py checks a
   fresh host save for the 0x7B keys).
+
+## Module dependency boundaries, global-state containment, and frame order (2026-12-28, cq/w2-arch-e1-e2)
+<a id="arch-quality-e1-e2"></a>
+
+Stages E1 and E2 of `docs/plan-coop-quality.md` enforce measurable object-level dependency boundaries, contained
+core state, explicit frame-order tests, and minimal header fan-out.
+
+* **Object-level dependency checker (`tools/dep_cycles.py`).** Scans compiled `build/obj/mods/coop/**/*.o` objects via
+  the toolchain's `llvm-nm` (`T`/`B`/`D`/`R` external definitions vs `U` undefined references, excluding self-edges,
+  external libraries, and ambiguous definitions), computes Tarjan SCCs (both full and excluding the composition roots
+  `coop.cpp`, `game.cpp`, and `session_glue.cpp`), verifies `net/` independence (`net_out_edges=0`), exports optional
+  TSV `(caller, callee, symbols)`, checks `--forbid SRC:DST` invariants, reports `.d` header fan-in (`--includes`), and
+  validates itself on synthetic and compiled fixtures (`--self-test`).
+* **One-way lineage boundary (`species_line.cpp -> creations.cpp`, Stage E1).** `creations.cpp` no longer includes
+  `species_line.h` or calls back into `species::*` (verified by `tools/dep_cycles.py --forbid creations.cpp:species_line.cpp`).
+  Instead, `species_line.cpp` owns `creations::mine` queries, computes immutable `creations::SaveLineKeys` once per
+  save at the `savestrip` save-hook boundary (`creations::set_save_line_keys` / `clear_save_line_keys`), and pushes
+  deduplicated `creations::OwnLineSnapshot` updates (`creations::set_own_line_snapshot`) whenever local lineage state
+  changes. Both value types live in `creations.h` and are covered natively in `tests/species_tests.cpp`.
+* **`coop_state.h` ownership and containment (Stage E2).** Single-TU globals, hook trampolines, and internal structs
+  are kept `static` in their owning TUs (`vote.cpp`, `puppets.cpp`, `session_glue.cpp`, `host_busy.cpp`, `coop.cpp`)
+  and exposed only through narrow value or `const`-reference accessors (reducing `coop_state.h` `extern` declarations
+  from 149 to 59 without creating a replacement global context). Hook installation lives in `vote_install_hooks()` and
+  `puppets_install_hooks()`, and `handle_vote_message()` lives in `vote.cpp` (returning the ended editor ID to
+  `session_glue.cpp` so `vote.cpp -> civ_arrival.cpp` stays absent).
+* **Frame-order contract (`coop_core::run_frame_phases`, Stage E2).** `coop.cpp::on_frame` dispatches its 9 phases
+  through the portable `coop_core::run_frame_phases` template in `coop_state.h`. `tests/core_tests.cpp` exercises the
+  exact production composition (`COOP_FRAME_ORDER_PORTABLE_ONLY`) to verify the 9-phase order, nesting-aware
+  `diag_perf::PhaseTracker` buckets, prior-frame `g_mode`/`g_world` visibility and urgent ACK without normal flush in
+  `frame_receive`, fresh state via `net::state_due` plus the single `flush_now()` in `frame_send_state`, and RAII scope
+  unwind safety on phase exceptions.
+* **Header hygiene (Stage E2).** Redundant `#include "space_ext.h"` imports were removed from `cellsync_internal.h`,
+  `tribe_internal.h`, `tribe*.cpp`, and `coop_state.h` (`space_ext.h` fan-in reduced from 66 to 36 TUs), `rivals.h`
+  forward-declares `namespace net { class Session; }`, and 41 unused includes were moved out of `coop_state.h` to the
+  specific core TUs that need them (cutting total `.d` include edges across 140 TUs from 5,619 to 5,260). Public and
+  internal headers touched in E1/E2 (`rivals.h`, `creations.h`, `coop_state.h`, `cellsync_internal.h`,
+  `tribe_internal.h`) compile standalone with `-fsyntax-only`.

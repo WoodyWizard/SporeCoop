@@ -604,6 +604,84 @@ static void test_net03_bundle_and_apply_queue_caps()
     CHECK(model_paint::kApplyOpsPerTask >= 1 && model_paint::kApplyOpsPerTask <= 8);
 }
 
+static void test_e1_save_line_keys_and_own_line_snapshot()
+{
+    printf("Stage E1 immutable SaveLineKeys and OwnLineSnapshot (creations -> species_line removal)\n");
+    constexpr uint32_t kBld = 0x2399BE55u;
+    constexpr uint32_t kBldG = 0x40636200u;
+    constexpr uint32_t kCll = 0x3D97A8E4u;
+    constexpr uint32_t kCllG = 0x40616200u;
+
+    // 5 transferred creation sets + description (guest 0x7C creature, tribe outfit 0x7B, civ outfit 0x7B,
+    // vehicle 0x7B, building 0x7B, plus historical cell/description pair from a player who left).
+    creations::SaveLineKeys snap;
+    const uint32_t kGuestCrt = 0x7C111111u;
+    const uint32_t kTribeOut = shared_instance(0x100001u);
+    const uint32_t kCivOut = shared_instance(0x100002u);
+    const uint32_t kCivVeh = shared_instance(0x100003u);
+    const uint32_t kCivBld = shared_instance(0x100004u);
+    const uint32_t kHistCrt = 0x7C222222u;
+    snap.shared_instances = {kTribeOut, kCivOut, kCivVeh, kCivBld};
+    snap.pairs = {{kHistCrt, kCrtG}, {kGuestCrt, kCrtG}};
+    std::sort(snap.pairs.begin(), snap.pairs.end());
+    snap.exact = {{kGuestCrt, kCrt, kCrtG}, {kCivVeh, kVeh, kVehG}, {kCivBld, kBld, kBldG}};
+    std::sort(snap.exact.begin(), snap.exact.end());
+
+    // All 5 active/historical species-line creation types delegate to species_line/civ_own_designs filters
+    CHECK(snap.contains(kGuestCrt, kCrt, kCrtG));
+    CHECK(creations::should_delegate_save_key_to_line(kGuestCrt, kCrt, snap.contains(kGuestCrt, kCrt, kCrtG)));
+    CHECK(creations::should_delegate_save_key_to_line(kTribeOut, kCrt, snap.contains(kTribeOut, kCrt, kCrtG)));
+    CHECK(creations::should_delegate_save_key_to_line(kCivOut, kCrt, snap.contains(kCivOut, kCrt, kCrtG)));
+    CHECK(creations::should_delegate_save_key_to_line(kCivVeh, kVeh, snap.contains(kCivVeh, kVeh, kVehG)));
+    CHECK(creations::should_delegate_save_key_to_line(kCivBld, kBld, snap.contains(kCivBld, kBld, kBldG)));
+    CHECK(creations::should_delegate_save_key_to_line(kHistCrt, kCrt, snap.contains(kHistCrt, kCrt, kCrtG)));
+
+    // Temporary non-line keys (0x7A captain, 0x7D host remap, non-line 0x7C cell, unknown 0x7B) are NOT
+    // delegated so creations_save_key_filter strips them cleanly to orig/world/zero.
+    CHECK(!snap.contains(0x7A000001u, kCrt, kCrtG));
+    CHECK(!creations::should_delegate_save_key_to_line(0x7A000001u, kCrt, snap.contains(0x7A000001u, kCrt, kCrtG)));
+    CHECK(!snap.contains(0x7D000002u, kVeh, kVehG));
+    CHECK(!creations::should_delegate_save_key_to_line(0x7D000002u, kVeh, snap.contains(0x7D000002u, kVeh, kVehG)));
+    CHECK(!creations::should_delegate_save_key_to_line(0x7C999999u, kCll, snap.contains(0x7C999999u, kCll, kCllG)));
+    CHECK(!snap.contains(shared_instance(0x999999u), kCrt, kCrtG));
+    CHECK(!snap.contains(0u, kCrt, kCrtG));
+
+    // Cleared snapshot after save completion delegates nothing
+    creations::SaveLineKeys empty;
+    CHECK(empty.empty());
+    CHECK(!empty.contains(kGuestCrt, kCrt, kCrtG));
+    CHECK(!empty.contains(kTribeOut, kCrt, kCrtG));
+
+    // OwnLineSnapshot: guest species, editor return, host-accepted 5 sets, and session-end reset
+    creations::OwnLineSnapshot own;
+    CHECK(!own.has_line_progress());
+    CHECK(!own.is_exempt_creature(0x06111111u));
+    CHECK(!own.is_exempt_creature(0u));
+
+    // Host responds kStored -> own_ready becomes true; creature and tribe outfit exempt on rejoin/editor return
+    own.own_ready = true;
+    own.own_creature = 0x06111111u;
+    own.own_tribe = 0x06222222u;
+    own.host_took_own = {0x06222222u, 0x06333333u, 0x06444444u, 0x06555555u, 0x06666666u};
+    CHECK(own.has_line_progress());
+    CHECK(own.is_exempt_creature(0x06111111u));
+    CHECK(own.is_exempt_creature(0x06222222u));
+    CHECK(own.is_exempt_creature(0x06333333u));
+    CHECK(own.is_exempt_creature(0x06666666u));
+    CHECK(!own.is_exempt_creature(0x06777777u));
+
+    // Editor return replaces own_creature -> newly returned creation becomes exempt
+    own.own_creature = 0x06888888u;
+    CHECK(own.is_exempt_creature(0x06888888u));
+    CHECK(!own.is_exempt_creature(0x06111111u));
+
+    // Session reset clears all own-line exemptions
+    own = {};
+    CHECK(!own.has_line_progress());
+    CHECK(!own.is_exempt_creature(0x06888888u));
+    CHECK(!own.is_exempt_creature(0x06333333u));
+}
+
 int main()
 {
     test_rules();
@@ -619,6 +697,7 @@ int main()
     test_cell_creature_twins_and_wobj_helpers();
     test_net01_symmetry_and_live_tier();
     test_net03_bundle_and_apply_queue_caps();
+    test_e1_save_line_keys_and_own_line_snapshot();
     if (g_fail) {
         printf("species_tests: %d FAILED\n", g_fail);
         return 1;

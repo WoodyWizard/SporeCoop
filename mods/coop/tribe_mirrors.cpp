@@ -24,7 +24,6 @@
 #include "modes.h"
 #include "npc.h"
 #include "savestrip.h"
-#include "space_ext.h"
 #include "stage_epoch.h"
 #include "world.h"
 #include "owner_claims.h"

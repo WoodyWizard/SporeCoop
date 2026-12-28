@@ -15,7 +15,6 @@
 #include "share_logic.h"
 #include "space_ext.h"
 #include "space_rivals.h"
-#include "species_line.h"
 #include "species_line_core.h"
 #include "sui.h"
 #include "world_name.h"
@@ -5096,6 +5095,14 @@ static void ufo_save_end()
     g_ufo_saving = false;
 }
 
+// Stage E1: Immutable read-only snapshots supplied from species_line.cpp (no creations -> species_line calls).
+static SaveLineKeys g_save_line_keys;
+static OwnLineSnapshot g_own_line;
+
+void set_save_line_keys(SaveLineKeys keys) { g_save_line_keys = std::move(keys); }
+void clear_save_line_keys() { g_save_line_keys = {}; }
+void set_own_line_snapshot(OwnLineSnapshot snap) { g_own_line = std::move(snap); }
+
 // Audit #303 #1, #280 VA-P1-01 & CORE-07: strip any session-ephemeral (0x7A/0x7B/0x7C/0x7D) key from .spo save
 // streams. Delegate species-line keys (0x7B creatures/vehicles/buildings and 0x7C line creatures) to
 // species_line::save_key_filter and civ_own_designs::save_key_filter so saves substitute the world's species/culture
@@ -5104,7 +5111,7 @@ static bool creations_save_key_filter(uint32_t k[3])
 {
     if (!k[0] || !is_ephemeral_instance(k[0]))
         return false;
-    if (should_delegate_save_key_to_line(k[0], k[1], species::is_line_key({k[0], k[1], k[2]})))
+    if (should_delegate_save_key_to_line(k[0], k[1], g_save_line_keys.contains(k[0], k[1], k[2])))
         return false;
     Key orig = ephemeral_orig({k[0], k[1], k[2]});
     if (!orig.instance || is_ephemeral_instance(orig.instance)) {
@@ -5820,6 +5827,7 @@ void on_session_end()
 {
     ++g_apply_gen;
     g_apply_ops.clear();
+    g_own_line = {};
     g_avatar_swap.active = false;
     g_cell_swap.active = false;
     captain_end(); // BUG-1279, BUG-1262
@@ -6196,16 +6204,8 @@ static bool recorded_for_world(Kind k, const Key& key, uint32_t w = 0)
         w = modes::current_world();
     if (w && world_record(k, w) == key.instance)
         return true;
-    if (k == kCreature) {
-        if (species::host_took(key))
-            return true;
-        Key lk = species::own_key(species::Stage::Creature);
-        if (lk.instance && lk.instance == key.instance)
-            return true;
-        Key tk = species::own_key(species::Stage::Tribe);
-        if (tk.instance && tk.instance == key.instance)
-            return true;
-    }
+    if (k == kCreature && g_own_line.is_exempt_creature(key.instance))
+        return true;
     return false;
 }
 
@@ -6288,8 +6288,7 @@ bool choice_starter_blocked(Kind k, int* out_cost, int* out_max_abil, bool* out_
     const uint32_t hw = (C.sess && C.sess->connected()) ? coop_core::host_save_known() : 0u;
     const bool matches_rec = recorded_for_world(k, cur.key, hw);
     const bool world_prog = hw != 0 && world_record(k, hw) != 0;
-    const bool line_prog =
-        k == kCreature && species::own_ready() && species::own_key(species::Stage::Creature).instance != 0;
+    const bool line_prog = k == kCreature && g_own_line.has_line_progress();
     if (!model_paint::lobby_starter_warn_allowed(matches_rec, world_prog, line_prog))
         return false;
     PartSummary ps;

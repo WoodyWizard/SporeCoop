@@ -8,12 +8,23 @@
 #include "lifecycle.h"
 #include "coop_state.h"
 #include "cell_logic.h"
+#include "civ.h"
 #include "cocoon.h"
+#include "creature_hp.h"
 #include "creature_rivals.h"
+#include "diag_coop.h"
+#include "find.h"
 #include "i18n.h"
 #include "own_progress.h"
 #include "own_world.h"
+#include "parts.h"
 #include "rivals.h"
+#include "shared.h"
+#include "spacecoop.h"
+#include "squadron.h"
+#include "tribe.h"
+#include "view_centres.h"
+#include "worldobj.h"
 
 namespace coop_core {
 
@@ -21,10 +32,13 @@ namespace coop_core {
 // between two frames: the messages queued meanwhile are handled first). Animations and despawns
 // only touch a creature puppet that is still in the game's object list. `coop.framefix 0` restores
 // the old order and the unchecked calls (tests).
-bool g_frame_fix = true;
+static bool g_frame_fix = true;
 COOP_FIX_UNSAFE("core.frame", "BUG-0091", g_frame_fix, "core: animations and despawns only touch a puppet the game still lists (coop.framefix)");
 // calls that met a puppet the game no longer lists: dropped (fix on) / made anyway (framefix 0)
-PuppetStats g_puppet_stats;
+static PuppetStats g_puppet_stats;
+bool frame_fix_enabled() { return g_frame_fix; }
+void set_frame_fix(bool on) { g_frame_fix = on; }
+const PuppetStats& puppet_stats() { return g_puppet_stats; }
 bool creature_puppet(const modes::Adapter* a)
 {
     return a && (a == modes::for_mode(modes::kCreature) || a == modes::for_mode(modes::kScenario));
@@ -268,14 +282,33 @@ void note_puppet_destroyed(void* obj)
     }
 }
 
+// Creature puppets the game did not destroy when we forgot them: the creature stage world stays
+// through the editor (the local avatar is gone meanwhile), so the old puppet stood on as an
+// unregistered creature, an NPC with its own AI in the nestless herd made for it.
+struct Stray {
+    void* c;
+    void* herd;
+    uint32_t species;
+    uint32_t world;
+    double since;
+};
+
 uint32_t g_mode = 0, g_world = 0;
-bool g_save_on_share = true; // host saves before sending the world, so guests get the current state
 const modes::Adapter* g_adapter = nullptr;
-bool g_puppet_hold = false; // tests (coop.puppet hold): remote puppets are not driven (BUG-0251), never saved
-double g_puppet_hide_until = 0; // tests (coop.puppet respawn <s>): partners' puppets stay away until then (BUG-0453)
+static bool g_puppet_hold = false; // tests (coop.puppet hold): remote puppets are not driven (BUG-0251), never saved
+static double g_puppet_hide_until = 0; // tests (coop.puppet respawn <s>): partners' puppets stay away until then (BUG-0453)
 void* g_local = nullptr; // entity the local player controls (adapter specific)
 
-std::vector<Stray> g_strays;
+static std::vector<Stray> g_strays;
+size_t stray_count() { return g_strays.size(); }
+bool puppet_hold_enabled() { return g_puppet_hold; }
+void set_puppet_hold(bool on) { g_puppet_hold = on; }
+void set_puppet_hide_until(double t) { g_puppet_hide_until = t; }
+void puppets_clear_test_holds()
+{
+    g_puppet_hold = false;
+    g_puppet_hide_until = 0;
+}
 static std::vector<uint32_t> g_stray_serials; // BUG-1714 (CRE-32): parallel object_serial table against pointer-reuse ABA
 SESSION_STATE(
     "puppets.strays", nullptr,
@@ -342,8 +375,13 @@ void remove_strays(double now)
 
 
 // tests (coop.hoststate mode <hex> <seconds>, BUG-0233): the mode our states report, for a while
-uint32_t g_state_mode_override = 0;
-double g_state_mode_until = 0;
+static uint32_t g_state_mode_override = 0;
+static double g_state_mode_until = 0;
+uint32_t state_mode_override() { return g_state_mode_override; }
+double state_mode_override_remaining(double now) { return std::max(0.0, g_state_mode_until - now); }
+bool state_mode_override_active(double now) { return g_state_mode_override != 0 && now < g_state_mode_until; }
+void set_state_mode_override(uint32_t mode, double until) { g_state_mode_override = mode; g_state_mode_until = until; }
+void clear_state_mode_override() { g_state_mode_override = 0; }
 
 // BUG-0271: what our last frame found may be gone by now. Console commands and network callbacks
 // also run between frames, even from the game's message pump inside a stage teardown (the host's
@@ -389,14 +427,14 @@ void* creature_puppet_live(uint8_t id)
 //     ray) refuses a partner's puppet in the combat stance: the hover and the click take the object behind it.
 // With friendly fire on or in Rivals nothing changes. Accepted: players' creatures can stand inside each other.
 // Off: 0.7.12.
-bool g_partner_pass_fix = true;
+static bool g_partner_pass_fix = true;
 COOP_FIX("creature.partner_pass", "BUG-0913", g_partner_pass_fix, "creature: with friendly fire off a player walks through a partner's creature and a click goes to the animal behind it");
 // what the hooks read (they may run inside Havok's step): written once a frame by partner_pass_tick
 static void* volatile g_pass_avatar;
-void* volatile g_pass_puppets[8];
+static void* volatile g_pass_puppets[8];
 static void* volatile g_social_puppets[8];
-volatile bool g_pass_on;
-uintptr_t a_AbilityModeCore;
+static volatile bool g_pass_on;
+static uintptr_t a_AbilityModeCore;
 // BUG-1250 (players' video): in the social stance the partner's creature got the green ring and its name plate under
 // the cursor, so the players thought it could be befriended or taken into the pack; a click on it starts nothing (no
 // social game with a puppet, BUG-1241). The hover filter refused it only in the combat stance and only with friendly
@@ -404,7 +442,7 @@ uintptr_t a_AbilityModeCore;
 // the hover and the click take the creature behind it. `coop.fix creature.partner_social_hover off`: as 0.7.15.
 static bool g_social_hover_fix = true;
 COOP_FIX("creature.partner_social_hover", "BUG-1250", g_social_hover_fix, "creature: in the social stance a partner's creature gets no green ring or name plate under the cursor (it cannot be befriended)");
-volatile bool g_social_hover_on;
+static volatile bool g_social_hover_on;
 static void clear_pass_puppet(void* p)
 {
     if (!p)
@@ -498,8 +536,10 @@ static void* collidable_phantom(uint8_t* c)
     uint8_t* wo = c + *(int32_t*)(c + 0x10);
     return *(void**)(wo + 0xC);
 }
-CollEnabled_t o_CollEnabled;
-uint8_t* SK_THISCALL h_CollEnabled(void* self, uint8_t* out, uint8_t* a, uint8_t* b)
+using CollEnabled_t = uint8_t*(SK_THISCALL*)(void*, uint8_t*, uint8_t*, uint8_t*);
+using HoverFilter_t = bool(SK_CDECL*)(void**);
+static CollEnabled_t o_CollEnabled;
+static uint8_t* SK_THISCALL h_CollEnabled(void* self, uint8_t* out, uint8_t* a, uint8_t* b)
 {
     if (g_pass_on && out && a && b) {
         void* av = g_pass_avatar;
@@ -521,8 +561,8 @@ uint8_t* SK_THISCALL h_CollEnabled(void* self, uint8_t* out, uint8_t* a, uint8_t
     }
     return o_CollEnabled(self, out, a, b);
 }
-HoverFilter_t o_HoverFilter;
-bool SK_CDECL h_HoverFilter(void** hit)
+static HoverFilter_t o_HoverFilter;
+static bool SK_CDECL h_HoverFilter(void** hit)
 {
     if ((g_pass_on || g_social_hover_on) && hit && hit[0] && a_AbilityModeCore) {
         int mode = skg::cdecl_call<int>(a_AbilityModeCore); // 0 the social stance, 1 the combat stance
@@ -723,7 +763,7 @@ void track_tick(double now)
         TrackSample& x = track_one(255, g_local, nullptr, 0, now);
         x.ranims = g_own_anims; // the own avatar: its animations sent (MSG_ANIM)
         x.ranim = g_own_anim_last;
-        x.age = (float)(now - g_last_send); // (with net.send_phase: since the last state was due)
+        x.age = (float)(now - last_state_send_time()); // (with net.send_phase: since the last state was due)
     }
     for (auto& [id, r] : g_remotes) {
         void* pp = puppet_now(r);
@@ -1093,7 +1133,8 @@ void drive_puppet(Remote& r, double now)
 }
 
 // ---- support trace (trace.h, docs/REPORTING.md#reporting-reading-logs) ----
-double g_trace_at = -100, g_trace_body_at = -100, g_trace_stage_at = -100, g_trace_ver_at = -100;
+static double g_trace_at = -100, g_trace_body_at = -100, g_trace_stage_at = -100, g_trace_ver_at = -100;
+void reset_trace_timers() { g_trace_at = g_trace_body_at = g_trace_stage_at = -100; }
 uint32_t g_trace_mode = 0, g_trace_world = 0, g_trace_own_body = 0;
 double g_trace_since = 0; // when the mode / world of the last "stage:" line began
 bool g_trace_dead = false;
@@ -1512,7 +1553,7 @@ void trace_tick(double now)
              modes::current_world_name().c_str(), have ? "yes" : "no", st.pos.x, st.pos.y, st.pos.z, st.health,
              st.max_health, g_mode == modes::kCell ? "-" : trace::hex(st.species).c_str(), (unsigned)st.flags,
              game::avatar() ? game::dna() : -1.f, res.empty() ? "" : " ", res.c_str(), (int)g_wstate.host_away,
-             g_vote.active ? "on" : "off", coop_ui::input_lock_now(), trace::hex(g_own_editor_due).c_str());
+             g_vote.active ? "on" : "off", coop_ui::input_lock_now(), trace::hex(own_editor_due()).c_str());
     if (const char* why = share_wait_reason()) // BUG-0382 (new fields go at the end: monitor.py)
         snprintf(b + strlen(b), sizeof b - strlen(b), " share_wait=%s", why);
     if (unsigned gb = game_busy()) // BUG-0404: the busy gate (census / sync checks skip a game that stands)
@@ -1727,6 +1768,31 @@ void on_remote_anim(const net::AnimEvent& ev)
     g_puppet_stats.anims_played++;
     it->second.anims++;
     it->second.anim_last = ev.anim;
+}
+
+void puppets_install_hooks()
+{
+    a_AbilityModeCore = H->sym("Simulator::cCreatureGameData::GetAbilityMode"); // BUG-0913
+    if (uintptr_t a = H->sym("SporeCoop::Havok_GroupFilter_IsCollisionEnabled"))
+        H->hook_create(M, (void*)a, (void*)h_CollEnabled, (void**)&o_CollEnabled);
+    if (uintptr_t a = H->sym("SporeCoop::CreatureHoverFilter"))
+        H->hook_create(M, (void*)a, (void*)h_HoverFilter, (void**)&o_HoverFilter);
+}
+
+std::string partner_pass_status()
+{
+    int n = 0;
+    for (void* p : g_pass_puppets)
+        n += p != nullptr;
+    char buf[320];
+    snprintf(buf, sizeof buf,
+             "fix=%d on=%d puppets=%d pairs_skipped=%u own_pairs_seen=%u hover_skipped=%u ff=%d "
+             "phantom_pairs=%u/%u/%u social_hover=%d social_hover_skipped=%u",
+             (int)g_partner_pass_fix, (int)g_pass_on, n, g_puppet_stats.pass_pairs, g_puppet_stats.pass_seen_own,
+             g_puppet_stats.pass_hover_skipped, (int)settings::on(settings::kFriendlyFire),
+             g_puppet_stats.pass_phantom_pairs, g_puppet_stats.pass_phantom_own, g_puppet_stats.pass_phantom_partner,
+             (int)g_social_hover_on, g_puppet_stats.social_hover_skipped); // BUG-1250
+    return buf;
 }
 
 } // namespace coop_core

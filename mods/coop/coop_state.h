@@ -8,6 +8,63 @@
 // The moves are proved by tools/refactor_dump.py (docs/10-dev-pipeline.md#pipeline-refactor-proof).
 #pragma once
 
+#include "diag_perf.h"
+
+namespace coop_core {
+
+// Stage E2: single source of truth for on_frame's 9-phase composition and diag_perf phase buckets.
+// Used directly by coop.cpp::on_frame and exercised natively in tests/core_tests.cpp via
+// COOP_FRAME_ORDER_PORTABLE_ONLY.
+template <typename Hooks>
+inline void run_frame_phases(Hooks& h, double now)
+{
+    struct Scope {
+        Hooks& hooks;
+        diag_perf::Phase phase;
+        Scope(Hooks& hk, diag_perf::Phase p) : hooks(hk), phase(p) { hooks.enter_phase(phase); }
+        ~Scope() { hooks.leave_phase(phase); }
+    };
+    h.begin_frame();
+    {
+        Scope sc(h, diag_perf::Phase::World);
+        h.frame_observe(now);
+    }
+    {
+        Scope sc(h, diag_perf::Phase::Networking);
+        h.frame_receive(now);
+    }
+    {
+        Scope sc(h, diag_perf::Phase::UI);
+        h.frame_votes_and_ui(now);
+    }
+    {
+        Scope sc(h, diag_perf::Phase::World);
+        h.frame_world_ticks(now);
+    }
+    {
+        Scope sc(h, diag_perf::Phase::Networking);
+        h.frame_send_totals(now);
+    }
+    {
+        Scope sc(h, diag_perf::Phase::World);
+        h.frame_local_update(now);
+        h.frame_stage_ticks(now);
+    }
+    {
+        Scope sc(h, diag_perf::Phase::Networking);
+        h.frame_send_state(now);
+    }
+    {
+        Scope sc(h, diag_perf::Phase::World);
+        h.frame_drive(now);
+    }
+    h.commit_frame();
+}
+
+} // namespace coop_core
+
+#ifndef COOP_FRAME_ORDER_PORTABLE_ONLY
+
 #include <winsock2.h>
 #include "lifecycle.h"
 #include "chat_state.h"
@@ -17,7 +74,6 @@
 #include <ws2tcpip.h>
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
-#include <iphlpapi.h>
 
 #include <algorithm>
 #include <mutex>
@@ -25,7 +81,6 @@
 #include <array>
 #include <atomic>
 #include <cmath>
-#include <thread>
 #include <csignal>
 #include <cstdio>
 #include <deque>
@@ -33,74 +88,35 @@
 #include <string>
 
 #include "adapters.h"
-#include "adventure.h"
-#include "adv_editor.h"
 #include "coop_ui.h"
 #include "driver.h"
 #include "game.h"
 #include "modes.h"
 #include "stage_epoch.h"
-#include "mouse.h"
-#include "shared.h"
-#include "sui.h"
-#include "teamplay.h"
-#include "tribe.h"
-#include "drama.h"
 #include "cellsync.h"
-#include "audio.h"
-#include "census.h"
-#include "civ.h"
-#include "autoupdate.h"
-#include "gamefixes.h"
-#include "spacecoop.h"
-#include "squadron.h"
 #include "npc.h"
-#include "creature_hp.h"
-#include "player_rules.h"
-#include "mirror_fx.h"
-#include "effects.h"
-#include "nest.h"
-#include "fields.h"
-#include "wsync.h"
-#include "worldobj.h"
-#include "realign.h"
-#include "parts.h"
-#include "rejoin.h"
 #include "savestrip.h"
-#include "cell_logic.h"
 #include "busy.h"
 #include "social.h"
 #include "world.h"
-#include "find.h"
 #include "net/discovery.h"
 #include "net/fixes.h"
 #include "net/give_target.h"
 #include "net/interp.h"
-#include "net/lobby.h"
 #include "net/session.h"
-#include "net/utf8.h"
 #include "creations.h"
 #include "notify.h"
-#include "hud_portrait.h"
-#include "notify_text.h"
 #include "syncdbg.h"
 #include "sporekit.h"
 #include "sporekit_game.hpp"
 #include "fixes.h"
-#include <shlobj.h>
-#include "share_wait.h"
 #include "dna_route.h"
 #include "dna_ledger.h"
 #include "dna_pace.h"
 #include "dna_own.h"
 #include "settings.h"
-#include "sreport.h"
-#include "space_ext.h"
 #include "host_world.h"
-#include "own_world.h"
-#include "diag_coop.h"
 #include "trace.h"
-#include "view_centres.h"
 
 extern const SkHost* H; // coop.cpp
 extern SkMod* M;
@@ -166,58 +182,12 @@ struct Remote {
     // look (creations' appearance_changed): the puppet made next is the same appearance, not told again
     bool relook = false;
 };
-// Creature puppets the game did not destroy when we forgot them: the creature stage world stays
-// through the editor (the local avatar is gone meanwhile), so the old puppet stood on as an
-// unregistered creature, an NPC with its own AI in the nestless herd made for it. Its behaviour
-// tree then searched land around that herd's home, which could lie deep inside the planet, and
-// read past the planet's cube map (host crash 0xB88BEA, 2026-10-25; docs/re/creature.md 10).
-// Such puppets are removed once the player is back in the same world.
-struct Stray {
-    void* c;
-    void* herd;
-    uint32_t species;
-    uint32_t world;
-    double since;
-};
 static constexpr double kSoloAwait = 5.0;
 constexpr double kOfferSeconds = 90.0;
 constexpr uint8_t kVoteOffer = 1;       // MSG_VOTE flags: an evolve offer, not a vote (sent with active = 0: older guests ignore it)
 constexpr uint8_t kVoteAction = 2;      // GD-66 (BUG-1817): action vote (stage switch / superweapon)
 constexpr uint8_t kVoteResetReady = 8;  // BUG-1960: the next stage mode changed during this vote
 constexpr uint8_t kVoteSuperweapon = 4; // GD-15 (BUG-1817): fail-closed Civ superweapon vote (veto or timeout cancels)
-using BlockingErrors_t = uint32_t*(SK_THISCALL*)(void*, uint32_t*, void*, void*, int);
-// BUG-0315: the Cell stage's switch to Creature (0xE62440: ends the cinematics, CreatureStart_FromCell, the mode
-// switch to 0x1654C01, the fade effect), reached from cCellModeStrategy::HandleMessage 0x47C1D19 (History's check)
-// and the cell event 0x1F (0xE7E130). cdecl void(void), globals only: safe to run later from outside the frame.
-typedef void(SK_CDECL* CellToCreature_t)();
-// BUG-1269: the Cell stage's end sequence after History's check (SporeCoop::CellStage_End 0xE72C80: G+0x5158 = 3, the
-// letterbox, the avatar's animation 0x2E, then the event 0x1F that calls CellToCreature). cdecl void(void), globals only.
-typedef void(SK_CDECL* CellStageEnd_t)();
-// Selecting a creature in the creature stage: CreatureSelectionUI reads (+0xE84)->+0x32C only for
-// an adult with +0xB58 mask 0x1 set and mask 0x2 clear (GOG 2024 0xB6C9C3..0xB6CA11: `test al,2`
-// skips the read, `test al,1` gates it; then vt 0xD0 / 0xD4 false). Our puppets and proxies have no
-// +0xE84 object (the game crashed there), so mask 0x1 is hidden for the call. Mask 0x1 is not the
-// pack (that is 0x100); docs/re/creature.md#creature-selection-gate (BUG-0118).
-typedef void(SK_CDECL* SelectUI_t)(void*, void*, void*, uint32_t, float);
-// The quit message 0x4715068 (save and leave the stage for the galaxy menu; coop.load and received
-// worlds use it, docs/re/space.md 8.2) saves the game itself. Handled while our save for a world
-// share was still queued or being written (a guest joined as the host left), the two saves broke
-// the host's slot: its next load faulted at 0xBA7F87 (data 0x1188, from 0xB27DA6) and stayed in
-// LoadGame. Like the game does while a mode switch is pending, the message is posted again until
-// our save is written.
-using SimMsg_t = int(SK_THISCALL*)(void*, uint32_t, void*);
-// The creature stage's avatar-event handler (a vtable method, 0xD47FC0) reads (+0xE84)->+0x32C of
-// the creature an event is about (msg+4: the attacked creature of 0xD335362C, the impressed one of
-// 0x60B4123) when it is an adult of another species, without a null check (0xD48634). Our puppets
-// and NPC proxies have no +0xE84 object: the guest faulted there while it fought proxies
-// (play_creature.py, 2026-10-23). The host of a player's report faulted there 3 times on a
-// creature that was none of ours (a puppet brought back by a save, npc.cpp remove_saved_strays), so the
-// creature of the message itself is checked too, whatever it is. During the handler these get a
-// blank object whose +0x32C is -1 ("none"); a creature with tuning is never touched.
-typedef bool(SK_THISCALL* StageMsg_t)(void*, uint32_t, void*);
-using Submit_t = bool(SK_CDECL*)(void*);
-using CollEnabled_t = uint8_t*(SK_THISCALL*)(void*, uint8_t*, uint8_t*, uint8_t*);
-using HoverFilter_t = bool(SK_CDECL*)(void**);
 using LocalAddr = adapters::Addr;
 enum class EndPath { Leave, Unload, Restart, Disconnect };
 // ---- evolution vote: the host's editor request (next stage or evolution inside a stage) waits
@@ -351,33 +321,29 @@ char host_out_of_stage(); // 'm' menu, 'e' editor, 'l' load, 0: the host plays o
 extern LobbyState g_lobby;
 extern WorldState g_wstate;
 extern DiagnosticsState g_diag_ui;
-extern bool g_disc_on;
-extern bool g_give_pick_fix;
-extern bool g_gopos_ground_fix;
-extern bool g_host_away_fix;
-extern bool g_keepalive_ptr_fix;
-extern bool g_place_fix;
-extern bool g_player_forget_fix;
-extern bool g_role_fix;
-extern bool g_share_world;
-extern bool g_status_block_fix;
-extern bool g_vote_world_fix;
-extern bool g_world_gate_fix;
-extern double g_last_send;
 extern float g_dna_pending;
 extern int g_lan_fake_n;
 extern net::Discovery g_disc;
 extern net::Session g_sess;
-extern std::atomic<bool> g_menu_up;
-extern std::atomic<bool> g_text_up;
 extern ChatState g_chat;
 extern std::map<uint8_t, Remote> g_remotes;
 extern std::string g_name;
-extern std::thread* g_keepalive;
 extern uint32_t g_dna_owed_world;
-extern uint32_t g_dna_spend_owed_world, g_spend_owed_dropped; // BUG-1506
-extern bool g_spend_owed_world_fix;
+extern uint32_t g_dna_spend_owed_world; // BUG-1506
 extern uint32_t g_lan_fake_until;
+bool disc_is_on();
+void host_away_session_end();
+bool share_world_enabled();
+double last_state_send_time();
+bool give_pick_fix_enabled();
+void set_give_pick_fix(bool on);
+bool gopos_ground_fix_enabled();
+bool world_gate_elsewhere();
+bool menu_is_up();
+bool text_is_up();
+uint32_t spend_owed_dropped_count();
+void keepalive_use_old_for_test();
+bool keepalive_is_pointer();
 bool adventure_sky_own(uint32_t mode);
 bool gate_drops(uint8_t type);
 bool guest_elsewhere();
@@ -476,8 +442,7 @@ constexpr uint8_t kDnaAddRefund = 2;   // Guest own-editor part removal refund: 
 // GD-58 (BUG-1817): remaining seconds on local Civ Governor role change cooldown (0 if ready).
 int role_cooldown_left();
 // WP-D (BUG-1291): own DNA per player (dna_own.h)
-extern bool g_own_dna_fix, g_dna_bar_set_fix, g_own_dna_store_fix, g_bar_setback_fix;
-extern dna_own::Book g_book;
+extern bool g_dna_bar_set_fix, g_bar_setback_fix;
 extern std::map<uint8_t, float> g_dna_sent_to;
 extern uint32_t g_own_totals, g_own_applied;
 extern bool g_own_heard;
@@ -497,45 +462,44 @@ std::string own_dna_status();
 
 // ---- defined in vote.cpp ----
 uint8_t vote_next_stage(); // rivals::Stage (0..4, or 255 if current vote is not a stage transition)
-alignas(16) extern uint8_t g_blank_e84[0x1000];
-extern BlockingErrors_t o_BlockingErrors;
-extern CellToCreature_t o_CellToCreature;
-extern CellStageEnd_t o_CellStageEnd;
 unsigned own_end_held_count();           // BUG-1469 (tests): Cell stage-end clicks held for the partners' bars
 void own_progress_resume(bool at_end); // BUG-1469 (vote.cpp): the host's kept click on History's check runs now
 extern CreatureGameMsg_t o_CreatureGameMsg;
-extern ReqImage g_editreq_game;
-extern SelectUI_t o_SelectUI;
-extern SimMsg_t o_SimMsg;
-extern StageMsg_t o_StageMsg;
-extern Submit_t o_Submit;
 extern Vote g_vote;
-extern bool g_editor_request_fix;
-extern bool g_editreq_capture;
-extern bool g_offer_opened_ui;
-extern bool g_own_editor;
-extern bool g_own_editor_charge_due;
-extern bool g_own_editor_end_fix;
-extern bool g_own_editor_flags_fix;
-extern bool g_vote_drop_editor_fix;
-extern bool g_vote_opened_ui;
-extern bool g_vote_scope_fix;
-extern bool g_was_in_editor;
-extern double g_editor_left_at;
-extern double g_offer_until;
-extern double g_own_editor_due_at;
-extern double g_own_editor_due_first;
-extern double g_own_editor_hold_until;
-extern std::function<void()> g_vote_action_due;
-extern uint32_t g_last_editor_req;
-extern uint32_t g_last_stage;
-extern uint32_t g_offer_editor;
-extern uint32_t g_own_editor_due;
-extern bool g_own_editor_arriving;  // BUG-1240
-extern bool g_own_editor_arrival_fix;
-extern bool g_own_editor_no_avatar_fix; // BUG-1421
-extern double g_vote_noavatar_until; // BUG-1421 (tests)
-extern unsigned g_own_editor_arrivals;
+extern void* g_creature_game;
+void vote_install_hooks();
+uint32_t handle_vote_message(net::Reader& r);
+void vote_session_end();
+void vote_core_state_end();
+void vote_on_editor_enter();
+void vote_on_editor_leave();
+bool vote_consume_was_in_editor();
+uint32_t vote_last_editor_req();
+void vote_clear_last_editor_req();
+uint32_t vote_last_stage();
+void vote_set_last_stage(uint32_t to);
+bool vote_offer_click_guard(double now);
+void vote_reset_offer_received();
+size_t vote_offer_received_held();
+const VoteStats& vote_stats();
+void set_own_keep_ctor(unsigned mask);
+bool own_editor_active();
+uint32_t own_editor_due();
+bool own_editor_arriving();
+unsigned own_editor_arrivals();
+void set_own_editor_hold_until(double t);
+void set_vote_noavatar_until(double t);
+uint32_t offer_editor();
+int offer_seconds_left(double now);
+bool has_vote_action_due();
+bool has_submit_later();
+unsigned quit_switch_dropped();
+void arm_cellswitch_after_quit();
+void trigger_cell_to_creature();
+void editreq_capture_start();
+void editreq_capture_stop();
+const ReqImage& editreq_captured();
+bool editor_request_fix_enabled();
 unsigned vote_in_editor_count(); // BUG-1239 (tests)
 unsigned vote_stuck_kicks(); // BUG-1420 (tests)
 unsigned vote_mates_held();      // BUG-1245 (tests)
@@ -545,15 +509,7 @@ unsigned cell_editor_now_count(); // BUG-1263 (tests)
 unsigned refused_mates_count();   // BUG-1265 (tests)
 unsigned switch_end_held_count(); // BUG-1269 (tests)
 unsigned own_no_replace_count(); // BUG-1255 (tests)
-extern VoteStats g_vote_stats;
-extern bool g_vote_is_action_remote;
-extern bool g_vote_is_sw_remote;
-extern void* g_creature_game;
-extern void* g_submit_later;
 ReqImage req_image(void* req);
-bool SK_CDECL h_Submit(void* req);
-bool SK_THISCALL h_CreatureGameMsg(void* self, uint32_t id, void* data);
-bool SK_THISCALL h_StageMsg(void* self, uint32_t id, void* msg);
 bool design_stage(uint32_t m);
 bool host_creature_mode();
 bool evolve_own_text(uint32_t to); // BUG-1258: the host's evolution notice names its own creature (Creature, not one creature)
@@ -570,18 +526,11 @@ bool tribe_civ_editor(uint32_t id);
 std::string tribe_end_line(bool set, uint32_t archetype); // tests (BUG-1280): coop.vote tribeend
 bool tribe_graduating();
 const char* save_blocker();
-int SK_THISCALL h_SimMsg(void* self, uint32_t id, void* data);
 int editor_pause_count();
 int evo_flag_now();
 int stage_end_flag_now(); // BUG-1569
-uint32_t* SK_THISCALL h_BlockingErrors(void* ed, uint32_t* out, void* res, void* model, int flag);
 unsigned game_busy();
 bool editor_coming(double now); // C3 (BUG-1142)
-void SK_CDECL h_CellToCreature();
-extern unsigned g_quit_switch_dropped; // BUG-1436 (tests): the game's own switches to Creature dropped while leaving Cell
-extern bool g_cellswitch_after_quit;   // BUG-1436 (tests, coop.cellswitch quit)
-void SK_CDECL h_CellStageEnd();
-void SK_CDECL h_SelectUI(void* sel, void* a2, void* a3, uint32_t a4, float a5);
 void drop_vote(const char* why);
 void evo_flag_tick(double now);
 void finish_vote(const char* why);
@@ -606,30 +555,27 @@ void* build_editor_request(EditKind kind, uint32_t editor_id, const game::Key& k
 void* collected_parts();
 
 // ---- defined in puppets.cpp ----
-extern CollEnabled_t o_CollEnabled;
-extern HoverFilter_t o_HoverFilter;
-extern bool g_frame_fix;
 extern bool g_lifecycle_fix;
-extern bool g_partner_pass_fix;
-extern bool g_puppet_hold;
-extern bool g_save_on_share;
 extern const modes::Adapter* g_adapter;
-extern double g_puppet_hide_until;
-extern double g_state_mode_until;
-extern double g_trace_at;
-extern double g_trace_body_at;
-extern double g_trace_stage_at;
-extern std::vector<Stray> g_strays;
-extern PuppetStats g_puppet_stats;
 extern uint32_t g_mode;
-extern volatile bool g_social_hover_on;
-extern uint32_t g_state_mode_override;
 extern uint32_t g_world;
-extern uintptr_t a_AbilityModeCore;
 extern void* g_local;
-extern void* volatile g_pass_puppets[8];
-extern volatile bool g_pass_on;
-bool SK_CDECL h_HoverFilter(void** hit);
+void puppets_install_hooks();
+void puppets_clear_test_holds();
+bool frame_fix_enabled();
+void set_frame_fix(bool on);
+bool puppet_hold_enabled();
+void set_puppet_hold(bool on);
+void set_puppet_hide_until(double t);
+uint32_t state_mode_override();
+double state_mode_override_remaining(double now);
+bool state_mode_override_active(double now);
+void set_state_mode_override(uint32_t mode, double until);
+void clear_state_mode_override();
+void reset_trace_timers();
+size_t stray_count();
+const PuppetStats& puppet_stats();
+std::string partner_pass_status();
 bool creature_puppet(const modes::Adapter* a);
 bool parts_census(int& unlocked, uint32_t& hash, int& unlockable, std::vector<std::pair<uint32_t, uint32_t>>* locked = nullptr);
 bool same_place(const net::PlayerState& s);
@@ -638,7 +584,6 @@ int c_bodyrec(void*, int argc, const char* const* argv, SkOut* out);
 int c_track(void*, int argc, const char* const* argv, SkOut* out);
 net::PlayerState local_state();
 std::vector<syncdbg::Entry> sync_all();
-uint8_t* SK_THISCALL h_CollEnabled(void* self, uint8_t* out, uint8_t* a, uint8_t* b);
 void bodyrec_tick(double now);
 void despawn(Remote& r);
 void drive_puppet(Remote& r, double now);
@@ -656,27 +601,32 @@ void* local_now();
 void* puppet_now(const Remote& r);
 
 // ---- defined in session_glue.cpp ----
-extern TransferState g_transfer;
-extern bool g_evo_save_test_off;
-extern bool g_id_reuse_fix;
-extern bool g_settings_in;
-extern bool g_share_cine_fix;
-extern net::LookupFn g_real_lookup;
-extern std::atomic<int> g_slow_dns_ms;
-extern std::string g_space_key;
+const TransferState& transfer_stats();
+void set_share_due_at(double t);
+bool evo_save_test_off();
+void set_evo_save_test_off(bool on);
+bool settings_in_enabled();
+void set_settings_in(bool on);
+void set_share_cine_fix(bool on);
+int set_slow_dns_ms(int ms);
+const std::string& space_save_key();
+bool recent_servers_enabled();
+uint8_t give_pick_get();
+void give_pick_set(uint8_t id);
+bool save_on_share_enabled();
+void set_save_on_share(bool on);
+bool role_fix_enabled();
+void set_role_fix(bool on);
 void copy_notice_tick(); // BUG-1434: a host playing from a co-op copy is told whose it is (session_glue.cpp)
-extern uint8_t g_give_pick;
 bool do_host(uint16_t port, std::string& err);
 bool do_join(const std::string& addr, std::string& err);
 // BUG-0867: optional session password & recent servers list
-extern bool g_recent_servers_fix;
 void set_session_password(const std::string& pw);
 bool has_session_password();
 void recent_load();
 void recent_record(const std::string& addr);
 void recent_clear();
 std::vector<std::string> recent_list();
-bool slow_lookup(const std::string& host, uint32_t& ip);
 const char* role_name(uint8_t r);
 const char* share_wait_reason();
 int share_all();
@@ -695,3 +645,5 @@ void share_wait_tick();
 
 } // namespace coop_core
 using namespace coop_core;
+
+#endif // !COOP_FRAME_ORDER_PORTABLE_ONLY

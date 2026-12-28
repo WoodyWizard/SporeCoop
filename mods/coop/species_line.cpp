@@ -260,6 +260,72 @@ bool is_line_key(const Key& k)
     return false;
 }
 
+// Stage E1: Compute applicable immutable lineage keys once per save operation and supply them
+// to creations' save-key decision so creations.cpp never calls back into species_line.cpp.
+static creations::SaveLineKeys build_save_line_keys()
+{
+    creations::SaveLineKeys snap;
+    snap.shared_instances.reserve(g_reg.size());
+    for (const auto& [sh, k] : g_reg) {
+        (void)k;
+        if (is_shared(sh))
+            snap.shared_instances.push_back(sh);
+    }
+    snap.pairs.reserve(g_was.size());
+    for (const auto& p : g_was)
+        snap.pairs.push_back(p);
+    for (const auto& [pid, r] : g_res) {
+        (void)pid;
+        for (const auto& x : r.k)
+            if (x.instance)
+                snap.exact.push_back({x.instance, x.type, x.group});
+        for (const auto& [id, d] : r.designs) {
+            (void)id;
+            if (d.instance)
+                snap.exact.push_back({d.instance, d.type, d.group});
+        }
+    }
+    std::sort(snap.exact.begin(), snap.exact.end());
+    snap.exact.erase(std::unique(snap.exact.begin(), snap.exact.end()), snap.exact.end());
+    return snap;
+}
+
+static bool g_save_game_keys_held = false;
+static bool g_save_ser_keys_held = false;
+
+static void save_game_keys_before()
+{
+    const bool already = g_save_game_keys_held || g_save_ser_keys_held;
+    g_save_game_keys_held = true;
+    if (!already)
+        creations::set_save_line_keys(build_save_line_keys());
+}
+
+static void save_game_keys_after(bool)
+{
+    g_save_game_keys_held = false;
+    if (!g_save_ser_keys_held)
+        creations::clear_save_line_keys();
+}
+
+static void save_ser_keys_start()
+{
+    const bool already = g_save_game_keys_held || g_save_ser_keys_held;
+    g_save_ser_keys_held = true;
+    if (!already)
+        creations::set_save_line_keys(build_save_line_keys());
+}
+
+static void save_ser_keys_end()
+{
+    g_save_ser_keys_held = false;
+    if (!g_save_game_keys_held)
+        creations::clear_save_line_keys();
+}
+
+static creations::OwnLineSnapshot g_last_own_line_snap;
+static void publish_own_line();
+
 // ---- BUG-1315: the save's key filter ----
 static WorldFn g_world[(int)Stage::Count];
 bool set_world_species(Stage s, WorldFn fn)
@@ -380,6 +446,36 @@ bool host_took(const Key& own)
     return false;
 }
 
+static void publish_own_line()
+{
+    creations::OwnLineSnapshot snap;
+    snap.own_ready = own_ready();
+    snap.own_creature = own_key(Stage::Creature).instance;
+    snap.own_tribe = own_key(Stage::Tribe).instance;
+    if (S && is_guest()) {
+        auto it = g_rows.find(S->my_id());
+        if (it != g_rows.end()) {
+            auto add = [&](const Ref& f) {
+                if (f.set() && f.shared && f.own)
+                    snap.host_took_own.push_back(f.own);
+            };
+            add(it->second.tribe);
+            add(it->second.civ);
+            for (const auto& [did, f] : it->second.designs) {
+                (void)did;
+                add(f);
+            }
+            std::sort(snap.host_took_own.begin(), snap.host_took_own.end());
+            snap.host_took_own.erase(std::unique(snap.host_took_own.begin(), snap.host_took_own.end()),
+                                     snap.host_took_own.end());
+        }
+    }
+    if (!(snap == g_last_own_line_snap)) {
+        g_last_own_line_snap = snap;
+        creations::set_own_line_snapshot(std::move(snap));
+    }
+}
+
 // the bundle of an own creation, registered here under its shared key; 0: no records here
 static uint32_t own_pack(const Key& k)
 {
@@ -430,6 +526,7 @@ bool set_tribe_outfit(const Key& k)
     g_own.tribe = f;
     g_own_next = 0;
     g_sets++;
+    publish_own_line();
     H->log(M, SK_INFO, "species: our tribe outfit is %08X (shared %08X, made for %08X)", f.own, f.shared, f.made_for);
     return true;
 }
@@ -443,6 +540,7 @@ bool set_civ_outfit(const Key& k)
     g_own.civ = f;
     g_own_next = 0;
     g_sets++;
+    publish_own_line();
     H->log(M, SK_INFO, "species: our Civ outfit is %08X (shared %08X, made for %08X)", f.own, f.shared, f.made_for);
     return true;
 }
@@ -465,6 +563,7 @@ bool set_design(uint32_t design_id, const Key& k)
     }
     g_own_next = 0;
     g_sets++;
+    publish_own_line();
     H->log(M, SK_INFO, "species: our design %08X is %08X", design_id, k.instance);
     return true;
 }
@@ -989,6 +1088,7 @@ static void take_row(uint8_t kind, uint8_t from, net::Reader& r)
             H->log(M, SK_INFO, "species: the host kept our line: taken (creature %08X, tribe %08X, civ %08X, %u designs)",
                    row.creature, row.tribe.own, row.civ.own, (unsigned)row.designs.size());
         }
+        publish_own_line();
         return;
     }
     if (is_host()) {
@@ -1014,6 +1114,7 @@ static void take_row(uint8_t kind, uint8_t from, net::Reader& r)
     else
         g_rows[pid] = row;
     g_res_next = 0;
+    publish_own_line();
 }
 
 void on_message(uint8_t type, uint8_t from, net::Reader& r)
@@ -1081,6 +1182,7 @@ void tick(double now)
         drain_out_q();
     }
     resolve_tick(now, false);
+    publish_own_line();
 }
 
 // ---- state ----
@@ -1108,6 +1210,8 @@ static void session_reset()
     g_reg_failed.clear();
     g_out_q.clear();
     g_res_next = 0; // (g_res stays: the next tick sees every line go and tells the packages)
+    g_last_own_line_snap = {};
+    creations::set_own_line_snapshot({});
 }
 SESSION_STATE("species.line", nullptr, session_reset, []() -> size_t {
     return g_rows.size() + g_reg.size() + g_reg_failed.size() + g_own_bundles.size() + g_bundles.size() +
@@ -1317,6 +1421,8 @@ void init(const SkHost* host, SkMod* mod, net::Session* sess)
                    "coop.species [status | key <player> <stage> | own <stage> | test ...] - every player's own species "
                    "line per stage (WP-0, BUG-1270)",
                    command, nullptr, SK_CMD_MAIN_THREAD);
+    savestrip::add_save_game_hooks(save_game_keys_before, save_game_keys_after);
+    savestrip::add_save_hooks(save_ser_keys_start, save_ser_keys_end);
     savestrip::add_key_filter(save_key_filter); // BUG-1315: no key of a line in a save
 }
 

@@ -28,6 +28,8 @@
 #include <string>
 
 #include "adapters.h"
+#include "adventure.h"
+#include "adv_editor.h"
 #include "coop_ui.h"
 #include "driver.h"
 #include "pause_guard_rt.h"
@@ -146,7 +148,8 @@ namespace coop_core {
 net::Session g_sess;
 std::map<uint8_t, Remote> g_remotes;
 std::string g_name = "Player";
-double g_last_send = 0;
+static double g_last_send = 0;
+double last_state_send_time() { return g_last_send; }
 static float g_sent_speed = 0; // BUG-1093: the speed in the last state sent (m/s)
 static uint8_t g_local_flags = 0; // C1: live PF_* flags of the local avatar (PF_IN_WORLD, PF_DEAD)
 static bool g_guest_seen_space = false; // H8-b2: guest already entered Space in this session before returning to kMenu
@@ -160,7 +163,8 @@ SESSION_STATE("core.refused_color", &g_reset_color_try, [] { g_refused_color = -
 void* g_last_avatar = nullptr;
 std::deque<std::pair<double, std::string>> g_feed;
 DiagnosticsState g_diag_ui;
-bool g_share_world = true; // host sends its save to joining guests
+static bool g_share_world = true; // host sends its save to joining guests
+bool share_world_enabled() { return g_share_world; }
 double g_last_time_sync = 0;
 
 // echo test: mirrors our own avatar as a fake remote player
@@ -180,10 +184,6 @@ void feed(const std::string& s) { feed_kind(s, nullptr); }
 // ---- lobby: chat log, ready flags, round trip times, LAN discovery ----
 ChatState g_chat;                // BUG-2002: unified ChatMessage history, reset-safe system dedup, UI wrap revision
 LobbyState g_lobby;              // BUG-1997: ready flags, RTTs, Civ roles, dirty flag, last broadcast time
-// roles end with their player and session, the lobby table keeps them with their ids (BUG-0064,
-// BUG-0079); `coop.role fix 0` = the code before (tests)
-bool g_role_fix = true;
-COOP_FIX("role.fix", "BUG-0064 BUG-0079", g_role_fix, "civ: roles end with their player and session (coop.role fix)");
 // BUG-0772 (not reproduced, a guard): the ready flags and round trips are in the BUG-0422 registry, so a join and a
 // leave of an id clear them like every other per-player state. The ticket's path (a leaver without a Remote kept
 // its flag) is not reached: the host's player_join makes the Remote (lab 20261112-111316, docs/tickets/BUG-0772).
@@ -192,7 +192,8 @@ PLAYER_STATE(
     [](uint8_t id) { g_lobby.erase_ready_and_rtt(id); },
     [](uint8_t id) -> size_t { return g_lobby.is_ready(id) ? 1 : 0; });
 net::Discovery g_disc;
-bool g_disc_on = false;
+static bool g_disc_on = false;
+bool disc_is_on() { return g_disc_on; }
 int g_lan_fake_n = 0;           // coop.lanfake: games on the network that answer (tests, BUG-0183)
 uint32_t g_lan_fake_until = 0;
 
@@ -270,14 +271,22 @@ void notice(const std::string& text, int from); // feed + chat log on every play
 WorldState g_wstate;
 bool is_host_away() { return g_wstate.host_away; }
 uint32_t current_stage_world() { return g_wstate.stage_world; }
-bool g_host_away_fix = true; // BUG-0085: the away state ends with the session, without a "host is back"
+static bool g_host_away_fix = true; // BUG-0085: the away state ends with the session, without a "host is back"
 COOP_FIX("core.host_away_reset", "BUG-0085", g_host_away_fix, "core: the away state ends with the session");
+void host_away_session_end()
+{
+    if (g_host_away_fix) { // BUG-0085
+        g_wstate.host_away = false;
+        g_wstate.host_away_since = -1;
+        g_wstate.solo_dna = 0;
+        g_wstate.solo_mode = 0;
+    }
+}
 
 // BUG-0205: the host in an editor of its own (the guest left its editor first, or did not get one)
 // or on a loading screen is away too: it sends no NPC, vehicle or citizen states meanwhile, and the
 // guest's proxies stood frozen. Not while this guest's own editor of the same vote is still due (it
 // opens up to ~20 s after the host's).
-extern uint32_t g_own_editor_due;
 // BUG-0233: an editor or a load of the host counts as away only in the stages whose modules play
 // on locally meanwhile (npc in Creature, tribe / civ local_play); in Cell and Space the guest got
 // "you play on alone" / "is back" for every editor visit of the host. The main menu counts in every
@@ -300,11 +309,12 @@ uint32_t g_dna_owed_world = 0; // host: the stage world g_dna_owed was owed in
 // off the host's DNA in any Creature world with an avatar: a host that loaded another Creature world meanwhile paid it
 // there. On: tagged with the world it was owed in and dropped in another stage or world, as g_dna_owed (BUG-0233). Off
 // (`coop.fix creature.spend_owed_world off`): 0.7.16.1
-bool g_spend_owed_world_fix = true;
+static bool g_spend_owed_world_fix = true;
 COOP_FIX("creature.spend_owed_world", "BUG-1506", g_spend_owed_world_fix,
          "creature: a guest's DNA spend owed while the host was in an editor or a load is taken off only in that world");
 uint32_t g_dna_spend_owed_world = 0; // host: the stage world g_dna_spend_owed was owed in
-uint32_t g_spend_owed_dropped = 0;   // tests
+static uint32_t g_spend_owed_dropped = 0;   // tests
+uint32_t spend_owed_dropped_count() { return g_spend_owed_dropped; }
 // why the host is not playing our stage: 'm' main menu, 'e' editor, 'l' loading, 0 it is (or unknown)
 // tests (BUG-1084, `coop.awaytest 1|0`, a guest): the host counts as in an editor (its game's editor without the
 // editor: its states go on, the away rules hold them off) until it is turned off again
@@ -320,7 +330,7 @@ char host_out_of_stage()
     uint32_t m = it->second.buf.latest().mode;
     if (m == modes::kMenu)
         return 'm';
-    if (g_own_editor_due)
+    if (own_editor_due())
         return 0;
     if (g_away_stages_fix && !dna_route::away_stage(g_mode, kAwayStages, (int)std::size(kAwayStages)))
         return 0; // BUG-0233
@@ -342,7 +352,7 @@ bool host_here() // the host plays in our world again (not loading it any more)
 // a save of its own, or the host loaded another save): nothing of the host's world is applied to
 // it (DNA, food, cells, tribe, relations, time of day, NPCs), its game would save the changes.
 // `coop.fix core.same_place off` = the old behaviour (tests).
-bool g_place_fix = true;
+static bool g_place_fix = true;
 COOP_FIX("core.same_place", "BUG-0130", g_place_fix, "core: nothing of the host's world is applied to a guest in another world");
 float g_dna_pending = -1; // the host's DNA total that arrived while we were elsewhere
 // unknown: what to say before the host's first state arrived (just joined).
@@ -373,16 +383,9 @@ bool adventure_sky_own(uint32_t mode) { return g_adventure_sky_fix && mode == mo
 // (`local_play` followed only the host's main menu / editor). The Civ messages are dropped like the
 // rest of the host's world, every gated message asks guest_elsewhere(), and Tribe and Civ play on
 // locally while the guest is elsewhere. Off: as in 0.7.3.0.
-bool g_world_gate_fix = true;
+static bool g_world_gate_fix = true;
 COOP_FIX("core.world_gate", "BUG-0231", g_world_gate_fix, "core: a guest in another world applies no Civ state and plays its tribe / civ itself");
-// BUG-0420: the host's evolution vote reached a guest that plays another world (MSG_VOTE was not world-gated): its vote
-// screen opened and, at the end, the evolution editor of the guest's own creature in its own world. Off: as 0.7.10.
-bool g_vote_world_fix = true;
-COOP_FIX("core.vote_world", "BUG-0420", g_vote_world_fix, "core: a guest in another world gets no vote screen and no editor from the host's vote");
-// BUG-0422: on a leave and a join every module registered in player_life.h forgets the id (ids are reused). Off: the
-// five modules of 0.7.10 only.
-bool g_player_forget_fix = true;
-COOP_FIX("core.player_forget", "BUG-0422", g_player_forget_fix, "core: a player who joins under a departed player's id gets nothing of that player's state");
+bool world_gate_elsewhere() { return g_world_gate_fix ? guest_elsewhere() : host_elsewhere(); }
 // C2 of 0.7.15 (BUG-1141, owner decision 2; docs/01-architecture.md#arch-world-id, #arch-c2c3-wiring): one world
 // identity (world_id.h) stepped right after the stage counters; a change fires the lifecycle observers (lifecycle.h
 // LIFECYCLE_HOOK, kWorldChange) with the WORLD_STATE resets at order 0 of that fan-out. An editor visit is no world
@@ -806,10 +809,12 @@ std::atomic<bool> g_keepalive_run{false}, g_keepalive_queued{false};
 // on_unload never joined it). The thread is held through a pointer whose object is only destroyed
 // after a join; at process exit nothing is destroyed. `coop.fix core.keepalive_ptr off`: the old
 // global object (tests: coop.exittest then aborts).
-bool g_keepalive_ptr_fix = true;
+static bool g_keepalive_ptr_fix = true;
 COOP_FIX_UNSAFE("core.keepalive_ptr", "BUG-0107", g_keepalive_ptr_fix, "core: the keepalive thread cannot abort the game at exit");
-std::thread* g_keepalive = nullptr;
+static std::thread* g_keepalive = nullptr;
 std::thread g_keepalive_old; // the old way, only with the fix off
+void keepalive_use_old_for_test() { g_keepalive_ptr_fix = false; }
+bool keepalive_is_pointer() { return g_keepalive != nullptr; }
 
 // BUG-0687 diagnostics: the host's frames stopped for good right after a guest left while this task still ran (the
 // main thread sat in a nested message loop that was not the game's: no Canvas::Tick, no Present) and the watchdog's
@@ -1092,7 +1097,7 @@ static void frame_observe(double now)
     designs::tick(now); // BUG-1272: a guest's own outfit to its species line
     civedit::tick(now); // WP-C3 (BUG-1275): a guest's own Civ editors' results into its line
     editor_depth::tick(); // WP-Q2 (BUG-0871): Creature editor depth handle
-    if (g_frame_fix) // BUG-0091: forget the puppets of a world the game tore down before any message uses them
+    if (frame_fix_enabled()) // BUG-0091: forget the puppets of a world the game tore down before any message uses them
         avatar_change_check();
     monitor_frame_start(now); // the puppets as drawn, before any driving (docs/06-testing.md#testing-monitor)
     npc::monitor_tick(now);   // the proxies as drawn
@@ -1458,41 +1463,30 @@ void on_frame(void*, int, void*)
     modes::CellScope cell_scope; // BUG-0271: no game code runs in here, the pool check holds for it
     game::LiveScope live_scope;  // BUG-0426: the object list of this frame (game::listed) holds in here
     double now = H->time_seconds();
-    support::frame_phases_begin();
-    {
-        FramePhase sc(H, diag_perf::Phase::World);
-        frame_observe(now);
-    }
-    {
-        FramePhase sc(H, diag_perf::Phase::Networking);
-        frame_receive(now);
-    }
-    {
-        FramePhase sc(H, diag_perf::Phase::UI);
-        frame_votes_and_ui(now);
-    }
-    {
-        FramePhase sc(H, diag_perf::Phase::World);
-        frame_world_ticks(now);
-    }
-    {
-        FramePhase sc(H, diag_perf::Phase::Networking);
-        frame_send_totals(now);
-    }
-    {
-        FramePhase sc(H, diag_perf::Phase::World);
-        frame_local_update(now);
-        frame_stage_ticks(now);
-    }
-    {
-        FramePhase sc(H, diag_perf::Phase::Networking);
-        frame_send_state(now);
-    }
-    {
-        FramePhase sc(H, diag_perf::Phase::World);
-        frame_drive(now);
-    }
-    support::frame_phases_commit();
+    struct FrameHooks {
+        void begin_frame() { support::frame_phases_begin(); }
+        void enter_phase(diag_perf::Phase p)
+        {
+            if (H)
+                support::frame_phase_enter(p, H->time_seconds());
+        }
+        void leave_phase(diag_perf::Phase p)
+        {
+            if (H)
+                support::frame_phase_leave(p, H->time_seconds());
+        }
+        void frame_observe(double t) { coop_core::frame_observe(t); }
+        void frame_receive(double t) { coop_core::frame_receive(t); }
+        void frame_votes_and_ui(double t) { coop_core::frame_votes_and_ui(t); }
+        void frame_world_ticks(double t) { coop_core::frame_world_ticks(t); }
+        void frame_send_totals(double t) { coop_core::frame_send_totals(t); }
+        void frame_local_update(double t) { coop_core::frame_local_update(t); }
+        void frame_stage_ticks(double t) { coop_core::frame_stage_ticks(t); }
+        void frame_send_state(double t) { coop_core::frame_send_state(t); }
+        void frame_drive(double t) { coop_core::frame_drive(t); }
+        void commit_frame() { support::frame_phases_commit(); }
+    } hooks;
+    run_frame_phases(hooks, now);
     support::record_mod_frame_ms((H->time_seconds() - now) * 1000.0);
 }
 
@@ -1828,7 +1822,8 @@ void draw_civ_tags(int sw, int sh)
 // loaded and is shown / hidden (control id 0x0615B50D, docs/08-ui.md); looked up outside the
 // frame a few times a second.
 constexpr uint32_t kPauseMenuId = 0x0615B50D;
-std::atomic<bool> g_menu_up{false};
+static std::atomic<bool> g_menu_up{false};
+bool menu_is_up() { return g_menu_up.load(); }
 // BUG-1885 (Pandize BUG-9319 / BUG-9322 / BUG-9365): Spore Guide frame (0x53C5B392) and History timeline
 // (container 0x8C509D6C -> body 0x54E504CD) stay inside the stage's own mode, so world overlays and toasts
 // painted over them. Detect both in menu_check_task, fold into ui_or_modal, and pause/slide out toasts.
@@ -1849,7 +1844,8 @@ std::atomic<bool> g_comm_active{false};
 // BUG-0149: the cheat console (Ctrl+Shift+C) is open: keys typed there are no ability keys. Its
 // window (control id 0x014A4606, its text edit 0x014A4608) exists only while it is open.
 constexpr uint32_t kCheatConsoleId = 0x014A4606;
-std::atomic<bool> g_text_up{false};
+static std::atomic<bool> g_text_up{false};
+bool text_is_up() { return g_text_up.load(); }
 std::atomic<bool> g_menu_check_queued{false};
 double g_menu_checked = 0;
 // BUG-0985: the partners' tags and edge arrows stood over a stage's cutscene (the host in the Creature stage's
@@ -1944,7 +1940,7 @@ void menu_tick(double now)
     H->run_outside_frame(menu_check_task, nullptr);
 }
 
-bool g_status_block_fix = true;   // BUG-0155
+static bool g_status_block_fix = true;   // BUG-0155
 COOP_FIX("core.status_block", "BUG-0155", g_status_block_fix, "ui: the status text and notifications start below the co-op window");
 // BUG-1219: the Creature "Pack: ..." line of the status block ran off the screen's right edge (block at sw - 480)
 static bool g_status_wrap_fix = true;
@@ -2370,8 +2366,9 @@ void on_overlay(void*, int, void*)
 }
 
 // BUG-0400: `coop.npc gopos` (tests) puts a point under the terrain onto it
-bool g_gopos_ground_fix = true;
+static bool g_gopos_ground_fix = true;
 COOP_FIX("tools.gopos_ground", "BUG-0400", g_gopos_ground_fix, "tests: coop.npc gopos puts the avatar onto the ground, never under it");
+bool gopos_ground_fix_enabled() { return g_gopos_ground_fix; }
 // BUG-0964: the ground above is GetHeightAt, the bare terrain: a nest mound or a rock stands above it (their collision
 // is loaded near the camera). A creature put at the terrain's height under such a mound is inside its collision and
 // Havok holds it in every direction (the attack key's walk-and-use and any walk do nothing until it is put higher;
@@ -2671,8 +2668,10 @@ std::vector<std::pair<std::string, net::Vec3>> partners()
 // the stage action of the co-op window: give the selected own units to a partner
 // BUG-0075: the player picks the recipient among the other players (the co-op window's ">" next to
 // Give, `coop.give next`); before, it was always the first other player. `coop.give fix 0`: the old one.
-bool g_give_pick_fix = true;
+static bool g_give_pick_fix = true;
 COOP_FIX("give.pick", "BUG-0075", g_give_pick_fix, "civ: the player picks the recipient of Give (coop.give fix)");
+bool give_pick_fix_enabled() { return g_give_pick_fix; }
+void set_give_pick_fix(bool on) { g_give_pick_fix = on; }
 static std::vector<uint8_t> player_ids()
 {
     std::vector<uint8_t> ids;
@@ -2680,8 +2679,8 @@ static std::vector<uint8_t> player_ids()
         ids.push_back(p.id);
     return ids;
 }
-uint8_t give_target() { return net::give_target(player_ids(), g_sess.my_id(), g_give_pick, g_give_pick_fix); }
-void give_target_cycle() { g_give_pick = net::give_target_next(player_ids(), g_sess.my_id(), g_give_pick); }
+uint8_t give_target() { return net::give_target(player_ids(), g_sess.my_id(), give_pick_get(), g_give_pick_fix); }
+void give_target_cycle() { give_pick_set(net::give_target_next(player_ids(), g_sess.my_id(), give_pick_get())); }
 
 // BUG-1965: the roster can change between a lobby refresh and the click. A replacement can reuse the id.
 static bool g_recipient_fix = true;
@@ -3021,7 +3020,7 @@ void init_ui()
     a.vote_active = [] { return g_vote.active; };
     a.vote_reject = vote_reject;
     a.vote_is_superweapon = vote_is_superweapon;
-    a.vote_rejected_count = [] { return g_vote_stats.vote_rejected; };
+    a.vote_rejected_count = [] { return vote_stats().vote_rejected; };
     a.vote_next_stage_mode = [](std::string& label) {
         uint8_t ns = vote_next_stage();
         if (!rivals::enabled() || ns >= rivals::kStages)
@@ -3059,7 +3058,7 @@ void init_ui()
     };
     a.one_creature = [] { return g_sess.role() == net::Role::Client && host_creature_mode(); };
     a.evolve_offer = [] { // BUG-0516
-        return g_offer_editor && !g_vote.active ? std::max(1, (int)(g_offer_until - H->time_seconds())) : 0;
+        return offer_seconds_left(H->time_seconds());
     };
     a.share_state = [] { return !(g_adapter && g_local) ? 1 : g_sess.players().size() > 1 ? 0 : 2; };
     a.resume = [](std::string& planet) { // BUG-1434: continue the co-op world played last (world.continue_coop)
@@ -3212,7 +3211,7 @@ void support_init()
         // (`coop.hoststate mode`), the partners hide its creature as the rule for that mode says (the menu: gone) while
         // this game still draws and lists it: its own row is not compared then (lab 20261119-214823 away_stages: `p: 1
         // missing on the guest (p0)` in the override's 10 s). Off: compared.
-        if (g_override_out_fix && g_state_mode_override && now < g_state_mode_until)
+        if (g_override_out_fix && state_mode_override_active(now))
             v.push_back(g_sess.my_id());
         // BUG-0380: a Tribe / Civ player is a pointer (the planet point under the mouse, moved by the
         // mouse and by the camera); a partner's copy is ~0.1 s + half a round trip behind it, so a
@@ -3313,7 +3312,7 @@ void support_init()
         auto add = [&](const char* k, int v) { s += (s.empty() ? "" : " ") + std::string(k) + "=" + std::to_string(v); };
         if (!g_share_world)
             add("share_world", 0);
-        if (!g_save_on_share)
+        if (!save_on_share_enabled())
             add("save_before_share", 0);
         if (g_ini_auto_load != 1)
             add("auto_load_world", g_ini_auto_load);
@@ -3382,7 +3381,7 @@ static void init_config()
     if (g_name.empty())
         g_name = "Player";
     g_share_world = H->config_int(M, "coop", "share_world", 1) != 0;
-    g_save_on_share = H->config_int(M, "coop", "save_before_share", 1) != 0;
+    set_save_on_share(H->config_int(M, "coop", "save_before_share", 1) != 0);
     recent_load();
     trace::init(H, M);
     trace::g_detail = std::max(0, std::min(2, H->config_int(M, "coop", "log_detail", 1)));
@@ -3775,30 +3774,10 @@ static void init_creature_hooks()
         }
         return count;
     }); // WP-D1 (BUG-1473): all.party_difficulty
-    if (uintptr_t a = H->sym("Simulator::CreatureSelectionUI"))
-        H->hook_create(M, (void*)a, (void*)h_SelectUI, (void**)&o_SelectUI);
-    a_AbilityModeCore = H->sym("Simulator::cCreatureGameData::GetAbilityMode"); // BUG-0913
     a_CommMgrGet = H->sym("Simulator::cCommManager::Get");                    // BUG-2051
     a_CommScreenActive = H->sym("Simulator::cCommManager::IsCommScreenActive");
-    if (uintptr_t a = H->sym("SporeCoop::Havok_GroupFilter_IsCollisionEnabled"))
-        H->hook_create(M, (void*)a, (void*)h_CollEnabled, (void**)&o_CollEnabled);
-    if (uintptr_t a = H->sym("SporeCoop::CreatureHoverFilter"))
-        H->hook_create(M, (void*)a, (void*)h_HoverFilter, (void**)&o_HoverFilter);
-    *(int32_t*)(g_blank_e84 + 0x32C) = -1;
-    if (uintptr_t a = H->sym("Simulator::CreatureStageEventHandler"))
-        H->hook_create(M, (void*)a, (void*)h_StageMsg, (void**)&o_StageMsg);
-    if (uintptr_t a = H->sym("Editors::EditorRequest::Submit"))
-        H->hook_create(M, (void*)a, (void*)h_Submit, (void**)&o_Submit);
-    if (uintptr_t a = H->sym("SporeCoop::CellStage_ToCreature")) // BUG-0315
-        H->hook_create(M, (void*)a, (void*)h_CellToCreature, (void**)&o_CellToCreature);
-    if (uintptr_t a = H->sym("SporeCoop::CellStage_End")) // BUG-1269
-        H->hook_create(M, (void*)a, (void*)h_CellStageEnd, (void**)&o_CellStageEnd);
-    if (uintptr_t a = H->sym("SporeCoop::CreatureGame_HandleMessage")) // BUG-0466
-        H->hook_create(M, (void*)a, (void*)h_CreatureGameMsg, (void**)&o_CreatureGameMsg);
-    if (uintptr_t a = H->sym("SporeCoop::Simulator_HandleMessage"))
-        H->hook_create(M, (void*)a, (void*)h_SimMsg, (void**)&o_SimMsg);
-    if (uintptr_t a = H->sym("Editors::cEditor::GetBlockingErrors"))
-        H->hook_create(M, (void*)a, (void*)h_BlockingErrors, (void**)&o_BlockingErrors);
+    puppets_install_hooks();
+    vote_install_hooks();
 }
 
 // sporekit_mod_main, phase: Tribe, the world events, the notifications, the players' creations and the puppets' models

@@ -44,7 +44,6 @@ bool is_protected_npc_hit(void* npc_tribe, void* attacker, uint32_t attacker_pol
 #include "npc.h"
 #include "savestrip.h"
 #include "social.h"
-#include "space_ext.h"
 #include "stage_epoch.h"
 #include "world.h"
 #include "owner_claims.h"
