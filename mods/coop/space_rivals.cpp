@@ -2813,19 +2813,10 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
             }
         } else if (kind == EMIG_ACK && spaceext::is_host() && from == pid) {
             auto it = g_emig_by_id.find(from);
-            if (it != g_emig_by_id.end()) {
-                it->second.applied = true;
-                if (rec.colony_pack_granted)
-                    it->second.colony_pack_granted = true;
-                if (it->second.valid())
-                    g_homes.set(from, it->second.new_home_star, it->second.new_home_planet);
-            }
-            if (rec.colony_pack_granted) {
-                std::string k = spaceext::kept_key(from);
-                if (!k.empty())
-                    if (auto sit = g_emig_store.by_key.find(k); sit != g_emig_store.by_key.end())
-                        sit->second.colony_pack_granted = true;
-            }
+            auto* current = it != g_emig_by_id.end() ? &it->second : nullptr;
+            g_emig_store.acknowledge(current, rec.colony_pack_granted ? spaceext::kept_key(from) : std::string{}, rec);
+            if (current && current->valid())
+                g_homes.set(from, current->new_home_star, current->new_home_planet);
             send_homes_sync();
         } else if (kind == EMIG_REQ && spaceext::is_host() && rivals::valid_player(from) && from > 0) {
             g_host_sync.request(now_s(), false, spaceext::world_epoch(), run_host_sync, H->run_outside_frame);

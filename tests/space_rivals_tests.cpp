@@ -172,6 +172,16 @@ static void test_r5_notice_and_store()
     CHECK(r2.old_planet_name == "Old World 1", "pipe/newline sanitized in old name");
     CHECK(r2.new_planet_name == "New Home", "tab sanitized in new name");
 
+    auto active = rec;
+    auto receipt = rec;
+    decoded.acknowledge(&active, "token_abc", receipt);
+    CHECK(active.applied && !active.colony_pack_granted, "base ACK confirms the assignment only");
+    receipt.colony_pack_granted = true;
+    decoded.acknowledge(&active, "token_abc", receipt);
+    CHECK(active.colony_pack_granted && r2.colony_pack_granted, "pack ACK also reaches the restored record");
+    decoded.acknowledge(&active, "token_abc", rec);
+    CHECK(active.colony_pack_granted && r2.colony_pack_granted, "late base ACK never removes the grant");
+
     decoded.adopt_key("token_abc", "token_xyz");
     CHECK(decoded.by_key.count("token_abc") == 0 && decoded.by_key.count("token_xyz") == 1, "adopt_key rekeys entry");
 

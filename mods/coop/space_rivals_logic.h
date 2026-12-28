@@ -359,6 +359,19 @@ struct EmigrationStore {
         return any;
     }
 
+    // Only the live assignment is marked applied. The pack receipt also survives reload.
+    void acknowledge(EmigrationRecord* current, const std::string& key, const EmigrationRecord& ack)
+    {
+        if (current) {
+            current->applied = true;
+            if (ack.colony_pack_granted)
+                current->colony_pack_granted = true;
+        }
+        if (ack.colony_pack_granted && !key.empty())
+            if (auto it = by_key.find(key); it != by_key.end())
+                it->second.colony_pack_granted = true;
+    }
+
     void adopt_key(const std::string& from, const std::string& to)
     {
         if (from.empty() || to.empty() || from == to)
