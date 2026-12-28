@@ -4114,7 +4114,7 @@ static void test_guest_leader_damage_return()
     auto shoot = [&] {
         Writer packet;
         hit.pose_ms = leader.peer_pose_ms(2);
-        hit.write(packet, leader.conn_to(0)->peer_seq32);
+        hit.write(packet, leader.conn_to(0)->peer_seq32, leader.pose_generation(0, hit.victim));
         CHECK(leader.send_reliable_to(0, MSG_UFO_LEAD, packet));
         leader.flush_now();
     };
@@ -4122,7 +4122,7 @@ static void test_guest_leader_damage_return()
     int relayed = 0;
     host.cb.custom = [&](uint8_t type, uint8_t from, Reader& r) {
         RelayedDamage m;
-        if (type != MSG_UFO_LEAD || !m.read(r) ||
+        if (type != MSG_UFO_LEAD || !m.read(r, &host) ||
             !can_forward_damage(from, m.leader, m.victim, {m.mode, m.world}, table, peers))
             return;
         Writer packet;
@@ -4167,12 +4167,44 @@ static void test_guest_leader_damage_return()
     }
     Reader wrapped(extended.data.data(), extended.size());
     CHECK(hit.read(wrapped) && hit.for_visit({1, UINT32_MAX}) && !hit.for_visit({1, 1}));
-    victim.leave("done");
-    route(2);
-    host.update();
-    route(0);
-    leader.update();
-    CHECK(leader.peer_pose_ms(2) == 0);
+    // Keep the leader's already serialized hit in flight while slot 2 is assigned
+    // to an unrelated connection in the same star. Clocks can even coincide.
+    static uint32_t victim_ms;
+    victim.clock = [] { return victim_ms; };
+    for (uint32_t joined : {10000u, 900000u, 1500000u}) {
+        victim_ms = 900000;
+        move(A, A);
+        shoot();
+        const int before = relayed;
+        const float hp_loss = damage;
+        victim.leave("done");
+        route(2);
+        host.update();
+        route(0);
+        leader.update();
+        CHECK(!host.conn_to(2) && leader.peer_pose_ms(2) == 0);
+
+        victim_ms = joined;
+        links[2].in.clear();
+        CHECK(victim.join("127.0.0.1:47810", "Replacement" + std::to_string(joined), err));
+        links[2].port = 50002;
+        victim.update();
+        route(2);
+        host.update();
+        route(0);
+        leader.update();
+        victim.update();
+        CHECK(victim.my_id() == 2 && host.conn_to(2));
+        move({}, A);
+        Reader untagged(legacy.data.data(), legacy.size());
+        CHECK(!hit.read(untagged, &host)); // No legacy fallback to a different player.
+        deliver();
+        printf("slot 2: old=900000 joined=%u forwarded=%d damage=%.0f\n", joined, relayed - before, damage - hp_loss);
+        CHECK(relayed == before && damage == hp_loss);
+        shoot();
+        deliver();
+        CHECK(relayed == before + 1 && damage == hp_loss + 42);
+    }
 }
 
 // the first datagram of a guest that joins: a real Connection sending its HELLO

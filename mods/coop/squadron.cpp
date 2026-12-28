@@ -649,7 +649,7 @@ static void send_lead_damage(uint8_t victim, float dmg, int type, const float* d
     m.attacker = attacker;
     m.pose_ms = C.sess->peer_pose_ms(victim);
     net::Writer w;
-    m.write(w, extended_fleet(0));
+    m.write(w, extended_fleet(0), C.sess->pose_generation(0, victim));
     C.sess->send_reliable_to(0, net::MSG_UFO_LEAD, w);
     g_lead_damage_tx++;
 }
@@ -2906,7 +2906,7 @@ static void host_relay(uint8_t from, net::Reader& r)
         g_lead_relayed++;
     } else if (kind == u::K_DAMAGE) {
         squadron_logic::RelayedDamage m;
-        if (!m.read(r) ||
+        if (!m.read(r, C.sess) ||
             !squadron_logic::can_forward_damage(from, m.leader, m.victim, {m.mode, m.world}, g_leads, peers)) {
             g_lead_dropped++;
             return;

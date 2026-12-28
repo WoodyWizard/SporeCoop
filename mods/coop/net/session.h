@@ -75,6 +75,8 @@ struct Peer {
     uint16_t welcome_lo = 0, welcome_hi = 0;
     bool has_init_pose = false;
     std::vector<uint8_t> init_pose;
+    // Per link: how often a relayed player slot has been vacated since this peer joined.
+    std::array<uint32_t, kMaxPlayers> pose_generation{};
     Connection conn;
 };
 
@@ -207,6 +209,7 @@ public:
     // (diag_stats.cpp), nullptr when there is none; valid until the next update()
     Connection* conn_to(uint8_t id);
     uint32_t peer_pose_ms(uint8_t id) const; // direct or relayed, on the sender's clock, zero before its first pose
+    uint32_t pose_generation(uint8_t link, uint8_t id) const;
 
     Role role() const { return role_; }
     uint8_t my_id() const { return my_id_; }

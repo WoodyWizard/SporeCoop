@@ -701,6 +701,14 @@ uint32_t Session::peer_pose_ms(uint8_t id) const
     return id < kMaxPlayers ? pose_ms_[id].value_or(0) : 0;
 }
 
+uint32_t Session::pose_generation(uint8_t link, uint8_t id) const
+{
+    for (const auto& p : peers_)
+        if (p->accepted && p->id == link && id < kMaxPlayers)
+            return p->pose_generation[id];
+    return 0;
+}
+
 void Session::note_pose(const PlayerState& st)
 {
     if (st.id >= kMaxPlayers)
@@ -788,6 +796,9 @@ void Session::drop_peer(size_t idx, uint8_t reason)
     peers_.erase(peers_.begin() + idx);
     if (was) {
         pose_ms_[id].reset();
+        for (auto& other : peers_)
+            if (other->accepted)
+                ++other->pose_generation[id];
         PlayerLeave pl{id, reason};
         Writer w;
         pl.write(w);
@@ -1079,9 +1090,16 @@ void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
                 return;
             Writer w;
             st.write(w);
+            // Only a link that saw this slot vacated needs a discriminator.
+            // Old readers ignore the suffix. Never relay one supplied by a guest.
+            const size_t base = w.size();
             for (auto& o : peers_)
-                if (o->accepted && o->id != p.id)
+                if (o->accepted && o->id != p.id) {
+                    w.data.resize(base);
+                    if (o->pose_generation[p.id])
+                        w.u32(o->pose_generation[p.id]);
                     o->conn.send_unreliable(MSG_PLAYER_STATE, w);
+                }
             break;
         }
         case MSG_CHAT: {
@@ -1304,6 +1322,16 @@ void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
             break;
         if (st.id == 0 && (!host_state_seen_ || st.mode != host_mode_seen_) && !host_compat(p, st.mode))
             break; // B6: left (the host's stage uses a family of another revision)
+        if (st.id && st.id < kMaxPlayers) {
+            const uint32_t generation = r.left() == 4 ? r.u32() : 0;
+            auto& current = p.pose_generation[st.id];
+            if (generation < current)
+                break; // an unreliable pose of an earlier occupant
+            if (generation != current) {
+                current = generation;
+                pose_ms_[st.id].reset();
+            }
+        }
         note_pose(st);
         cb.player_state(st);
         break;

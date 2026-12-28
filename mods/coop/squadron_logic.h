@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "net/buffer.h"
+#include "net/session.h"
 #include "net/validate.h"
 #include "wire/space_ufo.h"
 
@@ -126,21 +127,28 @@ struct FleetVisit {
 struct RelayedDamage : wire::space_ufo::LeadDamage {
     std::optional<uint32_t> pose_ms;
 
-    void write(net::Writer& w, bool extended) const
+    // Only the leader-to-host leg echoes a recycled slot's generation.
+    // Zero keeps the original wire format for an unrecycled slot or an older host.
+    void write(net::Writer& w, bool extended, uint32_t generation = 0) const
     {
         LeadDamage::write(w);
-        if (extended && pose_ms)
+        if ((extended || generation) && pose_ms) {
             w.u32(*pose_ms);
+            if (generation)
+                w.u32(generation);
+        }
     }
 
-    bool read(net::Reader& r)
+    bool read(net::Reader& r, const net::Session* relay = nullptr)
     {
         pose_ms.reset();
-        if (!LeadDamage::read(r) || (r.left() && r.left() != 4))
+        if (!LeadDamage::read(r) || (r.left() && r.left() != 4 && !(relay && r.left() == 8)))
             return false;
         if (r.left())
             pose_ms = r.u32();
-        return true;
+        // A legacy hit is ambiguous after the leader has seen this slot recycled.
+        const uint32_t generation = r.left() ? r.u32() : 0;
+        return !relay || generation == relay->pose_generation(leader, victim);
     }
 
     bool for_visit(const FleetVisit& visit) const
