@@ -1316,7 +1316,7 @@ static void tick(double now)
             g_state_world = store::world_name();
         if (g_kept_rivals && !spaceext::rivals() && g_state_world == store::world_name() && !g_state_world.empty()) {
             // BUG-1680: do not force Space Rivals back on when the Host explicitly configured Space as Together.
-            bool preset_blocks_resume = rivals::enabled() && !rivals::stage_is_rivals(rivals::Stage::Space);
+            bool preset_blocks_resume = rivals::space_explicitly_together();
             g_kept_rivals = false;
             if (!preset_blocks_resume) {
                 // the last session of this world ended in Rivals mode: it goes on (no split: everybody's money is its own)

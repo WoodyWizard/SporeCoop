@@ -1864,6 +1864,44 @@ static void test_sga03_space_rivals_kscenario_preservation()
           "SGA-03: non-Space resolve_rivals_stage clears to None on kScenario");
 }
 
+static void test_legacy_space_rivals_reload_resume()
+{
+    printf("rivals: legacy space.rivals reload resume vs explicit Together preset\n");
+
+    // Default untouched AllTogether lobby with no rivals.state record must NOT block legacy space.rivals
+    // resume or wipe resumed legacy Space Rivals on player join / stage return.
+    CHECK(!rivals::is_space_explicitly_together(true, false, false, false),
+          "untouched default config does not block legacy space.rivals resume");
+    CHECK(!rivals::should_sync_space_rivalry(true, false, false, false),
+          "untouched default config does not push Together over legacy space.rivals");
+
+    // Explicit Host Together choice blocks legacy resume and pushes Together.
+    CHECK(rivals::is_space_explicitly_together(true, false, true, false),
+          "explicit Together preset/toggle blocks legacy space.rivals resume");
+    CHECK(rivals::should_sync_space_rivalry(true, false, true, false),
+          "explicit Together preset/toggle pushes Together to space_rivalry");
+
+    // Persisted rivals.state record with Space=Together blocks legacy resume and pushes Together.
+    CHECK(rivals::is_space_explicitly_together(true, false, false, true),
+          "persisted rivals.state with Space=Together blocks legacy space.rivals resume");
+    CHECK(rivals::should_sync_space_rivalry(true, false, false, true),
+          "persisted rivals.state with Space=Together pushes Together to space_rivalry");
+
+    // Unified Space Rivals active: never blocks resume and always syncs Rivals to space_rivalry.
+    CHECK(!rivals::is_space_explicitly_together(true, true, false, true),
+          "active Space Rivals is not explicitly Together");
+    CHECK(!rivals::is_space_explicitly_together(true, true, true, false),
+          "active Space Rivals overrides stale explicit_together");
+    CHECK(rivals::should_sync_space_rivalry(true, true, false, false),
+          "active Space Rivals syncs to space_rivalry");
+
+    // rivals.core disabled: never blocks resume and never syncs.
+    CHECK(!rivals::is_space_explicitly_together(false, false, true, true),
+          "disabled rivals.core never blocks legacy space.rivals resume");
+    CHECK(!rivals::should_sync_space_rivalry(false, true, false, false),
+          "disabled rivals.core never syncs to space_rivalry");
+}
+
 int main()
 {
     test_stage_modes_and_config();
@@ -1889,6 +1927,7 @@ int main()
     test_gd67_handoff_import_paths();
     test_pass3_cc25_cc26_cc27();
     test_sga03_space_rivals_kscenario_preservation();
+    test_legacy_space_rivals_reload_resume();
     printf("rivals_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

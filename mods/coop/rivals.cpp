@@ -57,6 +57,7 @@ static bool g_catchup_skipped[kMaxPlayers] = {}; // BUG-2021: trailing players w
 static constexpr uint32_t kCatchupSkipItemId = 0xFFFFFFFFu;
 static constexpr double kCivCatchupWrapupSecs = 20.0;
 static bool g_together_save_suppressed = false;
+static bool g_space_explicit_together = false;
 static bool g_have_snapshot = false;
 static bool g_fast_timers = false;
 static double g_fast_catchup_secs = 0.0;
@@ -883,6 +884,7 @@ SESSION_STATE(
         for (int i = 0; i < kMaxPlayers; i++)
             g_catchup_skipped[i] = false;
         g_together_save_suppressed = false;
+        g_space_explicit_together = false;
         g_persisted = PersistedWorld{};
         g_persisted_world.clear();
         g_store_serial = 0;
@@ -1146,7 +1148,11 @@ void sync_space_rivalry()
         spaceext::set_rivals(false);
         return;
     }
-    bool sp_rivals = g_state.config.stage_is_rivals(Stage::Space);
+    const bool sp_rivals = stage_is_rivals(Stage::Space);
+    pstore::Store* w = store::world();
+    const bool has_rivals_rec = w && w->world == g_persisted_world && w->get_world(kStoreFeature) != nullptr;
+    if (!should_sync_space_rivalry(g_rivals_core_fix, sp_rivals, g_space_explicit_together, has_rivals_rec))
+        return;
     std::vector<std::tuple<uint8_t, uint8_t, spaceext::Relation>> rels;
     for (int i = 0; i < kRelPairs; i++) {
         auto [a, b] = pair_from_index(i);
@@ -1472,6 +1478,7 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     for (int i = 0; i < kMaxPlayers; i++)
         g_catchup_skipped[i] = false;
     g_together_save_suppressed = false;
+    g_space_explicit_together = false;
     g_have_snapshot = false;
     g_fast_timers = false;
     g_fast_catchup_secs = 0.0;
@@ -1815,6 +1822,13 @@ bool stage_is_rivals(Stage s)
 {
     return g_rivals_core_fix && !(g_protect_together_fix && g_together_save_suppressed) && g_state.config.stage_is_rivals(s);
 }
+bool space_explicitly_together()
+{
+    pstore::Store* w = store::world();
+    const bool has_rivals_rec = w && w->world == g_persisted_world && w->get_world(kStoreFeature) != nullptr;
+    return is_space_explicitly_together(g_rivals_core_fix, stage_is_rivals(Stage::Space),
+                                        g_space_explicit_together, has_rivals_rec);
+}
 bool active_in_stage() { return stage_is_rivals(current_stage()); }
 bool active_in_mode(uint32_t mode) { return stage_is_rivals(stage_from_mode(mode)); }
 const Config& config() { return g_state.config; }
@@ -1834,6 +1848,8 @@ bool set_stage_mode(Stage s, StageMode m, bool force)
     if (!force && stage_locked_mid_session(s, current_stage(), started))
         return false;
     g_together_save_suppressed = false;
+    if (s == Stage::Space)
+        g_space_explicit_together = (m == StageMode::Together);
     Preset prev_preset = g_state.config.preset();
     g_state.config.set_stage_mode(s, m);
     if (!started)
@@ -1866,6 +1882,10 @@ bool set_preset(Preset p, bool force)
     if (!force && started)
         return false;
     g_together_save_suppressed = false;
+    if (p == Preset::AllTogether)
+        g_space_explicit_together = true;
+    else if (p == Preset::AllRivals)
+        g_space_explicit_together = false;
     g_state.config.apply_preset(p);
     if (!started)
         g_lobby_config.apply_preset(p);

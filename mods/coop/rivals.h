@@ -91,6 +91,7 @@ void broadcast_faction(Stage stage, uint8_t subkind, const net::Writer& body, ui
 bool enabled(); // rivals.core switch
 Stage current_stage();
 bool stage_is_rivals(Stage s);
+bool space_explicitly_together();
 bool active_in_stage();
 bool active_in_mode(uint32_t mode);
 const Config& config();

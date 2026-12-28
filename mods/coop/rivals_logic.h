@@ -213,6 +213,27 @@ inline WorldOpenAction classify_world_open(bool has_rivals_record, size_t existi
     return WorldOpenAction::ApplyLobbyConfig;
 }
 
+// Determine whether Space is explicitly configured as Together (via an explicit Host preset/stage
+// toggle or a persisted rivals.state record for the open world), rather than the untouched default
+// AllTogether config, so legacy space.rivals saves resume cleanly on reload without being wiped.
+inline bool is_space_explicitly_together(bool rivals_core_enabled, bool space_is_rivals,
+                                         bool explicit_together, bool has_persisted_rivals_record)
+{
+    return rivals_core_enabled && !space_is_rivals && (explicit_together || has_persisted_rivals_record);
+}
+
+// Whether rivals::sync_space_rivalry() should push Space mode/relations into legacy space_rivalry.cpp:
+// push when unified Space Rivals is active or Space was explicitly set to Together, but skip untouched
+// default AllTogether so legacy space.rivals sessions are not wiped on player join or stage return.
+inline bool should_sync_space_rivalry(bool rivals_core_enabled, bool space_is_rivals,
+                                      bool explicit_together, bool has_persisted_rivals_record)
+{
+    return rivals_core_enabled &&
+           (space_is_rivals ||
+            is_space_explicitly_together(rivals_core_enabled, space_is_rivals, explicit_together,
+                                         has_persisted_rivals_record));
+}
+
 // GD-67 (BUG-1817): Decide how import_handoff_blob() and disk_load_if_opened() handle a Guest
 // handoff sidecar (sporecoop_rivals.txt) across Continue, Galaxy Menu load, and direct-host.
 enum class HandoffImportAction : uint8_t {
