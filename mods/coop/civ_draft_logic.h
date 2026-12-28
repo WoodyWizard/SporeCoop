@@ -231,10 +231,12 @@ public:
     }
 
     bool empty() const { return pending.empty(); }
-    size_t held() const { return pending.size() + queued; }
+    size_t size() const { return pending.size(); }
+    bool scheduled() const { return queued; }
+    void cancel_callback() { queued = false; }
     void clear()
     {
-        queued = false;
+        cancel_callback();
         pending.clear();
     }
     void forget(uint8_t pid)
@@ -260,6 +262,8 @@ struct DraftWork {
     bool sync_queued = false;
     uint32_t sync_epoch = 0;
     bool restore = false;
+    std::string campaign; // full slot + planet, independent of the transient stage epoch
+    bool suspended = false;
 
     template <class Set>
     bool apply(uint8_t pid, uint32_t did, dbpf::Key key, uint32_t& count, Set set)
@@ -315,23 +319,55 @@ struct DraftWork {
         std::erase_if(specialties, [pid](const auto& entry) { return entry.first.first == pid; });
     }
 
-    void clear()
+    void cancel_callbacks()
     {
-        host.clear();
-        guest.clear();
-        applied.clear();
-        specialties.clear();
-        race_winner = 255;
         ++generation;
+        guest.cancel_callback();
+        specialties.clear();
         away_queued = sync_queued = restore = false;
     }
 
-    size_t held() const
+    size_t callbacks() const
+    {
+        return guest.scheduled() + specialties.size() + away_queued + sync_queued + restore;
+    }
+
+    size_t obligations() const
     {
         return host.pending.size() + host.show_due + host.shown + host.offered.size() + (host.winner < kMaxPlayers) +
-               guest.held() + applied.size() + specialties.size() + (race_winner < kMaxPlayers) + away_queued +
-               sync_queued + restore;
+               guest.size() + applied.size() + (race_winner < kMaxPlayers);
     }
+
+    // kLoad closes the engine world even on a vehicle editor return. Retain only campaign data.
+    bool keep_campaign(bool loading, bool in_civ, const std::string& current)
+    {
+        if (!obligations())
+            return false;
+        if (loading) {
+            suspended = true;
+            return true;
+        }
+        if (!in_civ || (!suspended && campaign.empty()))
+            return false;
+        if (!current.empty() && current != campaign)
+            return false;
+        // A named campaign cannot resume until its full identity is readable again.
+        suspended = !campaign.empty() && current.empty();
+        return true;
+    }
+
+    void clear()
+    {
+        cancel_callbacks();
+        host.clear();
+        guest.clear();
+        applied.clear();
+        race_winner = 255;
+        campaign.clear();
+        suspended = false;
+    }
+
+    size_t held() const { return obligations() + callbacks() + !campaign.empty() + suspended; }
 };
 
 } // namespace civ_rivals_logic

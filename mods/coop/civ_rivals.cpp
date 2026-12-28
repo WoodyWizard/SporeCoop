@@ -473,10 +473,9 @@ static void host_drop_draft_pick(const HostDraftPick& pick)
 
 static DraftWork g_drafts{{host_apply_draft_pick, host_show_planet_won, host_drop_draft_pick},
                           GuestDraftQueue(guest_apply_draft, player_stable_key)};
-LIFECYCLE_STATE(
-    "civ_rivals.drafts", lifecycle::kSession | lifecycle::kWorld, nullptr,
-    [] { g_drafts.clear(); },
-    [] { return g_drafts.held(); });
+SESSION_STATE("civ_rivals.drafts", nullptr, [] { g_drafts.clear(); }, [] { return g_drafts.held(); });
+WORLD_STATE("civ_rivals.draft_callbacks", nullptr,
+            [] { g_drafts.cancel_callbacks(); }, [] { return g_drafts.callbacks(); });
 static bool g_designs_dirty = true; // not a lab switch: dirty flag for periodic design sync
 static double g_last_design_sync = -100.0;
 // C4: deduplicate "<player> captured a city" feed toasts per (city, owner) for 15 s
@@ -552,14 +551,14 @@ bool active()
 creations::Key preferred_design(uint8_t pid, uint32_t did)
 {
     const auto line = species::design(pid, did);
-    return active() ? g_drafts.preferred(pid, did, line) : line;
+    return active() && !g_drafts.suspended ? g_drafts.preferred(pid, did, line) : line;
 }
 
 static bool design_ready()
 {
     const bool in_civ = game::mode_id() == modes::kCiv;
     const bool leaving = game::leaving_stage();
-    return design_playable(in_civ, g_in_save, leaving, in_civ && !leaving && civ::planner_open());
+    return !g_drafts.suspended && design_playable(in_civ, g_in_save, leaving, in_civ && !leaving && civ::planner_open());
 }
 
 static void apply_city_specialty(void* city, void* civ, int target_spec)
@@ -1932,7 +1931,7 @@ static void apply_guest_perspective(bool force_sweep = false)
     }
 }
 
-static void reset_state(bool defer_native = false)
+static void reset_state(bool defer_native, bool keep_draft, bool discard_native)
 {
     // Pass 3 NET-16 + TC-04: Snapshot pending native restores and clear all mod state immediately, then
     // defer native engine calls outside Present() via H->run_outside_frame (synchronous on EndPath::Unload).
@@ -1979,8 +1978,9 @@ static void reset_state(bool defer_native = false)
                 applied_to_restore.push_back({pol, srec, has_s, std::move(drecs)});
         }
     }
-    auto saved_air_restore = std::move(g_saved_air_designs);
-    g_saved_air_designs.clear();
+    decltype(g_saved_air_designs) saved_air_restore;
+    if (!keep_draft)
+        saved_air_restore.swap(g_saved_air_designs);
 
     const uint32_t host_sp_applied = g_species_applied[0].instance;
     const creations::Key host_sp_orig = g_host_species_orig.instance ? g_host_species_orig : g_host_species_want;
@@ -2070,12 +2070,23 @@ static void reset_state(bool defer_native = false)
 
     g_spec_hint_shown = false;
     g_camera_centered = false;
-    for (int i = 0; i < kMaxPlayers; i++) {
-        g_nations[i] = PlayerNation{(uint8_t)i, 0, {}, 0.0f, false};
-        g_slot_key[i].clear();
-        g_last_city_counts[i] = 0;
+    if (!keep_draft) {
+        for (int i = 0; i < kMaxPlayers; i++) {
+            g_nations[i] = PlayerNation{(uint8_t)i, 0, {}, 0.0f, false};
+            g_slot_key[i].clear();
+        }
+        g_saved_nations.clear();
+        g_applied_designs.clear();
+        g_race_ended = false;
+        g_draft_started = false;
+        g_transition_ready = false;
+        g_in_civ_session = false;
+        g_drafts.clear();
+    } else {
+        g_drafts.cancel_callbacks();
     }
-    g_saved_nations.clear();
+    for (int i = 0; i < kMaxPlayers; i++)
+        g_last_city_counts[i] = 0;
     g_saved_store_serial = 0;
     g_npc_rels.clear();
     g_guest_npc_rels.clear();
@@ -2083,9 +2094,6 @@ static void reset_state(bool defer_native = false)
     g_orig_host_pol = 0;
     g_assign_dirty = false;
     g_npcrel_dirty = false;
-    g_race_ended = false;
-    g_draft_started = false;
-    g_transition_ready = false;
     g_last_guest_rel_sync = -100.0;
     g_last_attack_block_notice = -100.0;
     g_last_synced_rels.fill(rivals::Relation::Neutral);
@@ -2099,7 +2107,6 @@ static void reset_state(bool defer_native = false)
     g_host_sp_wait_key = 0;
     g_host_sp_wait_since = -1.0;
     g_war_captured_from.clear();
-    g_applied_designs.clear();
     g_applied_species.clear();
     g_deferred_restores.clear();
     g_pending_trade_prompts.clear();
@@ -2137,7 +2144,6 @@ static void reset_state(bool defer_native = false)
     g_civ_rivals_eval_start = -100.0;
     g_guest_unlock_sig[0] = g_guest_unlock_sig[1] = g_guest_unlock_sig[2] = g_guest_unlock_sig[3] = 0;
     g_guest_unlock_cities = 0;
-    g_in_civ_session = false;
     g_away_gifts.clear();
     g_away_diplo_gifts.clear();
     g_away_spec_picks.clear();
@@ -2145,7 +2151,9 @@ static void reset_state(bool defer_native = false)
     g_away_comm_actions.clear();
     g_away_inf_charges.clear();
     g_away_npc_infs.clear();
-    g_drafts.clear();
+    // No callback from the old epoch may restore culture slots in a newly opened campaign.
+    if (keep_draft || discard_native)
+        return;
 
     if (defer_native && H && H->run_outside_frame)
         H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
@@ -2280,7 +2288,12 @@ static void on_lifecycle_event(const lifecycle::Ctx& c)
     }
     constexpr uint8_t kEndPathUnload = 1; // EndPath::Unload in coop_state.h
     bool defer_native = !(c.event == lifecycle::kSessionEnd && c.path == kEndPathUnload);
-    reset_state(defer_native);
+    const bool had_draft = g_drafts.suspended || g_drafts.obligations();
+    const auto mode = game::mode_id();
+    const bool keep = c.event == lifecycle::kWorldChange && sess_connected() && g_in_civ_session &&
+                      g_drafts.keep_campaign(mode == modes::kLoad, mode == modes::kCiv,
+                                             mode == modes::kCiv ? world::current_game_key() : "");
+    reset_state(defer_native, keep, had_draft && c.event == lifecycle::kWorldChange);
 }
 
 LIFECYCLE_HOOK("civ_rivals.lifecycle", lifecycle::kSessionEnd | lifecycle::kWorldChange | lifecycle::kPlayerLeave, -20,
@@ -6667,7 +6680,8 @@ void init()
     hooks.on_buy_influence = hook_buy_influence;
     hooks.can_draft_pick = [](uint8_t actor, uint32_t did, uint8_t, const std::string&) -> std::string {
         const bool away = host_civ_rivals_away();
-        if ((!active() && !away) || !g_drafts.host.can_pick(actor, did, g_nations, away, civ_of_player, civ_air_unlocked) ||
+        if ((!away && (!active() || g_drafts.suspended)) ||
+            !g_drafts.host.can_pick(actor, did, g_nations, away, civ_of_player, civ_air_unlocked) ||
             g_slot_key[actor].empty())
             return "Civ design unavailable";
         return {};
@@ -6838,6 +6852,10 @@ void tick_any_stage(double /*now*/)
     // BUG-1701: Preserve g_in_civ_session across kLoad and editor modes so host_civ_rivals_away()
     // remains active for the entire Host editor visit; clear on real non-Civ modes or disconnect.
     uint32_t m = game::mode_id();
+    // The menu can follow kLoad without a second world-change event. Never carry into that menu.
+    if (g_drafts.suspended && !is_civ_editor_or_load_mode(m) &&
+        !g_drafts.keep_campaign(false, m == modes::kCiv, m == modes::kCiv ? world::current_game_key() : ""))
+        reset_state(false, false, true);
     if (!sess_connected() || (m != modes::kCiv && !is_civ_editor_or_load_mode(m)))
         g_in_civ_session = false;
     // RTS-13: mode-exit perspective cleanup must run before civ::active() early return in civ::tick.
@@ -6925,6 +6943,10 @@ void tick(double now)
         return;
     }
     g_in_civ_session = true;
+    if (g_drafts.suspended)
+        return;
+    if (g_drafts.campaign.empty())
+        g_drafts.campaign = world::current_game_key();
     if (is_host()) {
         host_ensure_assignments(now);
         host_sweep_trade_prompts(now);

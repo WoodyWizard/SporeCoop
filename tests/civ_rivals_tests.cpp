@@ -346,8 +346,9 @@ static void test_paid_draft_and_regular_sync()
          },
          [] { ++shown; return true; }},
         GuestDraftQueue([](const DraftApplyMsg&, uint8_t) { return false; })};
-    LIFECYCLE_STATE("civ_rivals.drafts", lifecycle::kSession | lifecycle::kWorld, nullptr,
-                    [] { work.clear(); }, [] { return work.held(); });
+    SESSION_STATE("civ_rivals.drafts", nullptr, [] { work.clear(); }, [] { return work.held(); });
+    WORLD_STATE("civ_rivals.draft_callbacks", nullptr,
+                [] { work.cancel_callbacks(); }, [] { return work.callbacks(); });
     const auto cold = lifecycle::fingerprint().hash;
     constexpr uint32_t did = 0x7D433FADu;
     const Key paid{70, 71, 72}, own{70, 81, 82};
@@ -397,7 +398,7 @@ static void test_paid_draft_and_regular_sync()
     late.drain(1, 9, true);
     assert(late.empty());
 
-    work.host.receive({1, did, "vehicle"});
+    work.host.receive({1, did, "vehicle", "buyer", 0x1001});
     work.guest.receive({1, did, {70, 71, 72}, 2}, 0);
     assert(work.guest.schedule(9));
     work.away_queued = true;
@@ -405,6 +406,23 @@ static void test_paid_draft_and_regular_sync()
     work.schedule_sync(9, post, run);
     auto stale = ticket;
     assert(lifecycle::fingerprint().hash != cold);
+    // Vehicle editor -> kLoad -> same Civ slot. Both world events cancel callbacks only.
+    work.campaign = "game0/a.spo";
+    assert(work.keep_campaign(true, false, {}));
+    lifecycle::reset(lifecycle::kWorld, true);
+    assert(work.suspended && !work.callbacks() && lifecycle::residual(lifecycle::kWorld).empty());
+    assert(work.keep_campaign(false, true, {}) && work.suspended); // wait for identity
+    assert(work.keep_campaign(false, true, "game0/a.spo") && !work.suspended);
+    lifecycle::reset(lifecycle::kWorld, true);
+    assert(work.host.pending.size() == 1 && work.host.offered.at(did) == paid && !work.guest.empty());
+    work.schedule_sync(10, post, run);
+    task(stale);
+    assert(work.sync_queued && work.guest.schedule(10)); // stale callbacks cannot claim new work
+    work.host.drain();
+    assert(work.host.pending.empty() && applied == 2 && stored == paid);
+    assert(work.keep_campaign(true, false, {}));
+    assert(!work.keep_campaign(false, true, "game1/a.spo")); // same planet, different slot
+    assert(!work.keep_campaign(false, false, {})); // load -> menu
     lifecycle::reset(lifecycle::kSession, true);
     assert(lifecycle::fingerprint().hash == cold && !work.held());
     work.schedule_sync(9, post, run);
