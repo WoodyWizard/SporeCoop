@@ -1828,7 +1828,7 @@ struct PersistedWorld {
                 snprintf(buf, sizeof buf, "hisk %u %u %s %d %s\n", (unsigned)e.stage, (unsigned)pid, sk.c_str(),
                          (int)e.points, sanitize_token(e.reason, kMaxReasonLen).c_str());
             } else {
-                snprintf(buf, sizeof buf, "his %u %u %d %s\n", (unsigned)e.stage, (unsigned)(pid == 255 ? 0 : pid),
+                snprintf(buf, sizeof buf, "his %u %u %d %s\n", (unsigned)e.stage, (unsigned)pid,
                          (int)e.points, sanitize_token(e.reason, kMaxReasonLen).c_str());
             }
             out += buf;
@@ -1949,7 +1949,8 @@ struct PersistedWorld {
                 unsigned st = 255, pid = 0;
                 int pts = 0;
                 int consumed = 0;
-                if (sscanf(line.c_str(), "his %u %u %d %n", &st, &pid, &pts, &consumed) >= 3 && pid < kMaxPlayers &&
+                if (sscanf(line.c_str(), "his %u %u %d %n", &st, &pid, &pts, &consumed) >= 3 &&
+                    (pid < kMaxPlayers || pid == 255) &&
                     (st < kStages || st == 255)) {
                     Chronicle::Entry e;
                     e.stage = (Stage)st;
@@ -2018,7 +2019,7 @@ struct PersistedWorld {
         return saw_cfg;
     }
 
-    void adopt_key(const std::string& from, const std::string& to)
+    void adopt_key(const std::string& from, const std::string& to, Chronicle* live = nullptr)
     {
         if (from.empty() || to.empty() || from == to)
             return;
@@ -2034,10 +2035,15 @@ struct PersistedWorld {
                 moved[norm_pair(a, b)] = r;
         }
         rel_by_key = std::move(moved);
-        for (auto& e : history) {
-            if (e.player_key == from)
-                e.player_key = to;
-        }
+        // Handoff copies the Chronicle before fallback names are adopted. Keep both copies in sync.
+        auto adopt_history = [&](std::vector<Chronicle::Entry>& entries) {
+            for (auto& e : entries)
+                if (e.player_key == from)
+                    e.player_key = to;
+        };
+        adopt_history(history);
+        if (live)
+            adopt_history(live->history);
         if (auto it = inf_by_key.find(from); it != inf_by_key.end()) {
             inf_by_key[to] = it->second;
             inf_by_key.erase(it);
@@ -2087,6 +2093,8 @@ struct PersistedWorld {
                 continue;
             if (auto it = key_to_id.find(e.player_key); it != key_to_id.end() && valid_player(it->second))
                 e.player_id = it->second;
+            else
+                e.player_id = 255; // The saved slot may already belong to another player.
         }
     }
 };

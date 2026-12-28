@@ -420,7 +420,7 @@ static void apply_persisted_for_present_players()
         std::string k = store::key_of(p.id);
         std::string nk = "name:" + PersistedWorld::sanitize_key(p.name, 32);
         if (!k.empty() && nk.size() > 5 && nk != k)
-            g_persisted.adopt_key(nk, k);
+            g_persisted.adopt_key(nk, k, &g_state.chronicle);
     }
     std::map<std::string, uint8_t> key_to_id;
     for (size_t i = 0; i < ps.size(); i++) {
@@ -841,11 +841,7 @@ static void disk_adopt(const std::string& from, const std::string& to)
 {
     if (!g_rivals_core_fix)
         return;
-    g_persisted.adopt_key(from, to);
-    for (auto& e : g_state.chronicle.history) {
-        if (e.player_key == from)
-            e.player_key = to;
-    }
+    g_persisted.adopt_key(from, to, &g_state.chronicle);
     std::vector<std::pair<Stage, std::string>> adopt_rewards;
     for (const auto& rk : g_stage_rewarded_keys) {
         if (rk.second == from)

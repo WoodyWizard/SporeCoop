@@ -320,6 +320,28 @@ static void test_chronicle_and_store_roundtrip()
           "adopt moves relation");
 }
 
+static void test_chronicle_reloaded_without_previous_owner()
+{
+    using namespace rivals;
+    PersistedWorld saved;
+    saved.history.push_back({Stage::Space, 1, 150, "Galaxy Core", "s:absent"});
+    saved.history.push_back({Stage::Cell, 255, 100, "stage win", ""});
+    saved.history.push_back({Stage::Cell, 0, 35, "3rd place", "host"});
+
+    PersistedWorld loaded;
+    CHECK(loaded.decode(saved.encode()), "Chronicle store reload");
+    PersistedWorld::remap_history_ids(loaded.history, {{"host", 0}, {"s:new", 1}});
+    Chronicle live;
+    live.history = loaded.history;
+    live.totals[0] = live.totals[1] = 200;
+    CHECK(live.leader_id() == -1, "Neither a reused slot nor the host inherits an absent player's tie-break");
+    CHECK(loaded.history.size() == 3 && loaded.history[0].player_id == 255 && loaded.history[1].player_id == 255 &&
+              loaded.history[2].player_id == 0, "Detached rows stay detached even without a stable key");
+    PersistedWorld::remap_history_ids(live.history, {{"host", 0}, {"s:new", 1}, {"s:absent", 3}});
+    live.totals[3] = 200;
+    CHECK(live.leader_id() == 3, "Returning player regains the Galaxy Core tie-break on another slot");
+}
+
 static void test_snapshot_after_scoring_guest_leaves()
 {
     using namespace rivals;
@@ -1684,13 +1706,13 @@ static void test_gd67_handoff_import_paths()
                                                         host_applied);
     CHECK(trigger, "host transition detected on already-open store");
     if (trigger) {
-        offline_pw.adopt_key("name:Alice", "host");
+        live.chronicle.history = offline_pw.history;
+        offline_pw.adopt_key("name:Alice", "host", &live.chronicle);
         live.chronicle.totals[0] = offline_pw.chronicle_by_key["host"];
         live.inf.balance[0] = offline_pw.inf_by_key["host"].balance;
         live.inf.buys[0] = offline_pw.inf_by_key["host"].buys;
         live.draft.pending_payout[0] = offline_pw.payout_by_key["host"].amount;
         live.draft.pending_payout_stage[0] = offline_pw.payout_by_key["host"].stage;
-        live.chronicle.history = offline_pw.history;
         rivals::PersistedWorld::remap_history_ids(live.chronicle.history, {{"host", 0}});
         host_applied = true;
     }
@@ -1950,6 +1972,7 @@ int main()
     test_race_and_catchup_timer();
     test_draft_and_escalating_payouts();
     test_chronicle_and_store_roundtrip();
+    test_chronicle_reloaded_without_previous_owner();
     test_snapshot_after_scoring_guest_leaves();
     test_wire_roundtrip_and_fuzz_rejection();
     test_editor_roundtrip_preserves_race_and_influence();
