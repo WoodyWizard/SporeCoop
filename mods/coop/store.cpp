@@ -1,4 +1,6 @@
 // The per-player store on the host's disk (E1, BUG-1149): store.h, player_store.h.
+#include "rivals_logic.h"
+#ifndef STORE_ADOPT_ONLY
 #include "store.h"
 
 #include <windows.h>
@@ -454,6 +456,100 @@ static void say_status(SkOut* out)
     }
 }
 
+#else
+namespace store {
+#endif
+// Legacy handoff keys live only inside the Rivals world record. They must never become store player keys.
+static bool rivals_has_owner(const std::string& key)
+{
+    const auto* rec = g_host.cur.get_world("rivals.state");
+    rivals::PersistedWorld saved;
+    return rec && rec->ver == 1 && saved.decode(rec->data) && saved.has_owner(key);
+}
+
+static int adopt_command(int argc, const char* const* argv, SkOut* out)
+{
+    if (!is_host() || !world() || argc < 3) {
+        H->out_printf(out, "usage (host, a world open): coop.store adopt <player name> [<stored name> | name:<legacy name>]\n");
+        return 1;
+    }
+    int id = -1;
+    for (auto& p : C.sess->players())
+        if (p.name == argv[2]) {
+            if (id >= 0) {
+                H->out_printf(out, "more than one player named '%s' in the session: nothing moved\n", argv[2]);
+                return 1;
+            }
+            id = p.id;
+        }
+    if (id < 0) {
+        H->out_printf(out, "no player named '%s' in the session\n", argv[2]);
+        return 1;
+    }
+    const std::string to = key_of((uint8_t)id);
+    if (to.empty()) {
+        H->out_printf(out, "store: player key for '%s' is unavailable (salt unreadable?): nothing moved\n", argv[2]);
+        return 1;
+    }
+    const std::string source = argc > 3 ? argv[3] : argv[2];
+    const bool exact_legacy = argc > 3 && source.starts_with("name:");
+    const auto legacy = exact_legacy ? source : "name:" + source;
+    std::vector<std::string> cand;
+    if (!exact_legacy && id != C.sess->my_id()) {
+        cand = g_host.cur.by_name(source, to);
+        for (auto& p : C.sess->players())
+            if (p.id != id)
+                std::erase(cand, key_of(p.id));
+    }
+
+    Feature* handoff = nullptr;
+    for (auto& f : features()) {
+        if (std::string_view(f.name) != "rivals.state" || !f.save || !f.adopt)
+            continue;
+        if (const auto* rec = g_host.cur.get_world(f.name); rec && rec->ver != 1)
+            break;
+        // Include a newly imported handoff before the first disk save, and exclude already claimed keys.
+        if (f.opened)
+            f.opened();
+        f.save(g_host.cur, now_unix());
+        if (rivals_has_owner(legacy)) {
+            cand.push_back(legacy);
+            handoff = &f;
+        }
+        break;
+    }
+    if (cand.size() != 1) {
+        H->out_printf(out, "%u stored players named '%s' not in the session: nothing moved%s\n", (unsigned)cand.size(),
+                      source.c_str(), handoff ? " (use name:<legacy name> to select the Rivals handoff)" : "");
+        return 1;
+    }
+    if (handoff) {
+        handoff->adopt(legacy, to);
+        handoff->save(g_host.cur, now_unix());
+        if (rivals_has_owner(legacy) || !write_now(true, true)) {
+            H->out_printf(out, "store: could not save Rivals adoption for '%s'\n", argv[2]);
+            return 1;
+        }
+    } else {
+        if (!g_host.cur.adopt(cand[0], to, argv[2], now_unix())) {
+            H->out_printf(out, "store: adopt failed for '%s': nothing moved\n", argv[2]);
+            return 1;
+        }
+        for (auto& f : features())
+            if (f.adopt)
+                f.adopt(cand[0], to);
+        if (g_owner_names_fix)
+            collect(); // BUG-1500: the claims renamed in memory go into this write
+        write_now(true);
+    }
+    g_adopted++;
+    H->out_printf(out, "the stored things of '%s' are %s's now\n", source.c_str(), argv[2]);
+    H->log(M, SK_INFO, "store: the host gave the stored things of '%s' to %s (coop.store adopt)", source.c_str(), argv[2]);
+    return 0;
+}
+
+#ifndef STORE_ADOPT_ONLY
+
 int command(int argc, const char* const* argv, SkOut* out, std::string_view resolved_slot)
 {
     std::string sub = argc > 1 ? argv[1] : "";
@@ -500,49 +596,8 @@ int command(int argc, const char* const* argv, SkOut* out, std::string_view reso
         H->out_printf(out, "store: closed until the next save (save_opened %s)\n", g_save_opened_fix ? "on" : "off");
         return 0;
     }
-    if (sub == "adopt") { // the host's word: a player that came with a new token gets the stored things of its name
-        if (!is_host() || !g_host.open || argc < 3) {
-            H->out_printf(out, "usage (host, a world open): coop.store adopt <player name> [<stored name>]\n");
-            return 1;
-        }
-        int id = -1;
-        for (auto& p : C.sess->players())
-            if (p.name == argv[2] && p.id != C.sess->my_id())
-                id = p.id;
-        if (id < 0) {
-            H->out_printf(out, "no guest named '%s' in the session\n", argv[2]);
-            return 1;
-        }
-        std::string to = key_of((uint8_t)id);
-        if (to.empty()) {
-            H->out_printf(out, "store: player key for '%s' is unavailable (salt unreadable?): nothing moved\n", argv[2]);
-            return 1;
-        }
-        auto cand = g_host.cur.by_name(argc > 3 ? argv[3] : argv[2], to);
-        for (auto& p : C.sess->players())
-            if (p.id != id)
-                std::erase(cand, key_of(p.id));
-        if (cand.size() != 1) {
-            H->out_printf(out, "%u stored players named '%s' not in the session: nothing moved%s\n", (unsigned)cand.size(),
-                          argc > 3 ? argv[3] : argv[2], cand.size() > 1 ? " (more than one: the store keeps them apart)" : "");
-            return 1;
-        }
-        if (!g_host.cur.adopt(cand[0], to, argv[2], now_unix())) {
-            H->out_printf(out, "store: adopt failed for '%s': nothing moved\n", argv[2]);
-            return 1;
-        }
-        for (auto& f : features())
-            if (f.adopt)
-                f.adopt(cand[0], to);
-        g_adopted++;
-        if (g_owner_names_fix)
-            collect(); // BUG-1500: the claims renamed in memory go into this write (not only at the next game save)
-        write_now(true);
-        H->out_printf(out, "the stored things of '%s' are %s's now\n", argc > 3 ? argv[3] : argv[2], argv[2]);
-        H->log(M, SK_INFO, "store: the host gave the stored things of '%s' to %s (coop.store adopt)", argc > 3 ? argv[3] : argv[2],
-               argv[2]);
-        return 0;
-    }
+    if (sub == "adopt")
+        return adopt_command(argc, argv, out);
     if (sub == "saltprobe") { // tests (BUG-1424): another program holds salt.txt open for writing while the salt is read
         if (!is_host()) {
             H->out_printf(out, "saltprobe: host only\n");
@@ -597,7 +652,7 @@ int command(int argc, const char* const* argv, SkOut* out, std::string_view reso
         say_status(out);
         return 0;
     }
-    H->out_printf(out, "usage: coop.store [status | save | adopt <player> [<stored name>] | reload | saltprobe]\n");
+    H->out_printf(out, "usage: coop.store [status | save | adopt <player> [<stored name> | name:<legacy name>] | reload | saltprobe]\n");
     return 1;
 }
 
@@ -608,4 +663,5 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     C = std::move(ctx);
 }
 
+#endif
 } // namespace store

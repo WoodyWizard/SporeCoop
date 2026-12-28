@@ -11,6 +11,7 @@
 #include "owner_claims.h"
 #include "player_store.h"
 #include "rejoin_kept.h"
+#include "rivals_logic.h"
 #include "space_kept.h"
 
 static int g_fail = 0;
@@ -176,6 +177,95 @@ static void test_name_fallback()
     s.put(bob, "Bob", "space.badges", 1, bytes({8}), 30);
     CHECK(s.adopt(bob, other, "Bob", 40) && s.get(other, "space.colonies")->data == bytes({7}) &&
           s.get(other, "space.badges")->data == bytes({8}));
+}
+
+// Exercise the actual console command with an in-memory session and Rivals save/adopt hooks.
+namespace store {
+struct SkOut {};
+static struct {
+    void out_printf(SkOut*, const char*, ...) {}
+    void log(int, int, const char*, ...) {}
+} host, *H = &host;
+constexpr int M = 0, SK_INFO = 1;
+static struct {
+    std::vector<net::PlayerInfo> roster;
+    const auto& players() { return roster; }
+    uint8_t my_id() { return 0; }
+} session;
+static struct { decltype(session)* sess = &session; } C;
+static pstore::StoreHost g_host;
+static bool g_owner_names_fix = true;
+static unsigned g_adopted;
+static int64_t now_unix() { return 50; }
+static bool is_host() { return true; }
+static Store* world() { return &g_host.cur; }
+static std::string key_of(uint8_t id) { return id ? pstore::stable_key(99, "t:abcd") : "host"; }
+static rivals::PersistedWorld saved;
+static rivals::Chronicle live;
+static std::string disk;
+struct Feature {
+    const char* name;
+    void (*save)(Store&, int64_t);
+    void (*adopt)(const std::string&, const std::string&);
+    void (*opened)();
+};
+static auto& features()
+{
+    static std::vector<Feature> hooks{{"rivals.state",
+        [](Store& s, int64_t) { s.put_world("rivals.state", 1, saved.encode()); },
+        [](const auto& from, const auto& to) { saved.adopt_key(from, to, &live); }, nullptr}};
+    return hooks;
+}
+static void collect() { features()[0].save(g_host.cur, now_unix()); }
+static bool write_now(bool, bool = false) { return g_host.cur.encode_checked(disk); }
+} // namespace store
+
+#define STORE_ADOPT_ONLY
+#include "store.cpp"
+#undef STORE_ADOPT_ONLY
+
+static void test_legacy_rivals_adoption()
+{
+    using namespace store;
+    const std::string blob = "cfg 1 1 1 1 1 300 3 1\nchr name:Alice 150\n"
+                             "hisk 4 1 name:Alice 150 Galaxy Core\ncore name:Alice 1\n";
+    for (uint8_t id : {0, 1}) {
+        const auto target = key_of(id);
+        g_host.cur.reset("game0/a.spo");
+        g_host.open = true;
+        disk.clear();
+        session.roster = {{0, id ? "Bob" : "Alice", ""}, {1, id ? "Alice" : "Bob", ""}};
+        CHECK(saved.decode({blob.begin(), blob.end()}));
+        live.history = saved.history;
+        saved.adopt_handoff_names({{"Alice", target}}, live);
+        CHECK(!saved.chronicle_by_key.count(target) && saved.chronicle_by_key.at("name:Alice") == 150);
+        if (id)
+            collect(); // The new host can also adopt an imported handoff before its first save.
+        CHECK(!pstore::key_ok("name:Alice") && g_host.cur.players.empty());
+        const char* argv[] = {"coop.store", "adopt", "Alice"};
+        CHECK(adopt_command(3, argv, nullptr) == 0);
+        CHECK(saved.chronicle_by_key[target] == 150 && saved.core_finisher_by_key[target] &&
+              live.history.at(0).player_key == target);
+        Store reopened;
+        CHECK(reopened.parse(disk, "game0/a.spo") == Parsed::Ok);
+        const auto* rec = reopened.get_world("rivals.state");
+        rivals::PersistedWorld reloaded;
+        CHECK(rec && reloaded.decode(rec->data) && reloaded.chronicle_by_key[target] == 150 &&
+              reloaded.core_finisher_by_key[target] && reloaded.history.at(0).player_key == target &&
+              !reloaded.chronicle_by_key.count("name:Alice") && !reloaded.core_finisher_by_key.count("name:Alice"));
+        const char* repeat[] = {"coop.store", "adopt", "Bob", "name:Alice"};
+        CHECK(adopt_command(4, repeat, nullptr) != 0);
+    }
+
+    // A same-name stable player requires the host to specify which source to use.
+    const auto previous = pstore::stable_key(99, "t:ffff");
+    g_host.cur.put(previous, "Alice", "space.badges", 1, bytes({1}), 0);
+    CHECK(saved.decode({blob.begin(), blob.end()}));
+    const char* explicit_source[] = {"coop.store", "adopt", "Alice", "name:Alice"};
+    CHECK(adopt_command(3, explicit_source, nullptr) != 0 && saved.has_owner("name:Alice"));
+    CHECK(adopt_command(4, explicit_source, nullptr) == 0 && !saved.has_owner("name:Alice"));
+    CHECK(g_host.cur.get(previous, "space.badges") && !g_host.cur.get(key_of(1), "space.badges"));
+    CHECK(adopt_command(3, explicit_source, nullptr) == 0 && g_host.cur.get(key_of(1), "space.badges"));
 }
 
 static void test_bounds()
@@ -1270,6 +1360,7 @@ int main()
     test_round_trip();
     test_bad_files();
     test_name_fallback();
+    test_legacy_rivals_adoption();
     test_owner_markers();
     test_checked_limits();
     test_bounds();

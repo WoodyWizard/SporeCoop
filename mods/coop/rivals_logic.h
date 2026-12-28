@@ -2053,6 +2053,27 @@ struct PersistedWorld {
         return saw_cfg;
     }
 
+    // A handoff owner can survive only in history or a tie-break counter.
+    bool has_owner(const std::string& key) const
+    {
+        if (chronicle_by_key.count(key) || stage_wins_by_key.count(key) || core_finisher_by_key.count(key) ||
+            inf_by_key.count(key) || finish_rank_by_key.count(key) || payout_by_key.count(key))
+            return true;
+        for (const auto& [pair, _] : rel_by_key)
+            if (pair.first == key || pair.second == key)
+                return true;
+        for (const auto& e : history)
+            if (e.player_key == key)
+                return true;
+        for (const auto& p : protections_by_key)
+            if (p.owner_key == key)
+                return true;
+        for (const auto& b : break_notices_by_key)
+            if (b.key_a == key || b.key_b == key || b.initiator_key == key)
+                return true;
+        return false;
+    }
+
     void adopt_key(const std::string& from, const std::string& to, Chronicle* live = nullptr)
     {
         if (from.empty() || to.empty() || from == to)
