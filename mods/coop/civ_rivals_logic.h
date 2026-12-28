@@ -531,6 +531,16 @@ inline bool geyser_hostile_takeover_blocked(int attacker_pid, int owner_pid, boo
     return false;
 }
 
+// Only called for blocked orders against offline rivals. A group issues one command per vehicle.
+// Send the English key so the receiver uses its own language in handle_notice_message.
+inline const char* offline_order_notice(std::array<double, kMaxPlayers>& next, uint8_t actor, double now)
+{
+    if (actor >= kMaxPlayers || now < next[actor])
+        return nullptr;
+    next[actor] = now + 4.0;
+    return "Order blocked. This player's capital and spice geysers are protected while they are offline.";
+}
+
 // CommRelPanel slot safety (EP1 AssignFreeCommRelPanel 0x00E06610 / AssignCommRelPanel 0x00E064D0):
 // GlobalCivUI holds exactly 4 slots at +0x90..+0xBC; slot >= 4 overwrites mpProgressBarC0 (+0xC0) / mpFieldC4 (+0xC4).
 inline bool comm_rel_panel_slot_allowed(int slot_idx, bool is_guest_rivals, bool is_my_civ)

@@ -342,6 +342,10 @@ static double g_last_spawn_req = -100.0;
 static double g_last_rel_sync = -100.0;
 static double g_last_guest_rel_sync = -100.0;
 static double g_last_attack_block_notice = -100.0;
+static std::array<double, kMaxPlayers> g_next_offline_order_notice{};
+PLAYER_STATE("civ_rivals.offline_order_notice",
+             [](uint8_t id) { if (id < kMaxPlayers) g_next_offline_order_notice[id] = 0.0; },
+             [](uint8_t id) -> size_t { return id < kMaxPlayers && g_next_offline_order_notice[id] > 0.0; });
 static std::array<rivals::Relation, rivals::kRelPairs> g_last_synced_rels = {};
 static bool g_have_synced_rels = false;
 static bool g_race_ended = false;
@@ -2119,6 +2123,7 @@ static void reset_state(bool defer_native = false)
     g_planet_won_shown = false;
     g_last_guest_rel_sync = -100.0;
     g_last_attack_block_notice = -100.0;
+    g_next_offline_order_notice.fill(0.0);
     g_last_synced_rels.fill(rivals::Relation::Neutral);
     g_have_synced_rels = false;
     g_draft_winner = 255;
@@ -5344,14 +5349,26 @@ bool block_attack_order(uint8_t actor_pid, void* target)
 
 void notify_attack_blocked(uint8_t actor_pid, void* target)
 {
-    if (!active() || !target || actor_pid != my_id() || !C.feed || !C.sess)
+    if (!active() || !target || !C.sess)
         return;
     double now = now_s();
-    if (now - g_last_attack_block_notice < 4.0)
+    int vic_pid = player_of_pol(civ::pol_of(target));
+    // Only the host can reject an order against a reserved offline capital or geyser.
+    // Its owner has no active player ID, so the guest cannot explain the rejection locally.
+    if (vic_pid < 0 && is_host()) {
+        if (const char* key = offline_order_notice(g_next_offline_order_notice, actor_pid, now)) {
+            if (actor_pid != my_id()) {
+                net::Writer w;
+                w.str8(key);
+                C.sess->send_reliable_to(actor_pid, net::MSG_NOTICE, w);
+            } else if (C.feed) {
+                C.feed(i18n::tr(key));
+            }
+        }
         return;
-    uint32_t tpol = civ::pol_of(target);
-    int vic_pid = player_of_pol(tpol);
-    if (vic_pid < 0 || vic_pid >= kMaxPlayers || vic_pid == (int)actor_pid)
+    }
+    if (actor_pid != my_id() || !C.feed || now - g_last_attack_block_notice < 4.0 ||
+        vic_pid < 0 || vic_pid >= kMaxPlayers || vic_pid == (int)actor_pid)
         return;
     rivals::Relation rel = rivals::relation(actor_pid, (uint8_t)vic_pid);
     if (rel == rivals::Relation::War)

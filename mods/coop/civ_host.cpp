@@ -1948,7 +1948,8 @@ void host_command(uint8_t from, net::Reader& r)
                              (tp.z - t.pos.z) * (tp.z - t.pos.z)));
         if (civ_rivals::active() && civ_rivals_logic::is_hostile_vehicle_order(type) &&
             civ_rivals::block_attack_order(from, target)) {
-            snprintf(why, sizeof why, " (Civ Rivals: not at war with target player)");
+            civ_rivals::notify_attack_blocked(from, target);
+            snprintf(why, sizeof why, " (Civ Rivals: protected target or no war)");
             return reject();
         }
         if (civ_rivals::active() || !ff_try_order(id, v, from, target, type)) {

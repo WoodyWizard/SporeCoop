@@ -37,6 +37,39 @@ static void test_base_distance_selection()
     assert(select_base_nation(host, tied, rivals::BaseDistance::Far) == 0x3002);
 }
 
+static void test_offline_order_notice()
+{
+    // After a disconnect the host alone knows that the old capital and spice geysers are protected.
+    NationMemory claims;
+    Vec3 capital{300, 200, 100};
+    claims.remember("former_guest", 0x2282, capital, kCitySpecEconomic);
+    assert(claims.is_reserved_offline_capital(0x2282, capital, true));
+    assert(geyser_hostile_takeover_blocked(2, -1, false, claims.is_reserved_pol(0x2282)));
+
+    std::array<double, kMaxPlayers> next{};
+    const char* key = offline_order_notice(next, 2, 10.0);
+    assert(key && std::string(key).find("offline") != std::string::npos);
+    assert(!offline_order_notice(next, 2, 10.0)); // remaining vehicles in the same group
+    assert(!offline_order_notice(next, 2, 13.99));
+    assert(offline_order_notice(next, 0, 11.0)); // host and other guests have separate cooldowns
+    assert(offline_order_notice(next, 1, 11.0));
+    assert(offline_order_notice(next, 2, 14.0));
+    assert(!offline_order_notice(next, 255, 15.0));
+
+    // The guest translates the host's MSG_NOTICE key in its own language.
+    net::Writer w;
+    w.str8(key);
+    net::Reader r(w.data.data(), w.data.size());
+    auto received = r.str8();
+    assert(r.ok() && received == key);
+    for (auto lang : {i18n::Lang::Ru, i18n::Lang::Hu, i18n::Lang::Es, i18n::Lang::Zh}) {
+        i18n::set_lang(lang);
+        std::string text = i18n::tr(received.c_str());
+        assert(!text.empty() && text != received);
+    }
+    i18n::set_lang(i18n::Lang::En);
+}
+
 static void test_combat_capture_and_capital_inviolability()
 {
     // Neutral/Allied players cannot damage each other
@@ -1641,6 +1674,7 @@ int main()
 {
     test_base_distance_selection();
     test_combat_capture_and_capital_inviolability();
+    test_offline_order_notice();
     test_npc_relations_and_influence();
     test_gifts_and_stage_win();
     test_draft_and_wire_codecs();
