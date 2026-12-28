@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <limits>
 
+#include "civ_draft_logic.h"
 #include "civ_logic.h"
 #include "civ_rivals_logic.h"
 #include "swap_ledger.h"
@@ -208,6 +209,60 @@ static void test_gifts_and_stage_win()
     assert(cities_needed_to_win(4) == 3);
     assert(cities_needed_to_win(5) == 3);
     assert(cities_needed_to_win(6) == 4);
+}
+
+static void test_guest_draft_resolution()
+{
+    using dbpf::Key;
+    DraftApplyMsg m{1, 0x7D433FADu, {7, 8, 9}, 2};
+    const Key line{10, 8, 9}, host{11, 8, 9}, replacement{12, 8, 9};
+    bool waiting = true;
+    auto resolve = [&](uint8_t winner, Key model) {
+        return resolve_draft_model(
+            m, winner,
+            [&](uint8_t win, uint32_t did) {
+                assert(win == 2 && did == m.design_id);
+                return line;
+            },
+            [&](Key raw, bool* wait) {
+                assert(raw.instance == 7);
+                *wait = waiting;
+                return host;
+            },
+            [](Key key) { return key.instance != 0; },
+            [&](Key key) {
+                assert(key == (winner == 2 ? line : host));
+                return model;
+            });
+    };
+    assert(resolve(2, line) == line);
+    assert(resolve(0, host) == Key{}); // wait for the host copy even if the raw key is known
+    waiting = false;
+    assert(resolve(0, replacement) == replacement);
+
+    static bool ready = false;
+    static std::vector<uint8_t> applied;
+    GuestDraftQueue q([](const DraftApplyMsg&, uint8_t winner) {
+        if (ready)
+            applied.push_back(winner);
+        return ready;
+    });
+    q.receive(m, 0, 1);
+    m.target_pid = 2;
+    q.receive(m, 0, 1);
+    q.forget(2);
+    m.winner_pid = 255;
+    q.receive(m, 3, 1);
+    q.drain(2);
+    assert(!q.empty() && applied.empty());
+    ready = true;
+    q.drain(3);
+    assert(q.empty() && applied == std::vector<uint8_t>({2, 3}));
+    ready = false;
+    q.receive(m, 4, 4);
+    ready = true;
+    q.drain(25);
+    assert(q.empty() && applied.size() == 2);
 }
 
 static void test_draft_and_wire_codecs()
@@ -1643,6 +1698,7 @@ int main()
     test_combat_capture_and_capital_inviolability();
     test_npc_relations_and_influence();
     test_gifts_and_stage_win();
+    test_guest_draft_resolution();
     test_draft_and_wire_codecs();
     test_bidirectional_native_npc_diplomacy_sync();
     test_guest_direct_spend_and_handoff_and_payout();

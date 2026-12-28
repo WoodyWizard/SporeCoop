@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "call_guard.h"
+#include "civ_draft_logic.h"
 #include "civ_internal.h"
 #include "civ_wallet.h"
 #include "fixes.h"
@@ -471,12 +472,8 @@ static double g_last_buy_block_notice = -100.0; // BUG-2033: throttle invalid bu
 static bool g_in_global_sw_launch = false; // GD-36: suppress 0x05776D99 auto-war during Tier-3 global superweapon
 CALL_GUARD("civ_rivals.global_sw", g_in_global_sw_launch);
 static double g_last_together_comm_notice = -100.0;                                       // BUG-1781 (CIV-06)
-struct PendingDraftApply {
-    DraftApplyMsg msg{};
-    uint8_t winner = 255;
-    double queued_at = 0.0;
-};
-static std::vector<PendingDraftApply> g_pending_draft_applies; // BUG-1782 (CIV-08): deferred draft design resolution
+static bool guest_apply_draft(const DraftApplyMsg& m, uint8_t winner);
+static GuestDraftQueue g_pending_draft_applies(guest_apply_draft);
 static bool g_designs_dirty = true; // not a lab switch: dirty flag for periodic design sync
 static double g_last_design_sync = -100.0;
 // C4: deduplicate "<player> captured a city" feed toasts per (city, owner) for 15 s
@@ -2223,8 +2220,7 @@ static void on_lifecycle_event(const lifecycle::Ctx& c)
             std::erase_if(g_away_inf_charges, [pid](const AwayInfCharge& x) { return x.actor == pid; });
             std::erase_if(g_away_draft_picks, [pid](const AwayDraftPick& x) { return x.actor == pid; });
             std::erase_if(g_away_npc_infs, [pid](const AwayNpcInf& x) { return x.actor == pid || x.rival_id == pid; });
-            std::erase_if(g_pending_draft_applies,
-                          [pid](const PendingDraftApply& x) { return x.msg.target_pid == pid; });
+            g_pending_draft_applies.forget(pid);
             for (auto it = g_npc_offer_cooldown.begin(); it != g_npc_offer_cooldown.end();)
                 it = (it->first.first == pid) ? g_npc_offer_cooldown.erase(it) : std::next(it);
             if (g_pending_race_winner == pid)
@@ -6100,50 +6096,7 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
         DraftApplyMsg dm;
         if (!read_draft_apply(r, dm) || dm.target_pid >= kMaxPlayers)
             return;
-        // BUG-2014: prefer wire winner_pid over local draft_state().winner in case winner disconnected mid-draft.
-        uint8_t winner = dm.winner_pid < kMaxPlayers ? dm.winner_pid : rivals::draft_state().winner;
-        auto try_apply = [](const DraftApplyMsg& m, uint8_t win) -> bool {
-            void* tc = civ_of_player(m.target_pid);
-            if (!tc || !a_CivSetDesign || !m.key[0])
-                return false;
-            bool is_bld = (m.design_id == 0x4E3F7777u || m.design_id == 0x47C10953u || m.design_id == 0x72C49181u ||
-                           m.design_id == 0x99E92F05u || m.key[1] == civ::kBuildingModelType);
-            creations::ModelKind mk = is_bld ? creations::kMkBuilding : creations::kMkVehicle;
-            creations::Key raw{m.key[0], m.key[1], m.key[2]};
-            creations::Key resolved{};
-            if (win >= 1 && win < kMaxPlayers) {
-                creations::Key sk = species::design(win, m.design_id);
-                if (!sk.instance && win == my_id())
-                    sk = species::own_design(m.design_id);
-                if (sk.instance && creations::key_known(sk))
-                    resolved = sk;
-            }
-            if (!resolved.instance) {
-                bool wait = false;
-                creations::Key hk = creations::host_design(raw, mk, &wait);
-                if (wait)
-                    return false;
-                if (hk.instance && creations::key_known(hk))
-                    resolved = hk;
-                else if (win >= 1 && creations::key_known(raw))
-                    resolved = raw;
-            }
-            if (!resolved.instance || !creations::key_known(resolved))
-                return false;
-            creations::Model em = creations::ensure_model(resolved, mk);
-            creations::Key final_k = em.key.instance ? em.key : resolved;
-            uint32_t k[3] = {final_k.instance, final_k.type, final_k.group};
-            record_and_apply_design(m.target_pid, tc, m.design_id, k);
-            g_draft_applied_ids[m.target_pid].push_back(m.design_id);
-            g_st.draft_applied++;
-            if (H && M)
-                H->log(M, SK_INFO,
-                       "civ_rivals: applied drafted design 0x%08X (raw %08X -> local %08X) to player %u (BUG-1641/1782)",
-                       (unsigned)m.design_id, (unsigned)m.key[0], (unsigned)k[0], (unsigned)m.target_pid);
-            return true;
-        };
-        if (!try_apply(dm, winner) && g_pending_draft_applies.size() < 32)
-            g_pending_draft_applies.push_back({dm, winner, now_s()});
+        g_pending_draft_applies.receive(dm, rivals::draft_state().winner, now_s());
         return;
     }
 }
@@ -6897,62 +6850,32 @@ static void host_schedule_drain_away_ops()
     }
 }
 
-static void guest_drain_pending_draft_applies(double now)
+static bool guest_apply_draft(const DraftApplyMsg& m, uint8_t winner)
 {
-    if (g_pending_draft_applies.empty() || !active() || !is_guest() || g_in_save || !a_CivSetDesign)
-        return;
-    for (auto it = g_pending_draft_applies.begin(); it != g_pending_draft_applies.end();) {
-        if (now - it->queued_at > 20.0) {
-            it = g_pending_draft_applies.erase(it);
-            continue;
-        }
-        const auto& m = it->msg;
-        uint8_t win = it->winner;
-        void* tc = civ_of_player(m.target_pid);
-        if (!tc || !m.key[0]) {
-            ++it;
-            continue;
-        }
-        bool is_bld = (m.design_id == 0x4E3F7777u || m.design_id == 0x47C10953u || m.design_id == 0x72C49181u ||
-                       m.design_id == 0x99E92F05u || m.key[1] == civ::kBuildingModelType);
-        creations::ModelKind mk = is_bld ? creations::kMkBuilding : creations::kMkVehicle;
-        creations::Key raw{m.key[0], m.key[1], m.key[2]};
-        creations::Key resolved{};
-        if (win >= 1 && win < kMaxPlayers) {
-            creations::Key sk = species::design(win, m.design_id);
-            if (!sk.instance && win == my_id())
-                sk = species::own_design(m.design_id);
-            if (sk.instance && creations::key_known(sk))
-                resolved = sk;
-        }
-        if (!resolved.instance) {
-            bool wait = false;
-            creations::Key hk = creations::host_design(raw, mk, &wait);
-            if (wait) {
-                ++it;
-                continue;
-            }
-            if (hk.instance && creations::key_known(hk))
-                resolved = hk;
-            else if (win >= 1 && creations::key_known(raw))
-                resolved = raw;
-        }
-        if (!resolved.instance || !creations::key_known(resolved)) {
-            ++it;
-            continue;
-        }
-        creations::Model em = creations::ensure_model(resolved, mk);
-        creations::Key final_k = em.key.instance ? em.key : resolved;
-        uint32_t k[3] = {final_k.instance, final_k.type, final_k.group};
-        record_and_apply_design(m.target_pid, tc, m.design_id, k);
-        g_draft_applied_ids[m.target_pid].push_back(m.design_id);
-        g_st.draft_applied++;
-        if (H && M)
-            H->log(M, SK_INFO,
-                   "civ_rivals: applied deferred drafted design 0x%08X (raw %08X -> local %08X) to player %u (BUG-1782)",
-                   (unsigned)m.design_id, (unsigned)m.key[0], (unsigned)k[0], (unsigned)m.target_pid);
-        it = g_pending_draft_applies.erase(it);
-    }
+    void* tc = civ_of_player(m.target_pid);
+    if (!tc || !a_CivSetDesign || !m.key[0])
+        return false;
+    bool is_bld = civlogic::is_civ_building_design(m.design_id) || m.key[1] == civ::kBuildingModelType;
+    creations::ModelKind mk = is_bld ? creations::kMkBuilding : creations::kMkVehicle;
+    creations::Key final_k = resolve_draft_model(
+        m, winner,
+        [](uint8_t win, uint32_t did) {
+            creations::Key sk = species::design(win, did);
+            return !sk.instance && win == my_id() ? species::own_design(did) : sk;
+        },
+        [mk](const creations::Key& raw, bool* wait) { return creations::host_design(raw, mk, wait); },
+        creations::key_known, [mk](const creations::Key& key) { return creations::ensure_model(key, mk).key; });
+    uint32_t k[3] = {final_k.instance, final_k.type, final_k.group};
+    if (!k[0])
+        return false;
+    record_and_apply_design(m.target_pid, tc, m.design_id, k);
+    g_draft_applied_ids[m.target_pid].push_back(m.design_id);
+    g_st.draft_applied++;
+    if (H && M)
+        H->log(M, SK_INFO,
+               "civ_rivals: applied drafted design 0x%08X (raw %08X -> local %08X) to player %u (BUG-1641/1782)",
+               (unsigned)m.design_id, (unsigned)m.key[0], (unsigned)k[0], (unsigned)m.target_pid);
+    return true;
 }
 
 void tick_any_stage(double /*now*/)
@@ -7030,7 +6953,8 @@ void tick(double now)
         apply_guest_perspective();
         guest_sync_player_diplomacy(now);
         guest_sync_host_species(now);
-        guest_drain_pending_draft_applies(now);
+        if (!g_in_save && a_CivSetDesign)
+            g_pending_draft_applies.drain(now);
     }
 }
 
