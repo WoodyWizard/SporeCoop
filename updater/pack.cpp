@@ -951,6 +951,10 @@ static bool tag_boundary(char c)
 bool parse_releases_atom(const std::string& web_latest, const std::string& atom_xml, std::vector<Release>& out)
 {
     out.clear();
+    // A truncated feed can end after a complete prerelease. Let the caller try /latest.
+    const size_t end = atom_xml.find_last_not_of(" \r\n\t");
+    if (end == std::string::npos || end < 6 || atom_xml.compare(end - 6, 7, "</feed>") != 0)
+        return false;
     const std::string latest = "/latest";
     if (web_latest.size() <= latest.size() ||
         web_latest.compare(web_latest.size() - latest.size(), latest.size(), latest) != 0)
