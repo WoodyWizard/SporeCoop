@@ -21,6 +21,7 @@
 #include <string>
 #include <vector>
 
+#include "civ_rivals_logic.h"
 #include "game.h"
 #include "net/buffer.h"
 #include "net/held_cmds.h"
@@ -52,7 +53,8 @@ inline auto held_for_player(uint8_t id)
 
 inline bool city_order(const uint8_t* p, size_t n)
 {
-    return (n && p[0] == kCmdBuy) || city_gift(p, n);
+    return (n && p[0] == kCmdBuy) || city_gift(p, n) ||
+           (n >= 2 && p[0] == civ_rivals_logic::kCmdPieAction && p[1] == (uint8_t)civ_rivals_logic::PieOp::SellBuilding);
 }
 
 inline bool city_order_waiting(const net::HeldCommands& held)
@@ -116,6 +118,14 @@ struct CityOrders {
     };
     std::map<uintptr_t, Order> pending;
     uintptr_t next = 0;
+
+    bool transfer_pending(void* city, uint32_t epoch) const
+    {
+        return std::any_of(pending.begin(), pending.end(), [&](const auto& p) {
+            const auto& o = p.second;
+            return o.kind == Transfer && o.city.p == city && o.epoch == epoch && game::alive(o.city);
+        });
+    }
 
     // Preserve admission checks while allowing the recipient of an earlier
     // transfer to queue a buy. Execution checks the actual owner again.

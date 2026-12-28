@@ -6377,7 +6377,9 @@ static bool host_handle_extra_cmd(uint8_t from, net::Reader& r)
         if (riv && city && civ_rivals::player_of_pol(pol_of(city)) == from)
             g_city_owner[city] = from;
         uint8_t co = city ? owner_of_city(city) : 0xFF;
-        if (!city || (co != from && co != kShared)) {
+        // The old owner is still visible until the earlier gift runs outside the frame.
+        if (!city || (co != from && co != kShared) ||
+            (msg.op == civ_rivals_logic::PieOp::SellBuilding && host_city_transfer_pending(city))) {
             g_n.cmds_rejected++;
             return true;
         }

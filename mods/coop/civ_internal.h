@@ -451,6 +451,7 @@ void queue_spec_pick(uint8_t from);
 void restore_spec_pick(uint8_t from);
 void clear_spec_picks();
 void post_spec_pick(uint8_t from);
+bool host_city_transfer_pending(void* city);
 void host_command(uint8_t from, net::Reader& r, net::HeldCommands* pending = nullptr);
 int host_index_of_city(void* c);
 bool is_guest();

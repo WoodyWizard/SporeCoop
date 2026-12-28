@@ -1046,6 +1046,66 @@ static void test_held_city_gift_slot_reuse()
     }
 }
 
+static void test_gift_before_building_sale()
+{
+    using namespace civ_rivals_logic;
+    constexpr uint8_t guest = 1, recipient = 2;
+    const uint8_t gift[] = {kCmdGive, 1, recipient, 1, 3, 0};
+    net::Writer sell;
+    write_pie_action(sell, {PieOp::SellBuilding, 3, 0x018EB106, {1, 2, 3}}); // house
+    const auto& row = *busy_model::row_of(stage_epoch::index_of(stage_epoch::kCiv));
+    int city;
+    current = {&city, 17, 0x018C43E8};
+    for (bool gift_first : {false, true}) {
+        busy_model::HeldPump held;
+        CityOrders orders;
+        void* ticket = nullptr;
+        uint8_t owner = guest;
+        bool building = true;
+        float refund = 0;
+        auto dispatch = [&](const net::HeldCommands::Cmd& c) {
+            net::Reader r(c.bytes.data(), c.bytes.size());
+            if (r.u8() == kCmdGive) {
+                CHECK(orders.request({current, 7, c.from, c.bytes[2], CityOrders::Transfer},
+                                     [&](void* t) { ticket = t; }));
+                return;
+            }
+            PieActionMsg msg;
+            CHECK(read_pie_action(r, msg) && msg.op == PieOp::SellBuilding && msg.ci == 3 &&
+                  catalog_max_building_cost(msg.noun) >= 800.f);
+            if (owner == c.from && !orders.transfer_pending(&city, 7)) {
+                building = false;
+                refund = building_sell_refund(800.f, false, 0.5f);
+            }
+        };
+        // The unpaused host is editing another city. Replay both clicks before the outside-frame pump.
+        if (gift_first)
+            CHECK(held.hold(row, guest, gift, sizeof gift, 11, 1.0));
+        CHECK(held.hold(row, guest, sell.data.data(), sell.size(), 11, 1.1));
+        if (!gift_first)
+            CHECK(held.hold(row, guest, gift, sizeof gift, 11, 1.2));
+        held.tick(row, false, 11, 2, dispatch);
+        CHECK(!ticket && building);
+        for (int t = 3; t <= 7; ++t)
+            held.tick(row, true, 11, t, dispatch);
+        CHECK(held.q.run == 2 && ticket && owner == guest);
+        int other_city;
+        CHECK(!orders.transfer_pending(&other_city, 7) && !orders.transfer_pending(&city, 8));
+        ++current.serial;
+        CHECK(!orders.transfer_pending(&city, 7)); // same address, different city
+        --current.serial;
+        auto order = orders.take(ticket, 7);
+        if (order.city && order.allowed(owner))
+            owner = order.arg;
+        CHECK(owner == recipient);
+        if (gift_first)
+            CHECK(building && refund == 0);
+        else
+            CHECK(!building && refund == 400);
+    }
+    CHECK(city_order(sell.data.data(), sell.size())); // also hold a live sale during post-Planner settle
+}
+
 static void test_deferred_air_buy()
 {
     using namespace civ_rivals_logic;
@@ -1297,6 +1357,7 @@ int main()
     test_planner_purchase();
     test_city_order_fifo();
     test_held_city_gift_slot_reuse();
+    test_gift_before_building_sale();
     test_deferred_air_buy();
     test_vehicle_retarget_after_planner();
     test_wp3_planner_turret_sell();
