@@ -438,6 +438,27 @@ void test_crc32_ieee_and_sreport_equiv()
                               [&](const auto& sink) { return sink(replacement.data(), replacement.size()); }));
     CHECK(!changed.finish() && changed.entries() == 0);
 
+    // Even an empty file may grow or disappear between the scan and the second open.
+    for (uint32_t expected : {0u, 1u}) {
+        for (int tail : {0, 1, -1}) {
+            net::sreport::ZipOut zip;
+            zip.out = [](const uint8_t*, size_t) { return true; };
+            unsigned reads = 0;
+            bool ok = zip.add_stream("report-2.txt", expected, net::crc32_update(0, seq256.data(), expected),
+                                     [&](const auto& sink) {
+                return sc::stream_file_exact(expected, [&](uint8_t* buf, uint32_t want, uint32_t& got) {
+                    CHECK(want == 1);
+                    bool eof = reads++ == expected;
+                    buf[0] = seq256[0];
+                    got = eof && tail != 1 ? 0 : 1;
+                    return !eof || tail != -1;
+                }, sink);
+            });
+            CHECK(reads == expected + 1);
+            CHECK(ok == (tail == 0) && zip.finish() == ok);
+        }
+    }
+
     // Once the sink rejects a chunk, a producer cannot hide the failure by returning success.
     net::sreport::ZipOut oversized;
     bool forwarded = false;

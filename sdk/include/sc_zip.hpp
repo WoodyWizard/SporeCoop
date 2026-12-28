@@ -2,6 +2,7 @@
 // Shared by mods/coop/net/sreport.h (session report archives) and sporekit/zip.cpp (problem report bundles).
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -11,6 +12,23 @@
 #include "sc_crypto.hpp"
 
 namespace sc {
+
+// Read the file again after its CRC scan. Read reports the actual byte count,
+// including zero on EOF, and returns false on I/O failure.
+template <class Read, class Sink>
+bool stream_file_exact(uint32_t remaining, Read read, Sink sink)
+{
+    uint8_t buf[65536];
+    while (remaining) {
+        const uint32_t want = std::min<uint32_t>(sizeof buf, remaining);
+        uint32_t got = 0;
+        if (!read(buf, want, got) || !got || got > want || !sink(buf, got))
+            return false;
+        remaining -= got;
+    }
+    uint32_t extra = 0;
+    return read(buf, 1, extra) && extra == 0;
+}
 
 class ZipOut {
 public:
@@ -80,7 +98,7 @@ private:
             sent += n;
             return true;
         };
-        if ((size && (!stream_fn || !stream_fn(sink))) || !ok || sent != size || (verify && actual != crc))
+        if (!stream_fn || !stream_fn(sink) || !ok || sent != size || (verify && actual != crc))
             return ok = false;
         offset_ = (uint32_t)next_offset;
         count_++;

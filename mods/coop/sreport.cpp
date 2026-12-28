@@ -108,20 +108,14 @@ static bool stream_file_chunks(const std::string& path, uint32_t expect,
     HANDLE f = CreateFileW(widen(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE)
         return false;
-    uint32_t rem = expect;
-    uint8_t buf[65536];
-    bool ok = true;
-    while (rem > 0) {
-        DWORD want = (DWORD)std::min<uint32_t>(sizeof buf, rem);
-        DWORD got = 0;
-        if (!ReadFile(f, buf, want, &got, nullptr) || got == 0 || !sink(buf, got)) {
-            ok = false;
-            break;
-        }
-        rem -= got;
-    }
+    bool ok = sc::stream_file_exact(expect, [&](uint8_t* buf, uint32_t want, uint32_t& got) {
+        DWORD n = 0;
+        bool success = ReadFile(f, buf, want, &n, nullptr) != 0;
+        got = n;
+        return success;
+    }, sink);
     CloseHandle(f);
-    return ok && rem == 0;
+    return ok;
 }
 
 static bool read_file(const std::string& path, std::vector<uint8_t>& out, size_t cap)
