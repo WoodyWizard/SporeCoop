@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <utility>
 
 namespace cellsync {
 
@@ -17,14 +18,18 @@ template<class Queue, class Lookup, class Apply, class Post, class Task>
 void dispatch_attack(Queue& queue, uintptr_t pool, uint32_t epoch, uint32_t victim, uint32_t attacker,
                      Lookup lookup, Apply apply, Post post, Task drain)
 {
-    // CellTasks coalesces by key. Give each hit a separate slot, even for the same pair.
-    const uint32_t order = queue.pool == pool && queue.epoch == epoch ? (uint32_t)queue.actions.size() : 0;
-    queue.request(order, pool, epoch, [=] {
+    auto action = [=] {
         auto* c = lookup(victim);
         auto* pc = attacker ? lookup(attacker) : nullptr;
         if (c && (!attacker || pc))
             apply(c, pc);
-    }, post, drain);
+    };
+    // Reserve the full victim ID against a later ACT_GONE. CellTasks::request replaces a
+    // duplicate key, so append subsequent hits to the same batch in arrival order.
+    if (queue.pending(victim, pool, epoch))
+        queue.actions.emplace_back(std::move(action));
+    else
+        queue.request(victim, pool, epoch, std::move(action), post, drain);
 }
 
 // CellTasks checks the local pool generation. The mirror may have been removed, rebound

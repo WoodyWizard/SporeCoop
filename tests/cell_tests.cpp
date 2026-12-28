@@ -157,6 +157,34 @@ static void deferred_guest_attack()
     CHECK(target.hp == 4 && attachments == 2 && bites == 1);
 }
 
+static void guest_hit_before_gone()
+{
+    modes::CellTasks attacks, removals;
+    constexpr uint32_t victim = 0x10005, puppet_a = 0x30009;
+    int hp = 1, attacker = 1, killer = 0, eater = 0;
+    void *hit_ticket = nullptr, *gone_ticket = nullptr;
+    auto lookup = [&](uint32_t id) { return id == victim ? &hp : id == puppet_a ? &attacker : nullptr; };
+
+    // Guest A's type-6 chunk hit is lethal. A pending destroy would veto it in mate_copy_refuse.
+    cellsync::dispatch_attack(attacks, 11, 4, victim, puppet_a, lookup,
+        [&](int* target, int* player) {
+            if (!removals.pending(victim, 11, 4) && --*target == 0)
+                killer = *player;
+        }, [&](auto, void* t) { hit_ticket = t; }, nullptr);
+
+    // Guest B can normally swallow this prey, but A's hit arrived first in the same frame.
+    CHECK(act_gone_target_valid(true, false, false, 2, 0x1006, 1, hp));
+    if (!attacks.pending(victim, 11, 4))
+        removals.request(victim, 11, 4, [&] { eater = 2; }, [&](auto, void* t) { gone_ticket = t; }, nullptr);
+    CHECK(!gone_ticket && hp == 1);
+    CHECK(!attacks.pending(0x20005, 11, 4)); // recycled slot
+    CHECK(!attacks.pending(victim, 12, 4) && !attacks.pending(victim, 11, 5));
+    attacks.drain(hit_ticket, 11, 4);
+    removals.drain(gone_ticket, 11, 4);
+    CHECK(hp == 0 && killer == 1 && eater == 0);
+    CHECK(!attacks.pending(victim, 11, 4));
+}
+
 static void deferred_mirror_death()
 {
     modes::CellTasks kills;
@@ -994,6 +1022,7 @@ int main(int argc, char** argv)
     deferred_cell_removal();
     deferred_cell_kill();
     deferred_guest_attack();
+    guest_hit_before_gone();
     deferred_mirror_death();
     cell_mirror_priority();
     cell_task_reentry();

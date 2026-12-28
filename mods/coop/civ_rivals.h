@@ -25,6 +25,7 @@ bool sw_spend_enabled();
 // Lifecycle wired from civ.cpp
 void init();
 void tick_any_stage(double now);
+void on_peer_world_exit(uint8_t pid);
 void tick(double now);
 
 // R1/R2 nation & capital lookups
@@ -38,9 +39,11 @@ bool is_reserved_city(void* city);
 bool is_player_capital(void* city, uint8_t* owner_out = nullptr);
 bool capital_softlock_fix_enabled();
 bool city_is_coastal(void* city);
+bool civ_air_unlocked(void* civ);
 int my_capital_specialty();
 bool can_pick_my_specialty();
 std::string request_spec_pick(int target_spec);
+void host_resolve_spec_pick(uint8_t from, bool apply);
 bool on_tribe_card_picked(uint8_t pid, uint32_t tribe_card);
 int foreign_city_count(void* civ);
 

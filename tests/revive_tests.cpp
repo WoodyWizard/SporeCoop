@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 
+#include "net/interp.h"
 #include "revive_logic.h"
 
 static int g_fail = 0;
@@ -166,6 +167,7 @@ static void helper_recovery()
     w.finish(true, 80);
     w.observe_peer(81, false, 1.f);
     CHECK(w.blocks_helper()); // Pre-verdict held HP.
+    w.state_received_at = 82;
     w.observe_peer(82, false, 25.f);
     CHECK(!w.blocks_helper()); // Respawn without PF_DEAD.
     w.finish(true, 90);
@@ -173,6 +175,7 @@ static void helper_recovery()
     CHECK(w.blocks_helper());
     w.observe_peer(98, false, 1.f);
     CHECK(w.blocks_helper()); // A lost PF_DEAD and a delayed K_RESULT are indistinguishable at 1 HP.
+    w.state_received_at = 98;
     w.observe_peer(98, false, 25.f);
     CHECK(!w.blocks_helper());
     Watch other{8, true, 97};
@@ -186,6 +189,7 @@ static void helper_recovery()
     CHECK(sea_monster_respawned(0, false, 0));
     w.give_up(); // A late K_GIVE_UP can precede the hatchling's PlayerState.
     CHECK(w.blocks_helper());
+    w.state_received_at = 102;
     w.observe_peer(102, false, 25.f);
     CHECK(!w.blocks_helper());
 
@@ -204,8 +208,10 @@ static void helper_recovery()
     Watch dead = w, recovered = w;
     dead.observe_peer(106, true, 0.f);
     CHECK(!dead.blocks_helper());
+    recovered.state_received_at = 106;
     recovered.observe_peer(106, false, kHoldHealth + 1.f);
     CHECK(recovered.blocks_helper());
+    recovered.state_received_at = 107;
     recovered.observe_peer(107, false, kHoldHealth + 1.1f);
     CHECK(!recovered.blocks_helper());
     // Host stands out of reach. Both guests are down next to each other. Guest 1 gave up
@@ -228,6 +234,41 @@ static void helper_recovery()
     CHECK(!begin_ok(w, 9) && begin_ok(w, 10));
     w = {10, true, 117};
     CHECK(!w.observe_peer(119, false, 1.f).id);
+}
+
+static void surrendered_helper_with_cached_hp()
+{
+    // A and B are down side by side. The live host is outside rescue range.
+    Watch a{1, true, 10}, b{2, true, 10};
+    net::SnapshotBuffer cache;
+    net::PlayerState st;
+    auto receive = [&](double at, float hp) {
+        st.time_ms = uint32_t(at * 1000);
+        st.health = hp;
+        cache.push(st, at);
+        a.state_received_at = at;
+    };
+    receive(9.95, 25.f);
+    a.give_up(); // K_DOWN and K_GIVE_UP arrive, but A's first 1.1 s of PlayerStates are lost.
+    CHECK(step(a, false, 11, kWindowS) == Step::Expired);
+    a.finish(true, 11);
+    CHECK(cache.age(11.05) < 2.0);
+    a.observe_peer(11.05, false, cache.latest().health);
+    CHECK(a.blocks_helper());
+    CHECK(step(b, !a.blocks_helper(), 11.05, kWindowS) == Step::Waiting);
+
+    // K_RESULT is delayed longer than the revive hold. A is still at 1 HP.
+    for (double at : {11.1, 12.0, 11.1 + kHoldS}) {
+        receive(at, kHoldHealth);
+        auto retry = a.observe_peer(at, false, cache.latest().health);
+        if (at == 12.0)
+            CHECK(retry.id == a.id && retry.result == R_EXPIRED);
+        CHECK(step(b, !a.blocks_helper(), at, kWindowS) == Step::Waiting);
+    }
+    CHECK(b.near_since < 0 && a.blocks_helper());
+    receive(13, 25.f); // A really respawned.
+    a.observe_peer(13, false, cache.latest().health);
+    CHECK(!a.blocks_helper());
 }
 
 static void wipe_and_lethal_delivery()
@@ -405,6 +446,7 @@ int main()
     window_and_revive();
     wipe();
     helper_recovery();
+    surrendered_helper_with_cached_hp();
     wipe_and_lethal_delivery();
     prices();
     debt();

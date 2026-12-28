@@ -1552,11 +1552,6 @@ void* host_buy(void* city, int loco)
     if (!civ || !city)
         return nullptr;
     bool direct_guest = riv && civ != player_civ(); // BUG-1555: guest civ has mIsPlayer==0 on host (SpendMoney refills NPC budget)
-    // BUG-1688: enforce Air unlock (civ+0x298 >= 3, i.e. 4+ cities) and Coastal harbor check (city+0x32C)
-    if (loco == 2 && (!skg::readable(civ, 0x29C) || !civ_rivals_logic::civ_air_unlocked_level(F<int>(civ, 0x298)))) {
-        g_buy_fail = i18n::tr("air vehicles unlock at 4 cities");
-        return nullptr;
-    }
     if (loco == 1 && !civ_rivals::city_is_coastal(city)) {
         g_buy_fail = i18n::tr("this city has no harbor");
         return nullptr;
@@ -1586,9 +1581,14 @@ void* host_buy(void* city, int loco)
     float avail = direct_guest ? civ_rivals::civ_money(civ) : thiscall<float>(a_GetMoney, civ);
     if (!civlogic::can_pay(avail, cost))
         return nullptr;
+    // Losing the fourth city need not reset the nation's level or its Air key.
+    if (loco == 2 && !civ_rivals::civ_air_unlocked(civ)) {
+        g_buy_fail = i18n::tr("air vehicles unlock at 4 cities");
+        return nullptr;
+    }
     g_buy_fail = i18n::tr("the city cannot build it");
     uint32_t* key = thiscall<uint32_t*>(a_DesignKey, civ, skg::cdecl_call<int>(a_DesignId, purpose, loco));
-    if (!key)
+    if (!skg::readable(key, 12) || !civ_rivals_logic::vehicle_design_available(loco, key))
         return nullptr;
     void* v = thiscall<void*>(a_SpawnVehicle, city, purpose, loco, key[0], key[1], key[2], 0);
     if (!v)
@@ -1818,27 +1818,54 @@ void ff_host_tick(double now)
     }
 }
 
-static civlogic::VehicleBuys g_vehicle_buys;
-LIFECYCLE_STATE("civ.vehicle_buys", lifecycle::kSession | lifecycle::kWorld, nullptr,
-                [] { g_vehicle_buys.clear(); }, [] { return g_vehicle_buys.pending.size(); });
-PLAYER_STATE("civ.vehicle_buys", [](uint8_t id) { g_vehicle_buys.forget(id); },
+using civlogic::CityOrders;
+static CityOrders g_city_orders;
+LIFECYCLE_STATE("civ.city_orders", lifecycle::kSession | lifecycle::kWorld, nullptr,
+                [] { g_city_orders.clear(); }, [] { return g_city_orders.pending.size(); });
+PLAYER_STATE("civ.city_orders", [](uint8_t id) { g_city_orders.forget(id); },
              [](uint8_t id) -> size_t {
-                 return std::count_if(g_vehicle_buys.pending.begin(), g_vehicle_buys.pending.end(),
-                                      [id](const auto& p) { return p.second.from == id; });
+                 return std::count_if(g_city_orders.pending.begin(), g_city_orders.pending.end(),
+                                      [id](const auto& p) { return p.second.involves(id); });
              });
 
-static void run_vehicle_buy(void* ticket)
+static void run_city_order(void* ticket)
 {
-    if (!active() || !is_host() || game::leaving_stage()) {
-        g_vehicle_buys.clear();
+    const uint32_t epoch = game::stage_epoch(modes::kCiv);
+    const bool playable = active() && is_host() && !game::leaving_stage() && !planner_open();
+    const auto b = g_city_orders.take(ticket, epoch, playable);
+    void* city = b.city.p;
+    const uint8_t from = b.from;
+    if (b.kind == CityOrders::Specialty) {
+        if (!playable || b.epoch != epoch)
+            return restore_spec_pick(from);
+        return civ_rivals::host_resolve_spec_pick(from, net::is_player(*C.sess, from));
+    }
+    if (b.kind == CityOrders::Transfer) {
+        const uint8_t to = b.arg;
+        if (civ_rivals::active() || !net::is_player(*C.sess, from) || !net::is_player(*C.sess, to) ||
+            !b.allowed(owner_of_city(city)) || F<void*>(city, kCityCiv) != player_civ()) {
+            g_n.cmds_rejected++;
+            return;
+        }
+        g_city_owner[city] = to;
+        g_city_gifted.insert(city);
+        if (g_store_fix && !store::key_of(to).empty())
+            g_city_claim[city] = store::key_of(to);
+        g_n.gifts++;
+        if (from != C.sess->my_id())
+            g_n.cmds_done++;
+        if (C.notice) {
+            char msg[200];
+            snprintf(msg, sizeof msg, i18n::tr("%s gave a city to %s"),
+                     C.sess->name_of(from).c_str(), C.sess->name_of(to).c_str());
+            C.notice(msg);
+        }
         return;
     }
-    const auto b = g_vehicle_buys.take(ticket, game::stage_epoch(modes::kCiv));
-    void* city = b.city.p;
-    const uint8_t from = b.from, loco = b.loco;
+    const uint8_t loco = b.arg;
     // City indices can move during host_tick. Check both the current claim and
     // the native civilization in case a capture predates the next ownership pass.
-    if (!city || !net::is_player(*C.sess, from) || planner_open() || !b.allowed(owner_of_city(city)) ||
+    if (!city || !net::is_player(*C.sess, from) || !b.allowed(owner_of_city(city)) ||
         (civ_rivals::active() ? civ_rivals::player_of_pol(pol_of(city)) != from
                               : F<void*>(city, kCityCiv) != player_civ())) {
         g_n.cmds_rejected++;
@@ -1875,6 +1902,21 @@ static void run_vehicle_buy(void* ticket)
         return;
     }
     g_n.cmds_done++;
+}
+
+static bool post_city_order(CityOrders::Order order)
+{
+    if (order.city && !g_city_orders.may_queue(order, owner_of_city(order.city.p)))
+        return false;
+    return H->run_outside_frame && g_city_orders.request(order, [](void* ticket) {
+        H->run_outside_frame(run_city_order, ticket);
+    });
+}
+
+void post_spec_pick(uint8_t from)
+{
+    if (!post_city_order({{}, game::stage_epoch(modes::kCiv), from, 0, CityOrders::Specialty}))
+        civ_rivals::host_resolve_spec_pick(from, false);
 }
 
 void host_command(uint8_t from, net::Reader& r, net::HeldCommands* pending)
@@ -1942,26 +1984,24 @@ void host_command(uint8_t from, net::Reader& r, net::HeldCommands* pending)
                         g_veh_claim[v] = store::key_of(to); // E1: the receiver's from now on
                     given++;
                 }
-            } else if (void* city = host_city(id)) { // (BUG-1053)
-                if (owner_of_city(city) == from) {
-                    g_city_owner[city] = to;
-                    g_city_gifted.insert(city);
-                    if (g_store_fix && !store::key_of(to).empty())
-                        g_city_claim[city] = store::key_of(to);
+            } else if (void* city = r.ok() ? host_city(id) : nullptr) { // (BUG-1053)
+                if (post_city_order({game::live_ref(city, kCityNoun), game::stage_epoch(modes::kCiv),
+                                     from, to, CityOrders::Transfer}))
                     given++;
-                }
             }
+        }
+        if (what != 0) {
+            if (!given)
+                return reject();
+            return; // Claim and notify only after the transfer executes.
         }
         g_n.gifts += given;
         if (given && C.notice) {
             char b[200];
             std::string f = C.sess->name_of(from), t = C.sess->name_of(to);
-            if (what == 0)
-                snprintf(b, sizeof b,
-                         given == 1 ? i18n::tr("%s gave %d vehicle to %s") : i18n::tr("%s gave %d vehicles to %s"),
-                         f.c_str(), given, t.c_str());
-            else
-                snprintf(b, sizeof b, i18n::tr("%s gave a city to %s"), f.c_str(), t.c_str());
+            snprintf(b, sizeof b,
+                     given == 1 ? i18n::tr("%s gave %d vehicle to %s") : i18n::tr("%s gave %d vehicles to %s"),
+                     f.c_str(), given, t.c_str());
             C.notice(b);
         }
         if (!given)
@@ -2040,12 +2080,9 @@ void host_command(uint8_t from, net::Reader& r, net::HeldCommands* pending)
     } else if (kind == CMD_BUY) {
         uint8_t ci = r.u8(), loco = r.u8();
         void* city = host_city(ci); // (BUG-1053)
-        uint8_t co = city ? owner_of_city(city) : 0xFF;
-        if (!r.ok() || !city || (co != from && co != kShared) || loco > 2)
-            return reject();
-        if (!H->run_outside_frame ||
-            !g_vehicle_buys.request({game::live_ref(city, kCityNoun), game::stage_epoch(modes::kCiv), from, loco},
-                                    [](void* ticket) { H->run_outside_frame(run_vehicle_buy, ticket); }))
+        // Resolve ownership when this order runs: an earlier transfer may still be pending.
+        if (!r.ok() || !city || loco > 2 ||
+            !post_city_order({game::live_ref(city, kCityNoun), game::stage_epoch(modes::kCiv), from, loco}))
             return reject();
         return;
     } else if (kind == CMD_BUILD) {

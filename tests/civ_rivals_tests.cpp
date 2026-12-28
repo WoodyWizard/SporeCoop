@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <limits>
 
+#include "busy_model.h"
 #include "civ_draft_logic.h"
 #include "civ_logic.h"
 #include "civ_rivals_logic.h"
@@ -545,12 +546,82 @@ static void test_paid_land_rejoin_through_menu()
     retry(true); // first valid ACK was lost
     assert(retries == 2 && receipts == 2 && applications == 1 && client.guest.empty());
     server.host.confirm(3, receipt);
-    retry(false);
     retry(true);
-    assert(retries == 2 && server.host.unconfirmed.empty());
+    assert(retries == 2 && server.host.deliveries.begin()->second.entry == HostDraftQueue::Entry::Confirmed);
+    retry(false);
+    retry(true); // Client retained the native key. It re-ACKs without a second application.
+    assert(retries == 3 && receipts == 3 && applications == 1 && client.guest.empty());
     assert(!client.keep_campaign(false, true, "game1/a.spo"));
     client.clear();
     assert(!client.held());
+}
+
+static void test_paid_land_ack_menu_reload()
+{
+    constexpr uint32_t land = 0x7D433FADu;
+    const dbpf::Key paid{70, 71, 72}, original{10, 11, 12};
+    static uint32_t applications = 0, receipts = 0;
+    static DraftApplyMsg ack;
+    static dbpf::Key visible;
+    static DraftWork client{{nullptr, nullptr}, GuestDraftQueue([](const DraftApplyMsg& msg, uint8_t) {
+        return client.apply(msg.target_pid, msg.design_id, {msg.key[0], msg.key[1], msg.key[2]},
+                            applications, [](dbpf::Key key) { visible = key; return true; });
+    }, nullptr, [](const DraftApplyMsg& msg) { ack = msg; ++receipts; })};
+    DraftWork server{{nullptr, nullptr}, GuestDraftQueue(nullptr)};
+    server.campaign = client.campaign = "game0/a.spo";
+    uint32_t purchases = 0;
+    assert(server.apply(1, land, paid, purchases, [](dbpf::Key) { return true; }));
+    const DraftApplyMsg offer{1, land, {70, 71, 72}, 2};
+    server.host.sent(offer, true);
+    client.guest.receive(offer, 2, 1);
+    assert(client.guest.schedule(7));
+    client.guest.drain(10, 7, true);
+    assert(visible == paid && applications == 1 && receipts == 1);
+    server.host.confirm(1, ack);
+    unsigned replays = 0;
+    auto tick = [&](bool here) {
+        server.host.retry([&](uint8_t id) { return here && id == 1; }, [&](const DraftApplyMsg& msg) {
+            ++replays;
+            client.guest.receive(msg, 2, 1);
+            return true;
+        });
+    };
+    tick(true);
+    assert(!replays);
+
+    // Exit to the menu in the same connection. Five seconds later the shared save has the original key.
+    assert(!client.keep_on_change(true, false, false, {}));
+    client.clear();
+    tick(false);
+    server.host.confirm(1, ack); // A delayed duplicate from the old world cannot suppress the replay.
+    AppliedDesign design{{10, 11, 12}, {70, 71, 72}};
+    uint32_t slot[] = {70, 71, 72};
+    design.save_slot(true, slot, 0x1001, false);
+    visible = {slot[0], slot[1], slot[2]};
+    design.save_slot(false, slot, 0x1001, false);
+    assert(visible == original && client.preferred(1, land, original) == original);
+    client.campaign = server.campaign;
+    tick(true);
+    tick(true);
+    assert(replays == 1 && client.guest.schedule(8));
+    client.guest.drain(15, 8, true);
+    assert(visible == paid && client.preferred(1, land, original) == paid && applications == 2 && receipts == 2);
+    server.host.confirm(1, ack);
+    tick(true);
+    assert(replays == 1 && purchases == 1);
+    // Explicit new share between host ticks, with the same campaign key on return.
+    server.host.leave_world(1);
+    assert(client.keep_campaign(true, false, {}) && !client.guest.receipts());
+    assert(client.keep_campaign(false, true, server.campaign));
+    visible = original;
+    tick(true);
+    assert(replays == 2 && client.guest.schedule(9));
+    client.guest.drain(20, 9, true);
+    assert(visible == paid && receipts == 3 && purchases == 1);
+    server.clear();
+    tick(false);
+    tick(true);
+    assert(replays == 2);
 }
 
 static void test_draft_visible_models()
@@ -1314,6 +1385,67 @@ static void test_specialty_editor_load()
     assert(change(true, {}));
     assert(!change(false, "game1/a.spo"));
     assert(host.takeover_at < 0.0 && !guest.picked && !guest.locked && guest.extra_vehicles == 0);
+}
+
+static void test_guest_pick_during_host_editor()
+{
+    DraftWork work{{nullptr, nullptr}, GuestDraftQueue(nullptr)};
+    work.campaign = "game0/a.spo";
+    StartingSpecialty host{false, false, 0.0}, guest = host;
+    int capital = kCitySpecMilitary;
+    busy_model::HeldPump held;
+    const auto& row = *busy_model::row_of(stage_epoch::index_of(stage_epoch::kCiv));
+    auto change = [&](bool load, const std::string& key) {
+        host.on_world_change(work.keep_on_change(true, load, !load, key));
+    };
+    auto request = [&](double now) {
+        assert(can_pick_starting_specialty(true, 1, kCitySpecEconomic, guest.busy(), guest.elapsed(now)));
+        net::Writer w;
+        write_spec_pick(w, {kCitySpecEconomic});
+        guest.pending_spec = kCitySpecEconomic;
+        net::Reader r(w.data.data(), w.size());
+        SpecPickMsg msg;
+        assert(read_spec_pick(r, msg) && !r.left());
+        host.pending_spec = msg.specialty;
+    };
+    auto reply = [&](int spec, bool accepted) {
+        net::Writer w;
+        write_spec_result(w, spec, accepted);
+        net::Reader r(w.data.data(), w.size());
+        return apply_spec_result(r, guest);
+    };
+    assert(host.elapsed(20) == 20 && should_queue_host_away(true, true, true, true, true, true));
+    request(25);
+    assert(civlogic::hold_spec_pick(held.q, 1, 11, 25));
+    assert(guest.busy() && !guest.picked);
+    assert(!reply(kCitySpecReligious, false) && guest.busy()); // Unrelated result.
+    change(true, {}); // Host returns from the editor via kLoad.
+    change(false, "game0/a.spo");
+    if (host.pending_spec >= 0)
+        assert(civlogic::hold_spec_pick(held.q, 1, 11, 36, true));
+    int spec = -1;
+    for (int t = 36; t <= 40; ++t)
+        held.tick(row, true, 11, t, [&](const net::HeldCommands::Cmd& c) {
+            assert(c.from == 1 && c.bytes.empty() && t == 40);
+            spec = host.take_pending();
+        });
+    assert(held.q.run == 1);
+    if (can_pick_starting_specialty(true, 1, spec, host.picked || host.locked, host.elapsed(40))) {
+        capital = spec;
+        host.picked = host.locked = true;
+        assert(reply(spec, true));
+    }
+    assert(capital == kCitySpecEconomic && guest.picked && guest.busy());
+    assert(host.take_pending() == -1 && !reply(spec, false) && guest.picked);
+
+    // A rejection frees the button for a retry while the host still allows a pick.
+    host = guest = StartingSpecialty{false, false, 0.0};
+    request(25);
+    assert(reply(host.take_pending(), false) && !guest.picked && !guest.busy());
+    request(40);
+    change(true, {});
+    change(false, "game1/a.spo");
+    assert(host.take_pending() == -1); // No carry to a different campaign.
 }
 
 static void test_guest_starting_specialty_pick()
@@ -2346,6 +2478,7 @@ int main()
     test_draft_buyer_rejoins();
     test_applied_draft_reclaim();
     test_paid_land_rejoin_through_menu();
+    test_paid_land_ack_menu_reload();
     test_draft_visible_models();
     test_paid_draft_and_regular_sync();
     test_first_draft_inside_editor();
@@ -2361,6 +2494,7 @@ int main()
     test_planner_sync_codec_and_wealth_clamp();
     test_diplo_gift_capital_softlock_and_clean_notice();
     test_specialty_editor_load();
+    test_guest_pick_during_host_editor();
     test_guest_starting_specialty_pick();
     test_diplo_spend_and_city_catchup_stall();
     test_wp3_rts_and_exp_fixes();

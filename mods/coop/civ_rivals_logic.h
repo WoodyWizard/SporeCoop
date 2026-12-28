@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "i18n.h"
@@ -1802,6 +1803,16 @@ inline int vehicle_design_loco(uint32_t design_id)
 // BUG-1688: Air vehicles unlock at civ level >= 3 (4+ cities in cCivilization::AddCity 0x00BF44B0).
 inline bool civ_air_unlocked_level(int civ_level) { return civ_level >= 3; }
 
+inline bool civ_air_unlocked_now(int civ_level, size_t cities)
+{
+    return civ_air_unlocked_level(civ_level) && cities >= 4;
+}
+
+inline bool vehicle_design_available(int loco, const uint32_t* key)
+{
+    return key && (loco != 2 || key[0] != 0);
+}
+
 inline bool is_air_vehicle_design(uint32_t design_id)
 {
     return design_id == 0x441CD3E6u || design_id == 0x449C040Fu || design_id == 0x1A4E0708u;
@@ -1883,6 +1894,10 @@ struct StartingSpecialty {
     bool locked = false;
     double takeover_at = -1.0;
     int extra_vehicles = 0;
+    int pending_spec = -1; // One request per assignment, on both guest and host.
+
+    bool busy() const { return picked || locked || pending_spec >= 0; }
+    int take_pending() { return std::exchange(pending_spec, -1); }
 
     double elapsed(double now) const { return takeover_at >= 0.0 ? std::max(0.0, now - takeover_at) : 0.0; }
 
@@ -2417,6 +2432,27 @@ inline bool read_spec_pick(net::Reader& r, SpecPickMsg& out)
     if (!r.ok() || !valid_native_specialty((int)sp))
         return false;
     out = {sp};
+    return true;
+}
+
+// The reverse direction of kSkSpecPick echoes the request plus the host's decision.
+// A periodic SK_ASSIGN alone may predate the request and cannot acknowledge it.
+inline void write_spec_result(net::Writer& w, int spec, bool accepted)
+{
+    write_spec_pick(w, {(uint8_t)spec});
+    w.u8(accepted);
+}
+
+inline bool apply_spec_result(net::Reader& r, StartingSpecialty& start)
+{
+    SpecPickMsg msg;
+    if (!read_spec_pick(r, msg) || r.left() != 1 || start.pending_spec != msg.specialty)
+        return false;
+    const uint8_t accepted = r.u8();
+    if (accepted > 1)
+        return false;
+    start.pending_spec = -1;
+    start.picked = accepted != 0;
     return true;
 }
 

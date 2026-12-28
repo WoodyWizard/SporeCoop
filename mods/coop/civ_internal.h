@@ -200,7 +200,7 @@ struct Target {
     net::Vec3 pos;
 };
 enum : uint8_t { CMD_ORDER = civlogic::kCmdOrder, CMD_MOVE = civlogic::kCmdMove,
-                 CMD_BUY = 2, CMD_BUILD = 3, CMD_GIVE = 4, CMD_SPACE_BUILD = 5 };
+                 CMD_BUY = civlogic::kCmdBuy, CMD_BUILD = 3, CMD_GIVE = civlogic::kCmdGive, CMD_SPACE_BUILD = 5 };
 // (also 5 the superweapon request, 6 CMD_BUYCITY (BUG-0877) and 7 CMD_CAPTURE (BUG-0878), written as numbers
 // where they are sent above this line)
 struct LastOrder {
@@ -447,6 +447,10 @@ void SK_THISCALL h_OnAttacked(void* city, int kind, uint32_t att);
 bool has_route(void* a, void* b);
 std::string host_buildings_list();
 void* host_buy(void* city, int loco);
+void queue_spec_pick(uint8_t from);
+void restore_spec_pick(uint8_t from);
+void clear_spec_picks();
+void post_spec_pick(uint8_t from);
 void host_command(uint8_t from, net::Reader& r, net::HeldCommands* pending = nullptr);
 int host_index_of_city(void* c);
 bool is_guest();

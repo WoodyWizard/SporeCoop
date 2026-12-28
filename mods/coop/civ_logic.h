@@ -33,6 +33,36 @@ constexpr uint8_t kShared = 0xFD;  // the shared capital (a city everybody may u
 
 constexpr uint8_t kCmdOrder = 0;
 constexpr uint8_t kCmdMove = 1;
+constexpr uint8_t kCmdBuy = 2;
+constexpr uint8_t kCmdGive = 4;
+
+inline bool city_order(const uint8_t* p, size_t n)
+{
+    return (n && p[0] == kCmdBuy) || (n >= 2 && p[0] == kCmdGive && p[1] != 0);
+}
+
+inline bool city_order_waiting(const net::HeldCommands& held)
+{
+    return std::any_of(held.q.begin(), held.q.end(), [](const auto& c) {
+        return c.bytes.empty() || city_order(c.bytes.data(), c.bytes.size());
+    });
+}
+
+// HeldPump refuses empty wire payloads. An empty entry marks the player's one
+// pending specialty pick, keeping its place relative to purchases across a load.
+inline bool hold_spec_pick(net::HeldCommands& held, uint8_t from, uint32_t world, double now, bool restore = false)
+{
+    auto& q = held.q;
+    if (std::any_of(q.begin(), q.end(), [=](const auto& c) { return c.from == from && c.bytes.empty(); }))
+        return true;
+    if (q.size() >= net::HeldCommands::kMax)
+        return false;
+    if (restore) // A pick already posted before the editor opened predates all orders still held.
+        q.push_front({from, world, now, {}});
+    else
+        q.push_back({from, world, now, {}});
+    return true;
+}
 
 // While the host settles after an editor, a live order can beat the earlier orders held for that
 // vehicle. Only accepted live commands supersede them. Replay passes no queue and stays FIFO.
@@ -58,36 +88,54 @@ inline bool planner_holds_order(net::Reader r, bool live, FreeVehicle&& free_veh
     return !free_vehicle(r.u16());
 }
 
-// Both the network handler and HeldPump dispatch inside Present. Post one task per
-// purchase so the engine pump can yield between spawns. Tickets outlive queue resets.
-struct VehicleBuys {
-    struct Buy {
+// Live and held orders share SporeKit's outside-frame FIFO. A transfer or a
+// specialty pick must see the effects of earlier spawns, even across pump yields.
+struct CityOrders {
+    enum Kind { Buy, Transfer, Specialty };
+    struct Order {
         game::LiveRef city;
         uint32_t epoch;
-        uint8_t from, loco;
-        bool allowed(uint8_t owner) const { return owner == from || owner == kShared; }
+        uint8_t from, arg; // locomotion for Buy, recipient for Transfer
+        Kind kind = Buy;
+        bool allowed(uint8_t owner) const { return owner == from || (kind == Buy && owner == kShared); }
+        bool involves(uint8_t id) const { return from == id || (kind == Transfer && arg == id); }
     };
-    std::map<uintptr_t, Buy> pending;
+    std::map<uintptr_t, Order> pending;
     uintptr_t next = 0;
 
-    bool request(Buy b, auto post)
+    // Preserve admission checks while allowing the recipient of an earlier
+    // transfer to queue a buy. Execution checks the actual owner again.
+    bool may_queue(const Order& o, uint8_t owner) const
     {
-        if (!b.city || b.loco > 2 || pending.size() >= net::HeldCommands::kMax)
+        return o.allowed(owner) || std::any_of(pending.begin(), pending.end(), [&](const auto& p) {
+            const auto& prev = p.second;
+            return prev.kind == Transfer && prev.arg == o.from && prev.city.p == o.city.p &&
+                   prev.city.serial == o.city.serial && prev.epoch == o.epoch;
+        });
+    }
+
+    bool request(Order b, auto post)
+    {
+        if ((b.kind != Specialty && !b.city) || (b.kind == Buy && b.arg > 2) ||
+            pending.size() >= net::HeldCommands::kMax)
             return false;
         pending.emplace(++next, b);
         post(reinterpret_cast<void*>(next));
         return true;
     }
 
-    Buy take(void* ticket, uint32_t epoch)
+    Order take(void* ticket, uint32_t epoch, bool playable = true)
     {
         auto node = pending.extract(reinterpret_cast<uintptr_t>(ticket));
-        if (node.empty() || node.mapped().epoch != epoch || !game::alive(node.mapped().city))
+        if (node.empty())
             return {};
-        return node.mapped();
+        const auto& o = node.mapped();
+        if (o.kind != Specialty && (!playable || o.epoch != epoch || !game::alive(o.city)))
+            return {};
+        return o;
     }
 
-    void forget(uint8_t id) { std::erase_if(pending, [id](const auto& p) { return p.second.from == id; }); }
+    void forget(uint8_t id) { std::erase_if(pending, [id](const auto& p) { return p.second.involves(id); }); }
     void clear() { pending.clear(); }
 };
 
