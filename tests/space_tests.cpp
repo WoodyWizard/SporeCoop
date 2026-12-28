@@ -1323,6 +1323,33 @@ static void test_own_captain_outfitter_and_restore_rules()
     CHECK(captain::own_step(true, elig, 12, kHostCap2, kGuestEdit, kHostCap2, kGuestEdit) == Own::kSet);
 }
 
+static void test_guest_ship_world_switch()
+{
+    using spacelogic::GuestUfoKey;
+    using spacelogic::GuestUfoWorld;
+    const GuestUfoWorld A{3, 0xAA}, B{4, 0xBB};
+    const GuestUfoKey original{17, 1, 2}, guest{42, 1, 2};
+    GuestUfoKey ship = guest;
+    CHECK(A.changed(B) && A.changed({3, B.save}) && A.changed({4, A.save}));
+    CHECK(!A.changed(A) && !A.changed({3, 0})); // a missing filename during loading is inconclusive
+    CHECK(!A.swap_ship({3, 0}, ship, guest, original));
+    // B happens to fly the same design before the next guest tick. Neither save-start nor disconnect
+    // may put A's original into B, even if the save filename changed before the epoch advanced.
+    CHECK(!A.swap_ship({3, B.save}, ship, guest, original));
+    CHECK(ship == guest);
+    ship = guest;
+    CHECK(!A.swap_ship(B, ship, guest, original));
+    CHECK(ship == guest);
+    // A save started on A, then the world switched before save-end.
+    ship = guest;
+    CHECK(A.swap_ship(A, ship, guest, original) && ship == original);
+    CHECK(!A.swap_ship(B, ship, original, guest));
+    CHECK(ship == original);
+    CHECK(!A.swap_ship({4, A.save}, ship, original, guest)); // a reload of the same file
+    CHECK(A.swap_ship(A, ship, original, guest) && ship == guest);
+    CHECK(!A.swap_ship(A, ship, original, guest));
+}
+
 static void test_guest_ship_persistence()
 {
     using namespace ship_editor;
@@ -1347,6 +1374,7 @@ static void test_guest_ship_persistence()
 
 int main()
 {
+    test_guest_ship_world_switch();
     test_guest_ship_persistence();
     test_jump_target();
     test_jump_rivals();

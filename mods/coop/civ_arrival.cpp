@@ -755,10 +755,9 @@ static double g_ship_last_tick = 0;
 // Applied to cEmpire::mUFOKey (+0xB8) once the guest enters Space, and re-applied if a later Space
 // world reload overwrites mUFOKey with the host's ship. In Space Together (not Space Rivals), save
 // hooks swap back the world's ship key while saving so a foreign guest key never leaks into a save.
-struct GuestUfoKey {
-    uint32_t i = 0, t = 0, g = 0;
-};
-static bool ufo_same(const GuestUfoKey& a, const GuestUfoKey& b) { return a.i == b.i && a.t == b.t && a.g == b.g; }
+using spacelogic::GuestUfoKey;
+using spacelogic::GuestUfoWorld;
+static bool ufo_same(const GuestUfoKey& a, const GuestUfoKey& b) { return a == b; }
 static constexpr const char* kGuestUfoNote = "guest_ufo"; // BUG-1768: worlds.ini [guest_ufo] <world_crc> = <inst>
 static GuestUfoKey g_pending_guest_ufo{};
 static uint32_t g_pending_guest_ufo_world = 0;
@@ -793,6 +792,21 @@ static GuestUfoKey read_empire_ufo(uint8_t* e)
 }
 static void write_empire_ufo_raw(uint8_t* e, const GuestUfoKey& k) { memcpy(e + 0xB8, &k, 12); }
 
+static GuestUfoWorld bound_guest_world() { return {g_guest_ufo_epoch, g_guest_ufo_world}; }
+static GuestUfoWorld current_guest_world() { return {spaceext::world_epoch(), modes::current_world()}; }
+
+static bool swap_guest_ufo(GuestUfoWorld bound, GuestUfoKey expected, GuestUfoKey replacement)
+{
+    uint8_t* e = guest_player_empire();
+    if (!e)
+        return false;
+    GuestUfoKey cur = read_empire_ufo(e);
+    if (!bound.swap_ship(current_guest_world(), cur, expected, replacement))
+        return false;
+    write_empire_ufo_raw(e, cur);
+    return true;
+}
+
 static void guest_ufo_apply_task(void*)
 {
     g_guest_ufo_apply_queued = false;
@@ -801,8 +815,8 @@ static void guest_ufo_apply_task(void*)
     if (game::mode_id() != modes::kSpace || !g_sess.connected() || g_sess.role() != net::Role::Client ||
         own_world::space_other())
         return;
-    if (game::stage_epoch(modes::kSpace) != g_guest_ufo_epoch || mode_switch_pending() || world::load_queued() ||
-        (g_pending_guest_ufo_world && modes::current_world() != g_pending_guest_ufo_world))
+    if (mode_switch_pending() || world::load_queued() || !bound_guest_world().matches(current_guest_world()) ||
+        g_pending_guest_ufo_world != g_guest_ufo_world)
         return;
     uint8_t* e = guest_player_empire();
     if (!e)
@@ -832,11 +846,29 @@ static void guest_ufo_apply_task(void*)
 
 static void guest_ufo_tick(double now)
 {
-    if (!g_ship_fix || g_guest_ufo_saving || g_guest_ufo_apply_queued)
+    const bool guest = g_ship_fix && g_sess.connected() && g_sess.role() == net::Role::Client;
+    if (!guest && !g_guest_ufo_epoch)
         return;
-    if (!g_sess.connected() || g_sess.role() != net::Role::Client)
+    const uint32_t m = game::mode_id();
+    const GuestUfoWorld here = m == modes::kSpace ? current_guest_world() : GuestUfoWorld{};
+    // Invalidate before even the queued-task, own-world, explicit-choice and rate-limit returns.
+    if (m == modes::kSpace) {
+        if (g_guest_ufo_epoch && bound_guest_world().changed(here)) {
+            g_guest_ufo_epoch = g_guest_ufo_world = g_guest_ufo_note_world = 0;
+            g_guest_ufo_orig = {};
+            g_guest_ufo_orig_read = false;
+            g_guest_ufo_applied = false;
+            g_guest_ufo_in_rivals = false;
+            g_guest_in_space_editor = false;
+            g_guest_adopt_after_editor = false;
+        }
+        if (!spacelogic::keep_guest_ufo(g_pending_guest_ufo.i, g_pending_guest_ufo_world, here.save)) {
+            g_pending_guest_ufo = {};
+            g_pending_guest_ufo_world = 0;
+        }
+    }
+    if (!guest || g_guest_ufo_saving || g_guest_ufo_apply_queued)
         return;
-    uint32_t m = game::mode_id();
     if (m == modes::kEditor || m == modes::kEdit) {
         if (g_guest_was_in_space)
             g_guest_in_space_editor = true;
@@ -850,7 +882,7 @@ static void guest_ufo_tick(double now)
         }
         return;
     }
-    if (own_world::space_other())
+    if (!here.epoch || !here.save || own_world::space_other())
         return;
     g_guest_was_in_space = true;
     if (mode_switch_pending() || world::load_queued())
@@ -860,38 +892,21 @@ static void guest_ufo_tick(double now)
     if (now < g_guest_ufo_next)
         return;
     g_guest_ufo_next = now + 0.5;
-    uint32_t ep = game::stage_epoch(modes::kSpace);
-    const uint32_t world_id = modes::current_world();
-    const bool changed = world_id && g_guest_ufo_world && world_id != g_guest_ufo_world;
-    if (g_guest_in_space_editor && !changed) {
-        // Guest returned from an editor opened in Space (e.g. Spaceship Editor/Outfitter),
-        // not a Host world reload: preserve g_guest_ufo_orig and adopt any edited ship into
-        // g_pending_guest_ufo instead of overwriting mUFOKey with an older ship.
+    if (g_guest_in_space_editor) {
+        // The editor kept the same Space world. Adopt any edited ship without losing its original.
         g_guest_in_space_editor = false;
         g_guest_adopt_after_editor = true;
-        g_guest_ufo_epoch = ep;
         g_guest_ufo_since = now;
-    } else if (ep != g_guest_ufo_epoch || changed) {
-        g_guest_in_space_editor = false;
-        g_guest_ufo_epoch = ep;
-        g_guest_ufo_world = world_id;
+    }
+    if (!g_guest_ufo_epoch) {
+        g_guest_ufo_epoch = here.epoch;
+        g_guest_ufo_world = here.save;
         g_guest_ufo_note_world = 0;
         g_guest_ufo_since = now;
-        g_guest_ufo_orig = {};
-        g_guest_ufo_orig_read = false;
-        g_guest_ufo_applied = false;
-        g_guest_ufo_in_rivals = false;
-        g_guest_adopt_after_editor = false;
     }
-    if (g_guest_ufo_world == 0)
-        g_guest_ufo_world = world_id;
     const bool in_rivals = spaceext::rivals() || spacerivals::active();
     if (in_rivals && g_guest_ufo_applied)
         g_guest_ufo_in_rivals = true;
-    if (!spacelogic::keep_guest_ufo(g_pending_guest_ufo.i, g_pending_guest_ufo_world, g_guest_ufo_world)) {
-        g_pending_guest_ufo = {};
-        g_pending_guest_ufo_world = 0;
-    }
     // BUG-1768: restore persisted guest spaceship for this world after crash/restart rejoin in Space Together.
     if (!g_pending_guest_ufo.i && g_guest_ufo_world != 0 && g_guest_ufo_note_world != g_guest_ufo_world && !in_rivals) {
         uint32_t saved = creations::world_note(kGuestUfoNote, g_guest_ufo_world);
@@ -985,9 +1000,7 @@ static void guest_ufo_save_start()
         g_guest_ufo_in_rivals || spaceext::rivals() || spacerivals::active() || own_world::space_other())
         return;
     // BUG-2005: Save & Quit / Editor-exit saves can run after mode_id() has already left kSpace.
-    uint8_t* e = guest_player_empire();
-    if (e && ufo_same(read_empire_ufo(e), g_pending_guest_ufo)) {
-        write_empire_ufo_raw(e, g_guest_ufo_orig);
+    if (swap_guest_ufo(bound_guest_world(), g_pending_guest_ufo, g_guest_ufo_orig)) {
         g_guest_ufo_saving = true;
         g_guest_ufo_saves++;
     }
@@ -996,9 +1009,7 @@ static void guest_ufo_save_end()
 {
     if (!g_guest_ufo_saving)
         return;
-    uint8_t* e = guest_player_empire();
-    if (e && ufo_same(read_empire_ufo(e), g_guest_ufo_orig))
-        write_empire_ufo_raw(e, g_pending_guest_ufo);
+    swap_guest_ufo(bound_guest_world(), g_guest_ufo_orig, g_pending_guest_ufo);
     g_guest_ufo_saving = false;
 }
 
@@ -1170,12 +1181,12 @@ static void restore_guest_ufo_on_session_end(const lifecycle::Ctx& c)
         return;
     GuestUfoKey expect = g_pending_guest_ufo;
     GuestUfoKey orig = g_guest_ufo_orig;
-    uint32_t wepoch = game::world_epoch();
-    auto do_restore = [expect, orig, wepoch]() {
-        if (game::mode_id() != modes::kSpace || game::world_epoch() != wepoch)
-            return;
-        if (uint8_t* e = guest_player_empire(); e && ufo_same(read_empire_ufo(e), expect))
-            write_empire_ufo_raw(e, orig);
+    const GuestUfoWorld bound = bound_guest_world();
+    if (!bound.matches(current_guest_world()))
+        return;
+    auto do_restore = [expect, orig, bound]() {
+        if (game::mode_id() == modes::kSpace)
+            swap_guest_ufo(bound, expect, orig);
     };
     if (c.path == (uint8_t)EndPath::Unload || !H || !H->run_outside_frame)
         do_restore();

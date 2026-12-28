@@ -21,6 +21,30 @@ inline constexpr bool keep_guest_ufo(uint32_t pending, uint32_t bound_world, uin
     return pending != 0 && (!bound_world || !world || bound_world == world);
 }
 
+struct GuestUfoKey {
+    uint32_t i = 0, t = 0, g = 0;
+    bool operator==(const GuestUfoKey&) const = default;
+};
+
+struct GuestUfoWorld {
+    uint32_t epoch, save;
+
+    bool changed(GuestUfoWorld here) const
+    {
+        return epoch != here.epoch || (save && here.save && save != here.save);
+    }
+
+    bool matches(GuestUfoWorld here) const { return epoch && save && here.save && !changed(here); }
+
+    bool swap_ship(GuestUfoWorld here, GuestUfoKey& ship, GuestUfoKey expected, GuestUfoKey replacement) const
+    {
+        if (!matches(here) || ship != expected)
+            return false;
+        ship = replacement;
+        return true;
+    }
+};
+
 // ---------------- the co-op jump's target (BUG-0072, BUG-1562) ----------------
 struct JumpPartner {
     uint8_t id;
