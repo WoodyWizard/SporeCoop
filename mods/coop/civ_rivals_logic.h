@@ -1901,10 +1901,14 @@ struct StartingSpecialty {
 
     double elapsed(double now) const { return takeover_at >= 0.0 ? std::max(0.0, now - takeover_at) : 0.0; }
 
-    void on_world_change(bool keep_assignment)
+    void on_world_change(bool keep_assignment, uint8_t hosted_guest, auto resolve)
     {
-        if (!keep_assignment)
-            *this = {};
+        if (keep_assignment)
+            return;
+        // A guest still on this planet needs the rejection before we lose the requested specialty.
+        if (hosted_guest && pending_spec >= 0)
+            resolve(hosted_guest, false);
+        *this = {};
     }
 };
 

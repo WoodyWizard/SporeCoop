@@ -2117,7 +2117,7 @@ static void reset_state(bool defer_native, bool keep_draft, bool discard_native)
         g_last_gift_inf_at[i] = -100.0;
         g_last_allied_trade_inf_at[i] = -100.0;
         g_last_trade_delivery_inf_at[i] = -100.0;
-        g_start[i].on_world_change(keep_draft);
+        g_start[i].on_world_change(keep_draft, is_host() ? (uint8_t)i : 0, host_resolve_spec_pick);
         // The outside-frame ticket dies with this world. Restore only its FIFO position.
         if (g_start[i].pending_spec >= 0 && is_host())
             civ::restore_spec_pick((uint8_t)i);

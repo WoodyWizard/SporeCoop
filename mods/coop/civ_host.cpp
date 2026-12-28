@@ -1828,6 +1828,11 @@ PLAYER_STATE("civ.city_orders", [](uint8_t id) { g_city_orders.forget(id); },
                                       [id](const auto& p) { return p.second.involves(id); });
              });
 
+bool host_city_transfer_pending(void* city)
+{
+    return g_city_orders.transfer_pending(city, game::stage_epoch(modes::kCiv));
+}
+
 static void run_city_order(void* ticket)
 {
     const uint32_t epoch = game::stage_epoch(modes::kCiv);
