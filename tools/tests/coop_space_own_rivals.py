@@ -30,6 +30,7 @@ import time
 import own_world
 from coop_space_kept_key import budget_on_host
 from coop_space_rival_merge import rivals, sp, wait
+from harness import mode_strip as mode
 from twoinst import Checks, keyframe, start
 
 
@@ -43,29 +44,25 @@ def field(con, key):
     return int(m.group(1)) if m else -1
 
 
-def mode_str(con):
-    return (con.call('coop.status').get('out') or '')
-
-
 def host_editor_load_roundtrip(host):
     """Trigger a real Space -> kEdit -> kLoad -> kSpace transition on the host."""
     host.call('coop.designs editor 4E3F7777')
     v_up = wait(lambda: 'vote active' in (host.call('coop.vote').get('out') or ''), 6.0, 0.3)
     if v_up:
         host.call('coop.vote go')
-    opened = wait(lambda: 'Editor' in mode_str(host) or 'Edit' in mode_str(host), 25.0, 0.5)
+    opened = wait(lambda: 'Editor' in mode(host) or 'Edit' in mode(host), 25.0, 0.5)
     if not opened:
         return False
     time.sleep(2.0)
     for _ in range(12):
-        if 'Space' in mode_str(host):
+        if 'Space' in mode(host):
             break
         host.call('click 1380 1062')
         time.sleep(1.5)
-        if 'Space' not in mode_str(host):
+        if 'Space' not in mode(host):
             host.call('key esc')
             time.sleep(1.5)
-    return bool(wait(lambda: 'Space' in mode_str(host), 35.0, 0.5))
+    return bool(wait(lambda: 'Space' in mode(host), 35.0, 0.5))
 
 
 def main():
