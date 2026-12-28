@@ -17,11 +17,15 @@
 #include "swap_ledger.h"
 #include "world_name.h"
 #include "fields_wire.h"
+#define FIELDS_PORTABLE_ONLY
+#include "fields.h"
+#undef FIELDS_PORTABLE_ONLY
 #include "realign_rule.h"
 #include "lifecycle.h"
 #include "call_guard.h"
 #include "off_main.h"
 #include "npc_logic.h"
+#include "npc_removals.h"
 #include "npc_proxy_rules.h"
 #include "max_hp_rule.h"
 #include "party_difficulty_logic.h"
@@ -40,6 +44,203 @@ static int g_fail = 0;
             g_fail++;                                                    \
         }                                                                \
     } while (0)
+
+static game::LiveRef local_npc;
+bool game::alive(const game::LiveRef& r)
+{
+    return r.p && r.p == local_npc.p && r.serial == local_npc.serial && r.noun == local_npc.noun;
+}
+
+static void test_proxy_spawn_pass()
+{
+    using Task = void (*)(void*);
+    static npc_rules::SpawnPass pass;
+    static std::vector<std::pair<Task, void*>> tasks;
+    static uint32_t mode = 1, epoch = 4, world = 9;
+    static int creates;
+    auto request = [] {
+        pass.request(mode, epoch, world, [](Task f, void* p) { tasks.emplace_back(f, p); },
+                     [](void* p) {
+                         if (pass.begin(p, mode, epoch, world))
+                             ++creates;
+                     });
+    };
+    auto drain = [] {
+        for (auto [f, p] : std::exchange(tasks, {}))
+            f(p);
+    };
+    request();
+    request();
+    CHECK(pass.pending && tasks.size() == 1 && creates == 0);
+    drain();
+    CHECK(!pass.pending && creates == 1);
+    for (auto counter : {&mode, &epoch, &world}) {
+        request();
+        ++*counter;
+        drain();
+        CHECK(!pass.pending && creates == 1);
+    }
+    request();
+    pass.clear();
+    request();
+    drain();
+    CHECK(!pass.pending && creates == 2);
+}
+
+static void test_field_dispatch()
+{
+    using Task = void (*)(void*);
+    static fields::PendingWrites writes;
+    static std::vector<std::pair<Task, void*>> tasks;
+    static std::vector<uint32_t> applied;
+    static uint32_t stage = 7;
+    int slot;
+    local_npc = {&slot, 98, 0x18EB45Eu};
+    auto request = [](uint32_t key) {
+        writes.request(key, local_npc, stage, [](Task f, void* p) { tasks.emplace_back(f, p); },
+                       [](void* p) {
+                           writes.drain(p, stage, [](uint32_t key, const game::LiveRef&) { applied.push_back(key); });
+                       });
+    };
+    auto drain = [] {
+        for (auto [f, p] : std::exchange(tasks, {}))
+            f(p);
+    };
+    request(3);
+    request(2);
+    request(2);
+    CHECK(applied.empty() && tasks.size() == 1);
+    drain();
+    CHECK((applied == std::vector<uint32_t>{2, 3}));
+    applied.clear();
+    request(4);
+    ++local_npc.serial;
+    drain();
+    CHECK(applied.empty());
+    request(5);
+    ++stage;
+    drain();
+    CHECK(applied.empty());
+    request(6);
+    writes.clear();
+    request(7);
+    drain();
+    CHECK((applied == std::vector<uint32_t>{7}));
+    local_npc = {};
+}
+
+static void test_field_original()
+{
+    int slot;
+    fields::Original original;
+    local_npc = {&slot, 91, 0x18EB45Eu};
+    original.remember(local_npc, 1.5f);
+    original.remember(local_npc, 3.f);
+    CHECK(original.matches(&slot) && original.value == 1.5f);
+    ++local_npc.serial;
+    CHECK(!original.matches(&slot));
+    original.remember(local_npc, 2.f);
+    CHECK(original.matches(&slot) && original.value == 2.f);
+    local_npc = {};
+    CHECK(!original.matches(&slot));
+}
+
+static void test_field_mirror()
+{
+    struct Entry { game::LiveRef ref; };
+    int slot;
+    local_npc = {&slot, 70, 0x18EB45Eu};
+    Entry proxy{local_npc};
+    int reads = 0;
+    bool removed = false;
+    auto lookup = [&](const Entry* entry) {
+        return npc_rules::field_mirror(entry, [](const Entry& e) { return game::live(e.ref); },
+                                       [&](void*) { ++reads; return removed; });
+    };
+    CHECK(lookup(nullptr) == nullptr);
+    CHECK(lookup(&proxy) == &slot && reads == 1);
+    removed = true;
+    CHECK(lookup(&proxy) == nullptr && reads == 2);
+    removed = false;
+    ++local_npc.serial;
+    CHECK(lookup(&proxy) == nullptr && reads == 2);
+    local_npc = {};
+    CHECK(lookup(&proxy) == nullptr && reads == 2);
+}
+
+static void test_destroy_pump()
+{
+    using Pump = game::DestroyPump;
+    CHECK(!Pump::wait(false, false));
+    CHECK(Pump::wait(false, true));
+    CHECK(Pump::wait(true, true));
+    CHECK(Pump::wait(true, false)); // a puppet despawn without a cinematic
+    static Pump pump;
+    static Pump::Task task;
+    static int posts, drains;
+    auto post = [](Pump::Task fn, void*) { task = fn; ++posts; };
+    auto drain = [](void*) { pump.queued = false; ++drains; };
+    pump.request(post, drain);
+    pump.request(post, drain);
+    CHECK(posts == 1 && drains == 0);
+    if (task)
+        task(nullptr);
+    CHECK(drains == 1);
+    pump.request(post, drain);
+    CHECK(posts == 2 && drains == 1);
+}
+
+static void test_npc_removals()
+{
+    using Task = void (*)(void*);
+    static npc_rules::RemovalQueue removals;
+    static std::vector<std::pair<Task, void*>> tasks;
+    static uint32_t epoch = 10;
+    static std::vector<uint32_t> destroyed;
+    int slot;
+    local_npc = {&slot, 1, 0x18EB45Eu};
+    auto submit = [] {
+        std::vector<game::LiveRef> updates{local_npc, local_npc};
+        removals.submit(updates, epoch, [](Task task, void* data) { tasks.emplace_back(task, data); },
+                        [](void* data) {
+                            removals.drain(data, epoch, [](game::LiveRef ref) { destroyed.push_back(ref.serial); });
+                        });
+        CHECK(updates.empty());
+    };
+    auto pump = [] {
+        auto batch = std::exchange(tasks, {});
+        for (const auto& [task, data] : batch)
+            task(data);
+    };
+    submit();
+    CHECK(destroyed.empty()); // no RemoveMember or DestroyInstance in Present
+    CHECK(tasks.size() == 1);
+    ++local_npc.serial; // pool slot recycled before the outside-frame pump
+    pump();
+    CHECK(destroyed.empty());
+    destroyed.clear();
+    submit();
+    submit();
+    CHECK(tasks.size() == 1 && removals.size() == 1);
+    pump();
+    CHECK(destroyed == std::vector<uint32_t>{2});
+    destroyed.clear();
+    submit();
+    ++epoch;
+    pump();
+    CHECK(destroyed.empty() && removals.size() == 0);
+    submit();
+    removals.clear(); // session end, then a new session in the same world
+    submit();
+    CHECK(tasks.size() == 2);
+    if (tasks.size() == 2) {
+        tasks[0].first(tasks[0].second);
+        CHECK(destroyed.empty() && removals.size() == 1);
+        tasks.erase(tasks.begin());
+    }
+    pump();
+    CHECK(destroyed == std::vector<uint32_t>{2});
+}
 
 // host_tick's pattern: NPCs come and go, a few live for good. Returns how many times an id was
 // given while a living NPC had it.
@@ -1308,6 +1509,12 @@ int main(int argc, char** argv)
     test_savestrip_rule();
     test_drive();
     test_pull_per_second();
+    test_npc_removals();
+    test_proxy_spawn_pass();
+    test_field_dispatch();
+    test_field_original();
+    test_field_mirror();
+    test_destroy_pump();
     test_ids();
     test_hits();
     test_ledger();

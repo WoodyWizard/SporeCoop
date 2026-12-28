@@ -12,6 +12,9 @@
 #include "fov.h"
 #undef FOV_PURE_HELPERS_ONLY
 #include "fov_logic.h"
+#define COOP_UI_PURE_HELPERS_ONLY
+#include "coop_ui.h"
+#undef COOP_UI_PURE_HELPERS_ONLY
 
 static int g_fail = 0;
 
@@ -567,8 +570,36 @@ static void test_fov_restore_aspect_and_cutscene()
     CHECK(!fov::resolve_restore_window(wide, stock, {wide.x, 0.f}, out));
 }
 
+static void test_dialog_requests()
+{
+    static int writes = 0;
+    coop_ui::DialogState dialog{[] { ++writes; }};
+    CHECK(dialog.request(true, true) && dialog.open && dialog.vote_auto);
+    CHECK(writes == 0);
+    CHECK(!dialog.request(true, true) && dialog.vote_auto);
+    CHECK(!dialog.request(true) && !dialog.vote_auto);
+    CHECK(!dialog.request(true, true) && !dialog.vote_auto);
+    CHECK(dialog.request(false) && !dialog.open && !dialog.vote_auto);
+    dialog.raise = false;
+    CHECK(dialog.request(true) && dialog.raise && !dialog.vote_auto);
+    CHECK(writes == 0); // Present only requests an open, even with an existing edit control.
+    dialog.refresh_name();
+    dialog.raise = true;
+    dialog.refresh_name();
+    CHECK(writes == 1);
+    dialog.request(false);
+    dialog.request(true, true);
+    dialog.request(false);
+    dialog.refresh_name();
+    CHECK(writes == 1); // close cancelled the pending write
+    dialog.request(true, true);
+    dialog.refresh_name();
+    CHECK(writes == 2);
+}
+
 int main()
 {
+    test_dialog_requests();
     test_fps_clamp_parse_presets();
     test_frame_pacer();
     test_borderless_logic();

@@ -15,6 +15,21 @@
 
 namespace cell_logic {
 
+// Gameplay and diagnosis share this classification. A solid resource without AI is meat.
+inline const char* resource_kind(int type, int ai)
+{
+    switch (type) {
+    case 1: return "rock";
+    case 3: return "plant";
+    case 4: return "bubble";
+    case 5: return "poison";
+    case 6: return "part";
+    case 7: return "nanite";
+    case 2: return ai != 0 ? "creature" : "meat";
+    default: return "other";
+    }
+}
+
 // BUG-0083: a cell pool slot is live only in [0, highWater) and inside the allocation [0, capacity).
 // The old test (`slot > highWater`) let slot == highWater through, one object past the used range.
 inline bool slot_in_pool(uint32_t slot, uint32_t high_water, uint32_t capacity, bool fix)

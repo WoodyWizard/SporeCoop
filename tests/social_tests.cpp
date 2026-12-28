@@ -6,6 +6,39 @@
 #include "social_logic.h"
 #include "wire/creature_social.h"
 
+static void test_meter_queue()
+{
+    social::MeterQueue q;
+    q.tasks = {{0, 7, 0, 2}, {2, 7, 1, 1}, {3, 7, 0, 1}};
+    q.anim.active = true;
+    assert(q.held() == 3);
+    q.reset();
+    assert(!q.anim.active && q.tasks.size() == 1 && q.tasks.front().op == 3);
+    assert(q.held() == 0);
+    q.reset();
+    assert(q.tasks.size() == 1);
+    q.tasks.clear();
+    auto close = [&](int npc) { q.tasks.push_back({3, npc, 0, 1}); };
+    q.finish(-1, true, close);
+    q.finish(7, false, close);
+    assert(q.tasks.empty());
+    q.finish(7, true, close);
+    assert(q.tasks.size() == 1 && q.tasks.front().op == 3 && q.tasks.front().npc == 7);
+
+    // A world switch can happen before the UI pump sees the open and win. Proxy id 7
+    // may already refer to a different animal when the deferred task finally runs.
+    q.tasks = {{0, 7, 0, 2}, {2, 7, 1, 1}};
+    q.anim = {true, true, 7};
+    q.finish(-1, true, close);
+    assert(social_logic::meter_effective_npc(-1, q.tasks) == -1);
+    assert(q.tasks.empty() && !q.anim.active);
+    q.tasks = {{1, 8, 0.5f, 1}, {2, 8, 1, 1}};
+    q.finish(8, true, close);
+    assert(q.tasks.size() == 1 && q.tasks.front().op == 3 && q.tasks.front().npc == 8);
+    q.reset();
+    assert(q.held() == 0 && q.tasks.size() == 1);
+}
+
 static void test_queued_reply()
 {
     using social_logic::ReplyRetry;
@@ -483,6 +516,7 @@ static void test_meter_seq_and_proxy_guards()
 
 int main()
 {
+    test_meter_queue();
     test_queued_reply();
     test_prompt_target();
     test_solo_events_and_keep_own();

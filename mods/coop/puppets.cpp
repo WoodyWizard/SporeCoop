@@ -81,8 +81,11 @@ static std::map<uint8_t, std::pair<creations::Key, uint8_t>> g_fallback_tries;
 static std::map<uint8_t, double> g_fail_feed_at;
 static constexpr uint8_t kMaxFallbackTries = 6;
 
+static modes::PuppetSpawns g_spawns;
+
 static void clear_puppet_models()
 {
+    g_spawns.clear();
     g_puppet_models.clear();
     g_puppet_reconcile_at.clear();
     g_fallback_tries.clear();
@@ -90,19 +93,20 @@ static void clear_puppet_models()
 }
 static size_t held_puppet_models()
 {
-    return g_puppet_models.size() + g_puppet_reconcile_at.size() + g_fallback_tries.size() + g_fail_feed_at.size();
+    return g_spawns.size() + g_puppet_models.size() + g_puppet_reconcile_at.size() + g_fallback_tries.size() + g_fail_feed_at.size();
 }
 LIFECYCLE_STATE("puppets.models", lifecycle::kSession | lifecycle::kWorld, nullptr, clear_puppet_models,
                 held_puppet_models);
 PLAYER_STATE("puppets.models",
              [](uint8_t id) {
+                 g_spawns.cancel(id);
                  g_puppet_models.erase(id);
                  g_puppet_reconcile_at.erase(id);
                  g_fallback_tries.erase(id);
                  g_fail_feed_at.erase(id);
              },
              [](uint8_t id) -> size_t {
-                 return g_puppet_models.count(id) + g_puppet_reconcile_at.count(id) + g_fallback_tries.count(id) +
+                 return g_spawns.count(id) + g_puppet_models.count(id) + g_puppet_reconcile_at.count(id) + g_fallback_tries.count(id) +
                         g_fail_feed_at.count(id);
              });
 
@@ -227,6 +231,7 @@ static void clear_all_pass_puppets();
 
 void despawn(Remote& r)
 {
+    g_spawns.cancel(r.id);
     g_puppet_models.erase(r.id);
     if (!r.relook) {
         g_fallback_tries.erase(r.id);
@@ -330,7 +335,7 @@ void forget_puppets() // world changed or the local player left it (editor, load
     clear_all_pass_puppets(); // BUG-1715 (CRE-36)
     for (auto& [id, r] : g_remotes) {
         cocoon::puppet_gone(id, r.puppet, false); // WP-K
-        if (r.puppet) {
+        if (r.puppet && r.puppet_adapter && !modes::owns_marker(r.puppet_adapter->mode)) {
             game::puppet_unregister(r.puppet);
             if (g_lifecycle_fix)
                 creature_hp::forget_puppet(r.puppet); // BUG-1055: no reported health kept for this address
@@ -340,8 +345,8 @@ void forget_puppets() // world changed or the local player left it (editor, load
                 g_stray_serials.push_back(r.puppet_serial); // BUG-1714 (CRE-32)
             }
         }
-        r.puppet = nullptr;
-        r.puppet_adapter = nullptr;
+        modes::forget_puppet(r.puppet_adapter, r.puppet);
+        r.puppet_serial = 0;
     }
     clear_puppet_models();
 }
@@ -1007,6 +1012,81 @@ static bool cocoon_held(Remote& r, const net::PlayerState& s, double now)
     return true;
 }
 
+static void spawn_puppet(Remote& r, const net::PlayerState& s, void* local, double now)
+{
+    r.puppet = g_adapter->spawn(s, local);
+    if (!r.puppet) {
+        auto ft = g_fail_feed_at.find(r.id);
+        if (ft == g_fail_feed_at.end() || now - ft->second >= 5.0) {
+            g_fail_feed_at[r.id] = now;
+            char b[160];
+            snprintf(b, sizeof b, i18n::tr("failed to show %s"), r.name.c_str());
+            feed(b);
+        }
+        return;
+    }
+    g_fail_feed_at.erase(r.id);
+    r.puppet_adapter = g_adapter;
+    r.puppet_serial = creature_puppet(g_adapter) ? game::object_serial(r.puppet) : 0;
+    r.puppet_world = g_world;
+    record_puppet_model(r);
+    r.drv = drive::State{};
+    bool recent_same_place = false;
+    if (!r.echo) {
+        auto it = g_appeared.find(r.id);
+        if (it != g_appeared.end() && it->second.world == g_world && it->second.mode == g_mode) {
+            double away = it->second.hidden_since >= 0.0 ? (now - it->second.hidden_since) : 0.0;
+            if (away < kAppearedAwaySec)
+                recent_same_place = true;
+        }
+    }
+    bool again = g_appeared_once_fix && (r.relook || recent_same_place); // BUG-0923: rebuild, cull, or brief flicker
+    r.relook = false;
+    if (!r.echo) {
+        AppearedState& ap = g_appeared[r.id];
+        ap.world = g_world;
+        ap.mode = g_mode;
+        if (!again)
+            ap.at = now;
+        ap.hidden_since = -1.0;
+    }
+    if (again) {
+        g_puppet_stats.appeared_quiet++;
+        LOG("puppet of %s reappeared quietly (mode %08X, place %08X)", r.name.c_str(), g_mode, g_world);
+    } else {
+        g_puppet_stats.appeared_told++;
+        feed(r.name + i18n::tr(" appeared in the world"));
+    }
+    if (g_mode == modes::kCreature || g_mode == modes::kScenario) // which body the partner got here and why (support trace)
+        trace::line("body", "puppet of %u '%s': species %08X here; its creation here %s, its own game reports %08X%s",
+                    r.id, r.name.c_str(), game::species_instance(r.puppet),
+                    trace::hex(creations::player_key(r.id, creations::kCreature).instance).c_str(), s.species,
+                    creations::player_key(r.id, creations::kCreature).instance ? "" : " (none received: built from our species)");
+    else if (g_mode == modes::kCell)
+        trace::line("body", "puppet of %u '%s': cell model %08X here; its creation here %s", r.id, r.name.c_str(),
+                    *(uint32_t*)((uint8_t*)r.puppet + 0xFC),
+                    trace::hex(creations::player_key(r.id, creations::kCell).instance).c_str());
+}
+
+static void spawn_task(void*)
+{
+    for (const auto& [id, req] : g_spawns.take()) {
+        auto it = g_remotes.find(id);
+        if (it == g_remotes.end() || !g_adapter || it->second.puppet ||
+            !req.current(g_mode, g_world, game::stage_epoch(g_mode), it->second.join_serial))
+            continue;
+        void* local = local_now();
+        if (!local || modes::current_place(g_adapter) != g_world)
+            continue;
+        double now = H->time_seconds();
+        if (it->second.buf.age(now) >= 5.0 || now < g_puppet_hide_until ||
+            (g_mode == modes::kCell && modes::cell_leaving()) ||
+            (g_mode == modes::kSpace && !it->second.echo && own_world::space_other()))
+            continue;
+        spawn_puppet(it->second, req.pose, local, now);
+    }
+}
+
 void drive_puppet(Remote& r, double now)
 {
     net::PlayerState s;
@@ -1069,58 +1149,14 @@ void drive_puppet(Remote& r, double now)
         despawn(r);
     }
     if (!r.puppet) {
-        r.puppet = g_adapter->spawn(s, g_local);
-        if (!r.puppet) {
-            auto ft = g_fail_feed_at.find(r.id);
-            if (ft == g_fail_feed_at.end() || now - ft->second >= 5.0) {
-                g_fail_feed_at[r.id] = now;
-                char b[160];
-                snprintf(b, sizeof b, i18n::tr("failed to show %s"), r.name.c_str());
-                feed(b);
-            }
-            return;
-        }
-        g_fail_feed_at.erase(r.id);
-        r.puppet_adapter = g_adapter;
-        r.puppet_serial = creature_puppet(g_adapter) ? game::object_serial(r.puppet) : 0;
-        r.puppet_world = g_world;
-        record_puppet_model(r);
-        r.drv = drive::State{};
-        bool recent_same_place = false;
-        if (!r.echo) {
-            auto it = g_appeared.find(r.id);
-            if (it != g_appeared.end() && it->second.world == g_world && it->second.mode == g_mode) {
-                double away = it->second.hidden_since >= 0.0 ? (now - it->second.hidden_since) : 0.0;
-                if (away < kAppearedAwaySec)
-                    recent_same_place = true;
-            }
-        }
-        bool again = g_appeared_once_fix && (r.relook || recent_same_place); // BUG-0923: rebuild, cull, or brief flicker
-        r.relook = false;
-        if (!r.echo) {
-            AppearedState& ap = g_appeared[r.id];
-            ap.world = g_world;
-            ap.mode = g_mode;
-            if (!again)
-                ap.at = now;
-            ap.hidden_since = -1.0;
-        }
-        if (again) {
-            g_puppet_stats.appeared_quiet++;
-            LOG("puppet of %s reappeared quietly (mode %08X, place %08X)", r.name.c_str(), g_mode, g_world);
+        if (modes::owns_marker(g_mode)) {
+            spawn_puppet(r, s, g_local, now); // plain C++ cursor markers
         } else {
-            g_puppet_stats.appeared_told++;
-            feed(r.name + i18n::tr(" appeared in the world"));
+            g_spawns.request(r.id, {s, g_mode, g_world, game::stage_epoch(g_mode), r.join_serial},
+                             H->run_outside_frame, spawn_task);
         }
-        if (g_mode == modes::kCreature || g_mode == modes::kScenario) // which body the partner got here and why (support trace)
-            trace::line("body", "puppet of %u '%s': species %08X here; its creation here %s, its own game reports %08X%s",
-                        r.id, r.name.c_str(), game::species_instance(r.puppet),
-                        trace::hex(creations::player_key(r.id, creations::kCreature).instance).c_str(), s.species,
-                        creations::player_key(r.id, creations::kCreature).instance ? "" : " (none received: built from our species)");
-        else if (g_mode == modes::kCell)
-            trace::line("body", "puppet of %u '%s': cell model %08X here; its creation here %s", r.id, r.name.c_str(),
-                        *(uint32_t*)((uint8_t*)r.puppet + 0xFC),
-                        trace::hex(creations::player_key(r.id, creations::kCell).instance).c_str());
+        if (!r.puppet)
+            return;
     }
     track_lift(s);
     // WP-K: back from its editor: in the cocoon until the puppet wears its new design, then it comes out

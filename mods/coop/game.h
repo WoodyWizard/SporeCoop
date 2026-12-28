@@ -36,9 +36,36 @@ inline float creature_dna_popup_direct(bool fix, float raw_gain, float bar_step)
 inline bool combat_music_should_block_dec(int32_t cur_cnt) { return cur_cnt <= 0; }
 inline uint32_t combat_music_clamp_nonneg(int32_t cur_cnt) { return cur_cnt <= 0 ? 0u : (uint32_t)cur_cnt; }
 
+// Portable identity of a game noun. The engine-backed lookup lives in game.cpp (see game.h).
+struct LiveRef {
+    void* p = nullptr;
+    uint32_t serial = 0; // its cGameData::mID when it was taken
+    uint32_t noun = 0;
+    explicit operator bool() const { return p != nullptr; }
+};
+LiveRef live_ref(void* obj, uint32_t noun = 0); // {} unless obj is listed (with that noun) now
+bool alive(const LiveRef& r);                    // r.p is listed with r.noun now and is the same object (serial)
+inline void* live(const LiveRef& r) { return alive(r) ? r.p : nullptr; }
+
+// One drain per frame, shared by ordinary puppet removals and cinematic actors.
+struct DestroyPump {
+    using Task = void (*)(void*);
+    bool queued = false;
+
+    static bool wait(bool in_frame, bool cinematic) { return in_frame || cinematic; }
+
+    void request(void (*post)(Task, void*), Task drain)
+    {
+        if (queued)
+            return;
+        queued = true;
+        post(drain, nullptr);
+    }
+};
+
 } // namespace game
 
-#ifndef GAME_PURE_HELPERS_ONLY
+#if defined(_WIN32) && !defined(GAME_PURE_HELPERS_ONLY)
 
 #include <string>
 #include <utility>
@@ -129,7 +156,7 @@ void* spawn_creature(const net::Vec3& pos, void* species, void* herd, bool reuse
 void destroy_creature(void* c);
 void destroy_untracked(void* c); // tests (BUG-0507): the game's destroy without the mod's bookkeeping
 void destroy_instance(void* obj); // cGameNounManager::DestroyInstance of a game object that is no creature (a fruit, BUG-0584)
-void destroy_deferred_tick(); // once per frame
+void destroy_deferred_tick(); // once per frame, schedules the outside-frame drain
 void set_destroy_defer(bool on); // tests (off: at once)
 bool cinematic_playing(); // cCinematicManager +0x2C != 0 (W2: no destroy of a village meanwhile)
 bool destroy_pending(void* c);     // queued by destroy_creature, still there
@@ -511,15 +538,6 @@ bool creature_listed(void* c);
 // gamefixes' DestroyInstance hook (an object destroyed now leaves the set) and by the serial counter (a miss after a
 // CreateInstance of this frame walks the list again). Compares pointers only: safe on a freed one.
 bool listed(const void* obj, uint32_t noun = 0); // in the list now (noun 0: any noun) and not destroyed
-struct LiveRef {
-    void* p = nullptr;
-    uint32_t serial = 0; // its cGameData::mID when it was taken
-    uint32_t noun = 0;
-    explicit operator bool() const { return p != nullptr; }
-};
-LiveRef live_ref(void* obj, uint32_t noun = 0); // {} unless obj is listed (with that noun) now
-bool alive(const LiveRef& r);                    // r.p is listed with r.noun now and is the same object (serial)
-inline void* live(const LiveRef& r) { return alive(r) ? r.p : nullptr; }
 void note_destroyed(void* obj); // gamefixes' DestroyInstance hook, before the game destroys obj
 // the mod's frame tick (coop.cpp on_frame): listed() keeps its walk only inside it; elsewhere (our hooks inside the
 // game's update, where the game may free objects without DestroyInstance) every question walks the list

@@ -16,8 +16,75 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
+#include <utility>
 #include <string>
 
+#include "game.h"
+
+namespace fields {
+
+struct Original {
+    game::LiveRef ref;
+    float value = 0;
+    bool matches(void* obj) const { return obj && ref.p == obj && game::alive(ref); }
+    void remember(game::LiveRef target, float v)
+    {
+        if (target && (target.p != ref.p || target.serial != ref.serial)) {
+            ref = target;
+            value = v;
+        }
+    }
+};
+
+class PendingWrites {
+    using Task = void (*)(void*);
+    std::map<uint32_t, game::LiveRef> writes;
+    uintptr_t generation = 0;
+    uint32_t mode = 0;
+
+public:
+    void clear()
+    {
+        writes.clear();
+        ++generation;
+    }
+
+    void request(uint32_t key, game::LiveRef ref, uint32_t stage, void (*post)(Task, void*), Task drain)
+    {
+        if (!ref)
+            return;
+        if (mode != stage) {
+            clear();
+            mode = stage;
+        }
+        const bool schedule = writes.empty();
+        writes[key] = ref;
+        if (schedule)
+            post(drain, reinterpret_cast<void*>(++generation));
+    }
+
+    template <typename Apply>
+    void drain(void* ticket, uint32_t stage, Apply apply)
+    {
+        const auto gen = reinterpret_cast<uintptr_t>(ticket);
+        if (gen != generation)
+            return;
+        auto batch = std::exchange(writes, {});
+        if (stage != mode)
+            return;
+        for (auto& [key, ref] : batch) {
+            if (gen != generation)
+                break;
+            if (game::alive(ref))
+                apply(key, ref);
+        }
+    }
+};
+
+} // namespace fields
+
+#ifndef FIELDS_PORTABLE_ONLY
 #include "net/session.h"
 #include "sporekit.h"
 
@@ -100,3 +167,4 @@ struct Stats {
 Stats stats(uint8_t kind);
 
 } // namespace fields
+#endif

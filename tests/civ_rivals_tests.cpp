@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <limits>
 
+#include "civ_draft_logic.h"
 #include "civ_logic.h"
 #include "civ_rivals_logic.h"
 #include "swap_ledger.h"
@@ -208,6 +209,112 @@ static void test_gifts_and_stage_win()
     assert(cities_needed_to_win(4) == 3);
     assert(cities_needed_to_win(5) == 3);
     assert(cities_needed_to_win(6) == 4);
+}
+
+static void test_host_draft_dispatch()
+{
+    static std::vector<unsigned> events;
+    HostDraftQueue host{[](const HostDraftPick& p) { events.push_back(p.item_id); },
+                        [] { events.push_back(0); }};
+    host.receive({1, 12, "vehicle"});
+    host.receive({2, 13, "building"});
+    host.forget(2);
+    host.tick(true, true);
+    assert(events.empty());
+    host.drain();
+    assert(events == std::vector<unsigned>{12});
+    host.clear();
+    assert(host.pending.empty() && !host.shown);
+
+    events.clear();
+    host.receive({1, 17, "vehicle"});
+    host.tick(true, false);
+    assert(events.empty() && !host.shown);
+    host.drain();
+    assert(events == std::vector<unsigned>({17, 0}) && host.shown);
+    host.tick(true, false);
+    assert(!host.needs_drain()); // one advance UI
+    host.clear();
+    host.tick(true, false);
+    assert(host.needs_drain());
+    host.tick(true, true);
+    assert(!host.needs_drain()); // a new draft took priority before the callback
+}
+
+static void test_guest_draft_resolution()
+{
+    using dbpf::Key;
+    DraftApplyMsg m{1, 0x7D433FADu, {7, 8, 9}, 2};
+    const Key line{10, 8, 9}, host{11, 8, 9}, replacement{12, 8, 9};
+    bool waiting = true;
+    auto resolve = [&](uint8_t winner, Key model) {
+        return resolve_draft_model(
+            m, winner,
+            [&](uint8_t win, uint32_t did) {
+                assert(win == 2 && did == m.design_id);
+                return line;
+            },
+            [&](Key raw, bool* wait) {
+                assert(raw.instance == 7);
+                *wait = waiting;
+                return host;
+            },
+            [](Key key) { return key.instance != 0; },
+            [&](Key key) {
+                assert(key == (winner == 2 ? line : host));
+                return model;
+            });
+    };
+    assert(resolve(2, line) == line);
+    assert(resolve(0, host) == Key{}); // wait for the host copy even if the raw key is known
+    waiting = false;
+    assert(resolve(0, replacement) == replacement);
+    assert(resolve(2, {}) == Key{}); // a known design can still contain unusable parts
+    assert(resolve(0, {}) == Key{}); // never send a rejected host design to the engine
+
+    static bool ready = false;
+    static std::vector<uint8_t> applied;
+    GuestDraftQueue q([](const DraftApplyMsg&, uint8_t winner) {
+        if (ready)
+            applied.push_back(winner);
+        return ready;
+    });
+    q.receive(m, 0, 1);
+    m.target_pid = 2;
+    q.receive(m, 0, 1);
+    q.forget(2);
+    m.winner_pid = 255;
+    q.receive(m, 3, 1);
+    assert(q.schedule(11));
+    q.drain(2, 11, true);
+    assert(!q.empty() && applied.empty());
+    ready = true;
+    assert(q.schedule(11));
+    q.drain(3, 11, true);
+    assert(q.empty() && applied == std::vector<uint8_t>({2, 3}));
+    ready = false;
+    q.receive(m, 4, 4);
+    ready = true;
+    assert(q.schedule(11));
+    q.drain(25, 11, true);
+    assert(q.empty() && applied.size() == 2);
+
+    // A ready asset still needs DBPF checks and native model changes outside Present.
+    q.receive(m, 4, 26);
+    assert(applied.size() == 2 && !q.empty());
+    assert(q.schedule(10) && !q.schedule(10));
+    q.drain(26, 11, true); // stale callback
+    assert(q.schedule(11));
+    q.drain(26, 11, false); // saving
+    assert(applied.size() == 2 && !q.empty());
+    assert(q.schedule(11));
+    q.drain(26, 11, true);
+    assert(q.empty() && applied.back() == 4 && applied.size() == 3);
+    q.receive(m, 4, 27);
+    assert(q.schedule(11));
+    q.clear(); // session ended before the outside-frame callback
+    q.drain(27, 11, true);
+    assert(applied.size() == 3);
 }
 
 static void test_draft_and_wire_codecs()
@@ -1643,6 +1750,8 @@ int main()
     test_combat_capture_and_capital_inviolability();
     test_npc_relations_and_influence();
     test_gifts_and_stage_win();
+    test_host_draft_dispatch();
+    test_guest_draft_resolution();
     test_draft_and_wire_codecs();
     test_bidirectional_native_npc_diplomacy_sync();
     test_guest_direct_spend_and_handoff_and_payout();

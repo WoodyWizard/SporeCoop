@@ -498,6 +498,7 @@ void effect(uint8_t* c, const char* name);
 uint8_t* puppet_cell(int id);
 bool go_down(uint8_t* c);
 bool res_types(uint8_t* c, int* cell_type, int* ai_type);
+const char* kind_of(uint8_t* c);
 bool ref_types(void* ref, int* cell_type, int* ai_type);
 int ai_type(uint8_t* c);
 bool avatar_can_take_hit(uint8_t* a);
@@ -575,6 +576,8 @@ void SK_CDECL h_Swallow(uint8_t* eater, uint8_t* food, int type);
 extern AddFood_t o_AddFood;
 extern std::vector<std::pair<double, std::function<void()>>> g_food_q;
 void food_in_step(std::function<void()> f);
+// Only call from food_in_step. Returns true once food, diet and spend have been written.
+bool apply_food_in_step(int food, std::optional<int> spent, int plant);
 void food_drain(bool late_only);
 extern double g_test_food_hold_until; // tests (BUG-1431): coop.pool foodhold <secs>
 void SK_CDECL h_AddFood(int amount, bool plant);
@@ -807,7 +810,6 @@ std::string rivals_status_line();
 std::string rivals_debug(const std::vector<std::string>& args);
 
 // cellsync_debug.cpp
-const char* kind_of(uint8_t* c);
 std::string see(int max);
 std::string prey_report(float r, int mode);
 std::string sap_report();

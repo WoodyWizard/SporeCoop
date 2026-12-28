@@ -5,25 +5,6 @@
 namespace cellsync {
 
 // ---- debug (tests) ----
-// what a player sees: the kind of a cell from its resource (docs/re/cell.md 1): cellType +0xB4,
-// ai.type (first int of the AI block by difficulty)
-const char* kind_of(uint8_t* c)
-{
-    int type, ai;
-    if (!res_types(c, &type, &ai))
-        return "?";
-    switch (type) {
-    case 1: return "rock";
-    case 3: return "plant";
-    case 4: return "bubble";
-    case 5: return "poison";
-    case 6: return "part";
-    case 7: return "nanite";
-    case 2: return ai != 0 ? "creature" : "meat";
-    default: return "other";
-    }
-}
-
 // on-screen gameplay cells: key kind size_ratio hp distance screen_x screen_y scale_diff (the nearest first);
 // scale_diff = GetScaleDifference(avatar, cell) (2 = the same level; the game's mouth eats meat at 0 / 1 and plants at 1,
 // docs/re/cell.md#cell-eat-gate, BUG-0293)

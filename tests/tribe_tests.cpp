@@ -2,6 +2,7 @@
 // snapshot apply, and the per-peer message type of the member animations (wire/tribe_anim.h, C7). Where a rule has a
 // switch, the case runs with it off too and must show the old behaviour, so the test is known to catch it.
 #include <algorithm>
+#include <bit>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -12,6 +13,9 @@
 #include "tribe_rivals_logic.h"
 #include "drive_plan.h"
 #include "bone_rules.h"
+#define WOBJ_PORTABLE_ONLY
+#include "worldobj.h"
+#undef WOBJ_PORTABLE_ONLY
 #include "tribe_editors.h"
 #include "wire/tribe_anim.h"
 
@@ -25,6 +29,74 @@ static int g_fail = 0;
             g_fail++;                                             \
         }                                                         \
     } while (0)
+
+static game::LiveRef live_bundle;
+bool game::alive(const game::LiveRef& r)
+{
+    return r.p && r.p == live_bundle.p && r.serial == live_bundle.serial && r.noun == live_bundle.noun;
+}
+
+static void test_bundle_changes()
+{
+    using namespace wobj;
+    int target;
+    DeferredOp op{};
+    op.type = DeferredOp::Type::BundleAct;
+    op.ref = live_bundle = {&target, 7, 1};
+    op.a = 3;
+    op.b = std::bit_cast<uint32_t>(2.f);
+    auto ground = [](void*) { return 3u; };
+    CHECK(bundle_target(op, ground) == &target);
+    CHECK(!bundle_target(op, [](void*) { return 3u | kBundleCarried; }));
+    CHECK(!bundle_target(op, [](void*) { return kGone; })); // transferred to the tribe's food mat
+    live_bundle.serial++;
+    CHECK(!bundle_target(op, ground));
+
+    // Two guest pickups waiting for the same drain can only decrease the remaining food.
+    std::deque<DeferredOp> ops;
+    queue_op(ops, op);
+    op.b = std::bit_cast<uint32_t>(5.f);
+    queue_op(ops, op);
+    CHECK(ops.size() == 1 && bundle_amt(ops.front().b) == 2.f);
+    op.b = std::bit_cast<uint32_t>(1.f);
+    queue_op(ops, op);
+    CHECK(bundle_amt(ops.front().b) == 1.f);
+    op.b = kGone;
+    queue_op(ops, op);
+    op.b = std::bit_cast<uint32_t>(1.f);
+    queue_op(ops, op);
+    CHECK(ops.size() == 1 && ops.front().b == kGone);
+}
+
+static void test_world_queue()
+{
+    using namespace wobj;
+    std::deque<DeferredOp> ops;
+    int target;
+    DeferredOp op{};
+    op.type = DeferredOp::Type::BundleApply;
+    op.ref = {&target, 10, 1};
+    op.b = 1;
+    queue_op(ops, op);
+    op.b = 2;
+    queue_op(ops, op);
+    CHECK(ops.size() == 1 && ops.front().b == 2);
+    op.ref.serial++;
+    queue_op(ops, op);
+    op.epoch++;
+    queue_op(ops, op);
+    CHECK(ops.size() == 3); // same pool slot, different occupants or worlds
+    op.type = DeferredOp::Type::TreeAct;
+    op.ref = {};
+    queue_op(ops, op);
+    queue_op(ops, op);
+    CHECK(ops.size() == 4);
+    for (size_t i = 0; i < kMaxDeferredOps; ++i) {
+        op.a = (uint32_t)i;
+        queue_op(ops, op);
+    }
+    CHECK(ops.size() == kMaxDeferredOps && ops.back().a == kMaxDeferredOps - 1);
+}
 
 // a member met first: its claim, else the players in turns (the player tribe only), a purchase over both
 static void owners()
@@ -496,13 +568,41 @@ static void audit_tr()
     CHECK(theme_end(fix, false, false) == (fix ? ThemeEnd::Later : ThemeEnd::Lost));
     CHECK(theme_end(fix, true, false) == ThemeEnd::Stop);
     CHECK(theme_end(false, true, true) == ThemeEnd::Lost && theme_end(false, false, false) == ThemeEnd::Lost);
-    // BUG-1522: a taken member goes back only alive, the same object, its tribe listed, not in the vector yet
-    CHECK(!took_goes_back(fix, true, false, false, false)); // removed during the save (FAILS with --nofix)
-    CHECK(took_goes_back(fix, true, true, true, false));
-    CHECK(took_goes_back(fix, true, true, false, false) == !fix); // another citizen at that address
-    CHECK(took_goes_back(fix, false, true, true, false) == !fix); // its tribe gone
-    CHECK(took_goes_back(fix, true, true, true, true) == !fix);   // already back (put back by the removal itself)
-    CHECK(took_goes_back(false, false, false, false, true));
+    // BUG-1522: one decision for the member, selectable and domestic herd vectors.
+    struct Ref { void* p; unsigned serial; };
+    int owner, member, spatial;
+    StrippedMember<Ref> saved{{&owner, 5}, {&member, 8}, 0x354, &spatial};
+    unsigned owner_serial = 5, member_serial = 8;
+    bool duplicate = false;
+    unsigned reads = 0;
+    auto alive = [&](Ref r) { return r.serial == (r.p == &owner ? owner_serial : member_serial); };
+    auto contains = [&](void* p, uintptr_t off, void* slot) {
+        CHECK(p == &owner && off == saved.off && slot == saved.slot);
+        reads++;
+        return duplicate;
+    };
+    CHECK(took_goes_back(fix, saved, alive, contains));
+    member_serial = 0; // removed during the save (FAILS with --nofix)
+    CHECK(!took_goes_back(fix, saved, alive, contains));
+    member_serial = 9; // another citizen at that address
+    CHECK(took_goes_back(fix, saved, alive, contains) == !fix);
+    member_serial = 8;
+    duplicate = true;
+    CHECK(took_goes_back(fix, saved, alive, contains) == !fix);
+    CHECK(took_goes_back(false, saved, alive, contains));
+    CHECK(reads == (fix ? 2u : 0u));
+    duplicate = false;
+    reads = 0;
+    owner_serial = 6; // new tribe at the same address with the original citizen still alive
+    CHECK(!took_goes_back(true, saved, alive, contains));
+    CHECK(reads == 0); // never even probe a stale vector
+    saved.slot = &member;
+    saved.off = 0x40; // a pet from a removed domesticated herd
+    owner_serial = 0;
+    CHECK(!took_goes_back(true, saved, alive, contains));
+    CHECK(reads == 0);
+    owner_serial = 5;
+    CHECK(took_goes_back(true, saved, alive, contains));
 }
 
 static void hold_track_and_hand_side()
@@ -2039,6 +2139,8 @@ static void pass4_tribe_github232_fixes()
 
 int main(int argc, char** argv)
 {
+    test_world_queue();
+    test_bundle_changes();
     g_nofix = argc > 1 && !strcmp(argv[1], "--nofix");
     own_species();
     hand_bone();

@@ -418,7 +418,6 @@ std::string cell_ff_status()
              (int)cell_ff_on(), (int)g_fix_cell_ff, g_n.pvp_out, g_n.pvp_in, g_n.pvp_relayed, g_n.pvp_refused);
     return b;
 }
-const char* kind_of(uint8_t* c);
 static bool own_product(uint8_t* att) { return att && att != avatar() && F<uint8_t>(att, 0x110) && !modes::cell_is_puppet(att); }
 static void note_foreign_hit(uint8_t* att)
 {
@@ -1118,7 +1117,6 @@ std::unordered_map<uint32_t, double> g_touched;
 // host's cell lived on (eaten again) while the meal still came. Now the swallow marks the mirror (local index ->
 // time) and its destroy in the next 10 s counts as eaten (BUG-0827).
 std::unordered_map<uint32_t, double> g_swallowed;
-const char* kind_of(uint8_t* c);
 std::unordered_map<int, void*> g_puppet_seen;
 std::unordered_map<uint32_t, SentCell> g_sent_at;
 double g_sent_pruned;
@@ -1612,7 +1610,6 @@ void SK_CDECL h_AddFood(int amount, bool plant)
 // swallows mirror, the host's cell bumps into a mirror) are the host's business: it simulates them
 // and the result arrives with the next state. Run here they made the guest report "eaten" to the
 // host for cells nobody on the guest had touched, and the host destroyed them (docs/stability/cell.md).
-const char* kind_of(uint8_t* c);
 // BUG-0307 diagnostics: where in the frame our own cell's state first stops being finite. The probes
 // run at the start of the cell step (WorldScaleStep), around the own cell's collision pairs, after its
 // soft-body step and after our guest tick; the first probe that sees a non-finite field logs the
@@ -1747,7 +1744,6 @@ int g_stack_frames;
 void stack_pair(uint8_t* av, uint8_t* other);
 net::Vec3 first_sphere(uint8_t* c);
 Pair_t o_Pair;
-const char* kind_of(uint8_t* c);
 // what our cell does to creatures (tests: how often a player gets to bite): collision pairs of our
 // cell with a creature, interaction events of kind 10 our cell started (Bite 0xE7B0A0)
 Bite_t o_Bite;

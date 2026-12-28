@@ -1388,44 +1388,17 @@ static int relation_to(void* c)
 
 static int rounds_needed(void* npc_c);
 
-struct MeterTask {
-    int op; // 0 open, 1 bar, 2 win, 3 close, 4 anim step (BUG-2026), 5 fail drain (BUG-2036)
-    int npc;
-    float frac;
-    int rounds;
-    bool post_win_msg = true; // BUG-1712 (CRE-16): false on pack recruitment (CreatureSocialMode == 4 skips 0x60B4123)
-    uint8_t bar_mask = 0x3;   // BUG-2036: bit 0 = bar 0 (NPC), bit 1 = bar 1 (player)
-    uint8_t win_rel = 0;      // BUG-2036: authoritative post-win relation 1..6 (0 = local fallback)
-};
-static std::vector<MeterTask> g_meter_tasks;
-// BUG-2026: smooth linear fill animation for social meter segments (~0.9 s) before calling a_MeterEndStep.
-struct MeterAnim {
-    bool active = false;
-    bool finish_on_done = false;
-    int npc = -1;
-    double start_at = 0.0;
-    double duration = social_logic::kMeterFillS;
-    uint8_t bar_mask = 0x3; // BUG-2036: which bar(s) are currently animating
-    uint8_t win_rel = 0;    // BUG-2036: post-win relation face for deferred Finish
-};
-static MeterAnim g_meter_anim;
-// BUG-1841: effective open NPC after all pending g_meter_tasks execute
-static int meter_target_npc() { return social_logic::meter_effective_npc(g_meter_npc, g_meter_tasks); }
+static MeterQueue g_meter;
+// BUG-1841: effective open NPC after all pending g_meter.tasks execute
+static int meter_target_npc() { return social_logic::meter_effective_npc(g_meter_npc, g_meter.tasks); }
 // BUG-1055: meter steps of an ended session are not shown after it; the close (op 3, BUG-0808) stays queued
 SESSION_STATE("social.meter_tasks", nullptr, [] {
-    g_meter_tasks.erase(std::remove_if(g_meter_tasks.begin(), g_meter_tasks.end(), [](const MeterTask& t) { return t.op != 3; }),
-                        g_meter_tasks.end());
-    g_meter_anim = MeterAnim{};
+    g_meter.reset();
     g_meter_bar0_frac = 0.f;
     g_meter_drawn_bar0 = 0.f;
     g_meter_drawn_bar1 = 0.f;
     g_meter_fail_at = -1.0;
-}, []() -> size_t {
-    size_t n = 0;
-    for (auto& t : g_meter_tasks)
-        n += t.op != 3;
-    return n + (g_meter_anim.active ? 1u : 0u);
-});
+}, []() -> size_t { return g_meter.held(); });
 
 // BUG-1058: meter_tick marked the meter open for the engaged animal when it queued the open; a task that found no meter
 // window (meter_ui null) dropped the open and the meter never came for that social game. Now only the task's real open
@@ -1472,11 +1445,11 @@ static void meter_clear_bar_cache(void* m)
 
 static void meter_finish_active_anim(void* m)
 {
-    if (!g_meter_anim.active || !m) {
-        g_meter_anim = MeterAnim{};
+    if (!g_meter.anim.active || !m) {
+        g_meter.anim = MeterAnim{};
         return;
     }
-    const uint8_t mask = g_meter_anim.bar_mask ? g_meter_anim.bar_mask : 0x3u;
+    const uint8_t mask = g_meter.anim.bar_mask ? g_meter.anim.bar_mask : 0x3u;
     for (int bar = 0; bar < 2; bar++) {
         if ((mask & (1u << bar)) == 0)
             continue;
@@ -1485,7 +1458,7 @@ static void meter_finish_active_anim(void* m)
         if (a_MeterEndStep)
             thiscall<void>(a_MeterEndStep, m, bar);
     }
-    g_meter_anim = MeterAnim{};
+    g_meter.anim = MeterAnim{};
 }
 
 static void meter_push_arc(void* m, float target_frac, bool instant = false, bool finish_on_done = false,
@@ -1523,7 +1496,7 @@ static void meter_push_arc(void* m, float target_frac, bool instant = false, boo
             if (any_pushed) {
                 g_meter_drawn_frac = std::max(g_meter_drawn_bar0, g_meter_drawn_bar1);
                 if (anim_mask != 0)
-                    g_meter_anim = {true, finish_on_done, g_meter_npc, H->time_seconds(),
+                    g_meter.anim = {true, finish_on_done, g_meter_npc, H->time_seconds(),
                                     finish_on_done ? 0.6 : social_logic::kMeterFillS, anim_mask, win_rel};
                 g_meter_segs++;
                 meter_clear_bar_cache(m);
@@ -1538,7 +1511,7 @@ static void meter_push_arc(void* m, float target_frac, bool instant = false, boo
                     thiscall<void>(a_MeterAddSeg, m, bar, 1, 0.0f, 0.0f, bar_delta, 0xFF7BCC76u, 1);
                     thiscall<void>(a_MeterBar, m, bar, 0.0f);
                 }
-                g_meter_anim = {true, finish_on_done, g_meter_npc, H->time_seconds(),
+                g_meter.anim = {true, finish_on_done, g_meter_npc, H->time_seconds(),
                                 finish_on_done ? 0.6 : social_logic::kMeterFillS, 0x3u, win_rel};
             } else {
                 for (int bar = 0; bar < 2; bar++) {
@@ -1564,8 +1537,8 @@ static void meter_push_arc(void* m, float target_frac, bool instant = false, boo
 
 static void meter_run(void*) // outside the frame: the meter is UI
 {
-    auto v = std::move(g_meter_tasks);
-    g_meter_tasks.clear();
+    auto v = std::move(g_meter.tasks);
+    g_meter.tasks.clear();
     void* m = meter_ui();
     if (g_meter_test_null && m) { // tests (BUG-1058): as if the meter window were not there yet
         g_meter_test_null--;
@@ -1580,7 +1553,7 @@ static void meter_run(void*) // outside the frame: the meter is UI
         if (!m || !a_MeterVisible)
             break;
         if (t.op == 0 && px && a_MeterReset && a_MeterRounds && a_MeterFace) {
-            g_meter_anim = MeterAnim{};
+            g_meter.anim = MeterAnim{};
             thiscall<void>(a_MeterReset, m);
             thiscall<void>(a_MeterVisible, m, 0);
             thiscall<void>(a_MeterRounds, m, t.rounds);
@@ -1611,14 +1584,14 @@ static void meter_run(void*) // outside the frame: the meter is UI
             bool defer_finish = false;
             const bool both_full = g_meter_polish_fix ? (g_meter_drawn_bar0 >= 0.999f && g_meter_drawn_bar1 >= 0.999f)
                                                       : (g_meter_drawn_frac >= 0.999f);
-            if (g_meter_hold_fix && g_meter_anim.active && g_meter_anim.npc == g_meter_npc && both_full) {
+            if (g_meter_hold_fix && g_meter.anim.active && g_meter.anim.npc == g_meter_npc && both_full) {
                 // BUG-2026: final round segment is already smoothly animating; defer Finish/Face until it reaches 1.0.
-                g_meter_anim.finish_on_done = true;
-                g_meter_anim.win_rel = t.win_rel;
+                g_meter.anim.finish_on_done = true;
+                g_meter.anim.win_rel = t.win_rel;
                 defer_finish = true;
             } else if (g_meter_hold_fix) {
                 meter_push_arc(m, 1.0f, false, true, 0x3u, t.win_rel);
-                defer_finish = g_meter_anim.active;
+                defer_finish = g_meter.anim.active;
             } else {
                 meter_push_arc(m, 1.0f, true, false, 0x3u, t.win_rel);
             }
@@ -1644,7 +1617,7 @@ static void meter_run(void*) // outside the frame: the meter is UI
                     g_win_msgs++;
                 }
         } else if (t.op == 3) {
-            g_meter_anim = MeterAnim{};
+            g_meter.anim = MeterAnim{};
             thiscall<void>(a_MeterVisible, m, 0);
             if (g_meter_npc == t.npc)
                 g_meter_npc = -1;
@@ -1656,9 +1629,9 @@ static void meter_run(void*) // outside the frame: the meter is UI
             g_meter_won_at = -1;
             g_meter_fail_at = -1;
             g_meter_closed++;
-        } else if (t.op == 4 && g_meter_anim.active && t.npc == g_meter_npc) {
+        } else if (t.op == 4 && g_meter.anim.active && t.npc == g_meter_npc) {
             float prog = std::clamp(t.frac, 0.0f, 1.0f);
-            const uint8_t mask = g_meter_anim.bar_mask ? g_meter_anim.bar_mask : 0x3u;
+            const uint8_t mask = g_meter.anim.bar_mask ? g_meter.anim.bar_mask : 0x3u;
             for (int bar = 0; bar < 2; bar++) {
                 if ((mask & (1u << bar)) == 0)
                     continue;
@@ -1672,9 +1645,9 @@ static void meter_run(void*) // outside the frame: the meter is UI
                     if (a_MeterEndStep)
                         thiscall<void>(a_MeterEndStep, m, bar);
                 }
-                bool do_finish = g_meter_anim.finish_on_done;
-                uint8_t anim_rel = g_meter_anim.win_rel;
-                g_meter_anim = MeterAnim{};
+                bool do_finish = g_meter.anim.finish_on_done;
+                uint8_t anim_rel = g_meter.anim.win_rel;
+                g_meter.anim = MeterAnim{};
                 if (do_finish) {
                     if (a_MeterFinish)
                         thiscall<void>(a_MeterFinish, m);
@@ -1709,9 +1682,9 @@ static void meter_run(void*) // outside the frame: the meter is UI
 static void meter_task(int op, int npc_id, float frac, int rounds, bool post_win_msg, uint8_t bar_mask,
                        uint8_t win_rel)
 {
-    if (g_meter_tasks.empty())
+    if (g_meter.tasks.empty())
         H->run_outside_frame(meter_run, nullptr);
-    g_meter_tasks.push_back({op, npc_id, frac, rounds, post_win_msg, bar_mask, win_rel});
+    g_meter.tasks.push_back({op, npc_id, frac, rounds, post_win_msg, bar_mask, win_rel});
 }
 
 // BUG-0808: a guest that left (or lost the host) in the middle of a social game kept the game's meter (face and bar) on
@@ -1731,7 +1704,7 @@ static void reset_meter_for_new_engage(int id)
         g_meter_drawn_frac = 0.f;
         g_meter_drawn_bar0 = 0.f;
         g_meter_drawn_bar1 = 0.f;
-        g_meter_anim = MeterAnim{};
+        g_meter.anim = MeterAnim{};
         g_meter_force_reset = true;
     }
 }
@@ -1740,10 +1713,10 @@ static void reset_meter_for_new_engage(int id)
 static void meter_tick()
 {
     const double now = H->time_seconds();
-    if (g_meter_anim.active && g_meter_npc >= 0 && g_meter_anim.npc == g_meter_npc) {
-        float prog = social_logic::meter_anim_t(now, g_meter_anim.start_at, g_meter_anim.duration);
+    if (g_meter.anim.active && g_meter_npc >= 0 && g_meter.anim.npc == g_meter_npc) {
+        float prog = social_logic::meter_anim_t(now, g_meter.anim.start_at, g_meter.anim.duration);
         bool has_step = false;
-        for (const auto& t : g_meter_tasks)
+        for (const auto& t : g_meter.tasks)
             if (t.op == 4 && t.npc == g_meter_npc) {
                 has_step = true;
                 break;
@@ -1763,7 +1736,7 @@ static void meter_tick()
         bool hold_same = (g_meter_npc == g_engaged && (g_meter_won_at >= 0 || g_meter_fail_at >= 0));
         // BUG-1859 (P0-3): reopen meter if Spore hid or recreated it while this engagement is still active
         bool hidden_reopen = (!target_diff && !hold_same && g_meter_npc == g_engaged && !vis &&
-                              !social_logic::meter_has_pending_open(g_meter_tasks, g_engaged) &&
+                              !social_logic::meter_has_pending_open(g_meter.tasks, g_engaged) &&
                               now - g_meter_reopen_at >= kMeterRetry);
         if (target_diff || hold_same || g_meter_force_reset || hidden_reopen) {
             void* px = npc::proxy((uint16_t)g_engaged);
@@ -1800,7 +1773,7 @@ static void meter_tick()
             if (!g_meter_retry_fix)
                 g_meter_npc = g_engaged; // (0.7.13: marked before the task opened it)
         }
-    } else if (g_engaged < 0 && g_meter_npc >= 0 && g_meter_tasks.empty()) {
+    } else if (g_engaged < 0 && g_meter_npc >= 0 && g_meter.tasks.empty()) {
         if (!social_logic::meter_close_due(g_meter_hold_fix, g_meter_won_at, now, kWinHold) ||
             !social_logic::meter_fail_close_due(g_meter_polish_fix, g_meter_fail_at, now, social_logic::kFailHoldS))
             return; // (BUG-1515: win finish plays; BUG-2036: fail drain plays)
@@ -3920,7 +3893,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             bool target_diff = (meter_target_npc() != id);
             bool hold_same = (g_meter_npc == id && (g_meter_won_at >= 0 || g_meter_fail_at >= 0));
             bool hidden_reopen = (!target_diff && !hold_same && g_meter_npc == id && !vis &&
-                                  !social_logic::meter_has_pending_open(g_meter_tasks, id));
+                                  !social_logic::meter_has_pending_open(g_meter.tasks, id));
             if (g_meter_arc_fix && (target_diff || hold_same || g_meter_force_reset || hidden_reopen)) {
                 bool fresh = target_diff || hold_same || g_meter_force_reset;
                 float prev_frac = (!fresh && g_meter_won_at < 0 && g_meter_fail_at < 0) ? g_meter_frac : 0.f;
@@ -4016,7 +3989,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             bool target_diff = (meter_target_npc() != id);
             bool hold_same = (g_meter_npc == id && (g_meter_won_at >= 0 || g_meter_fail_at >= 0));
             bool hidden_reopen = (!target_diff && !hold_same && g_meter_npc == id && !vis &&
-                                  !social_logic::meter_has_pending_open(g_meter_tasks, id));
+                                  !social_logic::meter_has_pending_open(g_meter.tasks, id));
             if (g_meter_arc_fix && (target_diff || hold_same || g_meter_force_reset || hidden_reopen)) {
                 void* px = npc::proxy(id);
                 g_meter_force_reset = false;
@@ -4100,8 +4073,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
 void on_session_end()
 {
     // BUG-0808: the meter of a social game still open is hidden (meter_tick, which closes it, stops with the session)
-    if (g_meter_end_fix && g_meter_npc >= 0)
-        meter_task(3, g_meter_npc);
+    g_meter.finish(g_meter_npc, g_meter_end_fix, [](int npc) { meter_task(3, npc); });
     if (g_engaged >= 0)
         clear_avatar_target_if(g_engaged); // BUG-1859: release BT 0x941BD4BF before forgetting g_engaged
     g_engaged = -1;

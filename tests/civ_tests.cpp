@@ -14,6 +14,9 @@
 #include "net/shared_ledger.h"
 #include "player_store.h"
 #include "ship_editor_logic.h"
+#define WOBJ_PORTABLE_ONLY
+#include "worldobj.h"
+#undef WOBJ_PORTABLE_ONLY
 
 static int g_fail = 0;
 #define CHECK(c)                                                         \
@@ -25,6 +28,81 @@ static int g_fail = 0;
     } while (0)
 
 using namespace civlogic;
+
+static game::LiveRef current;
+bool game::alive(const game::LiveRef& r)
+{
+    return r.p && r.p == current.p && r.serial == current.serial && r.noun == current.noun;
+}
+
+static void test_bound_field()
+{
+    constexpr uint32_t citizen = 0x018EB4B7, vehicle = 0x018C6DE8;
+    int slot;
+    current = {&slot, 42, citizen};
+    std::map<uint32_t, game::LiveRef> binds{{0x10005, current}};
+    auto lookup = [&](uint16_t id, uint32_t noun) {
+        return wobj::bound_field(binds, id, noun);
+    };
+    CHECK(lookup(5, citizen) == &slot);
+    CHECK(lookup(6, citizen) == nullptr);
+    CHECK(lookup(5, vehicle) == nullptr);
+    current = {}; // DestroyInstance after the first lookup in this frame
+    CHECK(lookup(5, citizen) == nullptr);
+    current = {&slot, 43, citizen};
+    CHECK(lookup(5, citizen) == nullptr);
+    current = binds.begin()->second;
+    binds.emplace(0x20005, game::LiveRef{&slot, 44, citizen});
+    CHECK(lookup(5, citizen) == nullptr); // two host serials share the wire id
+}
+
+static void test_world_snapshots()
+{
+    wobj::Snap last;
+    auto read = [&](net::Writer& w, bool bundle = false) {
+        net::Reader r(w.data.data(), w.size());
+        return wobj::read_snapshot(r, 12., 2, bundle, bundle, last);
+    };
+    net::Writer w;
+    for (float v : {1.f, 2.f, 3.f, 70.f})
+        w.f32(v);
+    w.u8(0);
+    CHECK(read(w) && last.objs.empty() && last.r == 70.f);
+    w.data.back() = 1;
+    w.u32(41);
+    for (float v : {3.f, 4.f, 5.f})
+        w.f32(v);
+    w.u32(7);
+    CHECK(read(w) && last.objs.size() == 1 && last.objs.at(41).second == 7);
+    CHECK(!read(w, true)); // missing class and holder
+    // A missing id inside the covered radius tells reconcile() to remove the guest's copy.
+    auto broken = w;
+    broken.data[16] = 2;
+    broken.u32(42);
+    broken.f32(std::numeric_limits<float>::quiet_NaN());
+    broken.f32(0.f);
+    broken.f32(0.f);
+    broken.u32(1);
+    CHECK(!read(broken));
+    broken = w;
+    broken.data.resize(21);
+    broken.f32(10001.f);
+    broken.f32(0.f);
+    broken.f32(0.f);
+    broken.u32(1);
+    CHECK(!read(broken));
+    CHECK(last.objs.size() == 1 && last.objs.count(41));
+
+    w.u32(11);
+    w.f32(5.f);
+    w.f32(6.f);
+    w.f32(7.f);
+    CHECK(read(w, true) && last.objs.at(41).cls == 11 && last.objs.at(41).aux.z == 7.f);
+    w.data.resize(w.size() - 4);
+    w.f32(std::numeric_limits<float>::infinity());
+    CHECK(!read(w, true));
+    CHECK(last.objs.size() == 1 && last.objs.at(41).aux.z == 7.f);
+}
 
 static void test_money()
 {
@@ -743,6 +821,8 @@ static void test_space_planner_sync()
 
 int main()
 {
+    test_bound_field();
+    test_world_snapshots();
     test_money();
     test_audit_v1();
     test_owners();

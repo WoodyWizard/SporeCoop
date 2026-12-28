@@ -2,10 +2,12 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <limits>
 #include <vector>
 
 #include "cell_rivals_logic.h"
+#include "space_rivals_logic.h"
 #include "world_resume.h"
 #include "wire/rivals_faction.h"
 
@@ -20,6 +22,150 @@ static int g_pass = 0, g_fail = 0;
             printf("FAIL [%s:%d]: %s\n", __FILE__, __LINE__, msg); \
         }                                                          \
     } while (0)
+
+static void test_cancelled_exact_restore()
+{
+    using namespace cell_rivals_logic;
+    GuestRestore restore;
+    std::vector<std::function<void()>> queue;
+    int food = 600, parts = 7, finishes = 0;
+    bool live = true;
+    auto request = [&](bool need_food) {
+        restore.request(42, need_food,
+                        [&](auto step) { queue.push_back(step); },
+                        [&] {
+                            if (!live)
+                                return false;
+                            food = 150;
+                            return true;
+                        },
+                        [&] {
+                            parts = 3;
+                            ++finishes;
+                        });
+    };
+    request(true);
+    queue.clear(); // An editor entry or warm resume discards the Cell step.
+    CHECK(!restore.applied(42) && food == 600 && parts == 7 && !finishes,
+          "cancelled food step cannot latch or partially restore inherited progress");
+    request(true);
+    live = false;
+    for (auto& step : queue)
+        step();
+    queue.clear();
+    CHECK(!restore.applied(42) && !finishes, "missing avatar at execution keeps exact restore retryable");
+    live = true;
+    request(true);
+    request(true);
+    for (auto& step : queue)
+        step();
+    queue.clear();
+    CHECK(restore.applied(42) && food == 150 && parts == 3 && finishes == 1,
+          "host retry restores food and parts exactly once");
+    food += 5;
+    request(true);
+    CHECK(queue.empty() && food == 155 && finishes == 1, "late retry preserves the next meal");
+    restore = {};
+    request(false);
+    CHECK(queue.empty() && restore.applied(42) && finishes == 2, "parts-only restore completes immediately");
+}
+
+static void test_reward_dispatch()
+{
+    using namespace cell_rivals_logic;
+    struct Host {
+        void (*task)(void*) = nullptr;
+        void* ctx = nullptr;
+        int requests = 0;
+        void run_outside_frame(void (*fn)(void*), void* arg)
+        {
+            task = fn;
+            ctx = arg;
+            ++requests;
+        }
+        void drain()
+        {
+            if (auto fn = std::exchange(task, nullptr))
+                fn(ctx);
+        }
+    } host;
+    DraftReward reward;
+    reward.queued = 250;
+    auto apply = [](void* ctx) {
+        auto& r = *static_cast<DraftReward*>(ctx);
+        r.paid += r.take(true);
+    };
+    reward.request(&host, apply);
+    reward.request(&host, apply);
+    CHECK(reward.queued == 250 && !reward.paid, "Present cannot apply or acknowledge Creature DNA");
+    CHECK(host.requests == 1, "multiple frames schedule one draft payment");
+    host.drain();
+    CHECK(reward.paid == 250 && !reward.queued, "the outside-frame task consumes the full award");
+    reward.request(&host, apply);
+    CHECK(!host.task, "a paid reward is not scheduled twice");
+    reward.queued = 75;
+    reward.request(&host, [](void* ctx) {
+        auto& r = *static_cast<DraftReward*>(ctx);
+        r.paid += r.take(false);
+    });
+    host.drain();
+    CHECK(reward.queued == 75 && reward.paid == 250, "editor entry keeps an unpaid reward pending");
+    reward.request(&host, apply);
+    host.drain();
+    CHECK(reward.paid == 325 && !reward.queued, "return from editor retries the award once");
+    reward.queued = 100;
+    reward.request(&host, apply);
+    reward = {};
+    reward.queued = 50;
+    host.drain();
+    CHECK(reward.queued == 50 && !reward.paid, "stale task after reset cannot pay a new session's award");
+}
+
+static void test_carryover_receipt()
+{
+    using namespace cell_rivals_logic;
+    CellCarryoverLedger ledger;
+    ledger.record_host(1u << 2, 70);
+    ledger.record_guest("guest", 1u << 3, 20);
+    auto receipt = [&](uint8_t pid, const char* key, int32_t delta) {
+        net::Writer w;
+        write_cell_carryover_ack(w, delta);
+        net::Reader r(w.data.data(), w.data.size());
+        return ledger.receive_ack(pid, key, r);
+    };
+    CHECK(!receipt(1, "guest", -50), "no carryover credit before delivery");
+    ledger.mark_sent(1, "guest");
+    CHECK(!receipt(2, "guest", -50), "carryover receipt must match receiving slot");
+    CHECK(!receipt(1, "other", -50), "carryover receipt must match receiving player");
+    net::Reader empty(nullptr, 0);
+    CHECK(!ledger.receive_ack(1, "guest", empty), "truncated receipt does not consume delivery");
+    // Every candidate is a valid signed wire amount. Only one matches the delivered balances.
+    for (int32_t wrong : {50, -49, 0, 9000}) {
+        auto outstanding = ledger;
+        CHECK(!receipt(1, "guest", wrong), "wrong carryover delta cannot change the guest wallet");
+        CHECK(ledger.by_key.count("guest") == 1, "wrong delta preserves the pending carryover");
+        ledger = outstanding;
+    }
+    ledger.record_host(1u << 2, 90);
+    CHECK(receipt(1, "guest", -50) == -50, "signed carryover uses balances frozen at send");
+    CHECK(!receipt(1, "guest", -50), "duplicate receipt cannot debit twice");
+    ledger.record_guest("guest", 1u << 3, 120);
+    ledger.mark_sent(1, "guest");
+    ledger.on_slot_disconnect(1);
+    ledger.mark_sent(2, "guest");
+    CHECK(!receipt(1, "guest", 30), "reconnecting invalidates the old slot receipt");
+    CHECK(receipt(2, "guest", 30) == 30, "reissued carryover credits the new slot once");
+    for (int32_t shared_ack : {0, 30}) {
+        ledger.record_guest("guest", 1u << 3, 120);
+        ledger.mark_sent(1, "guest", true);
+        CHECK(!receipt(1, "guest", -30), "shared carryover rejects unrelated receipts");
+        CHECK(receipt(1, "guest", shared_ack) == 0, "shared carryover never adjusts a personal wallet");
+    }
+    ledger.record_guest("guest", 1u << 3, 90);
+    ledger.mark_sent(1, "guest");
+    CHECK(!receipt(255, "guest", 0), "invalid receipt slot rejected before indexing");
+    CHECK(receipt(1, "guest", 0) == 0, "equal personal balances consume a zero receipt");
+}
 
 static void test_progress_and_parts()
 {
@@ -49,6 +195,28 @@ static void test_progress_and_parts()
     CHECK(clamp_spent_after_rollback(40, 60) == 40, "spent below DNAForFood unchanged");
     CHECK(clamp_spent_after_rollback(-15, 0) == -15, "negative spent (sold starting parts) preserved");
     CHECK(clamp_spent_after_rollback(50, -1) == 50, "invalid negative DNAForFood leaves spent untouched");
+}
+
+static void test_mixed_campaign()
+{
+    using namespace rivals;
+    Config config;
+    config.set_stage_mode(Stage::Cell, StageMode::Rivals);
+    Stage last = Stage::None;
+    auto cell_active = [&](uint32_t mode) {
+        Stage current = spacerivals::resolve_rivals_stage(mode, last, false);
+        return cell_rivals_logic::active_for_stage(config.stage_is_rivals(Stage::Cell), current);
+    };
+    CHECK(cell_active(kModeCell), "Cell Rivals owns Cell progress");
+    CHECK(cell_active(spacerivals::kModeEditor), "Cell editor preserves independent progress");
+    CHECK(cell_active(spacerivals::kModeLoad), "Cell loading retains the previous stage");
+    CHECK(!cell_active(kModeCreature), "Cell Rivals must not force Own Progress in Creature Together");
+    CHECK(!cell_active(spacerivals::kModeEdit), "Creature editor keeps Creature wallet rules");
+    config.set_stage_mode(Stage::Creature, StageMode::Rivals);
+    CHECK(!cell_active(kModeCreature), "Creature Rivals owns its own stage rules");
+    CHECK(!cell_active(kModeTribe), "stale Cell progress cannot update a Tribe race");
+    config.set_stage_mode(Stage::Cell, StageMode::Together);
+    CHECK(!cell_active(kModeCell), "Cell Together keeps its configured progress mode");
 }
 
 static void test_policy_gates()
@@ -1053,7 +1221,11 @@ static void test_bug1807_rivals_gameplay()
 int main()
 {
     test_progress_and_parts();
+    test_carryover_receipt();
+    test_reward_dispatch();
+    test_cancelled_exact_restore();
     test_policy_gates();
+    test_mixed_campaign();
     test_war_pvp_routing();
     test_meat_drop_and_scale();
     test_cell_part_draft_and_race_flow();

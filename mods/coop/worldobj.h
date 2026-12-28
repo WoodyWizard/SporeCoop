@@ -15,6 +15,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <deque>
+#include <map>
+#include <utility>
+
+#include "game.h"
+#include "net/interp.h"
 
 #ifndef WOBJ_PORTABLE_ONLY
 #include <functional>
@@ -86,5 +92,155 @@ const char* bundle_holder(void* bundle, void** carrier);
 using ToolLayoutSyncFn = bool (*)(void* tool, const net::Vec3& pos);
 void set_tool_layout_sync_fn(ToolLayoutSyncFn fn);
 #endif
+
+// MSG_FIELDS carries only the low half of a host serial. The host walks the object list
+// and the guest walks a sorted map, so their first match need not be the same object.
+template <typename Binding>
+void* bound_field(const std::map<uint32_t, Binding>& binds, uint16_t id, uint32_t noun)
+{
+    const Binding* match = nullptr;
+    for (const auto& [hid, b] : binds) {
+        if (uint16_t(hid) != id)
+            continue;
+        if (match)
+            return nullptr;
+        match = &b;
+    }
+    return match ? game::live({match->p, match->serial, noun}) : nullptr;
+}
+
+// MSG_WOBJ snapshot payload after the kind byte. The kind specifies the optional fields.
+struct Snap {
+    net::Vec3 c{};
+    float r = 0;
+    double at = -100;
+    struct Obj {
+        net::Vec3 first; // position
+        uint32_t second; // state
+        uint32_t cls;    // class (kinds with `classes`)
+        net::Vec3 aux;   // (kinds with `aux`)
+    };
+    std::map<uint32_t, Obj> objs; // host id -> object
+};
+
+inline bool read_snapshot(net::Reader& r, double now, int max_count, bool classes, bool has_aux, Snap& out)
+{
+    net::Vec3 c{r.f32(), r.f32(), r.f32()};
+    float rad = r.f32();
+    uint8_t n = r.u8();
+    if (!r.ok() || n > max_count ||
+        !std::isfinite(c.x) || !std::isfinite(c.y) || !std::isfinite(c.z) ||
+        !std::isfinite(rad) || rad < 0 || rad > 5000.f) // (Space vehicles: the whole planet, 2500 m)
+        return false;
+    Snap s;
+    s.c = c;
+    s.r = rad;
+    s.at = now;
+    for (int i = 0; i < n; i++) {
+        uint32_t id = r.u32();
+        net::Vec3 p{r.f32(), r.f32(), r.f32()};
+        uint32_t st = r.u32();
+        uint32_t cls = classes ? r.u32() : 0;
+        net::Vec3 aux{};
+        if (has_aux)
+            aux = {r.f32(), r.f32(), r.f32()};
+        if (!r.ok())
+            return false;
+        // Reconciliation treats missing ids as removals. Never publish a partial census.
+        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) || p.x * p.x + p.y * p.y + p.z * p.z > 1e8f)
+            return false;
+        if (has_aux && (!std::isfinite(aux.x) || !std::isfinite(aux.y) || !std::isfinite(aux.z)))
+            return false;
+        s.objs[id] = {p, st, cls, aux};
+    }
+    out = std::move(s);
+    return true;
+}
+
+// Pending world changes. Only the outside-frame drain may resolve targets and apply them.
+constexpr uint32_t kGone = 0xFFFFFFFFu; // the state of an object the host's game no longer has
+
+constexpr uint32_t kBundleCarried = 0x100; // class bit: carried by a creature (else on the ground)
+inline float bundle_amt(uint32_t st)
+{
+    if (st == kGone)
+        return 0.f;
+    float a = 0.f;
+    memcpy(&a, &st, 4);
+    return (std::isfinite(a) && a >= 0.f && a <= 1000.f) ? a : 0.f;
+}
+
+struct DeferredOp {
+    enum class Type : uint8_t {
+        FruitEat,
+        FruitPlace,
+        TreeApply,
+        TreeAct,
+        FruitMake,
+        OrnApply,
+        HerdApply,
+        ToolApply,
+        ToolPlace,
+        ToolAct,
+        ToolMake,
+        ToolBuy,
+        BundleApply,
+        BundleAct,
+        BundleMake,
+        CultPlace,
+        CornPlace,
+        CornApply,
+        CornMake,
+        CitizenPlace,
+        SpaceCitizenPlace,
+    } type{};
+    uint32_t gen = 0;
+    uint32_t epoch = 0;
+    uint32_t mode = 0;
+    game::LiveRef ref{};
+    net::Vec3 pos{};
+    net::Vec3 aux{};
+    uint32_t a = 0;
+    uint32_t b = 0;
+    uint32_t c = 0;
+    uint8_t from = 0;
+};
+static constexpr size_t kMaxDeferredOps = 256;
+
+template<class ClassOf>
+inline void* bundle_target(const DeferredOp& op, ClassOf current_class)
+{
+    // The same live bundle can move between ground, hand and food mat while queued.
+    void* obj = game::live(op.ref);
+    return obj && current_class(obj) == op.a ? obj : nullptr;
+}
+
+inline void queue_op(std::deque<DeferredOp>& ops, const DeferredOp& op)
+{
+    for (auto& existing : ops) {
+        if (existing.type == op.type && existing.gen == op.gen && existing.epoch == op.epoch &&
+            existing.mode == op.mode) {
+            if (op.ref && existing.ref.p == op.ref.p && existing.ref.serial == op.ref.serial) {
+                // Guest actions are decreases, unlike authoritative BundleApply snapshots.
+                // Keep the lowest valid remainder, including a completed pickup.
+                if (op.type == DeferredOp::Type::BundleAct && existing.a == op.a && op.b != kGone) {
+                    float before = bundle_amt(existing.b), after = bundle_amt(op.b);
+                    if (existing.b == kGone || after <= 0.f || (before > 0.f && before <= after))
+                        return;
+                }
+                existing = op;
+                return;
+            }
+            if (!op.ref && net::dist(existing.pos, op.pos) < 0.25f && existing.a == op.a && existing.b == op.b &&
+                existing.from == op.from) {
+                existing = op;
+                return;
+            }
+        }
+    }
+    if (ops.size() >= kMaxDeferredOps)
+        ops.pop_front();
+    ops.push_back(op);
+}
 
 } // namespace wobj

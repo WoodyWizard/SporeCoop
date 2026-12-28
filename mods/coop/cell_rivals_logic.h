@@ -371,6 +371,12 @@ inline bool sanitize_fluid_viewbox(float& min_x, float& max_x, float& min_y, flo
 }
 
 // ---- Policy gates (11.3.1) ----
+inline bool active_for_stage(bool cell_configured, rivals::Stage current)
+{
+    // The campaign keeps Cell configured after graduation. Only its open stage owns progress.
+    return cell_configured && current == rivals::Stage::Cell;
+}
+
 inline bool can_pvp_damage(bool cell_rivals_active, bool war_between_pair, bool friendly_fire_on)
 {
     if (cell_rivals_active)
@@ -1103,6 +1109,30 @@ inline bool show_private_ui_fields(uint8_t viewer_id, uint8_t target_id, bool al
 }
 
 // ---- EARLY-03: Stable-keyed Creature DNA draft payout ledger (survives disconnect/rejoin until ACKed) ----
+struct DraftReward {
+    int32_t queued = 0;
+    int32_t paid = 0;
+    bool scheduled = false;
+
+    // Only the main-thread task may change the Creature wallet and send the receipt.
+    // The session owns this object for the entire lifetime of the callback.
+    template<class Host> void request(Host* host, void (*apply)(void*))
+    {
+        if (queued <= 0 || scheduled)
+            return;
+        scheduled = true;
+        host->run_outside_frame(apply, this);
+    }
+
+    int32_t take(bool ready)
+    {
+        // An editor can open between the request and the callback. Leave the award for a retry.
+        if (!std::exchange(scheduled, false) || !ready)
+            return 0;
+        return std::exchange(queued, 0);
+    }
+};
+
 struct DraftPayoutLedger {
     std::map<std::string, int32_t> by_key;
     // BUG-1829: only an exact receipt for this connection's delivery can credit the host's DNA wallet.
@@ -1277,12 +1307,40 @@ inline bool exact_restore_needs_food(const RestoreProgressMsg& rm, const Progres
     return false;
 }
 
-// Pass 2C #7: Only latch g_exact_restore_applied_world once food/diet/spent apply actually succeeded
+// Pass 2C #7: Only latch the guest world once food/diet/spent apply actually succeeded
 // (or was unneeded), so a transient `!avatar()` spawn/respawn frame leaves retries unlatched.
 inline bool should_latch_exact_restore_world(bool need_food, bool food_applied)
 {
     return !need_food || food_applied;
 }
+
+struct GuestRestore {
+    uint32_t applied_world = 0;
+
+    bool applied(uint32_t world) const { return world && applied_world == world; }
+
+    template<class Enqueue, class Food, class Finish>
+    void request(uint32_t world, bool need_food, Enqueue enqueue, Food food, Finish finish)
+    {
+        if (applied(world))
+            return;
+        // The food queue can be cleared on editor entry or warm resume. A cancelled step
+        // must leave the world unlatched so the host's next restore can still run.
+        auto commit = [this, world, need_food, food, finish] {
+            if (applied(world))
+                return;
+            const bool food_applied = need_food && food();
+            if (!should_latch_exact_restore_world(need_food, food_applied))
+                return;
+            applied_world = world;
+            finish();
+        };
+        if (need_food)
+            enqueue(commit);
+        else
+            commit();
+    }
+};
 
 // Pass 2C #8: Retail EP1 0x01483DD8 (Cell part slot) paired 1-to-1 with 0x01485FE8 (TranslateCellToCreature
 // 0x00E83910 gVerbTable Creature twin instance IDs, group 0x40626000).
@@ -1399,6 +1457,8 @@ struct CellCarryoverLedger {
     struct Delivery {
         std::string key;
         bool sent = false;
+        int32_t delta = 0;
+        bool shared_pool = false;
     };
     Delivery in_flight[rivals::kMaxPlayers];
 
@@ -1454,11 +1514,11 @@ struct CellCarryoverLedger {
         return true;
     }
 
-    void mark_sent(uint8_t pid, const std::string& key)
+    void mark_sent(uint8_t pid, const std::string& key, bool shared_pool = false)
     {
-        CellCarryoverMsg tmp{};
-        if (peek_delivery(pid, key, tmp))
-            in_flight[pid] = {key, true};
+        CellCarryoverMsg sent{};
+        if (peek_delivery(pid, key, sent))
+            in_flight[pid] = {key, true, sent.guest_leftover_dna - sent.host_leftover_dna, shared_pool};
     }
 
     void on_slot_disconnect(uint8_t pid)
@@ -1477,6 +1537,22 @@ struct CellCarryoverLedger {
         d = {};
         by_key.erase(key);
         return true;
+    }
+
+    // A zero adjustment is a valid receipt for a shared pool or equal balances.
+    std::optional<int32_t> receive_ack(uint8_t pid, const std::string& key, net::Reader& r)
+    {
+        int32_t reported = 0;
+        if (!rivals::valid_player(pid) || !read_cell_carryover_ack(r, reported))
+            return std::nullopt;
+        const auto& delivery = in_flight[pid];
+        // Older guests can echo the raw difference even for shared DNA. Neither form credits a shared pool.
+        if (reported != delivery.delta && !(delivery.shared_pool && reported == 0))
+            return std::nullopt;
+        const int32_t adjustment = delivery.shared_pool ? 0 : delivery.delta;
+        if (!ack(pid, key))
+            return std::nullopt;
+        return adjustment;
     }
 };
 

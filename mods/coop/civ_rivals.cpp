@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "call_guard.h"
+#include "civ_draft_logic.h"
 #include "civ_internal.h"
 #include "civ_wallet.h"
 #include "fixes.h"
@@ -304,7 +305,6 @@ struct AwaySpecPick { uint8_t from; int spec; };
 struct AwayDiploSpend { uint8_t from; float amount; };
 struct AwayCommAction { uint8_t from; CommActionMsg ca; };
 struct AwayInfCharge { uint8_t actor; float cost; };
-struct AwayDraftPick { uint8_t actor; uint32_t item_id; uint8_t kind; std::string label; };
 struct AwayNpcInf { rivals::InfluenceAction action; uint8_t actor; uint32_t npc_id; uint8_t rival_id; };
 static std::vector<AwayGift> g_away_gifts;
 static std::vector<AwayDiploGift> g_away_diplo_gifts;
@@ -312,7 +312,9 @@ static std::vector<AwaySpecPick> g_away_spec_picks;
 static std::vector<AwayDiploSpend> g_away_diplo_spends;
 static std::vector<AwayCommAction> g_away_comm_actions;
 static std::vector<AwayInfCharge> g_away_inf_charges;
-static std::vector<AwayDraftPick> g_away_draft_picks;
+static void host_apply_draft_pick(const HostDraftPick& pick);
+static void host_show_planet_won();
+static HostDraftQueue g_host_draft{host_apply_draft_pick, host_show_planet_won};
 static std::vector<AwayNpcInf> g_away_npc_infs;
 static bool g_away_drain_queued = false;
 static uint32_t g_away_drain_gen = 0;
@@ -347,7 +349,6 @@ static bool g_have_synced_rels = false;
 static bool g_race_ended = false;
 static bool g_draft_started = false;
 static bool g_transition_ready = false;
-static bool g_planet_won_shown = false;
 static uint8_t g_draft_winner = 255;
 static std::map<uint8_t, std::vector<uint32_t>> g_draft_applied_ids; // pid -> applied design_ids
 static creations::Key g_species_applied[kMaxPlayers]; // RTS-12: last applied Civ species key per player
@@ -471,12 +472,8 @@ static double g_last_buy_block_notice = -100.0; // BUG-2033: throttle invalid bu
 static bool g_in_global_sw_launch = false; // GD-36: suppress 0x05776D99 auto-war during Tier-3 global superweapon
 CALL_GUARD("civ_rivals.global_sw", g_in_global_sw_launch);
 static double g_last_together_comm_notice = -100.0;                                       // BUG-1781 (CIV-06)
-struct PendingDraftApply {
-    DraftApplyMsg msg{};
-    uint8_t winner = 255;
-    double queued_at = 0.0;
-};
-static std::vector<PendingDraftApply> g_pending_draft_applies; // BUG-1782 (CIV-08): deferred draft design resolution
+static bool guest_apply_draft(const DraftApplyMsg& m, uint8_t winner);
+static GuestDraftQueue g_pending_draft_applies(guest_apply_draft);
 static bool g_designs_dirty = true; // not a lab switch: dirty flag for periodic design sync
 static double g_last_design_sync = -100.0;
 // C4: deduplicate "<player> captured a city" feed toasts per (city, owner) for 15 s
@@ -2116,7 +2113,6 @@ static void reset_state(bool defer_native = false)
     g_race_ended = false;
     g_draft_started = false;
     g_transition_ready = false;
-    g_planet_won_shown = false;
     g_last_guest_rel_sync = -100.0;
     g_last_attack_block_notice = -100.0;
     g_last_synced_rels.fill(rivals::Relation::Neutral);
@@ -2179,7 +2175,7 @@ static void reset_state(bool defer_native = false)
     g_away_diplo_spends.clear();
     g_away_comm_actions.clear();
     g_away_inf_charges.clear();
-    g_away_draft_picks.clear();
+    g_host_draft.clear();
     g_away_npc_infs.clear();
     g_away_drain_queued = false;
     g_away_drain_gen++;
@@ -2221,10 +2217,9 @@ static void on_lifecycle_event(const lifecycle::Ctx& c)
             std::erase_if(g_away_diplo_spends, [pid](const AwayDiploSpend& x) { return x.from == pid; });
             std::erase_if(g_away_comm_actions, [pid](const AwayCommAction& x) { return x.from == pid; });
             std::erase_if(g_away_inf_charges, [pid](const AwayInfCharge& x) { return x.actor == pid; });
-            std::erase_if(g_away_draft_picks, [pid](const AwayDraftPick& x) { return x.actor == pid; });
+            g_host_draft.forget(pid);
             std::erase_if(g_away_npc_infs, [pid](const AwayNpcInf& x) { return x.actor == pid || x.rival_id == pid; });
-            std::erase_if(g_pending_draft_applies,
-                          [pid](const PendingDraftApply& x) { return x.msg.target_pid == pid; });
+            g_pending_draft_applies.forget(pid);
             for (auto it = g_npc_offer_cooldown.begin(); it != g_npc_offer_cooldown.end();)
                 it = (it->first.first == pid) ? g_npc_offer_cooldown.erase(it) : std::next(it);
             if (g_pending_race_winner == pid)
@@ -6100,50 +6095,7 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
         DraftApplyMsg dm;
         if (!read_draft_apply(r, dm) || dm.target_pid >= kMaxPlayers)
             return;
-        // BUG-2014: prefer wire winner_pid over local draft_state().winner in case winner disconnected mid-draft.
-        uint8_t winner = dm.winner_pid < kMaxPlayers ? dm.winner_pid : rivals::draft_state().winner;
-        auto try_apply = [](const DraftApplyMsg& m, uint8_t win) -> bool {
-            void* tc = civ_of_player(m.target_pid);
-            if (!tc || !a_CivSetDesign || !m.key[0])
-                return false;
-            bool is_bld = (m.design_id == 0x4E3F7777u || m.design_id == 0x47C10953u || m.design_id == 0x72C49181u ||
-                           m.design_id == 0x99E92F05u || m.key[1] == civ::kBuildingModelType);
-            creations::ModelKind mk = is_bld ? creations::kMkBuilding : creations::kMkVehicle;
-            creations::Key raw{m.key[0], m.key[1], m.key[2]};
-            creations::Key resolved{};
-            if (win >= 1 && win < kMaxPlayers) {
-                creations::Key sk = species::design(win, m.design_id);
-                if (!sk.instance && win == my_id())
-                    sk = species::own_design(m.design_id);
-                if (sk.instance && creations::key_known(sk))
-                    resolved = sk;
-            }
-            if (!resolved.instance) {
-                bool wait = false;
-                creations::Key hk = creations::host_design(raw, mk, &wait);
-                if (wait)
-                    return false;
-                if (hk.instance && creations::key_known(hk))
-                    resolved = hk;
-                else if (win >= 1 && creations::key_known(raw))
-                    resolved = raw;
-            }
-            if (!resolved.instance || !creations::key_known(resolved))
-                return false;
-            creations::Model em = creations::ensure_model(resolved, mk);
-            creations::Key final_k = em.key.instance ? em.key : resolved;
-            uint32_t k[3] = {final_k.instance, final_k.type, final_k.group};
-            record_and_apply_design(m.target_pid, tc, m.design_id, k);
-            g_draft_applied_ids[m.target_pid].push_back(m.design_id);
-            g_st.draft_applied++;
-            if (H && M)
-                H->log(M, SK_INFO,
-                       "civ_rivals: applied drafted design 0x%08X (raw %08X -> local %08X) to player %u (BUG-1641/1782)",
-                       (unsigned)m.design_id, (unsigned)m.key[0], (unsigned)k[0], (unsigned)m.target_pid);
-            return true;
-        };
-        if (!try_apply(dm, winner) && g_pending_draft_applies.size() < 32)
-            g_pending_draft_applies.push_back({dm, winner, now_s()});
+        g_pending_draft_applies.receive(dm, rivals::draft_state().winner, now_s());
         return;
     }
 }
@@ -6254,16 +6206,15 @@ static bool hook_buy_influence(uint8_t actor, int32_t price, int32_t /*gain*/)
     return true;
 }
 
-static void hook_draft_pick(uint8_t actor, uint32_t item_id, uint8_t kind, const std::string& label)
+static void hook_draft_pick(uint8_t actor, uint32_t item_id, uint8_t /*kind*/, const std::string& label)
 {
-    if (!is_host())
-        return;
-    if (!active()) {
-        // BUG-1681: queue Guest draft picks arriving while Host is in an Editor
-        if (host_civ_rivals_away() && g_away_draft_picks.size() < 32)
-            g_away_draft_picks.push_back({actor, item_id, kind, label});
-        return;
-    }
+    if (is_host() && (active() || host_civ_rivals_away()))
+        g_host_draft.receive({actor, item_id, label});
+}
+
+static void host_apply_draft_pick(const HostDraftPick& pick)
+{
+    const auto& [actor, item_id, label] = pick;
     uint32_t key[3] = {0, 0, 0};
     if (g_draft_winner < kMaxPlayers) {
         if (void* wc = civ_of_player(g_draft_winner); wc && civ::a_DesignKey) {
@@ -6291,11 +6242,8 @@ static void hook_draft_pick(uint8_t actor, uint32_t item_id, uint8_t kind, const
                (unsigned)item_id, (unsigned)key[0], (unsigned)actor);
 }
 
-static void host_try_show_planet_won()
+static void host_show_planet_won()
 {
-    if (!should_show_planet_won(g_transition_ready, rivals::draft_state().active, g_planet_won_shown))
-        return;
-    g_planet_won_shown = true;
     if (a_GameCivGet && a_GameCivShowWon) {
         if (void* gc = skg::cdecl_call<void*>(a_GameCivGet))
             thiscall<void>(a_GameCivShowWon, gc);
@@ -6332,10 +6280,10 @@ static void hook_stage_race_end(uint8_t winner)
     // R3: defer GameCiv_ShowPlanetWon until any active winner draft ends so the stage-end cinematic
     // does not collide with vote.cpp holding the Space Ship editor during the 60 s draft.
     g_transition_ready = true;
-    host_try_show_planet_won();
+    g_host_draft.tick(g_transition_ready, rivals::draft_state().active);
     if (H && M)
-        H->log(M, SK_INFO, "civ_rivals: stage race ended (winner=%u, draft_items=%u, transition_ready=1, shown=%d, BUG-1549)",
-               (unsigned)winner, (unsigned)items.size(), (int)g_planet_won_shown);
+        H->log(M, SK_INFO, "civ_rivals: stage race ended (winner=%u, draft_items=%u, transition_ready=1, planet_won_shown=%d, BUG-1549)",
+               (unsigned)winner, (unsigned)items.size(), (int)g_host_draft.shown);
 }
 
 static std::vector<rivals::UiRow> hook_extra_ui_rows()
@@ -6769,7 +6717,7 @@ static bool host_has_away_ops()
 {
     return !g_away_inf_charges.empty() || !g_away_diplo_spends.empty() || !g_away_diplo_gifts.empty() ||
            !g_away_gifts.empty() || !g_away_spec_picks.empty() || !g_away_comm_actions.empty() ||
-           !g_away_npc_infs.empty() || !g_away_draft_picks.empty() || g_pending_race_winner < kMaxPlayers;
+           !g_away_npc_infs.empty() || g_host_draft.needs_drain() || g_pending_race_winner < kMaxPlayers;
 }
 
 static void host_drain_away_ops()
@@ -6852,19 +6800,17 @@ static void host_drain_away_ops()
                 drained = true;
         }
     }
-    if (!g_away_draft_picks.empty()) {
-        auto q = std::move(g_away_draft_picks);
-        g_away_draft_picks.clear();
-        for (const auto& dp : q) {
-            hook_draft_pick(dp.actor, dp.item_id, dp.kind, dp.label);
-            drained = true;
-        }
-    }
     if (g_pending_race_winner < kMaxPlayers) {
         uint8_t w = g_pending_race_winner;
         g_pending_race_winner = 255;
         hook_stage_race_end(w);
         drained = true;
+    }
+    g_host_draft.tick(g_transition_ready, rivals::draft_state().active);
+    if (g_host_draft.needs_drain()) {
+        if (!g_host_draft.pending.empty())
+            g_assign_dirty = true;
+        g_host_draft.drain();
     }
     if (drained) {
         g_assign_dirty = true;
@@ -6876,83 +6822,50 @@ static void host_drain_away_ops()
 // BUG-1783 (CIV-09): defer heavy away-op mutations (comm/spec/draft/race winner) outside Present with epoch & planner guard.
 static void host_schedule_drain_away_ops()
 {
-    if (g_away_drain_queued || !active() || !is_host() || civ::planner_open() || !host_has_away_ops())
+    if (!H || !H->run_outside_frame || g_away_drain_queued || !active() || !is_host() ||
+        g_in_save || civ::planner_open() || !host_has_away_ops())
         return;
     uint32_t epoch = game::stage_epoch(modes::kCiv);
     uint32_t gen = g_away_drain_gen;
     auto do_drain = [epoch, gen]() {
-        if (gen == g_away_drain_gen)
-            g_away_drain_queued = false;
-        if (!is_host() || !active() || game::mode_id() != modes::kCiv ||
-            game::stage_epoch(modes::kCiv) != epoch || civ::planner_open())
+        if (gen != g_away_drain_gen)
+            return;
+        g_away_drain_queued = false;
+        if (!is_host() || !active() || g_in_save || game::stage_epoch(modes::kCiv) != epoch || civ::planner_open())
             return;
         host_drain_away_ops();
     };
-    if (H && H->run_outside_frame) {
-        g_away_drain_queued = true;
-        H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
-                             new std::function<void()>(std::move(do_drain)));
-    } else {
-        do_drain();
-    }
+    g_away_drain_queued = true;
+    H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
+                         new std::function<void()>(std::move(do_drain)));
 }
 
-static void guest_drain_pending_draft_applies(double now)
+static bool guest_apply_draft(const DraftApplyMsg& m, uint8_t winner)
 {
-    if (g_pending_draft_applies.empty() || !active() || !is_guest() || g_in_save || !a_CivSetDesign)
-        return;
-    for (auto it = g_pending_draft_applies.begin(); it != g_pending_draft_applies.end();) {
-        if (now - it->queued_at > 20.0) {
-            it = g_pending_draft_applies.erase(it);
-            continue;
-        }
-        const auto& m = it->msg;
-        uint8_t win = it->winner;
-        void* tc = civ_of_player(m.target_pid);
-        if (!tc || !m.key[0]) {
-            ++it;
-            continue;
-        }
-        bool is_bld = (m.design_id == 0x4E3F7777u || m.design_id == 0x47C10953u || m.design_id == 0x72C49181u ||
-                       m.design_id == 0x99E92F05u || m.key[1] == civ::kBuildingModelType);
-        creations::ModelKind mk = is_bld ? creations::kMkBuilding : creations::kMkVehicle;
-        creations::Key raw{m.key[0], m.key[1], m.key[2]};
-        creations::Key resolved{};
-        if (win >= 1 && win < kMaxPlayers) {
-            creations::Key sk = species::design(win, m.design_id);
-            if (!sk.instance && win == my_id())
-                sk = species::own_design(m.design_id);
-            if (sk.instance && creations::key_known(sk))
-                resolved = sk;
-        }
-        if (!resolved.instance) {
-            bool wait = false;
-            creations::Key hk = creations::host_design(raw, mk, &wait);
-            if (wait) {
-                ++it;
-                continue;
-            }
-            if (hk.instance && creations::key_known(hk))
-                resolved = hk;
-            else if (win >= 1 && creations::key_known(raw))
-                resolved = raw;
-        }
-        if (!resolved.instance || !creations::key_known(resolved)) {
-            ++it;
-            continue;
-        }
-        creations::Model em = creations::ensure_model(resolved, mk);
-        creations::Key final_k = em.key.instance ? em.key : resolved;
-        uint32_t k[3] = {final_k.instance, final_k.type, final_k.group};
-        record_and_apply_design(m.target_pid, tc, m.design_id, k);
-        g_draft_applied_ids[m.target_pid].push_back(m.design_id);
-        g_st.draft_applied++;
-        if (H && M)
-            H->log(M, SK_INFO,
-                   "civ_rivals: applied deferred drafted design 0x%08X (raw %08X -> local %08X) to player %u (BUG-1782)",
-                   (unsigned)m.design_id, (unsigned)m.key[0], (unsigned)k[0], (unsigned)m.target_pid);
-        it = g_pending_draft_applies.erase(it);
-    }
+    void* tc = civ_of_player(m.target_pid);
+    if (!tc || !a_CivSetDesign || !m.key[0])
+        return false;
+    bool is_bld = civlogic::is_civ_building_design(m.design_id) || m.key[1] == civ::kBuildingModelType;
+    creations::ModelKind mk = is_bld ? creations::kMkBuilding : creations::kMkVehicle;
+    creations::Key final_k = resolve_draft_model(
+        m, winner,
+        [](uint8_t win, uint32_t did) {
+            creations::Key sk = species::design(win, did);
+            return !sk.instance && win == my_id() ? species::own_design(did) : sk;
+        },
+        [mk](const creations::Key& raw, bool* wait) { return creations::host_design(raw, mk, wait); },
+        creations::key_known, [mk](const creations::Key& key) { return creations::ensure_model(key, mk).key; });
+    uint32_t k[3] = {final_k.instance, final_k.type, final_k.group};
+    if (!k[0])
+        return false;
+    record_and_apply_design(m.target_pid, tc, m.design_id, k);
+    g_draft_applied_ids[m.target_pid].push_back(m.design_id);
+    g_st.draft_applied++;
+    if (H && M)
+        H->log(M, SK_INFO,
+               "civ_rivals: applied drafted design 0x%08X (raw %08X -> local %08X) to player %u (BUG-1641/1782)",
+               (unsigned)m.design_id, (unsigned)m.key[0], (unsigned)k[0], (unsigned)m.target_pid);
+    return true;
 }
 
 void tick_any_stage(double /*now*/)
@@ -7013,14 +6926,14 @@ void tick(double now)
     g_in_civ_session = true;
     if (is_host()) {
         host_ensure_assignments(now);
-        host_schedule_drain_away_ops();
         host_sweep_trade_prompts(now);
         host_sync_guest_designs(now);
         host_sync_host_species(now);
         host_deliver_tribe_draft_payouts();
         host_sync_native_diplomacy(now);
         host_eval_stage_progress(now);
-        host_try_show_planet_won();
+        g_host_draft.tick(g_transition_ready, rivals::draft_state().active);
+        host_schedule_drain_away_ops();
         if (g_assign_dirty || now - g_last_assign_tx >= 2.0)
             host_broadcast_assign(now);
         if (g_npcrel_dirty || now - g_last_npcrel_tx >= 3.0)
@@ -7030,7 +6943,16 @@ void tick(double now)
         apply_guest_perspective();
         guest_sync_player_diplomacy(now);
         guest_sync_host_species(now);
-        guest_drain_pending_draft_applies(now);
+        // Neither a ready pick nor a retry may mount a DBPF or rebuild models in Present.
+        if (!g_pending_draft_applies.empty() && !g_in_save && a_CivSetDesign && H && H->run_outside_frame &&
+            g_pending_draft_applies.schedule(game::stage_epoch(modes::kCiv))) {
+            H->run_outside_frame([](void* generation) {
+                if ((uintptr_t)generation != g_away_drain_gen)
+                    return;
+                g_pending_draft_applies.drain(now_s(), game::stage_epoch(modes::kCiv),
+                                              active() && is_guest() && !g_in_save);
+            }, (void*)(uintptr_t)g_away_drain_gen);
+        }
     }
 }
 

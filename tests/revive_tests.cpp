@@ -19,6 +19,30 @@ using namespace revive;
 
 static bool near(float a, float b) { return std::fabs(a - b) < 0.01f; }
 
+// A one-slot noun list. The pool can reissue the same address with a different mID.
+static game::LiveRef listed;
+bool game::alive(const game::LiveRef& r)
+{
+    return r.p && listed.p == r.p && r.noun == listed.noun && r.serial == listed.serial;
+}
+
+static void knockout_identity()
+{
+    int slot, other;
+    listed = {&slot, 71, 0x18EB45Eu};
+    const game::LiveRef held = listed;
+    CHECK(knockout_target(held, &slot) == &slot);
+    CHECK(!knockout_target(held, &other));
+    CHECK(!knockout_target(held, nullptr));
+    listed = {};
+    CHECK(!knockout_target(held, &slot)); // destroyed before the next tick
+    listed = {&slot, 72, held.noun};
+    CHECK(!knockout_target(held, &slot)); // a late verdict must never kill a replacement avatar
+    CHECK(knockout_target(listed, &slot) == &slot);
+    listed = {&slot, 71, 0x18EBADCu};
+    CHECK(!knockout_target(held, &slot)); // even a matching serial cannot change the noun
+}
+
 static void catching()
 {
     HitIn in;
@@ -94,6 +118,26 @@ static void interrupted_knockouts()
     CHECK(!w.awaiting_retry(170) && !w.resume(1, "s:guest", 7, 170)); // Guest has already self-resolved.
     w.cancel();
     CHECK(!w.awaiting_retry(105) && !w.resume(1, "s:guest", 7, 105) && !begin_ok(w, 1));
+}
+
+static void interrupted_helpers()
+{
+    Watch helper{1, true, 10, -1, false, {"s:guest", 7, true}};
+    Watch victim{2, true, 11, -1, false};
+    CHECK(helper.pending());
+    helper.lose_state();
+    // The first fresh position reports the held 1 HP. Until K_DOWN resumes, that does not
+    // make the knocked-out player a standing helper or let the host save the world.
+    CHECK(helper.pending());
+    CHECK(step(victim, !helper.pending(), 14, kWindowS) == Step::Waiting);
+    CHECK(step(victim, !helper.pending(), 14 + kHoldS, kWindowS) == Step::Waiting);
+    CHECK(victim.near_since < 0);
+    CHECK(helper.resume(1, "s:guest", 7, 16));
+    CHECK(helper.pending());
+    helper.cancel();
+    CHECK(!helper.pending());
+    CHECK(step(victim, !helper.pending(), 17, kWindowS) == Step::Waiting);
+    CHECK(step(victim, !helper.pending(), 17 + kHoldS, kWindowS) == Step::Revived);
 }
 
 static void wipe()
@@ -251,6 +295,8 @@ int main()
 {
     downed_departures();
     interrupted_knockouts();
+    interrupted_helpers();
+    knockout_identity();
     catching();
     window_and_revive();
     wipe();

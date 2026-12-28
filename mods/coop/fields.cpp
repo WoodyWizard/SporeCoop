@@ -60,12 +60,12 @@ struct Want {
     bool applied = false;
     // the mirror's own value before the first apply: a switch turned off (a lab twin run, after the join
     // applied the host's) gives it back, so the off side is the mirror's own value as before the fix
-    void* own_obj = nullptr;
-    float own = 0;
+    Original own;
 };
 // guest: (kind << 24 | field << 16 | id) -> the host's value
 static std::map<uint32_t, Want> g_want;
 static double g_apply_at = 0;
+static PendingWrites g_writes;
 
 static uint32_t key(uint8_t kind, uint8_t field, uint16_t id) { return (uint32_t)kind << 24 | (uint32_t)field << 16 | id; }
 
@@ -176,6 +176,59 @@ static void host_tick(double now)
     }
 }
 
+// Re-resolve both sides after the frame. Engine setters can themselves unbind a mirror.
+static void apply_field(uint32_t key, const game::LiveRef& target)
+{
+    auto it = g_want.find(key);
+    if (it == g_want.end() || H->time_seconds() - it->second.t > kForget)
+        return;
+    uint8_t kid = key >> 24, fid = (key >> 16) & 0xFF;
+    uint16_t id = key & 0xFFFF;
+    const Kind* k = kind_of(kid);
+    const Field* f = k ? field_of(*k, fid) : nullptr;
+    if (!f || !kind_active(*k) || k->mirror(id) != target.p)
+        return;
+    Want& w = it->second;
+    void* obj = target.p;
+    if (!kind_on(*k)) {
+        if (w.own.matches(obj)) {
+            const float original = w.own.value;
+            w.own = {};
+            w.applied = false;
+            f->apply(obj, original);
+        }
+        return;
+    }
+    const float cur = f->read(obj);
+    const float wanted = w.v;
+    if (!fields_wire::differs(cur, wanted, f->tol))
+        return;
+    w.own.remember(target, cur);
+    if (w.applied)
+        g_stats[kid].reapplied++;
+    g_stats[kid].applied++;
+    w.applied = true;
+    f->apply(obj, wanted);
+    if (!game::alive(target))
+        return;
+    const float actual = f->read(obj);
+    if (fields_wire::differs(actual, wanted, f->tol)) {
+        Stats& st = g_stats[kid];
+        if (!st.differ && !st.reapplied)
+            H->log(M, SK_WARN, "fields: %s %u %s: applied %.3f, the game reads %.3f", k->name, id, f->name,
+                   wanted, actual);
+        st.differ++;
+    }
+}
+
+static void drain_fields(void* ticket)
+{
+    g_writes.drain(ticket, game::mode_id(), [](uint32_t key, const game::LiveRef& ref) {
+        if (is_guest() && !game::leaving_stage())
+            apply_field(key, ref);
+    });
+}
+
 static void guest_tick(double now)
 {
     if (now - g_apply_at < kApplyEvery)
@@ -198,39 +251,17 @@ static void guest_tick(double now)
             continue;
         }
         void* obj = k->mirror(id);
-        if (!kind_on(*k)) { // switched off: the mirror's own value again
-            if (obj && obj == it->second.own_obj) {
-                f->apply(obj, it->second.own);
-                it->second.own_obj = nullptr;
-                it->second.applied = false;
-            }
-            ++it;
-            continue;
-        }
-        if (!obj) {
+        bool write = false;
+        if (!kind_on(*k))
+            write = it->second.own.matches(obj);
+        else if (!obj)
             st.pending++;
-            ++it;
-            continue;
+        else {
+            st.checked++;
+            write = fields_wire::differs(f->read(obj), it->second.v, f->tol);
         }
-        st.checked++;
-        float cur = f->read(obj);
-        if (fields_wire::differs(cur, it->second.v, f->tol)) {
-            if (obj != it->second.own_obj) { // a new mirror object: remember its own value
-                it->second.own_obj = obj;
-                it->second.own = cur;
-            }
-            f->apply(obj, it->second.v);
-            if (it->second.applied)
-                st.reapplied++; // the game (or a module) changed the mirror's value again
-            st.applied++;
-            it->second.applied = true;
-            if (fields_wire::differs(f->read(obj), it->second.v, f->tol)) {
-                if (!st.differ && !st.reapplied)
-                    H->log(M, SK_WARN, "fields: %s %u %s: applied %.3f, the game reads %.3f", k->name, id, f->name,
-                           it->second.v, f->read(obj));
-                st.differ++;
-            }
-        }
+        if (write)
+            g_writes.request(it->first, game::live_ref(obj), game::mode_id(), H->run_outside_frame, drain_fields);
         ++it;
     }
 }
@@ -287,6 +318,7 @@ void forget_id(uint8_t kind, uint16_t id)
 
 void on_world_change()
 {
+    g_writes.clear();
     g_want.clear();
     g_sent.clear();
 }
@@ -295,6 +327,7 @@ LIFECYCLE_HOOK("fields.world", lifecycle::kWorldChange, -86, [](const lifecycle:
 
 void on_session_end()
 {
+    g_writes.clear();
     g_want.clear();
     g_sent.clear();
 }

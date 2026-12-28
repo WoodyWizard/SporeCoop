@@ -9,6 +9,7 @@
 #include "party_difficulty.h"
 #undef PARTY_DIFFICULTY_PURE_HELPERS_ONLY
 #include "settings_core.h"
+#include "modes.h"
 
 static int g_fail = 0;
 #define CHECK(c)                                                  \
@@ -190,8 +191,64 @@ static void scenario_difficulty()
     CHECK(scenario_percent(k300, 2, false) == 300);
 }
 
+static void test_forget_puppets()
+{
+    static int released;
+    modes::Adapter a{};
+    a.despawn = [](void*) { ++released; };
+    int marker;
+    for (uint32_t mode : {modes::kTribe, modes::kCiv, modes::kCreature, modes::kCell, modes::kScenario, modes::kSpace}) {
+        a.mode = mode;
+        const modes::Adapter* adapter = &a;
+        void* puppet = &marker;
+        int before = released;
+        modes::forget_puppet(adapter, puppet);
+        modes::forget_puppet(adapter, puppet);
+        CHECK(!puppet && !adapter);
+        CHECK(released == before + (mode == modes::kTribe || mode == modes::kCiv));
+    }
+}
+
+static void test_puppet_spawns()
+{
+    static modes::PuppetSpawns spawns;
+    static void (*task)(void*);
+    static int posts, created;
+    static float last_x;
+    auto post = [](void (*fn)(void*), void*) { task = fn; ++posts; };
+    auto drain = [](void*) {
+        for (auto& [id, req] : spawns.take()) {
+            CHECK(req.current(modes::kCreature, 9, 4, 2));
+            CHECK(!req.current(modes::kCell, 9, 4, 2));
+            CHECK(!req.current(modes::kCreature, 8, 4, 2));
+            CHECK(!req.current(modes::kCreature, 9, 5, 2));
+            CHECK(!req.current(modes::kCreature, 9, 4, 3));
+            ++created;
+            last_x = req.pose.pos.x;
+        }
+    };
+    modes::PuppetSpawn req{{}, modes::kCreature, 9, 4, 2};
+    spawns.request(1, req, post, drain);
+    req.pose.pos.x = 6.f;
+    spawns.request(1, req, post, drain);
+    spawns.request(2, req, post, drain);
+    CHECK(created == 0 && posts == 1 && task);
+    spawns.cancel(2);
+    CHECK(spawns.size() == 1 && spawns.count(1));
+    if (task)
+        task(nullptr);
+    CHECK(created == 1 && last_x == 6.f && spawns.size() == 0);
+    spawns.request(1, req, post, drain);
+    spawns.clear();
+    if (task)
+        task(nullptr);
+    CHECK(created == 1);
+}
+
 int main()
 {
+    test_puppet_spawns();
+    test_forget_puppets();
     percents();
     scaling();
     kills();

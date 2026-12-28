@@ -141,45 +141,9 @@ struct Kind {
 };
 // Audit #319 #5: defer ALL synchronous noun/Havok/model/layout mutations out of D3D9 Present() onto
 // H->run_outside_frame with LiveRef / serial / world_epoch / mode validation.
-struct DeferredOp {
-    enum class Type : uint8_t {
-        FruitEat,
-        FruitPlace,
-        TreeApply,
-        TreeAct,
-        FruitMake,
-        OrnApply,
-        HerdApply,
-        ToolApply,
-        ToolPlace,
-        ToolAct,
-        ToolMake,
-        ToolBuy,
-        BundleApply,
-        BundleAct,
-        BundleMake,
-        CultPlace,
-        CornPlace,
-        CornApply,
-        CornMake,
-        CitizenPlace,
-        SpaceCitizenPlace,
-    } type{};
-    uint32_t gen = 0;
-    uint32_t epoch = 0;
-    uint32_t mode = 0;
-    game::LiveRef ref{};
-    net::Vec3 pos{};
-    net::Vec3 aux{};
-    uint32_t a = 0;
-    uint32_t b = 0;
-    uint32_t c = 0;
-    uint8_t from = 0;
-};
 static std::deque<DeferredOp> g_ops;
 static uint32_t g_op_gen = 0;
 static bool g_ops_queued = false;
-static constexpr size_t kMaxDeferredOps = 256;
 static void drain_ops_task(void*);
 
 static void enqueue_op(DeferredOp op)
@@ -189,23 +153,7 @@ static void enqueue_op(DeferredOp op)
     op.gen = g_op_gen;
     op.epoch = game::world_epoch();
     op.mode = game::mode_id();
-    for (auto& existing : g_ops) {
-        if (existing.type == op.type && existing.gen == op.gen && existing.epoch == op.epoch &&
-            existing.mode == op.mode) {
-            if (op.ref && existing.ref.p == op.ref.p && existing.ref.serial == op.ref.serial) {
-                existing = op;
-                return;
-            }
-            if (!op.ref && net::dist(existing.pos, op.pos) < 0.25f && existing.a == op.a && existing.b == op.b &&
-                existing.from == op.from) {
-                existing = op;
-                return;
-            }
-        }
-    }
-    if (g_ops.size() >= kMaxDeferredOps)
-        g_ops.pop_front();
-    g_ops.push_back(op);
+    queue_op(g_ops, op);
     if (!g_ops_queued) {
         g_ops_queued = true;
         H->run_outside_frame(drain_ops_task, nullptr);
@@ -224,8 +172,6 @@ static bool kind_in_stage(const Kind& K, uint8_t sb)
         return false;
     return wobj_corn::stage_active(K.stages, K.extra_stages, K.extra_stages_fix && *K.extra_stages_fix, sb);
 }
-constexpr uint32_t kGone = 0xFFFFFFFFu; // the state of an object the host's game no longer has
-
 static void collect_noun(uint32_t noun, Items& out, uint32_t (*read)(void*), bool (*take)(void*) = nullptr,
                          uint32_t (*cls)(void*) = nullptr)
 {
@@ -1226,7 +1172,6 @@ static void tool_buy(uint8_t from, const net::Vec3& pos, uint32_t st)
 // the creature (the nearest one within 4 m of the host's carrier), a guest's own ground bundle the host has not is
 // removed (RemoveBundles of the bundle) and one a guest's member took is taken on the host too.
 constexpr uint32_t kBundleNoun = 0x018C431C;
-constexpr uint32_t kBundleCarried = 0x100; // class bit: carried by a creature (else on the ground)
 static uintptr_t a_BundleMgrGet, a_CreateBundles, a_RemoveBundles;
 static uint8_t* bundle_mgr() { return a_BundleMgrGet ? cdecl_call<uint8_t*>(a_BundleMgrGet) : nullptr; }
 static void* ground_container()
@@ -1322,6 +1267,18 @@ const char* bundle_holder(void* b, void** carrier)
     }
     return "held";
 }
+// CORRECTION (2026-12-28, astra/early-tribeciv): the unverified dev-derived cGameBundle
+// layout in spore-decomp differs from retail. EP1 RemoveBundles reads +0x128/+0x134
+// (0xAC7CDC/0xAC7CC9), CreateBundles compares the type at +0x12C (0xAC7AB2).
+static uint32_t current_bundle_class(void* b)
+{
+    void* carrier;
+    const char* holder = bundle_holder(b, &carrier);
+    if (!carrier && strcmp(holder, "ground") != 0)
+        return kGone;
+    return (field<uint32_t>(b, 0x12C) & 0xFF) | (carrier ? kBundleCarried : 0);
+}
+
 static uint32_t g_bundles_made, g_bundles_carried, g_bundles_removed;
 static void bundle_remove(void* b)
 {
@@ -1347,14 +1304,6 @@ static uint32_t g_bundles_left_alone;
 static bool carried_left_alone(uint32_t cls)
 {
     return g_bundle_civ_fix && (cls & kBundleCarried) && game::mode_id() != modes::kTribe;
-}
-static float bundle_amt(uint32_t st)
-{
-    if (st == kGone)
-        return 0.f;
-    float a = 0.f;
-    memcpy(&a, &st, 4);
-    return (std::isfinite(a) && a >= 0.f && a <= 1000.f) ? a : 0.f;
 }
 // BUG-1682 (#5): sync partial food-bundle amount changes bidirectionally, not only full kGone removal.
 static bool bundle_behind(uint32_t local, uint32_t host)
@@ -1807,11 +1756,11 @@ static void drain_ops_task(void*)
             tool_buy_now(op.from, op.pos, op.a);
             break;
         case DeferredOp::Type::BundleApply:
-            if (void* o = game::live(op.ref))
+            if (void* o = bundle_target(op, current_bundle_class))
                 bundle_apply_now(o, op.a, op.b);
             break;
         case DeferredOp::Type::BundleAct:
-            if (void* o = game::live(op.ref))
+            if (void* o = bundle_target(op, current_bundle_class))
                 bundle_act_now(o, op.a, op.b);
             break;
         case DeferredOp::Type::BundleMake:
@@ -2365,18 +2314,6 @@ struct Bind {               // guest: a host object and this game's copy of it
     net::Vec3 host_vel{};
     Follow fol;
 };
-struct Snap {
-    net::Vec3 c{};
-    float r = 0;
-    double at = -100;
-    struct Obj {
-        net::Vec3 first; // position
-        uint32_t second; // state
-        uint32_t cls;    // class (kinds with `classes`)
-        net::Vec3 aux;   // (kinds with `aux`)
-    };
-    std::map<uint32_t, Obj> objs; // host id -> object
-};
 struct GuestKind {
     std::map<uint32_t, Bind> binds;                   // host id -> copy
     std::map<uint32_t, std::pair<double, int>> made;  // host id -> (last make, tries): K.make at most every 3 s, 3 times
@@ -2854,33 +2791,11 @@ static void guest_tick(double now)
 static void on_snap(net::Reader& r, double now)
 {
     uint8_t k = r.u8();
-    net::Vec3 c{r.f32(), r.f32(), r.f32()};
-    float rad = r.f32();
-    uint8_t n = r.u8();
-    if (!r.ok() || k >= kKinds || n > g_kinds[k].max ||
-        !std::isfinite(c.x) || !std::isfinite(c.y) || !std::isfinite(c.z) ||
-        !std::isfinite(rad) || rad < 0 || rad > 5000.f) // (Space vehicles: the whole planet, 2500 m)
+    if (!r.ok() || k >= kKinds)
         return;
     Snap s;
-    s.c = c;
-    s.r = rad;
-    s.at = now;
-    for (int i = 0; i < n; i++) {
-        uint32_t id = r.u32();
-        net::Vec3 p{r.f32(), r.f32(), r.f32()};
-        uint32_t st = r.u32();
-        uint32_t cls = k < kKinds && g_kinds[k].classes ? r.u32() : 0;
-        net::Vec3 aux{};
-        if (k < kKinds && g_kinds[k].aux)
-            aux = {r.f32(), r.f32(), r.f32()};
-        if (!r.ok())
-            return;
-        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) || p.x * p.x + p.y * p.y + p.z * p.z > 1e8f)
-            continue;
-        if (k < kKinds && g_kinds[k].aux && (!std::isfinite(aux.x) || !std::isfinite(aux.y) || !std::isfinite(aux.z)))
-            continue;
-        s.objs[id] = {p, st, cls, aux};
-    }
+    if (!read_snapshot(r, now, g_kinds[k].max, g_kinds[k].classes, g_kinds[k].aux, s))
+        return;
     Kind& K = g_kinds[k];
     if (!kind_on(K) || !kind_in_stage(K, stage_bit()) || (C.host_away && C.host_away()) || g_epoch != game::world_epoch())
         return;
@@ -3382,68 +3297,19 @@ static int c_wobj(void*, int argc, const char* const* argv, SkOut* out)
 // ---------------------------------------------------------------- fields kind civ_citizen (BUG-0475's Civ half)
 // The fields engine's ids are u16: a citizen's id is the low half of the host's object serial (a second
 // citizen with the same low half is left out on the host: rare, 1 in ~65000 per pair)
-static int citizen_kind() { return kind_of_name("citizen"); }
 static const fields::Field kCitizenFields[] = {fields::kScale};
-static void citizen_each(void (*cb)(uint16_t, void*, void*), void* u)
-{
-    Items all;
-    citizen_collect(all);
-    std::set<uint16_t> seen;
-    for (auto& it : all)
-        if (seen.insert((uint16_t)(it.id & 0xFFFF)).second)
-            cb((uint16_t)(it.id & 0xFFFF), it.p, u);
-}
-// guest: the bound copy of the host's citizen `id`, only when it is still a live citizen of this frame's list
-static uint64_t g_cit_live_frame = ~0ull;
-static std::set<void*> g_cit_live;
-static void* citizen_mirror(uint16_t id)
-{
-    int k = citizen_kind();
-    if (k < 0 || !kind_on(g_kinds[k]))
-        return nullptr;
-    for (auto& [hid, b] : g_g[k].binds) {
-        if ((uint16_t)(hid & 0xFFFF) != id)
-            continue;
-        if (H->frame_index() != g_cit_live_frame) {
-            g_cit_live_frame = H->frame_index();
-            g_cit_live.clear();
-            Items all;
-            citizen_collect(all);
-            for (auto& it : all)
-                g_cit_live.insert(it.p);
-        }
-        return g_cit_live.count(b.p) && game::object_serial(b.p) == b.serial ? b.p : nullptr;
-    }
-    return nullptr;
-}
-
-// ---------------------------------------------------------------- fields kinds space_citizen / space_vehicle (BUG-0490)
-// The same shape as civ_citizen: ids are the low half of the host's serial, the guest's mirror is its bound copy.
 static bool g_space_scale_fix = true;
 COOP_FIX("space.planet_scale", "BUG-0490", g_space_scale_fix, "space: a guest's bound colony citizen or vehicle gets the host's size");
-struct LiveSet {
-    uint64_t frame = ~0ull;
-    std::set<void*> live;
-};
-static void* bound_mirror(const char* kind, uint16_t id, LiveSet& ls)
+
+static void* bound_mirror(const char* kind, uint16_t id, uint32_t noun)
 {
     int k = kind_of_name(kind);
     if (k < 0 || !kind_on(g_kinds[k]))
         return nullptr;
-    for (auto& [hid, b] : g_g[k].binds) {
-        if ((uint16_t)(hid & 0xFFFF) != id)
-            continue;
-        if (H->frame_index() != ls.frame) {
-            ls.frame = H->frame_index();
-            ls.live.clear();
-            Items all;
-            g_kinds[k].collect(all);
-            for (auto& it : all)
-                ls.live.insert(it.p);
-        }
-        return ls.live.count(b.p) && game::object_serial(b.p) == b.serial ? b.p : nullptr;
-    }
-    return nullptr;
+    // Match collect_noun's eligibility without retaining a second cache past DestroyInstance.
+    void* obj = bound_field(g_g[k].binds, id, noun);
+    net::Vec3 pos;
+    return obj && (noun != kVehicleNoun || veh_take(obj)) && game::object_position(obj, pos) ? obj : nullptr;
 }
 static void each_of(void (*collect)(Items&), void (*cb)(uint16_t, void*, void*), void* u)
 {
@@ -3454,11 +3320,11 @@ static void each_of(void (*collect)(Items&), void (*cb)(uint16_t, void*, void*),
         if (seen.insert((uint16_t)(it.id & 0xFFFF)).second)
             cb((uint16_t)(it.id & 0xFFFF), it.p, u);
 }
-static LiveSet g_sc_live, g_sv_live;
-static void space_citizen_each(void (*cb)(uint16_t, void*, void*), void* u) { each_of(citizen_collect, cb, u); }
+static void citizen_each(void (*cb)(uint16_t, void*, void*), void* u) { each_of(citizen_collect, cb, u); }
 static void space_vehicle_each(void (*cb)(uint16_t, void*, void*), void* u) { each_of(space_vehicle_collect, cb, u); }
-static void* space_citizen_mirror(uint16_t id) { return bound_mirror("space_citizen", id, g_sc_live); }
-static void* space_vehicle_mirror(uint16_t id) { return bound_mirror("space_vehicle", id, g_sv_live); }
+static void* citizen_mirror(uint16_t id) { return bound_mirror("citizen", id, kCitizenNoun); }
+static void* space_citizen_mirror(uint16_t id) { return bound_mirror("space_citizen", id, kCitizenNoun); }
+static void* space_vehicle_mirror(uint16_t id) { return bound_mirror("space_vehicle", id, kVehicleNoun); }
 static bool space_planet_active() { return stage_bit() == kStSpace; }
 
 void init(const SkHost* host, SkMod* mod, const Ctx& ctx)
@@ -3494,7 +3360,7 @@ void init(const SkHost* host, SkMod* mod, const Ctx& ctx)
         }
     fields::add_kind({fields::K_CIV_CITIZEN, "civ_citizen", nullptr, kCitizenFields, 1, citizen_each, citizen_mirror,
                       [] { return game::mode_id() == modes::kCiv; }});
-    fields::add_kind({fields::K_SPACE_CITIZEN, "space_citizen", &g_space_scale_fix, kCitizenFields, 1, space_citizen_each,
+    fields::add_kind({fields::K_SPACE_CITIZEN, "space_citizen", &g_space_scale_fix, kCitizenFields, 1, citizen_each,
                       space_citizen_mirror, space_planet_active});
     fields::add_kind({fields::K_SPACE_VEHICLE, "space_vehicle", &g_space_scale_fix, kCitizenFields, 1, space_vehicle_each,
                       space_vehicle_mirror, space_planet_active});

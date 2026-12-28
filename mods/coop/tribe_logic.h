@@ -529,14 +529,21 @@ inline ThemeEnd theme_end(bool fix, bool in_tribe, bool session_end)
     return in_tribe ? ThemeEnd::Stop : ThemeEnd::Later;
 }
 
-// BUG-1522 (`coop.fix tribe.save_took_listed`): a member a guest's save took out of a tribe's member or selectable
-// vector (BUG-0470) goes back at the save's end only while that tribe is still one of the world's, the citizen is
-// still in the game's list as the same object (its serial) and the vector does not have it already. The save's end
-// runs on the next frame, after that frame's network receive: the host's state may have removed the member meanwhile.
-// Off: every taken entry back (0.7.16.1)
-inline bool took_goes_back(bool fix, bool tribe_listed, bool citizen_listed, bool same_serial, bool in_vector)
+// BUG-1522: one stripped slot in a tribe's member/selectable list or a domestic herd.
+// A selectable slot points to the spatial subobject, so retain the member's identity separately.
+template <class Ref>
+struct StrippedMember {
+    Ref owner;
+    Ref member;
+    uintptr_t off;
+    void* slot;
+};
+
+template <class Ref, class Alive, class Contains>
+bool took_goes_back(bool fix, const StrippedMember<Ref>& entry, Alive alive, Contains contains)
 {
-    return !fix || (tribe_listed && citizen_listed && same_serial && !in_vector);
+    // Check both identities before reading a vector in a possibly recycled tribe or herd.
+    return !fix || (alive(entry.owner) && alive(entry.member) && !contains(entry.owner.p, entry.off, entry.slot));
 }
 
 // ---------------- WP-F1 (0.7.99): BUG-1347 & BUG-1458 ----------------

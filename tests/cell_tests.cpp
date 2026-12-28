@@ -475,6 +475,56 @@ static void audit_0717()
 }
 
 // BUG-1477 (lineage_cells_logic.h): players' old cells as wild species
+static void lineage_registration()
+{
+    static lineage::Registrations queue;
+    static unsigned callbacks;
+    struct Host {
+        void (*task)(void*) = nullptr;
+        void* arg = nullptr;
+        int requests = 0;
+        void run_outside_frame(void (*fn)(void*), void* user)
+        {
+            ++requests;
+            task = fn;
+            arg = user;
+        }
+    } host;
+    auto drain = [](void* arg) {
+        if (queue.begin(arg)) {
+            ++callbacks;
+            queue.pending.clear();
+        }
+    };
+    queue.request(&host, true, drain); // Own cells.
+    CHECK(callbacks == 0 && host.requests == 1);
+    CHECK(queue.add(1, 123, {1}) && queue.add(1, 123, {1}) && queue.add(2, 234, {2}));
+    queue.request(&host, false, drain); // Received cells.
+    CHECK(callbacks == 0 && host.requests == 1 && queue.pending.size() == 2);
+    queue.withdraw(1, 123);
+    CHECK(queue.pending.size() == 1 && queue.pending.front().owner == 2);
+    if (host.task)
+        host.task(host.arg);
+    CHECK(callbacks == 1 && queue.pending.empty());
+    queue.request(&host, false, drain);
+    CHECK(host.requests == 1);
+    CHECK(queue.add(2, 123, {3}));
+    queue.request(&host, false, drain);
+    void* old_session = host.arg;
+    queue.reset();
+    CHECK(queue.add(2, 345, {4}));
+    queue.request(&host, false, drain);
+    drain(old_session);
+    CHECK(callbacks == 1 && queue.scheduled && queue.pending.size() == 1);
+    drain(host.arg);
+    CHECK(callbacks == 2 && queue.pending.empty());
+    for (unsigned i = 0; i < lineage::kMaxPool; ++i)
+        CHECK(queue.add(1, i + 1, {5}));
+    CHECK(!queue.add(2, 100, {6}));
+    queue.withdraw(1, 0);
+    CHECK(queue.pending.empty());
+}
+
 static void lineage_rules()
 {
     using namespace lineage;
@@ -655,11 +705,23 @@ static void friendly_fire()
     CHECK(route_pvp_hit(true, false, 1, 2, false) == PvpRoute::Refuse);
 }
 
+static void resource_kinds()
+{
+    const char* names[] = {"other", "rock", "meat", "plant", "bubble", "poison", "part", "nanite"};
+    for (int type = 0; type < 8; ++type)
+        CHECK(!strcmp(resource_kind(type, 0), names[type]));
+    CHECK(!strcmp(resource_kind(2, 1), "creature"));
+    CHECK(!strcmp(resource_kind(2, -1), "creature"));
+    CHECK(!strcmp(resource_kind(3, 1), "plant"));
+    CHECK(!strcmp(resource_kind(8, 1), "other"));
+}
+
 int main(int argc, char** argv)
 {
     for (int i = 1; i < argc; i++)
         if (!strcmp(argv[i], "--old-trim"))
             g_meals_trim = false; // the 0.7.3.0 code: meals_old_host must fail
+    resource_kinds();
     slots();
     spawn_slot();
     player_spawn_slots();
@@ -678,6 +740,7 @@ int main(int argc, char** argv)
     own_cell_follow();
     audit_0717();
     lineage_rules();
+    lineage_registration();
     solo_refill();
     mirror_rot_smooth();
     dna_nonneg();

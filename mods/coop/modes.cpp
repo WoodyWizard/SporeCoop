@@ -1,4 +1,5 @@
 #include "modes.h"
+#include "driver.h"
 #include "mouse.h"
 
 #include <windows.h>

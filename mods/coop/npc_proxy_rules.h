@@ -19,6 +19,43 @@
 
 namespace npc_rules {
 
+template <typename Entry, typename Resolve, typename Destroyed>
+void* field_mirror(const Entry* it, Resolve resolve, Destroyed destroyed)
+{
+    // Even the destroyed byte belongs to the old object until the serial has been checked.
+    void* c = it ? resolve(*it) : nullptr;
+    return c && !destroyed(c) ? c : nullptr;
+}
+
+// One extra pass only when a sampled proxy needs a body. No registry entry or pose
+// survives a frame boundary here. The second pass samples the current entries again.
+class SpawnPass {
+    using Task = void (*)(void*);
+    uintptr_t ticket = 0;
+    uint32_t mode = 0, stage = 0, world = 0;
+
+public:
+    bool pending = false;
+    void clear() { pending = false; }
+    void request(uint32_t m, uint32_t s, uint32_t w, void (*post)(Task, void*), Task task)
+    {
+        if (pending)
+            return;
+        pending = true;
+        mode = m;
+        stage = s;
+        world = w;
+        post(task, reinterpret_cast<void*>(++ticket));
+    }
+    bool begin(void* scheduled, uint32_t m, uint32_t s, uint32_t w)
+    {
+        if (!pending || reinterpret_cast<uintptr_t>(scheduled) != ticket)
+            return false;
+        pending = false;
+        return mode == m && stage == s && world == w;
+    }
+};
+
 constexpr double kStaleAfter = 5.0;  // s without a state of its own: the host does not talk about it any more
 constexpr double kStatesFlow = 0.5;  // s since the last complete state batch: the host sends states now
 constexpr double kThaw = 5.0;        // s after the states flow again in which nothing is stale yet (BUG-0611)

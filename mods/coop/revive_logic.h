@@ -27,6 +27,7 @@
 #include <string>
 #include <vector>
 
+#include "game.h"
 #include "net/buffer.h"
 #include "net/compat.h"
 
@@ -145,6 +146,12 @@ inline bool helper_allowed(uint8_t helper, uint8_t victim, bool war, double now,
     return true;
 }
 
+// The avatar still belongs to this knockout, both during the hold and when a verdict arrives.
+inline void* knockout_target(const game::LiveRef& held, void* avatar)
+{
+    return held.p == avatar ? game::live(held) : nullptr;
+}
+
 // ---- one knockout, as the host watches it
 // The transport removes the peer before firing the leave callback. Capture the identity while it is live.
 struct GuestAccount {
@@ -161,6 +168,9 @@ struct Watch {
     bool gave_up = false;   // its player gave up (hold G, coop.revive giveup) or its game killed it another way
     GuestAccount guest{};
     bool interrupted = false;
+
+    // A state gap hides the line, but the guest is still down until a verdict or cancellation.
+    bool pending() const { return active || interrupted; }
 
     // BUG-1924: a stale or missing position ends proximity credit only. A retry of this knockout
     // may resume the original timer until the guest's own fallback deadline.

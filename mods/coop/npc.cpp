@@ -42,6 +42,7 @@
 #include "net/validate.h"
 #include "npc_ids.h"
 #include "npc_logic.h"
+#include "npc_removals.h"
 #include "npc_proxy_rules.h"
 #include "own_world.h"
 #include "mirror_registry.h"
@@ -406,7 +407,12 @@ std::map<uint64_t, void*> g_local_herds;
 static std::unordered_map<void*, uint32_t> g_herd_serial; // BUG-0843: herd -> its cGameData::mID when cached
 static uint32_t g_proxies_in_nest = 0;
 static uint64_t herd_key(const game::Key& k) { return ((uint64_t)k.group << 32) | k.instance; }
-static std::vector<void*> g_kill;          // local NPCs to remove (guest)
+static std::vector<game::LiveRef> g_kill; // NPCs collected by the game's Update hook (guest)
+static npc_rules::RemovalQueue g_local_removals, g_stray_removals;
+LIFECYCLE_STATE("npc.removals", lifecycle::kSession | lifecycle::kWorld, nullptr, [] {
+    g_local_removals.clear();
+    g_stray_removals.clear();
+}, []() -> size_t { return g_local_removals.size() + g_stray_removals.size(); });
 static uint32_t g_proxy_lost = 0;
 static double g_last_states_rx = -100; // guest: the last NPC state batch from the host
 // BUG-0611: a proxy is stale after 5 s without its state only while the host sends states. After a time
@@ -497,6 +503,13 @@ static uintptr_t a_StartFx2, a_StopFx;
 
 static bool g_guest_custom_species = false; // BUG-1849: cached once per frame for update_filter & remove_saved_strays
 
+static bool protected_mate(void* c)
+{
+    return (creature_rivals::active() || g_guest_custom_species) &&
+           (c == drama::mate() ||
+            (skg::readable((const uint8_t*)c + 0xB58, 4) && (*(const uint32_t*)((const uint8_t*)c + 0xB58) & 0x10u)));
+}
+
 static bool update_filter(void* c)
 {
     if (!g_enabled || !is_guest() || !npc_stage())
@@ -506,9 +519,7 @@ static bool update_filter(void* c)
     // BUG-1604 / BUG-1849: keep the guest's active Mate (picked or spawned locally by cDramaManager,
     // +0xB58 & 0x10) alive in Creature Rivals AND in Creature Together when the guest plays a custom
     // species (whose species does not match host's family proxies at the nest).
-    if ((creature_rivals::active() || g_guest_custom_species) &&
-        (c == drama::mate() ||
-         (skg::readable((const uint8_t*)c + 0xB58, 4) && ((*(const uint32_t*)((const uint8_t*)c + 0xB58) & 0x10u) != 0))))
+    if (protected_mate(c))
         return true;
     // the host left the world: the guest plays on alone with its own NPCs; BUG-0412: the host is not here yet
     // (D3: npc_proxy_rules.h; host_here is asked only when the host is not away and nothing is mirrored)
@@ -522,7 +533,8 @@ static bool update_filter(void* c)
                 g_herd_serial[h] = game::object_serial(h);
             slot = h;
         }
-    g_kill.push_back(c); // a local NPC: the host owns NPCs
+    // The hook receives a live creature. Keep the hot path O(1) and check the noun list on removal.
+    g_kill.push_back({c, game::object_serial(c), kCreatureNoun});
     return false;
 }
 
@@ -2733,10 +2745,7 @@ static void npc_each(void (*cb)(uint16_t, void*, void*), void* u)
 // handler_c() declared in npc_internal.h.
 static void* npc_mirror(uint16_t id)
 {
-    auto it = px_find(id);
-    if (it == nullptr || !it->ref.p || game::is_destroyed(it->ref.p))
-        return nullptr;
-    return handler_c(*it); // BUG-0805
+    return npc_rules::field_mirror(px_find(id), handler_c, game::is_destroyed);
 }
 
 // ------------------------------------------------------------------ BUG-0487: resync of unknown ids (G5)
@@ -2795,7 +2804,7 @@ std::string debug_forget(uint16_t id)
 std::string debug_ghost(uint16_t id)
 {
     auto it = px_find(id);
-    if (it == nullptr || !it->ref.p || game::is_destroyed(it->ref.p))
+    if (!it || !px_alive(*it))
         return "no live proxy " + std::to_string(id) + "\n";
     if (!g_ghost)
         g_ghost = (uint8_t*)VirtualAlloc(nullptr, 0x4000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -2814,7 +2823,7 @@ std::string debug_ghost(uint16_t id)
 std::string debug_gamekill(uint16_t id)
 {
     auto it = px_find(id);
-    if (it == nullptr || !it->ref.p || game::is_destroyed(it->ref.p))
+    if (!it || !px_alive(*it))
         return "no live proxy " + std::to_string(id) + "\n";
     void* c = it->ref.p;
     if (!gamefixes::count_destroys(c))
@@ -4726,24 +4735,51 @@ std::string debug_settle(double s)
 }
 
 static double g_frame_dt = 0, g_frame_last = 0;
+static void remove_guest_locals(void* ticket)
+{
+    if (!g_enabled || !is_guest() || g_host_away || !npc_stage() || game::leaving_stage()) {
+        g_local_removals.clear();
+        return;
+    }
+    void* posse = game::in_creature_stage() && a_PosseGet ? skg::cdecl_call<void*>(a_PosseGet) : nullptr;
+    g_local_removals.drain(ticket, game::world_epoch(), [posse](const game::LiveRef& ref) {
+        void* c = ref.p;
+        if (c == game::avatar() || game::is_puppet(c) || game::destroy_pending(c) || protected_mate(c))
+            return;
+        if (posse && o_PosseRemove && game::pack_member(c)) {
+            o_PosseRemove(posse, c, 1, 0); // H5-3: detach away-play packmates before destroying
+            if (!game::alive(ref))
+                return;
+        }
+        creature_hp::forget_puppet(c);
+        game::destroy_creature(c);
+        g_removed_local++;
+    });
+}
+
+static npc_rules::SpawnPass g_spawn_pass;
+LIFECYCLE_STATE("npc.spawns", lifecycle::kSession | lifecycle::kWorld, nullptr,
+                [] { g_spawn_pass.clear(); }, []() -> size_t { return g_spawn_pass.pending; });
+
+static void drive_guest_proxies(double now, bool creating);
+static void spawn_guest_proxies(void* ticket)
+{
+    const uint32_t mode = game::mode_id();
+    if (!g_spawn_pass.begin(ticket, mode, game::stage_epoch(mode), game::world_epoch()) ||
+        !g_enabled || !is_guest() || g_host_away || !npc_stage() || game::leaving_stage() ||
+        (!rts_stage() && !game::avatar()))
+        return;
+    drive_guest_proxies(H->time_seconds(), true);
+}
+
 static void guest_tick(double now)
 {
     g_frame_dt = g_frame_last > 0 ? std::min(std::max(now - g_frame_last, 0.0), 0.1) : 0.0; // BUG-0757
     g_frame_last = now;
     void* av = game::avatar();
-    // remove local NPCs collected by the update filter
-    std::sort(g_kill.begin(), g_kill.end());
-    g_kill.erase(std::unique(g_kill.begin(), g_kill.end()), g_kill.end());
-    void* posse = a_PosseGet ? skg::cdecl_call<void*>(a_PosseGet) : nullptr;
-    for (void* c : g_kill)
-        if (c != av && !game::is_puppet(c) && !game::is_destroyed(c) && !game::destroy_pending(c)) {
-            if (game::in_creature_stage() && game::creature_listed(c) && posse && o_PosseRemove && game::pack_member(c))
-                o_PosseRemove(posse, c, 1, 0); // H5-3: detach away-play packmates before destroying
-            creature_hp::forget_puppet(c);
-            game::destroy_creature(c);
-            g_removed_local++;
-        }
-    g_kill.clear();
+    // RemoveMember also tears down a CreatureUI card. Neither that nor DestroyInstance belongs in Present.
+    if (!g_kill.empty())
+        g_local_removals.submit(g_kill, game::world_epoch(), H->run_outside_frame, remove_guest_locals);
     if (!av && !rts_stage()) // the tribe stage has no avatar
         return;
     // the first frames of a world: the update filter meets the game's own NPCs and learns their
@@ -4797,7 +4833,29 @@ static void guest_tick(double now)
         g_listed_at = now;
         check_listed();
     }
+    drive_guest_proxies(now, false);
+    if (g_meat_fix && !g_meat_eaten.empty() && now - g_meat_out_at >= 0.2) { // BUG-0557: the bites, 5 times a second
+        g_meat_out_at = now;
+        net::Writer w;
+        w.u8(1);
+        uint8_t n = (uint8_t)std::min<size_t>(100, g_meat_eaten.size());
+        w.u8(n);
+        auto it = g_meat_eaten.begin();
+        for (uint8_t j = 0; j < n; j++, it = g_meat_eaten.erase(it)) {
+            w.u16(it->first);
+            w.f32(it->second);
+            g_meat_bites_tx++;
+        }
+        C.sess->send_reliable_to(0, net::MSG_NPC_MEAT, w);
+    }
+}
+
+// For new proxies Create, teleport and the initial state (including death) run together.
+static void drive_guest_proxies(double now, bool creating)
+{
     for (auto [id, pe, px] : px_walk()) {
+        if (creating && pe.ref.p)
+            continue; // the in-frame pass already drove this body
         px.buf.stand_jump_max = g_creature_replace_fix && game::in_creature_stage() ? npc_logic::kReplaceJumpM : 0.f; // BUG-1388
         net::PlayerState s;
         if (!px.buf.sample(now, s))
@@ -4821,6 +4879,14 @@ static void guest_tick(double now)
         }
         if (!pe.ref.p && !npc_rules::remake((s.flags & net::NF_DEAD) != 0, px.ever)) // BUG-0383 (D3)
             continue;
+        if (!pe.ref.p && !creating) {
+            if (!g_spawn_pass.pending) {
+                const uint32_t mode = game::mode_id();
+                g_spawn_pass.request(mode, game::stage_epoch(mode), game::world_epoch(), H->run_outside_frame,
+                                     spawn_guest_proxies);
+            }
+            continue;
+        }
         if (!pe.ref.p) {
             void* species = game::species_by_key(px.key);
             // BUG-1874: if a host custom/pollinated wild species bundle finished arriving after MSG_NPC_SPAWN and was
@@ -5195,20 +5261,6 @@ static void guest_tick(double now)
         }
         ntrack_row(id, pe, s, drawn, px.killed ? 2 : px.air ? 5 : walked ? 3 : placed ? 1 : 0, now, rv_rep);
     }
-    if (g_meat_fix && !g_meat_eaten.empty() && now - g_meat_out_at >= 0.2) { // BUG-0557: the bites, 5 times a second
-        g_meat_out_at = now;
-        net::Writer w;
-        w.u8(1);
-        uint8_t n = (uint8_t)std::min<size_t>(100, g_meat_eaten.size());
-        w.u8(n);
-        auto it = g_meat_eaten.begin();
-        for (uint8_t j = 0; j < n; j++, it = g_meat_eaten.erase(it)) {
-            w.u16(it->first);
-            w.f32(it->second);
-            g_meat_bites_tx++;
-        }
-        C.sess->send_reliable_to(0, net::MSG_NPC_MEAT, w);
-    }
 }
 
 // Our creatures (the partner's puppet, NPC proxies) live in herds of our own (CreateHerd(.., 0, 0, 0,
@@ -5228,38 +5280,43 @@ static bool own_kind_herd(void* h)
            *(uint32_t*)((uint8_t*)h + 0x88) == 0 && !game::herd_nest(h) && !*(uint8_t*)((uint8_t*)h + 0x84);
 }
 
-static void remove_saved_strays(double now)
+static bool removable_stray(void* c)
 {
-    if (!g_strays_on || now - g_strays_at < 1.0)
+    return c != game::avatar() && !game::is_puppet(c) && !is_proxy(c) && saved_stray(c) && !protected_mate(c);
+}
+
+static void remove_stray_batch(void* ticket)
+{
+    if (!g_strays_on || !game::in_creature_stage() || game::leaving_stage()) {
+        g_stray_removals.clear();
         return;
-    g_strays_at = now;
-    struct Acc {
-        std::vector<void*> v;
-        void* av;
-    } a{{}, game::avatar()};
-    game::for_each_live_object(
-        [](void* o, uint32_t noun, void* u) {
-            auto* a = (Acc*)u;
-            if (noun != 0x18EB45Eu || o == a->av || g_console_npcs.count(o) ||
-                IsBadReadPtr(o, 0x1680) || game::pack_member(o) ||
-                !stray_tuning_or_species(o) || !game::species_profile(o) || game::is_puppet(o) ||
-                is_proxy(o) || game::destroy_pending(o))
-                return true;
-            if ((creature_rivals::active() || g_guest_custom_species) &&
-                (o == drama::mate() || (*(const uint32_t*)((const uint8_t*)o + 0xB58) & 0x10u) != 0))
-                return true;
-            if (own_kind_herd(game::herd_of(o)))
-                a->v.push_back(o);
-            return true;
-        },
-        &a);
-    for (void* c : a.v) {
+    }
+    g_stray_removals.drain(ticket, game::world_epoch(), [](const game::LiveRef& ref) {
+        void* c = ref.p;
+        if (!removable_stray(c))
+            return;
         H->log(M, SK_INFO, "removed a creature of species %08X without tuning in a herd like ours (from a save made "
                "while a partner's puppet existed)", game::species_key(c).instance);
         creature_hp::forget_puppet(c);
         game::destroy_creature(c);
         g_strays_removed++;
-    }
+    });
+}
+
+static void remove_saved_strays(double now)
+{
+    if (!g_strays_on || now - g_strays_at < 1.0)
+        return;
+    g_strays_at = now;
+    std::vector<game::LiveRef> strays;
+    game::for_each_live_object(
+        [](void* o, uint32_t noun, void* u) {
+            if (noun == kCreatureNoun && removable_stray(o))
+                static_cast<std::vector<game::LiveRef>*>(u)->push_back({o, game::object_serial(o), noun});
+            return true;
+        },
+        &strays);
+    g_stray_removals.submit(strays, game::world_epoch(), H->run_outside_frame, remove_stray_batch);
 }
 
 // A respawn (0xD40FA0) or a hatch puts the avatar back into the nest as a hatchling whose behaviour
@@ -5789,7 +5846,7 @@ void debug_kill_hold()
     // tests: what the update filter collects on the frame the host goes away (the avatar is a safe
     // stand-in: guest_tick never destroys it)
     if (void* av = game::avatar())
-        g_kill.push_back(av);
+        g_kill.push_back(game::live_ref(av, kCreatureNoun));
 }
 
 // BUG-1850: last player attacker (5 s TTL) for DOT / Editor kill attribution, recent NPC DOT attacker

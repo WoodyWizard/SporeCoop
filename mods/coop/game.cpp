@@ -2437,8 +2437,10 @@ struct LaterDestroy {
     void* first;           // the creature
     WorldToken second;     // the world when queued
     uint32_t serial = 0;   // BUG-0825: its cGameData::mID when queued
+    bool cinematic = false;
 };
 static std::vector<LaterDestroy> g_destroy_later;
+static DestroyPump g_destroy_pump;
 static uint32_t g_destroys_deferred = 0, g_destroys_late = 0, g_destroys_not_same = 0;
 // BUG-0825 (class BUG-0426): a creature of ours queued for destruction during a cinematic was destroyed when the
 // cinematic ended if its address was still a listed creature; the game may have freed it meanwhile and built another
@@ -2473,7 +2475,10 @@ void destroy_creature(void* c)
 {
     if (!g_ready || !c)
         return;
-    bool defer = g_destroy_defer && noun_id(c) == 0x18EB45Eu && cinematic_running();
+    bool in_frame = in_live_frame_scope();
+    bool animal = (in_frame || g_destroy_defer) && noun_id(c) == 0x18EB45Eu;
+    bool cinematic = animal && g_destroy_defer && cinematic_running();
+    bool defer = animal && DestroyPump::wait(in_frame, cinematic);
     // a puppet or proxy that waits stays one (BUG-0066): no AI of its own (h_NPCTickAI), not an
     // NPC for host_tick to send to the guests. It leaves the puppet list when it is destroyed.
     if (!defer)
@@ -2481,8 +2486,11 @@ void destroy_creature(void* c)
     if (defer) {
         if (destroy_pending(c))
             return;
-        g_destroy_later.push_back({c, world_now(), object_serial(c)});
-        g_destroys_deferred++;
+        g_destroy_later.push_back({c, world_now(), object_serial(c), cinematic});
+        if (cinematic)
+            g_destroys_deferred++;
+        else
+            destroy_deferred_tick();
         return;
     }
     void* nm = cdecl_call<void*>(a_NounGet);
@@ -2506,8 +2514,9 @@ void destroy_untracked(void* c)
         thiscall<void>(a_DestroyInstance, nm, c);
 }
 
-void destroy_deferred_tick()
+static void drain_destroys(void*)
 {
+    g_destroy_pump.queued = false;
     if (g_destroy_later.empty())
         return;
     WorldToken world = world_now();
@@ -2533,21 +2542,28 @@ void destroy_deferred_tick()
             ++it;
         }
     }
-    if (g_destroy_later.empty() || cinematic_running())
+    if (g_destroy_later.empty() || leaving_stage() || (g_destroy_defer && cinematic_running()))
         return;
     auto later = std::move(g_destroy_later);
     g_destroy_later.clear();
     void* nm = cdecl_call<void*>(a_NounGet);
     for (auto& d : later) {
         void* c = d.first;
-        if (!alive(LiveRef{c, d.serial, 0x18EB45Eu}) || !nm) {
+        if (world_now() != d.second || !alive(LiveRef{c, d.serial, 0x18EB45Eu}) || !nm) {
             std::erase_if(g_puppets, [c, s = d.serial](const LiveRef& r) { return r.p == c && r.serial == s; });
             continue;
         }
         puppet_unregister(c);
         thiscall<void>(a_DestroyInstance, nm, c);
-        g_destroys_late++;
+        if (d.cinematic)
+            g_destroys_late++;
     }
+}
+
+void destroy_deferred_tick()
+{
+    if (!g_destroy_later.empty())
+        g_destroy_pump.request(H->run_outside_frame, drain_destroys);
 }
 
 std::string destroy_deferred_status()
