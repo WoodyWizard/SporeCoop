@@ -5324,7 +5324,7 @@ void on_session_end()
         g_down_has_pos = false;
         clear_down_invincible();
     }
-    cancel_down_death_on_session_end();
+    cancel_down_end_on_session_end();
     g_down_has_pos = false;
     g_aoe_repair_rx_at.clear();
     g_mind_erase_rx_at.clear();

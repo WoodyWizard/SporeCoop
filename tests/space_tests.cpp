@@ -556,11 +556,16 @@ static void test_rejoin_slot_pair()
 static void test_deferred_rescue()
 {
     using namespace spacelogic;
-    CHECK(resolve_down_end(true, false, true, false) == DownAction::Repair);
-    CHECK(resolve_down_end(false, true, true, false) == DownAction::Destroy);
-    CHECK(resolve_down_end(false, true, true, true) == DownAction::Wait);
-    CHECK(resolve_down_end(false, false, true, false) == DownAction::Cancel);
-    CHECK(resolve_down_end(false, true, false, false) == DownAction::Cancel);
+    CHECK(resolve_down_end(true, false, true, false, true) == DownAction::Repair);
+    CHECK(resolve_down_end(false, true, true, false, true) == DownAction::Destroy);
+    CHECK(resolve_down_end(false, true, true, true, true) == DownAction::Wait);
+    CHECK(resolve_down_end(false, false, true, false, true) == DownAction::Cancel);
+    CHECK(resolve_down_end(false, true, false, false, true) == DownAction::Cancel);
+    CHECK(resolve_down_end(true, false, false, false, true) == DownAction::Cancel);
+    // Same save and current ship address, but a different pool serial.
+    CHECK(resolve_down_end(false, true, true, false, false) == DownAction::Cancel);
+    CHECK(resolve_down_end(false, true, true, true, false) == DownAction::Cancel);
+    CHECK(resolve_down_end(true, false, true, false, false) == DownAction::Cancel);
 }
 
 static void test_fleet_leads()

@@ -822,11 +822,14 @@ inline constexpr bool colony_op_succeeded(uint32_t msg, bool pre_alive, int pre_
 // Resolution of the disabled ship after the outside-frame queue and any modal UI delay.
 enum class DownAction { Cancel, Repair, Wait, Destroy };
 
-inline constexpr DownAction resolve_down_end(bool rescued, bool death_pending, bool connected, bool blocked)
+inline constexpr DownAction resolve_down_end(bool rescued, bool death_pending, bool connected, bool blocked,
+                                              bool same_ship)
 {
+    if (!connected || !same_ship)
+        return DownAction::Cancel;
     if (rescued)
         return DownAction::Repair;
-    if (!death_pending || !connected)
+    if (!death_pending)
         return DownAction::Cancel;
     return blocked ? DownAction::Wait : DownAction::Destroy;
 }
