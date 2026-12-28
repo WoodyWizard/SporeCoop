@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <iterator>
 #include <map>
 #include <set>
@@ -2685,5 +2686,236 @@ inline bool kept_batch_has_unrestored(const std::vector<uint32_t>& planets, cons
             return true;
     return false;
 }
+
+// BUG-2125 (B3): Portable resumable guest colony restore state machine.
+// Keeps immutable input, waiting IDs, completed IDs, accumulated failures, and a bounded cache of
+// completed batch replies for the active scope (epoch, session, owner, slot). Retry ticks execute
+// ONLY waiting IDs; duplicate active batches are suppressed; duplicate completed batches return
+// the cached final reply without replaying colony or city effects.
+struct RestoreBatchKey {
+    bool tagged = false;
+    uint32_t transfer_id = 0;
+    uint16_t batch_index = 0;
+    uint16_t total_batches = 0;
+
+    bool same_tag(const RestoreBatchKey& o) const
+    {
+        return tagged && o.tagged && transfer_id == o.transfer_id && batch_index == o.batch_index &&
+               total_batches == o.total_batches;
+    }
+};
+
+struct GuestRestoreState {
+    static constexpr size_t kMaxReplyHistory = 16;
+
+    enum class AcceptResult : uint8_t {
+        Started,             // new batch accepted into active task
+        SuppressActiveDup,   // duplicate of currently running batch: suppressed without replay
+        ReturnCachedReply,   // duplicate of already-completed batch: send cached reply immediately
+        RejectDifferentBusy, // different batch arrived while another batch is still running
+    };
+
+    struct Scope {
+        uint32_t epoch = 0;       // Space host world_epoch (0 while queued pre-load)
+        uint32_t session_gen = 0; // incremented on session_end / disconnect
+        uint8_t owner_id = 0;     // guest session id (m.to)
+        std::string slot_key;     // normalized slot key if known
+    };
+
+    struct CompletedReply {
+        RestoreBatchKey key;
+        std::vector<uint32_t> input_planets;
+        std::vector<uint32_t> failed;
+    };
+
+    struct ActiveTask {
+        bool active = false;
+        RestoreBatchKey key;
+        std::vector<uint32_t> input_planets;      // immutable batch input
+        std::set<uint32_t> input_set;             // immutable set passed to colonize_own
+        std::vector<uint32_t> waiting;            // ONLY IDs remaining to attempt on retry ticks
+        std::set<uint32_t> colonized_wait_cities; // colonized already, only waiting on colony_cities_apply
+        std::set<uint32_t> completed_ok;          // succeeded in this batch
+        std::vector<uint32_t> failed;             // accumulated permanent failures across ALL ticks
+        std::set<uint32_t> failed_set;            // dedup guard for `failed`
+        double wait_until = 0.0;
+    };
+
+    Scope scope;
+    ActiveTask task;
+    std::set<uint32_t> handled_in_scope;   // all planets completed (ok or failed) in current scope
+    std::set<uint32_t> succeeded_in_scope; // planets that succeeded in current scope
+    std::set<uint32_t> failed_in_scope;    // planets that permanently failed in current scope
+    std::deque<CompletedReply> reply_history;
+    uint32_t completed_batches = 0;
+
+    void clear_work()
+    {
+        task = {};
+        handled_in_scope.clear();
+        succeeded_in_scope.clear();
+        failed_in_scope.clear();
+        reply_history.clear();
+        completed_batches = 0;
+    }
+
+    void reset_session()
+    {
+        clear_work();
+        scope.epoch = 0;
+        scope.owner_id = 0;
+        scope.slot_key.clear();
+        scope.session_gen++;
+    }
+
+    // Synchronize scope against current (epoch, owner_id, slot_key). Moving from pre-load epoch 0 to
+    // the first host world epoch binds epoch without discarding a queued unstarted task; any change
+    // of a bound epoch, owner, or slot invalidates active work and reply history. Returns true if invalidated.
+    bool sync_scope(uint32_t host_epoch, uint8_t owner_id, const std::string& slot_key)
+    {
+        bool invalidate = false;
+        if (scope.owner_id != 0 && owner_id != 0 && scope.owner_id != owner_id)
+            invalidate = true;
+        if (!scope.slot_key.empty() && !slot_key.empty() && scope.slot_key != slot_key)
+            invalidate = true;
+        if (scope.epoch != 0 && host_epoch != 0 && scope.epoch != host_epoch)
+            invalidate = true;
+        if (invalidate) {
+            clear_work();
+            scope.epoch = host_epoch;
+            scope.owner_id = owner_id;
+            scope.slot_key = slot_key;
+            return true;
+        }
+        if (scope.epoch == 0 && host_epoch != 0)
+            scope.epoch = host_epoch;
+        if (scope.owner_id == 0 && owner_id != 0)
+            scope.owner_id = owner_id;
+        if (scope.slot_key.empty() && !slot_key.empty())
+            scope.slot_key = slot_key;
+        return false;
+    }
+
+    bool has_completed_in_epoch(uint32_t epoch) const
+    {
+        return epoch != 0 && scope.epoch == epoch && completed_batches > 0;
+    }
+
+    static bool same_batch(const RestoreBatchKey& a_key, const std::vector<uint32_t>& a_planets,
+                           const RestoreBatchKey& b_key, const std::vector<uint32_t>& b_planets)
+    {
+        if (a_key.tagged || b_key.tagged)
+            return a_key.same_tag(b_key) && a_planets == b_planets;
+        return a_planets == b_planets;
+    }
+
+    AcceptResult on_kept_request(const RestoreBatchKey& key, const std::vector<uint32_t>& planets, double now,
+                                 double wait_window_secs, CompletedReply& out_cached_reply)
+    {
+        // 1. Duplicate of a completed batch -> return cached final reply (preserving all earlier failures!)
+        for (auto it = reply_history.rbegin(); it != reply_history.rend(); ++it) {
+            if (same_batch(it->key, it->input_planets, key, planets)) {
+                out_cached_reply = *it;
+                out_cached_reply.key = key; // echo caller's tag if present
+                return AcceptResult::ReturnCachedReply;
+            }
+        }
+        // 2. Active task already running -> suppress exact duplicate, reject conflicting different batch
+        if (task.active) {
+            if (same_batch(task.key, task.input_planets, key, planets))
+                return AcceptResult::SuppressActiveDup;
+            return AcceptResult::RejectDifferentBusy;
+        }
+        // 3. Untagged fallback when reply_history rolled over: if every planet is already handled in this
+        // scope, reconstruct the cached failure subset without replaying completed colonies.
+        if (!key.tagged && !handled_in_scope.empty() && !planets.empty() &&
+            !kept_batch_has_unrestored(planets, handled_in_scope)) {
+            out_cached_reply = {};
+            out_cached_reply.key = key;
+            out_cached_reply.input_planets = planets;
+            std::set<uint32_t> seen;
+            for (uint32_t p : planets)
+                if (failed_in_scope.count(p) && seen.insert(p).second)
+                    out_cached_reply.failed.push_back(p);
+            return AcceptResult::ReturnCachedReply;
+        }
+        // 4. Start new resumable task with immutable input and deduplicated waiting queue.
+        task = {};
+        task.active = true;
+        task.key = key;
+        task.input_planets = planets;
+        task.input_set.insert(planets.begin(), planets.end());
+        task.wait_until = now + wait_window_secs;
+        std::set<uint32_t> seen;
+        for (uint32_t p : planets) {
+            if (!seen.insert(p).second)
+                continue;
+            // Never replay a colony that already succeeded in this exact world scope.
+            if (succeeded_in_scope.count(p)) {
+                task.completed_ok.insert(p);
+                continue;
+            }
+            task.waiting.push_back(p);
+        }
+        return AcceptResult::Started;
+    }
+
+    // Run one resume pass over ONLY `task.waiting`. Returns true when the batch finishes and fills
+    // `out_reply` with the complete accumulated failures across all ticks of this batch.
+    // `colonize_fn(planet, immutable_input_set) -> std::string` ("" ok, "wait" retry later, else failure)
+    // `cities_fn(planet) -> std::string` ("" done/none, "wait" retry later, else non-fatal already handled)
+    template <class ColonizeFn, class CitiesFn, class OnOkFn, class OnFailFn>
+    bool step(ColonizeFn&& colonize_fn, CitiesFn&& cities_fn, OnOkFn&& on_ok, OnFailFn&& on_fail,
+              CompletedReply& out_reply)
+    {
+        if (!task.active)
+            return false;
+        std::vector<uint32_t> next_wait;
+        for (uint32_t p : task.waiting) {
+            std::string why;
+            if (!task.colonized_wait_cities.count(p))
+                why = colonize_fn(p, task.input_set);
+            if (why.empty()) {
+                std::string cwhy = cities_fn(p);
+                if (cwhy == "wait") {
+                    task.colonized_wait_cities.insert(p);
+                    why = "wait";
+                } else {
+                    task.colonized_wait_cities.erase(p);
+                }
+            }
+            if (why == "wait") {
+                next_wait.push_back(p);
+            } else if (!why.empty()) {
+                if (task.failed_set.insert(p).second)
+                    task.failed.push_back(p);
+                handled_in_scope.insert(p);
+                failed_in_scope.insert(p);
+                on_fail(p, why);
+            } else {
+                task.completed_ok.insert(p);
+                handled_in_scope.insert(p);
+                succeeded_in_scope.insert(p);
+                failed_in_scope.erase(p);
+                on_ok(p);
+            }
+        }
+        task.waiting = std::move(next_wait);
+        if (!task.waiting.empty())
+            return false;
+
+        CompletedReply rep;
+        rep.key = task.key;
+        rep.input_planets = std::move(task.input_planets);
+        rep.failed = std::move(task.failed);
+        reply_history.push_back(rep);
+        while (reply_history.size() > kMaxReplyHistory)
+            reply_history.pop_front();
+        completed_batches++;
+        task = {};
+        out_reply = std::move(rep);
+        return true;
+    }
+};
 
 } // namespace spacelogic

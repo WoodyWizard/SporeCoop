@@ -3331,6 +3331,227 @@ int main()
                 CHECK(live.get(k2, "space.colonies")->data.size() / 4 == 1u);
             }
         }
+
+        // BUG-2125 (B3): Resumable guest colony restore without replaying completed planets or losing earlier failures
+        {
+            using spacelogic::GuestRestoreState;
+            using spacelogic::RestoreBatchKey;
+
+            // 1. 200-ID batch: 20 failed + 10 waiting -> complete 10 -> final reply reports ALL 20 failures!
+            {
+                GuestRestoreState st;
+                st.sync_scope(1u, 1u, "game3/madas.spo");
+                std::vector<uint32_t> batch;
+                for (uint32_t i = 1; i <= 200; i++)
+                    batch.push_back(i);
+
+                std::set<uint32_t> will_fail, will_wait;
+                for (uint32_t i = 1; i <= 20; i++)
+                    will_fail.insert(i); // 20 permanent failures
+                for (uint32_t i = 21; i <= 30; i++)
+                    will_wait.insert(i); // 10 temporary waits
+
+                GuestRestoreState::CompletedReply cached;
+                CHECK(st.on_kept_request(RestoreBatchKey{}, batch, 1.0, 2.5, cached) ==
+                      GuestRestoreState::AcceptResult::Started);
+
+                // Duplicate while active is suppressed without wiping progress
+                CHECK(st.on_kept_request(RestoreBatchKey{}, batch, 1.5, 2.5, cached) ==
+                      GuestRestoreState::AcceptResult::SuppressActiveDup);
+
+                int attempts = 0;
+                std::map<uint32_t, int> success_effects;
+                int ok_cb = 0, fail_cb = 0;
+                GuestRestoreState::CompletedReply reply;
+                auto run_pass = [&]() {
+                    return st.step(
+                        [&](uint32_t p, const std::set<uint32_t>& rset) -> std::string {
+                            CHECK(rset.size() == 200u); // immutable full input set preserved across retry ticks
+                            attempts++;
+                            if (will_wait.count(p))
+                                return "wait";
+                            if (will_fail.count(p))
+                                return "star owned by rival";
+                            success_effects[p]++;
+                            return "";
+                        },
+                        [](uint32_t) -> std::string { return ""; },
+                        [&](uint32_t) { ok_cb++; },
+                        [&](uint32_t, const std::string&) { fail_cb++; },
+                        reply);
+                };
+
+                // Pass 1: 170 succeed, 20 fail, 10 wait
+                CHECK(!run_pass());
+                CHECK(attempts == 200 && success_effects.size() == 170u && st.task.waiting.size() == 10u);
+                CHECK(st.task.failed.size() == 20u && st.handled_in_scope.size() == 190u);
+
+                // Duplicate while partially completed & still waiting -> suppressed, zero replays!
+                CHECK(st.on_kept_request(RestoreBatchKey{}, batch, 2.0, 2.5, cached) ==
+                      GuestRestoreState::AcceptResult::SuppressActiveDup);
+                CHECK(st.task.waiting.size() == 10u && st.task.failed.size() == 20u);
+
+                // Pass 2: clear waits -> ONLY the 10 waiting IDs run; all 20 earlier failures survive in final reply!
+                will_wait.clear();
+                CHECK(run_pass());
+                CHECK(attempts == 210); // 200 + 10 waiting ONLY (zero replays of 170 ok or 20 failed!)
+                CHECK(success_effects.size() == 180u && ok_cb == 180 && fail_cb == 20);
+                for (const auto& [p, cnt] : success_effects)
+                    CHECK(cnt == 1); // every succeeded planet had strictly 1 effect
+                CHECK(reply.failed.size() == 20u);
+                std::set<uint32_t> got_fail(reply.failed.begin(), reply.failed.end());
+                CHECK(got_fail == will_fail);
+                CHECK(st.handled_in_scope.size() == 200u && !st.task.active);
+
+                // Duplicate AFTER completion returns cached final reply with all 20 failures and 0 extra calls!
+                int attempts_before_dup = attempts;
+                GuestRestoreState::CompletedReply dup_reply;
+                CHECK(st.on_kept_request(RestoreBatchKey{}, batch, 3.0, 2.5, dup_reply) ==
+                      GuestRestoreState::AcceptResult::ReturnCachedReply);
+                CHECK(attempts == attempts_before_dup);
+                CHECK(std::set<uint32_t>(dup_reply.failed.begin(), dup_reply.failed.end()) == will_fail);
+            }
+
+            // 2. Wait alone + 201-ID multi-batch with replay of batch 1 during batch 2 -> 201 distinct effects!
+            {
+                GuestRestoreState st;
+                st.sync_scope(2u, 1u, "game3/madas.spo");
+                std::vector<uint32_t> b1, b2{201u};
+                for (uint32_t i = 1; i <= 200; i++)
+                    b1.push_back(i);
+
+                uint32_t wait_pid = 10u;
+                int attempts = 0;
+                std::map<uint32_t, int> distinct_effects;
+                GuestRestoreState::CompletedReply rep;
+
+                // Batch 1 (1..200) with planet 10 waiting on pass 1, succeeding on pass 2
+                CHECK(st.on_kept_request(RestoreBatchKey{}, b1, 1.0, 2.5, rep) ==
+                      GuestRestoreState::AcceptResult::Started);
+                auto step_once = [&]() {
+                    return st.step(
+                        [&](uint32_t p, const std::set<uint32_t>&) -> std::string {
+                            attempts++;
+                            if (p == wait_pid)
+                                return "wait";
+                            distinct_effects[p]++;
+                            return "";
+                        },
+                        [](uint32_t) -> std::string { return ""; },
+                        [](uint32_t) {}, [](uint32_t, const std::string&) {}, rep);
+                };
+                CHECK(!step_once() && attempts == 200 && distinct_effects.size() == 199u);
+                wait_pid = 0u;
+                CHECK(step_once() && attempts == 201 && distinct_effects.size() == 200u && rep.failed.empty());
+                CHECK(st.handled_in_scope.size() == 200u); // ALL 200 tracked (old code lost 199!)
+
+                // Start Batch 2 (201), make planet 201 wait
+                wait_pid = 201u;
+                CHECK(st.on_kept_request(RestoreBatchKey{}, b2, 2.0, 2.5, rep) ==
+                      GuestRestoreState::AcceptResult::Started);
+                CHECK(!step_once() && st.task.active && st.task.waiting == std::vector<uint32_t>{201u});
+
+                // Replay of Batch 1 arrives WHILE Batch 2 is active -> returns cached Batch 1 reply without disturbing Batch 2!
+                GuestRestoreState::CompletedReply b1_cached;
+                CHECK(st.on_kept_request(RestoreBatchKey{}, b1, 2.5, 2.5, b1_cached) ==
+                      GuestRestoreState::AcceptResult::ReturnCachedReply);
+                CHECK(b1_cached.failed.empty() && st.task.active && st.task.waiting == std::vector<uint32_t>{201u});
+
+                // Complete planet 201 -> strictly 201 distinct successful effects (not 401!)
+                wait_pid = 0u;
+                CHECK(step_once() && rep.failed.empty());
+                CHECK(distinct_effects.size() == 201u && attempts == 203); // 200 + 1 wait(10) + 1 wait(201) + 1 ok(201)
+                for (uint32_t i = 1; i <= 201; i++)
+                    CHECK(distinct_effects[i] == 1);
+            }
+
+            // 3. All-success 201-ID transfer without waits -> exactly 201 attempts and 201 distinct effects,
+            // plus city-apply wait resumes ONLY city application without re-calling colonize_own!
+            {
+                GuestRestoreState st;
+                st.sync_scope(3u, 1u, "game3/madas.spo");
+                std::vector<uint32_t> b1, b2{201u};
+                for (uint32_t i = 1; i <= 200; i++)
+                    b1.push_back(i);
+                int colonize_calls = 0, city_apply_calls = 0, cities_applied = 0;
+                bool city_wait_201 = true;
+                GuestRestoreState::CompletedReply rep;
+
+                CHECK(st.on_kept_request(RestoreBatchKey{}, b1, 1.0, 2.5, rep) ==
+                      GuestRestoreState::AcceptResult::Started);
+                CHECK(st.step(
+                    [&](uint32_t, const std::set<uint32_t>&) -> std::string { colonize_calls++; return ""; },
+                    [&](uint32_t) -> std::string { city_apply_calls++; cities_applied++; return ""; },
+                    [](uint32_t) {}, [](uint32_t, const std::string&) {}, rep));
+                CHECK(colonize_calls == 200 && cities_applied == 200);
+
+                CHECK(st.on_kept_request(RestoreBatchKey{}, b2, 2.0, 2.5, rep) ==
+                      GuestRestoreState::AcceptResult::Started);
+                CHECK(!st.step(
+                    [&](uint32_t, const std::set<uint32_t>&) -> std::string { colonize_calls++; return ""; },
+                    [&](uint32_t p) -> std::string {
+                        city_apply_calls++;
+                        if (p == 201u && city_wait_201)
+                            return "wait";
+                        cities_applied++;
+                        return "";
+                    },
+                    [](uint32_t) {}, [](uint32_t, const std::string&) {}, rep));
+                CHECK(colonize_calls == 201 && cities_applied == 200);
+
+                city_wait_201 = false;
+                CHECK(st.step(
+                    [&](uint32_t, const std::set<uint32_t>&) -> std::string { colonize_calls++; return ""; },
+                    [&](uint32_t) -> std::string { city_apply_calls++; cities_applied++; return ""; },
+                    [](uint32_t) {}, [](uint32_t, const std::string&) {}, rep));
+                CHECK(colonize_calls == 201 && cities_applied == 201 && city_apply_calls == 202);
+            }
+
+            // 4. Bounded reply history (16) + invalidation on epoch, slot, owner, session change + pre-load preservation
+            {
+                GuestRestoreState st;
+                // Pre-load arrival (epoch 0 -> epoch 5): task survives first host epoch bind!
+                GuestRestoreState::CompletedReply rep;
+                CHECK(st.on_kept_request(RestoreBatchKey{}, {42u}, 1.0, 2.5, rep) ==
+                      GuestRestoreState::AcceptResult::Started);
+                CHECK(!st.sync_scope(5u, 1u, "game3/a.spo") && st.task.active && st.scope.epoch == 5u);
+
+                // Complete 20 distinct batches -> reply_history bounded at kMaxReplyHistory (16)
+                CHECK(st.step([](uint32_t, const std::set<uint32_t>&) { return std::string(); },
+                              [](uint32_t) { return std::string(); }, [](uint32_t) {},
+                              [](uint32_t, const std::string&) {}, rep));
+                for (uint32_t i = 1; i <= 20; i++) {
+                    RestoreBatchKey tk{true, i, 0, 1};
+                    CHECK(st.on_kept_request(tk, {1000u + i}, 2.0 + i, 2.5, rep) ==
+                          GuestRestoreState::AcceptResult::Started);
+                    CHECK(st.step([](uint32_t, const std::set<uint32_t>&) { return std::string(); },
+                                  [](uint32_t) { return std::string(); }, [](uint32_t) {},
+                                  [](uint32_t, const std::string&) {}, rep));
+                }
+                CHECK(st.reply_history.size() == GuestRestoreState::kMaxReplyHistory);
+
+                // Epoch change invalidates everything
+                CHECK(st.sync_scope(6u, 1u, "game3/a.spo"));
+                CHECK(!st.task.active && st.handled_in_scope.empty() && st.reply_history.empty());
+
+                // Owner change invalidates
+                CHECK(st.on_kept_request(RestoreBatchKey{}, {55u}, 1.0, 2.5, rep) ==
+                      GuestRestoreState::AcceptResult::Started);
+                CHECK(st.sync_scope(6u, 2u, "game3/a.spo") && !st.task.active);
+
+                // Slot change invalidates
+                CHECK(st.on_kept_request(RestoreBatchKey{}, {56u}, 1.0, 2.5, rep) ==
+                      GuestRestoreState::AcceptResult::Started);
+                CHECK(st.sync_scope(6u, 2u, "game4/a.spo") && !st.task.active);
+
+                // Session reset invalidates and bumps session_gen
+                uint32_t sg = st.scope.session_gen;
+                CHECK(st.on_kept_request(RestoreBatchKey{}, {57u}, 1.0, 2.5, rep) ==
+                      GuestRestoreState::AcceptResult::Started);
+                st.reset_session();
+                CHECK(!st.task.active && st.scope.session_gen == sg + 1 && st.scope.epoch == 0);
+            }
+        }
     }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;

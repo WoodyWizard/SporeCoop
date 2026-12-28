@@ -717,11 +717,7 @@ void sync_colony_cities_now(uint32_t edited_planet)
         g_cities_next = 0;
     }
 }
-static std::vector<uint32_t> g_restore;    // guest: the host's list, still to apply
-static bool g_restore_on;
-static double g_restore_wait_until = 0.0;
-static uint32_t g_restore_completed_epoch = 0;
-static std::set<uint32_t> g_restored_in_epoch;         // guest: planets already handled in g_restore_completed_epoch
+static spacelogic::GuestRestoreState g_guest_restore;  // BUG-2125: resumable multi-tick guest colony restore
 static std::map<std::string, size_t> g_kept_batch_off; // host: current K_KEPT batch offset per player key
 // guest (g_win.join): the Space world when it joined. The host's list arrives with the guest's first roster, which
 // may come from the guest's own world before the host's arrives (lab 20261104-100007: applied there, lost with
@@ -740,11 +736,7 @@ static void roster_end()
     g_force_send = false;
     g_win.session_end(); // BUG-0195: the next session's join
     g_store.session_end(); // BUG-1787 (SPACE-18): clear stale peer bindings in kept-colony store on session end
-    g_restore.clear();
-    g_restore_on = false;
-    g_restore_wait_until = 0.0;
-    g_restore_completed_epoch = 0;
-    g_restored_in_epoch.clear();
+    g_guest_restore.reset_session();
     g_kept_batch_off.clear();
     g_restore_cities.clear(); // BUG-1151
     g_cities_sent_hash.clear();
@@ -1077,17 +1069,26 @@ static void host_disk_sync(bool refresh_slot)
 
 static bool g_kept_restore_queued = false;
 
+static void sync_guest_restore_scope(uint32_t wep)
+{
+    uint32_t host_ep = g_win.from_host(wep) ? wep : 0u;
+    std::string slot_key = host_ep ? pstore::world_of_game_key(spaceext::game_key()) : std::string();
+    if (g_guest_restore.sync_scope(host_ep, spaceext::my_id(), slot_key))
+        g_restore_cities.clear();
+}
+
 static void flush_kept_restore_task(void*)
 {
     g_kept_restore_queued = false;
     if (!spaceext::connected() || spaceext::is_host() || !spaceext::in_space())
         return;
     const uint32_t wep = spaceext::world_epoch();
+    sync_guest_restore_scope(wep);
     double now = H ? H->time_seconds() : 0.0;
     // Drain any late-arriving K_KEPT_COLONY blobs that finished assembling after K_KEPT restore finished.
     if (spaceallies::should_drain_late_kept_cities(
-            g_restore_on, !g_restore_cities.empty(), spaceext::colony_cities_on(), spaceext::in_space(),
-            g_win.from_host(wep), g_restore_completed_epoch == wep && wep != 0,
+            g_guest_restore.task.active, !g_restore_cities.empty(), spaceext::colony_cities_on(), spaceext::in_space(),
+            g_win.from_host(wep), g_guest_restore.has_completed_in_epoch(wep),
             g_keep_reload_fix && spacerivals::emigration_in_progress(),
             g_restore_own_fix && own_world::space_other())) {
         for (auto it = g_restore_cities.begin(); it != g_restore_cities.end();) {
@@ -1107,7 +1108,7 @@ static void flush_kept_restore_task(void*)
             it = g_restore_cities.erase(it);
         }
     }
-    if (!g_restore_on || !spaceext::in_space() || wep == g_win.join)
+    if (!g_guest_restore.task.active || !spaceext::in_space() || wep == g_win.join)
         return;
     if (g_keep_reload_fix && spacerivals::emigration_in_progress())
         return; // BUG-1578: let Space Rivals finish homeworld emigration before restoring colonies & homeworld cities
@@ -1116,53 +1117,43 @@ static void flush_kept_restore_task(void*)
         return;
     }
     bool any_missing_blob = false;
-    for (uint32_t p : g_restore)
+    for (uint32_t p : g_guest_restore.task.waiting)
         if (!g_restore_cities.count(p)) {
             any_missing_blob = true;
             break;
         }
     if (spaceallies::should_wait_for_kept_cities(spaceext::colony_cities_on(), any_missing_blob, now,
-                                                 g_restore_wait_until))
+                                                 g_guest_restore.task.wait_until))
         return;
-    std::vector<uint32_t> failed, wait;
-    std::set<uint32_t> restore_set(g_restore.begin(), g_restore.end());
-    if (g_restore_completed_epoch != wep)
-        g_restored_in_epoch.clear();
-    for (uint32_t p : g_restore) {
-        std::string why = spaceext::colonize_own(p, &restore_set);
-        if (why.empty() && g_restore_cities.count(p)) { // BUG-1151: its own cities, not the generated one
-            why = spaceext::colony_cities_apply(p, g_restore_cities[p]);
-            if (why != "wait") {
-                if (why.empty())
-                    g_cities_applied++;
-                else {
-                    g_cities_failed++;
-                    H->log(M, SK_WARN, "space map: the cities of kept colony %08X not written: %s", p, why.c_str());
-                }
-                g_restore_cities.erase(p);
-                why.clear(); // the colony itself is back
+    spacelogic::GuestRestoreState::CompletedReply reply;
+    bool finished = g_guest_restore.step(
+        [](uint32_t p, const std::set<uint32_t>& restore_set) { return spaceext::colonize_own(p, &restore_set); },
+        [](uint32_t p) -> std::string {
+            auto it = g_restore_cities.find(p);
+            if (it == g_restore_cities.end())
+                return "";
+            std::string why = spaceext::colony_cities_apply(p, it->second);
+            if (why == "wait")
+                return "wait";
+            if (why.empty())
+                g_cities_applied++;
+            else {
+                g_cities_failed++;
+                H->log(M, SK_WARN, "space map: the cities of kept colony %08X not written: %s", p, why.c_str());
             }
-        }
-        if (why == "wait")
-            wait.push_back(p);
-        else if (!why.empty()) {
-            failed.push_back(p);
-            g_restored_in_epoch.insert(p);
+            g_restore_cities.erase(it);
+            return ""; // the colony itself is back
+        },
+        [](uint32_t) { g_restored++; },
+        [](uint32_t p, const std::string& why) {
             g_restore_failed++;
             H->log(M, SK_WARN, "space map: kept colony %08X can not be mine again: %s", p, why.c_str());
-        } else {
-            g_restored_in_epoch.insert(p);
-            g_restored++;
-        }
-    }
-    g_restore = std::move(wait);
-    if (!g_restore.empty())
+        },
+        reply);
+    if (!finished)
         return;
-    g_restore_on = false;
-    g_restore_wait_until = 0.0;
-    g_restore_completed_epoch = wep;
     wire::space_map::KeptDone d;
-    d.failed = std::move(failed);
+    d.failed = std::move(reply.failed);
     net::Writer w;
     d.write(w);
     spaceext::send(K_KEPT_DONE, w);
@@ -1245,12 +1236,13 @@ static void kept_tick(double now)
     }
     const uint32_t wep = spaceext::world_epoch();
     g_win.joined(spaceext::in_space(), wep);
+    sync_guest_restore_scope(wep);
     bool want_late_drain = spaceallies::should_drain_late_kept_cities(
-        g_restore_on, !g_restore_cities.empty(), spaceext::colony_cities_on(), spaceext::in_space(),
-        g_win.from_host(wep), g_restore_completed_epoch == wep && wep != 0,
+        g_guest_restore.task.active, !g_restore_cities.empty(), spaceext::colony_cities_on(), spaceext::in_space(),
+        g_win.from_host(wep), g_guest_restore.has_completed_in_epoch(wep),
         g_keep_reload_fix && spacerivals::emigration_in_progress(),
         g_restore_own_fix && own_world::space_other());
-    bool want_restore = g_restore_on && spaceext::in_space() && wep != g_win.join &&
+    bool want_restore = g_guest_restore.task.active && spaceext::in_space() && wep != g_win.join &&
                         !(g_keep_reload_fix && spacerivals::emigration_in_progress());
     if (!spacelogic::spacemap_allows_roster_and_cities(spaceext::is_host(), own_world::space_other())) {
         if (want_restore && g_restore_own_fix)
@@ -1258,7 +1250,7 @@ static void kept_tick(double now)
         return;
     }
     // BUG-1151 / BUG-1578: my own colonies' cities (and Space Together shared colonies edited locally) to the host
-    if (spaceext::colony_cities_on() && !g_restore_on && spaceext::in_space() &&
+    if (spaceext::colony_cities_on() && !g_guest_restore.task.active && spaceext::in_space() &&
         g_win.from_host(wep) && now >= g_cities_next) {
         g_cities_next = now + 2.5;
         const Roster* me = roster_of(spaceext::my_id());
@@ -1331,22 +1323,22 @@ static void on_kept(uint8_t origin, net::Reader& r, bool done)
     wire::space_map::Kept m;
     if (!m.read(r) || m.to != spaceext::my_id() || spaceext::is_host())
         return;
-    // Pass 3 (SGA-30): Short-circuit duplicate/retried K_KEPT when restore already completed for this
-    // world epoch so newly placed Guest buildings are never overwritten, while still allowing a
-    // subsequent K_KEPT batch (>200 kept colonies) carrying planets not yet restored in this epoch.
-    uint32_t wep = spaceext::world_epoch();
-    if (wep != 0u && g_restore_completed_epoch == wep &&
-        !spacelogic::kept_batch_has_unrestored(m.planets, g_restored_in_epoch)) {
+    // BUG-2125: resumable multi-tick guest restore; suppress duplicates while active, return cached
+    // final reply (with accumulated failures) on completed duplicates, and never replay completed planets.
+    sync_guest_restore_scope(spaceext::world_epoch());
+    spacelogic::RestoreBatchKey bkey{};
+    spacelogic::GuestRestoreState::CompletedReply cached;
+    auto act = g_guest_restore.on_kept_request(bkey, m.planets, H ? H->time_seconds() : 0.0, 2.5, cached);
+    if (act == spacelogic::GuestRestoreState::AcceptResult::ReturnCachedReply) {
         wire::space_map::KeptDone d;
+        d.failed = std::move(cached.failed);
         net::Writer w;
         d.write(w);
         spaceext::send(K_KEPT_DONE, w);
         return;
     }
-    g_restore = std::move(m.planets);
-    g_restore_on = true;
-    g_restore_wait_until = H->time_seconds() + 2.5;
-    g_cities_sent_hash.clear(); // BUG-1578: re-sync cities after restore completes
+    if (act == spacelogic::GuestRestoreState::AcceptResult::Started)
+        g_cities_sent_hash.clear(); // BUG-1578: re-sync cities after restore completes
 }
 
 static std::string kept_status()
@@ -1356,7 +1348,8 @@ static std::string kept_status()
     snprintf(b, sizeof b,
              "kept: fix=%d reload_fix=%d players=%u sent=%u done=%u restored=%u failed=%u pending=%u left=%u reloads=%u own_held=%u\n",
              (int)g_keep_fix, (int)g_keep_reload_fix, (unsigned)g_store.size(), g_kept_sent, g_kept_done, g_restored,
-             g_restore_failed, (unsigned)g_restore.size(), g_kept_left, g_kept_reloads, g_restore_own_held);
+             g_restore_failed, (unsigned)g_guest_restore.task.waiting.size(), g_kept_left, g_kept_reloads,
+             g_restore_own_held);
     s += b;
     s += "  disk: fix=" + std::to_string((int)g_disk_fix) + " " + g_disk.status() + " (restored " +
          std::to_string(g_store.restored()) + ")\n";
@@ -2345,11 +2338,11 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
                         }
                     }
                 }
-            } else if (g_keep_fix && m.to == spaceext::my_id() && (allow_map || g_restore_on)) {
+            } else if (g_keep_fix && m.to == spaceext::my_id() && (allow_map || g_guest_restore.task.active)) {
                 if (take_part(0, m, blob))
                     g_restore_cities[m.planet] = std::move(blob);
-                else if (g_restore_on)
-                    g_restore_wait_until = std::max(g_restore_wait_until, H->time_seconds() + 1.5);
+                else if (g_guest_restore.task.active)
+                    g_guest_restore.task.wait_until = std::max(g_guest_restore.task.wait_until, H->time_seconds() + 1.5);
             }
         }
     }
