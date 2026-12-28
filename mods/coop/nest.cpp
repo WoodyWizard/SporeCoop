@@ -1,9 +1,58 @@
 #include "nest.h"
+#include "lifecycle.h"
+#include "net/interp.h"
+
+#include <algorithm>
+
+namespace nest {
+
+static constexpr float kMaxMigrateDna = 50.f; // Spore Creature stage migration goals award 25 or 50 DNA
+static constexpr float kMigrateSenderMaxDist = 80.f;
+static constexpr float kMigrateDeferredSenderMaxDist = 120.f;
+
+// BUG-2023: stash kKindMigrate if received outside Creature Stage or before the target nest streams in, and retry in tick().
+enum class SenderCheck { Accept, Retry, Reject };
+struct PendingMigrate {
+    bool active = false;
+    uint8_t from = 0;
+    net::Vec3 pos{};
+    float dna = 0.f;
+    double at = 0.0;
+    double next_try = 0.0;
+    double sender_until = 0.0;
+
+    bool sender_expired(double now) const { return sender_until > 0 && now >= sender_until; }
+
+    float max_dist(bool pending) const
+    {
+        return pending && !sender_until ? kMigrateDeferredSenderMaxDist : kMigrateSenderMaxDist;
+    }
+
+    SenderCheck check_sender(bool pending, uint8_t player, const net::Vec3& target, float award,
+                             double now, bool have_sender, float distance)
+    {
+        if (have_sender && distance <= max_dist(pending))
+            return SenderCheck::Accept;
+        // MSG_NEST can beat the next PlayerState. Keep the original radius and a fixed deadline.
+        if (!pending)
+            *this = {true, player, target, std::clamp(award, 0.f, kMaxMigrateDna), now, now + 0.1, now + 2.0};
+        return now < sender_until ? SenderCheck::Retry : SenderCheck::Reject;
+    }
+};
+static PendingMigrate g_pending_migrate;
+// Only a sender retry belongs to the current open world. A streaming wait can predate its first frame.
+LIFECYCLE_STATE("nest.migration_sender", lifecycle::kSession | lifecycle::kWorld, nullptr, [] {
+    if (g_pending_migrate.sender_until)
+        g_pending_migrate = {};
+}, []() -> size_t { return g_pending_migrate.active && g_pending_migrate.sender_until; });
+
+} // namespace nest
+
+#ifndef NEST_PURE_HELPERS_ONLY
 #include "actor_scope.h"
 #include "call_guard.h"
 #include "creature_rivals.h"
 #include "drama.h"
-#include "lifecycle.h"
 #include "npc.h"
 #include "player_rules.h"
 #include "revive.h"
@@ -14,7 +63,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <algorithm>
 #include <map>
 #include <set>
 #include <vector>
@@ -24,7 +72,6 @@
 #include "i18n.h"
 #include "mirror_fx.h"
 #include "modes.h"
-#include "net/interp.h"
 #include "net/protocol.h"
 #include "notify.h"
 #include "own_progress.h"
@@ -355,9 +402,6 @@ struct DeferredMateCall {
 };
 static std::vector<DeferredMateCall> g_defer_mate_calls;
 static bool g_defer_mate_scheduled = false;
-static constexpr float kMaxMigrateDna = 50.f; // Spore Creature stage migration goals award 25 or 50 DNA
-static constexpr float kMigrateSenderMaxDist = 80.f;
-static constexpr float kMigrateDeferredSenderMaxDist = 120.f;
 static float g_pending_migrate_dna = 0.f;
 static double g_pending_migrate_dna_until = 0.0;
 // BUG-2014: rate-limit and deduplicate kKindMigrate per nest herd so ping-ponging between nests cannot farm DNA.
@@ -376,16 +420,6 @@ struct PendingGuestMigDna {
     uint32_t world = 0;
 };
 static PendingGuestMigDna g_guest_mig_fallback;
-// BUG-2023: stash kKindMigrate if received outside Creature Stage or before the target nest streams in, and retry in tick().
-struct PendingMigrate {
-    bool active = false;
-    uint8_t from = 0;
-    net::Vec3 pos{};
-    float dna = 0.f;
-    double at = 0.0;
-    double next_try = 0.0;
-};
-static PendingMigrate g_pending_migrate;
 
 static void clear_stale_mate_near(const net::Vec3& new_nest)
 {
@@ -1457,7 +1491,8 @@ static bool apply_migrate(uint8_t from, const net::Vec3& pos, float dna_awarded,
                 have_sender = std::isfinite(sender_pos.x) && std::isfinite(sender_pos.y) && std::isfinite(sender_pos.z);
             }
         }
-        if (!have_sender && C.player_pos) {
+        // On retry the interpolated puppet may still trail the latest PlayerState.
+        if ((!have_sender || (from_pending && g_pending_migrate.sender_until)) && C.player_pos) {
             net::Vec3 ppos{};
             if (C.player_pos(from, ppos) && std::isfinite(ppos.x) && std::isfinite(ppos.y) && std::isfinite(ppos.z) &&
                 !(ppos.x == 0.f && ppos.y == 0.f && ppos.z == 0.f)) {
@@ -1465,13 +1500,15 @@ static bool apply_migrate(uint8_t from, const net::Vec3& pos, float dna_awarded,
                 have_sender = true;
             }
         }
-        const float max_dist = from_pending ? kMigrateDeferredSenderMaxDist : kMigrateSenderMaxDist;
         const float sdist = have_sender ? net::dist(sender_pos, nest_pos) : 1e9f;
-        if (!have_sender || sdist > max_dist) {
+        const auto check = g_pending_migrate.check_sender(from_pending, from, pos, dna_awarded, now, have_sender, sdist);
+        if (check == SenderCheck::Retry)
+            return false;
+        if (check == SenderCheck::Reject) {
             if (H && M)
                 H->log(M, SK_WARN,
                        "nest: rejected remote Together nest migration from player %u (have=%d dist=%.1f m > %.0f m)",
-                       (unsigned)from, (int)have_sender, sdist, max_dist);
+                       (unsigned)from, (int)have_sender, sdist, g_pending_migrate.max_dist(from_pending));
             return true;
         }
     }
@@ -1595,12 +1632,12 @@ static void apply_migrate_task(void*)
 {
     DeferredMigrateTask t = g_defer_migrate;
     g_defer_migrate.queued = false;
-    if (t.gen != g_nest_defer_gen || !C.sess || !C.sess->connected())
+    if (t.gen != g_nest_defer_gen || (t.from_pending && !g_pending_migrate.active) || !C.sess || !C.sess->connected())
         return;
     if (t.world_epoch && game::world_epoch() != t.world_epoch)
         return;
     if (apply_migrate(t.from, t.pos, t.wire_dna, t.now, t.from_pending))
-        g_pending_migrate.active = false;
+        g_pending_migrate = {};
 }
 
 static void queue_apply_migrate(uint8_t from, const net::Vec3& pos, float wire_dna, double now, bool from_pending)
@@ -1649,9 +1686,14 @@ void tick(double now)
         return;
     if (g_pending_migrate.active) {
         if (!C.sess || creature_rivals::active() || now - g_pending_migrate.at > 60.0) {
-            g_pending_migrate.active = false;
-        } else if (game::in_creature_stage() && game::avatar() && now >= g_pending_migrate.next_try) {
-            g_pending_migrate.next_try = now + 0.5;
+            g_pending_migrate = {};
+        } else if (g_pending_migrate.sender_expired(now)) {
+            H->log(M, SK_WARN, "nest: rejected remote Together nest migration from player %u: sender not near within 2 s",
+                   (unsigned)g_pending_migrate.from);
+            g_pending_migrate = {};
+        } else if (!g_defer_migrate.queued && game::in_creature_stage() && game::avatar() &&
+                   now >= g_pending_migrate.next_try) {
+            g_pending_migrate.next_try = now + (g_pending_migrate.sender_until ? 0.1 : 0.5);
             // Pass 3 (CC-04): defer apply_migrate outside Present().
             queue_apply_migrate(g_pending_migrate.from, g_pending_migrate.pos, g_pending_migrate.dna, now, true);
         }
@@ -2135,3 +2177,5 @@ void init(const SkHost* host, SkMod* mod, const Ctx& ctx)
 
 
 } // namespace nest
+
+#endif // NEST_PURE_HELPERS_ONLY
