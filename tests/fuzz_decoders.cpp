@@ -2741,7 +2741,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     case 9: { std::vector<uint32_t> i; dbpf::find_keys(v, 0x2B978C46u, 0x40626200u, i); std::string a, b; dbpf::metadata_names(v, a, b); break; }
     case 10: { upd::Pack p; std::string e; upd::parse_pack(v, p, e); break; }
     case 11: {
-        static Connection rx;
+        Connection rx;
         rx.conn_id = v.size() >= 10 ? Connection::peek_conn(v.data(), v.size()) : 0;
         rx.on_packet(v.data(), v.size(), 1000, [](uint8_t, Reader& pr) { std::vector<uint8_t> s(pr.left()); pr.raw(s.data(), s.size()); });
         break;
@@ -2826,6 +2826,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     case 18: { // Session datagram fuzzing (host or guest)
         if (v.empty())
             break;
+        g_clock = 1000;
         FakeTransport tr;
         Session s;
         s.set_transport(&tr);
