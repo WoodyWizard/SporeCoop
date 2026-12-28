@@ -30,6 +30,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # state instead (BUG-0430), the replacement named; the others assert the mod's own mechanism on purpose, next to a
 # check of the game's state in the same test.
 COUNTER_ALLOW = {
+    ('coop_civ_designs.py', 'refused'):
+        'the same check requires that the guest stayed in Civ after requesting the editor',
+    ('coop_creature_social.py', 'refused'):
+        'the refusal is the expected response to a second interaction after the species tables agree',
     ('coop_creature_e84.py', 'strays_removed'):
         'the same check also asserts the game objects (no untuned creature left); the counter says the removal ran',
     ('coop_creature_social.py', 'hidden_frames'):
@@ -60,6 +64,8 @@ COUNTER_ALLOW = {
         'as deferred',
     ('coop_notify.py', 'shown'):
         'the panels\' screen rectangles (the game\'s UI windows) are checked on the next line',
+    ('coop_rivals_tribe_polish.py', 'blocked'):
+        'the same check verifies the food mat returned no native action for a neutral target',
     ('coop_select.py', 'guards'):
         'a crash guard: that the guarded path ran is the point (the crash itself is the lab\'s invariant)',
     ('coop_space_stale.py', 'down'):
@@ -74,14 +80,20 @@ COUNTER_ALLOW = {
 
 
 def mod_counter_keys(root):
-    """keys printed as `key=%u` from a g_ variable, a member of one (civ.cpp's g_n.<counter>, C8 of 0.7.15) or its size,
-    of the mod and never from anything else"""
+    """Keep (command, key) for ambiguous fields and bare keys for unambiguous ones."""
     counters, other = set(), set()
+    counter = re.compile(r'\(?g_(?:(?:n|lobby|wstate|diag_ui|transfer|vote_stats|puppet_stats|dna_stats)\.)?'
+                         r'\w+(?:\.size\(\))?\)?')
     spec = re.compile(r'%[-+ #0-9.]*(?:ll|l|z|h)?[udixXfgcsp]')
     for f in glob.glob(os.path.join(root, 'mods', 'coop', '**', '*.cpp'), recursive=True):
         src = open(f, encoding='utf-8', errors='replace').read()
+        module = os.path.splitext(os.path.basename(f))[0]
         for m in re.finditer(r'((?:"(?:[^"\\]|\\.)*"\s*)+),([^;]*?)\);', src, re.S):
             fmt = ''.join(re.findall(r'"((?:[^"\\]|\\.)*)"', m.group(1)))
+            # Most commands live in their namesake module. A literal command
+            # in the status line takes precedence over that convention.
+            label = re.match(r'\s*coop\.(\w+)\b', fmt)
+            command = label[1] if label else module
             specs = list(spec.finditer(fmt))
             if not specs or '=' not in fmt:
                 continue
@@ -102,8 +114,11 @@ def mod_counter_keys(root):
                 km = re.search(r'(\w+)=$', fmt[:sm.start()])
                 if km:
                     a = re.sub(r'^\((?:unsigned|int|double|float|long|uint32_t|size_t)\)\s*', '', args[i])
-                    (counters if re.fullmatch(r'\(?g_(?:(?:n|lobby|wstate|diag_ui|transfer|vote_stats|puppet_stats|dna_stats)\.)?\w+(?:\.size\(\))?\)?', a) else other).add(km.group(1))
-    return counters - other
+                    (counters if counter.fullmatch(a) else other).add((command, km[1]))
+    # Unknown callers can use a bare field only if no command prints a game
+    # value of that name. A known caller only competes with its own command.
+    bare = {k for _, k in counters} - {k for _, k in other}
+    return bare | {(cmd, k) for cmd, k in counters - other if k not in bare}
 
 
 def counter_problems(root, keys):
@@ -120,27 +135,38 @@ def counter_problems(root, keys):
         base = os.path.basename(f)
 
         def direct(node):
-            return {k for k in key_re.findall(ast.get_source_segment(src, node) or '') if k in keys}
+            text = ast.get_source_segment(src, node) or ''
+            # Keep subcommand diagnostics (e.g. coop.tribe factions) apart
+            # from the module's own status. coop.X rivals lives in X_rivals.cpp.
+            commands = {cmd if sub in ('', 'status') else f'{cmd}_{sub}'
+                        for cmd, sub in re.findall(r'\bcoop\.(\w+)(?:[ \t]+([a-z_]\w*))?', text)}
+            for nm in ast.walk(node):
+                if isinstance(nm, ast.Name) and nm.id in sources:
+                    commands.update(sources[nm.id])
+            ks = {k for k in key_re.findall(text) if k in keys or any((cmd, k) in keys for cmd in commands)}
+            return ks, commands
+
         for fn in ast.walk(tree):
             if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
-            assigns = []  # (line, name, keys)
-            for n in ast.walk(fn):
+            assigned, sources = {}, {}
+            events = [n for n in ast.walk(fn) if isinstance(n, (ast.Assign, ast.Call))]
+            for n in sorted(events, key=lambda x: (x.lineno, x.col_offset)):
                 if isinstance(n, ast.Assign):
-                    ks = direct(n.value)
-                    for t in n.targets:
-                        for nm in ast.walk(t):
-                            if isinstance(nm, ast.Name):
-                                assigns.append((n.lineno, nm.id, ks))
-            for n in ast.walk(fn):
-                if not (isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == 'ck' and n.args):
+                    for target in n.targets:
+                        pairs = [(target, n.value)]
+                        if isinstance(target, ast.Tuple) and isinstance(n.value, ast.Tuple):
+                            pairs = zip(target.elts, n.value.elts)
+                        for dst, expr in pairs:
+                            if isinstance(dst, ast.Name):
+                                assigned[dst.id], sources[dst.id] = direct(expr)
                     continue
-                ks = direct(n.args[0])
+                if not (isinstance(n.func, ast.Name) and n.func.id == 'ck' and n.args):
+                    continue
+                ks, _ = direct(n.args[0])
                 for nm in ast.walk(n.args[0]):
-                    if isinstance(nm, ast.Name):  # the nearest assignment above the check
-                        last = [a for a in assigns if a[1] == nm.id and a[0] <= n.lineno]
-                        if last:
-                            ks |= max(last, key=lambda a: a[0])[2]
+                    if isinstance(nm, ast.Name):
+                        ks.update(assigned.get(nm.id, ()))
                 if not ks:
                     continue
                 text = '\n'.join(lines[n.lineno - 1:(n.end_lineno or n.lineno)])

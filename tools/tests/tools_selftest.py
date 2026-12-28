@@ -1021,6 +1021,19 @@ def test_testlint():
           f'a check on a mod counter is flagged, one on a value the mod reads from the game is not ({r.stdout[-300:]})')
     check('coop_b.py:6: the check rests on the mod\'s counter(s) zz_noticed' in r.stdout,
           'a check on a grouped DNA counter is flagged')
+    open(os.path.join(root, 'mods', 'coop', 'y.cpp'), 'w').write(
+        'void y(char* b) { snprintf(b, 99, "zz_sent=%u", state.zz_sent); }\n')
+    with open(t('coop_b.py'), 'a') as f:
+        f.write("    ck(num(r'zz_sent=(\\d+)', c.call('coop.y')['out']) > 0, 'state')\n")
+        f.write("    out = c.call('coop.x status')['out']\n"
+                "    ck(num(r'zz_sent=(\\d+)', out) > 0, 'sent')\n"
+                "    out = c.call('coop.y status')['out']\n"
+                "    ck(num(r'zz_sent=(\\d+)', out) > 0, 'state')\n")
+    r = run()
+    check('coop_b.py:9:' in r.stdout and 'coop_b.py:11:' not in r.stdout,
+          'checks follow the command of the nearest output assignment')
+    check('coop_b.py:4:' in r.stdout and 'coop_b.py:7:' not in r.stdout,
+          'an unrelated struct field does not hide a counter of another command')
     src = open(t('coop_b.py')).read().replace("'sent')", "'sent')  # counter: the message is the point")
     open(t('coop_b.py'), 'w').write(src)
     os.remove(t('coop_c.py'))
