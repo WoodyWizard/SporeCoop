@@ -638,6 +638,15 @@ static void test_fleet_leads()
     CHECK(local_role(false, 1, A, false, true, true, ann).role == FleetRole::None);
     CHECK(local_role(false, 1, A, true, false, false, {}).role == FleetRole::Mirror); // fix off with the host: 0.7.16
 
+    FleetDelivery remote{3, B, 2}, host{3, B, kHostId};
+    CHECK(remote.snapshot(3, B, FleetRole::Mirror, 2));
+    CHECK(!remote.snapshot(3, A, FleetRole::Mirror, 2));
+    CHECK(!remote.snapshot(3, B, FleetRole::Mirror, 1));
+    CHECK(host.snapshot(3, B, FleetRole::Mirror, kHostId));
+    CHECK(!host.snapshot(4, B, FleetRole::Mirror, kHostId));
+    CHECK(remote.combat(3, B, FleetRole::Leader, 2));
+    CHECK(!remote.combat(4, B, FleetRole::Leader, 2));
+
     // the relay checks: only the named leader's state, a follower's hit to the leader, the leader's damage to a follower
     std::vector<PeerPlace> pp{peer(0, A), peer(1, B), peer(2, B), peer(3, A)};
     std::vector<Lead> tab{{B, 2, 2, -1}};

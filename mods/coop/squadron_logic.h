@@ -168,6 +168,20 @@ struct RoleChoice {
     uint8_t leader = kNoLeader;
 };
 
+// Identity of the fleet that owned the ship ids at packet reception.
+struct FleetDelivery {
+    uint32_t epoch;
+    Place place;
+    uint8_t leader;
+
+    bool snapshot(uint32_t now, Place here, FleetRole role, uint8_t current) const
+    {
+        return epoch == now && (leader == kHostId ||
+               (role == FleetRole::Mirror && current == leader && here.world == place.world));
+    }
+    bool combat(uint32_t now, Place, FleetRole, uint8_t) const { return epoch == now; }
+};
+
 // A game's role. `host_here`: the host is in this guest's place (squadron Ctx::with_host, the 0.7.16 rule: it always
 // wins, so with the host there nothing differs from 0.7.16). `leads`: the host's announced table (a guest's copy).
 // `fix_on` false or a host without space 1.3 (`host_capable`): the 0.7.16 roles (Mirror of the host or None).
