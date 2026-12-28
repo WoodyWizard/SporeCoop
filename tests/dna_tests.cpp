@@ -506,12 +506,15 @@ static void shared_wallet_and_legacy_cache()
     CHECK(cache_away_total(live, 0).total < 0);
     CHECK(live.target(2) == wire::dna::Target::Shared && !live.tail.has);
     LegacyDnaSync sync;
-    sync.observe(1);
+    sync.observe(1, true); // MSG_HOST_WORLD on the ordered stream.
     CHECK(sync.accept(live.tail, 1, true)); // Initial 0.7.15 host.
     sync.observe(0); // Loading or editor.
     sync.observe(2);
     CHECK(!sync.accept(live.tail, 1, false)); // A late A packet must not be stamped as B.
     CHECK(!sync.accept(live.tail, 2, false)); // No fresh in-world host yet.
+    CHECK(!sync.accept(live.tail, 2, true)); // Multiple old reliable totals can trail PlayerState.
+    CHECK(!sync.accept(live.tail, 2, true));
+    sync.observe(2, true);
     sync.observe(2);
     wallet = 10;
     bar = 50;

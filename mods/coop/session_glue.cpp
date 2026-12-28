@@ -12,21 +12,26 @@ namespace coop_core {
 
 struct LegacyDnaSync {
     uint32_t world = 0;
+    uint32_t ordered_world = 0;
     bool awaiting = false;
 
-    void observe(uint32_t next)
+    void observe(uint32_t next, bool announced = false)
     {
         if (!next)
             return; // An editor or loading state does not identify a new save.
+        if (announced)
+            ordered_world = next;
         if (world && next != world)
             awaiting = true;
         world = next;
     }
 
-    // A PlayerState can overtake reliable MSG_DNA. Ignore untagged away totals
-    // and the first live batch after a switch. The next ordered refresh resumes gains.
+    // PlayerState can overtake several reliable totals. If the host announces saves,
+    // wait for its ordered MSG_HOST_WORLD too. The first live batch may straddle it.
     bool accept(const dna_own::Tail& tail, uint32_t local, bool live)
     {
+        if (!tail.has && ordered_world && ordered_world != world)
+            return false;
         if (awaiting && live && local == world && (!tail.has || tail.world == world)) {
             awaiting = false;
             return tail.has;
@@ -1520,9 +1525,9 @@ struct PendingGuestDna : wire::dna::Total {
 static PendingGuestDna g_guest_dna_pending;
 static uint32_t g_guest_dna_gen = 1;
 
-static void observe_dna_host_world(uint32_t world)
+static void observe_dna_host_world(uint32_t world, bool announced = false)
 {
-    g_legacy_dna.observe(world);
+    g_legacy_dna.observe(world, announced);
     // Invalidate on the first mismatch, even if the host is back by the time we flush.
     if (g_away_total.total >= 0 && g_away_total.tail.world != world)
         g_away_total = {};
@@ -2011,7 +2016,7 @@ static void handle_custom_message(uint8_t type, uint8_t from, net::Reader& r)
     case net::Route::HostWorld: {
         uint32_t w = r.u32();
         if (from == 0 && r.ok() && w != 0 && g_sess.role() == net::Role::Client) {
-            observe_dna_host_world(w);
+            observe_dna_host_world(w, true);
             g_wstate.host_save = w;
             g_wstate.host_save_heard++;
         }
