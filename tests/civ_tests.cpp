@@ -1000,6 +1000,52 @@ static void test_city_order_fifo()
     CHECK(owner == guest);
 }
 
+static void test_held_city_gift_slot_reuse()
+{
+    constexpr uint8_t host = 0, slot = 1;
+    const uint8_t gift[] = {kCmdGive, 1, slot, 1, 3, 0};
+    CHECK(!held_for_player(slot)({host, 11, 1.0, {kCmdGive, 1}}));
+    CHECK(!held_for_player(slot)({host, 11, 1.0, {kCmdGive, 1, 2, 1, 3, 0}}));
+    CHECK(!held_for_player(slot)({host, 11, 1.0, {kCmdBuy, 3, slot}}));
+    const auto& row = *busy_model::row_of(stage_epoch::index_of(stage_epoch::kCiv));
+    int city;
+    current = {&city, 17, 0x018C43E8};
+    for (bool replace : {false, true}) {
+        busy_model::HeldPump held;
+        CityOrders orders;
+        std::vector<void*> tasks;
+        uint8_t owner = host;
+        std::string slot_key = "A", claim = "host";
+        CHECK(held.hold(row, host, gift, sizeof gift, 11, 1.0)); // F9 while editing city 3
+        if (replace) {
+            CHECK(hold_spec_pick(held.q, slot, 11, 1.1)); // leaver as sender
+            std::erase_if(held.q.q, held_for_player(slot));
+            orders.forget(slot);
+            slot_key = "B";
+        }
+        for (int t = 2; t <= 6; ++t)
+            held.tick(row, true, 11, t, [&](const net::HeldCommands::Cmd& c) {
+                CHECK(c.bytes.size() == sizeof gift);
+                if (c.bytes.size() == sizeof gift)
+                    CHECK(orders.request({current, 7, c.from, c.bytes[2], CityOrders::Transfer},
+                                         [&](void* ticket) { tasks.push_back(ticket); }));
+            });
+        for (auto ticket : tasks) {
+            auto order = orders.take(ticket, 7);
+            if (order.city && order.allowed(owner) && order.arg == slot) {
+                owner = slot;
+                claim = slot_key;
+            }
+        }
+        if (replace) {
+            CHECK(owner == host && claim == "host");
+            CHECK(held.q.run == 0);
+        } else {
+            CHECK(owner == slot && claim == "A");
+        }
+    }
+}
+
 static void test_deferred_air_buy()
 {
     using namespace civ_rivals_logic;
@@ -1250,6 +1296,7 @@ int main()
     test_move_while_host_edits_city();
     test_planner_purchase();
     test_city_order_fifo();
+    test_held_city_gift_slot_reuse();
     test_deferred_air_buy();
     test_vehicle_retarget_after_planner();
     test_wp3_planner_turret_sell();

@@ -1183,8 +1183,10 @@ COOP_FIX("civ.cmd_hold", "BUG-0693", g_fix_cmd_hold,
 // the guest told at most every 5 s that its command waits)
 static busy_model::HeldPump g_held;
 static const busy_model::Row& held_row() { return *busy_model::row_of(stage_epoch::index_of(modes::kCiv)); }
-PLAYER_STATE("civ.held_cmds", [](uint8_t id) { g_held.forget(id); }, // BUG-0422 / BUG-0693: a leaver's held commands
-             [](uint8_t id) -> size_t { return g_held.held_of(id); });
+PLAYER_STATE("civ.held_cmds", [](uint8_t id) { std::erase_if(g_held.q.q, civlogic::held_for_player(id)); },
+             [](uint8_t id) -> size_t {
+                 return std::count_if(g_held.q.q.begin(), g_held.q.q.end(), civlogic::held_for_player(id));
+             });
 static uint32_t g_cmd_world; // BUG-0693: the save this game last played the stage in (modes::current_world)
 
 void queue_spec_pick(uint8_t from)
