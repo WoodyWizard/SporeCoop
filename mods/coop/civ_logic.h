@@ -47,6 +47,15 @@ inline void accepted_vehicle_order(net::HeldCommands* pending, uint8_t from, uin
     });
 }
 
+template <class FreeVehicle>
+inline bool planner_holds_order(net::Reader r, bool live, FreeVehicle&& free_vehicle)
+{
+    // A move only replaces this vehicle's route. Targeted orders can affect the edited city.
+    if (!live || r.left() < 3 || r.u8() != kCmdMove)
+        return true;
+    return !free_vehicle(r.u16());
+}
+
 // ---------------- money ----------------
 
 // a guest's AddMoney on the player civilization is its local economy (its copy of the derricks, the city income): the

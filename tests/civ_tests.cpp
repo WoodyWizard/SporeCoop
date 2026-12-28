@@ -26,6 +26,28 @@ static int g_fail = 0;
 
 using namespace civlogic;
 
+static void test_move_while_host_edits_city()
+{
+    net::Writer move;
+    move.u8(kCmdMove);
+    move.u16(273);
+    move.f32(4.f);
+    move.f32(-5.f);
+    move.f32(7.f);
+    move.u32(1);
+    auto held = [&](bool live, uint16_t free_id) {
+        return planner_holds_order(net::Reader(move.data.data(), move.size()), live,
+                                   [=](uint16_t id) { return id == free_id; });
+    };
+    CHECK(!held(true, 273)); // guest's free vehicle can move while host simulation runs
+    CHECK(held(true, 17));   // held by the planner, gone or another player's
+    CHECK(held(false, 273)); // legacy global pause
+    move.data[0] = kCmdOrder;
+    CHECK(held(true, 273)); // attack may target the city being edited
+    move.data[0] = 2;
+    CHECK(held(true, 273)); // purchase
+}
+
 static void test_vehicle_retarget_after_planner()
 {
     for (uint8_t latest : {kCmdMove, kCmdOrder}) {
@@ -779,6 +801,7 @@ static void test_space_planner_sync()
 
 int main()
 {
+    test_move_while_host_edits_city();
     test_vehicle_retarget_after_planner();
     test_money();
     test_audit_v1();
