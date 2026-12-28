@@ -2206,6 +2206,38 @@ static void test_guest_add_act_marker_undo()
     CHECK(host.state.markers.at(1).act == 2 && guest.state.markers.at(1).act == 2);
 }
 
+static void test_guest_insert_preserves_other_authors()
+{
+    HostEditor host;
+    OpApplied a;
+    OpReject r;
+    OpData add, undo, redo;
+    add.kind = OP_ADD_ACT;
+    undo.kind = OP_UNDO;
+    redo.kind = OP_REDO;
+    host.start_session(mk_key(7), 7, 1, 0, {}, {}, 0);
+    auto create = mk_create(3, 1, 2, 3);
+    CHECK(host.apply_op(0, 1, create, 1, a, r));
+    add.act = 1;
+    CHECK(host.apply_op(1, 1, add, 2, a, r));
+    CHECK(host.apply_op(0, 2, undo, 3, a, r));
+    CHECK(host.state.markers.empty() && host.state.num_acts == 2);
+    CHECK(host.apply_op(0, 3, redo, 4, a, r));
+    CHECK(host.state.markers.at(1).act == 0);
+
+    // A middle insertion shifts both an existing marker and a pending Redo.
+    create.act = 1;
+    CHECK(host.apply_op(0, 4, create, 5, a, r));
+    CHECK(host.apply_op(2, 1, create, 6, a, r));
+    CHECK(host.apply_op(2, 2, undo, 7, a, r));
+    CHECK(host.apply_op(1, 2, add, 8, a, r));
+    CHECK(host.apply_op(0, 5, undo, 9, a, r));
+    CHECK(host.apply_op(0, 6, redo, 10, a, r));
+    CHECK(host.apply_op(2, 3, redo, 11, a, r));
+    CHECK(host.state.markers.at(2).act == 2);
+    CHECK(host.state.markers.count(3) && host.state.markers.at(3).act == 2);
+}
+
 static void test_concurrent_undo_conflicts()
 {
     HostEditor host;
@@ -2439,6 +2471,7 @@ int main()
     test_act_restore_after_marker_and_goal_undo();
     test_deleted_act_resource_conflict();
     test_guest_add_act_marker_undo();
+    test_guest_insert_preserves_other_authors();
     test_concurrent_undo_conflicts();
     test_marker_uid_allocation();
     test_family_gating();
