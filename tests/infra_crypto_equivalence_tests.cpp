@@ -195,6 +195,10 @@ struct RawZipEntry {
     uint32_t local_usize = 0;
     uint16_t comment_len = 0;
     uint16_t disk_start = 0;
+    uint16_t ver_made = 20;
+    uint32_t ext_attr = 0;
+    std::vector<uint8_t> extra;
+    std::vector<uint8_t> local_extra;
     bool auto_fields = true;
 };
 
@@ -243,12 +247,13 @@ std::vector<uint8_t> build_raw_zip(const std::vector<RawZipEntry>& entries,
         put32(out, lcsize);
         put32(out, lusize);
         put16(out, (uint16_t)e.name.size());
-        put16(out, 0);
+        put16(out, (uint16_t)e.local_extra.size());
         out.insert(out.end(), e.name.begin(), e.name.end());
+        out.insert(out.end(), e.local_extra.begin(), e.local_extra.end());
         out.insert(out.end(), e.comp_data.begin(), e.comp_data.end());
 
         put32(cd, 0x02014B50u);
-        put16(cd, 20);
+        put16(cd, e.ver_made);
         put16(cd, 20);
         put16(cd, e.flags);
         put16(cd, e.method);
@@ -258,13 +263,14 @@ std::vector<uint8_t> build_raw_zip(const std::vector<RawZipEntry>& entries,
         put32(cd, csize);
         put32(cd, usize);
         put16(cd, (uint16_t)e.name.size());
-        put16(cd, 0);
+        put16(cd, (uint16_t)e.extra.size());
         put16(cd, e.comment_len);
         put16(cd, e.disk_start);
         put16(cd, 0);
-        put32(cd, 0);
+        put32(cd, e.ext_attr);
         put32(cd, loc);
         cd.insert(cd.end(), e.name.begin(), e.name.end());
+        cd.insert(cd.end(), e.extra.begin(), e.extra.end());
         cd.insert(cd.end(), e.comment_len, 'c');
     }
 
@@ -503,22 +509,25 @@ void test_sreport_zip_and_round()
         CHECK(why == "local header mismatch");
     }
 
-    // 3c. Deflate (method 8) valid entry vs deflate zip bomb (> per-entry limit and > total limit)
+    // 3c. INF-01 hardening: reject ALL DEFLATE (method 8), extra fields (xlen/lxlen, e.g. Info-ZIP 0x7075),
+    // and Unix symlinks, since sc_zip.hpp only emits stored DOS archives with zero extra fields.
     {
-        RawZipEntry ok_deflate;
-        ok_deflate.name = "logs/compressed.log";
-        ok_deflate.comp_data = {0x03, 0x00, 0x01, 0x02};
-        ok_deflate.auto_fields = false;
-        ok_deflate.method = ok_deflate.local_method = 8;
-        ok_deflate.csize = ok_deflate.local_csize = 4;
-        ok_deflate.usize = ok_deflate.local_usize = 256;
-        ok_deflate.crc = ok_deflate.local_crc = 0x12345678u;
-        auto z = build_raw_zip({ok_deflate});
+        // Attack vector 1a: DEFLATE fake header / small payload (method 8 must be rejected outright)
+        RawZipEntry deflate_fake;
+        deflate_fake.name = "logs/compressed.log";
+        deflate_fake.comp_data = {0x03, 0x00, 0x01, 0x02};
+        deflate_fake.auto_fields = false;
+        deflate_fake.method = deflate_fake.local_method = 8;
+        deflate_fake.csize = deflate_fake.local_csize = 4;
+        deflate_fake.usize = deflate_fake.local_usize = 256;
+        deflate_fake.crc = deflate_fake.local_crc = 0xDEADBEEFu;
+        auto z = build_raw_zip({deflate_fake});
         why.clear();
-        CHECK(check_zip(z.data(), z.size(), &why));
+        CHECK(!check_zip(z.data(), z.size(), &why));
+        CHECK(why == "method 8");
     }
     {
-        // Single deflate entry exceeding kMaxEntryUncompressed (64 MiB + 1)
+        // Attack vector 1b: Single deflate entry exceeding kMaxEntryUncompressed (64 MiB + 1)
         RawZipEntry bomb;
         bomb.name = "logs/bomb.log";
         bomb.comp_data = {0x00, 0x00};
@@ -530,10 +539,10 @@ void test_sreport_zip_and_round()
         auto z = build_raw_zip({bomb});
         why.clear();
         CHECK(!check_zip(z.data(), z.size(), &why));
-        CHECK(why == "uncompressed size too big");
+        CHECK(why == "method 8");
     }
     {
-        // 5 deflate entries each 60 MiB (<= 64 MiB individually, 300 MiB > 256 MiB total cap)
+        // Attack vector 1c: 5 deflate entries each 60 MiB (300 MiB total)
         std::vector<RawZipEntry> multi_bomb;
         for (int i = 0; i < 5; i++) {
             RawZipEntry e;
@@ -549,7 +558,56 @@ void test_sreport_zip_and_round()
         auto z = build_raw_zip(multi_bomb);
         why.clear();
         CHECK(!check_zip(z.data(), z.size(), &why));
-        CHECK(why == "uncompressed size too big");
+        CHECK(why == "method 8");
+    }
+    {
+        // Attack vector 2a: Info-ZIP 0x7075 Unicode Path extra field in central header overriding filename
+        std::string fake_path = "../../pwn.bat";
+        std::vector<uint8_t> upath;
+        put16(upath, 0x7075u);
+        put16(upath, (uint16_t)(5 + fake_path.size()));
+        upath.push_back(1);
+        put32(upath, net::crc32_update(0, reinterpret_cast<const uint8_t*>("logs/a.log"), 10));
+        upath.insert(upath.end(), fake_path.begin(), fake_path.end());
+
+        RawZipEntry cd_extra;
+        cd_extra.name = "logs/a.log";
+        cd_extra.comp_data = {'o', 'k'};
+        cd_extra.extra = upath;
+        auto z_cd = build_raw_zip({cd_extra});
+        why.clear();
+        CHECK(!check_zip(z_cd.data(), z_cd.size(), &why));
+        CHECK(why == "entry extra field");
+
+        // Attack vector 2b: Non-zero local extra field (lxlen != 0)
+        RawZipEntry loc_extra;
+        loc_extra.name = "logs/a.log";
+        loc_extra.comp_data = {'o', 'k'};
+        loc_extra.local_extra = upath;
+        auto z_loc = build_raw_zip({loc_extra});
+        why.clear();
+        CHECK(!check_zip(z_loc.data(), z_loc.size(), &why));
+        CHECK(why == "local extra field");
+    }
+    {
+        // Attack vector 3: Unix symlink entry (ver_made host OS = 3, S_IFLNK = 0120000 in upper 16 bits)
+        RawZipEntry sym;
+        sym.name = "logs/a.log";
+        const char* target = "/etc/passwd";
+        sym.comp_data.assign(target, target + strlen(target));
+        sym.ver_made = (3u << 8) | 20u;
+        sym.ext_attr = 0120777u << 16;
+        auto z_sym = build_raw_zip({sym});
+        why.clear();
+        CHECK(!check_zip(z_sym.data(), z_sym.size(), &why));
+        CHECK(why == "unix symlink");
+
+        // Positive control: Unix regular file (S_IFREG = 0100644) with stored method and zero extra fields is valid
+        RawZipEntry reg = sym;
+        reg.ext_attr = 0100644u << 16;
+        auto z_reg = build_raw_zip({reg});
+        why.clear();
+        CHECK(check_zip(z_reg.data(), z_reg.size(), &why));
     }
 
     // 3d. Path traversal, Windows reserved names, and disallowed extensions
