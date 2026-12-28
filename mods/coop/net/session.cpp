@@ -1384,8 +1384,14 @@ void Session::flush(uint32_t now)
         // so they all go out (up to 64 more packets): a cell pool snapshot is one ~900-byte chunk per
         // 14 cells and used to push the player state queued after it past the limit
         int burst = p->conn.rtt_ms < 40.f ? (int)kAckWindow : (int)kAckWindow / 3;
-        for (int i = 0; (i < burst || (i < burst + 64 && p->conn.unreliable_queued() > 0)) && p->conn.build_packet(now, pkt); i++)
+        for (int i = 0; i < burst || (i < burst + 64 && p->conn.unreliable_queued() > 0); i++) {
+            // BUG-2129: reserve packet 1 inside the normal burst after the first pose packet for
+            // eligible reliable work so continuous unreliable snapshots cannot starve chat or events.
+            bool rel_first = (i == 1 && i < burst);
+            if (!p->conn.build_packet(now, pkt, rel_first))
+                break;
             tr_->send_to(p->conn.remote, pkt.data(), pkt.size());
+        }
         p->conn.drop_unreliable();
         auto& st = p->conn.stats; // BUG-0612: an unreliable message too big for any packet, said (the first, then 1 in 100)
         if (st.unrel_too_big != st.unrel_too_big_logged && (st.unrel_too_big_logged == 0 || st.unrel_too_big % 100 == 0)) {

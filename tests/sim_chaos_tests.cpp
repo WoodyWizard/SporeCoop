@@ -12,10 +12,12 @@
 #include <vector>
 
 #include "adventure_logic.h"
+#include "cell_logic.h"
 #include "mirror_registry.h"
 #include "net/interp.h"
 #include "net/snapshot_rx.h"
 #include "sim_harness.h"
+#include "typed_text.h"
 #include "wire/adventure.h"
 #include "world_resume.h"
 
@@ -496,6 +498,309 @@ static void test_20seed_4p_chaos_sweep()
     }
 }
 
+// 7. BUG-2129: reliable chat and gameplay updates must make progress during continuous Cell snapshots
+// using the real split frame order: update_receive -> stage enqueue -> send_state -> flush_now.
+static void test_bug2129_cell_snapshot_reliable_progress()
+{
+    printf("sim: BUG-2129 reliable progress during continuous Cell snapshots\n");
+    struct CaseResult {
+        uint32_t long_chat_during = 0;
+        uint32_t short_chat_during = 0;
+        uint32_t food_during = 0;
+        uint32_t food_after = 0;
+        uint32_t sustained_during = 0;
+        uint32_t dups = 0;
+        uint32_t poses = 0;
+        uint32_t chunks = 0;
+        uint32_t max_rel_latency_ms = 0;
+        uint32_t max_pending_during = 0;
+        uint64_t mtu_drops = 0;
+    };
+
+    auto run_case = [&](const char* label, int num_guests, int cells, unsigned cjk_chars, int dt, bool sustained,
+                        bool lossy, bool bottleneck_1500k) -> std::vector<CaseResult> {
+        sim::VirtualRouter router(2129u + (uint64_t)cells + (uint64_t)num_guests * 17u + (uint64_t)dt);
+        if (bottleneck_1500k) {
+            router.host_up = {35, 10, 0.01, 0.0, 0.02, 20, 0, 0, 0.0, 1500, 128 * 1024, net::kMaxPacket};
+            router.guest_up = {35, 10, 0.01, 0.0, 0.02, 20, 0, 0, 0.0, 10000, 128 * 1024, net::kMaxPacket};
+        } else if (lossy) {
+            router.host_up = {25, 8, 0.03, 0.0, 0.02, 15, 0, 0, 0.0, 0, 128 * 1024, net::kMaxPacket};
+            router.guest_up = {25, 8, 0.03, 0.0, 0.02, 15, 0, 0, 0.0, 0, 128 * 1024, net::kMaxPacket};
+        }
+
+        sim::PeerNode host(router, (uint32_t)dt);
+        std::vector<std::unique_ptr<sim::PeerNode>> guests;
+        std::string err;
+        CHECK(host.sess.host(47810, "Host", err), "%s: host failed: %s", label, err.c_str());
+        for (int g = 0; g < num_guests; g++) {
+            guests.push_back(std::make_unique<sim::PeerNode>(router, (uint32_t)dt));
+            CHECK(guests.back()->sess.join("127.0.0.1:47810", "Guest" + std::to_string(g + 1), err),
+                  "%s: guest %d join failed", label, g + 1);
+        }
+        for (int i = 0; i < 40; i++) {
+            router.advance((uint32_t)dt);
+            host.sess.update();
+            bool all_conn = true;
+            for (auto& g : guests) {
+                g->sess.update();
+                if (!g->sess.connected())
+                    all_conn = false;
+            }
+            if (all_conn && i >= 10)
+                break;
+        }
+        CHECK(host.sess.players().size() == (size_t)(num_guests + 1), "%s: expected %d players, got %zu", label,
+              num_guests + 1, host.sess.players().size());
+
+        unsigned typed = 0;
+        bool enter = false;
+        std::string long_msg =
+            typed_text::apply("", std::u16string(cjk_chars, u'\u65E5') + u"\r", 120, enter, typed);
+        CHECK(enter && typed == cjk_chars && long_msg.size() == cjk_chars * 3u, "%s: typed_text size mismatch", label);
+
+        struct RxTrack {
+            uint32_t long_chat = 0;
+            uint32_t short_chat = 0;
+            std::set<uint32_t> food_ids;
+            std::set<uint32_t> sustained_ids;
+            uint32_t dups = 0;
+            uint32_t poses = 0;
+            uint32_t chunks = 0;
+            uint32_t max_rel_latency_ms = 0;
+            uint32_t max_pending = 0;
+        };
+        std::vector<RxTrack> rx((size_t)num_guests);
+        uint32_t long_sent_ms = router.now_ms;
+        uint32_t short_sent_ms = 0;
+
+        for (int g = 0; g < num_guests; g++) {
+            guests[g]->sess.cb.chat = [&, g](uint8_t, const std::string& msg) {
+                if (msg == long_msg) {
+                    if (rx[g].long_chat > 0)
+                        rx[g].dups++;
+                    rx[g].long_chat++;
+                    rx[g].max_rel_latency_ms = std::max(rx[g].max_rel_latency_ms, router.now_ms - long_sent_ms);
+                } else if (msg == "Hi") {
+                    if (rx[g].short_chat > 0)
+                        rx[g].dups++;
+                    rx[g].short_chat++;
+                    rx[g].max_rel_latency_ms = std::max(rx[g].max_rel_latency_ms, router.now_ms - short_sent_ms);
+                }
+            };
+            guests[g]->sess.cb.player_state = [&, g](const net::PlayerState&) { rx[g].poses++; };
+            guests[g]->sess.cb.custom = [&, g](uint8_t t, uint8_t, net::Reader& r) {
+                if (t == net::MSG_CELL_STATE) {
+                    rx[g].chunks++;
+                } else if (t == net::MSG_CELL_FOOD) {
+                    uint32_t seq = r.u32();
+                    uint32_t sent_ms = r.u32();
+                    if (r.ok()) {
+                        if (!rx[g].food_ids.insert(seq).second)
+                            rx[g].dups++;
+                        rx[g].max_rel_latency_ms = std::max(rx[g].max_rel_latency_ms, router.now_ms - sent_ms);
+                    }
+                } else if (t == net::MSG_CELL_EAT) {
+                    uint32_t seq = r.u32();
+                    uint32_t sent_ms = r.u32();
+                    if (r.ok()) {
+                        if (!rx[g].sustained_ids.insert(seq).second)
+                            rx[g].dups++;
+                        rx[g].max_rel_latency_ms = std::max(rx[g].max_rel_latency_ms, router.now_ms - sent_ms);
+                    }
+                }
+            };
+        }
+
+        // Enqueue the 300B UTF-8 host chat right as streaming begins (matches perf-pace.cpp)
+        host.sess.send_chat(long_msg);
+
+        std::vector<cell_logic::LinkPace> paces((size_t)num_guests);
+        std::vector<uint64_t> cellbytes((size_t)num_guests, 0);
+        net::PlayerState st{};
+        st.mode = 0x01654C00u;
+        st.pos = {77.f, 0.f, 1.f};
+        uint32_t prev_snap_ms = 0;
+        uint32_t food_seq = 0;
+        uint32_t sustained_seq = 0;
+        const int nframes = 10000 / dt;
+        const int food_period = 2100 / dt;
+        const int sky_period = 1100 / dt;
+
+        for (int i = 0; i < nframes; i++) {
+            router.advance((uint32_t)dt);
+            // Real split frame order: update_receive -> stage enqueue -> send_state -> flush_now
+            host.sess.update_receive();
+            if (i == 1000 / dt) {
+                short_sent_ms = router.now_ms;
+                host.sess.send_chat("Hi");
+            }
+            if (i % food_period == 0) {
+                food_seq++;
+                for (int g = 0; g < num_guests; g++) {
+                    uint8_t gid = guests[g]->sess.my_id();
+                    net::Writer f;
+                    f.u32(food_seq);
+                    f.u32(router.now_ms);
+                    f.data.resize(21, 0x33);
+                    host.sess.send_reliable_to(gid, net::MSG_CELL_FOOD, f);
+                }
+            }
+            if (sustained && i >= 1 && i <= 40) {
+                sustained_seq++;
+                for (int g = 0; g < num_guests; g++) {
+                    uint8_t gid = guests[g]->sess.my_id();
+                    net::Writer sw;
+                    sw.u32(sustained_seq);
+                    sw.u32(router.now_ms);
+                    sw.data.resize(128, 0x44);
+                    host.sess.send_reliable_to(gid, net::MSG_CELL_EAT, sw);
+                }
+            }
+            if (i % sky_period == 0) {
+                for (int g = 0; g < num_guests; g++) {
+                    uint8_t gid = guests[g]->sess.my_id();
+                    net::Writer sky;
+                    sky.data.resize(16, 0x11);
+                    host.sess.send_unreliable_to(gid, net::MSG_WORLD_TIME, sky);
+                }
+            }
+            if ((router.now_ms - prev_snap_ms) >= 100u) {
+                double snap_dt = prev_snap_ms ? (double)(router.now_ms - prev_snap_ms) / 1000.0 : 0.1;
+                prev_snap_ms = router.now_ms;
+                for (int g = 0; g < num_guests; g++) {
+                    uint8_t gid = guests[g]->sess.my_id();
+                    net::Connection* conn = host.sess.conn_to(gid);
+                    if (!conn)
+                        continue;
+                    paces[g].observe((double)router.now_ms / 1000.0, conn->stats.packets_sent, conn->stats.lost,
+                                     cellbytes[g]);
+                    paces[g].refill(snap_dt);
+                    int count = paces[g].round_cells(std::min(900, cells));
+                    if (!lossy && !bottleneck_1500k)
+                        CHECK(count == cells && !paces[g].limited(), "%s: unexpected pace limit count=%d", label, count);
+                    for (int k = 0; k < count && paces[g].may_send(); k += 14) {
+                        net::Writer w;
+                        w.data.resize((size_t)(9 + 63 * std::min(14, count - k)), 0x22);
+                        paces[g].spent(w.size() + 4);
+                        cellbytes[g] += w.size() + 4;
+                        CHECK(host.sess.send_unreliable_to(gid, net::MSG_CELL_STATE, w), "%s: send cell chunk failed",
+                              label);
+                    }
+                }
+            }
+            host.sess.send_state(st);
+            host.sess.flush_now();
+            for (int g = 0; g < num_guests; g++) {
+                uint8_t gid = guests[g]->sess.my_id();
+                rx[g].max_pending = std::max(rx[g].max_pending, (uint32_t)host.sess.pending_to(gid));
+                guests[g]->sess.update();
+            }
+        }
+
+        std::vector<CaseResult> res((size_t)num_guests);
+        for (int g = 0; g < num_guests; g++) {
+            res[g].long_chat_during = rx[g].long_chat;
+            res[g].short_chat_during = rx[g].short_chat;
+            res[g].food_during = (uint32_t)rx[g].food_ids.size();
+            res[g].sustained_during = (uint32_t)rx[g].sustained_ids.size();
+            res[g].poses = rx[g].poses;
+            res[g].chunks = rx[g].chunks;
+            res[g].max_rel_latency_ms = rx[g].max_rel_latency_ms;
+            res[g].max_pending_during = rx[g].max_pending;
+            res[g].mtu_drops = router.stats.dropped_mtu;
+        }
+        // Drain briefly after streaming stops to confirm no permanently lost reliable items under loss/bottleneck
+        for (int i = 0; i < 20; i++) {
+            router.advance((uint32_t)dt);
+            host.sess.update();
+            for (auto& g : guests)
+                g->sess.update();
+        }
+        for (int g = 0; g < num_guests; g++) {
+            res[g].food_after = (uint32_t)rx[g].food_ids.size();
+            res[g].dups = rx[g].dups;
+            res[g].mtu_drops = router.stats.dropped_mtu;
+        }
+        printf("  %-26s g0: long=%u short=%u food=%u/%u sust=%u poses=%u chunks=%u max_lat=%ums max_pend=%u dups=%u\n",
+               label, res[0].long_chat_during, res[0].short_chat_during, res[0].food_during, res[0].food_after,
+               res[0].sustained_during, res[0].poses, res[0].chunks, res[0].max_rel_latency_ms,
+               res[0].max_pending_during, res[0].dups);
+        return res;
+    };
+
+    // Primary failing cases on baseline: 125 ms/frame x 10 s, 300B UTF-8 chat + short chat + 5 food
+    for (int cells : {588, 900}) {
+        for (int ng : {1, 3}) {
+            std::string lbl = std::to_string(cells) + "c_" + std::to_string(ng + 1) + "p_125ms_300B";
+            auto rs = run_case(lbl.c_str(), ng, cells, 100, 125, false, false, false);
+            for (int g = 0; g < ng; g++) {
+                CHECK(rs[g].long_chat_during == 1, "%s g%d: long chat stalled (%u)", lbl.c_str(), g,
+                      rs[g].long_chat_during);
+                CHECK(rs[g].short_chat_during == 1, "%s g%d: short chat stalled (%u)", lbl.c_str(), g,
+                      rs[g].short_chat_during);
+                CHECK(rs[g].food_during == 5, "%s g%d: food stalled during stream (%u/5)", lbl.c_str(), g,
+                      rs[g].food_during);
+                CHECK(rs[g].dups == 0, "%s g%d: duplicates=%u", lbl.c_str(), g, rs[g].dups);
+                CHECK(rs[g].mtu_drops == 0, "%s g%d: mtu_drops=%llu", lbl.c_str(), g,
+                      (unsigned long long)rs[g].mtu_drops);
+                CHECK(rs[g].poses == 80, "%s g%d: expected 80 poses, got %u", lbl.c_str(), g, rs[g].poses);
+                if (cells == 900)
+                    CHECK(rs[g].chunks == 5200, "%s g%d: expected 5200 chunks, got %u", lbl.c_str(), g, rs[g].chunks);
+                else
+                    CHECK(rs[g].chunks == 3360, "%s g%d: expected 3360 chunks, got %u", lbl.c_str(), g, rs[g].chunks);
+                CHECK(rs[g].max_rel_latency_ms <= 500, "%s g%d: high rel latency %ums", lbl.c_str(), g,
+                      rs[g].max_rel_latency_ms);
+            }
+        }
+    }
+
+    // Controls: 240B chat, 250 cells, 66 ms frames
+    {
+        auto r240 = run_case("ctrl_900c_2p_125ms_240B", 1, 900, 80, 125, false, false, false);
+        CHECK(r240[0].long_chat_during == 1 && r240[0].short_chat_during == 1 && r240[0].food_during == 5 &&
+              r240[0].dups == 0 && r240[0].poses == 80 && r240[0].chunks == 5200);
+        auto r250 = run_case("ctrl_250c_2p_125ms_300B", 1, 250, 100, 125, false, false, false);
+        CHECK(r250[0].long_chat_during == 1 && r250[0].short_chat_during == 1 && r250[0].food_during == 5 &&
+              r250[0].dups == 0 && r250[0].poses == 80);
+        auto r66 = run_case("ctrl_900c_2p_66ms_300B", 1, 900, 100, 66, false, false, false);
+        CHECK(r66[0].long_chat_during == 1 && r66[0].short_chat_during == 1 && r66[0].food_during == 5 &&
+              r66[0].dups == 0);
+    }
+
+    // Sustained reliable traffic during continuous 900-cell snapshots
+    {
+        auto rs = run_case("sustained_900c_2p_125ms", 1, 900, 100, 125, true, false, false);
+        CHECK(rs[0].long_chat_during == 1 && rs[0].short_chat_during == 1 && rs[0].food_during == 5);
+        CHECK(rs[0].sustained_during == 40, "sustained reliable stalled (%u/40)", rs[0].sustained_during);
+        CHECK(rs[0].dups == 0 && rs[0].poses == 80 && rs[0].chunks == 5200 && rs[0].mtu_drops == 0);
+    }
+
+    // Lossy link (3% packet loss) + continuous 900-cell snapshots
+    {
+        auto rs = run_case("loss3pct_900c_2p_125ms", 1, 900, 100, 125, false, true, false);
+        CHECK(rs[0].long_chat_during == 1 && rs[0].short_chat_during == 1 && rs[0].food_during == 5 &&
+              rs[0].dups == 0 && rs[0].mtu_drops == 0);
+    }
+
+    // Shared 1.5 Mbit/s host uplink bottleneck + continuous Cell snapshots + reliable traffic
+    // (2p 900 cells = ~3.7 Mbit/s offered load, 4p 250 cells = ~3.1 Mbit/s offered load, both >2x bottleneck)
+    {
+        auto r2 = run_case("bottleneck1500k_2p_900c", 1, 900, 100, 125, false, false, true);
+        CHECK(r2[0].long_chat_during == 1 && r2[0].short_chat_during == 1 && r2[0].food_after == 5 &&
+              r2[0].food_during >= 4 && r2[0].dups == 0 && r2[0].mtu_drops == 0,
+              "bottleneck 2p: long=%u short=%u food=%u/%u dups=%u", r2[0].long_chat_during,
+              r2[0].short_chat_during, r2[0].food_during, r2[0].food_after, r2[0].dups);
+
+        auto r4 = run_case("bottleneck1500k_4p_250c", 3, 250, 100, 125, false, false, true);
+        for (int g = 0; g < 3; g++) {
+            CHECK(r4[g].long_chat_during == 1 && r4[g].short_chat_during == 1 && r4[g].food_after == 5 &&
+                  r4[g].food_during >= 4 && r4[g].dups == 0 && r4[g].mtu_drops == 0,
+                  "bottleneck 4p g%d: long=%u short=%u food=%u/%u dups=%u", g, r4[g].long_chat_during,
+                  r4[g].short_chat_during, r4[g].food_during, r4[g].food_after, r4[g].dups);
+        }
+    }
+}
+
 int main()
 {
     test_4p_shared_uplink_mtu();
@@ -504,6 +809,7 @@ int main()
     test_nat_rebind_and_churn();
     test_cell_warm_resume_matrix();
     test_20seed_4p_chaos_sweep();
+    test_bug2129_cell_snapshot_reliable_progress();
     printf("sim_chaos_tests: %d checks, %d failed\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }

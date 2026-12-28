@@ -130,7 +130,9 @@ public:
     }
 
     // Builds the next datagram if anything is due (messages, acks, keepalive).
-    bool build_packet(uint32_t now, std::vector<uint8_t>& out);
+    // reliable_first: pack eligible reliable messages ahead of unreliable ones (BUG-2129; falls back
+    // to ordinary unreliable-first packing when no reliable message is due).
+    bool build_packet(uint32_t now, std::vector<uint8_t>& out, bool reliable_first = false);
     // Parses a datagram, updates acks, delivers messages in order. false = invalid packet.
     bool on_packet(const uint8_t* data, size_t n, uint32_t now, const Deliver& deliver);
 

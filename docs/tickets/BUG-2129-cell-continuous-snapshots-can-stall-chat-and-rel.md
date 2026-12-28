@@ -9,9 +9,9 @@ source: Local follow-up review and isolated regression checks
 role: both
 versions: 0.8.14 (main at 99cfca9b)
 fixed_in:
-branch:
+branch: cq/w1-net-sched
 commits:
-tests:
+tests: tests/sim_chaos_tests.cpp, tools/tests/coop_chat_long.py
 signature:
 docs:
 related: BUG-1309, BUG-0034
@@ -24,10 +24,11 @@ At low frame rates in a dense scene the reliable queue can stop making progress 
 At RTT above 40 ms the regular send budget in net/session.cpp:1386-1389 is 42 packets. The packet builder in net/connection.cpp:193-218 packs unreliable data first. A reliable head that cannot fit the remaining space waits behind repeated full chunks. The extra burst ends once the unreliable queue clears. This can also happen with the previous frame order when snapshots are already queued.
 
 ## Fix
-Open. Guarantee progress of the oldest eligible reliable message within the frame budget. Preserve the priority of player state, loss adaptation and acknowledgement pacing.
+Added an optional `reliable_first` flag to `net::Connection::build_packet()` (falling back to ordinary unreliable-first packing when no reliable message is due) and reserved packet index 1 inside the normal burst in `net::Session::flush()` after the first pose packet. Preserves 42/128 burst selection, up to 64 additional unreliable packets, 1,200-byte MTU, `kRelWindow`, prompt ACKs, and retry timers without adding a second flush or dropping snapshots.
 
 ## Verification
-Use two Session objects with LinkPace, 125 ms frames, a 300-byte chat message accepted by typed_text, another short message and simulated Cell payloads. With 900 cells per round and zero loss, 5200 chunks and 80 poses arrived in 10 s but neither chat nor any of five reliable food messages arrived. All seven arrived after snapshots stopped. With 250 cells, 240 bytes or 66 ms frames all arrived during the run.
+Reproduced baseline FAIL in `tests/sim_chaos_tests.cpp` (`test_bug2129_cell_snapshot_reliable_progress`) using real frame order `update_receive -> stage enqueue -> send_state -> flush_now` at 125 ms/frame for 10 s: on baseline, all 7 reliable messages (300B UTF-8 host chat, short chat, and 5 `MSG_CELL_FOOD`) stalled during streaming across 588 & 900 cells (2p & 4p) and sustained traffic (40 extra reliable messages). After the fix, all 7 arrive once each during streaming with max latency 125 ms, preserving 5,200 chunks and 80 poses per guest in the 900-cell baseline, plus controls (240B chat, 250 cells, 66 ms frames), sustained traffic (40/40), 3% loss (max latency 250 ms), and 1.5 Mbit/s shared host-uplink bottleneck. Extended `tools/tests/coop_chat_long.py` with host-to-guest 300B traffic under `frame.limit 125` (restoring `frame.limit auto` in `finally`). Live gameplay lab verification remains open before closing.
 
 ## History
 - 2026-12-27: Opened during follow-up review of main at 99cfca9b. No live gameplay verification or fix yet.
+- 2026-12-28: Implemented scheduling fix and unit/simulator regression on `cq/w1-net-sched`; verified FAIL->PASS under ASan+UBSan. Pending live lab run to close.

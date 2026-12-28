@@ -131,7 +131,7 @@ void Connection::send_unreliable(uint8_t type, const Writer& w, bool first)
         unrel_out_.emplace_back(type, w.data);
 }
 
-bool Connection::build_packet(uint32_t now, std::vector<uint8_t>& out)
+bool Connection::build_packet(uint32_t now, std::vector<uint8_t>& out, bool reliable_first)
 {
     uint32_t rto = (uint32_t)std::max(100.f, rtt_ms * 1.5f + 20.f);
     uint16_t oldest = rel_out_.empty() ? 0 : rel_out_.front().rel_id; // rel_out_ is in rel_id order
@@ -190,44 +190,55 @@ bool Connection::build_packet(uint32_t now, std::vector<uint8_t>& out)
     sp.seq64 = seq64;
     sp.time = now;
 
-    // unreliable first (latest state matters most); what does not fit goes into the next packet of
-    // this flush (snapshots come in several chunks: dropping the rest froze those objects)
-    size_t used = 0;
-    for (auto& [type, payload] : unrel_out_) {
-        if (count == 255)
-            break;
-        if (w.size() + 4 + payload.size() > kMaxPacket) {
-            if (count == 0 && used == 0)
-                used++; // can never fit any packet: drop it
-            break;
+    auto pack_unreliable = [&]() {
+        // unreliable first (latest state matters most); what does not fit goes into the next packet of
+        // this flush (snapshots come in several chunks: dropping the rest froze those objects)
+        size_t used = 0;
+        for (auto& [type, payload] : unrel_out_) {
+            if (count == 255)
+                break;
+            if (w.size() + 4 + payload.size() > kMaxPacket) {
+                if (count == 0 && used == 0)
+                    used++; // can never fit any packet: drop it
+                break;
+            }
+            w.u8(type);
+            w.u8(0);
+            w.u16((uint16_t)payload.size());
+            w.raw(payload.data(), payload.size());
+            count++;
+            used++;
         }
-        w.u8(type);
-        w.u8(0);
-        w.u16((uint16_t)payload.size());
-        w.raw(payload.data(), payload.size());
-        count++;
-        used++;
-    }
-    unrel_out_.erase(unrel_out_.begin(), unrel_out_.begin() + used);
-    for (auto& m : rel_out_) {
-        if ((uint16_t)(m.rel_id - oldest) >= kRelWindow)
-            break;
-        if (!due(m))
-            continue;
-        if (w.size() + 6 + m.payload.size() > kMaxPacket || count == 255)
-            break;
-        w.u8(m.type);
-        w.u8(m.more ? 3 : 1);
-        w.u16((uint16_t)m.payload.size());
-        w.u16(m.rel_id);
-        w.raw(m.payload.data(), m.payload.size());
-        if (m.sends > 0)
-            stats.resends++;
-        m.sends++;
-        m.last_sent = now;
-        m.last_seq = seq;
-        sp.rel_ids.push_back(m.rel_id);
-        count++;
+        unrel_out_.erase(unrel_out_.begin(), unrel_out_.begin() + used);
+    };
+    auto pack_reliable = [&]() {
+        for (auto& m : rel_out_) {
+            if ((uint16_t)(m.rel_id - oldest) >= kRelWindow)
+                break;
+            if (!due(m))
+                continue;
+            if (w.size() + 6 + m.payload.size() > kMaxPacket || count == 255)
+                break;
+            w.u8(m.type);
+            w.u8(m.more ? 3 : 1);
+            w.u16((uint16_t)m.payload.size());
+            w.u16(m.rel_id);
+            w.raw(m.payload.data(), m.payload.size());
+            if (m.sends > 0)
+                stats.resends++;
+            m.sends++;
+            m.last_sent = now;
+            m.last_seq = seq;
+            sp.rel_ids.push_back(m.rel_id);
+            count++;
+        }
+    };
+    if (reliable_first && any_rel_due) {
+        pack_reliable();
+        pack_unreliable();
+    } else {
+        pack_unreliable();
+        pack_reliable();
     }
     w.data[count_pos] = count;
     if (!sp.rel_ids.empty()) {
