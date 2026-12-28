@@ -341,13 +341,12 @@ struct DraftWork {
     // kLoad closes the engine world even on a vehicle editor return. Retain only campaign data.
     bool keep_campaign(bool loading, bool in_civ, const std::string& current)
     {
-        if (!obligations())
-            return false;
+        // The first paid pick can arrive while the guest is already in the editor.
         if (loading) {
             suspended = true;
             return true;
         }
-        if (!in_civ || (!suspended && campaign.empty()))
+        if (!in_civ || (!suspended && (campaign.empty() || !obligations())))
             return false;
         if (!current.empty() && current != campaign)
             return false;

@@ -434,6 +434,37 @@ static void test_paid_draft_and_regular_sync()
     assert(!work.held() && lifecycle::fingerprint().hash == cold);
 }
 
+static void test_first_draft_inside_editor()
+{
+    static dbpf::Key visible;
+    DraftWork work{{nullptr, nullptr}, GuestDraftQueue([](const DraftApplyMsg& msg, uint8_t winner) {
+        assert(msg.target_pid == 1 && winner == 2);
+        visible = {msg.key[0], msg.key[1], msg.key[2]};
+        return true;
+    })};
+    work.campaign = "game0/a.spo";
+    work.sync_queued = true;
+    assert(!work.obligations());
+    auto change = [&](bool load, const std::string& slot) {
+        if (work.keep_campaign(load, !load, slot))
+            work.cancel_callbacks();
+        else
+            work.clear();
+    };
+    change(true, {}); // kLoad closes Civ before the first SK_DRAFT_APPLY arrives.
+    assert(!work.callbacks());
+    work.guest.receive({1, 0x7D433FADu, {70, 71, 72}, 2}, 0);
+    change(false, "game0/a.spo");
+    assert(work.guest.schedule(2));
+    work.guest.drain(1, 2, !work.suspended);
+    assert((visible == dbpf::Key{70, 71, 72}) && work.guest.empty());
+
+    change(true, {});
+    work.guest.receive({1, 0x7D433FADu, {80, 81, 82}, 2}, 0);
+    change(false, "game1/a.spo");
+    assert(!work.held());
+}
+
 static void test_guest_draft_resolution()
 {
     using dbpf::Key;
@@ -1968,6 +1999,7 @@ int main()
     test_draft_buyer_rejoins();
     test_draft_visible_models();
     test_paid_draft_and_regular_sync();
+    test_first_draft_inside_editor();
     test_guest_draft_resolution();
     test_draft_and_wire_codecs();
     test_bidirectional_native_npc_diplomacy_sync();
