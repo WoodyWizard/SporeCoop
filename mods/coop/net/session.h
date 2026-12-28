@@ -9,6 +9,7 @@
 #include "connection.h"
 #include "protocol.h"
 #include "transport.h"
+#include "utf8.h"
 
 namespace net {
 
@@ -27,6 +28,24 @@ std::string join_proof(uint32_t conn_id, const std::string& password);
 struct Peer {
     uint8_t id = 0xFF; // player id (host side: guest id; client side: 0 = host)
     std::string name;
+
+    // The original host suffixed the full HELLO name. Allocate that identity
+    // independently so a literal name ending in " 2" cannot inherit its row.
+    std::string store_name;
+    template <class Taken>
+    void assign_unique_name(Taken taken)
+    {
+        store_name = name;
+        for (int k = 2; taken(store_name, true) && k < 300; ++k)
+            store_name = name + " " + std::to_string(k);
+        const std::string base = name;
+        for (int k = 2; taken(name, false) && k < 300; ++k) {
+            const std::string suffix = " " + std::to_string(k);
+            name = utf8::head(base, utf8::kNameMax - suffix.size()) + suffix;
+        }
+    }
+    std::string name_key() const { return "n:" + (store_name.empty() ? name : store_name); }
+
     bool accepted = false;
     bool bye = false; // said goodbye: dropped in update()
     uint32_t caps = 0;      // its HELLO / WELCOME caps (BUG-0219); 0 = an older SporeCoop

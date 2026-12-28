@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "autosave.h"
+#include "net/session.h"
 #include "owner_claims.h"
 #include "player_store.h"
 #include "rejoin_kept.h"
@@ -44,6 +45,27 @@ static void test_keys()
     CHECK(pstore::stable_key(salt, "n:Bob") != pstore::stable_key(salt, "t:Bob")); // a name is no token
     CHECK(pstore::stable_key(salt, "t:1", true) == "host" && pstore::stable_key(salt, "") == "");
     CHECK(!pstore::key_ok("s:12") && !pstore::key_ok("t:00000000deadbeef") && !pstore::key_ok("s:0123456789abcdeZ"));
+    // A 24-character HELLO used to keep all characters before its session suffix.
+    net::Peer second;
+    second.hello_name = std::string(22, 'x') + "星月";
+    second.name = second.hello_name;
+    second.assign_unique_name([&](const std::string& n, bool) { return n == second.hello_name; });
+    CHECK(second.name == std::string(22, 'x') + " 2");
+    Store store;
+    store.reset("game3/madas.spo");
+    const auto original = pstore::stable_key(salt, "n:" + second.hello_name);
+    const auto old = pstore::stable_key(salt, "n:" + second.hello_name + " 2");
+    const auto literal = pstore::stable_key(salt, "n:" + second.name);
+    for (auto key : {original, old, literal})
+        CHECK(store.put(key, "guest", "space.badges", 1, bytes({1}), 100));
+    const auto key = pstore::stable_key(salt, second.name_key());
+    CHECK(key == old && store.get(key, "space.badges"));
+    CHECK(store.put(key, second.name, "space.badges", 1, bytes({2}), 101));
+    CHECK(store.get(old, "space.badges")->data == bytes({2}));
+    CHECK(store.get(literal, "space.badges")->data == bytes({1}));
+    CHECK(store.get(original, "space.badges")->data == bytes({1}));
+    second.assign_unique_name([](const std::string&, bool) { return false; });
+    CHECK(pstore::stable_key(salt, second.name_key()) == literal);
     // the world of a game key
     CHECK(pstore::world_of_game_key("c:\\users\\x\\appdata\\roaming\\spore\\games\\game3\\madas.spo") == "game3/madas.spo");
     CHECK(pstore::world_of_game_key("C:\\Spore\\Games\\Game0\\Bob's World.spo") == "game0/bob's world.spo");

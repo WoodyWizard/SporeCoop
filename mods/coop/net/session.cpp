@@ -382,7 +382,7 @@ std::string Session::player_key(uint8_t id) const
         for (auto& p : peers_)
             if (p->accepted && p->id == id) {
                 if (!p->has_token)
-                    return "n:" + p->name;
+                    return p->name_key();
                 // splitmix64 finalizer: the token itself never leaves the session (logs, status, other players)
                 uint64_t x = p->token ^ 0x5C0F7E11ull;
                 x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
@@ -965,21 +965,15 @@ void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
                             o->bye = true;
                             logf(cb, "player %u (%s) rejoins: its old entry is dropped", o->id, o->name.c_str());
                         }
-                auto taken = [&](const std::string& n) {
+                p.assign_unique_name([&](const std::string& n, bool storage) {
                     if (n == my_name_)
                         return true;
                     for (auto& o : peers_)
-                        if (o->accepted && o.get() != &p && !o->bye && o->name == n)
+                        if (o->accepted && o.get() != &p && !o->bye &&
+                            (storage && !o->store_name.empty() ? o->store_name : o->name) == n)
                             return true;
                     return false;
-                };
-                std::string base = p.name;
-                for (int k = 2; taken(p.name) && k < 300; k++) {
-                    // Clients cap roster names at kNameMax code points. Keep the
-                    // ASCII suffix inside that limit so their player keys agree.
-                    const std::string suffix = " " + std::to_string(k);
-                    p.name = utf8::head(base, utf8::kNameMax - suffix.size()) + suffix;
-                }
+                });
             }
             p.accepted = true;
             // BUG-1742: arm relay token bucket immediately so same-frame burst datagrams cannot bypass net.relay_budget
