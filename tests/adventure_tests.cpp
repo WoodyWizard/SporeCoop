@@ -549,9 +549,29 @@ static void test_unpaired_host_tracker()
     if (ready.empty())
         return;
     UnpairedHostActor resolved;
-    CHECK(tr.resolve_spawn(ready.front(), pairing, resolved) && resolved.hp == 80.f);
+    CHECK(tr.resolve_spawn(ready.front(), pairing, 22.5, resolved) && resolved.hp == 80.f);
+    tr.note_unpaired(make_sample(31, 2, 35.f), 1200, 22.1);
+    CHECK(tr.resolve_spawn(ready.front(), pairing, 22.5, resolved) && resolved.hp == 35.f);
+    tr.note_unpaired(make_sample(31, 2, 0.f), 1300, 22.2);
+    CHECK(!tr.resolve_spawn(ready.front(), pairing, 22.5, resolved)); // death while the native job was queued
+    tr.note_unpaired(make_sample(31, 2, 80.f), 1500, 22.4);
+    CHECK(!tr.resolve_spawn(ready.front(), pairing, 22.5, resolved)); // new actor with the same key
     pairing.force_pair(31, 42);
-    CHECK(!tr.resolve_spawn(ready.front(), pairing, resolved) && !tr.contains(31));
+    CHECK(!tr.resolve_spawn(ready.front(), pairing, 22.5, resolved) && !tr.contains(31));
+
+    tr.note_unpaired(make_sample(32, 2, 80.f), 2000, 23);
+    tr.note_unpaired(make_sample(32, 2, 35.f), 13000, 34);
+    CHECK(tr.collect_ready(34, 2).empty()); // a stream gap restarts the grace period
+    auto resumed = tr.collect_ready(35, 2);
+    CHECK(resumed.size() == 1);
+    CHECK(!resumed.empty() && !tr.resolve_spawn(resumed.front(), pairing, 40, resolved));
+    std::vector<LocalCandidate> locals{{77, 12, 1}};
+    pairing.note_stream_rx(1);
+    pairing.note_stream_rx(4);
+    CHECK(pairing.collect_expired_unpaired(4, locals).empty());
+    pairing.note_stream_rx(14); // no tick during the interruption
+    pairing.note_stream_rx(17);
+    CHECK(pairing.collect_expired_unpaired(17, locals).empty());
 }
 
 static void test_guest_journal_host_state_gate()

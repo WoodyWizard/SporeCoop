@@ -4807,7 +4807,8 @@ static void drain_adv_jobs_task(void*)
             if (!live || !is_run_follower() || act != job.spawn_act)
                 break;
             UnpairedHostActor u;
-            if (!g_unpaired_hosts.resolve_spawn(job.spawn_actor, g_pairing, u))
+            const double now = H ? H->time_seconds() : g_now;
+            if (!g_unpaired_hosts.resolve_spawn(job.spawn_actor, g_pairing, now, u))
                 break;
             if (!a_GetClass || !a_GetObjectType || !a_CreateObjectInstance || !a_ScenarioObjectActSetup)
                 break;
@@ -4853,7 +4854,6 @@ static void drain_adv_jobs_task(void*)
             g_unpaired_hosts.mark_paired(u.host_key);
             game::LiveRef ref = game::live_ref(obj, kCreatureNoun);
             g_spawned_missing.push_back({act, u.host_key, ref, registered_in_tab});
-            double now = H ? H->time_seconds() : g_now;
             seed_driven_actor(u.host_key, u.marker_hash, u.class_id, ref, pos, rot, u.vel, u.hp, u.max_hp, u.flags,
                               u.time_ms, now);
             g_missing_spawned++;

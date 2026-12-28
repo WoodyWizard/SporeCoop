@@ -1258,8 +1258,10 @@ struct ActorPairing {
 
     void note_stream_rx(double now)
     {
-        if (stream_first_rx < 0.0 || (stream_last_rx >= 0.0 && now - stream_last_rx > kStreamTimeoutSec))
+        if (stream_first_rx < 0.0 || (stream_last_rx >= 0.0 && now - stream_last_rx > kStreamTimeoutSec)) {
+            reset_unpaired_timers();
             stream_first_rx = now;
+        }
         stream_last_rx = now;
     }
 
@@ -1502,13 +1504,19 @@ struct UnpairedHostTracker {
     void mark_paired(uint32_t host_key) { entries.erase(host_key); }
     void mark_dead(uint32_t host_key) { entries.erase(host_key); }
 
-    bool resolve_spawn(const UnpairedHostActor& queued, const ActorPairing& pairing, UnpairedHostActor& out)
+    bool resolve_spawn(const UnpairedHostActor& queued, const ActorPairing& pairing, double now,
+                       UnpairedHostActor& out)
     {
         if (pairing.local_for_host(queued.host_key) != 0) {
             mark_paired(queued.host_key);
             return false;
         }
-        out = queued;
+        // A death, new incarnation or timeout while Esc held the job invalidates this spawn.
+        auto it = entries.find(queued.host_key);
+        if (it == entries.end() || it->second.first_seen != queued.first_seen ||
+            now - it->second.last_seen > kUnpairedHostStaleSec)
+            return false;
+        out = it->second; // copy before calling the engine, which can re-enter the tracker
         return true;
     }
 
@@ -1523,7 +1531,8 @@ struct UnpairedHostTracker {
         }
         auto [it, inserted] = entries.emplace(s.host_key, UnpairedHostActor{});
         auto& e = it->second;
-        if (inserted || e.first_seen < 0.0) {
+        if (inserted || e.first_seen < 0.0 || now - e.last_seen > kUnpairedHostStaleSec ||
+            e.class_id != s.class_id || e.marker_hash != s.marker_hash) {
             e.first_seen = now;
             e.last_attempt = -1e9;
             e.attempts = 0;
