@@ -391,6 +391,19 @@ static void test_saved_philosophy()
     CHECK(!compatible_philosophy(warrior->cards, saved, 0, retail_example));
     CHECK(!apply_midgame_pick(host, saved, warrior->cards, kSpace, &accepted, retail_example));
     CHECK(!accepted && host == before && host.picked_mask == 0);
+
+    // An explicit Wanderer pick clears a saved Shaman even on an already blank path.
+    const uint32_t blank[kStages] = {0, 0, 0, 0, kSpaceShaman};
+    const auto fresh = philosophy_choices(blank, 0, retail_example);
+    CHECK(std::any_of(fresh.begin(), fresh.end(), [](const auto& c) { return c.space_card == kSpaceWanderer; }));
+    const auto* wanderer = find_philosophy("wanderer");
+    CHECK(compatible_philosophy(wanderer->cards, blank, 0, retail_example));
+    CHECK(compatible_philosophy(wanderer->cards, blank, 0, nullptr));
+    host = seed(blank, 0, 0);
+    CHECK(host.picked_mask == 0);
+    CHECK(apply_midgame_pick(host, blank, wanderer->cards, kSpace, &accepted, retail_example) == (1u << kSpace));
+    CHECK(accepted && host.picked_mask == 15 && !host.cards[kSpace] && retail_example(host.cards) == kSpaceWanderer);
+    CHECK(!apply_midgame_pick(host, blank, wanderer->cards, kSpace, &accepted, retail_example) && !accepted);
 }
 
 static void test_midgame_philosophy_presets()

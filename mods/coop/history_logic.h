@@ -288,11 +288,12 @@ inline unsigned guest_pick_locks(unsigned picked, uint8_t record_flags)
     return (picked & ~confirmed) ? 0x0Fu : picked;
 }
 
-// A changed path recomputes Space. An unchanged one keeps the saved fifth
-// card, which may differ from the traits after an archetype switch mission.
+// A changed path or an explicit blank Wanderer pick recomputes Space.
+// Other unchanged paths keep the fifth card from an archetype switch mission.
 inline bool preserves_space_result(const uint32_t (&current)[kStages], const uint32_t path[4], uint32_t expected)
 {
-    return !current[kSpace] || current[kSpace] == expected || !std::equal(path, path + 4, current);
+    return !current[kSpace] || current[kSpace] == expected || !std::equal(path, path + 4, current) ||
+           (expected == kSpaceWanderer && std::all_of(path, path + 4, [](uint32_t card) { return !card; }));
 }
 
 // Evaluate the same four cards that the host will retain. If no preset keeps
