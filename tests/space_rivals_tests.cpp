@@ -1908,17 +1908,42 @@ static void test_host_emigration_sync()
     using namespace spacerivals;
     HostEmigrationSync sync;
     static unsigned picks = 0, broadcasts = 0;
+    static uint32_t epoch = 1;
     auto picker = [](void* data) {
-        ++picks;
-        broadcasts += static_cast<HostEmigrationSync*>(data)->broadcast;
+        bool send = false;
+        if (static_cast<HostEmigrationSync*>(data)->take(epoch, send)) {
+            ++picks;
+            broadcasts += send;
+        }
     };
-    sync.request(1, true, picker);
-    sync.request(2, true, picker);
-    CHECK(picks == 1 && broadcasts == 1, "sync runs every 2.5 seconds");
-    sync.request(2, false, picker);
+    std::vector<std::pair<HostEmigrationSync::Task, void*>> queue;
+    auto post = [&](auto task, void* data) { queue.emplace_back(task, data); };
+    auto drain = [&] {
+        for (auto [task, data] : queue)
+            task(data);
+        queue.clear();
+    };
+    sync.request(1, true, epoch, picker, post);
+    CHECK(picks == 0, "periodic planet generation must wait until after Present");
+    sync.request(2, false, epoch, picker, post);
+    CHECK(picks == 0, "EMIG_REQ must not generate planets in the receive callback");
+    CHECK(queue.size() == 1, "one task covers both requests");
+    drain();
+    CHECK(picks == 1 && broadcasts == 1, "coalescing preserves the periodic broadcast");
+    sync.request(2, true, epoch, picker, post);
+    CHECK(queue.empty(), "sync runs every 2.5 seconds");
+    sync.request(2, false, epoch, picker, post);
+    CHECK(picks == 1, "standalone guest request also waits");
+    drain();
     CHECK(picks == 2 && broadcasts == 1, "guest requests bypass the periodic timer");
-    sync.request(3.5, true, picker);
-    CHECK(picks == 3 && broadcasts == 2, "guest requests do not delay broadcasts");
+    sync.request(3.5, true, epoch, picker, post);
+    ++epoch;
+    drain();
+    CHECK(picks == 2 && broadcasts == 1, "no generation after switching worlds");
+    sync.request(6, true, epoch, picker, post);
+    sync = {};
+    drain();
+    CHECK(picks == 2 && broadcasts == 1, "no generation after session reset");
 }
 
 int main()

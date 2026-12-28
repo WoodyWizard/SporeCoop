@@ -1320,7 +1320,11 @@ static void host_ensure_guest_emigrations()
 
 static void run_host_sync(void* data)
 {
-    const bool broadcast = static_cast<HostEmigrationSync*>(data)->broadcast;
+    // planets_of can generate records through RequirePlanetsForStar. Only do that outside Present.
+    bool broadcast = false;
+    if (!static_cast<HostEmigrationSync*>(data)->take(spaceext::world_epoch(), broadcast) ||
+        !spaceext::connected() || !spaceext::is_host() || !active())
+        return;
     host_ensure_guest_emigrations();
     if (broadcast)
         send_homes_sync();
@@ -2824,7 +2828,7 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
             }
             send_homes_sync();
         } else if (kind == EMIG_REQ && spaceext::is_host() && rivals::valid_player(from) && from > 0) {
-            g_host_sync.request(now_s(), false, run_host_sync);
+            g_host_sync.request(now_s(), false, spaceext::world_epoch(), run_host_sync, H->run_outside_frame);
         }
         return;
     }
@@ -3432,7 +3436,7 @@ static void tick(double now)
 
     // Host assigns & syncs guest emigrations and protected homeworlds periodically.
     if (spaceext::is_host())
-        g_host_sync.request(now, true, run_host_sync);
+        g_host_sync.request(now, true, spaceext::world_epoch(), run_host_sync, H->run_outside_frame);
 
     // BUG-1582: Host Civ -> Space homeworld cleanup (remove leftover foreign Civ vehicles and unify rival Civ cities).
     if (g_home_cleanup_fix && spaceext::is_host() && !world::cinematic_playing() && !g_home_cleanup_pending &&
@@ -3610,6 +3614,7 @@ static void tick(double now)
 
 static void reset_world_state(const lifecycle::Ctx* ctx = nullptr)
 {
+    g_host_sync = {};
     g_home_cleanup_epoch = 0;
     g_home_cleanup_start = 0.0;
     g_home_cleanup_last = 0.0;
@@ -3665,6 +3670,7 @@ LIFECYCLE_HOOK("space_rivals.world", lifecycle::kWorldChange, -35,
 // lifecycle-exempt: a Space feature (space_ext.h), run by spaceext::session_end_all from the spacecoop.session hook
 static void on_session_end()
 {
+    g_host_sync = {};
     // BUG-1788 (SPACE-10): preserve g_emig_store, g_emig_store_world, and g_emig_store_serial across
     // on_session_end() so Host's subsequent Spore save (disk_save) persists Rivals guest homeworlds;
     // disk_load_if_opened() clears/reloads them when the world or store serial actually switches.

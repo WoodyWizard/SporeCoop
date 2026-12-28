@@ -225,16 +225,31 @@ struct HostEmigrationSync {
     using Task = void (*)(void*);
     double next_at = 0;
     bool broadcast = false;
+    bool pending = false;
+    uint32_t epoch = 0;
 
-    void request(double now, bool periodic, Task run)
+    template <class Post>
+    void request(double now, bool periodic, uint32_t world, Task run, Post post)
     {
         if (periodic) {
             if (now < next_at)
                 return;
             next_at = now + 2.5;
         }
-        broadcast = periodic;
-        run(this);
+        broadcast |= periodic;
+        if (!pending) {
+            pending = true;
+            epoch = world;
+            post(run, this);
+        }
+    }
+
+    bool take(uint32_t world, bool& send_homes)
+    {
+        const bool ready = pending && epoch == world;
+        send_homes = ready && broadcast;
+        pending = broadcast = false;
+        return ready;
     }
 };
 
