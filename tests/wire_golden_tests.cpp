@@ -25,6 +25,7 @@
 #include "wire/adventure.h"
 #include "wire/common.h"
 #include "wire/creature_social.h"
+#include "wire/dna.h"
 #include "wire/history.h"
 #include "wire/rivals.h"
 #include "wire/rivals_faction.h"
@@ -1454,6 +1455,22 @@ void test_fields_wire()
     }
 }
 
+void test_dna()
+{
+    using dna_ledger::Cause;
+    net::Writer w;
+    wire::dna::write(w, 100.f, {{Cause::Host, 0, 1.f}, {Cause::Hunt, 2, 12.f},
+                                 {Cause::Earned, 1, 3.5f}, {Cause::Owed, 3, 4.f}},
+                     2, {true, dna_own::kFlagOwn, 128.f, 0x12345678});
+    CHECK_GOLDEN_HEX("MSG_DNA", w.data, "0000c842 04 0100 0000803f 0202 00004041 "
+                                        "0301 00006040 0403 00008040 02 01 00000043 78563412");
+    net::Reader r(w.data.data(), w.size());
+    wire::dna::Total t;
+    CHECK(t.read(r) && !r.left() && t.parts.size() == 4 && t.parts[1].cause == Cause::Hunt &&
+          t.parts[1].player == 2 && t.parts[1].amount == 12.f && t.tail.world == 0x12345678,
+          "MSG_DNA: lost a ledger part or world");
+}
+
 // ---------------------------------------------------------------- net/protocol.h (header-only core structs)
 void test_net_protocol()
 {
@@ -1616,6 +1633,7 @@ int main()
     test_net_lobby();
     test_net_sreport();
     test_fields_wire();
+    test_dna();
     test_net_protocol();
 
     if (g_fail) {

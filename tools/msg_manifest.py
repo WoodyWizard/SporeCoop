@@ -296,7 +296,7 @@ def self_test():
     with tempfile.TemporaryDirectory() as d:
         # every family's direct + transitive shared wire files (wire/common.h, net/buffer.h, etc.)
         wire = sorted({f'mods/coop/{f}' for fam in parse(ROOT)[1] for f in family_wire_files(ROOT, fam)})
-        wire = sorted(set(wire) | {'mods/coop/wire/dna.h', 'mods/coop/dna_own.h'})
+        wire = sorted(set(wire) | {'mods/coop/wire/dna.h', 'mods/coop/dna_own.h', 'mods/coop/dna_ledger.h'})
         for rel in (f'{NET}/messages.def', f'{NET}/space_kinds.def', f'{NET}/protocol.h', LOCK, DOCS, *wire):
             os.makedirs(os.path.dirname(os.path.join(d, rel)), exist_ok=True)
             shutil.copy(os.path.join(ROOT, rel), os.path.join(d, rel))
@@ -346,6 +346,10 @@ def self_test():
             expect(False, f'{path} changed without a Creature bump')
             edit(path, changed, field)
             expect(True, f'{path} restored')
+        edit('mods/coop/dna_ledger.h', 'Hunt = 2,', 'Hunt = 6,')
+        expect(False, 'DNA cause renumbered without a Creature bump')
+        edit('mods/coop/dna_ledger.h', 'Hunt = 6,', 'Hunt = 2,')
+        expect(True, 'DNA cause restored')
         edit(DOCS, '| `HELLO` |', '| `HELLO ` |')
         expect(False, 'a docs table edited by hand')
     print('msg_manifest self-test: ' + ('OK' if not bad else f'{bad} FAILED'))

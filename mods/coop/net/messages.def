@@ -100,7 +100,7 @@ FAMILY(world,     2, 1, 2, STAGE_ALWAYS, "world transfer", "world_resume.h")
 FAMILY(creature,  3, 1, 8, STAGE_CREATURE, "Creature", "wire/adventure.h wire/adv_editor.h wire/creature_social.h own_progress_logic.h")
 // Additional codec dependencies for the lock only, outside the protocol revision table.
 #ifdef WIRE_FILES
-WIRE_FILES(creature, "wire/dna.h dna_own.h")
+WIRE_FILES(creature, "wire/dna.h dna_own.h dna_ledger.h")
 #endif
 FAMILY(npc,       4, 1, 3, STAGE_CREATURE | STAGE_TRIBE | STAGE_CIV, "mirrored creature and world state", "wire/rivals_faction.h fields_wire.h")
 FAMILY(cell,      5, 1, 4, STAGE_CELL, "Cell", "")
