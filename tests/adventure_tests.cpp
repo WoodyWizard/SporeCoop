@@ -2264,8 +2264,58 @@ static void test_pass4_sga15_sga16_ga_play_fixes()
     }
 }
 
+static void test_evicted_run_prefix()
+{
+    using namespace adventure;
+    using Kind = GuestJournal::ActionKind;
+    wire::Key3 mission{{11, 22, 33}};
+    HostJournal host;
+    host.start_run(mission, 1);
+    wire::adventure::GoalData goal{0, 0, 7, 1, 0, 2, 0, 0};
+    for (size_t i = 0; i < HostJournal::kMaxEntries; ++i)
+        CHECK(host.commit_goal_delta(goal, i % 2 ? -1 : 1));
+    GuestJournal guest;
+    CHECK(guest.on_welcome(mission, 1, 0, 3, host.next_seq));
+    CHECK(guest.enqueue(host.entries[1]));
+    CHECK(guest.next_action(0, 3).kind == Kind::None); // seq 1 is still recoverable
+
+    CHECK(host.commit_outcome(5));
+    CHECK(host.entries.front().seq == 2);
+    GuestJournal late;
+    for (auto* g : {&guest, &late}) {
+        unsigned outcomes = 0;
+        // Repeat the actual HELLO/WELCOME exchange across the bounded guest queue.
+        for (int i = 0; i < 10 && !g->outcome_applied; ++i) {
+            g->on_welcome(mission, 1, 0, 5, host.next_seq);
+            for (const auto& entry : host.entries_after(g->applied_seq))
+                g->enqueue(entry);
+            for (size_t n = 0; n < GuestJournal::kMaxPending; ++n) {
+                auto a = g->next_action(0, 3);
+                if (a.kind == Kind::None)
+                    break;
+                if (a.kind == Kind::ApplyOutcome)
+                    ++outcomes;
+            }
+        }
+        CHECK(g->applied_seq == host.next_seq && g->pending.empty());
+        CHECK(outcomes == 1 && g->outcome_applied == 5);
+    }
+
+    // Preserve buffered entries below the host's retention floor, then skip only the missing prefix.
+    guest.on_welcome(mission, 2, 0, 3, 1);
+    CHECK(guest.enqueue({1, EntryKind::Goal}));
+    guest.on_welcome(mission, 2, 0, 3, HostJournal::kMaxEntries + 3);
+    CHECK(guest.enqueue({5, EntryKind::Goal}));
+    CHECK(guest.next_action(0, 3).seq == 1);
+    CHECK(guest.next_action(0, 3).kind == Kind::None && guest.applied_seq == 3);
+    CHECK(guest.enqueue({4, EntryKind::Goal}));
+    CHECK(guest.next_action(0, 3).seq == 4);
+    CHECK(guest.next_action(0, 3).seq == 5);
+}
+
 int main()
 {
+    test_evicted_run_prefix();
     test_marker_sig();
     test_journal_and_late_join();
     test_actor_pairing_and_expiry();

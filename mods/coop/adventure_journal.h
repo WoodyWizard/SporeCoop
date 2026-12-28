@@ -251,6 +251,7 @@ struct GuestJournal {
     wire::Key3 mission;
     uint32_t run_id = 0;
     uint32_t applied_seq = 0;
+    uint32_t evicted_through = 0;
     uint32_t host_act = 0;
     uint32_t host_state = 0;
     uint8_t outcome_applied = 0;
@@ -260,14 +261,14 @@ struct GuestJournal {
     {
         mission = {};
         run_id = 0;
-        applied_seq = 0;
+        applied_seq = evicted_through = 0;
         host_act = 0;
         host_state = 0;
         outcome_applied = 0;
         pending.clear();
     }
 
-    bool on_welcome(const wire::Key3& m, uint32_t new_run_id, uint32_t h_act, uint32_t h_state, uint32_t /*h_seq*/)
+    bool on_welcome(const wire::Key3& m, uint32_t new_run_id, uint32_t h_act, uint32_t h_state, uint32_t h_seq)
     {
         if (new_run_id == 0)
             return false;
@@ -277,6 +278,8 @@ struct GuestJournal {
             mission = m;
             run_id = new_run_id;
         }
+        if (h_seq > HostJournal::kMaxEntries)
+            evicted_through = std::max(evicted_through, h_seq - (uint32_t)HostJournal::kMaxEntries);
         host_act = h_act;
         host_state = h_state;
         return new_run;
@@ -334,8 +337,7 @@ struct GuestJournal {
         uint32_t out_seq = 0;
         JournalEntry out_e;
         if ((host_state == 5 || host_state == 6) && find_contiguous_outcome(out_seq, out_e)) {
-            for (uint32_t s = applied_seq + 1; s <= out_seq; ++s)
-                pending.erase(s);
+            pending.erase(pending.begin(), pending.upper_bound(out_seq));
             applied_seq = out_seq;
             if (outcome_applied != 0)
                 return {};
@@ -356,13 +358,16 @@ struct GuestJournal {
     }
 
     // Inspects and pops (or requests JumpToAct for) the next ordered entry when the guest is playing (state == 3).
-    // Strictly enforces sequence ordering: never skips over missing sequence numbers, and applies Outcome only after
+    // Never skip a recoverable gap. Apply Outcome only after
     // all earlier entries have been applied (or fast-forwards contiguous entries to Outcome when host finished, BUG-1738).
     Action next_action(uint32_t local_act, uint32_t local_state)
     {
         if (run_id == 0 || local_state != 3)
             return {};
-        // First: if there is an ordered entry ready (seq == applied_seq + 1), process it.
+        // HELLO retries cannot recover entries evicted by the host. Consume any locally
+        // buffered part of that prefix in order before continuing with retained history.
+        if (applied_seq < evicted_through)
+            applied_seq = pending.empty() ? evicted_through : std::min(evicted_through, pending.begin()->first - 1);
         auto it = pending.find(applied_seq + 1);
         if (it == pending.end()) {
             // If no pending entries, check if late-join welcome act is ahead of local_act (e.g., host jumped with no
