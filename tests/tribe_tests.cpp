@@ -12,6 +12,7 @@
 #include "tribe_rivals_logic.h"
 #include "drive_plan.h"
 #include "bone_rules.h"
+#include "worldobj_deferred.h"
 #include "tribe_editors.h"
 #include "wire/tribe_anim.h"
 
@@ -25,6 +26,36 @@ static int g_fail = 0;
             g_fail++;                                             \
         }                                                         \
     } while (0)
+
+static void test_world_queue()
+{
+    using namespace wobj;
+    std::deque<DeferredOp> ops;
+    int target;
+    DeferredOp op{};
+    op.type = DeferredOp::Type::BundleApply;
+    op.ref = {&target, 10, 1};
+    op.b = 1;
+    queue_op(ops, op);
+    op.b = 2;
+    queue_op(ops, op);
+    CHECK(ops.size() == 1 && ops.front().b == 2);
+    op.ref.serial++;
+    queue_op(ops, op);
+    op.epoch++;
+    queue_op(ops, op);
+    CHECK(ops.size() == 3); // same pool slot, different occupants or worlds
+    op.type = DeferredOp::Type::TreeAct;
+    op.ref = {};
+    queue_op(ops, op);
+    queue_op(ops, op);
+    CHECK(ops.size() == 4);
+    for (size_t i = 0; i < kMaxDeferredOps; ++i) {
+        op.a = (uint32_t)i;
+        queue_op(ops, op);
+    }
+    CHECK(ops.size() == kMaxDeferredOps && ops.back().a == kMaxDeferredOps - 1);
+}
 
 // a member met first: its claim, else the players in turns (the player tribe only), a purchase over both
 static void owners()
@@ -2039,6 +2070,7 @@ static void pass4_tribe_github232_fixes()
 
 int main(int argc, char** argv)
 {
+    test_world_queue();
     g_nofix = argc > 1 && !strcmp(argv[1], "--nofix");
     own_species();
     hand_bone();

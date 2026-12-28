@@ -6,6 +6,7 @@
 #include "worldobj_orn.h"
 #include "worldobj_space.h"
 #include "worldobj_snapshot.h"
+#include "worldobj_deferred.h"
 
 #include <windows.h>
 
@@ -142,45 +143,9 @@ struct Kind {
 };
 // Audit #319 #5: defer ALL synchronous noun/Havok/model/layout mutations out of D3D9 Present() onto
 // H->run_outside_frame with LiveRef / serial / world_epoch / mode validation.
-struct DeferredOp {
-    enum class Type : uint8_t {
-        FruitEat,
-        FruitPlace,
-        TreeApply,
-        TreeAct,
-        FruitMake,
-        OrnApply,
-        HerdApply,
-        ToolApply,
-        ToolPlace,
-        ToolAct,
-        ToolMake,
-        ToolBuy,
-        BundleApply,
-        BundleAct,
-        BundleMake,
-        CultPlace,
-        CornPlace,
-        CornApply,
-        CornMake,
-        CitizenPlace,
-        SpaceCitizenPlace,
-    } type{};
-    uint32_t gen = 0;
-    uint32_t epoch = 0;
-    uint32_t mode = 0;
-    game::LiveRef ref{};
-    net::Vec3 pos{};
-    net::Vec3 aux{};
-    uint32_t a = 0;
-    uint32_t b = 0;
-    uint32_t c = 0;
-    uint8_t from = 0;
-};
 static std::deque<DeferredOp> g_ops;
 static uint32_t g_op_gen = 0;
 static bool g_ops_queued = false;
-static constexpr size_t kMaxDeferredOps = 256;
 static void drain_ops_task(void*);
 
 static void enqueue_op(DeferredOp op)
@@ -190,23 +155,7 @@ static void enqueue_op(DeferredOp op)
     op.gen = g_op_gen;
     op.epoch = game::world_epoch();
     op.mode = game::mode_id();
-    for (auto& existing : g_ops) {
-        if (existing.type == op.type && existing.gen == op.gen && existing.epoch == op.epoch &&
-            existing.mode == op.mode) {
-            if (op.ref && existing.ref.p == op.ref.p && existing.ref.serial == op.ref.serial) {
-                existing = op;
-                return;
-            }
-            if (!op.ref && net::dist(existing.pos, op.pos) < 0.25f && existing.a == op.a && existing.b == op.b &&
-                existing.from == op.from) {
-                existing = op;
-                return;
-            }
-        }
-    }
-    if (g_ops.size() >= kMaxDeferredOps)
-        g_ops.pop_front();
-    g_ops.push_back(op);
+    queue_op(g_ops, op);
     if (!g_ops_queued) {
         g_ops_queued = true;
         H->run_outside_frame(drain_ops_task, nullptr);
@@ -225,8 +174,6 @@ static bool kind_in_stage(const Kind& K, uint8_t sb)
         return false;
     return wobj_corn::stage_active(K.stages, K.extra_stages, K.extra_stages_fix && *K.extra_stages_fix, sb);
 }
-constexpr uint32_t kGone = 0xFFFFFFFFu; // the state of an object the host's game no longer has
-
 static void collect_noun(uint32_t noun, Items& out, uint32_t (*read)(void*), bool (*take)(void*) = nullptr,
                          uint32_t (*cls)(void*) = nullptr)
 {
@@ -1227,7 +1174,6 @@ static void tool_buy(uint8_t from, const net::Vec3& pos, uint32_t st)
 // the creature (the nearest one within 4 m of the host's carrier), a guest's own ground bundle the host has not is
 // removed (RemoveBundles of the bundle) and one a guest's member took is taken on the host too.
 constexpr uint32_t kBundleNoun = 0x018C431C;
-constexpr uint32_t kBundleCarried = 0x100; // class bit: carried by a creature (else on the ground)
 static uintptr_t a_BundleMgrGet, a_CreateBundles, a_RemoveBundles;
 static uint8_t* bundle_mgr() { return a_BundleMgrGet ? cdecl_call<uint8_t*>(a_BundleMgrGet) : nullptr; }
 static void* ground_container()
@@ -1348,14 +1294,6 @@ static uint32_t g_bundles_left_alone;
 static bool carried_left_alone(uint32_t cls)
 {
     return g_bundle_civ_fix && (cls & kBundleCarried) && game::mode_id() != modes::kTribe;
-}
-static float bundle_amt(uint32_t st)
-{
-    if (st == kGone)
-        return 0.f;
-    float a = 0.f;
-    memcpy(&a, &st, 4);
-    return (std::isfinite(a) && a >= 0.f && a <= 1000.f) ? a : 0.f;
 }
 // BUG-1682 (#5): sync partial food-bundle amount changes bidirectionally, not only full kGone removal.
 static bool bundle_behind(uint32_t local, uint32_t host)
