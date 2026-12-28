@@ -34,6 +34,54 @@ dbpf::Key resolve_draft_model(const DraftApplyMsg& m, uint8_t winner, WinnerDesi
     return ensure(resolved);
 }
 
+struct HostDraftPick {
+    uint8_t actor;
+    uint32_t item_id;
+    std::string label;
+};
+
+struct HostDraftQueue {
+    void (*apply)(const HostDraftPick&);
+    void (*show)();
+    bool shown = false;
+    std::vector<HostDraftPick> pending;
+
+    void receive(const HostDraftPick& pick, bool in_civ)
+    {
+        if (in_civ)
+            apply(pick);
+        else if (pending.size() < 32)
+            pending.push_back(pick);
+    }
+
+    void tick(bool ready, bool drafting)
+    {
+        if (should_show_planet_won(ready, drafting, shown)) {
+            shown = true;
+            show();
+        }
+    }
+
+    void drain()
+    {
+        std::vector<HostDraftPick> picks;
+        picks.swap(pending);
+        for (const auto& pick : picks)
+            apply(pick);
+    }
+
+    void clear()
+    {
+        pending.clear();
+        shown = false;
+    }
+
+    void forget(uint8_t pid)
+    {
+        std::erase_if(pending, [pid](const HostDraftPick& p) { return p.actor == pid; });
+    }
+};
+
 class GuestDraftQueue {
     struct Pick {
         DraftApplyMsg msg;

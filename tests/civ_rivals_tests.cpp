@@ -211,6 +211,22 @@ static void test_gifts_and_stage_win()
     assert(cities_needed_to_win(6) == 4);
 }
 
+static void test_host_draft_dispatch()
+{
+    static std::vector<unsigned> events;
+    HostDraftQueue host{[](const HostDraftPick& p) { events.push_back(p.item_id); },
+                        [] { events.push_back(0); }};
+    host.receive({1, 12, "vehicle"}, false);
+    host.receive({2, 13, "building"}, false);
+    host.forget(2);
+    host.tick(true, true);
+    assert(events.empty());
+    host.drain();
+    assert(events == std::vector<unsigned>{12});
+    host.clear();
+    assert(host.pending.empty() && !host.shown);
+}
+
 static void test_guest_draft_resolution()
 {
     using dbpf::Key;
@@ -1720,6 +1736,7 @@ int main()
     test_combat_capture_and_capital_inviolability();
     test_npc_relations_and_influence();
     test_gifts_and_stage_win();
+    test_host_draft_dispatch();
     test_guest_draft_resolution();
     test_draft_and_wire_codecs();
     test_bidirectional_native_npc_diplomacy_sync();

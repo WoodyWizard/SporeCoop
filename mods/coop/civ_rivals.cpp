@@ -305,7 +305,6 @@ struct AwaySpecPick { uint8_t from; int spec; };
 struct AwayDiploSpend { uint8_t from; float amount; };
 struct AwayCommAction { uint8_t from; CommActionMsg ca; };
 struct AwayInfCharge { uint8_t actor; float cost; };
-struct AwayDraftPick { uint8_t actor; uint32_t item_id; uint8_t kind; std::string label; };
 struct AwayNpcInf { rivals::InfluenceAction action; uint8_t actor; uint32_t npc_id; uint8_t rival_id; };
 static std::vector<AwayGift> g_away_gifts;
 static std::vector<AwayDiploGift> g_away_diplo_gifts;
@@ -313,7 +312,9 @@ static std::vector<AwaySpecPick> g_away_spec_picks;
 static std::vector<AwayDiploSpend> g_away_diplo_spends;
 static std::vector<AwayCommAction> g_away_comm_actions;
 static std::vector<AwayInfCharge> g_away_inf_charges;
-static std::vector<AwayDraftPick> g_away_draft_picks;
+static void host_apply_draft_pick(const HostDraftPick& pick);
+static void host_show_planet_won();
+static HostDraftQueue g_host_draft{host_apply_draft_pick, host_show_planet_won};
 static std::vector<AwayNpcInf> g_away_npc_infs;
 static bool g_away_drain_queued = false;
 static uint32_t g_away_drain_gen = 0;
@@ -348,7 +349,6 @@ static bool g_have_synced_rels = false;
 static bool g_race_ended = false;
 static bool g_draft_started = false;
 static bool g_transition_ready = false;
-static bool g_planet_won_shown = false;
 static uint8_t g_draft_winner = 255;
 static std::map<uint8_t, std::vector<uint32_t>> g_draft_applied_ids; // pid -> applied design_ids
 static creations::Key g_species_applied[kMaxPlayers]; // RTS-12: last applied Civ species key per player
@@ -2113,7 +2113,6 @@ static void reset_state(bool defer_native = false)
     g_race_ended = false;
     g_draft_started = false;
     g_transition_ready = false;
-    g_planet_won_shown = false;
     g_last_guest_rel_sync = -100.0;
     g_last_attack_block_notice = -100.0;
     g_last_synced_rels.fill(rivals::Relation::Neutral);
@@ -2176,7 +2175,7 @@ static void reset_state(bool defer_native = false)
     g_away_diplo_spends.clear();
     g_away_comm_actions.clear();
     g_away_inf_charges.clear();
-    g_away_draft_picks.clear();
+    g_host_draft.clear();
     g_away_npc_infs.clear();
     g_away_drain_queued = false;
     g_away_drain_gen++;
@@ -2218,7 +2217,7 @@ static void on_lifecycle_event(const lifecycle::Ctx& c)
             std::erase_if(g_away_diplo_spends, [pid](const AwayDiploSpend& x) { return x.from == pid; });
             std::erase_if(g_away_comm_actions, [pid](const AwayCommAction& x) { return x.from == pid; });
             std::erase_if(g_away_inf_charges, [pid](const AwayInfCharge& x) { return x.actor == pid; });
-            std::erase_if(g_away_draft_picks, [pid](const AwayDraftPick& x) { return x.actor == pid; });
+            g_host_draft.forget(pid);
             std::erase_if(g_away_npc_infs, [pid](const AwayNpcInf& x) { return x.actor == pid || x.rival_id == pid; });
             g_pending_draft_applies.forget(pid);
             for (auto it = g_npc_offer_cooldown.begin(); it != g_npc_offer_cooldown.end();)
@@ -6207,16 +6206,15 @@ static bool hook_buy_influence(uint8_t actor, int32_t price, int32_t /*gain*/)
     return true;
 }
 
-static void hook_draft_pick(uint8_t actor, uint32_t item_id, uint8_t kind, const std::string& label)
+static void hook_draft_pick(uint8_t actor, uint32_t item_id, uint8_t /*kind*/, const std::string& label)
 {
-    if (!is_host())
-        return;
-    if (!active()) {
-        // BUG-1681: queue Guest draft picks arriving while Host is in an Editor
-        if (host_civ_rivals_away() && g_away_draft_picks.size() < 32)
-            g_away_draft_picks.push_back({actor, item_id, kind, label});
-        return;
-    }
+    if (is_host() && (active() || host_civ_rivals_away()))
+        g_host_draft.receive({actor, item_id, label}, active());
+}
+
+static void host_apply_draft_pick(const HostDraftPick& pick)
+{
+    const auto& [actor, item_id, label] = pick;
     uint32_t key[3] = {0, 0, 0};
     if (g_draft_winner < kMaxPlayers) {
         if (void* wc = civ_of_player(g_draft_winner); wc && civ::a_DesignKey) {
@@ -6244,11 +6242,8 @@ static void hook_draft_pick(uint8_t actor, uint32_t item_id, uint8_t kind, const
                (unsigned)item_id, (unsigned)key[0], (unsigned)actor);
 }
 
-static void host_try_show_planet_won()
+static void host_show_planet_won()
 {
-    if (!should_show_planet_won(g_transition_ready, rivals::draft_state().active, g_planet_won_shown))
-        return;
-    g_planet_won_shown = true;
     if (a_GameCivGet && a_GameCivShowWon) {
         if (void* gc = skg::cdecl_call<void*>(a_GameCivGet))
             thiscall<void>(a_GameCivShowWon, gc);
@@ -6285,10 +6280,10 @@ static void hook_stage_race_end(uint8_t winner)
     // R3: defer GameCiv_ShowPlanetWon until any active winner draft ends so the stage-end cinematic
     // does not collide with vote.cpp holding the Space Ship editor during the 60 s draft.
     g_transition_ready = true;
-    host_try_show_planet_won();
+    g_host_draft.tick(g_transition_ready, rivals::draft_state().active);
     if (H && M)
         H->log(M, SK_INFO, "civ_rivals: stage race ended (winner=%u, draft_items=%u, transition_ready=1, shown=%d, BUG-1549)",
-               (unsigned)winner, (unsigned)items.size(), (int)g_planet_won_shown);
+               (unsigned)winner, (unsigned)items.size(), (int)g_host_draft.shown);
 }
 
 static std::vector<rivals::UiRow> hook_extra_ui_rows()
@@ -6722,7 +6717,7 @@ static bool host_has_away_ops()
 {
     return !g_away_inf_charges.empty() || !g_away_diplo_spends.empty() || !g_away_diplo_gifts.empty() ||
            !g_away_gifts.empty() || !g_away_spec_picks.empty() || !g_away_comm_actions.empty() ||
-           !g_away_npc_infs.empty() || !g_away_draft_picks.empty() || g_pending_race_winner < kMaxPlayers;
+           !g_away_npc_infs.empty() || !g_host_draft.pending.empty() || g_pending_race_winner < kMaxPlayers;
 }
 
 static void host_drain_away_ops()
@@ -6805,13 +6800,9 @@ static void host_drain_away_ops()
                 drained = true;
         }
     }
-    if (!g_away_draft_picks.empty()) {
-        auto q = std::move(g_away_draft_picks);
-        g_away_draft_picks.clear();
-        for (const auto& dp : q) {
-            hook_draft_pick(dp.actor, dp.item_id, dp.kind, dp.label);
-            drained = true;
-        }
+    if (!g_host_draft.pending.empty()) {
+        g_host_draft.drain();
+        drained = true;
     }
     if (g_pending_race_winner < kMaxPlayers) {
         uint8_t w = g_pending_race_winner;
@@ -6943,7 +6934,7 @@ void tick(double now)
         host_deliver_tribe_draft_payouts();
         host_sync_native_diplomacy(now);
         host_eval_stage_progress(now);
-        host_try_show_planet_won();
+        g_host_draft.tick(g_transition_ready, rivals::draft_state().active);
         if (g_assign_dirty || now - g_last_assign_tx >= 2.0)
             host_broadcast_assign(now);
         if (g_npcrel_dirty || now - g_last_npcrel_tx >= 3.0)
