@@ -7701,14 +7701,20 @@ int main(int argc, char** argv)
             return 2;
         }
     }
+    size_t executed = 0;
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {
         if (!run_this(tests[i].first, i))
             continue;
         auto t0 = std::chrono::steady_clock::now();
         tests[i].second();
+        ++executed;
         if (g_times)
             printf("TIME %8.3f s %s\n",
                    std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), tests[i].first);
+    }
+    if (!executed) {
+        fprintf(stderr, "net_tests: no tests selected\n");
+        return 2;
     }
     printf(g_fail ? "FAILED (%d)\n" : "ALL OK\n", g_fail);
     return g_fail ? 1 : 0;

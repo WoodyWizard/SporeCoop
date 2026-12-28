@@ -13,6 +13,7 @@ def main(binary):
         ([binary, '--only', 'test_buffer,test_bufferr'], 2),
         ([binary, '--only', ''], 2),
         ([binary, '--shard', '1/2typo', '--only', 'test_buffer'], 2),
+        ([binary, '--shard', '999/999'], 2),
         ([sys.executable, runner, '1', binary, '--only', 'test_buffer'], 0),
         ([sys.executable, runner, '0', binary], 2),
         ([sys.executable, runner, '-1', binary], 2),
