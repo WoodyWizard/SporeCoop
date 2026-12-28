@@ -103,6 +103,13 @@ LIFECYCLE_STATE(
         return (size_t)(g_shared_chief_notice_at > -1e8) + (size_t)(g_shared_chief_noticed ? 1u : 0u);
     });
 
+// TCV-07 (#232): Babies (age == 0) cannot be selected, moved, or given tool/instrument orders.
+static bool is_living_adult(void* c)
+{
+    return c && !game::is_dead(c) && !g_detached.count(c) &&
+           skg::readable((const uint8_t*)c + kAgeOff, 1) && F<uint8_t>(c, kAgeOff) != 0;
+}
+
 bool can_share_chieftain(uint8_t me, uint8_t target_owner)
 {
     if (!active() || !C.sess || !C.sess->connected() || tribe_rivals::active() ||
@@ -113,7 +120,7 @@ bool can_share_chieftain(uint8_t me, uint8_t target_owner)
         return false;
     size_t total_living = 0, own_living = 0;
     for (void* m : members(pt)) {
-        if (!m || game::is_dead(m) || g_detached.count(m))
+        if (!is_living_adult(m))
             continue;
         total_living++;
         if (owner_of(m) == me)

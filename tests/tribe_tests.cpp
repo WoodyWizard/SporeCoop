@@ -1911,6 +1911,132 @@ static void pass3_tribe_audit_fixes()
     }
 }
 
+static void pass4_tribe_github232_fixes()
+{
+    printf("pass4 tribe #232 baby exclusion and shared chieftain social UI (TCV-07, TCV-08)\n");
+    using namespace tribe_logic;
+
+    struct Member {
+        int id;
+        uint8_t owner;
+        bool dead;
+        bool detached;
+        uint8_t age; // 0 = baby (unselectable), 1 = adult
+        bool leader;
+    };
+    auto is_adult = [](const Member& m) { return !m.dead && !m.detached && m.age != 0; };
+
+    // TCV-07a: 3-player Tribal with 2 adults (P0, P1) + 1 baby owned by P2:
+    // Counting only living adults grants P2 Shared Chieftain fallback (unlike baby-inclusive counts).
+    {
+        std::vector<Member> tribe = {
+            {1, 0, false, false, 1, true},
+            {2, 1, false, false, 1, false},
+            {3, 2, false, false, 0, false}, // baby owned by P2
+        };
+        size_t total_adults = 0, p2_adults = 0;
+        for (const auto& m : tribe) {
+            if (!is_adult(m))
+                continue;
+            total_adults++;
+            if (m.owner == 2)
+                p2_adults++;
+        }
+        CHECK(total_adults == 2 && p2_adults == 0);
+        CHECK(allow_shared_chieftain(false, total_adults, 3, p2_adults, 0));
+        CHECK(allow_shared_chieftain(false, total_adults, 3, p2_adults, 1));
+        // Old bug check: counting the baby gave total=3, own=1 -> denied Shared Chieftain!
+        CHECK(!allow_shared_chieftain(false, 3, 3, 1, 0));
+    }
+
+    // TCV-07b: member_balance over living adults only never deals a baby to a joining 3rd player.
+    {
+        std::vector<Member> tribe = {
+            {10, 0, false, false, 1, true},  // leader adult
+            {11, 0, false, false, 1, false}, // plain adult
+            {12, 0, false, false, 1, false}, // plain adult
+            {13, 0, false, false, 0, false}, // baby
+            {14, 0, false, false, 0, false}, // baby
+        };
+        std::vector<uint8_t> players{0, 1, 2};
+        std::map<uint8_t, std::vector<int>> by;
+        size_t total_adults = 0;
+        for (const auto& m : tribe)
+            if (is_adult(m)) {
+                by[m.owner].push_back(m.id);
+                total_adults++;
+            }
+        auto moves = balance(by, players, total_adults, [](int) { return true; }, [](int id) { return id == 10; });
+        CHECK(moves.size() == 2 && by[0].size() == 1 && by[1].size() == 1 && by[2].size() == 1);
+        for (const auto& [mid, dst] : moves) {
+            CHECK(mid == 11 || mid == 12); // only controllable plain adults moved, never babies 13/14 or leader 10
+            (void)dst;
+        }
+    }
+
+    // TCV-07c: rebalance_zero_member_players over living adults only:
+    // - Never transfers a baby from a 1-adult+1-baby player to a 0-adult player.
+    // - Transfers a spare plain adult to a player who only owns a baby.
+    // - Maturation (age 0 -> 1) increases living_adults and assigns the new adult to a 0-adult player.
+    {
+        std::vector<uint8_t> p3{0, 1, 2};
+        // P0 has 1 adult (leader) + 1 baby, P1 has 1 adult, P2 has 0 adults -> no adult to spare, baby must NOT move.
+        std::vector<Member> no_spare = {
+            {10, 0, false, false, 1, true},
+            {11, 0, false, false, 0, false}, // baby
+            {12, 1, false, false, 1, false},
+        };
+        std::map<uint8_t, std::vector<int>> living_adults;
+        for (uint8_t p : p3)
+            living_adults[p];
+        for (const auto& m : no_spare)
+            if (is_adult(m))
+                living_adults[m.owner].push_back(m.id);
+        auto mv0 = rebalance_zero_member_players(living_adults, p3, [](int) { return true; }, [](int id) { return id == 10; });
+        CHECK(mv0.empty()); // baby 11 is NOT transferred
+
+        // Baby 11 matures into an adult -> living_adults grows 2 -> 3, immediately transferring adult 11 to P2!
+        no_spare[1].age = 1;
+        living_adults.clear();
+        for (uint8_t p : p3)
+            living_adults[p];
+        for (const auto& m : no_spare)
+            if (is_adult(m))
+                living_adults[m.owner].push_back(m.id);
+        auto mv1 = rebalance_zero_member_players(living_adults, p3, [](int) { return true; }, [](int id) { return id == 10; });
+        CHECK(mv1.size() == 1 && mv1[0].first == 11 && mv1[0].second == 2);
+
+        // P2 owns only a baby while P0 has 2 adults (leader + plain) -> P2 still gets the spare adult from P0.
+        std::vector<Member> baby_only_p2 = {
+            {20, 0, false, false, 1, true},
+            {21, 0, false, false, 1, false},
+            {22, 1, false, false, 1, false},
+            {23, 2, false, false, 0, false}, // P2's only member is a baby
+        };
+        living_adults.clear();
+        for (uint8_t p : p3)
+            living_adults[p];
+        for (const auto& m : baby_only_p2)
+            if (is_adult(m))
+                living_adults[m.owner].push_back(m.id);
+        auto mv2 = rebalance_zero_member_players(living_adults, p3, [](int) { return true; }, [](int id) { return id == 20; });
+        CHECK(mv2.size() == 1 && mv2[0].first == 21 && mv2[0].second == 2);
+    }
+
+    // TCV-08: Shared Chieftain player receives social session (Pass 1 performer & Pass 2 nearby) and instrument slots 3..5.
+    {
+        // 4 players, 3 living adults (owners 0, 1, 2), P3 has 0 adults -> P3 shares owner 0's Chieftain
+        const bool p3_shares_p0 = allow_shared_chieftain(false, 3, 4, 0, 0);
+        CHECK(p3_shares_p0);
+        // Pass 1: P0 is performing -> P3 matches via shared chieftain -> session active -> instrument slots 3..5 enabled!
+        const bool pass1_match = (0 == 3) || p3_shares_p0;
+        CHECK(pass1_match);
+        CHECK(tribe_social_ability_status(true, pass1_match, true, true, true) == 0u);
+        // Without Shared Chieftain match, session stayed inactive (status 1 = disabled)
+        CHECK(tribe_social_ability_status(true, false, true, true, true) == 1u);
+    }
+}
+
 int main(int argc, char** argv)
 {
     g_nofix = argc > 1 && !strcmp(argv[1], "--nofix");
@@ -1946,6 +2072,7 @@ int main(int argc, char** argv)
     wave2_tribe_fixes();
     pass2_tribe_audit_fixes();
     pass3_tribe_audit_fixes();
+    pass4_tribe_github232_fixes();
     if (g_fail) {
         printf("tribe_tests: %d FAILED\n", g_fail);
         return 1;

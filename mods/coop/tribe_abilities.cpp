@@ -1212,7 +1212,7 @@ void tribe_social_host_tick(double now)
         const ActiveSocialSession* pick = nullptr;
         for (const auto& sess : sessions) {
             for (const auto& perf : sess.perfs) {
-                if (perf.owner == pl.id) {
+                if (perf.owner == pl.id || can_share_chieftain(pl.id, perf.owner)) {
                     pick = &sess;
                     break;
                 }
@@ -1243,7 +1243,11 @@ void tribe_social_host_tick(double now)
                     if (!have_pos)
                         continue;
                     for (void* c : members(pt)) {
-                        if (!c || game::is_dead(c) || owner_of(c) != pl.id)
+                        if (!c || game::is_dead(c) || g_detached.count(c) ||
+                            !skg::readable((const uint8_t*)c + kAgeOff, 1) || F<uint8_t>(c, kAgeOff) == 0)
+                            continue;
+                        uint8_t co = owner_of(c);
+                        if (co != pl.id && !can_share_chieftain(pl.id, co))
                             continue;
                         float d = net::dist(game::position(c), spos);
                         if (d <= best_d) {

@@ -188,20 +188,32 @@ static void member_claims_follow(void* pt, double now, const std::vector<void*>&
     for (auto it = g_member_flags.begin(); it != g_member_flags.end();)
         it = g_member_claim.count(it->first) ? std::next(it) : g_member_flags.erase(it);
 }
-// a player here without a member gets an even share: from the player with the most, its plain members first
+// TCV-07 (#232): Only living, attached adults (age != 0) are selectable and controllable villagers.
+static bool is_living_adult(void* c)
+{
+    return c && !game::is_dead(c) && !g_detached.count(c) &&
+           skg::readable((const uint8_t*)c + kAgeOff, 1) && F<uint8_t>(c, kAgeOff) != 0;
+}
+
+// a player here without a member gets an even share: from the player with the most, its plain adults first
 static void member_balance(void* pt, const std::vector<uint8_t>& players)
 {
     if (!g_owners_fix || players.empty())
         return;
     auto ms = members(pt);
     std::map<uint8_t, std::vector<void*>> by;
+    size_t total_adults = 0;
     for (void* c : ms)
-        if (HEntry* hm = hm_of(c))
-            by[hm->data.owner].push_back(c);
+        if (is_living_adult(c))
+            if (HEntry* hm = hm_of(c)) {
+                by[hm->data.owner].push_back(c);
+                total_adults++;
+            }
     // (D3: tribe_logic::balance, the rule; here its moves)
     auto plain = [](void* m) { return !g_member_flags.count(m); };
-    auto moves = g_balance_leader_fix ? tribe_logic::balance(by, players, ms.size(), plain, [](void* m) { return is_leader(m); })
-                                      : tribe_logic::balance(by, players, ms.size(), plain);
+    auto moves = g_balance_leader_fix
+                     ? tribe_logic::balance(by, players, total_adults, plain, [](void* m) { return is_leader(m); })
+                     : tribe_logic::balance(by, players, total_adults, plain);
     for (auto& [c, p] : moves) {
         if (HEntry* hm = hm_of(c))
             hm->data.owner = p;
@@ -257,8 +269,9 @@ static bool g_mclaims_reg = store::add({"tribe.owners", member_claims_save, [](c
                                                 g_host.split_for.clear(); // TR-1: the renamed claims go to their player
                                         }, member_claims_opened});
 
-// BUG-1854: Rebalance living members whenever living counts change (births/deaths) so no player is stranded at 0 units
-// while another player holds >= 2 living members (including >= 1 non-leader).
+// BUG-1854 / TCV-07 (#232): Rebalance living controllable adults whenever living/adult counts change
+// (births, baby maturation, deaths) so no player is stranded at 0 controllable adults while another player holds
+// >= 2 living adults (including >= 1 non-leader). Never transfer a baby as a rebalance fix.
 static bool member_balance_living_zeros(void* pt, const std::vector<uint8_t>& players)
 {
     if (!pt || players.size() <= 1)
@@ -268,7 +281,7 @@ static bool member_balance_living_zeros(void* pt, const std::vector<uint8_t>& pl
     for (uint8_t p : players)
         living_by[p];
     for (void* c : ms)
-        if (c && !game::is_dead(c))
+        if (is_living_adult(c))
             if (HEntry* hm = hm_of(c); hm && hm->data.owner < tribe_logic::kNobody)
                 living_by[hm->data.owner].push_back(c);
     auto plain = [](void* m) { return !g_member_flags.count(m); };
@@ -283,11 +296,13 @@ static bool member_balance_living_zeros(void* pt, const std::vector<uint8_t>& pl
 }
 
 static size_t g_last_pt_living = 0;
+static size_t g_last_pt_living_adults = 0;
 static std::unordered_set<uint16_t> g_host_dead_sent; // BUG-2030: track dead members for immediate reliable death push
 LIFECYCLE_STATE(
     "tribe.host_living", lifecycle::kSession | lifecycle::kWorld, nullptr,
     [] {
         g_last_pt_living = 0;
+        g_last_pt_living_adults = 0;
         g_host_dead_sent.clear();
     },
     []() -> size_t { return g_host_dead_sent.size(); });
@@ -450,12 +465,17 @@ void host_tick(double now)
         owners_changed = true;
     }
     if (!rivals_on && pt) {
-        size_t cur_living = 0;
-        for (void* c : members(pt))
-            if (c && !game::is_dead(c))
+        size_t cur_living = 0, cur_living_adults = 0;
+        for (void* c : members(pt)) {
+            if (c && !game::is_dead(c)) {
                 cur_living++;
-        if (resplit || cur_living != g_last_pt_living) {
+                if (is_living_adult(c))
+                    cur_living_adults++;
+            }
+        }
+        if (resplit || cur_living != g_last_pt_living || cur_living_adults != g_last_pt_living_adults) {
             g_last_pt_living = cur_living;
+            g_last_pt_living_adults = cur_living_adults;
             if (member_balance_living_zeros(pt, players))
                 owners_changed = true;
         }
@@ -943,11 +963,11 @@ void host_command(uint8_t from, net::Reader& r)
         action_prop = fish_prop;
     }
 
-    // BUG-1854: Shared Chieftain fallback when total living members < players.size() and `from` has 0 living members.
+    // BUG-1854 / TCV-07 (#232): Shared Chieftain fallback when total living adults < players.size() and `from` has 0 living adults.
     size_t sender_total_living = 0, sender_own_living = 0;
     if (!rivals_on && sender_tribe) {
         for (void* m : members(sender_tribe)) {
-            if (!m || game::is_dead(m))
+            if (!is_living_adult(m))
                 continue;
             sender_total_living++;
             if (HEntry* mh = hm_of(m); mh && mh->data.owner == from)
