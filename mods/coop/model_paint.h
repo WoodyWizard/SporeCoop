@@ -223,6 +223,7 @@ struct BemPart {
     uint32_t group = 0;
     uint32_t id = 0;
     uint32_t block_idx = 0;
+    uint32_t sym_idx = 0xFFFFFFFFu; // cSerializedEditorBlock::mSymmetricIndex (+0x0C), 0xFFFFFFFF if asymmetric
 };
 
 inline std::vector<BemPart> bem_parts(const BemModel& bem, uint32_t group)
@@ -234,10 +235,86 @@ inline std::vector<BemPart> bem_parts(const BemModel& bem, uint32_t group)
             break;
         uint32_t bg = read_u32_le(bem.blocks.data() + off);
         uint32_t bid = read_u32_le(bem.blocks.data() + off + 4);
+        uint32_t bsym = (off + 16 <= bem.blocks.size()) ? read_u32_le(bem.blocks.data() + off + 12) : 0xFFFFFFFFu;
         if (bg == group && bid != 0)
-            out.push_back({bg, bid, i});
+            out.push_back({bg, bid, i, bsym});
     }
     return out;
+}
+
+// Deduplicate symmetric block pairs via cSerializedEditorBlock::mSymmetricIndex (+0x0C), matching retail
+// Spore's symmetry walk (0x00433210): each symmetric pair is charged once for DNA cost summaries (NET-01).
+inline std::vector<BemPart> bem_parts_dedup_symmetry(const BemModel& bem, uint32_t group)
+{
+    std::vector<BemPart> all = bem_parts(bem, group);
+    std::vector<BemPart> out;
+    out.reserve(all.size());
+    std::vector<uint8_t> seen(bem.block_count, 0);
+    for (const auto& bp : all) {
+        if (bp.block_idx < seen.size() && seen[bp.block_idx])
+            continue;
+        out.push_back(bp);
+        if (bp.block_idx < seen.size())
+            seen[bp.block_idx] = 1;
+        if (bp.sym_idx < seen.size() && bp.sym_idx != bp.block_idx) {
+            size_t soff = (size_t)bp.sym_idx * kBemBlockBytes;
+            if (soff + 16 <= bem.blocks.size()) {
+                uint32_t sg = read_u32_le(bem.blocks.data() + soff);
+                uint32_t sid = read_u32_le(bem.blocks.data() + soff + 4);
+                uint32_t ssym = read_u32_le(bem.blocks.data() + soff + 12);
+                if (sg == bp.group && sid == bp.id && (ssym == bp.block_idx || ssym == 0xFFFFFFFFu))
+                    seen[bp.sym_idx] = 1;
+            }
+        }
+    }
+    return out;
+}
+
+// Creature live-tier budget cap (NET-01): never penalize spent DNA when a player evolved their species
+// across Brain levels. Brain 0 keeps the starter cap; Brain 1..3 scale with cumulative stage DNA and
+// current species part cost; Brain 4+ (Tribe-ready max Creature tier) imposes no part-cost ceiling.
+inline int creature_live_budget_cap(int brain, float cur_dna, float cur_bar, int own_cost)
+{
+    if (brain >= 4)
+        return 1000000;
+    const int dna = (cur_dna > 0.f && cur_dna < 1e6f) ? (int)cur_dna : 0;
+    const int bar = (cur_bar > 0.f && cur_bar < 1e6f) ? (int)cur_bar : 0;
+    const int own = own_cost > 0 ? own_cost : 0;
+    int cap = 150;
+    if (brain == 1)
+        cap = 450;
+    else if (brain == 2)
+        cap = 900;
+    else if (brain == 3)
+        cap = 1600;
+    const int margin = brain <= 0 ? 50 : 100;
+    const int with_own = own + dna + margin;
+    const int legacy = dna + bar + 100;
+    if (with_own > cap)
+        cap = with_own;
+    if (legacy > cap)
+        cap = legacy;
+    return cap;
+}
+
+inline bool creature_live_tier_exceeded(int brain, float cur_dna, float cur_bar, int own_cost, int part_cost,
+                                        int max_abil, bool has_outfit, bool world_exempt)
+{
+    if (world_exempt)
+        return false;
+    if (has_outfit)
+        return true;
+    if (brain <= 0 && max_abil > 2)
+        return true;
+    if (brain >= 4)
+        return false;
+    return part_cost > creature_live_budget_cap(brain, cur_dna, cur_bar, own_cost);
+}
+
+inline bool lobby_starter_warn_allowed(bool matches_world_record, bool world_has_progress,
+                                       bool species_line_has_progress)
+{
+    return !matches_world_record && !world_has_progress && !species_line_has_progress;
 }
 
 // CreatureData (0x0F43029A): raw header + counts + ReadRLE(mPayload, 0x80) + raw uncompressed mElements/arrays.

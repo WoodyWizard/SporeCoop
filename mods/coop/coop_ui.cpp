@@ -2442,11 +2442,12 @@ static void refresh_lobby()
             cl += T(" (make one in an editor to pick it)");
             hint = true;
         }
-        // BUG-2021 / Discord #help (leandrocrl): warn Guest in Lobby (kMenu) ONLY when Host's current stage
-        // mode can actually enforce starter-tier limits (Cell for ck == 1; Menu/Creature for ck == 0; never
-        // Tribe/Civ/Space where creation_exceeds_live_tier() never blocks).
+        // BUG-2021 / NET-01: warn Guest in Lobby (kMenu) ONLY when Host's current stage mode can
+        // actually enforce starter-tier limits (Cell for ck == 1; Menu/Creature for ck == 0; never
+        // Tribe/Civ/Space), and skip when choice_starter_blocked() detects recorded world progress.
+        const uint32_t host_mode = host_stage_mode_now();
         if (!me_host && !one && A.mode && A.mode() == modes::kMenu && (ck == 0 || ck == 1) &&
-            starter_warn_host_mode_allows(host_stage_mode_now(), ck)) {
+            starter_warn_host_mode_allows(host_mode, ck)) {
             g_creation_starter_warn = creations::choice_starter_blocked(
                 (creations::Kind)ck, &g_creation_warn_cost, &g_creation_warn_abil, &g_creation_warn_outfit);
         }

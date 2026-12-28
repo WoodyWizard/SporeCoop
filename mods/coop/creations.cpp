@@ -20,6 +20,10 @@
 #include "sui.h"
 #include "world_name.h"
 
+namespace coop_core {
+uint32_t host_save_known();
+} // namespace coop_core
+
 namespace creations {
 
 using skg::cdecl_call;
@@ -4429,9 +4433,6 @@ static void apply_own_cell()
             H->log(M, SK_INFO,
                    "creations: blocked Cell swap to high-tier cell %08X (here %08X) -> choice reset (BUG-1849)",
                    check_key.instance, k.instance);
-            uint32_t w = modes::current_world();
-            if (guest && w && world_record(kCell, w) == check_key.instance)
-                world_record_set(kCell, w, 0);
             g_choice_unbound[kCell] = false;
             g_tier_check_pending[kCell] = false;
             if (guest) {
@@ -4723,9 +4724,6 @@ static void apply_own_avatar()
                 H->log(M, SK_INFO,
                        "creations: blocked Brain %d swap to high-tier creature %08X (here %08X) -> choice reset (BUG-1849)",
                        brain, check_key.instance, k.instance);
-                uint32_t w = modes::current_world();
-                if (guest && w && world_record(kCreature, w) == check_key.instance)
-                    world_record_set(kCreature, w, 0);
                 g_choice_unbound[kCreature] = false;
                 g_tier_check_pending[kCreature] = false;
                 if (guest) {
@@ -5427,6 +5425,7 @@ static void late_tick(double now)
                 }
             }
             g_choice_unbound[k] = false;
+            g_tier_check_pending[k] = false;
             if (g_chosen[k] && g_choice[k].instance) {
                 world_record_set(k, w, g_choice[k].instance);
                 g_late_bound++;
@@ -6024,33 +6023,36 @@ static PartSummary creation_part_summary(Kind k, const Key& key)
         }
     }
     if (!bem.empty()) {
-        uint32_t grp = k == kCell ? kCellPartGroup : kPartGroup;
-        auto refs = model_part_refs(bem, grp);
-        if (k == kCreature && !model_part_refs(bem, kOutfitPartGroup).empty())
-            out.has_outfit = true;
-        for (const auto& ref : refs) {
-            auto pk = std::make_pair(grp, ref.id);
-            auto dit = g_part_desc_cache.find(pk);
-            if (dit == g_part_desc_cache.end()) {
-                std::vector<uint8_t> d;
-                if (!part_prop_bytes(ref.id, grp, d) || d.size() > 16384)
-                    d.clear();
-                while (g_part_desc_cache.size() >= kPartDescCacheMax)
-                    g_part_desc_cache.erase(g_part_desc_cache.begin());
-                dit = g_part_desc_cache.emplace(pk, std::move(d)).first;
-            }
-            if (dit->second.empty())
-                continue;
-            partprops::Part p;
-            if (!partprops::parse(dit->second.data(), dit->second.size(), ref.id, p))
-                continue;
-            out.ok = true;
-            if (p.cost > 0 && p.cost != partprops::kNone)
-                out.total_cost += p.cost;
-            for (const auto& [aid, lv] : p.abil) {
-                (void)aid;
-                if (lv > out.max_abil)
-                    out.max_abil = lv;
+        model_paint::BemModel bm;
+        if (model_paint::decode_bem(bem, bm)) {
+            uint32_t grp = k == kCell ? kCellPartGroup : kPartGroup;
+            auto parts = model_paint::bem_parts_dedup_symmetry(bm, grp);
+            if (k == kCreature && !model_paint::bem_parts(bm, kOutfitPartGroup).empty())
+                out.has_outfit = true;
+            for (const auto& bp : parts) {
+                auto pk = std::make_pair(grp, bp.id);
+                auto dit = g_part_desc_cache.find(pk);
+                if (dit == g_part_desc_cache.end()) {
+                    std::vector<uint8_t> d;
+                    if (!part_prop_bytes(bp.id, grp, d) || d.size() > 16384)
+                        d.clear();
+                    while (g_part_desc_cache.size() >= kPartDescCacheMax)
+                        g_part_desc_cache.erase(g_part_desc_cache.begin());
+                    dit = g_part_desc_cache.emplace(pk, std::move(d)).first;
+                }
+                if (dit->second.empty())
+                    continue;
+                partprops::Part p;
+                if (!partprops::parse(dit->second.data(), dit->second.size(), bp.id, p))
+                    continue;
+                out.ok = true;
+                if (p.cost > 0 && p.cost != partprops::kNone)
+                    out.total_cost += p.cost;
+                for (const auto& [aid, lv] : p.abil) {
+                    (void)aid;
+                    if (lv > out.max_abil)
+                        out.max_abil = lv;
+                }
             }
         }
     }
@@ -6093,16 +6095,43 @@ static bool species_profile_exceeds_tier(void* sp, int brain)
     return false;
 }
 
+// NET-01: exempt a creation already recorded for this world in worlds.ini or the host's species_line.
+static bool recorded_for_world(Kind k, const Key& key, uint32_t w = 0)
+{
+    if (!key.instance || (k != kCell && k != kCreature))
+        return false;
+    if (!w)
+        w = modes::current_world();
+    if (w && world_record(k, w) == key.instance)
+        return true;
+    if (k == kCreature) {
+        if (species::host_took(key))
+            return true;
+        Key lk = species::own_key(species::Stage::Creature);
+        if (lk.instance && lk.instance == key.instance)
+            return true;
+        Key tk = species::own_key(species::Stage::Tribe);
+        if (tk.instance && tk.instance == key.instance)
+            return true;
+    }
+    return false;
+}
+
 static bool creation_exceeds_live_tier(Kind k, const Key& key, void* live_prof)
 {
     if (!g_live_swap_guard_fix || !key.instance)
         return false; // Key{} (world's own) is always allowed
+    if (recorded_for_world(k, key))
+        return false; // NET-01: never block a species already recorded for this world on rejoin
     uint32_t m = game::mode_id();
     if (k == kCell && m == modes::kCell) {
         PartSummary ps = creation_part_summary(k, key);
         if (!ps.ok)
             return false;
-        int budget_cap = std::max(100, cellsync::editor_budget() + 50);
+        int spent = 0;
+        cellsync::spent_dna(spent);
+        int total_cell_dna = std::max(0, cellsync::editor_budget()) + std::max(0, spent);
+        int budget_cap = std::max(100, total_cell_dna + 50);
         int food = 0;
         bool starter = !cellsync::food_total(food) || food <= 0;
         return ps.total_cost > budget_cap || (starter && ps.max_abil > 2);
@@ -6114,12 +6143,17 @@ static bool creation_exceeds_live_tier(Kind k, const Key& key, void* live_prof)
             void* prof = live_prof ? live_prof : game::species_by_key({key.instance, key.type, key.group});
             return species_profile_exceeds_tier(prof, brain);
         }
-        if (ps.has_outfit)
-            return true;
+        int own_cost = 0;
+        Key cur_av = avatar_species_key();
+        if (cur_av.instance) {
+            PartSummary own_ps = creation_part_summary(kCreature, cur_av);
+            if (own_ps.ok)
+                own_cost = own_ps.total_cost;
+        }
         float cur_dna = std::isfinite(game::dna()) ? std::max(0.f, game::dna()) : 0.f;
         float cur_bar = std::isfinite(game::evolution_bar()) ? std::max(0.f, game::evolution_bar()) : 0.f;
-        int budget_cap = std::max(150, (int)(cur_dna + cur_bar) + 100);
-        if (ps.total_cost > budget_cap || (brain <= 0 && ps.max_abil > 2))
+        if (model_paint::creature_live_tier_exceeded(brain, cur_dna, cur_bar, own_cost, ps.total_cost, ps.max_abil,
+                                                     ps.has_outfit, false))
             return true;
         if (brain <= 0 && live_prof && species_profile_exceeds_tier(live_prof, brain))
             return true;
@@ -6156,6 +6190,15 @@ bool choice_starter_blocked(Kind k, int* out_cost, int* out_max_abil, bool* out_
         return false;
     Option cur = mine(k);
     if (cur.from_host || !cur.key.instance)
+        return false;
+    // NET-01: suppress misleading starter-tier warnings when the host world already has recorded
+    // progress in worlds.ini or species_line (e.g. rejoining a progressed Creature world).
+    const uint32_t hw = (C.sess && C.sess->connected()) ? coop_core::host_save_known() : 0u;
+    const bool matches_rec = recorded_for_world(k, cur.key, hw);
+    const bool world_prog = hw != 0 && world_record(k, hw) != 0;
+    const bool line_prog =
+        k == kCreature && species::own_ready() && species::own_key(species::Stage::Creature).instance != 0;
+    if (!model_paint::lobby_starter_warn_allowed(matches_rec, world_prog, line_prog))
         return false;
     PartSummary ps;
     bool blocked = creation_exceeds_starter_tier(k, cur.key, &ps);

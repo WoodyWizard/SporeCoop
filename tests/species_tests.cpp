@@ -15,6 +15,7 @@
 #include "parts.h"
 #define WOBJ_PORTABLE_ONLY
 #include "worldobj.h"
+#include "model_paint.h"
 #include "player_store.h"
 #include "species_line_core.h"
 
@@ -495,6 +496,73 @@ static void test_cell_creature_twins_and_wobj_helpers()
     CHECK(!creations::should_restore_world_creature(0x290225CDu, 0u, true, 0x065CBE70u, false, true, 0u, true));
 }
 
+static void test_net01_symmetry_and_live_tier()
+{
+    printf("NET-01 bem symmetry dedup and live tier budget rules\n");
+    constexpr uint32_t kPartGrp = 0x40626000u;
+    model_paint::BemModel bm;
+    bm.version = 5;
+    bm.block_count = 6;
+    bm.blocks.assign(bm.block_count * model_paint::kBemBlockBytes, 0);
+    auto set_blk = [&](uint32_t idx, uint32_t grp, uint32_t id, uint32_t sym) {
+        uint8_t* p = bm.blocks.data() + (size_t)idx * model_paint::kBemBlockBytes;
+        model_paint::put_u32_le(p + 0, grp);
+        model_paint::put_u32_le(p + 4, id);
+        model_paint::put_u32_le(p + 8, 0xFFFFFFFFu);
+        model_paint::put_u32_le(p + 12, sym);
+    };
+    // Symmetric pair of eyes (0 <-> 1), symmetric pair of legs (2 <-> 3), single mouth (4),
+    // and a crafted mismatched sym link (5 pointing at 4 with different part id -> must still count!).
+    set_blk(0, kPartGrp, 0x1001u, 1u);
+    set_blk(1, kPartGrp, 0x1001u, 0u);
+    set_blk(2, kPartGrp, 0x2002u, 3u);
+    set_blk(3, kPartGrp, 0x2002u, 2u);
+    set_blk(4, kPartGrp, 0x3003u, 0xFFFFFFFFu);
+    set_blk(5, kPartGrp, 0x4004u, 4u);
+
+    auto raw = model_paint::bem_parts(bm, kPartGrp);
+    CHECK(raw.size() == 6u);
+    CHECK(raw[0].sym_idx == 1u && raw[4].sym_idx == 0xFFFFFFFFu);
+
+    // Symmetry-deduped summary counts each symmetric pair once (0+1 -> 1, 2+3 -> 1, 4 -> 1, 5 -> 1)
+    auto dedup = model_paint::bem_parts_dedup_symmetry(bm, kPartGrp);
+    CHECK(dedup.size() == 4u);
+    CHECK(dedup[0].id == 0x1001u && dedup[1].id == 0x2002u && dedup[2].id == 0x3003u && dedup[3].id == 0x4004u);
+
+    // Reverse crafted spoof: block 4 pointing sym_idx=5 (different id) must NOT hide block 5
+    set_blk(4, kPartGrp, 0x3003u, 5u);
+    set_blk(5, kPartGrp, 0x4004u, 4u);
+    auto dedup2 = model_paint::bem_parts_dedup_symmetry(bm, kPartGrp);
+    CHECK(dedup2.size() == 4u);
+
+    // Encoded .bem round-trip preserves mSymmetricIndex
+    std::vector<uint8_t> enc;
+    CHECK(model_paint::encode_bem(bm, enc));
+    model_paint::BemModel dec;
+    CHECK(model_paint::decode_bem(enc, dec));
+    CHECK(model_paint::bem_parts_dedup_symmetry(dec, kPartGrp).size() == 4u);
+
+    // Brain 0 starter guard: still blocks Tier-5 / high-ability / outfitted starters
+    CHECK(model_paint::creature_live_tier_exceeded(0, 50.f, 0.f, 50, 600, 5, false, false));
+    CHECK(model_paint::creature_live_tier_exceeded(0, 50.f, 0.f, 50, 100, 4, false, false));
+    CHECK(model_paint::creature_live_tier_exceeded(0, 50.f, 0.f, 50, 100, 1, true, false));
+    CHECK(!model_paint::creature_live_tier_exceeded(0, 50.f, 0.f, 50, 150, 2, false, false));
+
+    // Spent DNA must not penalize evolved creatures: Brain 2 with 0 unspent DNA and 850 DNA parts passes
+    CHECK(!model_paint::creature_live_tier_exceeded(2, 0.f, 0.f, 800, 850, 4, false, false));
+    // Brain 4 (Creature->Tribe Tier-5 rejoin) allows full Tier-5 non-outfitted creatures even at 0 unspent DNA
+    CHECK(!model_paint::creature_live_tier_exceeded(4, 0.f, 0.f, 200, 2200, 5, false, false));
+    // Recorded world species (worlds.ini / species_line) is always exempt on rejoin (even with outfit at transition)
+    CHECK(!model_paint::creature_live_tier_exceeded(4, 0.f, 0.f, 0, 2500, 5, true, true));
+    CHECK(!model_paint::creature_live_tier_exceeded(0, 0.f, 0.f, 0, 800, 5, false, true));
+
+    // Lobby starter-tier warning suppressed when world already has recorded progress
+    CHECK(model_paint::lobby_starter_warn_allowed(false, false, false));
+    CHECK(!model_paint::lobby_starter_warn_allowed(true, false, false));
+    CHECK(!model_paint::lobby_starter_warn_allowed(false, true, false));
+    CHECK(!model_paint::lobby_starter_warn_allowed(false, false, true));
+}
+
 int main()
 {
     test_rules();
@@ -508,6 +576,7 @@ int main()
     test_ephemeral_keys_and_dbpf_retire_fence();
     test_own_captain_restore_rules();
     test_cell_creature_twins_and_wobj_helpers();
+    test_net01_symmetry_and_live_tier();
     if (g_fail) {
         printf("species_tests: %d FAILED\n", g_fail);
         return 1;
