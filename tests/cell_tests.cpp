@@ -69,6 +69,46 @@ static void deferred_cell_removal()
     CHECK(removed == 1 && q.indices.empty());
 }
 
+static void deferred_cell_kill()
+{
+    modes::CellTasks kills;
+    uint32_t live = 0x10005;
+    int hp = 6, loot = 0, posts = 0, credited = 0;
+    void* ticket = nullptr;
+    bool presenting = true;
+    auto lookup = [&](uint32_t id) { return id == live ? &hp : nullptr; };
+    auto post = [&](auto, void* t) { ticket = t; ++posts; };
+    auto act_kill = [&](int guest) {
+        kills.kill(live, 11, 4, lookup, [&, guest](int* victim) {
+            CHECK(!presenting); // KillCell -> SpawnLoot -> CreateCellObject
+            *victim = 0;
+            ++loot;
+            credited = guest;
+        }, post, nullptr);
+    };
+    act_kill(1);
+    act_kill(2);
+    CHECK(hp == 6 && loot == 0 && posts == 1);
+    CHECK(kills.pending(0x10005, 11, 4) && !kills.pending(0x20005, 11, 4));
+    presenting = false;
+    kills.drain(ticket, 11, 4);
+    CHECK(hp == 0 && loot == 1 && credited == 1);
+    CHECK(!kills.pending(live, 11, 4));
+
+    presenting = true;
+    hp = 6;
+    live += 0x10000;
+    act_kill(1);
+    live += 0x10000; // same slot reused before the outside-frame callback
+    presenting = false;
+    kills.drain(ticket, 11, 4);
+    CHECK(hp == 6 && loot == 1);
+    act_kill(1);
+    kills.reset(); // session ended
+    kills.drain(ticket, 11, 4);
+    CHECK(hp == 6 && loot == 1);
+}
+
 static void cell_mirror_priority()
 {
     modes::CellTasks creates;
@@ -832,6 +872,7 @@ int main(int argc, char** argv)
     resource_kinds();
     slots();
     deferred_cell_removal();
+    deferred_cell_kill();
     cell_mirror_priority();
     cell_message_tasks();
     spawn_slot();

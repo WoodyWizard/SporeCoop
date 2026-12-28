@@ -2189,6 +2189,20 @@ static FoodMsg read_food(net::Reader& r)
     return m;
 }
 
+// EP1 KillCell can spawn loot and create cells. Keep only full pool indices across Present.
+void guest_kill_later(uint32_t idx, uint32_t killer, bool use_res, int type, float dt)
+{
+    modes::cell_kill_later(idx, [=](uint8_t* c) {
+        if (!is_host() || !in_cell() || !avatar() || c == avatar() || modes::cell_is_puppet(c) ||
+            idx == mate_idx() || mate_copy_refuse(c) || F<uint8_t>(c, kDead) || F<uint8_t>(c, kDying) || breaking(c))
+            return;
+        uint8_t* attacker = modes::cell_at(killer);
+        F<int>(c, kHp) = 0;
+        if (h_KillCell(c, attacker ? killer : 0, attacker && use_res ? F<void*>(attacker, kRes) : nullptr, true, type, dt))
+            g_kill_applied.first(idx, H->time_seconds(), true);
+    });
+}
+
 void on_message(uint8_t type, uint8_t from, net::Reader& r)
 {
     // a knockout state is kept (and relayed) in any stage: an "up again" dropped while we were in an
@@ -2309,7 +2323,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         }
         if (!cell)
             return; // Host in Cell Editor: skip Host-world NPC damage
-        uint8_t* c = modes::cell_destroy_pending(idx) ? nullptr : modes::cell_at(idx);
+        uint8_t* c = modes::cell_action_target(idx);
         // a bite lands on an NPC of our pool: never on a player's cell (ours or a puppet); BUG-1008: nor on a dead one
         bool dead = c && g_fix_chunk_killer && F<uint8_t>(c, kDead);
         bool copy = mate_copy_refuse(c) || (idx != 0 && idx == mate_idx()); // BUG-1432 / BUG-1649: protect guest mate copies & host's own mate
@@ -2378,13 +2392,10 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         if (hp > 0) {
             F<int>(c, kHp) = hp;
         } else {
-            F<int>(c, kHp) = 0;
-            if (g_fix_chunk_killer) { // BUG-1008: the guest's puppet killed it (as MSG_CELL_EAT's kill does)
-                uint8_t* av = avatar();
-                h_KillCell(c, pc ? F<uint32_t>(pc, 0) : avatar_idx(), pc ? F<void*>(pc, kRes) : av ? F<void*>(av, kRes) : nullptr, true, t, 0.f);
+            // BUG-1008: credit the puppet when available, as MSG_CELL_EAT does.
+            guest_kill_later(idx, g_fix_chunk_killer && pc ? F<uint32_t>(pc, 0) : avatar_idx(), true, t, 0.f);
+            if (g_fix_chunk_killer)
                 g_n.chunk_kills++;
-            } else
-                h_KillCell(c, avatar_idx(), F<void*>(avatar(), kRes), true, t, 0.f); // counts as a player kill
         }
         return;
     }
@@ -2409,7 +2420,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         // bite on our own cell (0xE57930: AI type 0x1006 rests, its chase ends) - otherwise it
         // hunted the guest's puppet without a pause (docs/re/cell.md 9)
         const uint32_t idx = r.u32();
-        uint8_t* c = modes::cell_destroy_pending(idx) ? nullptr : modes::cell_at(idx);
+        uint8_t* c = modes::cell_action_target(idx);
         if (!r.ok() || !c || F<uint8_t>(c, kDead) || F<uint8_t>(c, kDying))
             return;
         g_n.bitten_in++;
@@ -2439,7 +2450,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             ack_meal(from, e.meal); // (BUG-1431: once its food below is applied in the step)
         if (food <= 0 || food >= 1000) // BUG-1705 (CELL-02): reject negative / oversized guest food
             food = 0;
-        uint8_t* c = modes::cell_destroy_pending(idx) ? nullptr : modes::cell_at(idx);
+        uint8_t* c = modes::cell_action_target(idx);
         if (c && (modes::cell_is_puppet(c) || c == avatar() || mate_copy_refuse(c) || (idx != 0 && idx == mate_idx()))) // BUG-1432 / BUG-1649
             c = nullptr;
         uint8_t* pc = puppet_cell(from);
@@ -2543,8 +2554,8 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                 F<int>(c, kHp) = 0;
                 h_Break(c, pc ? pc : avatar(), 1.f / 30.f);
             } else {
-                F<int>(c, kHp) = 0;
-                h_KillCell(c, pc ? F<uint32_t>(pc, 0) : avatar_idx(), pc ? F<void*>(pc, kRes) : nullptr, true, arg, 0.f);
+                guest_kill_later(idx, pc ? F<uint32_t>(pc, 0) : avatar_idx(), pc != nullptr, arg, 0.f);
+                return; // ACT_KILL is recorded once the deferred KillCell succeeds.
             }
             // BUG-0821: recorded once the game killed it (a spared bite leaves it alive: the next kill is a kill)
             uint8_t* c2 = modes::cell_at(idx);

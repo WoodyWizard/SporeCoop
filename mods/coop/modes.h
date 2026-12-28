@@ -259,6 +259,17 @@ struct CellTasks {
             post(drain, (void*)++ticket);
     }
 
+    template<class Lookup, class Kill, class Post, class Task>
+    void kill(uint32_t id, uintptr_t base, uint32_t stage, Lookup lookup, Kill apply, Post post, Task drain)
+    {
+        // The first lethal attack reserves this generation. Resolve it again after Present.
+        if (id && !pending(id, base, stage))
+            request(id, base, stage, [id, lookup, apply = std::move(apply)] {
+                if (auto* victim = lookup(id))
+                    apply(victim);
+            }, post, drain);
+    }
+
     void drain(void* arg, uintptr_t base, uint32_t stage)
     {
         if ((uintptr_t)arg != ticket)
@@ -276,6 +287,8 @@ struct CellTasks {
 };
 
 void cell_create_later(uint32_t id, std::function<void()> create);
+void cell_kill_later(uint32_t idx, std::function<void(uint8_t*)> kill);
+uint8_t* cell_action_target(uint32_t idx);
 bool cell_destroy_pending(uint32_t idx);
 void cell_destroy(uint32_t idx, bool loot = false);
 void drain_cells_on_unload();
