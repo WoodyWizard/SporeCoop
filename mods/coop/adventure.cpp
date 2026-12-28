@@ -864,6 +864,8 @@ static bool peer_in_our_scenario(uint8_t pid, const wire::Key3& m)
         return false;
     if (pid == my_id())
         return true;
+    if (g_visitors.departed.count(pid))
+        return false;
     if (is_host() && g_guest_leader_fix && g_host_election.has_member(m, pid))
         return true;
     if (g_visitors.welcomed.count(pid) != 0)
@@ -1218,7 +1220,7 @@ static void refresh_party_active_members()
 
     if (C.puppet_of) {
         for (const auto& p : C.sess->players()) {
-            if (p.id == me || p.id >= PartyLivesState::kMaxPlayers)
+            if (p.id == me || p.id >= PartyLivesState::kMaxPlayers || g_visitors.departed.count(p.id))
                 continue;
             void* pup = C.puppet_of(p.id);
             if (pup && game::creature_listed(pup))
@@ -1530,7 +1532,6 @@ static void host_broadcast_fallback_invite()
 
 static void on_run_leave(uint8_t id)
 {
-    g_visitors.welcomed.erase(id);
     g_party_lives.set_active(id, false);
     auto dropped_k6 = g_kind6_holds.clear_peer(id);
     if (is_run_leader() && g_host_journal.active() && g_host_journal.outcome == 0 && play_full_enabled()) {
@@ -1567,6 +1568,8 @@ static void on_run_leave(uint8_t id)
 
 static void on_player_leave(uint8_t id)
 {
+    g_visitors.welcomed.erase(id);
+    g_visitors.departed.erase(id);
     on_run_leave(id);
     if (is_host()) {
         bool had_invite = (g_peer_invites.erase(id) > 0);
@@ -6078,9 +6081,11 @@ void on_message(uint8_t from, net::Reader& r)
         if (!is_host() || from == 0 || !g_guest_leader_fix || !msg.read(r))
             return;
         const wire::Key3 next = msg.active ? msg.mission : wire::Key3{};
-        const auto previous = g_visitors.presence(g_host_election, from, next);
-        if (!PeerElection::is_empty_key(previous))
-            host_broadcast_leader_for(previous);
+        const auto change = g_visitors.presence(g_host_election, from, next, g_host_journal.mission);
+        if (change.left_run)
+            on_run_leave(from);
+        if (!PeerElection::is_empty_key(change.previous))
+            host_broadcast_leader_for(change.previous);
         if (!PeerElection::is_empty_key(next))
             host_broadcast_leader_for(next);
         host_relay_guest_invite(from, msg);

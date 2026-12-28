@@ -844,13 +844,31 @@ static void test_peer_election_without_host()
     CHECK(el.leader_of(m1) == kNoLeader);
 
     RunVisitors visitors;
-    CHECK(visitors.presence(el, 1, m1) == empty);
+    CHECK(visitors.presence(el, 1, m1, m1).previous == empty);
     CHECK(visitors.welcome(1, 123));
     CHECK(!visitors.welcome(1, 123));
-    CHECK(visitors.presence(el, 1, m1) == empty && visitors.welcomed.count(1));
-    CHECK(visitors.presence(el, 1, m2) == m1 && el.has_member(m2, 1));
-    CHECK(visitors.presence(el, 1, empty) == m2 && !el.has_member(m2, 1));
+    CHECK(visitors.presence(el, 1, m1, m1).previous == empty && visitors.welcomed.count(1));
+    CHECK(visitors.presence(el, 1, m2, m1).previous == m1 && el.has_member(m2, 1));
+    CHECK(visitors.departed.count(1));
+    CHECK(!visitors.welcomed.count(1)); // still in the session, now playing a different mission
+    CHECK(visitors.presence(el, 1, m1, m1).previous == m2);
+    CHECK(!visitors.departed.count(1));
+    CHECK(visitors.welcome(1, 123)); // re-entering the same run needs a full replay
+    CHECK(visitors.presence(el, 1, empty, m1).previous == m1 && !el.has_member(m1, 1));
+    CHECK(visitors.welcomed.empty());
+    PartyLivesState party;
+    party.set_downed(0, true);
+    for (const auto& entry : visitors.welcomed)
+        party.set_active(entry.first, true);
+    CHECK(party.should_fail_mission());
+    CHECK(!visitors.presence(el, 1, empty, m1).left_run); // duplicate leave
+    CHECK(!visitors.presence(el, 2, m2, m1).left_run); // unrelated adventure
+    CHECK(!visitors.presence(el, 2, empty, m1).left_run);
+    CHECK(visitors.welcome(3, 321)); // HELLO before the first presence
+    CHECK(visitors.presence(el, 3, empty, m1).left_run);
+    CHECK(visitors.departed.count(3) && visitors.welcome(3, 321) && !visitors.departed.count(3));
     visitors.reset();
+    CHECK(visitors.departed.empty());
     CHECK(visitors.welcomed.empty());
 
     // Guest 2 joins first, then Guest 1 joins -> lowest peer_id (1) deterministically wins without Host

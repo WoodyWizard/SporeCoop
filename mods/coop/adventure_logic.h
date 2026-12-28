@@ -1201,16 +1201,27 @@ struct PeerElection {
 struct RunVisitors {
     std::unordered_map<uint8_t, uint32_t> welcomed;
 
-    void reset() { welcomed.clear(); }
+    std::unordered_set<uint8_t> departed; // A puppet can outlive a reliable departure notice.
+
+    void reset()
+    {
+        welcomed.clear();
+        departed.clear();
+    }
     bool welcome(uint8_t peer, uint32_t visitor)
     {
+        departed.erase(peer);
         bool changed = welcomed[peer] != visitor;
         welcomed[peer] = visitor;
         return changed;
     }
 
-    // Return the old group to notify after a move or exit. Empty means no old group changed.
-    wire::Key3 presence(PeerElection& election, uint8_t peer, const wire::Key3& next)
+    struct Change {
+        wire::Key3 previous{};
+        bool left_run = false;
+    };
+
+    Change presence(PeerElection& election, uint8_t peer, const wire::Key3& next, const wire::Key3& run)
     {
         wire::Key3 previous{};
         if (PeerElection::is_empty_key(next))
@@ -1219,7 +1230,17 @@ struct RunVisitors {
             election.group_of(peer, previous);
             election.join(peer, next);
         }
-        return previous != next ? previous : wire::Key3{};
+        bool left = false;
+        if (!PeerElection::is_empty_key(run)) {
+            if (next == run)
+                departed.erase(peer);
+            else if (previous == run || welcomed.count(peer)) {
+                welcomed.erase(peer);
+                departed.insert(peer);
+                left = true;
+            }
+        }
+        return {previous != next ? previous : wire::Key3{}, left};
     }
 };
 
