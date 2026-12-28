@@ -15,9 +15,12 @@
 #include <vector>
 
 #include "net/protocol.h"
-#include "net/session.h"
 #include "syncdbg.h"
 #include "sporekit.h"
+
+namespace net {
+class Session;
+}
 
 namespace spacecoop {
 

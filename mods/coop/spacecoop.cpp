@@ -4,6 +4,8 @@
 #include "call_guard.h"
 #include "player_life.h"
 
+#include <shlobj.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -21,12 +23,16 @@
 #include "i18n.h"
 #include "modes.h"
 #include "net/dbpf.h"
+#include "net/session.h"
 #include "net/utf8.h"
 #include "net/validate.h"
 #include "own_world.h"
 #include "party_difficulty.h"
 #include "rivals.h"
+#include "space_adv_dbpf_logic.h"
 #include "space_allies.h"
+#include "space_dispatch_internal.h"
+#include "space_dispatch_logic.h"
 #include "space_ext.h"
 #include "space_logic.h"
 #include "space_map.h"
@@ -76,33 +82,20 @@ static uint32_t g_bad_origin; // MSG_SPACE dropped: a header that does not fit i
 std::unordered_map<uint8_t, uint32_t> g_last_star; // partner -> last known StarID
 static uint64_t g_tut_last_peers; // BUG-1559: peers in Space already sent the host's tutorial mask
 // Space Galactic Adventure mission sync & NPC empire quest completion/claim sync (0.8.5.6)
-static bool g_adv_mission_fix = true;
+bool g_adv_mission_fix = true;
 COOP_FIX("space.adv_mission_sync", "BUG-1630", g_adv_mission_fix,
          "space: sync Space Galactic Adventure missions (cAdventureMission) to allied partners so everyone gets the same planet and scenario");
-static bool g_mission_sync_fix = true;
+bool g_mission_sync_fix = true;
 COOP_FIX("space.mission_sync", "BUG-1631", g_mission_sync_fix,
          "space: sync NPC empire quest claims, completion cleanup, and planet mission cooldowns across allied players");
 // BUG-2048: partner raid / eco-disaster / mission galaxy-map beacons, live planet defense HUD, and food-web banner.
-static bool g_events_eco_ui_fix = true;
+bool g_events_eco_ui_fix = true;
 COOP_FIX("space.events_and_eco_ui", "BUG-2048", g_events_eco_ui_fix,
          "space: show partner raid/eco-disaster/mission map beacons, live planet defense HUD counters, and food-web stabilization banner");
 bool events_and_eco_ui_enabled() { return g_events_eco_ui_fix; }
-struct MapEventInfo {
-    uint8_t origin = 0;
-    uint8_t kind = 0; // 0 = raid, 1 = eco_disaster, 2 = partner_mission
-    uint32_t star = 0;
-    uint32_t planet = 0;
-    uint16_t remaining = 0;
-};
-struct ActiveMapEvent {
-    MapEventInfo info;
-    uint32_t source_planet = 0;
-    double updated_at = 0.0;
-    uint32_t eco_species = 0;
-};
-static std::unordered_map<uint64_t, ActiveMapEvent> g_partner_events;
+std::unordered_map<uint64_t, ActiveMapEvent> g_partner_events;
 static std::unordered_map<void*, uint32_t> g_local_eco_disasters; // local active eco-disaster mission -> place
-static uint64_t map_event_key(uint8_t origin, uint8_t kind, uint32_t planet)
+uint64_t map_event_key(uint8_t origin, uint8_t kind, uint32_t planet)
 {
     return ((uint64_t)origin << 40) | ((uint64_t)kind << 32) | (uint64_t)(planet & 0x3FFFFFFFu);
 }
@@ -134,24 +127,17 @@ struct AdvMissionKey {
         return mission_id == o.mission_id && target_planet == o.target_planet && scenario_id == o.scenario_id;
     }
 };
-struct PendingAdvMission {
-    uint8_t origin = 0;
-    wire::space_core::AdvMission msg;
-    uint32_t epoch = 0;
-    double queued_at = 0.0;
-};
-struct PartnerMissionClaim {
-    uint8_t origin = 0;
-    uint32_t owner_pol = 0;
-    uint32_t mission_id = 0;
-};
 static std::vector<AdvMissionKey> g_adv_missions_sent;
-static std::vector<PendingAdvMission> g_pending_adv_missions;
+std::vector<PendingAdvMission> g_pending_adv_missions;
 static std::unordered_set<void*> g_remote_adv_missions; // P1-41: tagged remotely-synced cSPMission* objects
-static std::unordered_map<uint32_t, double> g_partner_mission_cooldown;
-static std::unordered_map<uint32_t, PartnerMissionClaim> g_partner_mission_claimed;
-static uint32_t g_adv_missions_tx, g_adv_missions_rx, g_adv_missions_applied;
-static uint32_t g_mission_claims_tx, g_mission_claims_rx, g_missions_cleaned, g_missions_blocked;
+std::unordered_map<uint32_t, double> g_partner_mission_cooldown;
+std::unordered_map<uint32_t, PartnerMissionClaim> g_partner_mission_claimed;
+static uint32_t g_adv_missions_tx;
+uint32_t g_adv_missions_rx;
+static uint32_t g_adv_missions_applied;
+static uint32_t g_mission_claims_tx;
+uint32_t g_mission_claims_rx;
+static uint32_t g_missions_cleaned, g_missions_blocked;
 static void reset_mission_sync_state()
 {
     g_adv_missions_sent.clear();
@@ -189,7 +175,7 @@ float g_terra_acc[3];
 uint32_t g_terra_planet;
 double g_terra_last;
 static std::unordered_map<void*, double> g_raid_since; // raid mission -> start
-static std::string g_last_raid_text;
+std::string g_last_raid_text;
 
 bool connected() { return C.sess && C.sess->connected(); }
 
@@ -1302,17 +1288,23 @@ static std::string planet_name_utf8(void* rec, uint32_t pid)
 // Verified EP1 VA (SporebinEP1/SporeApp.exe dc04aee5, rebased via H->rebase in init):
 // gAssetGroup in PickRandomAsset (0x00BB7B01 mov ecx, [0x0156C5F4]) holds 0x408A0000 (kAdventureGroup).
 constexpr uintptr_t kEP1_AdventureAssetGroupPtr = 0x0156C5F4u;
-constexpr uint32_t kAdventureResourceType = 0x366A930Du;
+constexpr uint32_t kAdventureResourceType = spaceadv::kAdventureResourceType;
 constexpr uint32_t kAdventureGroupFallback = 0x408A0000u;
-constexpr uint8_t kAdvDbpfSubAsk = 1u;
-constexpr uint8_t kAdvDbpfSubChunk = 2u;
-constexpr size_t kMaxAdvMountedDbs = 32u;
 static uintptr_t a_AdvAssetGroupPtr;
-static uintptr_t a_RmPtrSpace, a_OpNewSpace, a_DbCtorSpace;
-static spacelogic::AdvDbpfAsm g_adv_dbpf_asm;
-static std::unordered_map<uint32_t, double> g_adv_dbpf_asked;
-static std::unordered_map<uint32_t, void*> g_adv_mounted_dbs; // kept alive for process/session safety (#319)
-static void defer_world_op(std::function<void()> fn);
+static uintptr_t a_RmPtrSpace, a_OpNewSpace, a_DbCtorSpace, a_BakeMgrSpace;
+spacelogic::AdvDbpfAsm g_adv_dbpf_asm;
+static spaceadv::TxQueue g_adv_dbpf_tx;
+std::unordered_map<uint32_t, double> g_adv_dbpf_asked;
+std::unordered_map<uint32_t, void*> g_adv_mounted_dbs;
+struct AdvClosingDb {
+    void* db = nullptr;
+    double at = 0.0;
+};
+static std::vector<void*> g_adv_unreg_pending;
+static bool g_adv_unreg_queued = false;
+static std::vector<AdvClosingDb> g_adv_closing;
+static bool g_adv_close_queued = false;
+static double g_adv_menu_idle_since = -1.0;
 
 // Pass 3 (PRB-01 / SGA-07): Mirror creations.cpp RmListLock (EP1 EA::Thread::Mutex::Lock/Unlock
 // at 0x00922440 / 0x00922500) to serialize cResourceManager::RegisterDatabase (0x008E1000) against
@@ -1364,17 +1356,144 @@ static void release_unexposed_adv_db(void* db)
     vcall<int>((uint8_t*)db + 4, 1); // Release -> 0: deleting dtor
 }
 
+static bool adv_baker_busy()
+{
+    if (!a_BakeMgrSpace)
+        return true; // fail safe when IBakeManager::Get is unavailable
+    void* bm = cdecl_call<void*>(a_BakeMgrSpace);
+    if (!bm || !skg::readable(bm, 0x2D0))
+        return false;
+    if (void* vt = *(void**)bm; vt && skg::readable((uint8_t*)vt + 0x28, 4))
+        return vcall<int>(bm, 0x28 / 4) > 0;
+    return *(const uint8_t*)((const uint8_t*)bm + 0x259) != 0 ||
+           *(const uint8_t*)((const uint8_t*)bm + 0x2C4) != 0;
+}
+
+static void unregister_adv_db(void* db)
+{
+    void* rm = a_RmPtrSpace ? *(void**)a_RmPtrSpace : nullptr;
+    if (rm && db) {
+        SpaceRmListLock lock(rm);
+        vcall<bool>(rm, 0x50 / 4, false, db, 0);
+    }
+}
+
+static bool adv_db_held(void* db)
+{
+    for (const auto& [sid, ptr] : g_adv_mounted_dbs)
+        if (ptr == db)
+            return true;
+    return false;
+}
+
+static void adv_unreg_dbs_task(void*)
+{
+    g_adv_unreg_queued = false;
+    std::vector<void*> todo;
+    todo.swap(g_adv_unreg_pending);
+    const double close_at = H ? H->time_seconds() + 2.0 : 0.0;
+    for (void* db : todo) {
+        if (!db)
+            continue;
+        unregister_adv_db(db);
+        if (H) {
+            bool already = std::any_of(g_adv_closing.begin(), g_adv_closing.end(),
+                                       [db](const AdvClosingDb& c) { return c.db == db; });
+            if (!already)
+                g_adv_closing.push_back({db, close_at});
+        }
+    }
+}
+
+static void unmount_all_adventure_dbs()
+{
+    if (g_adv_mounted_dbs.empty())
+        return;
+    std::vector<void*> dbs;
+    dbs.reserve(g_adv_mounted_dbs.size());
+    for (const auto& [sid, db] : g_adv_mounted_dbs)
+        if (db)
+            dbs.push_back(db);
+    g_adv_mounted_dbs.clear();
+    for (void* db : dbs) {
+        if (std::find(g_adv_unreg_pending.begin(), g_adv_unreg_pending.end(), db) != g_adv_unreg_pending.end())
+            continue;
+        if (!H) {
+            unregister_adv_db(db);
+        } else {
+            g_adv_unreg_pending.push_back(db);
+        }
+    }
+    if (H && !g_adv_unreg_pending.empty() && !g_adv_unreg_queued) {
+        g_adv_unreg_queued = true;
+        H->run_outside_frame(adv_unreg_dbs_task, nullptr);
+    }
+}
+
+static void adv_close_run(void*)
+{
+    g_adv_close_queued = false;
+    if (!H)
+        return;
+    double now = H->time_seconds();
+    if (game::mode_id() != modes::kMenu || adv_baker_busy()) {
+        g_adv_menu_idle_since = -1.0;
+        return;
+    }
+    if (g_adv_menu_idle_since < 0.0)
+        g_adv_menu_idle_since = now;
+    const double menu_idle_s = now - g_adv_menu_idle_since;
+    for (auto it = g_adv_closing.begin(); it != g_adv_closing.end();) {
+        if (now < it->at) {
+            ++it;
+            continue;
+        }
+        const bool held = adv_db_held(it->db);
+        const int refs = it->db ? vcall<int>(it->db, 0x10 / 4) : 0;
+        if (creations::dbpf_retire_fence_ready(true, false, held, refs, menu_idle_s)) {
+            vcall<bool>(it->db, 0x1C / 4);       // Close
+            vcall<int>((uint8_t*)it->db + 4, 1); // Release -> 0: deleting dtor
+            it = g_adv_closing.erase(it);
+        } else {
+            it->at = now + 2.0;
+            ++it;
+        }
+    }
+}
+
+static void adv_dbpf_close_tick(double now)
+{
+    if (game::mode_id() != modes::kMenu || adv_baker_busy()) {
+        g_adv_menu_idle_since = -1.0;
+        return;
+    }
+    if (g_adv_menu_idle_since < 0.0)
+        g_adv_menu_idle_since = now;
+    if (g_adv_close_queued || g_adv_closing.empty() || now - g_adv_menu_idle_since < 5.0)
+        return;
+    for (const auto& c : g_adv_closing) {
+        if (now >= c.at && H) {
+            g_adv_close_queued = true;
+            H->run_outside_frame(adv_close_run, nullptr);
+            return;
+        }
+    }
+}
+
 static bool validate_adventure_dbpf_pkg(uint32_t scenario_id, uint32_t expected_group,
                                         const std::vector<uint8_t>& pkg_bytes)
 {
-    if (!scenario_id || pkg_bytes.size() < 96u || pkg_bytes.size() > spacelogic::AdvDbpfAsm::kMaxBytes)
+    if (!scenario_id || !expected_group || pkg_bytes.size() < 96u ||
+        pkg_bytes.size() > spacelogic::AdvDbpfAsm::kMaxBytes)
         return false;
     dbpf::Package pkg;
-    if (!pkg.load(pkg_bytes) || pkg.entries().empty() || pkg.entries().size() > 256u)
+    if (!pkg.load(pkg_bytes))
+        return false;
+    if (!spaceadv::validate_entries(scenario_id, expected_group, pkg.entries(),
+                                    spacelogic::AdvDbpfAsm::kMaxBytes, spacelogic::AdvDbpfAsm::kMaxBytes))
         return false;
     for (const auto& e : pkg.entries()) {
-        if (e.key.instance == scenario_id && e.key.type == kAdventureResourceType &&
-            (expected_group == 0u || e.key.group == expected_group)) {
+        if (e.key.instance == scenario_id && e.key.type == kAdventureResourceType && e.key.group == expected_group) {
             std::vector<uint8_t> dec;
             if (pkg.read(e, dec) && !dec.empty())
                 return true;
@@ -1435,17 +1554,22 @@ static bool pack_adventure_dbpf(uint32_t scenario_id, uint32_t group_id, std::ve
               info.size <= 64u * 1024u * 1024u && read_at(info.offset, info.size, idx_raw) &&
               dbpf::parse_index(idx_raw.data(), idx_raw.size(), info, entries);
     std::vector<dbpf::Record> recs;
-    size_t total_payload = 0;
+    uint64_t total_payload = 0;
+    constexpr uint64_t kMaxAdvPackPayload = (uint64_t)spacelogic::AdvDbpfAsm::kMaxBytes - 4096u;
     std::vector<uint8_t> adv_bytes;
     if (ok) {
         for (const auto& e : entries) {
             if (e.key.instance != scenario_id || e.key.group != group_id)
                 continue;
+            if (!spaceadv::is_allowed_entry(scenario_id, group_id, e.key.instance, e.key.type, e.key.group))
+                continue;
             if (e.size > spacelogic::AdvDbpfAsm::kMaxBytes ||
-                total_payload + e.usize > spacelogic::AdvDbpfAsm::kMaxBytes - 4096u)
+                !spaceadv::can_add_payload(total_payload, e.usize, kMaxAdvPackPayload))
                 continue;
             std::vector<uint8_t> raw, dec;
             if (read_at(e.offset, e.size, raw) && dbpf::decode(e, raw.data(), dec)) {
+                if (!spaceadv::can_add_payload(total_payload, (uint32_t)dec.size(), kMaxAdvPackPayload))
+                    continue;
                 if (e.key.type == kAdventureResourceType)
                     adv_bytes = dec;
                 total_payload += dec.size();
@@ -1471,10 +1595,14 @@ static bool pack_adventure_dbpf(uint32_t scenario_id, uint32_t group_id, std::ve
             for (const auto& e : entries) {
                 if (!want_deps.count(((uint64_t)e.key.group << 32) | e.key.instance))
                     continue;
-                if (e.size > 256u * 1024u || total_payload + e.usize > spacelogic::AdvDbpfAsm::kMaxBytes - 4096u)
+                if (!spaceadv::is_allowed_entry(scenario_id, group_id, e.key.instance, e.key.type, e.key.group))
+                    continue;
+                if (e.size > 256u * 1024u || !spaceadv::can_add_payload(total_payload, e.usize, kMaxAdvPackPayload))
                     continue;
                 std::vector<uint8_t> raw, dec;
                 if (read_at(e.offset, e.size, raw) && dbpf::decode(e, raw.data(), dec)) {
+                    if (!spaceadv::can_add_payload(total_payload, (uint32_t)dec.size(), kMaxAdvPackPayload))
+                        continue;
                     total_payload += dec.size();
                     recs.push_back({e.key, std::move(dec)});
                 }
@@ -1488,7 +1616,7 @@ static bool pack_adventure_dbpf(uint32_t scenario_id, uint32_t group_id, std::ve
     return !out_pkg.empty() && out_pkg.size() <= spacelogic::AdvDbpfAsm::kMaxBytes;
 }
 
-static bool mount_adventure_dbpf(uint32_t scenario_id, const std::vector<uint8_t>& pkg_bytes)
+bool mount_adventure_dbpf(uint32_t scenario_id, const std::vector<uint8_t>& pkg_bytes)
 {
     if (!scenario_id || pkg_bytes.empty() || !a_RmPtrSpace || !a_OpNewSpace || !a_DbCtorSpace)
         return false;
@@ -1499,7 +1627,7 @@ static bool mount_adventure_dbpf(uint32_t scenario_id, const std::vector<uint8_t
                scenario_id, (unsigned)kMaxAdvMountedDbs);
         return false;
     }
-    // Pass 3 (PRB-01): Validate DBPF structure and required kAdventureResourceType record BEFORE disk write.
+    // Pass 3 (PRB-01) + SGA-13: Validate DBPF structure, entry allowlist, and scenario record BEFORE disk write.
     if (!validate_adventure_dbpf_pkg(scenario_id, adventure_asset_group(), pkg_bytes)) {
         H->log(M, SK_WARN, "space: rejected invalid adventure DBPF %08X (%u bytes)",
                scenario_id, (unsigned)pkg_bytes.size());
@@ -1509,17 +1637,26 @@ static bool mount_adventure_dbpf(uint32_t scenario_id, const std::vector<uint8_t
     if (!rm)
         return false;
     wchar_t appdata[MAX_PATH] = {};
-    if (!GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH))
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, appdata))) // profile-aware (hooked, SGA-13)
         return false;
     std::wstring dir = std::wstring(appdata) + L"\\Spore";
     CreateDirectoryW(dir.c_str(), nullptr);
     dir += L"\\SporeCoop";
     CreateDirectoryW(dir.c_str(), nullptr);
-    wchar_t fname[64];
-    swprintf(fname, 64, L"\\adv_%08X.package", scenario_id);
-    std::wstring path = dir + fname;
-    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
-                           nullptr);
+    std::wstring path;
+    HANDLE f = INVALID_HANDLE_VALUE;
+    for (int attempt = 1; attempt <= 16; ++attempt) {
+        wchar_t fname[64];
+        if (attempt == 1)
+            swprintf(fname, 64, L"\\adv_%08X.package", scenario_id);
+        else
+            swprintf(fname, 64, L"\\adv_%08X_%d.package", scenario_id, attempt);
+        path = dir + fname;
+        f = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                        nullptr);
+        if (f != INVALID_HANDLE_VALUE)
+            break;
+    }
     if (f == INVALID_HANDLE_VALUE)
         return false;
     DWORD wrote = 0;
@@ -1540,7 +1677,7 @@ static bool mount_adventure_dbpf(uint32_t scenario_id, const std::vector<uint8_t
     bool reg_ok = false;
     {
         SpaceRmListLock lock(rm); // Pass 3 (PRB-01 / SGA-07): serialize RegisterDatabase against RM+0x2C threads
-        reg_ok = vcall<bool>(rm, 0x50 / 4, true, db, 2500);
+        reg_ok = vcall<bool>(rm, 0x50 / 4, true, db, spaceadv::kMountPrio);
     }
     if (!reg_ok) {
         release_unexposed_adv_db(db); // Pass 3 (PRB-01 / SGA-07): free unexposed DBPF on RegisterDatabase failure
@@ -1548,7 +1685,8 @@ static bool mount_adventure_dbpf(uint32_t scenario_id, const std::vector<uint8_t
     }
     g_adv_mounted_dbs[scenario_id] = db;
     g_adv_dbpf_asked.erase(scenario_id);
-    H->log(M, SK_INFO, "space: mounted transferred adventure %08X (%u bytes)", scenario_id, (unsigned)pkg_bytes.size());
+    H->log(M, SK_INFO, "space: mounted transferred adventure %08X (%u bytes, prio %d)", scenario_id,
+           (unsigned)pkg_bytes.size(), spaceadv::kMountPrio);
     return true;
 }
 
@@ -1557,7 +1695,11 @@ static void request_adventure_dbpf(uint8_t peer, uint32_t scenario_id, double no
     if (!scenario_id || !connected())
         return;
     auto it = g_adv_dbpf_asked.find(scenario_id);
-    if (it != g_adv_dbpf_asked.end() && now - it->second < 5.0)
+    auto ait = g_adv_dbpf_asm.entries.find(scenario_id);
+    if (!spaceadv::should_request_dbpf(now, it != g_adv_dbpf_asked.end(),
+                                       it != g_adv_dbpf_asked.end() ? it->second : 0.0,
+                                       ait != g_adv_dbpf_asm.entries.end(),
+                                       ait != g_adv_dbpf_asm.entries.end() ? ait->second.updated_at : 0.0))
         return;
     g_adv_dbpf_asked[scenario_id] = now;
     net::Writer w;
@@ -1566,35 +1708,63 @@ static void request_adventure_dbpf(uint8_t peer, uint32_t scenario_id, double no
     w.u8(peer);
     w.u32(scenario_id);
     w.u32(adventure_asset_group());
-    send(K_ADV_MISSION, w);
+    if (spaceext::is_host() && peer != 0xFFu)
+        send_to(peer, K_ADV_MISSION, w);
+    else
+        send(K_ADV_MISSION, w);
 }
 
-static void send_adventure_dbpf(uint8_t to_peer, uint32_t scenario_id, uint32_t group_id)
+void send_adventure_dbpf(uint8_t to_peer, uint32_t scenario_id, uint32_t group_id)
 {
+    if (!connected() || !g_adv_mission_fix || space_rivals_active() ||
+        g_adv_dbpf_tx.has_transfer(to_peer, scenario_id))
+        return;
     std::vector<uint8_t> pkg;
     if (!pack_adventure_dbpf(scenario_id, group_id, pkg))
         return;
     uint32_t hash = spacelogic::AdvDbpfAsm::fnv1a(pkg.data(), pkg.size());
     uint32_t total = (uint32_t)pkg.size();
-    for (uint32_t off = 0; off < total; off += (uint32_t)spacelogic::AdvDbpfAsm::kChunkBytes) {
-        uint16_t len = (uint16_t)std::min<uint32_t>((uint32_t)spacelogic::AdvDbpfAsm::kChunkBytes, total - off);
-        net::Writer w;
-        w.u32(0u); // sentinel mission_id == 0 for K_ADV_MISSION DBPF sub-protocol
-        w.u8(kAdvDbpfSubChunk);
-        w.u8(to_peer);
-        w.u32(scenario_id);
-        w.u32(group_id);
-        w.u32(hash);
-        w.u32(total);
-        w.u32(off);
-        w.u16(len);
-        w.raw(pkg.data() + off, len);
-        if (spaceext::is_host())
-            send_to(to_peer, K_ADV_MISSION, w);
-        else
-            send(K_ADV_MISSION, w);
+    if (g_adv_dbpf_tx.enqueue(to_peer, scenario_id, group_id, hash, std::move(pkg))) {
+        H->log(M, SK_INFO, "space: queued adventure DBPF %08X (%u bytes) for peer %u", scenario_id, total,
+               (unsigned)to_peer);
     }
-    H->log(M, SK_INFO, "space: sent adventure DBPF %08X (%u bytes) to peer %u", scenario_id, total, (unsigned)to_peer);
+}
+
+static void adv_dbpf_tx_tick()
+{
+    if (g_adv_dbpf_tx.empty())
+        return;
+    if (!connected() || !g_adv_mission_fix || space_rivals_active() ||
+        (!spaceext::is_host() && own_world::space_other())) {
+        g_adv_dbpf_tx.clear();
+        return;
+    }
+    const bool host = spaceext::is_host();
+    g_adv_dbpf_tx.drain(
+        [host](uint8_t target_peer) {
+            if (!C.sess)
+                return false;
+            uint8_t wire_peer = host ? target_peer : 0u;
+            return C.sess->pending_to(wire_peer) < spaceadv::kPendingWindow;
+        },
+        [host](uint8_t to_peer, uint32_t scenario_id, uint32_t group_id, uint32_t hash, uint32_t total, uint32_t off,
+               const uint8_t* bytes, uint16_t len) {
+            net::Writer w;
+            w.u32(0u); // sentinel mission_id == 0 for K_ADV_MISSION DBPF sub-protocol
+            w.u8(kAdvDbpfSubChunk);
+            w.u8(to_peer);
+            w.u32(scenario_id);
+            w.u32(group_id);
+            w.u32(hash);
+            w.u32(total);
+            w.u32(off);
+            w.u16(len);
+            w.raw(bytes, len);
+            if (host)
+                send_to(to_peer, K_ADV_MISSION, w);
+            else
+                send_to(0, K_ADV_MISSION, w); // Host unicast-relays to to_peer (or consumes if to_peer == 0)
+        });
 }
 
 static void prune_remote_adv_missions()
@@ -2213,7 +2383,7 @@ COOP_FIX("space.colonize_mission", "BUG-1539", g_colonize_mission_fix,
 using ColonizeUpdate_t = int(SK_THISCALL*)(void*, float);
 static ColonizeUpdate_t o_ColonizeUpdate;
 static uintptr_t a_ColonizeFinish;
-static uint32_t g_partner_colonize_tut_epoch; // BUG-1539: world_epoch in which an allied partner completed 0x398ACA5E
+uint32_t g_partner_colonize_tut_epoch; // BUG-1539: world_epoch in which an allied partner completed 0x398ACA5E
 static uint32_t g_colonize_missions_partner;  // tests: cMissionColonize objectives completed via a partner
 static uint32_t mission_target_pid(void* m)
 {
@@ -2253,7 +2423,8 @@ constexpr uintptr_t kEP1_Mission_TriggerUIUpdate = 0x00C47EE0u;
 using TerraformUpdate_t = int(SK_THISCALL*)(void*, float);
 static TerraformUpdate_t o_TerraformUpdate;
 static uintptr_t a_TerraformFinish, a_MissionTriggerUI;
-static uintptr_t a_NounMgrSpace, a_AllCitiesSpace, a_WriteCityDataSpace;
+uintptr_t a_NounMgrSpace;
+static uintptr_t a_AllCitiesSpace, a_WriteCityDataSpace;
 
 static int SK_THISCALL h_TerraformUpdate(void* m, float dt)
 {
@@ -2356,13 +2527,16 @@ COOP_FIX("space.tutorial_drive_sync", "BUG-1559", g_tut_drive_sync_fix,
 static bool g_starter_tools_fix = true;
 COOP_FIX("space.starter_tools_sync", "BUG-1570", g_starter_tools_fix,
          "space: sync Flight School starter tools (scan, laser, abduct, dropcargo, health/energy) and never strip starter tools on kept-hold restore");
-static uint32_t g_tut_sync_tx, g_tut_sync_rx, g_tut_flags_applied, g_tut_drive_granted, g_tut_starter_granted;
-static uint8_t g_tut_last_mask, g_tut_host_mask;
+static uint32_t g_tut_sync_tx;
+uint32_t g_tut_sync_rx;
+static uint32_t g_tut_flags_applied, g_tut_drive_granted, g_tut_starter_granted;
+static uint8_t g_tut_last_mask;
+uint8_t g_tut_host_mask;
 static uint32_t g_tut_last_epoch;
-static bool g_tut_host_valid;
+bool g_tut_host_valid;
 static double g_tut_last_poll, g_tut_guest_last_apply;
 
-static uint8_t* mission_mgr()
+uint8_t* mission_mgr()
 {
     uint8_t* mm = a_MissionMgr ? cdecl_call<uint8_t*>(a_MissionMgr) : nullptr;
     return mm && skg::readable(mm, 0x20) ? mm : nullptr;
@@ -2457,9 +2631,13 @@ constexpr uintptr_t kEP1_PlaceBldg_PlanetEnterCall = 0x00FF9BF6u;
 constexpr uintptr_t kEP1_PlaceBldg_PlanetEnterRet = 0x00FF9BFBu;
 constexpr uint32_t kMissionFlight101Tut = 0x2AB57FACu;
 constexpr uint32_t kMissionStory201Tut = 0x7BDBB97Du;
-static uintptr_t a_CalcMaxTravelDistance, a_CityRemoveBuilding, a_CityRemoveTurret, a_CityUpdate,
-    a_IsUpgradedTool, a_RemoveArtifact, a_AddArtifact, a_UpliftPushSlow, a_CityBubblesPush,
-    a_RaidSetTargetEmp, a_RaidGenBombers, a_PlaceEmbassyPtr, a_PlaceUberPlanetEnterRet,
+static uintptr_t a_CalcMaxTravelDistance;
+uintptr_t a_CityRemoveBuilding, a_CityRemoveTurret, a_CityUpdate;
+static uintptr_t a_IsUpgradedTool;
+uintptr_t a_RemoveArtifact, a_AddArtifact;
+static uintptr_t a_UpliftPushSlow;
+uintptr_t a_CityBubblesPush;
+static uintptr_t a_RaidSetTargetEmp, a_RaidGenBombers, a_PlaceEmbassyPtr, a_PlaceUberPlanetEnterRet,
     a_PlaceBldgPlanetEnterRet, a_BadgeAddProgress, a_AllUFOsSpace;
 
 static void refresh_ufo_drive_cache()
@@ -2606,7 +2784,7 @@ static void tut_sync_apply_guest_task(void*)
     g_tut_sync_queued = false;
     tut_sync_apply_guest();
 }
-static void schedule_tut_sync_apply()
+void schedule_tut_sync_apply()
 {
     if (!g_tut_sync_queued && H) {
         g_tut_sync_queued = true;
@@ -2686,28 +2864,26 @@ static void tut_sync_tick(double now)
 }
 
 
-enum SuperweaponOp : uint8_t { SW_GENESIS = 1, SW_BUSTER_DET = 2, SW_BUSTER_FIN = 3, SW_MONOLITH = 4 };
 static spacelogic::EpochSet g_destroyed_planets; // BUG-1785 (SPACE-02): Host ledger of Planet-Bustered planets for rejoin replay
 constexpr size_t kDestroyedPlanetsMax = 128;
 static std::unordered_map<uint64_t, std::string> g_custom_renames; // BUG-1787 (SPACE-21): ((is_star<<32)|id) -> UTF-8 name
 static uint32_t g_custom_renames_epoch = 0;
 constexpr size_t kCustomRenamesMax = 256;
-static std::unordered_map<uint32_t, std::u16string> g_pending_planet_renames; // off-star planet renames awaiting generation
-static uint32_t g_pending_planet_renames_epoch = 0;
-constexpr size_t kPendingPlanetRenamesMax = 64;
-static std::unordered_map<uint8_t, uint16_t> g_partner_ufo_flags; // BUG-1785 (VIS-16): peer -> active 10-bit UFO flag mask
-static std::unordered_map<uint8_t, std::pair<void*, uint16_t>> g_partner_ufo_flags_applied;
-static double g_rally_flag_until = 0.0; // BUG-1785 (SPACE-16): auto-expire Rally Call bit 3
-static uint32_t g_rally_flag_epoch = 0;
+std::unordered_map<uint32_t, std::u16string> g_pending_planet_renames; // off-star planet renames awaiting generation
+uint32_t g_pending_planet_renames_epoch = 0;
+std::unordered_map<uint8_t, uint16_t> g_partner_ufo_flags; // BUG-1785 (VIS-16): peer -> active 10-bit UFO flag mask
+std::unordered_map<uint8_t, std::pair<void*, uint16_t>> g_partner_ufo_flags_applied;
+double g_rally_flag_until = 0.0; // BUG-1785 (SPACE-16): auto-expire Rally Call bit 3
+uint32_t g_rally_flag_epoch = 0;
 
-static void record_destroyed_planet(uint32_t pid)
+void record_destroyed_planet(uint32_t pid)
 {
     if (!pid || !connected() || C.sess->role() != net::Role::Host)
         return;
     g_destroyed_planets.insert(spaceext::world_epoch(), pid, kDestroyedPlanetsMax);
 }
 
-static void record_custom_rename(uint8_t is_star, uint32_t id, const std::string& name)
+void record_custom_rename(uint8_t is_star, uint32_t id, const std::string& name)
 {
     if (!id || name.empty() || !connected() || C.sess->role() != net::Role::Host)
         return;
@@ -2983,13 +3159,8 @@ constexpr uint32_t kMsgTerrainStamp = 0x05E667A2;  // BUG-1666: volcanoes, atmo/
 constexpr uint32_t kMsgEcoMutate = 0x06116922;     // BUG-1669: eco mutation tool
 constexpr uint32_t kMsgSanctuary = 0x0643D5CB;     // BUG-1666: wildlife sanctuary creation
 constexpr uint32_t kMsgMonolithUplift = 0x0643D5CC;// BUG-1646: monolith uplift
-constexpr uint32_t kMsgBusterFinish = 0x066605A6;  // BUG-1646: planet buster finish
-constexpr uint32_t kMsgBusterDetonate = 0x0668AF00;// BUG-1646: planet buster detonation
-constexpr uint32_t kMsgSupersizer = 0x06565534;    // BUG-1669: Supersizer / Epicize creature
 [[maybe_unused]] constexpr uint32_t kMsgBeamDown = 0x05E4F788; // BUG-1669: SpaceGameUI Beam Down (not SpaceToolListener)
-constexpr uint32_t kPropWildlifeSanctuary = 0x405DC1DFu;
 constexpr double kSculptAfterHit = 5.0; // s after the own tool's hit in which a sculpting message is the player's
-using ToolMsg_t = bool(SK_THISCALL*)(void*, uint32_t, uint32_t*);
 using ToolHit_t = bool(SK_THISCALL*)(void*, void*, const float*, int, int);
 using SetColors_t = void(SK_THISCALL*)(void*, int, uint32_t, uint32_t);
 using GenesisHit_t = uint8_t(SK_THISCALL*)(void*, void*, const float*, int, int);
@@ -2998,14 +3169,16 @@ using GenesisUpdate_t = void(SK_THISCALL*)(void*, uint32_t, uint32_t);
 using PlaceBldg_t = void(__cdecl*)(uint32_t, const float*, float);
 using PlaceUber_t = void(__cdecl*)(uint32_t, const float*);
 using StartMonolith_t = void(SK_THISCALL*)(void*, void*);
-static ToolMsg_t o_ToolMsg;
+ToolMsg_t o_ToolMsg;
 static ToolHit_t o_ToolHit;
 static SetColors_t o_SetColors;
 static GenesisHit_t o_GenesisHit;
 static GenesisUpdate_t o_GenesisUpdate;
 static PlaceBldg_t o_PlaceBldg;
 static PlaceUber_t o_PlaceUber;
-static uintptr_t a_TerrainActive, a_StartGenesis, a_StartMonolith, a_SpaceGamePtr;
+static uintptr_t a_TerrainActive;
+uintptr_t a_StartGenesis;
+static uintptr_t a_StartMonolith, a_SpaceGamePtr;
 // P1-42 verified EP1 VAs (SporebinEP1/SporeApp.exe dc04aee5, rebased via H->rebase in init):
 // - cStarRecord::SetSpeciesKey(const ResourceKey*) = 0x00BB9D00 (thiscall, ret 4; writes star+0x74..+0x7C)
 // - cToolObjectData::cToolObjectData(eToolObjectFlags, const Vector3&) = 0x0104E2A0 (thiscall, ret 8; 0x2C bytes, +0x28 = 1 << flags)
@@ -3015,15 +3188,14 @@ constexpr uintptr_t kEP1_ToolObjectData_Ctor = 0x0104E2A0u;
 constexpr uintptr_t kEP1_PlanetObjects_PushBack = 0x00ACBB20u;
 static uintptr_t a_StarSetSpeciesKey, a_ToolObjDataCtor, a_PlanetObjPushBack,
     a_CreateInstance, a_OrnamentSetModel, a_PlanetModelGet, a_SurfaceOrient;
-static void* g_tool_listener;
+void* g_tool_listener;
 static uintptr_t a_MsgMgr;
 static bool g_probing_tool_listener = false;
 CALL_GUARD("spacecoop.probing_tool_listener", g_probing_tool_listener);
 static uint32_t g_tool_listener_probed_epoch = 0;
-static spacelogic::EpochSet g_pending_busters; // BUG-1731: off-planet SW_BUSTER_FIN for ungenerated planets / Editor visits
-constexpr size_t kPendingBustersMax = 64;
+spacelogic::EpochSet g_pending_busters; // BUG-1731: off-planet SW_BUSTER_FIN for ungenerated planets / Editor visits
 
-static void probe_tool_listener()
+void probe_tool_listener()
 {
     if (g_tool_listener || !in_space() || !a_MsgMgr || !o_ToolMsg)
         return;
@@ -3036,7 +3208,7 @@ static void probe_tool_listener()
 }
 static int g_tool_hit_depth;  // inside a hit of the player's own tool
 CALL_GUARD_DEPTH("spacecoop.tool_hit_depth", g_tool_hit_depth); // BUG-1047
-static bool g_applying_world_tool = false;
+bool g_applying_world_tool = false;
 CALL_GUARD("spacecoop.applying_world_tool", g_applying_world_tool);
 static double g_own_hit_at = -100;
 static uint32_t g_sculpt_seen, g_sculpt_sent, g_sculpt_got, g_sculpt_applied, g_colour_seen, g_colour_sent,
@@ -3045,44 +3217,20 @@ static float g_sculpt_last[3];
 
 // BUG-1646 / BUG-1665 / BUG-1666: Superweapons (Genesis, Planet Buster, Monolith, Frenzy) and
 // Planetary Buildings / Terrain Props / Wildlife Sanctuary replication.
-// SuperweaponOp declared earlier for PeerReplayState replay.
-enum PlaceObjOp : uint8_t { PO_BUILDING = 1, PO_UBER_TURRET = 2, PO_TERRAIN_STAMP = 3, PO_SANCTUARY = 4 };
-
-struct QueuedPlaceObj {
-    uint8_t origin = 0;
-    uint8_t op = 0;
-    uint32_t planet = 0;
-    uint32_t prop_id = 0;
-    float pos[3] = {};
-    float health = 1.0f;
-    uint8_t xf[0x38] = {};
-};
-static std::unordered_map<uint32_t, std::vector<QueuedPlaceObj>> g_pending_place_objs;
-struct PendingMonolith {
-    uint8_t origin = 0;
-    std::array<float, 3> pos{0.f, 0.f, 0.f};
-    std::array<uint32_t, 3> species{0u, 0u, 0u};
-};
-static std::unordered_map<uint32_t, PendingMonolith> g_pending_monoliths;
+// SuperweaponOp and PlaceObjOp declared in space_dispatch_internal.h.
+std::unordered_map<uint32_t, std::vector<QueuedPlaceObj>> g_pending_place_objs;
+std::unordered_map<uint32_t, PendingMonolith> g_pending_monoliths;
 static spacelogic::AbductTracker g_abduct_tracker; // P1-39: track beamed targets until cSpaceGameBehaviorAbducted removes them
-// GD-22 (BUG-1815): Off-planet WC_DESTROY_CITY queue (applied on next planet visit if still at War & non-homeworld).
-struct QueuedDestroyCity {
-    uint32_t epoch = 0;
-    uint32_t pid = 0;
-    uint32_t apol = 0;
-    uint8_t origin = 0;
-    uint8_t is_pl = 0;
-    net::Vec3 pos{};
-};
-static std::vector<QueuedDestroyCity> g_pending_destroy_cities;
-static std::unordered_map<uint8_t, double> g_aoe_repair_rx_at; // GD-46: receiver-side AOE Repair 1.0s throttle per sender
-static std::unordered_map<uint8_t, double> g_mind_erase_rx_at; // Pass 3 (SGA-26): receiver-side Mind Erase throttle per sender
+std::vector<QueuedDestroyCity> g_pending_destroy_cities;
+std::unordered_map<uint8_t, double> g_aoe_repair_rx_at; // GD-46: receiver-side AOE Repair 1.0s throttle per sender
+std::unordered_map<uint8_t, double> g_mind_erase_rx_at; // Pass 3 (SGA-26): receiver-side Mind Erase throttle per sender
 static spacelogic::EpochQueue<std::function<void()>> g_deferred_world_ops;
 static bool g_deferred_world_ops_queued = false;
 constexpr size_t kDeferredWorldOpsMax = 128;
-[[maybe_unused]] static uint32_t g_sw_tx, g_sw_rx, g_po_tx, g_po_rx;
+[[maybe_unused]] static uint32_t g_sw_tx, g_po_tx;
+uint32_t g_sw_rx, g_po_rx;
 
-static bool readable_vt(void* obj, size_t obj_bytes, size_t vt_bytes)
+bool readable_vt(void* obj, size_t obj_bytes, size_t vt_bytes)
 {
     if (!obj || !skg::readable(obj, obj_bytes))
         return false;
@@ -3090,7 +3238,7 @@ static bool readable_vt(void* obj, size_t obj_bytes, size_t vt_bytes)
     return vt && skg::readable(vt, vt_bytes);
 }
 
-static void clear_combatant_last_attacker(void* combat)
+void clear_combatant_last_attacker(void* combat)
 {
     if (!combat || !skg::readable(combat, 0x30))
         return;
@@ -3102,7 +3250,7 @@ static void clear_combatant_last_attacker(void* combat)
         skg::vcall<void>(att, 0x64 / 4); // cCombatant::Release (BUG-0930 / BUG-1695)
 }
 
-static void clear_city_combatant_attackers(void* city)
+void clear_city_combatant_attackers(void* city)
 {
     if (!city || !skg::readable(city, 0x360))
         return;
@@ -3137,7 +3285,7 @@ static void flush_deferred_world_ops(void*)
     }
 }
 
-static void defer_world_op(std::function<void()> fn)
+void defer_world_op(std::function<void()> fn)
 {
     uint32_t ep = spaceext::world_epoch();
     if (!ep)
@@ -3151,18 +3299,18 @@ static void defer_world_op(std::function<void()> fn)
 
 // BUG-1668: Space player weapon damage to cities/buildings/turrets/creatures (via cCombatant::TakeDamage),
 // Gravitation Wave / lethal DestroyCity, and world-view colony ops (cSimulatorSpaceGame::HandleMessage 0x0100B730).
-enum WorldCombatOp : uint8_t { WC_DAMAGE = 1, WC_DESTROY_CITY = 2, WC_COLONY_OP = 3, WC_PLAYER_FX = 4 };
-static bool g_world_combat_fix = true;
+bool g_world_combat_fix = true;
 COOP_FIX("space.world_combat", "BUG-1668", g_world_combat_fix,
          "space: sync player weapon damage to cities/buildings/turrets/creatures, DestroyCity, and world-view colony ops");
 using CombatantDamage_t = int(SK_THISCALL*)(void*, float, uint32_t, int, const float*, void*);
 using SpaceGameMsg_t = uint32_t(SK_THISCALL*)(void*, uint32_t, int*);
 static CombatantDamage_t o_CombatantDamage;
 static SpaceGameMsg_t o_SpaceGameMsg;
-static uintptr_t a_DestroyCity;
-static bool g_applying_combat = false;
+uintptr_t a_DestroyCity;
+bool g_applying_combat = false;
 CALL_GUARD("spacecoop.applying_combat", g_applying_combat);
-[[maybe_unused]] static uint32_t g_wc_tx, g_wc_rx;
+[[maybe_unused]] static uint32_t g_wc_tx;
+uint32_t g_wc_rx;
 
 static int SK_THISCALL h_CombatantDamage(void* combat, float dmg, uint32_t pol, int type, const float* dir,
                                          void* attacker)
@@ -3242,8 +3390,6 @@ static int SK_THISCALL h_CombatantDamage(void* combat, float dmg, uint32_t pol, 
     return ret;
 }
 
-static void flush_active_planet_city_data(uint32_t pid);
-
 static uint32_t SK_THISCALL h_SpaceGameMsg(void* sg, uint32_t msg, int* data)
 {
     bool is_col_op = (msg == spacelogic::kColonyOpSell || msg == spacelogic::kColonyOpDemolish ||
@@ -3317,51 +3463,34 @@ static uint32_t SK_THISCALL h_SpaceGameMsg(void* sg, uint32_t msg, int* data)
 }
 
 // ---------------- BUG-1669: unhooked Space tools & BUG-1672: live planet/star renames ----------------
-enum ToolFxOp : uint8_t {
-    TFX_UFO_FLAG = 1,
-    TFX_SOOTHING_SONG = 2,
-    TFX_MIND_ERASE = 3,
-    TFX_ABDUCT = 4,
-    TFX_DROP_CARGO = 5,
-    TFX_AOE_REPAIR = 6,
-    TFX_RALLY_CALL = 7,
-    TFX_STATIC_CLING = 8,
-    TFX_SUPERSIZER = 9,
-    TFX_HOLOGRAM = 10,
-    TFX_CROP_CIRCLE = 11,
-    TFX_BEAM_DOWN = 12,
-    TFX_STORE_TRADE = 13,
-};
-static bool g_tools_sync_fix = true;
+bool g_tools_sync_fix = true;
 COOP_FIX("space.tools_sync", "BUG-1669", g_tools_sync_fix,
          "space: sync Cloak, Soothing Song, Mind Erase, Static Cling, Abduct, Drop Cargo, AOE Repair, Rally Call, Supersizer, Hologram, Crop Circles, and Beam Down");
-static bool g_rename_sync_fix = true;
+bool g_rename_sync_fix = true;
 COOP_FIX("space.rename_sync", "BUG-1672", g_rename_sync_fix,
          "space: sync live Planet and Star renames across partners");
-static bool g_applying_tool_fx = false;
+bool g_applying_tool_fx = false;
 CALL_GUARD("spacecoop.applying_tool_fx", g_applying_tool_fx);
-static bool g_applying_rename = false;
+bool g_applying_rename = false;
 CALL_GUARD("spacecoop.applying_rename", g_applying_rename);
-[[maybe_unused]] static uint32_t g_tfx_tx, g_tfx_rx, g_rename_tx, g_rename_rx;
+[[maybe_unused]] static uint32_t g_tfx_tx, g_rename_tx;
+uint32_t g_tfx_rx, g_rename_rx;
 
-using UFOSetFlag_t = void(SK_THISCALL*)(void*, uint32_t, uint8_t);
-using SoothingSong_t = void(SK_THISCALL*)(void*);
 using StrategyHit_t = uint8_t(SK_THISCALL*)(void*, void*, const float*, int, int);
 using StrategyFire_t = uint8_t(SK_THISCALL*)(void*, void*, const float*, int);
 using StoreCommit_t = void(SK_THISCALL*)(void*);
-using RecordSetName_t = void(SK_THISCALL*)(void*, const void*);
-static UFOSetFlag_t o_UFOSetFlag;
-static SoothingSong_t o_SoothingSong;
+UFOSetFlag_t o_UFOSetFlag;
+SoothingSong_t o_SoothingSong;
 static StrategyHit_t o_MindEraseHit, o_AbductHit, o_HologramHit, o_CropCircleHit;
 static StrategyFire_t o_GlobalMindEraseFire, o_DropCargoFire, o_RepairAOEFire, o_RallyCallFire;
 static StoreCommit_t o_StoreCommit;
-static RecordSetName_t o_PlanetSetName, o_StarSetName;
+RecordSetName_t o_PlanetSetName, o_StarSetName;
 // P0-19: Flush active planet's live cities into cCityData before spacemap::sync_colony_cities_now(pid).
 static double g_last_aoe_repair_at = -100.0, g_last_rally_at = -100.0, g_last_drop_at = -100.0;
 
 // BUG-1869: flush live player cCity objects on active planet `pid` into their cCityData records so
 // spacemap::sync_colony_cities_now(pid) uploads post-Sell/Demolish/DestroyHall layouts immediately.
-static void flush_active_planet_city_data(uint32_t pid)
+void flush_active_planet_city_data(uint32_t pid)
 {
     if (!pid || !in_space() || !a_Context || cdecl_call<int>(a_Context) != 0 || active_planet_id_now() != pid)
         return;
@@ -3828,7 +3957,7 @@ static std::string read_eastl_u16_utf8(const void* str16)
     return out;
 }
 
-static std::u16string utf8_to_u16(const std::string& s)
+std::u16string utf8_to_u16(const std::string& s)
 {
     std::u16string out;
     size_t i = 0;
@@ -3895,7 +4024,7 @@ static void SK_THISCALL h_StarSetName(void* star_rec, const void* str16)
     g_rename_tx++;
 }
 
-static void* active_high_lod()
+void* active_high_lod()
 {
     void* sg = (a_SpaceGamePtr && skg::readable((void*)a_SpaceGamePtr, 4)) ? *(void**)a_SpaceGamePtr : nullptr;
     return (sg && skg::readable(sg, 0x58)) ? F<void*>(sg, 0x54) : nullptr;
@@ -3932,8 +4061,8 @@ static uint8_t SK_THISCALL h_GenesisHit(void* self, void* tool, const float* pos
 // Pass 2 (#302 #2): Keep remote Genesis wave suppression active on on-planet receivers through
 // the entire h_GenesisUpdate duration so they never broadcast random species, emit N*3 0x0526E535
 // diplomacy, or fight K_TERRA_REC.
-static uint32_t g_remote_genesis_pid = 0;
-static double g_remote_genesis_until = -100.0;
+uint32_t g_remote_genesis_pid = 0;
+double g_remote_genesis_until = -100.0;
 
 bool is_remote_genesis_active()
 {
@@ -4078,8 +4207,8 @@ static void __cdecl h_PlaceUber(uint32_t prop_id, const float* pos)
 // Pass 2 (#278 #19) + Pass 3 (SGA-06): Persist 0x2C-byte cToolObjectData (+0x00=prop_id, +0x04..+0x0C=pos,
 // +0x14=health, +0x28=1) directly into cPlanetRecord::mPlanetObjects (+0x134) off-planet so raids/saves
 // keep Uber Turrets and planetary colony buildings alive on Planet_Enter.
-static void persist_planet_tool_object(void* rec, uint32_t prop_id, const float pos[3], bool check_pos,
-                                       float health = spacelogic::kPoBuildingDefaultHealth)
+void persist_planet_tool_object(void* rec, uint32_t prop_id, const float pos[3], bool check_pos,
+                                float health)
 {
     if (!rec || !prop_id || !pos || !net::finite3(pos) || !a_PlanetObjPushBack || !skg::readable(rec, 0x148))
         return;
@@ -4097,7 +4226,7 @@ static void persist_planet_tool_object(void* rec, uint32_t prop_id, const float 
     thiscall<void>(a_PlanetObjPushBack, (uint8_t*)rec + 0x134, rbuf);
 }
 
-static bool is_embassy_prop_id(uint32_t prop_id)
+bool is_embassy_prop_id(uint32_t prop_id)
 {
     if (!prop_id || !a_PlaceEmbassyPtr || !skg::readable((const void*)a_PlaceEmbassyPtr, 4))
         return false;
@@ -4105,7 +4234,7 @@ static bool is_embassy_prop_id(uint32_t prop_id)
     return emb_prop != 0u && prop_id == emb_prop;
 }
 
-static void apply_place_obj_now(const QueuedPlaceObj& q)
+void apply_place_obj_now(const QueuedPlaceObj& q)
 {
     bool riv = space_rivals_active() || spaceext::rivals();
     bool from_self = C.sess && q.origin == C.sess->my_id();
@@ -4207,7 +4336,7 @@ static bool apply_destroyed_planet_record(uint32_t pid)
 // Pass 2 (#278 #16): Set star flag 0x08 (matching retail SyncEmbassy 0x0100AEAF..0x0100AED6 ->
 // cStarRecord::SetFlag(8, 1) at EP1 0x00BB9C70) and persist 0x14-byte uplift record into
 // cSPSimulatorSpaceGame::mPlanetsToUplift (+0xDC) when SW_MONOLITH arrives off-planet.
-static void persist_monolith_uplift(uint32_t pid)
+void persist_monolith_uplift(uint32_t pid)
 {
     if (!pid || !a_SpaceGamePtr)
         return;
@@ -4244,7 +4373,7 @@ static void persist_monolith_uplift(uint32_t pid)
 
 // P1-42: Apply Monolith uplifted species key, persist cToolObjectData(flags=7, pos) in
 // planetRecord->mPlanetObjects (+0x134), and spawn the live Monolith ornament (0x018C88E4) when on-planet.
-static void apply_monolith_species(uint8_t origin, uint32_t pid, const uint32_t sp[3])
+void apply_monolith_species(uint8_t origin, uint32_t pid, const uint32_t sp[3])
 {
     if (!pid || !sp || !sp[0])
         return;
@@ -4255,7 +4384,7 @@ static void apply_monolith_species(uint8_t origin, uint32_t pid, const uint32_t 
     on_star_species(origin, sid, sp);
 }
 
-static void persist_monolith_object(void* rec, const float pos[3])
+void persist_monolith_object(void* rec, const float pos[3])
 {
     if (!rec || !spacelogic::is_valid_monolith_pos(pos) || !a_ToolObjDataCtor || !a_PlanetObjPushBack ||
         !skg::readable(rec, 0x148))
@@ -4296,7 +4425,7 @@ static void spawn_monolith_ornament(const float pos[3])
     }
 }
 
-static void apply_monolith_on_planet(uint32_t pid, const PendingMonolith& pm)
+void apply_monolith_on_planet(uint32_t pid, const PendingMonolith& pm)
 {
     if (!a_Context || cdecl_call<int>(a_Context) != 0 || active_planet_id_now() != pid)
         return;
@@ -4683,8 +4812,6 @@ struct HeldTerrainHit {
 static std::vector<HeldTerrainHit> g_terrain_held;
 static uint32_t g_terrain_held_n, g_terrain_held_done, g_terrain_place_seen;
 static double g_terrain_place_since;
-static void apply_sculpt(uint32_t place, uint32_t effect, const uint8_t xf_in[0x38]);
-static void apply_colour(uint32_t place, int ramp, uint32_t a, uint32_t b);
 
 static void terrain_hold(const HeldTerrainHit& h)
 {
@@ -4751,7 +4878,7 @@ static void terrain_hold_tick(double now)
 
 // the listener's branch for 0x4A32D09 does not read `this` (0x1051A14: data only), so a game whose listener has not
 // been seen yet can still repeat it
-static void apply_sculpt(uint32_t place, uint32_t effect, const uint8_t xf_in[0x38])
+void apply_sculpt(uint32_t place, uint32_t effect, const uint8_t xf_in[0x38])
 {
     g_sculpt_got++;
     if (!spacelogic::finite_transform(xf_in))
@@ -4780,7 +4907,7 @@ static void apply_sculpt(uint32_t place, uint32_t effect, const uint8_t xf_in[0x
     });
 }
 
-static void apply_colour(uint32_t place, int ramp, uint32_t a, uint32_t b)
+void apply_colour(uint32_t place, int ramp, uint32_t a, uint32_t b)
 {
     g_colour_got++;
     // BUG-1734: reject out-of-range SetColors arguments (ramp 0..64 or -1, colour indices 0..15 or -1).
@@ -5002,15 +5129,10 @@ int give_spice(int n, uint8_t to)
 // ---------------- messages ----------------
 static void on_gift(uint8_t kind, uint8_t origin, const Key& k, int n);
 
-struct PendingMissionMsg {
-    uint8_t origin = 0;
-    wire::space_core::Mission msg;
-};
-static spacelogic::EpochQueue<PendingMissionMsg> g_pending_missions;
-static bool g_missions_flush_queued = false;
-constexpr size_t kPendingMissionsMax = 64;
+spacelogic::EpochQueue<PendingMissionMsg> g_pending_missions;
+bool g_missions_flush_queued = false;
 
-static void flush_pending_missions_task(void*)
+void flush_pending_missions_task(void*)
 {
     g_missions_flush_queued = false;
     auto items = g_pending_missions.take_if_epoch(spaceext::world_epoch());
@@ -5140,22 +5262,23 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         return;
     const uint8_t* body = r.cur();
     size_t body_n = r.left();
-    uint8_t kind = r.u8(), origin = r.u8();
-    if (!r.ok())
+    const bool host = C.sess->role() == net::Role::Host;
+    const bool other_save = !spaceext::is_host() && own_world::space_other();
+    const auto env = spacedispatch::decide_envelope(host, C.sess->my_id(), from, body, body_n, g_dir_table, other_save);
+    if (!env.valid_header)
         return;
-    bool host = C.sess->role() == net::Role::Host;
-    if (!net::space_origin_ok(host, from, origin, kind, g_dir_table)) {
+    (void)r.u8();
+    (void)r.u8();
+    if (!env.origin_ok) {
         g_bad_origin++;
         return;
     }
-    if (host) { // relay to the other guests
+    if (env.relay != spacedispatch::RelayMode::None) {
         net::Writer w;
         w.raw(body, body_n);
-        // BUG-1730 / BUG-1736 / BUG-1769: relay ephemeral WC_PLAYER_FX and non-empty K_ESCORT_STATE poses (1..8)
-        // unreliably; keep K_ESCORT_STATE clears (0) and War escort hit sub-packets (0xFF) reliable.
-        bool unrel = (kind == K_WORLD_COMBAT && body_n >= 3 && body[2] == WC_PLAYER_FX) ||
-                     (kind == K_ESCORT_STATE && body_n >= 7 && body[6] > 0 && body[6] <= 8);
-        if (unrel) {
+        if (env.relay == spacedispatch::RelayMode::UnicastReliable) {
+            C.sess->send_reliable_to(env.relay_target, net::MSG_SPACE, w);
+        } else if (env.relay == spacedispatch::RelayMode::UnreliableAll) {
             for (const auto& pl : C.sess->players())
                 if (pl.id != 0 && pl.id != from)
                     C.sess->send_unreliable_to(pl.id, net::MSG_SPACE, w);
@@ -5163,184 +5286,21 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             C.sess->broadcast_reliable(net::MSG_SPACE, w, from);
         }
     }
-    if (origin == C.sess->my_id())
+    if (!env.should_dispatch())
         return;
-    if (!spaceext::is_host() && own_world::space_other() &&
-        !spacelogic::space_msg_allowed_in_other_save(kind, false))
-        return;
+    const uint8_t kind = env.kind, origin = env.origin;
     double now = H->time_seconds();
-    switch (kind) {
-    case K_DOWN: {
-        wire::space_core::Down msg;
-        if (!msg.read(r))
-            break;
-        bool ally = coop_bonuses_allowed() && spacerivals::can_jump_to_partner(origin);
-        uint8_t st = msg.state, secs = msg.secs;
-        if (st == 1) {
-            if (!ally)
-                break; // SP-12: do not alert non-ally rivals in Space Rivals
-            g_partner_down[origin] = now + secs;
-            if (C.notice) {
-                char b[200];
-                snprintf(b, sizeof b, i18n::tr("%s's ship is disabled: fly close to repair it"), name(origin).c_str());
-                C.notice(b);
-            }
-        } else {
-            bool was = g_partner_down.erase(origin) > 0;
-            if ((ally || (!g_rescue_button_fix && was)) && C.notice) {
-                char b[200];
-                snprintf(b, sizeof b,
-                         st == 2 ? i18n::tr("%s's ship is repaired") : i18n::tr("%s's ship was destroyed"),
-                         name(origin).c_str());
-                C.notice(b);
-            }
-        }
+    switch (env.family) {
+    case spacedispatch::DispatchFamily::EventsMissions:
+        handle_events_missions_msg(kind, origin, r, now);
         break;
-    }
-    case K_RAID: {
-        wire::space_core::Raid msg;
-        if (!msg.read(r))
-            break;
-        uint8_t event_kind = 0; // 0 = raid, 1 = eco_disaster
-        uint16_t remaining = 0;
-        uint32_t eco_species = 0;
-        if (g_events_eco_ui_fix && r.left() >= 1) {
-            event_kind = r.u8();
-            if (r.left() >= 2)
-                remaining = r.u16();
-            if (event_kind == 1u && r.left() >= 4)
-                eco_species = r.u32();
-        }
-        if (!spacerivals::can_jump_to_partner(origin))
-            break; // SP-12: never leak raid alerts or colony star coordinates to non-ally rivals
-        uint32_t place = msg.place;
-        uint8_t st = msg.state;
-        uint32_t pid = place & 0x3FFFFFFFu;
-        uint32_t sid = star_of(place);
-        uint8_t norm_kind = event_kind <= 1u ? event_kind : 0u;
-        uint64_t evk = map_event_key(origin, norm_kind, pid);
-        if (st == 3) {
-            g_raids_told++;
-            if (sid)
-                g_last_star[origin] = sid;
-            if (g_events_eco_ui_fix && sid) {
-                if (g_partner_events.size() < 64 || g_partner_events.count(evk))
-                    g_partner_events[evk] = {{origin, norm_kind, sid, pid, remaining}, pid, now, eco_species};
-            }
-            char rb[200];
-            if (g_events_eco_ui_fix && norm_kind == 1u)
-                snprintf(rb, sizeof rb, spaceext::tr("%s's colony has an eco-disaster", "На колонии %s эко-катастрофа"),
-                         name(origin).c_str());
-            else
-                snprintf(rb, sizeof rb, i18n::tr("%s's colony is raided"), name(origin).c_str());
-            g_last_raid_text = rb;
-            if (C.notice)
-                C.notice(g_last_raid_text + i18n::tr(": jump there from the co-op window (coop.space jump)"));
-        } else {
-            g_partner_events.erase(evk);
-            if (C.notice) {
-                char b[200];
-                if (g_events_eco_ui_fix && norm_kind == 1u)
-                    snprintf(b, sizeof b,
-                             st == 5 ? spaceext::tr("%s's colony eco-disaster is resolved",
-                                                    "Эко-катастрофа на колонии %s устранена")
-                                     : spaceext::tr("%s's colony eco-disaster failed",
-                                                    "Эко-катастрофа на колонии %s провалена"),
-                             name(origin).c_str());
-                else
-                    snprintf(b, sizeof b,
-                             st == 5 ? i18n::tr("%s's colony is safe") : i18n::tr("%s's colony was plundered"),
-                             name(origin).c_str());
-                C.notice(b);
-            }
-        }
+    case spacedispatch::DispatchFamily::World:
+        handle_world_msg(kind, origin, r, now);
         break;
-    }
-    case K_MISSION: {
-        wire::space_core::Mission msg;
-        if (!msg.read(r))
-            break; // cut: no notice, no tools
-        uint8_t tut_mask = 0;
-        if (spacelogic::is_tutorial_sync_mission_id(msg.mission_id, tut_mask)) {
-            // BUG-1559 / BUG-1648: accept tutorial sync from Host always, and from Guests in Space Together.
-            if (origin == 0 || !space_rivals_active()) {
-                g_tut_sync_rx++;
-                g_tut_host_mask = g_tut_host_valid ? (uint8_t)(g_tut_host_mask | tut_mask) : tut_mask;
-                g_tut_host_valid = true;
-                schedule_tut_sync_apply();
-            }
-            break;
-        }
-        if (!coop_bonuses_allowed() || spaceext::relation(C.sess->my_id(), origin) != spaceext::Relation::Ally)
-            break; // GD-20: mission tool cloning and cleanup are Space Together only
-        if (msg.mission_id == spacelogic::kColonizeTutorialId && !spaceext::rivals())
-            g_partner_colonize_tut_epoch = spaceext::world_epoch(); // BUG-1539
-        if (g_mission_sync_fix && !space_rivals_active() && msg.owner_pol != 0 &&
-            msg.owner_pol != 0xFFFFFFFFu && msg.owner_pol != player_pol()) {
-            double cooldown_sec = 300.0;
-            uint8_t* mm = mission_mgr();
-            if (mm && skg::readable(mm, 0xE8)) {
-                uint32_t ms = F<uint32_t>(mm, 0xE4);
-                if (ms >= 1000u && ms <= 3600000u)
-                    cooldown_sec = (double)ms / 1000.0;
-            }
-            if (msg.source_planet != 0) {
-                g_partner_mission_claimed.erase(msg.source_planet);
-                for (auto eit = g_partner_events.begin(); eit != g_partner_events.end();) {
-                    if (eit->second.info.origin == origin && eit->second.info.kind == 2u &&
-                        eit->second.source_planet == msg.source_planet)
-                        eit = g_partner_events.erase(eit);
-                    else
-                        ++eit;
-                }
-                if (g_partner_mission_cooldown.size() < 256 || g_partner_mission_cooldown.count(msg.source_planet))
-                    g_partner_mission_cooldown[msg.source_planet] = now + cooldown_sec;
-            }
-        }
-        // Defer mission cleanup / UI comm removal / inventory tool grants out of Present onto the main loop.
-        g_pending_missions.push(spaceext::world_epoch(), {origin, std::move(msg)}, kPendingMissionsMax);
-        if (!g_missions_flush_queued && H) {
-            g_missions_flush_queued = true;
-            H->run_outside_frame(flush_pending_missions_task, nullptr);
-        }
+    case spacedispatch::DispatchFamily::CombatTools:
+        handle_combat_tools_msg(kind, origin, r, now);
         break;
-    }
-    case K_TERRA: {
-        wire::space_core::Terra msg;
-        if (msg.read(r) && rivals_world_packet_allowed(origin, msg.place & 0x3FFFFFFFu)) {
-            std::array<float, 3> v{msg.v[0], msg.v[1], msg.v[2]};
-            uint32_t place = msg.place;
-            // Pass 3 (SGA-09): Defer live terraforming deltas out of Present().
-            defer_world_op([place, v]() { apply_terra(place, v.data()); });
-        }
-        break;
-    }
-    case K_TERRA_REC: { // BUG-0883
-        wire::space_core::TerraRec msg;
-        if (msg.read(r) && rivals_world_packet_allowed(origin, msg.place & 0x3FFFFFFFu)) {
-            std::array<float, 3> v{msg.v[0], msg.v[1], msg.v[2]};
-            uint32_t place = msg.place;
-            // Pass 3 (SGA-09): Defer planet record terraforming updates out of Present().
-            defer_world_op([place, v]() { on_terra_rec(place, v.data()); });
-        }
-        break;
-    }
-    case K_SCULPT: { // BUG-0763 / BUG-1734
-        wire::space_core::Sculpt msg;
-        if (msg.read(r) && spacelogic::finite_transform(msg.xf) &&
-            rivals_world_packet_allowed(origin, msg.place & 0x3FFFFFFFu))
-            apply_sculpt(msg.place, msg.effect, msg.xf);
-        break;
-    }
-    case K_COLOUR: { // BUG-0763 / BUG-1734
-        wire::space_core::Colour msg;
-        if (msg.read(r) && spacelogic::is_valid_planet_colour(msg.ramp, msg.a, msg.b) &&
-            rivals_world_packet_allowed(origin, msg.place & 0x3FFFFFFFu))
-            apply_colour(msg.place, (int)msg.ramp, msg.a, msg.b);
-        break;
-    }
-    case K_GIFT:
-    case K_GIFT_BACK: {
+    case spacedispatch::DispatchFamily::Gift: {
         wire::space_core::Gift msg;
         if (!msg.read(r) || msg.to != C.sess->my_id())
             break;
@@ -5349,863 +5309,13 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         on_gift(kind, origin, k, msg.n);
         break;
     }
-    case K_ADV_MISSION: {
-        // Pass 2 (#278 #20) + Pass 3 (PRB-01): Gate mission_id == 0 DBPF sub-protocol on
-        // g_adv_mission_fix && !space_rivals_active() && relation == Ally, and only accept chunks
-        // for scenario IDs we explicitly requested in g_adv_dbpf_asked.
-        if (r.left() >= 5) {
-            uint32_t peek_id = 0u;
-            memcpy(&peek_id, r.cur(), 4);
-            if (peek_id == 0u) {
-                (void)r.u32(); // consume 0 sentinel
-                uint8_t sub = r.u8();
-                if (!g_adv_mission_fix || !C.sess || space_rivals_active() ||
-                    spaceext::relation(C.sess->my_id(), origin) != spaceext::Relation::Ally)
-                    break;
-                if (sub == kAdvDbpfSubAsk) {
-                    uint8_t target = r.u8();
-                    uint32_t sid = r.u32(), gid = r.u32();
-                    if (r.ok() && sid && (target == 0xFFu || target == C.sess->my_id())) {
-                        defer_world_op([origin, sid, gid]() { send_adventure_dbpf(origin, sid, gid); });
-                    }
-                } else if (sub == kAdvDbpfSubChunk) {
-                    uint8_t target = r.u8();
-                    uint32_t sid = r.u32(), gid = r.u32(), hash = r.u32(), total = r.u32(), off = r.u32();
-                    uint16_t len = r.u16();
-                    if (r.ok() && target == C.sess->my_id() && len > 0 && r.left() >= len) {
-                        const uint8_t* bytes = r.cur();
-                        r.skip(len);
-                        auto ask_it = g_adv_dbpf_asked.find(sid);
-                        if (ask_it == g_adv_dbpf_asked.end() ||
-                            now - ask_it->second > spacelogic::AdvDbpfAsm::kTtlSecs ||
-                            g_adv_mounted_dbs.count(sid) || g_adv_mounted_dbs.size() >= kMaxAdvMountedDbs)
-                            break;
-                        std::vector<uint8_t> complete;
-                        if (g_adv_dbpf_asm.add_chunk(sid, gid, hash, total, off, bytes, len, now, complete)) {
-                            defer_world_op([sid, pkg = std::move(complete)]() { mount_adventure_dbpf(sid, pkg); });
-                        }
-                    }
-                }
-                break;
-            }
-        }
-        wire::space_core::AdvMission msg;
-        if (!msg.read(r))
-            break;
-        if (!g_adv_mission_fix || space_rivals_active() ||
-            spaceext::relation(C.sess->my_id(), origin) != spaceext::Relation::Ally)
-            break;
-        g_adv_missions_rx++;
-        bool already_queued = false;
-        for (const auto& q : g_pending_adv_missions) {
-            if (q.msg.mission_id == msg.mission_id && q.msg.target_planet == msg.target_planet &&
-                q.msg.scenario_id == msg.scenario_id) {
-                already_queued = true;
-                break;
-            }
-        }
-        if (!already_queued && g_pending_adv_missions.size() < 32)
-            g_pending_adv_missions.push_back({origin, msg, spaceext::world_epoch(), now});
-        break;
-    }
-    case K_MISSION_CLAIM: {
-        wire::space_core::MissionClaim msg;
-        if (!msg.read(r))
-            break;
-        uint32_t target_star = 0, target_planet = 0;
-        uint8_t ev_kind = 2u;
-        bool has_tail = false;
-        if (g_events_eco_ui_fix && r.left() >= 9) {
-            target_star = r.u32();
-            target_planet = r.u32();
-            ev_kind = r.u8();
-            has_tail = true;
-        }
-        if (!g_mission_sync_fix || space_rivals_active() ||
-            spaceext::relation(C.sess->my_id(), origin) != spaceext::Relation::Ally)
-            break;
-        if (msg.owner_pol == player_pol())
-            break;
-        g_mission_claims_rx++;
-        if (msg.claimed) {
-            if (g_partner_mission_claimed.size() < 256 || g_partner_mission_claimed.count(msg.source_planet))
-                g_partner_mission_claimed[msg.source_planet] = {origin, msg.owner_pol, msg.mission_id};
-            if (g_events_eco_ui_fix && spacerivals::can_jump_to_partner(origin)) {
-                uint32_t tp = (has_tail && target_planet) ? (target_planet & 0x3FFFFFFFu) : (msg.source_planet & 0x3FFFFFFFu);
-                uint32_t ts = (has_tail && target_star) ? target_star : (tp & 0xFFFFFFu);
-                uint8_t ek = (has_tail && ev_kind <= 2u) ? ev_kind : 2u;
-                if (ts) {
-                    uint64_t evk = map_event_key(origin, ek, msg.source_planet);
-                    if (g_partner_events.size() < 64 || g_partner_events.count(evk))
-                        g_partner_events[evk] = {{origin, ek, ts, tp, 0u}, msg.source_planet, now};
-                }
-            }
-        } else {
-            auto it = g_partner_mission_claimed.find(msg.source_planet);
-            if (it != g_partner_mission_claimed.end() && it->second.origin == origin)
-                g_partner_mission_claimed.erase(it);
-            for (auto eit = g_partner_events.begin(); eit != g_partner_events.end();) {
-                if (eit->second.info.origin == origin && eit->second.info.kind == 2u &&
-                    eit->second.source_planet == msg.source_planet)
-                    eit = g_partner_events.erase(eit);
-                else
-                    ++eit;
-            }
-        }
-        break;
-    }
-    case K_SUPERWEAPON: {
-        uint8_t op = r.u8();
-        uint32_t pid = r.u32();
-        float pos[3] = {r.f32(), r.f32(), r.f32()};
-        if (!r.ok() || !pid || !net::finite3(pos) || spacerivals::is_protected_homeworld_planet(pid) ||
-            !rivals_world_packet_allowed(origin, pid))
-            break;
-        g_sw_rx++;
-        uint32_t cur_pid = (in_space() && a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
-        std::array<float, 3> p_copy{pos[0], pos[1], pos[2]};
-        if (op == SW_GENESIS) {
-            if (cur_pid == pid && a_StartGenesis) {
-                // Pass 2 (#302 #2): Keep remote Genesis suppression active across the entire wave duration
-                // (h_GenesisUpdate clears early once m158 == 0, with a 30 s upper bound).
-                g_remote_genesis_pid = pid;
-                g_remote_genesis_until = now + 30.0;
-                defer_world_op([pid, p_copy]() {
-                    if (!a_Context || cdecl_call<int>(a_Context) != 0 || active_planet_id_now() != pid || !a_StartGenesis)
-                        return;
-                    if (void* hl = active_high_lod()) {
-                        g_remote_genesis_pid = pid;
-                        g_remote_genesis_until = H->time_seconds() + 30.0;
-                        callguard::Hold guard(g_applying_world_tool);
-                        thiscall<void>(a_StartGenesis, hl, p_copy.data());
-                    }
-                });
-            }
-        } else if (op == SW_BUSTER_DET || op == SW_BUSTER_FIN) {
-            if (op == SW_BUSTER_FIN)
-                record_destroyed_planet(pid);
-            if (cur_pid == pid && o_ToolMsg) {
-                defer_world_op([pid, op]() {
-                    if (!a_Context || cdecl_call<int>(a_Context) != 0 || active_planet_id_now() != pid || !o_ToolMsg)
-                        return;
-                    if (!g_tool_listener)
-                        probe_tool_listener();
-                    if (!g_tool_listener)
-                        return;
-                    callguard::Depth ra(spaceext::remote_action_depth());
-                    callguard::Hold guard(g_applying_world_tool);
-                    callguard::Hold app(g_applying);
-                    uint32_t dummy[11] = {};
-                    o_ToolMsg(g_tool_listener, op == SW_BUSTER_DET ? kMsgBusterDetonate : kMsgBusterFinish, dummy);
-                });
-            } else if (op == SW_BUSTER_FIN) {
-                // BUG-1731 / BUG-1785 (SPACE-02): defer real destroyed-planet state (SetDestroyed 0x100 +
-                // SetTechLevel(0) + star 0x40 + child moons) out of Present via g_pending_busters.
-                g_pending_busters.insert(spaceext::world_epoch(), pid, kPendingBustersMax);
-            }
-        } else if (op == SW_MONOLITH) {
-            std::array<uint32_t, 3> sp_copy{0u, 0u, 0u};
-            if (r.left() >= 12) {
-                sp_copy[0] = r.u32();
-                sp_copy[1] = r.u32();
-                sp_copy[2] = r.u32();
-                if (!r.ok())
-                    break;
-            }
-            void* star = star_record(pid & 0xFFFFFFu);
-            if (star && skg::readable(star, 0x60))
-                F<uint32_t>(star, 0x5C) |= 0x8u; // monolith flag on star
-            PendingMonolith pm{origin, p_copy, sp_copy};
-            if (cur_pid == pid) {
-                defer_world_op([pid, pm]() { apply_monolith_on_planet(pid, pm); });
-            } else {
-                if (g_pending_monoliths.count(pid) || g_pending_monoliths.size() < 64)
-                    g_pending_monoliths[pid] = pm;
-                // P1-42 + Pass 2 (#278 #16): Persist species_key, mPlanetObjects (+0x134), AND
-                // cSPSimulatorSpaceGame::mPlanetsToUplift (+0xDC) off-planet so uplift persists across saves.
-                defer_world_op([pid, pm]() {
-                    apply_monolith_species(pm.origin, pid, pm.species.data());
-                    if (void* rec = planet_record_checked(pid))
-                        persist_monolith_object(rec, pm.pos.data());
-                    persist_monolith_uplift(pid);
-                });
-            }
-        }
-        break;
-    }
-    case K_PLACE_OBJECT: {
-        QueuedPlaceObj q;
-        q.origin = origin;
-        q.op = r.u8();
-        q.planet = r.u32();
-        q.prop_id = r.u32();
-        if (!r.ok() || !q.planet || !rivals_world_packet_allowed(origin, q.planet))
-            break;
-        if (q.op == PO_BUILDING || q.op == PO_UBER_TURRET) {
-            q.pos[0] = r.f32(); q.pos[1] = r.f32(); q.pos[2] = r.f32();
-            q.health = r.f32();
-            // Pass 2 (#302 #1 P0): PO_BUILDING carries health (10000.0f), not scale; accept <= 1000000.0f.
-            if (!r.ok() || !net::finite3(q.pos) || !std::isfinite(q.health) || q.health <= 0.f ||
-                q.health > spacelogic::kPoBuildingMaxHealth)
-                break;
-            if (q.op == PO_BUILDING && q.prop_id == kPropWildlifeSanctuary) {
-                void* rec = planet_record_checked(q.planet);
-                if (rec && skg::readable(rec, 0x30))
-                    F<uint32_t>(rec, 0x2C) |= 0x800u; // immediately flag Wildlife Sanctuary off-planet too
-            }
-        } else if (q.op == PO_TERRAIN_STAMP || q.op == PO_SANCTUARY) {
-            if (r.left() < 0x38)
-                break;
-            memcpy(q.xf, r.cur(), 0x38);
-            r.skip(0x38);
-            if (!r.ok() || !spacelogic::finite_transform(q.xf))
-                break;
-            if (q.op == PO_SANCTUARY) {
-                void* rec = planet_record_checked(q.planet);
-                if (rec && skg::readable(rec, 0x30))
-                    F<uint32_t>(rec, 0x2C) |= 0x800u;
-            }
-        } else {
-            break;
-        }
-        g_po_rx++;
-        uint32_t cur_pid = (in_space() && a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
-        if (cur_pid == q.planet) {
-            defer_world_op([q]() {
-                if (a_Context && cdecl_call<int>(a_Context) == 0 && active_planet_id_now() == q.planet)
-                    apply_place_obj_now(q);
-            });
-        } else {
-            // Pass 2 (#278 #19 + #302 #8): Persist PO_UBER_TURRET & PO_BUILDING directly into rec+0x134
-            // off-planet (skipping Rival Embassy). For PO_UBER_TURRET (including Space Rivals), once
-            // persisted into rec+0x134 do not also queue into g_pending_place_objs because Planet_Enter
-            // (EP1 0x00FF9DD6 -> h_PlaceUber) spawns & re-stamps it cleanly on every entry.
-            bool riv = space_rivals_active() || spaceext::rivals();
-            bool from_self = C.sess && q.origin == C.sess->my_id();
-            auto riv_act = spacerivals::classify_rival_place_object(
-                riv, from_self, q.op == PO_UBER_TURRET, q.op == PO_BUILDING && is_embassy_prop_id(q.prop_id));
-            if (riv_act == spacerivals::RivalPlaceObjAction::SkipRivalEmbassy)
-                break;
-            if (q.op == PO_UBER_TURRET && spacerivals::persist_offplanet_uber_only(riv_act)) {
-                defer_world_op([q]() {
-                    if (void* rec = planet_record_checked(q.planet)) {
-                        persist_planet_tool_object(rec, q.prop_id, q.pos, false);
-                        return;
-                    }
-                    spacelogic::try_push_capped_map(g_pending_place_objs, q.planet, q, 128, 32);
-                });
-                break;
-            }
-            if (q.op == PO_BUILDING && riv_act == spacerivals::RivalPlaceObjAction::ApplyNative) {
-                // Pass 3 (SGA-06): Persist with sanitized health and only fall back to g_pending_place_objs
-                // when planet_record_checked(q.planet) == nullptr so Planet_Enter never spawns duplicates.
-                defer_world_op([q]() {
-                    if (void* rec = planet_record_checked(q.planet)) {
-                        persist_planet_tool_object(rec, q.prop_id, q.pos, true, q.health);
-                        if (q.prop_id == kPropWildlifeSanctuary && skg::readable(rec, 0x30))
-                            F<uint32_t>(rec, 0x2C) |= 0x800u;
-                        return;
-                    }
-                    spacelogic::try_push_capped_map(g_pending_place_objs, q.planet, q, 128, 32);
-                });
-                break;
-            }
-            spacelogic::try_push_capped_map(g_pending_place_objs, q.planet, q, 128, 32);
-        }
-        break;
-    }
-    case K_WORLD_COMBAT: {
-        uint8_t op = r.u8();
-        if (!r.ok() || !g_world_combat_fix || !in_space())
-            break;
-        if (op == WC_DAMAGE) {
-            uint32_t pid = r.u32(), noun = r.u32();
-            uint16_t off = r.u16();
-            net::Vec3 pos{r.f32(), r.f32(), r.f32()};
-            float dmg = r.f32();
-            int type = (int)r.u32();
-            std::array<float, 3> dir{r.f32(), r.f32(), r.f32()};
-            if (!r.ok() || !pid || !spacelogic::is_valid_world_combat_target(noun, off) || !net::finite3(&pos.x) ||
-                !(dmg > 0.f) || !std::isfinite(dmg) || !net::finite3(dir.data()))
-                break;
-            if (spacerivals::is_protected_homeworld_planet(pid) || !rivals_world_packet_allowed(origin, pid))
-                break;
-            uint32_t cur_pid = (a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
-            if (cur_pid != pid)
-                break;
-            dmg = net::sane_damage(dmg, 100000.f);
-            defer_world_op([origin, pid, noun, off, pos, dmg, type, dir]() {
-                if (!g_world_combat_fix || !a_Context || cdecl_call<int>(a_Context) != 0 || active_planet_id_now() != pid ||
-                    spacerivals::is_protected_homeworld_planet(pid) || !rivals_world_packet_allowed(origin, pid))
-                    return;
-                void* target = game::find_object(noun, pos, 12.f);
-                if (!target)
-                    return;
-                void* tc = (uint8_t*)target + off;
-                void* cast_c = game::cast(target, spacelogic::kCombatantType);
-                if (cast_c && cast_c != tc)
-                    return;
-                if (!readable_vt(tc, 0x40, 0x20) || skg::vcall<void*>(tc, 0x0C / 4) != target)
-                    return;
-                void* pup = squadron::puppet_of(origin);
-                void* att = (modes::space_puppet_ok(pup) && skg::readable(pup, kCombat + 0x40)) ? (uint8_t*)pup + kCombat
-                                                                                                 : nullptr;
-                uint32_t vpol = skg::readable(target, 0x34) ? F<uint32_t>(target, 0x30) : 0xFFFFFFFFu;
-                uint32_t apol = spacelogic::remote_attack_pol(space_rivals_active(), player_pol(),
-                                                              spaceallies::mirror_pol_of(origin), vpol);
-                g_wc_rx++;
-                callguard::Depth ra(spaceext::remote_action_depth());
-                callguard::Hold cg(g_applying_combat);
-                skg::vcall<int>(tc, 0x18 / 4, dmg, apol, type, dir.data(), att);
-            });
-        } else if (op == WC_DESTROY_CITY) {
-            uint32_t pid = r.u32(), noun = r.u32();
-            net::Vec3 pos{r.f32(), r.f32(), r.f32()};
-            uint32_t apol = r.u32();
-            uint8_t is_pl = r.u8();
-            if (!r.ok() || !pid || !spacelogic::is_valid_destroy_city_noun(noun) || !net::finite3(&pos.x) ||
-                !a_DestroyCity || spacerivals::is_protected_homeworld_planet(pid) ||
-                !rivals_world_packet_allowed(origin, pid))
-                break;
-            uint32_t cur_pid = (a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
-            if (cur_pid != pid) {
-                // GD-22 (BUG-1815): Queue off-planet WC_DESTROY_CITY so War city destructions apply on next visit.
-                if (g_pending_destroy_cities.size() < 64)
-                    g_pending_destroy_cities.push_back({spaceext::world_epoch(), pid, apol, origin, is_pl, pos});
-                break;
-            }
-            defer_world_op([origin, pid, pos, apol, is_pl]() {
-                if (!g_world_combat_fix || !a_DestroyCity || !a_Context || cdecl_call<int>(a_Context) != 0 ||
-                    active_planet_id_now() != pid || spacerivals::is_protected_homeworld_planet(pid) ||
-                    !rivals_world_packet_allowed(origin, pid))
-                    return;
-                void* hl = active_high_lod();
-                void* city = game::find_object(spacelogic::kCityNoun, pos, 25.f);
-                if (hl && city) {
-                    uint32_t cpol = skg::readable(city, 0x34) ? F<uint32_t>(city, 0x30) : 0xFFFFFFFFu;
-                    uint32_t eff_pol =
-                        is_pl ? spacelogic::remote_attack_pol(space_rivals_active(), player_pol(),
-                                                              spaceallies::mirror_pol_of(origin), cpol)
-                              : apol;
-                    g_wc_rx++;
-                    callguard::Depth ra(spaceext::remote_action_depth());
-                    callguard::Hold cg(g_applying_combat);
-                    thiscall<void>(a_DestroyCity, hl, city, eff_pol);
-                }
-            });
-        } else if (op == WC_COLONY_OP) {
-            uint32_t pid = r.u32(), msg = r.u32(), noun = r.u32();
-            net::Vec3 pos{r.f32(), r.f32(), r.f32()};
-            if (!r.ok() || !pid || !spacelogic::is_valid_colony_op(msg, noun) || !net::finite3(&pos.x))
-                break;
-            // BUG-1734: WC_COLONY_OP is Space Together only (shared colonies); never allow rivals to sell/demolish
-            // or destroy halls on a victim's colony, and never touch protected homeworlds.
-            if (space_rivals_active() || spacerivals::is_protected_homeworld_planet(pid))
-                break;
-            uint32_t cur_pid = (a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
-            if (cur_pid != pid)
-                break;
-            defer_world_op([pid, msg, noun, pos]() {
-                if (!g_world_combat_fix || space_rivals_active() || spacerivals::is_protected_homeworld_planet(pid) ||
-                    !a_Context || cdecl_call<int>(a_Context) != 0 || active_planet_id_now() != pid)
-                    return;
-                uint32_t mp = player_pol();
-                if (mp == 0 || mp == 0xFFFFFFFFu)
-                    return;
-                if (msg == spacelogic::kColonyOpDemolish) {
-                    void* city = nullptr;
-                    if (noun == spacelogic::kCityNoun) {
-                        city = game::find_object(spacelogic::kCityNoun, pos, 25.f);
-                    } else if (void* b = game::find_object(noun, pos, 15.f)) {
-                        if (readable_vt(b, 0x28, 0x34)) {
-                            void* comm = skg::vcall<void*>(b, 0x30 / 4);
-                            city = comm ? game::cast(comm, spacelogic::kCityType) : nullptr;
-                        }
-                        if (!city)
-                            city = game::find_object(spacelogic::kCityNoun, pos, 25.f);
-                    }
-                    if (city && skg::readable(city, 0x34) && F<uint32_t>(city, 0x30) == mp) {
-                        g_wc_rx++;
-                        callguard::Depth ra(spaceext::remote_action_depth());
-                        callguard::Hold cg(g_applying_combat);
-                        game::destroy_instance(city);
-                        if (spaceext::is_host()) {
-                            flush_active_planet_city_data(pid);
-                            spacemap::sync_colony_cities_now(pid);
-                        }
-                    }
-                    return;
-                }
-                void* target = game::find_object(noun, pos, 15.f);
-                if (!target || !skg::readable(target, 0x34) || F<uint32_t>(target, 0x30) != mp)
-                    return;
-                g_wc_rx++;
-                callguard::Depth ra(spaceext::remote_action_depth());
-                callguard::Hold cg(g_applying_combat);
-                if (msg == spacelogic::kColonyOpRepairHall) {
-                    void* tc = (uint8_t*)target + 0x120;
-                    if (readable_vt(tc, 0x40, 0x5C) && skg::vcall<void*>(tc, 0x0C / 4) == target) {
-                        skg::vcall<void>(tc, 0x2C / 4, 0); // clear ruin state (cCombatant::SetState(0))
-                        float mhp = skg::vcall<float>(tc, 0x58 / 4);
-                        if (mhp > 0.f && std::isfinite(mhp))
-                            F<float>(tc, 0x38) = mhp;
-                    }
-                } else if (msg == spacelogic::kColonyOpSell || msg == spacelogic::kColonyOpDestroyHall) {
-                    // P0-19: Remove building/turret through owning cCity so mAgents340/mTurrets and
-                    // layout slots clear cleanly and city->Update() refreshes colony state.
-                    void* city = nullptr;
-                    if (readable_vt(target, 0x28, 0x34)) {
-                        void* comm = skg::vcall<void*>(target, 0x30 / 4);
-                        city = comm ? game::cast(comm, spacelogic::kCityType) : nullptr;
-                    }
-                    if (city && skg::readable(city, 0x360) &&
-                        (noun == spacelogic::kTurretNoun ? a_CityRemoveTurret : a_CityRemoveBuilding)) {
-                        if (noun == spacelogic::kTurretNoun)
-                            thiscall<void>(a_CityRemoveTurret, city, target, 0);
-                        else
-                            thiscall<void>(a_CityRemoveBuilding, city, target);
-                        if (a_CityUpdate)
-                            thiscall<void>(a_CityUpdate, city);
-                    } else {
-                        game::destroy_instance(target);
-                    }
-                    if (spaceext::is_host()) {
-                        flush_active_planet_city_data(pid);
-                        spacemap::sync_colony_cities_now(pid);
-                    }
-                }
-            });
-        } else if (op == WC_PLAYER_FX) {
-            uint32_t place = r.u32(), tid = r.u32();
-            std::array<float, 3> aim{r.f32(), r.f32(), r.f32()};
-            int dp = (int)r.u32(), a5 = (int)r.u32();
-            if (r.ok() && place && tid && net::finite3(aim.data())) {
-                defer_world_op([origin, place, tid, aim, dp, a5]() {
-                    squadron::replay_player_fx(origin, place, tid, aim.data(), dp, a5);
-                });
-            }
-        }
-        break;
-    }
-    case K_TOOL_FX: {
-        uint8_t op = r.u8();
-        if (!r.ok() || !g_tools_sync_fix || !in_space())
-            break;
-        g_tfx_rx++;
-        if (op == TFX_UFO_FLAG) {
-            uint32_t place = r.u32();
-            uint8_t bit = r.u8(), on = r.u8();
-            if (!r.ok() || bit >= 10 || !o_UFOSetFlag)
-                break;
-            // BUG-1785 (VIS-16): track partner's active UFO flag bitmask so cloak/shield persists across
-            // puppet respawns and place transitions, and validate modes::space_puppet_ok before calling o_UFOSetFlag.
-            uint16_t& mask = g_partner_ufo_flags[origin];
-            if (on)
-                mask |= (uint16_t)(1u << bit);
-            else
-                mask &= (uint16_t)~(1u << bit);
-            defer_world_op([origin, place, bit, on]() {
-                if (!g_tools_sync_fix || !o_UFOSetFlag || !C.my_place || C.my_place() != place)
-                    return;
-                void* pup = squadron::puppet_of(origin);
-                if (modes::space_puppet_ok(pup)) {
-                    callguard::Hold g(g_applying_tool_fx);
-                    o_UFOSetFlag(pup, bit, on);
-                    g_partner_ufo_flags_applied[origin] = {pup, g_partner_ufo_flags[origin]};
-                }
-            });
-        } else if (op == TFX_SOOTHING_SONG) {
-            uint32_t pid = r.u32();
-            (void)pid;
-            if (!r.ok() || space_rivals_active() || !o_SoothingSong || !a_NounMgrSpace)
-                break;
-            defer_world_op([]() {
-                if (!g_tools_sync_fix || space_rivals_active() || !o_SoothingSong || !a_NounMgrSpace)
-                    return;
-                void* nm = cdecl_call<void*>(a_NounMgrSpace);
-                void* pl = (nm && skg::readable(nm, 0x78)) ? F<void*>(nm, 0x74) : nullptr;
-                if (pl) {
-                    callguard::Hold g(g_applying_tool_fx);
-                    o_SoothingSong(pl);
-                }
-            });
-        } else if (op == TFX_MIND_ERASE) {
-            uint32_t pid = r.u32();
-            uint8_t is_global = r.u8();
-            net::Vec3 pos{r.f32(), r.f32(), r.f32()};
-            if (!r.ok() || !pid || (!is_global && !net::finite3(&pos.x)))
-                break;
-            uint32_t cur_pid = (a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
-            if (cur_pid != pid)
-                break;
-            // Pass 3 (SGA-26): Rate-limit incoming Mind Erase packets per sender.
-            double& last_me = g_mind_erase_rx_at.emplace(origin, -100.0).first->second;
-            if (now - last_me < 0.25)
-                break;
-            last_me = now;
-            defer_world_op([pid, is_global, pos]() {
-                if (!g_tools_sync_fix || !a_Context || cdecl_call<int>(a_Context) != 0 || active_planet_id_now() != pid)
-                    return;
-                callguard::Depth ra(spaceext::remote_action_depth());
-                callguard::Hold g(g_applying_tool_fx);
-                // Pass 2 (#278 #17) + Pass 3 (SGA-26): Push bounded 0x14-byte amnesia bubble onto
-                // cCity::mBubbles (+0x2B8) via EP1 0x00BDF530 and zero city+0x2CC / +0x2D0 counters on global.
-                struct Wipe {
-                    bool global;
-                    net::Vec3 at;
-                    void* self_ufo;
-                    void* nearest_city = nullptr;
-                    float nearest_dist = 1e9f;
-                } wipe{is_global != 0, pos, my_ufo()};
-                auto push_amnesia_bubble = [](void* city, const net::Vec3& bpos, float fade) {
-                    if (!city || !a_CityBubblesPush || !skg::readable(city, 0x2D4))
-                        return;
-                    uint8_t* bb0 = F<uint8_t*>(city, 0x2B8);
-                    uint8_t* be0 = F<uint8_t*>(city, 0x2BC);
-                    size_t cnt = (bb0 && be0 > bb0 && ((size_t)(be0 - bb0) % 0x14u) == 0u)
-                                     ? ((size_t)(be0 - bb0) / 0x14u)
-                                     : 0u;
-                    if (!spacelogic::allow_mind_erase_bubble_push(cnt))
-                        return;
-                    thiscall<void>(a_CityBubblesPush, (uint8_t*)city + 0x2B8);
-                    uint8_t* be = F<uint8_t*>(city, 0x2BC);
-                    uint8_t* bb = F<uint8_t*>(city, 0x2B8);
-                    if (bb && be > bb && (size_t)(be - bb) >= 0x14u && skg::readable(be - 0x14, 0x14)) {
-                        uint8_t* elem = be - 0x14;
-                        F<float>(elem, 0x00) = bpos.x;
-                        F<float>(elem, 0x04) = bpos.y;
-                        F<float>(elem, 0x08) = bpos.z;
-                        F<float>(elem, 0x0C) = fade;
-                        F<uint32_t>(elem, 0x10) = 0u;
-                    }
-                };
-                game::for_each_object(
-                    [](void* o, uint32_t n, void* u) {
-                        auto& wp = *(Wipe*)u;
-                        if (n != spacelogic::kCityNoun && n != spacelogic::kUfoNoun)
-                            return true;
-                        net::Vec3 p;
-                        bool has_pos = game::object_position(o, p);
-                        if (n == spacelogic::kCityNoun && !wp.global && has_pos) {
-                            float d = net::dist(p, wp.at);
-                            if (d < wp.nearest_dist) {
-                                wp.nearest_dist = d;
-                                wp.nearest_city = o;
-                            }
-                        }
-                        bool in_range = wp.global || (has_pos && net::dist(p, wp.at) < 45.f);
-                        if (!in_range)
-                            return true;
-                        if (n == spacelogic::kCityNoun) {
-                            clear_city_combatant_attackers(o);
-                            if (wp.global && skg::readable(o, 0x2D4)) {
-                                F<int32_t>(o, 0x2CC) = 0;
-                                F<int32_t>(o, 0x2D0) = 0;
-                                if (a_CityBubblesPush && has_pos) {
-                                    uint8_t* bb0 = F<uint8_t*>(o, 0x2B8);
-                                    uint8_t* be0 = F<uint8_t*>(o, 0x2BC);
-                                    size_t cnt = (bb0 && be0 > bb0 && ((size_t)(be0 - bb0) % 0x14u) == 0u)
-                                                     ? ((size_t)(be0 - bb0) / 0x14u)
-                                                     : 0u;
-                                    if (spacelogic::allow_mind_erase_bubble_push(cnt)) {
-                                        thiscall<void>(a_CityBubblesPush, (uint8_t*)o + 0x2B8);
-                                        uint8_t* be = F<uint8_t*>(o, 0x2BC);
-                                        uint8_t* bb = F<uint8_t*>(o, 0x2B8);
-                                        if (bb && be > bb && (size_t)(be - bb) >= 0x14u && skg::readable(be - 0x14, 0x14)) {
-                                            uint8_t* elem = be - 0x14;
-                                            F<float>(elem, 0x00) = p.x;
-                                            F<float>(elem, 0x04) = p.y;
-                                            F<float>(elem, 0x08) = p.z;
-                                            F<float>(elem, 0x0C) = 1000.0f;
-                                            F<uint32_t>(elem, 0x10) = 0u;
-                                        }
-                                    }
-                                }
-                            }
-                        } else if (n == spacelogic::kUfoNoun && o != wp.self_ufo && skg::readable(o, kCombat + 0x30)) {
-                            clear_combatant_last_attacker((uint8_t*)o + kCombat);
-                        }
-                        return true;
-                    },
-                    &wipe);
-                if (!wipe.global && wipe.nearest_city && wipe.nearest_dist < 250.f)
-                    push_amnesia_bubble(wipe.nearest_city, wipe.at, 45.0f);
-            });
-        } else if (op == TFX_ABDUCT) {
-            uint32_t pid = r.u32(), noun = r.u32();
-            net::Vec3 pos{r.f32(), r.f32(), r.f32()};
-            if (!r.ok() || !pid || !spacelogic::is_abductable_noun(noun) || !net::finite3(&pos.x))
-                break;
-            std::array<uint32_t, 3> art_key{0u, 0u, 0u};
-            uint32_t art_flag638 = 0u;
-            if (noun == spacelogic::kPlanetaryArtifactNoun && r.left() >= 16) {
-                art_key[0] = r.u32();
-                art_key[1] = r.u32();
-                art_key[2] = r.u32();
-                art_flag638 = r.u32();
-                if (!r.ok())
-                    break;
-            }
-            // BUG-1734: protect homeworlds and enforce Space Rivals ownership/war rules on TFX_ABDUCT.
-            if (spacerivals::is_protected_homeworld_planet(pid))
-                break;
-            if (space_rivals_active()) {
-                void* sr = star_record(pid & 0xFFFFFFu);
-                uint32_t owner = (sr && skg::readable(sr, 0x58)) ? F<uint32_t>(sr, 0x54) : 0xFFFFFFFFu;
-                uint32_t mp = player_pol();
-                bool at_war = spaceext::relation(C.sess->my_id(), origin) == spaceext::Relation::War;
-                if (owner == mp && !at_war)
-                    break;
-            }
-            uint32_t cur_pid = (a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
-            bool remove_art = (noun == spacelogic::kPlanetaryArtifactNoun && art_key[0] != 0u && a_RemoveArtifact);
-            if (cur_pid != pid && !remove_art)
-                break;
-            defer_world_op([origin, pid, noun, pos, art_key, art_flag638, remove_art]() {
-                if (!g_tools_sync_fix || spacerivals::is_protected_homeworld_planet(pid))
-                    return;
-                if (space_rivals_active()) {
-                    void* sr = star_record(pid & 0xFFFFFFu);
-                    uint32_t owner = (sr && skg::readable(sr, 0x58)) ? F<uint32_t>(sr, 0x54) : 0xFFFFFFFFu;
-                    if (owner == player_pol() &&
-                        spaceext::relation(C.sess->my_id(), origin) != spaceext::Relation::War)
-                        return;
-                }
-                // Pass 2 (#278 #15): Remove abducted artifact from cPlanetRecord::mPlanetObjects (+0x134)
-                // via EP1 SP::RemoveArtifact (0x00C71300) even when off-planet to prevent infinite duplication.
-                if (remove_art) {
-                    if (void* rec = planet_record_checked(pid))
-                        cdecl_call<void>(a_RemoveArtifact, rec, art_key.data(), art_flag638);
-                }
-                if (a_Context && cdecl_call<int>(a_Context) == 0 && active_planet_id_now() == pid) {
-                    if (void* target = game::find_object(noun, pos, 10.f)) {
-                        callguard::Depth ra(spaceext::remote_action_depth());
-                        callguard::Hold g(g_applying_tool_fx);
-                        game::destroy_instance(target);
-                    }
-                }
-            });
-        } else if (op == TFX_DROP_CARGO) {
-            uint32_t pid = r.u32();
-            float pos[3] = {r.f32(), r.f32(), r.f32()};
-            if (!r.ok() || !pid || !net::finite3(pos))
-                break;
-            // Pass 2 (#278 #15): Persist dropped planetary artifacts into rec+0x134 via EP1 SP::AddArtifact (0x00C73340).
-            if (r.left() >= 9 && r.u8() == 1u) {
-                uint8_t item_type = r.u8();
-                uint32_t key_inst = r.u32();
-                uint16_t flag638 = r.u16();
-                uint8_t flags = r.u8();
-                if (r.ok() && key_inst != 0u && a_AddArtifact && !spacerivals::is_protected_homeworld_planet(pid) &&
-                    rivals_world_packet_allowed(origin, pid)) {
-                    std::array<float, 3> p_copy{pos[0], pos[1], pos[2]};
-                    defer_world_op([pid, item_type, key_inst, flag638, flags, p_copy]() {
-                        void* rec = planet_record_checked(pid);
-                        if (!rec || !skg::readable(rec, 0x148))
-                            return;
-                        const uint8_t* ob = F<const uint8_t*>(rec, 0x134);
-                        const uint8_t* oe = F<const uint8_t*>(rec, 0x138);
-                        if (ob && oe > ob && (size_t)(oe - ob) <= 512u * 0x2Cu &&
-                            skg::readable(ob, (size_t)(oe - ob)) &&
-                            spacelogic::has_artifact_entry(ob, oe, key_inst, flag638))
-                            return;
-                        uint32_t k[3] = {key_inst, 0u, 0u};
-                        uint8_t b1 = (flags & 2u) ? 1u : 0u;
-                        uint8_t b2 = (flags & 0x10u) ? 1u : 0u;
-                        cdecl_call<void>(a_AddArtifact, rec, (int)item_type, k, (uint32_t)flag638, b1, p_copy[0],
-                                         p_copy[1], p_copy[2], b2);
-                    });
-                }
-            }
-            uint32_t cur_pid = (a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
-            if (cur_pid == pid && H && M)
-                H->log(M, SK_DEBUG, "space: partner %u dropped cargo on %08X at (%.1f, %.1f, %.1f)", origin, pid,
-                       pos[0], pos[1], pos[2]);
-        } else if (op == TFX_AOE_REPAIR || op == TFX_RALLY_CALL) {
-            uint32_t place = r.u32();
-            net::Vec3 pos{r.f32(), r.f32(), r.f32()};
-            if (!r.ok() || !net::finite3(&pos.x) || !C.my_place || C.my_place() != place || !coop_bonuses_allowed())
-                break;
-            if (op == TFX_AOE_REPAIR) {
-                double& last_rx = g_aoe_repair_rx_at.emplace(origin, -100.0).first->second;
-                if (!spacelogic::aoe_repair_ready(last_rx, now))
-                    break; // GD-46: 1.0s receiver throttle (~7% Max HP/s)
-                last_rx = now;
-            }
-            defer_world_op([op, place, pos]() {
-                if (!g_tools_sync_fix || !C.my_place || C.my_place() != place || !coop_bonuses_allowed())
-                    return;
-                void* u = my_ufo();
-                if (u && skg::readable(u, kPos + 12)) {
-                    net::Vec3 myp{F<float>(u, kPos), F<float>(u, kPos + 4), F<float>(u, kPos + 8)};
-                    // BUG-1785 (SPACE-16): ignore planet zoom altitude via repair_distance on planets, and auto-expire Rally Call bit 3.
-                    float dist = (place & 0x40000000u) ? repair_distance(myp, pos) : net::dist(myp, pos);
-                    if (dist < 90.f) {
-                        callguard::Depth ra(spaceext::remote_action_depth());
-                        callguard::Hold g(g_applying_tool_fx);
-                        if (op == TFX_AOE_REPAIR && a_AddHealth && skg::readable(u, kMaxHp + 4)) {
-                            float mhp = F<float>(u, kMaxHp);
-                            if (mhp > 0.f && std::isfinite(mhp))
-                                thiscall<void>(a_AddHealth, (uint8_t*)u + kCombat,
-                                               mhp * spacelogic::kAoeRepairHealFrac);
-                        } else if (op == TFX_RALLY_CALL && o_UFOSetFlag) {
-                            o_UFOSetFlag(u, 3, 1);
-                            if (H) {
-                                g_rally_flag_until = H->time_seconds() + 30.0;
-                                g_rally_flag_epoch = spaceext::world_epoch();
-                            }
-                        }
-                    }
-                }
-            });
-        } else if (op == TFX_STATIC_CLING) {
-            uint32_t pid = r.u32();
-            net::Vec3 pos{r.f32(), r.f32(), r.f32()};
-            if (!r.ok() || !pid || !net::finite3(&pos.x))
-                break;
-            uint32_t cur_pid = (a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
-            if (cur_pid != pid)
-                break;
-            // BUG-1731: halt nearby non-player creatures on the same planet when a partner fires Static Cling.
-            defer_world_op([pid, pos]() {
-                if (!g_tools_sync_fix || !a_Context || cdecl_call<int>(a_Context) != 0 || active_planet_id_now() != pid)
-                    return;
-                struct Cling {
-                    net::Vec3 at;
-                } cling{pos};
-                game::for_each_object(
-                    [](void* o, uint32_t n, void* u) {
-                        auto& cl = *(Cling*)u;
-                        if (n != spacelogic::kCreatureNoun && n != spacelogic::kCitizenNoun)
-                            return true;
-                        net::Vec3 p;
-                        if (game::object_position(o, p) && net::dist(p, cl.at) < 35.f)
-                            game::stop(o);
-                        return true;
-                    },
-                    &cling);
-            });
-        } else if (op == TFX_SUPERSIZER) {
-            uint32_t pid = r.u32();
-            std::array<uint32_t, 3> key{r.u32(), r.u32(), r.u32()};
-            std::array<float, 3> pos{r.f32(), r.f32(), r.f32()};
-            if (!r.ok() || !pid || (key[0] | key[1] | key[2]) == 0 || !net::finite3(pos.data()))
-                break;
-            uint32_t cur_pid = (a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
-            if (cur_pid != pid)
-                break;
-            defer_world_op([pid, key, pos]() {
-                if (!g_tools_sync_fix || !a_Context || cdecl_call<int>(a_Context) != 0 || active_planet_id_now() != pid ||
-                    !o_ToolMsg)
-                    return;
-                if (!g_tool_listener)
-                    probe_tool_listener();
-                if (!g_tool_listener || !skg::readable(g_tool_listener, 0x1C))
-                    return;
-                uint32_t saved_key[3] = {F<uint32_t>(g_tool_listener, 0x04), F<uint32_t>(g_tool_listener, 0x08),
-                                         F<uint32_t>(g_tool_listener, 0x0C)};
-                F<uint32_t>(g_tool_listener, 0x04) = key[0];
-                F<uint32_t>(g_tool_listener, 0x08) = key[1];
-                F<uint32_t>(g_tool_listener, 0x0C) = key[2];
-                F<float>(g_tool_listener, 0x10) = pos[0];
-                F<float>(g_tool_listener, 0x14) = pos[1];
-                F<float>(g_tool_listener, 0x18) = pos[2];
-                {
-                    callguard::Depth ra(spaceext::remote_action_depth());
-                    callguard::Hold g(g_applying_tool_fx);
-                    o_ToolMsg(g_tool_listener, kMsgSupersizer, nullptr);
-                }
-                F<uint32_t>(g_tool_listener, 0x04) = saved_key[0];
-                F<uint32_t>(g_tool_listener, 0x08) = saved_key[1];
-                F<uint32_t>(g_tool_listener, 0x0C) = saved_key[2];
-            });
-        } else if (op == TFX_CROP_CIRCLE) {
-            uint32_t pid = r.u32();
-            float pos[3] = {r.f32(), r.f32(), r.f32()};
-            if (!r.ok() || !pid || !net::finite3(pos))
-                break;
-            uint32_t cur_pid = (a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
-            if (cur_pid == pid && C.notice)
-                C.notice(spaceext::name_of(origin) + spaceext::tr(" drew a crop circle nearby"));
-        } else if (op == TFX_STORE_TRADE) {
-            uint32_t sid = r.u32();
-            if (!r.ok() || !sid || space_rivals_active())
-                break;
-            if (H && M)
-                H->log(M, SK_DEBUG, "space: partner %u committed NPC store trade in star %08X", origin, sid);
-        } else if (op == TFX_BEAM_DOWN) {
-            uint32_t pid = r.u32();
-            if (r.ok() && pid && C.notice) {
-                std::string who = spaceext::name_of(origin);
-                C.notice(who + spaceext::tr(" beamed down to the planet surface"));
-            }
-        } else if (op == TFX_HOLOGRAM) {
-            uint32_t pid = r.u32();
-            float pos[3] = {r.f32(), r.f32(), r.f32()};
-            if (!r.ok() || !net::finite3(pos))
-                break;
-            uint32_t cur_pid = (a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
-            if (cur_pid == pid && C.notice)
-                C.notice(spaceext::name_of(origin) + spaceext::tr(" deployed a Hologram Scout"));
-        }
-        break;
-    }
-    case K_ENTITY_RENAME: {
-        uint8_t is_star = r.u8();
-        uint32_t id = r.u32();
-        std::string name = r.str8();
-        if (!r.ok() || !g_rename_sync_fix || !in_space() || !id || name.empty() || name.size() > 64)
-            break;
-        std::u16string u16 = utf8_to_u16(name);
-        if (u16.empty())
-            break;
-        // BUG-1734 / BUG-1735 / BUG-1787 (SPACE-21): in Space Rivals restrict renames to stars/planets owned by
-        // origin's mirror empire, defer o_StarSetName / o_PlanetSetName out of Present, record on Host for rejoin
-        // replay, and queue off-star planet renames until the star's planets are generated.
-        defer_world_op([origin, is_star, id, name = std::move(name), u16 = std::move(u16)]() {
-            if (!g_rename_sync_fix || !in_space())
-                return;
-            uint32_t sid = id & 0xFFFFFFu;
-            if (space_rivals_active()) {
-                void* sr = star_record(sid);
-                uint32_t owner = (sr && skg::readable(sr, 0x58)) ? F<uint32_t>(sr, 0x54) : 0xFFFFFFFFu;
-                uint32_t origin_pol = spaceallies::mirror_pol_of(origin);
-                if (!origin_pol || origin_pol == 0xFFFFFFFFu || owner != origin_pol)
-                    return;
-            }
-            record_custom_rename(is_star, id, name);
-            const char16_t* view[2] = {u16.data(), u16.data() + u16.size()};
-            if (is_star && o_StarSetName) {
-                if (void* sr = star_record(sid)) {
-                    g_rename_rx++;
-                    callguard::Depth ra(spaceext::remote_action_depth());
-                    callguard::Hold rg(g_applying_rename);
-                    o_StarSetName(sr, view);
-                }
-            } else if (!is_star && o_PlanetSetName) {
-                if (void* pr = planet_record_checked(id)) {
-                    g_rename_rx++;
-                    callguard::Depth ra(spaceext::remote_action_depth());
-                    callguard::Hold rg(g_applying_rename);
-                    o_PlanetSetName(pr, view);
-                } else {
-                    uint32_t ep = spaceext::world_epoch();
-                    if (g_pending_planet_renames_epoch != ep) {
-                        g_pending_planet_renames.clear();
-                        g_pending_planet_renames_epoch = ep;
-                    }
-                    if (g_pending_planet_renames.count(id) || g_pending_planet_renames.size() < kPendingPlanetRenamesMax)
-                        g_pending_planet_renames[id] = u16;
-                }
-            }
-        });
-        break;
-    }
-    case K_ESCORT_STATE:
+    case spacedispatch::DispatchFamily::Escort:
         squadron::on_escort_state(origin, r);
         break;
-    default:
+    case spacedispatch::DispatchFamily::Extension:
         spaceext::dispatch(kind, origin, r); // the features of space_ext.h
+        break;
+    case spacedispatch::DispatchFamily::None:
         break;
     }
 }
@@ -6453,9 +5563,11 @@ void tick(double now)
     down_world_tick(now);    // BUG-0229: first end or pause the disabled state,
     down_owed_tick();        // BUG-0228: then an owed clear of its invincibility
     gift_owed_tick();        // BUG-0226
+    adv_dbpf_close_tick(now); // SGA-13: menu-fenced close/release of unmounted adventure DBPFs
     terra_late_tick(now);    // BUG-1155
     star_species_tick(now);  // BUG-1626
     peer_replay_tick(now);   // BUG-1736: paced per-peer unicast join replays
+    adv_dbpf_tx_tick();      // SGA-14: bounded per-tick paced adventure DBPF chunk transmission
     if (!in_space() || !connected() || (!spaceext::is_host() && own_world::space_other()))
         return;
     if (C.partners)
@@ -6638,6 +5750,8 @@ void on_session_end()
     clear_remote_terra_diplo();
     g_adv_dbpf_asm.clear();
     g_adv_dbpf_asked.clear();
+    g_adv_dbpf_tx.clear();
+    unmount_all_adventure_dbs();
     g_terrain_held.clear();
     g_terrain_place_seen = 0;
     g_terrain_place_since = 0;
@@ -6670,6 +5784,8 @@ LIFECYCLE_HOOK("spacecoop.mission_world", lifecycle::kWorldChange, -38,
                    clear_remote_terra_diplo();
                    g_adv_dbpf_asm.clear();
                    g_adv_dbpf_asked.clear();
+                   g_adv_dbpf_tx.clear();
+                   unmount_all_adventure_dbs();
                    g_terrain_held.clear();
                    g_terrain_place_seen = 0;
                    g_terrain_place_since = 0;
@@ -6709,6 +5825,7 @@ LIFECYCLE_HOOK("spacecoop.ufo_flags_leave", lifecycle::kPlayerLeave, 10,
                    g_partner_ufo_flags_applied.erase(c.player);
                    g_aoe_repair_rx_at.erase(c.player);
                    g_mind_erase_rx_at.erase(c.player);
+                   g_adv_dbpf_tx.erase_peer(c.player);
                }, false);
 
 bool init(const SkHost* host, SkMod* mod, Ctx ctx)
@@ -6752,6 +5869,7 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_RmPtrSpace = S("Resource::ResourceManager_ptr");
     a_OpNewSpace = S("Memory::operator_new_named");
     a_DbCtorSpace = S("Resource::DatabasePackedFile::ctor");
+    a_BakeMgrSpace = S("Editors::IBakeManager::Get");
     a_StarMgr = S("Simulator::cStarManager::Get");
     a_MsgMgr = S("App::IMessageManager::Get");
     a_GetStarRecord = S("Simulator::cStarManager::GetStarRecord");
