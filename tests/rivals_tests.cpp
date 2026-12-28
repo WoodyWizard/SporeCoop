@@ -9,6 +9,7 @@
 #include "creature_rivals_logic.h"
 #include "i18n.h"
 #include "rivals_logic.h"
+#include "space_rivals_logic.h"
 #include "wire/rivals.h"
 
 static int g_pass = 0, g_fail = 0;
@@ -1786,6 +1787,83 @@ static void test_pass3_cc25_cc26_cc27()
     }
 }
 
+static void test_sga03_space_rivals_kscenario_preservation()
+{
+    printf("rivals: SGA-03 Space stage preserved across Galactic Adventures (kScenario)\n");
+    using namespace rivals;
+    constexpr uint32_t kMenu = 0x2CCD1D2u;
+    Stage last = Stage::None;
+    bool space_rivals_flag = false;
+
+    auto on_stage = [&](uint32_t to_mode, bool space_open) {
+        Stage to_s = stage_from_mode(to_mode);
+        if (valid_stage(to_s)) {
+            last = to_s;
+            if (to_s == Stage::Space)
+                space_rivals_flag = true;
+            else
+                space_rivals_flag = false;
+        } else if (!spacerivals::mode_preserves_rivals_stage(to_mode, last, space_open)) {
+            last = Stage::None;
+            space_rivals_flag = false;
+        } else if (to_mode == spacerivals::kModeScenario && space_open) {
+            last = Stage::Space;
+        }
+    };
+    auto sync_space = [&](uint32_t mode, bool space_open) {
+        if (spacerivals::resolve_rivals_stage(mode, last, space_open) != Stage::Space) {
+            space_rivals_flag = false;
+            return false;
+        }
+        return true;
+    };
+
+    // Enter Space Rivals
+    on_stage(kModeSpace, true);
+    CHECK(last == Stage::Space && space_rivals_flag, "SGA-03: Space Rivals active");
+
+    // Enter Galactic Adventure from Space (kSpace -> kLoad -> kScenario)
+    on_stage(spacerivals::kModeLoad, false);
+    CHECK(last == Stage::Space && space_rivals_flag, "SGA-03: kLoad preserves Space Rivals");
+    on_stage(spacerivals::kModeScenario, true);
+    CHECK(last == Stage::Space && space_rivals_flag, "SGA-03: kScenario preserves Space Rivals");
+
+    // Mid-GA sync_space_rivalry() (e.g. Guest relation request / break expiry / K_SNAPSHOT) must NOT clear rivals()
+    CHECK(sync_space(spacerivals::kModeScenario, true), "SGA-03: current_stage() stays Space during GA (space_open=true)");
+    CHECK(space_rivals_flag, "SGA-03: spaceext::rivals() remains true during GA");
+    // Even if space_open transiently dropped across kLoad before kScenario, last==Stage::Space still preserves it
+    CHECK(sync_space(spacerivals::kModeScenario, false), "SGA-03: current_stage() stays Space during GA (space_open=false)");
+    CHECK(space_rivals_flag, "SGA-03: spaceext::rivals() stays true without re-split on return");
+
+    // Return to Space via kLoad -> kSpace: flag never dropped so switched_mode is false (no treasury re-split!)
+    on_stage(spacerivals::kModeLoad, false);
+    CHECK(space_rivals_flag, "SGA-03: return kLoad keeps spaceext::rivals() true");
+    bool switched_on_return = !space_rivals_flag;
+    on_stage(kModeSpace, true);
+    CHECK(!switched_on_return && space_rivals_flag, "SGA-03: returning from GA does not re-trigger A_RIVALS split");
+
+    // Leaving to Main Menu MUST clear Space Rivals and entering GA from Main Menu must NOT restore Space
+    on_stage(kMenu, false);
+    CHECK(last == Stage::None && !space_rivals_flag, "SGA-03: Main Menu clears Space Rivals");
+    on_stage(spacerivals::kModeScenario, false);
+    CHECK(last == Stage::None && !space_rivals_flag, "SGA-03: GA from Main Menu stays Stage::None");
+    CHECK(!sync_space(spacerivals::kModeScenario, false), "SGA-03: GA from Main Menu is not Space");
+
+    // Hot-reload inside GA launched from Space (last==None, space_open==true) recovers Stage::Space
+    Stage hot = Stage::None;
+    CHECK(spacerivals::resolve_rivals_stage(spacerivals::kModeScenario, hot, true) == Stage::Space &&
+              hot == Stage::Space,
+          "SGA-03: space_open recovers Stage::Space in kScenario");
+
+    // Non-Space stage entering kScenario does not preserve Civ
+    Stage civ_stage = Stage::Civ;
+    CHECK(!spacerivals::mode_preserves_rivals_stage(spacerivals::kModeScenario, civ_stage, false),
+          "SGA-03: non-Space stage is not preserved by kScenario");
+    CHECK(spacerivals::resolve_rivals_stage(spacerivals::kModeScenario, civ_stage, false) == Stage::None &&
+              civ_stage == Stage::None,
+          "SGA-03: non-Space resolve_rivals_stage clears to None on kScenario");
+}
+
 int main()
 {
     test_stage_modes_and_config();
@@ -1810,6 +1888,7 @@ int main()
     test_bug2020_2021_rivals_guards();
     test_gd67_handoff_import_paths();
     test_pass3_cc25_cc26_cc27();
+    test_sga03_space_rivals_kscenario_preservation();
     printf("rivals_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

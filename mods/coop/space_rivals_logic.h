@@ -1646,4 +1646,37 @@ inline bool decode_space_rivals_store(uint32_t ver, const std::vector<uint8_t>& 
     return any;
 }
 
+// Pass 4 (SGA-03): Preserve Space stage tracking across Galactic Adventures (modes::kScenario)
+// so entering GA during Space Rivals never clears spaceext::rivals() or re-splits treasuries on return.
+constexpr uint32_t kModeEdit = 0x1654C06u;
+constexpr uint32_t kModeLoad = 0x1654C08u;
+constexpr uint32_t kModeScenario = 0x1654C10u;
+constexpr uint32_t kModeEditor = 0x00DBDBA1u;
+
+inline constexpr bool mode_preserves_rivals_stage(uint32_t mode, ::rivals::Stage last_active, bool space_open)
+{
+    if (mode == kModeEditor || mode == kModeEdit || mode == kModeLoad)
+        return true;
+    if (mode == kModeScenario && (last_active == ::rivals::Stage::Space || space_open))
+        return true;
+    return false;
+}
+
+inline ::rivals::Stage resolve_rivals_stage(uint32_t mode, ::rivals::Stage& last_active, bool space_open)
+{
+    ::rivals::Stage s = ::rivals::stage_from_mode(mode);
+    if (::rivals::valid_stage(s)) {
+        last_active = s;
+        return s;
+    }
+    if (mode == kModeScenario && (last_active == ::rivals::Stage::Space || space_open)) {
+        last_active = ::rivals::Stage::Space;
+        return last_active;
+    }
+    if (mode == kModeEditor || mode == kModeEdit || mode == kModeLoad)
+        return last_active;
+    last_active = ::rivals::Stage::None;
+    return ::rivals::Stage::None;
+}
+
 } // namespace spacerivals
