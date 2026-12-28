@@ -239,6 +239,8 @@ static void test_guest_draft_resolution()
     assert(resolve(0, host) == Key{}); // wait for the host copy even if the raw key is known
     waiting = false;
     assert(resolve(0, replacement) == replacement);
+    assert(resolve(2, {}) == Key{}); // a known design can still contain unusable parts
+    assert(resolve(0, {}) == Key{}); // never send a rejected host design to the engine
 
     static bool ready = false;
     static std::vector<uint8_t> applied;

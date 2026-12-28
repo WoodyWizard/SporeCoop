@@ -30,8 +30,8 @@ dbpf::Key resolve_draft_model(const DraftApplyMsg& m, uint8_t winner, WinnerDesi
     }
     if (!resolved.instance || !known(resolved))
         return {};
-    dbpf::Key model = ensure(resolved);
-    return model.instance ? model : resolved;
+    // An empty model key means refused. Retry through the queue without rebuilding the rejected original.
+    return ensure(resolved);
 }
 
 class GuestDraftQueue {
