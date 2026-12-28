@@ -22,6 +22,57 @@ static int g_pass = 0, g_fail = 0;
         }                                                          \
     } while (0)
 
+static void test_reward_dispatch()
+{
+    using namespace cell_rivals_logic;
+    struct Host {
+        void (*task)(void*) = nullptr;
+        void* ctx = nullptr;
+        int requests = 0;
+        void run_outside_frame(void (*fn)(void*), void* arg)
+        {
+            task = fn;
+            ctx = arg;
+            ++requests;
+        }
+        void drain()
+        {
+            if (auto fn = std::exchange(task, nullptr))
+                fn(ctx);
+        }
+    } host;
+    DraftReward reward;
+    reward.queued = 250;
+    auto apply = [](void* ctx) {
+        auto& r = *static_cast<DraftReward*>(ctx);
+        r.paid += r.take(true);
+    };
+    reward.request(&host, apply);
+    reward.request(&host, apply);
+    CHECK(reward.queued == 250 && !reward.paid, "Present cannot apply or acknowledge Creature DNA");
+    CHECK(host.requests == 1, "multiple frames schedule one draft payment");
+    host.drain();
+    CHECK(reward.paid == 250 && !reward.queued, "the outside-frame task consumes the full award");
+    reward.request(&host, apply);
+    CHECK(!host.task, "a paid reward is not scheduled twice");
+    reward.queued = 75;
+    reward.request(&host, [](void* ctx) {
+        auto& r = *static_cast<DraftReward*>(ctx);
+        r.paid += r.take(false);
+    });
+    host.drain();
+    CHECK(reward.queued == 75 && reward.paid == 250, "editor entry keeps an unpaid reward pending");
+    reward.request(&host, apply);
+    host.drain();
+    CHECK(reward.paid == 325 && !reward.queued, "return from editor retries the award once");
+    reward.queued = 100;
+    reward.request(&host, apply);
+    reward = {};
+    reward.queued = 50;
+    host.drain();
+    CHECK(reward.queued == 50 && !reward.paid, "stale task after reset cannot pay a new session's award");
+}
+
 static void test_carryover_receipt()
 {
     using namespace cell_rivals_logic;
@@ -1123,6 +1174,7 @@ int main()
 {
     test_progress_and_parts();
     test_carryover_receipt();
+    test_reward_dispatch();
     test_policy_gates();
     test_mixed_campaign();
     test_war_pvp_routing();

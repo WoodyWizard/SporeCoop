@@ -1109,6 +1109,30 @@ inline bool show_private_ui_fields(uint8_t viewer_id, uint8_t target_id, bool al
 }
 
 // ---- EARLY-03: Stable-keyed Creature DNA draft payout ledger (survives disconnect/rejoin until ACKed) ----
+struct DraftReward {
+    int32_t queued = 0;
+    int32_t paid = 0;
+    bool scheduled = false;
+
+    // Only the main-thread task may change the Creature wallet and send the receipt.
+    // The session owns this object for the entire lifetime of the callback.
+    template<class Host> void request(Host* host, void (*apply)(void*))
+    {
+        if (queued <= 0 || scheduled)
+            return;
+        scheduled = true;
+        host->run_outside_frame(apply, this);
+    }
+
+    int32_t take(bool ready)
+    {
+        // An editor can open between the request and the callback. Leave the award for a retry.
+        if (!std::exchange(scheduled, false) || !ready)
+            return 0;
+        return std::exchange(queued, 0);
+    }
+};
+
 struct DraftPayoutLedger {
     std::map<std::string, int32_t> by_key;
     // BUG-1829: only an exact receipt for this connection's delivery can credit the host's DNA wallet.
