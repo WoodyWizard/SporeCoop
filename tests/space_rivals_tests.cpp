@@ -315,6 +315,19 @@ static void test_civ_to_space_liftoff_state_machine()
     CHECK(sm.needs_reapply(1, 2001, 1001), "reverted empire home planet triggers reapply");
     CHECK(sm.needs_task(2, rec, 1001, 2, 0, 100), "rejoin in galaxy view schedules CreateHome");
     CHECK(sm.next_step(2, rec, 1001, 2, 0, 100) == EmigStep::CreateHome, "rejoin starts at CreateHome");
+    CHECK(sm.needs_task(2, rec, 2001, 2, 0, 200), "rejoining the assigned home also reapplies it");
+
+    // The previous assignment can outlive a save switch until the host sends the new one.
+    for (uint32_t home : {3001u, 0u, 0xFFFFFFFFu}) {
+        CHECK(!sm.needs_task(2, rec, home, 2, 0, 300), "do not schedule emigration for an unrelated or loading empire");
+        CHECK(sm.next_step(2, rec, home, 2, 0, 300) == EmigStep::None, "do not reassign another campaign's home");
+    }
+    CHECK(!sm.can_unlock(2, rec, 2001), "no unlocks from the previous epoch");
+    sm.mark_home_created(2, 2001);
+    CHECK(sm.can_unlock(2, rec, 2001), "new home is ready for starter tools");
+    CHECK(!sm.can_unlock(2, rec, 1001), "host home has not been migrated yet");
+    CHECK(!sm.can_unlock(2, rec, 3001), "no unlocks in a different campaign");
+    CHECK(sm.next_step(2, rec, 3001, 1, 0, 300) == EmigStep::None, "stale phase two cannot remove other colonies");
 }
 
 static void test_space_influence_scaling_and_draft_payout()

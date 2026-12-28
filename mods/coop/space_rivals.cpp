@@ -1546,9 +1546,12 @@ static bool sr_grant_tool(void* inv, uint32_t hash)
 
 static void apply_emig_unlocks()
 {
-    if (!g_emig_unlock_fix || !active() || spaceext::is_host() || !g_emig_sm.home_created)
+    if (!g_emig_unlock_fix || !active() || spaceext::is_host() || !g_emig_sm.home_created || own_world::space_other())
         return;
+    void* emp = player_empire();
     uint32_t epoch = spaceext::world_epoch();
+    if (!readable(emp, 0xB8) || !g_emig_sm.can_unlock(epoch, g_my_emig, F<uint32_t>(emp, 0xB4)))
+        return;
     uint8_t* mm = a_MissionMgr ? cdecl_call<uint8_t*>(a_MissionMgr) : nullptr;
     if (!readable(mm, 0x20))
         mm = nullptr;
@@ -2083,6 +2086,10 @@ static void apply_guest_emigration_task(void*)
         return;
     uint32_t epoch = spaceext::world_epoch();
     uint32_t cur_hp = F<uint32_t>(emp, 0xB4);
+
+    // EMIG_ASSIGN also queues this task directly, bypassing the tick's needs_task check.
+    if (!g_my_emig.matches_home(cur_hp))
+        return;
 
     // Phase 1: Create / re-apply guest's emigrated homeworld (on first arrival or rejoin reload).
     if (g_emig_sm.needs_reapply(epoch, g_my_emig.new_home_planet, cur_hp)) {
@@ -3449,7 +3456,7 @@ static void tick(double now)
 
     // Guest: drive 3-phase emigration state machine (CreateHome -> RelinquishHost -> TeleportHome),
     // ensuring deferred post-liftoff retry runs both relinquishing and jumping to the new homeworld (BUG-1555).
-    if (!spaceext::is_host() && g_my_emig.valid() && !g_my_emig_pending) {
+    if (!spaceext::is_host() && g_my_emig.valid() && !g_my_emig_pending && !own_world::space_other()) {
         uint32_t epoch = spaceext::world_epoch();
         void* emp = player_empire();
         uint32_t cur_hp = readable(emp, 0xB8) ? F<uint32_t>(emp, 0xB4) : 0;
@@ -3472,7 +3479,7 @@ static void tick(double now)
             (!g_emig_sm.host_relinquished || now >= g_emig_teleport_retry_at)) {
             g_my_emig_pending = true;
             H->run_outside_frame(apply_guest_emigration_task, nullptr);
-        } else if (g_emig_unlock_fix && g_emig_sm.home_created && g_emig_unlock_epoch != epoch &&
+        } else if (g_emig_unlock_fix && g_emig_sm.can_unlock(epoch, g_my_emig, cur_hp) && g_emig_unlock_epoch != epoch &&
                    !g_emig_unlock_pending && !spaceext::hold_grants()) {
             g_emig_unlock_pending = true;
             H->run_outside_frame(apply_emig_unlocks_task, nullptr);

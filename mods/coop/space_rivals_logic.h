@@ -233,6 +233,13 @@ struct EmigrationRecord {
     bool colony_pack_granted = false; // GD-48: persisted so rejoins/reloads never re-grant $150k Colony Packs
 
     bool valid() const { return new_home_star != 0 && new_home_planet != 0 && new_home_planet != orig_home_planet; }
+
+    // A guest may reload the host's save or its own emigrated copy. A third home
+    // belongs to a different campaign, even if the old assignment is still cached.
+    bool matches_home(uint32_t home) const
+    {
+        return valid() && home && home != 0xFFFFFFFFu && (home == orig_home_planet || home == new_home_planet);
+    }
 };
 
 struct EmigrationStore {
@@ -377,6 +384,12 @@ struct GuestEmigMachine {
         teleported = false;
     }
 
+    bool can_unlock(uint32_t epoch, const EmigrationRecord& rec, uint32_t home) const
+    {
+        return home_created && applied_epoch == epoch && applied_planet == rec.new_home_planet &&
+               home == applied_planet && rec.matches_home(home);
+    }
+
     // Returns true when tick() should schedule apply_guest_emigration_task().
     // Pass 2 (#320 #8b): Pass `on_other_host_colony_surface` (true when ctx == 0 on any owned star
     // in emp+0x88 != new_home_star) so late Guests landed on a non-home Host colony do not spin at 60 Hz.
@@ -384,7 +397,7 @@ struct GuestEmigMachine {
                     uint32_t active_planet, uint32_t active_star,
                     bool on_other_host_colony_surface = false) const
     {
-        if (!rec.valid())
+        if (!rec.matches_home(cur_empire_home_planet))
             return false;
         if (needs_reapply(epoch, rec.new_home_planet, cur_empire_home_planet))
             return true;
@@ -406,7 +419,7 @@ struct GuestEmigMachine {
                        uint32_t active_planet, uint32_t active_star,
                        bool on_other_host_colony_surface = false) const
     {
-        if (!rec.valid())
+        if (!rec.matches_home(cur_empire_home_planet))
             return EmigStep::None;
         if (needs_reapply(epoch, rec.new_home_planet, cur_empire_home_planet))
             return EmigStep::CreateHome;
