@@ -36,6 +36,9 @@ inline float creature_dna_popup_direct(bool fix, float raw_gain, float bar_step)
 inline bool combat_music_should_block_dec(int32_t cur_cnt) { return cur_cnt <= 0; }
 inline uint32_t combat_music_clamp_nonneg(int32_t cur_cnt) { return cur_cnt <= 0 ? 0u : (uint32_t)cur_cnt; }
 
+// Same walk as for_each_object, skipping objects with mbIsDestroyed set (BUG-1995).
+void for_each_live_object(bool (*fn)(void* obj, uint32_t noun, void* user), void* user);
+
 // Portable identity of a game noun. The engine-backed lookup lives in game.cpp (see game.h).
 struct LiveRef {
     void* p = nullptr;
@@ -448,8 +451,6 @@ void set_dna_listener(DnaListener fn);
 // cGameNounManager::mNouns (+0x78) lists every cGameData (list node at object+0xC)
 void* noun_manager();
 void for_each_object(bool (*fn)(void* obj, uint32_t noun, void* user), void* user);
-// Same walk as for_each_object, skipping objects with mbIsDestroyed set (BUG-1995).
-void for_each_live_object(bool (*fn)(void* obj, uint32_t noun, void* user), void* user);
 // BUG-0386 / BUG-0440 (diagnostics): "noun@dist" of every placed object within r m of pos but `self`, nearest first
 std::string objects_near(const net::Vec3& pos, float r, void* self, int max_n = 8);
 uint32_t noun_id(void* obj);                    // ISimulatorSerializable::GetNounID (vt 0x20)

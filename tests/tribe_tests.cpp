@@ -36,9 +36,25 @@ bool game::alive(const game::LiveRef& r)
     return r.p && r.p == live_bundle.p && r.serial == live_bundle.serial && r.noun == live_bundle.noun;
 }
 
+static int carrier_slot;
+static uint32_t carrier_noun = 0x018EB4B7;
+static bool carrier_destroyed;
+
+void game::for_each_live_object(bool (*fn)(void*, uint32_t, void*), void* u)
+{
+    if (!carrier_destroyed)
+        fn(&carrier_slot, carrier_noun, u);
+}
+
 static void test_bundle_changes()
 {
     using namespace wobj;
+    CHECK(bundle_carrier(&carrier_slot));
+    carrier_destroyed = true;
+    CHECK(!bundle_carrier(&carrier_slot)); // still in the noun list
+    carrier_destroyed = false;
+    carrier_noun = 0x018C431C;
+    CHECK(!bundle_carrier(&carrier_slot));
     int target;
     DeferredOp op{};
     op.type = DeferredOp::Type::BundleAct;

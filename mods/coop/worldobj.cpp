@@ -1194,7 +1194,6 @@ static bool container_ok(void* c, int* count = nullptr)
         *count = (int)(e - b);
     return mx >= 0 && mx < 100000;
 }
-static bool is_creature_noun(uint32_t n) { return n == 0x018EB45E || n == 0x018EB4B7; } // creature, citizen
 // the creature that carries a bundle (nullptr: none): only a creature of the game's object list (a holder that is
 // another container, a food mat's, has no object 0x34 before it: noun_id of it faulted on a null vtable, lab
 // 20261106-042445, the host at its first snapshot)
@@ -1245,22 +1244,7 @@ const char* bundle_holder(void* b, void** carrier)
         return "ground";
     if (holder && !IsBadReadPtr((uint8_t*)holder - 0x34, 0x40)) {
         void* c = (uint8_t*)holder - 0x34;
-        bool is_c = false;
-        struct Q {
-            void* c;
-            bool* found;
-        } q{c, &is_c};
-        game::for_each_object(
-            [](void* o, uint32_t n, void* u) {
-                auto* q = (Q*)u;
-                if (o == q->c && is_creature_noun(n)) {
-                    *q->found = true;
-                    return false;
-                }
-                return true;
-            },
-            &q);
-        if (is_c) {
+        if (bundle_carrier(c)) {
             *carrier = c;
             return "carried";
         }
@@ -3295,8 +3279,7 @@ static int c_wobj(void*, int argc, const char* const* argv, SkOut* out)
 }
 
 // ---------------------------------------------------------------- fields kind civ_citizen (BUG-0475's Civ half)
-// The fields engine's ids are u16: a citizen's id is the low half of the host's object serial (a second
-// citizen with the same low half is left out on the host: rare, 1 in ~65000 per pair)
+// MSG_FIELDS uses the low half of each host serial. Suppress all ambiguous IDs before sending.
 static const fields::Field kCitizenFields[] = {fields::kScale};
 static bool g_space_scale_fix = true;
 COOP_FIX("space.planet_scale", "BUG-0490", g_space_scale_fix, "space: a guest's bound colony citizen or vehicle gets the host's size");
@@ -3315,10 +3298,7 @@ static void each_of(void (*collect)(Items&), void (*cb)(uint16_t, void*, void*),
 {
     Items all;
     collect(all);
-    std::set<uint16_t> seen;
-    for (auto& it : all)
-        if (seen.insert((uint16_t)(it.id & 0xFFFF)).second)
-            cb((uint16_t)(it.id & 0xFFFF), it.p, u);
+    each_field(all, cb, u);
 }
 static void citizen_each(void (*cb)(uint16_t, void*, void*), void* u) { each_of(citizen_collect, cb, u); }
 static void space_vehicle_each(void (*cb)(uint16_t, void*, void*), void* u) { each_of(space_vehicle_collect, cb, u); }
