@@ -26,6 +26,7 @@
 #include "net/manifest.h"
 #include "pause_guard_rt.h"
 #include "rivals.h"
+#include "space_ext.h"
 #include "stage_epoch.h"
 
 namespace coop_core {

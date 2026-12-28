@@ -128,7 +128,6 @@ inline int spare_particle_owner(int cell)
 #include "trace.h"
 #include "own_world.h"
 #include "find.h"
-#include "space_ext.h"
 
 void coop_module_of(uintptr_t a, char* out, size_t cap); // debug.cpp (RE, BUG-0355)
 

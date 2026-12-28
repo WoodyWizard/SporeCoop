@@ -11,6 +11,7 @@
 #include "coop_state.h"
 #include "lifecycle.h"
 #include "own_progress.h"
+#include "own_world.h"
 #include "revive.h"
 #include "arrival_rule.h"
 #include "designs.h"
@@ -19,6 +20,7 @@
 #include "history.h"
 #include "parts.h"
 #include "rivals.h"
+#include "tribe.h"
 #include "cell_rivals_logic.h"
 #include "world_id.h"
 

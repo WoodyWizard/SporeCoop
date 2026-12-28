@@ -28,6 +28,8 @@
 #include <string>
 
 #include "adapters.h"
+#include "adventure.h"
+#include "adv_editor.h"
 #include "coop_ui.h"
 #include "driver.h"
 #include "pause_guard_rt.h"

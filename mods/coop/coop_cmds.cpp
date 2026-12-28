@@ -2,19 +2,40 @@
 // functions and the command registrations of sporekit_mod_main, which calls the register_commands_* functions at the
 // places the registrations had (the same order: SporeKit keeps the commands by name, the module inits between them stay
 // where they were). Commands that are the whole interface of a recorder (coop.track, coop.bodyrec) stay next to it.
+#include <thread>
+
+#include "adventure.h"
+#include "adv_editor.h"
+#include "autoupdate.h"
+#include "civ.h"
 #include "lineage_cells.h"
 #include "civ_wallet.h"
 #include "coop_state.h"
 #include "designs.h"
+#include "diag_coop.h"
+#include "drama.h"
+#include "effects.h"
+#include "fields.h"
+#include "find.h"
+#include "gamefixes.h"
 #include "own_progress.h"
+#include "own_world.h"
+#include "parts.h"
 #include "revive.h"
 #include "cocoon.h"
 #include "fov.h"
 #include "editor_depth.h"
 #include "rivals.h"
+#include "shared.h"
+#include "spacecoop.h"
+#include "squadron.h"
+#include "sreport.h"
+#include "teamplay.h"
+#include "tribe.h"
 #include "net/compat.h"
 #include "net/kick.h"
 #include "net/manifest.h"
+#include "net/utf8.h"
 
 namespace coop_core {
 

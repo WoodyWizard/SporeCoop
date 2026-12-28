@@ -8,9 +8,12 @@
 #include <vector>
 
 #include "net/buffer.h"
-#include "net/session.h"
 #include "rivals_logic.h"
 #include "sporekit.h"
+
+namespace net {
+class Session;
+} // namespace net
 
 namespace rivals {
 

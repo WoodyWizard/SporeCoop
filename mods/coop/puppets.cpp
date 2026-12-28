@@ -8,12 +8,23 @@
 #include "lifecycle.h"
 #include "coop_state.h"
 #include "cell_logic.h"
+#include "civ.h"
 #include "cocoon.h"
+#include "creature_hp.h"
 #include "creature_rivals.h"
+#include "diag_coop.h"
+#include "find.h"
 #include "i18n.h"
 #include "own_progress.h"
 #include "own_world.h"
+#include "parts.h"
 #include "rivals.h"
+#include "shared.h"
+#include "spacecoop.h"
+#include "squadron.h"
+#include "tribe.h"
+#include "view_centres.h"
+#include "worldobj.h"
 
 namespace coop_core {
 

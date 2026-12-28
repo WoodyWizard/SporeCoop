@@ -28,7 +28,6 @@
 #include "npc.h"
 #include "own_world.h"
 #include "savestrip.h"
-#include "space_ext.h"
 #include "stage_epoch.h"
 #include "world.h"
 #include "owner_claims.h"
