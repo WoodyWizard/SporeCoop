@@ -2483,6 +2483,58 @@ static void test_pass4_sga15_sga16_ga_play_fixes()
     }
 }
 
+static void test_paused_bring_handoff()
+{
+    using namespace adventure;
+    using namespace wire::adventure;
+    const wire::Key3 mission{{11, 22, 33}};
+    PeerElection election;
+    RunVisitors visitors;
+    for (uint8_t peer : {0, 1, 2})
+        visitors.presence(election, peer, mission, {});
+    HostJournal leader;
+    leader.start_run(mission, 71, 1);
+    Kind6HoldTracker holds;
+    GuestJournal follower;
+    CHECK(follower.on_welcome(mission, 71, 1, 3, 0));
+    GoalData goal{1, 0, kGoalKindBring, 12, 0, 2, 0, 0};
+    holds.add_hold(1, 0, 2, 2);
+    const auto* pickup = leader.commit_goal_delta(goal, 1);
+    auto bytes = encode_msg(WithBringHolds{Commit{{mission, 71}, pickup->seq, pickup->goal}, holds, 1u});
+    net::Reader plus(bytes.data(), bytes.size());
+    Commit credit;
+    CHECK(credit.read(plus) && follower.shared_holds.read_tail(plus));
+    CHECK(follower.enqueue({credit.seq, EntryKind::Goal, credit.goal}));
+    const auto applied = follower.next_action(1, 3);
+    CHECK(applied.kind == GuestJournal::ActionKind::ApplyGoal && applied.entry.goal.count == 1);
+    const auto native_count = applied.entry.goal.count;
+
+    // Guest 1 pauses. Guest 2 drops the only item before host 0 leaves.
+    CHECK(holds.remove_hold(1, 0, 2, 2));
+    const auto* drop = leader.commit_goal_delta(goal, -1);
+    bytes = encode_msg(WithBringHolds{ext::Uncredit{{mission, 71}, drop->seq, drop->goal}, holds, 1u});
+    net::Reader minus(bytes.data(), bytes.size());
+    ext::Uncredit uncredit;
+    CHECK(uncredit.read(minus) && follower.shared_holds.read_tail(minus));
+    CHECK(follower.enqueue({uncredit.seq, EntryKind::GoalUncredit, uncredit.goal}));
+    CHECK(follower.next_action(1, 4).kind == GuestJournal::ActionKind::None && follower.pending.size() == 1);
+    CHECK(election.leave(0) && election.leader_of(mission) == 1);
+    auto inherited = follower.take_handoff_holds(mission, true);
+    follower.reset();
+    CHECK(!inherited.any_holds(1, 0));
+    HostJournal next;
+    next.start_run(mission, 72, 1);
+    next.seed_goal_count(1, 0, native_count);
+    next.adopt_bring(inherited, [](const JournalEntry& e) {
+        CHECK(e.seq == 1 && e.kind == EntryKind::GoalUncredit && e.goal.count == 0);
+    });
+    CHECK(next.goal_counts.at(HostJournal::goal_key(1, 0)) == 0);
+    CHECK(next.entries_after(0).size() == 1);
+    inherited.add_hold(1, 0, 2, 2);
+    const auto* again = next.commit_goal_delta(goal, 1);
+    CHECK(again && again->goal.count == 1);
+}
+
 static void test_bring_leader_handoff()
 {
     using namespace adventure;
@@ -2919,6 +2971,7 @@ static void test_evicted_run_prefix()
 
 int main()
 {
+    test_paused_bring_handoff();
     test_bring_leader_handoff();
     test_saturated_bring_handoff();
     test_bring_welcome_own_holds();

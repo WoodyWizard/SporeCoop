@@ -896,6 +896,13 @@ struct Kind6HoldTracker {
         uint32_t required = 1;
     };
     std::map<uint64_t, SlotCounts> slots;
+    // COMMIT and UNCREDIT carry absolute counts. Keep the newest one even when
+    // the last holder disappears or Esc prevents the native journal drain.
+    struct Confirmed {
+        uint32_t seq = 0;
+        wire::adventure::GoalData goal;
+    };
+    std::map<uint64_t, Confirmed> confirmed;
     bool changed = false;
 
     static uint64_t key(uint32_t act, uint32_t slot) { return ((uint64_t)act << 32) | slot; }
@@ -903,6 +910,7 @@ struct Kind6HoldTracker {
     void reset()
     {
         slots.clear();
+        confirmed.clear();
         changed = false;
     }
 
@@ -1538,6 +1546,21 @@ struct HostJournal {
             cur = clamped;
     }
 
+    // Rebase the confirmed values onto the new run. Ordinary journal entries
+    // also carry them through late joins and subsequent leader changes.
+    void adopt_bring(Kind6HoldTracker& holds, auto publish)
+    {
+        for (const auto& [key, value] : holds.confirmed) {
+            const auto& g = value.goal;
+            if (g.act != current_act)
+                continue;
+            goal_counts[key] = g.count;
+            const auto kind = g.count ? EntryKind::Goal : EntryKind::GoalUncredit;
+            publish(*append_entry({++next_seq, kind, g}));
+        }
+        holds.confirmed.clear();
+    }
+
     bool active() const { return run_id != 0; }
 
     void broadcast_welcome(Kind6HoldTracker& holds, int32_t state, bool force, auto send) const
@@ -1806,6 +1829,11 @@ struct GuestJournal {
     {
         if (run_id == 0 || e.seq == 0 || e.seq <= applied_seq)
             return false;
+        if ((e.kind == EntryKind::Goal || e.kind == EntryKind::GoalUncredit) && e.goal.kind == kGoalKindBring) {
+            auto& value = shared_holds.confirmed[Kind6HoldTracker::key(e.goal.act, e.goal.slot)];
+            if (e.seq > value.seq)
+                value = {e.seq, e.goal};
+        }
         if (!pending.count(e.seq) && pending.size() >= kMaxPending) {
             // A dropped baseline record must be requested again before skipping any further gaps.
             replay_floor = 0;

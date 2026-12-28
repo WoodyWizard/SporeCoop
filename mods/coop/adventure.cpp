@@ -2094,7 +2094,9 @@ static void SK_THISCALL h_CreditGoal(void* play, void* goal, void* spatial1, voi
             if (skg::field<uint8_t>(goal, 0x00) != 0)
                 return;
             gd.required = std::min(gd.required, wire::adventure::kMaxGoalCount);
-            g_host_journal.seed_goal_count(gd.act, gd.slot, (uint32_t)std::max(0, before));
+            // A pending Bring uncredit may already have reduced the journal below native progress.
+            if (gd.kind != kGoalKindBring || !g_host_journal.goal_counts.count(HostJournal::goal_key(gd.act, gd.slot)))
+                g_host_journal.seed_goal_count(gd.act, gd.slot, (uint32_t)std::max(0, before));
             if ((gd.kind == kGoalKindMoveTo || gd.kind == kGoalKindGive) && gd.object_id != 0) {
                 if (!g_goal_visited.mark_visited(gd.act, gd.slot, gd.object_id))
                     return;
@@ -4785,7 +4787,7 @@ static void drain_adv_jobs_task(void*)
                 apply_goal_uncredit_native(pm, job.goal);
             break;
         case AdvJobKind::RestoreGoal: {
-            if (state != 3 || act < 0 || (uint32_t)act != job.goal.act || !is_run_follower())
+            if (state != 3 || act < 0 || (uint32_t)act != job.goal.act)
                 break;
             wire::adventure::GoalData local;
             if (!read_goal_row(pm, goal_slot_ptr(pm, job.goal.slot), job.goal.act, local) || local.kind != job.goal.kind)
@@ -4797,7 +4799,8 @@ static void drain_adv_jobs_task(void*)
             else if (local.count > job.goal.count)
                 apply_goal_uncredit_native(pm, job.goal);
             wire::adventure::GoalData after;
-            if (job.run_id == g_guest_journal.run_id && play_info(pm, state, act, completed) && act >= 0 &&
+            if (job.run_id == (is_run_leader() ? g_host_journal.run_id : g_guest_journal.run_id) &&
+                play_info(pm, state, act, completed) && act >= 0 &&
                 (uint32_t)act == job.goal.act && read_goal_row(pm, goal_slot_ptr(pm, job.goal.slot), job.goal.act, after) &&
                 goal_restore_in_progress(local.count, after.count, job.goal.count)) {
                 g_adv_jobs.push_front(std::move(job));
@@ -5470,13 +5473,14 @@ static void guest_journal_tick(double now, void* pm, int32_t state, int32_t act)
         }
         if (a.kind == GuestJournal::ActionKind::ApplyGoal || a.kind == GuestJournal::ActionKind::ApplyGoalUncredit) {
             AdvNativeJob job;
-            const bool baseline = a.seq <= g_guest_journal.evicted_through;
-            job.kind = baseline ? AdvJobKind::RestoreGoal :
+            // A handoff can move a Bring goal in either direction relative to a paused follower.
+            const bool restore = a.seq <= g_guest_journal.evicted_through || a.entry.goal.kind == kGoalKindBring;
+            job.kind = restore ? AdvJobKind::RestoreGoal :
                        a.kind == GuestJournal::ActionKind::ApplyGoal ? AdvJobKind::CreditGoal : AdvJobKind::UncreditGoal;
             job.run_id = g_guest_journal.run_id;
             job.goal = a.entry.goal;
             queue_adv_job(std::move(job));
-            if (baseline)
+            if (restore)
                 break;
         } else if (a.kind == GuestJournal::ActionKind::ApplyDeath) {
             AdvNativeJob job;
@@ -6154,6 +6158,14 @@ static void apply_leader_info(const ext::LeaderInfo& info)
                     g_party_lives.set_downed(my_id(), true);
             }
             host_broadcast_welcome(state >= 0 ? state : 0);
+            g_host_journal.adopt_bring(g_kind6_holds, [](const JournalEntry& e) {
+                AdvNativeJob job;
+                job.kind = AdvJobKind::RestoreGoal;
+                job.run_id = g_host_journal.run_id;
+                job.goal = e.goal;
+                queue_adv_job(std::move(job));
+                send_journal_entry(0, e, true);
+            });
             // The new run id must arrive before the uncredit. Drop the old
             // leader's items before a possible party wipe seals this journal.
             const bool departed = info.apply_departure(my_id(), g_host_journal.mission, g_visitors);
