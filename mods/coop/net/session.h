@@ -333,12 +333,12 @@ private:
 
 constexpr size_t kWorldChunkBytes = 1000;
 
-// Pack the ordered transfer exactly as Connection::build_packet does, without
-// copying chunk data. The live guard still covers retries and unrelated traffic.
+// Keep the serialized MTU check and bound the chunk span across send-window
+// flushes. The live guard still covers retries and unrelated traffic.
 template <class Files>
 size_t world_packet_count(size_t offer_bytes, const Files& files, size_t done_bytes)
 {
-    size_t packets = 1, used = packet::kHeader;
+    size_t packets = 1, used = packet::kHeader, windowed = 0;
     auto pack = [&](size_t payload) {
         const size_t bytes = packet::kReliableHeader + payload;
         if (used + bytes > kMaxPacket) {
@@ -355,14 +355,21 @@ size_t world_packet_count(size_t offer_bytes, const Files& files, size_t done_by
         WorldFile{0, (uint32_t)f.data.size(), f.rel}.write(file);
         pack(file.size());
         size_t left = f.data.size();
+        // world.cpp always queues FILE with its first chunk. A long header
+        // can need another packet, and even a short tail can start a window.
+        if (packet::kHeader + 2 * packet::kReliableHeader + file.size() + chunk_header.size() +
+                std::min(left, kWorldChunkBytes) > kMaxPacket)
+            ++windowed;
         do { // The sender emits one chunk even for an empty file.
             const size_t n = std::min(left, kWorldChunkBytes);
+            ++windowed;
             pack(chunk_header.size() + n);
             left -= n;
         } while (left);
     }
     pack(done_bytes);
-    return packets;
+    // legacy_exhausted starts at the first CHUNK and checks pending chunks.
+    return std::max(packets, windowed);
 }
 
 template <class Files>

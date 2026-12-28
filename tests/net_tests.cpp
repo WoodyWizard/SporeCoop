@@ -7192,6 +7192,34 @@ static void test_world_packet_count()
     }
 }
 
+static void test_legacy_world_window()
+{
+    WorldLink link(false);
+    auto& host = link.host;
+    host.conn_to(1)->rtt_ms = 150;
+    CHECK(host.pending_to(1) == 0);
+    // At 150 ms the first 32 messages end after OFFER, FILE and 30 full
+    // chunks. The 140-byte tail can no longer ride on the last full chunk.
+    std::vector<slotfs::File> files{{"World.spo", {}}, {"Data.bin", {}}};
+    files[0].data.resize(30140);
+    files[1].data.resize(65503000);
+    Writer offer;
+    WorldOffer{42, 65533140, 2, "World"}.write(offer);
+    const size_t packets = world_packet_count(offer.size(), files, 4);
+    unsigned offers = 0, notices = 0;
+    link.guest.cb.custom = [&](uint8_t type, uint8_t, Reader&) {
+        offers += type == MSG_WORLD_OFFER;
+        notices += type == MSG_NOTICE;
+    };
+    const bool sent = send_world_offer(host, 1, 42, "World", files, "Update required");
+    link.frame();
+    printf("legacy 30140 + 65503000: packets=%zu offers=%u notices=%u connected=%d\n",
+           packets, offers, notices, link.guest.connected());
+    CHECK(packets >= 65534);
+    CHECK(!sent && !offers && notices == 1);
+    CHECK(link.guest.connected() && host.conn_to(1));
+}
+
 static void test_legacy_oversize_world()
 {
     WorldLink link(false);
@@ -8377,6 +8405,7 @@ int main(int argc, char** argv)
         {"test_legacy_reordered_world_offer", test_legacy_reordered_world_offer},
         {"test_legacy_buffered_chunk_wrap", test_legacy_buffered_chunk_wrap},
         {"test_world_packet_count", test_world_packet_count},
+        {"test_legacy_world_window", test_legacy_world_window},
         {"test_legacy_oversize_world", test_legacy_oversize_world},
         {"test_legacy_world_wrap", test_legacy_world_wrap},
         {"test_world_packet_wrap", test_world_packet_wrap},
