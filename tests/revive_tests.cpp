@@ -19,6 +19,30 @@ using namespace revive;
 
 static bool near(float a, float b) { return std::fabs(a - b) < 0.01f; }
 
+// A one-slot noun list. The pool can reissue the same address with a different mID.
+static game::LiveRef listed;
+bool game::alive(const game::LiveRef& r)
+{
+    return r.p && listed.p == r.p && r.noun == listed.noun && r.serial == listed.serial;
+}
+
+static void knockout_identity()
+{
+    int slot, other;
+    listed = {&slot, 71, 0x18EB45Eu};
+    const game::LiveRef held = listed;
+    CHECK(knockout_target(held, &slot) == &slot);
+    CHECK(!knockout_target(held, &other));
+    CHECK(!knockout_target(held, nullptr));
+    listed = {};
+    CHECK(!knockout_target(held, &slot)); // destroyed before the next tick
+    listed = {&slot, 72, held.noun};
+    CHECK(!knockout_target(held, &slot)); // a late verdict must never kill a replacement avatar
+    CHECK(knockout_target(listed, &slot) == &slot);
+    listed = {&slot, 71, 0x18EBADCu};
+    CHECK(!knockout_target(held, &slot)); // even a matching serial cannot change the noun
+}
+
 static void catching()
 {
     HitIn in;
@@ -251,6 +275,7 @@ int main()
 {
     downed_departures();
     interrupted_knockouts();
+    knockout_identity();
     catching();
     window_and_revive();
     wipe();

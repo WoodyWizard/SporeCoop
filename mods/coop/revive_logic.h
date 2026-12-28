@@ -27,6 +27,7 @@
 #include <string>
 #include <vector>
 
+#include "game_live_ref.h"
 #include "net/buffer.h"
 #include "net/compat.h"
 
@@ -143,6 +144,12 @@ inline bool helper_allowed(uint8_t helper, uint8_t victim, bool war, double now,
         now - last_ff_hit_at < kHostileBlockS)
         return false;
     return true;
+}
+
+// The avatar still belongs to this knockout, both during the hold and when a verdict arrives.
+inline void* knockout_target(const game::LiveRef& held, void* avatar)
+{
+    return held.p == avatar ? game::live(held) : nullptr;
 }
 
 // ---- one knockout, as the host watches it

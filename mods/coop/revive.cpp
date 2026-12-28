@@ -58,7 +58,7 @@ static SkMod* M;
 static Ctx C;
 
 // ---- this game's own creature
-static void* g_body;            // the own creature that is down (null: not down)
+static game::LiveRef g_body;    // the own creature that is down
 static uint32_t g_serial;       // the knockout numbers of this game (counting up)
 static uint32_t g_local_id;     // the knockout of g_body (kept after a death until the host's verdict)
 static net::Vec3 g_anchor;      // where it fell
@@ -67,8 +67,7 @@ static double g_local_start, g_last_request, g_protect_until, g_revive_cd_until,
     g_test_give_up, g_give_up_sent;
 // BUG-2026: collapsed/stunned downed pose (0xF14FAA46, docs/re/creature.md) held via game::hold_pose.
 constexpr uint32_t kDownPoseAnim = 0xF14FAA46u;
-static game::LiveRef g_down_pose_ref{};
-static double g_down_pose_at = 0.0;
+static double g_down_pose_at = -1.0;
 // GD-07 (BUG-1808): cooldown persistence across disconnect/rejoin, down-time CD pause, and deferred Editor death fees.
 static double g_prev_tick_at = -1.0;
 static double g_seen_rescue_at = -1000.0;
@@ -81,8 +80,7 @@ static float g_deferred_pool_charge = 0.f;
 static uint32_t g_deferred_world = 0;
 // PR #214's kill_retries: a verdict "not revived" while the game takes no damage (a caption that pauses the game, the
 // brain upgrade's: the lethal hit did nothing on its lane D, 2026-11-20): held still, the hit again every second
-static void* g_kill_body;
-static uint32_t g_kill_serial;
+static game::LiveRef g_kill_body;
 static bool g_kill_was_baby;
 static double g_kill_next, g_kill_until;
 // ---- host
@@ -183,11 +181,8 @@ static void sync_pack_rescue_bump(double now)
 
 static void clear_down_pose(bool refresh_idle)
 {
-    void* body = game::live(g_down_pose_ref);
-    if (!body && g_body && game::creature_listed(g_body))
-        body = g_body;
-    g_down_pose_ref = {};
-    g_down_pose_at = 0.0;
+    void* body = game::live(g_body);
+    g_down_pose_at = -1.0;
     if (!body)
         return;
     game::hold_pose(body, false);
@@ -195,12 +190,11 @@ static void clear_down_pose(bool refresh_idle)
         game::idle_refresh(body, true);
 }
 
-static void set_down_pose(void* body, double now, bool force = false)
+static void set_down_pose(void* body, double now)
 {
-    if (!body || !game::creature_listed(body) || game::is_dead(body) || world::cinematic_playing())
+    if (!knockout_target(g_body, body) || game::is_dead(body) || world::cinematic_playing())
         return;
-    if (force || g_down_pose_ref.p != body) {
-        g_down_pose_ref = game::live_ref(body, 0x18EB45Eu);
+    if (g_down_pose_at < 0) {
         game::hold_pose(body, true);
         game::play_animation(body, kDownPoseAnim, 0, false);
         g_down_pose_at = now;
@@ -218,7 +212,6 @@ static std::array<bool, kMaxPlayers> g_peer_was_dead{};
 
 // Pass 3 (CC-04): defer Present()-originated lethal apply_damage and dna_set_raw mutations onto run_outside_frame.
 static uint32_t g_defer_gen = 1;
-static game::LiveRef g_pending_kill_ref{};
 static uint32_t g_pending_kill_epoch = 0;
 static uint32_t g_pending_kill_gen = 0;
 static bool g_kill_task_queued = false;
@@ -275,33 +268,26 @@ static void apply_lethal_kill_task(void*)
     g_kill_task_queued = false;
     const uint32_t gen = g_pending_kill_gen;
     const uint32_t ep = g_pending_kill_epoch;
-    const game::LiveRef ref = g_pending_kill_ref;
-    g_pending_kill_ref = {};
     if (gen != g_defer_gen || !in_creature() || game::leaving_stage())
         return;
     if (ep && game::world_epoch() != ep)
         return;
-    void* body = game::live(ref);
-    if (!body || game::avatar() != body || !alive(body)) {
-        g_kill_body = nullptr;
-        g_kill_serial = 0;
+    void* body = knockout_target(g_kill_body, game::avatar());
+    if (!body || !alive(body)) {
+        g_kill_body = {};
         g_kill_was_baby = false;
         return;
     }
     // P1-17: use damageType = 2 (kMelee) instead of 0 (kExplosive), which launches corpses skyward with locoMode = 3.
     game::apply_damage(body, 1e6f, 2, nullptr);
-    if (!alive(body)) {
-        g_kill_body = nullptr;
-        g_kill_serial = 0;
+    if (!game::alive(g_kill_body) || !alive(body)) {
+        g_kill_body = {};
         g_kill_was_baby = false;
     }
 }
 
-static void queue_lethal_kill(void* body)
+static void queue_lethal_kill()
 {
-    if (!body)
-        return;
-    g_pending_kill_ref = game::live_ref(body, 0x18EB45Eu);
     g_pending_kill_epoch = game::world_epoch();
     g_pending_kill_gen = g_defer_gen;
     if (H && H->run_outside_frame) {
@@ -359,11 +345,10 @@ static void forget(bool clear_cooldowns = true)
 {
     clear_down_pose(false);
     ++g_defer_gen;
-    g_pending_kill_ref = {};
     g_kill_task_queued = false;
     g_pending_dna_deduct = 0.f;
     g_dna_deduct_queued = false;
-    g_body = nullptr;
+    g_body = {};
     g_local_id = 0;
     g_down_was_baby = false;
     g_local_was_dead = false;
@@ -374,8 +359,7 @@ static void forget(bool clear_cooldowns = true)
     g_cd_note_at = 0;
     g_unavail_note_at = 0;
     g_test_give_up = 0;
-    g_kill_body = nullptr;
-    g_kill_serial = 0;
+    g_kill_body = {};
     g_kill_was_baby = false;
     g_watch = {};
     g_pvp_hit_at = {};
@@ -504,7 +488,7 @@ bool partner_can_help_name(const std::string& name)
 // BUG-1533: mod state only (no game call)
 LIFECYCLE_HOOK("revive.player", lifecycle::kPlayerLeave, 10, [](const lifecycle::Ctx& c) { on_player_leave(c.player); }, false);
 
-bool down() { return g_body != nullptr || g_kill_body != nullptr; }
+bool down() { return g_body || g_kill_body; }
 
 int local_cooldown_seconds()
 {
@@ -550,7 +534,7 @@ static void hold(void* body, bool keep_health = true)
     if (!world::cinematic_playing() && net::dist(g_anchor, game::position(body)) > kAnchorM)
         game::teleport(body, g_anchor, g_facing);
     if (keep_health && H)
-        set_down_pose(body, H->time_seconds(), false);
+        set_down_pose(body, H->time_seconds());
 }
 
 static std::string price_text(const Price& p)
@@ -575,12 +559,13 @@ static std::string price_text(const Price& p)
 // the verdict on this game's own knockout (the host's, or the guest's own when no host answered)
 static void resolve(const Verdict& v)
 {
-    void* body = g_body;
+    const game::LiveRef held = g_body;
     clear_down_pose(v.result == R_REVIVED);
-    g_body = nullptr;
+    g_body = {};
     g_local_id = 0;
     g_last_verdict = v;
-    if (!body || game::avatar() != body || !in_creature() || !alive(body))
+    void* body = knockout_target(held, game::avatar());
+    if (!body || !in_creature() || !alive(body))
         return; // (it died another way meanwhile: the game's death is done)
     if (v.result == R_REVIVED) {
         const double now = H->time_seconds();
@@ -603,12 +588,11 @@ static void resolve(const Verdict& v)
     g_revive_cd_world = 0;
     // Pass 3 (CC-04): arm g_kill_body before deferring lethal apply_damage via run_outside_frame so down()
     // stays latched until apply_lethal_kill_task kills the avatar (no 1-frame race / no Present() mutation).
-    g_kill_body = body;
-    g_kill_serial = game::object_serial(body);
+    g_kill_body = held;
     g_kill_was_baby = skg::readable((uint8_t*)body + 0xB34, 4) && skg::field<int>(body, 0xB34) == 0;
     g_kill_next = H->time_seconds() + 1;
     g_kill_until = H->time_seconds() + 120;
-    queue_lethal_kill(body);
+    queue_lethal_kill();
 }
 
 static void kill_tick(void* avatar, double now)
@@ -617,11 +601,9 @@ static void kill_tick(void* avatar, double now)
         return;
     // Stop if the creature actually died, timed out, or respawned into a fresh body / hatchling
     // (never cancel just because passive regen ticked health > 2 HP before the retry fired).
-    bool same_body = (g_kill_body == avatar) && (g_kill_serial == 0 || game::object_serial(avatar) == g_kill_serial);
-    bool became_hatchling = avatar_sea_monster_respawned(avatar, g_kill_was_baby);
-    if (!same_body || !alive(avatar) || became_hatchling || now > g_kill_until) {
-        g_kill_body = nullptr;
-        g_kill_serial = 0;
+    if (!knockout_target(g_kill_body, avatar) || !alive(avatar) ||
+        avatar_sea_monster_respawned(avatar, g_kill_was_baby) || now > g_kill_until) {
+        g_kill_body = {};
         g_kill_was_baby = false;
         return;
     }
@@ -630,14 +612,14 @@ static void kill_tick(void* avatar, double now)
         return;
     g_kill_next = now + 1;
     g_kill_retries++;
-    queue_lethal_kill(avatar);
+    queue_lethal_kill();
 }
 
 bool guard(void* avatar, float& damage)
 {
     if (!g_hold_fix || !avatar || damage <= 0 || !C.sess || !C.sess->connected())
         return false;
-    if ((g_body && avatar == g_body) || (g_kill_body && avatar == g_kill_body)) { // down: no hit lands
+    if (knockout_target(g_body, avatar) || knockout_target(g_kill_body, avatar)) { // down: no hit lands
         damage = 0;
         g_blows_held++;
         return true;
@@ -738,9 +720,12 @@ bool down_now(void* avatar, float& damage)
         }
         return false;
     }
+    // Bind once. Re-capturing the pointer at verdict time could target a recycled pool slot.
+    g_body = game::live_ref(avatar, 0x18EB45Eu);
+    if (!g_body)
+        return false;
     if (++g_serial == 0)
         ++g_serial;
-    g_body = avatar;
     g_local_id = g_serial;
     g_down_was_baby = skg::readable((const uint8_t*)avatar + 0xB34, 4) && skg::field<int32_t>(avatar, 0xB34) == 0;
     g_anchor = game::position(avatar);
@@ -750,7 +735,7 @@ bool down_now(void* avatar, float& damage)
     const float hp = game::health(avatar), hit = damage;
     game::set_health(avatar, 1);
     game::stop(avatar);
-    set_down_pose(avatar, now, true); // BUG-2026: collapse/stun animation while knocked out
+    set_down_pose(avatar, now); // BUG-2026: collapse/stun animation while knocked out
     damage = 0;
     g_downs++;
     char b[240];
@@ -1076,7 +1061,7 @@ static void died_while_down()
     g_died_other++;
     H->log(M, SK_INFO, "revive: the downed creature died another way (knockout %u)", g_local_id);
     clear_down_pose(false);
-    g_body = nullptr;
+    g_body = {};
     if (is_host())
         g_watch[me()].gave_up = true; // (the verdict charges the price; resolve leaves the dead creature to the game)
     else
@@ -1109,13 +1094,12 @@ void tick(double now)
     if (is_host() && in_editor()) {
         if (g_body) {
             clear_down_pose(false);
-            g_body = nullptr;
+            g_body = {};
             g_local_id = 0;
             g_watch[me()] = {};
             g_lines_next = 0;
         }
-        g_kill_body = nullptr;
-        g_kill_serial = 0;
+        g_kill_body = {};
         g_kill_was_baby = false;
         const std::vector<net::PlayerState> peers = C.peers ? C.peers() : std::vector<net::PlayerState>{};
         host_tick(now, nullptr, peers, true, false, dt); // BUG-1708 (CRE-13): host alive in Editor does not trigger party wipe
@@ -1125,13 +1109,12 @@ void tick(double now)
     if (is_host() && in_creature() && !avatar) {
         if (g_body) {
             clear_down_pose(false);
-            g_body = nullptr;
+            g_body = {};
             g_local_id = 0;
             g_watch[me()] = {};
             g_lines_next = 0;
         }
-        g_kill_body = nullptr;
-        g_kill_serial = 0;
+        g_kill_body = {};
         g_kill_was_baby = false;
         if (g_host_no_avatar_since < 0)
             g_host_no_avatar_since = now;
@@ -1177,10 +1160,10 @@ void tick(double now)
         g_host_last_creature_dna = game::dna();
         g_host_last_dna_world = cur_world;
     }
-    if (g_body && g_body != avatar) { // another body (an editor, a load): the knockout is over (H10-A)
+    if (g_body && !knockout_target(g_body, avatar)) { // another body (an editor, a load): the knockout is over (H10-A)
         const uint32_t old_id = g_local_id;
         clear_down_pose(false);
-        g_body = nullptr;
+        g_body = {};
         g_local_id = 0;
         if (is_host()) {
             g_watch[me()] = {};
@@ -1224,15 +1207,15 @@ void tick(double now)
     if (g_body) {
         if (!on()) { // switched off meanwhile: the creature is the game's again (H10-C)
             clear_down_pose(true);
-            g_body = nullptr;
+            g_body = {};
             g_local_id = 0;
             g_down_was_baby = false;
             g_watch[me()] = {};
             g_lines_next = 0;
-        } else if (!alive(g_body) || avatar_sea_monster_respawned(g_body, g_down_was_baby))
+        } else if (!alive(avatar) || avatar_sea_monster_respawned(avatar, g_down_was_baby))
             died_while_down();
         else
-            hold(g_body);
+            hold(avatar);
     }
     const std::vector<net::PlayerState> peers = C.peers ? C.peers() : std::vector<net::PlayerState>{};
     if (is_host())
@@ -1362,7 +1345,7 @@ void for_each_downed(void (*fn)(void* body, uint8_t player, float seconds, float
             const Watch& w = g_watch[p];
             if (!w.active)
                 continue;
-            void* body = p == my ? g_body : C.puppet_of ? C.puppet_of(p) : nullptr;
+            void* body = p == my ? game::live(g_body) : C.puppet_of ? C.puppet_of(p) : nullptr;
             if (body && game::creature_listed(body))
                 fn(body, p, (float)seconds_left(w, now, kWindowS), revive_progress(w, now), user);
         }
@@ -1371,7 +1354,7 @@ void for_each_downed(void (*fn)(void* body, uint8_t player, float seconds, float
     for (const auto& x : g_remote) {
         if (x.until <= now)
             continue;
-        void* body = x.l.player == my ? g_body : C.puppet_of ? C.puppet_of(x.l.player) : nullptr;
+        void* body = x.l.player == my ? game::live(g_body) : C.puppet_of ? C.puppet_of(x.l.player) : nullptr;
         if (body && game::creature_listed(body))
             fn(body, x.l.player, (float)(x.until - now), x.l.revive / 100.f, user);
     }
