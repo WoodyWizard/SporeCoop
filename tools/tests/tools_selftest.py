@@ -1160,6 +1160,19 @@ def test_bootfault():
 
 
 # ---------------------------------------------------------------- wt_gc (BUG-1127)
+def check_binary_truth(repo, linked):
+    """Exercise the same checkout lookup as the real binary check on the temporary Git fixture."""
+    from unittest.mock import patch
+    import binary_truth_check as truth
+    with patch.dict(os.environ, SPORE_DIR=''):
+        check(truth.spore_install_dir(repo) == os.path.dirname(repo), 'binary truth locates the main install')
+        check(truth.spore_install_dir(linked) == os.path.dirname(repo), 'binary truth locates it from a worktree')
+    with patch.dict(os.environ, SPORE_DIR=TMP):
+        check(truth.spore_install_dir(linked) == TMP, 'binary truth honors SPORE_DIR first')
+        result = subprocess.run([sys.executable, truth.__file__], capture_output=True, text=True, timeout=30)
+        check(result.returncode == 1 and 'SPORE_DIR' in result.stderr, 'an invalid explicit install fails the check')
+
+
 def test_wtgc():
     """BUG-1127: wt_gc.py removes only merged, clean, unused, old worktrees (and merged branches), never with a dry
     run; a tree in use (a process in it, a held lab lane lock), with uncommitted work, unmerged, kept by a glob or
@@ -1184,6 +1197,7 @@ def test_wtgc():
     wt = lambda b: os.path.join(base, 'wt', b.replace('/', '-'))
     for b in ('fix/a', 'fix/b', 'fix/c', 'fix/d', 'fix/h', 'x/keep-1', 'rel/1'):
         g('worktree', 'add', '-q', wt(b), '-b', b)
+    check_binary_truth(repo, wt('fix/a'))
     g('branch', 'fix/f')
     open(os.path.join(wt('fix/c'), 'c.txt'), 'w').write('c')  # an unmerged commit
     g('add', '-A', cwd=wt('fix/c'))

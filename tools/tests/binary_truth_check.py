@@ -15,7 +15,7 @@ Verifies C++ enum/table mappings in:
   - data/symbols/march2017_dc04aee5.sym (cScenarioData::GetMarkerForObject = 0x00F3DB10, BUG-2004)
 
 Runs in two layers:
-  1. Whenever a local Spore install is present (SPORE_DIR env var or repo parent dir containing
+  1. Whenever a local Spore install is present (SPORE_DIR env var or main checkout parent containing
      SporebinEP1/SporeApp.exe and Data/PatchData.package), extracts live binary tables directly from
      SporeApp.exe and .package DBPF/PROP files and asserts they match our pinned ground truth.
   2. Always verifies every C++ source file against the ground-truth tables so GitHub Actions CI
@@ -26,6 +26,7 @@ Exit 0 on pass, exit 1 on mismatch.
 import os
 import re
 import struct
+import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -715,13 +716,25 @@ def check_march2017_symbols(errors):
 
 
 def spore_install_dir(root):
-    return os.environ.get('SPORE_DIR') or os.path.dirname(root)
+    if os.environ.get('SPORE_DIR'):
+        return os.environ['SPORE_DIR']
+    parent = os.path.dirname(root)
+    if not os.path.isfile(os.path.join(root, '.git')) or os.path.isfile(
+            os.path.join(parent, 'SporebinEP1', 'SporeApp.exe')):
+        return parent
+    # Linked checkout. Use the same install as the main tree even for a nested topic branch.
+    common = subprocess.run(['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+                            cwd=root, capture_output=True, text=True)
+    path = common.stdout.strip()
+    return os.path.dirname(os.path.dirname(path)) if common.returncode == 0 and path else parent
 
 
 def main():
     errors = []
     spore_dir = spore_install_dir(ROOT)
     live_ok = verify_live_spore_install(spore_dir, errors)
+    if not live_ok and os.environ.get('SPORE_DIR'):
+        errors.append('SPORE_DIR must contain SporebinEP1/SporeApp.exe and Data/PatchData.package')
 
     check_social_logic(errors)
     check_cell_rivals_logic(errors)
