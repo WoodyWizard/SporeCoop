@@ -109,32 +109,83 @@ def claims(suite_path):
     return out
 
 
+FIX_OFF_RE = re.compile(r'SPORE_FIX_OFF[^:\n]*:\s*([\w.]+)\s+off\b')
+SCRIPT_RE = re.compile(r'([A-Za-z0-9_]+\.py)\b')
+TWIN_FIX_RE = re.compile(r'SPORE_FIX_OFF=([\w.,]+)')
+
+
+def _switches_in_result(rundir, r):
+    """Set of switch names disabled in a recorded result (from results.json fix_off or log lines)."""
+    sws = {x.strip() for x in (r.get('fix_off') or '').split(',') if x.strip()}
+    _, tlog = loggates.result_logs(rundir, r)
+    try:
+        text = open(tlog, errors='replace').read()
+    except OSError:
+        return sws
+    sws.update(FIX_OFF_RE.findall(text))
+    return sws
+
+
 def fix_off_runs(dirs, switch):
     """[(rundir, test, ok)] of recorded results whose test output switched `switch` off. A15: an INCONCLUSIVE result
     (the precondition did not happen; also one the streak rule made a FAIL) is neither half of a twin"""
-    needle = f'SPORE_FIX_OFF: {switch} off'
     out = []
     for rundir, data, r in loggates.recorded(dirs):
         if labverdict.was_inconclusive(r):
             continue
-        _, tlog = loggates.result_logs(rundir, r)
-        try:
-            text = open(tlog, errors='replace').read()
-        except OSError:
-            continue
-        if needle in text:
+        if switch in _switches_in_result(rundir, r):
             out.append((rundir, base_name(r['name']), bool(r.get('ok')) and not r.get('skipped')))
     return out
 
 
+def _all_fix_off_runs(dirs):
+    """{switch: [(rundir, test, ok)]} scanned in a single pass across all recorded lab results."""
+    by_sw = collections.defaultdict(list)
+    for rundir, _data, r in loggates.recorded(dirs):
+        if labverdict.was_inconclusive(r):
+            continue
+        sws = _switches_in_result(rundir, r)
+        if not sws:
+            continue
+        item = (rundir, base_name(r['name']), bool(r.get('ok')) and not r.get('skipped'))
+        for sw in sws:
+            by_sw[sw].append(item)
+    return by_sw
+
+
+def _suite_twins(suite_path):
+    """(script_by_test, twin_map): script_by_test[test] = 'coop_x.py', twin_map[(script, sw)] = {twin_names}."""
+    script_by_test = {}
+    twin_map = collections.defaultdict(set)
+    for line in open(suite_path, encoding='utf-8', errors='replace'):
+        m = ADD.match(line)
+        if not m:
+            continue
+        name = m.group(1)
+        code = line.split('#', 1)[0]
+        sm = SCRIPT_RE.search(code)
+        script = sm.group(1) if sm else ''
+        if script:
+            script_by_test[name] = script
+        if "'twin'" in code or '"twin"' in code:
+            for fm in TWIN_FIX_RE.finditer(code):
+                for sw in fm.group(1).split(','):
+                    sw = sw.strip()
+                    if sw and script:
+                        twin_map[(script, sw)].add(name)
+    return script_by_test, twin_map
+
+
 def fixcheck(suite_path, dirs):
-    """[(test, switch, line, fails, passes, verdict, evidence)] (runs of the claimed test only)"""
+    """[(test, switch, line, fails, passes, verdict, evidence)] (runs of the claimed test or its _off twin)"""
     rows = []
-    cache = {}
+    by_sw = _all_fix_off_runs(dirs)
+    script_by_test, twin_map = _suite_twins(suite_path)
     for test, sw, ln in claims(suite_path):
-        if sw not in cache:
-            cache[sw] = fix_off_runs(dirs, sw)
-        rs = [x for x in cache[sw] if x[1] == test]  # runs of the claimed test itself
+        script = script_by_test.get(test, '')
+        twins = twin_map.get((script, sw), set()) if script else set()
+        rs = [x for x in by_sw.get(sw, ())
+              if x[1] == test or x[1] == test + '_off' or x[1].startswith(test + '_off_') or x[1] in twins]
         fails = [x for x in rs if not x[2]]
         passes = [x for x in rs if x[2]]
         v = 'confirmed' if fails else 'CONTRADICTED' if passes else 'unverified'

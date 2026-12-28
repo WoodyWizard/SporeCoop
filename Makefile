@@ -59,10 +59,14 @@ $(B)/steam_api.dll: loader/loader.c loader/steam_api.def updater/pending.h $(B)/
 WINDRES := $(LLVM_MINGW)/bin/i686-w64-mingw32-windres
 COOP_VERSION = $(shell sed -n 's/^\#define COOP_VERSION "\(.*\)"/\1/p' mods/coop/coop.cpp)
 VER_NUM = $(shell echo "$(COOP_VERSION)" | awk -F. '{printf "%d,%d,%d,%d", $$1, $$2, $$3, $$4}')
+_VER_H_CUR := $(if $(wildcard $(B)/version.h),$(shell sed -n 's/^\#define SC_VER_STR "\(.*\)"/\1/p' "$(B)/version.h"),)
+ifneq ($(_VER_H_CUR),$(COOP_VERSION))
+.PHONY: $(B)/version.h
+endif
 $(B)/version.h: mods/coop/coop.cpp
 	@mkdir -p $(B)
 	@printf '#define SC_VER_NUM %s\n#define SC_VER_STR "%s"\n' "$(VER_NUM)" "$(COOP_VERSION)" > $@.tmp
-	@if cmp -s $@.tmp $@; then rm $@.tmp; touch $@; else mv $@.tmp $@; echo "version.h: $(COOP_VERSION) ($(VER_NUM))"; fi
+	@if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv -f $@.tmp $@; echo "version.h: $(COOP_VERSION) ($(VER_NUM))"; fi
 $(B)/obj/%_rc.o: %.rc installer/version.rc $(B)/version.h
 	@mkdir -p $(dir $@)
 	$(WINDRES) -i $< -o $@ -I$(B) -Iinstaller
@@ -86,19 +90,36 @@ $(B)/coop.dll: $(COOP_OBJ) $(B)/obj/mods/coop/coop_rc.o
 	$(CXX) $(LDDLL) -o $@ $^ -lws2_32 -luser32 -liphlpapi -lwinhttp -lshell32
 
 # SporeCoopSetup.exe: install / update / uninstall (installer/, updater/)
+SETUP_SRC := installer/setup.cpp installer/install.cpp updater/winupdate.cpp updater/pack.cpp updater/sha256.cpp
+SETUP_OBJ := $(patsubst %.cpp,$(B)/obj/setup/%.o,$(SETUP_SRC))
+SETUP_VERSION ?= $(COOP_VERSION)
+SETUP_VER_FILE := $(B)/obj/setup/.version
+_SETUP_VER_CUR := $(if $(wildcard $(SETUP_VER_FILE)),$(shell cat "$(SETUP_VER_FILE)"),)
+ifneq ($(_SETUP_VER_CUR),$(SETUP_VERSION))
+.PHONY: $(SETUP_VER_FILE)
+endif
+$(SETUP_VER_FILE):
+	@mkdir -p $(dir $@)
+	@printf '%s\n' '$(SETUP_VERSION)' > $@.tmp && mv -f $@.tmp $@
 setup: $(B)/SporeCoopSetup.exe
 $(B)/setup.ico: data/ui/coop_icon.png tools/make_ico.py
 	@mkdir -p $(B)
 	python3 tools/make_ico.py $< $@
 # the manifest's assemblyIdentity version is COOP_VERSION too (BUG-0784; it was 1.0.0.0)
 $(B)/setup.manifest: installer/setup.manifest $(B)/version.h
-	sed 's/name="SporeCoop.Setup" version="[0-9.]*"/name="SporeCoop.Setup" version="$(subst $(comma),.,$(VER_NUM))"/' $< > $@
-	grep -q 'version="$(subst $(comma),.,$(VER_NUM))"' $@
+	@mkdir -p $(B)
+	sed 's/name="SporeCoop.Setup" version="[0-9.]*"/name="SporeCoop.Setup" version="$(subst $(comma),.,$(VER_NUM))"/' $< > $@.tmp
+	grep -q 'version="$(subst $(comma),.,$(VER_NUM))"' $@.tmp
+	mv -f $@.tmp $@
 $(B)/obj/installer/setup_rc.o: installer/setup.rc installer/version.rc $(B)/setup.manifest $(B)/setup.ico $(B)/version.h
 	@mkdir -p $(dir $@)
 	$(WINDRES) -i installer/setup.rc -o $@ -I$(B) -Iinstaller
-$(B)/SporeCoopSetup.exe: installer/setup.cpp installer/install.cpp installer/install.h updater/winupdate.cpp updater/pack.cpp updater/sha256.cpp sdk/include/sc_crypto.hpp sdk/include/sc_winutf.hpp $(B)/obj/installer/setup_rc.o
-	$(CXX) $(CXXFLAGS) -DSETUP_VERSION='"$(COOP_VERSION)"' -municode -mwindows -static -o $@ $(filter-out %.h %.hpp,$^) \
+$(B)/obj/setup/%.o: %.cpp $(SETUP_VER_FILE)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -Isdk/include -DSETUP_VERSION='"$(SETUP_VERSION)"' -c $< -o $@ -MMD -MP
+$(B)/SporeCoopSetup.exe: $(SETUP_OBJ) $(B)/obj/installer/setup_rc.o
+	@mkdir -p $(B)
+	$(CXX) $(CXXFLAGS) -municode -mwindows -static -o $@ $^ \
 		-lwinhttp -lcomctl32 -lshell32 -lole32 -ladvapi32 -luser32 -lgdi32
 
 # The sanitizer builds need the compiler's runtimes: one probe (a stamp per HOSTCXX) says what is
@@ -112,7 +133,7 @@ endif
 SAN :=
 TSAN_RUN :=
 else
-SAN := -fsanitize=address,undefined
+SAN := -fsanitize=address,undefined -fno-sanitize-recover=undefined
 TSAN_RUN = $(if $(shell grep -s setarch $(SAN_STAMP)),setarch $(shell uname -m) -R )
 endif
 
@@ -151,11 +172,18 @@ HOST_ASAN    := $(B)/host/asan-ubsan
 HOST_TSAN    := $(B)/host/tsan
 HOST_UNIT_DIR := $(if $(filter 1,$(SKIP_SANITIZERS)),$(HOST_REGULAR),$(HOST_ASAN))
 HOSTCXX_VER  := $(shell $(HOSTCXX) --version 2>/dev/null | head -1)
-HOST_CFG_SIG := $(subst ','\'',$(HOSTCXX)|$(HOSTCXX_VER)|$(SAN))
+HOST_CFG_SIG_RAW := $(HOSTCXX)|$(HOSTCXX_VER)|$(SAN)
+HOST_CFG_SIG := $(subst ','\'',$(HOST_CFG_SIG_RAW))
 HOST_CFG_STAMP := $(HOST_UNIT_DIR)/.build_cfg
-ifeq ($(filter clean,$(MAKECMDGOALS)),)
-_HOST_CFG_SYNC := $(shell mkdir -p "$(HOST_UNIT_DIR)" && printf '%s\n' '$(HOST_CFG_SIG)' > "$(HOST_CFG_STAMP).tmp" && (cmp -s "$(HOST_CFG_STAMP).tmp" "$(HOST_CFG_STAMP)" 2>/dev/null && rm -f "$(HOST_CFG_STAMP).tmp" || mv "$(HOST_CFG_STAMP).tmp" "$(HOST_CFG_STAMP)"))
+_HOST_CFG_CUR := $(if $(wildcard $(HOST_CFG_STAMP)),$(shell cat "$(HOST_CFG_STAMP)"),)
+ifneq ($(filter clean,$(MAKECMDGOALS)),)
+.PHONY: $(HOST_CFG_STAMP)
+else ifneq ($(_HOST_CFG_CUR),$(HOST_CFG_SIG_RAW))
+.PHONY: $(HOST_CFG_STAMP)
 endif
+$(HOST_CFG_STAMP):
+	@mkdir -p $(dir $@)
+	@printf '%s\n' '$(HOST_CFG_SIG)' > $@.tmp && mv -f $@.tmp $@
 
 unit-net:
 	@mkdir -p $(HOST_REGULAR)
@@ -178,7 +206,7 @@ unit-verdict:
 
 unit-fuzz: sanitizer-probe
 	@mkdir -p $(HOST_ASAN)
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall -fsanitize=address,undefined -fno-omit-frame-pointer -Imods/coop -o $(HOST_ASAN)/fuzz_decoders mods/coop/net/*.cpp updater/pack.cpp updater/sha256.cpp tests/fuzz_decoders.cpp
+	$(HOSTCXX) -std=c++20 -O1 -g -Wall -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -Imods/coop -o $(HOST_ASAN)/fuzz_decoders mods/coop/net/*.cpp updater/pack.cpp updater/sha256.cpp tests/fuzz_decoders.cpp
 	ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 $(HOST_ASAN)/fuzz_decoders
 
 # Incremental, parallel C++ host unit tests: each binary compiles with -MMD -MP only when its sources/headers or
@@ -278,6 +306,8 @@ unit-symbols: $(B)/coop.dll $(B)/sporekit.dll $(B)/steam_api.dll
 	python3 tools/tests/triage_symbols_check.py $(B) $(LLVM_MINGW)
 
 # the same unit tests under AddressSanitizer: a freed object used later fails here (BUG-0029)
+# Positive and --nofix shards halt on UB via UBSAN_OPTIONS=halt_on_error=1; --old-dbbf intentionally
+# runs without halt_on_error so the pointer wrap reaches the OOB read and is reported by AddressSanitizer.
 test-asan: sanitizer-probe
 	@mkdir -p $(HOST_ASAN)
 	$(HOSTCXX) -std=c++20 -O1 -g -Wall -fsanitize=address,undefined -fno-omit-frame-pointer -Imods/coop -o $(HOST_ASAN)/net_tests_asan mods/coop/net/*.cpp updater/pack.cpp updater/sha256.cpp tests/net_tests.cpp
@@ -344,4 +374,4 @@ fuzz:
 toolchain-path:
 	@echo $(LLVM_MINGW)
 
--include $(KIT_OBJ:.o=.d) $(MH_OBJ:.o=.d) $(COOP_OBJ:.o=.d) $(UNIT_CPP_DEPS) $(HOST_UNIT_MULTI_OBJ:.o=.d) $(WIN_TEST_OBJ:.o=.d)
+-include $(KIT_OBJ:.o=.d) $(MH_OBJ:.o=.d) $(COOP_OBJ:.o=.d) $(SETUP_OBJ:.o=.d) $(UNIT_CPP_DEPS) $(HOST_UNIT_MULTI_OBJ:.o=.d) $(WIN_TEST_OBJ:.o=.d)

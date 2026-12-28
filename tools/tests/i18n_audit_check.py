@@ -706,14 +706,24 @@ def cmd_verify(baseline_path: str, list_dead: bool, list_live_fallbacks: bool) -
         expected = baseline.get(c.en)
         if expected is not None:
             if actual != expected:
-                diffs = [
-                    f"{LANG_NAMES[i]}: expected={expected[i]!r} got={actual[i]!r}"
-                    for i in range(5)
-                    if expected[i] != actual[i]
-                ]
-                failures.append(
-                    f"{c.rel_path}:{c.line} [{c.kind}] key {c.en!r} regressed: " + "; ".join(diffs)
+                upgraded_fallback = (
+                    c.en in kmap
+                    and expected[2] == c.en
+                    and expected[3] == c.en
+                    and expected[4] == c.en
+                    and actual[0] == expected[0]
+                    and actual[1] == expected[1]
+                    and all(bool(actual[i]) for i in range(2, 5))
                 )
+                if not upgraded_fallback:
+                    diffs = [
+                        f"{LANG_NAMES[i]}: expected={expected[i]!r} got={actual[i]!r}"
+                        for i in range(5)
+                        if expected[i] != actual[i]
+                    ]
+                    failures.append(
+                        f"{c.rel_path}:{c.line} [{c.kind}] key {c.en!r} regressed: " + "; ".join(diffs)
+                    )
         else:
             if c.en not in kmap and not c.ru_arg:
                 failures.append(
@@ -741,7 +751,14 @@ def cmd_verify(baseline_path: str, list_dead: bool, list_live_fallbacks: bool) -
                     f"indirect key {en!r} (referenced in {srcs}) regressed: " + "; ".join(diffs)
                 )
 
-    print_stats(kmap, calls, direct_keys, indirect_keys, literal_sources, list_dead, list_live_fallbacks)
+    _, live_fallback_2arg, _ = print_stats(
+        kmap, calls, direct_keys, indirect_keys, literal_sources, list_dead, list_live_fallbacks
+    )
+    for c in live_fallback_2arg:
+        failures.append(
+            f"{c.rel_path}:{c.line} [{c.kind}] key {c.en!r} is missing from kStrings[] "
+            "(live 2-arg RU fallback lacks HU/ES/ZH translations)"
+        )
 
     if warnings:
         print(f"WARN: {len(warnings)} warning(s):")

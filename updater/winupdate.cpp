@@ -239,7 +239,7 @@ static bool request_once(const std::string& url, bool follow, std::vector<uint8_
                         break;
                     }
                     size_t at = out->size();
-                    if (at + avail > max_bytes) {
+                    if (at > max_bytes || avail > max_bytes - at) {
                         ok = false;
                         err = "the download is too big";
                         break;
@@ -705,101 +705,156 @@ bool apply_pack(const std::wstring& root, const Pack& p, std::string& err, int* 
         }
         s.placed = true;
     }
-    if (!later.empty()) {
+    {
         std::wstring list = join_root(root, L"\\SporebinEP1\\mods\\sporecoop.pending");
-        std::wstring list_tmp = list + L".sporecoop-tmp";
-        std::vector<uint8_t> old;
-        HANDLE f = CreateFileW(list.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (f != INVALID_HANDLE_VALUE && !g_pending_whole_fix) { // keep entries of an earlier update (0.7.13: 4 KB)
-            char b[4096];
-            DWORD got = 0;
-            ReadFile(f, b, sizeof b, &got, nullptr);
-            CloseHandle(f);
-            old.assign(b, b + got);
-        } else if (f != INVALID_HANDLE_VALUE) {
-            LARGE_INTEGER size{};
-            if (GetFileSizeEx(f, &size) && size.QuadPart > 0 && size.QuadPart <= (1 << 20)) {
-                old.resize((size_t)size.QuadPart);
-                DWORD got = 0;
-                if (!ReadFile(f, old.data(), (DWORD)old.size(), &got, nullptr) || got != old.size()) {
-                    DWORD re = GetLastError();
-                    CloseHandle(f);
-                    SetLastError(re);
-                    err = why("cannot read", list);
-                    goto rollback;
-                }
+        auto norm_rel = [](std::string s) {
+            for (char& c : s) {
+                if (c == '\\')
+                    c = '/';
+                else if (c >= 'A' && c <= 'Z')
+                    c = (char)(c + ('a' - 'A'));
             }
-            CloseHandle(f);
-        }
-        if (g_pending_whole_fix) {
-            if (!old.empty() && old.back() != '\n')
-                old.push_back('\n');
-            auto lines = [](const std::string& t) { // the list's lines without their line ends
-                std::vector<std::string> v;
-                for (size_t i = 0; i < t.size();) {
-                    size_t e = t.find('\n', i);
-                    if (e == std::string::npos)
-                        e = t.size();
-                    std::string ln = t.substr(i, e - i);
-                    if (!ln.empty() && ln.back() == '\r')
-                        ln.pop_back();
-                    if (!ln.empty())
-                        v.push_back(ln);
-                    i = e + 1;
+            return s;
+        };
+        auto split_lines = [](const std::string& t) {
+            std::vector<std::string> v;
+            for (size_t i = 0; i < t.size();) {
+                size_t e = t.find('\n', i);
+                if (e == std::string::npos)
+                    e = t.size();
+                std::string ln = t.substr(i, e - i);
+                if (!ln.empty() && ln.back() == '\r')
+                    ln.pop_back();
+                if (!ln.empty())
+                    v.push_back(ln);
+                i = e + 1;
+            }
+            return v;
+        };
+        std::vector<std::string> placed_norm;
+        for (auto& s : steps)
+            if (s.placed && !s.deferred)
+                placed_norm.push_back(norm_rel(s.rel));
+        auto is_placed = [&](const std::string& ln) {
+            std::string n = norm_rel(ln);
+            return std::find(placed_norm.begin(), placed_norm.end(), n) != placed_norm.end();
+        };
+        bool list_exists = exists(list);
+        if (!later.empty() || (list_exists && !placed_norm.empty())) {
+            std::wstring list_tmp = list + L".sporecoop-tmp";
+            std::vector<uint8_t> old;
+            HANDLE f = CreateFileW(list.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (f != INVALID_HANDLE_VALUE && !g_pending_whole_fix && !later.empty()) { // keep entries of an earlier update (0.7.13: 4 KB)
+                char b[4096];
+                DWORD got = 0;
+                ReadFile(f, b, sizeof b, &got, nullptr);
+                CloseHandle(f);
+                old.assign(b, b + got);
+            } else if (f != INVALID_HANDLE_VALUE) {
+                LARGE_INTEGER size{};
+                if (GetFileSizeEx(f, &size) && size.QuadPart > 0 && size.QuadPart <= (1 << 20)) {
+                    old.resize((size_t)size.QuadPart);
+                    DWORD got = 0;
+                    if (!ReadFile(f, old.data(), (DWORD)old.size(), &got, nullptr) || got != old.size()) {
+                        DWORD re = GetLastError();
+                        CloseHandle(f);
+                        SetLastError(re);
+                        err = why("cannot read", list);
+                        goto rollback;
+                    }
                 }
-                return v;
-            };
-            std::vector<std::string> have = lines(std::string(old.begin(), old.end()));
-            for (auto& ln : lines(later))
-                if (std::find(have.begin(), have.end(), ln) == have.end()) { // a file deferred again: listed once
-                    have.push_back(ln);
-                    old.insert(old.end(), ln.begin(), ln.end());
-                    old.push_back('\n');
+                CloseHandle(f);
+            }
+            bool need_write_list = !later.empty();
+            bool delete_list = false;
+            if (g_pending_whole_fix || later.empty()) {
+                // INF-04: prune any files directly placed by this pack from sporecoop.pending so loader.c
+                // cannot later overwrite them with an older deferred .new file.
+                std::vector<std::string> orig_lines = split_lines(std::string(old.begin(), old.end()));
+                std::vector<std::string> kept;
+                kept.reserve(orig_lines.size());
+                bool pruned = false;
+                for (auto& ln : orig_lines) {
+                    if (is_placed(ln)) {
+                        pruned = true;
+                        continue;
+                    }
+                    kept.push_back(ln);
                 }
-        } else
-            old.insert(old.end(), later.begin(), later.end());
-        // BUG-1763: stage pending list atomically first, then promote deferred .sporecoop-tmp -> .new, then swap list
-        if (!write_all(list_tmp, old)) {
-            err = why("cannot write", list);
-            goto rollback;
-        }
-        for (auto& s : steps) {
-            if (!s.deferred)
-                continue;
-            // BUG-1792 (CORE-09): back up any pre-existing .new so rollback restores it instead of leaving mixed versions
-            if (exists(s.fresh)) {
-                s.fresh_old = s.fresh + L".sporecoop-old";
-                sc_clear_readonly(s.fresh_old.c_str());
+                for (auto& ln : split_lines(later))
+                    if (std::find(kept.begin(), kept.end(), ln) == kept.end()) // a file deferred again: listed once
+                        kept.push_back(ln);
+                if (!later.empty() || pruned) {
+                    old.clear();
+                    for (auto& ln : kept) {
+                        old.insert(old.end(), ln.begin(), ln.end());
+                        old.push_back('\n');
+                    }
+                    if (kept.empty()) {
+                        need_write_list = false;
+                        delete_list = list_exists;
+                    } else {
+                        need_write_list = true;
+                    }
+                }
+            } else {
+                old.insert(old.end(), later.begin(), later.end());
+            }
+            // BUG-1763: stage pending list atomically first, then promote deferred .sporecoop-tmp -> .new, then swap list
+            if (need_write_list && !write_all(list_tmp, old)) {
+                err = why("cannot write", list);
+                goto rollback;
+            }
+            for (auto& s : steps) {
+                if (!s.deferred)
+                    continue;
+                // BUG-1792 (CORE-09): back up any pre-existing .new so rollback restores it instead of leaving mixed versions
+                if (exists(s.fresh)) {
+                    s.fresh_old = s.fresh + L".sporecoop-old";
+                    sc_clear_readonly(s.fresh_old.c_str());
+                    sc_clear_readonly(s.fresh.c_str());
+                    if (!MoveFileExW(s.fresh.c_str(), s.fresh_old.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                        err = why("cannot back up", s.fresh);
+                        sc_clear_readonly(list_tmp.c_str());
+                        DeleteFileW(list_tmp.c_str());
+                        goto rollback;
+                    }
+                    s.had_old_fresh = true;
+                }
                 sc_clear_readonly(s.fresh.c_str());
-                if (!MoveFileExW(s.fresh.c_str(), s.fresh_old.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-                    err = why("cannot back up", s.fresh);
+                if (!MoveFileExW(s.staged.c_str(), s.fresh.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                    err = why("cannot stage", s.fresh);
                     sc_clear_readonly(list_tmp.c_str());
                     DeleteFileW(list_tmp.c_str());
                     goto rollback;
                 }
-                s.had_old_fresh = true;
+                s.promoted_fresh = true;
             }
+            if (need_write_list) {
+                sc_clear_readonly(list.c_str());
+                if (!MoveFileExW(list_tmp.c_str(), list.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                    err = why("cannot write", list);
+                    sc_clear_readonly(list_tmp.c_str());
+                    DeleteFileW(list_tmp.c_str());
+                    goto rollback;
+                }
+            } else if (delete_list) {
+                sc_clear_readonly(list.c_str());
+                DeleteFileW(list.c_str());
+            }
+            for (auto& s : steps) {
+                if (s.had_old_fresh) {
+                    sc_clear_readonly(s.fresh_old.c_str());
+                    DeleteFileW(s.fresh_old.c_str());
+                }
+            }
+        }
+    }
+    // INF-04: remove any stale <target>.new left behind by an earlier deferred update for files we placed directly.
+    for (auto& s : steps) {
+        if (s.placed && !s.deferred && exists(s.fresh)) {
             sc_clear_readonly(s.fresh.c_str());
-            if (!MoveFileExW(s.staged.c_str(), s.fresh.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-                err = why("cannot stage", s.fresh);
-                sc_clear_readonly(list_tmp.c_str());
-                DeleteFileW(list_tmp.c_str());
-                goto rollback;
-            }
-            s.promoted_fresh = true;
-        }
-        sc_clear_readonly(list.c_str());
-        if (!MoveFileExW(list_tmp.c_str(), list.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-            err = why("cannot write", list);
-            sc_clear_readonly(list_tmp.c_str());
-            DeleteFileW(list_tmp.c_str());
-            goto rollback;
-        }
-        for (auto& s : steps) {
-            if (s.had_old_fresh) {
-                sc_clear_readonly(s.fresh_old.c_str());
-                DeleteFileW(s.fresh_old.c_str());
-            }
+            DeleteFileW(s.fresh.c_str());
         }
     }
     sc_update_unlock(lock);

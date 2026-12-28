@@ -5,7 +5,9 @@
 set -uo pipefail
 cxx=$1 dir=$2 stamp=$3
 mkdir -p "$dir"
-src="$dir/sanitizer-probe.cpp"
+tmp=$(mktemp -d "$dir/sanitizer-probe.XXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+src="$tmp/sanitizer-probe.cpp"
 echo 'int main() { return 0; }' > "$src"
 fail() {
     echo "make test: $cxx cannot build/run $1 programs."
@@ -13,20 +15,20 @@ fail() {
     echo "  ThreadSanitizer \"unexpected memory mapping\": gcc < 14 / clang < 18 with vm.mmap_rnd_bits=32: sudo sysctl vm.mmap_rnd_bits=28"
     echo "  (a local machine may skip them on purpose: SKIP_SANITIZERS=1 make test; never in CI)"
     echo "--- the probe's output:"
-    cat "$dir/sanitizer-probe.log"
+    cat "$tmp/sanitizer-probe.log"
     exit 1
 }
-if ! { $cxx -fsanitize=address,undefined -o "$dir/sanitizer-probe-asan" "$src" && "$dir/sanitizer-probe-asan"; } \
-        > "$dir/sanitizer-probe.log" 2>&1; then
+if ! { $cxx -fsanitize=address,undefined -fno-sanitize-recover=undefined -o "$tmp/sanitizer-probe-asan" "$src" && "$tmp/sanitizer-probe-asan"; } \
+        > "$tmp/sanitizer-probe.log" 2>&1; then
     fail "AddressSanitizer"
 fi
-$cxx -fsanitize=thread -o "$dir/sanitizer-probe-tsan" "$src" > "$dir/sanitizer-probe.log" 2>&1 || fail "ThreadSanitizer"
-if "$dir/sanitizer-probe-tsan" >> "$dir/sanitizer-probe.log" 2>&1; then
-    echo tsan=plain > "$stamp"
-elif grep -q 'unexpected memory mapping' "$dir/sanitizer-probe.log" \
-        && setarch "$(uname -m)" -R "$dir/sanitizer-probe-tsan" >> "$dir/sanitizer-probe.log" 2>&1; then
+$cxx -fsanitize=thread -o "$tmp/sanitizer-probe-tsan" "$src" > "$tmp/sanitizer-probe.log" 2>&1 || fail "ThreadSanitizer"
+if "$tmp/sanitizer-probe-tsan" >> "$tmp/sanitizer-probe.log" 2>&1; then
+    echo tsan=plain > "$tmp/stamp" && mv -f "$tmp/stamp" "$stamp"
+elif grep -q 'unexpected memory mapping' "$tmp/sanitizer-probe.log" \
+        && setarch "$(uname -m)" -R "$tmp/sanitizer-probe-tsan" >> "$tmp/sanitizer-probe.log" 2>&1; then
     echo "make test: ThreadSanitizer runs only without address randomisation here: release_tsan under setarch -R"
-    echo tsan=setarch > "$stamp"
+    echo tsan=setarch > "$tmp/stamp" && mv -f "$tmp/stamp" "$stamp"
 else
     fail "ThreadSanitizer"
 fi

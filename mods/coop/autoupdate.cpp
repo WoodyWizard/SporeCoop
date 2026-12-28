@@ -6,7 +6,10 @@
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
+#include <cwchar>
+#include <exception>
 #include <mutex>
+#include <new>
 
 #include "../../updater/winupdate.h"
 #include "fixes.h"
@@ -116,34 +119,79 @@ static void set_final(State s, const std::string& err = {})
         Sleep((DWORD)g_test_end_delay_ms); // tests: the old window between the state and end_thread, widened
 }
 
+// INF-02: match SporeKit's unsafe_commands_allowed() (dev/lab mode or [sporekit] allow_unsafe_commands=1).
+static bool unsafe_commands_allowed()
+{
+    char env[16] = {0};
+    if (GetEnvironmentVariableA("SPOREKIT_INSTANCE", env, sizeof env) > 0 && env[0] != '\0')
+        return true;
+    const wchar_t* cmdline = GetCommandLineW();
+    if (cmdline && (wcsstr(cmdline, L"-sporekit-instance:") != nullptr ||
+                    wcsstr(cmdline, L"-sporekit-profile:") != nullptr))
+        return true;
+    return H && H->config_int(nullptr, "sporekit", "allow_unsafe_commands", 0) != 0;
+}
+
+static void set_final_oom(State s)
+{
+    std::lock_guard<std::mutex> l(g_mu);
+    g_state = s;
+    if (s == Failed)
+        g_err.assign("out of memory"); // <= 15 bytes: fits SSO without heap allocation
+    else
+        g_err.clear();
+    if (g_busy_fix)
+        g_busy = false;
+}
+
 // BUG-0241: ExitThread / FreeLibraryAndExitThread do not unwind the C++ stack: a thread function
 // that called end_thread() with its locals in scope leaked them (the whole decoded update pack, several
 // MB, at every Update / Try again). The work runs in a function of its own whose locals are destroyed
 // when it returns; the thread functions hold no objects and only call it and end_thread().
 static void check_work()
 {
-    upd::Release r;
-    std::string err, url;
-    {
-        std::lock_guard<std::mutex> l(g_mu);
-        url = g_url; // BUG-1765: local copy under g_mu avoids race/UAF with coop.update url
-    }
-    set(Checking);
-    if (!upd::latest_release(url, r, err, &g_unloaded)) {
-        if (!g_unloaded)
-            H->log(M, SK_INFO, "update check: %s", err.c_str());
-        set_final(Idle); // offline is normal: no message
-    } else {
-        State st;
+    try {
+        upd::Release r;
+        std::string err, url;
         {
             std::lock_guard<std::mutex> l(g_mu);
-            g_rel = r;
-            st = upd::compare_versions(r.version, g_version) > 0 && !r.pack_url.empty() ? Available : UpToDate;
-            if (!g_unloaded)
-                H->log(M, SK_INFO, "update check: latest %s, running %s%s", r.version.c_str(), g_version.c_str(),
-                       r.from_web ? " (from the release page: the GitHub API refused, BUG-0392)" : "");
+            url = g_url; // BUG-1765: local copy under g_mu avoids race/UAF with coop.update url
         }
-        set_final(st);
+        set(Checking);
+        if (!upd::latest_release(url, r, err, &g_unloaded)) {
+            if (!g_unloaded)
+                H->log(M, SK_INFO, "update check: %s", err.c_str());
+            set_final(Idle); // offline is normal: no message
+        } else {
+            State st;
+            {
+                std::lock_guard<std::mutex> l(g_mu);
+                g_rel = r;
+                st = upd::compare_versions(r.version, g_version) > 0 && !r.pack_url.empty() ? Available : UpToDate;
+                if (!g_unloaded)
+                    H->log(M, SK_INFO, "update check: latest %s, running %s%s", r.version.c_str(), g_version.c_str(),
+                           r.from_web ? " (from the release page: the GitHub API refused, BUG-0392)" : "");
+            }
+            set_final(st);
+        }
+    } catch (const std::bad_alloc&) {
+        if (!g_unloaded && H) {
+            try {
+                H->log(M, SK_WARN, "update check: out of memory");
+            } catch (...) {
+            }
+        }
+        set_final_oom(Idle);
+    } catch (const std::exception& e) {
+        if (!g_unloaded && H) {
+            try {
+                H->log(M, SK_WARN, "update check: exception: %s", e.what());
+            } catch (...) {
+            }
+        }
+        set_final_oom(Idle);
+    } catch (...) {
+        set_final_oom(Idle);
     }
 }
 
@@ -155,48 +203,68 @@ static DWORD WINAPI check_thread(void* self)
 
 static void apply_work()
 {
-    upd::Release r;
-    {
-        std::lock_guard<std::mutex> l(g_mu);
-        r = g_rel;
+    try {
+        upd::Release r;
+        {
+            std::lock_guard<std::mutex> l(g_mu);
+            r = g_rel;
+        }
+        if (g_busy_fix)
+            g_got = g_total = 0;
+        set(Downloading);
+        if (g_test_apply_delay_ms > 0)
+            Sleep((DWORD)g_test_apply_delay_ms); // tests: the line before the first progress callback
+        if (g_unloaded.load()) {
+            set_final(Failed, "cancelled");
+            return;
+        }
+        upd::Pack p;
+        std::string err;
+        bool ok = upd::download_pack(
+            r, p, err,
+            [](uint64_t got, uint64_t total) {
+                g_got = (uint32_t)got;
+                g_total = (uint32_t)total;
+            },
+            &g_unloaded);
+        if (ok && upd::compare_versions(p.version, g_version) <= 0) {
+            ok = false;
+            err = "the release pack is not newer";
+        }
+        if (g_unloaded.load()) { // BUG-1765: never swap game files after unload or shutdown
+            set_final(Failed, "cancelled");
+            return;
+        }
+        std::wstring root = game_root();
+        if (ok && root.empty()) {
+            ok = false;
+            err = "cannot find the game folder";
+        }
+        int later = 0;
+        if (ok)
+            ok = upd::apply_pack(root, p, err, &later); // files the game holds open: next start
+        if (!g_unloaded)
+            H->log(M, ok ? SK_INFO : SK_WARN, "update to %s: %s", r.version.c_str(), ok ? "installed" : err.c_str());
+        set_final(ok ? Ready : Failed, err);
+    } catch (const std::bad_alloc&) {
+        if (!g_unloaded && H) {
+            try {
+                H->log(M, SK_WARN, "update apply: out of memory");
+            } catch (...) {
+            }
+        }
+        set_final_oom(Failed);
+    } catch (const std::exception& e) {
+        if (!g_unloaded && H) {
+            try {
+                H->log(M, SK_WARN, "update apply: exception: %s", e.what());
+            } catch (...) {
+            }
+        }
+        set_final_oom(Failed);
+    } catch (...) {
+        set_final_oom(Failed);
     }
-    if (g_busy_fix)
-        g_got = g_total = 0;
-    set(Downloading);
-    if (g_test_apply_delay_ms > 0)
-        Sleep((DWORD)g_test_apply_delay_ms); // tests: the line before the first progress callback
-    if (g_unloaded.load()) {
-        set_final(Failed, "cancelled");
-        return;
-    }
-    upd::Pack p;
-    std::string err;
-    bool ok = upd::download_pack(
-        r, p, err,
-        [](uint64_t got, uint64_t total) {
-            g_got = (uint32_t)got;
-            g_total = (uint32_t)total;
-        },
-        &g_unloaded);
-    if (ok && upd::compare_versions(p.version, g_version) <= 0) {
-        ok = false;
-        err = "the release pack is not newer";
-    }
-    if (g_unloaded.load()) { // BUG-1765: never swap game files after unload or shutdown
-        set_final(Failed, "cancelled");
-        return;
-    }
-    std::wstring root = game_root();
-    if (ok && root.empty()) {
-        ok = false;
-        err = "cannot find the game folder";
-    }
-    int later = 0;
-    if (ok)
-        ok = upd::apply_pack(root, p, err, &later); // files the game holds open: next start
-    if (!g_unloaded)
-        H->log(M, ok ? SK_INFO : SK_WARN, "update to %s: %s", r.version.c_str(), ok ? "installed" : err.c_str());
-    set_final(ok ? Ready : Failed, err);
 }
 
 static DWORD WINAPI apply_thread(void* self)
@@ -324,6 +392,10 @@ void start_update()
 
 std::string command(const std::string& arg, const std::string& val)
 {
+    if (arg == "url" || arg == "testdelay" || arg == "applydelay" || arg == "check" || arg == "apply") {
+        if (!unsafe_commands_allowed())
+            return "coop.update " + arg + " is disabled outside dev/lab mode";
+    }
     if (arg == "url" && !val.empty()) { // tests (BUG-1015): a local release server
         std::lock_guard<std::mutex> l(g_mu);
         g_url = val;

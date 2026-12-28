@@ -137,10 +137,17 @@ static const char* h_kit_version() { return SK_VERSION; }
 static const char* h_build_name() { return build_name(); }
 static int h_diag_report(const char* reason, char* out, int cap)
 {
-    std::string p = diag_write_bundle(reason);
-    if (out && cap > 0)
-        snprintf(out, (size_t)cap, "%s", p.c_str());
-    return (int)p.size();
+    try {
+        std::string p = diag_write_bundle(reason);
+        if (out && cap > 0)
+            snprintf(out, (size_t)cap, "%s", p.c_str());
+        return (int)p.size();
+    } catch (...) {
+        if (out && cap > 0)
+            out[0] = '\0';
+        logf(&g_kit_mod, SK_ERROR, "diag_report failed (out of memory or exception)");
+        return 0;
+    }
 }
 static void h_diag_context(SkMod* mod, const char* (*fn)(void*), void* user) { diag_context(mod, fn, user); }
 static const char* h_last_problem() { return diag_last_problem(); }

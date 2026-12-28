@@ -289,6 +289,71 @@ static void test_pending_long()
     CHECK(lines == 100 && dll_lines == 1);       // coop.dll listed once
 }
 
+// INF-04: apply_pack must remove stale <target>.new files and prune directly placed targets from
+// sporecoop.pending so loader.c cannot silently downgrade them on next boot.
+static void test_apply_pack_prunes_stale_pending()
+{
+    printf("updater: apply_pack prunes stale .new and sporecoop.pending for placed files (INF-04)\n");
+    std::wstring g = fresh_dir(L"inf04_stale");
+    std::wstring dll = g + L"\\SporebinEP1\\mods\\coop.dll";
+    std::wstring pkg = g + L"\\Data\\SporeCoop.package";
+    std::wstring list = g + L"\\SporebinEP1\\mods\\sporecoop.pending";
+    put(g + L"\\SporebinEP1\\steam_api.dll", "the game's steam api");
+    put(dll, "V1");
+    put(pkg, "PKG1");
+
+    // Case 1: partial pack places coop.dll directly; unrelated Data/SporeCoop.package stays pending.
+    put(dll + L".new", "STALE_V15");
+    put(pkg + L".new", "KEEP_PKG15");
+    put(list, "SporebinEP1/mods/coop.dll\nData/SporeCoop.package\n");
+    upd::Pack p1;
+    p1.version = "2.0.0";
+    p1.files.push_back({"SporebinEP1/mods/coop.dll", 0, {'V', '2'}});
+    std::string err;
+    int pending = -1;
+    CHECK(upd::apply_pack(g, p1, err, &pending) && pending == 0);
+    CHECK(get(dll) == "V2");
+    CHECK(!exists(dll + L".new"));
+    CHECK(exists(pkg + L".new"));
+    CHECK(get(list) == "Data/SporeCoop.package\n");
+    upd::apply_pending(g); // simulates next launch loader.c::sc_apply_pending
+    CHECK(get(dll) == "V2"); // must NOT be downgraded to STALE_V15
+    CHECK(get(pkg) == "KEEP_PKG15");
+    CHECK(!exists(list));
+
+    // Case 2: full pack places every pending file directly (mixed case + backslash entry in pending list).
+    put(dll + L".new", "STALE_V25");
+    put(pkg + L".new", "STALE_PKG25");
+    put(list, "sporebinep1\\mods\\coop.dll\r\nDATA\\SporeCoop.package\r\n");
+    upd::Pack p2;
+    p2.version = "3.0.0";
+    p2.files.push_back({"SporebinEP1/mods/coop.dll", 0, {'V', '3'}});
+    p2.files.push_back({"Data/SporeCoop.package", 0, {'P', '3'}});
+    pending = -1;
+    CHECK(upd::apply_pack(g, p2, err, &pending) && pending == 0);
+    CHECK(get(dll) == "V3" && get(pkg) == "P3");
+    CHECK(!exists(dll + L".new") && !exists(pkg + L".new") && !exists(list));
+    upd::apply_pending(g);
+    CHECK(get(dll) == "V3" && get(pkg) == "P3");
+
+    // Case 3: mixed pack (coop.dll placed directly, package locked and deferred).
+    put(dll + L".new", "STALE_V35");
+    put(list, "SporebinEP1/mods/coop.dll\n");
+    HANDLE hold = CreateFileW(pkg.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(hold != INVALID_HANDLE_VALUE);
+    upd::Pack p3;
+    p3.version = "4.0.0";
+    p3.files.push_back({"SporebinEP1/mods/coop.dll", 0, {'V', '4'}});
+    p3.files.push_back({"Data/SporeCoop.package", 0, {'P', '4'}});
+    pending = -1;
+    CHECK(upd::apply_pack(g, p3, err, &pending) && pending == 1);
+    CloseHandle(hold);
+    CHECK(get(dll) == "V4" && !exists(dll + L".new"));
+    CHECK(exists(pkg + L".new") && get(list) == "Data/SporeCoop.package\n");
+    upd::apply_pending(g);
+    CHECK(get(dll) == "V4" && get(pkg) == "P4" && !exists(list));
+}
+
 // BUG-0035, BUG-0087, BUG-0105: where a received world goes and how it is written
 static std::vector<slotfs::File> world(const char* planet, const char* data)
 {
@@ -1176,14 +1241,41 @@ static void test_install_bat_backup()
     CHECK(code == 0);
     CHECK(orig == "the game's steam api");
     CHECK(get(bin + L"\\steam_api.dll").find("sporekit-loader") != std::string::npos);
-    // 3. a copy fails (steam_api.dll read-only, as a file the player may not write): no "installed", exit 1
+    // 3. a copy fails (sporekit.dll held open exclusively, as when Spore is running): no "installed", exit 1
     g = fake_game(L"kit25c"), bin = g + L"\\SporebinEP1";
     stage_zip(bin, "3");
-    SetFileAttributesW((bin + L"\\steam_api.dll").c_str(), FILE_ATTRIBUTE_READONLY);
+    put(bin + L"\\sporekit.dll", "locked sporekit");
+    HANDLE hold = CreateFileW((bin + L"\\sporekit.dll").c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                              OPEN_EXISTING, 0, nullptr);
+    CHECK(hold != INVALID_HANDLE_VALUE);
     code = run_bat_code(bin);
-    printf("  3. steam_api.dll read-only: exit %d, steam_api.dll '%s'\n", code, get(bin + L"\\steam_api.dll").substr(0, 30).c_str());
+    if (hold != INVALID_HANDLE_VALUE)
+        CloseHandle(hold);
+    printf("  3. sporekit.dll locked: exit %d, sporekit.dll '%s'\n", code,
+           get(bin + L"\\sporekit.dll").substr(0, 30).c_str());
     CHECK(code == 1);
-    SetFileAttributesW((bin + L"\\steam_api.dll").c_str(), FILE_ATTRIBUTE_NORMAL);
+    // 4. INF-10: read-only installed files + read-only pending/staging (.new including sporekit.ini.new) succeed
+    g = fake_game(L"inf10_ro"), bin = g + L"\\SporebinEP1";
+    stage_zip(bin, "4");
+    put(bin + L"\\sporekit.dll", "ro sporekit");
+    put(bin + L"\\mods\\coop.dll", "ro coop");
+    put(g + L"\\Data\\SporeCoop.package", "ro package");
+    put(bin + L"\\mods\\sporecoop.pending", "SporebinEP1/mods/coop.dll\n");
+    put(bin + L"\\mods\\sporekit.ini.new", "stale kit ini");
+    put(bin + L"\\steam_api.dll.new", "stale loader");
+    for (const std::wstring& p : {bin + L"\\steam_api.dll", bin + L"\\sporekit.dll", bin + L"\\mods\\coop.dll",
+                                  g + L"\\Data\\SporeCoop.package", bin + L"\\mods\\sporecoop.pending",
+                                  bin + L"\\mods\\sporekit.ini.new", bin + L"\\steam_api.dll.new"})
+        SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_READONLY);
+    code = run_bat_code(bin);
+    printf("  4. read-only files + stale .new (INF-10): exit %d\n", code);
+    CHECK(code == 0);
+    CHECK(get(bin + L"\\sporekit.dll") == "sporekit 4");
+    CHECK(get(bin + L"\\mods\\coop.dll") == "coop 4");
+    CHECK(get(g + L"\\Data\\SporeCoop.package") == "package 4");
+    CHECK(!exists(bin + L"\\mods\\sporecoop.pending"));
+    CHECK(!exists(bin + L"\\mods\\sporekit.ini.new"));
+    CHECK(!exists(bin + L"\\steam_api.dll.new"));
 }
 
 // ---------------- BUG-0391: a Spore folder without Galactic Adventures ----------------
@@ -2496,6 +2588,7 @@ int main(int argc, char** argv)
     test_update_lock();
     test_pending();
     test_pending_long();
+    test_apply_pack_prunes_stale_pending();
     test_slot_busy();
     test_slot_match();
     test_slot_write_fails();
