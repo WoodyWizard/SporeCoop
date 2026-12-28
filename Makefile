@@ -59,10 +59,14 @@ $(B)/steam_api.dll: loader/loader.c loader/steam_api.def updater/pending.h $(B)/
 WINDRES := $(LLVM_MINGW)/bin/i686-w64-mingw32-windres
 COOP_VERSION = $(shell sed -n 's/^\#define COOP_VERSION "\(.*\)"/\1/p' mods/coop/coop.cpp)
 VER_NUM = $(shell echo "$(COOP_VERSION)" | awk -F. '{printf "%d,%d,%d,%d", $$1, $$2, $$3, $$4}')
+_VER_H_CUR := $(if $(wildcard $(B)/version.h),$(shell sed -n 's/^\#define SC_VER_STR "\(.*\)"/\1/p' "$(B)/version.h"),)
+ifneq ($(_VER_H_CUR),$(COOP_VERSION))
+.PHONY: $(B)/version.h
+endif
 $(B)/version.h: mods/coop/coop.cpp
 	@mkdir -p $(B)
 	@printf '#define SC_VER_NUM %s\n#define SC_VER_STR "%s"\n' "$(VER_NUM)" "$(COOP_VERSION)" > $@.tmp
-	@if cmp -s $@.tmp $@; then rm $@.tmp; touch $@; else mv $@.tmp $@; echo "version.h: $(COOP_VERSION) ($(VER_NUM))"; fi
+	@if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv -f $@.tmp $@; echo "version.h: $(COOP_VERSION) ($(VER_NUM))"; fi
 $(B)/obj/%_rc.o: %.rc installer/version.rc $(B)/version.h
 	@mkdir -p $(dir $@)
 	$(WINDRES) -i $< -o $@ -I$(B) -Iinstaller
@@ -129,7 +133,7 @@ endif
 SAN :=
 TSAN_RUN :=
 else
-SAN := -fsanitize=address,undefined
+SAN := -fsanitize=address,undefined -fno-sanitize-recover=undefined
 TSAN_RUN = $(if $(shell grep -s setarch $(SAN_STAMP)),setarch $(shell uname -m) -R )
 endif
 
@@ -168,11 +172,18 @@ HOST_ASAN    := $(B)/host/asan-ubsan
 HOST_TSAN    := $(B)/host/tsan
 HOST_UNIT_DIR := $(if $(filter 1,$(SKIP_SANITIZERS)),$(HOST_REGULAR),$(HOST_ASAN))
 HOSTCXX_VER  := $(shell $(HOSTCXX) --version 2>/dev/null | head -1)
-HOST_CFG_SIG := $(subst ','\'',$(HOSTCXX)|$(HOSTCXX_VER)|$(SAN))
+HOST_CFG_SIG_RAW := $(HOSTCXX)|$(HOSTCXX_VER)|$(SAN)
+HOST_CFG_SIG := $(subst ','\'',$(HOST_CFG_SIG_RAW))
 HOST_CFG_STAMP := $(HOST_UNIT_DIR)/.build_cfg
-ifeq ($(filter clean,$(MAKECMDGOALS)),)
-_HOST_CFG_SYNC := $(shell mkdir -p "$(HOST_UNIT_DIR)" && printf '%s\n' '$(HOST_CFG_SIG)' > "$(HOST_CFG_STAMP).tmp" && (cmp -s "$(HOST_CFG_STAMP).tmp" "$(HOST_CFG_STAMP)" 2>/dev/null && rm -f "$(HOST_CFG_STAMP).tmp" || mv "$(HOST_CFG_STAMP).tmp" "$(HOST_CFG_STAMP)"))
+_HOST_CFG_CUR := $(if $(wildcard $(HOST_CFG_STAMP)),$(shell cat "$(HOST_CFG_STAMP)"),)
+ifneq ($(filter clean,$(MAKECMDGOALS)),)
+.PHONY: $(HOST_CFG_STAMP)
+else ifneq ($(_HOST_CFG_CUR),$(HOST_CFG_SIG_RAW))
+.PHONY: $(HOST_CFG_STAMP)
 endif
+$(HOST_CFG_STAMP):
+	@mkdir -p $(dir $@)
+	@printf '%s\n' '$(HOST_CFG_SIG)' > $@.tmp && mv -f $@.tmp $@
 
 unit-net:
 	@mkdir -p $(HOST_REGULAR)
@@ -195,7 +206,7 @@ unit-verdict:
 
 unit-fuzz: sanitizer-probe
 	@mkdir -p $(HOST_ASAN)
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall -fsanitize=address,undefined -fno-omit-frame-pointer -Imods/coop -o $(HOST_ASAN)/fuzz_decoders mods/coop/net/*.cpp updater/pack.cpp updater/sha256.cpp tests/fuzz_decoders.cpp
+	$(HOSTCXX) -std=c++20 -O1 -g -Wall -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -Imods/coop -o $(HOST_ASAN)/fuzz_decoders mods/coop/net/*.cpp updater/pack.cpp updater/sha256.cpp tests/fuzz_decoders.cpp
 	ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 $(HOST_ASAN)/fuzz_decoders
 
 # Incremental, parallel C++ host unit tests: each binary compiles with -MMD -MP only when its sources/headers or
@@ -297,7 +308,7 @@ unit-symbols: $(B)/coop.dll $(B)/sporekit.dll $(B)/steam_api.dll
 # the same unit tests under AddressSanitizer: a freed object used later fails here (BUG-0029)
 test-asan: sanitizer-probe
 	@mkdir -p $(HOST_ASAN)
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall -fsanitize=address,undefined -fno-omit-frame-pointer -Imods/coop -o $(HOST_ASAN)/net_tests_asan mods/coop/net/*.cpp updater/pack.cpp updater/sha256.cpp tests/net_tests.cpp
+	$(HOSTCXX) -std=c++20 -O1 -g -Wall -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -Imods/coop -o $(HOST_ASAN)/net_tests_asan mods/coop/net/*.cpp updater/pack.cpp updater/sha256.cpp tests/net_tests.cpp
 	ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 python3 tools/tests/shards.py $(NET_SHARDS) $(HOST_ASAN)/net_tests_asan
 	@# --nofix: every fix test runs to the end and fails (BUG-0214: it used to abort at test_dbbf_wrap); every shard
 	@# must reach its end, the FAILs counted over all of them
