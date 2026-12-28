@@ -1174,6 +1174,15 @@ static void test_own_captain_outfitter_and_restore_rules()
     elig = is_adopt_or_set_eligible(kGuestEdit, 0, true, kHostCap2, kHostCap2, true);
     CHECK(elig);
     CHECK(captain::own_step(true, elig, 10.0, kHostCap2, 0, kHostCap2, kGuestEdit) == Own::kSet);
+
+    // The adopted captain may be temporarily unavailable while its saved key is being resolved.
+    elig = is_adopt_or_set_eligible(0, kGuestEdit, true, kHostCap2, kHostCap2, true);
+    CHECK(elig);
+    CHECK(captain::own_step(true, elig, 11, kHostCap2, kGuestEdit, kHostCap2, 0) == Own::kNone);
+    CHECK(captain::own_step(true, elig, 11, 0, kGuestEdit, kHostCap2, 0) == Own::kNone);
+    CHECK(captain::own_step(true, elig, 11, kGuestEdit, kGuestEdit, kHostCap2, 0) == Own::kHold);
+    CHECK(captain::own_step(true, elig, 11, kGuestEdit + 1, kGuestEdit, kHostCap2, 0) == Own::kAdopt);
+    CHECK(captain::own_step(true, elig, 12, kHostCap2, kGuestEdit, kHostCap2, kGuestEdit) == Own::kSet);
 }
 
 int main()

@@ -240,12 +240,10 @@ inline Own own_step(bool fix, bool eligible, double in_world, uint32_t cur, uint
             return Own::kNone;
         return cur == want ? Own::kHold : Own::kSet;
     }
-    if (!want && cur == mine)
-        return Own::kHold;
     if (cur == mine)
         return Own::kHold;
     if (cur == orig || !cur)
-        return Own::kSet; // (put back: the game's own path set the world's again)
+        return want ? Own::kSet : Own::kNone; // Wait for the saved key before replacing the world captain.
     return Own::kAdopt;   // the game made a new captain for this player (an outfitter's result): it is its own
 }
 
