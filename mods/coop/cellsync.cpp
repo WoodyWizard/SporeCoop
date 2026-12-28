@@ -2983,56 +2983,60 @@ int remote_level_for(uint8_t id)
 
 // BUG-1469 / BUG-1771 (EARLY-02): restore Cell food total and optional spent DNA atomically inside food_in_step
 // right after o_AddFood so DNAForFood(food) matches the restored food when clamping spent (no 0-food clamp dupe).
+bool apply_food_in_step(int food, std::optional<int> spent, int plant)
+{
+    if (!in_cell() || !avatar())
+        return false;
+    uint8_t* s = S();
+    if (!s)
+        return false;
+    int cur_food = F<int32_t>(s, 0x1C);
+    int cur_plant = F<int32_t>(s, 0x20);
+    int clamped = std::clamp(food, 0, 1000);
+    int diff = clamped - cur_food;
+    int want_plant = 0;
+    if (plant >= 0) {
+        // BUG-1706 (CELL-09): exact saved plant count restores omnivore diet accurately on 0-food rejoin
+        want_plant = std::clamp(plant, 0, clamped);
+    } else {
+        bool herb_only = false;
+        if (uint8_t* av = avatar(); av && a_ModelData) {
+            auto* k = (uint32_t*)(av + kModelKey);
+            if (uint8_t* md = k[0] ? skg::cdecl_call<uint8_t*>(a_ModelData, k[0], k[1], k[2]) : nullptr)
+                herb_only = !md[0x1250] && md[0x1251];
+        }
+        want_plant = cell_logic::preserve_plant_food(cur_food, cur_plant, clamped, herb_only);
+    }
+    if (diff != 0) {
+        bool is_plant = want_plant != cur_plant;
+        {
+            callguard::Hold food_guard(g_food_guard);
+            o_AddFood(diff, is_plant); // BUG-1686: preserve diet axis instead of forcing meat (false)
+        }
+    }
+    F<int32_t>(s, 0x20) = std::clamp(want_plant, 0, std::max(0, F<int32_t>(s, 0x1C)));
+    // Pass 2C #6: clear stale Host post-1000 diet overflow counters (S+0x24 / S+0x28).
+    F<int32_t>(s, 0x24) = 0;
+    F<int32_t>(s, 0x28) = 0;
+    sync_mating_call_unlock(s);
+    // BUG-1903: a negative editor result is a refund, including -1. Only a missing value preserves local spent.
+    if (spent) {
+        int next = cell_logic::clamp_spent(*spent, dna_for_food_now(), g_fix_dna_nonneg);
+        if (next != *spent)
+            g_dna_clamped++;
+        F<int32_t>(s, 0x2C) = next;
+    }
+    if (diff != 0 || F<int32_t>(s, 0x20) != cur_plant || spent)
+        H->log(M, SK_INFO, "cell: own food set to %d plant=%d spent=%d (%+d, BUG-1469/BUG-1706/BUG-1771)",
+               F<int32_t>(s, 0x1C), F<int32_t>(s, 0x20), F<int32_t>(s, 0x2C), diff);
+    return true;
+}
+
 bool set_food_and_spent(int food, std::optional<int> spent, int plant)
 {
     if (!(in_cell() && S() && avatar()))
         return false;
-    food_in_step([food, spent, plant] {
-        if (!in_cell() || !avatar())
-            return;
-        uint8_t* s = S();
-        if (!s)
-            return;
-        int cur_food = F<int32_t>(s, 0x1C);
-        int cur_plant = F<int32_t>(s, 0x20);
-        int clamped = std::clamp(food, 0, 1000);
-        int diff = clamped - cur_food;
-        int want_plant = 0;
-        if (plant >= 0) {
-            // BUG-1706 (CELL-09): exact saved plant count restores omnivore diet accurately on 0-food rejoin
-            want_plant = std::clamp(plant, 0, clamped);
-        } else {
-            bool herb_only = false;
-            if (uint8_t* av = avatar(); av && a_ModelData) {
-                auto* k = (uint32_t*)(av + kModelKey);
-                if (uint8_t* md = k[0] ? skg::cdecl_call<uint8_t*>(a_ModelData, k[0], k[1], k[2]) : nullptr)
-                    herb_only = !md[0x1250] && md[0x1251];
-            }
-            want_plant = cell_logic::preserve_plant_food(cur_food, cur_plant, clamped, herb_only);
-        }
-        if (diff != 0) {
-            bool is_plant = want_plant != cur_plant;
-            {
-                callguard::Hold food_guard(g_food_guard);
-                o_AddFood(diff, is_plant); // BUG-1686: preserve diet axis instead of forcing meat (false)
-            }
-        }
-        F<int32_t>(s, 0x20) = std::clamp(want_plant, 0, std::max(0, F<int32_t>(s, 0x1C)));
-        // Pass 2C #6: clear stale Host post-1000 diet overflow counters (S+0x24 / S+0x28).
-        F<int32_t>(s, 0x24) = 0;
-        F<int32_t>(s, 0x28) = 0;
-        sync_mating_call_unlock(s);
-        // BUG-1903: a negative editor result is a refund, including -1. Only a missing value preserves local spent.
-        if (spent) {
-            int next = cell_logic::clamp_spent(*spent, dna_for_food_now(), g_fix_dna_nonneg);
-            if (next != *spent)
-                g_dna_clamped++;
-            F<int32_t>(s, 0x2C) = next;
-        }
-        if (diff != 0 || F<int32_t>(s, 0x20) != cur_plant || spent)
-            H->log(M, SK_INFO, "cell: own food set to %d plant=%d spent=%d (%+d, BUG-1469/BUG-1706/BUG-1771)",
-                   F<int32_t>(s, 0x1C), F<int32_t>(s, 0x20), F<int32_t>(s, 0x2C), diff);
-    });
+    food_in_step([food, spent, plant] { apply_food_in_step(food, spent, plant); });
     return true;
 }
 

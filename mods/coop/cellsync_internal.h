@@ -575,6 +575,8 @@ void SK_CDECL h_Swallow(uint8_t* eater, uint8_t* food, int type);
 extern AddFood_t o_AddFood;
 extern std::vector<std::pair<double, std::function<void()>>> g_food_q;
 void food_in_step(std::function<void()> f);
+// Only call from food_in_step. Returns true once food, diet and spend have been written.
+bool apply_food_in_step(int food, std::optional<int> spent, int plant);
 void food_drain(bool late_only);
 extern double g_test_food_hold_until; // tests (BUG-1431): coop.pool foodhold <secs>
 void SK_CDECL h_AddFood(int amount, bool plant);
