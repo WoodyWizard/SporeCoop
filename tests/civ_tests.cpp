@@ -7,6 +7,7 @@
 #include <set>
 #include <vector>
 
+#include "busy_model.h"
 #include "civ_logic.h"
 #include "civ_rivals_logic.h"
 #include "civ_wallet_logic.h"
@@ -746,6 +747,85 @@ static void test_move_while_host_edits_city()
     CHECK(held(true, 273)); // purchase
 }
 
+static void test_planner_purchase()
+{
+    busy_model::HeldPump held;
+    const auto& row = *busy_model::row_of(stage_epoch::index_of(stage_epoch::kCiv));
+    const uint8_t cmd[] = {2, 3, 0}; // CMD_BUY, city 3, land
+    int city;
+    current = {&city, 17, 0x018C43E8};
+    uint8_t owner = 2;
+    int spawns = 0, slots = 1;
+    float money = 200;
+    bool present = true;
+    auto host_buy = [&](void* target, int loco) {
+        CHECK(!present);
+        CHECK(target == &city && loco == 0);
+        if (slots > 0 && can_pay(money, 100)) {
+            spawns++;
+            slots--;
+            money -= 100;
+        }
+    };
+    VehicleBuys buys;
+    std::vector<void*> tasks;
+    auto post = [&](void* ticket) { tasks.push_back(ticket); };
+    auto run = [&](void* ticket) {
+        auto b = buys.take(ticket, 7);
+        if (b.city && b.allowed(owner))
+            host_buy(b.city.p, b.loco);
+    };
+    auto dispatch = [&](const net::HeldCommands::Cmd& c) {
+        net::Reader r(c.bytes.data(), c.bytes.size());
+        CHECK(r.u8() == 2);
+        uint8_t ci = r.u8(), loco = r.u8();
+        CHECK(ci == 3);
+        CHECK(buys.request({current, 7, c.from, loco}, post));
+    };
+    CHECK(held.hold(row, 2, cmd, sizeof cmd, 11, 1.0));
+    held.tick(row, false, 11, 2.0, dispatch);
+    CHECK(spawns == 0 && tasks.empty());
+    for (int t = 3; t <= 7; ++t)
+        held.tick(row, true, 11, t, dispatch);
+    CHECK(held.q.run == 1 && spawns == 0 && money == 200);
+    CHECK(tasks.size() == 1);
+    if (tasks.empty())
+        return;
+    present = false;
+    run(tasks.back());
+    run(tasks.back());
+    CHECK(spawns == 1 && money == 100 && slots == 0);
+
+    auto submit = [&] { CHECK(buys.request({current, 7, 2, 0}, post)); };
+    submit();
+    run(tasks.back()); // cap reached before execution
+    slots = 1;
+    submit();
+    money = 50;
+    run(tasks.back()); // budget spent in the meantime
+    money = 100;
+    submit();
+    ++current.serial;
+    run(tasks.back()); // same address, different city
+    submit();
+    owner = 3;
+    run(tasks.back());
+    owner = 2;
+    submit();
+    buys.forget(2);
+    run(tasks.back());
+    submit();
+    CHECK(!buys.take(tasks.back(), 8).city);
+    submit();
+    auto old = tasks.back();
+    buys.clear();
+    submit();
+    run(old);
+    CHECK(spawns == 1 && money == 100);
+    run(tasks.back());
+    CHECK(spawns == 2 && money == 0);
+}
+
 static void test_vehicle_retarget_after_planner()
 {
     for (uint8_t latest : {kCmdMove, kCmdOrder}) {
@@ -963,6 +1043,7 @@ int main()
     test_citizen_gestures();
     test_friendly_fire();
     test_move_while_host_edits_city();
+    test_planner_purchase();
     test_vehicle_retarget_after_planner();
     test_wp3_planner_turret_sell();
     test_space_planner_sync();

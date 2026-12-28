@@ -1818,6 +1818,65 @@ void ff_host_tick(double now)
     }
 }
 
+static civlogic::VehicleBuys g_vehicle_buys;
+LIFECYCLE_STATE("civ.vehicle_buys", lifecycle::kSession | lifecycle::kWorld, nullptr,
+                [] { g_vehicle_buys.clear(); }, [] { return g_vehicle_buys.pending.size(); });
+PLAYER_STATE("civ.vehicle_buys", [](uint8_t id) { g_vehicle_buys.forget(id); },
+             [](uint8_t id) -> size_t {
+                 return std::count_if(g_vehicle_buys.pending.begin(), g_vehicle_buys.pending.end(),
+                                      [id](const auto& p) { return p.second.from == id; });
+             });
+
+static void run_vehicle_buy(void* ticket)
+{
+    if (!active() || !is_host() || game::leaving_stage()) {
+        g_vehicle_buys.clear();
+        return;
+    }
+    const auto b = g_vehicle_buys.take(ticket, game::stage_epoch(modes::kCiv));
+    void* city = b.city.p;
+    const uint8_t from = b.from, loco = b.loco;
+    // City indices can move during host_tick. Check both the current claim and
+    // the native civilization in case a capture predates the next ownership pass.
+    if (!city || !net::is_player(*C.sess, from) || planner_open() || !b.allowed(owner_of_city(city)) ||
+        (civ_rivals::active() ? civ_rivals::player_of_pol(pol_of(city)) != from
+                              : F<void*>(city, kCityCiv) != player_civ())) {
+        g_n.cmds_rejected++;
+        return;
+    }
+    // host_buy checks current slots, reservations and buyer funds before spawning.
+    g_pending_owner = from;
+    void* v = host_buy(city, loco);
+    if (v) {
+        HvRef ex = hv_find(v);
+        if (ex && g_veh_lifetime_fix && ex.serial && game::object_serial(v) != ex.serial) {
+            hv_drop(ex.id);
+            ex = {};
+        }
+        if (!ex) {
+            uint16_t hid = hv_add(v, from); // BUG-0154 (this one could hand out 0)
+            if (hid) {
+                HvRef added = hv_by_id(hid);
+                g_hv_born[hid] = {v, added ? added.serial : game::object_serial(v), H->time_seconds()};
+            }
+        }
+    }
+    g_pending_owner = -1;
+    if (v)
+        own_designs_now(); // BUG-1274: the buyer's own design at once
+    if (!v) {
+        // the guest's button was enabled (its own count of vehicles may differ for a moment):
+        // tell that player why nothing comes
+        net::Writer nw;
+        nw.str8(std::string(i18n::tr("no vehicle: ")) + g_buy_fail);
+        C.sess->send_reliable_to(from, net::MSG_NOTICE, nw);
+        g_n.buys_refused++;
+        g_n.cmds_rejected++;
+        return;
+    }
+    g_n.cmds_done++;
+}
+
 void host_command(uint8_t from, net::Reader& r, net::HeldCommands* pending)
 {
     uint8_t kind = r.u8();
@@ -1984,34 +2043,11 @@ void host_command(uint8_t from, net::Reader& r, net::HeldCommands* pending)
         uint8_t co = city ? owner_of_city(city) : 0xFF;
         if (!r.ok() || !city || (co != from && co != kShared) || loco > 2)
             return reject();
-        g_pending_owner = from;
-        void* v = host_buy(city, loco);
-        if (v) {
-            HvRef ex = hv_find(v);
-            if (ex && g_veh_lifetime_fix && ex.serial && game::object_serial(v) != ex.serial) {
-                hv_drop(ex.id);
-                ex = {};
-            }
-            if (!ex) {
-                uint16_t hid = hv_add(v, from); // BUG-0154 (this one could hand out 0)
-                if (hid) {
-                    HvRef added = hv_by_id(hid);
-                    g_hv_born[hid] = {v, added ? added.serial : game::object_serial(v), H->time_seconds()};
-                }
-            }
-        }
-        g_pending_owner = -1;
-        if (v)
-            own_designs_now(); // BUG-1274: the buyer's own design at once
-        if (!v) {
-            // the guest's button was enabled (its own count of vehicles may differ for a moment):
-            // tell that player why nothing comes
-            net::Writer nw;
-            nw.str8(std::string(i18n::tr("no vehicle: ")) + g_buy_fail);
-            C.sess->send_reliable_to(from, net::MSG_NOTICE, nw);
-            g_n.buys_refused++;
+        if (!H->run_outside_frame ||
+            !g_vehicle_buys.request({game::live_ref(city, kCityNoun), game::stage_epoch(modes::kCiv), from, loco},
+                                    [](void* ticket) { H->run_outside_frame(run_vehicle_buy, ticket); }))
             return reject();
-        }
+        return;
     } else if (kind == CMD_BUILD) {
         uint8_t ci = r.u8();
         uint32_t noun = r.u32();
