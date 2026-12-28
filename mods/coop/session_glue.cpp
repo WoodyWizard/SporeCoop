@@ -40,6 +40,12 @@ struct LegacyDnaSync {
     }
 };
 
+static bool live_total_matches(const wire::dna::Total& msg, uint32_t world, uint32_t host_world)
+{
+    // The general world gate lets loads and editors through. They cannot identify a legacy total.
+    return msg.matches_world(world) && (msg.tail.has || (host_world && host_world == world));
+}
+
 static wire::dna::Total cache_away_total(wire::dna::Total msg, uint32_t host_world)
 {
     // Legacy packets omit the tail. Stamp the source only on the cached copy, leaving has/flags intact.
@@ -1549,7 +1555,8 @@ static void flush_guest_dna_task(void*)
         own_progress::active() || game::mode_id() != modes::kCreature ||
         game::stage_epoch(modes::kCreature) != req.epoch ||
         (req.world_epoch && game::world_epoch() != req.world_epoch) ||
-        (req.require_host_here && (!host_here() || !away_total_matches(req, g_world, guest_dna_host_world()))))
+        (req.require_host_here && !host_here()) ||
+        ((req.require_host_here || !req.tail.has) && !away_total_matches(req, g_world, guest_dna_host_world())))
         return;
     if (dna_route::host_total(false, g_wstate.host_away, game::avatar() != nullptr) != dna_route::Total::Apply)
         return;
@@ -1625,7 +1632,7 @@ static void queue_guest_dna(const wire::dna::Total& msg, bool require_host_here)
 static void handle_dna_message(net::Reader& r)
 {
     wire::dna::Total msg;
-    if (!msg.read(r) || !msg.matches_world(g_world))
+    if (!msg.read(r) || !live_total_matches(msg, g_world, guest_dna_host_world()))
         return;
     dna_pace_heard(msg.pace);
     // A live total supersedes any older total cached while elsewhere.
