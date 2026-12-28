@@ -988,6 +988,11 @@ static void downed_tick(uint8_t* a, double now, double dt)
 // the first int of the AI block chosen by difficulty, as IsDamageable 0xE52940 picks it); false when
 // the resource data cannot be read. One reader for kind_of, ai_type and the guest-bite gate.
 bool res_types(uint8_t* c, int* cell_type, int* ai_type) { return ref_types(c ? F<void*>(c, kRes) : nullptr, cell_type, ai_type); }
+const char* kind_of(uint8_t* c)
+{
+    int type, ai;
+    return res_types(c, &type, &ai) ? cell_logic::resource_kind(type, ai) : "?";
+}
 bool res_part_unlock(uint8_t* c, int* out_unlock)
 {
     void* ref = c ? F<void*>(c, kRes) : nullptr;

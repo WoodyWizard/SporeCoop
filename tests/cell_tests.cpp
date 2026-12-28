@@ -705,11 +705,23 @@ static void friendly_fire()
     CHECK(route_pvp_hit(true, false, 1, 2, false) == PvpRoute::Refuse);
 }
 
+static void resource_kinds()
+{
+    const char* names[] = {"other", "rock", "meat", "plant", "bubble", "poison", "part", "nanite"};
+    for (int type = 0; type < 8; ++type)
+        CHECK(!strcmp(resource_kind(type, 0), names[type]));
+    CHECK(!strcmp(resource_kind(2, 1), "creature"));
+    CHECK(!strcmp(resource_kind(2, -1), "creature"));
+    CHECK(!strcmp(resource_kind(3, 1), "plant"));
+    CHECK(!strcmp(resource_kind(8, 1), "other"));
+}
+
 int main(int argc, char** argv)
 {
     for (int i = 1; i < argc; i++)
         if (!strcmp(argv[i], "--old-trim"))
             g_meals_trim = false; // the 0.7.3.0 code: meals_old_host must fail
+    resource_kinds();
     slots();
     spawn_slot();
     player_spawn_slots();

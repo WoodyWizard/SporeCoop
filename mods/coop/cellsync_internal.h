@@ -498,6 +498,7 @@ void effect(uint8_t* c, const char* name);
 uint8_t* puppet_cell(int id);
 bool go_down(uint8_t* c);
 bool res_types(uint8_t* c, int* cell_type, int* ai_type);
+const char* kind_of(uint8_t* c);
 bool ref_types(void* ref, int* cell_type, int* ai_type);
 int ai_type(uint8_t* c);
 bool avatar_can_take_hit(uint8_t* a);
@@ -809,7 +810,6 @@ std::string rivals_status_line();
 std::string rivals_debug(const std::vector<std::string>& args);
 
 // cellsync_debug.cpp
-const char* kind_of(uint8_t* c);
 std::string see(int max);
 std::string prey_report(float r, int mode);
 std::string sap_report();
