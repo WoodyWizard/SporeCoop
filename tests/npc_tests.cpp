@@ -25,6 +25,9 @@
 #include "call_guard.h"
 #include "off_main.h"
 #include "npc_logic.h"
+#define NPC_GUEST_PACK_ONLY
+#include "npc.cpp"
+#undef NPC_GUEST_PACK_ONLY
 #include "npc_removals.h"
 #include "npc_proxy_rules.h"
 #include "max_hp_rule.h"
@@ -50,6 +53,41 @@ static game::LiveRef local_npc;
 bool game::alive(const game::LiveRef& r)
 {
     return r.p && r.p == local_npc.p && r.serial == local_npc.serial && r.noun == local_npc.noun;
+}
+
+static game::DestroyQueue pending_bodies;
+bool game::proxy_destroy_pending(void* body)
+{
+    auto* entry = pending_bodies.find(body, local_npc.serial);
+    return entry && entry->proxy;
+}
+
+static void test_deferred_pack_add()
+{
+    int body, other;
+    local_npc = {&body, 11, 0x18EB45Eu};
+    mirror::Registry<uint16_t> pack("guest.pack", [](const mirror::Ref& r) {
+        return game::alive({r.p, r.serial, r.noun});
+    });
+    std::map<uint16_t, uint8_t> owners{{7, 1}};
+    CHECK(pack.bind(7, {&body, 11, local_npc.noun}, true));
+    const npc::GuestPackAdd add{7, 1, local_npc};
+    CHECK(add.current(1, owners, pack, &body));
+    CHECK(!add.current(2, owners, pack, &body));
+    owners[7] = 2;
+    CHECK(!add.current(1, owners, pack, &body));
+    owners[7] = 1;
+    CHECK(!add.current(1, owners, pack, &other));
+    CHECK(pack.bind(7, {&body, 12, local_npc.noun}, true));
+    CHECK(!add.current(1, owners, pack, &body));
+    CHECK(pack.bind(7, {&body, 11, local_npc.noun}, true));
+    pending_bodies.entries[&body] = {local_npc, {}, true, true};
+    CHECK(!add.current(1, owners, pack, &body));
+    pack.erase(7); // MSG_NPC_DESPAWN after K_PACK, before the deferred Add
+    CHECK(game::alive(local_npc) && !add.current(1, owners, pack, nullptr));
+    pending_bodies.entries.clear();
+    CHECK(!add.current(1, owners, pack, &body));
+    local_npc = {};
 }
 
 static void test_proxy_spawn_pass()
@@ -1644,6 +1682,7 @@ int main(int argc, char** argv)
     test_pull_per_second();
     test_away_pack_retirement();
     test_npc_removals();
+    test_deferred_pack_add();
     test_proxy_spawn_pass();
     test_field_dispatch();
     test_hand_changes();
