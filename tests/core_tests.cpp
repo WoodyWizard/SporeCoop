@@ -2175,6 +2175,90 @@ int main()
             f = lifecycle::Fanout{};
         }
 
+        // NET-04: lifecycle::run_event purges stale queued needs_game kPlayerLeave(id) when kPlayerJoin(id)
+        // reuses the same slot (token rejoin / NAT replace / keepalive stall), preserving other slots.
+        {
+            static std::vector<std::string> s_events;
+            static bool s_slot_active[4];
+            s_events.clear();
+            for (bool& b : s_slot_active)
+                b = false;
+            auto& f = lifecycle::fanout();
+            f = lifecycle::Fanout{};
+            f.hooks.push_back({"civ_rivals.lifecycle", lifecycle::kPlayerLeave, -20,
+                               [](const lifecycle::Ctx& c) {
+                                   s_events.push_back("leave_civ:" + std::to_string(c.player));
+                                   if (c.player < 4)
+                                       s_slot_active[c.player] = false;
+                               },
+                               true});
+            f.hooks.push_back({"cocoon.player_leave", lifecycle::kPlayerLeave, 0,
+                               [](const lifecycle::Ctx& c) {
+                                   s_events.push_back("leave_cocoon:" + std::to_string(c.player));
+                               },
+                               true});
+            f.hooks.push_back({"npc.guest_rings_leave", lifecycle::kPlayerLeave, 0,
+                               [](const lifecycle::Ctx& c) {
+                                   s_events.push_back("leave_rings:" + std::to_string(c.player));
+                               },
+                               true});
+            f.hooks.push_back({"test.join_sync", lifecycle::kPlayerJoin, 0,
+                               [](const lifecycle::Ctx& c) {
+                                   s_events.push_back("join_sync:" + std::to_string(c.player));
+                                   if (c.player < 4)
+                                       s_slot_active[c.player] = true;
+                               },
+                               false});
+            f.hooks.push_back({"test.join_game", lifecycle::kPlayerJoin, 10,
+                               [](const lifecycle::Ctx& c) {
+                                   s_events.push_back("join_game:" + std::to_string(c.player));
+                               },
+                               true});
+
+            // Old occupant in slot 1 leaves and slot 2 leaves inside g_sess.update() (game_ok=false),
+            // then slot 1 immediately rejoins before lifecycle::pump_game() runs.
+            s_slot_active[1] = true;
+            s_slot_active[2] = true;
+            CHECK(lifecycle::fire_player(true, lifecycle::kPlayerLeave, 1));
+            CHECK(lifecycle::fire_player(true, lifecycle::kPlayerLeave, 2));
+            CHECK(f.game_queue.size() == 6);
+            CHECK(lifecycle::fire_player(true, lifecycle::kPlayerJoin, 1));
+            // 3 stale leave hooks for slot 1 purged; 3 leave hooks for slot 2 + 1 join_game for slot 1 remain
+            CHECK(f.game_queue.size() == 4);
+            lifecycle::pump_game();
+            CHECK(s_slot_active[1] == true);  // rejoined slot 1 NOT torn down by stale leave
+            CHECK(s_slot_active[2] == false); // unrelated slot 2 leave still ran cleanly
+            CHECK(std::find(s_events.begin(), s_events.end(), "leave_civ:1") == s_events.end());
+            CHECK(std::find(s_events.begin(), s_events.end(), "leave_cocoon:1") == s_events.end());
+            CHECK(std::find(s_events.begin(), s_events.end(), "leave_rings:1") == s_events.end());
+            CHECK(std::find(s_events.begin(), s_events.end(), "leave_civ:2") != s_events.end());
+            CHECK(std::find(s_events.begin(), s_events.end(), "join_sync:1") != s_events.end());
+            CHECK(std::find(s_events.begin(), s_events.end(), "join_game:1") != s_events.end());
+
+            // Symmetric: stale queued needs_game kPlayerJoin(3) is purged if slot 3 leaves before pump_game()
+            s_events.clear();
+            CHECK(lifecycle::fire_player(true, lifecycle::kPlayerJoin, 3));
+            CHECK(f.game_queue.size() == 1);
+            CHECK(lifecycle::fire_player(true, lifecycle::kPlayerLeave, 3));
+            CHECK(f.game_queue.size() == 3); // join_game:3 purged, 3 leave hooks for slot 3 remain
+            lifecycle::pump_game();
+            CHECK(std::find(s_events.begin(), s_events.end(), "join_game:3") == s_events.end());
+            CHECK(std::find(s_events.begin(), s_events.end(), "leave_civ:3") != s_events.end());
+
+            // game_ok=true join also purges any prior queued kPlayerLeave for the same slot
+            s_events.clear();
+            CHECK(lifecycle::fire_player(true, lifecycle::kPlayerLeave, 1));
+            lifecycle::Ctx j1;
+            j1.event = lifecycle::kPlayerJoin;
+            j1.player = 1;
+            lifecycle::fire(j1, true);
+            CHECK(f.game_queue.empty());
+            lifecycle::pump_game();
+            CHECK(std::find(s_events.begin(), s_events.end(), "leave_civ:1") == s_events.end());
+            CHECK(s_slot_active[1] == true);
+            f = lifecycle::Fanout{};
+        }
+
         // NET-27: ClientRoleSync double-click preserves pre-request cooldown & RoleTracker::total_held()
         {
             role_logic::ClientRoleSync crs;
