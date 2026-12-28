@@ -71,32 +71,48 @@ void add_beacon(const net::Vec3& p, const std::string& text, double seconds, uin
 
 // Phase events of the host. The species is shared: when the host comes back from an editor
 // (evolution inside a stage) or starts a new stage, every guest gets the new world at once.
-uint32_t g_last_stage = 0;  // last stage the local player played
-bool g_was_in_editor = false;
+using BlockingErrors_t = uint32_t*(SK_THISCALL*)(void*, uint32_t*, void*, void*, int);
+typedef void(SK_CDECL* CellToCreature_t)();
+typedef void(SK_CDECL* CellStageEnd_t)();
+typedef void(SK_CDECL* SelectUI_t)(void*, void*, void*, uint32_t, float);
+using SimMsg_t = int(SK_THISCALL*)(void*, uint32_t, void*);
+typedef bool(SK_THISCALL* StageMsg_t)(void*, uint32_t, void*);
+using Submit_t = bool(SK_CDECL*)(void*);
+
+static uint32_t g_last_stage = 0;  // last stage the local player played
+static bool g_was_in_editor = false;
 
 Vote g_vote;
 // BUG-0043: a vote ends with its stage, its world and its session (its action or editor request is
 // dropped, not run later on a freed civilization or in another save). `coop.fix core.vote_scope off`
 // restores the old behaviour (tests).
-bool g_vote_scope_fix = true;
+static bool g_vote_scope_fix = true;
 COOP_FIX_UNSAFE("core.vote_scope", "BUG-0043", g_vote_scope_fix, "core: a vote ends with its stage, world and session");
 // BUG-0234: a guest takes the editor id also from the message that ends a vote: a cancelled vote
 // (drop_vote) ends with 0 and opens no own editor; a passed one (finish_vote) ends with its id.
 // Off: the id only from "on" messages, every ended vote opened the guest's editor (0.7.3.0).
-bool g_vote_drop_editor_fix = true;
+static bool g_vote_drop_editor_fix = true;
 COOP_FIX("core.vote_drop_editor", "BUG-0234", g_vote_drop_editor_fix, "core: a cancelled vote opens no guest editor");
 // BUG-0234: a guest's own editor still due from a vote is forgotten when the session ends (it
 // opened offline after a Leave or a lost host)
-bool g_own_editor_end_fix = true;
+static bool g_own_editor_end_fix = true;
 COOP_FIX("core.own_editor_end", "BUG-0234", g_own_editor_end_fix, "core: a guest's pending own editor ends with the session");
-VoteStats g_vote_stats;
-bool g_vote_is_action_remote = false;
-bool g_vote_is_sw_remote = false;
+// BUG-0420: the host's evolution vote reached a guest that plays another world (MSG_VOTE was not world-gated): its vote
+// screen opened and, at the end, the evolution editor of the guest's own creature in its own world. Off: as 0.7.10.
+static bool g_vote_world_fix = true;
+COOP_FIX("core.vote_world", "BUG-0420", g_vote_world_fix, "core: a guest in another world gets no vote screen and no editor from the host's vote");
+static bool g_vote_reset_fix = true;
+COOP_FIX("core.vote_reset", "BUG-1960", g_vote_reset_fix, "core: clear guest Ready after a stage mode change");
+static bool g_vote_ready_fix = true;
+COOP_FIX("core.vote_ready", "BUG-1957", g_vote_ready_fix, "core: show the guest who asked for a superweapon as ready");
+static VoteStats g_vote_stats;
+static bool g_vote_is_action_remote = false;
+static bool g_vote_is_sw_remote = false;
 bool g_vote_bypass = false;
 CALL_GUARD("coop.vote_bypass", g_vote_bypass); // BUG-1047
-bool g_vote_opened_ui = false; // the vote opened the co-op window: it closes again afterwards
+static bool g_vote_opened_ui = false; // the vote opened the co-op window: it closes again afterwards
 double g_vote_last_send = 0;
-Submit_t o_Submit;
+static Submit_t o_Submit;
 void set_ready(bool on);
 
 std::function<void()> g_vote_action; // a vote for something else than an editor (a superweapon ...)
@@ -388,10 +404,17 @@ static bool peer_takes_arrival_editor(uint8_t id)
             return true;
     return false;
 }
-uint32_t g_offer_editor = 0;   // guest: the editor of the host's offer (0 = none)
-double g_offer_until = 0;
-bool g_offer_opened_ui = false;
-extern double g_own_editor_due_at, g_own_editor_due_first;
+static uint32_t g_offer_editor = 0;   // guest: the editor of the host's offer (0 = none)
+static double g_offer_until = 0;
+static bool g_offer_opened_ui = false;
+static double g_offer_received_at = 0.0; // BUG-2026: 0.5 s click-through guard after kVoteOffer arrival
+static uint32_t g_own_editor_due = 0;
+static double g_own_editor_due_at = 0;
+static double g_own_editor_due_first = 0; // (BUG-0404: the 90 s may be pushed by pauses, not past 300 s)
+static std::function<void()> g_vote_action_due;
+static bool g_cellswitch_after_quit;    // tests (coop.cellswitch quit): h_SimMsg calls the switch after the quit
+static void SK_CDECL h_CellToCreature();
+static void SK_CDECL h_CellStageEnd();
 void broadcast_offer(uint32_t editor, const std::string& text);
 void offer_end(const char* why);
 
@@ -501,8 +524,8 @@ void start_vote(void* req, const std::string& text)
     coop_ui::open_for_vote();
 }
 
-SelectUI_t o_SelectUI;
-void SK_CDECL h_SelectUI(void* sel, void* a2, void* a3, uint32_t a4, float a5)
+static SelectUI_t o_SelectUI;
+static void SK_CDECL h_SelectUI(void* sel, void* a2, void* a3, uint32_t a4, float a5)
 {
     uint32_t* flags = nullptr;
     void* obj = sel && !IsBadReadPtr(sel, 8) ? *(void**)((uint8_t*)sel + 4) : nullptr;
@@ -525,9 +548,9 @@ void SK_CDECL h_SelectUI(void* sel, void* a2, void* a3, uint32_t a4, float a5)
     }
 }
 
-StageMsg_t o_StageMsg;
-alignas(16) uint8_t g_blank_e84[0x1000];
-bool SK_THISCALL h_StageMsg(void* self, uint32_t id, void* msg)
+static StageMsg_t o_StageMsg;
+alignas(16) static uint8_t g_blank_e84[0x1000];
+static bool SK_THISCALL h_StageMsg(void* self, uint32_t id, void* msg)
 {
     void* patched[257];
     int n = 0;
@@ -573,15 +596,15 @@ bool SK_THISCALL h_StageMsg(void* self, uint32_t id, void* msg)
 // when it loads the creature, and "done" only shows the error and stays in the editor (cancel
 // works). In the own editor such parts are allowed: the bit is dropped from the blocking set
 // (docs/re/creations.md 7).
-bool g_own_editor = false; // the own editor was requested and the player has not left it yet
-bool g_own_editor_charge_due = false; // BUG-0466: the own editor opened; its result charges once
+static bool g_own_editor = false; // the own editor was requested and the player has not left it yet
+static bool g_own_editor_charge_due = false; // BUG-0466: the own editor opened; its result charges once
 static float g_own_editor_dna_before = -1.f; // BUG-1687 / vote.cpp: DNA at own-editor open so mid-editor gains are not charged
 static bool g_own_editor_entered = false;    // Audit #316 P2 #3: latch g_own_editor_dna_before at kEditor/kEdit entry
 // BUG-0811: a refused Submit cleared g_own_editor but left the price due (the next editor result without the evolution
 // tag was charged as the own editor's), and the session end reset neither (the next editor of a later session waived the
 // part-list error). The game's own Submit (0x5A92C0) always returns 1: only the mod's hook refuses (its test capture),
 // so this is hardening. `coop.fix creations.own_editor_flags off`: as 0.7.11.
-bool g_own_editor_flags_fix = true;
+static bool g_own_editor_flags_fix = true;
 COOP_FIX("creations.own_editor_flags", "BUG-0811", g_own_editor_flags_fix, "creature: a refused own editor request or the session end leaves no own-editor price or part waiver for a later editor");
 // BUG-1308 (lab 20261119-095414 tribe_own_outfitter, 20261119-104136 own_editor_drop): a guest's own Tribal Outfitter
 // (BUG-1272) and Civ outfitter (BUG-1275) open for its own creature, whose Creature Creator parts are not in the
@@ -590,8 +613,8 @@ COOP_FIX("creations.own_editor_flags", "BUG-0811", g_own_editor_flags_fix, "crea
 static bool g_own_outfit_parts_fix = true;
 COOP_FIX("editors.own_outfit_parts", "BUG-1308", g_own_outfit_parts_fix,
          "tribe, civ: a guest's own outfitter for its own creation closes with Done (its Creature Creator parts are allowed, as in its own Creature editor)");
-BlockingErrors_t o_BlockingErrors;
-uint32_t* SK_THISCALL h_BlockingErrors(void* ed, uint32_t* out, void* res, void* model, int flag)
+static BlockingErrors_t o_BlockingErrors;
+static uint32_t* SK_THISCALL h_BlockingErrors(void* ed, uint32_t* out, void* res, void* model, int flag)
 {
     uint32_t* r = o_BlockingErrors(ed, out, res, model, flag);
     bool outfit = !g_own_editor && g_own_outfit_parts_fix && (designs::own_outfitter_open() || civedit::own_outfit_open());
@@ -630,7 +653,7 @@ void* collected_parts()
 // own editor (its price is charged by BUG-0466; with the tag the creature game applies an evolution of the
 // world's species), the message 0x5D02A72 after Submit and the byte 0x1686AF0. Before (the switch off):
 // open_own_editor and coop.vote editor set only +0xC, the key and +0x94.
-bool g_editor_request_fix = true;
+static bool g_editor_request_fix = true;
 COOP_FIX("creations.editor_request", "BUG-0720", g_editor_request_fix, "creature: the editor requests the mod builds (a guest's own editor, the test commands) carry the fields of the game's own evolution request (flags, consequence traits)");
 // BUG-0756: the guest's own editor keeps the constructor's +0x39 = 1, +0x3B = 1, +0x3C = 0 (the edit-a-creation editor of
 // 0.7.10: its red cross and the Save New / Replace / Don't Save dialog); the game's evolution values (0, 0, 1) gave
@@ -765,7 +788,7 @@ unsigned game_busy()
 
 // An editor request that waits until the host's save for a world share is written (a save made
 // while the editor opens does not load again: world::save_game). One reference held.
-void* g_submit_later = nullptr;
+static void* g_submit_later = nullptr;
 double g_submit_held_at = 0;
 double g_editor_submitted_at = -100; // the last editor request that reached the game
 bool g_submit_queued = false;        // released, the outside-frame task has not submitted it yet
@@ -895,7 +918,7 @@ unsigned req_own_bits()
     }
     return own;
 }
-double g_editor_left_at = -100;  // the game came back from an editor into a stage
+static double g_editor_left_at = -100;  // the game came back from an editor into a stage
 busy::Wait g_submit_wait;        // the held request's wait at the busy gate
 bool g_submit_busy_told = false; // the held request's wait was logged
 bool g_submit_end_cine = false;  // the outside-frame submit ends the cinematic first
@@ -992,7 +1015,7 @@ static bool g_graduation_fix = true;
 COOP_FIX("tribe.graduation_save", "BUG-0849", g_graduation_fix, "tribe: no world share or share save between the City Hall editor and the Civilization stage");
 static unsigned g_graduation_refusals; // tests: share saves refused in the end of Tribe
 bool tribe_civ_editor(uint32_t id);
-uint32_t g_last_editor_req;
+static uint32_t g_last_editor_req;
 bool tribe_graduating()
 {
     return g_graduation_fix && game::mode_id() == modes::kTribe && (tribe::stage_end() || tribe_civ_editor(g_last_editor_req));
@@ -1026,9 +1049,9 @@ const char* save_blocker()
     return nullptr;
 }
 
-SimMsg_t o_SimMsg;
+static SimMsg_t o_SimMsg;
 double g_quit_delay_logged = 0;
-int SK_THISCALL h_SimMsg(void* self, uint32_t id, void* data)
+static int SK_THISCALL h_SimMsg(void* self, uint32_t id, void* data)
 {
     if (id == 0x4715068u && world::save_busy()) {
         uintptr_t get = H->sym("App::IMessageManager::Get");
@@ -1065,7 +1088,7 @@ int SK_THISCALL h_SimMsg(void* self, uint32_t id, void* data)
 void dna_spend_note(float d);
 CreatureGameMsg_t o_CreatureGameMsg;
 void* g_creature_game; // BUG-0720 tests: the creature game whose handler builds the evolution request
-bool SK_THISCALL h_CreatureGameMsg(void* self, uint32_t id, void* data)
+static bool SK_THISCALL h_CreatureGameMsg(void* self, uint32_t id, void* data)
 {
     g_creature_game = self;
     if (id == 0x30C11C7u && g_own_editor_charge_due && data && skg::readable(data, 0x48)) {
@@ -1143,8 +1166,8 @@ std::string tribe_end_line(bool set, uint32_t archetype)
              game::mode_id() == modes::kTribe && tribe::stage_end() ? 1 : 0, (int)tribe_graduating(), (int)g_vehicle_id_fix);
     return b;
 }
-bool g_editreq_capture;
-ReqImage g_editreq_game;
+static bool g_editreq_capture;
+static ReqImage g_editreq_game;
 ReqImage req_image(void* req)
 {
     ReqImage im;
@@ -1174,7 +1197,7 @@ static bool guest_plays_own_creation()
             return true;
     return false;
 }
-bool SK_CDECL h_Submit(void* req)
+static bool SK_CDECL h_Submit(void* req)
 {
     if (g_editreq_capture) { // tests: the game's own request, kept and not submitted
         g_editreq_game = req_image(req);
@@ -1491,8 +1514,8 @@ bool SK_CDECL h_Submit(void* req)
     return r;
 }
 
-CellToCreature_t o_CellToCreature;
-CellStageEnd_t o_CellStageEnd;
+static CellToCreature_t o_CellToCreature;
+static CellStageEnd_t o_CellStageEnd;
 bool g_switch_go = false; // the vote passed: the next call is the game's own switch
 // BUG-1269 (key-frame review: during the switch vote the host's screen was plain white behind the co-op window while
 // the guest still saw the Cell-end cinematic): History's check runs the Cell stage's end sequence
@@ -1703,10 +1726,9 @@ void own_progress_resume(bool at_end)
 // world.quit_no_switch off`: taken (0.7.16.1).
 static bool g_quit_switch_fix = true;
 COOP_FIX("world.quit_no_switch", "BUG-1436", g_quit_switch_fix, "cell: the game's own switch to Creature is not taken while the mod leaves Cell for the galaxy menu (the game entered Creature from the menu without a game and crashed)");
-unsigned g_quit_switch_dropped; // tests
-bool g_cellswitch_after_quit;    // tests (coop.cellswitch quit): h_SimMsg calls the switch after the quit
+static unsigned g_quit_switch_dropped; // tests
 
-void SK_CDECL h_CellToCreature()
+static void SK_CDECL h_CellToCreature()
 {
     parts::snapshot_cell_transition(); // Audit #316 #8: capture Cell parts_mask & leftover DNA before leaving Cell
     if (g_sess.connected() && cellsync::downed() && !g_switch_go) {
@@ -1735,7 +1757,7 @@ void SK_CDECL h_CellToCreature()
 }
 
 // BUG-1269: History's check (the end sequence); see above
-void SK_CDECL h_CellStageEnd()
+static void SK_CDECL h_CellStageEnd()
 {
     parts::snapshot_cell_transition(); // Audit #316 #8: capture Cell parts_mask & leftover DNA before leaving Cell
     if (g_sess.connected() && cellsync::downed() && !g_end_go && !g_switch_go) {
@@ -1764,7 +1786,6 @@ void SK_CDECL h_CellStageEnd()
 // BUG-0404 (the busy gate): an action vote's result (a superweapon ...) ran the moment the vote
 // ended, also during a cinematic, a pause or a load. It now waits at the gate (busy::kActionGate):
 // a pause as long as it lasts, the rest at most 60 s; it is dropped when the stage was left.
-std::function<void()> g_vote_action_due;
 busy::Wait g_vote_action_wait;
 bool g_vote_action_told = false;
 uint32_t g_vote_action_mode = 0;
@@ -2266,7 +2287,7 @@ void vote_tick(double now)
 // was stuck in it (coop_editor_desync.py, 2026-10-24, also with 5 s of waiting). The planet showed
 // 6-15 s after the avatar appeared (the screen stayed black before). It waits until the avatar has
 // played for 15 s and no cinematic or caption is up, at most 90 s.
-uint32_t g_own_editor_due = 0;
+// (g_own_editor_due, g_own_editor_due_at, g_own_editor_due_first defined above)
 // BUG-1240 (players' video: at Cell -> Creature one player had the Creature editor, the other a black screen, and both
 // played the same creature afterwards): the first Creature editor's vote (the landfall editor, BUG-0315's arrival vote)
 // ends when every guest arrived in the host's Creature world, or after 60 s. A guest whose way there was slow (the
@@ -2275,7 +2296,7 @@ uint32_t g_own_editor_due = 0;
 // (the host's creature) and then followed the host's evolved one (BUG-0508). On: the landfall editor's end keeps the
 // guest's own editor due while it is on its way (Cell, the galaxy menu, the load); its 90 s start when it arrives in
 // Creature (at most 300 s in all). Off: no own editor unless the guest is in Creature when the vote ends (0.7.15).
-bool g_own_editor_arrival_fix = true;
+static bool g_own_editor_arrival_fix = true;
 COOP_FIX("core.own_editor_arrival", "BUG-1240", g_own_editor_arrival_fix,
          "core: a guest still on its way to the host's Creature world when the first Creature editor's vote ends gets its own editor when it arrives");
 // BUG-1421 (audit CORE-2): a guest in the Creature stage whose avatar is not there yet (the landing, the stage's entry
@@ -2283,16 +2304,14 @@ COOP_FIX("core.own_editor_arrival", "BUG-1240", g_own_editor_arrival_fix,
 // wants the avatar, BUG-1240's wants a mode before Creature. The host does not wait for such a guest (BUG-1245's
 // "on its way"), so the vote ended right then and the guest lost its first own Creature editor. On: such a guest keeps
 // its own editor due as one on its way (it opens 15 s after the avatar is there, as BUG-1240's). Off: lost (0.7.16).
-bool g_own_editor_no_avatar_fix = true;
+static bool g_own_editor_no_avatar_fix = true;
 COOP_FIX("core.own_editor_no_avatar", "BUG-1421", g_own_editor_no_avatar_fix,
          "core: a guest in the Creature stage without its avatar yet when the first Creature editor's vote ends gets its own editor when the avatar is there");
-double g_vote_noavatar_until = 0; // tests (coop.vote noavatar <s>): a vote's end in that time sees no avatar here
-bool g_own_editor_arriving = false; // the due own editor waits for this guest's arrival in Creature
-unsigned g_own_editor_arrivals = 0; // tests (coop.vote): own editors kept for an arrival
-double g_own_editor_due_at = 0;
-double g_own_editor_due_first = 0; // (BUG-0404: the 90 s may be pushed by pauses, not past 300 s)
+static double g_vote_noavatar_until = 0; // tests (coop.vote noavatar <s>): a vote's end in that time sees no avatar here
+static bool g_own_editor_arriving = false; // the due own editor waits for this guest's arrival in Creature
+static unsigned g_own_editor_arrivals = 0; // tests (coop.vote): own editors kept for an arrival
 bool g_own_editor_queued = false;
-double g_own_editor_hold_until = 0; // tests (coop.vote hold <s>): the own editor waits until then
+static double g_own_editor_hold_until = 0; // tests (coop.vote hold <s>): the own editor waits until then
 void* g_settle_avatar = nullptr;
 double g_settle_since = 0;
 bool pause_ui_up();
@@ -2464,6 +2483,183 @@ void own_editor_tick(double now)
         },
         nullptr);
 }
+
+// ---- Stage E2: contained vote/editor hooks, message handler, session resets, and narrow accessors ----
+void vote_install_hooks()
+{
+    if (uintptr_t a = H->sym("Simulator::CreatureSelectionUI"))
+        H->hook_create(M, (void*)a, (void*)h_SelectUI, (void**)&o_SelectUI);
+    *(int32_t*)(g_blank_e84 + 0x32C) = -1;
+    if (uintptr_t a = H->sym("Simulator::CreatureStageEventHandler"))
+        H->hook_create(M, (void*)a, (void*)h_StageMsg, (void**)&o_StageMsg);
+    if (uintptr_t a = H->sym("Editors::EditorRequest::Submit"))
+        H->hook_create(M, (void*)a, (void*)h_Submit, (void**)&o_Submit);
+    if (uintptr_t a = H->sym("SporeCoop::CellStage_ToCreature")) // BUG-0315
+        H->hook_create(M, (void*)a, (void*)h_CellToCreature, (void**)&o_CellToCreature);
+    if (uintptr_t a = H->sym("SporeCoop::CellStage_End")) // BUG-1269
+        H->hook_create(M, (void*)a, (void*)h_CellStageEnd, (void**)&o_CellStageEnd);
+    if (uintptr_t a = H->sym("SporeCoop::CreatureGame_HandleMessage")) // BUG-0466
+        H->hook_create(M, (void*)a, (void*)h_CreatureGameMsg, (void**)&o_CreatureGameMsg);
+    if (uintptr_t a = H->sym("SporeCoop::Simulator_HandleMessage"))
+        H->hook_create(M, (void*)a, (void*)h_SimMsg, (void**)&o_SimMsg);
+    if (uintptr_t a = H->sym("Editors::cEditor::GetBlockingErrors"))
+        H->hook_create(M, (void*)a, (void*)h_BlockingErrors, (void**)&o_BlockingErrors);
+}
+
+uint32_t handle_vote_message(net::Reader& r)
+{
+    bool on = r.u8() != 0;
+    int left = r.u8();
+    std::string text = r.str8();
+    if (!r.ok())
+        return 0;
+    bool has_editor = r.left() >= 4;
+    uint32_t editor = has_editor ? r.u32() : 0;
+    uint8_t flags = r.left() >= 1 ? r.u8() : 0; // BUG-0516 (older hosts send none)
+    if (flags & kVoteOffer) { // the host evolves now: this guest may follow with its own editor
+        if (!editor || (g_vote_world_fix && guest_elsewhere()) || g_mode != modes::kCreature || !g_local ||
+            g_own_editor_due || host_creature_mode()) { // F5: the host evolves for everybody
+            trace::line("vote", "offer '%s' not taken: %s", text.c_str(),
+                        g_mode != modes::kCreature || !g_local ? "not playing the Creature stage" : "another world or an editor due");
+            return 0;
+        }
+        g_vote_stats.offers_got++;
+        g_offer_editor = editor;
+        g_offer_received_at = H->time_seconds();
+        g_offer_until = g_offer_received_at + (left > 0 ? left : kOfferSeconds);
+        coop_ui::vote_changed(); // BUG-2026: disarm stale Ready clicks when the button switches to Evolve now
+        trace::line("vote", "offer by the host: '%s' editor=%s", text.c_str(), trace::hex(editor).c_str());
+        feed(text);
+        if (!coop_ui::is_open()) {
+            g_offer_opened_ui = true;
+            coop_ui::open_for_vote();
+        }
+        g_lobby.dirty = true;
+        return 0;
+    }
+    // BUG-0420: a guest that plays another world of the host's stage takes no part in the host's vote
+    // (no vote screen, no evolution editor of the host's world); a vote it saw start here still ends
+    if (g_vote_world_fix && !g_vote.active && guest_elsewhere()) {
+        g_wstate.vote_elsewhere++;
+        if (on)
+            trace::line("vote", "by the host: '%s' not taken, this guest plays another world", text.c_str());
+        return 0;
+    }
+    bool started = on && !g_vote.active, ended = !on && g_vote.active;
+    if (on || (g_vote_drop_editor_fix && ended && has_editor))
+        g_vote.editor = editor; // a cancelled vote ends with 0 (BUG-0234)
+    // the evolution starts: everybody evolves its own creature in its own editor (own_editor_tick)
+    // F5 (BUG-0769): creature.mode host: no own editor, the host's evolution comes as the new species
+    // BUG-1421 (tests: coop.vote noavatar <s> makes this end see no avatar)
+    bool have_local = g_local && !(ended && H->time_seconds() < g_vote_noavatar_until);
+    // BUG-1421 (CORE-2): in Creature without the avatar yet (its landing): on its way too
+    bool landing = g_own_editor_no_avatar_fix && g_mode == modes::kCreature && !have_local;
+    if (ended && g_vote.editor && g_mode == modes::kCreature && have_local && !(g_vote_world_fix && guest_elsewhere()) &&
+        !host_creature_mode()) {
+        g_own_editor_due = g_vote.editor;
+        g_own_editor_due_at = g_own_editor_due_first = H->time_seconds();
+        g_own_editor_arriving = false;
+    } else if (ended && g_own_editor_arrival_fix && g_vote.editor == kEditorLandfall &&
+               (landing || (g_mode != modes::kCreature && g_mode != modes::kTribe && g_mode != modes::kCiv &&
+                            g_mode != modes::kSpace)) &&
+               !(g_vote_world_fix && guest_elsewhere()) && !host_creature_mode()) {
+        // BUG-1240: the first Creature editor's vote ended while this guest is still on its way to the host's
+        // Creature world (Cell, the galaxy menu, the load, BUG-1421: the landing without its avatar yet): its
+        // own editor opens when it has arrived
+        g_own_editor_due = g_vote.editor;
+        g_own_editor_due_at = g_own_editor_due_first = H->time_seconds();
+        g_own_editor_arriving = true;
+        g_own_editor_arrivals++;
+        LOG("own editor: the first Creature editor's vote ended before this guest arrived (%s%s): it opens after the arrival (BUG-1240)",
+            modes::mode_name(g_mode), landing ? ", no avatar yet, BUG-1421" : "");
+        feed(i18n::tr("Evolution: your own editor opens when you arrive in the Creature stage"));
+    }
+    const uint32_t ended_editor = (ended && g_vote.editor) ? g_vote.editor : 0u;
+    g_vote.active = on;
+    g_vote.round = on && r.left() >= 4 ? r.u32() : 0;
+    g_vote.left = left;
+    g_vote.text = text;
+    g_vote_is_action_remote = on && (flags & kVoteAction) != 0;
+    g_vote_is_sw_remote = on && (flags & kVoteSuperweapon) != 0;
+    if (started || ended)
+        trace::line("vote", "%s by the host: '%s' editor=%s%s", started ? "started" : "ended", text.c_str(),
+                    trace::hex(editor).c_str(),
+                    ended && g_own_editor_due ? ": the own editor opens when the stage has settled" : "");
+    // A one-shot reset accompanies the host's mode change. Periodic updates must preserve new clicks.
+    if (started || (g_vote_reset_fix && on && (flags & kVoteResetReady))) {
+        g_vote.sync_initial_ready = g_vote_ready_fix && g_vote_is_sw_remote;
+        g_lobby.set_ready(g_sess.my_id(), false);
+    }
+    if (started) {
+        g_vote_opened_ui = !coop_ui::is_open();
+        coop_ui::open_for_vote();
+    }
+    if (ended || (on && (flags & kVoteResetReady)))
+        coop_ui::vote_changed();
+    if (ended && g_vote_opened_ui) {
+        coop_ui::open(false);
+        g_vote_opened_ui = false;
+    }
+    return ended_editor;
+}
+
+void vote_session_end()
+{
+    if (g_vote_scope_fix)
+        drop_vote("the session ended");
+    vote_action_cancel(); // BUG-0404: a result still waiting at the busy gate or queued outside frame ends with its session
+}
+
+void vote_core_state_end()
+{
+    if (g_own_editor_flags_fix && !(game::mode_id() == modes::kEdit || game::mode_id() == modes::kEditor)) {
+        g_own_editor = false; // BUG-0811: (in an editor its result still comes, and charges, as in a game of one)
+        g_own_editor_charge_due = false;
+    }
+    if (g_own_editor_end_fix) {
+        g_own_editor_due = 0; // BUG-0234 (a task already queued reads it first and returns)
+        g_own_editor_arriving = false; // BUG-1240
+    }
+}
+
+void vote_on_editor_enter() { g_was_in_editor = true; }
+void vote_on_editor_leave()
+{
+    g_own_editor = false;
+    g_editor_left_at = H->time_seconds(); // BUG-0404: the evolution's cinematic starts now
+}
+bool vote_consume_was_in_editor()
+{
+    bool v = g_was_in_editor;
+    g_was_in_editor = false;
+    return v;
+}
+uint32_t vote_last_editor_req() { return g_last_editor_req; }
+void vote_clear_last_editor_req() { g_last_editor_req = 0; }
+uint32_t vote_last_stage() { return g_last_stage; }
+void vote_set_last_stage(uint32_t to) { g_last_stage = to; }
+bool vote_offer_click_guard(double now) { return now - g_offer_received_at < 0.5; }
+void vote_reset_offer_received() { g_offer_received_at = 0.0; }
+size_t vote_offer_received_held() { return g_offer_received_at != 0.0 ? 1u : 0u; }
+const VoteStats& vote_stats() { return g_vote_stats; }
+void set_own_keep_ctor(unsigned mask) { g_vote_stats.own_keep_ctor = mask; }
+bool own_editor_active() { return g_own_editor; }
+uint32_t own_editor_due() { return g_own_editor_due; }
+bool own_editor_arriving() { return g_own_editor_arriving; }
+unsigned own_editor_arrivals() { return g_own_editor_arrivals; }
+void set_own_editor_hold_until(double t) { g_own_editor_hold_until = t; }
+void set_vote_noavatar_until(double t) { g_vote_noavatar_until = t; }
+uint32_t offer_editor() { return g_offer_editor; }
+int offer_seconds_left(double now) { return g_offer_editor && !g_vote.active ? std::max(1, (int)(g_offer_until - now)) : 0; }
+bool has_vote_action_due() { return (bool)g_vote_action_due; }
+bool has_submit_later() { return g_submit_later != nullptr; }
+unsigned quit_switch_dropped() { return g_quit_switch_dropped; }
+void arm_cellswitch_after_quit() { g_cellswitch_after_quit = true; }
+void trigger_cell_to_creature() { h_CellToCreature(); }
+void editreq_capture_start() { g_editreq_game = {}; g_editreq_capture = true; }
+void editreq_capture_stop() { g_editreq_capture = false; }
+const ReqImage& editreq_captured() { return g_editreq_game; }
+bool editor_request_fix_enabled() { return g_editor_request_fix; }
 
 } // namespace coop_core
 

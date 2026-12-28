@@ -55,24 +55,35 @@ namespace coop_core {
 void dna_apply_own_wallet_gain(float raw, float bar_step); // defined in dna.cpp (BUG-1850, deferred outside Present)
 void dna_defer_host_add_raw(float delta);                  // defined in dna.cpp
 void dna_defer_host_set_delta(float delta, float cap);     // defined in dna.cpp
-void vote_action_cancel();                                 // defined in vote.cpp
 
 // BUG-0019: the world sent after an evolution was saved while the host's game played the
 // cinematic of the evolution (CRG_SpeciesMigrate, a caption waiting for OK): the creature in it is
 // still the hatchling (age 0) and the migration not started, and a guest's game that loads it never
 // grows up nor migrates. Such a share waits until the cinematic had 3 s to start and none plays (at
 // most 120 s). `coop.npc sharecine off`: at once, as before (tests).
-bool g_share_cine_fix = true;
+static bool g_share_cine_fix = true;
 COOP_FIX("npc.sharecine", "BUG-0019", g_share_cine_fix, "world: a share waits for the evolution cinematic to end");
+void set_share_cine_fix(bool on) { g_share_cine_fix = on; }
 double g_share_cine_since = 0;
-TransferState g_transfer;
+static TransferState g_transfer;
+const TransferState& transfer_stats() { return g_transfer; }
+void set_share_due_at(double t) { g_transfer.share_due_at = t; }
+static bool g_save_on_share = true; // host saves before sending the world, so guests get the current state
+bool save_on_share_enabled() { return g_save_on_share; }
+void set_save_on_share(bool on) { g_save_on_share = on; }
+// roles end with their player and session, the lobby table keeps them with their ids (BUG-0064,
+// BUG-0079); `coop.role fix 0` = the code before (tests)
+static bool g_role_fix = true;
+COOP_FIX("role.fix", "BUG-0064 BUG-0079", g_role_fix, "civ: roles end with their player and session (coop.role fix)");
+bool role_fix_enabled() { return g_role_fix; }
+void set_role_fix(bool on) { g_role_fix = on; }
+// BUG-0422: on a leave and a join every module registered in player_life.h forgets the id (ids are reused). Off: the
+// five modules of 0.7.10 only.
+static bool g_player_forget_fix = true;
+COOP_FIX("core.player_forget", "BUG-0422", g_player_forget_fix, "core: a player who joins under a departed player's id gets nothing of that player's state");
 static bool g_vote_round_fix = true;
 COOP_FIX("core.vote_round", "BUG-1975", g_vote_round_fix,
          "core: ignore a delayed Ready or veto for a different question");
-static bool g_vote_reset_fix = true;
-COOP_FIX("core.vote_reset", "BUG-1960", g_vote_reset_fix, "core: clear guest Ready after a stage mode change");
-static bool g_vote_ready_fix = true;
-COOP_FIX("core.vote_ready", "BUG-1957", g_vote_ready_fix, "core: show the guest who asked for a superweapon as ready");
 // BUG-0232: the cinematic wait counts per guest (Remote::cine_wait_since), restarted whenever the
 // guest is marked as needing the world, and the timers end with the session. Off: one global timer
 // reset only when a world goes out (0.7.3.0).
@@ -114,7 +125,9 @@ static bool g_evo_save_due = false;
 // the avatar's and whose key is the pre-editor one is set to the profile's, once, within 60 s after the
 // editor; then the host's save of BUG-0508 is not needed. Any role, also alone.
 void evo_key_tick(double now);
-bool g_evo_save_test_off = false; // tests (BUG-0517): the host's in-place save is not made
+static bool g_evo_save_test_off = false; // tests (BUG-0517): the host's in-place save is not made
+bool evo_save_test_off() { return g_evo_save_test_off; }
+void set_evo_save_test_off(bool on) { g_evo_save_test_off = on; }
 static int host_avatar_age()
 {
     void* av = game::mode_id() == modes::kCreature ? game::avatar() : nullptr;
@@ -170,8 +183,10 @@ bool evolve_own_text(uint32_t to)
 {
     if (to == modes::kCreature || to == modes::kCell)
         return !host_creature_mode() || rivals::active_in_mode(to);
-    if (to == modes::kEdit || to == modes::kEditor)
-        return !host_creature_mode() || (g_last_stage && rivals::active_in_mode(g_last_stage));
+    if (to == modes::kEdit || to == modes::kEditor) {
+        uint32_t ls = vote_last_stage();
+        return !host_creature_mode() || (ls && rivals::active_in_mode(ls));
+    }
     return rivals::active_in_mode(to);
 }
 
@@ -196,7 +211,8 @@ static bool cell_own_editor(uint32_t to)
 static bool g_space_load_follow_fix = true;
 COOP_FIX("space.load_follow", "BUG-0941", g_space_load_follow_fix,
          "space: guests follow the host into another Space save it loads");
-std::string g_space_key; // the host's Space save as last seen at a mode change
+static std::string g_space_key; // the host's Space save as last seen at a mode change
+const std::string& space_save_key() { return g_space_key; }
 
 void on_mode_change(uint32_t from, uint32_t to)
 {
@@ -206,33 +222,31 @@ void on_mode_change(uint32_t from, uint32_t to)
             g_space_key = k;
     }
     if (to == modes::kLoad || to == modes::kMenu || (stage_mode(to) && to != modes::kTribe))
-        g_last_editor_req = 0; // (BUG-0849: the end of Tribe is over; a Tribe game loaded later starts clean)
+        vote_clear_last_editor_req(); // (BUG-0849: the end of Tribe is over; a Tribe game loaded later starts clean)
     if (to == modes::kMenu && stage_mode(from) && g_sess.role() == net::Role::Host && !g_remotes.empty())
         feed(i18n::tr("The others play on alone until you load a game again (they get its world)"));
     bool editor = to == modes::kEdit || to == modes::kEditor;
     if (editor && stage_mode(from)) {
-        g_was_in_editor = true;
+        vote_on_editor_enter();
         // BUG-0508: what the evolution changes, as last seen in the stage (the avatar is gone by now)
         g_evo_key_before = from == modes::kCreature ? g_evo_seen_key : 0;
         g_evo_age_before = from == modes::kCreature ? g_evo_seen_age : -1;
         g_evo_migration_before = from == modes::kCreature ? g_evo_seen_mig : -1;
     }
     if (!editor && (from == modes::kEdit || from == modes::kEditor)) {
-        g_own_editor = false;
-        g_editor_left_at = H->time_seconds(); // BUG-0404: the evolution's cinematic starts now
+        vote_on_editor_leave();
     }
     if (!stage_mode(to))
         return;
     rivals::on_stage_change(from, to); // WP-R1 (BUG-0794): stage race / Space rivalry sync
-    bool new_stage = g_last_stage && to != g_last_stage;
-    bool evolved = g_was_in_editor && !new_stage;
-    g_was_in_editor = false;
+    uint32_t last = vote_last_stage();
+    bool new_stage = last && to != last;
+    bool evolved = vote_consume_was_in_editor() && !new_stage;
     if (evolved && to == modes::kCreature) { // BUG-0517: any role, also without a session
         g_transfer.evo_key_until = H->time_seconds() + 60.0;
         g_transfer.evo_key_done = false;
     }
-    uint32_t last = g_last_stage;
-    g_last_stage = to;
+    vote_set_last_stage(to);
     bool other_save = false; // BUG-0941
     if (to == modes::kSpace && from != modes::kEdit && from != modes::kEditor && from != modes::kScenario) {
         std::string k = world::current_game_key();
@@ -244,14 +258,15 @@ void on_mode_change(uint32_t from, uint32_t to)
         if (!k.empty())
             g_space_key = k;
     }
-    if (g_sess.role() != net::Role::Host || !g_share_world || g_remotes.empty() || !last)
+    if (g_sess.role() != net::Role::Host || !share_world_enabled() || g_remotes.empty() || !last)
         return;
     if (!new_stage && !evolved && !other_save)
         return;
     if (other_save)
         g_transfer.space_load_shares++;
+    uint32_t last_req = vote_last_editor_req();
     if (evolved && tribe_graduating()) { // BUG-0849: no evolution; the Civ stage comes next and is shared then
-        LOG("back from the editor %08X in the end of Tribe: no share (the Civilization stage is shared)", g_last_editor_req);
+        LOG("back from the editor %08X in the end of Tribe: no share (the Civilization stage is shared)", last_req);
         notice(g_name + i18n::tr(" made a design for the Civilization stage: it comes next"),
                -1);
         return;
@@ -273,11 +288,11 @@ void on_mode_change(uint32_t from, uint32_t to)
                -1);
         return;
     }
-    if (evolved && designs::outfit_texts(to, g_last_editor_req)) {
+    if (evolved && designs::outfit_texts(to, last_req)) {
         // BUG-2029: Tribal Outfitter applies outfits live in place via designs::outfit_sync; no world share/reload needed.
         const bool stage_rivals = rivals::active_in_mode(to);
         LOG("back from the Tribal Outfitter (%08X): skipping world share, outfit syncs live in place (BUG-2029)",
-            g_last_editor_req);
+            last_req);
         std::string msg = g_name + (stage_rivals ? i18n::tr(" made a new outfit for its tribe")
                                                  : i18n::tr(" made a new outfit for the tribe"));
         feed(msg);
@@ -297,7 +312,7 @@ void on_mode_change(uint32_t from, uint32_t to)
     if (new_stage && last == modes::kCreature && to == modes::kTribe)
         world::host_reload_after_share(); // BUG-0332: one ground for everybody (world.cpp)
     const bool stage_rivals = rivals::active_in_mode(to);
-    if (designs::outfit_texts(to, g_last_editor_req)) {
+    if (designs::outfit_texts(to, last_req)) {
         // BUG-1156, BUG-1691: designs.cpp already notifies guests when the outfit applies; keep host toast local and Rivals-aware
         std::string msg = g_name + (stage_rivals ? i18n::tr(" made a new outfit for its tribe")
                                                  : i18n::tr(" made a new outfit for the tribe"));
@@ -312,11 +327,11 @@ void on_mode_change(uint32_t from, uint32_t to)
                : other_save         ? g_name + i18n::tr(" loaded another game: everybody follows")
                : design_stage(to)   ? g_name + i18n::tr(" changed a design: everybody gets the new designs")
                // BUG-0588: the City Hall and vehicle editors of the end of Tribe are no evolution
-               : to == modes::kTribe && (tribe::stage_end() || tribe_civ_editor(g_last_editor_req))
+               : to == modes::kTribe && (tribe::stage_end() || tribe_civ_editor(last_req))
                    ? g_name + i18n::tr(" made a design for the Civilization stage: it comes next")
                // BUG-1258: in Cell/Creature own-species mode (and any Rivals stage) each player evolves its own
                // body: only creature.mode host (Together) gives everybody the host's new body
-               : evolve_own_text(to) ? g_name + (g_last_editor_req == kEditorLandfall
+               : evolve_own_text(to) ? g_name + (last_req == kEditorLandfall
                                                      ? i18n::tr(" made its creature: every player makes its own")
                                                      : to == modes::kCell
                                                            ? i18n::tr(" evolved its cell")
@@ -571,7 +586,7 @@ void copy_notice_tick()
 // stage (or its editor) for a few seconds, the host world is sent again and the guest loads it.
 void follow_phase(double now)
 {
-    if (g_sess.role() != net::Role::Host || !g_share_world || !g_adapter || g_adapter->own_worlds ||
+    if (g_sess.role() != net::Role::Host || !share_world_enabled() || !g_adapter || g_adapter->own_worlds ||
         !stage_mode(g_mode))
         return;
     uint64_t key = ((uint64_t)g_mode << 32) | modes::current_world();
@@ -823,7 +838,7 @@ void lobby_tick(double now)
             }
         }
     }
-    if (g_disc_on) {
+    if (disc_is_on()) {
         uint32_t t = net::now_ms();
         if (g_lan_fake_n && (int32_t)(t - g_lan_fake_until) < 0) // coop.lanfake (tests)
             for (int i = 0; i < g_lan_fake_n; i++) {
@@ -845,7 +860,7 @@ void lobby_tick(double now)
 // subset of the stage modules: after a Leave the Space mirror ships flew on with their own AI, the
 // tribe and civ tables and the creations of the others stayed, and a new session inherited the old
 // remotes.
-bool g_id_reuse_fix = true; // coop.fix core.id_reuse off: a joining player inherits an old entry of its id
+static bool g_id_reuse_fix = true; // coop.fix core.id_reuse off: a joining player inherits an old entry of its id
 COOP_FIX("core.id_reuse", "BUG-0076", g_id_reuse_fix, "core: a joining player does not inherit an old entry of its id");
 COOP_FIX("core.unique_names", "BUG-0141", g_sess.unique_names, "net: players with the same name get unique names");
 COOP_FIX("core.rejoin_name", "BUG-0209", g_sess.rejoin_by_name, "net: a rejoin after a crash replaces the silent entry of its name");
@@ -853,13 +868,17 @@ COOP_FIX("core.text_utf8", "BUG-0164", utf8::g_cut_fix, "net: texts are cut betw
 COOP_FIX("core.notify_text", "BUG-0129", notify_text::g_fix, "ui: notification lines wrap by characters, the panel kind is not guessed");
 // the Give recipient picked with ">" (civ); BUG-0234: cleared when its player leaves and at the
 // session end (it pointed at whoever got that id next)
-uint8_t g_give_pick = net::kNoGiveTarget;
+static uint8_t g_give_pick = net::kNoGiveTarget;
+uint8_t give_pick_get() { return g_give_pick; }
+void give_pick_set(uint8_t id) { g_give_pick = id; }
 bool g_give_pick_reset_fix = true;
 COOP_FIX("give.pick_reset", "BUG-0234", g_give_pick_reset_fix, "civ: the Give pick ends with its player and the session");
 // BUG-0770: the session settings of the host and the session report's round / question / upload end on every session
 // end (a Leave, a new host or join, the unload), not only when the network drops it (cb.disconnected)
 bool g_session_state_end_fix = true;
-bool g_settings_in = true; // not a lab switch: tests (coop.settingsin 0) drop the host's settings tables
+static bool g_settings_in = true; // not a lab switch: tests (coop.settingsin 0) drop the host's settings tables
+bool settings_in_enabled() { return g_settings_in; }
+void set_settings_in(bool on) { g_settings_in = on; }
 COOP_FIX("core.session_state_end", "BUG-0770", g_session_state_end_fix, "core: the host's settings table and the session report end with every session");
 
 // The session-end structure (BUG-0214, GitHub #148; docs/06-testing.md#testing-fix-registry):
@@ -891,11 +910,8 @@ static void remotes_end()
 // the vote and the puppet test holds
 static void vote_end()
 {
-    if (g_vote_scope_fix)
-        drop_vote("the session ended");
-    vote_action_cancel(); // BUG-0404: a result still waiting at the busy gate or queued outside frame ends with its session
-    g_puppet_hold = false; // tests (coop.puppet hold, BUG-0251)
-    g_puppet_hide_until = 0; // tests (coop.puppet respawn <s>, BUG-0453)
+    vote_session_end();
+    puppets_clear_test_holds();
 }
 static dna_own::Tail g_dna_pending_tail;
 static std::vector<dna_ledger::Part> g_dna_pending_parts;
@@ -908,12 +924,7 @@ static void core_state_end()
     g_dna_pending_tail = {};
     g_dna_pending_parts.clear();
     g_dna_pending_pace = 1;
-    if (g_host_away_fix) { // BUG-0085
-        g_wstate.host_away = false;
-        g_wstate.host_away_since = -1;
-        g_wstate.solo_dna = 0;
-        g_wstate.solo_mode = 0;
-    }
+    host_away_session_end();
     g_dna_owed = 0;
     g_dna_owed_world = 0;
     g_solo_await = 0; // BUG-0829
@@ -921,19 +932,12 @@ static void core_state_end()
     g_pace_carry.reset();
     g_dna_spend_owed = 0; // BUG-0466
     g_dna_spend_owed_world = 0; // BUG-1506
-    if (g_own_editor_flags_fix && !(game::mode_id() == modes::kEdit || game::mode_id() == modes::kEditor)) {
-        g_own_editor = false; // BUG-0811: (in an editor its result still comes, and charges, as in a game of one)
-        g_own_editor_charge_due = false;
-    }
     g_dna_out.clear();
     g_dna_notices.clear();
     g_dna_sent_to.clear(); // WP-D (the wallets stay: the host's world keeps them)
     g_own_heard = false;
-    g_state_mode_override = 0; // tests
-    if (g_own_editor_end_fix) {
-        g_own_editor_due = 0; // BUG-0234 (a task already queued reads it first and returns)
-        g_own_editor_arriving = false; // BUG-1240
-    }
+    clear_state_mode_override(); // tests
+    vote_core_state_end();
     if (g_give_pick_reset_fix)
         g_give_pick = net::kNoGiveTarget; // BUG-0234: a new session starts with no pick
     if (g_share_cine_each_fix) { // BUG-0232: no wait of an old session shortens a later one
@@ -1009,20 +1013,32 @@ bool spawn_pinned(void (*fn)(void*), void* arg)
 }
 
 // coop.slowdns (tests, BUG-0204): a name server that answers late
-std::atomic<int> g_slow_dns_ms{0};
-net::LookupFn g_real_lookup = nullptr;
+static std::atomic<int> g_slow_dns_ms{0};
+static net::LookupFn g_real_lookup = nullptr;
 
-bool slow_lookup(const std::string& host, uint32_t& ip)
+static bool slow_lookup(const std::string& host, uint32_t& ip)
 {
     if (int ms = g_slow_dns_ms.load())
         Sleep((DWORD)ms);
     return g_real_lookup(host, ip);
 }
 
+int set_slow_dns_ms(int ms)
+{
+    int clamped = std::clamp(ms, 0, 60000);
+    g_slow_dns_ms = clamped;
+    if (net::g_lookup != slow_lookup) {
+        g_real_lookup = net::g_lookup;
+        net::g_lookup = slow_lookup;
+    }
+    return clamped;
+}
+
 // BUG-0867: optional session password & persisted recent servers list ([recent] server0..server7 in coop.ini)
-bool g_recent_servers_fix = true;
+static bool g_recent_servers_fix = true;
 COOP_FIX("ui.recent_servers", "BUG-0867", g_recent_servers_fix,
          "ui: persist and show up to 8 recently joined server addresses in the Join step");
+bool recent_servers_enabled() { return g_recent_servers_fix; }
 static recent::List g_recent;
 static std::string g_joining_addr;
 
@@ -1294,7 +1310,7 @@ static void handle_world_transfer_on_join(const net::PlayerInfo& p, Remote& r)
 {
     bool own_worlds = g_adapter && g_adapter->own_worlds;
     bool playing = g_adapter && g_local && stage_mode(g_mode);
-    if (g_sess.role() != net::Role::Host || !g_share_world || own_worlds)
+    if (g_sess.role() != net::Role::Host || !share_world_enabled() || own_worlds)
         return;
     if (!playing) {
         // in menus or loading screens there is no world to send yet (the current save name
@@ -1618,7 +1634,7 @@ static void handle_dna_add_message(uint8_t from, net::Reader& r)
     // BUG-2014: require active Creature stage (or Creature editor/load while away) and sender in host's world.
     const bool creature_ok = (g_mode == modes::kCreature) ||
                              ((g_mode == modes::kEditor || g_mode == modes::kEdit || g_mode == modes::kLoad) &&
-                              g_last_stage == modes::kCreature);
+                              vote_last_stage() == modes::kCreature);
     if (!creature_ok || own_world::peer_elsewhere(from))
         return;
     auto add = dna_route::host_add(game::avatar() != nullptr, g_away_dna_fix);
@@ -1716,14 +1732,13 @@ static void handle_dna_add_message(uint8_t from, net::Reader& r)
 }
 
 static double g_world_time_slew_at = 0.0;
-static double g_offer_received_at = 0.0; // BUG-2026: 0.5 s click-through guard after kVoteOffer arrival
 LIFECYCLE_STATE(
     "core.session_glue_guards", lifecycle::kSession, nullptr,
     [] {
         g_world_time_slew_at = 0.0;
-        g_offer_received_at = 0.0;
+        vote_reset_offer_received();
     },
-    []() -> size_t { return (g_world_time_slew_at != 0.0 ? 1u : 0u) + (g_offer_received_at != 0.0 ? 1u : 0u); });
+    []() -> size_t { return (g_world_time_slew_at != 0.0 ? 1u : 0u) + vote_offer_received_held(); });
 
 static void handle_world_time_message(net::Reader& r)
 {
@@ -1763,105 +1778,6 @@ static void handle_world_time_message(net::Reader& r)
             }
         }
         game::set_time_of_day(q);
-    }
-}
-
-static void handle_vote_message(net::Reader& r)
-{
-    bool on = r.u8() != 0;
-    int left = r.u8();
-    std::string text = r.str8();
-    if (!r.ok())
-        return;
-    bool has_editor = r.left() >= 4;
-    uint32_t editor = has_editor ? r.u32() : 0;
-    uint8_t flags = r.left() >= 1 ? r.u8() : 0; // BUG-0516 (older hosts send none)
-    if (flags & kVoteOffer) { // the host evolves now: this guest may follow with its own editor
-        if (!editor || (g_vote_world_fix && guest_elsewhere()) || g_mode != modes::kCreature || !g_local ||
-            g_own_editor_due || host_creature_mode()) { // F5: the host evolves for everybody
-            trace::line("vote", "offer '%s' not taken: %s", text.c_str(),
-                        g_mode != modes::kCreature || !g_local ? "not playing the Creature stage" : "another world or an editor due");
-            return;
-        }
-        g_vote_stats.offers_got++;
-        g_offer_editor = editor;
-        g_offer_received_at = H->time_seconds();
-        g_offer_until = g_offer_received_at + (left > 0 ? left : kOfferSeconds);
-        coop_ui::vote_changed(); // BUG-2026: disarm stale Ready clicks when the button switches to Evolve now
-        trace::line("vote", "offer by the host: '%s' editor=%s", text.c_str(), trace::hex(editor).c_str());
-        feed(text);
-        if (!coop_ui::is_open()) {
-            g_offer_opened_ui = true;
-            coop_ui::open_for_vote();
-        }
-        g_lobby.dirty = true;
-        return;
-    }
-    // BUG-0420: a guest that plays another world of the host's stage takes no part in the host's vote
-    // (no vote screen, no evolution editor of the host's world); a vote it saw start here still ends
-    if (g_vote_world_fix && !g_vote.active && guest_elsewhere()) {
-        g_wstate.vote_elsewhere++;
-        if (on)
-            trace::line("vote", "by the host: '%s' not taken, this guest plays another world", text.c_str());
-        return;
-    }
-    bool started = on && !g_vote.active, ended = !on && g_vote.active;
-    if (on || (g_vote_drop_editor_fix && ended && has_editor))
-        g_vote.editor = editor; // a cancelled vote ends with 0 (BUG-0234)
-    // the evolution starts: everybody evolves its own creature in its own editor (own_editor_tick)
-    // F5 (BUG-0769): creature.mode host: no own editor, the host's evolution comes as the new species
-    // BUG-1421 (tests: coop.vote noavatar <s> makes this end see no avatar)
-    bool have_local = g_local && !(ended && H->time_seconds() < g_vote_noavatar_until);
-    // BUG-1421 (CORE-2): in Creature without the avatar yet (its landing): on its way too
-    bool landing = g_own_editor_no_avatar_fix && g_mode == modes::kCreature && !have_local;
-    if (ended && g_vote.editor && g_mode == modes::kCreature && have_local && !(g_vote_world_fix && guest_elsewhere()) &&
-        !host_creature_mode()) {
-        g_own_editor_due = g_vote.editor;
-        g_own_editor_due_at = g_own_editor_due_first = H->time_seconds();
-        g_own_editor_arriving = false;
-    } else if (ended && g_own_editor_arrival_fix && g_vote.editor == kEditorLandfall &&
-               (landing || (g_mode != modes::kCreature && g_mode != modes::kTribe && g_mode != modes::kCiv &&
-                            g_mode != modes::kSpace)) &&
-               !(g_vote_world_fix && guest_elsewhere()) && !host_creature_mode()) {
-        // BUG-1240: the first Creature editor's vote ended while this guest is still on its way to the host's
-        // Creature world (Cell, the galaxy menu, the load, BUG-1421: the landing without its avatar yet): its
-        // own editor opens when it has arrived
-        g_own_editor_due = g_vote.editor;
-        g_own_editor_due_at = g_own_editor_due_first = H->time_seconds();
-        g_own_editor_arriving = true;
-        g_own_editor_arrivals++;
-        LOG("own editor: the first Creature editor's vote ended before this guest arrived (%s%s): it opens after the arrival (BUG-1240)",
-            modes::mode_name(g_mode), landing ? ", no avatar yet, BUG-1421" : "");
-        feed(i18n::tr("Evolution: your own editor opens when you arrive in the Creature stage"));
-    }
-    if (ended && g_vote.editor) {
-        civ_arrival_vote(g_vote.editor, g_mode);     // WP-X1 (BUG-1276): the host's end-of-Tribe editors
-        civ_ship_editor_vote(g_vote.editor, g_mode); // BUG-1531: the host's Civ -> Space spaceship editor
-    }
-    g_vote.active = on;
-    g_vote.round = on && r.left() >= 4 ? r.u32() : 0;
-    g_vote.left = left;
-    g_vote.text = text;
-    g_vote_is_action_remote = on && (flags & kVoteAction) != 0;
-    g_vote_is_sw_remote = on && (flags & kVoteSuperweapon) != 0;
-    if (started || ended)
-        trace::line("vote", "%s by the host: '%s' editor=%s%s", started ? "started" : "ended", text.c_str(),
-                    trace::hex(editor).c_str(),
-                    ended && g_own_editor_due ? ": the own editor opens when the stage has settled" : "");
-    // A one-shot reset accompanies the host's mode change. Periodic updates must preserve new clicks.
-    if (started || (g_vote_reset_fix && on && (flags & kVoteResetReady))) {
-        g_vote.sync_initial_ready = g_vote_ready_fix && g_vote_is_sw_remote;
-        g_lobby.set_ready(g_sess.my_id(), false);
-    }
-    if (started) {
-        g_vote_opened_ui = !coop_ui::is_open();
-        coop_ui::open_for_vote();
-    }
-    if (ended || (on && (flags & kVoteResetReady)))
-        coop_ui::vote_changed();
-    if (ended && g_vote_opened_ui) {
-        coop_ui::open(false);
-        g_vote_opened_ui = false;
     }
 }
 
@@ -2058,7 +1974,12 @@ static void handle_custom_message(uint8_t type, uint8_t from, net::Reader& r)
     case net::Route::Dna:           handle_dna_message(r); return;
     case net::Route::DnaAdd:        handle_dna_add_message(from, r); return;
     case net::Route::WorldTime:     handle_world_time_message(r); return;
-    case net::Route::Vote:          handle_vote_message(r); return;
+    case net::Route::Vote:
+        if (uint32_t ended_editor = handle_vote_message(r)) {
+            civ_arrival_vote(ended_editor, g_mode);     // WP-X1 (BUG-1276): the host's end-of-Tribe editors
+            civ_ship_editor_vote(ended_editor, g_mode); // BUG-1531: the host's Civ -> Space spaceship editor
+        }
+        return;
     case net::Route::Notice:        handle_notice_message(from, r); return;
     case net::Route::Role:          handle_role_change(from, r); return;
     case net::Route::Ready:         handle_ready_message(from, r); return;
@@ -2372,10 +2293,10 @@ void set_role(uint8_t role)
 
 void set_ready(bool on)
 {
-    if (g_offer_editor && !g_vote.active && g_sess.role() == net::Role::Client) { // BUG-0516: "Evolve now"
+    if (offer_editor() && !g_vote.active && g_sess.role() == net::Role::Client) { // BUG-0516: "Evolve now"
         if (!on)
             return; // BUG-2026: never open editor when un-readying
-        if (H && H->time_seconds() - g_offer_received_at < 0.5)
+        if (H && vote_offer_click_guard(H->time_seconds()))
             return; // BUG-2026: 0.5 s guard after kVoteOffer arrival against accidental click-through
         offer_take();
         return;
