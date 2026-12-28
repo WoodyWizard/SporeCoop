@@ -36,6 +36,114 @@ bool game::alive(const game::LiveRef& r)
     return r.p && r.p == live_bundle.p && r.serial == live_bundle.serial && r.noun == live_bundle.noun;
 }
 
+static void deferred_consequence()
+{
+    using Task = void (*)(void*);
+    static std::vector<std::pair<Task, void*>> tasks;
+    static ConsequenceQueue queue;
+    static ConsequenceTarget current;
+    static int leaders, casts;
+    int tribe;
+    const ConsequenceTarget original{live_bundle = {&tribe, 7, 0x18C6D19}, 2, true, "key-1"};
+    auto request = [&] {
+        current = original;
+        CHECK(queue.request(1, kConsAbilityFireworks, current,
+                            [](Task f, void* p) { tasks.emplace_back(f, p); },
+                            [](void* p) {
+                                queue.drain(p, [](uint8_t from) {
+                                    CHECK(from == 1);
+                                    return current;
+                                }, [](uint8_t, int type, const auto& target) {
+                                    CHECK(type == kConsAbilityFireworks && game::alive(target.tribe));
+                                    ++leaders; // the missing chief's staff attachment
+                                    ++casts;
+                                });
+                            }));
+    };
+    auto drain = [] {
+        for (auto [f, p] : std::exchange(tasks, {}))
+            f(p);
+    };
+    request();
+    CHECK(leaders == 0 && casts == 0 && tasks.size() == 1);
+    drain();
+    CHECK(leaders == 1 && casts == 1);
+    request();
+    ++current.epoch;
+    drain();
+    request();
+    ++current.tribe.serial;
+    drain();
+    request();
+    current.player = "another-guest";
+    drain();
+    request();
+    current = {}; // no longer connected / no tribe
+    drain();
+    request();
+    current.rivals = false;
+    drain();
+    request();
+    queue.forget(1);
+    drain();
+    CHECK(leaders == 1 && casts == 1);
+    request();
+    queue.clear();
+    request();
+    drain();
+    CHECK(leaders == 2 && casts == 2 && queue.size() == 0);
+    live_bundle = {};
+}
+
+static void deferred_hand_refresh()
+{
+    using Task = void (*)(void*);
+    static std::vector<std::pair<Task, void*>> tasks;
+    static HandQueue hands;
+    static HandState state{17, 2, 1, 4};
+    static double now = 11.9;
+    static float scale;
+    static int restarts;
+    int member;
+    live_bundle = {&member, 1, 0x18EB4B7};
+    auto request = [](HandOp op) {
+        hands.request({live_bundle, 1, state, op, 17, 2, 33, 10.0},
+                      [](Task f, void* p) { tasks.emplace_back(f, p); },
+                      [](void* p) {
+                          hands.drain(p, 1, [](void*, HandState& current) {
+                              current = state;
+                              return true;
+                          }, [](const HandChange& change) {
+                              if (change.op == HandOp::Repair) {
+                                  repair_hand(change, [](void*, int) { scale = 1.3f; },
+                                              [](uint16_t id, const auto& ref) {
+                                                  CHECK(id == 2 && game::alive(ref) && scale == 1.3f);
+                                                  scale = 2.f;
+                                              });
+                              } else if (retry_still_due(change, true, true, true, false, now, 10.2, 0, true)) {
+                                  ++restarts;
+                              }
+                          });
+                      });
+    };
+    auto drain = [] {
+        for (auto [f, p] : std::exchange(tasks, {}))
+            f(p);
+    };
+    request(HandOp::Restart);
+    drain();
+    CHECK(restarts == 1);
+    request(HandOp::Restart);
+    now = 12.1; // same item, track and animation but past the two second window
+    drain();
+    CHECK(restarts == 1);
+    request(HandOp::Repair);
+    CHECK(scale == 0.f);
+    drain();
+    CHECK(scale == 2.f); // no further host packet or field tick
+    live_bundle = {};
+}
+
 static int carrier_slot;
 static uint32_t carrier_noun = 0x018EB4B7;
 static bool carrier_destroyed;
@@ -2155,6 +2263,8 @@ static void pass4_tribe_github232_fixes()
 
 int main(int argc, char** argv)
 {
+    deferred_consequence();
+    deferred_hand_refresh();
     test_world_queue();
     test_bundle_changes();
     g_nofix = argc > 1 && !strcmp(argv[1], "--nofix");

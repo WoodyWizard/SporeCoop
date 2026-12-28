@@ -825,8 +825,8 @@ void* target_village(void* o)
 // BUG-1561: defined in tribe.cpp (keeps tribe_internal.h untouched)
 extern bool g_guest_social_fix;
 bool host_social_play(uint8_t from, uint32_t slot, const std::vector<uint16_t>& ids);
-// BUG-1564: defined in tribe.cpp (keeps tribe_internal.h untouched)
-bool host_consequence_ability(uint8_t from, int ab_type, const net::Vec3& pos);
+// BUG-1564: defined in tribe_abilities.cpp.
+bool queue_consequence_ability(uint8_t from, int type);
 
 static_assert(wire::tribe_cmd::kKindMoveTool == tribe_logic::kCmdMoveTool,
               "wire::tribe_cmd::kKindMoveTool must match tribe_logic::kCmdMoveTool");
@@ -872,7 +872,7 @@ void host_command(uint8_t from, net::Reader& r)
         return;
     }
     if (kind == tribe_logic::kCmdConsequenceAbility) { // BUG-1564: guest activates Tribe consequence ability (types 52..57)
-        if (!host_consequence_ability(from, action, pos))
+        if (!queue_consequence_ability(from, action))
             g_cmds_rejected++;
         return;
     }

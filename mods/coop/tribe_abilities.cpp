@@ -33,6 +33,7 @@
 #include "i18n.h"
 #include "modes.h"
 #include "npc.h"
+#include "own_world.h"
 #include "savestrip.h"
 #include "settings.h"
 #include "social.h"
@@ -192,6 +193,7 @@ static bool g_guest_cons_fix = true;
 COOP_FIX("tribe.guest_consequence", "BUG-1564", g_guest_cons_fix,
          "tribe: route guest Tribe consequence abilities (Traps, Refreshing Storm, Flying Fish, Fire Bombs, Fireworks, Beastmaster) to host validated against own cards and tribe");
 static uint32_t g_cons_ab_tx = 0, g_cons_ab_rx = 0, g_cons_ab_ran = 0, g_cons_ab_denied = 0;
+static tribe_logic::ConsequenceQueue g_cons_pending;
 static tribe_logic::ConsCooldowns g_cons_cd;       // host per-player guard cooldown
 static tribe_logic::ConsCooldowns g_guest_cons_cd; // guest local HUD feedback cooldown
 static double g_guest_cons_cd_total[tribe_logic::kConsAbilitySlots] = {};  // BUG-2038
@@ -202,6 +204,7 @@ static bool g_host_sweep_owned[tribe_logic::kConsAbilitySlots] = {};       // BU
 LIFECYCLE_STATE(
     "tribe.cons_cd", lifecycle::kSession | lifecycle::kWorld, nullptr,
     [] {
+        g_cons_pending.clear();
         g_cons_cd.clear();
         g_guest_cons_cd.clear();
         for (int s = 0; s < tribe_logic::kConsAbilitySlots; s++) {
@@ -210,7 +213,7 @@ LIFECYCLE_STATE(
             g_host_sweep_owned[s] = false;
         }
     },
-    []() -> size_t { return g_cons_cd.active_entries() + g_guest_cons_cd.active_entries(); });
+    []() -> size_t { return g_cons_pending.size() + g_cons_cd.active_entries() + g_guest_cons_cd.active_entries(); });
 struct HostSocialEdge {
     double sent_at = -100.0;
     bool was_active = false;
@@ -223,6 +226,7 @@ static HostSocialEdge g_hsoc_riv[8];
 PLAYER_STATE(
     "tribe.cons_cd",
     [](uint8_t id) {
+        g_cons_pending.forget(id);
         g_guest_cons_cd.clear_player(id);
         if (id < 8) {
             g_cons_active[id] = ActiveConsAbility{};
@@ -232,7 +236,7 @@ PLAYER_STATE(
     [](uint8_t id) -> size_t {
         if (id >= 8)
             return 0;
-        size_t n = (g_cons_active[id].chief || g_cons_active[id].tribe) ? 1 : 0;
+        size_t n = g_cons_pending.held(id) + ((g_cons_active[id].chief || g_cons_active[id].tribe) ? 1 : 0);
         if (g_hsoc_riv[id].was_active || g_hsoc_riv[id].last_ss_idx != tribe_logic::kNoSocialSession)
             n++;
         for (int s = 0; s < tribe_logic::kConsAbilitySlots; s++)
@@ -388,13 +392,18 @@ static int citizen_held_tool_safe(void* c)
     return (c && skg::readable((const uint8_t*)c + kHeldToolOff, 4)) ? F<int>(c, kHeldToolOff) : 0;
 }
 
-bool host_consequence_ability(uint8_t from, int ab_type, const net::Vec3& /*pos*/)
+static tribe_logic::ConsequenceTarget consequence_target(uint8_t from)
 {
-    g_cons_ab_rx++;
-    if (!g_guest_cons_fix || !is_host() || from == 0 || game::mode_id() != modes::kTribe) {
-        g_cons_ab_denied++;
-        return false;
-    }
+    if (!g_guest_cons_fix || !active() || !is_host() || !from || from >= net::kMaxPlayers || game::leaving_stage() ||
+        !net::is_player(*C.sess, from) || own_world::peer_elsewhere(from))
+        return {};
+    const bool rivals = tribe_rivals::active();
+    void* t = rivals ? tribe_rivals::tribe_of_player(from) : player_tribe();
+    return {game::live_ref(t, kTribeNoun), game::stage_epoch(modes::kTribe), rivals, stable_player_key(from)};
+}
+
+static bool run_consequence_ability(uint8_t from, int ab_type, const tribe_logic::ConsequenceTarget& target)
+{
     uint32_t cell_card = history::player_card(from, history::kCell);
     uint32_t creat_card = history::player_card(from, history::kCreature);
     // BUG-1778 (TRIBE-16): Fall back Cell and Creature cards independently when one stage has no per-player record.
@@ -402,8 +411,8 @@ bool host_consequence_ability(uint8_t from, int ab_type, const net::Vec3& /*pos*
         cell_card = history::player_card(0, history::kCell);
     if (creat_card == 0)
         creat_card = history::player_card(0, history::kCreature);
-    const bool rivals_on = tribe_rivals::active();
-    void* target_tribe = rivals_on ? tribe_rivals::tribe_of_player(from) : player_tribe();
+    const bool rivals_on = target.rivals;
+    void* target_tribe = target.tribe.p;
     void* chief = nullptr;
     void* orig_tribe_chief = nullptr;
     bool temp_swap_chief = false;
@@ -530,7 +539,7 @@ bool host_consequence_ability(uint8_t from, int ab_type, const net::Vec3& /*pos*
     double now = H ? H->time_seconds() : 0.0;
     // GD-13 (BUG-1810): Key host cooldowns by persistent store::key_of(from) (survives DC-rejoin) and apply
     // a shared party-scaled cooldown across the shared tribe in Together mode to prevent 4x stacking.
-    std::string pkey = stable_player_key(from);
+    const auto& pkey = target.player;
     bool on_cd = g_cons_cd.on_cooldown_key(pkey, ab_type, now) ||
                  (!rivals_on && g_cons_cd.shared_on_cooldown(ab_type, now)) ||
                  (rivals_on && ab_idx >= 0 && chieftain_ability_on_native_cd(chief, ab_idx));
@@ -589,6 +598,23 @@ bool host_consequence_ability(uint8_t from, int ab_type, const net::Vec3& /*pos*
            "tribe: ran guest %u consequence ability %d (%s) on tribe %p chief %p ab_idx=%d cd=%.1fs (BUG-1564/BUG-1643)",
            (unsigned)from, ab_type, tribe_logic::consequence_ability_name(ab_type), target_tribe, chief, ab_idx, cd_sec);
     return true;
+}
+
+static void drain_consequence(void* ticket)
+{
+    g_cons_pending.drain(ticket, consequence_target, [](uint8_t from, int type, const auto& target) {
+        if (!run_consequence_ability(from, type, target))
+            g_cmds_rejected++;
+    });
+}
+
+bool queue_consequence_ability(uint8_t from, int type)
+{
+    g_cons_ab_rx++;
+    if (g_cons_pending.request(from, type, consequence_target(from), H->run_outside_frame, drain_consequence))
+        return true;
+    g_cons_ab_denied++;
+    return false;
 }
 
 std::string guest_consequence_status()
