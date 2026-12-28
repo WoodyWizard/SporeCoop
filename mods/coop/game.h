@@ -45,6 +45,7 @@ inline uint32_t combat_music_clamp_nonneg(int32_t cur_cnt) { return cur_cnt <= 0
 #include <vector>
 
 #include "bone_rules.h"
+#include "game_live_ref.h"
 #include "net/protocol.h"
 #include "sporekit.h"
 
@@ -511,15 +512,6 @@ bool creature_listed(void* c);
 // gamefixes' DestroyInstance hook (an object destroyed now leaves the set) and by the serial counter (a miss after a
 // CreateInstance of this frame walks the list again). Compares pointers only: safe on a freed one.
 bool listed(const void* obj, uint32_t noun = 0); // in the list now (noun 0: any noun) and not destroyed
-struct LiveRef {
-    void* p = nullptr;
-    uint32_t serial = 0; // its cGameData::mID when it was taken
-    uint32_t noun = 0;
-    explicit operator bool() const { return p != nullptr; }
-};
-LiveRef live_ref(void* obj, uint32_t noun = 0); // {} unless obj is listed (with that noun) now
-bool alive(const LiveRef& r);                    // r.p is listed with r.noun now and is the same object (serial)
-inline void* live(const LiveRef& r) { return alive(r) ? r.p : nullptr; }
 void note_destroyed(void* obj); // gamefixes' DestroyInstance hook, before the game destroys obj
 // the mod's frame tick (coop.cpp on_frame): listed() keeps its walk only inside it; elsewhere (our hooks inside the
 // game's update, where the game may free objects without DestroyInstance) every question walks the list
