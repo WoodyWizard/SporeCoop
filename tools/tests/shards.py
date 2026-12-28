@@ -32,6 +32,9 @@ def main(argv):
             args.append(argv[i])
         i += 1
     n, binary, rest = int(args[0]), args[1], args[2:]
+    if n < 1:
+        print('shards.py: shard count must be positive', file=sys.stderr)
+        return 2
     procs = [subprocess.Popen([binary, *rest, '--shard', f'{k}/{n}'], stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True, errors='replace') for k in range(1, n + 1)]
     texts, bad, fails = [], [], 0

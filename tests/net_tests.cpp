@@ -4626,12 +4626,12 @@ static void test_dbpf_flag4()
 
 // --shard K/N, --only: which of the tests below run (main's table)
 static int g_shard = 1, g_shards = 1;
-static std::string g_only;
+static std::set<std::string> g_only;
 static bool g_times = false;
 static bool run_this(const char* name, size_t index)
 {
     if (!g_only.empty())
-        return g_only.find("," + std::string(name) + ",") != std::string::npos;
+        return g_only.count(name) != 0;
     return (int)(index % g_shards) == g_shard - 1;
 }
 
@@ -7535,14 +7535,22 @@ int main(int argc, char** argv)
     bool nofix = false;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
+        char extra;
         if (a == "--nofix" || a == "--old")
             nofix = true;
-        else if (a == "--shard" && i + 1 < argc && sscanf(argv[i + 1], "%d/%d", &g_shard, &g_shards) == 2 &&
+        else if (a == "--shard" && i + 1 < argc && sscanf(argv[i + 1], "%d/%d%c", &g_shard, &g_shards, &extra) == 2 &&
                  g_shards > 0 && g_shard >= 1 && g_shard <= g_shards)
             i++;
-        else if (a == "--only" && i + 1 < argc)
-            g_only = "," + std::string(argv[++i]) + ",";
-        else if (a == "--off")
+        else if (a == "--only" && i + 1 < argc) {
+            std::string list = argv[++i];
+            for (size_t pos = 0;;) {
+                size_t end = list.find(',', pos);
+                g_only.insert(list.substr(pos, end - pos));
+                if (end == std::string::npos)
+                    break;
+                pos = end + 1;
+            }
+        } else if (a == "--off" && i + 1 < argc)
             i++;
         else if (a == "--fakepeer-host" || a == "--old-dbbf" || a == "--old-refpack")
             ;
@@ -7687,6 +7695,12 @@ int main(int argc, char** argv)
         {"test_net07_dbpf_reject_oob_entries", test_net07_dbpf_reject_oob_entries},
         {"test_net10_rtt_rto_clamp", test_net10_rtt_rto_clamp},
     };
+    for (const auto& name : g_only) {
+        if (std::none_of(std::begin(tests), std::end(tests), [&](auto& t) { return name == t.first; })) {
+            fprintf(stderr, "net_tests: unknown test '%s'\n", name.c_str());
+            return 2;
+        }
+    }
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {
         if (!run_this(tests[i].first, i))
             continue;

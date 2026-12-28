@@ -188,6 +188,7 @@ $(HOST_CFG_STAMP):
 unit-net:
 	@mkdir -p $(HOST_REGULAR)
 	$(HOSTCXX) -std=c++20 -O1 -g -Wall -Imods/coop -o $(HOST_REGULAR)/net_tests mods/coop/net/*.cpp updater/pack.cpp updater/sha256.cpp tests/net_tests.cpp
+	python3 tools/tests/net_runner_selftest.py $(HOST_REGULAR)/net_tests
 	python3 tools/tests/shards.py $(NET_SHARDS) $(HOST_REGULAR)/net_tests
 	python3 tools/tests/fakepeer_check.py $(HOST_REGULAR)/net_tests
 
