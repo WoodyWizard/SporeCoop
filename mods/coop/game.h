@@ -52,6 +52,16 @@ LiveRef live_ref(void* obj, uint32_t noun = 0); // {} unless obj is listed (with
 bool alive(const LiveRef& r);                    // r.p is listed with r.noun now and is the same object (serial)
 inline void* live(const LiveRef& r) { return alive(r) ? r.p : nullptr; }
 
+void destroy_proxy(void* c, void (*before_destroy)(void*) = nullptr);
+bool proxy_destroy_pending(void* c);
+inline bool retire_proxy(const LiveRef& ref)
+{
+    if (!alive(ref))
+        return false;
+    destroy_proxy(ref.p);
+    return true;
+}
+
 // Guest Own Progress schedules its own refresh after writing the level in the frame.
 enum class BrainRefresh { GuestRestore, Immediate };
 inline bool apply_brain_level(int& current, int level, bool in_frame, BrainRefresh how, auto refresh)
@@ -253,9 +263,7 @@ void* spawn_creature(const net::Vec3& pos, void* species, void* herd, bool reuse
 // cGameNounManager::DestroyInstance; a creature (cCreatureAnimal) is kept until the running
 // cinematic is over (it may be one of its actors), destroy_deferred_tick() removes it then
 void destroy_creature(void* c);
-void destroy_proxy(void* c, void (*before_destroy)(void*) = nullptr);
 void destroy_ship(void* u, bool (*retire_if_claimed)(void*));
-bool proxy_destroy_pending(void* c);
 bool can_unload();
 void drain_destroys_on_unload();
 bool inside_frame();

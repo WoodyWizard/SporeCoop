@@ -36,6 +36,42 @@ bool game::alive(const game::LiveRef& r)
     return r.p && r.p == live_bundle.p && r.serial == live_bundle.serial && r.noun == live_bundle.noun;
 }
 
+static game::DestroyQueue pending_bodies;
+void game::destroy_proxy(void* body, void (*before)(void*))
+{
+    pending_bodies.entries[body] = {live_bundle, {}, false, true, before};
+}
+
+bool game::proxy_destroy_pending(void* body)
+{
+    auto* entry = pending_bodies.find(body, live_bundle.serial);
+    return entry && entry->proxy;
+}
+
+static void detached_epic_and_ufo_save()
+{
+    int body;
+    live_bundle = {&body, 8, 0x18EB45Eu};
+    CHECK(game::retire_proxy(live_bundle)); // session end drops g_epic
+    CHECK(game::proxy_destroy_pending(&body));
+    ++live_bundle.serial;
+    CHECK(!game::proxy_destroy_pending(&body));
+    pending_bodies.entries.clear();
+
+    struct Mirror { game::LiveRef ref; };
+    live_bundle = {&body, 10, 0x018EBADCu};
+    std::vector<Mirror> mirrors{{live_bundle}};
+    auto serial = [](void*) { return live_bundle.serial; };
+    CHECK(strip_ufo_mirror(&body, mirrors, serial));
+    CHECK(game::retire_proxy(mirrors.front().ref));
+    mirrors.clear();
+    CHECK(strip_ufo_mirror(&body, mirrors, serial)); // save before DestroyInstance
+    ++live_bundle.serial;
+    CHECK(!strip_ufo_mirror(&body, mirrors, serial));
+    pending_bodies.entries.clear();
+    live_bundle = {};
+}
+
 static void deferred_consequence()
 {
     using Task = void (*)(void*);
@@ -2263,6 +2299,7 @@ static void pass4_tribe_github232_fixes()
 
 int main(int argc, char** argv)
 {
+    detached_epic_and_ufo_save();
     deferred_consequence();
     deferred_hand_refresh();
     test_world_queue();

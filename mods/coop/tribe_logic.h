@@ -776,6 +776,17 @@ inline bool ufo_mirror_stage(bool fix, uint32_t mode_id)
     return mode_id == kCreatureMode || (fix && mode_id == kTribeMode);
 }
 
+// The last mirror leaves the registry before the outside-frame destroy pump runs.
+inline bool strip_ufo_mirror(void* obj, const auto& mirrors, auto serial)
+{
+    if (game::proxy_destroy_pending(obj))
+        return true;
+    for (const auto& m : mirrors)
+        if (m.ref.p == obj && m.ref.serial != 0 && m.ref.serial == serial(obj))
+            return true;
+    return false;
+}
+
 // ---------------- Tribe guest social befriending (BUG-1561) ----------------
 
 constexpr uint8_t kCmdSocialPlay = 5;   // MSG_TRIBE_CMD sub-kind: guest plays instrument/weapon slot 0..5

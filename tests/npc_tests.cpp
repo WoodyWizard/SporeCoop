@@ -62,6 +62,29 @@ bool game::proxy_destroy_pending(void* body)
     return entry && entry->proxy;
 }
 
+void game::destroy_proxy(void* body, void (*before)(void*))
+{
+    pending_bodies.entries[body] = {local_npc, {}, true, true, before};
+}
+
+static void test_stray_pending_save()
+{
+    int body;
+    local_npc = {&body, 17, 0x18EB45Eu};
+    const auto stray = local_npc;
+    CHECK(game::retire_proxy(stray));
+    // The cinematic holds DestroyInstance through SaveGame.
+    pending_bodies.drain([] { return game::WorldToken{}; }, game::alive,
+                         [](auto) {}, [](const auto&) { return false; });
+    CHECK(game::proxy_destroy_pending(&body));
+    ++local_npc.serial;
+    CHECK(!game::proxy_destroy_pending(&body) && !game::retire_proxy(stray));
+    pending_bodies.entries[&body] = {local_npc, {}, true, false};
+    CHECK(!game::proxy_destroy_pending(&body)); // vanilla local removal in the same herd
+    pending_bodies.entries.clear();
+    local_npc = {};
+}
+
 static void test_deferred_pack_add()
 {
     int body, other;
@@ -1682,6 +1705,7 @@ int main(int argc, char** argv)
     test_pull_per_second();
     test_away_pack_retirement();
     test_npc_removals();
+    test_stray_pending_save();
     test_deferred_pack_add();
     test_proxy_spawn_pass();
     test_field_dispatch();

@@ -2887,6 +2887,7 @@ std::string resync_status()
 
 // c_npctrack() declared in npc_internal.h.
 static void on_behaviour_anim(void* c, uint32_t anim, int how, int a, int b);
+static bool removable_stray(void* c);
 
 void init(const SkHost* host, SkMod* mod, const Ctx& ctx)
 {
@@ -2984,6 +2985,11 @@ void init(const SkHost* host, SkMod* mod, const Ctx& ctx)
     savestrip::add_filter([](void* obj, uint32_t noun) -> bool {
         if (noun != kCreatureNoun || !obj)
             return false;
+        // A save can precede the first removal pump. Repeat its classification here,
+        // excluding the avatar even when avatar() is hidden during Save & Quit.
+        if (g_strays_on && g_stray_removals.size() && game::in_creature_stage() &&
+            obj != game::avatar_field() && removable_stray(obj))
+            return true;
         const bool host = is_host();
         const bool guest = is_guest();
         bool in_host_susp = false;
@@ -5355,8 +5361,8 @@ static void remove_stray_batch(void* ticket)
         H->log(M, SK_INFO, "removed a creature of species %08X without tuning in a herd like ours (from a save made "
                "while a partner's puppet existed)", game::species_key(c).instance);
         creature_hp::forget_puppet(c);
-        game::destroy_creature(c);
-        g_strays_removed++;
+        if (game::retire_proxy(ref))
+            g_strays_removed++;
     });
 }
 

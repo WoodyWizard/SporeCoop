@@ -760,8 +760,7 @@ void before_save()
 {
     if (!g_ok || !g_fix_epic_herd || !g_epic || game::mode_id() != modes::kTribe)
         return;
-    if (epic_listed())
-        game::destroy_creature(g_epic);
+    game::retire_proxy({g_epic, g_epic_serial, 0x18EB45Eu});
     g_epic = nullptr;
     g_epic_hitters.clear();
     g_epic_player_dmg.clear();
@@ -803,8 +802,7 @@ void epic_forget()
 void epic_session_end()
 {
     // the co-op epic ends with the session (BUG-0121 / BUG-2005: destroy even if Host is in Tribal Outfitter)
-    if (g_fix_epic_herd && g_epic && epic_listed()) {
-        game::destroy_creature(g_epic);
+    if (g_fix_epic_herd && game::retire_proxy({g_epic, g_epic_serial, 0x18EB45Eu})) {
         g_epic = nullptr;
         g_epic_serial = 0;
     }
