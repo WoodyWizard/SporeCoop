@@ -54,6 +54,7 @@ constexpr size_t kMaxPacket = 1200;
 //   MSG_UFO_STATE (40): host -> guests in its place: NPC ships snapshot (chunked)
 //   MSG_UFO_HIT (41): guest -> host: u16 ship id, f32 damage, i32 type, vec3 dir
 //   MSG_UFO_DAMAGE (42): host -> guest: f32 damage, i32 type, vec3 dir, u16 attacker ship id
+//     optional source place: u32 mode, u32 world (older readers ignore the tail)
 //   MSG_VOTE (43): host -> guests: u8 active, u8 seconds left, str8 text (evolution vote), u32 editor, u8 flags (1:
 //       an evolve offer with active 0, 2: action, 4: superweapon, 8: reset Ready on next-stage mode change,
 //       BUG-1960), optional u32 round (BUG-1975). Older senders can stop before the flags or round.

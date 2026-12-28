@@ -164,6 +164,7 @@ MSG(38, CIV_CMD,      R,  Any,   Module,    Civ,         Both,   civ,       "gue
 MSG(39, CIV_BUILD,    R,  Host,  HostWorld, Civ,         Both,   civ,       "a building appeared in a city, a city founded, the trade routes")
 MSG(40, UFO_STATE,    U,  Host,  Module,    Squadron,    Both,   space,     "NPC ships near the guest (chunked)")
 MSG(41, UFO_HIT,      R,  Guest, Module,    Squadron,    Both,   space,     "u16 ship id, f32 damage, i32 type, vec3 dir")
+// Direct damage can append u32 mode, u32 world to fence delivery across jumps.
 MSG(42, UFO_DAMAGE,   R,  Host,  Module,    Squadron,    Both,   space,     "f32 damage, i32 type, vec3 dir, u16 attacker ship id")
 MSG(43, VOTE,         R,  Host,  Session,   Vote,        Client, creature,  "the evolution vote: u8 active, u8 seconds, str8 text, u32 editor, u8 flags, optional u32 round")
 MSG(44, CELL_KO,      R,  Any,   HostWorld, Cell,        Both,   cell,      "u8 player, u8 state, u8 tenths left, u8 revive progress (the host relays it)")
