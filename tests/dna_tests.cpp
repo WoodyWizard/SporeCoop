@@ -4,7 +4,9 @@
 #include <cstdio>
 
 #include "dna_ledger.h"
-#include "wire/dna.h"
+#define DNA_SESSION_PURE_ONLY
+#include "session_glue.cpp"
+#undef DNA_SESSION_PURE_ONLY
 #include "dna_own.h"
 #include "dna_pace.h"
 #define GAME_PURE_HELPERS_ONLY
@@ -468,8 +470,41 @@ static void solo_away_bar_and_cell_spent_clamp()
     CHECK(near(std::clamp(-900.f, dna_own::kMinCellSpent, dna_own::kMaxValue), -500.f));
 }
 
+static void shared_wallet_and_legacy_cache()
+{
+    using namespace coop_core;
+    float wallet = 70, bar = 321;
+    auto apply = [&](const dna_own::Tail& tail, float total) {
+        return apply_shared_total(tail, total, wallet, bar, true,
+                                  [&](float amount, float raise) { wallet = amount; bar += raise; },
+                                  [&](float delta) { wallet += delta; bar += std::max(0.f, delta); });
+    };
+    CHECK(apply({true, 0, 321, 1}, 120));
+    CHECK(wallet == 120 && bar == 321); // draft payout with no stage progress
+    CHECK(apply({true, 0, 330, 1}, 140));
+    CHECK(wallet == 140 && bar == 330);
+    CHECK(apply({}, 155));
+    CHECK(wallet == 155 && bar == 345); // a legacy gain still advances both
+
+    net::Writer old;
+    old.f32(99);
+    net::Reader reader(old.data.data(), old.size());
+    wire::dna::Total live;
+    CHECK(live.read(reader) && live.target(2) == wire::dna::Target::Shared);
+    auto cached = cache_away_total(live, 1);
+    CHECK(away_total_matches(cached, 1, 1));
+    CHECK(!away_total_matches(cached, 2, 2)); // followed host from save A to B
+    CHECK(!away_total_matches(cached, 1, 2)); // host moved before callback
+    CHECK(!away_total_matches(cached, 1, 0));
+    CHECK(cache_away_total(live, 0).total < 0);
+    CHECK(live.target(2) == wire::dna::Target::Shared && !live.tail.has);
+    live.tail = {true, 0, 321, 3};
+    CHECK(!away_total_matches(cache_away_total(live, 1), 1, 1));
+}
+
 int main()
 {
+    shared_wallet_and_legacy_cache();
     who();
     income_and_spends();
     cell();

@@ -6,6 +6,45 @@
 // COOP_VERSION is defined in coop.cpp (tools/package.sh, release_check.sh and the Makefile read it there); this file
 // takes the same text from build/version.h, which the Makefile makes from it. A -DCOOP_VERSION on the command line wins
 // here as in coop.cpp (tools/tests/update_check.py builds the next version so, BUG-1189).
+#include "wire/dna.h"
+
+namespace coop_core {
+
+static wire::dna::Total cache_away_total(wire::dna::Total msg, uint32_t host_world)
+{
+    // Legacy packets omit the tail. Stamp the source only on the cached copy, leaving has/flags intact.
+    if (!msg.tail.world)
+        msg.tail.world = host_world;
+    if (!msg.tail.world)
+        return {};
+    return msg;
+}
+
+static bool away_total_matches(const wire::dna::Total& msg, uint32_t world, uint32_t host_world)
+{
+    return world && world == host_world && msg.tail.world == world;
+}
+
+// Keep the retail distinction between AddEvolutionPoints (wallet and bar) and setting the wallet.
+template<class Set, class Add>
+static bool apply_shared_total(const dna_own::Tail& tail, float total, float before, float bar, bool sync_bar,
+                               Set set_and_bar, Add add)
+{
+    const bool has_bar = tail.has && std::isfinite(tail.bar);
+    const bool need_bar = has_bar && sync_bar && std::isfinite(bar) &&
+                          tail.bar > bar + 0.5f && tail.bar - bar < dna_own::kMaxStep;
+    if (need_bar || (has_bar && total != before))
+        set_and_bar(total, need_bar ? tail.bar - bar : 0.f);
+    else if (total != before)
+        add(total - before);
+    else
+        return false;
+    return true;
+}
+
+} // namespace coop_core
+
+#ifndef DNA_SESSION_PURE_ONLY
 #include <cstdio>
 
 #include "version.h"
@@ -56,7 +95,6 @@
 #include "recent_servers.h"
 #include "rejoin_kept.h"
 #include "role_logic.h"
-#include "wire/dna.h"
 
 namespace world {
 void clear_peer_last_share(uint8_t peer);
@@ -937,6 +975,16 @@ static void vote_end()
     vote_session_end();
     puppets_clear_test_holds();
 }
+// State updates can arrive in the same receive pass as the total, before host_save_tick.
+static uint32_t guest_dna_host_world()
+{
+    auto it = g_remotes.find(0);
+    if (it == g_remotes.end() || it->second.buf.empty())
+        return host_save_known();
+    const auto& host = it->second.buf.latest();
+    return host.mode == modes::kCreature ? host.world : 0;
+}
+
 static wire::dna::Total g_away_total;
 float dna_pending_total() { return g_away_total.total; }
 
@@ -1444,6 +1492,18 @@ struct PendingGuestDna : wire::dna::Total {
 static PendingGuestDna g_guest_dna_pending;
 static uint32_t g_guest_dna_gen = 1;
 
+static void observe_dna_host_world(uint32_t world)
+{
+    // Invalidate on the first mismatch, even if the host is back by the time we flush.
+    if (g_away_total.total >= 0 && g_away_total.tail.world != world)
+        g_away_total = {};
+    auto& req = g_guest_dna_pending;
+    if (req.active && req.require_host_here && req.tail.world != world) {
+        req.active = false;
+        req.parts.clear();
+    }
+}
+
 static void flush_guest_dna_task(void*)
 {
     g_guest_dna_pending.queued = false;
@@ -1455,7 +1515,7 @@ static void flush_guest_dna_task(void*)
         own_progress::active() || game::mode_id() != modes::kCreature ||
         game::stage_epoch(modes::kCreature) != req.epoch ||
         (req.world_epoch && game::world_epoch() != req.world_epoch) ||
-        (req.require_host_here && !host_here()))
+        (req.require_host_here && (!host_here() || !away_total_matches(req, g_world, guest_dna_host_world()))))
         return;
     if (dna_route::host_total(false, g_wstate.host_away, game::avatar() != nullptr) != dna_route::Total::Apply)
         return;
@@ -1464,7 +1524,7 @@ static void flush_guest_dna_task(void*)
         return;
     dna_spend_sample(); // BUG-0466: a spend since the last tick is ours, not undone by this total
     float total = std::max(0.f, req.total + g_dna_spend); // a spend not sent yet stays off
-    float before = game::dna(), d = total - before;
+    float before = game::dna();
     bool own = target == wire::dna::Target::Own;
     bool has_bar = req.tail.has && std::isfinite(req.tail.bar);
     g_own_heard = own;
@@ -1489,17 +1549,10 @@ static void flush_guest_dna_task(void*)
         // BUG-2023: in Shared Pool mode (all.shared_dna == 1), also catch up the evolution bar via tail.bar so
         // Guest's brain level / max HP / migration progress never lags behind Host after editor spends or reloads.
         float cur_bar = has_bar ? game::evolution_bar() : NAN;
-        bool need_bar = has_bar && g_dna_bar_set_fix && std::isfinite(cur_bar) &&
-                        req.tail.bar > cur_bar + 0.5f && req.tail.bar - cur_bar < dna_own::kMaxStep;
-        if (need_bar) {
+        if (apply_shared_total(req.tail, total, before, cur_bar, g_dna_bar_set_fix,
+                               game::dna_set_and_bar, game::dna_add_raw)) {
             LOG("dna: %.0f -> %.0f, bar %.1f -> party %.1f (shared, BUG-2023) cause=%s", before, total, cur_bar,
                 req.tail.bar, dna_ledger::causes_text(req.parts).c_str());
-            game::dna_set_and_bar(total, req.tail.bar - cur_bar);
-            for (auto& p : req.parts)
-                dna_note(p, g_sess.my_id());
-        } else if (d != 0) {
-            LOG("dna: %.0f -> %.0f cause=%s", before, total, dna_ledger::causes_text(req.parts).c_str());
-            game::dna_add_raw(d); // through the game so the UI/progress updates
             for (auto& p : req.parts)
                 dna_note(p, g_sess.my_id());
         }
@@ -1570,7 +1623,7 @@ void dna_flush_pending_guest()
         return;
     auto msg = std::move(g_away_total);
     g_away_total = {};
-    if (!msg.matches_world(g_world))
+    if (!away_total_matches(msg, g_world, guest_dna_host_world()))
         return;
     if (own_progress::active()) {
         g_dna_stats.own_totals_ignored++;
@@ -1901,7 +1954,7 @@ static void handle_custom_message(uint8_t type, uint8_t from, net::Reader& r)
         if (type == net::MSG_DNA) {
             wire::dna::Total msg;
             if (msg.read(r))
-                g_away_total = std::move(msg);
+                g_away_total = cache_away_total(std::move(msg), guest_dna_host_world());
         }
         g_wstate.place_dropped++;
         return;
@@ -1924,6 +1977,7 @@ static void handle_custom_message(uint8_t type, uint8_t from, net::Reader& r)
     case net::Route::HostWorld: {
         uint32_t w = r.u32();
         if (from == 0 && r.ok() && w != 0 && g_sess.role() == net::Role::Client) {
+            observe_dna_host_world(w);
             g_wstate.host_save = w;
             g_wstate.host_save_heard++;
         }
@@ -2022,6 +2076,8 @@ static void handle_player_state(const net::PlayerState& s)
         npc::on_player_state(s); // BUG-1770 (EARLY-18): drive Guest pack sneak/sprint from authoritative PlayerState
     }
     r.buf.push(s, H->time_seconds());
+    if (s.id == 0)
+        observe_dna_host_world(guest_dna_host_world());
 }
 
 static void handle_chat_message(uint8_t id, const std::string& t)
@@ -2297,3 +2353,4 @@ int share_all()
 }
 
 } // namespace coop_core
+#endif // DNA_SESSION_PURE_ONLY
