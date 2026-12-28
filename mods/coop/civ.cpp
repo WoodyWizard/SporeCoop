@@ -1250,7 +1250,7 @@ LIFECYCLE_STATE("civ.local_gifts", lifecycle::kSession | lifecycle::kWorld, null
 static bool guest_planner_allowed(void* city)
 {
     return civ_rivals::active() ||
-           civlogic::planner_edit_allowed(owner_of_city(city), C.sess->my_id(), g_local_gifts.blocks(city));
+           civlogic::guest_planner_edit_allowed(owner_of_city(city), C.sess->my_id(), g_local_gifts.blocks(city));
 }
 
 // RolloverCivCity window (city menu): vehicle purchase and city planner buttons

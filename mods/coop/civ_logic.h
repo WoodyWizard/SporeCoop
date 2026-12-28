@@ -75,6 +75,13 @@ inline bool planner_edit_allowed(uint8_t owner, uint8_t player, bool transfer_pe
     return (owner == player || owner == kShared) && !transfer_pending;
 }
 
+// Local guest Planner edits also allow unassigned cities (owner == 0xFF, e.g. right after a local NPC capture
+// before the host's next MSG_CIV_OWNERS snapshot) unless a local city gift is in flight; host still checks owner.
+inline bool guest_planner_edit_allowed(uint8_t owner, uint8_t player, bool gift_pending)
+{
+    return (owner == 0xFF || owner == player || owner == kShared) && !gift_pending;
+}
+
 inline auto held_for_player(uint8_t id)
 {
     return [id](const net::HeldCommands::Cmd& c) {

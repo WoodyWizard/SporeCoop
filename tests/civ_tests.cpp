@@ -1136,8 +1136,13 @@ static void test_gift_before_building_sale(bool planner)
             net::SharedLedger ledger;
             double synced = treasury;
             double local = synced;
-            const bool can_edit = planner_edit_allowed(owner, guest, gifts.blocks(&city));
+            const bool can_edit = guest_planner_edit_allowed(owner, guest, gifts.blocks(&city));
             CHECK(can_edit == !gift_first); // same gate on local Planner close
+            // Freshly captured NPC cities stay 0xFF until the next host snapshot; keep guest Planner open unless gifted.
+            CHECK(guest_planner_edit_allowed(0xFF, guest, false));
+            CHECK(!guest_planner_edit_allowed(0xFF, guest, true));
+            CHECK(!guest_planner_edit_allowed(recipient, guest, false));
+            CHECK(!planner_edit_allowed(0xFF, guest, false)); // host still requires confirmed ownership
             if (planner_refund_passes(true, can_edit, false, true))
                 local += building_sell_refund(800.f, false, 0.5f);
             ledger.fold(local, synced);
