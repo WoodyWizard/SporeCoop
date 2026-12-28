@@ -10315,7 +10315,7 @@ Test-only changes (no mod code) for flakes of the 0.7.16 final checks; each name
 * Sequential check: `tribe_npc_dash` / `creature_npc_dash` record a second dash when the along-path median is within
   0.010 s of its limit and judge both dashes' frames (BUG-1452; a clear first dash costs nothing more).
 * Split: `own_cell` judges the populate on any read of its 60 s; the open defect of the pool's trough has its own
-  test `own_cell_steady` (extended; FAILS until BUG-1408 is fixed, docs/known-issues.md#issue-cell-own-pool-trough).
+  test `own_cell_steady` (extended; FAILS until BUG-1408 is fixed, docs/archive/known-issues-2026.md#issue-cell-own-pool-trough).
 * `space_planet_runners` allows 5 % of the runner samples over 2.5 m (the fix-on arm 0-1.4 %, lab 20261123-111347) and
   prints the share over 1-3 m for the fix-off arm's measurement (BUG-1454).
 ## Test knobs of feat/w81-cell (2026-11-23, feat/w81-cell)
