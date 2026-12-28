@@ -948,9 +948,6 @@ void host_command(uint8_t from, net::Reader& r)
     bool at_war_target = rivals_on && rivals::valid_player(target_owner) && rivals::at_war(from, target_owner);
     bool vic_immune = rivals_on && rivals::valid_player(target_owner) && tribe_rivals::is_immune(target_owner);
     auto order_dec = tribe_rivals::decide_host_order(rivals_on, action, from, target_owner, at_war_target, vic_immune);
-    if (rivals_on && order_dec == tribe_rivals::OrderDecision::AllowNative &&
-        tribe_rivals::is_hostile_citizen_action(action) && rivals::valid_player(target_owner) && target_owner != from)
-        tribe_rivals::note_pvp_aggression(from, target_owner);
 
     // BUG-1642: Reconstruct stack App::Property Vector3 (type 0x31) for Fishing Action 1 hotspot.
     uint8_t fish_prop[0x18] = {};
@@ -1151,6 +1148,10 @@ void host_command(uint8_t from, net::Reader& r)
         g_cmds_done++;
         ran++;
     }
+    // Ignore empty or stale orders, including ones still in flight when the tribe was wiped.
+    if (ran && rivals_on && order_dec == tribe_rivals::OrderDecision::AllowNative &&
+        tribe_rivals::is_hostile_citizen_action(action) && rivals::valid_player(target_owner) && target_owner != from)
+        tribe_rivals::note_pvp_aggression(from, target_owner);
     // BUG-1068 / BUG-1561 / BUG-2030: the village's goal mission, as the host's own raid, gift, or social performance
     // click makes it (skipping villages already credited in TribeStage+0x40 mGoalProgressHistory).
     // BUG-1554: in Tribe Rivals, guest NPC raids/gifts belong to the guest, never the host's goal bar.

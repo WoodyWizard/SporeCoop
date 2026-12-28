@@ -1582,6 +1582,7 @@ static int SK_THISCALL h_DoActionForObjects(void* self, void* vec, int action, v
             void** hb = vec ? F<void**>(vec, 0) : nullptr;
             void** he = vec ? F<void**>(vec, 4) : nullptr;
             bool handled_ff = false;
+            bool host_selected = false;
             for (void** it = hb; it && it < he; ++it) {
                 if (!*it) // BUG-1882: guard null spatial object before -0xC0 pointer arithmetic
                     continue;
@@ -1589,12 +1590,19 @@ static int SK_THISCALL h_DoActionForObjects(void* self, void* vec, int action, v
                 if (action != tribe_logic::kActionTamePet) // BUG-2028: break bone-licking loop on non-tame override
                     clear_tame_bone_loop(c, true);
                 if (HEntry* hm = hm_of(c)) {
+                    if (hm->data.owner == 0)
+                        host_selected = true;
                     if (ff_try_order(hm->id, hm->data.owner, target, action))
                         handled_ff = true;
                 }
             }
             if (handled_ff)
                 return 0;
+            // Explicit host input is the counterpart of the guest's validated CMD_ACTION.
+            if (host_selected && tribe_rivals::is_hostile_citizen_action(action) && tribe_rivals::is_immune(0)) {
+                if (void* village = target_village(target))
+                    tribe_rivals::note_pvp_aggression(0, tribe_rivals::owner_of_tribe(village));
+            }
         }
         return o_DoActionForObjects(self, vec, action, target, prop);
     }

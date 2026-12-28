@@ -547,9 +547,20 @@ static void test_wipe_recovery_and_immunity()
     CHECK(raid_steal_amount(10, 15, false, true) == 0);
     CHECK(raid_steal_amount(10, 15, false, false) == 10);
 
-    // Attacking a rival while immune breaks own immunity early (anti-exploit)
+    // A newly respawned citizen can strike back without a player order. The hit must neither
+    // damage a rival nor end the shield. The same applies to a projectile still in flight.
+    bool protected_attacker = is_player_immune(st, 140.0);
+    CHECK(protected_attacker);
+    CHECK(decide_damage(true, 1, 0, true, false, false, protected_attacker) == DamageDecision::Block);
+    CHECK(decide_damage(true, 0, 1, true, true, false, protected_attacker) == DamageDecision::Block);
+    CHECK(decide_damage(true, 1, kNoOwner, false, false, false, protected_attacker) == DamageDecision::Passthrough);
+    CHECK(is_player_immune(st, 140.0));
+
+    // A deliberate attack order on a vulnerable rival at war drops the shield before impact.
+    CHECK(decide_host_order(true, 7, 1, 0, true, false) == OrderDecision::AllowNative);
     CHECK(break_immunity_on_attack(st, 200.0));
     CHECK(!is_player_immune(st, 200.0));
+    CHECK(decide_damage(true, 1, 0, true, false, false, is_player_immune(st, 201.0)) == DamageDecision::AllowPvp);
     CHECK(!break_immunity_on_attack(st, 200.0)); // idempotent
 
     // Immunity expiration after 300s reports immunity_changed

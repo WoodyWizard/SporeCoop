@@ -674,13 +674,13 @@ inline int32_t raid_steal_amount(int32_t avail_food, int32_t want_amount, bool v
 
 enum class DamageDecision : uint8_t {
     Passthrough = 0, // not rivals, or NPC target, or self
-    Block = 1,       // player-vs-player while Neutral, Allied, or victim has wipe PvP immunity
+    Block = 1,       // player-vs-player while Neutral, Allied, or either player has wipe PvP immunity
     AllowPvp = 2,    // player-vs-player at War (member or extra tool hut)
     ClampMainHut = 3 // main village hut of any player tribe: clamp HP above floor, never conquer
 };
 
 inline DamageDecision decide_damage(bool rivals_active, uint8_t att_owner, uint8_t vic_owner, bool at_war,
-                                    bool is_main_hut, bool vic_immune = false)
+                                    bool is_main_hut, bool vic_immune = false, bool att_immune = false)
 {
     if (!rivals_active)
         return DamageDecision::Passthrough;
@@ -689,7 +689,9 @@ inline DamageDecision decide_damage(bool rivals_active, uint8_t att_owner, uint8
     if (rivals::valid_player(att_owner)) {
         if (att_owner == vic_owner)
             return DamageDecision::Passthrough;
-        if (!at_war || vic_immune)
+        // Explicit orders already ended the attacker's shield. A damage callback alone
+        // can be an automatic counterattack or a delayed hit from before the wipe.
+        if (!at_war || vic_immune || att_immune)
             return DamageDecision::Block;
         return is_main_hut ? DamageDecision::ClampMainHut : DamageDecision::AllowPvp;
     }

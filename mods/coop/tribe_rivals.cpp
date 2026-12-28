@@ -806,7 +806,7 @@ void note_pvp_aggression(uint8_t sender_pid, uint8_t target_pid)
         !rivals::valid_player(target_pid) || sender_pid == target_pid)
         return;
     double now = H ? H->time_seconds() : 0.0;
-    if (is_player_immune(g_wipe[target_pid], now))
+    if (!rivals::at_war(sender_pid, target_pid) || is_player_immune(g_wipe[target_pid], now))
         return;
     if (break_immunity_on_attack(g_wipe[sender_pid], now)) {
         g_immune_broken++;
@@ -1351,7 +1351,7 @@ static int SK_THISCALL h_HutTD(void* comb, float dmg, uint32_t pol, int type, co
             dmg = scale_protected_npc_damage(dmg, true);
         bool war = rivals::valid_player(ao) && rivals::valid_player(vo) && rivals::at_war(ao, vo);
         bool vic_imm = is_immune(vo);
-        auto dec = decide_damage(true, ao, vo, war, true, vic_imm);
+        auto dec = decide_damage(true, ao, vo, war, true, vic_imm, is_immune(ao));
         if (dec == DamageDecision::Block) {
             g_pvp_blocked++;
             if (war && vic_imm)
@@ -1361,7 +1361,6 @@ static int SK_THISCALL h_HutTD(void* comb, float dmg, uint32_t pol, int type, co
         if (dec == DamageDecision::ClampMainHut) {
             double now = H ? H->time_seconds() : 0.0;
             if (war && rivals::valid_player(ao) && rivals::valid_player(vo)) {
-                note_pvp_aggression(ao, vo);
                 note_pvp_hit_on(g_wipe[vo], now); // GD-10: record rival PvP damage on victim tribe
             }
             float cur_hp = F<float>(comb, 0x38);
@@ -1413,7 +1412,7 @@ static int SK_THISCALL h_ToolTD(void* comb, float dmg, uint32_t pol, int type, c
             dmg = scale_protected_npc_damage(dmg, true);
         bool war = rivals::valid_player(ao) && rivals::valid_player(vo) && rivals::at_war(ao, vo);
         bool vic_imm = is_immune(vo);
-        auto dec = decide_damage(true, ao, vo, war, false, vic_imm);
+        auto dec = decide_damage(true, ao, vo, war, false, vic_imm, is_immune(ao));
         if (dec == DamageDecision::Block) {
             g_pvp_blocked++;
             if (war && vic_imm)
@@ -1421,7 +1420,6 @@ static int SK_THISCALL h_ToolTD(void* comb, float dmg, uint32_t pol, int type, c
             return 0;
         }
         if (dec == DamageDecision::AllowPvp) {
-            note_pvp_aggression(ao, vo);
             note_pvp_hit_on(g_wipe[vo], H ? H->time_seconds() : 0.0); // GD-10
             g_tool_pvp_hits++;
         }
@@ -2341,7 +2339,7 @@ bool filter_citizen_damage(void* victim, void* attacker, uint32_t attacker_pol)
         (void)check_protected_npc_attack(vt, ao, true);
     bool war = rivals::valid_player(ao) && rivals::valid_player(vo) && rivals::at_war(ao, vo);
     bool vic_imm = is_immune(vo);
-    auto dec = decide_damage(true, ao, vo, war, false, vic_imm);
+    auto dec = decide_damage(true, ao, vo, war, false, vic_imm, is_immune(ao));
     if (dec == DamageDecision::Block) {
         g_pvp_blocked++;
         if (war && vic_imm)
@@ -2350,7 +2348,6 @@ bool filter_citizen_damage(void* victim, void* attacker, uint32_t attacker_pol)
     }
     if (dec == DamageDecision::AllowPvp) {
         double now = H ? H->time_seconds() : 0.0;
-        note_pvp_aggression(ao, vo);
         note_pvp_hit_on(g_wipe[vo], now);          // GD-10: rival PvP damage on defender villager
         note_pvp_target_hit(victim, ao, vo, now);  // GD-33: track villager kill for war food raid
         g_pvp_hits++;
@@ -5134,7 +5131,7 @@ static void host_tribe_ai_and_peace_tick(double now)
                 }
             }
             // 2. Peace / Shield auto-attack guard for BOTH host and guest tribes: cancel hostile order or combat target
-            // pointing at a rival player while not at War or while victim has wipe PvP immunity.
+            // pointing at a rival player while not at War or while either side has wipe PvP immunity.
             bool cancel_hostile = false;
             uint8_t* head = ai + 0x60C;
             uint8_t* first = *(uint8_t**)head;
@@ -5145,7 +5142,7 @@ static void host_tribe_ai_and_peace_tick(double now)
                     void* tt = resolve_tribe_from_obj(tgt);
                     uint8_t to = owner_of_tribe(tt);
                     if (rivals::valid_player(to) && to != (uint8_t)p &&
-                        (!rivals::at_war((uint8_t)p, to) || is_immune(to)))
+                        (!rivals::at_war((uint8_t)p, to) || is_immune(to) || is_immune((uint8_t)p)))
                         cancel_hostile = true;
                 }
             }
@@ -5158,7 +5155,7 @@ static void host_tribe_ai_and_peace_tick(double now)
                         void* tt = resolve_tribe_from_obj(obj);
                         uint8_t to = owner_of_tribe(tt);
                         if (rivals::valid_player(to) && to != (uint8_t)p &&
-                            (!rivals::at_war((uint8_t)p, to) || is_immune(to)))
+                            (!rivals::at_war((uint8_t)p, to) || is_immune(to) || is_immune((uint8_t)p)))
                             cancel_hostile = true;
                     }
                 }
