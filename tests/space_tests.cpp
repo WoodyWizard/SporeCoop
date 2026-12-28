@@ -573,6 +573,32 @@ static void test_deferred_rescue()
     CHECK(resolve_down_end(true, false, true, false, false) == DownAction::Cancel);
 }
 
+static void test_host_damage_place()
+{
+    using namespace squadron_logic;
+    const Place A{kSpaceMode, 0x80000011u}, B{kSpaceMode, 0x80000022u};
+    net::Writer w;
+    HostDamage{42.f, 9, {1.f, 2.f, 3.f}, 17}.write(w, A);
+    HostDamage hit;
+    net::Reader same(w.data.data(), w.size());
+    CHECK(hit.read(same, A) && hit.damage == 42.f && hit.type == 9 && hit.dir[2] == 3.f && hit.attacker == 17);
+    net::Reader jumped(w.data.data(), w.size());
+    CHECK(!hit.read(jumped, B)); // the receiver jumped before the packet arrived
+
+    // Legacy receivers stop after the attacker. A legacy sender omits the place entirely.
+    net::Reader old(w.data.data(), w.size());
+    CHECK(old.f32() == 42.f && old.u32() == 9 && old.f32() == 1.f && old.f32() == 2.f && old.f32() == 3.f);
+    CHECK(old.u16() == 17 && old.ok());
+    const size_t prefix = w.size() - old.left();
+    CHECK(prefix == 22 && old.left() == 8);
+    net::Reader legacy(w.data.data(), prefix);
+    CHECK(hit.read(legacy, A) && hit.attacker == 17);
+    for (size_t n = prefix + 1; n < w.size(); ++n) {
+        net::Reader truncated(w.data.data(), n);
+        CHECK(!hit.read(truncated, A));
+    }
+}
+
 static void test_fleet_leads()
 {
     printf("fleet leaders (BUG-1288)\n");
@@ -1284,6 +1310,7 @@ int main()
     test_rejoin_kept();
     test_rejoin_slot_pair();
     test_deferred_rescue();
+    test_host_damage_place();
     test_fleet_leads();
     test_audit_0717();
     test_colonize_mission();

@@ -111,6 +111,7 @@ static double g_leads_sent = -100;
 static uint32_t g_handovers, g_leads_tx, g_leads_rx, g_lead_state_tx, g_lead_state_rx, g_lead_relayed, g_lead_dropped,
     g_lead_hits_tx, g_lead_hits_rx, g_lead_damage_tx, g_lead_damage_rx;
 
+static squadron_logic::Place current_place() { return C.my_place ? C.my_place() : squadron_logic::Place{}; }
 static bool guest_leader() { return is_guest() && g_role == squadron_logic::FleetRole::Leader; }
 static bool leads_fleet() { return is_host() || guest_leader(); }
 static bool guest_led() { return g_leader != squadron_logic::kHostId && g_leader != squadron_logic::kNoLeader; }
@@ -780,10 +781,8 @@ static int SK_THISCALL h_TakeDamage(void* combat, float dmg, uint32_t pol, int t
                 send_lead_damage((uint8_t)owner, dmg, type, dir, aid); // BUG-1288: through the host
             else {
                 net::Writer w;
-                w.f32(dmg);
-                w.u32((uint32_t)type);
-                w.f32(dir ? dir[0] : 0); w.f32(dir ? dir[1] : 0); w.f32(dir ? dir[2] : 0);
-                w.u16(aid);
+                squadron_logic::HostDamage{dmg, type, {dir ? dir[0] : 0, dir ? dir[1] : 0, dir ? dir[2] : 0}, aid}
+                    .write(w, current_place());
                 C.sess->send_reliable_to((uint8_t)owner, net::MSG_UFO_DAMAGE, w);
             }
             g_damage_out++;
@@ -1905,8 +1904,6 @@ static std::vector<squadron_logic::PeerPlace> session_peers() // the other playe
     return out;
 }
 
-static squadron_logic::Place current_place() { return C.my_place ? C.my_place() : squadron_logic::Place{}; }
-
 // host: itself and every guest, `capable` from the families its HELLO listed (space 1.3 or newer: BUG-1282's gate)
 static std::vector<squadron_logic::PeerPlace> host_peers()
 {
@@ -2993,12 +2990,9 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         if (r.ok() && std::isfinite(dmg) && net::finite3(dir))
             queue_combat_hit(from, id, dmg, t, dir); // Pass 3 (SGA-09)
     } else if (type == net::MSG_UFO_DAMAGE && is_guest()) {
-        float dmg = r.f32();
-        int t = (int)r.u32();
-        float dir[3] = {r.f32(), r.f32(), r.f32()};
-        uint16_t att = r.u16();
-        if (r.ok() && std::isfinite(dmg) && net::finite3(dir))
-            queue_combat_damage(0, dmg, t, dir, att); // Pass 3 (SGA-09)
+        squadron_logic::HostDamage m;
+        if (from == squadron_logic::kHostId && m.read(r, g_cur_place))
+            queue_combat_damage(from, m.damage, m.type, m.dir, m.attacker);
     }
 }
 

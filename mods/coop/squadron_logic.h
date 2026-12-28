@@ -6,13 +6,16 @@
 // So every guest agrees on the leader (an older guest is simply not in the table), and a leader keeps its place
 // while it stays there: a player that arrives later never takes the lead (its game's natives are fresh, the
 // leader's are the ones the place has been fighting), and a short zoom out to the galaxy keeps it too (kLeaderGrace).
-// The place where the host is keeps the host-led path of 0.7.16 unchanged (MSG_UFO_STATE / HIT / DAMAGE).
+// The host still sends MSG_UFO_STATE / HIT / DAMAGE directly. DAMAGE may include a source place.
 #pragma once
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+
+#include "net/buffer.h"
+#include "net/validate.h"
 
 namespace squadron_logic {
 
@@ -34,6 +37,40 @@ struct Place {
     bool valid() const { return mode == kSpaceMode && world != 0; }
     bool operator==(const Place& o) const { return mode == o.mode && world == o.world; }
     bool operator!=(const Place& o) const { return !(*this == o); }
+};
+
+struct HostDamage {
+    float damage = 0;
+    int32_t type = 0;
+    float dir[3] = {};
+    uint16_t attacker = 0;
+
+    void write(net::Writer& w, Place source) const
+    {
+        w.f32(damage);
+        w.u32((uint32_t)type);
+        for (float v : dir)
+            w.f32(v);
+        w.u16(attacker);
+        // Legacy MSG_UFO_DAMAGE readers stop after the 22-byte prefix.
+        w.u32(source.mode);
+        w.u32(source.world);
+    }
+
+    bool read(net::Reader& r, Place here)
+    {
+        damage = r.f32();
+        type = (int32_t)r.u32();
+        for (float& v : dir)
+            v = r.f32();
+        attacker = r.u16();
+        if (!r.ok() || !std::isfinite(damage) || !net::finite3(dir) || !here.valid())
+            return false;
+        if (!r.left())
+            return true; // legacy host
+        const Place source{r.u32(), r.u32()};
+        return r.ok() && source == here;
+    }
 };
 
 // a player as one game sees it: its latest state's place; `capable`: it reads MSG_UFO_LEAD (space 1.3 or newer)
