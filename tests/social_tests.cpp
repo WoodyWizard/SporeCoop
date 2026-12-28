@@ -4,7 +4,6 @@
 #include <cstdio>
 #include <limits>
 #include "social_logic.h"
-#include "social_meter_queue.h"
 #include "wire/creature_social.h"
 
 static void test_meter_queue()

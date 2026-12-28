@@ -28,7 +28,6 @@
 #include "net/compat.h"
 #include "net/validate.h"
 #include "social_logic.h"
-#include "social_meter_queue.h"
 #include "wire/creature_social.h"
 #include "npc.h"
 #include "sporekit_game.hpp"
