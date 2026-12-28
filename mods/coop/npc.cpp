@@ -5487,47 +5487,24 @@ static void flush_away_pack_deaths()
     }
 }
 
+static void remove_away_posse(void* c)
+{
+    // During reload MinHook has already detached our detours. Use the engine
+    // entry point, never a saved trampoline. This local is not a guest proxy.
+    void* posse = game::in_creature_stage() && a_PosseGet ? skg::cdecl_call<void*>(a_PosseGet) : nullptr;
+    if (posse && a_PosseRemove && game::pack_member(c))
+        skg::thiscall<void>(a_PosseRemove, posse, c, 1u, 0u);
+    else
+        remove_guest_posse(c); // SaveGame may already have removed the raw list entry
+}
+
 static void clear_away_pack_locals(bool remove_creatures)
 {
     ++g_away_locals_gen;
     if (remove_creatures)
         check_away_pack_deaths();
-    if (g_away_pack_locals.empty())
-        return;
-    auto list = std::move(g_away_pack_locals);
-    g_away_pack_locals.clear();
-    if (!remove_creatures || !game::in_creature_stage())
-        return;
-    std::vector<game::LiveRef> refs;
-    refs.reserve(list.size());
-    for (const auto& m : list) {
-        if (!m.c || !game::creature_listed(m.c) || game::object_serial(m.c) != m.serial)
-            continue;
-        if (game::LiveRef r = game::live_ref(m.c, 0x18EB45Eu))
-            refs.push_back(r);
-    }
-    if (refs.empty())
-        return;
-    auto do_clear = [refs = std::move(refs)]() {
-        if (!game::in_creature_stage())
-            return;
-        void* posse = a_PosseGet ? skg::cdecl_call<void*>(a_PosseGet) : nullptr;
-        for (const game::LiveRef& ref : refs) {
-            void* c = game::live(ref);
-            if (!c || !game::creature_listed(c))
-                continue;
-            if (posse && o_PosseRemove && game::pack_member(c))
-                o_PosseRemove(posse, c, 1, 0);
-            if (!game::is_destroyed(c) && !game::destroy_pending(c))
-                game::destroy_creature(c);
-        }
-    };
-    if (g_away_pack_order_fix && H && H->run_outside_frame) {
-        H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
-                             new std::function<void()>(std::move(do_clear)));
-    } else {
-        do_clear();
-    }
+    npc_rules::retire_away_pack(g_away_pack_locals, remove_creatures && game::in_creature_stage(), kCreatureNoun,
+                                game::destroy_proxy, remove_away_posse);
 }
 static void away_snapshot(double now, bool force = false)
 {

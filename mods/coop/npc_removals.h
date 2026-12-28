@@ -12,6 +12,18 @@
 
 namespace npc_rules {
 
+// On host return, transfer temporary away-play members directly to the
+// save-visible destroy queue. A session leave instead hands them to local AI.
+template <class Members, class Enqueue>
+void retire_away_pack(Members& members, bool remove, uint32_t noun, Enqueue enqueue, void (*detach)(void*))
+{
+    if (remove)
+        for (const auto& m : members)
+            if (game::alive({m.c, m.serial, noun}))
+                enqueue(m.c, detach);
+    members.clear();
+}
+
 struct RemovalEpoch {
     uint32_t mode, stage, world;
     bool operator==(const RemovalEpoch&) const = default;

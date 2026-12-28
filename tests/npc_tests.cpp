@@ -297,6 +297,30 @@ static void test_destroy_pump()
     CHECK(posts == 2 && drains == 1);
 }
 
+static void test_away_pack_retirement()
+{
+    struct Member { void* c; uint32_t serial; };
+    int member;
+    local_npc = {&member, 8, 0x18EB45Eu};
+    std::vector<Member> members{{&member, 7}, {&member, 8}};
+    static int removed;
+    auto detach = [](void*) { ++removed; };
+    game::DestroyQueue queue;
+    int posted = 0;
+    auto enqueue = [&](void* p, void (*before)(void*)) {
+        ++posted;
+        queue.entries[p] = {local_npc, {}, false, true, before};
+    };
+    npc_rules::retire_away_pack(members, true, local_npc.noun, enqueue, detach);
+    CHECK(members.empty() && posted == 1 && removed == 0);
+    const auto* pending = queue.find(&member, 8);
+    CHECK(pending && pending->proxy && pending->before_destroy == detach);
+    members.push_back({&member, 8});
+    npc_rules::retire_away_pack(members, false, local_npc.noun, enqueue, detach);
+    CHECK(members.empty() && posted == 1); // leave keeps the local NPC
+    local_npc = {};
+}
+
 static void test_npc_removals()
 {
     using Task = void (*)(void*);
@@ -1618,6 +1642,7 @@ int main(int argc, char** argv)
     test_savestrip_rule();
     test_drive();
     test_pull_per_second();
+    test_away_pack_retirement();
     test_npc_removals();
     test_proxy_spawn_pass();
     test_field_dispatch();
