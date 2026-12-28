@@ -1314,6 +1314,25 @@ inline bool should_latch_exact_restore_world(bool need_food, bool food_applied)
     return !need_food || food_applied;
 }
 
+// Exact rejoin restores can spend a frame waiting for the next Cell food step.
+template<class Read, class Unlock, class Relock>
+inline std::optional<uint16_t> finish_exact_restore(const RestoreProgressMsg& rm, Read read_local_progress,
+                                                     Unlock unlock, Relock relock)
+{
+    ProgressMsg now_prog{};
+    if (!read_local_progress(now_prog))
+        return std::nullopt;
+    const uint16_t target = rm.parts_mask & kValidPartsMask;
+    const uint16_t current = now_prog.parts_mask & kValidPartsMask;
+    for (int idx = 0; idx < kCellParts; idx++) {
+        if ((current & ~target) & (1u << idx))
+            relock(idx);
+        if ((target & ~current) & (1u << idx))
+            unlock(idx);
+    }
+    return current;
+}
+
 struct GuestRestore {
     uint32_t applied_world = 0;
 
@@ -1332,8 +1351,8 @@ struct GuestRestore {
             const bool food_applied = need_food && food();
             if (!should_latch_exact_restore_world(need_food, food_applied))
                 return;
-            applied_world = world;
-            finish();
+            if (finish())
+                applied_world = world;
         };
         if (need_food)
             enqueue(commit);
@@ -1409,6 +1428,15 @@ inline bool read_cell_carryover_ack(net::Reader& r, int32_t& out_dna_delta)
         return false;
     out_dna_delta = d;
     return true;
+}
+
+// A transition changes the wallet without spending on an editor purchase.
+template<class Sample, class Set, class Resync>
+inline void set_transition_dna(float total, Sample sample, Set set_raw, Resync resync)
+{
+    sample(); // Preserve purchases since the previous sample, even if the reward hides the debit.
+    set_raw(total);
+    resync();
 }
 
 // Compute the exact Creature starting DNA after replacing Host's Cell leftover DNA with Guest's own leftover DNA.

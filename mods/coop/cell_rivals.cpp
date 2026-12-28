@@ -17,6 +17,8 @@
 
 namespace coop_core {
 void feed(const std::string& s);
+void dna_spend_sample();
+void dna_spend_resync();
 void dna_credit_guest_bonus(uint8_t pid, float amt);        // dna.cpp (BUG-1771 EARLY-01)
 void dna_adjust_guest_own_wallet(uint8_t pid, float delta); // dna.cpp (Pass 3 CC-06)
 uint32_t peer_mode(uint8_t id);
@@ -664,7 +666,8 @@ static void apply_cell_carryover_task(void*)
         const float want_dna = compute_carryover_creature_dna(cur_dna, g_carryover_msg.guest_leftover_dna,
                                                               g_carryover_msg.host_leftover_dna, &dna_delta);
         if (dna_delta != 0 && std::isfinite(want_dna))
-            game::dna_set_raw(want_dna);
+            set_transition_dna(want_dna, coop_core::dna_spend_sample, game::dna_set_raw,
+                               coop_core::dna_spend_resync);
     }
 
     g_carryover_applied = true;
@@ -1193,34 +1196,24 @@ static void schedule_food_rollbacks()
     });
 }
 
-static void finish_exact_restore(const cell_rivals_logic::RestoreProgressMsg& rm,
-                                 const cell_rivals_logic::ProgressMsg& cur, bool restored)
+static bool apply_exact_parts(const cell_rivals_logic::RestoreProgressMsg& rm, int old_food, bool restored)
 {
     using namespace cell_rivals_logic;
-    const uint16_t target_mask = (uint16_t)(rm.parts_mask & kValidPartsMask);
-    const uint16_t cur_mask = (uint16_t)(cur.parts_mask & kValidPartsMask);
-    const uint16_t missing = (uint16_t)(target_mask & ~cur_mask);
-    const uint16_t extra = (uint16_t)(cur_mask & ~target_mask);
-    for (int idx = 0; idx < kCellParts; idx++) {
-        if (extra & (uint16_t)(1u << idx)) {
-            queue_local_part_relock(idx);
-            restored = true;
-        }
-        if (missing & (uint16_t)(1u << idx)) {
-            queue_local_part_unlock(idx);
-            restored = true;
-        }
-    }
-    if (restored) {
+    const auto cur_mask = finish_exact_restore(rm, read_local_progress, queue_local_part_unlock, queue_local_part_relock);
+    if (!cur_mask)
+        return false;
+    const uint16_t target_mask = rm.parts_mask & kValidPartsMask;
+    if (restored || target_mask != *cur_mask) {
         g_sent_prog_once = false;
         g_rv.rejoin_restores_applied++;
         H->log(M, SK_INFO,
                "cell_rivals: exact rejoin restore applied: food %d -> %d, parts 0x%04X -> 0x%04X (Pass 2C #7)",
-               (int)cur.food, (int)rm.food, (unsigned)cur_mask, (unsigned)target_mask);
+               old_food, (int)rm.food, (unsigned)*cur_mask, (unsigned)target_mask);
         char nb[128];
         snprintf(nb, sizeof nb, "Cell Rivals progress restored (%d/1000)", (int)rm.food);
         coop_core::feed(nb);
     }
+    return true;
 }
 
 // ---- MSG_RIVALS_FACTION (81) Stage::Cell message handler ----
@@ -1794,7 +1787,7 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
                     return is_guest() && rivals_active() && cur_world == world_id::tracker().cur.serial &&
                            apply_food_in_step(rm.food, rm_spent, rm.plant);
                 },
-                [rm, cur, need_food] { finish_exact_restore(rm, cur, need_food); });
+                [rm, old_food = cur.food, need_food] { return apply_exact_parts(rm, old_food, need_food); });
             return;
         }
         if (r.left()) {
@@ -2055,7 +2048,8 @@ static void apply_draft_reward(void* ctx)
     const int32_t amt = reward.take(ready);
     if (amt <= 0)
         return;
-    game::dna_set_raw(game::dna() + (float)amt);
+    cell_rivals_logic::set_transition_dna(game::dna() + (float)amt, coop_core::dna_spend_sample,
+                                          game::dna_set_raw, coop_core::dna_spend_resync);
     reward.paid += amt;
     g_rv.payouts_applied++;
     H->log(M, SK_INFO, "cell_rivals: applied +%d Creature DNA draft payout (now %.0f)", (int)amt, game::dna());

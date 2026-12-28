@@ -42,6 +42,7 @@ static void test_cancelled_exact_restore()
                         [&] {
                             parts = 3;
                             ++finishes;
+                            return true;
                         });
     };
     request(true);
@@ -68,6 +69,50 @@ static void test_cancelled_exact_restore()
     restore = {};
     request(false);
     CHECK(queue.empty() && restore.applied(42) && finishes == 2, "parts-only restore completes immediately");
+}
+
+static void test_transition_wallet_and_exact_parts()
+{
+    using namespace cell_rivals_logic;
+    float dna = 120, last = dna, spent = 0;
+    auto sample = [&] {
+        spent += std::min(0.f, dna - last);
+        last = dna;
+    };
+    auto set_wallet = [&](float total) {
+        set_transition_dna(total, sample, [&](float amount) { dna = amount; }, [&] { last = dna; });
+    };
+    set_wallet(compute_carryover_creature_dna(dna, 20, 70));
+    sample();
+    CHECK(dna == 70 && spent == 0, "120 -> 70 carryover never sends a second -50 purchase");
+    spent = 0;
+    dna -= 12;
+    set_wallet(dna + 100);
+    sample();
+    CHECK(dna == 158 && spent == -12, "draft payout preserves the preceding purchase");
+
+    GuestRestore restore;
+    RestoreProgressMsg target{};
+    target.parts_mask = 1 << 3;
+    ProgressMsg live{};
+    live.parts_mask = target.parts_mask;
+    std::function<void()> task;
+    auto request = [&](bool readable) {
+        restore.request(42, true, [&](auto step) { task = step; }, [] { return true; }, [&, readable] {
+            return finish_exact_restore(target, [&](auto& p) { p = live; return readable; },
+                                        [&](int part) { live.parts_mask |= 1 << part; },
+                                        [&](int part) { live.parts_mask &= ~(1 << part); }).has_value();
+        });
+    };
+    request(false);
+    task();
+    CHECK(!restore.applied(42), "an unreadable progress snapshot keeps the restore retryable");
+    restore = {};
+    request(true);
+    live.parts_mask = 1 << 5; // a pickup and a relock between receipt and the food step
+    task();
+    CHECK(restore.applied(42) && live.parts_mask == target.parts_mask,
+          "exact restore compares the live mask after the food step");
 }
 
 static void test_reward_dispatch()
@@ -1222,6 +1267,7 @@ int main()
 {
     test_progress_and_parts();
     test_carryover_receipt();
+    test_transition_wallet_and_exact_parts();
     test_reward_dispatch();
     test_cancelled_exact_restore();
     test_policy_gates();
