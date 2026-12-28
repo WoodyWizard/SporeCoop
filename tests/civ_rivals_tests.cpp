@@ -255,16 +255,36 @@ static void test_guest_draft_resolution()
     q.forget(2);
     m.winner_pid = 255;
     q.receive(m, 3, 1);
-    q.drain(2);
+    assert(q.schedule(11));
+    q.drain(2, 11, true);
     assert(!q.empty() && applied.empty());
     ready = true;
-    q.drain(3);
+    assert(q.schedule(11));
+    q.drain(3, 11, true);
     assert(q.empty() && applied == std::vector<uint8_t>({2, 3}));
     ready = false;
     q.receive(m, 4, 4);
     ready = true;
-    q.drain(25);
+    assert(q.schedule(11));
+    q.drain(25, 11, true);
     assert(q.empty() && applied.size() == 2);
+
+    // A ready asset still needs DBPF checks and native model changes outside Present.
+    q.receive(m, 4, 26);
+    assert(applied.size() == 2 && !q.empty());
+    assert(q.schedule(10) && !q.schedule(10));
+    q.drain(26, 11, true); // stale callback
+    assert(q.schedule(11));
+    q.drain(26, 11, false); // saving
+    assert(applied.size() == 2 && !q.empty());
+    assert(q.schedule(11));
+    q.drain(26, 11, true);
+    assert(q.empty() && applied.back() == 4 && applied.size() == 3);
+    q.receive(m, 4, 27);
+    assert(q.schedule(11));
+    q.clear(); // session ended before the outside-frame callback
+    q.drain(27, 11, true);
+    assert(applied.size() == 3);
 }
 
 static void test_draft_and_wire_codecs()

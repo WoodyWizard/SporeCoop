@@ -43,6 +43,8 @@ class GuestDraftQueue {
     using Apply = bool (*)(const DraftApplyMsg&, uint8_t);
     Apply apply;
     std::vector<Pick> pending;
+    bool queued = false;
+    uint32_t queued_epoch = 0;
 
 public:
     explicit GuestDraftQueue(Apply fn) : apply(fn) {}
@@ -51,17 +53,35 @@ public:
     {
         // BUG-2014: the wire winner survives a disconnect during the draft.
         uint8_t winner = msg.winner_pid < kMaxPlayers ? msg.winner_pid : fallback_winner;
-        if (!apply(msg, winner) && pending.size() < 32)
+        if (pending.size() < 32)
             pending.push_back({msg, winner, now});
     }
 
-    void drain(double now)
+    bool schedule(uint32_t epoch)
     {
+        if (pending.empty() || queued)
+            return false;
+        queued = true;
+        queued_epoch = epoch;
+        return true;
+    }
+
+    void drain(double now, uint32_t epoch, bool can_apply)
+    {
+        if (!queued)
+            return;
+        queued = false;
+        if (epoch != queued_epoch || !can_apply)
+            return;
         std::erase_if(pending, [&](const Pick& p) { return now - p.queued_at > 20.0 || apply(p.msg, p.winner); });
     }
 
     bool empty() const { return pending.empty(); }
-    void clear() { pending.clear(); }
+    void clear()
+    {
+        queued = false;
+        pending.clear();
+    }
     void forget(uint8_t pid)
     {
         std::erase_if(pending, [pid](const Pick& p) { return p.msg.target_pid == pid; });

@@ -6953,8 +6953,16 @@ void tick(double now)
         apply_guest_perspective();
         guest_sync_player_diplomacy(now);
         guest_sync_host_species(now);
-        if (!g_in_save && a_CivSetDesign)
-            g_pending_draft_applies.drain(now);
+        // Neither a ready pick nor a retry may mount a DBPF or rebuild models in Present.
+        if (!g_pending_draft_applies.empty() && !g_in_save && a_CivSetDesign && H && H->run_outside_frame &&
+            g_pending_draft_applies.schedule(game::stage_epoch(modes::kCiv))) {
+            H->run_outside_frame([](void* generation) {
+                if ((uintptr_t)generation != g_away_drain_gen)
+                    return;
+                g_pending_draft_applies.drain(now_s(), game::stage_epoch(modes::kCiv),
+                                              active() && is_guest() && !g_in_save);
+            }, (void*)(uintptr_t)g_away_drain_gen);
+        }
     }
 }
 
