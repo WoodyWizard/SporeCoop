@@ -391,7 +391,17 @@ void register_commands_stages();
 void register_commands_ui();
 
 // ---- defined in dna.cpp ----
-extern uint32_t g_own_totals_ignored, g_own_gains_kept, g_own_deeds_given; // BUG-1469 (coop.progress)
+// Process-lifetime diagnostic counters for coop.status and coop.progress.
+struct DnaStats {
+    uint32_t rx = 0, fwd = 0, owed_paid = 0, kept_elsewhere = 0;
+    uint32_t spends_sent = 0, spends_got = 0, noticed = 0;
+    uint32_t paced = 0, solo_stale_totals = 0;
+    float paced_in = 0, paced_out = 0;
+    uint32_t own_totals = 0, own_applied = 0;
+    uint32_t own_totals_ignored = 0, own_gains_kept = 0, own_deeds_given = 0;
+};
+extern DnaStats g_dna_stats;
+
 extern bool g_away_dna_fix;
 extern bool g_dna_seen_ok;
 extern bool g_solo_await_fix;
@@ -404,21 +414,10 @@ extern float g_dna_seen;
 extern float g_dna_sent;
 extern float g_dna_spend;
 extern float g_dna_spend_owed;
-extern float g_paced_in;
-extern float g_paced_out;
 extern float g_solo_await;
 extern int g_pace_heard;
 extern std::vector<dna_ledger::Part> g_dna_out;
-extern uint32_t g_dna_fwd;
-extern uint32_t g_dna_noticed;
-extern uint32_t g_dna_owed_paid;
-extern uint32_t g_dna_own;
-extern uint32_t g_dna_rx;
-extern uint32_t g_dna_spends_got;
-extern uint32_t g_dna_spends_sent;
 void dna_owe_spendable(float amt, uint32_t world = 0);
-extern uint32_t g_paced;
-extern uint32_t g_solo_stale_totals;
 bool on_dna(float& delta);
 float dna_pace_gain(float amount);
 int dna_pace_announce();
@@ -443,7 +442,6 @@ int role_cooldown_left();
 // WP-D (BUG-1291): own DNA per player (dna_own.h)
 extern bool g_dna_bar_set_fix, g_bar_setback_fix;
 extern std::map<uint8_t, float> g_dna_sent_to;
-extern uint32_t g_own_totals, g_own_applied;
 extern bool g_own_heard;
 extern float g_own_bar_heard;
 bool own_dna_on();

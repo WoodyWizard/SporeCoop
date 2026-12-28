@@ -160,7 +160,7 @@ int c_status(void*, int, const char* const*, SkOut* out)
     SAY("%s", tribe::status().c_str());
     SAY("%s", cellsync::status().c_str());
     SAY("%s", notify::status().c_str());
-    SAY("dna notices: shown=%u gathering=%u\n", g_dna_noticed, (unsigned)g_dna_notices.open());
+    SAY("dna notices: shown=%u gathering=%u\n", g_dna_stats.noticed, (unsigned)g_dna_notices.open());
     {
         int sw = 0, sh = 0;
         H->screen_size(&sw, &sh);
@@ -172,21 +172,21 @@ int c_status(void*, int, const char* const*, SkOut* out)
     SAY("%s", squadron::status().c_str());
     SAY("%s", spacecoop::status().c_str());
     SAY("%s", gamefixes::status().c_str());
-    SAY("dna=%.1f (rx %u totals, forwarded %u gains) solo=%.1f owed=%.1f owed_paid=%u away=%d\n", game::dna(), g_dna_rx,
-        g_dna_fwd, g_wstate.solo_dna, g_dna_owed, g_dna_owed_paid, (int)g_wstate.host_away);
-    SAY("dna spend: unsent=%.1f sent=%u got=%u owed=%.1f seen=%.1f/%d\n", g_dna_spend, g_dna_spends_sent, g_dna_spends_got,
+    SAY("dna=%.1f (rx %u totals, forwarded %u gains) solo=%.1f owed=%.1f owed_paid=%u away=%d\n", game::dna(), g_dna_stats.rx,
+        g_dna_stats.fwd, g_wstate.solo_dna, g_dna_owed, g_dna_stats.owed_paid, (int)g_wstate.host_away);
+    SAY("dna spend: unsent=%.1f sent=%u got=%u owed=%.1f seen=%.1f/%d\n", g_dna_spend, g_dna_stats.spends_sent, g_dna_stats.spends_got,
         g_dna_spend_owed, g_dna_seen, (int)g_dna_seen_ok); // BUG-0466
     SAY("dna pace: div=%d setting=%d heard=%d paced=%u in=%.1f out=%.1f\n", pace_div(), settings::get(settings::kDnaPace),
-        g_pace_heard, g_paced, g_paced_in, g_paced_out); // BUG-0510
+        g_pace_heard, g_dna_stats.paced, g_dna_stats.paced_in, g_dna_stats.paced_out); // BUG-0510
     SAY("%s", own_dna_status().c_str()); // WP-D (BUG-1291)
     for (size_t i = g_chat.size() > 6 ? g_chat.size() - 6 : 0; i < g_chat.size(); i++)
         SAY("chat: %s\n", g_chat.messages[i].text.c_str());
     void* av = g_local;
     SAY("mode=0x%08X local=%p overlay-self=(%.1f %.1f ok=%.0f)\n", game::mode_id(), av, g_diag_ui.dbg_sc[0], g_diag_ui.dbg_sc[1], g_diag_ui.dbg_sc[2]);
     SAY("host_away=%d (times %u) solo_dna=%.1f solo_stale_totals=%u solo_dropped=%u kept_in_editor=%u\n", (int)g_wstate.host_away,
-        g_wstate.host_away_count, g_wstate.solo_dna, g_solo_stale_totals, g_wstate.solo_dropped, g_wstate.away_kept_in_editor); // BUG-1422
+        g_wstate.host_away_count, g_wstate.solo_dna, g_dna_stats.solo_stale_totals, g_wstate.solo_dropped, g_wstate.away_kept_in_editor); // BUG-1422
     SAY("host elsewhere=%d, its world's messages dropped %u, dna pending %.1f, own-world dna gains %u, welcome world %08X, share retries %u\n",
-        (int)world_gate_elsewhere(), g_wstate.place_dropped, dna_pending_total(), g_dna_own,
+        (int)world_gate_elsewhere(), g_wstate.place_dropped, dna_pending_total(), g_dna_stats.kept_elsewhere,
         g_sess.welcome_world(), g_transfer.share_retries); // BUG-0130, BUG-0231
     SAY("host save: known %08X (welcome %08X, followed %08X, heard %u), mine %08X, space_other=%d, announced %08X\n", host_save_known(),
         g_sess.welcome_world(), g_wstate.host_save, g_wstate.host_save_heard, g_mode == modes::kSpace ? modes::current_world() : 0,
@@ -1342,8 +1342,8 @@ void register_commands_core()
                        if (argc > 1 && !strcmp(argv[1], "resync"))
                            own_progress::resync();
                        SAY("%s", own_progress::status().c_str());
-                       SAY("  dna.cpp: totals_ignored=%u gains_kept=%u deeds_given=%u end_held=%u\n", g_own_totals_ignored,
-                           g_own_gains_kept, g_own_deeds_given, own_end_held_count());
+                       SAY("  dna.cpp: totals_ignored=%u gains_kept=%u deeds_given=%u end_held=%u\n", g_dna_stats.own_totals_ignored,
+                           g_dna_stats.own_gains_kept, g_dna_stats.own_deeds_given, own_end_held_count());
                        return 0;
                    },
                    nullptr, MT);

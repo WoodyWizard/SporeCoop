@@ -20,11 +20,10 @@ namespace coop_core {
 // WP-P1 / P2 of 0.7.17 (BUG-1469, own_progress.h): with all.shared_dna 2 every player's DNA and bar are its own: a gain
 // stays on the game that made it (nothing forwarded, nothing paced), the host sends no total and passes what its game
 // paid for a guest's deed (the hunt credit, the Actor scope) to that guest, a spend stays where it was made
-uint32_t g_own_totals_ignored = 0, g_own_gains_kept = 0, g_own_deeds_given = 0; // tests (coop.progress)
 
+DnaStats g_dna_stats;
 float g_dna_sent = -1;      // host: last broadcast total
 double g_dna_at = 0;        // host: when it was sent
-uint32_t g_dna_rx = 0, g_dna_fwd = 0;
 
 // DNA earned locally: the host's total is authoritative
 extern uint32_t g_mode;
@@ -71,10 +70,8 @@ LIFECYCLE_STATE("dna.gd_caps", lifecycle::kSession | lifecycle::kWorld, nullptr,
 bool g_away_dna_fix = true;
 COOP_FIX("core.away_dna", "BUG-0151", g_away_dna_fix, "core: DNA a guest earns while the host is away is kept");
 float g_dna_owed = 0;     // host: guests' DNA that arrived without an avatar
-uint32_t g_dna_owed_paid; // tests
 // BUG-0231 (GitHub #165, dna_route.h row 2): DNA a guest earns while it plays another world of
 // the host's stage stays in that world (0.7.3.0 sent it to the host's world).
-uint32_t g_dna_own = 0; // tests: gains kept in the guest's own world (row 2)
 // BUG-0466 (class G6, BUG-0423): a guest's own DNA spend (its own creature editor of a vote: the
 // editor takes the price from the game's GetEvolutionPoints when it closes) was never sent: the guest
 // forwards only gains (on_dna), so the host's next total (sent on a change and every 2 s) put the
@@ -90,12 +87,10 @@ static uint32_t g_dna_seen_epoch = 0;  // the Creature stage epoch of g_dna_seen
 float g_dna_spend = 0;          // guest: spent here, not sent yet (<= 0)
 static uint32_t g_dna_spend_world = 0; // the world it was spent in
 float g_dna_spend_owed = 0;     // host: guests' spends that arrived while it had no creature (<= 0)
-uint32_t g_dna_spends_sent = 0, g_dna_spends_got = 0; // tests
 void feed_kind(const std::string& s, const char* kind);
 // the DNA cause ledger and its notices (dna_ledger.h; player request 2026-11-01, BUG-0351)
 std::vector<dna_ledger::Part> g_dna_out; // host: the causes since the last total sent
 dna_ledger::Notices g_dna_notices;
-uint32_t g_dna_noticed;
 void dna_note(const dna_ledger::Part& p, uint8_t me)
 {
     if (dna_ledger::worth_a_notice(p, me))
@@ -122,7 +117,7 @@ void dna_notices_tick(double now)
     for (auto& p : g_dna_notices.due(now)) {
         bool mine = g_sess.connected() && p.player == g_sess.my_id();
         feed_kind(dna_ledger::notice_text(p, g_sess.name_of(p.player), mine), "good");
-        g_dna_noticed++;
+        g_dna_stats.noticed++;
     }
 }
 
@@ -133,8 +128,6 @@ bool guest_space_other();
 // decides (coop.ini [coop] dna_pace, 0 = the full sum) and announces the divisor with its totals
 // (MSG_DNA's and MSG_CELL_FOOD's optional tail); each gain is scaled once, where its game made it.
 int g_pace_heard = 1;          // guest: the host's divisor (1 until a total with one, or from an older host)
-uint32_t g_paced = 0;          // tests: gains scaled here
-float g_paced_in = 0, g_paced_out = 0; // tests: their sum before / after
 extern uint32_t g_world;
 // host: the players playing its world now (itself and the guests in its stage and world)
 static int pace_playing()
@@ -173,9 +166,9 @@ float dna_pace_gain(float amount)
     int div = pace_div();
     float out = dna_pace::share(amount, div);
     if (out != amount) {
-        g_paced++;
-        g_paced_in += amount;
-        g_paced_out += out;
+        g_dna_stats.paced++;
+        g_dna_stats.paced_in += amount;
+        g_dna_stats.paced_out += out;
         trace::line("dna", "pace 1/%d: +%.1f -> +%.1f", div, amount, out);
     }
     return out;
@@ -186,9 +179,9 @@ int dna_pace_meal(int amount) // Cell: an own meal's food points
     int div = pace_div();
     int out = g_pace_carry.take(amount, div);
     if (out != amount) {
-        g_paced++;
-        g_paced_in += (float)amount;
-        g_paced_out += (float)out;
+        g_dna_stats.paced++;
+        g_dna_stats.paced_in += (float)amount;
+        g_dna_stats.paced_out += (float)out;
         trace::line("dna", "pace 1/%d: meal +%d -> +%d", div, amount, out);
     }
     return out;
@@ -237,14 +230,14 @@ bool on_dna(float& delta)
             }
             if (who != actor::kNone && who != g_sess.my_id() && net::is_player(g_sess, who)) {
                 own_progress::give_gain(who, delta, cause);
-                g_own_deeds_given++;
+                g_dna_stats.own_deeds_given++;
                 LOG("dna: +%.0f of %s's deed goes to %s (own progress)", delta, g_sess.name_of(who).c_str(),
                     g_sess.name_of(who).c_str());
                 return false;
             }
         }
         if (delta > 0) {
-            g_own_gains_kept++;
+            g_dna_stats.own_gains_kept++;
             // WP-R1 (BUG-1472) / GD-26 (BUG-1808): revive progress debt reduces spendable DNA only;
             // never block AddEvolutionPoints so the evolution bar and brain upgrades still advance by the full gain.
             const float orig = delta;
@@ -263,7 +256,7 @@ bool on_dna(float& delta)
     }
     auto g = dna_route::guest_gain(guest, delta > 0, guest_elsewhere(), g_away_dna_fix && g_wstate.host_away);
     if (g == dna_route::Gain::Own) {
-        g_dna_own++;
+        g_dna_stats.kept_elsewhere++;
         trace::ev("dna", "own", "+%.0f kept in this world (the host plays another one)", delta);
         return true;
     }
@@ -368,7 +361,7 @@ bool on_dna(float& delta)
         w.f32(dna_pace_gain(delta)); // BUG-0510: its share, with the host's divisor (the host adds it whole)
     }
     g_sess.send_reliable_to(0, net::MSG_DNA_ADD, w);
-    g_dna_fwd++;
+    g_dna_stats.fwd++;
     return false; // applied when the host's total comes back
 }
 
@@ -382,7 +375,6 @@ bool g_solo_await_fix = true;
 COOP_FIX("core.solo_await", "BUG-0829", g_solo_await_fix, "creature: DNA a guest earned while the host was away moves its evolution bar once (older host totals are not applied over it)");
 float g_solo_await = 0;          // the solo DNA sent at the away end, its total not seen yet
 double g_solo_await_until = 0;
-uint32_t g_solo_stale_totals = 0; // tests: host totals older than the solo DNA, not applied
 
 // BUG-0466: the guest's own spends (see g_dna_spend above)
 void dna_spend_sample()
@@ -454,7 +446,7 @@ void dna_spend_tick(double now)
     net::Writer w;
     w.f32(g_dna_spend);
     g_sess.send_reliable_to(0, net::MSG_DNA_ADD, w);
-    g_dna_spends_sent++;
+    g_dna_stats.spends_sent++;
     last_send = now;
     g_dna_spend = 0;
 }
@@ -484,7 +476,7 @@ COOP_FIX("creature.own_dna_store", "BUG-1291", g_own_dna_store_fix,
 dna_own::Book g_book;
 static uint32_t g_book_serial = 0;
 std::map<uint8_t, float> g_dna_sent_to; // host: the last total sent to each guest
-uint32_t g_own_firsts = 0, g_own_spends = 0, g_own_loaded = 0, g_own_totals = 0, g_own_applied = 0; // tests
+uint32_t g_own_firsts = 0, g_own_spends = 0, g_own_loaded = 0; // tests
 bool g_own_heard = false; // guest: the host's last total was our own wallet
 float g_own_bar_heard = NAN;
 
@@ -1025,7 +1017,7 @@ void dna_send_spend(float amount)
     net::Writer w;
     w.f32(-amount);
     g_sess.send_reliable_to(0, net::MSG_DNA_ADD, w);
-    g_dna_spends_sent++;
+    g_dna_stats.spends_sent++;
 }
 
 std::string own_dna_status()
@@ -1034,7 +1026,7 @@ std::string own_dna_status()
     char b[260];
     snprintf(b, sizeof b, "own dna: on=%d fix=%d bar_set=%d store=%d heard=%d bar_heard=%.1f firsts=%u spends=%u loaded=%u totals=%u applied=%u steps=%u credited=%.1f edge=%d strays=%u gates=%d cause=%d early=%u\n",
              (int)own_dna_on(), (int)g_own_dna_fix, (int)g_dna_bar_set_fix, (int)g_own_dna_store_fix, (int)g_own_heard,
-             g_own_bar_heard, g_own_firsts, g_own_spends, g_own_loaded, g_own_totals, g_own_applied, g_book.steps,
+             g_own_bar_heard, g_own_firsts, g_own_spends, g_own_loaded, g_dna_stats.own_totals, g_dna_stats.own_applied, g_book.steps,
              g_book.credited, (int)g_own_dna_edge_fix, g_own_edge_strays, (int)g_own_dna_gates_fix, (int)g_own_dna_cause_fix,
              g_own_early);
     o += b;

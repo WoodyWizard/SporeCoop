@@ -660,7 +660,7 @@ void host_away_tick(double now)
                 feed(std::string(i18n::tr("DNA your partners earned meanwhile: +")) +
                      std::to_string((int)g_dna_owed));
                 g_dna_owed = 0;
-                g_dna_owed_paid++;
+                g_dna_stats.owed_paid++;
             } else if (o == dna_route::Owed::Clear) { // BUG-0233: another stage or world
                 LOG("owed DNA %.1f dropped: owed in world %08X, now mode %08X world %08X", g_dna_owed, g_dna_owed_world,
                     g_mode, g_world);
@@ -775,7 +775,7 @@ void host_away_tick(double now)
         w.f32(send_solo);
         w.u8(kDnaAddSoloAway); // GD-09 (BUG-1817): Host applies all.dna_pace + 300 DNA burst clamp
         g_sess.send_reliable_to(0, net::MSG_DNA_ADD, w);
-        g_dna_fwd++;
+        g_dna_stats.fwd++;
         if (g_solo_await_fix) { // BUG-0829: the host's totals until the one that pays it are older than it
             g_solo_await = dna_pace_gain(send_solo);
             g_solo_await_until = now + kSoloAwait;
@@ -1230,7 +1230,7 @@ static void frame_send_totals(double now)
                 g_sess.send_reliable_to(to[i].first, net::MSG_DNA, w);
                 g_dna_sent_to[to[i].first] = to[i].second;
                 if (tails[i].own())
-                    g_own_totals++;
+                    g_dna_stats.own_totals++;
             }
             g_dna_out.clear();
         }

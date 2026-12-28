@@ -1481,7 +1481,7 @@ static void flush_guest_dna_task(void*)
                 a.raise > 0 ? "" : a.raise < 0 ? " (the party's setback, BUG-1393)" : " (kept)",
                 dna_ledger::causes_text(req.parts).c_str());
             game::dna_set_and_bar(total, a.raise);
-            g_own_applied++;
+            g_dna_stats.own_applied++;
             for (auto& p : req.parts)
                 dna_note(p, g_sess.my_id());
         }
@@ -1521,7 +1521,7 @@ static void queue_guest_dna(const wire::dna::Total& msg, bool require_host_here)
     for (const auto& p : msg.parts)
         if (req.parts.size() < 16)
             req.parts.push_back(p);
-    g_dna_rx++;
+    g_dna_stats.rx++;
     if (!H)
         flush_guest_dna_task(nullptr);
     else if (!req.queued) {
@@ -1540,7 +1540,7 @@ static void handle_dna_message(net::Reader& r)
     g_away_total = {};
     const auto& parts = msg.parts;
     if (own_progress::active()) { // BUG-1469: our DNA and bar are our own (a host total is the host's)
-        g_own_totals_ignored++;
+        g_dna_stats.own_totals_ignored++;
         return;
     }
     if (g_solo_await > 0) { // BUG-0829 / CC-31
@@ -1552,7 +1552,7 @@ static void handle_dna_message(net::Reader& r)
         if (paid || H->time_seconds() > g_solo_await_until)
             g_solo_await = 0;
         else if (!g_wstate.host_away && dna_route::host_total(false, false, game::avatar() != nullptr) == dna_route::Total::Apply) {
-            g_solo_stale_totals++;
+            g_dna_stats.solo_stale_totals++;
             LOG("dna: host total %.0f before it added the %.0f DNA earned here while it was away: not applied (BUG-0829)",
                 msg.total, g_solo_await);
             for (auto& p : parts)
@@ -1573,7 +1573,7 @@ void dna_flush_pending_guest()
     if (!msg.matches_world(g_world))
         return;
     if (own_progress::active()) {
-        g_own_totals_ignored++;
+        g_dna_stats.own_totals_ignored++;
         return;
     }
     dna_pace_heard(msg.pace);
@@ -1608,7 +1608,7 @@ static void handle_dna_add_message(uint8_t from, net::Reader& r)
     if (!r.ok() || !std::isfinite(d))
         return;
     if (own_progress::active()) { // BUG-1469: a guest's DNA is its own (a stray forward is not the party's)
-        g_own_totals_ignored++;
+        g_dna_stats.own_totals_ignored++;
         return;
     }
     // BUG-2014: require active Creature stage (or Creature editor/load while away) and sender in host's world.
@@ -1682,7 +1682,7 @@ static void handle_dna_add_message(uint8_t from, net::Reader& r)
             g_dna_owed += wallet_gain; // in an editor or a load: paid when our creature is back
         }
     } else if (d < 0.f && d > -100000.f) { // BUG-0466: a guest's own spend
-        g_dna_spends_got++;
+        g_dna_stats.spends_got++;
         auto [bit, inserted] = g_dna_refund_budget.emplace(from, 500.f);
         bit->second = std::min(bit->second + (-d), 5000.f);
         if (dna_own_wallet(from, net::Family::creature)) // WP-D (BUG-1291): its own DNA only, the host's game untouched
