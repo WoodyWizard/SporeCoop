@@ -36,16 +36,26 @@ inline float creature_dna_popup_direct(bool fix, float raw_gain, float bar_step)
 inline bool combat_music_should_block_dec(int32_t cur_cnt) { return cur_cnt <= 0; }
 inline uint32_t combat_music_clamp_nonneg(int32_t cur_cnt) { return cur_cnt <= 0 ? 0u : (uint32_t)cur_cnt; }
 
+// Portable identity of a game noun. The engine-backed lookup lives in game.cpp (see game.h).
+struct LiveRef {
+    void* p = nullptr;
+    uint32_t serial = 0; // its cGameData::mID when it was taken
+    uint32_t noun = 0;
+    explicit operator bool() const { return p != nullptr; }
+};
+LiveRef live_ref(void* obj, uint32_t noun = 0); // {} unless obj is listed (with that noun) now
+bool alive(const LiveRef& r);                    // r.p is listed with r.noun now and is the same object (serial)
+inline void* live(const LiveRef& r) { return alive(r) ? r.p : nullptr; }
+
 } // namespace game
 
-#ifndef GAME_PURE_HELPERS_ONLY
+#if defined(_WIN32) && !defined(GAME_PURE_HELPERS_ONLY)
 
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "bone_rules.h"
-#include "game_live_ref.h"
 #include "net/protocol.h"
 #include "sporekit.h"
 

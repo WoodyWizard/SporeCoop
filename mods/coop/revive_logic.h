@@ -27,7 +27,7 @@
 #include <string>
 #include <vector>
 
-#include "game_live_ref.h"
+#include "game.h"
 #include "net/buffer.h"
 #include "net/compat.h"
 

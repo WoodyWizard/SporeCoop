@@ -1,5 +1,4 @@
 #include "coop_ui.h"
-#include "ui_dialog_state.h"
 #include "diag_coop.h"
 #include "trace.h"
 

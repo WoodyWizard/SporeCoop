@@ -13,7 +13,9 @@
 #include "tribe_rivals_logic.h"
 #include "drive_plan.h"
 #include "bone_rules.h"
-#include "worldobj_deferred.h"
+#define WOBJ_PORTABLE_ONLY
+#include "worldobj.h"
+#undef WOBJ_PORTABLE_ONLY
 #include "tribe_editors.h"
 #include "wire/tribe_anim.h"
 

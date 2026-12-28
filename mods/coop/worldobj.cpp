@@ -5,8 +5,6 @@
 #include "worldobj_corn.h"
 #include "worldobj_orn.h"
 #include "worldobj_space.h"
-#include "worldobj_snapshot.h"
-#include "worldobj_deferred.h"
 
 #include <windows.h>
 

@@ -8,7 +8,7 @@
 #include <utility>
 #include <vector>
 
-#include "game_live_ref.h"
+#include "game.h"
 
 namespace npc_rules {
 

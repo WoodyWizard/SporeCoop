@@ -12,7 +12,9 @@
 #include "fov.h"
 #undef FOV_PURE_HELPERS_ONLY
 #include "fov_logic.h"
-#include "ui_dialog_state.h"
+#define COOP_UI_PURE_HELPERS_ONLY
+#include "coop_ui.h"
+#undef COOP_UI_PURE_HELPERS_ONLY
 
 static int g_fail = 0;
 

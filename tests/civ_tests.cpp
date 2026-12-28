@@ -14,7 +14,9 @@
 #include "net/shared_ledger.h"
 #include "player_store.h"
 #include "ship_editor_logic.h"
-#include "worldobj_snapshot.h"
+#define WOBJ_PORTABLE_ONLY
+#include "worldobj.h"
+#undef WOBJ_PORTABLE_ONLY
 
 static int g_fail = 0;
 #define CHECK(c)                                                         \
