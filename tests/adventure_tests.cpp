@@ -109,6 +109,9 @@ static void test_journal_and_late_join()
     wire::adventure::GoalData g_after{1, 2, 1, 0, 0, 1, 0, 1};
     CHECK(hj.commit_goal(g_after) == nullptr); // sealed
 
+    CHECK(!hj.needs_restart(1, 5));
+    CHECK(hj.needs_restart(1, 3));
+    CHECK(hj.needs_restart(0, 3));
     // Backwards act triggers Replay reset signal
     CHECK(hj.commit_act(0) == HostJournal::ActResult::ResetNeeded);
 
@@ -528,6 +531,17 @@ static void test_unpaired_host_tracker()
     // Stale entry not seen for > 5 s is pruned automatically
     CHECK(tr.collect_ready(20.0, 2).empty());
     CHECK(tr.size() == 0);
+
+    ActorPairing pairing;
+    tr.note_unpaired(make_sample(31, 2, 80.f), 100, 21);
+    auto ready = tr.collect_ready(22, 2);
+    CHECK(ready.size() == 1);
+    if (ready.empty())
+        return;
+    UnpairedHostActor resolved;
+    CHECK(tr.resolve_spawn(ready.front(), pairing, resolved) && resolved.hp == 80.f);
+    pairing.force_pair(31, 42);
+    CHECK(!tr.resolve_spawn(ready.front(), pairing, resolved) && !tr.contains(31));
 }
 
 static void test_guest_journal_host_state_gate()

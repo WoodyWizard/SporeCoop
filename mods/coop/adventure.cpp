@@ -1926,8 +1926,7 @@ static void host_ensure_run(void* pm, int32_t act, int32_t state)
     wire::Key3 m = current_mission();
     if (!m.v[0] && !m.v[1] && !m.v[2])
         return;
-    bool restarted = g_host_journal.active() && state >= 0 && state <= 3 &&
-                     (g_host_journal.outcome != 0 || (act >= 0 && (uint32_t)act < g_host_journal.current_act));
+    bool restarted = g_host_journal.needs_restart(act, state);
     if (!g_host_journal.active() || g_host_journal.mission != m || g_last_playmode != pm || restarted) {
         host_start_fresh_run(pm, act, state, restarted ? "ensure_run reset" : "initial");
         if (restarted)
@@ -4803,11 +4802,9 @@ static void drain_adv_jobs_task(void*)
         case AdvJobKind::SpawnMissingActor: {
             if (!live || !is_run_follower() || act != job.spawn_act)
                 break;
-            const auto& u = job.spawn_actor;
-            if (g_pairing.local_for_host(u.host_key) != 0) {
-                g_unpaired_hosts.mark_paired(u.host_key);
+            UnpairedHostActor u;
+            if (!g_unpaired_hosts.resolve_spawn(job.spawn_actor, g_pairing, u))
                 break;
-            }
             if (!a_GetClass || !a_GetObjectType || !a_CreateObjectInstance || !a_ScenarioObjectActSetup)
                 break;
             void* data = modes::adventure_data();
