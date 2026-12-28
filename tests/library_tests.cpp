@@ -324,7 +324,7 @@ static void test_relay_and_repair_bad_cache()
 
     // Guest A announced this hash. Guest B requests it, but the host's
     // file changed after the host queued its paced send.
-    const std::map<uint8_t, std::set<uint64_t>> have{{1, {hash}}, {2, {hash}}};
+    const PeerHave have{{1, {{hash, {hash, key.group, 1}}}}, {2, {{hash, {hash, key.group, 0}}}}};
     std::map<uint64_t, std::set<uint8_t>> pending;
     auto relay = [&] {
         return host.request_relay(hash, 2, 0, have, pending, [](uint8_t peer) { return peer == 1; });
@@ -362,8 +362,64 @@ static void test_relay_and_repair_bad_cache()
     CK(!relay() && !host.can_supply_png(hash));
 }
 
+static void test_paced_foreign_relay_and_late_join()
+{
+    LibraryState host, guest;
+    constexpr uint32_t group = 0x40626200u;
+    PeerHave peers;
+    std::vector<PngMsg> cards;
+    for (int i = 0; i < 15; ++i) {
+        auto png = make_fake_png(i);
+        auto hash = content_hash64(png.data(), png.size());
+        cards.push_back({hash, group, 0, "A", "Card", png});
+        peers[1][hash] = {hash, group, 0};
+        CK(!host.should_want(hash, false, false));
+    }
+
+    // Guest 2 joins after guest 1 announced. The host did not adopt foreign cards.
+    ListMsg have, received;
+    host.append_shared_have(have, 2, peers, {});
+    const auto wire = encode_list(have);
+    CK(decode_list(wire.data(), wire.size(), received));
+    CK(received.have.size() == cards.size());
+    for (const auto& item : received.have) {
+        CK(item.group == group && item.flags == 0 && peers[1].count(item.hash));
+        CK(guest.should_want(item.hash, item.flags & 1, true));
+        CK(!guest.should_want(item.hash, item.flags & 1, false));
+    }
+
+    // All 15 requests are forwarded at once. Only one PNG may arrive every two seconds.
+    std::map<uint64_t, RelayAsk> asks;
+    std::map<uint64_t, std::set<uint8_t>> pending;
+    for (const auto& card : cards) {
+        auto holder = host.request_relay(card.hash, 2, 0, peers, pending, [](uint8_t p) { return p == 1; });
+        CK(holder == 1);
+        asks[card.hash] = RelayAsk{holder, 0, {}};
+    }
+    asks[123] = RelayAsk{3, 0, {}}; // A stalled holder must still time out.
+    for (size_t i = 0; i < cards.size(); ++i) {
+        double now = i * kSendPaceSec;
+        const auto bytes = encode_png_msg(cards[i]);
+        PngMsg png;
+        CK(decode_png_msg(bytes.data(), bytes.size(), png));
+        if (asks.at(png.hash).expired(now))
+            pending.erase(png.hash);
+        relay_received(asks, png.hash, 1, now);
+        CK(pending.erase(png.hash) && guest.ingest(png.hash, png.group, false, png.sender, png.name));
+    }
+    CK(asks.size() == 1 && asks.at(123).expired(kRelayAskTtlSec));
+    CK(guest.entries.size() == 15 && pending.empty() && host.entries.empty());
+
+    ListMsg self, after_leave;
+    host.append_shared_have(self, 1, peers, {});
+    peers.erase(1);
+    host.append_shared_have(after_leave, 2, peers, {});
+    CK(self.have.empty() && after_leave.have.empty());
+}
+
 int main()
 {
+    test_paced_foreign_relay_and_late_join();
     test_relay_and_repair_bad_cache();
     test_png_validation_and_filenames();
     test_index_roundtrip_and_corruption();

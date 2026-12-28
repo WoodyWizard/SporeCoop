@@ -345,6 +345,30 @@ inline bool decode_png_msg(const uint8_t* data, size_t len, PngMsg& out)
 
 // ---- Pure library state & policy ----
 
+constexpr double kRelayAskTtlSec = 15.0; // BUG-1701: expire stalled foreign creation relay requests and fall back
+struct RelayAsk {
+    uint8_t holder = 0;
+    double asked_at = 0.0;
+    std::set<uint8_t> failed; // holders that disconnected or timed out for this hash
+
+    bool expired(double now) const { return now - asked_at >= kRelayAskTtlSec; }
+};
+using PeerHave = std::map<uint8_t, std::map<uint64_t, HaveItem>>;
+
+inline void relay_received(std::map<uint64_t, RelayAsk>& asks, uint64_t hash, uint8_t from, double now)
+{
+    // The holder sends one PNG every kSendPaceSec. Measure idle time, not
+    // time spent queued behind other valid answers from the same holder.
+    auto done = asks.find(hash);
+    if (done == asks.end())
+        return;
+    if (done->second.holder == from)
+        for (auto& [_, ask] : asks)
+            if (ask.holder == from)
+                ask.asked_at = now;
+    asks.erase(done);
+}
+
 struct Entry {
     uint64_t hash = 0;
     AssetKey imported{};
@@ -427,10 +451,44 @@ class LibraryState {
             !(it->second.flags & kFlagNoShare) && is_creation_group(it->second.source_group));
     }
 
+    void append_shared_have(ListMsg& m, uint8_t recipient, const PeerHave& peers,
+                            const std::map<uint64_t, uint8_t>& owners) const
+    {
+        // Also offer previously received library creations flagged as foreign (origin_own = 0) so receivers who opt in
+        // can pull them, while default receivers skip them.
+        for (const auto& [h, e] : entries) {
+            if (m.have.size() >= kMaxListItems)
+                break;
+            if (!can_supply_png(h) || own_hashes.count(h))
+                continue;
+            // CORE-05: preserve origin_own=1 when offering active session participants' own creations from host cache.
+            uint8_t flags = owners.count(h) ? 1u : 0u;
+            m.have.push_back({h, e.source_group, flags});
+        }
+
+        // Late joiners missed the live Have relay. Include cards held only
+        // by other guests even if the host declined to import foreign PNGs.
+        if (!recipient)
+            return;
+        std::set<uint64_t> offered;
+        for (const auto& item : m.have)
+            offered.insert(item.hash);
+        for (const auto& [holder, cards] : peers) {
+            if (!holder || holder == recipient)
+                continue;
+            for (const auto& [hash, item] : cards) {
+                if (auto it = entries.find(hash); it != entries.end() && (it->second.flags & kFlagNoShare))
+                    continue;
+                if (offered.insert(hash).second)
+                    m.have.push_back({hash, item.group, (uint8_t)(owners.count(hash) || (item.flags & 1u))});
+            }
+        }
+    }
+
     // Record a waiting guest only if another peer can supply the requested PNG.
     template <class Readable>
     uint8_t request_relay(uint64_t hash, uint8_t from, uint8_t preferred,
-                          const std::map<uint8_t, std::set<uint64_t>>& have,
+                          const PeerHave& have,
                           std::map<uint64_t, std::set<uint8_t>>& pending, Readable readable) const
     {
         auto it = entries.find(hash);

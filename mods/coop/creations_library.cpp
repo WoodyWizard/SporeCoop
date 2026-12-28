@@ -116,16 +116,10 @@ struct PeerWant {
 };
 constexpr size_t kMaxSendQueue = kMaxListItems * 3u; // CORE-05: hold up to 3 guests x kMaxListItems without dropping
 constexpr size_t kMaxPendingWants = 512u;
-constexpr size_t kMaxPeerHave = 4096u;         // BUG-1745: cap per-peer hash set size
+constexpr size_t kMaxPeerHave = 4096u;         // BUG-1745: cap per-peer Have metadata
 constexpr size_t kMaxSessionOriginOwn = 16384u; // BUG-1745: cap session-wide origin_own map
 constexpr size_t kMaxPassRelayQueue = 32u;     // BUG-1745: bounded paced pass-through foreign PNG relay queue
 constexpr size_t kLibQueueBudget = 160u;       // BUG-1745: do not pile PNGs onto a congested peer link
-constexpr double kRelayAskTtlSec = 15.0; // BUG-1701: expire stalled foreign creation relay requests and fall back
-struct RelayAsk {
-    uint8_t holder = 0;
-    double asked_at = 0.0;
-    std::set<uint8_t> failed; // holders that disconnected or timed out for this hash
-};
 struct PassRelay {
     uint8_t peer = 0;
     uint32_t wid = 0;
@@ -133,7 +127,7 @@ struct PassRelay {
 };
 static std::deque<PeerWant> g_send_queue;
 static std::deque<PassRelay> g_pass_relay_q;
-static std::map<uint8_t, std::set<uint64_t>> g_peer_have;
+static PeerHave g_peer_have;
 static std::set<uint8_t> g_have_sent_to;
 static std::map<uint64_t, std::set<uint8_t>> g_pending_wants; // CORE-05: wants held until host receives the PNG from another guest
 static std::map<uint64_t, uint8_t> g_session_origin_own;      // CORE-05: hashes owned by an active participant in this session
@@ -895,7 +889,7 @@ static void send_relay_wants(const RelayWants& wants)
     }
 }
 
-static ListMsg build_my_have()
+static ListMsg build_my_have(uint8_t peer)
 {
     ListMsg m;
     m.subkind = kListHave;
@@ -904,19 +898,7 @@ static ListMsg build_my_have()
             break;
         m.have.push_back({h, op.group, 1u}); // origin_own = 1
     }
-    // Also offer previously received library creations flagged as foreign (origin_own = 0) so receivers who opt in
-    // can pull them, while default receivers skip them.
-    for (const auto& [h, e] : g_state.entries) {
-        if (m.have.size() >= kMaxListItems)
-            break;
-        if (!g_state.can_supply_png(h))
-            continue;
-        if (g_own_pngs.count(h))
-            continue;
-        // CORE-05: preserve origin_own=1 when offering active session participants' own creations from host cache.
-        uint8_t flags = (is_host() && g_session_origin_own.count(h)) ? 1u : 0u;
-        m.have.push_back({h, e.source_group, flags});
-    }
+    g_state.append_shared_have(m, peer, g_peer_have, g_session_origin_own);
     return m;
 }
 
@@ -926,11 +908,15 @@ static void announce_have_to(uint8_t peer)
         return;
     if (is_host() ? !peer_reads_lib(peer) : !host_reads_lib())
         return;
-    ListMsg m = build_my_have();
+    ListMsg m = build_my_have(peer);
     if (m.have.empty())
         return;
-    std::vector<uint8_t> wire = encode_list(m);
-    send_lib_payload(peer, library::kKindLibList, fnv(wire.data(), wire.size()), wire);
+    for (size_t i = 0; i < m.have.size(); i += kMaxListItems) {
+        ListMsg page;
+        page.have.assign(m.have.begin() + i, m.have.begin() + std::min(m.have.size(), i + kMaxListItems));
+        std::vector<uint8_t> wire = encode_list(page);
+        send_lib_payload(peer, library::kKindLibList, fnv(wire.data(), wire.size()), wire);
+    }
     g_have_sent_to.insert(peer);
 }
 
@@ -1227,7 +1213,7 @@ void library_tick(double now)
                 it = g_relay_asked.erase(it);
                 continue;
             }
-            if (now - ask.asked_at < kRelayAskTtlSec) {
+            if (!ask.expired(now)) {
                 ++it;
                 continue;
             }
@@ -1322,8 +1308,8 @@ void library_message(uint8_t kind, uint8_t from, uint8_t owner, const std::vecto
             want.subkind = kListWant;
             for (const auto& it : m.have) {
                 auto& ph = g_peer_have[from];
-                if (ph.size() < kMaxPeerHave)
-                    ph.insert(it.hash);
+                if (ph.size() < kMaxPeerHave || ph.count(it.hash))
+                    ph[it.hash] = it;
                 bool origin_own = (it.flags & 1u) != 0;
                 if (is_host() && from != 0 && origin_own &&
                     (g_session_origin_own.count(it.hash) || g_session_origin_own.size() < kMaxSessionOriginOwn))
@@ -1369,7 +1355,7 @@ void library_message(uint8_t kind, uint8_t from, uint8_t owner, const std::vecto
         if (is_host() && from != 0 && origin_own &&
             (g_session_origin_own.count(pm.hash) || g_session_origin_own.size() < kMaxSessionOriginOwn))
             g_session_origin_own[pm.hash] = from;
-        g_relay_asked.erase(pm.hash);
+        relay_received(g_relay_asked, pm.hash, from, H ? H->time_seconds() : 0.0);
         if (!g_state.should_want(pm.hash, origin_own, g_allow_foreign) || g_pending_png_hashes.count(pm.hash) ||
             g_pending_png_writes.size() >= kMaxPendingPngWrites) {
             relay_without_cache(pm.hash, from, data);
