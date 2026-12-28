@@ -10,6 +10,31 @@
 
 namespace coop_core {
 
+struct LegacyDnaSync {
+    uint32_t world = 0;
+    bool awaiting = false;
+
+    void observe(uint32_t next)
+    {
+        if (!next)
+            return; // An editor or loading state does not identify a new save.
+        if (world && next != world)
+            awaiting = true;
+        world = next;
+    }
+
+    // A PlayerState can overtake reliable MSG_DNA. Ignore untagged away totals
+    // and the first live batch after a switch. The next ordered refresh resumes gains.
+    bool accept(const dna_own::Tail& tail, uint32_t local, bool live)
+    {
+        if (awaiting && live && local == world && (!tail.has || tail.world == world)) {
+            awaiting = false;
+            return tail.has;
+        }
+        return tail.has || !awaiting;
+    }
+};
+
 static wire::dna::Total cache_away_total(wire::dna::Total msg, uint32_t host_world)
 {
     // Legacy packets omit the tail. Stamp the source only on the cached copy, leaving has/flags intact.
@@ -30,8 +55,8 @@ template<class Set, class Add>
 static bool apply_shared_total(const dna_own::Tail& tail, float total, float before, float bar, bool sync_bar,
                                Set set_and_bar, Add add)
 {
-    const bool has_bar = tail.has && std::isfinite(tail.bar);
-    const bool need_bar = has_bar && sync_bar && std::isfinite(bar) &&
+    const bool has_bar = sync_bar && tail.has && std::isfinite(tail.bar) && std::isfinite(bar);
+    const bool need_bar = has_bar &&
                           tail.bar > bar + 0.5f && tail.bar - bar < dna_own::kMaxStep;
     if (need_bar || (has_bar && total != before))
         set_and_bar(total, need_bar ? tail.bar - bar : 0.f);
@@ -985,6 +1010,7 @@ static uint32_t guest_dna_host_world()
     return host.mode == modes::kCreature ? host.world : 0;
 }
 
+static LegacyDnaSync g_legacy_dna;
 static wire::dna::Total g_away_total;
 float dna_pending_total() { return g_away_total.total; }
 
@@ -992,6 +1018,7 @@ float dna_pending_total() { return g_away_total.total; }
 static void core_state_end()
 {
     g_away_total = {};
+    g_legacy_dna = {};
     host_away_session_end();
     g_dna_owed = 0;
     g_dna_owed_world = 0;
@@ -1167,6 +1194,7 @@ bool has_session_password()
 
 static void handle_connected()
 {
+    g_legacy_dna.observe(g_sess.welcome_world());
     if (g_recent_servers_fix && !g_joining_addr.empty())
         recent_record(g_joining_addr);
     support::on_session_start();
@@ -1494,11 +1522,12 @@ static uint32_t g_guest_dna_gen = 1;
 
 static void observe_dna_host_world(uint32_t world)
 {
+    g_legacy_dna.observe(world);
     // Invalidate on the first mismatch, even if the host is back by the time we flush.
     if (g_away_total.total >= 0 && g_away_total.tail.world != world)
         g_away_total = {};
     auto& req = g_guest_dna_pending;
-    if (req.active && req.require_host_here && req.tail.world != world) {
+    if (req.active && (req.require_host_here || !req.tail.has) && req.tail.world != world) {
         req.active = false;
         req.parts.clear();
     }
@@ -1520,13 +1549,12 @@ static void flush_guest_dna_task(void*)
     if (dna_route::host_total(false, g_wstate.host_away, game::avatar() != nullptr) != dna_route::Total::Apply)
         return;
     const auto target = req.target(g_world);
-    if (target == wire::dna::Target::Ignore)
+    if (target == wire::dna::Target::Ignore || !g_legacy_dna.accept(req.tail, g_world, host_here()))
         return;
     dna_spend_sample(); // BUG-0466: a spend since the last tick is ours, not undone by this total
     float total = std::max(0.f, req.total + g_dna_spend); // a spend not sent yet stays off
     float before = game::dna();
     bool own = target == wire::dna::Target::Own;
-    bool has_bar = req.tail.has && std::isfinite(req.tail.bar);
     g_own_heard = own;
     g_own_bar_heard = req.tail.has ? req.tail.bar : NAN;
     if (own && g_dna_bar_set_fix) {
@@ -1548,11 +1576,15 @@ static void flush_guest_dna_task(void*)
     } else {
         // BUG-2023: in Shared Pool mode (all.shared_dna == 1), also catch up the evolution bar via tail.bar so
         // Guest's brain level / max HP / migration progress never lags behind Host after editor spends or reloads.
-        float cur_bar = has_bar ? game::evolution_bar() : NAN;
+        const float cur_bar = g_dna_bar_set_fix && req.tail.has ? game::evolution_bar() : NAN;
+        const bool has_bar = std::isfinite(cur_bar) && std::isfinite(req.tail.bar);
         if (apply_shared_total(req.tail, total, before, cur_bar, g_dna_bar_set_fix,
                                game::dna_set_and_bar, game::dna_add_raw)) {
-            LOG("dna: %.0f -> %.0f, bar %.1f -> party %.1f (shared, BUG-2023) cause=%s", before, total, cur_bar,
-                req.tail.bar, dna_ledger::causes_text(req.parts).c_str());
+            if (has_bar)
+                LOG("dna: %.0f -> %.0f, bar %.1f -> party %.1f (shared, BUG-2023) cause=%s", before, total, cur_bar,
+                    req.tail.bar, dna_ledger::causes_text(req.parts).c_str());
+            else
+                LOG("dna: %.0f -> %.0f cause=%s", before, total, dna_ledger::causes_text(req.parts).c_str());
             for (auto& p : req.parts)
                 dna_note(p, g_sess.my_id());
         }
@@ -1571,6 +1603,8 @@ static void queue_guest_dna(const wire::dna::Total& msg, bool require_host_here)
     req.require_host_here = require_host_here;
     req.total = msg.total;
     req.tail = msg.tail;
+    if (!req.tail.has && !req.tail.world)
+        req.tail.world = guest_dna_host_world();
     for (const auto& p : msg.parts)
         if (req.parts.size() < 16)
             req.parts.push_back(p);
@@ -1953,7 +1987,7 @@ static void handle_custom_message(uint8_t type, uint8_t from, net::Reader& r)
     if (from == 0 && gate_drops(type)) {
         if (type == net::MSG_DNA) {
             wire::dna::Total msg;
-            if (msg.read(r))
+            if (msg.read(r) && g_legacy_dna.accept(msg.tail, g_world, false))
                 g_away_total = cache_away_total(std::move(msg), guest_dna_host_world());
         }
         g_wstate.place_dropped++;

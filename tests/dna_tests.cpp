@@ -486,6 +486,13 @@ static void shared_wallet_and_legacy_cache()
     CHECK(apply({}, 155));
     CHECK(wallet == 155 && bar == 345); // a legacy gain still advances both
 
+    for (bool sync : {false, true}) {
+        float added = 0;
+        CHECK(apply_shared_total({true, 0, 345, 1}, 180, 155, sync ? NAN : 345.f, sync,
+                                 [](float, float) { CHECK(false); }, [&](float d) { added = d; }));
+        CHECK(added == 25);
+    }
+
     net::Writer old;
     old.f32(99);
     net::Reader reader(old.data.data(), old.size());
@@ -498,7 +505,27 @@ static void shared_wallet_and_legacy_cache()
     CHECK(!away_total_matches(cached, 1, 0));
     CHECK(cache_away_total(live, 0).total < 0);
     CHECK(live.target(2) == wire::dna::Target::Shared && !live.tail.has);
+    LegacyDnaSync sync;
+    sync.observe(1);
+    CHECK(sync.accept(live.tail, 1, true)); // Initial 0.7.15 host.
+    sync.observe(0); // Loading or editor.
+    sync.observe(2);
+    CHECK(!sync.accept(live.tail, 1, false)); // A late A packet must not be stamped as B.
+    CHECK(!sync.accept(live.tail, 2, false)); // No fresh in-world host yet.
+    sync.observe(2);
+    wallet = 10;
+    bar = 50;
+    if (sync.accept(live.tail, 2, true))
+        apply(live.tail, live.total);
+    CHECK(wallet == 10 && bar == 50); // First untagged total could still be from A.
+    CHECK(sync.accept(live.tail, 2, true) && apply(live.tail, 15));
+    CHECK(wallet == 15 && bar == 55); // Next ordered refresh is from B.
+    sync.observe(0);
+    sync.observe(2);
+    CHECK(sync.accept(live.tail, 2, true)); // Returning from the editor to B.
+    sync.observe(3);
     live.tail = {true, 0, 321, 3};
+    CHECK(sync.accept(live.tail, 3, true)); // Tagged current total needs no extra round trip.
     CHECK(!away_total_matches(cache_away_total(live, 1), 1, 1));
 }
 
