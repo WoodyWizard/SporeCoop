@@ -36,7 +36,7 @@ uint32_t Connection::peek_conn(const uint8_t* data, size_t n)
 }
 
 // payload of a reliable message that fits one packet (header + type, flags, len, rel_id)
-static constexpr size_t kRelPiece = kMaxPacket - packet::kHeader - 6;
+static constexpr size_t kRelPiece = kMaxPacket - packet::kHeader - packet::kReliableHeader;
 static_assert(kRelPiece == Connection::kMaxSingle, "Connection::kMaxSingle is one reliable piece");
 
 void Connection::send_reliable(uint8_t type, const Writer& w)
@@ -268,7 +268,7 @@ bool Connection::build_packet(uint32_t now, std::vector<uint8_t>& out, bool reli
                 break;
             if (!due(m))
                 continue;
-            if (w.size() + 6 + m.payload.size() > kMaxPacket || count == 255)
+            if (w.size() + packet::kReliableHeader + m.payload.size() > kMaxPacket || count == 255)
                 break;
             if (!peer_seq32 && m.type == MSG_WORLD_CHUNK && !legacy_world_tx_)
                 legacy_world_tx_ = seq;

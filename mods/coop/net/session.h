@@ -1,6 +1,7 @@
 // Coop session: host (server for up to 3 guests) or client. Game-agnostic.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <functional>
 #include <memory>
@@ -9,6 +10,7 @@
 #include <vector>
 
 #include "connection.h"
+#include "packet.h"
 #include "protocol.h"
 #include "transport.h"
 #include "utf8.h"
@@ -331,27 +333,54 @@ private:
 
 constexpr size_t kWorldChunkBytes = 1000;
 
-// Count each file separately. The sender emits one chunk even for an empty file.
+// Pack the ordered transfer exactly as Connection::build_packet does, without
+// copying chunk data. The live guard still covers retries and unrelated traffic.
+template <class Files>
+size_t world_packet_count(size_t offer_bytes, const Files& files, size_t done_bytes)
+{
+    size_t packets = 1, used = packet::kHeader;
+    auto pack = [&](size_t payload) {
+        const size_t bytes = packet::kReliableHeader + payload;
+        if (used + bytes > kMaxPacket) {
+            ++packets;
+            used = packet::kHeader;
+        }
+        used += bytes;
+    };
+    pack(offer_bytes);
+    Writer chunk_header;
+    WorldChunk{}.write(chunk_header);
+    for (const auto& f : files) {
+        Writer file;
+        WorldFile{0, (uint32_t)f.data.size(), f.rel}.write(file);
+        pack(file.size());
+        size_t left = f.data.size();
+        do { // The sender emits one chunk even for an empty file.
+            const size_t n = std::min(left, kWorldChunkBytes);
+            pack(chunk_header.size() + n);
+            left -= n;
+        } while (left);
+    }
+    pack(done_bytes);
+    return packets;
+}
+
 template <class Files>
 bool send_world_offer(Session& s, uint8_t peer, uint32_t world_id, const std::string& planet,
-                      const Files& files, const char* update_notice)
+                      const Files& files, const char* update_notice, size_t done_bytes = sizeof(uint32_t))
 {
+    auto* conn = s.conn_to(peer);
+    if (!conn)
+        return false;
     WorldOffer off;
     off.world_id = world_id;
     off.planet = planet;
     off.file_count = (uint16_t)files.size();
-    size_t chunks = 0;
-    for (const auto& f : files) {
-        size_t n = f.data.size();
-        off.total_size += (uint32_t)n;
-        chunks += n ? 1 + (n - 1) / kWorldChunkBytes : 1;
-    }
-    // One full chunk per packet. Leave the live wrap guard in place for
-    // extra packets spent on retries and unrelated traffic.
-    auto* conn = s.conn_to(peer);
-    if (!conn)
-        return false;
-    if (!conn->peer_seq32 && chunks > Connection::kLegacyWorldPackets) {
+    for (const auto& f : files)
+        off.total_size += (uint32_t)f.data.size();
+    Writer w;
+    off.write(w);
+    if (!conn->peer_seq32 && world_packet_count(w.size(), files, done_bytes) > Connection::kLegacyWorldPackets) {
         Writer notice;
         notice.str8(update_notice);
         s.send_reliable_to(peer, MSG_NOTICE, notice);
@@ -359,8 +388,6 @@ bool send_world_offer(Session& s, uint8_t peer, uint32_t world_id, const std::st
             s.cb.compat(peer, update_notice, false);
         return false;
     }
-    Writer w;
-    off.write(w);
     return s.send_reliable_to(peer, MSG_WORLD_OFFER, w);
 }
 

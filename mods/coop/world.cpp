@@ -87,6 +87,13 @@ struct Out {
     size_t rate_acked = 0;
     double chunks_per_sec = 0.0;
     bool rate_sampled = false;
+
+    net::Writer done_message() const
+    {
+        net::Writer w;
+        world_resume::WorldDone{world_id, resume_receipt != 0, resume_receipt}.write(w);
+        return w;
+    }
 };
 
 // BUG-1744: release Out::files immediately whenever a transfer completes, cancels, or is replaced
@@ -3298,7 +3305,8 @@ void tick(net::Session& s)
             continue;
         if (!o.header_sent) {
             if (!net::send_world_offer(s, o.peer, o.world_id, o.planet, o.files,
-                                       i18n::tr("This world is too large for the guest's version. Update SporeCoop on the guest's computer."))) {
+                                       i18n::tr("This world is too large for the guest's version. Update SporeCoop on the guest's computer."),
+                                       o.done_message().size())) {
                 release_out(o); // missing peer or incompatible transfer
                 continue;
             }
@@ -3348,16 +3356,7 @@ void tick(net::Session& s)
         int budget = 300;
         while (budget-- > 0 && s.pending_to(o.peer) < window && !o.done) {
             if (o.fi >= o.files.size()) {
-                world_resume::WorldDone done;
-                done.world_id = o.world_id;
-                if (o.resume_receipt != 0) {
-                    done.has_receipt = true;
-                    done.resume_receipt = o.resume_receipt;
-                    done.flags = 0;
-                }
-                net::Writer w;
-                done.write(w);
-                s.send_reliable_to(o.peer, net::MSG_WORLD_DONE, w);
+                s.send_reliable_to(o.peer, net::MSG_WORLD_DONE, o.done_message());
                 uint64_t ms = GetTickCount64() - o.t0;
                 size_t bytes = 0;
                 for (auto& f : o.files)

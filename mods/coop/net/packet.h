@@ -7,6 +7,7 @@ namespace net::packet {
 
 // magic, protocol, connection, sequence, ACK, ACK bits and message count
 constexpr size_t kHeader = 4 + 2 + 4 + 2 + 2 + 16 + 1;
+constexpr size_t kReliableHeader = 1 + 1 + 2 + 2; // type, flags, length, reliable id
 
 struct Message {
     uint8_t type, flags;

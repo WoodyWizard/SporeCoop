@@ -7159,6 +7159,39 @@ static void test_legacy_buffered_chunk_wrap()
     CHECK(receiver.legacy_exhausted() && chunks == 1);
 }
 
+// Compare preflight with the actual reliable packet builder at the MTU boundary.
+static void test_world_packet_count()
+{
+    for (bool receipt : {false, true}) {
+        for (size_t bytes : {0u, 999u, 1000u, 1001u, 2000u}) {
+            Connection sender;
+            const std::vector<slotfs::File> files{{std::string(106, 'a'), std::vector<uint8_t>(bytes)}};
+            Writer offer, header, done;
+            WorldOffer{1, (uint32_t)bytes, 1, "World"}.write(offer);
+            WorldFile{0, (uint32_t)bytes, files[0].rel}.write(header);
+            world_resume::WorldDone{1, receipt, 123}.write(done);
+            sender.send_reliable(MSG_WORLD_OFFER, offer);
+            sender.send_reliable(MSG_WORLD_FILE, header);
+            size_t off = 0;
+            do {
+                Writer chunk;
+                const size_t n = std::min(bytes - off, kWorldChunkBytes);
+                WorldChunk{0, (uint32_t)off, std::vector<uint8_t>(n)}.write(chunk);
+                sender.send_reliable(MSG_WORLD_CHUNK, chunk);
+                off += n;
+            } while (off < bytes);
+            sender.send_reliable(MSG_WORLD_DONE, done);
+            std::vector<uint8_t> packet;
+            size_t count = 0;
+            while (sender.build_packet(1, packet))
+                ++count;
+            CHECK(count == world_packet_count(offer.size(), files, done.size()));
+            if (bytes == 1000)
+                CHECK(count == (receipt ? 2u : 1u));
+        }
+    }
+}
+
 static void test_legacy_oversize_world()
 {
     WorldLink link(false);
@@ -7212,11 +7245,32 @@ static void test_legacy_oversize_world()
     modern.frame();
     CHECK(offered.total_size == size && offered.file_count == 1 && offered.world_id == 42);
 
+    // The second header and full chunk need 1208 bytes together, one
+    // extra packet even though exactly 65533 chunks are queued.
+    files[0].data.resize(65532000);
+    files.resize(2);
+    files[1].rel = std::string(146, 'a') + ".spo";
+    files[1].data.resize(1000);
+    Writer offer;
+    WorldOffer{44, 65533000, 2, "World"}.write(offer);
+    CHECK(world_packet_count(offer.size(), files, 4) == 65534);
+    CHECK(!send_world_offer(host, 1, 44, "World", files, update));
+    link.frame();
+    printf("legacy 65533 chunks: offers=%u warnings=%u notices=%u connected=%d\n",
+           offers, warnings, notices, guest.connected());
+    CHECK(offers == 0 && warnings == 2 && notices == 2 && guest.connected());
+    files[1].rel.resize(142); // Exactly 1200 bytes with the chunk.
+    CHECK(world_packet_count(offer.size(), files, 4) == 65533);
+    CHECK(send_world_offer(host, 1, 45, "World", files, update));
+    link.frame();
+    CHECK(offers == 1 && notices == 2 && guest.connected());
+    files.resize(1);
+
     // Refusal is scoped to this transfer. Same peer can still receive a smaller world.
     files[0].data.resize(2000);
     CHECK(send_world_offer(host, 1, 43, "Small", files, update));
     link.frame();
-    CHECK(offers == 1 && notices == 1 && guest.connected());
+    CHECK(offers == 2 && notices == 2 && guest.connected());
 }
 
 static void test_legacy_world_wrap()
@@ -8322,6 +8376,7 @@ int main(int argc, char** argv)
         {"test_legacy_gameplay_wrap", test_legacy_gameplay_wrap},
         {"test_legacy_reordered_world_offer", test_legacy_reordered_world_offer},
         {"test_legacy_buffered_chunk_wrap", test_legacy_buffered_chunk_wrap},
+        {"test_world_packet_count", test_world_packet_count},
         {"test_legacy_oversize_world", test_legacy_oversize_world},
         {"test_legacy_world_wrap", test_legacy_world_wrap},
         {"test_world_packet_wrap", test_world_packet_wrap},
