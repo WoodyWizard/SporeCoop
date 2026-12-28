@@ -6988,6 +6988,19 @@ static void test_world_packet_wrap()
     auto& b = *guest.conn_to(0);
     CHECK(!a.pending_reliable() && !b.pending_reliable());
 
+    // Fleet damage echoes the guest clock, even with a different host clock
+    // and reordered poses. Exercise the negotiated session before bulk traffic.
+    guest.clock = []() -> uint32_t { return g_fake_ms + 60000; };
+    guest.send_state({});
+    guest.flush_now();
+    ++g_fake_ms;
+    guest.send_state({});
+    guest.flush_now();
+    std::reverse(gnet.out.begin(), gnet.out.end());
+    route(gnet, hnet);
+    host.update_receive();
+    CHECK(host.peer_pose_ms(1) == g_fake_ms + 60000);
+
     Writer chunk;
     chunk.data.resize(1024);
     uint32_t delivered = 0;
