@@ -1804,10 +1804,10 @@ static void build_dialog()
         }
         if (A.vote_active && A.vote_active())
             return;
-        if (g_share_mode == ShareBtnMode::JoinAdventure && A.role() == 2) { // BUG-1607: guest 1-click Join Adventure in Galaxy Menu
+        if (g_share_mode == ShareBtnMode::JoinAdventure) { // join_host_adventure rechecks the live offer and mode
             std::string err;
             if (A.join_adventure_do && A.join_adventure_do(err)) {
-                set_status(T("Joining host's adventure..."), kYellow, 8);
+                set_status(T("Joining adventure..."), kYellow, 8);
                 open(false);
             } else {
                 set_status(err.empty() ? T("Cannot join adventure right now") : err,
@@ -1816,7 +1816,7 @@ static void build_dialog()
             g_dirty = true;
             return;
         }
-        if (A.role() != 1 || g_share_mode == ShareBtnMode::JoinAdventure)
+        if (A.role() != 1)
             return;
         int why = share_blocked();
         std::string planet, said;
@@ -2621,10 +2621,11 @@ static void refresh_lobby()
     std::string adv_join_title;
     bool vote_now = A.vote_active && A.vote_active();
     bool can_start = vote_now && host && A.can_start_vote_now && A.can_start_vote_now();
-    bool guest_join_adv = !vote_now && !host && A.join_adventure_offer && A.join_adventure_offer(adv_join_title);
-    show(D.share_btn, vote_now ? can_start : host || guest_join_adv);
+    bool join_adv = show_adventure_join(A.role(), vote_now,
+                                               A.join_adventure_offer && A.join_adventure_offer(adv_join_title));
+    show(D.share_btn, vote_now ? can_start : host || join_adv);
     std::string resume; // BUG-1434: a host in the galaxy menu continues the co-op world it played last
-    bool can_resume = host && share_why == 1 && A.resume && A.resume(resume);
+    bool can_resume = host && !join_adv && share_why == 1 && A.resume && A.resume(resume);
     bool show_more = false;
     if (can_resume) {
         auto worlds = A.coop_worlds ? A.coop_worlds() : std::vector<SavedWorld>{};
@@ -2691,13 +2692,13 @@ static void refresh_lobby()
     }
     if (D.share_more)
         show(D.share_more, show_more && !vote_now);
-    enable(D.share_btn, vote_now ? can_start : guest_join_adv || !share_why || can_resume);
-    g_share_mode = guest_join_adv ? ShareBtnMode::JoinAdventure
+    enable(D.share_btn, vote_now ? can_start : join_adv || !share_why || can_resume);
+    g_share_mode = join_adv ? ShareBtnMode::JoinAdventure
                    : vote_now     ? ShareBtnMode::StartNow
                    : can_resume   ? ShareBtnMode::ContinueWorld
                                   : ShareBtnMode::SendWorld;
     std::string share_cap;
-    if (guest_join_adv) {
+    if (join_adv) {
         share_cap = T("Join Adventure");
     } else if (vote_now) {
         share_cap = T("Start now");
@@ -3769,7 +3770,7 @@ static std::string tooltip_for(const std::string& name)
     if (name == "share") {
         switch (g_share_mode) {
         case ShareBtnMode::JoinAdventure:
-            return T("Launch and join the host's active Galactic Adventure");
+            return T("Join your partner's Galactic Adventure");
         case ShareBtnMode::StartNow:
             return T("Start the pending evolution or stage transition now");
         case ShareBtnMode::ContinueWorld:

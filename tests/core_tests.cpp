@@ -2185,6 +2185,14 @@ int main()
         CHECK(!coop_ui::can_compare_worlds(true, creature, menu));
         CHECK(coop_ui::can_compare_worlds(true, creature, creature));
 
+        // A partner can start Quick Play while the host is in the galaxy menu (BUG-1789).
+        for (int role : {1, 2}) {
+            CHECK(coop_ui::show_adventure_join(role, false, true));
+            CHECK(!coop_ui::show_adventure_join(role, true, true));
+            CHECK(!coop_ui::show_adventure_join(role, false, false));
+        }
+        CHECK(!coop_ui::show_adventure_join(0, false, true));
+
         // A finished download moves to a queued and then an active load, without waiting again.
         using coop_ui::guest_world_status_key;
         CHECK(!strcmp(guest_world_status_key(false, false, false), "Waiting for the host's world..."));

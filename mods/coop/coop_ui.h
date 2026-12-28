@@ -28,6 +28,11 @@ inline bool can_compare_worlds(bool has_adapter, uint32_t local_mode, uint32_t p
     return has_adapter && local_mode == peer_mode;
 }
 
+inline bool show_adventure_join(int role, bool voting, bool offered)
+{
+    return (role == 1 || role == 2) && !voting && offered;
+}
+
 // Guest lobby after network progress disappears and before a stage adapter takes over.
 inline const char* guest_world_status_key(bool loading, bool load_queued, bool left_space)
 {
