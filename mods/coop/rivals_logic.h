@@ -14,6 +14,8 @@
 #include <utility>
 #include <vector>
 
+#include "net/utf8.h"
+
 namespace rivals {
 
 constexpr int kStages = 5;
@@ -1761,9 +1763,10 @@ struct PersistedWorld {
         for (const auto& [name, key] : players) {
             if (name.empty() || key.empty())
                 continue;
-            // Old name: fields discarded whitespace and non-ASCII bytes. Only
-            // migrate an exact spelling with no competing legacy match.
-            if (sanitize_key(name, 32) == name &&
+            // A shorter legacy name may have lost whitespace or non-ASCII characters
+            // from an offline owner. Only a full roster name of printable ASCII
+            // rules out any lost code points. Leave other keys for explicit adoption.
+            if (name.size() == utf8::kNameMax && sanitize_key(name, 32) == name &&
                 std::count_if(players.begin(), players.end(), [&](const auto& p) {
                     return sanitize_key(p.first, 32) == name;
                 }) == 1)

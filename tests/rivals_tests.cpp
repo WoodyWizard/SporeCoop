@@ -2002,10 +2002,24 @@ static void test_handoff_names_and_unconfirmed_legacy_history()
     PersistedWorld legacy;
     legacy.chronicle_by_key["name:Alice"] = 35;
     legacy.chronicle_by_key["name:AnnA"] = 60;
-    legacy.adopt_handoff_names({{"Ann A", "s:a"}, {"AnnA", "s:b"}, {"Alice", "host"}}, live);
-    CHECK(legacy.chronicle_by_key["host"] == 35 && legacy.chronicle_by_key.count("name:AnnA") &&
-              !legacy.chronicle_by_key.count("s:a") && !legacy.chronicle_by_key.count("s:b"),
-          "only a unique, lossless legacy name may migrate");
+    legacy.stage_wins_by_key["name:AnnA"] = 1;
+    legacy.history.push_back({Stage::Cell, 255, 60, "stage win", "name:AnnA"});
+    live.history = legacy.history;
+    legacy.adopt_handoff_names({{"AnnA", "s:b"}}, live);
+    CHECK(!legacy.chronicle_by_key.count("s:b") && !legacy.stage_wins_by_key.count("s:b") &&
+              live.history[0].player_key == "name:AnnA",
+          "joining first cannot claim a victory saved for a spaced legacy name");
+    const std::string exact = "abcdefghijklmnopqrstuvwx";
+    legacy.chronicle_by_key["name:" + exact] = 42;
+    legacy.adopt_handoff_names({{"Ann A", "s:a"}, {"AnnA", "s:b"}, {"Alice", "host"}, {exact, "s:c"}}, live);
+    CHECK(legacy.chronicle_by_key.count("name:AnnA") && legacy.stage_wins_by_key["name:AnnA"] == 1 &&
+              !legacy.chronicle_by_key.count("s:a") && !legacy.chronicle_by_key.count("s:b") &&
+              legacy.history[0].player_key == "name:AnnA",
+          "a later join leaves ambiguous legacy credit available for explicit adoption");
+    CHECK(!legacy.chronicle_by_key.count("host") && legacy.chronicle_by_key["s:c"] == 42,
+          "only a full-length ASCII name rules out a discarded character");
+    legacy.adopt_key("name:Alice", "host", &live);
+    CHECK(legacy.chronicle_by_key["host"] == 35, "explicit legacy adoption still works");
     const std::string blob = "cfg 1 1 1 1 1 300 3 1\nhis 0 1 100 stage win\nhis 4 1 150 Galaxy Core\n";
     CHECK(legacy.decode({blob.begin(), blob.end()}) && legacy.history.size() == 2 &&
               legacy.history[0].player_id == 255 && legacy.history[1].player_id == 255,
