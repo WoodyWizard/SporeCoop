@@ -2159,8 +2159,53 @@ static void test_marker_uid_allocation()
     CHECK(host.state.markers.size() == 3);
 }
 
+static void test_concurrent_undo_conflicts()
+{
+    HostEditor host;
+    OpApplied a;
+    OpReject r;
+    OpData undo, redo, add;
+    undo.kind = OP_UNDO;
+    redo.kind = OP_REDO;
+    add.kind = OP_ADD_ACT;
+    add.act = 1;
+
+    // Player 2 inserts before player 1's act. The inverse at index 1 now deletes the wrong act.
+    host.start_session(mk_key(1), 1, 1, 0, {}, {});
+    CHECK(host.apply_op(1, 1, add, 1, a, r));
+    CHECK(host.apply_op(2, 1, add, 2, a, r));
+    CHECK(!host.apply_op(1, 2, undo, 3, a, r) && r.reason == REJECT_INVALID);
+    CHECK(host.state.num_acts == 3 && host.state.rev == 2 && host.undo_depth(1) == 1);
+    CHECK(host.apply_op(2, 2, undo, 4, a, r));
+    CHECK(host.apply_op(1, 3, undo, 5, a, r) && host.state.num_acts == 1);
+    CHECK(!host.apply_op(2, 3, redo, 6, a, r));
+    CHECK(host.apply_op(1, 4, redo, 7, a, r));
+    CHECK(host.apply_op(2, 4, redo, 8, a, r) && host.state.num_acts == 3);
+
+    // A released lease allows a new move, not an older inverse over that move.
+    host.start_session(mk_key(2), 2, 1, 0, {}, {mk_marker(1, 2, 0, 0, 0)});
+    CHECK(host.apply_op(1, 1, mk_xform(1, 12, 0, 0), 1, a, r));
+    CHECK(host.apply_op(2, 1, mk_xform(1, 42, 0, 0), 7, a, r));
+    CHECK(!host.apply_op(1, 2, undo, 12, a, r) && r.reason == REJECT_INVALID);
+    CHECK(host.state.markers.at(1).pos[0] == 42 && host.state.rev == 2 && host.undo_depth(1) == 1);
+    CHECK(host.apply_op(2, 2, undo, 13, a, r));
+    CHECK(host.apply_op(1, 3, undo, 14, a, r));
+    CHECK(!host.apply_op(2, 3, redo, 15, a, r));
+    CHECK(host.apply_op(1, 4, redo, 16, a, r));
+    CHECK(host.apply_op(2, 4, redo, 17, a, r));
+    CHECK(host.state.markers.at(1).pos[0] == 42);
+
+    host.start_session(mk_key(3), 3, 1, 0, {}, {});
+    CHECK(host.apply_op(1, 1, mk_create(1, 0, 0, 0), 1, a, r));
+    const OpExtra raised{true, 8.f};
+    CHECK(host.apply_op(2, 1, mk_xform(1, 0, 0, 0), 2, a, r, nullptr, nullptr, &raised));
+    CHECK(!host.apply_op(1, 2, undo, 3, a, r)); // preserve another player's elevation-only edit
+    CHECK(host.state.elevation_of(1) == 8.f);
+}
+
 int main()
 {
+    test_concurrent_undo_conflicts();
     test_marker_uid_allocation();
     test_family_gating();
     test_leases_conflict_and_expiry();

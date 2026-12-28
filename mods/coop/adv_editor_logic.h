@@ -1260,6 +1260,8 @@ struct GestureEntry {
     OpExtra forward_extra;
     OpExtra inverse_extra;
     DeletedActSnapshot deleted_act;
+    uint32_t layout_before = 0;
+    uint32_t layout_after = 0;
 };
 
 struct PlayerHistory {
@@ -1282,6 +1284,7 @@ struct HostEditor {
     std::vector<wire::adv_editor::OpApplied> op_log;
     std::vector<OpExtra> op_extra_log;
     uint32_t next_uid = 1;
+    uint32_t act_layout = 0; // revision of the last structural edit, reversible with the edit
     uint8_t leader_id = 0;
 
     static bool is_leader_only_op(uint8_t kind)
@@ -1297,6 +1300,7 @@ struct HostEditor {
         op_log.clear();
         op_extra_log.clear();
         next_uid = 1;
+        act_layout = 0;
         leader_id = 0;
     }
 
@@ -1675,7 +1679,10 @@ struct HostEditor {
                 uvec.erase(uvec.begin() + (ptrdiff_t)cancel_create_idx);
             fwd_extra.cancel_create = false;
         } else {
-            history[actor].push_gesture({concrete, inverse, fwd_extra, inv_extra, std::move(del_snap)});
+            const uint32_t before = act_layout;
+            if (concrete.kind == OP_ADD_ACT || concrete.kind == OP_DELETE_ACT)
+                act_layout = state.rev + 1;
+            history[actor].push_gesture({concrete, inverse, fwd_extra, inv_extra, std::move(del_snap), before, act_layout});
         }
         if (out_applied_extra)
             *out_applied_extra = fwd_extra;
@@ -1701,6 +1708,16 @@ struct HostEditor {
         const OpExtra& target_extra = is_undo ? g.inverse_extra : g.forward_extra;
         out_reject.uid = target.uid;
 
+        // An act index (including the act on a restored marker) only identifies its
+        // original target in the same layout. Another actor can undo the intervening
+        // change, so keep both stacks intact when rejecting a conflict.
+        const bool structural = target.kind == OP_ADD_ACT || target.kind == OP_DELETE_ACT;
+        if ((structural || target.kind == OP_CREATE_MARKER) &&
+            act_layout != (is_undo ? g.layout_after : g.layout_before)) {
+            out_reject.reason = REJECT_INVALID;
+            return false;
+        }
+
         // Validate target against current state and leases before popping
         if (target.kind == OP_TRANSFORM_MARKER || target.kind == OP_DELETE_MARKER) {
             if (!state.markers.count(target.uid)) {
@@ -1710,6 +1727,19 @@ struct HostEditor {
             if (!leases.can_edit(actor, target.uid, now)) {
                 out_reject.reason = REJECT_LEASE_HELD;
                 out_reject.holder_id = leases.holder_of(target.uid, now);
+                return false;
+            }
+            // A lease may have expired since the gesture. Revert only the pose this
+            // gesture actually left behind, including an inherited elevation.
+            const auto& expected = is_undo ? g.forward : g.inverse;
+            const auto& extra = is_undo ? g.forward_extra : g.inverse_extra;
+            const auto& marker = state.markers.at(target.uid);
+            const float elevation = extra.has_elevation ? extra.elevation :
+                (expected.kind == OP_TRANSFORM_MARKER ? g.inverse_extra.elevation : 0.f);
+            if (marker.scale != expected.scale || state.elevation_of(target.uid) != elevation ||
+                !std::equal(marker.pos, marker.pos + 3, expected.pos) ||
+                !std::equal(marker.rot, marker.rot + 4, expected.rot)) {
+                out_reject.reason = REJECT_INVALID;
                 return false;
             }
             if (target.kind == OP_DELETE_MARKER)
@@ -1728,6 +1758,8 @@ struct HostEditor {
             out_reject.reason = REJECT_INVALID;
             return false;
         }
+        if (structural)
+            act_layout = is_undo ? g.layout_before : g.layout_after;
         if (out_applied_extra)
             *out_applied_extra = target_extra;
         if (is_undo && g.forward.kind == OP_DELETE_ACT && g.deleted_act.valid) {
