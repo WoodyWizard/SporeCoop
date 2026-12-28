@@ -18,17 +18,7 @@ namespace rejoin {
 
 static HANDLE g_slot = INVALID_HANDLE_VALUE;
 static bool g_tried = false;
-static uint64_t g_mem = 0; // the token of this process when the file cannot be used
-static std::string g_mem_host, g_mem_name; // prevents g_mem from leaking across hosts when g_slot is unavailable
-// BUG-1001: the token of the current join and where it went; the end of that session keeps it in memory for the same
-// host address and name (a few of them: a refused join under another name does not push the player's own out)
-static uint64_t g_cur = 0;
-static std::string g_cur_host, g_cur_name;
-struct Kept {
-    std::string host, name;
-    uint64_t token;
-};
-static std::vector<Kept> g_kept;
+static SessionState g_state;
 
 // BUG-1135: the token of a clean leave is also kept on disk (rejoin-<instance>-<slot>-kept.txt, rejoin_kept.h: a salted
 // hash of host address and name, 30 days with net.rejoin_month (BUG-1150), at most 16), so the same game after a restart is the same player to that host
@@ -164,17 +154,6 @@ static void disk_save(const KeptFile& f)
 
 static int64_t now_unix() { return (int64_t)time(nullptr); }
 
-// the token kept on disk for this host and name (BUG-1135), 0 = none
-static uint64_t disk_find(const std::string& host, const std::string& name)
-{
-    if (!g_disk_fix)
-        return 0;
-    KeptFile f;
-    if (disk_load(f) != DiskRead::Ok)
-        return 0;
-    return f.find(host, name, now_unix());
-}
-
 static void disk_put(const std::string& host, const std::string& name, uint64_t token)
 {
     if (!g_disk_fix || g_kept_path.empty())
@@ -188,14 +167,6 @@ static void disk_put(const std::string& host, const std::string& name, uint64_t 
     f.ensure_salt(fresh());
     f.put(host, name, token, now_unix());
     disk_save(f);
-}
-
-static uint64_t kept_for(const std::string& host, const std::string& name)
-{
-    for (auto& k : g_kept)
-        if (k.host == host && k.name == name)
-            return k.token;
-    return 0;
 }
 
 static std::string trim_addr(const std::string& raw)
@@ -224,104 +195,70 @@ static std::string canonical_addr(const std::string& raw)
     return trim_addr(raw);
 }
 
-static uint64_t join_token(int instance, const std::string& canon, const std::string& name, uint64_t kept,
-                           uint64_t pair, uint64_t legacy_pair)
-{
-    open_slot(instance);
-    if (g_slot == INVALID_HANDLE_VALUE) {
-        if (g_mem_host != canon || g_mem_name != name)
-            g_mem = 0;
-        if (kept)
-            g_mem = kept;
-        if (!g_mem)
-            g_mem = fresh();
-        g_mem_host = canon;
-        g_mem_name = name;
-        return g_mem;
+struct WinIo {
+    int instance = 0;
+    void open_slot() { rejoin::open_slot(instance); }
+    bool has_slot() const { return g_slot != INVALID_HANDLE_VALUE; }
+    uint64_t read_slot(uint64_t pair) { return rejoin::read_slot(pair); }
+    bool write_slot(uint64_t token, uint64_t pair) { return rejoin::write_slot(token, pair); }
+    DiskRead disk_load(KeptFile& out) { return rejoin::disk_load(out); }
+    void disk_put(const std::string& host, const std::string& name, uint64_t token)
+    {
+        rejoin::disk_put(host, name, token);
     }
-    if (uint64_t t = read_slot(pair))
-        return t; // a crash (or a join before) to this host under this name left it: the host may still hold our entry
-    if (legacy_pair && legacy_pair != pair) {
-        if (uint64_t t = read_slot(legacy_pair))
-            return t;
-    }
-    uint64_t t = kept ? kept : fresh();
-    if (!write_slot(t, pair)) {
-        if (g_mem_host != canon || g_mem_name != name)
-            g_mem = 0;
-        if (!g_mem)
-            g_mem = t;
-        g_mem_host = canon;
-        g_mem_name = name;
-        return g_mem;
-    }
-    return t;
-}
+    uint64_t fresh() { return rejoin::fresh(); }
+    int64_t now_unix() const { return rejoin::now_unix(); }
+};
 
-static bool g_other, g_cur_other; // tests (BUG-1107): this join comes as another game (see rejoin.h)
+static bool g_other; // tests (BUG-1107): this join comes as another game (see rejoin.h)
 
 void test_other(bool on) { g_other = on; }
 bool test_other_on() { return g_other; }
 
+std::string canonical_host(const std::string& raw) { return canonical_addr(raw); }
+
+std::string profile_tag(int instance)
+{
+    wchar_t p[MAX_PATH] = {};
+    uint64_t h = 0xCBF29CE484222325ull;
+    auto mix = [&h](uint8_t b) {
+        h ^= b;
+        h *= 0x100000001B3ull;
+    };
+    for (int i = 0; i < 4; ++i)
+        mix((uint8_t)((uint32_t)instance >> (8 * i)));
+    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, p))) {
+        for (const wchar_t* q = p; *q; ++q) {
+            mix((uint8_t)(*q & 0xFF));
+            mix((uint8_t)((*q >> 8) & 0xFF));
+        }
+    }
+    char buf[24];
+    snprintf(buf, sizeof buf, "%016llx", (unsigned long long)h);
+    return buf;
+}
+
+JoinLookup lookup_token_for_join(int instance, const std::string& host, const std::string& name)
+{
+    WinIo io{instance};
+    return g_state.lookup_join(io, host, trim_addr(host), canonical_addr(host), name, g_other, g_disk_fix);
+}
+
 uint64_t token_for_join(int instance, const std::string& host, const std::string& name)
 {
-    const std::string canon = canonical_addr(host);
-    const std::string trimmed = trim_addr(host);
-    g_cur_other = g_other;
-    if (g_other) { // a token of its own, never written to the slot and never kept for this host and name
-        g_cur = fresh();
-        g_cur_host = canon;
-        g_cur_name = name;
-        return g_cur;
-    }
-    open_slot(instance); // the disk file belongs to the slot
-    // Look up canonical host:port first, then fall back to trimmed/raw address for existing kept files.
-    uint64_t kept = kept_for(canon, name);
-    if (!kept && trimmed != canon)
-        kept = kept_for(trimmed, name);
-    if (!kept)
-        kept = disk_find(canon, name); // BUG-1135: the same game after a restart
-    if (!kept && trimmed != canon)
-        kept = disk_find(trimmed, name);
-    if (!kept && host != trimmed && host != canon)
-        kept = disk_find(host, name);
-    const uint64_t pair = SlotLine::pair_of(canon, name);
-    const uint64_t legacy_pair = (trimmed != canon) ? SlotLine::pair_of(trimmed, name) : 0;
-    g_cur = join_token(instance, canon, name, kept, pair, legacy_pair);
-    g_cur_host = canon;
-    g_cur_name = name;
-    return g_cur;
+    return lookup_token_for_join(instance, host, name).token;
 }
 
 void clear(bool keep)
 {
-    if (keep && g_cur && !g_cur_other) {
-        auto it = g_kept.begin();
-        while (it != g_kept.end() && !(it->host == g_cur_host && it->name == g_cur_name))
-            ++it;
-        if (it != g_kept.end())
-            it->token = g_cur;
-        else {
-            if (g_kept.size() >= 8)
-                g_kept.erase(g_kept.begin());
-            g_kept.push_back({g_cur_host, g_cur_name, g_cur});
-        }
-        disk_put(g_cur_host, g_cur_name, g_cur); // BUG-1135: also across a restart of the game
-    }
-    g_cur = 0;
-    g_cur_host.clear();
-    g_cur_name.clear();
-    g_mem = 0;
-    g_mem_host.clear();
-    g_mem_name.clear();
-    if (g_slot != INVALID_HANDLE_VALUE)
-        write_slot(0);
+    WinIo io{0};
+    g_state.clear(io, keep);
 }
 
 void shutdown(bool keep)
 {
     clear(keep); // BUG-1135: a game closed in a session keeps its token for that host and name like a leave
-    g_kept.clear();
+    g_state.reset_process();
     if (g_slot != INVALID_HANDLE_VALUE)
         CloseHandle(g_slot);
     g_slot = INVALID_HANDLE_VALUE;

@@ -399,6 +399,274 @@ static void test_checked_limits()
     CHECK(parsed.parse(enc, "game0/big.spo") == Parsed::Damaged);
 }
 
+// BUG-2122: preserve remembered rejoin identity across transient read failures at join
+static void test_rejoin_transient_read()
+{
+    printf("rejoin transient read (BUG-2122)\n");
+    using namespace rejoin;
+
+    struct FakeRejoinIo {
+        bool slot_open = true;
+        uint64_t slot_token = 0;
+        uint64_t slot_pair = 0;
+        bool file_exists = false;
+        std::string file_text;
+        std::string bad_backup;
+        int fail_reads_remaining = 0;
+        bool fail_reads_always = false;
+        int read_calls = 0;
+        int write_calls = 0;
+        uint64_t next_fresh = 1000;
+        int64_t now = 1'800'000'000;
+
+        void open_slot() {}
+        bool has_slot() const { return slot_open; }
+        uint64_t read_slot(uint64_t pair) { return (slot_token && (!slot_pair || slot_pair == pair)) ? slot_token : 0; }
+        bool write_slot(uint64_t t, uint64_t pair)
+        {
+            slot_token = t;
+            slot_pair = t ? pair : 0;
+            return true;
+        }
+        uint64_t fresh() { return ++next_fresh; }
+        int64_t now_unix() const { return now; }
+        DiskRead disk_load(KeptFile& f)
+        {
+            read_calls++;
+            f = KeptFile();
+            f.ttl = KeptFile::kTtlMonth;
+            if (fail_reads_always || fail_reads_remaining > 0) {
+                if (fail_reads_remaining > 0)
+                    fail_reads_remaining--;
+                return DiskRead::Unreadable;
+            }
+            if (!file_exists)
+                return DiskRead::Missing;
+            return f.parse(file_text) ? DiskRead::Ok : DiskRead::Corrupt;
+        }
+        void disk_put(const std::string& host, const std::string& name, uint64_t token)
+        {
+            KeptFile f;
+            DiskRead st = disk_load(f);
+            if (!disk_put_may_write(st))
+                return;
+            if (st == DiskRead::Corrupt)
+                bad_backup = file_text;
+            f.ensure_salt(fresh());
+            f.put(host, name, token, now);
+            file_text = f.text();
+            file_exists = true;
+            write_calls++;
+        }
+        uint64_t disk_peek(const std::string& host, const std::string& name) const
+        {
+            if (!file_exists)
+                return 0;
+            KeptFile f;
+            f.ttl = KeptFile::kTtlMonth;
+            return f.parse(file_text) ? f.find(host, name, now) : 0;
+        }
+    };
+
+    const std::string host_a = "127.0.0.1:47810";
+    const std::string host_b = "127.0.0.2:47810";
+    const std::string name = "Guest";
+
+    // 1. Two-process restart + transient first-join read failure + bounded retry recovery
+    {
+        FakeRejoinIo io;
+        io.disk_put(host_a, name, 111);
+        io.disk_put(host_b, name, 222);
+        CHECK(io.disk_peek(host_a, name) == 111 && io.disk_peek(host_b, name) == 222);
+
+        // Process 2 starts fresh (empty memory, empty slot), first read fails transiently.
+        SessionState proc2;
+        io.fail_reads_remaining = 1;
+        io.read_calls = 0;
+        auto r1 = proc2.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(r1.unreadable() && !r1.ok() && r1.token == 0 && r1.disk == DiskRead::Unreadable);
+        CHECK(io.read_calls == 1); // single read per attempt
+        CHECK(io.slot_token == 0 && proc2.cur == 0);
+
+        // PendingJoin schedules a non-blocking retry; before delay it waits without minting anything.
+        PendingJoin pj;
+        pj.start(host_a, host_a, name, "prof1", 10.0);
+        CHECK(pj.poll(10.05, false, name, "prof1") == PendingJoin::Step::Wait);
+        CHECK(pj.poll(10.16, false, name, "prof1") == PendingJoin::Step::RetryNow);
+
+        // Retry succeeds: recovers original identity 111!
+        auto r2 = proc2.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(r2.ok() && r2.token == 111 && r2.source == TokenSource::Disk && r2.disk == DiskRead::Ok);
+        pj.cancel();
+
+        // Clean exit preserves both host_a (111) and host_b (222) for Process 3.
+        proc2.clear(io, true);
+        CHECK(io.disk_peek(host_a, name) == 111 && io.disk_peek(host_b, name) == 222);
+
+        // Process 3 starts fresh and immediately recovers original 111 and untouched 222.
+        SessionState proc3;
+        auto r3 = proc3.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(r3.ok() && r3.token == 111 && r3.source == TokenSource::Disk);
+        proc3.clear(io, true);
+        CHECK(io.disk_peek(host_a, name) == 111 && io.disk_peek(host_b, name) == 222);
+    }
+
+    // 2. Persistent read failure: bounded retries exhaust without minting/replacing identity; disk file stays intact
+    {
+        FakeRejoinIo io;
+        io.disk_put(host_a, name, 111);
+        io.disk_put(host_b, name, 222);
+        const std::string original_file = io.file_text;
+        const int writes_before = io.write_calls;
+
+        SessionState st;
+        PendingJoin pj;
+        io.fail_reads_always = true;
+        auto r0 = st.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(r0.unreadable() && st.cur == 0 && io.slot_token == 0);
+        pj.start(host_a, host_a, name, "prof1", 1.0);
+
+        double t = 1.0;
+        int attempts = 0;
+        PendingJoin::Step final_step = PendingJoin::Step::Idle;
+        while (pj.active) {
+            t += PendingJoin::kRetryDelay + 0.01;
+            CHECK(pj.poll(t, false, name, "prof1") == PendingJoin::Step::RetryNow);
+            auto rr = st.lookup_join(io, host_a, host_a, host_a, name, false, true);
+            CHECK(rr.unreadable() && rr.token == 0);
+            attempts++;
+            final_step = pj.on_still_unreadable(t);
+        }
+        CHECK(attempts == PendingJoin::kMaxRetries && final_step == PendingJoin::Step::Exhausted && !pj.active);
+        // Even if the user quits after exhaustion, clear(true) must NOT write or replace anything.
+        io.fail_reads_always = false;
+        st.clear(io, true);
+        CHECK(io.write_calls == writes_before && io.file_text == original_file);
+        CHECK(io.disk_peek(host_a, name) == 111 && io.disk_peek(host_b, name) == 222);
+    }
+
+    // 3. PendingJoin cancels on different host, name, profile, session open, or explicit leave
+    {
+        PendingJoin pj;
+        pj.start(host_a, host_a, "Guest", "prof1", 5.0);
+        CHECK(pj.poll(5.2, false, "OtherName", "prof1") == PendingJoin::Step::Cancelled && !pj.active);
+
+        pj.start(host_a, host_a, "Guest", "prof1", 5.0);
+        CHECK(pj.poll(5.2, false, "Guest", "prof2") == PendingJoin::Step::Cancelled && !pj.active);
+
+        pj.start(host_a, host_a, "Guest", "prof1", 5.0);
+        CHECK(pj.poll(5.2, true, "Guest", "prof1") == PendingJoin::Step::Cancelled && !pj.active);
+
+        pj.start(host_a, host_a, "Guest", "prof1", 5.0);
+        CHECK(!pj.matches(host_b, "Guest", "prof1"));
+        pj.cancel(); // explicit leave / new host
+        CHECK(pj.poll(6.0, false, "Guest", "prof1") == PendingJoin::Step::Idle);
+    }
+
+    // 4. Cold first join (missing file -> FreshMissing) and missing entry (readable file -> FreshNoEntry)
+    {
+        FakeRejoinIo io;
+        SessionState st;
+        auto cold = st.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(cold.ok() && cold.disk == DiskRead::Missing && cold.source == TokenSource::FreshMissing);
+        uint64_t tok_a = cold.token;
+        st.clear(io, true);
+        CHECK(io.disk_peek(host_a, name) == tok_a);
+
+        // Fresh process joins host_b (file exists and is Ok, but host_b entry is missing)
+        SessionState st2;
+        io.read_calls = 0;
+        auto miss = st2.lookup_join(io, "  " + host_b + "  ", host_b, host_b, name, false, true);
+        CHECK(miss.ok() && miss.disk == DiskRead::Ok && miss.source == TokenSource::FreshNoEntry);
+        CHECK(io.read_calls == 1); // single consistent read even when raw != trimmed!
+        uint64_t tok_b = miss.token;
+        CHECK(tok_b != tok_a);
+        st2.clear(io, true);
+        CHECK(io.disk_peek(host_a, name) == tok_a && io.disk_peek(host_b, name) == tok_b);
+    }
+
+    // 5. Legacy spelling search order (canonical -> trimmed -> raw) on ONE consistent file image
+    {
+        FakeRejoinIo io;
+        const std::string raw = "  127.0.0.1  ";
+        const std::string trimmed = "127.0.0.1";
+        const std::string canon = "127.0.0.1:47810";
+
+        // Only raw spelling present
+        io.disk_put(raw, name, 301);
+        SessionState s1;
+        io.read_calls = 0;
+        auto r_raw = s1.lookup_join(io, raw, trimmed, canon, name, false, true);
+        CHECK(r_raw.ok() && r_raw.token == 301 && r_raw.source == TokenSource::Disk && io.read_calls == 1);
+        s1.clear(io, false);
+
+        // Trimmed wins over raw
+        io.disk_put(trimmed, name, 302);
+        SessionState s2;
+        io.read_calls = 0;
+        auto r_trim = s2.lookup_join(io, raw, trimmed, canon, name, false, true);
+        CHECK(r_trim.ok() && r_trim.token == 302 && r_trim.source == TokenSource::Disk && io.read_calls == 1);
+        s2.clear(io, false);
+
+        // Canonical wins over trimmed and raw
+        io.disk_put(canon, name, 303);
+        SessionState s3;
+        io.read_calls = 0;
+        auto r_canon = s3.lookup_join(io, raw, trimmed, canon, name, false, true);
+        CHECK(r_canon.ok() && r_canon.token == 303 && r_canon.source == TokenSource::Disk && io.read_calls == 1);
+        s3.clear(io, false);
+    }
+
+    // 6. Damaged file (Corrupt) does not block join and backs up .bad on clean leave
+    {
+        FakeRejoinIo io;
+        io.file_exists = true;
+        io.file_text = "corrupted-header\n";
+        SessionState st;
+        auto r = st.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(r.ok() && r.disk == DiskRead::Corrupt && r.source == TokenSource::FreshCorrupt);
+        st.clear(io, true);
+        CHECK(io.bad_backup == "corrupted-header\n" && io.disk_peek(host_a, name) == r.token);
+    }
+
+    // 7. Exit-only read failure preserves existing exit write guard (BUG-2113)
+    {
+        FakeRejoinIo io;
+        io.disk_put(host_a, name, 111);
+        io.disk_put(host_b, name, 222);
+        SessionState st;
+        auto r = st.lookup_join(io, "127.0.0.3:47810", "127.0.0.3:47810", "127.0.0.3:47810", name, false, true);
+        CHECK(r.ok());
+        io.fail_reads_remaining = 1; // fail only at exit disk_put
+        st.clear(io, true);
+        CHECK(io.disk_peek(host_a, name) == 111 && io.disk_peek(host_b, name) == 222 &&
+              io.disk_peek("127.0.0.3:47810", name) == 0);
+    }
+
+    // 8. Valid crash-recovery slot identity and in-memory session identity succeed even if disk is unreadable
+    {
+        FakeRejoinIo io;
+        io.disk_put(host_a, name, 111);
+        // Crash recovery via slot
+        io.slot_token = 555;
+        io.slot_pair = SlotLine::pair_of(host_a, name);
+        io.fail_reads_always = true;
+        SessionState s_crash;
+        io.read_calls = 0;
+        auto rc = s_crash.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(rc.ok() && rc.token == 555 && rc.source == TokenSource::Slot && io.read_calls == 0);
+
+        // In-memory kept identity from earlier clean leave in same process
+        io.slot_token = 0;
+        io.slot_pair = 0;
+        SessionState s_mem;
+        s_mem.kept.push_back({host_a, name, 777});
+        io.read_calls = 0;
+        auto rm = s_mem.lookup_join(io, host_a, host_a, host_a, name, false, true);
+        CHECK(rm.ok() && rm.token == 777 && rm.source == TokenSource::Memory && io.read_calls == 0);
+    }
+}
+
 int main()
 {
     test_unreadable();
@@ -415,6 +683,7 @@ int main()
     test_codec();
     test_kept_restore();
     test_token_month();
+    test_rejoin_transient_read();
     printf(g_fail ? "store_tests: %d FAILED\n" : "store_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

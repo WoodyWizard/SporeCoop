@@ -9,9 +9,9 @@ source: Local follow-up review and isolated regression checks
 role: guest
 versions: 0.8.14 (main at 99cfca9b)
 fixed_in:
-branch:
+branch: cq/w1-civ-rejoin
 commits:
-tests:
+tests: tests/store_tests.cpp
 signature:
 docs:
 related: BUG-1135, BUG-1424
@@ -21,13 +21,20 @@ related: BUG-1135, BUG-1424
 The previous identity of one remembered host can be replaced after a transient read failure at join time. The unrelated entries survive and the host-side progress may still exist under the previous identity.
 
 ## Root cause
-The lookup path in rejoin.cpp:168-175 returns the same absence result for unreadable and missing data. With a fresh process and empty slot, join_token creates a new identity. After reading recovers, clear(true) saves the replacement at lines 296-309.
+The lookup path in rejoin.cpp:168-175 opened the kept file up to three times (canonical, trimmed, raw) and returned the same 0 absence result for unreadable and missing data. With a fresh process and empty slot, join_token minted a new identity. After reading recovered, clear(true) saved the replacement at lines 296-309.
 
 ## Fix
-Open. Propagate the read result to the caller. Retry lookup before a fresh join and avoid replacing a previous identity solely because it was unreadable on the first attempt.
+Unit-verified (live lab pending). Added portable `rejoin::SessionState`, `rejoin::JoinLookup`, `rejoin::TokenSource`, `rejoin::find_forms`, and `rejoin::PendingJoin` in `mods/coop/rejoin_kept.h`, wired `mods/coop/rejoin.cpp` to use them, and updated `mods/coop/session_glue.cpp` around `do_join`:
+- Reads at most one consistent kept-file image per lookup attempt and searches canonical, trimmed, and raw address forms in order.
+- Respects valid crash-recovery slot identities and in-memory session identities without failing on disk lock.
+- Distinguishes missing entry, missing file, corrupt file, and transient unreadable file (`DiskRead::Unreadable`) and propagates `JoinLookup` to `session_glue.cpp`.
+- On transient `DiskRead::Unreadable` at first join, neither mints nor writes a replacement identity; schedules a bounded non-blocking frame retry (`PendingJoin`, 5 retries at 0.15 s intervals). On exhaustion keeps the disk file intact and prompts the user to retry.
+- Cancels pending retry on different host, player name change, profile change, session start, or explicit leave; preserves the existing exit write guard (`disk_put_may_write`).
 
 ## Verification
-Remember two hosts, restart with an empty slot, fail the first ReadFile at join for a canonical address, then allow normal exit. In an isolated Win32 simulation the first identity differed both on join and after exit. Both the no-error control and failure only at exit preserved the original.
+- Unit FAIL-before: extracted pre-fix lookup logic in `tests/store_tests.cpp` (`test_rejoin_transient_read`) failed with 22 failures reproducing replacement identity minting, disk overwrite on exit, and multi-read lookups.
+- Unit PASS-after: `make build/host/asan-ubsan/store_tests && ./build/host/asan-ubsan/store_tests` passed all checks (ASan/UBSan clean), covering two-process restart recovery, persistent failure exhaustion, cancellation triggers, cold first join, legacy spelling order on a single read, damaged file `.bad` handling, exit-only failure guard, and slot/in-memory identity preservation.
 
 ## History
 - 2026-12-27: Opened during follow-up review of main at 99cfca9b. No live gameplay verification or fix yet.
+- 2026-12-28: Implemented `rejoin::SessionState` and `rejoin::PendingJoin` fix on `cq/w1-civ-rejoin` and verified FAIL->PASS in `tests/store_tests.cpp`. Status remains open pending live lab run.
