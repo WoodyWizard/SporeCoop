@@ -1003,12 +1003,14 @@ def test_testlint():
     t = lambda *a: os.path.join(root, 'tools', 'tests', *a)
     open(t('suite.py'), 'w').write("T = [dict(cmd='python3 tools/tests/coop_a.py')]\n")
     open(os.path.join(root, 'mods', 'coop', 'x.cpp'), 'w').write(
-        'void f(char* b) { snprintf(b, 99, "zz_sent=%u zz_hp=%.1f", g_zz_sent, F<float>(p, 4)); }\n')
+        'void f(char* b) { snprintf(b, 99, "zz_sent=%u zz_hp=%.1f zz_noticed=%u", '
+        'g_zz_sent, F<float>(p, 4), g_dna_stats.noticed); }\n')
     open(t('coop_a.py'), 'w').write("import coop_lib\ndef main():\n    ck(hp(c) > 1, 'the game hp')\n")
     open(t('coop_lib.py'), 'w').write('x = 1\n')
     open(t('coop_b.py'), 'w').write("# suite: none (a probe)\ndef main():\n"
                                      "    n = num(r'zz_sent=(\\d+)', c.call('coop.x')['out'])\n"
-                                     "    ck(n > 0, 'sent')\n    ck(num(r'zz_hp=(\\d+)', s) > 0, 'hp')\n")
+                                     "    ck(n > 0, 'sent')\n    ck(num(r'zz_hp=(\\d+)', s) > 0, 'hp')\n"
+                                     "    ck(num(r'zz_noticed=(\\d+)', s) > 0, 'sent')\n")
     open(t('coop_c.py'), 'w').write('x = 1\n')
     run = lambda: subprocess.run([sys.executable, '-I', t('test_lint.py'), '--root', root], capture_output=True, text=True)
     r = run()
@@ -1017,6 +1019,8 @@ def test_testlint():
           'a suite test, its library and a `# suite: none (<reason>)` probe pass')
     check('coop_b.py:4: the check rests on the mod\'s counter(s) zz_sent' in r.stdout and 'coop_b.py:5' not in r.stdout,
           f'a check on a mod counter is flagged, one on a value the mod reads from the game is not ({r.stdout[-300:]})')
+    check('coop_b.py:6: the check rests on the mod\'s counter(s) zz_noticed' in r.stdout,
+          'a check on a grouped DNA counter is flagged')
     src = open(t('coop_b.py')).read().replace("'sent')", "'sent')  # counter: the message is the point")
     open(t('coop_b.py'), 'w').write(src)
     os.remove(t('coop_c.py'))
