@@ -13,6 +13,7 @@
 #include "ipmask.h"
 #include "compat.h"
 #include "manifest.h"
+#include "packet.h"
 #include "../../../updater/sha256.h"
 
 namespace net {
@@ -1439,19 +1440,15 @@ void Session::flush(uint32_t now)
 bool Session::carries_hello(const uint8_t* data, size_t n, Hello* out)
 {
     Reader r(data, n);
-    r.skip(4 + 2 + 4 + 2 + 2 + 16); // magic, protocol, connection, seq, ack, ack bits
+    r.skip(packet::kHeader - 1);
     uint8_t count = r.u8();
     for (int i = 0; i < count && r.ok(); i++) {
-        uint8_t type = r.u8(), flags = r.u8();
-        uint16_t len = r.u16();
-        uint16_t rel_id = 0;
-        if (flags & 1)
-            rel_id = r.u16();
-        if (!r.ok() || r.left() < len)
+        packet::Message msg;
+        if (!msg.read(r))
             return false;
         // BUG-1743: a valid initial HELLO must be rel_id == 0 (never occupy a half-open slot with rel_id != 0)
-        if (type == MSG_HELLO && (flags & 1) && !(flags & 2) && rel_id == 0) {
-            Reader hr(r.cur(), len);
+        if (msg.type == MSG_HELLO && (msg.flags & 1) && !(msg.flags & 2) && msg.rel_id == 0) {
+            Reader hr(msg.data, msg.len);
             Hello h;
             if (h.read(hr)) {
                 if (out)
@@ -1459,7 +1456,6 @@ bool Session::carries_hello(const uint8_t* data, size_t n, Hello* out)
                 return true;
             }
         }
-        r.skip(len);
     }
     return false;
 }
@@ -1555,14 +1551,14 @@ void Session::update_receive()
             tr_->send_to(from, w.data.data(), w.size());
             continue;
         }
-        if (!Connection::looks_valid(buf, n))
-            continue;
         Peer* p = find_peer(from);
         uint32_t conn = Connection::peek_conn(buf, n);
         // BUG-0778: a datagram that does not start a connection (no HELLO in it) from an endpoint without a peer, or
         // with another connection id, makes no peer and replaces none: it used to take one of 16 slots for 10 s
         if (role_ == Role::Host && (!p || p->conn.conn_id != conn)) {
-            if (retired(conn))
+            // Existing connections validate in on_packet. A new one must pass
+            // the same checks before it can evict a peer or occupy a slot.
+            if (!Connection::looks_valid(buf, n) || retired(conn))
                 continue; // a late packet of a connection that is gone
             if (g_fix.halfopen_cap && !carries_hello(buf, (size_t)n)) {
                 halfopen_refused_++;

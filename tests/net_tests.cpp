@@ -4230,6 +4230,64 @@ static void test_discovery_source()
     CHECK(host.status().find("refused: discovery=") != std::string::npos);
 }
 
+// Truncation of a later message invalidates the whole datagram, including
+// its piggybacked ACK and the ACK we would send back for its reliable prefix.
+static void test_truncated_packet_is_atomic()
+{
+    printf("connection: reject truncated packets before delivery, ACKs or endpoint replacement\n");
+    Connection a, b;
+    Writer w;
+    w.u32(1);
+    a.send_reliable(MSG_PING, w);
+    std::vector<uint8_t> packet, response;
+    auto ignore = [](uint8_t, Reader&) {};
+    CHECK(a.build_packet(1000, packet));
+    CHECK(b.on_packet(packet.data(), packet.size(), 1000, ignore));
+    b.send_reliable(MSG_PONG, w);
+    w.u32(2);
+    b.send_reliable(MSG_PONG, w);
+    CHECK(b.build_packet(1010, response));
+    std::vector<size_t> received;
+    auto collect = [&](uint8_t, Reader& r) { received.push_back(r.left()); };
+    CHECK(!a.on_packet(response.data(), response.size() - 1, 1020, collect));
+    CHECK(received.empty() && !a.stats.packets_recv && !a.last_recv_ms);
+    CHECK(a.pending_reliable() == 1);
+    a.ack_now();
+    CHECK(a.build_packet(1050, packet));
+    CHECK(b.on_packet(packet.data(), packet.size(), 1050, ignore));
+    CHECK(b.pending_reliable() == 2);
+    CHECK(a.on_packet(response.data(), response.size(), 1060, collect));
+    CHECK(a.pending_reliable() == 0 && received == std::vector<size_t>({4, 8}));
+
+    FakeNet net;
+    Session host;
+    host.set_transport(&net);
+    host.clock = fake_ms;
+    std::string err;
+    CHECK(host.host(kDefaultPort, "Host", err));
+    Endpoint ep = ep4(127, 0, 0, 1, 50001);
+    net.in.push_back({ep, hello_datagram(1, "Alice", 0)});
+    host.update();
+    CHECK(host.name_of(1) == "Alice");
+    g_fake_ms += 2500;
+    Connection replacement;
+    replacement.conn_id = 2;
+    Hello h;
+    h.name = "Bob";
+    Writer hello;
+    h.write(hello);
+    replacement.send_reliable(MSG_HELLO, hello);
+    replacement.send_reliable(MSG_PING, w);
+    CHECK(replacement.build_packet(g_fake_ms, packet));
+    net.in.push_back({ep, packet});
+    net.in.back().second.pop_back();
+    host.update();
+    CHECK(host.name_of(1) == "Alice" && host.peer_count() == 1);
+    net.in.push_back({ep, packet});
+    host.update();
+    CHECK(host.name_of(1) == "Bob" && host.peer_count() == 1);
+}
+
 // BUG-0778: any datagram with a valid header from a new address or port took one of 16 peer slots for 10 s; with
 // 16 of them no player could join or rejoin ("no answer from host")
 static void test_halfopen()
@@ -7592,6 +7650,7 @@ int main(int argc, char** argv)
         {"test_full_length_unique_names", test_full_length_unique_names},
         {"test_name_clean", test_name_clean},
         {"test_discovery_source", test_discovery_source},
+        {"test_truncated_packet_is_atomic", test_truncated_packet_is_atomic},
         {"test_halfopen", test_halfopen},
         {"test_restart_in_callback", test_restart_in_callback},
         {"test_join_seen", test_join_seen},

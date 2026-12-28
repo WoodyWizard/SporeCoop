@@ -4,19 +4,27 @@
 #include <cstring>
 
 #include "fixes.h"
+#include "packet.h"
 #include "protocol.h"
 
 namespace net {
 
-// header: magic u32, proto u16, conn u32, seq u16, ack u16, ackbits 2 x u64 (128 packets), count u8
-static constexpr size_t kHeader = 4 + 2 + 4 + 2 + 2 + 16 + 1;
-
 bool Connection::looks_valid(const uint8_t* data, size_t n)
 {
-    if (n < kHeader)
+    if (n < packet::kHeader)
         return false;
     Reader r(data, n);
-    return r.u32() == kMagic && r.u16() == kProtoVersion;
+    if (r.u32() != kMagic || r.u16() != kProtoVersion)
+        return false;
+    // Preflight the complete message list before accepting ACKs, delivering a
+    // prefix, or allowing a HELLO at the front to replace an existing session.
+    r.skip(packet::kHeader - 6 - 1);
+    uint8_t count = r.u8();
+    packet::Message msg;
+    for (unsigned i = 0; i < count; i++)
+        if (!msg.read(r))
+            return false;
+    return true;
 }
 
 uint32_t Connection::peek_conn(const uint8_t* data, size_t n)
@@ -28,7 +36,7 @@ uint32_t Connection::peek_conn(const uint8_t* data, size_t n)
 }
 
 // payload of a reliable message that fits one packet (header + type, flags, len, rel_id)
-static constexpr size_t kRelPiece = kMaxPacket - kHeader - 6;
+static constexpr size_t kRelPiece = kMaxPacket - packet::kHeader - 6;
 static_assert(kRelPiece == Connection::kMaxSingle, "Connection::kMaxSingle is one reliable piece");
 
 void Connection::send_reliable(uint8_t type, const Writer& w)
@@ -114,12 +122,11 @@ void Connection::deliver_reliable(uint8_t type, uint8_t flags, const uint8_t* p,
     deliver(type, pr);
 }
 
-// the packet header (magic, protocol, connection, seq, ack, ack bits, count) and a message's (type, flags, size)
-static constexpr size_t kPacketHeader = 4 + 2 + 4 + 2 + 2 + 16 + 1, kMsgHeader = 4;
+static constexpr size_t kMsgHeader = 4; // type, flags, size
 
 void Connection::send_unreliable(uint8_t type, const Writer& w, bool first)
 {
-    if (kPacketHeader + kMsgHeader + w.data.size() > kMaxPacket) { // never fits a packet: counted (BUG-0612)
+    if (packet::kHeader + kMsgHeader + w.data.size() > kMaxPacket) { // never fits a packet: counted (BUG-0612)
         stats.unrel_too_big++;
         stats.unrel_too_big_type = type;
         stats.unrel_too_big_size = (uint32_t)w.data.size();
@@ -392,16 +399,10 @@ bool Connection::on_packet(const uint8_t* data, size_t n, uint32_t now, const De
     check_acks(sent_unrel_, kUnrelSentCap);
 
     for (int i = 0; i < count; i++) {
-        uint8_t type = r.u8();
-        uint8_t flags = r.u8();
-        uint16_t len = r.u16();
-        uint16_t rel_id = 0;
-        if (flags & 1)
-            rel_id = r.u16();
-        if (!r.ok() || r.left() < len)
+        packet::Message msg;
+        if (!msg.read(r))
             return false;
-        const uint8_t* p = r.cur();
-        r.skip(len);
+        const auto& [type, flags, len, rel_id, p] = msg;
         if (!(flags & 1)) {
             Reader pr(p, len);
             deliver(type, pr);
