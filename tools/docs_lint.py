@@ -13,10 +13,11 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TEXT_EXT = ('.md', '.cpp', '.h', '.c', '.py', '.sh', '.ini', '.sym', '.yml', '.yaml', '.txt', '.json',
-            '.java', '.rc', '.mk', '')
+TEXT_EXT = ('.md', '.cpp', '.h', '.hpp', '.c', '.def', '.py', '.sh', '.bat', '.ini', '.sym', '.yml', '.yaml',
+            '.xml', '.txt', '.json', '.java', '.rc', '.mk', '')
 EM_DASH = chr(0x2014)
 LINK = re.compile(r'\]\(([^)\s]*?)(?:\s+"[^"]*")?\)')
+HTML_LINK = re.compile(r'<a\b[^>]*\bhref="([^"]+)"')
 ANCHOR = re.compile(r'<a\s+(?:id|name)="([^"]+)"')
 HEADING = re.compile(r'^(#{1,6})\s+(.*?)\s*#*\s*$')
 
@@ -129,7 +130,7 @@ def main():
                 in_code = not in_code
             if in_code:
                 continue
-            for target in LINK.findall(line):
+            for target in LINK.findall(line) + HTML_LINK.findall(line):
                 if '://' in target or target.startswith('mailto:') or '#' not in target:
                     continue
                 file_part, anchor = target.split('#', 1)

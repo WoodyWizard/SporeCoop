@@ -30,7 +30,7 @@
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
-  <a href="#whats-new-in-089">What's new</a> ·
+  <a href="#whats-new-in-0891">What's new</a> ·
   <a href="#two-ways-to-play-together-vs-rivals">Together vs Rivals</a> ·
   <a href="#every-stage-together-and-as-rivals">Every stage</a> ·
   <a href="#features-and-quality-of-life">Features</a> ·

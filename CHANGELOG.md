@@ -3338,8 +3338,8 @@ empty. The version after 0.7.3.0 sends such messages only to players who can joi
 **GOG 2016 build (`922af7c7`):** fixes that need new game addresses switch themselves off on it
 (see the README); use the GOG 2024 or Steam build for them (BUG-0108). Correction (2026-10-28,
 BUG-0216): two fixes of this release are off on GOG 2016 too: NPC nations no longer spawning
-vehicles on a guest's game (BUG-0188) and keeping our creatures out of saves (BUG-0020); the list is
-[data/symbols/frozen_off_922af7c7.txt](data/symbols/frozen_off_922af7c7.txt).
+vehicles on a guest's game (BUG-0188) and keeping our creatures out of saves (BUG-0020); the list was
+`data/symbols/frozen_off_922af7c7.txt` (removed with GOG 2016 support in BUG-1125).
 
 **Behaviour change (added 2026-10-28, BUG-0216):** a Tribe or Civilization host who stays 4 s in an
 editor or on a loading screen now counts as away: guests play on alone ("... is in an editor: you
