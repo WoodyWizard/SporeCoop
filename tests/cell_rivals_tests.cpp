@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "cell_rivals_logic.h"
+#include "space_rivals_logic.h"
 #include "world_resume.h"
 #include "wire/rivals_faction.h"
 
@@ -71,6 +72,28 @@ static void test_progress_and_parts()
     CHECK(clamp_spent_after_rollback(40, 60) == 40, "spent below DNAForFood unchanged");
     CHECK(clamp_spent_after_rollback(-15, 0) == -15, "negative spent (sold starting parts) preserved");
     CHECK(clamp_spent_after_rollback(50, -1) == 50, "invalid negative DNAForFood leaves spent untouched");
+}
+
+static void test_mixed_campaign()
+{
+    using namespace rivals;
+    Config config;
+    config.set_stage_mode(Stage::Cell, StageMode::Rivals);
+    Stage last = Stage::None;
+    auto cell_active = [&](uint32_t mode) {
+        Stage current = spacerivals::resolve_rivals_stage(mode, last, false);
+        return cell_rivals_logic::active_for_stage(config.stage_is_rivals(Stage::Cell), current);
+    };
+    CHECK(cell_active(kModeCell), "Cell Rivals owns Cell progress");
+    CHECK(cell_active(spacerivals::kModeEditor), "Cell editor preserves independent progress");
+    CHECK(cell_active(spacerivals::kModeLoad), "Cell loading retains the previous stage");
+    CHECK(!cell_active(kModeCreature), "Cell Rivals must not force Own Progress in Creature Together");
+    CHECK(!cell_active(spacerivals::kModeEdit), "Creature editor keeps Creature wallet rules");
+    config.set_stage_mode(Stage::Creature, StageMode::Rivals);
+    CHECK(!cell_active(kModeCreature), "Creature Rivals owns its own stage rules");
+    CHECK(!cell_active(kModeTribe), "stale Cell progress cannot update a Tribe race");
+    config.set_stage_mode(Stage::Cell, StageMode::Together);
+    CHECK(!cell_active(kModeCell), "Cell Together keeps its configured progress mode");
 }
 
 static void test_policy_gates()
@@ -1077,6 +1100,7 @@ int main()
     test_progress_and_parts();
     test_carryover_receipt();
     test_policy_gates();
+    test_mixed_campaign();
     test_war_pvp_routing();
     test_meat_drop_and_scale();
     test_cell_part_draft_and_race_flow();

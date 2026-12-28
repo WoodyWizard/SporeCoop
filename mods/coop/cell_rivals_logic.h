@@ -371,6 +371,12 @@ inline bool sanitize_fluid_viewbox(float& min_x, float& max_x, float& min_y, flo
 }
 
 // ---- Policy gates (11.3.1) ----
+inline bool active_for_stage(bool cell_configured, rivals::Stage current)
+{
+    // The campaign keeps Cell configured after graduation. Only its open stage owns progress.
+    return cell_configured && current == rivals::Stage::Cell;
+}
+
 inline bool can_pvp_damage(bool cell_rivals_active, bool war_between_pair, bool friendly_fire_on)
 {
     if (cell_rivals_active)

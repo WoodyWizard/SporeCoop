@@ -252,7 +252,8 @@ LIFECYCLE_HOOK("cell.rivals.world", lifecycle::kWorldChange, 0,
 
 bool rivals_active()
 {
-    return g_fix_cell_rivals && C.sess && C.sess->connected() && rivals::active_in_mode(modes::kCell);
+    return g_fix_cell_rivals && C.sess && C.sess->connected() &&
+           cell_rivals_logic::active_for_stage(rivals::active_in_mode(modes::kCell), rivals::current_stage());
 }
 
 int rivals_reported_food(uint8_t id)
