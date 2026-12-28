@@ -140,6 +140,27 @@ static void test_combat_capture_and_capital_inviolability()
     assert(is_capital_city_pos({200, 200, 200}, nations, &cap_owner) == false);
 }
 
+static void test_influence_editor_load()
+{
+    rivals::Influence inf;
+    float native = 500, domestic = 0, expansion = 0;
+    auto buy = [&](bool playable) {
+        int32_t price = inf.buy_cost(1);
+        if (charge_civ_influence(playable, 1, price, [&](uint8_t pid, float cost) {
+                assert(playable && pid == 1);
+                return deduct_direct_wealth(native, domestic, expansion, cost);
+            }))
+            assert(inf.buy(1, price));
+    };
+    buy(false); // Host in editor. The guest's cached wealth covers the full price.
+    // kLoad restores the native balance, and the Influence ledger survives.
+    assert(inf.balance[1] == 0 && inf.buys[1] == 0 && native == 500);
+    buy(true); // Back in Civ.
+    assert(inf.balance[1] == 25 && inf.buys[1] == 1 && native == 0);
+    buy(true); // Native debit failed.
+    assert(inf.balance[1] == 25 && inf.buys[1] == 1 && native == 0);
+}
+
 static void test_npc_relations_and_influence()
 {
     NpcRelationTable tbl;
@@ -2174,6 +2195,7 @@ int main()
     test_base_distance_selection();
     test_combat_capture_and_capital_inviolability();
     test_offline_order_notice();
+    test_influence_editor_load();
     test_npc_relations_and_influence();
     test_gifts_and_stage_win();
     test_host_draft_dispatch();

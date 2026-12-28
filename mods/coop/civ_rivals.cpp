@@ -297,20 +297,18 @@ LIFECYCLE_STATE(
 static bool g_civ_dtor_hook_tried = false;
 static uint32_t g_guest_unlock_sig[4] = {0, 0, 0, 0};
 static size_t g_guest_unlock_cities = 0;
-// BUG-1681: Host-in-Editor away-op queues so Rivals gifts, spends, comm actions, influence, draft picks,
+// BUG-1681: Host-in-Editor away-op queues so Rivals gifts, spends, comm actions, NPC actions, draft picks,
 // and stage race ends are never dropped while Host visits an editor during an active Civ Rivals session.
 static bool g_in_civ_session = false;
 struct AwaySpecPick { uint8_t from; int spec; };
 struct AwayDiploSpend { uint8_t from; float amount; };
 struct AwayCommAction { uint8_t from; CommActionMsg ca; };
-struct AwayInfCharge { uint8_t actor; float cost; };
 struct AwayNpcInf { rivals::InfluenceAction action; uint8_t actor; uint32_t npc_id; uint8_t rival_id; };
 static std::vector<AwayGift> g_away_gifts;
 static std::vector<AwayDiploGift> g_away_diplo_gifts;
 static std::vector<AwaySpecPick> g_away_spec_picks;
 static std::vector<AwayDiploSpend> g_away_diplo_spends;
 static std::vector<AwayCommAction> g_away_comm_actions;
-static std::vector<AwayInfCharge> g_away_inf_charges;
 static bool host_apply_draft_pick(const HostDraftPick& pick);
 static bool host_show_planet_won();
 static std::vector<AwayNpcInf> g_away_npc_infs;
@@ -2144,7 +2142,6 @@ static void reset_state(bool defer_native, bool keep_draft, bool discard_native)
     g_away_spec_picks.clear();
     g_away_diplo_spends.clear();
     g_away_comm_actions.clear();
-    g_away_inf_charges.clear();
     g_away_npc_infs.clear();
     // No callback from the old epoch may restore culture slots in a newly opened campaign.
     if (keep_draft || discard_native)
@@ -2186,7 +2183,6 @@ static void on_lifecycle_event(const lifecycle::Ctx& c)
             std::erase_if(g_away_spec_picks, [pid](const AwaySpecPick& x) { return x.from == pid; });
             std::erase_if(g_away_diplo_spends, [pid](const AwayDiploSpend& x) { return x.from == pid; });
             std::erase_if(g_away_comm_actions, [pid](const AwayCommAction& x) { return x.from == pid; });
-            std::erase_if(g_away_inf_charges, [pid](const AwayInfCharge& x) { return x.actor == pid; });
             std::erase_if(g_away_npc_infs, [pid](const AwayNpcInf& x) { return x.actor == pid || x.rival_id == pid; });
             for (auto it = g_npc_offer_cooldown.begin(); it != g_npc_offer_cooldown.end();)
                 it = (it->first.first == pid) ? g_npc_offer_cooldown.erase(it) : std::next(it);
@@ -6167,21 +6163,8 @@ static bool on_npc_influence(rivals::Stage stage, rivals::InfluenceAction action
 // ---- StageHooks: buy influence, draft pick, stage race end, F9 UI rows ----
 static bool hook_buy_influence(uint8_t actor, int32_t price, int32_t /*gain*/)
 {
-    if (!is_host())
-        return false;
-    float cost = influence_buy_civ_cost(price);
-    if (!active()) {
-        // BUG-1681: while Host is in Editor, validate against cached nation wealth and queue actual debit
-        if (host_civ_rivals_away() && actor < kMaxPlayers && g_nations[actor].assigned &&
-            std::isfinite(cost) && cost >= 0.0f && g_nations[actor].wealth >= cost && g_away_inf_charges.size() < 64) {
-            g_nations[actor].wealth -= cost;
-            g_away_inf_charges.push_back({actor, cost});
-            g_st.inf_bought++;
-            return true;
-        }
-        return false; // RTS-11 / BUG-1580: never return true when inactive (would allow free influence in Civ Together)
-    }
-    if (!host_charge_player(actor, cost))
+    const bool playable = is_host() && active() && !g_drafts.suspended && !game::leaving_stage();
+    if (!charge_civ_influence(playable, actor, price, host_charge_player))
         return false;
     g_st.inf_bought++;
     host_broadcast_assign(now_s());
@@ -6702,7 +6685,7 @@ void init()
 
 static bool host_has_away_ops()
 {
-    return !g_away_inf_charges.empty() || !g_away_diplo_spends.empty() || !g_away_diplo_gifts.empty() ||
+    return !g_away_diplo_spends.empty() || !g_away_diplo_gifts.empty() ||
            !g_away_gifts.empty() || !g_away_spec_picks.empty() || !g_away_comm_actions.empty() ||
            !g_away_npc_infs.empty() || g_drafts.host.needs_drain() || g_drafts.race_winner < kMaxPlayers;
 }
@@ -6712,21 +6695,6 @@ static void host_drain_away_ops()
     if (!active() || !is_host() || !design_ready())
         return;
     bool drained = false;
-    if (!g_away_inf_charges.empty()) {
-        auto q = std::move(g_away_inf_charges);
-        g_away_inf_charges.clear();
-        for (const auto& c : q) {
-            // BUG-1781 (CIV-11): if live wealth dropped below c.cost, deduct remaining wealth cleanly (no $0 freebie).
-            if (!host_charge_player(c.actor, c.cost)) {
-                if (void* ac = civ_of_player(c.actor)) {
-                    float rem = civ_money(ac);
-                    if (rem > 0.0f)
-                        host_spend_civ_money(ac, rem);
-                }
-            }
-            drained = true;
-        }
-    }
     if (!g_away_diplo_spends.empty()) {
         auto q = std::move(g_away_diplo_spends);
         g_away_diplo_spends.clear();

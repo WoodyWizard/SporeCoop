@@ -1639,6 +1639,13 @@ inline float influence_buy_civ_cost(int32_t base_price)
     return (float)(base_price * kCivMoneyPerInfluenceUnit);
 }
 
+// The generic ledger grants Influence immediately on success. A cached debit cannot authorize it.
+template <class Charge>
+bool charge_civ_influence(bool playable, uint8_t actor, int32_t price, Charge charge)
+{
+    return playable && charge(actor, influence_buy_civ_cost(price));
+}
+
 inline float civ_draft_payout_money(int32_t raw_payout)
 {
     if (raw_payout <= 0)
