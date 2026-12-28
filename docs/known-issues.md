@@ -597,3 +597,43 @@ anchor so other docs can link to it:
   only a few edge tiles had cells. Fix `cell.solo_refill` (docs/re/cell.md#cell-own-pool-refill), waiting for the night
   run of own_cell_steady and its twin own_cell_steady_refill_off.
 * Ticket: BUG-1408
+
+## Civ: a credit can supersede an adopted wallet waiting for editor exit (2026-12-27, review/main-99cfca9b)
+<a id="issue-civ-editor-credit-after-adoption"></a>
+
+* What happens: An active guest can lose the adopted balance when the host credits the guest during an editor visit.
+* Reproduce: Adopt 23500 over 2500 in Together with own money enabled. While the guest is editing, deliver K_SET sequence 2 and K_ADD sequence 3 for 100. The extracted handlers and real ledger produced 2600 instead of 23600 after return, report, save and reload. The same result occurred when the credit arrived before the first return tick. Controls without a credit retained 23500 and rejected the old sequence 1 report.
+* Known: The deferred K_SET is skipped if K_ADD advances g_applied before tick (civ_wallet.cpp:722-753,831-845).
+* Not checked: Incidence in a live game. The regression case uses an isolated simulation.
+* Next steps: Preserve the authoritative pending base and apply later credits to that base in order.
+* Ticket: BUG-2120
+
+## Space Rivals: a loading status can let a budget response reach the wrong save (2026-12-27, review/main-99cfca9b)
+<a id="issue-space-budget-host-load-window"></a>
+
+* What happens: A guest in a known different Space save can apply co-op money if the last advertised host mode is Load and the host resumes Space before its next state transmission.
+* Reproduce: Use distinct save IDs, unknown guest budget and a host state reporting Load. Resume Space before processing the guest request. Deliver the answer before a fresh host mode reaches the guest. With simulated delivery at 16 and 32 ms the extracted handlers changed 100000 to 58234. At 60 ms the new state had arrived and the guest kept 100000. No write to a game save was tested.
+* Known: The guest guard treats Load as no mismatch (host_world.h:84).
+* Not checked: Incidence in a live game. The regression case uses an isolated simulation.
+* Next steps: Keep money writes suspended when a confirmed mismatch is followed by a transitional or unknown mode.
+* Ticket: BUG-2121
+
+## Rejoin: a temporary read failure at first join replaces the remembered identity (2026-12-27, review/main-99cfca9b)
+<a id="issue-rejoin-read-failure-at-join"></a>
+
+* What happens: The previous identity of one remembered host can be replaced after a transient read failure at join time.
+* Reproduce: Remember two hosts, restart with an empty slot, fail the first ReadFile at join for a canonical address, then allow normal exit. In an isolated Win32 simulation the first identity differed both on join and after exit. Both the no-error control and failure only at exit preserved the original.
+* Known: The lookup path in rejoin.cpp:168-175 returns the same absence result for unreadable and missing data.
+* Not checked: Incidence in a live game. The regression case uses an isolated simulation.
+* Next steps: Propagate the read result to the caller.
+* Ticket: BUG-2122
+
+## Space: the layout cache stops tracking new colonies after 200 distinct planets (2026-12-27, review/main-99cfca9b)
+<a id="issue-space-city-cache-stale-cap"></a>
+
+* What happens: Colonies above the first 200 can be saved without cities.
+* Reproduce: Pass layouts through the real admission condition before running the save callback. The isolated probe persisted 200 layouts for 201 and 249 planets, and 200 for 200. Replace the full roster with a new planet in the same epoch. One colony ID and zero layouts were saved. Calling the packing helper alone bypasses this condition.
+* Known: The receiving path limits the per-player map to 200 entries in space_map.cpp:535,2282.
+* Not checked: Incidence in a live game. The regression case uses an isolated simulation.
+* Next steps: Align the number of active layouts with the supported roster.
+* Ticket: BUG-2123
