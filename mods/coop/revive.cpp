@@ -528,7 +528,7 @@ static void hold(void* body, bool keep_health = true)
     if (!g_hold_fix)
         return;
     if (keep_health)
-        game::set_health(body, 1); // (the pack regen and the nest's heal would lift it)
+        game::set_health(body, kHoldHealth); // (the pack regen and the nest's heal would lift it)
     game::stop(body);
     // (not during a cinematic: the game places its actors itself, BUG-1173's class)
     if (!world::cinematic_playing() && net::dist(g_anchor, game::position(body)) > kAnchorM)
@@ -733,7 +733,7 @@ bool down_now(void* avatar, float& damage)
     g_local_start = now;
     g_last_request = now;
     const float hp = game::health(avatar), hit = damage;
-    game::set_health(avatar, 1);
+    game::set_health(avatar, kHoldHealth);
     game::stop(avatar);
     set_down_pose(avatar, now); // BUG-2026: collapse/stun animation while knocked out
     damage = 0;
@@ -875,7 +875,7 @@ static void host_tick(double now, void* avatar, const std::vector<net::PlayerSta
     if (!on()) {
         bool had_any = g_lines_open;
         for (auto& w : g_watch) {
-            if (w.pending()) {
+            if (w.blocks_helper()) {
                 w.cancel();
                 had_any = true;
             }
@@ -900,8 +900,7 @@ static void host_tick(double now, void* avatar, const std::vector<net::PlayerSta
         const bool dead_now = ps && (ps->flags & net::PF_DEAD) != 0;
         if (dead_now && !g_peer_was_dead[v] && !g_watch[v].pending())
             g_host_cd_until.erase(player_cd_key(v));
-        if (dead_now)
-            g_watch[v].death_confirmed();
+        g_watch[v].observe_peer(now, dead_now, ps && standing(*ps) ? ps->health : 0.f);
         g_peer_was_dead[v] = dead_now;
     }
     // a watched guest can leave this world or merely miss state updates for two seconds.
@@ -935,7 +934,7 @@ static void host_tick(double now, void* avatar, const std::vector<net::PlayerSta
         if (!w.active) {
             if (v != my && interrupted_expired(w, now, kWindowS)) {
                 const bool gave_up = w.gave_up;
-                w.finish(true);
+                w.finish(true, now, peer(v) != nullptr && !g_peer_was_dead[v]);
                 w.gave_up = false;
                 (gave_up ? g_gave_up : g_expired)++;
                 g_host_cd_until.erase(player_cd_key(v));
@@ -992,7 +991,7 @@ static void host_tick(double now, void* avatar, const std::vector<net::PlayerSta
         const Step st = step(w, near, now, kWindowS);
         if (st == Step::Waiting)
             continue;
-        w.finish(st == Step::Expired && v != my && !g_peer_was_dead[v]); // one verdict per knockout
+        w.finish(st == Step::Expired && v != my && !g_peer_was_dead[v], now); // one verdict per knockout
         const std::string who = C.sess->name_of(v);
         Verdict vd;
         vd.id = w.id;
@@ -1295,7 +1294,7 @@ void on_message(uint8_t from, net::Reader& r)
             g_cd_skips++;
             w = {};
             w.id = id;
-            w.finish(true);
+            w.finish(true, now);
             g_host_cd_until.erase(cdit);
             Verdict vd;
             vd.id = id;
@@ -1314,9 +1313,9 @@ void on_message(uint8_t from, net::Reader& r)
         w = {id, true, now, -1, false, {pkey, world, C.has_wallet && C.has_wallet(from)}};
         g_lines_next = 0;
         H->log(M, SK_INFO, "revive: player %u down (knockout %u)", from, id);
-    } else if (kind == K_GIVE_UP && g_watch[from].id == id && g_watch[from].pending()) {
-        g_watch[from].gave_up = true;
-    } else if (kind == K_CANCEL && g_watch[from].id == id && g_watch[from].pending()) {
+    } else if (kind == K_GIVE_UP && g_watch[from].id == id && g_watch[from].blocks_helper()) {
+        g_watch[from].give_up();
+    } else if (kind == K_CANCEL && g_watch[from].id == id && g_watch[from].blocks_helper()) {
         g_watch[from].cancel();
         g_lines_next = 0;
         H->log(M, SK_INFO, "revive: player %u cancelled knockout %u without a price (H10-A)", from, id);

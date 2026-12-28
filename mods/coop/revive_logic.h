@@ -37,6 +37,7 @@ constexpr size_t kMaxPlayers = 4;   // net::kMaxPlayers
 constexpr double kWindowS = 60.0;   // how long a downed player waits for a partner (PR #214: a minute)
 constexpr float kReachM = 6.f;      // a reviving partner's distance
 constexpr double kHoldS = 1.5;      // how long the partner stays that close
+constexpr float kHoldHealth = 1.f; // forced while downed
 constexpr float kUpHealth = 0.55f;  // BUG-2026: revived creature gets up with 55 % of maximum health
 constexpr double kProtectS = 4.5;   // BUG-2026: post-revive invulnerability window (attacker is usually still there)
 constexpr double kCooldownS = 90.0; // BUG-1632 / GD-07 (BUG-1808): > kWindowS so alternating 2p revive+rescue loops cannot cycle
@@ -168,13 +169,26 @@ struct Watch {
     bool gave_up = false;   // its player gave up (hold G, coop.revive giveup) or its game killed it another way
     GuestAccount guest{};
     bool interrupted = false;
-    bool awaiting_death = false; // held HP may still be on the wire after K_RESULT
+    double awaiting_death_until = -1; // held HP may still be on the wire after K_RESULT
 
     // A state gap hides the line, but the guest is still down until a verdict or cancellation.
     bool pending() const { return active || interrupted; }
 
-    bool blocks_helper() const { return pending() || awaiting_death; }
-    void death_confirmed() { awaiting_death = false; }
+    bool blocks_helper() const { return pending() || awaiting_death_until >= 0; }
+    void death_confirmed() { awaiting_death_until = -1; }
+
+    void observe_peer(double now, bool dead, float standing_hp)
+    {
+        if (dead || now >= awaiting_death_until || standing_hp > kHoldHealth + 1.f)
+            death_confirmed();
+    }
+
+    void give_up()
+    {
+        death_confirmed(); // Also sent for a Sea Monster respawn without PF_DEAD.
+        if (pending())
+            gave_up = true;
+    }
 
     void party_wipe(double now)
     {
@@ -182,10 +196,10 @@ struct Watch {
             begin = now - kWindowS;
     }
 
-    void finish(bool lethal)
+    void finish(bool lethal, double now, bool has_peer = true)
     {
         active = interrupted = false;
-        awaiting_death = lethal;
+        awaiting_death_until = lethal && has_peer && !gave_up ? now + 7.0 : -1;
     }
 
     // BUG-1924: a stale or missing position ends proximity credit only. A retry of this knockout
@@ -213,6 +227,7 @@ struct Watch {
 
     void cancel()
     {
+        death_confirmed();
         active = interrupted = gave_up = false;
         near_since = -1;
     }
