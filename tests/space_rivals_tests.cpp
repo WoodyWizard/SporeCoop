@@ -1391,6 +1391,64 @@ static void test_bug2121_space_wallet_load_transitions()
     }
 }
 
+static void test_pass4_space_rivals_and_eco_fixes()
+{
+    printf("space_rivals: Pass 4 fixes (SGA-08, SGA-10, SGA-12)\n");
+    using namespace spacerivals;
+
+    // SGA-08: Preserve Host g_finale and g_chronicle_tracker persisted dedup sets across on_session_end()
+    // when g_emig_store_serial != 0 so subsequent disk_save() writes complete v2 state instead of zeros.
+    CHECK(should_preserve_rivals_store_on_session_end(1u), "active Host store serial preserves v2 state on session end");
+    CHECK(!should_preserve_rivals_store_on_session_end(0u), "zero store serial (Guest) resets state on session end");
+    {
+        EmigrationStore emig;
+        FinaleState fin;
+        CHECK(fin.claim_first(0), "Host claims Galaxy Core finale");
+        fin.totals[0] = 250;
+        fin.totals[1] = 100;
+        SpaceChronicleTracker chr;
+        chr.seed_colonies(0, {0x01000001u});
+        chr.seed_allies(0, {0x80000010u});
+        CHECK(chr.note_colony(0, 0x01000002u, false) == rivals::kPtsSpaceColony, "record new colony Chronicle award");
+        CHECK(chr.note_ally(0, 0x80000020u) == rivals::kPtsSpaceAlly, "record new NPC ally Chronicle award");
+        CHECK(chr.note_war_capture(0, 500u, false) == rivals::kPtsWarWon, "record war capture Chronicle award");
+
+        // Simulate Host on_session_end(): clear ephemeral scan baselines only, keep persisted sets & finale
+        chr.clear_baselines();
+        CHECK(!chr.baseline_set[0] && chr.baseline_colonies[0].empty(), "colony scan baseline cleared on session end");
+        CHECK(!chr.ally_baseline_set[0] && chr.baseline_allies[0].empty(), "ally scan baseline cleared on session end");
+        CHECK(chr.has_any() && chr.colonies[0].count(0x01000002u) && chr.allies[0].count(0x80000020u) &&
+                  chr.wars_won[0].count(500u),
+              "persisted Chronicle dedup sets survive session end for post-disconnect disk_save");
+        // Post-disconnect disk_save() roundtrips full v2 finale + Chronicle state
+        auto blob = encode_space_rivals_store_v2(emig, fin, chr);
+        EmigrationStore e2;
+        FinaleState f2;
+        SpaceChronicleTracker c2;
+        CHECK(decode_space_rivals_store(2u, blob, e2, f2, c2), "v2 store decodes after post-disconnect save");
+        CHECK(f2.awarded && f2.first_player == 0 && f2.totals[0] == 250, "finale preserved across session end + save");
+        CHECK(c2.colonies[0].count(0x01000002u) && c2.allies[0].count(0x80000020u) && c2.wars_won[0].count(500u),
+              "Chronicle dedup sets preserved across session end + save");
+    }
+
+    // SGA-10: Solo-save guard blocks Guest Space Rivals world mutations when own_world::space_other() is true
+    CHECK(allow_rivals_world_mutation(true, false), "Host allowed when not space_other");
+    CHECK(allow_rivals_world_mutation(true, true), "Host never blocked by guest space_other");
+    CHECK(allow_rivals_world_mutation(false, false), "Guest on shared session world allowed");
+    CHECK(!allow_rivals_world_mutation(false, true), "Guest on personal solo Space save blocked from remote Rivals mutations");
+
+    // SGA-12: K_ECO Rivals permission matrix matches allow_rivals_world_packet
+    // Together mode: always allowed
+    CHECK(allow_rivals_world_packet(false, true, false, true, false), "Together mode allows K_ECO unconditionally");
+    // Rivals mode: owner can sync own colony/homeworld; wild planets allowed; rival homeworld always blocked;
+    // rival non-homeworld colony allowed only at War
+    CHECK(allow_rivals_world_packet(true, true, true, false, false), "Rivals owner can sync own protected homeworld K_ECO");
+    CHECK(allow_rivals_world_packet(true, false, false, false, false), "Rivals allows K_ECO on wild unowned planet");
+    CHECK(!allow_rivals_world_packet(true, true, false, true, true), "Rivals blocks non-owner K_ECO on protected homeworld even at War");
+    CHECK(!allow_rivals_world_packet(true, false, false, true, false), "Rivals blocks non-War rival K_ECO on rival colony");
+    CHECK(allow_rivals_world_packet(true, false, false, true, true), "Rivals allows War rival K_ECO on non-homeworld colony");
+}
+
 int main()
 {
     test_r5_emigration_filtering_and_scoring();
@@ -1412,6 +1470,7 @@ int main()
     test_pass2_space_rivals_fixes();
     test_pass3_space_rivals_fixes();
     test_bug2121_space_wallet_load_transitions();
+    test_pass4_space_rivals_and_eco_fixes();
     printf("space_rivals_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

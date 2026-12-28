@@ -1201,6 +1201,18 @@ struct SpaceChronicleTracker {
         }
     }
 
+    // Pass 4 (SGA-08): Clear only ephemeral per-session scan baselines while preserving persisted
+    // colonies/allies/wars_won dedup sets across on_session_end() for post-disconnect disk_save().
+    void clear_baselines()
+    {
+        for (int i = 0; i < ::rivals::kMaxPlayers; i++) {
+            baseline_colonies[i].clear();
+            baseline_set[i] = false;
+            baseline_allies[i].clear();
+            ally_baseline_set[i] = false;
+        }
+    }
+
     void seed_colonies(uint8_t pid, const std::vector<uint32_t>& initial_planets)
     {
         if (!::rivals::valid_player(pid) || baseline_set[pid])
@@ -1765,6 +1777,21 @@ inline constexpr uint8_t classify_guest_armada_outcome(int raid_result, bool shi
     if (ships_seen && alive_empty && since_last_alive > 20.0)
         return 1u;
     return 0u;
+}
+
+// Pass 4 (SGA-08): Preserve persisted Host v2 Space Rivals store state (g_finale + g_chronicle_tracker)
+// across on_session_end() whenever a Host store serial is active so post-disconnect disk_save() does not
+// overwrite v2 state with zeros.
+inline constexpr bool should_preserve_rivals_store_on_session_end(uint32_t store_serial)
+{
+    return store_serial != 0u;
+}
+
+// Pass 4 (SGA-10): Guard Guest Space Rivals remote mutations (money charges, NPC shifts, War colony loss)
+// so a Guest playing a personal solo Space save (own_world::space_other()) is never mutated.
+inline constexpr bool allow_rivals_world_mutation(bool is_host, bool space_other)
+{
+    return is_host || !space_other;
 }
 
 } // namespace spacerivals
