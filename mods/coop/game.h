@@ -52,6 +52,31 @@ LiveRef live_ref(void* obj, uint32_t noun = 0); // {} unless obj is listed (with
 bool alive(const LiveRef& r);                    // r.p is listed with r.noun now and is the same object (serial)
 inline void* live(const LiveRef& r) { return alive(r) ? r.p : nullptr; }
 
+void destroy_proxy(void* c, void (*before_destroy)(void*) = nullptr);
+bool proxy_destroy_pending(void* c);
+inline bool retire_proxy(const LiveRef& ref)
+{
+    if (!alive(ref))
+        return false;
+    destroy_proxy(ref.p);
+    return true;
+}
+
+// Guest Own Progress schedules its own refresh after writing the level in the frame.
+enum class BrainRefresh { GuestRestore, Immediate };
+inline bool apply_brain_level(int& current, int level, bool in_frame, BrainRefresh how, auto refresh)
+{
+    if (in_frame && how == BrainRefresh::Immediate)
+        return false;
+    const int previous = current;
+    current = level;
+    if (how == BrainRefresh::Immediate && !refresh(previous)) {
+        current = previous; // Leave the handoff eligible for retry.
+        return false;
+    }
+    return true;
+}
+
 struct WorldToken {
     void* av = nullptr;
     uint32_t epoch = 0;
@@ -238,9 +263,8 @@ void* spawn_creature(const net::Vec3& pos, void* species, void* herd, bool reuse
 // cGameNounManager::DestroyInstance; a creature (cCreatureAnimal) is kept until the running
 // cinematic is over (it may be one of its actors), destroy_deferred_tick() removes it then
 void destroy_creature(void* c);
-void destroy_proxy(void* c, void (*before_destroy)(void*) = nullptr);
 void destroy_ship(void* u, bool (*retire_if_claimed)(void*));
-bool proxy_destroy_pending(void* c);
+bool can_unload();
 void drain_destroys_on_unload();
 bool inside_frame();
 void destroy_untracked(void* c); // tests (BUG-0507): the game's destroy without the mod's bookkeeping
@@ -529,7 +553,7 @@ bool creature_dna_popup_full_enabled();
 float evolution_bar();                      // cPlayer +0x10F0, the stage's total earned (NAN without a player)
 bool set_evolution_bar(float v);            // BUG-1469: writes cPlayer +0x10F0 (false: no player)
 int brain_level();                          // BUG-1469: the avatar's brain level (Creature; -1: no avatar)
-bool set_brain_level(int level);            // BUG-1469: writes SporeCoop::g_BrainLevel (false: not in Creature)
+bool set_brain_level(int level, BrainRefresh how = BrainRefresh::GuestRestore);
 using DnaListener = bool (*)(float& delta); // return false to swallow a gain; may change it (BUG-0510 pace)
 void set_dna_listener(DnaListener fn);
 

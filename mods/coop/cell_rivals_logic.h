@@ -1641,9 +1641,18 @@ struct CreatureTransition {
     uint32_t payout_ack = 0;
     std::optional<int32_t> carryover_ack;
 
-    bool bind(uint32_t save)
+    // Progress snapshots are provisional. Only a finished Cell race or an
+    // authoritative delivery from the host identifies a real graduation.
+    bool completed = false;
+
+    bool discard_on_change(int next_stage, bool menu) const
     {
-        if (!world)
+        return next_stage == 0 || (!world && (!completed || menu || next_stage > 1));
+    }
+
+    bool bind(uint32_t save, bool from_host = false)
+    {
+        if (!world && (completed || from_host))
             world = save;
         return world && world == save;
     }

@@ -8,6 +8,7 @@
 // Each case names the stage code it stands for (the variants of the audit, docs/audit-0.7.15/stages.md STG-1..4).
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -1246,6 +1247,105 @@ static void deferred_bodies()
     CHECK(!pump.queued && pump.generation != ticket);
 }
 
+// Exercise the kit's real reload and unload commands with a fake DLL and task pumps.
+struct SkMod {
+    bool module = true;
+    int generation = 1;
+};
+
+namespace sk {
+static SkMod mod;
+static game::DestroyQueue bodies;
+static bool playing;
+static int removed, unloads;
+static std::function<void()> next_frame, outside;
+static SkMod* find_mod(const std::string&) { return &mod; }
+static bool ready_to_unload(SkMod*)
+{
+    bodies.drain([] { return game::WorldToken{}; }, [](auto) { return true; }, [](auto) {},
+                 [](auto&) {
+                     if (playing)
+                         return false;
+                     ++removed;
+                     return true;
+                 });
+    return bodies.entries.empty();
+}
+static void unload_from(SkMod* m)
+{
+    ++unloads;
+    m->module = false;
+}
+static bool mod_load(const std::string&, std::string&)
+{
+    mod.module = true;
+    ++mod.generation;
+    return true;
+}
+static void run_after_frames(int n, std::function<void()> f) { CHECK(n == 1); next_frame = f; }
+static void run_outside_frame(std::function<void()> f) { outside = f; }
+static void logf(SkMod*, int, const char*, ...) {}
+} // namespace sk
+
+#define SK_MOD_OPS_PORTABLE_ONLY
+#include "../sporekit/mods.cpp"
+#undef SK_MOD_OPS_PORTABLE_ONLY
+
+static void cinematic_reload()
+{
+    using namespace sk;
+    std::string error;
+    playing = true;
+    bodies.entries[addr(2)] = {{addr(2), 77, 0x18EB45E}, {}, true, true};
+    CHECK(mod_reload("coop", error));
+    CHECK(next_frame && !removed && !unloads && mod.generation == 1);
+    for (int i = 0; i < 2 && next_frame; ++i) {
+        playing = i == 0;
+        std::exchange(next_frame, {})();
+        CHECK(outside && !removed && !unloads);
+        if (outside)
+            std::exchange(outside, {})();
+    }
+    CHECK(removed == 1 && unloads == 1 && mod.generation == 2 && !next_frame);
+    CHECK(mod_reload("coop", error) && mod.generation == 3);
+    CHECK(mod_unload("coop", error) && !mod.module && unloads == 3);
+    CHECK(!mod_unload("coop", error));
+    CHECK(mod_reload("coop", error) && mod.module && mod.generation == 4);
+    playing = true;
+    bodies.entries[addr(3)] = {{addr(3), 78, 0x18EB45E}, {}, true, true};
+    CHECK(mod_reload("coop", error) && mod_unload("coop", error));
+    CHECK(next_frame && mod.module && unloads == 3);
+    playing = false;
+    if (next_frame)
+        std::exchange(next_frame, {})();
+    if (outside)
+        std::exchange(outside, {})();
+    CHECK(removed == 2 && !mod.module && unloads == 4 && !next_frame);
+
+    // A manual reload can complete between two deferred requests for different images.
+    CHECK(mod_reload("coop", error));
+    playing = true;
+    bodies.entries[addr(4)] = {{addr(4), 79, 0x18EB45E}, {}, true, true};
+    CHECK(mod_reload("coop", error));
+    auto stale = std::exchange(next_frame, {});
+    playing = false;
+    CHECK(mod_reload("coop", error) && mod.generation == 6);
+    playing = true;
+    bodies.entries[addr(5)] = {{addr(5), 80, 0x18EB45E}, {}, true, true};
+    CHECK(mod_unload("coop", error));
+    playing = false;
+    if (stale)
+        stale();
+    if (outside)
+        std::exchange(outside, {})();
+    CHECK(mod.module && mod.generation == 6);
+    if (next_frame)
+        std::exchange(next_frame, {})();
+    if (outside)
+        std::exchange(outside, {})();
+    CHECK(!mod.module && removed == 4 && unloads == 6);
+}
+
 static void frame_probe()
 {
     static bool present;
@@ -1253,17 +1353,48 @@ static void frame_probe()
     SkHost host{};
     host.inside_frame = []() -> int { ++queries; return present; };
     host.size = offsetof(SkHost, inside_frame); // old ABI 1
-    CHECK(sk_inside_frame(&host) && !queries);
+    host.ui_winproc = [](SkMod*, SkUiMsgFn, void*, int) -> void* { return nullptr; };
+    CHECK(sk_host_has(&host, ui_winproc)); // Native UI and F9 on the old ABI.
+    CHECK(!sk_inside_frame(&host) && !queries);
+    host.size = 204; // Original i686 prefix. Never read the tail, even on a wider test host.
+    CHECK(!sk_inside_frame(&host) && !queries);
+    {
+        SkFrameScope frame;
+        CHECK(sk_inside_frame(&host) && !queries);
+        { SkFrameScope nested; }
+        CHECK(sk_inside_frame(&host) && !queries);
+    }
+    int brain = 4, posse = 3, refreshes = 0;
+    bool button = true;
+    auto refresh = [&](int previous) {
+        CHECK(previous != brain);
+        posse = std::min(brain, 3);
+        button = brain >= 4;
+        ++refreshes;
+        return true;
+    };
+    using game::BrainRefresh;
+    CHECK(game::apply_brain_level(brain, 1, sk_inside_frame(&host), BrainRefresh::Immediate, refresh));
+    CHECK(brain == 1 && posse == 1 && !button && refreshes == 1);
+    CHECK(!game::apply_brain_level(brain, 4, true, BrainRefresh::Immediate, refresh));
+    CHECK(brain == 1 && refreshes == 1);
+    CHECK(game::apply_brain_level(brain, 4, false, BrainRefresh::Immediate, refresh));
+    CHECK(brain == 4 && posse == 3 && button && refreshes == 2);
+    CHECK(!game::apply_brain_level(brain, 2, false, BrainRefresh::Immediate, [](int) { return false; }));
+    CHECK(brain == 4); // Handoff must still see the old level when the UI is not ready.
+    CHECK(game::apply_brain_level(brain, 2, true, BrainRefresh::GuestRestore, refresh));
+    CHECK(brain == 2 && refreshes == 2); // Guest restore queues its own refresh.
     host.size = sizeof(host);
     CHECK(!sk_inside_frame(&host) && queries == 1);
     present = true; // command pump, before the mod enters a LiveScope
     CHECK(sk_inside_frame(&host) && queries == 2);
     host.inside_frame = nullptr;
-    CHECK(sk_inside_frame(&host));
+    CHECK(!sk_inside_frame(&host));
 }
 
 int main()
 {
+    cinematic_reload();
     frame_probe();
     deferred_bodies();
     ornament_fade_rules();

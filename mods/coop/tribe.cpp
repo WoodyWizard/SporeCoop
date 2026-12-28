@@ -2150,7 +2150,10 @@ static void apply_hand_change(const tribe_logic::HandChange& change)
     }
     if (change.op == HandOp::Repair) {
         if (hand_model(c) == 0) {
-            set_hand_now(c, change.item);
+            tribe_logic::repair_hand(change, set_hand_now, [](uint16_t id, const game::LiveRef& ref) {
+                if (is_guest() && g_item_scale_fix)
+                    fields::apply_field(fields::key(fields::K_TRIBE_ITEM_SCALE, fields::F_ITEM_SCALE, id), ref);
+            });
             g_hand_repairs++;
             std::erase_if(g_hand_repair, [&](const auto& r) { return r.c == c && r.serial == change.ref.serial; });
         }
@@ -2165,9 +2168,11 @@ static void apply_hand_change(const tribe_logic::HandChange& change)
             hold_try_now(*e, now);
         return;
     }
-    if (!m.hold_bound || m.hold_anim || m.hold_anim_bound != change.hold_anim || hold_modifier(c, false))
+    uint32_t cur = 0;
+    if (m.hold_anim || m.hold_anim_bound != change.hold_anim ||
+        !tribe_logic::retry_still_due(change, g_hold_retry_fix, g_hold_track_fix, m.hold_bound, hold_modifier(c, false),
+                                     now, m.hold_set_at, m.hold_retries, game::drawn_state(c, nullptr, &cur)))
         return;
-    uint32_t cur = change.state.animation;
     if (change.op == HandOp::Restart && m.hold_anim_bound) {
         game::play_behaviour_anim(c, m.hold_anim_bound, 0, 1, -1);
         m.relayed_anim = cur = m.hold_anim_bound;
@@ -2204,6 +2209,8 @@ static void queue_hand(void* c, HandOp op, int item, const GEntry* e = nullptr)
         change.member = e->id;
         change.hold_anim = op == HandOp::Bind ? e->data.hold_anim : e->data.hold_anim_bound;
         change.since = e->data.hold_at;
+    } else if (op == HandOp::Repair && is_guest()) {
+        change.member = member_id(c);
     }
     g_hands.request(change, H->run_outside_frame, drain_hands);
 }

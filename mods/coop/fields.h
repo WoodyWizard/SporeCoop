@@ -68,6 +68,13 @@ constexpr uint32_t key(uint8_t kind, uint8_t field, uint16_t id)
     return (uint32_t)kind << 24 | (uint32_t)field << 16 | id;
 }
 
+inline void forget_values(auto& wanted, uint8_t kind, uint16_t id)
+{
+    std::erase_if(wanted, [=](const auto& v) {
+        return (v.first >> 24) == kind && uint16_t(v.first) == id;
+    });
+}
+
 class PendingWrites {
     using Task = void (*)(void*);
     std::map<uint32_t, game::LiveRef> writes;
@@ -185,6 +192,8 @@ void init(const SkHost* host, SkMod* mod, const Ctx& ctx);
 bool add_kind(const Kind& k); // false: refused (no apply, duplicate id)
 void tick(double now);         // every frame
 void on_message(uint8_t type, uint8_t from, net::Reader& r);
+void forget_id(uint8_t kind, uint16_t id);
+void apply_field(uint32_t key, const game::LiveRef& target);
 void on_world_change();
 void on_session_end();
 std::string status();

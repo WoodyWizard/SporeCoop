@@ -173,6 +173,10 @@ static void test_reward_dispatch()
     host.drain();
     CHECK(reward.paid == 50 && !reward.queued, "current generation pays once");
 
+    transition.completed = true;
+    CHECK(!transition.discard_on_change(-1, false) && !transition.discard_on_change(1, false),
+          "completed race survives the load before Creature");
+    CHECK(transition.discard_on_change(-1, true), "a menu return cancels an unbound race");
     CHECK(!transition.bind(0), "never bind a transition to an unknown save");
     CHECK(transition.bind(1), "bind to the intended Creature save");
     CHECK(!transition.matches(1, false), "do not send carryover or payout to an absent guest");
@@ -229,6 +233,29 @@ static void test_reward_dispatch()
         CHECK(read_draft_apply(dp, dm) == (n == 0) && !dm.world, "only complete legacy payouts omit the world");
         CHECK(read_cell_carryover(dc, cm) == (n == 0) && !cm.world, "only complete legacy carryovers omit the world");
     }
+}
+
+static void test_unfinished_cell_exit()
+{
+    using namespace cell_rivals_logic;
+    CreatureTransition transition;
+    CellCarryoverLedger ledger;
+    ledger.record_host(4, 70);
+    ledger.record_guest("guest", 8, 20);
+    transition.reward.queued = 25;
+    transition.cancel_tasks(); // Cell A closed at the menu without completing the race.
+    float dna = 120;
+    uint16_t parts = 4;
+    CellCarryoverMsg msg{};
+    if (transition.bind(0xB) && ledger.peek_delivery(1, "guest", msg)) {
+        dna = compute_carryover_creature_dna(dna, msg.guest_leftover_dna, msg.host_leftover_dna);
+        parts = msg.guest_parts_mask;
+    }
+    CHECK(dna == 120 && parts == 4, "unfinished Cell A -> menu -> Creature B cannot replace DNA or parts");
+    CHECK(!transition.matches(0xB, true), "unfinished Cell A cannot pay out to Creature B");
+    CHECK(transition.discard_on_change(-1, true), "discard provisional snapshots when leaving Cell A");
+    CHECK(transition.bind(0xA, true) && !transition.discard_on_change(-1, true),
+          "a guest can accept an authoritative delivery and retain its bound receipt across the menu");
 }
 
 static void test_carryover_receipt()
@@ -1331,6 +1358,7 @@ static void test_bug1807_rivals_gameplay()
 int main()
 {
     test_progress_and_parts();
+    test_unfinished_cell_exit();
     test_carryover_receipt();
     test_transition_wallet_and_exact_parts();
     test_reward_dispatch();

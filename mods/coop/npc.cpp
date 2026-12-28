@@ -1,3 +1,29 @@
+#include "game.h"
+#include "mirror_registry.h"
+
+namespace npc {
+
+// A retired proxy can stay listed until a cinematic ends. A live address alone
+// is insufficient authority to add a pack member to the noun manager or UI.
+struct GuestPackAdd {
+    uint16_t id;
+    uint8_t owner;
+    game::LiveRef ref;
+
+    bool current(uint8_t me, const std::map<uint16_t, uint8_t>& owners,
+                 const mirror::Registry<uint16_t>& pack, void* proxy) const
+    {
+        auto it = owners.find(id);
+        const auto* e = pack.find(id);
+        return owner == me && it != owners.end() && it->second == owner && e && e->ref.p == ref.p &&
+               e->ref.serial == ref.serial && e->ref.noun == ref.noun && proxy == ref.p && game::alive(ref) &&
+               !game::proxy_destroy_pending(ref.p);
+    }
+};
+
+} // namespace npc
+
+#ifndef NPC_GUEST_PACK_ONLY
 #include "npc.h"
 #include "npc_internal.h"
 #include "adventure.h"
@@ -37,7 +63,6 @@
 #include "social_logic.h"
 #include "space_ext.h"
 #include "driver.h"
-#include "game.h"
 #include "net/compat.h"
 #include "net/validate.h"
 #include "npc_ids.h"
@@ -45,7 +70,6 @@
 #include "npc_removals.h"
 #include "npc_proxy_rules.h"
 #include "own_world.h"
-#include "mirror_registry.h"
 #include "world.h"
 #include "savestrip.h"
 #include "sporekit_game.hpp"
@@ -2348,30 +2372,34 @@ static void guest_pack_sync()
     if (!social::g_guest_recruit_fix)
         return;
 
-    std::vector<game::LiveRef> to_add;
+    std::vector<GuestPackAdd> to_add;
     for (auto& [id, owner] : g_guest_pack_owners) {
         if (owner != my || g_guest_my_pack.has(id))
             continue;
         void* px = proxy(id);
         game::LiveRef ref = game::live_ref(px, kCreatureNoun);
-        if (!ref || game::is_dead(px) || !g_guest_my_pack.bind(id, {ref.p, ref.serial, ref.noun}, true))
+        if (!ref || game::is_dead(px) || game::proxy_destroy_pending(px) ||
+            !g_guest_my_pack.bind(id, {ref.p, ref.serial, ref.noun}, true))
             continue;
-        to_add.push_back(ref);
+        to_add.push_back({id, owner, ref});
     }
     if (!to_add.empty()) {
         // BUG-1674 / BUG-1699: defer UI/noun-manager posse card additions outside the frame using LiveRef.
         auto do_add = [to_add = std::move(to_add)]() {
-            if (!game::in_creature_stage())
-                return;
-            void* nm = game::noun_manager();
-            void* ui = creature_ui();
-            for (const game::LiveRef& ref : to_add) {
-                void* px = game::live(ref);
-                if (!px || !game::creature_listed(px) || game::is_dead(px))
+            for (const auto& add : to_add) {
+                void* px = add.ref.p;
+                auto current = [&] {
+                    return is_guest() && social::g_guest_recruit_fix && game::in_creature_stage() && !game::leaving_stage() &&
+                           add.current(C.sess->my_id(), g_guest_pack_owners, g_guest_my_pack, proxy(add.id)) &&
+                           game::creature_listed(px) && !game::is_dead(px);
+                };
+                if (!current())
                     continue;
-                if (nm && a_NmAddPosse)
+                if (void* nm = game::noun_manager(); nm && a_NmAddPosse)
                     skg::thiscall<void>(a_NmAddPosse, nm, px);
-                if (ui && (o_UiAddPosse || a_UiAddPosse)) {
+                if (!current())
+                    continue;
+                if (void* ui = creature_ui(); ui && (o_UiAddPosse || a_UiAddPosse)) {
                     if (o_UiAddPosse)
                         o_UiAddPosse(ui, px);
                     else
@@ -2859,6 +2887,7 @@ std::string resync_status()
 
 // c_npctrack() declared in npc_internal.h.
 static void on_behaviour_anim(void* c, uint32_t anim, int how, int a, int b);
+static bool removable_stray(void* c);
 
 void init(const SkHost* host, SkMod* mod, const Ctx& ctx)
 {
@@ -2956,6 +2985,11 @@ void init(const SkHost* host, SkMod* mod, const Ctx& ctx)
     savestrip::add_filter([](void* obj, uint32_t noun) -> bool {
         if (noun != kCreatureNoun || !obj)
             return false;
+        // A save can precede the first removal pump. Repeat its classification here,
+        // excluding the avatar even when avatar() is hidden during Save & Quit.
+        if (g_strays_on && g_stray_removals.size() && game::in_creature_stage() &&
+            obj != game::avatar_field() && removable_stray(obj))
+            return true;
         const bool host = is_host();
         const bool guest = is_guest();
         bool in_host_susp = false;
@@ -5327,8 +5361,8 @@ static void remove_stray_batch(void* ticket)
         H->log(M, SK_INFO, "removed a creature of species %08X without tuning in a herd like ours (from a save made "
                "while a partner's puppet existed)", game::species_key(c).instance);
         creature_hp::forget_puppet(c);
-        game::destroy_creature(c);
-        g_strays_removed++;
+        if (game::retire_proxy(ref))
+            g_strays_removed++;
     });
 }
 
@@ -7515,3 +7549,4 @@ std::vector<syncdbg::Entry> sync_entries()
 namespace npc {
 
 } // namespace npc
+#endif // NPC_GUEST_PACK_ONLY

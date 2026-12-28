@@ -1448,6 +1448,7 @@ COOP_FIX("core.readable_cache", "BUG-0791", g_readable_cache_fix,
 
 void on_frame(void*, int, void*)
 {
+    SkFrameScope frame_scope;
     if (!gamefixes::sim_readable_cache_active())
         skg::reset_readable_cache_root();
     skg::ReadRegionScope read_scope(g_readable_cache_fix); // BUG-0791 / BUG-1821: reuse App::cAppSystem::Update cache when nested
@@ -2098,6 +2099,7 @@ static std::vector<pfind::Target> find_targets(float me[3], bool& has_me)
 
 void on_overlay(void*, int, void*)
 {
+    SkFrameScope frame_scope;
     if (!gamefixes::sim_readable_cache_active())
         skg::reset_readable_cache_root();
     skg::ReadRegionScope readable_scope(g_readable_cache_fix); // BUG-1800 / BUG-1821: reuse App::cAppSystem::Update cache when nested
@@ -4027,6 +4029,11 @@ static void init_civ_and_space()
     autoupdate::init(H, M, COOP_VERSION);
 }
 } // namespace coop_core
+
+extern "C" SK_EXPORT int sporekit_mod_can_unload()
+{
+    return game::can_unload();
+}
 
 extern "C" SK_EXPORT const SkModInfo* sporekit_mod_main(const SkHost* host, SkMod* self)
 {

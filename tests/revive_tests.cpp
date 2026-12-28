@@ -150,6 +150,42 @@ static void wipe()
     CHECK(!wipe_due(since, false, false, 13) && since < 0); // nobody down
 }
 
+static void helper_recovery()
+{
+    Watch w{7, true, 10};
+    w.lose_state(); // Guest in editor at expiry, no fresh peer to report a death.
+    CHECK(interrupted_expired(w, 70, kWindowS));
+    w.finish(true, 70, false);
+    CHECK(!w.blocks_helper());
+
+    w.finish(true, 80);
+    w.observe_peer(81, false, 1.f);
+    CHECK(w.blocks_helper()); // Pre-verdict held HP.
+    w.observe_peer(82, false, 25.f);
+    CHECK(!w.blocks_helper()); // Respawn without PF_DEAD.
+    w.finish(true, 90);
+    w.observe_peer(95, false, 1.f);
+    CHECK(w.blocks_helper());
+    w.observe_peer(98, false, 1.f);
+    CHECK(!w.blocks_helper()); // PF_DEAD lost, still at low health.
+    Watch other{8, true, 97};
+    CHECK(step(other, !w.blocks_helper(), 98, kWindowS) == Step::Waiting);
+    CHECK(step(other, !w.blocks_helper(), 98 + kHoldS, kWindowS) == Step::Revived);
+
+    w.finish(true, 100);
+    w.cancel();
+    CHECK(!w.blocks_helper());
+    w.finish(true, 101);
+    CHECK(sea_monster_respawned(0, false, 0));
+    w.give_up(); // K_GIVE_UP from died_while_down after K_RESULT.
+    CHECK(!w.blocks_helper());
+    w = {9, true, 102};
+    w.give_up();
+    CHECK(w.gave_up && step(w, false, 103, kWindowS) == Step::Expired);
+    w.finish(true, 103);
+    CHECK(!w.blocks_helper());
+}
+
 static void wipe_and_lethal_delivery()
 {
     Watch active{1, true, 50}, gap{2, true, 52};
@@ -162,7 +198,7 @@ static void wipe_and_lethal_delivery()
     CHECK(local_helper(false, false, true));
 
     Watch victim{3, true, 55};
-    gap.finish(true);
+    gap.finish(true, 55);
     CHECK(!gap.pending() && gap.blocks_helper());
     CHECK(step(victim, !gap.blocks_helper(), 56, kWindowS) == Step::Waiting);
     CHECK(step(victim, !gap.blocks_helper(), 56 + kHoldS, kWindowS) == Step::Waiting);
@@ -170,7 +206,7 @@ static void wipe_and_lethal_delivery()
     CHECK(!gap.blocks_helper());
     CHECK(step(victim, !gap.blocks_helper(), 59, kWindowS) == Step::Waiting);
     CHECK(step(victim, !gap.blocks_helper(), 59 + kHoldS, kWindowS) == Step::Revived);
-    active.finish(false);
+    active.finish(false, 55);
     CHECK(!active.blocks_helper());
 }
 
@@ -324,6 +360,7 @@ int main()
     catching();
     window_and_revive();
     wipe();
+    helper_recovery();
     wipe_and_lethal_delivery();
     prices();
     debt();

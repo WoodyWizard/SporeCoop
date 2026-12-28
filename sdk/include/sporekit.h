@@ -209,11 +209,32 @@ typedef struct SkHost {
     int (*inside_frame)(void);
 } SkHost;
 
-/* Older hosts have no probe. Conservatively use run_outside_frame for unsafe operations. */
+/* ABI 1 hosts can end at any earlier prefix. Check the member before reading it. */
+#define sk_host_has(host, member) \
+    ((host)->size >= offsetof(SkHost, member) + sizeof((host)->member) && (host)->member)
+
+#ifdef __cplusplus
+/* Legacy hosts cannot report their command pump. Use SK_CMD_OUTSIDE_FRAME for
+ * commands that need it, and mark the mod's frame and overlay callbacks here. */
+inline thread_local bool sk_frame_callback = false;
+struct SkFrameScope {
+    bool previous = sk_frame_callback;
+    SkFrameScope() { sk_frame_callback = true; }
+    ~SkFrameScope() { sk_frame_callback = previous; }
+};
+#endif
+
 static inline int sk_inside_frame(const SkHost* host)
 {
-    return !host || host->size < offsetof(SkHost, inside_frame) + sizeof(host->inside_frame) ||
-           !host->inside_frame || host->inside_frame();
+    if (!host)
+        return 1;
+    if (sk_host_has(host, inside_frame))
+        return host->inside_frame();
+#ifdef __cplusplus
+    return sk_frame_callback;
+#else
+    return 0;
+#endif
 }
 
 typedef struct SkModInfo {

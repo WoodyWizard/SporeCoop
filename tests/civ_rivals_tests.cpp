@@ -216,7 +216,7 @@ static void test_host_draft_dispatch()
 {
     static std::vector<unsigned> events;
     HostDraftQueue host{[](const HostDraftPick& p) { events.push_back(p.item_id); return true; },
-                        [] { events.push_back(0); }};
+                        [] { events.push_back(0); return true; }};
     host.receive({1, 12, "vehicle"});
     host.receive({2, 13, "building"});
     host.forget(2);
@@ -242,6 +242,93 @@ static void test_host_draft_dispatch()
     assert(!host.needs_drain()); // a new draft took priority before the callback
 }
 
+static void test_draft_admission_and_advance()
+{
+    constexpr uint32_t land = 0x7D433FADu, air = 0x441CD3E6u;
+    static unsigned failures = 0, warnings = 0, shows = 0;
+    static bool ui_ready = false;
+    HostDraftQueue q{[](const HostDraftPick&) { ++failures; return false; },
+                     [] { if (ui_ready) ++shows; return ui_ready; },
+                     [](const HostDraftPick& p) { assert(p.item_id == land); ++warnings; }};
+    q.snapshot(2, "winner", [](uint32_t) { return dbpf::Key{70, 71, 72}; });
+    std::array<PlayerNation, kMaxPlayers> nations{};
+    bool live = true, unlocked = false;
+    auto can = [&](uint8_t actor, uint32_t id, bool away = false) {
+        return q.can_pick(actor, id, nations, away,
+                          [&](uint8_t pid) { assert(!away && pid == 1); return live ? &nations[pid] : nullptr; },
+                          [&](PlayerNation*) { return unlocked; });
+    };
+    assert(!can(255, land) && !can(1, land) && !can(1, land, true));
+    nations[1] = {1, 0x1001, {}, 0, true};
+    live = false;
+    assert(!can(1, land) && can(1, land, true));
+    live = true;
+    assert(can(1, land) && !can(1, air) && !can(1, air, true));
+    unlocked = true;
+    assert(can(1, air));
+    // Re-locking Air after a purchase must save the original, even a zero culture slot.
+    const AppliedDesign rec{{0, 0, 0}, {70, 71, 72}};
+    const uint32_t other[3] = {70, 71, 73};
+    assert((air_restore_key(rec.applied, &rec) == std::array<uint32_t, 3>{}));
+    assert((air_restore_key(other, &rec) == std::array<uint32_t, 3>{70, 71, 73}));
+
+    q.receive({1, land, "vehicle", "buyer", 0x1001});
+    q.tick(true, false);
+    for (unsigned i = 0; i < HostDraftQueue::kMaxAttempts; ++i)
+        q.drain();
+    assert(failures == HostDraftQueue::kMaxAttempts && warnings == 1 && q.pending.empty());
+    assert(!shows && !q.shown && q.needs_drain()); // GameCiv_Get still null
+    ui_ready = true;
+    q.drain();
+    q.tick(true, false);
+    assert(shows == 1 && q.shown && !q.needs_drain());
+}
+
+static void test_draft_buyer_rejoins()
+{
+    static unsigned delivered = 0;
+    HostDraftQueue q{[](const HostDraftPick& p) {
+        assert(p.actor == 3 && p.pol_id == 0x1001 && p.buyer == "buyer");
+        ++delivered;
+        return true;
+    }, [] { return true; }};
+    q.receive({1, 0x7D433FADu, "vehicle", "buyer", 0x1001});
+    assert(!design_playable(true, false, false, true)); // planner still open
+    q.forget(1);
+    q.reclaim(1, "replacement", 0x1001);
+    q.reclaim(3, "buyer", 0x1002);
+    q.tick(true, false);
+    q.drain();
+    assert(!delivered && q.shown && !q.needs_drain() && q.pending.size() == 1);
+    q.reclaim(3, "buyer", 0x1001);
+    assert(q.needs_drain());
+    q.drain();
+    assert(delivered == 1 && q.pending.empty());
+}
+
+static void test_draft_visible_models()
+{
+    using dbpf::Key;
+    DraftWork work{{nullptr, nullptr}, GuestDraftQueue(nullptr)};
+    uint32_t count = 0;
+    for (uint32_t did : {0x7D433FADu, 0x4E3F7777u}) {
+        const Key line{1, 2, 3}, paid{2, 2, 3};
+        Key visible = line;
+        auto sweep = [&] { visible = work.preferred(1, did, line); };
+        assert(work.apply(1, did, paid, count, [&](Key key) {
+            visible = key; // Civ_SetDesign re-models this object and invokes the sweep synchronously.
+            sweep();
+            return visible == paid;
+        }));
+        sweep(); // 250 ms later
+        assert(visible == paid);
+        assert(!work.apply(1, did, {4, 5, 6}, count, [](Key) { return false; }));
+        sweep();
+        assert(visible == paid);
+    }
+    assert(count == 2);
+}
+
 static void test_paid_draft_and_regular_sync()
 {
     using dbpf::Key;
@@ -257,10 +344,11 @@ static void test_paid_draft_and_regular_sync()
                                    return ready;
                                });
          },
-         [] { ++shown; }},
+         [] { ++shown; return true; }},
         GuestDraftQueue([](const DraftApplyMsg&, uint8_t) { return false; })};
-    LIFECYCLE_STATE("civ_rivals.drafts", lifecycle::kSession | lifecycle::kWorld, nullptr,
-                    [] { work.clear(); }, [] { return work.held(); });
+    SESSION_STATE("civ_rivals.drafts", nullptr, [] { work.clear(); }, [] { return work.held(); });
+    WORLD_STATE("civ_rivals.draft_callbacks", nullptr,
+                [] { work.cancel_callbacks(); }, [] { return work.callbacks(); });
     const auto cold = lifecycle::fingerprint().hash;
     constexpr uint32_t did = 0x7D433FADu;
     const Key paid{70, 71, 72}, own{70, 81, 82};
@@ -310,7 +398,7 @@ static void test_paid_draft_and_regular_sync()
     late.drain(1, 9, true);
     assert(late.empty());
 
-    work.host.receive({1, did, "vehicle"});
+    work.host.receive({1, did, "vehicle", "buyer", 0x1001});
     work.guest.receive({1, did, {70, 71, 72}, 2}, 0);
     assert(work.guest.schedule(9));
     work.away_queued = true;
@@ -318,6 +406,23 @@ static void test_paid_draft_and_regular_sync()
     work.schedule_sync(9, post, run);
     auto stale = ticket;
     assert(lifecycle::fingerprint().hash != cold);
+    // Vehicle editor -> kLoad -> same Civ slot. Both world events cancel callbacks only.
+    work.campaign = "game0/a.spo";
+    assert(work.keep_campaign(true, false, {}));
+    lifecycle::reset(lifecycle::kWorld, true);
+    assert(work.suspended && !work.callbacks() && lifecycle::residual(lifecycle::kWorld).empty());
+    assert(work.keep_campaign(false, true, {}) && work.suspended); // wait for identity
+    assert(work.keep_campaign(false, true, "game0/a.spo") && !work.suspended);
+    lifecycle::reset(lifecycle::kWorld, true);
+    assert(work.host.pending.size() == 1 && work.host.offered.at(did) == paid && !work.guest.empty());
+    work.schedule_sync(10, post, run);
+    task(stale);
+    assert(work.sync_queued && work.guest.schedule(10)); // stale callbacks cannot claim new work
+    work.host.drain();
+    assert(work.host.pending.empty() && applied == 2 && stored == paid);
+    assert(work.keep_campaign(true, false, {}));
+    assert(!work.keep_campaign(false, true, "game1/a.spo")); // same planet, different slot
+    assert(!work.keep_campaign(false, false, {})); // load -> menu
     lifecycle::reset(lifecycle::kSession, true);
     assert(lifecycle::fingerprint().hash == cold && !work.held());
     work.schedule_sync(9, post, run);
@@ -349,14 +454,18 @@ static void test_guest_draft_resolution()
             },
             [](Key key) { return key.instance != 0; },
             [&](Key key) {
-                assert(key == (winner == 2 ? line : host));
+                assert(key == host);
                 return model;
             });
     };
-    assert(resolve(2, line) == line);
+    assert(resolve(2, line) == Key{}); // the winner edited after the offer, wait for the old design
     assert(resolve(0, host) == Key{}); // wait for the host copy even if the raw key is known
     waiting = false;
     assert(resolve(0, replacement) == replacement);
+    assert(resolve(2, host) == host); // use the snapshot's local mapping even if the new line is known
+    assert(resolve_draft_model(m, 2, [](uint8_t, uint32_t) { return Key{7, 8, 9}; },
+                               [](Key, bool*) { assert(false); return Key{}; },
+                               [](Key) { return true; }, [](Key k) { return k; }) == (Key{7, 8, 9}));
     assert(resolve(2, {}) == Key{}); // a known design can still contain unusable parts
     assert(resolve(0, {}) == Key{}); // never send a rejected host design to the engine
 
@@ -1855,6 +1964,9 @@ int main()
     test_npc_relations_and_influence();
     test_gifts_and_stage_win();
     test_host_draft_dispatch();
+    test_draft_admission_and_advance();
+    test_draft_buyer_rejoins();
+    test_draft_visible_models();
     test_paid_draft_and_regular_sync();
     test_guest_draft_resolution();
     test_draft_and_wire_codecs();

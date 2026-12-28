@@ -138,6 +138,7 @@ struct Kind {
     // BUG-1456: optional stage bits enabled only when *extra_stages_fix is on (city_ornament in Civ)
     uint8_t extra_stages = 0;
     bool* extra_stages_fix = nullptr;
+    uint8_t field_kind = 0; // MSG_FIELDS uses the low half of this kind's host ID
 };
 // Audit #319 #5: defer ALL synchronous noun/Havok/model/layout mutations out of D3D9 Present() onto
 // H->run_outside_frame with LiveRef / serial / world_epoch / mode validation.
@@ -2222,7 +2223,7 @@ static Kind g_kinds[] = {
      .behind = citizen_behind, .apply = citizen_apply, .acted = citizen_acted, .act = citizen_act, .gone_acted = false,
      .drop_own = false, .follow = citizen_follow, .every = 0.5, .drive = citizen_drive, .place = citizen_place, .relocate = kCitizenRelocate,
      .place_fix = &g_cit_rebind_fix, .pair_nearest = true,
-     .fast_fix = &g_cit_lead_fix, .fast_every = 0.25, .fast_vel_dt = 0.15},
+     .fast_fix = &g_cit_lead_fix, .fast_every = 0.25, .fast_vel_dt = 0.15, .field_kind = fields::K_CIV_CITIZEN},
     {.name = "tribe_tool", .stages = kStTribe, .tol = 0.5f, .range = 3000.f, .max = 48,
      .collect = tool_collect, .behind = tool_behind, .apply = tool_apply, .acted = tool_acted, .act = tool_act,
      .gone_acted = false, .drop_own = true, .make = tool_make, .own = tool_own, .buy = tool_buy,
@@ -2232,12 +2233,14 @@ static Kind g_kinds[] = {
      .collect = citizen_collect, .behind = none_behind, .apply = none_apply, .acted = none_acted, .act = none_act,
      .gone_acted = false, .drop_own = false, .every = wobj_space::kSlowEvery, .drive = space_citizen_drive,
      .place = space_citizen_place, .relocate = 400.f, .place_fix = &g_space_cit_relocate_fix, .pair_nearest = true,
-     .fast_fix = &g_space_cit_lead_fix, .fast_every = wobj_space::kFastEvery, .fast_vel_dt = wobj_space::kFastVelDt}, // BUG-1404
+     .fast_fix = &g_space_cit_lead_fix, .fast_every = wobj_space::kFastEvery, .fast_vel_dt = wobj_space::kFastVelDt,
+     .field_kind = fields::K_SPACE_CITIZEN}, // BUG-1404
     // the whole planet (the fixture's is ~510 m in radius): every vehicle binds to the nearest host vehicle of its class
     // (sea vehicles were 400+ m from their partner: the bind radius is the planet's size)
     {.name = "space_vehicle", .fix = &g_space_veh_fix, .stages = kStSpace, .tol = 1500.f, .range = 2500.f, .max = 44,
      .collect = space_vehicle_collect, .behind = none_behind, .apply = none_apply, .acted = none_acted, .act = none_act,
-     .gone_acted = false, .drop_own = false, .every = 0.4, .classes = true, .vmax = 60.f, .drive = space_vehicle_drive},
+     .gone_acted = false, .drop_own = false, .every = 0.4, .classes = true, .vmax = 60.f, .drive = space_vehicle_drive,
+     .field_kind = fields::K_SPACE_VEHICLE},
     // BUG-0548 (0.7.9 L2): every food bundle that is no tribe's food, on the ground or carried
     {.name = "game_bundle", .stages = kStTribe | kStCiv, .tol = 3.f, .range = 160.f, .max = 30,
      .collect = bundle_collect, .behind = bundle_behind, .apply = bundle_apply, .acted = bundle_acted, .act = bundle_act,
@@ -2313,6 +2316,15 @@ struct Stat {
 };
 static Stat g_st[kKinds];
 
+static void clear_binds(int k)
+{
+    auto& binds = g_g[k].binds;
+    if (uint8_t kind = g_kinds[k].field_kind)
+        for (const auto& entry : binds)
+            fields::forget_id(kind, uint16_t(entry.first));
+    binds.clear();
+}
+
 static void guest_reset()
 {
     ++g_op_gen;
@@ -2326,8 +2338,9 @@ static void guest_reset()
     g_tool_planner_closed_at = -100.0;
     g_cit_run.clear();
     g_cit_hold.clear();
-    for (auto& g : g_g) {
-        g.binds.clear();
+    for (int k = 0; k < kKinds; ++k) {
+        auto& g = g_g[k];
+        clear_binds(k);
         g.own.clear();
         g.made.clear();
         g.snap = Snap{};
@@ -2467,7 +2480,7 @@ static void reconcile(int k, double now, bool fresh)
                 send_act(k, bi->first, b.host_pos, kGone);
                 b.req_at = now;
             }
-            bi = G.binds.erase(bi);
+            bi = unbind(G.binds, bi, K.field_kind, fields::forget_id);
             continue;
         }
         Item& l = *f->second;
@@ -2578,7 +2591,7 @@ static void reconcile(int k, double now, bool fresh)
                 if (K.behind(f->second->st, kGone))
                     K.apply(*f->second, kGone);
                 g_st[k].reclassed++;
-                G.binds.erase(bi);
+                unbind(G.binds, bi, K.field_kind, fields::forget_id);
                 unbound.push_back(id);
                 continue;
             }
@@ -2682,7 +2695,7 @@ static void reconcile(int k, double now, bool fresh)
                 g_st[k].applied++;
             }
         }
-        bi = G.binds.erase(bi); // (or out of the area)
+        bi = unbind(G.binds, bi, K.field_kind, fields::forget_id); // (or out of the area)
     }
     std::map<std::pair<void*, uint32_t>, int> own;
     for (auto& l : local) {
@@ -2764,7 +2777,7 @@ static void guest_tick(double now)
     for (int k = 0; k < kKinds; k++) {
         GuestKind& G = g_g[k];
         if (!kind_on(g_kinds[k]) || !kind_in_stage(g_kinds[k], sb) || away || now - G.snap.at > kStale) {
-            G.binds.clear();
+            clear_binds(k);
             G.own.clear();
             continue;
         }
@@ -3146,7 +3159,7 @@ static int c_wobj(void*, int argc, const char* const* argv, SkOut* out)
             q = {q.x * rp / rq, q.y * rp / rq, q.z * rp / rq}; // the same height over the planet's centre
             game::stop(b.p);
             game::place(b.p, q, game::orientation(b.p));
-            G.binds.erase(id);
+            unbind(G.binds, G.binds.find(id), g_kinds[k].field_kind, fields::forget_id);
             H->out_printf(out, "loose %p (bound to %u) from (%.1f %.1f %.1f) to (%.1f %.1f %.1f)\n", b.p, id, p.x, p.y, p.z, q.x, q.y, q.z);
             done++;
         }

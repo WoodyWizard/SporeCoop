@@ -648,6 +648,26 @@ inline HoldRetryAction hold_retry_action(bool retry_fix, bool track_fix, bool ho
     return HoldRetryAction::Retry;
 }
 
+// A queued restart is a request, not proof that the host's hold is still fresh.
+inline bool retry_still_due(const HandChange& change, bool retry_fix, bool track_fix, bool bound, bool has_hold,
+                            double now, double set_at, uint8_t retries, bool drawn)
+{
+    if (set_at <= 0)
+        return false;
+    const auto action = hold_retry_action(retry_fix, track_fix, bound, has_hold, now - set_at, now - change.since,
+                                          retries, drawn && change.item > 0, change.state.animation == change.hold_anim, true);
+    return change.op == HandOp::Restart ? action == HoldRetryAction::RestartAndRetry : action == HoldRetryAction::Retry;
+}
+
+template <class Attach, class Rescale>
+void repair_hand(const HandChange& change, Attach attach, Rescale rescale)
+{
+    attach(change.ref.p, change.item);
+    // The attachment has a new native scale even when the item id did not change.
+    if (change.member && game::alive(change.ref))
+        rescale(change.member, change.ref);
+}
+
 // BUG-1458 (`coop.fix tribe.hand_side`): Citizen_PickHandBone (0x00C24270) chooses a citizen's primary hand slot by
 // `mObjectId % num_hands`, so a guest's mirror picks the opposite hand ~50% of the time (chief staff raised on the
 // opposite side). Replicating the host's hand slot (1-based) lets the guest select the same limb slot and compute the
@@ -754,6 +774,17 @@ inline bool ufo_mirror_stage(bool fix, uint32_t mode_id)
     constexpr uint32_t kCreatureMode = 0x1654C01u;
     constexpr uint32_t kTribeMode = 0x1654C02u;
     return mode_id == kCreatureMode || (fix && mode_id == kTribeMode);
+}
+
+// The last mirror leaves the registry before the outside-frame destroy pump runs.
+inline bool strip_ufo_mirror(void* obj, const auto& mirrors, auto serial)
+{
+    if (game::proxy_destroy_pending(obj))
+        return true;
+    for (const auto& m : mirrors)
+        if (m.ref.p == obj && m.ref.serial != 0 && m.ref.serial == serial(obj))
+            return true;
+    return false;
 }
 
 // ---------------- Tribe guest social befriending (BUG-1561) ----------------
@@ -1105,6 +1136,57 @@ inline int consequence_ability_slot(int ab_type)
 {
     return is_consequence_ability_type(ab_type) ? (ab_type - kConsAbilityMin) : -1;
 }
+
+// SetChieftain can attach a staff. Keep the entire command, including leader selection,
+// outside Present and resolve its sender and target again before entering the engine.
+struct ConsequenceTarget {
+    game::LiveRef tribe;
+    uint32_t epoch;
+    bool rivals;
+    std::string player;
+};
+
+class ConsequenceQueue {
+    struct Request {
+        uint8_t from;
+        int type;
+        ConsequenceTarget target;
+    };
+    using Task = void (*)(void*);
+    std::map<uintptr_t, Request> pending;
+    uintptr_t ticket = 0;
+
+public:
+    void clear() { pending.clear(); }
+    void forget(uint8_t id) { std::erase_if(pending, [id](const auto& e) { return e.second.from == id; }); }
+    size_t size() const { return pending.size(); }
+    size_t held(uint8_t id) const
+    {
+        return std::count_if(pending.begin(), pending.end(), [id](const auto& e) { return e.second.from == id; });
+    }
+
+    bool request(uint8_t from, int type, ConsequenceTarget target, void (*post)(Task, void*), Task drain)
+    {
+        if (!target.tribe || !is_consequence_ability_type(type) || !post || held(from) >= kConsAbilitySlots)
+            return false;
+        pending.emplace(++ticket, Request{from, type, std::move(target)});
+        post(drain, reinterpret_cast<void*>(ticket));
+        return true;
+    }
+
+    template<class Resolve, class Execute>
+    void drain(void* data, Resolve resolve, Execute execute)
+    {
+        auto node = pending.extract(reinterpret_cast<uintptr_t>(data));
+        if (node.empty())
+            return;
+        const auto& [from, type, was] = node.mapped();
+        const auto now = resolve(from);
+        if (now.tribe.p == was.tribe.p && now.tribe.serial == was.tribe.serial && now.epoch == was.epoch &&
+            now.rivals == was.rivals && now.player == was.player && game::alive(was.tribe))
+            execute(from, type, now);
+    }
+};
 
 inline const char* consequence_ability_name(int ab_type)
 {

@@ -12,6 +12,7 @@
 // a record of ours gets the culture set's key for its design id, species::is_line_key); the session's end puts it back.
 // `coop.fix civ.own_designs off`: every object the culture's design (0.7.15).
 #include "civ_internal.h"
+#include "civ_draft_logic.h"
 #include "civ_rivals.h"
 #include "designs.h"
 #include "own_world.h"
@@ -81,7 +82,7 @@ static creations::Key line_design(uint8_t pid, uint32_t did)
 {
     if (pid >= kShared)
         return {};
-    return species::design(pid, did);
+    return civ_rivals::preferred_design(pid, did);
 }
 
 struct OwnRec {
@@ -181,10 +182,13 @@ static void reconcile(void* o, uint8_t owner, uint32_t did, bool building)
         g_own.erase(it);
         return;
     }
-    if (it != g_own.end() && mk[0] == it->second.ours && it->second.ours == w.instance)
-        return; // shows it
+    uint32_t k[3] = {w.instance, w.type, w.group};
+    const bool matches = it != g_own.end() && !memcmp(mk, k, sizeof k);
+    if (matches && !memcmp(it->second.ours_key, k, sizeof k))
+        return; // already shows it
     OwnRec r;
-    if (it != g_own.end() && mk[0] == it->second.ours)
+    // The setter can have just installed the acquired key. Keep the pre-draft culture for saves.
+    if (it != g_own.end() && (mk[0] == it->second.ours || matches))
         r = it->second; // another design of the owner (or another owner's): the culture key stays
     else {
         if (it != g_own.end())
@@ -196,8 +200,8 @@ static void reconcile(void* o, uint8_t owner, uint32_t did, bool building)
         if (hb != g_bld_rekeyed.end() && hb->second.serial == serial && hb->second.ours == mk[0]) // a guest: the host's design under a key of ours
             memcpy(r.orig, hb->second.orig, 12);                     // (BUG-0670 / BUG-1727): its culture key is the host's
     }
-    uint32_t k[3] = {w.instance, w.type, w.group};
-    set_key(o, k);
+    if (!matches)
+        set_key(o, k);
     r.ours = w.instance;
     memcpy(r.ours_key, k, 12);
     g_own[o] = r;

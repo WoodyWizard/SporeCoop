@@ -879,10 +879,6 @@ LIFECYCLE_HOOK("modes.ufo_ident", lifecycle::kSessionEnd | lifecycle::kWorldChan
 bool puppet_id_fix = true;
 COOP_FIX("fleet.puppet_id", "BUG-0218", puppet_id_fix,
          "space: a puppet is ours by its object serial; a cleared flag is restored, a mission's ship retired");
-struct Retired {
-    void* u;
-    uint32_t serial;
-};
 static std::vector<Retired> g_retired;
 static std::unordered_set<void*> g_fake_mission; // tests (coop.fleet impostor_mission): as if +0x800 were set
 uint32_t g_puppet_flag_restored, g_puppet_retired, g_retired_destroyed, g_retired_gone, g_retired_left;
@@ -1022,7 +1018,7 @@ static bool retire_mission_ship(void* u)
 {
     if (!puppet_id_fix || !owner_mission(u))
         return false;
-    g_retired.push_back({u, game::object_serial(u)});
+    retire_mission_ship(u, game::object_serial(u), g_retired);
     ++g_puppet_retired;
     return true;
 }
@@ -1086,11 +1082,11 @@ static bool space_alive(void* u)
         if (puppet_id_fix && game::ufo_listed(u) && game::object_alive(u) && game::object_serial(u) == serial &&
             owner_mission(u)) {
             // our ship, held by a game mission: never freed while the mission points to it; retired
-            g_retired.push_back({u, serial});
+            retire_mission_ship(u, serial, g_retired);
             g_puppet_retired++;
             g_host_for_modes->log(g_mod_for_modes, SK_INFO, "space: a game mission took a puppet: retired until the mission lets go");
-        }
-        game::puppet_unregister(u); // (a different serial: another object at the address, forgotten, never destroyed)
+        } else
+            game::puppet_unregister(u); // Another serial at this address is forgotten, never destroyed.
     }
     game::g_ufos_freed++;
     return false;
@@ -1533,9 +1529,11 @@ std::string cell_puppet_anims()
     return out;
 }
 
-static cell_logic::CellRemovals g_cell_removals;
+static CellTasks g_cell_removals, g_cell_creates;
+LIFECYCLE_STATE("modes.cell_creates", lifecycle::kSession | lifecycle::kWorld, nullptr,
+                [] { g_cell_creates.reset(); }, [] { return g_cell_creates.actions.size(); });
 WORLD_STATE("modes.cell_removals", nullptr, [] { g_cell_removals.reset(); },
-            [] { return g_cell_removals.indices.size(); });
+            [] { return g_cell_removals.actions.size(); });
 
 // The Cell stage was left (an editor, the Creature stage, a load): the pool the puppets lived in is
 // rebuilt or gone. Stale entries could match a new cell at the same address and index in the next
@@ -1543,6 +1541,7 @@ WORLD_STATE("modes.cell_removals", nullptr, [] { g_cell_removals.reset(); },
 void cell_forget()
 {
     g_cell_removals.reset();
+    g_cell_creates.reset();
     g_cell_ids.clear();
     g_cell_pose.clear();
 }
@@ -1561,7 +1560,24 @@ static uintptr_t cell_pool_base()
     return g ? *(uintptr_t*)(g + 0x1C) : 0;
 }
 
-static void destroy_cell_now(uint32_t idx)
+static void drain_cell_creates(void* ticket)
+{
+    g_cell_creates.drain(ticket, cell_pool_base(), game::stage_epoch(kCell));
+}
+
+void cell_create_later(uint32_t id, std::function<void()> create)
+{
+    g_cell_creates.request(id, cell_pool_base(), game::stage_epoch(kCell), std::move(create),
+                           g_host_for_modes->run_outside_frame, drain_cell_creates);
+}
+
+bool cell_destroy_pending(uint32_t idx)
+{
+    return !g_cell_removals.actions.empty() &&
+           g_cell_removals.pending(idx, cell_pool_base(), game::stage_epoch(kCell));
+}
+
+static void destroy_cell_now(uint32_t idx, bool loot)
 {
     // cell_at checks both halves, including the generation, against mapped pool memory.
     if (!cell_at(idx) || *(uint32_t*)(cell_game() + 0x411C) == idx)
@@ -1569,31 +1585,32 @@ static void destroy_cell_now(uint32_t idx)
     if (uintptr_t a = S("Simulator::Cell::DestroyCell")) {
         // The guest hook must not report a mod removal as an eat after deferral.
         callguard::Hold our_destroy(cellsync::g_our_destroy);
-        skg::cdecl_call<void>(a, idx, 0, 0.f, 0);
+        skg::cdecl_call<void>(a, idx, (int)loot, 0.f, 0);
     }
 }
 
 static void drain_cells(void* ticket)
 {
-    g_cell_removals.drain(ticket, cell_pool_base(), game::stage_epoch(kCell), destroy_cell_now);
+    g_cell_removals.drain(ticket, cell_pool_base(), game::stage_epoch(kCell));
 }
 
 void drain_cells_on_unload()
 {
-    if (!g_cell_removals.indices.empty())
-        drain_cells((void*)g_cell_removals.ticket);
+    if (!g_cell_removals.actions.empty())
+        drain_cells((void*)g_cell_removals.ids.ticket);
 }
 
-void cell_destroy(uint32_t idx)
+void cell_destroy(uint32_t idx, bool loot)
 {
     const auto pool = cell_pool_base();
     if (!pool || !idx)
         return;
     if (game::inside_frame()) {
         if (cell_at(idx))
-            g_cell_removals.request(idx, pool, game::stage_epoch(kCell), g_host_for_modes->run_outside_frame, drain_cells);
+            g_cell_removals.request(idx, pool, game::stage_epoch(kCell), [=] { destroy_cell_now(idx, loot); },
+                                    g_host_for_modes->run_outside_frame, drain_cells);
     } else {
-        destroy_cell_now(idx);
+        destroy_cell_now(idx, loot);
     }
 }
 

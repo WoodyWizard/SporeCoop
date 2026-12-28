@@ -1862,10 +1862,8 @@ LIFECYCLE_HOOK(
     "player_rules.ufo_mirrors_destroy", lifecycle::kSessionEnd | lifecycle::kWorldChange, -10,
     [](const lifecycle::Ctx&) {
         for (auto& m : g_ufo_mirrors) {
-            if (!game::leaving_stage() && ufo_stage() && game::alive(m.ref)) {
-                game::destroy_creature(m.ref.p);
+            if (!game::leaving_stage() && ufo_stage() && game::retire_proxy(m.ref))
                 g_ufo_gone++;
-            }
         }
     },
     true);
@@ -1919,10 +1917,8 @@ static std::string ufo_dump()
 
 static void ufo_mirror_drop(size_t i)
 {
-    if (game::alive(g_ufo_mirrors[i].ref)) {
-        game::destroy_creature(g_ufo_mirrors[i].ref.p); // the deferred path (any cGameData)
+    if (game::retire_proxy(g_ufo_mirrors[i].ref))
         g_ufo_gone++;
-    }
     g_ufo_mirrors.erase(g_ufo_mirrors.begin() + (long)i);
 }
 
@@ -1999,16 +1995,15 @@ static bool g_ufo_strip_fix = true;
 COOP_FIX("creature.ufo_save_strip", "BUG-0817", g_ufo_strip_fix, "saves: the guest's mirror of the host's UFO is kept out of the guest's saves");
 static bool ufo_save_filter(void* o, uint32_t noun)
 {
-    if (!g_ufo_strip_fix || noun != kUfoNounM || g_ufo_mirrors.empty())
+    if (!g_ufo_strip_fix || noun != kUfoNounM)
         return false;
-    uint32_t ser = (o && skg::readable(o, 0x28)) ? game::object_serial(o) : 0;
-    for (auto& m : g_ufo_mirrors)
-        if (m.ref.p == o && m.ref.serial != 0 && ser == m.ref.serial) {
-            if (!g_ufo_stripped++)
-                H->log(M, SK_INFO, "rules: the mirror of the host's UFO is kept out of this save (creature.ufo_save_strip)");
-            return true;
-        }
-    return false;
+    if (!tribe_logic::strip_ufo_mirror(o, g_ufo_mirrors, [](void* p) {
+            return p && skg::readable(p, 0x28) ? game::object_serial(p) : 0;
+        }))
+        return false;
+    if (!g_ufo_stripped++)
+        H->log(M, SK_INFO, "rules: the mirror of the host's UFO is kept out of this save (creature.ufo_save_strip)");
+    return true;
 }
 
 void tick(double now)
