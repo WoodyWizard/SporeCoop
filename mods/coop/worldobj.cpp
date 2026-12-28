@@ -138,7 +138,7 @@ struct Kind {
     // BUG-1456: optional stage bits enabled only when *extra_stages_fix is on (city_ornament in Civ)
     uint8_t extra_stages = 0;
     bool* extra_stages_fix = nullptr;
-    uint8_t field_kind = 0; // MSG_FIELDS uses the low half of this kind's host ID
+    uint8_t field_kind = 0;
 };
 // Audit #319 #5: defer ALL synchronous noun/Havok/model/layout mutations out of D3D9 Present() onto
 // H->run_outside_frame with LiveRef / serial / world_epoch / mode validation.
@@ -2293,6 +2293,7 @@ static uint8_t stage_bit()
 struct Bind {               // guest: a host object and this game's copy of it
     void* p = nullptr;      // the copy (compared with this frame's collect only, never dereferenced)
     uint32_t serial = 0;    // the copy's id in this game
+    uint16_t field_slot = 0;
     uint32_t host_st = 0;   // the host's state in the last snapshot
     uint32_t local_st = 0;  // the copy's state when last looked at
     net::Vec3 host_pos{};
@@ -2321,7 +2322,7 @@ static void clear_binds(int k)
     auto& binds = g_g[k].binds;
     if (uint8_t kind = g_kinds[k].field_kind)
         for (const auto& entry : binds)
-            fields::forget_id(kind, uint16_t(entry.first));
+            fields::forget_id(kind, entry.second.field_slot);
     binds.clear();
 }
 
@@ -3292,10 +3293,15 @@ static int c_wobj(void*, int argc, const char* const* argv, SkOut* out)
 }
 
 // ---------------------------------------------------------------- fields kind civ_citizen (BUG-0475's Civ half)
-// MSG_FIELDS uses the low half of each host serial. Suppress all ambiguous IDs before sending.
 static const fields::Field kCitizenFields[] = {fields::kScale};
 static bool g_space_scale_fix = true;
 COOP_FIX("space.planet_scale", "BUG-0490", g_space_scale_fix, "space: a guest's bound colony citizen or vehicle gets the host's size");
+
+static int resolve_slot(const char* name, uint16_t low, int high)
+{
+    int k = kind_of_name(name);
+    return k < 0 ? -1 : field_slot(g_g[k].binds, low, high);
+}
 
 static void* bound_mirror(const char* kind, uint16_t id, uint32_t noun)
 {
@@ -3311,7 +3317,8 @@ static void each_of(void (*collect)(Items&), void (*cb)(uint16_t, void*, void*),
 {
     Items all;
     collect(all);
-    each_field(all, cb, u);
+    for (const auto& it : all)
+        cb(uint16_t(it.id), it.p, u);
 }
 static void citizen_each(void (*cb)(uint16_t, void*, void*), void* u) { each_of(citizen_collect, cb, u); }
 static void space_vehicle_each(void (*cb)(uint16_t, void*, void*), void* u) { each_of(space_vehicle_collect, cb, u); }
@@ -3351,12 +3358,15 @@ void init(const SkHost* host, SkMod* mod, const Ctx& ctx)
             k.stages = 0; // a symbol missing on this build: every game keeps its own (logged below)
             k.extra_stages = 0;
         }
-    fields::add_kind({fields::K_CIV_CITIZEN, "civ_citizen", nullptr, kCitizenFields, 1, citizen_each, citizen_mirror,
-                      [] { return game::mode_id() == modes::kCiv; }});
-    fields::add_kind({fields::K_SPACE_CITIZEN, "space_citizen", &g_space_scale_fix, kCitizenFields, 1, citizen_each,
-                      space_citizen_mirror, space_planet_active});
-    fields::add_kind({fields::K_SPACE_VEHICLE, "space_vehicle", &g_space_scale_fix, kCitizenFields, 1, space_vehicle_each,
-                      space_vehicle_mirror, space_planet_active});
+    fields::add_world_kind({fields::K_CIV_CITIZEN, "civ_citizen", nullptr, kCitizenFields, 1, citizen_each, citizen_mirror,
+                      [] { return game::mode_id() == modes::kCiv; }},
+                      [](uint16_t low, int high) { return resolve_slot("citizen", low, high); });
+    fields::add_world_kind({fields::K_SPACE_CITIZEN, "space_citizen", &g_space_scale_fix, kCitizenFields, 1, citizen_each,
+                      space_citizen_mirror, space_planet_active},
+                      [](uint16_t low, int high) { return resolve_slot("space_citizen", low, high); });
+    fields::add_world_kind({fields::K_SPACE_VEHICLE, "space_vehicle", &g_space_scale_fix, kCitizenFields, 1, space_vehicle_each,
+                      space_vehicle_mirror, space_planet_active},
+                      [](uint16_t low, int high) { return resolve_slot("space_vehicle", low, high); });
     if (!a_FruitSetState || !a_DropFruit || !a_OrnUsed)
         H->log(M, SK_WARN, "wobj: symbols missing, world objects stay per game");
     H->command_add(M, "coop.wobj",

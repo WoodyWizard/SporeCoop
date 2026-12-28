@@ -10,11 +10,13 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <optional>
 #include <vector>
 
 #include "fields_wire.h"
 #include "game.h"
 #include "net/protocol.h"
+#include "worldobj.h"
 
 namespace fields {
 
@@ -33,14 +35,15 @@ constexpr double kApplyEvery = 0.25; // guest: mirrors checked against the wante
 constexpr double kForget = 12.0;     // guest: a value the host stopped sending (its object is gone)
 
 static std::vector<Kind> g_kinds;
+static ResolveSlot g_world_slots[256]{};
 static std::map<uint8_t, Stats> g_stats;
 
 struct Sent {
     float v;
     double t;
 };
-// host: guest -> (kind << 24 | field << 16 | id) -> last sent
-static std::map<uint8_t, std::map<uint32_t, Sent>> g_sent;
+// Host deltas are independent even when two serials share the same low bits.
+static std::map<uint8_t, std::map<uint64_t, Sent>> g_sent;
 // BUG-0422: the values last sent to a departed guest: a newcomer under its id got only the ones that changed since
 // BUG-1044: g_stats is keyed by kind id, not player id: a leave of player N erased kind N's statistics (1 = npc, 2 = tribe
 // member, ...) and counted them as state of player N. Only g_sent is per player. `coop.fix fields.player_state off`:
@@ -55,6 +58,7 @@ PLAYER_STATE("fields", [](uint8_t id) { g_sent.erase(id); if (!g_player_state_fi
 static double g_sent_at = 0;
 
 struct Want {
+    uint32_t host_id = 0; // full serial for world-object diagnostics, separate from the local slot
     float v;
     double t;   // received
     bool applied = false;
@@ -109,6 +113,14 @@ bool add_kind(const Kind& k)
     return true;
 }
 
+bool add_world_kind(const Kind& k, ResolveSlot resolve)
+{
+    if (!resolve || k.nfields != 1 || !k.fields || k.fields[0].id != F_SCALE || !add_kind(k))
+        return false;
+    g_world_slots[k.id] = resolve;
+    return true;
+}
+
 static bool is_host() { return C.sess && C.sess->connected() && C.sess->role() == net::Role::Host; }
 static bool is_guest() { return C.sess && C.sess->connected() && C.sess->role() == net::Role::Client; }
 
@@ -121,19 +133,25 @@ static void host_tick(double now)
         if (!kind_active(k))
             continue;
         struct Obj {
-            uint16_t id;
+            uint32_t id;
             std::vector<float> v;
         };
         struct Acc {
             const Kind* k;
             std::vector<Obj> objs;
-        } acc{&k, {}};
+            wobj::ScaleCensus census;
+        } acc{&k, {}, {}};
         k.each(
             [](uint16_t id, void* obj, void* u) {
                 auto* a = (Acc*)u;
-                if (!obj || a->objs.size() >= 4000)
+                if (!obj)
                     return;
-                Obj o{id, {}};
+                const bool world = g_world_slots[a->k->id] != nullptr;
+                if (world)
+                    a->census.observe(id);
+                if (a->objs.size() >= 4000)
+                    return;
+                Obj o{world ? game::object_serial(obj) : id, {}};
                 for (int i = 0; i < a->k->nfields; i++)
                     o.v.push_back(a->k->fields[i].read(obj));
                 a->objs.push_back(std::move(o));
@@ -144,29 +162,45 @@ static void host_tick(double now)
                 continue;
             auto& sent = g_sent[p.id];
             fields_wire::Batch b;
+            std::optional<wobj::ScaleRows> scales;
+            if (g_world_slots[k.id])
+                scales.emplace(k.id, F_SCALE);
             b.kind = k.id;
             for (int i = 0; i < k.nfields; i++)
                 b.fids.push_back(k.fields[i].id);
             for (auto& o : acc.objs) {
+                auto sent_key = [&](int i) {
+                    return (uint64_t(o.id) << 32) | key(k.id, k.fields[i].id, 0);
+                };
                 bool any = false;
                 for (int i = 0; i < k.nfields && !any; i++) {
-                    auto it = sent.find(key(k.id, k.fields[i].id, o.id));
+                    auto it = sent.find(sent_key(i));
                     any = it == sent.end() || now - it->second.t >= kRefresh ||
                           fields_wire::differs(it->second.v, o.v[i], k.fields[i].tol * 0.5f);
                 }
                 if (!any)
                     continue;
-                b.ids.push_back(o.id);
-                for (int i = 0; i < k.nfields; i++) {
-                    b.vals.push_back(o.v[i]);
-                    sent[key(k.id, k.fields[i].id, o.id)] = {o.v[i], now};
+                if (scales)
+                    scales->append(o.id, o.v[0], acc.census);
+                else {
+                    b.ids.push_back(uint16_t(o.id));
+                    b.vals.insert(b.vals.end(), o.v.begin(), o.v.end());
                 }
+                for (int i = 0; i < k.nfields; i++)
+                    sent[sent_key(i)] = {o.v[i], now};
             }
-            if (b.ids.empty())
-                continue;
-            for (auto& w : fields_wire::encode(b))
-                C.sess->send_unreliable_to(p.id, net::MSG_FIELDS, w);
-            g_stats[k.id].sent += (uint32_t)b.ids.size();
+            auto send = [&](const fields_wire::Batch& rows) {
+                if (rows.ids.empty())
+                    return;
+                for (auto& w : fields_wire::encode(rows))
+                    C.sess->send_unreliable_to(p.id, net::MSG_FIELDS, w);
+                g_stats[k.id].sent += (uint32_t)rows.ids.size();
+            };
+            if (scales) {
+                send(scales->normal);
+                send(scales->collisions);
+            } else
+                send(b);
         }
     }
     for (auto it = g_sent.begin(); it != g_sent.end();) { // guests that left
@@ -290,19 +324,26 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         return;
     double now = H->time_seconds();
     size_t nf = b.fids.size();
-    for (size_t j = 0; j < b.ids.size(); j++)
+    auto resolve = g_world_slots[k->id];
+    for (size_t j = 0; j < b.ids.size(); j++) {
+        uint32_t host_id = b.ids[j];
+        int slot = resolve ? wobj::scale_slot(b, j, resolve, &host_id) : b.ids[j];
+        if (slot < 0)
+            continue;
         for (size_t i = 0; i < nf; i++) {
-            const Field* f = field_of(*k, b.fids[i]);
+            const Field* f = field_of(*k, resolve && b.fids[i] == wobj::kExactScale ? F_SCALE : b.fids[i]);
             float v = b.vals[j * nf + i];
             // BUG-1043: the field's own range (a tool type 0 or a hunger 0 is a value)
             if (!f || !fields_wire::sane(v, f->lo, f->hi))
                 continue;
-            auto& w = g_want[key(k->id, f->id, b.ids[j])];
+            auto& w = g_want[key(k->id, f->id, uint16_t(slot))];
             if (fields_wire::differs(w.v, v, 1e-4f))
                 w.applied = false;
+            w.host_id = host_id;
             w.v = v;
             w.t = now;
         }
+    }
     g_stats[k->id].received += (uint32_t)b.ids.size();
 }
 
@@ -352,7 +393,8 @@ std::string list(const char* kind_name)
                 if (a->s->size() > 60000)
                     return;
                 char b[160];
-                int n = snprintf(b, sizeof b, "obj %s %u", a->k->name, id);
+                uint32_t host_id = g_world_slots[a->k->id] ? game::object_serial(obj) : id;
+                int n = snprintf(b, sizeof b, "obj %s %u", a->k->name, host_id);
                 for (int i = 0; i < a->k->nfields && n > 0 && n < 120; i++)
                     n += snprintf(b + n, sizeof b - n, " %s=%.3f", a->k->fields[i].name, a->k->fields[i].read(obj));
                 *a->s += std::string(b) + "\n";
@@ -368,7 +410,7 @@ std::string list(const char* kind_name)
         void* obj = k->mirror(key & 0xFFFF);
         if (!f)
             continue;
-        snprintf(b, sizeof b, "obj %s %u %s=%.3f host=%.3f\n", k->name, key & 0xFFFF, f->name, obj ? f->read(obj) : -1.f, w.v);
+        snprintf(b, sizeof b, "obj %s %u %s=%.3f host=%.3f\n", k->name, w.host_id, f->name, obj ? f->read(obj) : -1.f, w.v);
         s += b;
     }
     return s;

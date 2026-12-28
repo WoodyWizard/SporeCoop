@@ -19,6 +19,7 @@
 #include <map>
 #include <utility>
 
+#include "fields_wire.h"
 #include "game.h"
 #include "net/interp.h"
 
@@ -29,6 +30,12 @@
 #include "net/session.h"
 #include "sporekit.h"
 #endif
+
+namespace fields {
+struct Kind;
+using ResolveSlot = int (*)(uint16_t low, int high);
+bool add_world_kind(const Kind& kind, ResolveSlot resolve);
+}
 
 namespace wobj {
 
@@ -114,16 +121,70 @@ inline bool bundle_carrier(void* c)
     return query.found;
 }
 
-template <typename Items, typename Callback>
-void each_field(const Items& all, Callback cb, void* u)
-{
-    // Count before publishing. A guest may see only one of the colliding objects in its snapshot.
+// An optional integer-valued field carries the upper half of each host serial.
+// 0.8.14 ignores unknown fields. For colliding IDs it must ignore the scale too:
+// only one of the two objects may be inside the guest's snapshot radius.
+constexpr uint8_t kSerialHigh = 0xfe, kExactScale = 0xfd;
+
+struct ScaleCensus {
     std::map<uint16_t, size_t> counts;
-    for (const auto& it : all)
-        ++counts[uint16_t(it.id)];
-    for (const auto& it : all)
-        if (counts[uint16_t(it.id)] == 1)
-            cb(uint16_t(it.id), it.p, u);
+    void observe(uint16_t low) { ++counts[low]; }
+    bool collision(uint32_t id) const { return counts.at(uint16_t(id)) > 1; }
+};
+
+struct ScaleRows {
+    fields_wire::Batch normal, collisions;
+    ScaleRows(uint8_t kind, uint8_t scale)
+        : normal{kind, {scale, kSerialHigh}, {}, {}}, collisions{kind, {kExactScale, kSerialHigh}, {}, {}} {}
+
+    void append(uint32_t id, float value, const ScaleCensus& all)
+    {
+        auto& b = all.collision(id) ? collisions : normal;
+        b.ids.push_back(uint16_t(id));
+        b.vals.push_back(value);
+        b.vals.push_back(float(id >> 16));
+    }
+};
+
+// Missing high halves belong to legacy hosts. A malformed extension must
+// never be interpreted as a legacy packet.
+inline int scale_slot(const fields_wire::Batch& batch, size_t row, auto resolve, uint32_t* host_id = nullptr)
+{
+    int high = -1;
+    const size_t nf = batch.fids.size();
+    for (size_t i = 0; i < nf; ++i) {
+        if (batch.fids[i] != kSerialHigh)
+            continue;
+        float v = batch.vals[row * nf + i];
+        if (high >= 0 || !std::isfinite(v) || v < 0 || v > 65535 || std::floor(v) != v)
+            return -1;
+        high = int(v);
+    }
+    if (high < 0 && std::find(batch.fids.begin(), batch.fids.end(), kExactScale) != batch.fids.end())
+        return -1;
+    if (host_id && high >= 0)
+        *host_id = (uint32_t(high) << 16) | batch.ids[row];
+    return resolve(batch.ids[row], high);
+}
+
+// Field keys and deferred writes use a local 16-bit slot. Keep it unique for
+// the lifetime of a binding, including when two serials share their low half.
+template <typename Bindings>
+int field_slot(const Bindings& binds, uint16_t low, int high)
+{
+    if (high >= 0) {
+        auto it = binds.find((uint32_t(high) << 16) | low);
+        return it == binds.end() ? -1 : int(it->second.field_slot);
+    }
+    int slot = -1;
+    for (const auto& [id, b] : binds) {
+        if (uint16_t(id) != low)
+            continue;
+        if (slot >= 0)
+            return -1;
+        slot = b.field_slot;
+    }
+    return slot;
 }
 
 template <typename Bindings>
@@ -131,35 +192,34 @@ auto& bind_copy(Bindings& binds, uint32_t id, const typename Bindings::mapped_ty
                 uint8_t field_kind, auto forget)
 {
     auto [it, inserted] = binds.emplace(id, copy);
-    // A field received before the first snapshot may belong to a distant object with the same low ID.
-    if (inserted && field_kind)
-        forget(field_kind, uint16_t(id));
+    if (inserted && field_kind) {
+        // Binds are bounded by the one-byte WOBJ census count.
+        uint16_t slot = uint16_t(id);
+        while (std::any_of(binds.begin(), binds.end(), [&](const auto& entry) {
+            return entry.first != id && entry.second.field_slot == slot;
+        }))
+            ++slot;
+        it->second.field_slot = slot;
+        forget(field_kind, slot);
+    }
     return it->second;
 }
 
 template <typename Bindings>
 auto unbind(Bindings& binds, typename Bindings::iterator it, uint8_t field_kind, auto forget)
 {
-    // Invalidate at removal, even when the new full ID bound first in this snapshot.
     if (field_kind)
-        forget(field_kind, uint16_t(it->first));
+        forget(field_kind, it->second.field_slot);
     return binds.erase(it);
 }
 
-// MSG_FIELDS carries only the low half of a host serial. The host walks the object list
-// and the guest walks a sorted map, so their first match need not be the same object.
 template <typename Binding>
-void* bound_field(const std::map<uint32_t, Binding>& binds, uint16_t id, uint32_t noun)
+void* bound_field(const std::map<uint32_t, Binding>& binds, uint16_t slot, uint32_t noun)
 {
-    const Binding* match = nullptr;
-    for (const auto& [hid, b] : binds) {
-        if (uint16_t(hid) != id)
-            continue;
-        if (match)
-            return nullptr;
-        match = &b;
-    }
-    return match ? game::live({match->p, match->serial, noun}) : nullptr;
+    for (const auto& [id, b] : binds)
+        if (b.field_slot == slot)
+            return game::live({b.p, b.serial, noun});
+    return nullptr;
 }
 
 // MSG_WOBJ snapshot payload after the kind byte. The kind specifies the optional fields.
