@@ -1116,13 +1116,13 @@ static void send_journal_entry(uint8_t peer, const JournalEntry& e, bool broadca
     }
 }
 
-static void host_broadcast_leader_for(const wire::Key3& mission)
+static void host_broadcast_leader_for(const wire::Key3& mission, uint8_t departed_peer = kNoLeader)
 {
     if (!is_host() || !C.sess || PeerElection::is_empty_key(mission))
         return;
     auto members = g_host_election.members_of(mission);
     uint8_t ldr = g_host_election.leader_of(mission);
-    ext::LeaderInfo info{mission, ldr, (uint8_t)std::min<size_t>(members.size(), 16u)};
+    ext::LeaderInfo info{mission, ldr, (uint8_t)std::min<size_t>(members.size(), 16u), departed_peer};
     for (uint8_t pid : members) {
         if (pid == 0)
             g_leader_id = ldr;
@@ -6085,7 +6085,7 @@ void on_message(uint8_t from, net::Reader& r)
         if (change.left_run)
             on_run_leave(from);
         if (!PeerElection::is_empty_key(change.previous))
-            host_broadcast_leader_for(change.previous);
+            host_broadcast_leader_for(change.previous, from);
         if (!PeerElection::is_empty_key(next))
             host_broadcast_leader_for(next);
         host_relay_guest_invite(from, msg);
@@ -6144,6 +6144,8 @@ void on_message(uint8_t from, net::Reader& r)
                     H->log(M, SK_INFO, "adventure: follower switched to new mission leader %u", (unsigned)g_leader_id);
             }
         }
+        if (info.apply_departure(my_id(), g_host_journal.mission, g_visitors))
+            on_run_leave(info.departed_peer);
         return;
     }
     if (kind == ext::K_RELAY) {
@@ -6661,7 +6663,7 @@ void tick(double now)
         if (connected() && is_host()) {
             wire::Key3 prev_m;
             if (g_host_election.leave(0, &prev_m))
-                host_broadcast_leader_for(prev_m);
+                host_broadcast_leader_for(prev_m, 0);
             if (g_host_adv_sent.active) {
                 g_host_adv_sent = {};
                 host_broadcast_fallback_invite();
@@ -6697,7 +6699,7 @@ void tick(double now)
         if (!had_prev || prev_m != mk) {
             g_host_election.join(0, mk);
             if (had_prev && prev_m != mk)
-                host_broadcast_leader_for(prev_m);
+                host_broadcast_leader_for(prev_m, 0);
             host_broadcast_leader_for(mk);
         }
     } else if (is_guest() && g_guest_leader_fix && host_reads_adv() && !PeerElection::is_empty_key(mk)) {

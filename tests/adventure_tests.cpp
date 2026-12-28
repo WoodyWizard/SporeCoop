@@ -831,6 +831,46 @@ static void test_replay_detector_and_goal_clamp()
     CHECK(decoded.goal.count == wa::kMaxGoalCount);
 }
 
+static void test_guest_leader_mission_exit()
+{
+    using namespace adventure;
+    const wire::Key3 mission{{11, 22, 33}};
+    PeerElection host;
+    RunVisitors host_visitors, leader_visitors;
+    host_visitors.presence(host, 1, mission, {});
+    host_visitors.presence(host, 2, mission, {});
+    CHECK(host.leader_of(mission) == 1);
+    CHECK(leader_visitors.welcome(2, 37));
+    PartyLivesState party;
+    party.set_downed(1, true);
+    party.set_active(2, true);
+    Kind6HoldTracker holds;
+    holds.add_hold(0, 0, 2);
+    CHECK(!party.should_fail_mission());
+
+    // Peer 2 leaves only the mission. Host sends the old mission key and the departing id.
+    auto change = host_visitors.presence(host, 2, {}, {});
+    CHECK(change.previous == mission && !change.left_run);
+    ext::LeaderInfo old{change.previous, host.leader_of(change.previous), 1};
+    auto bytes = encode_msg(old);
+    bytes.push_back(2);
+    net::Reader r(bytes.data(), bytes.size());
+    ext::LeaderInfo info;
+    CHECK(info.read(r) && r.left() == 0);
+    CHECK(encode_msg(info) == bytes);
+    CHECK(!info.apply_departure(1, {}, leader_visitors));
+    CHECK(!info.apply_departure(3, mission, leader_visitors));
+    CHECK(!old.apply_departure(1, mission, leader_visitors));
+    CHECK(info.apply_departure(1, mission, leader_visitors));
+    CHECK(!leader_visitors.welcomed.count(2) && leader_visitors.departed.count(2));
+    party.set_active(info.departed_peer, false);
+    auto dropped = holds.clear_peer(info.departed_peer);
+    CHECK(dropped.size() == 1 && !holds.any_holds(0, 0));
+    CHECK(party.should_fail_mission() && party.active_mask == (1u << 1));
+    CHECK(!info.apply_departure(1, mission, leader_visitors));
+    CHECK(leader_visitors.welcome(2, 38) && !leader_visitors.departed.count(2));
+}
+
 static void test_peer_election_without_host()
 {
     printf("adventure: deterministic PeerElection without Host & failover (BUG-1653)\n");
@@ -2376,6 +2416,7 @@ int main()
     test_should_guest_restart_for_new_run();
     test_actor_holding_flag_and_anim_batch();
     test_replay_detector_and_goal_clamp();
+    test_guest_leader_mission_exit();
     test_peer_election_without_host();
     test_delta_goals_uncredit_and_deaths();
     test_guest_pause_abort_and_respawn();

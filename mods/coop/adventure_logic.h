@@ -1215,6 +1215,12 @@ struct RunVisitors {
         return changed;
     }
 
+    bool leave(uint8_t peer)
+    {
+        welcomed.erase(peer);
+        return departed.insert(peer).second;
+    }
+
     struct Change {
         wire::Key3 previous{};
         bool left_run = false;
@@ -1234,9 +1240,7 @@ struct RunVisitors {
             if (next == run)
                 departed.erase(peer);
             else if (previous == run || welcomed.count(peer)) {
-                welcomed.erase(peer);
-                departed.insert(peer);
-                left = true;
+                left = leave(peer);
             }
         }
         return {previous != next ? previous : wire::Key3{}, left};
@@ -2167,18 +2171,28 @@ struct LeaderInfo {
     wire::Key3 mission;
     uint8_t leader_id = kNoLeader;
     uint8_t active_count = 0;
+    uint8_t departed_peer = kNoLeader; // Optional tail on reliable old-mission updates. Legacy readers ignore it.
+
+    bool apply_departure(uint8_t me, const wire::Key3& run, RunVisitors& visitors) const
+    {
+        return me == leader_id && mission == run && departed_peer != me && departed_peer != kNoLeader &&
+               visitors.leave(departed_peer);
+    }
 
     void write(net::Writer& w) const
     {
         wire::put_key(w, mission);
         w.u8(leader_id);
         w.u8(active_count);
+        if (departed_peer != kNoLeader)
+            w.u8(departed_peer);
     }
     bool read(net::Reader& r)
     {
         mission = wire::get_key(r);
         leader_id = r.u8();
         active_count = r.u8();
+        departed_peer = r.left() ? r.u8() : kNoLeader;
         return r.ok() && active_count <= 16u;
     }
 };
