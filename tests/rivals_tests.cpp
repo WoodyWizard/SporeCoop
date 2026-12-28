@@ -320,6 +320,46 @@ static void test_chronicle_and_store_roundtrip()
           "adopt moves relation");
 }
 
+static void test_snapshot_after_scoring_guest_leaves()
+{
+    using namespace rivals;
+    State host;
+    host.chronicle.add_points(1, Stage::Cell, 100, "stage win");
+    host.chronicle.history.back().player_key = "s:departed";
+    host.clear_player_slot(1);
+    host.chronicle.add_points(2, Stage::Creature, 60, "2nd place");
+    host.rev = 8;
+
+    auto snapshot = wire::rivals::Snapshot::from_state(host, 0.0);
+    CHECK(host.chronicle.history.size() == 2 && host.chronicle.history.front().player_id == 255,
+          "Host keeps the departed player's keyed history");
+    CHECK(snapshot.chronicle_history.size() == 1 && snapshot.chronicle_history.front().player_id == 2,
+          "Existing v1 guests only receive history for valid slots");
+
+    auto receive = [&](const wire::rivals::Snapshot& sent) {
+        net::Writer w;
+        sent.write(w);
+        net::Reader r(w.data.data(), w.data.size());
+        wire::rivals::Snapshot incoming;
+        if (!incoming.read(r) || r.left() != 0)
+            return false;
+        State guest;
+        incoming.apply_to(guest, 1.0);
+        return guest.rev == 8 && guest.chronicle.totals[2] == 60 && guest.chronicle.history.size() == 1 &&
+               guest.chronicle.history.front().player_id == 2;
+    };
+    CHECK(receive(snapshot), "Guest receives the next revision and the remaining player's score");
+    snapshot.chronicle_history = {{(uint8_t)Stage::Cell, 255, 100, "stage win"},
+                                  {(uint8_t)Stage::Creature, 2, 60, "2nd place"}};
+    CHECK(receive(snapshot), "Old hosts sending detached entries still synchronize the rest of the snapshot");
+    snapshot.chronicle_history.front().player_id = kMaxPlayers;
+    net::Writer bad;
+    snapshot.write(bad);
+    net::Reader r(bad.data.data(), bad.data.size());
+    wire::rivals::Snapshot rejected;
+    CHECK(!rejected.read(r), "Invalid player slots other than the detached sentinel are rejected");
+}
+
 static void test_wire_roundtrip_and_fuzz_rejection()
 {
     printf("rivals: wire::rivals round-trips and malformed payload rejection\n");
@@ -1910,6 +1950,7 @@ int main()
     test_race_and_catchup_timer();
     test_draft_and_escalating_payouts();
     test_chronicle_and_store_roundtrip();
+    test_snapshot_after_scoring_guest_leaves();
     test_wire_roundtrip_and_fuzz_rejection();
     test_editor_roundtrip_preserves_race_and_influence();
     test_persistence_clear_and_keyed_history();

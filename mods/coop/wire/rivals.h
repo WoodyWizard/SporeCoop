@@ -233,6 +233,9 @@ struct Snapshot {
         for (int i = 0; i < ::rivals::kMaxPlayers; i++)
             sn.chronicle_totals[i] = st.chronicle.totals[i];
         for (const auto& e : st.chronicle.history) {
+            // Detached rows stay in the host store for rejoin. Older v1 readers reject slot 255.
+            if (e.player_id == 255)
+                continue;
             if ((int)sn.chronicle_history.size() >= ::rivals::kMaxChronicleHistory)
                 break;
             std::string rs = e.reason.substr(0, utf8::cut_bytes(e.reason, ::rivals::kMaxReasonLen));
@@ -550,10 +553,12 @@ struct Snapshot {
             e.player_id = r.u8();
             e.points = (int32_t)r.u32();
             e.reason = r.str8();
-            if (!r.ok() || !valid_stage_byte(e.stage) || e.player_id >= ::rivals::kMaxPlayers ||
+            if (!r.ok() || !valid_stage_byte(e.stage) || !valid_player_or_none(e.player_id) ||
                 e.reason.size() > ::rivals::kMaxReasonLen)
                 return false;
-            chronicle_history.push_back(std::move(e));
+            // Older hosts include detached rows, which have no stable key on the wire.
+            if (e.player_id != 255)
+                chronicle_history.push_back(std::move(e));
         }
         return r.ok();
     }

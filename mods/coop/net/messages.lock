@@ -1,7 +1,7 @@
 # The wire lock of each message family (B6 of 0.7.15, BUG-1137): family rev minor hash. Written by
 # tools/msg_manifest.py lock after a bump; `make test` (msg_manifest.py check) fails when a family's rows
 # or wire files changed and its rev / minor in net/messages.def did not.
-session 1 6 0eeea49662ed85f3
+session 1 6 4edeb027ad2db862
 world 1 2 3e76419e3af137f0
 creature 1 8 18c6de687809a215
 npc 1 3 ca69f9d05b7e505c
@@ -56,3 +56,4 @@ creations 1 3 c26061e4dd56958d
 # rebased space: hash transitive shared wire headers (wire/common.h, net/buffer.h) with unchanged wire bytes
 # rebased shared: hash transitive shared wire headers (wire/common.h, net/buffer.h) with unchanged wire bytes
 # rebased creations: hash transitive shared wire headers (wire/common.h, net/buffer.h) with unchanged wire bytes
+# rebased session: Rivals v1 history row layout unchanged, omit detached player 255 and skip that sentinel from older hosts
