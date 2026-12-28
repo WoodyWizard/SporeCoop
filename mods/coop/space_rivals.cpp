@@ -2789,6 +2789,9 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
             rec.colony_pack_granted = (r.u8() != 0);
 
         if (kind == EMIG_ASSIGN && from == 0 && !spaceext::is_host()) {
+            // A stale packet cannot discard the confirmed home needed by the next assignment.
+            if (spaceext::space_open() && !g_emig_sm.accepts_campaign(spaceext::world_epoch(), rec))
+                return;
             // SP-17: if host sent an emigration for a different campaign homeworld, drop stale home/relinquish state.
             if (rec.orig_home_planet && g_relinquished_host_home_planet &&
                 rec.orig_home_planet != g_relinquished_host_home_planet) {

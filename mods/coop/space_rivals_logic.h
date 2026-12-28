@@ -413,13 +413,22 @@ struct GuestEmigMachine {
 
     void reset() { *this = {}; }
 
+    bool known_campaign(uint32_t epoch) const
+    {
+        return home_created && epoch && epoch == applied_epoch && origin_star && origin_planet;
+    }
+
+    bool accepts_campaign(uint32_t epoch, const EmigrationRecord& rec) const
+    {
+        return !known_campaign(epoch) || (origin_star == rec.orig_home_star && origin_planet == rec.orig_home_planet);
+    }
+
     // A second assignment still names the host's origin A while our empire now lives on B.
     // Trust B only for the same campaign in the world where SetHomePlanet succeeded.
     bool matches_home(uint32_t epoch, const EmigrationRecord& rec, uint32_t home) const
     {
-        return rec.matches_home(home) ||
-               (rec.valid() && home_created && epoch && epoch == applied_epoch && home == applied_planet &&
-                origin_star && origin_star == rec.orig_home_star && origin_planet && origin_planet == rec.orig_home_planet);
+        return accepts_campaign(epoch, rec) &&
+               (rec.matches_home(home) || (rec.valid() && known_campaign(epoch) && home == applied_planet));
     }
 
     bool needs_reapply(uint32_t epoch, uint32_t new_home_planet, uint32_t cur_empire_home_planet) const
@@ -443,7 +452,7 @@ struct GuestEmigMachine {
 
     bool confirm_home(uint32_t epoch, const EmigrationRecord& rec, uint32_t home)
     {
-        if (home != rec.new_home_planet || !rec.matches_home(home))
+        if (home != rec.new_home_planet || !matches_home(epoch, rec, home))
             return false;
         mark_home_created(epoch, home);
         origin_star = rec.orig_home_star;
@@ -454,7 +463,7 @@ struct GuestEmigMachine {
     bool can_unlock(uint32_t epoch, const EmigrationRecord& rec, uint32_t home) const
     {
         return home_created && applied_epoch == epoch && applied_planet == rec.new_home_planet &&
-               home == applied_planet && rec.matches_home(home);
+               home == applied_planet && matches_home(epoch, rec, home);
     }
 
     // Returns true when tick() should schedule apply_guest_emigration_task().

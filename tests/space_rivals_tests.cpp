@@ -355,6 +355,12 @@ static void test_civ_to_space_liftoff_state_machine()
     foreign = next;
     foreign.orig_home_star++;
     CHECK(!moved.needs_task(1, foreign, 2001, 1, 0, 200), "campaign star must match");
+    foreign.orig_home_planet = rec.new_home_planet;
+    CHECK(!moved.accepts_campaign(1, foreign) && moved.accepts_campaign(2, foreign), "campaign pin lasts one epoch");
+    CHECK(!moved.needs_task(1, foreign, 2001, 1, 0, 200), "stale campaign cannot claim B as its origin");
+    foreign = rec;
+    foreign.orig_home_star++;
+    CHECK(!moved.can_unlock(1, foreign, 2001), "stale campaign cannot grant tools on B");
     CHECK(!moved.confirm_home(1, next, 2001), "failed SetHomePlanet does not authorize ACK");
     CHECK(moved.matches_home(1, next, 2001), "deferred retry still recognizes B");
     CHECK(moved.confirm_home(1, next, 3001), "SetHomePlanet committed the second assignment");
