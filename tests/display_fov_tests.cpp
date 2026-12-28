@@ -12,6 +12,7 @@
 #include "fov.h"
 #undef FOV_PURE_HELPERS_ONLY
 #include "fov_logic.h"
+#include "ui_dialog_state.h"
 
 static int g_fail = 0;
 
@@ -567,8 +568,23 @@ static void test_fov_restore_aspect_and_cutscene()
     CHECK(!fov::resolve_restore_window(wide, stock, {wide.x, 0.f}, out));
 }
 
+static void test_dialog_requests()
+{
+    static int writes = 0;
+    coop_ui::DialogState dialog{[] { ++writes; }};
+    CHECK(dialog.request(true, true) && dialog.open && dialog.vote_auto);
+    CHECK(!dialog.request(true, true) && dialog.vote_auto);
+    CHECK(!dialog.request(true) && !dialog.vote_auto);
+    CHECK(!dialog.request(true, true) && !dialog.vote_auto);
+    CHECK(dialog.request(false) && !dialog.open && !dialog.vote_auto);
+    dialog.raise = false;
+    CHECK(dialog.request(true) && dialog.raise && !dialog.vote_auto);
+    CHECK(writes == 2);
+}
+
 int main()
 {
+    test_dialog_requests();
     test_fps_clamp_parse_presets();
     test_frame_pacer();
     test_borderless_logic();

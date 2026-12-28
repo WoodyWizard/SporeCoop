@@ -1,4 +1,5 @@
 #include "coop_ui.h"
+#include "ui_dialog_state.h"
 #include "diag_coop.h"
 #include "trace.h"
 
@@ -64,8 +65,7 @@ static bool g_hide_ip_fix = true;
 COOP_FIX("ui.hide_ip", "BUG-1572", g_hide_ip_fix,
          "ui: mask host/peer IP addresses during vote auto-open and when streamer mode (Hide IP) is enabled");
 static bool g_hide_ip = false;
-static bool g_vote_auto_open = false;
-static bool g_want_open, g_pending, g_dirty = true;
+static bool g_pending, g_dirty = true;
 static double g_last_refresh;
 static std::string g_status;
 static uint32_t g_status_color = 0xFFFFD866;
@@ -104,7 +104,6 @@ static bool g_lb_down;      // the left mouse button in the last frame (the Co-o
 static uint32_t g_lb_seen;  // mouse::clicks() handled (BUG-0145)
 static double g_skip_since; // the Co-op item was clicked during the menu intro: open once it is over
 static double g_intro_over; // when that intro was over
-static bool g_raise = true; // move the window above all UI layers when it opens
 static bool g_f9_stage_reraise_fix = true;
 COOP_FIX("ui.f9_stage_reraise", "BUG-2051", g_f9_stage_reraise_fix,
          "ui: re-raise open F9 co-op window to front across stage transitions");
@@ -506,6 +505,10 @@ struct Dialog {
     std::vector<StaticLabel> static_labels;
 };
 static Dialog D;
+static DialogState g_dialog{[] {
+    if (D.root)
+        sui::set_edit_text(D.name_edit, A.name());
+}};
 enum class ShareBtnMode { SendWorld, JoinAdventure, StartNow, ContinueWorld };
 static ShareBtnMode g_share_mode = ShareBtnMode::SendWorld;
 
@@ -793,7 +796,7 @@ static void locked_click_tick(bool clicked)
             H->run_outside_frame([](void*) { if (s_fn) s_fn(); }, nullptr);
         }
     }
-    if (!clicked || !mouse::g_fix || !g_want_open || !D.root || !sui::visible(D.root) ||
+    if (!clicked || !mouse::g_fix || !g_dialog.open || !D.root || !sui::visible(D.root) ||
         g_locked_btn || !clicks_locked())
         return;
     int cx = 0, cy = 0;
@@ -911,7 +914,7 @@ static void locked_edit_tick(bool clicked)
         clicked = false; // the mod confirmed the game's box: the player goes on typing
     if (clicked) {
         g_locked_edit = nullptr;
-        if (mouse::g_fix && g_want_open && !g_dd_open && D.root && sui::visible(D.root) && clicks_locked()) {
+        if (mouse::g_fix && g_dialog.open && !g_dd_open && D.root && sui::visible(D.root) && clicks_locked()) {
             int cx = 0, cy = 0;
             mouse::last_click(cx, cy);
             const bool occluded = modal && modal_occludes_point(modal, cx, cy);
@@ -936,7 +939,7 @@ static void locked_edit_tick(bool clicked)
     }
     if (!g_locked_edit || chars.empty())
         return;
-    if (!g_want_open || !root_up()) {
+    if (!g_dialog.open || !root_up()) {
         g_locked_edit = nullptr;
         return;
     }
@@ -1175,7 +1178,7 @@ static double g_shot_hide_until;
 
 bool defer_report_shot(const char* tag, const std::string& caption)
 {
-    if (!g_shot_hide_fix || !g_ok || !g_want_open || !D.root || !sui::visible(D.root))
+    if (!g_shot_hide_fix || !g_ok || !g_dialog.open || !D.root || !sui::visible(D.root))
         return false;
     if (!tag || !*tag)
         return false;
@@ -1283,7 +1286,7 @@ static void finish_report(void*)
                    (shot ? T(". A screenshot of the game is included (coop.ini [report] screenshot=0 turns it off)")
                          : ""),
                kGreen);
-    if (!g_want_open) // the pause menu's item: the window is closed, a panel says where the report is
+    if (!g_dialog.open) // the pause menu's item: the window is closed, a panel says where the report is
         notify::show(std::string(T("Report saved: ")) + p.substr(p.find_last_of("\\/") + 1));
     std::wstring w(p.begin(), p.end()); // the path is ASCII-safe enough for /select; UTF-8 below if not
     int n = MultiByteToWideChar(CP_UTF8, 0, p.c_str(), -1, nullptr, 0);
@@ -3937,7 +3940,7 @@ static void tooltip_clear()
 
 static void tooltip_tick(double now, bool clicked)
 {
-    if (!g_tooltips_fix || !g_want_open || !D.root || !sui::visible(D.root)) {
+    if (!g_tooltips_fix || !g_dialog.open || !D.root || !sui::visible(D.root)) {
         tooltip_clear();
         g_tip_clicked = false;
         return;
@@ -4056,7 +4059,7 @@ static void refresh_tooltip()
             sui::set_visible(D.tip_bg, false);
         sui::set_visible(D.tip_win, false);
     };
-    if (!g_tooltips_fix || g_dd_open || !g_want_open || !D.root || !sui::visible(D.root) || g_tip_shown_btn.empty() ||
+    if (!g_tooltips_fix || g_dd_open || !g_dialog.open || !D.root || !sui::visible(D.root) || g_tip_shown_btn.empty() ||
         g_tip_shown_text.empty()) {
         hide_tip();
         return;
@@ -4218,7 +4221,7 @@ static void refresh()
         g_step = kStepChoose;
     ensure_menu_button();
     pause_menu_tick();
-    if (g_want_open && !D.root) {
+    if (g_dialog.open && !D.root) {
         build_dialog();
         g_lang_applied_rev = 0; // force initial label sizing (e.g. Report button width for non-English)
     }
@@ -4232,13 +4235,13 @@ static void refresh()
     uint32_t cur_mode = A.mode ? A.mode() : 0u;
     if (cur_mode != s_last_mode) {
         s_last_mode = cur_mode;
-        if (g_f9_stage_reraise_fix && g_want_open)
-            g_raise = true;
+        if (g_f9_stage_reraise_fix && g_dialog.open)
+            g_dialog.raise = true;
     }
-    if (g_want_open && g_raise) {
+    if (g_dialog.open && g_dialog.raise) {
         // on top of every UI layer (in game the HUD layers cover the menu layer and take
         // the mouse): a direct child of the main window, brought to the front
-        g_raise = false;
+        g_dialog.raise = false;
         Win main = sui::main_window();
         if (Win p = sui::parent(D.root))
             if (p != main)
@@ -4248,9 +4251,9 @@ static void refresh()
         sui::bring_to_front(main, D.root);
         sui::set_flag(D.root, sui::kFlagAlwaysInFront, true);
     }
-    if (g_want_open && g_recenter_fix)
+    if (g_dialog.open && g_recenter_fix)
         place_window(D.root);
-    show(D.root, g_want_open && H->time_seconds() >= g_aside_until && !g_shot_hide);
+    show(D.root, g_dialog.open && H->time_seconds() >= g_aside_until && !g_shot_hide);
     if (g_shot_hide && D.root && !sui::visible(D.root))
         g_shot_hidden_applied = true;
     if (g_dd_want_close) {
@@ -4258,7 +4261,7 @@ static void refresh()
         if (g_dd_open)
             close_dropdown();
     }
-    if (!g_want_open) {
+    if (!g_dialog.open) {
         close_dropdown();
         if (D.tip_bg)
             sui::set_visible(D.tip_bg, false);
@@ -4374,7 +4377,7 @@ void init(const SkHost* host, SkMod* mod, Api api)
     std::string lang = load_str("ui", "lang", "auto");
     set_lang(lang);
     g_hide_ip = load_str("ui", "hide_ip", "0") == "1";
-    g_vote_auto_open = false;
+    g_dialog.vote_auto = false;
     if (g_ok) {
         sui::set_state_provider(debug_state);
         sui::register_commands();
@@ -4395,23 +4398,10 @@ void first_start()
 
 void open(bool on)
 {
-    if (!on)
-        g_vote_auto_open = false;
-    else
-        g_vote_auto_open = false; // explicit open by user/F9: show address unless streamer Hide IP is enabled
-    if (g_want_open == on) {
-        g_dirty = true;
-        return;
-    }
-    g_want_open = on;
-    if (on) {
-        g_raise = true;
-        if (D.root)
-            sui::set_edit_text(D.name_edit, A.name()); // fresh values when the dialog appears
-    } else {
+    if (g_dialog.request(on) && !on) {
         g_chat_wrap.reset();
-    g_chat_scroll = 0;
-    tooltip_clear();
+        g_chat_scroll = 0;
+        tooltip_clear();
     }
     g_dirty = true;
 }
@@ -4419,24 +4409,15 @@ void open(bool on)
 void open_for_vote()
 {
     vote_changed();
-    if (!g_want_open)
-        g_vote_auto_open = true; // BUG-1572: mask IP whenever F9 pops up automatically for a vote
     g_settings_page = false;
     g_space_page = false;
     g_rivals_page = false;
-    if (g_want_open) {
-        g_dirty = true;
-        return;
-    }
-    g_want_open = true;
-    g_raise = true;
-    if (D.root)
-        sui::set_edit_text(D.name_edit, A.name());
+    g_dialog.request(true, true);
     g_dirty = true;
 }
 
 bool hide_ip() { return g_hide_ip; }
-bool mask_ip_now() { return g_hide_ip_fix && (g_hide_ip || g_vote_auto_open); }
+bool mask_ip_now() { return g_hide_ip_fix && (g_hide_ip || g_dialog.vote_auto); }
 
 void set_hide_ip(bool on)
 {
@@ -4455,7 +4436,7 @@ void set_hide_ip(bool on)
     g_dirty = true;
 }
 
-bool is_open() { return g_want_open; }
+bool is_open() { return g_dialog.open; }
 
 void test_reset()
 {
@@ -4489,7 +4470,7 @@ void open_lobby()
 
 bool step_aside(int x, int y, double secs)
 {
-    if (!g_want_open || !D.root || !sui::visible(D.root))
+    if (!g_dialog.open || !D.root || !sui::visible(D.root))
         return false;
     Rect r = sui::screen_rect(D.root);
     if (x < r.x1 || x >= r.x2 || y < r.y1 || y >= r.y2)
@@ -4507,7 +4488,7 @@ bool game_modal_up() { return game_modal() != nullptr; }
 // closes only the F9 window instead of also opening Spore's native Pause Menu underneath.
 static bool on_window_key(int vk, bool down)
 {
-    if (!g_esc_close_fix || !down || vk != VK_ESCAPE || !g_want_open || g_esc_close_pending || game_modal())
+    if (!g_esc_close_fix || !down || vk != VK_ESCAPE || !g_dialog.open || g_esc_close_pending || game_modal())
         return false;
     g_esc_close_pending = true;
     return true;
@@ -4534,7 +4515,7 @@ void tick()
     bool f9_press = mouse::key_pressed(VK_F9, s_f9_seen);
     bool f9 = mouse::g_window_input ? f9_press : (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
     if (f9 && (mouse::g_window_input || !g_f9_down))
-        open(!g_want_open);
+        open(!g_dialog.open);
     g_f9_down = f9;
     // The galaxy menu's intro cinematic (~10 s, starting ~16 s after the menu came up unless the
     // start-up video was skipped with Escape) holds the game's input lock: the game drops every click
@@ -4557,7 +4538,7 @@ void tick()
     if (mouse::g_fix)
         g_lb_down = false;
     // menu_intro_playing() (mode-checked) before any call on the item
-    if (lb && !g_lb_down && gw && g_menu_btn && !g_want_open && !g_skip_since &&
+    if (lb && !g_lb_down && gw && g_menu_btn && !g_dialog.open && !g_skip_since &&
         (!g_menu_drop_fix || world::menu_intro_playing()) && sui::visible(g_menu_btn) &&
         world::menu_intro_playing()) {
         POINT c{};
@@ -4599,7 +4580,7 @@ void tick()
         g_status_until = 0;
         g_dirty = true;
     }
-    double period = g_want_open ? 0.25 : 1.0;
+    double period = g_dialog.open ? 0.25 : 1.0;
     if (!g_pending && (g_dirty || now - g_last_refresh >= period)) {
         g_pending = true;
         g_dirty = false;
@@ -4637,7 +4618,7 @@ void shutdown()
 std::string debug_state()
 {
     static const char* const steps[] = {"name", "choose", "host", "join"};
-    std::string s = "open=" + std::to_string(g_want_open) + " page=" +
+    std::string s = "open=" + std::to_string(g_dialog.open) + " page=" +
                     (A.role() ? (g_space_page ? "space" : g_rivals_page ? "rivals" : g_settings_page ? "settings" : "lobby")
                               : "connect") +
                     " step=" + steps[g_step & 3] +
@@ -4732,8 +4713,8 @@ std::string debug_state()
         s += "session '" + sui::caption(D.session) + "'\n";
     if (D.world) {
         // BUG-1805: refresh() returns early while F9 is closed, leaving stale text on D.world; read live world_line.
-        std::string wl = (!g_want_open && A.world_line) ? A.world_line() : sui::caption(D.world);
-        if (!g_want_open && wl.empty())
+        std::string wl = (!g_dialog.open && A.world_line) ? A.world_line() : sui::caption(D.world);
+        if (!g_dialog.open && wl.empty())
             wl = g_status;
         s += "world '" + wl + "'\n";
     }
@@ -4763,7 +4744,7 @@ std::string debug_state()
     }
     if (D.address)
         s += "hostaddr '" + sui::caption(D.address) + "'\n";
-    s += "privacy hide_ip=" + std::string(g_hide_ip ? "1" : "0") + " vote_auto=" + (g_vote_auto_open ? "1" : "0") +
+    s += "privacy hide_ip=" + std::string(g_hide_ip ? "1" : "0") + " vote_auto=" + (g_dialog.vote_auto ? "1" : "0") +
          " lang=" + i18n::lang_code(i18n::lang()) + "\n";
     for (int i = 0; i < kSetRows; i++) // the settings rows on the page now: key, value, editable, tag
         if (D.set_id[i] >= 0 && D.set_btn[i] && sui::visible(D.set_btn[i])) {
