@@ -23,6 +23,9 @@ the mod's bookkeeping.
 --case old: the guest plays as a 0.7.16.1 peer (`coop.manifest plant civ 1 1` before its join: civ 1.1): with the
   setting on it gets no wallet (no MSG_CIV_WALLET traffic), its game shows the host's shared money, its vehicle is paid
   from the shared money.
+--case adopt_editor: BUG-2120 regression: store a guest wallet (~23,500), rejoin with a new token (~2,500 starter),
+  open the guest's Civ building editor, have the host run `coop.store adopt` (K_SET) followed by a +100 credit (K_ADD)
+  while the guest is still in the editor, then return to Civ and verify the guest, host ledger, and rejoin keep ~23,600.
 Civ -> Space with own money (the RE: the Civ money is not carried, every new empire gets SetMoney 100000,
   docs/re/civ.md#civ-own-money) and BUG-1531 (the guest's own spaceship editor): the campaign segment civ -> space
   (suite civ_own_money_space: CAMPAIGN_HOST_CMDS forces the setting, CAMPAIGN_GUEST_SHIP_EDITOR=1).
@@ -30,16 +33,19 @@ Civ -> Space with own money (the RE: the Civ money is not carried, every new emp
 Twins: SPORE_FIX_OFF=civ.wallet_row --case main (the guest's money jumps back to the host's shared total: 1. or 2.
 fails); with the setting off (`--setting off`) 1. fails (one money).
 
-  SPORE_LANE=2 python3 tools/tests/coop_civ_own_money.py [--case main|off|old] [--setting on|off]
+  SPORE_LANE=2 python3 tools/tests/coop_civ_own_money.py [--case main|off|old|adopt_editor] [--setting on|off]
 """
 import argparse
+import random
 import re
 import struct
 import time
 
 import lane
 from coop_civ import civ
+from coop_civ_guest_editors import HOUSE, close_planner, drive_editor, in_editor, mode, open_planner
 from coop_civ_sw_vote import approve
+from play_civ import Player, frame_city
 from twoinst import Checks, keyframe, start, wait_guest_in
 
 
@@ -278,9 +284,108 @@ def case_old(ck, host, guest):
     guest.call('coop.manifest reset')
 
 
+def host_player_wallet(host, pid=1):
+    m = re.search(rf'^player {pid}: wallet=(\d+)', wallet(host), re.MULTILINE)
+    return float(m.group(1)) if m else None
+
+
+def guest_name(guest):
+    m = re.search(r'\bname=([^\s|]+)', guest.call('coop.status')['out'])
+    return m.group(1) if m else 'Bob'
+
+
+def case_adopt_editor(ck, host, guest):
+    """BUG-2120: host adopts stored wallet (K_SET) and sends a +100 credit (K_ADD) while guest is in a Civ editor."""
+    if join_split(ck, host, guest, True) is None:
+        return
+    # 1. Build a large stored guest wallet (~23,500) and persist it in the host store.
+    write_money(host, 50000)
+    time.sleep(0.5)
+    cur_g = money(guest) or 0.0
+    need = max(1000, int(round(23500 - cur_g)))
+    print(f'  host transfer to reach ~23500: {need}', flush=True)
+    host.call(f'coop.wallet send 1 {need}')
+    ck(wait(lambda: (money(guest) or 0) >= 23000, 20, 0.5),
+       f'guest funded to stored balance (~23500, got {money(guest)})')
+    time.sleep(3)
+    stored_bal = host_player_wallet(host, 1) or money(guest)
+    print('  host store save:', host.call('coop.store save')['out'].strip(), f'stored={stored_bal}', flush=True)
+    ck(stored_bal is not None and stored_bal >= 23000, f'host ledger holds stored balance ({stored_bal})')
+
+    # 2. Rejoin guest with a new rejoin token so it starts with a ~2,500 newcomer wallet.
+    guest.call('coop.leave')
+    time.sleep(3)
+    write_money(host, 5000)
+    guest.call('coop.space keptkey other on')
+    try:
+        guest.call(lane.JOIN)
+        if not ck(wait_guest_in(host, guest), 'guest rejoined with a new rejoin token'):
+            return
+        ck(wait(lambda: has_wallet(guest) and (money(guest) or 0) >= 1500, 60, 1),
+           f'guest received newcomer starter wallet ({money(guest)})')
+        time.sleep(2.5)
+        starter_bal = money(guest)
+        ck(starter_bal is not None and starter_bal < 8000, f'newcomer starter wallet is low ({starter_bal})')
+        host.call('coop.store save')
+        time.sleep(1)
+
+        # 3. Open the guest's Civ editor from a player city planner.
+        hc, _ = civ(host)
+        pcities = [v['pos'] for v in hc.values() if v['player']]
+        if not ck(pcities, 'player city available to open guest planner'):
+            return
+        frame_city({'host': host, 'guest': guest}, pcities[0])
+        p = Player('guest', guest, 1, random.Random(7), [])
+        if not ck(open_planner(p, pcities[0]), 'guest opened city planner'):
+            return
+        print('  guest editor:', guest.call(f'coop.civedit new {HOUSE:08X}')['out'].strip(), flush=True)
+        if not ck(in_editor(guest, 30), f'guest entered Civ editor ({mode(guest)})'):
+            close_planner(p)
+            return
+
+        # 4. While guest is in the editor, adopt the stored wallet (K_SET) then send a +100 credit (K_ADD).
+        gname = guest_name(guest)
+        adopt_out = host.call(f'coop.store adopt {gname}')['out'].strip()
+        print(f'  host adopt ({gname}):', adopt_out, flush=True)
+        ck(f"are {gname}'s now" in adopt_out, f'host adopted stored wallet for {gname} ({adopt_out})')
+        time.sleep(0.5)
+        write_money(host, 10000)
+        send_out = host.call('coop.wallet send 1 100')['out'].strip()
+        print('  host credit while guest in editor:', send_out, flush=True)
+        time.sleep(1.5)
+
+        # 5. Exit the editor back to Civ and verify both guest and host keep stored_bal + 100.
+        left = drive_editor(guest, 'wallet_adopt')
+        ck(left, f'guest returned from editor to Civ ({mode(guest)})')
+        time.sleep(3)
+        close_planner(p)
+        target = stored_bal + 100.0
+        ck(wait(lambda: (money(guest) or 0) >= target - 50, 20, 0.5),
+           f'guest kept adopted balance + credit ({money(guest)} vs expected >= {target:.0f})')
+        time.sleep(3)
+        g_after = money(guest)
+        h_led = host_player_wallet(host, 1)
+        print(f'  after return: guest={g_after}, host_ledger={h_led}, target>={target}', flush=True)
+        ck(g_after is not None and g_after >= target - 50,
+           f'guest money stays at adopted + credit ({g_after} vs {target:.0f})')
+        ck(h_led is not None and h_led >= target - 50,
+           f'host ledger stays at adopted + credit ({h_led} vs {target:.0f})')
+        host.call('coop.store save')
+        time.sleep(1)
+    finally:
+        try:
+            guest.call('coop.space keptkey other off')
+        except OSError:
+            pass
+    # 6. Normal rejoin keeps the adopted + credited balance.
+    if rejoin(ck, host, guest, 'after adopt_editor'):
+        ck(wait(lambda: has_wallet(guest) and (money(guest) or 0) >= stored_bal + 50, 60, 1),
+           f'rejoin preserved adopted + credit balance ({money(guest)} vs {stored_bal + 100:.0f})')
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--case', default='main', choices=('main', 'off', 'old'))
+    ap.add_argument('--case', default='main', choices=('main', 'off', 'old', 'adopt_editor'))
     ap.add_argument('--setting', default='on', choices=('on', 'off'))
     a = ap.parse_args()
     host, guest = start('civ')
@@ -291,6 +396,8 @@ def main():
             case_main(ck, host, guest, a.setting == 'on')
         elif a.case == 'off':
             case_off(ck, host, guest)
+        elif a.case == 'adopt_editor':
+            case_adopt_editor(ck, host, guest)
         else:
             case_old(ck, host, guest)
         print('  host:', wallet(host).replace('\n', ' | ')[:600], flush=True)
@@ -300,6 +407,7 @@ def main():
             try:
                 con.call('coop.settings force civ.own_money off')
                 con.call('coop.manifest reset')
+                con.call('coop.space keptkey other off')
             except OSError:
                 pass
     ck.faults(host=host, guest=guest)

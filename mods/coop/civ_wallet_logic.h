@@ -322,6 +322,166 @@ struct PendingSet {
     double value = 0.0;
 };
 
+// Guest-side serialized wallet state machine (BUG-2120 / TCV-01).
+// Separates newest accepted host sequence (accepted_seq) from the newest sequence
+// actually committed to the live Civ player (applied_seq). Only commits to a live
+// player civilization in modes::kCiv; deferred K_SET and K_ADD operations are folded
+// in order via stored_money() and flushed before emitting K_REPORT.
+struct GuestWallet {
+    static constexpr size_t kMaxPendingOps = 256;
+
+    enum class Status : uint8_t { Ignored, Deferred, Applied, Overflow };
+
+    struct Outcome {
+        Status status = Status::Ignored;
+        double balance = 0.0;
+        uint32_t sets_applied = 0;
+        uint32_t adds_applied = 0;
+        bool show_feed = false;
+    };
+
+    bool have = false;
+    bool asked = false;
+    uint32_t world_epoch = 0;
+    uint32_t accepted_seq = 0;
+    uint32_t applied_seq = 0;
+    bool has_pending_set = false;
+    double pending_set_value = 0.0;
+    std::vector<double> pending_ops;
+    bool pending_feed = false;
+    bool need_report = false;
+    bool need_resync = false;
+
+    void reset()
+    {
+        have = false;
+        asked = false;
+        world_epoch = 0;
+        accepted_seq = 0;
+        applied_seq = 0;
+        has_pending_set = false;
+        pending_set_value = 0.0;
+        pending_ops.clear();
+        pending_feed = false;
+        need_report = false;
+        need_resync = true;
+    }
+
+    bool sync_world(uint32_t epoch, bool elsewhere)
+    {
+        bool changed = (epoch != world_epoch);
+        if (changed || elsewhere) {
+            world_epoch = epoch;
+            have = false;
+            asked = false;
+            accepted_seq = 0;
+            applied_seq = 0;
+            has_pending_set = false;
+            pending_set_value = 0.0;
+            pending_ops.clear();
+            pending_feed = false;
+            need_report = false;
+            need_resync = true;
+        }
+        return changed;
+    }
+
+    void note_ask_sent()
+    {
+        asked = true;
+        need_resync = false;
+    }
+
+    bool has_pending() const { return has_pending_set || !pending_ops.empty(); }
+
+    bool can_report() const { return have && applied_seq > 0 && !has_pending(); }
+
+    Outcome on_set(uint32_t epoch, bool elsewhere, uint32_t seq, double value, bool in_civ_mode, bool has_civ)
+    {
+        sync_world(epoch, elsewhere);
+        if (elsewhere || epoch == 0 || !asked || seq == 0 || !amount_ok(value) || value < 0.0)
+            return {};
+        if (seq <= accepted_seq)
+            return {};
+        const bool first_sync = !have;
+        have = true;
+        accepted_seq = seq;
+        need_resync = false;
+        pending_ops.clear();
+        if (in_civ_mode && has_civ) {
+            has_pending_set = false;
+            pending_set_value = 0.0;
+            pending_feed = false;
+            applied_seq = seq;
+            need_report = true;
+            return {Status::Applied, stored_money(value), 1, 0, true};
+        }
+        has_pending_set = true;
+        pending_set_value = stored_money(value);
+        pending_feed = first_sync;
+        return {Status::Deferred, 0.0, 0, 0, false};
+    }
+
+    Outcome on_add(uint32_t epoch, bool elsewhere, uint32_t seq, double delta, bool in_civ_mode, bool has_civ,
+                   double cur_balance)
+    {
+        sync_world(epoch, elsewhere);
+        if (elsewhere || epoch == 0 || !asked || !have || seq == 0 || !amount_ok(delta))
+            return {};
+        if (seq <= accepted_seq)
+            return {};
+        if (!in_civ_mode || !has_civ) {
+            if (pending_ops.size() >= kMaxPendingOps) {
+                accepted_seq = seq;
+                have = false;
+                has_pending_set = false;
+                pending_set_value = 0.0;
+                pending_ops.clear();
+                pending_feed = false;
+                need_report = false;
+                need_resync = true;
+                return {Status::Overflow, 0.0, 0, 0, false};
+            }
+            pending_ops.push_back(delta);
+            accepted_seq = seq;
+            return {Status::Deferred, 0.0, 0, 0, false};
+        }
+        const double base = has_pending_set ? pending_set_value : cur_balance;
+        const double next = stored_money(apply_pending(base, pending_ops) + delta);
+        const uint32_t sets_n = has_pending_set ? 1u : 0u;
+        const uint32_t adds_n = (uint32_t)pending_ops.size() + 1u;
+        const bool feed = has_pending_set && pending_feed;
+        if (has_pending_set)
+            need_report = true;
+        has_pending_set = false;
+        pending_set_value = 0.0;
+        pending_ops.clear();
+        pending_feed = false;
+        accepted_seq = seq;
+        applied_seq = seq;
+        return {Status::Applied, next, sets_n, adds_n, feed};
+    }
+
+    Outcome flush(bool in_civ_mode, bool has_civ, double cur_balance)
+    {
+        if (!in_civ_mode || !has_civ || !have || !has_pending())
+            return {};
+        const double base = has_pending_set ? pending_set_value : cur_balance;
+        const double next = apply_pending(base, pending_ops);
+        const uint32_t sets_n = has_pending_set ? 1u : 0u;
+        const uint32_t adds_n = (uint32_t)pending_ops.size();
+        const bool feed = has_pending_set && pending_feed;
+        if (has_pending_set)
+            need_report = true;
+        has_pending_set = false;
+        pending_set_value = 0.0;
+        pending_ops.clear();
+        pending_feed = false;
+        applied_seq = accepted_seq;
+        return {Status::Applied, next, sets_n, adds_n, feed};
+    }
+};
+
 // ---- who has a wallet ----
 // the host gives guest a wallet: the setting is on, the guest's mod reads MSG_CIV_WALLET (civ minor kMinor or newer, the
 // same rev) and it plays the host's Civ world (not another world of its own)
