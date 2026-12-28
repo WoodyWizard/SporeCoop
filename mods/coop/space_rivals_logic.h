@@ -267,6 +267,13 @@ struct EmigrationRecord {
 
     bool valid() const { return new_home_star != 0 && new_home_planet != 0 && new_home_planet != orig_home_planet; }
 
+    bool same_assignment(const EmigrationRecord& other) const
+    {
+        // The persistent record has no session player id.
+        return valid() && orig_home_star == other.orig_home_star && orig_home_planet == other.orig_home_planet &&
+               new_home_star == other.new_home_star && new_home_planet == other.new_home_planet;
+    }
+
     // A guest may reload the host's save or its own emigrated copy. A third home
     // belongs to a different campaign, even if the old assignment is still cached.
     bool matches_home(uint32_t home) const
@@ -360,16 +367,18 @@ struct EmigrationStore {
     }
 
     // Only the live assignment is marked applied. The pack receipt also survives reload.
-    void acknowledge(EmigrationRecord* current, const std::string& key, const EmigrationRecord& ack)
+    bool acknowledge(EmigrationRecord* current, const std::string& key, const EmigrationRecord& ack)
     {
-        if (current) {
-            current->applied = true;
-            if (ack.colony_pack_granted)
-                current->colony_pack_granted = true;
-        }
-        if (ack.colony_pack_granted && !key.empty())
-            if (auto it = by_key.find(key); it != by_key.end())
+        if (!current || current->player_id != ack.player_id || !current->same_assignment(ack))
+            return false;
+        current->applied = true;
+        if (ack.colony_pack_granted) {
+            current->colony_pack_granted = true;
+            auto it = by_key.find(key);
+            if (!key.empty() && it != by_key.end() && it->second.same_assignment(ack))
                 it->second.colony_pack_granted = true;
+        }
+        return true;
     }
 
     void adopt_key(const std::string& from, const std::string& to)

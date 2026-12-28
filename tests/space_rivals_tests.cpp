@@ -174,6 +174,26 @@ static void test_r5_notice_and_store()
 
     auto active = rec;
     auto receipt = rec;
+    auto stale = rec;
+    stale.colony_pack_granted = true;
+    decoded.acknowledge(nullptr, "token_abc", stale);
+    CHECK(!r2.colony_pack_granted, "no active assignment cannot consume the persisted pack");
+    stale.player_id++;
+    CHECK(!decoded.acknowledge(&active, "token_abc", stale), "different session player rejected");
+    stale.player_id--;
+    stale.orig_home_planet++;
+    decoded.acknowledge(&active, "token_abc", stale);
+    CHECK(!active.applied && !active.colony_pack_granted, "old campaign ACK cannot end assignment retries");
+    CHECK(!r2.colony_pack_granted, "old campaign ACK cannot consume the new grant");
+    stale.orig_home_planet--;
+    stale.new_home_star++;
+    decoded.acknowledge(&active, "token_abc", stale);
+    CHECK(!active.applied && !active.colony_pack_granted, "different destination star invalidates ACK");
+    auto other = stale;
+    other.applied = other.colony_pack_granted = false;
+    decoded.acknowledge(&other, "token_abc", stale);
+    CHECK(other.applied && !r2.colony_pack_granted, "stored assignment checked independently");
+
     decoded.acknowledge(&active, "token_abc", receipt);
     CHECK(active.applied && !active.colony_pack_granted, "base ACK confirms the assignment only");
     receipt.colony_pack_granted = true;
