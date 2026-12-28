@@ -119,29 +119,113 @@ struct RosterReq {
     bool read(net::Reader& r) { return r.ok(); }
 };
 
-// K_KEPT (host -> guest, BUG-0195): u8 target id, u8 n, n x u32 PlanetID (at most 200): its own colonies, kept
+// space 1.14 (BUG-2124 / BUG-2126): optional tagged batch-correlation suffix on K_KEPT and K_KEPT_DONE.
+// Legacy <= 1.13 peers omit the suffix and read only the prefix (to, n, planets / n, failed); space 1.14 peers
+// append 11 bytes: u16 magic (0x544B 'KT'), u8 ver (1), u32 transfer_id (>0), u16 batch_index (< total), u16 total_batches (>0).
+constexpr uint16_t kSpaceMinorKeptBatch = 14;
+constexpr uint16_t kKeptTagMagic = 0x544Bu;
+constexpr uint8_t kKeptTagVer = 1;
+constexpr size_t kKeptTagBytes = 11;
+constexpr size_t kKeptLegacyMax = 200;
+constexpr size_t kKeptLegacySingleMax = 250; // verified <= Connection::kMaxSingle (1163 B) for 0.8.13/0.8.14
+
+inline bool supports_kept_batches(bool has_families, const std::vector<net::FamilyRev>& families)
+{
+    if (!has_families)
+        return false;
+    for (const auto& f : families)
+        if (f.family == 8u) // Family::space
+            return f.rev == 1u && f.minor >= kSpaceMinorKeptBatch;
+    return false;
+}
+
+inline void write_kept_tag(net::Writer& w, uint32_t transfer_id, uint16_t batch_index, uint16_t total_batches)
+{
+    w.u16(kKeptTagMagic);
+    w.u8(kKeptTagVer);
+    w.u32(transfer_id);
+    w.u16(batch_index);
+    w.u16(total_batches);
+}
+
+inline bool read_kept_tag(net::Reader& r, bool& has_tag, uint32_t& transfer_id, uint16_t& batch_index,
+                          uint16_t& total_batches)
+{
+    has_tag = false;
+    transfer_id = 0;
+    batch_index = 0;
+    total_batches = 0;
+    if (r.left() == 0)
+        return true;
+    if (r.left() < kKeptTagBytes)
+        return false; // truncated tag tail
+    uint16_t magic = r.u16();
+    uint8_t ver = r.u8();
+    uint32_t tid = r.u32();
+    uint16_t bidx = r.u16();
+    uint16_t btot = r.u16();
+    if (!r.ok() || r.left() != 0 || magic != kKeptTagMagic || ver != kKeptTagVer || tid == 0 || btot == 0 ||
+        bidx >= btot)
+        return false; // malformed tag tail
+    has_tag = true;
+    transfer_id = tid;
+    batch_index = bidx;
+    total_batches = btot;
+    return true;
+}
+
+// K_KEPT (host -> guest, BUG-0195): u8 target id, u8 n, n x u32 PlanetID (at most 200 on the default legacy path;
+// opt-in single-packet up to 250 for verified 0.8.13/0.8.14 peers), plus optional space 1.14 correlation tag suffix.
 struct Kept {
     uint8_t to = 0;
     std::vector<uint32_t> planets;
+    bool has_tag = false;
+    uint32_t transfer_id = 0;
+    uint16_t batch_index = 0;
+    uint16_t total_batches = 0;
+    bool allow_legacy_250 = false;
+
     void write(net::Writer& w) const
     {
         w.u8(to);
-        put_u32s8(w, planets, 200);
+        const size_t cap = (!has_tag && allow_legacy_250) ? kKeptLegacySingleMax : kKeptLegacyMax;
+        put_u32s8(w, planets, cap);
+        if (has_tag)
+            write_kept_tag(w, transfer_id, batch_index, total_batches);
     }
     bool read(net::Reader& r)
     {
+        allow_legacy_250 = false;
         to = r.u8();
-        return r.ok() && get_u32s8(r, planets);
+        if (!r.ok() || !get_u32s8(r, planets))
+            return false;
+        return read_kept_tag(r, has_tag, transfer_id, batch_index, total_batches);
     }
 };
 
-// K_KEPT_DONE (guest -> host): u8 n, n x u32 PlanetID it could not make its own (the host drops them).
+// K_KEPT_DONE (guest -> host): u8 n, n x u32 PlanetID it could not make its own (the host drops them), plus
+// optional space 1.14 correlation tag suffix echoed from K_KEPT.
 // C6: a cut list is not used (before: the planets read until the cut were dropped and the restore counted as done;
 // now the host keeps waiting and sends K_KEPT again after 10 s; a whole list never comes cut from a SporeCoop peer)
 struct KeptDone {
     std::vector<uint32_t> failed;
-    void write(net::Writer& w) const { put_u32s8(w, failed); }
-    bool read(net::Reader& r) { return get_u32s8(r, failed); }
+    bool has_tag = false;
+    uint32_t transfer_id = 0;
+    uint16_t batch_index = 0;
+    uint16_t total_batches = 0;
+
+    void write(net::Writer& w) const
+    {
+        put_u32s8(w, failed);
+        if (has_tag)
+            write_kept_tag(w, transfer_id, batch_index, total_batches);
+    }
+    bool read(net::Reader& r)
+    {
+        if (!get_u32s8(r, failed))
+            return false;
+        return read_kept_tag(r, has_tag, transfer_id, batch_index, total_batches);
+    }
 };
 
 // BUG-1151: a guest colony's cities as the guest's game keeps them in the planet record (cCivData +0x3C: cCityData,

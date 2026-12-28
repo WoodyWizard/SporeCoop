@@ -106,7 +106,10 @@ FAMILY(civ,       7, 1, 4, STAGE_CIV | STAGE_SPACE, "Civilization", "")
 // 0.8.7: space 1.11 adds Guest-to-Guest Space sync kinds (ARMADA_WAVE, KEPT_MIRRORS, ESCORT_STATE, STAR_SPECIES Any, plus superweapons/buildings/combat/tools/badges/renames; older peers ignore unknown kinds).
 // 0.8.9 (BUG-1977): space 1.12 appends optional trailing raid announcement IDs to K_RAIDS and K_DEFENDED in wire/space_allies.h (older peers ignore the trailing fields).
 // PRB-02: space 1.13 gates v2 colony blob emission (put_cities_v2 with summary/ornaments); peers <= 1.12 stay on v1.
-FAMILY(space,     8, 1, 13, STAGE_SPACE, "Space", "space_allies.h wire/common.h wire/space_core.h wire/space_map.h wire/space_contracts.h wire/space_diplomacy.h wire/space_finale.h wire/space_rivalry.h wire/space_allies.h wire/space_trade.h wire/space_planets.h wire/space_badges.h wire/space_eco.h wire/space_ufo.h")
+// BUG-2124 / BUG-2126: space 1.14 appends optional batch correlation suffix (transfer_id, batch_index, total_batches)
+// to K_KEPT and K_KEPT_DONE in wire/space_map.h; peers <= 1.13 receive untagged legacy K_KEPT (<= 250 single packet)
+// and unsafe > 250 multi-batch restores to older peers are blocked while preserving the full protected roster on host.
+FAMILY(space,     8, 1, 14, STAGE_SPACE, "Space", "space_allies.h wire/common.h wire/space_core.h wire/space_map.h wire/space_contracts.h wire/space_diplomacy.h wire/space_finale.h wire/space_rivalry.h wire/space_allies.h wire/space_trade.h wire/space_planets.h wire/space_badges.h wire/space_eco.h wire/space_ufo.h")
 FAMILY(shared,    9, 1, 0, STAGE_TRIBE | STAGE_CIV | STAGE_SPACE, "shared resources", "wire/common.h wire/shared_res.h")
 FAMILY(creations, 10, 1, 3, STAGE_ALWAYS, "creations", "species_line_core.h library_core.h")
 

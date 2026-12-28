@@ -2918,4 +2918,269 @@ struct GuestRestoreState {
     }
 };
 
+// BUG-2124 / BUG-2126 (B4): Portable host-side Space kept-colony restore transfer coordinator.
+// Scopes each transfer to (peer_id, session_gen, epoch, slot_key, immutable_roster), correlates replies
+// strictly on (transfer_id, batch_index, total_batches) for space >= 1.14 peers, keeps retry changing
+// send time ONLY, uses verified single-packet untagged requests (<= 250) for <= 1.13 peers, blocks unsafe
+// > 250 multi-batch truncation for <= 1.13 peers while retaining the full protected roster, and unlocks
+// roster replacement ONLY after the final matching batch reply is confirmed.
+struct HostKeptTransfer {
+    static constexpr double kRetryInterval = 10.0;
+    static constexpr uint32_t kMaxRetries = 6;
+    static constexpr size_t kLegacySingleMax = 250; // verified <= Connection::kMaxSingle (1163 B) on 0.8.13 & 0.8.14
+
+    enum class Mode : uint8_t {
+        None,
+        TaggedMultiBatch, // space >= 1.14: 200-ID batches with (transfer_id, batch_index, total_batches)
+        LegacySingle200,  // <= 1.13, <= 200 IDs: original untagged legacy wire bytes
+        LegacySingle250,  // <= 1.13, 201..250 IDs: single untagged packet (no batch 2 truncation)
+        BlockedOldPeer,   // <= 1.13, > 250 IDs: unsafe to split; warn and keep full protected roster locked
+    };
+
+    enum class BeginOutcome : uint8_t {
+        NothingToSend,
+        SentBatch,
+        BlockedOldPeer,
+    };
+
+    enum class DoneOutcome : uint8_t {
+        Ignored,       // stale, wrong peer/session/epoch/slot, mismatched tag, or invalid failed planet ID
+        SentNextBatch, // current batch confirmed; next batch emitted with same transfer_id
+        Completed,     // final batch confirmed; out_final_roster ready and roster protection unlocked
+    };
+
+    struct OutBatch {
+        uint8_t to = 0;
+        std::vector<uint32_t> planets;
+        bool has_tag = false;
+        uint32_t transfer_id = 0;
+        uint16_t batch_index = 0;
+        uint16_t total_batches = 0;
+        bool allow_legacy_250 = false;
+    };
+
+    struct Active {
+        bool active = false;
+        bool timed_out = false;
+        Mode mode = Mode::None;
+        uint8_t peer_id = 0xFF;
+        uint32_t session_gen = 0;
+        uint32_t epoch = 0;
+        std::string slot_key;
+        uint32_t transfer_id = 0;
+        uint16_t batch_index = 0;
+        uint16_t total_batches = 0;
+        std::vector<uint32_t> immutable_roster;
+        std::set<uint32_t> confirmed_failed;
+        double sent_at = 0.0;
+        uint32_t retries = 0;
+    };
+
+    uint32_t session_gen = 1;
+    uint32_t next_transfer_id = 0;
+    std::map<std::string, Active> by_key;
+
+    void reset_world() { by_key.clear(); }
+
+    void reset_session()
+    {
+        by_key.clear();
+        session_gen++;
+    }
+
+    void cancel_key(const std::string& key) { by_key.erase(key); }
+
+    void cancel_peer(uint8_t peer_id)
+    {
+        for (auto it = by_key.begin(); it != by_key.end();)
+            it = (it->second.peer_id == peer_id) ? by_key.erase(it) : std::next(it);
+    }
+
+    void rekey_cancel(const std::string& from, const std::string& to)
+    {
+        by_key.erase(from);
+        by_key.erase(to);
+    }
+
+    // True while the host's stored roster for `key` must NOT be overwritten by a guest roster
+    // (active restore, blocked old peer, or timed-out restore retaining the full prior snapshot).
+    bool is_protected(const std::string& key) const
+    {
+        auto it = by_key.find(key);
+        return it != by_key.end() && (it->second.active || it->second.timed_out ||
+                                      it->second.mode == Mode::BlockedOldPeer);
+    }
+
+    const Active* find(const std::string& key) const
+    {
+        auto it = by_key.find(key);
+        return it == by_key.end() ? nullptr : &it->second;
+    }
+
+    static std::vector<uint32_t> batch_planets(const Active& a)
+    {
+        if (a.mode == Mode::LegacySingle200 || a.mode == Mode::LegacySingle250)
+            return a.immutable_roster;
+        return kept_batch_slice(a.immutable_roster, (size_t)a.batch_index * kKeptBatchMax);
+    }
+
+    static OutBatch build_packet(const Active& a)
+    {
+        OutBatch pkt;
+        pkt.to = a.peer_id;
+        pkt.planets = batch_planets(a);
+        if (a.mode == Mode::TaggedMultiBatch) {
+            pkt.has_tag = true;
+            pkt.transfer_id = a.transfer_id;
+            pkt.batch_index = a.batch_index;
+            pkt.total_batches = a.total_batches;
+        } else if (a.mode == Mode::LegacySingle250) {
+            pkt.allow_legacy_250 = true;
+        }
+        return pkt;
+    }
+
+    BeginOutcome begin_transfer(const std::string& key, uint8_t peer_id, uint32_t epoch, const std::string& slot_key,
+                                const std::vector<uint32_t>& roster, bool peer_supports_v14, double now,
+                                OutBatch& out_pkt)
+    {
+        out_pkt = {};
+        if (key.empty() || roster.empty()) {
+            by_key.erase(key);
+            return BeginOutcome::NothingToSend;
+        }
+        // Detach any prior transfer bound to this peer_id under another key.
+        for (auto it = by_key.begin(); it != by_key.end();)
+            it = (it->first != key && it->second.peer_id == peer_id) ? by_key.erase(it) : std::next(it);
+
+        Active a;
+        a.active = true;
+        a.peer_id = peer_id;
+        a.session_gen = session_gen;
+        a.epoch = epoch;
+        a.slot_key = slot_key;
+        a.immutable_roster = roster;
+        a.sent_at = now;
+        a.transfer_id = ++next_transfer_id;
+        if (a.transfer_id == 0)
+            a.transfer_id = ++next_transfer_id;
+
+        if (peer_supports_v14) {
+            a.mode = Mode::TaggedMultiBatch;
+            a.total_batches = (uint16_t)((roster.size() + kKeptBatchMax - 1) / kKeptBatchMax);
+            a.batch_index = 0;
+        } else if (roster.size() <= kKeptBatchMax) {
+            a.mode = Mode::LegacySingle200;
+            a.total_batches = 1;
+            a.batch_index = 0;
+        } else if (roster.size() <= kLegacySingleMax) {
+            a.mode = Mode::LegacySingle250;
+            a.total_batches = 1;
+            a.batch_index = 0;
+        } else {
+            a.mode = Mode::BlockedOldPeer;
+            a.active = false;
+            by_key[key] = std::move(a);
+            return BeginOutcome::BlockedOldPeer;
+        }
+
+        out_pkt = build_packet(a);
+        by_key[key] = std::move(a);
+        return BeginOutcome::SentBatch;
+    }
+
+    // Retry ONLY changes send time (and retry counter); transfer_id, batch_index, and immutable_roster
+    // stay untouched. On disconnect: cancels transfer (retaining stored roster). On max retries: stops
+    // resending while keeping the stored roster protected (`timed_out = true`).
+    template <class HereFn, class ResendFn, class OnTimeoutFn>
+    void tick_retries(double now, HereFn&& peer_here, ResendFn&& resend_fn, OnTimeoutFn&& on_timeout)
+    {
+        for (auto it = by_key.begin(); it != by_key.end();) {
+            Active& a = it->second;
+            if (!peer_here(a.peer_id)) {
+                it = by_key.erase(it);
+                continue;
+            }
+            if (a.active && a.mode != Mode::BlockedOldPeer && now - a.sent_at > kRetryInterval) {
+                if (a.retries >= kMaxRetries) {
+                    a.active = false;
+                    a.timed_out = true;
+                    on_timeout(it->first, a);
+                } else {
+                    a.sent_at = now;
+                    a.retries++;
+                    resend_fn(it->first, build_packet(a));
+                }
+            }
+            ++it;
+        }
+    }
+
+    DoneOutcome on_kept_done(uint8_t origin, uint32_t epoch, const std::string& slot_key, bool has_tag,
+                             uint32_t transfer_id, uint16_t batch_index, uint16_t total_batches,
+                             const std::vector<uint32_t>& failed, double now, std::string& out_key,
+                             OutBatch& out_next_pkt, std::vector<uint32_t>& out_final_roster)
+    {
+        out_key.clear();
+        out_next_pkt = {};
+        out_final_roster.clear();
+
+        auto match = by_key.end();
+        for (auto it = by_key.begin(); it != by_key.end(); ++it) {
+            if (it->second.active && it->second.peer_id == origin) {
+                match = it;
+                break;
+            }
+        }
+        if (match == by_key.end())
+            return DoneOutcome::Ignored;
+
+        Active& a = match->second;
+        if (a.mode == Mode::BlockedOldPeer || a.session_gen != session_gen || a.epoch != epoch)
+            return DoneOutcome::Ignored;
+        if (a.slot_key.empty() && !slot_key.empty())
+            a.slot_key = slot_key;
+        else if (!a.slot_key.empty() && a.slot_key != slot_key)
+            return DoneOutcome::Ignored;
+
+        // Validate exact correlation tag for space >= 1.14, or strict untagged match for legacy <= 1.13.
+        if (a.mode == Mode::TaggedMultiBatch) {
+            if (!has_tag || transfer_id != a.transfer_id || batch_index != a.batch_index ||
+                total_batches != a.total_batches)
+                return DoneOutcome::Ignored;
+        } else {
+            if (has_tag)
+                return DoneOutcome::Ignored;
+        }
+
+        // Validate failure list strictly against the current outstanding batch (reject out-of-batch/duplicate IDs).
+        std::vector<uint32_t> cur = batch_planets(a);
+        std::set<uint32_t> cur_set(cur.begin(), cur.end());
+        std::set<uint32_t> seen_failed;
+        for (uint32_t p : failed) {
+            if (!cur_set.count(p) || !seen_failed.insert(p).second)
+                return DoneOutcome::Ignored;
+        }
+        for (uint32_t p : seen_failed)
+            a.confirmed_failed.insert(p);
+
+        out_key = match->first;
+        if ((uint32_t)a.batch_index + 1u < (uint32_t)a.total_batches) {
+            a.batch_index++;
+            a.sent_at = now;
+            a.retries = 0;
+            out_next_pkt = build_packet(a);
+            return DoneOutcome::SentNextBatch;
+        }
+
+        // Final matching batch confirmed: compute final roster and unlock protection.
+        out_final_roster.reserve(a.immutable_roster.size());
+        for (uint32_t p : a.immutable_roster)
+            if (!a.confirmed_failed.count(p))
+                out_final_roster.push_back(p);
+        by_key.erase(match);
+        return DoneOutcome::Completed;
+    }
+};
+
 } // namespace spacelogic

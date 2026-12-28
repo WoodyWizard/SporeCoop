@@ -193,6 +193,115 @@ static void test_space_map()
         golden("map K_KEPT_DONE", d, "01 05000001", &w);
         rejects<m::KeptDone>("map K_KEPT_DONE cut (C6)", cut(w.data, 1));
     }
+    // BUG-2124 / BUG-2126 (space 1.14): optional tagged correlation suffix on K_KEPT and K_KEPT_DONE,
+    // plus opt-in single-packet <=250 legacy K_KEPT encoding for 0.8.13/0.8.14 peers.
+    {
+        m::Kept kt;
+        kt.to = 2;
+        kt.planets = {0x01000005u, 0x02000006u};
+        kt.has_tag = true;
+        kt.transfer_id = 0x11223344u;
+        kt.batch_index = 1;
+        kt.total_batches = 2;
+        golden("map K_KEPT (space 1.14 tagged)", kt, "02 02 05000001 06000002 4b54 01 44332211 0100 0200", nullptr);
+        auto kt_bytes = enc(kt);
+        auto kt_rt = accepts<m::Kept>("map K_KEPT tagged round-trip", kt_bytes);
+        CHECK(kt_rt.has_tag && kt_rt.transfer_id == 0x11223344u && kt_rt.batch_index == 1 && kt_rt.total_batches == 2 &&
+                  kt_rt.planets == kt.planets,
+              "tagged K_KEPT fields round-trip");
+        // Every truncated tag suffix (1..10 trailing bytes) must be rejected; 0 trailing bytes parses untagged.
+        const size_t kt_base = kt_bytes.size() - m::kKeptTagBytes;
+        auto kt_legacy = accepts<m::Kept>("map K_KEPT base untagged",
+                                          std::vector<uint8_t>(kt_bytes.begin(), kt_bytes.begin() + kt_base));
+        CHECK(!kt_legacy.has_tag && kt_legacy.planets == kt.planets, "untagged K_KEPT has_tag=false");
+        for (size_t tail = 1; tail < m::kKeptTagBytes; tail++)
+            rejects<m::Kept>("map K_KEPT truncated tag tail",
+                             std::vector<uint8_t>(kt_bytes.begin(), kt_bytes.begin() + kt_base + tail));
+        auto kt_extra = kt_bytes;
+        kt_extra.push_back(0x00);
+        rejects<m::Kept>("map K_KEPT extra trailing byte after tag", kt_extra);
+
+        // Malformed tag tails (bad magic, bad ver, transfer_id=0, total_batches=0, batch_index>=total_batches)
+        auto kt_bad = kt_bytes;
+        kt_bad[kt_base] ^= 0x01;
+        rejects<m::Kept>("map K_KEPT bad tag magic", kt_bad);
+        kt_bad = kt_bytes;
+        kt_bad[kt_base + 2] = 2;
+        rejects<m::Kept>("map K_KEPT bad tag ver 2", kt_bad);
+        kt_bad = kt_bytes;
+        kt_bad[kt_base + 2] = 0;
+        rejects<m::Kept>("map K_KEPT bad tag ver 0", kt_bad);
+        m::Kept kt_z = kt;
+        kt_z.transfer_id = 0;
+        rejects<m::Kept>("map K_KEPT transfer_id=0", enc(kt_z));
+        kt_z = kt;
+        kt_z.total_batches = 0;
+        rejects<m::Kept>("map K_KEPT total_batches=0", enc(kt_z));
+        kt_z = kt;
+        kt_z.batch_index = 2;
+        kt_z.total_batches = 2;
+        rejects<m::Kept>("map K_KEPT batch_index==total_batches", enc(kt_z));
+        kt_z.batch_index = 3;
+        rejects<m::Kept>("map K_KEPT batch_index>total_batches", enc(kt_z));
+
+        // Tagged K_KEPT always caps at 200 planets per batch; opt-in allow_legacy_250 encodes up to 250 untagged
+        m::Kept kt_many;
+        kt_many.planets.assign(250, 7u);
+        kt_many.has_tag = true;
+        kt_many.transfer_id = 1;
+        kt_many.batch_index = 0;
+        kt_many.total_batches = 2;
+        kt_many.allow_legacy_250 = true;
+        CHECK(enc(kt_many).size() == 2 + 200 * 4 + m::kKeptTagBytes, "tagged K_KEPT stays capped at 200");
+
+        m::Kept k250;
+        k250.to = 1;
+        k250.allow_legacy_250 = true;
+        for (uint32_t i = 1; i <= 250; i++)
+            k250.planets.push_back(i);
+        auto b250 = enc(k250);
+        CHECK(b250.size() == 2 + 250 * 4 && b250.size() + 2 <= 1163, "legacy 250-ID K_KEPT fits kMaxSingle (1163 B)");
+        auto r250 = accepts<m::Kept>("map K_KEPT legacy 250 round-trip", b250);
+        CHECK(!r250.has_tag && r250.planets.size() == 250 && r250.planets.front() == 1 && r250.planets.back() == 250,
+              "legacy 250-ID K_KEPT decodes all 250 untagged");
+        m::Kept k300;
+        k300.allow_legacy_250 = true;
+        k300.planets.assign(300, 1u);
+        CHECK(enc(k300).size() == 2 + 250 * 4, "allow_legacy_250 caps at 250");
+
+        // Tagged K_KEPT_DONE golden bytes, truncation, and malformed tag rejection
+        m::KeptDone dt;
+        dt.failed = {0x01000005u};
+        dt.has_tag = true;
+        dt.transfer_id = 0x11223344u;
+        dt.batch_index = 1;
+        dt.total_batches = 2;
+        golden("map K_KEPT_DONE (space 1.14 tagged)", dt, "01 05000001 4b54 01 44332211 0100 0200", nullptr);
+        auto dt_bytes = enc(dt);
+        auto dt_rt = accepts<m::KeptDone>("map K_KEPT_DONE tagged round-trip", dt_bytes);
+        CHECK(dt_rt.has_tag && dt_rt.transfer_id == 0x11223344u && dt_rt.batch_index == 1 && dt_rt.total_batches == 2 &&
+                  dt_rt.failed == dt.failed,
+              "tagged K_KEPT_DONE fields round-trip");
+        const size_t dt_base = dt_bytes.size() - m::kKeptTagBytes;
+        for (size_t tail = 1; tail < m::kKeptTagBytes; tail++)
+            rejects<m::KeptDone>("map K_KEPT_DONE truncated tag tail",
+                                 std::vector<uint8_t>(dt_bytes.begin(), dt_bytes.begin() + dt_base + tail));
+        auto dt_extra = dt_bytes;
+        dt_extra.push_back(0xAA);
+        rejects<m::KeptDone>("map K_KEPT_DONE extra trailing byte after tag", dt_extra);
+        m::KeptDone dt_bad = dt;
+        dt_bad.transfer_id = 0;
+        rejects<m::KeptDone>("map K_KEPT_DONE transfer_id=0", enc(dt_bad));
+        dt_bad = dt;
+        dt_bad.batch_index = 2;
+        rejects<m::KeptDone>("map K_KEPT_DONE batch_index>=total", enc(dt_bad));
+
+        // supports_kept_batches helper check
+        CHECK(!m::supports_kept_batches(false, {{8, 1, 14}}), "unnegotiated peer does not support kept batches");
+        CHECK(!m::supports_kept_batches(true, {{8, 1, 13}}), "space 1.13 does not support kept batches");
+        CHECK(m::supports_kept_batches(true, {{8, 1, 14}}), "space 1.14 supports kept batches");
+        CHECK(!m::supports_kept_batches(true, {{8, 2, 0}}), "different major rev does not match");
+    }
     // BUG-1151: K_COLONY 14 / K_KEPT_COLONY 15, one part of a colony's cities
     m::ColonyPart cp;
     cp.to = 1; cp.planet = 0x01460035; cp.hash = 0xAABBCCDD; cp.total = 5; cp.offset = 2; cp.bytes = {7, 8, 9};

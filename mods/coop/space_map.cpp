@@ -4,6 +4,7 @@
 #include "lifecycle.h"
 #include "player_life.h"
 
+#include "net/compat.h"
 #include "net/utf8.h"
 
 #include <windows.h>
@@ -718,7 +719,8 @@ void sync_colony_cities_now(uint32_t edited_planet)
     }
 }
 static spacelogic::GuestRestoreState g_guest_restore;  // BUG-2125: resumable multi-tick guest colony restore
-static std::map<std::string, size_t> g_kept_batch_off; // host: current K_KEPT batch offset per player key
+static spacelogic::HostKeptTransfer g_kept_transfers;  // BUG-2124 / BUG-2126: correlated host restore coordinator
+static pstore::NoticeLimiter g_compat_warn_limit;      // BUG-2126: rate-limit older-peer restore warnings
 // guest (g_win.join): the Space world when it joined. The host's list arrives with the guest's first roster, which
 // may come from the guest's own world before the host's arrives (lab 20261104-100007: applied there, lost with
 // the load): it is applied once a world was loaded since the join (the host shares its world on every join)
@@ -737,7 +739,7 @@ static void roster_end()
     g_win.session_end(); // BUG-0195: the next session's join
     g_store.session_end(); // BUG-1787 (SPACE-18): clear stale peer bindings in kept-colony store on session end
     g_guest_restore.reset_session();
-    g_kept_batch_off.clear();
+    g_kept_transfers.reset_session();
     g_restore_cities.clear(); // BUG-1151
     g_cities_sent_hash.clear();
     g_city_asm.clear();
@@ -854,7 +856,7 @@ static kept_disk::Backend<std::vector<uint32_t>> g_disk{
             v.push_back(in.u32());
         return in.end();
     }};
-static void send_kept(spacekept::Entry<std::vector<uint32_t>>& k, bool reset_batch = true);
+static void send_kept(spacekept::Entry<std::vector<uint32_t>>& k);
 static void host_disk_sync(bool refresh_slot = true);
 static bool g_store_reg = store::add({"space.colonies",
                                       [](pstore::Store& s, int64_t now) {
@@ -896,8 +898,7 @@ static bool g_store_reg = store::add({"space.colonies",
                                       [](const std::string& from, const std::string& to) {
                                           if (!g_store.rekey(from, to))
                                               return;
-                                          g_kept_batch_off.erase(from);
-                                          g_kept_batch_off.erase(to);
+                                          g_kept_transfers.rekey_cancel(from, to);
                                           g_cities.rekey(from, to); // BUG-1151 / BUG-2123
                                           for (auto& [k, e] : g_store.entries())
                                               if (k == to && e.id != spacekept::kNoId && !e.value.empty())
@@ -910,9 +911,7 @@ static bool g_store_reg = store::add({"space.colonies",
 PLAYER_STATE("space_map_kept",
              [](uint8_t id) {
                  g_kept_share_ser.erase(id);
-                 for (auto& [k, e] : g_store.entries())
-                     if (e.id == id)
-                         g_kept_batch_off.erase(k);
+                 g_kept_transfers.cancel_peer(id);
                  if (g_kept_leave_fix)
                      g_kept_left += (uint32_t)g_store.leave(id);
              },
@@ -941,7 +940,51 @@ static void seed_partner_cities_for(const std::string& key, uint8_t id, const st
     }
 }
 
-static void send_kept(spacekept::Entry<std::vector<uint32_t>>& k, bool reset_batch)
+static bool peer_supports_kept_batches(uint8_t id)
+{
+    bool has = false;
+    std::vector<net::FamilyRev> fam;
+    return spaceext::peer_families(id, has, fam) &&
+           net::compat::has_minor(fam, has, (uint8_t)net::Family::space, 1, wire::space_map::kSpaceMinorKeptBatch);
+}
+
+static std::string host_restore_slot_key()
+{
+    std::string w = store::world_name();
+    return w.empty() ? pstore::world_of_game_key(world::current_game_key()) : w;
+}
+
+static void emit_kept_batch(const std::string& owner_key, const spacelogic::HostKeptTransfer::OutBatch& pkt)
+{
+    if (spaceext::colony_cities_on() && !owner_key.empty()) { // BUG-1151: each colony's cities first, so the restore has them
+        seed_partner_cities_for(owner_key, pkt.to, pkt.planets, true);
+        if (const auto* active = g_cities.active_for(owner_key))
+            for (uint32_t p : pkt.planets)
+                if (auto c = active->find(p); c != active->end()) {
+                    send_cities_to(pkt.to, K_KEPT_COLONY, pkt.to, p, c->second);
+                    g_cities_back++;
+                }
+    }
+    wire::space_map::Kept m;
+    m.to = pkt.to;
+    m.planets = pkt.planets;
+    m.has_tag = pkt.has_tag;
+    m.transfer_id = pkt.transfer_id;
+    m.batch_index = pkt.batch_index;
+    m.total_batches = pkt.total_batches;
+    m.allow_legacy_250 = pkt.allow_legacy_250;
+    net::Writer w;
+    m.write(w);
+    spaceext::send_to(pkt.to, K_KEPT, w);
+    g_kept_sent++;
+    if (H && M)
+        H->log(M, SK_INFO,
+               "space map: %u own colonies of %s sent back to it (tid=%u batch=%u/%u tagged=%d, BUG-0195/BUG-2124)",
+               (unsigned)pkt.planets.size(), spaceext::name_of(pkt.to).c_str(), pkt.transfer_id,
+               (unsigned)pkt.batch_index, (unsigned)pkt.total_batches, (int)pkt.has_tag);
+}
+
+static void send_kept(spacekept::Entry<std::vector<uint32_t>>& k)
 {
     std::string owner_key;
     for (auto& [key, e] : g_store.entries())
@@ -949,31 +992,31 @@ static void send_kept(spacekept::Entry<std::vector<uint32_t>>& k, bool reset_bat
             owner_key = key;
             break;
         }
-    if (reset_batch && !owner_key.empty())
-        g_kept_batch_off[owner_key] = 0;
-    size_t off = owner_key.empty() ? 0 : g_kept_batch_off[owner_key];
-    if (off >= k.value.size())
-        off = 0;
-    std::vector<uint32_t> batch = spacelogic::kept_batch_slice(k.value, off);
-    if (spaceext::colony_cities_on() && !owner_key.empty()) { // BUG-1151: each colony's cities first, so the restore has them
-        seed_partner_cities_for(owner_key, k.id, batch, true);
-        if (const auto* active = g_cities.active_for(owner_key))
-            for (uint32_t p : batch)
-                if (auto c = active->find(p); c != active->end()) {
-                    send_cities_to(k.id, K_KEPT_COLONY, k.id, p, c->second);
-                    g_cities_back++;
-                }
+    if (owner_key.empty() || k.value.empty())
+        return;
+    double now = H ? H->time_seconds() : 0.0;
+    spacelogic::HostKeptTransfer::OutBatch pkt;
+    auto outcome = g_kept_transfers.begin_transfer(owner_key, k.id, spaceext::world_epoch(), host_restore_slot_key(),
+                                                   k.value, peer_supports_kept_batches(k.id), now, pkt);
+    if (outcome == spacelogic::HostKeptTransfer::BeginOutcome::BlockedOldPeer) {
+        // BUG-2126: protect full stored roster (>250) from being shortened by an older <= space 1.13 guest.
+        g_store.begin(k, now);
+        std::string pname = spaceext::name_of(k.id);
+        if (H && M)
+            H->log(M, SK_WARN,
+                   "space map: blocked >250 kept-colony restore (%u colonies) for older peer %s (<= space 1.13); "
+                   "full host roster retained (BUG-2126)",
+                   (unsigned)k.value.size(), pname.c_str());
+        if (g_compat_warn_limit.allow(now, owner_key + ":old_peer_blocked"))
+            spaceext::notice(pname + " uses an older SporeCoop that cannot safely restore " +
+                             std::to_string(k.value.size()) +
+                             " colonies; kept roster was protected on host until they update.");
+        return;
     }
-    wire::space_map::Kept m;
-    m.to = k.id;
-    m.planets = batch;
-    net::Writer w;
-    m.write(w);
-    spaceext::send(K_KEPT, w);
-    g_store.begin(k, H->time_seconds());
-    g_kept_sent++;
-    H->log(M, SK_INFO, "space map: %u/%u own colonies of %s sent back to it (offset %u, BUG-0195)",
-           (unsigned)batch.size(), (unsigned)k.value.size(), spaceext::name_of(k.id).c_str(), (unsigned)off);
+    if (outcome != spacelogic::HostKeptTransfer::BeginOutcome::SentBatch)
+        return;
+    g_store.begin(k, now);
+    emit_kept_batch(owner_key, pkt);
 }
 
 static void kept_roster(uint8_t id)
@@ -991,7 +1034,7 @@ static void kept_roster(uint8_t id)
         send_kept(k);
         return;
     }
-    if (k.restoring)
+    if (k.restoring || g_kept_transfers.is_protected(key))
         return;
     std::vector<uint32_t> own;
     bool keep_rival_home = g_keep_reload_fix && spacerivals::stage_rivals_wanted();
@@ -1037,7 +1080,7 @@ static void host_disk_sync(bool refresh_slot)
             g_cities.clear(); // BUG-1151: the cities of another world's colonies
             g_cities_serial = 0;
             g_cities_world.clear();
-            g_kept_batch_off.clear();
+            g_kept_transfers.reset_world();
             g_partner_cities.clear();
             g_host_cities_sent_hash.clear();
             g_relayed_partner_hash.clear();
@@ -1154,9 +1197,13 @@ static void flush_kept_restore_task(void*)
         return;
     wire::space_map::KeptDone d;
     d.failed = std::move(reply.failed);
+    d.has_tag = reply.key.tagged;
+    d.transfer_id = reply.key.transfer_id;
+    d.batch_index = reply.key.batch_index;
+    d.total_batches = reply.key.total_batches;
     net::Writer w;
     d.write(w);
-    spaceext::send(K_KEPT_DONE, w);
+    spaceext::send_to(0, K_KEPT_DONE, w);
     g_force_send = true; // the roster with them, at once
     if (g_restored)
         spaceext::notice(spaceext::tr("Your colonies are back in your empire."));
@@ -1172,6 +1219,7 @@ static void kept_tick(double now)
             if (g_keep_reload_fix && p.id != 0 && spaceext::ctx().peer_mode) {
                 uint32_t pm = spaceext::ctx().peer_mode(p.id);
                 if (spacekept::mode_tears_down_space(pm)) {
+                    g_kept_transfers.cancel_peer(p.id);
                     size_t unbound = g_store.leave(p.id);
                     if (unbound) {
                         g_kept_reloads += (uint32_t)unbound;
@@ -1182,8 +1230,26 @@ static void kept_tick(double now)
                 }
             }
         }
-        g_store.tick(now, [&](uint8_t id) { return here.count(id) != 0; },
-                     [](spacekept::Entry<std::vector<uint32_t>>& k) { send_kept(k, false); }); // no answer: resend current batch
+        // Unbind departed peers in g_store (retaining stored rosters), and drive retries through g_kept_transfers
+        // so retries change send time ONLY without restarting the transfer (BUG-2124).
+        for (auto& [_, e] : g_store.entries())
+            if (e.id != spacekept::kNoId && !here.count(e.id)) {
+                e.id = spacekept::kNoId;
+                e.restoring = false;
+            }
+        g_kept_transfers.tick_retries(
+            now, [&](uint8_t id) { return here.count(id) != 0; },
+            [](const std::string& owner_key, const spacelogic::HostKeptTransfer::OutBatch& pkt) {
+                emit_kept_batch(owner_key, pkt);
+            },
+            [](const std::string& owner_key, const spacelogic::HostKeptTransfer::Active& a) {
+                if (H && M)
+                    H->log(M, SK_WARN,
+                           "space map: colony restore timed out for %s (tid=%u batch=%u/%u); retaining %u protected colonies",
+                           spaceext::name_of(a.peer_id).c_str(), a.transfer_id, (unsigned)a.batch_index,
+                           (unsigned)a.total_batches, (unsigned)a.immutable_roster.size());
+                (void)owner_key;
+            });
         // BUG-1736 / BUG-1787 (SPACE-15): drain paced unicast K_KEPT_COLONY queue skipping backpressured peers.
         if (!g_city_send_q.empty() && spaceext::colony_cities_on()) {
             size_t sent_now = 0;
@@ -1293,48 +1359,46 @@ static void on_kept(uint8_t origin, net::Reader& r, bool done)
         wire::space_map::KeptDone d;
         if (!spaceext::is_host() || !d.read(r))
             return;
-        if (auto* k = g_store.done(origin, 0, false)) {
-            std::string owner_key;
-            for (auto& [key, e] : g_store.entries())
-                if (&e == k) {
-                    owner_key = key;
-                    break;
-                }
-            size_t off = owner_key.empty() ? 0 : g_kept_batch_off[owner_key];
-            size_t sent_end = std::min(k->value.size(), off + spacelogic::kKeptBatchMax);
-            std::set<uint32_t> failed(d.failed.begin(), d.failed.end());
-            size_t removed_before_end = 0;
-            for (size_t i = 0; i < sent_end; i++)
-                if (failed.count(k->value[i]))
-                    removed_before_end++;
-            std::erase_if(k->value, [&](uint32_t p) { return failed.count(p) != 0; });
-            size_t next_off = sent_end >= removed_before_end ? sent_end - removed_before_end : 0;
-            if (!owner_key.empty() && next_off < k->value.size()) {
-                g_kept_batch_off[owner_key] = next_off;
-                send_kept(*k, false);
-                return;
+        double now = H ? H->time_seconds() : 0.0;
+        std::string owner_key;
+        spacelogic::HostKeptTransfer::OutBatch next_pkt;
+        std::vector<uint32_t> final_roster;
+        auto outcome = g_kept_transfers.on_kept_done(origin, spaceext::world_epoch(), host_restore_slot_key(),
+                                                     d.has_tag, d.transfer_id, d.batch_index, d.total_batches, d.failed,
+                                                     now, owner_key, next_pkt, final_roster);
+        if (outcome == spacelogic::HostKeptTransfer::DoneOutcome::SentNextBatch) {
+            emit_kept_batch(owner_key, next_pkt);
+            return;
+        }
+        if (outcome == spacelogic::HostKeptTransfer::DoneOutcome::Completed) {
+            if (auto* k = g_store.done(origin, 0, false)) {
+                k->value = std::move(final_roster);
+                k->have = true;
+                g_cities.reconcile_roster(owner_key, k->value);
+                g_kept_done++;
             }
-            if (!owner_key.empty())
-                g_kept_batch_off.erase(owner_key);
-            g_kept_done++;
         }
         return;
     }
     wire::space_map::Kept m;
     if (!m.read(r) || m.to != spaceext::my_id() || spaceext::is_host())
         return;
-    // BUG-2125: resumable multi-tick guest restore; suppress duplicates while active, return cached
-    // final reply (with accumulated failures) on completed duplicates, and never replay completed planets.
+    // BUG-2125 / BUG-2124: resumable multi-tick guest restore; suppress duplicates while active, return cached
+    // final reply (with accumulated failures & echoed tag) on completed duplicates, never replay completed planets.
     sync_guest_restore_scope(spaceext::world_epoch());
-    spacelogic::RestoreBatchKey bkey{};
+    spacelogic::RestoreBatchKey bkey{m.has_tag, m.transfer_id, m.batch_index, m.total_batches};
     spacelogic::GuestRestoreState::CompletedReply cached;
     auto act = g_guest_restore.on_kept_request(bkey, m.planets, H ? H->time_seconds() : 0.0, 2.5, cached);
     if (act == spacelogic::GuestRestoreState::AcceptResult::ReturnCachedReply) {
         wire::space_map::KeptDone d;
         d.failed = std::move(cached.failed);
+        d.has_tag = cached.key.tagged;
+        d.transfer_id = cached.key.transfer_id;
+        d.batch_index = cached.key.batch_index;
+        d.total_batches = cached.key.total_batches;
         net::Writer w;
         d.write(w);
-        spaceext::send(K_KEPT_DONE, w);
+        spaceext::send_to(0, K_KEPT_DONE, w);
         return;
     }
     if (act == spacelogic::GuestRestoreState::AcceptResult::Started)
@@ -2289,7 +2353,8 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
             if (g_keep_fix) {
                 std::string key = spaceext::kept_key(origin);
                 auto it = g_store.entries().find(key); // (no bind: the roster's first report decides the restore)
-                bool restoring = it != g_store.entries().end() && it->second.restoring;
+                bool restoring = (it != g_store.entries().end() && it->second.restoring) ||
+                                 g_kept_transfers.is_protected(key);
                 const std::vector<uint32_t>* accepted =
                     (it != g_store.entries().end() && it->second.have) ? &it->second.value : nullptr;
                 if (g_cities.admit(key, m.planet, blob, restoring, accepted, wire::space_map::kBlobMax))
