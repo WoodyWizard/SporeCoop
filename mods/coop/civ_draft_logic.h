@@ -17,7 +17,8 @@ dbpf::Key resolve_draft_model(const DraftApplyMsg& m, uint8_t winner, WinnerDesi
     dbpf::Key resolved{};
     if (winner >= 1 && winner < kMaxPlayers) {
         dbpf::Key sk = winner_design(winner, m.design_id);
-        if (sk.instance && known(sk))
+        // Only the exact offered shared key is immutable. A later edit belongs to another offer.
+        if (sk == raw && sk.instance && known(sk))
             resolved = sk;
     }
     if (!resolved.instance) {
@@ -36,15 +37,32 @@ dbpf::Key resolve_draft_model(const DraftApplyMsg& m, uint8_t winner, WinnerDesi
     return ensure(resolved);
 }
 
+struct AppliedDesign {
+    uint32_t orig[3] = {};
+    uint32_t applied[3] = {};
+};
+
+inline std::array<uint32_t, 3> air_restore_key(const uint32_t* cur, const AppliedDesign* record)
+{
+    if (record && std::equal(cur, cur + 3, record->applied))
+        cur = record->orig;
+    return {cur[0], cur[1], cur[2]};
+}
+
 struct HostDraftPick {
     uint8_t actor;
     uint32_t item_id;
     std::string label;
+    std::string buyer;
+    uint32_t pol_id = 0;
+    unsigned attempts = 0;
 };
 
 struct HostDraftQueue {
     bool (*apply)(const HostDraftPick&);
-    void (*show)();
+    bool (*show)();
+    void (*dropped)(const HostDraftPick&) = nullptr;
+    static constexpr unsigned kMaxAttempts = 120; // playable outside-frame drains only
     bool shown = false;
     bool show_due = false;
     std::vector<HostDraftPick> pending;
@@ -77,6 +95,19 @@ struct HostDraftQueue {
         return !owner.empty() && current == owner ? winner : 0;
     }
 
+    // Read-only preflight before the generic draft consumes the pick and pays the winner.
+    template <class Resolve, class Unlocked>
+    bool can_pick(uint8_t actor, uint32_t did, const std::array<PlayerNation, kMaxPlayers>& nations,
+                  bool away, Resolve resolve, Unlocked unlocked) const
+    {
+        if (actor >= kMaxPlayers || !nations[actor].assigned || !offered.count(did) || pending.size() >= 32)
+            return false;
+        if (away)
+            return !is_air_vehicle_design(did); // cannot verify the live unlock in an editor
+        auto civ = resolve(actor);
+        return civ && (!is_air_vehicle_design(did) || unlocked(civ));
+    }
+
     void receive(const HostDraftPick& pick)
     {
         if (pending.size() < 32)
@@ -88,20 +119,33 @@ struct HostDraftQueue {
         show_due = should_show_planet_won(ready, drafting, shown);
     }
 
-    bool needs_drain() const { return !pending.empty() || show_due; }
+    bool has_buyer() const
+    {
+        return std::any_of(pending.begin(), pending.end(), [](const auto& p) { return p.actor < kMaxPlayers; });
+    }
+    bool needs_drain() const { return has_buyer() || show_due; }
 
     // Run only outside Present. Apply the last picks before opening the advance UI.
     void drain()
     {
         std::vector<HostDraftPick> picks;
         picks.swap(pending);
-        for (auto& pick : picks)
-            if (!apply(pick))
-                pending.push_back(std::move(pick));
-        if (show_due && pending.empty()) {
+        for (auto& pick : picks) {
+            if (pick.actor < kMaxPlayers) {
+                if (apply(pick))
+                    continue;
+                if (++pick.attempts >= kMaxAttempts) {
+                    if (dropped)
+                        dropped(pick);
+                    continue;
+                }
+            }
+            pending.push_back(std::move(pick));
+        }
+        // A disconnected buyer still owns the pick but cannot hold up everyone else's advance UI.
+        if (show_due && !has_buyer() && show()) {
             show_due = false;
             shown = true;
-            show();
         }
     }
 
@@ -117,7 +161,16 @@ struct HostDraftQueue {
 
     void forget(uint8_t pid)
     {
-        std::erase_if(pending, [pid](const HostDraftPick& p) { return p.actor == pid; });
+        for (auto& p : pending)
+            if (p.actor == pid)
+                p.actor = 255;
+    }
+
+    void reclaim(uint8_t pid, const std::string& key, uint32_t pol)
+    {
+        for (auto& p : pending)
+            if (p.actor == 255 && !key.empty() && p.buyer == key && pol && p.pol_id == pol)
+                p.actor = pid;
     }
 };
 
@@ -211,9 +264,19 @@ struct DraftWork {
     template <class Set>
     bool apply(uint8_t pid, uint32_t did, dbpf::Key key, uint32_t& count, Set set)
     {
-        if (!key.instance || !set(key))
+        if (!key.instance)
             return false;
-        applied[{pid, did}] = key;
+        // Civ_SetDesign synchronously calls the visible-object sweep before it returns.
+        const auto slot = std::make_pair(pid, did);
+        const auto previous = preferred(pid, did, {});
+        applied[slot] = key;
+        if (!set(key)) {
+            if (previous.instance)
+                applied[slot] = previous;
+            else
+                applied.erase(slot);
+            return false;
+        }
         ++count;
         return true;
     }
@@ -272,3 +335,8 @@ struct DraftWork {
 };
 
 } // namespace civ_rivals_logic
+
+namespace civ_rivals {
+// One lookup for culture slots and visible models.
+dbpf::Key preferred_design(uint8_t pid, uint32_t did);
+} // namespace civ_rivals
