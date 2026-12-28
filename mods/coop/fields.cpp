@@ -178,7 +178,7 @@ static void host_tick(double now)
 }
 
 // Re-resolve both sides after the frame. Engine setters can themselves unbind a mirror.
-static void apply_field(uint32_t key, const game::LiveRef& target)
+void apply_field(uint32_t key, const game::LiveRef& target)
 {
     auto it = g_want.find(key);
     if (it == g_want.end() || H->time_seconds() - it->second.t > kForget)
@@ -309,12 +309,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
 void forget_id(uint8_t kind, uint16_t id)
 {
     // BUG-1856: Drop cached wanted values for a mirror object (e.g. after GrowUp) so stale values are not reapplied.
-    for (auto it = g_want.begin(); it != g_want.end();) {
-        if ((it->first >> 24) == kind && (it->first & 0xFFFFu) == id)
-            it = g_want.erase(it);
-        else
-            ++it;
-    }
+    forget_values(g_want, kind, id);
 }
 
 void on_world_change()

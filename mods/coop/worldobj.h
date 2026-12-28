@@ -126,6 +126,15 @@ void each_field(const Items& all, Callback cb, void* u)
             cb(uint16_t(it.id), it.p, u);
 }
 
+template <typename Bindings>
+auto unbind(Bindings& binds, typename Bindings::iterator it, uint8_t field_kind, auto forget)
+{
+    // Invalidate at removal, even when the new full ID bound first in this snapshot.
+    if (field_kind)
+        forget(field_kind, uint16_t(it->first));
+    return binds.erase(it);
+}
+
 // MSG_FIELDS carries only the low half of a host serial. The host walks the object list
 // and the guest walks a sorted map, so their first match need not be the same object.
 template <typename Binding>

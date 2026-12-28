@@ -14,6 +14,9 @@
 #include "net/shared_ledger.h"
 #include "player_store.h"
 #include "ship_editor_logic.h"
+#define FIELDS_PORTABLE_ONLY
+#include "fields.h"
+#undef FIELDS_PORTABLE_ONLY
 #define WOBJ_PORTABLE_ONLY
 #include "worldobj.h"
 #undef WOBJ_PORTABLE_ONLY
@@ -65,6 +68,35 @@ static void test_bound_field()
     }
     binds.emplace(0x20005, game::LiveRef{&slot, 44, citizen});
     CHECK(lookup(5, citizen) == nullptr); // two host serials share the wire id
+}
+
+static void test_rebound_scale()
+{
+    using namespace fields;
+    constexpr uint32_t citizen = 0x018EB4B7;
+    const uint32_t scale = key(K_CIV_CITIZEN, F_SCALE, 5);
+    const uint32_t other = key(K_SPACE_CITIZEN, F_SCALE, 5);
+    std::map<uint32_t, float> wanted{{scale, 2.f}, {other, 3.f}};
+    float a = 1.f, b = 1.f;
+    current = {&a, 42, citizen};
+    std::map<uint32_t, game::LiveRef> binds{{0x10005, current}};
+    auto apply = [&] {
+        auto* mirror = static_cast<float*>(wobj::bound_field(binds, 5, citizen));
+        if (mirror && wanted.count(scale))
+            *mirror = wanted.at(scale);
+    };
+    apply();
+    CHECK(a == 2.f);
+    current = {&b, 43, citizen};
+    binds.emplace(0x20005, current); // Next snapshot binds B before dropping A.
+    wobj::unbind(binds, binds.find(0x10005), K_CIV_CITIZEN,
+                 [&](uint8_t kind, uint16_t id) { forget_values(wanted, kind, id); });
+    CHECK(wobj::bound_field(binds, 5, citizen) == &b);
+    apply(); // Still within the old field's twelve-second TTL.
+    CHECK(b == 1.f && !wanted.count(scale) && wanted.at(other) == 3.f);
+    wanted[scale] = 1.5f;
+    apply();
+    CHECK(b == 1.5f);
 }
 
 static void test_world_snapshots()
@@ -841,6 +873,7 @@ static void test_space_planner_sync()
 int main()
 {
     test_bound_field();
+    test_rebound_scale();
     test_world_snapshots();
     test_money();
     test_audit_v1();
