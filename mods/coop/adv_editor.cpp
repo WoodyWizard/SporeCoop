@@ -1453,9 +1453,7 @@ static void apply_scenario_resource_blob(void* data, const std::vector<uint8_t>&
                 if (g_host.state.markers.size() >= wire::adv_editor::kMaxMarkers)
                     break;
                 wire::adv_editor::MarkerRec rec;
-                rec.uid = g_host.next_uid++;
-                if (rec.uid == 0)
-                    rec.uid = g_host.next_uid++;
+                rec.uid = allocate_marker_uid(g_host.next_uid, g_host.state);
                 rec.class_id = info.class_id;
                 rec.class_key = info.class_key;
                 rec.act = info.act;

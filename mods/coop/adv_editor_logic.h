@@ -230,7 +230,7 @@ inline bool apply_concrete_op(DraftState& st, const wire::adv_editor::OpData& op
     using namespace wire::adv_editor;
     switch (op.kind) {
     case OP_CREATE_MARKER: {
-        if (op.uid == 0 || st.markers.size() >= kMaxMarkers)
+        if (op.uid == 0 || st.markers.count(op.uid) || st.markers.size() >= kMaxMarkers)
             return false;
         MarkerRec m;
         m.uid = op.uid;
@@ -1025,6 +1025,16 @@ inline bool should_restore_orig_terraform_parent(bool has_orig_parent, bool blob
     return has_orig_parent && blob_had_parent_prop && !has_new_parent;
 }
 
+// Both maps are bounded by the native marker limit. On wrap, skip zero and
+// markers still waiting to be matched during a resource reload.
+inline uint32_t allocate_marker_uid(uint32_t& next, const DraftState& state,
+                                    const decltype(DraftState::markers)* fresh = nullptr)
+{
+    while (!next || state.markers.count(next) || (fresh && fresh->count(next)))
+        ++next;
+    return next++;
+}
+
 // SGA-23: Re-snapshots a DraftState from native markers after a full-resource reload or native Undo/Redo
 // (such as Undoing RemoveClass), preserving UIDs for existing matching markers, adopting restored markers
 // instead of deleting them, and pruning leases for markers removed by Redo.
@@ -1084,9 +1094,7 @@ inline std::vector<uint32_t> rebind_draft_markers(DraftState& st, LeaseTable* le
             }
         }
         if (best_uid == 0) {
-            best_uid = next_id++;
-            if (best_uid == 0)
-                best_uid = next_id++;
+            best_uid = allocate_marker_uid(next_id, st, &fresh);
             preserved_act = std::min<uint8_t>(info.act, (uint8_t)(st.num_acts - 1));
         }
         used_uid[best_uid] = true;
@@ -1529,10 +1537,8 @@ struct HostEditor {
                 out_reject.reason = REJECT_LIMIT;
                 return false;
             }
-            if (concrete.uid == 0 || state.markers.count(concrete.uid))
-                concrete.uid = next_uid++;
-            else if (concrete.uid >= next_uid)
-                next_uid = concrete.uid + 1;
+            // Only the leader assigns identities. Undo and Redo restore their own concrete UIDs.
+            concrete.uid = allocate_marker_uid(next_uid, state);
             if (concrete.act >= state.num_acts)
                 concrete.act = 0;
             if (!fwd_extra.has_elevation && fwd_extra.clone_src_uid != 0) {

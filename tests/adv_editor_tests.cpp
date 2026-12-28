@@ -2127,8 +2127,41 @@ static void test_pass4_sga17_to_sga20_editor_fixes()
     }
 }
 
+static void test_marker_uid_allocation()
+{
+    HostEditor host;
+    host.start_session(mk_key(1), 1, 1, 0, {}, {mk_marker(1, 12, 0, 0, 0)});
+    OpApplied a;
+    OpReject r;
+    auto op = mk_create(8, 1, 2, 3);
+    op.uid = UINT32_MAX;
+    CHECK(host.apply_op(1, 1, op, 1, a, r));
+    CHECK(a.op.uid == 2);
+    op.uid = 0;
+    CHECK(host.apply_op(1, 2, op, 2, a, r));
+    CHECK(host.apply_op(1, 3, op, 3, a, r));
+    CHECK(host.state.markers.size() == 4 && host.state.markers.at(1).class_id == 12);
+    op.uid = 1;
+    CHECK(!apply_concrete_op(host.state, op));
+    CHECK(host.state.markers.at(1).class_id == 12);
+
+    // A snapshot can also end exactly on the wrap boundary.
+    host.start_session(mk_key(2), 2, 1, 0, {}, {mk_marker(1, 12, 0, 0, 0), mk_marker(UINT32_MAX, 7, 0, 0, 0)});
+    op.uid = 0;
+    CHECK(host.apply_op(0, 1, op, 1, a, r) && a.op.uid == 2);
+
+    host.start_session(mk_key(3), 3, 1, 0, {}, {mk_marker(1, 12, 0, 0, 0)});
+    host.next_uid = UINT32_MAX;
+    auto ids = rebind_draft_markers(host.state, nullptr, host.next_uid,
+                                    {mk_marker(0, 12, 0, 0, 0), mk_marker(0, 6, 0, 0, 0), mk_marker(0, 7, 0, 0, 0)},
+                                    {}, 1, 0, {});
+    CHECK(ids.size() == 3 && ids[0] == 1 && ids[1] == UINT32_MAX && ids[2] == 2);
+    CHECK(host.state.markers.size() == 3);
+}
+
 int main()
 {
+    test_marker_uid_allocation();
     test_family_gating();
     test_leases_conflict_and_expiry();
     test_host_ops_and_per_player_undo_redo();
