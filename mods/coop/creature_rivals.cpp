@@ -201,6 +201,8 @@ struct GuestProgress {
 struct SavedPlayerState {
     PlayerNest nest;
     std::map<uint32_t, SpeciesEntry> rels;
+    std::set<uint32_t> ever_allied;
+    std::map<uint32_t, uint32_t> max_impressed;
 };
 
 static PlayerNest g_nests[rivals::kMaxPlayers];
@@ -400,10 +402,12 @@ PLAYER_STATE(
     "creature_rivals.player",
     [](uint8_t id) {
         if (rivals::valid_player(id) && id != 0) {
-            // EARLY-10: preserve leaving player's nest/home_species/species-rels by stable player_key
-            // so R7 nest protection stays active and rejoins reclaim their nest, while clearing slot `id`
-            // cleanly so a different player reusing slot `id` never inherits stale state.
-            if (is_host() && (g_nests[id].assigned || !g_tables.by_player[id].empty())) {
+            // EARLY-10 / ERL-06: preserve leaving player's nest/home_species/species-rels/reward high-water marks
+            // by stable player_key so R7 nest protection stays active and rejoins reclaim their state cleanly,
+            // while clearing slot `id` completely so a replacement player reusing slot `id` never inherits stale state.
+            const bool has_tables = !g_tables.by_player[id].empty() || !g_tables.ever_allied[id].empty() ||
+                                    !g_tables.max_impressed[id].empty();
+            if (is_host() && (g_nests[id].assigned || has_tables)) {
                 std::string pkey = !g_slot_key[id].empty() ? g_slot_key[id] : player_stable_key(id);
                 if (!pkey.empty()) {
                     auto& sp = g_saved_players[pkey];
@@ -411,6 +415,10 @@ PLAYER_STATE(
                         sp.nest = g_nests[id];
                     if (!g_tables.by_player[id].empty())
                         sp.rels = g_tables.by_player[id];
+                    if (!g_tables.ever_allied[id].empty())
+                        sp.ever_allied = g_tables.ever_allied[id];
+                    if (!g_tables.max_impressed[id].empty())
+                        sp.max_impressed = g_tables.max_impressed[id];
                     if (H && M)
                         H->log(M, SK_INFO,
                                "creature_rivals: preserved nest/species state for leaving player %u (%s, EARLY-10)",
@@ -421,18 +429,17 @@ PLAYER_STATE(
             g_guest_prog[id] = GuestProgress{};
             g_dna_charges[id].clear();
             g_slot_key[id].clear();
-            g_tables.by_player[id].clear();
-            g_tables.set_home_species(id, 0);
+            g_tables.clear_player(id);
             g_pending_migrations.erase(id); // BUG-1711 (CRE-06)
         }
     },
     [](uint8_t id) -> size_t {
         if (!rivals::valid_player(id))
             return 0;
-        return (g_nests[id].assigned ? 1 : 0) + g_tables.by_player[id].size() + g_dna_charges[id].size();
+        return (g_nests[id].assigned ? 1 : 0) + g_tables.player_held_count(id) + g_dna_charges[id].size();
     });
 
-// ---------------- Persistence (BUG-2015: store.cpp "creature.rivals" v1) ----------------
+// ---------------- Persistence (BUG-2015 / ERL-06: store.cpp "creature.rivals" v1/v2) ----------------
 static void store_load_if_opened()
 {
     pstore::Store* w = store::world();
@@ -441,8 +448,9 @@ static void store_load_if_opened()
         return;
     g_store_serial = ser;
     const pstore::Record* rec = w->get_world("creature.rivals");
-    if (!rec || rec->ver != 1)
+    if (!rec || (rec->ver != 1 && rec->ver != 2))
         return;
+    const uint8_t ver = rec->ver;
     pstore::In in(rec->data);
     uint16_t n_ext = in.u16();
     if (!in.ok || n_ext > kMaxSpeciesRecords)
@@ -499,6 +507,25 @@ static void store_load_if_opened()
                 sp.rels[e.key[0]] = e;
             }
         }
+        if (ver >= 2 && in.ok) {
+            uint16_t n_ea = in.u16();
+            if (!in.ok || n_ea > kMaxSpeciesRecords)
+                return;
+            for (uint16_t ei = 0; ei < n_ea && in.ok; ei++) {
+                uint32_t inst = in.u32();
+                if (in.ok && inst != 0)
+                    sp.ever_allied.insert(inst);
+            }
+            uint16_t n_mi = in.u16();
+            if (!in.ok || n_mi > kMaxSpeciesRecords)
+                return;
+            for (uint16_t mi = 0; mi < n_mi && in.ok; mi++) {
+                uint32_t inst = in.u32();
+                uint32_t hi = in.u32();
+                if (in.ok && inst != 0 && hi > 0)
+                    sp.max_impressed[inst] = hi;
+            }
+        }
         if (!in.ok || pkey.empty())
             continue;
         if (pkey == "host") {
@@ -512,14 +539,19 @@ static void store_load_if_opened()
                     if (is_allied_rel(e.relation))
                         g_tables.ever_allied[0].insert(inst);
                     if (e.impressed > 0)
-                        g_tables.max_impressed[0][inst] = e.impressed;
+                        g_tables.max_impressed[0][inst] = std::max(g_tables.max_impressed[0][inst], e.impressed);
                 }
                 g_tables.by_player[0] = std::move(sp.rels);
             }
+            for (uint32_t inst : sp.ever_allied)
+                g_tables.ever_allied[0].insert(inst);
+            for (const auto& [inst, hi] : sp.max_impressed)
+                g_tables.max_impressed[0][inst] = std::max(g_tables.max_impressed[0][inst], hi);
         } else {
             bool live_slot = false;
             for (int p = 1; p < rivals::kMaxPlayers; p++)
-                if (g_slot_key[p] == pkey && (g_nests[p].assigned || !g_tables.by_player[p].empty()))
+                if (g_slot_key[p] == pkey &&
+                    (g_nests[p].assigned || g_tables.player_held_count((uint8_t)p) > 0))
                     live_slot = true;
             if (!live_slot && !g_saved_players.count(pkey))
                 g_saved_players[pkey] = std::move(sp);
@@ -535,7 +567,7 @@ static void store_save(pstore::Store& st, int64_t now)
     // BUG-2005 / BUG-2015: Save & Quit can flush the world store after mode_id() has already left kCreature.
     bool has_state = !g_saved_players.empty() || !g_tables.extinct_species.empty();
     for (int p = 0; !has_state && p < rivals::kMaxPlayers; p++)
-        has_state = g_nests[p].assigned || !g_tables.by_player[p].empty();
+        has_state = g_nests[p].assigned || g_tables.player_held_count((uint8_t)p) > 0;
     if (!g_creature_rivals_fix || !is_host() || !rivals::stage_is_rivals(rivals::Stage::Creature) ||
         (!active() && !has_state))
         return;
@@ -543,7 +575,7 @@ static void store_save(pstore::Store& st, int64_t now)
         return;
     std::map<std::string, SavedPlayerState> merged = g_saved_players;
     for (int p = 0; p < rivals::kMaxPlayers; p++) {
-        if (!g_nests[p].assigned && g_tables.by_player[p].empty())
+        if (!g_nests[p].assigned && g_tables.player_held_count((uint8_t)p) == 0)
             continue;
         std::string k = (p == 0) ? std::string("host")
                                  : (!g_slot_key[p].empty() ? g_slot_key[p] : store::key_of((uint8_t)p));
@@ -553,6 +585,8 @@ static void store_save(pstore::Store& st, int64_t now)
         if (g_nests[p].assigned)
             sp.nest = g_nests[p];
         sp.rels = g_tables.by_player[p];
+        sp.ever_allied = g_tables.ever_allied[p];
+        sp.max_impressed = g_tables.max_impressed[p];
         merged[k] = std::move(sp);
     }
     if (merged.empty() && g_tables.extinct_species.empty())
@@ -606,8 +640,25 @@ static void store_save(pstore::Store& st, int64_t now)
             o.u32(e.killed);
             o.u8(e.extinct ? 1 : 0);
         }
+        uint16_t n_ea = (uint16_t)std::min<size_t>(sp.ever_allied.size(), kMaxSpeciesRecords);
+        o.u16(n_ea);
+        uint16_t wrote_ea = 0;
+        for (uint32_t inst : sp.ever_allied) {
+            if (wrote_ea++ >= n_ea)
+                break;
+            o.u32(inst);
+        }
+        uint16_t n_mi = (uint16_t)std::min<size_t>(sp.max_impressed.size(), kMaxSpeciesRecords);
+        o.u16(n_mi);
+        uint16_t wrote_mi = 0;
+        for (const auto& [inst, hi] : sp.max_impressed) {
+            if (wrote_mi++ >= n_mi)
+                break;
+            o.u32(inst);
+            o.u32(hi);
+        }
     }
-    st.put_world("creature.rivals", 1, o.d);
+    st.put_world("creature.rivals", 2, o.d);
     store::mark_owners(st, "creature.rivals.owner", owners, now);
 }
 
@@ -1536,10 +1587,15 @@ static void host_assign_nests(bool force_reassign = false)
                             if (is_allied_rel(e.relation))
                                 g_tables.ever_allied[pid].insert(inst);
                             if (e.impressed > 0)
-                                g_tables.max_impressed[pid][inst] = e.impressed;
+                                g_tables.max_impressed[pid][inst] =
+                                    std::max(g_tables.max_impressed[pid][inst], e.impressed);
                         }
                         g_tables.by_player[pid] = std::move(it->second.rels);
                     }
+                    for (uint32_t inst : it->second.ever_allied)
+                        g_tables.ever_allied[pid].insert(inst);
+                    for (const auto& [inst, hi] : it->second.max_impressed)
+                        g_tables.max_impressed[pid][inst] = std::max(g_tables.max_impressed[pid][inst], hi);
                     g_saved_players.erase(it);
                     changed = true;
                     if (H && M)

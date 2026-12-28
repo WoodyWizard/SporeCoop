@@ -111,6 +111,16 @@ inline bool has_water_on_samples(float water_r, const std::vector<float>& ground
     return false;
 }
 
+// Strict weak ordering distance key (quantized to integer millimeters so nearly-equal candidates
+// never form an intransitive comparator cycle in std::sort across input permutations, ERL-25).
+inline int64_t dist_key_mm(float d)
+{
+    if (!std::isfinite(d))
+        return 0x7FFFFFFFFFFFFFFFLL;
+    double c = std::clamp<double>((double)d, -1e12, 1e12);
+    return (int64_t)std::llround(c * 1000.0);
+}
+
 // Deterministically pick a habitable, populated planet nest at the requested BaseDistance from host_nest (BUG-1583).
 // Strongly prefers populated nests (members > 0) surrounded by >= kMinHabitableNeighbors wild non-epic nests,
 // and on Near/Middle strongly prefers the host's connected landmass (no ocean crossing / connected wild-nest cluster).
@@ -167,6 +177,7 @@ inline uint32_t select_nest_for_guest(const NestCandidate& host_nest, const std:
     struct Entry {
         uint32_t id;
         float d;
+        int64_t dq;
         int tier;
         float avg_max_hp;
     };
@@ -222,7 +233,7 @@ inline uint32_t select_nest_for_guest(const NestCandidate& host_nest, const std:
             else
                 tier = 5;
         }
-        scored.push_back({c.id, d, tier, c.avg_max_hp});
+        scored.push_back({c.id, d, dist_key_mm(d), tier, c.avg_max_hp});
     }
     if (scored.empty())
         return 0;
@@ -238,8 +249,8 @@ inline uint32_t select_nest_for_guest(const NestCandidate& host_nest, const std:
             pool.push_back(e);
 
     std::sort(pool.begin(), pool.end(), [](const Entry& a, const Entry& b) {
-        if (std::fabs(a.d - b.d) > 1e-3f)
-            return a.d < b.d;
+        if (a.dq != b.dq)
+            return a.dq < b.dq;
         return a.id < b.id;
     });
 
@@ -319,8 +330,8 @@ inline uint32_t select_migration_nest(const std::vector<MigrationCandidate>& can
         uint32_t id;
         int tier;
         int brain_dist;
-        float dist_score;
-        float raw_dist;
+        int64_t dist_score_q;
+        int64_t raw_dist_q;
     };
     std::vector<Entry> scored;
     for (const auto& c : candidates) {
@@ -369,7 +380,7 @@ inline uint32_t select_migration_nest(const std::vector<MigrationCandidate>& can
 
         // Within the same tier, prefer distance close to ~140m (neither right next door nor opposite side of planet).
         float dist_score = std::fabs(d - 140.0f);
-        scored.push_back({c.id, tier, bdist, dist_score, d});
+        scored.push_back({c.id, tier, bdist, dist_key_mm(dist_score), dist_key_mm(d)});
     }
     if (scored.empty())
         return 0;
@@ -378,10 +389,10 @@ inline uint32_t select_migration_nest(const std::vector<MigrationCandidate>& can
             return a.tier < b.tier;
         if (a.brain_dist != b.brain_dist)
             return a.brain_dist < b.brain_dist;
-        if (std::fabs(a.dist_score - b.dist_score) > 1e-3f)
-            return a.dist_score < b.dist_score;
-        if (std::fabs(a.raw_dist - b.raw_dist) > 1e-3f)
-            return a.raw_dist < b.raw_dist;
+        if (a.dist_score_q != b.dist_score_q)
+            return a.dist_score_q < b.dist_score_q;
+        if (a.raw_dist_q != b.raw_dist_q)
+            return a.raw_dist_q < b.raw_dist_q;
         return a.id < b.id;
     });
     return scored[0].id;
@@ -481,6 +492,23 @@ struct PerPlayerSpeciesTables {
         extinct_species.clear();
         shared_kills.clear();
         extinct_rewarded.clear();
+    }
+
+    void clear_player(uint8_t player)
+    {
+        if (!rivals::valid_player(player))
+            return;
+        by_player[player].clear();
+        home_species[player] = 0;
+        ever_allied[player].clear();
+        max_impressed[player].clear();
+    }
+
+    size_t player_held_count(uint8_t player) const
+    {
+        if (!rivals::valid_player(player))
+            return 0;
+        return by_player[player].size() + ever_allied[player].size() + max_impressed[player].size();
     }
 
     bool has_ever_allied(uint8_t player, uint32_t species_inst) const

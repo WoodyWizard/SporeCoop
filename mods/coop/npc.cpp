@@ -1001,7 +1001,51 @@ static void SK_THISCALL h_PosseRemove(void* posse, void* c, uint32_t a, uint32_t
 static bool g_in_owner_posse_only = false;
 CALL_GUARD("npc.owner_posse_only", g_in_owner_posse_only);
 
-static void with_owner_posse_only(uint8_t keep_owner, const std::function<void()>& fn, bool dead_only = false)
+static void reconcile_posse_temp_count()
+{
+    void* posse = a_PosseGet ? skg::cdecl_call<void*>(a_PosseGet) : nullptr;
+    if (int* tp = posse_temp_count_ptr(posse)) {
+        auto cur = read_posse_members(true);
+        int true_temp = 0;
+        for (void* m : cur) {
+            if (m && game::creature_listed(m) &&
+                (posse_is_summoned(m) || posse_is_temp_flag(m) || is_guest_pack_creature(m)))
+                true_temp++;
+        }
+        auto chk = social_logic::reconcile_temp_count((int)cur.size(), *tp, true_temp);
+        *tp = chk.clamped;
+    }
+}
+
+static void restore_owner_posse_undo(void* p, uintptr_t v)
+{
+    game::LiveRef ref{p, (uint32_t)v, kCreatureNoun};
+    auto do_add = [ref]() {
+        void* nm = game::noun_manager();
+        void* m = game::live(ref);
+        if (is_host() && nm && a_NmAddPosse && m && game::creature_listed(m) && !game::is_dead(m) &&
+            !game::pack_member(m))
+            skg::thiscall<void>(a_NmAddPosse, nm, m);
+        if (is_host())
+            reconcile_posse_temp_count();
+    };
+    if (H && H->run_outside_frame) {
+        H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
+                             new std::function<void()>(std::move(do_add)));
+    } else {
+        do_add();
+    }
+}
+
+static void clear_preserved_posse_bit_undo(void* p, uintptr_t v)
+{
+    game::LiveRef ref{p, (uint32_t)v, kCreatureNoun};
+    if (void* m = game::live(ref); m && skg::readable(m, game::kFlagsOff + 4))
+        skg::field<uint32_t>(m, game::kFlagsOff) &= ~0x100u;
+}
+
+static void with_owner_posse_only(uint8_t keep_owner, const std::function<void()>& fn, bool dead_only = false,
+                                  void* preserve_bit100_on = nullptr)
 {
     if (!fn)
         return;
@@ -1033,25 +1077,66 @@ static void with_owner_posse_only(uint8_t keep_owner, const std::function<void()
             if (!stripped.empty()) {
                 void* posse = a_PosseGet ? skg::cdecl_call<void*>(a_PosseGet) : nullptr;
                 int* temp_ptr = posse_temp_count_ptr(posse);
-                int removed = 0;
+                const bool use_ledger = game::lend_ledger_on();
+                size_t mark = 0;
+                size_t own = 0;
+                std::vector<game::LiveRef> removed;
+                removed.reserve(stripped.size());
+                game::LiveRef preserve_ref{};
+                bool preserve_had_bit100 = false;
                 for (const game::LiveRef& ref : stripped) {
                     void* m = game::live(ref);
                     if (!m)
                         continue;
+                    if (preserve_bit100_on && m == preserve_bit100_on && skg::readable(m, game::kFlagsOff + 4) &&
+                        (skg::field<uint32_t>(m, game::kFlagsOff) & 0x100u) != 0) {
+                        preserve_ref = ref;
+                        preserve_had_bit100 = true;
+                    }
                     if (game::is_dead(m))
                         remove_from_guest_rings(m); // Pass 3 (CC-07): unpin dead Guest packmates/flocks
                     skg::thiscall<void>(a_NmRemovePosse, nm, m);
-                    removed++;
+                    removed.push_back(ref);
+                    if (use_ledger) {
+                        size_t idx =
+                            game::swap_open(restore_owner_posse_undo, ref.p, (uintptr_t)ref.serial, "owner posse strip");
+                        if (own == 0)
+                            mark = idx;
+                        own++;
+                    }
                 }
-                if (temp_ptr && removed > 0)
-                    *temp_ptr = std::max(0, *temp_ptr - removed);
+                if (temp_ptr && !removed.empty())
+                    *temp_ptr = std::max(0, *temp_ptr - (int)removed.size());
+                // ERL-02: preserve evaluating packmate c's own +0xB58 & 0x100 bit while c sits outside
+                // mPosseMembers so ALLY_IN_NEED_FIGHT_Decide (0x00D8F434) keeps c's posse attacker cap.
+                bool preserved_bit100 = false;
+                if (preserve_had_bit100) {
+                    if (void* pm = game::live(preserve_ref); pm && skg::readable(pm, game::kFlagsOff + 4)) {
+                        uint32_t& fl = skg::field<uint32_t>(pm, game::kFlagsOff);
+                        if ((fl & 0x100u) == 0) {
+                            fl |= 0x100u;
+                            preserved_bit100 = true;
+                            if (use_ledger) {
+                                size_t idx = game::swap_open(clear_preserved_posse_bit_undo, preserve_ref.p,
+                                                             (uintptr_t)preserve_ref.serial, "owner posse bit100");
+                                if (own == 0)
+                                    mark = idx;
+                                own++;
+                            }
+                        }
+                    }
+                }
                 {
                     callguard::Hold hold(g_in_owner_posse_only);
                     fn();
                 }
+                if (preserved_bit100) {
+                    if (void* pm = game::live(preserve_ref); pm && skg::readable(pm, game::kFlagsOff + 4))
+                        skg::field<uint32_t>(pm, game::kFlagsOff) &= ~0x100u;
+                }
                 void* nm_after = game::noun_manager();
                 if (nm_after && a_NmAddPosse) {
-                    for (const game::LiveRef& ref : stripped) {
+                    for (const game::LiveRef& ref : removed) {
                         void* m = game::live(ref);
                         if (!m || !game::creature_listed(m))
                             continue;
@@ -1064,18 +1149,9 @@ static void with_owner_posse_only(uint8_t keep_owner, const std::function<void()
                         skg::thiscall<void>(a_NmAddPosse, nm_after, m);
                     }
                 }
-                void* posse_after = a_PosseGet ? skg::cdecl_call<void*>(a_PosseGet) : nullptr;
-                if (int* tp = posse_temp_count_ptr(posse_after)) {
-                    auto cur = read_posse_members(true);
-                    int true_temp = 0;
-                    for (void* m : cur) {
-                        if (m && game::creature_listed(m) &&
-                            (posse_is_summoned(m) || posse_is_temp_flag(m) || is_guest_pack_creature(m)))
-                            true_temp++;
-                    }
-                    auto chk = social_logic::reconcile_temp_count((int)cur.size(), *tp, true_temp);
-                    *tp = chk.clamped;
-                }
+                reconcile_posse_temp_count();
+                if (use_ledger && own > 0)
+                    game::swap_close(mark, own);
                 return;
             }
         }
@@ -1463,9 +1539,9 @@ static float SK_CDECL h_AllyInNeedDecide(void* c, uintptr_t a1, uintptr_t a2, ui
             return o_AllyInNeedDecide(c, a1, a2, a3, a4, a5, a6, a7);
         uint8_t pup_owner = 255u;
         const bool is_pup = game::is_puppet(ebp);
-        if (is_pup && C.sess && C.puppet_of) {
+        if (is_pup && C.sess && C.puppet_live) {
             for (const auto& p : C.sess->players()) {
-                if (p.id != 0 && p.id < 8 && C.puppet_of(p.id) == ebp) {
+                if (p.id != 0 && p.id < 8 && C.puppet_live(p.id) == ebp) {
                     pup_owner = p.id;
                     break;
                 }
@@ -1474,7 +1550,7 @@ static float SK_CDECL h_AllyInNeedDecide(void* c, uintptr_t a1, uintptr_t a2, ui
         const uint8_t po = pack_owner_of_creature(ebp);
         const uint8_t owner = npc_logic::ally_in_need_owner(true, is_pup, pup_owner, true, po);
         float res = 0.f;
-        with_owner_posse_only(owner, [&] { res = o_AllyInNeedDecide(c, a1, a2, a3, a4, a5, a6, a7); });
+        with_owner_posse_only(owner, [&] { res = o_AllyInNeedDecide(c, a1, a2, a3, a4, a5, a6, a7); }, false, c);
         return res;
     }
     return o_AllyInNeedDecide(c, a1, a2, a3, a4, a5, a6, a7);

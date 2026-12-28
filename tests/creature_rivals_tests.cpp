@@ -1117,6 +1117,61 @@ int main()
         assert(herd_has_remaining_life(false, true, 0, 1, 0));   // enabled herd with alive member -> alive
         assert(!herd_has_remaining_life(true, false, 4, 2, 2));  // already extinct herd -> false
     }
+    // ERL-06 & ERL-25: PerPlayerSpeciesTables::clear_player clears ever_allied & max_impressed on slot reuse,
+    // and select_nest_for_guest / select_migration_nest use strict weak ordering (dist_key_mm).
+    {
+        PerPlayerSpeciesTables t;
+        const uint32_t sp[3] = {0x9999u, 0x2B978C46u, 0x40626200u};
+        assert(t.claim_impress_step(1, sp[0], 1));
+        assert(t.claim_impress_step(1, sp[0], 3));
+        assert(t.claim_ally_reward(1, sp[0]));
+        assert(t.has_ever_allied(1, sp[0]));
+        assert(!t.claim_ally_reward(1, sp[0]));
+        assert(!t.claim_impress_step(1, sp[0], 2));
+        assert(t.player_held_count(1) == 2u); // ever_allied + max_impressed counted in leak check
+
+        // Leaving player frees slot 1: replacement player in slot 1 starts completely clean
+        t.clear_player(1);
+        assert(t.player_held_count(1) == 0u);
+        assert(!t.has_ever_allied(1, sp[0]));
+        assert(t.claim_impress_step(1, sp[0], 1));
+        assert(t.claim_ally_reward(1, sp[0]));
+
+        // ERL-25: Chain of candidates spaced by 0.6 mm (which violated transitivity under fabs > 1e-3f)
+        // must produce identical deterministic picks across every input permutation.
+        NestCandidate host_nest{};
+        host_nest.id = 1u;
+        host_nest.has_nest = true;
+        host_nest.is_avatar_herd = true;
+        std::vector<NestCandidate> nests;
+        for (uint32_t i = 0; i < 6; i++) {
+            NestCandidate nc{};
+            nc.id = 100u + i;
+            nc.x = 120.0f + 0.0006f * (float)i;
+            nc.has_nest = true;
+            nc.members = 3;
+            nests.push_back(nc);
+        }
+        uint32_t pick_fwd = select_nest_for_guest(host_nest, nests, {}, rivals::BaseDistance::Near);
+        std::reverse(nests.begin(), nests.end());
+        uint32_t pick_rev = select_nest_for_guest(host_nest, nests, {}, rivals::BaseDistance::Near);
+        assert(pick_fwd == 100u && pick_rev == pick_fwd);
+
+        std::vector<MigrationCandidate> migs;
+        for (uint32_t i = 0; i < 6; i++) {
+            MigrationCandidate mc{};
+            mc.id = 200u + i;
+            mc.x = 140.0f + 0.0006f * (float)i;
+            mc.min_brain = 2;
+            mc.max_brain = 2;
+            mc.has_nest = true;
+            migs.push_back(mc);
+        }
+        uint32_t m_fwd = select_migration_nest(migs, 0.f, 0.f, 0.f, 2, {}, {});
+        std::reverse(migs.begin(), migs.end());
+        uint32_t m_rev = select_migration_nest(migs, 0.f, 0.f, 0.f, 2, {}, {});
+        assert(m_fwd == 200u && m_rev == m_fwd);
+    }
     std::printf("creature_rivals_tests: all passed\n");
     return 0;
 }

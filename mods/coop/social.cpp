@@ -2682,18 +2682,22 @@ static bool creature_has_native_social_session(void* c)
     return sess && skg::readable(sess + 8, 4) && *(uint32_t*)(sess + 8) == 0x14FCF96Eu;
 }
 
-bool host_is_socializing_with(void* c, double now)
+static bool host_walking_up_social_with(void* c)
 {
     if (!c || !is_host() || !game::in_creature_stage())
         return false;
-    // BUG-1983: inspect true native BT state so BOTH Host's walk-up/greeting (SocialResponse 0x941BD4BF targeting c)
-    // AND active SocialPropose (0x341BD4BE) including invited herd-mate followers (session 0x14FCF96E) are recognized
-    // immediately with zero 3 s timeout gap.
     if (void* av = game::avatar(); av && creature_bt_node(av) == 0x941BD4BFu && skg::readable((uint8_t*)av + 0xE7C, 4)) {
         void* comb = field<void*>(av, 0xE7C);
         if (comb && (comb == c || comb == (uint8_t*)c + game::kCombatOff))
             return true;
     }
+    return false;
+}
+
+static bool host_has_native_social(void* c, double now)
+{
+    if (!c || !is_host() || !game::in_creature_stage())
+        return false;
     if (creature_bt_node(c) == 0x341BD4BEu || creature_has_native_social_session(c))
         return true;
     void* cur = game::live(g_host_social_npc);
@@ -2702,6 +2706,47 @@ bool host_is_socializing_with(void* c, double now)
     if (void* m = meter_ui(); m && meter_visible(m) > 0)
         return true;
     return (now - g_host_social_at) >= 0.0 && (now - g_host_social_at) < 3.0;
+}
+
+bool host_is_socializing_with(void* c, double now)
+{
+    if (!c || !is_host() || !game::in_creature_stage())
+        return false;
+    if (host_has_native_social(c, now))
+        return true;
+    // ERL-03 / BUG-1983: Host's walk-up/greeting (SocialResponse 0x941BD4BF targeting c) precedes
+    // BT_PostStimulus(0x10000). Treat it as Host socializing ONLY when no Guest already owns a pre-hold
+    // or active social game on c, so Host clicking a Guest-held creature never aborts Guest's session.
+    return host_walking_up_social_with(c) && !is_guest_social_npc(c);
+}
+
+static void deflect_host_walkup_on_guest_npc(void* c, uint8_t guest_id, double now)
+{
+    if (!host_walking_up_social_with(c) || host_has_native_social(c, now))
+        return;
+    if (C.feed && now - g_host_busy_note_at > 3.0) {
+        g_host_busy_note_at = now;
+        std::string who = (guest_id != 0 && C.sess) ? C.sess->name_of(guest_id) : std::string(i18n::tr("A teammate"));
+        C.feed(who + i18n::tr(" is already socializing with this creature"));
+    }
+    game::LiveRef ref = game::live_ref(c, 0x18EB45Eu);
+    if (!ref)
+        return;
+    if (H && H->run_outside_frame) {
+        H->run_outside_frame(
+            [](void* ud) {
+                auto* r = (game::LiveRef*)ud;
+                void* hc = game::live(*r);
+                delete r;
+                if (hc && host_walking_up_social_with(hc) && is_guest_social_npc(hc)) {
+                    if (void* av = game::avatar())
+                        set_creature_target(av, nullptr);
+                }
+            },
+            new game::LiveRef(ref));
+    } else if (void* av = game::avatar()) {
+        set_creature_target(av, nullptr);
+    }
 }
 
 // BUG-1842 / BUG-1984: host soft pre-engage hold (~6 s) when Guest clicks a wild creature in social stance,
@@ -2930,8 +2975,10 @@ static void host_prompt_tick(double now)
         bool hostile = c &&
                        (creature_rivals::active() ? creature_rivals_logic::is_hostile_rel(pre_rel) : (pre_rel == 5)) &&
                        !has_siren_song(c);
+        if (c && host_walking_up_social_with(c) && !host_has_native_social(c, now))
+            deflect_host_walkup_on_guest_npc(c, from, now);
         if (now >= ph.until || !c || c != game::live(ph.ref) || game::is_dead(c) ||
-            game::health(c) < ph.start_hp - 0.01f || hostile || host_is_socializing_with(c, now) || !pup ||
+            game::health(c) < ph.start_hp - 0.01f || hostile || host_has_native_social(c, now) || !pup ||
             game::is_dead(pup) || net::dist(game::position(pup), game::position(c)) > 26.0f) {
             it = g_pre_holds.erase(it);
             continue;
@@ -2980,8 +3027,12 @@ static void host_prompt_tick(double now)
             it = g_games.erase(it);
             continue;
         }
+        // ERL-03: if Host starts walking up (0x941BD4BF) to a Guest-held creature before BT_PostStimulus(0x10000),
+        // deflect Host's walk-up with the busy toast instead of aborting Guest's active social game.
+        if (host_walking_up_social_with(c) && !host_has_native_social(c, now))
+            deflect_host_walkup_on_guest_npc(c, from, now);
         // BUG-1843: if Host started native SocialPropose on c, cleanly end Guest's session and erase g_games
-        if (host_is_socializing_with(c, now)) {
+        if (host_has_native_social(c, now)) {
             send_result(id, from, false, 0, 0, g.seq);
             g_expired_told++;
             it = g_games.erase(it);
