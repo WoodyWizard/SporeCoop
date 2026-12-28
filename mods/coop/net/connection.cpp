@@ -140,6 +140,8 @@ void Connection::send_unreliable(uint8_t type, const Writer& w, bool first)
 
 bool Connection::build_packet(uint32_t now, std::vector<uint8_t>& out, bool reliable_first)
 {
+    if ((!peer_seq32 || seq32_pending) && local_seq_ > UINT16_MAX)
+        return false; // never emit a recycled legacy sequence, even during teardown
     // NET-10: cap RTO and silent_rto so delayed or crafted ACKs cannot stretch recovery to minutes.
     static constexpr uint32_t kMaxRtoMs = 2000u;
     static constexpr uint32_t kMaxSilentRtoMs = 5000u;
@@ -190,7 +192,9 @@ bool Connection::build_packet(uint32_t now, std::vector<uint8_t>& out, bool reli
     w.u16((uint16_t)seq);
     w.u16((uint16_t)remote_seq_);
     AckBits bits = have_remote_ ? recv_bits_ : AckBits{};
-    if (peer_seq32)
+    if (seq32_pending)
+        bits.hi = (uint32_t)bits.hi; // safe even if reordered past WELCOME
+    else if (peer_seq32)
         bits.hi = (uint32_t)bits.hi | ((uint64_t)(seq >> 16) << 32) | ((uint64_t)(remote_seq_ >> 16) << 48);
     w.raw(&bits.lo, 8);
     w.raw(&bits.hi, 8);
@@ -354,25 +358,35 @@ bool Connection::on_packet(const uint8_t* data, size_t n, uint32_t now, const De
         return false;
 
     const unsigned window = ack_window();
-    if (peer_seq32) {
+    // The first WELCOME may be lost. An unconfirmed peer can still
+    // be writing a full 128-bit ACK bitmap here.
+    const bool extended = peer_seq32 && !seq32_pending;
+    if (extended) {
         seq |= (uint32_t)(ackbits.hi >> 32) << 16;
         ack |= (uint32_t)(ackbits.hi >> 48) << 16;
     }
     // Reject stale datagrams before consuming either their ACKs or a recycled
     // reliable id. A retransmission always has its own fresh packet sequence.
-    const uint32_t mask = peer_seq32 ? UINT32_MAX : UINT16_MAX;
-    const uint32_t forward = (seq - remote_seq_) & mask;
+    if (legacy_exhausted())
+        return false;
+    // Without high words, crossing zero could deliver a delayed world chunk
+    // under a recycled reliable id. Stop the session before consuming any ACK.
+    if (!extended && have_remote_ && seq < remote_seq_ && remote_seq_ - seq > 32768) {
+        remote_seq_ = UINT16_MAX;
+        return false;
+    }
+    const uint32_t forward = seq - remote_seq_;
     if (!have_remote_) {
         have_remote_ = true;
         remote_seq_ = seq;
         recv_bits_.clear();
-    } else if (forward && forward <= mask / 2) {
+    } else if (forward && forward <= (extended ? UINT32_MAX : UINT16_MAX) / 2) {
         recv_bits_.shift(forward);
         if (forward <= kAckWindow)
             recv_bits_.set(forward - 1u);
         remote_seq_ = seq;
     } else {
-        const uint32_t age = (remote_seq_ - seq) & mask;
+        const uint32_t age = remote_seq_ - seq;
         // A pre-WELCOME probe may share its low sequence with a real
         // handshake fragment. Enable duplicate filtering only after negotiation.
         if (age > kAckWindow || (peer_seq32 && (!age || recv_bits_.test(age - 1))))
@@ -393,7 +407,7 @@ bool Connection::on_packet(const uint8_t* data, size_t n, uint32_t now, const De
         for (auto& p : q) {
             if (p.acked)
                 continue;
-            const uint32_t diff = (ack - p.seq) & mask;
+            const uint32_t diff = ack - p.seq;
             if (!diff) {
                 ack_packet(p, now);
                 continue;

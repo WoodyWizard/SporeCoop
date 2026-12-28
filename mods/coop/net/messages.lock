@@ -1,7 +1,7 @@
 # The wire lock of each message family (B6 of 0.7.15, BUG-1137): family rev minor hash. Written by
 # tools/msg_manifest.py lock after a bump; `make test` (msg_manifest.py check) fails when a family's rows
 # or wire files changed and its rev / minor in net/messages.def did not.
-session 1 6 4edeb027ad2db862
+session 1 6 3407e6e64fe7b073
 world 1 2 3e76419e3af137f0
 creature 1 8 8dd7b59ea841e51a
 npc 1 3 ca69f9d05b7e505c
@@ -60,3 +60,4 @@ creations 1 3 4ca121ff20101e50
 # rebased creations: Validate shared PNG headers and pixel bounds, creation wire bytes unchanged
 # rebased creature: Include existing MSG_DNA codec and tail in the lock, unchanged encoding
 # rebased creations: Track runtime PNG cache health independently of imported keys, unchanged codecs
+# rebased session: Name the existing negotiated sequence bit 128, unchanged HELLO and WELCOME layout

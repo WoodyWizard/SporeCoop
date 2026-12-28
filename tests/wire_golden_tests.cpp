@@ -1488,6 +1488,12 @@ void test_net_protocol()
     hi.has_resume_receipt = true;
     hi.resume_receipt = 0xFEDCBA9876543210ull;
     golden_opt("protocol::Hello(all_caps)", hi,
+               "0700 ddccbbaa 05 50312dd0af df000000 efcdab8967452301 "
+               "0b 636f6f7020302e382e3132 02 01 0100 0400 08 0100 0d00 "
+               "08 6465616462656566 1032547698badcfe",
+               2 + 4 + 1 + hi.name.size());
+    hi.caps &= ~net::CAP_SEQ32;
+    golden_opt("protocol::Hello(legacy)", hi,
                "0700 ddccbbaa 05 50312dd0af 5f000000 efcdab8967452301 "
                "0b 636f6f7020302e382e3132 02 01 0100 0400 08 0100 0d00 "
                "08 6465616462656566 1032547698badcfe",
@@ -1503,6 +1509,11 @@ void test_net_protocol()
     wel.has_families = true;
     wel.families = {{1, 1, 4}, {8, 1, 13}};
     golden_opt("protocol::Welcome(full)", wel,
+               "01 bebafeca 02 00 04 486f7374 01 08 47756573742dd0af 8d000000 "
+               "06 302e382e3132 01 01 06 302e382e3132 02 01 0100 0400 08 0100 0d00",
+               1 + 4 + 1 + (1 + 1 + 4) + (1 + 1 + 8));
+    wel.caps &= ~net::CAP_SEQ32;
+    golden_opt("protocol::Welcome(legacy)", wel,
                "01 bebafeca 02 00 04 486f7374 01 08 47756573742dd0af 0d000000 "
                "06 302e382e3132 01 01 06 302e382e3132 02 01 0100 0400 08 0100 0d00",
                1 + 4 + 1 + (1 + 1 + 4) + (1 + 1 + 8));

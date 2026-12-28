@@ -222,8 +222,11 @@ enum Caps : uint32_t {
     // CAP_JOIN_PROOF's payload; never in WELCOME or anything relayed. Older hosts ignore unknown cap bits and trailing
     // bytes and share the world normally.
     CAP_RESUME_WORLD = 64,
+    // HELLO reserves the oldest 32 ACK bits immediately (zero until WELCOME).
+    // WELCOME echoes this bit to use those words for seq_hi and ack_hi.
+    CAP_SEQ32 = 128,
 };
-constexpr uint32_t kMyCaps = CAP_SPLIT | CAP_VERSION | CAP_FAMILIES; // what this build supports (token, join proof, resume are per HELLO)
+constexpr uint32_t kMyCaps = CAP_SPLIT | CAP_VERSION | CAP_FAMILIES | CAP_SEQ32; // what this build supports (token, join proof, resume are per HELLO)
 
 struct FamilyRev {
     uint8_t family = 0;

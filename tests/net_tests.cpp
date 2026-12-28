@@ -6754,6 +6754,142 @@ static void test_reliable_id_wrap_delayed_ack()
     CHECK(delivered == 65537 && a.pending_reliable() == 0 && a.rel_acked(0, 1));
 }
 
+// Lose WELCOME while a 109 KiB world fills more than 96 ACK bits. The
+// pre-WELCOME ACK must not advance the host by thousands of sequence turns.
+static void test_world_lost_welcome()
+{
+    FakeNet hnet, gnet;
+    Session host, guest;
+    host.set_transport(&hnet);
+    guest.set_transport(&gnet);
+    host.clock = guest.clock = fake_ms;
+    g_fake_ms = 20000;
+    std::string err;
+    CHECK(host.host(47810, "Host", err) && guest.join("127.0.0.1:47810", "Guest", err));
+    auto route = [](FakeNet& src, FakeNet& dst) {
+        for (auto& pkt : src.out)
+            dst.in.push_back({ep4(127, 0, 0, 1, src.port), std::move(pkt.second)});
+        src.out.clear();
+    };
+    std::vector<uint8_t> world, received;
+    bool replied = false;
+    host.cb.chat = [&](uint8_t from, const std::string& msg) { replied = from == 1 && msg == "loaded"; };
+    guest.cb.custom = [&](uint8_t type, uint8_t, Reader& r) {
+        if (type == MSG_WORLD_CHUNK)
+            received.insert(received.end(), r.cur(), r.cur() + r.left());
+    };
+    guest.update();
+    route(gnet, hnet);
+    host.update_receive();
+    Connection* c = host.conn_to(1);
+    CHECK(c && c->peer_seq32);
+    if (!c)
+        return;
+    for (unsigned i = 0; i < 109; ++i) {
+        Writer chunk;
+        chunk.data.resize(i == 0 ? Connection::kMaxSingle : (109 * 1024 - world.size()) / (109 - i), (uint8_t)i);
+        world.insert(world.end(), chunk.data.begin(), chunk.data.end());
+        c->send_reliable(MSG_WORLD_CHUNK, chunk);
+    }
+    bool sent = false, saw_upper = false;
+    for (int frame = 0; frame < 100; ++frame) {
+        host.update();
+        if (!frame) {
+            CHECK(hnet.out.size() > 1 && hnet.out.front().second.at(31) == MSG_WELCOME);
+            hnet.out.erase(hnet.out.begin());
+        }
+        route(hnet, gnet);
+        guest.update();
+        if (!guest.connected()) {
+            for (auto& pkt : gnet.out) {
+                if (pkt.second.at(12) != 111)
+                    continue;
+                // The current guest reserves these bits even if this ACK is
+                // delayed. Also feed the host the old guest's actual bitmap.
+                CHECK(pkt.second.at(26) == 0 && pkt.second.at(27) == 0);
+                pkt.second[26] = 0xff;
+                pkt.second[27] = 0x1f;
+                saw_upper = true;
+            }
+        }
+        if (!sent && received == world) {
+            guest.send_chat("loaded");
+            sent = true;
+        }
+        route(gnet, hnet);
+        g_fake_ms += 32;
+    }
+    CHECK(saw_upper);
+    CHECK(world.size() == 109 * 1024 && received == world);
+    CHECK(replied && host.conn_to(1) && host.conn_to(1)->pending_reliable() == 0);
+    CHECK(guest.connected() && guest.conn_to(0)->peer_seq32);
+}
+
+static void test_legacy_world_wrap()
+{
+    Connection a, b;
+    Writer chunk;
+    chunk.data.resize(1024);
+    uint32_t delivered = 0;
+    auto receive = [&](uint8_t, Reader& r) { CHECK(r.u32() == delivered); ++delivered; };
+    auto ignore = [](uint8_t, Reader&) {};
+    std::vector<uint8_t> pkt, ack, first;
+    for (uint32_t i = 0; i <= 65536; ++i) {
+        memcpy(chunk.data.data(), &i, 4);
+        a.send_reliable(MSG_WORLD_CHUNK, chunk);
+        if (!a.build_packet(i + 1, pkt))
+            break;
+        if (!i)
+            first = pkt;
+        if (i == 65536)
+            pkt = first; // stale data carries the new chunk's exact wire ids
+        b.on_packet(pkt.data(), pkt.size(), i + 1, receive);
+        b.ack_now();
+        if (!b.build_packet(i + 1, ack))
+            break;
+        a.on_packet(ack.data(), ack.size(), i + 1, ignore);
+    }
+    CHECK(delivered <= UINT16_MAX && delivered > 65000);
+    CHECK(a.pending_reliable() != 0);
+    b.on_packet(first.data(), first.size(), 70000, receive);
+    CHECK(delivered <= UINT16_MAX);
+
+    // An old guest has no extension. The session must explicitly close the
+    // transfer while it can still send a reason in unused sequence numbers.
+    FakeNet hnet;
+    Session host;
+    host.set_transport(&hnet);
+    host.clock = fake_ms;
+    std::string err;
+    CHECK(host.host(47810, "Host", err));
+    Connection guest;
+    guest.conn_id = 123;
+    Hello hello;
+    hello.name = "Legacy";
+    hello.ext = false;
+    Writer h;
+    hello.write(h);
+    guest.send_reliable(MSG_HELLO, h);
+    CHECK(guest.build_packet(g_fake_ms, pkt));
+    hnet.in.push_back({ep4(127, 0, 0, 1, 50100), pkt});
+    host.update();
+    auto* c = host.conn_to(1);
+    CHECK(c && !c->peer_seq32);
+    if (!c)
+        return;
+    hnet.out.clear();
+    while (c->stats.packets_sent < UINT16_MAX - 3) {
+        c->ack_now();
+        if (!c->build_packet(g_fake_ms, pkt))
+            break;
+    }
+    c->send_reliable(MSG_WORLD_CHUNK, chunk);
+    host.update();
+    CHECK(!host.conn_to(1) && !hnet.out.empty());
+    if (!hnet.out.empty())
+        CHECK(hnet.out.front().second.at(31) == MSG_REJECT);
+}
+
 // A 66 MB world crosses both wire counters. The first packet and its ACK are
 // duplicated exactly one full turn later, when the replacement chunk is lost.
 static void test_world_packet_wrap()
@@ -6831,6 +6967,7 @@ static void test_seq_wrap_rtt_stability()
     auto run_ratio = [](int rel_every) {
         Connection a, b;
         a.conn_id = b.conn_id = 0x51525354u;
+        a.peer_seq32 = b.peer_seq32 = true; // only negotiated connections can cross a turn
         uint32_t delivered = 0;
         auto noop = [](uint8_t, Reader&) {};
         auto count_del = [&](uint8_t type, Reader&) {
@@ -7758,6 +7895,8 @@ int main(int argc, char** argv)
         {"test_net20_chat_and_net27_lobby_clamp", test_net20_chat_and_net27_lobby_clamp},
         {"test_net21_utf8_and_wire_truncation", test_net21_utf8_and_wire_truncation},
         {"test_reliable_id_wrap_delayed_ack", test_reliable_id_wrap_delayed_ack},
+        {"test_world_lost_welcome", test_world_lost_welcome},
+        {"test_legacy_world_wrap", test_legacy_world_wrap},
         {"test_world_packet_wrap", test_world_packet_wrap},
         {"test_seq_wrap_rtt_stability", test_seq_wrap_rtt_stability},
         {"test_session_split_receive_flush", test_session_split_receive_flush},

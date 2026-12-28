@@ -109,8 +109,13 @@ public:
     bool peer_split = false;
     // Negotiated in HELLO/WELCOME. Reuse the oldest 32 ACK bits for two high
     // words, keeping the packet size and maximum payload identical for both modes.
-    static constexpr uint32_t kCapSeq32 = 128;
+    bool seq32_pending = false; // awaiting WELCOME (guest) or its ACK (host)
     bool peer_seq32 = false;
+    // Reserve the last three legacy datagrams for the session's REJECT or BYE.
+    bool legacy_exhausted() const
+    {
+        return (!peer_seq32 || seq32_pending) && (local_seq_ > UINT16_MAX - 3 || remote_seq_ >= UINT16_MAX - 3);
+    }
     unsigned ack_window() const { return peer_seq32 ? kAckWindow - 32 : kAckWindow; }
     // the largest reliable message that goes in one packet (no split needed)
     // (kMaxPacket 1200 - the 31-byte header - type, flags, len, rel_id; checked in connection.cpp)

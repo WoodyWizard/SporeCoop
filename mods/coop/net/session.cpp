@@ -170,7 +170,7 @@ void Session::start_hello(const Endpoint& ep, uint32_t now)
     h.build = build;
     h.name = my_name_;
     h.ext = send_caps;
-    h.caps |= Connection::kCapSeq32;
+    p->conn.seq32_pending = h.ext && (h.caps & CAP_SEQ32);
     h.version = version;
     h.has_token = rejoin_token != 0;
     h.token = rejoin_token;
@@ -641,7 +641,10 @@ void Session::limits(uint32_t now)
             }
         }
         std::string text;
-        if (p.drop_asked) {
+        if (p.conn.legacy_exhausted()) {
+            text = "legacy packet sequence limit reached, reconnect to continue";
+            logf(cb, "player %u dropped: %s", p.id, text.c_str());
+        } else if (p.drop_asked) {
             lim_.kicks++;
             logf(cb, "player %u (%s) removed by the host", p.id, p.name.c_str());
             text = p.drop_text.empty() ? "kicked" : p.drop_text;
@@ -1002,9 +1005,10 @@ void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
             wl.world = world;
             wl.players = players();
             wl.ext = send_caps;
-            p.conn.peer_seq32 = send_caps && (h.caps & Connection::kCapSeq32);
-            if (p.conn.peer_seq32)
-                wl.caps |= Connection::kCapSeq32;
+            p.conn.peer_seq32 = send_caps && (h.caps & CAP_SEQ32);
+            p.conn.seq32_pending = p.conn.peer_seq32;
+            if (!p.conn.peer_seq32)
+                wl.caps &= ~(uint32_t)CAP_SEQ32;
             wl.host_version = version;
             wl.families = families;
             if (!send_families)
@@ -1170,7 +1174,8 @@ void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
         p.accepted = true;
         p.conn.ack_now(); // BUG-2130: promptly ACK WELCOME so host can release held initial pose
         p.caps = wl.caps;
-        p.conn.peer_seq32 = send_caps && (wl.caps & Connection::kCapSeq32);
+        p.conn.peer_seq32 = p.conn.seq32_pending && (wl.caps & CAP_SEQ32);
+        p.conn.seq32_pending = false;
         p.conn.peer_split = (wl.caps & CAP_SPLIT) != 0;
         if (g_fix.name_clean) { // BUG-0774
             wl.host_version = utf8::clean_text(wl.host_version, kVersionMax);
@@ -1384,6 +1389,8 @@ void Session::handle_packet(Peer& p, const uint8_t* data, size_t n, uint32_t now
         if (role_ != Role::None && !leave_pending_ && (gen_ == g0 || !g_fix.restart_gen))
             handle_msg(p, type, r);
     });
+    if (p.conn.seq32_pending && p.conn.peer_seq32 && p.conn.rel_acked(p.welcome_lo, p.welcome_hi))
+        p.conn.seq32_pending = false;
     delivering_ = false;
     zombies_.clear(); // BUG-0861: the old session's peers (and `p` with them) go only now
     if (leave_pending_) {
@@ -1421,7 +1428,7 @@ void Session::flush(uint32_t now)
             // eligible reliable work so continuous unreliable snapshots cannot starve chat or events.
             // BUG-2130: pack reliable first while a joining peer's WELCOME has not been acknowledged.
             bool rel_first = (role_ == Role::Host && p->welcome_pending) || (i == 1 && i < burst);
-            if (!p->conn.build_packet(now, pkt, rel_first))
+            if (p->conn.legacy_exhausted() || !p->conn.build_packet(now, pkt, rel_first))
                 break;
             tr_->send_to(p->conn.remote, pkt.data(), pkt.size());
         }
@@ -1636,7 +1643,7 @@ void Session::update_receive()
             return; // BUG-0861: a callback started a new session: its first update is the next frame's
         // BUG-0405: a world transfer brings hundreds of packets per frame to a guest that loads; one
         // ack at the end of the frame covers the last 128 only, the rest was sent again
-        if (Peer* q = find_peer(from); q && q->conn.ack_urgent()) {
+        if (Peer* q = find_peer(from); q && !q->conn.legacy_exhausted() && q->conn.ack_urgent()) {
             std::vector<uint8_t> ack;
             if (q->conn.build_packet(now, ack))
                 tr_->send_to(q->conn.remote, ack.data(), ack.size());
@@ -1645,6 +1652,12 @@ void Session::update_receive()
 
     // timeouts
     if (role_ == Role::Client) {
+        if (!peers_.empty() && peers_[0]->conn.legacy_exhausted()) {
+            leave("legacy packet sequence limit");
+            if (cb.disconnected)
+                cb.disconnected("legacy packet sequence limit reached, reconnect to continue");
+            return;
+        }
         if (!welcomed_ && now - join_started_ > 10000) {
             leave("join timeout");
             if (cb.disconnected)
