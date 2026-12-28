@@ -48,6 +48,28 @@ bool game::alive(const game::LiveRef& r)
     return r.p && r.p == local_npc.p && r.serial == local_npc.serial && r.noun == local_npc.noun;
 }
 
+static void test_destroy_pump()
+{
+    using Pump = game::DestroyPump;
+    CHECK(!Pump::wait(false, false));
+    CHECK(Pump::wait(false, true));
+    CHECK(Pump::wait(true, true));
+    CHECK(Pump::wait(true, false)); // a puppet despawn without a cinematic
+    static Pump pump;
+    static Pump::Task task;
+    static int posts, drains;
+    auto post = [](Pump::Task fn, void*) { task = fn; ++posts; };
+    auto drain = [](void*) { pump.queued = false; ++drains; };
+    pump.request(post, drain);
+    pump.request(post, drain);
+    CHECK(posts == 1 && drains == 0);
+    if (task)
+        task(nullptr);
+    CHECK(drains == 1);
+    pump.request(post, drain);
+    CHECK(posts == 2 && drains == 1);
+}
+
 static void test_npc_removals()
 {
     using Task = void (*)(void*);
@@ -1368,6 +1390,7 @@ int main(int argc, char** argv)
     test_drive();
     test_pull_per_second();
     test_npc_removals();
+    test_destroy_pump();
     test_ids();
     test_hits();
     test_ledger();

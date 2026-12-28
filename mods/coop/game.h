@@ -47,6 +47,22 @@ LiveRef live_ref(void* obj, uint32_t noun = 0); // {} unless obj is listed (with
 bool alive(const LiveRef& r);                    // r.p is listed with r.noun now and is the same object (serial)
 inline void* live(const LiveRef& r) { return alive(r) ? r.p : nullptr; }
 
+// One drain per frame, shared by ordinary puppet removals and cinematic actors.
+struct DestroyPump {
+    using Task = void (*)(void*);
+    bool queued = false;
+
+    static bool wait(bool in_frame, bool cinematic) { return in_frame || cinematic; }
+
+    void request(void (*post)(Task, void*), Task drain)
+    {
+        if (queued)
+            return;
+        queued = true;
+        post(drain, nullptr);
+    }
+};
+
 } // namespace game
 
 #if defined(_WIN32) && !defined(GAME_PURE_HELPERS_ONLY)
@@ -140,7 +156,7 @@ void* spawn_creature(const net::Vec3& pos, void* species, void* herd, bool reuse
 void destroy_creature(void* c);
 void destroy_untracked(void* c); // tests (BUG-0507): the game's destroy without the mod's bookkeeping
 void destroy_instance(void* obj); // cGameNounManager::DestroyInstance of a game object that is no creature (a fruit, BUG-0584)
-void destroy_deferred_tick(); // once per frame
+void destroy_deferred_tick(); // once per frame, schedules the outside-frame drain
 void set_destroy_defer(bool on); // tests (off: at once)
 bool cinematic_playing(); // cCinematicManager +0x2C != 0 (W2: no destroy of a village meanwhile)
 bool destroy_pending(void* c);     // queued by destroy_creature, still there
