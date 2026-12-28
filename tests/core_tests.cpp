@@ -19,10 +19,14 @@
 #include "call_guard.h"
 #include "captain_logic.h"
 #include "chat_state.h"
+#define COOP_FRAME_ORDER_PORTABLE_ONLY
+#include "coop_state.h"
+#undef COOP_FRAME_ORDER_PORTABLE_ONLY
 #define COOP_UI_PURE_HELPERS_ONLY
 #include "coop_ui.h"
 #undef COOP_UI_PURE_HELPERS_ONLY
 #include "diag_perf.h"
+#include "net/interp.h"
 #define GAME_PURE_HELPERS_ONLY
 #include "game.h"
 #undef GAME_PURE_HELPERS_ONLY
@@ -2356,6 +2360,308 @@ int main()
                     CHECK(!tr.empty() && tr != k);
                 }
             }
+        }
+
+        // Stage E2: verify coop_core::run_frame_phases exact 9-phase order, diag_perf phase buckets,
+        // prior-frame mode/world visibility in frame_receive, immediate urgent ACK without normal flush,
+        // fresh state via net::state_due + single normal flush_now in frame_send_state, and unwind safety.
+        {
+            struct FrameHarness {
+                struct FlushedBatch {
+                    std::vector<std::string> msgs;
+                    bool has_state = false;
+                    uint32_t state_mode = 0;
+                    uint32_t state_world = 0;
+                    float state_x = 0.f;
+                    float state_speed = 0.f;
+                };
+
+                diag_perf::PhaseTracker pt;
+                double clock_s = 1.0;
+                int enter_count = 0;
+                int leave_count = 0;
+                int begin_count = 0;
+                int commit_count = 0;
+                std::vector<std::string> steps;
+                std::vector<diag_perf::Phase> top_buckets;
+
+                // Simulated coop.cpp live state updated during frame_local_update
+                uint32_t g_mode = 100u;
+                uint32_t g_world = 10u;
+                float local_x = 1.0f;
+                float local_speed = 4.0f;
+                // Incoming next-frame values committed in frame_local_update
+                uint32_t next_mode = 100u;
+                uint32_t next_world = 10u;
+                float next_x = 1.0f;
+                float next_speed = 4.0f;
+
+                // Simulated net::Session receive/urgent-ACK/flush behavior
+                bool incoming_triggers_urgent_ack = false;
+                uint32_t rx_seen_mode = 0;
+                uint32_t rx_seen_world = 0;
+                int urgent_acks = 0;
+                int normal_flushes = 0;
+                int flushes_after_receive = -1;
+                int flushes_before_drive = -1;
+                std::vector<std::string> queued_msgs;
+                bool queued_state = false;
+                uint32_t queued_state_mode = 0;
+                uint32_t queued_state_world = 0;
+                float queued_state_x = 0.f;
+                float queued_state_speed = 0.f;
+                std::vector<FlushedBatch> flushed;
+
+                // net::state_due tracking (matching frame_send_state)
+                double last_send = 0.0;
+                float sent_speed = 0.0f;
+                int states_sent_this_frame = 0;
+
+                // Optional fault injection for unwind test
+                bool throw_in_world_ticks = false;
+
+                void begin_frame()
+                {
+                    begin_count++;
+                    steps.push_back("begin");
+                    states_sent_this_frame = 0;
+                    pt.begin_frame();
+                }
+                void enter_phase(diag_perf::Phase p)
+                {
+                    enter_count++;
+                    top_buckets.push_back(p);
+                    pt.enter_phase(p, clock_s);
+                }
+                void leave_phase(diag_perf::Phase p)
+                {
+                    leave_count++;
+                    pt.leave_phase(p, clock_s);
+                }
+                void frame_observe(double)
+                {
+                    steps.push_back("frame_observe");
+                    clock_s += 0.001; // 1 ms World
+                }
+                void frame_receive(double)
+                {
+                    steps.push_back("frame_receive");
+                    // BUG-0231: frame_receive sees the previous frame's g_mode/g_world before frame_local_update
+                    rx_seen_mode = g_mode;
+                    rx_seen_world = g_world;
+                    // Session::update_receive emits urgent ACK immediately when armed, without calling flush_now
+                    if (incoming_triggers_urgent_ack) {
+                        urgent_acks++;
+                        steps.push_back("urgent_ack");
+                    }
+                    flushes_after_receive = normal_flushes;
+                    clock_s += 0.002; // 2 ms Networking
+                }
+                void frame_votes_and_ui(double)
+                {
+                    steps.push_back("frame_votes_and_ui");
+                    clock_s += 0.001; // 1 ms UI
+                }
+                void frame_world_ticks(double)
+                {
+                    steps.push_back("frame_world_ticks");
+                    pt.enter_phase(diag_perf::Phase::NPC, clock_s);
+                    clock_s += 0.002; // 2 ms nested NPC
+                    pt.leave_phase(diag_perf::Phase::NPC, clock_s);
+                    if (throw_in_world_ticks)
+                        throw std::runtime_error("injected frame_world_ticks fault");
+                    pt.enter_phase(diag_perf::Phase::Social, clock_s);
+                    clock_s += 0.001; // 1 ms nested Social
+                    pt.leave_phase(diag_perf::Phase::Social, clock_s);
+                    queued_msgs.push_back("world_tick");
+                    clock_s += 0.001; // 1 ms exclusive World
+                }
+                void frame_send_totals(double)
+                {
+                    steps.push_back("frame_send_totals");
+                    queued_msgs.push_back("dna_total");
+                    clock_s += 0.001; // 1 ms Networking
+                }
+                void frame_local_update(double)
+                {
+                    steps.push_back("frame_local_update");
+                    g_mode = next_mode;
+                    g_world = next_world;
+                    local_x = next_x;
+                    local_speed = next_speed;
+                    clock_s += 0.001; // 1 ms exclusive World
+                }
+                void frame_stage_ticks(double)
+                {
+                    steps.push_back("frame_stage_ticks");
+                    pt.enter_phase(diag_perf::Phase::Tribe, clock_s);
+                    clock_s += 0.001; // 1 ms nested Tribe
+                    pt.leave_phase(diag_perf::Phase::Tribe, clock_s);
+                    pt.enter_phase(diag_perf::Phase::Civ, clock_s);
+                    clock_s += 0.001; // 1 ms nested Civ
+                    pt.leave_phase(diag_perf::Phase::Civ, clock_s);
+                    pt.enter_phase(diag_perf::Phase::Space, clock_s);
+                    clock_s += 0.001; // 1 ms nested Space
+                    pt.leave_phase(diag_perf::Phase::Space, clock_s);
+                    queued_msgs.push_back("stage_msg");
+                    clock_s += 0.001; // 1 ms exclusive World
+                }
+                void frame_send_state(double now)
+                {
+                    steps.push_back("frame_send_state");
+                    // Real net::state_due schedule + stop-at-once rule using fresh frame_local_update state
+                    if (net::state_due(now, last_send, sent_speed, local_speed)) {
+                        sent_speed = local_speed;
+                        queued_state = true;
+                        queued_state_mode = g_mode;
+                        queued_state_world = g_world;
+                        queued_state_x = local_x;
+                        queued_state_speed = local_speed;
+                        states_sent_this_frame++;
+                        steps.push_back("send_state");
+                    }
+                    // Single normal flush at the end of frame_send_state carrying stage msgs + fresh state
+                    normal_flushes++;
+                    steps.push_back("flush_now");
+                    FlushedBatch b;
+                    b.msgs = std::move(queued_msgs);
+                    queued_msgs.clear();
+                    b.has_state = queued_state;
+                    b.state_mode = queued_state_mode;
+                    b.state_world = queued_state_world;
+                    b.state_x = queued_state_x;
+                    b.state_speed = queued_state_speed;
+                    queued_state = false;
+                    flushed.push_back(std::move(b));
+                    clock_s += 0.002; // 2 ms Networking
+                }
+                void frame_drive(double)
+                {
+                    steps.push_back("frame_drive");
+                    flushes_before_drive = normal_flushes;
+                    clock_s += 0.001; // 1 ms World
+                }
+                void commit_frame()
+                {
+                    commit_count++;
+                    steps.push_back("commit");
+                    pt.commit_frame();
+                }
+            };
+
+            // 1) Normal frame: verify exact 9-phase sequence, urgent ACK before flush, fresh state, single flush,
+            //    and nesting-aware PhaseTracker totals.
+            FrameHarness fh;
+            fh.g_mode = 100u;
+            fh.g_world = 10u;
+            fh.next_mode = 200u;
+            fh.next_world = 20u;
+            fh.next_x = 42.5f;
+            fh.next_speed = 5.0f;
+            fh.incoming_triggers_urgent_ack = true;
+            coop_core::run_frame_phases(fh, 1.000);
+
+            const std::vector<std::string> expected_steps = {
+                "begin",
+                "frame_observe",
+                "frame_receive",
+                "urgent_ack",
+                "frame_votes_and_ui",
+                "frame_world_ticks",
+                "frame_send_totals",
+                "frame_local_update",
+                "frame_stage_ticks",
+                "frame_send_state",
+                "send_state",
+                "flush_now",
+                "frame_drive",
+                "commit",
+            };
+            CHECK(fh.steps == expected_steps);
+
+            const std::vector<diag_perf::Phase> expected_buckets = {
+                diag_perf::Phase::World,
+                diag_perf::Phase::Networking,
+                diag_perf::Phase::UI,
+                diag_perf::Phase::World,
+                diag_perf::Phase::Networking,
+                diag_perf::Phase::World,
+                diag_perf::Phase::Networking,
+                diag_perf::Phase::World,
+            };
+            CHECK(fh.top_buckets == expected_buckets);
+            CHECK(fh.enter_count == 8 && fh.leave_count == 8);
+            CHECK(fh.begin_count == 1 && fh.commit_count == 1);
+
+            // frame_receive saw prior-frame g_mode/g_world and emitted urgent ACK with 0 normal flushes
+            CHECK(fh.rx_seen_mode == 100u && fh.rx_seen_world == 10u);
+            CHECK(fh.urgent_acks == 1 && fh.flushes_after_receive == 0);
+            // Exactly one normal flush in frame_send_state carrying totals + stage msgs + fresh state, before frame_drive
+            CHECK(fh.normal_flushes == 1 && fh.flushes_before_drive == 1);
+            CHECK(fh.flushed.size() == 1);
+            CHECK(fh.flushed[0].has_state);
+            CHECK(fh.flushed[0].state_mode == 200u && fh.flushed[0].state_world == 20u);
+            CHECK(fh.flushed[0].state_x == 42.5f && fh.flushed[0].state_speed == 5.0f);
+            CHECK(fh.flushed[0].msgs == (std::vector<std::string>{"world_tick", "dna_total", "stage_msg"}));
+
+            // PhaseTracker exclusive sums: World = 1+1+1+1+1 = 5 ms, Net = 2+1+2 = 5 ms, UI = 1 ms,
+            // NPC = 2 ms, Social = 1 ms, Tribe = 1 ms, Civ = 1 ms, Space = 1 ms
+            auto sum_near = [](const diag_perf::Summary& s, double ms) {
+                return s.count == 1 && s.avg_ms > ms - 0.15 && s.avg_ms < ms + 0.15;
+            };
+            CHECK(sum_near(fh.pt.summary(diag_perf::Phase::World), 5.0));
+            CHECK(sum_near(fh.pt.summary(diag_perf::Phase::Networking), 5.0));
+            CHECK(sum_near(fh.pt.summary(diag_perf::Phase::UI), 1.0));
+            CHECK(sum_near(fh.pt.summary(diag_perf::Phase::NPC), 2.0));
+            CHECK(sum_near(fh.pt.summary(diag_perf::Phase::Social), 1.0));
+            CHECK(sum_near(fh.pt.summary(diag_perf::Phase::Tribe), 1.0));
+            CHECK(sum_near(fh.pt.summary(diag_perf::Phase::Civ), 1.0));
+            CHECK(sum_near(fh.pt.summary(diag_perf::Phase::Space), 1.0));
+
+            // 2) Non-period frame (dt=16ms < 50ms) with stop transition (5.0 -> 0.0 m/s): net::state_due fires
+            //    immediately and flushes fresh stopped state in the same single normal flush.
+            fh.steps.clear();
+            fh.incoming_triggers_urgent_ack = false;
+            fh.next_x = 45.0f;
+            fh.next_speed = 0.0f;
+            coop_core::run_frame_phases(fh, 1.016);
+            CHECK(fh.rx_seen_mode == 200u && fh.rx_seen_world == 20u);
+            CHECK(fh.urgent_acks == 1);
+            CHECK(fh.states_sent_this_frame == 1);
+            CHECK(fh.normal_flushes == 2 && fh.flushed.size() == 2);
+            CHECK(fh.flushed[1].has_state && fh.flushed[1].state_x == 45.0f && fh.flushed[1].state_speed == 0.0f);
+
+            // 3) Steady non-period frame (dt=16ms, stopped -> stopped): no redundant state packet, still 1 flush_now
+            //    for stage messages so stage work is not delayed by a frame.
+            fh.steps.clear();
+            coop_core::run_frame_phases(fh, 1.032);
+            CHECK(fh.states_sent_this_frame == 0);
+            CHECK(fh.normal_flushes == 3 && fh.flushed.size() == 3);
+            CHECK(!fh.flushed[2].has_state);
+            CHECK(fh.flushed[2].msgs == (std::vector<std::string>{"world_tick", "dna_total", "stage_msg"}));
+
+            // 4) Exception guard & teardown safety: a throwing phase unwinds its Scope (leave_phase balanced),
+            //    skips commit_frame and flush_now, and the following frame starts cleanly without stuck depth.
+            fh.steps.clear();
+            fh.throw_in_world_ticks = true;
+            bool caught = false;
+            try {
+                coop_core::run_frame_phases(fh, 1.100);
+            } catch (const std::runtime_error&) {
+                caught = true;
+            }
+            CHECK(caught);
+            CHECK(fh.enter_count == fh.leave_count); // RAII Scope unwound the throwing World phase
+            CHECK(fh.commit_count == 3);             // partial frame was not committed
+            CHECK(fh.normal_flushes == 3);           // no partial flush_now after throw
+
+            fh.steps.clear();
+            fh.throw_in_world_ticks = false;
+            coop_core::run_frame_phases(fh, 1.150);
+            CHECK(fh.enter_count == fh.leave_count);
+            CHECK(fh.commit_count == 4);
+            CHECK(fh.normal_flushes == 4);
+            CHECK(fh.pt.summary(diag_perf::Phase::World).count == 4);
         }
     }
     if (g_fail) {

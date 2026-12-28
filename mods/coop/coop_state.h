@@ -8,6 +8,63 @@
 // The moves are proved by tools/refactor_dump.py (docs/10-dev-pipeline.md#pipeline-refactor-proof).
 #pragma once
 
+#include "diag_perf.h"
+
+namespace coop_core {
+
+// Stage E2: single source of truth for on_frame's 9-phase composition and diag_perf phase buckets.
+// Used directly by coop.cpp::on_frame and exercised natively in tests/core_tests.cpp via
+// COOP_FRAME_ORDER_PORTABLE_ONLY.
+template <typename Hooks>
+inline void run_frame_phases(Hooks& h, double now)
+{
+    struct Scope {
+        Hooks& hooks;
+        diag_perf::Phase phase;
+        Scope(Hooks& hk, diag_perf::Phase p) : hooks(hk), phase(p) { hooks.enter_phase(phase); }
+        ~Scope() { hooks.leave_phase(phase); }
+    };
+    h.begin_frame();
+    {
+        Scope sc(h, diag_perf::Phase::World);
+        h.frame_observe(now);
+    }
+    {
+        Scope sc(h, diag_perf::Phase::Networking);
+        h.frame_receive(now);
+    }
+    {
+        Scope sc(h, diag_perf::Phase::UI);
+        h.frame_votes_and_ui(now);
+    }
+    {
+        Scope sc(h, diag_perf::Phase::World);
+        h.frame_world_ticks(now);
+    }
+    {
+        Scope sc(h, diag_perf::Phase::Networking);
+        h.frame_send_totals(now);
+    }
+    {
+        Scope sc(h, diag_perf::Phase::World);
+        h.frame_local_update(now);
+        h.frame_stage_ticks(now);
+    }
+    {
+        Scope sc(h, diag_perf::Phase::Networking);
+        h.frame_send_state(now);
+    }
+    {
+        Scope sc(h, diag_perf::Phase::World);
+        h.frame_drive(now);
+    }
+    h.commit_frame();
+}
+
+} // namespace coop_core
+
+#ifndef COOP_FRAME_ORDER_PORTABLE_ONLY
+
 #include <winsock2.h>
 #include "lifecycle.h"
 #include "chat_state.h"
@@ -629,3 +686,5 @@ void share_wait_tick();
 
 } // namespace coop_core
 using namespace coop_core;
+
+#endif // !COOP_FRAME_ORDER_PORTABLE_ONLY

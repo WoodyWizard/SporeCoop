@@ -1461,41 +1461,30 @@ void on_frame(void*, int, void*)
     modes::CellScope cell_scope; // BUG-0271: no game code runs in here, the pool check holds for it
     game::LiveScope live_scope;  // BUG-0426: the object list of this frame (game::listed) holds in here
     double now = H->time_seconds();
-    support::frame_phases_begin();
-    {
-        FramePhase sc(H, diag_perf::Phase::World);
-        frame_observe(now);
-    }
-    {
-        FramePhase sc(H, diag_perf::Phase::Networking);
-        frame_receive(now);
-    }
-    {
-        FramePhase sc(H, diag_perf::Phase::UI);
-        frame_votes_and_ui(now);
-    }
-    {
-        FramePhase sc(H, diag_perf::Phase::World);
-        frame_world_ticks(now);
-    }
-    {
-        FramePhase sc(H, diag_perf::Phase::Networking);
-        frame_send_totals(now);
-    }
-    {
-        FramePhase sc(H, diag_perf::Phase::World);
-        frame_local_update(now);
-        frame_stage_ticks(now);
-    }
-    {
-        FramePhase sc(H, diag_perf::Phase::Networking);
-        frame_send_state(now);
-    }
-    {
-        FramePhase sc(H, diag_perf::Phase::World);
-        frame_drive(now);
-    }
-    support::frame_phases_commit();
+    struct FrameHooks {
+        void begin_frame() { support::frame_phases_begin(); }
+        void enter_phase(diag_perf::Phase p)
+        {
+            if (H)
+                support::frame_phase_enter(p, H->time_seconds());
+        }
+        void leave_phase(diag_perf::Phase p)
+        {
+            if (H)
+                support::frame_phase_leave(p, H->time_seconds());
+        }
+        void frame_observe(double t) { coop_core::frame_observe(t); }
+        void frame_receive(double t) { coop_core::frame_receive(t); }
+        void frame_votes_and_ui(double t) { coop_core::frame_votes_and_ui(t); }
+        void frame_world_ticks(double t) { coop_core::frame_world_ticks(t); }
+        void frame_send_totals(double t) { coop_core::frame_send_totals(t); }
+        void frame_local_update(double t) { coop_core::frame_local_update(t); }
+        void frame_stage_ticks(double t) { coop_core::frame_stage_ticks(t); }
+        void frame_send_state(double t) { coop_core::frame_send_state(t); }
+        void frame_drive(double t) { coop_core::frame_drive(t); }
+        void commit_frame() { support::frame_phases_commit(); }
+    } hooks;
+    run_frame_phases(hooks, now);
     support::record_mod_frame_ms((H->time_seconds() - now) * 1000.0);
 }
 
