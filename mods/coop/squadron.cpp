@@ -2027,6 +2027,8 @@ static void sync_role()
         release_all_mirrors_to_ai();
     else if (tr.drop_mirrors)
         drop_all_mirrors();
+    if (tr.clear_shots)
+        g_ship_shots_in.clear();
     if (tr.clear_leader)
         clear_leader_ids();
     if (tr.reset_rx) {
@@ -2626,7 +2628,7 @@ struct PendingGuestState {
 static std::deque<PendingGuestState> g_pending_guest_states;
 static bool g_guest_state_flush_scheduled = false;
 static bool g_guest_fire_scheduled = false;
-static uint32_t g_guest_fire_epoch = 0;
+static squadron_logic::FleetDelivery g_guest_fire_fleet{};
 
 static void flush_pending_guest_states(void*)
 {
@@ -2670,10 +2672,11 @@ static void queue_guest_state(net::Reader& r, uint8_t leader)
 static void run_guest_fire_task(void*)
 {
     g_guest_fire_scheduled = false;
-    if (!g_ok || !in_space() || !player_ufo() || !is_guest() || spaceext::world_epoch() != g_guest_fire_epoch ||
+    if (!g_ok || !in_space() || !player_ufo() || !is_guest() ||
         !squadron_logic::allow_space_fleet_sync(is_host(), own_world::space_other()))
         return;
-    if (mirror_here())
+    sync_role();
+    if (g_guest_fire_fleet.for_mirror(spaceext::world_epoch(), g_cur_place, g_role, g_leader) && mirror_here())
         guest_fire(H ? H->time_seconds() : 0.0);
 }
 
@@ -2706,7 +2709,7 @@ void tick(double now)
         guest_tick(now);
         if (mirror_here()) {
             if (!g_ship_shots_in.empty() && !g_guest_fire_scheduled && H) {
-                g_guest_fire_epoch = spaceext::world_epoch();
+                g_guest_fire_fleet = {spaceext::world_epoch(), g_cur_place, g_leader};
                 g_guest_fire_scheduled = true;
                 H->run_outside_frame(run_guest_fire_task, nullptr);
             }
@@ -3041,7 +3044,7 @@ void on_session_end(bool defer)
     g_pending_guest_states.clear();
     g_guest_state_flush_scheduled = false;
     g_guest_fire_scheduled = false;
-    g_guest_fire_epoch = 0;
+    g_guest_fire_fleet = {};
     g_pending_combat_hits.clear();
     g_pending_combat_damages.clear();
     g_combat_flush_scheduled = false;
@@ -3079,7 +3082,7 @@ static void on_world_change()
     g_pending_guest_states.clear();
     g_guest_state_flush_scheduled = false;
     g_guest_fire_scheduled = false;
-    g_guest_fire_epoch = 0;
+    g_guest_fire_fleet = {};
     g_pending_combat_hits.clear();
     g_pending_combat_damages.clear();
     g_combat_flush_scheduled = false;

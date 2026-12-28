@@ -701,11 +701,18 @@ static void test_fleet_leads()
           !can_forward_damage(2, 2, 0, B, tab, pp) && !can_forward_damage(2, 2, 2, B, tab, pp) &&
           !can_forward_damage(2, 1, 1, B, tab, pp));
 
-    // what a role change does: the host-led changes of 0.7.16 do nothing (mirror_tick drops the host's mirrors)
+    // A jump with the same leader keeps the host mirror table, but no shots can be
+    // fired or rescheduled from the previous system, even though mirror_here() is true.
+    FleetDelivery fire{3, A, kHostId};
+    CHECK(fire.for_mirror(3, A, FleetRole::Mirror, kHostId));
+    CHECK(!fire.for_mirror(3, B, FleetRole::Mirror, kHostId));
+    CHECK(!fire.for_mirror(3, A, FleetRole::Mirror, 2));
+    CHECK(!step_role(FleetRole::Mirror, 0, A, FleetRole::Mirror, 0, A).clear_shots);
     auto tr = step_role(FleetRole::Mirror, 0, A, FleetRole::None, kNoLeader, galaxy);
     CHECK(tr.changed && !tr.drop_mirrors && !tr.clear_leader && !tr.reset_rx);
     tr = step_role(FleetRole::Mirror, 0, A, FleetRole::Mirror, 0, B);
     CHECK(tr.changed && !tr.drop_mirrors && !tr.reset_rx);
+    CHECK(tr.clear_shots);
     tr = step_role(FleetRole::Leader, 0, A, FleetRole::Leader, 0, B); // the host's ids are never cleared
     CHECK(tr.changed && !tr.clear_leader);
     // no promotion: the host leaves, a follower becomes the leader and drops its mirrors (2 players never get here:
@@ -714,6 +721,7 @@ static void test_fleet_leads()
     CHECK(tr.drop_mirrors && tr.clear_leader && tr.reset_rx);
     tr = step_role(FleetRole::Mirror, 0, A, FleetRole::Mirror, 1, A);
     CHECK(tr.drop_mirrors && !tr.clear_leader && tr.reset_rx);
+    CHECK(tr.clear_shots);
     tr = step_role(FleetRole::Mirror, 2, B, FleetRole::Leader, 1, B);
     CHECK(tr.drop_mirrors && tr.clear_leader && tr.reset_rx);
     // the host arrives where a guest led: the leader's ids go, the followers' mirrors of it go

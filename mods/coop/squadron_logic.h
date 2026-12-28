@@ -249,13 +249,14 @@ inline bool can_forward_damage(uint8_t sender, uint8_t claimed, uint8_t victim, 
 // other follower does, and the place shows the new leader's ships (they pop once).
 struct Transition {
     bool changed = false;
-    bool drop_mirrors = false; // destroy the mirrors (no explosion) and forget the copied shots
+    bool drop_mirrors = false; // destroy the mirrors (no explosion)
+    bool clear_shots = false;  // discard shots belonging to the previous fleet
     bool clear_leader = false; // forget the leader's ship ids and shot lists (a guest leader only)
     bool reset_rx = false;     // a new sender's cycles: the chunk receiver starts again
 };
 
-// The host-led transitions are exactly 0.7.16's: Mirror(host) -> None drops the mirrors in mirror_tick (here: no
-// action), the host's ids are never cleared, the receiver is never reset. Only a guest-led side acts here.
+// A host-led transition keeps the host's ids and receiver as in 0.7.16. Discard queued shots
+// on every mirror transition so the next tick cannot reschedule them under another fleet.
 inline Transition step_role(FleetRole prev_role, uint8_t prev_leader, const Place& prev_place, FleetRole next_role,
                             uint8_t next_leader, const Place& next_place)
 {
@@ -263,6 +264,7 @@ inline Transition step_role(FleetRole prev_role, uint8_t prev_leader, const Plac
     if (prev_role == next_role && prev_leader == next_leader && prev_place == next_place)
         return t;
     t.changed = true;
+    t.clear_shots = prev_role == FleetRole::Mirror;
     bool guest_led_before = prev_role != FleetRole::None && prev_leader != kHostId && prev_leader != kNoLeader;
     bool guest_led_after = next_role != FleetRole::None && next_leader != kHostId && next_leader != kNoLeader;
     if (!guest_led_before && !guest_led_after)
