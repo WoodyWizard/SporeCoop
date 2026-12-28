@@ -43,6 +43,7 @@
 #include "tribe_rivals.h"
 #include "world_path.h"
 #include "world_resume.h"
+#include "world_rx.h"
 #include "net/fixes.h"
 #include "net/utf8.h"
 #include "sui.h"
@@ -104,19 +105,7 @@ struct Drain {
 };
 static std::vector<Drain> g_drain;
 
-struct In {
-    bool active = false;
-    net::WorldOffer offer;
-    std::map<uint16_t, File> files;
-    std::map<uint16_t, uint32_t> expected; // BUG-1744: declared wf.size per file; grow data incrementally
-    uint32_t received = 0;
-    uint64_t t0 = GetTickCount64(); // support log: the offer arrived (In{} is made at each offer)
-};
-
-// A received world comes from another player's machine: only plain relative names inside the
-// save slot, sane sizes (a save slot is a few MB; a Space save with many systems stays far below)
-using slotfs::kMaxWorldBytes; // (slotfs.h: 128 MB, 2048 files; the host's collect checks them too, BUG-0847)
-using slotfs::kMaxWorldFiles;
+using In = world_rx::Transfer;
 
 // BUG-0785: the names Windows opens as devices (con, nul, com1, lpt1.spo ...) are refused too: CreateFileW opened
 // the device instead of a file of the slot, the write went nowhere (or waited on a serial port) and the world counted
@@ -3770,12 +3759,9 @@ void on_message(uint8_t type, net::Reader& r, const std::string& host_name, cons
 {
     switch (type) {
     case net::MSG_WORLD_OFFER: {
-        g_in = In{};
-        bool got = g_in.offer.read(r);
-        if (got && net::g_fix.name_clean) // BUG-0774: the planet name goes into logs and the slot marker
-            g_in.offer.planet = utf8::clean_text(g_in.offer.planet, 120);
-        if (got && g_in.offer.total_size <= kMaxWorldBytes && g_in.offer.file_count <= kMaxWorldFiles) {
-            g_in.active = true;
+        if (g_in.begin(r, GetTickCount64())) {
+            if (net::g_fix.name_clean) // BUG-0774: the planet name goes into logs and the slot marker
+                g_in.offer.planet = utf8::clean_text(g_in.offer.planet, 120);
             g_world_offers_recv++;
             g_guest_resume.clear(); // BUG-0869: a new full world transfer supersedes any older receipt
             g_feed(std::string(i18n::tr("receiving world from ")) + host_name + " (" +
@@ -3786,25 +3772,14 @@ void on_message(uint8_t type, net::Reader& r, const std::string& host_name, cons
     case net::MSG_WORLD_FILE: {
         net::WorldFile wf;
         if (g_in.active && wf.read(r)) {
-            uint64_t sum = wf.size;
-            for (auto& [i, sz] : g_in.expected)
-                if (i != wf.index)
-                    sum += sz;
-            if (!safe_rel(wf.path) || wf.index >= g_in.offer.file_count || sum > g_in.offer.total_size) {
-                H->log(M, SK_WARN, "world: rejected file %u '%s' (%u bytes) from %s", wf.index,
-                       utf8::clean_text(wf.path, 200).c_str(), wf.size, host_name.c_str()); // BUG-0774: a refused name may hold anything
-                g_feed(std::string(i18n::tr("the world from ")) + host_name +
-                       i18n::tr(" was rejected (bad file name or size)"));
-                g_in = In{};
-                break;
-            }
-            // BUG-1744: do not pre-allocate up to 128 MiB before chunks arrive; reserve <= 64 KiB and grow on chunks
             try {
-                g_in.expected[wf.index] = wf.size;
-                File& f = g_in.files[wf.index];
-                f.rel = wf.path;
-                f.data.clear();
-                f.data.reserve(std::min<size_t>(wf.size, 65536));
+                if (!g_in.add_file(wf, g_device_names_fix)) {
+                    H->log(M, SK_WARN, "world: rejected file %u '%s' (%u bytes) from %s", wf.index,
+                           utf8::clean_text(wf.path, 200).c_str(), wf.size, host_name.c_str());
+                    g_feed(std::string(i18n::tr("the world from ")) + host_name +
+                           i18n::tr(" was rejected (bad file name or size)"));
+                    g_in = In{};
+                }
             } catch (const std::bad_alloc&) {
                 H->log(M, SK_WARN, "world: out of memory allocating file %u (%u bytes)", wf.index, wf.size);
                 g_in = In{};
@@ -3815,31 +3790,19 @@ void on_message(uint8_t type, net::Reader& r, const std::string& host_name, cons
     case net::MSG_WORLD_CHUNK: {
         net::WorldChunk ch;
         if (g_in.active && ch.read(r)) {
-            auto it = g_in.files.find(ch.index);
-            auto eit = g_in.expected.find(ch.index);
-            if (it != g_in.files.end() && eit != g_in.expected.end() &&
-                (uint64_t)ch.offset + ch.data.size() <= eit->second &&
-                ch.offset <= it->second.data.size() + 65536) {
-                try {
-                    size_t end = (size_t)ch.offset + ch.data.size();
-                    if (end > it->second.data.size())
-                        it->second.data.resize(end, 0);
-                    if (!ch.data.empty())
-                        memcpy(it->second.data.data() + ch.offset, ch.data.data(), ch.data.size());
-                    g_in.received += (uint32_t)ch.data.size();
-                } catch (const std::bad_alloc&) {
-                    H->log(M, SK_WARN, "world: out of memory growing file %u to %zu bytes", ch.index,
-                           (size_t)ch.offset + ch.data.size());
-                    g_in = In{};
-                }
+            try {
+                g_in.append(ch);
+            } catch (const std::bad_alloc&) {
+                H->log(M, SK_WARN, "world: out of memory growing file %u to %zu bytes", ch.index,
+                       (size_t)ch.offset + ch.data.size());
+                g_in = In{};
             }
         }
         break;
     }
     case net::MSG_WORLD_DONE: {
         world_resume::WorldDone done;
-        done.read(r);
-        if (g_in.active) {
+        if (g_in.read_done(r, done)) {
             finish(host_name, host_addr, done.has_receipt ? done.resume_receipt : 0);
         } else if (g_warm_reconnect_fix && done.resumed() && done.has_receipt && done.resume_receipt != 0 &&
                    g_guest_resume.accept_ack(done.resume_receipt)) {
