@@ -1233,6 +1233,13 @@ static void deferred_bodies()
     CHECK(pump.due(token, true, 1.01));
     queue.drain(world, [](LiveRef) { return true; }, drop, remove);
     CHECK(queue.entries.empty() && destroyed == 1);
+    static int detached, retired;
+    queue.entries[proxy.p] = {proxy, token, true, true, [](void*) { ++detached; }};
+    queue.entries[ship.p] = {ship, token, false, true, nullptr, [](void*) { ++retired; return true; }};
+    for (int scan = 0; scan < 2; ++scan)
+        queue.drain(world, [](LiveRef) { return true; }, drop, remove);
+    CHECK(detached == 1 && retired == 1 && destroyed == 1);
+    CHECK(queue.cinematic_count() == 1 && queue.entries.size() == 1);
     pump.queued = true;
     const auto ticket = pump.generation;
     pump.reset();

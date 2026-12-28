@@ -65,6 +65,7 @@ struct LaterDestroy {
     bool cinematic;
     bool proxy;
     void (*before_destroy)(void*) = nullptr;
+    bool (*retire_if_claimed)(void*) = nullptr;
 };
 
 // The proxy subset remains visible to save hooks even during a reentrant drain.
@@ -89,11 +90,21 @@ struct DestroyQueue {
         // Engine callbacks may register another puppet or enqueue more work.
         const auto batch = entries;
         for (auto& [p, d] : batch) {
-            if (!find(p, d.ref.serial))
+            auto* current = find(p, d.ref.serial);
+            if (!current)
                 continue;
+            // Remove the posse card before a queued replacement can claim its slot.
+            // Only the physical destruction waits for the cinematic to end.
+            if (current->before_destroy && d.world == world() && live_now(d.ref)) {
+                auto detach = current->before_destroy;
+                current->before_destroy = nullptr;
+                detach(p);
+                if (!find(p, d.ref.serial))
+                    continue;
+            }
             if (d.world != world() || !live_now(d.ref))
                 drop(d.ref);
-            else if (!destroy(d))
+            else if (!(d.retire_if_claimed && d.retire_if_claimed(p)) && !destroy(d))
                 continue;
             if (find(p, d.ref.serial))
                 entries.erase(p);
@@ -228,6 +239,7 @@ void* spawn_creature(const net::Vec3& pos, void* species, void* herd, bool reuse
 // cinematic is over (it may be one of its actors), destroy_deferred_tick() removes it then
 void destroy_creature(void* c);
 void destroy_proxy(void* c, void (*before_destroy)(void*) = nullptr);
+void destroy_ship(void* u, bool (*retire_if_claimed)(void*));
 bool proxy_destroy_pending(void* c);
 void drain_destroys_on_unload();
 bool inside_frame();

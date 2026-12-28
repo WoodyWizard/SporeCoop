@@ -2470,24 +2470,31 @@ static bool cinematic_running()
 
 bool cinematic_playing() { return g_ready && cinematic_running(); }
 
-static void remove_body(void* c, bool proxy, void (*before_destroy)(void*))
+static void drain_destroys(void* ticket);
+
+static void remove_body(void* c, bool proxy, void (*before_destroy)(void*),
+                        bool (*retire_if_claimed)(void*) = nullptr)
 {
     if (!g_ready || !c)
         return;
     if (auto* d = pending_body(c)) {
         d->proxy |= proxy;
-        if (before_destroy)
+        if (before_destroy) {
             d->before_destroy = before_destroy;
+            g_destroy_pump.request(H->run_outside_frame, drain_destroys);
+        }
+        if (retire_if_claimed)
+            d->retire_if_claimed = retire_if_claimed;
         return;
     }
     const uint32_t noun = noun_id(c);
     const bool cinematic = noun == 0x18EB45Eu && g_destroy_defer && cinematic_running();
     if (DestroyPump::wait(inside_frame(), cinematic) || before_destroy) {
-        g_destroy_later.entries[c] = {{c, object_serial(c), noun}, world_now(), cinematic, proxy, before_destroy};
+        g_destroy_later.entries[c] = {{c, object_serial(c), noun}, world_now(), cinematic, proxy, before_destroy, retire_if_claimed};
         if (cinematic)
             g_destroys_deferred++;
-        else
-            destroy_deferred_tick();
+        if (!cinematic || before_destroy)
+            g_destroy_pump.request(H->run_outside_frame, drain_destroys);
         return;
     }
     puppet_unregister(c);
@@ -2498,6 +2505,11 @@ static void remove_body(void* c, bool proxy, void (*before_destroy)(void*))
 
 void destroy_creature(void* c) { remove_body(c, false, nullptr); }
 void destroy_proxy(void* c, void (*before_destroy)(void*)) { remove_body(c, true, before_destroy); }
+
+void destroy_ship(void* u, bool (*retire_if_claimed)(void*))
+{
+    remove_body(u, true, nullptr, retire_if_claimed);
+}
 
 void destroy_instance(void* obj)
 {
@@ -2533,13 +2545,6 @@ static void drain_destroys(void* ticket)
         if (!nm || (cinema && d.ref.noun == 0x18EB45Eu))
             return false;
         void* c = d.ref.p;
-        if (d.before_destroy) {
-            d.before_destroy(c);
-            if (d.world != world_now() || !alive(d.ref)) {
-                forget_binding(g_puppets, d.ref);
-                return true;
-            }
-        }
         puppet_unregister(c);
         thiscall<void>(a_DestroyInstance, nm, c);
         if (d.cinematic)

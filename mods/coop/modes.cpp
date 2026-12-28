@@ -1018,6 +1018,15 @@ std::string space_puppet_hp(void* u)
     return b;
 }
 
+static bool retire_mission_ship(void* u)
+{
+    if (!puppet_id_fix || !owner_mission(u))
+        return false;
+    g_retired.push_back({u, game::object_serial(u)});
+    ++g_puppet_retired;
+    return true;
+}
+
 // DestroyInstance works for any cGameData; a puppet the game freed already (leaving a planet or a
 // system destroys every NPC UFO, the puppets too) is only forgotten
 static bool space_alive(void* u);
@@ -1027,7 +1036,7 @@ static void space_despawn(void* u)
     if (!space_alive(u))
         return;
     g_ufo_ident.erase(u);
-    game::destroy_creature(u);
+    game::destroy_ship(u, retire_mission_ship);
 }
 
 // the game removes NPC UFOs on its own: driving a freed puppet crashed the host (play_space.py,
@@ -1091,8 +1100,10 @@ bool space_retired(void* u)
 {
     if (!u)
         return false;
+    if (game::proxy_destroy_pending(u))
+        return true;
     for (auto& r : g_retired)
-        if (r.u == u && (!r.serial || (skg::readable(u, 0x28) && game::object_serial(u) == r.serial)))
+        if (r.u == u && skg::readable(u, 0x28) && game::object_serial(u) == r.serial)
             return true;
     return false;
 }
@@ -1110,7 +1121,7 @@ void space_retired_tick()
         if (!owner_mission(u)) { // the mission let go: ours to destroy (the deferred path)
             g_retired_destroyed++;
             g_retired.erase(g_retired.begin() + i);
-            game::destroy_creature(u);
+            game::destroy_ship(u, retire_mission_ship);
             continue;
         }
         // held still where it is (its own controller would fly it)
