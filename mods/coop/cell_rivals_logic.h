@@ -831,12 +831,15 @@ inline bool read_pvp_kill(net::Reader& r, PvpKillMsg& out)
 struct DraftApplyMsg {
     uint8_t op = 0;
     uint32_t value = 0;
+    uint32_t world = 0; // Optional target Creature save on payout, absent on older hosts.
 };
 
 inline void write_draft_apply(net::Writer& w, const DraftApplyMsg& m)
 {
     w.u8(m.op);
     w.u32(m.value);
+    if (m.op == kDraftOpPayout && m.world)
+        w.u32(m.world);
 }
 
 inline bool read_draft_apply(net::Reader& r, DraftApplyMsg& out)
@@ -855,6 +858,11 @@ inline bool read_draft_apply(net::Reader& r, DraftApplyMsg& out)
         return false;
     }
     out = {op, val};
+    if (op == kDraftOpPayout && r.left()) {
+        out.world = r.u32();
+        if (!r.ok() || !out.world)
+            return false;
+    }
     return true;
 }
 
@@ -1109,25 +1117,43 @@ inline bool show_private_ui_fields(uint8_t viewer_id, uint8_t target_id, bool al
 }
 
 // ---- EARLY-03: Stable-keyed Creature DNA draft payout ledger (survives disconnect/rejoin until ACKed) ----
-struct DraftReward {
-    int32_t queued = 0;
-    int32_t paid = 0;
-    bool scheduled = false;
+struct DeliveryTask {
+    uint32_t scheduled = 0;
 
-    // Only the main-thread task may change the Creature wallet and send the receipt.
-    // The session owns this object for the entire lifetime of the callback.
-    template<class Host> void request(Host* host, void (*apply)(void*))
+    template<class Host> void request(Host* host, void (*apply)(void*), uint32_t& generation)
     {
-        if (queued <= 0 || scheduled)
+        if (scheduled)
             return;
-        scheduled = true;
-        host->run_outside_frame(apply, this);
+        // Issue a fresh ticket for every post, including a retry in the same world after an editor.
+        if (++generation == 0)
+            ++generation;
+        scheduled = generation;
+        host->run_outside_frame(apply, reinterpret_cast<void*>((uintptr_t)generation));
     }
 
-    int32_t take(bool ready)
+    bool begin(void* ticket)
     {
-        // An editor can open between the request and the callback. Leave the award for a retry.
-        if (!std::exchange(scheduled, false) || !ready)
+        // An earlier world can still have a posted callback after the same object was rescheduled.
+        if (!scheduled || scheduled != reinterpret_cast<uintptr_t>(ticket))
+            return false;
+        scheduled = 0;
+        return true;
+    }
+};
+
+struct DraftReward : DeliveryTask {
+    int32_t queued = 0;
+    int32_t paid = 0;
+
+    template<class Host> void request(Host* host, void (*apply)(void*), uint32_t& generation)
+    {
+        if (queued > 0)
+            DeliveryTask::request(host, apply, generation);
+    }
+
+    int32_t take(void* ticket, bool ready)
+    {
+        if (!begin(ticket) || !ready)
             return 0;
         return std::exchange(queued, 0);
     }
@@ -1391,6 +1417,7 @@ struct CellCarryoverMsg {
     uint16_t host_parts_mask = 0;  // Host's final Cell parts (slots 2..11)
     int32_t guest_leftover_dna = 0;
     int32_t host_leftover_dna = 0;
+    uint32_t world = 0; // Optional target Creature save.
 };
 
 inline void write_cell_carryover(net::Writer& w, const CellCarryoverMsg& m)
@@ -1399,6 +1426,8 @@ inline void write_cell_carryover(net::Writer& w, const CellCarryoverMsg& m)
     w.u16((uint16_t)(m.host_parts_mask & kValidPartsMask));
     w.u32((uint32_t)std::clamp<int32_t>(m.guest_leftover_dna, 0, kMaxDna));
     w.u32((uint32_t)std::clamp<int32_t>(m.host_leftover_dna, 0, kMaxDna));
+    if (m.world)
+        w.u32(m.world);
 }
 
 inline bool read_cell_carryover(net::Reader& r, CellCarryoverMsg& out)
@@ -1413,6 +1442,12 @@ inline bool read_cell_carryover(net::Reader& r, CellCarryoverMsg& out)
     out.host_parts_mask = (uint16_t)(hm & kValidPartsMask);
     out.guest_leftover_dna = gd;
     out.host_leftover_dna = hd;
+    out.world = 0;
+    if (r.left()) {
+        out.world = r.u32();
+        if (!r.ok() || !out.world)
+            return false;
+    }
     return true;
 }
 
@@ -1597,5 +1632,56 @@ inline bool read_payout_ack(net::Reader& r, uint32_t& out_applied_dna)
     out_applied_dna = v;
     return true;
 }
+
+struct CreatureTransition {
+    GuestRestore exact_restore;
+    DraftReward reward;
+    DeliveryTask carryover;
+    uint32_t world = 0;
+    uint32_t payout_ack = 0;
+    std::optional<int32_t> carryover_ack;
+
+    bool bind(uint32_t save)
+    {
+        if (!world)
+            world = save;
+        return world && world == save;
+    }
+
+    bool matches(uint32_t save, bool peer_here) const
+    {
+        return world && world == save && peer_here;
+    }
+
+    size_t held() const
+    {
+        return (exact_restore.applied_world != 0) + (reward.scheduled != 0) + (carryover.scheduled != 0);
+    }
+
+    void cancel_tasks()
+    {
+        exact_restore = {};
+        reward.scheduled = 0;
+        carryover.scheduled = 0;
+    }
+
+    template<class Send> void flush_acks(bool ready, Send send)
+    {
+        if (!ready)
+            return;
+        if (carryover_ack) {
+            net::Writer aw;
+            write_cell_carryover_ack(aw, *carryover_ack);
+            if (send(kSubCellCarryoverAck, aw))
+                carryover_ack.reset();
+        }
+        if (payout_ack) {
+            net::Writer aw;
+            write_payout_ack(aw, payout_ack);
+            if (send(kSubPayoutAck, aw))
+                payout_ack = 0;
+        }
+    }
+};
 
 } // namespace cell_rivals_logic
