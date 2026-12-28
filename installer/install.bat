@@ -32,28 +32,33 @@ if "%SCORIG%"=="1" findstr /c:"sporekit-loader" steam_api_orig.dll >nul 2>nul &&
 if "%SCORIG%"=="1" goto haveorig
 if not exist steam_api.dll goto noorig
 findstr /c:"sporekit-loader" steam_api.dll >nul 2>nul && goto noorig
+if exist steam_api_orig.dll attrib -r steam_api_orig.dll >nul 2>nul
 copy /y steam_api.dll steam_api_orig.dll >nul
 if errorlevel 1 goto copyfailed
+if exist steam_api_orig.dll attrib -r steam_api_orig.dll >nul 2>nul
 :haveorig
+if exist steam_api.dll attrib -r steam_api.dll >nul 2>nul
 copy /y SporeCoop\steam_api.sporekit.dll steam_api.dll >nul
 if errorlevel 1 goto copyfailed
+if exist sporekit.dll attrib -r sporekit.dll >nul 2>nul
 copy /y SporeCoop\sporekit.dll sporekit.dll >nul
 if errorlevel 1 goto copyfailed
 if not exist mods mkdir mods
 rem the player's settings stay (name, last address, [update] check=0): an .ini only when missing
-xcopy /e /i /y /q /exclude:SporeCoop\ini.exclude SporeCoop\mods mods >nul
+xcopy /e /i /y /q /r /exclude:SporeCoop\ini.exclude SporeCoop\mods mods >nul
 if errorlevel 1 goto copyfailed
 set SCFAIL=0
 for %%f in (SporeCoop\mods\*.ini) do if not exist "mods\%%~nxf" copy /y "%%f" "mods\%%~nxf" >nul || set SCFAIL=1
 if "%SCFAIL%"=="1" goto copyfailed
+if exist ..\Data\SporeCoop.package attrib -r ..\Data\SporeCoop.package >nul 2>nul
 copy /y SporeCoop\SporeCoop.package ..\Data\SporeCoop.package >nul
 if errorlevel 1 goto copyfailed
-rem BUG-1767: drop any deferred files from an earlier in-game update so the loader does not overwrite this install
-if exist mods\sporecoop.pending del /q mods\sporecoop.pending >nul 2>nul
-for %%f in (steam_api.dll.new sporekit.dll.new mods\coop.dll.new mods\coop.ini.new mods\sporecoop.version.new ..\Data\SporeCoop.package.new) do (
-  if exist "%%f" del /q "%%f" >nul 2>nul
+rem BUG-1767 / INF-10: drop any deferred files from an earlier in-game update so the loader does not overwrite this install
+if exist mods\sporecoop.pending del /f /q mods\sporecoop.pending >nul 2>nul
+for %%f in (steam_api.dll.new sporekit.dll.new mods\coop.dll.new mods\coop.ini.new mods\sporekit.ini.new mods\sporecoop.version.new ..\Data\SporeCoop.package.new) do (
+  if exist "%%f" del /f /q "%%f" >nul 2>nul
 )
-if exist mods\sporekit\symbols\*.sym.new del /q mods\sporekit\symbols\*.sym.new >nul 2>nul
+if exist mods\sporekit\symbols\*.sym.new del /f /q mods\sporekit\symbols\*.sym.new >nul 2>nul
 echo SporeCoop installed. Start SPORE as usual.
 echo Main menu: "Co-op" - host a game or join a friend. In game F9 opens the co-op window.
 pause
