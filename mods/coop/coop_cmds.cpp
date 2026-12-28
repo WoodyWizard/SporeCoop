@@ -149,11 +149,11 @@ int c_status(void*, int, const char* const*, SkOut* out)
     SAY("%s", host_busy_status().c_str()); // C3 (BUG-1142)
     for (auto& pl : g_sess.players()) // CAP_VERSION: each player's mod, SporeKit and game build
         SAY("version %u '%s': %s\n", pl.id, pl.name.c_str(), pl.version.empty() ? "unknown (pre-0.7.4)" : pl.version.c_str());
-    const auto& pstats = puppet_stats();
-    const auto& tstats = transfer_stats();
-    SAY("remote animations: received %u, played %u (behaviour %u); own behaviour sent %u\n", pstats.anims_rx, pstats.anims_played,
-        pstats.bhv_anims_played, pstats.own_bhv_anims); // BUG-1253
-    SAY("appeared notices: told %u, puppet rebuilds not told %u (BUG-0923)\n", pstats.appeared_told, pstats.appeared_quiet);
+    const auto& g_puppet_stats = puppet_stats();
+    const auto& g_transfer = transfer_stats();
+    SAY("remote animations: received %u, played %u (behaviour %u); own behaviour sent %u\n", g_puppet_stats.anims_rx, g_puppet_stats.anims_played,
+        g_puppet_stats.bhv_anims_played, g_puppet_stats.own_bhv_anims); // BUG-1253
+    SAY("appeared notices: told %u, puppet rebuilds not told %u (BUG-0923)\n", g_puppet_stats.appeared_told, g_puppet_stats.appeared_quiet);
     SAY("%s", effects::status().c_str()); // BUG-0451
     SAY("%s", npc::status().c_str());
     SAY("%s", social::status().c_str());
@@ -187,24 +187,26 @@ int c_status(void*, int, const char* const*, SkOut* out)
         g_wstate.host_away_count, g_wstate.solo_dna, g_solo_stale_totals, g_wstate.solo_dropped, g_wstate.away_kept_in_editor); // BUG-1422
     SAY("host elsewhere=%d, its world's messages dropped %u, dna pending %.1f, own-world dna gains %u, welcome world %08X, share retries %u\n",
         (int)world_gate_elsewhere(), g_wstate.place_dropped, g_dna_pending, g_dna_own,
-        g_sess.welcome_world(), tstats.share_retries); // BUG-0130, BUG-0231
+        g_sess.welcome_world(), g_transfer.share_retries); // BUG-0130, BUG-0231
     SAY("host save: known %08X (welcome %08X, followed %08X, heard %u), mine %08X, space_other=%d, announced %08X\n", host_save_known(),
         g_sess.welcome_world(), g_wstate.host_save, g_wstate.host_save_heard, g_mode == modes::kSpace ? modes::current_world() : 0,
         (int)guest_space_other(), g_wstate.world_announced); // BUG-0933
     SAY("own world: mode %08X world %08X elsewhere=%d space_other=%d host_left=%d\n", g_mode, g_world,
         (int)own_world::elsewhere(), (int)own_world::space_other(), (int)own_world::host_left()); // O1 (BUG-0427)
-    SAY("space save: %s, load shares %u\n", space_save_key().empty() ? "-" : space_save_key().c_str(), tstats.space_load_shares); // BUG-0941
+    SAY("space save: %s, load shares %u\n", space_save_key().empty() ? "-" : space_save_key().c_str(), g_transfer.space_load_shares); // BUG-0941
     {
         unsigned checking = 0; // BUG-1170: guests kept in place whose 30 s species check still runs
         for (auto& [id, r] : g_remotes)
             checking += r.evo_check_until > 0;
-        SAY("evolve in place: kept %u, sent after all %u, saves %u, checking %u\n", tstats.evo_inplace, tstats.evo_fallback,
-            tstats.evo_saves, checking); // BUG-0508
+        SAY("evolve in place: kept %u, sent after all %u, saves %u, checking %u\n", g_transfer.evo_inplace, g_transfer.evo_fallback,
+            g_transfer.evo_saves, checking); // BUG-0508
     }
+    const uint32_t g_spend_owed_dropped = spend_owed_dropped_count();
+    const size_t g_strays_n = stray_count();
     SAY("away dna: solo_mode=%08X solo_dropped=%u owed_world=%08X owed_dropped=%u spend_owed_world=%08X spend_dropped=%u\n",
         g_wstate.solo_mode, g_wstate.solo_dropped, g_dna_owed_world, g_wstate.owed_dropped, g_dna_spend_owed_world,
-        spend_owed_dropped_count()); // BUG-0233, BUG-1506
-    SAY("strays: pending=%u removed=%u\n", (unsigned)stray_count(), pstats.strays_removed);
+        g_spend_owed_dropped); // BUG-0233, BUG-1506
+    SAY("strays: pending=%u removed=%u\n", (unsigned)g_strays_n, g_puppet_stats.strays_removed);
     SAY("labels: menu_up=%d window=%d hidden_frames=%u cinematic_frames=%u name_tags=%u\n", (int)menu_is_up(),
         (int)coop_ui::is_open(), g_diag_ui.menu_hidden, g_diag_ui.cine_hidden, g_diag_ui.tags_drawn);
     for (auto& p : g_sess.players()) // tests (BUG-0809): the datagrams sent to each peer so far
@@ -252,8 +254,8 @@ int c_status(void*, int, const char* const*, SkOut* out)
         // tests (BUG-1435): this guest has yet to load the world sent last; the waits so far (ended by its load / by a
         // timeout), the shares asked for it
         if (g_sess.role() == net::Role::Host)
-            SAY("load_wait %u %d loads=%u timeouts=%u shares=%u\n", id, r.load_wait ? 1 : 0, tstats.load_waits,
-                tstats.load_wait_timeouts, world::share_serial(id));
+            SAY("load_wait %u %d loads=%u timeouts=%u shares=%u\n", id, r.load_wait ? 1 : 0, g_transfer.load_waits,
+                g_transfer.load_wait_timeouts, world::share_serial(id));
     }
     return 0;
 }
@@ -1118,10 +1120,11 @@ int c_overlay(void*, int argc, const char* const* argv, SkOut* out)
         for (int i = 0; i < n; i++)
             on_remote_anim(ev);
         auto it = g_remotes.find(ev.id);
+        const auto& g_puppet_stats = puppet_stats();
         SAY("animrx: %d delivered to player %u (puppet %p, %s): played=%u not_creature=%u\n", n, ev.id,
             it != g_remotes.end() ? it->second.puppet : nullptr,
             it != g_remotes.end() && it->second.puppet_adapter ? it->second.puppet_adapter->name : "-",
-            puppet_stats().anims_played - played0, puppet_stats().anims_not_creature);
+            g_puppet_stats.anims_played - played0, g_puppet_stats.anims_not_creature);
         return 0;
     }
     if (argc > 2 && !strcmp(argv[1], "animsend")) { // tests: as if the avatar played animation <hex> (BUG-0091)
@@ -1155,11 +1158,11 @@ int c_team(void*, int argc, const char* const* argv, SkOut* out)
                 float w[3] = {p.x, p.y, p.z}, sc[2] = {0, 0};
                 int ok = H->world_to_screen(w, sc);
                 uint8_t* cr = (uint8_t*)r.puppet;
-                const auto& vs = vote_stats();
+                const auto& g_vote_stats = vote_stats();
                 SAY("point %d %d %d flags=%08X e84=%p guards=%u msg_guards=%u msg_other=%u", ok, (int)sc[0], (int)sc[1],
                     g_mode == modes::kCreature ? *(uint32_t*)(cr + 0xB58) : 0u,
-                    g_mode == modes::kCreature ? *(void**)(cr + 0xE84) : nullptr, vs.select_guards, vs.stage_msg_guards,
-                    vs.stage_msg_other);
+                    g_mode == modes::kCreature ? *(void**)(cr + 0xE84) : nullptr, g_vote_stats.select_guards, g_vote_stats.stage_msg_guards,
+                    g_vote_stats.stage_msg_other);
                 return 0;
             }
         SAY("no partner");
@@ -1285,11 +1288,11 @@ int c_framefix(void*, int argc, const char* const* argv, SkOut* out)
 {
     if (argc > 1)
         set_frame_fix(atoi(argv[1]) != 0);
-    const auto& ps = puppet_stats();
+    const auto& g_puppet_stats = puppet_stats();
     SAY("frame order fix %s: calls on a puppet the game no longer lists: anims dropped=%u made=%u, despawns "
         "dropped=%u made=%u; anims for a puppet that is no creature dropped=%u (BUG-0796)\n",
-        frame_fix_enabled() ? "on" : "off", ps.anims_dropped, ps.anims_unlisted, ps.despawns_dropped, ps.despawns_unlisted,
-        ps.anims_not_creature);
+        frame_fix_enabled() ? "on" : "off", g_puppet_stats.anims_dropped, g_puppet_stats.anims_unlisted,
+        g_puppet_stats.despawns_dropped, g_puppet_stats.despawns_unlisted, g_puppet_stats.anims_not_creature);
     return 0;
 }
 
@@ -1823,11 +1826,11 @@ void register_commands_core()
     H->command_add(M, "coop.cellgone", "coop.cellgone - tests (BUG-0271): cell reads refused once the game freed the cell pool",
                    [](void*, int, const char* const*, SkOut* out) {
                        const auto& c = modes::cell_gone_stats();
-                       const auto& ps = puppet_stats();
+                       const auto& g_puppet_stats = puppet_stats();
                        SAY("fix=1 checks=%u outside=%u pool_gone=%u refused=%u windows=%u frames_gone=%u local_refused=%u "
                            "puppet_refused=%u",
                            c.checks, c.outside, c.pool_gone, c.refused, c.windows, c.frames_gone,
-                           ps.local_refused, ps.puppet_refused);
+                           g_puppet_stats.local_refused, g_puppet_stats.puppet_refused);
                        return 0;
                    },
                    nullptr, SK_CMD_ANY_THREAD);
@@ -2343,9 +2346,10 @@ void register_commands_stages()
         [](void*, int argc, const char* const* argv, SkOut* out) -> int {
             if (argc > 1)
                 set_evo_save_test_off(!strcmp(argv[1], "nosave"));
-            const auto& ts = transfer_stats();
-            SAY("evokey: keys_set=%u done=%d watching=%d save_off=%d", ts.evo_keys_set, (int)ts.evo_key_done,
-                (int)(ts.evo_key_until > 0), (int)evo_save_test_off());
+            const auto& g_transfer = transfer_stats();
+            const bool g_evo_save_test_off = evo_save_test_off();
+            SAY("evokey: keys_set=%u done=%d watching=%d save_off=%d", g_transfer.evo_keys_set, (int)g_transfer.evo_key_done,
+                (int)(g_transfer.evo_key_until > 0), (int)g_evo_save_test_off);
             return 0;
         },
         nullptr, SK_CMD_MAIN_THREAD);
