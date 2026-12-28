@@ -553,6 +553,16 @@ static void test_rejoin_slot_pair()
 }
 
 // BUG-1288 (WP-S1 of 0.7.17): the host's table of guest leaders and the roles (squadron_logic.h)
+static void test_deferred_rescue()
+{
+    using namespace spacelogic;
+    CHECK(resolve_down_end(true, false, true, false) == DownAction::Repair);
+    CHECK(resolve_down_end(false, true, true, false) == DownAction::Destroy);
+    CHECK(resolve_down_end(false, true, true, true) == DownAction::Wait);
+    CHECK(resolve_down_end(false, false, true, false) == DownAction::Cancel);
+    CHECK(resolve_down_end(false, true, false, false) == DownAction::Cancel);
+}
+
 static void test_fleet_leads()
 {
     printf("fleet leaders (BUG-1288)\n");
@@ -1247,6 +1257,7 @@ int main()
     test_restore_window();
     test_rejoin_kept();
     test_rejoin_slot_pair();
+    test_deferred_rescue();
     test_fleet_leads();
     test_audit_0717();
     test_colonize_mission();

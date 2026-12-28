@@ -819,6 +819,18 @@ inline constexpr bool colony_op_succeeded(uint32_t msg, bool pre_alive, int pre_
     return false;
 }
 
+// Resolution of the disabled ship after the outside-frame queue and any modal UI delay.
+enum class DownAction { Cancel, Repair, Wait, Destroy };
+
+inline constexpr DownAction resolve_down_end(bool rescued, bool death_pending, bool connected, bool blocked)
+{
+    if (rescued)
+        return DownAction::Repair;
+    if (!death_pending || !connected)
+        return DownAction::Cancel;
+    return blocked ? DownAction::Wait : DownAction::Destroy;
+}
+
 // Space ship respawn softlock recovery (BUG-1618 / P0-16): cSPGameDataUFO::OnMessage (EP1 0x00C3B6C0)
 // ignores 0x67B2A95 whenever ufo+0x7F0 (kCinematic) == 0. When cin == 0, invoke ExitToSpace directly.
 enum class RespawnRecoveryAction : uint8_t {

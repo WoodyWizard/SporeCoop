@@ -179,7 +179,11 @@ static void run_deferred_down_end(void*)
         clear_down_invincible();
         return;
     }
-    if (g_down_end_rescued) {
+    using spacelogic::DownAction;
+    const bool blocked = !g_down_end_rescued && g_down_death_pending && connected() &&
+                         (cinematic_playing() || rescue_ui_blocked());
+    const auto action = spacelogic::resolve_down_end(g_down_end_rescued, g_down_death_pending, connected(), blocked);
+    if (action == DownAction::Repair) {
         g_down_death_pending = false;
         g_down_ship = {};
         g_invincible_owed = false;
@@ -188,12 +192,12 @@ static void run_deferred_down_end(void*)
             thiscall<void>(a_AddHealth, (uint8_t*)u + kCombat, F<float>(u, kMaxHp) * 0.5f);
         return;
     }
-    if (!g_down_death_pending || !connected()) {
+    if (action == DownAction::Cancel) {
         g_down_death_pending = false;
         clear_down_invincible();
         return;
     }
-    if (cinematic_playing() || rescue_ui_blocked()) {
+    if (action == DownAction::Wait) {
         // Pass 3 (SGA-28): Wait for both active cinematics and planner/comm/modal UI before a_Destroyed.
         g_down_death_pending = true;
         return;
