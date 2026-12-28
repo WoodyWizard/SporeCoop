@@ -326,4 +326,39 @@ private:
     uint64_t queue_logged_ = 0, relay_logged_ = 0, in_logged_ = 0;
 };
 
+constexpr size_t kWorldChunkBytes = 1000;
+
+// Count each file separately. The sender emits one chunk even for an empty file.
+template <class Files>
+bool send_world_offer(Session& s, uint8_t peer, uint32_t world_id, const std::string& planet,
+                      const Files& files, const char* update_notice)
+{
+    WorldOffer off;
+    off.world_id = world_id;
+    off.planet = planet;
+    off.file_count = (uint16_t)files.size();
+    size_t chunks = 0;
+    for (const auto& f : files) {
+        size_t n = f.data.size();
+        off.total_size += (uint32_t)n;
+        chunks += n ? 1 + (n - 1) / kWorldChunkBytes : 1;
+    }
+    // One full chunk per packet. Leave the live wrap guard in place for
+    // extra packets spent on retries and unrelated traffic.
+    auto* conn = s.conn_to(peer);
+    if (!conn)
+        return false;
+    if (!conn->peer_seq32 && chunks > Connection::kLegacyWorldPackets) {
+        Writer notice;
+        notice.str8(update_notice);
+        s.send_reliable_to(peer, MSG_NOTICE, notice);
+        if (s.cb.compat)
+            s.cb.compat(peer, update_notice, false);
+        return false;
+    }
+    Writer w;
+    off.write(w);
+    return s.send_reliable_to(peer, MSG_WORLD_OFFER, w);
+}
+
 } // namespace net

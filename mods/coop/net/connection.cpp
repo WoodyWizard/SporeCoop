@@ -166,8 +166,7 @@ bool Connection::legacy_exhausted() const
         return false;
     if (legacy_world_overflow_)
         return true;
-    // Leave three unused packet numbers for the session's REJECT.
-    return legacy_world_tx_ && local_seq_ - *legacy_world_tx_ > UINT16_MAX - 3 &&
+    return legacy_world_tx_ && local_seq_ - *legacy_world_tx_ >= kLegacyWorldPackets &&
            std::any_of(rel_out_.begin(), rel_out_.end(), [](const OutMsg& m) { return m.type == MSG_WORLD_CHUNK; });
 }
 

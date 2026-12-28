@@ -46,6 +46,7 @@
 #include "world_rx.h"
 #include "net/fixes.h"
 #include "net/utf8.h"
+#include "net/session.h"
 #include "sui.h"
 #include "fixes.h"
 #include "creations.h"
@@ -3296,16 +3297,9 @@ void tick(net::Session& s)
         if (o.done)
             continue;
         if (!o.header_sent) {
-            net::WorldOffer off;
-            off.world_id = o.world_id;
-            off.file_count = (uint16_t)o.files.size();
-            for (auto& f : o.files)
-                off.total_size += (uint32_t)f.data.size();
-            off.planet = o.planet;
-            net::Writer w;
-            off.write(w);
-            if (!s.send_reliable_to(o.peer, net::MSG_WORLD_OFFER, w)) {
-                release_out(o); // peer gone
+            if (!net::send_world_offer(s, o.peer, o.world_id, o.planet, o.files,
+                                       i18n::tr("This world is too large for the guest's version. Update SporeCoop on the guest's computer."))) {
+                release_out(o); // missing peer or incompatible transfer
                 continue;
             }
             g_world_offers_sent++;
@@ -3388,7 +3382,7 @@ void tick(net::Session& s)
             net::WorldChunk ch;
             ch.index = (uint16_t)o.fi;
             ch.offset = (uint32_t)o.off;
-            size_t n = std::min<size_t>(1000, f.data.size() - o.off);
+            size_t n = std::min<size_t>(net::kWorldChunkBytes, f.data.size() - o.off);
             ch.data.assign(f.data.begin() + o.off, f.data.begin() + o.off + n);
             net::Writer w;
             ch.write(w);

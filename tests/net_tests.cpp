@@ -43,6 +43,7 @@
 #include "squadron_logic.h"
 #include "wire/space_ufo.h"
 #include "recent_servers.h"
+#include "slotfs.h"
 #include "world_resume.h"
 
 using namespace net;
@@ -7010,7 +7011,7 @@ static void test_legacy_gameplay_wrap()
     CHECK(guest.conn_to(0) && !guest.conn_to(0)->pending_reliable());
 }
 
-struct LegacyWorldLink {
+struct WorldLink {
     FakeNet hnet, gnet;
     Session host, guest;
 
@@ -7028,15 +7029,17 @@ struct LegacyWorldLink {
         guest.update();
         route(gnet, hnet);
     }
-    LegacyWorldLink()
+    explicit WorldLink(bool seq32)
     {
         host.set_transport(&hnet);
         guest.set_transport(&gnet);
         host.clock = guest.clock = fake_ms;
         Hello h;
-        h.name = "Legacy";
-        h.caps = CAP_SPLIT | CAP_VERSION | CAP_FAMILIES;
-        h.version = "0.8.14";
+        h.name = "Guest";
+        if (!seq32) {
+            h.caps = CAP_SPLIT | CAP_VERSION | CAP_FAMILIES;
+            h.version = "0.8.14";
+        }
         h.families = guest.families;
         Writer hello;
         h.write(hello);
@@ -7046,15 +7049,15 @@ struct LegacyWorldLink {
         frame();
         frame();
         frame();
-        CHECK(host.conn_to(1) && !host.conn_to(1)->peer_seq32);
-        CHECK(guest.connected() && guest.conn_to(0) && !guest.conn_to(0)->peer_seq32);
+        CHECK(host.conn_to(1) && host.conn_to(1)->peer_seq32 == seq32);
+        CHECK(guest.connected() && guest.conn_to(0) && guest.conn_to(0)->peer_seq32 == seq32);
     }
 };
 
 static void test_legacy_reordered_world_offer()
 {
     for (bool reversed : {false, true}) {
-        LegacyWorldLink link;
+        WorldLink link(false);
         auto& host = link.host;
         auto& guest = link.guest;
         Writer offer, first, second;
@@ -7122,6 +7125,66 @@ static void test_legacy_buffered_chunk_wrap()
     CHECK(sender.build_packet(2000, pkt)); // offer retry and new chunk one full turn later
     CHECK(!receiver.on_packet(pkt.data(), pkt.size(), 2000, receive));
     CHECK(receiver.legacy_exhausted() && chunks == 1);
+}
+
+static void test_legacy_oversize_world()
+{
+    WorldLink link(false);
+    auto& host = link.host;
+    auto& guest = link.guest;
+    const char* update = "This world is too large for the guest's version. Update SporeCoop on the guest's computer.";
+    unsigned offers = 0, bytes = 0, warnings = 0, notices = 0;
+    host.cb.compat = [&](uint8_t peer, const std::string& text, bool refused) {
+        warnings += peer == 1 && !refused && text == update;
+    };
+    guest.cb.custom = [&](uint8_t type, uint8_t, Reader& r) {
+        if (type == MSG_NOTICE)
+            notices += r.str8() == update;
+        if (type == MSG_WORLD_OFFER)
+            ++offers;
+        if (type == MSG_WORLD_CHUNK) {
+            WorldChunk chunk;
+            CHECK(chunk.read(r));
+            bytes += chunk.data.size();
+        }
+    };
+    std::vector<slotfs::File> files(1);
+    files[0].rel = "World.spo";
+    constexpr uint32_t size = 66000000;
+    static_assert(size <= slotfs::kMaxWorldBytes);
+    files[0].data.resize(size);
+    if (send_world_offer(host, 1, 42, "World", files, update)) {
+        Writer file;
+        WorldFile{0, size, files[0].rel}.write(file);
+        host.send_reliable_to(1, MSG_WORLD_FILE, file);
+        for (unsigned off = 0; guest.connected() && off < size; off += kWorldChunkBytes) {
+            Writer chunk;
+            WorldChunk{0, off, std::vector<uint8_t>(kWorldChunkBytes)}.write(chunk);
+            host.send_reliable_to(1, MSG_WORLD_CHUNK, chunk);
+            link.frame();
+        }
+    }
+    link.frame();
+    printf("legacy 66 MB: offers=%u bytes=%u warnings=%u notices=%u connected=%d\n",
+           offers, bytes, warnings, notices, guest.connected());
+    CHECK(offers == 0 && bytes == 0 && warnings == 1 && notices == 1);
+    CHECK(guest.connected() && host.conn_to(1));
+
+    // The same save still goes to a peer with extended sequences.
+    WorldLink modern(true);
+    WorldOffer offered;
+    modern.guest.cb.custom = [&](uint8_t type, uint8_t, Reader& r) {
+        CHECK(type == MSG_WORLD_OFFER && offered.read(r));
+    };
+    CHECK(send_world_offer(modern.host, 1, 42, "World", files, update));
+    modern.frame();
+    CHECK(offered.total_size == size && offered.file_count == 1 && offered.world_id == 42);
+
+    // Refusal is scoped to this transfer. Same peer can still receive a smaller world.
+    files[0].data.resize(2000);
+    CHECK(send_world_offer(host, 1, 43, "Small", files, update));
+    link.frame();
+    CHECK(offers == 1 && notices == 1 && guest.connected());
 }
 
 static void test_legacy_world_wrap()
@@ -8227,6 +8290,7 @@ int main(int argc, char** argv)
         {"test_legacy_gameplay_wrap", test_legacy_gameplay_wrap},
         {"test_legacy_reordered_world_offer", test_legacy_reordered_world_offer},
         {"test_legacy_buffered_chunk_wrap", test_legacy_buffered_chunk_wrap},
+        {"test_legacy_oversize_world", test_legacy_oversize_world},
         {"test_legacy_world_wrap", test_legacy_world_wrap},
         {"test_world_packet_wrap", test_world_packet_wrap},
         {"test_seq_wrap_rtt_stability", test_seq_wrap_rtt_stability},

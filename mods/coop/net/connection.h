@@ -114,6 +114,8 @@ public:
     bool peer_seq32 = false;
     // Only an active world transfer spanning a full legacy packet turn risks
     // replaying an old chunk with both the same packet and reliable ids.
+    // Leave the last three sequence numbers for a final session REJECT.
+    static constexpr uint32_t kLegacyWorldPackets = (1u << 16) - 3;
     bool legacy_exhausted() const;
     unsigned ack_window() const { return peer_seq32 ? kAckWindow - 32 : kAckWindow; }
     // the largest reliable message that goes in one packet (no split needed)
