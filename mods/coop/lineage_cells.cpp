@@ -4,6 +4,7 @@
 #include "creations_internal.h"
 #include "i18n.h"
 #include "lineage_cells.h"
+#include "lifecycle.h"
 #include "lineage_cells_logic.h"
 #include "net/compat.h"
 #include "species_line_core.h"
@@ -30,6 +31,8 @@ struct Offered {          // one of this game's own old cells, packed
 };
 static std::vector<Offered> g_mine;         // ours (the host's own pool cells, or what a guest offers)
 static lineage::Registrations g_registrations;
+SESSION_STATE("lineage_cells.registrations", nullptr, [] { g_registrations.reset(); },
+              [] { return g_registrations.pending.size() + g_registrations.scheduled; });
 static bool g_offered_last;                 // we offered last round (a guest's withdrawal goes once)
 static std::set<uint32_t> g_sent_host;      // guest: shared keys sent to the host in this connection
 static std::map<uint32_t, std::pair<uint8_t, std::vector<uint8_t>>> g_store; // host: shared -> {owner, bundle}
@@ -459,6 +462,10 @@ std::string status()
              g_packed, g_refused, g_in, g_out, g_withdrawn, g_considered, g_picks, g_no_fit, g_old_peer_held, g_preloads,
              g_swaps_seen);
     std::string out = b;
+    for (uint32_t key : g_registered) {
+        snprintf(b, sizeof b, "registered %08X\n", key);
+        out += b;
+    }
     for (auto& c : g_pool) {
         snprintf(b, sizeof b, "pool %08X owner=%u diet=%d peers=%u\n", c.key, c.owner, (int)c.diet, (unsigned)c.got.size());
         out += b;
