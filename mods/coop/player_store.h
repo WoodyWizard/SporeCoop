@@ -872,7 +872,7 @@ struct StoreHost {
         Store prev_snapshot = cur;
         collect_fn();
         if (!write_sync_fn()) {
-            // BUG-2123: preserve coherent in-memory snapshot if write_now rejected an oversized (>8 MiB) encode.
+            // Preserve the last snapshot on either an oversized encode (BUG-2123) or a disk failure.
             cur = std::move(prev_snapshot);
             return false;
         }
@@ -915,8 +915,7 @@ struct StoreHost {
     bool write_sync(const std::string& encoded, WriteFn&& commit)
     {
         supersede_pending(cur.world);
-        commit(cur.world, encoded);
-        return true;
+        return commit(cur.world, encoded);
     }
 
     // Take a queued async write ONLY if it still matches the current open (world, serial, epoch).

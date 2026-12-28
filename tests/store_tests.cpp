@@ -824,6 +824,7 @@ static void test_slot_binding_bug2127()
                                                  true, ep);
             return std::make_pair(act, out);
         };
+        bool write_ok = true;
         auto do_save = [&](const std::string& resolved, const std::string& pname, uint32_t ep, double t) {
             return host.after_save(
                 resolved, pname, false, false, t, true,
@@ -845,6 +846,8 @@ static void test_slot_binding_bug2127()
                     if (host.prepare_write(false, disk.files.count(host.cur.world) != 0, 200, enc) ==
                         StoreHost::WritePrep::Ready) {
                         return host.write_sync(enc, [&](const std::string& w, const std::string& text) {
+                            if (!write_ok)
+                                return false;
                             disk.write(w, text);
                             host.writes++;
                             return true;
@@ -882,6 +885,19 @@ static void test_slot_binding_bug2127()
         CHECK(do_save(slot_a, "example.spo", 3u, 14.5));
         CHECK(do_save(slot_a, "example.spo", 3u, 15.0));
         CHECK(read_planet(disk, slot_a) == 111u && read_planet(disk, slot_b) == 222u);
+
+        // A failed replace must leave the last committed snapshot in memory and on disk.
+        std::string before, after;
+        CHECK(host.cur.encode_checked(before));
+        host.queue_pending(before);
+        kept.find(key)->value = {333u};
+        write_ok = false;
+        CHECK(!do_save(slot_a, "example.spo", 3u, 16.0));
+        CHECK(!host.pending.active && read_planet(disk, slot_a) == 111u);
+        CHECK(host.cur.encode_checked(after) && after == before);
+        write_ok = true;
+        CHECK(do_save(slot_a, "example.spo", 3u, 17.0));
+        CHECK(read_planet(disk, slot_a) == 333u && read_planet(disk, slot_b) == 222u);
     }
 
     // 2. Real slot switch WITHOUT epoch advance (reused anchor, emptied == false): SwitchedSlot clears old 111!
