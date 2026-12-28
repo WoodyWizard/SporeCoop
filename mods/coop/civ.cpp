@@ -1243,6 +1243,16 @@ void request_buy(void* city, int loco)
     send_cmd(w);
 }
 
+static civlogic::LocalCityGifts g_local_gifts;
+LIFECYCLE_STATE("civ.local_gifts", lifecycle::kSession | lifecycle::kWorld, nullptr,
+                [] { g_local_gifts = {}; }, [] { return g_local_gifts.pending.size(); });
+
+static bool guest_planner_allowed(void* city)
+{
+    return civ_rivals::active() ||
+           civlogic::planner_edit_allowed(owner_of_city(city), C.sess->my_id(), g_local_gifts.blocks(city));
+}
+
 // RolloverCivCity window (city menu): vehicle purchase and city planner buttons
 using UIMessage_t = int(SK_THISCALL*)(void*, void*, const uint8_t*);
 static UIMessage_t o_UIMessage;
@@ -1255,6 +1265,8 @@ static int SK_THISCALL h_UIMessage(void* self, void* win, const uint8_t* msg)
             g_ui_city = c0;
         if (loco >= 0 || id == kBtnPlanner) {
             void* city = F<void*>(self, 0xA8);
+            if (id == kBtnPlanner && g_local_gifts.blocks(city))
+                return 1;
             uint8_t owner = owner_of_city(city);
             if (owner != 0xFF && owner != kShared && owner != C.sess->my_id()) {
                 static void* s_last_city = nullptr;
@@ -1672,10 +1684,8 @@ static uintptr_t a_PlannerMoneyAddRet; // SporeCoop::CommunityEditor_Money_AddRe
 // again cost its price (0.7.16 hid it: the host built the house sent at AddBuilding). With civ.planner_closed the refund
 // of a building this planner added and has not sent goes through (the shared money brings it to the host); the sale of
 // a building the host has stays blocked. True for that AddMoney (and marks the building refunded).
-static bool planner_refund_ours(void* ret)
+static bool planner_refund_ours()
 {
-    if (!a_PlannerMoneyAddRet || (uintptr_t)ret != a_PlannerMoneyAddRet || !g_editor || !planner_city())
-        return false;
     void* hand = F<void*>(g_editor, kEdHand);
     for (PlannerOut& o : g_planner_out)
         if (hand && (uint8_t*)o.b + kVSpatial == hand && !o.refunded) {
@@ -1765,7 +1775,7 @@ static void planner_out_tick(double now)
         g_planner_snap = PlannerSnap{};
         bool city_ok = std::find(cities.begin(), cities.end(), snap.city) != cities.end();
         int ci = city_ok ? host_index_of_city(snap.city) : -1;
-        if (city_ok && ci >= 0) {
+        if (city_ok && ci >= 0 && guest_planner_allowed(snap.city)) {
             auto cur_blds = vec_of((uint8_t*)snap.city + kCityBuildings);
             auto cur_turrets = turrets_of(snap.city);
             civ_rivals_logic::PlannerSyncMsg msg;
@@ -1961,7 +1971,7 @@ static void planner_out_tick(double now)
         auto bl = (city_ok && o.city) ? vec_of((uint8_t*)o.city + kCityBuildings) : std::vector<void*>{};
         bool in = std::find(bl.begin(), bl.end(), o.b) != bl.end(); // (pointers only: a removed one may be freed)
         bool kept = civlogic::planner_kept(city_ok, in, in && game::noun_id(o.b) == o.noun);
-        if (kept) {
+        if (kept && guest_planner_allowed(o.city)) {
             net::Vec3 pos{};
             game::object_position(o.b, pos);
             send_build_cmd(o.city, o.noun, pos, o.price);
@@ -2281,15 +2291,12 @@ static void SK_THISCALL h_AddMoney(void* civ, float amount, int difficulty)
         // civ_wallet syncs it in Together mode; kCmdPlannerSync settles net_spend authoritatively on host in Rivals).
         // BUG-1663: during City Planner vehicle drag-sell (0x00D11730), suppress local vehicle refund because
         // Host authoritatively refunds via kCmdSellVehicle; allowing local AddMoney would double-refund or skew net_spend.
-        if (g_in_planner_vehicle_drop) {
-            g_n.income_blocked++;
-            return;
-        }
-        bool ours_refund = g_fix_planner_closed && planner_refund_ours((void*)ret);
-        bool sync_planner_refund = (civ_rivals::active() || g_fix_planner_sync) && a_PlannerMoneyAddRet &&
-                                   ret == a_PlannerMoneyAddRet && planner_city() != nullptr;
-        if (!sync_planner_refund &&
-            !civlogic::planner_refund_passes(g_fix_planner_closed, ret == a_PlannerMoneyAddRet, ours_refund)) {
+        // Shared money observes AddMoney before the host can reject a late Planner sync.
+        void* city = a_PlannerMoneyAddRet && ret == a_PlannerMoneyAddRet ? planner_city() : nullptr;
+        bool eligible = !g_in_planner_vehicle_drop && city && guest_planner_allowed(city);
+        bool ours_refund = eligible && g_fix_planner_closed && planner_refund_ours();
+        bool sync_planner_refund = civ_rivals::active() || g_fix_planner_sync;
+        if (!civlogic::planner_refund_passes(g_fix_planner_closed, eligible, ours_refund, sync_planner_refund)) {
             g_n.income_blocked++;
             return;
         }
@@ -4915,6 +4922,10 @@ void tick(double now)
     }
     civ_rivals::tick(now); // WP-R5 (BUG-1549): nation takeover, perspective swap, NPC rels & stage end
     prune_gone();
+    if (!g_local_gifts.pending.empty()) {
+        bool held = is_host() ? civlogic::city_order_waiting(g_held.q) : host_busy::host_stands() || local_play();
+        g_local_gifts.update(now, C.sess->my_id(), held, owner_of_city);
+    }
     species_tick(now); // WP-C1 (BUG-1273)
     g_cmd_world = modes::current_world();
     // BUG-0693 / BUG-1690 / BUG-1804: commands that came while away or while Host City Planner paused Civ run once settled
@@ -5809,7 +5820,7 @@ static void host_apply_planner_sync(uint8_t from, void* city, const civ_rivals_l
         g_city_owner[city] = from;
     uint8_t co = city ? owner_of_city(city) : 0xFF;
 
-    if (!city || (co != from && co != kShared) || host_city_transfer_pending(city)) {
+    if (!city || !civlogic::planner_edit_allowed(co, from, host_city_transfer_pending(city))) {
         if (riv)
             civ_rivals::host_broadcast_assign_now();
         // BUG-1724: never refund invalid city indices or unowned cities from wire-supplied prices.
@@ -7366,34 +7377,27 @@ std::vector<syncdbg::Entry> sync_entries()
     return v;
 }
 
-// BUG-2073: when inside City Planner, F9 targets the edited city (if owned by me) rather than
-// off-screen selected map vehicles; outside City Planner, selected own vehicles take priority, else g_ui_city.
+// Spore keeps map vehicles selected behind the Planner. F9 must ignore them until it closes.
 static void own_selection(std::vector<uint16_t>& vehicles, int& city)
 {
     uint8_t me = C.sess->my_id();
     city = -1;
-    if (void* pc = planner_city()) {
-        bool pc_mine = (owner_of_city(pc) == me);
-        int pc_idx = pc_mine ? host_index_of_city(pc) : -1;
-        civlogic::GivePick pick = civlogic::choose_give_target(true, pc_mine, pc_idx, false, false, -1);
-        if (pick.kind == civlogic::GiveKind::City)
-            city = pick.city_idx;
-        return;
-    }
+    bool editing = planner_city() != nullptr;
     game::LiveScope live; // (BUG-1053: one walk)
-    if (C.sess->role() == net::Role::Host) {
+    if (!editing && C.sess->role() == net::Role::Host) {
         hv_each([&](const HvRef& x) {
             if (x.h->owner == me && (!g_cmd_listed_fix || hv_alive_quiet(x)) && F<uint8_t>(x.v, kVSelected))
                 vehicles.push_back(x.id);
         });
-    } else
+    } else if (!editing)
         gv_each([&](const GvRef& x) {
             if (x.v && x.g->owner == me && (g_cmd_listed_fix ? gv_ok(x) : true) && F<uint8_t>(x.v, kVSelected)) // (BUG-1053)
                 vehicles.push_back(x.id);
         });
-    bool ui_mine = (g_ui_city && owner_of_city(g_ui_city) == me);
+    // The guest's closing diff must be sent before a gift, even on the close frame.
+    bool ui_mine = g_ui_city && g_ui_city != g_planner_snap.city && owner_of_city(g_ui_city) == me;
     int ui_idx = ui_mine ? host_index_of_city(g_ui_city) : -1;
-    civlogic::GivePick pick = civlogic::choose_give_target(false, false, -1, !vehicles.empty(), ui_mine, ui_idx);
+    civlogic::GivePick pick = civlogic::choose_give_target(editing, !vehicles.empty(), ui_mine, ui_idx);
     if (pick.kind == civlogic::GiveKind::City)
         city = pick.city_idx;
 }
@@ -7424,6 +7428,10 @@ int give_selected(uint8_t to)
     w.u8(v.empty() ? 1 : 0);
     w.u8(to);
     if (v.empty()) {
+        auto ref = game::live_ref(g_ui_city, kCityNoun);
+        if (!ref)
+            return 0;
+        g_local_gifts.pending[ref.p] = {ref, H->time_seconds()};
         w.u8(1);
         w.u16((uint16_t)city);
     } else {

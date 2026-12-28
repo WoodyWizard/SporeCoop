@@ -42,6 +42,39 @@ inline bool city_gift(const uint8_t* p, size_t n)
     return n >= 2 && p[0] == kCmdGive && p[1] != 0;
 }
 
+// MSG_CIV_STATE keeps reporting the old owner while the host holds the gift.
+// Give the host time to drain the queue and send a fresh snapshot after a Planner visit.
+struct LocalCityGifts {
+    struct Gift {
+        game::LiveRef city;
+        double sent;
+    };
+    std::map<void*, Gift> pending;
+    double last_held = 0;
+
+    void update(double now, uint8_t me, bool held, auto owner)
+    {
+        if (held)
+            last_held = now;
+        std::erase_if(pending, [&](const auto& p) {
+            const double sent = p.second.sent;
+            return owner(p.first) != me || now - std::max(sent, last_held) > 10.0 ||
+                   now - sent > net::HeldCommands::kMaxAge + net::HeldCommands::kSettle;
+        });
+    }
+
+    bool blocks(void* city) const
+    {
+        auto it = pending.find(city);
+        return it != pending.end() && game::alive(it->second.city);
+    }
+};
+
+inline bool planner_edit_allowed(uint8_t owner, uint8_t player, bool transfer_pending)
+{
+    return (owner == player || owner == kShared) && !transfer_pending;
+}
+
 inline auto held_for_player(uint8_t id)
 {
     return [id](const net::HeldCommands::Cmd& c) {
@@ -248,12 +281,10 @@ inline bool planner_kept(bool city_listed, bool in_buildings, bool same_noun)
 {
     return city_listed && in_buildings && same_noun;
 }
-// BUG-1532: the planner sells a building dropped off its offered plots back (the refund through its money object); a
-// guest's Civ income block dropped that refund, so a building taken away again cost its price. With civ.planner_closed
-// the refund passes for a building this planner added and has not sent (not for one of the city: the host has that)
-inline bool planner_refund_passes(bool fix, bool refund_site, bool ours_unsent)
+// BUG-1532 / BUG-1581: both atomic sales and unsent palette returns require an editable Planner city.
+inline bool planner_refund_passes(bool fix, bool eligible, bool ours_unsent, bool sync = false)
 {
-    return fix && refund_site && ours_unsent;
+    return eligible && (sync || (fix && ours_unsent));
 }
 // BUG-1418 (audit CIV-6): the claim a city of the player civilization gets at the host's refresh. has_old/old: its claim
 // now; old_absent: that claim's player is not here; owner_key: the key of its owner in the owner table ("" none, not a
@@ -1198,22 +1229,17 @@ inline bool guest_planet_won_transition(bool inited, bool prev_owned, bool cur_o
     return inited && !prev_owned && cur_owned && !already_shown;
 }
 
-// BUG-2073: When City Planner is open, F9 ownership targets the edited city (if owned by me),
-// never off-screen map vehicles (Spore leaves kVSelected set on vehicles while Planner is open).
+// F9 cannot give away a city mid-edit or fall through to off-screen selected vehicles.
 enum class GiveKind : uint8_t { None = 0, Vehicles = 1, City = 2 };
 struct GivePick {
     GiveKind kind = GiveKind::None;
     int city_idx = -1;
 };
 
-inline GivePick choose_give_target(bool planner_open, bool planner_city_mine, int planner_city_idx,
-                                   bool has_selected_vehicles, bool ui_city_mine, int ui_city_idx)
+inline GivePick choose_give_target(bool planner_open, bool has_selected_vehicles, bool ui_city_mine, int ui_city_idx)
 {
-    if (planner_open) {
-        if (planner_city_mine && planner_city_idx >= 0)
-            return {GiveKind::City, planner_city_idx};
+    if (planner_open)
         return {GiveKind::None, -1};
-    }
     if (has_selected_vehicles)
         return {GiveKind::Vehicles, -1};
     if (ui_city_mine && ui_city_idx >= 0)

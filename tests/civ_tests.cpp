@@ -1083,6 +1083,7 @@ static void test_gift_before_building_sale(bool planner)
     if (planner) {
         PlannerSyncMsg msg;
         msg.ci = 3;
+        msg.net_spend = -400.f;
         msg.removed.push_back({0x018EB106, {1, 2, 3}, 800.f});
         write_planner_sync(sell, msg);
     } else
@@ -1093,10 +1094,16 @@ static void test_gift_before_building_sale(bool planner)
     for (bool gift_first : {false, true}) {
         busy_model::HeldPump held;
         CityOrders orders;
+        LocalCityGifts gifts;
         void* ticket = nullptr;
         uint8_t owner = guest;
         bool building = true;
-        float refund = 0;
+        double treasury = 1000;
+        auto give = [&](double now) {
+            gifts.pending[&city] = {current, now};
+            CHECK(held.hold(row, guest, gift, sizeof gift, 11, now));
+        };
+        auto update = [&](double now) { gifts.update(now, guest, !held.q.q.empty(), [&](void*) { return owner; }); };
         auto dispatch = [&](const net::HeldCommands::Cmd& c) {
             net::Reader r(c.bytes.data(), c.bytes.size());
             if (r.u8() == kCmdGive) {
@@ -1107,27 +1114,43 @@ static void test_gift_before_building_sale(bool planner)
             if (planner) {
                 PlannerSyncMsg msg;
                 CHECK(read_planner_sync(r, msg) && msg.ci == 3 && msg.removed.size() == 1 &&
-                      msg.removed[0].noun == 0x018EB106);
+                      msg.removed[0].noun == 0x018EB106 && msg.net_spend == -400.f);
+                if (planner_edit_allowed(owner, c.from, orders.transfer_pending(&city, 7)))
+                    building = false; // Together already reports the refund separately through MSG_RES_ADD.
             } else {
                 PieActionMsg msg;
                 CHECK(read_pie_action(r, msg) && msg.op == PieOp::SellBuilding && msg.ci == 3 &&
                       catalog_max_building_cost(msg.noun) >= 800.f);
-            }
-            if (owner == c.from && !orders.transfer_pending(&city, 7)) {
-                building = false;
-                refund = building_sell_refund(800.f, false, 0.5f);
+                if (owner == c.from && !orders.transfer_pending(&city, 7)) {
+                    building = false;
+                    treasury += building_sell_refund(800.f, false, 0.5f);
+                }
             }
         };
-        // The unpaused host is editing another city. Replay both clicks before the outside-frame pump.
+        // The unpaused host is editing another city. Its snapshots still show the original owner.
         if (gift_first)
-            CHECK(held.hold(row, guest, gift, sizeof gift, 11, 1.0));
-        // Closing the guest Planner while Host edits another city normally applies the sync immediately.
+            give(1.0);
+        update(1.1);
+        if (planner) {
+            // Guest sells while the host edits another city. The ledger can reach the host before any sync.
+            net::SharedLedger ledger;
+            double synced = treasury;
+            double local = synced;
+            const bool can_edit = planner_edit_allowed(owner, guest, gifts.blocks(&city));
+            CHECK(can_edit == !gift_first); // same gate on local Planner close
+            if (planner_refund_passes(true, can_edit, false, true))
+                local += building_sell_refund(800.f, false, 0.5f);
+            ledger.fold(local, synced);
+            treasury = net::shared_add(treasury, ledger.pending, true);
+            CHECK(treasury == (gift_first ? 1000 : 1400));
+        }
+        // Also inject a late sync after the gift to exercise the host guard independently.
         if (!planner || (city_order(sell.data.data(), sell.size()) && city_order_waiting(held.q)))
             CHECK(held.hold(row, guest, sell.data.data(), sell.size(), 11, 1.1));
         else
             dispatch({guest, 11, 1.1, sell.data});
         if (!gift_first)
-            CHECK(held.hold(row, guest, gift, sizeof gift, 11, 1.2));
+            give(1.2);
         held.tick(row, false, 11, 2, dispatch);
         CHECK(!ticket && building == (!planner || gift_first));
         for (int t = 3; t <= 7; ++t)
@@ -1135,18 +1158,34 @@ static void test_gift_before_building_sale(bool planner)
         CHECK(held.q.run == (planner && !gift_first ? 1u : 2u) && ticket && owner == guest);
         int other_city;
         CHECK(!orders.transfer_pending(&other_city, 7) && !orders.transfer_pending(&city, 8));
+        CHECK(gifts.blocks(&city) && !gifts.blocks(&other_city));
         ++current.serial;
         CHECK(!orders.transfer_pending(&city, 7)); // same address, different city
+        CHECK(!gifts.blocks(&city));
         --current.serial;
         auto order = orders.take(ticket, 7);
         if (order.city && order.allowed(owner))
             owner = order.arg;
         CHECK(owner == recipient);
+        update(8);
+        CHECK(gifts.pending.empty() && !planner_edit_allowed(owner, guest, false));
         if (gift_first)
-            CHECK(building && refund == 0);
+            CHECK(building && treasury == 1000);
         else
-            CHECK(!building && refund == 400);
+            CHECK(!building && treasury == 1400);
     }
+    LocalCityGifts dropped;
+    dropped.pending[&city] = {current, 0};
+    auto unchanged = [](void*) { return guest; };
+    dropped.update(30, guest, true, unchanged);
+    dropped.update(30 + net::HeldCommands::kSettle, guest, false, unchanged);
+    CHECK(dropped.blocks(&city)); // a long host Planner visit followed by the settle window
+    dropped.update(41, guest, false, unchanged);
+    CHECK(dropped.pending.empty() && planner_edit_allowed(guest, guest, false));
+    dropped.pending[&city] = {current, 50};
+    dropped.update(50 + net::HeldCommands::kMaxAge + 5, guest, true, unchanged);
+    CHECK(dropped.pending.empty()); // even a stale busy state cannot keep a gift forever
+    CHECK(planner_edit_allowed(kShared, guest, false));
     CHECK(city_order(sell.data.data(), sell.size())); // also hold a live sale during post-Planner settle
 }
 
@@ -1911,19 +1950,17 @@ int main()
         CHECK(!guest_planet_won_transition(true, false, true, true));   // already shown once
         CHECK(!guest_planet_won_transition(true, false, false, false)); // still not owned
 
-        // BUG-2073: F9 give target prioritizes open City Planner city over off-screen selected vehicles
+        // F9 must neither give away the edited city nor fall through to hidden vehicles.
         {
-            GivePick p = choose_give_target(true, true, 2, true, true, 0);
-            CHECK(p.kind == GiveKind::City && p.city_idx == 2); // planner own city wins over selected vehicles
-            p = choose_give_target(true, false, -1, true, true, 0);
-            CHECK(p.kind == GiveKind::None && p.city_idx == -1); // planner open on shared/foreign city hides map vehicles
-            p = choose_give_target(true, true, -1, true, false, -1);
-            CHECK(p.kind == GiveKind::None && p.city_idx == -1); // invalid planner city index
-            p = choose_give_target(false, false, -1, true, true, 1);
+            GivePick p = choose_give_target(true, false, true, 3);
+            CHECK(p.kind == GiveKind::None && p.city_idx == -1);
+            p = choose_give_target(true, true, true, 3);
+            CHECK(p.kind == GiveKind::None && p.city_idx == -1);
+            p = choose_give_target(false, true, true, 1);
             CHECK(p.kind == GiveKind::Vehicles && p.city_idx == -1); // outside planner, vehicles take priority
-            p = choose_give_target(false, false, -1, false, true, 3);
+            p = choose_give_target(false, false, true, 3);
             CHECK(p.kind == GiveKind::City && p.city_idx == 3); // outside planner, no vehicles -> ui_city
-            p = choose_give_target(false, false, -1, false, false, 3);
+            p = choose_give_target(false, false, false, 3);
             CHECK(p.kind == GiveKind::None && p.city_idx == -1); // outside planner, foreign ui_city
         }
 
