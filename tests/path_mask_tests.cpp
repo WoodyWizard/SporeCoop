@@ -119,6 +119,17 @@ static void test_report_ini()
                              "server_mode=manual\nlast_address=example.invalid";
     CHECK(sk::redact_ini(text) == " Password =(hidden in reports)\n[recent]\r\nSeRVer7=(hidden in reports)\n"
                                  "server_mode=manual\nlast_address=(hidden in reports)\n");
+
+    // A bare CR must not hide the next key from the filter.
+    CHECK(sk::redact_ini("[recent]\rserver0=example.invalid\rpassword=sample\r") ==
+          "[recent]\rserver0=(hidden in reports)\npassword=(hidden in reports)\n");
+    // A UTF-16 tail without its BOM (or any other undecodable binary input) must not be shared.
+    std::string undecoded;
+    for (char c : std::string("server0=example.invalid\r\n")) {
+        undecoded += c;
+        undecoded += '\0';
+    }
+    CHECK(sk::redact_ini(undecoded).empty());
 }
 
 int main(int argc, char** argv)

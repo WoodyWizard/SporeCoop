@@ -4,6 +4,7 @@
 #include <windows.h>
 
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <vector>
@@ -74,24 +75,22 @@ static bool ascii(const std::string& s)
     return true;
 }
 
-static bool read_all(const std::wstring& path, std::string& out)
+bool read_all(const std::wstring& path, std::string& out, size_t cap)
 {
     HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                            OPEN_EXISTING, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE)
         return false;
+    std::unique_ptr<void, decltype(&CloseHandle)> close(f, CloseHandle);
     LARGE_INTEGER sz{};
-    GetFileSizeEx(f, &sz);
-    if (sz.QuadPart > (1 << 20)) { // not a settings file: leave it alone
-        CloseHandle(f);
+    if (!GetFileSizeEx(f, &sz) || sz.QuadPart < 0 || (uint64_t)sz.QuadPart > cap || sz.QuadPart > (1 << 20))
         return false;
-    }
-    out.resize((size_t)sz.QuadPart);
+    std::string data((size_t)sz.QuadPart, '\0');
     DWORD got = 0;
-    BOOL ok = out.empty() || ReadFile(f, &out[0], (DWORD)out.size(), &got, nullptr);
-    out.resize(got);
-    CloseHandle(f);
-    return ok != FALSE;
+    if (!data.empty() && (!ReadFile(f, data.data(), (DWORD)data.size(), &got, nullptr) || got != data.size()))
+        return false;
+    out.swap(data);
+    return true;
 }
 
 static std::mutex g_mu;

@@ -7,6 +7,9 @@ namespace sk {
 
 inline std::string redact_ini(std::string s)
 {
+    // Binary or undecoded UTF-16 cannot be filtered reliably.
+    if (s.find('\0') != std::string::npos)
+        return {};
     std::string out;
     // BUG-1791 (CORE-12): strip leading UTF-8 BOM on line 1 so key matching works on BOM-prefixed INI files
     if (s.size() >= 3 && (unsigned char)s[0] == 0xEF && (unsigned char)s[1] == 0xBB && (unsigned char)s[2] == 0xBF)
@@ -37,7 +40,9 @@ inline std::string redact_ini(std::string s)
     };
     size_t i = 0;
     while (i < s.size()) {
-        size_t e = s.find('\n', i);
+        size_t e = s.find_first_of("\r\n", i);
+        if (e != std::string::npos && s[e] == '\r' && e + 1 < s.size() && s[e + 1] == '\n')
+            e++;
         std::string line = s.substr(i, e == std::string::npos ? std::string::npos : e - i + 1);
         size_t eq = line.find('=');
         if (eq != std::string::npos && should_redact_key(line.substr(0, eq)))

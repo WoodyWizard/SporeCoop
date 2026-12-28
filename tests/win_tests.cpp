@@ -785,6 +785,12 @@ static void test_ini_unicode()
     CHECK(skini::write_str(m, "coop", "name", name));
     CHECK(skini::read_str(m, "coop", "name", "") == name);
 
+    // Settings in a report must fit the remaining budget in full, including any encoding marker.
+    std::string raw;
+    const std::string source = get(f);
+    CHECK(!source.empty() && !skini::read_all(f, raw, source.size() - 1) && raw.empty());
+    CHECK(skini::read_all(f, raw, source.size()) && raw == source);
+
     // BUG-0244: the coop.ini every upgrading player has, written by 0.7.2.x through the profile API in
     // the ANSI codepage ("J\xF6rg" in cp1252): read as CP_ACP (it is not UTF-8) and converted once
     UINT acp = GetACP();

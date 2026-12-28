@@ -29,6 +29,9 @@ std::string read_str(const std::wstring& file, const char* section, const char* 
 int read_int(const std::wstring& file, const char* section, const char* key, int def);
 bool write_str(const std::wstring& file, const char* section, const char* key, const char* value);
 
+// A complete, bounded file only. A tail may start inside a private value or omit the encoding marker.
+bool read_all(const std::wstring& file, std::string& out, size_t cap = 1u << 20);
+
 // the text of an ini file as UTF-8 (a UTF-16 file converted; others as they are): report archives
 std::string to_utf8_text(const std::string& bytes);
 

@@ -882,20 +882,19 @@ std::string diag_write_bundle_with(const char* reason, const std::string& existi
         }
         size_t cap = core_ini ? (1u << 20) : std::min<size_t>(1u << 20, kBundleMax - total);
         try {
-            std::vector<uint8_t> d;
-            if (read_file_tail(mods + L"\\" + f, cap, d)) {
-                std::string text = skini::to_utf8_text(std::string(d.begin(), d.end()));
-                std::string clean = mask_paths(redact_ini(std::move(text)));
-                std::vector<uint8_t> red(clean.begin(), clean.end());
-                d.clear();
-                d.shrink_to_fit();
-                if (!core_ini && red.size() > kBundleMax - total) {
-                    left_out.push_back(entry_name);
-                    continue;
-                }
-                total += red.size();
-                z.push_back({entry_name, std::move(red)});
+            // A log tail is useful, but a settings tail could start in the middle of a private value.
+            std::string raw;
+            if (!skini::read_all(mods + L"\\" + f, raw, cap)) {
+                left_out.push_back(entry_name);
+                continue;
             }
+            std::string clean = mask_paths(redact_ini(skini::to_utf8_text(raw)));
+            if ((!raw.empty() && clean.empty()) || (!core_ini && clean.size() > kBundleMax - total)) {
+                left_out.push_back(entry_name);
+                continue;
+            }
+            total += clean.size();
+            z.push_back({entry_name, std::vector<uint8_t>(clean.begin(), clean.end())});
         } catch (const std::bad_alloc&) {
             left_out.push_back(entry_name);
         }
@@ -903,7 +902,7 @@ std::string diag_write_bundle_with(const char* reason, const std::string& existi
     for (auto& f : newest(files_in(dir + L"\\previous", L"*.log"), 6))
         add(dir + L"\\previous\\" + f, "previous/" + narrow(f), kLogCap, true);
     if (!left_out.empty()) {
-        std::string s = "Left out (the archive would be over 24 MB):\n";
+        std::string s = "Left out (size limit, unavailable or unreadable):\n";
         for (auto& n : left_out)
             s += "  " + n + "\n";
         z.push_back({"LEFT_OUT.txt", std::vector<uint8_t>(s.begin(), s.end())});
