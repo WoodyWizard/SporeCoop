@@ -79,6 +79,16 @@ static void test_journal_and_late_join()
     hj.start_run(mission, 0x101u, 0);
     CHECK(hj.active() && hj.run_id == 0x101u && hj.next_seq == 0 && hj.current_act == 0);
 
+    // A party wipe received before the frame tick queues ApplyOutcome while the native game is still playing.
+    HostJournal wipe;
+    wipe.start_run(mission, 0x102u, 1);
+    CHECK(wipe.commit_outcome(6));
+    CHECK(!wipe.needs_restart(1, 3, true));
+    CHECK(wipe.needs_restart(0, 3, true)); // native act rewind is still a restart
+    CHECK(!wipe.needs_restart(1, 6));
+    CHECK(wipe.needs_restart(1, 3, false)); // fresh play after failure has been applied
+    CHECK(wipe.outcome == 6 && wipe.entries.back().outcome_state == 6);
+
     // Goal credit in act 0, slot 0 (1/2, then duplicate ignored, then 2/2)
     wire::adventure::GoalData g0{0, 0, 2, 7, 0, 2, 0, 1};
     const JournalEntry* e1 = hj.commit_goal(g0);

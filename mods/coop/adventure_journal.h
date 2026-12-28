@@ -89,10 +89,11 @@ struct HostJournal {
 
     bool active() const { return run_id != 0; }
 
-    bool needs_restart(int32_t act, int32_t state) const
+    bool needs_restart(int32_t act, int32_t state, bool outcome_queued = false) const
     {
+        // A party failure can seal the journal one frame before native SetState runs.
         return active() && state >= 0 && state <= 3 &&
-               (outcome != 0 || (act >= 0 && (uint32_t)act < current_act));
+               ((outcome != 0 && !outcome_queued) || (act >= 0 && (uint32_t)act < current_act));
     }
 
     // Records a goal credit; returns pointer to new entry or nullptr if duplicate/already satisfied/sealed.

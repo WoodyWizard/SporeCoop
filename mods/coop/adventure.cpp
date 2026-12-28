@@ -1926,7 +1926,11 @@ static void host_ensure_run(void* pm, int32_t act, int32_t state)
     wire::Key3 m = current_mission();
     if (!m.v[0] && !m.v[1] && !m.v[2])
         return;
-    bool restarted = g_host_journal.needs_restart(act, state);
+    const bool outcome_queued = g_host_journal.outcome != 0 &&
+        std::any_of(g_adv_jobs.begin(), g_adv_jobs.end(), [](const AdvNativeJob& job) {
+            return job.kind == AdvJobKind::ApplyOutcome && job.run_id == g_host_journal.run_id;
+        });
+    bool restarted = g_host_journal.needs_restart(act, state, outcome_queued);
     if (!g_host_journal.active() || g_host_journal.mission != m || g_last_playmode != pm || restarted) {
         host_start_fresh_run(pm, act, state, restarted ? "ensure_run reset" : "initial");
         if (restarted)
