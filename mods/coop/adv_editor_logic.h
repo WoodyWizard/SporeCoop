@@ -1245,7 +1245,7 @@ inline bool should_intercept_exit_test_play(bool editor_full_fix, uint8_t enteri
 
 // ---------------------------------------------------------------- Per-Player Undo/Redo & Host Authority
 
-// Preserves marker act assignments, current_act, and optional pre-delete cScenarioResource blob
+// Preserves marker act assignments, current_act, and pre-delete cScenarioResource blob
 // so Undoing OP_DELETE_ACT restores act metadata, goals, and marker act bindings losslessly (BUG-1816 GD-50).
 struct DeletedActSnapshot {
     bool valid = false;
@@ -1253,7 +1253,6 @@ struct DeletedActSnapshot {
     uint8_t prev_current_act = 0;
     std::vector<std::pair<uint32_t, uint8_t>> marker_acts;
     std::vector<uint8_t> resource_blob;
-    uint32_t resource_generation = 0;
 };
 
 struct GestureEntry {
@@ -1264,6 +1263,8 @@ struct GestureEntry {
     DeletedActSnapshot deleted_act;
     uint32_t layout_before = 0;
     uint32_t layout_after = 0;
+    uint32_t resource_generation = 0;
+    std::pair<size_t, uint32_t> resource_after{}; // serialized byte count and CRC after a structural edit
 };
 
 struct PlayerHistory {
@@ -1412,17 +1413,39 @@ struct HostEditor {
         return out;
     }
 
+    void remember_act_resource(size_t size, uint32_t crc)
+    {
+        auto it = history.find(leader_id);
+        if (it == history.end() || it->second.undo.empty())
+            return;
+        auto& g = it->second.undo.back();
+        if (g.layout_before != g.layout_after && g.layout_after == state.rev)
+            g.resource_after = {size, crc};
+    }
+
     // Bumps rev out-of-band (e.g. after full cScenarioResource blob reload) and clears op_log so
     // ops_since never returns non-contiguous deltas across the reload boundary (BUG-1790).
     // Replaying our own deleted-act snapshot is reversible. Only independent
     // resource edits invalidate snapshots held by the shared history.
-    void bump_rev_snapshot_only(bool resource_edit = true)
+    void bump_rev_snapshot_only(bool resource_edit = true, std::pair<size_t, uint32_t> restored = {})
     {
         if (!active())
             return;
         state.rev++;
-        if (resource_edit)
-            resource_generation++;
+        if (resource_edit) {
+            resource_generation = state.rev;
+            // A native Undo/Redo may have restored the exact resource left by our
+            // last structural edit. The network revision still advances normally.
+            auto it = history.find(leader_id);
+            if (restored.first && it != history.end()) {
+                for (const auto& g : it->second.undo) {
+                    if (g.layout_after == act_layout && g.resource_after == restored) {
+                        resource_generation = g.resource_generation;
+                        break;
+                    }
+                }
+            }
+        }
         op_log.clear();
         op_extra_log.clear();
     }
@@ -1441,7 +1464,7 @@ struct HostEditor {
         if (!active() || state.session_id != session_id || state.rev != rev || !undo_restores_resource())
             return false;
         const auto& g = history.at(leader_id).undo.back();
-        return act_layout == g.layout_after && resource_generation == g.deleted_act.resource_generation;
+        return act_layout == g.layout_after && resource_generation == g.resource_generation;
     }
 
     bool is_stale_resource_blob(uint8_t actor_id, uint8_t local_id, bool has_base_rev, uint32_t base_rev) const
@@ -1529,7 +1552,7 @@ struct HostEditor {
 
     // Validates and applies `req` on behalf of `actor`. Handles normal ops and per-player OP_UNDO/OP_REDO.
     // BUG-1816 (GD-50): Restricts OP_DELETE_ACT & OP_SET_CAPTAIN to `leader_id` and preserves deleted-act
-    // metadata + optional pre-delete cScenarioResource blob for lossless Undo.
+    // metadata + pre-delete cScenarioResource blob for lossless Undo.
     bool apply_op(uint8_t actor, uint32_t client_op_id, const wire::adv_editor::OpData& req, double now,
                   wire::adv_editor::OpApplied& out_applied, wire::adv_editor::OpReject& out_reject,
                   const std::vector<uint8_t>* pre_delete_blob = nullptr,
@@ -1665,19 +1688,18 @@ struct HostEditor {
             break;
         }
         case OP_DELETE_ACT: {
-            if (actor != leader_id || state.num_acts <= 1 || req.act >= state.num_acts) {
+            if (actor != leader_id || state.num_acts <= 1 || req.act >= state.num_acts ||
+                !pre_delete_blob || pre_delete_blob->empty()) {
                 out_reject.reason = REJECT_INVALID;
                 return false;
             }
             del_snap.valid = true;
-            del_snap.resource_generation = resource_generation;
             del_snap.act_index = req.act;
             del_snap.prev_current_act = state.current_act;
             del_snap.marker_acts.reserve(state.markers.size());
             for (const auto& [uid, m] : state.markers)
                 del_snap.marker_acts.push_back({uid, m.act});
-            if (pre_delete_blob && !pre_delete_blob->empty())
-                del_snap.resource_blob = *pre_delete_blob;
+            del_snap.resource_blob = *pre_delete_blob;
             inverse.kind = OP_ADD_ACT;
             inverse.act = req.act == 0 ? 1 : req.act;
             break;
@@ -1709,7 +1731,8 @@ struct HostEditor {
             const uint32_t before = act_layout;
             if (concrete.kind == OP_ADD_ACT || concrete.kind == OP_DELETE_ACT)
                 act_layout = state.rev + 1;
-            history[actor].push_gesture({concrete, inverse, fwd_extra, inv_extra, std::move(del_snap), before, act_layout});
+            history[actor].push_gesture({concrete, inverse, fwd_extra, inv_extra, std::move(del_snap),
+                                         before, act_layout, resource_generation});
         }
         if (out_applied_extra)
             *out_applied_extra = fwd_extra;
@@ -1745,7 +1768,8 @@ struct HostEditor {
             return false;
         }
 
-        if (!g.deleted_act.resource_blob.empty() && g.deleted_act.resource_generation != resource_generation) {
+        if ((is_leader_only_op(target.kind) && actor != leader_id) ||
+            (structural && g.resource_generation != resource_generation)) {
             out_reject.reason = REJECT_INVALID;
             return false;
         }

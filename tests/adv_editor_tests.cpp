@@ -1342,7 +1342,8 @@ static void test_v0882_bug1816_editor_design()
         OpData del_mid;
         del_mid.kind = OP_DELETE_ACT;
         del_mid.act = 1;
-        CHECK(h.apply_op(0u, 2u, del_mid, 2.0, a, r));
+        const std::vector<uint8_t> before_delete = {1, 2, 3, 4};
+        CHECK(h.apply_op(0u, 2u, del_mid, 2.0, a, r, &before_delete));
         CHECK(h.state.num_acts == 3u);
         CHECK(h.state.markers[100].act == 0u);
         CHECK(h.state.markers[101].act == 1u);
@@ -2184,12 +2185,15 @@ static void test_concurrent_undo_conflicts()
     add.act = 1;
 
     // Player 2 inserts before player 1's act. The inverse at index 1 now deletes the wrong act.
-    host.start_session(mk_key(1), 1, 1, 0, {}, {});
+    host.start_session(mk_key(1), 1, 1, 0, {}, {}, 1);
     CHECK(host.apply_op(1, 1, add, 1, a, r));
     CHECK(host.apply_op(2, 1, add, 2, a, r));
     CHECK(!host.apply_op(1, 2, undo, 3, a, r) && r.reason == REJECT_INVALID);
     CHECK(host.state.num_acts == 3 && host.state.rev == 2 && host.undo_depth(1) == 1);
+    // Exercise the layout round trip with permission to delete on each inverse.
+    host.leader_id = 2;
     CHECK(host.apply_op(2, 2, undo, 4, a, r));
+    host.leader_id = 1;
     CHECK(host.apply_op(1, 3, undo, 5, a, r) && host.state.num_acts == 1);
     CHECK(!host.apply_op(2, 3, redo, 6, a, r));
     CHECK(host.apply_op(1, 4, redo, 7, a, r));
@@ -2254,6 +2258,55 @@ static void test_deleted_act_resource_conflict()
     CHECK(host.state.num_acts == 2 && host.undo_depth(1) == 1 && restore.empty());
 }
 
+static void test_act_resource_undo()
+{
+    HostEditor host;
+    OpApplied a;
+    OpReject r;
+    OpData add, del, undo;
+    add.kind = OP_ADD_ACT;
+    del.kind = OP_DELETE_ACT;
+    add.act = del.act = 1;
+    undo.kind = OP_UNDO;
+
+    // A teammate added a goal to the new act. Inverting AddAct would delete it.
+    host.start_session(mk_key(1), 1, 1, 0, {}, {}, 1);
+    CHECK(host.apply_op(1, 1, add, 1, a, r));
+    host.bump_rev_snapshot_only();
+    CHECK(!host.apply_op(1, 2, undo, 2, a, r) && r.reason == REJECT_INVALID);
+    CHECK(host.state.num_acts == 2 && host.undo_depth(1) == 1 && !host.redo_depth(1));
+
+    // A follower's inverse must not bypass the leader-only DeleteAct rule.
+    host.start_session(mk_key(2), 2, 1, 0, {}, {}, 1);
+    CHECK(host.apply_op(2, 1, add, 1, a, r));
+    CHECK(!host.apply_op(2, 2, undo, 2, a, r) && r.reason == REJECT_INVALID);
+    CHECK(host.state.num_acts == 2);
+
+    // A failed serialization is an empty vector (or no snapshot at all).
+    host.start_session(mk_key(3), 3, 3, 0, {}, {}, 1);
+    const std::vector<uint8_t> failed;
+    CHECK(!host.apply_op(1, 1, del, 1, a, r, &failed) && r.reason == REJECT_INVALID);
+    CHECK(!host.apply_op(1, 2, del, 2, a, r) && r.reason == REJECT_INVALID);
+    CHECK(host.state.num_acts == 3 && host.state.rev == 0 && !host.undo_depth(1));
+
+    // The leader undoes a native goal edit back to the post-delete resource.
+    host.start_session(mk_key(4), 4, 3, 0, {}, {}, 1);
+    const std::vector<uint8_t> before = {1, 2, 3};
+    CHECK(host.apply_op(1, 1, del, 1, a, r, &before));
+    const std::vector<uint8_t> after = {1, 3};
+    const uint32_t crc = adv_editor_ext::crc32_bytes(after.data(), after.size());
+    host.remember_act_resource(after.size(), crc);
+    host.bump_rev_snapshot_only(); // Native goal edit
+    CHECK(!host.can_restore_act(4, host.state.rev));
+    host.bump_rev_snapshot_only(true, {after.size(), crc ^ 1}); // A different goal
+    CHECK(!host.can_restore_act(4, host.state.rev));
+    host.bump_rev_snapshot_only(true, {after.size(), crc}); // Native Undo
+    CHECK(host.can_restore_act(4, host.state.rev));
+    std::vector<uint8_t> restored;
+    CHECK(host.apply_op(1, 2, undo, 2, a, r, nullptr, &restored));
+    CHECK(restored == before && host.state.num_acts == 3);
+}
+
 static void test_marker_history_layout_and_reload()
 {
     HostEditor host;
@@ -2266,7 +2319,7 @@ static void test_marker_history_layout_and_reload()
     redo.kind = OP_REDO;
 
     // A create cannot be undone if the matching Redo would restore into a different layout.
-    host.start_session(mk_key(1), 1, 1, 0, {}, {});
+    host.start_session(mk_key(1), 1, 1, 0, {}, {}, 2);
     CHECK(host.apply_op(1, 1, mk_create(3, 1, 2, 3), 1, a, r));
     CHECK(host.apply_op(2, 1, add, 2, a, r));
     CHECK(!host.apply_op(1, 2, undo, 3, a, r) && r.reason == REJECT_INVALID);
@@ -2309,6 +2362,7 @@ static void test_marker_history_layout_and_reload()
 int main()
 {
     test_marker_history_layout_and_reload();
+    test_act_resource_undo();
     test_deleted_act_resource_conflict();
     test_concurrent_undo_conflicts();
     test_marker_uid_allocation();

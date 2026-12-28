@@ -1268,10 +1268,11 @@ static void broadcast_snapshot_chunks(uint8_t target_peer = 0xFF)
         g_snaps_tx++;
 }
 
-static void broadcast_resource_blob_from_native_edit(const std::vector<uint8_t>& blob)
+static void broadcast_resource_blob_from_native_edit(const std::vector<uint8_t>& blob,
+                                                       std::pair<size_t, uint32_t> restored = {})
 {
     if (is_ed_leader() && g_host.active() && connected()) {
-        g_host.bump_rev_snapshot_only();
+        g_host.bump_rev_snapshot_only(true, restored);
         // SGA-19: Broadcast K_SNAPSHOT ahead of paced BLOB_RESOURCE so Followers establish authoritative
         // UIDs and rev before BLOB_RESOURCE finishes assembling (base_rev <= g_guest.state.rev).
         broadcast_snapshot_chunks();
@@ -1347,6 +1348,13 @@ static bool serialize_authoritative_resource_for_broadcast(void* data, std::vect
     if (is_ed_leader() && g_host.active())
         reapply_authoritative_markers_native(data);
     return serialize_scenario_resource(data, out);
+}
+
+static void remember_act_resource(void* data)
+{
+    std::vector<uint8_t> blob;
+    if (g_editor_full_fix && serialize_authoritative_resource_for_broadcast(data, blob))
+        g_host.remember_act_resource(blob.size(), adv_editor_ext::crc32_bytes(blob.data(), blob.size()));
 }
 
 static void send_snapshot_to_peer(uint8_t peer, bool force_terraform = false);
@@ -2934,8 +2942,10 @@ static int SK_THISCALL h_AddAct(void* data, int insert_index)
         int res = o_AddAct(data, insert_index);
         if (res >= 0) {
             op.act = (uint8_t)res;
-            if (host_commit_and_broadcast(my_id(), 0, op, false))
+            if (host_commit_and_broadcast(my_id(), 0, op, false)) {
+                remember_act_resource(data);
                 g_undo_router.mark_synced_gesture();
+            }
         }
         return res;
     }
@@ -2962,11 +2972,17 @@ static void SK_THISCALL h_DeleteAct(void* data, int act_index)
     op.kind = wire::adv_editor::OP_DELETE_ACT;
     op.act = (uint8_t)std::clamp(act_index, 0, (int)wire::adv_editor::kMaxActs - 1);
     std::vector<uint8_t> pre_blob;
-    if (g_editor_full_fix)
-        serialize_authoritative_resource_for_broadcast(data, pre_blob);
+    if (!serialize_authoritative_resource_for_broadcast(data, pre_blob)) {
+        if (is_native_history_open())
+            g_undo_router.mark_cancel_only();
+        H->log(M, SK_WARN, "adv_editor: act deletion cancelled because the resource snapshot failed");
+        return;
+    }
     o_DeleteAct(data, act_index);
-    if (host_commit_and_broadcast(my_id(), 0, op, false, nullptr, nullptr, pre_blob.empty() ? nullptr : &pre_blob))
+    if (host_commit_and_broadcast(my_id(), 0, op, false, nullptr, nullptr, &pre_blob)) {
+        remember_act_resource(data);
         g_undo_router.mark_synced_gesture();
+    }
 }
 
 static void SK_THISCALL h_SetCaptainAsset(void* data, const uint32_t* key)
@@ -3472,7 +3488,7 @@ static void SK_THISCALL h_Undo(void* hist)
             if (serialize_authoritative_resource_for_broadcast(data, blob)) {
                 uint32_t res_crc_after = adv_editor_ext::crc32_bytes(blob.data(), blob.size());
                 if (!had_res_before || blob.size() != res_size_before || res_crc_after != res_crc_before)
-                    broadcast_resource_blob_from_native_edit(blob);
+                    broadcast_resource_blob_from_native_edit(blob, {blob.size(), res_crc_after});
             }
             if (tf) {
                 std::vector<uint8_t> tf_after;
@@ -3571,7 +3587,7 @@ static void SK_THISCALL h_Redo(void* hist)
             if (serialize_authoritative_resource_for_broadcast(data, blob)) {
                 uint32_t res_crc_after = adv_editor_ext::crc32_bytes(blob.data(), blob.size());
                 if (!had_res_before || blob.size() != res_size_before || res_crc_after != res_crc_before)
-                    broadcast_resource_blob_from_native_edit(blob);
+                    broadcast_resource_blob_from_native_edit(blob, {blob.size(), res_crc_after});
             }
             if (tf) {
                 std::vector<uint8_t> tf_after;
@@ -4837,6 +4853,7 @@ std::string command(const std::vector<std::string>& args)
                     callguard::Hold applying(g_applying);
                     apply_op_native_now(data, applied);
                 }
+                remember_act_resource(data);
                 return status_line() + "act added\n";
             }
             if (guest_send_op_req(op) != 0)
@@ -4856,17 +4873,17 @@ std::string command(const std::vector<std::string>& args)
             op.kind = wire::adv_editor::OP_DELETE_ACT;
             op.act = (uint8_t)std::clamp(idx, 0, (int)wire::adv_editor::kMaxActs - 1);
             std::vector<uint8_t> pre_blob;
-            if (g_editor_full_fix)
-                serialize_authoritative_resource_for_broadcast(data, pre_blob);
+            if (!serialize_authoritative_resource_for_broadcast(data, pre_blob))
+                return status_line() + "act delete rejected: snapshot failed\n";
             wire::adv_editor::OpApplied applied;
-            if (!host_commit_and_broadcast(my_id(), 0, op, false, &applied, nullptr,
-                                           pre_blob.empty() ? nullptr : &pre_blob))
+            if (!host_commit_and_broadcast(my_id(), 0, op, false, &applied, nullptr, &pre_blob))
                 return status_line() + "act delete rejected\n";
             g_undo_router.on_synced_op_committed_directly(g_last_remote_blob_rev);
             {
                 callguard::Hold applying(g_applying);
                 apply_op_native_now(data, applied);
             }
+            remember_act_resource(data);
             return status_line() + "act deleted\n";
         }
     }
