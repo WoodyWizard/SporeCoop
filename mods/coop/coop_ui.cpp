@@ -4227,6 +4227,7 @@ static void refresh()
     }
     if (!D.root)
         return;
+    g_dialog.refresh_name();
     if (g_lang_applied_rev != g_lang_rev + 1) {
         g_lang_applied_rev = g_lang_rev + 1;
         refresh_static_labels();
@@ -4391,8 +4392,7 @@ void first_start()
 {
     g_step = kStepName;
     g_settings_page = g_space_page = false;
-    if (D.root)
-        sui::set_edit_text(D.name_edit, A.name());
+    g_dialog.name_pending = true;
     set_status("", kYellow);
 }
 

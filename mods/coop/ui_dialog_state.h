@@ -8,6 +8,7 @@ struct DialogState {
     bool open = false;
     bool vote_auto = false;
     bool raise = true;
+    bool name_pending = false;
 
     // An explicit request unmasks the address unless streamer mode is enabled.
     // A vote arriving in an already open dialog preserves the user's choice.
@@ -18,11 +19,20 @@ struct DialogState {
         if (on == open)
             return false;
         open = on;
-        if (on) {
+        name_pending = on;
+        if (on)
             raise = true;
-            reset_name();
-        }
         return true;
+    }
+
+    // Only the outside-frame refresh may call ITextEdit. A stage re-raise or
+    // a periodic refresh must preserve any typing since the dialog opened.
+    void refresh_name()
+    {
+        if (!name_pending)
+            return;
+        name_pending = false;
+        reset_name();
     }
 };
 

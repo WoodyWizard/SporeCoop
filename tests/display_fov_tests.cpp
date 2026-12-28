@@ -573,12 +573,25 @@ static void test_dialog_requests()
     static int writes = 0;
     coop_ui::DialogState dialog{[] { ++writes; }};
     CHECK(dialog.request(true, true) && dialog.open && dialog.vote_auto);
+    CHECK(writes == 0);
     CHECK(!dialog.request(true, true) && dialog.vote_auto);
     CHECK(!dialog.request(true) && !dialog.vote_auto);
     CHECK(!dialog.request(true, true) && !dialog.vote_auto);
     CHECK(dialog.request(false) && !dialog.open && !dialog.vote_auto);
     dialog.raise = false;
     CHECK(dialog.request(true) && dialog.raise && !dialog.vote_auto);
+    CHECK(writes == 0); // Present only requests an open, even with an existing edit control.
+    dialog.refresh_name();
+    dialog.raise = true;
+    dialog.refresh_name();
+    CHECK(writes == 1);
+    dialog.request(false);
+    dialog.request(true, true);
+    dialog.request(false);
+    dialog.refresh_name();
+    CHECK(writes == 1); // close cancelled the pending write
+    dialog.request(true, true);
+    dialog.refresh_name();
     CHECK(writes == 2);
 }
 
