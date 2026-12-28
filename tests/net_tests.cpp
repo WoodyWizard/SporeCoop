@@ -7265,7 +7265,10 @@ static void test_legacy_world_window()
     struct Case { uint32_t second, last, bound; };
     const Case cases[] = {{65503000, 0, 65535}, {65502000, 0, 65534}, {65501000, 0, 65533},
                           {65500000, 0, 65532}, {65500000, 999, 65533}, {65499000, 999, 65532}};
-    for (auto [second, last, bound] : cases) {
+    for (const auto& tc : cases) {
+        const uint32_t second = tc.second;
+        const uint32_t last = tc.last;
+        const size_t bound = tc.bound;
         WorldLink link(false);
         auto& host = link.host;
         host.conn_to(1)->rtt_ms = 150;

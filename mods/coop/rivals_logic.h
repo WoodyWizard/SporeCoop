@@ -1760,7 +1760,9 @@ struct PersistedWorld {
 
     void adopt_handoff_names(const std::vector<std::pair<std::string, std::string>>& players, Chronicle& live)
     {
-        for (const auto& [name, key] : players) {
+        for (const auto& entry : players) {
+            const auto& name = entry.first;
+            const auto& key = entry.second;
             if (name.empty() || key.empty())
                 continue;
             // A shorter legacy name may have lost whitespace or non-ASCII characters

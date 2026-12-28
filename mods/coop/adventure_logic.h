@@ -1118,6 +1118,8 @@ struct WithBringHolds {
         holds.write_tail(w, act);
     }
 };
+template <class Message>
+WithBringHolds(Message, const Kind6HoldTracker&, uint32_t) -> WithBringHolds<Message>;
 
 // Tracks visited scenario object identities per (act, slot) on Leader so multi-count Move-To (Kind 1)
 // and Give/Deliver (Kind 9) goals never double-credit when two captains visit/deliver the same object.
