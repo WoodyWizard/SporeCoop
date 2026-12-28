@@ -10,6 +10,7 @@
 #undef PARTY_DIFFICULTY_PURE_HELPERS_ONLY
 #include "settings_core.h"
 #include "modes.h"
+#include "game.h"
 
 static int g_fail = 0;
 #define CHECK(c)                                                  \
@@ -191,6 +192,31 @@ static void scenario_difficulty()
     CHECK(scenario_percent(k300, 2, false) == 300);
 }
 
+static void* registered_ship;
+void game::puppet_unregister(void* u)
+{
+    CHECK(u == registered_ship);
+    registered_ship = nullptr;
+}
+
+static void test_mission_claim_during_despawn()
+{
+    int ship;
+    registered_ship = &ship;
+    static std::vector<modes::Retired> retired;
+    game::DestroyQueue queue;
+    queue.entries[&ship] = {{&ship, 23, 0x18EBADCu}, {}, false, true, nullptr, [](void* u) {
+        modes::retire_mission_ship(u, 23, retired);
+        return true;
+    }};
+    int destroyed = 0;
+    queue.drain([] { return game::WorldToken{}; }, [](auto) { return true; }, [](auto) {},
+                [&](auto) { ++destroyed; return true; });
+    CHECK(queue.entries.empty() && !destroyed);
+    CHECK(retired.size() == 1 && retired[0].u == &ship && retired[0].serial == 23);
+    CHECK(!registered_ship);
+}
+
 static void test_forget_puppets()
 {
     static int released;
@@ -269,6 +295,7 @@ static void test_puppet_spawns()
 
 int main()
 {
+    test_mission_claim_during_despawn();
     test_first_pose();
     test_puppet_spawns();
     test_forget_puppets();

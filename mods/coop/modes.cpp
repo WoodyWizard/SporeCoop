@@ -879,10 +879,6 @@ LIFECYCLE_HOOK("modes.ufo_ident", lifecycle::kSessionEnd | lifecycle::kWorldChan
 bool puppet_id_fix = true;
 COOP_FIX("fleet.puppet_id", "BUG-0218", puppet_id_fix,
          "space: a puppet is ours by its object serial; a cleared flag is restored, a mission's ship retired");
-struct Retired {
-    void* u;
-    uint32_t serial;
-};
 static std::vector<Retired> g_retired;
 static std::unordered_set<void*> g_fake_mission; // tests (coop.fleet impostor_mission): as if +0x800 were set
 uint32_t g_puppet_flag_restored, g_puppet_retired, g_retired_destroyed, g_retired_gone, g_retired_left;
@@ -1022,7 +1018,7 @@ static bool retire_mission_ship(void* u)
 {
     if (!puppet_id_fix || !owner_mission(u))
         return false;
-    g_retired.push_back({u, game::object_serial(u)});
+    retire_mission_ship(u, game::object_serial(u), g_retired);
     ++g_puppet_retired;
     return true;
 }
@@ -1086,11 +1082,11 @@ static bool space_alive(void* u)
         if (puppet_id_fix && game::ufo_listed(u) && game::object_alive(u) && game::object_serial(u) == serial &&
             owner_mission(u)) {
             // our ship, held by a game mission: never freed while the mission points to it; retired
-            g_retired.push_back({u, serial});
+            retire_mission_ship(u, serial, g_retired);
             g_puppet_retired++;
             g_host_for_modes->log(g_mod_for_modes, SK_INFO, "space: a game mission took a puppet: retired until the mission lets go");
-        }
-        game::puppet_unregister(u); // (a different serial: another object at the address, forgotten, never destroyed)
+        } else
+            game::puppet_unregister(u); // Another serial at this address is forgotten, never destroyed.
     }
     game::g_ufos_freed++;
     return false;

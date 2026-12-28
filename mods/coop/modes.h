@@ -6,10 +6,12 @@
 #include <map>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "net/protocol.h"
 
 namespace drive { struct State; }
+namespace game { void puppet_unregister(void* c); }
 
 namespace modes {
 
@@ -193,6 +195,17 @@ bool space_drive_note(void* u, float p[3], float& extrap);   // pinned (fix on) 
 // BUG-0218: the identity is the object serial; our puppet taken by a game mission (owner mission
 // +0x800) is retired: held still, not sent to the guests, its shots dropped, destroyed (deferred)
 // once the mission lets go, left to the game at session end (a log line). fleet.puppet_id
+struct Retired {
+    void* u;
+    uint32_t serial;
+};
+
+inline void retire_mission_ship(void* u, uint32_t serial, std::vector<Retired>& retired)
+{
+    retired.push_back({u, serial});
+    game::puppet_unregister(u);
+}
+
 extern bool puppet_id_fix;
 bool space_retired(void* u);
 void space_retired_tick();              // every frame (squadron::tick)
