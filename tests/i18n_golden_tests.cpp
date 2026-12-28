@@ -836,6 +836,22 @@ void test_space_hud_5_lang_coverage()
     }
 }
 
+// SporeKit supplies the English reason separately from the localized toast and chat templates.
+void test_previous_game_reasons()
+{
+    const char* const reasons[] = {
+        "crashed", "stopped responding", "stopped with an error message", "kept faulting",
+        "could not start", "closed right after an error", "closed with an error code",
+    };
+    for (const char* reason : reasons) {
+        for (auto lang : kAllLangs) {
+            const char* translated = i18n::tr_lang(lang, reason);
+            CHECK(translated && *translated);
+            CHECK((std::strcmp(translated, reason) == 0) == (lang == i18n::Lang::En));
+        }
+    }
+}
+
 } // namespace
 
 int main()
@@ -847,6 +863,7 @@ int main()
     test_redact_ip_error_exhaustive();
     test_utf8_exhaustive();
     test_space_hud_5_lang_coverage();
+    test_previous_game_reasons();
 
     std::printf(g_fail ? "FAILED (%d)\n" : "ALL OK\n", g_fail);
     return g_fail ? 1 : 0;

@@ -940,13 +940,14 @@ static void last_problem_tick(double now)
     if (p.empty())
         return;
     std::string what = p.substr(0, p.find('\n')), zip = p.substr(p.find('\n') + 1);
+    const char* reason = i18n::tr(what.c_str());
     zip = zip.substr(zip.find_last_of("\\/") + 1);
     char b[320];
     snprintf(b, sizeof b,
              i18n::tr("SporeCoop: the last game %s. A report to send is ready: mods\\logs\\%s (F9, \"Report a problem\" opens the folder)"),
-             what.c_str(), zip.c_str());
+             reason, zip.c_str());
     feed(b);
-    snprintf(b, sizeof b, i18n::tr("* the last game %s: mods\\logs\\%s"), what.c_str(), zip.c_str());
+    snprintf(b, sizeof b, i18n::tr("* the last game %s: mods\\logs\\%s"), reason, zip.c_str());
     chat_log(b);
 }
 
