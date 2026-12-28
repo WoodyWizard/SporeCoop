@@ -4,7 +4,28 @@
 #include <cstdio>
 #include <limits>
 #include "social_logic.h"
+#include "social_meter_queue.h"
 #include "wire/creature_social.h"
+
+static void test_meter_queue()
+{
+    social::MeterQueue q;
+    q.tasks = {{0, 7, 0, 2}, {2, 7, 1, 1}, {3, 7, 0, 1}};
+    q.anim.active = true;
+    assert(q.held() == 3);
+    q.reset();
+    assert(!q.anim.active && q.tasks.size() == 1 && q.tasks.front().op == 3);
+    assert(q.held() == 0);
+    q.reset();
+    assert(q.tasks.size() == 1);
+    q.tasks.clear();
+    auto close = [&](int npc) { q.tasks.push_back({3, npc, 0, 1}); };
+    q.finish(-1, true, close);
+    q.finish(7, false, close);
+    assert(q.tasks.empty());
+    q.finish(7, true, close);
+    assert(q.tasks.size() == 1 && q.tasks.front().op == 3 && q.tasks.front().npc == 7);
+}
 
 static void test_queued_reply()
 {
@@ -483,6 +504,7 @@ static void test_meter_seq_and_proxy_guards()
 
 int main()
 {
+    test_meter_queue();
     test_queued_reply();
     test_prompt_target();
     test_solo_events_and_keep_own();
