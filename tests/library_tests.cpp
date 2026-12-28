@@ -312,8 +312,59 @@ static void test_metadata_names_and_nonempty_fallback()
     CK(!decode_list(have_wire.data(), have_wire.size() - 1, have_dec));
 }
 
+static void test_relay_and_repair_bad_cache()
+{
+    LibraryState host;
+    const AssetKey key{0x29000002u, 0x2B978C46u, 0x40626200u};
+    const auto good = make_fake_png(11);
+    const uint64_t hash = content_hash64(good.data(), good.size());
+    CK(host.ingest(hash, key.group, true, "A", "Original"));
+    CK(host.mark_imported(hash, key));
+    const auto index = encode_index(host.save_index());
+
+    // Guest A announced this hash. Guest B requests it, but the host's
+    // file changed after the host queued its paced send.
+    const std::map<uint8_t, std::set<uint64_t>> have{{1, {hash}}, {2, {hash}}};
+    std::map<uint64_t, std::set<uint8_t>> pending;
+    auto relay = [&] {
+        return host.request_relay(hash, 2, 0, have, pending, [](uint8_t peer) { return peer == 1; });
+    };
+    CK(host.check_cached_png(hash, good));
+    CK(host.can_supply_png(hash) && !relay() && pending.empty());
+    auto bad = good;
+    bad.back() ^= 1;
+    CK(!host.check_cached_png(hash, bad));
+    CK(!host.can_supply_png(hash));
+    CK(!host.request_relay(hash, 2, 1, have, pending, [](uint8_t) { return false; }) && pending.empty());
+    CK(relay() == 1 && pending.at(hash).count(2));
+    CK(host.should_want(hash, true, false));
+    CK(!host.should_want(hash, false, false));
+    CK(host.should_hide_from_my_creations(key) && host.due_imports(0).empty());
+
+    // A validated replacement repairs only the bytes. Keep the original key and metadata.
+    const auto wire = encode_png_msg({hash, key.group, 1u, "Other", "Replacement", good});
+    PngMsg replacement;
+    CK(decode_png_msg(wire.data(), wire.size(), replacement));
+    CK(host.ingest(replacement.hash, replacement.group, true, replacement.sender, replacement.name));
+    CK(host.can_supply_png(hash) && host.check_cached_png(hash, replacement.png));
+    CK(!host.should_want(hash, true, true) && !relay());
+    CK(host.entries.at(hash).is_imported() && encode_index(host.save_index()) == index);
+
+    // Missing files should be recoverable even after native retries were exhausted.
+    host.mark_needs_import(hash);
+    CK(!host.check_cached_png(hash, {}));
+    host.record_import_failure(hash, 10, false);
+    CK(host.should_want(hash, false, true));
+    CK(host.ingest(hash, key.group, true, "A", "Original"));
+    CK(host.due_imports(10).size() == 1);
+    host.entries.at(hash).flags |= kFlagNoShare;
+    CK(!host.check_cached_png(hash, bad));
+    CK(!relay() && !host.can_supply_png(hash));
+}
+
 int main()
 {
+    test_relay_and_repair_bad_cache();
     test_png_validation_and_filenames();
     test_index_roundtrip_and_corruption();
     test_wire_codecs();

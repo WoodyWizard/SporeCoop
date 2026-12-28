@@ -356,6 +356,7 @@ struct Entry {
     int attempts = 0;
     double next_retry = 0.0;
     bool gave_up = false;
+    bool cache_missing = false; // Runtime only. An imported key can outlive its PNG.
 
     bool is_imported() const { return (flags & kFlagImported) != 0 && imported.valid(); }
     bool is_foreign() const { return (flags & kFlagForeign) != 0; }
@@ -411,33 +412,83 @@ class LibraryState {
         return out;
     }
 
+    bool check_cached_png(uint64_t hash, const std::vector<uint8_t>& png)
+    {
+        const bool ok = is_valid_png(png.data(), png.size()) && content_hash64(png.data(), png.size()) == hash;
+        if (auto it = entries.find(hash); it != entries.end())
+            it->second.cache_missing = !ok;
+        return ok;
+    }
+
+    bool can_supply_png(uint64_t hash) const
+    {
+        auto it = entries.find(hash);
+        return own_hashes.count(hash) || (it != entries.end() && !it->second.cache_missing &&
+            !(it->second.flags & kFlagNoShare) && is_creation_group(it->second.source_group));
+    }
+
+    // Record a waiting guest only if another peer can supply the requested PNG.
+    template <class Readable>
+    uint8_t request_relay(uint64_t hash, uint8_t from, uint8_t preferred,
+                          const std::map<uint8_t, std::set<uint64_t>>& have,
+                          std::map<uint64_t, std::set<uint8_t>>& pending, Readable readable) const
+    {
+        auto it = entries.find(hash);
+        if (can_supply_png(hash) || (it != entries.end() && (it->second.flags & kFlagNoShare)))
+            return 0;
+        const auto waiting = pending.find(hash);
+        auto eligible = [&](uint8_t id) {
+            return id != 0 && id != from && (waiting == pending.end() || !waiting->second.count(id)) && readable(id);
+        };
+        uint8_t holder = eligible(preferred) ? preferred : 0;
+        if (!holder) {
+            for (const auto& [pid, hs] : have)
+                if (hs.count(hash) && eligible(pid)) {
+                    holder = pid;
+                    break;
+                }
+        }
+        if (holder)
+            pending[hash].insert(from);
+        return holder;
+    }
+
+    bool can_ingest(uint64_t hash, bool skip_if_own) const
+    {
+        if (!hash || (skip_if_own && own_hashes.count(hash)))
+            return false;
+        auto it = entries.find(hash);
+        return it == entries.end() ? entries.size() < kMaxEntries : it->second.cache_missing;
+    }
+
     // Receiver policy: decide whether to request/accept an offered creation.
     bool should_want(uint64_t hash, bool origin_own, bool allow_foreign) const
     {
-        if (hash == 0)
-            return false;
-        if (own_hashes.count(hash) || entries.count(hash))
-            return false;
-        if (!origin_own && !allow_foreign)
-            return false;
-        return entries.size() < kMaxEntries;
+        return (origin_own || allow_foreign) && can_ingest(hash, true);
     }
 
-    // Add a received creation PNG (deduped by hash). Returns true if newly inserted.
+    // Called after committing a new or replacement file. Preserve the original
+    // imported key, metadata and sharing policy when repairing only the PNG.
     bool ingest(uint64_t hash, uint32_t group, bool origin_own, const std::string& sender, const std::string& name,
                 bool skip_if_own = true)
     {
-        if (hash == 0)
+        if (!hash || (skip_if_own && own_hashes.count(hash)))
             return false;
-        if (skip_if_own && own_hashes.count(hash))
-            return false;
-        auto it = entries.find(hash);
-        if (it != entries.end()) {
-            if (it->second.sender.empty() && !sender.empty())
-                it->second.sender = trim_label(sender);
-            if (it->second.name.empty() && !name.empty())
-                it->second.name = trim_label(name);
-            return false;
+        if (auto it = entries.find(hash); it != entries.end()) {
+            auto& e = it->second;
+            if (e.sender.empty() && !sender.empty())
+                e.sender = trim_label(sender);
+            if (e.name.empty() && !name.empty())
+                e.name = trim_label(name);
+            if (!e.cache_missing)
+                return false;
+            e.cache_missing = false;
+            if (!is_creation_group(e.source_group))
+                e.source_group = group;
+            e.attempts = 0;
+            e.next_retry = 0.0;
+            e.gave_up = false;
+            return true;
         }
         if (entries.size() >= kMaxEntries)
             return false;
