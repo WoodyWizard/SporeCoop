@@ -963,7 +963,7 @@ static void silent_tick(Remote& r, double now)
     double age = r.buf.age(now);
     if (!r.silent_said && age > 5.0 && g_sess.connected()) {
         r.silent_said = true;
-        feed(r.name + i18n::tr(" is not responding (game minimized or frozen?)"));
+        feed(r.name + i18n::peer_silence_text(r.buf.latest().mode == modes::kLoad));
     } else if (r.silent_said && age < 1.0) {
         r.silent_said = false;
         feed(r.name + i18n::tr(" is responding again"));

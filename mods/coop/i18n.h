@@ -404,6 +404,13 @@ inline std::string setting_value(const std::string& val_en, Lang l = g_lang)
     return tr_lang(l, val_en.c_str());
 }
 
+inline const char* peer_silence_text(bool loading)
+{
+    if (loading)
+        return tr(" was loading at the last update");
+    return tr(" is not responding (game minimized or frozen?)");
+}
+
 // Keep the exact F9 button caption visible even if a long title or player name is clipped.
 inline std::string adventure_invite_text(bool active, bool can_join, const std::string& player, const std::string& title)
 {

@@ -1681,6 +1681,7 @@ static const Entry kStrings[] = {
      " está evolucionando la especie en el editor: todos recibirán el nuevo cuerpo",
      " 正在编辑器中进化物种: 全员都将获得新体型"},
     {" is in the editor", " в редакторе", " a szerkesztőben van", " está en el editor", " 正在编辑器中"},
+    {" was loading at the last update", ": по последним данным идёт загрузка", " a legutóbbi jelzéskor még töltött", " estaba cargando en la última actualización", " 上次更新时正在加载"},
     {" is not responding (game minimized or frozen?)", " не отвечает (игра свёрнута или зависла?)",
      " nem válaszol (játék kis méretben vagy lefagyott?)", " no responde (juego minimizado o congelado?)",
      " 无响应 (游戏已最小化或卡住?)"},

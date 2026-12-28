@@ -853,6 +853,19 @@ void test_previous_game_reasons()
     }
 }
 
+void test_loading_silence()
+{
+    auto saved = i18n::lang();
+    for (auto lang : kAllLangs) {
+        i18n::set_lang(lang);
+        CHECK(std::strcmp(i18n::peer_silence_text(false), i18n::peer_silence_text(true)) != 0);
+        CHECK(std::strcmp(i18n::peer_silence_text(false), i18n::tr(" is not responding (game minimized or frozen?)")) == 0);
+    }
+    i18n::set_lang(i18n::Lang::Ru);
+    CHECK(std::strstr(i18n::peer_silence_text(true), "загруз") != nullptr);
+    i18n::set_lang(saved);
+}
+
 void test_adventure_invite()
 {
     auto saved = i18n::lang();
@@ -902,6 +915,7 @@ int main()
     test_utf8_exhaustive();
     test_space_hud_5_lang_coverage();
     test_previous_game_reasons();
+    test_loading_silence();
     test_adventure_invite();
     test_previous_game_toast();
 
