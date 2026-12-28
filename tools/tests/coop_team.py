@@ -47,6 +47,12 @@ def mirror_hp(con, nid):
     return float(m.group(1)) if m else None
 
 
+def party_pct(host):
+    """active party difficulty percent on the host (coop.party; BUG-2076: 2p auto default is 135%)."""
+    m = re.search(r'percent=(\d+)', host.call('coop.party')['out'])
+    return int(m.group(1)) if m else 100
+
+
 def main():
     host, guest = start()
     ck = Checks()
@@ -85,8 +91,10 @@ def main():
         print('  seed:', host.call('coop.team off')['out'].strip())
     j0, _ = team(host)
     print(f'  players {players_apart(host, guest)} m apart before the hunt (guest at {pos(guest)})', flush=True)
+    pct = party_pct(host)
     h0 = npc_hp(host, nid)
     d = round(max(1.0, min(h0 * 0.3, 40.0)), 2) if h0 else 1.0  # two hits leave it alive
+    exp_lone = round(d * 100.0 / pct, 3)
     guest.call(f'coop.npc hit {nid} {d}')
     time.sleep(1.0)
     h1 = npc_hp(host, nid)
@@ -95,11 +103,11 @@ def main():
     time.sleep(1.0)
     h2 = npc_hp(host, nid)
     j1, _ = team(host)
-    print(f'  joint hunt: hp {h0} -> {h1} (guest alone) -> {h2} (host, joint); hit {d}; joint hits {j0} -> {j1}')
+    print(f'  joint hunt: hp {h0} -> {h1} (guest alone) -> {h2} (host, joint); hit {d} (party {pct}%, exp lone {exp_lone}); joint hits {j0} -> {j1}')
     lone = h0 - h1 if h0 is not None and h1 is not None else None
     joint = h1 - h2 if h1 is not None and h2 is not None else None
-    ck(lone is not None and abs(lone - d) <= 0.1 * d + 0.02,
-       f'a lone hit takes its damage from the NPC in the host\'s game ({lone} of {d})')
+    ck(lone is not None and abs(lone - exp_lone) <= 0.1 * exp_lone + 0.02,
+       f'a lone hit takes its damage from the NPC in the host\'s game ({lone} of {exp_lone}, raw {d} at {pct}%)')
     ratio = joint / lone if lone and joint is not None else None  # (hp is printed with 0.01)
     ck(ratio is not None and 1.15 <= ratio <= 1.35,
        f'joint hunt bonus in the host\'s game: the second player\'s hit takes {ratio and round(ratio, 2)}x a lone hit (1.25)')

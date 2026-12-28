@@ -19,6 +19,12 @@ def food(con):
     return float(m.group(1)) if m else None
 
 
+def party_pct(host):
+    """active party difficulty percent on the host (coop.party; BUG-2076: 2p auto default is 135%)."""
+    m = re.search(r'percent=(\d+)', host.call('coop.party')['out'])
+    return int(m.group(1)) if m else 100
+
+
 def main():
     host, guest = start('tribe')
     ck = Checks()
@@ -45,13 +51,15 @@ def main():
     # pincer: the host's member hits, then the guest's member hits the same enemy tribe
     if enemy and host_m and guest_m:
         v = enemy[0]
+        pct = party_pct(host)
+        base = 2.0 * 100.0 / pct
         r1 = host.call(f'coop.tribe pincer {v} {host_m[-1]} 2')['out']
         r2 = host.call(f'coop.tribe pincer {v} {guest_m[-1]} 2')['out']
-        print('  host hit:', r1, '| guest hit:', r2)
+        print(f'  host hit: {r1} | guest hit: {r2} (party {pct}%, base {base:.2f})')
         d = [float(a) - float(b) for a, b in re.findall(r'hp ([\d.]+) -> ([\d.]+)', r1 + ' ' + r2)]
-        # base 2: the second player's hit is a pincer (x1.5); a hitter near its chief also gets x1.2
-        ck(len(d) == 2 and d[1] >= 2 * 1.5 - 0.01 and d[0] <= 2 * 1.2 + 0.01,
-           f'two players hitting one tribe deal more damage ({d})')
+        # scaled base (2 * 100 / pct): the second player's hit is a pincer (x1.5); a hitter near its chief also gets x1.2
+        ck(len(d) == 2 and d[1] >= base * 1.5 - 0.02 and d[0] <= base * 1.2 + 0.02,
+           f'two players hitting one tribe deal more damage ({d}, base {base:.2f} at {pct}%)')
         ck('pincer attack' in host.call('coop.status')['out'], 'everybody is told about the pincer attack')
     # the epic: spawned, both players hit it, 80 food
     f0 = food(host)
