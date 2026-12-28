@@ -52,6 +52,12 @@ def parse(root):
                 continue
             msgs.append(dict(id=int(m[1]), name=m[2], chan=m[3], dir=m[4], cls=m[5], route=m[6], recv=m[7],
                              family=m[8], what=m[9]))
+        elif ln.startswith('WIRE_FILES('):
+            m = re.fullmatch(r'WIRE_FILES\((\w+),\s*"([^"]+)"\)', ln)
+            if not m or not fams or m[1] != fams[-1]['name']:
+                bad.append(f'messages.def: expected codec dependencies after their family: {ln!r}')
+                continue
+            fams[-1]['files'].extend(m[2].split())
         elif ln.startswith('FAMILY('):
             m = FAM_RE.match(ln)
             if not m:
@@ -290,6 +296,7 @@ def self_test():
     with tempfile.TemporaryDirectory() as d:
         # every family's direct + transitive shared wire files (wire/common.h, net/buffer.h, etc.)
         wire = sorted({f'mods/coop/{f}' for fam in parse(ROOT)[1] for f in family_wire_files(ROOT, fam)})
+        wire = sorted(set(wire) | {'mods/coop/wire/dna.h', 'mods/coop/dna_own.h'})
         for rel in (f'{NET}/messages.def', f'{NET}/space_kinds.def', f'{NET}/protocol.h', LOCK, DOCS, *wire):
             os.makedirs(os.path.dirname(os.path.join(d, rel)), exist_ok=True)
             shutil.copy(os.path.join(ROOT, rel), os.path.join(d, rel))
@@ -333,6 +340,12 @@ def self_test():
         expect(False, 'shared wire/common.h changed, no bump')
         edit('mods/coop/wire/common.h', 'struct Key3 { uint8_t extra = 0;', 'struct Key3 {')
         expect(True, 'shared wire/common.h restored')
+        for path, field in [('mods/coop/wire/dna.h', 'w.u8(pace);'), ('mods/coop/dna_own.h', 'w.u8(flags);')]:
+            changed = field.replace('u8', 'u16')
+            edit(path, field, changed)
+            expect(False, f'{path} changed without a Creature bump')
+            edit(path, changed, field)
+            expect(True, f'{path} restored')
         edit(DOCS, '| `HELLO` |', '| `HELLO ` |')
         expect(False, 'a docs table edited by hand')
     print('msg_manifest self-test: ' + ('OK' if not bad else f'{bad} FAILED'))
