@@ -6792,6 +6792,7 @@ static void test_world_lost_welcome()
         c->send_reliable(MSG_WORLD_CHUNK, chunk);
     }
     bool sent = false, saw_upper = false;
+    std::vector<uint8_t> delayed;
     for (int frame = 0; frame < 100; ++frame) {
         host.update();
         if (!frame) {
@@ -6809,10 +6810,14 @@ static void test_world_lost_welcome()
                 CHECK(pkt.second.at(26) == 0 && pkt.second.at(27) == 0);
                 pkt.second[26] = 0xff;
                 pkt.second[27] = 0x1f;
+                delayed = pkt.second;
                 saw_upper = true;
             }
         }
         if (!sent && received == world) {
+            // A duplicate of the legacy ACK can arrive after the WELCOME ACK.
+            route(gnet, hnet);
+            hnet.in.push_back({ep4(127, 0, 0, 1, gnet.port), delayed});
             guest.send_chat("loaded");
             sent = true;
         }
@@ -6847,6 +6852,10 @@ static void test_legacy_world_wrap()
         b.ack_now();
         if (!b.build_packet(i + 1, ack))
             break;
+        if (i == 128) { // Legacy ACKs still use all 128 bitmap bits.
+            CHECK(ack.size() == 31 && ack[10] == 129 && ack[12] == 129);
+            CHECK(std::all_of(ack.begin() + 14, ack.begin() + 30, [](uint8_t b) { return b == 0xff; }));
+        }
         a.on_packet(ack.data(), ack.size(), i + 1, ignore);
     }
     CHECK(delivered <= UINT16_MAX && delivered > 65000);
@@ -6942,6 +6951,10 @@ static void test_world_packet_wrap()
         a.send_reliable(MSG_WORLD_CHUNK, chunk);
         CHECK(a.build_packet(now, packet));
         if (i == 65536) {
+            // Both negotiated packet numbers crossed zero. The oldest
+            // 32 ACK bits are now two little-endian high words.
+            CHECK(packet[26] == 1 && packet[27] == 0 && packet[28] == 1 && packet[29] == 0);
+            CHECK(std::all_of(packet.begin() + 14, packet.begin() + 26, [](uint8_t b) { return b == 0xff; }));
             a.on_packet(old_ack.data(), old_ack.size(), now, ignore);
             CHECK(a.pending_reliable() == 1 && a.pending_bytes() == chunk.size());
             b.on_packet(old_packet.data(), old_packet.size(), now, receive);

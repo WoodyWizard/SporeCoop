@@ -376,11 +376,15 @@ bool Connection::on_packet(const uint8_t* data, size_t n, uint32_t now, const De
         return false;
     }
     const uint32_t forward = seq - remote_seq_;
+    // A duplicate legacy ACK can arrive even after the WELCOME ACK. An
+    // ACK-only packet cannot establish a jump of half a 16-bit turn or more:
+    // its high words alone are indistinguishable from the old ACK bitmap.
+    const uint32_t max_forward = extended && count ? UINT32_MAX / 2 : UINT16_MAX / 2;
     if (!have_remote_) {
         have_remote_ = true;
         remote_seq_ = seq;
         recv_bits_.clear();
-    } else if (forward && forward <= (extended ? UINT32_MAX : UINT16_MAX) / 2) {
+    } else if (forward && forward <= max_forward) {
         recv_bits_.shift(forward);
         if (forward <= kAckWindow)
             recv_bits_.set(forward - 1u);
