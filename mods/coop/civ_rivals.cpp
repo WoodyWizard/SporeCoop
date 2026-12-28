@@ -6209,7 +6209,7 @@ static bool hook_buy_influence(uint8_t actor, int32_t price, int32_t /*gain*/)
 static void hook_draft_pick(uint8_t actor, uint32_t item_id, uint8_t /*kind*/, const std::string& label)
 {
     if (is_host() && (active() || host_civ_rivals_away()))
-        g_host_draft.receive({actor, item_id, label}, active());
+        g_host_draft.receive({actor, item_id, label});
 }
 
 static void host_apply_draft_pick(const HostDraftPick& pick)
@@ -6717,7 +6717,7 @@ static bool host_has_away_ops()
 {
     return !g_away_inf_charges.empty() || !g_away_diplo_spends.empty() || !g_away_diplo_gifts.empty() ||
            !g_away_gifts.empty() || !g_away_spec_picks.empty() || !g_away_comm_actions.empty() ||
-           !g_away_npc_infs.empty() || !g_host_draft.pending.empty() || g_pending_race_winner < kMaxPlayers;
+           !g_away_npc_infs.empty() || g_host_draft.needs_drain() || g_pending_race_winner < kMaxPlayers;
 }
 
 static void host_drain_away_ops()
@@ -6800,15 +6800,17 @@ static void host_drain_away_ops()
                 drained = true;
         }
     }
-    if (!g_host_draft.pending.empty()) {
-        g_host_draft.drain();
-        drained = true;
-    }
     if (g_pending_race_winner < kMaxPlayers) {
         uint8_t w = g_pending_race_winner;
         g_pending_race_winner = 255;
         hook_stage_race_end(w);
         drained = true;
+    }
+    g_host_draft.tick(g_transition_ready, rivals::draft_state().active);
+    if (g_host_draft.needs_drain()) {
+        if (!g_host_draft.pending.empty())
+            g_assign_dirty = true;
+        g_host_draft.drain();
     }
     if (drained) {
         g_assign_dirty = true;
@@ -6820,25 +6822,22 @@ static void host_drain_away_ops()
 // BUG-1783 (CIV-09): defer heavy away-op mutations (comm/spec/draft/race winner) outside Present with epoch & planner guard.
 static void host_schedule_drain_away_ops()
 {
-    if (g_away_drain_queued || !active() || !is_host() || civ::planner_open() || !host_has_away_ops())
+    if (!H || !H->run_outside_frame || g_away_drain_queued || !active() || !is_host() ||
+        g_in_save || civ::planner_open() || !host_has_away_ops())
         return;
     uint32_t epoch = game::stage_epoch(modes::kCiv);
     uint32_t gen = g_away_drain_gen;
     auto do_drain = [epoch, gen]() {
-        if (gen == g_away_drain_gen)
-            g_away_drain_queued = false;
-        if (!is_host() || !active() || game::mode_id() != modes::kCiv ||
-            game::stage_epoch(modes::kCiv) != epoch || civ::planner_open())
+        if (gen != g_away_drain_gen)
+            return;
+        g_away_drain_queued = false;
+        if (!is_host() || !active() || g_in_save || game::stage_epoch(modes::kCiv) != epoch || civ::planner_open())
             return;
         host_drain_away_ops();
     };
-    if (H && H->run_outside_frame) {
-        g_away_drain_queued = true;
-        H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
-                             new std::function<void()>(std::move(do_drain)));
-    } else {
-        do_drain();
-    }
+    g_away_drain_queued = true;
+    H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
+                         new std::function<void()>(std::move(do_drain)));
 }
 
 static bool guest_apply_draft(const DraftApplyMsg& m, uint8_t winner)
@@ -6927,7 +6926,6 @@ void tick(double now)
     g_in_civ_session = true;
     if (is_host()) {
         host_ensure_assignments(now);
-        host_schedule_drain_away_ops();
         host_sweep_trade_prompts(now);
         host_sync_guest_designs(now);
         host_sync_host_species(now);
@@ -6935,6 +6933,7 @@ void tick(double now)
         host_sync_native_diplomacy(now);
         host_eval_stage_progress(now);
         g_host_draft.tick(g_transition_ready, rivals::draft_state().active);
+        host_schedule_drain_away_ops();
         if (g_assign_dirty || now - g_last_assign_tx >= 2.0)
             host_broadcast_assign(now);
         if (g_npcrel_dirty || now - g_last_npcrel_tx >= 3.0)

@@ -216,8 +216,8 @@ static void test_host_draft_dispatch()
     static std::vector<unsigned> events;
     HostDraftQueue host{[](const HostDraftPick& p) { events.push_back(p.item_id); },
                         [] { events.push_back(0); }};
-    host.receive({1, 12, "vehicle"}, false);
-    host.receive({2, 13, "building"}, false);
+    host.receive({1, 12, "vehicle"});
+    host.receive({2, 13, "building"});
     host.forget(2);
     host.tick(true, true);
     assert(events.empty());
@@ -225,6 +225,20 @@ static void test_host_draft_dispatch()
     assert(events == std::vector<unsigned>{12});
     host.clear();
     assert(host.pending.empty() && !host.shown);
+
+    events.clear();
+    host.receive({1, 17, "vehicle"});
+    host.tick(true, false);
+    assert(events.empty() && !host.shown);
+    host.drain();
+    assert(events == std::vector<unsigned>({17, 0}) && host.shown);
+    host.tick(true, false);
+    assert(!host.needs_drain()); // one advance UI
+    host.clear();
+    host.tick(true, false);
+    assert(host.needs_drain());
+    host.tick(true, true);
+    assert(!host.needs_drain()); // a new draft took priority before the callback
 }
 
 static void test_guest_draft_resolution()

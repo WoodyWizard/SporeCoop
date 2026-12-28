@@ -1,4 +1,4 @@
-// Guest reconciliation of Civ Rivals draft picks. Key lookups depend on packages
+// Civ Rivals draft delivery. Guest key lookups depend on packages
 // that may still be arriving long after the draft message.
 #pragma once
 
@@ -44,36 +44,41 @@ struct HostDraftQueue {
     void (*apply)(const HostDraftPick&);
     void (*show)();
     bool shown = false;
+    bool show_due = false;
     std::vector<HostDraftPick> pending;
 
-    void receive(const HostDraftPick& pick, bool in_civ)
+    void receive(const HostDraftPick& pick)
     {
-        if (in_civ)
-            apply(pick);
-        else if (pending.size() < 32)
+        if (pending.size() < 32)
             pending.push_back(pick);
     }
 
     void tick(bool ready, bool drafting)
     {
-        if (should_show_planet_won(ready, drafting, shown)) {
-            shown = true;
-            show();
-        }
+        show_due = should_show_planet_won(ready, drafting, shown);
     }
 
+    bool needs_drain() const { return !pending.empty() || show_due; }
+
+    // Run only outside Present. Apply the last picks before opening the advance UI.
     void drain()
     {
         std::vector<HostDraftPick> picks;
         picks.swap(pending);
         for (const auto& pick : picks)
             apply(pick);
+        if (show_due && pending.empty()) {
+            show_due = false;
+            shown = true;
+            show();
+        }
     }
 
     void clear()
     {
         pending.clear();
         shown = false;
+        show_due = false;
     }
 
     void forget(uint8_t pid)
