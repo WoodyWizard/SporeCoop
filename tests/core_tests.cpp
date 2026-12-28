@@ -8,6 +8,7 @@
 // Each case names the stage code it stands for (the variants of the audit, docs/audit-0.7.15/stages.md STG-1..4).
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -1246,6 +1247,82 @@ static void deferred_bodies()
     CHECK(!pump.queued && pump.generation != ticket);
 }
 
+// Exercise the kit's real reload and unload commands with a fake DLL and task pumps.
+struct SkMod {
+    bool module = true;
+    int generation = 1;
+};
+
+namespace sk {
+static SkMod mod;
+static game::DestroyQueue bodies;
+static bool playing;
+static int removed, unloads;
+static std::function<void()> next_frame, outside;
+static SkMod* find_mod(const std::string&) { return &mod; }
+static bool ready_to_unload(SkMod*)
+{
+    bodies.drain([] { return game::WorldToken{}; }, [](auto) { return true; }, [](auto) {},
+                 [](auto&) {
+                     if (playing)
+                         return false;
+                     ++removed;
+                     return true;
+                 });
+    return bodies.entries.empty();
+}
+static void unload_from(SkMod* m)
+{
+    ++unloads;
+    m->module = false;
+}
+static bool mod_load(const std::string&, std::string&)
+{
+    mod.module = true;
+    ++mod.generation;
+    return true;
+}
+static void run_after_frames(int n, std::function<void()> f) { CHECK(n == 1); next_frame = f; }
+static void run_outside_frame(std::function<void()> f) { outside = f; }
+static void logf(SkMod*, int, const char*, ...) {}
+} // namespace sk
+
+#define SK_MOD_OPS_PORTABLE_ONLY
+#include "../sporekit/mods.cpp"
+#undef SK_MOD_OPS_PORTABLE_ONLY
+
+static void cinematic_reload()
+{
+    using namespace sk;
+    std::string error;
+    playing = true;
+    bodies.entries[addr(2)] = {{addr(2), 77, 0x18EB45E}, {}, true, true};
+    CHECK(mod_reload("coop", error));
+    CHECK(next_frame && !removed && !unloads && mod.generation == 1);
+    for (int i = 0; i < 2 && next_frame; ++i) {
+        playing = i == 0;
+        std::exchange(next_frame, {})();
+        CHECK(outside && !removed && !unloads);
+        if (outside)
+            std::exchange(outside, {})();
+    }
+    CHECK(removed == 1 && unloads == 1 && mod.generation == 2 && !next_frame);
+    CHECK(mod_reload("coop", error) && mod.generation == 3);
+    CHECK(mod_unload("coop", error) && !mod.module && unloads == 3);
+    CHECK(!mod_unload("coop", error));
+    CHECK(mod_reload("coop", error) && mod.module && mod.generation == 4);
+    playing = true;
+    bodies.entries[addr(3)] = {{addr(3), 78, 0x18EB45E}, {}, true, true};
+    CHECK(mod_reload("coop", error) && mod_unload("coop", error));
+    CHECK(next_frame && mod.module && unloads == 3);
+    playing = false;
+    if (next_frame)
+        std::exchange(next_frame, {})();
+    if (outside)
+        std::exchange(outside, {})();
+    CHECK(removed == 2 && !mod.module && unloads == 4 && !next_frame);
+}
+
 static void frame_probe()
 {
     static bool present;
@@ -1292,6 +1369,7 @@ static void frame_probe()
 
 int main()
 {
+    cinematic_reload();
     frame_probe();
     deferred_bodies();
     ornament_fade_rules();

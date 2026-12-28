@@ -4030,6 +4030,11 @@ static void init_civ_and_space()
 }
 } // namespace coop_core
 
+extern "C" SK_EXPORT int sporekit_mod_can_unload()
+{
+    return game::can_unload();
+}
+
 extern "C" SK_EXPORT const SkModInfo* sporekit_mod_main(const SkHost* host, SkMod* self)
 {
     H = host;

@@ -256,6 +256,7 @@ void destroy_creature(void* c);
 void destroy_proxy(void* c, void (*before_destroy)(void*) = nullptr);
 void destroy_ship(void* u, bool (*retire_if_claimed)(void*));
 bool proxy_destroy_pending(void* c);
+bool can_unload();
 void drain_destroys_on_unload();
 bool inside_frame();
 void destroy_untracked(void* c); // tests (BUG-0507): the game's destroy without the mod's bookkeeping

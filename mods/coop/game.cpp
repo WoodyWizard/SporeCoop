@@ -2553,6 +2553,15 @@ static void drain_destroys(void* ticket)
     });
 }
 
+bool can_unload()
+{
+    // Session teardown itself may retire more cinematic actors.
+    if (leaving_stage() || (g_destroy_defer && in_creature_stage() && cinematic_playing()))
+        return false;
+    drain_destroys_on_unload();
+    return g_destroy_later.entries.empty();
+}
+
 void drain_destroys_on_unload()
 {
     // mod.reload / mod.unload run outside Present. The posted pump may already have been purged.

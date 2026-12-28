@@ -1,5 +1,8 @@
 // Mod manager: loads mods\<name>.dll through shadow copies so they can be rebuilt
 // and hot-reloaded while the game is running.
+#include <map>
+
+#ifndef SK_MOD_OPS_PORTABLE_ONLY
 #include "core.h"
 
 #include <memory>
@@ -178,25 +181,58 @@ bool mod_load(const std::string& name, std::string& err)
     return load_into(m, err);
 }
 
-bool mod_unload(const std::string& name, std::string& err)
+// Optional export, independent of the ABI 1 SkModInfo layout.
+static bool ready_to_unload(SkMod* m)
+{
+    auto ready = (int (*)())(void*)GetProcAddress(m->module, "sporekit_mod_can_unload");
+    return !ready || ready();
+}
+
+} // namespace sk
+#endif
+
+namespace sk {
+
+// Leave hooks, save filters and queues intact until the mod can finish teardown.
+// Only kit code is posted. Waiting a frame avoids spinning in the window message pump.
+static std::map<SkMod*, bool> g_deferred; // latest request wins (true = reload)
+
+static bool change_module(const std::string& name, bool reload, std::string& err, bool retry = false)
 {
     SkMod* m = find_mod(name);
     if (!m || !m->module) {
+        if (reload)
+            return mod_load(name, err);
         err = "not loaded";
         return false;
     }
+    if (!ready_to_unload(m)) {
+        bool first = g_deferred.insert_or_assign(m, reload).second;
+        if (first) {
+            if (!retry)
+                logf(m, SK_INFO, "unload deferred until pending cleanup completes");
+            run_after_frames(1, [name, m, generation = m->generation] {
+                run_outside_frame([name, m, generation] {
+                    auto request = g_deferred.extract(m);
+                    if (request.empty() || !m->module || m->generation != generation)
+                        return;
+                    std::string why;
+                    if (!change_module(name, request.mapped(), why, true))
+                        logf(m, SK_ERROR, "deferred mod change failed: %s", why.c_str());
+                });
+            });
+        }
+        return true;
+    }
+    g_deferred.erase(m);
     unload_from(m);
-    return true;
+    return !reload || mod_load(name, err);
 }
 
-bool mod_reload(const std::string& name, std::string& err)
-{
-    SkMod* m = find_mod(name);
-    if (m && m->module)
-        unload_from(m);
-    return mod_load(name, err);
-}
+bool mod_unload(const std::string& name, std::string& err) { return change_module(name, false, err); }
+bool mod_reload(const std::string& name, std::string& err) { return change_module(name, true, err); }
 
+#ifndef SK_MOD_OPS_PORTABLE_ONLY
 void mods_load_all()
 {
     g_host.inside_frame = []() -> int { return in_frame(); };
@@ -248,4 +284,5 @@ void mods_shutdown()
         unload_from(it->get());
 }
 
+#endif
 } // namespace sk
