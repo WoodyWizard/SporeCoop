@@ -31,6 +31,7 @@
 #pragma once
 
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -68,7 +69,7 @@ struct Player {
 };
 
 // FNV-1a 32 (the file's check sum)
-inline uint32_t fnv32(const std::string& s)
+inline uint32_t fnv32(std::string_view s)
 {
     uint32_t h = 0x811C9DC5u;
     for (unsigned char c : s)
@@ -195,6 +196,16 @@ inline std::string esc(const std::string& s)
     }
     return o.empty() ? "%" : o; // "%" alone: the empty text
 }
+template <class T>
+inline bool parse_number(std::string_view text, T& out, int base = 10)
+{
+    if (text.empty())
+        return false;
+    const char* end = text.data() + text.size();
+    auto r = std::from_chars(text.data(), end, out, base);
+    return r.ec == std::errc{} && r.ptr == end;
+}
+
 inline bool unesc(const std::string& s, std::string& out)
 {
     out.clear();
@@ -208,7 +219,7 @@ inline bool unesc(const std::string& s, std::string& out)
         if (i + 2 >= s.size())
             return false;
         unsigned v = 0;
-        if (sscanf(s.substr(i + 1, 2).c_str(), "%2x", &v) != 1)
+        if (!parse_number(std::string_view(s).substr(i + 1, 2), v, 16))
             return false;
         out += (char)v;
         i += 2;
@@ -307,10 +318,15 @@ public:
         size_t endl = text.rfind("\nend ");
         if (endl == std::string::npos)
             return Parsed::Damaged;
-        unsigned sum = 0;
-        if (sscanf(text.c_str() + endl + 1, "end %8x", &sum) != 1 || sum != fnv32(text.substr(0, endl + 1)))
+        std::string_view body(text.data(), endl + 1);
+        std::string_view checksum = std::string_view(text).substr(endl + 5);
+        if (checksum.ends_with('\n'))
+            checksum.remove_suffix(1);
+        if (checksum.ends_with('\r'))
+            checksum.remove_suffix(1);
+        uint32_t sum = 0;
+        if (checksum.size() != 8 || !parse_number(checksum, sum, 16) || sum != fnv32(body))
             return Parsed::Damaged;
-        std::string body = text.substr(0, endl + 1);
         std::map<std::string, Record> wr;
         std::map<std::string, Player> pl;
         std::string fw;
@@ -320,40 +336,43 @@ public:
         bool first = true;
         while (pos < body.size()) {
             size_t nl = body.find('\n', pos);
-            std::string line = body.substr(pos, nl - pos);
+            std::string_view line = body.substr(pos, nl - pos);
             pos = nl + 1;
             if (!line.empty() && line.back() == '\r')
-                line.pop_back();
+                line.remove_suffix(1);
             if (line.empty())
                 continue;
             std::vector<std::string> t = split(line);
+            if (t.empty())
+                continue;
             if (first) {
                 if (t.size() < 2 || t[0] != "sporecoop-store" || t[1] != std::to_string(kFormat))
                     return Parsed::Damaged;
                 first = false;
                 continue;
             }
-            if (t[0] == "world" && t.size() == 2) {
-                if (!unesc(t[1], fw))
+            // Never skip a malformed player header and attach its records to the preceding player.
+            if (t[0] == "world") {
+                if (t.size() != 2 || !unesc(t[1], fw))
                     return Parsed::Damaged;
-            } else if (t[0] == "saved" && t.size() == 2) {
-                sv = atoll(t[1].c_str());
-            } else if (t[0] == "w" && t.size() == 4) {
+            } else if (t[0] == "saved") {
+                if (t.size() != 2 || !parse_number(t[1], sv))
+                    return Parsed::Damaged;
+            } else if (t[0] == "w") {
                 Record r;
-                if (!feature_ok(t[1]) || !rec(t[2], t[3], r))
+                if (t.size() != 4 || !feature_ok(t[1]) || !rec(t[2], t[3], r))
                     return Parsed::Damaged;
                 wr[t[1]] = std::move(r);
-            } else if (t[0] == "p" && t.size() == 4) {
-                if (!key_ok(t[1]) || pl.size() >= kMaxPlayers)
+            } else if (t[0] == "p") {
+                if (t.size() != 4 || !key_ok(t[1]) || pl.size() >= kMaxPlayers)
                     return Parsed::Damaged;
                 Player& p = pl[t[1]];
-                p.seen = atoll(t[2].c_str());
-                if (!unesc(t[3], p.name))
+                if (!parse_number(t[2], p.seen) || !unesc(t[3], p.name))
                     return Parsed::Damaged;
                 cur = &p;
-            } else if (t[0] == "r" && t.size() == 4) {
+            } else if (t[0] == "r") {
                 Record r;
-                if (!cur || !feature_ok(t[1]) || !rec(t[2], t[3], r))
+                if (t.size() != 4 || !cur || !feature_ok(t[1]) || !rec(t[2], t[3], r))
                     return Parsed::Damaged;
                 cur->recs[t[1]] = std::move(r);
             }
@@ -539,27 +558,24 @@ public:
     }
 
 private:
-    static std::vector<std::string> split(const std::string& line)
+    static std::vector<std::string> split(std::string_view line)
     {
         std::vector<std::string> t;
         size_t a = 0;
-        while (a < line.size()) {
+        // At most four valid fields. A fifth is enough to detect an invalid row.
+        while (a < line.size() && t.size() < 5) {
             size_t b = line.find(' ', a);
             if (b == std::string::npos)
                 b = line.size();
             if (b > a)
-                t.push_back(line.substr(a, b - a));
+                t.emplace_back(line.substr(a, b - a));
             a = b + 1;
         }
         return t;
     }
     static bool rec(const std::string& ver, const std::string& data, Record& r)
     {
-        int v = atoi(ver.c_str());
-        if (v < 0 || v > 65535 || ver.empty() || ver.find_first_not_of("0123456789") != std::string::npos)
-            return false;
-        r.ver = (uint16_t)v;
-        return unhex(data, r.data);
+        return parse_number(ver, r.ver) && unhex(data, r.data);
     }
     void prune()
     {

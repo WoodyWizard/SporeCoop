@@ -114,6 +114,20 @@ static void test_bad_files()
     std::string badhex = "sporecoop-store 1\nworld game3/madas.spo\nw a 1 0g\n";
     snprintf(sum, sizeof sum, "end %08x\n", pstore::fnv32(badhex));
     CHECK(r.parse(badhex + sum, "game3/madas.spo") == Parsed::Damaged);
+
+    // Exercise the parser past the checksum, including incomplete known rows and future extensions.
+    auto parse_row = [&](const std::string& row) {
+        std::string body = "sporecoop-store 1\nworld game3/madas.spo\n" + row + "\n";
+        snprintf(sum, sizeof sum, "end %08x\n", pstore::fnv32(body));
+        return r.parse(body + sum, "game3/madas.spo");
+    };
+    CHECK(parse_row("w a 4294967297 00") == Parsed::Damaged);
+    CHECK(parse_row("p host 3x name") == Parsed::Damaged);
+    CHECK(parse_row("p host 30 bad%2x") == Parsed::Damaged);
+    CHECK(parse_row("saved 9223372036854775808") == Parsed::Damaged);
+    CHECK(parse_row("p host 10 host\np broken\nr progress 1 11") == Parsed::Damaged && r.players.empty());
+    CHECK(parse_row("future alpha beta gamma delta extra") == Parsed::Ok);
+    CHECK(parse_row("    ") == Parsed::Ok);
 }
 
 // BUG-1107 / BUG-1109: another game under the same name finds nothing by its key; the name is a fallback only on the
