@@ -7,6 +7,7 @@
 #include <string>
 
 #include "../sporekit/path_mask.h"
+#include "../sporekit/report_ini.h"
 
 static int g_fail;
 static bool g_old;
@@ -112,6 +113,14 @@ static void test_covered()
     CHECK(!m.covered(std::string("C:\\Users\\") + kIvanUtf8 + "X\\Documents"));
 }
 
+static void test_report_ini()
+{
+    const std::string text = "\xEF\xBB\xBF Password =sample\r\n[recent]\r\nSeRVer7=example.invalid\n"
+                             "server_mode=manual\nlast_address=example.invalid";
+    CHECK(sk::redact_ini(text) == " Password =(hidden in reports)\n[recent]\r\nSeRVer7=(hidden in reports)\n"
+                                 "server_mode=manual\nlast_address=(hidden in reports)\n");
+}
+
 int main(int argc, char** argv)
 {
     g_old = argc > 1 && !strcmp(argv[1], "--old");
@@ -120,6 +129,7 @@ int main(int argc, char** argv)
     test_other_letters();
     test_invalid_utf8();
     test_covered();
+    test_report_ini();
     if (g_fail)
         printf("path_mask_tests: %d FAILED%s\n", g_fail, g_old ? " (--old)" : "");
     else

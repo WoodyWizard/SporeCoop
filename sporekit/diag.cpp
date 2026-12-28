@@ -9,6 +9,7 @@
 //  - ExitProcess is logged (a game that closes itself leaves its exit code in the log)
 #include "core.h"
 #include "inifile.h"
+#include "report_ini.h"
 #include "../updater/pending.h"
 
 #include <d3d9.h>
@@ -583,53 +584,6 @@ static std::vector<std::wstring> files_in_by_mtime(const std::wstring& dir, cons
     return out;
 }
 
-// a settings file without the address of the last host joined (a friend's IP)
-static std::vector<uint8_t> redacted_ini(const std::vector<uint8_t>& d)
-{
-    std::string s = skini::to_utf8_text(std::string(d.begin(), d.end())), out; // UTF-16 since BUG-0142
-    // BUG-1791 (CORE-12): strip leading UTF-8 BOM on line 1 so key matching works on BOM-prefixed INI files
-    if (s.size() >= 3 && (unsigned char)s[0] == 0xEF && (unsigned char)s[1] == 0xBB && (unsigned char)s[2] == 0xBF)
-        s.erase(0, 3);
-    auto should_redact_key = [](const std::string& raw_key) {
-        size_t a = 0, b = raw_key.size();
-        while (a < b && (raw_key[a] == ' ' || raw_key[a] == '\t' || raw_key[a] == '\r' ||
-                         raw_key[a] == '\v' || raw_key[a] == '\f'))
-            a++;
-        while (b > a && (raw_key[b - 1] == ' ' || raw_key[b - 1] == '\t' || raw_key[b - 1] == '\r' ||
-                         raw_key[b - 1] == '\v' || raw_key[b - 1] == '\f'))
-            b--;
-        std::string k;
-        k.reserve(b - a);
-        for (size_t j = a; j < b; j++) {
-            unsigned char c = (unsigned char)raw_key[j];
-            k.push_back((char)(c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c));
-        }
-        if (k == "last_address" || k == "password")
-            return true;
-        if (k.size() > 6 && k.compare(0, 6, "server") == 0) {
-            for (size_t j = 6; j < k.size(); j++)
-                if (k[j] < '0' || k[j] > '9')
-                    return false;
-            return true;
-        }
-        return false;
-    };
-    size_t i = 0;
-    while (i < s.size()) {
-        size_t e = s.find('\n', i);
-        std::string line = s.substr(i, e == std::string::npos ? std::string::npos : e - i + 1);
-        size_t eq = line.find('=');
-        if (eq != std::string::npos && should_redact_key(line.substr(0, eq)))
-            line = line.substr(0, eq + 1) + "(hidden in reports)\n";
-        out += line;
-        if (e == std::string::npos)
-            break;
-        i = e + 1;
-    }
-    out = mask_paths(out); // BUG-1124: a path in a setting (a save folder, a mod's path)
-    return std::vector<uint8_t>(out.begin(), out.end());
-}
-
 // BUG-1124: the text files of an archive (logs, reports) without private paths, also those written by an older
 // version or before the masks were right (logs of earlier runs); minidumps and screenshots stay as they are
 static void masked_text(const std::string& name, std::vector<uint8_t>& d)
@@ -930,7 +884,9 @@ std::string diag_write_bundle_with(const char* reason, const std::string& existi
         try {
             std::vector<uint8_t> d;
             if (read_file_tail(mods + L"\\" + f, cap, d)) {
-                std::vector<uint8_t> red = redacted_ini(d);
+                std::string text = skini::to_utf8_text(std::string(d.begin(), d.end()));
+                std::string clean = mask_paths(redact_ini(std::move(text)));
+                std::vector<uint8_t> red(clean.begin(), clean.end());
                 d.clear();
                 d.shrink_to_fit();
                 if (!core_ini && red.size() > kBundleMax - total) {
