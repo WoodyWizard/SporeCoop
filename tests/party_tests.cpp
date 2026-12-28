@@ -191,6 +191,24 @@ static void scenario_difficulty()
     CHECK(scenario_percent(k300, 2, false) == 300);
 }
 
+static void test_forget_puppets()
+{
+    static int released;
+    modes::Adapter a{};
+    a.despawn = [](void*) { ++released; };
+    int marker;
+    for (uint32_t mode : {modes::kTribe, modes::kCiv, modes::kCreature, modes::kCell, modes::kScenario, modes::kSpace}) {
+        a.mode = mode;
+        const modes::Adapter* adapter = &a;
+        void* puppet = &marker;
+        int before = released;
+        modes::forget_puppet(adapter, puppet);
+        modes::forget_puppet(adapter, puppet);
+        CHECK(!puppet && !adapter);
+        CHECK(released == before + (mode == modes::kTribe || mode == modes::kCiv));
+    }
+}
+
 static void test_puppet_spawns()
 {
     static modes::PuppetSpawns spawns;
@@ -230,6 +248,7 @@ static void test_puppet_spawns()
 int main()
 {
     test_puppet_spawns();
+    test_forget_puppets();
     percents();
     scaling();
     kills();

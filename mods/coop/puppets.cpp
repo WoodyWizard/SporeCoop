@@ -335,7 +335,7 @@ void forget_puppets() // world changed or the local player left it (editor, load
     clear_all_pass_puppets(); // BUG-1715 (CRE-36)
     for (auto& [id, r] : g_remotes) {
         cocoon::puppet_gone(id, r.puppet, false); // WP-K
-        if (r.puppet) {
+        if (r.puppet && r.puppet_adapter && !modes::owns_marker(r.puppet_adapter->mode)) {
             game::puppet_unregister(r.puppet);
             if (g_lifecycle_fix)
                 creature_hp::forget_puppet(r.puppet); // BUG-1055: no reported health kept for this address
@@ -345,8 +345,8 @@ void forget_puppets() // world changed or the local player left it (editor, load
                 g_stray_serials.push_back(r.puppet_serial); // BUG-1714 (CRE-32)
             }
         }
-        r.puppet = nullptr;
-        r.puppet_adapter = nullptr;
+        modes::forget_puppet(r.puppet_adapter, r.puppet);
+        r.puppet_serial = 0;
     }
     clear_puppet_models();
 }
@@ -1149,7 +1149,7 @@ void drive_puppet(Remote& r, double now)
         despawn(r);
     }
     if (!r.puppet) {
-        if (g_mode == modes::kTribe || g_mode == modes::kCiv) {
+        if (modes::owns_marker(g_mode)) {
             spawn_puppet(r, s, g_local, now); // plain C++ cursor markers
         } else {
             g_spawns.request(r.id, {s, g_mode, g_world, game::stage_epoch(g_mode), r.join_serial},

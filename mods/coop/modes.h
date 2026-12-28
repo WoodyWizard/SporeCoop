@@ -3,10 +3,10 @@
 #pragma once
 
 #include <cstdint>
-#include <string>
-
 #include <map>
+#include <string>
 #include <utility>
+
 #include "net/protocol.h"
 
 namespace drive { struct State; }
@@ -41,6 +41,17 @@ struct Adapter {
     // name tags go "up" along the planet normal; flat worlds (cell) use +z instead
     bool flat;
 };
+
+inline bool owns_marker(uint32_t mode) { return mode == kTribe || mode == kCiv; }
+
+// The simulation tears down its own entities. RTS cursor markers are allocated by the mod.
+inline void forget_puppet(const Adapter*& adapter, void*& puppet)
+{
+    if (puppet && adapter && owns_marker(adapter->mode))
+        adapter->despawn(puppet);
+    puppet = nullptr;
+    adapter = nullptr;
+}
 
 // A spawn request owns a copy of the sampled pose. Resolve the player, adapter and
 // local avatar again at dispatch instead of borrowing them from the frame.
