@@ -1189,6 +1189,56 @@ static void city_ornament_rules()
     printf("  city_ornament_rules ok\n");
 }
 
+static void deferred_bodies()
+{
+    using namespace game;
+    DestroyQueue queue;
+    DestroyPump pump;
+    WorldToken token{addr(5), 10, 7};
+    LiveRef proxy{addr(1), 0, 0x18EB45Eu}, local{addr(2), 13, proxy.noun}, ship{addr(3), 14, 0x18EBADCu};
+    queue.entries[proxy.p] = {proxy, token, false, true};
+    queue.entries[local.p] = {local, token, true, false};
+    queue.entries[ship.p] = {ship, token, false, false};
+    CHECK(!queue.find(proxy.p, 1)); // a queued serial of zero is not a wildcard
+    CHECK(queue.cinematic_count() == 1 && queue.entries.size() == 3);
+    void* members[]{local.p, proxy.p};
+    void** end = members + 2;
+    auto owned = [&](void* c) {
+        auto* d = queue.find(c, c == local.p ? local.serial : proxy.serial);
+        return d && d->proxy;
+    };
+    CHECK(savestrip::compact_ptr_span(members, end, owned) == 1);
+    CHECK(end == members + 1 && members[0] == local.p);
+    std::vector<LiveRef> bindings{ship, {ship.p, 15, ship.noun}};
+    int destroyed = 0;
+    auto world = [&] { return token; };
+    auto drop = [&](const LiveRef& old) { forget_binding(bindings, old); };
+    auto remove = [&](const LaterDestroy& d) {
+        if (d.cinematic)
+            return false;
+        CHECK(d.ref.p == proxy.p && owned(proxy.p)); // still excluded during DestroyInstance
+        ++destroyed;
+        return true;
+    };
+    // The unload drain needs no posted callback. The old ship address is already reused.
+    queue.drain(world, [&](LiveRef r) { return r.p != ship.p; }, drop, remove);
+    CHECK(destroyed == 1 && queue.entries.size() == 1 && !owned(proxy.p));
+    CHECK(bindings.size() == 1 && bindings.front().serial == 15);
+    queue.entries[ship.p] = {ship, token, false, false};
+    pump.scanned = token;
+    pump.next_scan = 1.25;
+    CHECK(!pump.due(token, true, 1.01) && pump.due(token, true, 1.26));
+    CHECK(pump.due(token, false, 1.01));
+    ++token.world_serial;
+    CHECK(pump.due(token, true, 1.01));
+    queue.drain(world, [](LiveRef) { return true; }, drop, remove);
+    CHECK(queue.entries.empty() && destroyed == 1);
+    pump.queued = true;
+    const auto ticket = pump.generation;
+    pump.reset();
+    CHECK(!pump.queued && pump.generation != ticket);
+}
+
 static void frame_probe()
 {
     static bool present;
@@ -1208,6 +1258,7 @@ static void frame_probe()
 int main()
 {
     frame_probe();
+    deferred_bodies();
     ornament_fade_rules();
     city_ornament_rules();
     arrival_wait();

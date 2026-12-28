@@ -370,7 +370,7 @@ void remove_strays(double now)
             game::herd_of(s.c) == s.herd &&
             game::species_instance(s.c) == s.species && !game::is_puppet(s.c) && s.c != game::avatar()) {
             LOG("a puppet left over from before (%p, herd %p) removed", s.c, s.herd);
-            game::destroy_creature(s.c);
+            game::destroy_proxy(s.c);
             g_puppet_stats.strays_removed++;
         }
     }

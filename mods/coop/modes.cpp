@@ -412,7 +412,7 @@ static void creature_despawn(void* p)
 {
     game::air_hold(p, false);
     creature_hp::forget_puppet(p);
-    game::destroy_creature(p);
+    game::destroy_proxy(p);
 }
 
 // BUG-1254: in an adventure the partner's puppet was made as in the Creature stage: from the partner's Creature-stage
@@ -1019,15 +1019,14 @@ std::string space_puppet_hp(void* u)
 
 // DestroyInstance works for any cGameData; a puppet the game freed already (leaving a planet or a
 // system destroys every NPC UFO, the puppets too) is only forgotten
+static bool space_alive(void* u);
 static void space_despawn(void* u)
 {
+    // Check the spawning serial and mission before handing a LiveRef to the destroy queue.
+    if (!space_alive(u))
+        return;
     g_ufo_ident.erase(u);
-    if (game::ufo_listed(u)) {
-        game::destroy_creature(u);
-    } else {
-        game::g_ufos_freed++;
-        game::puppet_unregister(u);
-    }
+    game::destroy_creature(u);
 }
 
 // the game removes NPC UFOs on its own: driving a freed puppet crashed the host (play_space.py,

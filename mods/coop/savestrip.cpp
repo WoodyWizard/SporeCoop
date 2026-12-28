@@ -499,7 +499,7 @@ static void avatar_herd_save_start()
     for (void** p = b; p != e; ++p) {
         void* c = *p;
         bool fallback_ours = c && c != av && !game::pack_member(c) &&
-                             (game::is_puppet(c) || (g_pending_fix && game::destroy_pending(c)));
+                             (game::is_puppet(c) || (g_pending_fix && game::proxy_destroy_pending(c)));
         if (fallback_ours) {
             game::LiveRef cr = game::live_ref(c, kCreatureNoun);
             if (cr) {
@@ -590,6 +590,10 @@ static bool creature_filter(void* o, uint32_t noun)
     g_herd_seen.insert(game::herd_of(o)); // every creature, the avatar and the pack included
     if (o == game::avatar_field()) // (avatar() is null during the quit message's save, BUG-0264)
         return false;
+    // A detached guest proxy may still be in a vanilla nest or posse until DestroyInstance.
+    // Vote before the herd test so rebuild also strips it from behavior and kept herd vectors.
+    if (g_pending_fix && game::proxy_destroy_pending(o))
+        return true;
     if (g_ah_removed.count(o)) // BUG-1675 (#6): fallback puppet removed from avatar_herd for this save
         return true;
     void* h = game::herd_of(o);
@@ -605,7 +609,7 @@ static bool creature_filter(void* o, uint32_t noun)
     // filters have voted on o, so creatures stripped by later filters (e.g. npc.cpp) do not pin an
     // empty mod-created own_kind_herd into g_keep_herds.
     return !game::pack_member(o) &&
-           (game::is_puppet(o) || npc::is_proxy(o) || (g_pending_fix && game::destroy_pending(o)));
+           (game::is_puppet(o) || npc::is_proxy(o));
 }
 
 // P0-01: temporarily compact stripped objects out of cGameBehaviorManager's update vector

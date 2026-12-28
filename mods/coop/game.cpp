@@ -16,6 +16,7 @@
 #include "call_guard.h"
 #include "off_main.h"
 #include "stage_epoch.h"
+#include "world_id.h"
 #include "swap_ledger.h"
 #include "actor_scope.h"
 #include "audio.h"
@@ -2422,46 +2423,43 @@ void* spawn_creature(const net::Vec3& pos, void* species, void* herd, bool reuse
 // the creature world the pointers belong to: the noun manager's avatar (it stays through the
 // editors, a load or a stage change replaces it) and the world counter (BUG-0119: a reused avatar
 // address is not the same world)
-struct WorldToken {
-    void* av;
-    uint32_t epoch;
-    bool operator!=(const WorldToken& o) const { return av != o.av || epoch != o.epoch; }
-};
 bool inside_frame() { return sk_inside_frame(H); }
 
 static WorldToken world_now()
 {
     void* nm = g_ready ? cdecl_call<void*>(a_NounGet) : nullptr;
-    return {nm ? field<void*>(nm, kNounAvatarOff) : nullptr, world_epoch()};
+    return {nm ? field<void*>(nm, kNounAvatarOff) : nullptr, world_epoch(), world_id::tracker().cur.serial};
 }
-struct LaterDestroy {
-    void* first;           // the creature
-    WorldToken second;     // the world when queued
-    uint32_t serial = 0;   // BUG-0825: its cGameData::mID when queued
-    bool cinematic = false;
-};
-static std::vector<LaterDestroy> g_destroy_later;
+static DestroyQueue g_destroy_later;
 static DestroyPump g_destroy_pump;
+// Session teardown itself queues despawns. Only a new world invalidates their identities.
+WORLD_STATE("game.destroy_later", nullptr, [] {
+    g_destroy_later.entries.clear();
+    g_destroy_pump.reset();
+}, []() -> size_t { return g_destroy_later.entries.size() + g_destroy_pump.queued; });
 static uint32_t g_destroys_deferred = 0, g_destroys_late = 0, g_destroys_not_same = 0;
 // BUG-0825 (class BUG-0426): a creature of ours queued for destruction during a cinematic was destroyed when the
 // cinematic ended if its address was still a listed creature; the game may have freed it meanwhile and built another
 // creature there (an NPC of the world: the block comes back within frames), which then went too, and counted as a
 // puppet (no AI, stripped from saves) while queued. Now the queue keeps the serial: an entry whose object is not the
-// one queued is dropped (and is no puppet of ours) in every frame, also during the cinematic.
+// one queued is dropped (and is no puppet of ours) on the next scan, also during the cinematic.
 // BUG-0825: verify deferred destroy identity via LiveRef before destroying.
 static bool g_destroy_defer = true; // tests: off = at once, as before (coop.npc cinedefer off)
 COOP_FIX("npc.cinedefer", "BUG-0018", g_destroy_defer, "creature: creatures removed during a cinematic go when it is over");
 void set_destroy_defer(bool on) { g_destroy_defer = on; }
 
-bool destroy_pending(void* c)
+static LaterDestroy* pending_body(void* c)
 {
-    if (!c)
-        return false;
-    uint32_t ser = skg::readable(c, 0x28) ? object_serial(c) : 0;
-    for (auto& d : g_destroy_later)
-        if (d.first == c && (!d.serial || ser == d.serial))
-            return true;
-    return false;
+    if (!c || g_destroy_later.entries.empty() || !skg::readable(c, 0x28))
+        return nullptr;
+    return g_destroy_later.find(c, object_serial(c));
+}
+
+bool destroy_pending(void* c) { return pending_body(c) != nullptr; }
+bool proxy_destroy_pending(void* c)
+{
+    auto* d = pending_body(c);
+    return d && d->proxy;
 }
 
 static bool cinematic_running()
@@ -2472,32 +2470,34 @@ static bool cinematic_running()
 
 bool cinematic_playing() { return g_ready && cinematic_running(); }
 
-void destroy_creature(void* c)
+static void remove_body(void* c, bool proxy, void (*before_destroy)(void*))
 {
     if (!g_ready || !c)
         return;
-    bool in_frame = inside_frame();
-    bool animal = (in_frame || g_destroy_defer) && noun_id(c) == 0x18EB45Eu;
-    bool cinematic = animal && g_destroy_defer && cinematic_running();
-    bool defer = animal && DestroyPump::wait(in_frame, cinematic);
-    // a puppet or proxy that waits stays one (BUG-0066): no AI of its own (h_NPCTickAI), not an
-    // NPC for host_tick to send to the guests. It leaves the puppet list when it is destroyed.
-    if (!defer)
-        puppet_unregister(c); // also used for UFOs and other cGameData puppets
-    if (defer) {
-        if (destroy_pending(c))
-            return;
-        g_destroy_later.push_back({c, world_now(), object_serial(c), cinematic});
+    if (auto* d = pending_body(c)) {
+        d->proxy |= proxy;
+        if (before_destroy)
+            d->before_destroy = before_destroy;
+        return;
+    }
+    const uint32_t noun = noun_id(c);
+    const bool cinematic = noun == 0x18EB45Eu && g_destroy_defer && cinematic_running();
+    if (DestroyPump::wait(inside_frame(), cinematic) || before_destroy) {
+        g_destroy_later.entries[c] = {{c, object_serial(c), noun}, world_now(), cinematic, proxy, before_destroy};
         if (cinematic)
             g_destroys_deferred++;
         else
             destroy_deferred_tick();
         return;
     }
+    puppet_unregister(c);
     void* nm = cdecl_call<void*>(a_NounGet);
     if (nm)
         thiscall<void>(a_DestroyInstance, nm, c);
 }
+
+void destroy_creature(void* c) { remove_body(c, false, nullptr); }
+void destroy_proxy(void* c, void (*before_destroy)(void*)) { remove_body(c, true, before_destroy); }
 
 void destroy_instance(void* obj)
 {
@@ -2515,63 +2515,58 @@ void destroy_untracked(void* c)
         thiscall<void>(a_DestroyInstance, nm, c);
 }
 
-static void drain_destroys(void*)
+static void drain_destroys(void* ticket)
 {
+    if ((uintptr_t)ticket != g_destroy_pump.generation)
+        return;
     g_destroy_pump.queued = false;
-    if (g_destroy_later.empty())
+    if (g_destroy_later.entries.empty() || leaving_stage())
         return;
-    WorldToken world = world_now();
-    // another world since (a load, the stage left): the pointer may be another object now. It is
-    // dropped at once, also while a cinematic of the new world plays, and is no puppet of ours
-    for (auto it = g_destroy_later.begin(); it != g_destroy_later.end();)
-        if (it->second != world) {
-            H->log(M, SK_INFO, "deferred destroy of %p dropped: another world (avatar %p epoch %u -> %p %u)", it->first,
-                   it->second.av, it->second.epoch, world.av, world.epoch);
-            puppet_unregister(it->first);
-            it = g_destroy_later.erase(it);
-        } else
-            ++it;
-    // BUG-0825: freed meanwhile, or another creature at its address: not ours any more
-    for (auto it = g_destroy_later.begin(); it != g_destroy_later.end();) {
-        if (!alive(LiveRef{it->first, it->serial, 0x18EB45Eu})) {
-            H->log(M, SK_INFO, "deferred destroy of %p dropped: not the creature queued any more (BUG-0825)",
-                   it->first);
-            puppet_unregister(it->first);
-            g_destroys_not_same++;
-            it = g_destroy_later.erase(it);
-        } else {
-            ++it;
-        }
-    }
-    if (g_destroy_later.empty() || leaving_stage() || (g_destroy_defer && cinematic_running()))
-        return;
-    auto later = std::move(g_destroy_later);
-    g_destroy_later.clear();
+    g_destroy_pump.scanned = world_now();
+    g_destroy_pump.next_scan = H->time_seconds() + 0.25;
+    const bool cinema = g_destroy_defer && cinematic_running();
     void* nm = cdecl_call<void*>(a_NounGet);
-    for (auto& d : later) {
-        void* c = d.first;
-        if (world_now() != d.second || !alive(LiveRef{c, d.serial, 0x18EB45Eu}) || !nm) {
-            std::erase_if(g_puppets, [c, s = d.serial](const LiveRef& r) { return r.p == c && r.serial == s; });
-            continue;
+    g_destroy_later.drain(world_now, alive, [](const LiveRef& ref) {
+        forget_binding(g_puppets, ref);
+        g_destroys_not_same++;
+    }, [=](const LaterDestroy& d) {
+        if (!nm || (cinema && d.ref.noun == 0x18EB45Eu))
+            return false;
+        void* c = d.ref.p;
+        if (d.before_destroy) {
+            d.before_destroy(c);
+            if (d.world != world_now() || !alive(d.ref)) {
+                forget_binding(g_puppets, d.ref);
+                return true;
+            }
         }
         puppet_unregister(c);
         thiscall<void>(a_DestroyInstance, nm, c);
         if (d.cinematic)
             g_destroys_late++;
-    }
+        return true;
+    });
+}
+
+void drain_destroys_on_unload()
+{
+    // mod.reload / mod.unload run outside Present. The posted pump may already have been purged.
+    drain_destroys((void*)(uintptr_t)g_destroy_pump.generation);
 }
 
 void destroy_deferred_tick()
 {
-    if (!g_destroy_later.empty())
+    if (!g_destroy_later.entries.empty() && !g_destroy_pump.queued &&
+        g_destroy_pump.due(world_now(), g_destroy_defer && cinematic_running(), H->time_seconds()))
         g_destroy_pump.request(H->run_outside_frame, drain_destroys);
 }
 
 std::string destroy_deferred_status()
 {
-    char b[120];
-    snprintf(b, sizeof b, "destroys during cinematics: deferred=%u done_after=%u pending=%u not_same=%u", g_destroys_deferred,
-             g_destroys_late, (unsigned)g_destroy_later.size(), g_destroys_not_same);
+    char b[160];
+    snprintf(b, sizeof b, "destroys during cinematics: deferred=%u done_after=%u pending=%u not_same=%u queued=%u",
+             g_destroys_deferred, g_destroys_late, g_destroy_later.cinematic_count(), g_destroys_not_same,
+             (unsigned)g_destroy_later.entries.size());
     return b;
 }
 
@@ -3414,8 +3409,7 @@ void puppet_register(void* c)
         *found = spawned;
     // a new puppet in an object that still waited for its deferred destroy: that one is gone
     // (freed and reused by the game), the new one must not be destroyed or unregistered with it
-    for (auto it = g_destroy_later.begin(); it != g_destroy_later.end();)
-        it = it->first == c ? g_destroy_later.erase(it) : std::next(it);
+    g_destroy_later.entries.erase(c);
 }
 
 void puppet_unregister(void* c)

@@ -943,6 +943,17 @@ static void* creature_ui()
     return ui && !IsBadReadPtr(ui, 0x80) ? ui : nullptr;
 }
 
+static void remove_guest_posse(void* c)
+{
+    const auto ref = game::live_ref(c, kCreatureNoun);
+    if (!ref)
+        return;
+    if (void* ui = creature_ui(); ui && a_UiRemovePosse)
+        skg::thiscall<void>(a_UiRemovePosse, ui, c);
+    if (void* nm = game::noun_manager(); nm && a_NmRemovePosse && game::alive(ref))
+        skg::thiscall<void>(a_NmRemovePosse, nm, c);
+}
+
 static bool guest_pack_untrack_id(uint16_t id, const mirror::Ref* retiring = nullptr, bool destroy_after = false)
 {
     const auto* e = g_guest_my_pack.find(id);
@@ -950,34 +961,27 @@ static bool guest_pack_untrack_id(uint16_t id, const mirror::Ref* retiring = nul
         return false;
     const game::LiveRef ref{e->ref.p, e->ref.serial, e->ref.noun};
     g_guest_my_pack.erase(id);
-    if (!game::in_creature_stage() || !game::alive(ref))
+    if (!game::alive(ref))
         return false;
-    // BUG-1674 / BUG-1699 / BUG-1709 (CRE-04): defer UI/noun-manager posse mutations outside the frame,
-    // capturing a LiveRef; when called from destroy_proxy_object (destroy_after=true), destroy the creature
-    // AFTER a_UiRemovePosse and a_NmRemovePosse run so mPosseMembers COM refs & UI cards never leak.
-    auto do_remove = [ref, destroy_after]() {
-        void* live_c = game::live(ref);
-        if (!game::in_creature_stage() || !live_c)
-            return;
-        if (void* ui = creature_ui(); ui && a_UiRemovePosse)
-            skg::thiscall<void>(a_UiRemovePosse, ui, live_c);
-        if (void* nm = game::noun_manager(); nm && a_NmRemovePosse)
-            skg::thiscall<void>(a_NmRemovePosse, nm, live_c);
-        if (destroy_after) {
-            creature_hp::forget_puppet(live_c);
-            if (!game::is_destroyed(live_c))
-                game::destroy_creature(live_c);
-            else
-                game::puppet_unregister(live_c);
-        }
+    // BUG-1709: a retired packmate must be visible to SaveGame and unload from
+    // detach onward, even while its UI card still awaits the outside-frame pump.
+    if (destroy_after) {
+        creature_hp::forget_puppet(ref.p);
+        game::destroy_proxy(ref.p, remove_guest_posse);
+        return true;
+    }
+    if (!game::in_creature_stage())
+        return false;
+    auto do_remove = [ref]() {
+        if (game::in_creature_stage() && game::alive(ref))
+            remove_guest_posse(ref.p);
     };
-    if (H && H->run_outside_frame) {
+    if (H && H->run_outside_frame)
         H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
                              new std::function<void()>(std::move(do_remove)));
-        return destroy_after;
-    }
-    do_remove();
-    return destroy_after;
+    else
+        do_remove();
+    return false;
 }
 
 static void SK_THISCALL h_PosseRemove(void* posse, void* c, uint32_t a, uint32_t b)
@@ -2047,6 +2051,12 @@ static void pack_save_start()
     g_pack_save_suspended.clear();
     g_guest_pack_save_suspended.clear();
     g_guest_away_save_suspended.clear();
+    // A detached proxy no longer belongs to g_guest_my_pack. Finish its raw
+    // removal even after disconnect. The eventual UI cleanup is idempotent.
+    if (void* nm = game::noun_manager(); nm && a_NmRemovePosse)
+        for (void* c : read_posse_members(true))
+            if (game::proxy_destroy_pending(c))
+                skg::thiscall<void>(a_NmRemovePosse, nm, c);
     // Pass 3 (CC-02): include g_away_pack_locals so away-play local packmates stripped by savestrip never leave NULL
     // entries in mPosseMembers (+0x5C) causing a Frame-1 AV crash at EP1 0x00D53773 on reload.
     bool guest_has_tracked = !g_guest_my_pack.empty() || has_away_pack_locals();
@@ -2814,7 +2824,7 @@ std::string debug_ghost(uint16_t id)
     void* real = it->ref.p;
     px_rename(*it, g_ghost);
     creature_hp::forget_puppet(real);
-    game::destroy_creature(real);
+    game::destroy_proxy(real);
     char b[120];
     snprintf(b, sizeof b, "proxy %u: its creature %p destroyed, the proxy now names %p (no creature)\n", (unsigned)id, real, (void*)g_ghost);
     return b;
@@ -4604,7 +4614,7 @@ static void destroy_proxy_object(uint16_t id, const mirror::Ref& r)
 {
     const bool live_obj = (!g_proxy_identity_fix || ref_alive(r)) && !game::is_destroyed(r.p);
     // BUG-1709 (CRE-04): when destroying a live guest pack proxy, remove it from CreatureUI and mPosseMembers
-    // BEFORE game::destroy_creature runs (inside the deferred run_outside_frame callback) so COM refs never leak.
+    // BEFORE DestroyInstance runs (inside the same outside-frame callback) so COM refs never leak.
     if (guest_pack_untrack_id(id, &r, live_obj))
         return;
     // BUG-0842 / BUG-1715 (CRE-26): always call creature_hp::forget_puppet on every detach path
@@ -4616,10 +4626,10 @@ static void destroy_proxy_object(uint16_t id, const mirror::Ref& r)
         creature_hp::forget_puppet(r.p);
         game::puppet_unregister(r.p);
         if (!g_destroy_once_fix) // BUG-0850 off: 0.7.11.1, a second DestroyInstance of the destroyed proxy
-            game::destroy_creature(r.p);
+            game::destroy_proxy(r.p);
     } else {
         creature_hp::forget_puppet(r.p);
-        game::destroy_creature(r.p);
+        game::destroy_proxy(r.p, game::pack_member(r.p) ? remove_guest_posse : nullptr);
     }
 }
 static void destroy_proxy(uint16_t id)
