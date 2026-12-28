@@ -7,6 +7,8 @@
 #include <map>
 #include <vector>
 
+#include "stage_epoch.h"
+
 namespace game {
 
 // BUG-2037: in Creature Own-Wallet mode, override AddEvolutionPoints's floating "+N" gold popup from the paced
@@ -102,6 +104,11 @@ struct DestroyQueue {
     {
         auto it = entries.find(p);
         return it != entries.end() && it->second.ref.serial == serial ? &it->second : nullptr;
+    }
+
+    bool blocks_unload(bool cinematic, uint32_t stage) const
+    {
+        return cinematic && (!entries.empty() || stage == stage_epoch::kCreature || stage == stage_epoch::kTribe);
     }
 
     unsigned cinematic_count() const

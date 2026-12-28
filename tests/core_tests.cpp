@@ -1257,11 +1257,14 @@ namespace sk {
 static SkMod mod;
 static game::DestroyQueue bodies;
 static bool playing;
+static uint32_t stage;
 static int removed, unloads;
 static std::function<void()> next_frame, outside;
 static SkMod* find_mod(const std::string&) { return &mod; }
 static bool ready_to_unload(SkMod*)
 {
+    if (bodies.blocks_unload(playing, stage))
+        return false;
     bodies.drain([] { return game::WorldToken{}; }, [](auto) { return true; }, [](auto) {},
                  [](auto&) {
                      if (playing)
@@ -1344,6 +1347,24 @@ static void cinematic_reload()
     if (outside)
         std::exchange(outside, {})();
     CHECK(!mod.module && removed == 4 && unloads == 6);
+
+    // The Tribe epic is still live. Only epic_session_end would queue it.
+    CHECK(mod_reload("coop", error) && bodies.entries.empty());
+    stage = stage_epoch::kTribe;
+    playing = true;
+    CHECK(mod_reload("coop", error));
+    CHECK(next_frame && unloads == 6 && mod.generation == 7);
+    playing = false;
+    if (next_frame)
+        std::exchange(next_frame, {})();
+    if (outside)
+        std::exchange(outside, {})();
+    CHECK(!next_frame && unloads == 7 && mod.generation == 8);
+    CHECK(!bodies.blocks_unload(true, stage_epoch::kCiv));
+    CHECK(bodies.blocks_unload(true, stage_epoch::kCreature));
+    bodies.entries[addr(3)] = {{addr(3), 78, 0x18EB45E}, {}, true, true};
+    CHECK(bodies.blocks_unload(true, stage_epoch::kCiv));
+    bodies.entries.clear();
 }
 
 static void frame_probe()

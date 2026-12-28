@@ -2555,8 +2555,13 @@ static void drain_destroys(void* ticket)
 
 bool can_unload()
 {
-    // Session teardown itself may retire more cinematic actors.
-    if (leaving_stage() || (g_destroy_defer && in_creature_stage() && cinematic_playing()))
+    if (leaving_stage())
+        return false;
+    // Teardown can retire a puppet or the Tribe epic even with an empty queue.
+    uint32_t stage = mode_id();
+    if (stage == stage_epoch::kEdit || stage == stage_epoch::kEditor)
+        stage = world_id::tracker().cur.mode;
+    if (g_destroy_later.blocks_unload(g_destroy_defer && cinematic_playing(), stage))
         return false;
     drain_destroys_on_unload();
     return g_destroy_later.entries.empty();
