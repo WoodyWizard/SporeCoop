@@ -78,7 +78,7 @@ constexpr unsigned kLostAfter = 32;
 // joined by the receiver; this caps what a receiver collects for one message
 constexpr size_t kMaxReliable = 1u << 20;
 // BUG-1742: hard ceiling on unacknowledged reliable messages in rel_out_ (strictly < 65536 - kRelWindow)
-// so 16-bit next_rel_id_ can never wrap onto an unacknowledged entry in rel_out_
+// so the 16-bit wire id can never wrap onto an unacknowledged entry in rel_out_
 constexpr size_t kMaxRelOut = 32768;
 
 class Connection {
@@ -118,7 +118,7 @@ public:
     size_t pending_bytes() const { return rel_out_bytes_; } // BUG-1108: payload bytes of the reliable messages not acked yet
     // the rel_id the next reliable message (or its first piece) gets; with it a caller marks the
     // messages it sends: [before, after) of one send
-    uint16_t next_rel_id() const { return next_rel_id_; }
+    uint16_t next_rel_id() const { return (uint16_t)next_rel_id_; }
     // every reliable message with a rel_id in [lo, hi) was acknowledged by the peer (its transport
     // has it and delivers it in order), BUG-0542
     bool rel_acked(uint16_t lo, uint16_t hi) const
@@ -149,7 +149,7 @@ public:
 private:
     struct OutMsg {
         uint8_t type;
-        uint16_t rel_id;
+        uint32_t rel_id;
         std::vector<uint8_t> payload;
         bool more = false; // a piece of a split message, more pieces follow (wire flag 2)
         uint32_t last_sent = 0;
@@ -160,7 +160,7 @@ private:
         uint16_t seq;
         uint64_t seq64 = 0; // monotonic send sequence (wrap-safe expiry before 16-bit seq reuse)
         uint32_t time;
-        std::vector<uint16_t> rel_ids;
+        std::vector<uint32_t> rel_ids;
         bool acked = false;
         bool lost = false; // counted in stats.lost
     };
@@ -188,7 +188,10 @@ private:
 
     std::deque<SentPkt> sent_rel_;
     std::deque<SentPkt> sent_unrel_;
-    uint16_t next_rel_id_ = 0;
+    // A delayed ACK for a retransmitted message can outlive a full turn of the
+    // 16-bit wire id. Keep the generation in both queues until SentPkt expires.
+    static_assert((kSentSeqMaxAge + 1) * 255 + kMaxRelOut + kRelWindow < UINT32_MAX);
+    uint32_t next_rel_id_ = 0;
     std::deque<OutMsg> rel_out_;
     size_t rel_out_bytes_ = 0; // the payload bytes in rel_out_ (BUG-1108)
     uint16_t next_rel_expected_ = 0;

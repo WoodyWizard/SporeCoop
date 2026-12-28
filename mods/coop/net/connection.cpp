@@ -137,7 +137,7 @@ bool Connection::build_packet(uint32_t now, std::vector<uint8_t>& out, bool reli
     static constexpr uint32_t kMaxRtoMs = 2000u;
     static constexpr uint32_t kMaxSilentRtoMs = 5000u;
     uint32_t rto = std::min((uint32_t)std::max(100.f, rtt_ms * 1.5f + 20.f), kMaxRtoMs);
-    uint16_t oldest = rel_out_.empty() ? 0 : rel_out_.front().rel_id; // rel_out_ is in rel_id order
+    uint32_t oldest = rel_out_.empty() ? 0 : rel_out_.front().rel_id; // rel_out_ is in rel_id order
     // BUG-0405: a guest that loads reads and acks its packets once per frame (frames of 200-950 ms):
     // every message sent in the last stall was resent at the rto although it waited in the guest's
     // socket. A message is sent again when a packet sent after it was acknowledged (it was lost) or
@@ -145,7 +145,7 @@ bool Connection::build_packet(uint32_t now, std::vector<uint8_t>& out, bool reli
     uint32_t silent_rto = std::min(std::max<uint32_t>(rto * 4, 1000u), kMaxSilentRtoMs);
     bool evidence = g_fix.bulk_acks;
     auto due = [&](const OutMsg& m) {
-        if ((uint16_t)(m.rel_id - oldest) >= kRelWindow)
+        if (m.rel_id - oldest >= kRelWindow)
             return false;
         if (m.sends == 0)
             return true;
@@ -157,7 +157,7 @@ bool Connection::build_packet(uint32_t now, std::vector<uint8_t>& out, bool reli
     };
     bool any_rel_due = false;
     for (auto& m : rel_out_) {
-        if ((uint16_t)(m.rel_id - oldest) >= kRelWindow)
+        if (m.rel_id - oldest >= kRelWindow)
             break;
         if (due(m)) {
             any_rel_due = true;
@@ -216,7 +216,7 @@ bool Connection::build_packet(uint32_t now, std::vector<uint8_t>& out, bool reli
     };
     auto pack_reliable = [&]() {
         for (auto& m : rel_out_) {
-            if ((uint16_t)(m.rel_id - oldest) >= kRelWindow)
+            if (m.rel_id - oldest >= kRelWindow)
                 break;
             if (!due(m))
                 continue;
@@ -225,7 +225,7 @@ bool Connection::build_packet(uint32_t now, std::vector<uint8_t>& out, bool reli
             w.u8(m.type);
             w.u8(m.more ? 3 : 1);
             w.u16((uint16_t)m.payload.size());
-            w.u16(m.rel_id);
+            w.u16((uint16_t)m.rel_id);
             w.raw(m.payload.data(), m.payload.size());
             if (m.sends > 0)
                 stats.resends++;
@@ -301,7 +301,7 @@ void Connection::ack_packet(SentPkt& p, uint32_t now)
         stats.rtt_max = sample;
     stats.rtt_sum += sample;
     stats.rtt_n++;
-    for (uint16_t id : p.rel_ids) {
+    for (uint32_t id : p.rel_ids) {
         auto it = std::find_if(rel_out_.begin(), rel_out_.end(),
                                [id](const OutMsg& m) { return m.rel_id == id; });
         if (it != rel_out_.end()) {

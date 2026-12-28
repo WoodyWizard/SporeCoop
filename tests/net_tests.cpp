@@ -6605,6 +6605,61 @@ static void test_net21_utf8_and_wire_truncation()
     }
 }
 
+// A packet can carry many reliable messages. Their wire ids wrap long before the
+// packet sequence does, while a delayed ACK for an earlier copy can still arrive.
+static void test_reliable_id_wrap_delayed_ack()
+{
+    printf("connection: a late ACK must not erase a new message with a reused wire id\n");
+    Connection a, b;
+    uint32_t now = 1000;
+    std::vector<uint8_t> packet, ack, delayed;
+    Writer w;
+    w.u8(1);
+    int delivered = 0;
+    auto receive = [&](uint8_t type, Reader& r) {
+        if (type == MSG_CHAT) {
+            CHECK(r.u8() == (delivered == 65536 ? 2 : 1));
+            delivered++;
+        }
+    };
+    auto send = [&] {
+        CHECK(a.build_packet(now, packet));
+        CHECK(b.on_packet(packet.data(), packet.size(), now, receive));
+    };
+    auto feedback = [&] {
+        b.ack_now();
+        CHECK(b.build_packet(now, ack));
+        CHECK(a.on_packet(ack.data(), ack.size(), now, receive));
+    };
+    a.send_reliable(MSG_CHAT, w);
+    send();
+    CHECK(b.build_packet(now, delayed));
+    // Advance beyond the ACK bit window before acknowledging the retransmission.
+    for (unsigned i = 0; i <= kAckWindow; i++) {
+        a.send_unreliable(MSG_PING, w);
+        send();
+    }
+    now += 2000;
+    send();
+    feedback();
+    CHECK(a.pending_reliable() == 0 && a.stats.resends == 1 && delivered == 1);
+    for (int i = 1; i < 65536; i += 128) {
+        for (int j = i; j < 65536 && j < i + 128; j++)
+            a.send_reliable(MSG_CHAT, w);
+        send();
+        feedback();
+    }
+    CHECK(a.next_rel_id() == 0 && a.pending_reliable() == 0 && delivered == 65536);
+    w.data[0] = 2;
+    a.send_reliable(MSG_CHAT, w);
+    CHECK(a.on_packet(delayed.data(), delayed.size(), now, receive));
+    CHECK(a.pending_reliable() == 1 && a.pending_bytes() == 1 && !a.rel_acked(0, 1));
+    now += 250;
+    send();
+    feedback();
+    CHECK(delivered == 65537 && a.pending_reliable() == 0 && a.rel_acked(0, 1));
+}
+
 // Wrap-safe SentPkt expiry (BUG-2117): after a lost reliable packet and a full 65536-packet 16-bit seq wrap
 // under rare reliable traffic (1 in 100 packets), SRTT must stay near true 10 ms RTT and retry delay ~100 ms.
 static void test_seq_wrap_rtt_stability()
@@ -7529,6 +7584,7 @@ int main(int argc, char** argv)
         {"test_net19_sreport_zip_hardening", test_net19_sreport_zip_hardening},
         {"test_net20_chat_and_net27_lobby_clamp", test_net20_chat_and_net27_lobby_clamp},
         {"test_net21_utf8_and_wire_truncation", test_net21_utf8_and_wire_truncation},
+        {"test_reliable_id_wrap_delayed_ack", test_reliable_id_wrap_delayed_ack},
         {"test_seq_wrap_rtt_stability", test_seq_wrap_rtt_stability},
         {"test_session_split_receive_flush", test_session_split_receive_flush},
         {"test_bug2130_initial_pose_after_welcome", test_bug2130_initial_pose_after_welcome},
