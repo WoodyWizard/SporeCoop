@@ -1552,11 +1552,6 @@ void* host_buy(void* city, int loco)
     if (!civ || !city)
         return nullptr;
     bool direct_guest = riv && civ != player_civ(); // BUG-1555: guest civ has mIsPlayer==0 on host (SpendMoney refills NPC budget)
-    // BUG-1688: enforce Air unlock (civ+0x298 >= 3, i.e. 4+ cities) and Coastal harbor check (city+0x32C)
-    if (loco == 2 && (!skg::readable(civ, 0x29C) || !civ_rivals_logic::civ_air_unlocked_level(F<int>(civ, 0x298)))) {
-        g_buy_fail = i18n::tr("air vehicles unlock at 4 cities");
-        return nullptr;
-    }
     if (loco == 1 && !civ_rivals::city_is_coastal(city)) {
         g_buy_fail = i18n::tr("this city has no harbor");
         return nullptr;
@@ -1586,9 +1581,14 @@ void* host_buy(void* city, int loco)
     float avail = direct_guest ? civ_rivals::civ_money(civ) : thiscall<float>(a_GetMoney, civ);
     if (!civlogic::can_pay(avail, cost))
         return nullptr;
+    // Losing the fourth city need not reset the nation's level or its Air key.
+    if (loco == 2 && !civ_rivals::civ_air_unlocked(civ)) {
+        g_buy_fail = i18n::tr("air vehicles unlock at 4 cities");
+        return nullptr;
+    }
     g_buy_fail = i18n::tr("the city cannot build it");
     uint32_t* key = thiscall<uint32_t*>(a_DesignKey, civ, skg::cdecl_call<int>(a_DesignId, purpose, loco));
-    if (!key)
+    if (!skg::readable(key, 12) || !civ_rivals_logic::vehicle_design_available(loco, key))
         return nullptr;
     void* v = thiscall<void*>(a_SpawnVehicle, city, purpose, loco, key[0], key[1], key[2], 0);
     if (!v)

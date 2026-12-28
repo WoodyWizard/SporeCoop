@@ -1803,6 +1803,16 @@ inline int vehicle_design_loco(uint32_t design_id)
 // BUG-1688: Air vehicles unlock at civ level >= 3 (4+ cities in cCivilization::AddCity 0x00BF44B0).
 inline bool civ_air_unlocked_level(int civ_level) { return civ_level >= 3; }
 
+inline bool civ_air_unlocked_now(int civ_level, size_t cities)
+{
+    return civ_air_unlocked_level(civ_level) && cities >= 4;
+}
+
+inline bool vehicle_design_available(int loco, const uint32_t* key)
+{
+    return key && (loco != 2 || key[0] != 0);
+}
+
 inline bool is_air_vehicle_design(uint32_t design_id)
 {
     return design_id == 0x441CD3E6u || design_id == 0x449C040Fu || design_id == 0x1A4E0708u;

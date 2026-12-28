@@ -1000,6 +1000,36 @@ static void test_city_order_fifo()
     CHECK(owner == guest);
 }
 
+static void test_deferred_air_buy()
+{
+    using namespace civ_rivals_logic;
+    int city;
+    current = {&city, 17, 0x018C43E8};
+    CityOrders orders;
+    auto buy = [&](int cities_at_spawn, uint32_t instance) {
+        int level = 3, cities = 4, slots = 1;
+        float money = 100;
+        uint32_t key[] = {11, 22, 33};
+        CHECK(civ_air_unlocked_now(level, cities) && vehicle_design_available(2, key));
+        void* task = nullptr;
+        CHECK(orders.request({current, 7, 2, 2}, [&](void* t) { task = t; }));
+        cities = cities_at_spawn; // The level and existing design can outlive the fourth city.
+        key[0] = instance;
+        auto order = orders.take(task, 7);
+        CHECK(order.city && order.arg == 2 && order.allowed(2));
+        if (slots && can_pay(money, 100) && civ_air_unlocked_now(level, cities) &&
+            vehicle_design_available(order.arg, key)) {
+            --slots;
+            money -= 100;
+        }
+        CHECK((slots == 1 && money == 100) || (slots == 0 && money == 0));
+        return slots == 0;
+    };
+    CHECK(!buy(3, 11)); // lost a city, old key still present
+    CHECK(!buy(4, 0));  // fourth city regained but the key is still cleared
+    CHECK(buy(4, 11));
+}
+
 static void test_vehicle_retarget_after_planner()
 {
     for (uint8_t latest : {kCmdMove, kCmdOrder}) {
@@ -1220,6 +1250,7 @@ int main()
     test_move_while_host_edits_city();
     test_planner_purchase();
     test_city_order_fifo();
+    test_deferred_air_buy();
     test_vehicle_retarget_after_planner();
     test_wp3_planner_turret_sell();
     test_space_planner_sync();

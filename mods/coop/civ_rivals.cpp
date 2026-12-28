@@ -905,13 +905,12 @@ bool city_is_coastal(void* city)
     return harbor_pos_is_coastal(h);
 }
 
-static bool civ_air_unlocked(void* civ)
+bool civ_air_unlocked(void* civ)
 {
     if (!civ || !skg::readable(civ, kCivLevel + 4))
         return false;
     // BUG-2032: require both civ level >= 3 and >= 4 live cities so 1-3 city nations never unlock Air early.
-    return civ_air_unlocked_level(F<int>(civ, kCivLevel)) &&
-           civ::vec_of((uint8_t*)civ + civ::kCivCities).size() >= 4;
+    return civ_air_unlocked_now(F<int>(civ, kCivLevel), civ::vec_of((uint8_t*)civ + civ::kCivCities).size());
 }
 
 static bool draft_air_locked(uint8_t actor)
