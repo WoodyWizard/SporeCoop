@@ -39,6 +39,50 @@ inline bool slot_in_pool(uint32_t slot, uint32_t high_water, uint32_t capacity, 
     return slot < high_water && slot < capacity;
 }
 
+// The full index includes the slot generation. The pool itself can be rebuilt
+// at the very same address on an editor return, so cell_forget also retires its ticket.
+struct CellRemovals {
+    uintptr_t ticket = 0;
+    uintptr_t pool = 0;
+    uint32_t epoch = 0;
+    std::unordered_set<uint32_t> indices;
+
+    void reset()
+    {
+        ++ticket;
+        indices.clear();
+    }
+
+    template<class Post, class Task>
+    void request(uint32_t idx, uintptr_t base, uint32_t stage, Post post, Task drain)
+    {
+        if (pool != base || epoch != stage) {
+            reset();
+            pool = base;
+            epoch = stage;
+        }
+        bool first = indices.empty();
+        indices.insert(idx);
+        if (first)
+            post(drain, (void*)++ticket);
+    }
+
+    template<class Remove>
+    void drain(void* arg, uintptr_t base, uint32_t stage, Remove remove)
+    {
+        if ((uintptr_t)arg != ticket)
+            return;
+        auto batch = std::exchange(indices, {});
+        if (!base || base != pool || stage != epoch)
+            return;
+        for (auto idx : batch) {
+            if ((uintptr_t)arg != ticket)
+                break;
+            remove(idx);
+        }
+    }
+};
+
 // BUG-0093: the slot argument of `coop.cell spawn <slot>`: a decimal number (no sign, nothing after
 // it) of a slot inside the pool's live range [1, highWater) and below 4096. atoi took "99999" or
 // "-1" and the command read a model pointer far outside the pool. The caller still checks that the

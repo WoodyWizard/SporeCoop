@@ -3170,6 +3170,7 @@ void on_unload()
     rejoin::shutdown(net::g_fix.join_seen); // a game closed in a session keeps its token for that host (BUG-1135)
     end_session(EndPath::Unload, true);
     game::drain_destroys_on_unload();
+    modes::drain_cells_on_unload();
 }
 
 // ---- support diagnostics (diag_coop.h, docs/REPORTING.md#reporting-support) ----

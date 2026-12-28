@@ -204,6 +204,7 @@ void cell_forget_one(void* c);    // BUG-1686: forget a single orphaned/dead pup
 uint32_t cell_create(const net::Vec3& pos, void* res_ref, int level, const uint32_t key[3], const net::Quat* rot);
 uint32_t cell_unknown_models(); // BUG-0455: cells not made because their model's creation is not here
 void cell_destroy(uint32_t idx);
+void drain_cells_on_unload();
 // BUG-0308: the Cell stage is being left (quit posted for a world load or the menu): no mirror creation
 // and no pool write of ours until the mode changes
 bool cell_leaving();

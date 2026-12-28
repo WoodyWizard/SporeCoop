@@ -25,6 +25,7 @@
 #include "world_name.h"
 #include "net/interp.h"
 
+namespace cellsync { extern bool g_our_destroy; }
 extern const SkHost* g_host_for_modes;
 extern SkMod* g_mod_for_modes;
 
@@ -1521,11 +1522,16 @@ std::string cell_puppet_anims()
     return out;
 }
 
+static cell_logic::CellRemovals g_cell_removals;
+WORLD_STATE("modes.cell_removals", nullptr, [] { g_cell_removals.reset(); },
+            [] { return g_cell_removals.indices.size(); });
+
 // The Cell stage was left (an editor, the Creature stage, a load): the pool the puppets lived in is
 // rebuilt or gone. Stale entries could match a new cell at the same address and index in the next
 // pool (h_SimUpdate would then pose an NPC as the partner); coop.cpp forgets the puppets themselves.
 void cell_forget()
 {
+    g_cell_removals.reset();
     g_cell_ids.clear();
     g_cell_pose.clear();
 }
@@ -1538,12 +1544,46 @@ void cell_forget_one(void* c)
     g_cell_pose.erase(c);
 }
 
+static uintptr_t cell_pool_base()
+{
+    auto* g = game::mode_id() == kCell && !cell_leaving() ? cell_game() : nullptr;
+    return g ? *(uintptr_t*)(g + 0x1C) : 0;
+}
+
+static void destroy_cell_now(uint32_t idx)
+{
+    // cell_at checks both halves, including the generation, against mapped pool memory.
+    if (!cell_at(idx) || *(uint32_t*)(cell_game() + 0x411C) == idx)
+        return;
+    if (uintptr_t a = S("Simulator::Cell::DestroyCell")) {
+        // The guest hook must not report a mod removal as an eat after deferral.
+        callguard::Hold our_destroy(cellsync::g_our_destroy);
+        skg::cdecl_call<void>(a, idx, 0, 0.f, 0);
+    }
+}
+
+static void drain_cells(void* ticket)
+{
+    g_cell_removals.drain(ticket, cell_pool_base(), game::stage_epoch(kCell), destroy_cell_now);
+}
+
+void drain_cells_on_unload()
+{
+    if (!g_cell_removals.indices.empty())
+        drain_cells((void*)g_cell_removals.ticket);
+}
+
 void cell_destroy(uint32_t idx)
 {
-    // DestroyCell(idx, spawnLoot, float, int): the game's own removal (setting hp 0 does not remove)
-    if (uintptr_t a = S("Simulator::Cell::DestroyCell"))
+    const auto pool = cell_pool_base();
+    if (!pool || !idx)
+        return;
+    if (game::inside_frame()) {
         if (cell_at(idx))
-            skg::cdecl_call<void>(a, idx, 0, 0.f, 0);
+            g_cell_removals.request(idx, pool, game::stage_epoch(kCell), g_host_for_modes->run_outside_frame, drain_cells);
+    } else {
+        destroy_cell_now(idx);
+    }
 }
 
 static uint8_t* cell_at_checked(void* cp)
