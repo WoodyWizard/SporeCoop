@@ -25,7 +25,11 @@ static std::vector<uint8_t> make_fake_png(uint8_t seed, size_t payload_len = 64)
     std::vector<uint8_t> out = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A,
                                 0x00, 0x00, 0x00, 0x0D, 'I',  'H',  'D',  'R'};
     out.resize(16 + payload_len);
-    for (size_t i = 16; i < out.size(); ++i)
+    // Use the 128x128 dimensions of a creation card, with synthetic data after the IHDR fields.
+    out[19] = out[23] = 128;
+    out[24] = 8;
+    out[25] = 6;
+    for (size_t i = 29; i < out.size(); ++i)
         out[i] = (uint8_t)((seed * 31u + i * 7u) & 0xFFu);
     return out;
 }
@@ -128,6 +132,27 @@ static void test_wire_codecs()
     CK(decode_png_msg(w3.data(), w3.size(), d3));
     CK(d3.hash == pm.hash && d3.group == pm.group && d3.sender == "Bob" && d3.name == "Sporeling");
     CK(d3.png == pm.png);
+
+    // The compressed size and content hash alone cannot bound the image passed to DecodePNG.
+    auto accepts_header = [&](size_t offset, uint8_t value) {
+        PngMsg changed = pm;
+        changed.png[offset] = value;
+        changed.hash = content_hash64(changed.png.data(), changed.png.size());
+        auto wire = encode_png_msg(changed);
+        PngMsg result;
+        return decode_png_msg(wire.data(), wire.size(), result);
+    };
+    CK(!accepts_header(11, 12)); // IHDR has a fixed length of 13 bytes
+    CK(!accepts_header(19, 0));  // zero width
+    CK(!accepts_header(23, 0));  // zero height
+    CK(!accepts_header(16, 1));  // over 16 million columns in a tiny card
+    CK(!accepts_header(20, 1));  // over 16 million rows
+    auto edge = pm.png;
+    edge[18] = edge[22] = 4;
+    edge[19] = edge[23] = 0;
+    CK(is_valid_png(edge.data(), edge.size())); // 1024 x 1024
+    edge[23] = 1;
+    CK(!is_valid_png(edge.data(), edge.size()));
 
     // Tampered byte must fail hash check
     auto bad_png = w3;

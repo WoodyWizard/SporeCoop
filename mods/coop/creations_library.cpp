@@ -236,6 +236,12 @@ static bool read_file_bytes(const std::wstring& path, std::vector<uint8_t>& out,
     return ok;
 }
 
+static bool read_cached_png(const std::wstring& path, uint64_t hash, std::vector<uint8_t>& png)
+{
+    return read_file_bytes(path, png) && is_valid_png(png.data(), png.size()) &&
+           content_hash64(png.data(), png.size()) == hash;
+}
+
 static void save_index_disk()
 {
     if (!ensure_lib_dir())
@@ -784,6 +790,15 @@ static void import_one_task(void*)
         return;
     std::wstring path = png_path_for(h);
 
+    // A file found on startup may predate the wire checks. Validate it before either native decoder.
+    std::vector<uint8_t> png;
+    if (!read_cached_png(path, h, png)) {
+        g_state.record_import_failure(h, now, g_lib_retry_fix);
+        g_import_fail++;
+        H->log(M, SK_WARN, "library: missing or invalid cached PNG %016llx", (unsigned long long)h);
+        return;
+    }
+
     // Decode embedded creation group & creation name from the PNG (BUG-9095, BUG-1583).
     uint32_t dec_group = 0;
     std::string dec_name;
@@ -905,9 +920,7 @@ static bool load_png_to_send(uint64_t hash, PngMsg& out)
         if ((it->second.flags & kFlagNoShare) != 0 || !is_creation_group(it->second.source_group))
             return false;
         std::vector<uint8_t> png;
-        if (!read_file_bytes(png_path_for(hash), png) || !is_valid_png(png.data(), png.size()))
-            return false;
-        if (content_hash64(png.data(), png.size()) != hash)
+        if (!read_cached_png(png_path_for(hash), hash, png))
             return false;
         out.hash = hash;
         out.group = it->second.source_group;

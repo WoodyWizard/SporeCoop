@@ -71,13 +71,17 @@ inline bool is_creation_group(uint32_t g)
 
 inline bool is_valid_png(const uint8_t* data, size_t len)
 {
-    static constexpr uint8_t kSig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
-    if (!data || len < 33u || len > kMaxPngBytes)
+    static constexpr uint8_t kHeader[] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A,
+                                          0, 0, 0, 13, 'I', 'H', 'D', 'R'};
+    if (!data || len < 33u || len > kMaxPngBytes || std::memcmp(data, kHeader, sizeof kHeader) != 0)
         return false;
-    if (std::memcmp(data, kSig, 8) != 0)
-        return false;
-    // First chunk must be IHDR (length 13 at bytes 8..11, tag "IHDR" at bytes 12..15)
-    return data[12] == 'I' && data[13] == 'H' && data[14] == 'D' && data[15] == 'R';
+    // Standard Sporepedia cards are 128x128. Allow larger cards but bound the pixel buffer
+    // independently of compressed size (at most 8 MiB even for 16-bit RGBA).
+    auto valid_dimension = [](const uint8_t* p) {
+        uint32_t n = (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3];
+        return n > 0 && n <= 1024;
+    };
+    return valid_dimension(data + 16) && valid_dimension(data + 20);
 }
 
 inline uint64_t content_hash64(const uint8_t* data, size_t len)
