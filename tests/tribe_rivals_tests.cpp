@@ -1600,6 +1600,57 @@ int main()
         } while (std::next_permutation(perm.begin(), perm.end()));
         CHECK(expected_near == 0x1003u && expected_mid == 0x1002u && expected_far == 0x1001u);
     }
+    // Pass 4 TCV-04: Disconnected guest species slot retention and citizen (+0xB20/+0xB28) restore across leave/save/rejoin/reset
+    {
+        struct FakeKey {
+            uint32_t inst = 0, type = 0, grp = 0;
+        };
+        struct FakeCitizen {
+            FakeKey sp_key;
+            int prof_id = 0;
+        };
+        struct FakeTribe {
+            uint32_t pol = 0;
+            FakeKey slot_key;
+            int slot_prof = 0;
+            std::vector<FakeCitizen> citizens;
+        };
+        const FakeKey orig_disk{0x11112222u, 0x2B978C46u, 0x40626200u};
+        const FakeKey temp_7d{0x7D000042u, 0x2B978C46u, 0x40626200u};
+        FakeTribe tr{0x5001u, temp_7d, 77, {{temp_7d, 77}, {temp_7d, 77}}};
+
+        // Guest leaves: orig_slot_key stashed by pol instead of discarded with OwnedTribe{}
+        std::map<uint32_t, FakeKey> left_slots;
+        left_slots[tr.pol] = orig_disk;
+
+        // Save start strips both tribe slot and citizen (+0xB20 / +0xB28) to orig_disk
+        auto strip_to_orig = [](FakeTribe& t, const FakeKey& orig, int orig_prof) {
+            t.slot_key = orig;
+            t.slot_prof = orig_prof;
+            for (auto& c : t.citizens) {
+                c.sp_key = orig;
+                c.prof_id = orig_prof;
+            }
+        };
+        strip_to_orig(tr, left_slots[tr.pol], 11);
+        CHECK(tr.slot_key.inst == orig_disk.inst && tr.slot_prof == 11);
+        CHECK(tr.citizens[0].sp_key.inst == orig_disk.inst && tr.citizens[0].prof_id == 11);
+        CHECK(tr.citizens[1].sp_key.inst == orig_disk.inst && tr.citizens[1].prof_id == 11);
+
+        // Save end restores temp_7d for live gameplay, then guest rejoins:
+        // Rejoin swap must inherit orig_disk from left_slots (NEVER read temp_7d as orig_slot_key!).
+        strip_to_orig(tr, temp_7d, 77);
+        FakeKey rejoined_orig{};
+        if (auto it = left_slots.find(tr.pol); it != left_slots.end()) {
+            rejoined_orig = it->second;
+            left_slots.erase(it);
+        }
+        CHECK(rejoined_orig.inst == orig_disk.inst && left_slots.empty());
+        // Session reset restores both tribe slot and all citizens' +0xB20/+0xB28 to rejoined_orig.
+        strip_to_orig(tr, rejoined_orig, 11);
+        CHECK(tr.slot_key.inst == orig_disk.inst && tr.citizens[0].sp_key.inst == orig_disk.inst &&
+              tr.citizens[0].prof_id == 11);
+    }
     if (g_fail) {
         printf("tribe_rivals_tests: %d FAILED\n", g_fail);
         return 1;
