@@ -2120,21 +2120,23 @@ static void handle_player_state(const net::PlayerState& s)
     r.id = s.id;
     if (r.name.empty())
         r.name = g_sess.name_of(s.id);
-    if (g_sess.role() == net::Role::Host) {
-        // A whole menu/load interval can pass between Civ ticks while the host is editing.
-        if (s.mode != modes::kCiv)
-            civ_rivals::on_peer_world_exit(s.id);
+    const bool host = g_sess.role() == net::Role::Host;
+    if (host) {
         if (s.mode == modes::kMenu)
             spacerivals::on_peer_menu_or_share(s.id);
         npc::on_player_state(s); // BUG-1770 (EARLY-18): drive Guest pack sneak/sprint from authoritative PlayerState
     }
-    // Duplicate and out-of-order packets must not refresh a knocked-out player's cached HP.
+    // Only accepted states can refresh cached HP or end the current Civ visit.
     const bool first = r.buf.empty();
     const uint32_t previous = first ? 0 : r.buf.latest().time_ms;
     const double received_at = H->time_seconds();
     r.buf.push(s, received_at);
-    if (g_sess.role() == net::Role::Host && (first || r.buf.latest().time_ms != previous))
+    if (host && (first || r.buf.latest().time_ms != previous)) {
         revive::note_player_state(s.id, received_at);
+        // A whole menu/load interval can pass between Civ ticks while the host is editing.
+        if (s.mode != modes::kCiv)
+            civ_rivals::on_peer_world_exit(s.id);
+    }
     if (s.id == 0)
         observe_dna_host_world(guest_dna_host_world());
 }
