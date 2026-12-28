@@ -948,6 +948,26 @@ static bool tag_boundary(char c)
     return c == '>' || c == '/' || c == ' ' || c == '\t' || c == '\r' || c == '\n';
 }
 
+// XML allows '>' in quoted values but never a literal '<' inside a tag.
+static size_t tag_end(const std::string& xml, size_t start)
+{
+    char quote = 0;
+    for (size_t i = start; i < xml.size(); ++i) {
+        char c = xml[i];
+        if (c == '<')
+            break;
+        if (quote) {
+            if (c == quote)
+                quote = 0;
+        } else if (c == '"' || c == '\'') {
+            quote = c;
+        } else if (c == '>') {
+            return i;
+        }
+    }
+    return std::string::npos;
+}
+
 bool parse_releases_atom(const std::string& web_latest, const std::string& response, std::vector<Release>& out)
 {
     out.clear();
@@ -965,8 +985,8 @@ bool parse_releases_atom(const std::string& web_latest, const std::string& respo
             pos = close + 3;
             continue;
         }
-        size_t gt = atom_xml.find_first_of("<>", pos + 1);
-        if (gt == std::string::npos || atom_xml[gt] != '>')
+        size_t gt = tag_end(atom_xml, pos + 1);
+        if (gt == std::string::npos)
             return false;
         if (ieq_ascii_n(atom_xml, pos, "<entry") && tag_boundary(atom_xml[pos + 6])) {
             if (in_entry)
@@ -1011,7 +1031,7 @@ bool parse_releases_atom(const std::string& web_latest, const std::string& respo
             pos = after_tag;
             continue;
         }
-        size_t open_end = atom_xml.find('>', after_tag);
+        size_t open_end = tag_end(atom_xml, after_tag);
         if (open_end == std::string::npos)
             break;
         size_t ee = find_ci(atom_xml, "</entry>", open_end + 1);
@@ -1033,21 +1053,7 @@ bool parse_releases_atom(const std::string& web_latest, const std::string& respo
                 p = (ce == std::string::npos || ce >= ee) ? ee : ce + 10;
                 continue;
             }
-            // Find end of this tag, respecting quoted attributes
-            size_t gt = lt + 1;
-            char q = 0;
-            while (gt < ee) {
-                char c = atom_xml[gt];
-                if (q) {
-                    if (c == q)
-                        q = 0;
-                } else if (c == '"' || c == '\'') {
-                    q = c;
-                } else if (c == '>') {
-                    break;
-                }
-                gt++;
-            }
+            size_t gt = tag_end(atom_xml, lt + 1);
             if (gt >= ee)
                 break;
             if (ieq_ascii_n(atom_xml, lt, "<link") && lt + 5 < gt && tag_boundary(atom_xml[lt + 5])) {

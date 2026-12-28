@@ -2078,6 +2078,12 @@ static void test_updater_security_and_semver()
     std::vector<upd::Release> atom_rels;
     CHECK(upd::parse_releases_atom(web, atom, atom_rels));
     CHECK(atom_rels.size() == 2 && atom_rels[0].version == "0.9.0-rc1" && atom_rels[1].version == "0.8.7.2");
+    // A quoted '>' does not end a self-closing entry or make a regular entry self-closing.
+    for (const char* attrs : {R"(<entry title="a > b"/>)", "<entry title='a > b'/>"}) {
+        std::string feed(atom);
+        feed.replace(feed.find("<entry>"), 7, std::string(attrs) + R"(<entry title="a /> b">)");
+        CHECK(upd::parse_releases_atom(web, feed, atom_rels) && atom_rels.size() == 2);
+    }
     std::string truncated(atom);
     truncated.resize(truncated.find("</entry>") + 8); // Only the RC made it over the network.
     CHECK(!upd::parse_releases_atom(web, truncated, atom_rels) && atom_rels.empty());
