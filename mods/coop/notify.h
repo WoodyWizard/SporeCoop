@@ -15,10 +15,10 @@ namespace notify {
 // font: the dialog text font of the co-op window (0 until it is known)
 void init(const SkHost* host, SkMod* mod, std::function<uint32_t()> font);
 // queue a notification (any thread, inside or outside the frame); kind: "chat", "join", "leave",
-// "danger", "good", "vote", "info", or null: guessed from the (English, system) text
+// "danger", "good", "vote", "info", "social_prompt", or null: guessed from the (English, system) text
 void show(const std::string& text, const char* kind = nullptr);
 // every frame: slide panels in / out
-void tick(double now);
+void tick(double now, bool can_answer);
 // remove every panel (session end is not needed: they expire; unload is)
 void shutdown();
 // the panels start at this screen y or lower (the co-op status block's bottom; 0 = no block)

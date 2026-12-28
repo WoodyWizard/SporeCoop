@@ -1082,7 +1082,7 @@ static void frame_observe(double now)
         squadron::frame_start(st, clock_ok); // BUG-0378 tests: the ships as drawn, before any write of ours
     }
     diag_tick(now);
-    notify::tick(now);
+    notify::tick(now, g_mode == modes::kCreature && !world::load_queued() && g_sess.connected());
     gamefixes::frame(); // BUG-0506: once
     game::world_epoch(); // BUG-0119: sees every frame outside the creature stage
     game::stage_epoch_tick(); // BUG-0217: before any message or module tick of this frame
@@ -3703,6 +3703,7 @@ static void init_player_modules()
         sreport::init(H, M, rc);
     }
     social::Ctx sc;
+    sc.prompt = [](const std::string& s) { feed_kind(s, "social_prompt"); };
     sc.sess = &g_sess;
     sc.feed = feed;
     sc.notice = [](const std::string& t) { notice(t, -1); };
