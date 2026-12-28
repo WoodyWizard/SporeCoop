@@ -1473,6 +1473,7 @@ static void cell_fill(void* cp, net::PlayerState& st)
 typedef skg::ResourceKey*(__cdecl* GetModelKey_t)(skg::ResourceKey*, void*);
 static GetModelKey_t o_GetModelKey;
 static bool g_force_key;
+CALL_GUARD("modes.force_key", g_force_key); // ERL-12: reset on SEH unwind out of CreateCellObject
 static skg::ResourceKey g_key;
 
 static void (*g_cell_model_filter)(uint32_t key[3], void* res); // BUG-1257 (cellsync_kin.cpp)
@@ -1621,6 +1622,12 @@ uint32_t cell_create(const net::Vec3& pos, void* res_ref, int level, const uint3
 {
     if (!model_known(key))
         return 0;
+    // ERL-08: CreateCellObject (0x00E74A67) indexes a 20-entry .rdata float table [0..19] with
+    // only -1 special-cased; preserve -1 sentinel (including 0xFF wire byte) and clamp others to [0, 19].
+    if (level == 255)
+        level = -1;
+    else if (level != -1)
+        level = std::clamp(level, 0, 19);
     ensure_model_hook();
     uint8_t* g = cell_game();
     uintptr_t create = S("Simulator::Cell::CreateCellObject");
@@ -1631,11 +1638,13 @@ uint32_t cell_create(const net::Vec3& pos, void* res_ref, int level, const uint3
     if (rot)
         q = {rot->x, rot->y, rot->z, rot->w};
     g_key = {key[0], key[1], key[2]};
-    g_force_key = o_GetModelKey && key[0] != 0;
-    // (query, pos, elevation, ref, level, sizeFactor, cellSize 0 = auto, applySize, orientation, collision group -1)
-    uint32_t idx = skg::cdecl_call<uint32_t>(create, *(void**)(g + 0x40FC), &p, 0.f, res_ref, level, 1.f, 0.f, 1,
-                                             (void*)&q, -1);
-    g_force_key = false;
+    uint32_t idx = 0;
+    {
+        callguard::Hold force_hold(g_force_key, o_GetModelKey && key[0] != 0);
+        // (query, pos, elevation, ref, level, sizeFactor, cellSize 0 = auto, applySize, orientation, collision group -1)
+        idx = skg::cdecl_call<uint32_t>(create, *(void**)(g + 0x40FC), &p, 0.f, res_ref, level, 1.f, 0.f, 1,
+                                        (void*)&q, -1);
+    }
     return cell_at(idx) ? idx : 0;
 }
 
@@ -1675,9 +1684,11 @@ static void* cell_spawn(const net::PlayerState& s, void* local)
     uint32_t forced[3] = {g_key.instance, g_key.type, g_key.group};
     if (!model_known(forced)) // (the own avatar's model: known; else the game's own choice for the resource)
         g_key.instance = 0;
-    g_force_key = o_GetModelKey && g_key.instance != 0;
-    uint32_t idx = skg::cdecl_call<uint32_t>(create, query, &p, 0.f, res, scale, 1.f, 1.f, 1, (void*)&q, 0);
-    g_force_key = false;
+    uint32_t idx = 0;
+    {
+        callguard::Hold force_hold(g_force_key, o_GetModelKey && g_key.instance != 0);
+        idx = skg::cdecl_call<uint32_t>(create, query, &p, 0.f, res, scale, 1.f, 1.f, 1, (void*)&q, 0);
+    }
     uint8_t* c = cell_at(idx);
     if (!c)
         return nullptr;

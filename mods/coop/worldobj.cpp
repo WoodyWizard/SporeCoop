@@ -25,6 +25,7 @@
 #include "game.h"
 #include "modes.h"
 #include "own_world.h"
+#include "pause_guard_rt.h"
 #include "realign.h"
 #include "rivals.h"
 #include "net/compat.h"
@@ -872,6 +873,15 @@ static void record_tool_last_pos(void* t, uint32_t ser, const net::Vec3& pos)
 }
 static bool g_tool_base_done;
 static bool g_tool_prev_swapped; // BUG-1684 (#3): reset g_tool_base on Tribe Rivals perspective swap
+static double g_tool_planner_closed_at = -100.0; // ERL-11: post-Planner RTT grace against shack snap-back
+static bool tool_planner_busy(double now)
+{
+    if (pause_guard::any_planner_open()) {
+        g_tool_planner_closed_at = now;
+        return true;
+    }
+    return now >= g_tool_planner_closed_at && now - g_tool_planner_closed_at < 1.5;
+}
 static void tool_collect(Items& out)
 {
     bool swapped = tribe_rivals::perspective_swapped();
@@ -931,6 +941,8 @@ static void tool_apply_now(void* t, const net::Vec3& pos, uint32_t local_st, uin
 {
     if (!t || !game::listed(t, kTribeToolNoun))
         return;
+    if ((local_st & kToolPlayer) && pause_guard::any_planner_open())
+        return; // ERL-11: never mutate/remove player-tribe shacks underneath live Village Planner
     if (host == kGone) {
         if (!tribe::remove_tool(t))
             return;
@@ -942,6 +954,8 @@ static void tool_apply_now(void* t, const net::Vec3& pos, uint32_t local_st, uin
 }
 static void tool_apply(const Item& l, uint32_t host)
 {
+    if ((l.st & kToolPlayer) && tool_planner_busy(H ? H->time_seconds() : 0.0))
+        return; // ERL-11: suppress player-tribe shack overrides while Village Planner is open or settling
     if (game::LiveRef r = game::live_ref(l.p, kTribeToolNoun)) {
         DeferredOp op{};
         op.type = DeferredOp::Type::ToolApply;
@@ -957,6 +971,8 @@ void set_tool_layout_sync_fn(ToolLayoutSyncFn fn) { g_sync_tool_layout = fn; }
 
 static bool move_tool_shack(void* tool, const net::Vec3& pos)
 {
+    if (pause_guard::any_planner_open())
+        return false; // ERL-11: never relocate shacks or mutate cTribe::mToolLayout during live Village Planner
     if (!game::set_object_position(tool, pos))
         return false;
     // CORE-01: sync cTribe::mToolLayout after moving an existing tool shack so Village Planner
@@ -981,6 +997,8 @@ static bool tool_place(const Item& l, const net::Vec3& hp, uint32_t host_st)
     // BUG-1662 (#1): relocate only matching tool type & tribe index, and apply Host yaw orientation outside frame.
     if ((l.st & 0xFFFFu) != (host_st & 0xFFFFu))
         return false;
+    if ((l.st & kToolPlayer) && tool_planner_busy(H ? H->time_seconds() : 0.0))
+        return false; // ERL-11: do not snap dragged/dropped shacks back while Village Planner is active
     game::LiveRef r = game::live_ref(l.p, kTribeToolNoun);
     if (!r)
         return false;
@@ -1068,6 +1086,11 @@ static bool tool_own(const Item& l, double now)
     ToolBuy& b = g_tool_buys[{l.p, l.id}];
     if (b.first == 0)
         b.first = now;
+    if (pause_guard::any_planner_open()) {
+        g_tool_planner_closed_at = now;
+        b.first = now; // ERL-11: hold off forwarding until the player finishes placing in Village Planner
+        return true;
+    }
     if (C.host_away && C.host_away()) {
         b.first = now; // pause 20 s timeout while host is away (e.g. in an editor)
         return true;
@@ -2379,6 +2402,7 @@ static void guest_reset()
     g_tool_last_pos.clear();
     g_tool_base_done = false;
     g_tool_prev_swapped = false;
+    g_tool_planner_closed_at = -100.0;
     g_cit_run.clear();
     g_cit_hold.clear();
     for (auto& g : g_g) {
@@ -2559,6 +2583,28 @@ static void reconcile(int k, double now, bool fresh)
         auto f = by_key.find({b.p, b.serial});
         if (f == by_key.end())
             return;
+        // ERL-11: while Village Planner is open or settling, do not snap player-tribe shacks back;
+        // once closed, let bound shacks moved locally forward via tool_own() before update() overrides them.
+        if (k == tool_kind() && (f->second->st & kToolPlayer)) {
+            if (tool_planner_busy(now))
+                return;
+            const std::pair<void*, uint32_t> tkey{f->second->p, f->second->id};
+            auto lp = g_tool_last_pos.find(tkey);
+            const bool moved_locally =
+                lp != g_tool_last_pos.end() && net::dist(f->second->pos, lp->second) > K.place_eps;
+            if (moved_locally) {
+                if (net::dist(f->second->pos, ps.first) <= K.place_eps) {
+                    record_tool_last_pos(f->second->p, f->second->id, f->second->pos);
+                    g_tool_buys.erase(tkey);
+                } else if (K.own && K.own(*f->second, now)) {
+                    return; // locally moved shack forwarding to Host: hold off snap-back
+                } else {
+                    g_tool_buys.erase(tkey);
+                }
+            } else {
+                g_tool_buys.erase(tkey);
+            }
+        }
         if (K.behind(f->second->st, ps.second)) {
             K.apply(*f->second, ps.second);
             g_st[k].applied++;
@@ -2568,6 +2614,10 @@ static void reconcile(int k, double now, bool fresh)
     };
     auto bind = [&](uint32_t id, const Item& l) -> Bind& {
         used.insert({l.p, l.id});
+        if (k == tool_kind()) {
+            g_tool_base.insert({l.p, l.id});
+            record_tool_last_pos(l.p, l.id, l.pos);
+        }
         Bind b;
         b.p = l.p;
         b.serial = l.id;

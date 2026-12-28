@@ -8,7 +8,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "adv_editor_logic.h"
 #include "adventure_logic.h"
@@ -232,6 +234,17 @@ static std::unordered_map<uint32_t, uint32_t> g_slot_to_uid;
 
 // Pending local UI creates on follower awaiting leader K_OP_APPLIED / K_OP_REJECT (tracks Paste moves & cancellations)
 static PendingCreateTracker g_pending_local_creates;
+// SGA-17: Leader marker UIDs created inside the currently open native history gesture
+// (for OpExtra::cancel_create on invalid drop/paste and folding Paste transforms into 1 undo entry).
+static std::unordered_set<uint32_t> g_leader_open_creates;
+// SGA-17: Follower marker creates staged while Spore's native history is open (StartHistory -> CommitHistory)
+// so invalid Paste/Drop sends 0 packets and valid Paste sends 1 OP_CREATE_MARKER at the final cursor transform.
+struct StagedFollowerCreate {
+    uint32_t slot_idx = 0;
+    wire::adv_editor::OpData op;
+    OpExtra extra;
+};
+static std::map<uint32_t, StagedFollowerCreate> g_follower_staged_creates;
 // Pending guest OP_UNDO / OP_REDO requests (client_op_id -> is_undo) for rolling back g_undo_router on K_OP_REJECT
 static std::unordered_map<uint32_t, bool> g_pending_undo_ops;
 // Restores res+0x14C (mbLockCaptain) on Follower SetCaptainAsset denial after caller 0x00ED3ABF overwrites it to 0
@@ -500,6 +513,28 @@ static int32_t native_first_class_id(void* data)
     if (!b || !e || e < b + kClassEntryStride || !skg::readable(b, 4))
         return -1;
     return *(int32_t*)b;
+}
+
+static std::unordered_set<int32_t> native_class_ids(void* data)
+{
+    std::unordered_set<int32_t> ids;
+    void* res = scenario_resource(data);
+    if (!res)
+        return ids;
+    uint8_t* b = skg::field<uint8_t*>(res, kResClassesBeginOff);
+    uint8_t* e = skg::field<uint8_t*>(res, kResClassesEndOff);
+    if (!b || !e || e <= b)
+        return ids;
+    size_t count = std::min<size_t>((size_t)(e - b) / kClassEntryStride, wire::adv_editor::kMaxMarkers);
+    for (size_t i = 0; i < count; i++) {
+        uint8_t* ent = b + i * kClassEntryStride;
+        if (!skg::readable(ent, 4))
+            break;
+        int32_t cid = *(const int32_t*)ent;
+        if (cid >= 0)
+            ids.insert(cid);
+    }
+    return ids;
 }
 
 static int32_t resolve_or_create_class(void* data, int32_t preferred_id, const wire::Key3& key)
@@ -865,7 +900,10 @@ struct SnapshotChunkWithElevs {
     }
 };
 
-static bool local_drag_active() { return !g_drag_leases.empty() || !g_dirty_xforms.empty(); }
+static bool local_drag_active()
+{
+    return !g_drag_leases.empty() || !g_dirty_xforms.empty() || is_native_history_open();
+}
 
 static void note_remote_editor_commit()
 {
@@ -1233,8 +1271,10 @@ static void broadcast_resource_blob_from_native_edit(const std::vector<uint8_t>&
 {
     if (is_ed_leader() && g_host.active() && connected()) {
         g_host.bump_rev_snapshot_only();
-        send_editor_blob(adv_editor_ext::BLOB_RESOURCE, blob);
+        // SGA-19: Broadcast K_SNAPSHOT ahead of paced BLOB_RESOURCE so Followers establish authoritative
+        // UIDs and rev before BLOB_RESOURCE finishes assembling (base_rev <= g_guest.state.rev).
         broadcast_snapshot_chunks();
+        send_editor_blob(adv_editor_ext::BLOB_RESOURCE, blob);
         if (void* data = scenario_data())
             send_current_meta(data);
     } else {
@@ -1339,6 +1379,11 @@ static void apply_scenario_resource_blob(void* data, const std::vector<uint8_t>&
     // Backup current resource before ClearScene so a mid-stream ResourceRead failure can recover cleanly (BUG-1696).
     std::vector<uint8_t> backup;
     serialize_scenario_resource(data, backup);
+    // SGA-18: Snapshot live cast classes prior to ClearScene/ResourceRead so Leader can detect classes
+    // restored by a Follower's native Undo RemoveClass and adopt their markers before Pass C runs.
+    std::unordered_set<int32_t> pre_classes;
+    if (is_ed_leader() && g_host.active() && preserve_markers)
+        pre_classes = native_class_ids(data);
 
     // Exact verified scene-reload sequence from EditHistory restore (0x00F46400)
     if (a_SelectionPtr && skg::readable((void*)a_SelectionPtr, 4)) {
@@ -1398,6 +1443,43 @@ static void apply_scenario_resource_blob(void* data, const std::vector<uint8_t>&
                 g_drag_leases.forget(uid);
             }
         }
+        // SGA-18: Adopt markers belonging to cast classes newly restored by the incoming BLOB_RESOURCE
+        // (e.g. Follower native Undo RemoveClass) before reconcile_snapshot_native_now Pass C runs.
+        if (ok) {
+            auto loaded_markers = scan_native_markers(data);
+            for (const auto& info : loaded_markers) {
+                if (info.class_id < 0 || pre_classes.count(info.class_id) != 0)
+                    continue;
+                if (g_host.state.markers.size() >= wire::adv_editor::kMaxMarkers)
+                    break;
+                wire::adv_editor::MarkerRec rec;
+                rec.uid = g_host.next_uid++;
+                if (rec.uid == 0)
+                    rec.uid = g_host.next_uid++;
+                rec.class_id = info.class_id;
+                rec.class_key = info.class_key;
+                rec.act = info.act;
+                for (int i = 0; i < 3; i++)
+                    rec.pos[i] = info.pos[i];
+                for (int i = 0; i < 4; i++)
+                    rec.rot[i] = info.rot[i];
+                rec.scale = info.scale;
+                g_host.state.markers[rec.uid] = rec;
+                if (valid_elevation(info.elevation))
+                    g_host.state.marker_elevations[rec.uid] = info.elevation;
+                bind_uid_slot(rec.uid, info.slot_idx);
+            }
+        }
+        reconcile_snapshot_native_now(data);
+        if (a_RefreshUI)
+            skg::cdecl_call<void>(a_RefreshUI);
+    } else if (is_ed_follower() && g_guest.synced && preserve_markers &&
+               (!has_base_rev || base_rev <= g_guest.state.rev)) {
+        // SGA-19: Follower already holds authoritative K_SNAPSHOT (and possibly newer K_OP_APPLIED deltas
+        // that arrived while this paced BLOB_RESOURCE drained). Reconcile the freshly reloaded scene
+        // against g_guest.state instead of overwriting g_guest.state via rebind_markers_after_reload.
+        g_uid_to_slot.clear();
+        g_slot_to_uid.clear();
         reconcile_snapshot_native_now(data);
         if (a_RefreshUI)
             skg::cdecl_call<void>(a_RefreshUI);
@@ -1413,10 +1495,11 @@ static void apply_scenario_resource_blob(void* data, const std::vector<uint8_t>&
             throttled_feed(player_label(actor_id) +
                            i18n::tr(" edited Acts / Adventure settings"));
         }
-        // Broadcast merged BLOB_RESOURCE + authoritative K_SNAPSHOT to ALL followers (no except_peer exclusion)
+        // Broadcast authoritative K_SNAPSHOT + merged BLOB_RESOURCE to ALL followers (no except_peer exclusion)
         // so concurrent senders cannot stay stuck on an older interleaved blob and always converge.
         if (is_ed_leader() && g_host.active() && connected()) {
             g_host.bump_rev_snapshot_only();
+            broadcast_snapshot_chunks();
             if (rebroadcast_merged) {
                 std::vector<uint8_t> merged;
                 if (serialize_scenario_resource(data, merged)) {
@@ -1424,7 +1507,6 @@ static void apply_scenario_resource_blob(void* data, const std::vector<uint8_t>&
                     send_editor_blob(adv_editor_ext::BLOB_RESOURCE, merged, 0xFF, 0xFF, origin);
                 }
             }
-            broadcast_snapshot_chunks();
         }
     }
 }
@@ -2089,6 +2171,8 @@ static void clear_local_editor_bindings(bool preserve_test_play_jobs = false, bo
     g_uid_to_slot.clear();
     g_slot_to_uid.clear();
     g_pending_local_creates.clear();
+    g_leader_open_creates.clear();
+    g_follower_staged_creates.clear();
     g_pending_undo_ops.clear();
     g_restore_lock_captain_valid = false;
     g_dirty_xforms.clear();
@@ -2164,6 +2248,8 @@ static void host_ensure_session(void* data, uint8_t skip_reset_peer)
     bool keep_barrier = (same_draft_save || had_active) && (g_last_remote_blob_rev > 0 || native_history_nonempty());
     g_uid_to_slot.clear();
     g_slot_to_uid.clear();
+    g_leader_open_creates.clear();
+    g_follower_staged_creates.clear();
     g_pending_undo_ops.clear();
     g_dirty_xforms.clear();
     g_drag_leases.clear();
@@ -2400,6 +2486,76 @@ static void release_settled_drag_leases(double now)
     flush_deferred_blobs();
 }
 
+// SGA-17: Fold a same-gesture transform (Paste cursor reposition or palette drop drag) directly into
+// the matching OP_CREATE_MARKER undo entry so 1 Paste = 1 Undo entry (and Redo recreates at P_new).
+static bool host_fold_open_create_transform(uint8_t actor, uint32_t uid, const wire::adv_editor::OpData& xop,
+                                            const OpExtra& xex)
+{
+    if (!g_host.active())
+        return false;
+    if (g_host.state.markers.find(uid) == g_host.state.markers.end())
+        return false;
+    auto hit = g_host.history.find(actor);
+    if (hit == g_host.history.end())
+        return false;
+    auto& uvec = hit->second.undo;
+    GestureEntry* create_entry = nullptr;
+    for (size_t i = uvec.size(); i-- > 0;) {
+        if (uvec[i].forward.kind == wire::adv_editor::OP_CREATE_MARKER && uvec[i].forward.uid == uid) {
+            create_entry = &uvec[i];
+            break;
+        }
+    }
+    if (!create_entry)
+        return false;
+    if (!apply_concrete_op(g_host.state, xop, &xex))
+        return false;
+    for (int i = 0; i < 3; i++)
+        create_entry->forward.pos[i] = xop.pos[i];
+    for (int i = 0; i < 4; i++)
+        create_entry->forward.rot[i] = xop.rot[i];
+    create_entry->forward.scale = xop.scale;
+    if (xex.has_elevation && valid_elevation(xex.elevation)) {
+        create_entry->forward_extra.has_elevation = true;
+        create_entry->forward_extra.elevation = xex.elevation;
+    }
+    g_host.state.rev++;
+    wire::adv_editor::OpApplied applied;
+    applied.hdr = {g_host.state.draft_key, g_host.state.session_id};
+    applied.rev = g_host.state.rev;
+    applied.actor_id = actor;
+    applied.client_op_id = 0;
+    applied.flags = 0;
+    applied.actor_undo_depth = g_host.undo_depth(actor);
+    applied.actor_redo_depth = g_host.redo_depth(actor);
+    applied.op = xop;
+    if (g_host.op_log.size() >= kMaxOpHistory) {
+        g_host.op_log.erase(g_host.op_log.begin());
+        if (!g_host.op_extra_log.empty())
+            g_host.op_extra_log.erase(g_host.op_extra_log.begin());
+    }
+    g_host.op_log.push_back(applied);
+    g_host.op_extra_log.push_back(xex);
+    OpAppliedWithExtra wire_msg{applied, xex};
+    broadcast_editor(wire::adv_editor::K_OP_APPLIED, wire_msg, true);
+    g_ops_tx++;
+    return true;
+}
+
+static void flush_follower_staged_creates()
+{
+    if (!is_ed_follower() || !g_guest.synced || g_follower_staged_creates.empty())
+        return;
+    for (auto& [slot_idx, sc] : g_follower_staged_creates) {
+        uint32_t cid = guest_send_op_req(sc.op, &sc.extra);
+        if (cid != 0) {
+            g_pending_local_creates.add(cid, slot_idx);
+            g_undo_router.mark_synced_gesture();
+        }
+    }
+    g_follower_staged_creates.clear();
+}
+
 static bool flush_dirty_transforms(bool force_all)
 {
     bool flushed = false;
@@ -2420,10 +2576,14 @@ static bool flush_dirty_transforms(bool force_all)
         OpExtra extra;
         extra.has_elevation = true;
         extra.elevation = pt.elevation;
-        if (is_ed_leader() && g_host.active())
-            host_commit_and_broadcast(my_id(), 0, op, false, nullptr, nullptr, nullptr, &extra);
-        else if (is_ed_follower() && g_guest.synced)
+        if (is_ed_leader() && g_host.active()) {
+            const bool folded = (g_leader_open_creates.count(pt.uid) != 0) &&
+                                host_fold_open_create_transform(my_id(), pt.uid, op, extra);
+            if (!folded)
+                host_commit_and_broadcast(my_id(), 0, op, false, nullptr, nullptr, nullptr, &extra);
+        } else if (is_ed_follower() && g_guest.synced) {
             guest_send_op_req(op, &extra);
+        }
         g_drag_leases.on_transform_flushed(pt.uid, g_now);
         flushed = true;
         it = g_dirty_xforms.erase(it);
@@ -2505,13 +2665,20 @@ static void* SK_THISCALL h_CreateMarker(void* data, int class_id, const float* p
         wire::adv_editor::OpApplied applied;
         if (host_commit_and_broadcast(my_id(), 0, op, false, &applied, nullptr, nullptr, &extra)) {
             bind_uid_slot(applied.op.uid, info.slot_idx);
+            if (is_native_history_open())
+                g_leader_open_creates.insert(applied.op.uid);
             g_undo_router.mark_synced_gesture();
         }
     } else if (is_ed_follower()) {
-        uint32_t cid = guest_send_op_req(op, &extra);
-        if (cid != 0) {
-            g_pending_local_creates.add(cid, info.slot_idx);
+        if (is_native_history_open()) {
+            g_follower_staged_creates[info.slot_idx] = {info.slot_idx, op, extra};
             g_undo_router.mark_synced_gesture();
+        } else {
+            uint32_t cid = guest_send_op_req(op, &extra);
+            if (cid != 0) {
+                g_pending_local_creates.add(cid, info.slot_idx);
+                g_undo_router.mark_synced_gesture();
+            }
         }
     }
     return created;
@@ -2556,13 +2723,20 @@ static void* SK_THISCALL h_CloneMarker(void* data, void* src_marker)
         wire::adv_editor::OpApplied applied;
         if (host_commit_and_broadcast(my_id(), 0, op, false, &applied, nullptr, nullptr, &extra)) {
             bind_uid_slot(applied.op.uid, info.slot_idx);
+            if (is_native_history_open())
+                g_leader_open_creates.insert(applied.op.uid);
             g_undo_router.mark_synced_gesture();
         }
     } else if (is_ed_follower()) {
-        uint32_t cid = guest_send_op_req(op, &extra);
-        if (cid != 0) {
-            g_pending_local_creates.add(cid, info.slot_idx);
+        if (is_native_history_open()) {
+            g_follower_staged_creates[info.slot_idx] = {info.slot_idx, op, extra};
             g_undo_router.mark_synced_gesture();
+        } else {
+            uint32_t cid = guest_send_op_req(op, &extra);
+            if (cid != 0) {
+                g_pending_local_creates.add(cid, info.slot_idx);
+                g_undo_router.mark_synced_gesture();
+            }
         }
     }
     return created;
@@ -2581,10 +2755,18 @@ static void SK_THISCALL h_DeleteMarker(void* data, void* marker)
     }
     auto it = g_slot_to_uid.find(info.slot_idx);
     if (it == g_slot_to_uid.end()) {
-        // Invalid Paste (0x00F00484) or quick invalid drop (0x00F03652) deleting a Follower's in-flight
-        // local create before K_OP_APPLIED arrives: mark it cancelled so K_OP_APPLIED sends OP_DELETE_MARKER.
-        if (is_ed_follower())
-            g_pending_local_creates.mark_cancelled_by_slot(info.slot_idx);
+        // Invalid Paste (0x00F00484) or quick invalid drop (0x00F03652) deleting a Follower's staged
+        // or in-flight local create before K_OP_APPLIED arrives.
+        if (is_ed_follower()) {
+            if (g_follower_staged_creates.erase(info.slot_idx) > 0) {
+                if (g_follower_staged_creates.empty() && is_native_history_open()) {
+                    g_undo_router.on_cancel_history();
+                    g_undo_router.mark_cancel_only();
+                }
+            } else {
+                g_pending_local_creates.mark_cancelled_by_slot(info.slot_idx);
+            }
+        }
         o_DeleteMarker(data, marker);
         return;
     }
@@ -2603,9 +2785,24 @@ static void SK_THISCALL h_DeleteMarker(void* data, void* marker)
     op.kind = wire::adv_editor::OP_DELETE_MARKER;
     op.uid = uid;
     if (is_ed_leader()) {
-        if (host_commit_and_broadcast(my_id(), 0, op, false)) {
+        // SGA-17: Leader invalid Paste/Drop deletes a marker created inside the currently open
+        // native history gesture: erase the matching OP_CREATE_MARKER via OpExtra::cancel_create
+        // instead of pushing a second OP_DELETE_MARKER undo entry that resurrects it on Ctrl+Z.
+        OpExtra del_ex;
+        const bool cancelling_open_create = is_native_history_open() && g_leader_open_creates.erase(uid) > 0;
+        if (cancelling_open_create)
+            del_ex.cancel_create = true;
+        if (host_commit_and_broadcast(my_id(), 0, op, false, nullptr, nullptr, nullptr,
+                                      cancelling_open_create ? &del_ex : nullptr)) {
             unbind_uid(uid);
-            g_undo_router.mark_synced_gesture();
+            if (cancelling_open_create) {
+                if (g_leader_open_creates.empty()) {
+                    g_undo_router.on_cancel_history();
+                    g_undo_router.mark_cancel_only();
+                }
+            } else {
+                g_undo_router.mark_synced_gesture();
+            }
             callguard::Hold applying(g_applying);
             o_DeleteMarker(data, marker);
         }
@@ -2629,13 +2826,27 @@ static void SK_THISCALL h_SyncMarkerTransform(void* data, void* marker, bool sna
     auto it = g_slot_to_uid.find(info.slot_idx);
     if (it == g_slot_to_uid.end()) {
         o_SyncMarkerTransform(data, marker, snap);
-        // Track cursor moves on an in-flight Follower create (e.g. Ctrl+C / Ctrl+V Paste) so
-        // K_OP_APPLIED forwards the final cursor transform instead of snapping back to P_old.
+        // Track cursor moves on staged (SGA-17) or in-flight Follower creates (e.g. Ctrl+C / Ctrl+V Paste)
+        // so CommitHistory / K_OP_APPLIED sends the final cursor transform without double-undo.
         if (is_ed_follower()) {
             NativeMarkerInfo post_info;
-            if (read_marker_info(data, marker, post_info))
-                g_pending_local_creates.update_transform(info.slot_idx, post_info.pos, post_info.rot, post_info.scale,
-                                                         post_info.elevation);
+            if (read_marker_info(data, marker, post_info)) {
+                auto sit = g_follower_staged_creates.find(info.slot_idx);
+                if (sit != g_follower_staged_creates.end()) {
+                    for (int i = 0; i < 3; i++)
+                        sit->second.op.pos[i] = post_info.pos[i];
+                    for (int i = 0; i < 4; i++)
+                        sit->second.op.rot[i] = post_info.rot[i];
+                    sit->second.op.scale = post_info.scale;
+                    sit->second.extra.has_elevation = true;
+                    sit->second.extra.elevation = post_info.elevation;
+                } else {
+                    if (g_pending_local_creates.find_by_slot(info.slot_idx) && is_native_history_open())
+                        g_undo_router.mark_synced_gesture();
+                    g_pending_local_creates.update_transform(info.slot_idx, post_info.pos, post_info.rot,
+                                                             post_info.scale, post_info.elevation);
+                }
+            }
         }
         return;
     }
@@ -2845,14 +3056,20 @@ static void __cdecl h_CancelHistory()
         o_CancelHistory();
     if (!game::on_main() || !hooks_active())
         return;
+    g_leader_open_creates.clear();
+    g_follower_staged_creates.clear();
     restore_lock_captain_if_pending(scenario_data());
     g_undo_router.on_cancel_history();
+    flush_deferred_blobs();
 }
 
 static void SK_THISCALL h_StartHistory(void* data)
 {
-    if (hooks_active())
+    if (hooks_active()) {
+        g_leader_open_creates.clear();
+        g_follower_staged_creates.clear();
         g_undo_router.on_native_start(g_last_remote_blob_rev);
+    }
     if (o_StartHistory)
         o_StartHistory(data);
 }
@@ -2864,8 +3081,11 @@ static void SK_THISCALL h_CommitHistory(void* data)
         return;
     }
     restore_lock_captain_if_pending(data);
+    if (is_ed_follower() && !g_follower_staged_creates.empty())
+        flush_follower_staged_creates();
     if (!g_dirty_xforms.empty())
         flush_dirty_transforms(true);
+    g_leader_open_creates.clear();
     release_all_drag_leases();
     UndoRoute route = g_undo_router.on_commit_history(g_last_remote_blob_rev);
     CommitHistoryAction act = decide_commit_history_action(route);
@@ -2891,6 +3111,7 @@ static void SK_THISCALL h_CommitHistory(void* data)
                 skg::field<uint32_t>(hist, 0x18) += 1u;
         }
     }
+    flush_deferred_blobs();
 }
 
 // BUG-1671 / BUG-1739: Sync all planet/terraform edits (sculpt/paint, colors, themes, water/temp/atmo/sun sliders,
@@ -2967,11 +3188,14 @@ static void SK_THISCALL h_ClearAdventure(void* data)
     g_host.state.captain_key = native_captain_key(data);
     g_uid_to_slot.clear();
     g_slot_to_uid.clear();
+    g_leader_open_creates.clear();
+    g_follower_staged_creates.clear();
     g_dirty_xforms.clear();
     g_drag_leases.clear();
     g_sel_leases.clear();
     g_undo_router.clear();
     g_host.bump_rev_snapshot_only();
+    broadcast_snapshot_chunks();
     if (g_editor_full_fix) {
         std::vector<uint8_t> blob;
         if (serialize_scenario_resource(data, blob))
@@ -2989,7 +3213,6 @@ static void SK_THISCALL h_ClearAdventure(void* data)
         }
         send_current_meta(data);
     }
-    broadcast_snapshot_chunks();
 }
 
 // #302 P2 #5: Adventure Title / Description / Tags live on cScenarioData +0x4C/+0x5C/+0x6C (outside cScenarioResource).
@@ -4097,9 +4320,21 @@ void tick(double now)
                                           wire::adv_editor::LEASE_EXPIRED, e.uid, e.owner, 0};
             broadcast_editor(wire::adv_editor::K_LEASE, lm, true);
         }
-        flush_dirty_transforms(false);
-        release_settled_drag_leases(now);
-        flush_deferred_blobs();
+        // SGA-20: Never flush idle transforms, drop drag leases, or trigger deferred blob reloads while
+        // Spore keeps native drag/paste EditHistory open; renew held drag leases during long pauses instead.
+        if (!is_native_history_open()) {
+            flush_dirty_transforms(false);
+            release_settled_drag_leases(now);
+            flush_deferred_blobs();
+        } else {
+            for (auto& [uid, pt] : g_dirty_xforms) {
+                if (now - pt.last_lease_renew >= kLeaseRenewPeriodSec) {
+                    pt.last_lease_renew = now;
+                    request_lease_local(uid, wire::adv_editor::LEASE_ACQUIRE);
+                    g_drag_leases.on_drag_acquire(uid, now);
+                }
+            }
+        }
         tick_selection_lease(data, now);
     } else if (is_ed_follower()) {
         if (!host_reads_editor())
@@ -4125,9 +4360,21 @@ void tick(double now)
         if (!g_guest.synced && now - g_last_hello_sent >= kHelloPeriodSec)
             guest_send_hello_sync(dk);
         if (g_guest.synced) {
-            flush_dirty_transforms(false);
-            release_settled_drag_leases(now);
-            flush_deferred_blobs();
+            if (!is_native_history_open()) {
+                if (!g_follower_staged_creates.empty())
+                    flush_follower_staged_creates();
+                flush_dirty_transforms(false);
+                release_settled_drag_leases(now);
+                flush_deferred_blobs();
+            } else {
+                for (auto& [uid, pt] : g_dirty_xforms) {
+                    if (now - pt.last_lease_renew >= kLeaseRenewPeriodSec) {
+                        pt.last_lease_renew = now;
+                        request_lease_local(uid, wire::adv_editor::LEASE_ACQUIRE);
+                        g_drag_leases.on_drag_acquire(uid, now);
+                    }
+                }
+            }
             tick_selection_lease(data, now);
         }
     }

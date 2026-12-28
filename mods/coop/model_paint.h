@@ -223,6 +223,7 @@ struct BemPart {
     uint32_t group = 0;
     uint32_t id = 0;
     uint32_t block_idx = 0;
+    uint32_t sym_idx = 0xFFFFFFFFu; // cSerializedEditorBlock::mSymmetricIndex (+0x0C), 0xFFFFFFFF if asymmetric
 };
 
 inline std::vector<BemPart> bem_parts(const BemModel& bem, uint32_t group)
@@ -234,10 +235,127 @@ inline std::vector<BemPart> bem_parts(const BemModel& bem, uint32_t group)
             break;
         uint32_t bg = read_u32_le(bem.blocks.data() + off);
         uint32_t bid = read_u32_le(bem.blocks.data() + off + 4);
+        uint32_t bsym = (off + 16 <= bem.blocks.size()) ? read_u32_le(bem.blocks.data() + off + 12) : 0xFFFFFFFFu;
         if (bg == group && bid != 0)
-            out.push_back({bg, bid, i});
+            out.push_back({bg, bid, i, bsym});
     }
     return out;
+}
+
+// Deduplicate symmetric block pairs via cSerializedEditorBlock::mSymmetricIndex (+0x0C), matching retail
+// Spore's symmetry walk (0x00433210): each symmetric pair is charged once for DNA cost summaries (NET-01).
+inline std::vector<BemPart> bem_parts_dedup_symmetry(const BemModel& bem, uint32_t group)
+{
+    std::vector<BemPart> all = bem_parts(bem, group);
+    std::vector<BemPart> out;
+    out.reserve(all.size());
+    std::vector<uint8_t> seen(bem.block_count, 0);
+    for (const auto& bp : all) {
+        if (bp.block_idx < seen.size() && seen[bp.block_idx])
+            continue;
+        out.push_back(bp);
+        if (bp.block_idx < seen.size())
+            seen[bp.block_idx] = 1;
+        if (bp.sym_idx < seen.size() && bp.sym_idx != bp.block_idx) {
+            size_t soff = (size_t)bp.sym_idx * kBemBlockBytes;
+            if (soff + 16 <= bem.blocks.size()) {
+                uint32_t sg = read_u32_le(bem.blocks.data() + soff);
+                uint32_t sid = read_u32_le(bem.blocks.data() + soff + 4);
+                uint32_t ssym = read_u32_le(bem.blocks.data() + soff + 12);
+                if (sg == bp.group && sid == bp.id && (ssym == bp.block_idx || ssym == 0xFFFFFFFFu))
+                    seen[bp.sym_idx] = 1;
+            }
+        }
+    }
+    return out;
+}
+
+// Creature live-tier budget cap (NET-01): never penalize spent DNA when a player evolved their species
+// across Brain levels. Brain 0 keeps the starter cap; Brain 1..3 scale with cumulative stage DNA and
+// current species part cost; Brain 4+ (Tribe-ready max Creature tier) imposes no part-cost ceiling.
+inline int creature_live_budget_cap(int brain, float cur_dna, float cur_bar, int own_cost)
+{
+    if (brain >= 4)
+        return 1000000;
+    const int dna = (cur_dna > 0.f && cur_dna < 1e6f) ? (int)cur_dna : 0;
+    const int bar = (cur_bar > 0.f && cur_bar < 1e6f) ? (int)cur_bar : 0;
+    const int own = own_cost > 0 ? own_cost : 0;
+    int cap = 150;
+    if (brain == 1)
+        cap = 450;
+    else if (brain == 2)
+        cap = 900;
+    else if (brain == 3)
+        cap = 1600;
+    const int margin = brain <= 0 ? 50 : 100;
+    const int with_own = own + dna + margin;
+    const int legacy = dna + bar + 100;
+    if (with_own > cap)
+        cap = with_own;
+    if (legacy > cap)
+        cap = legacy;
+    return cap;
+}
+
+inline bool creature_live_tier_exceeded(int brain, float cur_dna, float cur_bar, int own_cost, int part_cost,
+                                        int max_abil, bool has_outfit, bool world_exempt)
+{
+    if (world_exempt)
+        return false;
+    if (has_outfit)
+        return true;
+    if (brain <= 0 && max_abil > 2)
+        return true;
+    if (brain >= 4)
+        return false;
+    return part_cost > creature_live_budget_cap(brain, cur_dna, cur_bar, own_cost);
+}
+
+inline bool lobby_starter_warn_allowed(bool matches_world_record, bool world_has_progress,
+                                       bool species_line_has_progress)
+{
+    return !matches_world_record && !world_has_progress && !species_line_has_progress;
+}
+
+// NET-03: Host 32-bit VA DoS protection budgets for MSG_CREATION relay & apply queues.
+constexpr uint16_t kMaxBundleRecords = 1024;
+constexpr size_t kBundleOutMaxEntriesPerPeer = 64;
+constexpr size_t kBundleOutMaxBytesPerPeer = 16u << 20; // 16 MiB per peer (replaces 128 x 8 MiB = 1 GiB)
+constexpr size_t kBundleOutMaxBytesTotal = 32u << 20;   // 32 MiB total across all peers
+constexpr size_t kApplyOpsMaxEntries = 64;
+constexpr size_t kApplyOpsMaxBytes = 16u << 20;
+constexpr size_t kApplyOpsPerTask = 4;
+
+inline bool bundle_coalesces_by_owner_kind(uint8_t kind, uint8_t player_kinds_count)
+{
+    return kind < player_kinds_count;
+}
+
+inline bool bundle_queue_can_accept(size_t peer_entries, size_t peer_bytes, size_t total_bytes, bool replacing,
+                                    size_t old_bytes, size_t new_bytes)
+{
+    if (new_bytes == 0 || new_bytes > kBundleOutMaxBytesPerPeer)
+        return false;
+    if (!replacing && peer_entries >= kBundleOutMaxEntriesPerPeer)
+        return false;
+    const size_t base_peer = replacing && old_bytes <= peer_bytes ? (peer_bytes - old_bytes) : peer_bytes;
+    const size_t base_total = replacing && old_bytes <= total_bytes ? (total_bytes - old_bytes) : total_bytes;
+    if (new_bytes > kBundleOutMaxBytesPerPeer - base_peer)
+        return false;
+    if (new_bytes > kBundleOutMaxBytesTotal - base_total)
+        return false;
+    return true;
+}
+
+inline bool apply_queue_can_accept(size_t entries, size_t queued_bytes, bool replacing, size_t old_bytes,
+                                   size_t new_bytes)
+{
+    if (new_bytes > kApplyOpsMaxBytes)
+        return false;
+    if (!replacing && entries >= kApplyOpsMaxEntries)
+        return false;
+    const size_t base = replacing && old_bytes <= queued_bytes ? (queued_bytes - old_bytes) : queued_bytes;
+    return new_bytes <= kApplyOpsMaxBytes - base;
 }
 
 // CreatureData (0x0F43029A): raw header + counts + ReadRLE(mPayload, 0x80) + raw uncompressed mElements/arrays.

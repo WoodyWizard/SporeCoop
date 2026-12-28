@@ -20,6 +20,10 @@
 #include "sui.h"
 #include "world_name.h"
 
+namespace coop_core {
+uint32_t host_save_known();
+} // namespace coop_core
+
 namespace creations {
 
 using skg::cdecl_call;
@@ -1968,9 +1972,12 @@ std::vector<uint8_t> pack(const Bundle& b)
 
 bool unpack(const std::vector<uint8_t>& d, Bundle& b)
 {
+    b.recs.clear();
     net::Reader r(d.data(), d.size());
     b.key.instance = r.u32(); b.key.type = r.u32(); b.key.group = r.u32();
     uint16_t n = r.u16();
+    if (!r.ok() || n > model_paint::kMaxBundleRecords)
+        return false;
     for (int i = 0; i < n && r.ok(); i++) {
         dbpf::Record rec;
         rec.key.type = r.u32(); rec.key.group = r.u32(); rec.key.instance = r.u32();
@@ -1982,7 +1989,15 @@ bool unpack(const std::vector<uint8_t>& d, Bundle& b)
             r.raw(rec.data.data(), sz);
         b.recs.push_back(std::move(rec));
     }
-    return r.ok();
+    return r.ok() && r.left() == 0;
+}
+
+static bool bundle_has_model(Kind k, const Bundle& b)
+{
+    return std::any_of(b.recs.begin(), b.recs.end(), [&](const dbpf::Record& r) {
+        return (r.key.type == kBem || r.key.type == kInfo[k].type) && r.key.instance == b.key.instance &&
+               !r.data.empty();
+    });
 }
 
 // BUG-0921: a player's creation bundle carries its pictures (png in the model group and the thumbnail group +1).
@@ -2746,11 +2761,7 @@ static void apply(uint8_t owner, Kind k, uint32_t id, const std::vector<uint8_t>
     auto& ap = g_applied[{owner, (uint8_t)k}];
     if (ap.id == id && (ap.key.instance || (ap.unusable && !ap.retry)))
         return;
-    if (g_meta_only_fix && !b.recs.empty() &&
-        std::none_of(b.recs.begin(), b.recs.end(), [&](const dbpf::Record& r) {
-            return (r.key.type == kBem || r.key.type == kInfo[k].type) && r.key.instance == b.key.instance &&
-                   !r.data.empty();
-        })) { // BUG-0802: records without the model: nothing the game can build (0xE83EC8); the old look stays
+    if (g_meta_only_fix && !b.recs.empty() && !bundle_has_model(k, b)) { // BUG-0802: records without the model: nothing the game can build (0xE83EC8); the old look stays
         g_meta_refused++;
         g_last_error = "received a creation without its model";
         H->log(M, SK_WARN, "creations: player %u's %s %08X came without its model (%u record(s)): not built here (BUG-0802)",
@@ -3171,17 +3182,35 @@ static void queue_paced_bundle(uint8_t peer, uint8_t owner, Kind kind, uint32_t 
 {
     if (!is_host() || peer == 0 || data.empty())
         return;
+    size_t total_bytes = 0;
+    for (const auto& [p, pq] : g_bundle_out_q)
+        for (const auto& e : pq)
+            total_bytes += e.data.size();
     auto& q = g_bundle_out_q[peer];
+    size_t peer_bytes = 0;
+    PacedBundle* existing = nullptr;
+    const bool coalesce = model_paint::bundle_coalesces_by_owner_kind((uint8_t)kind, (uint8_t)kKinds);
     for (auto& e : q) {
-        if (e.owner == owner && e.kind == (uint8_t)kind && e.id == id) {
-            e.data = data;
-            drain_bundle_out_peer(peer);
-            return;
-        }
+        peer_bytes += e.data.size();
+        if (!existing && e.owner == owner && e.kind == (uint8_t)kind && (coalesce || e.id == id))
+            existing = &e;
     }
-    if (q.size() >= 128)
+    if (!model_paint::bundle_queue_can_accept(q.size(), peer_bytes, total_bytes, existing != nullptr,
+                                              existing ? existing->data.size() : 0u, data.size())) {
+        if (H)
+            H->log(M, SK_WARN,
+                   "creations: paced relay queue full for peer %u (entries=%zu peer_bytes=%zu total_bytes=%zu drop=%zu, NET-03)",
+                   (unsigned)peer, q.size(), peer_bytes, total_bytes, data.size());
+        if (q.empty())
+            g_bundle_out_q.erase(peer);
         return;
-    q.push_back({owner, (uint8_t)kind, id, data});
+    }
+    if (existing) {
+        existing->id = id;
+        existing->data = data;
+    } else {
+        q.push_back({owner, (uint8_t)kind, id, data});
+    }
     drain_bundle_out_peer(peer);
 }
 
@@ -4065,7 +4094,13 @@ static uint32_t g_apply_gen = 1;
 static void drain_apply_ops_task(void*)
 {
     g_apply_ops_queued = false;
+    size_t done = 0;
     while (!g_apply_ops.empty()) {
+        if (H && done >= model_paint::kApplyOpsPerTask) {
+            g_apply_ops_queued = true;
+            H->run_outside_frame(drain_apply_ops_task, nullptr);
+            return;
+        }
         PendingApplyOp op = std::move(g_apply_ops.front());
         g_apply_ops.pop_front();
         if (op.gen != g_apply_gen || !C.sess || !C.sess->connected())
@@ -4087,6 +4122,7 @@ static void drain_apply_ops_task(void*)
             apply(op.owner, op.kind, op.id, op.data);
             break;
         }
+        done++;
     }
 }
 
@@ -4098,7 +4134,25 @@ static void queue_apply_op(PendingApplyOp op)
         drain_apply_ops_task(nullptr);
         return;
     }
-    g_apply_ops.push_back(std::move(op));
+    size_t queued_bytes = 0;
+    PendingApplyOp* existing = nullptr;
+    for (auto& e : g_apply_ops) {
+        queued_bytes += e.data.size();
+        if (!existing && op.type == PendingApplyOp::Type::Player && e.type == PendingApplyOp::Type::Player &&
+            e.owner == op.owner && e.kind == op.kind)
+            existing = &e;
+    }
+    if (!model_paint::apply_queue_can_accept(g_apply_ops.size(), queued_bytes, existing != nullptr,
+                                             existing ? existing->data.size() : 0u, op.data.size())) {
+        g_rx_dropped++;
+        H->log(M, SK_WARN, "creations: apply queue full (entries=%zu bytes=%zu drop=%zu, NET-03)", g_apply_ops.size(),
+               queued_bytes, op.data.size());
+        return;
+    }
+    if (existing)
+        *existing = std::move(op);
+    else
+        g_apply_ops.push_back(std::move(op));
     if (!g_apply_ops_queued) {
         g_apply_ops_queued = true;
         H->run_outside_frame(drain_apply_ops_task, nullptr);
@@ -4429,9 +4483,6 @@ static void apply_own_cell()
             H->log(M, SK_INFO,
                    "creations: blocked Cell swap to high-tier cell %08X (here %08X) -> choice reset (BUG-1849)",
                    check_key.instance, k.instance);
-            uint32_t w = modes::current_world();
-            if (guest && w && world_record(kCell, w) == check_key.instance)
-                world_record_set(kCell, w, 0);
             g_choice_unbound[kCell] = false;
             g_tier_check_pending[kCell] = false;
             if (guest) {
@@ -4723,9 +4774,6 @@ static void apply_own_avatar()
                 H->log(M, SK_INFO,
                        "creations: blocked Brain %d swap to high-tier creature %08X (here %08X) -> choice reset (BUG-1849)",
                        brain, check_key.instance, k.instance);
-                uint32_t w = modes::current_world();
-                if (guest && w && world_record(kCreature, w) == check_key.instance)
-                    world_record_set(kCreature, w, 0);
                 g_choice_unbound[kCreature] = false;
                 g_tier_check_pending[kCreature] = false;
                 if (guest) {
@@ -5427,6 +5475,7 @@ static void late_tick(double now)
                 }
             }
             g_choice_unbound[k] = false;
+            g_tier_check_pending[k] = false;
             if (g_chosen[k] && g_choice[k].instance) {
                 world_record_set(k, w, g_choice[k].instance);
                 g_late_bound++;
@@ -5611,6 +5660,11 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     std::vector<uint8_t> data = std::move(rx.data);
     g_rx.erase({owner, kind});
     if (kind == kWorldSpecies) {
+        Bundle check_b;
+        if (!unpack(data, check_b)) {
+            g_rx_dropped++;
+            return;
+        }
         PendingApplyOp op;
         op.type = PendingApplyOp::Type::Species;
         op.data = std::move(data);
@@ -5618,6 +5672,11 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         return;
     }
     if (kind == kOwnSpecies) {
+        Bundle check_b;
+        if (!unpack(data, check_b)) {
+            g_rx_dropped++;
+            return;
+        }
         PendingApplyOp op;
         op.type = PendingApplyOp::Type::OwnSpecies;
         op.data = std::move(data);
@@ -5625,6 +5684,11 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         return;
     }
     if (kind == kOwnDesign) { // BUG-0647 (owner = the model kind)
+        Bundle check_b;
+        if (!unpack(data, check_b)) {
+            g_rx_dropped++;
+            return;
+        }
         PendingApplyOp op;
         op.type = PendingApplyOp::Type::OwnDesign;
         op.owner = owner;
@@ -5645,6 +5709,15 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         return;
     }
     if (kind == kKindPeerSpecies) {
+        // NET-03: validate incoming bundle structure before relaying or queueing apply work.
+        Bundle check_b;
+        if (!unpack(data, check_b) || check_b.recs.empty() || !is_crt(check_b.key)) {
+            g_rx_dropped++;
+            if (H)
+                H->log(M, SK_WARN, "creations: player %u's peer species bundle failed validation: dropped (NET-03)",
+                       owner);
+            return;
+        }
         if (is_host()) {
             for (auto& p : C.sess->players())
                 if (p.id != 0 && p.id != owner)
@@ -5656,6 +5729,24 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             op.data = std::move(data);
             queue_apply_op(std::move(op));
         }
+        return;
+    }
+    // NET-03: validate incoming player creation bundle via unpack() BEFORE storing in g_store or relaying to peers.
+    Bundle check_b;
+    if (!unpack(data, check_b) || !check_b.key.instance) {
+        g_rx_dropped++;
+        if (H)
+            H->log(M, SK_WARN, "creations: player %u's %s bundle failed validation: not stored or relayed (NET-03)",
+                   owner, kInfo[kind].name);
+        return;
+    }
+    if (g_meta_only_fix && !check_b.recs.empty() && !bundle_has_model((Kind)kind, check_b)) {
+        g_meta_refused++;
+        g_last_error = "received a creation without its model";
+        if (H)
+            H->log(M, SK_WARN,
+                   "creations: player %u's %s %08X came without its model (%u record(s)): not stored or relayed (BUG-0802)",
+                   owner, kInfo[kind].name, check_b.key.instance, (unsigned)check_b.recs.size());
         return;
     }
     if (is_host()) { // keep it for players joining later and pass it on (paced, BUG-1745)
@@ -6024,33 +6115,36 @@ static PartSummary creation_part_summary(Kind k, const Key& key)
         }
     }
     if (!bem.empty()) {
-        uint32_t grp = k == kCell ? kCellPartGroup : kPartGroup;
-        auto refs = model_part_refs(bem, grp);
-        if (k == kCreature && !model_part_refs(bem, kOutfitPartGroup).empty())
-            out.has_outfit = true;
-        for (const auto& ref : refs) {
-            auto pk = std::make_pair(grp, ref.id);
-            auto dit = g_part_desc_cache.find(pk);
-            if (dit == g_part_desc_cache.end()) {
-                std::vector<uint8_t> d;
-                if (!part_prop_bytes(ref.id, grp, d) || d.size() > 16384)
-                    d.clear();
-                while (g_part_desc_cache.size() >= kPartDescCacheMax)
-                    g_part_desc_cache.erase(g_part_desc_cache.begin());
-                dit = g_part_desc_cache.emplace(pk, std::move(d)).first;
-            }
-            if (dit->second.empty())
-                continue;
-            partprops::Part p;
-            if (!partprops::parse(dit->second.data(), dit->second.size(), ref.id, p))
-                continue;
-            out.ok = true;
-            if (p.cost > 0 && p.cost != partprops::kNone)
-                out.total_cost += p.cost;
-            for (const auto& [aid, lv] : p.abil) {
-                (void)aid;
-                if (lv > out.max_abil)
-                    out.max_abil = lv;
+        model_paint::BemModel bm;
+        if (model_paint::decode_bem(bem, bm)) {
+            uint32_t grp = k == kCell ? kCellPartGroup : kPartGroup;
+            auto parts = model_paint::bem_parts_dedup_symmetry(bm, grp);
+            if (k == kCreature && !model_paint::bem_parts(bm, kOutfitPartGroup).empty())
+                out.has_outfit = true;
+            for (const auto& bp : parts) {
+                auto pk = std::make_pair(grp, bp.id);
+                auto dit = g_part_desc_cache.find(pk);
+                if (dit == g_part_desc_cache.end()) {
+                    std::vector<uint8_t> d;
+                    if (!part_prop_bytes(bp.id, grp, d) || d.size() > 16384)
+                        d.clear();
+                    while (g_part_desc_cache.size() >= kPartDescCacheMax)
+                        g_part_desc_cache.erase(g_part_desc_cache.begin());
+                    dit = g_part_desc_cache.emplace(pk, std::move(d)).first;
+                }
+                if (dit->second.empty())
+                    continue;
+                partprops::Part p;
+                if (!partprops::parse(dit->second.data(), dit->second.size(), bp.id, p))
+                    continue;
+                out.ok = true;
+                if (p.cost > 0 && p.cost != partprops::kNone)
+                    out.total_cost += p.cost;
+                for (const auto& [aid, lv] : p.abil) {
+                    (void)aid;
+                    if (lv > out.max_abil)
+                        out.max_abil = lv;
+                }
             }
         }
     }
@@ -6093,16 +6187,43 @@ static bool species_profile_exceeds_tier(void* sp, int brain)
     return false;
 }
 
+// NET-01: exempt a creation already recorded for this world in worlds.ini or the host's species_line.
+static bool recorded_for_world(Kind k, const Key& key, uint32_t w = 0)
+{
+    if (!key.instance || (k != kCell && k != kCreature))
+        return false;
+    if (!w)
+        w = modes::current_world();
+    if (w && world_record(k, w) == key.instance)
+        return true;
+    if (k == kCreature) {
+        if (species::host_took(key))
+            return true;
+        Key lk = species::own_key(species::Stage::Creature);
+        if (lk.instance && lk.instance == key.instance)
+            return true;
+        Key tk = species::own_key(species::Stage::Tribe);
+        if (tk.instance && tk.instance == key.instance)
+            return true;
+    }
+    return false;
+}
+
 static bool creation_exceeds_live_tier(Kind k, const Key& key, void* live_prof)
 {
     if (!g_live_swap_guard_fix || !key.instance)
         return false; // Key{} (world's own) is always allowed
+    if (recorded_for_world(k, key))
+        return false; // NET-01: never block a species already recorded for this world on rejoin
     uint32_t m = game::mode_id();
     if (k == kCell && m == modes::kCell) {
         PartSummary ps = creation_part_summary(k, key);
         if (!ps.ok)
             return false;
-        int budget_cap = std::max(100, cellsync::editor_budget() + 50);
+        int spent = 0;
+        cellsync::spent_dna(spent);
+        int total_cell_dna = std::max(0, cellsync::editor_budget()) + std::max(0, spent);
+        int budget_cap = std::max(100, total_cell_dna + 50);
         int food = 0;
         bool starter = !cellsync::food_total(food) || food <= 0;
         return ps.total_cost > budget_cap || (starter && ps.max_abil > 2);
@@ -6114,12 +6235,17 @@ static bool creation_exceeds_live_tier(Kind k, const Key& key, void* live_prof)
             void* prof = live_prof ? live_prof : game::species_by_key({key.instance, key.type, key.group});
             return species_profile_exceeds_tier(prof, brain);
         }
-        if (ps.has_outfit)
-            return true;
+        int own_cost = 0;
+        Key cur_av = avatar_species_key();
+        if (cur_av.instance) {
+            PartSummary own_ps = creation_part_summary(kCreature, cur_av);
+            if (own_ps.ok)
+                own_cost = own_ps.total_cost;
+        }
         float cur_dna = std::isfinite(game::dna()) ? std::max(0.f, game::dna()) : 0.f;
         float cur_bar = std::isfinite(game::evolution_bar()) ? std::max(0.f, game::evolution_bar()) : 0.f;
-        int budget_cap = std::max(150, (int)(cur_dna + cur_bar) + 100);
-        if (ps.total_cost > budget_cap || (brain <= 0 && ps.max_abil > 2))
+        if (model_paint::creature_live_tier_exceeded(brain, cur_dna, cur_bar, own_cost, ps.total_cost, ps.max_abil,
+                                                     ps.has_outfit, false))
             return true;
         if (brain <= 0 && live_prof && species_profile_exceeds_tier(live_prof, brain))
             return true;
@@ -6156,6 +6282,15 @@ bool choice_starter_blocked(Kind k, int* out_cost, int* out_max_abil, bool* out_
         return false;
     Option cur = mine(k);
     if (cur.from_host || !cur.key.instance)
+        return false;
+    // NET-01: suppress misleading starter-tier warnings when the host world already has recorded
+    // progress in worlds.ini or species_line (e.g. rejoining a progressed Creature world).
+    const uint32_t hw = (C.sess && C.sess->connected()) ? coop_core::host_save_known() : 0u;
+    const bool matches_rec = recorded_for_world(k, cur.key, hw);
+    const bool world_prog = hw != 0 && world_record(k, hw) != 0;
+    const bool line_prog =
+        k == kCreature && species::own_ready() && species::own_key(species::Stage::Creature).instance != 0;
+    if (!model_paint::lobby_starter_warn_allowed(matches_rec, world_prog, line_prog))
         return false;
     PartSummary ps;
     bool blocked = creation_exceeds_starter_tier(k, cur.key, &ps);

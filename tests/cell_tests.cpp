@@ -1114,6 +1114,62 @@ int main(int argc, char** argv)
         CHECK(!should_mask_guest_mirrored_part(true, 6, true, -1));
         CHECK(!should_mask_guest_mirrored_part(true, 6, true, 13));
     }
+    // ERL-08 & ERL-09: Cell wire level clamping ([0, 19] + -1 sentinel) & monotonic meal dedup/ack
+    {
+        auto encode_level = [](int lvl) -> uint8_t {
+            return lvl < 0 ? (uint8_t)0xFFu : (uint8_t)std::clamp(lvl, 0, 19);
+        };
+        auto decode_level = [](uint8_t raw) -> int {
+            return raw == 0xFFu ? -1 : std::clamp<int>(raw, 0, 19);
+        };
+        auto sanitize_level = [](int lvl) -> int {
+            if (lvl == 255)
+                return -1;
+            return lvl == -1 ? -1 : std::clamp(lvl, 0, 19);
+        };
+        CHECK(encode_level(-1) == 0xFFu && decode_level(0xFFu) == -1);
+        CHECK(encode_level(0) == 0u && decode_level(0u) == 0);
+        CHECK(encode_level(19) == 19u && decode_level(19u) == 19);
+        CHECK(encode_level(25) == 19u && decode_level(193u) == 19 && decode_level(187u) == 19);
+        CHECK(sanitize_level(255) == -1 && sanitize_level(-1) == -1);
+        CHECK(sanitize_level(-5) == 0 && sanitize_level(193) == 19 && sanitize_level(7) == 7);
+
+        // ERL-09: meal_is_duplicate + monotonic ack_meal across MSG_CELL_EAT and same-frame MSG_CELL_FOOD
+        std::unordered_map<int, uint32_t> ack, seen;
+        auto is_dup = [&](int from, uint32_t meal) {
+            if (meal == 0)
+                return false;
+            if (auto it = ack.find(from); it != ack.end() && (int32_t)(meal - it->second) <= 0)
+                return true;
+            if (auto it = seen.find(from); it != seen.end() && (int32_t)(meal - it->second) <= 0)
+                return true;
+            return false;
+        };
+        auto ack_mono = [&](int from, uint32_t meal) {
+            auto it = ack.find(from);
+            if (meal == 0) {
+                if (it == ack.end())
+                    ack[from] = 0;
+                return;
+            }
+            if (it == ack.end() || (int32_t)(meal - it->second) > 0)
+                ack[from] = meal;
+        };
+        // First MSG_CELL_EAT(meal=5) accepted and recorded in seen[1]; same-frame replay & MSG_CELL_FOOD(5) rejected
+        CHECK(!is_dup(1, 5));
+        seen[1] = 5;
+        CHECK(is_dup(1, 5));
+        CHECK(is_dup(1, 4));
+        // Monotonic ack never regresses from 5 back to 3 or 0
+        ack_mono(1, 5);
+        ack_mono(1, 3);
+        ack_mono(1, 0);
+        CHECK(ack[1] == 5u);
+        CHECK(!is_dup(1, 6));
+        seen[1] = 6;
+        ack_mono(1, 6);
+        CHECK(ack[1] == 6u);
+    }
     if (g_fail) {
         printf("cell_tests: %d FAILED\n", g_fail);
         return 1;
