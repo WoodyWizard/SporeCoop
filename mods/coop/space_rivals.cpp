@@ -221,7 +221,7 @@ static std::map<uint8_t, SpaceRaceStats> g_race_stats;
 static SpaceRaceStats g_last_sent_stats{};
 static bool g_have_sent_stats = false;
 static double g_next_progress_send = 0.0;
-static double g_next_host_sync = 0.0;
+static HostEmigrationSync g_host_sync;
 static uint32_t g_core_star_id = 0;
 static double g_core_scan_next = 0.0;
 static FinaleState g_finale;
@@ -1316,6 +1316,14 @@ static void host_ensure_guest_emigrations()
                 send_emig_msg(p.id, EMIG_ASSIGN, it->second);
         }
     }
+}
+
+static void run_host_sync(void* data)
+{
+    const bool broadcast = static_cast<HostEmigrationSync*>(data)->broadcast;
+    host_ensure_guest_emigrations();
+    if (broadcast)
+        send_homes_sync();
 }
 
 // ---- R5: Guest applies its emigrated homeworld (runs outside frame) ----
@@ -2816,7 +2824,7 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
             }
             send_homes_sync();
         } else if (kind == EMIG_REQ && spaceext::is_host() && rivals::valid_player(from) && from > 0) {
-            host_ensure_guest_emigrations();
+            g_host_sync.request(now_s(), false, run_host_sync);
         }
         return;
     }
@@ -3423,11 +3431,8 @@ static void tick(double now)
         rivals::sync_space_rivalry();
 
     // Host assigns & syncs guest emigrations and protected homeworlds periodically.
-    if (spaceext::is_host() && now >= g_next_host_sync) {
-        g_next_host_sync = now + 2.5;
-        host_ensure_guest_emigrations();
-        send_homes_sync();
-    }
+    if (spaceext::is_host())
+        g_host_sync.request(now, true, run_host_sync);
 
     // BUG-1582: Host Civ -> Space homeworld cleanup (remove leftover foreign Civ vehicles and unify rival Civ cities).
     if (g_home_cleanup_fix && spaceext::is_host() && !world::cinematic_playing() && !g_home_cleanup_pending &&

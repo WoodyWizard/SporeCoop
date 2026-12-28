@@ -220,6 +220,24 @@ inline std::string format_emigration_notice(const std::string& old_planet, const
 }
 
 // ---------------- R5: Persistent Emigration Assignment Table ----------------
+// Periodic home broadcasts and direct guest requests share the same planet picker.
+struct HostEmigrationSync {
+    using Task = void (*)(void*);
+    double next_at = 0;
+    bool broadcast = false;
+
+    void request(double now, bool periodic, Task run)
+    {
+        if (periodic) {
+            if (now < next_at)
+                return;
+            next_at = now + 2.5;
+        }
+        broadcast = periodic;
+        run(this);
+    }
+};
+
 struct EmigrationRecord {
     uint8_t player_id = 0;
     uint32_t orig_home_star = 0;
