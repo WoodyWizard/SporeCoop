@@ -6861,24 +6861,29 @@ static void test_legacy_gameplay_wrap()
     guest.cb.custom = [&](uint8_t type, uint8_t, Reader&) { chunks += type == MSG_WORLD_CHUNK; };
     guest.cb.player_state = [&](const PlayerState&) { ++poses; };
     host.cb.chat = [&](uint8_t from, const std::string& line) { chats += from == 1 && line == "ok"; };
-    for (int i = 0; i < 70001 && guest.connected() && host.conn_to(1); ++i) {
+    constexpr int frames = 131100;
+    for (int i = 0; i < frames && guest.connected() && host.conn_to(1); ++i) {
         host.send_state({});
         guest.send_state({});
         if (i % 1000 == 0)
             guest.send_chat("ok");
         // A small transfer straddling zero does not reuse a chunk's packet number.
-        if (i == 0 || i == 65525)
+        if (i == 65525)
             host.send_reliable_to(1, MSG_WORLD_OFFER, {});
-        if (i == 0 || (i >= 65525 && i < 65540))
+        if (i >= 65525 && i < 65540)
             host.send_reliable_to(1, MSG_WORLD_CHUNK, {});
-        if (i == 1 || i == 65540)
+        // Cancel without DONE. A new transfer can fit in one packet after a further turn.
+        if (i == 131090) {
+            host.send_reliable_to(1, MSG_WORLD_OFFER, {});
+            host.send_reliable_to(1, MSG_WORLD_CHUNK, {});
             host.send_reliable_to(1, MSG_WORLD_DONE, {});
+        }
         frame();
     }
     frame();
     frame();
     CHECK(guest.connected() && host.conn_to(1));
-    CHECK(poses == 70001 && chats == 71 && chunks == 16);
+    CHECK(poses == frames && chats == 132 && chunks == 16);
     CHECK(guest.conn_to(0) && !guest.conn_to(0)->pending_reliable());
 }
 

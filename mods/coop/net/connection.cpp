@@ -391,7 +391,7 @@ bool Connection::on_packet(const uint8_t* data, size_t n, uint32_t now, const De
     }
     // Reject stale datagrams before consuming either their ACKs or a recycled
     // reliable id. A retransmission always has its own fresh packet sequence.
-    if (legacy_exhausted())
+    if (legacy_world_overflow_)
         return false;
     // Unwrap the legacy low word around the latest sequence. Out-of-order
     // packets from immediately before zero still belong to the previous turn.
@@ -403,11 +403,14 @@ bool Connection::on_packet(const uint8_t* data, size_t n, uint32_t now, const De
         // Reject only a recycled chunk, before processing its ACK or reliable id.
         Reader probe = r;
         packet::Message msg;
-        for (unsigned i = 0; i < count; ++i)
-            if (msg.read(probe) && msg.type == MSG_WORLD_CHUNK) {
+        for (unsigned i = 0; i < count && msg.read(probe); ++i) {
+            if (msg.type == MSG_WORLD_OFFER && (msg.flags & 1) && msg.rel_id == next_rel_expected_)
+                break; // a fresh offer and its first chunk can share a packet
+            if (msg.type == MSG_WORLD_CHUNK) {
                 legacy_world_overflow_ = true;
                 return false;
             }
+        }
     }
     // A duplicate legacy ACK can arrive even after the WELCOME ACK. An
     // ACK-only packet cannot establish a jump of half a 16-bit turn or more:
