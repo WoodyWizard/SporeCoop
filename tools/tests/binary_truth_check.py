@@ -336,6 +336,11 @@ def verify_live_spore_install(spore_dir, errors):
     def u32(va):
         return struct.unpack_from('<I', exe, _va_to_off(secs, va))[0]
 
+    # DecodePNG loads arg 3 after 0xb8 bytes of locals and four pushes, then
+    # hands ownership to the caller via *outStream when non-null.
+    if u32(0x005FC32E) != 0xD424848B or u32(0x005FC341) & 0xFFFF != 0x3089:
+        errors.append('DecodePNG stream output no longer matches the pinned EP1 instructions')
+
     # 1. Cell parts @ 0x01483DD8
     live_cell = [(u32(0x01483DD8 + i * 8), u32(0x01483DD8 + i * 8 + 4)) for i in range(12)]
     if live_cell != PINNED_CELL_PARTS_RDATA:
@@ -702,6 +707,13 @@ def check_tribe_abilities_offsets(errors):
             errors.append('tribe_abilities.cpp: tribe_social_host_tick() must read SocialSession state via F<int>(sess.ss, 0x04)')
 
 
+def check_decode_png(errors):
+    with open(os.path.join(ROOT, 'data', 'symbols', 'overrides_dc04aee5.sym'), encoding='utf-8') as f:
+        line = next((line for line in f if line.startswith('App::Thumbnail_cImportExport::DecodePNG=')), '')
+    if not re.search(r'=0x005FBB90\b.*\b(?:__)?thiscall bool\([^)]*, IO::IStream\*\* outStream\) ret 0xC\b', line):
+        errors.append('DecodePNG: expected a stream output pointer in the last stack slot (ret 0xC)')
+
+
 def check_march2017_symbols(errors):
     sym_path = os.path.join(ROOT, 'data', 'symbols', 'march2017_dc04aee5.sym')
     with open(sym_path, 'r', encoding='utf-8') as f:
@@ -719,8 +731,9 @@ def spore_install_dir(root):
     if os.environ.get('SPORE_DIR'):
         return os.environ['SPORE_DIR']
     parent = os.path.dirname(root)
-    if not os.path.isfile(os.path.join(root, '.git')) or os.path.isfile(
-            os.path.join(parent, 'SporebinEP1', 'SporeApp.exe')):
+    complete = (os.path.isfile(os.path.join(parent, 'SporebinEP1', 'SporeApp.exe')) and
+                os.path.isfile(os.path.join(parent, 'Data', 'PatchData.package')))
+    if complete or not os.path.isfile(os.path.join(root, '.git')):
         return parent
     # Linked checkout. Use the same install as the main tree even for a nested topic branch.
     common = subprocess.run(['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'],
@@ -745,6 +758,7 @@ def main():
     check_adventure_abilities(errors)
     check_history_comment(errors)
     check_tribe_abilities_offsets(errors)
+    check_decode_png(errors)
     check_march2017_symbols(errors)
 
     mode = f'live Spore install ({spore_dir}) + pinned ground truth' if live_ok else 'pinned ground truth (CI mode)'

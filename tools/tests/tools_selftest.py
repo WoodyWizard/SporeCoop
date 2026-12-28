@@ -1171,6 +1171,14 @@ def check_binary_truth(repo, linked):
     with patch.dict(os.environ, SPORE_DIR=''):
         check(truth.spore_install_dir(repo) == os.path.dirname(repo), 'binary truth locates the main install')
         check(truth.spore_install_dir(linked) == os.path.dirname(repo), 'binary truth locates it from a worktree')
+        parent = os.path.dirname(linked)
+        for directory, filename in [('SporebinEP1', 'SporeApp.exe'), ('Data', 'PatchData.package')]:
+            os.makedirs(os.path.join(parent, directory))
+            open(os.path.join(parent, directory, filename), 'wb').close()
+            if directory == 'SporebinEP1':
+                check(truth.spore_install_dir(linked) == os.path.dirname(repo), 'skip an incomplete worktree install')
+            else:
+                check(truth.spore_install_dir(linked) == parent, 'prefer a complete worktree install')
     with patch.dict(os.environ, SPORE_DIR=TMP):
         check(truth.spore_install_dir(linked) == TMP, 'binary truth honors SPORE_DIR first')
         result = subprocess.run([sys.executable, truth.__file__], capture_output=True, text=True, timeout=30)
