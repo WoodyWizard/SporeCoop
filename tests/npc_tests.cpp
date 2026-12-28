@@ -48,6 +48,29 @@ bool game::alive(const game::LiveRef& r)
     return r.p && r.p == local_npc.p && r.serial == local_npc.serial && r.noun == local_npc.noun;
 }
 
+static void test_field_mirror()
+{
+    struct Entry { game::LiveRef ref; };
+    int slot;
+    local_npc = {&slot, 70, 0x18EB45Eu};
+    Entry proxy{local_npc};
+    int reads = 0;
+    bool removed = false;
+    auto lookup = [&](const Entry* entry) {
+        return npc_rules::field_mirror(entry, [](const Entry& e) { return game::live(e.ref); },
+                                       [&](void*) { ++reads; return removed; });
+    };
+    CHECK(lookup(nullptr) == nullptr);
+    CHECK(lookup(&proxy) == &slot && reads == 1);
+    removed = true;
+    CHECK(lookup(&proxy) == nullptr && reads == 2);
+    removed = false;
+    ++local_npc.serial;
+    CHECK(lookup(&proxy) == nullptr && reads == 2);
+    local_npc = {};
+    CHECK(lookup(&proxy) == nullptr && reads == 2);
+}
+
 static void test_destroy_pump()
 {
     using Pump = game::DestroyPump;
@@ -1390,6 +1413,7 @@ int main(int argc, char** argv)
     test_drive();
     test_pull_per_second();
     test_npc_removals();
+    test_field_mirror();
     test_destroy_pump();
     test_ids();
     test_hits();

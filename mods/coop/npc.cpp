@@ -2745,10 +2745,7 @@ static void npc_each(void (*cb)(uint16_t, void*, void*), void* u)
 // handler_c() declared in npc_internal.h.
 static void* npc_mirror(uint16_t id)
 {
-    auto it = px_find(id);
-    if (it == nullptr || !it->ref.p || game::is_destroyed(it->ref.p))
-        return nullptr;
-    return handler_c(*it); // BUG-0805
+    return npc_rules::field_mirror(px_find(id), handler_c, game::is_destroyed);
 }
 
 // ------------------------------------------------------------------ BUG-0487: resync of unknown ids (G5)
@@ -2807,7 +2804,7 @@ std::string debug_forget(uint16_t id)
 std::string debug_ghost(uint16_t id)
 {
     auto it = px_find(id);
-    if (it == nullptr || !it->ref.p || game::is_destroyed(it->ref.p))
+    if (!it || !px_alive(*it))
         return "no live proxy " + std::to_string(id) + "\n";
     if (!g_ghost)
         g_ghost = (uint8_t*)VirtualAlloc(nullptr, 0x4000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -2826,7 +2823,7 @@ std::string debug_ghost(uint16_t id)
 std::string debug_gamekill(uint16_t id)
 {
     auto it = px_find(id);
-    if (it == nullptr || !it->ref.p || game::is_destroyed(it->ref.p))
+    if (!it || !px_alive(*it))
         return "no live proxy " + std::to_string(id) + "\n";
     void* c = it->ref.p;
     if (!gamefixes::count_destroys(c))

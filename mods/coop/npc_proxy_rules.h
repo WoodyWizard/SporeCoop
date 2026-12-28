@@ -19,6 +19,14 @@
 
 namespace npc_rules {
 
+template <typename Entry, typename Resolve, typename Destroyed>
+void* field_mirror(const Entry* it, Resolve resolve, Destroyed destroyed)
+{
+    // Even the destroyed byte belongs to the old object until the serial has been checked.
+    void* c = it ? resolve(*it) : nullptr;
+    return c && !destroyed(c) ? c : nullptr;
+}
+
 constexpr double kStaleAfter = 5.0;  // s without a state of its own: the host does not talk about it any more
 constexpr double kStatesFlow = 0.5;  // s since the last complete state batch: the host sends states now
 constexpr double kThaw = 5.0;        // s after the states flow again in which nothing is stale yet (BUG-0611)
