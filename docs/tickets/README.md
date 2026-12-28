@@ -2100,3 +2100,6 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2126](BUG-2126-space-an-older-guest-acknowledges-a-second-colon.md) | open | desync | Space | 2026-12-27 |  | Space: an older guest acknowledges a second colony batch without applying it |
 | [BUG-2127](BUG-2127-space-a-quick-slot-change-can-carry-the-old-rost.md) | open | bug | Space | 2026-12-27 |  | Space: a quick slot change can carry the old roster into the new store |
 | [BUG-2128](BUG-2128-space-the-first-spice-pickup-after-a-reload-can.md) | open | desync | Space | 2026-12-27 |  | Space: the first spice pickup after a reload can be lost on an unchanged snapshot |
+| [BUG-2129](BUG-2129-cell-continuous-snapshots-can-stall-chat-and-rel.md) | open | desync | Cell | 2026-12-27 |  | Cell: continuous snapshots can stall chat and reliable game updates |
+| [BUG-2130](BUG-2130-net-first-player-pose-can-be-sent-ahead-of-the-w.md) | open | bug | All | 2026-12-27 |  | Net: first player pose can be sent ahead of the welcome message |
+| [BUG-2131](BUG-2131-build-installer-can-stay-stale-after-an-included.md) | open | tooling | Tools | 2026-12-27 |  | Build: installer can stay stale after an included updater header changes |

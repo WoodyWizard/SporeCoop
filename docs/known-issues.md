@@ -687,3 +687,33 @@ anchor so other docs can link to it:
 * Not checked: Incidence in a live game. The regression case uses an isolated simulation.
 * Next steps: Force a fresh snapshot on a confirmed new epoch or new guest and reconcile collections while the baseline is pending.
 * Ticket: BUG-2128
+
+## Cell: continuous snapshots can stall chat and reliable game updates (2026-12-27, review/main-99cfca9b)
+<a id="issue-cell-reliable-queue-no-progress"></a>
+
+* What happens: At low frame rates in a dense scene the reliable queue can stop making progress while positions and cell snapshots continue.
+* Reproduce: Use two Session objects with LinkPace, 125 ms frames, a 300-byte chat message accepted by typed_text, another short message and simulated Cell payloads. With 900 cells per round and zero loss, 5200 chunks and 80 poses arrived in 10 s but neither chat nor any of five reliable food messages arrived. All seven arrived after snapshots stopped. With 250 cells, 240 bytes or 66 ms frames all arrived during the run.
+* Known: At RTT above 40 ms the regular send budget in net/session.cpp:1386-1389 is 42 packets.
+* Not checked: Incidence in a live game. The regression case uses an isolated simulation.
+* Next steps: Guarantee progress of the oldest eligible reliable message within the frame budget.
+* Ticket: BUG-2129
+
+## Net: first player pose can be sent ahead of the welcome message (2026-12-27, review/main-99cfca9b)
+<a id="issue-net-welcome-first-pose"></a>
+
+* What happens: A guest can miss the first pose when the host accepts a join on a position update frame.
+* Reproduce: Simulate two sessions without loss. Process HELLO and queue a position in the same host frame, then wait three 16 ms frames. One connection event but zero poses arrived. The old ordering produced one pose by 48 ms, as did the control where the guest had already joined.
+* Known: The frame now queues the unreliable position before flushing (coop.cpp:1401-1426).
+* Not checked: Incidence in a live game. The regression case uses an isolated simulation.
+* Next steps: Send the welcome before the first pose for a newly accepted peer or explicitly schedule a fresh pose after acceptance.
+* Ticket: BUG-2130
+
+## Build: installer can stay stale after an included updater header changes (2026-12-27, review/main-99cfca9b)
+<a id="issue-build-installer-header-deps"></a>
+
+* What happens: After a header edit both test binaries rebuild correctly but the installer can stay up to date with older code.
+* Reproduce: In a disposable 99cfca9b archive build the installer and both test targets. Plant compile errors in host_world.h and winupdate.h. Both test targets fail on the planted errors while make build/SporeCoopSetup.exe says it is up to date. Touching installer/install.cpp exposes the Windows header error during installer compilation.
+* Known: The installer rule in Makefile:100 depends on a manual subset of headers.
+* Not checked: Other toolchains.
+* Next steps: Give the installer its own object and dependency files and preserve its version flags.
+* Ticket: BUG-2131
