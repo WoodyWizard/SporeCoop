@@ -538,7 +538,7 @@ bool guest_space_other() { return guest_space_world_now() == host_world::SpaceWo
 // guest about the host (guest_space_other); other rows say nothing there (BUG-1063).
 static bool other_world_label(uint8_t id, const net::PlayerState& ls)
 {
-    if (ls.mode != g_mode)
+    if (!coop_ui::can_compare_worlds(g_adapter != nullptr, g_mode, ls.mode))
         return false;
     if (g_mode != modes::kSpace)
         return !same_place(ls);
@@ -2502,7 +2502,7 @@ std::vector<coop_ui::PlayerRow> ui_players()
             if (it != g_remotes.end() && !it->second.buf.empty()) {
                 const auto& ls = it->second.buf.latest();
                 r.stage = hud_mode_name(ls.mode);
-                if (other_world_label(p.id, ls) && g_adapter)
+                if (other_world_label(p.id, ls))
                     r.stage += i18n::tr(", other world");
             } else
                 r.stage = "...";

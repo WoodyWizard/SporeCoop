@@ -2178,6 +2178,13 @@ int main()
         CHECK(savestrip::compact_ptr_span(buf, empty_end, [](void*) { return true; }) == 0);
         CHECK(empty_end == buf);
 
+        // Identical menu modes have no world to compare, unlike two players in Creature.
+        constexpr uint32_t menu = 0x2CCD1D2u, creature = 0x1654C01u;
+        CHECK(!coop_ui::can_compare_worlds(false, menu, menu));
+        CHECK(!coop_ui::can_compare_worlds(false, 0, 0));
+        CHECK(!coop_ui::can_compare_worlds(true, creature, menu));
+        CHECK(coop_ui::can_compare_worlds(true, creature, creature));
+
         // A finished download moves to a queued and then an active load, without waiting again.
         using coop_ui::guest_world_status_key;
         CHECK(!strcmp(guest_world_status_key(false, false, false), "Waiting for the host's world..."));

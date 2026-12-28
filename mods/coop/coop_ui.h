@@ -22,6 +22,12 @@ inline bool starter_warn_host_mode_allows(uint32_t host_mode, int kind)
     return false;
 }
 
+// Both the HUD and F9 compare places only when this mode has a world.
+inline bool can_compare_worlds(bool has_adapter, uint32_t local_mode, uint32_t peer_mode)
+{
+    return has_adapter && local_mode == peer_mode;
+}
+
 // Guest lobby after network progress disappears and before a stage adapter takes over.
 inline const char* guest_world_status_key(bool loading, bool load_queued, bool left_space)
 {
