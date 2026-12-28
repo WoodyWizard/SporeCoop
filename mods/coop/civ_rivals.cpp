@@ -1282,16 +1282,18 @@ static void save_guest_designs_strip(bool start)
 {
     if (!civ::nm())
         return;
-    // Strip temporary 0x7D...... Host Civ species key on Guest's orig_player_civ() during save.
-    if (is_guest() && g_host_species_want.instance && g_species_applied[0].instance &&
-        g_species_applied[0].instance != g_host_species_want.instance) {
+    // TCV-02: Strip temporary 0x7D...... Host Civ species key on Guest's orig_player_civ() during save,
+    // restoring Guest's original local disk species key (g_host_species_orig, not remote g_host_species_want).
+    const creations::Key host_sp_orig = g_host_species_orig.instance ? g_host_species_orig : g_host_species_want;
+    if (is_guest() && host_sp_orig.instance && g_species_applied[0].instance &&
+        g_species_applied[0].instance != host_sp_orig.instance) {
         if (void* hc = orig_player_civ(); hc && skg::readable(hc, kCivSpeciesKey + 12)) {
             uint32_t* sk = &F<uint32_t>(hc, kCivSpeciesKey);
             if (start && sk[0] == g_species_applied[0].instance) {
-                sk[0] = g_host_species_want.instance;
-                sk[1] = g_host_species_want.type;
-                sk[2] = g_host_species_want.group;
-            } else if (!start && sk[0] == g_host_species_want.instance) {
+                sk[0] = host_sp_orig.instance;
+                sk[1] = host_sp_orig.type;
+                sk[2] = host_sp_orig.group;
+            } else if (!start && sk[0] == host_sp_orig.instance) {
                 sk[0] = g_species_applied[0].instance;
                 sk[1] = g_species_applied[0].type;
                 sk[2] = g_species_applied[0].group;
@@ -1312,7 +1314,8 @@ static void save_guest_designs_strip(bool start)
             }
         }
     }
-    if (g_applied_designs.empty() || !civ::a_DesignKey)
+    // TCV-03: Do not early-return before restoring g_saved_air_designs when g_applied_designs is empty.
+    if (!civ::a_DesignKey)
         return;
     for (const auto& [k, rec] : g_applied_designs) {
         uint8_t pid = k.first;
@@ -2161,6 +2164,7 @@ static void reset_state(bool defer_native = false)
     g_suppress_spend_until = -100.0;
     g_diplo_spend_hold_until = -100.0;
     g_isolated_sw_timers.clear();
+    g_active_sw_borrows.clear(); // VER-GAME-01: never retain stale borrow guards across world/session reset
     g_capture_toast_at.clear();
     g_had_rivals_peer = false;
     g_ever_had_contestable = false;
@@ -5094,6 +5098,17 @@ static void guest_start_sw_cooldown(int sw_type)
 
 void record_sw_refused_funds() { g_st.sw_refused_funds++; }
 
+// VER-GAME-01: Undo callback for game::swap_open on Win32 SEH unwind. Compares pointer identity only
+// (never dereferences the unwound stack SwToolsBorrow*) and erases it from g_active_sw_borrows.
+static void swap_undo_sw_borrow_entry(void* p, uintptr_t)
+{
+    auto* target = static_cast<SwToolsBorrow*>(p);
+    auto it = std::find_if(g_active_sw_borrows.begin(), g_active_sw_borrows.end(),
+                           [target](const auto& entry) { return entry.first == target; });
+    if (it != g_active_sw_borrows.end())
+        g_active_sw_borrows.erase(it);
+}
+
 SwToolsBorrow::SwToolsBorrow(void* target_civ)
 {
     if (!target_civ || !active())
@@ -5145,8 +5160,10 @@ SwToolsBorrow::SwToolsBorrow(void* target_civ)
             active_timers_borrow = true;
         }
     }
-    if (active_borrow || active_timers_borrow)
+    if (active_borrow || active_timers_borrow) {
         g_active_sw_borrows.push_back({this, host_civ});
+        game::swap_open(swap_undo_sw_borrow_entry, this, 0, "civ_rivals: sw borrow reg");
+    }
 }
 
 SwToolsBorrow::~SwToolsBorrow()
@@ -5163,7 +5180,7 @@ SwToolsBorrow::~SwToolsBorrow()
             F<uint32_t>(civ, kCivSwTimers + 4) = saved_timers[1];
             F<uint32_t>(civ, kCivSwTimers + 8) = saved_timers[2];
         }
-        game::swap_close(mark_timers, 3);
+        game::swap_close(mark_timers, 4); // 3 timer slots + 1 g_active_sw_borrows registration
     }
     if (active_borrow) {
         if (civ && skg::readable(civ, kCivSwTools + 12)) {
@@ -5171,7 +5188,7 @@ SwToolsBorrow::~SwToolsBorrow()
             F<uint32_t>(civ, kCivSwTools + 4) = saved[1];
             F<uint32_t>(civ, kCivSwTools + 8) = saved[2];
         }
-        game::swap_close(mark, 3);
+        game::swap_close(mark, active_timers_borrow ? 3 : 4);
     }
 }
 

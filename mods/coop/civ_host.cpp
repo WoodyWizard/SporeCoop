@@ -158,22 +158,30 @@ static void claims_save(pstore::Store& s, int64_t now)
         (game::mode_id() != modes::kCiv && !has_state) || civ_rivals::active() ||
         rivals::stage_is_rivals(rivals::Stage::Civ))
         return;
-    void* pc = player_civ();
+    void* pc = nm() ? player_civ() : nullptr;
     if (!pc && g_city_spots.empty() && g_veh_spots.empty())
         return;
     std::vector<claims::Spot> cs = g_city_spots, vs = g_veh_spots; // (not matched yet: as they were read)
-    if (pc)
-        for (void* c : vec_of((uint8_t*)pc + kCivCities))
+    // TCV-05: Validate city and vehicle liveness (including outside kCiv during Save & Quit) before dereferencing.
+    if (pc && skg::readable((const uint8_t*)pc + kCivCities, 8)) {
+        for (void* c : vec_of((uint8_t*)pc + kCivCities)) {
+            if (!c || !city_listed(c) || !skg::readable((const uint8_t*)c + kCityPos, 12))
+                continue;
             if (auto it = g_city_claim.find(c); it != g_city_claim.end()) {
                 net::Vec3 q = city_pos(c);
                 cs.push_back({q.x, q.y, q.z, it->second,
                               (uint8_t)((g_city_gifted.count(c) ? 1 : 0) | (g_city_captured.count(c) ? 2 : 0))});
             }
-    for (auto& [v, k] : g_veh_claim)
-        if (hv_find(v)) {
+        }
+    }
+    for (auto& [v, k] : g_veh_claim) {
+        HvRef x = hv_find(v);
+        if (x && hv_live(x) && (game::mode_id() == modes::kCiv ? exists(v) : exists_for_save(v)) &&
+            skg::readable((const uint8_t*)v + kVPos, 12)) {
             net::Vec3 q = veh_pos(v);
             vs.push_back({q.x, q.y, q.z, k, 0});
         }
+    }
     if (cs.empty() && vs.empty() && !s.get_world("civ.owners"))
         return;
     pstore::Out o;
