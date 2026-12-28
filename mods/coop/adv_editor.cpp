@@ -1970,7 +1970,7 @@ static void reconcile_snapshot_native_now(void* data)
     g_slot_to_uid = std::move(new_slot_to_uid);
 }
 
-static void restore_deleted_act_now(const NativeJob& job);
+static void restore_deleted_act_now(void* data, const NativeJob& job);
 
 static void drain_native_jobs_task(void*)
 {
@@ -2016,7 +2016,7 @@ static void drain_native_jobs_task(void*)
             break;
         }
         case NativeJobKind::RestoreDeletedAct:
-            restore_deleted_act_now(job);
+            restore_deleted_act_now(data, job);
             break;
         case NativeJobKind::ApplyResourceBlob: {
             // BUG-1816 (GD-49): Never reload the scene out from under an active local drag; defer until release.
@@ -2404,10 +2404,10 @@ static void notify_undo_blocked()
 }
 
 // Queue the intent only. Keep both history stacks and the draft untouched
-// until the native loader is ready and the resource generation still matches.
+// until the native loader is ready and preceding marker operations have drained.
 static bool queue_deleted_act_restore()
 {
-    if (!g_host.can_restore_act(g_host.state.session_id, g_host.state.rev)) {
+    if (!g_host.matches_act_restore_target(g_host.state.session_id, g_host.state.rev)) {
         notify_undo_blocked();
         return false;
     }
@@ -2419,12 +2419,19 @@ static bool queue_deleted_act_restore()
     return true;
 }
 
-static void restore_deleted_act_now(const NativeJob& job)
+static void restore_deleted_act_now(void* data, const NativeJob& job)
 {
-    if (!is_ed_leader() || !g_host.can_restore_act(job.session_id, job.base_rev) || is_native_history_open() ||
+    if (!is_ed_leader() || !g_host.matches_act_restore_target(job.session_id, job.base_rev) || is_native_history_open() ||
         g_undo_router.peek_undo(g_host.undo_depth(my_id()), true) != UndoRoute::Synced) {
         notify_undo_blocked();
         return;
+    }
+    if (!g_host.can_restore_act(job.session_id, job.base_rev)) {
+        remember_act_resource(data);
+        if (!g_host.can_restore_act(job.session_id, job.base_rev)) {
+            notify_undo_blocked();
+            return;
+        }
     }
     wire::adv_editor::OpData undo;
     undo.kind = wire::adv_editor::OP_UNDO;

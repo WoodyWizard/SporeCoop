@@ -1419,8 +1419,15 @@ struct HostEditor {
         if (it == history.end() || it->second.undo.empty())
             return;
         auto& g = it->second.undo.back();
-        if (g.layout_before != g.layout_after && g.layout_after == state.rev)
+        if (g.layout_before == g.layout_after || g.layout_after != act_layout || !size)
+            return;
+        if (g.layout_after == state.rev) {
             g.resource_after = {size, crc};
+        } else if (g.resource_after == std::pair{size, crc}) {
+            // A native goal Undo may still have included a marker that was undone later.
+            // Recheck the original fingerprint without replacing it or advancing the revision.
+            resource_generation = g.resource_generation;
+        }
     }
 
     // Bumps rev out-of-band (e.g. after full cScenarioResource blob reload) and clears op_log so
@@ -1459,12 +1466,16 @@ struct HostEditor {
 
     // Check again outside the frame. A different gesture must never consume
     // this request, even if the editor is still in the same session.
+    bool matches_act_restore_target(uint32_t session_id, uint32_t rev) const
+    {
+        return active() && state.session_id == session_id && state.rev == rev && undo_restores_resource() &&
+               act_layout == history.at(leader_id).undo.back().layout_after;
+    }
+
     bool can_restore_act(uint32_t session_id, uint32_t rev) const
     {
-        if (!active() || state.session_id != session_id || state.rev != rev || !undo_restores_resource())
-            return false;
-        const auto& g = history.at(leader_id).undo.back();
-        return act_layout == g.layout_after && resource_generation == g.resource_generation;
+        return matches_act_restore_target(session_id, rev) &&
+               resource_generation == history.at(leader_id).undo.back().resource_generation;
     }
 
     bool is_stale_resource_blob(uint8_t actor_id, uint8_t local_id, bool has_base_rev, uint32_t base_rev) const

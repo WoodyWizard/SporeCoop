@@ -2344,6 +2344,42 @@ static void test_act_resource_undo()
     CHECK(restored == before && host.state.num_acts == 3);
 }
 
+static void test_act_restore_after_marker_and_goal_undo()
+{
+    HostEditor host;
+    host.start_session(mk_key(8), 8, 3, 0, {}, {}, 1);
+    OpApplied a;
+    OpReject r;
+    OpData del, undo;
+    del.kind = OP_DELETE_ACT;
+    del.act = 1;
+    undo.kind = OP_UNDO;
+    const std::vector<uint8_t> before = {1, 2, 3}, after = {1, 3}, with_marker = {1, 3, 7};
+    const uint32_t crc = adv_editor_ext::crc32_bytes(after.data(), after.size());
+    CHECK(host.apply_op(1, 1, del, 1, a, r, &before));
+    host.remember_act_resource(after.size(), crc);
+    CHECK(host.apply_op(1, 2, mk_create(7, 0, 0, 0), 2, a, r));
+    host.bump_rev_snapshot_only(); // Edit a goal, then undo it while the marker still exists.
+    const uint32_t marker_crc = adv_editor_ext::crc32_bytes(with_marker.data(), with_marker.size());
+    host.bump_rev_snapshot_only(true, {with_marker.size(), marker_crc});
+    CHECK(host.apply_op(1, 3, undo, 3, a, r) && host.state.markers.empty());
+
+    // A different current resource must not replace the post-delete fingerprint.
+    const auto rev = host.state.rev;
+    CHECK(host.matches_act_restore_target(8, rev) && !host.can_restore_act(8, rev));
+    CHECK(!host.matches_act_restore_target(8, rev - 1));
+    host.remember_act_resource(after.size(), crc ^ 1);
+    CHECK(!host.can_restore_act(8, rev));
+    host.remember_act_resource(after.size() + 1, crc);
+    CHECK(!host.can_restore_act(8, rev));
+    host.remember_act_resource(after.size(), crc);
+    CHECK(!host.can_restore_act(8, rev - 1));
+    CHECK(host.can_restore_act(8, rev));
+    std::vector<uint8_t> restored;
+    CHECK(host.apply_op(1, 4, undo, 4, a, r, nullptr, &restored));
+    CHECK(restored == before && host.state.num_acts == 3 && host.state.markers.empty());
+}
+
 static void test_marker_history_layout_and_reload()
 {
     HostEditor host;
@@ -2400,6 +2436,7 @@ int main()
 {
     test_marker_history_layout_and_reload();
     test_act_resource_undo();
+    test_act_restore_after_marker_and_goal_undo();
     test_deleted_act_resource_conflict();
     test_guest_add_act_marker_undo();
     test_concurrent_undo_conflicts();
