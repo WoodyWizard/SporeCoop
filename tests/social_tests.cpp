@@ -25,6 +25,19 @@ static void test_meter_queue()
     assert(q.tasks.empty());
     q.finish(7, true, close);
     assert(q.tasks.size() == 1 && q.tasks.front().op == 3 && q.tasks.front().npc == 7);
+
+    // A world switch can happen before the UI pump sees the open and win. Proxy id 7
+    // may already refer to a different animal when the deferred task finally runs.
+    q.tasks = {{0, 7, 0, 2}, {2, 7, 1, 1}};
+    q.anim = {true, true, 7};
+    q.finish(-1, true, close);
+    assert(social_logic::meter_effective_npc(-1, q.tasks) == -1);
+    assert(q.tasks.empty() && !q.anim.active);
+    q.tasks = {{1, 8, 0.5f, 1}, {2, 8, 1, 1}};
+    q.finish(8, true, close);
+    assert(q.tasks.size() == 1 && q.tasks.front().op == 3 && q.tasks.front().npc == 8);
+    q.reset();
+    assert(q.held() == 0 && q.tasks.size() == 1);
 }
 
 static void test_queued_reply()

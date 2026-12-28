@@ -51,6 +51,9 @@ struct MeterQueue {
     {
         if (close_enabled && open_npc >= 0)
             close(open_npc);
+        // The world-change hook runs even when the session continues. Keep only the UI
+        // close, never post a previous world's win event to a newly reused NPC id.
+        reset();
     }
 };
 
