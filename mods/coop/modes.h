@@ -3,11 +3,14 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
+#include "cell_logic.h"
 #include "net/protocol.h"
 
 namespace drive { struct State; }
@@ -216,7 +219,46 @@ void cell_forget();               // the Cell stage was left: forget the puppets
 void cell_forget_one(void* c);    // BUG-1686: forget a single orphaned/dead puppet cell before destroying it
 uint32_t cell_create(const net::Vec3& pos, void* res_ref, int level, const uint32_t key[3], const net::Quat* rot);
 uint32_t cell_unknown_models(); // BUG-0455: cells not made because their model's creation is not here
-void cell_destroy(uint32_t idx);
+// A host index or mate owner can be sampled several times in one frame.
+// Keep only its latest request, with the same pool and ticket checks as removals.
+struct CellTasks {
+    cell_logic::CellRemovals ids;
+    std::unordered_map<uint32_t, std::function<void()>> actions;
+
+    void reset()
+    {
+        ids.reset();
+        actions.clear();
+    }
+
+    bool pending(uint32_t id, uintptr_t pool, uint32_t epoch) const
+    {
+        return ids.pool == pool && ids.epoch == epoch && ids.indices.contains(id);
+    }
+
+    template<class Post, class Task>
+    void request(uint32_t id, uintptr_t pool, uint32_t epoch, std::function<void()> action, Post post, Task drain)
+    {
+        if (!pool)
+            return;
+        if (pool != ids.pool || epoch != ids.epoch)
+            actions.clear();
+        actions[id] = std::move(action);
+        ids.request(id, pool, epoch, post, drain);
+    }
+
+    void drain(void* ticket, uintptr_t pool, uint32_t epoch)
+    {
+        if ((uintptr_t)ticket != ids.ticket)
+            return;
+        auto batch = std::exchange(actions, {});
+        ids.drain(ticket, pool, epoch, [&](uint32_t id) { batch.at(id)(); });
+    }
+};
+
+void cell_create_later(uint32_t id, std::function<void()> create);
+bool cell_destroy_pending(uint32_t idx);
+void cell_destroy(uint32_t idx, bool loot = false);
 void drain_cells_on_unload();
 // BUG-0308: the Cell stage is being left (quit posted for a world load or the menu): no mirror creation
 // and no pool write of ours until the mode changes

@@ -7,6 +7,7 @@
 #include <algorithm>
 
 #include "cell_logic.h"
+#include "modes.h"
 #define CELLSYNC_PURE_HELPERS_ONLY
 #include "cellsync.h"
 #define CELLSYNC_INTERNAL_PURE_ONLY
@@ -66,6 +67,56 @@ static void deferred_cell_removal()
     CHECK(!removed && q.indices.size() == 1);
     q.drain(ticket, 11, 4, destroy);
     CHECK(removed == 1 && q.indices.empty());
+}
+
+static void cell_message_tasks()
+{
+    modes::CellTasks removals, creates;
+    int posts = 0, gone = 0, loot = 0, mirrors = 0, mates = 0;
+    void *destroy_ticket = nullptr, *create_ticket = nullptr;
+    auto post_destroy = [&](auto, void* t) { ++posts; destroy_ticket = t; };
+    auto post_create = [&](auto, void* t) { ++posts; create_ticket = t; };
+
+    // A disconnected puppet loses its binding before both the NPC scan and the
+    // next paced chunk. A recycled slot and another pool must remain eligible.
+    constexpr uint32_t puppet = 0x10005, food = 0x10006;
+    removals.request(puppet, 11, 4, [&] { ++gone; }, post_destroy, nullptr);
+    CHECK(removals.pending(puppet, 11, 4));
+    CHECK(!removals.pending(0x20005, 11, 4));
+    CHECK(!removals.pending(puppet, 12, 4) && !removals.pending(puppet, 11, 5));
+
+    // ACT_GONE must retain the loot flag and reject another guest eating the
+    // same food before the physical destroy runs.
+    for (int guest = 1; guest <= 2; ++guest)
+        if (!removals.pending(food, 11, 4))
+            removals.request(food, 11, 4, [&, guest] { ++gone; loot = guest & 1; }, post_destroy, nullptr);
+    CHECK(!gone && !loot && posts == 1 && removals.pending(food, 11, 4));
+
+    // A host mirror ID may equal an unrelated local index awaiting removal.
+    // Only the newest pose of a missing mirror is used, and a mate which left
+    // before the callback cannot be created.
+    bool mate_present = true;
+    for (int pose : {1, 2})
+        creates.request(food, 11, 4, [&, pose] { ++mirrors; CHECK(pose == 2); }, post_create, nullptr);
+    creates.request(1, 11, 4, [&] { if (mate_present) ++mates; }, post_create, nullptr);
+    CHECK(!mirrors && !mates && posts == 2);
+    mate_present = false;
+    removals.drain(destroy_ticket, 11, 4);
+    creates.drain(create_ticket, 11, 4);
+    CHECK(gone == 2 && loot == 1 && !removals.pending(puppet, 11, 4));
+    CHECK(mirrors == 1 && !mates);
+
+    creates.request(1, 11, 4, [&] { ++mates; }, post_create, nullptr);
+    void* stale = create_ticket;
+    creates.reset(); // editor rebuild, same pool address
+    creates.request(1, 11, 4, [&] { ++mates; }, post_create, nullptr);
+    creates.drain(stale, 11, 4);
+    CHECK(!mates && creates.pending(1, 11, 4));
+    creates.drain(create_ticket, 11, 4);
+    CHECK(mates == 1);
+    creates.request(food, 11, 4, [&] { ++mirrors; }, post_create, nullptr);
+    creates.drain(create_ticket, 11, 5);
+    CHECK(mirrors == 1 && creates.actions.empty());
 }
 
 // BUG-0032: a lost or late chunk must not let the removal pass run on half a round
@@ -755,6 +806,7 @@ int main(int argc, char** argv)
     resource_kinds();
     slots();
     deferred_cell_removal();
+    cell_message_tasks();
     spawn_slot();
     player_spawn_slots();
     rounds();

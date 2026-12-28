@@ -2309,7 +2309,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         }
         if (!cell)
             return; // Host in Cell Editor: skip Host-world NPC damage
-        uint8_t* c = modes::cell_at(idx);
+        uint8_t* c = modes::cell_destroy_pending(idx) ? nullptr : modes::cell_at(idx);
         // a bite lands on an NPC of our pool: never on a player's cell (ours or a puppet); BUG-1008: nor on a dead one
         bool dead = c && g_fix_chunk_killer && F<uint8_t>(c, kDead);
         bool copy = mate_copy_refuse(c) || (idx != 0 && idx == mate_idx()); // BUG-1432 / BUG-1649: protect guest mate copies & host's own mate
@@ -2408,7 +2408,8 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         // our NPC bit a guest on the guest's machine: what DamageCell does for the attacker after a
         // bite on our own cell (0xE57930: AI type 0x1006 rests, its chase ends) - otherwise it
         // hunted the guest's puppet without a pause (docs/re/cell.md 9)
-        uint8_t* c = modes::cell_at(r.u32());
+        const uint32_t idx = r.u32();
+        uint8_t* c = modes::cell_destroy_pending(idx) ? nullptr : modes::cell_at(idx);
         if (!r.ok() || !c || F<uint8_t>(c, kDead) || F<uint8_t>(c, kDying))
             return;
         g_n.bitten_in++;
@@ -2438,7 +2439,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             ack_meal(from, e.meal); // (BUG-1431: once its food below is applied in the step)
         if (food <= 0 || food >= 1000) // BUG-1705 (CELL-02): reject negative / oversized guest food
             food = 0;
-        uint8_t* c = modes::cell_at(idx);
+        uint8_t* c = modes::cell_destroy_pending(idx) ? nullptr : modes::cell_at(idx);
         if (c && (modes::cell_is_puppet(c) || c == avatar() || mate_copy_refuse(c) || (idx != 0 && idx == mate_idx()))) // BUG-1432 / BUG-1649
             c = nullptr;
         uint8_t* pc = puppet_cell(from);
@@ -2510,7 +2511,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                                      : "not here / invalid, no points");
             if (gone_ok) {
                 g_n.eats_in++;
-                o_Destroy(idx, arg & 1, 0.f, 0); // with the loot the game asked for on the guest
+                modes::cell_destroy(idx, (arg & 1) != 0); // with the loot the game asked for on the guest
                 if (food && !own_progress::active() && !rivals_active()) // BUG-1469 / BUG-1546: guest's meal is its own food
                     food_in_step([food, plant] {
                         if (!in_cell() || !avatar())

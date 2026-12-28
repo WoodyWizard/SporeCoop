@@ -121,7 +121,7 @@ void host_tick(double now)
     bool per_guest = vs.size() > 1;
     const int party_pct = (!rivals_active() && C.sess && C.sess->connected()) ? party::percent_now() : 100;
     for_each_cell([&](uint8_t* c, uint32_t idx) {
-        if (modes::cell_is_puppet(c) || !F<void*>(c, kRes))
+        if (modes::cell_destroy_pending(idx) || modes::cell_is_puppet(c) || !F<void*>(c, kRes))
             return;
         // BUG-2076 / CC-29: Scale newly spawned NPC combat cells' HP (hp >= 2; skips 1-HP plants/food specks, mate,
         // mate copies, and Goldie tutorial cells) once on Host; prune dead cells instead of clearing live entries.
@@ -356,7 +356,7 @@ static void send_paced(int dest, GuestPace& gp, const std::vector<SendCell>& lis
         for (size_t i = k * per; i < std::min(gp.round.size(), k * per + per); i++) {
             uint32_t idx = gp.round[i];
             uint8_t* c = modes::cell_at(idx);
-            if (!c || modes::cell_is_puppet(c) || !F<void*>(c, kRes) ||
+            if (!c || modes::cell_destroy_pending(idx) || modes::cell_is_puppet(c) || !F<void*>(c, kRes) ||
                 (g_fix_finite && !pose_finite(pos_of(c), F<float>(c, kVel), F<float>(c, kVel + 4), F<float>(c, kSize))))
                 continue; // gone (or no longer sendable) since the round began
             auto f = g_sent_at.find(idx);

@@ -99,6 +99,9 @@ bool mate_copy_cell(const uint8_t* c)
 }
 bool mate_copy_refuse(const uint8_t* c)
 {
+    // The native damage, chunk and swallow hooks all pass here before touching the target.
+    if (c && in_cell() && modes::cell_destroy_pending(F<uint32_t>((uint8_t*)c, 0)))
+        return true;
     if (!mate_copy_cell(c))
         return false;
     g_mate_copy_refused++;
@@ -287,6 +290,31 @@ void send_cell_interact(uint8_t sub_kind, uint32_t hidx, uint32_t part_a, uint32
     C.sess->send_reliable_to(0, net::MSG_CELL_MATE, w);
 }
 
+static void create_mate(int from)
+{
+    if (!is_host() || !in_cell() || !avatar() || !net::is_player(*C.sess, (uint8_t)from) ||
+        (g_fix_elsewhere_spend && own_world::peer_elsewhere((uint8_t)from)))
+        return;
+    auto it = g_copies.find(from);
+    if (it == g_copies.end())
+        return; // a gone message or a disconnect overtook the pose
+    auto& m = it->second;
+    float own = world_scale();
+    if (m.local || H->time_seconds() - m.seen > kMateStale || cell_rivals_logic::scale_diverged(m.scale, own))
+        return;
+    float k = m.scale > 0 && own > 0 ? m.scale / own : 1.f;
+    uint32_t idx = modes::cell_create({m.pos.x * k, m.pos.y * k, m.pos.z * k}, ref_for_inst(m.inst), m.level, m.key, &m.rot);
+    if (uint8_t* c = modes::cell_at(idx)) {
+        m.local = idx;
+        F<uint8_t>(c, kAiLock) = 1;    // passive: the owner's game moves it
+        F<uint8_t>(c, kKeepAlive) = 1; // its lifetime is ours, not the tile streaming's
+        F<uint8_t>(c, kInvuln) = 1;    // nobody here eats a partner's mate
+        F<float>(c, kSize) = F<float>(c, kTargetSize) = m.size * k;
+        g_copies_made++;
+        H->log(M, SK_INFO, "cell: player %d's mate is in our pool now as %08X (model %08X, BUG-1246)", from, idx, m.key[0]);
+    }
+}
+
 // host/guest: MSG_CELL_MATE (kind 0/1: guest mate copy; kind 2: mating call heart wave; kind 3: ExecuteInteraction relay)
 void mate_in(int from, net::Reader& r)
 {
@@ -442,18 +470,8 @@ void mate_in(int from, net::Reader& r)
     m.seen = H->time_seconds();
     if (m.local && !modes::cell_at(m.local))
         m.local = 0; // a level rebuild freed it: made again
-    if (!m.local) {
-        float own = own_sc, k = m.scale > 0 && own > 0 ? m.scale / own : 1.f;
-        uint32_t idx = modes::cell_create({m.pos.x * k, m.pos.y * k, m.pos.z * k}, ref_for_inst(m.inst), m.level, m.key, &m.rot);
-        if (uint8_t* c = modes::cell_at(idx)) {
-            m.local = idx;
-            F<uint8_t>(c, kAiLock) = 1;    // passive: the owner's game moves it
-            F<uint8_t>(c, kKeepAlive) = 1; // its lifetime is ours, not the tile streaming's
-            F<uint8_t>(c, kInvuln) = 1;    // nobody here eats a partner's mate
-            g_copies_made++;
-            H->log(M, SK_INFO, "cell: player %d's mate is in our pool now as %08X (model %08X, BUG-1246)", from, idx, m.key[0]);
-        }
-    }
+    if (!m.local)
+        modes::cell_create_later(from, [from] { create_mate(from); });
 }
 
 // both, every frame in Cell with an avatar and a session

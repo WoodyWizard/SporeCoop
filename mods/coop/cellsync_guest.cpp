@@ -271,6 +271,64 @@ void note_rivals_local_loot(const uint32_t* cells, int n, double ttl)
     }
 }
 
+static void apply_mirror(uint8_t* c, const Mirror& m, float size, int level, uint8_t flags)
+{
+    F<uint8_t>(c, kAiLock) = 1;    // passive: no behaviour, the host decides
+    F<uint8_t>(c, kKeepAlive) = 1; // we own the lifetime, not the tile streaming
+    if (m.mate)
+        F<uint8_t>(c, kInvuln) = 1; // BUG-1649: never hurt or eat another player's mate
+    // BUG-1832: EatFood chooses the next bite by level, even when the size is already correct.
+    if (g_fix_plant_shrink && !(flags & 3) && !F<uint8_t>(c, kDying) && !F<uint8_t>(c, kDead) &&
+        cell_logic::plant_level_decreased(F<int>(c, kLevel), level)) {
+        int type, ai;
+        if (res_types(c, &type, &ai) && type == 3)
+            F<int>(c, kLevel) = level;
+    }
+    F<float>(c, kSize) = size;
+    F<float>(c, kTargetSize) = size;
+    F<int>(c, kHp) = m.hp;
+    if ((flags & 3) && !F<uint8_t>(c, kDying) && !F<uint8_t>(c, kDead)) {
+        // the host's creature died: the same death here (effect, dying / dead animation,
+        // locks, event 6 -> dead). Its loot is the host's (SpawnLoot is off on the guest).
+        {
+            callguard::Hold replay(g_replay);
+            o_KillCell(c, 0, nullptr, false, 6, 0.f);
+        }
+        g_n.death_replays++;
+    }
+}
+
+static void create_mirror(uint32_t hidx, uint32_t inst, int level, const uint32_t key[3], uint8_t flags)
+{
+    if (!is_guest() || !in_cell() || !avatar() || g_solo || not_host_world())
+        return;
+    auto it = g_mirrors.find(hidx);
+    if (it == g_mirrors.end() || (g_fix_eat_once && g_eaten.has(hidx, H->time_seconds())))
+        return; // purged or eaten before the task ran
+    auto& m = it->second;
+    float own = world_scale();
+    if ((m.local && modes::cell_at(m.local)) ||
+        (rivals_active() && cell_rivals_logic::scale_diverged(m.scale, own)))
+        return;
+    if (cells_live() >= kMirrorCap) {
+        g_n.mirror_capped++;
+        return;
+    }
+    float k = m.scale > 0 && own > 0 ? m.scale / own : 1.f;
+    const auto p = m.pos;
+    uint32_t idx = modes::cell_create({p.x * k, p.y * k, p.z * k}, ref_for(inst), level, key, &m.rot);
+    if (uint8_t* c = modes::cell_at(idx)) {
+        if (m.local && g_fix_hostof) // the old local cell is gone (BUG-0088)
+            g_host_of.erase(m.local);
+        m.local = idx;
+        g_host_of[idx] = hidx;
+        g_mirror_smooth_rot[hidx] = m.rot; // B10.6: snap on mirror spawn
+        g_n.created++;
+        g_n.cells_peak = std::max(g_n.cells_peak, cells_live());
+        apply_mirror(c, m, m.size * k, level, flags);
+    }
+}
+
 void guest_state(net::Reader& r)
 {
     uint16_t cycle = r.u16();
@@ -355,48 +413,12 @@ void guest_state(net::Reader& r)
         else
             g_mirror_cloud_owner.erase(hidx);
         m.scale = host_scale; // the pose stays in the host's scale; drawn in ours
-        size *= k;
-        uint8_t* c = m.local ? modes::cell_at(m.local) : nullptr;
-        if (!c && cells_live() >= kMirrorCap) {
-            g_n.mirror_capped++; // BUG-0295: the pool is full enough (an older host sends more)
-            continue;
-        }
-        if (!c) { // dead ones too: the host shows a creature it killed until it is gone
-            uint32_t idx = modes::cell_create({p.x * k, p.y * k, p.z * k}, ref_for(inst), level, key, &q);
-            c = modes::cell_at(idx);
-            if (c) {
-                if (m.local && g_fix_hostof) // the old local cell is gone (BUG-0088)
-                    g_host_of.erase(m.local);
-                m.local = idx;
-                g_host_of[idx] = hidx;
-                g_mirror_smooth_rot[hidx] = q; // B10.6: snap on mirror spawn
-                g_n.created++;
-            }
-        }
-        if (c) {
-            F<uint8_t>(c, kAiLock) = 1;    // passive: no behaviour, the host decides
-            F<uint8_t>(c, kKeepAlive) = 1; // we own the lifetime, not the tile streaming
-            if (m.mate)
-                F<uint8_t>(c, kInvuln) = 1; // BUG-1649: never hurt or eat another player's mate
-            // BUG-1832: EatFood chooses the next bite by level, even when the size is already correct.
-            if (g_fix_plant_shrink && !(flags & 3) && !F<uint8_t>(c, kDying) && !F<uint8_t>(c, kDead) &&
-                cell_logic::plant_level_decreased(F<int>(c, kLevel), level)) {
-                int type, ai;
-                if (res_types(c, &type, &ai) && type == 3)
-                    F<int>(c, kLevel) = level;
-            }
-            F<float>(c, kSize) = size;
-            F<float>(c, kTargetSize) = size;
-            F<int>(c, kHp) = hp;
-            if ((flags & 3) && !F<uint8_t>(c, kDying) && !F<uint8_t>(c, kDead)) {
-                // the host's creature died: the same death here (effect, dying / dead animation,
-                // locks, event 6 -> dead). Its loot is the host's (SpawnLoot is off on the guest).
-                {
-                    callguard::Hold replay(g_replay);
-                    o_KillCell(c, 0, nullptr, false, 6, 0.f);
-                }
-                g_n.death_replays++;
-            }
+        if (uint8_t* c = m.local ? modes::cell_at(m.local) : nullptr) {
+            apply_mirror(c, m, size * k, level, flags);
+        } else {
+            modes::cell_create_later(hidx, [hidx, inst, level, key, flags] {
+                create_mirror(hidx, inst, level, key, flags);
+            });
         }
     }
     g_n.cells_peak = std::max(g_n.cells_peak, cells_live());
