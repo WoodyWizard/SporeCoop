@@ -1110,6 +1110,14 @@ static void test_world_transfer()
     CHECK(!offer(1, slotfs::kMaxWorldFiles + 1));
     CHECK(!offer(0, 0));
 
+    CHECK(offer(0, 2));
+    CHECK(rx.add_file({0, 0, "Data/Home.spo"}, true));
+    CHECK(!rx.add_file({1, 0, "dATA\\home.SPO"}, true));
+    CHECK(!rx.complete());
+    CHECK(offer(0, 2));
+    CHECK(rx.add_file({0, 0, "Data/Home.spo"}, true));
+    CHECK(rx.add_file({1, 0, "Data/Other.spo"}, true) && rx.complete());
+
     CHECK(offer(3, 2));
     CHECK(rx.add_file({0, 3, "Home.spo"}, true));
     CHECK(rx.append({0, 0, {1, 2}}));

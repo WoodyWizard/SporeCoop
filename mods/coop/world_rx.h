@@ -3,6 +3,10 @@
 
 #include <algorithm>
 #include <map>
+#include <set>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #include "net/protocol.h"
 #include "slotfs.h"
@@ -19,6 +23,18 @@ struct Transfer {
     bool active = false;
     net::WorldOffer offer;
     std::map<uint16_t, File> files;
+    // Match the destination filesystem while retaining the original bytes for the CRC.
+#ifdef _WIN32
+    struct PathLess {
+        bool operator()(const std::wstring& a, const std::wstring& b) const
+        {
+            return CompareStringOrdinal(a.c_str(), -1, b.c_str(), -1, TRUE) == CSTR_LESS_THAN;
+        }
+    };
+    std::set<std::wstring, PathLess> paths;
+#else
+    std::set<std::string> paths;
+#endif
     uint32_t declared = 0;
     uint32_t received = 0;
     uint64_t t0 = 0;
@@ -38,9 +54,20 @@ struct Transfer {
             !world_path::safe_rel(wf.path, devices))
             return false;
         // A repeated index must never recycle declared bytes while retaining the vector capacity.
-        auto [it, inserted] = files.try_emplace(wf.index);
-        if (!inserted)
+        if (files.count(wf.index))
             return false;
+        std::string path = wf.path;
+        std::replace(path.begin(), path.end(), '/', '\\');
+#ifdef _WIN32
+        if (!paths.insert(slotfs::widen(path)).second)
+#else
+        for (auto& c : path)
+            if (c >= 'A' && c <= 'Z')
+                c += 'a' - 'A';
+        if (!paths.insert(path).second)
+#endif
+            return false;
+        auto it = files.try_emplace(wf.index).first;
         it->second.rel = wf.path;
         it->second.expected = wf.size;
         declared += wf.size;
