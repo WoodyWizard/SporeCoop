@@ -218,8 +218,9 @@ typedef struct SkHost {
  * commands that need it, and mark the mod's frame and overlay callbacks here. */
 inline thread_local bool sk_frame_callback = false;
 struct SkFrameScope {
+    bool previous = sk_frame_callback;
     SkFrameScope() { sk_frame_callback = true; }
-    ~SkFrameScope() { sk_frame_callback = false; }
+    ~SkFrameScope() { sk_frame_callback = previous; }
 };
 #endif
 

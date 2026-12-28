@@ -213,8 +213,10 @@ static bool change_module(const std::string& name, bool reload, std::string& err
                 logf(m, SK_INFO, "unload deferred until pending cleanup completes");
             run_after_frames(1, [name, m, generation = m->generation] {
                 run_outside_frame([name, m, generation] {
+                    if (!m->module || m->generation != generation)
+                        return;
                     auto request = g_deferred.extract(m);
-                    if (request.empty() || !m->module || m->generation != generation)
+                    if (request.empty())
                         return;
                     std::string why;
                     if (!change_module(name, request.mapped(), why, true))

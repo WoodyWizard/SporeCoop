@@ -1321,6 +1321,29 @@ static void cinematic_reload()
     if (outside)
         std::exchange(outside, {})();
     CHECK(removed == 2 && !mod.module && unloads == 4 && !next_frame);
+
+    // A manual reload can complete between two deferred requests for different images.
+    CHECK(mod_reload("coop", error));
+    playing = true;
+    bodies.entries[addr(4)] = {{addr(4), 79, 0x18EB45E}, {}, true, true};
+    CHECK(mod_reload("coop", error));
+    auto stale = std::exchange(next_frame, {});
+    playing = false;
+    CHECK(mod_reload("coop", error) && mod.generation == 6);
+    playing = true;
+    bodies.entries[addr(5)] = {{addr(5), 80, 0x18EB45E}, {}, true, true};
+    CHECK(mod_unload("coop", error));
+    playing = false;
+    if (stale)
+        stale();
+    if (outside)
+        std::exchange(outside, {})();
+    CHECK(mod.module && mod.generation == 6);
+    if (next_frame)
+        std::exchange(next_frame, {})();
+    if (outside)
+        std::exchange(outside, {})();
+    CHECK(!mod.module && removed == 4 && unloads == 6);
 }
 
 static void frame_probe()
@@ -1337,6 +1360,8 @@ static void frame_probe()
     CHECK(!sk_inside_frame(&host) && !queries);
     {
         SkFrameScope frame;
+        CHECK(sk_inside_frame(&host) && !queries);
+        { SkFrameScope nested; }
         CHECK(sk_inside_frame(&host) && !queries);
     }
     int brain = 4, posse = 3, refreshes = 0;
