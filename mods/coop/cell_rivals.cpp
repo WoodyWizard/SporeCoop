@@ -253,7 +253,9 @@ LIFECYCLE_STATE("cell.rivals.tasks", lifecycle::kSession | lifecycle::kWorld, nu
 // EARLY-04: clear per-world Cell Rivals progress on genuine world/save change (world_id never fires on editor visits),
 // while preserving earned Creature DNA draft payouts across the Cell -> Creature transition.
 LIFECYCLE_HOOK("cell.rivals.world", lifecycle::kWorldChange, 0,
-               [](const lifecycle::Ctx& c) { rivals_reset_world(c.to_stage == 0); }, false);
+               [](const lifecycle::Ctx& c) {
+                   rivals_reset_world(g_transition.discard_on_change(c.to_stage, game::mode_id() == modes::kMenu));
+               }, false);
 
 bool rivals_active()
 {
@@ -1727,7 +1729,7 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
         if (dm.op == kDraftOpUnlockPart) {
             queue_local_part_unlock((int)dm.value);
         } else if (dm.op == kDraftOpPayout) {
-            if (!g_transition.bind(dm.world ? dm.world : coop_core::host_save_known()))
+            if (!g_transition.bind(dm.world ? dm.world : coop_core::host_save_known(), true))
                 return;
             int32_t already = g_transition.reward.queued + g_transition.reward.paid;
             if ((int32_t)dm.value > already) {
@@ -1857,7 +1859,7 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
         if (!is_guest() || from != 0)
             return;
         CellCarryoverMsg cm{};
-        if (!read_cell_carryover(r, cm) || !g_transition.bind(cm.world ? cm.world : coop_core::host_save_known()))
+        if (!read_cell_carryover(r, cm) || !g_transition.bind(cm.world ? cm.world : coop_core::host_save_known(), true))
             return;
         if (g_carryover_applied) {
             g_transition.carryover_ack = g_carryover_msg.guest_leftover_dna - g_carryover_msg.host_leftover_dna;
@@ -1891,6 +1893,7 @@ static void on_cell_race_end(uint8_t winner)
     if (!is_host() || !rivals_active() || g_draft_started_for_race || !rivals::valid_player(winner))
         return;
     g_race_end_handled = true;
+    g_transition.completed = true;
     // Refresh host's own parts mask before building the draft list
     cell_rivals_logic::ProgressMsg pm{};
     if (read_local_progress(pm)) {
@@ -2101,7 +2104,11 @@ void rivals_tick(double now)
             capture_pending_payout_host(pid);
     }
 
-    // Pin the host debt to its first playable Creature save, even when the guest is still loading.
+    // A load followed by the menu can leave world_id closed across both frames.
+    if (is_host() && !g_transition.world && g_transition.completed && game::mode_id() == modes::kMenu)
+        rivals_reset_world(true);
+
+    // Pin a completed race to its first playable Creature save, even while the guest is loading.
     const bool has_debt = g_transition.reward.queued > 0 || !g_payout_ledger.by_key.empty() ||
                           !g_carryover_ledger.by_key.empty();
     if (has_debt || g_carryover_pending) {
@@ -2159,6 +2166,7 @@ void rivals_tick(double now)
         cache_meat_resource();
         const auto& race = rivals::race_state();
         const auto& draft = rivals::draft_state();
+        g_transition.completed = race.stage == rivals::Stage::Cell && race.stage_finished;
         if (race.winner == 255) {
             g_draft_started_for_race = false;
             g_race_end_handled = false;
