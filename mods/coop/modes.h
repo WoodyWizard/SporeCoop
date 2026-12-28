@@ -5,8 +5,11 @@
 #include <cstdint>
 #include <string>
 
-#include "driver.h"
+#include <map>
+#include <utility>
 #include "net/protocol.h"
+
+namespace drive { struct State; }
 
 namespace modes {
 
@@ -37,6 +40,37 @@ struct Adapter {
     bool (*alive)(void* puppet);
     // name tags go "up" along the planet normal; flat worlds (cell) use +z instead
     bool flat;
+};
+
+// A spawn request owns a copy of the sampled pose. Resolve the player, adapter and
+// local avatar again at dispatch instead of borrowing them from the frame.
+struct PuppetSpawn {
+    net::PlayerState pose;
+    uint32_t mode, world, epoch, join;
+
+    bool current(uint32_t m, uint32_t w, uint32_t e, uint32_t j) const
+    {
+        return mode == m && world == w && epoch == e && join == j;
+    }
+};
+
+class PuppetSpawns {
+    using Task = void (*)(void*);
+    std::map<uint8_t, PuppetSpawn> pending;
+
+public:
+    void request(uint8_t id, PuppetSpawn req, void (*post)(Task, void*), Task drain)
+    {
+        bool schedule = pending.empty();
+        pending[id] = req;
+        if (schedule)
+            post(drain, nullptr);
+    }
+    auto take() { return std::exchange(pending, {}); }
+    void cancel(uint8_t id) { pending.erase(id); }
+    void clear() { pending.clear(); }
+    size_t size() const { return pending.size(); }
+    size_t count(uint8_t id) const { return pending.count(id); }
 };
 
 // position of any entity created/controlled by adapter `a`
