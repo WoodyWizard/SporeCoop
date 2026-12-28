@@ -207,6 +207,14 @@ elif case == 'monitor':
     print('MONITOR-VIOLATION puppet guest: guest: partner 0 (Alice) in the same place is not shown', flush=True)
 elif case == 'memlow':
     w('host', "mem: the game's address space runs low: 250 MB free, largest free block 40 MB (a crash ...)")
+elif case == 'swap_guard':
+    w('host', 'swap guard: 1 change(s) around a game call were not put back (a fault?), undone now (last: civ.sw_card_tribe)')
+elif case == 'swap_guard_forced':
+    print('LAB-MARK swap-unwind on %.3f' % time.time(), flush=True)
+    w('host', 'swap guard: 1 change(s) around a game call were not put back (a fault?), undone now (last: hp.scale_species)')
+    print('LAB-MARK swap-unwind off %.3f' % time.time(), flush=True)
+elif case == 'lifecycle_residual':
+    w('guest', 'lifecycle: residual world state after opened: game.combat_music 1  (BUG-1998)')
 elif case in ('slope', 'slope_ok'):
     now = time.time()
     loss = 120 if case == 'slope' else 2
@@ -282,6 +290,14 @@ def gate_cases(tree, tmp):
     check(r['ok'] and any('allowed gate monitor' in x for x in r['gates']), 'gate_monitor: allowed by its invariant')
     r = one('memlow')
     check(not r['ok'] and any('gate mem-low' in x for x in r['fails']), 'gate_memlow: "address space runs low" fails')
+    r = one('swap_guard')
+    check(not r['ok'] and any('gate swap-guard' in x for x in r['fails']),
+          f'gate_swap_guard: "swap guard:" warning fails ({r["fails"][:1]})')
+    r = one('swap_guard_forced')
+    check(r['ok'], f'gate_swap_guard_forced: LAB-MARK swap-unwind passes ({r["fails"][:1]})')
+    r = one('lifecycle_residual')
+    check(not r['ok'] and any('gate lifecycle-residual' in x for x in r['fails']),
+          f'gate_lifecycle_residual: "lifecycle: residual" warning fails ({r["fails"][:1]})')
     r = one('slope')
     check(not r['ok'] and any('gate as-slope' in x for x in r['fails']),
           f'gate_slope: 120 MB/min of address space lost over 6 minutes fails ({r["fails"][:1]})')

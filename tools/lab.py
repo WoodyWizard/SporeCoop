@@ -133,7 +133,7 @@ def log_gates(t, lane, text, marks, since):
     """(fails, notes, marks) of the log gates over the lines the lane's games wrote during the test:
     from the offsets taken at its start (a game started again during it: its whole new log)"""
     cfg = t.get('gates') or {}
-    if GATES_MODE == 'off' or set(loggates.GATES) <= set(cfg.get('off', ())):
+    if GATES_MODE == 'off' or t.get('gates') is suite.NO_GAME or set(loggates.GATES) <= set(cfg.get('off', ())):
         return [], [], {}
     logs = test_logs(lane, since)
     try:

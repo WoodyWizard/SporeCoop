@@ -114,6 +114,27 @@ def loggates_cases():
                         (60, 400, 'Creature, loading'), (65, 400, 'Creature, saving'), (70, 400, 'Creature, paused'),
                         (75, 400, 'Creature, editor'), (80, 200, 'Creature'), (85, 220, 'Creature')]),
           'loggates: hitch-mid ignores settle window, busy/paused/editor activities, and < 250 ms hitches')
+    # ARC-08: swap-guard and lifecycle-residual log gates
+    sg_lines = loggates.timed([
+        '12:00:01.000 [INF] coop: swap guard on',
+        '12:00:02.000 [WRN] coop: swap guard: 1 change(s) around a game call were not put back (a fault?), '
+        'undone now (last: civ.sw_card_tribe)',
+    ], 1e9)
+    sg_f = [x for x in loggates.scan(sg_lines, 'host') if x['gate'] == 'swap-guard']
+    check(len(sg_f) == 1 and 'civ.sw_card_tribe' in sg_f[0]['kinds'] and bool(loggates.verdict(sg_f, [])[0]),
+          f'loggates: swap-guard catches swap guard: warning and ignores plain status line ({sg_f})')
+    sg_forced = [(sg_lines[1].t - 1.0, sg_lines[1].t + 1.0)]
+    check(not [x for x in loggates.scan(sg_lines, 'host', forced_swap=sg_forced) if x['gate'] == 'swap-guard'],
+          'loggates: swap-guard skips deliberate LAB-MARK swap-unwind window')
+    lr_lines = loggates.timed([
+        '12:00:01.000 [WRN] coop: lifecycle: residual world state after opened: game.combat_music 1  (BUG-1998)',
+        '12:00:02.000 [WRN] coop: lifecycle: residual session state after reset (leave): test.planted_leftover 7 (BUG-1998)',
+        '12:00:03.000 [WRN] coop: lifecycle: residual session state after reset (leave): test.planted_leftover 7 tribe.world_map 2 (BUG-1998)',
+    ], 1e9)
+    lr_f = [x for x in loggates.scan(lr_lines, 'guest') if x['gate'] == 'lifecycle-residual']
+    check(len(lr_f) == 2 and 'game.combat_music' in lr_f[0]['kinds'] and 'tribe.world_map' in lr_f[1]['kinds']
+          and bool(loggates.verdict(lr_f, [])[0]),
+          f'loggates: lifecycle-residual catches real residuals and ignores sole test.planted_leftover ({len(lr_f)})')
 
 
 # ---------------------------------------------------------------- monitor

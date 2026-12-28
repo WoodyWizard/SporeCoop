@@ -1712,10 +1712,13 @@ static void reset_creature_combat_music(const char* why)
     g_combat_music_meteor_was_active = false;
 }
 
+// ARC-08 / BUG-1998: g_combat_music_need_reset is a deferred main-thread action flag consumed on the next
+// combat_music_tick(), not residual world state, so held() must only report uncleared world tracking state.
 WORLD_STATE(
     "game.combat_music", nullptr,
     [] {
         g_combat_music_need_reset = true;
+        g_combat_music_last_check = -100.0;
         g_combat_music_mismatch_streak = 0;
         g_combat_music_meteor_was_active = false;
     },

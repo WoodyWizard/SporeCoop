@@ -23,7 +23,7 @@ import re
 import time
 
 import creations_state
-from twoinst import Checks, start
+from twoinst import Checks, lab_mark, start
 
 
 def views(con):
@@ -57,16 +57,24 @@ def run(host, guest):
     other = 'same=0' in before
     ck(other, 'the guest plays a creature of another species than the world\'s player species')
     if other:
-        print('  guest: ' + guest.call('coop.hp scaleunwind')['out'].strip(), flush=True)
-        time.sleep(1.0)
+        lab_mark('swap-unwind', 'on')  # intentional unwind test (BUG-0882 / ARC-08)
+        try:
+            print('  guest: ' + guest.call('coop.hp scaleunwind')['out'].strip(), flush=True)
+            time.sleep(1.0)
+        finally:
+            lab_mark('swap-unwind', 'off')
         after = guest.call('coop.hp species')['out'].strip()
         print('  guest 1 s later: ' + after, flush=True)
         ck('same=0' in after, 'the game\'s PlayerSpecies answers the world\'s species again (not the guest\'s own)')
     n0, _ = views(host)
-    print('  host: ' + host.call('coop.views unwind')['out'].strip(), flush=True)
-    t0 = time.time()
-    while time.time() - t0 < 25 and views(host)[0] < n0 + 2:
-        time.sleep(1)
+    lab_mark('swap-unwind', 'on')  # intentional unwind test (BUG-0882 / ARC-08)
+    try:
+        print('  host: ' + host.call('coop.views unwind')['out'].strip(), flush=True)
+        t0 = time.time()
+        while time.time() - t0 < 25 and views(host)[0] < n0 + 2:
+            time.sleep(1)
+    finally:
+        lab_mark('swap-unwind', 'off')
     n1, st = views(host)
     print(f'  host: relevance passes with partners {n0} -> {n1}, on_our_buffer/unwound/undone {st}', flush=True)
     ck(st and st[1] >= 1, 'a pass left like a fault')
