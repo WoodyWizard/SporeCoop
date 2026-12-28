@@ -6722,6 +6722,479 @@ static void test_session_split_receive_flush()
     host.leave("done");
 }
 
+// BUG-2130: Host must deliver the initial player pose after WELCOME completes, even when
+// HELLO and the first send_state() happen in the same split frame, under fragmentation,
+// first-packet loss, reordering, peer removal + rejoin, and mixed handshake phases, while
+// preserving the BUG-1801 pre-WELCOME receive filter and 0 ms frame age for established peers.
+static void test_bug2130_initial_pose_after_welcome()
+{
+    printf("session: BUG-2130 initial pose delivered after WELCOME completes\n");
+
+    struct Link {
+        FakeNet hnet;
+        std::vector<std::unique_ptr<FakeNet>> gnets;
+        std::vector<Endpoint> geps;
+        Endpoint hep = ep4(127, 0, 0, 1, 47810);
+
+        void route_g2h(size_t gi)
+        {
+            for (auto& pkt : gnets[gi]->out)
+                hnet.in.push_back({geps[gi], std::move(pkt.second)});
+            gnets[gi]->out.clear();
+        }
+        void route_h2g(bool drop_first = false, bool reverse_order = false)
+        {
+            if (reverse_order && hnet.out.size() > 1)
+                std::reverse(hnet.out.begin(), hnet.out.end());
+            bool dropped = false;
+            for (auto& pkt : hnet.out) {
+                if (drop_first && !dropped) {
+                    dropped = true;
+                    continue;
+                }
+                for (size_t gi = 0; gi < geps.size(); gi++) {
+                    if (pkt.first == geps[gi]) {
+                        gnets[gi]->in.push_back({hep, std::move(pkt.second)});
+                        break;
+                    }
+                }
+            }
+            hnet.out.clear();
+        }
+    };
+
+    auto make_host = [](Link& lk, Session& host) {
+        host.set_transport(&lk.hnet);
+        host.clock = fake_ms;
+        std::string err;
+        CHECK(host.host(47810, "Host", err));
+    };
+    auto add_guest = [](Link& lk, Session& guest, uint16_t port, const char* name) -> size_t {
+        size_t idx = lk.gnets.size();
+        lk.gnets.push_back(std::make_unique<FakeNet>());
+        lk.gnets.back()->port = port;
+        lk.geps.push_back(ep4(127, 0, 0, 1, port));
+        guest.set_transport(lk.gnets.back().get());
+        guest.clock = fake_ms;
+        std::string err;
+        CHECK(guest.join("127.0.0.1:47810", name, err));
+        // FakeNet::open(0) assigns 50000; assign distinct guest ports cleanly
+        lk.gnets.back()->port = port;
+        return idx;
+    };
+
+    // 1. Baseline repro: zero-latency split frame, HELLO + 1 pose in same frame -> 1 pose within 48 ms
+    {
+        g_fake_ms = 10000;
+        Link lk;
+        Session host, guest;
+        make_host(lk, host);
+        size_t g0 = add_guest(lk, guest, 50101, "Guest");
+        unsigned welcomed = 0, received = 0;
+        float last_x = 0.f;
+        guest.cb.connected = [&] { welcomed++; };
+        guest.cb.player_state = [&](const PlayerState& st) {
+            received++;
+            last_x = st.pos.x;
+        };
+
+        guest.update();
+        lk.route_g2h(g0);
+        host.update_receive();
+        CHECK(host.players().size() == 2);
+        PlayerState st{};
+        st.mode = 0x01654C02u;
+        st.pos = {77.f, 0.f, 1.f};
+        host.send_state(st);
+        host.flush_now();
+        lk.route_h2g();
+        guest.update();
+        lk.route_g2h(g0);
+
+        for (int i = 0; i < 3; i++) {
+            g_fake_ms += 16;
+            host.update_receive();
+            host.flush_now();
+            lk.route_h2g();
+            guest.update();
+            lk.route_g2h(g0);
+        }
+        CHECK(welcomed == 1);
+        CHECK(received == 1 && last_x == 77.f);
+    }
+
+    // 2. Freshest pose only: two poses queued before WELCOME ACK -> guest gets only the second (x=88)
+    {
+        g_fake_ms = 20000;
+        Link lk;
+        Session host, guest;
+        make_host(lk, host);
+        size_t g0 = add_guest(lk, guest, 50102, "Guest");
+        unsigned welcomed = 0, received = 0;
+        float last_x = 0.f;
+        guest.cb.connected = [&] { welcomed++; };
+        guest.cb.player_state = [&](const PlayerState& st) {
+            received++;
+            last_x = st.pos.x;
+        };
+
+        guest.update();
+        lk.route_g2h(g0);
+        host.update_receive();
+        PlayerState s1{};
+        s1.mode = 0x01654C02u;
+        s1.pos = {11.f, 0.f, 1.f};
+        PlayerState s2 = s1;
+        s2.pos.x = 88.f;
+        host.send_state(s1);
+        host.send_state(s2);
+        host.flush_now();
+        lk.route_h2g();
+        guest.update();
+        lk.route_g2h(g0);
+        for (int i = 0; i < 4; i++) {
+            g_fake_ms += 16;
+            host.update_receive();
+            host.flush_now();
+            lk.route_h2g();
+            guest.update();
+            lk.route_g2h(g0);
+        }
+        CHECK(welcomed == 1 && received == 1 && last_x == 88.f);
+    }
+
+    // 3. Fragmented WELCOME (> kMaxSingle) + 1 pose -> delivered after all WELCOME fragments complete
+    if (!g_nofix) {
+        g_fake_ms = 30000;
+        Link lk;
+        Session host, guest;
+        // Build a valid WELCOME > Connection::kMaxSingle (1163 B) using 4 long roster names/versions
+        host.test_welcome = [&](uint8_t your_id) {
+            Welcome wl;
+            wl.your_id = your_id;
+            wl.world = 0;
+            wl.ext = true;
+            wl.host_version = std::string(200, 'H');
+            wl.families = host.families;
+            wl.players.push_back({0, std::string(180, 'A'), wl.host_version});
+            wl.players.push_back({your_id, std::string(180, 'B'), std::string(200, 'G')});
+            wl.players.push_back({2, std::string(180, 'C'), std::string(200, 'X')});
+            wl.players.push_back({3, std::string(180, 'D'), std::string(200, 'Y')});
+            Writer ww;
+            wl.write(ww);
+            CHECK(ww.size() > Connection::kMaxSingle);
+            return ww.data;
+        };
+        make_host(lk, host);
+        size_t g0 = add_guest(lk, guest, 50103, "Guest");
+        unsigned welcomed = 0, received = 0;
+        float last_x = 0.f;
+        guest.cb.connected = [&] { welcomed++; };
+        guest.cb.player_state = [&](const PlayerState& st) {
+            received++;
+            last_x = st.pos.x;
+        };
+
+        guest.update();
+        lk.route_g2h(g0);
+        host.update_receive();
+        Connection* hc = host.conn_to(1);
+        CHECK(hc && hc->stats.split >= 1);
+        PlayerState st{};
+        st.mode = 0x01654C02u;
+        st.pos = {91.f, 0.f, 2.f};
+        host.send_state(st);
+        host.flush_now();
+        CHECK(lk.hnet.out.size() >= 2);
+        lk.route_h2g();
+        guest.update();
+        lk.route_g2h(g0);
+        for (int i = 0; i < 4; i++) {
+            g_fake_ms += 16;
+            host.update_receive();
+            host.flush_now();
+            lk.route_h2g();
+            guest.update();
+            lk.route_g2h(g0);
+        }
+        CHECK(welcomed == 1 && received == 1 && last_x == 91.f);
+    }
+
+    // 4. First-packet loss: drop Host's initial WELCOME datagram -> retransmit delivers WELCOME then pose
+    if (!g_nofix) {
+        g_fake_ms = 40000;
+        Link lk;
+        Session host, guest;
+        make_host(lk, host);
+        size_t g0 = add_guest(lk, guest, 50104, "Guest");
+        unsigned welcomed = 0, received = 0;
+        float last_x = 0.f;
+        guest.cb.connected = [&] { welcomed++; };
+        guest.cb.player_state = [&](const PlayerState& st) {
+            received++;
+            last_x = st.pos.x;
+        };
+
+        guest.update();
+        lk.route_g2h(g0);
+        host.update_receive();
+        PlayerState st{};
+        st.mode = 0x01654C02u;
+        st.pos = {42.f, 0.f, 3.f};
+        host.send_state(st);
+        host.flush_now();
+        lk.route_h2g(/*drop_first=*/true, /*reverse_order=*/false); // drop initial WELCOME
+        guest.update();
+        lk.route_g2h(g0);
+        CHECK(welcomed == 0 && received == 0);
+        for (int i = 0; i < 120 && !(welcomed == 1 && received == 1); i++) {
+            g_fake_ms += 16;
+            host.update_receive();
+            host.flush_now();
+            lk.route_h2g();
+            guest.update();
+            lk.route_g2h(g0);
+        }
+        CHECK(welcomed == 1 && received == 1 && last_x == 42.f);
+    }
+
+    // 5. Reordering of fragmented WELCOME + pre-WELCOME filter preservation (BUG-1801)
+    if (!g_nofix) {
+        g_fake_ms = 50000;
+        Link lk;
+        Session host, guest;
+        host.test_welcome = [&](uint8_t your_id) {
+            Welcome wl;
+            wl.your_id = your_id;
+            wl.world = 0;
+            wl.ext = true;
+            wl.host_version = std::string(200, 'H');
+            wl.families = host.families;
+            wl.players.push_back({0, std::string(180, 'A'), wl.host_version});
+            wl.players.push_back({your_id, std::string(180, 'B'), std::string(200, 'G')});
+            wl.players.push_back({2, std::string(180, 'C'), std::string(200, 'X')});
+            wl.players.push_back({3, std::string(180, 'D'), std::string(200, 'Y')});
+            Writer ww;
+            wl.write(ww);
+            return ww.data;
+        };
+        make_host(lk, host);
+        size_t g0 = add_guest(lk, guest, 50105, "Guest");
+        unsigned welcomed = 0, received = 0;
+        float last_x = 0.f;
+        guest.cb.connected = [&] { welcomed++; };
+        guest.cb.player_state = [&](const PlayerState& st) {
+            received++;
+            last_x = st.pos.x;
+        };
+
+        guest.update();
+        lk.route_g2h(g0);
+        host.update_receive();
+        PlayerState st{};
+        st.mode = 0x01654C02u;
+        st.pos = {63.f, 0.f, 4.f};
+        host.send_state(st);
+        host.flush_now();
+        CHECK(lk.hnet.out.size() >= 2);
+        // Deliver ONLY the last fragment first (reordered ahead of fragment 0) plus a pre-WELCOME probe pose
+        auto pkts = std::move(lk.hnet.out);
+        lk.hnet.out.clear();
+        lk.gnets[g0]->in.push_back({lk.hep, pkts.back().second});
+        // Spoof/inject an unreliable PLAYER_STATE while guest is still !welcomed_ (BUG-1801 must drop it)
+        {
+            Connection* hc = host.conn_to(1);
+            CHECK(hc != nullptr);
+            Connection probe;
+            probe.conn_id = hc->conn_id;
+            PlayerState early{};
+            early.id = 0;
+            early.pos = {999.f, 0.f, 0.f};
+            Writer ew;
+            early.write(ew);
+            probe.send_unreliable(MSG_PLAYER_STATE, ew);
+            std::vector<uint8_t> ep;
+            if (probe.build_packet(g_fake_ms, ep))
+                lk.gnets[g0]->in.push_back({lk.hep, ep});
+        }
+        guest.update();
+        lk.route_g2h(g0);
+        CHECK(welcomed == 0 && received == 0); // BUG-1801 dropped pre-WELCOME pose
+
+        // Now deliver remaining WELCOME fragments
+        for (size_t k = 0; k + 1 < pkts.size(); k++)
+            lk.gnets[g0]->in.push_back({lk.hep, pkts[k].second});
+        guest.update();
+        lk.route_g2h(g0);
+        CHECK(welcomed == 1);
+        for (int i = 0; i < 4; i++) {
+            g_fake_ms += 16;
+            host.update_receive();
+            host.flush_now();
+            lk.route_h2g();
+            guest.update();
+            lk.route_g2h(g0);
+        }
+        CHECK(welcomed == 1 && received == 1 && last_x == 63.f);
+    }
+
+    // 6. Peer removal while initial pose pending + immediate rejoin reusing slot 1 (no state leak)
+    {
+        g_fake_ms = 60000;
+        Link lk;
+        Session host, g_old, g_new;
+        make_host(lk, host);
+        size_t i_old = add_guest(lk, g_old, 50106, "OldGuest");
+        g_old.update();
+        lk.route_g2h(i_old);
+        host.update_receive();
+        PlayerState s_old{};
+        s_old.mode = 0x01654C02u;
+        s_old.pos = {111.f, 0.f, 0.f};
+        host.send_state(s_old);
+        host.flush_now();
+        lk.hnet.out.clear(); // drop WELCOME so old guest never ACKs
+
+        // Kick old guest before WELCOME ACK, then immediately rejoin a new guest reusing slot 1
+        CHECK(host.kick(1, "bye"));
+        g_fake_ms += 16;
+        host.update_receive();
+        host.flush_now();
+        lk.hnet.out.clear();
+        CHECK(host.players().size() == 1);
+
+        size_t i_new = add_guest(lk, g_new, 50107, "NewGuest");
+        unsigned welcomed = 0, received = 0;
+        float last_x = 0.f;
+        g_new.cb.connected = [&] { welcomed++; };
+        g_new.cb.player_state = [&](const PlayerState& st) {
+            received++;
+            last_x = st.pos.x;
+        };
+        g_new.update();
+        lk.route_g2h(i_new);
+        host.update_receive();
+        CHECK(host.players().size() == 2 && host.players()[1].id == 1);
+        PlayerState s_new{};
+        s_new.mode = 0x01654C02u;
+        s_new.pos = {222.f, 0.f, 0.f};
+        host.send_state(s_new);
+        host.flush_now();
+        lk.route_h2g();
+        g_new.update();
+        lk.route_g2h(i_new);
+        for (int i = 0; i < 4; i++) {
+            g_fake_ms += 16;
+            host.update_receive();
+            host.flush_now();
+            lk.route_h2g();
+            g_new.update();
+            lk.route_g2h(i_new);
+        }
+        CHECK(welcomed == 1 && received == 1 && last_x == 222.f);
+    }
+
+    // 7. Two peers in different handshake phases: established peer gets 0 ms delivery, joining peer gets pose after WELCOME
+    {
+        g_fake_ms = 70000;
+        Link lk;
+        Session host, g_est, g_join;
+        make_host(lk, host);
+        size_t i_est = add_guest(lk, g_est, 50108, "Est");
+        // Establish g_est completely (including WELCOME ACK)
+        for (int i = 0; i < 5; i++) {
+            g_est.update();
+            lk.route_g2h(i_est);
+            host.update();
+            lk.route_h2g();
+            g_fake_ms += 16;
+        }
+        CHECK(g_est.connected());
+
+        unsigned est_rx = 0, join_rx = 0, join_welcomed = 0;
+        float est_x = 0.f, join_x = 0.f;
+        g_est.cb.player_state = [&](const PlayerState& st) {
+            est_rx++;
+            est_x = st.pos.x;
+        };
+        g_join.cb.connected = [&] { join_welcomed++; };
+        g_join.cb.player_state = [&](const PlayerState& st) {
+            join_rx++;
+            join_x = st.pos.x;
+        };
+
+        // Now g_join sends HELLO on the exact frame host sends a pose
+        size_t i_join = add_guest(lk, g_join, 50109, "Joiner");
+        g_join.update();
+        lk.route_g2h(i_join);
+        host.update_receive();
+        PlayerState st{};
+        st.mode = 0x01654C02u;
+        st.pos = {55.f, 0.f, 0.f};
+        host.send_state(st);
+        host.flush_now();
+        lk.route_h2g();
+
+        // Same-frame (0 ms) check for established peer!
+        g_est.update();
+        lk.route_g2h(i_est);
+        CHECK(est_rx == 1 && est_x == 55.f);
+
+        g_join.update();
+        lk.route_g2h(i_join);
+        for (int i = 0; i < 4; i++) {
+            g_fake_ms += 16;
+            host.update_receive();
+            host.flush_now();
+            lk.route_h2g();
+            g_est.update();
+            lk.route_g2h(i_est);
+            g_join.update();
+            lk.route_g2h(i_join);
+        }
+        CHECK(join_welcomed == 1 && join_rx == 1 && join_x == 55.f);
+        CHECK(est_rx == 1); // no duplicate to established peer
+    }
+
+    // 8. Established peer preserves 0 ms extra frame age across 16, 33, and 66 ms frames
+    for (uint32_t dt : {16u, 33u, 66u}) {
+        g_fake_ms = 80000 + dt * 100u;
+        Link lk;
+        Session host, guest;
+        make_host(lk, host);
+        size_t g0 = add_guest(lk, guest, (uint16_t)(50120 + dt), "Est");
+        for (int i = 0; i < 5; i++) {
+            guest.update();
+            lk.route_g2h(g0);
+            host.update();
+            lk.route_h2g();
+            g_fake_ms += dt;
+        }
+        CHECK(guest.connected());
+        uint32_t samples = 0, max_age = 0;
+        guest.cb.player_state = [&](const PlayerState& st) {
+            samples++;
+            uint32_t age = g_fake_ms - st.time_ms;
+            if (age > max_age)
+                max_age = age;
+        };
+        for (int i = 0; i < 20; i++) {
+            g_fake_ms += dt;
+            host.update_receive();
+            PlayerState st{};
+            st.mode = 0x01654C02u;
+            st.pos = {(float)i, 0.f, 0.f};
+            host.send_state(st);
+            host.flush_now();
+            lk.route_h2g();
+            guest.update_receive();
+            guest.flush_now();
+            lk.route_g2h(g0);
+        }
+        CHECK(samples == 20 && max_age == 0);
+    }
+}
+
 int main(int argc, char** argv)
 {
     if (argc == 2 && std::string(argv[1]) == "--fakepeer-host")
@@ -6912,6 +7385,7 @@ int main(int argc, char** argv)
         {"test_net21_utf8_and_wire_truncation", test_net21_utf8_and_wire_truncation},
         {"test_seq_wrap_rtt_stability", test_seq_wrap_rtt_stability},
         {"test_session_split_receive_flush", test_session_split_receive_flush},
+        {"test_bug2130_initial_pose_after_welcome", test_bug2130_initial_pose_after_welcome},
     };
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {
         if (!run_this(tests[i].first, i))

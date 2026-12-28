@@ -162,7 +162,7 @@ bool Connection::build_packet(uint32_t now, std::vector<uint8_t>& out, bool reli
         }
     }
     uint32_t since = now - last_send_ms_;
-    bool keepalive = since >= 250 || (ack_pending_ && since >= 30) || ack_urgent();
+    bool keepalive = since >= 250 || (ack_pending_ && since >= 30) || ack_urgent() || ack_immediate_;
     if (unrel_out_.empty() && !any_rel_due && !keepalive)
         return false;
 
@@ -254,6 +254,7 @@ bool Connection::build_packet(uint32_t now, std::vector<uint8_t>& out, bool reli
     out = std::move(w.data);
     last_send_ms_ = now;
     ack_pending_ = false;
+    ack_immediate_ = false;
     recv_since_send_ = 0;
     stats.packets_sent++;
     return true;

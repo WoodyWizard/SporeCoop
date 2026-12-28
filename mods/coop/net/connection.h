@@ -139,6 +139,8 @@ public:
     // BUG-0405: so many packets arrived since our last one that the oldest of them would fall out
     // of the ack bits of the next one: acknowledge now, not at the end of the frame
     bool ack_urgent() const { return g_fix.bulk_acks && recv_since_send_ >= kAckEvery; }
+    // BUG-2130: prompt ACK on the next flush (e.g. client acknowledging MSG_WELCOME immediately)
+    void ack_now() { ack_immediate_ = true; }
     static constexpr unsigned kAckEvery = 48;
 
     static bool looks_valid(const uint8_t* data, size_t n);
@@ -176,6 +178,7 @@ private:
     AckBits recv_bits_;
     bool have_remote_ = false;
     bool ack_pending_ = false;
+    bool ack_immediate_ = false;
     uint32_t last_send_ms_ = 0;
     // BUG-0405: packets received since our last packet (its ack bits cover 128 back), and the newest
     // of our packets the peer acknowledged (a message sent before it and not acknowledged is lost)
