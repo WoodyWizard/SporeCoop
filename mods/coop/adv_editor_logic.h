@@ -1252,6 +1252,7 @@ struct DeletedActSnapshot {
     uint8_t prev_current_act = 0;
     std::vector<std::pair<uint32_t, uint8_t>> marker_acts;
     std::vector<uint8_t> resource_blob;
+    uint32_t resource_generation = 0;
 };
 
 struct GestureEntry {
@@ -1284,6 +1285,7 @@ struct HostEditor {
     std::vector<wire::adv_editor::OpApplied> op_log;
     std::vector<OpExtra> op_extra_log;
     uint32_t next_uid = 1;
+    uint32_t resource_generation = 0;
     uint32_t act_layout = 0; // revision of the last structural edit, reversible with the edit
     uint8_t leader_id = 0;
 
@@ -1300,6 +1302,7 @@ struct HostEditor {
         op_log.clear();
         op_extra_log.clear();
         next_uid = 1;
+        resource_generation = 0;
         act_layout = 0;
         leader_id = 0;
     }
@@ -1410,13 +1413,34 @@ struct HostEditor {
 
     // Bumps rev out-of-band (e.g. after full cScenarioResource blob reload) and clears op_log so
     // ops_since never returns non-contiguous deltas across the reload boundary (BUG-1790).
-    void bump_rev_snapshot_only()
+    // Replaying our own deleted-act snapshot is reversible. Only independent
+    // resource edits invalidate snapshots held by the shared history.
+    void bump_rev_snapshot_only(bool resource_edit = true)
     {
         if (!active())
             return;
         state.rev++;
+        if (resource_edit)
+            resource_generation++;
         op_log.clear();
         op_extra_log.clear();
+    }
+
+    bool undo_restores_resource() const
+    {
+        auto it = history.find(leader_id);
+        return it != history.end() && !it->second.undo.empty() &&
+               !it->second.undo.back().deleted_act.resource_blob.empty();
+    }
+
+    // Check again outside the frame. A different gesture must never consume
+    // this request, even if the editor is still in the same session.
+    bool can_restore_act(uint32_t session_id, uint32_t rev) const
+    {
+        if (!active() || state.session_id != session_id || state.rev != rev || !undo_restores_resource())
+            return false;
+        const auto& g = history.at(leader_id).undo.back();
+        return act_layout == g.layout_after && resource_generation == g.deleted_act.resource_generation;
     }
 
     bool is_stale_resource_blob(uint8_t actor_id, uint8_t local_id, bool has_base_rev, uint32_t base_rev) const
@@ -1644,6 +1668,7 @@ struct HostEditor {
                 return false;
             }
             del_snap.valid = true;
+            del_snap.resource_generation = resource_generation;
             del_snap.act_index = req.act;
             del_snap.prev_current_act = state.current_act;
             del_snap.marker_acts.reserve(state.markers.size());
@@ -1714,6 +1739,11 @@ struct HostEditor {
         const bool structural = target.kind == OP_ADD_ACT || target.kind == OP_DELETE_ACT;
         if ((structural || target.kind == OP_CREATE_MARKER) &&
             act_layout != (is_undo ? g.layout_after : g.layout_before)) {
+            out_reject.reason = REJECT_INVALID;
+            return false;
+        }
+
+        if (!g.deleted_act.resource_blob.empty() && g.deleted_act.resource_generation != resource_generation) {
             out_reject.reason = REJECT_INVALID;
             return false;
         }

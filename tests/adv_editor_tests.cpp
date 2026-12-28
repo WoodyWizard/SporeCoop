@@ -2203,8 +2203,47 @@ static void test_concurrent_undo_conflicts()
     CHECK(host.state.elevation_of(1) == 8.f);
 }
 
+static void test_deleted_act_resource_conflict()
+{
+    HostEditor host;
+    OpApplied a;
+    OpReject r;
+    OpData del, undo, redo;
+    del.kind = OP_DELETE_ACT;
+    del.act = 1;
+    undo.kind = OP_UNDO;
+    redo.kind = OP_REDO;
+    const std::vector<uint8_t> before = {1, 2, 3};
+    std::vector<uint8_t> restore;
+
+    host.start_session(mk_key(1), 11, 3, 2, {}, {}, 1);
+    CHECK(host.apply_op(1, 1, del, 1, a, r, &before));
+    const uint32_t queued_rev = host.state.rev;
+    CHECK(host.can_restore_act(11, queued_rev));
+    CHECK(!host.can_restore_act(10, queued_rev));
+    host.bump_rev_snapshot_only(); // A peer's BLOB_RESOURCE changed goals in the remaining acts.
+    CHECK(!host.can_restore_act(11, queued_rev) && !host.can_restore_act(11, host.state.rev));
+    CHECK(!host.apply_op(1, 2, undo, 2, a, r, nullptr, &restore));
+    CHECK(r.reason == REJECT_INVALID && restore.empty());
+    CHECK(host.state.num_acts == 2 && host.state.rev == 2 && host.undo_depth(1) == 1 && host.redo_depth(1) == 0);
+
+    // A marker-only edit is safe because the reload reconciles authoritative markers.
+    host.start_session(mk_key(2), 12, 3, 2, {}, {}, 1);
+    CHECK(host.apply_op(1, 1, del, 1, a, r, &before));
+    CHECK(host.apply_op(2, 1, mk_create(3, 1, 2, 3), 2, a, r));
+    CHECK(host.apply_op(1, 2, undo, 3, a, r, nullptr, &restore));
+    CHECK(restore == before && host.state.num_acts == 3 && host.state.markers.size() == 1);
+    host.bump_rev_snapshot_only(false); // The native reload of our own Undo.
+    CHECK(host.apply_op(1, 3, redo, 4, a, r));
+    CHECK(host.can_restore_act(12, host.state.rev));
+    host.bump_rev_snapshot_only();
+    CHECK(!host.apply_op(1, 4, undo, 5, a, r, nullptr, &restore));
+    CHECK(host.state.num_acts == 2 && host.undo_depth(1) == 1 && restore.empty());
+}
+
 int main()
 {
+    test_deleted_act_resource_conflict();
     test_concurrent_undo_conflicts();
     test_marker_uid_allocation();
     test_family_gating();

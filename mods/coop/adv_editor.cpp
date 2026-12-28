@@ -279,6 +279,7 @@ enum class NativeJobKind : uint8_t {
     HandleHelloSync = 8,
     SendSnapshotToPeer = 9,
     ApplyMeta = 10,
+    RestoreDeletedAct = 11,
 };
 struct NativeJob {
     NativeJobKind kind = NativeJobKind::ApplyOp;
@@ -1496,7 +1497,7 @@ static void apply_scenario_resource_blob(void* data, const std::vector<uint8_t>&
         // Broadcast authoritative K_SNAPSHOT + merged BLOB_RESOURCE to ALL followers (no except_peer exclusion)
         // so concurrent senders cannot stay stuck on an older interleaved blob and always converge.
         if (is_ed_leader() && g_host.active() && connected()) {
-            g_host.bump_rev_snapshot_only();
+            g_host.bump_rev_snapshot_only(actor_id != my_id());
             broadcast_snapshot_chunks();
             if (rebroadcast_merged) {
                 std::vector<uint8_t> merged;
@@ -1961,6 +1962,8 @@ static void reconcile_snapshot_native_now(void* data)
     g_slot_to_uid = std::move(new_slot_to_uid);
 }
 
+static void restore_deleted_act_now(const NativeJob& job);
+
 static void drain_native_jobs_task(void*)
 {
     g_native_drain_queued = false;
@@ -2004,6 +2007,9 @@ static void drain_native_jobs_task(void*)
                     o_DeleteMarker(data, m);
             break;
         }
+        case NativeJobKind::RestoreDeletedAct:
+            restore_deleted_act_now(job);
+            break;
         case NativeJobKind::ApplyResourceBlob: {
             // BUG-1816 (GD-49): Never reload the scene out from under an active local drag; defer until release.
             bool tp_waiting = false;
@@ -2361,18 +2367,7 @@ static bool host_commit_and_broadcast(uint8_t actor, uint32_t client_op_id, cons
     }
     if (actor != my_id())
         note_remote_editor_commit();
-    if (!restore_blob.empty()) {
-        // BUG-1816 (GD-50): Lossless OP_DELETE_ACT Undo restores full pre-delete act metadata/goals/cast blob
-        // while preserving newer authoritative marker transforms, then rebroadcasts to Followers.
-        NativeJob job;
-        job.kind = NativeJobKind::ApplyResourceBlob;
-        job.actor_id = actor;
-        job.session_id = g_host.state.session_id;
-        job.rebroadcast_merged = true;
-        job.preserve_markers = true;
-        job.blob = std::move(restore_blob);
-        queue_native_job(std::move(job));
-    } else if (apply_native_on_host) {
+    if (apply_native_on_host && restore_blob.empty()) {
         NativeJob job;
         job.kind = NativeJobKind::ApplyOp;
         job.applied = applied;
@@ -2382,11 +2377,45 @@ static bool host_commit_and_broadcast(uint8_t actor, uint32_t client_op_id, cons
     OpAppliedWithExtra wire_msg{applied, applied_extra};
     broadcast_editor(wire::adv_editor::K_OP_APPLIED, wire_msg, true);
     g_ops_tx++;
+    if (!restore_blob.empty()) {
+        // Only the editor leader can delete an act. Its Undo runs in the
+        // native drain, so no other edit can race between commit and reload.
+        apply_scenario_resource_blob(scenario_data(), restore_blob, actor, true);
+    }
     if (out_applied)
         *out_applied = applied;
     if (out_applied_extra)
         *out_applied_extra = applied_extra;
     return true;
+}
+
+// Queue the intent only. Keep both history stacks and the draft untouched
+// until the native loader is ready and the resource generation still matches.
+static bool queue_deleted_act_restore()
+{
+    if (!g_host.can_restore_act(g_host.state.session_id, g_host.state.rev)) {
+        throttled_feed(i18n::tr("Undo blocked: a teammate committed newer changes"));
+        return false;
+    }
+    NativeJob job;
+    job.kind = NativeJobKind::RestoreDeletedAct;
+    job.session_id = g_host.state.session_id;
+    job.base_rev = g_host.state.rev;
+    queue_native_job(std::move(job));
+    return true;
+}
+
+static void restore_deleted_act_now(const NativeJob& job)
+{
+    if (!is_ed_leader() || !g_host.can_restore_act(job.session_id, job.base_rev) || is_native_history_open() ||
+        g_undo_router.peek_undo(g_host.undo_depth(my_id()), true) != UndoRoute::Synced) {
+        throttled_feed(i18n::tr("Undo blocked: a teammate committed newer changes"));
+        return;
+    }
+    wire::adv_editor::OpData undo;
+    undo.kind = wire::adv_editor::OP_UNDO;
+    if (host_commit_and_broadcast(my_id(), 0, undo, false))
+        g_undo_router.consume_undo(UndoRoute::Synced);
 }
 
 static uint32_t guest_send_op_req(const wire::adv_editor::OpData& op, const OpExtra* extra)
@@ -3460,6 +3489,10 @@ static void SK_THISCALL h_Undo(void* hist)
     wire::adv_editor::OpData op;
     op.kind = wire::adv_editor::OP_UNDO;
     if (is_ed_leader()) {
+        if (g_host.undo_restores_resource()) {
+            queue_deleted_act_restore();
+            return;
+        }
         if (host_commit_and_broadcast(my_id(), 0, op, true))
             g_undo_router.consume_undo(UndoRoute::Synced);
     } else {
@@ -4746,6 +4779,8 @@ std::string command(const std::vector<std::string>& args)
         wire::adv_editor::OpData op;
         op.kind = is_u ? wire::adv_editor::OP_UNDO : wire::adv_editor::OP_REDO;
         if (is_ed_leader()) {
+            if (is_u && g_host.undo_restores_resource())
+                return status_line() + (queue_deleted_act_restore() ? "undo queued\n" : "undo rejected\n");
             wire::adv_editor::OpApplied applied;
             wire::adv_editor::OpReject rej;
             if (!host_commit_and_broadcast(my_id(), 0, op, false, &applied, &rej))
