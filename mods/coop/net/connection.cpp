@@ -373,9 +373,12 @@ bool Connection::on_packet(const uint8_t* data, size_t n, uint32_t now, const De
         remote_seq_ = seq;
     } else {
         const uint32_t age = (remote_seq_ - seq) & mask;
-        if (!age || age > kAckWindow || recv_bits_.test(age - 1))
+        // A pre-WELCOME probe may share its low sequence with a real
+        // handshake fragment. Enable duplicate filtering only after negotiation.
+        if (age > kAckWindow || (peer_seq32 && (!age || recv_bits_.test(age - 1))))
             return true;
-        recv_bits_.set(age - 1);
+        if (age)
+            recv_bits_.set(age - 1);
     }
 
     stats.packets_recv++;

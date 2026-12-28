@@ -4173,6 +4173,8 @@ static void test_full_length_unique_names()
     };
     pump_frame();
     CHECK(guest.connected() && guest.my_id() == 1 && guest.name_of(0) == full);
+    CHECK(host.conn_to(1) && host.conn_to(1)->peer_seq32);
+    CHECK(guest.conn_to(0) && guest.conn_to(0)->peer_seq32);
     hnet.in.push_back({ep4(127, 0, 0, 1, 50001), hello_datagram(77, full, 0)});
     pump_frame();
     CHECK(host.players().size() == 3 && guest.players().size() == 3);
