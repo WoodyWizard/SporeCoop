@@ -1201,6 +1201,11 @@ void restore_spec_pick(uint8_t from)
         civ_rivals::host_resolve_spec_pick(from, false);
 }
 
+void clear_spec_picks()
+{
+    std::erase_if(g_held.q.q, [](const auto& c) { return c.bytes.empty(); });
+}
+
 static void hold_command(uint8_t from, const net::Reader& r)
 {
     const auto& q = g_held.q.q;

@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "i18n.h"
@@ -1883,6 +1884,10 @@ struct StartingSpecialty {
     bool locked = false;
     double takeover_at = -1.0;
     int extra_vehicles = 0;
+    int pending_spec = -1; // One request per assignment, on both guest and host.
+
+    bool busy() const { return picked || locked || pending_spec >= 0; }
+    int take_pending() { return std::exchange(pending_spec, -1); }
 
     double elapsed(double now) const { return takeover_at >= 0.0 ? std::max(0.0, now - takeover_at) : 0.0; }
 
@@ -2417,6 +2422,27 @@ inline bool read_spec_pick(net::Reader& r, SpecPickMsg& out)
     if (!r.ok() || !valid_native_specialty((int)sp))
         return false;
     out = {sp};
+    return true;
+}
+
+// The reverse direction of kSkSpecPick echoes the request plus the host's decision.
+// A periodic SK_ASSIGN alone may predate the request and cannot acknowledge it.
+inline void write_spec_result(net::Writer& w, int spec, bool accepted)
+{
+    write_spec_pick(w, {(uint8_t)spec});
+    w.u8(accepted);
+}
+
+inline bool apply_spec_result(net::Reader& r, StartingSpecialty& start)
+{
+    SpecPickMsg msg;
+    if (!read_spec_pick(r, msg) || r.left() != 1 || start.pending_spec != msg.specialty)
+        return false;
+    const uint8_t accepted = r.u8();
+    if (accepted > 1)
+        return false;
+    start.pending_spec = -1;
+    start.picked = accepted != 0;
     return true;
 }
 

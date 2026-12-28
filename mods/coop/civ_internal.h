@@ -449,6 +449,7 @@ std::string host_buildings_list();
 void* host_buy(void* city, int loco);
 void queue_spec_pick(uint8_t from);
 void restore_spec_pick(uint8_t from);
+void clear_spec_picks();
 void post_spec_pick(uint8_t from);
 void host_command(uint8_t from, net::Reader& r, net::HeldCommands* pending = nullptr);
 int host_index_of_city(void* c);

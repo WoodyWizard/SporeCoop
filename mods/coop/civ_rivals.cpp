@@ -301,13 +301,11 @@ static size_t g_guest_unlock_cities = 0;
 // BUG-1681: Host-in-Editor away-op queues so Rivals gifts, spends, comm actions, NPC actions, draft picks,
 // and stage race ends are never dropped while Host visits an editor during an active Civ Rivals session.
 static bool g_in_civ_session = false;
-struct AwaySpecPick { uint8_t from; int spec; };
 struct AwayDiploSpend { uint8_t from; float amount; };
 struct AwayCommAction { uint8_t from; CommActionMsg ca; };
 struct AwayNpcInf { rivals::InfluenceAction action; uint8_t actor; uint32_t npc_id; uint8_t rival_id; };
 static std::vector<AwayGift> g_away_gifts;
 static std::vector<AwayDiploGift> g_away_diplo_gifts;
-static std::vector<AwaySpecPick> g_away_spec_picks;
 static std::vector<AwayDiploSpend> g_away_diplo_spends;
 static std::vector<AwayCommAction> g_away_comm_actions;
 static bool host_apply_draft_pick(const HostDraftPick& pick);
@@ -2082,6 +2080,7 @@ static void reset_state(bool defer_native, bool keep_draft, bool discard_native)
         g_draft_started = false;
         g_transition_ready = false;
         g_in_civ_session = false;
+        civ::clear_spec_picks();
         g_drafts.clear();
     } else {
         g_drafts.cancel_callbacks();
@@ -2120,6 +2119,9 @@ static void reset_state(bool defer_native, bool keep_draft, bool discard_native)
         g_last_allied_trade_inf_at[i] = -100.0;
         g_last_trade_delivery_inf_at[i] = -100.0;
         g_start[i].on_world_change(keep_draft);
+        // The outside-frame ticket dies with this world. Restore only its FIFO position.
+        if (g_start[i].pending_spec >= 0 && is_host())
+            civ::restore_spec_pick((uint8_t)i);
         for (int j = 0; j < kMaxPlayers; j++)
             g_last_gift_pair_at[i][j] = -1000.0;
     }
@@ -2142,7 +2144,6 @@ static void reset_state(bool defer_native, bool keep_draft, bool discard_native)
     g_guest_unlock_cities = 0;
     g_away_gifts.clear();
     g_away_diplo_gifts.clear();
-    g_away_spec_picks.clear();
     g_away_diplo_spends.clear();
     g_away_comm_actions.clear();
     g_away_npc_infs.clear();
@@ -2183,7 +2184,7 @@ static void on_lifecycle_event(const lifecycle::Ctx& c)
                 g_last_gift_pair_at[pid][j] = -1000.0;
                 g_last_gift_pair_at[j][pid] = -1000.0;
             }
-            std::erase_if(g_away_spec_picks, [pid](const AwaySpecPick& x) { return x.from == pid; });
+            g_start[pid].pending_spec = -1;
             std::erase_if(g_away_diplo_spends, [pid](const AwayDiploSpend& x) { return x.from == pid; });
             std::erase_if(g_away_comm_actions, [pid](const AwayCommAction& x) { return x.from == pid; });
             std::erase_if(g_away_npc_infs, [pid](const AwayNpcInf& x) { return x.actor == pid || x.rival_id == pid; });
@@ -5659,15 +5660,14 @@ bool can_pick_my_specialty()
     // BUG-2031: On Guest, obey authoritative Host can_pick_spec flag synced via SK_ASSIGN tail 0x50.
     if (is_guest() && g_nations[me].has_can_pick_spec && !g_nations[me].can_pick_spec)
         return false;
-    if (g_start[me].locked)
+    if (g_start[me].busy())
         return false;
     void* mc = civ_by_pol(g_nations[me].pol_id);
     if (!mc)
         return false;
     int cities = (int)civ::vec_of((uint8_t*)mc + civ::kCivCities).size();
     std::string pkey = !g_slot_key[me].empty() ? g_slot_key[me] : (me == 0 ? std::string("host") : player_stable_key(me));
-    bool already = g_start[me].picked ||
-                   (is_host() && g_fix_civ_rejoin_nation && !pkey.empty() && g_saved_nations.specialty_locked(pkey));
+    bool already = is_host() && g_fix_civ_rejoin_nation && !pkey.empty() && g_saved_nations.specialty_locked(pkey);
     double elapsed = g_start[me].elapsed(now_s());
     return can_pick_starting_specialty(true, cities, kCitySpecMilitary, already, elapsed, g_start[me].extra_vehicles);
 }
@@ -5699,6 +5699,8 @@ static std::string host_apply_spec_pick(uint8_t pid, int target_spec)
     }
     int old_spec = skg::readable(cs[0], civ::kCitySpecialty + 4) ? F<int>(cs[0], civ::kCitySpecialty) : -1;
     apply_city_specialty(cs[0], gc, target_spec);
+    if (!skg::readable(cs[0], civ::kCitySpecialty + 4) || F<int>(cs[0], civ::kCitySpecialty) != target_spec)
+        return "starting specialty did not change";
     request_vehicle_designs(pid, target_spec);
     g_nations[pid].cap_specialty = (int8_t)target_spec;
     g_start[pid].picked = true;
@@ -5729,14 +5731,17 @@ static std::string host_apply_spec_pick(uint8_t pid, int target_spec)
 
 void host_resolve_spec_pick(uint8_t from, bool apply)
 {
-    auto it = std::find_if(g_away_spec_picks.begin(), g_away_spec_picks.end(),
-                           [from](const AwaySpecPick& p) { return p.from == from; });
-    if (it == g_away_spec_picks.end())
+    if (!is_host() || !from || from >= kMaxPlayers || g_start[from].pending_spec < 0)
         return;
-    int spec = it->spec;
-    g_away_spec_picks.erase(it);
-    if (!apply || !host_apply_spec_pick(from, spec).empty())
+    if (apply && !design_ready())
+        return civ::restore_spec_pick(from);
+    const int spec = g_start[from].take_pending();
+    const bool accepted = apply && host_apply_spec_pick(from, spec).empty();
+    if (!accepted)
         g_assign_dirty = true;
+    net::Writer w;
+    write_spec_result(w, spec, accepted);
+    rivals::send_faction_to(from, rivals::Stage::Civ, kSkSpecPick, w);
 }
 
 std::string request_spec_pick(int target_spec)
@@ -5763,7 +5768,7 @@ std::string request_spec_pick(int target_spec)
         return "host does not support MSG_RIVALS_FACTION";
     uint8_t me = my_id();
     if (me < kMaxPlayers)
-        g_start[me].picked = true;
+        g_start[me].pending_spec = target_spec;
     return "";
 }
 
@@ -5796,8 +5801,8 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
         if (me < kMaxPlayers && parsed[me].assigned) {
             if (g_start[me].takeover_at < 0.0)
                 g_start[me].takeover_at = now_s();
-            if (parsed[me].has_can_pick_spec && !parsed[me].can_pick_spec)
-                g_start[me].locked = true;
+            if (parsed[me].has_can_pick_spec)
+                g_start[me].locked = !parsed[me].can_pick_spec;
         }
         g_nations = parsed;
         g_st.assign_rx++;
@@ -5872,16 +5877,18 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
         return;
     }
     if (subkind == kSkSpecPick) {
-        if (!g_fix_civ_spec_pick || !is_host() || from == 0 || from >= kMaxPlayers)
+        if (is_guest() && from == 0 && my_id() < kMaxPlayers) {
+            apply_spec_result(r, g_start[my_id()]);
+            return;
+        }
+        if (!is_host() || from == 0 || from >= kMaxPlayers || g_start[from].pending_spec >= 0)
             return;
         SpecPickMsg sp;
-        if (!read_spec_pick(r, sp))
+        if (!read_spec_pick(r, sp) || r.left())
             return;
-        if ((!active() && !host_civ_rivals_away()) ||
-            std::any_of(g_away_spec_picks.begin(), g_away_spec_picks.end(),
-                        [from](const AwaySpecPick& p) { return p.from == from; }))
-            return;
-        g_away_spec_picks.push_back({from, (int)sp.specialty});
+        g_start[from].pending_spec = sp.specialty;
+        if (!g_fix_civ_spec_pick || !g_nations[from].assigned || (!active() && !host_civ_rivals_away()))
+            return host_resolve_spec_pick(from, false);
         civ::queue_spec_pick(from);
         return;
     }

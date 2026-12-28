@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <limits>
 
+#include "busy_model.h"
 #include "civ_draft_logic.h"
 #include "civ_logic.h"
 #include "civ_rivals_logic.h"
@@ -1386,6 +1387,67 @@ static void test_specialty_editor_load()
     assert(host.takeover_at < 0.0 && !guest.picked && !guest.locked && guest.extra_vehicles == 0);
 }
 
+static void test_guest_pick_during_host_editor()
+{
+    DraftWork work{{nullptr, nullptr}, GuestDraftQueue(nullptr)};
+    work.campaign = "game0/a.spo";
+    StartingSpecialty host{false, false, 0.0}, guest = host;
+    int capital = kCitySpecMilitary;
+    busy_model::HeldPump held;
+    const auto& row = *busy_model::row_of(stage_epoch::index_of(stage_epoch::kCiv));
+    auto change = [&](bool load, const std::string& key) {
+        host.on_world_change(work.keep_on_change(true, load, !load, key));
+    };
+    auto request = [&](double now) {
+        assert(can_pick_starting_specialty(true, 1, kCitySpecEconomic, guest.busy(), guest.elapsed(now)));
+        net::Writer w;
+        write_spec_pick(w, {kCitySpecEconomic});
+        guest.pending_spec = kCitySpecEconomic;
+        net::Reader r(w.data.data(), w.size());
+        SpecPickMsg msg;
+        assert(read_spec_pick(r, msg) && !r.left());
+        host.pending_spec = msg.specialty;
+    };
+    auto reply = [&](int spec, bool accepted) {
+        net::Writer w;
+        write_spec_result(w, spec, accepted);
+        net::Reader r(w.data.data(), w.size());
+        return apply_spec_result(r, guest);
+    };
+    assert(host.elapsed(20) == 20 && should_queue_host_away(true, true, true, true, true, true));
+    request(25);
+    assert(civlogic::hold_spec_pick(held.q, 1, 11, 25));
+    assert(guest.busy() && !guest.picked);
+    assert(!reply(kCitySpecReligious, false) && guest.busy()); // Unrelated result.
+    change(true, {}); // Host returns from the editor via kLoad.
+    change(false, "game0/a.spo");
+    if (host.pending_spec >= 0)
+        assert(civlogic::hold_spec_pick(held.q, 1, 11, 36, true));
+    int spec = -1;
+    for (int t = 36; t <= 40; ++t)
+        held.tick(row, true, 11, t, [&](const net::HeldCommands::Cmd& c) {
+            assert(c.from == 1 && c.bytes.empty() && t == 40);
+            spec = host.take_pending();
+        });
+    assert(held.q.run == 1);
+    if (can_pick_starting_specialty(true, 1, spec, host.picked || host.locked, host.elapsed(40))) {
+        capital = spec;
+        host.picked = host.locked = true;
+        assert(reply(spec, true));
+    }
+    assert(capital == kCitySpecEconomic && guest.picked && guest.busy());
+    assert(host.take_pending() == -1 && !reply(spec, false) && guest.picked);
+
+    // A rejection frees the button for a retry while the host still allows a pick.
+    host = guest = StartingSpecialty{false, false, 0.0};
+    request(25);
+    assert(reply(host.take_pending(), false) && !guest.picked && !guest.busy());
+    request(40);
+    change(true, {});
+    change(false, "game1/a.spo");
+    assert(host.take_pending() == -1); // No carry to a different campaign.
+}
+
 static void test_guest_starting_specialty_pick()
 {
     // BUG-1590 / GD-37: one-time eligibility rule (1 city, !already_picked, <= 120 s window, 0 extra vehs)
@@ -2432,6 +2494,7 @@ int main()
     test_planner_sync_codec_and_wealth_clamp();
     test_diplo_gift_capital_softlock_and_clean_notice();
     test_specialty_editor_load();
+    test_guest_pick_during_host_editor();
     test_guest_starting_specialty_pick();
     test_diplo_spend_and_city_catchup_stall();
     test_wp3_rts_and_exp_fixes();
