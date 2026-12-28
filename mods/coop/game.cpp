@@ -1653,7 +1653,6 @@ static bool g_call_guard_fix = true;
 COOP_FIX("core.call_guard_reset", "BUG-1047", g_call_guard_fix, "core: a module's call guard (g_applying and the like) left set by a fault the game caught is cleared on the next frame, the module's relay goes on");
 static int live_scope_enter_guard_reset(bool& in_root_live);
 static void live_scope_leave_guard_reset(bool in_root_live, int leaked_live, bool reset_on);
-static bool in_live_frame_scope();
 static void reset_call_guards()
 {
     bool in_root_live = false;
@@ -2428,6 +2427,8 @@ struct WorldToken {
     uint32_t epoch;
     bool operator!=(const WorldToken& o) const { return av != o.av || epoch != o.epoch; }
 };
+bool inside_frame() { return sk_inside_frame(H); }
+
 static WorldToken world_now()
 {
     void* nm = g_ready ? cdecl_call<void*>(a_NounGet) : nullptr;
@@ -2475,7 +2476,7 @@ void destroy_creature(void* c)
 {
     if (!g_ready || !c)
         return;
-    bool in_frame = in_live_frame_scope();
+    bool in_frame = inside_frame();
     bool animal = (in_frame || g_destroy_defer) && noun_id(c) == 0x18EB45Eu;
     bool cinematic = animal && g_destroy_defer && cinematic_running();
     bool defer = animal && DestroyPump::wait(in_frame, cinematic);
@@ -3302,7 +3303,7 @@ int brain_level()
 }
 
 // BUG-1469 / CORE-03: a guest's own lower brain level back after a load of the host's save (the save holds the
-// host's level). Always write g_BrainLevel safely; when called inside Present() (active LiveScope, e.g.
+// host's level). Always write g_BrainLevel safely; when called inside Present() (e.g.
 // own_progress.cpp:676 which immediately schedules schedule_brain_refresh outside frame), skip synchronous UTFWin
 // and scale mutations. When called outside Present() (e.g. world.cpp:2410), update posse size, Tribal evolution
 // button (with prologue byte-sig validation on EP1 0x00D2B6E0), avatar scale, and cCreatureBase::UpdateScale (0x00C0BD40).
@@ -3314,7 +3315,7 @@ bool set_brain_level(int level)
         return false;
     const int old_level = *(int*)a;
     *(int*)a = level;
-    if (in_live_frame_scope())
+    if (inside_frame())
         return true;
     if (uintptr_t a_posse = H->sym("SporeCoop::cPosseSimulator_Get")) {
         void* posse = cdecl_call<void*>(a_posse);
@@ -3462,7 +3463,7 @@ static bool g_live_dirty = true;
 static int g_live_scope; // LiveScope depth: inside the mod's frame tick
 CALL_GUARD_DEPTH("game.live_scope", g_live_scope); // BUG-1754 (GAME-01)
 static uint64_t g_live_scope_frame = ~0ull;
-static bool in_live_frame_scope() { return g_live_scope > 0; }
+
 static int live_scope_enter_guard_reset(bool& in_root_live)
 {
     // swap_guard_tick() runs inside on_frame()'s root LiveScope (coop.cpp:1359), so depth 1 on the current frame is

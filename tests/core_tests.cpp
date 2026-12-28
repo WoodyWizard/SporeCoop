@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "../sdk/include/sporekit.h"
 #include "arrival_rule.h"
 #include "busy_model.h"
 #include "pause_guard.h"
@@ -1188,8 +1189,25 @@ static void city_ornament_rules()
     printf("  city_ornament_rules ok\n");
 }
 
+static void frame_probe()
+{
+    static bool present;
+    static int queries;
+    SkHost host{};
+    host.inside_frame = []() -> int { ++queries; return present; };
+    host.size = offsetof(SkHost, inside_frame); // old ABI 1
+    CHECK(sk_inside_frame(&host) && !queries);
+    host.size = sizeof(host);
+    CHECK(!sk_inside_frame(&host) && queries == 1);
+    present = true; // command pump, before the mod enters a LiveScope
+    CHECK(sk_inside_frame(&host) && queries == 2);
+    host.inside_frame = nullptr;
+    CHECK(sk_inside_frame(&host));
+}
+
 int main()
 {
+    frame_probe();
     ornament_fade_rules();
     city_ornament_rules();
     arrival_wait();
