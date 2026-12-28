@@ -843,6 +843,16 @@ static void test_peer_election_without_host()
     CHECK(el.join(1, empty) == kNoLeader);
     CHECK(el.leader_of(m1) == kNoLeader);
 
+    RunVisitors visitors;
+    CHECK(visitors.presence(el, 1, m1) == empty);
+    CHECK(visitors.welcome(1, 123));
+    CHECK(!visitors.welcome(1, 123));
+    CHECK(visitors.presence(el, 1, m1) == empty && visitors.welcomed.count(1));
+    CHECK(visitors.presence(el, 1, m2) == m1 && el.has_member(m2, 1));
+    CHECK(visitors.presence(el, 1, empty) == m2 && !el.has_member(m2, 1));
+    visitors.reset();
+    CHECK(visitors.welcomed.empty());
+
     // Guest 2 joins first, then Guest 1 joins -> lowest peer_id (1) deterministically wins without Host
     CHECK(el.join(2, m1) == 2);
     CHECK(el.join(1, m1) == 1);

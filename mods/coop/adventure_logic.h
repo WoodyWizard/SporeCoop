@@ -1197,6 +1197,32 @@ struct PeerElection {
     }
 };
 
+// Elections cover all missions. Visitor ids belong only to the run we lead.
+struct RunVisitors {
+    std::unordered_map<uint8_t, uint32_t> welcomed;
+
+    void reset() { welcomed.clear(); }
+    bool welcome(uint8_t peer, uint32_t visitor)
+    {
+        bool changed = welcomed[peer] != visitor;
+        welcomed[peer] = visitor;
+        return changed;
+    }
+
+    // Return the old group to notify after a move or exit. Empty means no old group changed.
+    wire::Key3 presence(PeerElection& election, uint8_t peer, const wire::Key3& next)
+    {
+        wire::Key3 previous{};
+        if (PeerElection::is_empty_key(next))
+            election.leave(peer, &previous);
+        else {
+            election.group_of(peer, previous);
+            election.join(peer, next);
+        }
+        return previous != next ? previous : wire::Key3{};
+    }
+};
+
 // Guest must invoke native RestartPlayMode to align with a new host run when it is on the win/loss screen (5/6),
 // its avatar is dead (e.g. SetState(6) was held), its act is ahead of the host's act, or the host started a fresh
 // act-0 run while the guest still has completed goals/acts (> 0) from a previous run (BUG-1738).
