@@ -15,6 +15,12 @@
 
 namespace spacelogic {
 
+// A ship chosen at liftoff has no Space world yet. An editor round trip keeps the same binding.
+inline constexpr bool keep_guest_ufo(uint32_t pending, uint32_t bound_world, uint32_t world)
+{
+    return pending != 0 && (!bound_world || !world || bound_world == world);
+}
+
 // ---------------- the co-op jump's target (BUG-0072, BUG-1562) ----------------
 struct JumpPartner {
     uint8_t id;

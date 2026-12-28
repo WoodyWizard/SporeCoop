@@ -1242,6 +1242,14 @@ static void test_guest_ship_persistence()
 {
     using namespace ship_editor;
     constexpr uint32_t world = 0x9F4D4804u;
+    constexpr uint32_t other = 0x85214A12u, ship = 0x1234u;
+    CHECK(spacelogic::keep_guest_ufo(ship, 0, world));     // first Civ -> Space
+    CHECK(spacelogic::keep_guest_ufo(ship, world, world)); // editor return
+    CHECK(spacelogic::keep_guest_ufo(ship, world, 0));     // still loading
+    // The pending ship from A must neither be saved to B nor suppress B's own ship.
+    uint32_t pending = spacelogic::keep_guest_ufo(ship, world, other) ? ship : 0;
+    CHECK(!pending);
+    CHECK(should_restore_saved_guest_ufo(pending, other, false, 0x4321u));
     for (uint32_t key : {0x7A000000u, 0x7B000001u, 0x7C123456u, 0x7DFFFFFFu}) {
         CHECK(!is_persistable_guest_ufo(key));
         CHECK(!should_restore_saved_guest_ufo(0, world, false, key));

@@ -40,6 +40,7 @@
 #include "pause_guard_rt.h"
 #include "ship_editor_logic.h"
 #include "space_ext.h"
+#include "space_logic.h"
 #include "space_rivals.h"
 #include "species_line.h"
 
@@ -760,6 +761,7 @@ struct GuestUfoKey {
 static bool ufo_same(const GuestUfoKey& a, const GuestUfoKey& b) { return a.i == b.i && a.t == b.t && a.g == b.g; }
 static constexpr const char* kGuestUfoNote = "guest_ufo"; // BUG-1768: worlds.ini [guest_ufo] <world_crc> = <inst>
 static GuestUfoKey g_pending_guest_ufo{};
+static uint32_t g_pending_guest_ufo_world = 0;
 static GuestUfoKey g_guest_ufo_orig{};
 static uint32_t g_guest_ufo_epoch = 0;
 static uint32_t g_guest_ufo_world = 0;
@@ -798,6 +800,9 @@ static void guest_ufo_apply_task(void*)
         return;
     if (game::mode_id() != modes::kSpace || !g_sess.connected() || g_sess.role() != net::Role::Client ||
         own_world::space_other())
+        return;
+    if (game::stage_epoch(modes::kSpace) != g_guest_ufo_epoch || mode_switch_pending() || world::load_queued() ||
+        (g_pending_guest_ufo_world && modes::current_world() != g_pending_guest_ufo_world))
         return;
     uint8_t* e = guest_player_empire();
     if (!e)
@@ -856,7 +861,9 @@ static void guest_ufo_tick(double now)
         return;
     g_guest_ufo_next = now + 0.5;
     uint32_t ep = game::stage_epoch(modes::kSpace);
-    if (g_guest_in_space_editor) {
+    const uint32_t world_id = modes::current_world();
+    const bool changed = world_id && g_guest_ufo_world && world_id != g_guest_ufo_world;
+    if (g_guest_in_space_editor && !changed) {
         // Guest returned from an editor opened in Space (e.g. Spaceship Editor/Outfitter),
         // not a Host world reload: preserve g_guest_ufo_orig and adopt any edited ship into
         // g_pending_guest_ufo instead of overwriting mUFOKey with an older ship.
@@ -864,9 +871,10 @@ static void guest_ufo_tick(double now)
         g_guest_adopt_after_editor = true;
         g_guest_ufo_epoch = ep;
         g_guest_ufo_since = now;
-    } else if (ep != g_guest_ufo_epoch) {
+    } else if (ep != g_guest_ufo_epoch || changed) {
+        g_guest_in_space_editor = false;
         g_guest_ufo_epoch = ep;
-        g_guest_ufo_world = modes::current_world();
+        g_guest_ufo_world = world_id;
         g_guest_ufo_note_world = 0;
         g_guest_ufo_since = now;
         g_guest_ufo_orig = {};
@@ -876,10 +884,14 @@ static void guest_ufo_tick(double now)
         g_guest_adopt_after_editor = false;
     }
     if (g_guest_ufo_world == 0)
-        g_guest_ufo_world = modes::current_world();
+        g_guest_ufo_world = world_id;
     const bool in_rivals = spaceext::rivals() || spacerivals::active();
     if (in_rivals && g_guest_ufo_applied)
         g_guest_ufo_in_rivals = true;
+    if (!spacelogic::keep_guest_ufo(g_pending_guest_ufo.i, g_pending_guest_ufo_world, g_guest_ufo_world)) {
+        g_pending_guest_ufo = {};
+        g_pending_guest_ufo_world = 0;
+    }
     // BUG-1768: restore persisted guest spaceship for this world after crash/restart rejoin in Space Together.
     if (!g_pending_guest_ufo.i && g_guest_ufo_world != 0 && g_guest_ufo_note_world != g_guest_ufo_world && !in_rivals) {
         uint32_t saved = creations::world_note(kGuestUfoNote, g_guest_ufo_world);
@@ -889,6 +901,8 @@ static void guest_ufo_tick(double now)
             LOG("civ ship editor: restored saved guest spaceship %08X for world %08X (BUG-1768)", saved, g_guest_ufo_world);
         }
     }
+    if (g_pending_guest_ufo.i && g_guest_ufo_world)
+        g_pending_guest_ufo_world = g_guest_ufo_world;
     if (g_pending_guest_ufo.i && g_guest_ufo_world != 0 && g_guest_ufo_note_world != g_guest_ufo_world && !in_rivals &&
         ship_editor::is_persistable_guest_ufo(g_pending_guest_ufo.i)) {
         creations::world_note_set(kGuestUfoNote, g_guest_ufo_world, g_pending_guest_ufo.i);
@@ -907,6 +921,7 @@ static void guest_ufo_tick(double now)
         if (cur.i && !ufo_same(cur, g_pending_guest_ufo) && !ufo_same(cur, g_guest_ufo_orig) &&
             ship_editor::is_persistable_guest_ufo(cur.i)) {
             g_pending_guest_ufo = cur;
+            g_pending_guest_ufo_world = g_guest_ufo_world;
             g_guest_ufo_applied = true;
             g_guest_ufo_in_rivals = g_guest_ufo_in_rivals || in_rivals;
             g_guest_adopt_after_editor = false;
@@ -929,6 +944,7 @@ static void guest_ufo_tick(double now)
         if (cur.i && ufo_same(cur, g_guest_ufo_orig) && g_pending_guest_ufo.i) {
             // Guest returned from Space editor with the original world ship selected: do not revert it.
             g_pending_guest_ufo = {};
+            g_pending_guest_ufo_world = 0;
             g_guest_ufo_applied = false;
             g_guest_ufo_in_rivals = false;
             if (g_guest_ufo_world != 0 && !in_rivals)
@@ -949,6 +965,7 @@ static void guest_ufo_tick(double now)
     // adopt the guest's newer Space ship (e.g. Spaceship Outfitter) instead of reverting it.
     if (g_guest_ufo_applied && cur.i && !ufo_same(cur, g_guest_ufo_orig) && ship_editor::is_persistable_guest_ufo(cur.i)) {
         g_pending_guest_ufo = cur;
+        g_pending_guest_ufo_world = g_guest_ufo_world;
         if (g_guest_ufo_world != 0 && !in_rivals) {
             creations::world_note_set(kGuestUfoNote, g_guest_ufo_world, cur.i);
             g_guest_ufo_note_world = g_guest_ufo_world;
@@ -1058,6 +1075,8 @@ void civ_ship_editor_result(const void* data)
     if (!g_ship.on_result(tag, type_id, key, cancelled))
         return;
     if (!cancelled && key[0]) {
+        g_pending_guest_ufo_world = 0;
+        g_guest_ufo_world = 0;
         g_pending_guest_ufo = {key[0], key[1] ? key[1] : 0x476A98C7u, key[2] ? key[2] : 0x40656200u};
         g_guest_ufo_orig = {};
         g_guest_ufo_orig_read = false;
@@ -1169,6 +1188,7 @@ LIFECYCLE_HOOK("civ.guest_ship_editor_restore", lifecycle::kSessionEnd, -50, res
 static void ship_reset()
 {
     g_pending_guest_ufo = {};
+    g_pending_guest_ufo_world = 0;
     g_guest_ufo_orig = {};
     g_guest_ufo_orig_read = false;
     g_guest_ufo_applied = false;
