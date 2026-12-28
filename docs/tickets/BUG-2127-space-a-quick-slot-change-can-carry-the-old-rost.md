@@ -8,7 +8,7 @@ reported: 2026-12-27
 source: Local follow-up review and isolated regression checks
 role: host
 versions: 0.8.14 (main at 99cfca9b)
-fixed_in: unreleased
+fixed_in: 0.8.15
 branch: fix/coop-quality
 commits: 3f2b8b79 67f4f3d3
 tests: tests/store_tests.cpp, tests/space_tests.cpp, space_kept_key, space_save_change, space_kept_own_save, space_own_save
@@ -43,3 +43,4 @@ Implemented on `cq/w2-space-b` (`3f2b8b79`, lab `.spo` expectation update `67f4f
 - 2026-12-27: Opened during follow-up review of main at 99cfca9b. No live gameplay verification or fix yet.
 - 2026-12-28: Implemented B1 verified slot binding (`pstore::StoreHost`, `store::tick/after_save(resolved_slot)`, `spacekept::disk_sync_from`) on `cq/w2-space-b` (`3f2b8b79`, `67f4f3d3`); unit tests and Windows build pass.
 - 2026-12-28: Closed as `fixed` (`unreleased`) on `fix/coop-quality` after live lab PASS (`out/lab/20261228-014250`, `out/lab/20261228-021924`), noting the unrun live synthetic 0.2 s same-name slot-switch edge.
+- 2026-12-28: released in 0.8.15.

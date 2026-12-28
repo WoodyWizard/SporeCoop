@@ -8,7 +8,7 @@ reported: 2026-12-27
 source: Local follow-up review and isolated regression checks
 role: both
 versions: 0.8.14 (main at 99cfca9b)
-fixed_in: unreleased
+fixed_in: 0.8.15
 branch: fix/coop-quality
 commits: a22d4c09
 tests: tests/space_tests.cpp, tests/wire_tests.cpp, tests/wire_golden_tests.cpp, tests/validate_tests.cpp, space_colony_rejoin, space_editor_colonies
@@ -43,3 +43,4 @@ FAIL -> PASS via native ASan+UBSan unit tests (`make unit-cpp unit-net unit-fuzz
 - 2026-12-27: Opened during follow-up review of main at 99cfca9b. No live gameplay verification or fix yet.
 - 2026-12-28: Implemented `space 1.14` capability negotiation, single-packet `<= 250` legacy support, and `> 250` protected block on branch `cq/w2-space-b` (`a22d4c09`).
 - 2026-12-28: Closed as `fixed` (`unreleased`) on `fix/coop-quality` after unit/wire FAIL->PASS and live same-version `space 1.14` lab PASS (`out/lab/20261228-014250`, `out/lab/20261228-021924`), noting the unrun live mixed-binary 0.8.13 vs candidate Wine edge.
+- 2026-12-28: released in 0.8.15.

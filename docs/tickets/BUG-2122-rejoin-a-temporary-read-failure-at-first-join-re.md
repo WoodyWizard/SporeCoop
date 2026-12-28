@@ -8,7 +8,7 @@ reported: 2026-12-27
 source: Local follow-up review and isolated regression checks
 role: guest
 versions: 0.8.14 (main at 99cfca9b)
-fixed_in: unreleased
+fixed_in: 0.8.15
 branch: fix/coop-quality
 commits: 77b3d8b1
 tests: tests/store_tests.cpp, win_unit, rejoin_loop, rejoin_saved_puppet, own_progress_rejoin, party_rejoin_net
@@ -44,3 +44,4 @@ Added portable `rejoin::SessionState`, `rejoin::JoinLookup`, `rejoin::TokenSourc
 - 2026-12-27: Opened during follow-up review of main at 99cfca9b. No live gameplay verification or fix yet.
 - 2026-12-28: Implemented `rejoin::SessionState` and `rejoin::PendingJoin` fix on `cq/w1-civ-rejoin` (`77b3d8b1`) and verified FAIL->PASS in `tests/store_tests.cpp`.
 - 2026-12-28: Closed as `fixed` (`unreleased`) on `fix/coop-quality` after live lab rejoin and `win_unit` PASS (`out/lab/20261228-014204`, `out/lab/20261228-014250`), noting the unrun live synthetic Win32 `ReadFile` injection edge.
+- 2026-12-28: released in 0.8.15.

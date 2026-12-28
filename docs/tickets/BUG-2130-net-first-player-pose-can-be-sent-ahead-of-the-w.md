@@ -8,7 +8,7 @@ reported: 2026-12-27
 source: Local follow-up review and isolated regression checks
 role: guest
 versions: 0.8.14 (main at 99cfca9b)
-fixed_in: unreleased
+fixed_in: 0.8.15
 branch: fix/coop-quality
 commits: 54533748
 tests: tests/net_tests.cpp, cell_coop, cell_reload_join, rejoin_loop, party_rejoin_net, ui
@@ -37,3 +37,4 @@ Tracked the reliable sequence range `[welcome_lo, welcome_hi)` occupied by `MSG_
 - 2026-12-27: Opened during follow-up review of main at 99cfca9b. No live gameplay verification or fix yet.
 - 2026-12-28: Implemented WELCOME range tracking and initial-pose hold/release on `cq/w1-net-sched` (`54533748`); verified FAIL->PASS under ASan+UBSan.
 - 2026-12-28: Closed as `fixed` (`unreleased`) on `fix/coop-quality` after live lab PASS (`out/lab/20261228-014250`).
+- 2026-12-28: released in 0.8.15.

@@ -8,7 +8,7 @@ reported: 2026-12-27
 source: Local follow-up review and isolated regression checks
 role: both
 versions: 0.8.14 (main at 99cfca9b)
-fixed_in: unreleased
+fixed_in: 0.8.15
 branch: fix/coop-quality
 commits: 2a71588b 7bd2bed1 2902ce7f
 tests: tests/civ_tests.cpp, civ_own_money, civ_own_money_merge, civ_own_money_old, civ_transfer_ui, civ_guest_editors, tools/tests/coop_civ_own_money.py
@@ -44,3 +44,4 @@ Added portable `civwallet::GuestWallet` in `mods/coop/civ_wallet_logic.h` and wi
 - 2026-12-27: Opened during follow-up review of main at 99cfca9b. No live gameplay verification or fix yet.
 - 2026-12-28: Implemented `civwallet::GuestWallet` fix on `cq/w1-civ-rejoin` (`2a71588b`), verified FAIL->PASS in `tests/civ_tests.cpp`, and extended `tools/tests/coop_civ_own_money.py` (`--case adopt_editor`).
 - 2026-12-28: Closed as `fixed` (`unreleased`) on `fix/coop-quality` after live lab PASS (`out/lab/20261228-014250`, `out/lab/20261228-032148`) and standalone Wine `--case adopt_editor` PASS on `2902ce7f`.
+- 2026-12-28: released in 0.8.15.

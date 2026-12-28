@@ -8,7 +8,7 @@ reported: 2026-12-27
 source: Local follow-up review and isolated regression checks
 role: guest
 versions: 0.8.14 (main at 99cfca9b)
-fixed_in: unreleased
+fixed_in: 0.8.15
 branch: fix/coop-quality
 commits: e13516ac fbefeedc 7bd2bed1 2902ce7f
 tests: tests/validate_tests.cpp, tests/space_rivals_tests.cpp, space_own_rivals, space_own_save, space_rival_away
@@ -43,3 +43,4 @@ Implemented on `cq/w1-space-a2-c1` (`e13516ac`) and integrated onto `fix/coop-qu
 - 2026-12-27: Opened during follow-up review of main at 99cfca9b. No live gameplay verification or fix yet.
 - 2026-12-28: Implemented tri-state `SpaceWorld` and `GuestWalletWorldPolicy` on `cq/w1-space-a2-c1` (`e13516ac`); unit FAIL->PASS verified.
 - 2026-12-28: Closed as `fixed` (`unreleased`) on `fix/coop-quality` after live lab PASS (`out/lab/20261228-014250`, `out/lab/20261228-021924`, `out/lab/20261228-023946`).
+- 2026-12-28: released in 0.8.15.

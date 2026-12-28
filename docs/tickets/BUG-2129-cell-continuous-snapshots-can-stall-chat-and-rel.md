@@ -8,7 +8,7 @@ reported: 2026-12-27
 source: Local follow-up review and isolated regression checks
 role: both
 versions: 0.8.14 (main at 99cfca9b)
-fixed_in: unreleased
+fixed_in: 0.8.15
 branch: fix/coop-quality
 commits: 9441c968
 tests: tests/sim_chaos_tests.cpp, chat_long, cell_coop, cell_slow_link, cell_reload_join
@@ -37,3 +37,4 @@ Added an optional `reliable_first` flag to `net::Connection::build_packet()` (fa
 - 2026-12-27: Opened during follow-up review of main at 99cfca9b. No live gameplay verification or fix yet.
 - 2026-12-28: Implemented scheduling fix and unit/simulator regression on `cq/w1-net-sched` (`9441c968`); verified FAIL->PASS under ASan+UBSan.
 - 2026-12-28: Closed as `fixed` (`unreleased`) on `fix/coop-quality` after live lab PASS (`out/lab/20261228-014250`).
+- 2026-12-28: released in 0.8.15.

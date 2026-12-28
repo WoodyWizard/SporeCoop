@@ -8,7 +8,7 @@ reported: 2026-12-27
 source: Local follow-up review and isolated regression checks
 role: host
 versions: 0.8.14 (main at 99cfca9b)
-fixed_in: unreleased
+fixed_in: 0.8.15
 branch: fix/coop-quality
 commits: a22d4c09 e2f87a22
 tests: tests/space_tests.cpp, tests/wire_tests.cpp, tests/wire_golden_tests.cpp, tests/validate_tests.cpp, space_colony_rejoin, space_colony_crash, space_editor_colonies, space_kept_own_save, space_session
@@ -41,3 +41,4 @@ FAIL -> PASS via native ASan+UBSan unit tests (`make unit-cpp unit-net unit-fuzz
 - 2026-12-27: Opened during follow-up review of main at 99cfca9b. No live gameplay verification or fix yet.
 - 2026-12-28: Implemented `space 1.14` tagged restore correlation and `spacelogic::HostKeptTransfer` on branch `cq/w2-space-b` (`a22d4c09`, follow-up `e2f87a22`) with unit and wire regression tests.
 - 2026-12-28: Closed as `fixed` (`unreleased`) on `fix/coop-quality` after live lab PASS (`out/lab/20261228-014250`, `out/lab/20261228-021924`).
+- 2026-12-28: released in 0.8.15.

@@ -8,7 +8,7 @@ reported: 2026-12-27
 source: Local follow-up review and isolated regression checks
 role: host
 versions: 0.8.14 (main at 99cfca9b)
-fixed_in: unreleased
+fixed_in: 0.8.15
 branch: fix/coop-quality
 commits: f5c34e1d 67f4f3d3
 tests: tests/space_tests.cpp, tests/store_tests.cpp, space_editor_colonies, space_colony_rejoin, space_colony_crash
@@ -42,3 +42,4 @@ Implemented on `cq/w2-space-b` (`f5c34e1d`, lab query update `67f4f3d3`) and int
 - 2026-12-27: Opened during follow-up review of main at 99cfca9b. No live gameplay verification or fix yet.
 - 2026-12-28: Implemented B2 full-roster layout cache, bounded staging, and atomic multipart snapshot staging on `cq/w2-space-b` (`f5c34e1d`, `67f4f3d3`); unit tests and Windows build pass.
 - 2026-12-28: Closed as `fixed` (`unreleased`) on `fix/coop-quality` after live lab PASS (`out/lab/20261228-014250`, `out/lab/20261228-021924`).
+- 2026-12-28: released in 0.8.15.
