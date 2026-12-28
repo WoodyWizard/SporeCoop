@@ -2555,7 +2555,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             bool gone_ok = false;
             if (sender_ko) {
                 g_n.ko_hits_refused++;
-            } else if (c && alive) {
+            } else if (c && alive && !g_guest_attacks.pending(idx, attack_pool(), game::stage_epoch(modes::kCell))) {
                 int ct = -1, ait = -1;
                 if (res_types(c, &ct, &ait)) {
                     // BUG-1771 (EARLY-03): use Guest's actual Cell level in Cell Rivals / Own Progress so Host does not
