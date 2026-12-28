@@ -30,6 +30,7 @@
 #include "max_hp_rule.h"
 #include "party_difficulty_logic.h"
 #include "social_logic.h"
+#include "tribe_logic.h"
 #include "editor_depth_logic.h"
 #define PLAYER_RULES_PURE_HELPERS_ONLY
 #include "player_rules.h"
@@ -85,6 +86,25 @@ static void test_proxy_spawn_pass()
     request();
     drain();
     CHECK(!pass.pending && creates == 2);
+
+    request();
+    pass.watch_respawn(7);
+    request();
+    pass.watch_respawn(8);
+    CHECK(pass.waiting(7, mode, epoch, world) && pass.waiting(8, mode, epoch, world));
+    CHECK(!pass.waiting(9, mode, epoch, world));
+    CHECK(!pass.waiting(7, mode, epoch + 1, world));
+    pass.clear();
+    request();
+    pass.watch_respawn(8);
+    CHECK(!pass.waiting(7, mode, epoch, world));
+    CHECK(tasks.size() == 2);
+    if (tasks.size() == 2) {
+        tasks.front().first(tasks.front().second);
+        CHECK(pass.waiting(8, mode, epoch, world));
+    }
+    drain();
+    CHECK(!pass.waiting(8, mode, epoch, world) && creates == 3);
 }
 
 static void test_field_dispatch()
@@ -94,12 +114,16 @@ static void test_field_dispatch()
     static std::vector<std::pair<Task, void*>> tasks;
     static std::vector<uint32_t> applied;
     static uint32_t stage = 7;
+    static double now, elapsed;
     int slot;
     local_npc = {&slot, 98, 0x18EB45Eu};
     auto request = [](uint32_t key) {
         writes.request(key, local_npc, stage, [](Task f, void* p) { tasks.emplace_back(f, p); },
                        [](void* p) {
-                           writes.drain(p, stage, [](uint32_t key, const game::LiveRef&) { applied.push_back(key); });
+                           writes.drain(p, stage, [](uint32_t key, const game::LiveRef&) {
+                               applied.push_back(key);
+                               now += elapsed;
+                           }, [] { return now; });
                        });
     };
     auto drain = [] {
@@ -126,6 +150,89 @@ static void test_field_dispatch()
     request(7);
     drain();
     CHECK((applied == std::vector<uint32_t>{7}));
+
+    // The old model had the desired scale before the attach. Only the item
+    // differs on this frame, so there is no separate scale request.
+    applied.clear();
+    const uint32_t item = fields::key(fields::K_TRIBE_ITEM, fields::F_HELD_ITEM, 88);
+    const uint32_t scale = fields::key(fields::K_TRIBE_ITEM_SCALE, fields::F_ITEM_SCALE, 88);
+    request(item);
+    drain();
+    CHECK((applied == std::vector<uint32_t>{item, scale}));
+
+    applied.clear();
+    for (uint32_t i = 0; i < 257; ++i)
+        request(i);
+    drain();
+    CHECK(applied.size() > 0 && applied.size() <= 16 && tasks.size() == 1);
+    CHECK(writes.size() == 257 - applied.size());
+    for (int i = 0; i < 300 && !tasks.empty(); ++i)
+        drain();
+    CHECK(applied.size() == 257 && tasks.empty());
+    for (size_t i = 0; i < applied.size(); ++i)
+        CHECK(applied[i] == i);
+
+    elapsed = 0.003;
+    applied.clear();
+    request(1);
+    request(2);
+    drain();
+    CHECK(writes.size() == 1 && applied.size() == 1 && tasks.size() == 1);
+    writes.clear();
+    request(3);
+    drain();
+    CHECK((applied == std::vector<uint32_t>{1, 3}) && writes.size() == 0);
+    local_npc = {};
+}
+
+static void test_hand_changes()
+{
+    using namespace tribe_logic;
+    using Task = void (*)(void*);
+    static HandQueue queue;
+    static std::vector<std::pair<Task, void*>> tasks;
+    static HandState state{17, 3, 900, 21};
+    static uint32_t epoch = 1;
+    static std::vector<int> attached;
+    int member;
+    local_npc = {&member, 9, 0x18EB4B7u};
+    auto request = [](int item) {
+        queue.request({local_npc, epoch, state, HandOp::Bind, item},
+                      [](Task fn, void* data) { tasks.emplace_back(fn, data); },
+                      [](void* data) {
+                          queue.drain(data, epoch, [](void*, HandState& current) {
+                              current = state;
+                              return true;
+                          }, [](const HandChange& change) { attached.push_back(change.item); });
+                      });
+    };
+    auto pump = [] {
+        for (auto [fn, data] : std::exchange(tasks, {}))
+            fn(data);
+    };
+    request(1);
+    request(2);
+    CHECK(attached.empty() && tasks.size() == 1 && queue.size() == 1);
+    pump();
+    CHECK((attached == std::vector<int>{2}));
+    attached.clear();
+    auto stale = [&](auto& field) {
+        request(3);
+        ++field;
+        pump();
+        CHECK(attached.empty() && queue.size() == 0);
+    };
+    stale(state.item);
+    stale(state.hand);
+    stale(state.animation);
+    stale(state.track); // same animation restarted
+    stale(local_npc.serial);
+    stale(epoch);
+    request(4);
+    queue.clear();
+    request(5);
+    pump();
+    CHECK((attached == std::vector<int>{5}));
     local_npc = {};
 }
 
@@ -190,12 +297,36 @@ static void test_destroy_pump()
     CHECK(posts == 2 && drains == 1);
 }
 
+static void test_away_pack_retirement()
+{
+    struct Member { void* c; uint32_t serial; };
+    int member;
+    local_npc = {&member, 8, 0x18EB45Eu};
+    std::vector<Member> members{{&member, 7}, {&member, 8}};
+    static int removed;
+    auto detach = [](void*) { ++removed; };
+    game::DestroyQueue queue;
+    int posted = 0;
+    auto enqueue = [&](void* p, void (*before)(void*)) {
+        ++posted;
+        queue.entries[p] = {local_npc, {}, false, true, before};
+    };
+    npc_rules::retire_away_pack(members, true, local_npc.noun, enqueue, detach);
+    CHECK(members.empty() && posted == 1 && removed == 0);
+    const auto* pending = queue.find(&member, 8);
+    CHECK(pending && pending->proxy && pending->before_destroy == detach);
+    members.push_back({&member, 8});
+    npc_rules::retire_away_pack(members, false, local_npc.noun, enqueue, detach);
+    CHECK(members.empty() && posted == 1); // leave keeps the local NPC
+    local_npc = {};
+}
+
 static void test_npc_removals()
 {
     using Task = void (*)(void*);
     static npc_rules::RemovalQueue removals;
     static std::vector<std::pair<Task, void*>> tasks;
-    static uint32_t epoch = 10;
+    static npc_rules::RemovalEpoch epoch{1, 4, 10};
     static std::vector<uint32_t> destroyed;
     int slot;
     local_npc = {&slot, 1, 0x18EB45Eu};
@@ -225,10 +356,12 @@ static void test_npc_removals()
     pump();
     CHECK(destroyed == std::vector<uint32_t>{2});
     destroyed.clear();
-    submit();
-    ++epoch;
-    pump();
-    CHECK(destroyed.empty() && removals.size() == 0);
+    for (auto counter : {&epoch.mode, &epoch.stage, &epoch.world}) {
+        submit();
+        ++*counter;
+        pump();
+        CHECK(destroyed.empty() && removals.size() == 0);
+    }
     submit();
     removals.clear(); // session end, then a new session in the same world
     submit();
@@ -1509,9 +1642,11 @@ int main(int argc, char** argv)
     test_savestrip_rule();
     test_drive();
     test_pull_per_second();
+    test_away_pack_retirement();
     test_npc_removals();
     test_proxy_spawn_pass();
     test_field_dispatch();
+    test_hand_changes();
     test_field_original();
     test_field_mirror();
     test_destroy_pump();

@@ -104,7 +104,6 @@ static void* ref_for(uint32_t inst)
 
 void destroy_local(uint32_t idx)
 {
-    callguard::Hold our_destroy(g_our_destroy);
     modes::cell_destroy(idx);
 }
 

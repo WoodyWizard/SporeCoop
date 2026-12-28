@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <map>
+#include <vector>
 
 namespace game {
 
@@ -36,6 +38,9 @@ inline float creature_dna_popup_direct(bool fix, float raw_gain, float bar_step)
 inline bool combat_music_should_block_dec(int32_t cur_cnt) { return cur_cnt <= 0; }
 inline uint32_t combat_music_clamp_nonneg(int32_t cur_cnt) { return cur_cnt <= 0 ? 0u : (uint32_t)cur_cnt; }
 
+// Same walk as for_each_object, skipping objects with mbIsDestroyed set (BUG-1995).
+void for_each_live_object(bool (*fn)(void* obj, uint32_t noun, void* user), void* user);
+
 // Portable identity of a game noun. The engine-backed lookup lives in game.cpp (see game.h).
 struct LiveRef {
     void* p = nullptr;
@@ -47,19 +52,98 @@ LiveRef live_ref(void* obj, uint32_t noun = 0); // {} unless obj is listed (with
 bool alive(const LiveRef& r);                    // r.p is listed with r.noun now and is the same object (serial)
 inline void* live(const LiveRef& r) { return alive(r) ? r.p : nullptr; }
 
-// One drain per frame, shared by ordinary puppet removals and cinematic actors.
+struct WorldToken {
+    void* av = nullptr;
+    uint32_t epoch = 0;
+    uint32_t world_serial = 0;
+    bool operator==(const WorldToken&) const = default;
+};
+
+struct LaterDestroy {
+    LiveRef ref;
+    WorldToken world;
+    bool cinematic;
+    bool proxy;
+    void (*before_destroy)(void*) = nullptr;
+    bool (*retire_if_claimed)(void*) = nullptr;
+};
+
+// The proxy subset remains visible to save hooks even during a reentrant drain.
+// A queued vanilla animal is not a proxy, even if both share the same herd.
+struct DestroyQueue {
+    std::map<void*, LaterDestroy> entries;
+
+    LaterDestroy* find(void* p, uint32_t serial)
+    {
+        auto it = entries.find(p);
+        return it != entries.end() && it->second.ref.serial == serial ? &it->second : nullptr;
+    }
+
+    unsigned cinematic_count() const
+    {
+        return (unsigned)std::count_if(entries.begin(), entries.end(), [](const auto& e) { return e.second.cinematic; });
+    }
+
+    template<class World, class Live, class Drop, class Destroy>
+    void drain(World world, Live live_now, Drop drop, Destroy destroy)
+    {
+        // Engine callbacks may register another puppet or enqueue more work.
+        const auto batch = entries;
+        for (auto& [p, d] : batch) {
+            auto* current = find(p, d.ref.serial);
+            if (!current)
+                continue;
+            // Remove the posse card before a queued replacement can claim its slot.
+            // Only the physical destruction waits for the cinematic to end.
+            if (current->before_destroy && d.world == world() && live_now(d.ref)) {
+                auto detach = current->before_destroy;
+                current->before_destroy = nullptr;
+                detach(p);
+                if (!find(p, d.ref.serial))
+                    continue;
+            }
+            if (d.world != world() || !live_now(d.ref))
+                drop(d.ref);
+            else if (!(d.retire_if_claimed && d.retire_if_claimed(p)) && !destroy(d))
+                continue;
+            if (find(p, d.ref.serial))
+                entries.erase(p);
+        }
+    }
+};
+
+inline void forget_binding(auto& puppets, const LiveRef& old)
+{
+    std::erase_if(puppets, [&](const LiveRef& r) { return r.p == old.p && r.serial == old.serial; });
+}
+
 struct DestroyPump {
     using Task = void (*)(void*);
     bool queued = false;
+    uint32_t generation = 0;
+    WorldToken scanned{};
+    double next_scan = 0;
 
     static bool wait(bool in_frame, bool cinematic) { return in_frame || cinematic; }
+    bool due(WorldToken world, bool cinematic, double now) const
+    {
+        return !queued && (!cinematic || scanned != world || now >= next_scan);
+    }
+
+    void reset()
+    {
+        ++generation;
+        queued = false;
+        scanned = {};
+        next_scan = 0;
+    }
 
     void request(void (*post)(Task, void*), Task drain)
     {
         if (queued)
             return;
         queued = true;
-        post(drain, nullptr);
+        post(drain, (void*)(uintptr_t)generation);
     }
 };
 
@@ -154,6 +238,11 @@ void* spawn_creature(const net::Vec3& pos, void* species, void* herd, bool reuse
 // cGameNounManager::DestroyInstance; a creature (cCreatureAnimal) is kept until the running
 // cinematic is over (it may be one of its actors), destroy_deferred_tick() removes it then
 void destroy_creature(void* c);
+void destroy_proxy(void* c, void (*before_destroy)(void*) = nullptr);
+void destroy_ship(void* u, bool (*retire_if_claimed)(void*));
+bool proxy_destroy_pending(void* c);
+void drain_destroys_on_unload();
+bool inside_frame();
 void destroy_untracked(void* c); // tests (BUG-0507): the game's destroy without the mod's bookkeeping
 void destroy_instance(void* obj); // cGameNounManager::DestroyInstance of a game object that is no creature (a fruit, BUG-0584)
 void destroy_deferred_tick(); // once per frame, schedules the outside-frame drain
@@ -448,8 +537,6 @@ void set_dna_listener(DnaListener fn);
 // cGameNounManager::mNouns (+0x78) lists every cGameData (list node at object+0xC)
 void* noun_manager();
 void for_each_object(bool (*fn)(void* obj, uint32_t noun, void* user), void* user);
-// Same walk as for_each_object, skipping objects with mbIsDestroyed set (BUG-1995).
-void for_each_live_object(bool (*fn)(void* obj, uint32_t noun, void* user), void* user);
 // BUG-0386 / BUG-0440 (diagnostics): "noun@dist" of every placed object within r m of pos but `self`, nearest first
 std::string objects_near(const net::Vec3& pos, float r, void* self, int max_n = 8);
 uint32_t noun_id(void* obj);                    // ISimulatorSerializable::GetNounID (vt 0x20)

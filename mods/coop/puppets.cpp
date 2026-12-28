@@ -370,7 +370,7 @@ void remove_strays(double now)
             game::herd_of(s.c) == s.herd &&
             game::species_instance(s.c) == s.species && !game::is_puppet(s.c) && s.c != game::avatar()) {
             LOG("a puppet left over from before (%p, herd %p) removed", s.c, s.herd);
-            game::destroy_creature(s.c);
+            game::destroy_proxy(s.c);
             g_puppet_stats.strays_removed++;
         }
     }
@@ -1068,6 +1068,18 @@ static void spawn_puppet(Remote& r, const net::PlayerState& s, void* local, doub
                     trace::hex(creations::player_key(r.id, creations::kCell).instance).c_str());
 }
 
+static void drive_pose(Remote& r, net::PlayerState s, double now)
+{
+    track_lift(s);
+    // WP-K: back from its editor: in the cocoon until the puppet wears its new design, then it comes out
+    if (cocoon::active(r.id) && creature_puppet(r.puppet_adapter) && g_mode == modes::kCreature &&
+        cocoon::back(r.id, r.puppet, s.species, now))
+        return;
+    modes::g_drive_extrap = r.buf.last_extrap; // BUG-0388 diagnostics (coop.fleet track)
+    if (!g_puppet_hold)
+        g_adapter->drive(r.puppet, s, r.drv, now);
+}
+
 static void spawn_task(void*)
 {
     for (const auto& [id, req] : g_spawns.take()) {
@@ -1083,7 +1095,15 @@ static void spawn_task(void*)
             (g_mode == modes::kCell && modes::cell_leaving()) ||
             (g_mode == modes::kSpace && !it->second.echo && own_world::space_other()))
             continue;
-        spawn_puppet(it->second, req.pose, local, now);
+        req.spawn_and_drive(
+            [&](const auto& pose) { spawn_puppet(it->second, pose, local, now); },
+            [&] {
+                it = g_remotes.find(id);
+                return it != g_remotes.end() && g_adapter && it->second.puppet_adapter == g_adapter &&
+                       req.current(g_mode, g_world, game::stage_epoch(g_mode), it->second.join_serial) &&
+                       it->second.puppet_world == g_world && puppet_alive(it->second);
+            },
+            [&](const auto& pose) { drive_pose(it->second, pose, now); });
     }
 }
 
@@ -1158,14 +1178,7 @@ void drive_puppet(Remote& r, double now)
         if (!r.puppet)
             return;
     }
-    track_lift(s);
-    // WP-K: back from its editor: in the cocoon until the puppet wears its new design, then it comes out
-    if (cocoon::active(r.id) && creature_puppet(r.puppet_adapter) && g_mode == modes::kCreature &&
-        cocoon::back(r.id, r.puppet, s.species, now))
-        return;
-    modes::g_drive_extrap = r.buf.last_extrap; // BUG-0388 diagnostics (coop.fleet track)
-    if (!g_puppet_hold)
-        g_adapter->drive(r.puppet, s, r.drv, now);
+    drive_pose(r, s, now);
 }
 
 // ---- support trace (trace.h, docs/REPORTING.md#reporting-reading-logs) ----

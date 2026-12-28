@@ -37,13 +37,48 @@ struct Original {
     }
 };
 
+enum FieldId : uint8_t {
+    F_SCALE = 1, // cSpatialObject GetScale (vt 0x34) / SetScale (vt 0x40)
+    F_TOOL = 2,  // cCreatureCitizen +0x102C mSpecializedTool / SetSpecializedTool (tribe.cpp, BUG-0514)
+    F_LEADER = 3, // 2 = the member leads its tribe (cCommunity +0x11C), 1 = not; cTribe::SetChieftain (tribe.cpp, BUG-0652)
+    F_MAX_HP = 4, // cCombatant vt 0x58 the maximum health; on a proxy through creature_hp's GetMaxHp hook (npc.cpp, BUG-0710)
+    F_ITEM_SCALE = 6, // the scale of the model in a tribe member's hand (the model's transform; tribe.cpp, BUG-0912)
+    F_HELD_ITEM = 5, // cCreatureCitizen +0xFFC mCurrentHandheldItem + 1 / the game's attach 0xC250A0 (tribe.cpp, BUG-0906)
+    F_HUNGER = 7,    // cCreatureBase +0xBBC mHunger (0..100) / its clamped setter 0xC0BB30 (tribe.cpp, BUG-0935)
+    F_HAND_SLOT = 8, // cCreatureCitizen hand limb slot (1..n) matching +0xFC4 (tribe.cpp, BUG-1458)
+};
+
+enum KindId : uint8_t {
+    K_NPC = 1,          // creature NPCs (npc.cpp: Creature and Tribe animals)
+    K_TRIBE_MEMBER = 2, // tribe members of every tribe (tribe.cpp)
+    K_UFO = 3,          // NPC ships of the host's place (spacecoop.cpp)
+    K_CIV_CITIZEN = 4,  // Civ city citizens bound by the world-object kind `citizen` (worldobj.cpp, BUG-0475 / BUG-0476)
+    K_TRIBE_TOOL = 5,   // tribe members' held tools (tribe.cpp, BUG-0514)
+    K_SPACE_CITIZEN = 6, // Space: colony citizens bound by the world-object kind `space_citizen` (worldobj.cpp, BUG-0490)
+    K_SPACE_VEHICLE = 7, // Space: colony vehicles bound by the world-object kind `space_vehicle` (worldobj.cpp, BUG-0490)
+    K_CIV_VEHICLE = 8,   // Civ vehicles: the host's by net id, a guest's mirrors (civ.cpp, BUG-0549)
+    K_TRIBE_ITEM_SCALE = 10, // the size of what a tribe member holds (tribe.cpp, BUG-0912: its own switch tribe.item_scale)
+    K_TRIBE_ITEM = 9,    // what a tribe member holds in its hand (tribe.cpp, BUG-0906: its own switch tribe.held_item)
+    K_TRIBE_HUNGER = 11, // a tribe member's hunger (tribe.cpp, BUG-0935: its own switch tribe.mirror_hunger)
+    K_TRIBE_HAND = 12,   // which hand slot a tribe member holds items in (tribe.cpp, BUG-1458: its own switch tribe.hand_side)
+};
+
+constexpr uint32_t key(uint8_t kind, uint8_t field, uint16_t id)
+{
+    return (uint32_t)kind << 24 | (uint32_t)field << 16 | id;
+}
+
 class PendingWrites {
     using Task = void (*)(void*);
     std::map<uint32_t, game::LiveRef> writes;
     uintptr_t generation = 0;
-    uint32_t mode = 0;
+    uint32_t mode = 0, cursor = 0;
+    void (*schedule)(Task, void*) = nullptr;
+    Task run = nullptr;
 
 public:
+    size_t size() const { return writes.size(); }
+
     void clear()
     {
         writes.clear();
@@ -58,27 +93,49 @@ public:
             clear();
             mode = stage;
         }
-        const bool schedule = writes.empty();
+        const bool first = writes.empty();
         writes[key] = ref;
-        if (schedule)
+        if (first) {
+            cursor = 0;
+            schedule = post;
+            run = drain;
             post(drain, reinterpret_cast<void*>(++generation));
+        }
     }
 
     template <typename Apply>
-    void drain(void* ticket, uint32_t stage, Apply apply)
+    void drain(void* ticket, uint32_t stage, Apply apply, double (*now)() = nullptr)
     {
         const auto gen = reinterpret_cast<uintptr_t>(ticket);
         if (gen != generation)
             return;
-        auto batch = std::exchange(writes, {});
-        if (stage != mode)
+        if (stage != mode) {
+            clear();
             return;
-        for (auto& [key, ref] : batch) {
-            if (gen != generation)
-                break;
-            if (game::alive(ref))
-                apply(key, ref);
         }
+        // The SporeKit pump checks its 8 ms budget only between callbacks.
+        // Yield after 2 ms or 16 keys. Do not starve high ids on a refresh.
+        const double until = now ? now() + 0.002 : 0;
+        for (int n = 0; n < 16 && !writes.empty() && gen == generation; ++n) {
+            if (n && now && now() >= until)
+                break;
+            auto it = writes.lower_bound(cursor);
+            if (it == writes.end())
+                it = writes.begin();
+            const auto [k, ref] = *it;
+            writes.erase(it);
+            cursor = k + 1;
+            if (!game::alive(ref))
+                continue;
+            apply(k, ref);
+            // SetHandheldItem rebuilds the attachment even if the previous
+            // model already had the wanted scale. Re-resolve it immediately.
+            const uint16_t id = (uint16_t)k;
+            if (gen == generation && k == key(K_TRIBE_ITEM, F_HELD_ITEM, id) && game::alive(ref))
+                apply(key(K_TRIBE_ITEM_SCALE, F_ITEM_SCALE, id), ref);
+        }
+        if (gen == generation && !writes.empty())
+            schedule(run, reinterpret_cast<void*>(++generation));
     }
 };
 
@@ -89,17 +146,6 @@ public:
 #include "sporekit.h"
 
 namespace fields {
-
-enum FieldId : uint8_t {
-    F_SCALE = 1, // cSpatialObject GetScale (vt 0x34) / SetScale (vt 0x40)
-    F_TOOL = 2,  // cCreatureCitizen +0x102C mSpecializedTool / SetSpecializedTool (tribe.cpp, BUG-0514)
-    F_LEADER = 3, // 2 = the member leads its tribe (cCommunity +0x11C), 1 = not; cTribe::SetChieftain (tribe.cpp, BUG-0652)
-    F_MAX_HP = 4, // cCombatant vt 0x58 the maximum health; on a proxy through creature_hp's GetMaxHp hook (npc.cpp, BUG-0710)
-    F_ITEM_SCALE = 6, // the scale of the model in a tribe member's hand (the model's transform; tribe.cpp, BUG-0912)
-    F_HELD_ITEM = 5, // cCreatureCitizen +0xFFC mCurrentHandheldItem + 1 / the game's attach 0xC250A0 (tribe.cpp, BUG-0906)
-    F_HUNGER = 7,    // cCreatureBase +0xBBC mHunger (0..100) / its clamped setter 0xC0BB30 (tribe.cpp, BUG-0935)
-    F_HAND_SLOT = 8, // cCreatureCitizen hand limb slot (1..n) matching +0xFC4 (tribe.cpp, BUG-1458)
-};
 
 struct Field {
     uint8_t id;
@@ -123,21 +169,6 @@ struct Kind {
     EachFn each;             // host: every object of the kind it owns, with its net id
     void* (*mirror)(uint16_t id); // guest: its mirror object of the host's id (nullptr: none yet)
     bool (*active)();        // this kind is in play now (its stage); nullptr: always
-};
-
-enum KindId : uint8_t {
-    K_NPC = 1,          // creature NPCs (npc.cpp: Creature and Tribe animals)
-    K_TRIBE_MEMBER = 2, // tribe members of every tribe (tribe.cpp)
-    K_UFO = 3,          // NPC ships of the host's place (spacecoop.cpp)
-    K_CIV_CITIZEN = 4,  // Civ city citizens bound by the world-object kind `citizen` (worldobj.cpp, BUG-0475 / BUG-0476)
-    K_TRIBE_TOOL = 5,   // tribe members' held tools (tribe.cpp, BUG-0514)
-    K_SPACE_CITIZEN = 6, // Space: colony citizens bound by the world-object kind `space_citizen` (worldobj.cpp, BUG-0490)
-    K_SPACE_VEHICLE = 7, // Space: colony vehicles bound by the world-object kind `space_vehicle` (worldobj.cpp, BUG-0490)
-    K_CIV_VEHICLE = 8,   // Civ vehicles: the host's by net id, a guest's mirrors (civ.cpp, BUG-0549)
-    K_TRIBE_ITEM_SCALE = 10, // the size of what a tribe member holds (tribe.cpp, BUG-0912: its own switch tribe.item_scale)
-    K_TRIBE_ITEM = 9,    // what a tribe member holds in its hand (tribe.cpp, BUG-0906: its own switch tribe.held_item)
-    K_TRIBE_HUNGER = 11, // a tribe member's hunger (tribe.cpp, BUG-0935: its own switch tribe.mirror_hunger)
-    K_TRIBE_HAND = 12,   // which hand slot a tribe member holds items in (tribe.cpp, BUG-1458: its own switch tribe.hand_side)
 };
 
 struct Ctx {

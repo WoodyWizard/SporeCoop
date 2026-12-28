@@ -70,7 +70,7 @@ Fields (verified in code unless noted):
 
 | Off | Field | Evidence |
 |---|---|---|
-| +0x21 | destroyed flag (cGameData) | 0xB182E0 |
+| +0x21 | destroyed flag (cGameData) | 0xB182E0 (~ superseded 2026-12-28, see [correction](#tribe-isdestroyed-getter)) |
 | +0x24 | mID (cGameData) | U (ModAPI) |
 | +0x30 | political ID (cGameData) | U (ModAPI); Init sets it via vt0x48(tribe->vt0x4C()) |
 | +0xC0 | cSpatialObject: GetPosition vt0x2C, SetPosition 0x38, SetOrientation 0x3C (same as animal, see 05-re-notes) | Init 0xC27310 uses 0x38/0x3C |
@@ -5231,3 +5231,10 @@ Verified via `objdump` disassembly (`dc04aee5`, GOG 2024) and `PatchData.package
   and assigns `animal+0x30 = tribe+0x30`. In Tribe Rivals, spawning a Creature pack species via `cCreatureAnimal::Create`
   in an existing wild herd (or quiet temporary donor herd) and calling `DomesticateAnimal(animal, guest_tribe)` creates
   genuine village pets without triggering host achievements (guarded by `tribe->IsPlayerOwned()` at `0xDB5FB0`).
+
+## IsDestroyed getter (2026-12-28, astra/r2-early-tc)
+<a id="tribe-isdestroyed-getter"></a>
+
+CORRECTION (2026-12-28, astra/r2-early-tc): In retail EP1 `dc04aee5`, `0xB182E0` falls inside
+the five-byte call at `0xB182DE`. The `cGameData::IsDestroyed` getter starts at `0xB18310`
+(`8A 41 21 C3`, `mov al, byte ptr [ecx+0x21]` followed by `ret`). This verifies the flag at `+0x21`.

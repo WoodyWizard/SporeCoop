@@ -8,6 +8,21 @@
 
 static void test_meter_queue()
 {
+    using social_logic::lost_target;
+    assert(!lost_target(false, false, true, 7, -1)); // body awaits the pump
+    assert(lost_target(false, false, true, 7, 8));   // switched target
+    assert(lost_target(false, false, false, 7, -1)); // despawn
+    assert(lost_target(true, true, true, 7, 7));     // death wins
+    assert(!lost_target(true, false, false, 7, 7));
+
+    for (int op = 0; op <= 5; ++op) {
+        social::MeterTask task{op, 7, 1.f, 1};
+        task.epoch = 19;
+        assert(task.can_run(19, true, false));
+        assert(task.can_run(20, true, false) == (op == 3));
+        assert(task.can_run(19, false, false) == (op == 3));
+        assert(task.can_run(19, true, true) == (op == 3));
+    }
     social::MeterQueue q;
     q.tasks = {{0, 7, 0, 2}, {2, 7, 1, 1}, {3, 7, 0, 1}};
     q.anim.active = true;

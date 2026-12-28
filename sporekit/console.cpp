@@ -446,6 +446,17 @@ int command_exec_line(const std::string& line, std::string& out, bool from_main)
             held.held = cmd_hold_locked(c);
         }
     }
+    // A nested cheat or command_exec cannot wait for the end of its own Present.
+    // Re-resolve the name outside the frame and let unload cancel the request by code address.
+    if (from_main && (c.flags & SK_CMD_OUTSIDE_FRAME) && in_frame()) {
+        run_outside_frame_from((const void*)c.fn, [line, name = args[0]] {
+            std::string result;
+            if (command_exec_line(line, result, true))
+                SKLOG(SK_WARN, "deferred command failed: %s", name.c_str());
+        });
+        out += "queued outside Present";
+        return 0;
+    }
     // on the main thread a command that waits for the next frames (or suspends the main thread)
     // waits for itself: the game stops (BUG-0065, the cheat console `sk shot`)
     if ((c.flags & SK_CMD_NOT_ON_MAIN) && GetCurrentThreadId() == main_thread_id() && fixed(g_fix_cheatwait)) {

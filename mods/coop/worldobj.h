@@ -93,6 +93,39 @@ using ToolLayoutSyncFn = bool (*)(void* tool, const net::Vec3& pos);
 void set_tool_layout_sync_fn(ToolLayoutSyncFn fn);
 #endif
 
+inline bool is_creature_noun(uint32_t n) { return n == 0x018EB45E || n == 0x018EB4B7; } // creature, citizen
+
+inline bool bundle_carrier(void* c)
+{
+    struct Query {
+        void* candidate;
+        bool found;
+    } query{c, false};
+    game::for_each_live_object(
+        [](void* o, uint32_t n, void* u) {
+            auto& q = *static_cast<Query*>(u);
+            if (o == q.candidate && is_creature_noun(n)) {
+                q.found = true;
+                return false;
+            }
+            return true;
+        },
+        &query);
+    return query.found;
+}
+
+template <typename Items, typename Callback>
+void each_field(const Items& all, Callback cb, void* u)
+{
+    // Count before publishing. A guest may see only one of the colliding objects in its snapshot.
+    std::map<uint16_t, size_t> counts;
+    for (const auto& it : all)
+        ++counts[uint16_t(it.id)];
+    for (const auto& it : all)
+        if (counts[uint16_t(it.id)] == 1)
+            cb(uint16_t(it.id), it.p, u);
+}
+
 // MSG_FIELDS carries only the low half of a host serial. The host walks the object list
 // and the guest walks a sorted map, so their first match need not be the same object.
 template <typename Binding>
@@ -151,7 +184,8 @@ inline bool read_snapshot(net::Reader& r, double now, int max_count, bool classe
             return false;
         if (has_aux && (!std::isfinite(aux.x) || !std::isfinite(aux.y) || !std::isfinite(aux.z)))
             return false;
-        s.objs[id] = {p, st, cls, aux};
+        if (!s.objs.emplace(id, Snap::Obj{p, st, cls, aux}).second)
+            return false;
     }
     out = std::move(s);
     return true;

@@ -199,6 +199,7 @@ bool mod_reload(const std::string& name, std::string& err)
 
 void mods_load_all()
 {
+    g_host.inside_frame = []() -> int { return in_frame(); };
     // clean stale shadow copies from previous runs
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileW((shadow_dir() + L"\\*.i" + std::to_wstring(instance_id()) + L".*.dll").c_str(), &fd);

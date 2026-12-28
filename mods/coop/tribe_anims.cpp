@@ -358,7 +358,8 @@ bool rebind_hold_to_main(void* c)
 }
 bool track_loops(uint8_t* tr) { return *(float*)(tr + 0xA0) == -1.0f; }
 // guest: the mirror takes its item in the host's animation when it plays it (kind 11, or right after the relay played it)
-void hold_try(GEntry& e, double now)
+void set_hand_now(void* c, int item);
+void hold_try_now(GEntry& e, double now)
 {
     GMember& g = e.data;
     void* const c = e.ref.p;
@@ -404,7 +405,9 @@ void hold_try(GEntry& e, double now)
         }
         if (g_hold_queued_fix && clear_pending_same(c, cur))
             hold_ev(member_id(c), 'W', cur, 0); // BUG-0992
-        set_hand(c, item);
+        set_hand_now(c, item);
+        if (!mirror_ok(e))
+            return;
         if (g_hold_track_fix && rebind_hold_to_main(c))
             hold_ev(member_id(c), 'F', cur, main_track_handle(c)); // BUG-1347
         if (g_item_scale_fix && sc != 1.f)

@@ -101,6 +101,12 @@ def owners(con):
     return [int(m.group(1)) for m in re.finditer(r'^pool [0-9A-F]{8} owner=(\d+)', lineage(con), re.M)]
 
 
+def wait_registered(host, guest):
+    # The guest can still have unrelated keys from a previous offer.
+    keys = set(re.findall(r'^pool ([0-9A-F]{8}) ', lineage(host), re.M))
+    return keys and wait(lambda: keys.issubset(re.findall(r'^registered ([0-9A-F]{8})$', lineage(guest), re.M)), 60)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--ui', action='store_true')
@@ -133,8 +139,7 @@ def main():
         print('  host: ' + lineage(host).strip()[:600], flush=True)
         print('  guest: ' + lineage(guest).strip()[:300], flush=True)
         ck(got, f'the host\'s pool has old cells of both players (owners {sorted(set(owners(host)))})')
-        reg = field(lineage(guest), r'registered=(\d+)')
-        ck(reg and int(reg) >= len(owners(host)), f'the guest registered every pool cell ({reg} of {len(owners(host))})')
+        ck(wait_registered(host, guest), 'the guest registered each shared key in the host pool')
         time.sleep(8)  # (each cell's records reach every peer before its first use: lineage::kLead)
         print('  host: ' + host.call('coop.pool rebuild')['out'].strip(), flush=True)
         h_live = wait(lambda: (lambda n: n if n >= 3 else None)(live(host)), 30)

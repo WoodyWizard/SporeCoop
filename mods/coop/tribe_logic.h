@@ -24,6 +24,8 @@
 #include <utility>
 #include <vector>
 
+#include "game.h"
+
 namespace tribe_logic {
 
 constexpr uint8_t kNobody = 0xFE; // a member no player owns (an NPC tribe's, the player tribe's with no player)
@@ -560,6 +562,64 @@ inline uint32_t track_handle(uint32_t slot, uint32_t gen)
 }
 
 inline bool track_live_state(int state) { return state == 1 || state == 2; }
+
+// A reattach binds a new modifier to the current animation. A restart can
+// reuse the animation id, so compare the live track handle as well.
+struct HandState {
+    int item = 0, hand = 0;
+    uint32_t animation = 0, track = 0;
+    bool operator==(const HandState&) const = default;
+};
+
+enum class HandOp { Set, Repair, Bind, Retry, Restart };
+struct HandChange {
+    game::LiveRef ref;
+    uint32_t epoch;
+    HandState state;
+    HandOp op;
+    int item;
+    uint16_t member = 0;
+    uint32_t hold_anim = 0;
+    double since = 0;
+};
+
+class HandQueue {
+    using Task = void (*)(void*);
+    std::map<void*, HandChange> pending;
+    uintptr_t ticket = 0;
+
+public:
+    void clear()
+    {
+        pending.clear();
+        ++ticket;
+    }
+    size_t size() const { return pending.size(); }
+    void request(const HandChange& change, void (*post)(Task, void*), Task drain)
+    {
+        if (!change.ref)
+            return;
+        const bool first = pending.empty();
+        pending[change.ref.p] = change;
+        if (first)
+            post(drain, reinterpret_cast<void*>(++ticket));
+    }
+    template <class Read, class Apply>
+    void drain(void* scheduled, uint32_t epoch, Read read, Apply apply)
+    {
+        const auto gen = reinterpret_cast<uintptr_t>(scheduled);
+        if (gen != ticket)
+            return;
+        auto batch = std::exchange(pending, {});
+        for (const auto& [c, change] : batch) {
+            if (gen != ticket)
+                break;
+            HandState current;
+            if (change.epoch == epoch && game::alive(change.ref) && read(c, current) && current == change.state)
+                apply(change);
+        }
+    }
+};
 
 enum class HoldRetryAction { None, Clear, Retry, RestartAndRetry };
 

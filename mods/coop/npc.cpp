@@ -943,6 +943,17 @@ static void* creature_ui()
     return ui && !IsBadReadPtr(ui, 0x80) ? ui : nullptr;
 }
 
+static void remove_guest_posse(void* c)
+{
+    const auto ref = game::live_ref(c, kCreatureNoun);
+    if (!ref)
+        return;
+    if (void* ui = creature_ui(); ui && a_UiRemovePosse)
+        skg::thiscall<void>(a_UiRemovePosse, ui, c);
+    if (void* nm = game::noun_manager(); nm && a_NmRemovePosse && game::alive(ref))
+        skg::thiscall<void>(a_NmRemovePosse, nm, c);
+}
+
 static bool guest_pack_untrack_id(uint16_t id, const mirror::Ref* retiring = nullptr, bool destroy_after = false)
 {
     const auto* e = g_guest_my_pack.find(id);
@@ -950,34 +961,27 @@ static bool guest_pack_untrack_id(uint16_t id, const mirror::Ref* retiring = nul
         return false;
     const game::LiveRef ref{e->ref.p, e->ref.serial, e->ref.noun};
     g_guest_my_pack.erase(id);
-    if (!game::in_creature_stage() || !game::alive(ref))
+    if (!game::alive(ref))
         return false;
-    // BUG-1674 / BUG-1699 / BUG-1709 (CRE-04): defer UI/noun-manager posse mutations outside the frame,
-    // capturing a LiveRef; when called from destroy_proxy_object (destroy_after=true), destroy the creature
-    // AFTER a_UiRemovePosse and a_NmRemovePosse run so mPosseMembers COM refs & UI cards never leak.
-    auto do_remove = [ref, destroy_after]() {
-        void* live_c = game::live(ref);
-        if (!game::in_creature_stage() || !live_c)
-            return;
-        if (void* ui = creature_ui(); ui && a_UiRemovePosse)
-            skg::thiscall<void>(a_UiRemovePosse, ui, live_c);
-        if (void* nm = game::noun_manager(); nm && a_NmRemovePosse)
-            skg::thiscall<void>(a_NmRemovePosse, nm, live_c);
-        if (destroy_after) {
-            creature_hp::forget_puppet(live_c);
-            if (!game::is_destroyed(live_c))
-                game::destroy_creature(live_c);
-            else
-                game::puppet_unregister(live_c);
-        }
+    // BUG-1709: a retired packmate must be visible to SaveGame and unload from
+    // detach onward, even while its UI card still awaits the outside-frame pump.
+    if (destroy_after) {
+        creature_hp::forget_puppet(ref.p);
+        game::destroy_proxy(ref.p, remove_guest_posse);
+        return true;
+    }
+    if (!game::in_creature_stage())
+        return false;
+    auto do_remove = [ref]() {
+        if (game::in_creature_stage() && game::alive(ref))
+            remove_guest_posse(ref.p);
     };
-    if (H && H->run_outside_frame) {
+    if (H && H->run_outside_frame)
         H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
                              new std::function<void()>(std::move(do_remove)));
-        return destroy_after;
-    }
-    do_remove();
-    return destroy_after;
+    else
+        do_remove();
+    return false;
 }
 
 static void SK_THISCALL h_PosseRemove(void* posse, void* c, uint32_t a, uint32_t b)
@@ -2047,6 +2051,12 @@ static void pack_save_start()
     g_pack_save_suspended.clear();
     g_guest_pack_save_suspended.clear();
     g_guest_away_save_suspended.clear();
+    // A detached proxy no longer belongs to g_guest_my_pack. Finish its raw
+    // removal even after disconnect. The eventual UI cleanup is idempotent.
+    if (void* nm = game::noun_manager(); nm && a_NmRemovePosse)
+        for (void* c : read_posse_members(true))
+            if (game::proxy_destroy_pending(c))
+                skg::thiscall<void>(a_NmRemovePosse, nm, c);
     // Pass 3 (CC-02): include g_away_pack_locals so away-play local packmates stripped by savestrip never leave NULL
     // entries in mPosseMembers (+0x5C) causing a Frame-1 AV crash at EP1 0x00D53773 on reload.
     bool guest_has_tracked = !g_guest_my_pack.empty() || has_away_pack_locals();
@@ -2814,7 +2824,7 @@ std::string debug_ghost(uint16_t id)
     void* real = it->ref.p;
     px_rename(*it, g_ghost);
     creature_hp::forget_puppet(real);
-    game::destroy_creature(real);
+    game::destroy_proxy(real);
     char b[120];
     snprintf(b, sizeof b, "proxy %u: its creature %p destroyed, the proxy now names %p (no creature)\n", (unsigned)id, real, (void*)g_ghost);
     return b;
@@ -4604,7 +4614,7 @@ static void destroy_proxy_object(uint16_t id, const mirror::Ref& r)
 {
     const bool live_obj = (!g_proxy_identity_fix || ref_alive(r)) && !game::is_destroyed(r.p);
     // BUG-1709 (CRE-04): when destroying a live guest pack proxy, remove it from CreatureUI and mPosseMembers
-    // BEFORE game::destroy_creature runs (inside the deferred run_outside_frame callback) so COM refs never leak.
+    // BEFORE DestroyInstance runs (inside the same outside-frame callback) so COM refs never leak.
     if (guest_pack_untrack_id(id, &r, live_obj))
         return;
     // BUG-0842 / BUG-1715 (CRE-26): always call creature_hp::forget_puppet on every detach path
@@ -4616,10 +4626,10 @@ static void destroy_proxy_object(uint16_t id, const mirror::Ref& r)
         creature_hp::forget_puppet(r.p);
         game::puppet_unregister(r.p);
         if (!g_destroy_once_fix) // BUG-0850 off: 0.7.11.1, a second DestroyInstance of the destroyed proxy
-            game::destroy_creature(r.p);
+            game::destroy_proxy(r.p);
     } else {
         creature_hp::forget_puppet(r.p);
-        game::destroy_creature(r.p);
+        game::destroy_proxy(r.p, game::pack_member(r.p) ? remove_guest_posse : nullptr);
     }
 }
 static void destroy_proxy(uint16_t id)
@@ -4735,6 +4745,12 @@ std::string debug_settle(double s)
 }
 
 static double g_frame_dt = 0, g_frame_last = 0;
+static npc_rules::RemovalEpoch removal_epoch()
+{
+    const uint32_t mode = game::mode_id();
+    return {mode, game::stage_epoch(mode), game::world_epoch()};
+}
+
 static void remove_guest_locals(void* ticket)
 {
     if (!g_enabled || !is_guest() || g_host_away || !npc_stage() || game::leaving_stage()) {
@@ -4742,7 +4758,7 @@ static void remove_guest_locals(void* ticket)
         return;
     }
     void* posse = game::in_creature_stage() && a_PosseGet ? skg::cdecl_call<void*>(a_PosseGet) : nullptr;
-    g_local_removals.drain(ticket, game::world_epoch(), [posse](const game::LiveRef& ref) {
+    g_local_removals.drain(ticket, removal_epoch(), [posse](const game::LiveRef& ref) {
         void* c = ref.p;
         if (c == game::avatar() || game::is_puppet(c) || game::destroy_pending(c) || protected_mate(c))
             return;
@@ -4760,6 +4776,18 @@ static void remove_guest_locals(void* ticket)
 static npc_rules::SpawnPass g_spawn_pass;
 LIFECYCLE_STATE("npc.spawns", lifecycle::kSession | lifecycle::kWorld, nullptr,
                 [] { g_spawn_pass.clear(); }, []() -> size_t { return g_spawn_pass.pending; });
+
+// A body lost to local cleanup is absent for one deferred spawn pass. A real
+// despawn (even followed by a new entry under the same id) has no such grace.
+bool respawn_pending(uint16_t id)
+{
+    const auto* e = px_find(id);
+    if (!e || e->ref.p || !e->data.ever || e->data.killed || e->data.fail || e->data.buf.empty() ||
+        (e->data.buf.latest().flags & net::NF_DEAD))
+        return false;
+    const uint32_t mode = game::mode_id();
+    return g_spawn_pass.waiting(id, mode, game::stage_epoch(mode), game::world_epoch());
+}
 
 static void drive_guest_proxies(double now, bool creating);
 static void spawn_guest_proxies(void* ticket)
@@ -4779,7 +4807,7 @@ static void guest_tick(double now)
     void* av = game::avatar();
     // RemoveMember also tears down a CreatureUI card. Neither that nor DestroyInstance belongs in Present.
     if (!g_kill.empty())
-        g_local_removals.submit(g_kill, game::world_epoch(), H->run_outside_frame, remove_guest_locals);
+        g_local_removals.submit(g_kill, removal_epoch(), H->run_outside_frame, remove_guest_locals);
     if (!av && !rts_stage()) // the tribe stage has no avatar
         return;
     // the first frames of a world: the update filter meets the game's own NPCs and learns their
@@ -4880,11 +4908,11 @@ static void drive_guest_proxies(double now, bool creating)
         if (!pe.ref.p && !npc_rules::remake((s.flags & net::NF_DEAD) != 0, px.ever)) // BUG-0383 (D3)
             continue;
         if (!pe.ref.p && !creating) {
-            if (!g_spawn_pass.pending) {
-                const uint32_t mode = game::mode_id();
-                g_spawn_pass.request(mode, game::stage_epoch(mode), game::world_epoch(), H->run_outside_frame,
-                                     spawn_guest_proxies);
-            }
+            const uint32_t mode = game::mode_id();
+            g_spawn_pass.request(mode, game::stage_epoch(mode), game::world_epoch(), H->run_outside_frame,
+                                 spawn_guest_proxies);
+            if (px.ever && !px.killed && !px.fail && !(s.flags & net::NF_DEAD))
+                g_spawn_pass.watch_respawn(id);
             continue;
         }
         if (!pe.ref.p) {
@@ -4937,6 +4965,7 @@ static void drive_guest_proxies(double now, bool creating)
             }
             game::puppet_register(made); // no local AI
             px_bind(pe, made, game::object_serial(made));
+            px.fail = 0;
             px.ever = true;
             px.tuning_set = 0; // (a new creature: its own Create's tuning)
             px.made_at = now;
@@ -5291,7 +5320,7 @@ static void remove_stray_batch(void* ticket)
         g_stray_removals.clear();
         return;
     }
-    g_stray_removals.drain(ticket, game::world_epoch(), [](const game::LiveRef& ref) {
+    g_stray_removals.drain(ticket, removal_epoch(), [](const game::LiveRef& ref) {
         void* c = ref.p;
         if (!removable_stray(c))
             return;
@@ -5316,7 +5345,7 @@ static void remove_saved_strays(double now)
             return true;
         },
         &strays);
-    g_stray_removals.submit(strays, game::world_epoch(), H->run_outside_frame, remove_stray_batch);
+    g_stray_removals.submit(strays, removal_epoch(), H->run_outside_frame, remove_stray_batch);
 }
 
 // A respawn (0xD40FA0) or a hatch puts the avatar back into the nest as a hatchling whose behaviour
@@ -5458,47 +5487,24 @@ static void flush_away_pack_deaths()
     }
 }
 
+static void remove_away_posse(void* c)
+{
+    // During reload MinHook has already detached our detours. Use the engine
+    // entry point, never a saved trampoline. This local is not a guest proxy.
+    void* posse = game::in_creature_stage() && a_PosseGet ? skg::cdecl_call<void*>(a_PosseGet) : nullptr;
+    if (posse && a_PosseRemove && game::pack_member(c))
+        skg::thiscall<void>(a_PosseRemove, posse, c, 1u, 0u);
+    else
+        remove_guest_posse(c); // SaveGame may already have removed the raw list entry
+}
+
 static void clear_away_pack_locals(bool remove_creatures)
 {
     ++g_away_locals_gen;
     if (remove_creatures)
         check_away_pack_deaths();
-    if (g_away_pack_locals.empty())
-        return;
-    auto list = std::move(g_away_pack_locals);
-    g_away_pack_locals.clear();
-    if (!remove_creatures || !game::in_creature_stage())
-        return;
-    std::vector<game::LiveRef> refs;
-    refs.reserve(list.size());
-    for (const auto& m : list) {
-        if (!m.c || !game::creature_listed(m.c) || game::object_serial(m.c) != m.serial)
-            continue;
-        if (game::LiveRef r = game::live_ref(m.c, 0x18EB45Eu))
-            refs.push_back(r);
-    }
-    if (refs.empty())
-        return;
-    auto do_clear = [refs = std::move(refs)]() {
-        if (!game::in_creature_stage())
-            return;
-        void* posse = a_PosseGet ? skg::cdecl_call<void*>(a_PosseGet) : nullptr;
-        for (const game::LiveRef& ref : refs) {
-            void* c = game::live(ref);
-            if (!c || !game::creature_listed(c))
-                continue;
-            if (posse && o_PosseRemove && game::pack_member(c))
-                o_PosseRemove(posse, c, 1, 0);
-            if (!game::is_destroyed(c) && !game::destroy_pending(c))
-                game::destroy_creature(c);
-        }
-    };
-    if (g_away_pack_order_fix && H && H->run_outside_frame) {
-        H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
-                             new std::function<void()>(std::move(do_clear)));
-    } else {
-        do_clear();
-    }
+    npc_rules::retire_away_pack(g_away_pack_locals, remove_creatures && game::in_creature_stage(), kCreatureNoun,
+                                game::destroy_proxy, remove_away_posse);
 }
 static void away_snapshot(double now, bool force = false)
 {

@@ -37,6 +37,37 @@ static void slots()
     CHECK(slot_in_pool(16, 16, 16, false));
 }
 
+static void deferred_cell_removal()
+{
+    CellRemovals q;
+    int posted = 0, removed = 0;
+    void* ticket = nullptr;
+    auto request = [&](uint32_t idx) {
+        q.request(idx, 11, 4, [&](auto, void* t) { ++posted; ticket = t; }, nullptr);
+    };
+    uint32_t active = 0x10003;
+    auto destroy = [&](uint32_t idx) { if (idx == active) ++removed; };
+    request(active);
+    request(active);
+    CHECK(posted == 1 && removed == 0);
+    active += 0x10000; // same slot, new generation
+    q.drain(ticket, 11, 4, destroy);
+    CHECK(!removed);
+    request(active);
+    q.drain(ticket, 22, 4, destroy);
+    request(active);
+    q.drain(ticket, 11, 5, destroy);
+    CHECK(!removed);
+    request(active);
+    auto old = ticket;
+    q.reset(); // editor returned with a pool at the old address
+    request(active);
+    q.drain(old, 11, 4, destroy);
+    CHECK(!removed && q.indices.size() == 1);
+    q.drain(ticket, 11, 4, destroy);
+    CHECK(removed == 1 && q.indices.empty());
+}
+
 // BUG-0032: a lost or late chunk must not let the removal pass run on half a round
 static void rounds()
 {
@@ -723,6 +754,7 @@ int main(int argc, char** argv)
             g_meals_trim = false; // the 0.7.3.0 code: meals_old_host must fail
     resource_kinds();
     slots();
+    deferred_cell_removal();
     spawn_slot();
     player_spawn_slots();
     rounds();

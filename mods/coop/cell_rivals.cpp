@@ -17,9 +17,13 @@
 
 namespace coop_core {
 void feed(const std::string& s);
+void dna_spend_sample();
+void dna_spend_resync();
 void dna_credit_guest_bonus(uint8_t pid, float amt);        // dna.cpp (BUG-1771 EARLY-01)
 void dna_adjust_guest_own_wallet(uint8_t pid, float delta); // dna.cpp (Pass 3 CC-06)
 uint32_t peer_mode(uint8_t id);
+uint32_t host_save_known();
+extern uint32_t g_mode, g_world;
 }
 
 namespace cellsync {
@@ -131,13 +135,12 @@ static uintptr_t a_CollectClearNew = 0;      // EP1 0x005942E0: cCollectableItem
 static uint32_t g_unlock_queue = 0;
 static uint32_t g_relock_queue = 0;          // Pass 2C #7: Host-only parts to re-lock on exact rejoin restore
 static bool g_unlock_scheduled = false;
-static cell_rivals_logic::GuestRestore g_exact_restore;
-static cell_rivals_logic::DraftReward g_reward;
+static cell_rivals_logic::CreatureTransition g_transition;
+static uint32_t g_transition_ticket = 0; // Never reset on a session or world boundary.
 static cell_rivals_logic::DraftPayoutLedger g_payout_ledger;
 // Pass 2C #8: Persist per-player final Cell parts_mask & leftover Cell DNA across Cell -> Creature.
 static cell_rivals_logic::CellCarryoverLedger g_carryover_ledger;
 static bool g_carryover_pending = false;
-static bool g_carryover_scheduled = false;
 static bool g_carryover_applied = false;
 static cell_rivals_logic::CellCarryoverMsg g_carryover_msg{};
 static double g_war_pvp_last_hit[rivals::kMaxPlayers] = {};
@@ -204,7 +207,6 @@ static void rivals_reset_world(bool clear_payouts)
     g_unlock_queue = 0;
     g_relock_queue = 0;
     g_unlock_scheduled = false;
-    g_exact_restore = {};
     g_overscaled_puppets_mask = 0;
     g_last_war_hint_at = 0.0;
     g_last_scale_hint_at = 0.0;
@@ -213,13 +215,12 @@ static void rivals_reset_world(bool clear_payouts)
     g_deferred_pvp_scheduled = false;
     g_deferred_meat_drops.clear();
     g_deferred_meat_scheduled = false;
-    g_reward.scheduled = false;
+    g_transition.cancel_tasks();
     if (clear_payouts) {
-        g_reward = {};
+        g_transition = {};
         g_payout_ledger.clear();
         g_carryover_ledger.clear();
         g_carryover_pending = false;
-        g_carryover_scheduled = false;
         g_carryover_applied = false;
         g_carryover_msg = {};
     }
@@ -235,7 +236,8 @@ SESSION_STATE(
     []() -> size_t {
         size_t n = (g_draft_started_for_race ? 1 : 0) + (g_race_end_handled ? 1 : 0) +
                    (g_host_stage_end_unlocked ? 1 : 0) + (g_unlock_queue ? 1 : 0) + (g_relock_queue ? 1 : 0) +
-                   (g_reward.queued > 0 ? 1 : 0) + (g_carryover_pending ? 1 : 0) +
+                   (g_transition.reward.queued > 0) + (g_carryover_pending ? 1 : 0) + (g_transition.world != 0) +
+                   (g_transition.payout_ack != 0) + g_transition.carryover_ack.has_value() +
                    g_saved_prog.by_key.size() + g_payout_ledger.by_key.size() + g_carryover_ledger.by_key.size() +
                    g_pending_rollbacks.size() + g_deferred_pvp_hits.size() + g_deferred_meat_drops.size();
         for (int i = 0; i < rivals::kMaxPlayers; i++)
@@ -243,6 +245,10 @@ SESSION_STATE(
                 n++;
         return n;
     });
+
+// The target and unpaid amounts survive world changes. Only posted work belongs to the open world.
+LIFECYCLE_STATE("cell.rivals.tasks", lifecycle::kSession | lifecycle::kWorld, nullptr,
+                [] { g_transition.cancel_tasks(); }, [] { return g_transition.held(); });
 
 // EARLY-04: clear per-world Cell Rivals progress on genuine world/save change (world_id never fires on editor visits),
 // while preserving earned Creature DNA draft payouts across the Cell -> Creature transition.
@@ -620,14 +626,39 @@ static bool shared_creature_pool()
            settings::get(settings::kSharedDna) == own_progress::kShared;
 }
 
+// The current file can change after the last frame's PlayerState and before the task runs.
+static uint32_t creature_save()
+{
+    const auto& id = world_id::tracker().cur;
+    if (!H || !g_fix_cell_rivals || !id.save || id.mode != modes::kCreature ||
+        coop_core::g_mode != id.mode || coop_core::g_world != id.save ||
+        game::mode_id() != modes::kCreature || game::leaving_stage() || !game::avatar() ||
+        game::cinematic_playing() || modes::current_world() != id.save)
+        return 0;
+    return id.save;
+}
+
+static bool guest_delivery_ready(uint32_t save)
+{
+    return is_guest() && g_transition.matches(save, own_world::peer_here(0)) && own_progress::guest_synced();
+}
+
+// A repeated delivery can arrive while the guest is in an editor or a different save.
+// Keep receipts until both players are back, without applying the same grant again.
+static void flush_transition_acks()
+{
+    if (g_transition.carryover_ack || g_transition.payout_ack)
+        g_transition.flush_acks(guest_delivery_ready(creature_save()), [](uint8_t kind, const net::Writer& body) {
+            return rivals::send_faction_to(0, rivals::Stage::Cell, kind, body);
+        });
+}
+
 // Pass 2C #8: Apply exact Cell->Creature gVerbTable twin unlock/lock delta and leftover Cell DNA carryover
 // outside the D3D9 frame on Guest entry into Creature stage.
-static void apply_cell_carryover_task(void*)
+static void apply_cell_carryover_task(void* ticket)
 {
-    g_carryover_scheduled = false;
-    if (!is_guest() || !g_carryover_pending || g_carryover_applied)
-        return;
-    if (game::mode_id() != modes::kCreature || !game::avatar() || game::cinematic_playing())
+    if (!g_transition.carryover.begin(ticket) || !g_carryover_pending || g_carryover_applied ||
+        !guest_delivery_ready(creature_save()))
         return;
     using namespace cell_rivals_logic;
     void* nm = a_NounMgrGet ? skg::cdecl_call<void*>(a_NounMgrGet) : nullptr;
@@ -664,14 +695,14 @@ static void apply_cell_carryover_task(void*)
         const float want_dna = compute_carryover_creature_dna(cur_dna, g_carryover_msg.guest_leftover_dna,
                                                               g_carryover_msg.host_leftover_dna, &dna_delta);
         if (dna_delta != 0 && std::isfinite(want_dna))
-            game::dna_set_raw(want_dna);
+            set_transition_dna(want_dna, coop_core::dna_spend_sample, game::dna_set_raw,
+                               coop_core::dna_spend_resync);
     }
 
     g_carryover_applied = true;
     g_carryover_pending = false;
-    net::Writer aw;
-    write_cell_carryover_ack(aw, dna_delta);
-    rivals::send_faction_to(0, rivals::Stage::Cell, kSubCellCarryoverAck, aw);
+    g_transition.carryover_ack = dna_delta;
+    flush_transition_acks();
     H->log(M, SK_INFO,
            "cell_rivals: applied Cell->Creature carryover: unlocked=%zu locked=%zu parts_mask=0x%04X dna=%.0f->%.0f (%+d)",
            n_unlocked, n_locked, (unsigned)g_carryover_msg.guest_parts_mask, cur_dna, game::dna(), (int)dna_delta);
@@ -1110,7 +1141,7 @@ static void capture_pending_payout_host(uint8_t pid)
     if (pid == 0) {
         int32_t pay = rivals::take_pending_draft_payout_for(rivals::Stage::Cell, 0);
         if (pay > 0) {
-            g_reward.queued += pay;
+            g_transition.reward.queued += pay;
             H->log(M, SK_INFO, "cell_rivals: queued +%d Creature DNA draft payout for host", (int)pay);
         }
         return;
@@ -1126,21 +1157,21 @@ static void capture_pending_payout_host(uint8_t pid)
     }
 }
 
-static int32_t deliver_payout_host(uint8_t pid)
+static int32_t deliver_payout_host(uint8_t pid, uint32_t save)
 {
     if (!is_host() || !rivals::valid_player(pid))
         return 0;
     capture_pending_payout_host(pid);
     if (pid == 0)
-        return g_reward.queued;
-    if (!C.sess || !net::is_player(*C.sess, pid))
+        return g_transition.reward.queued;
+    if (!net::is_player(*C.sess, pid) || !g_transition.matches(save, own_world::peer_here(pid)))
         return 0;
     std::string pkey = cell_player_key(pid);
     int32_t owed = g_payout_ledger.peek_delivery(pid, pkey);
     if (owed <= 0)
         return 0;
     net::Writer w;
-    cell_rivals_logic::write_draft_apply(w, {cell_rivals_logic::kDraftOpPayout, (uint32_t)owed});
+    cell_rivals_logic::write_draft_apply(w, {cell_rivals_logic::kDraftOpPayout, (uint32_t)owed, save});
     if (rivals::send_faction_to(pid, rivals::Stage::Cell, wire::rivals_faction::SK_DRAFT_APPLY, w)) {
         g_payout_ledger.mark_sent(pid, pkey, owed);
         g_rv.payouts_sent++;
@@ -1193,34 +1224,24 @@ static void schedule_food_rollbacks()
     });
 }
 
-static void finish_exact_restore(const cell_rivals_logic::RestoreProgressMsg& rm,
-                                 const cell_rivals_logic::ProgressMsg& cur, bool restored)
+static bool apply_exact_parts(const cell_rivals_logic::RestoreProgressMsg& rm, int old_food, bool restored)
 {
     using namespace cell_rivals_logic;
-    const uint16_t target_mask = (uint16_t)(rm.parts_mask & kValidPartsMask);
-    const uint16_t cur_mask = (uint16_t)(cur.parts_mask & kValidPartsMask);
-    const uint16_t missing = (uint16_t)(target_mask & ~cur_mask);
-    const uint16_t extra = (uint16_t)(cur_mask & ~target_mask);
-    for (int idx = 0; idx < kCellParts; idx++) {
-        if (extra & (uint16_t)(1u << idx)) {
-            queue_local_part_relock(idx);
-            restored = true;
-        }
-        if (missing & (uint16_t)(1u << idx)) {
-            queue_local_part_unlock(idx);
-            restored = true;
-        }
-    }
-    if (restored) {
+    const auto cur_mask = finish_exact_restore(rm, read_local_progress, queue_local_part_unlock, queue_local_part_relock);
+    if (!cur_mask)
+        return false;
+    const uint16_t target_mask = rm.parts_mask & kValidPartsMask;
+    if (restored || target_mask != *cur_mask) {
         g_sent_prog_once = false;
         g_rv.rejoin_restores_applied++;
         H->log(M, SK_INFO,
                "cell_rivals: exact rejoin restore applied: food %d -> %d, parts 0x%04X -> 0x%04X (Pass 2C #7)",
-               (int)cur.food, (int)rm.food, (unsigned)cur_mask, (unsigned)target_mask);
+               old_food, (int)rm.food, (unsigned)*cur_mask, (unsigned)target_mask);
         char nb[128];
         snprintf(nb, sizeof nb, "Cell Rivals progress restored (%d/1000)", (int)rm.food);
         coop_core::feed(nb);
     }
+    return true;
 }
 
 // ---- MSG_RIVALS_FACTION (81) Stage::Cell message handler ----
@@ -1706,19 +1727,19 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
         if (dm.op == kDraftOpUnlockPart) {
             queue_local_part_unlock((int)dm.value);
         } else if (dm.op == kDraftOpPayout) {
-            int32_t already = g_reward.queued + g_reward.paid;
+            if (!g_transition.bind(dm.world ? dm.world : coop_core::host_save_known()))
+                return;
+            int32_t already = g_transition.reward.queued + g_transition.reward.paid;
             if ((int32_t)dm.value > already) {
                 int32_t add = (int32_t)dm.value - already;
-                g_reward.queued += add;
+                g_transition.reward.queued += add;
                 H->log(M, SK_INFO, "cell_rivals: received +%d Creature DNA draft payout (queued=%d)", (int)add,
-                       (int)g_reward.queued);
+                       (int)g_transition.reward.queued);
                 char b[200];
                 snprintf(b, sizeof b, i18n::tr("Draft payout: +%d Creature DNA at Creature stage start"), (int)add);
                 coop_core::feed(b);
-            } else if (g_reward.paid >= (int32_t)dm.value && dm.value > 0) {
-                net::Writer aw;
-                write_payout_ack(aw, dm.value);
-                rivals::send_faction_to(0, rivals::Stage::Cell, kSubPayoutAck, aw);
+            } else if (g_transition.reward.paid >= (int32_t)dm.value && dm.value > 0) {
+                g_transition.payout_ack = dm.value;
             }
         }
         return;
@@ -1729,6 +1750,10 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
         uint32_t applied = 0;
         if (!read_payout_ack(r, applied))
             return;
+        if (!g_transition.matches(creature_save(), own_world::peer_here(from))) {
+            g_payout_ledger.on_slot_disconnect(from); // retry the debt when the right save returns
+            return;
+        }
         // BUG-1829: match the current player to the exact delivery made by deliver_payout_host.
         const std::string pkey = cell_player_key(from);
         const int32_t credited = g_payout_ledger.ack(from, pkey, (int32_t)applied);
@@ -1788,13 +1813,13 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
             const bool need_food = exact_restore_needs_food(rm, cur, rm_spent, have_sp, cur_sp);
             if (need_food && !avatar())
                 return;
-            g_exact_restore.request(
+            g_transition.exact_restore.request(
                 cur_world, need_food, food_in_step,
                 [rm, rm_spent, cur_world] {
                     return is_guest() && rivals_active() && cur_world == world_id::tracker().cur.serial &&
                            apply_food_in_step(rm.food, rm_spent, rm.plant);
                 },
-                [rm, cur, need_food] { finish_exact_restore(rm, cur, need_food); });
+                [rm, old_food = cur.food, need_food] { return apply_exact_parts(rm, old_food, need_food); });
             return;
         }
         if (r.left()) {
@@ -1832,13 +1857,10 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
         if (!is_guest() || from != 0)
             return;
         CellCarryoverMsg cm{};
-        if (!read_cell_carryover(r, cm))
+        if (!read_cell_carryover(r, cm) || !g_transition.bind(cm.world ? cm.world : coop_core::host_save_known()))
             return;
         if (g_carryover_applied) {
-            int32_t delta = cm.guest_leftover_dna - cm.host_leftover_dna;
-            net::Writer aw;
-            write_cell_carryover_ack(aw, delta);
-            rivals::send_faction_to(0, rivals::Stage::Cell, kSubCellCarryoverAck, aw);
+            g_transition.carryover_ack = g_carryover_msg.guest_leftover_dna - g_carryover_msg.host_leftover_dna;
             return;
         }
         g_carryover_msg = cm;
@@ -1848,6 +1870,10 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
     if (subkind == kSubCellCarryoverAck) {
         if (!is_host() || from == 0 || !rivals::valid_player(from))
             return;
+        if (!g_transition.matches(creature_save(), own_world::peer_here(from))) {
+            g_carryover_ledger.on_slot_disconnect(from);
+            return;
+        }
         const std::string pkey = cell_player_key(from);
         if (auto delta = g_carryover_ledger.receive_ack(from, pkey, r)) {
             if (*delta != 0)
@@ -1969,11 +1995,11 @@ static std::vector<rivals::UiRow> on_cell_extra_ui_rows()
             rows.push_back({b, "", nullptr, pr.finish_rank == 1 ? kGreen : 0});
         }
     }
-    if (g_reward.queued > 0) {
+    if (g_transition.reward.queued > 0) {
         char b[160];
         snprintf(b, sizeof b,
                  i18n::tr("  Queued Creature DNA draft payout: +%d"),
-                 (int)g_reward.queued);
+                 (int)g_transition.reward.queued);
         rows.push_back({b, "", nullptr, kDim});
     }
     return rows;
@@ -2041,28 +2067,23 @@ void rivals_on_player_leave(int id)
     }
 }
 
-static bool draft_wallet_ready()
+static void apply_draft_reward(void* ticket)
 {
-    return !is_guest() || (own_progress::guest_synced() && !g_carryover_pending);
-}
-
-static void apply_draft_reward(void* ctx)
-{
-    auto& reward = *static_cast<cell_rivals_logic::DraftReward*>(ctx);
-    const bool ready = H && g_fix_cell_rivals && C.sess && C.sess->connected() &&
-                       !game::leaving_stage() && game::mode_id() == modes::kCreature &&
-                       game::avatar() && !game::cinematic_playing() && draft_wallet_ready();
-    const int32_t amt = reward.take(ready);
+    auto& reward = g_transition.reward;
+    const uint32_t save = creature_save();
+    const bool ready = is_host() ? g_transition.matches(save, true)
+                                 : guest_delivery_ready(save) && !g_carryover_pending;
+    const int32_t amt = reward.take(ticket, ready);
     if (amt <= 0)
         return;
-    game::dna_set_raw(game::dna() + (float)amt);
+    cell_rivals_logic::set_transition_dna(game::dna() + (float)amt, coop_core::dna_spend_sample,
+                                          game::dna_set_raw, coop_core::dna_spend_resync);
     reward.paid += amt;
     g_rv.payouts_applied++;
     H->log(M, SK_INFO, "cell_rivals: applied +%d Creature DNA draft payout (now %.0f)", (int)amt, game::dna());
     if (is_guest()) {
-        net::Writer aw;
-        cell_rivals_logic::write_payout_ack(aw, (uint32_t)amt);
-        rivals::send_faction_to(0, rivals::Stage::Cell, cell_rivals_logic::kSubPayoutAck, aw);
+        g_transition.payout_ack = (uint32_t)amt;
+        flush_transition_acks();
     }
     char b[160];
     snprintf(b, sizeof b, i18n::tr("Cell draft payout: +%d Creature DNA!"), (int)amt);
@@ -2080,20 +2101,21 @@ void rivals_tick(double now)
             capture_pending_payout_host(pid);
     }
 
-    // Deliver / apply Cell->Creature carryover (parts + leftover Cell DNA) and escalating draft payout
-    if (game::mode_id() == modes::kCreature && game::avatar() && !game::cinematic_playing()) {
-        if (is_host()) {
-            if (!rivals::draft_state().active) {
-                for (uint8_t pid = 0; pid < rivals::kMaxPlayers; pid++)
-                    deliver_payout_host(pid);
-            }
+    // Pin the host debt to its first playable Creature save, even when the guest is still loading.
+    const bool has_debt = g_transition.reward.queued > 0 || !g_payout_ledger.by_key.empty() ||
+                          !g_carryover_ledger.by_key.empty();
+    if (has_debt || g_carryover_pending) {
+        const uint32_t save = creature_save();
+        if (is_host() && g_transition.bind(save)) {
             for (const auto& pl : C.sess->players()) {
-                if (pl.id == 0 || !rivals::valid_player(pl.id))
+                if (pl.id == 0 || !rivals::valid_player(pl.id) ||
+                    !g_transition.matches(save, own_world::peer_here(pl.id)))
                     continue;
                 std::string pkey = cell_player_key(pl.id);
                 cell_rivals_logic::CellCarryoverMsg cm{};
                 if (g_carryover_ledger.peek_delivery(pl.id, pkey, cm)) {
                     net::Writer cw;
+                    cm.world = save;
                     cell_rivals_logic::write_cell_carryover(cw, cm);
                     if (rivals::send_faction_to(pl.id, rivals::Stage::Cell, cell_rivals_logic::kSubCellCarryover, cw)) {
                         g_carryover_ledger.mark_sent(pl.id, pkey, shared_creature_pool());
@@ -2104,15 +2126,19 @@ void rivals_tick(double now)
                     }
                 }
             }
+            if (!rivals::draft_state().active) {
+                for (uint8_t pid = 1; pid < rivals::kMaxPlayers; pid++)
+                    deliver_payout_host(pid, save);
+            }
+            g_transition.reward.request(H, apply_draft_reward, g_transition_ticket);
+        } else if (guest_delivery_ready(save)) {
+            if (g_carryover_pending)
+                g_transition.carryover.request(H, apply_cell_carryover_task, g_transition_ticket);
+            else
+                g_transition.reward.request(H, apply_draft_reward, g_transition_ticket);
         }
-        if (is_guest() && g_carryover_pending && !g_carryover_scheduled && !g_carryover_applied &&
-            own_progress::guest_synced()) {
-            g_carryover_scheduled = true;
-            H->run_outside_frame(apply_cell_carryover_task, nullptr);
-        }
-        if (g_reward.queued > 0 && draft_wallet_ready())
-            g_reward.request(H, apply_draft_reward);
     }
+    flush_transition_acks();
 
     if (!rivals_active())
         return;
@@ -2249,7 +2275,7 @@ std::string rivals_status_line()
              has ? cell_rivals_logic::bar_fraction(pm.food) : 0.0f, has ? pm.dna : -1,
              has ? (unsigned)pm.parts_mask : 0u, g_rv.pvp_out, g_rv.pvp_in, g_rv.pvp_blocked, g_rv.pvp_kills,
              g_rv.meat_drops, g_rv.meat_chunks, g_rv.rollbacks_out, g_rv.rollbacks_in, g_rv.draft_starts,
-             g_rv.draft_unlocks_sent, g_rv.draft_unlocks_applied, (int)g_reward.queued, (int)g_reward.paid,
+             g_rv.draft_unlocks_sent, g_rv.draft_unlocks_applied, (int)g_transition.reward.queued, (int)g_transition.reward.paid,
              (int)g_fix_rivals_wscale_solo_safe, g_rv.wscale_puppet_pairs_skipped, g_rv.wscale_puppets_clamped,
              g_rv.fluid_box_clamps, (int)g_fix_rivals_peer_parts, g_rv.peer_part_masks,
              g_rv.peer_part_vacuums_blocked);
@@ -2280,10 +2306,10 @@ std::string rivals_debug(const std::vector<std::string>& a)
         if (!is_host())
             return "host only\n";
         uint8_t pid = a.size() >= 3 ? (uint8_t)atoi(a[2].c_str()) : rivals::draft_state().winner;
-        int32_t pay = deliver_payout_host(pid);
+        int32_t pay = deliver_payout_host(pid, creature_save());
         char b[128];
-        snprintf(b, sizeof b, "payout=%d queued_dna=%d paid_dna=%d\n", (int)pay, (int)g_reward.queued,
-                 (int)g_reward.paid);
+        snprintf(b, sizeof b, "payout=%d queued_dna=%d paid_dna=%d\n", (int)pay, (int)g_transition.reward.queued,
+                 (int)g_transition.reward.paid);
         return b;
     }
     std::string out = rivals_status_line();

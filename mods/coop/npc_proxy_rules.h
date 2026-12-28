@@ -16,6 +16,11 @@
 #pragma once
 
 #include <cstdint>
+#include <set>
+
+namespace npc {
+bool respawn_pending(uint16_t id);
+}
 
 namespace npc_rules {
 
@@ -33,14 +38,25 @@ class SpawnPass {
     using Task = void (*)(void*);
     uintptr_t ticket = 0;
     uint32_t mode = 0, stage = 0, world = 0;
+    std::set<uint16_t> respawns; // belongs only to the currently posted ticket
 
 public:
     bool pending = false;
-    void clear() { pending = false; }
+    void clear()
+    {
+        pending = false;
+        respawns.clear();
+    }
+    void watch_respawn(uint16_t id) { respawns.insert(id); }
+    bool waiting(uint16_t id, uint32_t m, uint32_t s, uint32_t w) const
+    {
+        return pending && mode == m && stage == s && world == w && respawns.count(id);
+    }
     void request(uint32_t m, uint32_t s, uint32_t w, void (*post)(Task, void*), Task task)
     {
-        if (pending)
+        if (pending && mode == m && stage == s && world == w)
             return;
+        clear();
         pending = true;
         mode = m;
         stage = s;
@@ -51,7 +67,7 @@ public:
     {
         if (!pending || reinterpret_cast<uintptr_t>(scheduled) != ticket)
             return false;
-        pending = false;
+        clear();
         return mode == m && stage == s && world == w;
     }
 };

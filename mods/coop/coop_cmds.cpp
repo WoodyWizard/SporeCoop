@@ -1318,7 +1318,7 @@ void register_commands_core()
     H->command_add(M, "coop.join", "coop.join <ip[:port]> [name] - join a host", c_join, nullptr, MT);
     H->command_add(M, "coop.password", "coop.password [set <pw> | <pw> | clear] - set/clear/check session password (masked)", c_password, nullptr, MT);
     H->command_add(M, "coop.recent", "coop.recent [list | add <addr> | clear] - recently joined server addresses", c_recent, nullptr, MT);
-    H->command_add(M, "coop.leave", "leave the session", c_leave, nullptr, MT);
+    H->command_add(M, "coop.leave", "leave the session", c_leave, nullptr, SK_CMD_OUTSIDE_FRAME);
     H->command_add(M, "coop.kick", "coop.kick <id | name> - host: remove a player from the session (it is told why; BUG-1108)",
                    [](void*, int argc, const char* const* argv, SkOut* out) {
                        SAY("%s", net::kick_command(g_sess, std::vector<std::string>(argv + 1, argv + argc)).c_str());
@@ -1505,7 +1505,7 @@ void register_commands_core()
                        SAY("puppet hold %s\n", puppet_hold_enabled() ? "on" : "off");
                        return 0;
                    },
-                   nullptr, MT);
+                   nullptr, SK_CMD_OUTSIDE_FRAME);
     H->command_add(M, "coop.stalltest", "coop.stalltest <s> - tests (BUG-0687): the main thread runs a message loop of its own for s seconds (max 60): no frames, the keepalive runs",
                    [](void*, int argc, const char* const* argv, SkOut* out) {
                        double secs = std::min(argc > 1 ? atof(argv[1]) : 5.0, 60.0), t0 = H->time_seconds();
@@ -2340,7 +2340,7 @@ void register_commands_stages()
                        SAY("%s%s", tribe::status().c_str(), tribe::list().c_str());
                        return 0;
                    },
-                   nullptr, MT);
+                   nullptr, SK_CMD_OUTSIDE_FRAME);
     H->command_add(
         M, "coop.evokey", "coop.evokey [nosave|save] - BUG-0517 tests: keys set after an editor; the host's in-place save off/on",
         [](void*, int argc, const char* const* argv, SkOut* out) -> int {

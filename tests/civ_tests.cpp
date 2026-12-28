@@ -52,6 +52,17 @@ static void test_bound_field()
     current = {&slot, 43, citizen};
     CHECK(lookup(5, citizen) == nullptr);
     current = binds.begin()->second;
+    // The radius-limited guest sees only the second citizen. Both share a field ID.
+    int other;
+    struct Item { void* p; uint32_t id; };
+    int third;
+    std::vector<Item> items{{&other, 0x20005}, {&slot, 0x10005}, {&third, 6}};
+    for (int pass = 0; pass < 2; pass++) {
+        std::vector<uint16_t> sent;
+        wobj::each_field(items, [&](uint16_t id, void*, void*) { sent.push_back(id); }, nullptr);
+        CHECK(sent == std::vector<uint16_t>{6});
+        std::swap(items[0], items[1]);
+    }
     binds.emplace(0x20005, game::LiveRef{&slot, 44, citizen});
     CHECK(lookup(5, citizen) == nullptr); // two host serials share the wire id
 }
@@ -74,6 +85,14 @@ static void test_world_snapshots()
         w.f32(v);
     w.u32(7);
     CHECK(read(w) && last.objs.size() == 1 && last.objs.at(41).second == 7);
+    auto duplicate = w;
+    duplicate.data[16] = 2;
+    duplicate.u32(41);
+    for (float v : {6.f, 7.f, 8.f})
+        duplicate.f32(v);
+    duplicate.u32(9);
+    CHECK(!read(duplicate));
+    CHECK(last.objs.size() == 1 && last.objs.at(41).second == 7);
     CHECK(!read(w, true)); // missing class and holder
     // A missing id inside the covered radius tells reconcile() to remove the guest's copy.
     auto broken = w;

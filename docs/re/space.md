@@ -25,7 +25,7 @@ Vtables written by the ctor 0xC3C9B0 and the dtor 0xC3BAE0 (V):
 | cBehaviorList | +0x5D0 | 0x0146C640 |
 | IUnmanagedMessageListener | +0x5E8 | 0x0146C638 (HandleMessage = 0xC3B6A0, ret 8) |
 
-Fields (V unless noted): cGameData `mbIsDestroyed` +0x21 (IsDestroyed 0xB182E0), `mID` +0x24
+Fields (V unless noted): cGameData `mbIsDestroyed` +0x21 (IsDestroyed 0xB182E0 (~ superseded 2026-12-28, see [correction](#space-isdestroyed-getter))), `mID` +0x24
 (= `++[0x167CE08]` in `cGameNounManager::CreateInstance` 0xB20B80 - per-process counter, unique
 while the session lives), `mPoliticalID` +0x30; loco pos +0x38, rot +0x44, vel +0x1FC,
 movement controller `loco+0x4CC` = ufo+0x500; combatant max HP +0x534, HP +0x540,
@@ -3831,3 +3831,10 @@ BUG-1567. GOG 2024 (`dc04aee5`, rebased to `0x400000`), verified by objdump of `
   * `rivals.space_relinquish_clean` (`mods/coop/space_rivals.cpp`): `relinquish_host_home_now()` lowers `orig_star + 0x4C` and tech-5 planets' `+0x194` from `5` to `1` (`TechLevel::Creature`, preserving `cCivData` at `+0x15C` for `space_allies::add_planet(keep_host_home)` when `space.allies = 1`), clears loaded `cPlanet` political IDs, and rebuilds `SpaceNearStars` (`0x00FE6A50`).
   * `space.null_empire_galaxy` (`mods/coop/gamefixes.cpp`): hooks `cStarManager::GetEmpire` (`0x00BA94C0`); when it returns `nullptr` to verified return addresses `0x0106CA9C` or `0x00FDC5F8`, returns a static sentinel with `+0x84 = 0xFFFFFFFE`.
   * `space.empire_color_homestar` (`mods/coop/gamefixes.cpp`): hooks `cEmpire::UpdateAndGetColor` (`0x00C32E30`); on the slow color-picking path when `mHomeStarID` is unset or dangling, temporarily supplies a valid owned star from `emp->mStars (+0x88)` (restoring `mHomeStarID` after return so `SetHomeStar` runs unchanged) or assigns a valid palette ID (`0x53DBCF3 + pol % 12`) if `mStars` is empty.
+
+## IsDestroyed getter (2026-12-28, astra/r2-early-tc)
+<a id="space-isdestroyed-getter"></a>
+
+CORRECTION (2026-12-28, astra/r2-early-tc): In retail EP1 `dc04aee5`, `0xB182E0` falls inside
+the five-byte call at `0xB182DE`. The `cGameData::IsDestroyed` getter starts at `0xB18310`
+(`8A 41 21 C3`, `mov al, byte ptr [ecx+0x21]` followed by `ret`). This verifies the flag at `+0x21`.

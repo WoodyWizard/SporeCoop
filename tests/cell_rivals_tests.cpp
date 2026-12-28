@@ -42,6 +42,7 @@ static void test_cancelled_exact_restore()
                         [&] {
                             parts = 3;
                             ++finishes;
+                            return true;
                         });
     };
     request(true);
@@ -70,6 +71,50 @@ static void test_cancelled_exact_restore()
     CHECK(queue.empty() && restore.applied(42) && finishes == 2, "parts-only restore completes immediately");
 }
 
+static void test_transition_wallet_and_exact_parts()
+{
+    using namespace cell_rivals_logic;
+    float dna = 120, last = dna, spent = 0;
+    auto sample = [&] {
+        spent += std::min(0.f, dna - last);
+        last = dna;
+    };
+    auto set_wallet = [&](float total) {
+        set_transition_dna(total, sample, [&](float amount) { dna = amount; }, [&] { last = dna; });
+    };
+    set_wallet(compute_carryover_creature_dna(dna, 20, 70));
+    sample();
+    CHECK(dna == 70 && spent == 0, "120 -> 70 carryover never sends a second -50 purchase");
+    spent = 0;
+    dna -= 12;
+    set_wallet(dna + 100);
+    sample();
+    CHECK(dna == 158 && spent == -12, "draft payout preserves the preceding purchase");
+
+    GuestRestore restore;
+    RestoreProgressMsg target{};
+    target.parts_mask = 1 << 3;
+    ProgressMsg live{};
+    live.parts_mask = target.parts_mask;
+    std::function<void()> task;
+    auto request = [&](bool readable) {
+        restore.request(42, true, [&](auto step) { task = step; }, [] { return true; }, [&, readable] {
+            return finish_exact_restore(target, [&](auto& p) { p = live; return readable; },
+                                        [&](int part) { live.parts_mask |= 1 << part; },
+                                        [&](int part) { live.parts_mask &= ~(1 << part); }).has_value();
+        });
+    };
+    request(false);
+    task();
+    CHECK(!restore.applied(42), "an unreadable progress snapshot keeps the restore retryable");
+    restore = {};
+    request(true);
+    live.parts_mask = 1 << 5; // a pickup and a relock between receipt and the food step
+    task();
+    CHECK(restore.applied(42) && live.parts_mask == target.parts_mask,
+          "exact restore compares the live mask after the food step");
+}
+
 static void test_reward_dispatch()
 {
     using namespace cell_rivals_logic;
@@ -89,36 +134,101 @@ static void test_reward_dispatch()
                 fn(ctx);
         }
     } host;
-    DraftReward reward;
+    static CreatureTransition transition;
+    static auto& reward = transition.reward;
+    uint32_t generation = 1;
     reward.queued = 250;
     auto apply = [](void* ctx) {
-        auto& r = *static_cast<DraftReward*>(ctx);
-        r.paid += r.take(true);
+        reward.paid += reward.take(ctx, true);
     };
-    reward.request(&host, apply);
-    reward.request(&host, apply);
+    reward.request(&host, apply, generation);
+    reward.request(&host, apply, generation);
     CHECK(reward.queued == 250 && !reward.paid, "Present cannot apply or acknowledge Creature DNA");
     CHECK(host.requests == 1, "multiple frames schedule one draft payment");
     host.drain();
     CHECK(reward.paid == 250 && !reward.queued, "the outside-frame task consumes the full award");
-    reward.request(&host, apply);
+    reward.request(&host, apply, generation);
     CHECK(!host.task, "a paid reward is not scheduled twice");
     reward.queued = 75;
     reward.request(&host, [](void* ctx) {
-        auto& r = *static_cast<DraftReward*>(ctx);
-        r.paid += r.take(false);
-    });
+        reward.paid += reward.take(ctx, false);
+    }, generation);
+    auto editor = host;
     host.drain();
     CHECK(reward.queued == 75 && reward.paid == 250, "editor entry keeps an unpaid reward pending");
-    reward.request(&host, apply);
+    reward.request(&host, apply, generation);
+    editor.drain();
+    CHECK(reward.scheduled && reward.queued == 75, "a previous editor ticket cannot clear the retry");
     host.drain();
     CHECK(reward.paid == 325 && !reward.queued, "return from editor retries the award once");
     reward.queued = 100;
-    reward.request(&host, apply);
-    reward = {};
+    reward.request(&host, apply, generation);
+    auto stale = host;
+    transition = {};
     reward.queued = 50;
+    reward.request(&host, apply, generation);
+    stale.drain();
+    CHECK(reward.queued == 50 && !reward.paid && reward.scheduled,
+          "stale task after reset cannot consume a newly scheduled award");
     host.drain();
-    CHECK(reward.queued == 50 && !reward.paid, "stale task after reset cannot pay a new session's award");
+    CHECK(reward.paid == 50 && !reward.queued, "current generation pays once");
+
+    CHECK(!transition.bind(0), "never bind a transition to an unknown save");
+    CHECK(transition.bind(1), "bind to the intended Creature save");
+    CHECK(!transition.matches(1, false), "do not send carryover or payout to an absent guest");
+    CHECK(!transition.bind(2), "later worlds cannot take over existing awards");
+    reward.queued = 25;
+    reward.request(&host, [](void* ticket) {
+        reward.paid += reward.take(ticket, transition.matches(2, true));
+    }, generation);
+    host.drain();
+    CHECK(reward.queued == 25 && reward.paid == 50, "another save cannot consume or ACK the payout");
+    transition.carryover.request(&host, [](void*) {}, generation);
+    auto old_carry = host;
+    transition.exact_restore.applied_world = 10;
+    reward.request(&host, apply, generation);
+    CHECK(transition.held() == 3, "all three transient entries are visible to lifecycle");
+    transition.cancel_tasks();
+    CHECK(!transition.held() && !transition.carryover.scheduled && !transition.exact_restore.applied_world,
+          "world reset cancels transient state");
+    CHECK(transition.matches(1, true) && reward.queued == 25, "return to the target world retains the debt");
+    transition.carryover.request(&host, [](void*) {}, generation);
+    CHECK(!transition.carryover.begin(old_carry.ctx) && transition.carryover.begin(host.ctx),
+          "old carryover ticket cannot steal a rescheduled task");
+    reward.request(&host, apply, generation);
+    host.drain();
+    CHECK(reward.paid == 75, "original save gets the outstanding payout once");
+
+    transition.carryover_ack = 0; // shared pool
+    transition.payout_ack = 75;
+    int receipts = 0;
+    auto send = [&](uint8_t kind, const net::Writer& w) {
+        ++receipts;
+        net::Reader r(w.data.data(), w.size());
+        return r.u32() == (kind == kSubPayoutAck ? 75u : 0u) && r.ok();
+    };
+    transition.flush_acks(transition.matches(2, true), send);
+    transition.flush_acks(transition.matches(1, false), send);
+    CHECK(!receipts && transition.carryover_ack && transition.payout_ack,
+          "wrong world and editor keep both receipts pending");
+    transition.flush_acks(transition.matches(1, true), send);
+    transition.flush_acks(transition.matches(1, true), send);
+    CHECK(receipts == 2 && !transition.carryover_ack && !transition.payout_ack,
+          "both receipts go out once after returning to the host save");
+
+    net::Writer payout, carry;
+    write_draft_apply(payout, {kDraftOpPayout, 250, 0xABC});
+    write_cell_carryover(carry, {4, 8, 20, 70, 0xABC});
+    DraftApplyMsg dm;
+    CellCarryoverMsg cm;
+    net::Reader p(payout.data.data(), payout.size()), c(carry.data.data(), carry.size());
+    CHECK(read_draft_apply(p, dm) && dm.world == 0xABC, "payout identifies the target Creature save");
+    CHECK(read_cell_carryover(c, cm) && cm.world == 0xABC, "carryover identifies the target Creature save");
+    for (size_t n = 0; n < 4; ++n) {
+        net::Reader dp(payout.data.data(), 5 + n), dc(carry.data.data(), 12 + n);
+        CHECK(read_draft_apply(dp, dm) == (n == 0) && !dm.world, "only complete legacy payouts omit the world");
+        CHECK(read_cell_carryover(dc, cm) == (n == 0) && !cm.world, "only complete legacy carryovers omit the world");
+    }
 }
 
 static void test_carryover_receipt()
@@ -1222,6 +1332,7 @@ int main()
 {
     test_progress_and_parts();
     test_carryover_receipt();
+    test_transition_wallet_and_exact_parts();
     test_reward_dispatch();
     test_cancelled_exact_restore();
     test_policy_gates();

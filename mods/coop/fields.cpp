@@ -67,7 +67,8 @@ static std::map<uint32_t, Want> g_want;
 static double g_apply_at = 0;
 static PendingWrites g_writes;
 
-static uint32_t key(uint8_t kind, uint8_t field, uint16_t id) { return (uint32_t)kind << 24 | (uint32_t)field << 16 | id; }
+LIFECYCLE_STATE("fields.writes", lifecycle::kSession | lifecycle::kWorld, nullptr,
+                [] { g_writes.clear(); }, [] { return g_writes.size(); });
 
 static const Kind* kind_of(uint8_t id)
 {
@@ -226,7 +227,7 @@ static void drain_fields(void* ticket)
     g_writes.drain(ticket, game::mode_id(), [](uint32_t key, const game::LiveRef& ref) {
         if (is_guest() && !game::leaving_stage())
             apply_field(key, ref);
-    });
+    }, H->time_seconds);
 }
 
 static void guest_tick(double now)

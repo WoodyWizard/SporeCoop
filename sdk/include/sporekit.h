@@ -205,7 +205,16 @@ typedef struct SkHost {
     /* borderless windowed mode (BUG-0865): 0 = off, 1 = on; persisted in sporekit.ini */
     int (*borderless_get)(void);
     int (*borderless_set)(int on);
+    /* Optional ABI 1 tail. True throughout Present, including the command pump before SK_EV_FRAME. */
+    int (*inside_frame)(void);
 } SkHost;
+
+/* Older hosts have no probe. Conservatively use run_outside_frame for unsafe operations. */
+static inline int sk_inside_frame(const SkHost* host)
+{
+    return !host || host->size < offsetof(SkHost, inside_frame) + sizeof(host->inside_frame) ||
+           !host->inside_frame || host->inside_frame();
+}
 
 typedef struct SkModInfo {
     uint32_t abi_version; /* SK_ABI_VERSION */

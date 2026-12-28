@@ -30,6 +30,7 @@
 #include "social_logic.h"
 #include "wire/creature_social.h"
 #include "npc.h"
+#include "npc_proxy_rules.h"
 #include "sporekit_game.hpp"
 
 using namespace skg;
@@ -1392,13 +1393,17 @@ static MeterQueue g_meter;
 // BUG-1841: effective open NPC after all pending g_meter.tasks execute
 static int meter_target_npc() { return social_logic::meter_effective_npc(g_meter_npc, g_meter.tasks); }
 // BUG-1055: meter steps of an ended session are not shown after it; the close (op 3, BUG-0808) stays queued
-SESSION_STATE("social.meter_tasks", nullptr, [] {
+static void reset_meter_tasks()
+{
     g_meter.reset();
     g_meter_bar0_frac = 0.f;
     g_meter_drawn_bar0 = 0.f;
     g_meter_drawn_bar1 = 0.f;
     g_meter_fail_at = -1.0;
-}, []() -> size_t { return g_meter.held(); });
+}
+// Keep the original session registration and run the same cleanup on a world-only reset.
+SESSION_STATE("social.meter_tasks", nullptr, reset_meter_tasks, [] { return g_meter.held(); });
+WORLD_STATE("social.meter_world", nullptr, reset_meter_tasks, [] { return g_meter.held(); });
 
 // BUG-1058: meter_tick marked the meter open for the engaged animal when it queued the open; a task that found no meter
 // window (meter_ui null) dropped the open and the meter never came for that social game. Now only the task's real open
@@ -1539,6 +1544,11 @@ static void meter_run(void*) // outside the frame: the meter is UI
 {
     auto v = std::move(g_meter.tasks);
     g_meter.tasks.clear();
+    auto allowed = [](const MeterTask& t) {
+        return t.can_run(game::world_epoch(), game::in_creature_stage(), game::leaving_stage());
+    };
+    if (std::none_of(v.begin(), v.end(), allowed))
+        return;
     void* m = meter_ui();
     if (g_meter_test_null && m) { // tests (BUG-1058): as if the meter window were not there yet
         g_meter_test_null--;
@@ -1549,9 +1559,11 @@ static void meter_run(void*) // outside the frame: the meter is UI
         g_meter_missed_at = H->time_seconds();
     }
     for (auto& t : v) {
-        void* px = t.npc >= 0 ? npc::proxy((uint16_t)t.npc) : nullptr;
         if (!m || !a_MeterVisible)
             break;
+        if (!allowed(t))
+            continue;
+        void* px = t.op != 3 && t.npc >= 0 ? npc::proxy((uint16_t)t.npc) : nullptr;
         if (t.op == 0 && px && a_MeterReset && a_MeterRounds && a_MeterFace) {
             g_meter.anim = MeterAnim{};
             thiscall<void>(a_MeterReset, m);
@@ -1684,7 +1696,7 @@ static void meter_task(int op, int npc_id, float frac, int rounds, bool post_win
 {
     if (g_meter.tasks.empty())
         H->run_outside_frame(meter_run, nullptr);
-    g_meter.tasks.push_back({op, npc_id, frac, rounds, post_win_msg, bar_mask, win_rel});
+    g_meter.tasks.push_back({op, npc_id, frac, rounds, post_win_msg, bar_mask, win_rel, game::world_epoch()});
 }
 
 // BUG-0808: a guest that left (or lost the host) in the middle of a social game kept the game's meter (face and bar) on
@@ -1841,12 +1853,13 @@ static void guest_tick(double now)
         if (mode == 0)
             g_engaged_saw_social_stance = true;
         const int cur_tid = avatar_target_proxy_id(av);
-        const bool gone_or_dead = host_away() || now - g_engaged_at > kEngageTime || !px || game::is_dead(px) ||
-                                  revive::down();
+        const bool gone_or_dead = host_away() || now - g_engaged_at > kEngageTime || revive::down() ||
+            social_logic::lost_target(px != nullptr, px && game::is_dead(px),
+                                      !px && npc::respawn_pending((uint16_t)g_engaged), g_engaged, cur_tid);
         const bool too_far = av && px && net::dist(game::position(av), game::position(px)) > kActRange + 6.f;
         const bool combat_sw = (mode == 1) && (g_engaged_from_game || g_engaged_saw_social_stance);
         const bool switched_other = (cur_tid >= 0 && cur_tid != g_engaged);
-        if (gone_or_dead || too_far || combat_sw || switched_other) {
+        if (gone_or_dead || too_far || combat_sw) {
             int prev = g_engaged;
             clear_guest_engaged(!switched_other, !host_away());
             if (meter_target_npc() == prev)
