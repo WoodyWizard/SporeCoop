@@ -1818,10 +1818,14 @@ void ff_host_tick(double now)
     }
 }
 
-void host_command(uint8_t from, net::Reader& r)
+void host_command(uint8_t from, net::Reader& r, net::HeldCommands* pending)
 {
     uint8_t kind = r.u8();
 
+    auto supersede = [&](uint16_t id) {
+        if (pending && !pending->q.empty())
+            civlogic::accepted_vehicle_order(pending, from, modes::current_world(), id);
+    };
     // BUG-0325 diagnostics: why a vehicle of a command is not the sender's (gone from the host's game, dead,
     // or another owner: a gift or a capture in between), logged with the rejection
     char why[160] = "";
@@ -1926,6 +1930,7 @@ void host_command(uint8_t from, net::Reader& r)
             // kCreatureReach), else drive there (the order a right-click on the ground gives)
             target = game::find_object(t.noun, t.pos, kCreatureReach);
             if (!target) {
+                supersede(id);
                 // BUG-1950: replace the last attack just as CMD_MOVE does.
                 if (g_ff_retarget_fix)
                     ff_cancel_vehicle(id);
@@ -1952,6 +1957,7 @@ void host_command(uint8_t from, net::Reader& r)
             snprintf(why, sizeof why, " (Civ Rivals: protected target or no war)");
             return reject();
         }
+        supersede(id);
         if (civ_rivals::active() || !ff_try_order(id, v, from, target, type)) {
             // BUG-1689: clear stale order queue before o_SetOrder so 0x00CAC1BB never early-returns when
             // re-issuing an attack/capture order against the same (target, type) from idle.
@@ -1968,6 +1974,7 @@ void host_command(uint8_t from, net::Reader& r)
         // BUG-1728: reject non-finite move coordinates before passing to o_SetMoveOrder.
         if (!r.ok() || !v || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
             return reject();
+        supersede(id);
         ff_cancel_vehicle(id);
         o_SetMoveOrder(v, x, y, z, flag);
         thiscall<void>(a_OrderStamp, v, 0);

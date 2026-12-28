@@ -6721,7 +6721,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             }
         }
         if (!host_handle_extra_cmd(from, r))
-            host_command(from, r);
+            host_command(from, r, &g_held.q);
     }
     else if (type == net::MSG_CIV_CMD && is_guest() && from == 0 && r.left()) { // BUG-0982: the host's question
         if (r.u8() == kCmdSpecialty)

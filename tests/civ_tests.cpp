@@ -26,6 +26,42 @@ static int g_fail = 0;
 
 using namespace civlogic;
 
+static void test_vehicle_retarget_after_planner()
+{
+    for (uint8_t latest : {kCmdMove, kCmdOrder}) {
+        net::HeldCommands held;
+        auto queue = [&](uint8_t from, uint8_t kind, uint16_t id, uint32_t world) {
+            net::Writer w;
+            w.u8(kind);
+            w.u16(id);
+            w.data.resize(kind == kCmdMove ? 19 : 30);
+            held.push(from, w.data.data(), w.size(), world, 1.0);
+        };
+        // The host closes the planner. A fresh order executes before the three-second settle time runs out.
+        queue(2, latest, 273, 11);
+        queue(2, latest == kCmdMove ? kCmdOrder : kCmdMove, 273, 11);
+        queue(2, kCmdOrder, 17, 11);
+        queue(3, kCmdMove, 273, 11);
+        queue(2, 2, 273, 11); // buy, same byte prefix after the kind
+        queue(2, kCmdMove, 273, 12);
+        accepted_vehicle_order(nullptr, 2, 11, 273); // replay must leave later entries in the queue
+        CHECK(held.q.size() == 6);
+        accepted_vehicle_order(&held, 2, 11, 273);
+        uint8_t current = latest;
+        unsigned replayed = 0;
+        held.drain(11, 5.0, [&](const net::HeldCommands::Cmd& c) {
+            net::Reader r(c.bytes.data(), c.bytes.size());
+            uint8_t kind = r.u8();
+            if (c.from == 2 && r.u16() == 273 && (kind == kCmdOrder || kind == kCmdMove))
+                current = kind;
+            replayed++;
+        });
+        CHECK(current == latest);
+        CHECK(replayed == 3);
+        CHECK(held.dropped == 1); // the other world
+    }
+}
+
 static void test_money()
 {
     printf("money\n");
@@ -743,6 +779,7 @@ static void test_space_planner_sync()
 
 int main()
 {
+    test_vehicle_retarget_after_planner();
     test_money();
     test_audit_v1();
     test_owners();
