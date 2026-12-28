@@ -127,6 +127,7 @@ void frame_phases_commit();
 #include "trace.h"
 #include "view_centres.h"
 #include "coop_state.h"
+#include "wire/dna.h"
 #include "own_progress.h"
 #include "revive.h"
 #include "party_difficulty.h"
@@ -354,7 +355,6 @@ bool host_here() // the host plays in our world again (not loading it any more)
 // `coop.fix core.same_place off` = the old behaviour (tests).
 static bool g_place_fix = true;
 COOP_FIX("core.same_place", "BUG-0130", g_place_fix, "core: nothing of the host's world is applied to a guest in another world");
-float g_dna_pending = -1; // the host's DNA total that arrived while we were elsewhere
 // unknown: what to say before the host's first state arrived (just joined).
 // The 0.7.3.0 predicate: kept for the off side of core.world_gate (the gate) only; every module
 // asks host_world_now() / guest_elsewhere() / host_absent_for() below.
@@ -701,7 +701,7 @@ void host_away_tick(double now)
             }
         }
     }
-    if (g_dna_pending >= 0 && g_sess.role() == net::Role::Client && host_here() && game::avatar() && !g_wstate.host_away)
+    if (dna_pending_total() >= 0 && g_sess.role() == net::Role::Client && host_here() && game::avatar() && !g_wstate.host_away)
         dna_flush_pending_guest();
     // away: in the main menu for 1.5 s (not a passing state between two worlds); back: in our world
     // with its creature for 1 s (a guest gain sent while the host loads is dropped there)
@@ -1226,16 +1226,7 @@ static void frame_send_totals(double now)
             g_dna_at = now;
             for (size_t i = 0; i < to.size(); i++) {
                 net::Writer w;
-                w.f32(to[i].second);
-                // (optional tail, older guests read the total only) why it changed since the last one
-                w.u8((uint8_t)g_dna_out.size());
-                for (auto& c : g_dna_out) {
-                    w.u8((uint8_t)c.cause);
-                    w.u8(c.player);
-                    w.f32(c.amount);
-                }
-                w.u8((uint8_t)dna_pace_announce()); // BUG-0510 (after the causes: older guests stop there)
-                tails[i].write(w);                  // WP-D (after the pace byte: 0.7.15 guests stop there)
+                wire::dna::write(w, to[i].second, g_dna_out, (uint8_t)dna_pace_announce(), tails[i]);
                 g_sess.send_reliable_to(to[i].first, net::MSG_DNA, w);
                 g_dna_sent_to[to[i].first] = to[i].second;
                 if (tails[i].own())

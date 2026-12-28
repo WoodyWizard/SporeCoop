@@ -321,7 +321,6 @@ char host_out_of_stage(); // 'm' menu, 'e' editor, 'l' load, 0: the host plays o
 extern LobbyState g_lobby;
 extern WorldState g_wstate;
 extern DiagnosticsState g_diag_ui;
-extern float g_dna_pending;
 extern int g_lan_fake_n;
 extern net::Discovery g_disc;
 extern net::Session g_sess;
@@ -601,6 +600,7 @@ void* local_now();
 void* puppet_now(const Remote& r);
 
 // ---- defined in session_glue.cpp ----
+float dna_pending_total();
 const TransferState& transfer_stats();
 void set_share_due_at(double t);
 bool evo_save_test_off();

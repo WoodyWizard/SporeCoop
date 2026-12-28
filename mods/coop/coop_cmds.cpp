@@ -186,7 +186,7 @@ int c_status(void*, int, const char* const*, SkOut* out)
     SAY("host_away=%d (times %u) solo_dna=%.1f solo_stale_totals=%u solo_dropped=%u kept_in_editor=%u\n", (int)g_wstate.host_away,
         g_wstate.host_away_count, g_wstate.solo_dna, g_solo_stale_totals, g_wstate.solo_dropped, g_wstate.away_kept_in_editor); // BUG-1422
     SAY("host elsewhere=%d, its world's messages dropped %u, dna pending %.1f, own-world dna gains %u, welcome world %08X, share retries %u\n",
-        (int)world_gate_elsewhere(), g_wstate.place_dropped, g_dna_pending, g_dna_own,
+        (int)world_gate_elsewhere(), g_wstate.place_dropped, dna_pending_total(), g_dna_own,
         g_sess.welcome_world(), g_transfer.share_retries); // BUG-0130, BUG-0231
     SAY("host save: known %08X (welcome %08X, followed %08X, heard %u), mine %08X, space_other=%d, announced %08X\n", host_save_known(),
         g_sess.welcome_world(), g_wstate.host_save, g_wstate.host_save_heard, g_mode == modes::kSpace ? modes::current_world() : 0,

@@ -66,6 +66,7 @@
 #include "civ_rivals_logic.h"
 #include "creature_rivals_logic.h"
 #include "dna_own.h"
+#include "wire/dna.h"
 #include "find_core.h"
 #include "own_progress_logic.h"
 #include "revive_logic.h"
@@ -1246,6 +1247,7 @@ struct RivalsFactionHdr {
         return spaceallies::get_cities_v2(d, v, ex);
     },
     wire_dec<world_resume::WorldDone>,
+    wire_dec<wire::dna::Total>,
     +[](Reader& r) -> bool { return dna_own::Tail::read(r).has; },
     +[](Reader& r) -> bool { own_progress::Values v; return own_progress::read_values(r, v); },
     +[](Reader& r) -> bool { bool a = false; std::vector<own_progress::Player> p; return own_progress::read_table(r, a, p); },

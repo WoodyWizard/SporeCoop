@@ -56,6 +56,7 @@
 #include "recent_servers.h"
 #include "rejoin_kept.h"
 #include "role_logic.h"
+#include "wire/dna.h"
 
 namespace world {
 void clear_peer_last_share(uint8_t peer);
@@ -936,17 +937,13 @@ static void vote_end()
     vote_session_end();
     puppets_clear_test_holds();
 }
-static dna_own::Tail g_dna_pending_tail;
-static std::vector<dna_ledger::Part> g_dna_pending_parts;
-static int g_dna_pending_pace = 1;
+static wire::dna::Total g_away_total;
+float dna_pending_total() { return g_away_total.total; }
 
 // the core's own session state (DNA, editors, shares' waits, settings, the session report)
 static void core_state_end()
 {
-    g_dna_pending = -1;
-    g_dna_pending_tail = {};
-    g_dna_pending_parts.clear();
-    g_dna_pending_pace = 1;
+    g_away_total = {};
     host_away_session_end();
     g_dna_owed = 0;
     g_dna_owed_world = 0;
@@ -1436,16 +1433,13 @@ static void handle_player_join(const net::PlayerInfo& p)
     handle_world_transfer_on_join(p, r);
 }
 
-struct PendingGuestDna {
+struct PendingGuestDna : wire::dna::Total {
     bool active = false;
     bool queued = false;
     uint32_t gen = 0;
     uint32_t epoch = 0;
     uint32_t world_epoch = 0;
     bool require_host_here = false;
-    float total = 0.f;
-    dna_own::Tail tail{};
-    std::vector<dna_ledger::Part> parts;
 };
 static PendingGuestDna g_guest_dna_pending;
 static uint32_t g_guest_dna_gen = 1;
@@ -1468,9 +1462,8 @@ static void flush_guest_dna_task(void*)
     dna_spend_sample(); // BUG-0466: a spend since the last tick is ours, not undone by this total
     float total = std::max(0.f, req.total + g_dna_spend); // a spend not sent yet stays off
     float before = game::dna(), d = total - before;
-    bool world_ok = !req.tail.world || !g_world || req.tail.world == g_world;
-    bool own = req.tail.own() && world_ok;
-    bool has_bar = req.tail.has && world_ok && std::isfinite(req.tail.bar);
+    bool own = req.target(g_world) == wire::dna::Target::Own;
+    bool has_bar = req.tail.has && req.matches_world(g_world) && std::isfinite(req.tail.bar);
     g_own_heard = own;
     g_own_bar_heard = req.tail.has ? req.tail.bar : NAN;
     if (own && g_dna_bar_set_fix) {
@@ -1511,38 +1504,43 @@ static void flush_guest_dna_task(void*)
     dna_spend_resync();
 }
 
+// Coalesce totals for the same frame, retaining the bounded list of gain notices.
+static void queue_guest_dna(const wire::dna::Total& msg, bool require_host_here)
+{
+    auto& req = g_guest_dna_pending;
+    req.active = true;
+    req.gen = g_guest_dna_gen;
+    req.epoch = game::stage_epoch(modes::kCreature);
+    req.world_epoch = game::world_epoch();
+    req.require_host_here = require_host_here;
+    req.total = msg.total;
+    req.tail = msg.tail;
+    for (const auto& p : msg.parts)
+        if (req.parts.size() < 16)
+            req.parts.push_back(p);
+    g_dna_rx++;
+    if (!H)
+        flush_guest_dna_task(nullptr);
+    else if (!req.queued) {
+        req.queued = true;
+        H->run_outside_frame(flush_guest_dna_task, nullptr);
+    }
+}
+
 static void handle_dna_message(net::Reader& r)
 {
-    float total = r.f32(); // (row 6, elsewhere, is the gate above: kept as g_dna_pending)
-    if (!r.ok() || !std::isfinite(total) || total < 0.f || total > 1e7f)
+    wire::dna::Total msg;
+    if (!msg.read(r))
         return;
-    std::vector<dna_ledger::Part> parts; // the host's causes (an older host sends none)
-    dna_own::Tail tail;                  // WP-D: after the pace byte (an older host sends none)
-    if (r.ok() && r.left() >= 1) {
-        unsigned n = r.u8();
-        for (unsigned i = 0; i < n && r.left() >= 6; i++) {
-            uint8_t c = r.u8(), pl = r.u8();
-            float a = r.f32();
-            if (c >= 1 && c <= 4 && std::isfinite(a) && std::fabs(a) < 100000)
-                parts.push_back({(dna_ledger::Cause)c, pl, a});
-        }
-        // BUG-0510: the host's pace divisor (an older host sends none: the full sum)
-        dna_pace_heard(r.ok() && r.left() >= 1 ? r.u8() : 1);
-        tail = dna_own::Tail::read(r);
-    } else
-        dna_pace_heard(1);
-    if (r.ok()) {
-        // Live MSG_DNA supersedes any older total cached while elsewhere so host_away_tick never overwrites it.
-        g_dna_pending = -1.f;
-        g_dna_pending_tail = {};
-        g_dna_pending_parts.clear();
-        g_dna_pending_pace = 1;
-    }
+    dna_pace_heard(msg.pace);
+    // A live total supersedes any older total cached while elsewhere.
+    g_away_total = {};
+    const auto& parts = msg.parts;
     if (own_progress::active()) { // BUG-1469: our DNA and bar are our own (a host total is the host's)
         g_own_totals_ignored++;
         return;
     }
-    if (r.ok() && g_solo_await > 0) { // BUG-0829 / CC-31
+    if (g_solo_await > 0) { // BUG-0829 / CC-31
         bool paid = false;
         for (auto& p : parts)
             paid = paid || (((p.cause == dna_ledger::Cause::Earned && p.player == g_sess.my_id()) ||
@@ -1553,74 +1551,28 @@ static void handle_dna_message(net::Reader& r)
         else if (!g_wstate.host_away && dna_route::host_total(false, false, game::avatar() != nullptr) == dna_route::Total::Apply) {
             g_solo_stale_totals++;
             LOG("dna: host total %.0f before it added the %.0f DNA earned here while it was away: not applied (BUG-0829)",
-                total, g_solo_await);
+                msg.total, g_solo_await);
             for (auto& p : parts)
                 dna_note(p, g_sess.my_id());
             return;
         }
     }
-    if (r.ok() && dna_route::host_total(false, g_wstate.host_away, game::avatar() != nullptr) == dna_route::Total::Apply) {
-        // Defer dna_set_and_bar / dna_add_raw out of Present() onto run_outside_frame (coalescing latest total).
-        g_guest_dna_pending.active = true;
-        g_guest_dna_pending.gen = g_guest_dna_gen;
-        g_guest_dna_pending.epoch = game::stage_epoch(modes::kCreature);
-        g_guest_dna_pending.world_epoch = game::world_epoch();
-        g_guest_dna_pending.require_host_here = false;
-        g_guest_dna_pending.total = total;
-        g_guest_dna_pending.tail = tail;
-        for (const auto& p : parts) {
-            if (g_guest_dna_pending.parts.size() < 16)
-                g_guest_dna_pending.parts.push_back(p);
-        }
-        g_dna_rx++;
-        if (H) {
-            if (!g_guest_dna_pending.queued) {
-                g_guest_dna_pending.queued = true;
-                H->run_outside_frame(flush_guest_dna_task, nullptr);
-            }
-        } else {
-            flush_guest_dna_task(nullptr);
-        }
-    }
+    if (dna_route::host_total(false, g_wstate.host_away, game::avatar() != nullptr) == dna_route::Total::Apply)
+        queue_guest_dna(msg, false);
 }
 
 void dna_flush_pending_guest()
 {
-    if (g_dna_pending < 0.f)
+    if (g_away_total.total < 0.f)
         return;
-    const float total = g_dna_pending;
-    dna_own::Tail tail = g_dna_pending_tail;
-    std::vector<dna_ledger::Part> parts = std::move(g_dna_pending_parts);
-    const int pace = g_dna_pending_pace;
-    g_dna_pending = -1.f;
-    g_dna_pending_tail = {};
-    g_dna_pending_parts.clear();
-    g_dna_pending_pace = 1;
+    auto msg = std::move(g_away_total);
+    g_away_total = {};
     if (own_progress::active()) {
         g_own_totals_ignored++;
         return;
     }
-    dna_pace_heard(pace);
-    g_guest_dna_pending.active = true;
-    g_guest_dna_pending.gen = g_guest_dna_gen;
-    g_guest_dna_pending.epoch = game::stage_epoch(modes::kCreature);
-    g_guest_dna_pending.world_epoch = game::world_epoch();
-    g_guest_dna_pending.require_host_here = true;
-    g_guest_dna_pending.total = total;
-    g_guest_dna_pending.tail = tail;
-    for (const auto& p : parts) {
-        if (g_guest_dna_pending.parts.size() < 16)
-            g_guest_dna_pending.parts.push_back(p);
-    }
-    g_dna_rx++;
-    if (H) {
-        if (!g_guest_dna_pending.queued) {
-            g_guest_dna_pending.queued = true;
-            H->run_outside_frame(flush_guest_dna_task, nullptr);
-        }
-    } else {
-        flush_guest_dna_task(nullptr);
-    }
+    dna_pace_heard(msg.pace);
+    queue_guest_dna(msg, true);
 }
 
 // BUG-2014: per-player refund budget & cooldown so kDnaAddRefund cannot mint arbitrary 10k DNA repeatedly.
@@ -1942,29 +1894,9 @@ static void handle_custom_message(uint8_t type, uint8_t from, net::Reader& r)
     // The world gate comes first, before every route: a guest elsewhere drops HostWorld and unknown types.
     if (from == 0 && gate_drops(type)) {
         if (type == net::MSG_DNA) {
-            float total = r.f32();
-            if (r.ok() && std::isfinite(total) && total >= 0.f && total <= 1e7f) {
-                std::vector<dna_ledger::Part> parts;
-                int pace = 1;
-                dna_own::Tail tail;
-                if (r.ok() && r.left() >= 1) {
-                    unsigned n = r.u8();
-                    for (unsigned i = 0; i < n && r.left() >= 6; i++) {
-                        uint8_t c = r.u8(), pl = r.u8();
-                        float a = r.f32();
-                        if (c >= 1 && c <= 4 && std::isfinite(a) && std::fabs(a) < 100000)
-                            parts.push_back({(dna_ledger::Cause)c, pl, a});
-                    }
-                    pace = r.ok() && r.left() >= 1 ? (int)r.u8() : 1;
-                    tail = dna_own::Tail::read(r);
-                }
-                if (r.ok()) {
-                    g_dna_pending = total;
-                    g_dna_pending_tail = tail;
-                    g_dna_pending_parts = std::move(parts);
-                    g_dna_pending_pace = pace;
-                }
-            }
+            wire::dna::Total msg;
+            if (msg.read(r))
+                g_away_total = std::move(msg);
         }
         g_wstate.place_dropped++;
         return;

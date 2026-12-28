@@ -4,6 +4,7 @@
 #include <cstdio>
 
 #include "dna_ledger.h"
+#include "wire/dna.h"
 #include "dna_own.h"
 #include "dna_pace.h"
 #define GAME_PURE_HELPERS_ONLY
@@ -132,6 +133,15 @@ static void tail()
     t.bar = 640;
     t.world = 0x99;
     t.write(w);
+    net::Writer live;
+    wire::dna::write(live, 88, {}, 2, t);
+    CHECK(live.data == w.data);
+    const std::vector<uint8_t> golden = {0, 0, 0xb0, 0x42, 0, 2, 1, 0, 0, 0x20, 0x44, 0x99, 0, 0, 0};
+    CHECK(live.data == golden);
+    wire::dna::Total total;
+    net::Reader current(live.data.data(), live.size());
+    CHECK(total.read(current) && total.target(0x99) == wire::dna::Target::Own);
+    CHECK(total.total == 88 && total.pace == 2 && total.tail.bar == 640);
     {   // a 0.7.15 guest reads total, causes, pace and stops: the tail does not disturb it
         net::Reader r(w.data.data(), w.data.size());
         float total = r.f32();
