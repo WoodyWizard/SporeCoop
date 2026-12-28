@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <limits>
 #include <vector>
 
@@ -21,6 +22,53 @@ static int g_pass = 0, g_fail = 0;
             printf("FAIL [%s:%d]: %s\n", __FILE__, __LINE__, msg); \
         }                                                          \
     } while (0)
+
+static void test_cancelled_exact_restore()
+{
+    using namespace cell_rivals_logic;
+    GuestRestore restore;
+    std::vector<std::function<void()>> queue;
+    int food = 600, parts = 7, finishes = 0;
+    bool live = true;
+    auto request = [&](bool need_food) {
+        restore.request(42, need_food,
+                        [&](auto step) { queue.push_back(step); },
+                        [&] {
+                            if (!live)
+                                return false;
+                            food = 150;
+                            return true;
+                        },
+                        [&] {
+                            parts = 3;
+                            ++finishes;
+                        });
+    };
+    request(true);
+    queue.clear(); // An editor entry or warm resume discards the Cell step.
+    CHECK(!restore.applied(42) && food == 600 && parts == 7 && !finishes,
+          "cancelled food step cannot latch or partially restore inherited progress");
+    request(true);
+    live = false;
+    for (auto& step : queue)
+        step();
+    queue.clear();
+    CHECK(!restore.applied(42) && !finishes, "missing avatar at execution keeps exact restore retryable");
+    live = true;
+    request(true);
+    request(true);
+    for (auto& step : queue)
+        step();
+    queue.clear();
+    CHECK(restore.applied(42) && food == 150 && parts == 3 && finishes == 1,
+          "host retry restores food and parts exactly once");
+    food += 5;
+    request(true);
+    CHECK(queue.empty() && food == 155 && finishes == 1, "late retry preserves the next meal");
+    restore = {};
+    request(false);
+    CHECK(queue.empty() && restore.applied(42) && finishes == 2, "parts-only restore completes immediately");
+}
 
 static void test_reward_dispatch()
 {
@@ -1175,6 +1223,7 @@ int main()
     test_progress_and_parts();
     test_carryover_receipt();
     test_reward_dispatch();
+    test_cancelled_exact_restore();
     test_policy_gates();
     test_mixed_campaign();
     test_war_pvp_routing();

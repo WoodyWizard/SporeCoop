@@ -131,7 +131,7 @@ static uintptr_t a_CollectClearNew = 0;      // EP1 0x005942E0: cCollectableItem
 static uint32_t g_unlock_queue = 0;
 static uint32_t g_relock_queue = 0;          // Pass 2C #7: Host-only parts to re-lock on exact rejoin restore
 static bool g_unlock_scheduled = false;
-static uint32_t g_exact_restore_applied_world = 0;
+static cell_rivals_logic::GuestRestore g_exact_restore;
 static cell_rivals_logic::DraftReward g_reward;
 static cell_rivals_logic::DraftPayoutLedger g_payout_ledger;
 // Pass 2C #8: Persist per-player final Cell parts_mask & leftover Cell DNA across Cell -> Creature.
@@ -204,7 +204,7 @@ static void rivals_reset_world(bool clear_payouts)
     g_unlock_queue = 0;
     g_relock_queue = 0;
     g_unlock_scheduled = false;
-    g_exact_restore_applied_world = 0;
+    g_exact_restore = {};
     g_overscaled_puppets_mask = 0;
     g_last_war_hint_at = 0.0;
     g_last_scale_hint_at = 0.0;
@@ -1193,6 +1193,36 @@ static void schedule_food_rollbacks()
     });
 }
 
+static void finish_exact_restore(const cell_rivals_logic::RestoreProgressMsg& rm,
+                                 const cell_rivals_logic::ProgressMsg& cur, bool restored)
+{
+    using namespace cell_rivals_logic;
+    const uint16_t target_mask = (uint16_t)(rm.parts_mask & kValidPartsMask);
+    const uint16_t cur_mask = (uint16_t)(cur.parts_mask & kValidPartsMask);
+    const uint16_t missing = (uint16_t)(target_mask & ~cur_mask);
+    const uint16_t extra = (uint16_t)(cur_mask & ~target_mask);
+    for (int idx = 0; idx < kCellParts; idx++) {
+        if (extra & (uint16_t)(1u << idx)) {
+            queue_local_part_relock(idx);
+            restored = true;
+        }
+        if (missing & (uint16_t)(1u << idx)) {
+            queue_local_part_unlock(idx);
+            restored = true;
+        }
+    }
+    if (restored) {
+        g_sent_prog_once = false;
+        g_rv.rejoin_restores_applied++;
+        H->log(M, SK_INFO,
+               "cell_rivals: exact rejoin restore applied: food %d -> %d, parts 0x%04X -> 0x%04X (Pass 2C #7)",
+               (int)cur.food, (int)rm.food, (unsigned)cur_mask, (unsigned)target_mask);
+        char nb[128];
+        snprintf(nb, sizeof nb, "Cell Rivals progress restored (%d/1000)", (int)rm.food);
+        coop_core::feed(nb);
+    }
+}
+
 // ---- MSG_RIVALS_FACTION (81) Stage::Cell message handler ----
 static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
 {
@@ -1753,44 +1783,18 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
             return;
         bool restored = false;
         if (exact_restore) {
-            // Pass 2C #7: apply exact rejoin restore at most once per loaded world (can lower food and re-lock parts).
-            if (cur_world != 0 && g_exact_restore_applied_world == cur_world)
-                return;
             int cur_sp = 0;
-            bool have_sp = spent_dna(cur_sp);
+            const bool have_sp = spent_dna(cur_sp);
             const bool need_food = exact_restore_needs_food(rm, cur, rm_spent, have_sp, cur_sp);
-            const bool food_ok = !need_food || set_food_and_spent(rm.food, rm_spent, rm.plant);
-            // Do not latch cur_world or queue part unlocks/relocks if set_food_and_spent() failed on a transient
-            // `!avatar()` spawn/respawn frame, so Host's next retry applies cleanly once avatar() is live.
-            if (!should_latch_exact_restore_world(need_food, food_ok))
+            if (need_food && !avatar())
                 return;
-            if (need_food)
-                restored = true;
-            g_exact_restore_applied_world = cur_world;
-            const uint16_t target_mask = (uint16_t)(rm.parts_mask & kValidPartsMask);
-            const uint16_t cur_mask = (uint16_t)(cur.parts_mask & kValidPartsMask);
-            const uint16_t missing = (uint16_t)(target_mask & ~cur_mask);
-            const uint16_t extra = (uint16_t)(cur_mask & ~target_mask);
-            for (int idx = 0; idx < kCellParts; idx++) {
-                if (extra & (uint16_t)(1u << idx)) {
-                    queue_local_part_relock(idx);
-                    restored = true;
-                }
-                if (missing & (uint16_t)(1u << idx)) {
-                    queue_local_part_unlock(idx);
-                    restored = true;
-                }
-            }
-            if (restored) {
-                g_sent_prog_once = false;
-                g_rv.rejoin_restores_applied++;
-                H->log(M, SK_INFO,
-                       "cell_rivals: exact rejoin restore applied: food %d -> %d, parts 0x%04X -> 0x%04X (Pass 2C #7)",
-                       (int)cur.food, (int)rm.food, (unsigned)cur_mask, (unsigned)target_mask);
-                char nb[128];
-                snprintf(nb, sizeof nb, "Cell Rivals progress restored (%d/1000)", (int)rm.food);
-                coop_core::feed(nb);
-            }
+            g_exact_restore.request(
+                cur_world, need_food, food_in_step,
+                [rm, rm_spent, cur_world] {
+                    return is_guest() && rivals_active() && cur_world == world_id::tracker().cur.serial &&
+                           apply_food_in_step(rm.food, rm_spent, rm.plant);
+                },
+                [rm, cur, need_food] { finish_exact_restore(rm, cur, need_food); });
             return;
         }
         if (r.left()) {

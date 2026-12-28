@@ -1307,12 +1307,40 @@ inline bool exact_restore_needs_food(const RestoreProgressMsg& rm, const Progres
     return false;
 }
 
-// Pass 2C #7: Only latch g_exact_restore_applied_world once food/diet/spent apply actually succeeded
+// Pass 2C #7: Only latch the guest world once food/diet/spent apply actually succeeded
 // (or was unneeded), so a transient `!avatar()` spawn/respawn frame leaves retries unlatched.
 inline bool should_latch_exact_restore_world(bool need_food, bool food_applied)
 {
     return !need_food || food_applied;
 }
+
+struct GuestRestore {
+    uint32_t applied_world = 0;
+
+    bool applied(uint32_t world) const { return world && applied_world == world; }
+
+    template<class Enqueue, class Food, class Finish>
+    void request(uint32_t world, bool need_food, Enqueue enqueue, Food food, Finish finish)
+    {
+        if (applied(world))
+            return;
+        // The food queue can be cleared on editor entry or warm resume. A cancelled step
+        // must leave the world unlatched so the host's next restore can still run.
+        auto commit = [this, world, need_food, food, finish] {
+            if (applied(world))
+                return;
+            const bool food_applied = need_food && food();
+            if (!should_latch_exact_restore_world(need_food, food_applied))
+                return;
+            applied_world = world;
+            finish();
+        };
+        if (need_food)
+            enqueue(commit);
+        else
+            commit();
+    }
+};
 
 // Pass 2C #8: Retail EP1 0x01483DD8 (Cell part slot) paired 1-to-1 with 0x01485FE8 (TranslateCellToCreature
 // 0x00E83910 gVerbTable Creature twin instance IDs, group 0x40626000).
