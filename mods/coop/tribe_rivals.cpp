@@ -3205,12 +3205,8 @@ static std::string host_apply_gift(uint8_t from, uint8_t to, GiftKind kind, int3
         }
     }
     g_gifts_done++;
-    if (tribe::C.notice && S) {
-        std::string msg = S->name_of(from) + " gifted " +
-                          (kind == GiftKind::Food ? std::to_string(value) + " food" : std::string(tribe_tool_name(value))) +
-                          " to " + S->name_of(to);
-        tribe::C.notice(msg);
-    }
+    if (tribe::C.notice && S)
+        tribe::C.notice(gift_notice(S->name_of(from), S->name_of(to), kind, value));
     return "";
 }
 
@@ -5240,15 +5236,9 @@ static void host_wipe_recovery_tick(double now)
                 H->log(M, SK_INFO,
                        "tribe_rivals: player %u tribe %p wiped (0 live members, pvp=%d); respawn in %.1fs, PvP shield %.0fs (BUG-1571/GD-10)",
                        (unsigned)p, pt, (int)dec.pvp_wipe, g_wipe_respawn_delay, dec.immune_remaining);
-            if (tribe::C.notice) {
-                if (dec.immune_remaining > 0.0)
-                    tribe::C.notice(pl.name + i18n::tr("'s tribe was wiped out! Respawning in ") +
-                                    std::to_string((int)std::round(g_wipe_respawn_delay)) + "s (" +
-                                    fmt_mmss(dec.immune_remaining) + ").");
-                else
-                    tribe::C.notice(pl.name + i18n::tr("'s tribe was wiped out! Respawning in ") +
-                                    std::to_string((int)std::round(g_wipe_respawn_delay)) + "s.");
-            }
+            if (tribe::C.notice)
+                tribe::C.notice(wipe_notice(pl.name, (int)std::round(g_wipe_respawn_delay),
+                                            dec.immune_remaining > 0.0 ? fmt_mmss(dec.immune_remaining) : ""));
         }
         if (dec.do_respawn) {
             // GD-10 (BUG-1811): Only reset cTribe's chieftain knockout timer (+0x2C8) on genuine PvP wipes;

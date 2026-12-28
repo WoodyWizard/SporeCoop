@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "i18n.h"
 #include "net/buffer.h"
 #include "rivals_logic.h"
 
@@ -1186,6 +1187,21 @@ inline const char* tribe_tool_name(int kind)
     case 9: return "Healing Rods";
     default: return "Tribe Tool";
     }
+}
+
+inline std::string gift_notice(const std::string& from, const std::string& to, GiftKind kind, int value)
+{
+    std::string item = kind == GiftKind::Food ? std::to_string(value) + " " + i18n::tr("food")
+                                              : i18n::tr(tribe_tool_name(value));
+    char msg[256];
+    std::snprintf(msg, sizeof msg, i18n::tr("%s gifted %s to %s"), from.c_str(), item.c_str(), to.c_str());
+    return msg;
+}
+
+inline std::string wipe_notice(const std::string& name, int delay, const std::string& shield)
+{
+    return name + i18n::tr("'s tribe was wiped out! Respawning in ") +
+           std::to_string(delay) + i18n::tr("s") + (shield.empty() ? "." : " (" + shield + ").");
 }
 
 inline std::vector<rivals::Draft::Item> build_tribe_draft_items(uint32_t winner_tools_mask)

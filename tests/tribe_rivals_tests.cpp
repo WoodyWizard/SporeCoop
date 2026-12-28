@@ -1109,6 +1109,14 @@ static void test_wp_d3_softlock_slot_reuse_away_baby_and_wire_bounds()
 
 int main()
 {
+    i18n::set_lang(i18n::Lang::Ru);
+    CHECK(gift_notice("A", "B", GiftKind::Food, 25) == "A подарил(а) 25 еды игроку B");
+    CHECK(gift_notice("A", "B", GiftKind::Tool, 2) == "A подарил(а) каменные топоры игроку B");
+    CHECK(wipe_notice("A", 15, "2:00").ends_with("15с (2:00)."));
+    CHECK(wipe_notice("A", 15, "").ends_with("15с."));
+    i18n::set_lang(i18n::Lang::En);
+    CHECK(gift_notice("A", "B", GiftKind::Food, 25) == "A gifted 25 food to B");
+    CHECK(wipe_notice("A", 15, "2:00").ends_with("15s (2:00)."));
     test_pick_rival_tribe();
     test_npc_relations_and_influence();
     test_stage_end_condition();
