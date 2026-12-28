@@ -12,6 +12,7 @@
 #include "civ_wallet_logic.h"
 #include "net/interp.h"
 #include "net/shared_ledger.h"
+#include "player_store.h"
 #include "ship_editor_logic.h"
 
 static int g_fail = 0;
@@ -1466,6 +1467,226 @@ int main()
             // Spending after adopt works normally
             CHECK(active_led.report(2, 22000.0));
             CHECK(active_led.value() == 22000.0);
+        }
+
+        // BUG-2120 / TCV-01: serialized Civ guest wallet across editor visits, return ticks, saves, and reconnect
+        {
+            using namespace civwallet;
+            auto save_and_reload = [](const std::string& world, const std::string& key, const std::string& name,
+                                      double val, int64_t ts) -> int32_t {
+                pstore::Store s;
+                s.reset(world);
+                pstore::Out o;
+                o.i32((int32_t)std::lround(clamp_money(val)));
+                s.put(key, name, pstore::kRecCivWallet, kRecVer, o.d, ts);
+                pstore::Store loaded;
+                if (loaded.parse(s.text(), world) != pstore::Parsed::Ok)
+                    return -1;
+                const pstore::Record* rec = loaded.get(key, pstore::kRecCivWallet);
+                if (!rec || !stored_ok(rec->ver, rec->data.size()))
+                    return -1;
+                return pstore::In(rec->data).i32();
+            };
+
+            const std::string from_key = "s:0000000000000011";
+            const std::string to_key = "s:0000000000000022";
+            const std::string world = "game1/world.spo";
+
+            // Core BUG-2120 reproducer across 4 editor/return variants:
+            //   variant 0: editor with missing player civ (!has_civ), K_SET(2,23500) + K_ADD(3,100) while in editor
+            //   variant 1: editor with non-null player civ (has_civ=true, mode!=kCiv), must NOT mutate civ in editor!
+            //   variant 2: K_SET(2,23500) in editor, then return to kCiv and K_ADD(3,100) arrives before return tick
+            //   variant 3: no credit control (only K_SET(2,23500) in editor) -> 23500
+            for (int variant = 0; variant < 4; ++variant) {
+                std::map<std::string, double> kept = {{from_key, 23500.0}, {to_key, 2500.0}};
+                std::map<std::string, std::string> names = {{from_key, "Peer"}, {to_key, "Peer"}};
+                Ledger host_led;
+                host_led.set(1, 2500.0);
+
+                GuestWallet gw;
+                gw.sync_world(7, false);
+                gw.note_ask_sent();
+                double guest_civ_money = 0.0;
+                auto init = gw.on_set(7, false, 1, 2500.0, true, true);
+                CHECK(init.status == GuestWallet::Status::Applied && init.balance == 2500.0);
+                guest_civ_money = init.balance;
+                CHECK(gw.applied_seq == 1 && gw.accepted_seq == 1);
+
+                // Host adopts 23500 at seq 2
+                auto ar = adopt_kept(kept, names, from_key, to_key);
+                CHECK(ar.moved && ar.value == 23500.0);
+                apply_adopt_to_ledger(host_led, 2, ar.value);
+                // Stale seq 1 report must be rejected by host ledger
+                CHECK(!host_led.report(1, 2500.0));
+
+                const bool editor_has_civ = (variant == 1);
+                // Guest is in Editor when K_SET(2, 23500) arrives
+                auto s2 = gw.on_set(7, false, 2, 23500.0, false, editor_has_civ);
+                CHECK(s2.status == GuestWallet::Status::Deferred);
+                CHECK(guest_civ_money == 2500.0); // never mutated in editor
+                CHECK(gw.accepted_seq == 2 && gw.applied_seq == 1);
+
+                if (variant != 3) {
+                    host_led.op(3, 100.0);
+                    if (variant == 2) {
+                        // Returned to kCiv, K_ADD arrives in frame_receive before tick()
+                        auto a3 = gw.on_add(7, false, 3, 100.0, true, true, guest_civ_money);
+                        CHECK(a3.status == GuestWallet::Status::Applied && a3.sets_applied == 1 && a3.adds_applied == 1);
+                        guest_civ_money = a3.balance;
+                    } else {
+                        // Still in Editor when K_ADD(3, 100) arrives (even if civ pointer is non-null!)
+                        auto a3 = gw.on_add(7, false, 3, 100.0, false, editor_has_civ, guest_civ_money);
+                        CHECK(a3.status == GuestWallet::Status::Deferred);
+                        CHECK(guest_civ_money == 2500.0); // still untouched in editor
+                        CHECK(gw.accepted_seq == 3 && gw.applied_seq == 1);
+                    }
+                }
+
+                // Return to live kCiv: flush pending ops before K_REPORT
+                auto fl = gw.flush(true, true, guest_civ_money);
+                if (fl.status == GuestWallet::Status::Applied)
+                    guest_civ_money = fl.balance;
+
+                const double want = (variant == 3) ? 23500.0 : 23600.0;
+                const uint32_t want_seq = (variant == 3) ? 2u : 3u;
+                CHECK(guest_civ_money == want);
+                CHECK(gw.can_report() && gw.applied_seq == want_seq && gw.accepted_seq == want_seq);
+
+                // Emit K_REPORT -> host ledger must accept with zero fictitious spend
+                const double expected = host_led.predicted(gw.applied_seq);
+                CHECK(host_led.report(gw.applied_seq, guest_civ_money));
+                CHECK(std::fabs(expected - host_led.reported) < 0.5);
+                CHECK(host_led.value() == want);
+
+                // Two consecutive store saves and reloads must retain the exact balance
+                kept[to_key] = host_led.value();
+                int32_t saved1 = save_and_reload(world, to_key, "Peer", kept[to_key], 200);
+                int32_t saved2 = save_and_reload(world, to_key, "Peer", (double)saved1, 300);
+                CHECK(saved1 == (int32_t)want && saved2 == (int32_t)want);
+
+                // Reconnect: guest resets session, asks host, receives kept balance from store
+                gw.reset();
+                gw.sync_world(8, false);
+                gw.note_ask_sent();
+                host_led.set(4, (double)saved2);
+                auto rec = gw.on_set(8, false, 4, (double)saved2, true, true);
+                CHECK(rec.status == GuestWallet::Status::Applied && rec.balance == want && gw.applied_seq == 4);
+            }
+
+            // Two credits in editor (+100 then +50) -> 23650
+            {
+                GuestWallet gw;
+                gw.sync_world(7, false);
+                gw.note_ask_sent();
+                CHECK(gw.on_set(7, false, 1, 2500.0, true, true).balance == 2500.0);
+                CHECK(gw.on_set(7, false, 2, 23500.0, false, false).status == GuestWallet::Status::Deferred);
+                CHECK(gw.on_add(7, false, 3, 100.0, false, false, 2500.0).status == GuestWallet::Status::Deferred);
+                CHECK(gw.on_add(7, false, 4, 50.0, false, false, 2500.0).status == GuestWallet::Status::Deferred);
+                auto fl = gw.flush(true, true, 2500.0);
+                CHECK(fl.status == GuestWallet::Status::Applied && fl.balance == 23650.0 && fl.sets_applied == 1 &&
+                      fl.adds_applied == 2 && gw.applied_seq == 4);
+            }
+
+            // Later K_SET replaces pending base and older pending ops
+            {
+                GuestWallet gw;
+                gw.sync_world(7, false);
+                gw.note_ask_sent();
+                CHECK(gw.on_set(7, false, 1, 2500.0, true, true).balance == 2500.0);
+                CHECK(gw.on_set(7, false, 2, 23500.0, false, true).status == GuestWallet::Status::Deferred);
+                CHECK(gw.on_add(7, false, 3, 100.0, false, true, 2500.0).status == GuestWallet::Status::Deferred);
+                CHECK(gw.on_set(7, false, 5, 40000.0, false, true).status == GuestWallet::Status::Deferred);
+                CHECK(gw.on_add(7, false, 8, 250.0, false, true, 2500.0).status == GuestWallet::Status::Deferred); // seq gap legal
+                auto fl = gw.flush(true, true, 2500.0);
+                CHECK(fl.status == GuestWallet::Status::Applied && fl.balance == 40250.0 && fl.sets_applied == 1 &&
+                      fl.adds_applied == 1 && gw.applied_seq == 8);
+            }
+
+            // Local spending preserved when only deltas arrive while in editor/planner
+            {
+                GuestWallet gw;
+                gw.sync_world(7, false);
+                gw.note_ask_sent();
+                CHECK(gw.on_set(7, false, 1, 2500.0, true, true).balance == 2500.0);
+                CHECK(gw.on_add(7, false, 2, 100.0, false, true, 2500.0).status == GuestWallet::Status::Deferred);
+                CHECK(gw.on_add(7, false, 3, 50.0, false, true, 2500.0).status == GuestWallet::Status::Deferred);
+                // Guest spent 500 locally in City Planner (2500 -> 2000)
+                auto fl = gw.flush(true, true, 2000.0);
+                CHECK(fl.status == GuestWallet::Status::Applied && fl.balance == 2150.0 && fl.sets_applied == 0 &&
+                      fl.adds_applied == 2 && gw.applied_seq == 3);
+            }
+
+            // Cap and float rounding match Ledger::predicted step-by-step
+            {
+                Ledger led;
+                led.set(1, 99999992.0);
+                led.op(2, 20.0);
+                led.op(3, -16.0);
+                GuestWallet gw;
+                gw.sync_world(7, false);
+                gw.note_ask_sent();
+                CHECK(gw.on_set(7, false, 1, 99999992.0, false, false).status == GuestWallet::Status::Deferred);
+                CHECK(gw.on_add(7, false, 2, 20.0, false, false, 0.0).status == GuestWallet::Status::Deferred);
+                CHECK(gw.on_add(7, false, 3, -16.0, false, false, 0.0).status == GuestWallet::Status::Deferred);
+                auto fl = gw.flush(true, true, 0.0);
+                CHECK(fl.status == GuestWallet::Status::Applied && fl.balance == 99999984.0);
+                CHECK(led.report(gw.applied_seq, fl.balance) && led.value() == 99999984.0);
+
+                led.set(4, 70000000.0);
+                led.op(5, 5.0);
+                led.op(6, 5.0);
+                CHECK(gw.on_set(7, false, 4, 70000000.0, false, false).status == GuestWallet::Status::Deferred);
+                CHECK(gw.on_add(7, false, 5, 5.0, false, false, 0.0).status == GuestWallet::Status::Deferred);
+                CHECK(gw.on_add(7, false, 6, 5.0, false, false, 0.0).status == GuestWallet::Status::Deferred);
+                auto fl2 = gw.flush(true, true, 0.0);
+                CHECK(fl2.status == GuestWallet::Status::Applied && fl2.balance == 70000016.0);
+                CHECK(led.report(gw.applied_seq, fl2.balance) && led.value() == 70000016.0);
+            }
+
+            // Duplicates, stale seqs, negative/NaN SET, and old-world input are rejected
+            {
+                GuestWallet gw;
+                gw.sync_world(7, false);
+                // Before K_ASK is sent for epoch 7, unsolicited K_SET / K_ADD are ignored
+                CHECK(gw.on_set(7, false, 1, 2500.0, true, true).status == GuestWallet::Status::Ignored);
+                gw.note_ask_sent();
+                CHECK(gw.on_set(7, false, 0, 2500.0, true, true).status == GuestWallet::Status::Ignored);
+                CHECK(gw.on_set(7, false, 1, -10.0, true, true).status == GuestWallet::Status::Ignored);
+                CHECK(gw.on_set(7, false, 1, 2500.0, true, true).status == GuestWallet::Status::Applied);
+                // Duplicate and stale seqs ignored
+                CHECK(gw.on_set(7, false, 1, 9999.0, true, true).status == GuestWallet::Status::Ignored);
+                CHECK(gw.on_add(7, false, 1, 500.0, true, true, 2500.0).status == GuestWallet::Status::Ignored);
+                // World epoch change rejects old-world packet arriving before new K_ASK
+                CHECK(gw.on_add(8, false, 2, 100.0, true, true, 2500.0).status == GuestWallet::Status::Ignored);
+                CHECK(!gw.have && !gw.asked && gw.world_epoch == 8);
+                CHECK(gw.on_set(8, false, 2, 9999.0, true, true).status == GuestWallet::Status::Ignored);
+                gw.note_ask_sent();
+                CHECK(gw.on_set(8, false, 1, 1200.0, true, true).balance == 1200.0);
+            }
+
+            // Bounded buffered work: overflow requests authoritative resync and ignores stale pre-resync ops
+            {
+                GuestWallet gw;
+                gw.sync_world(7, false);
+                gw.note_ask_sent();
+                CHECK(gw.on_set(7, false, 1, 2500.0, true, true).balance == 2500.0);
+                uint32_t seq = 2;
+                for (size_t i = 0; i < GuestWallet::kMaxPendingOps; ++i, ++seq) {
+                    auto r = gw.on_add(7, false, seq, 10.0, false, false, 2500.0);
+                    CHECK(r.status == GuestWallet::Status::Deferred);
+                }
+                auto ov = gw.on_add(7, false, seq, 10.0, false, false, 2500.0);
+                CHECK(ov.status == GuestWallet::Status::Overflow && !gw.have && gw.need_resync && !gw.has_pending());
+                // Subsequent pre-resync K_ADD and stale K_SET are ignored
+                CHECK(gw.on_add(7, false, seq + 1, 10.0, true, true, 2500.0).status == GuestWallet::Status::Ignored);
+                CHECK(gw.on_set(7, false, seq, 1.0, true, true).status == GuestWallet::Status::Ignored);
+                // Resync K_ASK sent and host replies with authoritative K_SET at higher seq
+                gw.note_ask_sent();
+                CHECK(!gw.need_resync);
+                auto resync = gw.on_set(7, false, seq + 2, 8888.0, true, true);
+                CHECK(resync.status == GuestWallet::Status::Applied && resync.balance == 8888.0 && gw.have &&
+                      gw.applied_seq == seq + 2);
+            }
         }
     }
     printf(g_fail ? "civ_tests: %d FAILED\n" : "civ_tests: all passed\n", g_fail);

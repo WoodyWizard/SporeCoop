@@ -6,6 +6,7 @@
 
 #include "civ_logic.h"
 #include "civ_rivals_logic.h"
+#include "swap_ledger.h"
 
 using namespace civ_rivals_logic;
 
@@ -1564,6 +1565,78 @@ static void test_pass3_civ_and_rivals_fixes()
     }
 }
 
+static void test_pass4_ver_game_01_swap_ledger_borrow_unwind()
+{
+    // VER-GAME-01: SwToolsBorrow registers a swap_ledger undo entry that removes its pointer from
+    // active borrows on SEH unwind without dereferencing the unwound stack frame, and closes cleanly on normal exit.
+    struct FakeBorrow {
+        uint32_t tools[3] = {1, 2, 3};
+        uint32_t timers[3] = {4, 5, 6};
+    };
+    static std::vector<void*> active_borrows;
+    active_borrows.clear();
+    auto undo_reg = [](void* p, uintptr_t) {
+        auto it = std::find(active_borrows.begin(), active_borrows.end(), p);
+        if (it != active_borrows.end())
+            active_borrows.erase(it);
+    };
+    auto undo_u32 = [](void* p, uintptr_t v) { *(uint32_t*)p = (uint32_t)v; };
+
+    swapledger::Ledger<32> ledger;
+    uint32_t civ_tools[3] = {10, 11, 12};
+    uint32_t civ_timers[3] = {20, 21, 22};
+
+    // Case 1: SEH unwind skips ~SwToolsBorrow -> ledger.tick() restores tools, timers, and removes pointer.
+    {
+        FakeBorrow guard;
+        size_t mark = ledger.open(undo_u32, &civ_tools[0], 10, "tools[0]");
+        ledger.open(undo_u32, &civ_tools[1], 11, "tools[1]");
+        ledger.open(undo_u32, &civ_tools[2], 12, "tools[2]");
+        civ_tools[0] = 99;
+        size_t mark_timers = ledger.open(undo_u32, &civ_timers[0], 20, "timers[0]");
+        ledger.open(undo_u32, &civ_timers[1], 21, "timers[1]");
+        ledger.open(undo_u32, &civ_timers[2], 22, "timers[2]");
+        civ_timers[0] = 88;
+        active_borrows.push_back(&guard);
+        ledger.open(undo_reg, &guard, 0, "borrow reg");
+        (void)mark;
+        (void)mark_timers;
+        // Simulate SEH unwind: guard goes out of scope WITHOUT calling close() or erasing active_borrows.
+    }
+    assert(active_borrows.size() == 1);
+    unsigned undone = ledger.tick();
+    assert(undone == 7);
+    assert(active_borrows.empty());
+    assert(civ_tools[0] == 10 && civ_timers[0] == 20);
+
+    // Case 2: Normal return closes 4 entries at mark_timers + 3 at mark (tools+timers), and 4 entries when only one active.
+    for (int mode = 0; mode < 3; ++mode) {
+        const bool do_tools = (mode == 0 || mode == 2);
+        const bool do_timers = (mode == 1 || mode == 2);
+        FakeBorrow guard;
+        size_t mark = 0, mark_timers = 0;
+        if (do_tools) {
+            mark = ledger.open(undo_u32, &civ_tools[0], 10, "tools[0]");
+            ledger.open(undo_u32, &civ_tools[1], 11, "tools[1]");
+            ledger.open(undo_u32, &civ_tools[2], 12, "tools[2]");
+        }
+        if (do_timers) {
+            mark_timers = ledger.open(undo_u32, &civ_timers[0], 20, "timers[0]");
+            ledger.open(undo_u32, &civ_timers[1], 21, "timers[1]");
+            ledger.open(undo_u32, &civ_timers[2], 22, "timers[2]");
+        }
+        active_borrows.push_back(&guard);
+        ledger.open(undo_reg, &guard, 0, "borrow reg");
+        // Normal dtor cleanup
+        active_borrows.erase(std::find(active_borrows.begin(), active_borrows.end(), &guard));
+        if (do_timers)
+            ledger.close(mark_timers, 4);
+        if (do_tools)
+            ledger.close(mark, do_timers ? 3 : 4);
+        assert(ledger.n == 0 && active_borrows.empty());
+    }
+}
+
 int main()
 {
     test_base_distance_selection();
@@ -1592,6 +1665,7 @@ int main()
     test_p0_15_holomessiah_wave_and_capture_guard();
     test_pass2_civ_and_rivals_fixes();
     test_pass3_civ_and_rivals_fixes();
+    test_pass4_ver_game_01_swap_ledger_borrow_unwind();
     printf("civ_rivals_tests: all passed\n");
     return 0;
 }

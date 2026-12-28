@@ -57,12 +57,8 @@ static uint32_t g_host_epoch;                        // game::stage_epoch(kCiv) 
 static bool g_merge_due;                             // the store has wallets and the setting is off: back to the host
 static bool g_end_due;                               // Space: the store's wallets end
 // ---- the guest ----
-static bool g_have;           // the host's K_SET arrived for this Civ world
-static uint32_t g_applied;    // the last host operation applied
-static uint32_t g_asked_epoch; // game::stage_epoch(kCiv) of the wallet asked for / given
+static civwallet::GuestWallet g_guest; // BUG-2120: serialized guest wallet apply state machine
 static double g_last_report = -1e9, g_last_ask = -1e9;
-static std::vector<double> g_pending; // BUG-1899: preserve the order of changes during a missing player civilization
-static civwallet::PendingSet g_pending_set; // deferred authoritative K_SET arriving while guest is in an Editor
 // ---- counters (coop.wallet) ----
 static struct {
     uint32_t asks, asks_early, asks_refused, sets, adds, reports, reports_bad, charges, refunds, newcomers, kept_back,
@@ -178,7 +174,7 @@ bool can_transfer_ui()
         return false;
     if (host())
         return !g_guests.empty();
-    return guest_runs() && g_have;
+    return guest_runs() && g_guest.have;
 }
 
 static bool host_apply_transfer(uint8_t from, uint8_t to, double amount, std::string* err)
@@ -245,7 +241,7 @@ bool transfer(uint8_t to, double amount, std::string* err)
     }
     if (host())
         return host_apply_transfer(C.sess->my_id(), to, amount, err);
-    if (!guest_runs() || !g_have) {
+    if (!guest_runs() || !g_guest.have) {
         if (err)
             *err = i18n::tr("Wallet not ready yet");
         return false;
@@ -670,6 +666,20 @@ static void host_ask(uint8_t from)
     H->log(M, SK_INFO, "civ wallet: player %u gets its own money %.0f (%s)", from, v, how);
 }
 
+static void apply_guest_outcome(void* civ, const civwallet::GuestWallet::Outcome& out)
+{
+    if (out.status != civwallet::GuestWallet::Status::Applied || !civ)
+        return;
+    set_money(civ, out.balance);
+    g_n.sets += out.sets_applied;
+    g_n.adds += out.adds_applied;
+    if (out.show_feed && C.feed) {
+        char b[128];
+        snprintf(b, sizeof b, "Your own money: %.0f (the host's setting: every player has its own money)", out.balance);
+        C.feed(b);
+    }
+}
+
 void on_message(uint8_t from, net::Reader& r)
 {
     if (!C.sess)
@@ -716,42 +726,21 @@ void on_message(uint8_t from, net::Reader& r)
         return;
     uint32_t seq = r.u32();
     double v = r.f64();
-    void* civ = civ::player_civ();
-    if (!r.ok() || !civwallet::amount_ok(v) || own_world::elsewhere())
+    if (!r.ok())
         return;
-    if (kind == K_ADD && g_have && seq > g_applied && !civ) { // (no player civilization now: applied when it is back)
-        g_pending.push_back(v);
-        g_applied = seq;
-        return;
-    }
-    if (kind == K_SET && g_have && seq > g_applied && (!civ || game::mode_id() != modes::kCiv)) {
-        g_pending_set = {true, seq, v};
-        g_pending.clear();
-        return;
-    }
-    if (!civ || (kind == K_SET && game::mode_id() != modes::kCiv))
-        return;
-    if (kind == K_SET) {
-        set_money(civ, v);
-        g_have = true;
-        g_applied = seq;
-        g_pending.clear();
-        g_pending_set = {};
-        g_last_report = -1e9;
-        g_n.sets++;
-        if (C.feed) {
-            char b[128];
-            snprintf(b, sizeof b, "Your own money: %.0f (the host's setting: every player has its own money)", v);
-            C.feed(b);
-        }
-    } else if (g_have && seq > g_applied) {
-        // A later operation may arrive before the first tick after the editor.
-        set_money(civ, civwallet::apply_pending(money_of(civ), g_pending) + v);
-        g_n.adds += (uint32_t)g_pending.size();
-        g_pending.clear();
-        g_applied = seq;
-        g_n.adds++;
-    }
+    const uint32_t epoch = game::stage_epoch(modes::kCiv);
+    const bool elsewhere = own_world::elsewhere();
+    const bool in_civ_mode = (game::mode_id() == modes::kCiv);
+    void* civ = in_civ_mode ? civ::player_civ() : nullptr;
+    const bool has_civ = (civ != nullptr);
+    civwallet::GuestWallet::Outcome out;
+    if (kind == K_SET)
+        out = g_guest.on_set(epoch, elsewhere, seq, v, in_civ_mode, has_civ);
+    else
+        out = g_guest.on_add(epoch, elsewhere, seq, v, in_civ_mode, has_civ, has_civ ? money_of(civ) : 0.0);
+    if (out.status == civwallet::GuestWallet::Status::Overflow && H)
+        H->log(M, SK_INFO, "civ wallet: pending queue overflow at seq %u; requesting authoritative resync", seq);
+    apply_guest_outcome(civ, out);
 }
 
 // a leaver keeps its wallet by its key (it gets it back when it joins again)
@@ -770,13 +759,11 @@ static void reset_session()
     for (auto& [p, g] : g_guests)
         keep(g);
     g_guests.clear();
-    g_have = false;
-    g_applied = 0;
-    g_asked_epoch = 0;
+    g_guest.reset();
+    g_last_report = -1e9;
+    g_last_ask = -1e9;
     g_paying_as = false;
     g_pay_swap_marks.clear();
-    g_pending.clear();
-    g_pending_set = {};
     g_host_epoch = 0;
 }
 LIFECYCLE_HOOK("civ.wallet", lifecycle::kSessionEnd, -43, [](const lifecycle::Ctx&) { reset_session(); }, false);
@@ -817,44 +804,28 @@ void tick(double now)
     }
     if (!guest_runs())
         return;
-    uint32_t epoch = game::stage_epoch(modes::kCiv);
-    if (epoch != g_asked_epoch || own_world::elsewhere()) { // another Civ world: its wallet is asked for again
-        g_asked_epoch = epoch;
-        g_have = false;
-        g_pending.clear();
-        g_pending_set = {};
-        if (own_world::elsewhere())
-            return;
-    }
+    const uint32_t epoch = game::stage_epoch(modes::kCiv);
+    const bool elsewhere = own_world::elsewhere();
+    g_guest.sync_world(epoch, elsewhere);
+    if (elsewhere)
+        return;
     if (!in_civ_world()) // an editor keeps the wallet (the stage's world is the same)
         return;
-    if (g_pending_set.active && g_have) {
-        void* civ = civ::player_civ();
-        if (g_pending_set.seq > g_applied) {
-            set_money(civ, g_pending_set.value);
-            g_applied = g_pending_set.seq;
-            g_last_report = -1e9;
-            g_n.sets++;
-        }
-        g_pending_set = {};
-    }
-    if (!g_pending.empty() && g_have) {
-        void* civ = civ::player_civ();
-        set_money(civ, civwallet::apply_pending(money_of(civ), g_pending));
-        g_n.adds += (uint32_t)g_pending.size();
-        g_pending.clear();
-    }
-    if (!g_have) {
-        if (now - g_last_ask >= kAskEvery) { // until the host plays its Civ world and answers
+    void* civ = civ::player_civ();
+    apply_guest_outcome(civ, g_guest.flush(true, civ != nullptr, money_of(civ)));
+    if (!g_guest.have) {
+        if (g_guest.need_resync || now - g_last_ask >= kAskEvery) { // until the host plays its Civ world and answers
             g_last_ask = now;
             send(0, K_ASK, 0, 0);
+            g_guest.note_ask_sent();
             g_n.asks++;
         }
         return;
     }
-    if (now - g_last_report >= kReportEvery) {
+    if (g_guest.can_report() && (g_guest.need_report || now - g_last_report >= kReportEvery)) {
         g_last_report = now;
-        send(0, K_REPORT, g_applied, money_of(civ::player_civ()));
+        g_guest.need_report = false;
+        send(0, K_REPORT, g_guest.applied_seq, money_of(civ));
         g_n.reports++;
     }
 }
@@ -867,11 +838,10 @@ std::string status()
              "adds=%u reports=%u bad=%u charges=%u charged=%.0f refunds=%u newcomers=%u kept_back=%u income=%.0f "
              "shared_out=%.0f trades=%u traded=%.0f transfers=%u requested=%u refused=%u merged=%u/%.0f ended=%u dropped_elsewhere=%u row_fix=%d\n",
              setting() ? "on" : "off", (int)active(), host() ? "host" : guest() ? "guest" : "none", (int)guest_own_money(),
-             (int)g_have, g_applied, g_n.asks, g_n.asks_early, g_n.asks_refused, g_n.sets, g_n.adds, g_n.reports,
-             g_n.reports_bad, g_n.charges, g_n.charged, g_n.refunds, g_n.newcomers, g_n.kept_back, g_n.income,
-             g_n.shared_out, g_n.trades, g_n.traded, g_n.transfers, g_n.requested, g_n.refused,
-             g_n.merged, g_n.merged_money, g_n.ended,
-             g_n.dropped_elsewhere, (int)g_row_fix);
+             (int)g_guest.have, g_guest.applied_seq, g_n.asks, g_n.asks_early, g_n.asks_refused, g_n.sets, g_n.adds,
+             g_n.reports, g_n.reports_bad, g_n.charges, g_n.charged, g_n.refunds, g_n.newcomers, g_n.kept_back,
+             g_n.income, g_n.shared_out, g_n.trades, g_n.traded, g_n.transfers, g_n.requested, g_n.refused, g_n.merged,
+             g_n.merged_money, g_n.ended, g_n.dropped_elsewhere, (int)g_row_fix);
     std::string s = b;
     if (void* civ = civ::player_civ(); civ && game::mode_id() == modes::kCiv) {
         snprintf(b, sizeof b, "money=%.0f\n", money_of(civ));

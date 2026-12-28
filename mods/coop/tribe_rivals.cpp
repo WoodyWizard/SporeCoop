@@ -501,6 +501,7 @@ struct OwnedTribe {
 struct GuestSpeciesState {
     void* ptr = nullptr;
     uint32_t serial = 0;
+    uint32_t pol = 0;
     creations::Key orig_slot_key{}; // BUG-1775 (TRIBE-05)
     uint32_t swapped_key[3] = {};
     bool species_swapped = false;
@@ -567,6 +568,15 @@ struct SavedSlot {
     creations::Key orig_slot_key{};
 };
 static std::vector<SavedSlot> g_saved_slots;
+// TCV-04: Retain original disk species keys for tribes whose owning guest disconnected so save_start(),
+// save_end(), reconnect swaps, and restore_host_species_slots() never leak 0x7D...... temp keys into .spo saves.
+struct LeftSpeciesSlot {
+    void* ptr = nullptr;
+    uint32_t serial = 0;
+    creations::Key orig_slot_key{};
+    uint32_t swapped_key[3] = {};
+};
+static std::unordered_map<uint32_t, LeftSpeciesSlot> g_left_species_slots; // pol -> original slot key
 struct SavedCitizenKey {
     void* citizen = nullptr;
     uint32_t serial = 0;
@@ -2542,8 +2552,17 @@ static bool swap_tribe_species_ex(void* t, uint32_t serial, creations::Key& orig
                                     all_adults_match);
     bool did_work = false;
     if (plan.swap_slot) {
+        const uint32_t pol = tribe_pol(t);
+        if (!orig_slot_key.instance && pol) {
+            if (auto lit = g_left_species_slots.find(pol); lit != g_left_species_slots.end()) {
+                orig_slot_key = lit->second.orig_slot_key;
+                g_left_species_slots.erase(lit);
+            }
+        }
         if (!orig_slot_key.instance)
             orig_slot_key = profile_key_of(thiscall<void*>(a_SpeciesSlot, t, 0));
+        if (pol)
+            g_left_species_slots.erase(pol);
         thiscall<void>(a_SetSpeciesSlot, t, prof, 0);
         swapped_key[0] = pk[0];
         swapped_key[1] = pk[1];
@@ -2628,6 +2647,9 @@ static void guest_sync_species()
             gs = GuestSpeciesState{};
             gs.ptr = t;
             gs.serial = ser;
+            gs.pol = e.tribe_pol;
+        } else if (!gs.pol) {
+            gs.pol = e.tribe_pol;
         }
         creations::Key lk = species::key(e.player_id, species::Stage::Tribe);
         if (!lk.instance && e.sp_inst)
@@ -2639,6 +2661,33 @@ static void guest_sync_species()
     }
 }
 
+// TCV-04: Restore citizens' +0xB20 (cSpeciesProfile*) and +0xB28..+0xB30 (species ResourceKey) to orig_key.
+// When record_for_save_end is true, saves prior values in g_saved_citizen_keys so save_end() can re-apply them.
+static void restore_tribe_citizens_species(void* tribe_ptr, const creations::Key& orig_key, void* orig_prof,
+                                           bool record_for_save_end)
+{
+    if (!tribe_ptr || !orig_key.instance)
+        return;
+    for (void* c : tribe::members(tribe_ptr)) {
+        if (!c || !game::listed(c, kCitizenNoun) || !skg::readable((uint8_t*)c + 0xB20, 20))
+            continue;
+        uint32_t* ck = &F<uint32_t>(c, kSpKeyOff);
+        void* cur_prof = F<void*>(c, 0xB20);
+        if (ck[0] == orig_key.instance && ck[1] == orig_key.type && ck[2] == orig_key.group &&
+            (!orig_prof || cur_prof == orig_prof))
+            continue;
+        // Pass 2 #278 P1 #1: cSpeciesProfile at c+0xB20 has no vtable and is non-refcounted (EP1 0x00C22450).
+        // Swap raw c+0xB20 alongside c+0xB28..+0xB30 so cSPCreatureBase::Write never clobbers c+0xB28 from c+0xB20->+0x504.
+        if (record_for_save_end)
+            g_saved_citizen_keys.push_back({c, game::object_serial(c), {ck[0], ck[1], ck[2]}, cur_prof});
+        ck[0] = orig_key.instance;
+        ck[1] = orig_key.type;
+        ck[2] = orig_key.group;
+        if (orig_prof)
+            F<void*>(c, 0xB20) = orig_prof;
+    }
+}
+
 static void restore_host_species_slots()
 {
     if (!a_SetSpeciesSlot)
@@ -2646,19 +2695,35 @@ static void restore_host_species_slots()
     for (int p = 1; p < rivals::kMaxPlayers; p++) {
         auto& ot = g_owned[p];
         if (ot.species_swapped && ot.orig_slot_key.instance && ot.ptr && tribe_alive(ot.ptr, ot.serial)) {
-            if (void* orig_prof = resolve_species_key(ot.orig_slot_key))
+            void* orig_prof = resolve_species_key(ot.orig_slot_key);
+            if (orig_prof)
                 thiscall<void>(a_SetSpeciesSlot, ot.ptr, orig_prof, 0);
+            restore_tribe_citizens_species(ot.ptr, ot.orig_slot_key, orig_prof, false);
             ot.species_swapped = false;
             ot.members_swapped = false;
         }
         auto& gs = g_guest_sp[p];
         if (gs.species_swapped && gs.orig_slot_key.instance && gs.ptr && tribe_alive(gs.ptr, gs.serial)) {
-            if (void* orig_prof = resolve_species_key(gs.orig_slot_key))
+            void* orig_prof = resolve_species_key(gs.orig_slot_key);
+            if (orig_prof)
                 thiscall<void>(a_SetSpeciesSlot, gs.ptr, orig_prof, 0);
+            restore_tribe_citizens_species(gs.ptr, gs.orig_slot_key, orig_prof, false);
             gs.species_swapped = false;
             gs.members_swapped = false;
         }
     }
+    for (const auto& [pol, ls] : g_left_species_slots) {
+        if (!ls.orig_slot_key.instance)
+            continue;
+        void* t = (ls.ptr && tribe_alive(ls.ptr, ls.serial)) ? ls.ptr : find_tribe_by_pol_or_pos(pol, 0, 0, 0);
+        if (!t)
+            continue;
+        void* orig_prof = resolve_species_key(ls.orig_slot_key);
+        if (orig_prof)
+            thiscall<void>(a_SetSpeciesSlot, t, orig_prof, 0);
+        restore_tribe_citizens_species(t, ls.orig_slot_key, orig_prof, false);
+    }
+    g_left_species_slots.clear();
 }
 
 // ---- R1: Guest perspective swap & clean restore ----
@@ -4853,25 +4918,7 @@ static bool g_tr_store_reg = store::add({"tribe.rivals", store_save, store_adopt
 // ---- Save-strip hooks (never corrupt vanilla save!) ----
 static void save_strip_tribe_citizens(void* tribe_ptr, const creations::Key& orig_key, void* orig_prof)
 {
-    if (!tribe_ptr || !orig_key.instance)
-        return;
-    for (void* c : tribe::members(tribe_ptr)) {
-        if (!c || !game::listed(c, kCitizenNoun) || !skg::readable((uint8_t*)c + 0xB20, 20))
-            continue;
-        uint32_t* ck = &F<uint32_t>(c, kSpKeyOff);
-        void* cur_prof = F<void*>(c, 0xB20);
-        if (ck[0] == orig_key.instance && ck[1] == orig_key.type && ck[2] == orig_key.group &&
-            (!orig_prof || cur_prof == orig_prof))
-            continue;
-        // Pass 2 #278 P1 #1: cSpeciesProfile at c+0xB20 has no vtable and is non-refcounted (EP1 0x00C22450).
-        // Swap raw c+0xB20 alongside c+0xB28..+0xB30 so cSPCreatureBase::Write never clobbers c+0xB28 from c+0xB20->+0x504.
-        g_saved_citizen_keys.push_back({c, game::object_serial(c), {ck[0], ck[1], ck[2]}, cur_prof});
-        ck[0] = orig_key.instance;
-        ck[1] = orig_key.type;
-        ck[2] = orig_key.group;
-        if (orig_prof)
-            F<void*>(c, 0xB20) = orig_prof;
-    }
+    restore_tribe_citizens_species(tribe_ptr, orig_key, orig_prof, true);
 }
 
 static void save_start()
@@ -4908,6 +4955,30 @@ static void save_start()
                     thiscall<void>(a_SetSpeciesSlot, gs.ptr, orig_prof, 0);
                     save_strip_tribe_citizens(gs.ptr, gs.orig_slot_key, orig_prof);
                 }
+            }
+        }
+        // TCV-04: Also strip tribes of disconnected guests retained in g_left_species_slots.
+        for (const auto& [pol, ls] : g_left_species_slots) {
+            if (!ls.orig_slot_key.instance)
+                continue;
+            void* t = (ls.ptr && tribe_alive(ls.ptr, ls.serial)) ? ls.ptr : find_tribe_by_pol_or_pos(pol, 0, 0, 0);
+            if (!t)
+                continue;
+            bool already = false;
+            for (const auto& ss : g_saved_slots)
+                if (ss.tribe == t) {
+                    already = true;
+                    break;
+                }
+            if (already)
+                continue;
+            creations::Key cur_key = profile_key_of(thiscall<void*>(a_SpeciesSlot, t, 0));
+            if (!cur_key.instance && ls.swapped_key[0])
+                cur_key = {ls.swapped_key[0], ls.swapped_key[1], ls.swapped_key[2]};
+            if (void* orig_prof = resolve_species_key(ls.orig_slot_key)) {
+                g_saved_slots.push_back({t, game::object_serial(t), cur_key, ls.orig_slot_key});
+                thiscall<void>(a_SetSpeciesSlot, t, orig_prof, 0);
+                save_strip_tribe_citizens(t, ls.orig_slot_key, orig_prof);
             }
         }
     }
@@ -5255,6 +5326,7 @@ static void reset_live_pointers_for_editor()
         g_guest_sp[i] = GuestSpeciesState{};
         arm_wipe_grace(g_wipe[i], now);
     }
+    g_left_species_slots.clear();
     g_orig_pt = nullptr;
     g_orig_pt_serial = 0;
     g_my_tribe = nullptr;
@@ -5319,6 +5391,7 @@ static void reset_runtime(bool restore_game)
         for (int j = 0; j < rivals::kMaxPlayers; j++)
             g_last_pvp_kill_at[i][j] = -1e9;
     }
+    g_left_species_slots.clear();
     g_npc_inf_limiter.clear();
     g_guest_gift_decay.clear();
     g_last_gift_decay_tick = 0.0;
@@ -5426,6 +5499,30 @@ LIFECYCLE_HOOK("tribe_rivals.leave", lifecycle::kPlayerLeave, -5,
                    }
                    g_npc_rels.stash_player(c.player, pkey);
                    g_pack_pets.stash_player(c.player, pkey);
+                   // TCV-04: Preserve orig_slot_key for swapped tribes across guest leave (no native calls inside kPlayerLeave)
+                   // so save_start(), reconnect swaps, and restore_host_species_slots() never bake 0x7D...... temp keys.
+                   auto stash_left_species = [](void* ptr, uint32_t serial, uint32_t pol, bool swapped,
+                                                const creations::Key& orig_key, const uint32_t swapped_key[3]) {
+                       if (!swapped || !orig_key.instance || !pol)
+                           return;
+                       auto it = g_left_species_slots.find(pol);
+                       if (it == g_left_species_slots.end()) {
+                           LeftSpeciesSlot ls;
+                           ls.ptr = ptr;
+                           ls.serial = serial;
+                           ls.orig_slot_key = orig_key;
+                           memcpy(ls.swapped_key, swapped_key, 12);
+                           g_left_species_slots[pol] = ls;
+                       } else {
+                           it->second.ptr = ptr;
+                           it->second.serial = serial;
+                           memcpy(it->second.swapped_key, swapped_key, 12);
+                       }
+                   };
+                   stash_left_species(ot.ptr, ot.serial, ot.pol, ot.species_swapped, ot.orig_slot_key, ot.swapped_key);
+                   auto& gs = g_guest_sp[c.player];
+                   stash_left_species(gs.ptr, gs.serial, gs.pol, gs.species_swapped, gs.orig_slot_key, gs.swapped_key);
+                   gs = GuestSpeciesState{};
                    ot = OwnedTribe{};
                    g_slot_key[c.player].clear();
                    g_wipe[c.player] = PlayerWipeState{};

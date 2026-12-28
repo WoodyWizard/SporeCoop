@@ -31,6 +31,7 @@
 #include "net/manifest.h"
 #include "player_life.h"
 #include "recent_servers.h"
+#include "rejoin_kept.h"
 #include "role_logic.h"
 
 namespace world {
@@ -2191,9 +2192,84 @@ void reset_lobby()
     g_chat.reset();
 }
 
+// BUG-2122: bounded non-blocking retry when rejoin kept-file read fails transiently at first join.
+static rejoin::PendingJoin g_pending_join;
+static bool g_pending_join_sub = false;
+
+static void on_pending_join_frame(void*, int, void*);
+
+static void cancel_pending_join()
+{
+    g_pending_join.cancel();
+    if (g_pending_join_sub && H && M) {
+        H->unsubscribe(M, SK_EV_FRAME, on_pending_join_frame, nullptr);
+        g_pending_join_sub = false;
+    }
+}
+
+static bool finish_join_with_token(const std::string& addr, uint64_t token, std::string& err)
+{
+    g_joining_addr = recent::clean_address(addr);
+    g_sess.rejoin_token = token;                                  // BUG-0235, BUG-1001, BUG-2122
+    g_sess.resume_receipt = world::resume_receipt_for_join(addr); // BUG-0869
+    if (!g_sess.join(addr, g_name, err)) {
+        rejoin::clear(false);
+        return false;
+    }
+    { // the chat log goes into problem reports: no public address there; streamer mode hides all IP octets (BUG-1692)
+        if (coop_ui::mask_ip_now()) {
+            chat_log(std::string("* ") + i18n::tr("joining ***.***.***.***"));
+        } else {
+            net::Endpoint ep;
+            std::string e, name;
+            bool numeric = net::Endpoint::parse_numeric(addr, net::kDefaultPort, ep, e, &name);
+            chat_log(std::string("* ") + i18n::tr("joining ") +
+                     (numeric ? ep.masked() : std::string(i18n::tr("a host name"))));
+        }
+    }
+    return true;
+}
+
+static void on_pending_join_frame(void*, int, void*)
+{
+    if (!g_pending_join.active || !H) {
+        cancel_pending_join();
+        return;
+    }
+    const double now = H->time_seconds();
+    const int inst = H->instance_id();
+    const std::string cur_profile = rejoin::profile_tag(inst);
+    auto step = g_pending_join.poll(now, g_sess.role() != net::Role::None, g_name, cur_profile);
+    if (step == rejoin::PendingJoin::Step::Wait)
+        return;
+    if (step != rejoin::PendingJoin::Step::RetryNow) {
+        cancel_pending_join();
+        return;
+    }
+    auto res = rejoin::lookup_token_for_join(inst, g_pending_join.addr, g_pending_join.name);
+    if (res.unreadable()) {
+        if (g_pending_join.on_still_unreadable(now) == rejoin::PendingJoin::Step::Exhausted) {
+            cancel_pending_join();
+            H->log(M, SK_WARN,
+                   "rejoin: saved identity file stayed unreadable after %d retries; kept file intact, retry join",
+                   rejoin::PendingJoin::kMaxRetries);
+            feed("Could not read saved rejoin file (kept intact); please retry joining.");
+        }
+        return;
+    }
+    const std::string addr = g_pending_join.addr;
+    cancel_pending_join();
+    std::string err;
+    if (!finish_join_with_token(addr, res.token, err)) {
+        H->log(M, SK_WARN, "rejoin: delayed join failed after identity lookup: %s", err.c_str());
+        feed(std::string("Cannot join: ") + err);
+    }
+}
+
 // a host/join while a session is open: Session::host/join close the old one without cleanup
 void end_open_session()
 {
+    cancel_pending_join();
     if (g_sess.role() != net::Role::None) {
         g_sess.leave("restart");
         rejoin::clear(net::g_fix.join_seen);
@@ -2221,29 +2297,30 @@ bool do_join(const std::string& addr, std::string& err)
 {
     end_open_session();
     reset_lobby();
-    g_joining_addr = recent::clean_address(addr);
-    g_sess.rejoin_token = rejoin::token_for_join(H->instance_id(), addr, g_name); // BUG-0235, BUG-1001
-    g_sess.resume_receipt = world::resume_receipt_for_join(addr);                 // BUG-0869
-    if (!g_sess.join(addr, g_name, err)) {
-        rejoin::clear(false);
+    const int inst = H ? H->instance_id() : 1;
+    auto res = rejoin::lookup_token_for_join(inst, addr, g_name); // BUG-0235, BUG-1001, BUG-2122
+    if (res.unreadable()) {
+        if (H && M) {
+            g_pending_join.start(addr, rejoin::canonical_host(addr), g_name, rejoin::profile_tag(inst),
+                                 H->time_seconds());
+            if (!g_pending_join_sub)
+                g_pending_join_sub = (H->subscribe(M, SK_EV_FRAME, on_pending_join_frame, nullptr) == 0);
+            if (g_pending_join_sub) {
+                H->log(M, SK_WARN,
+                       "rejoin: saved identity file transiently unreadable at join; scheduling bounded retry");
+                return true;
+            }
+            g_pending_join.cancel();
+        }
+        err = "saved rejoin file is temporarily unreadable; please retry joining";
         return false;
     }
-    { // the chat log goes into problem reports: no public address there; streamer mode hides all IP octets (BUG-1692)
-        if (coop_ui::mask_ip_now()) {
-            chat_log(std::string("* ") + i18n::tr("joining ***.***.***.***"));
-        } else {
-            net::Endpoint ep;
-            std::string e, name;
-            bool numeric = net::Endpoint::parse_numeric(addr, net::kDefaultPort, ep, e, &name);
-            chat_log(std::string("* ") + i18n::tr("joining ") +
-                     (numeric ? ep.masked() : std::string(i18n::tr("a host name"))));
-        }
-    }
-    return true;
+    return finish_join_with_token(addr, res.token, err);
 }
 
 void do_leave()
 {
+    cancel_pending_join();
     g_sess.leave("user");
     // a clean leave: the next join is a new player (BUG-0235), except a join back to this host under this name, which
     // keeps the token: the host takes it back while it takes no new players (BUG-1001, off with net.join_seen)
