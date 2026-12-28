@@ -14,6 +14,7 @@
 #pragma once
 
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <cstdio>
 #include <string>
@@ -118,12 +119,17 @@ public:
         return h ? h : 1;
     }
 
+    // Check ordering first, then subtract as unsigned so even a damaged INT64_MIN timestamp is safe.
+    bool current(const Entry& x, int64_t now) const
+    {
+        return x.at <= now && ttl >= 0 && (uint64_t)now - (uint64_t)x.at <= (uint64_t)ttl;
+    }
+
     // drop the entries older than ttl (and any from the future: a clock set back). true: something went
     bool expire(int64_t now)
     {
         size_t n = e_.size();
-        int64_t t = ttl;
-        e_.erase(std::remove_if(e_.begin(), e_.end(), [now, t](const Entry& x) { return x.at > now || now - x.at > t; }),
+        e_.erase(std::remove_if(e_.begin(), e_.end(), [this, now](const Entry& x) { return !current(x, now); }),
                  e_.end());
         return e_.size() != n;
     }
@@ -133,7 +139,7 @@ public:
     {
         uint64_t k = key(host, name);
         for (auto& x : e_)
-            if (k && x.key == k && x.at <= now && now - x.at <= ttl)
+            if (k && x.key == k && current(x, now))
                 return x.token;
         return 0;
     }
@@ -193,12 +199,24 @@ struct SlotLine {
     bool parse(const std::string& t)
     {
         token = pair = 0;
-        unsigned long long a = 0, b = 0;
-        if (t.size() < 16 || sscanf(t.c_str(), "%16llx", &a) != 1 || !a)
+        // Both writers terminate the line. Without that delimiter a short write of the paired
+        // format can look exactly like a legacy token and would be sent to an unrelated host.
+        size_t end = t.size();
+        if (!end || t[--end] != '\n')
+            return false;
+        if (end && t[end - 1] == '\r')
+            --end;
+        if (end != 16 && (end != 33 || t[16] != ' '))
+            return false;
+        auto field = [](const char* p, uint64_t& out) {
+            auto r = std::from_chars(p, p + 16, out, 16);
+            return r.ec == std::errc{} && r.ptr == p + 16 && out != 0;
+        };
+        uint64_t a = 0, b = 0;
+        if (!field(t.data(), a) || (end == 33 && !field(t.data() + 17, b)))
             return false;
         token = a;
-        if (t.size() >= 33 && t[16] == ' ' && sscanf(t.c_str() + 17, "%16llx", &b) == 1)
-            pair = b;
+        pair = b;
         return true;
     }
     // may a join of this pair send the slot's token? (pair_check off: always, 0.7.16.1)

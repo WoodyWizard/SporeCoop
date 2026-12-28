@@ -208,6 +208,35 @@ static void test_kept_restore()
     CHECK(st.restored() == 1);
 }
 
+static void test_rejoin_slot_damage()
+{
+    using rejoin::SlotLine;
+    SlotLine slot;
+    const auto pair = SlotLine::pair_of("host", "guest");
+    const auto other = SlotLine::pair_of("elsewhere", "guest");
+    const std::string line = SlotLine::text(123, pair);
+    CHECK(slot.parse(line) && slot.usable_for(pair, true) && !slot.usable_for(other, true));
+    CHECK(slot.parse(line.substr(0, 16) + "\n") && slot.usable_for(other, true)); // legacy writer
+    for (size_t end : {16u, 17u, 23u, 32u}) {
+        CHECK(!slot.parse(line.substr(0, end)));
+        CHECK(!slot.usable_for(other, true));
+    }
+    for (size_t pos : {3u, 16u, 17u, 31u}) {
+        std::string broken = line;
+        broken[pos] = '!';
+        CHECK(!slot.parse(broken) && !slot.usable_for(other, true));
+    }
+    CHECK(!slot.parse(SlotLine::text(123, 0)) && !slot.usable_for(other, true));
+
+    rejoin::KeptFile old;
+    old.ensure_salt(5);
+    old.put("host", "guest", 123, INT64_MIN);
+    rejoin::KeptFile loaded;
+    CHECK(loaded.parse(old.text()));
+    CHECK(!loaded.find("host", "guest", 1));
+    CHECK(loaded.expire(1) && loaded.size() == 0);
+}
+
 // BUG-1150: the clean leave's token lasts 30 days with net.rejoin_month (a day without)
 static void test_token_month()
 {
@@ -1175,6 +1204,7 @@ int main()
     test_codec();
     test_kept_restore();
     test_token_month();
+    test_rejoin_slot_damage();
     test_rejoin_transient_read();
     test_slot_binding_bug2127();
     test_atomic_limits_and_recovery_bug2123();
