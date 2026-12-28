@@ -417,6 +417,37 @@ static void test_paced_foreign_relay_and_late_join()
     CK(self.have.empty() && after_leave.have.empty());
 }
 
+static void test_relay_behind_own_cards()
+{
+    constexpr uint32_t group = 0x40626200u;
+    const auto foreign = make_fake_png(42);
+    const auto hash = content_hash64(foreign.data(), foreign.size());
+    PendingWants pending{{hash, {2}}};
+    std::map<uint64_t, RelayAsk> asks{{hash, {1, 0, {}}}, {123, {3, 0, {}}}};
+    std::deque<PassRelay> queue;
+    for (int i = 1; i <= 10; ++i) {
+        const double now = i * kSendPaceSec;
+        auto png = i < 10 ? make_fake_png(i) : foreign;
+        auto h = content_hash64(png.data(), png.size());
+        auto data = encode_png_msg({h, group, (uint8_t)(i < 10), "A", "Card", png});
+        PngMsg received;
+        CK(decode_png_msg(data.data(), data.size(), received));
+        if (asks.at(hash).expired(now))
+            pending.erase(hash);
+        relay_received(asks, received.hash, 1, now);
+        queue_relay(pending, queue, received.hash, 1, (uint32_t)h, data, [](uint8_t) { return true; });
+    }
+    PngMsg out;
+    CK(queue.size() == 1 && queue.front().peer == 2 &&
+       decode_png_msg(queue.front().data.data(), queue.front().data.size(), out) && out.png == foreign);
+    CK(asks.at(123).expired(kRelayAskTtlSec)); // another sender was idle
+
+    // Even continuous unrelated traffic cannot reserve an ask forever.
+    for (int i = 1; i <= 1000; ++i)
+        relay_received(asks, 1000 + i, 3, i * kSendPaceSec);
+    CK(asks.at(123).expired(1000 * kSendPaceSec));
+}
+
 static void test_relay_owner_disconnect()
 {
     LibraryState host;
@@ -526,6 +557,7 @@ static void test_relay_pressure(unsigned holders, unsigned per_holder)
 
 int main()
 {
+    test_relay_behind_own_cards();
     test_relay_owner_disconnect();
     test_relay_pressure(1, 40);
     test_relay_pressure(2, 80);

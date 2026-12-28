@@ -114,7 +114,6 @@ struct PeerWant {
     uint8_t peer = 0;
     uint64_t hash = 0;
 };
-constexpr size_t kMaxSendQueue = kMaxListItems * 3u; // CORE-05: hold up to 3 guests x kMaxListItems without dropping
 constexpr size_t kMaxPeerHave = 4096u;         // BUG-1745: cap per-peer Have metadata
 constexpr size_t kMaxSessionOriginOwn = 16384u; // BUG-1745: cap session-wide origin_own map
 constexpr size_t kLibQueueBudget = 160u;       // BUG-1745: do not pile PNGs onto a congested peer link

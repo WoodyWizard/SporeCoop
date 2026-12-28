@@ -346,28 +346,31 @@ inline bool decode_png_msg(const uint8_t* data, size_t len, PngMsg& out)
 
 // ---- Pure library state & policy ----
 
+constexpr size_t kMaxSendQueue = kMaxListItems * 3u; // CORE-05: hold up to 3 guests x kMaxListItems without dropping
 constexpr double kRelayAskTtlSec = 15.0; // BUG-1701: expire stalled foreign creation relay requests and fall back
 struct RelayAsk {
     uint8_t holder = 0;
     double asked_at = 0.0;
     std::set<uint8_t> failed; // holders that disconnected or timed out for this hash
 
-    bool expired(double now) const { return now - asked_at >= kRelayAskTtlSec; }
+    double last_progress = 0.0;
+
+    bool expired(double now) const
+    {
+        // Allow one full paced send queue ahead of us, even if other cards keep arriving.
+        return now - std::max(asked_at, last_progress) >= kRelayAskTtlSec ||
+               now - asked_at >= kMaxSendQueue * kSendPaceSec + kRelayAskTtlSec;
+    }
 };
 using PeerHave = std::map<uint8_t, std::map<uint64_t, HaveItem>>;
 
 inline void relay_received(std::map<uint64_t, RelayAsk>& asks, uint64_t hash, uint8_t from, double now)
 {
-    // The holder sends one PNG every kSendPaceSec. Measure idle time, not
-    // time spent queued behind other valid answers from the same holder.
-    auto done = asks.find(hash);
-    if (done == asks.end())
-        return;
-    if (done->second.holder == from)
-        for (auto& [_, ask] : asks)
-            if (ask.holder == from)
-                ask.asked_at = now;
-    asks.erase(done);
+    // Every validated PNG advances the sender's single paced queue, including its own cards.
+    asks.erase(hash);
+    for (auto& [_, ask] : asks)
+        if (ask.holder == from && !ask.expired(now))
+            ask.last_progress = now;
 }
 
 constexpr size_t kMaxPendingWants = 512u;
