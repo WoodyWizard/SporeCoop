@@ -844,6 +844,9 @@ static void guest_ufo_apply_task(void*)
         skg::thiscall<void>(set_ship, e, (const uint32_t*)rk);
     else
         write_empire_ufo_raw(e, g_pending_guest_ufo);
+    e = guest_player_empire();
+    if (!e || !ufo_same(read_empire_ufo(e), g_pending_guest_ufo))
+        return;
     g_guest_ufo_applied = true;
     g_guest_ufo_in_rivals = g_guest_ufo_in_rivals || spaceext::rivals() || spacerivals::active();
     g_guest_ufo_sets++;
@@ -973,8 +976,8 @@ static void guest_ufo_tick(double now)
             g_guest_ufo_in_rivals = g_guest_ufo_in_rivals || in_rivals;
             return;
         }
-        if (cur.i && ufo_same(cur, g_guest_ufo_orig) && g_pending_guest_ufo.i) {
-            // Guest returned from Space editor with the original world ship selected: do not revert it.
+        if (g_guest_ufo_applied && cur.i && ufo_same(cur, g_guest_ufo_orig) && g_pending_guest_ufo.i) {
+            // Only a previously applied override can be reverted. Before that, cancel leaves the original too.
             g_pending_guest_ufo = {};
             g_pending_guest_ufo_world = 0;
             g_guest_ufo_applied = false;

@@ -1402,7 +1402,7 @@ static void test_own_captain_outfitter_and_restore_rules()
 // Run the production guest tick with a fake empire and no native editor or filesystem.
 namespace coop_core {
 static bool g_ship_fix = true;
-static uint32_t mode, saved_ship;
+static uint32_t mode, saved_ship, saved_world;
 static spacelogic::GuestUfoWorld here{};
 static spacelogic::GuestUfoKey empire_ship{};
 struct {
@@ -1418,8 +1418,12 @@ namespace creations {
 constexpr int kUfo = 1;
 static bool explicitly_chosen(int) { return false; }
 static bool key_known(spacelogic::GuestUfoKey) { return true; }
-static uint32_t world_note(const char*, uint32_t) { return 0; }
-static void world_note_set(const char*, uint32_t, uint32_t key) { saved_ship = key; }
+static uint32_t world_note(const char*, uint32_t world) { return world == saved_world ? saved_ship : 0; }
+static void world_note_set(const char*, uint32_t world, uint32_t key)
+{
+    saved_world = world;
+    saved_ship = key;
+}
 }
 static bool mode_switch_pending() { return false; }
 static auto current_guest_world() { return here; }
@@ -1427,7 +1431,7 @@ static uint8_t* guest_player_empire() { return reinterpret_cast<uint8_t*>(&empir
 static auto read_empire_ufo(uint8_t*) { return empire_ship; }
 static void guest_ufo_apply_task(void*) {}
 struct {
-    void run_outside_frame(void (*)(void*), void*) { CHECK(false); } // no revert should be queued
+    void run_outside_frame(void (*task)(void*), void*) { CHECK(task == guest_ufo_apply_task); }
 } host, *H = &host;
 } // namespace coop_core
 #define GUEST_UFO_TICK_ONLY
@@ -1470,6 +1474,37 @@ static void test_guest_ship_editor_load()
     empire_ship = {77, 1, 2};
     guest_ufo_tick(14);
     CHECK(g_guest_ufo_orig == empire_ship && !g_pending_guest_ufo.i && !g_guest_adopt_after_editor);
+}
+
+static void test_guest_ship_cancel_before_apply()
+{
+    using namespace coop_core;
+    const GuestUfoKey original{17, 1, 2}, guest{42, 0x476A98C7u, 0x40656200u};
+    here = {6, 0xCC};
+    mode = modes::kSpace;
+    empire_ship = original;
+    creations::world_note_set(kGuestUfoNote, here.save, guest.i);
+    guest_ufo_tick(15);
+    CHECK(g_pending_guest_ufo == guest && !g_guest_ufo_applied);
+    auto return_with_original = [&](double t) {
+        mode = modes::kEdit;
+        guest_ufo_tick(t);
+        mode = modes::kLoad;
+        guest_ufo_tick(t + 1);
+        mode = modes::kSpace;
+        ++here.epoch;
+        empire_ship = original;
+        guest_ufo_tick(t + 2);
+        guest_ufo_tick(t + 5);
+    };
+    return_with_original(16); // cancel before the guest ship was ever applied
+    CHECK(saved_ship == 42 && g_pending_guest_ufo == guest && g_guest_ufo_apply_queued);
+    g_guest_ufo_apply_queued = false;
+    empire_ship = guest;
+    guest_ufo_tick(22);
+    CHECK(g_guest_ufo_applied);
+    return_with_original(23); // deliberate revert after the override took effect
+    CHECK(!saved_ship && !g_pending_guest_ufo.i && !g_guest_ufo_apply_queued);
 }
 
 static void test_guest_ship_world_switch()
@@ -1524,6 +1559,7 @@ static void test_guest_ship_persistence()
 int main()
 {
     test_guest_ship_editor_load();
+    test_guest_ship_cancel_before_apply();
     test_guest_ship_world_switch();
     test_guest_ship_persistence();
     test_jump_target();
