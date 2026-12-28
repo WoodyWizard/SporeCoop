@@ -2095,3 +2095,8 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2121](BUG-2121-space-rivals-a-loading-status-can-let-a-budget-r.md) | open | bug | Space | 2026-12-27 |  | Space Rivals: a loading status can let a budget response reach the wrong save |
 | [BUG-2122](BUG-2122-rejoin-a-temporary-read-failure-at-first-join-re.md) | open | bug | All | 2026-12-27 |  | Rejoin: a temporary read failure at first join replaces the remembered identity |
 | [BUG-2123](BUG-2123-space-the-layout-cache-stops-tracking-new-coloni.md) | open | bug | Space | 2026-12-27 |  | Space: the layout cache stops tracking new colonies after 200 distinct planets |
+| [BUG-2124](BUG-2124-space-a-repeated-restore-reply-can-complete-the.md) | open | bug | Space | 2026-12-27 |  | Space: a repeated restore reply can complete the next batch early |
+| [BUG-2125](BUG-2125-space-multi-tick-restore-forgets-earlier-success.md) | open | bug | Space | 2026-12-27 |  | Space: multi-tick restore forgets earlier successes and failures |
+| [BUG-2126](BUG-2126-space-an-older-guest-acknowledges-a-second-colon.md) | open | desync | Space | 2026-12-27 |  | Space: an older guest acknowledges a second colony batch without applying it |
+| [BUG-2127](BUG-2127-space-a-quick-slot-change-can-carry-the-old-rost.md) | open | bug | Space | 2026-12-27 |  | Space: a quick slot change can carry the old roster into the new store |
+| [BUG-2128](BUG-2128-space-the-first-spice-pickup-after-a-reload-can.md) | open | desync | Space | 2026-12-27 |  | Space: the first spice pickup after a reload can be lost on an unchanged snapshot |

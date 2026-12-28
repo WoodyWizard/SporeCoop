@@ -637,3 +637,53 @@ anchor so other docs can link to it:
 * Not checked: Incidence in a live game. The regression case uses an isolated simulation.
 * Next steps: Align the number of active layouts with the supported roster.
 * Ticket: BUG-2123
+
+## Space: a repeated restore reply can complete the next batch early (2026-12-27, review/main-99cfca9b)
+<a id="issue-space-restore-duplicate-reply"></a>
+
+* What happens: The host can save a partial roster as complete while the guest is still restoring the last colony.
+* Reproduce: Restore 201 planets in FIFO order. Finish the first batch at 9.95 s and let the host retry it at 10.01 s before receiving the first reply. Deliver both replies and make planet 201 wait. At the next roster and save the extracted handlers persisted 200 IDs. Without the retry they kept 201. After the wait ended both controls converged to 201.
+* Known: KeptDone has no batch identifier.
+* Not checked: Incidence in a live game. The regression case uses an isolated simulation.
+* Next steps: Correlate completion with the current transfer and batch.
+* Ticket: BUG-2124
+
+## Space: multi-tick restore forgets earlier successes and failures (2026-12-27, review/main-99cfca9b)
+<a id="issue-space-restore-wait-history"></a>
+
+* What happens: A restore split by a temporary wait can omit earlier failures from its final reply.
+* Reproduce: In a 200-item first batch let planet 20 fail and 10 wait, then complete 10. The isolated guest reply reported zero failures. With one temporary wait followed by success only one of 200 IDs remained tracked. Replaying the first batch of a 201-planet restore produced 401 colony calls versus 201 for the split pass without replay.
+* Known: The restore task recreates the failed list on every invocation and clears g_restored_in_epoch until completion (space_map.cpp:1106-1109).
+* Not checked: Incidence in a live game. The regression case uses an isolated simulation.
+* Next steps: Keep per-batch failures and completed planets across passes.
+* Ticket: BUG-2125
+
+## Space: an older guest acknowledges a second colony batch without applying it (2026-12-27, review/main-99cfca9b)
+<a id="issue-space-older-guest-restore-tail"></a>
+
+* What happens: The host in 0.8.14 can accept a shorter restored roster as complete from a 0.8.13 guest.
+* Reproduce: Pair the current host handlers with the guest K_KEPT branch from 8383ab8c and the unchanged codec. For 249 IDs the simulated guest and subsequent host roster retained 200 with completion reported. Two current handlers retained 249. The 200-ID controls both passed. A separate simulation with current Session objects advertising the two versions accepted the join. No mixed live binaries were launched.
+* Known: The two versions have matching family revisions.
+* Not checked: Incidence in a live game. The regression case uses an isolated simulation.
+* Next steps: Advertise a multi-batch capability and avoid replacing a longer stored roster when a peer lacks it.
+* Ticket: BUG-2126
+
+## Space: a quick slot change can carry the old roster into the new store (2026-12-27, review/main-99cfca9b)
+<a id="issue-space-quick-same-name-slot"></a>
+
+* What happens: A rapid switch between two slots with the same planet name and same player can replace the second stored colony list with the first.
+* Reproduce: Model two parsed stores with matching planet names and one shared player. Change the anchor and slot 0.2 seconds after the previous poll without an observed menu. After the later poll and save, slot two changed from planet ID 222 to 111. With a 1.2 second interval it retained 222. The slot switch timing is synthetic and its reachability in gameplay is not established.
+* Known: The one-second path poll in store.cpp:308-310 can leave the previous slot open across an anchor change.
+* Not checked: Incidence in a live game. The regression case uses an isolated simulation.
+* Next steps: Validate the current full slot key before hydration on a world change.
+* Ticket: BUG-2127
+
+## Space: the first spice pickup after a reload can be lost on an unchanged snapshot (2026-12-27, review/main-99cfca9b)
+<a id="issue-space-unchanged-reload-spice"></a>
+
+* What happens: A pickup can be undone when the first host update in a new world epoch looks identical to the previous one.
+* Reproduce: Load again after one second with three cities and 12 spice in the first. In the handler simulation, collecting 10 before the first full update emitted no K_SPICE_TAKEN and the next snapshot left 12 on both sides. Changing a neighboring city on load induced a snapshot and both sides ended at 2.
+* Known: The host restarts scanning but retains g_sent and g_last_send across epochs at space_planets.cpp:165-194.
+* Not checked: Incidence in a live game. The regression case uses an isolated simulation.
+* Next steps: Force a fresh snapshot on a confirmed new epoch or new guest and reconcile collections while the baseline is pending.
+* Ticket: BUG-2128
