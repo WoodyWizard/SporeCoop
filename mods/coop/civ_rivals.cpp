@@ -2189,7 +2189,6 @@ static void on_lifecycle_event(const lifecycle::Ctx& c)
             std::erase_if(g_away_diplo_spends, [pid](const AwayDiploSpend& x) { return x.from == pid; });
             std::erase_if(g_away_comm_actions, [pid](const AwayCommAction& x) { return x.from == pid; });
             std::erase_if(g_away_inf_charges, [pid](const AwayInfCharge& x) { return x.actor == pid; });
-            g_drafts.forget(pid, g_slot_key[pid], g_nations[pid].pol_id);
             std::erase_if(g_away_npc_infs, [pid](const AwayNpcInf& x) { return x.actor == pid || x.rival_id == pid; });
             for (auto it = g_npc_offer_cooldown.begin(); it != g_npc_offer_cooldown.end();)
                 it = (it->first.first == pid) ? g_npc_offer_cooldown.erase(it) : std::next(it);
@@ -2200,6 +2199,8 @@ static void on_lifecycle_event(const lifecycle::Ctx& c)
             std::vector<std::pair<uint32_t, AppliedDesign>> drecs;
             const bool was_host = is_host();
             const uint32_t wepoch = game::world_epoch();
+            const std::string pkey = g_slot_key[pid].empty() ? player_stable_key(pid) : g_slot_key[pid];
+            g_drafts.forget(pid, pkey, was_host && g_nations[pid].assigned ? g_nations[pid].pol_id : 0u);
 
             if (g_nations[pid].assigned) {
                 pol = g_nations[pid].pol_id;
@@ -2224,7 +2225,6 @@ static void on_lifecycle_event(const lifecycle::Ctx& c)
                 }
                 // BUG-1581 / BUG-2031: persist player_key -> pol_id and spec_pick_locked across disconnect/reconnect!
                 if (g_fix_civ_rejoin_nation) {
-                    std::string pkey = !g_slot_key[pid].empty() ? g_slot_key[pid] : player_stable_key(pid);
                     if (!pkey.empty() && pol) {
                         double now = now_s();
                         if (g_takeover_at[pid] >= 0.0)

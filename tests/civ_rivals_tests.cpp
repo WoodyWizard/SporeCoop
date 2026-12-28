@@ -415,6 +415,8 @@ static void test_applied_draft_reclaim()
     work.host.reclaim(3, "buyer", pol);
     work.host.drain();
     assert(culture == paid && applied == 2 && work.preferred(3, did, original) == paid);
+    work.forget(3, "buyer", 0); // Guests clear the slot and leave replay to the host.
+    assert(work.host.pending.empty() && work.preferred(3, did, original) == original);
     work.clear();
     assert(!work.held());
 }
