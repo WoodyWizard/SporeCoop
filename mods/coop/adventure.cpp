@@ -264,6 +264,8 @@ static bool g_applying_talk = false;
 CALL_GUARD("adventure.applying_talk", g_applying_talk);
 static bool g_suppress_goal_credit = false;
 CALL_GUARD("adventure.suppress_goal_credit", g_suppress_goal_credit);
+static bool g_adv_draining_jobs = false;
+CALL_GUARD("adventure.draining_jobs", g_adv_draining_jobs);
 
 // ---------------- Module State ----------------
 static const SkHost* H;
@@ -2054,6 +2056,43 @@ static void SK_THISCALL h_CreditGoal(void* play, void* goal, void* spatial1, voi
     if (is_run_leader()) {
         host_ensure_run(pm, act, state);
         int32_t before = skg::field<int32_t>(goal, 0x04);
+        if (should_hold_adv_jobs_queue(state, pause_guard::no_mp_pause_enabled())) {
+            // SGA-16: Under core.no_mp_pause, Esc menu keeps [pm+0x90] == 4 while native simulation
+            // (allies, turrets, barrels, Leader's native Poison Blade DoT) keeps running. Retail EP1
+            // ScenarioCreditGoal (0x00F1ACF6) returns immediately unless [pm+0x90] == 3, silently
+            // dropping Defeat/native goal credits until CheckGoalProgress fails the adventure.
+            // Commit the delta to g_host_journal now and defer native application via g_adv_jobs
+            // (drained synchronously on 4 -> 3 right after call_set_state(play, 3)).
+            if (skg::field<uint8_t>(goal, 0x00) != 0)
+                return;
+            gd.required = std::min(gd.required, wire::adventure::kMaxGoalCount);
+            g_host_journal.seed_goal_count(gd.act, gd.slot, (uint32_t)std::max(0, before));
+            if (gd.kind == kGoalKindBring && !g_kind6_holds.peer_holds(gd.act, gd.slot, my_id()))
+                g_kind6_holds.add_hold(gd.act, gd.slot, my_id(), gd.required);
+            if ((gd.kind == kGoalKindMoveTo || gd.kind == kGoalKindGive) && gd.object_id != 0) {
+                if (!g_goal_visited.mark_visited(gd.act, gd.slot, gd.object_id))
+                    return;
+            }
+            if (gd.required == 0) {
+                auto it = g_host_journal.goal_counts.find(HostJournal::goal_key(gd.act, gd.slot));
+                if (it != g_host_journal.goal_counts.end() && it->second >= 1u)
+                    return;
+            }
+            const JournalEntry* e = g_host_journal.commit_goal_delta(gd, 1);
+            if (e) {
+                g_goals_sent++;
+                send_journal_entry(0, *e, true);
+                AdvNativeJob job;
+                job.kind = AdvJobKind::CreditGoal;
+                job.run_id = g_host_journal.run_id;
+                job.goal = e->goal;
+                queue_adv_job(std::move(job));
+                H->log(M, SK_INFO,
+                       "adventure: leader deferred Esc goal credit seq=%u act=%u slot=%u kind=%u count=%u/%u",
+                       e->seq, e->goal.act, e->goal.slot, e->goal.kind, e->goal.count, e->goal.required);
+            }
+            return;
+        }
         o_CreditGoal(play, goal, spatial1, spatial2);
         int32_t after = skg::field<int32_t>(goal, 0x04);
         if (gd.kind == kGoalKindBring &&
@@ -3267,6 +3306,10 @@ static void SK_THISCALL h_SetState(void* play, int state)
                 H->log(M, SK_INFO, "adventure: leader outcome=%u (seq=%u)", e->outcome_state, e->seq);
             }
         }
+        // SGA-16: Drain deferred g_adv_jobs (including native Esc goal credits and Follower gate unlinks)
+        // synchronously right after 4 -> 3 while [pm+0x90] == 3, before CheckGoalProgress runs.
+        if (prev_state == 4 && state == 3 && pause_guard::no_mp_pause_enabled() && !g_adv_jobs.empty())
+            drain_adv_jobs_task(nullptr);
         return;
     }
 
@@ -3315,6 +3358,8 @@ static void SK_THISCALL h_SetState(void* play, int state)
         pause_guard::ScopedGameplayUi ga_esc(state == 4 && pause_guard::no_mp_pause_enabled());
         call_set_state(play, state);
     }
+    if (prev_state == 4 && state == 3 && pause_guard::no_mp_pause_enabled() && !g_adv_jobs.empty())
+        drain_adv_jobs_task(nullptr);
 }
 
 // ---------------- E-A Non-Creature Scenario Object Damage & Death Mirroring ----------------
@@ -4657,6 +4702,9 @@ static bool register_spawned_marker_obj(void* data, void* mk, void* obj)
 static void drain_adv_jobs_task(void*)
 {
     g_adv_drain_queued = false;
+    if (g_adv_draining_jobs)
+        return;
+    callguard::Hold draining(g_adv_draining_jobs);
     if (!in_scenario() || !connected()) {
         g_adv_jobs.clear();
         return;
@@ -4744,7 +4792,8 @@ static void drain_adv_jobs_task(void*)
             }
             break;
         case AdvJobKind::PropEvent:
-            if (live)
+            // SGA-16: ScenarioPlay_Unlink (0x00F1B143) requires [pm+0x90] == 3.
+            if (state == 3)
                 apply_prop_event_native(pm, job.prop);
             break;
         case AdvJobKind::AbilityFx:
@@ -6369,7 +6418,14 @@ bool damage_filter(void* creature, float& damage, int type, void* attacker)
 
         void* av_herd = game::avatar_herd();
         bool from_player_side = (attacker == av) || (attacker && av_herd && game::herd_of(attacker) == av_herd);
-        if (g_hit_forward_fix && from_player_side && damage > 0.f && std::isfinite(damage)) {
+        // SGA-15: Follower Poison Blade already emits AB_POISON_DOT in h_CreatureAbilityHit so Leader
+        // owns the authoritative g_poison_dots timer (which pauses cleanly under Esc). Suppress local
+        // native DamageOverTime (type == 7) K_HIT forwarding on paired creatures to prevent 2x DoT
+        // and Esc pause bypass, while keeping legacy non-play-full Leaders working.
+        const bool suppress_poison_dot_hit =
+            (type == kPoisonDotDamageType) && play_full_enabled() && leader_supports_play_full();
+        if (g_hit_forward_fix && from_player_side && !suppress_poison_dot_hit && damage > 0.f &&
+            std::isfinite(damage)) {
             uint32_t mh = 0;
             int32_t cls = -1;
             read_scenario_identity(creature, mh, cls);

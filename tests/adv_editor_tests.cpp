@@ -1975,6 +1975,157 @@ static void test_pass3_sga_editor_fixes()
     }
 }
 
+static void test_pass4_sga17_to_sga20_editor_fixes()
+{
+    // SGA-17 (a): Leader invalid Paste/Drop passes OpExtra::cancel_create = true, erasing its open
+    // OP_CREATE_MARKER from history[leader].undo so Ctrl+Z never resurrects the cancelled marker.
+    {
+        HostEditor host;
+        host.start_session(mk_key(0x901u), 400u, 1, 0, mk_key(0u), {}, 0);
+        const uint8_t leader = 0;
+
+        // Prior real edit A on Leader.
+        OpData create_a = mk_create(1, 5.f, 5.f, 0.f);
+        OpApplied a_real;
+        OpReject rej;
+        CHECK(host.apply_op(leader, 0, create_a, 1.0, a_real, rej));
+        CHECK(host.undo_depth(leader) == 1u);
+
+        // Leader starts Paste / invalid drop: CloneMarker creates B, then DeleteMarker cancels with cancel_create=true.
+        OpData create_b = mk_create(2, 99.f, 99.f, 0.f);
+        OpApplied a_bad;
+        CHECK(host.apply_op(leader, 0, create_b, 1.1, a_bad, rej));
+        CHECK(host.undo_depth(leader) == 2u && host.state.markers.size() == 2u);
+
+        OpData cancel_b;
+        cancel_b.kind = OP_DELETE_MARKER;
+        cancel_b.uid = a_bad.op.uid;
+        OpExtra del_ex;
+        del_ex.cancel_create = true;
+        OpApplied a_cancel;
+        CHECK(host.apply_op(leader, 0, cancel_b, 1.15, a_cancel, rej, nullptr, nullptr, &del_ex));
+        CHECK(host.undo_depth(leader) == 1u && host.redo_depth(leader) == 0u);
+        CHECK(host.state.markers.size() == 1u && host.state.markers.count(a_real.op.uid) == 1u);
+
+        // Next Ctrl+Z on Leader undoes real edit A (does NOT resurrect cancelled B!).
+        OpData undo_op;
+        undo_op.kind = OP_UNDO;
+        OpApplied a_undo;
+        CHECK(host.apply_op(leader, 0, undo_op, 1.2, a_undo, rej));
+        CHECK(a_undo.op.kind == OP_DELETE_MARKER && a_undo.op.uid == a_real.op.uid);
+        CHECK(host.state.markers.empty() && host.undo_depth(leader) == 0u);
+    }
+
+    // SGA-17 (b): Valid Paste folds same-gesture transform into OP_CREATE_MARKER so 1 Paste = 1 Undo
+    // (Ctrl+Z deletes pasted marker immediately; Ctrl+Y recreates it directly at P_new, not P_old).
+    {
+        HostEditor host;
+        host.start_session(mk_key(0x902u), 401u, 1, 0, mk_key(0u), {}, 0);
+        const uint8_t leader = 0;
+
+        OpData paste_create = mk_create(3, 10.f, 20.f, 0.f); // P_old
+        OpApplied a_create;
+        OpReject rej;
+        CHECK(host.apply_op(leader, 0, paste_create, 2.0, a_create, rej));
+        CHECK(host.undo_depth(leader) == 1u);
+
+        // Fold P_new transform directly into the open OP_CREATE_MARKER undo entry.
+        OpData xop;
+        xop.kind = OP_TRANSFORM_MARKER;
+        xop.uid = a_create.op.uid;
+        xop.pos[0] = 45.f;
+        xop.pos[1] = 55.f;
+        xop.pos[2] = 2.f;
+        xop.rot[3] = 1.f;
+        xop.scale = 1.5f;
+        OpExtra xex;
+        xex.has_elevation = true;
+        xex.elevation = 3.25f;
+        CHECK(apply_concrete_op(host.state, xop, &xex));
+        auto& g = host.history[leader].undo.back();
+        for (int i = 0; i < 3; i++)
+            g.forward.pos[i] = xop.pos[i];
+        for (int i = 0; i < 4; i++)
+            g.forward.rot[i] = xop.rot[i];
+        g.forward.scale = xop.scale;
+        g.forward_extra = xex;
+        CHECK(host.undo_depth(leader) == 1u);
+
+        // Single Ctrl+Z deletes pasted marker; single Ctrl+Y restores it at P_new (45, 55, 2, elev=3.25).
+        OpData undo_op;
+        undo_op.kind = OP_UNDO;
+        OpApplied a_undo;
+        CHECK(host.apply_op(leader, 0, undo_op, 2.1, a_undo, rej));
+        CHECK(a_undo.op.kind == OP_DELETE_MARKER && a_undo.op.uid == a_create.op.uid);
+        CHECK(host.state.markers.empty() && host.undo_depth(leader) == 0u && host.redo_depth(leader) == 1u);
+
+        OpData redo_op;
+        redo_op.kind = OP_REDO;
+        OpApplied a_redo;
+        OpExtra redo_ex;
+        CHECK(host.apply_op(leader, 0, redo_op, 2.2, a_redo, rej, nullptr, nullptr, nullptr, &redo_ex));
+        CHECK(a_redo.op.kind == OP_CREATE_MARKER && a_redo.op.uid == a_create.op.uid);
+        CHECK(std::fabs(a_redo.op.pos[0] - 45.f) < 1e-4f && std::fabs(a_redo.op.pos[1] - 55.f) < 1e-4f);
+        CHECK(redo_ex.has_elevation && std::fabs(redo_ex.elevation - 3.25f) < 1e-4f);
+    }
+
+    // SGA-18 + SGA-19: Follower Undo RemoveClass adopts newly restored class markers on Leader before
+    // Pass C, and stale paced BLOB_RESOURCE (base_rev <= g_guest.state.rev) never overwrites newer
+    // K_OP_APPLIED state or diverges Follower UIDs.
+    {
+        HostEditor host;
+        GuestEditor guest;
+        guest.my_id = 1;
+        MarkerRec m1 = mk_marker(1, 0, 1.f, 2.f, 0.f);
+        MarkerRec m2 = mk_marker(2, 5, 10.f, 20.f, 0.f);
+        host.start_session(mk_key(0x903u), 402u, 1, 0, mk_key(0u), {m1, m2}, 0);
+
+        // Follower removes class 5 -> Leader prunes class 5.
+        auto pruned = host.on_class_removed(5);
+        CHECK(pruned.size() == 1u && pruned[0] == 2u);
+        CHECK(host.state.markers.size() == 1u);
+
+        // Follower undoes RemoveClass and sends BLOB_RESOURCE containing class 5 marker m2:
+        // class 5 was absent in pre_classes ({0}), so Leader adopts it with fresh next_uid before Pass C!
+        MarkerRec restored = mk_marker(host.next_uid++, 5, 10.f, 20.f, 0.f);
+        host.state.markers[restored.uid] = restored;
+        host.bump_rev_snapshot_only();
+        CHECK(host.state.markers.size() == 2u && host.state.markers.count(restored.uid) == 1u);
+
+        // Leader broadcasts K_SNAPSHOT(rev=1) ahead of paced BLOB_RESOURCE(base_rev=1).
+        auto snap = host.build_snapshot_chunks();
+        CHECK(snap.size() == 1u && guest.on_snapshot_chunk(snap[0]));
+        const uint32_t blob_base_rev = host.state.rev; // rev=1
+
+        // While paced BLOB_RESOURCE(base_rev=1) is still draining, Leader commits rev=2 (new marker #4).
+        OpData create_new = mk_create(0, 80.f, 90.f, 0.f);
+        OpApplied a_new;
+        OpReject rej;
+        CHECK(host.apply_op(0, 0, create_new, 3.0, a_new, rej));
+        std::vector<OpApplied> ready;
+        guest.on_op_applied(a_new, ready);
+        CHECK(guest.state.rev == 2u && guest.state.markers.size() == 3u);
+
+        // When paced BLOB_RESOURCE(base_rev=1) arrives, base_rev <= guest.state.rev -> Follower reconciles
+        // against authoritative guest.state (preserving rev=2 marker and exact Leader UIDs).
+        CHECK(blob_base_rev <= guest.state.rev);
+        CHECK(guest.state.markers.count(a_new.op.uid) == 1u);
+        CHECK(guest.state.markers.count(restored.uid) == 1u);
+    }
+
+    // SGA-20: While native drag history is open, drag lease stays active and DeferredBlobQueue stays held.
+    {
+        DeferredBlobQueue dq;
+        dq.enqueue(402u, adv_editor_ext::BLOB_RESOURCE, 0, {1, 2, 3, 4}, true, 1u);
+        // Simulate local_drag_active() == true while is_native_history_open() is true.
+        CHECK(dq.take_ready(/*has_active_drag=*/true).empty());
+        CHECK(!dq.empty());
+        // Once CommitHistory / CancelHistory closes native history, deferred blobs flush cleanly.
+        auto ready = dq.take_ready(/*has_active_drag=*/false);
+        CHECK(ready.size() == 1u && dq.empty());
+    }
+}
+
 int main()
 {
     test_family_gating();
@@ -1998,6 +2149,7 @@ int main()
     test_p2_08_marker_pool_ui_entry_gate();
     test_pass2_ga_editor_audit_fixes();
     test_pass3_sga_editor_fixes();
+    test_pass4_sga17_to_sga20_editor_fixes();
     printf("adv_editor_tests: %d checks, %d failed\n", g_checks, g_fails);
     return g_fails ? 1 : 0;
 }

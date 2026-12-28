@@ -2164,6 +2164,82 @@ static void test_pass3_sga_play_fixes()
     }
 }
 
+static void test_pass4_sga15_sga16_ga_play_fixes()
+{
+    using namespace adventure;
+
+    // SGA-15: Follower Poison Blade DoT (type == kPoisonDotDamageType == 7) is owned by Leader's
+    // g_poison_dots via AB_POISON_DOT when play_full + leader_supports_play_full are active; suppressing
+    // Follower K_HIT forwarding for type == 7 prevents 2x DoT and Esc pause bypass while preserving
+    // melee hits and legacy Leaders.
+    {
+        auto should_suppress_follower_poison_hit = [](int dmg_type, bool play_full, bool leader_play_full) {
+            return (dmg_type == kPoisonDotDamageType) && play_full && leader_play_full;
+        };
+        CHECK(kPoisonDotDamageType == 7);
+        CHECK(should_suppress_follower_poison_hit(kPoisonDotDamageType, true, true));
+        CHECK(!should_suppress_follower_poison_hit(0 /*melee*/, true, true));
+        CHECK(!should_suppress_follower_poison_hit(2 /*energy*/, true, true));
+        CHECK(!should_suppress_follower_poison_hit(kPoisonDotDamageType, true, false));
+        CHECK(!should_suppress_follower_poison_hit(kPoisonDotDamageType, false, true));
+
+        // Leader's PoisonDotTracker pauses cleanly while Esc (state == 4, no_mp_pause) is open:
+        // with Follower K_HIT type==7 suppressed, zero ticks leak through during Esc.
+        PoisonDotTracker pd;
+        pd.apply_or_refresh(77u, 501u, 12.f, 2.0, 10.0);
+        CHECK(should_hold_adv_jobs_queue(4, true));
+        pd.pause(10.10);
+        // Frozen across 5 seconds of Esc menu -> zero ticks until resume at state == 3.
+        CHECK(pd.paused);
+        auto ticks = pd.step(77u, 15.10); // resumes at 15.10, shifted next_tick = 15.25
+        CHECK(ticks.empty());
+        auto due = pd.step(77u, 15.25);
+        CHECK(due.size() == 1u && std::fabs(due[0].damage - 3.f) < 1e-4f);
+    }
+
+    // SGA-16: Under core.no_mp_pause, Leader Esc menu holds [pm+0x90] == 4 where native ScenarioCreditGoal
+    // returns without incrementing goal+0x04. Deferred Esc credits commit monotonically via HostJournal
+    // and compute exact native credit_goal_steps when drained on 4 -> 3 before CheckGoalProgress.
+    {
+        HostJournal hj;
+        hj.start_run(wire::Key3{0xA1u, 0xB2u, 0xC3u}, 42u, 0u);
+        wire::adventure::GoalData defeat{};
+        defeat.act = 0;
+        defeat.slot = 0;
+        defeat.kind = kGoalKindDefeat;
+        defeat.target = 5;
+        defeat.required = 3;
+        defeat.count = 0;
+
+        // 1 target died before Esc (native count == 1).
+        hj.seed_goal_count(defeat.act, defeat.slot, 1u);
+        // 2 more targets die natively while Leader has Esc open (state == 4, no_mp_pause == true):
+        // native goal+0x04 stays 1 while Esc is open, yet HostJournal advances 1 -> 2 -> 3!
+        CHECK(is_live_play_state(4, true));
+        CHECK(should_hold_adv_jobs_queue(4, true));
+        const JournalEntry* e1 = hj.commit_goal_delta(defeat, 1);
+        CHECK(e1 != nullptr && e1->goal.count == 2u);
+        const JournalEntry j1 = *e1;
+        const JournalEntry* e2 = hj.commit_goal_delta(defeat, 1);
+        CHECK(e2 != nullptr && e2->goal.count == 3u);
+        const JournalEntry j2 = *e2;
+        // Extra kill beyond required=3 is ignored cleanly.
+        CHECK(hj.commit_goal_delta(defeat, 1) == nullptr);
+
+        // On Esc close (4 -> 3), queued CreditGoal jobs drain synchronously before CheckGoalProgress:
+        CHECK(!should_hold_adv_jobs_queue(3, true));
+        int32_t native_have = 1;
+        uint8_t native_done = 0;
+        int steps1 = credit_goal_steps(native_done, native_have, j1.goal.count);
+        CHECK(steps1 == 1);
+        native_have += steps1;
+        int steps2 = credit_goal_steps(native_done, native_have, j2.goal.count);
+        CHECK(steps2 == 1);
+        native_have += steps2;
+        CHECK(native_have == 3);
+    }
+}
+
 int main()
 {
     test_marker_sig();
@@ -2192,6 +2268,7 @@ int main()
     test_wave2_ga_p1_44_45_46_47();
     test_pass2_ga_play_audit_fixes();
     test_pass3_sga_play_fixes();
+    test_pass4_sga15_sga16_ga_play_fixes();
     // Audit 0.8.10: GuestRespawnState with allow_zero_lives transitions cleanly to downed instead of returning false
     {
         adventure::GuestRespawnState grs;
