@@ -309,7 +309,9 @@ def self_test():
         expect(True, 'the tree as it is')
         edit(f'{NET}/messages.def', 'MSG(56, FIELDS,       U,', 'MSG(56, FIELDS,       R,')
         expect(False, 'a channel changed, no bump')
-        print('  ' + ('ok   lock refuses it' if lock(d) == 1 else 'BAD  lock wrote it'))
+        refused = lock(d) == 1
+        print('  ' + ('ok   lock refuses it' if refused else 'BAD  lock wrote it'))
+        bad += not refused
         npc = re.search(r'FAMILY\(npc,\s+4, 1, (\d+),', open(os.path.join(d, NET, 'messages.def'), encoding='utf-8').read())
         edit(f'{NET}/messages.def', npc.group(0), npc.group(0).replace(f', {npc.group(1)},', f', {int(npc.group(1)) + 1},'))
         write_docs(d, parse(d))

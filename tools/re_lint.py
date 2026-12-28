@@ -29,7 +29,7 @@ SRC = sorted(glob.glob(os.path.join(ROOT, 'mods', '**', '*.cpp'), recursive=True
 for f in SRC:
     for i, line in enumerate(open(f, errors='replace'), 1):
         where = f'{os.path.relpath(f, ROOT)}:{i}'
-        for m in re.finditer(r'\b(?:sym|S|sym_addr)\(\s*"([A-Za-z_][\w:]*)"\s*\)', line):
+        for m in re.finditer(r'\b(?:sym|S|sym_addr|try_hook|hook_sig)\(\s*"([A-Za-z_][\w:]*)"\s*[,)]', line):
             used.setdefault(m.group(1), where)
         if 're_lint: not-a-sym' in line:
             continue
@@ -112,8 +112,9 @@ def _norm_cc(s):
 
 
 def _sym_conv(cmt):
-    found = {m.group(1).lower() for m in CC_NOTE.finditer(cmt)}
-    return next(iter(found)) if len(found) == 1 else None
+    head = cmt.split(':', 1)[0]
+    m = CC_NOTE.search(head) or CC_NOTE.search(cmt)
+    return m.group(1).lower() if m else None
 
 
 def _cc_mismatch(call_cc, ov_cc, cmt):
@@ -149,27 +150,29 @@ for f in SRC:
         for m in ASSIGN.finditer(code):
             near[m.group(1) or m.group(3)] = m.group(2) or m.group(4)
         where = f'{os.path.relpath(f, ROOT)}:{i}'
-        if f.endswith('.cpp'):
-            calls = [(m.group(1).replace(' ', ''), m.group(2)) for m in CALL_T.finditer(code)] + \
-                [(m.group(1), m.group(2)) for m in CAST_T.finditer(code)]
-            for rtype, var in calls:
-                name = near.get(var) or named.get(var)
-                if not name:
+        calls = [(m.group(1).replace(' ', ''), m.group(2)) for m in CALL_T.finditer(code)] + \
+            [(m.group(1), m.group(2)) for m in CAST_T.finditer(code)]
+        for rtype, var in calls:
+            name = near.get(var) or named.get(var)
+            if not name:
+                continue
+            is_float = rtype in ('float', 'double')
+            # Skip exempt void/pointer calls BEFORE ret_seen so they never mask a later integer mismatch (ARC-11).
+            if not is_float and rtype in ('void', 'void*', 'float*'):
+                continue
+            for build in sorted(notes):
+                if name not in notes[build] or (name, build, is_float) in ret_seen:
                     continue
-                is_float = rtype in ('float', 'double')
-                for build in sorted(notes):
-                    if name not in notes[build] or (name, build, is_float) in ret_seen:
-                        continue
-                    says_float = bool(FLOAT_NOTE.search(notes[build][name]))
-                    if is_float and not says_float:
-                        print(f'overrides_{build}.sym {name}: called with a {rtype} result at {where}: say so in its entry '
-                              f'(`returns: float (ST0)`) after checking the disassembly (fld / fstp before the ret)')
-                        bad += 1
-                    elif not is_float and rtype not in ('void', 'void*') and says_float and rtype != 'float*':
-                        print(f'{where}: {name} is called with a {rtype} result, its overrides_{build}.sym entry says it '
-                              f'returns a float in ST0')
-                        bad += 1
-                    ret_seen.add((name, build, is_float))
+                says_float = bool(FLOAT_NOTE.search(notes[build][name]))
+                if is_float and not says_float:
+                    print(f'overrides_{build}.sym {name}: called with a {rtype} result at {where}: say so in its entry '
+                          f'(`returns: float (ST0)`) after checking the disassembly (fld / fstp before the ret)')
+                    bad += 1
+                elif not is_float and says_float:
+                    print(f'{where}: {name} is called with a {rtype} result, its overrides_{build}.sym entry says it '
+                          f'returns a float in ST0')
+                    bad += 1
+                ret_seen.add((name, build, is_float))
         if 're_lint: ok-conv' in ln:
             continue
         cc_calls = [(_norm_cc(m.group(1)), m.group(2)) for m in CALL_CC_DIRECT.finditer(code)]
