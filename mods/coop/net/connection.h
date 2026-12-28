@@ -208,6 +208,7 @@ private:
     uint16_t next_rel_expected_ = 0;
     struct InMsg {
         uint8_t type, flags;
+        uint32_t seq; // unwrapped sequence of the datagram carrying this message
         std::vector<uint8_t> payload;
     };
     std::map<uint16_t, InMsg> rel_in_;
@@ -215,7 +216,7 @@ private:
     std::vector<uint8_t> frag_;
     uint8_t frag_type_ = 0;
     bool frag_on_ = false, frag_drop_ = false;
-    void deliver_reliable(uint8_t type, uint8_t flags, const uint8_t* p, size_t len, const Deliver& deliver);
+    bool deliver_reliable(uint32_t seq, uint8_t type, uint8_t flags, const uint8_t* p, size_t len, const Deliver& deliver);
     std::vector<std::pair<uint8_t, std::vector<uint8_t>>> unrel_out_;
 
 public:

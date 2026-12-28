@@ -7010,6 +7010,120 @@ static void test_legacy_gameplay_wrap()
     CHECK(guest.conn_to(0) && !guest.conn_to(0)->pending_reliable());
 }
 
+struct LegacyWorldLink {
+    FakeNet hnet, gnet;
+    Session host, guest;
+
+    static void route(FakeNet& src, FakeNet& dst)
+    {
+        for (auto& pkt : src.out)
+            dst.in.push_back({ep4(127, 0, 0, 1, src.port), std::move(pkt.second)});
+        src.out.clear();
+    }
+    void frame()
+    {
+        g_fake_ms += 32;
+        host.update();
+        route(hnet, gnet);
+        guest.update();
+        route(gnet, hnet);
+    }
+    LegacyWorldLink()
+    {
+        host.set_transport(&hnet);
+        guest.set_transport(&gnet);
+        host.clock = guest.clock = fake_ms;
+        Hello h;
+        h.name = "Legacy";
+        h.caps = CAP_SPLIT | CAP_VERSION | CAP_FAMILIES;
+        h.version = "0.8.14";
+        h.families = guest.families;
+        Writer hello;
+        h.write(hello);
+        guest.test_hello = hello.data;
+        std::string err;
+        CHECK(host.host(47810, "Host", err) && guest.join("127.0.0.1:47810", h.name, err));
+        frame();
+        frame();
+        frame();
+        CHECK(host.conn_to(1) && !host.conn_to(1)->peer_seq32);
+        CHECK(guest.connected() && guest.conn_to(0) && !guest.conn_to(0)->peer_seq32);
+    }
+};
+
+static void test_legacy_reordered_world_offer()
+{
+    for (bool reversed : {false, true}) {
+        LegacyWorldLink link;
+        auto& host = link.host;
+        auto& guest = link.guest;
+        Writer offer, first, second;
+        WorldOffer{123, 2000, 1, "World"}.write(offer);
+        WorldChunk{0, 0, std::vector<uint8_t>(1000, 1)}.write(first);
+        WorldChunk{0, 1000, std::vector<uint8_t>(1000, 2)}.write(second);
+        host.send_reliable_to(1, MSG_WORLD_OFFER, offer);
+        host.send_reliable_to(1, MSG_WORLD_CHUNK, first);
+        link.frame(); // cancel without DONE
+        for (int i = 0; i < 65540; ++i) {
+            host.send_state({});
+            link.frame();
+        }
+
+        std::vector<uint8_t> received;
+        bool offered = false, done = false;
+        guest.cb.custom = [&](uint8_t type, uint8_t, Reader& r) {
+            if (type == MSG_WORLD_OFFER)
+                offered = true;
+            if (type == MSG_WORLD_CHUNK) {
+                WorldChunk chunk;
+                CHECK(offered && chunk.read(r) && chunk.offset == received.size());
+                received.insert(received.end(), chunk.data.begin(), chunk.data.end());
+            }
+            if (type == MSG_WORLD_DONE)
+                done = received.size() == 2000;
+        };
+        host.send_reliable_to(1, MSG_WORLD_OFFER, offer);
+        host.send_reliable_to(1, MSG_WORLD_CHUNK, first);
+        host.send_reliable_to(1, MSG_WORLD_CHUNK, second);
+        host.send_reliable_to(1, MSG_WORLD_DONE, {});
+        host.flush_now();
+        CHECK(link.hnet.out.size() == 2 && link.hnet.out.front().second.at(31) == MSG_WORLD_OFFER);
+        if (reversed)
+            std::reverse(link.hnet.out.begin(), link.hnet.out.end());
+        link.frame();
+        link.frame();
+        std::vector<uint8_t> expected(2000, 2);
+        std::fill_n(expected.begin(), 1000, 1);
+        CHECK(guest.connected() && host.conn_to(1));
+        CHECK(done && received == expected);
+    }
+}
+
+// Even after a late retransmitted offer fills the gap, the buffered first
+// chunk must count from its own datagram for the full-turn replay guard.
+static void test_legacy_buffered_chunk_wrap()
+{
+    Connection sender, receiver;
+    // Emulate an old sender without a transmit guard, writing low words only.
+    sender.peer_seq32 = sender.seq32_pending = true;
+    unsigned chunks = 0;
+    auto receive = [&](uint8_t type, Reader&) { chunks += type == MSG_WORLD_CHUNK; };
+    std::vector<uint8_t> pkt;
+    sender.send_reliable(MSG_WORLD_OFFER, {});
+    CHECK(sender.build_packet(1, pkt)); // lost
+    sender.send_reliable(MSG_WORLD_CHUNK, {});
+    CHECK(sender.build_packet(1, pkt) && receiver.on_packet(pkt.data(), pkt.size(), 1, receive));
+    CHECK(chunks == 0);
+    for (unsigned i = 0; i < 65535; ++i) {
+        sender.send_unreliable(MSG_PLAYER_STATE, {});
+        CHECK(sender.build_packet(1, pkt) && receiver.on_packet(pkt.data(), pkt.size(), 1, receive));
+    }
+    sender.send_reliable(MSG_WORLD_CHUNK, {});
+    CHECK(sender.build_packet(2000, pkt)); // offer retry and new chunk one full turn later
+    CHECK(!receiver.on_packet(pkt.data(), pkt.size(), 2000, receive));
+    CHECK(receiver.legacy_exhausted() && chunks == 1);
+}
+
 static void test_legacy_world_wrap()
 {
     Connection a, b;
@@ -8111,6 +8225,8 @@ int main(int argc, char** argv)
         {"test_reliable_id_wrap_delayed_ack", test_reliable_id_wrap_delayed_ack},
         {"test_world_lost_welcome", test_world_lost_welcome},
         {"test_legacy_gameplay_wrap", test_legacy_gameplay_wrap},
+        {"test_legacy_reordered_world_offer", test_legacy_reordered_world_offer},
+        {"test_legacy_buffered_chunk_wrap", test_legacy_buffered_chunk_wrap},
         {"test_legacy_world_wrap", test_legacy_world_wrap},
         {"test_world_packet_wrap", test_world_packet_wrap},
         {"test_seq_wrap_rtt_stability", test_seq_wrap_rtt_stability},

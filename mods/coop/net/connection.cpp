@@ -87,20 +87,33 @@ void Connection::send_reliable(uint8_t type, const Writer& w)
     rel_out_.push_back(std::move(m));
 }
 
-void Connection::deliver_reliable(uint8_t type, uint8_t flags, const uint8_t* p, size_t len, const Deliver& deliver)
+bool Connection::deliver_reliable(uint32_t seq, uint8_t type, uint8_t flags, const uint8_t* p, size_t len, const Deliver& deliver)
 {
+    // Only reliable order determines which offer a chunk belongs to. A new
+    // offer after a cancelled transfer may still be in flight at packet arrival.
     if (!peer_seq32) {
         if (type == MSG_WORLD_OFFER || type == MSG_WORLD_DONE)
             legacy_world_rx_.reset();
-        else if (type == MSG_WORLD_CHUNK && !legacy_world_rx_)
-            legacy_world_rx_ = remote_seq_;
+        else if (type == MSG_WORLD_CHUNK) {
+            if (!legacy_world_rx_)
+                legacy_world_rx_ = seq;
+            else if (seq - *legacy_world_rx_ > UINT16_MAX) {
+                // A retry of the first chunk can have a later sequence than
+                // the next buffered chunk. Keep the earliest packet as origin.
+                if (*legacy_world_rx_ - seq > UINT16_MAX) {
+                    legacy_world_overflow_ = true;
+                    return false;
+                }
+                legacy_world_rx_ = seq;
+            }
+        }
     }
     stats.rel_bytes_in += len; // BUG-1108: what the peer sends, pieces counted as they come
     bool more = (flags & 2) != 0;
     if (!more && !frag_on_) {
         Reader pr(p, len);
         deliver(type, pr);
-        return;
+        return true;
     }
     if (!frag_on_ || frag_type_ != type) { // the first piece (a different type: the old one was cut)
         frag_.clear();
@@ -117,17 +130,18 @@ void Connection::deliver_reliable(uint8_t type, uint8_t flags, const uint8_t* p,
     if (!frag_drop_)
         frag_.insert(frag_.end(), p, p + len);
     if (more)
-        return;
+        return true;
     frag_on_ = false;
     if (frag_drop_) {
         stats.frag_lost++;
-        return;
+        return true;
     }
     stats.joined++;
     std::vector<uint8_t> whole = std::move(frag_);
     frag_.clear();
     Reader pr(whole.data(), whole.size());
     deliver(type, pr);
+    return true;
 }
 
 static constexpr size_t kMsgHeader = 4; // type, flags, size
@@ -398,20 +412,6 @@ bool Connection::on_packet(const uint8_t* data, size_t n, uint32_t now, const De
     if (!extended && have_remote_)
         seq = remote_seq_ + (int16_t)(seq - remote_seq_);
     const uint32_t forward = seq - remote_seq_;
-    if (!extended && legacy_world_rx_ && forward <= UINT16_MAX / 2 && seq - *legacy_world_rx_ > UINT16_MAX) {
-        // A cancelled transfer can be followed by ordinary play without WORLD_DONE.
-        // Reject only a recycled chunk, before processing its ACK or reliable id.
-        Reader probe = r;
-        packet::Message msg;
-        for (unsigned i = 0; i < count && msg.read(probe); ++i) {
-            if (msg.type == MSG_WORLD_OFFER && (msg.flags & 1) && msg.rel_id == next_rel_expected_)
-                break; // a fresh offer and its first chunk can share a packet
-            if (msg.type == MSG_WORLD_CHUNK) {
-                legacy_world_overflow_ = true;
-                return false;
-            }
-        }
-    }
     // A duplicate legacy ACK can arrive even after the WELCOME ACK. An
     // ACK-only packet cannot establish a jump of half a 16-bit turn or more:
     // its high words alone are indistinguishable from the old ACK bitmap.
@@ -477,18 +477,20 @@ bool Connection::on_packet(const uint8_t* data, size_t n, uint32_t now, const De
         }
         if (rel_id == next_rel_expected_) {
             next_rel_expected_++;
-            deliver_reliable(type, flags, p, len, deliver);
+            if (!deliver_reliable(seq, type, flags, p, len, deliver))
+                return false;
             for (auto it = rel_in_.find(next_rel_expected_); it != rel_in_.end();
                  it = rel_in_.find(next_rel_expected_)) {
                 InMsg m = std::move(it->second);
                 rel_in_.erase(it);
                 next_rel_expected_++;
-                deliver_reliable(m.type, m.flags, m.payload.data(), m.payload.size(), deliver);
+                if (!deliver_reliable(m.seq, m.type, m.flags, m.payload.data(), m.payload.size(), deliver))
+                    return false;
             }
         } else if (seq_greater(rel_id, next_rel_expected_)) {
             // the sender keeps within kRelWindow of the oldest message we lack (see build_packet)
             if ((uint16_t)(rel_id - next_rel_expected_) < kRelWindow && !rel_in_.count(rel_id))
-                rel_in_[rel_id] = {type, flags, std::vector<uint8_t>(p, p + len)};
+                rel_in_[rel_id] = {type, flags, seq, std::vector<uint8_t>(p, p + len)};
         }
         // else: duplicate of an already delivered message
     }
