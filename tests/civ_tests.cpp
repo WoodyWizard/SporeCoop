@@ -46,11 +46,33 @@ static void test_world_snapshots()
     w.u32(7);
     CHECK(read(w) && last.objs.size() == 1 && last.objs.at(41).second == 7);
     CHECK(!read(w, true)); // missing class and holder
+    // A missing id inside the covered radius tells reconcile() to remove the guest's copy.
+    auto broken = w;
+    broken.data[16] = 2;
+    broken.u32(42);
+    broken.f32(std::numeric_limits<float>::quiet_NaN());
+    broken.f32(0.f);
+    broken.f32(0.f);
+    broken.u32(1);
+    CHECK(!read(broken));
+    broken = w;
+    broken.data.resize(21);
+    broken.f32(10001.f);
+    broken.f32(0.f);
+    broken.f32(0.f);
+    broken.u32(1);
+    CHECK(!read(broken));
+    CHECK(last.objs.size() == 1 && last.objs.count(41));
+
     w.u32(11);
     w.f32(5.f);
     w.f32(6.f);
     w.f32(7.f);
     CHECK(read(w, true) && last.objs.at(41).cls == 11 && last.objs.at(41).aux.z == 7.f);
+    w.data.resize(w.size() - 4);
+    w.f32(std::numeric_limits<float>::infinity());
+    CHECK(!read(w, true));
+    CHECK(last.objs.size() == 1 && last.objs.at(41).aux.z == 7.f);
 }
 
 static void test_money()

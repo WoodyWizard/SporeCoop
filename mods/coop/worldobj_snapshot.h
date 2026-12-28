@@ -46,10 +46,11 @@ inline bool read_snapshot(net::Reader& r, double now, int max_count, bool classe
             aux = {r.f32(), r.f32(), r.f32()};
         if (!r.ok())
             return false;
+        // Reconciliation treats missing ids as removals. Never publish a partial census.
         if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) || p.x * p.x + p.y * p.y + p.z * p.z > 1e8f)
-            continue;
+            return false;
         if (has_aux && (!std::isfinite(aux.x) || !std::isfinite(aux.y) || !std::isfinite(aux.z)))
-            continue;
+            return false;
         s.objs[id] = {p, st, cls, aux};
     }
     out = std::move(s);
