@@ -10,6 +10,7 @@
 
 #include "i18n.h"
 #include "net/session.h"
+#include "space_adv_dbpf.h"
 #include "space_ext.h"
 #include "space_rivals.h"
 
@@ -187,7 +188,7 @@ void handle_events_missions_msg(uint8_t kind, uint8_t origin, net::Reader& r, do
                         auto ask_it = g_adv_dbpf_asked.find(sid);
                         if (ask_it == g_adv_dbpf_asked.end() ||
                             now - ask_it->second > spacelogic::AdvDbpfAsm::kTtlSecs ||
-                            g_adv_mounted_dbs.count(sid) || g_adv_mounted_dbs.size() >= kMaxAdvMountedDbs)
+                            !spaceadv::can_mount(sid))
                             break;
                         std::vector<uint8_t> complete;
                         bool assembled = g_adv_dbpf_asm.add_chunk(sid, gid, hash, total, off, bytes, len, now, complete);
@@ -196,7 +197,8 @@ void handle_events_missions_msg(uint8_t kind, uint8_t origin, net::Reader& r, do
                                 if (!connected() || !g_adv_mission_fix || space_rivals_active() || !C.sess ||
                                     spaceext::relation(C.sess->my_id(), origin) != spaceext::Relation::Ally)
                                     return;
-                                mount_adventure_dbpf(sid, pkg);
+                                if (spaceadv::mount_adventure_dbpf(sid, pkg))
+                                    g_adv_dbpf_asked.erase(sid);
                             });
                         } else if (g_adv_dbpf_asm.entries.count(sid)) {
                             ask_it->second = now; // keep request alive while chunks make active progress

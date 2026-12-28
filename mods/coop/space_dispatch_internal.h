@@ -48,7 +48,6 @@ struct PendingMissionMsg {
 constexpr size_t kPendingMissionsMax = 64;
 constexpr uint8_t kAdvDbpfSubAsk = spaceadv::kSubAsk;
 constexpr uint8_t kAdvDbpfSubChunk = spaceadv::kSubChunk;
-constexpr size_t kMaxAdvMountedDbs = 32u;
 
 extern bool g_events_eco_ui_fix;
 extern bool g_adv_mission_fix;
@@ -65,7 +64,6 @@ extern spacelogic::EpochQueue<PendingMissionMsg> g_pending_missions;
 extern bool g_missions_flush_queued;
 extern spacelogic::AdvDbpfAsm g_adv_dbpf_asm;
 extern std::unordered_map<uint32_t, double> g_adv_dbpf_asked;
-extern std::unordered_map<uint32_t, void*> g_adv_mounted_dbs;
 extern std::vector<PendingAdvMission> g_pending_adv_missions;
 extern uint32_t g_adv_missions_rx;
 extern uint32_t g_mission_claims_rx;
@@ -76,7 +74,6 @@ void schedule_tut_sync_apply();
 void flush_pending_missions_task(void*);
 void defer_world_op(std::function<void()> fn);
 void send_adventure_dbpf(uint8_t to_peer, uint32_t scenario_id, uint32_t group_id);
-bool mount_adventure_dbpf(uint32_t scenario_id, const std::vector<uint8_t>& pkg_bytes);
 
 // ---------------- World / Terraforming / Superweapon shared state (space_msg_world.cpp) ----------------
 enum SuperweaponOp : uint8_t { SW_GENESIS = 1, SW_BUSTER_DET = 2, SW_BUSTER_FIN = 3, SW_MONOLITH = 4 };
