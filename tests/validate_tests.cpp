@@ -32,6 +32,7 @@
 #include <functional>
 
 #include "world_path.h"
+#include "world_rx.h"
 #include "realign_rule.h"
 #include "model_paint.h"
 #define COOP_UI_PURE_HELPERS_ONLY
@@ -1089,6 +1090,73 @@ static void test_sreport()
 }
 
 // BUG-0785: a received world's file name that Windows opens as a device (con, nul, com1, lpt1.spo)
+static void test_world_transfer()
+{
+    world_rx::Transfer rx;
+    auto offer = [&](uint32_t bytes, uint16_t count) {
+        Writer w;
+        WorldOffer{42, bytes, count, "Home"}.write(w);
+        Reader r(w.data.data(), w.size());
+        return rx.begin(r, 100);
+    };
+    auto done = [&](Writer w) {
+        Reader r(w.data.data(), w.size());
+        world_resume::WorldDone d;
+        return rx.read_done(r, d);
+    };
+    Writer legacy;
+    legacy.u32(42);
+    CHECK(!offer(slotfs::kMaxWorldBytes + 1, 1));
+    CHECK(!offer(1, slotfs::kMaxWorldFiles + 1));
+    CHECK(!offer(0, 0));
+
+    CHECK(offer(3, 2));
+    CHECK(rx.add_file({0, 3, "Home.spo"}, true));
+    CHECK(rx.append({0, 0, {1, 2}}));
+    CHECK(!rx.append({0, 2, {3, 4}}));
+    CHECK(rx.append({0, 2, {3}}));
+    CHECK(!rx.complete());
+    CHECK(rx.add_file({1, 0, "empty"}, true));
+    CHECK(rx.append({1, 0, {}})); // real sender emits an empty chunk
+    CHECK(rx.received == 3 && rx.files.at(0).data == std::vector<uint8_t>({1, 2, 3}));
+    CHECK(rx.complete() && done(legacy));
+    Writer full;
+    world_resume::WorldDone{42, true, 123, 0}.write(full);
+    CHECK(done(full));
+    Writer wrong;
+    wrong.u32(43);
+    CHECK(!done(wrong));
+    CHECK(!done({}));
+    Writer partial = legacy;
+    partial.u8(1);
+    CHECK(!done(partial));
+    Writer ack;
+    world_resume::WorldDone{42, true, 123, world_resume::kFlagResumed}.write(ack);
+    CHECK(!done(ack));
+    rx = {};
+    CHECK(done(ack) && !done(legacy));
+
+    // A file header cannot release budget while leaving the old allocation live.
+    CHECK(offer(65536, 2));
+    CHECK(rx.add_file({0, 65536, "Home.spo"}, true));
+    CHECK(rx.files.at(0).data.capacity() == 0);
+    CHECK(!rx.add_file({0, 0, "empty"}, true));
+    CHECK(!rx.add_file({1, 65536, "other"}, true));
+
+    // A reliable ordered stream can never skip bytes or deliver the same offset twice.
+    CHECK(offer(4, 1));
+    CHECK(rx.add_file({0, 4, "Home.spo"}, true));
+    CHECK(!rx.append({0, 3, {4}}));
+    CHECK(rx.received == 0 && rx.files.at(0).data.empty());
+    CHECK(rx.append({0, 0, {1, 2}}));
+    CHECK(!rx.append({0, 0, {3, 4}}));
+    CHECK(rx.received == 2 && rx.files.at(0).data == std::vector<uint8_t>({1, 2}));
+    CHECK(!rx.complete());
+    CHECK(!rx.append({0, UINT32_MAX, {4}}));
+    CHECK(!rx.append({1, 0, {4}}));
+    CHECK(!rx.add_file({1, 0, "../bad"}, true));
+}
+
 static void test_world_path()
 {
     printf("received file names: no device names (BUG-0785)\n");
@@ -2454,6 +2522,7 @@ int main(int argc, char** argv)
     test_give_target();
     test_sreport();
     test_world_path();
+    test_world_transfer();
     test_planet_rx();
     test_task_drop();
     test_model_paint_runs();

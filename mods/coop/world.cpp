@@ -3600,17 +3600,9 @@ static void finish(const std::string& host_name, const std::string& host_addr, u
         return;
     }
     // BUG-0847: every file of the offer, in full (the checksum covers only what arrived)
-    uint64_t got = 0;
-    bool sizes_ok = true;
-    for (auto& [i, f] : g_in.files) {
-        got += f.data.size();
-        auto eit = g_in.expected.find(i);
-        if (eit == g_in.expected.end() || f.data.size() != eit->second)
-            sizes_ok = false;
-    }
-    if (slotfs::g_collect_fix && (!sizes_ok || g_in.files.size() != g_in.offer.file_count || got != g_in.offer.total_size)) {
-        H->log(M, SK_WARN, "world: the world from %s is incomplete: %u of %u files, %llu of %u bytes", host_name.c_str(),
-               (unsigned)g_in.files.size(), (unsigned)g_in.offer.file_count, (unsigned long long)got, g_in.offer.total_size);
+    if (slotfs::g_collect_fix && !g_in.complete()) {
+        H->log(M, SK_WARN, "world: the world from %s is incomplete: %u of %u files, %u of %u bytes", host_name.c_str(),
+               (unsigned)g_in.files.size(), (unsigned)g_in.offer.file_count, g_in.received, g_in.offer.total_size);
         g_feed(i18n::tr("world transfer failed: the world is incomplete"));
         g_in = In{};
         return;
@@ -3771,9 +3763,9 @@ void on_message(uint8_t type, net::Reader& r, const std::string& host_name, cons
     }
     case net::MSG_WORLD_FILE: {
         net::WorldFile wf;
-        if (g_in.active && wf.read(r)) {
+        if (g_in.active) {
             try {
-                if (!g_in.add_file(wf, g_device_names_fix)) {
+                if (!wf.read(r) || !g_in.add_file(wf, g_device_names_fix)) {
                     H->log(M, SK_WARN, "world: rejected file %u '%s' (%u bytes) from %s", wf.index,
                            utf8::clean_text(wf.path, 200).c_str(), wf.size, host_name.c_str());
                     g_feed(std::string(i18n::tr("the world from ")) + host_name +
@@ -3789,9 +3781,13 @@ void on_message(uint8_t type, net::Reader& r, const std::string& host_name, cons
     }
     case net::MSG_WORLD_CHUNK: {
         net::WorldChunk ch;
-        if (g_in.active && ch.read(r)) {
+        if (g_in.active) {
             try {
-                g_in.append(ch);
+                if (!ch.read(r) || !g_in.append(ch)) {
+                    H->log(M, SK_WARN, "world: invalid chunk for file %u at %u", ch.index, ch.offset);
+                    g_in = In{};
+                    g_feed(i18n::tr("world transfer failed: the world is incomplete"));
+                }
             } catch (const std::bad_alloc&) {
                 H->log(M, SK_WARN, "world: out of memory growing file %u to %zu bytes", ch.index,
                        (size_t)ch.offset + ch.data.size());
@@ -3802,7 +3798,14 @@ void on_message(uint8_t type, net::Reader& r, const std::string& host_name, cons
     }
     case net::MSG_WORLD_DONE: {
         world_resume::WorldDone done;
-        if (g_in.read_done(r, done)) {
+        if (!g_in.read_done(r, done)) {
+            if (g_in.active) {
+                g_in = In{};
+                g_feed(i18n::tr("world transfer failed: the world is incomplete"));
+            }
+            break;
+        }
+        if (g_in.active) {
             finish(host_name, host_addr, done.has_receipt ? done.resume_receipt : 0);
         } else if (g_warm_reconnect_fix && done.resumed() && done.has_receipt && done.resume_receipt != 0 &&
                    g_guest_resume.accept_ack(done.resume_receipt)) {
