@@ -13,6 +13,7 @@
 #include "own_captain.h"
 #include "player_store.h"
 #include "rejoin_kept.h"
+#include "ship_editor_logic.h"
 #include "space_allies.h"
 #include "space_kept.h"
 #include "space_logic.h"
@@ -1185,8 +1186,23 @@ static void test_own_captain_outfitter_and_restore_rules()
     CHECK(captain::own_step(true, elig, 12, kHostCap2, kGuestEdit, kHostCap2, kGuestEdit) == Own::kSet);
 }
 
+static void test_guest_ship_persistence()
+{
+    using namespace ship_editor;
+    constexpr uint32_t world = 0x9F4D4804u;
+    for (uint32_t key : {0x7A000000u, 0x7B000001u, 0x7C123456u, 0x7DFFFFFFu}) {
+        CHECK(!is_persistable_guest_ufo(key));
+        CHECK(!should_restore_saved_guest_ufo(0, world, false, key));
+    }
+    for (uint32_t key : {0x79FFFFFFu, 0x7E000000u}) {
+        CHECK(is_persistable_guest_ufo(key));
+        CHECK(should_restore_saved_guest_ufo(0, world, false, key));
+    }
+}
+
 int main()
 {
+    test_guest_ship_persistence();
     test_jump_target();
     test_jump_rivals();
     test_aborted();

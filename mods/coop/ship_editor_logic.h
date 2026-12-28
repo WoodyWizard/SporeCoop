@@ -235,8 +235,13 @@ struct State {
 };
 
 // Space Together guest spaceship persistence helpers (BUG-1768):
-// Reject 0 and remapped host keys (0x7Dxxxxxx) so only real guest UFO instances are persisted per world.
-inline bool is_persistable_guest_ufo(uint32_t inst) { return inst != 0 && (inst & 0xFF000000u) != 0x7D000000u; }
+// Session copies (including 0x7C player ships) disappear on restart. Keep this portable
+// check in sync with creations::is_ephemeral_instance.
+inline bool is_persistable_guest_ufo(uint32_t inst)
+{
+    const uint32_t line = inst >> 24;
+    return inst != 0 && (line < 0x7Au || line > 0x7Du);
+}
 
 inline bool should_restore_saved_guest_ufo(uint32_t pending_inst, uint32_t world_crc, bool rivals, uint32_t saved_inst)
 {
