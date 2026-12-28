@@ -418,7 +418,7 @@ def run_civ(ck, camp, a, host, guest, guest_p, pid, want, keys):
             print('  host:', host.call('coop.res add money 30000')['out'].strip(), '|',
                   host.call(f'coop.civ readybuy {buy_at}')['out'].strip(), flush=True)
             time.sleep(1.5)
-            print(f'  guest buys city {buy_at}:', guest.call(f'coop.civ buycity {buy_at} 500')['out'].strip(), flush=True)
+            print(f'  guest buys city {buy_at}:', guest.call(f'coop.civ buycity {buy_at} 0')['out'].strip(), flush=True)
             if not wait(lambda: all(civ(c)[0].get(buy_at, {}).get('owner') == pid for c in players.values()), 30):
                 buy_at = None
         if ck(buy_at is not None, f'civ: a city of the guest whose land vehicles are of its vehicle editor\'s design id '

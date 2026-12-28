@@ -431,7 +431,7 @@ def run_civdrop(ck):
     print('  host:', host.call('coop.res add money 30000')['out'].strip(), '|',
           host.call(f'coop.civ readybuy {gci}')['out'].strip(), flush=True)
     time.sleep(1.5)
-    print(f'  guest buys city {gci}:', guest.call(f'coop.civ buycity {gci} 500')['out'].strip(), flush=True)
+    print(f'  guest buys city {gci}:', guest.call(f'coop.civ buycity {gci} 0')['out'].strip(), flush=True)
     if not ck(wait_for(lambda: all((c := civ(x)[0].get(gci)) and c['player'] and c['owner'] == 1 for x in (host, guest)),
                        30), f'city {gci} is the guest\'s on both games'):
         return ck.result()

@@ -63,7 +63,7 @@ def main():
         for g, k in zip((bob, carol), npc):
             print(f'  [owners] host readybuy {k}:', p.host.call(f'coop.civ readybuy {k}').strip(), flush=True)
             time.sleep(1.5)
-            print(f'  [owners] {g.name} buys city {k}:', g.call(f'coop.civ buycity {k} 500').strip(), flush=True)
+            print(f'  [owners] {g.name} buys city {k}:', g.call(f'coop.civ buycity {k} 0').strip(), flush=True)
             wait(lambda: owners(p.host.con).get(k) == ids[g.name], 30)
             # a city that changed hands may ask for its specialty (a modal box): answered like a player (BUG-0290)
             for _ in range(6):

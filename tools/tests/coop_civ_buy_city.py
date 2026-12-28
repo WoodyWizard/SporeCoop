@@ -33,7 +33,7 @@ def main():
     print('  host:', host.call('coop.res add money 30000')['out'].strip(), flush=True)
     print('  host:', host.call(f'coop.civ readybuy {tgt}')['out'].strip(), flush=True)
     time.sleep(1.5)
-    r = guest.call(f'coop.civ buycity {tgt} 500')['out'].strip()
+    r = guest.call(f'coop.civ buycity {tgt} 0')['out'].strip()
     print('  guest:', r, flush=True)
     h = g = {}
     t0 = time.time()

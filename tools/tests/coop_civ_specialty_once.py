@@ -98,7 +98,7 @@ def main():
     print('  host:', host.call('coop.res add money 30000')['out'].strip(), '|',
           host.call(f"coop.civ readybuy {tgt['i']}")['out'].strip(), flush=True)
     time.sleep(1.5)
-    print(f"  guest buys city {tgt['i']} (spec {tgt['spec']}):", guest.call(f"coop.civ buycity {tgt['i']} 500")['out'].strip(),
+    print(f"  guest buys city {tgt['i']} (spec {tgt['spec']}):", guest.call(f"coop.civ buycity {tgt['i']} 0")['out'].strip(),
           flush=True)
     t0 = time.time()
     while time.time() - t0 < 30 and not box_up(guest):

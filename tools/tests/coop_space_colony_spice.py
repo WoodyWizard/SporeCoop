@@ -27,10 +27,12 @@
                  10 s periodic host sync. SPORE_FIX_OFF=space.colony_spice_reconcile fails.
 """
 import argparse
+import os
 import re
 import time
 
 import fixtures
+import lane
 from harness import sp, waiter
 from twoinst import Checks, start
 
@@ -162,6 +164,28 @@ def case_rivals(host, guest, ck):
     ck(g and min(g) >= 4, f'the guest\'s game gets the host\'s values ({g})')
 
 
+def guest_world_slot_name(guest):
+    """Resolve the guest's open world <slot> and <planet> name before leaving to the galaxy menu."""
+    m = re.search(r'\bgame=(\S+)', sp(guest, 'world'))
+    if m:
+        parts = [p for p in re.split(r'[\\/]+', m.group(1)) if p]
+        if len(parts) >= 2:
+            slot_lc, file_lc = parts[-2].lower(), parts[-1].lower()
+            games = os.path.join(lane.GUEST_DIR, 'Games')
+            if os.path.isdir(games):
+                for d in os.listdir(games):
+                    if d.lower() == slot_lc:
+                        slot_dir = os.path.join(games, d)
+                        if os.path.isdir(slot_dir):
+                            for f in os.listdir(slot_dir):
+                                if f.lower() == file_lc:
+                                    return d, f[:-4] if f.lower().endswith('.spo') else f
+            name = parts[-1]
+            return parts[-2], name[:-4] if name.lower().endswith('.spo') else name
+    slot, name = fixtures.planet_of('space').split('/')
+    return slot, name
+
+
 def case_reload_pickup(host, guest, ck):
     """BUG-2128: first spice pickup after reload on unchanged snapshot must converge on both sides."""
     print('  host:', sp(host, 'colonyspice set', HOME, 4.0).strip(), flush=True)
@@ -171,12 +195,14 @@ def case_reload_pickup(host, guest, ck):
     ck(ok and sum(h0) >= 5, f'epoch 1 synced colony spice ({h0} vs {g0})')
 
     # Reload guest into a fresh Space world epoch while host amounts stay unchanged
-    planet = fixtures.planet_of('space')
+    slot, name = guest_world_slot_name(guest)
+    print(f'  guest slot: {slot}/{name}', flush=True)
     print('  guest menu:', guest.call('coop.menu')['out'].strip(), flush=True)
     ck(wait(lambda: 'GalaxyGameEntry' in guest.call('game.mode')['out'], 90), 'guest reached galaxy menu')
     guest.call('wait.frames 120 60000')
-    print('  guest load:', guest.call(f'coop.load {" ".join(planet.split("/"))}')['out'].strip(), flush=True)
+    print('  guest load:', guest.call(f'coop.load {slot} {name}')['out'].strip(), flush=True)
     ck(wait(lambda: 'Space' in guest.call('game.mode')['out'], 180, 2), 'guest reloaded into Space')
+    wait(lambda: bool(spice_of(guest, HOME)), 30, 0.5)
 
     # Immediately trigger a pickup on the home colony (guest leaves system and returns)
     print('  guest leave system:', sp(guest, 'jumpto', HOME_STAR + 1), flush=True)

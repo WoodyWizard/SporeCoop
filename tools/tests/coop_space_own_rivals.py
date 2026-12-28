@@ -86,7 +86,9 @@ def main():
     for c in (host, guest):
         sp(c, 'trade offerlife 400')
 
-    # 2. an offer of spice to the host's colony here
+    # 2. an offer of spice to the host's colony here (BUG-1786: Neutral rivals must ally before trading)
+    print('  ally:', sp(host, f'rivalry ally {gid}'), '|', sp(guest, 'rivalry accept 0'), flush=True)
+    ck(wait(lambda: 'ally' in sp(guest, 'rivalry'), 15), 'rivals: host and guest allied for trade')
     print('  guest spice:', sp(guest, 'trade spice 0 10'), sp(guest, 'trade spice 1 10'), flush=True)
     deal = wait(lambda: (lambda d: d if d.startswith('deal ') else None)(sp(guest, 'trade deal')), 20)
     print('  guest deal:', deal or sp(guest, 'trade deal'), flush=True)

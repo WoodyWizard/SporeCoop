@@ -43,7 +43,8 @@ def main():
         if who != 0:
             print(f'  host readybuy {city}:', host.call(f'coop.civ readybuy {city}')['out'].strip(), flush=True)
             time.sleep(1.5)
-        print(f'  player {who} buys city {city}:', con.call(f'coop.civ buycity {city} 500')['out'].strip(), flush=True)
+        price = 0 if who != 0 else 500
+        print(f'  player {who} buys city {city}:', con.call(f'coop.civ buycity {city} {price}')['out'].strip(), flush=True)
         got = wait(lambda: all((c := by_pos(civ(x)[0], pos)) and c['player'] and c['owner'] == who for x in (host, guest)), 20)
         ck(got, f'city {city} is the player civilization\'s and player {who}\'s on both games')
     # the guest buys a vehicle at its city (the city menu's button: the host's game builds it, the guest's)

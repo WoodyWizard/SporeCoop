@@ -372,15 +372,16 @@ def case_adopt_editor(ck, host, guest):
            f'host ledger stays at adopted + credit ({h_led} vs {target:.0f})')
         host.call('coop.store save')
         time.sleep(1)
+
+        # 6. Normal rejoin keeps the adopted + credited balance.
+        if rejoin(ck, host, guest, 'after adopt_editor'):
+            ck(wait(lambda: has_wallet(guest) and (money(guest) or 0) >= stored_bal + 50, 60, 1),
+               f'rejoin preserved adopted + credit balance ({money(guest)} vs {stored_bal + 100:.0f})')
     finally:
         try:
             guest.call('coop.space keptkey other off')
         except OSError:
             pass
-    # 6. Normal rejoin keeps the adopted + credited balance.
-    if rejoin(ck, host, guest, 'after adopt_editor'):
-        ck(wait(lambda: has_wallet(guest) and (money(guest) or 0) >= stored_bal + 50, 60, 1),
-           f'rejoin preserved adopted + credit balance ({money(guest)} vs {stored_bal + 100:.0f})')
 
 
 def main():
