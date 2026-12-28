@@ -3,6 +3,12 @@
 
 namespace npc {
 
+// The network Host can be a Follower in a Guest's GA run.
+static bool forward_host_puppet_hit(bool pvp, bool npc_hit, bool scenario, bool ai_targets_partners)
+{
+    return pvp || (npc_hit && (!scenario || ai_targets_partners));
+}
+
 // A retired proxy can stay listed until a cinematic ends. A live address alone
 // is insufficient authority to add a pack member to the noun manager or UI.
 struct GuestPackAdd {
@@ -7075,7 +7081,9 @@ bool damage_filter(void* c, float& damage, int type, void* attacker)
                 (!pvp && !attacker && !host_throw_hit && game::in_creature_stage())
                     ? find_recent_npc_dot(c, type, damage, dmg_now)
                     : nullptr;
-            if (pvp || (attacker && attacker != av && !game::is_puppet(attacker)) || dot_src) {
+            const bool scenario = game::mode_id() == modes::kScenario;
+            if (forward_host_puppet_hit(pvp, npc_attacker || dot_src, scenario,
+                                        scenario && adventure::host_ai_targets_partners())) {
                 uint32_t ab = (host_throw_hit || dot_src) ? 0u : player_rules::hit_ability_type();
                 // P1-19: exempt damageType == 7 (Spit / Poison DoT) from melee sneak/distance checks.
                 if (!pvp && npc_logic::should_apply_melee_distance_checks(dot_src != nullptr, type) &&
@@ -7110,8 +7118,7 @@ bool damage_filter(void* c, float& damage, int type, void* attacker)
                 d.player = p.id;
                 float scaled = (pvp || rival_owned)
                                    ? damage
-                                   : (game::mode_id() == modes::kScenario ? ga_npc_hits_player(damage)
-                                                                          : party::npc_hits_player(damage));
+                                   : (scenario ? ga_npc_hits_player(damage) : party::npc_hits_player(damage));
                 if (!pvp && !rival_owned)
                     scaled = tribe_logic::cap_epic_party_damage(damage, scaled, epic_att);
                 d.damage = net::sane_damage(scaled, kMaxHit); // WP-D1 (BUG-1473) / H9-A / LIVE-02 / BUG-1850

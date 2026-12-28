@@ -50,6 +50,17 @@ static int g_fail = 0;
         }                                                                \
     } while (0)
 
+static void test_host_puppet_damage()
+{
+    using npc::forward_host_puppet_hit;
+    // Guest 1 leads. A local turret, vehicle or unpaired NPC hits either Guest's puppet on Host.
+    CHECK(!forward_host_puppet_hit(false, true, true, false));
+    CHECK(forward_host_puppet_hit(true, false, true, false)); // Allowed Host PvP still reaches the Guest.
+    CHECK(forward_host_puppet_hit(false, true, true, true));  // Host leads the run.
+    CHECK(forward_host_puppet_hit(false, true, false, false)); // Ordinary non-GA NPC or attributed DoT.
+    CHECK(!forward_host_puppet_hit(false, false, true, true)); // No attributable hit.
+}
+
 static void test_migration_sender()
 {
     using namespace nest;
@@ -1762,6 +1773,7 @@ int main(int argc, char** argv)
     test_realign_rule();
     test_lifecycle();
     test_fingerprint();
+    test_host_puppet_damage();
     test_migration_sender();
     test_call_guard();
     test_off_main();
