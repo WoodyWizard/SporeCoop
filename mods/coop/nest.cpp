@@ -33,9 +33,13 @@ struct PendingMigrate {
     {
         if (have_sender && distance <= max_dist(pending))
             return SenderCheck::Accept;
-        // MSG_NEST can beat the next PlayerState. Keep the original radius and a fixed deadline.
+        // Start the sender wait once the nest is loaded, even if streaming already took a retry.
         if (!pending)
-            *this = {true, player, target, std::clamp(award, 0.f, kMaxMigrateDna), now, now + 0.1, now + 2.0};
+            *this = {true, player, target, std::clamp(award, 0.f, kMaxMigrateDna), now};
+        if (!sender_until) {
+            next_try = now + 0.1;
+            sender_until = now + 2.0;
+        }
         return now < sender_until ? SenderCheck::Retry : SenderCheck::Reject;
     }
 };
@@ -1685,7 +1689,8 @@ void tick(double now)
     if (!a_SetState || !a_Snap || !a_CreateInstance || !a_DestroyInstance || !a_NounGet)
         return;
     if (g_pending_migrate.active) {
-        if (!C.sess || creature_rivals::active() || now - g_pending_migrate.at > 60.0) {
+        if (!C.sess || creature_rivals::active() ||
+            (!g_pending_migrate.sender_until && now - g_pending_migrate.at > 60.0)) {
             g_pending_migrate = {};
         } else if (g_pending_migrate.sender_expired(now)) {
             H->log(M, SK_WARN, "nest: rejected remote Together nest migration from player %u: sender not near within 2 s",

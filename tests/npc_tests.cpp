@@ -77,6 +77,18 @@ static void test_migration_sender()
     }
     CHECK(claim(30, false, true, 80.f) == SenderCheck::Accept);
     CHECK(claim(30, true, true, 120.f) == SenderCheck::Accept); // Existing streaming allowance.
+
+    // MSG_NEST arrives first, the nest streams in after 0.5 s, PlayerState follows another 0.1 s later.
+    for (bool stale_puppet : {false, true}) {
+        m = {true, 1, nest, 25.f, 40., 40.5};
+        CHECK(claim(40.5, true, stale_puppet, 380.f) == SenderCheck::Retry);
+        CHECK(m.next_try == 40.6 && m.sender_until == 42.5 && m.at == 40.);
+        CHECK(claim(40.6, true, true, 1.f) == SenderCheck::Accept);
+        CHECK(claim(42.4, true, true, 380.f) == SenderCheck::Retry);
+        CHECK(m.sender_until == 42.5 && m.sender_expired(42.5));
+        CHECK(claim(42.5, true, false, 0.f) == SenderCheck::Reject);
+    }
+    m = {};
 }
 
 static game::LiveRef local_npc;
