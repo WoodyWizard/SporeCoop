@@ -2021,7 +2021,8 @@ uint32_t hold_modifier(void* c, bool end)
     }
     return 0;
 }
-void set_hand(void* c, int item) { thiscall<void>(a_SetHandheldItem, c, item, -1); } // -1: its own hand (+0xFC4)
+// Called only by outside-frame field writes, the hand pump and safe commands.
+void set_hand_now(void* c, int item) { thiscall<void>(a_SetHandheldItem, c, item, -1); } // own hand (+0xFC4)
 // BUG-0914: a member's staff or instrument is held in its hand while the animation it was taken in plays (the kind 5
 // timed modifier the attach 0xC240E0 adds with that animation's handle; #tribe-held-item), else in the resting grip.
 // The host's game takes the item inside its behaviour animations (a chief swinging its staff: `hold=1`); the guest's
@@ -2077,7 +2078,7 @@ bool g_hold_queued_fix = true;
 COOP_FIX("tribe.hold_queued", "BUG-0992", g_hold_queued_fix,
          "tribe: a guest's mirror holds its item while the host's member does even when the mirror's own gesture still runs (a short hold in the change animation was missed)");
 static uint32_t g_hold_only_ended;
-void hold_try(GEntry& e, double now);
+void hold_try_now(GEntry& e, double now);
 HoldEv g_hold_ev[4096];
 uint32_t g_hold_ev_n;
 void hold_ev(uint16_t id, char what, uint32_t a, uint32_t b)
@@ -2119,6 +2120,110 @@ struct HandRepair {
 };
 static std::vector<HandRepair> g_hand_repair;
 HandPlant g_hand_plant;
+
+using tribe_logic::HandOp;
+static tribe_logic::HandQueue g_hands;
+LIFECYCLE_STATE("tribe.hands", lifecycle::kSession | lifecycle::kWorld, nullptr,
+                [] { g_hands.clear(); }, [] { return g_hands.size(); });
+
+static bool hand_state(void* c, tribe_logic::HandState& state)
+{
+    if (!a_SetHandheldItem || game::mode_id() != modes::kTribe || game::leaving_stage() ||
+        !has_body(c) || game::is_dead(c))
+        return false;
+    state.item = F<int>(c, kHeldItemOff);
+    state.hand = F<int>(c, kHandOff);
+    game::drawn_state(c, nullptr, &state.animation);
+    state.track = main_track_handle(c);
+    return true;
+}
+
+static void apply_hand_change(const tribe_logic::HandChange& change)
+{
+    void* c = change.ref.p;
+    if (!hand_ready(c))
+        return;
+    const double now = H->time_seconds();
+    if (change.op == HandOp::Set) {
+        set_hand_now(c, change.item);
+        return;
+    }
+    if (change.op == HandOp::Repair) {
+        if (hand_model(c) == 0) {
+            set_hand_now(c, change.item);
+            g_hand_repairs++;
+            std::erase_if(g_hand_repair, [&](const auto& r) { return r.c == c && r.serial == change.ref.serial; });
+        }
+        return;
+    }
+    GEntry* e = g_guest.mirrors.find(change.member);
+    if (!is_guest() || !g_mirror_hold_fix || !e || e->ref.p != c || !mirror_ok(*e) || e->data.hold_at != change.since)
+        return;
+    GMember& m = e->data;
+    if (change.op == HandOp::Bind) {
+        if (m.hold_anim == change.hold_anim && m.hold_item == change.item)
+            hold_try_now(*e, now);
+        return;
+    }
+    if (!m.hold_bound || m.hold_anim || m.hold_anim_bound != change.hold_anim || hold_modifier(c, false))
+        return;
+    uint32_t cur = change.state.animation;
+    if (change.op == HandOp::Restart && m.hold_anim_bound) {
+        game::play_behaviour_anim(c, m.hold_anim_bound, 0, 1, -1);
+        m.relayed_anim = cur = m.hold_anim_bound;
+        m.anim_rx_at = now;
+    }
+    float sc = read_item_scale(c);
+    clear_pending_same(c, cur);
+    set_hand_now(c, change.item);
+    if (!game::alive(change.ref))
+        return;
+    if (g_hold_track_fix)
+        rebind_hold_to_main(c);
+    if (g_item_scale_fix && sc != 1.f)
+        apply_item_scale(c, sc);
+    m.hold_retries++;
+    m.hold_set_at = now;
+    g_anim.hold_retried++;
+    hold_ev(change.member, 'A', cur, m.hold_retries);
+}
+
+static void drain_hands(void* ticket)
+{
+    g_hands.drain(ticket, game::stage_epoch(modes::kTribe), hand_state, apply_hand_change);
+}
+
+static void queue_hand(void* c, HandOp op, int item, const GEntry* e = nullptr)
+{
+    if (item < 0 || item > 0x17)
+        return;
+    tribe_logic::HandChange change{game::live_ref(c, kMemberNoun), game::stage_epoch(modes::kTribe), {}, op, item};
+    if (!change.ref || !hand_state(c, change.state))
+        return;
+    if (e) {
+        change.member = e->id;
+        change.hold_anim = op == HandOp::Bind ? e->data.hold_anim : e->data.hold_anim_bound;
+        change.since = e->data.hold_at;
+    }
+    g_hands.request(change, H->run_outside_frame, drain_hands);
+}
+
+void set_hand(void* c, int item)
+{
+    if (game::inside_frame())
+        queue_hand(c, HandOp::Set, item);
+    else
+        set_hand_now(c, item);
+}
+
+// A relayed animation and its item can arrive together. Keep all track
+// cleanup, attachment, rebind and scale writes on the same outside-frame task.
+void hold_try(GEntry& e, double now)
+{
+    if (e.data.hold_anim && now - e.data.hold_at <= 3.0 && mirror_ok(e))
+        queue_hand(e.ref.p, HandOp::Bind, e.data.hold_item, &e);
+}
+
 static void hand_repair_tick(double now)
 {
     if (g_hand_plant.c) { // (tests: the planted call faulted and unwound past the command)
@@ -2145,10 +2250,9 @@ static void hand_repair_tick(double now)
         }
         int item = F<int>(c, kHeldItemOff);
         if (item > 0 && item <= 0x17 && hand_model(c) == 0) {
-            set_hand(c, item);
-            g_hand_repairs++;
-            H->log(M, SK_INFO, "tribe: member #%u's item %d is in its hand now that its body has the bone (%.1f s later, BUG-1335)",
-                   member_id(c), item, now - it->since);
+            queue_hand(c, HandOp::Repair, item);
+            ++it; // retry if the animation changed before the pump
+            continue;
         }
         it = g_hand_repair.erase(it);
     }
@@ -2193,23 +2297,9 @@ static void held_items_tick(double now)
                 } else if ((act == tribe_logic::HoldRetryAction::Retry ||
                             act == tribe_logic::HoldRetryAction::RestartAndRetry) &&
                            hand_ready(c)) {
-                    if (act == tribe_logic::HoldRetryAction::RestartAndRetry && m.hold_anim_bound) {
-                        game::play_behaviour_anim(c, m.hold_anim_bound, 0, 1, -1);
-                        m.relayed_anim = m.hold_anim_bound;
-                        m.anim_rx_at = now;
-                        cur = m.hold_anim_bound;
-                    }
-                    float sc = read_item_scale(c);
-                    clear_pending_same(c, cur);
-                    set_hand(c, item);
-                    if (g_hold_track_fix)
-                        rebind_hold_to_main(c);
-                    if (g_item_scale_fix && sc != 1.f)
-                        apply_item_scale(c, sc);
-                    m.hold_retries++;
-                    m.hold_set_at = now;
-                    g_anim.hold_retried++;
-                    hold_ev(id, 'A', cur, m.hold_retries);
+                    if (!m.hold_anim)
+                        queue_hand(c, act == tribe_logic::HoldRetryAction::RestartAndRetry ? HandOp::Restart : HandOp::Retry,
+                                   item, &e_);
                 }
             }
         }
@@ -2251,7 +2341,7 @@ static void apply_held_item(void* c, float v)
         g_hand_waits++;
         return;
     }
-    set_hand(c, item);
+    set_hand_now(c, item);
     if (g_item_sets++ < 20)
         H->log(M, SK_INFO, "tribe: member #%u's hand: item %d -> %d as in the host's game (BUG-0906)", member_id(c), cur, item);
 }
@@ -2321,7 +2411,7 @@ bool set_hand_slot(void* c, int want_slot)
     F<int>(c, kHandOff) = want_bone;
     F<int>(c, kHandOff + 4) = want_other;
     if (item > 0 && a_SetHandheldItem) {
-        set_hand(c, item);
+        set_hand_now(c, item);
         if (g_hold_track_fix)
             rebind_hold_to_main(c);
         if (g_item_scale_fix && sc != 1.f)

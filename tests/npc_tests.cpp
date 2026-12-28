@@ -30,6 +30,7 @@
 #include "max_hp_rule.h"
 #include "party_difficulty_logic.h"
 #include "social_logic.h"
+#include "tribe_logic.h"
 #include "editor_depth_logic.h"
 #define PLAYER_RULES_PURE_HELPERS_ONLY
 #include "player_rules.h"
@@ -181,6 +182,57 @@ static void test_field_dispatch()
     request(3);
     drain();
     CHECK((applied == std::vector<uint32_t>{1, 3}) && writes.size() == 0);
+    local_npc = {};
+}
+
+static void test_hand_changes()
+{
+    using namespace tribe_logic;
+    using Task = void (*)(void*);
+    static HandQueue queue;
+    static std::vector<std::pair<Task, void*>> tasks;
+    static HandState state{17, 3, 900, 21};
+    static uint32_t epoch = 1;
+    static std::vector<int> attached;
+    int member;
+    local_npc = {&member, 9, 0x18EB4B7u};
+    auto request = [](int item) {
+        queue.request({local_npc, epoch, state, HandOp::Bind, item},
+                      [](Task fn, void* data) { tasks.emplace_back(fn, data); },
+                      [](void* data) {
+                          queue.drain(data, epoch, [](void*, HandState& current) {
+                              current = state;
+                              return true;
+                          }, [](const HandChange& change) { attached.push_back(change.item); });
+                      });
+    };
+    auto pump = [] {
+        for (auto [fn, data] : std::exchange(tasks, {}))
+            fn(data);
+    };
+    request(1);
+    request(2);
+    CHECK(attached.empty() && tasks.size() == 1 && queue.size() == 1);
+    pump();
+    CHECK((attached == std::vector<int>{2}));
+    attached.clear();
+    auto stale = [&](auto& field) {
+        request(3);
+        ++field;
+        pump();
+        CHECK(attached.empty() && queue.size() == 0);
+    };
+    stale(state.item);
+    stale(state.hand);
+    stale(state.animation);
+    stale(state.track); // same animation restarted
+    stale(local_npc.serial);
+    stale(epoch);
+    request(4);
+    queue.clear();
+    request(5);
+    pump();
+    CHECK((attached == std::vector<int>{5}));
     local_npc = {};
 }
 
@@ -1569,6 +1621,7 @@ int main(int argc, char** argv)
     test_npc_removals();
     test_proxy_spawn_pass();
     test_field_dispatch();
+    test_hand_changes();
     test_field_original();
     test_field_mirror();
     test_destroy_pump();
