@@ -40,8 +40,32 @@ static void test_carryover_receipt()
     CHECK(!receipt(1, "other", -50), "carryover receipt must match receiving player");
     net::Reader empty(nullptr, 0);
     CHECK(!ledger.receive_ack(1, "guest", empty), "truncated receipt does not consume delivery");
-    CHECK(receipt(1, "guest", -50) == -50, "signed carryover debits wallet");
+    // Every candidate is a valid signed wire amount. Only one matches the delivered balances.
+    for (int32_t wrong : {50, -49, 0, 9000}) {
+        auto outstanding = ledger;
+        CHECK(!receipt(1, "guest", wrong), "wrong carryover delta cannot change the guest wallet");
+        CHECK(ledger.by_key.count("guest") == 1, "wrong delta preserves the pending carryover");
+        ledger = outstanding;
+    }
+    ledger.record_host(1u << 2, 90);
+    CHECK(receipt(1, "guest", -50) == -50, "signed carryover uses balances frozen at send");
     CHECK(!receipt(1, "guest", -50), "duplicate receipt cannot debit twice");
+    ledger.record_guest("guest", 1u << 3, 120);
+    ledger.mark_sent(1, "guest");
+    ledger.on_slot_disconnect(1);
+    ledger.mark_sent(2, "guest");
+    CHECK(!receipt(1, "guest", 30), "reconnecting invalidates the old slot receipt");
+    CHECK(receipt(2, "guest", 30) == 30, "reissued carryover credits the new slot once");
+    for (int32_t shared_ack : {0, 30}) {
+        ledger.record_guest("guest", 1u << 3, 120);
+        ledger.mark_sent(1, "guest", true);
+        CHECK(!receipt(1, "guest", -30), "shared carryover rejects unrelated receipts");
+        CHECK(receipt(1, "guest", shared_ack) == 0, "shared carryover never adjusts a personal wallet");
+    }
+    ledger.record_guest("guest", 1u << 3, 90);
+    ledger.mark_sent(1, "guest");
+    CHECK(!receipt(255, "guest", 0), "invalid receipt slot rejected before indexing");
+    CHECK(receipt(1, "guest", 0) == 0, "equal personal balances consume a zero receipt");
 }
 
 static void test_progress_and_parts()

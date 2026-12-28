@@ -1405,6 +1405,8 @@ struct CellCarryoverLedger {
     struct Delivery {
         std::string key;
         bool sent = false;
+        int32_t delta = 0;
+        bool shared_pool = false;
     };
     Delivery in_flight[rivals::kMaxPlayers];
 
@@ -1460,11 +1462,11 @@ struct CellCarryoverLedger {
         return true;
     }
 
-    void mark_sent(uint8_t pid, const std::string& key)
+    void mark_sent(uint8_t pid, const std::string& key, bool shared_pool = false)
     {
-        CellCarryoverMsg tmp{};
-        if (peek_delivery(pid, key, tmp))
-            in_flight[pid] = {key, true};
+        CellCarryoverMsg sent{};
+        if (peek_delivery(pid, key, sent))
+            in_flight[pid] = {key, true, sent.guest_leftover_dna - sent.host_leftover_dna, shared_pool};
     }
 
     void on_slot_disconnect(uint8_t pid)
@@ -1488,10 +1490,17 @@ struct CellCarryoverLedger {
     // A zero adjustment is a valid receipt for a shared pool or equal balances.
     std::optional<int32_t> receive_ack(uint8_t pid, const std::string& key, net::Reader& r)
     {
-        int32_t delta = 0;
-        if (!read_cell_carryover_ack(r, delta) || !ack(pid, key))
+        int32_t reported = 0;
+        if (!rivals::valid_player(pid) || !read_cell_carryover_ack(r, reported))
             return std::nullopt;
-        return delta;
+        const auto& delivery = in_flight[pid];
+        // Older guests can echo the raw difference even for shared DNA. Neither form credits a shared pool.
+        if (reported != delivery.delta && !(delivery.shared_pool && reported == 0))
+            return std::nullopt;
+        const int32_t adjustment = delivery.shared_pool ? 0 : delivery.delta;
+        if (!ack(pid, key))
+            return std::nullopt;
+        return adjustment;
     }
 };
 

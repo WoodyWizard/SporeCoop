@@ -615,6 +615,12 @@ static void queue_local_part_relock(int part_idx)
     }
 }
 
+static bool shared_creature_pool()
+{
+    return !own_progress::active() && !creature_rivals::use_own_progress() &&
+           settings::get(settings::kSharedDna) == own_progress::kShared;
+}
+
 // Pass 2C #8: Apply exact Cell->Creature gVerbTable twin unlock/lock delta and leftover Cell DNA carryover
 // outside the D3D9 frame on Guest entry into Creature stage.
 static void apply_cell_carryover_task(void*)
@@ -655,9 +661,7 @@ static void apply_cell_carryover_task(void*)
     const float cur_dna = game::dna();
     // Pass 3 (CC-06): in Shared Pool Creature Together (all.shared_dna == 1), players share one pool;
     // personal Cell carryover DNA adjustments apply only in Own Wallet / Own Progress / Creature Rivals.
-    const bool shared_pool_together = !own_progress::active() && !creature_rivals::use_own_progress() &&
-                                      settings::get(settings::kSharedDna) == own_progress::kShared;
-    if (!shared_pool_together) {
+    if (!shared_creature_pool()) {
         const float want_dna = compute_carryover_creature_dna(cur_dna, g_carryover_msg.guest_leftover_dna,
                                                               g_carryover_msg.host_leftover_dna, &dna_delta);
         if (dna_delta != 0 && std::isfinite(want_dna))
@@ -2061,7 +2065,7 @@ void rivals_tick(double now)
                     net::Writer cw;
                     cell_rivals_logic::write_cell_carryover(cw, cm);
                     if (rivals::send_faction_to(pl.id, rivals::Stage::Cell, cell_rivals_logic::kSubCellCarryover, cw)) {
-                        g_carryover_ledger.mark_sent(pl.id, pkey);
+                        g_carryover_ledger.mark_sent(pl.id, pkey, shared_creature_pool());
                         H->log(M, SK_INFO,
                                "cell_rivals: sent Cell->Creature carryover to player %u (%s): parts=0x%04X (host=0x%04X) dna=%d (host=%d)",
                                (unsigned)pl.id, pkey.c_str(), (unsigned)cm.guest_parts_mask,
