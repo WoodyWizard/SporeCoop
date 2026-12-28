@@ -185,11 +185,13 @@ bool Connection::build_packet(uint32_t now, std::vector<uint8_t>& out, bool reli
         if (g_fix.first_ack) // read at the first packet, so a test can switch it per connection
             local_seq_ = 1;
     }
-    uint16_t seq = local_seq_++;
+    uint32_t seq = local_seq_++;
     uint64_t seq64 = ++total_seq_;
-    w.u16(seq);
-    w.u16(remote_seq_);
+    w.u16((uint16_t)seq);
+    w.u16((uint16_t)remote_seq_);
     AckBits bits = have_remote_ ? recv_bits_ : AckBits{};
+    if (peer_seq32)
+        bits.hi = (uint32_t)bits.hi | ((uint64_t)(seq >> 16) << 32) | ((uint64_t)(remote_seq_ >> 16) << 48);
     w.raw(&bits.lo, 8);
     w.raw(&bits.hi, 8);
     size_t count_pos = w.size();
@@ -339,8 +341,8 @@ bool Connection::on_packet(const uint8_t* data, size_t n, uint32_t now, const De
     r.u16();
     if (r.u32() != conn_id)
         return false; // a late packet of an earlier connection from the same address
-    uint16_t seq = r.u16();
-    uint16_t ack = r.u16();
+    uint32_t seq = r.u16();
+    uint32_t ack = r.u16();
     AckBits ackbits;
     if (r.left() >= 16) {
         memcpy(&ackbits.lo, r.cur(), 8);
@@ -351,28 +353,36 @@ bool Connection::on_packet(const uint8_t* data, size_t n, uint32_t now, const De
     if (!r.ok())
         return false;
 
+    const unsigned window = ack_window();
+    if (peer_seq32) {
+        seq |= (uint32_t)(ackbits.hi >> 32) << 16;
+        ack |= (uint32_t)(ackbits.hi >> 48) << 16;
+    }
+    // Reject stale datagrams before consuming either their ACKs or a recycled
+    // reliable id. A retransmission always has its own fresh packet sequence.
+    const uint32_t mask = peer_seq32 ? UINT32_MAX : UINT16_MAX;
+    const uint32_t forward = (seq - remote_seq_) & mask;
+    if (!have_remote_) {
+        have_remote_ = true;
+        remote_seq_ = seq;
+        recv_bits_.clear();
+    } else if (forward && forward <= mask / 2) {
+        recv_bits_.shift(forward);
+        if (forward <= kAckWindow)
+            recv_bits_.set(forward - 1u);
+        remote_seq_ = seq;
+    } else {
+        const uint32_t age = (remote_seq_ - seq) & mask;
+        if (!age || age > kAckWindow || recv_bits_.test(age - 1))
+            return true;
+        recv_bits_.set(age - 1);
+    }
+
     stats.packets_recv++;
     stats.bytes_recv += n;
     last_recv_ms = now;
     ack_pending_ = true;
     recv_since_send_++;
-
-    // receive window
-    if (!have_remote_) {
-        have_remote_ = true;
-        remote_seq_ = seq;
-        recv_bits_.clear();
-    } else if (seq_greater(seq, remote_seq_)) {
-        uint16_t shift = (uint16_t)(seq - remote_seq_);
-        recv_bits_.shift(shift);
-        if (shift <= kAckWindow)
-            recv_bits_.set(shift - 1u); // the previous latest
-        remote_seq_ = seq;
-    } else {
-        uint16_t diff = (uint16_t)(remote_seq_ - seq);
-        if (diff >= 1 && diff <= kAckWindow)
-            recv_bits_.set(diff - 1u);
-    }
 
     // acks for our packets (reliable and unreliable tracked separately so bursts never evict unacked reliable SentPkts)
     auto check_acks = [&](std::deque<SentPkt>& q, size_t cap) {
@@ -380,14 +390,14 @@ bool Connection::on_packet(const uint8_t* data, size_t n, uint32_t now, const De
         for (auto& p : q) {
             if (p.acked)
                 continue;
-            if (p.seq == ack) {
+            const uint32_t diff = (ack - p.seq) & mask;
+            if (!diff) {
                 ack_packet(p, now);
                 continue;
             }
-            uint16_t diff = (uint16_t)(ack - p.seq);
-            if (diff >= 1 && diff <= kAckWindow && ackbits.test(diff - 1u))
+            if (diff <= window && ackbits.test(diff - 1u))
                 ack_packet(p, now);
-            else if (!p.lost && diff >= kLostAfter && diff <= kAckWindow) { // counted once (support statistics);
+            else if (!p.lost && diff >= kLostAfter && diff <= window) { // counted once (support statistics);
                 // further back the ack bits say nothing (a bulk transfer outruns them): not counted
                 p.lost = true;
                 stats.lost++;

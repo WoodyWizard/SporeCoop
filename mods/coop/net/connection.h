@@ -107,6 +107,11 @@ public:
     // 0.7.2 peer read every piece as a whole message (long chat lost, the species table emptied).
     // false (the safe side) until the handshake says otherwise
     bool peer_split = false;
+    // Negotiated in HELLO/WELCOME. Reuse the oldest 32 ACK bits for two high
+    // words, keeping the packet size and maximum payload identical for both modes.
+    static constexpr uint32_t kCapSeq32 = 128;
+    bool peer_seq32 = false;
+    unsigned ack_window() const { return peer_seq32 ? kAckWindow - 32 : kAckWindow; }
     // the largest reliable message that goes in one packet (no split needed)
     // (kMaxPacket 1200 - the 31-byte header - type, flags, len, rel_id; checked in connection.cpp)
     static constexpr size_t kMaxSingle = 1200 - 31 - 6;
@@ -157,7 +162,7 @@ private:
         int sends = 0;
     };
     struct SentPkt {
-        uint16_t seq;
+        uint32_t seq;
         uint64_t seq64 = 0; // monotonic send sequence (wrap-safe expiry before 16-bit seq reuse)
         uint32_t time;
         std::vector<uint32_t> rel_ids;
@@ -171,10 +176,10 @@ private:
     // BUG-0030: the first packet is seq 1. A peer that has received nothing writes ack 0 (with no ack
     // bits); with a first packet of seq 0 that "acknowledged" it, and a lost first packet of the host
     // (the WELCOME) was never resent: the join failed after 10 s. No wire change.
-    uint16_t local_seq_ = 0;
+    uint32_t local_seq_ = 0;
     uint64_t total_seq_ = 0;
     bool seq_started_ = false;
-    uint16_t remote_seq_ = 0;
+    uint32_t remote_seq_ = 0;
     AckBits recv_bits_;
     bool have_remote_ = false;
     bool ack_pending_ = false;

@@ -6754,6 +6754,51 @@ static void test_reliable_id_wrap_delayed_ack()
     CHECK(delivered == 65537 && a.pending_reliable() == 0 && a.rel_acked(0, 1));
 }
 
+// A 66 MB world crosses both wire counters. The first packet and its ACK are
+// duplicated exactly one full turn later, when the replacement chunk is lost.
+static void test_world_packet_wrap()
+{
+    Connection a, b;
+    a.peer_seq32 = b.peer_seq32 = true;
+    Writer chunk;
+    chunk.data.resize(1024);
+    uint32_t delivered = 0;
+    bool ordered = true;
+    auto receive = [&](uint8_t type, Reader& r) {
+        if (type != MSG_WORLD_CHUNK || r.u32() != delivered++)
+            ordered = false;
+    };
+    auto ignore = [](uint8_t, Reader&) {};
+    std::vector<uint8_t> packet, ack, old_packet, old_ack;
+    uint32_t now = 1000;
+    auto feedback = [&] {
+        b.ack_now();
+        CHECK(b.build_packet(now, ack));
+        CHECK(a.on_packet(ack.data(), ack.size(), now, ignore));
+    };
+    for (uint32_t i = 0; i < 66000; ++i) {
+        ++now;
+        memcpy(chunk.data.data(), &i, 4);
+        a.send_reliable(MSG_WORLD_CHUNK, chunk);
+        CHECK(a.build_packet(now, packet));
+        if (i == 65536) {
+            a.on_packet(old_ack.data(), old_ack.size(), now, ignore);
+            CHECK(a.pending_reliable() == 1 && a.pending_bytes() == chunk.size());
+            b.on_packet(old_packet.data(), old_packet.size(), now, receive);
+            CHECK(delivered == i && ordered);
+            now += 2000;
+            CHECK(a.build_packet(now, packet));
+        }
+        CHECK(b.on_packet(packet.data(), packet.size(), now, receive));
+        feedback();
+        if (i == 0) {
+            old_packet = packet;
+            old_ack = ack;
+        }
+    }
+    CHECK(delivered == 66000 && ordered && !a.pending_reliable() && a.stats.resends == 1);
+}
+
 // Wrap-safe SentPkt expiry (BUG-2117): after a lost reliable packet and a full 65536-packet 16-bit seq wrap
 // under rare reliable traffic (1 in 100 packets), SRTT must stay near true 10 ms RTT and retry delay ~100 ms.
 static void test_seq_wrap_rtt_stability()
@@ -7689,6 +7734,7 @@ int main(int argc, char** argv)
         {"test_net20_chat_and_net27_lobby_clamp", test_net20_chat_and_net27_lobby_clamp},
         {"test_net21_utf8_and_wire_truncation", test_net21_utf8_and_wire_truncation},
         {"test_reliable_id_wrap_delayed_ack", test_reliable_id_wrap_delayed_ack},
+        {"test_world_packet_wrap", test_world_packet_wrap},
         {"test_seq_wrap_rtt_stability", test_seq_wrap_rtt_stability},
         {"test_session_split_receive_flush", test_session_split_receive_flush},
         {"test_bug2130_initial_pose_after_welcome", test_bug2130_initial_pose_after_welcome},

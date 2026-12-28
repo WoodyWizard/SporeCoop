@@ -170,6 +170,7 @@ void Session::start_hello(const Endpoint& ep, uint32_t now)
     h.build = build;
     h.name = my_name_;
     h.ext = send_caps;
+    h.caps |= Connection::kCapSeq32;
     h.version = version;
     h.has_token = rejoin_token != 0;
     h.token = rejoin_token;
@@ -1007,6 +1008,9 @@ void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
             wl.world = world;
             wl.players = players();
             wl.ext = send_caps;
+            p.conn.peer_seq32 = send_caps && (h.caps & Connection::kCapSeq32);
+            if (p.conn.peer_seq32)
+                wl.caps |= Connection::kCapSeq32;
             wl.host_version = version;
             wl.families = families;
             if (!send_families)
@@ -1172,6 +1176,7 @@ void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
         p.accepted = true;
         p.conn.ack_now(); // BUG-2130: promptly ACK WELCOME so host can release held initial pose
         p.caps = wl.caps;
+        p.conn.peer_seq32 = send_caps && (wl.caps & Connection::kCapSeq32);
         p.conn.peer_split = (wl.caps & CAP_SPLIT) != 0;
         if (g_fix.name_clean) { // BUG-0774
             wl.host_version = utf8::clean_text(wl.host_version, kVersionMax);
@@ -1416,7 +1421,7 @@ void Session::flush(uint32_t now)
         // round trip (LAN), a third on the internet; unreliable messages are stale by the next frame,
         // so they all go out (up to 64 more packets): a cell pool snapshot is one ~900-byte chunk per
         // 14 cells and used to push the player state queued after it past the limit
-        int burst = p->conn.rtt_ms < 40.f ? (int)kAckWindow : (int)kAckWindow / 3;
+        int burst = (int)p->conn.ack_window() / (p->conn.rtt_ms < 40.f ? 1 : 3);
         for (int i = 0; i < burst || (i < burst + 64 && p->conn.unreliable_queued() > 0); i++) {
             // BUG-2129: reserve packet 1 inside the normal burst after the first pose packet for
             // eligible reliable work so continuous unreliable snapshots cannot starve chat or events.
