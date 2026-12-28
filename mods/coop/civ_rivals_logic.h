@@ -271,7 +271,7 @@ struct NationMemory {
         uint32_t best_pol = 0;
         float best_d = kCapitalMatchRadius;
         for (const auto& c : live_civs) {
-            if (!c.pol_id || c.city_count <= 0 || is_taken(c.pol_id))
+            if (!c.pol_id || c.city_count <= 0 || is_taken(c.pol_id) || is_reserved_for_other(c.pol_id, key))
                 continue;
             float d = dist3(c.cap_pos, sv.cap_pos);
             if (d <= best_d) {
@@ -291,6 +291,22 @@ struct NationMemory {
             if (sv.pol_id == pol_id && k != requester_key)
                 return true;
         return false;
+    }
+
+    std::vector<BaseCandidate> fresh_candidates(const std::string& key,
+                                                const std::vector<BaseCandidate>& live_civs,
+                                                const std::vector<uint32_t>& taken) const
+    {
+        // Apply the same ID and capital matching as a rejoin, regardless of roster order.
+        // Leave an empty pool empty so the host can spawn a new site.
+        auto pool = live_civs;
+        for (const auto& [owner, saved] : by_key) {
+            if (owner == "host" || owner == key || std::find(taken.begin(), taken.end(), saved.pol_id) != taken.end())
+                continue;
+            if (uint32_t pol = find_reclaim(owner, live_civs, taken))
+                std::erase_if(pool, [pol](const BaseCandidate& c) { return c.pol_id == pol; });
+        }
+        return pool;
     }
 
     // True if ANY remembered player owns `pol_id` (keeps NPC AI paused during brief disconnects).

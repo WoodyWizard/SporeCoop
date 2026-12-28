@@ -544,6 +544,25 @@ static void test_rejoin_nation_memory_and_store_codec()
     };
     assert(mem.find_reclaim("dermogen", reloaded, {}) == 0x3009u);
 
+    const auto& original = mem.by_key.begin()->first;
+    // A newcomer joining first must leave the saved capital for its returning owner, even with a new ID.
+    auto newcomer = [&](const std::vector<BaseCandidate>& candidates) {
+        auto pool = mem.fresh_candidates("new", candidates, {});
+        return select_base_nation({100.f, 200.f, 310.f}, pool, rivals::BaseDistance::Near);
+    };
+    assert(newcomer(live) == 0x2285u);
+    assert(newcomer(reloaded) == 0x3010u);
+    assert(newcomer({live.front()}) == 0u);
+    assert(newcomer({reloaded.front()}) == 0u);
+    assert(mem.find_reclaim(original, reloaded, {newcomer(reloaded)}) == 0x3009u);
+
+    // A location fallback cannot override a different owner's exact nation ID.
+    NationMemory overlap = mem;
+    overlap.remember("returning", 0x3009u, reloaded.front().cap_pos, kCitySpecEconomic);
+    assert(overlap.find_reclaim(original, reloaded, {}) == 0u);
+    assert(overlap.find_reclaim("returning", reloaded, {}) == 0x3009u);
+    assert(newcomer({reloaded.back()}) == 0x3010u);
+
     // Zero-city (eliminated) nation is not reclaimed
     std::vector<BaseCandidate> dead = {
         {0x2282u, {100.0f, 200.0f, 300.0f}, 0, 10, false},

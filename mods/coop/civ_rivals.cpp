@@ -4427,9 +4427,8 @@ static void host_ensure_assignments(double now)
             return (left > 0 && left <= 64) ? (int)left : 0;
         };
         auto has_large_coastal_cand = [&]() -> bool {
-            for (const auto& bc : cands) {
-                if (g_fix_civ_rejoin_nation && g_saved_nations.is_reserved_pol(bc.pol_id))
-                    continue;
+            auto pool = g_fix_civ_rejoin_nation ? g_saved_nations.fresh_candidates("", cands, taken) : cands;
+            for (const auto& bc : pool) {
                 if (!bc.is_small && bc.is_coastal)
                     return true;
             }
@@ -4480,16 +4479,7 @@ static void host_ensure_assignments(double now)
             if (pref_h >= 0)
                 want_native = history::history_spec_to_native_city((uint8_t)(pref_h + 1));
 
-            // Exclude nations reserved for OTHER disconnected players when unreserved NPCs exist (BUG-1581)
-            std::vector<BaseCandidate> pool;
-            if (g_fix_civ_rejoin_nation) {
-                for (const auto& bc : cands)
-                    if (!g_saved_nations.is_reserved_for_other(bc.pol_id, pkey))
-                        pool.push_back(bc);
-            }
-            if (pool.empty())
-                pool = cands;
-
+            auto pool = g_fix_civ_rejoin_nation ? g_saved_nations.fresh_candidates(pkey, cands, taken) : cands;
             pick = select_base_nation(host_cap, pool, rivals::base_distance(), taken, g_fix_civ_large_start,
                                       own_tribe ? want_native : -1);
         }
