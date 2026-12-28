@@ -1714,6 +1714,59 @@ struct GuestWalletWorldPolicy {
     }
 };
 
+// Pass 4 (SGA-01): While re-applying the landed mirror right after SaveGame, force the landed
+// planet back into want + todo/own_todo even if it was dropped from m.wanted while landed.
+inline constexpr bool should_force_reapply_landed_mirror(bool reapplying_landed, uint32_t reapply_planet,
+                                                         bool already_wanted, bool in_mirror_planets)
+{
+    return reapplying_landed && reapply_planet != 0u && !already_wanted && in_mirror_planets;
+}
+
+// Pass 4 (SGA-02): Refuse to unapply a mirror in colonize() while landed on ANY planet of that mirror.
+inline constexpr bool should_wait_colonize_mirror_unapply(int context, uint32_t active_planet,
+                                                          bool active_on_same_mirror)
+{
+    return context == 0 && active_planet != 0u && active_on_same_mirror;
+}
+
+// Pass 4 (SGA-06): Determine whether a live save-strip noun carrying `pol` should be stripped.
+// During a SaveGame landed on an own_star mirror (whose record was reverted to tech=0), live my_pol()
+// colony nouns must also be stripped while NEVER stripping the player's own UFO (kUfoNoun).
+inline constexpr bool should_strip_mirror_noun_pol(uint32_t noun, uint32_t pol, uint32_t my_pol, bool is_mirror_pol,
+                                                   bool saving_own_mirror, uint32_t ufo_noun)
+{
+    if (pol == 0u || pol == 0xFFFFFFFFu)
+        return false;
+    if (my_pol != 0xFFFFFFFFu && pol == my_pol)
+        return saving_own_mirror && noun != ufo_noun;
+    return is_mirror_pol;
+}
+
+// Pass 4 (SGA-11): Keep a delegated Guest Armada raid alive on a mirrored Host colony while
+// space_contracts is actively running that wave on the planet we are landed on.
+inline constexpr bool should_keep_helper_raid_for_armada(uint32_t planet, uint32_t here, bool guest_armada_on_planet)
+{
+    return planet != 0u && planet == here && guest_armada_on_planet;
+}
+
+// Pass 4 (SGA-11): Map delegated Guest Armada wave raid state/timers to wire progress status:
+// 0 = still running, 1 = wave won, 2 = wave failed (plundered), 3 = aborted/timeout (retry, never bogus win).
+inline constexpr uint8_t classify_guest_armada_outcome(int raid_result, bool ships_seen, bool alive_empty,
+                                                       double since_last_alive, double since_start)
+{
+    if (raid_result == 7)
+        return 3u;
+    if (raid_result == 5)
+        return 1u;
+    if (raid_result == 6)
+        return 2u;
+    if (!ships_seen && since_start > 30.0)
+        return 3u;
+    if (ships_seen && alive_empty && since_last_alive > 20.0)
+        return 1u;
+    return 0u;
+}
+
 } // namespace spacerivals
 
 // Portable Space shared-colony spice synchronization logic (BUG-0537, BUG-1039, BUG-1682, BUG-2128, E4).

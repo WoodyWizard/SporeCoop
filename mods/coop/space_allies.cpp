@@ -46,6 +46,7 @@
 #include "space_logic.h"
 #include "space_map.h"
 #include "space_rivals.h"
+#include "space_rivals_logic.h"
 #include "squadron.h"
 #include "sporekit_game.hpp"
 #include "wire/space_allies.h"
@@ -55,6 +56,10 @@
 using skg::cdecl_call;
 using skg::thiscall;
 using skg::vcall;
+
+namespace spacecontracts {
+bool guest_armada_active_on(uint32_t planet);
+}
 
 namespace spaceallies {
 
@@ -1042,6 +1047,8 @@ static void add_planet_own(Mirror& m, void* rec)
 static const char* kOwnStar = "your own star system";
 static bool g_reapplying_landed = false;
 CALL_GUARD("space_allies.reapplying_landed", g_reapplying_landed); // Pass 3 (PRB-04)
+static uint32_t g_landed_reapply_planet = 0; // Pass 4 (SGA-01)
+static uint32_t g_saving_own_mirror_planet = 0; // Pass 4 (SGA-06)
 static bool g_mirror_save_strip_fix = true;
 COOP_FIX("allies.mirror_save_strip", "BUG-1675", g_mirror_save_strip_fix,
          "space: temporarily unapply a landed partner mirror empire around SaveGame so synthetic mirror state never leaks into saves");
@@ -1255,6 +1262,24 @@ static void apply(Mirror& m)
         want.insert(p);
         todo.push_back({star, rec});
     }
+    // Pass 4 (SGA-01): When re-applying the landed mirror immediately after SaveGame, force the landed
+    // planet back into want + todo/own_todo even if the partner lost it from m.wanted while we were
+    // landed, so ensure_empire(m) re-inserts m.emp and restores rec+0x15C for the live cities.
+    if (spacerivals::should_force_reapply_landed_mirror(g_reapplying_landed, g_landed_reapply_planet,
+                                                        want.count(g_landed_reapply_planet) != 0,
+                                                        m.planets.count(g_landed_reapply_planet) != 0)) {
+        auto lit = m.planets.find(g_landed_reapply_planet);
+        void* rec = planet_record(g_landed_reapply_planet);
+        void* star = rec ? spacecoop::star_record(g_landed_reapply_planet & 0xFFFFFFu) : nullptr;
+        if (lit != m.planets.end() && rec && star) {
+            m.skipped.erase(g_landed_reapply_planet);
+            want.insert(g_landed_reapply_planet);
+            if (lit->second.own)
+                own_todo.push_back(rec);
+            else
+                todo.push_back({star, rec});
+        }
+    }
     // colonies the partner lost (or that are blocked now): undone, unless I am on that planet
     void* ap = context() == 0 ? active_planet_record() : nullptr;
     for (auto it = m.planets.begin(); it != m.planets.end();) {
@@ -1404,12 +1429,12 @@ static bool strip_mirror_nouns(void* obj, uint32_t noun)
             owner_pol = F<uint32_t>(owner, 0x30);
     }
     uint32_t pol = spacelogic::resolve_mirror_strip_pol(own_pol, owner_pol);
-    if (pol == 0u || pol == 0xFFFFFFFFu)
-        return false;
     uint32_t mp = my_pol();
-    if (mp != 0xFFFFFFFFu && pol == mp)
-        return false;
-    if (mirror_pol(pol) || g_saving_mirror_pols.count(pol) != 0) {
+    bool is_mir = (pol != 0u && pol != 0xFFFFFFFFu) && (mirror_pol(pol) || g_saving_mirror_pols.count(pol) != 0);
+    // Pass 4 (SGA-06): Also strip live my_pol() colony nouns (excluding kUfoNoun) while saving landed on an
+    // unapplied own_star mirror so tech=0 saves never bake live my_pol() cities.
+    if (spacerivals::should_strip_mirror_noun_pol(noun, pol, mp, is_mir, g_saving_own_mirror_planet != 0u,
+                                                  spacelogic::kUfoNoun)) {
         g_mirror_nouns_stripped++;
         return true;
     }
@@ -1420,6 +1445,8 @@ static void save_game_before()
 {
     g_landed_strip = {};
     g_landed_unapplied = nullptr;
+    g_landed_reapply_planet = 0;
+    g_saving_own_mirror_planet = 0;
     g_saving_mirror_pols.clear();
     bool any = false;
     for (auto& [n, m] : g_m) {
@@ -1440,11 +1467,17 @@ static void save_game_before()
                 unapplied_any = true;
             }
             if (g_mirror_save_strip_fix && landed && landed->applied) {
-                // BUG-1675: temporarily unapply the landed mirror around synchronous SaveGame (restore_planet keeps
-                // cCivData/cCityData alive without freeing them) and re-apply it immediately after o_Save returns so
-                // neither the synthetic cEmpire nor star/planet mutations leak into stars.db or .spo.
+                // BUG-1675 + Pass 4 (SGA-01/SGA-06): temporarily unapply the landed mirror around synchronous
+                // SaveGame (restore_planet keeps cCivData/cCityData alive without freeing them) and re-apply
+                // it immediately after o_Save returns so neither synthetic cEmpire nor star/planet mutations
+                // leak into stars.db or .spo. Track ap_id for forced reapply and own_star noun stripping.
+                auto pit = landed->planets.find(ap_id);
+                bool landed_own = (pit != landed->planets.end() && pit->second.own);
                 unapply(*landed);
                 g_landed_unapplied = landed;
+                g_landed_reapply_planet = ap_id;
+                if (landed_own)
+                    g_saving_own_mirror_planet = ap_id;
                 unapplied_any = true;
             }
             if (unapplied_any) {
@@ -1506,11 +1539,13 @@ static void save_game_before()
 
 static void save_game_after(bool wrote)
 {
+    g_saving_own_mirror_planet = 0;
     if (g_landed_unapplied) {
         callguard::Hold reapply_guard(g_reapplying_landed);
         apply(*g_landed_unapplied);
         g_landed_unapplied = nullptr;
     }
+    g_landed_reapply_planet = 0;
     if (g_landed_strip.emp) {
         if (g_landed_strip.had_ufo && readable((uint8_t*)g_landed_strip.emp + 0xB8, 12))
             memcpy((uint8_t*)g_landed_strip.emp + 0xB8, g_landed_strip.ufo_prev, 12);
@@ -1932,6 +1967,9 @@ static void helper_raids()
         if (id)
             raided.insert(id);
         Mirror* m = mirror_of_planet(id);
+        // Pass 4 (SGA-11): Keep delegated Guest Armada waves alive on mirrored Host colonies.
+        if (spacerivals::should_keep_helper_raid_for_armada(id, here, spacecontracts::guest_armada_active_on(id)))
+            continue;
         bool allied = m && m->online && m->id < net::kMaxPlayers && !spacerivals::stage_rivals_wanted() &&
                       !spacerivals::active() && spacerivals::can_jump_to_partner(m->id);
         bool keep_live_fight = allied && id == here && ships.count(mi) && ships[mi] > 0 && spaceext::is_host();
@@ -2476,6 +2514,9 @@ static void forget_all()
     g_pending_host_shared_colonies.clear();
     g_guest_kept_mirrors.clear();
     g_kept_mirrors_hash = 0;
+    g_landed_unapplied = nullptr;
+    g_landed_reapply_planet = 0;
+    g_saving_own_mirror_planet = 0;
 }
 
 // lifecycle-exempt: a Space feature (space_ext.h), run by spaceext::session_end_all from the spacecoop.session hook
@@ -2489,6 +2530,9 @@ static void on_session_end()
     g_pending_host_shared_colonies.clear();
     g_guest_kept_mirrors.clear();
     g_kept_mirrors_hash = 0;
+    g_landed_unapplied = nullptr;
+    g_landed_reapply_planet = 0;
+    g_saving_own_mirror_planet = 0;
 }
 
 // ---------------- the Space page ----------------
@@ -2661,6 +2705,30 @@ static std::string take_npc_star(void* star, uint32_t owner, uint32_t pol, uint3
     return "";
 }
 
+// Pass 4 (SGA-07): Permanently detach an own_star mirror entry once colonize() adopts the planet
+// into our own empire so a subsequent SaveGame/unapply(m) never reverts rec+0x194 to tech=0.
+static void detach_own_star_mirror(uint32_t id)
+{
+    void* ap = context() == 0 ? active_planet_record() : nullptr;
+    for (auto& [n, m] : g_m) {
+        auto it = m.planets.find(id);
+        if (it == m.planets.end() || !it->second.own)
+            continue;
+        if (!it->second.on && !it->second.civ.empty() && it->second.rec != ap)
+            free_detached_civs(it->second.civ);
+        else
+            it->second.civ.clear(); // rec+0x15C now permanently owns the colony cCivData
+        if (it->second.rec)
+            vcall<void>(it->second.rec, 1);
+        m.planets.erase(it);
+        m.wanted.erase(std::remove(m.wanted.begin(), m.wanted.end(), id), m.wanted.end());
+        m.skipped.erase(id);
+        if (H && M)
+            H->log(M, SK_INFO, "space allies: detached adopted own-star mirror colony %08X from '%s'", id,
+                   m.name.c_str());
+    }
+}
+
 static std::string colonize(uint32_t id, bool restore, const std::set<uint32_t>* batch = nullptr)
 {
     void* me = player_empire();
@@ -2678,6 +2746,13 @@ static std::string colonize(uint32_t id, bool restore, const std::set<uint32_t>*
         if (cur_owner != 0xFFFFFFFFu && cur_owner != pol) {
             for (auto& [n, m] : g_m) {
                 if (m.applied && m.emp && m.pol == cur_owner) {
+                    // Pass 4 (SGA-02): Refuse to unapply mirror `m` while landed on ANY planet belonging to `m`.
+                    int ctx = context();
+                    void* ap = ctx == 0 ? active_planet_record() : nullptr;
+                    uint32_t ap_id = (ap && readable(ap, 0x188)) ? F<uint32_t>(ap, 0x184) : 0;
+                    if (spacerivals::should_wait_colonize_mirror_unapply(ctx, ap_id,
+                                                                         ap_id && mirror_of_planet(ap_id) == &m))
+                        return "wait";
                     unapply(m);
                     break;
                 }
@@ -2693,8 +2768,12 @@ static std::string colonize(uint32_t id, bool restore, const std::set<uint32_t>*
             return why;
         }
     }
-    if (restore && F<uint32_t>(rec, 0x194) == 5)
-        return F<uint32_t>(star, 0x54) == pol ? "" : "a colony of another empire";
+    if (restore && F<uint32_t>(rec, 0x194) == 5) {
+        if (F<uint32_t>(star, 0x54) != pol)
+            return "a colony of another empire";
+        detach_own_star_mirror(id);
+        return "";
+    }
     if (F<uint32_t>(rec, 0x194) >= 4 && restore)
         return "a civilization lives there";
     uint32_t prev_emp = F<uint32_t>(star, 0x54);

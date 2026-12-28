@@ -2876,6 +2876,60 @@ int main()
                 CHECK(decoded.read(r) && decoded.pol == ref.pol && decoded.colonies == ref.colonies);
             }
         }
+
+        // Pass 4 (SGA-01, SGA-02, SGA-06, SGA-07, SGA-11): Space mirror SaveGame/colonize & delegated Armada rules
+        {
+            using namespace spacerivals;
+
+            // SGA-01: Force reapply of landed mirror planet after SaveGame even if dropped from m.wanted while landed
+            CHECK(should_force_reapply_landed_mirror(true, 0x01000010u, false, true));
+            CHECK(!should_force_reapply_landed_mirror(false, 0x01000010u, false, true)); // not SaveGame reapply
+            CHECK(!should_force_reapply_landed_mirror(true, 0u, false, true));          // no landed planet recorded
+            CHECK(!should_force_reapply_landed_mirror(true, 0x01000010u, true, true));  // already in want
+            CHECK(!should_force_reapply_landed_mirror(true, 0x01000010u, false, false));// not in m.planets
+
+            // SGA-02: Refuse to unapply mirror m in colonize() while landed on ANY planet belonging to m
+            CHECK(should_wait_colonize_mirror_unapply(0, 0x01000001u, true));  // landed on planet A of mirror m
+            CHECK(!should_wait_colonize_mirror_unapply(0, 0x01000001u, false));// landed on unrelated planet
+            CHECK(!should_wait_colonize_mirror_unapply(1, 0x01000001u, true)); // in solar system, not landed
+            CHECK(!should_wait_colonize_mirror_unapply(2, 0x01000001u, true)); // in galaxy view
+            CHECK(!should_wait_colonize_mirror_unapply(0, 0u, true));          // no active planet record
+
+            // SGA-06: Strip live my_pol() colony nouns (NEVER player kUfoNoun) when saving landed on own_star mirror
+            constexpr uint32_t kMyPol = 0x80000001u;
+            constexpr uint32_t kMirPol = 0x80000099u;
+            // Normal save (not on own_star mirror): my_pol() nouns kept, mirror_pol() nouns stripped
+            CHECK(!should_strip_mirror_noun_pol(spacelogic::kCityNoun, kMyPol, kMyPol, false, false, spacelogic::kUfoNoun));
+            CHECK(!should_strip_mirror_noun_pol(spacelogic::kUfoNoun, kMyPol, kMyPol, false, false, spacelogic::kUfoNoun));
+            CHECK(should_strip_mirror_noun_pol(spacelogic::kCityNoun, kMirPol, kMyPol, true, false, spacelogic::kUfoNoun));
+            CHECK(should_strip_mirror_noun_pol(spacelogic::kUfoNoun, kMirPol, kMyPol, true, false, spacelogic::kUfoNoun));
+            // Own-star mirror save: my_pol() colony nouns ARE stripped, player kUfoNoun is NEVER stripped
+            CHECK(should_strip_mirror_noun_pol(spacelogic::kCivilizationNoun, kMyPol, kMyPol, false, true, spacelogic::kUfoNoun));
+            CHECK(should_strip_mirror_noun_pol(spacelogic::kCityNoun, kMyPol, kMyPol, false, true, spacelogic::kUfoNoun));
+            CHECK(should_strip_mirror_noun_pol(spacelogic::kBuildingNoun, kMyPol, kMyPol, false, true, spacelogic::kUfoNoun));
+            CHECK(should_strip_mirror_noun_pol(spacelogic::kTurretNoun, kMyPol, kMyPol, false, true, spacelogic::kUfoNoun));
+            CHECK(should_strip_mirror_noun_pol(spacelogic::kCitizenNoun, kMyPol, kMyPol, false, true, spacelogic::kUfoNoun));
+            CHECK(!should_strip_mirror_noun_pol(spacelogic::kUfoNoun, kMyPol, kMyPol, false, true, spacelogic::kUfoNoun));
+            // Unowned / sentinel pol never stripped even during own_star mirror save
+            CHECK(!should_strip_mirror_noun_pol(spacelogic::kOrnamentNoun, 0u, kMyPol, false, true, spacelogic::kUfoNoun));
+            CHECK(!should_strip_mirror_noun_pol(spacelogic::kOrnamentNoun, 0xFFFFFFFFu, kMyPol, false, true, spacelogic::kUfoNoun));
+
+            // SGA-11: Keep delegated Guest Armada raid alive on mirrored Host colony & never treat SetState(7) as a win
+            CHECK(should_keep_helper_raid_for_armada(0x01000055u, 0x01000055u, true));
+            CHECK(!should_keep_helper_raid_for_armada(0x01000055u, 0x01000055u, false));
+            CHECK(!should_keep_helper_raid_for_armada(0x01000055u, 0x01000066u, true));
+            CHECK(!should_keep_helper_raid_for_armada(0u, 0u, true));
+
+            // SetState(7) (aborted) ALWAYS returns 3 (cancel/retry), even when ships were seen & alive is empty!
+            CHECK(classify_guest_armada_outcome(7, true, true, 25.0, 40.0) == 3u);
+            CHECK(classify_guest_armada_outcome(7, false, true, 0.0, 2.0) == 3u);
+            CHECK(classify_guest_armada_outcome(5, true, true, 1.0, 10.0) == 1u);
+            CHECK(classify_guest_armada_outcome(6, true, true, 1.0, 10.0) == 2u);
+            CHECK(classify_guest_armada_outcome(0, false, true, 31.0, 31.0) == 3u);
+            CHECK(classify_guest_armada_outcome(0, true, true, 21.0, 25.0) == 1u);
+            CHECK(classify_guest_armada_outcome(0, true, false, 0.0, 15.0) == 0u);
+            CHECK(classify_guest_armada_outcome(0, false, true, 0.0, 10.0) == 0u);
+        }
     }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;

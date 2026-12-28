@@ -31,6 +31,7 @@
 #include "space_ext.h"
 #include "space_logic.h"
 #include "space_rivals.h"
+#include "space_rivals_logic.h"
 #include "sporekit_game.hpp"
 #include "fixes.h"
 #include "world.h"
@@ -1346,28 +1347,19 @@ static void guest_armada_tick(double t)
         g_guest_wave_last_alive = t;
     g_alive = alive;
     uint8_t n = (uint8_t)std::min<size_t>(alive.size(), 255);
-    if (!g_guest_wave_ships && t - g_guest_wave_t > 30.0) {
-        if (g_wave_mission)
-            defer_abort_mission(g_wave_mission, g_guest_wave_planet);
-        g_wave_mission = nullptr;
+    // Pass 4 (SGA-11): Classify wave completion explicitly so SetState(7) (aborted) reports status=3
+    // (cancelled/retry) instead of evaluating (7 != 6) as a bogus wave win.
+    uint8_t outcome = spacerivals::classify_guest_armada_outcome(
+        g_guest_wave_result, g_guest_wave_ships, alive.empty(), t - g_guest_wave_last_alive, t - g_guest_wave_t);
+    if (outcome != 0u) {
         uint32_t cid = g_guest_wave_cid;
         uint8_t wave = g_guest_wave_num;
-        g_guest_wave_on = false;
-        g_guest_wave_cid = 0;
-        g_guest_wave_planet = 0;
-        guest_armada_send_progress(cid, wave, 0, 3);
-        return;
-    }
-    if (g_guest_wave_result == 5 || g_guest_wave_result == 6 ||
-        (g_guest_wave_ships && alive.empty() && t - g_guest_wave_last_alive > 20.0)) {
-        bool won = g_guest_wave_result != 6;
-        uint32_t cid = g_guest_wave_cid;
-        uint8_t wave = g_guest_wave_num;
-        // Pass 3 (SGA-14): Abort and clear g_wave_mission on delegated wave finish/timeout.
+        // Pass 3 (SGA-14): Abort and clear g_wave_mission on delegated wave finish/timeout/abort.
         if (g_wave_mission) {
             defer_abort_mission(g_wave_mission, g_guest_wave_planet);
             g_wave_mission = nullptr;
         }
+        g_guest_wave_result = 0;
         g_wave_away_result = 0;
         g_wave_resumed = false;
         g_toughened.clear();
@@ -1376,7 +1368,7 @@ static void guest_armada_tick(double t)
         g_guest_wave_planet = 0;
         g_seen.clear();
         g_alive.clear();
-        guest_armada_send_progress(cid, wave, 0, won ? 1 : 2);
+        guest_armada_send_progress(cid, wave, 0, outcome);
         return;
     }
     if (t - g_guest_wave_last_report >= 1.0) {
@@ -2265,6 +2257,18 @@ bool reg = spaceext::add({.name = "contracts",
                           .debug = debug});
 
 } // namespace
+
+namespace spacecontracts {
+// Pass 4 (SGA-11): Query used by space_allies::helper_raids() so delegated Guest Armada waves on
+// mirrored Host colonies are never aborted as orphan helper raids.
+bool guest_armada_active_on(uint32_t planet)
+{
+    if (!planet || host())
+        return false;
+    return (g_guest_wave_on && g_guest_wave_planet == planet) ||
+           (g_pending_armada.valid && g_pending_armada.planet == planet);
+}
+} // namespace spacecontracts
 
 namespace spaceext {
 // BUG-0694: a mission's reward tool this game cannot take now (outside Space): owed, given back in the same Space world
