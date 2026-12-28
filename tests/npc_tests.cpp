@@ -28,6 +28,9 @@
 #define NPC_GUEST_PACK_ONLY
 #include "npc.cpp"
 #undef NPC_GUEST_PACK_ONLY
+#define MIRROR_FX_RULES_ONLY
+#include "mirror_fx.cpp"
+#undef MIRROR_FX_RULES_ONLY
 #include "npc_removals.h"
 #include "npc_proxy_rules.h"
 #include "max_hp_rule.h"
@@ -59,6 +62,22 @@ static void test_host_puppet_damage()
     CHECK(forward_host_puppet_hit(false, true, true, true));  // Host leads the run.
     CHECK(forward_host_puppet_hit(false, true, false, false)); // Ordinary non-GA NPC or attributed DoT.
     CHECK(!forward_host_puppet_hit(false, false, true, true)); // No attributable hit.
+}
+
+static bool g_run_leader;
+bool adventure::fx_is_leader() { return g_run_leader; }
+
+static void test_ga_mirror_fx()
+{
+    using namespace mirror_fx;
+    g_run_leader = false;
+    CHECK(!can_send(S_ADV)); // Host joined the Guest's run and has the Guest's serials.
+    CHECK(can_apply(S_ADV));
+    g_run_leader = true;
+    CHECK(!can_apply(S_ADV)); // The Guest leads and owns the authoritative creature.
+    CHECK(can_send(S_ADV));
+    for (auto space : {S_NPC, S_MEMBER})
+        CHECK(can_send(space) && can_apply(space));
 }
 
 static void test_migration_sender()
@@ -1774,6 +1793,7 @@ int main(int argc, char** argv)
     test_lifecycle();
     test_fingerprint();
     test_host_puppet_damage();
+    test_ga_mirror_fx();
     test_migration_sender();
     test_call_guard();
     test_off_main();

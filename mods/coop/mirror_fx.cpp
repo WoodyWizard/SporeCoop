@@ -1,4 +1,17 @@
 // The sounds and effects a mirror's own game never makes (BUG-0600): see mirror_fx.h.
+#include "adventure_logic.h"
+
+namespace mirror_fx {
+
+enum Space : uint8_t { S_NPC = 0, S_MEMBER = 1, S_ADV = 2 };
+
+// A GA serial identifies the same creature on both sides. Only its Run Leader owns the effects.
+static bool can_send(uint8_t space) { return space != S_ADV || adventure::fx_is_leader(); }
+static bool can_apply(uint8_t space) { return space != S_ADV || !adventure::fx_is_leader(); }
+
+} // namespace mirror_fx
+
+#ifndef MIRROR_FX_RULES_ONLY
 #include "mirror_fx.h"
 #include "call_guard.h"
 
@@ -9,7 +22,6 @@
 #include <cstring>
 #include <map>
 
-#include "adventure_logic.h"
 #include "fixes.h"
 #include "lifecycle.h"
 #include "modes.h"
@@ -36,7 +48,6 @@ enum Kind : uint8_t {
     K_VOICE = 1,  // {u8 space, u16 id, u8 enter}: SporeCoop::CreatureSetSneaking (the start sound 0xC881120E / the end sound 0x529FEC69; BUG-0837)
     K_SPRINT = 2, // {u8 space, u16 id, u8 on}: SporeCoop::Creature_SetSprint (its Update makes the sprint effect E55DC391)
 };
-enum Space : uint8_t { S_NPC = 0, S_MEMBER = 1, S_ADV = 2 };
 
 static bool is_host() { return C.sess && C.sess->role() == net::Role::Host && C.sess->connected(); }
 static bool is_guest() { return C.sess && C.sess->role() == net::Role::Client && C.sess->connected(); }
@@ -52,7 +63,7 @@ static bool ident(void* c, uint8_t& space, uint16_t& id)
     if (!c)
         return false;
     if (game::mode_id() == modes::kScenario) {
-        if (adventure::fx_ident(c, id)) {
+        if (can_send(S_ADV) && adventure::fx_ident(c, id)) {
             space = S_ADV;
             return true;
         }
@@ -74,6 +85,9 @@ static bool ident(void* c, uint8_t& space, uint16_t& id)
 // guest: the mirror of the host's creature (VIS-21: allow_dead lets stops, sneak-off, sprint-off, and death VFX run on a dead non-destroyed mirror)
 static void* mirror(uint8_t space, uint16_t id, bool allow_dead = false)
 {
+    // Attached effects can expire after a leadership change.
+    if (!can_apply(space))
+        return nullptr;
     void* c = space == S_MEMBER ? tribe::mirror_of(id)
                                 : (space == S_NPC ? npc::proxy(id) : (space == S_ADV ? adventure::fx_mirror(id) : nullptr));
     if (!c || !game::object_alive(c) || game::is_destroyed(c) || (!allow_dead && game::is_dead(c)))
@@ -256,7 +270,8 @@ static void key_start(uint8_t s, uint16_t id, uint32_t key, uint8_t pool = 0)
     KeyOn gone{};
     if (key_put(s, id, key, pool, &gone)) {
         g_keys_evicted++;
-        send_effect(gone.space, gone.id, true, gone.pool, 0, gone.key);
+        if (can_send(gone.space)) // A retained key can outlive our turn as Run Leader.
+            send_effect(gone.space, gone.id, true, gone.pool, 0, gone.key);
     }
 }
 
@@ -359,6 +374,8 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         g_bad++;
         return;
     }
+    if (!can_apply(s))
+        return;
     g_rx[k]++;
     if (!g_fix || !stage_ok())
         return;
@@ -492,3 +509,4 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
 }
 
 } // namespace mirror_fx
+#endif // MIRROR_FX_RULES_ONLY
