@@ -2161,6 +2161,15 @@ int main()
         CHECK(savestrip::compact_ptr_span(buf, empty_end, [](void*) { return true; }) == 0);
         CHECK(empty_end == buf);
 
+        // A finished download moves to a queued and then an active load, without waiting again.
+        using coop_ui::guest_world_status_key;
+        CHECK(!strcmp(guest_world_status_key(false, false, false), "Waiting for the host's world..."));
+        CHECK(!strcmp(guest_world_status_key(false, true, false), "Loading"));
+        CHECK(!strcmp(guest_world_status_key(true, false, false), "Loading"));
+        CHECK(!strcmp(guest_world_status_key(false, true, true), "Loading"));
+        CHECK(!strcmp(guest_world_status_key(false, false, true),
+                      "Left Space to the galaxy menu - load a Space save or ask the host to click Send my world"));
+
         // Coop UI: modal occlusion and edit suppression
         CHECK(coop_ui::modal_rect_contains_point(150, 200, 100.f, 100.f, 300.f, 300.f));
         CHECK(coop_ui::modal_rect_contains_point(100, 100, 100.f, 100.f, 300.f, 300.f));

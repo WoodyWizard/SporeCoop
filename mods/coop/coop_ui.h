@@ -22,6 +22,16 @@ inline bool starter_warn_host_mode_allows(uint32_t host_mode, int kind)
     return false;
 }
 
+// Guest lobby after network progress disappears and before a stage adapter takes over.
+inline const char* guest_world_status_key(bool loading, bool load_queued, bool left_space)
+{
+    if (loading || load_queued)
+        return "Loading";
+    if (left_space)
+        return "Left Space to the galaxy menu - load a Space save or ask the host to click Send my world";
+    return "Waiting for the host's world...";
+}
+
 // Pure occlusion & focus helpers for locked F9 clicks/typing when a native Spore modal overlaps F9.
 inline bool modal_rect_contains_point(int cx, int cy, float x1, float y1, float x2, float y2)
 {

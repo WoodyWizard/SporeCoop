@@ -2629,9 +2629,8 @@ std::string ui_world_line()
     if (g_sess.role() == net::Role::Host && g_sess.players().size() > 1 && !(g_adapter && g_local))
         return i18n::tr("Load or start a game: the guests get your world automatically");
     if (g_sess.role() == net::Role::Client && g_sess.connected() && !g_adapter) {
-        if (g_mode == modes::kMenu && host_mode == modes::kSpace && g_guest_seen_space)
-            return i18n::tr("Left Space to the galaxy menu - load a Space save or ask the host to click Send my world");
-        return i18n::tr("Waiting for the host's world...");
+        const bool left_space = g_mode == modes::kMenu && host_mode == modes::kSpace && g_guest_seen_space;
+        return i18n::tr(coop_ui::guest_world_status_key(g_mode == modes::kLoad, world::load_queued(), left_space));
     }
     return "";
 }
