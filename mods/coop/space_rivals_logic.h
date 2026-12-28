@@ -274,8 +274,7 @@ struct EmigrationRecord {
                new_home_star == other.new_home_star && new_home_planet == other.new_home_planet;
     }
 
-    // A guest may reload the host's save or its own emigrated copy. A third home
-    // belongs to a different campaign, even if the old assignment is still cached.
+    // Only the host's save and the assigned copy are recognizable without runtime history.
     bool matches_home(uint32_t home) const
     {
         return valid() && home && home != 0xFFFFFFFFu && (home == orig_home_planet || home == new_home_planet);
@@ -406,17 +405,21 @@ enum class EmigStep : uint8_t {
 struct GuestEmigMachine {
     uint32_t applied_epoch = 0;
     uint32_t applied_planet = 0;
+    uint32_t origin_star = 0;
+    uint32_t origin_planet = 0;
     bool home_created = false;
     bool host_relinquished = false;
     bool teleported = false;
 
-    void reset()
+    void reset() { *this = {}; }
+
+    // A second assignment still names the host's origin A while our empire now lives on B.
+    // Trust B only for the same campaign in the world where SetHomePlanet succeeded.
+    bool matches_home(uint32_t epoch, const EmigrationRecord& rec, uint32_t home) const
     {
-        applied_epoch = 0;
-        applied_planet = 0;
-        home_created = false;
-        host_relinquished = false;
-        teleported = false;
+        return rec.matches_home(home) ||
+               (rec.valid() && home_created && epoch && epoch == applied_epoch && home == applied_planet &&
+                origin_star && origin_star == rec.orig_home_star && origin_planet && origin_planet == rec.orig_home_planet);
     }
 
     bool needs_reapply(uint32_t epoch, uint32_t new_home_planet, uint32_t cur_empire_home_planet) const
@@ -432,11 +435,20 @@ struct GuestEmigMachine {
 
     void mark_home_created(uint32_t epoch, uint32_t new_home_planet)
     {
+        reset();
         applied_epoch = epoch;
         applied_planet = new_home_planet;
         home_created = true;
-        host_relinquished = false;
-        teleported = false;
+    }
+
+    bool confirm_home(uint32_t epoch, const EmigrationRecord& rec, uint32_t home)
+    {
+        if (home != rec.new_home_planet || !rec.matches_home(home))
+            return false;
+        mark_home_created(epoch, home);
+        origin_star = rec.orig_home_star;
+        origin_planet = rec.orig_home_planet;
+        return true;
     }
 
     bool can_unlock(uint32_t epoch, const EmigrationRecord& rec, uint32_t home) const
@@ -452,7 +464,7 @@ struct GuestEmigMachine {
                     uint32_t active_planet, uint32_t active_star,
                     bool on_other_host_colony_surface = false) const
     {
-        if (!rec.matches_home(cur_empire_home_planet))
+        if (!matches_home(epoch, rec, cur_empire_home_planet))
             return false;
         if (needs_reapply(epoch, rec.new_home_planet, cur_empire_home_planet))
             return true;
@@ -474,7 +486,7 @@ struct GuestEmigMachine {
                        uint32_t active_planet, uint32_t active_star,
                        bool on_other_host_colony_surface = false) const
     {
-        if (!rec.matches_home(cur_empire_home_planet))
+        if (!matches_home(epoch, rec, cur_empire_home_planet))
             return EmigStep::None;
         if (needs_reapply(epoch, rec.new_home_planet, cur_empire_home_planet))
             return EmigStep::CreateHome;

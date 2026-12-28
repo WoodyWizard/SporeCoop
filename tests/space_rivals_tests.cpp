@@ -322,7 +322,7 @@ static void test_civ_to_space_liftoff_state_machine()
     CHECK(sm.needs_task(1, rec, 1001, 0, 1001, 100), "initial arrival schedules CreateHome");
     CHECK(sm.next_step(1, rec, 1001, 0, 1001, 100) == EmigStep::CreateHome, "phase 1 is CreateHome");
 
-    sm.mark_home_created(1, 2001);
+    CHECK(sm.confirm_home(1, rec, 2001), "SetHomePlanet committed the first assignment");
     // Still landed on host planet: RelinquishHost and TeleportHome are deferred cleanly.
     CHECK(!sm.needs_task(1, rec, 2001, 0, 1001, 100), "no task spam while landed on host surface");
     CHECK(sm.next_step(1, rec, 2001, 0, 1001, 100) == EmigStep::None, "relinquish deferred while ctx==0 on host planet");
@@ -339,6 +339,32 @@ static void test_civ_to_space_liftoff_state_machine()
     sm.teleported = true;
     CHECK(!sm.needs_task(1, rec, 2001, 1, 0, 200), "complete after arriving at new home star");
     CHECK(sm.next_step(1, rec, 2001, 1, 0, 200) == EmigStep::None, "no further step when complete");
+
+    // Another host emigrate command still names origin A, while our empire now lives on B.
+    auto next = rec;
+    next.new_home_star = 300;
+    next.new_home_planet = 3001;
+    GuestEmigMachine moved = sm;
+    CHECK(moved.needs_task(1, next, 2001, 1, 0, 200), "B -> C is scheduled in the same campaign");
+    CHECK(moved.next_step(1, next, 2001, 1, 0, 200) == EmigStep::CreateHome, "second move creates C");
+    CHECK(!moved.needs_task(2, next, 2001, 1, 0, 200), "B is not trusted in a new epoch");
+    CHECK(!moved.needs_task(1, next, 4001, 1, 0, 400), "a third home does not authorize a move");
+    auto foreign = next;
+    foreign.orig_home_planet++;
+    CHECK(!moved.needs_task(1, foreign, 2001, 1, 0, 200), "campaign planet must match");
+    foreign = next;
+    foreign.orig_home_star++;
+    CHECK(!moved.needs_task(1, foreign, 2001, 1, 0, 200), "campaign star must match");
+    CHECK(!moved.confirm_home(1, next, 2001), "failed SetHomePlanet does not authorize ACK");
+    CHECK(moved.matches_home(1, next, 2001), "deferred retry still recognizes B");
+    CHECK(moved.confirm_home(1, next, 3001), "SetHomePlanet committed the second assignment");
+    EmigrationStore store;
+    auto current = next;
+    CHECK(store.acknowledge(&current, "guest", next) && current.applied, "host accepts the second ACK");
+    CHECK(moved.can_unlock(1, next, 3001), "guest confirms C");
+    CHECK(!moved.needs_task(1, next, 2001, 1, 0, 200), "B ceases to be trusted after C is confirmed");
+    moved.reset();
+    CHECK(!moved.needs_task(1, next, 2001, 1, 0, 200), "session reset forgets B");
 
     // 3. Rejoin / save reload (world epoch increments or empire home reverts to host planet) triggers full re-apply.
     CHECK(sm.needs_reapply(2, 2001, 2001), "new epoch triggers reapply");

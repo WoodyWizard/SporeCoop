@@ -2100,7 +2100,7 @@ static void apply_guest_emigration_task(void*)
     uint32_t cur_hp = F<uint32_t>(emp, 0xB4);
 
     // EMIG_ASSIGN also queues this task directly, bypassing the tick's needs_task check.
-    if (!g_my_emig.matches_home(cur_hp))
+    if (!g_emig_sm.matches_home(epoch, g_my_emig, cur_hp))
         return;
 
     // Phase 1: Create / re-apply guest's emigrated homeworld (on first arrival or rejoin reload).
@@ -2143,10 +2143,11 @@ static void apply_guest_emigration_task(void*)
         F<uint32_t>(new_star, 0x4C) = 5u;
         F<uint32_t>(new_star, 0x5C) |= 0x105u;
 
+        if (!g_emig_sm.confirm_home(epoch, g_my_emig, F<uint32_t>(emp, 0xB4)))
+            return;
         g_homes.set(spaceext::my_id(), g_my_emig.new_home_star, g_my_emig.new_home_planet);
         g_homes.set(0, g_my_emig.orig_home_star, g_my_emig.orig_home_planet);
 
-        g_emig_sm.mark_home_created(epoch, g_my_emig.new_home_planet);
         g_my_emig.applied = true;
 
         std::string old_n = g_my_emig.old_planet_name;
