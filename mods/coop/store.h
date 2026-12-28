@@ -1,10 +1,11 @@
 // The per-player store on the host's disk (E1, BUG-1149): the game glue of player_store.h. docs/01-architecture.md
 // #arch-player-store.
 //
-// * The store of the world the host plays (its save slot and planet, world::current_game_key) is read from
+// * The store of the world the host plays (its save slot and planet, passed in by the world-owner callers as
+//   pstore::world_of_game_key(world::current_game_key())) is read from
 //   `<Spore>/Games-sporecoop-store/<slot>/<planet>.txt` when that world opens (tick(), every frame on the main thread)
-//   and written after every save of the game (after_save(): the save hook of space_allies.cpp, the one hook on
-//   cGamePersistenceManager_SaveGame; the write itself runs outside the frame). A guest of a session keeps no store.
+//   and written after every save of the game (after_save(): the save hook of savestrip.cpp, the one hook on
+//   cGamePersistenceManager_SaveGame; the write itself runs synchronously). A guest of a session keeps no store.
 // * The consumers (features) register with add(): `save` puts their records into the store at every save (only the
 //   keys and world records they know: a record of a player they never saw in this process stays as it was read),
 //   `adopt` moves one player's things to another key in their memory (the host's word, `coop.store adopt`). They read
@@ -47,9 +48,7 @@ bool add(Feature f); // static initializers of the feature files
 
 void init(const SkHost* host, SkMod* mod, Ctx ctx);
 void tick(std::string_view resolved_slot); // every frame (main thread): verify full slot key and open / close store
-void tick();       // temporary 0-arg wrapper (resolves via world::current_game_key)
 void after_save(std::string_view resolved_slot); // the game wrote a save (any stage): verify slot and write synchronously
-void after_save(); // temporary 0-arg wrapper (resolves via world::current_game_key)
 void flush_pending(); // on_unload: commit any non-stale deferred write synchronously
 void on_player_join(uint8_t id); // host: a newcomer the store does not know under a stored name: the host is told
 
@@ -68,6 +67,6 @@ void mark_owners(pstore::Store& s, const char* marker, const std::vector<std::st
 uint32_t saves();
 double since_save();
 
-int command(void*, int argc, const char* const* argv, SkOut* out); // coop.store
+int command(int argc, const char* const* argv, SkOut* out, std::string_view resolved_slot = {}); // coop.store
 
 } // namespace store

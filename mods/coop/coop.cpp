@@ -1330,7 +1330,7 @@ static void frame_local_update(double now)
             g_local_flags |= net::PF_DEAD;
     }
     settings::tick(); // F3: the host's world opened or closed (its stored settings)
-    store::tick();    // E1 (BUG-1149): the host's world opened: its per-player store
+    store::tick(pstore::world_of_game_key(world::current_game_key())); // E1 (BUG-1149, BUG-2127): the host's world opened: its per-player store
     autosave::tick(); // E2 (BUG-0864): the host's autosave (the save itself outside the frame)
     g_sess.max_players = settings::get(settings::kPlayerLimit); // F3 (BUG-0768): the host's join rules
     pfind::tick(H->time_seconds()); // F2: the partners on the minimap (outside the frame)
@@ -3674,6 +3674,13 @@ static void init_player_modules()
         stc.feed = feed;
         stc.notice = feed; // the host only (the hint names a console command of the host)
         store::init(H, M, stc);
+        H->command_add(M, "coop.store",
+                       "coop.store [status | save | adopt <player> [<stored name>] | reload | saltprobe] - the per-player store on the "
+                       "host's disk (E1, BUG-1149)",
+                       [](void*, int argc, const char* const* argv, SkOut* out) {
+                           return store::command(argc, argv, out, pstore::world_of_game_key(world::current_game_key()));
+                       },
+                       nullptr, SK_CMD_MAIN_THREAD);
         autosave::init(H, M, &g_sess, feed); // E2 (BUG-0864)
         g_sess.join_closed = [] { return !settings::on(settings::kLateJoin) && settings::started(); };
     }

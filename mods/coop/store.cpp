@@ -11,7 +11,6 @@
 #include "fixes.h"
 #include "game.h"
 #include "modes.h"
-#include "world.h"
 
 namespace store {
 
@@ -291,17 +290,12 @@ static bool open_world(const std::string& w)
                              on_opened_cb);
 }
 
-// E1 temporary helper for 0-arg wrappers until coop.cpp and savestrip.cpp pass resolved_slot directly.
-static std::string world_now() { return pstore::world_of_game_key(world::current_game_key()); }
-
 void tick(std::string_view resolved_slot)
 {
     double now = H ? H->time_seconds() : 0.0;
     g_host.tick(resolved_slot, modes::current_world_name(), is_client(), in_scenario_mode(), now, g_unreadable_fix,
                 read_world_cb, on_unreadable_cb, on_recovered_cb, on_bad_cb, on_opened_cb);
 }
-
-void tick() { tick(world_now()); }
 
 static void commit_write(const std::string& world, const std::string& text)
 {
@@ -413,8 +407,6 @@ void after_save(std::string_view resolved_slot)
         [] { opened_by_save(); }, [] { collect(); }, [] { return write_now(false, true); });
 }
 
-void after_save() { after_save(world_now()); }
-
 // lifecycle-exempt: no state of the player: only the host's hint (the name fallback), called from player_join
 void on_player_join(uint8_t id)
 {
@@ -463,7 +455,7 @@ static void say_status(SkOut* out)
     }
 }
 
-int command(void*, int argc, const char* const* argv, SkOut* out)
+int command(int argc, const char* const* argv, SkOut* out, std::string_view resolved_slot)
 {
     std::string sub = argc > 1 ? argv[1] : "";
     if (sub.empty() || sub == "status") {
@@ -480,7 +472,7 @@ int command(void*, int argc, const char* const* argv, SkOut* out)
             return 1;
         }
         g_host.set_hold(false);
-        std::string w = world_now();
+        std::string w = pstore::world_of_game_key(resolved_slot);
         if (!w.empty() && (!g_host.open || g_host.cur.world != w)) {
             if (open_world(w)) {
                 g_host.opened_by_save++;
@@ -615,10 +607,6 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     H = host;
     M = mod;
     C = std::move(ctx);
-    H->command_add(M, "coop.store",
-                   "coop.store [status | save | adopt <player> [<stored name>] | reload | saltprobe] - the per-player store on the "
-                   "host's disk (E1, BUG-1149)",
-                   command, nullptr, SK_CMD_MAIN_THREAD);
 }
 
 } // namespace store

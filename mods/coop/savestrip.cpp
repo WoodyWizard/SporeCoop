@@ -425,7 +425,7 @@ static void SK_THISCALL h_SaveGame(void* mgr, const char16_t* name, uint8_t flag
         if (h.second)
             h.second(wrote);
     if (wrote) {
-        store::after_save(); // E1 (BUG-1149): per-player store follows every save of the game (any stage)
+        store::after_save(pstore::world_of_game_key(world::current_game_key())); // E1 (BUG-1149, BUG-2127): per-player store follows every save of the game (any stage)
         world::on_host_save(); // BUG-0869: invalidate older Cell warm reconnect receipts after any host save
     }
 }
