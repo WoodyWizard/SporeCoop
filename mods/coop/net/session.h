@@ -387,7 +387,8 @@ bool send_world_offer(Session& s, uint8_t peer, uint32_t world_id, const std::st
         off.total_size += (uint32_t)f.data.size();
     Writer w;
     off.write(w);
-    if (!conn->peer_seq32 && world_packet_count(w.size(), files, done_bytes) > Connection::kLegacyWorldPackets) {
+    // At equality the final CHUNK can still be awaiting its ACK when legacy_exhausted() runs.
+    if (!conn->peer_seq32 && world_packet_count(w.size(), files, done_bytes) >= Connection::kLegacyWorldPackets) {
         Writer notice;
         notice.str8(update_notice);
         s.send_reliable_to(peer, MSG_NOTICE, notice);

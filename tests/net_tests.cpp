@@ -7255,30 +7255,80 @@ static void test_world_packet_count()
 
 static void test_legacy_world_window()
 {
-    WorldLink link(false);
-    auto& host = link.host;
-    host.conn_to(1)->rtt_ms = 150;
-    CHECK(host.pending_to(1) == 0);
     // At 150 ms the first 32 messages end after OFFER, FILE and 30 full
     // chunks. The 140-byte tail can no longer ride on the last full chunk.
     std::vector<slotfs::File> files{{"World.spo", {}}, {"Data.bin", {}}};
     files[0].data.resize(30140);
-    files[1].data.resize(65503000);
-    Writer offer;
-    WorldOffer{42, 65533140, 2, "World"}.write(offer);
-    const size_t packets = world_packet_count(offer.size(), files, 4);
-    unsigned offers = 0, notices = 0;
-    link.guest.cb.custom = [&](uint8_t type, uint8_t, Reader&) {
-        offers += type == MSG_WORLD_OFFER;
-        notices += type == MSG_NOTICE;
-    };
-    const bool sent = send_world_offer(host, 1, 42, "World", files, "Update required");
-    link.frame();
-    printf("legacy 30140 + 65503000: packets=%zu offers=%u notices=%u connected=%d\n",
-           packets, offers, notices, link.guest.connected());
-    CHECK(packets >= 65534);
-    CHECK(!sent && !offers && notices == 1);
-    CHECK(link.guest.connected() && host.conn_to(1));
+    for (uint32_t second : {65503000u, 65502000u, 65501000u}) {
+        WorldLink link(false);
+        auto& host = link.host;
+        host.conn_to(1)->rtt_ms = 150;
+        CHECK(host.pending_to(1) == 0);
+        files[1].data.resize(second);
+        Writer offer;
+        WorldOffer{42, 30140 + second, 2, "World"}.write(offer);
+        const size_t packets = world_packet_count(offer.size(), files, 4);
+        CHECK(packets == 31 + second / 1000);
+        unsigned offers = 0, notices = 0, bytes = 0;
+        bool done = false;
+        link.guest.cb.custom = [&](uint8_t type, uint8_t, Reader& r) {
+            offers += type == MSG_WORLD_OFFER;
+            notices += type == MSG_NOTICE;
+            if (type == MSG_WORLD_CHUNK) {
+                WorldChunk chunk;
+                CHECK(chunk.read(r));
+                bytes += chunk.data.size();
+            }
+            if (type == MSG_WORLD_DONE)
+                done = r.u32() == 42 && bytes == 30140 + second;
+        };
+        const bool sent = send_world_offer(host, 1, 42, "World", files, "Update required");
+        CHECK(sent == (packets == 65532));
+        if (!sent) {
+            link.frame();
+            CHECK(!offers && notices == 1);
+            CHECK(link.guest.connected() && host.conn_to(1));
+            continue;
+        }
+
+        const auto start = host.conn_to(1)->stats.packets_sent;
+        auto flush = [&] {
+            host.flush_now();
+            g_fake_ms += 75;
+            WorldLink::route(link.hnet, link.gnet);
+            link.guest.update();
+            // Run the host's disconnect check while the ACK is still in flight.
+            CHECK(host.pending_to(1) && !host.conn_to(1)->legacy_exhausted());
+            host.update_receive();
+            CHECK(host.conn_to(1));
+            g_fake_ms += 75;
+            WorldLink::route(link.gnet, link.hnet);
+            host.update_receive();
+            CHECK(!host.pending_to(1));
+        };
+        for (uint16_t i = 0; i < files.size(); ++i) {
+            const auto& f = files[i];
+            Writer file;
+            WorldFile{i, (uint32_t)f.data.size(), f.rel}.write(file);
+            host.send_reliable_to(1, MSG_WORLD_FILE, file);
+            for (uint32_t off = 0; off < f.data.size(); off += kWorldChunkBytes) {
+                if (host.pending_to(1) >= 32)
+                    flush();
+                Writer chunk;
+                const size_t n = std::min(kWorldChunkBytes, f.data.size() - off);
+                WorldChunk{i, off, std::vector<uint8_t>(n)}.write(chunk);
+                host.send_reliable_to(1, MSG_WORLD_CHUNK, chunk);
+            }
+        }
+        Writer end;
+        world_resume::WorldDone{42}.write(end);
+        host.send_reliable_to(1, MSG_WORLD_DONE, end);
+        flush();
+        printf("legacy 30140 + %u: packets=%zu offers=%u done=%d connected=%d\n",
+               second, packets, offers, done, host.conn_to(1) != nullptr);
+        CHECK(host.conn_to(1) && host.conn_to(1)->stats.packets_sent - start == packets);
+        CHECK(link.guest.connected() && offers == 1 && !notices && done);
+    }
 }
 
 static void test_legacy_oversize_world()
@@ -7335,21 +7385,21 @@ static void test_legacy_oversize_world()
     CHECK(offered.total_size == size && offered.file_count == 1 && offered.world_id == 42);
 
     // The second header and full chunk need 1208 bytes together, one
-    // extra packet even though exactly 65533 chunks are queued.
-    files[0].data.resize(65532000);
+    // extra packet even though exactly 65532 chunks are queued.
+    files[0].data.resize(65531000);
     files.resize(2);
     files[1].rel = std::string(146, 'a') + ".spo";
     files[1].data.resize(1000);
     Writer offer;
-    WorldOffer{44, 65533000, 2, "World"}.write(offer);
-    CHECK(world_packet_count(offer.size(), files, 4) == 65534);
+    WorldOffer{44, 65532000, 2, "World"}.write(offer);
+    CHECK(world_packet_count(offer.size(), files, 4) == 65533);
     CHECK(!send_world_offer(host, 1, 44, "World", files, update));
     link.frame();
-    printf("legacy 65533 chunks: offers=%u warnings=%u notices=%u connected=%d\n",
+    printf("legacy 65532 chunks: offers=%u warnings=%u notices=%u connected=%d\n",
            offers, warnings, notices, guest.connected());
     CHECK(offers == 0 && warnings == 2 && notices == 2 && guest.connected());
     files[1].rel.resize(142); // Exactly 1200 bytes with the chunk.
-    CHECK(world_packet_count(offer.size(), files, 4) == 65533);
+    CHECK(world_packet_count(offer.size(), files, 4) == 65532);
     CHECK(send_world_offer(host, 1, 45, "World", files, update));
     link.frame();
     CHECK(offers == 1 && notices == 2 && guest.connected());
