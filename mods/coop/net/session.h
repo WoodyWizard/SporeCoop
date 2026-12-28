@@ -73,6 +73,8 @@ struct Peer {
     uint16_t welcome_lo = 0, welcome_hi = 0;
     bool has_init_pose = false;
     std::vector<uint8_t> init_pose;
+    bool has_pose = false;
+    uint32_t last_pose_ms = 0; // latest MSG_PLAYER_STATE on the sender's clock
     Connection conn;
 };
 
@@ -204,6 +206,7 @@ public:
     // the connection to a player (host: a guest, guest: the host, id 0) for the support statistics
     // (diag_stats.cpp), nullptr when there is none; valid until the next update()
     Connection* conn_to(uint8_t id);
+    uint32_t peer_pose_ms(uint8_t id) const; // host: newest pose time of the guest, zero before its first pose
 
     Role role() const { return role_; }
     uint8_t my_id() const { return my_id_; }

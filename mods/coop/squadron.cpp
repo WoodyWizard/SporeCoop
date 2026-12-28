@@ -106,6 +106,7 @@ COOP_FIX("fleet.leader", "BUG-1288", g_leader_fix,
 static squadron_logic::FleetRole g_role = squadron_logic::FleetRole::None;
 static uint8_t g_leader = squadron_logic::kNoLeader;
 static squadron_logic::Place g_cur_place{};
+static squadron_logic::FleetVisit g_visit;
 static std::vector<squadron_logic::Lead> g_leads; // host: its table; guest: the rows the host announced
 static double g_leads_sent = -100;
 static uint32_t g_handovers, g_leads_tx, g_leads_rx, g_lead_state_tx, g_lead_state_rx, g_lead_relayed, g_lead_dropped,
@@ -786,7 +787,7 @@ static int SK_THISCALL h_TakeDamage(void* combat, float dmg, uint32_t pol, int t
             else {
                 net::Writer w;
                 squadron_logic::HostDamage{dmg, type, {dir ? dir[0] : 0, dir ? dir[1] : 0, dir ? dir[2] : 0}, aid}
-                    .write(w, current_place(), extended_fleet((uint8_t)owner));
+                    .write(w, current_place(), extended_fleet((uint8_t)owner), C.sess->peer_pose_ms((uint8_t)owner));
                 C.sess->send_reliable_to((uint8_t)owner, net::MSG_UFO_DAMAGE, w);
             }
             g_damage_out++;
@@ -1998,6 +1999,7 @@ static void sync_role()
     if (!C.sess || !C.sess->connected())
         return;
     squadron_logic::Place place = current_place();
+    g_visit.update(g_cur_place, place, net::now_ms());
     if (!squadron_logic::allow_space_fleet_sync(is_host(), own_world::space_other())) {
         if (!g_mirrors.empty())
             drop_all_mirrors();
@@ -2647,7 +2649,7 @@ static void flush_pending_guest_states(void*)
     uint32_t cur_epoch = spaceext::world_epoch();
     sync_role();
     for (auto& item : batch) {
-        if (!item.fleet.for_mirror(cur_epoch, g_cur_place, g_role, g_leader))
+        if (!item.fleet.for_mirror(cur_epoch, g_cur_place, g_role, g_leader, g_visit.serial))
             continue;
         net::Reader body(item.body.data(), item.body.size());
         guest_state(body, item.fleet.leader != squadron_logic::kHostId);
@@ -2662,7 +2664,7 @@ static void queue_guest_state(net::Reader& r, uint8_t leader)
     if (rem == 0 || rem > wire::space_ufo::kMaxStateBody + 64u)
         return;
     PendingGuestState item;
-    item.fleet = {spaceext::world_epoch(), g_cur_place, leader};
+    item.fleet = {spaceext::world_epoch(), g_cur_place, leader, g_visit.serial};
     const uint8_t* cur = r.cur();
     item.body.assign(cur, cur + rem);
     r.skip(rem);
@@ -2682,7 +2684,7 @@ static void run_guest_fire_task(void*)
         !squadron_logic::allow_space_fleet_sync(is_host(), own_world::space_other()))
         return;
     sync_role();
-    if (g_guest_fire_fleet.for_mirror(spaceext::world_epoch(), g_cur_place, g_role, g_leader) && mirror_here())
+    if (g_guest_fire_fleet.for_mirror(spaceext::world_epoch(), g_cur_place, g_role, g_leader, g_visit.serial) && mirror_here())
         guest_fire(H ? H->time_seconds() : 0.0);
 }
 
@@ -2715,7 +2717,7 @@ void tick(double now)
         guest_tick(now);
         if (mirror_here()) {
             if (!g_ship_shots_in.empty() && !g_guest_fire_scheduled && H) {
-                g_guest_fire_fleet = {spaceext::world_epoch(), g_cur_place, g_leader};
+                g_guest_fire_fleet = {spaceext::world_epoch(), g_cur_place, g_leader, g_visit.serial};
                 g_guest_fire_scheduled = true;
                 H->run_outside_frame(run_guest_fire_task, nullptr);
             }
@@ -2830,13 +2832,13 @@ static void flush_pending_combat_task(void*)
     uint32_t cur_ep = spaceext::world_epoch();
     if (leads_fleet()) {
         for (auto& h : hits) {
-            if (h.fleet.matches(cur_ep, g_cur_place, g_role, g_leader))
+            if (h.fleet.matches(cur_ep, g_cur_place, g_role, g_leader, g_visit.serial))
                 apply_hit(h.from, h.id, h.dmg, h.type, h.dir);
         }
     }
     if (is_guest()) {
         for (auto& d : dmgs) {
-            if (d.fleet.for_mirror(cur_ep, g_cur_place, g_role, g_leader))
+            if (d.fleet.for_mirror(cur_ep, g_cur_place, g_role, g_leader, g_visit.serial))
                 apply_damage(d.fleet.leader, d.dmg, d.type, d.dir, d.att);
         }
     }
@@ -2846,7 +2848,7 @@ static void queue_combat_hit(uint8_t from, uint16_t id, float dmg, int type, con
 {
     if (g_pending_combat_hits.size() >= 128)
         g_pending_combat_hits.erase(g_pending_combat_hits.begin());
-    squadron_logic::FleetDelivery fleet{spaceext::world_epoch(), current_place(), C.sess->my_id()};
+    squadron_logic::FleetDelivery fleet{spaceext::world_epoch(), g_cur_place, C.sess->my_id(), g_visit.serial};
     g_pending_combat_hits.push_back({fleet, from, id, dmg, type, {dir[0], dir[1], dir[2]}});
     if (H && !g_combat_flush_scheduled) {
         g_combat_flush_scheduled = true;
@@ -2858,7 +2860,7 @@ static void queue_combat_damage(uint8_t leader, float dmg, int type, const float
 {
     if (g_pending_combat_damages.size() >= 128)
         g_pending_combat_damages.erase(g_pending_combat_damages.begin());
-    squadron_logic::FleetDelivery fleet{spaceext::world_epoch(), g_cur_place, leader};
+    squadron_logic::FleetDelivery fleet{spaceext::world_epoch(), g_cur_place, leader, g_visit.serial};
     g_pending_combat_damages.push_back({fleet, dmg, type, {dir[0], dir[1], dir[2]}, att});
     if (H && !g_combat_flush_scheduled) {
         g_combat_flush_scheduled = true;
@@ -2987,18 +2989,18 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     if (!in_space() || !player_ufo() ||
         !squadron_logic::allow_space_fleet_sync(is_host(), own_world::space_other()))
         return;
-    if (is_guest())
-        sync_role(); // BUG-1288: the host's state only once this game mirrors the host (a guest leader's ids went first)
+    if (is_guest() || (type == net::MSG_UFO_HIT && is_host()))
+        sync_role(); // Capture the current visit before queuing a hit or a snapshot.
     if (type == net::MSG_UFO_STATE && is_guest()) {
         if (from == squadron_logic::kHostId && squadron_logic::read_host_state(r, g_cur_place))
             queue_guest_state(r, squadron_logic::kHostId);
     } else if (type == net::MSG_UFO_HIT && is_host()) {
         squadron_logic::HostHit m;
-        if (m.read(r, current_place()))
+        if (m.read(r, g_cur_place))
             queue_combat_hit(from, m.ship, m.damage, m.type, m.dir); // Pass 3 (SGA-09)
     } else if (type == net::MSG_UFO_DAMAGE && is_guest()) {
         squadron_logic::HostDamage m;
-        if (from == squadron_logic::kHostId && m.read(r, g_cur_place))
+        if (from == squadron_logic::kHostId && m.read(r, g_cur_place, g_visit.entered_ms))
             queue_combat_damage(from, m.damage, m.type, m.dir, m.attacker);
     }
 }
@@ -3056,6 +3058,7 @@ void on_session_end(bool defer)
     g_role = squadron_logic::FleetRole::None;
     g_leader = squadron_logic::kNoLeader;
     g_cur_place = {};
+    g_visit = {};
     g_leads.clear();
     g_leads_sent = -100;
     g_seen_models.clear();

@@ -695,6 +695,14 @@ Connection* Session::conn_to(uint8_t id)
     return nullptr;
 }
 
+uint32_t Session::peer_pose_ms(uint8_t id) const
+{
+    for (const auto& p : peers_)
+        if (p->accepted && p->id == id)
+            return p->last_pose_ms;
+    return 0;
+}
+
 void Session::send_state(PlayerState st)
 {
     if (!connected())
@@ -1055,6 +1063,10 @@ void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
             PlayerState st;
             if (!st.read(r) || !player_state_finite(st))
                 return;
+            if (!p.has_pose || int32_t(st.time_ms - p.last_pose_ms) > 0) {
+                p.has_pose = true;
+                p.last_pose_ms = st.time_ms;
+            }
             st.id = p.id; // never trust the id from the wire
             if (cb.player_state)
                 cb.player_state(st);

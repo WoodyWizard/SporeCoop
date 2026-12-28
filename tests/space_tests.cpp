@@ -579,25 +579,63 @@ static void test_host_damage_place()
     using namespace squadron_logic;
     const Place A{kSpaceMode, 0x80000011u}, B{kSpaceMode, 0x80000022u};
     net::Writer w;
-    HostDamage{42.f, 9, {1.f, 2.f, 3.f}, 17}.write(w, A, true);
+    HostDamage{42.f, 9, {1.f, 2.f, 3.f}, 17}.write(w, A, true, 100);
     HostDamage hit;
     net::Reader same(w.data.data(), w.size());
-    CHECK(hit.read(same, A) && hit.damage == 42.f && hit.type == 9 && hit.dir[2] == 3.f && hit.attacker == 17);
+    CHECK(hit.read(same, A, 100) && hit.damage == 42.f && hit.type == 9 && hit.dir[2] == 3.f && hit.attacker == 17);
     net::Reader jumped(w.data.data(), w.size());
-    CHECK(!hit.read(jumped, B)); // the receiver jumped before the packet arrived
+    CHECK(!hit.read(jumped, B, 100)); // the receiver jumped before the packet arrived
 
     // Legacy receivers stop after the attacker. A legacy sender omits the place entirely.
     net::Reader old(w.data.data(), w.size());
     CHECK(old.f32() == 42.f && old.u32() == 9 && old.f32() == 1.f && old.f32() == 2.f && old.f32() == 3.f);
     CHECK(old.u16() == 17 && old.ok());
     const size_t prefix = w.size() - old.left();
-    CHECK(prefix == 22 && old.left() == 8);
+    CHECK(prefix == 22 && old.left() == 12);
     net::Reader legacy(w.data.data(), prefix);
-    CHECK(hit.read(legacy, A) && hit.attacker == 17);
+    CHECK(hit.read(legacy, A, 100) && hit.attacker == 17);
     for (size_t n = prefix + 1; n < w.size(); ++n) {
         net::Reader truncated(w.data.data(), n);
-        CHECK(!hit.read(truncated, A));
+        if (n == prefix + 8)
+            CHECK(hit.read(truncated, A, 100)); // place-only sender
+        else
+            CHECK(!hit.read(truncated, A, 100));
     }
+}
+
+static void test_host_damage_return()
+{
+    using namespace squadron_logic;
+    const Place A{kSpaceMode, 0x80000011u}, B{kSpaceMode, 0x80000022u};
+    HostDamage hit{42.f, 9, {1.f, 2.f, 3.f}, 17};
+    FleetVisit visit;
+    visit.update({}, A, 100);
+    net::Writer first;
+    hit.write(first, A, true, 105);
+    net::Reader same(first.data.data(), first.size());
+    CHECK(hit.read(same, A, visit.entered_ms));
+    FleetDelivery queued{3, A, kHostId, visit.serial};
+    visit.update(A, A, 110);
+    CHECK(queued.for_mirror(3, A, FleetRole::Mirror, kHostId, visit.serial));
+    visit.update(A, B, 120);
+    CHECK(!queued.for_mirror(3, B, FleetRole::Mirror, kHostId, visit.serial));
+    // Same save, place and leader again. Reject both in-flight and already queued damage.
+    visit.update(B, A, 130);
+    net::Reader delayed(first.data.data(), first.size());
+    CHECK(!hit.read(delayed, A, visit.entered_ms));
+    CHECK(!queued.for_mirror(3, A, FleetRole::Mirror, kHostId, visit.serial));
+    net::Writer next;
+    hit.write(next, A, true, 135);
+    net::Reader fresh(next.data.data(), next.size());
+    CHECK(hit.read(fresh, A, visit.entered_ms) && hit.damage == 42.f);
+
+    // The pose clock wraps every 49 days.
+    net::Reader after_wrap(next.data.data(), next.size());
+    CHECK(hit.read(after_wrap, A, UINT32_MAX - 5));
+    net::Writer before;
+    hit.write(before, A, true, UINT32_MAX - 5);
+    net::Reader before_wrap(before.data.data(), before.size());
+    CHECK(!hit.read(before_wrap, A, 10));
 }
 
 static void test_legacy_fleet_interpolation()
@@ -632,7 +670,7 @@ static void test_legacy_fleet_interpolation()
     HostHit{9, 42.f, 7, {1.f, 2.f, 3.f}}.write(hit, A, false);
     CHECK(hit.size() == 22);
     net::Writer damage;
-    HostDamage{42.f, 7, {1.f, 2.f, 3.f}, 9}.write(damage, A, false);
+    HostDamage{42.f, 7, {1.f, 2.f, 3.f}, 9}.write(damage, A, false, 0);
     CHECK(damage.size() == 22);
 }
 
@@ -1426,6 +1464,7 @@ int main()
     test_rejoin_slot_pair();
     test_deferred_rescue();
     test_host_damage_place();
+    test_host_damage_return();
     test_direct_fleet_jump();
     test_legacy_fleet_interpolation();
     test_fleet_leads();

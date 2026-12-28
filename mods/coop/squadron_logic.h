@@ -104,13 +104,28 @@ struct HostHit {
     }
 };
 
+// Only the guest sees every visit, including a round trip between two pose packets.
+// Date the visit on the same clock as Session::send_state and keep a serial for deferred work.
+struct FleetVisit {
+    uint32_t serial = 0;
+    uint32_t entered_ms = 0;
+
+    void update(Place previous, Place here, uint32_t now_ms)
+    {
+        if (here != previous) {
+            ++serial;
+            entered_ms = now_ms;
+        }
+    }
+};
+
 struct HostDamage {
     float damage = 0;
     int32_t type = 0;
     float dir[3] = {};
     uint16_t attacker = 0;
 
-    void write(net::Writer& w, Place source, bool extended) const
+    void write(net::Writer& w, Place source, bool extended, uint32_t pose_ms) const
     {
         w.f32(damage);
         w.u32((uint32_t)type);
@@ -119,16 +134,22 @@ struct HostDamage {
         w.u16(attacker);
         // Legacy MSG_UFO_DAMAGE readers stop after the 22-byte prefix.
         source.write_suffix(w, extended);
+        if (extended)
+            w.u32(pose_ms); // echo the victim's pose at the hit, even if the reliable packet is delayed
     }
 
-    bool read(net::Reader& r, Place here)
+    bool read(net::Reader& r, Place here, uint32_t entered_ms)
     {
         damage = r.f32();
         type = (int32_t)r.u32();
         for (float& v : dir)
             v = r.f32();
         attacker = r.u16();
-        return std::isfinite(damage) && net::finite3(dir) && here.accepts_source(r);
+        if (!std::isfinite(damage) || !net::finite3(dir) || !here.accepts_source(r))
+            return false;
+        if (!r.left())
+            return true; // legacy prefix or place-only sender
+        return r.left() == 4 && int32_t(r.u32() - entered_ms) >= 0;
     }
 };
 
@@ -269,14 +290,16 @@ struct FleetDelivery {
     uint32_t epoch;
     Place place;
     uint8_t leader;
+    uint32_t visit = 0;
 
-    bool matches(uint32_t now, Place here, FleetRole role, uint8_t current) const
+    bool matches(uint32_t now, Place here, FleetRole role, uint8_t current, uint32_t current_visit = 0) const
     {
-        return epoch == now && place.valid() && place == here && role != FleetRole::None && leader == current;
+        return epoch == now && visit == current_visit && place.valid() && place == here &&
+               role != FleetRole::None && leader == current;
     }
-    bool for_mirror(uint32_t now, Place here, FleetRole role, uint8_t current) const
+    bool for_mirror(uint32_t now, Place here, FleetRole role, uint8_t current, uint32_t current_visit = 0) const
     {
-        return role == FleetRole::Mirror && matches(now, here, role, current);
+        return role == FleetRole::Mirror && matches(now, here, role, current, current_visit);
     }
 };
 
