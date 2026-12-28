@@ -1288,6 +1288,34 @@ static void test_diplo_gift_capital_softlock_and_clean_notice()
     assert(n5.find("reclaimed") != std::string::npos);
 }
 
+static void test_specialty_editor_load()
+{
+    DraftWork work{{nullptr, nullptr}, GuestDraftQueue(nullptr)};
+    work.campaign = "game0/a.spo";
+    StartingSpecialty host{false, false, 10.0, 0};
+    StartingSpecialty guest{true, true, 20.0, 2};
+    auto change = [&](bool load, const std::string& key) {
+        bool keep = work.keep_on_change(true, load, !load, key);
+        host.on_world_change(keep);
+        guest.on_world_change(keep);
+        return keep;
+    };
+    auto can_pick = [&](double now) {
+        return can_pick_starting_specialty(true, 1, kCitySpecEconomic, host.picked || host.locked,
+                                            host.elapsed(now), host.extra_vehicles);
+    };
+    assert(can_pick(60.0)); // Host entered the editor 50 seconds into the window.
+    assert(change(true, {}));
+    assert(change(false, "game0/a.spo")); // Same one-city nation. No new assignment.
+    assert(!can_pick(310.0));
+    assert(change(false, "game0/a.spo") && !can_pick(310.0)); // refreshed Civ root
+    assert(can_pick(130.0) && !can_pick(130.1));
+    assert(guest.picked && guest.locked && guest.extra_vehicles == 2 && guest.takeover_at == 20.0);
+    assert(change(true, {}));
+    assert(!change(false, "game1/a.spo"));
+    assert(host.takeover_at < 0.0 && !guest.picked && !guest.locked && guest.extra_vehicles == 0);
+}
+
 static void test_guest_starting_specialty_pick()
 {
     // BUG-1590 / GD-37: one-time eligibility rule (1 city, !already_picked, <= 120 s window, 0 extra vehs)
@@ -2296,6 +2324,7 @@ int main()
     test_superweapon_borrow_safety();
     test_planner_sync_codec_and_wealth_clamp();
     test_diplo_gift_capital_softlock_and_clean_notice();
+    test_specialty_editor_load();
     test_guest_starting_specialty_pick();
     test_diplo_spend_and_city_catchup_stall();
     test_wp3_rts_and_exp_fixes();

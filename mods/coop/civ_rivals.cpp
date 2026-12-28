@@ -445,10 +445,7 @@ static double g_last_gift_pair_at[kMaxPlayers][kMaxPlayers] = {
 }; // GD-38: reciprocal Ally gift suppression window (180 s)
 static double g_last_allied_trade_inf_at[kMaxPlayers] = {-100.0, -100.0, -100.0, -100.0}; // BUG-1781 (CIV-05)
 static double g_last_trade_delivery_inf_at[kMaxPlayers] = {-100.0, -100.0, -100.0, -100.0}; // GD-38: TradeDelivery cap
-static bool g_spec_picked_once[kMaxPlayers] = {}; // GD-37: one-time starting specialty pick per Civ match
-static bool g_spec_pick_locked[kMaxPlayers] = {}; // BUG-2031: authoritative lock persisted across rejoin/reload
-static double g_takeover_at[kMaxPlayers] = {-1.0, -1.0, -1.0, -1.0}; // GD-37: nation assignment timestamp
-static int g_extra_spec_vehs[kMaxPlayers] = {}; // GD-37: extra specialty vehicles spawned after takeover
+static StartingSpecialty g_start[kMaxPlayers];
 static std::map<std::string, double> g_key_takeover_at; // BUG-2031: preserve original takeover time across rejoin
 static std::map<std::string, int> g_key_extra_vehs;     // BUG-2031: preserve extra spec veh count across rejoin
 struct PendingTakeoverNotice {
@@ -2075,7 +2072,10 @@ static void reset_state(bool defer_native, bool keep_draft, bool discard_native)
         for (int i = 0; i < kMaxPlayers; i++) {
             g_nations[i] = PlayerNation{(uint8_t)i, 0, {}, 0.0f, false};
             g_slot_key[i].clear();
+            g_pending_takeover[i] = PendingTakeoverNotice{};
         }
+        g_key_takeover_at.clear();
+        g_key_extra_vehs.clear();
         g_saved_nations.clear();
         g_applied_designs.clear();
         g_race_ended = false;
@@ -2119,16 +2119,10 @@ static void reset_state(bool defer_native, bool keep_draft, bool discard_native)
         g_last_gift_inf_at[i] = -100.0;
         g_last_allied_trade_inf_at[i] = -100.0;
         g_last_trade_delivery_inf_at[i] = -100.0;
-        g_spec_picked_once[i] = false;
-        g_spec_pick_locked[i] = false;
-        g_takeover_at[i] = -1.0;
-        g_extra_spec_vehs[i] = 0;
-        g_pending_takeover[i] = PendingTakeoverNotice{};
+        g_start[i].on_world_change(keep_draft);
         for (int j = 0; j < kMaxPlayers; j++)
             g_last_gift_pair_at[i][j] = -1000.0;
     }
-    g_key_takeover_at.clear();
-    g_key_extra_vehs.clear();
     g_diplo_dervish_until.clear();
     g_last_sw_cap_notice = -100.0;
     g_last_buy_block_notice = -100.0;
@@ -2230,17 +2224,17 @@ static void on_lifecycle_event(const lifecycle::Ctx& c)
                 if (g_fix_civ_rejoin_nation) {
                     if (!pkey.empty() && pol) {
                         double now = now_s();
-                        if (g_takeover_at[pid] >= 0.0)
-                            g_key_takeover_at[pkey] = g_takeover_at[pid];
-                        g_key_extra_vehs[pkey] = g_extra_spec_vehs[pid];
+                        if (g_start[pid].takeover_at >= 0.0)
+                            g_key_takeover_at[pkey] = g_start[pid].takeover_at;
+                        g_key_extra_vehs[pkey] = g_start[pid].extra_vehicles;
                         int live_cities = gc ? (int)civ::vec_of((uint8_t*)gc + civ::kCivCities).size() : 1;
-                        double elapsed = (g_takeover_at[pid] >= 0.0) ? std::max(0.0, now - g_takeover_at[pid]) : 0.0;
-                        bool locked = g_spec_pick_locked[pid] || g_spec_picked_once[pid] ||
+                        double elapsed = g_start[pid].elapsed(now);
+                        bool locked = g_start[pid].locked || g_start[pid].picked ||
                                       !can_pick_starting_specialty(true, live_cities, kCitySpecMilitary,
-                                                                   g_spec_picked_once[pid], elapsed,
-                                                                   g_extra_spec_vehs[pid]);
+                                                                   g_start[pid].picked, elapsed,
+                                                                   g_start[pid].extra_vehicles);
                         g_saved_nations.remember(pkey, pol, g_nations[pid].cap_pos, g_nations[pid].cap_specialty,
-                                                 g_spec_picked_once[pid], locked);
+                                                 g_start[pid].picked, locked);
                         if (H && M)
                             H->log(M, SK_INFO,
                                    "civ_rivals: preserved nation pol=0x%08X for disconnected player %u (key=%s, locked=%d, BUG-1581/2031)",
@@ -2250,10 +2244,7 @@ static void on_lifecycle_event(const lifecycle::Ctx& c)
                 g_nations[pid] = PlayerNation{pid, 0, {}, 0.0f, false};
                 g_slot_key[pid].clear();
                 g_species_applied[pid] = creations::Key{};
-                g_spec_picked_once[pid] = false;
-                g_spec_pick_locked[pid] = false;
-                g_takeover_at[pid] = -1.0;
-                g_extra_spec_vehs[pid] = 0;
+                g_start[pid] = {};
                 g_pending_takeover[pid] = PendingTakeoverNotice{};
                 g_assign_dirty = true;
             }
@@ -4101,19 +4092,19 @@ static bool host_player_can_pick_spec(uint8_t pid, double now)
     if (!gc)
         return false;
     std::string pkey = !g_slot_key[pid].empty() ? g_slot_key[pid] : (pid == 0 ? std::string("host") : player_stable_key(pid));
-    if (g_spec_pick_locked[pid] || g_spec_picked_once[pid] ||
+    if (g_start[pid].locked || g_start[pid].picked ||
         (g_fix_civ_rejoin_nation && !pkey.empty() && g_saved_nations.specialty_locked(pkey))) {
-        g_spec_pick_locked[pid] = true;
+        g_start[pid].locked = true;
         return false;
     }
     int cities = (int)civ::vec_of((uint8_t*)gc + civ::kCivCities).size();
-    double elapsed = (g_takeover_at[pid] >= 0.0) ? std::max(0.0, now - g_takeover_at[pid]) : 0.0;
-    bool ok = can_pick_starting_specialty(true, cities, kCitySpecMilitary, false, elapsed, g_extra_spec_vehs[pid]);
+    double elapsed = g_start[pid].elapsed(now);
+    bool ok = can_pick_starting_specialty(true, cities, kCitySpecMilitary, false, elapsed, g_start[pid].extra_vehicles);
     if (!ok) {
-        g_spec_pick_locked[pid] = true;
+        g_start[pid].locked = true;
         if (g_fix_civ_rejoin_nation && !pkey.empty())
             g_saved_nations.remember(pkey, g_nations[pid].pol_id, g_nations[pid].cap_pos, g_nations[pid].cap_specialty,
-                                     g_spec_picked_once[pid], true);
+                                     g_start[pid].picked, true);
     }
     return ok;
 }
@@ -4289,19 +4280,19 @@ static void host_ensure_assignments(double now)
     if (!g_nations[0].assigned || g_nations[0].pol_id != host_pol) {
         g_nations[0] = {0, host_pol, host_cap, F<float>(host_civ, kCivWealth), true, host_spec8};
         g_slot_key[0] = "host";
-        g_takeover_at[0] = now;
-        g_extra_spec_vehs[0] = 0;
+        if (g_start[0].takeover_at < 0.0)
+            g_start[0].takeover_at = now;
         if (g_fix_civ_rejoin_nation && g_saved_nations.specialty_picked("host"))
-            g_spec_picked_once[0] = true;
+            g_start[0].picked = true;
         if (g_fix_civ_rejoin_nation && g_saved_nations.specialty_locked("host"))
-            g_spec_pick_locked[0] = true;
+            g_start[0].locked = true;
         g_assign_dirty = true;
     } else {
         g_nations[0].wealth = F<float>(host_civ, kCivWealth);
         g_nations[0].cap_specialty = host_spec8;
     }
 
-    // BUG-2031: Flush deferred takeover notices and start g_takeover_at once the guest actually enters modes::kCiv.
+    // BUG-2031: Flush deferred takeover notices and start the specialty window once the guest actually enters modes::kCiv.
     for (int i = 1; i < kMaxPlayers; i++) {
         if (!g_pending_takeover[i].pending)
             continue;
@@ -4312,8 +4303,8 @@ static void host_ensure_assignments(double now)
         if (coop_core::peer_mode((uint8_t)i) == modes::kCiv) {
             auto pt = g_pending_takeover[i];
             g_pending_takeover[i] = PendingTakeoverNotice{};
-            if (!pt.reclaimed && g_takeover_at[i] < 0.0) {
-                g_takeover_at[i] = now;
+            if (!pt.reclaimed && g_start[i].takeover_at < 0.0) {
+                g_start[i].takeover_at = now;
                 if (!g_slot_key[i].empty())
                     g_key_takeover_at[g_slot_key[i]] = now;
             }
@@ -4503,39 +4494,39 @@ static void host_ensure_assignments(double now)
             F<uint8_t>(gc, kCivIsSmall) = 0; // BUG-1690: +3 VehicleSlotsMax parity on Host
         int8_t cap_spec8 = valid_native_specialty(cap_native) ? (int8_t)cap_native : (int8_t)-1;
         bool guest_in_civ = coop_core::peer_mode(pl.id) == modes::kCiv;
-        g_spec_picked_once[pl.id] =
+        g_start[pl.id].picked =
             g_fix_civ_rejoin_nation && !pkey.empty() && g_saved_nations.specialty_picked(pkey);
         if (reclaimed) {
             // BUG-2031: Never reset takeover timer or extra vehicle count on reclaim; preserve persisted lock state!
             if (auto it = g_key_takeover_at.find(pkey); it != g_key_takeover_at.end())
-                g_takeover_at[pl.id] = it->second;
+                g_start[pl.id].takeover_at = it->second;
             if (auto it = g_key_extra_vehs.find(pkey); it != g_key_extra_vehs.end())
-                g_extra_spec_vehs[pl.id] = it->second;
+                g_start[pl.id].extra_vehicles = it->second;
             int live_vehs = (int)civ::vec_of((uint8_t*)gc + 0xB0).size();
-            double elapsed = (g_takeover_at[pl.id] >= 0.0) ? std::max(0.0, now - g_takeover_at[pl.id]) : 0.0;
-            g_spec_pick_locked[pl.id] =
-                g_spec_picked_once[pl.id] ||
+            double elapsed = g_start[pl.id].elapsed(now);
+            g_start[pl.id].locked =
+                g_start[pl.id].picked ||
                 (g_fix_civ_rejoin_nation && !pkey.empty() && g_saved_nations.specialty_locked(pkey)) ||
-                gcities.size() != 1 || live_vehs > 1 || g_extra_spec_vehs[pl.id] > 0 ||
+                gcities.size() != 1 || live_vehs > 1 || g_start[pl.id].extra_vehicles > 0 ||
                 elapsed > kStartingSpecPickWindow;
         } else {
-            g_extra_spec_vehs[pl.id] = 0;
-            g_spec_pick_locked[pl.id] = g_spec_picked_once[pl.id];
+            g_start[pl.id].extra_vehicles = 0;
+            g_start[pl.id].locked = g_start[pl.id].picked;
             if (guest_in_civ) {
-                g_takeover_at[pl.id] = now;
+                g_start[pl.id].takeover_at = now;
                 if (!pkey.empty())
                     g_key_takeover_at[pkey] = now;
             } else {
-                g_takeover_at[pl.id] = -1.0; // starts once guest actually enters modes::kCiv
+                g_start[pl.id].takeover_at = -1.0; // starts once guest actually enters modes::kCiv
             }
         }
-        g_nations[pl.id] = {pl.id, pick, cap, w, true, cap_spec8, !g_spec_pick_locked[pl.id], true};
+        g_nations[pl.id] = {pl.id, pick, cap, w, true, cap_spec8, !g_start[pl.id].locked, true};
         // BUG-1688 / BUG-1725: populate superweapon unlock flags (+0x484..+0x48F) AFTER g_nations[pl.id] is set
         if (a_CivRefreshUnlocks)
             thiscall<void>(a_CivRefreshUnlocks, gc);
         F<uint8_t>(gc, kCivIsPlayer) = 0;
         if (g_fix_civ_rejoin_nation && !pkey.empty())
-            g_saved_nations.remember(pkey, pick, cap, cap_spec8, g_spec_picked_once[pl.id], g_spec_pick_locked[pl.id]);
+            g_saved_nations.remember(pkey, pick, cap, cap_spec8, g_start[pl.id].picked, g_start[pl.id].locked);
         taken.push_back(pick);
         g_npc_rels.remove_npc(pick); // no longer an NPC nation
         host_apply_guest_species(pl.id, gc);
@@ -5440,14 +5431,14 @@ void note_vehicle_spawned(void* city)
         return;
     int pid = player_of_pol(civ::pol_of(city));
     if (pid >= 0 && pid < kMaxPlayers && g_nations[pid].assigned) {
-        g_extra_spec_vehs[pid]++;
-        g_spec_pick_locked[pid] = true;
+        g_start[pid].extra_vehicles++;
+        g_start[pid].locked = true;
         std::string pkey = !g_slot_key[pid].empty() ? g_slot_key[pid] : (pid == 0 ? std::string("host") : player_stable_key((uint8_t)pid));
         if (!pkey.empty()) {
-            g_key_extra_vehs[pkey] = g_extra_spec_vehs[pid];
+            g_key_extra_vehs[pkey] = g_start[pid].extra_vehicles;
             if (g_fix_civ_rejoin_nation)
                 g_saved_nations.remember(pkey, g_nations[pid].pol_id, g_nations[pid].cap_pos,
-                                         g_nations[pid].cap_specialty, g_spec_picked_once[pid], true);
+                                         g_nations[pid].cap_specialty, g_start[pid].picked, true);
         }
         g_assign_dirty = true;
     }
@@ -5664,17 +5655,17 @@ bool can_pick_my_specialty()
     // BUG-2031: On Guest, obey authoritative Host can_pick_spec flag synced via SK_ASSIGN tail 0x50.
     if (is_guest() && g_nations[me].has_can_pick_spec && !g_nations[me].can_pick_spec)
         return false;
-    if (g_spec_pick_locked[me])
+    if (g_start[me].locked)
         return false;
     void* mc = civ_by_pol(g_nations[me].pol_id);
     if (!mc)
         return false;
     int cities = (int)civ::vec_of((uint8_t*)mc + civ::kCivCities).size();
     std::string pkey = !g_slot_key[me].empty() ? g_slot_key[me] : (me == 0 ? std::string("host") : player_stable_key(me));
-    bool already = g_spec_picked_once[me] ||
+    bool already = g_start[me].picked ||
                    (is_host() && g_fix_civ_rejoin_nation && !pkey.empty() && g_saved_nations.specialty_locked(pkey));
-    double elapsed = (g_takeover_at[me] >= 0.0) ? std::max(0.0, now_s() - g_takeover_at[me]) : 0.0;
-    return can_pick_starting_specialty(true, cities, kCitySpecMilitary, already, elapsed, g_extra_spec_vehs[me]);
+    double elapsed = g_start[me].elapsed(now_s());
+    return can_pick_starting_specialty(true, cities, kCitySpecMilitary, already, elapsed, g_start[me].extra_vehicles);
 }
 
 static std::string host_apply_spec_pick(uint8_t pid, int target_spec)
@@ -5690,10 +5681,10 @@ static std::string host_apply_spec_pick(uint8_t pid, int target_spec)
         return "player nation not found";
     auto cs = civ::vec_of((uint8_t*)gc + civ::kCivCities);
     std::string pkey = !g_slot_key[pid].empty() ? g_slot_key[pid] : (pid == 0 ? std::string("host") : player_stable_key(pid));
-    bool already = g_spec_picked_once[pid] || g_spec_pick_locked[pid] ||
+    bool already = g_start[pid].picked || g_start[pid].locked ||
                    (g_fix_civ_rejoin_nation && !pkey.empty() && g_saved_nations.specialty_locked(pkey));
-    double elapsed = (g_takeover_at[pid] >= 0.0) ? std::max(0.0, now_s() - g_takeover_at[pid]) : 0.0;
-    if (!can_pick_starting_specialty(true, (int)cs.size(), target_spec, already, elapsed, g_extra_spec_vehs[pid])) {
+    double elapsed = g_start[pid].elapsed(now_s());
+    if (!can_pick_starting_specialty(true, (int)cs.size(), target_spec, already, elapsed, g_start[pid].extra_vehicles)) {
         if (already)
             return i18n::tr("Starting specialty can only be changed once per Civ match");
         if (cs.size() != 1)
@@ -5706,8 +5697,8 @@ static std::string host_apply_spec_pick(uint8_t pid, int target_spec)
     apply_city_specialty(cs[0], gc, target_spec);
     request_vehicle_designs(pid, target_spec);
     g_nations[pid].cap_specialty = (int8_t)target_spec;
-    g_spec_picked_once[pid] = true;
-    g_spec_pick_locked[pid] = true;
+    g_start[pid].picked = true;
+    g_start[pid].locked = true;
     if (g_fix_civ_rejoin_nation && !pkey.empty())
         g_saved_nations.remember(pkey, g_nations[pid].pol_id, g_nations[pid].cap_pos, (int8_t)target_spec, true, true);
     uint8_t hist_spec = history::native_city_spec_to_history(target_spec);
@@ -5746,7 +5737,7 @@ std::string request_spec_pick(int target_spec)
         return "not connected";
     if (!can_pick_my_specialty()) {
         uint8_t me = my_id();
-        if (me < kMaxPlayers && g_spec_picked_once[me])
+        if (me < kMaxPlayers && g_start[me].picked)
             return i18n::tr("Starting specialty can only be changed once per Civ match");
         return i18n::tr("Cannot change starting specialty after capturing another city");
     }
@@ -5756,7 +5747,7 @@ std::string request_spec_pick(int target_spec)
         return "host does not support MSG_RIVALS_FACTION";
     uint8_t me = my_id();
     if (me < kMaxPlayers)
-        g_spec_picked_once[me] = true;
+        g_start[me].picked = true;
     return "";
 }
 
@@ -5787,10 +5778,10 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
             return;
         uint8_t me = my_id();
         if (me < kMaxPlayers && parsed[me].assigned) {
-            if (g_takeover_at[me] < 0.0)
-                g_takeover_at[me] = now_s();
+            if (g_start[me].takeover_at < 0.0)
+                g_start[me].takeover_at = now_s();
             if (parsed[me].has_can_pick_spec && !parsed[me].can_pick_spec)
-                g_spec_pick_locked[me] = true;
+                g_start[me].locked = true;
         }
         g_nations = parsed;
         g_st.assign_rx++;

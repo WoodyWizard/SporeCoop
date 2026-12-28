@@ -1860,6 +1860,21 @@ inline bool can_pick_starting_specialty(bool assigned, int owned_cities, int tar
     return true;
 }
 
+struct StartingSpecialty {
+    bool picked = false;
+    bool locked = false;
+    double takeover_at = -1.0;
+    int extra_vehicles = 0;
+
+    double elapsed(double now) const { return takeover_at >= 0.0 ? std::max(0.0, now - takeover_at) : 0.0; }
+
+    void on_world_change(bool keep_assignment)
+    {
+        if (!keep_assignment)
+            *this = {};
+    }
+};
+
 struct CivNpcSnapshot {
     uint32_t pol_id = 0;
     int specialty = -1; // 0=Military, 1=Religious, 2=Economic, -1=unknown

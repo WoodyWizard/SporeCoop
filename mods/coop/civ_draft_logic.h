@@ -457,7 +457,8 @@ struct DraftWork {
             suspended = current.empty();
             return true;
         }
-        if (!in_civ || (!suspended && (campaign.empty() || !obligations())))
+        // A same-slot anchor refresh also retains the assignment before any draft exists.
+        if (!in_civ || (!suspended && campaign.empty()))
             return false;
         if (!current.empty() && current != campaign)
             return false;
