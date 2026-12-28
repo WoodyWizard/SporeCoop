@@ -2394,7 +2394,7 @@ static void apply_handoff_own_progress_task(void*)
             return;
         game::dna_set_raw(a.dna);
         if (a.level >= 0) {
-            if (!game::set_brain_level(a.level))
+            if (!game::set_brain_level(a.level, game::BrainRefresh::Immediate))
                 return;
             if (void* av = game::avatar()) {
                 float mh = game::max_health(av);

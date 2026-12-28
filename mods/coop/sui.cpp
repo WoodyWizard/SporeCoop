@@ -55,8 +55,8 @@ bool init(const SkHost* host, SkMod* mod)
     if (a_layout_load)
         H->hook_create(M, (void*)a_layout_load, (void*)h_LayoutLoad, (void**)&o_LayoutLoad);
     bool ok = a_wm_get && a_btn_create && a_te_create && a_layout_ctor && o_LayoutLoad && a_image_get &&
-              a_obj_new && a_get_alloc && a_std_ctor && a_info_ctor && H->size >= sizeof(SkHost) &&
-              H->ui_winproc;
+              a_obj_new && a_get_alloc && a_std_ctor && a_info_ctor && sk_host_has(H, ui_winproc) &&
+              sk_host_has(H, ui_winproc_disable);
     if (!ok)
         H->log(M, SK_WARN, "sui: Spore UI symbols missing, native UI disabled");
     return ok;

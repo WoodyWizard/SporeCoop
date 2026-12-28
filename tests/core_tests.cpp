@@ -1253,13 +1253,41 @@ static void frame_probe()
     SkHost host{};
     host.inside_frame = []() -> int { ++queries; return present; };
     host.size = offsetof(SkHost, inside_frame); // old ABI 1
-    CHECK(sk_inside_frame(&host) && !queries);
+    host.ui_winproc = [](SkMod*, SkUiMsgFn, void*, int) -> void* { return nullptr; };
+    CHECK(sk_host_has(&host, ui_winproc)); // Native UI and F9 on the old ABI.
+    CHECK(!sk_inside_frame(&host) && !queries);
+    host.size = 204; // Original i686 prefix. Never read the tail, even on a wider test host.
+    CHECK(!sk_inside_frame(&host) && !queries);
+    {
+        SkFrameScope frame;
+        CHECK(sk_inside_frame(&host) && !queries);
+    }
+    int brain = 4, posse = 3, refreshes = 0;
+    bool button = true;
+    auto refresh = [&](int previous) {
+        CHECK(previous != brain);
+        posse = std::min(brain, 3);
+        button = brain >= 4;
+        ++refreshes;
+        return true;
+    };
+    using game::BrainRefresh;
+    CHECK(game::apply_brain_level(brain, 1, sk_inside_frame(&host), BrainRefresh::Immediate, refresh));
+    CHECK(brain == 1 && posse == 1 && !button && refreshes == 1);
+    CHECK(!game::apply_brain_level(brain, 4, true, BrainRefresh::Immediate, refresh));
+    CHECK(brain == 1 && refreshes == 1);
+    CHECK(game::apply_brain_level(brain, 4, false, BrainRefresh::Immediate, refresh));
+    CHECK(brain == 4 && posse == 3 && button && refreshes == 2);
+    CHECK(!game::apply_brain_level(brain, 2, false, BrainRefresh::Immediate, [](int) { return false; }));
+    CHECK(brain == 4); // Handoff must still see the old level when the UI is not ready.
+    CHECK(game::apply_brain_level(brain, 2, true, BrainRefresh::GuestRestore, refresh));
+    CHECK(brain == 2 && refreshes == 2); // Guest restore queues its own refresh.
     host.size = sizeof(host);
     CHECK(!sk_inside_frame(&host) && queries == 1);
     present = true; // command pump, before the mod enters a LiveScope
     CHECK(sk_inside_frame(&host) && queries == 2);
     host.inside_frame = nullptr;
-    CHECK(sk_inside_frame(&host));
+    CHECK(!sk_inside_frame(&host));
 }
 
 int main()

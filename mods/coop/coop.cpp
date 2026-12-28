@@ -1448,6 +1448,7 @@ COOP_FIX("core.readable_cache", "BUG-0791", g_readable_cache_fix,
 
 void on_frame(void*, int, void*)
 {
+    SkFrameScope frame_scope;
     if (!gamefixes::sim_readable_cache_active())
         skg::reset_readable_cache_root();
     skg::ReadRegionScope read_scope(g_readable_cache_fix); // BUG-0791 / BUG-1821: reuse App::cAppSystem::Update cache when nested
@@ -2098,6 +2099,7 @@ static std::vector<pfind::Target> find_targets(float me[3], bool& has_me)
 
 void on_overlay(void*, int, void*)
 {
+    SkFrameScope frame_scope;
     if (!gamefixes::sim_readable_cache_active())
         skg::reset_readable_cache_root();
     skg::ReadRegionScope readable_scope(g_readable_cache_fix); // BUG-1800 / BUG-1821: reuse App::cAppSystem::Update cache when nested

@@ -3302,64 +3302,59 @@ int brain_level()
     return skg::vcall<int>(av, 0xD8 / 4);
 }
 
-// BUG-1469 / CORE-03: a guest's own lower brain level back after a load of the host's save (the save holds the
-// host's level). Always write g_BrainLevel safely; when called inside Present() (e.g.
-// own_progress.cpp:676 which immediately schedules schedule_brain_refresh outside frame), skip synchronous UTFWin
-// and scale mutations. When called outside Present() (e.g. world.cpp:2410), update posse size, Tribal evolution
-// button (with prologue byte-sig validation on EP1 0x00D2B6E0), avatar scale, and cCreatureBase::UpdateScale (0x00C0BD40).
-bool set_brain_level(int level)
+// UI, posse and scale updates must all run outside Present.
+static bool refresh_brain(int level, int old_level)
+{
+    uintptr_t get_posse = H->sym("SporeCoop::cPosseSimulator_Get");
+    void* posse = get_posse ? cdecl_call<void*>(get_posse) : nullptr;
+    void* strat = a_CreatureStrategyGet ? cdecl_call<void*>(a_CreatureStrategyGet) : nullptr;
+    if (!posse || !skg::readable(posse, 0x1C) || IsBadWritePtr((uint8_t*)posse + 0x18, 4) ||
+        !strat || !skg::readable(strat, 0xE0) || IsBadWritePtr((uint8_t*)strat + 0xDC, 1))
+        return false;
+    void* ui = field<void*>(strat, 0x68);
+    constexpr uintptr_t kEp1CreatureUiSetWindowVisible = 0x00D2B6E0u; // thiscall(ui, ctrlId, vis) ret 8
+    static const uint8_t kSigUiVis[] = {0x8B, 0x49, 0x58, 0x85, 0xC9, 0x74, 0x36, 0x56, 0x8B, 0x74, 0x24, 0x08};
+    uintptr_t a_ui_vis = H->rebase(kEp1CreatureUiSetWindowVisible);
+    if (!ui || !skg::readable(ui, 0x5C) || !field<void*>(ui, 0x58) || !a_ui_vis ||
+        !skg::readable((const void*)a_ui_vis, sizeof kSigUiVis) ||
+        std::memcmp((const void*)a_ui_vis, kSigUiVis, sizeof kSigUiVis) != 0)
+        return false;
+
+    if (old_level != level) {
+        constexpr uintptr_t kEp1UpdateScale = 0x00C0BD40u; // cCreatureBase::UpdateScale(this) plain ret
+        static const uint8_t kSigUpdateScale[] = {0x56, 0x8B, 0xF1, 0xE8, 0xC8, 0x16,
+                                                  0xF3, 0xFF, 0x6A, 0x01, 0x56, 0x8B};
+        uintptr_t a_update_scale = H->rebase(kEp1UpdateScale);
+        uintptr_t a_calc_norm = H->sym("Simulator::cCreatureGameData::CalculateAvatarNormalizingScale");
+        uintptr_t a_compute_scale = H->sym("SporeCoop::cCreatureAnimal_ComputeScale");
+        void* av = avatar();
+        if (!av || !skg::readable(av, kFlagsOff + 4) || !a_calc_norm || !a_compute_scale || !a_update_scale ||
+            !skg::readable((const void*)a_update_scale, sizeof kSigUpdateScale) ||
+            std::memcmp((const void*)a_update_scale, kSigUpdateScale, sizeof kSigUpdateScale) != 0)
+            return false;
+        cdecl_call<void>(a_calc_norm);
+        float ns = thiscall<float>(a_compute_scale, av, false);
+        if (!std::isfinite(ns) || ns <= 0.05f || ns >= 20.0f)
+            return false;
+        set_scale(av, ns);
+        thiscall<void>(a_update_scale, av);
+    }
+    field<int>(posse, 0x18) = std::clamp(level, 0, 3);
+    const uint8_t vis = level >= 4;
+    field<uint8_t>(strat, 0xDC) = vis;
+    thiscall<void>(a_ui_vis, ui, 0x06455B55u, vis);
+    thiscall<void>(a_ui_vis, ui, 0x0652A628u, vis);
+    return true;
+}
+
+bool set_brain_level(int level, BrainRefresh how)
 {
     uintptr_t a = H->sym("SporeCoop::g_BrainLevel");
-    if (!a || level < 0 || level > 5 || !in_creature_stage() || !skg::readable((void*)a, 4) ||
-        IsBadWritePtr((void*)a, 4))
+    if (!a || level < 0 || level > 5 || !in_creature_stage() || !avatar() ||
+        !skg::readable((void*)a, 4) || IsBadWritePtr((void*)a, 4))
         return false;
-    const int old_level = *(int*)a;
-    *(int*)a = level;
-    if (inside_frame())
-        return true;
-    if (uintptr_t a_posse = H->sym("SporeCoop::cPosseSimulator_Get")) {
-        void* posse = cdecl_call<void*>(a_posse);
-        if (posse && skg::readable(posse, 0x1C) && !IsBadWritePtr((uint8_t*)posse + 0x18, 4))
-            field<int>(posse, 0x18) = std::clamp(level, 0, 3);
-    }
-    if (a_CreatureStrategyGet) {
-        void* strat = cdecl_call<void*>(a_CreatureStrategyGet);
-        if (strat && skg::readable(strat, 0xE0)) {
-            const uint8_t vis = (level >= 4) ? 1u : 0u;
-            if (!IsBadWritePtr((uint8_t*)strat + 0xDC, 1))
-                field<uint8_t>(strat, 0xDC) = vis;
-            void* ui = field<void*>(strat, 0x68);
-            constexpr uintptr_t kEp1CreatureUiSetWindowVisible = 0x00D2B6E0u; // thiscall(ui, ctrlId, vis) ret 8
-            static const uint8_t kSigUiVis[] = {0x8B, 0x49, 0x58, 0x85, 0xC9, 0x74, 0x36, 0x56, 0x8B, 0x74, 0x24, 0x08};
-            uintptr_t a_ui_vis = H->rebase(kEp1CreatureUiSetWindowVisible);
-            if (ui && a_ui_vis && skg::readable((const void*)a_ui_vis, sizeof kSigUiVis) &&
-                std::memcmp((const void*)a_ui_vis, kSigUiVis, sizeof kSigUiVis) == 0 && skg::readable(ui, 0x5C)) {
-                thiscall<void>(a_ui_vis, ui, 0x06455B55u, vis);
-                thiscall<void>(a_ui_vis, ui, 0x0652A628u, vis);
-            }
-        }
-    }
-    if (old_level != level) {
-        if (uintptr_t a_calc_norm = H->sym("Simulator::cCreatureGameData::CalculateAvatarNormalizingScale"))
-            cdecl_call<void>(a_calc_norm);
-        void* av = avatar();
-        uintptr_t a_compute_scale = H->sym("SporeCoop::cCreatureAnimal_ComputeScale");
-        if (av && a_compute_scale && skg::readable(av, kFlagsOff + 4)) {
-            float ns = thiscall<float>(a_compute_scale, av, false);
-            if (std::isfinite(ns) && ns > 0.05f && ns < 20.0f) {
-                set_scale(av, ns);
-                constexpr uintptr_t kEp1UpdateScale = 0x00C0BD40u; // cCreatureBase::UpdateScale(this) plain ret
-                static const uint8_t kSigUpdateScale[] = {0x56, 0x8B, 0xF1, 0xE8, 0xC8, 0x16,
-                                                          0xF3, 0xFF, 0x6A, 0x01, 0x56, 0x8B};
-                uintptr_t a_update_scale = H->rebase(kEp1UpdateScale);
-                if (a_update_scale && skg::readable((const void*)a_update_scale, sizeof kSigUpdateScale) &&
-                    std::memcmp((const void*)a_update_scale, kSigUpdateScale, sizeof kSigUpdateScale) == 0) {
-                    thiscall<void>(a_update_scale, av);
-                }
-            }
-        }
-    }
-    return true;
+    return apply_brain_level(*(int*)a, level, inside_frame(), how,
+                             [level](int old) { return refresh_brain(level, old); });
 }
 
 void set_dna_listener(DnaListener fn) { g_dna_listener = fn; }

@@ -4322,7 +4322,10 @@ static void native_transition_task(void*)
         float cur_bar = game::evolution_bar();
         if (!std::isfinite(cur_bar) || cur_bar < target_bar)
             game::set_evolution_bar(target_bar);
-        game::set_brain_level(kMaxBrainLevel);
+        if (!game::set_brain_level(kMaxBrainLevel, game::BrainRefresh::Immediate)) {
+            g_auto_transition_sent = false;
+            return;
+        }
         if (H && M)
             H->log(M, SK_INFO,
                    "creature_rivals: bumped Host brain level to %d (bar %.0f) before native Tribe transition (BUG-1851)",
@@ -4806,9 +4809,9 @@ int command(void*, int argc, const char* const* argv, SkOut* out)
     }
     if (sub == "brain" && argc >= 3) {
         int lv = atoi(argv[2]);
-        bool ok = game::set_brain_level(lv);
+        bool ok = game::set_brain_level(lv, game::BrainRefresh::Immediate);
         say(ok ? ("brain=" + std::to_string(game::brain_level()) + "\n") : "error\n");
-        return 0;
+        return ok ? 0 : 1;
     }
     if (sub == "dna" && argc >= 3) {
         float v = (float)atof(argv[2]);
@@ -4928,7 +4931,7 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     H->command_add(M, "coop.crivals",
                    "coop.crivals [status | nests | rels [pid] | reassign | impress <pid> <hex> | kill <pid> <hex> | "
                    "brain <0..4> | dna <val> | familyhit <pid> <dmg> | transition] - Creature Rivals diagnostics and controls (BUG-1547)",
-                   command, nullptr, SK_CMD_MAIN_THREAD);
+                   command, nullptr, SK_CMD_OUTSIDE_FRAME);
     H->log(M, SK_INFO, "creature_rivals: initialized (rivals.creature=%d)", (int)g_creature_rivals_fix);
 }
 
