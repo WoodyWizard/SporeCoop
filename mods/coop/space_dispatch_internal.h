@@ -84,7 +84,72 @@ void defer_world_op(std::function<void()> fn);
 void send_adventure_dbpf(uint8_t to_peer, uint32_t scenario_id, uint32_t group_id);
 bool mount_adventure_dbpf(uint32_t scenario_id, const std::vector<uint8_t>& pkg_bytes);
 
+// ---------------- World / Terraforming / Superweapon shared state (space_msg_world.cpp) ----------------
+enum SuperweaponOp : uint8_t { SW_GENESIS = 1, SW_BUSTER_DET = 2, SW_BUSTER_FIN = 3, SW_MONOLITH = 4 };
+enum PlaceObjOp : uint8_t { PO_BUILDING = 1, PO_UBER_TURRET = 2, PO_TERRAIN_STAMP = 3, PO_SANCTUARY = 4 };
+
+constexpr uint32_t kMsgBusterFinish = 0x066605A6u;
+constexpr uint32_t kMsgBusterDetonate = 0x0668AF00u;
+constexpr uint32_t kMsgSupersizer = 0x06565534u;
+constexpr uint32_t kPropWildlifeSanctuary = 0x405DC1DFu;
+constexpr size_t kPendingBustersMax = 64;
+constexpr size_t kPendingPlanetRenamesMax = 64;
+
+using ToolMsg_t = bool(SK_THISCALL*)(void*, uint32_t, uint32_t*);
+using RecordSetName_t = void(SK_THISCALL*)(void*, const void*);
+
+struct QueuedPlaceObj {
+    uint8_t origin = 0;
+    uint8_t op = 0;
+    uint32_t planet = 0;
+    uint32_t prop_id = 0;
+    float pos[3] = {};
+    float health = 1.0f;
+    uint8_t xf[0x38] = {};
+};
+
+struct PendingMonolith {
+    uint8_t origin = 0;
+    std::array<float, 3> pos{0.f, 0.f, 0.f};
+    std::array<uint32_t, 3> species{0u, 0u, 0u};
+};
+
+extern ToolMsg_t o_ToolMsg;
+extern RecordSetName_t o_PlanetSetName, o_StarSetName;
+extern uintptr_t a_StartGenesis;
+extern void* g_tool_listener;
+extern bool g_applying_world_tool;
+extern bool g_rename_sync_fix;
+extern bool g_applying_rename;
+extern uint32_t g_sw_rx;
+extern uint32_t g_po_rx;
+extern uint32_t g_rename_rx;
+extern uint32_t g_remote_genesis_pid;
+extern double g_remote_genesis_until;
+extern spacelogic::EpochSet g_pending_busters;
+extern std::unordered_map<uint32_t, std::vector<QueuedPlaceObj>> g_pending_place_objs;
+extern std::unordered_map<uint32_t, PendingMonolith> g_pending_monoliths;
+extern std::unordered_map<uint32_t, std::u16string> g_pending_planet_renames;
+extern uint32_t g_pending_planet_renames_epoch;
+
+void* active_high_lod();
+void record_destroyed_planet(uint32_t pid);
+void probe_tool_listener();
+void apply_monolith_on_planet(uint32_t pid, const PendingMonolith& pm);
+void apply_monolith_species(uint8_t origin, uint32_t pid, const uint32_t sp[3]);
+void persist_monolith_object(void* rec, const float pos[3]);
+void persist_monolith_uplift(uint32_t pid);
+void apply_place_obj_now(const QueuedPlaceObj& q);
+bool is_embassy_prop_id(uint32_t prop_id);
+void persist_planet_tool_object(void* rec, uint32_t prop_id, const float pos[3], bool check_pos,
+                                float health = spacelogic::kPoBuildingDefaultHealth);
+void apply_sculpt(uint32_t place, uint32_t effect, const uint8_t xf_in[0x38]);
+void apply_colour(uint32_t place, int ramp, uint32_t a, uint32_t b);
+std::u16string utf8_to_u16(const std::string& s);
+void record_custom_rename(uint8_t is_star, uint32_t id, const std::string& name);
+
 // ---------------- Stage E3 split dispatch entry points ----------------
 void handle_events_missions_msg(uint8_t kind, uint8_t origin, net::Reader& r, double now);
+void handle_world_msg(uint8_t kind, uint8_t origin, net::Reader& r, double now);
 
 } // namespace spacecoop

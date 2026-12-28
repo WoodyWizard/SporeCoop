@@ -2859,28 +2859,26 @@ static void tut_sync_tick(double now)
 }
 
 
-enum SuperweaponOp : uint8_t { SW_GENESIS = 1, SW_BUSTER_DET = 2, SW_BUSTER_FIN = 3, SW_MONOLITH = 4 };
 static spacelogic::EpochSet g_destroyed_planets; // BUG-1785 (SPACE-02): Host ledger of Planet-Bustered planets for rejoin replay
 constexpr size_t kDestroyedPlanetsMax = 128;
 static std::unordered_map<uint64_t, std::string> g_custom_renames; // BUG-1787 (SPACE-21): ((is_star<<32)|id) -> UTF-8 name
 static uint32_t g_custom_renames_epoch = 0;
 constexpr size_t kCustomRenamesMax = 256;
-static std::unordered_map<uint32_t, std::u16string> g_pending_planet_renames; // off-star planet renames awaiting generation
-static uint32_t g_pending_planet_renames_epoch = 0;
-constexpr size_t kPendingPlanetRenamesMax = 64;
+std::unordered_map<uint32_t, std::u16string> g_pending_planet_renames; // off-star planet renames awaiting generation
+uint32_t g_pending_planet_renames_epoch = 0;
 static std::unordered_map<uint8_t, uint16_t> g_partner_ufo_flags; // BUG-1785 (VIS-16): peer -> active 10-bit UFO flag mask
 static std::unordered_map<uint8_t, std::pair<void*, uint16_t>> g_partner_ufo_flags_applied;
 static double g_rally_flag_until = 0.0; // BUG-1785 (SPACE-16): auto-expire Rally Call bit 3
 static uint32_t g_rally_flag_epoch = 0;
 
-static void record_destroyed_planet(uint32_t pid)
+void record_destroyed_planet(uint32_t pid)
 {
     if (!pid || !connected() || C.sess->role() != net::Role::Host)
         return;
     g_destroyed_planets.insert(spaceext::world_epoch(), pid, kDestroyedPlanetsMax);
 }
 
-static void record_custom_rename(uint8_t is_star, uint32_t id, const std::string& name)
+void record_custom_rename(uint8_t is_star, uint32_t id, const std::string& name)
 {
     if (!id || name.empty() || !connected() || C.sess->role() != net::Role::Host)
         return;
@@ -3156,13 +3154,8 @@ constexpr uint32_t kMsgTerrainStamp = 0x05E667A2;  // BUG-1666: volcanoes, atmo/
 constexpr uint32_t kMsgEcoMutate = 0x06116922;     // BUG-1669: eco mutation tool
 constexpr uint32_t kMsgSanctuary = 0x0643D5CB;     // BUG-1666: wildlife sanctuary creation
 constexpr uint32_t kMsgMonolithUplift = 0x0643D5CC;// BUG-1646: monolith uplift
-constexpr uint32_t kMsgBusterFinish = 0x066605A6;  // BUG-1646: planet buster finish
-constexpr uint32_t kMsgBusterDetonate = 0x0668AF00;// BUG-1646: planet buster detonation
-constexpr uint32_t kMsgSupersizer = 0x06565534;    // BUG-1669: Supersizer / Epicize creature
 [[maybe_unused]] constexpr uint32_t kMsgBeamDown = 0x05E4F788; // BUG-1669: SpaceGameUI Beam Down (not SpaceToolListener)
-constexpr uint32_t kPropWildlifeSanctuary = 0x405DC1DFu;
 constexpr double kSculptAfterHit = 5.0; // s after the own tool's hit in which a sculpting message is the player's
-using ToolMsg_t = bool(SK_THISCALL*)(void*, uint32_t, uint32_t*);
 using ToolHit_t = bool(SK_THISCALL*)(void*, void*, const float*, int, int);
 using SetColors_t = void(SK_THISCALL*)(void*, int, uint32_t, uint32_t);
 using GenesisHit_t = uint8_t(SK_THISCALL*)(void*, void*, const float*, int, int);
@@ -3171,14 +3164,16 @@ using GenesisUpdate_t = void(SK_THISCALL*)(void*, uint32_t, uint32_t);
 using PlaceBldg_t = void(__cdecl*)(uint32_t, const float*, float);
 using PlaceUber_t = void(__cdecl*)(uint32_t, const float*);
 using StartMonolith_t = void(SK_THISCALL*)(void*, void*);
-static ToolMsg_t o_ToolMsg;
+ToolMsg_t o_ToolMsg;
 static ToolHit_t o_ToolHit;
 static SetColors_t o_SetColors;
 static GenesisHit_t o_GenesisHit;
 static GenesisUpdate_t o_GenesisUpdate;
 static PlaceBldg_t o_PlaceBldg;
 static PlaceUber_t o_PlaceUber;
-static uintptr_t a_TerrainActive, a_StartGenesis, a_StartMonolith, a_SpaceGamePtr;
+static uintptr_t a_TerrainActive;
+uintptr_t a_StartGenesis;
+static uintptr_t a_StartMonolith, a_SpaceGamePtr;
 // P1-42 verified EP1 VAs (SporebinEP1/SporeApp.exe dc04aee5, rebased via H->rebase in init):
 // - cStarRecord::SetSpeciesKey(const ResourceKey*) = 0x00BB9D00 (thiscall, ret 4; writes star+0x74..+0x7C)
 // - cToolObjectData::cToolObjectData(eToolObjectFlags, const Vector3&) = 0x0104E2A0 (thiscall, ret 8; 0x2C bytes, +0x28 = 1 << flags)
@@ -3188,15 +3183,14 @@ constexpr uintptr_t kEP1_ToolObjectData_Ctor = 0x0104E2A0u;
 constexpr uintptr_t kEP1_PlanetObjects_PushBack = 0x00ACBB20u;
 static uintptr_t a_StarSetSpeciesKey, a_ToolObjDataCtor, a_PlanetObjPushBack,
     a_CreateInstance, a_OrnamentSetModel, a_PlanetModelGet, a_SurfaceOrient;
-static void* g_tool_listener;
+void* g_tool_listener;
 static uintptr_t a_MsgMgr;
 static bool g_probing_tool_listener = false;
 CALL_GUARD("spacecoop.probing_tool_listener", g_probing_tool_listener);
 static uint32_t g_tool_listener_probed_epoch = 0;
-static spacelogic::EpochSet g_pending_busters; // BUG-1731: off-planet SW_BUSTER_FIN for ungenerated planets / Editor visits
-constexpr size_t kPendingBustersMax = 64;
+spacelogic::EpochSet g_pending_busters; // BUG-1731: off-planet SW_BUSTER_FIN for ungenerated planets / Editor visits
 
-static void probe_tool_listener()
+void probe_tool_listener()
 {
     if (g_tool_listener || !in_space() || !a_MsgMgr || !o_ToolMsg)
         return;
@@ -3209,7 +3203,7 @@ static void probe_tool_listener()
 }
 static int g_tool_hit_depth;  // inside a hit of the player's own tool
 CALL_GUARD_DEPTH("spacecoop.tool_hit_depth", g_tool_hit_depth); // BUG-1047
-static bool g_applying_world_tool = false;
+bool g_applying_world_tool = false;
 CALL_GUARD("spacecoop.applying_world_tool", g_applying_world_tool);
 static double g_own_hit_at = -100;
 static uint32_t g_sculpt_seen, g_sculpt_sent, g_sculpt_got, g_sculpt_applied, g_colour_seen, g_colour_sent,
@@ -3218,25 +3212,9 @@ static float g_sculpt_last[3];
 
 // BUG-1646 / BUG-1665 / BUG-1666: Superweapons (Genesis, Planet Buster, Monolith, Frenzy) and
 // Planetary Buildings / Terrain Props / Wildlife Sanctuary replication.
-// SuperweaponOp declared earlier for PeerReplayState replay.
-enum PlaceObjOp : uint8_t { PO_BUILDING = 1, PO_UBER_TURRET = 2, PO_TERRAIN_STAMP = 3, PO_SANCTUARY = 4 };
-
-struct QueuedPlaceObj {
-    uint8_t origin = 0;
-    uint8_t op = 0;
-    uint32_t planet = 0;
-    uint32_t prop_id = 0;
-    float pos[3] = {};
-    float health = 1.0f;
-    uint8_t xf[0x38] = {};
-};
-static std::unordered_map<uint32_t, std::vector<QueuedPlaceObj>> g_pending_place_objs;
-struct PendingMonolith {
-    uint8_t origin = 0;
-    std::array<float, 3> pos{0.f, 0.f, 0.f};
-    std::array<uint32_t, 3> species{0u, 0u, 0u};
-};
-static std::unordered_map<uint32_t, PendingMonolith> g_pending_monoliths;
+// SuperweaponOp and PlaceObjOp declared in space_dispatch_internal.h.
+std::unordered_map<uint32_t, std::vector<QueuedPlaceObj>> g_pending_place_objs;
+std::unordered_map<uint32_t, PendingMonolith> g_pending_monoliths;
 static spacelogic::AbductTracker g_abduct_tracker; // P1-39: track beamed targets until cSpaceGameBehaviorAbducted removes them
 // GD-22 (BUG-1815): Off-planet WC_DESTROY_CITY queue (applied on next planet visit if still at War & non-homeworld).
 struct QueuedDestroyCity {
@@ -3253,7 +3231,8 @@ static std::unordered_map<uint8_t, double> g_mind_erase_rx_at; // Pass 3 (SGA-26
 static spacelogic::EpochQueue<std::function<void()>> g_deferred_world_ops;
 static bool g_deferred_world_ops_queued = false;
 constexpr size_t kDeferredWorldOpsMax = 128;
-[[maybe_unused]] static uint32_t g_sw_tx, g_sw_rx, g_po_tx, g_po_rx;
+[[maybe_unused]] static uint32_t g_sw_tx, g_po_tx;
+uint32_t g_sw_rx, g_po_rx;
 
 static bool readable_vt(void* obj, size_t obj_bytes, size_t vt_bytes)
 {
@@ -3508,27 +3487,27 @@ enum ToolFxOp : uint8_t {
 static bool g_tools_sync_fix = true;
 COOP_FIX("space.tools_sync", "BUG-1669", g_tools_sync_fix,
          "space: sync Cloak, Soothing Song, Mind Erase, Static Cling, Abduct, Drop Cargo, AOE Repair, Rally Call, Supersizer, Hologram, Crop Circles, and Beam Down");
-static bool g_rename_sync_fix = true;
+bool g_rename_sync_fix = true;
 COOP_FIX("space.rename_sync", "BUG-1672", g_rename_sync_fix,
          "space: sync live Planet and Star renames across partners");
 static bool g_applying_tool_fx = false;
 CALL_GUARD("spacecoop.applying_tool_fx", g_applying_tool_fx);
-static bool g_applying_rename = false;
+bool g_applying_rename = false;
 CALL_GUARD("spacecoop.applying_rename", g_applying_rename);
-[[maybe_unused]] static uint32_t g_tfx_tx, g_tfx_rx, g_rename_tx, g_rename_rx;
+[[maybe_unused]] static uint32_t g_tfx_tx, g_tfx_rx, g_rename_tx;
+uint32_t g_rename_rx;
 
 using UFOSetFlag_t = void(SK_THISCALL*)(void*, uint32_t, uint8_t);
 using SoothingSong_t = void(SK_THISCALL*)(void*);
 using StrategyHit_t = uint8_t(SK_THISCALL*)(void*, void*, const float*, int, int);
 using StrategyFire_t = uint8_t(SK_THISCALL*)(void*, void*, const float*, int);
 using StoreCommit_t = void(SK_THISCALL*)(void*);
-using RecordSetName_t = void(SK_THISCALL*)(void*, const void*);
 static UFOSetFlag_t o_UFOSetFlag;
 static SoothingSong_t o_SoothingSong;
 static StrategyHit_t o_MindEraseHit, o_AbductHit, o_HologramHit, o_CropCircleHit;
 static StrategyFire_t o_GlobalMindEraseFire, o_DropCargoFire, o_RepairAOEFire, o_RallyCallFire;
 static StoreCommit_t o_StoreCommit;
-static RecordSetName_t o_PlanetSetName, o_StarSetName;
+RecordSetName_t o_PlanetSetName, o_StarSetName;
 // P0-19: Flush active planet's live cities into cCityData before spacemap::sync_colony_cities_now(pid).
 static double g_last_aoe_repair_at = -100.0, g_last_rally_at = -100.0, g_last_drop_at = -100.0;
 
@@ -4001,7 +3980,7 @@ static std::string read_eastl_u16_utf8(const void* str16)
     return out;
 }
 
-static std::u16string utf8_to_u16(const std::string& s)
+std::u16string utf8_to_u16(const std::string& s)
 {
     std::u16string out;
     size_t i = 0;
@@ -4068,7 +4047,7 @@ static void SK_THISCALL h_StarSetName(void* star_rec, const void* str16)
     g_rename_tx++;
 }
 
-static void* active_high_lod()
+void* active_high_lod()
 {
     void* sg = (a_SpaceGamePtr && skg::readable((void*)a_SpaceGamePtr, 4)) ? *(void**)a_SpaceGamePtr : nullptr;
     return (sg && skg::readable(sg, 0x58)) ? F<void*>(sg, 0x54) : nullptr;
@@ -4105,8 +4084,8 @@ static uint8_t SK_THISCALL h_GenesisHit(void* self, void* tool, const float* pos
 // Pass 2 (#302 #2): Keep remote Genesis wave suppression active on on-planet receivers through
 // the entire h_GenesisUpdate duration so they never broadcast random species, emit N*3 0x0526E535
 // diplomacy, or fight K_TERRA_REC.
-static uint32_t g_remote_genesis_pid = 0;
-static double g_remote_genesis_until = -100.0;
+uint32_t g_remote_genesis_pid = 0;
+double g_remote_genesis_until = -100.0;
 
 bool is_remote_genesis_active()
 {
@@ -4251,8 +4230,8 @@ static void __cdecl h_PlaceUber(uint32_t prop_id, const float* pos)
 // Pass 2 (#278 #19) + Pass 3 (SGA-06): Persist 0x2C-byte cToolObjectData (+0x00=prop_id, +0x04..+0x0C=pos,
 // +0x14=health, +0x28=1) directly into cPlanetRecord::mPlanetObjects (+0x134) off-planet so raids/saves
 // keep Uber Turrets and planetary colony buildings alive on Planet_Enter.
-static void persist_planet_tool_object(void* rec, uint32_t prop_id, const float pos[3], bool check_pos,
-                                       float health = spacelogic::kPoBuildingDefaultHealth)
+void persist_planet_tool_object(void* rec, uint32_t prop_id, const float pos[3], bool check_pos,
+                                float health)
 {
     if (!rec || !prop_id || !pos || !net::finite3(pos) || !a_PlanetObjPushBack || !skg::readable(rec, 0x148))
         return;
@@ -4270,7 +4249,7 @@ static void persist_planet_tool_object(void* rec, uint32_t prop_id, const float 
     thiscall<void>(a_PlanetObjPushBack, (uint8_t*)rec + 0x134, rbuf);
 }
 
-static bool is_embassy_prop_id(uint32_t prop_id)
+bool is_embassy_prop_id(uint32_t prop_id)
 {
     if (!prop_id || !a_PlaceEmbassyPtr || !skg::readable((const void*)a_PlaceEmbassyPtr, 4))
         return false;
@@ -4278,7 +4257,7 @@ static bool is_embassy_prop_id(uint32_t prop_id)
     return emb_prop != 0u && prop_id == emb_prop;
 }
 
-static void apply_place_obj_now(const QueuedPlaceObj& q)
+void apply_place_obj_now(const QueuedPlaceObj& q)
 {
     bool riv = space_rivals_active() || spaceext::rivals();
     bool from_self = C.sess && q.origin == C.sess->my_id();
@@ -4380,7 +4359,7 @@ static bool apply_destroyed_planet_record(uint32_t pid)
 // Pass 2 (#278 #16): Set star flag 0x08 (matching retail SyncEmbassy 0x0100AEAF..0x0100AED6 ->
 // cStarRecord::SetFlag(8, 1) at EP1 0x00BB9C70) and persist 0x14-byte uplift record into
 // cSPSimulatorSpaceGame::mPlanetsToUplift (+0xDC) when SW_MONOLITH arrives off-planet.
-static void persist_monolith_uplift(uint32_t pid)
+void persist_monolith_uplift(uint32_t pid)
 {
     if (!pid || !a_SpaceGamePtr)
         return;
@@ -4417,7 +4396,7 @@ static void persist_monolith_uplift(uint32_t pid)
 
 // P1-42: Apply Monolith uplifted species key, persist cToolObjectData(flags=7, pos) in
 // planetRecord->mPlanetObjects (+0x134), and spawn the live Monolith ornament (0x018C88E4) when on-planet.
-static void apply_monolith_species(uint8_t origin, uint32_t pid, const uint32_t sp[3])
+void apply_monolith_species(uint8_t origin, uint32_t pid, const uint32_t sp[3])
 {
     if (!pid || !sp || !sp[0])
         return;
@@ -4428,7 +4407,7 @@ static void apply_monolith_species(uint8_t origin, uint32_t pid, const uint32_t 
     on_star_species(origin, sid, sp);
 }
 
-static void persist_monolith_object(void* rec, const float pos[3])
+void persist_monolith_object(void* rec, const float pos[3])
 {
     if (!rec || !spacelogic::is_valid_monolith_pos(pos) || !a_ToolObjDataCtor || !a_PlanetObjPushBack ||
         !skg::readable(rec, 0x148))
@@ -4469,7 +4448,7 @@ static void spawn_monolith_ornament(const float pos[3])
     }
 }
 
-static void apply_monolith_on_planet(uint32_t pid, const PendingMonolith& pm)
+void apply_monolith_on_planet(uint32_t pid, const PendingMonolith& pm)
 {
     if (!a_Context || cdecl_call<int>(a_Context) != 0 || active_planet_id_now() != pid)
         return;
@@ -4856,8 +4835,6 @@ struct HeldTerrainHit {
 static std::vector<HeldTerrainHit> g_terrain_held;
 static uint32_t g_terrain_held_n, g_terrain_held_done, g_terrain_place_seen;
 static double g_terrain_place_since;
-static void apply_sculpt(uint32_t place, uint32_t effect, const uint8_t xf_in[0x38]);
-static void apply_colour(uint32_t place, int ramp, uint32_t a, uint32_t b);
 
 static void terrain_hold(const HeldTerrainHit& h)
 {
@@ -4924,7 +4901,7 @@ static void terrain_hold_tick(double now)
 
 // the listener's branch for 0x4A32D09 does not read `this` (0x1051A14: data only), so a game whose listener has not
 // been seen yet can still repeat it
-static void apply_sculpt(uint32_t place, uint32_t effect, const uint8_t xf_in[0x38])
+void apply_sculpt(uint32_t place, uint32_t effect, const uint8_t xf_in[0x38])
 {
     g_sculpt_got++;
     if (!spacelogic::finite_transform(xf_in))
@@ -4953,7 +4930,7 @@ static void apply_sculpt(uint32_t place, uint32_t effect, const uint8_t xf_in[0x
     });
 }
 
-static void apply_colour(uint32_t place, int ramp, uint32_t a, uint32_t b)
+void apply_colour(uint32_t place, int ramp, uint32_t a, uint32_t b)
 {
     g_colour_got++;
     // BUG-1734: reject out-of-range SetColors arguments (ramp 0..64 or -1, colour indices 0..15 or -1).
@@ -5340,41 +5317,11 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         handle_events_missions_msg(kind, origin, r, now);
         return;
     }
+    if (env.family == spacedispatch::DispatchFamily::World) {
+        handle_world_msg(kind, origin, r, now);
+        return;
+    }
     switch (kind) {
-    case K_TERRA: {
-        wire::space_core::Terra msg;
-        if (msg.read(r) && rivals_world_packet_allowed(origin, msg.place & 0x3FFFFFFFu)) {
-            std::array<float, 3> v{msg.v[0], msg.v[1], msg.v[2]};
-            uint32_t place = msg.place;
-            // Pass 3 (SGA-09): Defer live terraforming deltas out of Present().
-            defer_world_op([place, v]() { apply_terra(place, v.data()); });
-        }
-        break;
-    }
-    case K_TERRA_REC: { // BUG-0883
-        wire::space_core::TerraRec msg;
-        if (msg.read(r) && rivals_world_packet_allowed(origin, msg.place & 0x3FFFFFFFu)) {
-            std::array<float, 3> v{msg.v[0], msg.v[1], msg.v[2]};
-            uint32_t place = msg.place;
-            // Pass 3 (SGA-09): Defer planet record terraforming updates out of Present().
-            defer_world_op([place, v]() { on_terra_rec(place, v.data()); });
-        }
-        break;
-    }
-    case K_SCULPT: { // BUG-0763 / BUG-1734
-        wire::space_core::Sculpt msg;
-        if (msg.read(r) && spacelogic::finite_transform(msg.xf) &&
-            rivals_world_packet_allowed(origin, msg.place & 0x3FFFFFFFu))
-            apply_sculpt(msg.place, msg.effect, msg.xf);
-        break;
-    }
-    case K_COLOUR: { // BUG-0763 / BUG-1734
-        wire::space_core::Colour msg;
-        if (msg.read(r) && spacelogic::is_valid_planet_colour(msg.ramp, msg.a, msg.b) &&
-            rivals_world_packet_allowed(origin, msg.place & 0x3FFFFFFFu))
-            apply_colour(msg.place, (int)msg.ramp, msg.a, msg.b);
-        break;
-    }
     case K_GIFT:
     case K_GIFT_BACK: {
         wire::space_core::Gift msg;
@@ -5383,166 +5330,6 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         Key k;
         memcpy(k.v, msg.key.v, sizeof k.v);
         on_gift(kind, origin, k, msg.n);
-        break;
-    }
-    case K_SUPERWEAPON: {
-        uint8_t op = r.u8();
-        uint32_t pid = r.u32();
-        float pos[3] = {r.f32(), r.f32(), r.f32()};
-        if (!r.ok() || !pid || !net::finite3(pos) || spacerivals::is_protected_homeworld_planet(pid) ||
-            !rivals_world_packet_allowed(origin, pid))
-            break;
-        g_sw_rx++;
-        uint32_t cur_pid = (in_space() && a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
-        std::array<float, 3> p_copy{pos[0], pos[1], pos[2]};
-        if (op == SW_GENESIS) {
-            if (cur_pid == pid && a_StartGenesis) {
-                // Pass 2 (#302 #2): Keep remote Genesis suppression active across the entire wave duration
-                // (h_GenesisUpdate clears early once m158 == 0, with a 30 s upper bound).
-                g_remote_genesis_pid = pid;
-                g_remote_genesis_until = now + 30.0;
-                defer_world_op([pid, p_copy]() {
-                    if (!a_Context || cdecl_call<int>(a_Context) != 0 || active_planet_id_now() != pid || !a_StartGenesis)
-                        return;
-                    if (void* hl = active_high_lod()) {
-                        g_remote_genesis_pid = pid;
-                        g_remote_genesis_until = H->time_seconds() + 30.0;
-                        callguard::Hold guard(g_applying_world_tool);
-                        thiscall<void>(a_StartGenesis, hl, p_copy.data());
-                    }
-                });
-            }
-        } else if (op == SW_BUSTER_DET || op == SW_BUSTER_FIN) {
-            if (op == SW_BUSTER_FIN)
-                record_destroyed_planet(pid);
-            if (cur_pid == pid && o_ToolMsg) {
-                defer_world_op([pid, op]() {
-                    if (!a_Context || cdecl_call<int>(a_Context) != 0 || active_planet_id_now() != pid || !o_ToolMsg)
-                        return;
-                    if (!g_tool_listener)
-                        probe_tool_listener();
-                    if (!g_tool_listener)
-                        return;
-                    callguard::Depth ra(spaceext::remote_action_depth());
-                    callguard::Hold guard(g_applying_world_tool);
-                    callguard::Hold app(g_applying);
-                    uint32_t dummy[11] = {};
-                    o_ToolMsg(g_tool_listener, op == SW_BUSTER_DET ? kMsgBusterDetonate : kMsgBusterFinish, dummy);
-                });
-            } else if (op == SW_BUSTER_FIN) {
-                // BUG-1731 / BUG-1785 (SPACE-02): defer real destroyed-planet state (SetDestroyed 0x100 +
-                // SetTechLevel(0) + star 0x40 + child moons) out of Present via g_pending_busters.
-                g_pending_busters.insert(spaceext::world_epoch(), pid, kPendingBustersMax);
-            }
-        } else if (op == SW_MONOLITH) {
-            std::array<uint32_t, 3> sp_copy{0u, 0u, 0u};
-            if (r.left() >= 12) {
-                sp_copy[0] = r.u32();
-                sp_copy[1] = r.u32();
-                sp_copy[2] = r.u32();
-                if (!r.ok())
-                    break;
-            }
-            void* star = star_record(pid & 0xFFFFFFu);
-            if (star && skg::readable(star, 0x60))
-                F<uint32_t>(star, 0x5C) |= 0x8u; // monolith flag on star
-            PendingMonolith pm{origin, p_copy, sp_copy};
-            if (cur_pid == pid) {
-                defer_world_op([pid, pm]() { apply_monolith_on_planet(pid, pm); });
-            } else {
-                if (g_pending_monoliths.count(pid) || g_pending_monoliths.size() < 64)
-                    g_pending_monoliths[pid] = pm;
-                // P1-42 + Pass 2 (#278 #16): Persist species_key, mPlanetObjects (+0x134), AND
-                // cSPSimulatorSpaceGame::mPlanetsToUplift (+0xDC) off-planet so uplift persists across saves.
-                defer_world_op([pid, pm]() {
-                    apply_monolith_species(pm.origin, pid, pm.species.data());
-                    if (void* rec = planet_record_checked(pid))
-                        persist_monolith_object(rec, pm.pos.data());
-                    persist_monolith_uplift(pid);
-                });
-            }
-        }
-        break;
-    }
-    case K_PLACE_OBJECT: {
-        QueuedPlaceObj q;
-        q.origin = origin;
-        q.op = r.u8();
-        q.planet = r.u32();
-        q.prop_id = r.u32();
-        if (!r.ok() || !q.planet || !rivals_world_packet_allowed(origin, q.planet))
-            break;
-        if (q.op == PO_BUILDING || q.op == PO_UBER_TURRET) {
-            q.pos[0] = r.f32(); q.pos[1] = r.f32(); q.pos[2] = r.f32();
-            q.health = r.f32();
-            // Pass 2 (#302 #1 P0): PO_BUILDING carries health (10000.0f), not scale; accept <= 1000000.0f.
-            if (!r.ok() || !net::finite3(q.pos) || !std::isfinite(q.health) || q.health <= 0.f ||
-                q.health > spacelogic::kPoBuildingMaxHealth)
-                break;
-            if (q.op == PO_BUILDING && q.prop_id == kPropWildlifeSanctuary) {
-                void* rec = planet_record_checked(q.planet);
-                if (rec && skg::readable(rec, 0x30))
-                    F<uint32_t>(rec, 0x2C) |= 0x800u; // immediately flag Wildlife Sanctuary off-planet too
-            }
-        } else if (q.op == PO_TERRAIN_STAMP || q.op == PO_SANCTUARY) {
-            if (r.left() < 0x38)
-                break;
-            memcpy(q.xf, r.cur(), 0x38);
-            r.skip(0x38);
-            if (!r.ok() || !spacelogic::finite_transform(q.xf))
-                break;
-            if (q.op == PO_SANCTUARY) {
-                void* rec = planet_record_checked(q.planet);
-                if (rec && skg::readable(rec, 0x30))
-                    F<uint32_t>(rec, 0x2C) |= 0x800u;
-            }
-        } else {
-            break;
-        }
-        g_po_rx++;
-        uint32_t cur_pid = (in_space() && a_Context && cdecl_call<int>(a_Context) == 0) ? active_planet_id_now() : 0;
-        if (cur_pid == q.planet) {
-            defer_world_op([q]() {
-                if (a_Context && cdecl_call<int>(a_Context) == 0 && active_planet_id_now() == q.planet)
-                    apply_place_obj_now(q);
-            });
-        } else {
-            // Pass 2 (#278 #19 + #302 #8): Persist PO_UBER_TURRET & PO_BUILDING directly into rec+0x134
-            // off-planet (skipping Rival Embassy). For PO_UBER_TURRET (including Space Rivals), once
-            // persisted into rec+0x134 do not also queue into g_pending_place_objs because Planet_Enter
-            // (EP1 0x00FF9DD6 -> h_PlaceUber) spawns & re-stamps it cleanly on every entry.
-            bool riv = space_rivals_active() || spaceext::rivals();
-            bool from_self = C.sess && q.origin == C.sess->my_id();
-            auto riv_act = spacerivals::classify_rival_place_object(
-                riv, from_self, q.op == PO_UBER_TURRET, q.op == PO_BUILDING && is_embassy_prop_id(q.prop_id));
-            if (riv_act == spacerivals::RivalPlaceObjAction::SkipRivalEmbassy)
-                break;
-            if (q.op == PO_UBER_TURRET && spacerivals::persist_offplanet_uber_only(riv_act)) {
-                defer_world_op([q]() {
-                    if (void* rec = planet_record_checked(q.planet)) {
-                        persist_planet_tool_object(rec, q.prop_id, q.pos, false);
-                        return;
-                    }
-                    spacelogic::try_push_capped_map(g_pending_place_objs, q.planet, q, 128, 32);
-                });
-                break;
-            }
-            if (q.op == PO_BUILDING && riv_act == spacerivals::RivalPlaceObjAction::ApplyNative) {
-                // Pass 3 (SGA-06): Persist with sanitized health and only fall back to g_pending_place_objs
-                // when planet_record_checked(q.planet) == nullptr so Planet_Enter never spawns duplicates.
-                defer_world_op([q]() {
-                    if (void* rec = planet_record_checked(q.planet)) {
-                        persist_planet_tool_object(rec, q.prop_id, q.pos, true, q.health);
-                        if (q.prop_id == kPropWildlifeSanctuary && skg::readable(rec, 0x30))
-                            F<uint32_t>(rec, 0x2C) |= 0x800u;
-                        return;
-                    }
-                    spacelogic::try_push_capped_map(g_pending_place_objs, q.planet, q, 128, 32);
-                });
-                break;
-            }
-            spacelogic::try_push_capped_map(g_pending_place_objs, q.planet, q, 128, 32);
-        }
         break;
     }
     case K_WORLD_COMBAT: {
@@ -6079,57 +5866,6 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             if (cur_pid == pid && C.notice)
                 C.notice(spaceext::name_of(origin) + spaceext::tr(" deployed a Hologram Scout"));
         }
-        break;
-    }
-    case K_ENTITY_RENAME: {
-        uint8_t is_star = r.u8();
-        uint32_t id = r.u32();
-        std::string name = r.str8();
-        if (!r.ok() || !g_rename_sync_fix || !in_space() || !id || name.empty() || name.size() > 64)
-            break;
-        std::u16string u16 = utf8_to_u16(name);
-        if (u16.empty())
-            break;
-        // BUG-1734 / BUG-1735 / BUG-1787 (SPACE-21): in Space Rivals restrict renames to stars/planets owned by
-        // origin's mirror empire, defer o_StarSetName / o_PlanetSetName out of Present, record on Host for rejoin
-        // replay, and queue off-star planet renames until the star's planets are generated.
-        defer_world_op([origin, is_star, id, name = std::move(name), u16 = std::move(u16)]() {
-            if (!g_rename_sync_fix || !in_space())
-                return;
-            uint32_t sid = id & 0xFFFFFFu;
-            if (space_rivals_active()) {
-                void* sr = star_record(sid);
-                uint32_t owner = (sr && skg::readable(sr, 0x58)) ? F<uint32_t>(sr, 0x54) : 0xFFFFFFFFu;
-                uint32_t origin_pol = spaceallies::mirror_pol_of(origin);
-                if (!origin_pol || origin_pol == 0xFFFFFFFFu || owner != origin_pol)
-                    return;
-            }
-            record_custom_rename(is_star, id, name);
-            const char16_t* view[2] = {u16.data(), u16.data() + u16.size()};
-            if (is_star && o_StarSetName) {
-                if (void* sr = star_record(sid)) {
-                    g_rename_rx++;
-                    callguard::Depth ra(spaceext::remote_action_depth());
-                    callguard::Hold rg(g_applying_rename);
-                    o_StarSetName(sr, view);
-                }
-            } else if (!is_star && o_PlanetSetName) {
-                if (void* pr = planet_record_checked(id)) {
-                    g_rename_rx++;
-                    callguard::Depth ra(spaceext::remote_action_depth());
-                    callguard::Hold rg(g_applying_rename);
-                    o_PlanetSetName(pr, view);
-                } else {
-                    uint32_t ep = spaceext::world_epoch();
-                    if (g_pending_planet_renames_epoch != ep) {
-                        g_pending_planet_renames.clear();
-                        g_pending_planet_renames_epoch = ep;
-                    }
-                    if (g_pending_planet_renames.count(id) || g_pending_planet_renames.size() < kPendingPlanetRenamesMax)
-                        g_pending_planet_renames[id] = u16;
-                }
-            }
-        });
         break;
     }
     case K_ESCORT_STATE:
