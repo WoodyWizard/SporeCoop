@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "space_adv_dbpf_logic.h"
 #include "space_allies.h"
 #include "space_rivals_logic.h"
 
@@ -1449,6 +1450,161 @@ static void test_pass4_space_rivals_and_eco_fixes()
     CHECK(allow_rivals_world_packet(true, false, false, true, true), "Rivals allows War rival K_ECO on non-homeworld colony");
 }
 
+static void test_pass4_sga13_sga14_adventure_dbpf()
+{
+    printf("space_rivals: Pass 4 SGA-13 & SGA-14 (.adventure DBPF validation, overflow, pacing, unicast, retry)\n");
+    using namespace spaceadv;
+
+    constexpr uint32_t kSid = 0x12345678u;
+    constexpr uint32_t kGrp = 0x408A0000u;
+
+    // 1. SGA-13: Mount priority strictly below EditorSaves (1000) and kPrioWorld (2000)
+    CHECK(kMountPrio < 1000 && kMountPrio > 0, "SGA-13: adventure DBPF mounts below EditorSaves (1000)");
+
+    // 2. SGA-13: Record allowlist accepts valid adventure + companion metadata + cast creations, rejects arbitrary overrides
+    {
+        std::vector<dbpf::Entry> good = {
+            {{kSid, kAdventureResourceType, kGrp}, 96, 1200, 1200, false},
+            {{kSid, kMetaType, kGrp}, 1296, 200, 200, false},
+            {{kSid, kPngType, kGrp}, 1496, 800, 800, false},
+            {{kSid, kSummaryType, kGrp}, 2296, 128, 128, false},
+            {{0xAABBCCDDu, kBemType, 0x40626200u}, 2424, 4096, 4096, false},
+            {{0xAABBCCDDu, kCreatureType, 0x40626200u}, 6520, 512, 512, false},
+            {{0x11223344u, kBuildingType, 0x40636200u}, 7032, 512, 512, false},
+            {{0x55667788u, kVehicleType, 0x40646200u}, 7544, 512, 512, false},
+            {{0x99AABBCCu, kUfoType, 0x40656200u}, 8056, 512, 512, false},
+            {{0xDDEEFF01u, kFloraType, 0x40666202u}, 8568, 512, 512, false},
+        };
+        CHECK(validate_entries(kSid, kGrp, good), "SGA-13: valid adventure + cast creation records accepted");
+
+        // Reject missing required adventure resource record
+        std::vector<dbpf::Entry> no_adv = {{{kSid, kMetaType, kGrp}, 96, 200, 200, false}};
+        CHECK(!validate_entries(kSid, kGrp, no_adv), "SGA-13: rejects package missing 0x366A930D adventure record");
+
+        // Reject arbitrary .prop override (0x00B1B104) in system group or creation group
+        auto with_prop_sys = good;
+        with_prop_sys.push_back({{0x01020304u, 0x00B1B104u, 0x00000000u}, 9080, 64, 64, false});
+        CHECK(!validate_entries(kSid, kGrp, with_prop_sys), "SGA-13: rejects arbitrary group-0 .prop override");
+
+        auto with_prop_crt = good;
+        with_prop_crt.push_back({{0xAABBCCDDu, 0x00B1B104u, 0x40626200u}, 9080, 64, 64, false});
+        CHECK(!validate_entries(kSid, kGrp, with_prop_crt), "SGA-13: rejects .prop in creation group");
+
+        // Reject mismatched scenario instance in adventure group
+        auto with_other_adv = good;
+        with_other_adv.push_back({{0x99999999u, kAdventureResourceType, kGrp}, 9080, 128, 128, false});
+        CHECK(!validate_entries(kSid, kGrp, with_other_adv), "SGA-13: rejects foreign scenario_id in adventure group");
+
+        // Reject mismatched creation XML type vs group (e.g., .crt type inside building group)
+        auto wrong_xml = good;
+        wrong_xml.push_back({{0x11223344u, kCreatureType, 0x40636200u}, 9080, 128, 128, false});
+        CHECK(!validate_entries(kSid, kGrp, wrong_xml), "SGA-13: rejects mismatched type/group pair");
+
+        // Reject >256 entries
+        std::vector<dbpf::Entry> too_many(257, {{0xAABBCCDDu, kMetaType, 0x40626200u}, 96, 16, 16, false});
+        too_many[0] = {{kSid, kAdventureResourceType, kGrp}, 96, 128, 128, false};
+        CHECK(!validate_entries(kSid, kGrp, too_many), "SGA-13: rejects >256 entries");
+    }
+
+    // 3. SGA-13 / SGA-14: 32-bit payload wrap prevention (e.usize near UINT32_MAX must NEVER wrap)
+    {
+        constexpr uint64_t kLim = kMaxBytes - 4096u;
+        CHECK(can_add_payload(0u, (uint32_t)kLim, kLim), "exact boundary fits");
+        CHECK(!can_add_payload(1u, (uint32_t)kLim, kLim), "1 byte over limit rejected");
+        CHECK(!can_add_payload(1000u, 0xFFFFFFFFu, kLim), "UINT32_MAX does not wrap on 32-bit math");
+        CHECK(!can_add_payload(1000u, 0xFFFFFC18u, kLim), "exact 32-bit wrap-to-0 value rejected");
+        std::vector<dbpf::Entry> bomb = {
+            {{kSid, kAdventureResourceType, kGrp}, 96, 1000, 1000, false},
+            {{0xAABBCCDDu, kBemType, 0x40626200u}, 1096, 64, 0xFFFFFC18u, true},
+        };
+        CHECK(!validate_entries(kSid, kGrp, bomb), "SGA-13/14: validate_entries rejects 32-bit usize wrap bomb");
+    }
+
+    // 4. SGA-14: Bounded per-tick chunk pacing, pending_to backpressure, and deduplication
+    {
+        TxQueue q;
+        std::vector<uint8_t> big_pkg(30000u, 0x5Au); // 34 chunks (900 B each)
+        CHECK(q.enqueue(2u, kSid, kGrp, 0x1111u, big_pkg), "enqueue first transfer");
+        CHECK(!q.enqueue(2u, kSid, kGrp, 0x1111u, big_pkg), "dedup blocks duplicate (peer, scenario_id)");
+        CHECK(q.enqueue(3u, kSid, kGrp, 0x1111u, std::vector<uint8_t>(1800u, 0x33u)),
+              "distinct target peer allowed concurrently");
+
+        size_t p2_chunks = 0, p3_chunks = 0;
+        size_t total_p2_bytes = 0, total_p3_bytes = 0;
+        // Backpressure on peer 2 allows peer 3 to drain cleanly without head-of-line blocking
+        size_t tick0 = q.drain(
+            [](uint8_t peer) { return peer != 2u; },
+            [&](uint8_t peer, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const uint8_t*, uint16_t len) {
+                if (peer == 2u) {
+                    p2_chunks++;
+                    total_p2_bytes += len;
+                } else {
+                    p3_chunks++;
+                    total_p3_bytes += len;
+                }
+            });
+        CHECK(tick0 == 2u && p2_chunks == 0u && p3_chunks == 2u && total_p3_bytes == 1800u,
+              "SGA-14: backpressured peer 2 does not stall peer 3");
+
+        // Normal ticks drain at most kMaxChunksPerTick (8) chunks per tick until exact completion
+        int ticks = 0;
+        while (!q.empty() && ticks < 20) {
+            size_t n = q.drain(
+                [](uint8_t) { return true; },
+                [&](uint8_t peer, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const uint8_t*, uint16_t len) {
+                    CHECK(peer == 2u, "only peer 2 remains");
+                    p2_chunks++;
+                    total_p2_bytes += len;
+                });
+            CHECK(n > 0 && n <= kMaxChunksPerTick, "SGA-14: per-tick chunk count strictly bounded");
+            ticks++;
+        }
+        CHECK(q.empty() && ticks == 5 && p2_chunks == 34u && total_p2_bytes == big_pkg.size(),
+              "SGA-14: 34 chunks paced across 5 ticks (8+8+8+8+2) with exact total bytes");
+
+        // Peer leave erases only that peer's queued transfers
+        CHECK(q.enqueue(1u, kSid, kGrp, 1u, std::vector<uint8_t>(2000u, 1u)), "enqueue peer 1");
+        CHECK(q.enqueue(2u, kSid, kGrp, 1u, std::vector<uint8_t>(2000u, 2u)), "enqueue peer 2");
+        q.erase_peer(1u);
+        CHECK(q.size() == 1u && !q.has_transfer(1u, kSid) && q.has_transfer(2u, kSid),
+              "SGA-14: erase_peer removes only departing peer");
+    }
+
+    // 5. SGA-14: Unicast relay target detection prevents 3-4p bystander broadcasts
+    {
+        uint8_t target = 0xFFu;
+        // [kind=95, origin=1, mission_id=0 (4B), sub=Chunk(2), target=2, ...]
+        uint8_t chunk_for_g2[16] = {kKindAdvMission, 1u, 0, 0, 0, 0, kSubChunk, 2u};
+        CHECK(unicast_relay_target(kKindAdvMission, chunk_for_g2, sizeof chunk_for_g2, target) && target == 2u,
+              "SGA-14: K_ADV_MISSION DBPF chunk for Guest 2 routes unicast to peer 2");
+        // Chunk for Host (target=0) routes to 0 (meaning Host consumes locally with zero relay)
+        uint8_t chunk_for_host[16] = {kKindAdvMission, 1u, 0, 0, 0, 0, kSubChunk, 0u};
+        CHECK(unicast_relay_target(kKindAdvMission, chunk_for_host, sizeof chunk_for_host, target) && target == 0u,
+              "SGA-14: K_ADV_MISSION DBPF chunk for Host routes to target 0 (no guest broadcast)");
+        // Broadcast Ask (target=0xFF) still relays normally
+        uint8_t ask_all[16] = {kKindAdvMission, 1u, 0, 0, 0, 0, kSubAsk, 0xFFu};
+        CHECK(!unicast_relay_target(kKindAdvMission, ask_all, sizeof ask_all, target),
+              "SGA-14: target=0xFF Ask keeps broadcast relay");
+        // Normal K_ADV_MISSION (mission_id != 0) keeps normal broadcast relay
+        uint8_t normal_adv[22] = {kKindAdvMission, 1u, 0x01, 0x00, 0x00, 0x00, kSubChunk, 2u};
+        CHECK(!unicast_relay_target(kKindAdvMission, normal_adv, sizeof normal_adv, target),
+              "SGA-14: non-zero mission_id keeps normal broadcast relay");
+    }
+
+    // 6. SGA-14: Re-request suppression while active assembly is making progress
+    {
+        CHECK(should_request_dbpf(10.0, false, 0.0, false, 0.0), "initial request allowed");
+        CHECK(!should_request_dbpf(14.9, true, 10.0, false, 0.0), "5s cooldown suppresses early retry");
+        CHECK(should_request_dbpf(15.1, true, 10.0, false, 0.0), "retry allowed after 5s with no progress");
+        CHECK(!should_request_dbpf(16.0, true, 10.0, true, 15.5),
+              "SGA-14: suppresses 5s re-request while active assembly received chunk 0.5s ago");
+        CHECK(!should_request_dbpf(25.0, true, 10.0, true, 24.0),
+              "SGA-14: suppresses re-request throughout sustained multi-second transfer");
+        CHECK(should_request_dbpf(25.0, true, 10.0, true, 19.5),
+              "SGA-14: resumes retry if assembly stalled for >=5s");
+    }
+}
+
 int main()
 {
     test_r5_emigration_filtering_and_scoring();
@@ -1471,6 +1627,7 @@ int main()
     test_pass3_space_rivals_fixes();
     test_bug2121_space_wallet_load_transitions();
     test_pass4_space_rivals_and_eco_fixes();
+    test_pass4_sga13_sga14_adventure_dbpf();
     printf("space_rivals_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

@@ -4,6 +4,8 @@
 #include "call_guard.h"
 #include "player_life.h"
 
+#include <shlobj.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -26,6 +28,7 @@
 #include "own_world.h"
 #include "party_difficulty.h"
 #include "rivals.h"
+#include "space_adv_dbpf_logic.h"
 #include "space_allies.h"
 #include "space_ext.h"
 #include "space_logic.h"
@@ -1302,16 +1305,26 @@ static std::string planet_name_utf8(void* rec, uint32_t pid)
 // Verified EP1 VA (SporebinEP1/SporeApp.exe dc04aee5, rebased via H->rebase in init):
 // gAssetGroup in PickRandomAsset (0x00BB7B01 mov ecx, [0x0156C5F4]) holds 0x408A0000 (kAdventureGroup).
 constexpr uintptr_t kEP1_AdventureAssetGroupPtr = 0x0156C5F4u;
-constexpr uint32_t kAdventureResourceType = 0x366A930Du;
+constexpr uint32_t kAdventureResourceType = spaceadv::kAdventureResourceType;
 constexpr uint32_t kAdventureGroupFallback = 0x408A0000u;
-constexpr uint8_t kAdvDbpfSubAsk = 1u;
-constexpr uint8_t kAdvDbpfSubChunk = 2u;
+constexpr uint8_t kAdvDbpfSubAsk = spaceadv::kSubAsk;
+constexpr uint8_t kAdvDbpfSubChunk = spaceadv::kSubChunk;
 constexpr size_t kMaxAdvMountedDbs = 32u;
 static uintptr_t a_AdvAssetGroupPtr;
-static uintptr_t a_RmPtrSpace, a_OpNewSpace, a_DbCtorSpace;
+static uintptr_t a_RmPtrSpace, a_OpNewSpace, a_DbCtorSpace, a_BakeMgrSpace;
 static spacelogic::AdvDbpfAsm g_adv_dbpf_asm;
+static spaceadv::TxQueue g_adv_dbpf_tx;
 static std::unordered_map<uint32_t, double> g_adv_dbpf_asked;
-static std::unordered_map<uint32_t, void*> g_adv_mounted_dbs; // kept alive for process/session safety (#319)
+static std::unordered_map<uint32_t, void*> g_adv_mounted_dbs;
+struct AdvClosingDb {
+    void* db = nullptr;
+    double at = 0.0;
+};
+static std::vector<void*> g_adv_unreg_pending;
+static bool g_adv_unreg_queued = false;
+static std::vector<AdvClosingDb> g_adv_closing;
+static bool g_adv_close_queued = false;
+static double g_adv_menu_idle_since = -1.0;
 static void defer_world_op(std::function<void()> fn);
 
 // Pass 3 (PRB-01 / SGA-07): Mirror creations.cpp RmListLock (EP1 EA::Thread::Mutex::Lock/Unlock
@@ -1364,17 +1377,144 @@ static void release_unexposed_adv_db(void* db)
     vcall<int>((uint8_t*)db + 4, 1); // Release -> 0: deleting dtor
 }
 
+static bool adv_baker_busy()
+{
+    if (!a_BakeMgrSpace)
+        return true; // fail safe when IBakeManager::Get is unavailable
+    void* bm = cdecl_call<void*>(a_BakeMgrSpace);
+    if (!bm || !skg::readable(bm, 0x2D0))
+        return false;
+    if (void* vt = *(void**)bm; vt && skg::readable((uint8_t*)vt + 0x28, 4))
+        return vcall<int>(bm, 0x28 / 4) > 0;
+    return *(const uint8_t*)((const uint8_t*)bm + 0x259) != 0 ||
+           *(const uint8_t*)((const uint8_t*)bm + 0x2C4) != 0;
+}
+
+static void unregister_adv_db(void* db)
+{
+    void* rm = a_RmPtrSpace ? *(void**)a_RmPtrSpace : nullptr;
+    if (rm && db) {
+        SpaceRmListLock lock(rm);
+        vcall<bool>(rm, 0x50 / 4, false, db, 0);
+    }
+}
+
+static bool adv_db_held(void* db)
+{
+    for (const auto& [sid, ptr] : g_adv_mounted_dbs)
+        if (ptr == db)
+            return true;
+    return false;
+}
+
+static void adv_unreg_dbs_task(void*)
+{
+    g_adv_unreg_queued = false;
+    std::vector<void*> todo;
+    todo.swap(g_adv_unreg_pending);
+    const double close_at = H ? H->time_seconds() + 2.0 : 0.0;
+    for (void* db : todo) {
+        if (!db)
+            continue;
+        unregister_adv_db(db);
+        if (H) {
+            bool already = std::any_of(g_adv_closing.begin(), g_adv_closing.end(),
+                                       [db](const AdvClosingDb& c) { return c.db == db; });
+            if (!already)
+                g_adv_closing.push_back({db, close_at});
+        }
+    }
+}
+
+static void unmount_all_adventure_dbs()
+{
+    if (g_adv_mounted_dbs.empty())
+        return;
+    std::vector<void*> dbs;
+    dbs.reserve(g_adv_mounted_dbs.size());
+    for (const auto& [sid, db] : g_adv_mounted_dbs)
+        if (db)
+            dbs.push_back(db);
+    g_adv_mounted_dbs.clear();
+    for (void* db : dbs) {
+        if (std::find(g_adv_unreg_pending.begin(), g_adv_unreg_pending.end(), db) != g_adv_unreg_pending.end())
+            continue;
+        if (!H) {
+            unregister_adv_db(db);
+        } else {
+            g_adv_unreg_pending.push_back(db);
+        }
+    }
+    if (H && !g_adv_unreg_pending.empty() && !g_adv_unreg_queued) {
+        g_adv_unreg_queued = true;
+        H->run_outside_frame(adv_unreg_dbs_task, nullptr);
+    }
+}
+
+static void adv_close_run(void*)
+{
+    g_adv_close_queued = false;
+    if (!H)
+        return;
+    double now = H->time_seconds();
+    if (game::mode_id() != modes::kMenu || adv_baker_busy()) {
+        g_adv_menu_idle_since = -1.0;
+        return;
+    }
+    if (g_adv_menu_idle_since < 0.0)
+        g_adv_menu_idle_since = now;
+    const double menu_idle_s = now - g_adv_menu_idle_since;
+    for (auto it = g_adv_closing.begin(); it != g_adv_closing.end();) {
+        if (now < it->at) {
+            ++it;
+            continue;
+        }
+        const bool held = adv_db_held(it->db);
+        const int refs = it->db ? vcall<int>(it->db, 0x10 / 4) : 0;
+        if (creations::dbpf_retire_fence_ready(true, false, held, refs, menu_idle_s)) {
+            vcall<bool>(it->db, 0x1C / 4);       // Close
+            vcall<int>((uint8_t*)it->db + 4, 1); // Release -> 0: deleting dtor
+            it = g_adv_closing.erase(it);
+        } else {
+            it->at = now + 2.0;
+            ++it;
+        }
+    }
+}
+
+static void adv_dbpf_close_tick(double now)
+{
+    if (game::mode_id() != modes::kMenu || adv_baker_busy()) {
+        g_adv_menu_idle_since = -1.0;
+        return;
+    }
+    if (g_adv_menu_idle_since < 0.0)
+        g_adv_menu_idle_since = now;
+    if (g_adv_close_queued || g_adv_closing.empty() || now - g_adv_menu_idle_since < 5.0)
+        return;
+    for (const auto& c : g_adv_closing) {
+        if (now >= c.at && H) {
+            g_adv_close_queued = true;
+            H->run_outside_frame(adv_close_run, nullptr);
+            return;
+        }
+    }
+}
+
 static bool validate_adventure_dbpf_pkg(uint32_t scenario_id, uint32_t expected_group,
                                         const std::vector<uint8_t>& pkg_bytes)
 {
-    if (!scenario_id || pkg_bytes.size() < 96u || pkg_bytes.size() > spacelogic::AdvDbpfAsm::kMaxBytes)
+    if (!scenario_id || !expected_group || pkg_bytes.size() < 96u ||
+        pkg_bytes.size() > spacelogic::AdvDbpfAsm::kMaxBytes)
         return false;
     dbpf::Package pkg;
-    if (!pkg.load(pkg_bytes) || pkg.entries().empty() || pkg.entries().size() > 256u)
+    if (!pkg.load(pkg_bytes))
+        return false;
+    if (!spaceadv::validate_entries(scenario_id, expected_group, pkg.entries(),
+                                    spacelogic::AdvDbpfAsm::kMaxBytes, spacelogic::AdvDbpfAsm::kMaxBytes))
         return false;
     for (const auto& e : pkg.entries()) {
-        if (e.key.instance == scenario_id && e.key.type == kAdventureResourceType &&
-            (expected_group == 0u || e.key.group == expected_group)) {
+        if (e.key.instance == scenario_id && e.key.type == kAdventureResourceType && e.key.group == expected_group) {
             std::vector<uint8_t> dec;
             if (pkg.read(e, dec) && !dec.empty())
                 return true;
@@ -1435,17 +1575,22 @@ static bool pack_adventure_dbpf(uint32_t scenario_id, uint32_t group_id, std::ve
               info.size <= 64u * 1024u * 1024u && read_at(info.offset, info.size, idx_raw) &&
               dbpf::parse_index(idx_raw.data(), idx_raw.size(), info, entries);
     std::vector<dbpf::Record> recs;
-    size_t total_payload = 0;
+    uint64_t total_payload = 0;
+    constexpr uint64_t kMaxAdvPackPayload = (uint64_t)spacelogic::AdvDbpfAsm::kMaxBytes - 4096u;
     std::vector<uint8_t> adv_bytes;
     if (ok) {
         for (const auto& e : entries) {
             if (e.key.instance != scenario_id || e.key.group != group_id)
                 continue;
+            if (!spaceadv::is_allowed_entry(scenario_id, group_id, e.key.instance, e.key.type, e.key.group))
+                continue;
             if (e.size > spacelogic::AdvDbpfAsm::kMaxBytes ||
-                total_payload + e.usize > spacelogic::AdvDbpfAsm::kMaxBytes - 4096u)
+                !spaceadv::can_add_payload(total_payload, e.usize, kMaxAdvPackPayload))
                 continue;
             std::vector<uint8_t> raw, dec;
             if (read_at(e.offset, e.size, raw) && dbpf::decode(e, raw.data(), dec)) {
+                if (!spaceadv::can_add_payload(total_payload, (uint32_t)dec.size(), kMaxAdvPackPayload))
+                    continue;
                 if (e.key.type == kAdventureResourceType)
                     adv_bytes = dec;
                 total_payload += dec.size();
@@ -1471,10 +1616,14 @@ static bool pack_adventure_dbpf(uint32_t scenario_id, uint32_t group_id, std::ve
             for (const auto& e : entries) {
                 if (!want_deps.count(((uint64_t)e.key.group << 32) | e.key.instance))
                     continue;
-                if (e.size > 256u * 1024u || total_payload + e.usize > spacelogic::AdvDbpfAsm::kMaxBytes - 4096u)
+                if (!spaceadv::is_allowed_entry(scenario_id, group_id, e.key.instance, e.key.type, e.key.group))
+                    continue;
+                if (e.size > 256u * 1024u || !spaceadv::can_add_payload(total_payload, e.usize, kMaxAdvPackPayload))
                     continue;
                 std::vector<uint8_t> raw, dec;
                 if (read_at(e.offset, e.size, raw) && dbpf::decode(e, raw.data(), dec)) {
+                    if (!spaceadv::can_add_payload(total_payload, (uint32_t)dec.size(), kMaxAdvPackPayload))
+                        continue;
                     total_payload += dec.size();
                     recs.push_back({e.key, std::move(dec)});
                 }
@@ -1499,7 +1648,7 @@ static bool mount_adventure_dbpf(uint32_t scenario_id, const std::vector<uint8_t
                scenario_id, (unsigned)kMaxAdvMountedDbs);
         return false;
     }
-    // Pass 3 (PRB-01): Validate DBPF structure and required kAdventureResourceType record BEFORE disk write.
+    // Pass 3 (PRB-01) + SGA-13: Validate DBPF structure, entry allowlist, and scenario record BEFORE disk write.
     if (!validate_adventure_dbpf_pkg(scenario_id, adventure_asset_group(), pkg_bytes)) {
         H->log(M, SK_WARN, "space: rejected invalid adventure DBPF %08X (%u bytes)",
                scenario_id, (unsigned)pkg_bytes.size());
@@ -1509,17 +1658,26 @@ static bool mount_adventure_dbpf(uint32_t scenario_id, const std::vector<uint8_t
     if (!rm)
         return false;
     wchar_t appdata[MAX_PATH] = {};
-    if (!GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH))
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, appdata))) // profile-aware (hooked, SGA-13)
         return false;
     std::wstring dir = std::wstring(appdata) + L"\\Spore";
     CreateDirectoryW(dir.c_str(), nullptr);
     dir += L"\\SporeCoop";
     CreateDirectoryW(dir.c_str(), nullptr);
-    wchar_t fname[64];
-    swprintf(fname, 64, L"\\adv_%08X.package", scenario_id);
-    std::wstring path = dir + fname;
-    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
-                           nullptr);
+    std::wstring path;
+    HANDLE f = INVALID_HANDLE_VALUE;
+    for (int attempt = 1; attempt <= 16; ++attempt) {
+        wchar_t fname[64];
+        if (attempt == 1)
+            swprintf(fname, 64, L"\\adv_%08X.package", scenario_id);
+        else
+            swprintf(fname, 64, L"\\adv_%08X_%d.package", scenario_id, attempt);
+        path = dir + fname;
+        f = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                        nullptr);
+        if (f != INVALID_HANDLE_VALUE)
+            break;
+    }
     if (f == INVALID_HANDLE_VALUE)
         return false;
     DWORD wrote = 0;
@@ -1540,7 +1698,7 @@ static bool mount_adventure_dbpf(uint32_t scenario_id, const std::vector<uint8_t
     bool reg_ok = false;
     {
         SpaceRmListLock lock(rm); // Pass 3 (PRB-01 / SGA-07): serialize RegisterDatabase against RM+0x2C threads
-        reg_ok = vcall<bool>(rm, 0x50 / 4, true, db, 2500);
+        reg_ok = vcall<bool>(rm, 0x50 / 4, true, db, spaceadv::kMountPrio);
     }
     if (!reg_ok) {
         release_unexposed_adv_db(db); // Pass 3 (PRB-01 / SGA-07): free unexposed DBPF on RegisterDatabase failure
@@ -1548,7 +1706,8 @@ static bool mount_adventure_dbpf(uint32_t scenario_id, const std::vector<uint8_t
     }
     g_adv_mounted_dbs[scenario_id] = db;
     g_adv_dbpf_asked.erase(scenario_id);
-    H->log(M, SK_INFO, "space: mounted transferred adventure %08X (%u bytes)", scenario_id, (unsigned)pkg_bytes.size());
+    H->log(M, SK_INFO, "space: mounted transferred adventure %08X (%u bytes, prio %d)", scenario_id,
+           (unsigned)pkg_bytes.size(), spaceadv::kMountPrio);
     return true;
 }
 
@@ -1557,7 +1716,11 @@ static void request_adventure_dbpf(uint8_t peer, uint32_t scenario_id, double no
     if (!scenario_id || !connected())
         return;
     auto it = g_adv_dbpf_asked.find(scenario_id);
-    if (it != g_adv_dbpf_asked.end() && now - it->second < 5.0)
+    auto ait = g_adv_dbpf_asm.entries.find(scenario_id);
+    if (!spaceadv::should_request_dbpf(now, it != g_adv_dbpf_asked.end(),
+                                       it != g_adv_dbpf_asked.end() ? it->second : 0.0,
+                                       ait != g_adv_dbpf_asm.entries.end(),
+                                       ait != g_adv_dbpf_asm.entries.end() ? ait->second.updated_at : 0.0))
         return;
     g_adv_dbpf_asked[scenario_id] = now;
     net::Writer w;
@@ -1566,35 +1729,63 @@ static void request_adventure_dbpf(uint8_t peer, uint32_t scenario_id, double no
     w.u8(peer);
     w.u32(scenario_id);
     w.u32(adventure_asset_group());
-    send(K_ADV_MISSION, w);
+    if (spaceext::is_host() && peer != 0xFFu)
+        send_to(peer, K_ADV_MISSION, w);
+    else
+        send(K_ADV_MISSION, w);
 }
 
 static void send_adventure_dbpf(uint8_t to_peer, uint32_t scenario_id, uint32_t group_id)
 {
+    if (!connected() || !g_adv_mission_fix || space_rivals_active() ||
+        g_adv_dbpf_tx.has_transfer(to_peer, scenario_id))
+        return;
     std::vector<uint8_t> pkg;
     if (!pack_adventure_dbpf(scenario_id, group_id, pkg))
         return;
     uint32_t hash = spacelogic::AdvDbpfAsm::fnv1a(pkg.data(), pkg.size());
     uint32_t total = (uint32_t)pkg.size();
-    for (uint32_t off = 0; off < total; off += (uint32_t)spacelogic::AdvDbpfAsm::kChunkBytes) {
-        uint16_t len = (uint16_t)std::min<uint32_t>((uint32_t)spacelogic::AdvDbpfAsm::kChunkBytes, total - off);
-        net::Writer w;
-        w.u32(0u); // sentinel mission_id == 0 for K_ADV_MISSION DBPF sub-protocol
-        w.u8(kAdvDbpfSubChunk);
-        w.u8(to_peer);
-        w.u32(scenario_id);
-        w.u32(group_id);
-        w.u32(hash);
-        w.u32(total);
-        w.u32(off);
-        w.u16(len);
-        w.raw(pkg.data() + off, len);
-        if (spaceext::is_host())
-            send_to(to_peer, K_ADV_MISSION, w);
-        else
-            send(K_ADV_MISSION, w);
+    if (g_adv_dbpf_tx.enqueue(to_peer, scenario_id, group_id, hash, std::move(pkg))) {
+        H->log(M, SK_INFO, "space: queued adventure DBPF %08X (%u bytes) for peer %u", scenario_id, total,
+               (unsigned)to_peer);
     }
-    H->log(M, SK_INFO, "space: sent adventure DBPF %08X (%u bytes) to peer %u", scenario_id, total, (unsigned)to_peer);
+}
+
+static void adv_dbpf_tx_tick()
+{
+    if (g_adv_dbpf_tx.empty())
+        return;
+    if (!connected() || !g_adv_mission_fix || space_rivals_active() ||
+        (!spaceext::is_host() && own_world::space_other())) {
+        g_adv_dbpf_tx.clear();
+        return;
+    }
+    const bool host = spaceext::is_host();
+    g_adv_dbpf_tx.drain(
+        [host](uint8_t target_peer) {
+            if (!C.sess)
+                return false;
+            uint8_t wire_peer = host ? target_peer : 0u;
+            return C.sess->pending_to(wire_peer) < spaceadv::kPendingWindow;
+        },
+        [host](uint8_t to_peer, uint32_t scenario_id, uint32_t group_id, uint32_t hash, uint32_t total, uint32_t off,
+               const uint8_t* bytes, uint16_t len) {
+            net::Writer w;
+            w.u32(0u); // sentinel mission_id == 0 for K_ADV_MISSION DBPF sub-protocol
+            w.u8(kAdvDbpfSubChunk);
+            w.u8(to_peer);
+            w.u32(scenario_id);
+            w.u32(group_id);
+            w.u32(hash);
+            w.u32(total);
+            w.u32(off);
+            w.u16(len);
+            w.raw(bytes, len);
+            if (host)
+                send_to(to_peer, K_ADV_MISSION, w);
+            else
+                send_to(0, K_ADV_MISSION, w); // Host unicast-relays to to_peer (or consumes if to_peer == 0)
+        });
 }
 
 static void prune_remote_adv_missions()
@@ -5151,16 +5342,24 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     if (host) { // relay to the other guests
         net::Writer w;
         w.raw(body, body_n);
-        // BUG-1730 / BUG-1736 / BUG-1769: relay ephemeral WC_PLAYER_FX and non-empty K_ESCORT_STATE poses (1..8)
-        // unreliably; keep K_ESCORT_STATE clears (0) and War escort hit sub-packets (0xFF) reliable.
-        bool unrel = (kind == K_WORLD_COMBAT && body_n >= 3 && body[2] == WC_PLAYER_FX) ||
-                     (kind == K_ESCORT_STATE && body_n >= 7 && body[6] > 0 && body[6] <= 8);
-        if (unrel) {
-            for (const auto& pl : C.sess->players())
-                if (pl.id != 0 && pl.id != from)
-                    C.sess->send_unreliable_to(pl.id, net::MSG_SPACE, w);
+        uint8_t unicast_target = 0xFFu;
+        if (spaceadv::unicast_relay_target(kind, body, body_n, unicast_target)) {
+            // SGA-14: Targeted .adventure DBPF Ask/Chunk packets are unicast-routed to their recipient
+            // instead of flooding 3-4p bystanders (target == 0 is Host itself: no relay needed).
+            if (unicast_target != 0 && unicast_target != from)
+                C.sess->send_reliable_to(unicast_target, net::MSG_SPACE, w);
         } else {
-            C.sess->broadcast_reliable(net::MSG_SPACE, w, from);
+            // BUG-1730 / BUG-1736 / BUG-1769: relay ephemeral WC_PLAYER_FX and non-empty K_ESCORT_STATE poses (1..8)
+            // unreliably; keep K_ESCORT_STATE clears (0) and War escort hit sub-packets (0xFF) reliable.
+            bool unrel = (kind == K_WORLD_COMBAT && body_n >= 3 && body[2] == WC_PLAYER_FX) ||
+                         (kind == K_ESCORT_STATE && body_n >= 7 && body[6] > 0 && body[6] <= 8);
+            if (unrel) {
+                for (const auto& pl : C.sess->players())
+                    if (pl.id != 0 && pl.id != from)
+                        C.sess->send_unreliable_to(pl.id, net::MSG_SPACE, w);
+            } else {
+                C.sess->broadcast_reliable(net::MSG_SPACE, w, from);
+            }
         }
     }
     if (origin == C.sess->my_id())
@@ -5366,7 +5565,12 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                     uint8_t target = r.u8();
                     uint32_t sid = r.u32(), gid = r.u32();
                     if (r.ok() && sid && (target == 0xFFu || target == C.sess->my_id())) {
-                        defer_world_op([origin, sid, gid]() { send_adventure_dbpf(origin, sid, gid); });
+                        defer_world_op([origin, sid, gid]() {
+                            if (!connected() || !g_adv_mission_fix || space_rivals_active() || !C.sess ||
+                                spaceext::relation(C.sess->my_id(), origin) != spaceext::Relation::Ally)
+                                return;
+                            send_adventure_dbpf(origin, sid, gid);
+                        });
                     }
                 } else if (sub == kAdvDbpfSubChunk) {
                     uint8_t target = r.u8();
@@ -5381,8 +5585,16 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                             g_adv_mounted_dbs.count(sid) || g_adv_mounted_dbs.size() >= kMaxAdvMountedDbs)
                             break;
                         std::vector<uint8_t> complete;
-                        if (g_adv_dbpf_asm.add_chunk(sid, gid, hash, total, off, bytes, len, now, complete)) {
-                            defer_world_op([sid, pkg = std::move(complete)]() { mount_adventure_dbpf(sid, pkg); });
+                        bool assembled = g_adv_dbpf_asm.add_chunk(sid, gid, hash, total, off, bytes, len, now, complete);
+                        if (assembled) {
+                            defer_world_op([origin, sid, pkg = std::move(complete)]() {
+                                if (!connected() || !g_adv_mission_fix || space_rivals_active() || !C.sess ||
+                                    spaceext::relation(C.sess->my_id(), origin) != spaceext::Relation::Ally)
+                                    return;
+                                mount_adventure_dbpf(sid, pkg);
+                            });
+                        } else if (g_adv_dbpf_asm.entries.count(sid)) {
+                            ask_it->second = now; // keep request alive while chunks make active progress
                         }
                     }
                 }
@@ -6453,9 +6665,11 @@ void tick(double now)
     down_world_tick(now);    // BUG-0229: first end or pause the disabled state,
     down_owed_tick();        // BUG-0228: then an owed clear of its invincibility
     gift_owed_tick();        // BUG-0226
+    adv_dbpf_close_tick(now); // SGA-13: menu-fenced close/release of unmounted adventure DBPFs
     terra_late_tick(now);    // BUG-1155
     star_species_tick(now);  // BUG-1626
     peer_replay_tick(now);   // BUG-1736: paced per-peer unicast join replays
+    adv_dbpf_tx_tick();      // SGA-14: bounded per-tick paced adventure DBPF chunk transmission
     if (!in_space() || !connected() || (!spaceext::is_host() && own_world::space_other()))
         return;
     if (C.partners)
@@ -6638,6 +6852,8 @@ void on_session_end()
     clear_remote_terra_diplo();
     g_adv_dbpf_asm.clear();
     g_adv_dbpf_asked.clear();
+    g_adv_dbpf_tx.clear();
+    unmount_all_adventure_dbs();
     g_terrain_held.clear();
     g_terrain_place_seen = 0;
     g_terrain_place_since = 0;
@@ -6670,6 +6886,8 @@ LIFECYCLE_HOOK("spacecoop.mission_world", lifecycle::kWorldChange, -38,
                    clear_remote_terra_diplo();
                    g_adv_dbpf_asm.clear();
                    g_adv_dbpf_asked.clear();
+                   g_adv_dbpf_tx.clear();
+                   unmount_all_adventure_dbs();
                    g_terrain_held.clear();
                    g_terrain_place_seen = 0;
                    g_terrain_place_since = 0;
@@ -6709,6 +6927,7 @@ LIFECYCLE_HOOK("spacecoop.ufo_flags_leave", lifecycle::kPlayerLeave, 10,
                    g_partner_ufo_flags_applied.erase(c.player);
                    g_aoe_repair_rx_at.erase(c.player);
                    g_mind_erase_rx_at.erase(c.player);
+                   g_adv_dbpf_tx.erase_peer(c.player);
                }, false);
 
 bool init(const SkHost* host, SkMod* mod, Ctx ctx)
@@ -6752,6 +6971,7 @@ bool init(const SkHost* host, SkMod* mod, Ctx ctx)
     a_RmPtrSpace = S("Resource::ResourceManager_ptr");
     a_OpNewSpace = S("Memory::operator_new_named");
     a_DbCtorSpace = S("Resource::DatabasePackedFile::ctor");
+    a_BakeMgrSpace = S("Editors::IBakeManager::Get");
     a_StarMgr = S("Simulator::cStarManager::Get");
     a_MsgMgr = S("App::IMessageManager::Get");
     a_GetStarRecord = S("Simulator::cStarManager::GetStarRecord");
