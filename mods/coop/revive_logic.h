@@ -168,9 +168,25 @@ struct Watch {
     bool gave_up = false;   // its player gave up (hold G, coop.revive giveup) or its game killed it another way
     GuestAccount guest{};
     bool interrupted = false;
+    bool awaiting_death = false; // held HP may still be on the wire after K_RESULT
 
     // A state gap hides the line, but the guest is still down until a verdict or cancellation.
     bool pending() const { return active || interrupted; }
+
+    bool blocks_helper() const { return pending() || awaiting_death; }
+    void death_confirmed() { awaiting_death = false; }
+
+    void party_wipe(double now)
+    {
+        if (pending())
+            begin = now - kWindowS;
+    }
+
+    void finish(bool lethal)
+    {
+        active = interrupted = false;
+        awaiting_death = lethal;
+    }
 
     // BUG-1924: a stale or missing position ends proximity credit only. A retry of this knockout
     // may resume the original timer until the guest's own fallback deadline.
@@ -277,6 +293,11 @@ inline bool peer_matches_revive_world(bool same_place, bool is_host, bool host_i
     if (same_place)
         return true;
     return is_host && host_in_editor && peer_in_creature && host_world != 0 && peer_world == host_world;
+}
+
+inline bool local_helper(bool active, bool down, bool alive)
+{
+    return !active && !down && alive;
 }
 
 // BUG-1708 (CRE-13): Host in Creature Editor or brief nest-respawn grace counts as standing for wipe_due()

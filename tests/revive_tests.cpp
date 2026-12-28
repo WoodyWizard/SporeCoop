@@ -150,6 +150,30 @@ static void wipe()
     CHECK(!wipe_due(since, false, false, 13) && since < 0); // nobody down
 }
 
+static void wipe_and_lethal_delivery()
+{
+    Watch active{1, true, 50}, gap{2, true, 52};
+    gap.lose_state();
+    active.party_wipe(55);
+    gap.party_wipe(55);
+    CHECK(step(active, false, 55, kWindowS) == Step::Expired);
+    CHECK(interrupted_expired(gap, 55, kWindowS));
+    CHECK(!local_helper(false, true, true)); // held for a deferred kill
+    CHECK(local_helper(false, false, true));
+
+    Watch victim{3, true, 55};
+    gap.finish(true);
+    CHECK(!gap.pending() && gap.blocks_helper());
+    CHECK(step(victim, !gap.blocks_helper(), 56, kWindowS) == Step::Waiting);
+    CHECK(step(victim, !gap.blocks_helper(), 56 + kHoldS, kWindowS) == Step::Waiting);
+    gap.death_confirmed();
+    CHECK(!gap.blocks_helper());
+    CHECK(step(victim, !gap.blocks_helper(), 59, kWindowS) == Step::Waiting);
+    CHECK(step(victim, !gap.blocks_helper(), 59 + kHoldS, kWindowS) == Step::Revived);
+    active.finish(false);
+    CHECK(!active.blocks_helper());
+}
+
 static void prices()
 {
     CHECK(near(dna_cost(100), 10) && near(dna_cost(95), 10) && near(dna_cost(5), 1) && near(dna_cost(0.5f), 0) &&
@@ -300,6 +324,7 @@ int main()
     catching();
     window_and_revive();
     wipe();
+    wipe_and_lethal_delivery();
     prices();
     debt();
     wire();
