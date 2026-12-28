@@ -823,9 +823,9 @@ inline constexpr bool colony_op_succeeded(uint32_t msg, bool pre_alive, int pre_
 enum class DownAction { Cancel, Repair, Wait, Destroy };
 
 inline constexpr DownAction resolve_down_end(bool rescued, bool death_pending, bool connected, bool blocked,
-                                              bool same_ship)
+                                              bool same_ship, bool down_world_fix = true)
 {
-    if (!connected || !same_ship)
+    if (!connected || (down_world_fix && !same_ship))
         return DownAction::Cancel;
     if (rescued)
         return DownAction::Repair;

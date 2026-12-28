@@ -562,6 +562,11 @@ static void test_deferred_rescue()
     CHECK(resolve_down_end(false, false, true, false, true) == DownAction::Cancel);
     CHECK(resolve_down_end(false, true, false, false, true) == DownAction::Cancel);
     CHECK(resolve_down_end(true, false, false, false, true) == DownAction::Cancel);
+    // BUG-0229: the twin with space.down_world off finishes on the replacement ship.
+    CHECK(resolve_down_end(false, true, true, false, false, true) == DownAction::Cancel);
+    CHECK(resolve_down_end(false, true, true, false, false, false) == DownAction::Destroy);
+    CHECK(resolve_down_end(true, false, true, false, false, false) == DownAction::Repair);
+    CHECK(resolve_down_end(false, true, false, false, false, false) == DownAction::Cancel);
     // Same save and current ship address, but a different pool serial.
     CHECK(resolve_down_end(false, true, true, false, false) == DownAction::Cancel);
     CHECK(resolve_down_end(false, true, true, true, false) == DownAction::Cancel);

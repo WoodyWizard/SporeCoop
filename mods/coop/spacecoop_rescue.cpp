@@ -187,7 +187,7 @@ static void run_deferred_down_end(void*)
     const bool blocked = !rescued && (cinematic_playing() || rescue_ui_blocked());
     // The player's UFO can be rebuilt in the same save while a cinematic holds this task.
     const auto action = spacelogic::resolve_down_end(rescued, g_down_death_pending, connected(), blocked,
-                                                     down_ship_here());
+                                                     down_ship_here(), g_down_world_fix);
     if (action == DownAction::Repair) {
         g_down_death_pending = false;
         g_down_ship = {};
@@ -228,7 +228,7 @@ static void end_down(bool rescued)
     send(K_DOWN, w);
     g_invincible_owed = false;
     // Preserve the identity captured by filter_own_damage through the deferred native call.
-    if (u && !g_down_ship.ref)
+    if (u && (!g_down_world_fix || !g_down_ship.ref))
         note_down_ship(u);
     if (rescued && H) {
         g_last_down = H->time_seconds(); // GD-46: start 60s cooldown when rescue completes
