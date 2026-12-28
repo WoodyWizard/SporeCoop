@@ -2970,8 +2970,9 @@ void init_ui()
                             : g_mode == modes::kSpace ? creations::kUfo : creations::kCreature;
         creations::Option o = creations::mine(k);
         kind = k;
-        name = o.name;
-        own = (int)creations::options(k).size();
+        const auto options = creations::options(k);
+        name = k == creations::kUfo ? o.name : creations::picker_name(o, options);
+        own = (int)options.size();
         return true;
     };
     a.creation_premades = [] { return g_mode == modes::kCell && creations::premades_listed(creations::kCell); };
