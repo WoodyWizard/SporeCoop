@@ -617,15 +617,32 @@ static void test_wp4_space_fixes()
     CHECK(!should_defer_emig_teleport(true, false, false, true), "proceed once unlocked and drive present");
     CHECK(!should_defer_emig_teleport(false, true, true, false), "switch off never defers");
 
-    // SP-10: parse pending proposals from rivals::status_summary()
-    CHECK(parse_rivals_proposals("relations: 0-1=Neutral\n").empty(), "no props returns empty");
-    auto p1 = parse_rivals_proposals("relations: 0-1=Neutral props=[1->0:ally,0->2:peace]\ninfluence: ...");
-    CHECK(p1.size() == 2, "parsed 2 proposals");
-    CHECK(p1[0].from == 1 && p1[0].to == 0 && !p1[0].peace, "parsed incoming ally proposal");
-    CHECK(p1[1].from == 0 && p1[1].to == 2 && p1[1].peace, "parsed outgoing peace proposal");
-    auto p2 = parse_rivals_proposals("props=[1->1:ally,9->0:ally,2->3:bad,2->0:peace]");
-    CHECK(p2.size() == 1 && p2[0].from == 2 && p2[0].to == 0 && p2[0].peace,
-          "malformed/self/out-of-range proposals ignored");
+    // SP-10 / E4: typed rivals::proposals() selection in F9 Space page (replaces removed sscanf parser)
+    {
+        rivals::Relations rel;
+        CHECK(rel.apply_action(1, 0, rivals::RelAction::ProposeAlly, 1.0).empty(), "propose ally 1->0");
+        CHECK(rel.apply_action(2, 0, rivals::RelAction::DeclareWar, 1.0).empty(), "declare war 2->0");
+        CHECK(rel.apply_action(2, 0, rivals::RelAction::ProposePeace, 3.0).empty(), "propose peace 2->0");
+        CHECK(rel.apply_action(0, 3, rivals::RelAction::ProposeAlly, 4.0).empty(), "propose ally 0->3");
+        // Include a stale legacy proposal (3->0 peace) that must be ignored when unified Space Rivals is active
+        std::vector<SpaceProposal> stale_legacy = {{3, 0, true}};
+        auto unified = select_space_proposals(true, rel.proposals, stale_legacy);
+        CHECK(unified.size() == 3u, "typed unified proposals selected (3 active, stale legacy ignored)");
+        CHECK(unified[0].from == 1 && unified[0].to == 0 && !unified[0].peace, "typed incoming ally proposal");
+        CHECK(unified[1].from == 2 && unified[1].to == 0 && unified[1].peace, "typed incoming peace proposal");
+        CHECK(unified[2].from == 0 && unified[2].to == 3 && !unified[2].peace, "typed outgoing ally proposal");
+        // Invalid/self proposals filtered cleanly
+        std::vector<rivals::Proposal> bad = {{1, 1, rivals::ProposalKind::Ally},
+                                             {9, 0, rivals::ProposalKind::Ally},
+                                             {2, 0, rivals::ProposalKind::Peace}};
+        auto filtered = select_space_proposals(true, bad, stale_legacy);
+        CHECK(filtered.size() == 1u && filtered[0].from == 2 && filtered[0].to == 0 && filtered[0].peace,
+              "invalid and self typed proposals filtered");
+        // When unified Space Rivals is off, legacy proposals are selected cleanly
+        auto legacy = select_space_proposals(false, rel.proposals, stale_legacy);
+        CHECK(legacy.size() == 1u && legacy[0].from == 3 && legacy[0].to == 0 && legacy[0].peace,
+              "legacy proposals used when unified Space Rivals is inactive");
+    }
 }
 
 static void test_wave_de_fixes()
@@ -1193,6 +1210,245 @@ static void test_pass3_space_rivals_fixes()
     }
 }
 
+static void test_bug2121_space_wallet_load_transitions()
+{
+    printf("space_rivals: BUG-2121 tri-state Space wallet isolation across kLoad transitions\n");
+    using host_world::SpaceWorld;
+    using host_world::SpaceWorldTracker;
+    using spacerivals::GuestWalletWorldPolicy;
+
+    struct PendingSet {
+        uint32_t epoch = 0;
+        uint8_t have = 1;
+        int v = 0;
+    };
+
+    auto run_transit = [&](uint32_t guest_save, uint32_t host_save_init, uint32_t host_save_after,
+                           bool state_before_set, double delivery_ms, bool force_unsolicited_set,
+                           int& money_out, bool& ask_sent_out, bool& set_applied_out) {
+        SpaceWorldTracker tr;
+        GuestWalletWorldPolicy pol;
+        uint32_t host_mode_known = host_world::kSpace;
+        uint32_t host_save_known = host_save_init;
+        int money = 100000;
+        bool known = false;
+        double last_ask = 0.0;
+        std::vector<PendingSet> pending;
+        ask_sent_out = false;
+        set_applied_out = false;
+
+        // Initial Space + Editor + Load advertisement from Host
+        tr.step(true, host_world::kSpace, guest_save, true, host_mode_known, host_save_known);
+        host_mode_known = host_world::kEdit;
+        tr.step(true, host_world::kSpace, guest_save, true, host_mode_known, host_save_known);
+        host_mode_known = host_world::kLoad;
+        SpaceWorld ww_load = tr.step(true, host_world::kSpace, guest_save, true, host_mode_known, host_save_known);
+
+        // Tick at t=10.005 while Host is reported in kLoad
+        if (GuestWalletWorldPolicy::allows_budget_sync(true, false, ww_load) && !known && 10.005 - last_ask > 2.0) {
+            ask_sent_out = true;
+            last_ask = 10.005;
+        } else if (!known && ww_load == SpaceWorld::Unresolved) {
+            pol.reask_when_same = true;
+        }
+
+        auto deliver_state = [&]() {
+            host_mode_known = host_world::kSpace;
+            host_save_known = host_save_after;
+        };
+        auto deliver_set = [&](int val) {
+            SpaceWorld ww = tr.step(true, host_world::kSpace, guest_save, true, host_mode_known, host_save_known);
+            bool skip_other = false;
+            if (pol.check_set_allowed(true, false, ww, known, skip_other))
+                pending.push_back({7u, 1, val});
+        };
+        auto flush_deferred = [&]() {
+            auto q = std::move(pending);
+            pending.clear();
+            for (const auto& s : q) {
+                SpaceWorld ww = tr.step(true, host_world::kSpace, guest_save, true, host_mode_known, host_save_known);
+                bool skip_other = false;
+                if (!pol.check_set_allowed(true, false, ww, known, skip_other))
+                    continue;
+                money = s.v;
+                known = true;
+                set_applied_out = true;
+            }
+        };
+
+        // Simulate 50 ms PlayerState cadence vs 16/32/60 ms K_SET delivery
+        bool state_arrived = state_before_set || delivery_ms >= 50.0;
+        if (ask_sent_out || force_unsolicited_set) {
+            if (state_arrived)
+                deliver_state();
+            deliver_set(58234);
+            flush_deferred();
+            if (!state_arrived)
+                deliver_state();
+        } else {
+            deliver_state();
+        }
+
+        // Post-transition tick after Host's PlayerState(kSpace) + MSG_HOST_WORLD arrive
+        SpaceWorld ww_after = tr.step(true, host_world::kSpace, guest_save, true, host_mode_known, host_save_known);
+        if (GuestWalletWorldPolicy::allows_budget_sync(true, false, ww_after) && !known && pending.empty()) {
+            bool reask = pol.consume_reask(true, false, ww_after);
+            if (reask || 10.070 - last_ask > 2.0) {
+                ask_sent_out = true;
+                last_ask = 10.070;
+                deliver_set(58234);
+                flush_deferred();
+            }
+        }
+        money_out = money;
+    };
+
+    // 1. Distinct saves (222 vs 111) across kLoad at 16, 32, and 60 ms: both normal and unsolicited K_SET,
+    //    and both delivery orders (K_SET before PlayerState, PlayerState before K_SET) keep 100,000!
+    for (double ms : {16.0, 32.0, 60.0}) {
+        for (bool state_first : {false, true}) {
+            for (bool unsolicited : {false, true}) {
+                int money = 0;
+                bool ask = false, applied = false;
+                run_transit(222u, 111u, 111u, state_first, ms, unsolicited, money, ask, applied);
+                CHECK(money == 100000 && !applied && !ask,
+                      "BUG-2121: distinct saves keep 100000 across kLoad regardless of 16/32/60ms & delivery order");
+            }
+        }
+    }
+
+    // 2. Shared-world control (111 vs 111) across kLoad: blocked during kLoad, then 58,234 applies once Host resumes Space!
+    for (double ms : {16.0, 32.0, 60.0}) {
+        int money = 0;
+        bool ask = false, applied = false;
+        run_transit(111u, 111u, 111u, false, ms, true, money, ask, applied);
+        CHECK(money == 58234 && applied && (ms >= 50.0 || ask),
+              "BUG-2121: shared-world control discards load-time K_SET and applies 58234 once Host confirms Space");
+        run_transit(111u, 111u, 111u, false, ms, false, money, ask, applied);
+        CHECK(money == 58234 && applied && ask,
+              "BUG-2121: shared-world control sends fresh K_ASK and applies 58234 once Host confirms Space");
+    }
+
+    // 3. Legitimate Host slot change from 111 -> 222: blocked during Load, then applies 58,234 once 222 confirmed!
+    {
+        int money = 0;
+        bool ask = false, applied = false;
+        run_transit(222u, 111u, 222u, false, 16.0, true, money, ask, applied);
+        CHECK(money == 58234 && applied && ask,
+              "BUG-2121: legitimate slot change 111->222 eventually applies 58234");
+    }
+
+    // 4. Deferred execution re-check: K_SET queued while Same, then Host enters kLoad before deferred flush -> discarded!
+    {
+        SpaceWorldTracker tr;
+        GuestWalletWorldPolicy pol;
+        CHECK(tr.step(true, host_world::kSpace, 111u, true, host_world::kSpace, 111u) == SpaceWorld::Same,
+              "deferred test starts Same");
+        bool skip_other = false;
+        CHECK(pol.check_set_allowed(true, false, SpaceWorld::Same, false, skip_other), "queued while Same");
+        // Before deferred apply runs, Host enters kLoad
+        SpaceWorld ww = tr.step(true, host_world::kSpace, 111u, true, host_world::kLoad, 111u);
+        CHECK(ww == SpaceWorld::Unresolved, "Load resolves to Unresolved");
+        CHECK(!pol.check_set_allowed(true, false, ww, false, skip_other) && !skip_other && pol.reask_when_same,
+              "deferred apply discards stale K_SET during Load and arms reask_when_same");
+        // Host switches to different save 333 -> Other blocks reask
+        ww = tr.step(true, host_world::kSpace, 111u, true, host_world::kSpace, 333u);
+        CHECK(ww == SpaceWorld::Other && !pol.consume_reask(true, false, ww),
+              "Other blocks reask when Host loaded a different save");
+        // Host returns to 111 -> Same consumes reask immediately
+        ww = tr.step(true, host_world::kSpace, 111u, true, host_world::kSpace, 111u);
+        CHECK(ww == SpaceWorld::Same && pol.consume_reask(true, false, ww) && !pol.reask_when_same,
+              "Same consumes reask immediately once Host returns to 111");
+    }
+
+    // 5. Repeated Load, GA (kScenario), old peer (host_save == 0), initial join, and reconnect
+    {
+        SpaceWorldTracker tr;
+        GuestWalletWorldPolicy pol;
+        bool skip_other = false;
+        // Initial join before first PlayerState: WELCOME match -> Same; mismatch -> Other; 0 -> Unresolved
+        CHECK(tr.step(true, host_world::kSpace, 111u, false, 0u, 111u) == SpaceWorld::Same,
+              "initial join WELCOME match is Same");
+        CHECK(tr.step(true, host_world::kSpace, 222u, false, 0u, 111u) == SpaceWorld::Other,
+              "initial join WELCOME mismatch is Other");
+        // Repeated kLoad + kScenario keep Other
+        CHECK(tr.step(true, host_world::kSpace, 222u, true, host_world::kScenario, 111u) == SpaceWorld::Other,
+              "GA kScenario retains Other");
+        CHECK(tr.step(true, host_world::kSpace, 222u, true, host_world::kLoad, 111u) == SpaceWorld::Other,
+              "first kLoad retains Other");
+        CHECK(tr.step(true, host_world::kSpace, 222u, true, host_world::kLoad, 111u) == SpaceWorld::Other,
+              "repeated kLoad retains Other");
+        // Reconnect clears confirmed_other; old peer with host_save==0 stays Unresolved (refuses money apply)
+        tr.reset();
+        pol.reset();
+        SpaceWorld old_w = tr.step(true, host_world::kSpace, 222u, true, host_world::kSpace, 0u);
+        CHECK(old_w == SpaceWorld::Unresolved, "old peer with unknown host_save is Unresolved");
+        CHECK(!pol.check_set_allowed(true, false, old_w, false, skip_other) && !skip_other,
+              "old peer without positive save identity cannot overwrite Space Rivals budget");
+        // Switch-off control (SPORE_FIX_OFF=space.rival_own_save) preserves twin behavior
+        CHECK(pol.check_set_allowed(false, false, SpaceWorld::Other, false, skip_other),
+              "own_save_fix=false allows legacy twin path");
+    }
+}
+
+static void test_pass4_space_rivals_and_eco_fixes()
+{
+    printf("space_rivals: Pass 4 fixes (SGA-08, SGA-10, SGA-12)\n");
+    using namespace spacerivals;
+
+    // SGA-08: Preserve Host g_finale and g_chronicle_tracker persisted dedup sets across on_session_end()
+    // when g_emig_store_serial != 0 so subsequent disk_save() writes complete v2 state instead of zeros.
+    CHECK(should_preserve_rivals_store_on_session_end(1u), "active Host store serial preserves v2 state on session end");
+    CHECK(!should_preserve_rivals_store_on_session_end(0u), "zero store serial (Guest) resets state on session end");
+    {
+        EmigrationStore emig;
+        FinaleState fin;
+        CHECK(fin.claim_first(0), "Host claims Galaxy Core finale");
+        fin.totals[0] = 250;
+        fin.totals[1] = 100;
+        SpaceChronicleTracker chr;
+        chr.seed_colonies(0, {0x01000001u});
+        chr.seed_allies(0, {0x80000010u});
+        CHECK(chr.note_colony(0, 0x01000002u, false) == rivals::kPtsSpaceColony, "record new colony Chronicle award");
+        CHECK(chr.note_ally(0, 0x80000020u) == rivals::kPtsSpaceAlly, "record new NPC ally Chronicle award");
+        CHECK(chr.note_war_capture(0, 500u, false) == rivals::kPtsWarWon, "record war capture Chronicle award");
+
+        // Simulate Host on_session_end(): clear ephemeral scan baselines only, keep persisted sets & finale
+        chr.clear_baselines();
+        CHECK(!chr.baseline_set[0] && chr.baseline_colonies[0].empty(), "colony scan baseline cleared on session end");
+        CHECK(!chr.ally_baseline_set[0] && chr.baseline_allies[0].empty(), "ally scan baseline cleared on session end");
+        CHECK(chr.has_any() && chr.colonies[0].count(0x01000002u) && chr.allies[0].count(0x80000020u) &&
+                  chr.wars_won[0].count(500u),
+              "persisted Chronicle dedup sets survive session end for post-disconnect disk_save");
+        // Post-disconnect disk_save() roundtrips full v2 finale + Chronicle state
+        auto blob = encode_space_rivals_store_v2(emig, fin, chr);
+        EmigrationStore e2;
+        FinaleState f2;
+        SpaceChronicleTracker c2;
+        CHECK(decode_space_rivals_store(2u, blob, e2, f2, c2), "v2 store decodes after post-disconnect save");
+        CHECK(f2.awarded && f2.first_player == 0 && f2.totals[0] == 250, "finale preserved across session end + save");
+        CHECK(c2.colonies[0].count(0x01000002u) && c2.allies[0].count(0x80000020u) && c2.wars_won[0].count(500u),
+              "Chronicle dedup sets preserved across session end + save");
+    }
+
+    // SGA-10: Solo-save guard blocks Guest Space Rivals world mutations when own_world::space_other() is true
+    CHECK(allow_rivals_world_mutation(true, false), "Host allowed when not space_other");
+    CHECK(allow_rivals_world_mutation(true, true), "Host never blocked by guest space_other");
+    CHECK(allow_rivals_world_mutation(false, false), "Guest on shared session world allowed");
+    CHECK(!allow_rivals_world_mutation(false, true), "Guest on personal solo Space save blocked from remote Rivals mutations");
+
+    // SGA-12: K_ECO Rivals permission matrix matches allow_rivals_world_packet
+    // Together mode: always allowed
+    CHECK(allow_rivals_world_packet(false, true, false, true, false), "Together mode allows K_ECO unconditionally");
+    // Rivals mode: owner can sync own colony/homeworld; wild planets allowed; rival homeworld always blocked;
+    // rival non-homeworld colony allowed only at War
+    CHECK(allow_rivals_world_packet(true, true, true, false, false), "Rivals owner can sync own protected homeworld K_ECO");
+    CHECK(allow_rivals_world_packet(true, false, false, false, false), "Rivals allows K_ECO on wild unowned planet");
+    CHECK(!allow_rivals_world_packet(true, true, false, true, true), "Rivals blocks non-owner K_ECO on protected homeworld even at War");
+    CHECK(!allow_rivals_world_packet(true, false, false, true, false), "Rivals blocks non-War rival K_ECO on rival colony");
+    CHECK(allow_rivals_world_packet(true, false, false, true, true), "Rivals allows War rival K_ECO on non-homeworld colony");
+}
+
 int main()
 {
     test_r5_emigration_filtering_and_scoring();
@@ -1213,6 +1469,8 @@ int main()
     test_p2_11_shrink_city_ptrs();
     test_pass2_space_rivals_fixes();
     test_pass3_space_rivals_fixes();
+    test_bug2121_space_wallet_load_transitions();
+    test_pass4_space_rivals_and_eco_fixes();
     printf("space_rivals_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

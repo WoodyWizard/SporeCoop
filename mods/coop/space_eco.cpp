@@ -1042,8 +1042,9 @@ static uint32_t resolve_eradicate_pid(void* planet)
     return 0u;
 }
 
-// Pass 3 (SGA-11): Remove an eradicated species key from spot/owed/kept caches on ALL eradication
-// paths (local hook, on-planet flush, and off-planet record update) so revisiting never resurrects it.
+// Pass 3 (SGA-11) + Pass 4 (SGA-12): Remove an eradicated species key from spot/owed/kept/pending
+// caches on ALL eradication paths so neither revisiting nor a queued K_ECO can resurrect it after
+// flush_eco_apply_task() drains g_pending_erad_by_planet.
 static void prune_eradicated_caches(uint32_t pid, const wire::Key3& k)
 {
     if (!pid || !(k.v[0] | k.v[1] | k.v[2]))
@@ -1059,6 +1060,14 @@ static void prune_eradicated_caches(uint32_t pid, const wire::Key3& k)
                          it->second.end());
     }
     if (auto it = g_kept.find(pid); it != g_kept.end()) {
+        auto rm = [&](std::vector<we::Species>& list) {
+            list.erase(std::remove_if(list.begin(), list.end(), [&](const we::Species& s) { return s.key == k; }),
+                       list.end());
+        };
+        rm(it->second.plants);
+        rm(it->second.animals);
+    }
+    if (auto it = g_pending.find(pid); it != g_pending.end()) {
         auto rm = [&](std::vector<we::Species>& list) {
             list.erase(std::remove_if(list.begin(), list.end(), [&](const we::Species& s) { return s.key == k; }),
                        list.end());
@@ -1213,6 +1222,9 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         uint32_t place = spaceext::in_space() ? my_place() : 0;
         if (spaceext::in_space() && (o_Eradicate || o_EradicatePlant) && (place & 0x40000000u) &&
             (place & 0x3FFFFFFFu) == pid && active_planet()) {
+            wire::Key3 k;
+            memcpy(k.v, key, 12);
+            prune_eradicated_caches(pid, k);
             PendingEradicate pe{pid, {key[0], key[1], key[2]}, is_plant};
             g_pending_eradicates.push(spaceext::world_epoch(), pe, kPendingEradicateMax);
             if (!g_eradicate_queued && H) {
@@ -1220,9 +1232,11 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
                 H->run_outside_frame(flush_eradicates, nullptr);
             }
         } else {
-            // BUG-1731: queue off-planet Species Eradicator removals so Rivals/merge-mode K_ECO never resurrects them.
+            // BUG-1731 + Pass 4 (SGA-12): queue off-planet Species Eradicator removals and immediately prune
+            // cached/pending K_ECO lists so queued K_ECO never resurrects eradicated species.
             wire::Key3 k;
             memcpy(k.v, key, 12);
+            prune_eradicated_caches(pid, k);
             if (g_pending_erad_by_planet.count(pid) || g_pending_erad_by_planet.size() < kPendingEradPlanetsMax) {
                 auto& v = g_pending_erad_by_planet[pid];
                 if (std::find(v.begin(), v.end(), k) == v.end() && v.size() < kPendingEradKeysMax)
@@ -1238,6 +1252,10 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         g_bad++;
         return;
     }
+    // Pass 4 (SGA-12): Gate incoming K_ECO with the same Rivals permission check as K_ECO_MUTATE
+    // so non-War rivals cannot inject flora/fauna onto protected homeworlds or rival colonies.
+    if (!rivals_eco_mutate_allowed(origin, m.planet))
+        return;
     on_eco(m);
 }
 

@@ -19,6 +19,7 @@
 #include "squadron_logic.h"
 #include "wire/space_core.h"
 #include "wire/space_diplomacy.h"
+#include "wire/space_planets.h"
 #include "worldobj_space.h"
 #include <string>
 
@@ -2542,6 +2543,392 @@ int main()
             CHECK(spacelogic::kept_batch_has_unrestored(b1, restored));  // batch 1 (201..249) must NOT short-circuit
             restored.insert(b1.begin(), b1.end());
             CHECK(!spacelogic::kept_batch_has_unrestored(b1, restored));
+        }
+
+        // BUG-2128 (C1) & E4: Reconcile first Space spice pickup after reload + batch city indexing & wire equivalence
+        {
+            using namespace spaceplanets_logic;
+            auto make_col = [](uint32_t id, float* a, float* b, float* c) {
+                ColonyView cv;
+                cv.id = id;
+                cv.count = 3;
+                cv.cities[0] = a;
+                cv.cities[1] = b;
+                cv.cities[2] = c;
+                return cv;
+            };
+            auto build_idx = [](const std::vector<ColonyView>& raw) {
+                ColonyBatchIndex idx;
+                auto copy = raw;
+                idx.build_from(copy);
+                return idx;
+            };
+            auto apply_host_taken = [](std::vector<ColonyView>& host_cols, const TakenMsg& t) {
+                for (auto& c : host_cols) {
+                    if (c.id != t.id || c.count != t.count)
+                        continue;
+                    for (uint8_t i = 0; i < t.count; i++) {
+                        float cur = *c.cities[i];
+                        if (t.has_delta && t.delta[i] > kEps)
+                            *c.cities[i] = std::max(0.f, cur - t.delta[i]);
+                        else if (t.left[i] >= 0.f && t.left[i] < cur - kEps)
+                            *c.cities[i] = t.left[i];
+                    }
+                }
+            };
+            struct EmittedPart {
+                uint8_t target = 0;
+                uint32_t pol = 0;
+                std::vector<ColonyValues> items;
+            };
+            auto emit_collect = [](std::vector<EmittedPart>& dst) {
+                return [&dst](uint8_t target, uint32_t pol, const ColonyValues* items, size_t n) {
+                    EmittedPart p;
+                    p.target = target;
+                    p.pol = pol;
+                    if (items && n)
+                        p.items.assign(items, items + n);
+                    dst.push_back(std::move(p));
+                };
+            };
+            auto deliver_batch = [&](GuestSpiceState& gs, uint32_t pol, uint32_t wep,
+                                     const std::vector<EmittedPart>& parts, const std::vector<ColonyView>& gcols,
+                                     double now, bool fix_on, std::vector<TakenMsg>& taken_out) {
+                for (const auto& part : parts) {
+                    if (part.pol != pol)
+                        continue;
+                    gs.stage_part(pol, wep, part.items.empty() ? nullptr : part.items.data(), part.items.size());
+                }
+                auto idx = build_idx(gcols);
+                gs.flush_staged(pol, wep, idx, now, true, fix_on, taken_out);
+                idx.clear();
+            };
+
+            // 1. Baseline FAIL vs C1 PASS: reload after 1s, 3 cities, 12 in first, collect 10 before first update
+            auto run_reload_case = [&](bool changed_neighbor, bool fix_on, bool delay_host_baseline,
+                                       float& guest_final, float& host_final, size_t& epoch2_parts, size_t& taken_sent) {
+                HostSpiceState hs;
+                GuestSpiceState gs;
+                float h_city[3] = {12.f, 3.f, 3.f};
+                float g_city[3] = {12.f, 3.f, 3.f};
+                std::vector<ColonyView> hcols = {make_col(1u, &h_city[0], &h_city[1], &h_city[2])};
+                std::vector<ColonyView> gcols = {make_col(1u, &g_city[0], &g_city[1], &g_city[2])};
+                std::vector<uint8_t> guests = {1u};
+                std::vector<EmittedPart> sent_parts;
+                std::vector<TakenMsg> pickups;
+
+                // Epoch 1 sync at t = 0
+                hs.tick(0.0, 1u, 1u, hcols, guests, fix_on, emit_collect(sent_parts));
+                gs.fresh(1u, false, true);
+                deliver_batch(gs, 1u, 1u, sent_parts, gcols, 0.0, fix_on, pickups);
+                sent_parts.clear();
+                CHECK(gs.gc.size() == 1u && gs.gc[1u].synced);
+
+                // Reload into Epoch 2 at t = 1.0 s
+                gs.fresh(2u, false, true);
+                CHECK(gs.gc.empty());
+                if (changed_neighbor) {
+                    h_city[1] = 4.f;
+                    g_city[1] = 4.f;
+                }
+                if (delay_host_baseline) {
+                    auto idx = build_idx(gcols);
+                    gs.check_index(1u, idx, 1.0, true, fix_on, pickups);
+                    g_city[0] -= 10.f;
+                    gs.check_index(1u, idx, 1.1, true, fix_on, pickups);
+                }
+                hs.tick(1.0, 2u, 1u, hcols, guests, fix_on, emit_collect(sent_parts));
+                epoch2_parts = sent_parts.size();
+                if (!delay_host_baseline) {
+                    deliver_batch(gs, 1u, 2u, sent_parts, gcols, 1.0, fix_on, pickups);
+                    g_city[0] -= 10.f;
+                } else {
+                    deliver_batch(gs, 1u, 2u, sent_parts, gcols, 1.2, fix_on, pickups);
+                }
+                sent_parts.clear();
+                taken_sent = pickups.size();
+                for (const auto& t : pickups) {
+                    apply_host_taken(hcols, t);
+                    hs.last_send = -100.0;
+                    hs.dirty = true;
+                }
+                pickups.clear();
+
+                // Simulate 9 seconds (540 frames) so periodic 10s host sync also runs
+                for (int f = 1; f <= 540; f++) {
+                    double t = 1.2 + f / 60.0;
+                    if (t - gs.last_check >= kCheckEvery) {
+                        gs.last_check = t;
+                        auto idx = build_idx(gcols);
+                        gs.check_index(1u, idx, t, true, fix_on, pickups);
+                    }
+                    for (const auto& tk : pickups) {
+                        taken_sent++;
+                        apply_host_taken(hcols, tk);
+                        hs.last_send = -100.0;
+                        hs.dirty = true;
+                    }
+                    pickups.clear();
+                    hs.tick(t, 2u, 1u, hcols, guests, fix_on, emit_collect(sent_parts));
+                    if (!sent_parts.empty()) {
+                        deliver_batch(gs, 1u, 2u, sent_parts, gcols, t, fix_on, pickups);
+                        sent_parts.clear();
+                    }
+                }
+                guest_final = g_city[0];
+                host_final = h_city[0];
+            };
+
+            float gf = 0.f, hf = 0.f;
+            size_t e2 = 0, sent = 0;
+            // Pre-fix baseline FAIL proof (fix_on=false): unchanged world reverts to 12, changed neighbor gets 2
+            run_reload_case(false, false, false, gf, hf, e2, sent);
+            CHECK(e2 == 0u && sent == 0u && std::fabs(gf - 12.f) < 0.01f && std::fabs(hf - 12.f) < 0.01f);
+            run_reload_case(true, false, false, gf, hf, e2, sent);
+            CHECK(e2 == 1u && sent == 1u && std::fabs(gf - 2.f) < 0.01f && std::fabs(hf - 2.f) < 0.01f);
+
+            // C1 fix PASS: unchanged world, changed neighbor, AND delayed host baseline all converge to 2 once!
+            run_reload_case(false, true, false, gf, hf, e2, sent);
+            CHECK(e2 == 1u && sent == 1u && std::fabs(gf - 2.f) < 0.01f && std::fabs(hf - 2.f) < 0.01f);
+            run_reload_case(true, true, false, gf, hf, e2, sent);
+            CHECK(e2 == 1u && sent == 1u && std::fabs(gf - 2.f) < 0.01f && std::fabs(hf - 2.f) < 0.01f);
+            run_reload_case(false, true, true, gf, hf, e2, sent);
+            CHECK(e2 == 1u && sent == 1u && std::fabs(gf - 2.f) < 0.01f && std::fabs(hf - 2.f) < 0.01f);
+
+            // 2. Joining / reloading guest on unchanged Host epoch gets complete unicast baseline
+            {
+                HostSpiceState hs;
+                float h_city[3] = {12.f, 3.f, 3.f};
+                std::vector<ColonyView> hcols = {make_col(1u, &h_city[0], &h_city[1], &h_city[2])};
+                std::vector<EmittedPart> out;
+                hs.tick(0.0, 1u, 1u, hcols, {1u}, true, emit_collect(out));
+                CHECK(out.size() == 1u && out[0].target == 0u);
+                out.clear();
+                hs.tick(0.5, 1u, 1u, hcols, {1u}, true, emit_collect(out));
+                CHECK(out.empty());
+                hs.tick(1.0, 1u, 1u, hcols, {1u, 2u}, true, emit_collect(out));
+                CHECK(out.size() == 1u && out[0].target == 2u);
+                out.clear();
+                hs.tick(1.2, 1u, 1u, hcols, {2u}, true, emit_collect(out));
+                CHECK(out.empty());
+                hs.tick(1.4, 1u, 1u, hcols, {1u, 2u}, true, emit_collect(out));
+                CHECK(out.size() == 1u && out[0].target == 1u);
+            }
+
+            // 3. Already-reflected pickup, repeated parts, out-of-order multipart, missing baseline, reconnect, second pickup
+            {
+                GuestSpiceState gs;
+                float c1[3] = {12.f, 3.f, 3.f};
+                float c2[3] = {5.f, 5.f, 5.f};
+                std::vector<ColonyView> gcols = {
+                    make_col(1u, &c1[0], &c1[1], &c1[2]),
+                    make_col(60u, &c2[0], &c2[1], &c2[2]),
+                };
+                auto make_cv = [](uint32_t id, float a, float b, float c) {
+                    ColonyValues cv;
+                    cv.id = id;
+                    cv.count = 3;
+                    cv.vals[0] = a; cv.vals[1] = b; cv.vals[2] = c;
+                    return cv;
+                };
+                std::vector<TakenMsg> taken;
+
+                // Already-reflected pickup: guest observes 12->2, host baseline already says 2 -> 0 K_SPICE_TAKEN!
+                gs.fresh(3u, false, true);
+                auto idx = build_idx(gcols);
+                gs.check_index(1u, idx, 1.0, true, true, taken);
+                c1[0] = 2.f;
+                gs.check_index(1u, idx, 1.1, true, true, taken);
+                CHECK(taken.empty());
+                ColonyValues cv_ref = make_cv(1u, 2.f, 3.f, 3.f);
+                gs.stage_part(1u, 3u, &cv_ref, 1);
+                gs.flush_staged(1u, 3u, idx, 1.2, true, true, taken);
+                CHECK(taken.empty() && std::fabs(c1[0] - 2.f) < 0.01f && gs.gc[1u].synced);
+
+                // Out-of-order multipart + repeated parts in SAME batch + second pickup:
+                c1[0] = 12.f; c2[0] = 5.f;
+                gs.fresh(4u, false, true);
+                gs.check_index(1u, idx, 2.0, true, true, taken);
+                c1[0] = 2.f;
+                gs.check_index(1u, idx, 2.1, true, true, taken);
+                ColonyValues cv_p2 = make_cv(60u, 7.f, 5.f, 5.f);
+                gs.stage_part(1u, 4u, &cv_p2, 1);
+                gs.flush_staged(1u, 4u, idx, 2.2, true, true, taken);
+                CHECK(taken.empty() && std::fabs(c2[0] - 7.f) < 0.01f && !gs.gc[1u].synced &&
+                      std::fabs(gs.gc[1u].pre_taken[0] - 10.f) < 0.01f);
+                // Stage part 1 AND a duplicate stale part 1 in the SAME batch -> reconciles once, no double-charge!
+                ColonyValues cv_p1 = make_cv(1u, 12.f, 3.f, 3.f);
+                gs.stage_part(1u, 4u, &cv_p1, 1);
+                gs.stage_part(1u, 4u, &cv_p1, 1);
+                gs.flush_staged(1u, 4u, idx, 2.3, true, true, taken);
+                CHECK(taken.size() == 1u && taken[0].id == 1u && std::fabs(taken[0].delta[0] - 10.f) < 0.01f &&
+                      std::fabs(c1[0] - 2.f) < 0.01f && gs.gc[1u].synced);
+                taken.clear();
+                // Second pickup after reconciliation (2 -> 0)
+                c1[0] = 0.f;
+                gs.check_index(1u, idx, 3.0, true, true, taken);
+                CHECK(taken.size() == 1u && taken[0].id == 1u && std::fabs(taken[0].delta[0] - 2.f) < 0.01f);
+                taken.clear();
+
+                // Missing baseline (host away): guest keeps 2 locally; when baseline arrives at t=20s, reconciles cleanly!
+                c1[0] = 12.f;
+                gs.fresh(5u, false, true);
+                gs.check_index(1u, idx, 4.0, true, true, taken);
+                c1[0] = 2.f;
+                gs.check_index(1u, idx, 4.5, true, true, taken);
+                CHECK(taken.empty() && std::fabs(c1[0] - 2.f) < 0.01f);
+                gs.stage_part(1u, 5u, &cv_p1, 1);
+                gs.flush_staged(1u, 5u, idx, 20.0, true, true, taken);
+                CHECK(taken.size() == 1u && std::fabs(taken[0].delta[0] - 10.f) < 0.01f &&
+                      std::fabs(c1[0] - 2.f) < 0.01f);
+                taken.clear();
+
+                // Reconnect without double-charging & staged batch invalidation on world change
+                gs.stage_part(1u, 5u, &cv_p1, 1);
+                gs.fresh(6u, false, true);
+                CHECK(gs.staged.empty());
+                gs.reset();
+                gs.fresh(5u, false, true);
+                gs.check_index(1u, idx, 25.0, true, true, taken);
+                gs.stage_part(1u, 5u, &cv_ref, 1);
+                gs.flush_staged(1u, 5u, idx, 25.1, true, true, taken);
+                CHECK(taken.empty() && std::fabs(c1[0] - 2.f) < 0.01f);
+            }
+
+            // 4. BUG-1039 preservation: Rivals -> Allies never subtracts prior-world cached 3.0 against new 0.5!
+            {
+                GuestSpiceState gs;
+                float c1[3] = {3.f, 3.f, 3.f};
+                std::vector<ColonyView> gcols = {make_col(1u, &c1[0], &c1[1], &c1[2])};
+                auto idx = build_idx(gcols);
+                std::vector<TakenMsg> taken;
+                gs.fresh(1u, false, true);
+                ColonyValues cv3{1u, 3, {3.f, 3.f, 3.f}};
+                gs.stage_part(1u, 1u, &cv3, 1);
+                gs.flush_staged(1u, 1u, idx, 0.0, true, true, taken);
+                gs.fresh(1u, true, true);
+                CHECK(gs.gc.empty());
+                c1[0] = c1[1] = c1[2] = 0.5f;
+                gs.fresh(1u, false, true);
+                gs.check_index(1u, idx, 5.0, true, true, taken);
+                CHECK(taken.empty());
+                ColonyValues cv45{1u, 3, {4.5f, 4.5f, 4.5f}};
+                gs.stage_part(1u, 1u, &cv45, 1);
+                gs.flush_staged(1u, 1u, idx, 5.5, true, true, taken);
+                CHECK(taken.empty() && std::fabs(c1[0] - 4.5f) < 0.01f && std::fabs(c1[1] - 4.5f) < 0.01f);
+            }
+
+            // 5. E4 wire-ordering & multi-colony batch convergence check across 0, 1, 200, 250, 1000 colonies
+            for (size_t n : std::vector<size_t>{0, 1, 200, 250, 1000}) {
+                std::vector<std::array<float, 3>> hs_vals(n, {3.f, 3.f, 3.f});
+                std::vector<std::array<float, 3>> gs_vals(n, {1.f, 1.f, 1.f});
+                std::vector<ColonyView> hcols, gcols;
+                // Insert host colonies in reverse ID order to prove ascending PlanetID wire order is preserved
+                for (size_t i = n; i > 0; i--)
+                    hcols.push_back(make_col((uint32_t)i, &hs_vals[i - 1][0], &hs_vals[i - 1][1], &hs_vals[i - 1][2]));
+                for (size_t i = 0; i < n; i++)
+                    gcols.push_back(make_col((uint32_t)(i + 1), &gs_vals[i][0], &gs_vals[i][1], &gs_vals[i][2]));
+                HostSpiceState hs;
+                GuestSpiceState gs;
+                std::vector<EmittedPart> parts;
+                hs.tick(0.0, 1u, 7u, hcols, {1u}, true, emit_collect(parts));
+                size_t expect_parts = n == 0 ? 1u : (n + kMaxColonies - 1) / kMaxColonies;
+                CHECK(parts.size() == expect_parts);
+                uint32_t prev_id = 0;
+                for (const auto& p : parts) {
+                    for (const auto& cv : p.items) {
+                        CHECK(cv.id > prev_id);
+                        prev_id = cv.id;
+                    }
+                }
+                gs.fresh(1u, false, true);
+                std::vector<TakenMsg> taken;
+                deliver_batch(gs, 7u, 1u, parts, gcols, 1.0, true, taken);
+                CHECK(taken.empty());
+                for (size_t i = 0; i < n; i++)
+                    CHECK(std::fabs(gs_vals[i][0] - 3.f) < 0.01f && std::fabs(gs_vals[i][2] - 3.f) < 0.01f);
+            }
+
+            // 6. E4 wire-byte equivalence: flat ColonyValues serialization matches wire::space_planets::Spice byte-for-byte
+            {
+                std::vector<ColonyValues> items(2);
+                items[0].id = 0x01000010u; items[0].count = 3; items[0].vals[0] = 12.f; items[0].vals[1] = 3.5f; items[0].vals[2] = 0.f;
+                items[1].id = 0x01000020u; items[1].count = 1; items[1].vals[0] = 7.25f;
+                net::Writer w_flat;
+                w_flat.u32(0x80000001u);
+                w_flat.u8((uint8_t)items.size());
+                for (const auto& cv : items) {
+                    w_flat.u32(cv.id);
+                    w_flat.u8(cv.count);
+                    for (uint8_t i = 0; i < cv.count; i++)
+                        w_flat.f32(cv.vals[i]);
+                }
+                wire::space_planets::Spice ref;
+                ref.pol = 0x80000001u;
+                ref.colonies.push_back({0x01000010u, {12.f, 3.5f, 0.f}});
+                ref.colonies.push_back({0x01000020u, {7.25f}});
+                net::Writer w_ref;
+                ref.write(w_ref);
+                CHECK(w_flat.data == w_ref.data);
+
+                wire::space_planets::Spice decoded;
+                net::Reader r(w_flat.data.data(), w_flat.data.size());
+                CHECK(decoded.read(r) && decoded.pol == ref.pol && decoded.colonies == ref.colonies);
+            }
+        }
+
+        // Pass 4 (SGA-01, SGA-02, SGA-06, SGA-07, SGA-11): Space mirror SaveGame/colonize & delegated Armada rules
+        {
+            using namespace spacerivals;
+
+            // SGA-01: Force reapply of landed mirror planet after SaveGame even if dropped from m.wanted while landed
+            CHECK(should_force_reapply_landed_mirror(true, 0x01000010u, false, true));
+            CHECK(!should_force_reapply_landed_mirror(false, 0x01000010u, false, true)); // not SaveGame reapply
+            CHECK(!should_force_reapply_landed_mirror(true, 0u, false, true));          // no landed planet recorded
+            CHECK(!should_force_reapply_landed_mirror(true, 0x01000010u, true, true));  // already in want
+            CHECK(!should_force_reapply_landed_mirror(true, 0x01000010u, false, false));// not in m.planets
+
+            // SGA-02: Refuse to unapply mirror m in colonize() while landed on ANY planet belonging to m
+            CHECK(should_wait_colonize_mirror_unapply(0, 0x01000001u, true));  // landed on planet A of mirror m
+            CHECK(!should_wait_colonize_mirror_unapply(0, 0x01000001u, false));// landed on unrelated planet
+            CHECK(!should_wait_colonize_mirror_unapply(1, 0x01000001u, true)); // in solar system, not landed
+            CHECK(!should_wait_colonize_mirror_unapply(2, 0x01000001u, true)); // in galaxy view
+            CHECK(!should_wait_colonize_mirror_unapply(0, 0u, true));          // no active planet record
+
+            // SGA-06: Strip live my_pol() colony nouns (NEVER player kUfoNoun) when saving landed on own_star mirror
+            constexpr uint32_t kMyPol = 0x80000001u;
+            constexpr uint32_t kMirPol = 0x80000099u;
+            // Normal save (not on own_star mirror): my_pol() nouns kept, mirror_pol() nouns stripped
+            CHECK(!should_strip_mirror_noun_pol(spacelogic::kCityNoun, kMyPol, kMyPol, false, false, spacelogic::kUfoNoun));
+            CHECK(!should_strip_mirror_noun_pol(spacelogic::kUfoNoun, kMyPol, kMyPol, false, false, spacelogic::kUfoNoun));
+            CHECK(should_strip_mirror_noun_pol(spacelogic::kCityNoun, kMirPol, kMyPol, true, false, spacelogic::kUfoNoun));
+            CHECK(should_strip_mirror_noun_pol(spacelogic::kUfoNoun, kMirPol, kMyPol, true, false, spacelogic::kUfoNoun));
+            // Own-star mirror save: my_pol() colony nouns ARE stripped, player kUfoNoun is NEVER stripped
+            CHECK(should_strip_mirror_noun_pol(spacelogic::kCivilizationNoun, kMyPol, kMyPol, false, true, spacelogic::kUfoNoun));
+            CHECK(should_strip_mirror_noun_pol(spacelogic::kCityNoun, kMyPol, kMyPol, false, true, spacelogic::kUfoNoun));
+            CHECK(should_strip_mirror_noun_pol(spacelogic::kBuildingNoun, kMyPol, kMyPol, false, true, spacelogic::kUfoNoun));
+            CHECK(should_strip_mirror_noun_pol(spacelogic::kTurretNoun, kMyPol, kMyPol, false, true, spacelogic::kUfoNoun));
+            CHECK(should_strip_mirror_noun_pol(spacelogic::kCitizenNoun, kMyPol, kMyPol, false, true, spacelogic::kUfoNoun));
+            CHECK(!should_strip_mirror_noun_pol(spacelogic::kUfoNoun, kMyPol, kMyPol, false, true, spacelogic::kUfoNoun));
+            // Unowned / sentinel pol never stripped even during own_star mirror save
+            CHECK(!should_strip_mirror_noun_pol(spacelogic::kOrnamentNoun, 0u, kMyPol, false, true, spacelogic::kUfoNoun));
+            CHECK(!should_strip_mirror_noun_pol(spacelogic::kOrnamentNoun, 0xFFFFFFFFu, kMyPol, false, true, spacelogic::kUfoNoun));
+
+            // SGA-11: Keep delegated Guest Armada raid alive on mirrored Host colony & never treat SetState(7) as a win
+            CHECK(should_keep_helper_raid_for_armada(0x01000055u, 0x01000055u, true));
+            CHECK(!should_keep_helper_raid_for_armada(0x01000055u, 0x01000055u, false));
+            CHECK(!should_keep_helper_raid_for_armada(0x01000055u, 0x01000066u, true));
+            CHECK(!should_keep_helper_raid_for_armada(0u, 0u, true));
+
+            // SetState(7) (aborted) ALWAYS returns 3 (cancel/retry), even when ships were seen & alive is empty!
+            CHECK(classify_guest_armada_outcome(7, true, true, 25.0, 40.0) == 3u);
+            CHECK(classify_guest_armada_outcome(7, false, true, 0.0, 2.0) == 3u);
+            CHECK(classify_guest_armada_outcome(5, true, true, 1.0, 10.0) == 1u);
+            CHECK(classify_guest_armada_outcome(6, true, true, 1.0, 10.0) == 2u);
+            CHECK(classify_guest_armada_outcome(0, false, true, 31.0, 31.0) == 3u);
+            CHECK(classify_guest_armada_outcome(0, true, true, 21.0, 25.0) == 1u);
+            CHECK(classify_guest_armada_outcome(0, true, false, 0.0, 15.0) == 0u);
+            CHECK(classify_guest_armada_outcome(0, false, true, 0.0, 10.0) == 0u);
         }
     }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);

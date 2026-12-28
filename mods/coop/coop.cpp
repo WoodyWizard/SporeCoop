@@ -513,14 +513,21 @@ static void host_save_tick()
         g_wstate.host_save = host_world::host_save_now(g_wstate.host_save, true, ls.mode, ls.world);
     }
 }
-bool guest_space_other()
+static host_world::SpaceWorldTracker g_space_world_tracker;
+LIFECYCLE_STATE("coop.space_world", lifecycle::kSession | lifecycle::kWorld, nullptr,
+                [] { g_space_world_tracker.reset(); },
+                []() -> size_t { return g_space_world_tracker.confirmed_other ? 1u : 0u; });
+
+static host_world::SpaceWorld guest_space_world_now()
 {
     bool guest = g_sess.role() == net::Role::Client && g_sess.connected();
     auto it = g_remotes.find(0);
     bool has = it != g_remotes.end() && !it->second.buf.empty();
-    return host_world::space_other(guest, g_mode, g_mode == modes::kSpace ? modes::current_world() : 0, has,
-                                   has ? it->second.buf.latest().mode : 0, host_save_known());
+    return g_space_world_tracker.step(guest, g_mode, g_mode == modes::kSpace ? modes::current_world() : 0, has,
+                                      has ? it->second.buf.latest().mode : 0, host_save_known());
 }
+
+bool guest_space_other() { return guest_space_world_now() == host_world::SpaceWorld::Other; }
 
 // BUG-1063: the player list's "other world" (co-op window rows, the status block) was !same_place(); in Space the place
 // is a star or planet (0 in the galaxy view), so every partner at another star, and all of them while the own ship was
@@ -554,14 +561,8 @@ static double g_host_left_since = -1;
 } // namespace coop_core (own_world is called from the other modules)
 namespace own_world {
 bool elsewhere() { return guest_elsewhere(); }
-bool space_other()
-{
-    bool guest = g_sess.role() == net::Role::Client && g_sess.connected();
-    auto it = g_remotes.find(0);
-    bool has = it != g_remotes.end() && !it->second.buf.empty();
-    return host_world::space_other(guest, g_mode, g_mode == modes::kSpace ? modes::current_world() : 0, has,
-                                   has ? it->second.buf.latest().mode : 0, host_save_known());
-}
+bool space_other() { return guest_space_other(); }
+host_world::SpaceWorld space_world() { return guest_space_world_now(); }
 bool host_left()
 {
     bool guest = g_sess.role() == net::Role::Client && g_sess.connected();

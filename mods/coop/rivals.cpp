@@ -22,6 +22,7 @@
 #include "settings.h"
 #include "space_ext.h"
 #include "space_rivalry.h"
+#include "space_rivals_logic.h"
 #include "store.h"
 #include "wire/rivals.h"
 #include "wire/rivals_faction.h"
@@ -1758,8 +1759,9 @@ void on_stage_change(uint32_t from_mode, uint32_t to_mode)
         std::string cur_store_world = store::world() ? store::world()->world : std::string();
         bool same_store_world =
             !cur_store_world.empty() && !g_race_store_world.empty() && cur_store_world == g_race_store_world;
-        // BUG-1694: Spore returns from editors via kEdit -> kLoad -> Stage; treat kLoad into the same store world as non-reset.
+        // BUG-1694 / SGA-03: Spore returns from editors/GA via kEdit/kScenario -> kLoad -> Stage; treat same-world return as non-reset.
         bool from_editor_or_load = (from_mode == modes::kEditor || from_mode == modes::kEdit ||
+                                    from_mode == modes::kScenario ||
                                     (from_mode == modes::kLoad && (same_store_world || cur_world == g_race_world)));
         bool world_changed = !from_editor_or_load && cur_world != 0 && g_race_world != 0 && cur_world != g_race_world;
         if (world_changed) {
@@ -1793,9 +1795,11 @@ void on_stage_change(uint32_t from_mode, uint32_t to_mode)
             sync_space_rivalry();
         else
             spaceext::set_rivals(false); // BUG-1680: clear sticky Space Rivals flag outside Space
-    } else if (to_mode != modes::kEditor && to_mode != modes::kEdit && to_mode != modes::kLoad) {
+    } else if (!spacerivals::mode_preserves_rivals_stage(to_mode, g_last_active_stage, spaceext::space_open())) {
         g_last_active_stage = Stage::None;
         spaceext::set_rivals(false); // BUG-1680: clear sticky Space Rivals flag on menu/exit
+    } else if (to_mode == modes::kScenario && spaceext::space_open()) {
+        g_last_active_stage = Stage::Space;
     }
 }
 
@@ -1805,16 +1809,7 @@ Stage current_stage()
 {
     if (!C.mode)
         return Stage::None;
-    uint32_t m = C.mode();
-    Stage s = stage_from_mode(m);
-    if (valid_stage(s)) {
-        g_last_active_stage = s;
-        return s;
-    }
-    if (m == modes::kEditor || m == modes::kEdit || m == modes::kLoad)
-        return g_last_active_stage;
-    g_last_active_stage = Stage::None;
-    return Stage::None;
+    return spacerivals::resolve_rivals_stage(C.mode(), g_last_active_stage, spaceext::space_open());
 }
 bool stage_is_rivals(Stage s)
 {

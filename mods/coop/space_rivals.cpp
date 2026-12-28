@@ -2166,6 +2166,9 @@ static void drain_pending_colony_losses_task(void*)
     g_colony_loss_pending = false;
     if (!active() || !spaceext::in_space() || g_pending_colony_losses.empty())
         return;
+    // Pass 4 (SGA-10): Never strip colonies from a Guest's personal solo Space save.
+    if (!allow_rivals_world_mutation(spaceext::is_host(), own_world::space_other()))
+        return;
     void* emp = player_empire();
     if (!emp)
         return;
@@ -2582,6 +2585,9 @@ static void drain_away_ops_task(void*)
     g_away_ops_pending = false;
     if (!spaceext::in_space())
         return;
+    // Pass 4 (SGA-10): Never drain Sporebucks or shift NPC relations on a Guest's personal solo Space save.
+    if (!allow_rivals_world_mutation(spaceext::is_host(), own_world::space_other()))
+        return;
     void* emp = player_empire();
     if (!readable(emp, 0xD4))
         return;
@@ -2817,6 +2823,9 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
         if (!r.ok())
             return;
         if ((op == NPCREL_TURN_AGAINST || op == NPCREL_SMOOTH_OVER) && from == 0 && !spaceext::is_host()) {
+            // Pass 4 (SGA-10): Ignore Host NPC relation shifts while Guest is on a personal solo Space save.
+            if (!allow_rivals_world_mutation(false, own_world::space_other()))
+                return;
             bool hostile = (op == NPCREL_TURN_AGAINST);
             if (g_queued_npc_shifts.size() < 64)
                 g_queued_npc_shifts.push_back({npc_pol, actor, hostile, txt, spaceext::world_epoch()});
@@ -2932,6 +2941,9 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
         if (!r.ok())
             return;
         if (op == OP_CHARGE_MONEY && from == 0 && !spaceext::is_host()) {
+            // Pass 4 (SGA-10): Ignore Host money charges while Guest is on a personal solo Space save.
+            if (!allow_rivals_world_mutation(false, own_world::space_other()))
+                return;
             int32_t price = read_i32(r);
             if (!r.ok() || price <= 0)
                 return;
@@ -3051,7 +3063,8 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
                     return;
                 }
                 relay_war_colony_capture(star_id, planet_id, loser_id, winner_id);
-            } else if (from == 0 && loser_id == spaceext::my_id()) {
+            } else if (from == 0 && loser_id == spaceext::my_id() &&
+                       allow_rivals_world_mutation(false, own_world::space_other())) {
                 queue_lost_colony(star_id, planet_id, winner_id);
             }
         } else if (op == OP_INF_DEBT && spaceext::is_host() && rivals::valid_player(from) && from > 0) {
@@ -3344,8 +3357,17 @@ static void tick(double now)
 {
     if (!g_space_rivals_fix || !spaceext::connected())
         return;
-    if (spaceext::is_host())
+    if (spaceext::is_host()) {
         disk_load_if_opened();
+    } else if (g_emig_store_serial != 0) {
+        // Machine previously hosted a Space world and joined a new session as Guest: drop cached Host store state.
+        g_emig_store.by_key.clear();
+        g_emig_store_world.clear();
+        g_emig_store_serial = 0;
+        g_chronicle_tracker.reset();
+        g_finale.reset();
+        g_finale_summary.clear();
+    }
 
     // Deliver pending Civ -> Space draft payouts in BOTH Space Rivals and Space Together.
     // BUG-1625: wait until rivalry::budget_known() on Space Rivals guest so K_SET initial budget sync never wipes it.
@@ -3457,8 +3479,10 @@ static void tick(double now)
         }
     }
 
-    // BUG-1681 / GD-23: drain queued Space Rivals money charges, unpaid Influence debt, and NPC shifts outside Present.
-    if (!g_away_ops_pending && player_empire()) {
+    // BUG-1681 / GD-23 / Pass 4 (SGA-10): drain queued Space Rivals money charges, unpaid Influence debt,
+    // and NPC shifts outside Present (never on a Guest's personal solo Space save).
+    if (!g_away_ops_pending && player_empire() &&
+        allow_rivals_world_mutation(spaceext::is_host(), own_world::space_other())) {
         bool guest_money_work = !spaceext::is_host() &&
                                 (g_queued_charge_money > 0 ||
                                  (g_inf_money_debt > 0 && readable(player_empire(), 0xD4) &&
@@ -3469,9 +3493,10 @@ static void tick(double now)
         }
     }
 
-    // GD-22 + Pass 3 (SGA-03): drain queued off-planet War colony losses only when at least one
-    // queued loss is on a star != currently landed planet's star (no 60 Hz spin while landed).
-    if (!g_pending_colony_losses.empty() && !g_colony_loss_pending && player_empire()) {
+    // GD-22 + Pass 3 (SGA-03) + Pass 4 (SGA-10): drain queued off-planet War colony losses only when at least one
+    // queued loss is on a star != currently landed planet's star (never on a Guest's personal solo Space save).
+    if (!g_pending_colony_losses.empty() && !g_colony_loss_pending && player_empire() &&
+        allow_rivals_world_mutation(spaceext::is_host(), own_world::space_other())) {
         uint32_t landed_st = (context() == 0) ? (active_planet_id() & 0xFFFFFFu) : 0u;
         std::vector<uint32_t> pending_stars;
         pending_stars.reserve(g_pending_colony_losses.size());
@@ -3606,6 +3631,8 @@ static void reset_world_state(const lifecycle::Ctx* ctx = nullptr)
             g_pending_colony_losses.clear();
             g_colony_loss_pending = false;
             g_chronicle_tracker.reset();
+            g_finale.reset();
+            g_finale_summary.clear();
             g_inf_earn_peer_cd.clear();
             g_inf_earn_peer_last.clear();
             g_seen_allied_npcs.clear();
@@ -3659,7 +3686,16 @@ static void on_session_end()
     g_guest_inf_debt.clear();
     g_pending_colony_losses.clear();
     g_colony_loss_pending = false;
-    g_chronicle_tracker.reset();
+    // Pass 4 (SGA-08): Preserve persisted g_finale and g_chronicle_tracker dedup sets across on_session_end()
+    // alongside g_emig_store whenever Host has an active store serial so a post-disconnect Spore Save
+    // (disk_save) writes the full v2 record instead of overwriting finale/chronicle state with zeros.
+    if (should_preserve_rivals_store_on_session_end(g_emig_store_serial)) {
+        g_chronicle_tracker.clear_baselines();
+    } else {
+        g_chronicle_tracker.reset();
+        g_finale.reset();
+        g_finale_summary.clear();
+    }
     g_seen_allied_npcs.clear();
     g_allied_npcs_seeded = false;
     g_guest_npc_rels.clear();
@@ -3674,8 +3710,6 @@ static void on_session_end()
     g_last_trickle = 0.0;
     g_core_star_id = 0;
     g_core_scan_next = 0.0;
-    g_finale.reset();
-    g_finale_summary.clear();
     g_recent_star_owners.clear();
     reset_world_state();
 }
