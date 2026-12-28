@@ -255,6 +255,22 @@ inline int uncredit_goal_steps(int32_t have, uint32_t target)
     return have > (int32_t)target ? std::min(have - (int32_t)target, 16) : 0;
 }
 
+// A local pickup or drop already changed native progress. Pending targets
+// from before that change must now converge to the journal in either direction.
+inline void retarget_bring_jobs(auto& queue, uint32_t run_id, const wire::adventure::GoalData& goal)
+{
+    if (goal.kind != kGoalKindBring)
+        return;
+    for (auto& job : queue) {
+        using Kind = decltype(job.kind);
+        if (job.run_id == run_id && job.goal.kind == goal.kind && job.goal.act == goal.act && job.goal.slot == goal.slot &&
+            (job.kind == Kind::CreditGoal || job.kind == Kind::UncreditGoal || job.kind == Kind::RestoreGoal)) {
+            job.goal.count = goal.count;
+            job.kind = Kind::RestoreGoal;
+        }
+    }
+}
+
 // Keep unfinished 16-step batches ahead of later deltas. Only a restore may add credits.
 inline bool drain_goal_job(auto& queue, auto& job, bool restore, uint32_t before, auto apply)
 {

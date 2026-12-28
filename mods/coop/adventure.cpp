@@ -2136,6 +2136,7 @@ static void SK_THISCALL h_CreditGoal(void* play, void* goal, void* spatial1, voi
                                         ? g_host_journal.commit_goal_delta(gd, after - before)
                                         : g_host_journal.commit_goal(gd);
             if (e) {
+                retarget_bring_jobs(g_adv_jobs, g_host_journal.run_id, e->goal);
                 g_goals_sent++;
                 send_journal_entry(0, *e, true);
                 H->log(M, SK_INFO, "adventure: leader committed goal seq=%u act=%u slot=%u kind=%u count=%u/%u",
@@ -2233,6 +2234,7 @@ static void SK_THISCALL h_UncreditGoal(void* play, void* goal, void* spatial)
         int32_t after = skg::field<int32_t>(goal, 0x04);
         if (after < before) {
             if (const JournalEntry* e = g_host_journal.commit_goal_delta(gd, after - before)) {
+                retarget_bring_jobs(g_adv_jobs, g_host_journal.run_id, e->goal);
                 g_uncredits_sent++;
                 send_journal_entry(0, *e, true);
                 H->log(M, SK_INFO, "adventure: leader uncredited goal seq=%u act=%u slot=%u count=%u",

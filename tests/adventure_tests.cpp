@@ -2602,6 +2602,69 @@ static void test_large_bring_departure()
     }
 }
 
+static void test_bring_local_delta_between_ticks()
+{
+    using namespace adventure;
+    using wire::adventure::GoalData;
+    enum class Kind { CreditGoal, UncreditGoal, RestoreGoal };
+    struct Job {
+        Kind kind;
+        uint32_t run_id;
+        GoalData goal;
+    };
+    for (int delta : {1, -1}) {
+        HostJournal host;
+        host.start_run({{11, 22, 33}}, 72, 1);
+        const GoalData goal{1, 0, kGoalKindBring, 12, 0, 20, 0, 18};
+        uint32_t native = goal.count;
+        host.seed_goal_count(1, 0, native);
+        Kind6HoldTracker holds;
+        holds.add_hold(1, 0, 0, 20);
+        for (int i = 0; i < 17; ++i)
+            holds.add_hold(1, 0, 1, 20);
+        std::deque<Job> jobs;
+        CHECK(should_hold_adv_jobs_queue(4, true));
+        for (const auto& drop : holds.clear_peer(1)) {
+            const auto* e = host.commit_departure(drop, goal, 4, true);
+            CHECK(e && e->goal.count == 1);
+            if (e)
+                jobs.push_back({Kind::UncreditGoal, host.run_id, e->goal});
+        }
+        holds.add_hold(1, 0, 2, 20);
+        const auto* remote = host.commit_goal_delta(goal, 1);
+        CHECK(remote && remote->goal.count == 2);
+        if (remote)
+            jobs.push_back({Kind::CreditGoal, host.run_id, remote->goal});
+        auto tick = [&] {
+            while (!jobs.empty()) {
+                auto job = jobs.front();
+                jobs.pop_front();
+                if (job.kind == Kind::CreditGoal)
+                    native += credit_goal_steps(0, native, job.goal.count);
+                else if (drain_goal_job(jobs, job, job.kind == Kind::RestoreGoal, native, [&](bool credit) {
+                    if (credit)
+                        native += credit_goal_steps(0, native, job.goal.count);
+                    else
+                        native -= uncredit_goal_steps(native, job.goal.count);
+                    return native;
+                }))
+                    return;
+            }
+        };
+        tick();
+        CHECK(native == 2 && jobs.size() == 2 && jobs.front().goal.count == 1);
+        native += delta;
+        const auto* local = host.commit_goal_delta(goal, delta);
+        CHECK(local && local->goal.count == native);
+        if (local)
+            retarget_bring_jobs(jobs, host.run_id, local->goal);
+        tick();
+        const auto journal = host.goal_counts.at(HostJournal::goal_key(1, 0));
+        printf("Bring 18/20 -17 +1 local %+d: native=%u journal=%u pending=%zu\n", delta, native, journal, jobs.size());
+        CHECK(native == journal && journal == (delta > 0 ? 3u : 1u) && jobs.empty());
+    }
+}
+
 static void test_bring_leader_handoff()
 {
     using namespace adventure;
@@ -3040,6 +3103,7 @@ int main()
 {
     test_paused_bring_handoff();
     test_large_bring_departure();
+    test_bring_local_delta_between_ticks();
     test_bring_leader_handoff();
     test_saturated_bring_handoff();
     test_bring_welcome_own_holds();
