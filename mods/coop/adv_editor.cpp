@@ -2389,12 +2389,18 @@ static bool host_commit_and_broadcast(uint8_t actor, uint32_t client_op_id, cons
     return true;
 }
 
+static void notify_undo_blocked()
+{
+    throttled_feed(i18n::tr(
+        "Undo blocked: a teammate committed newer changes (undoing locally would overwrite their work)"));
+}
+
 // Queue the intent only. Keep both history stacks and the draft untouched
 // until the native loader is ready and the resource generation still matches.
 static bool queue_deleted_act_restore()
 {
     if (!g_host.can_restore_act(g_host.state.session_id, g_host.state.rev)) {
-        throttled_feed(i18n::tr("Undo blocked: a teammate committed newer changes"));
+        notify_undo_blocked();
         return false;
     }
     NativeJob job;
@@ -2409,7 +2415,7 @@ static void restore_deleted_act_now(const NativeJob& job)
 {
     if (!is_ed_leader() || !g_host.can_restore_act(job.session_id, job.base_rev) || is_native_history_open() ||
         g_undo_router.peek_undo(g_host.undo_depth(my_id()), true) != UndoRoute::Synced) {
-        throttled_feed(i18n::tr("Undo blocked: a teammate committed newer changes"));
+        notify_undo_blocked();
         return;
     }
     wire::adv_editor::OpData undo;
@@ -3421,8 +3427,7 @@ static void SK_THISCALL h_Undo(void* hist)
         // BUG-1816 (GD-50): Refuse stale native Ctrl+Z that would silently overwrite newer teammate commits.
         if (g_undo_router.is_native_undo_blocked()) {
             g_undo_router.discard_blocked_native_undo();
-            throttled_feed(i18n::tr(
-                "Undo blocked: a teammate committed newer changes (undoing locally would overwrite their work)"));
+            notify_undo_blocked();
             return;
         }
         g_undo_router.consume_undo(UndoRoute::Native);
