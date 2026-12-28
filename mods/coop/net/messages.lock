@@ -10,7 +10,7 @@ tribe 1 3 121d077db7f26ff8
 civ 1 4 e803fd08f81279f4
 space 1 14 1a6d919e4e64bccf
 shared 1 0 2063c751b801a9ef
-creations 1 3 6305d0f877c45eb9
+creations 1 3 c7e854b16e4090bf
 # rebased space: C6 (BUG-1133): the Space wire structs join the lock; golden bytes identical (tests/wire_tests.cpp)
 # rebased shared: C6 (BUG-1133): the shared resource wire struct joins the lock; golden bytes identical (tests/wire_tests.cpp)
 # rebased creations: feat/w54-shims: species_line_core.h gets the Cell / Creature rule creation_counts (no wire change, golden bytes of tests/species_tests.cpp identical); MSG_CREATION kind 9 of WP-C2 (never released) removed: the designs ride MSG_SPECIES_LINE; still 1.1, unreleased
@@ -63,3 +63,4 @@ creations 1 3 6305d0f877c45eb9
 # rebased session: Name the existing negotiated sequence bit 128, unchanged HELLO and WELCOME layout
 # rebased creations: Retain peer Have metadata and refresh relay timeouts without changing library codecs
 # rebased creature: Track existing DNA cause values in the wire hash, no encoding change
+# rebased creations: Only host-side PNG queue scheduling moved into library_core.h. List and PNG codecs unchanged, all 157 golden vectors pass.
