@@ -3507,15 +3507,33 @@ static void refresh_rivals()
             static_assert(history::kPhilosophyCount + 1 <= kRivalsRows);
             rows.clear();
             rows.push_back({T("Choose once. This cannot be undone."), T("< Back"), [] { D.path_picker = {}; }, kGold});
-            uint32_t card = 0;
-            for (int i = 0; i < (target == history::kSpace ? history::kPhilosophyCount : 3); ++i) {
-                card = target == history::kSpace ? history::kPhilosophies[i].space_card
-                                                : history::next_stage_card(target, card);
-                rows.push_back({T(history::card_label(target, card, false), history::card_label(target, card, true)),
-                                T("Choose"), [target, card] {
-                                    if (g_rivals_page && history::can_pick_ui())
-                                        D.path_picker.click(target, card, history::pick_cards);
-                                }, kWhite});
+            if (target == history::kSpace) {
+                for (const auto& choice : history::guest_philosophies()) {
+                    std::string path;
+                    for (int st = 0; st < 4; ++st) {
+                        if (st)
+                            path += " / ";
+                        path += T(history::card_label(st, choice.cards[st], false),
+                                  history::card_label(st, choice.cards[st], true));
+                    }
+                    rows.push_back({T(history::card_label(target, choice.space_card, false),
+                                      history::card_label(target, choice.space_card, true)),
+                                    T("Choose"), [choice] {
+                                        if (g_rivals_page && history::can_pick_ui())
+                                            D.path_picker.click(history::kSpace, choice.space_card, history::pick_cards,
+                                                                choice.cards.data());
+                                    }, kWhite, path});
+                }
+            } else {
+                uint32_t card = 0;
+                for (int i = 0; i < 3; ++i) {
+                    card = history::next_stage_card(target, card);
+                    rows.push_back({T(history::card_label(target, card, false), history::card_label(target, card, true)),
+                                    T("Choose"), [target, card] {
+                                        if (g_rivals_page && history::can_pick_ui())
+                                            D.path_picker.click(target, card, history::pick_cards);
+                                    }, kWhite});
+                }
             }
         } else if (cur_st > history::kCell) {
             D.path_picker = {};

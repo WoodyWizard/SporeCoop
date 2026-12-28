@@ -16,6 +16,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 #include "net/buffer.h"
 #include "net/session.h"
@@ -55,6 +56,8 @@ bool midgame_pick_enabled();
 bool can_pick_ui();
 bool stage_pick_locked(int stage);
 uint32_t guest_card(int stage);
+struct PhilosophyChoice;
+std::vector<PhilosophyChoice> guest_philosophies();
 bool pick_cards(const uint32_t cards[4]);
 bool pick_philosophy(const std::string& name);
 

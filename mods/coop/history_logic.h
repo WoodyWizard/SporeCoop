@@ -21,6 +21,8 @@
 // Portable (no Windows, no game): tests/validate_tests.cpp test_history.
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
@@ -272,13 +274,69 @@ inline bool valid_card(int stage, uint32_t v)
             return true;
     return false;
 }
+struct PhilosophyChoice {
+    std::array<uint32_t, 4> cards{};
+    uint32_t space_card = 0;
+};
+
+using SpaceLookup = uint32_t (*)(const uint32_t*);
+
+// Evaluate the same four cards that the host will retain. If no preset keeps
+// its name, offer the actual merged paths under their retail archetypes.
+inline std::vector<PhilosophyChoice> philosophy_choices(const uint32_t current[4], unsigned locked, SpaceLookup lookup)
+{
+    std::vector<PhilosophyChoice> matching, fallback;
+    if ((locked & 15) == 15)
+        return {};
+    for (const auto& preset : kPhilosophies) {
+        PhilosophyChoice choice;
+        for (int i = 0; i < 4; ++i)
+            choice.cards[i] = (locked & (1u << i)) ? current[i] : preset.cards[i];
+        // A mixed zero request means "leave unchanged", not "clear this card".
+        if (preset.space_card == kSpaceWanderer && choice.cards != std::array<uint32_t, 4>{})
+            continue;
+        choice.space_card = lookup(choice.cards.data());
+        if (!valid_card(kSpace, choice.space_card))
+            continue;
+        if (choice.space_card == preset.space_card)
+            matching.push_back(choice);
+        else if (std::none_of(fallback.begin(), fallback.end(), [&](const auto& c) { return c.cards == choice.cards; }))
+            fallback.push_back(choice);
+    }
+    return matching.empty() ? fallback : matching;
+}
+
+// A complete path advertises its own archetype. Reject a stale selection
+// before spending any locks. Partial stage picks carry no philosophy claim.
+inline bool compatible_philosophy(const uint32_t picked[4], const uint32_t current[4], unsigned locked,
+                                  SpaceLookup lookup)
+{
+    uint32_t merged[4];
+    int filled = 0;
+    for (int i = 0; i < 4; ++i) {
+        filled += picked[i] != 0;
+        merged[i] = (locked & (1u << i)) ? current[i] : picked[i];
+    }
+    if (filled && filled != 4)
+        return true;
+    if (!lookup) {
+        // Without the retail lookup, only promise a known preset for its exact path.
+        for (const auto& preset : kPhilosophies)
+            if (std::equal(picked, picked + 4, preset.cards))
+                return std::equal(merged, merged + 4, picked);
+        return true; // custom cards, no advertised preset
+    }
+    const auto requested = lookup(picked);
+    return valid_card(kSpace, requested) && lookup(merged) == requested;
+}
+
 // A zero UI choice opens the list. Only an explicit, valid selection may send a one-time pick.
 // Wanderer is represented by a nonzero Space card here, and by four zero cards on the wire.
 struct StartingPathPicker {
     int stage = -1;
 
     template <class Send>
-    void click(int target, uint32_t choice, Send send)
+    void click(int target, uint32_t choice, Send send, const uint32_t* preview = nullptr)
     {
         if (!choice) {
             stage = target;
@@ -289,7 +347,7 @@ struct StartingPathPicker {
         stage = -1;
         if (target == kSpace) {
             if (const auto* p = find_philosophy_by_card(choice))
-                send(p->cards);
+                send(preview ? preview : p->cards);
         } else {
             uint32_t cards[4] = {};
             cards[target] = choice;
@@ -526,7 +584,7 @@ inline bool stage_pickable(const Record& r, const uint32_t host_cards[kStages], 
 // - Clears r.cards[kSpace] whenever any prior card (0..3) changed and Space is active, so host recomputes Space.
 // Returns the bitmask of changed stages (0..4). Optional `*accepted` reports whether at least one stage was eligible.
 inline unsigned apply_midgame_pick(Record& r, const uint32_t host_cards[kStages], const uint32_t picked[4],
-                                   int current_stage = -1, bool* accepted = nullptr)
+                                   int current_stage = -1, bool* accepted = nullptr, SpaceLookup lookup = nullptr)
 {
     if (accepted)
         *accepted = false;
@@ -539,6 +597,14 @@ inline unsigned apply_midgame_pick(Record& r, const uint32_t host_cards[kStages]
         }
     }
     const bool space_done = valid_card(kSpace, host_cards[kSpace]) || current_stage == kSpace;
+    if (space_done) {
+        unsigned locked = 0;
+        for (int i = 0; i < 4; ++i)
+            if (!stage_pickable(r, host_cards, i, current_stage))
+                locked |= 1u << i;
+        if (!compatible_philosophy(picked, r.cards, locked, lookup))
+            return 0;
+    }
     unsigned changed = 0;
     if (all_zero) {
         if (!space_done)

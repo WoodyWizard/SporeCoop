@@ -285,6 +285,64 @@ static void test_starting_path_picker()
     CHECK(sent == 3 && picked[kCiv] == kCivEconomic && picked[kTribe] == kTribeIndustrious);
 }
 
+// Retail SpaceArchetype_FromTraits rows 0x13F4084 and 0x13F40A4.
+static uint32_t retail_example(const uint32_t* cards)
+{
+    if (cards[kCell] == kCellHerbivore && cards[kTribe] == kTribeIndustrious && cards[kCiv] == kCivEconomic) {
+        if (cards[kCreature] == kCreatureSocial)
+            return kSpaceDiplomat;
+        if (cards[kCreature] == kCreatureAggressive)
+            return kSpaceBard;
+    }
+    for (auto& p : kPhilosophies)
+        if (std::memcmp(cards, p.cards, sizeof p.cards) == 0)
+            return p.space_card;
+    return 0;
+}
+
+static void test_locked_philosophy()
+{
+    const uint32_t host[kStages] = {0, 0, 0, 0, kSpaceWanderer};
+    Record locked = seed(host, 0, 0);
+    const uint32_t herb[4] = {kCellHerbivore};
+    CHECK(apply_midgame_pick(locked, host, herb, kSpace) != 0 && locked.picked_mask == 1);
+    const auto choices = philosophy_choices(locked.cards, locked.picked_mask, retail_example);
+    CHECK(philosophy_choices(host, 0, retail_example).size() == kPhilosophyCount);
+    CHECK(!choices.empty() && philosophy_choices(host, 15, retail_example).empty());
+    for (const auto& choice : choices) {
+        CHECK(choice.space_card != kSpaceBard && choice.space_card != kSpaceScientist);
+        Record r = locked;
+        StartingPathPicker picker{kSpace};
+        bool accepted = false;
+        picker.click(kSpace, choice.space_card, [&](const uint32_t* cards) {
+            apply_midgame_pick(r, host, cards, kSpace, &accepted, retail_example);
+        }, choice.cards.data());
+        CHECK(accepted && r.picked_mask == 15 && r.cards[kCell] == kCellHerbivore);
+        CHECK(retail_example(r.cards) == choice.space_card);
+    }
+    // No matching preset. Only the merged card set may be offered and sent.
+    const uint32_t fixed[] = {kCellHerbivore, kCreatureAggressive, kTribeIndustrious, 0};
+    auto fallback = philosophy_choices(fixed, 7, [](const uint32_t* c) -> uint32_t {
+        return c[kCiv] == kCivMilitary ? kSpaceBard : 0;
+    });
+    CHECK(fallback.size() == 1 && fallback.front().space_card == kSpaceBard &&
+          fallback.front().cards[kCell] == kCellHerbivore && fallback.front().cards[kCiv] == kCivMilitary);
+    for (auto requested : {kSpaceBard, kSpaceScientist}) {
+        Record r = locked;
+        bool accepted = false;
+        StartingPathPicker picker;
+        picker.stage = kSpace;
+        picker.click(kSpace, requested, [&](const uint32_t* cards) {
+            apply_midgame_pick(r, host, cards, kSpace, &accepted, retail_example);
+        });
+        CHECK(!accepted && r == locked);
+        CHECK(r.picked_mask == 1);
+        const auto* preset = find_philosophy_by_card(requested);
+        CHECK(!apply_midgame_pick(r, host, preset->cards, kSpace, &accepted) && !accepted);
+        CHECK(!compatible_philosophy(preset->cards, locked.cards, 1, retail_example));
+    }
+}
+
 static void test_midgame_philosophy_presets()
 {
     printf("midgame_pick: all 10 philosophy presets, parsers, labels, and card cycler\n");
@@ -627,6 +685,7 @@ int main()
     test_record_tallies_and_update();
     test_codec_and_store_compat();
     test_starting_path_picker();
+    test_locked_philosophy();
     test_midgame_philosophy_presets();
     test_midgame_pick_rules_and_update();
     test_midgame_persistence_and_wire();

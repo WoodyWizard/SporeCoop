@@ -688,6 +688,18 @@ static uint32_t space_card_for(const uint32_t* c)
     return valid_card(kSpace, v) ? v : 0;
 }
 
+// The spare low bits report earned locks not otherwise visible in K_RECORD.
+// Creature progress already travels with the record. Keep picked bits separate.
+static constexpr uint8_t kEarnedFlags[4] = {2, 0, 4, 8};
+static uint8_t record_flags(const Record& r)
+{
+    uint8_t flags = wire::history::kFlagOwn | ((r.picked_mask & 0x0Fu) << 4);
+    for (int i = 0; i < 4; ++i)
+        if (has_own_stage(r, i))
+            flags |= kEarnedFlags[i];
+    return flags;
+}
+
 static void send_record(uint8_t to, const wire::history::Record& rec, double now)
 {
     net::Writer w;
@@ -761,7 +773,7 @@ static void host_tick(double now)
             LOG("history: %s's cards now %08X %08X %08X %08X %08X (changed %X)", pl.name.c_str(), r->cards[0], r->cards[1],
                 r->cards[2], r->cards[3], r->cards[4], ch);
         wire::history::Record rec;
-        rec.flags = (uint8_t)(wire::history::kFlagOwn | ((r->picked_mask & 0x0Fu) << 4));
+        rec.flags = record_flags(*r);
         memcpy(rec.cards, r->cards, sizeof rec.cards);
         rec.social = r->social;
         rec.combat = r->combat;
@@ -806,7 +818,7 @@ bool stage_pick_locked(int stage)
     const int cur = stage_index_of(game::mode_id());
     if (cur <= stage)
         return true;
-    if ((g_guest_picked_mask & (1u << stage)) != 0)
+    if ((g_guest_picked_mask & (1u << stage)) || (g_have && (g_mine.flags & kEarnedFlags[stage])))
         return true;
     if (stage == kCell && g_cell_sent != 0)
         return true;
@@ -842,6 +854,20 @@ uint32_t guest_card(int stage)
     return 0;
 }
 
+static unsigned guest_locked_stages()
+{
+    unsigned mask = 0;
+    for (int i = 0; i < 4; ++i)
+        if (stage_pick_locked(i))
+            mask |= 1u << i;
+    return mask;
+}
+
+std::vector<PhilosophyChoice> guest_philosophies()
+{
+    return philosophy_choices(g_mine.cards, guest_locked_stages(), space_card_for);
+}
+
 bool pick_cards(const uint32_t cards[4])
 {
     if (!g_midgame_pick_fix || !is_guest() || !own_on() || !host_reads_history() || !cards)
@@ -872,7 +898,8 @@ bool pick_cards(const uint32_t cards[4])
             if (cards[i] != 0 && i < cur && !stage_pick_locked(i))
                 any_unlocked = true;
     }
-    if (!any_unlocked)
+    if (!any_unlocked || (cur == kSpace &&
+        !compatible_philosophy(cards, g_mine.cards, guest_locked_stages(), space_card_for)))
         return false;
     net::Writer w;
     w.u8(wire::history::K_PICK);
@@ -1136,7 +1163,7 @@ void on_message(uint8_t from, net::Reader& r)
                 return;
         bool was = g_have && (g_mine.flags & wire::history::kFlagOwn);
         g_mine = v;
-        g_guest_picked_mask |= (uint8_t)((v.flags >> 4) & 0x0Fu);
+        g_guest_picked_mask = (uint8_t)((v.flags >> 4) & 0x0Fu);
         g_have = true;
         g_rx++;
         g_guest_next = 0;
@@ -1189,8 +1216,10 @@ void on_message(uint8_t from, net::Reader& r)
             memcpy(host, g_last_host_cards, sizeof host);
         const int cur_st = stage_index_of(eff_m);
         bool accepted = false;
-        unsigned ch = apply_midgame_pick(*x, host, pk.cards, cur_st, &accepted);
+        unsigned ch = apply_midgame_pick(*x, host, pk.cards, cur_st, &accepted, space_card_for);
         if (!accepted) {
+            g_sent.erase(from); // resend authoritative locks after a stale preview
+            g_host_next = 0;
             LOG("history: rejected mid-game path pick from %s (stage=%d cards=%08X %08X %08X %08X)",
                 S->name_of(from).c_str(), cur_st, pk.cards[0], pk.cards[1], pk.cards[2], pk.cards[3]);
             return;
@@ -1210,7 +1239,7 @@ void on_message(uint8_t from, net::Reader& r)
             civ_rivals::on_tribe_card_picked(from, x->cards[kTribe]);
         if (peer_reads_history(from)) {
             wire::history::Record rec;
-            rec.flags = (uint8_t)(wire::history::kFlagOwn | ((x->picked_mask & 0x0Fu) << 4));
+            rec.flags = record_flags(*x);
             memcpy(rec.cards, x->cards, sizeof rec.cards);
             rec.social = x->social;
             rec.combat = x->combat;
