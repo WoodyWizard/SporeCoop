@@ -21,6 +21,28 @@ static int g_pass = 0, g_fail = 0;
         }                                                          \
     } while (0)
 
+static void test_carryover_receipt()
+{
+    using namespace cell_rivals_logic;
+    CellCarryoverLedger ledger;
+    ledger.record_host(1u << 2, 70);
+    ledger.record_guest("guest", 1u << 3, 20);
+    auto receipt = [&](uint8_t pid, const char* key, int32_t delta) {
+        net::Writer w;
+        write_cell_carryover_ack(w, delta);
+        net::Reader r(w.data.data(), w.data.size());
+        return ledger.receive_ack(pid, key, r);
+    };
+    CHECK(!receipt(1, "guest", -50), "no carryover credit before delivery");
+    ledger.mark_sent(1, "guest");
+    CHECK(!receipt(2, "guest", -50), "carryover receipt must match receiving slot");
+    CHECK(!receipt(1, "other", -50), "carryover receipt must match receiving player");
+    net::Reader empty(nullptr, 0);
+    CHECK(!ledger.receive_ack(1, "guest", empty), "truncated receipt does not consume delivery");
+    CHECK(receipt(1, "guest", -50) == -50, "signed carryover debits wallet");
+    CHECK(!receipt(1, "guest", -50), "duplicate receipt cannot debit twice");
+}
+
 static void test_progress_and_parts()
 {
     printf("cell_rivals: progress bar, parts mask, food rollback\n");
@@ -1053,6 +1075,7 @@ static void test_bug1807_rivals_gameplay()
 int main()
 {
     test_progress_and_parts();
+    test_carryover_receipt();
     test_policy_gates();
     test_war_pvp_routing();
     test_meat_drop_and_scale();

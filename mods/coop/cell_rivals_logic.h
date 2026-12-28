@@ -1478,6 +1478,15 @@ struct CellCarryoverLedger {
         by_key.erase(key);
         return true;
     }
+
+    // A zero adjustment is a valid receipt for a shared pool or equal balances.
+    std::optional<int32_t> receive_ack(uint8_t pid, const std::string& key, net::Reader& r)
+    {
+        int32_t delta = 0;
+        if (!read_cell_carryover_ack(r, delta) || !ack(pid, key))
+            return std::nullopt;
+        return delta;
+    }
 };
 
 inline void write_payout_ack(net::Writer& w, uint32_t applied_dna)

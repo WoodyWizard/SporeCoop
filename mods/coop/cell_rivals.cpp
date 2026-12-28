@@ -1840,15 +1840,12 @@ static void on_faction_message(uint8_t from, uint8_t subkind, net::Reader& r)
     if (subkind == kSubCellCarryoverAck) {
         if (!is_host() || from == 0 || !rivals::valid_player(from))
             return;
-        int32_t dna_delta = 0;
-        if (!read_cell_carryover_ack(r, dna_delta))
-            return;
         const std::string pkey = cell_player_key(from);
-        if (g_carryover_ledger.ack(from, pkey)) {
-            if (dna_delta != 0)
-                coop_core::dna_adjust_guest_own_wallet(from, (float)dna_delta);
+        if (auto delta = g_carryover_ledger.receive_ack(from, pkey, r)) {
+            if (*delta != 0)
+                coop_core::dna_adjust_guest_own_wallet(from, (float)*delta);
             H->log(M, SK_INFO, "cell_rivals: player %u (%s) ACKed Cell->Creature carryover (dna_delta=%+d)",
-                   (unsigned)from, pkey.c_str(), (int)dna_delta);
+                   (unsigned)from, pkey.c_str(), (int)*delta);
         }
         return;
     }
