@@ -412,9 +412,13 @@ int tidy(const std::wstring& dir, const std::wstring& kept, const std::wstring& 
 
 static bool write_one(const std::wstring& path, const std::vector<uint8_t>& d, std::string& err)
 {
-    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    // Each staged name, including the marker, must create a distinct file.
+    // NTFS may resolve a different spelling to an existing 8.3 alias.
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, g_write_fix ? CREATE_NEW : CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) {
-        err = "cannot create " + narrow(path) + " (error " + std::to_string(GetLastError()) + ")";
+        DWORD e = GetLastError();
+        err = "cannot create " + narrow(path) + " (error " + std::to_string(e) + ")";
         return false;
     }
     DWORD w = 0;

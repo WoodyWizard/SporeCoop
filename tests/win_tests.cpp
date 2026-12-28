@@ -380,6 +380,34 @@ static std::wstring lower(std::wstring s)
     return s;
 }
 
+// Use the volume's actual short name (e.g. VERYLO~1.SPO on NTFS). With
+// 8.3 generation disabled, a case alias still tests exclusive creation.
+static void test_slot_alias()
+{
+    std::wstring games = fresh_dir(L"alias") + L"\\Games";
+    CHECK(CreateDirectoryW(games.c_str(), nullptr));
+    std::wstring slot = games + L"\\Game1";
+    std::string err;
+    CHECK(wr(slot, world("Terra", "old"), "Host", "Terra", 1, err));
+    auto probe = games + L"\\VeryLongPlanet.spo";
+    put(probe, "probe");
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW(probe.c_str(), &fd);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    if (h != INVALID_HANDLE_VALUE)
+        FindClose(h);
+    std::string alias = fd.cAlternateFileName[0] ? slotfs::narrow(fd.cAlternateFileName) : "VERYLONGPLANET.SPO";
+    printf("world: staged file alias %s and marker collision\n", alias.c_str());
+    for (const auto& rel : {alias, std::string("sporecoop.txt")}) {
+        auto files = world("VeryLongPlanet", "new");
+        files.push_back({rel, {'b', 'a', 'd'}});
+        err.clear();
+        CHECK(!wr(slot, files, "Host", "VeryLongPlanet", 2, err) && !err.empty());
+        CHECK(get(slot + L"\\Terra.spo") == "old");
+        CHECK(slotfs::marker(slot).planet == "Terra");
+    }
+}
+
 static void test_slot_busy()
 {
     printf("world: the slot the game plays is never moved or written (BUG-0035)\n");
@@ -2588,6 +2616,9 @@ int main(int argc, char** argv)
     g_tmp = std::wstring(t) + L"sporecoop-win-tests";
     rmtree(g_tmp);
     CreateDirectoryW(g_tmp.c_str(), nullptr);
+    test_slot_alias();
+    if (argc == 2 && !strcmp(argv[1], "--slot-alias"))
+        return g_fail ? 1 : 0;
     test_cleanup_old();
     test_apply_pack();
     test_apply_rollback();
