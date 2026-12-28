@@ -2192,7 +2192,7 @@ static void on_lifecycle_event(const lifecycle::Ctx& c)
             std::erase_if(g_away_diplo_spends, [pid](const AwayDiploSpend& x) { return x.from == pid; });
             std::erase_if(g_away_comm_actions, [pid](const AwayCommAction& x) { return x.from == pid; });
             std::erase_if(g_away_inf_charges, [pid](const AwayInfCharge& x) { return x.actor == pid; });
-            g_drafts.forget(pid);
+            g_drafts.forget(pid, g_slot_key[pid], g_nations[pid].pol_id);
             std::erase_if(g_away_npc_infs, [pid](const AwayNpcInf& x) { return x.actor == pid || x.rival_id == pid; });
             for (auto it = g_npc_offer_cooldown.begin(); it != g_npc_offer_cooldown.end();)
                 it = (it->first.first == pid) ? g_npc_offer_cooldown.erase(it) : std::next(it);

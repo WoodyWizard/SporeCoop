@@ -306,6 +306,35 @@ static void test_draft_buyer_rejoins()
     assert(delivered == 1 && q.pending.empty());
 }
 
+static void test_applied_draft_reclaim()
+{
+    using dbpf::Key;
+    constexpr uint32_t did = 0x7D433FADu, pol = 0x1001;
+    static const Key paid{70, 71, 72}, original{60, 61, 62};
+    static uint32_t applied = 0;
+    static Key culture = original;
+    static DraftWork work{{[](const HostDraftPick& pick) {
+        return work.apply(pick.actor, pick.item_id, work.host.offered.at(pick.item_id), applied,
+                          [](Key key) { culture = key; return true; });
+    }, nullptr}, GuestDraftQueue(nullptr)};
+    work.host.snapshot(2, "winner", [](uint32_t id) { return id == did ? paid : Key{}; });
+    work.host.receive({1, did, "vehicle", "buyer", pol});
+    work.host.drain();
+    assert(culture == paid && applied == 1);
+    work.forget(1, "buyer", pol);
+    culture = original; // The disconnected nation reverts to its native culture.
+    assert(work.preferred(1, did, original) == original);
+    work.host.reclaim(1, "replacement", pol);
+    work.host.reclaim(3, "buyer", pol + 1);
+    work.host.drain();
+    assert(culture == original && applied == 1);
+    work.host.reclaim(3, "buyer", pol);
+    work.host.drain();
+    assert(culture == paid && applied == 2 && work.preferred(3, did, original) == paid);
+    work.clear();
+    assert(!work.held());
+}
+
 static void test_draft_visible_models()
 {
     using dbpf::Key;
@@ -1997,6 +2026,7 @@ int main()
     test_host_draft_dispatch();
     test_draft_admission_and_advance();
     test_draft_buyer_rejoins();
+    test_applied_draft_reclaim();
     test_draft_visible_models();
     test_paid_draft_and_regular_sync();
     test_first_draft_inside_editor();

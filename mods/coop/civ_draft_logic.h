@@ -309,8 +309,14 @@ struct DraftWork {
         return sync_epoch == epoch && playable;
     }
 
-    void forget(uint8_t pid)
+    void forget(uint8_t pid, const std::string& buyer = {}, uint32_t pol = 0)
     {
+        // The host retains the immutable offer. Replay delivery (including SK_DRAFT_APPLY)
+        // on a matching reclaim without consuming another pick or paying the winner again.
+        if (!buyer.empty() && pol)
+            for (const auto& [slot, key] : applied)
+                if (slot.first == pid)
+                    host.receive({255, slot.second, "reclaim", buyer, pol});
         host.forget(pid);
         guest.forget(pid);
         if (race_winner == pid)
