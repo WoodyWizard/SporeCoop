@@ -1451,13 +1451,27 @@ static void test_guest_pick_during_host_editor()
     assert(host.take_pending() == -1 && !guest.busy()); // No carry to a different campaign.
 }
 
-static void test_guest_pick_host_menu_return()
+static void test_guest_pick_host_menu_return(bool guest_return)
 {
     DraftWork work{{nullptr, nullptr}, GuestDraftQueue(nullptr)};
     work.campaign = "game0/a.spo";
     StartingSpecialty host{false, false, 0.0}, guest = host;
     busy_model::HeldPump held;
-    guest.pending_spec = host.pending_spec = kCitySpecEconomic;
+    auto request = [&](uint8_t spec, double now) {
+        assert(can_pick_starting_specialty(true, 1, spec, guest.busy(), guest.elapsed(now)));
+        guest.pending_spec = spec;
+        net::Writer w;
+        write_spec_pick(w, {spec});
+        net::Reader r(w.data.data(), w.size());
+        return receive_spec_pick(r, host, 1, [&](uint8_t id, int rejected, bool accepted) {
+            assert(id == 1 && rejected == spec && !accepted);
+            net::Writer result;
+            write_spec_result(result, rejected, accepted);
+            net::Reader reply(result.data.data(), result.size());
+            assert(apply_spec_result(reply, guest));
+        });
+    };
+    assert(request(kCitySpecEconomic, 25));
     assert(civlogic::hold_spec_pick(held.q, 1, 11, 25)); // Host Planner is open.
     assert(guest.busy() && held.q.q.size() == 1);
 
@@ -1466,7 +1480,15 @@ static void test_guest_pick_host_menu_return()
         assert(id == 1 && !apply);
         write_spec_result(ack, host.take_pending(), false);
     };
-    // Only the host goes to the Galaxy Menu. The guest stays on planet A.
+    if (guest_return) {
+        // The guest visits the Galaxy Menu and rejoins planet A without disconnecting.
+        guest.on_world_change(false, 0, resolve);
+        guest.takeover_at = 30;
+        assert(!request(kCitySpecReligious, 35));
+        assert(!guest.busy()); // The second pick gets its own immediate rejection.
+        assert(host.pending_spec == kCitySpecEconomic && held.q.q.size() == 1);
+    }
+    // Now the host goes to the Galaxy Menu. The guest stays on planet A.
     bool keep = work.keep_on_change(true, false, false, {});
     assert(!keep);
     held.clear();
@@ -1475,7 +1497,7 @@ static void test_guest_pick_host_menu_return()
     assert(!host.busy() && held.q.q.empty());
     if (ack.size()) {
         net::Reader r(ack.data.data(), ack.size());
-        assert(apply_spec_result(r, guest));
+        assert(apply_spec_result(r, guest) == !guest_return);
     }
 
     // kLoad -> kCiv on the same planet. SK_ASSIGN only updates the guest's lock.
@@ -2543,7 +2565,8 @@ int main()
     test_diplo_gift_capital_softlock_and_clean_notice();
     test_specialty_editor_load();
     test_guest_pick_during_host_editor();
-    test_guest_pick_host_menu_return();
+    test_guest_pick_host_menu_return(false);
+    test_guest_pick_host_menu_return(true);
     test_guest_starting_specialty_pick();
     test_diplo_spend_and_city_catchup_stall();
     test_wp3_rts_and_exp_fixes();

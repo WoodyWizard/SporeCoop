@@ -2439,6 +2439,20 @@ inline bool read_spec_pick(net::Reader& r, SpecPickMsg& out)
     return true;
 }
 
+inline bool receive_spec_pick(net::Reader& r, StartingSpecialty& start, uint8_t from, auto reply)
+{
+    SpecPickMsg msg;
+    if (!read_spec_pick(r, msg) || r.left())
+        return false;
+    if (start.pending_spec >= 0) {
+        // A guest returning from the menu may be waiting for a different specialty.
+        reply(from, msg.specialty, false);
+        return false;
+    }
+    start.pending_spec = msg.specialty;
+    return true;
+}
+
 // The reverse direction of kSkSpecPick echoes the request plus the host's decision.
 // A periodic SK_ASSIGN alone may predate the request and cannot acknowledge it.
 inline void write_spec_result(net::Writer& w, int spec, bool accepted)

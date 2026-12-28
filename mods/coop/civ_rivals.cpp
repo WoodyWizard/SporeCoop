@@ -5728,6 +5728,13 @@ static std::string host_apply_spec_pick(uint8_t pid, int target_spec)
     return "";
 }
 
+static void send_spec_result(uint8_t from, int spec, bool accepted)
+{
+    net::Writer w;
+    write_spec_result(w, spec, accepted);
+    rivals::send_faction_to(from, rivals::Stage::Civ, kSkSpecPick, w);
+}
+
 void host_resolve_spec_pick(uint8_t from, bool apply)
 {
     if (!is_host() || !from || from >= kMaxPlayers || g_start[from].pending_spec < 0)
@@ -5738,9 +5745,7 @@ void host_resolve_spec_pick(uint8_t from, bool apply)
     const bool accepted = apply && host_apply_spec_pick(from, spec).empty();
     if (!accepted)
         g_assign_dirty = true;
-    net::Writer w;
-    write_spec_result(w, spec, accepted);
-    rivals::send_faction_to(from, rivals::Stage::Civ, kSkSpecPick, w);
+    send_spec_result(from, spec, accepted);
 }
 
 std::string request_spec_pick(int target_spec)
@@ -5787,7 +5792,7 @@ bool on_tribe_card_picked(uint8_t pid, uint32_t tribe_card)
 // ---- MSG_RIVALS_FACTION (Stage::Civ) handler ----
 static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
 {
-    if (!g_fix_rivals_civ)
+    if (!g_fix_rivals_civ && subkind != kSkSpecPick)
         return;
     using namespace wire::rivals_faction;
     if (subkind == SK_ASSIGN) {
@@ -5880,12 +5885,9 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
             apply_spec_result(r, g_start[my_id()]);
             return;
         }
-        if (!is_host() || from == 0 || from >= kMaxPlayers || g_start[from].pending_spec >= 0)
+        if (!is_host() || from == 0 || from >= kMaxPlayers ||
+            !receive_spec_pick(r, g_start[from], from, send_spec_result))
             return;
-        SpecPickMsg sp;
-        if (!read_spec_pick(r, sp) || r.left())
-            return;
-        g_start[from].pending_spec = sp.specialty;
         if (!g_fix_civ_spec_pick || !g_nations[from].assigned || (!active() && !host_civ_rivals_away()))
             return host_resolve_spec_pick(from, false);
         civ::queue_spec_pick(from);
