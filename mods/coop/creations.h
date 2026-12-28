@@ -8,12 +8,15 @@
 //    (abilities follow the parts)
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
+#include <utility>
+#include <vector>
 
 #ifndef CREATIONS_PORTABLE_ONLY
 #include <functional>
 #include <string>
-#include <vector>
 
 #include "net/dbpf.h"
 #include "net/session.h"
@@ -61,6 +64,51 @@ inline constexpr bool should_delegate_save_key_to_line(uint32_t inst, uint32_t t
         return type == 0x2B978C46u;
     return false;
 }
+
+// Stage E1: Immutable snapshot of active/historical species-line keys computed once at save start
+// on the species_line/savestrip orchestration boundary and supplied to creations' save-key decision
+// (breaks creations.cpp -> species_line.cpp without any callback or reverse call).
+struct SaveLineKeys {
+    std::vector<uint32_t> shared_instances;           // sorted unique 0x7B...... registered line instances
+    std::vector<std::pair<uint32_t, uint32_t>> pairs; // sorted unique {instance, group} historical/active keys
+    std::vector<std::array<uint32_t, 3>> exact;       // sorted unique {instance, type, group} active resolved keys
+
+    bool contains(uint32_t inst, uint32_t type, uint32_t group) const
+    {
+        if (!inst)
+            return false;
+        if ((inst & 0xFF000000u) == 0x7B000000u && (inst & 0x00FFFFFFu) != 0u &&
+            std::binary_search(shared_instances.begin(), shared_instances.end(), inst))
+            return true;
+        if (std::binary_search(pairs.begin(), pairs.end(), std::pair<uint32_t, uint32_t>{inst, group}))
+            return true;
+        return std::binary_search(exact.begin(), exact.end(), std::array<uint32_t, 3>{inst, type, group});
+    }
+
+    bool empty() const { return shared_instances.empty() && pairs.empty() && exact.empty(); }
+    bool operator==(const SaveLineKeys&) const = default;
+};
+
+// Stage E1: Immutable snapshot of this guest's species-line progress/exemptions pushed from
+// species_line.cpp so creations' tier and lobby checks never call back into species_line.cpp.
+struct OwnLineSnapshot {
+    bool own_ready = false;
+    uint32_t own_creature = 0;           // species::own_key(Stage::Creature).instance
+    uint32_t own_tribe = 0;              // species::own_key(Stage::Tribe).instance
+    std::vector<uint32_t> host_took_own; // sorted unique Ref::own instances accepted by host (shared != 0)
+
+    bool is_exempt_creature(uint32_t inst) const
+    {
+        if (!inst)
+            return false;
+        if (inst == own_creature || inst == own_tribe)
+            return true;
+        return std::binary_search(host_took_own.begin(), host_took_own.end(), inst);
+    }
+
+    bool has_line_progress() const { return own_ready && own_creature != 0; }
+    bool operator==(const OwnLineSnapshot&) const = default;
+};
 
 // BUG-1848 / BUG-0076: Decide whether Host's stored species-line creature should be restored for the current planet.
 // Allows restoring when worlds.ini has no record (even if global choices.ini from a prior run held 00000000),
@@ -246,6 +294,10 @@ uint32_t line_content(const std::vector<uint8_t>& bundle);
 Key line_register(const std::vector<uint8_t>& bundle, uint32_t shared, const std::string& whose,
                   bool local_own = false);
 std::string line_status();
+// Stage E1: One-way value snapshots supplied by species_line.cpp (save boundary and own-line state).
+void set_save_line_keys(SaveLineKeys keys);
+void clear_save_line_keys();
+void set_own_line_snapshot(OwnLineSnapshot snap);
 
 // Persistent per-slot cache of host world creation packages (mounted below EditorSaves at priority 500)
 // so co-op saves in Game1..GameN (or renamed to Game0) retain host species/designs after game restarts.
