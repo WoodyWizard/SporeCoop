@@ -4173,8 +4173,6 @@ static void test_full_length_unique_names()
     };
     pump_frame();
     CHECK(guest.connected() && guest.my_id() == 1 && guest.name_of(0) == full);
-    CHECK(host.conn_to(1) && host.conn_to(1)->peer_seq32);
-    CHECK(guest.conn_to(0) && guest.conn_to(0)->peer_seq32);
     hnet.in.push_back({ep4(127, 0, 0, 1, 50001), hello_datagram(77, full, 0)});
     pump_frame();
     CHECK(host.players().size() == 3 && guest.players().size() == 3);
@@ -6760,8 +6758,32 @@ static void test_reliable_id_wrap_delayed_ack()
 // duplicated exactly one full turn later, when the replacement chunk is lost.
 static void test_world_packet_wrap()
 {
-    Connection a, b;
-    a.peer_seq32 = b.peer_seq32 = true;
+    FakeNet hnet, gnet;
+    Session host, guest;
+    host.set_transport(&hnet);
+    guest.set_transport(&gnet);
+    host.clock = guest.clock = fake_ms;
+    std::string err;
+    CHECK(host.host(47810, "Host", err) && guest.join("127.0.0.1:47810", "Guest", err));
+    auto route = [](FakeNet& src, FakeNet& dst) {
+        for (auto& pkt : src.out)
+            dst.in.push_back({ep4(127, 0, 0, 1, src.port), std::move(pkt.second)});
+        src.out.clear();
+    };
+    guest.update();
+    route(gnet, hnet);
+    host.update();
+    route(hnet, gnet);
+    guest.update();
+    route(gnet, hnet);
+    host.update_receive();
+    CHECK(guest.connected() && host.conn_to(1) && guest.conn_to(0));
+    if (!host.conn_to(1) || !guest.conn_to(0))
+        return;
+    auto& a = *host.conn_to(1);
+    auto& b = *guest.conn_to(0);
+    CHECK(!a.pending_reliable() && !b.pending_reliable());
+
     Writer chunk;
     chunk.data.resize(1024);
     uint32_t delivered = 0;
@@ -6772,7 +6794,7 @@ static void test_world_packet_wrap()
     };
     auto ignore = [](uint8_t, Reader&) {};
     std::vector<uint8_t> packet, ack, old_packet, old_ack;
-    uint32_t now = 1000;
+    uint32_t now = g_fake_ms;
     auto feedback = [&] {
         b.ack_now();
         CHECK(b.build_packet(now, ack));
