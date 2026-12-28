@@ -322,7 +322,8 @@ void guest_state(net::Reader& r)
     for (int i = 0; i < n && r.ok(); i++) {
         uint32_t hidx = r.u32(), inst = r.u32(), key[3];
         key[0] = r.u32(); key[1] = r.u32(); key[2] = r.u32();
-        int level = r.u8();
+        const uint8_t raw_level = r.u8();
+        int level = (raw_level == 0xFFu) ? -1 : std::clamp<int>(raw_level, 0, 19); // ERL-08: clamp to [0, 19] / -1 sentinel
         float size = r.f32();
         net::Vec3 p, v;
         p.x = r.f32(); p.y = r.f32(); p.z = r.f32();

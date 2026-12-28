@@ -416,7 +416,8 @@ void mate_in(int from, net::Reader& r)
     MateCopy n;
     n.inst = r.u32();
     n.key[0] = r.u32(); n.key[1] = r.u32(); n.key[2] = r.u32();
-    n.level = r.u8();
+    const uint8_t raw_level = r.u8();
+    n.level = (raw_level == 0xFFu) ? -1 : std::clamp<int>(raw_level, 0, 19); // ERL-08: clamp to [0, 19] / -1 sentinel
     n.size = r.f32();
     n.pos.x = r.f32(); n.pos.y = r.f32(); n.pos.z = r.f32();
     n.vel.x = r.f32(); n.vel.y = r.f32();
@@ -479,7 +480,8 @@ void mate_tick(double now)
             w.u8(0);
             w.u32(ref ? *(uint32_t*)ref : 0);
             w.u32(key[0]); w.u32(key[1]); w.u32(key[2]);
-            w.u8((uint8_t)F<int>(m, kLevel));
+            const int lvl = F<int>(m, kLevel);
+            w.u8(lvl < 0 ? (uint8_t)0xFFu : (uint8_t)std::clamp(lvl, 0, 19)); // ERL-08: encode -1 as 0xFF, clamp [0, 19]
             w.f32(F<float>(m, kSize));
             w.f32(p.x); w.f32(p.y); w.f32(p.z);
             w.f32(v[0]); w.f32(v[1]);

@@ -377,13 +377,24 @@ COOP_FIX("cell.ack_in_step", "BUG-1431", g_fix_ack_in_step,
          "cell: the host acknowledges a guest's meal together with its food, so the guest's food does not dip for a moment");
 static void ack_meal(int from, uint32_t meal)
 {
+    auto update = [from, meal]() {
+        auto it = g_food_ack.find(from);
+        if (meal == 0) {
+            if (it == g_food_ack.end())
+                g_food_ack[from] = 0;
+            return;
+        }
+        // ERL-09: advance g_food_ack monotonically so reordered/replayed meals never regress the ack watermark.
+        if (it == g_food_ack.end() || (int32_t)(meal - it->second) > 0)
+            g_food_ack[from] = meal;
+    };
     if (g_fix_ack_in_step)
-        food_in_step([from, meal] {
+        food_in_step([from, update] {
             if (C.sess && net::is_player(*C.sess, (uint8_t)from)) // (a player that left meanwhile is forgotten)
-                g_food_ack[from] = meal;
+                update();
         });
     else
-        g_food_ack[from] = meal;
+        update();
 }
 std::unordered_map<int, FoodTx> g_food_tx; // host: what each guest got last
 
@@ -2428,6 +2439,12 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         EatMsg e;
         if (!read_eat(r, e))
             return;
+        // ERL-09 / BUG-2011: reject replayed/duplicate MSG_CELL_EAT meal sequences and record g_food_seen_meal
+        // so same-frame MSG_CELL_FOOD / ACT_SHRINK replays cannot double-credit food or regress g_food_ack.
+        if (e.has_meal && meal_is_duplicate(from, e.meal))
+            return;
+        if (e.has_meal && e.meal != 0)
+            g_food_seen_meal[from] = e.meal;
         uint32_t idx = e.idx;
         uint8_t kind = e.kind, arg = e.arg;
         int food = e.food;

@@ -233,7 +233,8 @@ static void write_cell(net::Writer& w, uint8_t* c, uint32_t idx, int dest)
     w.u32(idx);
     w.u32(inst);
     w.u32(g_fake_inst && idx == g_fake_idx ? g_fake_inst : key[0]); w.u32(key[1]); w.u32(key[2]);
-    w.u8((uint8_t)F<int>(c, kLevel));
+    const int lvl = F<int>(c, kLevel);
+    w.u8(lvl < 0 ? (uint8_t)0xFFu : (uint8_t)std::clamp(lvl, 0, 19)); // ERL-08: encode -1 as 0xFF, clamp [0, 19]
     w.f32(F<float>(c, kSize));
     w.f32(p.x); w.f32(p.y); w.f32(p.z);
     w.f32(v[0]); w.f32(v[1]);

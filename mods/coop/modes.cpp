@@ -1621,6 +1621,12 @@ uint32_t cell_create(const net::Vec3& pos, void* res_ref, int level, const uint3
 {
     if (!model_known(key))
         return 0;
+    // ERL-08: CreateCellObject (0x00E74A67) indexes a 20-entry .rdata float table [0..19] with
+    // only -1 special-cased; preserve -1 sentinel (including 0xFF wire byte) and clamp others to [0, 19].
+    if (level == 255)
+        level = -1;
+    else if (level != -1)
+        level = std::clamp(level, 0, 19);
     ensure_model_hook();
     uint8_t* g = cell_game();
     uintptr_t create = S("Simulator::Cell::CreateCellObject");
