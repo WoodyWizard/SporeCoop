@@ -4322,13 +4322,9 @@ bool ours_in(const std::unordered_map<void*, game::LiveRef>& m, void* o)
 using TookT = tribe_logic::StrippedMember<game::LiveRef>;
 static std::vector<TookT> g_took_t;
 static std::vector<TookT> g_took_dom;
-// BUG-1522 (CIV-1's bug, BUG-1416, in Tribe): save_start runs inside the save's first write, save_end only on the next
-// frame's savestrip::tick, after that frame's network receive. A host state in between that no longer names a mirror
-// called remove_member: the mirror was out of every member vector, so tribe_holding found no tribe and the mirror was
-// only forgotten (BUG-0844's refusal; with tribe.member_lifetime off RemoveMember(c, destroy) freed it), and save_end
-// put it back: an orphan member nobody mirrors (or a freed pointer in the member and selectable vectors). Now a member
-// the host removes during the window goes back first and is then removed the usual way (took_return), and save_end puts
-// back only a member still listed as the same object, of a tribe still listed, not in the vector already
+// BUG-1522: SaveGame normally restores synchronously. Recovery after an unwind can still run
+// on the next frame, after network receive. If the host removes a mirror in between, return it
+// first so remove_member can find it. Check both serials before probing or updating any vector
 // (tribe_logic::took_goes_back). World change and session end clear the list. `coop.fix tribe.save_took_listed off`
 // (unsafe): every taken entry back, a removal in the window refused (0.7.16.1).
 static bool g_took_listed_fix = true;
@@ -4501,7 +4497,7 @@ static void save_start()
         for (void** it = b; it != e; ++it) {
             void* a = *it;
             if (a && (whole || npc::is_proxy(a) || g_strip_now.count(a))) {
-                g_took_dom.push_back({{dom_h, game::object_serial(dom_h), game::kHerdNoun},
+                g_took_dom.push_back({game::live_ref(dom_h, game::kHerdNoun),
                                       {a, game::object_serial(a), 0x18EB45Eu}, 0x40, a});
                 g_strip_now.insert(a);
             } else {
@@ -4558,13 +4554,10 @@ static void save_end()
             break;
         }
     }
-    std::vector<void*> tribes;
-    if (g_took_listed_fix && !g_took_t.empty())
-        tribes = all_tribes();
+    game::LiveScope live; // one noun-list walk for all stripped owners and members
     for (auto& t : g_took_t) { // back at the end of the list (the capacity is the one they left)
         if (g_took_listed_fix) {
-            bool tribe_here = std::find(tribes.begin(), tribes.end(), t.owner.p) != tribes.end();
-            if (!tribe_here || !tribe_logic::took_goes_back(true, t, game::alive, in_vector)) {
+            if (!tribe_logic::took_goes_back(true, t, game::alive, in_vector)) {
                 g_took_gone++;
                 H->log(M, SK_INFO, "tribe: a member %p taken out for the save is gone or back already: not put back (BUG-1522)", t.member.p);
                 continue;

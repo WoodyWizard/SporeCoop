@@ -575,7 +575,7 @@ static void audit_tr()
     unsigned reads = 0;
     auto alive = [&](Ref r) { return r.serial == (r.p == &owner ? owner_serial : member_serial); };
     auto contains = [&](void* p, uintptr_t off, void* slot) {
-        CHECK(p == &owner && off == 0x354 && slot == &spatial);
+        CHECK(p == &owner && off == saved.off && slot == saved.slot);
         reads++;
         return duplicate;
     };
@@ -589,6 +589,18 @@ static void audit_tr()
     CHECK(took_goes_back(fix, saved, alive, contains) == !fix);
     CHECK(took_goes_back(false, saved, alive, contains));
     CHECK(reads == (fix ? 2u : 0u));
+    duplicate = false;
+    reads = 0;
+    owner_serial = 6; // new tribe at the same address with the original citizen still alive
+    CHECK(!took_goes_back(true, saved, alive, contains));
+    CHECK(reads == 0); // never even probe a stale vector
+    saved.slot = &member;
+    saved.off = 0x40; // a pet from a removed domesticated herd
+    owner_serial = 0;
+    CHECK(!took_goes_back(true, saved, alive, contains));
+    CHECK(reads == 0);
+    owner_serial = 5;
+    CHECK(took_goes_back(true, saved, alive, contains));
 }
 
 static void hold_track_and_hand_side()

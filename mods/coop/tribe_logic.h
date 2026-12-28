@@ -542,7 +542,8 @@ struct StrippedMember {
 template <class Ref, class Alive, class Contains>
 bool took_goes_back(bool fix, const StrippedMember<Ref>& entry, Alive alive, Contains contains)
 {
-    return !fix || (alive(entry.member) && !contains(entry.owner.p, entry.off, entry.slot));
+    // Check both identities before reading a vector in a possibly recycled tribe or herd.
+    return !fix || (alive(entry.owner) && alive(entry.member) && !contains(entry.owner.p, entry.off, entry.slot));
 }
 
 // ---------------- WP-F1 (0.7.99): BUG-1347 & BUG-1458 ----------------
