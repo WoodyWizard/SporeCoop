@@ -107,9 +107,15 @@ bool Package::load(const std::vector<uint8_t>& file)
     std::vector<Entry> all;
     if (!parse_index(file_.data() + info.offset, info.size, info, all))
         return false;
-    for (auto& e : all)
-        if (g_bounds_fix ? e.offset <= n && e.size <= n - e.offset : e.offset + e.size <= n)
-            entries_.push_back(e);
+    for (auto& e : all) {
+        const bool in_bounds = g_bounds_fix ? (e.offset <= n && e.size <= n - e.offset) : (e.offset + e.size <= n);
+        if (!in_bounds) {
+            // NET-07: reject packages with any out-of-bounds entry rather than silently skipping them
+            entries_.clear();
+            return false;
+        }
+        entries_.push_back(e);
+    }
     return true;
 }
 
@@ -248,7 +254,7 @@ static bool locate(const std::vector<uint8_t>& f, std::vector<Located>& out)
     size_t per = (flags & 1 ? 0 : 4) + (flags & 2 ? 0 : 4) + 4 + 4 + 12;
     for (size_t i = 0; i < all.size(); i++) {
         size_t at = info.offset + p + i * per + per - 16; // the offset field: offset, size, usize, flags
-        if (all[i].offset + all[i].size <= f.size())
+        if (all[i].offset <= f.size() && all[i].size <= f.size() - all[i].offset)
             out.push_back({all[i], at});
     }
     return true;

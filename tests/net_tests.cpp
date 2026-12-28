@@ -3153,7 +3153,7 @@ static void test_dbbf_wrap()
     memset(f.data() + 0x38, 0xFF, 8);    // index offset 2^64 - 1: offset + size wraps to 3
     dbpf::Package p;
     CHECK(!p.load(f));
-    // an entry whose offset wraps the same way is dropped
+    // an entry whose offset wraps the same way rejects the package (NET-07)
     std::vector<uint8_t> g(96, 0);
     memcpy(g.data(), "DBBF", 4);
     g[0x24] = 1;
@@ -3163,7 +3163,7 @@ static void test_dbbf_wrap()
     memset(idx.data() + 16, 0xFF, 8);    // the entry's offset: 2^64 - 1
     idx[24] = 8;                         // size 8
     g.insert(g.end(), idx.begin(), idx.end());
-    CHECK(p.load(g) && p.entries().empty());
+    CHECK(!p.load(g) && p.entries().empty());
 }
 
 static void test_discovery_prune()
@@ -7195,6 +7195,63 @@ static void test_bug2130_initial_pose_after_welcome()
     }
 }
 
+// NET-07: dbpf::Package::load() must fail (return false and leave entries empty) if any index entry
+// has an out-of-bounds offset or size, rather than silently skipping invalid entries and returning true.
+static void test_net07_dbpf_reject_oob_entries()
+{
+    printf("dbpf: NET-07 Package::load rejects packages with out-of-bounds entries\n");
+    auto put32 = [](std::vector<uint8_t>& v, size_t at, uint32_t x) {
+        v[at] = (uint8_t)(x & 0xFF);
+        v[at + 1] = (uint8_t)((x >> 8) & 0xFF);
+        v[at + 2] = (uint8_t)((x >> 16) & 0xFF);
+        v[at + 3] = (uint8_t)((x >> 24) & 0xFF);
+    };
+
+    // Positive control: 2 valid entries load cleanly
+    std::vector<dbpf::Record> valid_recs = {
+        {{0x00000001u, 0x2B978C46u, 0x40626200u}, {1, 2, 3, 4}},
+        {{0x00000002u, 0x2B978C46u, 0x40626200u}, {5, 6, 7, 8}},
+    };
+    {
+        dbpf::Package ok;
+        CHECK(ok.load(dbpf::write(valid_recs)) && ok.entries().size() == 2);
+    }
+
+    // Case 1: Crafted 501-entry DBPF (1 valid entry + 500 OOB entries) must fail load()
+    {
+        std::vector<dbpf::Record> recs;
+        recs.reserve(501);
+        for (uint32_t i = 0; i < 501; i++)
+            recs.push_back({{i + 1u, 0x2B978C46u, 0x40626200u}, {0x42}});
+        std::vector<uint8_t> crafted = dbpf::write(recs);
+        dbpf::IndexInfo info{};
+        CHECK(dbpf::index_info(crafted.data(), crafted.size(), info) && info.count == 501);
+        // Index layout written by dbpf::write: 8-byte header (flags=4 + u32 const), then 28 bytes/entry,
+        // with entry offset at +12 and size at +16. Corrupt entries 1..500 to point past EOF.
+        for (uint32_t i = 1; i < 501; i++) {
+            size_t ent = (size_t)info.offset + 8u + (size_t)i * 28u;
+            put32(crafted, ent + 12, (uint32_t)crafted.size() + 64u);
+            put32(crafted, ent + 16, 16u | 0x80000000u);
+        }
+        dbpf::Package pk;
+        CHECK(!pk.load(crafted));
+        CHECK(pk.entries().empty());
+    }
+
+    // Case 2: 2-entry DBPF where entry 0 is valid and entry 1 straddles EOF (offset < n, offset + size > n)
+    {
+        std::vector<uint8_t> straddle = dbpf::write(valid_recs);
+        dbpf::IndexInfo info{};
+        CHECK(dbpf::index_info(straddle.data(), straddle.size(), info));
+        size_t ent1 = (size_t)info.offset + 8u + 28u;
+        put32(straddle, ent1 + 12, (uint32_t)(straddle.size() - 2u));
+        put32(straddle, ent1 + 16, 16u | 0x80000000u);
+        dbpf::Package pk;
+        CHECK(!pk.load(straddle));
+        CHECK(pk.entries().empty());
+    }
+}
+
 int main(int argc, char** argv)
 {
     if (argc == 2 && std::string(argv[1]) == "--fakepeer-host")
@@ -7386,6 +7443,7 @@ int main(int argc, char** argv)
         {"test_seq_wrap_rtt_stability", test_seq_wrap_rtt_stability},
         {"test_session_split_receive_flush", test_session_split_receive_flush},
         {"test_bug2130_initial_pose_after_welcome", test_bug2130_initial_pose_after_welcome},
+        {"test_net07_dbpf_reject_oob_entries", test_net07_dbpf_reject_oob_entries},
     };
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {
         if (!run_this(tests[i].first, i))
