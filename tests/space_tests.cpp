@@ -11,6 +11,7 @@
 #include "captain_logic.h"
 #define OWN_CAPTAIN_PORTABLE_ONLY
 #include "own_captain.h"
+#include "player_store.h"
 #include "rejoin_kept.h"
 #include "space_allies.h"
 #include "space_kept.h"
@@ -20,6 +21,7 @@
 #include "wire/space_core.h"
 #include "wire/space_diplomacy.h"
 #include "wire/space_planets.h"
+#include "world_id.h"
 #include "worldobj_space.h"
 #include <string>
 
@@ -2929,6 +2931,193 @@ int main()
             CHECK(classify_guest_armada_outcome(0, true, true, 21.0, 25.0) == 1u);
             CHECK(classify_guest_armada_outcome(0, true, false, 0.0, 15.0) == 0u);
             CHECK(classify_guest_armada_outcome(0, false, true, 0.0, 10.0) == 0u);
+        }
+
+        // BUG-2127 (B1): Full Space colonies + city layouts slot-switch & BUG-2111 persistence check
+        {
+            struct ColonyDiskBackend {
+                const char* feature = "space.colonies";
+                uint16_t ver = 1;
+                uint32_t serial = 0;
+                uint32_t read = 0, skipped = 0, written = 0;
+                std::string world;
+                uint32_t epoch = 0;
+                std::vector<uint8_t> encode(const std::vector<uint32_t>& v) const
+                {
+                    pstore::Out o;
+                    for (uint32_t p : v)
+                        o.u32(p);
+                    return o.d;
+                }
+                bool decode(const std::vector<uint8_t>& d, std::vector<uint32_t>& v) const
+                {
+                    if (d.size() % 4 || d.size() > 4 * 2000)
+                        return false;
+                    pstore::In in(d);
+                    v.clear();
+                    while (in.ok && in.p < d.size())
+                        v.push_back(in.u32());
+                    return in.end();
+                }
+            };
+
+            const std::string gkey = "s:0123456789abcdef";
+            const std::string slot_a = "game3/example.spo";
+            const std::string slot_b = "game4/example.spo";
+
+            auto make_layout = [](const char* city_name) {
+                wire::space_map::City c;
+                c.name = city_name;
+                c.max_size = 12;
+                c.size = 6;
+                return spaceallies::put_cities_v2({c}, {}, true);
+            };
+            const auto blob_a = make_layout("AlphaTown");
+            const auto blob_b = make_layout("BetaTown");
+
+            auto seed_world = [&](std::map<std::string, std::string>& disk, const std::string& slot, uint32_t planet,
+                                  const std::vector<uint8_t>& blob) {
+                pstore::Store s;
+                s.reset(slot);
+                pstore::Out o;
+                o.u32(planet);
+                s.put(gkey, "Guest", "space.colonies", 1, o.d, 100);
+                auto parts = spacelogic::pack_city_records({planet}, {{planet, blob}}, pstore::kMaxRecordBytes);
+                CHECK(parts.size() == 1u);
+                s.put(gkey, "Guest", spacelogic::city_record_name(0), 1, parts[0], 100);
+                disk[slot] = s.text();
+            };
+
+            auto decode_slot = [&](const std::map<std::string, std::string>& disk, const std::string& slot,
+                                   uint32_t& out_planet, std::string& out_city_name) {
+                out_planet = 0;
+                out_city_name.clear();
+                auto it = disk.find(slot);
+                if (it == disk.end())
+                    return false;
+                pstore::Store s;
+                if (s.parse(it->second, slot) != pstore::Parsed::Ok)
+                    return false;
+                const pstore::Record* rc = s.get(gkey, "space.colonies");
+                if (!rc || rc->data.size() != 4)
+                    return false;
+                pstore::In in(rc->data);
+                out_planet = in.u32();
+                std::map<uint32_t, std::vector<uint8_t>> cities;
+                for (size_t pi = 0; pi < spacelogic::kCityStoreMaxParts; pi++)
+                    if (const pstore::Record* cr = s.get(gkey, spacelogic::city_record_name(pi)); cr && cr->ver == 1)
+                        spacelogic::unpack_city_record(cr->data, wire::space_map::kBlobMax, cities);
+                auto cit = cities.find(out_planet);
+                if (cit == cities.end())
+                    return false;
+                std::vector<wire::space_map::City> parsed_cities;
+                std::vector<spaceallies::CityExtra> extras;
+                if (!spaceallies::get_cities_v2(cit->second, parsed_cities, extras) || parsed_cities.empty())
+                    return false;
+                out_city_name = parsed_cities[0].name;
+                return true;
+            };
+
+            std::map<std::string, std::string> disk;
+            seed_world(disk, slot_a, 111u, blob_a);
+            seed_world(disk, slot_b, 222u, blob_b);
+
+            world_id::Tracker tracker;
+            pstore::StoreHost sh;
+            spacekept::KeptStore<std::vector<uint32_t>> ks;
+            ColonyDiskBackend db;
+            std::map<std::string, std::map<uint32_t, std::vector<uint8_t>>> cities_mem;
+            uint32_t cities_serial = 0;
+            std::string cities_world;
+            int anchors[3]{};
+
+            auto sync_step = [&](int anchor_idx, const std::string& slot, double now) {
+                tracker.step({stage_epoch::kSpace, 1u, 1u, &anchors[anchor_idx]});
+                sh.tick(slot, "example.spo", false, false, now, true,
+                        [&](const std::string& w, std::string& txt) {
+                            auto it = disk.find(w);
+                            if (it == disk.end())
+                                return pstore::Got::Missing;
+                            txt = it->second;
+                            return pstore::Got::Text;
+                        },
+                        [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, pstore::Parsed) {},
+                        [](const std::string&, bool, pstore::Parsed) {});
+                uint32_t ep = tracker.cur.serial;
+                bool emptied = ks.world(ep);
+                auto out = spacekept::disk_sync_from(db, ks, sh.open ? &sh.cur : nullptr, sh.serial, emptied, true, ep);
+                if (emptied || out == spacekept::SyncOutcome::SwitchedSlot) {
+                    cities_mem.clear();
+                    cities_serial = 0;
+                    cities_world.clear();
+                }
+                if (sh.open && db.serial && db.serial == sh.serial && !db.world.empty() &&
+                    (cities_serial != db.serial || cities_world != db.world)) {
+                    cities_serial = db.serial;
+                    cities_world = db.world;
+                    for (size_t pi = 0; pi < spacelogic::kCityStoreMaxParts; pi++) {
+                        std::string feat = spacelogic::city_record_name(pi);
+                        for (auto& k : sh.cur.keys_with(feat))
+                            if (const pstore::Record* r = sh.cur.get(k, feat); r && r->ver == 1)
+                                spacelogic::unpack_city_record(r->data, wire::space_map::kBlobMax, cities_mem[k]);
+                    }
+                }
+            };
+            auto save_step = [&](const std::string& slot, double now) {
+                sh.after_save(
+                    slot, "example.spo", false, false, now, true,
+                    [&](const std::string& w, std::string& txt) {
+                        auto it = disk.find(w);
+                        if (it == disk.end())
+                            return pstore::Got::Missing;
+                        txt = it->second;
+                        return pstore::Got::Text;
+                    },
+                    [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, pstore::Parsed) {},
+                    [](const std::string&, bool, pstore::Parsed) {}, [&]() {},
+                    [&]() {
+                        if (!spacekept::disk_save_to(db, ks, sh.cur, sh.open ? &sh.cur : nullptr, sh.serial, 500, true))
+                            return;
+                        if (cities_serial != sh.serial || cities_world != sh.cur.world)
+                            return;
+                        for (auto& [k, e] : ks.entries()) {
+                            if (!e.have)
+                                continue;
+                            auto parts = spacelogic::pack_city_records(e.value, cities_mem[k], pstore::kMaxRecordBytes);
+                            for (size_t pi = 0; pi < parts.size(); pi++)
+                                sh.cur.put_checked(k, e.name, spacelogic::city_record_name(pi), 1, parts[pi], 500, true);
+                            for (size_t pi = parts.size(); pi < spacelogic::kCityStoreMaxParts; pi++)
+                                sh.cur.erase(k, spacelogic::city_record_name(pi));
+                        }
+                    },
+                    [&]() {
+                        std::string enc;
+                        if (sh.prepare_write(false, true, 500, enc) == pstore::StoreHost::WritePrep::Ready)
+                            disk[sh.cur.world] = enc;
+                    });
+            };
+
+            // Open slot A, switch to slot B at 0.2 s, save twice -> both IDs AND layouts remain intact!
+            sync_step(0, slot_a, 10.0);
+            CHECK(ks.find(gkey)->value == std::vector<uint32_t>{111u} && cities_mem[gkey].count(111u));
+            sync_step(1, slot_b, 10.2);
+            CHECK(ks.find(gkey)->value == std::vector<uint32_t>{222u} && cities_mem[gkey].count(222u) &&
+                  !cities_mem[gkey].count(111u));
+            save_step(slot_b, 12.5);
+            save_step(slot_b, 13.0);
+
+            // BUG-2111 reload of slot B with unchanged open serial (new anchor 2, same slot_b), save twice
+            uint32_t ser_b = sh.serial;
+            sync_step(2, slot_b, 13.2);
+            CHECK(sh.serial == ser_b && ks.find(gkey)->value == std::vector<uint32_t>{222u} &&
+                  cities_mem[gkey].count(222u));
+            save_step(slot_b, 14.0);
+            save_step(slot_b, 14.5);
+
+            uint32_t pa = 0, pb = 0;
+            std::string ca, cb;
+            CHECK(decode_slot(disk, slot_a, pa, ca) && pa == 111u && ca == "AlphaTown");
+            CHECK(decode_slot(disk, slot_b, pb, cb) && pb == 222u && cb == "BetaTown");
         }
     }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);

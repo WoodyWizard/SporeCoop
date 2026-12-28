@@ -22,41 +22,25 @@ struct Backend {
     std::function<bool(const std::vector<uint8_t>&, T&)> decode;
     uint32_t serial = 0; // the store (store::serial) the KeptStore holds the values of; 0 none
     uint32_t read = 0, skipped = 0, written = 0;
+    std::string world;   // full normalized "<slot>/<planet>" bound to the KeptStore (BUG-2127)
+    uint32_t epoch = 0;  // Space world_epoch bound to the KeptStore
 
     // the host in Space, every frame after KeptStore::world(): `emptied` = it returned true (another Space world).
-    // The values of the store opened now go into the KeptStore (once per store and per Space world)
-    void sync(spacekept::KeptStore<T>& st, bool emptied, bool in_space)
+    // The values of the store opened now go into the KeptStore (once per verified (world, serial, epoch)).
+    spacekept::SyncOutcome sync(spacekept::KeptStore<T>& st, bool emptied, bool in_space, uint32_t cur_epoch = 0)
     {
-        if (emptied)
-            serial = 0;
-        pstore::Store* w = store::world();
-        if (!in_space || !w || (!emptied && serial == store::serial()))
-            return;
-        serial = store::serial();
-        for (auto& key : w->keys_with(feature)) {
-            const pstore::Record* r = w->get(key, feature);
-            T v{};
-            if (!r || r->ver != ver || !decode(r->data, v)) {
-                skipped++; // another version's record: left on disk as it is
-                continue;
-            }
-            if (st.restore(key, w->name_of(key), std::move(v)))
-                read++;
-        }
+        return spacekept::disk_sync_from(*this, st, store::world(), store::serial(), emptied, in_space, cur_epoch);
     }
-    // the game saves: the KeptStore's values into the store, if they are this store's world
-    void save(spacekept::KeptStore<T>& st, pstore::Store& s, int64_t now, bool drop_empty)
+    // the game saves: the KeptStore's values into the store, if they match this verified store's slot and open serial
+    bool save(spacekept::KeptStore<T>& st, pstore::Store& s, int64_t now, bool drop_empty)
     {
-        if (!serial || serial != store::serial() || &s != store::world())
-            return;
-        for (auto& [key, e] : st.entries())
-            if (e.have && pstore::key_ok(key) && s.put(key, e.name, feature, ver, encode(e.value), now, drop_empty))
-                written++;
+        return spacekept::disk_save_to(*this, st, s, store::world(), store::serial(), now, drop_empty);
     }
     std::string status() const
     {
-        return std::string(feature) + " v" + std::to_string(ver) + ": store " + std::to_string(serial) + " read " +
-               std::to_string(read) + " skipped " + std::to_string(skipped) + " written " + std::to_string(written);
+        return std::string(feature) + " v" + std::to_string(ver) + ": world " + (world.empty() ? "-" : world) +
+               " store " + std::to_string(serial) + " read " + std::to_string(read) + " skipped " +
+               std::to_string(skipped) + " written " + std::to_string(written);
     }
 };
 

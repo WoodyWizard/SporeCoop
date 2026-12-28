@@ -37,6 +37,7 @@
 #include <cstring>
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace pstore {
@@ -136,11 +137,31 @@ inline WorldStep world_step(Got got, bool fix)
     return fix && got == Got::Unreadable ? WorldStep::Wait : WorldStep::Empty;
 }
 
+// Fast check for an already-normalized "<slot>/<planet>" world name (zero allocation fast path).
+inline bool is_normalized_slot(std::string_view s)
+{
+    if (s.size() < 3 || s.front() == '/' || s.back() == '/')
+        return false;
+    size_t slashes = 0;
+    for (size_t i = 0; i < s.size(); i++) {
+        char c = s[i];
+        if (c == '\\' || (c >= 'A' && c <= 'Z'))
+            return false;
+        if (c == '/')
+            slashes++;
+        if (c == '.' && i + 1 < s.size() && s[i + 1] == '.')
+            return false;
+    }
+    return slashes == 1;
+}
+
 // the world name of a game key (world::current_game_key: "<save database dir>\<planet>.spo", lower case): its last
 // two parts "<slot>/<planet>" ("game3/madas.spo"); "" when it has fewer
-inline std::string world_of_game_key(const std::string& key)
+inline std::string world_of_game_key(std::string_view key)
 {
-    std::string k = key;
+    if (is_normalized_slot(key))
+        return std::string(key);
+    std::string k(key);
     for (auto& c : k)
         if (c == '\\')
             c = '/';
@@ -618,6 +639,255 @@ struct In {
         return s;
     }
     bool end() const { return ok && p == d.size(); }
+};
+
+// BUG-2127: Portable slot-binding and write-validation state machine for store.cpp (and tests/store_tests.cpp).
+// Resolves the full normalized "<slot>/<planet>" key at every transition without a 1-second blind spot across
+// same-planet-name slot switches, preserves the steady-state fast path, keeps imports/writes on hold when slot
+// identity is unresolved or the file is unreadable, and tags queued writes with (world, open serial, epoch).
+struct StoreHost {
+    enum class TickAction : uint8_t {
+        FastUnchanged,
+        Held,
+        Closed,
+        UnresolvedClosed,
+        WaitingUnreadable,
+        Opened,
+    };
+    enum class WritePrep : uint8_t {
+        NotOpen,
+        SkipEmpty,
+        TooLarge,
+        Ready,
+    };
+    struct PendingWrite {
+        bool active = false;
+        std::string world;
+        uint32_t serial = 0;
+        uint32_t epoch = 0;
+        std::string text;
+    };
+
+    Store cur;
+    bool open = false;
+    uint32_t serial = 0; // open generation (+1 on every open_world)
+    std::string seen_name;
+    bool seen_client = false;
+    bool test_hold = false;
+    Parsed parsed = Parsed::Empty;
+    uint32_t reads = 0, writes = 0, write_fails = 0, bad_files = 0, saves = 0, opened_by_save = 0;
+    uint32_t stale_writes_dropped = 0;
+    double saved_at = -1.0;
+    double unreadable_retry_at = -1.0;
+    std::string unreadable_world;
+    std::string last_error;
+    PendingWrite pending;
+
+    bool is_unreadable() const { return !open && !unreadable_world.empty(); }
+
+    void close_world(bool clear_unreadable = true)
+    {
+        open = false;
+        cur.reset("");
+        if (pending.active) {
+            pending = {};
+            stale_writes_dropped++;
+        }
+        if (clear_unreadable) {
+            unreadable_world.clear();
+            unreadable_retry_at = -1.0;
+        }
+    }
+
+    void set_hold(bool hold)
+    {
+        if (hold)
+            close_world(true);
+        test_hold = hold;
+    }
+
+    // Open `w` from disk via `read_fn(w, text) -> Got`. On a real slot switch, cancels any pending deferred write
+    // belonging to a different slot so old values can never land after switching slots.
+    template <class ReadFn, class OnUnreadableFn, class OnRecoveredFn, class OnBadFn, class OnOpenedFn>
+    bool open_world(const std::string& w, double now, bool unreadable_fix, ReadFn&& read_fn,
+                    OnUnreadableFn&& on_unreadable, OnRecoveredFn&& on_recovered, OnBadFn&& on_bad,
+                    OnOpenedFn&& on_opened)
+    {
+        if (pending.active && pending.world != w) {
+            pending = {};
+            stale_writes_dropped++;
+        }
+        std::string text;
+        Got got = read_fn(w, text);
+        WorldStep step = world_step(got, unreadable_fix);
+        if (step == WorldStep::Wait) {
+            bool first_warn = unreadable_world != w;
+            unreadable_world = w;
+            unreadable_retry_at = now + 1.0;
+            open = false;
+            cur.reset("");
+            if (pending.active) {
+                pending = {};
+                stale_writes_dropped++;
+            }
+            if (first_warn)
+                on_unreadable(w);
+            return false;
+        }
+        if (unreadable_world == w)
+            on_recovered(w);
+        unreadable_world.clear();
+        unreadable_retry_at = -1.0;
+        bool has = step == WorldStep::Parse;
+        parsed = cur.parse(has ? text : "", w);
+        if (parsed == Parsed::Damaged || parsed == Parsed::Foreign) {
+            bad_files++;
+            on_bad(w, parsed);
+        }
+        if (has)
+            reads++;
+        open = true;
+        serial++;
+        on_opened(w, has, parsed);
+        return true;
+    }
+
+    template <class ReadFn, class OnUnreadableFn, class OnRecoveredFn, class OnBadFn, class OnOpenedFn>
+    TickAction tick(std::string_view resolved_slot, std::string_view world_name_now, bool client, bool in_scenario,
+                    double now, bool unreadable_fix, ReadFn&& read_fn, OnUnreadableFn&& on_unreadable,
+                    OnRecoveredFn&& on_recovered, OnBadFn&& on_bad, OnOpenedFn&& on_opened)
+    {
+        if (in_scenario)
+            return TickAction::FastUnchanged;
+        if (test_hold) {
+            seen_name.assign(world_name_now.begin(), world_name_now.end());
+            seen_client = client;
+            return TickAction::Held;
+        }
+        if (client) {
+            seen_name.assign(world_name_now.begin(), world_name_now.end());
+            seen_client = true;
+            if (open || !cur.world.empty() || pending.active || !unreadable_world.empty())
+                close_world(true);
+            return TickAction::Closed;
+        }
+        // Normal steady-state fast path: already open on the exact verified normalized slot (zero disk I/O / alloc).
+        if (open && is_normalized_slot(resolved_slot) && resolved_slot == cur.world) {
+            if (seen_client || seen_name != world_name_now) {
+                seen_name.assign(world_name_now.begin(), world_name_now.end());
+                seen_client = false;
+            }
+            return TickAction::FastUnchanged;
+        }
+        seen_name.assign(world_name_now.begin(), world_name_now.end());
+        seen_client = false;
+
+        std::string w = world_of_game_key(resolved_slot);
+        if (w.empty()) {
+            // Menu, SaveGame, unresolved snapshot.spo, or path not ready yet: hold imports and writes until
+            // full slot identity is known (never keep an old slot open across an unresolved transition).
+            if (open || !cur.world.empty() || pending.active || !unreadable_world.empty())
+                close_world(true);
+            return (world_name_now.empty() || world_name_now == "SaveGame") ? TickAction::Closed
+                                                                            : TickAction::UnresolvedClosed;
+        }
+        if (open && cur.world == w)
+            return TickAction::FastUnchanged;
+        if (!open && unreadable_world == w && unreadable_retry_at >= 0.0 && now < unreadable_retry_at)
+            return TickAction::WaitingUnreadable;
+        bool ok = open_world(w, now, unreadable_fix, std::forward<ReadFn>(read_fn),
+                             std::forward<OnUnreadableFn>(on_unreadable), std::forward<OnRecoveredFn>(on_recovered),
+                             std::forward<OnBadFn>(on_bad), std::forward<OnOpenedFn>(on_opened));
+        return ok ? TickAction::Opened : TickAction::WaitingUnreadable;
+    }
+
+    template <class ReadFn, class OnUnreadableFn, class OnRecoveredFn, class OnBadFn, class OnOpenedFn,
+              class OnOpenedBySaveFn, class CollectFn, class WriteSyncFn>
+    bool after_save(std::string_view resolved_slot, std::string_view world_name_now, bool client, bool in_scenario,
+                    double now, bool unreadable_fix, ReadFn&& read_fn, OnUnreadableFn&& on_unreadable,
+                    OnRecoveredFn&& on_recovered, OnBadFn&& on_bad, OnOpenedFn&& on_opened,
+                    OnOpenedBySaveFn&& on_opened_by_save, CollectFn&& collect_fn, WriteSyncFn&& write_sync_fn)
+    {
+        saves++;
+        saved_at = now;
+        if (client || in_scenario)
+            return false;
+        std::string w = world_of_game_key(resolved_slot);
+        if (w.empty())
+            return false;
+        test_hold = false;
+        if (!open || cur.world != w) {
+            seen_name.assign(world_name_now.begin(), world_name_now.end());
+            seen_client = false;
+            if (!open_world(w, now, unreadable_fix, std::forward<ReadFn>(read_fn),
+                            std::forward<OnUnreadableFn>(on_unreadable), std::forward<OnRecoveredFn>(on_recovered),
+                            std::forward<OnBadFn>(on_bad), std::forward<OnOpenedFn>(on_opened)))
+                return false; // unreadable: hold save, never collect or overwrite
+            opened_by_save++;
+            on_opened_by_save();
+        }
+        collect_fn();
+        write_sync_fn();
+        return true;
+    }
+
+    WritePrep prepare_write(bool force, bool file_exists, int64_t unix_now, std::string& encoded)
+    {
+        encoded.clear();
+        if (!open || cur.world.empty() || !serial)
+            return WritePrep::NotOpen;
+        if (!force && !cur.records() && !file_exists)
+            return WritePrep::SkipEmpty;
+        cur.saved = unix_now;
+        if (!cur.encode_checked(encoded)) {
+            write_fails++;
+            last_error = "store exceeds max file size (" + std::to_string(encoded.size()) + " > " +
+                         std::to_string(kMaxFileBytes) + " bytes)";
+            return WritePrep::TooLarge;
+        }
+        return WritePrep::Ready;
+    }
+
+    // Queue an async write tagged with (world, serial, epoch). Returns true if no job was pending yet.
+    bool queue_pending(std::string encoded, uint32_t epoch = 0)
+    {
+        bool already = pending.active;
+        pending = PendingWrite{true, cur.world, serial, epoch, std::move(encoded)};
+        return !already;
+    }
+
+    // Cancel a queued async write targeting `w` when superseded by a synchronous write for the same world.
+    void supersede_pending(std::string_view w)
+    {
+        if (pending.active && pending.world == w)
+            pending = {};
+    }
+
+    // Take a queued async write ONLY if it still matches the current open (world, serial, epoch).
+    bool take_pending_checked(PendingWrite& out, uint32_t cur_epoch = 0)
+    {
+        if (!pending.active)
+            return false;
+        PendingWrite j = std::move(pending);
+        pending = {};
+        if (!open || cur.world != j.world || serial != j.serial ||
+            (j.epoch != 0 && cur_epoch != 0 && j.epoch != cur_epoch)) {
+            stale_writes_dropped++;
+            return false;
+        }
+        out = std::move(j);
+        return true;
+    }
+
+    // Flush a valid pending write at process shutdown (any real slot switch already cleared `pending`).
+    bool take_pending_for_unload(PendingWrite& out)
+    {
+        if (!pending.active || pending.world.empty())
+            return false;
+        out = std::move(pending);
+        pending = {};
+        return true;
+    }
 };
 
 } // namespace pstore

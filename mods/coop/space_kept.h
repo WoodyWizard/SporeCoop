@@ -316,4 +316,72 @@ private:
     uint32_t held_ = 0;
 };
 
+// BUG-2127: Result of binding a KeptStore to the verified per-player store on disk.
+enum class SyncOutcome : uint8_t {
+    Skipped,          // not in Space, no open store, or already bound to this (world, serial, epoch)
+    BoundUnresolved,  // first binding of an unresolved snapshot (preserves valid session data, merges disk)
+    ReopenedSameSlot, // same slot reopened in same epoch (preserves valid session data, merges disk)
+    ReloadedNewEpoch, // new Space world epoch on verified open store (even if store serial unchanged: BUG-2111)
+    SwitchedSlot,     // actual slot change (clears prior slot's in-memory data before importing new slot)
+};
+
+// Portable persistence sync/save logic shared by kept_disk::Backend and native unit tests.
+template <class BackendT, class T, class StoreT>
+SyncOutcome disk_sync_from(BackendT& b, KeptStore<T>& st, const StoreT* w, uint32_t cur_serial, bool emptied,
+                           bool in_space, uint32_t cur_epoch = 0)
+{
+    if (emptied) {
+        b.serial = 0;
+        b.world.clear();
+        b.epoch = cur_epoch;
+    }
+    if (!in_space || !w || w->world.empty() || !cur_serial)
+        return SyncOutcome::Skipped;
+    const bool slot_changed = !b.world.empty() && b.world != w->world;
+    if (!emptied && !slot_changed && b.serial == cur_serial &&
+        (cur_epoch == 0 || b.epoch == 0 || b.epoch == cur_epoch))
+        return SyncOutcome::Skipped;
+
+    SyncOutcome outcome = SyncOutcome::Skipped;
+    if (slot_changed) {
+        st.clear();
+        outcome = SyncOutcome::SwitchedSlot;
+    } else if (emptied) {
+        outcome = SyncOutcome::ReloadedNewEpoch;
+    } else if (b.world.empty()) {
+        outcome = SyncOutcome::BoundUnresolved;
+    } else {
+        outcome = SyncOutcome::ReopenedSameSlot;
+    }
+
+    b.world = w->world;
+    b.serial = cur_serial;
+    if (cur_epoch != 0)
+        b.epoch = cur_epoch;
+
+    for (auto& key : w->keys_with(b.feature)) {
+        const auto* r = w->get(key, b.feature);
+        T v{};
+        if (!r || r->ver != b.ver || !b.decode(r->data, v)) {
+            b.skipped++; // another version's record: left on disk as it is
+            continue;
+        }
+        if (st.restore(key, w->name_of(key), std::move(v)))
+            b.read++;
+    }
+    return outcome;
+}
+
+template <class BackendT, class T, class StoreT>
+bool disk_save_to(BackendT& b, KeptStore<T>& st, StoreT& s, const StoreT* open_world, uint32_t cur_serial, int64_t now,
+                  bool drop_empty)
+{
+    if (!b.serial || b.serial != cur_serial || b.world.empty() || b.world != s.world || &s != open_world)
+        return false;
+    for (auto& [key, e] : st.entries())
+        if (e.have && s.put(key, e.name, b.feature, b.ver, b.encode(e.value), now, drop_empty))
+            b.written++;
+    return true;
+}
+
 } // namespace spacekept

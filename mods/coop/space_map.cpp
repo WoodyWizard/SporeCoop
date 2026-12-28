@@ -555,6 +555,7 @@ constexpr size_t kCitySendQueueMax = 128;
 static double g_cities_next, g_host_cities_next;
 static uint32_t g_cities_serial, g_cities_parts_in, g_cities_kept, g_cities_sent, g_cities_back, g_cities_applied,
     g_cities_failed, g_partner_cities_sent, g_partner_cities_in, g_shared_cities_persisted;
+static std::string g_cities_world; // full normalized "<slot>/<planet>" bound to g_cities (BUG-2127)
 static uint32_t blob_hash(const std::vector<uint8_t>& d)
 {
     uint32_t h = 0x811C9DC5u;
@@ -862,14 +863,16 @@ static kept_disk::Backend<std::vector<uint32_t>> g_disk{
         return in.end();
     }};
 static void send_kept(spacekept::Entry<std::vector<uint32_t>>& k, bool reset_batch = true);
-static void host_disk_sync();
+static void host_disk_sync(bool refresh_slot = true);
 static bool g_store_reg = store::add({"space.colonies",
                                       [](pstore::Store& s, int64_t now) {
                                           if (!g_disk_fix || !g_keep_fix)
                                               return;
-                                          g_disk.save(g_store, s, now, true);
-                                          if (!g_disk.serial || g_disk.serial != store::serial() || !g_cities_serial ||
-                                              g_cities_serial != store::serial() || &s != store::world())
+                                          if (!g_disk.save(g_store, s, now, true))
+                                              return;
+                                          if (!g_disk.serial || g_disk.serial != store::serial() || g_disk.world != s.world ||
+                                              !g_cities_serial || g_cities_serial != store::serial() ||
+                                              g_cities_world != s.world || &s != store::world())
                                               return;
                                           for (auto& [key, e] : g_store.entries()) { // BUG-1151: their cities
                                               if (!e.have || !pstore::key_ok(key))
@@ -907,7 +910,7 @@ static bool g_store_reg = store::add({"space.colonies",
                                       },
                                       [] { // NET-3 (BUG-1499): the save opened the store itself
                                           if (spaceext::connected() && spaceext::is_host())
-                                              host_disk_sync();
+                                              host_disk_sync(false);
                                       }});
 PLAYER_STATE("space_map_kept",
              [](uint8_t id) {
@@ -1012,6 +1015,8 @@ static void kept_roster(uint8_t id)
         return;
     }
     g_kept_share_ser[id] = share_ser;
+    if (g_disk_fix && store::unreadable() && !g_disk.serial)
+        return; // BUG-2127: hold roster updates while the current slot's store file is unreadable
     bool grew = g_colony_ids_fix ? g_new_colonies.grew(spaceext::world_epoch(), own) && k.have // BUG-1203
                                  : k.have && own.size() > k.value.size();
     if (grew)
@@ -1021,24 +1026,32 @@ static void kept_roster(uint8_t id)
 
 // the host: what the host's disk keeps for this Space world into the kept store (every frame; NET-3, BUG-1499: also
 // when a save opened the store itself)
-static void host_disk_sync()
+static void host_disk_sync(bool refresh_slot)
 {
     {
-        bool emptied = g_store.world(spaceext::world_epoch()); // another Space world: its players' colonies are not this one's
+        // BUG-2127: resolve and bind the full normalized slot before hydrating on any world transition.
+        if (refresh_slot)
+            store::tick(pstore::world_of_game_key(world::current_game_key()));
+        const uint32_t ep = spaceext::world_epoch();
+        bool emptied = g_store.world(ep); // another Space world: its players' colonies are not this one's
+        spacekept::SyncOutcome outcome = spacekept::SyncOutcome::Skipped;
         if (g_disk_fix && g_keep_fix)
-            g_disk.sync(g_store, emptied, spaceext::in_space()); // E1: what the host's disk keeps for this world
-        if (emptied) {
+            outcome = g_disk.sync(g_store, emptied, spaceext::in_space(), ep); // E1: what the host's disk keeps for this world
+        if (emptied || outcome == spacekept::SyncOutcome::SwitchedSlot) {
             g_cities.clear(); // BUG-1151: the cities of another world's colonies
             g_cities_serial = 0;
+            g_cities_world.clear();
             g_kept_batch_off.clear();
             g_partner_cities.clear();
             g_host_cities_sent_hash.clear();
             g_relayed_partner_hash.clear();
         }
         if (g_disk_fix && g_keep_fix && spaceext::in_space() && g_disk.serial &&
-            g_disk.serial == store::serial() && g_cities_serial != g_disk.serial) { // ... and from the disk
+            g_disk.serial == store::serial() && !g_disk.world.empty() &&
+            (g_cities_serial != g_disk.serial || g_cities_world != g_disk.world)) { // ... and from the disk
             g_cities_serial = g_disk.serial;
-            if (pstore::Store* w = store::world())
+            g_cities_world = g_disk.world;
+            if (pstore::Store* w = store::world(); w && w->world == g_disk.world)
                 for (size_t pi = 0; pi < spacelogic::kCityStoreMaxParts; pi++) {
                     std::string feat = spacelogic::city_record_name(pi);
                     for (auto& key : w->keys_with(feat))
