@@ -112,6 +112,12 @@ static uint32_t g_handovers, g_leads_tx, g_leads_rx, g_lead_state_tx, g_lead_sta
     g_lead_hits_tx, g_lead_hits_rx, g_lead_damage_tx, g_lead_damage_rx;
 
 static squadron_logic::Place current_place() { return C.my_place ? C.my_place() : squadron_logic::Place{}; }
+static bool extended_fleet(uint8_t id)
+{
+    const auto* peer = C.sess->conn_to(id);
+    return peer && peer->peer_seq32;
+}
+
 static bool guest_leader() { return is_guest() && g_role == squadron_logic::FleetRole::Leader; }
 static bool leads_fleet() { return is_host() || guest_leader(); }
 static bool guest_led() { return g_leader != squadron_logic::kHostId && g_leader != squadron_logic::kNoLeader; }
@@ -744,7 +750,7 @@ static int SK_THISCALL h_TakeDamage(void* combat, float dmg, uint32_t pol, int t
                 else {
                     net::Writer w;
                     squadron_logic::HostHit{id, dmg, type, {dir ? dir[0] : 0, dir ? dir[1] : 0, dir ? dir[2] : 0}}
-                        .write(w, current_place());
+                        .write(w, current_place(), extended_fleet(0));
                     C.sess->send_reliable_to(0, net::MSG_UFO_HIT, w);
                 }
                 g_hits_sent++;
@@ -780,7 +786,7 @@ static int SK_THISCALL h_TakeDamage(void* combat, float dmg, uint32_t pol, int t
             else {
                 net::Writer w;
                 squadron_logic::HostDamage{dmg, type, {dir ? dir[0] : 0, dir ? dir[1] : 0, dir ? dir[2] : 0}, aid}
-                    .write(w, current_place());
+                    .write(w, current_place(), extended_fleet((uint8_t)owner));
                 C.sess->send_reliable_to((uint8_t)owner, net::MSG_UFO_DAMAGE, w);
             }
             g_damage_out++;
@@ -1145,10 +1151,14 @@ static void send_ships(net::Writer& w)
         send_lead_state(w);
         return;
     }
-    current_place().write_suffix(w);
+    const auto source = current_place();
+    const size_t body = w.size();
     for (auto& pl : C.sess->players())
-        if (pl.id != 0)
+        if (pl.id != 0) {
+            source.write_suffix(w, extended_fleet(pl.id));
             C.sess->send_unreliable_to(pl.id, net::MSG_UFO_STATE, w);
+            w.data.resize(body); // legacy guests require exactly the ship records plus the timestamp
+        }
 }
 
 static void leader_tick(double now)

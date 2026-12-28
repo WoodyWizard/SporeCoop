@@ -579,7 +579,7 @@ static void test_host_damage_place()
     using namespace squadron_logic;
     const Place A{kSpaceMode, 0x80000011u}, B{kSpaceMode, 0x80000022u};
     net::Writer w;
-    HostDamage{42.f, 9, {1.f, 2.f, 3.f}, 17}.write(w, A);
+    HostDamage{42.f, 9, {1.f, 2.f, 3.f}, 17}.write(w, A, true);
     HostDamage hit;
     net::Reader same(w.data.data(), w.size());
     CHECK(hit.read(same, A) && hit.damage == 42.f && hit.type == 9 && hit.dir[2] == 3.f && hit.attacker == 17);
@@ -598,6 +598,42 @@ static void test_host_damage_place()
         net::Reader truncated(w.data.data(), n);
         CHECK(!hit.read(truncated, A));
     }
+}
+
+static void test_legacy_fleet_interpolation()
+{
+    using namespace squadron_logic;
+    const Place A{kSpaceMode, 0x80000011u};
+    net::VelocityEstimate ship;
+    for (int i = 0; i <= 21; ++i) {
+        net::Writer w;
+        w.u16(i);
+        w.u8(0);
+        w.u8(1);
+        w.u8(1);
+        w.data.resize(5 + 55);
+        w.u32(50000 + i * 100);
+        const size_t body = w.size();
+        A.write_suffix(w, true);
+        CHECK(w.size() == body + 8);
+        w.data.resize(body);
+        A.write_suffix(w, false);
+        // Legacy readers look for exactly four bytes after the last ship, even in a mixed session.
+        net::Reader old(w.data.data(), w.size());
+        old.skip(5);
+        double sent = net::snapshot_time(old, 55);
+        ship.update({i * 10.f, 0, 0}, 1 + i * 0.1 + (i == 20 ? 0.075 : 0), sent);
+        if (i == 21)
+            CHECK(w.size() == body && sent == 52.1);
+    }
+    printf("  legacy ship speed after jitter: %.1f\n", ship.vel.x);
+    CHECK(std::fabs(ship.vel.x - 100.f) < 0.01f);
+    net::Writer hit;
+    HostHit{9, 42.f, 7, {1.f, 2.f, 3.f}}.write(hit, A, false);
+    CHECK(hit.size() == 22);
+    net::Writer damage;
+    HostDamage{42.f, 7, {1.f, 2.f, 3.f}, 9}.write(damage, A, false);
+    CHECK(damage.size() == 22);
 }
 
 static void test_direct_fleet_jump()
@@ -620,7 +656,7 @@ static void test_direct_fleet_jump()
             w.u32(123000);
         }
         const size_t prefix = w.size();
-        A.write_suffix(w);
+        A.write_suffix(w, true);
         net::Reader same(w.data.data(), w.size()), jumped(w.data.data(), w.size()), legacy(w.data.data(), prefix);
         CHECK(!read_host_state(jumped, B));
         CHECK(read_host_state(legacy, B) && legacy.left() == prefix);
@@ -637,7 +673,7 @@ static void test_direct_fleet_jump()
 
     // The same numeric ship id in B does not make a guest's old hit applicable.
     net::Writer w;
-    HostHit{9, 42.f, 7, {1.f, 2.f, 3.f}}.write(w, A);
+    HostHit{9, 42.f, 7, {1.f, 2.f, 3.f}}.write(w, A, true);
     HostHit hit;
     net::Reader same(w.data.data(), w.size()), jumped(w.data.data(), w.size()), legacy(w.data.data(), 22);
     CHECK(!hit.read(jumped, B));
@@ -1391,6 +1427,7 @@ int main()
     test_deferred_rescue();
     test_host_damage_place();
     test_direct_fleet_jump();
+    test_legacy_fleet_interpolation();
     test_fleet_leads();
     test_audit_0717();
     test_colonize_mission();

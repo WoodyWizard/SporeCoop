@@ -38,8 +38,10 @@ struct Place {
     bool operator==(const Place& o) const { return mode == o.mode && world == o.world; }
     bool operator!=(const Place& o) const { return !(*this == o); }
 
-    void write_suffix(net::Writer& w) const
+    void write_suffix(net::Writer& w, bool extended) const
     {
+        if (!extended)
+            return;
         w.u32(mode);
         w.u32(world);
     }
@@ -81,14 +83,14 @@ struct HostHit {
     int32_t type = 0;
     float dir[3] = {};
 
-    void write(net::Writer& w, Place source) const
+    void write(net::Writer& w, Place source, bool extended) const
     {
         w.u16(ship);
         w.f32(damage);
         w.u32((uint32_t)type);
         for (float v : dir)
             w.f32(v);
-        source.write_suffix(w);
+        source.write_suffix(w, extended);
     }
 
     bool read(net::Reader& r, Place here)
@@ -108,7 +110,7 @@ struct HostDamage {
     float dir[3] = {};
     uint16_t attacker = 0;
 
-    void write(net::Writer& w, Place source) const
+    void write(net::Writer& w, Place source, bool extended) const
     {
         w.f32(damage);
         w.u32((uint32_t)type);
@@ -116,7 +118,7 @@ struct HostDamage {
             w.f32(v);
         w.u16(attacker);
         // Legacy MSG_UFO_DAMAGE readers stop after the 22-byte prefix.
-        source.write_suffix(w);
+        source.write_suffix(w, extended);
     }
 
     bool read(net::Reader& r, Place here)
