@@ -209,6 +209,28 @@ static void test_forget_puppets()
     }
 }
 
+static void test_first_pose()
+{
+    for (auto mode : {modes::kCreature, modes::kSpace}) {
+        modes::PuppetSpawn req{{}, mode, 9, 4, 2};
+        req.pose.flags = net::PF_IN_WORLD | net::PF_RUNNING | net::PF_SNEAKING;
+        req.pose.health = 28;
+        req.pose.pos.x = 42;
+        for (auto join : {2u, 3u}) {
+            int drives = 0;
+            bool made = false;
+            req.spawn_and_drive([&](const auto&) { made = true; },
+                                [&] { return made && req.current(mode, 9, 4, join); },
+                                [&](const net::PlayerState& pose) {
+                                    ++drives;
+                                    CHECK(pose.health == 28 && pose.pos.x == 42);
+                                    CHECK((pose.flags & net::PF_RUNNING) && (pose.flags & net::PF_SNEAKING));
+                                });
+            CHECK(made && drives == (join == 2));
+        }
+    }
+}
+
 static void test_puppet_spawns()
 {
     static modes::PuppetSpawns spawns;
@@ -247,6 +269,7 @@ static void test_puppet_spawns()
 
 int main()
 {
+    test_first_pose();
     test_puppet_spawns();
     test_forget_puppets();
     percents();

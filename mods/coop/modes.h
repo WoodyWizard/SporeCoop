@@ -59,6 +59,15 @@ struct PuppetSpawn {
     net::PlayerState pose;
     uint32_t mode, world, epoch, join;
 
+    // Spawn may call back into the simulation. Only drive the binding that survived it.
+    template<class Spawn, class Bound, class Drive>
+    void spawn_and_drive(Spawn spawn, Bound bound, Drive drive) const
+    {
+        spawn(pose);
+        if (bound())
+            drive(pose);
+    }
+
     bool current(uint32_t m, uint32_t w, uint32_t e, uint32_t j) const
     {
         return mode == m && world == w && epoch == e && join == j;
