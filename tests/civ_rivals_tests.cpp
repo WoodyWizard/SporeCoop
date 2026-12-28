@@ -326,6 +326,48 @@ static void test_paid_air_relocks()
     assert(guest_key == 70 && guest.empty());
 }
 
+static void test_draft_save_slots()
+{
+    using Slot = std::array<uint32_t, 3>;
+    AppliedDesign rec{{0, 0, 0}, {70, 71, 72}};
+    const Slot paid{70, 71, 72};
+    Slot slot{};
+    rec.save_slot(true, slot.data(), 0x1001, true);
+    rec.save_slot(false, slot.data(), 0x1001, true);
+    assert(slot == Slot{}); // The fourth city was lost and Air was already cleared.
+    rec.save_slot(true, slot.data(), 0x1001, false);
+    rec.save_slot(false, slot.data(), 0x1001, false);
+    assert(slot == Slot{}); // An untouched zero slot is not proof of a save swap.
+    slot = paid;
+    rec.save_slot(true, slot.data(), 0x1001, false);
+    assert(slot == Slot{});
+    rec.save_slot(false, slot.data(), 0x1001, true);
+    assert(slot == Slot{}); // Recheck the unlock on save end.
+    slot = paid;
+    rec.save_slot(true, slot.data(), 0x1001, false);
+    rec.save_slot(false, slot.data(), 0x1001, false);
+    assert(slot == paid);
+    rec.save_slot(true, slot.data(), 0x1001, false);
+    slot[2] = 1;
+    rec.save_slot(false, slot.data(), 0x1001, false);
+    assert((slot == Slot{0, 0, 1}));
+    slot = paid;
+    rec.save_slot(true, slot.data(), 0x1001, false);
+    rec.save_slot(false, slot.data(), 0x1002, false);
+    assert(slot == Slot{} && !rec.stripped_pol);
+
+    AppliedDesign npc{{11, 12, 13}, {}};
+    slot = {};
+    npc.save_slot(true, slot.data(), 0x1001, true);
+    assert((slot == Slot{11, 12, 13})); // Only the original NPC key goes to disk.
+    npc.save_slot(false, slot.data(), 0x1001, true);
+    assert(slot == Slot{});
+    slot = {11, 12, 13};
+    npc.save_slot(true, slot.data(), 0x1001, true);
+    npc.save_slot(false, slot.data(), 0x1001, true);
+    assert((slot == Slot{11, 12, 13})); // No inverse swap when the slot already held the NPC key.
+}
+
 static void test_draft_buyer_rejoins()
 {
     static unsigned delivered = 0;
@@ -2068,6 +2110,7 @@ int main()
     test_host_draft_dispatch();
     test_draft_admission_and_advance();
     test_paid_air_relocks();
+    test_draft_save_slots();
     test_draft_buyer_rejoins();
     test_applied_draft_reclaim();
     test_draft_visible_models();

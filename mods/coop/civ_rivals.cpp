@@ -456,7 +456,7 @@ struct PendingTakeoverNotice {
     bool pending = false;
 };
 static PendingTakeoverNotice g_pending_takeover[kMaxPlayers]; // BUG-2031: defer takeover notice until guest enters kCiv
-static std::map<std::pair<uint32_t, uint32_t>, std::array<uint32_t, 3>> g_saved_air_designs; // BUG-2032: cleared NPC air keys
+static std::map<std::pair<uint32_t, uint32_t>, AppliedDesign> g_saved_air_designs; // BUG-2032: cleared NPC air keys
 static double g_last_sw_cap_notice = -100.0;   // BUG-2033: throttle superweapon capital protection toast
 static double g_last_buy_block_notice = -100.0; // BUG-2033: throttle invalid buyout toast
 static bool g_in_global_sw_launch = false; // GD-36: suppress 0x05776D99 auto-war during Tier-3 global superweapon
@@ -940,7 +940,8 @@ static void enforce_civ_air_designs(void* civ)
                 if (!g_saved_air_designs.count(mk)) {
                     // Losing the fourth city can re-lock an already applied design.
                     auto it = g_applied_designs.find({(uint8_t)player_of_pol(pol), did});
-                    g_saved_air_designs[mk] = air_restore_key(cur, it == g_applied_designs.end() ? nullptr : &it->second);
+                    const auto orig = air_restore_key(cur, it == g_applied_designs.end() ? nullptr : &it->second);
+                    std::copy_n(orig.data(), 3, g_saved_air_designs[mk].orig);
                 }
                 thiscall<void>(a_CivSetDesign, civ, did, kZeroKey);
             }
@@ -953,7 +954,7 @@ static void enforce_civ_air_designs(void* civ)
                 continue;
             uint32_t* cur = thiscall<uint32_t*>(civ::a_DesignKey, civ, (int)did);
             if (!cur || (!cur[0] && !cur[1] && !cur[2]))
-                thiscall<void>(a_CivSetDesign, civ, did, it->second.data());
+                thiscall<void>(a_CivSetDesign, civ, did, it->second.orig);
             g_saved_air_designs.erase(it);
         }
     }
@@ -1292,7 +1293,7 @@ static void save_guest_designs_strip(bool start)
     // TCV-03: Do not early-return before restoring g_saved_air_designs when g_applied_designs is empty.
     if (!civ::a_DesignKey)
         return;
-    for (const auto& [k, rec] : g_applied_designs) {
+    for (auto& [k, rec] : g_applied_designs) {
         uint8_t pid = k.first;
         uint32_t did = k.second;
         if (pid >= kMaxPlayers || !g_nations[pid].assigned)
@@ -1303,28 +1304,18 @@ static void save_guest_designs_strip(bool start)
         uint32_t* slot = thiscall<uint32_t*>(civ::a_DesignKey, gc, (int)did);
         if (!slot || !skg::readable(slot, 12))
             continue;
-        if (start && !memcmp(slot, rec.applied, sizeof rec.applied)) {
-            memcpy(slot, rec.orig, 12);
-        } else if (!start && !memcmp(slot, rec.orig, sizeof rec.orig)) {
-            memcpy(slot, rec.applied, 12);
-        }
+        const uint32_t pol = g_nations[pid].pol_id;
+        if (rec.save_slot(start, slot, pol, !start && is_air_vehicle_design(did) && !civ_air_unlocked(gc)))
+            std::copy_n(rec.orig, 3, g_saved_air_designs[{pol, did}].orig);
     }
-    // BUG-2032: Temporarily restore cleared NPC air keys during save so savegames stay intact, then re-zero on end.
-    if (!g_saved_air_designs.empty() && civ::a_DesignKey) {
-        for (const auto& [pk, orig] : g_saved_air_designs) {
-            void* gc = civ_by_pol(pk.first);
-            if (!gc)
-                continue;
-            uint32_t* slot = thiscall<uint32_t*>(civ::a_DesignKey, gc, (int)pk.second);
-            if (!slot || !skg::readable(slot, 12))
-                continue;
-            if (start && !slot[0] && !slot[1] && !slot[2]) {
-                memcpy(slot, orig.data(), 12);
-            } else if (!start && !civ_air_unlocked(gc) && slot[0] == orig[0] && slot[1] == orig[1] &&
-                       slot[2] == orig[2]) {
-                memset(slot, 0, 12);
-            }
-        }
+    // BUG-2032: serialize the original NPC keys, then clear only the slots we actually swapped.
+    for (auto& [pk, rec] : g_saved_air_designs) {
+        void* gc = civ_by_pol(pk.first);
+        if (!gc)
+            continue;
+        uint32_t* slot = thiscall<uint32_t*>(civ::a_DesignKey, gc, (int)pk.second);
+        if (slot && skg::readable(slot, 12))
+            rec.save_slot(start, slot, pk.first, !start && !civ_air_unlocked(gc));
     }
 }
 
@@ -1691,11 +1682,11 @@ static void restore_all_applied()
         restore_applied_for_player(pid, pol, gc);
     }
     if (!g_saved_air_designs.empty() && civ::a_DesignKey) {
-        for (const auto& [pk, orig] : g_saved_air_designs) {
+        for (const auto& [pk, rec] : g_saved_air_designs) {
             if (void* gc = civ_by_pol(pk.first)) {
                 uint32_t* slot = thiscall<uint32_t*>(civ::a_DesignKey, gc, (int)pk.second);
                 if (slot && skg::readable(slot, 12) && !slot[0] && !slot[1] && !slot[2])
-                    memcpy(slot, orig.data(), 12);
+                    memcpy(slot, rec.orig, 12);
             }
         }
         g_saved_air_designs.clear();
@@ -2038,11 +2029,11 @@ static void reset_state(bool defer_native, bool keep_draft, bool discard_native)
                     restore_applied_entries(gc, has_s ? &srec : nullptr, drecs);
             }
             if (!saved_air_restore.empty() && civ::a_DesignKey) {
-                for (const auto& [pk, orig] : saved_air_restore) {
+                for (const auto& [pk, rec] : saved_air_restore) {
                     if (void* gc = civ_by_pol(pk.first)) {
                         uint32_t* slot = thiscall<uint32_t*>(civ::a_DesignKey, gc, (int)pk.second);
                         if (slot && skg::readable(slot, 12) && !slot[0] && !slot[1] && !slot[2])
-                            memcpy(slot, orig.data(), 12);
+                            memcpy(slot, rec.orig, 12);
                     }
                 }
             }
@@ -2373,6 +2364,10 @@ static bool g_rivals_designs_reg = species::on_change("civ_rivals.designs", [](u
 static void on_save_start()
 {
     g_in_save = true;
+    for (auto& [k, rec] : g_applied_designs)
+        rec.stripped_pol = 0;
+    for (auto& [k, rec] : g_saved_air_designs)
+        rec.stripped_pol = 0;
     restore_perspective(true);
     save_guest_designs_strip(true);
 }

@@ -3,6 +3,7 @@
 #pragma once
 
 #include <map>
+#include <utility>
 
 #include "civ_rivals_logic.h"
 #include "net/dbpf.h"
@@ -40,6 +41,25 @@ dbpf::Key resolve_draft_model(const DraftApplyMsg& m, uint8_t winner, WinnerDesi
 struct AppliedDesign {
     uint32_t orig[3] = {};
     uint32_t applied[3] = {};
+    uint32_t stripped_pol = 0;
+
+    // Return true when the native key must stay parked because Air re-locked during the save.
+    bool save_slot(bool start, uint32_t* slot, uint32_t pol, bool locked)
+    {
+        if (start) {
+            stripped_pol = std::equal(slot, slot + 3, applied) && !std::equal(slot, slot + 3, orig) ? pol : 0;
+            if (stripped_pol)
+                std::copy_n(orig, 3, slot);
+        } else if (std::exchange(stripped_pol, 0u) == pol && pol && std::equal(slot, slot + 3, orig)) {
+            if (locked) {
+                std::fill_n(slot, 3, 0u);
+                return true;
+            }
+            if (applied[0])
+                std::copy_n(applied, 3, slot);
+        }
+        return false;
+    }
 };
 
 inline std::array<uint32_t, 3> air_restore_key(const uint32_t* cur, const AppliedDesign* record)
