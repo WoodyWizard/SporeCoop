@@ -1826,6 +1826,15 @@ inline int parse_civ_specialty_arg(const char* s)
 
 constexpr double kStartingSpecPickWindow = 120.0; // GD-37: 120 s window after nation assignment/takeover
 
+inline std::string specialty_hint(int sp)
+{
+    const char* sp_nm = i18n::tr(civ_specialty_name(sp), civ_specialty_name_ru(sp));
+    char nb[256];
+    std::snprintf(nb, sizeof nb, i18n::tr("F9 -> Rivals: %s. Change once in %d s, before buying a vehicle or taking a 2nd city."),
+                  sp_nm[0] ? sp_nm : i18n::tr("Unknown"), (int)kStartingSpecPickWindow);
+    return nb;
+}
+
 // BUG-1590 / GD-37: each player (Host or Guest) may change starting specialty AT MOST ONCE per Civ match,
 // only while owning 1 city (their capital), within 120 s of takeover, and with 0 extra purchased specialty vehicles.
 inline bool can_pick_starting_specialty(bool assigned, int owned_cities, int target_spec,

@@ -6,6 +6,7 @@
 
 #include "civ_logic.h"
 #include "civ_rivals_logic.h"
+#include "notify_text.h"
 #include "swap_ledger.h"
 
 using namespace civ_rivals_logic;
@@ -1691,6 +1692,19 @@ static void test_pass4_ver_game_01_swap_ledger_borrow_unwind()
 
 int main()
 {
+    for (int n = 0; n < (int)i18n::Lang::Count; ++n) {
+        i18n::set_lang((i18n::Lang)n);
+        for (int sp = 0; sp <= 2; ++sp) {
+            auto hint = specialty_hint(sp);
+            auto lines = notify_text::lines_of(hint, 432.f);
+            assert(!lines.back().ends_with("..."));
+            assert(lines.front().find("F9") != std::string::npos);
+            assert(hint.find("120") != std::string::npos);
+            assert(hint.find(i18n::tr(civ_specialty_name(sp), civ_specialty_name_ru(sp))) != std::string::npos);
+        }
+    }
+    i18n::set_lang(i18n::Lang::En);
+
     test_base_distance_selection();
     test_combat_capture_and_capital_inviolability();
     test_offline_order_notice();

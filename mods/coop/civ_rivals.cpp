@@ -1954,14 +1954,7 @@ static void apply_guest_perspective(bool force_sweep = false)
         // BUG-1590, BUG-1595: local-only toast via C.feed (never C.notice, which broadcasts to all peers).
         if (g_fix_civ_spec_pick && !g_spec_hint_shown && can_pick_my_specialty() && C.feed) {
             g_spec_hint_shown = true;
-            int sp = my_capital_specialty();
-            const char* sp_nm = i18n::tr(civ_specialty_name(sp), civ_specialty_name_ru(sp));
-            char nb[220];
-            snprintf(nb, sizeof nb, "%s: %s. %s",
-                     i18n::tr("Starting specialty"),
-                     sp_nm[0] ? sp_nm : i18n::tr("Unknown"),
-                     i18n::tr("Choose Military / Religious / Economic in F9 -> Rivals (before 2nd city)"));
-            C.feed(nb);
+            C.feed(specialty_hint(my_capital_specialty()));
         }
     }
 }
