@@ -2013,6 +2013,20 @@ static void test_updater_security_and_semver()
     CHECK(r.pack_url == "https://github.com/WoodyWizard/SporeCoop/releases/download/v0.9.0/SporeCoop-0.9.0.pack");
     CHECK(r.sums_url == "https://github.com/WoodyWizard/SporeCoop/releases/download/v0.9.0/SHA256SUMS.txt");
 
+    // A dropped chunked response may end after a tag or even after all assets.
+    // Partial metadata must not suppress the updater's release-page fallback.
+    const std::string one = injected;
+    const std::string list = "[" + one + "]";
+    std::vector<upd::Release> releases;
+    CHECK(upd::parse_releases(list, releases, gh_api) && releases.size() == 1);
+    CHECK(!upd::parse_release(R"({"tag_name":"v0.9.0",)", r, gh_api));
+    CHECK(!upd::parse_release(one.substr(0, one.find("SHA256SUMS.txt")), r, gh_api));
+    CHECK(!upd::parse_release(one.substr(0, one.size() - 1), r, gh_api));
+    CHECK(r.tag.empty() && r.pack_url.empty() && r.sums_url.empty());
+    CHECK(!upd::parse_releases(list.substr(0, list.size() - 1), releases, gh_api));
+    CHECK(!upd::parse_releases("[" + one + ",{", releases, gh_api));
+    CHECK(releases.empty());
+
     // Body-only fake download URL must not produce any pack_url
     const char* body_only = R"({
       "tag_name": "v0.9.0",

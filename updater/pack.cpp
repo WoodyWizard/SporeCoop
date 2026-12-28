@@ -736,9 +736,10 @@ bool allowed_download_url(const std::string& url, const std::string& api_url)
     return ieq_ascii_n(url, host.size(), prefix.substr(host.size()));
 }
 
-bool parse_release(const std::string& json, Release& out, const std::string& api_url)
+bool parse_release(const std::string& json, Release& result, const std::string& api_url)
 {
-    out = Release{};
+    result = Release{};
+    Release out;
     size_t i = 0;
     skip_ws(json, i);
     if (i >= json.size() || json[i] != '{')
@@ -751,26 +752,26 @@ bool parse_release(const std::string& json, Release& out, const std::string& api
         skip_ws(json, i);
         std::string key;
         if (!read_json_string(json, i, key))
-            break;
+            return false;
         skip_ws(json, i);
         if (i >= json.size() || json[i] != ':')
-            break;
+            return false;
         i++;
         skip_ws(json, i);
         if (i >= json.size())
-            break;
+            return false;
         if (key == "tag_name" && json[i] == '"') {
             if (!read_json_string(json, i, out.tag))
-                break;
+                return false;
         } else if (key == "html_url" && json[i] == '"') {
             if (!read_json_string(json, i, out.page_url))
-                break;
+                return false;
         } else if (key == "prerelease") {
             bool b = false;
             if (read_json_bool(json, i, b))
                 out.prerelease = b;
             else if (!skip_json_value(json, i, 1))
-                break;
+                return false;
         } else if (key == "assets" && json[i] == '[') {
             i++;
             skip_ws(json, i);
@@ -789,16 +790,16 @@ bool parse_release(const std::string& json, Release& out, const std::string& api
                                 skip_ws(json, i);
                                 std::string ak;
                                 if (!read_json_string(json, i, ak))
-                                    goto done_parse;
+                                    return false;
                                 skip_ws(json, i);
                                 if (i >= json.size() || json[i] != ':')
-                                    goto done_parse;
+                                    return false;
                                 i++;
                                 skip_ws(json, i);
                                 if (ak == "browser_download_url" && i < json.size() && json[i] == '"') {
                                     std::string url;
                                     if (!read_json_string(json, i, url))
-                                        goto done_parse;
+                                        return false;
                                     if (allowed_download_url(url, api_url)) {
                                         size_t sl = url.find_last_of('/');
                                         std::string name = sl == std::string::npos ? url : url.substr(sl + 1);
@@ -811,11 +812,11 @@ bool parse_release(const std::string& json, Release& out, const std::string& api
                                     }
                                 } else {
                                     if (!skip_json_value(json, i, 2))
-                                        goto done_parse;
+                                        return false;
                                 }
                                 skip_ws(json, i);
                                 if (i >= json.size())
-                                    goto done_parse;
+                                    return false;
                                 if (json[i] == ',') {
                                     i++;
                                     continue;
@@ -824,15 +825,15 @@ bool parse_release(const std::string& json, Release& out, const std::string& api
                                     i++;
                                     break;
                                 }
-                                goto done_parse;
+                                return false;
                             }
                         }
                     } else if (!skip_json_value(json, i, 2)) {
-                        goto done_parse;
+                        return false;
                     }
                     skip_ws(json, i);
                     if (i >= json.size())
-                        goto done_parse;
+                        return false;
                     if (json[i] == ',') {
                         i++;
                         continue;
@@ -841,29 +842,32 @@ bool parse_release(const std::string& json, Release& out, const std::string& api
                         i++;
                         break;
                     }
-                    goto done_parse;
+                    return false;
                 }
             }
         } else {
             if (!skip_json_value(json, i, 1))
-                break;
+                return false;
         }
         skip_ws(json, i);
         if (i >= json.size())
-            break;
+            return false;
         if (json[i] == ',') {
             i++;
             continue;
         }
-        if (json[i] == '}')
-            break;
-        break;
+        if (json[i++] != '}')
+            return false;
+        skip_ws(json, i);
+        if (i != json.size() || out.tag.empty())
+            return false;
+        out.version = out.tag[0] == 'v' || out.tag[0] == 'V' ? out.tag.substr(1) : out.tag;
+        if (out.version.empty())
+            return false;
+        result = std::move(out);
+        return true;
     }
-done_parse:
-    if (out.tag.empty())
-        return false;
-    out.version = out.tag[0] == 'v' || out.tag[0] == 'V' ? out.tag.substr(1) : out.tag;
-    return !out.version.empty();
+    return false;
 }
 
 bool parse_releases(const std::string& json, std::vector<Release>& out, const std::string& api_url)
@@ -871,59 +875,44 @@ bool parse_releases(const std::string& json, std::vector<Release>& out, const st
     out.clear();
     size_t i = 0;
     skip_ws(json, i);
-    if (i >= json.size() || json[i] != '[')
+    if (i >= json.size() || json[i++] != '[')
         return false;
-    int arr_depth = 0, obj_depth = 0;
-    bool in_str = false, esc = false;
-    size_t obj_start = std::string::npos;
-    for (; i < json.size() && out.size() < 64; i++) {
-        char c = json[i];
-        if (in_str) {
-            if (esc)
-                esc = false;
-            else if (c == '\\')
-                esc = true;
-            else if (c == '"')
-                in_str = false;
-            continue;
-        }
-        if (c == '"') {
-            in_str = true;
-            continue;
-        }
-        if (c == '[')
-            arr_depth++;
-        else if (c == ']') {
-            arr_depth--;
-            if (arr_depth <= 0)
-                break;
-        } else if (c == '{') {
-            if (arr_depth == 1 && obj_depth == 0)
-                obj_start = i;
-            obj_depth++;
-        } else if (c == '}') {
-            if (obj_depth > 0)
-                obj_depth--;
-            if (arr_depth == 1 && obj_depth == 0 && obj_start != std::string::npos) {
-                std::string obj = json.substr(obj_start, i - obj_start + 1);
-                obj_start = std::string::npos;
-                if (json_top_bool(obj, "draft"))
-                    continue;
-                Release r;
-                if (!parse_release(obj, r, api_url) || r.pack_url.empty() || r.sums_url.empty())
-                    continue;
+    // Publish only a complete response, even if the first few entries were installable.
+    std::vector<Release> releases;
+    for (;;) {
+        skip_ws(json, i);
+        size_t start = i;
+        if (!skip_json_value(json, i, 1))
+            return false;
+        if (json[start] == '{' && releases.size() < 64) {
+            std::string obj = json.substr(start, i - start);
+            Release r;
+            if (!json_top_bool(obj, "draft") && parse_release(obj, r, api_url) &&
+                !r.pack_url.empty() && !r.sums_url.empty()) {
                 bool dup = false;
-                for (const auto& x : out)
+                for (const auto& x : releases)
                     if (ieq_ascii(x.version, r.version)) {
                         dup = true;
                         break;
                     }
                 if (!dup)
-                    out.push_back(std::move(r));
+                    releases.push_back(std::move(r));
             }
         }
+        skip_ws(json, i);
+        if (i >= json.size())
+            return false;
+        char delim = json[i++];
+        if (delim == ']')
+            break;
+        if (delim != ',')
+            return false;
     }
-    return !out.empty();
+    skip_ws(json, i);
+    if (i != json.size() || releases.empty())
+        return false;
+    out = std::move(releases);
+    return true;
 }
 
 std::string releases_api_url(const std::string& api_url)
