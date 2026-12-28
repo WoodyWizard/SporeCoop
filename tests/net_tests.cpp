@@ -7252,6 +7252,95 @@ static void test_net07_dbpf_reject_oob_entries()
     }
 }
 
+// NET-10: A single delayed or crafted ACK for an ancient unacked packet (within kSentSeqMaxAge=16384)
+// must not poison SRTT or inflate RTO / silent_rto to minutes; underflowed timestamps must not wrap.
+static void test_net10_rtt_rto_clamp()
+{
+    printf("connection: NET-10 ACK RTT sample clamp and RTO/silent_rto upper cap\n");
+    auto noop = [](uint8_t, Reader&) {};
+    auto make_ack_pkt = [](uint32_t conn_id, uint16_t seq, uint16_t ack) {
+        Writer w;
+        w.u32(kMagic);
+        w.u16(kProtoVersion);
+        w.u32(conn_id);
+        w.u16(seq);
+        w.u16(ack);
+        uint64_t zero = 0;
+        w.raw(&zero, 8);
+        w.raw(&zero, 8);
+        w.u8(0);
+        return w.data;
+    };
+
+    // 1. Single 10-minute-old crafted ACK (exact NET-10 attack vector)
+    {
+        Connection a;
+        a.conn_id = 0x10101010u;
+        Writer w;
+        w.u32(1);
+        a.send_reliable(MSG_CHAT, w);
+        std::vector<uint8_t> pkt;
+        uint32_t t0 = 1000;
+        CHECK(a.build_packet(t0, pkt)); // seq 1, dropped (stays in sent_rel_)
+        uint32_t t_late = t0 + 600000u; // 10 minutes later (< kSentSeqMaxAge packets elapsed)
+        auto crafted_ack = make_ack_pkt(a.conn_id, 1, 1);
+        CHECK(a.on_packet(crafted_ack.data(), crafted_ack.size(), t_late, noop));
+        CHECK(a.rtt_ms <= 650.f); // baseline exploded to 60090 ms
+
+        // Send a new reliable packet that gets lost on a silent link: must resend within <= 5100 ms (never 6 min)
+        Writer w2;
+        w2.u32(2);
+        a.send_reliable(MSG_CHAT, w2);
+        uint32_t t_send = t_late + 100u;
+        CHECK(a.build_packet(t_send, pkt)); // initial send (dropped)
+        uint32_t resends_before = a.stats.resends;
+        CHECK(a.build_packet(t_send + 5100u, pkt));
+        CHECK(a.stats.resends == resends_before + 1u);
+    }
+
+    // 2. Repeated 10-minute-old ACKs must remain bounded (rtt_ms <= 5000 ms, silent_rto <= 5000 ms)
+    {
+        Connection a;
+        a.conn_id = 0x20202020u;
+        uint32_t t0 = 1000;
+        std::vector<uint8_t> pkt;
+        for (uint16_t s = 1; s <= 40; s++) {
+            Writer w;
+            w.u32(s);
+            a.send_reliable(MSG_CHAT, w);
+            CHECK(a.build_packet(t0, pkt));
+        }
+        uint32_t t_late = t0 + 600000u;
+        for (uint16_t s = 1; s <= 40; s++) {
+            auto ack = make_ack_pkt(a.conn_id, s, s);
+            CHECK(a.on_packet(ack.data(), ack.size(), t_late, noop));
+        }
+        CHECK(a.rtt_ms <= 5000.f);
+        Writer w2;
+        w2.u32(99);
+        a.send_reliable(MSG_CHAT, w2);
+        uint32_t t_send = t_late + 100u;
+        CHECK(a.build_packet(t_send, pkt));
+        uint32_t resends_before = a.stats.resends;
+        CHECK(a.build_packet(t_send + 5100u, pkt));
+        CHECK(a.stats.resends == resends_before + 1u);
+    }
+
+    // 3. Backwards timestamp (now < p.time) must clamp to 0 ms, never wrap to ~4.29e9 ms
+    {
+        Connection a;
+        a.conn_id = 0x30303030u;
+        Writer w;
+        w.u32(7);
+        a.send_reliable(MSG_CHAT, w);
+        std::vector<uint8_t> pkt;
+        CHECK(a.build_packet(5000u, pkt));
+        auto ack = make_ack_pkt(a.conn_id, 1, 1);
+        CHECK(a.on_packet(ack.data(), ack.size(), 4990u, noop));
+        CHECK(std::isfinite(a.rtt_ms) && a.rtt_ms <= 100.f);
+    }
+}
+
 int main(int argc, char** argv)
 {
     if (argc == 2 && std::string(argv[1]) == "--fakepeer-host")
@@ -7444,6 +7533,7 @@ int main(int argc, char** argv)
         {"test_session_split_receive_flush", test_session_split_receive_flush},
         {"test_bug2130_initial_pose_after_welcome", test_bug2130_initial_pose_after_welcome},
         {"test_net07_dbpf_reject_oob_entries", test_net07_dbpf_reject_oob_entries},
+        {"test_net10_rtt_rto_clamp", test_net10_rtt_rto_clamp},
     };
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {
         if (!run_this(tests[i].first, i))

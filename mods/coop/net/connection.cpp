@@ -133,13 +133,16 @@ void Connection::send_unreliable(uint8_t type, const Writer& w, bool first)
 
 bool Connection::build_packet(uint32_t now, std::vector<uint8_t>& out, bool reliable_first)
 {
-    uint32_t rto = (uint32_t)std::max(100.f, rtt_ms * 1.5f + 20.f);
+    // NET-10: cap RTO and silent_rto so delayed or crafted ACKs cannot stretch recovery to minutes.
+    static constexpr uint32_t kMaxRtoMs = 2000u;
+    static constexpr uint32_t kMaxSilentRtoMs = 5000u;
+    uint32_t rto = std::min((uint32_t)std::max(100.f, rtt_ms * 1.5f + 20.f), kMaxRtoMs);
     uint16_t oldest = rel_out_.empty() ? 0 : rel_out_.front().rel_id; // rel_out_ is in rel_id order
     // BUG-0405: a guest that loads reads and acks its packets once per frame (frames of 200-950 ms):
     // every message sent in the last stall was resent at the rto although it waited in the guest's
     // socket. A message is sent again when a packet sent after it was acknowledged (it was lost) or
     // when the peer has said nothing for a long while (both lost, or a stall); the rto first in both.
-    uint32_t silent_rto = std::max<uint32_t>(rto * 4, 1000);
+    uint32_t silent_rto = std::min(std::max<uint32_t>(rto * 4, 1000u), kMaxSilentRtoMs);
     bool evidence = g_fix.bulk_acks;
     auto due = [&](const OutMsg& m) {
         if ((uint16_t)(m.rel_id - oldest) >= kRelWindow)
@@ -278,8 +281,12 @@ void Connection::ack_packet(SentPkt& p, uint32_t now)
         newest_acked_seq_ = p.seq;
         any_acked_ = true;
     }
-    float sample = (float)(now - p.time);
-    rtt_ms = rtt_ms * 0.9f + sample * 0.1f;
+    // NET-10: guard unsigned underflow and clamp ACK RTT sample so one delayed or crafted ACK
+    // (retained under kSentSeqMaxAge = 16384) cannot poison SRTT or inflate silent_rto to minutes.
+    static constexpr float kMaxRttSampleMs = 5000.f;
+    uint32_t raw_ms = (int32_t)(now - p.time) > 0 ? (now - p.time) : 0u;
+    float sample = std::min((float)raw_ms, kMaxRttSampleMs);
+    rtt_ms = std::min(rtt_ms * 0.9f + sample * 0.1f, kMaxRttSampleMs);
     // BUG-0651: the ring's sample without this game's own read wait (half the time since its previous read)
     float own = 0;
     if (poll_prev_ms) {
