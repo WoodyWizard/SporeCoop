@@ -6,7 +6,7 @@
 // So every guest agrees on the leader (an older guest is simply not in the table), and a leader keeps its place
 // while it stays there: a player that arrives later never takes the lead (its game's natives are fresh, the
 // leader's are the ones the place has been fighting), and a short zoom out to the galaxy keeps it too (kLeaderGrace).
-// The host still sends MSG_UFO_STATE / HIT / DAMAGE directly. DAMAGE may include a source place.
+// Direct MSG_UFO_STATE / HIT / DAMAGE packets may include a source place after the legacy payload.
 #pragma once
 
 #include <algorithm>
@@ -37,6 +37,69 @@ struct Place {
     bool valid() const { return mode == kSpaceMode && world != 0; }
     bool operator==(const Place& o) const { return mode == o.mode && world == o.world; }
     bool operator!=(const Place& o) const { return !(*this == o); }
+
+    void write_suffix(net::Writer& w) const
+    {
+        w.u32(mode);
+        w.u32(world);
+    }
+
+    bool accepts_source(net::Reader& r) const
+    {
+        if (!r.ok() || !valid())
+            return false;
+        if (!r.left())
+            return true; // legacy sender
+        const Place source{r.u32(), r.u32()};
+        return r.ok() && source == *this;
+    }
+};
+
+constexpr uint8_t kShotChunk = 0xFE;
+
+inline bool read_host_state(net::Reader& r, Place here)
+{
+    // Validate before enqueueing. Keep the legacy body intact for snapshot_time's exact length check.
+    net::Reader tail = r;
+    tail.u16(); // cycle
+    const uint8_t chunk = tail.u8(), chunks = tail.u8(), count = tail.u8();
+    const bool shots = chunk == kShotChunk && chunks == 0;
+    if (!tail.skip(count * (shots ? 43u : 55u)))
+        return false;
+    if (!shots && tail.left())
+        tail.u32(); // snapshot time, absent on the oldest senders
+    const size_t prefix = r.left() - tail.left();
+    if (!here.accepts_source(tail))
+        return false;
+    r = net::Reader(r.cur(), prefix);
+    return true;
+}
+
+struct HostHit {
+    uint16_t ship = 0;
+    float damage = 0;
+    int32_t type = 0;
+    float dir[3] = {};
+
+    void write(net::Writer& w, Place source) const
+    {
+        w.u16(ship);
+        w.f32(damage);
+        w.u32((uint32_t)type);
+        for (float v : dir)
+            w.f32(v);
+        source.write_suffix(w);
+    }
+
+    bool read(net::Reader& r, Place here)
+    {
+        ship = r.u16();
+        damage = r.f32();
+        type = (int32_t)r.u32();
+        for (float& v : dir)
+            v = r.f32();
+        return std::isfinite(damage) && net::finite3(dir) && here.accepts_source(r);
+    }
 };
 
 struct HostDamage {
@@ -53,8 +116,7 @@ struct HostDamage {
             w.f32(v);
         w.u16(attacker);
         // Legacy MSG_UFO_DAMAGE readers stop after the 22-byte prefix.
-        w.u32(source.mode);
-        w.u32(source.world);
+        source.write_suffix(w);
     }
 
     bool read(net::Reader& r, Place here)
@@ -64,12 +126,7 @@ struct HostDamage {
         for (float& v : dir)
             v = r.f32();
         attacker = r.u16();
-        if (!r.ok() || !std::isfinite(damage) || !net::finite3(dir) || !here.valid())
-            return false;
-        if (!r.left())
-            return true; // legacy host
-        const Place source{r.u32(), r.u32()};
-        return r.ok() && source == here;
+        return std::isfinite(damage) && net::finite3(dir) && here.accepts_source(r);
     }
 };
 

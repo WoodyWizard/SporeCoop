@@ -9,6 +9,7 @@
 #include <set>
 
 #include "captain_logic.h"
+#include "net/interp.h"
 #define OWN_CAPTAIN_PORTABLE_ONLY
 #include "own_captain.h"
 #include "player_store.h"
@@ -596,6 +597,56 @@ static void test_host_damage_place()
     for (size_t n = prefix + 1; n < w.size(); ++n) {
         net::Reader truncated(w.data.data(), n);
         CHECK(!hit.read(truncated, A));
+    }
+}
+
+static void test_direct_fleet_jump()
+{
+    using namespace squadron_logic;
+    const Place A{kSpaceMode, 0x80000011u}, B{kSpaceMode, 0x80000022u};
+    // Both ends jumped to B before the host's snapshot and shot list from A arrived.
+    for (bool shots : {false, true}) {
+        net::Writer w;
+        w.u16(17);
+        w.u8(shots ? kShotChunk : 0);
+        w.u8(shots ? 0 : 1);
+        w.u8(1);
+        w.u16(9);
+        w.u8(1);
+        w.data.resize(5 + (shots ? 43 : 55));
+        if (!shots) {
+            net::Reader oldest(w.data.data(), w.size());
+            CHECK(read_host_state(oldest, B)); // snapshots before the optional timestamp
+            w.u32(123000);
+        }
+        const size_t prefix = w.size();
+        A.write_suffix(w);
+        net::Reader same(w.data.data(), w.size()), jumped(w.data.data(), w.size()), legacy(w.data.data(), prefix);
+        CHECK(!read_host_state(jumped, B));
+        CHECK(read_host_state(legacy, B) && legacy.left() == prefix);
+        CHECK(read_host_state(same, A) && same.left() == prefix);
+        if (!shots) {
+            same.skip(5);
+            CHECK(net::snapshot_time(same, 55) == 123.0);
+        }
+        for (size_t n = prefix + 1; n < w.size(); ++n) {
+            net::Reader partial(w.data.data(), n);
+            CHECK(!read_host_state(partial, A));
+        }
+    }
+
+    // The same numeric ship id in B does not make a guest's old hit applicable.
+    net::Writer w;
+    HostHit{9, 42.f, 7, {1.f, 2.f, 3.f}}.write(w, A);
+    HostHit hit;
+    net::Reader same(w.data.data(), w.size()), jumped(w.data.data(), w.size()), legacy(w.data.data(), 22);
+    CHECK(!hit.read(jumped, B));
+    CHECK(hit.read(same, A) && hit.ship == 9 && hit.damage == 42.f && hit.type == 7 && hit.dir[2] == 3.f);
+    CHECK(hit.read(legacy, B) && hit.ship == 9 && legacy.left() == 0);
+    CHECK(w.size() == 30);
+    for (size_t n = 23; n < w.size(); ++n) {
+        net::Reader partial(w.data.data(), n);
+        CHECK(!hit.read(partial, A));
     }
 }
 
@@ -1311,6 +1362,7 @@ int main()
     test_rejoin_slot_pair();
     test_deferred_rescue();
     test_host_damage_place();
+    test_direct_fleet_jump();
     test_fleet_leads();
     test_audit_0717();
     test_colonize_mission();

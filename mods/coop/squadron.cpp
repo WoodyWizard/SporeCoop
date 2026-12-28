@@ -320,7 +320,7 @@ static bool g_shot_count_fix = true;
 COOP_FIX("space.shot_count", "BUG-1046", g_shot_count_fix,
          "space: a host NPC ship that fires again after a pause shows one shot on the guests, not a burst of 4 or none");
 static std::unordered_map<uint16_t, uint8_t> g_shot_counts; // host: ship id -> its shots so far (wrapping)
-constexpr uint8_t kShotChunk = 0xFE;
+using squadron_logic::kShotChunk;
 constexpr uintptr_t kWeapons = 0x790; // mpNPCWeapon and the ground / near / medium / far air / abduct tools: 6 slots
 constexpr double kShotSend = 0.2, kShotKeep = 1.0, kShotRetry = 0.1;
 struct ShipShot {
@@ -743,10 +743,8 @@ static int SK_THISCALL h_TakeDamage(void* combat, float dmg, uint32_t pol, int t
                     send_lead_hit(id, dmg, type, dir);
                 else {
                     net::Writer w;
-                    w.u16(id);
-                    w.f32(dmg);
-                    w.u32((uint32_t)type);
-                    w.f32(dir ? dir[0] : 0); w.f32(dir ? dir[1] : 0); w.f32(dir ? dir[2] : 0);
+                    squadron_logic::HostHit{id, dmg, type, {dir ? dir[0] : 0, dir ? dir[1] : 0, dir ? dir[2] : 0}}
+                        .write(w, current_place());
                     C.sess->send_reliable_to(0, net::MSG_UFO_HIT, w);
                 }
                 g_hits_sent++;
@@ -1141,12 +1139,13 @@ static void send_lead_state(const net::Writer& body)
     g_lead_state_tx++;
 }
 
-static void send_ships(const net::Writer& w)
+static void send_ships(net::Writer& w)
 {
     if (!is_host()) {
         send_lead_state(w);
         return;
     }
+    current_place().write_suffix(w);
     for (auto& pl : C.sess->players())
         if (pl.id != 0)
             C.sess->send_unreliable_to(pl.id, net::MSG_UFO_STATE, w);
@@ -2981,14 +2980,12 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     if (is_guest())
         sync_role(); // BUG-1288: the host's state only once this game mirrors the host (a guest leader's ids went first)
     if (type == net::MSG_UFO_STATE && is_guest()) {
-        queue_guest_state(r, squadron_logic::kHostId);
+        if (from == squadron_logic::kHostId && squadron_logic::read_host_state(r, g_cur_place))
+            queue_guest_state(r, squadron_logic::kHostId);
     } else if (type == net::MSG_UFO_HIT && is_host()) {
-        uint16_t id = r.u16();
-        float dmg = r.f32();
-        int t = (int)r.u32();
-        float dir[3] = {r.f32(), r.f32(), r.f32()};
-        if (r.ok() && std::isfinite(dmg) && net::finite3(dir))
-            queue_combat_hit(from, id, dmg, t, dir); // Pass 3 (SGA-09)
+        squadron_logic::HostHit m;
+        if (m.read(r, current_place()))
+            queue_combat_hit(from, m.ship, m.damage, m.type, m.dir); // Pass 3 (SGA-09)
     } else if (type == net::MSG_UFO_DAMAGE && is_guest()) {
         squadron_logic::HostDamage m;
         if (from == squadron_logic::kHostId && m.read(r, g_cur_place))
