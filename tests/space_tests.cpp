@@ -10,6 +10,8 @@
 
 #include "captain_logic.h"
 #include "net/interp.h"
+#include "net/session.h"
+#include "modes.h"
 #define OWN_CAPTAIN_PORTABLE_ONLY
 #include "own_captain.h"
 #include "player_store.h"
@@ -1397,6 +1399,79 @@ static void test_own_captain_outfitter_and_restore_rules()
     CHECK(captain::own_step(true, elig, 12, kHostCap2, kGuestEdit, kHostCap2, kGuestEdit) == Own::kSet);
 }
 
+// Run the production guest tick with a fake empire and no native editor or filesystem.
+namespace coop_core {
+static bool g_ship_fix = true;
+static uint32_t mode, saved_ship;
+static spacelogic::GuestUfoWorld here{};
+static spacelogic::GuestUfoKey empire_ship{};
+struct {
+    bool connected() const { return true; }
+    net::Role role() const { return net::Role::Client; }
+} g_sess;
+namespace game { static uint32_t mode_id() { return mode; } }
+namespace own_world { static bool space_other() { return false; } }
+namespace world { static bool load_queued() { return false; } }
+namespace spaceext { static bool rivals() { return false; } }
+namespace spacerivals { static bool active() { return false; } }
+namespace creations {
+constexpr int kUfo = 1;
+static bool explicitly_chosen(int) { return false; }
+static bool key_known(spacelogic::GuestUfoKey) { return true; }
+static uint32_t world_note(const char*, uint32_t) { return 0; }
+static void world_note_set(const char*, uint32_t, uint32_t key) { saved_ship = key; }
+}
+static bool mode_switch_pending() { return false; }
+static auto current_guest_world() { return here; }
+static uint8_t* guest_player_empire() { return reinterpret_cast<uint8_t*>(&empire_ship); }
+static auto read_empire_ufo(uint8_t*) { return empire_ship; }
+static void guest_ufo_apply_task(void*) {}
+struct {
+    void run_outside_frame(void (*)(void*), void*) { CHECK(false); } // no revert should be queued
+} host, *H = &host;
+} // namespace coop_core
+#define GUEST_UFO_TICK_ONLY
+#define LOG(...) ((void)0)
+#include "civ_arrival.cpp"
+#undef LOG
+#undef GUEST_UFO_TICK_ONLY
+
+static void test_guest_ship_editor_load()
+{
+    using namespace coop_core;
+    const GuestUfoKey original{17, 1, 2}, guest{42, 1, 2}, edited{55, 1, 2};
+    here = {3, 0xAA};
+    mode = modes::kSpace;
+    empire_ship = original;
+    g_pending_guest_ufo = guest;
+    guest_ufo_tick(1);
+    empire_ship = guest;
+    guest_ufo_tick(4);
+    CHECK(g_guest_ufo_applied && g_guest_ufo_orig == original);
+    mode = modes::kEdit;
+    guest_ufo_tick(5);
+    mode = modes::kLoad;
+    guest_ufo_tick(6);
+    mode = modes::kSpace;
+    empire_ship = edited;
+    here = {4, 0}; // The filename may become available a frame after the new epoch.
+    guest_ufo_tick(7);
+    here.save = 0xAA;
+    guest_ufo_tick(8);
+    guest_ufo_tick(11);
+    CHECK(g_guest_ufo_epoch == 4 && g_guest_ufo_orig == original);
+    CHECK(g_pending_guest_ufo == edited && saved_ship == edited.i && !g_guest_ufo_apply_queued);
+    mode = modes::kEdit;
+    guest_ufo_tick(12);
+    mode = modes::kLoad;
+    guest_ufo_tick(13);
+    mode = modes::kSpace;
+    here = {5, 0xBB};
+    empire_ship = {77, 1, 2};
+    guest_ufo_tick(14);
+    CHECK(g_guest_ufo_orig == empire_ship && !g_pending_guest_ufo.i && !g_guest_adopt_after_editor);
+}
+
 static void test_guest_ship_world_switch()
 {
     using spacelogic::GuestUfoKey;
@@ -1448,6 +1523,7 @@ static void test_guest_ship_persistence()
 
 int main()
 {
+    test_guest_ship_editor_load();
     test_guest_ship_world_switch();
     test_guest_ship_persistence();
     test_jump_target();

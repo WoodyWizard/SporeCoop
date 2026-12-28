@@ -28,6 +28,7 @@
 // not offer them again (the red cross counts as offered). A guest that plays the host's species here gets none (it
 // picks its creature in the co-op window first, BUG-1289; the editors come at its next arrival). Off: only the vote
 // path above.
+#ifndef GUEST_UFO_TICK_ONLY
 #include "coop_state.h"
 #include "civ.h"
 #include "civ_editors.h"
@@ -751,6 +752,10 @@ static ship_editor::State g_ship;
 static bool g_ship_queued = false;
 static double g_ship_last_tick = 0;
 
+#else
+namespace coop_core {
+#endif
+
 // Pending guest spaceship key captured from the Civ -> Space spaceship editor (BUG-1531).
 // Applied to cEmpire::mUFOKey (+0xB8) once the guest enters Space, and re-applied if a later Space
 // world reload overwrites mUFOKey with the host's ship. In Space Together (not Space Rivals), save
@@ -775,6 +780,8 @@ static bool g_guest_ufo_apply_queued = false;
 static bool g_guest_was_in_space = false;
 static bool g_guest_in_space_editor = false;
 static bool g_guest_adopt_after_editor = false;
+static GuestUfoWorld bound_guest_world() { return {g_guest_ufo_epoch, g_guest_ufo_world}; }
+#ifndef GUEST_UFO_TICK_ONLY
 static unsigned g_guest_ufo_sets = 0;
 static unsigned g_guest_ufo_saves = 0;
 
@@ -792,7 +799,6 @@ static GuestUfoKey read_empire_ufo(uint8_t* e)
 }
 static void write_empire_ufo_raw(uint8_t* e, const GuestUfoKey& k) { memcpy(e + 0xB8, &k, 12); }
 
-static GuestUfoWorld bound_guest_world() { return {g_guest_ufo_epoch, g_guest_ufo_world}; }
 static GuestUfoWorld current_guest_world() { return {spaceext::world_epoch(), modes::current_world()}; }
 
 static bool swap_guest_ufo(GuestUfoWorld bound, GuestUfoKey expected, GuestUfoKey replacement)
@@ -810,7 +816,8 @@ static bool swap_guest_ufo(GuestUfoWorld bound, GuestUfoKey expected, GuestUfoKe
 static void guest_ufo_apply_task(void*)
 {
     g_guest_ufo_apply_queued = false;
-    if (!g_ship_fix || g_guest_ufo_saving || !g_pending_guest_ufo.i)
+    if (!g_ship_fix || g_guest_ufo_saving || !g_pending_guest_ufo.i ||
+        g_guest_in_space_editor || g_guest_adopt_after_editor)
         return;
     if (game::mode_id() != modes::kSpace || !g_sess.connected() || g_sess.role() != net::Role::Client ||
         own_world::space_other())
@@ -844,15 +851,30 @@ static void guest_ufo_apply_task(void*)
         g_pending_guest_ufo.i, g_pending_guest_ufo.t, g_pending_guest_ufo.g, g_guest_ufo_orig.i, g_guest_ufo_sets);
 }
 
+#endif
+
 static void guest_ufo_tick(double now)
 {
     const bool guest = g_ship_fix && g_sess.connected() && g_sess.role() == net::Role::Client;
     if (!guest && !g_guest_ufo_epoch)
         return;
     const uint32_t m = game::mode_id();
+    if (m == modes::kEditor || m == modes::kEdit) {
+        if (guest && g_guest_was_in_space)
+            g_guest_in_space_editor = true;
+        return;
+    }
     const GuestUfoWorld here = m == modes::kSpace ? current_guest_world() : GuestUfoWorld{};
     // Invalidate before even the queued-task, own-world, explicit-choice and rate-limit returns.
     if (m == modes::kSpace) {
+        // Loading after an editor bumps the epoch before the save name is available.
+        // Rebind only the same campaign, retaining the original key for save stripping.
+        if (g_guest_ufo_epoch && (g_guest_in_space_editor || g_guest_adopt_after_editor)) {
+            if (!here.save || !here.epoch)
+                return;
+            if (here.save == g_guest_ufo_world)
+                g_guest_ufo_epoch = here.epoch;
+        }
         if (g_guest_ufo_epoch && bound_guest_world().changed(here)) {
             g_guest_ufo_epoch = g_guest_ufo_world = g_guest_ufo_note_world = 0;
             g_guest_ufo_orig = {};
@@ -869,11 +891,6 @@ static void guest_ufo_tick(double now)
     }
     if (!guest || g_guest_ufo_saving || g_guest_ufo_apply_queued)
         return;
-    if (m == modes::kEditor || m == modes::kEdit) {
-        if (g_guest_was_in_space)
-            g_guest_in_space_editor = true;
-        return;
-    }
     if (m != modes::kSpace) {
         if (m != modes::kLoad && m != modes::kScenario) {
             g_guest_was_in_space = false;
@@ -994,6 +1011,7 @@ static void guest_ufo_tick(double now)
     H->run_outside_frame(guest_ufo_apply_task, nullptr);
 }
 
+#ifndef GUEST_UFO_TICK_ONLY
 static void guest_ufo_save_start()
 {
     if (!g_ship_fix || !g_guest_ufo_applied || !g_guest_ufo_orig.i || !g_pending_guest_ufo.i ||
@@ -1232,5 +1250,7 @@ void civ_arrival_init()
                    "coop.civship [status] - guest spaceship editor at the Civ -> Space vote (BUG-1531)", c_civship, nullptr,
                    SK_CMD_OUTSIDE_FRAME);
 }
+
+#endif
 
 } // namespace coop_core
