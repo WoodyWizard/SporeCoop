@@ -99,18 +99,23 @@ static uint32_t player_pol()
 }
 
 // the player's colonies (SpacePlayerData +0x20 vector<cPlanet*>, record +0x13C) and their cities
-// (record +0x15C cCivData with +0x14 == the player's pol, its +0x3C cCityData vector, docs/re/space.md 5.2)
-static std::vector<Colony> colonies(uint32_t pol, bool host_side = false, bool capped = true)
+// (record +0x15C cCivData with +0x14 == the player's pol, its +0x3C cCityData vector, docs/re/space.md 5.2).
+// Writes into caller's reusable scratch buffer (zero per-colony heap allocations); caller clears before returning
+// so no engine pointer ever outlives the current frame/batch.
+static void colonies_into(uint32_t pol, bool host_side, bool capped, std::vector<Colony>& out)
 {
-    std::vector<Colony> out;
+    out.clear();
     void* spd = a_Spd ? *(void**)a_Spd : nullptr;
     if (!spd || !pol)
-        return out;
+        return;
     void** b = F<void**>(spd, 0x20);
     void** e = F<void**>(spd, 0x24);
     if (!b || e < b || e - b > (g_all_fix ? (ptrdiff_t)kListMax : 256))
-        return out;
+        return;
     size_t cap = g_all_fix || !capped ? kListMax : g_old_cap; // (the test listing shows every colony)
+    size_t want = std::min<size_t>((size_t)(e - b), cap);
+    if (out.capacity() < want)
+        out.reserve(want);
     for (void** it = b; it < e; ++it) {
         if (out.size() >= cap) {
             g_cut++;
@@ -132,14 +137,25 @@ static std::vector<Colony> colonies(uint32_t pol, bool host_side = false, bool c
                 void** yb = F<void**>(*civ, 0x3C);
                 void** ye = F<void**>(*civ, 0x40);
                 for (void** y = yb; y && ye >= yb && ye - yb < 64 && y < ye; ++y)
-                    if (*y && c.cities.size() < kMaxCities)
-                        c.cities.push_back(&F<float>(*y, 0x1C));
+                    if (*y && c.count < kMaxCities)
+                        c.cities[c.count++] = &F<float>(*y, 0x1C);
             }
-        if (!c.cities.empty())
-            out.push_back(std::move(c));
+        if (c.count > 0)
+            out.push_back(c);
     }
-    return out;
 }
+
+// Reusable scratch buffers for the active frame only; cleared on every exit so zero engine pointers persist.
+static std::vector<Colony> g_scan_scratch;
+static spaceplanets_logic::ColonyBatchIndex g_batch_index;
+
+struct ScopedClearScratch {
+    ~ScopedClearScratch()
+    {
+        g_scan_scratch.clear();
+        g_batch_index.clear();
+    }
+};
 
 // Pass 3 (SGA-13): Unified Space Rivals gate across space_planets, space_trade, and space_badges.
 static bool is_rivals_mode()
@@ -166,14 +182,14 @@ static uint32_t g_tx, g_taken_rx, g_taken_applied;
 PLAYER_STATE(
     "space_planets.host",
     [](uint8_t id) { g_host.on_peer_leave(id); },
-    [](uint8_t id) -> size_t { return g_host.baseline_peers.count(id); });
+    [](uint8_t id) -> size_t { return g_host.has_baseline_peer(id) ? 1u : 0u; });
 
-static std::vector<uint8_t> active_space_guests()
+static void active_space_guests_into(std::vector<uint8_t>& out)
 {
-    std::vector<uint8_t> out;
+    out.clear();
     const auto& c = spaceext::ctx();
     if (!c.sess)
-        return out;
+        return;
     for (const auto& p : c.sess->players()) {
         if (p.id == 0)
             continue;
@@ -181,36 +197,41 @@ static std::vector<uint8_t> active_space_guests()
             continue;
         out.push_back(p.id);
     }
-    return out;
 }
 
-static void send_spice_parts(const std::vector<spaceplanets_logic::SpicePart>& parts, uint8_t target_peer = 0)
+static std::vector<uint8_t> g_guests_scratch;
+static net::Writer g_wire_scratch;
+
+static void emit_spice_part(uint8_t target_peer, uint32_t pol, const spaceplanets_logic::ColonyValues* items,
+                            size_t count)
 {
-    for (const auto& part : parts) {
-        net::Writer w;
-        wire::space_planets::Spice msg;
-        msg.pol = part.pol;
-        msg.colonies = part.colonies;
-        msg.write(w);
-        if (target_peer != 0)
-            spaceext::send_to(target_peer, K_SPICE, w);
-        else
-            spaceext::send(K_SPICE, w);
-        g_tx++;
+    g_wire_scratch.data.clear();
+    g_wire_scratch.u32(pol);
+    g_wire_scratch.u8((uint8_t)count);
+    for (size_t k = 0; k < count; k++) {
+        g_wire_scratch.u32(items[k].id);
+        g_wire_scratch.u8(items[k].count);
+        for (uint8_t i = 0; i < items[k].count; i++)
+            g_wire_scratch.f32(items[k].vals[i]);
     }
+    if (target_peer != 0)
+        spaceext::send_to(target_peer, K_SPICE, g_wire_scratch);
+    else
+        spaceext::send(K_SPICE, g_wire_scratch);
+    g_tx++;
 }
 
 static void host_tick(double now)
 {
     uint32_t wep = spaceext::world_epoch();
     uint32_t pol = player_pol();
-    auto guests = active_space_guests();
+    active_space_guests_into(g_guests_scratch);
     // Avoid scanning SpacePlayerData when neither dirty, due, nor serving a new Space guest.
     bool epoch_changed = (wep != g_host.scan_epoch);
     bool have_new_peer = false;
     if (g_reconcile_fix) {
-        for (uint8_t pid : guests) {
-            if (pid != 0 && !g_host.baseline_peers.count(pid)) {
+        for (uint8_t pid : g_guests_scratch) {
+            if (pid != 0 && !g_host.has_baseline_peer(pid)) {
                 have_new_peer = true;
                 break;
             }
@@ -219,14 +240,9 @@ static void host_tick(double now)
     if (!g_host.dirty && !g_host.was_rivals && !epoch_changed && !have_new_peer &&
         now - g_host.last_scan < kHostScanEvery && now - g_host.last_send < kSendEvery)
         return;
-    auto cols = colonies(pol, true);
-    std::vector<spaceplanets_logic::SpicePart> bcast;
-    std::vector<std::pair<uint8_t, std::vector<spaceplanets_logic::SpicePart>>> unicast;
-    g_host.tick(now, wep, pol, cols, guests, g_reconcile_fix, bcast, unicast);
-    if (!bcast.empty())
-        send_spice_parts(bcast, 0);
-    for (const auto& [peer, parts] : unicast)
-        send_spice_parts(parts, peer);
+    ScopedClearScratch clear_guard;
+    colonies_into(pol, true, true, g_scan_scratch);
+    g_host.tick(now, wep, pol, g_scan_scratch, g_guests_scratch, g_reconcile_fix, emit_spice_part);
 }
 
 // BUG-0822: a guest's K_SPICE_TAKEN that came while the host was not in Space (an editor, an adventure: active()
@@ -263,8 +279,10 @@ static void apply_taken(const Taken& t, bool is_host_side = true)
     uint32_t id = t.id;
     const std::vector<float>& left = t.left;
     g_taken_rx++;
-    for (auto& c : colonies(t.pol, is_host_side)) {
-        if (c.id != id || c.cities.size() != left.size())
+    ScopedClearScratch clear_guard;
+    colonies_into(t.pol, is_host_side, true, g_scan_scratch);
+    for (auto& c : g_scan_scratch) {
+        if (c.id != id || c.count != left.size())
             continue;
         float took = 0;
         for (size_t i = 0; i < left.size(); i++) {
@@ -280,7 +298,7 @@ static void apply_taken(const Taken& t, bool is_host_side = true)
             }
         }
         if (!is_host_side)
-            g_guest.note_remote_taken(c.id, c.cities);
+            g_guest.note_remote_taken(c.id, c);
         if (took > 0) {
             g_taken_applied++;
             H->log(M, SK_INFO, "space planets: player %u collected %.0f spice of colony %08X: taken here too", origin, took, id);
@@ -350,54 +368,95 @@ static void gc_fresh()
     g_guest.fresh(spaceext::world_epoch(), is_rivals_mode(), g_gc_epoch_fix);
 }
 
+static std::vector<spaceplanets_logic::TakenMsg> g_taken_scratch;
+
 static void emit_taken_msgs(const std::vector<spaceplanets_logic::TakenMsg>& msgs)
 {
     for (const auto& m : msgs) {
-        net::Writer w;
-        wire::space_planets::SpiceTaken{m.pol, m.id, m.left}.write(w);
+        g_wire_scratch.data.clear();
+        g_wire_scratch.u32(m.pol);
+        g_wire_scratch.u32(m.id);
+        g_wire_scratch.u8(m.count);
+        for (uint8_t i = 0; i < m.count; i++)
+            g_wire_scratch.f32(m.left[i]);
         if (g_spice_delta_fix && m.has_delta) {
-            w.u8(kDeltaTag);
-            for (float d : m.delta)
-                w.f32(d);
+            g_wire_scratch.u8(kDeltaTag);
+            for (uint8_t i = 0; i < m.count; i++)
+                g_wire_scratch.f32(m.delta[i]);
         }
-        spaceext::send(K_SPICE_TAKEN, w);
+        spaceext::send(K_SPICE_TAKEN, g_wire_scratch);
         g_taken_tx++;
         H->log(M, SK_INFO, "space planets: this game collected spice of colony %08X: the host is told", m.id);
     }
 }
 
+static void guest_flush_batch(double now)
+{
+    gc_fresh(); // BUG-1039
+    if (g_guest.staged.empty())
+        return;
+    uint32_t pol = player_pol();
+    uint32_t wep = spaceext::world_epoch();
+    if (!pol || g_guest.staged_pol != pol || g_guest.staged_epoch != wep) {
+        g_guest.staged.clear();
+        return;
+    }
+    ScopedClearScratch clear_guard;
+    colonies_into(pol, false, true, g_scan_scratch);
+    g_batch_index.build_from(g_scan_scratch);
+    g_taken_scratch.clear();
+    g_guest.flush_staged(pol, wep, g_batch_index, now, g_spice_delta_fix, g_reconcile_fix, g_taken_scratch);
+    emit_taken_msgs(g_taken_scratch);
+}
+
 static void guest_check(double now, bool force = false)
 {
     gc_fresh(); // BUG-1039
+    if (!g_guest.staged.empty()) {
+        guest_flush_batch(now);
+        return;
+    }
     bool need_seed = g_reconcile_fix && !g_guest.seeded_epoch;
     if (!force && !need_seed && now - g_guest.last_check < kCheckEvery)
         return;
     g_guest.last_check = now;
     uint32_t pol = player_pol();
-    auto cols = colonies(pol);
-    std::vector<spaceplanets_logic::TakenMsg> taken;
-    g_guest.check_cols(pol, cols, now, g_spice_delta_fix, g_reconcile_fix, taken);
-    emit_taken_msgs(taken);
+    ScopedClearScratch clear_guard;
+    colonies_into(pol, false, true, g_scan_scratch);
+    g_batch_index.build_from(g_scan_scratch);
+    g_taken_scratch.clear();
+    g_guest.check_index(pol, g_batch_index, now, g_spice_delta_fix, g_reconcile_fix, g_taken_scratch);
+    emit_taken_msgs(g_taken_scratch);
 }
 
-static void guest_state(net::Reader& r, double now)
+// Stage one incoming K_SPICE wire part into the current frame's batch (zero per-colony heap allocations,
+// zero cached engine pointers); flushed once per frame in tick() against one ColonyBatchIndex.
+static void guest_state(net::Reader& r)
 {
-    wire::space_planets::Spice msg;
-    if (!msg.read(r) || msg.pol != player_pol()) // another galaxy (the player's empire is not the host's)
+    uint32_t pol = r.u32();
+    uint8_t n = r.u8();
+    if (!r.ok() || pol != player_pol())
         return;
-    uint32_t pol = msg.pol;
-    std::unordered_map<uint32_t, std::vector<float>> host;
-    host.reserve(msg.colonies.size());
-    for (auto& [id, vals] : msg.colonies) {
-        auto& v = host[id]; // a planet listed twice: its values one after the other, as before
-        v.insert(v.end(), vals.begin(), vals.end());
+    spaceplanets_logic::ColonyValues part_buf[kMaxColonies];
+    size_t part_n = 0;
+    for (int k = 0; k < n && k < (int)kMaxColonies; k++) {
+        uint32_t id = r.u32();
+        uint8_t m = r.u8();
+        spaceplanets_logic::ColonyValues cv;
+        cv.id = id;
+        for (int i = 0; i < m && i < (int)kMaxCities; i++) {
+            float x = r.f32();
+            if (!r.ok() || !std::isfinite(x))
+                return;
+            cv.vals[cv.count++] = x;
+        }
+        part_buf[part_n++] = cv;
     }
+    if (!r.ok())
+        return;
     g_rx++;
     gc_fresh(); // BUG-1039
-    auto cols = colonies(pol);
-    std::vector<spaceplanets_logic::TakenMsg> taken;
-    g_guest.apply_host_part(pol, host, cols, now, g_spice_delta_fix, g_reconcile_fix, taken);
-    emit_taken_msgs(taken);
+    g_guest.stage_part(pol, spaceext::world_epoch(), part_buf, part_n);
 }
 
 // ---- solar system orbital sync (K_SOLAR_ORBITS = 84, active in both Space Together and Space Rivals)
@@ -670,7 +729,7 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
     if (!active())
         return;
     if (kind == K_SPICE && origin == 0 && !spaceext::is_host())
-        guest_state(r, H->time_seconds());
+        guest_state(r);
     else if (kind == K_SPICE_TAKEN && spaceext::is_host()) {
         if (origin != 0 && own_world::peer_elsewhere(origin))
             return;
@@ -680,11 +739,14 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
             g_host.dirty = true;
         }
     } else if (kind == K_SPICE_TAKEN && !spaceext::is_host() && g_spice_delta_fix && origin != spaceext::my_id()) {
-        // BUG-1682 + Pass 3 (SGA-15): Flush any local unsent spice pickup BEFORE apply_taken overwrites gc.last[].
+        // BUG-1682 + Pass 3 (SGA-15): Flush any staged host batch and local unsent spice pickup BEFORE apply_taken overwrites gc.last[].
         Taken t;
         if (read_taken(origin, r, t)) {
-            if (H)
-                guest_check(H->time_seconds(), true);
+            if (H) {
+                double now = H->time_seconds();
+                guest_flush_batch(now);
+                guest_check(now, true);
+            }
             apply_taken(t, false);
         }
     }
@@ -695,6 +757,11 @@ static void on_session_end()
 {
     g_host.reset();
     g_guest.reset();
+    g_scan_scratch.clear();
+    g_batch_index.clear();
+    g_guests_scratch.clear();
+    g_wire_scratch.data.clear();
+    g_taken_scratch.clear();
     g_taken_wait.clear();
     g_old_cap = kMaxColonies;
     g_orbit_last_send = -100;
@@ -722,10 +789,12 @@ static std::string debug(const std::vector<std::string>& a)
         uint32_t id = (uint32_t)strtoul(a[1].c_str(), nullptr, 16);
         float v = (float)atof(a[2].c_str());
         int n = 0;
-        for (auto& c : colonies(player_pol(), false, false))
+        ScopedClearScratch clear_guard;
+        colonies_into(player_pol(), false, false, g_scan_scratch);
+        for (auto& c : g_scan_scratch)
             if (c.id == id)
-                for (float* p : c.cities)
-                    *p = v, n++;
+                for (uint8_t i = 0; i < c.count; i++)
+                    *c.cities[i] = v, n++;
         g_host.dirty = true;
         snprintf(b, sizeof b, "colony %08X: %d cities set to %.1f\n", id, n, v);
         return b;
@@ -736,11 +805,13 @@ static std::string debug(const std::vector<std::string>& a)
         return b;
     }
     std::string s = status() + "\n";
-    for (auto& c : colonies(player_pol(), false, false)) {
-        snprintf(b, sizeof b, "colony %08X cities %zu:", c.id, c.cities.size());
+    ScopedClearScratch clear_guard;
+    colonies_into(player_pol(), false, false, g_scan_scratch);
+    for (auto& c : g_scan_scratch) {
+        snprintf(b, sizeof b, "colony %08X cities %u:", c.id, (unsigned)c.count);
         s += b;
-        for (float* p : c.cities) {
-            snprintf(b, sizeof b, " %.1f", *p);
+        for (uint8_t i = 0; i < c.count; i++) {
+            snprintf(b, sizeof b, " %.1f", *c.cities[i]);
             s += b;
         }
         s += "\n";

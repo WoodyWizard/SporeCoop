@@ -617,15 +617,32 @@ static void test_wp4_space_fixes()
     CHECK(!should_defer_emig_teleport(true, false, false, true), "proceed once unlocked and drive present");
     CHECK(!should_defer_emig_teleport(false, true, true, false), "switch off never defers");
 
-    // SP-10: parse pending proposals from rivals::status_summary()
-    CHECK(parse_rivals_proposals("relations: 0-1=Neutral\n").empty(), "no props returns empty");
-    auto p1 = parse_rivals_proposals("relations: 0-1=Neutral props=[1->0:ally,0->2:peace]\ninfluence: ...");
-    CHECK(p1.size() == 2, "parsed 2 proposals");
-    CHECK(p1[0].from == 1 && p1[0].to == 0 && !p1[0].peace, "parsed incoming ally proposal");
-    CHECK(p1[1].from == 0 && p1[1].to == 2 && p1[1].peace, "parsed outgoing peace proposal");
-    auto p2 = parse_rivals_proposals("props=[1->1:ally,9->0:ally,2->3:bad,2->0:peace]");
-    CHECK(p2.size() == 1 && p2[0].from == 2 && p2[0].to == 0 && p2[0].peace,
-          "malformed/self/out-of-range proposals ignored");
+    // SP-10 / E4: typed rivals::proposals() selection in F9 Space page (replaces removed sscanf parser)
+    {
+        rivals::Relations rel;
+        CHECK(rel.apply_action(1, 0, rivals::RelAction::ProposeAlly, 1.0).empty(), "propose ally 1->0");
+        CHECK(rel.apply_action(2, 0, rivals::RelAction::DeclareWar, 1.0).empty(), "declare war 2->0");
+        CHECK(rel.apply_action(2, 0, rivals::RelAction::ProposePeace, 3.0).empty(), "propose peace 2->0");
+        CHECK(rel.apply_action(0, 3, rivals::RelAction::ProposeAlly, 4.0).empty(), "propose ally 0->3");
+        // Include a stale legacy proposal (3->0 peace) that must be ignored when unified Space Rivals is active
+        std::vector<SpaceProposal> stale_legacy = {{3, 0, true}};
+        auto unified = select_space_proposals(true, rel.proposals, stale_legacy);
+        CHECK(unified.size() == 3u, "typed unified proposals selected (3 active, stale legacy ignored)");
+        CHECK(unified[0].from == 1 && unified[0].to == 0 && !unified[0].peace, "typed incoming ally proposal");
+        CHECK(unified[1].from == 2 && unified[1].to == 0 && unified[1].peace, "typed incoming peace proposal");
+        CHECK(unified[2].from == 0 && unified[2].to == 3 && !unified[2].peace, "typed outgoing ally proposal");
+        // Invalid/self proposals filtered cleanly
+        std::vector<rivals::Proposal> bad = {{1, 1, rivals::ProposalKind::Ally},
+                                             {9, 0, rivals::ProposalKind::Ally},
+                                             {2, 0, rivals::ProposalKind::Peace}};
+        auto filtered = select_space_proposals(true, bad, stale_legacy);
+        CHECK(filtered.size() == 1u && filtered[0].from == 2 && filtered[0].to == 0 && filtered[0].peace,
+              "invalid and self typed proposals filtered");
+        // When unified Space Rivals is off, legacy proposals are selected cleanly
+        auto legacy = select_space_proposals(false, rel.proposals, stale_legacy);
+        CHECK(legacy.size() == 1u && legacy[0].from == 3 && legacy[0].to == 0 && legacy[0].peace,
+              "legacy proposals used when unified Space Rivals is inactive");
+    }
 }
 
 static void test_wave_de_fixes()

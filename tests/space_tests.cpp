@@ -19,6 +19,7 @@
 #include "squadron_logic.h"
 #include "wire/space_core.h"
 #include "wire/space_diplomacy.h"
+#include "wire/space_planets.h"
 #include "worldobj_space.h"
 #include <string>
 
@@ -2544,36 +2545,63 @@ int main()
             CHECK(!spacelogic::kept_batch_has_unrestored(b1, restored));
         }
 
-        // BUG-2128 (C1): Reconcile first Space spice pickup after reload (and preserve BUG-1039)
+        // BUG-2128 (C1) & E4: Reconcile first Space spice pickup after reload + batch city indexing & wire equivalence
         {
             using namespace spaceplanets_logic;
+            auto make_col = [](uint32_t id, float* a, float* b, float* c) {
+                ColonyView cv;
+                cv.id = id;
+                cv.count = 3;
+                cv.cities[0] = a;
+                cv.cities[1] = b;
+                cv.cities[2] = c;
+                return cv;
+            };
+            auto build_idx = [](const std::vector<ColonyView>& raw) {
+                ColonyBatchIndex idx;
+                auto copy = raw;
+                idx.build_from(copy);
+                return idx;
+            };
             auto apply_host_taken = [](std::vector<ColonyView>& host_cols, const TakenMsg& t) {
                 for (auto& c : host_cols) {
-                    if (c.id != t.id || c.cities.size() != t.left.size())
+                    if (c.id != t.id || c.count != t.count)
                         continue;
-                    for (size_t i = 0; i < t.left.size(); i++) {
+                    for (uint8_t i = 0; i < t.count; i++) {
                         float cur = *c.cities[i];
-                        if (t.has_delta && i < t.delta.size() && t.delta[i] > kEps)
+                        if (t.has_delta && t.delta[i] > kEps)
                             *c.cities[i] = std::max(0.f, cur - t.delta[i]);
                         else if (t.left[i] >= 0.f && t.left[i] < cur - kEps)
                             *c.cities[i] = t.left[i];
                     }
                 }
             };
-            auto deliver_parts = [](GuestSpiceState& gs, uint32_t pol, const std::vector<SpicePart>& parts,
-                                    const std::vector<ColonyView>& gcols, double now, bool fix_on,
-                                    std::vector<TakenMsg>& taken_out) {
+            struct EmittedPart {
+                uint8_t target = 0;
+                uint32_t pol = 0;
+                std::vector<ColonyValues> items;
+            };
+            auto emit_collect = [](std::vector<EmittedPart>& dst) {
+                return [&dst](uint8_t target, uint32_t pol, const ColonyValues* items, size_t n) {
+                    EmittedPart p;
+                    p.target = target;
+                    p.pol = pol;
+                    if (items && n)
+                        p.items.assign(items, items + n);
+                    dst.push_back(std::move(p));
+                };
+            };
+            auto deliver_batch = [&](GuestSpiceState& gs, uint32_t pol, uint32_t wep,
+                                     const std::vector<EmittedPart>& parts, const std::vector<ColonyView>& gcols,
+                                     double now, bool fix_on, std::vector<TakenMsg>& taken_out) {
                 for (const auto& part : parts) {
                     if (part.pol != pol)
                         continue;
-                    std::unordered_map<uint32_t, std::vector<float>> hm;
-                    hm.reserve(part.colonies.size());
-                    for (const auto& [id, vals] : part.colonies) {
-                        auto& v = hm[id];
-                        v.insert(v.end(), vals.begin(), vals.end());
-                    }
-                    gs.apply_host_part(pol, hm, gcols, now, true, fix_on, taken_out);
+                    gs.stage_part(pol, wep, part.items.empty() ? nullptr : part.items.data(), part.items.size());
                 }
+                auto idx = build_idx(gcols);
+                gs.flush_staged(pol, wep, idx, now, true, fix_on, taken_out);
+                idx.clear();
             };
 
             // 1. Baseline FAIL vs C1 PASS: reload after 1s, 3 cities, 12 in first, collect 10 before first update
@@ -2583,17 +2611,17 @@ int main()
                 GuestSpiceState gs;
                 float h_city[3] = {12.f, 3.f, 3.f};
                 float g_city[3] = {12.f, 3.f, 3.f};
-                std::vector<ColonyView> hcols = {{1u, {&h_city[0], &h_city[1], &h_city[2]}}};
-                std::vector<ColonyView> gcols = {{1u, {&g_city[0], &g_city[1], &g_city[2]}}};
+                std::vector<ColonyView> hcols = {make_col(1u, &h_city[0], &h_city[1], &h_city[2])};
+                std::vector<ColonyView> gcols = {make_col(1u, &g_city[0], &g_city[1], &g_city[2])};
                 std::vector<uint8_t> guests = {1u};
-                std::vector<SpicePart> bcast;
-                std::vector<std::pair<uint8_t, std::vector<SpicePart>>> uni;
+                std::vector<EmittedPart> sent_parts;
                 std::vector<TakenMsg> pickups;
 
                 // Epoch 1 sync at t = 0
-                hs.tick(0.0, 1u, 1u, hcols, guests, fix_on, bcast, uni);
+                hs.tick(0.0, 1u, 1u, hcols, guests, fix_on, emit_collect(sent_parts));
                 gs.fresh(1u, false, true);
-                deliver_parts(gs, 1u, bcast, gcols, 0.0, fix_on, pickups);
+                deliver_batch(gs, 1u, 1u, sent_parts, gcols, 0.0, fix_on, pickups);
+                sent_parts.clear();
                 CHECK(gs.gc.size() == 1u && gs.gc[1u].synced);
 
                 // Reload into Epoch 2 at t = 1.0 s
@@ -2604,19 +2632,20 @@ int main()
                     g_city[1] = 4.f;
                 }
                 if (delay_host_baseline) {
-                    // Guest runs first Space tick in epoch 2 (observes starting 12), then collects 10 BEFORE host baseline arrives
-                    gs.check_cols(1u, gcols, 1.0, true, fix_on, pickups);
+                    auto idx = build_idx(gcols);
+                    gs.check_index(1u, idx, 1.0, true, fix_on, pickups);
                     g_city[0] -= 10.f;
-                    gs.check_cols(1u, gcols, 1.1, true, fix_on, pickups);
+                    gs.check_index(1u, idx, 1.1, true, fix_on, pickups);
                 }
-                hs.tick(1.0, 2u, 1u, hcols, guests, fix_on, bcast, uni);
-                epoch2_parts = bcast.size();
+                hs.tick(1.0, 2u, 1u, hcols, guests, fix_on, emit_collect(sent_parts));
+                epoch2_parts = sent_parts.size();
                 if (!delay_host_baseline) {
-                    deliver_parts(gs, 1u, bcast, gcols, 1.0, fix_on, pickups);
+                    deliver_batch(gs, 1u, 2u, sent_parts, gcols, 1.0, fix_on, pickups);
                     g_city[0] -= 10.f;
                 } else {
-                    deliver_parts(gs, 1u, bcast, gcols, 1.2, fix_on, pickups);
+                    deliver_batch(gs, 1u, 2u, sent_parts, gcols, 1.2, fix_on, pickups);
                 }
+                sent_parts.clear();
                 taken_sent = pickups.size();
                 for (const auto& t : pickups) {
                     apply_host_taken(hcols, t);
@@ -2630,7 +2659,8 @@ int main()
                     double t = 1.2 + f / 60.0;
                     if (t - gs.last_check >= kCheckEvery) {
                         gs.last_check = t;
-                        gs.check_cols(1u, gcols, t, true, fix_on, pickups);
+                        auto idx = build_idx(gcols);
+                        gs.check_index(1u, idx, t, true, fix_on, pickups);
                     }
                     for (const auto& tk : pickups) {
                         taken_sent++;
@@ -2639,10 +2669,11 @@ int main()
                         hs.dirty = true;
                     }
                     pickups.clear();
-                    hs.tick(t, 2u, 1u, hcols, guests, fix_on, bcast, uni);
-                    deliver_parts(gs, 1u, bcast, gcols, t, fix_on, pickups);
-                    for (const auto& [peer, parts] : uni)
-                        deliver_parts(gs, 1u, parts, gcols, t, fix_on, pickups);
+                    hs.tick(t, 2u, 1u, hcols, guests, fix_on, emit_collect(sent_parts));
+                    if (!sent_parts.empty()) {
+                        deliver_batch(gs, 1u, 2u, sent_parts, gcols, t, fix_on, pickups);
+                        sent_parts.clear();
+                    }
                 }
                 guest_final = g_city[0];
                 host_final = h_city[0];
@@ -2668,22 +2699,20 @@ int main()
             {
                 HostSpiceState hs;
                 float h_city[3] = {12.f, 3.f, 3.f};
-                std::vector<ColonyView> hcols = {{1u, {&h_city[0], &h_city[1], &h_city[2]}}};
-                std::vector<SpicePart> bcast;
-                std::vector<std::pair<uint8_t, std::vector<SpicePart>>> uni;
-                hs.tick(0.0, 1u, 1u, hcols, {1u}, true, bcast, uni);
-                CHECK(bcast.size() == 1u && uni.empty());
-                // Unchanged amounts, same guest -> nothing sent at t=0.5
-                hs.tick(0.5, 1u, 1u, hcols, {1u}, true, bcast, uni);
-                CHECK(bcast.empty() && uni.empty());
-                // Late joiner (peer 2) arrives at t=1.0 -> complete baseline unicast to peer 2 only!
-                hs.tick(1.0, 1u, 1u, hcols, {1u, 2u}, true, bcast, uni);
-                CHECK(bcast.empty() && uni.size() == 1u && uni[0].first == 2u && uni[0].second.size() == 1u);
-                // Guest 1 leaves Space (reloading) then returns to Space -> fresh baseline unicast to peer 1!
-                hs.tick(1.2, 1u, 1u, hcols, {2u}, true, bcast, uni);
-                CHECK(bcast.empty() && uni.empty());
-                hs.tick(1.4, 1u, 1u, hcols, {1u, 2u}, true, bcast, uni);
-                CHECK(bcast.empty() && uni.size() == 1u && uni[0].first == 1u && uni[0].second.size() == 1u);
+                std::vector<ColonyView> hcols = {make_col(1u, &h_city[0], &h_city[1], &h_city[2])};
+                std::vector<EmittedPart> out;
+                hs.tick(0.0, 1u, 1u, hcols, {1u}, true, emit_collect(out));
+                CHECK(out.size() == 1u && out[0].target == 0u);
+                out.clear();
+                hs.tick(0.5, 1u, 1u, hcols, {1u}, true, emit_collect(out));
+                CHECK(out.empty());
+                hs.tick(1.0, 1u, 1u, hcols, {1u, 2u}, true, emit_collect(out));
+                CHECK(out.size() == 1u && out[0].target == 2u);
+                out.clear();
+                hs.tick(1.2, 1u, 1u, hcols, {2u}, true, emit_collect(out));
+                CHECK(out.empty());
+                hs.tick(1.4, 1u, 1u, hcols, {1u, 2u}, true, emit_collect(out));
+                CHECK(out.size() == 1u && out[0].target == 1u);
             }
 
             // 3. Already-reflected pickup, repeated parts, out-of-order multipart, missing baseline, reconnect, second pickup
@@ -2692,64 +2721,77 @@ int main()
                 float c1[3] = {12.f, 3.f, 3.f};
                 float c2[3] = {5.f, 5.f, 5.f};
                 std::vector<ColonyView> gcols = {
-                    {1u, {&c1[0], &c1[1], &c1[2]}},
-                    {60u, {&c2[0], &c2[1], &c2[2]}},
+                    make_col(1u, &c1[0], &c1[1], &c1[2]),
+                    make_col(60u, &c2[0], &c2[1], &c2[2]),
+                };
+                auto make_cv = [](uint32_t id, float a, float b, float c) {
+                    ColonyValues cv;
+                    cv.id = id;
+                    cv.count = 3;
+                    cv.vals[0] = a; cv.vals[1] = b; cv.vals[2] = c;
+                    return cv;
                 };
                 std::vector<TakenMsg> taken;
 
                 // Already-reflected pickup: guest observes 12->2, host baseline already says 2 -> 0 K_SPICE_TAKEN!
                 gs.fresh(3u, false, true);
-                gs.check_cols(1u, gcols, 1.0, true, true, taken);
+                auto idx = build_idx(gcols);
+                gs.check_index(1u, idx, 1.0, true, true, taken);
                 c1[0] = 2.f;
-                gs.check_cols(1u, gcols, 1.1, true, true, taken);
+                gs.check_index(1u, idx, 1.1, true, true, taken);
                 CHECK(taken.empty());
-                std::unordered_map<uint32_t, std::vector<float>> h_reflected = {{1u, {2.f, 3.f, 3.f}}};
-                gs.apply_host_part(1u, h_reflected, gcols, 1.2, true, true, taken);
+                ColonyValues cv_ref = make_cv(1u, 2.f, 3.f, 3.f);
+                gs.stage_part(1u, 3u, &cv_ref, 1);
+                gs.flush_staged(1u, 3u, idx, 1.2, true, true, taken);
                 CHECK(taken.empty() && std::fabs(c1[0] - 2.f) < 0.01f && gs.gc[1u].synced);
 
-                // Out-of-order multipart + repeated parts + second pickup:
+                // Out-of-order multipart + repeated parts in SAME batch + second pickup:
                 c1[0] = 12.f; c2[0] = 5.f;
                 gs.fresh(4u, false, true);
-                gs.check_cols(1u, gcols, 2.0, true, true, taken);
-                c1[0] = 2.f; // local pickup of 10 on colony 1 before its part arrives
-                gs.check_cols(1u, gcols, 2.1, true, true, taken);
-                // Part 2 (colony 60) arrives FIRST -> updates colony 60 only, preserves colony 1 pre_taken!
-                std::unordered_map<uint32_t, std::vector<float>> part2 = {{60u, {7.f, 5.f, 5.f}}};
-                gs.apply_host_part(1u, part2, gcols, 2.2, true, true, taken);
+                gs.check_index(1u, idx, 2.0, true, true, taken);
+                c1[0] = 2.f;
+                gs.check_index(1u, idx, 2.1, true, true, taken);
+                ColonyValues cv_p2 = make_cv(60u, 7.f, 5.f, 5.f);
+                gs.stage_part(1u, 4u, &cv_p2, 1);
+                gs.flush_staged(1u, 4u, idx, 2.2, true, true, taken);
                 CHECK(taken.empty() && std::fabs(c2[0] - 7.f) < 0.01f && !gs.gc[1u].synced &&
                       std::fabs(gs.gc[1u].pre_taken[0] - 10.f) < 0.01f);
-                // Part 1 (colony 1) arrives with 12 -> reconciles to 2, sends 1 K_SPICE_TAKEN(delta=10)
-                std::unordered_map<uint32_t, std::vector<float>> part1 = {{1u, {12.f, 3.f, 3.f}}};
-                gs.apply_host_part(1u, part1, gcols, 2.3, true, true, taken);
+                // Stage part 1 AND a duplicate stale part 1 in the SAME batch -> reconciles once, no double-charge!
+                ColonyValues cv_p1 = make_cv(1u, 12.f, 3.f, 3.f);
+                gs.stage_part(1u, 4u, &cv_p1, 1);
+                gs.stage_part(1u, 4u, &cv_p1, 1);
+                gs.flush_staged(1u, 4u, idx, 2.3, true, true, taken);
                 CHECK(taken.size() == 1u && taken[0].id == 1u && std::fabs(taken[0].delta[0] - 10.f) < 0.01f &&
                       std::fabs(c1[0] - 2.f) < 0.01f && gs.gc[1u].synced);
                 taken.clear();
-                // Repeated stale Part 1 (still saying 12) must NOT overwrite 2 or double-charge!
-                gs.apply_host_part(1u, part1, gcols, 2.5, true, true, taken);
-                CHECK(taken.empty() && std::fabs(c1[0] - 2.f) < 0.01f);
-                // Second pickup after reconciliation (2 -> 0): emits delta=2!
+                // Second pickup after reconciliation (2 -> 0)
                 c1[0] = 0.f;
-                gs.check_cols(1u, gcols, 3.0, true, true, taken);
+                gs.check_index(1u, idx, 3.0, true, true, taken);
                 CHECK(taken.size() == 1u && taken[0].id == 1u && std::fabs(taken[0].delta[0] - 2.f) < 0.01f);
                 taken.clear();
 
-                // Missing baseline (host away): guest keeps 2 locally; when baseline finally arrives at t=20s, reconciles cleanly!
+                // Missing baseline (host away): guest keeps 2 locally; when baseline arrives at t=20s, reconciles cleanly!
                 c1[0] = 12.f;
                 gs.fresh(5u, false, true);
-                gs.check_cols(1u, gcols, 4.0, true, true, taken);
+                gs.check_index(1u, idx, 4.0, true, true, taken);
                 c1[0] = 2.f;
-                gs.check_cols(1u, gcols, 4.5, true, true, taken);
+                gs.check_index(1u, idx, 4.5, true, true, taken);
                 CHECK(taken.empty() && std::fabs(c1[0] - 2.f) < 0.01f);
-                gs.apply_host_part(1u, part1, gcols, 20.0, true, true, taken);
+                gs.stage_part(1u, 5u, &cv_p1, 1);
+                gs.flush_staged(1u, 5u, idx, 20.0, true, true, taken);
                 CHECK(taken.size() == 1u && std::fabs(taken[0].delta[0] - 10.f) < 0.01f &&
                       std::fabs(c1[0] - 2.f) < 0.01f);
                 taken.clear();
 
-                // Reconnect without double-charging: session reset clears gc, reconnect starts at 2, host sends 2 -> 0 taken
+                // Reconnect without double-charging & staged batch invalidation on world change
+                gs.stage_part(1u, 5u, &cv_p1, 1);
+                gs.fresh(6u, false, true);
+                CHECK(gs.staged.empty());
                 gs.reset();
                 gs.fresh(5u, false, true);
-                gs.check_cols(1u, gcols, 25.0, true, true, taken);
-                gs.apply_host_part(1u, h_reflected, gcols, 25.1, true, true, taken);
+                gs.check_index(1u, idx, 25.0, true, true, taken);
+                gs.stage_part(1u, 5u, &cv_ref, 1);
+                gs.flush_staged(1u, 5u, idx, 25.1, true, true, taken);
                 CHECK(taken.empty() && std::fabs(c1[0] - 2.f) < 0.01f);
             }
 
@@ -2757,22 +2799,81 @@ int main()
             {
                 GuestSpiceState gs;
                 float c1[3] = {3.f, 3.f, 3.f};
-                std::vector<ColonyView> gcols = {{1u, {&c1[0], &c1[1], &c1[2]}}};
+                std::vector<ColonyView> gcols = {make_col(1u, &c1[0], &c1[1], &c1[2])};
+                auto idx = build_idx(gcols);
                 std::vector<TakenMsg> taken;
                 gs.fresh(1u, false, true);
-                std::unordered_map<uint32_t, std::vector<float>> h3 = {{1u, {3.f, 3.f, 3.f}}};
-                gs.apply_host_part(1u, h3, gcols, 0.0, true, true, taken);
-                // Switch to Rivals: clears gc
+                ColonyValues cv3{1u, 3, {3.f, 3.f, 3.f}};
+                gs.stage_part(1u, 1u, &cv3, 1);
+                gs.flush_staged(1u, 1u, idx, 0.0, true, true, taken);
                 gs.fresh(1u, true, true);
                 CHECK(gs.gc.empty());
                 c1[0] = c1[1] = c1[2] = 0.5f;
-                // Switch back to Allies: first tick seeds 0.5, host sends 4.5 -> 0 taken, guest becomes 4.5!
                 gs.fresh(1u, false, true);
-                gs.check_cols(1u, gcols, 5.0, true, true, taken);
+                gs.check_index(1u, idx, 5.0, true, true, taken);
                 CHECK(taken.empty());
-                std::unordered_map<uint32_t, std::vector<float>> h45 = {{1u, {4.5f, 4.5f, 4.5f}}};
-                gs.apply_host_part(1u, h45, gcols, 5.5, true, true, taken);
+                ColonyValues cv45{1u, 3, {4.5f, 4.5f, 4.5f}};
+                gs.stage_part(1u, 1u, &cv45, 1);
+                gs.flush_staged(1u, 1u, idx, 5.5, true, true, taken);
                 CHECK(taken.empty() && std::fabs(c1[0] - 4.5f) < 0.01f && std::fabs(c1[1] - 4.5f) < 0.01f);
+            }
+
+            // 5. E4 wire-ordering & multi-colony batch convergence check across 0, 1, 200, 250, 1000 colonies
+            for (size_t n : std::vector<size_t>{0, 1, 200, 250, 1000}) {
+                std::vector<std::array<float, 3>> hs_vals(n, {3.f, 3.f, 3.f});
+                std::vector<std::array<float, 3>> gs_vals(n, {1.f, 1.f, 1.f});
+                std::vector<ColonyView> hcols, gcols;
+                // Insert host colonies in reverse ID order to prove ascending PlanetID wire order is preserved
+                for (size_t i = n; i > 0; i--)
+                    hcols.push_back(make_col((uint32_t)i, &hs_vals[i - 1][0], &hs_vals[i - 1][1], &hs_vals[i - 1][2]));
+                for (size_t i = 0; i < n; i++)
+                    gcols.push_back(make_col((uint32_t)(i + 1), &gs_vals[i][0], &gs_vals[i][1], &gs_vals[i][2]));
+                HostSpiceState hs;
+                GuestSpiceState gs;
+                std::vector<EmittedPart> parts;
+                hs.tick(0.0, 1u, 7u, hcols, {1u}, true, emit_collect(parts));
+                size_t expect_parts = n == 0 ? 1u : (n + kMaxColonies - 1) / kMaxColonies;
+                CHECK(parts.size() == expect_parts);
+                uint32_t prev_id = 0;
+                for (const auto& p : parts) {
+                    for (const auto& cv : p.items) {
+                        CHECK(cv.id > prev_id);
+                        prev_id = cv.id;
+                    }
+                }
+                gs.fresh(1u, false, true);
+                std::vector<TakenMsg> taken;
+                deliver_batch(gs, 7u, 1u, parts, gcols, 1.0, true, taken);
+                CHECK(taken.empty());
+                for (size_t i = 0; i < n; i++)
+                    CHECK(std::fabs(gs_vals[i][0] - 3.f) < 0.01f && std::fabs(gs_vals[i][2] - 3.f) < 0.01f);
+            }
+
+            // 6. E4 wire-byte equivalence: flat ColonyValues serialization matches wire::space_planets::Spice byte-for-byte
+            {
+                std::vector<ColonyValues> items(2);
+                items[0].id = 0x01000010u; items[0].count = 3; items[0].vals[0] = 12.f; items[0].vals[1] = 3.5f; items[0].vals[2] = 0.f;
+                items[1].id = 0x01000020u; items[1].count = 1; items[1].vals[0] = 7.25f;
+                net::Writer w_flat;
+                w_flat.u32(0x80000001u);
+                w_flat.u8((uint8_t)items.size());
+                for (const auto& cv : items) {
+                    w_flat.u32(cv.id);
+                    w_flat.u8(cv.count);
+                    for (uint8_t i = 0; i < cv.count; i++)
+                        w_flat.f32(cv.vals[i]);
+                }
+                wire::space_planets::Spice ref;
+                ref.pol = 0x80000001u;
+                ref.colonies.push_back({0x01000010u, {12.f, 3.5f, 0.f}});
+                ref.colonies.push_back({0x01000020u, {7.25f}});
+                net::Writer w_ref;
+                ref.write(w_ref);
+                CHECK(w_flat.data == w_ref.data);
+
+                wire::space_planets::Spice decoded;
+                net::Reader r(w_flat.data.data(), w_flat.data.size());
+                CHECK(decoded.read(r) && decoded.pol == ref.pol && decoded.colonies == ref.colonies);
             }
         }
     }

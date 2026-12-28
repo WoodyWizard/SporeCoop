@@ -1510,22 +1510,25 @@ static std::vector<spaceext::Row> rows()
                 spaceext::notice(e);
         };
     };
-    // SP-10: when unified Space Rivals is active, read structured Proposal entries directly from rivals::
-    // instead of parsing the diagnostic status_summary() string.
-    std::vector<Prop> rivals_props;
-    const std::vector<Prop>* active_props = &g_props;
-    if (spacerivals::active()) {
-        for (const auto& rp : rivals::proposals())
-            rivals_props.push_back({rp.from, rp.to, (uint8_t)(rp.kind == rivals::ProposalKind::Peace ? P_PEACE : P_ALLY)});
-        active_props = &rivals_props;
+    // SP-10 / E4: select active proposals through typed rivals::proposals() when unified Space Rivals
+    // is active (ignoring stale legacy g_props), falling back to legacy g_props when off.
+    std::vector<spacerivals::SpaceProposal> legacy_props;
+    if (!spacerivals::active()) {
+        legacy_props.reserve(g_props.size());
+        for (const auto& lp : g_props)
+            legacy_props.push_back({lp.from, lp.to, lp.kind == P_PEACE});
     }
+    auto active_props = spacerivals::select_space_proposals(spacerivals::active(),
+                                                            spacerivals::active() ? rivals::proposals()
+                                                                                  : std::vector<rivals::Proposal>{},
+                                                            legacy_props);
     for (auto& [id, nm] : roster()) {
         if (id == me())
             continue;
         Relation rel = spaceext::relation(me(), id);
-        const Prop* in = nullptr;
+        const spacerivals::SpaceProposal* in = nullptr;
         bool out = false;
-        for (auto& p : *active_props) {
+        for (const auto& p : active_props) {
             if (p.from == id && p.to == me())
                 in = &p;
             if (p.from == me() && p.to == id)
@@ -1536,8 +1539,8 @@ static std::vector<spaceext::Row> rows()
         r.color = rel == Relation::War ? 0xFFFF5040 : rel == Relation::Ally ? 0xFF60FF60 : 0;
         if (in) { // their proposal: accept it here
             spaceext::Row a;
-            a.text = nm + (in->kind == P_ALLY ? spaceext::tr(" proposes an alliance")
-                                              : spaceext::tr(" proposes peace"));
+            a.text = nm + (!in->peace ? spaceext::tr(" proposes an alliance")
+                                      : spaceext::tr(" proposes peace"));
             a.button = spaceext::tr("Accept");
             a.on_click = act(A_ACCEPT, id);
             a.color = 0xFFFFD040;
