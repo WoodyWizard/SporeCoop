@@ -673,7 +673,7 @@ inline bool should_sync_vehicle_hp(float local_hp, float remote_hp)
 }
 
 // Under no-MP-pause (pause_guard), GA Esc menu (state == 4) keeps live simulation running;
-// SGA-05: Hold the entire g_adv_jobs queue FIFO-intact while state == 4 && no_mp_pause so destructive kills,
+// SGA-05: Hold the entire g_adv_jobs queue FIFO-intact in both Esc modes so destructive kills,
 // befriends/allies, prop explosions, building/vehicle kills, and goal credits never execute while Spore's
 // native state==3 gates (0x00F1ACF6, 0x00F1C83A, 0x00F1D316, 0x00F1D3E6, 0x00F1B474) silently drop credits.
 inline bool is_live_play_state(int32_t state, bool no_mp_pause)
@@ -681,9 +681,9 @@ inline bool is_live_play_state(int32_t state, bool no_mp_pause)
     return state == 3 || (state == 4 && no_mp_pause);
 }
 
-inline bool should_hold_adv_jobs_queue(int32_t state, bool no_mp_pause)
+inline bool should_hold_adv_jobs_queue(int32_t state, bool /*no_mp_pause*/)
 {
-    return state == 4 && no_mp_pause;
+    return state == 4;
 }
 
 inline bool adv_job_requires_state3(uint8_t job_kind, uint8_t /*prop_subtype*/ = 0)
@@ -1459,6 +1459,17 @@ struct HostJournal {
         e.kind = EntryKind::GoalUncredit;
         e.goal = g;
         return append_entry(e);
+    }
+
+    const JournalEntry* commit_departure(const Kind6HoldTracker::DroppedHold& drop,
+                                         const wire::adventure::GoalData& goal, int32_t state, bool no_mp_pause)
+    {
+        // Record the drop before a possible party wipe seals the journal. Native application waits for resume.
+        if (state != 3 && !should_hold_adv_jobs_queue(state, no_mp_pause))
+            return nullptr;
+        if (goal.act != drop.act || goal.slot != drop.slot || goal.kind != kGoalKindBring || !drop.drop_count)
+            return nullptr;
+        return commit_goal_delta(goal, -(int32_t)drop.drop_count);
     }
 
     // Records a monotonic death count for a non-creature scenario object (e.g. building).

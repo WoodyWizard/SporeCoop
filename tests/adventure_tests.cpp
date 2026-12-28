@@ -2040,7 +2040,7 @@ static void test_pass2_ga_play_audit_fixes()
 
     // SGA-05: ALL g_adv_jobs entries defer FIFO-intact while Esc menu (state == 4) is open under no-MP-pause.
     CHECK(should_hold_adv_jobs_queue(4, true));
-    CHECK(!should_hold_adv_jobs_queue(4, false));
+    CHECK(should_hold_adv_jobs_queue(4, false));
     CHECK(!should_hold_adv_jobs_queue(3, true));
     CHECK(!should_hold_adv_jobs_queue(5, true));
     CHECK(!should_hold_adv_jobs_queue(6, true));
@@ -2352,6 +2352,32 @@ static void test_pass4_sga15_sga16_ga_play_fixes()
     }
 }
 
+static void test_paused_departure()
+{
+    using namespace adventure;
+    for (bool no_mp_pause : {false, true}) {
+        HostJournal host;
+        host.start_run({{11, 22, 33}}, 77, 1);
+        Kind6HoldTracker holds;
+        wire::adventure::GoalData goal{1, 0, kGoalKindBring, 12, 0, 1, 0, 1};
+        holds.add_hold(1, 0, 2);
+        CHECK(host.commit_goal(goal));
+        const auto drop = holds.clear_peer(2).at(0);
+        CHECK(!host.commit_departure(drop, goal, 6, no_mp_pause));
+        auto stale = goal;
+        stale.act = 2;
+        CHECK(!host.commit_departure(drop, stale, 4, no_mp_pause));
+        const auto* undo = host.commit_departure(drop, goal, 4, no_mp_pause);
+        CHECK(undo && undo->kind == EntryKind::GoalUncredit && undo->goal.count == 0);
+        CHECK(host.commit_outcome(6));
+        CHECK(should_hold_adv_jobs_queue(4, no_mp_pause));
+        CHECK(!host.needs_restart(1, 3, true));
+        CHECK(!should_hold_adv_jobs_queue(3, no_mp_pause));
+        const auto replay = host.entries_after(1);
+        CHECK(replay.size() == 2 && replay[0].kind == EntryKind::GoalUncredit && replay[1].kind == EntryKind::Outcome);
+    }
+}
+
 static void test_evicted_run_prefix()
 {
     using namespace adventure;
@@ -2403,6 +2429,7 @@ static void test_evicted_run_prefix()
 
 int main()
 {
+    test_paused_departure();
     test_evicted_run_prefix();
     test_marker_sig();
     test_journal_and_late_join();

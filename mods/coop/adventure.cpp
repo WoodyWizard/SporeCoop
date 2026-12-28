@@ -419,6 +419,7 @@ struct AdvNativeJob {
     uint32_t obj_id = 0;
     uint8_t deaths = 0;
     uint8_t outcome_state = 0;
+    int32_t outcome_act = -1;
     int32_t fail_reason = 0;
     bool has_fail_reason = false;
     int32_t fail_goal_slot = -1;
@@ -1308,6 +1309,7 @@ static void trigger_leader_mission_fail(const char* why, bool out_of_lives)
         job.kind = AdvJobKind::ApplyOutcome;
         job.run_id = g_host_journal.run_id;
         job.outcome_state = 6u;
+        job.outcome_act = (int32_t)g_host_journal.current_act;
         job.fail_reason = g_host_outcome_fail_reason;
         job.has_fail_reason = true;
         job.fail_goal_slot = g_host_outcome_fail_goal_slot;
@@ -1538,15 +1540,13 @@ static void on_run_leave(uint8_t id)
         if (!dropped_k6.empty()) {
             void* pm = nullptr;
             int32_t st = -1, act = -1, comp = -1;
-            if (play_info(pm, st, act, comp) && is_live_play(st) && act >= 0) {
+            if (play_info(pm, st, act, comp) && act >= 0) {
                 for (const auto& dh : dropped_k6) {
-                    if (dh.act != (uint32_t)act || dh.drop_count == 0)
-                        continue;
                     uint8_t* gp = goal_slot_ptr(pm, dh.slot);
                     wire::adventure::GoalData gd;
-                    if (!gp || !read_goal_row(pm, gp, dh.act, gd) || gd.kind != kGoalKindBring)
+                    if (!gp || !read_goal_row(pm, gp, (uint32_t)act, gd))
                         continue;
-                    if (const JournalEntry* e = g_host_journal.commit_goal_delta(gd, -(int32_t)dh.drop_count)) {
+                    if (const auto* e = g_host_journal.commit_departure(dh, gd, st, pause_guard::no_mp_pause_enabled())) {
                         g_uncredits_sent++;
                         AdvNativeJob job;
                         job.kind = AdvJobKind::UncreditGoal;
@@ -3319,7 +3319,7 @@ static void SK_THISCALL h_SetState(void* play, int state)
         }
         // SGA-16: Drain deferred g_adv_jobs (including native Esc goal credits and Follower gate unlinks)
         // synchronously right after 4 -> 3 while [pm+0x90] == 3, before CheckGoalProgress runs.
-        if (prev_state == 4 && state == 3 && pause_guard::no_mp_pause_enabled() && !g_adv_jobs.empty())
+        if (prev_state == 4 && state == 3 && !g_adv_jobs.empty())
             drain_adv_jobs_task(nullptr);
         return;
     }
@@ -3369,7 +3369,7 @@ static void SK_THISCALL h_SetState(void* play, int state)
         pause_guard::ScopedGameplayUi ga_esc(state == 4 && pause_guard::no_mp_pause_enabled());
         call_set_state(play, state);
     }
-    if (prev_state == 4 && state == 3 && pause_guard::no_mp_pause_enabled() && !g_adv_jobs.empty())
+    if (prev_state == 4 && state == 3 && !g_adv_jobs.empty())
         drain_adv_jobs_task(nullptr);
 }
 
@@ -4726,9 +4726,7 @@ static void drain_adv_jobs_task(void*)
         g_adv_jobs.clear();
         return;
     }
-    // SGA-05: Hold the entire g_adv_jobs queue FIFO-intact while Esc menu (state == 4) is open under
-    // core.no_mp_pause so destructive/goal-coupled jobs never execute while Spore's state==3 gates drop
-    // credits, preserving strict causal order when state returns to 3.
+    // Keep departures and outcomes in FIFO order until native state 3, even if Esc pauses the simulation.
     if (should_hold_adv_jobs_queue(state0, pause_guard::no_mp_pause_enabled())) {
         uint32_t cur_run = is_run_leader() ? g_host_journal.run_id : g_guest_journal.run_id;
         for (auto it = g_adv_jobs.begin(); it != g_adv_jobs.end();) {
@@ -4772,6 +4770,8 @@ static void drain_adv_jobs_task(void*)
                 kill_building_by_id(job.obj_id, job.deaths);
             break;
         case AdvJobKind::ApplyOutcome:
+            if (act != job.outcome_act)
+                break;
             set_remote_time_pause(false);
             if (state == 3 && o_SetState) {
                 if (g_hud_dialog_sync_fix && job.outcome_state == 6u && job.has_fail_reason &&
@@ -5437,6 +5437,7 @@ static void guest_journal_tick(double now, void* pm, int32_t state, int32_t act)
             job.kind = AdvJobKind::ApplyOutcome;
             job.run_id = g_guest_journal.run_id;
             job.outcome_state = a.entry.outcome_state;
+            job.outcome_act = act;
             job.fail_reason = g_guest_outcome_fail_reason;
             job.has_fail_reason = g_guest_has_fail_reason;
             job.fail_goal_slot = g_guest_outcome_fail_goal_slot;
@@ -6748,7 +6749,7 @@ void tick(double now)
     refresh_party_active_members();
 
     // Re-trigger deferred outside-frame GA jobs (CreditGoal/UncreditGoal/ApplyOutcome/PROP_GATE_OPEN/SyncTimers)
-    // as soon as state returns to 3 after closing the Esc menu under no-MP-pause.
+    // as soon as state returns to 3 after closing the Esc menu.
     if (state == 3 && !g_adv_jobs.empty() && !g_adv_drain_queued && H) {
         g_adv_drain_queued = true;
         H->run_outside_frame(drain_adv_jobs_task, nullptr);
