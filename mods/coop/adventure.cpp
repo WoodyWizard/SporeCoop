@@ -1768,10 +1768,10 @@ static void apply_goal_uncredit_native(void* pm, const wire::adventure::GoalData
     if (!gp)
         return;
     int32_t have = skg::field<int32_t>(gp, 0x04);
-    if (have <= (int32_t)gd.count)
+    int steps = uncredit_goal_steps(have, gd.count);
+    if (steps <= 0)
         return;
     callguard::Hold applying(g_adv_applying);
-    int steps = std::min(have - (int32_t)gd.count, 16);
     for (int i = 0; i < steps; i++)
         o_UncreditGoal(pm, gp, nullptr);
     g_uncredits_applied++;
@@ -4783,29 +4783,26 @@ static void drain_adv_jobs_task(void*)
                 apply_goal_credit_native(pm, job.goal);
             break;
         case AdvJobKind::UncreditGoal:
-            if (state == 3 && act >= 0 && (uint32_t)act == job.goal.act)
-                apply_goal_uncredit_native(pm, job.goal);
-            break;
         case AdvJobKind::RestoreGoal: {
             if (state != 3 || act < 0 || (uint32_t)act != job.goal.act)
                 break;
             wire::adventure::GoalData local;
             if (!read_goal_row(pm, goal_slot_ptr(pm, job.goal.slot), job.goal.act, local) || local.kind != job.goal.kind)
                 break;
-            // A compact record can move progress in either direction, including many more than the
-            // native 16-step budget. Keep the remaining work ahead of later deltas until the next tick.
-            if (local.count < job.goal.count)
-                apply_goal_credit_native(pm, job.goal);
-            else if (local.count > job.goal.count)
-                apply_goal_uncredit_native(pm, job.goal);
-            wire::adventure::GoalData after;
-            if (job.run_id == (is_run_leader() ? g_host_journal.run_id : g_guest_journal.run_id) &&
-                play_info(pm, state, act, completed) && act >= 0 &&
-                (uint32_t)act == job.goal.act && read_goal_row(pm, goal_slot_ptr(pm, job.goal.slot), job.goal.act, after) &&
-                goal_restore_in_progress(local.count, after.count, job.goal.count)) {
-                g_adv_jobs.push_front(std::move(job));
+            auto apply = [&](bool credit) {
+                if (credit)
+                    apply_goal_credit_native(pm, job.goal);
+                else
+                    apply_goal_uncredit_native(pm, job.goal);
+                wire::adventure::GoalData after;
+                if (job.run_id == (is_run_leader() ? g_host_journal.run_id : g_guest_journal.run_id) &&
+                    play_info(pm, state, act, completed) && act >= 0 && (uint32_t)act == job.goal.act &&
+                    read_goal_row(pm, goal_slot_ptr(pm, job.goal.slot), job.goal.act, after) && after.kind == job.goal.kind)
+                    return after.count;
+                return local.count;
+            };
+            if (drain_goal_job(g_adv_jobs, job, job.kind == AdvJobKind::RestoreGoal, local.count, apply))
                 return;
-            }
             break;
         }
         case AdvJobKind::KillBuilding:
@@ -6157,18 +6154,18 @@ static void apply_leader_info(const ext::LeaderInfo& info)
                 if (g_guest_respawn.downed)
                     g_party_lives.set_downed(my_id(), true);
             }
-            host_broadcast_welcome(state >= 0 ? state : 0);
-            g_host_journal.adopt_bring(g_kind6_holds, [](const JournalEntry& e) {
+            const bool departed = info.apply_departure(my_id(), g_host_journal.mission, g_visitors);
+            auto welcome = [state] { host_broadcast_welcome(state >= 0 ? state : 0); };
+            auto restore = [](const JournalEntry& e) {
                 AdvNativeJob job;
                 job.kind = AdvJobKind::RestoreGoal;
                 job.run_id = g_host_journal.run_id;
                 job.goal = e.goal;
                 queue_adv_job(std::move(job));
                 send_journal_entry(0, e, true);
-            });
-            // The new run id must arrive before the uncredit. Drop the old
-            // leader's items before a possible party wipe seals this journal.
-            const bool departed = info.apply_departure(my_id(), g_host_journal.mission, g_visitors);
+            };
+            g_host_journal.adopt_bring(g_kind6_holds, departed ? info.departed_peer : kNoLeader, welcome, restore);
+            // Process any remaining drops before a possible party wipe seals the journal.
             if (departed)
                 on_run_leave(info.departed_peer);
             if (preserve_lives) {

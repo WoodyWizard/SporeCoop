@@ -13,6 +13,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "net/compat.h"
@@ -247,6 +248,24 @@ inline int credit_goal_steps(uint8_t done, int32_t have, uint32_t target_count)
 inline bool goal_restore_in_progress(uint32_t before, uint32_t after, uint32_t target)
 {
     return (before < after && after < target) || (target < after && after < before);
+}
+
+inline int uncredit_goal_steps(int32_t have, uint32_t target)
+{
+    return have > (int32_t)target ? std::min(have - (int32_t)target, 16) : 0;
+}
+
+// Keep unfinished 16-step batches ahead of later deltas. Only a restore may add credits.
+inline bool drain_goal_job(auto& queue, auto& job, bool restore, uint32_t before, auto apply)
+{
+    const auto target = job.goal.count;
+    if (before == target || (before < target && !restore))
+        return false;
+    const auto after = apply(before < target);
+    if (!goal_restore_in_progress(before, after, target))
+        return false;
+    queue.push_front(std::move(job));
+    return true;
 }
 
 // Deduplicates follower K_PROPOSE_DELTA goal proposals by (goal, spatial1) so rapid pickups of distinct items
@@ -1035,15 +1054,15 @@ struct Kind6HoldTracker {
         return true;
     }
 
-    // Clears all holds owned by a departing peer and reports any (act, slot) whose effective credit dropped.
-    std::vector<DroppedHold> clear_peer(uint8_t peer_id)
+    // Clear a departing peer from matching slots and report only effective drops after saturation.
+    std::vector<DroppedHold> clear_peer(uint8_t peer_id, bool confirmed_only = false)
     {
         std::vector<DroppedHold> out;
         if (peer_id >= kMaxPeers)
             return out;
         for (auto it = slots.begin(); it != slots.end();) {
             uint8_t had = it->second.by_peer[peer_id];
-            if (had == 0) {
+            if (had == 0 || (confirmed_only && !confirmed.count(it->first))) {
                 ++it;
                 continue;
             }
@@ -1548,8 +1567,15 @@ struct HostJournal {
 
     // Rebase the confirmed values onto the new run. Ordinary journal entries
     // also carry them through late joins and subsequent leader changes.
-    void adopt_bring(Kind6HoldTracker& holds, auto publish)
+    void adopt_bring(Kind6HoldTracker& holds, uint8_t departed, auto welcome, auto publish)
     {
+        // Fold the effective drop into the absolute target before either WELCOME or a native restore.
+        // Slots with only a WELCOME snapshot still need the normal departure against the native seed.
+        for (const auto& drop : holds.clear_peer(departed, true)) {
+            auto& count = holds.confirmed.at(goal_key(drop.act, drop.slot)).goal.count;
+            count -= std::min(count, drop.drop_count);
+        }
+        welcome();
         for (const auto& [key, value] : holds.confirmed) {
             const auto& g = value.goal;
             if (g.act != current_act)

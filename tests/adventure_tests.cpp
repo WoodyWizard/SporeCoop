@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <vector>
 
@@ -2525,7 +2526,7 @@ static void test_paused_bring_handoff()
     HostJournal next;
     next.start_run(mission, 72, 1);
     next.seed_goal_count(1, 0, native_count);
-    next.adopt_bring(inherited, [](const JournalEntry& e) {
+    next.adopt_bring(inherited, kNoLeader, [] {}, [](const JournalEntry& e) {
         CHECK(e.seq == 1 && e.kind == EntryKind::GoalUncredit && e.goal.count == 0);
     });
     CHECK(next.goal_counts.at(HostJournal::goal_key(1, 0)) == 0);
@@ -2533,6 +2534,72 @@ static void test_paused_bring_handoff()
     inherited.add_hold(1, 0, 2, 2);
     const auto* again = next.commit_goal_delta(goal, 1);
     CHECK(again && again->goal.count == 1);
+}
+
+static void test_large_bring_departure()
+{
+    using namespace adventure;
+    using wire::adventure::GoalData;
+    const wire::Key3 mission{{11, 22, 33}};
+    const GoalData goal{1, 0, kGoalKindBring, 12, 0, 20, 0, 18};
+    struct Job {
+        bool restore;
+        GoalData goal;
+    };
+    for (bool confirmed : {true, false}) {
+        GuestJournal follower;
+        CHECK(follower.on_welcome(mission, 71, 1, 3, 0));
+        for (int i = 0; i < 17; ++i)
+            follower.shared_holds.add_hold(1, 0, 1, 20);
+        follower.shared_holds.add_hold(1, 0, 2, 20);
+        // The WELCOME-only case must still uncredit the native seed over two ticks.
+        if (confirmed)
+            CHECK(follower.enqueue({1, EntryKind::Goal, goal}));
+        CHECK(follower.next_action(1, 4).kind == GuestJournal::ActionKind::None);
+        auto holds = follower.take_handoff_holds(mission, true);
+        HostJournal host;
+        host.start_run(mission, 72, 1);
+        uint32_t native = confirmed ? 0 : 18;
+        host.seed_goal_count(1, 0, native);
+        std::deque<Job> jobs;
+        host.adopt_bring(holds, 1, [&] { CHECK(holds.total_holds(1, 0) == (confirmed ? 1u : 18u)); },
+                         [&](const JournalEntry& e) { jobs.push_back({true, e.goal}); });
+        for (const auto& drop : holds.clear_peer(1)) {
+            const auto* e = host.commit_departure(drop, goal, 4, false);
+            CHECK(e);
+            if (e)
+                jobs.push_back({false, e->goal});
+        }
+        CHECK(host.goal_counts.at(HostJournal::goal_key(1, 0)) == 1);
+        CHECK(jobs.size() == 1 && jobs.front().goal.count == 1 && jobs.front().restore == confirmed);
+        auto drain = [&](int state) {
+            if (should_hold_adv_jobs_queue(state, false))
+                return;
+            while (!jobs.empty()) {
+                auto job = jobs.front();
+                jobs.pop_front();
+                if (drain_goal_job(jobs, job, job.restore, native, [&](bool credit) {
+                        if (credit)
+                            native += credit_goal_steps(0, native, job.goal.count);
+                        else
+                            native -= uncredit_goal_steps(native, job.goal.count);
+                        return native;
+                    }))
+                    return;
+            }
+        };
+        drain(4);
+        CHECK(native == (confirmed ? 0u : 18u));
+        drain(3);
+        if (confirmed)
+            CHECK(native == 1 && jobs.empty());
+        else
+            CHECK(native == 2 && jobs.size() == 1);
+        drain(3);
+        printf("adventure: Bring %s after Esc, native %u/20, pending %zu\n",
+               confirmed ? "handoff" : "uncredit", native, jobs.size());
+        CHECK(native == 1 && jobs.empty());
+    }
 }
 
 static void test_bring_leader_handoff()
@@ -2972,6 +3039,7 @@ static void test_evicted_run_prefix()
 int main()
 {
     test_paused_bring_handoff();
+    test_large_bring_departure();
     test_bring_leader_handoff();
     test_saturated_bring_handoff();
     test_bring_welcome_own_holds();
