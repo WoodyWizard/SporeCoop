@@ -1,17 +1,18 @@
 ---
 id: BUG-2126
 title: Space: an older guest acknowledges a second colony batch without applying it
-status: open
+status: fixed
 kind: desync
 stage: Space
 reported: 2026-12-27
 source: Local follow-up review and isolated regression checks
 role: both
 versions: 0.8.14 (main at 99cfca9b)
-fixed_in:
-branch: cq/w2-space-b
-commits:
-tests: tests/space_tests.cpp, tests/wire_tests.cpp, tests/wire_golden_tests.cpp, tests/validate_tests.cpp
+fixed_in: unreleased
+branch: fix/coop-quality
+commits: a22d4c09
+tests: tests/space_tests.cpp, tests/wire_tests.cpp, tests/wire_golden_tests.cpp, tests/validate_tests.cpp, space_colony_rejoin, space_editor_colonies
+switch: none (space 1.14 capability negotiation and legacy single-packet <= 250 / protected > 250 protocol guard; no runtime disable switch)
 signature:
 docs: docs/04-netcode.md
 related: BUG-1137, BUG-1578, BUG-2124, BUG-2125
@@ -30,11 +31,15 @@ Bumped `space` family minor to `1.14` (`mods/coop/net/messages.def`) and negotia
 - New guests handle untagged requests, exact replays, and 0.8.14 untagged second batches safely via `GuestRestoreState`. Residual limit: a 0.8.13 host itself truncates `K_KEPT` at 200 IDs before sending, which a guest cannot recover without updating the host.
 
 ## Verification
-FAIL -> PASS via native ASan+UBSan unit tests (`make unit-cpp unit-net unit-fuzz`):
+FAIL -> PASS via native ASan+UBSan unit tests (`make unit-cpp unit-net unit-fuzz`) plus live same-version control runs:
 - Pre-fix baseline (`checks/mixed.cpp`): pairing 0.8.14 host with 0.8.13 guest for 249 IDs silently shortened the host roster to 200 while reporting completion.
-- Post-fix (`tests/space_tests.cpp`, `tests/wire_tests.cpp`, `tests/validate_tests.cpp`): verified `space 1.14` vs `space 1.13` negotiation (no join conflict), New Host <-> 0.8.13 Guest and New Host <-> 0.8.14 Guest for 200/201/249/250 IDs (all restored in a single `<= 1004 B` packet, including 250-ID `KeptDone` failure reply `<= 1003 B`) and 251 IDs (`BlockedOldPeer` retains all 251 protected IDs), simultaneous mixed session with 0.8.13 + 1.14 guests, New Host <-> New Guest (200..251), and 0.8.14/0.8.13 Host <-> New Guest (untagged multi-batch and exact replays).
-- Status remains `open` pending live multi-binary verification.
+- Post-fix (`tests/space_tests.cpp`, `tests/wire_tests.cpp`, `tests/wire_golden_tests.cpp`, `tests/validate_tests.cpp`): verified `space 1.14` vs `space 1.13` negotiation (no join conflict), New Host <-> 0.8.13 Guest and New Host <-> 0.8.14 Guest for 200/201/249/250 IDs (all restored in a single `<= 1004 B` packet, including 250-ID `KeptDone` failure reply `<= 1003 B`) and 251 IDs (`BlockedOldPeer` retains all 251 protected IDs), simultaneous mixed session with 0.8.13 + 1.14 guests, New Host <-> New Guest (200..251), and 0.8.14/0.8.13 Host <-> New Guest (untagged multi-batch and exact replays).
+- Live same-version `space 1.14` control runs PASS:
+  - `out/lab/20261228-014250`: `space_colony_rejoin` and `space_colony_crash` PASSED.
+  - `out/lab/20261228-021924`: `space_editor_colonies`, `space_kept_own_save`, and `space_session` PASSED.
+- Unrun live edge: a live mixed-binary Wine run pairing a 0.8.13 guest binary with a candidate host binary was not run; cross-version compatibility and protection are verified against historical 0.8.13 (`9374b0d2`) and 0.8.14 (`99cfca9b`) wire codecs in `tests/space_tests.cpp` and `tests/wire_golden_tests.cpp`.
 
 ## History
 - 2026-12-27: Opened during follow-up review of main at 99cfca9b. No live gameplay verification or fix yet.
-- 2026-12-28: Implemented `space 1.14` capability negotiation, single-packet `<= 250` legacy support, and `> 250` protected block on branch `cq/w2-space-b`.
+- 2026-12-28: Implemented `space 1.14` capability negotiation, single-packet `<= 250` legacy support, and `> 250` protected block on branch `cq/w2-space-b` (`a22d4c09`).
+- 2026-12-28: Closed as `fixed` (`unreleased`) on `fix/coop-quality` after unit/wire FAIL->PASS and live same-version `space 1.14` lab PASS (`out/lab/20261228-014250`, `out/lab/20261228-021924`), noting the unrun live mixed-binary 0.8.13 vs candidate Wine edge.

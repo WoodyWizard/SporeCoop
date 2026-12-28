@@ -1,17 +1,17 @@
 ---
 id: BUG-2131
 title: Build: installer can stay stale after an included updater header changes
-status: open
+status: fixed
 kind: tooling
 stage: Tools
 reported: 2026-12-27
 source: Local follow-up review and isolated regression checks
 role: both
 versions: 0.8.14 (main at 99cfca9b)
-fixed_in:
-branch: cq/w1-build-infra-sec
-commits: 5f4789c6
-tests: make test-win
+fixed_in: unreleased
+branch: fix/coop-quality
+commits: 5f4789c6 17d36d97
+tests: make test-win, win_unit
 signature:
 docs:
 related: BUG-1993
@@ -36,7 +36,9 @@ no-fail-run: build-system incremental dependency check (no live game run require
   4. Restored and built with `SETUP_VERSION=0.9.99`: recompiled setup objects and embedded UTF-16LE `SporeCoop 0.9.99`; restored back to `0.8.14`.
   5. Touched `installer/setup.rc`: rebuilt `setup_rc.o` and relinked `SporeCoopSetup.exe`.
   6. Edited unrelated `mods/coop/host_world.h`: `make build/SporeCoopSetup.exe` stayed `is up to date.` (no relink).
+- Windows unit lab PASS: `out/lab/20261228-014204` (`win_unit` 1/1 PASSED) and `make test-win` PASS on `fix/coop-quality`.
 
 ## History
 - 2026-12-27: Opened during follow-up review of main at 99cfca9b. No live gameplay verification or fix yet.
-- 2026-12-28: Fixed in `5f4789c6` on `cq/w1-build-infra-sec` with disposable archive FAIL->PASS incremental verification (status left open until wave merge regenerates `docs/tickets/README.md`).
+- 2026-12-28: Fixed in `5f4789c6` on `cq/w1-build-infra-sec` with disposable archive FAIL->PASS incremental verification (`17d36d97`).
+- 2026-12-28: Closed as `fixed` (`unreleased`) on `fix/coop-quality` after `make test-win` and `out/lab/20261228-014204` (`win_unit`) PASS.

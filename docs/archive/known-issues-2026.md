@@ -4027,3 +4027,135 @@ Found by eye in the sheets of lab 20261111-044257 (54 sheets); details and how t
   only a few edge tiles had cells. Fix `cell.solo_refill` (docs/re/cell.md#cell-own-pool-refill), waiting for the night
   run of own_cell_steady and its twin own_cell_steady_refill_off.
 * Ticket: BUG-1408
+
+## Civ: a credit can supersede an adopted wallet waiting for editor exit (2026-12-27, review/main-99cfca9b)
+<a id="issue-civ-editor-credit-after-adoption"></a>
+
+* What happens: An active guest can lose the adopted balance when the host credits the guest during an editor visit.
+* Reproduce: Adopt 23500 over 2500 in Together with own money enabled. While the guest is editing, deliver K_SET sequence 2 and K_ADD sequence 3 for 100. The extracted handlers and real ledger produced 2600 instead of 23600 after return, report, save and reload. The same result occurred when the credit arrived before the first return tick. Controls without a credit retained 23500 and rejected the old sequence 1 report.
+* Known: The deferred K_SET is skipped if K_ADD advances g_applied before tick (civ_wallet.cpp:722-753,831-845).
+* Not checked: Incidence in a live game. The regression case uses an isolated simulation.
+* Next steps: Preserve the authoritative pending base and apply later credits to that base in order.
+* Fixed 2026-12-28 (fix/coop-quality, unreleased): serialized guest wallet base and delta commits in `civwallet::GuestWallet` (`2a71588b`), verified in `tests/civ_tests.cpp`, live lab (`20261228-014250`, `20261228-032148`), and standalone `--case adopt_editor`.
+* Ticket: BUG-2120
+
+## Space Rivals: a loading status can let a budget response reach the wrong save (2026-12-27, review/main-99cfca9b)
+<a id="issue-space-budget-host-load-window"></a>
+
+* What happens: A guest in a known different Space save can apply co-op money if the last advertised host mode is Load and the host resumes Space before its next state transmission.
+* Reproduce: Use distinct save IDs, unknown guest budget and a host state reporting Load. Resume Space before processing the guest request. Deliver the answer before a fresh host mode reaches the guest. With simulated delivery at 16 and 32 ms the extracted handlers changed 100000 to 58234. At 60 ms the new state had arrived and the guest kept 100000. No write to a game save was tested.
+* Known: The guest guard treats Load as no mismatch (host_world.h:84).
+* Not checked: Incidence in a live game. The regression case uses an isolated simulation.
+* Next steps: Keep money writes suspended when a confirmed mismatch is followed by a transitional or unknown mode.
+* Fixed 2026-12-28 (fix/coop-quality, unreleased): added tri-state `host_world::SpaceWorldTracker` and `spacerivals::GuestWalletWorldPolicy` (`e13516ac`, `fbefeedc`), verified in `tests/validate_tests.cpp`, `tests/space_rivals_tests.cpp`, and live lab (`20261228-014250`, `20261228-021924`, `20261228-023946`).
+* Ticket: BUG-2121
+
+## Rejoin: a temporary read failure at first join replaces the remembered identity (2026-12-27, review/main-99cfca9b)
+<a id="issue-rejoin-read-failure-at-join"></a>
+
+* What happens: The previous identity of one remembered host can be replaced after a transient read failure at join time.
+* Reproduce: Remember two hosts, restart with an empty slot, fail the first ReadFile at join for a canonical address, then allow normal exit. In an isolated Win32 simulation the first identity differed both on join and after exit. Both the no-error control and failure only at exit preserved the original.
+* Known: The lookup path in rejoin.cpp:168-175 returns the same absence result for unreadable and missing data.
+* Not checked: Incidence in a live game. The regression case uses an isolated simulation.
+* Next steps: Propagate the read result to the caller.
+* Fixed 2026-12-28 (fix/coop-quality, unreleased): propagated `DiskRead::Unreadable` through `rejoin::SessionState` and bounded `PendingJoin` retry (`77b3d8b1`), verified in `tests/store_tests.cpp`, `win_unit` (`20261228-014204`), and live lab rejoin suites (`20261228-014250`).
+* Ticket: BUG-2122
+
+## Space: the layout cache stops tracking new colonies after 200 distinct planets (2026-12-27, review/main-99cfca9b)
+<a id="issue-space-city-cache-stale-cap"></a>
+
+* What happens: Colonies above the first 200 can be saved without cities.
+* Reproduce: Pass layouts through the real admission condition before running the save callback. The isolated probe persisted 200 layouts for 201 and 249 planets, and 200 for 200. Replace the full roster with a new planet in the same epoch. One colony ID and zero layouts were saved. Calling the packing helper alone bypasses this condition.
+* Known: The receiving path limits the per-player map to 200 entries in space_map.cpp:535,2282.
+* Not checked: Incidence in a live game. The regression case uses an isolated simulation.
+* Next steps: Align the number of active layouts with the supported roster.
+* Fixed 2026-12-28 (fix/coop-quality, unreleased): aligned `spacelogic::ColonyLayoutCache` to 250 active layouts with bounded staging and atomic multipart store commits (`f5c34e1d`, `67f4f3d3`), verified in `tests/space_tests.cpp`, `tests/store_tests.cpp`, and live lab (`20261228-014250`, `20261228-021924`).
+* Ticket: BUG-2123
+
+## Space: a repeated restore reply can complete the next batch early (2026-12-27, review/main-99cfca9b)
+<a id="issue-space-restore-duplicate-reply"></a>
+
+* What happens: The host can save a partial roster as complete while the guest is still restoring the last colony.
+* Reproduce: Restore 201 planets in FIFO order. Finish the first batch at 9.95 s and let the host retry it at 10.01 s before receiving the first reply. Deliver both replies and make planet 201 wait. At the next roster and save the extracted handlers persisted 200 IDs. Without the retry they kept 201. After the wait ended both controls converged to 201.
+* Known: KeptDone has no batch identifier.
+* Not checked: Incidence in a live game. The regression case uses an isolated simulation.
+* Next steps: Correlate completion with the current transfer and batch.
+* Fixed 2026-12-28 (fix/coop-quality, unreleased): added `space 1.14` correlation tags and `spacelogic::HostKeptTransfer` (`a22d4c09`, `e2f87a22`), verified in unit/wire tests and live lab (`20261228-014250`, `20261228-021924`).
+* Ticket: BUG-2124
+
+## Space: multi-tick restore forgets earlier successes and failures (2026-12-27, review/main-99cfca9b)
+<a id="issue-space-restore-wait-history"></a>
+
+* What happens: A restore split by a temporary wait can omit earlier failures from its final reply.
+* Reproduce: In a 200-item first batch let planet 20 fail and 10 wait, then complete 10. The isolated guest reply reported zero failures. With one temporary wait followed by success only one of 200 IDs remained tracked. Replaying the first batch of a 201-planet restore produced 401 colony calls versus 201 for the split pass without replay.
+* Known: The restore task recreates the failed list on every invocation and clears g_restored_in_epoch until completion (space_map.cpp:1106-1109).
+* Not checked: Incidence in a live game. The regression case uses an isolated simulation.
+* Next steps: Keep per-batch failures and completed planets across passes.
+* Fixed 2026-12-28 (fix/coop-quality, unreleased): implemented resumable `spacelogic::GuestRestoreState` (`01a9538c`), verified in `tests/space_tests.cpp` and live lab (`20261228-014250`, `20261228-021924`).
+* Ticket: BUG-2125
+
+## Space: an older guest acknowledges a second colony batch without applying it (2026-12-27, review/main-99cfca9b)
+<a id="issue-space-older-guest-restore-tail"></a>
+
+* What happens: The host in 0.8.14 can accept a shorter restored roster as complete from a 0.8.13 guest.
+* Reproduce: Pair the current host handlers with the guest K_KEPT branch from 8383ab8c and the unchanged codec. For 249 IDs the simulated guest and subsequent host roster retained 200 with completion reported. Two current handlers retained 249. The 200-ID controls both passed. A separate simulation with current Session objects advertising the two versions accepted the join. No mixed live binaries were launched.
+* Known: The two versions have matching family revisions.
+* Not checked: Incidence in a live game. The regression case uses an isolated simulation.
+* Next steps: Advertise a multi-batch capability and avoid replacing a longer stored roster when a peer lacks it.
+* Fixed 2026-12-28 (fix/coop-quality, unreleased): negotiated `space 1.14` multi-batch capability with single-packet `<= 250` legacy support and `> 250` protected block (`a22d4c09`), verified in unit/wire tests and same-version live lab (`20261228-014250`, `20261228-021924`).
+* Ticket: BUG-2126
+
+## Space: a quick slot change can carry the old roster into the new store (2026-12-27, review/main-99cfca9b)
+<a id="issue-space-quick-same-name-slot"></a>
+
+* What happens: A rapid switch between two slots with the same planet name and same player can replace the second stored colony list with the first.
+* Reproduce: Model two parsed stores with matching planet names and one shared player. Change the anchor and slot 0.2 seconds after the previous poll without an observed menu. After the later poll and save, slot two changed from planet ID 222 to 111. With a 1.2 second interval it retained 222. The slot switch timing is synthetic and its reachability in gameplay is not established.
+* Known: The one-second path poll in store.cpp:308-310 can leave the previous slot open across an anchor change.
+* Not checked: Incidence in a live game. The regression case uses an isolated simulation.
+* Next steps: Validate the current full slot key before hydration on a world change.
+* Fixed 2026-12-28 (fix/coop-quality, unreleased): bound `pstore::StoreHost` and `spacekept::disk_sync_from` to the verified full normalized slot before import/save (`3f2b8b79`, `67f4f3d3`), verified in `tests/store_tests.cpp`, `tests/space_tests.cpp`, and live lab (`20261228-014250`, `20261228-021924`).
+* Ticket: BUG-2127
+
+## Space: the first spice pickup after a reload can be lost on an unchanged snapshot (2026-12-27, review/main-99cfca9b)
+<a id="issue-space-unchanged-reload-spice"></a>
+
+* What happens: A pickup can be undone when the first host update in a new world epoch looks identical to the previous one.
+* Reproduce: Load again after one second with three cities and 12 spice in the first. In the handler simulation, collecting 10 before the first full update emitted no K_SPICE_TAKEN and the next snapshot left 12 on both sides. Changing a neighboring city on load induced a snapshot and both sides ended at 2.
+* Known: The host restarts scanning but retains g_sent and g_last_send across epochs at space_planets.cpp:165-194.
+* Not checked: Incidence in a live game. The regression case uses an isolated simulation.
+* Next steps: Force a fresh snapshot on a confirmed new epoch or new guest and reconcile collections while the baseline is pending.
+* Fixed 2026-12-28 (fix/coop-quality, unreleased): added epoch baseline invalidation and pre-baseline guest spice reconciliation (`space.colony_spice_reconcile`, `4eceee2e`, `7bd2bed1`), verified in `tests/space_tests.cpp`, live lab (`20261228-014250`), and standalone `--case reload_pickup`.
+* Ticket: BUG-2128
+
+## Cell: continuous snapshots can stall chat and reliable game updates (2026-12-27, review/main-99cfca9b)
+<a id="issue-cell-reliable-queue-no-progress"></a>
+
+* What happens: At low frame rates in a dense scene the reliable queue can stop making progress while positions and cell snapshots continue.
+* Reproduce: Use two Session objects with LinkPace, 125 ms frames, a 300-byte chat message accepted by typed_text, another short message and simulated Cell payloads. With 900 cells per round and zero loss, 5200 chunks and 80 poses arrived in 10 s but neither chat nor any of five reliable food messages arrived. All seven arrived after snapshots stopped. With 250 cells, 240 bytes or 66 ms frames all arrived during the run.
+* Known: At RTT above 40 ms the regular send budget in net/session.cpp:1386-1389 is 42 packets.
+* Not checked: Incidence in a live game. The regression case uses an isolated simulation.
+* Next steps: Guarantee progress of the oldest eligible reliable message within the frame budget.
+* Fixed 2026-12-28 (fix/coop-quality, unreleased): reserved packet index 1 for `reliable_first` packing in `net::Session::flush()` (`9441c968`), verified in `tests/sim_chaos_tests.cpp` and live lab (`20261228-014250`).
+* Ticket: BUG-2129
+
+## Net: first player pose can be sent ahead of the welcome message (2026-12-27, review/main-99cfca9b)
+<a id="issue-net-welcome-first-pose"></a>
+
+* What happens: A guest can miss the first pose when the host accepts a join on a position update frame.
+* Reproduce: Simulate two sessions without loss. Process HELLO and queue a position in the same host frame, then wait three 16 ms frames. One connection event but zero poses arrived. The old ordering produced one pose by 48 ms, as did the control where the guest had already joined.
+* Known: The frame now queues the unreliable position before flushing (coop.cpp:1401-1426).
+* Not checked: Incidence in a live game. The regression case uses an isolated simulation.
+* Next steps: Send the welcome before the first pose for a newly accepted peer or explicitly schedule a fresh pose after acceptance.
+* Fixed 2026-12-28 (fix/coop-quality, unreleased): tracked `MSG_WELCOME` reliable sequence range and held freshest initial pose until WELCOME ACK (`54533748`), verified in `tests/net_tests.cpp` and live lab (`20261228-014250`).
+* Ticket: BUG-2130
+
+## Build: installer can stay stale after an included updater header changes (2026-12-27, review/main-99cfca9b)
+<a id="issue-build-installer-header-deps"></a>
+
+* What happens: After a header edit both test binaries rebuild correctly but the installer can stay up to date with older code.
+* Reproduce: In a disposable 99cfca9b archive build the installer and both test targets. Plant compile errors in host_world.h and winupdate.h. Both test targets fail on the planted errors while make build/SporeCoopSetup.exe says it is up to date. Touching installer/install.cpp exposes the Windows header error during installer compilation.
+* Known: The installer rule in Makefile:100 depends on a manual subset of headers.
+* Not checked: Other toolchains.
+* Next steps: Give the installer its own object and dependency files and preserve its version flags.
+* Fixed 2026-12-28 (fix/coop-quality, unreleased): compiled per-TU setup objects with `-MMD -MP` dependency tracking and version stamp (`5f4789c6`, `17d36d97`), verified via incremental header-change build checks, `make test-win`, and `win_unit` (`20261228-014204`).
+* Ticket: BUG-2131
