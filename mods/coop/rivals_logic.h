@@ -1727,7 +1727,7 @@ struct PersistedWorld {
         return out;
     }
 
-    static std::string sanitize_key(const std::string& s, size_t max_len = 40)
+    static std::string sanitize_key(const std::string& s, size_t max_len = 255)
     {
         std::string out;
         out.reserve(std::min(s.size(), max_len));
@@ -1739,6 +1739,37 @@ struct PersistedWorld {
             out.push_back(c);
         }
         return out;
+    }
+
+    static std::string handoff_name_key(const std::string& name)
+    {
+        // Keep the complete UTF-8 byte sequence in one whitespace-free field.
+        // Even 24 four-byte code points fit the 255-byte key limit when hex encoded.
+        if (name.empty())
+            return {};
+        constexpr char digits[] = "0123456789abcdef";
+        std::string key = "name2:";
+        for (unsigned char c : name) {
+            key.push_back(digits[c >> 4]);
+            key.push_back(digits[c & 15]);
+        }
+        return key;
+    }
+
+    void adopt_handoff_names(const std::vector<std::pair<std::string, std::string>>& players, Chronicle& live)
+    {
+        for (const auto& [name, key] : players) {
+            if (name.empty() || key.empty())
+                continue;
+            // Old name: fields discarded whitespace and non-ASCII bytes. Only
+            // migrate an exact spelling with no competing legacy match.
+            if (sanitize_key(name, 32) == name &&
+                std::count_if(players.begin(), players.end(), [&](const auto& p) {
+                    return sanitize_key(p.first, 32) == name;
+                }) == 1)
+                adopt_key("name:" + name, key, &live);
+            adopt_key(handoff_name_key(name), key, &live);
+        }
     }
 
     bool has_non_default_data() const
@@ -1800,22 +1831,22 @@ struct PersistedWorld {
     std::vector<uint8_t> encode() const
     {
         std::string out;
-        char buf[192];
+        char buf[3 * 256 + 32]; // brk contains three keys plus a timer
         snprintf(buf, sizeof buf, "cfg %u %u %u %u %u %u %u %u\n",
                  (unsigned)config.stages[0], (unsigned)config.stages[1], (unsigned)config.stages[2],
                  (unsigned)config.stages[3], (unsigned)config.stages[4],
                  (unsigned)config.catchup_secs, (unsigned)config.draft_picks, (unsigned)config.base_distance);
         out += buf;
         for (const auto& [kp, r] : rel_by_key) {
-            std::string ka = sanitize_key(kp.first, 40);
-            std::string kb = sanitize_key(kp.second, 40);
+            std::string ka = sanitize_key(kp.first);
+            std::string kb = sanitize_key(kp.second);
             if (ka.empty() || kb.empty() || ka == kb || r == Relation::Neutral)
                 continue;
             snprintf(buf, sizeof buf, "rel %s %s %u\n", ka.c_str(), kb.c_str(), (unsigned)r);
             out += buf;
         }
         for (const auto& [k, pts] : chronicle_by_key) {
-            std::string sk = sanitize_key(k, 40);
+            std::string sk = sanitize_key(k);
             if (sk.empty() || pts == 0)
                 continue;
             snprintf(buf, sizeof buf, "chr %s %d\n", sk.c_str(), (int)pts);
@@ -1823,19 +1854,19 @@ struct PersistedWorld {
         }
         for (const auto& e : history) {
             uint8_t pid = valid_player(e.player_id) ? e.player_id : 255;
-            std::string sk = sanitize_key(e.player_key, 40);
+            std::string sk = sanitize_key(e.player_key);
             if (!sk.empty()) {
                 snprintf(buf, sizeof buf, "hisk %u %u %s %d %s\n", (unsigned)e.stage, (unsigned)pid, sk.c_str(),
                          (int)e.points, sanitize_token(e.reason, kMaxReasonLen).c_str());
             } else {
-                snprintf(buf, sizeof buf, "his %u %u %d %s\n", (unsigned)e.stage, (unsigned)pid,
+                snprintf(buf, sizeof buf, "his %u 255 %d %s\n", (unsigned)e.stage,
                          (int)e.points, sanitize_token(e.reason, kMaxReasonLen).c_str());
             }
             out += buf;
         }
         // GD-17 (BUG-1817): optional backwards-compatible tail lines (older decoders skip unknown prefixes).
         for (const auto& [k, si] : inf_by_key) {
-            std::string sk = sanitize_key(k, 40);
+            std::string sk = sanitize_key(k);
             if (sk.empty() || (si.balance == 0 && si.buys == 0))
                 continue;
             snprintf(buf, sizeof buf, "inf %s %d %u %u\n", sk.c_str(), (int)si.balance, (unsigned)si.buys,
@@ -1843,7 +1874,7 @@ struct PersistedWorld {
             out += buf;
         }
         for (const auto& pr : protections_by_key) {
-            std::string sk = sanitize_key(pr.owner_key, 40);
+            std::string sk = sanitize_key(pr.owner_key);
             int rem10 = (int)std::lround(std::max(0.0, pr.remaining_secs) * 10.0);
             if (sk.empty() || rem10 <= 0)
                 continue;
@@ -1851,9 +1882,9 @@ struct PersistedWorld {
             out += buf;
         }
         for (const auto& bn : break_notices_by_key) {
-            std::string ka = sanitize_key(bn.key_a, 40);
-            std::string kb = sanitize_key(bn.key_b, 40);
-            std::string ki = sanitize_key(bn.initiator_key, 40);
+            std::string ka = sanitize_key(bn.key_a);
+            std::string kb = sanitize_key(bn.key_b);
+            std::string ki = sanitize_key(bn.initiator_key);
             int rem10 = (int)std::lround(std::max(0.0, bn.remaining_secs) * 10.0);
             if (ka.empty() || kb.empty() || ki.empty() || ka == kb || rem10 <= 0)
                 continue;
@@ -1861,14 +1892,14 @@ struct PersistedWorld {
             out += buf;
         }
         for (const auto& [k, fr] : finish_rank_by_key) {
-            std::string sk = sanitize_key(k, 40);
+            std::string sk = sanitize_key(k);
             if (sk.empty() || !valid_stage(fr.stage) || fr.rank == 0 || fr.rank > kMaxPlayers)
                 continue;
             snprintf(buf, sizeof buf, "rnk %s %u %u\n", sk.c_str(), (unsigned)fr.stage, (unsigned)fr.rank);
             out += buf;
         }
         for (const auto& [k, sp] : payout_by_key) {
-            std::string sk = sanitize_key(k, 40);
+            std::string sk = sanitize_key(k);
             if (sk.empty() || sp.amount <= 0)
                 continue;
             snprintf(buf, sizeof buf, "pay %s %u %d\n", sk.c_str(), (unsigned)sp.stage, (int)sp.amount);
@@ -1876,14 +1907,14 @@ struct PersistedWorld {
         }
         // CC-27: optional backward-compatible tie-break counter tail lines (ignored by older decoders).
         for (const auto& [k, sw] : stage_wins_by_key) {
-            std::string sk = sanitize_key(k, 40);
+            std::string sk = sanitize_key(k);
             if (sk.empty() || sw <= 0)
                 continue;
             snprintf(buf, sizeof buf, "swin %s %d\n", sk.c_str(), (int)sw);
             out += buf;
         }
         for (const auto& [k, cf] : core_finisher_by_key) {
-            std::string sk = sanitize_key(k, 40);
+            std::string sk = sanitize_key(k);
             if (sk.empty() || !cf)
                 continue;
             snprintf(buf, sizeof buf, "core %s 1\n", sk.c_str());
@@ -1919,27 +1950,27 @@ struct PersistedWorld {
                     saw_cfg = true;
                 }
             } else if (line.rfind("rel ", 0) == 0) {
-                char a[64] = {}, b[64] = {};
+                char a[256] = {}, b[256] = {};
                 unsigned r = 0;
-                if (sscanf(line.c_str(), "rel %63s %63s %u", a, b, &r) == 3 && r <= 2 && strcmp(a, b) != 0)
+                if (sscanf(line.c_str(), "rel %255s %255s %u", a, b, &r) == 3 && r <= 2 && strcmp(a, b) != 0)
                     rel_by_key[norm_pair(a, b)] = (Relation)r;
             } else if (line.rfind("chr ", 0) == 0) {
-                char k[64] = {};
+                char k[256] = {};
                 int pts = 0;
-                if (sscanf(line.c_str(), "chr %63s %d", k, &pts) == 2)
+                if (sscanf(line.c_str(), "chr %255s %d", k, &pts) == 2)
                     chronicle_by_key[k] = pts;
             } else if (line.rfind("hisk ", 0) == 0) {
                 unsigned st = 255, pid = 0;
-                char pk[64] = {};
+                char pk[256] = {};
                 int pts = 0;
                 int consumed = 0;
-                if (sscanf(line.c_str(), "hisk %u %u %63s %d %n", &st, &pid, pk, &pts, &consumed) >= 4 &&
+                if (sscanf(line.c_str(), "hisk %u %u %255s %d %n", &st, &pid, pk, &pts, &consumed) >= 4 &&
                     (pid < kMaxPlayers || pid == 255) && (st < kStages || st == 255)) {
                     Chronicle::Entry e;
                     e.stage = (Stage)st;
                     e.player_id = (uint8_t)pid;
                     e.points = pts;
-                    e.player_key = sanitize_key(pk, 40);
+                    e.player_key = sanitize_key(pk);
                     if (consumed > 0 && (size_t)consumed < line.size())
                         e.reason = sanitize_token(line.substr((size_t)consumed), kMaxReasonLen);
                     if ((int)history.size() < kMaxChronicleHistory)
@@ -1954,7 +1985,7 @@ struct PersistedWorld {
                     (st < kStages || st == 255)) {
                     Chronicle::Entry e;
                     e.stage = (Stage)st;
-                    e.player_id = (uint8_t)pid;
+                    e.player_id = 255; // A legacy slot number is not proof of ownership.
                     e.points = pts;
                     if (consumed > 0 && (size_t)consumed < line.size())
                         e.reason = sanitize_token(line.substr((size_t)consumed), kMaxReasonLen);
@@ -1962,58 +1993,58 @@ struct PersistedWorld {
                         history.push_back(std::move(e));
                 }
             } else if (line.rfind("inf ", 0) == 0) {
-                char k[64] = {};
+                char k[256] = {};
                 int bal = 0;
                 unsigned buys = 0, st = 255;
-                if (sscanf(line.c_str(), "inf %63s %d %u %u", k, &bal, &buys, &st) == 4 &&
+                if (sscanf(line.c_str(), "inf %255s %d %u %u", k, &bal, &buys, &st) == 4 &&
                     (st < kStages || st == 255)) {
                     SavedInfluence si;
                     si.balance = std::clamp(bal, 0, 1000000000);
                     si.buys = (uint16_t)std::min(buys, 65000u);
                     si.stage = (Stage)st;
-                    inf_by_key[sanitize_key(k, 40)] = si;
+                    inf_by_key[sanitize_key(k)] = si;
                 }
             } else if (line.rfind("prot ", 0) == 0) {
-                char k[64] = {};
+                char k[256] = {};
                 unsigned npc = 0;
                 int rem10 = 0;
-                if (sscanf(line.c_str(), "prot %63s %X %d", k, &npc, &rem10) == 3 && rem10 > 0 &&
+                if (sscanf(line.c_str(), "prot %255s %X %d", k, &npc, &rem10) == 3 && rem10 > 0 &&
                     (int)protections_by_key.size() < kMaxProtections) {
-                    protections_by_key.push_back({sanitize_key(k, 40), (uint32_t)npc, rem10 / 10.0});
+                    protections_by_key.push_back({sanitize_key(k), (uint32_t)npc, rem10 / 10.0});
                 }
             } else if (line.rfind("brk ", 0) == 0) {
-                char ka[64] = {}, kb[64] = {}, ki[64] = {};
+                char ka[256] = {}, kb[256] = {}, ki[256] = {};
                 int rem10 = 0;
-                if (sscanf(line.c_str(), "brk %63s %63s %63s %d", ka, kb, ki, &rem10) == 4 && rem10 > 0 &&
+                if (sscanf(line.c_str(), "brk %255s %255s %255s %d", ka, kb, ki, &rem10) == 4 && rem10 > 0 &&
                     strcmp(ka, kb) != 0 && (int)break_notices_by_key.size() < kMaxBreakNotices) {
-                    auto np = norm_pair(sanitize_key(ka, 40), sanitize_key(kb, 40));
-                    break_notices_by_key.push_back({np.first, np.second, sanitize_key(ki, 40), rem10 / 10.0});
+                    auto np = norm_pair(sanitize_key(ka), sanitize_key(kb));
+                    break_notices_by_key.push_back({np.first, np.second, sanitize_key(ki), rem10 / 10.0});
                 }
             } else if (line.rfind("rnk ", 0) == 0) {
-                char k[64] = {};
+                char k[256] = {};
                 unsigned st = 255, rnk = 0;
-                if (sscanf(line.c_str(), "rnk %63s %u %u", k, &st, &rnk) == 3 && st < kStages && rnk >= 1 &&
+                if (sscanf(line.c_str(), "rnk %255s %u %u", k, &st, &rnk) == 3 && st < kStages && rnk >= 1 &&
                     rnk <= kMaxPlayers) {
-                    finish_rank_by_key[sanitize_key(k, 40)] = {(Stage)st, (uint8_t)rnk};
+                    finish_rank_by_key[sanitize_key(k)] = {(Stage)st, (uint8_t)rnk};
                 }
             } else if (line.rfind("pay ", 0) == 0) {
-                char k[64] = {};
+                char k[256] = {};
                 unsigned st = 255;
                 int amt = 0;
-                if (sscanf(line.c_str(), "pay %63s %u %d", k, &st, &amt) == 3 && amt > 0 &&
+                if (sscanf(line.c_str(), "pay %255s %u %d", k, &st, &amt) == 3 && amt > 0 &&
                     (st < kStages || st == 255)) {
-                    payout_by_key[sanitize_key(k, 40)] = {(Stage)st, amt};
+                    payout_by_key[sanitize_key(k)] = {(Stage)st, amt};
                 }
             } else if (line.rfind("swin ", 0) == 0) {
-                char k[64] = {};
+                char k[256] = {};
                 int sw = 0;
-                if (sscanf(line.c_str(), "swin %63s %d", k, &sw) == 2 && sw > 0)
-                    stage_wins_by_key[sanitize_key(k, 40)] = std::min(sw, 10000);
+                if (sscanf(line.c_str(), "swin %255s %d", k, &sw) == 2 && sw > 0)
+                    stage_wins_by_key[sanitize_key(k)] = std::min(sw, 10000);
             } else if (line.rfind("core ", 0) == 0) {
-                char k[64] = {};
+                char k[256] = {};
                 int cf = 0;
-                if (sscanf(line.c_str(), "core %63s %d", k, &cf) == 2 && cf != 0)
-                    core_finisher_by_key[sanitize_key(k, 40)] = true;
+                if (sscanf(line.c_str(), "core %255s %d", k, &cf) == 2 && cf != 0)
+                    core_finisher_by_key[sanitize_key(k)] = true;
             }
         }
         return saw_cfg;
@@ -2089,9 +2120,8 @@ struct PersistedWorld {
                                   const std::map<std::string, uint8_t>& key_to_id)
     {
         for (auto& e : entries) {
-            if (e.player_key.empty())
-                continue;
-            if (auto it = key_to_id.find(e.player_key); it != key_to_id.end() && valid_player(it->second))
+            if (auto it = key_to_id.find(e.player_key);
+                !e.player_key.empty() && it != key_to_id.end() && valid_player(it->second))
                 e.player_id = it->second;
             else
                 e.player_id = 255; // The saved slot may already belong to another player.

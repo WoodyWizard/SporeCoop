@@ -596,8 +596,8 @@ static void test_persistence_clear_and_keyed_history()
           "hisk host entry preserved");
     CHECK(pw2.history[1].player_key == "s:guestA" && pw2.history[1].player_id == 1 && pw2.history[1].reason == "2nd place",
           "hisk guest entry preserved");
-    CHECK(pw2.history[2].player_key.empty() && pw2.history[2].player_id == 2 && pw2.history[2].reason == "3rd place",
-          "legacy his entry remains backwards-compatible");
+    CHECK(pw2.history[2].player_key.empty() && pw2.history[2].player_id == 255 && pw2.history[2].reason == "3rd place",
+          "legacy his entry keeps its reason without a slot");
 
     // adopt_key remaps chronicle_by_key, rel_by_key, AND history player_key
     pw2.adopt_key("s:guestA", "s:guestA_new");
@@ -610,8 +610,8 @@ static void test_persistence_clear_and_keyed_history()
     // Rejoining in a different slot (3 instead of 1) remaps history player_id via stable key
     std::map<std::string, uint8_t> key_to_id = {{"host", 0}, {"s:guestA_new", 3}};
     rivals::PersistedWorld::remap_history_ids(pw2.history, key_to_id);
-    CHECK(pw2.history[0].player_id == 0 && pw2.history[1].player_id == 3 && pw2.history[2].player_id == 2,
-          "remap_history_ids updates guest slot to 3 without touching host or legacy entry");
+    CHECK(pw2.history[0].player_id == 0 && pw2.history[1].player_id == 3 && pw2.history[2].player_id == 255,
+          "remap_history_ids updates guest slot to 3 without binding a legacy entry");
 }
 
 static void test_protect_callback_rejection()
@@ -1964,8 +1964,61 @@ static void test_legacy_space_rivals_reload_resume()
           "disabled rivals.core never syncs to space_rivalry");
 }
 
+static void test_handoff_names_and_unconfirmed_legacy_history()
+{
+    using namespace rivals;
+    const std::string spaced = PersistedWorld::handoff_name_key("Ann A");
+    const std::string compact = PersistedWorld::handoff_name_key("AnnA");
+    CHECK(!spaced.empty() && spaced != compact, "spaces distinguish handoff owners");
+
+    PersistedWorld saved, loaded;
+    saved.chronicle_by_key[spaced] = 100;
+    saved.chronicle_by_key[compact] = 150;
+    saved.history.push_back({Stage::Cell, 1, 100, "stage win", spaced});
+    saved.history.push_back({Stage::Space, 2, 150, "Galaxy Core", compact});
+    // Names may fill the 24 code point limit with four-byte UTF-8 characters.
+    std::string prefix;
+    for (int i = 0; i < 23; ++i)
+        prefix += "\U0001F30D";
+    const auto key1 = PersistedWorld::handoff_name_key(prefix + "\U0001F30E");
+    const auto key2 = PersistedWorld::handoff_name_key(prefix + "\U0001F30F");
+    saved.stage_wins_by_key[key1] = 2;
+    saved.core_finisher_by_key[key2] = true;
+    saved.break_notices_by_key.push_back({key1, key2, key2, 3.0});
+    CHECK(loaded.decode(saved.encode()), "exact name snapshot decodes");
+    Chronicle live;
+    live.history = loaded.history;
+    loaded.adopt_handoff_names({{"AnnA", "s:b"}, {"Ann A", "s:a"}, {prefix + "\U0001F30E", "s:c"},
+                                {prefix + "\U0001F30F", "s:d"}}, live);
+    CHECK(loaded.chronicle_by_key["s:a"] == 100 && loaded.chronicle_by_key["s:b"] == 150,
+          "handoff restores distinct owners even in reverse join order");
+    CHECK(loaded.stage_wins_by_key["s:c"] == 2 && loaded.core_finisher_by_key["s:d"] &&
+              loaded.break_notices_by_key.size() == 1 && loaded.break_notices_by_key[0].initiator_key == "s:d",
+          "long UTF-8 names survive all three break notice fields and counters");
+    PersistedWorld::remap_history_ids(live.history, {{"s:a", 2}, {"s:b", 1}});
+    CHECK(live.history.size() == 2 && live.history[0].player_id == 2 && live.history[1].player_id == 1,
+          "history follows exact owners after slot swap");
+
+    PersistedWorld legacy;
+    legacy.chronicle_by_key["name:Alice"] = 35;
+    legacy.chronicle_by_key["name:AnnA"] = 60;
+    legacy.adopt_handoff_names({{"Ann A", "s:a"}, {"AnnA", "s:b"}, {"Alice", "host"}}, live);
+    CHECK(legacy.chronicle_by_key["host"] == 35 && legacy.chronicle_by_key.count("name:AnnA") &&
+              !legacy.chronicle_by_key.count("s:a") && !legacy.chronicle_by_key.count("s:b"),
+          "only a unique, lossless legacy name may migrate");
+    const std::string blob = "cfg 1 1 1 1 1 300 3 1\nhis 0 1 100 stage win\nhis 4 1 150 Galaxy Core\n";
+    CHECK(legacy.decode({blob.begin(), blob.end()}) && legacy.history.size() == 2 &&
+              legacy.history[0].player_id == 255 && legacy.history[1].player_id == 255,
+          "old slot-only history is detached at decode before any store sync");
+    live.history = legacy.history;
+    PersistedWorld::remap_history_ids(live.history, {{"host", 0}, {"s:new", 1}});
+    live.totals[0] = live.totals[1] = 100;
+    CHECK(live.leader_id() == -1, "legacy wins and core credit do not break a tie for the new occupant");
+}
+
 int main()
 {
+    test_handoff_names_and_unconfirmed_legacy_history();
     test_stage_modes_and_config();
     test_symmetric_relations_and_break_countdown();
     test_influence_ledger();

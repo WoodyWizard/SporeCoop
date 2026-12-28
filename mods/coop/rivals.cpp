@@ -413,15 +413,12 @@ static void apply_persisted_for_present_players()
     const double now = now_s();
     const Stage cur_st = g_state.race.stage != Stage::None ? g_state.race.stage : current_stage();
     auto ps = C.sess->players();
-    // GD-67: adopt fallback "name:<player>" keys from Guest handoff snapshots into live store keys on join.
-    for (const auto& p : ps) {
-        if (!valid_player(p.id))
-            continue;
-        std::string k = store::key_of(p.id);
-        std::string nk = "name:" + PersistedWorld::sanitize_key(p.name, 32);
-        if (!k.empty() && nk.size() > 5 && nk != k)
-            g_persisted.adopt_key(nk, k, &g_state.chronicle);
-    }
+    // GD-67: bind Guest handoff names to stable live store keys on join.
+    std::vector<std::pair<std::string, std::string>> players;
+    for (const auto& p : ps)
+        if (valid_player(p.id))
+            players.emplace_back(p.name, store::key_of(p.id));
+    g_persisted.adopt_handoff_names(players, g_state.chronicle);
     std::map<std::string, uint8_t> key_to_id;
     for (size_t i = 0; i < ps.size(); i++) {
         uint8_t id_a = ps[i].id;
@@ -2329,9 +2326,8 @@ std::vector<uint8_t> export_handoff_blob()
         std::string k = store::key_of(pid);
         if (!k.empty())
             return k;
-        std::string nm = name_of(pid);
-        std::string sk = PersistedWorld::sanitize_key(nm, 32);
-        return sk.empty() ? ("p:" + std::to_string(pid)) : ("name:" + sk);
+        k = PersistedWorld::handoff_name_key(name_of(pid));
+        return k.empty() ? ("p:" + std::to_string(pid)) : k;
     };
     if (C.sess) {
         auto ps = C.sess->players();
