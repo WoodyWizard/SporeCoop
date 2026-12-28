@@ -2,6 +2,7 @@
 // snapshot apply, and the per-peer message type of the member animations (wire/tribe_anim.h, C7). Where a rule has a
 // switch, the case runs with it off too and must show the old behaviour, so the test is known to catch it.
 #include <algorithm>
+#include <bit>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -26,6 +27,44 @@ static int g_fail = 0;
             g_fail++;                                             \
         }                                                         \
     } while (0)
+
+static game::LiveRef live_bundle;
+bool game::alive(const game::LiveRef& r)
+{
+    return r.p && r.p == live_bundle.p && r.serial == live_bundle.serial && r.noun == live_bundle.noun;
+}
+
+static void test_bundle_changes()
+{
+    using namespace wobj;
+    int target;
+    DeferredOp op{};
+    op.type = DeferredOp::Type::BundleAct;
+    op.ref = live_bundle = {&target, 7, 1};
+    op.a = 3;
+    op.b = std::bit_cast<uint32_t>(2.f);
+    auto ground = [](void*) { return 3u; };
+    CHECK(bundle_target(op, ground) == &target);
+    CHECK(!bundle_target(op, [](void*) { return 3u | kBundleCarried; }));
+    CHECK(!bundle_target(op, [](void*) { return kGone; })); // transferred to the tribe's food mat
+    live_bundle.serial++;
+    CHECK(!bundle_target(op, ground));
+
+    // Two guest pickups waiting for the same drain can only decrease the remaining food.
+    std::deque<DeferredOp> ops;
+    queue_op(ops, op);
+    op.b = std::bit_cast<uint32_t>(5.f);
+    queue_op(ops, op);
+    CHECK(ops.size() == 1 && bundle_amt(ops.front().b) == 2.f);
+    op.b = std::bit_cast<uint32_t>(1.f);
+    queue_op(ops, op);
+    CHECK(bundle_amt(ops.front().b) == 1.f);
+    op.b = kGone;
+    queue_op(ops, op);
+    op.b = std::bit_cast<uint32_t>(1.f);
+    queue_op(ops, op);
+    CHECK(ops.size() == 1 && ops.front().b == kGone);
+}
 
 static void test_world_queue()
 {
@@ -2071,6 +2110,7 @@ static void pass4_tribe_github232_fixes()
 int main(int argc, char** argv)
 {
     test_world_queue();
+    test_bundle_changes();
     g_nofix = argc > 1 && !strcmp(argv[1], "--nofix");
     own_species();
     hand_bone();

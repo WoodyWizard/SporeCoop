@@ -59,12 +59,27 @@ struct DeferredOp {
 };
 static constexpr size_t kMaxDeferredOps = 256;
 
+template<class ClassOf>
+inline void* bundle_target(const DeferredOp& op, ClassOf current_class)
+{
+    // The same live bundle can move between ground, hand and food mat while queued.
+    void* obj = game::live(op.ref);
+    return obj && current_class(obj) == op.a ? obj : nullptr;
+}
+
 inline void queue_op(std::deque<DeferredOp>& ops, const DeferredOp& op)
 {
     for (auto& existing : ops) {
         if (existing.type == op.type && existing.gen == op.gen && existing.epoch == op.epoch &&
             existing.mode == op.mode) {
             if (op.ref && existing.ref.p == op.ref.p && existing.ref.serial == op.ref.serial) {
+                // Guest actions are decreases, unlike authoritative BundleApply snapshots.
+                // Keep the lowest valid remainder, including a completed pickup.
+                if (op.type == DeferredOp::Type::BundleAct && existing.a == op.a && op.b != kGone) {
+                    float before = bundle_amt(existing.b), after = bundle_amt(op.b);
+                    if (existing.b == kGone || after <= 0.f || (before > 0.f && before <= after))
+                        return;
+                }
                 existing = op;
                 return;
             }

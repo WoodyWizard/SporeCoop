@@ -1269,6 +1269,18 @@ const char* bundle_holder(void* b, void** carrier)
     }
     return "held";
 }
+// CORRECTION (2026-12-28, astra/early-tribeciv): the unverified dev-derived cGameBundle
+// layout in spore-decomp differs from retail. EP1 RemoveBundles reads +0x128/+0x134
+// (0xAC7CDC/0xAC7CC9), CreateBundles compares the type at +0x12C (0xAC7AB2).
+static uint32_t current_bundle_class(void* b)
+{
+    void* carrier;
+    const char* holder = bundle_holder(b, &carrier);
+    if (!carrier && strcmp(holder, "ground") != 0)
+        return kGone;
+    return (field<uint32_t>(b, 0x12C) & 0xFF) | (carrier ? kBundleCarried : 0);
+}
+
 static uint32_t g_bundles_made, g_bundles_carried, g_bundles_removed;
 static void bundle_remove(void* b)
 {
@@ -1746,11 +1758,11 @@ static void drain_ops_task(void*)
             tool_buy_now(op.from, op.pos, op.a);
             break;
         case DeferredOp::Type::BundleApply:
-            if (void* o = game::live(op.ref))
+            if (void* o = bundle_target(op, current_bundle_class))
                 bundle_apply_now(o, op.a, op.b);
             break;
         case DeferredOp::Type::BundleAct:
-            if (void* o = game::live(op.ref))
+            if (void* o = bundle_target(op, current_bundle_class))
                 bundle_act_now(o, op.a, op.b);
             break;
         case DeferredOp::Type::BundleMake:
