@@ -908,6 +908,12 @@ static bool civ_air_unlocked(void* civ)
            civ::vec_of((uint8_t*)civ + civ::kCivCities).size() >= 4;
 }
 
+static bool draft_air_locked(uint8_t actor)
+{
+    void* gc = civ_of_player(actor);
+    return gc && !civ_air_unlocked(gc);
+}
+
 bool my_air_unlocked()
 {
     void* mc = active() ? my_civ() : civ::player_civ();
@@ -6206,6 +6212,7 @@ static bool host_apply_draft_pick(const HostDraftPick& pick)
             return record_and_apply_design(actor, civ_of_player(actor), item_id, design);
         }))
         return false;
+    g_assign_dirty = true;
     const uint8_t winner = g_drafts.host.winner;
     const uint8_t source = winner < kMaxPlayers ? g_drafts.host.source(g_slot_key[winner]) : 0;
     DraftApplyMsg dm{actor, item_id, {key.instance, key.type, key.group}, source};
@@ -6792,11 +6799,11 @@ static void host_drain_away_ops()
         drained = true;
     }
     g_drafts.host.tick(g_transition_ready, rivals::draft_state().active);
-    if (g_drafts.host.needs_drain()) {
-        if (!g_drafts.host.pending.empty())
-            g_assign_dirty = true;
-        g_drafts.host.drain();
-    }
+    if (g_drafts.host.needs_drain())
+        g_drafts.host.drain([](const HostDraftPick& p) {
+            return g_slot_key[p.actor] == p.buyer && g_nations[p.actor].pol_id == p.pol_id &&
+                   draft_air_locked(p.actor);
+        });
     if (drained) {
         g_assign_dirty = true;
         if (H && M)
@@ -6973,7 +6980,7 @@ void tick(double now)
                 if ((uintptr_t)generation != g_drafts.generation)
                     return;
                 g_drafts.guest.drain(now_s(), game::stage_epoch(modes::kCiv),
-                                     active() && is_guest() && design_ready());
+                                     active() && is_guest() && design_ready(), draft_air_locked);
             }, (void*)(uintptr_t)g_drafts.generation);
         }
     }

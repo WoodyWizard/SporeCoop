@@ -284,6 +284,48 @@ static void test_draft_admission_and_advance()
     assert(shows == 1 && q.shown && !q.needs_drain());
 }
 
+static void test_paid_air_relocks()
+{
+    constexpr uint32_t air = 0x441CD3E6u;
+    static bool unlocked = true;
+    static uint32_t host_key = 0, guest_key = 0;
+    HostDraftQueue host{[](const HostDraftPick&) {
+        if (unlocked)
+            host_key = 70;
+        return unlocked;
+    }, [] { return true; }};
+    host.snapshot(2, "winner", [](uint32_t) { return dbpf::Key{70, 71, 72}; });
+    std::array<PlayerNation, kMaxPlayers> nations{};
+    nations[1] = {1, 0x1001, {}, 0, true};
+    assert(host.can_pick(1, air, nations, false, [&](uint8_t pid) { return &nations[pid]; },
+                         [](PlayerNation*) { return unlocked; }));
+    host.receive({1, air, "vehicle", "buyer", 0x1001});
+    unlocked = false; // Lost the fourth city after payment, before the outside-frame callback.
+    host.tick(true, false);
+    for (unsigned i = 0; i <= HostDraftQueue::kMaxAttempts; ++i)
+        host.drain([](const HostDraftPick&) { return !unlocked; });
+    assert(!host_key && host.shown && host.pending.size() == 1 && !host.pending.front().attempts);
+    unlocked = true;
+    host.drain([](const HostDraftPick&) { return !unlocked; });
+    assert(host_key == 70 && host.pending.empty());
+
+    GuestDraftQueue guest([](const DraftApplyMsg& m, uint8_t) {
+        if (unlocked)
+            guest_key = m.key[0];
+        return unlocked;
+    });
+    guest.receive({1, air, {host_key, 71, 72}, 2}, 0);
+    unlocked = false; // The guest city list can lag behind the host's.
+    for (int i = 0; i <= 80; ++i) {
+        assert(guest.schedule(4));
+        guest.drain(i * 0.25, 4, true, [](uint8_t) { return !unlocked; });
+    }
+    assert(!guest_key && guest.schedule(4));
+    unlocked = true;
+    guest.drain(21, 4, true, [](uint8_t) { return !unlocked; });
+    assert(guest_key == 70 && guest.empty());
+}
+
 static void test_draft_buyer_rejoins()
 {
     static unsigned delivered = 0;
@@ -2025,6 +2067,7 @@ int main()
     test_gifts_and_stage_win();
     test_host_draft_dispatch();
     test_draft_admission_and_advance();
+    test_paid_air_relocks();
     test_draft_buyer_rejoins();
     test_applied_draft_reclaim();
     test_draft_visible_models();

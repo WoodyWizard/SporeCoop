@@ -126,12 +126,14 @@ struct HostDraftQueue {
     bool needs_drain() const { return has_buyer() || show_due; }
 
     // Run only outside Present. Apply the last picks before opening the advance UI.
-    void drain()
+    void drain(bool (*air_locked)(const HostDraftPick&) = nullptr)
     {
+        bool retrying = false;
         std::vector<HostDraftPick> picks;
         picks.swap(pending);
         for (auto& pick : picks) {
-            if (pick.actor < kMaxPlayers) {
+            // A lost fourth city can lock a paid design indefinitely. Retry when unlocked.
+            if (pick.actor < kMaxPlayers && !(is_air_vehicle_design(pick.item_id) && air_locked && air_locked(pick))) {
                 if (apply(pick))
                     continue;
                 if (++pick.attempts >= kMaxAttempts) {
@@ -139,11 +141,12 @@ struct HostDraftQueue {
                         dropped(pick);
                     continue;
                 }
+                retrying = true;
             }
             pending.push_back(std::move(pick));
         }
-        // A disconnected buyer still owns the pick but cannot hold up everyone else's advance UI.
-        if (show_due && !has_buyer() && show()) {
+        // Neither a disconnected buyer nor a locked design can hold up everyone else's advance UI.
+        if (show_due && !retrying && show()) {
             show_due = false;
             shown = true;
         }
@@ -210,7 +213,7 @@ public:
         return true;
     }
 
-    void drain(double now, uint32_t epoch, bool can_apply)
+    void drain(double now, uint32_t epoch, bool can_apply, bool (*air_locked)(uint8_t) = nullptr)
     {
         if (!queued)
             return;
@@ -218,6 +221,10 @@ public:
         if (epoch != queued_epoch || !can_apply)
             return;
         std::erase_if(pending, [&](Pick& p) {
+            if (is_air_vehicle_design(p.msg.design_id) && air_locked && air_locked(p.msg.target_pid)) {
+                p.attempted_at = -1;
+                return false;
+            }
             // A late package must never pick up a new occupant's species line.
             const bool same = !owner || (!p.owner.empty() && owner(p.winner) == p.owner);
             if (apply(p.msg, same ? p.winner : 0))
