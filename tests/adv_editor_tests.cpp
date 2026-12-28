@@ -2041,14 +2041,15 @@ static void test_pass4_sga17_to_sga20_editor_fixes()
         OpExtra xex;
         xex.has_elevation = true;
         xex.elevation = 3.25f;
-        CHECK(apply_concrete_op(host.state, xop, &xex));
-        auto& g = host.history[leader].undo.back();
-        for (int i = 0; i < 3; i++)
-            g.forward.pos[i] = xop.pos[i];
-        for (int i = 0; i < 4; i++)
-            g.forward.rot[i] = xop.rot[i];
-        g.forward.scale = xop.scale;
-        g.forward_extra = xex;
+        OpApplied moved;
+        CHECK(!host.fold_open_create_transform(1, xop, xex, moved));
+        CHECK(host.fold_open_create_transform(leader, xop, xex, moved));
+        CHECK(moved.rev == a_create.rev + 1 && moved.actor_undo_depth == 1);
+        std::vector<OpApplied> ops;
+        std::vector<OpExtra> extras;
+        CHECK(host.ops_since(a_create.rev, ops, &extras));
+        CHECK(ops.size() == 1 && ops[0].op.pos[0] == 45.f);
+        CHECK(extras.size() == 1 && extras[0].has_elevation && extras[0].elevation == 3.25f);
         CHECK(host.undo_depth(leader) == 1u);
 
         // Single Ctrl+Z deletes pasted marker; single Ctrl+Y restores it at P_new (45, 55, 2, elev=3.25).

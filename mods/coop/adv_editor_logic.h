@@ -1453,6 +1453,43 @@ struct HostEditor {
         return true;
     }
 
+    // Finish a paste gesture at its final position without pushing a second Undo entry.
+    bool fold_open_create_transform(uint8_t actor, const wire::adv_editor::OpData& xop, const OpExtra& xex,
+                                    wire::adv_editor::OpApplied& applied)
+    {
+        const uint32_t uid = xop.uid;
+        if (!active() || xop.kind != wire::adv_editor::OP_TRANSFORM_MARKER)
+            return false;
+        if (state.markers.find(uid) == state.markers.end())
+            return false;
+        auto hit = history.find(actor);
+        if (hit == history.end())
+            return false;
+        auto& uvec = hit->second.undo;
+        GestureEntry* create_entry = nullptr;
+        for (size_t i = uvec.size(); i-- > 0;) {
+            if (uvec[i].forward.kind == wire::adv_editor::OP_CREATE_MARKER && uvec[i].forward.uid == uid) {
+                create_entry = &uvec[i];
+                break;
+            }
+        }
+        if (!create_entry)
+            return false;
+        if (!apply_concrete_op(state, xop, &xex))
+            return false;
+        for (int i = 0; i < 3; i++)
+            create_entry->forward.pos[i] = xop.pos[i];
+        for (int i = 0; i < 4; i++)
+            create_entry->forward.rot[i] = xop.rot[i];
+        create_entry->forward.scale = xop.scale;
+        if (xex.has_elevation && valid_elevation(xex.elevation)) {
+            create_entry->forward_extra.has_elevation = true;
+            create_entry->forward_extra.elevation = xex.elevation;
+        }
+        record_applied(actor, 0, 0, xop, xex, applied);
+        return true;
+    }
+
     // Validates and applies `req` on behalf of `actor`. Handles normal ops and per-player OP_UNDO/OP_REDO.
     // BUG-1816 (GD-50): Restricts OP_DELETE_ACT & OP_SET_CAPTAIN to `leader_id` and preserves deleted-act
     // metadata + optional pre-delete cScenarioResource blob for lossless Undo.

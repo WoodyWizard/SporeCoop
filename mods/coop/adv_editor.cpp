@@ -2488,54 +2488,12 @@ static void release_settled_drag_leases(double now)
 
 // SGA-17: Fold a same-gesture transform (Paste cursor reposition or palette drop drag) directly into
 // the matching OP_CREATE_MARKER undo entry so 1 Paste = 1 Undo entry (and Redo recreates at P_new).
-static bool host_fold_open_create_transform(uint8_t actor, uint32_t uid, const wire::adv_editor::OpData& xop,
+static bool host_fold_open_create_transform(uint8_t actor, const wire::adv_editor::OpData& xop,
                                             const OpExtra& xex)
 {
-    if (!g_host.active())
-        return false;
-    if (g_host.state.markers.find(uid) == g_host.state.markers.end())
-        return false;
-    auto hit = g_host.history.find(actor);
-    if (hit == g_host.history.end())
-        return false;
-    auto& uvec = hit->second.undo;
-    GestureEntry* create_entry = nullptr;
-    for (size_t i = uvec.size(); i-- > 0;) {
-        if (uvec[i].forward.kind == wire::adv_editor::OP_CREATE_MARKER && uvec[i].forward.uid == uid) {
-            create_entry = &uvec[i];
-            break;
-        }
-    }
-    if (!create_entry)
-        return false;
-    if (!apply_concrete_op(g_host.state, xop, &xex))
-        return false;
-    for (int i = 0; i < 3; i++)
-        create_entry->forward.pos[i] = xop.pos[i];
-    for (int i = 0; i < 4; i++)
-        create_entry->forward.rot[i] = xop.rot[i];
-    create_entry->forward.scale = xop.scale;
-    if (xex.has_elevation && valid_elevation(xex.elevation)) {
-        create_entry->forward_extra.has_elevation = true;
-        create_entry->forward_extra.elevation = xex.elevation;
-    }
-    g_host.state.rev++;
     wire::adv_editor::OpApplied applied;
-    applied.hdr = {g_host.state.draft_key, g_host.state.session_id};
-    applied.rev = g_host.state.rev;
-    applied.actor_id = actor;
-    applied.client_op_id = 0;
-    applied.flags = 0;
-    applied.actor_undo_depth = g_host.undo_depth(actor);
-    applied.actor_redo_depth = g_host.redo_depth(actor);
-    applied.op = xop;
-    if (g_host.op_log.size() >= kMaxOpHistory) {
-        g_host.op_log.erase(g_host.op_log.begin());
-        if (!g_host.op_extra_log.empty())
-            g_host.op_extra_log.erase(g_host.op_extra_log.begin());
-    }
-    g_host.op_log.push_back(applied);
-    g_host.op_extra_log.push_back(xex);
+    if (!g_host.fold_open_create_transform(actor, xop, xex, applied))
+        return false;
     OpAppliedWithExtra wire_msg{applied, xex};
     broadcast_editor(wire::adv_editor::K_OP_APPLIED, wire_msg, true);
     g_ops_tx++;
@@ -2578,7 +2536,7 @@ static bool flush_dirty_transforms(bool force_all)
         extra.elevation = pt.elevation;
         if (is_ed_leader() && g_host.active()) {
             const bool folded = (g_leader_open_creates.count(pt.uid) != 0) &&
-                                host_fold_open_create_transform(my_id(), pt.uid, op, extra);
+                                host_fold_open_create_transform(my_id(), op, extra);
             if (!folded)
                 host_commit_and_broadcast(my_id(), 0, op, false, nullptr, nullptr, nullptr, &extra);
         } else if (is_ed_follower() && g_guest.synced) {
