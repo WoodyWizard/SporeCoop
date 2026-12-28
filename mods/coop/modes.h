@@ -223,13 +223,14 @@ uint32_t cell_unknown_models(); // BUG-0455: cells not made because their model'
 // Replace its action in place: the host sends nearby mirrors first and the pool can fill up.
 struct CellTasks {
     uintptr_t pool = 0, ticket = 0;
-    uint32_t epoch = 0;
+    uint32_t epoch = 0, generation = 0;
     std::unordered_map<uint32_t, size_t> slots;
     std::vector<std::function<void()>> actions;
 
     void reset()
     {
         ++ticket;
+        ++generation;
         slots.clear();
         actions.clear();
     }
@@ -278,8 +279,10 @@ struct CellTasks {
         auto batch = std::exchange(actions, {});
         if (!base || pool != base || epoch != stage)
             return;
+        // A callback can post a new batch. Only a reset invalidates the rest of this one.
+        const auto start = generation;
         for (auto& action : batch) {
-            if ((uintptr_t)arg != ticket)
+            if (start != generation)
                 break;
             action();
         }

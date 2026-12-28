@@ -135,6 +135,28 @@ static void cell_mirror_priority()
     CHECK((drained == std::vector<int>{3, 2, 4}));
 }
 
+static void cell_task_reentry()
+{
+    for (bool reset : {false, true}) {
+        modes::CellTasks queue;
+        void* ticket = nullptr;
+        std::vector<int> order;
+        auto post = [&](auto, void* t) { ticket = t; };
+        queue.request(1, 11, 4, [&] {
+            order.push_back(1);
+            if (reset)
+                queue.reset(); // editor rebuilt the same pool
+            queue.request(3, 11, 4, [&] { order.push_back(3); }, post, nullptr);
+        }, post, nullptr);
+        queue.request(2, 11, 4, [&] { order.push_back(2); }, post, nullptr);
+        auto first = ticket;
+        queue.drain(first, 11, 4);
+        CHECK(ticket != first && queue.pending(3, 11, 4));
+        queue.drain(ticket, 11, 4);
+        CHECK((order == (reset ? std::vector<int>{1, 3} : std::vector<int>{1, 2, 3})));
+    }
+}
+
 static void cell_message_tasks()
 {
     modes::CellTasks removals, creates;
@@ -874,6 +896,7 @@ int main(int argc, char** argv)
     deferred_cell_removal();
     deferred_cell_kill();
     cell_mirror_priority();
+    cell_task_reentry();
     cell_message_tasks();
     spawn_slot();
     player_spawn_slots();
