@@ -1193,6 +1193,187 @@ static void test_pass3_space_rivals_fixes()
     }
 }
 
+static void test_bug2121_space_wallet_load_transitions()
+{
+    printf("space_rivals: BUG-2121 tri-state Space wallet isolation across kLoad transitions\n");
+    using host_world::SpaceWorld;
+    using host_world::SpaceWorldTracker;
+    using spacerivals::GuestWalletWorldPolicy;
+
+    struct PendingSet {
+        uint32_t epoch = 0;
+        uint8_t have = 1;
+        int v = 0;
+    };
+
+    auto run_transit = [&](uint32_t guest_save, uint32_t host_save_init, uint32_t host_save_after,
+                           bool state_before_set, double delivery_ms, bool force_unsolicited_set,
+                           int& money_out, bool& ask_sent_out, bool& set_applied_out) {
+        SpaceWorldTracker tr;
+        GuestWalletWorldPolicy pol;
+        uint32_t host_mode_known = host_world::kSpace;
+        uint32_t host_save_known = host_save_init;
+        int money = 100000;
+        bool known = false;
+        double last_ask = 0.0;
+        std::vector<PendingSet> pending;
+        ask_sent_out = false;
+        set_applied_out = false;
+
+        // Initial Space + Editor + Load advertisement from Host
+        tr.step(true, host_world::kSpace, guest_save, true, host_mode_known, host_save_known);
+        host_mode_known = host_world::kEdit;
+        tr.step(true, host_world::kSpace, guest_save, true, host_mode_known, host_save_known);
+        host_mode_known = host_world::kLoad;
+        SpaceWorld ww_load = tr.step(true, host_world::kSpace, guest_save, true, host_mode_known, host_save_known);
+
+        // Tick at t=10.005 while Host is reported in kLoad
+        if (GuestWalletWorldPolicy::allows_budget_sync(true, false, ww_load) && !known && 10.005 - last_ask > 2.0) {
+            ask_sent_out = true;
+            last_ask = 10.005;
+        } else if (!known && ww_load == SpaceWorld::Unresolved) {
+            pol.reask_when_same = true;
+        }
+
+        auto deliver_state = [&]() {
+            host_mode_known = host_world::kSpace;
+            host_save_known = host_save_after;
+        };
+        auto deliver_set = [&](int val) {
+            SpaceWorld ww = tr.step(true, host_world::kSpace, guest_save, true, host_mode_known, host_save_known);
+            bool skip_other = false;
+            if (pol.check_set_allowed(true, false, ww, known, skip_other))
+                pending.push_back({7u, 1, val});
+        };
+        auto flush_deferred = [&]() {
+            auto q = std::move(pending);
+            pending.clear();
+            for (const auto& s : q) {
+                SpaceWorld ww = tr.step(true, host_world::kSpace, guest_save, true, host_mode_known, host_save_known);
+                bool skip_other = false;
+                if (!pol.check_set_allowed(true, false, ww, known, skip_other))
+                    continue;
+                money = s.v;
+                known = true;
+                set_applied_out = true;
+            }
+        };
+
+        // Simulate 50 ms PlayerState cadence vs 16/32/60 ms K_SET delivery
+        bool state_arrived = state_before_set || delivery_ms >= 50.0;
+        if (ask_sent_out || force_unsolicited_set) {
+            if (state_arrived)
+                deliver_state();
+            deliver_set(58234);
+            flush_deferred();
+            if (!state_arrived)
+                deliver_state();
+        } else {
+            deliver_state();
+        }
+
+        // Post-transition tick after Host's PlayerState(kSpace) + MSG_HOST_WORLD arrive
+        SpaceWorld ww_after = tr.step(true, host_world::kSpace, guest_save, true, host_mode_known, host_save_known);
+        if (GuestWalletWorldPolicy::allows_budget_sync(true, false, ww_after) && !known && pending.empty()) {
+            bool reask = pol.consume_reask(true, false, ww_after);
+            if (reask || 10.070 - last_ask > 2.0) {
+                ask_sent_out = true;
+                last_ask = 10.070;
+                deliver_set(58234);
+                flush_deferred();
+            }
+        }
+        money_out = money;
+    };
+
+    // 1. Distinct saves (222 vs 111) across kLoad at 16, 32, and 60 ms: both normal and unsolicited K_SET,
+    //    and both delivery orders (K_SET before PlayerState, PlayerState before K_SET) keep 100,000!
+    for (double ms : {16.0, 32.0, 60.0}) {
+        for (bool state_first : {false, true}) {
+            for (bool unsolicited : {false, true}) {
+                int money = 0;
+                bool ask = false, applied = false;
+                run_transit(222u, 111u, 111u, state_first, ms, unsolicited, money, ask, applied);
+                CHECK(money == 100000 && !applied && !ask,
+                      "BUG-2121: distinct saves keep 100000 across kLoad regardless of 16/32/60ms & delivery order");
+            }
+        }
+    }
+
+    // 2. Shared-world control (111 vs 111) across kLoad: blocked during kLoad, then 58,234 applies once Host resumes Space!
+    for (double ms : {16.0, 32.0, 60.0}) {
+        int money = 0;
+        bool ask = false, applied = false;
+        run_transit(111u, 111u, 111u, false, ms, true, money, ask, applied);
+        CHECK(money == 58234 && applied && (ms >= 50.0 || ask),
+              "BUG-2121: shared-world control discards load-time K_SET and applies 58234 once Host confirms Space");
+        run_transit(111u, 111u, 111u, false, ms, false, money, ask, applied);
+        CHECK(money == 58234 && applied && ask,
+              "BUG-2121: shared-world control sends fresh K_ASK and applies 58234 once Host confirms Space");
+    }
+
+    // 3. Legitimate Host slot change from 111 -> 222: blocked during Load, then applies 58,234 once 222 confirmed!
+    {
+        int money = 0;
+        bool ask = false, applied = false;
+        run_transit(222u, 111u, 222u, false, 16.0, true, money, ask, applied);
+        CHECK(money == 58234 && applied && ask,
+              "BUG-2121: legitimate slot change 111->222 eventually applies 58234");
+    }
+
+    // 4. Deferred execution re-check: K_SET queued while Same, then Host enters kLoad before deferred flush -> discarded!
+    {
+        SpaceWorldTracker tr;
+        GuestWalletWorldPolicy pol;
+        CHECK(tr.step(true, host_world::kSpace, 111u, true, host_world::kSpace, 111u) == SpaceWorld::Same,
+              "deferred test starts Same");
+        bool skip_other = false;
+        CHECK(pol.check_set_allowed(true, false, SpaceWorld::Same, false, skip_other), "queued while Same");
+        // Before deferred apply runs, Host enters kLoad
+        SpaceWorld ww = tr.step(true, host_world::kSpace, 111u, true, host_world::kLoad, 111u);
+        CHECK(ww == SpaceWorld::Unresolved, "Load resolves to Unresolved");
+        CHECK(!pol.check_set_allowed(true, false, ww, false, skip_other) && !skip_other && pol.reask_when_same,
+              "deferred apply discards stale K_SET during Load and arms reask_when_same");
+        // Host switches to different save 333 -> Other blocks reask
+        ww = tr.step(true, host_world::kSpace, 111u, true, host_world::kSpace, 333u);
+        CHECK(ww == SpaceWorld::Other && !pol.consume_reask(true, false, ww),
+              "Other blocks reask when Host loaded a different save");
+        // Host returns to 111 -> Same consumes reask immediately
+        ww = tr.step(true, host_world::kSpace, 111u, true, host_world::kSpace, 111u);
+        CHECK(ww == SpaceWorld::Same && pol.consume_reask(true, false, ww) && !pol.reask_when_same,
+              "Same consumes reask immediately once Host returns to 111");
+    }
+
+    // 5. Repeated Load, GA (kScenario), old peer (host_save == 0), initial join, and reconnect
+    {
+        SpaceWorldTracker tr;
+        GuestWalletWorldPolicy pol;
+        bool skip_other = false;
+        // Initial join before first PlayerState: WELCOME match -> Same; mismatch -> Other; 0 -> Unresolved
+        CHECK(tr.step(true, host_world::kSpace, 111u, false, 0u, 111u) == SpaceWorld::Same,
+              "initial join WELCOME match is Same");
+        CHECK(tr.step(true, host_world::kSpace, 222u, false, 0u, 111u) == SpaceWorld::Other,
+              "initial join WELCOME mismatch is Other");
+        // Repeated kLoad + kScenario keep Other
+        CHECK(tr.step(true, host_world::kSpace, 222u, true, host_world::kScenario, 111u) == SpaceWorld::Other,
+              "GA kScenario retains Other");
+        CHECK(tr.step(true, host_world::kSpace, 222u, true, host_world::kLoad, 111u) == SpaceWorld::Other,
+              "first kLoad retains Other");
+        CHECK(tr.step(true, host_world::kSpace, 222u, true, host_world::kLoad, 111u) == SpaceWorld::Other,
+              "repeated kLoad retains Other");
+        // Reconnect clears confirmed_other; old peer with host_save==0 stays Unresolved (refuses money apply)
+        tr.reset();
+        pol.reset();
+        SpaceWorld old_w = tr.step(true, host_world::kSpace, 222u, true, host_world::kSpace, 0u);
+        CHECK(old_w == SpaceWorld::Unresolved, "old peer with unknown host_save is Unresolved");
+        CHECK(!pol.check_set_allowed(true, false, old_w, false, skip_other) && !skip_other,
+              "old peer without positive save identity cannot overwrite Space Rivals budget");
+        // Switch-off control (SPORE_FIX_OFF=space.rival_own_save) preserves twin behavior
+        CHECK(pol.check_set_allowed(false, false, SpaceWorld::Other, false, skip_other),
+              "own_save_fix=false allows legacy twin path");
+    }
+}
+
 int main()
 {
     test_r5_emigration_filtering_and_scoring();
@@ -1213,6 +1394,7 @@ int main()
     test_p2_11_shrink_city_ptrs();
     test_pass2_space_rivals_fixes();
     test_pass3_space_rivals_fixes();
+    test_bug2121_space_wallet_load_transitions();
     printf("space_rivals_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

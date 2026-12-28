@@ -60,7 +60,7 @@ inline HostWorld classify(bool connected_guest, uint32_t my_mode, uint32_t my_wo
 }
 
 constexpr uint32_t kSpace = 0x1654C05;
-constexpr uint32_t kEdit = 0x1654C06, kEditor = 0x00DBDBA1, kScenario = 0x1654C10;
+constexpr uint32_t kEdit = 0x1654C06, kLoad = 0x1654C08, kEditor = 0x00DBDBA1, kScenario = 0x1654C10;
 
 // Modes that preserve an open Space world (matches stage_epoch::keeps for Space).
 inline bool space_or_submode(uint32_t mode)
@@ -75,16 +75,96 @@ inline uint32_t welcome_world(uint32_t host_mode, uint32_t host_world, uint32_t 
     return gated(host_mode) ? host_world : host_mode == kSpace ? space_save : 0;
 }
 
-// BUG-0709 (class BUG-0420): a guest in Space plays another Space save than the host's (its own empire, its own
-// money): the shared Space money must not be applied there. Only when both saves are known and the host's latest
-// state (if any) is in Space or a Space-preserving submode (Editor / GA, keeping the host's Space save open);
-// unknown counts as the same (the 0.7.10 behaviour, nothing held).
+// BUG-2121: Tri-state Space world decision for a connected guest in Space:
+//   * Same: current positive evidence that both saves are known and match while the host is in Space or a
+//     Space-preserving submode (or before the host's first PlayerState, using WELCOME's save identity);
+//   * Other: confirmed different Space save (both saves known and unequal), retained across kLoad transitions
+//     until positive Same evidence arrives;
+//   * Unresolved: transitional or incomplete evidence (host in kLoad with equal/unknown saves, unknown save ID
+//     such as an old peer or pre-announcement menu, host in another stage/menu, or not a connected guest in Space).
+enum class SpaceWorld : uint8_t {
+    Same = 0,
+    Other = 1,
+    Unresolved = 2,
+};
+
+inline const char* space_world_name(SpaceWorld w)
+{
+    switch (w) {
+    case SpaceWorld::Same: return "same";
+    case SpaceWorld::Other: return "other";
+    case SpaceWorld::Unresolved: return "unresolved";
+    }
+    return "unresolved";
+}
+
+inline SpaceWorld classify_space_world(bool connected_guest, uint32_t my_mode, uint32_t my_save, bool has_state,
+                                       uint32_t st_mode, uint32_t host_save, bool prior_other = false)
+{
+    if (!connected_guest || my_mode != kSpace)
+        return SpaceWorld::Unresolved;
+    const bool both_known = my_save != 0 && host_save != 0;
+    const bool mismatch = both_known && my_save != host_save;
+    if (!has_state) {
+        if (mismatch)
+            return SpaceWorld::Other;
+        if (both_known)
+            return SpaceWorld::Same;
+        return prior_other ? SpaceWorld::Other : SpaceWorld::Unresolved;
+    }
+    if (space_or_submode(st_mode)) {
+        if (mismatch)
+            return SpaceWorld::Other;
+        if (both_known)
+            return SpaceWorld::Same;
+        return SpaceWorld::Unresolved;
+    }
+    if (st_mode == kLoad) {
+        // Retain confirmed different-world evidence across Load transitions; never treat Load as Same.
+        if (mismatch || prior_other)
+            return SpaceWorld::Other;
+        return SpaceWorld::Unresolved;
+    }
+    return SpaceWorld::Unresolved;
+}
+
+// Stateful guest Space world tracker (BUG-2121): preserves confirmed Other across kLoad transitions
+// and clears on disconnect, leaving Space, entering another host stage, or confirmed Same save.
+struct SpaceWorldTracker {
+    bool confirmed_other = false;
+
+    void reset() { confirmed_other = false; }
+
+    SpaceWorld step(bool connected_guest, uint32_t my_mode, uint32_t my_save, bool has_state, uint32_t st_mode,
+                    uint32_t host_save)
+    {
+        if (!connected_guest || my_mode != kSpace) {
+            confirmed_other = false;
+            return SpaceWorld::Unresolved;
+        }
+        if (has_state && !space_or_submode(st_mode) && st_mode != kLoad) {
+            if (gated(st_mode))
+                confirmed_other = false;
+            return SpaceWorld::Unresolved;
+        }
+        SpaceWorld w = classify_space_world(connected_guest, my_mode, my_save, has_state, st_mode, host_save,
+                                            confirmed_other);
+        if (w == SpaceWorld::Other)
+            confirmed_other = true;
+        else if (w == SpaceWorld::Same)
+            confirmed_other = false;
+        return w;
+    }
+};
+
+// BUG-0709 (class BUG-0420) & BUG-2121: a guest in Space plays another Space save than the host's (its own empire,
+// its own money): the shared Space money must not be applied there. True when both saves are known and unequal while
+// the host's latest state (if any) is in Space, a Space-preserving submode (Editor / GA), or kLoad (retaining the
+// mismatch across load transitions); unknown or another stage counts as false (the 0.7.10 behaviour, nothing held).
 inline bool space_other(bool connected_guest, uint32_t my_mode, uint32_t my_save, bool has_state, uint32_t st_mode,
                         uint32_t host_save)
 {
-    if (!connected_guest || my_mode != kSpace || (has_state && !space_or_submode(st_mode)))
-        return false;
-    return my_save != 0 && host_save != 0 && my_save != host_save;
+    return classify_space_world(connected_guest, my_mode, my_save, has_state, st_mode, host_save) == SpaceWorld::Other;
 }
 
 // BUG-0933: the host's save as a guest knows it. WELCOME names it once, at the join; a host that loads another save

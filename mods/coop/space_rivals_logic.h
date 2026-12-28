@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 
+#include "host_world.h"
 #include "rivals_logic.h"
 
 namespace spacerivals {
@@ -1678,5 +1679,43 @@ inline ::rivals::Stage resolve_rivals_stage(uint32_t mode, ::rivals::Stage& last
     last_active = ::rivals::Stage::None;
     return ::rivals::Stage::None;
 }
+
+// BUG-2121: Guest Space Rivals wallet gate over host_world::SpaceWorld.
+// Requires current positive Same evidence at request (K_ASK), response (K_SET), reporting (K_MONEY),
+// and deferred execution (apply_pending_money_task / apply_pending_money). Discards stale queued
+// budget responses on Other or Unresolved and schedules an immediate fresh K_ASK once Same returns.
+struct GuestWalletWorldPolicy {
+    bool reask_when_same = false;
+
+    void reset() { reask_when_same = false; }
+
+    static constexpr bool allows_budget_sync(bool own_save_fix, bool is_host, host_world::SpaceWorld world)
+    {
+        if (!own_save_fix || is_host)
+            return true;
+        return world == host_world::SpaceWorld::Same;
+    }
+
+    bool check_set_allowed(bool own_save_fix, bool is_host, host_world::SpaceWorld world, bool budget_known,
+                           bool& count_own_save_skip_out)
+    {
+        count_own_save_skip_out = false;
+        if (allows_budget_sync(own_save_fix, is_host, world))
+            return true;
+        if (world == host_world::SpaceWorld::Other)
+            count_own_save_skip_out = true;
+        if (!budget_known)
+            reask_when_same = true;
+        return false;
+    }
+
+    bool consume_reask(bool own_save_fix, bool is_host, host_world::SpaceWorld world)
+    {
+        if (!reask_when_same || !allows_budget_sync(own_save_fix, is_host, world))
+            return false;
+        reask_when_same = false;
+        return true;
+    }
+};
 
 } // namespace spacerivals

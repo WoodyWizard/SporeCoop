@@ -37,6 +37,7 @@
 #include "call_guard.h"
 #include "fixes.h"
 #include "game.h"
+#include "host_world.h"
 #include "lifecycle.h"
 #include "modes.h"
 #include "stage_epoch.h"
@@ -56,6 +57,10 @@
 #include "wire/space_rivalry.h"
 
 using spaceext::Relation;
+
+namespace own_world {
+host_world::SpaceWorld space_world();
+}
 
 namespace rivalry {
 
@@ -177,9 +182,20 @@ static bool g_own_save_fix = true;
 COOP_FIX("space.rival_own_save", "BUG-1483", g_own_save_fix,
          "space rivals: a guest in a Space save of its own keeps that save's money (no co-op budget asked, set or reported)");
 static uint32_t g_own_save_skips;
+static spacerivals::GuestWalletWorldPolicy g_wallet_policy;
+static host_world::SpaceWorld wallet_world()
+{
+    if (!g_own_save_fix || spaceext::is_host())
+        return host_world::SpaceWorld::Same;
+    return own_world::space_world();
+}
 static bool own_save() // a guest in a Space save of its own (BUG-1483)
 {
-    return g_own_save_fix && !spaceext::is_host() && own_world::space_other();
+    return wallet_world() == host_world::SpaceWorld::Other;
+}
+static bool wallet_sync_allowed() // BUG-2121: requires current positive Same evidence for guest Space wallet writes
+{
+    return spacerivals::GuestWalletWorldPolicy::allows_budget_sync(g_own_save_fix, spaceext::is_host(), wallet_world());
 }
 static int g_fake_money;            // tests: the budget this guest reports instead of its money ...
 static double g_fake_money_until;   // ... until then
@@ -668,8 +684,11 @@ static void apply_pending_money()
     int* m = money_ptr();
     if (!m)
         return;
-    if (own_save()) { // BUG-1483: not this save's money; a split or a merge waits for the host's world
-        g_own_save_skips++;
+    host_world::SpaceWorld ww = wallet_world();
+    if (!spacerivals::GuestWalletWorldPolicy::allows_budget_sync(g_own_save_fix, spaceext::is_host(), ww)) {
+        // BUG-1483 / BUG-2121: not confirmed host's world; a split or a merge waits for positive Same evidence
+        if (ww == host_world::SpaceWorld::Other)
+            g_own_save_skips++;
         return;
     }
     if (g_split_pending) {
@@ -736,8 +755,11 @@ static void apply_pending_money_task(void*)
             bool adopted = g_adopt_fix && s.have == spacelogic::kSetAdopted;
             if (!m || (g_win.known && !adopted))
                 continue;
-            if (own_save()) {
-                g_own_save_skips++;
+            bool skip_other = false;
+            if (!g_wallet_policy.check_set_allowed(g_own_save_fix, spaceext::is_host(), wallet_world(), g_win.known,
+                                                   skip_other)) {
+                if (skip_other)
+                    g_own_save_skips++;
                 continue;
             }
             if (adopted) {
@@ -1042,8 +1064,11 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         bool adopted = g_adopt_fix && have == spacelogic::kSetAdopted; // BUG-1482: the host's word
         if (to != me() || origin != 0 || !spaceext::rivals() || !m || (g_win.known && !adopted))
             break;
-        if (own_save()) { // BUG-1483
-            g_own_save_skips++;
+        bool skip_other = false;
+        if (!g_wallet_policy.check_set_allowed(g_own_save_fix, spaceext::is_host(), wallet_world(), g_win.known,
+                                               skip_other)) { // BUG-1483, BUG-2121
+            if (skip_other)
+                g_own_save_skips++;
             break;
         }
         if (g_pending_set_money.size() < 16)
@@ -1350,13 +1375,28 @@ static void tick(double now)
         g_win.applied = spaceext::world_epoch();
     if (spaceext::is_host())
         g_win.known = true;
-    else if (spaceext::rivals() && sp && !g_win.known && !g_split_pending && g_pending_set_money.empty() &&
-             now - g_last_ask > 2.0 && !own_save()) {
-        spaceext::send(K_ASK, net::Writer());
-        g_last_ask = now;
+    else {
+        host_world::SpaceWorld ww = wallet_world();
+        if (!spacerivals::GuestWalletWorldPolicy::allows_budget_sync(g_own_save_fix, false, ww)) {
+            if (!g_pending_set_money.empty()) {
+                bool skip_other = false;
+                g_wallet_policy.check_set_allowed(g_own_save_fix, false, ww, g_win.known, skip_other);
+                if (skip_other)
+                    g_own_save_skips += (uint32_t)g_pending_set_money.size();
+                g_pending_set_money.clear();
+            } else if (!g_win.known && ww == host_world::SpaceWorld::Unresolved) {
+                g_wallet_policy.reask_when_same = true;
+            }
+        } else if (spaceext::rivals() && sp && !g_win.known && !g_split_pending && g_pending_set_money.empty()) {
+            bool reask = g_wallet_policy.consume_reask(g_own_save_fix, false, ww);
+            if (reask || now - g_last_ask > 2.0) {
+                spaceext::send(K_ASK, net::Writer());
+                g_last_ask = now;
+            }
+        }
     }
     // the own budget for everybody (the merge counts the host's last copy of it)
-    if (spaceext::rivals() && g_win.known && !own_save()) { // BUG-1483: an own save's money is no Rivals budget
+    if (spaceext::rivals() && g_win.known && wallet_sync_allowed()) { // BUG-1483, BUG-2121
         if (int* m = money_ptr()) {
             g_budget[me()] = *m;
             int report = now < g_fake_money_until ? g_fake_money : *m; // tests: a crafted budget (BUG-1110)
@@ -1415,6 +1455,7 @@ static void session_end()
     g_pending_merge_fixes.clear();
     g_pending_host_money.clear();
     g_pending_set_money.clear();
+    g_wallet_policy.reset();
     g_roster.clear();
     g_hold_set_until = 0;
     g_rivals_sync_pending = false;
@@ -1556,11 +1597,12 @@ static std::string status()
              " hits_sent=%u hits_got=%u dmg_got=%.1f pvp_deaths=%u enemy_puppets=%u splits=%u merges=%u puppet_hits=%u"
              " (last type %d by %s) restored=%u budget_kept=%u newcomers=%u merge_fix_skipped=%u money_refused=%u"
              " merge_pending=%d merge_held=%u adopted=%u adopt_sets=%u adopt_got=%u adopt_held=%u adopt_old_peer=%u"
-             " adopt_pending=%u own_save=%d own_save_skips=%u\n",
+             " adopt_pending=%u own_save=%d own_save_skips=%u space_world=%s\n",
              g_hits_sent, g_hits_got, g_dmg_got, g_pvp_deaths, g_enemy_puppets, g_splits, g_merges, g_puppet_hits,
              g_last_hit_type, g_last_hit_att == 1 ? "me" : g_last_hit_att == 2 ? "other" : "none", g_restored, g_budget_kept,
              g_newcomers, g_merge_fix_skipped, g_money_refused, (int)g_merge_pending, g_merge_held, g_adopted, g_adopt_sets,
-             g_adopt_got, g_adopt_reports_held, g_adopt_old_peer, (unsigned)g_adopt.size(), (int)own_save(), g_own_save_skips);
+             g_adopt_got, g_adopt_reports_held, g_adopt_old_peer, (unsigned)g_adopt.size(), (int)own_save(), g_own_save_skips,
+             host_world::space_world_name(wallet_world()));
     char d[240]; // E1 (BUG-1152)
     snprintf(d, sizeof d, "  disk: fix=%d kept_rivals=%d world=%s kept_budgets=%u key_relations=%u read=%u mode_resumed=%u rel_resumed=%u\n",
              (int)g_disk_fix, (int)g_kept_rivals, g_state_world.empty() ? "-" : g_state_world.c_str(), (unsigned)g_store.size(),
@@ -1716,6 +1758,7 @@ LIFECYCLE_HOOK("space_rivalry.world", lifecycle::kWorldChange, -34,
                    g_pending_merge_fixes.clear();
                    g_pending_host_money.clear();
                    g_pending_set_money.clear();
+                   g_wallet_policy.reset();
                    if (c.to_stage >= 0 && c.to_stage != stage_epoch::index_of(modes::kSpace)) {
                        spaceext::set_rivals(false);
                        g_kept_rivals = false;

@@ -524,6 +524,40 @@ static void test_host_world()
     CHECK(host_world::space_other(true, space, 5, true, host_world::kEditor, 6));
     CHECK(host_world::space_other(true, space, 5, true, host_world::kEdit, 6));
     CHECK(host_world::space_other(true, space, 5, true, host_world::kScenario, 6));
+    // BUG-2121: tri-state SpaceWorld decision preserves mismatch across kLoad and requires positive Same evidence
+    using host_world::SpaceWorld;
+    CHECK(host_world::space_other(true, space, 222, true, host_world::kLoad, 111));
+    CHECK(!host_world::space_other(true, space, 111, true, host_world::kLoad, 111));
+    CHECK(host_world::classify_space_world(true, space, 111, false, 0, 111) == SpaceWorld::Same);
+    CHECK(host_world::classify_space_world(true, space, 222, false, 0, 111) == SpaceWorld::Other);
+    CHECK(host_world::classify_space_world(true, space, 222, false, 0, 0) == SpaceWorld::Unresolved);
+    CHECK(host_world::classify_space_world(true, space, 0, false, 0, 111) == SpaceWorld::Unresolved);
+    CHECK(host_world::classify_space_world(true, space, 111, true, host_world::kSpace, 111) == SpaceWorld::Same);
+    CHECK(host_world::classify_space_world(true, space, 111, true, host_world::kEdit, 111) == SpaceWorld::Same);
+    CHECK(host_world::classify_space_world(true, space, 111, true, host_world::kEditor, 111) == SpaceWorld::Same);
+    CHECK(host_world::classify_space_world(true, space, 111, true, host_world::kScenario, 111) == SpaceWorld::Same);
+    CHECK(host_world::classify_space_world(true, space, 111, true, host_world::kLoad, 111) == SpaceWorld::Unresolved);
+    CHECK(host_world::classify_space_world(true, space, 222, true, host_world::kLoad, 111) == SpaceWorld::Other);
+    CHECK(host_world::classify_space_world(true, space, 222, true, host_world::kLoad, 0, true) == SpaceWorld::Other);
+    CHECK(host_world::classify_space_world(true, space, 222, true, host_world::kSpace, 0) == SpaceWorld::Unresolved);
+    CHECK(host_world::classify_space_world(true, space, 222, true, 0x2CCD1D2u, 111) == SpaceWorld::Unresolved);
+    CHECK(host_world::classify_space_world(true, space, 222, true, cr, 111) == SpaceWorld::Unresolved);
+    CHECK(host_world::classify_space_world(false, space, 111, true, space, 111) == SpaceWorld::Unresolved);
+    {
+        host_world::SpaceWorldTracker tr;
+        CHECK(tr.step(true, space, 222, true, space, 111) == SpaceWorld::Other && tr.confirmed_other);
+        CHECK(tr.step(true, space, 222, true, host_world::kEdit, 111) == SpaceWorld::Other && tr.confirmed_other);
+        CHECK(tr.step(true, space, 222, true, host_world::kLoad, 111) == SpaceWorld::Other && tr.confirmed_other);
+        CHECK(tr.step(true, space, 0, true, host_world::kLoad, 111) == SpaceWorld::Other && tr.confirmed_other);
+        CHECK(tr.step(true, space, 222, true, host_world::kScenario, 111) == SpaceWorld::Other && tr.confirmed_other);
+        // Host switches legitimately to save 222 via menu -> load -> space
+        CHECK(tr.step(true, space, 222, true, 0x2CCD1D2u, 111) == SpaceWorld::Unresolved);
+        CHECK(tr.step(true, space, 222, true, host_world::kLoad, 111) == SpaceWorld::Other);
+        CHECK(tr.step(true, space, 222, true, host_world::kSpace, 222) == SpaceWorld::Same && !tr.confirmed_other);
+        // Disconnect resets tracker cleanly
+        CHECK(tr.step(true, space, 222, true, space, 111) == SpaceWorld::Other && tr.confirmed_other);
+        CHECK(tr.step(false, space, 222, false, 0, 0) == SpaceWorld::Unresolved && !tr.confirmed_other);
+    }
     CHECK(!host_world::space_other(true, space, 5, true, host_world::kEditor, 5));
     CHECK(!host_world::space_other(true, space, 5, true, host_world::kEdit, 5));
     CHECK(!host_world::space_other(true, space, 5, true, space, 5) && !host_world::space_other(true, space, 0, true, space, 6));
