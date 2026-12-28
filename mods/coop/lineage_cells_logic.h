@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <utility>
 #include <vector>
 
 namespace lineage {
@@ -112,5 +113,57 @@ inline bool ready(const Cand& c, const std::vector<uint8_t>& peers, double now, 
 
 // a withdrawal (kind 12, total 0): which of the pool's cells go
 inline bool withdrawn(const Cand& c, uint8_t owner, uint32_t id) { return c.owner == owner && (id == 0 || c.key == id); }
+
+// DBPF registration is session-scoped. Hold completed bundles until the main-thread task
+// runs, honoring withdrawals, player departures and session changes in the meantime.
+struct Registrations {
+    struct Bundle {
+        uint8_t owner;
+        uint32_t id;
+        std::vector<uint8_t> data;
+    };
+    std::vector<Bundle> pending;
+    uint32_t generation = 1;
+    bool scheduled = false;
+
+    void reset()
+    {
+        ++generation;
+        pending.clear();
+        scheduled = false;
+    }
+
+    void withdraw(uint8_t owner, uint32_t id)
+    {
+        std::erase_if(pending, [&](const Bundle& b) { return b.owner == owner && (!id || b.id == id); });
+    }
+
+    bool add(uint8_t owner, uint32_t id, std::vector<uint8_t>&& data)
+    {
+        for (const auto& b : pending)
+            if (b.owner == owner && b.id == id)
+                return true;
+        if (pending.size() >= kMaxPool)
+            return false;
+        pending.push_back({owner, id, std::move(data)});
+        return true;
+    }
+
+    template<class Host> void request(Host* host, bool offer_due, void (*task)(void*))
+    {
+        if (scheduled || (!offer_due && pending.empty()))
+            return;
+        scheduled = true;
+        host->run_outside_frame(task, (void*)(uintptr_t)generation);
+    }
+
+    bool begin(void* arg)
+    {
+        if (!scheduled || (uint32_t)(uintptr_t)arg != generation)
+            return false;
+        scheduled = false;
+        return true;
+    }
+};
 
 } // namespace lineage

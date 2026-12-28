@@ -29,6 +29,7 @@ struct Offered {          // one of this game's own old cells, packed
     std::vector<uint8_t> data;
 };
 static std::vector<Offered> g_mine;         // ours (the host's own pool cells, or what a guest offers)
+static lineage::Registrations g_registrations;
 static bool g_offered_last;                 // we offered last round (a guest's withdrawal goes once)
 static std::set<uint32_t> g_sent_host;      // guest: shared keys sent to the host in this connection
 static std::map<uint32_t, std::pair<uint8_t, std::vector<uint8_t>>> g_store; // host: shared -> {owner, bundle}
@@ -109,22 +110,27 @@ static void send_withdraw(int to, uint8_t owner, uint32_t id)
 }
 
 // this game's own old cells: packed and registered once each; those no longer offered go
+static bool offering()
+{
+    const bool host = is_host();
+    return lineage::offers(setting(), host, g_consent) && (host || host_reads());
+}
+
+static void withdraw_own()
+{
+    if (is_guest())
+        send_withdraw(0, C.sess->my_id(), 0);
+    H->log(M, SK_INFO, "lineage cells: our old cells are not offered any more (BUG-1477)");
+    g_offered_last = false;
+    g_mine.clear();
+    g_sent_host.clear();
+    if (is_host())
+        std::erase_if(g_pool, [](const lineage::Cand& c) { return c.owner == 0; });
+}
+
 static void offer_tick(double now)
 {
     const bool host = is_host();
-    const bool want = lineage::offers(setting(), host, g_consent) && (host || host_reads());
-    if (!want) {
-        if (g_offered_last && is_guest())
-            send_withdraw(0, C.sess->my_id(), 0); // every cell of ours goes from the host's pool
-        if (g_offered_last)
-            H->log(M, SK_INFO, "lineage cells: our old cells are not offered any more (BUG-1477)");
-        g_offered_last = false;
-        g_mine.clear();
-        g_sent_host.clear();
-        if (host)
-            std::erase_if(g_pool, [](const lineage::Cand& c) { return c.owner == 0; });
-        return;
-    }
     if (now - g_offer_at < 10.0)
         return;
     g_offer_at = now;
@@ -264,6 +270,40 @@ static void preload_tick()
     }
 }
 
+static void register_received(lineage::Registrations::Bundle& bundle)
+{
+    auto& [owner, id, data] = bundle;
+    if (is_host()) {
+        if (!setting())
+            return;
+        // BUG-1706: the first owner keeps its shared key.
+        if (auto it = g_store.find(id); it != g_store.end() && it->second.first != owner)
+            return;
+        if (g_store.size() >= lineage::kMaxPool && !g_store.count(id))
+            return;
+    }
+    const Key registered = register_bundle(data, id, "player " + std::to_string(owner) + "'s old cell");
+    if (!registered.instance || !is_host())
+        return;
+    g_store[id] = {owner, std::move(data)};
+    pool_add(id, owner);
+    H->log(M, SK_INFO, "lineage cells: player %u offers its old cell %08X (BUG-1477)", owner, id);
+}
+
+static void register_task(void* arg)
+{
+    if (!g_registrations.begin(arg))
+        return;
+    std::vector<lineage::Registrations::Bundle> batch;
+    batch.swap(g_registrations.pending);
+    if (!session() || !g_fix)
+        return;
+    if (offering())
+        offer_tick(H->time_seconds());
+    for (auto& b : batch)
+        register_received(b);
+}
+
 void tick(double now)
 {
     if (!a_PreloadModel) {
@@ -273,7 +313,10 @@ void tick(double now)
     }
     if (!session())
         return;
-    offer_tick(now);
+    const bool want = offering();
+    if (!want && g_offered_last)
+        withdraw_own();
+    g_registrations.request(H, want && now - g_offer_at >= 10.0, register_task);
     send_tick(now);
     preload_tick();
 }
@@ -283,30 +326,18 @@ void on_bundle(uint8_t owner, uint8_t from, uint32_t id, std::vector<uint8_t>&& 
     if (!g_fix || !lineage::is_shared(id) || data.empty())
         return;
     g_in++;
-    if (is_host()) {
-        if (owner != from || !setting())
-            return; // a guest offers only its own, and only while the host plays the setting
-        // BUG-1706 (CELL-09): never let a guest overwrite a shared id already owned by another player (e.g. host)
-        if (auto it = g_store.find(id); it != g_store.end() && it->second.first != owner)
-            return;
-        if (g_store.size() >= lineage::kMaxPool && !g_store.count(id))
-            return;
-        if (!register_bundle(data, id, "player " + std::to_string(owner) + "'s old cell").instance)
-            return;
-        g_store[id] = {owner, std::move(data)};
-        pool_add(id, owner);
-        H->log(M, SK_INFO, "lineage cells: player %u offers its old cell %08X (BUG-1477)", owner, id);
+    if (!session() || (is_host() ? (owner != from || !setting()) : from != 0))
         return;
-    }
-    if (from != 0)
-        return;
-    register_bundle(data, id, "player " + std::to_string(owner) + "'s old cell");
+    if (!g_registrations.add(owner, id, std::move(data)))
+        g_refused++;
+    g_registrations.request(H, false, register_task);
 }
 
 void on_withdraw(uint8_t owner, uint8_t from, uint32_t id)
 {
     if (!is_host() || owner != from)
         return;
+    g_registrations.withdraw(owner, id);
     const size_t before = g_pool.size();
     std::erase_if(g_pool, [&](const lineage::Cand& c) { return lineage::withdrawn(c, owner, id); });
     for (auto it = g_store.begin(); it != g_store.end();)
@@ -333,6 +364,7 @@ void on_player_leave(uint8_t id)
 // lifecycle-exempt: called by creations::on_session_end (registered, creations.session and the player life of creations)
 void on_session_end()
 {
+    g_registrations.reset();
     g_pool.clear();
     g_store.clear();
     g_mine.clear();
