@@ -356,9 +356,13 @@ static int c_cheat(void*, int argc, const char* const* argv, SkOut* o)
 static int c_shot(void*, int argc, const char* const* argv, SkOut* o)
 {
     std::wstring path;
-    if (argc > 1)
+    if (argc > 1) {
+        if (!unsafe_commands_allowed()) {
+            outf(o, "shot <path> is disabled outside dev/lab mode");
+            return 1;
+        }
         path = to_windows_path(argv[1]);
-    else {
+    } else {
         CreateDirectoryW((mods_dirw() + L"\\shots").c_str(), nullptr);
         SYSTEMTIME st;
         GetLocalTime(&st);
@@ -673,12 +677,20 @@ static int c_probe_list(void*, int argc, const char* const* argv, SkOut* o)
 
 static int c_ftrace(void*, int argc, const char* const* argv, SkOut* o)
 {
+    if (!unsafe_commands_allowed()) {
+        outf(o, "ftrace is disabled outside dev/lab mode");
+        return 1;
+    }
     outf(o, "%s", ftrace_set(argc > 1 ? argv[1] : "").c_str());
     return 0;
 }
 
 static int c_probe_clear(void*, int, const char* const*, SkOut* o)
 {
+    if (!unsafe_commands_allowed()) {
+        outf(o, "probe.clear is disabled outside dev/lab mode");
+        return 1;
+    }
     probe_clear_all();
     outf(o, "probes removed");
     return 0;
@@ -686,6 +698,10 @@ static int c_probe_clear(void*, int, const char* const*, SkOut* o)
 
 static int c_quit(void*, int, const char* const*, SkOut* o)
 {
+    if (!unsafe_commands_allowed()) {
+        outf(o, "quit is disabled outside dev/lab mode");
+        return 1;
+    }
     outf(o, "bye");
     run_on_main([] { TerminateProcess(GetCurrentProcess(), 0); });
     return 0;
@@ -709,6 +725,10 @@ static int c_kit_fix(void*, int argc, const char* const* argv, SkOut* o)
     KitFix* f = kit_fix_find(argv[1]);
     if (!f) { outf(o, "unknown fix '%s' (kit.fix lists them)", argv[1]); return 1; }
     if (argc > 2) {
+        if (!unsafe_commands_allowed()) {
+            outf(o, "kit.fix is disabled outside dev/lab mode");
+            return 1;
+        }
         InterlockedExchange(&f->on, atoi(argv[2]) ? 1 : 0);
         SKLOG(SK_WARN, "kit.fix %s %d", f->name, (int)f->on);
     }
@@ -720,6 +740,10 @@ static int c_kit_fix(void*, int argc, const char* const* argv, SkOut* o)
 // suspended inside malloc) while the console thread runs `stack` / `hangdump` (BUG-0050)
 static int c_test_stackheap(void*, int argc, const char* const* argv, SkOut* o)
 {
+    if (!unsafe_commands_allowed()) {
+        outf(o, "kit.test.stackheap is disabled outside dev/lab mode");
+        return 1;
+    }
     bool hang = argc > 1 && !strcmp(argv[1], "hangdump");
     int hold = argc > 2 ? atoi(argv[2]) : 3000;
     auto held = std::make_shared<SharedEvent>(CreateEventW(nullptr, TRUE, FALSE, nullptr));
@@ -760,6 +784,10 @@ static int c_test_stackheap(void*, int argc, const char* const* argv, SkOut* o)
 // thread was suspended (0 with kit.fix stackvq; the old loop makes one per stack region).
 static int c_test_stackvm(void*, int argc, const char* const* argv, SkOut* o)
 {
+    if (!unsafe_commands_allowed()) {
+        outf(o, "kit.test.stackvm is disabled outside dev/lab mode");
+        return 1;
+    }
     int rounds = argc > 1 ? atoi(argv[1]) : 300;
     int ms = argc > 2 ? atoi(argv[2]) : 5000;
     static ThreadSnap snap;
@@ -809,6 +837,10 @@ static int c_test_stackvm(void*, int argc, const char* const* argv, SkOut* o)
 // kit.test.wheel: the last WM_MOUSEWHEEL the game's window procedure got: its key flags and delta (BUG-0859)
 static int c_test_wheel(void*, int, const char* const*, SkOut* o)
 {
+    if (!unsafe_commands_allowed()) {
+        outf(o, "kit.test.wheel is disabled outside dev/lab mode");
+        return 1;
+    }
     uint32_t wp = 0, n = 0;
     wheel_seen(wp, n);
     outf(o, "wheel n=%u keys=0x%04X delta=%d shift=%d ctrl=%d lbutton=%d rbutton=%d", n, wp & 0xFFFF, (int)(short)(wp >> 16),
@@ -818,6 +850,10 @@ static int c_test_wheel(void*, int, const char* const*, SkOut* o)
 
 static int c_test_fault(void* user, int, const char* const*, SkOut* o)
 {
+    if (!unsafe_commands_allowed()) {
+        outf(o, "kit.test fault command is disabled outside dev/lab mode");
+        return 1;
+    }
     int which = (int)(intptr_t)user;
     if (which == 0)
         log_fault_test();
@@ -829,6 +865,10 @@ static int c_test_fault(void* user, int, const char* const*, SkOut* o)
 
 static int c_test_hookchurn(void*, int argc, const char* const* argv, SkOut* o)
 {
+    if (!unsafe_commands_allowed()) {
+        outf(o, "kit.test.hookchurn is disabled outside dev/lab mode");
+        return 1;
+    }
     std::string r;
     hooks_churn_test(argc > 1 ? atoi(argv[1]) : 200, argc > 2 ? atoi(argv[2]) : 3, r,
                      argc > 3 && !strcmp(argv[3], "nogate"));
@@ -838,6 +878,10 @@ static int c_test_hookchurn(void*, int argc, const char* const* argv, SkOut* o)
 
 static int c_test_hooknew(void*, int argc, const char* const* argv, SkOut* o)
 {
+    if (!unsafe_commands_allowed()) {
+        outf(o, "kit.test.hooknew is disabled outside dev/lab mode");
+        return 1;
+    }
     std::string r;
     hooks_new_test(argc > 1 ? atoi(argv[1]) : 200, argc > 2 ? atoi(argv[2]) : 3, r,
                    argc > 3 && !strcmp(argv[3], "split"));
@@ -849,6 +893,10 @@ static int c_test_hooknew(void*, int argc, const char* const* argv, SkOut* o)
 // frames), or the main thread blocked for a while (a real hang: no frames, no loop)
 static int c_test_window(void*, int argc, const char* const* argv, SkOut* o)
 {
+    if (!unsafe_commands_allowed()) {
+        outf(o, "kit.test.window is disabled outside dev/lab mode");
+        return 1;
+    }
     HWND w = (HWND)game_window();
     if (!w || argc < 2) {
         outf(o, "%s", w ? "kit.test.window minimize|restore|hide|show" : "no window");
@@ -869,6 +917,10 @@ static int c_test_window(void*, int argc, const char* const* argv, SkOut* o)
 
 static int c_test_hang(void*, int argc, const char* const* argv, SkOut* o)
 {
+    if (!unsafe_commands_allowed()) {
+        outf(o, "kit.test.hang is disabled outside dev/lab mode");
+        return 1;
+    }
     int ms = argc > 1 ? atoi(argv[1]) : 40000;
     run_on_main([ms] { Sleep(ms); });
     outf(o, "the main thread sleeps %d ms on its next frame", ms);
@@ -889,6 +941,10 @@ static BOOL CALLBACK test_dialog_find(HWND w, LPARAM l)
 }
 static int c_test_dialog(void*, int argc, const char* const* argv, SkOut* o)
 {
+    if (!unsafe_commands_allowed()) {
+        outf(o, "kit.test.dialog is disabled outside dev/lab mode");
+        return 1;
+    }
     int ms = argc > 1 ? atoi(argv[1]) : 6000;
     if (ms < 500 || ms > 60000)
         ms = 6000;
@@ -933,6 +989,10 @@ void register_builtin_commands()
                 nullptr, M);
     command_add(k, "crash.test", "crash.test [thread|main|stackoverflow|oom|faultthread] - make the game crash (tests of the crash report; faultthread: a repaired fault on a worker thread, no crash)",
                 [](void*, int argc, const char* const* argv, SkOut* out) {
+                    if (!unsafe_commands_allowed()) {
+                        outf(out, "crash.test is disabled outside dev/lab mode");
+                        return 1;
+                    }
                     outf(out, "crashing");
                     diag_crash_test(argc > 1 ? argv[1] : "thread");
                     return 0;
@@ -940,8 +1000,13 @@ void register_builtin_commands()
                 nullptr, M);
     command_add(k, "report", "report [reason] - write mods\\logs\\SporeCoop-report-<time>.zip (report, logs, crashes, settings) for a bug report",
                 [](void*, int argc, const char* const* argv, SkOut* out) {
-                    outf(out, "%s", diag_write_bundle(argc > 1 ? argv[1] : "requested").c_str());
-                    return 0;
+                    try {
+                        outf(out, "%s", diag_write_bundle(argc > 1 ? argv[1] : "requested").c_str());
+                        return 0;
+                    } catch (...) {
+                        outf(out, "report failed (out of memory)");
+                        return 1;
+                    }
                 },
                 nullptr, M);
     command_add(k, "frame.limit", "frame.limit <ms>|auto - frame time cap (33 = the game's 30 fps, 0 = none)",
@@ -1062,22 +1127,38 @@ void register_builtin_commands()
                 c_test_fault, (void*)1, M);
     command_add(k, "kit.test.presentfault", "kit.test.presentfault [present|overlay] - tests (BUG-1024): one fault inside Present or in the overlay pass, caught by the game's handler; no argument: the Present depth, the cut-off counts and the back buffer's references",
                 [](void*, int argc, const char* const* argv, SkOut* out) {
+                    if (!unsafe_commands_allowed()) {
+                        outf(out, "kit.test.presentfault is disabled outside dev/lab mode");
+                        return 1;
+                    }
                     outf(out, "%s", present_fault_command(argc > 1 ? argv[1] : nullptr).c_str());
                     return 0;
                 }, nullptr, M);
     command_add(k, "kit.test.tri", "kit.test.tri [frames|fail] - tests (BUG-1026): a magenta overlay triangle at the top left for some frames; fail: the next CreateStateBlock fails",
                 [](void*, int argc, const char* const* argv, SkOut* out) {
+                    if (!unsafe_commands_allowed()) {
+                        outf(out, "kit.test.tri is disabled outside dev/lab mode");
+                        return 1;
+                    }
                     outf(out, "%s", tri_test_command(argc > 1 ? argv[1] : nullptr).c_str());
                     return 0;
                 }, nullptr, M);
     command_add(k, "kit.test.cmdfault", "kit.test.cmdfault - tests (BUG-0966): this command's own task faults inside a frame (the game's handler catches it); the answer must still come",
                 [](void*, int, const char* const*, SkOut* out) {
+                    if (!unsafe_commands_allowed()) {
+                        outf(out, "kit.test.cmdfault is disabled outside dev/lab mode");
+                        return 1;
+                    }
                     test_fault_null();
                     outf(out, "the fault did not happen");
                     return 1;
                 }, nullptr, M | SK_CMD_FRAME_ONLY);
     command_add(k, "kit.test.vehedge", "kit.test.vehedge - tests (BUG-1028): a fault with the stack pointer 8 bytes below the end of its stack's committed region; was it recorded?",
                 [](void*, int, const char* const*, SkOut* out) {
+                    if (!unsafe_commands_allowed()) {
+                        outf(out, "kit.test.vehedge is disabled outside dev/lab mode");
+                        return 1;
+                    }
                     outf(out, "%s", exceptions_edge_test().c_str());
                     return 0;
                 }, nullptr, A);

@@ -148,6 +148,43 @@ static void keep_previous(const std::wstring& path, bool* busy_out)
         DeleteFileW((dir + L"\\" + old[i]).c_str());
 }
 
+// INF-09: prune stale fallback sporekit*.pid*.log files left by dead double-launched processes so they
+// do not accumulate indefinitely or bloat diagnostic archives. Live peers hold _SH_DENYWR so DeleteFileW
+// leaves them untouched.
+static void prune_pid_logs(const std::wstring& path, const std::wstring& keep_path)
+{
+    size_t slash = path.find_last_of(L"\\/");
+    if (slash == std::wstring::npos)
+        return;
+    std::wstring dir = path.substr(0, slash);
+    size_t keep_slash = keep_path.find_last_of(L"\\/");
+    std::wstring keep_name = keep_slash == std::wstring::npos ? keep_path : keep_path.substr(keep_slash + 1);
+    struct Entry {
+        uint64_t mtime;
+        std::wstring name;
+    };
+    std::vector<Entry> found;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((dir + L"\\sporekit*.pid*.log").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE)
+        return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            continue;
+        if (!keep_name.empty() && _wcsicmp(fd.cFileName, keep_name.c_str()) == 0)
+            continue;
+        uint64_t mt = ((uint64_t)fd.ftLastWriteTime.dwHighDateTime << 32) | fd.ftLastWriteTime.dwLowDateTime;
+        found.push_back({mt, fd.cFileName});
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    std::sort(found.begin(), found.end(), [](const Entry& a, const Entry& b) {
+        return a.mtime != b.mtime ? a.mtime < b.mtime : a.name < b.name;
+    });
+    constexpr size_t kKeepPidLogs = 2;
+    for (size_t i = 0; i + kKeepPidLogs < found.size(); i++)
+        DeleteFileW((dir + L"\\" + found[i].name).c_str());
+}
+
 void log_init(const std::wstring& path)
 {
     ThreadFlag tf(SK_TF_IN_LOG);
@@ -160,6 +197,7 @@ void log_init(const std::wstring& path)
     // INF-09: deny concurrent writers so an accidental double-launch never truncates a live session's log.
     bool busy = false;
     keep_previous(path, &busy);
+    std::wstring opened = path;
     if (!busy) {
         g_file = _wfsopen(path.c_str(), L"w", _SH_DENYWR);
         if (!g_file && errno == EACCES)
@@ -171,7 +209,9 @@ void log_init(const std::wstring& path)
                                ? (path.substr(0, dot) + L".pid" + std::to_wstring(GetCurrentProcessId()) + L".log")
                                : (path + L".pid" + std::to_wstring(GetCurrentProcessId()) + L".log");
         g_file = _wfsopen(alt.c_str(), L"w", _SH_DENYWR);
+        opened = alt;
     }
+    prune_pid_logs(path, opened);
 }
 
 void logv(SkMod* mod, int level, const char* fmt, va_list ap)

@@ -388,13 +388,13 @@ static MiniDumpWriteDump_t g_minidump_fn = nullptr;
 static std::mutex g_minidump_mu;
 
 // tid: the thread that faulted (the crash report is written by a thread of its own)
-static bool write_minidump(const std::wstring& path, EXCEPTION_POINTERS* ep, DWORD tid)
+static bool write_minidump(const wchar_t* path, EXCEPTION_POINTERS* ep, DWORD tid)
 {
     MiniDumpWriteDump_t dump = g_minidump_fn;
-    if (!dump)
+    if (!dump || !path || !*path)
         return false;
     std::lock_guard<std::mutex> lk(g_minidump_mu);
-    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE)
         return false;
     struct {
@@ -406,7 +406,7 @@ static bool write_minidump(const std::wstring& path, EXCEPTION_POINTERS* ep, DWO
     BOOL ok = dump(GetCurrentProcess(), GetCurrentProcessId(), f, 0x40 | 0x10, ep ? &info : nullptr, nullptr, nullptr);
     CloseHandle(f);
     if (!ok)
-        DeleteFileW(path.c_str());
+        DeleteFileW(path);
     return ok != FALSE;
 }
 
@@ -525,7 +525,8 @@ static std::string diag_write_report_as(const std::string& base, const char* rea
                 CloseHandle(th);
                 dt = fault_tid;
             }
-        write_minidump(logs_dir() + L"\\" + widen(base) + L".dmp", ep, dt);
+        std::wstring dmp_path = logs_dir() + L"\\" + widen(base) + L".dmp";
+        write_minidump(dmp_path.c_str(), ep, dt);
     }
     return narrow(txt);
 }
@@ -676,6 +677,13 @@ void diag_prune_logs()
     prune(L"crash-*.dmp", kKeepCrashes);
     prune(L"report-*.txt", kKeepReports);
     prune(L"SporeCoop-report-*.zip", kKeepArchives);
+    {
+        // INF-09: prune stale fallback sporekit*.pid*.log files (skip our own PID log and any live peer).
+        std::wstring own_pid = L"sporekit" + (instance_id() > 1 ? L"." + std::to_wstring(instance_id()) : L"") +
+                               L".pid" + std::to_wstring(GetCurrentProcessId()) + L".log";
+        keep.push_back(own_pid);
+        prune(L"sporekit*.pid*.log", 2);
+    }
     if (fixed(g_fix_reportzip))
         prune(L"SporeCoop-report-*.zip.part", 0); // BUG-1521: a write the end of the game cut off
     if (removed)
@@ -714,21 +722,46 @@ static std::string g_test_zip_stamp;
 std::string diag_write_bundle_with(const char* reason, const std::string& existing)
 {
     std::string report = existing.empty() ? diag_write_report(reason, nullptr) : existing;
+    try {
     std::wstring dir = logs_dir();
     std::vector<ZipEntry> z;
     size_t total = 0;
     std::vector<std::string> left_out;
     auto add = [&](const std::wstring& full, const std::string& name, size_t cap, bool optional) {
-        std::vector<uint8_t> d;
-        if (!read_file_tail(full, cap, d))
-            return;
-        if (optional && total + d.size() > kBundleMax) {
+        if (optional && total >= kBundleMax) {
             left_out.push_back(name);
             return;
         }
-        masked_text(name, d); // BUG-1124
-        total += d.size();
-        z.push_back({name, std::move(d)});
+        // INF-03: check file size against remaining kBundleMax BEFORE read_file_tail() resizes a large buffer.
+        WIN32_FILE_ATTRIBUTE_DATA fa{};
+        if (!GetFileAttributesExW(full.c_str(), GetFileExInfoStandard, &fa))
+            return;
+        uint64_t fsz = ((uint64_t)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
+        uint64_t want = std::min<uint64_t>(fsz, cap);
+        if (optional && want > kBundleMax - total) {
+            left_out.push_back(name);
+            return;
+        }
+        size_t read_cap = optional ? std::min(cap, kBundleMax - total) : cap;
+        try {
+            std::vector<uint8_t> d;
+            if (!read_file_tail(full, read_cap, d))
+                return;
+            if (optional && d.size() > kBundleMax - total) {
+                left_out.push_back(name);
+                return;
+            }
+            masked_text(name, d); // BUG-1124
+            if (optional && d.size() > kBundleMax - total) {
+                left_out.push_back(name);
+                return;
+            }
+            total += d.size();
+            z.push_back({name, std::move(d)});
+        } catch (const std::bad_alloc&) {
+            if (optional)
+                left_out.push_back(name);
+        }
     };
     std::string stamp_now = stamp();
     bool fail_this = false; // tests (BUG-1521): the second archive of a crash.test zipfail2 crash
@@ -761,8 +794,16 @@ std::string diag_write_bundle_with(const char* reason, const std::string& existi
     std::wstring rep_w = widen(report);
     std::wstring rep_name = rep_w.substr(rep_w.find_last_of(L"\\/") + 1);
     add(rep_w, narrow(rep_name), kLogCap, false);
-    for (auto& f : files_in(dir, L"sporekit*.log"))
-        add(dir + L"\\" + f, "logs/" + narrow(f), kLogCap, false);
+    std::wstring own_pid_log = L"sporekit" + (instance_id() > 1 ? L"." + std::to_wstring(instance_id()) : L"") +
+                               L".pid" + std::to_wstring(GetCurrentProcessId()) + L".log";
+    std::vector<std::wstring> extra_pid_logs;
+    for (auto& f : files_in(dir, L"sporekit*.log")) {
+        bool is_pid = f.find(L".pid") != std::wstring::npos;
+        if (is_pid && _wcsicmp(f.c_str(), own_pid_log.c_str()) != 0)
+            extra_pid_logs.push_back(f);
+        else
+            add(dir + L"\\" + f, "logs/" + narrow(f), kLogCap, false);
+    }
     for (auto& [full, name] : report_shot_files()) // the newest few, each under 450 KB
         add(full, name, 1u << 20, true);
     auto newest = [](std::vector<std::wstring> v, size_t n) {
@@ -771,6 +812,8 @@ std::string diag_write_bundle_with(const char* reason, const std::string& existi
         std::reverse(v.begin(), v.end()); // newest first: they win the space
         return v;
     };
+    for (auto& f : newest(extra_pid_logs, 2))
+        add(dir + L"\\" + f, "logs/" + narrow(f), kLogCap, true);
     for (auto& f : newest(files_in(dir, L"crash-*.txt"), 3)) {
         if (f != rep_name)
             add(dir + L"\\" + f, "crashes/" + narrow(f), kLogCap, true);
@@ -840,11 +883,28 @@ std::string diag_write_bundle_with(const char* reason, const std::string& existi
         return cand;
     };
     for (auto& f : files_in(mods, L"*.ini")) {
-        std::vector<uint8_t> d;
-        if (read_file_tail(mods + L"\\" + f, 1u << 20, d)) {
-            std::vector<uint8_t> red = redacted_ini(d);
-            total += red.size();
-            z.push_back({"settings/" + sanitize_ini_name(f), std::move(red)});
+        bool core_ini = _wcsicmp(f.c_str(), L"coop.ini") == 0 || _wcsicmp(f.c_str(), L"sporekit.ini") == 0;
+        std::string entry_name = "settings/" + sanitize_ini_name(f);
+        if (!core_ini && total >= kBundleMax) {
+            left_out.push_back(entry_name);
+            continue;
+        }
+        size_t cap = core_ini ? (1u << 20) : std::min<size_t>(1u << 20, kBundleMax - total);
+        try {
+            std::vector<uint8_t> d;
+            if (read_file_tail(mods + L"\\" + f, cap, d)) {
+                std::vector<uint8_t> red = redacted_ini(d);
+                d.clear();
+                d.shrink_to_fit();
+                if (!core_ini && red.size() > kBundleMax - total) {
+                    left_out.push_back(entry_name);
+                    continue;
+                }
+                total += red.size();
+                z.push_back({entry_name, std::move(red)});
+            }
+        } catch (const std::bad_alloc&) {
+            left_out.push_back(entry_name);
         }
     }
     for (auto& f : newest(files_in(dir + L"\\previous", L"*.log"), 6))
@@ -884,6 +944,10 @@ std::string diag_write_bundle_with(const char* reason, const std::string& existi
     z.clear();
     diag_prune_logs();
     return narrow(zip);
+    } catch (const std::bad_alloc&) {
+        logf(&g_kit_mod, SK_ERROR, "report archive: out of memory");
+        return report;
+    }
 }
 
 // ---------------- the unhandled-exception filter ----------------
@@ -1095,7 +1159,7 @@ static void exit_report(UINT code, const char* how)
 // the short report written first stays
 static constexpr DWORD kReportWaitMs = 15000;
 struct CrashJob {
-    std::string base;
+    char base[64]; // INF-08: fixed buffer (zero heap allocation in OOM crash reporting)
     EXCEPTION_POINTERS* ep;
     DWORD tid; // the crashed thread
     // BUG-1020: copies of the crash's record and registers. The filter waits kReportWaitMs for the report thread and
@@ -1106,6 +1170,33 @@ struct CrashJob {
     CONTEXT ctx;
     EXCEPTION_POINTERS eps;
 };
+
+// BUG-0056 / INF-03 / INF-08: pre-allocated standby thread and pre-cached logs paths so unhandled
+// exceptions (stack overflow, OOM, heap corruption, Loader Lock faults) perform zero heap
+// allocations and zero Loader Lock calls on the crashed thread and still persist a short report.
+static CrashJob g_so_job;
+static HANDLE g_so_go, g_so_done;
+static const char* g_so_what = "stack overflow"; // BUG-0956: the same thread writes the report of an off-stack fault
+static wchar_t g_logs_dir_w[MAX_PATH * 2];
+static char g_logs_dir_u8[MAX_PATH * 3];
+
+static bool build_logs_file_w(wchar_t* dst, size_t dst_cap, const char* base, const wchar_t* ext)
+{
+    if (!dst || !dst_cap || !base || !*base || !g_logs_dir_w[0] || !ext)
+        return false;
+    size_t dlen = wcslen(g_logs_dir_w);
+    size_t blen = strlen(base);
+    size_t elen = wcslen(ext);
+    if (dlen + 1 + blen + elen + 1 > dst_cap)
+        return false;
+    memcpy(dst, g_logs_dir_w, dlen * sizeof(wchar_t));
+    size_t pos = dlen;
+    dst[pos++] = L'\\';
+    for (size_t i = 0; i < blen; i++)
+        dst[pos++] = (wchar_t)(unsigned char)base[i];
+    memcpy(dst + pos, ext, (elen + 1) * sizeof(wchar_t));
+    return true;
+}
 
 static void job_take(CrashJob& j, EXCEPTION_POINTERS* ep)
 {
@@ -1132,7 +1223,8 @@ static DWORD WINAPI crash_report_thread_old(void* p)
     bool rtss = is_rtss_fault(j->ep);
     if (rtss && rtss_dialogs_allowed())
         g_rtss_dialog_open.store(1, std::memory_order_release);
-    if (write_minidump(logs_dir() + L"\\" + widen(j->base) + L".dmp", j->ep, j->tid)) {
+    std::wstring dmp_path = logs_dir() + L"\\" + widen(j->base) + L".dmp";
+    if (write_minidump(dmp_path.c_str(), j->ep, j->tid)) {
         std::string zip2 = diag_write_bundle_with("the game crashed", path);
         if (zip2 != path && zip2 != zip) {
             mark_problem(zip2, "crashed");
@@ -1146,33 +1238,46 @@ static DWORD WINAPI crash_report_thread_old(void* p)
     return 0;
 }
 
-// BUG-0127: every step guarded; the mark names the crash report before the archive is built (the
-// short report written by the filter is there already), then the archive when it exists
+// BUG-0127 / INF-08: every step guarded; zero heap allocations outside report_step so OOM crashes
+// still write a minidump via stack-buffered paths.
 static DWORD WINAPI crash_report_thread(void* p)
 {
     if (!fixed(g_fix_crashsafe))
         return crash_report_thread_old(p);
     auto* j = (CrashJob*)p;
-    std::string path = narrow(logs_dir() + L"\\" + widen(j->base) + L".txt"); // the short report
+    std::string path;
+    report_step("the short path", [&] { path = narrow(logs_dir() + L"\\" + widen(j->base) + L".txt"); });
     report_step("the crash report", [&] { path = diag_write_report_as(j->base, "unhandled exception", j->ep, false, j->tid); });
-    report_step("the mark", [&] { mark_problem(path, "crashed"); });
-    report_step("the log line", [&] { logf(&g_kit_mod, SK_ERROR, "crash report: %s", path.c_str()); });
+    if (!path.empty()) {
+        report_step("the mark", [&] { mark_problem(path, "crashed"); });
+        report_step("the log line", [&] { logf(&g_kit_mod, SK_ERROR, "crash report: %s", path.c_str()); });
+    }
     std::string zip;
-    report_step("the archive", [&] {
-        zip = bundle_for_problem("the game crashed", path); // one file to send
-        if (zip != path)
-            mark_problem(zip, "crashed");
-    });
+    if (!path.empty()) {
+        report_step("the archive", [&] {
+            zip = bundle_for_problem("the game crashed", path); // one file to send
+            if (zip != path)
+                mark_problem(zip, "crashed");
+        });
+    }
     // BUG-1872: detect RTSS strictly on this worker thread after report/archive and flag g_rtss_dialog_open early.
     bool rtss = false;
     report_step("RTSS check", [&] { rtss = is_rtss_fault(j->ep); });
     if (rtss && rtss_dialogs_allowed())
         g_rtss_dialog_open.store(1, std::memory_order_release);
     bool dumped = false;
-    report_step("the minidump", [&] { dumped = write_minidump(logs_dir() + L"\\" + widen(j->base) + L".dmp", j->ep, j->tid); });
+    report_step("the minidump", [&] {
+        wchar_t dmp_w[MAX_PATH * 2 + 80];
+        if (build_logs_file_w(dmp_w, sizeof dmp_w / sizeof dmp_w[0], j->base, L".dmp")) {
+            dumped = write_minidump(dmp_w, j->ep, j->tid);
+        } else {
+            std::wstring fb = logs_dir() + L"\\" + widen(j->base) + L".dmp";
+            dumped = write_minidump(fb.c_str(), j->ep, j->tid);
+        }
+    });
     if (!dumped) {
         report_step("the log line", [&] { logf(&g_kit_mod, SK_ERROR, "crash report: no minidump (MiniDumpWriteDump failed)"); });
-    } else {
+    } else if (!path.empty()) {
         report_step("the archive with the minidump", [&] {
             std::string zip2 = bundle_for_problem("the game crashed", path);
             if (zip2 != path && zip2 != zip) {
@@ -1187,15 +1292,6 @@ static DWORD WINAPI crash_report_thread(void* p)
     g_rtss_dialog_open.store(0, std::memory_order_release);
     return 0;
 }
-
-// BUG-0056 / INF-03: pre-allocated standby thread and pre-cached logs paths so unhandled
-// exceptions (stack overflow, OOM, heap corruption, Loader Lock faults) perform zero heap
-// allocations and zero Loader Lock calls on the crashed thread and still persist a short report.
-static CrashJob g_so_job;
-static HANDLE g_so_go, g_so_done;
-static const char* g_so_what = "stack overflow"; // BUG-0956: the same thread writes the report of an off-stack fault
-static wchar_t g_logs_dir_w[MAX_PATH * 2];
-static char g_logs_dir_u8[MAX_PATH * 3];
 
 static void write_emergency_short_report(char* base_out, size_t base_cap)
 {
@@ -1212,31 +1308,35 @@ static void write_emergency_short_report(char* base_out, size_t base_cap)
     if (bn <= 0 || (size_t)bn >= base_cap || !g_logs_dir_w[0])
         return;
     wchar_t path_w[MAX_PATH * 2 + 80];
-    size_t dlen = wcslen(g_logs_dir_w);
-    if (dlen + (size_t)bn + 8 >= (sizeof path_w / sizeof path_w[0]))
+    if (!build_logs_file_w(path_w, sizeof path_w / sizeof path_w[0], base_out, L".txt"))
         return;
-    memcpy(path_w, g_logs_dir_w, dlen * sizeof(wchar_t));
-    size_t pos = dlen;
-    path_w[pos++] = L'\\';
-    for (int i = 0; i < bn; i++)
-        path_w[pos++] = (wchar_t)(unsigned char)base_out[i];
-    path_w[pos++] = L'.';
-    path_w[pos++] = L't';
-    path_w[pos++] = L'x';
-    path_w[pos++] = L't';
-    path_w[pos] = L'\0';
+    size_t dlen = wcslen(g_logs_dir_w);
 
-    DWORD code = (g_so_job.ep && g_so_job.ep->ExceptionRecord) ? g_so_job.ep->ExceptionRecord->ExceptionCode : 0;
-    uintptr_t eip = (g_so_job.ep && g_so_job.ep->ContextRecord) ? g_so_job.ep->ContextRecord->Eip : 0;
+    EXCEPTION_RECORD* er = g_so_job.ep ? g_so_job.ep->ExceptionRecord : nullptr;
+    CONTEXT* ctx = g_so_job.ep ? g_so_job.ep->ContextRecord : nullptr;
+    DWORD code = er ? er->ExceptionCode : 0;
+    uintptr_t eip = ctx ? ctx->Eip : 0;
     const char* bname = g_build_name_cached.load(std::memory_order_acquire);
     if (!bname || !*bname)
         bname = "unknown build";
-    char msg[512];
+    char av_line[96] = "";
+    if (er && code == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2) {
+        const char* op = er->ExceptionInformation[0] == 0 ? "read" : er->ExceptionInformation[0] == 1 ? "write" : "execute";
+        snprintf(av_line, sizeof av_line, "%s of address 0x%08X\n", op, (unsigned)er->ExceptionInformation[1]);
+    }
+    char reg_line[160] = "";
+    if (ctx) {
+        snprintf(reg_line, sizeof reg_line,
+                 "eax=%08lX ebx=%08lX ecx=%08lX edx=%08lX esi=%08lX edi=%08lX ebp=%08lX esp=%08lX\n",
+                 ctx->Eax, ctx->Ebx, ctx->Ecx, ctx->Edx, ctx->Esi, ctx->Edi, ctx->Ebp, ctx->Esp);
+    }
+    char msg[1024];
     int mlen = snprintf(msg, sizeof msg,
                         "SporeCoop crash %s (short: the full report is being written over this file)\n"
                         "SporeKit " SK_VERSION ", game %s\n"
-                        "exception 0x%08lX %s at 0x%08X ? (thread %lu)\n",
-                        base_out, bname, code, code_name(code), (unsigned)eip, g_so_job.tid);
+                        "exception 0x%08lX %s at 0x%08X ? (thread %lu)\n"
+                        "%s%s",
+                        base_out, bname, code, code_name(code), (unsigned)eip, g_so_job.tid, av_line, reg_line);
     if (mlen > 0) {
         size_t nwrite = (size_t)mlen < sizeof msg ? (size_t)mlen : sizeof msg - 1;
         HANDLE f = CreateFileW(path_w, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, 0, nullptr);
@@ -1274,8 +1374,11 @@ static DWORD WINAPI so_report_thread(void*)
     WaitForSingleObject(g_so_go, INFINITE);
     char base_buf[64] = "";
     write_emergency_short_report(base_buf, sizeof base_buf);
+    // INF-08: copy into fixed buffer with zero heap allocation so OOM never skips crash_report_thread / write_minidump.
+    snprintf(g_so_job.base, sizeof g_so_job.base, "%s", base_buf);
     report_step("the short report", [&] {
-        g_so_job.base = base_buf[0] ? std::string(base_buf) : report_base(true);
+        if (!g_so_job.base[0])
+            snprintf(g_so_job.base, sizeof g_so_job.base, "%s", report_base(true).c_str());
         DWORD code = g_so_job.ep->ExceptionRecord->ExceptionCode;
         uintptr_t eip = g_so_job.ep->ContextRecord->Eip;
         char b[512];
@@ -1284,14 +1387,14 @@ static DWORD WINAPI so_report_thread(void*)
         snprintf(b, sizeof b,
                  "SporeCoop crash %s (short: the full report is being written over this file)\n"
                  "SporeKit " SK_VERSION ", game %s\nexception 0x%08lX %s at 0x%08X %s (thread %lu)\n",
-                 g_so_job.base.c_str(), bname.c_str(), code, code_name(code), (unsigned)eip, w.c_str(),
+                 g_so_job.base, bname.c_str(), code, code_name(code), (unsigned)eip, w.c_str(),
                  g_so_job.tid);
         CreateDirectoryW(logs_dir().c_str(), nullptr);
         write_text(logs_dir() + L"\\" + widen(g_so_job.base) + L".txt", b);
         logf(&g_kit_mod, SK_ERROR, "the game crashed: exception 0x%08lX (%s) at 0x%08X %s, thread %lu", code, g_so_what,
              (unsigned)eip, w.c_str(), g_so_job.tid);
     });
-    if (!g_so_job.base.empty())
+    if (g_so_job.base[0])
         crash_report_thread(&g_so_job);
     SetEvent(g_so_done);
     return 0;
@@ -1337,7 +1440,7 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep)
             uintptr_t eip = ep->ContextRecord->Eip;
             std::string w = where(eip);
             static CrashJob job;
-            job.base = report_base(true);
+            snprintf(job.base, sizeof job.base, "%s", report_base(true).c_str());
             job_take(job, ep); // BUG-1020
             job.tid = GetCurrentThreadId();
             char b[512];
@@ -1345,7 +1448,7 @@ static LONG WINAPI crash_filter(EXCEPTION_POINTERS* ep)
             snprintf(b, sizeof b,
                      "SporeCoop crash %s (short: the full report is being written over this file)\n"
                      "SporeKit " SK_VERSION ", game %s\nexception 0x%08lX %s at 0x%08X %s\n",
-                     job.base.c_str(), bname.c_str(), code, code_name(code), (unsigned)eip, w.c_str());
+                     job.base, bname.c_str(), code, code_name(code), (unsigned)eip, w.c_str());
             CreateDirectoryW(logs_dir().c_str(), nullptr);
             write_text(logs_dir() + L"\\" + widen(job.base) + L".txt", b);
             logf(&g_kit_mod, SK_ERROR, "the game crashed: exception 0x%08lX at 0x%08X %s", code, (unsigned)eip,
