@@ -318,6 +318,7 @@ static uint8_t g_election_member_count = 0;                        // latest K_L
 static bool g_seen_v087_leader = false;                            // true once v0.8.7+ K_LEADER_INFO received this session
 static wire::Key3 g_presence_sent_mission;
 static bool g_presence_sent_active = false;
+static bool g_presence_sent_invite = false;
 static double g_last_presence_sent = -1e9;
 
 // Captain downed/respawn, shared party lives, Poison Blade DoT ticks, & GA time/gather state (BUG-1653, BUG-1670, BUG-1816)
@@ -1457,6 +1458,7 @@ static void on_session_end()
     g_host_election.reset();
     g_peer_invites.clear();
     g_presence_sent_active = false;
+    g_presence_sent_invite = false;
     g_presence_sent_mission = {};
     g_election_member_count = 0;
     g_seen_v087_leader = false;
@@ -5442,7 +5444,7 @@ static void host_relay_guest_invite(uint8_t origin_peer, const ext::Presence& ms
 {
     if (!is_host() || !g_quick_join_fix || !g_guest_leader_fix || !C.sess)
         return;
-    if (msg.active && msg.raw_key.v[0]) {
+    if (msg.offers_invite()) {
         PeerInviteInfo& entry = g_peer_invites[origin_peer];
         entry = {msg.raw_key, msg.mission, msg.title};
         if (!in_scenario()) {
@@ -6471,8 +6473,8 @@ void send_invite_to(uint8_t id)
 {
     if (!g_quick_join_fix || !is_host())
         return;
-    if (in_scenario() && g_host_adv_sent.active) {
-        send_host_adv_to(id, true);
+    if (in_scenario()) {
+        send_host_adv_to(id, g_host_adv_sent.active);
         return;
     }
     if (g_guest_leader_fix && !g_peer_invites.empty() && id != 0 && peer_reads_adv(id)) {
@@ -6650,13 +6652,13 @@ void tick(double now)
         }
     }
     if (!connected() || !in_scenario()) {
-        if (!connected() && (g_host_adv.active || g_host_adv_sent.active || g_adv_join_queued))
+        if (!connected() && (g_host_adv.active || g_host_adv_sent.raw_key.v[0] || g_adv_join_queued))
             clear_invite_state();
         if (connected() && is_host()) {
             wire::Key3 prev_m;
             if (g_host_election.leave(0, &prev_m))
                 host_broadcast_leader_for(prev_m);
-            if (g_host_adv_sent.active) {
+            if (g_host_adv_sent.raw_key.v[0]) {
                 g_host_adv_sent = {};
                 host_broadcast_fallback_invite();
             }
@@ -6695,14 +6697,17 @@ void tick(double now)
             host_broadcast_leader_for(mk);
         }
     } else if (is_guest() && g_guest_leader_fix && host_reads_adv() && !PeerElection::is_empty_key(mk)) {
-        if (!g_presence_sent_active || g_presence_sent_mission != mk || (now - g_last_presence_sent) >= 5.0) {
+        if (!g_presence_sent_active || g_presence_sent_mission != mk || g_presence_sent_invite != quick_join_open(state) ||
+            (now - g_last_presence_sent) >= 5.0) {
             g_presence_sent_active = true;
+            g_presence_sent_invite = quick_join_open(state);
             g_presence_sent_mission = mk;
             g_last_presence_sent = now;
             ext::Presence p;
             p.active = 1u;
             p.state = state >= 0 ? (uint8_t)state : 0u;
-            p.raw_key = rk;
+            // Legacy hosts gate invites on the raw key, election only on active and mission.
+            p.raw_key = g_presence_sent_invite ? rk : wire::Key3{};
             p.mission = mk;
             p.title = current_adventure_title(rk);
             send_direct(0, ext::K_PRESENCE, p, true);
@@ -6712,7 +6717,12 @@ void tick(double now)
     if (is_host() && g_quick_join_fix) {
         if (g_host_adv.active)
             g_host_adv = {};
-        if (rk.v[0] && (!g_host_adv_sent.active || g_host_adv_sent.raw_key != rk || g_host_adv_sent.mission != mk)) {
+        if (!quick_join_open(state)) {
+            if (g_host_adv_sent.active) {
+                g_host_adv_sent.active = false; // keep the key to restore guest invites on exit
+                send_host_adv_to(0xFF, false);
+            }
+        } else if (rk.v[0] && (!g_host_adv_sent.active || g_host_adv_sent.raw_key != rk || g_host_adv_sent.mission != mk)) {
             g_host_adv_sent.active = true;
             g_host_adv_sent.raw_key = rk;
             g_host_adv_sent.mission = mk;

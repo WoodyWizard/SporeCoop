@@ -929,6 +929,21 @@ static void test_ext_wire_codecs()
     {
         Presence pr{1, 3, mission, mission, "Test Adventure"};
         check_roundtrip_and_prefixes(pr);
+        CHECK(pr.offers_invite());
+        pr.state = 4;
+        CHECK(pr.offers_invite()); // Esc
+        for (uint8_t state : {5, 6}) {
+            pr.state = state;
+            CHECK(!pr.offers_invite()); // a legacy sender still advertises its key at the result screen
+            CHECK(pr.active && pr.mission == mission);
+        }
+        pr.state = 3;
+        CHECK(pr.offers_invite()); // Play Again
+        pr.active = 0;
+        CHECK(!pr.offers_invite());
+        pr.active = 1;
+        pr.raw_key = {};
+        CHECK(!pr.offers_invite());
     }
     {
         LeaderInfo li{mission, 1, 3};

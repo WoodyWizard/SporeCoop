@@ -689,6 +689,9 @@ inline bool should_sync_vehicle_hp(float local_hp, float remote_hp)
            std::fabs(local_hp - remote_hp) > 0.05f;
 }
 
+// Results close Quick Join, but captains still participate in leader election for Play Again.
+inline bool quick_join_open(int32_t state) { return state != 5 && state != 6; }
+
 // Under no-MP-pause (pause_guard), GA Esc menu (state == 4) keeps live simulation running;
 // SGA-05: Hold the entire g_adv_jobs queue FIFO-intact while state == 4 && no_mp_pause so destructive kills,
 // befriends/allies, prop explosions, building/vehicle kills, and goal credits never execute while Spore's
@@ -2081,6 +2084,8 @@ struct Presence {
     wire::Key3 raw_key;
     wire::Key3 mission;
     std::string title;
+
+    bool offers_invite() const { return active && raw_key.v[0] && quick_join_open(state); }
 
     void write(net::Writer& w) const
     {
