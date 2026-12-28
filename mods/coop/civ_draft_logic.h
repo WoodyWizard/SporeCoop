@@ -230,6 +230,15 @@ struct HostDraftQueue {
                 p.actor = 255;
     }
 
+    void resolve_claims(NationMemory& memory, const std::vector<BaseCandidate>& live, const std::vector<uint32_t>& taken)
+    {
+        memory.resolve_claims(live, taken, [&](const std::string& buyer, uint32_t old_pol, uint32_t new_pol) {
+            for (auto& pick : pending)
+                if (pick.buyer == buyer && pick.pol_id == old_pol)
+                    pick.pol_id = new_pol;
+        });
+    }
+
     void reclaim(uint8_t pid, const std::string& key, uint32_t pol)
     {
         for (auto& p : pending)

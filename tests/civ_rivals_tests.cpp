@@ -1476,6 +1476,42 @@ static void test_wp3_rts_and_exp_fixes()
     assert(starting_rival_wealth(-50.0f, 3000.0f, true) == 0.0f);
 }
 
+static void test_reloaded_offline_capital()
+{
+    constexpr uint32_t saved = 0x2282u, live = 0x3009u, land = 0x7D433FADu;
+    const Vec3 capital{105, 198, 302};
+    const std::vector<BaseCandidate> candidates{{live, capital, 1}, {0x3010u, {-200, 50, 100}, 1}};
+    NationMemory mem;
+    mem.remember("buyer", saved, {100, 200, 300}, kCitySpecMilitary, true);
+    HostDraftQueue draft{nullptr, nullptr};
+    draft.receive({255, land, "vehicle", "buyer", saved});
+    draft.receive({255, land, "vehicle", "other", saved});
+    draft.receive({255, land, "vehicle", "buyer", 0x3010u});
+    assert(mem.find_reclaim("buyer", candidates, {}) == live);
+    assert(mem.is_reserved_capital_pos(capital)); // capture is already forbidden
+
+    draft.resolve_claims(mem, candidates, {live});
+    assert(!mem.is_reserved_pol(live) && draft.pending.front().pol_id == saved); // taken
+    draft.resolve_claims(mem, candidates, {});
+    CityCounts cc{};
+    cc.present[0] = cc.present[1] = true;
+    for (int city = 0; city < 7; ++city)
+        cc.count_city(city < 4 ? 0 : 1, false);
+    cc.count_city(-1, mem.is_reserved_offline_capital(live, capital, true));
+    auto result = evaluate_stage_win(cc);
+    assert(result.has_winner && result.winner == 0 && result.qualified[0]);
+    assert(cc.total_contestable == 7 && cc.free_npc_cities == 0);
+    assert(mem.is_reserved_pol(live) && !mem.is_reserved_pol(saved)); // AI suppression
+    assert(mem.specialty_locked("buyer") && mem.is_reserved_offline_capital(live, capital, true));
+    assert(!mem.is_reserved_offline_capital(live, {-200, 50, 100}, false));
+    const auto free = mem.fresh_candidates("new", candidates, {});
+    assert(free.size() == 1 && free.front().pol_id == 0x3010u);
+    draft.reclaim(3, "buyer", live);
+    assert(draft.pending[0].actor == 3 && draft.pending[0].pol_id == live);
+    assert(draft.pending[1].actor == 255 && draft.pending[1].pol_id == saved);
+    assert(draft.pending[2].actor == 255 && draft.pending[2].pol_id == 0x3010u);
+}
+
 static void test_wp_d3_offline_capital_and_victory_softlock()
 {
     // H12-C2: RTS-06 offline reservation protects ONLY disconnected player's capital,
@@ -2328,6 +2364,7 @@ int main()
     test_guest_starting_specialty_pick();
     test_diplo_spend_and_city_catchup_stall();
     test_wp3_rts_and_exp_fixes();
+    test_reloaded_offline_capital();
     test_wp_d3_offline_capital_and_victory_softlock();
     test_expansion_sites_and_draft_defer_and_player_rel();
     test_coastal_capital_and_air_unlock_guards();

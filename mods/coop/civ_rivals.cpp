@@ -4341,7 +4341,17 @@ static void host_ensure_assignments(double now)
             break;
         }
     }
-    if (!any_unassigned)
+    // A saved guest can be offline when a reload changes political IDs. Resolve their
+    // capital before the first victory evaluation, even if all connected guests are assigned.
+    auto unresolved = [](const auto& entry) {
+        const auto& [key, saved] = entry;
+        if (key == "host" || player_of_pol(saved.pol_id) >= 0)
+            return false;
+        void* civ = civ_by_pol(saved.pol_id);
+        return !civ || civ::vec_of((uint8_t*)civ + civ::kCivCities).empty();
+    };
+    const auto& claims = g_saved_nations.by_key;
+    if (!any_unassigned && (!g_fix_civ_rejoin_nation || std::none_of(claims.begin(), claims.end(), unresolved)))
         return;
 
     // Build candidate list from free NPC civilizations with at least 1 city (including city size & native specialty, BUG-1581/2031)
@@ -4366,8 +4376,12 @@ static void host_ensure_assignments(double now)
             int8_t sp8 = valid_native_specialty(sp) ? (int8_t)sp : (int8_t)-1;
             cands.push_back({pol, to_vec3(civ::city_pos(cs[0])), (int)cs.size(), slots, small, coastal, sp8});
         }
+        if (g_fix_civ_rejoin_nation)
+            g_drafts.host.resolve_claims(g_saved_nations, cands, taken);
     };
     rebuild_cands();
+    if (!any_unassigned)
+        return;
 
     // BUG-2031: On fresh 2p+ planets where only 1-2 nearby/small NPC sites have spawned so far, pre-spawn remaining
     // cCivExpansion sites (+0xB0 mSitesLeft) BEFORE running filter_best_capital_tier / select_base_nation so
@@ -4866,18 +4880,8 @@ static void host_eval_stage_progress(double now)
         if (!city)
             continue;
         int owner = player_of_pol(civ::pol_of(city));
-        if (owner >= 0 && owner < kMaxPlayers) {
-            cc.total_cities[owner]++;
-            if (!is_player_capital(city)) {
-                cc.non_cap_cities[owner]++;
-                cc.total_contestable++;
-            }
-        } else if (is_reserved_city(city)) {
-            // RTS-06 / H12-C2: only the disconnected player's capital stays out of free NPC / contestable counts.
-        } else {
-            cc.free_npc_cities++;
-            cc.total_contestable++;
-        }
+        // Match the capture gate even while a reload is still populating the nation table.
+        cc.count_city(owner, is_player_capital(city) || (owner < 0 && is_reserved_city(city)));
     }
     if (civ::a_ExpansionGet) {
         if (void* ex = skg::cdecl_call<void*>(civ::a_ExpansionGet); ex && skg::readable(ex, 0xB4)) {
