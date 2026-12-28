@@ -583,6 +583,9 @@ static void test_fleet_leads()
     std::vector<Lead> lb{{B, 1, 2, -1}};
     auto g1 = step_leads(lb, v, 10, true);
     CHECK(g1.size() == 1 && g1[0].leader == 1 && g1[0].away_since == 10 && g1[0].active() && g1[0].present == 1);
+    CHECK(!can_forward_state(1, 1, B, g1, v));
+    CHECK(!can_forward_hit(2, 1, B, g1, v));
+    CHECK(!can_forward_damage(1, 1, 2, B, g1, v));
     auto g2 = step_leads(g1, v, 10 + kLeaderGrace - 0.5, true);
     CHECK(g2.size() == 1 && g2[0].leader == 1 && g2[0].away_since == 10);
     auto g3 = step_leads(g2, v, 10 + kLeaderGrace + 0.1, true);
@@ -591,6 +594,9 @@ static void test_fleet_leads()
     v = {peer(0, A), peer(1, B), peer(2, B)};
     auto g4 = step_leads(g2, v, 13, true);
     CHECK(g4.size() == 1 && g4[0].leader == 1 && g4[0].away_since < 0);
+    CHECK(can_forward_state(1, 1, B, g4, v));
+    CHECK(can_forward_hit(2, 1, B, g4, v));
+    CHECK(can_forward_damage(1, 1, 2, B, g4, v));
     // the leader went to another valid place, or left the session: a new leader at once
     v = {peer(0, A), peer(1, A), peer(2, B), peer(3, B)};
     auto n1 = step_leads(lb, v, 0, true);
@@ -635,12 +641,19 @@ static void test_fleet_leads()
     // the relay checks: only the named leader's state, a follower's hit to the leader, the leader's damage to a follower
     std::vector<PeerPlace> pp{peer(0, A), peer(1, B), peer(2, B), peer(3, A)};
     std::vector<Lead> tab{{B, 2, 2, -1}};
-    CHECK(can_forward_state(2, 2, B, tab));
-    CHECK(!can_forward_state(1, 1, B, tab) && !can_forward_state(2, 1, B, tab) && !can_forward_state(2, 2, A, tab));
-    CHECK(!can_forward_state(2, 2, B, {{B, 2, 1, -1}})); // an inactive row: nobody to send to
+    CHECK(can_forward_state(2, 2, B, tab, pp));
+    CHECK(!can_forward_state(1, 1, B, tab, pp) && !can_forward_state(2, 1, B, tab, pp) &&
+          !can_forward_state(2, 2, A, tab, pp));
+    CHECK(!can_forward_state(2, 2, B, {{B, 2, 1, -1}}, pp)); // an inactive row: nobody to send to
     CHECK(should_forward_state_to(pp[1], B, 2) && !should_forward_state_to(pp[2], B, 2) &&
           !should_forward_state_to(pp[0], B, 2) && !should_forward_state_to(pp[3], B, 2));
     CHECK(!should_forward_state_to(peer(1, B, false), B, 2)); // an older guest never gets MSG_UFO_LEAD
+    // The peer list can update before the next lead election.
+    auto moved = pp;
+    moved[2] = peer(2, A);
+    CHECK(!can_forward_state(2, 2, B, tab, moved));
+    CHECK(!can_forward_hit(1, 2, B, tab, moved));
+    CHECK(!can_forward_damage(2, 2, 1, B, tab, moved));
     CHECK(can_forward_hit(1, 2, B, tab, pp));
     CHECK(!can_forward_hit(3, 2, B, tab, pp) && !can_forward_hit(1, 1, B, tab, pp) && !can_forward_hit(2, 2, B, tab, pp) &&
           !can_forward_hit(0, 2, B, tab, pp) && !can_forward_hit(1, 2, A, tab, pp));

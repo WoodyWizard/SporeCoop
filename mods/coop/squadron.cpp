@@ -2880,7 +2880,7 @@ static void host_relay(uint8_t from, net::Reader& r)
     net::Writer w;
     if (kind == u::K_STATE) {
         u::LeadState m;
-        if (!m.read(r) || !squadron_logic::can_forward_state(from, m.leader, {m.mode, m.world}, g_leads)) {
+        if (!m.read(r) || !squadron_logic::can_forward_state(from, m.leader, {m.mode, m.world}, g_leads, peers)) {
             g_lead_dropped++;
             return;
         }
