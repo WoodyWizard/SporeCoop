@@ -174,12 +174,14 @@ struct FleetDelivery {
     Place place;
     uint8_t leader;
 
-    bool snapshot(uint32_t now, Place here, FleetRole role, uint8_t current) const
+    bool matches(uint32_t now, Place here, FleetRole role, uint8_t current) const
     {
-        return epoch == now && (leader == kHostId ||
-               (role == FleetRole::Mirror && current == leader && here.world == place.world));
+        return epoch == now && place.valid() && place == here && role != FleetRole::None && leader == current;
     }
-    bool combat(uint32_t now, Place, FleetRole, uint8_t) const { return epoch == now; }
+    bool for_mirror(uint32_t now, Place here, FleetRole role, uint8_t current) const
+    {
+        return role == FleetRole::Mirror && matches(now, here, role, current);
+    }
 };
 
 // A game's role. `host_here`: the host is in this guest's place (squadron Ctx::with_host, the 0.7.16 rule: it always

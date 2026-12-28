@@ -2639,7 +2639,7 @@ static void flush_pending_guest_states(void*)
     uint32_t cur_epoch = spaceext::world_epoch();
     sync_role();
     for (auto& item : batch) {
-        if (!item.fleet.snapshot(cur_epoch, g_cur_place, g_role, g_leader))
+        if (!item.fleet.for_mirror(cur_epoch, g_cur_place, g_role, g_leader))
             continue;
         net::Reader body(item.body.data(), item.body.size());
         guest_state(body, item.fleet.leader != squadron_logic::kHostId);
@@ -2817,16 +2817,17 @@ static void flush_pending_combat_task(void*)
     if (!g_ok || !in_space() || !C.sess || !C.sess->connected() || !player_ufo() ||
         !squadron_logic::allow_space_fleet_sync(is_host(), own_world::space_other()))
         return;
+    sync_role(); // The K_LEADS table can change while the outside-frame callback is pending.
     uint32_t cur_ep = spaceext::world_epoch();
     if (leads_fleet()) {
         for (auto& h : hits) {
-            if (h.fleet.combat(cur_ep, g_cur_place, g_role, g_leader))
+            if (h.fleet.matches(cur_ep, g_cur_place, g_role, g_leader))
                 apply_hit(h.from, h.id, h.dmg, h.type, h.dir);
         }
     }
     if (is_guest()) {
         for (auto& d : dmgs) {
-            if (d.fleet.combat(cur_ep, g_cur_place, g_role, g_leader))
+            if (d.fleet.for_mirror(cur_ep, g_cur_place, g_role, g_leader))
                 apply_damage(d.fleet.leader, d.dmg, d.type, d.dir, d.att);
         }
     }
