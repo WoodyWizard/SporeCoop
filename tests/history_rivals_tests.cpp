@@ -256,6 +256,35 @@ static void test_codec_and_store_compat()
     CHECK(book.recs["s:0000000000000002"] == ext);
 }
 
+static void test_starting_path_picker()
+{
+    StartingPathPicker picker;
+    int sent = 0;
+    uint32_t picked[4] = {};
+    auto send = [&](const uint32_t* cards) {
+        ++sent;
+        std::memcpy(picked, cards, sizeof picked);
+        return true;
+    };
+    // The initial Change / Next click must never spend the one-time choice.
+    picker.click(kCell, 0, send);
+    CHECK(sent == 0 && picker.stage == kCell);
+    picker.click(kCreature, kCreatureMixed, send); // stale button
+    picker.click(kCell, kTribeFriendly, send);     // wrong card
+    CHECK(sent == 0);
+    picker.click(kCell, kCellHerbivore, send);
+    CHECK(sent == 1 && picked[kCell] == kCellHerbivore && picker.stage == -1);
+    picker.click(kCell, kCellCarnivore, send); // double click
+    CHECK(sent == 1);
+    picker.click(kSpace, 0, send);
+    CHECK(sent == 1 && picker.stage == kSpace);
+    picker.click(kSpace, kSpaceWanderer, send);
+    CHECK(sent == 2 && !picked[0] && !picked[1] && !picked[2] && !picked[3]);
+    picker.click(kSpace, 0, send);
+    picker.click(kSpace, kSpaceTrader, send);
+    CHECK(sent == 3 && picked[kCiv] == kCivEconomic && picked[kTribe] == kTribeIndustrious);
+}
+
 static void test_midgame_philosophy_presets()
 {
     printf("midgame_pick: all 10 philosophy presets, parsers, labels, and card cycler\n");
@@ -597,6 +626,7 @@ int main()
     test_specialty_mappings();
     test_record_tallies_and_update();
     test_codec_and_store_compat();
+    test_starting_path_picker();
     test_midgame_philosophy_presets();
     test_midgame_pick_rules_and_update();
     test_midgame_persistence_and_wire();

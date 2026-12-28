@@ -272,6 +272,32 @@ inline bool valid_card(int stage, uint32_t v)
             return true;
     return false;
 }
+// A zero UI choice opens the list. Only an explicit, valid selection may send a one-time pick.
+// Wanderer is represented by a nonzero Space card here, and by four zero cards on the wire.
+struct StartingPathPicker {
+    int stage = -1;
+
+    template <class Send>
+    void click(int target, uint32_t choice, Send send)
+    {
+        if (!choice) {
+            stage = target;
+            return;
+        }
+        if (stage != target || !valid_card(stage, choice))
+            return;
+        stage = -1;
+        if (target == kSpace) {
+            if (const auto* p = find_philosophy_by_card(choice))
+                send(p->cards);
+        } else {
+            uint32_t cards[4] = {};
+            cards[target] = choice;
+            send(cards);
+        }
+    }
+};
+
 // 0 (no card) or a card of the stage
 inline bool card_ok(int stage, uint32_t v) { return !v || valid_card(stage, v); }
 

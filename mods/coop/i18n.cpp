@@ -501,6 +501,7 @@ static const Entry kStrings[] = {
     {"Turn vs", "Против", "Ellene:", "Contra", "挑拨敌对"},
     {"Turn (30)", "Ссора (30)", "Uszít (30)", "Enemistar (30)", "挑拨 (30)"},
     {"Starting Specialty (before 2nd city): ", "Стартовая специализация (до 2-го города): ", "Kezdő szakirány (2. város előtt): ", "Especialidad inicial (antes de 2a ciudad): ", "初始专长 (第2座城市前): "},
+    {"Choose once. This cannot be undone.", "Выбор делается один раз. Отменить нельзя.", "Egyszer választhatsz. Nem vonható vissza.", "Elige una vez. No se puede deshacer.", "只能选择一次，无法撤销。"},
     {"Choose", "Выбрать", "Választás", "Elegir", "选择"},
     {"[x] My old cells as wild species", "[x] Мои старые клетки как дикие виды", "[x] Régi sejtjeim vad fajként", "[x] Mis células viejas como salvajes", "[x] 我的旧细胞作为野生种"},
     {"[ ] My old cells as wild species", "[ ] Мои старые клетки как дикие виды", "[ ] Régi sejtjeim vad fajként", "[ ] Mis células viejas como salvajes", "[ ] 我的旧细胞作为野生种"},
