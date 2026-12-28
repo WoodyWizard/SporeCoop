@@ -21,11 +21,16 @@
                  Back to Allies: the host's colony must keep its 4.5 and the guest's game get it. Before the fix the
                  guest's first check compared its 0.5 with the 3 from before Rivals and told the host it collected
                  them: the host's colony dropped to 0.5. SPORE_FIX_OFF=space.colony_spice_epoch fails.
+  --case reload_pickup (BUG-2128, fixture space) after an initial sync of identical colony spice, both games enter a
+                 fresh epoch (rejoin/reload) without changing any city amount; the guest immediately collects the home
+                 colony's spice on arrival. Both sides must converge to the reduced amount and stay there past the
+                 10 s periodic host sync. SPORE_FIX_OFF=space.colony_spice_reconcile fails.
 """
 import argparse
 import re
 import time
 
+import fixtures
 from harness import sp, waiter
 from twoinst import Checks, start
 
@@ -157,14 +162,53 @@ def case_rivals(host, guest, ck):
     ck(g and min(g) >= 4, f'the guest\'s game gets the host\'s values ({g})')
 
 
+def case_reload_pickup(host, guest, ck):
+    """BUG-2128: first spice pickup after reload on unchanged snapshot must converge on both sides."""
+    print('  host:', sp(host, 'colonyspice set', HOME, 4.0).strip(), flush=True)
+    ok = wait(lambda: spice_of(guest, HOME) and min(spice_of(guest, HOME)) > 3.5, 25, 1)
+    h0, g0 = spice_of(host, HOME), spice_of(guest, HOME)
+    print('  epoch 1 synced: host', h0, '| guest', g0, flush=True)
+    ck(ok and sum(h0) >= 5, f'epoch 1 synced colony spice ({h0} vs {g0})')
+
+    # Reload guest into a fresh Space world epoch while host amounts stay unchanged
+    planet = fixtures.planet_of('space')
+    print('  guest menu:', guest.call('coop.menu')['out'].strip(), flush=True)
+    ck(wait(lambda: 'GalaxyGameEntry' in guest.call('game.mode')['out'], 90), 'guest reached galaxy menu')
+    guest.call('wait.frames 120 60000')
+    print('  guest load:', guest.call(f'coop.load {" ".join(planet.split("/"))}')['out'].strip(), flush=True)
+    ck(wait(lambda: 'Space' in guest.call('game.mode')['out'], 180, 2), 'guest reloaded into Space')
+
+    # Immediately trigger a pickup on the home colony (guest leaves system and returns)
+    print('  guest leave system:', sp(guest, 'jumpto', HOME_STAR + 1), flush=True)
+    time.sleep(8)
+    print('  guest return to collect:', sp(guest, 'jump'), flush=True)
+    collected = wait(lambda: sum(spice_of(guest, HOME)) < sum(g0) - 3.0, 25, 1)
+    g1 = spice_of(guest, HOME)
+    print('  guest after pickup:', g1, '|', sp(guest, 'colonyspice').splitlines()[0], flush=True)
+    ck(collected, f'guest collected colony spice after reload ({sum(g0):.1f} -> {sum(g1):.1f})')
+
+    # Wait past the 10 s periodic host snapshot to confirm neither side reverts back to the pre-pickup total
+    time.sleep(12)
+    h2, g2 = spice_of(host, HOME), spice_of(guest, HOME)
+    print('  12 s later: host', h2, '| guest', g2, flush=True)
+    ck(sum(g2) <= sum(g1) + 1.5, f'BUG-2128: guest colony stays collected ({sum(g1):.1f} -> {sum(g2):.1f})')
+    ck(sum(h2) <= sum(g1) + 1.5, f'BUG-2128: host colony converged to collected level ({sum(h0):.1f} -> {sum(h2):.1f})')
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--case', choices=('away', 'mirror', 'cap', 'rivals'), required=True)
+    ap.add_argument('--case', choices=('away', 'mirror', 'cap', 'rivals', 'reload_pickup'), required=True)
     a = ap.parse_args()
     host, guest = start('space_empire' if a.case == 'cap' else 'space')
     ck = Checks()
     time.sleep(5)
-    {'away': case_away, 'mirror': case_mirror, 'cap': case_cap, 'rivals': case_rivals}[a.case](host, guest, ck)
+    {
+        'away': case_away,
+        'mirror': case_mirror,
+        'cap': case_cap,
+        'rivals': case_rivals,
+        'reload_pickup': case_reload_pickup,
+    }[a.case](host, guest, ck)
     sp(host, 'away 0')
     if 'rivals=1' in sp(host, 'rivalry'):
         sp(host, 'rivalry mode allies')

@@ -2543,6 +2543,238 @@ int main()
             restored.insert(b1.begin(), b1.end());
             CHECK(!spacelogic::kept_batch_has_unrestored(b1, restored));
         }
+
+        // BUG-2128 (C1): Reconcile first Space spice pickup after reload (and preserve BUG-1039)
+        {
+            using namespace spaceplanets_logic;
+            auto apply_host_taken = [](std::vector<ColonyView>& host_cols, const TakenMsg& t) {
+                for (auto& c : host_cols) {
+                    if (c.id != t.id || c.cities.size() != t.left.size())
+                        continue;
+                    for (size_t i = 0; i < t.left.size(); i++) {
+                        float cur = *c.cities[i];
+                        if (t.has_delta && i < t.delta.size() && t.delta[i] > kEps)
+                            *c.cities[i] = std::max(0.f, cur - t.delta[i]);
+                        else if (t.left[i] >= 0.f && t.left[i] < cur - kEps)
+                            *c.cities[i] = t.left[i];
+                    }
+                }
+            };
+            auto deliver_parts = [](GuestSpiceState& gs, uint32_t pol, const std::vector<SpicePart>& parts,
+                                    const std::vector<ColonyView>& gcols, double now, bool fix_on,
+                                    std::vector<TakenMsg>& taken_out) {
+                for (const auto& part : parts) {
+                    if (part.pol != pol)
+                        continue;
+                    std::unordered_map<uint32_t, std::vector<float>> hm;
+                    hm.reserve(part.colonies.size());
+                    for (const auto& [id, vals] : part.colonies) {
+                        auto& v = hm[id];
+                        v.insert(v.end(), vals.begin(), vals.end());
+                    }
+                    gs.apply_host_part(pol, hm, gcols, now, true, fix_on, taken_out);
+                }
+            };
+
+            // 1. Baseline FAIL vs C1 PASS: reload after 1s, 3 cities, 12 in first, collect 10 before first update
+            auto run_reload_case = [&](bool changed_neighbor, bool fix_on, bool delay_host_baseline,
+                                       float& guest_final, float& host_final, size_t& epoch2_parts, size_t& taken_sent) {
+                HostSpiceState hs;
+                GuestSpiceState gs;
+                float h_city[3] = {12.f, 3.f, 3.f};
+                float g_city[3] = {12.f, 3.f, 3.f};
+                std::vector<ColonyView> hcols = {{1u, {&h_city[0], &h_city[1], &h_city[2]}}};
+                std::vector<ColonyView> gcols = {{1u, {&g_city[0], &g_city[1], &g_city[2]}}};
+                std::vector<uint8_t> guests = {1u};
+                std::vector<SpicePart> bcast;
+                std::vector<std::pair<uint8_t, std::vector<SpicePart>>> uni;
+                std::vector<TakenMsg> pickups;
+
+                // Epoch 1 sync at t = 0
+                hs.tick(0.0, 1u, 1u, hcols, guests, fix_on, bcast, uni);
+                gs.fresh(1u, false, true);
+                deliver_parts(gs, 1u, bcast, gcols, 0.0, fix_on, pickups);
+                CHECK(gs.gc.size() == 1u && gs.gc[1u].synced);
+
+                // Reload into Epoch 2 at t = 1.0 s
+                gs.fresh(2u, false, true);
+                CHECK(gs.gc.empty());
+                if (changed_neighbor) {
+                    h_city[1] = 4.f;
+                    g_city[1] = 4.f;
+                }
+                if (delay_host_baseline) {
+                    // Guest runs first Space tick in epoch 2 (observes starting 12), then collects 10 BEFORE host baseline arrives
+                    gs.check_cols(1u, gcols, 1.0, true, fix_on, pickups);
+                    g_city[0] -= 10.f;
+                    gs.check_cols(1u, gcols, 1.1, true, fix_on, pickups);
+                }
+                hs.tick(1.0, 2u, 1u, hcols, guests, fix_on, bcast, uni);
+                epoch2_parts = bcast.size();
+                if (!delay_host_baseline) {
+                    deliver_parts(gs, 1u, bcast, gcols, 1.0, fix_on, pickups);
+                    g_city[0] -= 10.f;
+                } else {
+                    deliver_parts(gs, 1u, bcast, gcols, 1.2, fix_on, pickups);
+                }
+                taken_sent = pickups.size();
+                for (const auto& t : pickups) {
+                    apply_host_taken(hcols, t);
+                    hs.last_send = -100.0;
+                    hs.dirty = true;
+                }
+                pickups.clear();
+
+                // Simulate 9 seconds (540 frames) so periodic 10s host sync also runs
+                for (int f = 1; f <= 540; f++) {
+                    double t = 1.2 + f / 60.0;
+                    if (t - gs.last_check >= kCheckEvery) {
+                        gs.last_check = t;
+                        gs.check_cols(1u, gcols, t, true, fix_on, pickups);
+                    }
+                    for (const auto& tk : pickups) {
+                        taken_sent++;
+                        apply_host_taken(hcols, tk);
+                        hs.last_send = -100.0;
+                        hs.dirty = true;
+                    }
+                    pickups.clear();
+                    hs.tick(t, 2u, 1u, hcols, guests, fix_on, bcast, uni);
+                    deliver_parts(gs, 1u, bcast, gcols, t, fix_on, pickups);
+                    for (const auto& [peer, parts] : uni)
+                        deliver_parts(gs, 1u, parts, gcols, t, fix_on, pickups);
+                }
+                guest_final = g_city[0];
+                host_final = h_city[0];
+            };
+
+            float gf = 0.f, hf = 0.f;
+            size_t e2 = 0, sent = 0;
+            // Pre-fix baseline FAIL proof (fix_on=false): unchanged world reverts to 12, changed neighbor gets 2
+            run_reload_case(false, false, false, gf, hf, e2, sent);
+            CHECK(e2 == 0u && sent == 0u && std::fabs(gf - 12.f) < 0.01f && std::fabs(hf - 12.f) < 0.01f);
+            run_reload_case(true, false, false, gf, hf, e2, sent);
+            CHECK(e2 == 1u && sent == 1u && std::fabs(gf - 2.f) < 0.01f && std::fabs(hf - 2.f) < 0.01f);
+
+            // C1 fix PASS: unchanged world, changed neighbor, AND delayed host baseline all converge to 2 once!
+            run_reload_case(false, true, false, gf, hf, e2, sent);
+            CHECK(e2 == 1u && sent == 1u && std::fabs(gf - 2.f) < 0.01f && std::fabs(hf - 2.f) < 0.01f);
+            run_reload_case(true, true, false, gf, hf, e2, sent);
+            CHECK(e2 == 1u && sent == 1u && std::fabs(gf - 2.f) < 0.01f && std::fabs(hf - 2.f) < 0.01f);
+            run_reload_case(false, true, true, gf, hf, e2, sent);
+            CHECK(e2 == 1u && sent == 1u && std::fabs(gf - 2.f) < 0.01f && std::fabs(hf - 2.f) < 0.01f);
+
+            // 2. Joining / reloading guest on unchanged Host epoch gets complete unicast baseline
+            {
+                HostSpiceState hs;
+                float h_city[3] = {12.f, 3.f, 3.f};
+                std::vector<ColonyView> hcols = {{1u, {&h_city[0], &h_city[1], &h_city[2]}}};
+                std::vector<SpicePart> bcast;
+                std::vector<std::pair<uint8_t, std::vector<SpicePart>>> uni;
+                hs.tick(0.0, 1u, 1u, hcols, {1u}, true, bcast, uni);
+                CHECK(bcast.size() == 1u && uni.empty());
+                // Unchanged amounts, same guest -> nothing sent at t=0.5
+                hs.tick(0.5, 1u, 1u, hcols, {1u}, true, bcast, uni);
+                CHECK(bcast.empty() && uni.empty());
+                // Late joiner (peer 2) arrives at t=1.0 -> complete baseline unicast to peer 2 only!
+                hs.tick(1.0, 1u, 1u, hcols, {1u, 2u}, true, bcast, uni);
+                CHECK(bcast.empty() && uni.size() == 1u && uni[0].first == 2u && uni[0].second.size() == 1u);
+                // Guest 1 leaves Space (reloading) then returns to Space -> fresh baseline unicast to peer 1!
+                hs.tick(1.2, 1u, 1u, hcols, {2u}, true, bcast, uni);
+                CHECK(bcast.empty() && uni.empty());
+                hs.tick(1.4, 1u, 1u, hcols, {1u, 2u}, true, bcast, uni);
+                CHECK(bcast.empty() && uni.size() == 1u && uni[0].first == 1u && uni[0].second.size() == 1u);
+            }
+
+            // 3. Already-reflected pickup, repeated parts, out-of-order multipart, missing baseline, reconnect, second pickup
+            {
+                GuestSpiceState gs;
+                float c1[3] = {12.f, 3.f, 3.f};
+                float c2[3] = {5.f, 5.f, 5.f};
+                std::vector<ColonyView> gcols = {
+                    {1u, {&c1[0], &c1[1], &c1[2]}},
+                    {60u, {&c2[0], &c2[1], &c2[2]}},
+                };
+                std::vector<TakenMsg> taken;
+
+                // Already-reflected pickup: guest observes 12->2, host baseline already says 2 -> 0 K_SPICE_TAKEN!
+                gs.fresh(3u, false, true);
+                gs.check_cols(1u, gcols, 1.0, true, true, taken);
+                c1[0] = 2.f;
+                gs.check_cols(1u, gcols, 1.1, true, true, taken);
+                CHECK(taken.empty());
+                std::unordered_map<uint32_t, std::vector<float>> h_reflected = {{1u, {2.f, 3.f, 3.f}}};
+                gs.apply_host_part(1u, h_reflected, gcols, 1.2, true, true, taken);
+                CHECK(taken.empty() && std::fabs(c1[0] - 2.f) < 0.01f && gs.gc[1u].synced);
+
+                // Out-of-order multipart + repeated parts + second pickup:
+                c1[0] = 12.f; c2[0] = 5.f;
+                gs.fresh(4u, false, true);
+                gs.check_cols(1u, gcols, 2.0, true, true, taken);
+                c1[0] = 2.f; // local pickup of 10 on colony 1 before its part arrives
+                gs.check_cols(1u, gcols, 2.1, true, true, taken);
+                // Part 2 (colony 60) arrives FIRST -> updates colony 60 only, preserves colony 1 pre_taken!
+                std::unordered_map<uint32_t, std::vector<float>> part2 = {{60u, {7.f, 5.f, 5.f}}};
+                gs.apply_host_part(1u, part2, gcols, 2.2, true, true, taken);
+                CHECK(taken.empty() && std::fabs(c2[0] - 7.f) < 0.01f && !gs.gc[1u].synced &&
+                      std::fabs(gs.gc[1u].pre_taken[0] - 10.f) < 0.01f);
+                // Part 1 (colony 1) arrives with 12 -> reconciles to 2, sends 1 K_SPICE_TAKEN(delta=10)
+                std::unordered_map<uint32_t, std::vector<float>> part1 = {{1u, {12.f, 3.f, 3.f}}};
+                gs.apply_host_part(1u, part1, gcols, 2.3, true, true, taken);
+                CHECK(taken.size() == 1u && taken[0].id == 1u && std::fabs(taken[0].delta[0] - 10.f) < 0.01f &&
+                      std::fabs(c1[0] - 2.f) < 0.01f && gs.gc[1u].synced);
+                taken.clear();
+                // Repeated stale Part 1 (still saying 12) must NOT overwrite 2 or double-charge!
+                gs.apply_host_part(1u, part1, gcols, 2.5, true, true, taken);
+                CHECK(taken.empty() && std::fabs(c1[0] - 2.f) < 0.01f);
+                // Second pickup after reconciliation (2 -> 0): emits delta=2!
+                c1[0] = 0.f;
+                gs.check_cols(1u, gcols, 3.0, true, true, taken);
+                CHECK(taken.size() == 1u && taken[0].id == 1u && std::fabs(taken[0].delta[0] - 2.f) < 0.01f);
+                taken.clear();
+
+                // Missing baseline (host away): guest keeps 2 locally; when baseline finally arrives at t=20s, reconciles cleanly!
+                c1[0] = 12.f;
+                gs.fresh(5u, false, true);
+                gs.check_cols(1u, gcols, 4.0, true, true, taken);
+                c1[0] = 2.f;
+                gs.check_cols(1u, gcols, 4.5, true, true, taken);
+                CHECK(taken.empty() && std::fabs(c1[0] - 2.f) < 0.01f);
+                gs.apply_host_part(1u, part1, gcols, 20.0, true, true, taken);
+                CHECK(taken.size() == 1u && std::fabs(taken[0].delta[0] - 10.f) < 0.01f &&
+                      std::fabs(c1[0] - 2.f) < 0.01f);
+                taken.clear();
+
+                // Reconnect without double-charging: session reset clears gc, reconnect starts at 2, host sends 2 -> 0 taken
+                gs.reset();
+                gs.fresh(5u, false, true);
+                gs.check_cols(1u, gcols, 25.0, true, true, taken);
+                gs.apply_host_part(1u, h_reflected, gcols, 25.1, true, true, taken);
+                CHECK(taken.empty() && std::fabs(c1[0] - 2.f) < 0.01f);
+            }
+
+            // 4. BUG-1039 preservation: Rivals -> Allies never subtracts prior-world cached 3.0 against new 0.5!
+            {
+                GuestSpiceState gs;
+                float c1[3] = {3.f, 3.f, 3.f};
+                std::vector<ColonyView> gcols = {{1u, {&c1[0], &c1[1], &c1[2]}}};
+                std::vector<TakenMsg> taken;
+                gs.fresh(1u, false, true);
+                std::unordered_map<uint32_t, std::vector<float>> h3 = {{1u, {3.f, 3.f, 3.f}}};
+                gs.apply_host_part(1u, h3, gcols, 0.0, true, true, taken);
+                // Switch to Rivals: clears gc
+                gs.fresh(1u, true, true);
+                CHECK(gs.gc.empty());
+                c1[0] = c1[1] = c1[2] = 0.5f;
+                // Switch back to Allies: first tick seeds 0.5, host sends 4.5 -> 0 taken, guest becomes 4.5!
+                gs.fresh(1u, false, true);
+                gs.check_cols(1u, gcols, 5.0, true, true, taken);
+                CHECK(taken.empty());
+                std::unordered_map<uint32_t, std::vector<float>> h45 = {{1u, {4.5f, 4.5f, 4.5f}}};
+                gs.apply_host_part(1u, h45, gcols, 5.5, true, true, taken);
+                CHECK(taken.empty() && std::fabs(c1[0] - 4.5f) < 0.01f && std::fabs(c1[1] - 4.5f) < 0.01f);
+            }
+        }
     }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;

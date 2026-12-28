@@ -10,6 +10,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "host_world.h"
@@ -1719,3 +1720,370 @@ struct GuestWalletWorldPolicy {
 };
 
 } // namespace spacerivals
+
+// Portable Space shared-colony spice synchronization logic (BUG-0537, BUG-1039, BUG-1682, BUG-2128).
+namespace spaceplanets_logic {
+
+constexpr size_t kMaxColonies = 48;
+constexpr size_t kMaxCities = 16;
+constexpr double kSendEvery = 10.0;
+constexpr double kHostScanEvery = 0.1;
+constexpr double kCheckEvery = 0.5;
+constexpr double kPendingHold = 4.0;
+constexpr float kEps = 0.01f;
+constexpr float kPickupThreshold = 0.5f;
+
+struct ColonyView {
+    uint32_t id = 0;            // PlanetID (record +0x184)
+    std::vector<float*> cities; // stored spice pointers (this frame only; never cached across frames)
+};
+
+struct SpicePart {
+    uint32_t pol = 0;
+    std::vector<std::pair<uint32_t, std::vector<float>>> colonies;
+};
+
+struct TakenMsg {
+    uint32_t pol = 0;
+    uint32_t id = 0;
+    std::vector<float> left;
+    bool has_delta = false;
+    std::vector<float> delta;
+};
+
+struct HostSpiceState {
+    std::map<uint32_t, std::vector<float>> sent; // PlanetID -> last sent amounts
+    std::set<uint8_t> baseline_peers;            // Space guest IDs that received a complete baseline in this epoch
+    double last_send = -100.0;
+    double last_scan = -100.0;
+    bool dirty = true;
+    uint32_t scan_epoch = 0;
+    bool was_rivals = false;
+
+    void reset()
+    {
+        sent.clear();
+        baseline_peers.clear();
+        last_send = -100.0;
+        last_scan = -100.0;
+        dirty = true;
+        scan_epoch = 0;
+        was_rivals = false;
+    }
+
+    void on_peer_leave(uint8_t id) { baseline_peers.erase(id); }
+
+    void note_rivals()
+    {
+        if (!was_rivals) {
+            was_rivals = true;
+            sent.clear();
+            baseline_peers.clear();
+            last_send = -100.0;
+            dirty = true;
+        }
+    }
+
+    void tick(double now, uint32_t wep, uint32_t pol, const std::vector<ColonyView>& cols,
+              const std::vector<uint8_t>& active_guests, bool epoch_baseline_fix,
+              std::vector<SpicePart>& bcast_out,
+              std::vector<std::pair<uint8_t, std::vector<SpicePart>>>& unicast_out)
+    {
+        bcast_out.clear();
+        unicast_out.clear();
+        bool force_baseline = false;
+        if (was_rivals) {
+            was_rivals = false;
+            dirty = true;
+            if (epoch_baseline_fix) {
+                sent.clear();
+                baseline_peers.clear();
+                last_send = -100.0;
+                force_baseline = true;
+            }
+        }
+        bool epoch_changed = (wep != scan_epoch);
+        if (epoch_changed) {
+            scan_epoch = wep;
+            dirty = true;
+            if (epoch_baseline_fix) {
+                sent.clear();
+                baseline_peers.clear();
+                last_send = -100.0;
+                force_baseline = true;
+            }
+        }
+        std::vector<uint8_t> new_peers;
+        if (epoch_baseline_fix) {
+            for (auto it = baseline_peers.begin(); it != baseline_peers.end();) {
+                if (std::find(active_guests.begin(), active_guests.end(), *it) == active_guests.end())
+                    it = baseline_peers.erase(it);
+                else
+                    ++it;
+            }
+            for (uint8_t pid : active_guests) {
+                if (pid != 0 && !baseline_peers.count(pid))
+                    new_peers.push_back(pid);
+            }
+        }
+        if (!dirty && new_peers.empty() && now - last_scan < kHostScanEvery && now - last_send < kSendEvery)
+            return;
+        last_scan = now;
+        dirty = false;
+
+        bool changed = false;
+        std::map<uint32_t, std::vector<float>> now_v;
+        for (const auto& c : cols) {
+            auto& v = now_v[c.id];
+            v.reserve(c.cities.size());
+            for (float* p : c.cities)
+                v.push_back(std::isfinite(*p) ? *p : 0.f);
+            auto s = sent.find(c.id);
+            if (s == sent.end() || s->second.size() != v.size())
+                changed = true;
+            else
+                for (size_t i = 0; i < v.size(); i++)
+                    if (std::fabs(v[i] - s->second[i]) > kEps)
+                        changed = true;
+        }
+        if (epoch_baseline_fix && now_v.size() != sent.size())
+            changed = true;
+
+        bool need_bcast = changed || (now - last_send >= kSendEvery) || force_baseline;
+        if (!need_bcast && new_peers.empty())
+            return;
+
+        auto pack_parts = [&](const std::map<uint32_t, std::vector<float>>& src, std::vector<SpicePart>& dst) {
+            auto it = src.begin();
+            size_t rem = src.size();
+            do {
+                SpicePart part;
+                part.pol = pol;
+                size_t n = std::min<size_t>(kMaxColonies, rem);
+                part.colonies.reserve(n);
+                for (size_t k = 0; k < n; k++, ++it)
+                    part.colonies.push_back({it->first, it->second});
+                rem -= n;
+                dst.push_back(std::move(part));
+            } while (it != src.end());
+        };
+
+        if (need_bcast) {
+            last_send = now;
+            pack_parts(now_v, bcast_out);
+            sent = std::move(now_v);
+            if (epoch_baseline_fix) {
+                baseline_peers.clear();
+                for (uint8_t pid : active_guests)
+                    if (pid != 0)
+                        baseline_peers.insert(pid);
+            }
+        } else {
+            std::vector<SpicePart> base;
+            pack_parts(now_v, base);
+            for (uint8_t pid : new_peers) {
+                unicast_out.push_back({pid, base});
+                baseline_peers.insert(pid);
+            }
+        }
+    }
+};
+
+struct GuestColonyState {
+    bool synced = false;          // true once a host baseline arrived for this colony in this epoch
+    std::vector<float> last;      // last observed city values in THIS epoch
+    std::vector<float> pre_taken; // locally observed deductions before first host baseline for this colony
+    double pending_until = 0.0;   // a collection was sent: only lower host values are written until then
+};
+
+struct GuestSpiceState {
+    std::map<uint32_t, GuestColonyState> gc;
+    uint32_t gc_epoch = 0;
+    double last_check = -100.0;
+    bool seeded_epoch = false;
+    uint32_t gc_dropped = 0;
+    uint32_t written = 0;
+
+    void reset()
+    {
+        gc.clear();
+        gc_epoch = 0;
+        last_check = -100.0;
+        seeded_epoch = false;
+    }
+
+    // BUG-1039: drop prior-world / Rivals cached values so they are never subtracted as local pickups.
+    void fresh(uint32_t wep, bool rivals_mode, bool epoch_fix)
+    {
+        if (!epoch_fix)
+            return;
+        if (rivals_mode || wep != gc_epoch) {
+            if (!gc.empty())
+                gc_dropped++;
+            gc.clear();
+            gc_epoch = rivals_mode ? 0 : wep;
+            seeded_epoch = false;
+            last_check = -100.0;
+        }
+    }
+
+    void check_cols(uint32_t pol, const std::vector<ColonyView>& cols, double now, bool delta_fix,
+                    bool reconcile_pre_baseline, std::vector<TakenMsg>& out_taken)
+    {
+        seeded_epoch = true;
+        for (const auto& c : cols) {
+            auto it = gc.find(c.id);
+            if (it == gc.end()) {
+                if (!reconcile_pre_baseline)
+                    continue;
+                GuestColonyState& g = gc[c.id];
+                g.synced = false;
+                g.last.reserve(c.cities.size());
+                g.pre_taken.assign(c.cities.size(), 0.f);
+                for (float* p : c.cities)
+                    g.last.push_back(std::isfinite(*p) ? *p : 0.f);
+                continue;
+            }
+            GuestColonyState& g = it->second;
+            if (!g.synced) {
+                if (!reconcile_pre_baseline)
+                    continue;
+                if (g.last.size() != c.cities.size()) {
+                    g.last.resize(c.cities.size(), 0.f);
+                    g.pre_taken.resize(c.cities.size(), 0.f);
+                    for (size_t i = 0; i < c.cities.size(); i++)
+                        g.last[i] = std::isfinite(*c.cities[i]) ? *c.cities[i] : 0.f;
+                    continue;
+                }
+                if (g.pre_taken.size() != c.cities.size())
+                    g.pre_taken.assign(c.cities.size(), 0.f);
+                for (size_t i = 0; i < c.cities.size(); i++) {
+                    float cur = std::isfinite(*c.cities[i]) ? *c.cities[i] : 0.f;
+                    if (std::isfinite(g.last[i]) && cur < g.last[i] - kPickupThreshold)
+                        g.pre_taken[i] += (g.last[i] - cur);
+                    g.last[i] = cur;
+                }
+                continue;
+            }
+            if (g.last.size() != c.cities.size())
+                continue;
+            bool took = false;
+            std::vector<float> v;
+            v.reserve(c.cities.size());
+            std::vector<float> deltas;
+            deltas.reserve(c.cities.size());
+            for (size_t i = 0; i < c.cities.size(); i++) {
+                float cur = *c.cities[i];
+                v.push_back(cur);
+                float d = (std::isfinite(cur) && std::isfinite(g.last[i]) && cur < g.last[i] - kPickupThreshold)
+                              ? (g.last[i] - cur)
+                              : 0.f;
+                deltas.push_back(d);
+                if (d > 0.f)
+                    took = true;
+            }
+            if (took) {
+                TakenMsg m;
+                m.pol = pol;
+                m.id = c.id;
+                m.left = v;
+                if (delta_fix) {
+                    m.has_delta = true;
+                    m.delta = std::move(deltas);
+                }
+                out_taken.push_back(std::move(m));
+                g.pending_until = now + kPendingHold;
+            }
+            g.last = std::move(v);
+        }
+    }
+
+    void apply_host_part(uint32_t pol, const std::unordered_map<uint32_t, std::vector<float>>& host_vals,
+                         const std::vector<ColonyView>& cols, double now, bool delta_fix,
+                         bool reconcile_pre_baseline, std::vector<TakenMsg>& out_taken)
+    {
+        last_check = now;
+        check_cols(pol, cols, now, delta_fix, reconcile_pre_baseline, out_taken);
+        for (const auto& c : cols) {
+            auto h = host_vals.find(c.id);
+            if (h == host_vals.end() || h->second.size() != c.cities.size())
+                continue;
+            GuestColonyState& g = gc[c.id];
+            bool first_baseline = !g.synced;
+            bool hold = now < g.pending_until;
+            g.last.resize(c.cities.size());
+
+            bool took_reconcile = false;
+            std::vector<float> rec_left;
+            std::vector<float> rec_deltas;
+            if (first_baseline && reconcile_pre_baseline && g.pre_taken.size() == c.cities.size()) {
+                rec_left.resize(c.cities.size(), 0.f);
+                rec_deltas.resize(c.cities.size(), 0.f);
+            }
+
+            for (size_t i = 0; i < c.cities.size(); i++) {
+                float hv = h->second[i];
+                float cur = std::isfinite(*c.cities[i]) ? *c.cities[i] : 0.f;
+                if (!std::isfinite(hv) || hv < 0.f || hv > 1e6f) {
+                    g.last[i] = cur;
+                    if (!rec_left.empty())
+                        rec_left[i] = cur;
+                    continue;
+                }
+                if (first_baseline && reconcile_pre_baseline && i < g.pre_taken.size() && g.pre_taken[i] > kEps) {
+                    // Reconcile pre-baseline local pickup against first host baseline without double-charging
+                    // already-reflected pickups (gap == 0 when hv <= cur).
+                    float gap = std::max(0.f, hv - cur);
+                    float send_d = std::min(g.pre_taken[i], gap);
+                    float target = std::max(0.f, hv - send_d);
+                    if (std::fabs(cur - target) > kEps) {
+                        *c.cities[i] = target;
+                        written++;
+                    }
+                    g.last[i] = *c.cities[i];
+                    rec_left[i] = *c.cities[i];
+                    if (send_d > kEps) {
+                        rec_deltas[i] = send_d;
+                        took_reconcile = true;
+                    }
+                } else {
+                    if (std::fabs(cur - hv) > kEps && (!hold || hv < cur)) {
+                        *c.cities[i] = hv;
+                        written++;
+                    }
+                    g.last[i] = *c.cities[i];
+                    if (!rec_left.empty())
+                        rec_left[i] = *c.cities[i];
+                }
+            }
+            g.synced = true;
+            g.pre_taken.clear();
+            if (took_reconcile) {
+                TakenMsg m;
+                m.pol = pol;
+                m.id = c.id;
+                m.left = std::move(rec_left);
+                if (delta_fix) {
+                    m.has_delta = true;
+                    m.delta = std::move(rec_deltas);
+                }
+                out_taken.push_back(std::move(m));
+                g.pending_until = now + kPendingHold;
+            }
+        }
+    }
+
+    // Update guest tracking after applying another guest's K_SPICE_TAKEN (BUG-1682).
+    // Preserves synced/pre_taken so a peer's deduction is never treated as our own pre-baseline pickup.
+    void note_remote_taken(uint32_t id, const std::vector<float*>& cities)
+    {
+        GuestColonyState& g = gc[id];
+        g.last.resize(cities.size());
+        if (!g.synced && g.pre_taken.size() != cities.size())
+            g.pre_taken.assign(cities.size(), 0.f);
+        for (size_t i = 0; i < cities.size(); i++)
+            g.last[i] = std::isfinite(*cities[i]) ? *cities[i] : 0.f;
+    }
+};
+
+} // namespace spaceplanets_logic
