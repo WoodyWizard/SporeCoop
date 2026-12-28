@@ -51,6 +51,48 @@ bool game::alive(const game::LiveRef& r)
     return r.p && r.p == local_npc.p && r.serial == local_npc.serial && r.noun == local_npc.noun;
 }
 
+static void test_field_dispatch()
+{
+    using Task = void (*)(void*);
+    static fields::PendingWrites writes;
+    static std::vector<std::pair<Task, void*>> tasks;
+    static std::vector<uint32_t> applied;
+    static uint32_t stage = 7;
+    int slot;
+    local_npc = {&slot, 98, 0x18EB45Eu};
+    auto request = [](uint32_t key) {
+        writes.request(key, local_npc, stage, [](Task f, void* p) { tasks.emplace_back(f, p); },
+                       [](void* p) {
+                           writes.drain(p, stage, [](uint32_t key, const game::LiveRef&) { applied.push_back(key); });
+                       });
+    };
+    auto drain = [] {
+        for (auto [f, p] : std::exchange(tasks, {}))
+            f(p);
+    };
+    request(3);
+    request(2);
+    request(2);
+    CHECK(applied.empty() && tasks.size() == 1);
+    drain();
+    CHECK((applied == std::vector<uint32_t>{2, 3}));
+    applied.clear();
+    request(4);
+    ++local_npc.serial;
+    drain();
+    CHECK(applied.empty());
+    request(5);
+    ++stage;
+    drain();
+    CHECK(applied.empty());
+    request(6);
+    writes.clear();
+    request(7);
+    drain();
+    CHECK((applied == std::vector<uint32_t>{7}));
+    local_npc = {};
+}
+
 static void test_field_original()
 {
     int slot;
@@ -1432,6 +1474,7 @@ int main(int argc, char** argv)
     test_drive();
     test_pull_per_second();
     test_npc_removals();
+    test_field_dispatch();
     test_field_original();
     test_field_mirror();
     test_destroy_pump();
