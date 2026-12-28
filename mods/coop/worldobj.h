@@ -93,6 +93,22 @@ using ToolLayoutSyncFn = bool (*)(void* tool, const net::Vec3& pos);
 void set_tool_layout_sync_fn(ToolLayoutSyncFn fn);
 #endif
 
+// MSG_FIELDS carries only the low half of a host serial. The host walks the object list
+// and the guest walks a sorted map, so their first match need not be the same object.
+template <typename Binding>
+void* bound_field(const std::map<uint32_t, Binding>& binds, uint16_t id, uint32_t noun)
+{
+    const Binding* match = nullptr;
+    for (const auto& [hid, b] : binds) {
+        if (uint16_t(hid) != id)
+            continue;
+        if (match)
+            return nullptr;
+        match = &b;
+    }
+    return match ? game::live({match->p, match->serial, noun}) : nullptr;
+}
+
 // MSG_WOBJ snapshot payload after the kind byte. The kind specifies the optional fields.
 struct Snap {
     net::Vec3 c{};

@@ -29,6 +29,33 @@ static int g_fail = 0;
 
 using namespace civlogic;
 
+static game::LiveRef current;
+bool game::alive(const game::LiveRef& r)
+{
+    return r.p && r.p == current.p && r.serial == current.serial && r.noun == current.noun;
+}
+
+static void test_bound_field()
+{
+    constexpr uint32_t citizen = 0x018EB4B7, vehicle = 0x018C6DE8;
+    int slot;
+    current = {&slot, 42, citizen};
+    std::map<uint32_t, game::LiveRef> binds{{0x10005, current}};
+    auto lookup = [&](uint16_t id, uint32_t noun) {
+        return wobj::bound_field(binds, id, noun);
+    };
+    CHECK(lookup(5, citizen) == &slot);
+    CHECK(lookup(6, citizen) == nullptr);
+    CHECK(lookup(5, vehicle) == nullptr);
+    current = {}; // DestroyInstance after the first lookup in this frame
+    CHECK(lookup(5, citizen) == nullptr);
+    current = {&slot, 43, citizen};
+    CHECK(lookup(5, citizen) == nullptr);
+    current = binds.begin()->second;
+    binds.emplace(0x20005, game::LiveRef{&slot, 44, citizen});
+    CHECK(lookup(5, citizen) == nullptr); // two host serials share the wire id
+}
+
 static void test_world_snapshots()
 {
     wobj::Snap last;
@@ -794,6 +821,7 @@ static void test_space_planner_sync()
 
 int main()
 {
+    test_bound_field();
     test_world_snapshots();
     test_money();
     test_audit_v1();

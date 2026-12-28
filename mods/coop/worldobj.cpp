@@ -3297,68 +3297,19 @@ static int c_wobj(void*, int argc, const char* const* argv, SkOut* out)
 // ---------------------------------------------------------------- fields kind civ_citizen (BUG-0475's Civ half)
 // The fields engine's ids are u16: a citizen's id is the low half of the host's object serial (a second
 // citizen with the same low half is left out on the host: rare, 1 in ~65000 per pair)
-static int citizen_kind() { return kind_of_name("citizen"); }
 static const fields::Field kCitizenFields[] = {fields::kScale};
-static void citizen_each(void (*cb)(uint16_t, void*, void*), void* u)
-{
-    Items all;
-    citizen_collect(all);
-    std::set<uint16_t> seen;
-    for (auto& it : all)
-        if (seen.insert((uint16_t)(it.id & 0xFFFF)).second)
-            cb((uint16_t)(it.id & 0xFFFF), it.p, u);
-}
-// guest: the bound copy of the host's citizen `id`, only when it is still a live citizen of this frame's list
-static uint64_t g_cit_live_frame = ~0ull;
-static std::set<void*> g_cit_live;
-static void* citizen_mirror(uint16_t id)
-{
-    int k = citizen_kind();
-    if (k < 0 || !kind_on(g_kinds[k]))
-        return nullptr;
-    for (auto& [hid, b] : g_g[k].binds) {
-        if ((uint16_t)(hid & 0xFFFF) != id)
-            continue;
-        if (H->frame_index() != g_cit_live_frame) {
-            g_cit_live_frame = H->frame_index();
-            g_cit_live.clear();
-            Items all;
-            citizen_collect(all);
-            for (auto& it : all)
-                g_cit_live.insert(it.p);
-        }
-        return g_cit_live.count(b.p) && game::object_serial(b.p) == b.serial ? b.p : nullptr;
-    }
-    return nullptr;
-}
-
-// ---------------------------------------------------------------- fields kinds space_citizen / space_vehicle (BUG-0490)
-// The same shape as civ_citizen: ids are the low half of the host's serial, the guest's mirror is its bound copy.
 static bool g_space_scale_fix = true;
 COOP_FIX("space.planet_scale", "BUG-0490", g_space_scale_fix, "space: a guest's bound colony citizen or vehicle gets the host's size");
-struct LiveSet {
-    uint64_t frame = ~0ull;
-    std::set<void*> live;
-};
-static void* bound_mirror(const char* kind, uint16_t id, LiveSet& ls)
+
+static void* bound_mirror(const char* kind, uint16_t id, uint32_t noun)
 {
     int k = kind_of_name(kind);
     if (k < 0 || !kind_on(g_kinds[k]))
         return nullptr;
-    for (auto& [hid, b] : g_g[k].binds) {
-        if ((uint16_t)(hid & 0xFFFF) != id)
-            continue;
-        if (H->frame_index() != ls.frame) {
-            ls.frame = H->frame_index();
-            ls.live.clear();
-            Items all;
-            g_kinds[k].collect(all);
-            for (auto& it : all)
-                ls.live.insert(it.p);
-        }
-        return ls.live.count(b.p) && game::object_serial(b.p) == b.serial ? b.p : nullptr;
-    }
-    return nullptr;
+    // Match collect_noun's eligibility without retaining a second cache past DestroyInstance.
+    void* obj = bound_field(g_g[k].binds, id, noun);
+    net::Vec3 pos;
+    return obj && (noun != kVehicleNoun || veh_take(obj)) && game::object_position(obj, pos) ? obj : nullptr;
 }
 static void each_of(void (*collect)(Items&), void (*cb)(uint16_t, void*, void*), void* u)
 {
@@ -3369,11 +3320,11 @@ static void each_of(void (*collect)(Items&), void (*cb)(uint16_t, void*, void*),
         if (seen.insert((uint16_t)(it.id & 0xFFFF)).second)
             cb((uint16_t)(it.id & 0xFFFF), it.p, u);
 }
-static LiveSet g_sc_live, g_sv_live;
-static void space_citizen_each(void (*cb)(uint16_t, void*, void*), void* u) { each_of(citizen_collect, cb, u); }
+static void citizen_each(void (*cb)(uint16_t, void*, void*), void* u) { each_of(citizen_collect, cb, u); }
 static void space_vehicle_each(void (*cb)(uint16_t, void*, void*), void* u) { each_of(space_vehicle_collect, cb, u); }
-static void* space_citizen_mirror(uint16_t id) { return bound_mirror("space_citizen", id, g_sc_live); }
-static void* space_vehicle_mirror(uint16_t id) { return bound_mirror("space_vehicle", id, g_sv_live); }
+static void* citizen_mirror(uint16_t id) { return bound_mirror("citizen", id, kCitizenNoun); }
+static void* space_citizen_mirror(uint16_t id) { return bound_mirror("space_citizen", id, kCitizenNoun); }
+static void* space_vehicle_mirror(uint16_t id) { return bound_mirror("space_vehicle", id, kVehicleNoun); }
 static bool space_planet_active() { return stage_bit() == kStSpace; }
 
 void init(const SkHost* host, SkMod* mod, const Ctx& ctx)
@@ -3409,7 +3360,7 @@ void init(const SkHost* host, SkMod* mod, const Ctx& ctx)
         }
     fields::add_kind({fields::K_CIV_CITIZEN, "civ_citizen", nullptr, kCitizenFields, 1, citizen_each, citizen_mirror,
                       [] { return game::mode_id() == modes::kCiv; }});
-    fields::add_kind({fields::K_SPACE_CITIZEN, "space_citizen", &g_space_scale_fix, kCitizenFields, 1, space_citizen_each,
+    fields::add_kind({fields::K_SPACE_CITIZEN, "space_citizen", &g_space_scale_fix, kCitizenFields, 1, citizen_each,
                       space_citizen_mirror, space_planet_active});
     fields::add_kind({fields::K_SPACE_VEHICLE, "space_vehicle", &g_space_scale_fix, kCitizenFields, 1, space_vehicle_each,
                       space_vehicle_mirror, space_planet_active});
