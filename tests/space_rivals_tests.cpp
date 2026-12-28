@@ -8,7 +8,9 @@
 
 #include "space_adv_dbpf_logic.h"
 #include "space_allies.h"
+#include "space_dispatch_logic.h"
 #include "space_rivals_logic.h"
+#include "wire/space_core.h"
 
 static int g_pass = 0, g_fail = 0;
 
@@ -1605,6 +1607,289 @@ static void test_pass4_sga13_sga14_adventure_dbpf()
     }
 }
 
+static void test_stage_e3_space_dispatch_characterization()
+{
+    printf("space_rivals: Stage E3 Space message dispatch characterization (host, guest, wrong sender/world, dup, trunc, ext)\n");
+    using namespace spacedispatch;
+
+    // 1. Truncated headers (< 2 bytes): rejected before origin check, zero relay, zero dispatch
+    {
+        uint8_t one_byte[1] = {1u};
+        auto d0 = decide_envelope(true, 0u, 1u, nullptr, 0u, true, false);
+        auto d1 = decide_envelope(true, 0u, 1u, one_byte, 1u, true, false);
+        CHECK(!d0.valid_header && !d0.should_dispatch() && d0.relay == RelayMode::None,
+              "E3: empty MSG_SPACE rejected cleanly");
+        CHECK(!d1.valid_header && !d1.should_dispatch() && d1.relay == RelayMode::None,
+              "E3: 1-byte MSG_SPACE rejected cleanly");
+    }
+
+    // 2. Host & Guest normal dispatch across every core spacecoop kind + relay mode matrix
+    {
+        struct Case {
+            uint8_t kind;
+            DispatchFamily fam;
+        };
+        const Case core_cases[] = {
+            {1u, DispatchFamily::EventsMissions},  {2u, DispatchFamily::EventsMissions},
+            {3u, DispatchFamily::EventsMissions},  {95u, DispatchFamily::EventsMissions},
+            {96u, DispatchFamily::EventsMissions}, {4u, DispatchFamily::World},
+            {7u, DispatchFamily::World},           {8u, DispatchFamily::World},
+            {9u, DispatchFamily::World},           {97u, DispatchFamily::World},
+            {98u, DispatchFamily::World},          {101u, DispatchFamily::World},
+            {99u, DispatchFamily::CombatTools},    {100u, DispatchFamily::CombatTools},
+            {5u, DispatchFamily::Gift},            {6u, DispatchFamily::Gift},
+            {102u, DispatchFamily::Escort},
+        };
+        for (const auto& tc : core_cases) {
+            uint8_t pkt_from_g1[16] = {tc.kind, 1u, 1u, 0u, 0u, 0u, 0u, 0u};
+            auto dh = decide_envelope(true, 0u, 1u, pkt_from_g1, sizeof pkt_from_g1, true, false);
+            CHECK(dh.valid_header && dh.origin_ok && dh.should_dispatch() && dh.family == tc.fam &&
+                      dh.relay == RelayMode::BroadcastReliable,
+                  "E3: host accepts and reliably broadcasts core kind from guest 1");
+
+            uint8_t pkt_from_host[16] = {tc.kind, 0u, 1u, 0u, 0u, 0u, 0u, 0u};
+            auto dg = decide_envelope(false, 1u, 0u, pkt_from_host, sizeof pkt_from_host, true, false);
+            CHECK(dg.valid_header && dg.origin_ok && dg.should_dispatch() && dg.family == tc.fam &&
+                      dg.relay == RelayMode::None,
+                  "E3: guest accepts core kind from host without relaying");
+
+            // Relayed from guest 2 to guest 1 via host (from=0, origin=2)
+            uint8_t pkt_relayed[16] = {tc.kind, 2u, 1u, 0u, 0u, 0u, 0u, 0u};
+            auto dr = decide_envelope(false, 1u, 0u, pkt_relayed, sizeof pkt_relayed, true, false);
+            CHECK(dr.should_dispatch() && dr.family == tc.fam && dr.relay == RelayMode::None,
+                  "E3: guest accepts relayed core kind from peer 2");
+
+            // Self-echo dropped on guest (from=0, origin=my_id)
+            auto ds = decide_envelope(false, 2u, 0u, pkt_relayed, sizeof pkt_relayed, true, false);
+            CHECK(ds.origin_ok && ds.drop_self && !ds.should_dispatch(),
+                  "E3: guest drops self-echoed packet");
+        }
+    }
+
+    // 3. Relay specialization: unreliable ephemeral FX/escort poses vs reliable escort clear/hit vs unicast DBPF
+    {
+        uint8_t wc_fx[8] = {99u, 1u, 4u, 0u, 0u, 0u, 0u, 0u}; // WC_PLAYER_FX
+        auto d_fx = decide_envelope(true, 0u, 1u, wc_fx, sizeof wc_fx, true, false);
+        CHECK(d_fx.relay == RelayMode::UnreliableAll && d_fx.family == DispatchFamily::CombatTools,
+              "E3: WC_PLAYER_FX relays unreliably");
+
+        uint8_t wc_dmg[8] = {99u, 1u, 1u, 0u, 0u, 0u, 0u, 0u}; // WC_DAMAGE
+        auto d_dmg = decide_envelope(true, 0u, 1u, wc_dmg, sizeof wc_dmg, true, false);
+        CHECK(d_dmg.relay == RelayMode::BroadcastReliable && d_dmg.family == DispatchFamily::CombatTools,
+              "E3: WC_DAMAGE relays reliably");
+
+        uint8_t esc_pose[10] = {102u, 1u, 0u, 0u, 0u, 0u, 3u, 0u, 0u, 0u}; // count=3 (1..8)
+        auto d_ep = decide_envelope(true, 0u, 1u, esc_pose, sizeof esc_pose, true, false);
+        CHECK(d_ep.relay == RelayMode::UnreliableAll && d_ep.family == DispatchFamily::Escort,
+              "E3: non-empty K_ESCORT_STATE poses (1..8) relay unreliably");
+
+        uint8_t esc_clear[10] = {102u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u}; // count=0
+        auto d_ec = decide_envelope(true, 0u, 1u, esc_clear, sizeof esc_clear, true, false);
+        CHECK(d_ec.relay == RelayMode::BroadcastReliable, "E3: K_ESCORT_STATE clear (0) relays reliably");
+
+        uint8_t esc_hit[10] = {102u, 1u, 0u, 0u, 0u, 0u, 0xFFu, 0u, 0u, 0u}; // hit sub-packet
+        auto d_eh = decide_envelope(true, 0u, 1u, esc_hit, sizeof esc_hit, true, false);
+        CHECK(d_eh.relay == RelayMode::BroadcastReliable, "E3: K_ESCORT_STATE hit (0xFF) relays reliably");
+
+        uint8_t dbpf_g2[16] = {95u, 1u, 0u, 0u, 0u, 0u, spaceadv::kSubChunk, 2u};
+        auto d_u2 = decide_envelope(true, 0u, 1u, dbpf_g2, sizeof dbpf_g2, true, false);
+        CHECK(d_u2.relay == RelayMode::UnicastReliable && d_u2.relay_target == 2u &&
+                  d_u2.family == DispatchFamily::EventsMissions,
+              "E3: targeted DBPF chunk relays unicast to guest 2");
+
+        uint8_t dbpf_host[16] = {95u, 1u, 0u, 0u, 0u, 0u, spaceadv::kSubChunk, 0u};
+        auto d_u0 = decide_envelope(true, 0u, 1u, dbpf_host, sizeof dbpf_host, true, false);
+        CHECK(d_u0.relay == RelayMode::None && d_u0.relay_target == 0u && d_u0.should_dispatch(),
+              "E3: DBPF chunk addressed to host skips guest relay and dispatches locally");
+    }
+
+    // 4. Wrong sender / wrong direction / spoofed origin / unknown kind
+    {
+        uint8_t spoof[8] = {1u, 2u, 1u, 20u}; // from=1 claims origin=2
+        auto d_spoof = decide_envelope(true, 0u, 1u, spoof, sizeof spoof, true, false);
+        CHECK(d_spoof.valid_header && !d_spoof.origin_ok && d_spoof.relay == RelayMode::None &&
+                  !d_spoof.should_dispatch(),
+              "E3: host rejects spoofed origin without relaying");
+
+        uint8_t from_self[8] = {1u, 0u, 1u, 20u};
+        auto d_h0 = decide_envelope(true, 0u, 0u, from_self, sizeof from_self, true, false);
+        CHECK(!d_h0.origin_ok && !d_h0.should_dispatch(), "E3: host rejects from=0");
+
+        uint8_t guest_non_host[8] = {1u, 2u, 1u, 20u};
+        auto d_g2 = decide_envelope(false, 1u, 2u, guest_non_host, sizeof guest_non_host, true, false);
+        CHECK(!d_g2.origin_ok && !d_g2.should_dispatch(), "E3: guest rejects from != 0");
+
+        // Host-only kind (K_KEPT=12, K_SPICE=80, K_RIVALRY_SET=57) sent by guest rejected
+        for (uint8_t hk : {12u, 20u, 32u, 50u, 57u, 63u, 78u, 80u, 86u}) {
+            uint8_t p[4] = {hk, 1u, 0u, 0u};
+            auto dh = decide_envelope(true, 0u, 1u, p, sizeof p, true, false);
+            auto dg = decide_envelope(false, 2u, 0u, p, sizeof p, true, false);
+            CHECK(!dh.origin_ok && dh.relay == RelayMode::None, "E3: host rejects guest-sent host-only kind");
+            CHECK(!dg.origin_ok && !dg.should_dispatch(), "E3: guest rejects guest-origin host-only kind");
+        }
+
+        // Guest-only kind (K_KEPT_DONE=13, K_ASK=56, K_INV=77) with host origin rejected on guest
+        for (uint8_t gk : {13u, 21u, 33u, 51u, 56u, 77u, 81u, 85u}) {
+            uint8_t p[4] = {gk, 0u, 0u, 0u};
+            auto dg = decide_envelope(false, 1u, 0u, p, sizeof p, true, false);
+            CHECK(!dg.origin_ok && !dg.should_dispatch(), "E3: guest rejects host-origin guest-only kind");
+        }
+
+        // Unknown future kind (150): passes space_origin_ok for forward-compat (validate.h:140) and routes to Extension
+        uint8_t unk[4] = {150u, 1u, 0u, 0u};
+        auto du = decide_envelope(true, 0u, 1u, unk, sizeof unk, true, false);
+        CHECK(du.origin_ok && du.should_dispatch() && du.family == DispatchFamily::Extension,
+              "E3: unknown future kind passes forward-compat origin gate and falls through to Extension");
+    }
+
+    // 5. Wrong world (guest in solo Space save: own_world::space_other() == true)
+    {
+        for (uint8_t blocked : {1u, 2u, 3u, 4u, 7u, 8u, 9u, 10u, 30u, 40u, 60u, 80u, 90u, 95u, 96u, 97u, 98u, 99u,
+                                100u, 101u, 102u}) {
+            uint8_t p[4] = {blocked, 0u, 0u, 0u};
+            auto dg = decide_envelope(false, 1u, 0u, p, sizeof p, true, true);
+            CHECK(dg.origin_ok && dg.drop_other_save && !dg.should_dispatch(),
+                  "E3: guest in other Space save drops world-mutating kind");
+        }
+        // Gifts (5, 6), Rivals (50, 57), Trade (70, 71, 78), Badges (86) remain allowed on recv in other Space save
+        for (uint8_t allowed : {5u, 6u, 50u, 57u, 70u, 71u, 78u, 86u}) {
+            uint8_t p[4] = {allowed, 0u, 0u, 0u};
+            auto dg = decide_envelope(false, 1u, 0u, p, sizeof p, true, true);
+            CHECK(dg.origin_ok && !dg.drop_other_save && dg.should_dispatch(),
+                  "E3: guest in other Space save still receives gift/rivalry/trade/badge kind");
+        }
+        // Host is never filtered by guest_other_save
+        uint8_t ph[4] = {4u, 1u, 0u, 0u};
+        auto dh = decide_envelope(true, 0u, 1u, ph, sizeof ph, true, true);
+        CHECK(dh.should_dispatch() && dh.family == DispatchFamily::World,
+              "E3: host is never blocked by guest_other_save");
+    }
+
+    // 6. Wire-byte roundtrip & truncated-input checks for every core wire::space_core codec
+    {
+        auto roundtrip_and_trunc = [](auto& msg_in, auto& msg_out, const char* label) {
+            net::Writer w;
+            msg_in.write(w);
+            net::Reader r(w.data.data(), w.data.size());
+            CHECK(msg_out.read(r) && r.left() == 0, label);
+            // Every strict prefix of fixed-size payload must fail read() cleanly
+            if (w.data.size() > 1) {
+                net::Reader rt(w.data.data(), w.data.size() - 1);
+                std::decay_t<decltype(msg_out)> bad{};
+                CHECK(!bad.read(rt), label);
+            }
+        };
+        wire::space_core::Down dn{1u, 20u}, dn_o{};
+        roundtrip_and_trunc(dn, dn_o, "E3: wire::space_core::Down roundtrip + truncation");
+
+        wire::space_core::Raid rd{0x40001234u, 3u}, rd_o{};
+        roundtrip_and_trunc(rd, rd_o, "E3: wire::space_core::Raid roundtrip + truncation");
+
+        wire::space_core::Terra tr{0x40001234u, {0.1f, -0.2f, 0.3f}}, tr_o{};
+        roundtrip_and_trunc(tr, tr_o, "E3: wire::space_core::Terra roundtrip + truncation");
+
+        wire::space_core::Gift gf{2u, {{0x11u, 0x22u, 0x33u}}, 5}, gf_o{};
+        roundtrip_and_trunc(gf, gf_o, "E3: wire::space_core::Gift roundtrip + truncation");
+
+        wire::space_core::Sculpt sc{0x40001234u, 0xAABBCCDDu, {}}, sc_o{};
+        sc.xf[0] = 0x42u;
+        roundtrip_and_trunc(sc, sc_o, "E3: wire::space_core::Sculpt roundtrip + truncation");
+
+        wire::space_core::Colour cl{0x40001234u, 3u, 1u, 2u}, cl_o{};
+        roundtrip_and_trunc(cl, cl_o, "E3: wire::space_core::Colour roundtrip + truncation");
+
+        wire::space_core::AdvMission am{0x101u, 0x202u, 0x303u, 0x404u, 0x505u}, am_o{};
+        roundtrip_and_trunc(am, am_o, "E3: wire::space_core::AdvMission roundtrip + truncation");
+
+        wire::space_core::MissionClaim mc{0x111u, 0x222u, 0x333u, 1u}, mc_o{};
+        roundtrip_and_trunc(mc, mc_o, "E3: wire::space_core::MissionClaim roundtrip + truncation");
+
+        // Mission with 2 tools: truncated mid-tool list must fail read()
+        wire::space_core::Mission ms;
+        ms.reward = 5000.f;
+        ms.tools.push_back({{1u, 2u, 3u}});
+        ms.tools.push_back({{4u, 5u, 6u}});
+        net::Writer mw;
+        ms.write(mw);
+        wire::space_core::Mission ms_o;
+        net::Reader mr(mw.data.data(), mw.data.size());
+        CHECK(ms_o.read(mr) && ms_o.tools.size() == 2u, "E3: Mission roundtrip");
+        net::Reader mrt(mw.data.data(), mw.data.size() - 4u);
+        wire::space_core::Mission ms_bad;
+        CHECK(!ms_bad.read(mrt), "E3: Mission truncated mid-tools fails read");
+
+        // Duplicate chunk input to AdvDbpfAsm stays idempotent and assembles exactly once
+        spacelogic::AdvDbpfAsm dbpf_asm;
+        std::vector<uint8_t> blob(1500u, 0x7Eu);
+        uint32_t h = spacelogic::AdvDbpfAsm::fnv1a(blob.data(), blob.size());
+        std::vector<uint8_t> done;
+        CHECK(!dbpf_asm.add_chunk(0x42u, 0x408A0000u, h, 1500u, 0u, blob.data(), 900u, 1.0, done),
+              "E3: chunk 0 partial");
+        CHECK(!dbpf_asm.add_chunk(0x42u, 0x408A0000u, h, 1500u, 0u, blob.data(), 900u, 1.1, done),
+              "E3: duplicate chunk 0 stays partial");
+        CHECK(dbpf_asm.add_chunk(0x42u, 0x408A0000u, h, 1500u, 900u, blob.data() + 900u, 600u, 1.2, done) &&
+                  done == blob,
+              "E3: final chunk completes assembly exactly once");
+    }
+
+    // 7. Extension dispatch equivalence (space_ext.cpp single-match range table for kinds 10..94)
+    {
+        struct ExtSlot {
+            const char* name;
+            uint8_t lo, hi;
+            bool on;
+            bool allowed;
+            int live_hits = 0;
+            int off_hits = 0;
+        };
+        std::vector<ExtSlot> slots = {
+            {"map", 10, 19, true, true},        {"contracts", 20, 29, true, true},
+            {"diplomacy", 30, 39, true, true},  {"finale", 40, 49, true, true},
+            {"rivalry", 50, 59, true, true},    {"allies", 60, 69, true, false}, // disabled by setting
+            {"trade", 70, 79, true, false},     // disabled by setting -> on_message_off (BUG-1838)
+            {"planets", 80, 84, false, true},   // init failed (g_on=false) -> neither handler runs
+            {"badges", 85, 89, true, true},     {"eco", 90, 94, true, true},
+        };
+        auto ext_dispatch = [&](uint8_t kind) -> int {
+            int matched = 0;
+            for (auto& s : slots) {
+                if (s.lo && kind >= s.lo && kind <= s.hi) {
+                    matched++;
+                    if (s.on) {
+                        if (s.allowed)
+                            s.live_hits++;
+                        else
+                            s.off_hits++;
+                    }
+                    break;
+                }
+            }
+            return matched;
+        };
+        for (uint8_t k : {10u, 20u, 30u, 40u, 50u, 60u, 70u, 80u, 86u, 90u}) {
+            uint8_t p[4] = {k, 0u, 0u, 0u};
+            auto d = decide_envelope(false, 1u, 0u, p, sizeof p, true, false);
+            CHECK(d.family == DispatchFamily::Extension && d.should_dispatch(),
+                  "E3: extension kinds route to DispatchFamily::Extension");
+            CHECK(ext_dispatch(k) == 1, "E3: extension range matches exactly one feature");
+        }
+        // Guest-only kind 85 (K_BADGES) routes to Extension when origin is a guest (2), and ext_dispatch returns 0 for unknown 150
+        uint8_t g85[4] = {85u, 2u, 0u, 0u};
+        auto d85 = decide_envelope(false, 1u, 0u, g85, sizeof g85, true, false);
+        CHECK(d85.should_dispatch() && d85.family == DispatchFamily::Extension && ext_dispatch(85u) == 1,
+              "E3: guest-only extension kind 85 dispatches once from guest origin");
+        CHECK(ext_dispatch(150u) == 0, "E3: unknown future kind 150 matches 0 extension features");
+        CHECK(slots[0].live_hits == 1 && slots[5].off_hits == 1 && slots[6].off_hits == 1 &&
+                  slots[7].live_hits == 0 && slots[7].off_hits == 0,
+              "E3: extension dispatch honors g_on and live vs on_message_off semantics");
+        // Verify disjointness across all 10 feature ranges (no second handler owns the same kind)
+        for (size_t i = 0; i < slots.size(); ++i)
+            for (size_t j = i + 1; j < slots.size(); ++j)
+                CHECK(slots[i].hi < slots[j].lo || slots[j].hi < slots[i].lo,
+                      "E3: extension feature kind ranges are strictly disjoint");
+    }
+}
+
 int main()
 {
     test_r5_emigration_filtering_and_scoring();
@@ -1628,6 +1913,7 @@ int main()
     test_bug2121_space_wallet_load_transitions();
     test_pass4_space_rivals_and_eco_fixes();
     test_pass4_sga13_sga14_adventure_dbpf();
+    test_stage_e3_space_dispatch_characterization();
     printf("space_rivals_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }
