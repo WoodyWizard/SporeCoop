@@ -264,6 +264,24 @@ static void test_rejoin_slot_damage()
     }
     CHECK(!slot.parse(SlotLine::text(123, 0)) && !slot.usable_for(other, true));
 
+    // A short overwrite used to leave the previous pair and newline after the new token.
+    for (size_t len = 1; len < line.size(); ++len) {
+        std::string disk = SlotLine::text(321, other);
+        size_t pos = 0;
+        CHECK(!SlotLine::replace(line, [&] { disk.resize(pos); return true; }, [&](const std::string& data) {
+            disk.replace(0, len, data, 0, len);
+            pos = len;
+            return false;
+        }, [] { return true; }));
+        CHECK(!slot.parse(disk));
+    }
+    auto ok = [] { return true; };
+    auto fail = [] { return false; };
+    auto write = [](const std::string&) { return true; };
+    CHECK(!SlotLine::replace(line, fail, write, ok));
+    CHECK(!SlotLine::replace(line, ok, write, fail));
+    CHECK(SlotLine::replace(line, ok, write, ok));
+
     rejoin::KeptFile old;
     old.ensure_salt(5);
     old.put("host", "guest", 123, INT64_MIN);

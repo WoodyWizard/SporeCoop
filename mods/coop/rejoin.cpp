@@ -104,11 +104,11 @@ static bool write_slot(uint64_t v, uint64_t pair = 0)
     DWORD n = 0;
     if (SetFilePointer(g_slot, 0, nullptr, FILE_BEGIN) == INVALID_SET_FILE_POINTER)
         return false;
-    if (!b.empty() && (!WriteFile(g_slot, b.data(), (DWORD)b.size(), &n, nullptr) || n != (DWORD)b.size()))
-        return false;
-    SetEndOfFile(g_slot);
-    FlushFileBuffers(g_slot);
-    return true;
+    return SlotLine::replace(b, [] { return SetEndOfFile(g_slot) != 0; },
+                             [&](const std::string& bytes) {
+                                 return WriteFile(g_slot, bytes.data(), (DWORD)bytes.size(), &n, nullptr) && n == bytes.size();
+                             },
+                             [] { return FlushFileBuffers(g_slot) != 0; });
 }
 
 static DiskRead disk_load(KeptFile& f)
@@ -146,7 +146,7 @@ static void disk_save(const KeptFile& f)
         return;
     DWORD n = 0;
     bool ok = WriteFile(h, t.data(), (DWORD)t.size(), &n, nullptr) && n == (DWORD)t.size();
-    FlushFileBuffers(h);
+    ok = ok && FlushFileBuffers(h);
     CloseHandle(h);
     if (!ok || !MoveFileExW(tmp.c_str(), g_kept_path.c_str(), MOVEFILE_REPLACE_EXISTING))
         DeleteFileW(tmp.c_str());

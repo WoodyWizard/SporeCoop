@@ -195,6 +195,14 @@ struct SlotLine {
         snprintf(b, sizeof b, "%016llx %016llx\n", (unsigned long long)token, (unsigned long long)pair);
         return b;
     }
+    template <class Truncate, class Write, class Flush>
+    static bool replace(const std::string& bytes, Truncate truncate, Write write, Flush flush)
+    {
+        // The handle is locked for the session. Remove the old pair and line
+        // terminator first so no prefix of a failed write can parse as a slot.
+        return truncate() && (bytes.empty() || write(bytes)) && flush();
+    }
+
     // the slot's bytes; false: no token (empty, damaged)
     bool parse(const std::string& t)
     {
