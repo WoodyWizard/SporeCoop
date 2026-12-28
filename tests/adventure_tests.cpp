@@ -2379,6 +2379,69 @@ static void test_pass4_sga15_sga16_ga_play_fixes()
     }
 }
 
+static void test_bring_leader_handoff()
+{
+    using namespace adventure;
+    const wire::Key3 mission{{11, 22, 33}};
+    PeerElection election;
+    CHECK(election.join(1, mission) == 1);
+    CHECK(election.join(2, mission) == 1);
+    HostJournal leader;
+    leader.start_run(mission, 71, 1);
+    Kind6HoldTracker leader_holds;
+    leader_holds.add_hold(1, 0, 1, 2);
+    wire::adventure::GoalData goal{1, 0, kGoalKindBring, 12, 0, 2, 0, 0};
+    const auto* e = leader.commit_goal_delta(goal, 1);
+    CHECK(e && e->goal.count == 1);
+    wire::adventure::Commit msg{{mission, 71}, e->seq, e->goal};
+    auto bytes = encode_msg(WithBringHolds{msg, leader_holds, 1u});
+
+    GuestJournal follower;
+    CHECK(follower.on_welcome(mission, 71, 1, 3, 0));
+    net::Reader r(bytes.data(), bytes.size());
+    wire::adventure::Commit received;
+    CHECK(received.read(r));
+    CHECK(follower.shared_holds.read_tail(r) && r.left() == 0);
+    CHECK(follower.shared_holds.peer_holds(1, 0, 1));
+    CHECK(follower.enqueue({received.seq, EntryKind::Goal, received.goal}));
+    const auto applied = follower.next_action(1, 3);
+    CHECK(applied.kind == GuestJournal::ActionKind::ApplyGoal && applied.entry.goal.count == 1);
+
+    // Peer 1 leaves while carrying the only item. Peer 2 starts a fresh journal seeded from native 1/2.
+    CHECK(election.leave(1));
+    ext::LeaderInfo handoff{mission, election.leader_of(mission), 1, 1};
+    RunVisitors visitors;
+    CHECK(follower.take_handoff_holds({}, true).slots.empty());
+    CHECK(follower.take_handoff_holds(mission, false).slots.empty());
+    auto inherited = follower.take_handoff_holds(mission, true);
+    follower.reset();
+    HostJournal next;
+    next.start_run(mission, 72, 1);
+    next.seed_goal_count(1, 0, applied.entry.goal.count);
+    CHECK(handoff.apply_departure(2, next.mission, visitors));
+    for (const auto& drop : inherited.clear_peer(handoff.departed_peer))
+        CHECK(next.commit_departure(drop, applied.entry.goal, 3, false));
+    CHECK(next.goal_counts.at(HostJournal::goal_key(1, 0)) == 0);
+    CHECK(next.entries.size() == 1 && next.entries[0].kind == EntryKind::GoalUncredit &&
+          next.entries[0].goal.count == 0);
+    const auto* credit = next.commit_goal_delta(goal, 1);
+    CHECK(credit && credit->goal.count == 1); // The next pickup must not finish the goal.
+
+    // A survivor's item remains credited, including when the snapshot came via WELCOME.
+    leader_holds.add_hold(1, 0, 2, 2);
+    wire::adventure::Welcome welcome{{mission, 71}, 123, 1, 3, 2};
+    bytes = encode_msg(WithBringHolds{welcome, leader_holds, 1u});
+    net::Reader wr(bytes.data(), bytes.size());
+    CHECK(welcome.read(wr) && inherited.read_tail(wr));
+    auto dropped = inherited.clear_peer(1);
+    CHECK(dropped.size() == 1 && dropped[0].drop_count == 1 && inherited.total_holds(1, 0) == 1);
+    net::Reader truncated(bytes.data(), bytes.size() - 1);
+    CHECK(welcome.read(truncated) && !inherited.read_tail(truncated) && !inherited.peer_holds(1, 0, 1));
+    auto legacy = encode_msg(msg);
+    net::Reader old(legacy.data(), legacy.size());
+    CHECK(received.read(old) && follower.shared_holds.read_tail(old) && follower.shared_holds.slots.empty());
+}
+
 static void test_paused_departure()
 {
     using namespace adventure;
@@ -2540,6 +2603,7 @@ static void test_evicted_run_prefix()
 
 int main()
 {
+    test_bring_leader_handoff();
     test_paused_departure();
     test_compact_evicted_baseline();
     test_evicted_run_prefix();

@@ -913,6 +913,53 @@ struct Kind6HoldTracker {
         uint32_t drop_count = 0;
     };
 
+    // Optional reliable suffix on WELCOME and Bring journal updates. Mirror only
+    // the current act, separately from speculative local pickup proposals.
+    void write_tail(net::Writer& w, uint32_t act) const
+    {
+        static_assert(wire::adventure::kMaxGoalSlot < 16);
+        uint16_t mask = 0;
+        for (uint32_t slot = 0; slot <= wire::adventure::kMaxGoalSlot; ++slot)
+            if (slots.count(key(act, slot)))
+                mask |= (uint16_t)(1u << slot);
+        w.u8((uint8_t)act);
+        w.u16(mask);
+        for (uint32_t slot = 0; slot <= wire::adventure::kMaxGoalSlot; ++slot) {
+            if (!(mask & (1u << slot)))
+                continue;
+            const auto& sc = slots.at(key(act, slot));
+            w.u8((uint8_t)sc.required);
+            for (auto n : sc.by_peer)
+                w.u8(n);
+        }
+    }
+
+    bool read_tail(net::Reader& r)
+    {
+        if (!r.left())
+            return true; // legacy leader
+        const uint32_t act = r.u8();
+        const uint16_t mask = r.u16();
+        if (!r.ok() || act > wire::adventure::kMaxAct)
+            return false;
+        Kind6HoldTracker next;
+        for (uint32_t slot = 0; slot <= wire::adventure::kMaxGoalSlot; ++slot) {
+            if (!(mask & (1u << slot)))
+                continue;
+            auto& sc = next.slots[key(act, slot)];
+            sc.required = r.u8();
+            if (!sc.required)
+                return false;
+            for (auto& n : sc.by_peer) {
+                n = r.u8();
+                if (!r.ok() || n > sc.required)
+                    return false;
+            }
+        }
+        slots.swap(next.slots);
+        return true;
+    }
+
     // Clears all holds owned by a departing peer and reports any (act, slot) whose effective credit dropped.
     std::vector<DroppedHold> clear_peer(uint8_t peer_id)
     {
@@ -943,6 +990,21 @@ struct Kind6HoldTracker {
                 ++it;
         }
         return out;
+    }
+};
+
+template <class Message>
+struct WithBringHolds {
+    Message base;
+    const Kind6HoldTracker& holds;
+    uint32_t act;
+    void write(net::Writer& w) const
+    {
+        base.write(w);
+        if constexpr (requires { base.goal; })
+            if (base.goal.kind != kGoalKindBring)
+                return;
+        holds.write_tail(w, act);
     }
 };
 
@@ -1564,6 +1626,7 @@ struct GuestJournal {
     uint32_t host_state = 0;
     uint8_t outcome_applied = 0;
     std::map<uint32_t, JournalEntry> pending;
+    Kind6HoldTracker shared_holds;
 
     void reset()
     {
@@ -1574,6 +1637,14 @@ struct GuestJournal {
         host_state = 0;
         outcome_applied = 0;
         pending.clear();
+        shared_holds.reset();
+    }
+
+    Kind6HoldTracker take_handoff_holds(const wire::Key3& m, bool continuing)
+    {
+        if (!continuing || mission != m)
+            return {};
+        return std::move(shared_holds);
     }
 
     bool on_welcome(const wire::Key3& m, uint32_t new_run_id, uint32_t h_act, uint32_t h_state, uint32_t h_seq,

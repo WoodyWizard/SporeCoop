@@ -1058,7 +1058,7 @@ static void send_journal_entry(uint8_t peer, const JournalEntry& e, bool broadca
     wire::adventure::RunHeader hdr{g_host_journal.mission, g_host_journal.run_id};
     switch (e.kind) {
     case EntryKind::Goal: {
-        wire::adventure::Commit msg{hdr, e.seq, e.goal};
+        WithBringHolds<wire::adventure::Commit> msg{{hdr, e.seq, e.goal}, g_kind6_holds, g_host_journal.current_act};
         if (broadcast)
             broadcast_adv(wire::adventure::K_COMMIT, msg, true);
         else
@@ -1066,7 +1066,7 @@ static void send_journal_entry(uint8_t peer, const JournalEntry& e, bool broadca
         break;
     }
     case EntryKind::GoalUncredit: {
-        ext::Uncredit msg{hdr, e.seq, e.goal};
+        WithBringHolds<ext::Uncredit> msg{{hdr, e.seq, e.goal}, g_kind6_holds, g_host_journal.current_act};
         if (broadcast)
             broadcast_adv_u8(ext::K_UNCREDIT, msg, true);
         else
@@ -1577,7 +1577,7 @@ static void on_player_leave(uint8_t id)
         bool had_invite = (g_peer_invites.erase(id) > 0);
         wire::Key3 old_m;
         if (g_host_election.leave(id, &old_m))
-            host_broadcast_leader_for(old_m);
+            host_broadcast_leader_for(old_m, id);
         // Clear or advance Quick Play "Join Adventure" banner when the announcing guest leaves (BUG-1697, BUG-1741).
         if (had_invite && !in_scenario())
             host_broadcast_fallback_invite();
@@ -1845,7 +1845,7 @@ static void host_broadcast_welcome(int32_t state)
     w.act = g_host_journal.current_act;
     w.state = state >= 0 ? (uint32_t)state : 0u;
     w.seq = g_host_journal.next_seq;
-    broadcast_adv(wire::adventure::K_WELCOME, w, true);
+    broadcast_adv(wire::adventure::K_WELCOME, WithBringHolds{w, g_kind6_holds, w.act}, true);
 }
 
 static void send_run_prop_event(const ext::PropEvent& ev)
@@ -5565,7 +5565,7 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
         w.act = g_host_journal.current_act;
         w.state = state >= 0 ? (uint32_t)state : 0u;
         w.seq = g_host_journal.next_seq;
-        send_to_peer(from, wire::adventure::K_WELCOME, w, true);
+        send_to_peer(from, wire::adventure::K_WELCOME, WithBringHolds{w, g_kind6_holds, w.act}, true);
 
         uint32_t since = (msg.hdr.run_id == g_host_journal.run_id && !new_visitor) ? msg.last_seq : 0u;
         auto replay = g_host_journal.entries_after(since, GuestJournal::kMaxPending);
@@ -5596,6 +5596,7 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
             return;
         bool is_new = g_guest_journal.on_welcome(msg.hdr.mission, msg.hdr.run_id, msg.act, msg.state, msg.seq,
                                                  msg.visitor_id != 0 && msg.visitor_id == g_visitor_nonce);
+        g_guest_journal.shared_holds.read_tail(r);
         if (is_new) {
             g_guest_finished_run = 0;
             bool av_dead = false;
@@ -5689,6 +5690,8 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
         e.seq = msg.seq;
         e.kind = EntryKind::Goal;
         e.goal = msg.goal;
+        if (e.goal.kind == kGoalKindBring)
+            g_guest_journal.shared_holds.read_tail(r);
         g_guest_journal.enqueue(e);
         break;
     }
@@ -5702,6 +5705,8 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
         e.seq = msg.seq;
         e.kind = EntryKind::GoalUncredit;
         e.goal = msg.goal;
+        if (e.goal.kind == kGoalKindBring)
+            g_guest_journal.shared_holds.read_tail(r);
         g_guest_journal.enqueue(e);
         break;
     }
@@ -6140,9 +6145,11 @@ void on_message(uint8_t from, net::Reader& r)
                 // BUG-2016: preserve shared party lives and local downed/respawn state across mid-run leader handoff.
                 const PartyLivesState saved_lives = g_party_lives;
                 const GuestRespawnState saved_respawn = g_guest_respawn;
+                auto saved_holds = g_guest_journal.take_handoff_holds(info.mission, preserve_lives);
                 reset_guest_run_state(pm, true, preserve_lives);
                 host_ensure_run(pm, act >= 0 ? act : 0, state >= 0 ? state : 0);
                 if (preserve_lives) {
+                    g_kind6_holds = std::move(saved_holds);
                     g_party_lives = saved_lives;
                     g_guest_respawn = saved_respawn;
                     g_guest_respawn.lives_remaining = g_party_lives.lives_remaining;
@@ -6151,8 +6158,14 @@ void on_message(uint8_t from, net::Reader& r)
                         g_party_lives.set_downed(my_id(), true);
                 }
                 host_broadcast_welcome(state >= 0 ? state : 0);
+                // The new run id must arrive before the uncredit. Drop the old
+                // leader's items before a possible party wipe seals this journal.
+                const bool departed = info.apply_departure(my_id(), g_host_journal.mission, g_visitors);
+                if (departed)
+                    on_run_leave(info.departed_peer);
                 if (preserve_lives) {
-                    leader_broadcast_party_lives();
+                    if (!departed)
+                        leader_broadcast_party_lives();
                     if (state == 3 && g_party_lives.should_fail_mission()) {
                         bool ool = g_party_lives.exhausted ||
                                    (g_party_lives.lives_remaining == 0 && g_party_lives.all_downed());
