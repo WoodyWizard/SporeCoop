@@ -306,9 +306,11 @@ unit-symbols: $(B)/coop.dll $(B)/sporekit.dll $(B)/steam_api.dll
 	python3 tools/tests/triage_symbols_check.py $(B) $(LLVM_MINGW)
 
 # the same unit tests under AddressSanitizer: a freed object used later fails here (BUG-0029)
+# Positive and --nofix shards halt on UB via UBSAN_OPTIONS=halt_on_error=1; --old-dbbf intentionally
+# runs without halt_on_error so the pointer wrap reaches the OOB read and is reported by AddressSanitizer.
 test-asan: sanitizer-probe
 	@mkdir -p $(HOST_ASAN)
-	$(HOSTCXX) -std=c++20 -O1 -g -Wall -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer -Imods/coop -o $(HOST_ASAN)/net_tests_asan mods/coop/net/*.cpp updater/pack.cpp updater/sha256.cpp tests/net_tests.cpp
+	$(HOSTCXX) -std=c++20 -O1 -g -Wall -fsanitize=address,undefined -fno-omit-frame-pointer -Imods/coop -o $(HOST_ASAN)/net_tests_asan mods/coop/net/*.cpp updater/pack.cpp updater/sha256.cpp tests/net_tests.cpp
 	ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 python3 tools/tests/shards.py $(NET_SHARDS) $(HOST_ASAN)/net_tests_asan
 	@# --nofix: every fix test runs to the end and fails (BUG-0214: it used to abort at test_dbbf_wrap); every shard
 	@# must reach its end, the FAILs counted over all of them

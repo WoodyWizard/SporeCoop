@@ -554,6 +554,35 @@ static std::vector<std::wstring> files_in(const std::wstring& dir, const wchar_t
     return v;
 }
 
+// Sort by ftLastWriteTime ascending (oldest first) for files whose names embed PIDs rather than timestamps.
+static std::vector<std::wstring> files_in_by_mtime(const std::wstring& dir, const wchar_t* pattern)
+{
+    struct Entry {
+        uint64_t mtime;
+        std::wstring name;
+    };
+    std::vector<Entry> v;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((dir + L"\\" + pattern).c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE)
+        return {};
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            uint64_t mt = ((uint64_t)fd.ftLastWriteTime.dwHighDateTime << 32) | fd.ftLastWriteTime.dwLowDateTime;
+            v.push_back({mt, fd.cFileName});
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    std::sort(v.begin(), v.end(), [](const Entry& a, const Entry& b) {
+        return a.mtime != b.mtime ? a.mtime < b.mtime : a.name < b.name;
+    });
+    std::vector<std::wstring> out;
+    out.reserve(v.size());
+    for (auto& e : v)
+        out.push_back(std::move(e.name));
+    return out;
+}
+
 // a settings file without the address of the last host joined (a friend's IP)
 static std::vector<uint8_t> redacted_ini(const std::vector<uint8_t>& d)
 {
@@ -678,11 +707,18 @@ void diag_prune_logs()
     prune(L"report-*.txt", kKeepReports);
     prune(L"SporeCoop-report-*.zip", kKeepArchives);
     {
-        // INF-09: prune stale fallback sporekit*.pid*.log files (skip our own PID log and any live peer).
+        // INF-09: prune stale fallback sporekit*.pid*.log files by mtime (skip our own PID log and live peers).
         std::wstring own_pid = L"sporekit" + (instance_id() > 1 ? L"." + std::to_wstring(instance_id()) : L"") +
                                L".pid" + std::to_wstring(GetCurrentProcessId()) + L".log";
         keep.push_back(own_pid);
-        prune(L"sporekit*.pid*.log", 2);
+        std::vector<std::wstring> pid_logs = files_in_by_mtime(dir, L"sporekit*.pid*.log"); // oldest first
+        for (size_t i = 0; i + 2 < pid_logs.size(); i++) {
+            bool kept = false;
+            for (auto& k : keep)
+                kept |= _wcsicmp(k.c_str(), pid_logs[i].c_str()) == 0;
+            if (!kept && DeleteFileW((dir + L"\\" + pid_logs[i]).c_str()))
+                removed++;
+        }
     }
     if (fixed(g_fix_reportzip))
         prune(L"SporeCoop-report-*.zip.part", 0); // BUG-1521: a write the end of the game cut off
@@ -796,14 +832,15 @@ std::string diag_write_bundle_with(const char* reason, const std::string& existi
     add(rep_w, narrow(rep_name), kLogCap, false);
     std::wstring own_pid_log = L"sporekit" + (instance_id() > 1 ? L"." + std::to_wstring(instance_id()) : L"") +
                                L".pid" + std::to_wstring(GetCurrentProcessId()) + L".log";
-    std::vector<std::wstring> extra_pid_logs;
     for (auto& f : files_in(dir, L"sporekit*.log")) {
         bool is_pid = f.find(L".pid") != std::wstring::npos;
-        if (is_pid && _wcsicmp(f.c_str(), own_pid_log.c_str()) != 0)
-            extra_pid_logs.push_back(f);
-        else
+        if (!is_pid || _wcsicmp(f.c_str(), own_pid_log.c_str()) == 0)
             add(dir + L"\\" + f, "logs/" + narrow(f), kLogCap, false);
     }
+    std::vector<std::wstring> extra_pid_logs;
+    for (auto& f : files_in_by_mtime(dir, L"sporekit*.pid*.log"))
+        if (_wcsicmp(f.c_str(), own_pid_log.c_str()) != 0)
+            extra_pid_logs.push_back(f);
     for (auto& [full, name] : report_shot_files()) // the newest few, each under 450 KB
         add(full, name, 1u << 20, true);
     auto newest = [](std::vector<std::wstring> v, size_t n) {
