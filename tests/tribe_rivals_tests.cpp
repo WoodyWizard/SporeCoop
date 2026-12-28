@@ -277,6 +277,24 @@ static void test_guest_tool_buy_routing()
     auto g_ok = plan_tool_buy(true, 1, 1, 25.f, false, 30, true);
     CHECK(g_ok.ok && g_ok.target_owner == 1 && g_ok.food_cost == 25);
 
+    // The native tier-zero Village Planner can offer Spears or Didgeridoos before any conquest.
+    constexpr uint16_t spears_horns = (1u << 2) | (1u << 3);
+    constexpr uint16_t axes_didgeridoos = (1u << 1) | (1u << 5);
+    constexpr uint16_t torches_maracas = (1u << 0) | (1u << 4);
+    auto spears = plan_tool_buy(true, 1, 3, 25.f, false, 139, true, rival_tool_unlocked(3, 0, spears_horns));
+    CHECK(spears.ok && spears.target_owner == 1 && spears.food_cost == 25);
+    CHECK(rival_tool_unlocked(6, 0, axes_didgeridoos));
+    CHECK(!rival_tool_unlocked(3, 0, torches_maracas));
+    CHECK(!rival_tool_unlocked(6, 0, spears_horns));
+    CHECK(!rival_tool_unlocked(3, 0, 0));
+    CHECK(!rival_tool_unlocked(3, 0, (1u << 2)));
+    CHECK(!rival_tool_unlocked(3, 0, torches_maracas | spears_horns));
+    CHECK(!rival_tool_unlocked(6, 0, spears_horns | axes_didgeridoos));
+    CHECK(!rival_tool_unlocked(9, 0, spears_horns));
+    CHECK(!rival_tool_unlocked(9, 0, 0x1FF));
+    CHECK(rival_tool_unlocked(3, 1, 0) && rival_tool_unlocked(6, 1, 0) && rival_tool_unlocked(9, 1, 0));
+    CHECK(!rival_tool_unlocked(0, 1, 0) && !rival_tool_unlocked(11, 1, 0));
+
     // Tribe Rivals: guest buys Throwing Spears (3, cost 25) with insufficient food -> rejected
     auto g_poor = plan_tool_buy(true, 1, 3, 25.f, false, 20, true);
     CHECK(!g_poor.ok && g_poor.food_cost == 25);

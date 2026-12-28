@@ -547,11 +547,9 @@ static bool tribe_tool_unlocked_for(bool rivals_on, uint8_t from, void* pt, int 
         uint16_t mask = read_unlocked_tool_mask();
         return (mask & (1u << (type - 1))) != 0;
     }
-    // Tribe Rivals: starter/utility tools (1,2,4,5,7,8) allowed; Tier 2-3 tools (3,6,9) require >= 1 subjugation
-    // (hut tier >= 1) or explicit Draft/Gift unlock in pt+0x19D8 checked above.
-    if (type == 1 || type == 2 || type == 4 || type == 5 || type == 7 || type == 8)
-        return true;
-    return pt && skg::readable(pt, 0x3C) && F<uint32_t>(pt, 0x38) >= 1u;
+    uint32_t tier = pt && skg::readable(pt, 0x3C) ? F<uint32_t>(pt, 0x38) : 0u;
+    uint16_t planner = tier == 0 && (type == 3 || type == 6) ? read_unlocked_tool_mask() : 0u;
+    return tribe_rivals::rival_tool_unlocked(type, tier, planner);
 }
 
 uint32_t g_tools_bought;

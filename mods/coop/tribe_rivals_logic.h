@@ -775,6 +775,25 @@ inline OrderDecision decide_host_order(bool rivals_active, int action, uint8_t s
 }
 
 // ---------------- BUG-1554 & BUG-1777 (TRIBE-08): Guest tool/hut purchase routing & food cost ----------------
+// The Village Planner on a fresh save offers one weapon/instrument pair. Check the host's
+// map for a unique complete pair so individual or ambiguous host rewards cannot grant a rack.
+// See docs/re/tribe.md#tribe-planner-starter-pairs.
+inline bool rival_tool_unlocked(int type, uint32_t tier, uint16_t planner)
+{
+    if (type < kMinToolKind || type > kMaxToolKind)
+        return false;
+    if (tier >= 1u || type == 1 || type == 2 || type == 4 || type == 5 || type == 7 || type == 8)
+        return true;
+    constexpr uint16_t spears_horns = (1u << 2) | (1u << 3);
+    constexpr uint16_t axes_didgeridoos = (1u << 1) | (1u << 5);
+    constexpr uint16_t torches_maracas = (1u << 0) | (1u << 4);
+    bool spears = (planner & spears_horns) == spears_horns;
+    bool didgeridoos = (planner & axes_didgeridoos) == axes_didgeridoos;
+    if (spears == didgeridoos || (planner & torches_maracas) == torches_maracas)
+        return false;
+    return type == (spears ? 3 : 6);
+}
+
 // Verified stock Spore costs: weapons (1..3) and instruments (4..6) cost 25 food; gathering/fishing/healing (7..9) cost 20 food.
 inline int32_t tool_buy_cost(int tool_type, bool replacing)
 {
