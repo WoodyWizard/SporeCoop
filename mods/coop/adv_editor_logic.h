@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <unordered_map>
 #include <vector>
@@ -1555,6 +1556,7 @@ struct HostEditor {
         OpData concrete = req;
         OpData inverse = {};
         OpExtra fwd_extra = req_extra ? *req_extra : OpExtra{};
+        fwd_extra.has_elevation = fwd_extra.has_elevation && valid_elevation(fwd_extra.elevation);
         OpExtra inv_extra;
         DeletedActSnapshot del_snap;
         bool cancel_create_erase = false;
@@ -1737,7 +1739,7 @@ struct HostEditor {
         // original target in the same layout. Another actor can undo the intervening
         // change, so keep both stacks intact when rejecting a conflict.
         const bool structural = target.kind == OP_ADD_ACT || target.kind == OP_DELETE_ACT;
-        if ((structural || target.kind == OP_CREATE_MARKER) &&
+        if ((structural || target.kind == OP_CREATE_MARKER || target.kind == OP_DELETE_MARKER) &&
             act_layout != (is_undo ? g.layout_after : g.layout_before)) {
             out_reject.reason = REJECT_INVALID;
             return false;
@@ -1764,11 +1766,18 @@ struct HostEditor {
             const auto& expected = is_undo ? g.forward : g.inverse;
             const auto& extra = is_undo ? g.forward_extra : g.inverse_extra;
             const auto& marker = state.markers.at(target.uid);
-            const float elevation = extra.has_elevation ? extra.elevation :
+            const float elevation = extra.has_elevation && valid_elevation(extra.elevation) ? extra.elevation :
                 (expected.kind == OP_TRANSFORM_MARKER ? g.inverse_extra.elevation : 0.f);
-            if (marker.scale != expected.scale || state.elevation_of(target.uid) != elevation ||
-                !std::equal(marker.pos, marker.pos + 3, expected.pos) ||
-                !std::equal(marker.rot, marker.rot + 4, expected.rot)) {
+            // A resource reload can round large coordinates by one ULP and
+            // choose the opposite sign for the entire rotation quaternion.
+            auto near = [](float a, float b) {
+                const float tol = std::max(1e-5f, std::numeric_limits<float>::epsilon() * std::fabs(b));
+                return std::isfinite(b) && std::fabs(a - b) <= tol;
+            };
+            const bool same_rot = std::equal(marker.rot, marker.rot + 4, expected.rot, near) ||
+                std::equal(marker.rot, marker.rot + 4, expected.rot, [near](float a, float b) { return near(a, -b); });
+            if (!near(marker.scale, expected.scale) || !near(state.elevation_of(target.uid), elevation) ||
+                !std::equal(marker.pos, marker.pos + 3, expected.pos, near) || !same_rot) {
                 out_reject.reason = REJECT_INVALID;
                 return false;
             }

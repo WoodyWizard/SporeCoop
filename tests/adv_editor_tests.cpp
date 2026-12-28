@@ -2241,8 +2241,61 @@ static void test_deleted_act_resource_conflict()
     CHECK(host.state.num_acts == 2 && host.undo_depth(1) == 1 && restore.empty());
 }
 
+static void test_marker_history_layout_and_reload()
+{
+    HostEditor host;
+    OpApplied a;
+    OpReject r;
+    OpData add, undo, redo;
+    add.kind = OP_ADD_ACT;
+    add.act = 1;
+    undo.kind = OP_UNDO;
+    redo.kind = OP_REDO;
+
+    // A create cannot be undone if the matching Redo would restore into a different layout.
+    host.start_session(mk_key(1), 1, 1, 0, {}, {});
+    CHECK(host.apply_op(1, 1, mk_create(3, 1, 2, 3), 1, a, r));
+    CHECK(host.apply_op(2, 1, add, 2, a, r));
+    CHECK(!host.apply_op(1, 2, undo, 3, a, r) && r.reason == REJECT_INVALID);
+    CHECK(host.state.markers.count(1) && host.undo_depth(1) == 1 && host.redo_depth(1) == 0);
+    CHECK(host.apply_op(2, 2, undo, 4, a, r));
+    CHECK(host.apply_op(1, 3, undo, 5, a, r) && host.state.markers.empty());
+    CHECK(host.apply_op(1, 4, redo, 6, a, r) && host.state.markers.count(1));
+
+    // Invalid optional elevation was never applied. Undo must compare with the inherited value.
+    host.start_session(mk_key(2), 2, 1, 0, {}, {mk_marker(1, 1, 0, 0, 0)});
+    host.state.marker_elevations[1] = 3.f;
+    OpExtra bad{true, std::numeric_limits<float>::quiet_NaN()}, applied;
+    CHECK(host.apply_op(1, 1, mk_xform(1, 1, 2, 3), 1, a, r, nullptr, nullptr, &bad, &applied));
+    CHECK(!applied.has_elevation && !host.history.at(1).undo.back().forward_extra.has_elevation);
+    CHECK(host.state.elevation_of(1) == 3.f);
+    CHECK(host.apply_op(1, 2, undo, 2, a, r) && host.state.markers.at(1).pos[0] == 0.f);
+    CHECK(host.apply_op(1, 3, redo, 3, a, r) && host.state.elevation_of(1) == 3.f);
+
+    // The native resource round trip can round every component and flip the quaternion sign.
+    host.start_session(mk_key(3), 3, 1, 0, {}, {});
+    auto create = mk_create(1, 8192.f, 2, 3);
+    create.rot[0] = 0.6f;
+    create.rot[3] = 0.8f;
+    const OpExtra raised{true, 9.f};
+    CHECK(host.apply_op(1, 1, create, 1, a, r, nullptr, nullptr, &raised));
+    auto reloaded = host.state.markers.at(1);
+    reloaded.pos[0] = std::nextafter(create.pos[0], 9000.f);
+    reloaded.scale = std::nextafter(create.scale, 2.f);
+    reloaded.rot[0] = -std::nextafter(create.rot[0], 1.f);
+    reloaded.rot[3] = -create.rot[3];
+    rebind_draft_markers(host.state, nullptr, host.next_uid, {reloaded},
+                         {std::nextafter(raised.elevation, 10.f)}, 1, 0, {});
+    host.bump_rev_snapshot_only();
+    CHECK(host.apply_op(1, 2, undo, 2, a, r) && host.state.markers.empty());
+    CHECK(host.apply_op(1, 3, redo, 3, a, r) && host.state.markers.count(1));
+    host.state.markers.at(1).rot[0] *= -1.f;
+    CHECK(!host.apply_op(1, 4, undo, 4, a, r) && r.reason == REJECT_INVALID);
+}
+
 int main()
 {
+    test_marker_history_layout_and_reload();
     test_deleted_act_resource_conflict();
     test_concurrent_undo_conflicts();
     test_marker_uid_allocation();
