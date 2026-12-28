@@ -1,8 +1,10 @@
 // Coop session: host (server for up to 3 guests) or client. Game-agnostic.
 #pragma once
 
+#include <array>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -73,8 +75,6 @@ struct Peer {
     uint16_t welcome_lo = 0, welcome_hi = 0;
     bool has_init_pose = false;
     std::vector<uint8_t> init_pose;
-    bool has_pose = false;
-    uint32_t last_pose_ms = 0; // latest MSG_PLAYER_STATE on the sender's clock
     Connection conn;
 };
 
@@ -206,7 +206,7 @@ public:
     // the connection to a player (host: a guest, guest: the host, id 0) for the support statistics
     // (diag_stats.cpp), nullptr when there is none; valid until the next update()
     Connection* conn_to(uint8_t id);
-    uint32_t peer_pose_ms(uint8_t id) const; // host: newest pose time of the guest, zero before its first pose
+    uint32_t peer_pose_ms(uint8_t id) const; // direct or relayed, on the sender's clock, zero before its first pose
 
     Role role() const { return role_; }
     uint8_t my_id() const { return my_id_; }
@@ -289,6 +289,8 @@ private:
     uint32_t last_poll_ms_ = 0; // BUG-0651: the previous update's socket read
     std::vector<std::unique_ptr<Peer>> peers_;
     std::vector<PlayerInfo> roster_; // client: known players (incl. host)
+    std::array<std::optional<uint32_t>, kMaxPlayers> pose_ms_{};
+    void note_pose(const PlayerState& st);
     std::vector<uint32_t> retired_;  // host: conn ids of dropped peers (their late packets are ignored)
     // BUG-0029: a leave() asked for while a Connection is parsing a packet (REJECT, BYE, a callback)
     // waits until on_packet has returned: leave() frees the peers and with them that Connection

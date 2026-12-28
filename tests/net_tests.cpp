@@ -40,6 +40,8 @@
 #include "wire/rivals.h"
 #include "wire/space_diplomacy.h"
 #include "wire/space_map.h"
+#include "squadron_logic.h"
+#include "wire/space_ufo.h"
 #include "recent_servers.h"
 #include "world_resume.h"
 
@@ -4051,6 +4053,127 @@ static Endpoint ep4(uint8_t a, uint8_t b, uint8_t c, uint8_t d, uint16_t port)
     e.port = port;
     return e;
 }
+static void test_guest_leader_damage_return()
+{
+    using namespace squadron_logic;
+    FakeNet links[4];
+    Session games[4];
+    for (int i = 0; i < 4; ++i) {
+        games[i].clock = fake_ms;
+        games[i].set_transport(&links[i]);
+        games[i].cb.player_state = [](const PlayerState&) {};
+    }
+    auto route = [&](int src) {
+        for (auto& [to, bytes] : links[src].out)
+            for (auto& link : links)
+                if (link.port == to.port)
+                    link.in.emplace_back(ep4(127, 0, 0, 1, links[src].port), std::move(bytes));
+        links[src].out.clear();
+    };
+    Session &host = games[0], &leader = games[1], &victim = games[2];
+    std::string err;
+    CHECK(host.host(47810, "Host", err));
+    for (int i = 1; i <= 3; ++i) {
+        CHECK(games[i].join("127.0.0.1:47810", "Guest" + std::to_string(i), err));
+        links[i].port = 50000 + i;
+        games[i].update();
+        route(i);
+        host.update();
+        route(0);
+        for (int j = 1; j <= i; ++j)
+            games[j].update();
+        CHECK(games[i].my_id() == i);
+    }
+    if (!leader.conn_to(0) || !host.conn_to(2))
+        return;
+    const Place A{kSpaceMode, 0x80000011}, B{kSpaceMode, 0x80000022};
+    std::vector<PeerPlace> peers{{0, B.mode, B.world, true}, {1, A.mode, A.world, true},
+                                 {2, A.mode, A.world, true}, {3, A.mode, A.world, true}};
+    auto table = step_leads({}, peers, 0, true);
+    FleetVisit visit;
+    victim.clock = []() -> uint32_t { return g_fake_ms + 60000; };
+    auto move = [&](Place from, Place to) {
+        g_fake_ms += 10;
+        visit.update(from, to, victim.clock());
+        peers[2].world = to.world;
+        table = step_leads(table, peers, 1, true);
+        PlayerState st;
+        st.mode = to.mode;
+        st.world = to.world;
+        victim.send_state(st);
+        victim.flush_now();
+        route(2);
+        host.update();
+        route(0);
+        leader.update();
+        CHECK(leader.peer_pose_ms(2) == victim.clock());
+    };
+    move({}, A);
+    RelayedDamage hit{{1, A.mode, A.world, 2, 42.f, 9, {1, 2, 3}, 17}, {}};
+    auto shoot = [&] {
+        Writer packet;
+        hit.pose_ms = leader.peer_pose_ms(2);
+        hit.write(packet, leader.conn_to(0)->peer_seq32);
+        CHECK(leader.send_reliable_to(0, MSG_UFO_LEAD, packet));
+        leader.flush_now();
+    };
+    float damage = 0;
+    int relayed = 0;
+    host.cb.custom = [&](uint8_t type, uint8_t from, Reader& r) {
+        RelayedDamage m;
+        if (type != MSG_UFO_LEAD || !m.read(r) ||
+            !can_forward_damage(from, m.leader, m.victim, {m.mode, m.world}, table, peers))
+            return;
+        Writer packet;
+        m.write(packet, host.conn_to(m.victim)->peer_seq32);
+        CHECK(host.send_reliable_to(m.victim, MSG_UFO_LEAD, packet));
+        ++relayed;
+    };
+    victim.cb.custom = [&](uint8_t type, uint8_t from, Reader& r) {
+        RelayedDamage m;
+        if (type == MSG_UFO_LEAD && from == 0 && m.read(r) && m.victim == 2 && m.leader == 1 &&
+            Place{m.mode, m.world} == A && m.for_visit(visit))
+            damage += m.dmg;
+    };
+    auto deliver = [&] {
+        route(1);
+        host.update();
+        route(0);
+        victim.update();
+    };
+    shoot(); // Hold the leader's reliable packet until after the victim returns.
+    move(A, B);
+    move(B, A);
+    deliver();
+    CHECK(relayed == 1 && damage == 0);
+    shoot();
+    deliver();
+    CHECK(relayed == 2 && damage == 42);
+    // Either leg can be legacy. Never append a fabricated time on the other leg.
+    Writer original, legacy, forwarded, extended;
+    hit.LeadDamage::write(original);
+    hit.write(legacy, false);
+    CHECK(legacy.size() == 33 && legacy.data == original.data);
+    Reader old(legacy.data.data(), legacy.size());
+    CHECK(hit.read(old) && hit.for_visit(visit));
+    hit.write(forwarded, true);
+    CHECK(forwarded.data == original.data);
+    hit.pose_ms = 0; // valid after clock wrap
+    hit.write(extended, true);
+    for (size_t n = legacy.size() + 1; n < extended.size(); ++n) {
+        Reader cut(extended.data.data(), n);
+        CHECK(!hit.read(cut));
+    }
+    Reader wrapped(extended.data.data(), extended.size());
+    CHECK(hit.read(wrapped) && hit.for_visit({1, UINT32_MAX}) && !hit.for_visit({1, 1}));
+    victim.leave("done");
+    route(2);
+    host.update();
+    route(0);
+    leader.update();
+    CHECK(leader.peer_pose_ms(2) == 0);
+}
+
 // the first datagram of a guest that joins: a real Connection sending its HELLO
 static std::vector<uint8_t> hello_datagram(uint32_t conn, const std::string& name, uint32_t build)
 {
@@ -7884,6 +8007,7 @@ int main(int argc, char** argv)
     // `--only <name>[,<name>]` chosen ones; NET_TESTS_TIMES=1 prints the time of each
     static const std::pair<const char*, void (*)()> tests[] = {
         {"test_buffer", test_buffer},
+        {"test_guest_leader_damage_return", test_guest_leader_damage_return},
         {"test_unreliable_too_big", test_unreliable_too_big},
         {"test_unreliable_chunks", test_unreliable_chunks},
         {"test_dbpf", test_dbpf},

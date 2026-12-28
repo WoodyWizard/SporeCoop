@@ -637,7 +637,7 @@ static void send_lead_damage(uint8_t victim, float dmg, int type, const float* d
 {
     if (!g_cur_place.valid() || victim == squadron_logic::kHostId || victim == C.sess->my_id())
         return;
-    wire::space_ufo::LeadDamage m;
+    squadron_logic::RelayedDamage m;
     m.leader = C.sess->my_id();
     m.mode = g_cur_place.mode;
     m.world = g_cur_place.world;
@@ -647,8 +647,9 @@ static void send_lead_damage(uint8_t victim, float dmg, int type, const float* d
     for (int i = 0; i < 3; i++)
         m.dir[i] = dir && std::isfinite(dir[i]) ? dir[i] : 0.f;
     m.attacker = attacker;
+    m.pose_ms = C.sess->peer_pose_ms(victim);
     net::Writer w;
-    m.write(w);
+    m.write(w, extended_fleet(0));
     C.sess->send_reliable_to(0, net::MSG_UFO_LEAD, w);
     g_lead_damage_tx++;
 }
@@ -2904,13 +2905,13 @@ static void host_relay(uint8_t from, net::Reader& r)
         C.sess->send_reliable_to(m.leader, net::MSG_UFO_LEAD, w);
         g_lead_relayed++;
     } else if (kind == u::K_DAMAGE) {
-        u::LeadDamage m;
+        squadron_logic::RelayedDamage m;
         if (!m.read(r) ||
             !squadron_logic::can_forward_damage(from, m.leader, m.victim, {m.mode, m.world}, g_leads, peers)) {
             g_lead_dropped++;
             return;
         }
-        m.write(w);
+        m.write(w, extended_fleet(m.victim));
         C.sess->send_reliable_to(m.victim, net::MSG_UFO_LEAD, w);
         g_lead_relayed++;
     } else
@@ -2965,9 +2966,9 @@ static void guest_lead(uint8_t from, net::Reader& r)
         queue_combat_hit(m.shooter, m.ship_id, m.dmg, (int)m.type, m.dir); // Pass 3 (SGA-09)
         g_lead_hits_rx++;
     } else if (kind == u::K_DAMAGE) {
-        u::LeadDamage m;
+        squadron_logic::RelayedDamage m;
         if (!m.read(r) || g_role != FleetRole::Mirror || g_leader != m.leader || m.victim != me ||
-            g_cur_place != squadron_logic::Place{m.mode, m.world}) {
+            !m.for_visit(g_visit) || g_cur_place != squadron_logic::Place{m.mode, m.world}) {
             g_lead_dropped++;
             return;
         }

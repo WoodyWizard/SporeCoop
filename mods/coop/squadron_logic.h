@@ -12,10 +12,12 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include "net/buffer.h"
 #include "net/validate.h"
+#include "wire/space_ufo.h"
 
 namespace squadron_logic {
 
@@ -116,6 +118,34 @@ struct FleetVisit {
             ++serial;
             entered_ms = now_ms;
         }
+    }
+};
+
+// The same optional pose echo as HostDamage, on each negotiated fleet link.
+// The relay must preserve the original time, never substitute a later pose.
+struct RelayedDamage : wire::space_ufo::LeadDamage {
+    std::optional<uint32_t> pose_ms;
+
+    void write(net::Writer& w, bool extended) const
+    {
+        LeadDamage::write(w);
+        if (extended && pose_ms)
+            w.u32(*pose_ms);
+    }
+
+    bool read(net::Reader& r)
+    {
+        pose_ms.reset();
+        if (!LeadDamage::read(r) || (r.left() && r.left() != 4))
+            return false;
+        if (r.left())
+            pose_ms = r.u32();
+        return true;
+    }
+
+    bool for_visit(const FleetVisit& visit) const
+    {
+        return !pose_ms || int32_t(*pose_ms - visit.entered_ms) >= 0;
     }
 };
 

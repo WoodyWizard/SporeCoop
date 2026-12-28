@@ -281,6 +281,7 @@ void Session::end_session(const char* why)
             zombies_.push_back(std::move(p));
     peers_.clear();
     roster_.clear();
+    pose_ms_ = {};
     retired_.clear();
     tr_->close();
     role_ = Role::None;
@@ -697,10 +698,16 @@ Connection* Session::conn_to(uint8_t id)
 
 uint32_t Session::peer_pose_ms(uint8_t id) const
 {
-    for (const auto& p : peers_)
-        if (p->accepted && p->id == id)
-            return p->last_pose_ms;
-    return 0;
+    return id < kMaxPlayers ? pose_ms_[id].value_or(0) : 0;
+}
+
+void Session::note_pose(const PlayerState& st)
+{
+    if (st.id >= kMaxPlayers)
+        return;
+    auto& latest = pose_ms_[st.id];
+    if (!latest || int32_t(st.time_ms - *latest) > 0)
+        latest = st.time_ms;
 }
 
 void Session::send_state(PlayerState st)
@@ -780,6 +787,7 @@ void Session::drop_peer(size_t idx, uint8_t reason)
         retired_.erase(retired_.begin());
     peers_.erase(peers_.begin() + idx);
     if (was) {
+        pose_ms_[id].reset();
         PlayerLeave pl{id, reason};
         Writer w;
         pl.write(w);
@@ -1063,11 +1071,8 @@ void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
             PlayerState st;
             if (!st.read(r) || !player_state_finite(st))
                 return;
-            if (!p.has_pose || int32_t(st.time_ms - p.last_pose_ms) > 0) {
-                p.has_pose = true;
-                p.last_pose_ms = st.time_ms;
-            }
             st.id = p.id; // never trust the id from the wire
+            note_pose(st);
             if (cb.player_state)
                 cb.player_state(st);
             if (restarted())
@@ -1196,6 +1201,7 @@ void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
         }
         p.version = wl.host_version;
         roster_.clear();
+        pose_ms_ = {};
         for (auto& pl : wl.players) {
             if (pl.id >= kMaxPlayers)
                 continue;
@@ -1280,6 +1286,8 @@ void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
         roster_.erase(std::remove_if(roster_.begin(), roster_.end(),
                                      [&](const PlayerInfo& x) { return x.id == pl.id; }),
                       roster_.end());
+        if (pl.id < kMaxPlayers)
+            pose_ms_[pl.id].reset();
         if (cb.player_leave)
             cb.player_leave(pl.id, pl.reason);
         break;
@@ -1296,6 +1304,7 @@ void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
             break;
         if (st.id == 0 && (!host_state_seen_ || st.mode != host_mode_seen_) && !host_compat(p, st.mode))
             break; // B6: left (the host's stage uses a family of another revision)
+        note_pose(st);
         cb.player_state(st);
         break;
     }

@@ -10,7 +10,7 @@
 //   K_HIT    (1, reliable, follower -> host -> leader): u8 kind, u8 leader, u32 mode, u32 world, u8 shooter (the host
 //            writes the sender's id), u16 ship id, f32 damage, i32 type, 3 x f32 dir
 //   K_DAMAGE (2, reliable, leader -> host -> victim): u8 kind, u8 leader, u32 mode, u32 world, u8 victim, f32 damage,
-//            i32 type, 3 x f32 dir, u16 attacker ship id
+//            i32 type, 3 x f32 dir, u16 attacker ship id, optional u32 victim pose ms (squadron_logic::RelayedDamage)
 //   K_LEADS  (3, reliable, host -> guests): u8 kind, u8 n (<= 16), n x (u32 mode, u32 world, u8 leader): the places
 //            without the host that have a guest leader (squadron_logic.h step_leads / announced)
 // Rules of the wire structs: wire/common.h.
