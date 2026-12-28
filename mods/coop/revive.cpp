@@ -934,7 +934,7 @@ static void host_tick(double now, void* avatar, const std::vector<net::PlayerSta
         if (!w.active) {
             if (v != my && interrupted_expired(w, now, kWindowS)) {
                 const bool gave_up = w.gave_up;
-                w.finish(true, now, peer(v) != nullptr && !g_peer_was_dead[v]);
+                w.finish(true, now, g_peer_was_dead[v]); // A stale position does not confirm death.
                 w.gave_up = false;
                 (gave_up ? g_gave_up : g_expired)++;
                 g_host_cd_until.erase(player_cd_key(v));
@@ -991,7 +991,7 @@ static void host_tick(double now, void* avatar, const std::vector<net::PlayerSta
         const Step st = step(w, near, now, kWindowS);
         if (st == Step::Waiting)
             continue;
-        w.finish(st == Step::Expired && v != my && !g_peer_was_dead[v], now); // one verdict per knockout
+        w.finish(st == Step::Expired && v != my, now, g_peer_was_dead[v]); // one verdict per knockout
         const std::string who = C.sess->name_of(v);
         Verdict vd;
         vd.id = w.id;

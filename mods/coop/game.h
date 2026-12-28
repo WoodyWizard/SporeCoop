@@ -7,6 +7,8 @@
 #include <map>
 #include <vector>
 
+#include "stage_epoch.h"
+
 namespace game {
 
 // BUG-2037: in Creature Own-Wallet mode, override AddEvolutionPoints's floating "+N" gold popup from the paced
@@ -81,7 +83,11 @@ struct WorldToken {
     void* av = nullptr;
     uint32_t epoch = 0;
     uint32_t world_serial = 0;
-    bool operator==(const WorldToken&) const = default;
+    bool operator==(const WorldToken& other) const
+    {
+        // mpAvatar may disappear or change during a cinematic. LiveRef still checks the noun and serial.
+        return world_serial == other.world_serial && (world_serial || (av == other.av && epoch == other.epoch));
+    }
 };
 
 struct LaterDestroy {
@@ -102,6 +108,11 @@ struct DestroyQueue {
     {
         auto it = entries.find(p);
         return it != entries.end() && it->second.ref.serial == serial ? &it->second : nullptr;
+    }
+
+    bool blocks_unload(bool cinematic, uint32_t stage) const
+    {
+        return cinematic && (!entries.empty() || stage == stage_epoch::kCreature || stage == stage_epoch::kTribe);
     }
 
     unsigned cinematic_count() const

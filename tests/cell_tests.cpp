@@ -69,6 +69,94 @@ static void deferred_cell_removal()
     CHECK(removed == 1 && q.indices.empty());
 }
 
+static void deferred_cell_kill()
+{
+    modes::CellTasks kills;
+    uint32_t live = 0x10005;
+    int hp = 6, loot = 0, posts = 0, credited = 0;
+    void* ticket = nullptr;
+    bool presenting = true;
+    auto lookup = [&](uint32_t id) { return id == live ? &hp : nullptr; };
+    auto post = [&](auto, void* t) { ticket = t; ++posts; };
+    auto act_kill = [&](int guest) {
+        kills.kill(live, 11, 4, lookup, [&, guest](int* victim) {
+            CHECK(!presenting); // KillCell -> SpawnLoot -> CreateCellObject
+            *victim = 0;
+            ++loot;
+            credited = guest;
+        }, post, nullptr);
+    };
+    act_kill(1);
+    act_kill(2);
+    CHECK(hp == 6 && loot == 0 && posts == 1);
+    CHECK(kills.pending(0x10005, 11, 4) && !kills.pending(0x20005, 11, 4));
+    presenting = false;
+    kills.drain(ticket, 11, 4);
+    CHECK(hp == 0 && loot == 1 && credited == 1);
+    CHECK(!kills.pending(live, 11, 4));
+
+    presenting = true;
+    hp = 6;
+    live += 0x10000;
+    act_kill(1);
+    live += 0x10000; // same slot reused before the outside-frame callback
+    presenting = false;
+    kills.drain(ticket, 11, 4);
+    CHECK(hp == 6 && loot == 1);
+    act_kill(1);
+    kills.reset(); // session ended
+    kills.drain(ticket, 11, 4);
+    CHECK(hp == 6 && loot == 1);
+}
+
+static void cell_mirror_priority()
+{
+    modes::CellTasks creates;
+    void* ticket = nullptr;
+    int posts = 0, live = 1499;
+    std::vector<int> drained;
+    int visible = 0;
+    auto create = [&](uint32_t id, int pose) {
+        creates.request(id, 11, 4, [&, pose] {
+            drained.push_back(pose);
+            if (live < 1500) {
+                ++live;
+                visible = pose;
+            }
+        }, [&](auto, void* t) { ++posts; ticket = t; }, nullptr);
+    };
+    create(0x20005, 1); // nearest mirror first, only one slot left
+    create(0x10004, 2);
+    create(0x20005, 3); // pose update keeps its place
+    create(0x10017, 4);
+    CHECK(posts == 1 && drained.empty());
+    creates.drain(ticket, 11, 4);
+    CHECK(visible == 3);
+    CHECK((drained == std::vector<int>{3, 2, 4}));
+}
+
+static void cell_task_reentry()
+{
+    for (bool reset : {false, true}) {
+        modes::CellTasks queue;
+        void* ticket = nullptr;
+        std::vector<int> order;
+        auto post = [&](auto, void* t) { ticket = t; };
+        queue.request(1, 11, 4, [&] {
+            order.push_back(1);
+            if (reset)
+                queue.reset(); // editor rebuilt the same pool
+            queue.request(3, 11, 4, [&] { order.push_back(3); }, post, nullptr);
+        }, post, nullptr);
+        queue.request(2, 11, 4, [&] { order.push_back(2); }, post, nullptr);
+        auto first = ticket;
+        queue.drain(first, 11, 4);
+        CHECK(ticket != first && queue.pending(3, 11, 4));
+        queue.drain(ticket, 11, 4);
+        CHECK((order == (reset ? std::vector<int>{1, 3} : std::vector<int>{1, 2, 3})));
+    }
+}
+
 static void cell_message_tasks()
 {
     modes::CellTasks removals, creates;
@@ -806,6 +894,9 @@ int main(int argc, char** argv)
     resource_kinds();
     slots();
     deferred_cell_removal();
+    deferred_cell_kill();
+    cell_mirror_priority();
+    cell_task_reentry();
     cell_message_tasks();
     spawn_slot();
     player_spawn_slots();

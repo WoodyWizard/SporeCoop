@@ -220,43 +220,78 @@ void cell_forget_one(void* c);    // BUG-1686: forget a single orphaned/dead pup
 uint32_t cell_create(const net::Vec3& pos, void* res_ref, int level, const uint32_t key[3], const net::Quat* rot);
 uint32_t cell_unknown_models(); // BUG-0455: cells not made because their model's creation is not here
 // A host index or mate owner can be sampled several times in one frame.
-// Keep only its latest request, with the same pool and ticket checks as removals.
+// Replace its action in place: the host sends nearby mirrors first and the pool can fill up.
 struct CellTasks {
-    cell_logic::CellRemovals ids;
-    std::unordered_map<uint32_t, std::function<void()>> actions;
+    uintptr_t pool = 0, ticket = 0;
+    uint32_t epoch = 0, generation = 0;
+    std::unordered_map<uint32_t, size_t> slots;
+    std::vector<std::function<void()>> actions;
 
     void reset()
     {
-        ids.reset();
+        ++ticket;
+        ++generation;
+        slots.clear();
         actions.clear();
     }
 
-    bool pending(uint32_t id, uintptr_t pool, uint32_t epoch) const
+    bool pending(uint32_t id, uintptr_t base, uint32_t stage) const
     {
-        return ids.pool == pool && ids.epoch == epoch && ids.indices.contains(id);
+        return pool == base && epoch == stage && slots.contains(id);
     }
 
     template<class Post, class Task>
-    void request(uint32_t id, uintptr_t pool, uint32_t epoch, std::function<void()> action, Post post, Task drain)
+    void request(uint32_t id, uintptr_t base, uint32_t stage, std::function<void()> action, Post post, Task drain)
     {
-        if (!pool)
+        if (!base)
             return;
-        if (pool != ids.pool || epoch != ids.epoch)
-            actions.clear();
-        actions[id] = std::move(action);
-        ids.request(id, pool, epoch, post, drain);
+        if (pool != base || epoch != stage) {
+            reset();
+            pool = base;
+            epoch = stage;
+        }
+        auto [it, added] = slots.try_emplace(id, actions.size());
+        if (!added) {
+            actions[it->second] = std::move(action);
+            return;
+        }
+        actions.push_back(std::move(action));
+        if (actions.size() == 1)
+            post(drain, (void*)++ticket);
     }
 
-    void drain(void* ticket, uintptr_t pool, uint32_t epoch)
+    template<class Lookup, class Kill, class Post, class Task>
+    void kill(uint32_t id, uintptr_t base, uint32_t stage, Lookup lookup, Kill apply, Post post, Task drain)
     {
-        if ((uintptr_t)ticket != ids.ticket)
+        // The first lethal attack reserves this generation. Resolve it again after Present.
+        if (id && !pending(id, base, stage))
+            request(id, base, stage, [id, lookup, apply = std::move(apply)] {
+                if (auto* victim = lookup(id))
+                    apply(victim);
+            }, post, drain);
+    }
+
+    void drain(void* arg, uintptr_t base, uint32_t stage)
+    {
+        if ((uintptr_t)arg != ticket)
             return;
+        slots.clear();
         auto batch = std::exchange(actions, {});
-        ids.drain(ticket, pool, epoch, [&](uint32_t id) { batch.at(id)(); });
+        if (!base || pool != base || epoch != stage)
+            return;
+        // A callback can post a new batch. Only a reset invalidates the rest of this one.
+        const auto start = generation;
+        for (auto& action : batch) {
+            if (start != generation)
+                break;
+            action();
+        }
     }
 };
 
 void cell_create_later(uint32_t id, std::function<void()> create);
+void cell_kill_later(uint32_t idx, std::function<void(uint8_t*)> kill);
+uint8_t* cell_action_target(uint32_t idx);
 bool cell_destroy_pending(uint32_t idx);
 void cell_destroy(uint32_t idx, bool loot = false);
 void drain_cells_on_unload();

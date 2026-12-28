@@ -38,7 +38,8 @@
 #define PLAYER_RULES_PURE_HELPERS_ONLY
 #include "player_rules.h"
 #define NEST_PURE_HELPERS_ONLY
-#include "nest.h"
+#include "nest.cpp"
+#undef NEST_PURE_HELPERS_ONLY
 
 static int g_fail = 0;
 #define CHECK(c)                                                         \
@@ -48,6 +49,35 @@ static int g_fail = 0;
             g_fail++;                                                    \
         }                                                                \
     } while (0)
+
+static void test_migration_sender()
+{
+    using namespace nest;
+    auto& m = g_pending_migrate;
+    const net::Vec3 nest{200.9f, -435.9f, -160.f};
+    auto claim = [&](double now, bool pending, bool have, float dist) {
+        return m.check_sender(pending, 1, nest, 25.f, now, have, dist);
+    };
+    // The reliable claim arrived before the next 20 Hz position update.
+    CHECK(claim(10, false, true, 380.5f) == SenderCheck::Retry);
+    CHECK(m.active && m.from == 1 && m.dna == 25.f && net::dist(m.pos, nest) == 0.f);
+    CHECK(m.next_try > 10 && m.next_try <= 10.5 && m.sender_until == 12);
+    CHECK(claim(10.1, true, true, 380.5f) == SenderCheck::Retry);
+    CHECK(claim(10.2, true, true, 1.f) == SenderCheck::Accept);
+
+    for (auto scope : {lifecycle::kWorld, lifecycle::kSession}) {
+        m = {};
+        CHECK(claim(20, false, false, 0.f) == SenderCheck::Retry);
+        CHECK(claim(21.9, true, true, 90.f) == SenderCheck::Retry); // No radius increase for sender lag.
+        CHECK(claim(22, true, true, 380.5f) == SenderCheck::Reject);
+        CHECK(claim(22, true, false, 0.f) == SenderCheck::Reject);
+        CHECK(m.active && !m.sender_expired(21.99) && m.sender_expired(22));
+        lifecycle::reset(scope, true);
+        CHECK(!m.active && !m.sender_until);
+    }
+    CHECK(claim(30, false, true, 80.f) == SenderCheck::Accept);
+    CHECK(claim(30, true, true, 120.f) == SenderCheck::Accept); // Existing streaming allowance.
+}
 
 static game::LiveRef local_npc;
 bool game::alive(const game::LiveRef& r)
@@ -1720,6 +1750,7 @@ int main(int argc, char** argv)
     test_realign_rule();
     test_lifecycle();
     test_fingerprint();
+    test_migration_sender();
     test_call_guard();
     test_off_main();
     test_proxy_rules();

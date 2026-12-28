@@ -3,6 +3,7 @@
 #pragma once
 
 #include <map>
+#include <utility>
 
 #include "civ_rivals_logic.h"
 #include "net/dbpf.h"
@@ -40,6 +41,25 @@ dbpf::Key resolve_draft_model(const DraftApplyMsg& m, uint8_t winner, WinnerDesi
 struct AppliedDesign {
     uint32_t orig[3] = {};
     uint32_t applied[3] = {};
+    uint32_t stripped_pol = 0;
+
+    // Return true when the native key must stay parked because Air re-locked during the save.
+    bool save_slot(bool start, uint32_t* slot, uint32_t pol, bool locked)
+    {
+        if (start) {
+            stripped_pol = std::equal(slot, slot + 3, applied) && !std::equal(slot, slot + 3, orig) ? pol : 0;
+            if (stripped_pol)
+                std::copy_n(orig, 3, slot);
+        } else if (std::exchange(stripped_pol, 0u) == pol && pol && std::equal(slot, slot + 3, orig)) {
+            if (locked) {
+                std::fill_n(slot, 3, 0u);
+                return true;
+            }
+            if (applied[0])
+                std::copy_n(applied, 3, slot);
+        }
+        return false;
+    }
 };
 
 inline std::array<uint32_t, 3> air_restore_key(const uint32_t* cur, const AppliedDesign* record)
@@ -126,12 +146,14 @@ struct HostDraftQueue {
     bool needs_drain() const { return has_buyer() || show_due; }
 
     // Run only outside Present. Apply the last picks before opening the advance UI.
-    void drain()
+    void drain(bool (*air_locked)(const HostDraftPick&) = nullptr)
     {
+        bool retrying = false;
         std::vector<HostDraftPick> picks;
         picks.swap(pending);
         for (auto& pick : picks) {
-            if (pick.actor < kMaxPlayers) {
+            // A lost fourth city can lock a paid design indefinitely. Retry when unlocked.
+            if (pick.actor < kMaxPlayers && !(is_air_vehicle_design(pick.item_id) && air_locked && air_locked(pick))) {
                 if (apply(pick))
                     continue;
                 if (++pick.attempts >= kMaxAttempts) {
@@ -139,11 +161,12 @@ struct HostDraftQueue {
                         dropped(pick);
                     continue;
                 }
+                retrying = true;
             }
             pending.push_back(std::move(pick));
         }
-        // A disconnected buyer still owns the pick but cannot hold up everyone else's advance UI.
-        if (show_due && !has_buyer() && show()) {
+        // Neither a disconnected buyer nor a locked design can hold up everyone else's advance UI.
+        if (show_due && !retrying && show()) {
             show_due = false;
             shown = true;
         }
@@ -210,7 +233,7 @@ public:
         return true;
     }
 
-    void drain(double now, uint32_t epoch, bool can_apply)
+    void drain(double now, uint32_t epoch, bool can_apply, bool (*air_locked)(uint8_t) = nullptr)
     {
         if (!queued)
             return;
@@ -218,6 +241,10 @@ public:
         if (epoch != queued_epoch || !can_apply)
             return;
         std::erase_if(pending, [&](Pick& p) {
+            if (is_air_vehicle_design(p.msg.design_id) && air_locked && air_locked(p.msg.target_pid)) {
+                p.attempted_at = -1;
+                return false;
+            }
             // A late package must never pick up a new occupant's species line.
             const bool same = !owner || (!p.owner.empty() && owner(p.winner) == p.owner);
             if (apply(p.msg, same ? p.winner : 0))
@@ -309,8 +336,14 @@ struct DraftWork {
         return sync_epoch == epoch && playable;
     }
 
-    void forget(uint8_t pid)
+    void forget(uint8_t pid, const std::string& buyer = {}, uint32_t pol = 0)
     {
+        // The host retains the immutable offer. Replay delivery (including SK_DRAFT_APPLY)
+        // on a matching reclaim without consuming another pick or paying the winner again.
+        if (!buyer.empty() && pol)
+            for (const auto& [slot, key] : applied)
+                if (slot.first == pid)
+                    host.receive({255, slot.second, "reclaim", buyer, pol});
         host.forget(pid);
         guest.forget(pid);
         if (race_winner == pid)
@@ -341,13 +374,12 @@ struct DraftWork {
     // kLoad closes the engine world even on a vehicle editor return. Retain only campaign data.
     bool keep_campaign(bool loading, bool in_civ, const std::string& current)
     {
-        if (!obligations())
-            return false;
+        // The first paid pick can arrive while the guest is already in the editor.
         if (loading) {
             suspended = true;
             return true;
         }
-        if (!in_civ || (!suspended && campaign.empty()))
+        if (!in_civ || (!suspended && (campaign.empty() || !obligations())))
             return false;
         if (!current.empty() && current != campaign)
             return false;

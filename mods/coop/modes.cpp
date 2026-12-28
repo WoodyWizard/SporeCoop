@@ -1529,7 +1529,9 @@ std::string cell_puppet_anims()
     return out;
 }
 
-static CellTasks g_cell_removals, g_cell_creates;
+static CellTasks g_cell_removals, g_cell_creates, g_cell_kills;
+LIFECYCLE_STATE("modes.cell_kills", lifecycle::kSession | lifecycle::kWorld, nullptr,
+                [] { g_cell_kills.reset(); }, [] { return g_cell_kills.actions.size(); });
 LIFECYCLE_STATE("modes.cell_creates", lifecycle::kSession | lifecycle::kWorld, nullptr,
                 [] { g_cell_creates.reset(); }, [] { return g_cell_creates.actions.size(); });
 WORLD_STATE("modes.cell_removals", nullptr, [] { g_cell_removals.reset(); },
@@ -1542,6 +1544,7 @@ void cell_forget()
 {
     g_cell_removals.reset();
     g_cell_creates.reset();
+    g_cell_kills.reset();
     g_cell_ids.clear();
     g_cell_pose.clear();
 }
@@ -1571,10 +1574,30 @@ void cell_create_later(uint32_t id, std::function<void()> create)
                            g_host_for_modes->run_outside_frame, drain_cell_creates);
 }
 
+static void drain_cell_kills(void* ticket)
+{
+    g_cell_kills.drain(ticket, cell_pool_base(), game::stage_epoch(kCell));
+}
+
+void cell_kill_later(uint32_t idx, std::function<void(uint8_t*)> kill)
+{
+    g_cell_kills.kill(idx, cell_pool_base(), game::stage_epoch(kCell), cell_at, std::move(kill),
+                      g_host_for_modes->run_outside_frame, drain_cell_kills);
+}
+
 bool cell_destroy_pending(uint32_t idx)
 {
     return !g_cell_removals.actions.empty() &&
            g_cell_removals.pending(idx, cell_pool_base(), game::stage_epoch(kCell));
+}
+
+// Reserve the target against other guest actions, but keep transmitting its mirror until death.
+uint8_t* cell_action_target(uint32_t idx)
+{
+    if (cell_destroy_pending(idx) ||
+        (!g_cell_kills.actions.empty() && g_cell_kills.pending(idx, cell_pool_base(), game::stage_epoch(kCell))))
+        return nullptr;
+    return cell_at(idx);
 }
 
 static void destroy_cell_now(uint32_t idx, bool loot)
@@ -1597,7 +1620,7 @@ static void drain_cells(void* ticket)
 void drain_cells_on_unload()
 {
     if (!g_cell_removals.actions.empty())
-        drain_cells((void*)g_cell_removals.ids.ticket);
+        drain_cells((void*)g_cell_removals.ticket);
 }
 
 void cell_destroy(uint32_t idx, bool loot)

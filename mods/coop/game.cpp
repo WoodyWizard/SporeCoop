@@ -2420,11 +2420,9 @@ void* spawn_creature(const net::Vec3& pos, void* species, void* herd, bool reuse
 // guest's own game claimed the nest when it arrived there and cast the family the update filter
 // was removing, docs/re/creature.md 16). Creatures we remove while a cinematic plays go when it is
 // over.
-// the creature world the pointers belong to: the noun manager's avatar (it stays through the
-// editors, a load or a stage change replaces it) and the world counter (BUG-0119: a reused avatar
-// address is not the same world)
 bool inside_frame() { return sk_inside_frame(H); }
 
+// Use the avatar and Creature epoch only until the world tracker has a serial.
 static WorldToken world_now()
 {
     void* nm = g_ready ? cdecl_call<void*>(a_NounGet) : nullptr;
@@ -2555,8 +2553,13 @@ static void drain_destroys(void* ticket)
 
 bool can_unload()
 {
-    // Session teardown itself may retire more cinematic actors.
-    if (leaving_stage() || (g_destroy_defer && in_creature_stage() && cinematic_playing()))
+    if (leaving_stage())
+        return false;
+    // Teardown can retire a puppet or the Tribe epic even with an empty queue.
+    uint32_t stage = mode_id();
+    if (stage == stage_epoch::kEdit || stage == stage_epoch::kEditor)
+        stage = world_id::tracker().cur.mode;
+    if (g_destroy_later.blocks_unload(g_destroy_defer && cinematic_playing(), stage))
         return false;
     drain_destroys_on_unload();
     return g_destroy_later.entries.empty();

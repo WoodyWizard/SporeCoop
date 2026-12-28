@@ -97,6 +97,23 @@ static void test_rebound_scale()
     wanted[scale] = 1.5f;
     apply();
     CHECK(b == 1.5f);
+
+    // A distant citizen sent a scale but was never in the guest's WOBJ radius.
+    binds.clear();
+    b = 1.f;
+    auto forget = [&](uint8_t kind, uint16_t id) { forget_values(wanted, kind, id); };
+    struct Item { void* p; uint32_t id; };
+    wobj::each_field(std::vector<Item>{{&a, 0x10005}}, [&](uint16_t id, void* p, void*) {
+        wanted[key(K_CIV_CITIZEN, F_SCALE, id)] = *static_cast<float*>(p);
+    }, nullptr);
+    CHECK(wanted.at(scale) == 2.f && !wobj::bound_field(binds, 5, citizen));
+    wobj::bind_copy(binds, 0x20005, current, K_CIV_CITIZEN, forget);
+    apply();
+    CHECK(b == 1.f && !wanted.count(scale) && wanted.at(other) == 3.f);
+    wanted[scale] = 1.25f; // First update after binding. A repeated snapshot keeps it.
+    wobj::bind_copy(binds, 0x20005, current, K_CIV_CITIZEN, forget);
+    apply();
+    CHECK(b == 1.25f);
 }
 
 static void test_world_snapshots()

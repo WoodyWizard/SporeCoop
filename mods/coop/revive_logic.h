@@ -185,7 +185,7 @@ struct Watch {
 
     void give_up()
     {
-        death_confirmed(); // Also sent for a Sea Monster respawn without PF_DEAD.
+        // A manual give-up can arrive while the guest is still down at 1 HP.
         if (pending())
             gave_up = true;
     }
@@ -196,10 +196,10 @@ struct Watch {
             begin = now - kWindowS;
     }
 
-    void finish(bool lethal, double now, bool has_peer = true)
+    void finish(bool lethal, double now, bool dead = false)
     {
         active = interrupted = false;
-        awaiting_death_until = lethal && has_peer && !gave_up ? now + 7.0 : -1;
+        awaiting_death_until = lethal && !dead ? now + 7.0 : -1;
     }
 
     // BUG-1924: a stale or missing position ends proximity credit only. A retry of this knockout

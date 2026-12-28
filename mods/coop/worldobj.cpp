@@ -2557,7 +2557,7 @@ static void reconcile(int k, double now, bool fresh)
         b.serial = l.id;
         b.local_st = l.st;
         g_st[k].bound++;
-        return G.binds.emplace(id, b).first->second;
+        return bind_copy(G.binds, id, b, K.field_kind, fields::forget_id);
     };
     bool nearest = K.pair_nearest && (!K.place_fix || *K.place_fix);
     std::vector<uint32_t> newids; // (nearest) host objects without a bind, bound after the loop

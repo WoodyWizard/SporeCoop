@@ -284,6 +284,90 @@ static void test_draft_admission_and_advance()
     assert(shows == 1 && q.shown && !q.needs_drain());
 }
 
+static void test_paid_air_relocks()
+{
+    constexpr uint32_t air = 0x441CD3E6u;
+    static bool unlocked = true;
+    static uint32_t host_key = 0, guest_key = 0;
+    HostDraftQueue host{[](const HostDraftPick&) {
+        if (unlocked)
+            host_key = 70;
+        return unlocked;
+    }, [] { return true; }};
+    host.snapshot(2, "winner", [](uint32_t) { return dbpf::Key{70, 71, 72}; });
+    std::array<PlayerNation, kMaxPlayers> nations{};
+    nations[1] = {1, 0x1001, {}, 0, true};
+    assert(host.can_pick(1, air, nations, false, [&](uint8_t pid) { return &nations[pid]; },
+                         [](PlayerNation*) { return unlocked; }));
+    host.receive({1, air, "vehicle", "buyer", 0x1001});
+    unlocked = false; // Lost the fourth city after payment, before the outside-frame callback.
+    host.tick(true, false);
+    for (unsigned i = 0; i <= HostDraftQueue::kMaxAttempts; ++i)
+        host.drain([](const HostDraftPick&) { return !unlocked; });
+    assert(!host_key && host.shown && host.pending.size() == 1 && !host.pending.front().attempts);
+    unlocked = true;
+    host.drain([](const HostDraftPick&) { return !unlocked; });
+    assert(host_key == 70 && host.pending.empty());
+
+    GuestDraftQueue guest([](const DraftApplyMsg& m, uint8_t) {
+        if (unlocked)
+            guest_key = m.key[0];
+        return unlocked;
+    });
+    guest.receive({1, air, {host_key, 71, 72}, 2}, 0);
+    unlocked = false; // The guest city list can lag behind the host's.
+    for (int i = 0; i <= 80; ++i) {
+        assert(guest.schedule(4));
+        guest.drain(i * 0.25, 4, true, [](uint8_t) { return !unlocked; });
+    }
+    assert(!guest_key && guest.schedule(4));
+    unlocked = true;
+    guest.drain(21, 4, true, [](uint8_t) { return !unlocked; });
+    assert(guest_key == 70 && guest.empty());
+}
+
+static void test_draft_save_slots()
+{
+    using Slot = std::array<uint32_t, 3>;
+    AppliedDesign rec{{0, 0, 0}, {70, 71, 72}};
+    const Slot paid{70, 71, 72};
+    Slot slot{};
+    rec.save_slot(true, slot.data(), 0x1001, true);
+    rec.save_slot(false, slot.data(), 0x1001, true);
+    assert(slot == Slot{}); // The fourth city was lost and Air was already cleared.
+    rec.save_slot(true, slot.data(), 0x1001, false);
+    rec.save_slot(false, slot.data(), 0x1001, false);
+    assert(slot == Slot{}); // An untouched zero slot is not proof of a save swap.
+    slot = paid;
+    rec.save_slot(true, slot.data(), 0x1001, false);
+    assert(slot == Slot{});
+    rec.save_slot(false, slot.data(), 0x1001, true);
+    assert(slot == Slot{}); // Recheck the unlock on save end.
+    slot = paid;
+    rec.save_slot(true, slot.data(), 0x1001, false);
+    rec.save_slot(false, slot.data(), 0x1001, false);
+    assert(slot == paid);
+    rec.save_slot(true, slot.data(), 0x1001, false);
+    slot[2] = 1;
+    rec.save_slot(false, slot.data(), 0x1001, false);
+    assert((slot == Slot{0, 0, 1}));
+    slot = paid;
+    rec.save_slot(true, slot.data(), 0x1001, false);
+    rec.save_slot(false, slot.data(), 0x1002, false);
+    assert(slot == Slot{} && !rec.stripped_pol);
+
+    AppliedDesign npc{{11, 12, 13}, {}};
+    slot = {};
+    npc.save_slot(true, slot.data(), 0x1001, true);
+    assert((slot == Slot{11, 12, 13})); // Only the original NPC key goes to disk.
+    npc.save_slot(false, slot.data(), 0x1001, true);
+    assert(slot == Slot{});
+    slot = {11, 12, 13};
+    npc.save_slot(true, slot.data(), 0x1001, true);
+    npc.save_slot(false, slot.data(), 0x1001, true);
+    assert((slot == Slot{11, 12, 13})); // No inverse swap when the slot already held the NPC key.
+}
+
 static void test_draft_buyer_rejoins()
 {
     static unsigned delivered = 0;
@@ -304,6 +388,37 @@ static void test_draft_buyer_rejoins()
     assert(q.needs_drain());
     q.drain();
     assert(delivered == 1 && q.pending.empty());
+}
+
+static void test_applied_draft_reclaim()
+{
+    using dbpf::Key;
+    constexpr uint32_t did = 0x7D433FADu, pol = 0x1001;
+    static const Key paid{70, 71, 72}, original{60, 61, 62};
+    static uint32_t applied = 0;
+    static Key culture = original;
+    static DraftWork work{{[](const HostDraftPick& pick) {
+        return work.apply(pick.actor, pick.item_id, work.host.offered.at(pick.item_id), applied,
+                          [](Key key) { culture = key; return true; });
+    }, nullptr}, GuestDraftQueue(nullptr)};
+    work.host.snapshot(2, "winner", [](uint32_t id) { return id == did ? paid : Key{}; });
+    work.host.receive({1, did, "vehicle", "buyer", pol});
+    work.host.drain();
+    assert(culture == paid && applied == 1);
+    work.forget(1, "buyer", pol);
+    culture = original; // The disconnected nation reverts to its native culture.
+    assert(work.preferred(1, did, original) == original);
+    work.host.reclaim(1, "replacement", pol);
+    work.host.reclaim(3, "buyer", pol + 1);
+    work.host.drain();
+    assert(culture == original && applied == 1);
+    work.host.reclaim(3, "buyer", pol);
+    work.host.drain();
+    assert(culture == paid && applied == 2 && work.preferred(3, did, original) == paid);
+    work.forget(3, "buyer", 0); // Guests clear the slot and leave replay to the host.
+    assert(work.host.pending.empty() && work.preferred(3, did, original) == original);
+    work.clear();
+    assert(!work.held());
 }
 
 static void test_draft_visible_models()
@@ -432,6 +547,37 @@ static void test_paid_draft_and_regular_sync()
     work.schedule_sync(9, post, run);
     lifecycle::reset(lifecycle::kWorld, true);
     assert(!work.held() && lifecycle::fingerprint().hash == cold);
+}
+
+static void test_first_draft_inside_editor()
+{
+    static dbpf::Key visible;
+    DraftWork work{{nullptr, nullptr}, GuestDraftQueue([](const DraftApplyMsg& msg, uint8_t winner) {
+        assert(msg.target_pid == 1 && winner == 2);
+        visible = {msg.key[0], msg.key[1], msg.key[2]};
+        return true;
+    })};
+    work.campaign = "game0/a.spo";
+    work.sync_queued = true;
+    assert(!work.obligations());
+    auto change = [&](bool load, const std::string& slot) {
+        if (work.keep_campaign(load, !load, slot))
+            work.cancel_callbacks();
+        else
+            work.clear();
+    };
+    change(true, {}); // kLoad closes Civ before the first SK_DRAFT_APPLY arrives.
+    assert(!work.callbacks());
+    work.guest.receive({1, 0x7D433FADu, {70, 71, 72}, 2}, 0);
+    change(false, "game0/a.spo");
+    assert(work.guest.schedule(2));
+    work.guest.drain(1, 2, !work.suspended);
+    assert((visible == dbpf::Key{70, 71, 72}) && work.guest.empty());
+
+    change(true, {});
+    work.guest.receive({1, 0x7D433FADu, {80, 81, 82}, 2}, 0);
+    change(false, "game1/a.spo");
+    assert(!work.held());
 }
 
 static void test_guest_draft_resolution()
@@ -1965,9 +2111,13 @@ int main()
     test_gifts_and_stage_win();
     test_host_draft_dispatch();
     test_draft_admission_and_advance();
+    test_paid_air_relocks();
+    test_draft_save_slots();
     test_draft_buyer_rejoins();
+    test_applied_draft_reclaim();
     test_draft_visible_models();
     test_paid_draft_and_regular_sync();
+    test_first_draft_inside_editor();
     test_guest_draft_resolution();
     test_draft_and_wire_codecs();
     test_bidirectional_native_npc_diplomacy_sync();

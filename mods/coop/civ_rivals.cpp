@@ -456,7 +456,7 @@ struct PendingTakeoverNotice {
     bool pending = false;
 };
 static PendingTakeoverNotice g_pending_takeover[kMaxPlayers]; // BUG-2031: defer takeover notice until guest enters kCiv
-static std::map<std::pair<uint32_t, uint32_t>, std::array<uint32_t, 3>> g_saved_air_designs; // BUG-2032: cleared NPC air keys
+static std::map<std::pair<uint32_t, uint32_t>, AppliedDesign> g_saved_air_designs; // BUG-2032: cleared NPC air keys
 static double g_last_sw_cap_notice = -100.0;   // BUG-2033: throttle superweapon capital protection toast
 static double g_last_buy_block_notice = -100.0; // BUG-2033: throttle invalid buyout toast
 static bool g_in_global_sw_launch = false; // GD-36: suppress 0x05776D99 auto-war during Tier-3 global superweapon
@@ -908,6 +908,12 @@ static bool civ_air_unlocked(void* civ)
            civ::vec_of((uint8_t*)civ + civ::kCivCities).size() >= 4;
 }
 
+static bool draft_air_locked(uint8_t actor)
+{
+    void* gc = civ_of_player(actor);
+    return gc && !civ_air_unlocked(gc);
+}
+
 bool my_air_unlocked()
 {
     void* mc = active() ? my_civ() : civ::player_civ();
@@ -934,7 +940,8 @@ static void enforce_civ_air_designs(void* civ)
                 if (!g_saved_air_designs.count(mk)) {
                     // Losing the fourth city can re-lock an already applied design.
                     auto it = g_applied_designs.find({(uint8_t)player_of_pol(pol), did});
-                    g_saved_air_designs[mk] = air_restore_key(cur, it == g_applied_designs.end() ? nullptr : &it->second);
+                    const auto orig = air_restore_key(cur, it == g_applied_designs.end() ? nullptr : &it->second);
+                    std::copy_n(orig.data(), 3, g_saved_air_designs[mk].orig);
                 }
                 thiscall<void>(a_CivSetDesign, civ, did, kZeroKey);
             }
@@ -947,7 +954,7 @@ static void enforce_civ_air_designs(void* civ)
                 continue;
             uint32_t* cur = thiscall<uint32_t*>(civ::a_DesignKey, civ, (int)did);
             if (!cur || (!cur[0] && !cur[1] && !cur[2]))
-                thiscall<void>(a_CivSetDesign, civ, did, it->second.data());
+                thiscall<void>(a_CivSetDesign, civ, did, it->second.orig);
             g_saved_air_designs.erase(it);
         }
     }
@@ -1286,7 +1293,7 @@ static void save_guest_designs_strip(bool start)
     // TCV-03: Do not early-return before restoring g_saved_air_designs when g_applied_designs is empty.
     if (!civ::a_DesignKey)
         return;
-    for (const auto& [k, rec] : g_applied_designs) {
+    for (auto& [k, rec] : g_applied_designs) {
         uint8_t pid = k.first;
         uint32_t did = k.second;
         if (pid >= kMaxPlayers || !g_nations[pid].assigned)
@@ -1297,28 +1304,18 @@ static void save_guest_designs_strip(bool start)
         uint32_t* slot = thiscall<uint32_t*>(civ::a_DesignKey, gc, (int)did);
         if (!slot || !skg::readable(slot, 12))
             continue;
-        if (start && !memcmp(slot, rec.applied, sizeof rec.applied)) {
-            memcpy(slot, rec.orig, 12);
-        } else if (!start && !memcmp(slot, rec.orig, sizeof rec.orig)) {
-            memcpy(slot, rec.applied, 12);
-        }
+        const uint32_t pol = g_nations[pid].pol_id;
+        if (rec.save_slot(start, slot, pol, !start && is_air_vehicle_design(did) && !civ_air_unlocked(gc)))
+            std::copy_n(rec.orig, 3, g_saved_air_designs[{pol, did}].orig);
     }
-    // BUG-2032: Temporarily restore cleared NPC air keys during save so savegames stay intact, then re-zero on end.
-    if (!g_saved_air_designs.empty() && civ::a_DesignKey) {
-        for (const auto& [pk, orig] : g_saved_air_designs) {
-            void* gc = civ_by_pol(pk.first);
-            if (!gc)
-                continue;
-            uint32_t* slot = thiscall<uint32_t*>(civ::a_DesignKey, gc, (int)pk.second);
-            if (!slot || !skg::readable(slot, 12))
-                continue;
-            if (start && !slot[0] && !slot[1] && !slot[2]) {
-                memcpy(slot, orig.data(), 12);
-            } else if (!start && !civ_air_unlocked(gc) && slot[0] == orig[0] && slot[1] == orig[1] &&
-                       slot[2] == orig[2]) {
-                memset(slot, 0, 12);
-            }
-        }
+    // BUG-2032: serialize the original NPC keys, then clear only the slots we actually swapped.
+    for (auto& [pk, rec] : g_saved_air_designs) {
+        void* gc = civ_by_pol(pk.first);
+        if (!gc)
+            continue;
+        uint32_t* slot = thiscall<uint32_t*>(civ::a_DesignKey, gc, (int)pk.second);
+        if (slot && skg::readable(slot, 12))
+            rec.save_slot(start, slot, pk.first, !start && !civ_air_unlocked(gc));
     }
 }
 
@@ -1685,11 +1682,11 @@ static void restore_all_applied()
         restore_applied_for_player(pid, pol, gc);
     }
     if (!g_saved_air_designs.empty() && civ::a_DesignKey) {
-        for (const auto& [pk, orig] : g_saved_air_designs) {
+        for (const auto& [pk, rec] : g_saved_air_designs) {
             if (void* gc = civ_by_pol(pk.first)) {
                 uint32_t* slot = thiscall<uint32_t*>(civ::a_DesignKey, gc, (int)pk.second);
                 if (slot && skg::readable(slot, 12) && !slot[0] && !slot[1] && !slot[2])
-                    memcpy(slot, orig.data(), 12);
+                    memcpy(slot, rec.orig, 12);
             }
         }
         g_saved_air_designs.clear();
@@ -2032,11 +2029,11 @@ static void reset_state(bool defer_native, bool keep_draft, bool discard_native)
                     restore_applied_entries(gc, has_s ? &srec : nullptr, drecs);
             }
             if (!saved_air_restore.empty() && civ::a_DesignKey) {
-                for (const auto& [pk, orig] : saved_air_restore) {
+                for (const auto& [pk, rec] : saved_air_restore) {
                     if (void* gc = civ_by_pol(pk.first)) {
                         uint32_t* slot = thiscall<uint32_t*>(civ::a_DesignKey, gc, (int)pk.second);
                         if (slot && skg::readable(slot, 12) && !slot[0] && !slot[1] && !slot[2])
-                            memcpy(slot, orig.data(), 12);
+                            memcpy(slot, rec.orig, 12);
                     }
                 }
             }
@@ -2192,7 +2189,6 @@ static void on_lifecycle_event(const lifecycle::Ctx& c)
             std::erase_if(g_away_diplo_spends, [pid](const AwayDiploSpend& x) { return x.from == pid; });
             std::erase_if(g_away_comm_actions, [pid](const AwayCommAction& x) { return x.from == pid; });
             std::erase_if(g_away_inf_charges, [pid](const AwayInfCharge& x) { return x.actor == pid; });
-            g_drafts.forget(pid);
             std::erase_if(g_away_npc_infs, [pid](const AwayNpcInf& x) { return x.actor == pid || x.rival_id == pid; });
             for (auto it = g_npc_offer_cooldown.begin(); it != g_npc_offer_cooldown.end();)
                 it = (it->first.first == pid) ? g_npc_offer_cooldown.erase(it) : std::next(it);
@@ -2203,6 +2199,8 @@ static void on_lifecycle_event(const lifecycle::Ctx& c)
             std::vector<std::pair<uint32_t, AppliedDesign>> drecs;
             const bool was_host = is_host();
             const uint32_t wepoch = game::world_epoch();
+            const std::string pkey = g_slot_key[pid].empty() ? player_stable_key(pid) : g_slot_key[pid];
+            g_drafts.forget(pid, pkey, was_host && g_nations[pid].assigned ? g_nations[pid].pol_id : 0u);
 
             if (g_nations[pid].assigned) {
                 pol = g_nations[pid].pol_id;
@@ -2227,7 +2225,6 @@ static void on_lifecycle_event(const lifecycle::Ctx& c)
                 }
                 // BUG-1581 / BUG-2031: persist player_key -> pol_id and spec_pick_locked across disconnect/reconnect!
                 if (g_fix_civ_rejoin_nation) {
-                    std::string pkey = !g_slot_key[pid].empty() ? g_slot_key[pid] : player_stable_key(pid);
                     if (!pkey.empty() && pol) {
                         double now = now_s();
                         if (g_takeover_at[pid] >= 0.0)
@@ -2367,6 +2364,10 @@ static bool g_rivals_designs_reg = species::on_change("civ_rivals.designs", [](u
 static void on_save_start()
 {
     g_in_save = true;
+    for (auto& [k, rec] : g_applied_designs)
+        rec.stripped_pol = 0;
+    for (auto& [k, rec] : g_saved_air_designs)
+        rec.stripped_pol = 0;
     restore_perspective(true);
     save_guest_designs_strip(true);
 }
@@ -6206,6 +6207,7 @@ static bool host_apply_draft_pick(const HostDraftPick& pick)
             return record_and_apply_design(actor, civ_of_player(actor), item_id, design);
         }))
         return false;
+    g_assign_dirty = true;
     const uint8_t winner = g_drafts.host.winner;
     const uint8_t source = winner < kMaxPlayers ? g_drafts.host.source(g_slot_key[winner]) : 0;
     DraftApplyMsg dm{actor, item_id, {key.instance, key.type, key.group}, source};
@@ -6792,11 +6794,11 @@ static void host_drain_away_ops()
         drained = true;
     }
     g_drafts.host.tick(g_transition_ready, rivals::draft_state().active);
-    if (g_drafts.host.needs_drain()) {
-        if (!g_drafts.host.pending.empty())
-            g_assign_dirty = true;
-        g_drafts.host.drain();
-    }
+    if (g_drafts.host.needs_drain())
+        g_drafts.host.drain([](const HostDraftPick& p) {
+            return g_slot_key[p.actor] == p.buyer && g_nations[p.actor].pol_id == p.pol_id &&
+                   draft_air_locked(p.actor);
+        });
     if (drained) {
         g_assign_dirty = true;
         if (H && M)
@@ -6973,7 +6975,7 @@ void tick(double now)
                 if ((uintptr_t)generation != g_drafts.generation)
                     return;
                 g_drafts.guest.drain(now_s(), game::stage_epoch(modes::kCiv),
-                                     active() && is_guest() && design_ready());
+                                     active() && is_guest() && design_ready(), draft_air_locked);
             }, (void*)(uintptr_t)g_drafts.generation);
         }
     }

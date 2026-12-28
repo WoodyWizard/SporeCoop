@@ -973,6 +973,7 @@ static void chunk(Chunk_t orig, uint32_t eater, uint32_t victim, uint32_t a, uin
 void SK_CDECL h_ChunkA(uint32_t e, uint32_t v, uint32_t a, uint32_t b, float dt) { chunk(o_ChunkA, e, v, a, b, dt); }
 void SK_CDECL h_ChunkB(uint32_t e, uint32_t v, uint32_t a, uint32_t b, float dt) { chunk(o_ChunkB, e, v, a, b, dt); }
 
+void guest_kill_later(uint32_t idx, uint32_t killer, bool use_res, int type, float dt);
 KillCell_t o_KillCell;
 std::unordered_map<uintptr_t, uint32_t> g_destroy_callers; // diagnostics: who destroyed a mirror
 bool SK_CDECL h_KillCell(uint8_t* c, uint32_t killer, void* res, bool by_player, int type, float dt)
@@ -1004,6 +1005,11 @@ bool SK_CDECL h_KillCell(uint8_t* c, uint32_t killer, void* res, bool by_player,
     if (g_in_guest_attack) // BUG-0714: a guest's attack replayed through the game is a player's kill
         by_player = true;
     bool npc = in_cell() && c && c != avatar() && !modes::cell_is_puppet(c) && !F<uint8_t>(c, kDying) && !F<uint8_t>(c, kDead);
+    if (npc && g_in_guest_attack && game::inside_frame()) {
+        // DamageCell can call us directly on a lethal replayed hit (EP1 0xE7A8D8).
+        guest_kill_later(F<uint32_t>(c, 0), killer, res != nullptr, type, dt);
+        return true;
+    }
     bool allow_local = is_guest() && !g_solo && in_cell() && c && c != avatar() && !modes::cell_is_puppet(c) &&
                        !g_host_of.count(F<uint32_t>(c, 0)) &&
                        (is_recent_goldie(c, F<uint32_t>(c, 0)) || rivals_active());

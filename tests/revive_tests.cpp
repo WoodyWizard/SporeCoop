@@ -153,11 +153,16 @@ static void wipe()
 static void helper_recovery()
 {
     Watch w{7, true, 10};
-    w.lose_state(); // Guest in editor at expiry, no fresh peer to report a death.
+    w.lose_state(); // Still connected at expiry, but PlayerState is stale.
     CHECK(interrupted_expired(w, 70, kWindowS));
     w.finish(true, 70, false);
+    w.observe_peer(71, false, kHoldHealth);
+    CHECK(w.blocks_helper());
+    w.observe_peer(72, true, 0.f);
     CHECK(!w.blocks_helper());
 
+    w.finish(true, 73, true); // PF_DEAD already set when the host delivers the verdict.
+    CHECK(!w.blocks_helper());
     w.finish(true, 80);
     w.observe_peer(81, false, 1.f);
     CHECK(w.blocks_helper()); // Pre-verdict held HP.
@@ -177,12 +182,33 @@ static void helper_recovery()
     CHECK(!w.blocks_helper());
     w.finish(true, 101);
     CHECK(sea_monster_respawned(0, false, 0));
-    w.give_up(); // K_GIVE_UP from died_while_down after K_RESULT.
+    w.give_up(); // A late K_GIVE_UP can precede the hatchling's PlayerState.
+    CHECK(w.blocks_helper());
+    w.observe_peer(102, false, 25.f);
     CHECK(!w.blocks_helper());
+
+    Watch neighbor{8, true, 102};
     w = {9, true, 102};
-    w.give_up();
+    w.give_up(); // Manual K_GIVE_UP while still held at 1 HP.
     CHECK(w.gave_up && step(w, false, 103, kWindowS) == Step::Expired);
     w.finish(true, 103);
+    CHECK(!w.pending() && w.blocks_helper());
+    for (double at : {104., 104. + kHoldS}) {
+        w.observe_peer(at, false, kHoldHealth);
+        CHECK(step(neighbor, !w.blocks_helper(), at, kWindowS) == Step::Waiting);
+    }
+    CHECK(neighbor.near_since < 0);
+    Watch dead = w, recovered = w;
+    dead.observe_peer(106, true, 0.f);
+    CHECK(!dead.blocks_helper());
+    recovered.observe_peer(106, false, kHoldHealth + 1.f);
+    CHECK(recovered.blocks_helper());
+    recovered.observe_peer(107, false, kHoldHealth + 1.1f);
+    CHECK(!recovered.blocks_helper());
+    w.give_up(); // A duplicate cannot clear or extend the seven-second hold.
+    w.observe_peer(109.99, false, kHoldHealth);
+    CHECK(w.blocks_helper());
+    w.observe_peer(110, false, kHoldHealth);
     CHECK(!w.blocks_helper());
 }
 

@@ -1241,6 +1241,20 @@ static void deferred_bodies()
         queue.drain(world, [](LiveRef) { return true; }, drop, remove);
     CHECK(detached == 1 && retired == 1 && destroyed == 1);
     CHECK(queue.cinematic_count() == 1 && queue.entries.size() == 1);
+    // baby_game can clear mpAvatar or replace it while the same cocoon proxy is still listed.
+    auto live_proxy = [&](LiveRef r) { return r.p == proxy.p && r.serial == proxy.serial && r.noun == proxy.noun; };
+    token.av = nullptr;
+    queue.drain(world, live_proxy, drop, remove);
+    CHECK(queue.find(proxy.p, proxy.serial) && queue.cinematic_count() == 1);
+    token.av = addr(6);
+    ++token.epoch;
+    queue.drain(world, live_proxy, drop, remove);
+    CHECK(owned(proxy.p) && detached == 1);
+    queue.drain(world, live_proxy, drop, [&](const LaterDestroy&) { ++destroyed; return true; });
+    CHECK(queue.entries.empty() && destroyed == 2);
+    // Before a world serial exists, retain the conservative avatar and epoch checks.
+    CHECK((WorldToken{addr(5), 10, 0} != WorldToken{nullptr, 10, 0}));
+    CHECK((WorldToken{addr(5), 10, 0} != WorldToken{addr(5), 11, 0}));
     pump.queued = true;
     const auto ticket = pump.generation;
     pump.reset();
@@ -1257,11 +1271,14 @@ namespace sk {
 static SkMod mod;
 static game::DestroyQueue bodies;
 static bool playing;
+static uint32_t stage;
 static int removed, unloads;
 static std::function<void()> next_frame, outside;
 static SkMod* find_mod(const std::string&) { return &mod; }
 static bool ready_to_unload(SkMod*)
 {
+    if (bodies.blocks_unload(playing, stage))
+        return false;
     bodies.drain([] { return game::WorldToken{}; }, [](auto) { return true; }, [](auto) {},
                  [](auto&) {
                      if (playing)
@@ -1344,6 +1361,24 @@ static void cinematic_reload()
     if (outside)
         std::exchange(outside, {})();
     CHECK(!mod.module && removed == 4 && unloads == 6);
+
+    // The Tribe epic is still live. Only epic_session_end would queue it.
+    CHECK(mod_reload("coop", error) && bodies.entries.empty());
+    stage = stage_epoch::kTribe;
+    playing = true;
+    CHECK(mod_reload("coop", error));
+    CHECK(next_frame && unloads == 6 && mod.generation == 7);
+    playing = false;
+    if (next_frame)
+        std::exchange(next_frame, {})();
+    if (outside)
+        std::exchange(outside, {})();
+    CHECK(!next_frame && unloads == 7 && mod.generation == 8);
+    CHECK(!bodies.blocks_unload(true, stage_epoch::kCiv));
+    CHECK(bodies.blocks_unload(true, stage_epoch::kCreature));
+    bodies.entries[addr(3)] = {{addr(3), 78, 0x18EB45E}, {}, true, true};
+    CHECK(bodies.blocks_unload(true, stage_epoch::kCiv));
+    bodies.entries.clear();
 }
 
 static void frame_probe()

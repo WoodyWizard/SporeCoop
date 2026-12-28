@@ -127,6 +127,17 @@ void each_field(const Items& all, Callback cb, void* u)
 }
 
 template <typename Bindings>
+auto& bind_copy(Bindings& binds, uint32_t id, const typename Bindings::mapped_type& copy,
+                uint8_t field_kind, auto forget)
+{
+    auto [it, inserted] = binds.emplace(id, copy);
+    // A field received before the first snapshot may belong to a distant object with the same low ID.
+    if (inserted && field_kind)
+        forget(field_kind, uint16_t(id));
+    return it->second;
+}
+
+template <typename Bindings>
 auto unbind(Bindings& binds, typename Bindings::iterator it, uint8_t field_kind, auto forget)
 {
     // Invalidate at removal, even when the new full ID bound first in this snapshot.

@@ -4,6 +4,7 @@
 #include <cstdio>
 
 #include "dna_ledger.h"
+#include "host_world.h"
 #define DNA_SESSION_PURE_ONLY
 #include "session_glue.cpp"
 #undef DNA_SESSION_PURE_ONLY
@@ -508,7 +509,19 @@ static void shared_wallet_and_legacy_cache()
     LegacyDnaSync sync;
     sync.observe(1, true); // MSG_HOST_WORLD on the ordered stream.
     CHECK(sync.accept(live.tail, 1, true)); // Initial 0.7.15 host.
-    sync.observe(0); // Loading or editor.
+    for (uint32_t mode : {host_world::kLoad, host_world::kEditor}) {
+        CHECK(host_world::classify(true, host_world::kCreature, 1, true, mode, 1, 1) ==
+              host_world::HostWorld::NotGated);
+        wallet = 155;
+        bar = 345;
+        sync.observe(0); // No current Creature world even when the previous save is known.
+        if (live_total_matches(live, 1, 0) && sync.accept(live.tail, 1, false))
+            apply(live.tail, live.total);
+        CHECK(wallet == 155 && bar == 345);
+    }
+    CHECK(!live_total_matches(live, 0, 0));
+    CHECK(!live_total_matches(live, 1, 2));
+    CHECK(live_total_matches(live, 1, 1));
     sync.observe(2);
     CHECK(!sync.accept(live.tail, 1, false)); // A late A packet must not be stamped as B.
     CHECK(!sync.accept(live.tail, 2, false)); // No fresh in-world host yet.
@@ -528,6 +541,7 @@ static void shared_wallet_and_legacy_cache()
     CHECK(sync.accept(live.tail, 2, true)); // Returning from the editor to B.
     sync.observe(3);
     live.tail = {true, 0, 321, 3};
+    CHECK(live_total_matches(live, 3, 0) && !live_total_matches(live, 1, 0)); // Tagged.
     CHECK(sync.accept(live.tail, 3, true)); // Tagged current total needs no extra round trip.
     CHECK(!away_total_matches(cache_away_total(live, 1), 1, 1));
 }
