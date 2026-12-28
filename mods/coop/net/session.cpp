@@ -699,8 +699,20 @@ void Session::send_state(PlayerState st)
     Writer w;
     st.write(w);
     for (auto& p : peers_)
-        if (p->accepted || role_ == Role::Client)
+        if (p->accepted || role_ == Role::Client) {
+            if (role_ == Role::Host && p->welcome_pending) {
+                if (p->conn.rel_acked(p->welcome_lo, p->welcome_hi)) {
+                    p->welcome_pending = false;
+                    p->has_init_pose = false;
+                    p->init_pose.clear();
+                } else {
+                    p->init_pose = w.data;
+                    p->has_init_pose = true;
+                    continue;
+                }
+            }
             p->conn.send_unreliable(MSG_PLAYER_STATE, w, true);
+        }
 }
 
 // BUG-0219: a peer that cannot join pieces gets a chat line that fits one packet (cut between two
@@ -998,7 +1010,12 @@ void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
             wl.write(w);
             if (test_welcome) // test seam (BUG-1281): another program's WELCOME bytes
                 w.data = test_welcome(p.id);
+            p.welcome_lo = p.conn.next_rel_id();
             p.conn.send_reliable(MSG_WELCOME, w);
+            p.welcome_hi = p.conn.next_rel_id();
+            p.welcome_pending = (p.welcome_lo != p.welcome_hi);
+            p.has_init_pose = false;
+            p.init_pose.clear();
             PlayerJoin pj;
             pj.p = {p.id, p.name, p.version};
             Writer wj;
@@ -1148,6 +1165,7 @@ void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
         welcome_world_ = wl.world; // BUG-0231: the host's world before its first state
         welcomed_ = true;
         p.accepted = true;
+        p.conn.ack_now(); // BUG-2130: promptly ACK WELCOME so host can release held initial pose
         p.caps = wl.caps;
         p.conn.peer_split = (wl.caps & CAP_SPLIT) != 0;
         if (g_fix.name_clean) { // BUG-0774
@@ -1379,13 +1397,30 @@ void Session::flush(uint32_t now)
 {
     std::vector<uint8_t> pkt;
     for (auto& p : peers_) {
+        if (role_ == Role::Host && p->welcome_pending && p->conn.rel_acked(p->welcome_lo, p->welcome_hi)) {
+            p->welcome_pending = false;
+            if (p->has_init_pose) {
+                Writer w;
+                w.data = std::move(p->init_pose);
+                p->has_init_pose = false;
+                p->init_pose.clear();
+                p->conn.send_unreliable(MSG_PLAYER_STATE, w, true);
+            }
+        }
         // the reliable bulk (world transfer) is paced by the ack window: all of it per flush on a short
         // round trip (LAN), a third on the internet; unreliable messages are stale by the next frame,
         // so they all go out (up to 64 more packets): a cell pool snapshot is one ~900-byte chunk per
         // 14 cells and used to push the player state queued after it past the limit
         int burst = p->conn.rtt_ms < 40.f ? (int)kAckWindow : (int)kAckWindow / 3;
-        for (int i = 0; (i < burst || (i < burst + 64 && p->conn.unreliable_queued() > 0)) && p->conn.build_packet(now, pkt); i++)
+        for (int i = 0; i < burst || (i < burst + 64 && p->conn.unreliable_queued() > 0); i++) {
+            // BUG-2129: reserve packet 1 inside the normal burst after the first pose packet for
+            // eligible reliable work so continuous unreliable snapshots cannot starve chat or events.
+            // BUG-2130: pack reliable first while a joining peer's WELCOME has not been acknowledged.
+            bool rel_first = (role_ == Role::Host && p->welcome_pending) || (i == 1 && i < burst);
+            if (!p->conn.build_packet(now, pkt, rel_first))
+                break;
             tr_->send_to(p->conn.remote, pkt.data(), pkt.size());
+        }
         p->conn.drop_unreliable();
         auto& st = p->conn.stats; // BUG-0612: an unreliable message too big for any packet, said (the first, then 1 in 100)
         if (st.unrel_too_big != st.unrel_too_big_logged && (st.unrel_too_big_logged == 0 || st.unrel_too_big % 100 == 0)) {

@@ -47,6 +47,13 @@ struct Peer {
     uint64_t win_relay = 0, win_in = 0, in_seen = 0;
     bool drop_asked = false;
     std::string drop_text; // what the guest is told (REJECT)
+    // BUG-2130: host tracks the reliable range of MSG_WELCOME (including fragments) and holds only
+    // the freshest initial pose until WELCOME is acknowledged so loss, reordering, or fragmentation
+    // cannot cause the guest's pre-WELCOME receive filter (BUG-1801) to discard the first pose.
+    bool welcome_pending = false;
+    uint16_t welcome_lo = 0, welcome_hi = 0;
+    bool has_init_pose = false;
+    std::vector<uint8_t> init_pose;
     Connection conn;
 };
 

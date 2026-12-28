@@ -131,15 +131,18 @@ void Connection::send_unreliable(uint8_t type, const Writer& w, bool first)
         unrel_out_.emplace_back(type, w.data);
 }
 
-bool Connection::build_packet(uint32_t now, std::vector<uint8_t>& out)
+bool Connection::build_packet(uint32_t now, std::vector<uint8_t>& out, bool reliable_first)
 {
-    uint32_t rto = (uint32_t)std::max(100.f, rtt_ms * 1.5f + 20.f);
+    // NET-10: cap RTO and silent_rto so delayed or crafted ACKs cannot stretch recovery to minutes.
+    static constexpr uint32_t kMaxRtoMs = 2000u;
+    static constexpr uint32_t kMaxSilentRtoMs = 5000u;
+    uint32_t rto = std::min((uint32_t)std::max(100.f, rtt_ms * 1.5f + 20.f), kMaxRtoMs);
     uint16_t oldest = rel_out_.empty() ? 0 : rel_out_.front().rel_id; // rel_out_ is in rel_id order
     // BUG-0405: a guest that loads reads and acks its packets once per frame (frames of 200-950 ms):
     // every message sent in the last stall was resent at the rto although it waited in the guest's
     // socket. A message is sent again when a packet sent after it was acknowledged (it was lost) or
     // when the peer has said nothing for a long while (both lost, or a stall); the rto first in both.
-    uint32_t silent_rto = std::max<uint32_t>(rto * 4, 1000);
+    uint32_t silent_rto = std::min(std::max<uint32_t>(rto * 4, 1000u), kMaxSilentRtoMs);
     bool evidence = g_fix.bulk_acks;
     auto due = [&](const OutMsg& m) {
         if ((uint16_t)(m.rel_id - oldest) >= kRelWindow)
@@ -162,7 +165,7 @@ bool Connection::build_packet(uint32_t now, std::vector<uint8_t>& out)
         }
     }
     uint32_t since = now - last_send_ms_;
-    bool keepalive = since >= 250 || (ack_pending_ && since >= 30) || ack_urgent();
+    bool keepalive = since >= 250 || (ack_pending_ && since >= 30) || ack_urgent() || ack_immediate_;
     if (unrel_out_.empty() && !any_rel_due && !keepalive)
         return false;
 
@@ -190,44 +193,55 @@ bool Connection::build_packet(uint32_t now, std::vector<uint8_t>& out)
     sp.seq64 = seq64;
     sp.time = now;
 
-    // unreliable first (latest state matters most); what does not fit goes into the next packet of
-    // this flush (snapshots come in several chunks: dropping the rest froze those objects)
-    size_t used = 0;
-    for (auto& [type, payload] : unrel_out_) {
-        if (count == 255)
-            break;
-        if (w.size() + 4 + payload.size() > kMaxPacket) {
-            if (count == 0 && used == 0)
-                used++; // can never fit any packet: drop it
-            break;
+    auto pack_unreliable = [&]() {
+        // unreliable first (latest state matters most); what does not fit goes into the next packet of
+        // this flush (snapshots come in several chunks: dropping the rest froze those objects)
+        size_t used = 0;
+        for (auto& [type, payload] : unrel_out_) {
+            if (count == 255)
+                break;
+            if (w.size() + 4 + payload.size() > kMaxPacket) {
+                if (count == 0 && used == 0)
+                    used++; // can never fit any packet: drop it
+                break;
+            }
+            w.u8(type);
+            w.u8(0);
+            w.u16((uint16_t)payload.size());
+            w.raw(payload.data(), payload.size());
+            count++;
+            used++;
         }
-        w.u8(type);
-        w.u8(0);
-        w.u16((uint16_t)payload.size());
-        w.raw(payload.data(), payload.size());
-        count++;
-        used++;
-    }
-    unrel_out_.erase(unrel_out_.begin(), unrel_out_.begin() + used);
-    for (auto& m : rel_out_) {
-        if ((uint16_t)(m.rel_id - oldest) >= kRelWindow)
-            break;
-        if (!due(m))
-            continue;
-        if (w.size() + 6 + m.payload.size() > kMaxPacket || count == 255)
-            break;
-        w.u8(m.type);
-        w.u8(m.more ? 3 : 1);
-        w.u16((uint16_t)m.payload.size());
-        w.u16(m.rel_id);
-        w.raw(m.payload.data(), m.payload.size());
-        if (m.sends > 0)
-            stats.resends++;
-        m.sends++;
-        m.last_sent = now;
-        m.last_seq = seq;
-        sp.rel_ids.push_back(m.rel_id);
-        count++;
+        unrel_out_.erase(unrel_out_.begin(), unrel_out_.begin() + used);
+    };
+    auto pack_reliable = [&]() {
+        for (auto& m : rel_out_) {
+            if ((uint16_t)(m.rel_id - oldest) >= kRelWindow)
+                break;
+            if (!due(m))
+                continue;
+            if (w.size() + 6 + m.payload.size() > kMaxPacket || count == 255)
+                break;
+            w.u8(m.type);
+            w.u8(m.more ? 3 : 1);
+            w.u16((uint16_t)m.payload.size());
+            w.u16(m.rel_id);
+            w.raw(m.payload.data(), m.payload.size());
+            if (m.sends > 0)
+                stats.resends++;
+            m.sends++;
+            m.last_sent = now;
+            m.last_seq = seq;
+            sp.rel_ids.push_back(m.rel_id);
+            count++;
+        }
+    };
+    if (reliable_first && any_rel_due) {
+        pack_reliable();
+        pack_unreliable();
+    } else {
+        pack_unreliable();
+        pack_reliable();
     }
     w.data[count_pos] = count;
     if (!sp.rel_ids.empty()) {
@@ -243,6 +257,7 @@ bool Connection::build_packet(uint32_t now, std::vector<uint8_t>& out)
     out = std::move(w.data);
     last_send_ms_ = now;
     ack_pending_ = false;
+    ack_immediate_ = false;
     recv_since_send_ = 0;
     stats.packets_sent++;
     return true;
@@ -266,8 +281,12 @@ void Connection::ack_packet(SentPkt& p, uint32_t now)
         newest_acked_seq_ = p.seq;
         any_acked_ = true;
     }
-    float sample = (float)(now - p.time);
-    rtt_ms = rtt_ms * 0.9f + sample * 0.1f;
+    // NET-10: guard unsigned underflow and clamp ACK RTT sample so one delayed or crafted ACK
+    // (retained under kSentSeqMaxAge = 16384) cannot poison SRTT or inflate silent_rto to minutes.
+    static constexpr float kMaxRttSampleMs = 5000.f;
+    uint32_t raw_ms = (int32_t)(now - p.time) > 0 ? (now - p.time) : 0u;
+    float sample = std::min((float)raw_ms, kMaxRttSampleMs);
+    rtt_ms = std::min(rtt_ms * 0.9f + sample * 0.1f, kMaxRttSampleMs);
     // BUG-0651: the ring's sample without this game's own read wait (half the time since its previous read)
     float own = 0;
     if (poll_prev_ms) {

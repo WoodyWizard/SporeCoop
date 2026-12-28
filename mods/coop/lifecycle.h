@@ -276,14 +276,29 @@ inline std::vector<size_t> hooks_of(uint8_t event)
 inline void run_event(const Ctx& c, bool game_ok)
 {
     Fanout& f = fanout();
-    // Purge obsolete queued needs_game hooks when a broader lifecycle boundary runs
-    // (e.g. stale kPlayerLeave hooks must never fire after kSessionEnd tore down the session).
+    // Purge obsolete queued needs_game hooks when a broader or superseding lifecycle boundary runs
+    // (e.g. stale kPlayerLeave hooks must never fire after kSessionEnd tore down the session, and
+    // NET-04: stale kPlayerLeave(id) hooks must never fire after kPlayerJoin(id) reuses slot id).
     if (c.event == kSessionEnd) {
         f.game_queue.clear();
     } else if (c.event == kWorldChange) {
         f.game_queue.erase(
             std::remove_if(f.game_queue.begin(), f.game_queue.end(),
                            [](const std::pair<size_t, Ctx>& e) { return e.second.event != kSessionEnd; }),
+            f.game_queue.end());
+    } else if (c.event == kPlayerJoin) {
+        f.game_queue.erase(
+            std::remove_if(f.game_queue.begin(), f.game_queue.end(),
+                           [&](const std::pair<size_t, Ctx>& e) {
+                               return e.second.event == kPlayerLeave && e.second.player == c.player;
+                           }),
+            f.game_queue.end());
+    } else if (c.event == kPlayerLeave) {
+        f.game_queue.erase(
+            std::remove_if(f.game_queue.begin(), f.game_queue.end(),
+                           [&](const std::pair<size_t, Ctx>& e) {
+                               return e.second.event == kPlayerJoin && e.second.player == c.player;
+                           }),
             f.game_queue.end());
     }
     f.fired[event_slot(c.event)]++;

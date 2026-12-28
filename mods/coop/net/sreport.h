@@ -221,20 +221,26 @@ inline bool check_zip(const uint8_t* d, size_t n, std::string* why, std::vector<
         if (p + 46 > eocd || rd32(d + p) != 0x02014B50)
             return no("central entry " + std::to_string(k));
         const uint8_t* c = d + p;
-        uint32_t flags = rd16(c + 8), method = rd16(c + 10), crc = rd32(c + 16), csize = rd32(c + 20),
-                 usize = rd32(c + 24), nlen = rd16(c + 28), xlen = rd16(c + 30), clen = rd16(c + 32),
-                 dstart = rd16(c + 34), loc = rd32(c + 42);
+        uint32_t ver_made = rd16(c + 4), flags = rd16(c + 8), method = rd16(c + 10), crc = rd32(c + 16),
+                 csize = rd32(c + 20), usize = rd32(c + 24), nlen = rd16(c + 28), xlen = rd16(c + 30),
+                 clen = rd16(c + 32), dstart = rd16(c + 34), ext_attr = rd32(c + 38), loc = rd32(c + 42);
         if (flags & 0x0049) // encrypted, strong encryption, or streaming data descriptor
             return no("unsupported entry flags");
-        if (method != 0 && method != 8)
+        // INF-01: sc_zip.hpp only emits stored (method 0) archives; reject DEFLATE/other methods outright
+        // so crafted compressed entries cannot smuggle zip bombs or bypass payload CRC verification.
+        if (method != 0)
             return no("method " + std::to_string(method));
         if (csize == 0xFFFFFFFFu || usize == 0xFFFFFFFFu || loc == 0xFFFFFFFFu || dstart)
             return no("zip64 / multi-disk entry");
         if (usize > kMaxEntryUncompressed || total_usize + usize > kMaxTotalUncompressed)
             return no("uncompressed size too big");
         total_usize += usize;
+        if (xlen != 0) // INF-01: block extra fields (e.g. Info-ZIP 0x7075 Unicode Path filename overrides)
+            return no("entry extra field");
         if (clen != 0)
             return no("entry comment");
+        if ((ver_made >> 8) == 3 && ((ext_attr >> 16) & 0170000u) == 0120000u) // INF-01: reject Unix symlinks
+            return no("unix symlink");
         if (nlen == 0 || p + 46 + nlen + xlen + clen > eocd)
             return no("central entry name");
         std::string name((const char*)c + 46, nlen);
@@ -245,20 +251,22 @@ inline bool check_zip(const uint8_t* d, size_t n, std::string* why, std::vector<
             ch = (char)tolower((unsigned char)ch);
         if (!seen.insert(lower_name).second)
             return no("entry twice");
-        if (method == 0 && csize != usize)
+        if (csize != usize)
             return no("stored entry sizes");
         if ((uint64_t)loc + 30 > cd_off || rd32(d + loc) != 0x04034B50)
             return no("local header");
         const uint8_t* l = d + loc;
         uint32_t lflags = rd16(l + 6), lmethod = rd16(l + 8), lcrc = rd32(l + 14), lcsize = rd32(l + 18),
                  lusize = rd32(l + 22), lnlen = rd16(l + 26), lxlen = rd16(l + 28);
+        if (lxlen != 0) // INF-01: block local extra fields
+            return no("local extra field");
         if ((lflags & 0x0049) || lmethod != method || lcrc != crc || lcsize != csize || lusize != usize ||
             lnlen != nlen || (uint64_t)loc + 30 + lnlen + lxlen > cd_off || memcmp(l + 30, name.data(), nlen) != 0)
             return no("local header mismatch");
         uint64_t data = (uint64_t)loc + 30 + lnlen + lxlen;
         if (data + csize > cd_off)
             return no("entry data past the central directory");
-        if (method == 0 && crc32(d + data, csize) != crc)
+        if (crc32(d + data, csize) != crc)
             return no("entry checksum");
         spans.push_back({loc, data + csize});
         if (names)
