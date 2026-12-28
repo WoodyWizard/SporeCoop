@@ -80,7 +80,8 @@ def main():
         if 'Space' in host.call('game.mode')['out'] and money(host) is not None:
             break
     ck('Space' in host.call('game.mode')['out'] and money(host) is not None, 'the host plays its Space save')
-    expected_slot = f'{slot.lower()}/{name.lower()}'
+    name_spo = name if name.lower().endswith('.spo') else f'{name}.spo'
+    expected_slot = f'{slot.lower()}/{name_spo.lower()}'
     sw_after, sopen_after, sser_after = store_world_info(host)
     kept_out = host.call('coop.space map kept').get('out', '')
     print(f'  host store after load: world={sw_after} open={sopen_after} serial={sser_after} (want {expected_slot})')
