@@ -798,6 +798,44 @@ void test_utf8_exhaustive()
     CHECK(utf8::overlay_width("联机") == 36);
 }
 
+// -----------------------------------------------------------------------------
+// 6. ARC-12: live Space HUD 2-arg strings have full 5-language kStrings[] coverage
+// -----------------------------------------------------------------------------
+void test_space_hud_5_lang_coverage()
+{
+    std::printf("ARC-12 Space HUD 5-language kStrings[] coverage\n");
+    static constexpr const char* kSpaceHudKeys[] = {
+        "RAID: ",
+        "ECO: ",
+        "MISSION: ",
+        "%s's colony has an eco-disaster",
+        "%s's colony eco-disaster is resolved",
+        "%s's colony eco-disaster failed",
+        "RAID DEFENSE (%s): %u raiders left",
+        "RAID DEFENSE (%s)",
+        "RAID DEFENSE: %u raiders left",
+        "RAID DEFENSE IN PROGRESS",
+        "ECO-DISASTER (%s): %u infected left",
+        "ECO-DISASTER (%s)",
+        "ECO-DISASTER: %u infected left",
+        "ECO-DISASTER IN PROGRESS",
+    };
+    for (const char* key : kSpaceHudKeys) {
+        CHECK(i18n::string_map().count(key) == 1);
+        for (i18n::Lang l : kAllLangs) {
+            const char* tr = i18n::tr_lang(l, key);
+            CHECK(tr != nullptr && *tr != '\0');
+            CHECK(utf8::valid(tr));
+        }
+        // RU, HU, and ZH must all differ from English (ES "ECO: " legitimately matches EN)
+        CHECK(std::strcmp(i18n::tr_lang(i18n::Lang::Ru, key), key) != 0);
+        CHECK(std::strcmp(i18n::tr_lang(i18n::Lang::Hu, key), key) != 0);
+        CHECK(std::strcmp(i18n::tr_lang(i18n::Lang::Zh, key), key) != 0);
+        if (std::strcmp(key, "ECO: ") != 0)
+            CHECK(std::strcmp(i18n::tr_lang(i18n::Lang::Es, key), key) != 0);
+    }
+}
+
 } // namespace
 
 int main()
@@ -808,6 +846,7 @@ int main()
     test_tr_precedence_and_lang_api();
     test_redact_ip_error_exhaustive();
     test_utf8_exhaustive();
+    test_space_hud_5_lang_coverage();
 
     std::printf(g_fail ? "FAILED (%d)\n" : "ALL OK\n", g_fail);
     return g_fail ? 1 : 0;
