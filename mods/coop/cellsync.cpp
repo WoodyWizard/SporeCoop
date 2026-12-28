@@ -2190,17 +2190,126 @@ static FoodMsg read_food(net::Reader& r)
 }
 
 // EP1 KillCell can spawn loot and create cells. Keep only full pool indices across Present.
+static void guest_kill_now(uint8_t* c, uint32_t idx, uint32_t killer, bool use_res, int type, float dt)
+{
+    uint8_t* attacker = modes::cell_at(killer);
+    F<int>(c, kHp) = 0;
+    if (h_KillCell(c, attacker ? killer : 0, attacker && use_res ? F<void*>(attacker, kRes) : nullptr, true, type, dt))
+        g_kill_applied.first(idx, H->time_seconds(), true);
+}
+
 void guest_kill_later(uint32_t idx, uint32_t killer, bool use_res, int type, float dt)
 {
     modes::cell_kill_later(idx, [=](uint8_t* c) {
         if (!is_host() || !in_cell() || !avatar() || c == avatar() || modes::cell_is_puppet(c) ||
             idx == mate_idx() || mate_copy_refuse(c) || F<uint8_t>(c, kDead) || F<uint8_t>(c, kDying) || breaking(c))
             return;
-        uint8_t* attacker = modes::cell_at(killer);
-        F<int>(c, kHp) = 0;
-        if (h_KillCell(c, attacker ? killer : 0, attacker && use_res ? F<void*>(attacker, kRes) : nullptr, true, type, dt))
-            g_kill_applied.first(idx, H->time_seconds(), true);
+        guest_kill_now(c, idx, killer, use_res, type, dt);
     });
+}
+
+// EP1 Bite and even non-lethal DamageCell replays can create cells (leak attachments).
+// Queue the entire action, including the fallback and any kill bookkeeping, outside Present.
+static modes::CellTasks g_guest_attacks;
+LIFECYCLE_STATE("cell.guest_attacks", lifecycle::kSession | lifecycle::kWorld, nullptr,
+                [] { g_guest_attacks.reset(); }, [] { return g_guest_attacks.actions.size(); });
+
+static uintptr_t attack_pool()
+{
+    return is_host() && in_cell() && !modes::cell_leaving() && !g_test_away ? F<uintptr_t>(G(), 0x1C) : 0;
+}
+
+static void drain_guest_attacks(void* ticket)
+{
+    g_guest_attacks.drain(ticket, attack_pool(), game::stage_epoch(modes::kCell));
+}
+
+static void apply_guest_attack(uint8_t from, uint32_t idx, uint8_t* c, uint8_t* pc, int dmg, int t, bool lethal)
+{
+    if (lethal) {
+        if (g_kill_applied.has(idx, H->time_seconds()))
+            return;
+        if (!guest_attack(from, c, pc, dmg, t, true)) {
+            F<int>(c, kHp) = 0;
+            h_Break(c, pc ? pc : avatar(), 1.f / 30.f);
+        }
+        // BUG-0821: a spared bite must leave the next kill eligible.
+        uint8_t* c2 = modes::cell_at(idx);
+        if (!c2 || F<uint8_t>(c2, kDying) || F<uint8_t>(c2, kDead) || F<int>(c2, kHp) <= 0 ||
+            cell_logic::breaking_state(F<int>(c2, 0x18C)))
+            g_kill_applied.first(idx, H->time_seconds(), true);
+        return;
+    }
+    if (t != 6 && guest_attack(from, c, pc, dmg, t, false)) // BUG-0714: the game's Bite / DamageCell
+        return;
+    // BUG-0078: judged as DamageCell judges the host's own bite (0xE7A7C0): nothing happens when
+    // the victim is not damageable (dead, hp 0), ShouldNotAttack(victim, attacker) is true (same
+    // species, friend group, the species' "won't attack the player" flags: through the hook, so
+    // the guest's puppet counts as the player) or the victim has +0x17C / +0x111 set. A mouth's
+    // chunk (type 6) is EatChunk's, which asks none of these. Old (`fix guestbite 0`): the
+    // arguments swapped, no gate.
+    // BUG-0240: and IsDamageable's resource part (GOG 2024 0xE52940): the cell type is 2 (solid) and
+    // the AI type is not 0 (meat; the victim is never the avatar here). Unreadable data: not spared.
+    int ct = -1, ait = -1;
+    bool have_types = res_types(c, &ct, &ait);
+    bool not_damageable = have_types && (ct != 2 || ait == 0);
+    if (t == 6) {
+        // BUG-2011: EatChunk (type 6) must verify edible resource/chunk or non-ally solid cell, reject kInvuln/locked/dead, and clamp dmg.
+        bool edible_target = have_types && (ct == 2 || ct == 3);
+        bool ally_blocked = (ct == 2 && ait != 0 && pc && o_NoAttack && h_NoAttack(c, pc));
+        if (dmg <= 0 || F<uint8_t>(c, kDead) == 1 || F<int>(c, kHp) <= 0 || F<uint8_t>(c, 0x17C) ||
+            F<uint8_t>(c, kInvuln) || !edible_target || ally_blocked) {
+            g_n.hits_spared++;
+            trace::ev("bite", "spared", "from %u c%u (%s) chunk dmg=%d spared (invalid/invuln/ally target)", from, idx,
+                      kind_of(c), dmg);
+            return;
+        }
+        dmg = std::clamp(dmg, 1, 10);
+    } else if (g_fix_guestbite &&
+               (F<uint8_t>(c, kDead) == 1 || F<int>(c, kHp) == 0 || F<uint8_t>(c, 0x17C) || F<uint8_t>(c, kInvuln) ||
+                not_damageable || (pc && o_NoAttack && h_NoAttack(c, pc)))) {
+        g_n.hits_spared++;
+        trace::ev("bite", "spared", "from %u c%u (%s) dmg=%d spared by the game's rules (dead/hp0/invulnerable/"
+                  "not damageable/no-attack)", from, idx, kind_of(c), dmg);
+        return;
+    }
+    // the NPC and its kind turn on the guest who bit it, as DamageCell does for the host's bites
+    // (species alert 0xE71CE0, then the victim's own reaction: only AI type 0x1006 reacts,
+    // through 0xE57710 -> 0xE57610), so biting is as risky for the guest as for the host
+    if (pc && a_Alert && o_NoAttack && (g_fix_guestbite ? !h_NoAttack(c, pc) : !o_NoAttack(pc, c))) {
+        uint32_t pidx = F<uint32_t>(pc, 0);
+        skg::cdecl_call<void>(a_Alert, c, pidx);
+        if (a_React && ai_type(c) == 0x1006)
+            skg::cdecl_call<void>(a_React, c, pidx);
+        g_n.hits_aggro++;
+    }
+    int hp = F<int>(c, kHp) - dmg;
+    trace::ev("bite", "applied", "from %u c%u (%s) dmg=%d hp %d -> %d%s", from, idx, kind_of(c), dmg, F<int>(c, kHp),
+              std::max(hp, 0), hp > 0 ? "" : " killed");
+    if (hp > 0) {
+        F<int>(c, kHp) = hp;
+    } else {
+        // BUG-1008: credit the puppet when available, as MSG_CELL_EAT does.
+        guest_kill_now(c, idx, g_fix_chunk_killer && pc ? F<uint32_t>(pc, 0) : avatar_idx(), true, t, 0.f);
+        if (g_fix_chunk_killer)
+            g_n.chunk_kills++;
+    }
+}
+
+static void guest_attack_later(uint8_t from, uint32_t idx, uint8_t* pc, int dmg, int t, bool lethal)
+{
+    const uint32_t attacker = pc ? F<uint32_t>(pc, 0) : 0;
+    const uint32_t av = avatar_idx();
+    dispatch_attack(g_guest_attacks, attack_pool(), game::stage_epoch(modes::kCell), idx, attacker, modes::cell_at,
+        [=, key = C.sess->player_key(from)](uint8_t* target, uint8_t* puppet) {
+            if (!is_host() || !in_cell() || !avatar() || avatar_idx() != av || modes::cell_leaving() ||
+                key.empty() || key != C.sess->player_key(from) || puppet_cell(from) != puppet || guest_knocked_out(from) ||
+                (puppet && (F<uint8_t>(puppet, kDying) || F<uint8_t>(puppet, kDead))) ||
+                idx == av || idx == mate_idx() || modes::cell_is_puppet(target) || mate_copy_refuse(target) ||
+                F<uint8_t>(target, kDying) || F<uint8_t>(target, kDead) || breaking(target))
+                return;
+            apply_guest_attack(from, idx, target, puppet, dmg, t, lethal);
+        }, H->run_outside_frame, drain_guest_attacks);
 }
 
 void on_message(uint8_t type, uint8_t from, net::Reader& r)
@@ -2343,60 +2452,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         }
         g_n.hits_in++;
         uint8_t* pc = puppet_cell(from);
-        if (t != 6 && guest_attack(from, c, pc, dmg, t, false)) // BUG-0714: the game's Bite / DamageCell
-            return;
-        // BUG-0078: judged as DamageCell judges the host's own bite (0xE7A7C0): nothing happens when
-        // the victim is not damageable (dead, hp 0), ShouldNotAttack(victim, attacker) is true (same
-        // species, friend group, the species' "won't attack the player" flags: through the hook, so
-        // the guest's puppet counts as the player) or the victim has +0x17C / +0x111 set. A mouth's
-        // chunk (type 6) is EatChunk's, which asks none of these. Old (`fix guestbite 0`): the
-        // arguments swapped, no gate.
-        // BUG-0240: and IsDamageable's resource part (GOG 2024 0xE52940): the cell type is 2 (solid) and
-        // the AI type is not 0 (meat; the victim is never the avatar here). Unreadable data: not spared.
-        int ct = -1, ait = -1;
-        bool have_types = res_types(c, &ct, &ait);
-        bool not_damageable = have_types && (ct != 2 || ait == 0);
-        if (t == 6) {
-            // BUG-2011: EatChunk (type 6) must verify edible resource/chunk or non-ally solid cell, reject kInvuln/locked/dead, and clamp dmg.
-            bool edible_target = have_types && (ct == 2 || ct == 3);
-            bool ally_blocked = (ct == 2 && ait != 0 && pc && o_NoAttack && h_NoAttack(c, pc));
-            if (dmg <= 0 || F<uint8_t>(c, kDead) == 1 || F<int>(c, kHp) <= 0 || F<uint8_t>(c, 0x17C) ||
-                F<uint8_t>(c, kInvuln) || !edible_target || ally_blocked) {
-                g_n.hits_spared++;
-                trace::ev("bite", "spared", "from %u c%u (%s) chunk dmg=%d spared (invalid/invuln/ally target)", from, idx,
-                          kind_of(c), dmg);
-                return;
-            }
-            dmg = std::clamp(dmg, 1, 10);
-        } else if (g_fix_guestbite &&
-                   (F<uint8_t>(c, kDead) == 1 || F<int>(c, kHp) == 0 || F<uint8_t>(c, 0x17C) || F<uint8_t>(c, kInvuln) ||
-                    not_damageable || (pc && o_NoAttack && h_NoAttack(c, pc)))) {
-            g_n.hits_spared++;
-            trace::ev("bite", "spared", "from %u c%u (%s) dmg=%d spared by the game's rules (dead/hp0/invulnerable/"
-                      "not damageable/no-attack)", from, idx, kind_of(c), dmg);
-            return;
-        }
-        // the NPC and its kind turn on the guest who bit it, as DamageCell does for the host's bites
-        // (species alert 0xE71CE0, then the victim's own reaction: only AI type 0x1006 reacts,
-        // through 0xE57710 -> 0xE57610), so biting is as risky for the guest as for the host
-        if (pc && a_Alert && o_NoAttack && (g_fix_guestbite ? !h_NoAttack(c, pc) : !o_NoAttack(pc, c))) {
-            uint32_t pidx = F<uint32_t>(pc, 0);
-            skg::cdecl_call<void>(a_Alert, c, pidx);
-            if (a_React && ai_type(c) == 0x1006)
-                skg::cdecl_call<void>(a_React, c, pidx);
-            g_n.hits_aggro++;
-        }
-        int hp = F<int>(c, kHp) - dmg;
-        trace::ev("bite", "applied", "from %u c%u (%s) dmg=%d hp %d -> %d%s", from, idx, kind_of(c), dmg, F<int>(c, kHp),
-                  std::max(hp, 0), hp > 0 ? "" : " killed");
-        if (hp > 0) {
-            F<int>(c, kHp) = hp;
-        } else {
-            // BUG-1008: credit the puppet when available, as MSG_CELL_EAT does.
-            guest_kill_later(idx, g_fix_chunk_killer && pc ? F<uint32_t>(pc, 0) : avatar_idx(), true, t, 0.f);
-            if (g_fix_chunk_killer)
-                g_n.chunk_kills++;
-        }
+        guest_attack_later(from, idx, pc, dmg, t, false);
         return;
     }
     if (type == net::MSG_CELL_MATE) { // BUG-1246 / BUG-1706: guest mate & kind 2 call wave relay (even in Editor)
@@ -2547,22 +2603,12 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         } else if (alive && !again) {
             // the guest's bite killed it: the kill happens here, with the death and the loot
             g_n.kills_in++;
-            if (kind == ACT_BREAK && guest_attack(from, c, pc, F<int>(c, kHp), 4, true)) {
-                g_n.hits_in++; // BUG-0714: the game's Bite decides with the host's hp (BreakOrSwallow, or its gates)
-            } else if (kind == ACT_BREAK) { // the lethal bite: also a hit that arrived (hits_in)
+            if (kind == ACT_BREAK) {
                 g_n.hits_in++;
-                F<int>(c, kHp) = 0;
-                h_Break(c, pc ? pc : avatar(), 1.f / 30.f);
+                guest_attack_later(from, idx, pc, F<int>(c, kHp), 4, true);
             } else {
                 guest_kill_later(idx, pc ? F<uint32_t>(pc, 0) : avatar_idx(), pc != nullptr, arg, 0.f);
-                return; // ACT_KILL is recorded once the deferred KillCell succeeds.
             }
-            // BUG-0821: recorded once the game killed it (a spared bite leaves it alive: the next kill is a kill)
-            uint8_t* c2 = modes::cell_at(idx);
-            int st2 = c2 ? F<int>(c2, 0x18C) : 0; // 7 / 8 / 9: the game's break / swallow states (h_Break)
-            if (!c2 || F<uint8_t>(c2, kDying) || F<uint8_t>(c2, kDead) || F<int>(c2, kHp) <= 0 ||
-                st2 == 7 || st2 == 8 || st2 == 9)
-                g_kill_applied.first(idx, H->time_seconds(), true);
         }
         }
     } else if (type == net::MSG_CELL_FOOD) {

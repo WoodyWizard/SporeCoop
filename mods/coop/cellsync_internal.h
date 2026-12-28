@@ -11,6 +11,22 @@
 
 namespace cellsync {
 
+// Cell objects live in the Cell pool, outside the cGameData list used by game::LiveRef.
+// Their live references are full slot + generation indices within one pool and stage epoch.
+template<class Queue, class Lookup, class Apply, class Post, class Task>
+void dispatch_attack(Queue& queue, uintptr_t pool, uint32_t epoch, uint32_t victim, uint32_t attacker,
+                     Lookup lookup, Apply apply, Post post, Task drain)
+{
+    // CellTasks coalesces by key. Give each hit a separate slot, even for the same pair.
+    const uint32_t order = queue.pool == pool && queue.epoch == epoch ? (uint32_t)queue.actions.size() : 0;
+    queue.request(order, pool, epoch, [=] {
+        auto* c = lookup(victim);
+        auto* pc = attacker ? lookup(attacker) : nullptr;
+        if (c && (!attacker || pc))
+            apply(c, pc);
+    }, post, drain);
+}
+
 // P1-08: Host SoftBodyLod ActiveBox exemption for off-screen partner puppets, partner-visible poison clouds (5),
 // and partner-visible poison-capable NPCs (cellType == 2 with modelData +0x1270 != 0).
 inline bool soft_lod_keep_in_active_box(bool is_puppet, int cell_type, bool is_poison_npc, bool in_partner_view_box)
