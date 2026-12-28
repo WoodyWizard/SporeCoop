@@ -1046,6 +1046,34 @@ static void test_held_city_gift_slot_reuse()
     }
 }
 
+static void test_held_vehicle_gift_slot_reuse()
+{
+    constexpr uint8_t guest = 1, slot = 2;
+    const uint8_t gift[] = {kCmdGive, 0, slot, 1, 3, 0}; // F9 vehicle 3 from A to B
+    const auto& row = *busy_model::row_of(stage_epoch::index_of(stage_epoch::kCiv));
+    for (bool replace : {false, true}) {
+        busy_model::HeldPump held;
+        uint8_t owner = guest;
+        std::string slot_key = "B", claim = "A";
+        CHECK(held.hold(row, guest, gift, sizeof gift, 11, 1.0)); // Host Planner open
+        if (replace) {
+            std::erase_if(held.q.q, held_for_player(slot));
+            slot_key = "C";
+        }
+        for (int t = 2; t <= 6; ++t)
+            held.tick(row, true, 11, t, [&](const net::HeldCommands::Cmd& c) {
+                if (owns(owner, c.from) && c.bytes[2] == slot) {
+                    owner = slot;
+                    claim = slot_key;
+                }
+            });
+        if (replace)
+            CHECK(owner == guest && claim == "A");
+        else
+            CHECK(owner == slot && claim == "B");
+    }
+}
+
 static void test_gift_before_building_sale()
 {
     using namespace civ_rivals_logic;
@@ -1357,6 +1385,7 @@ int main()
     test_planner_purchase();
     test_city_order_fifo();
     test_held_city_gift_slot_reuse();
+    test_held_vehicle_gift_slot_reuse();
     test_gift_before_building_sale();
     test_deferred_air_buy();
     test_vehicle_retarget_after_planner();

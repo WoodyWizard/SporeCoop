@@ -45,9 +45,9 @@ inline bool city_gift(const uint8_t* p, size_t n)
 inline auto held_for_player(uint8_t id)
 {
     return [id](const net::HeldCommands::Cmd& c) {
-        // A held city gift also names a recipient whose slot can be reused before replay.
+        // A held vehicle or city gift also names a recipient whose slot can be reused before replay.
         const auto& b = c.bytes;
-        return c.from == id || (b.size() >= 3 && city_gift(b.data(), b.size()) && b[2] == id);
+        return c.from == id || (b.size() >= 3 && b[0] == kCmdGive && b[2] == id);
     };
 }
 
