@@ -60,8 +60,7 @@ struct Want {
     bool applied = false;
     // the mirror's own value before the first apply: a switch turned off (a lab twin run, after the join
     // applied the host's) gives it back, so the off side is the mirror's own value as before the fix
-    void* own_obj = nullptr;
-    float own = 0;
+    Original own;
 };
 // guest: (kind << 24 | field << 16 | id) -> the host's value
 static std::map<uint32_t, Want> g_want;
@@ -199,9 +198,9 @@ static void guest_tick(double now)
         }
         void* obj = k->mirror(id);
         if (!kind_on(*k)) { // switched off: the mirror's own value again
-            if (obj && obj == it->second.own_obj) {
-                f->apply(obj, it->second.own);
-                it->second.own_obj = nullptr;
+            if (it->second.own.matches(obj)) {
+                f->apply(obj, it->second.own.value);
+                it->second.own = {};
                 it->second.applied = false;
             }
             ++it;
@@ -215,10 +214,7 @@ static void guest_tick(double now)
         st.checked++;
         float cur = f->read(obj);
         if (fields_wire::differs(cur, it->second.v, f->tol)) {
-            if (obj != it->second.own_obj) { // a new mirror object: remember its own value
-                it->second.own_obj = obj;
-                it->second.own = cur;
-            }
+            it->second.own.remember(game::live_ref(obj), cur);
             f->apply(obj, it->second.v);
             if (it->second.applied)
                 st.reapplied++; // the game (or a module) changed the mirror's value again

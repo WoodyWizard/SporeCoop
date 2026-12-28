@@ -18,6 +18,26 @@
 #include <functional>
 #include <string>
 
+#include "game.h"
+
+namespace fields {
+
+struct Original {
+    game::LiveRef ref;
+    float value = 0;
+    bool matches(void* obj) const { return obj && ref.p == obj && game::alive(ref); }
+    void remember(game::LiveRef target, float v)
+    {
+        if (target && (target.p != ref.p || target.serial != ref.serial)) {
+            ref = target;
+            value = v;
+        }
+    }
+};
+
+} // namespace fields
+
+#ifndef FIELDS_PORTABLE_ONLY
 #include "net/session.h"
 #include "sporekit.h"
 
@@ -100,3 +120,4 @@ struct Stats {
 Stats stats(uint8_t kind);
 
 } // namespace fields
+#endif

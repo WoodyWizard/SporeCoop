@@ -17,6 +17,9 @@
 #include "swap_ledger.h"
 #include "world_name.h"
 #include "fields_wire.h"
+#define FIELDS_PORTABLE_ONLY
+#include "fields.h"
+#undef FIELDS_PORTABLE_ONLY
 #include "realign_rule.h"
 #include "lifecycle.h"
 #include "call_guard.h"
@@ -46,6 +49,22 @@ static game::LiveRef local_npc;
 bool game::alive(const game::LiveRef& r)
 {
     return r.p && r.p == local_npc.p && r.serial == local_npc.serial && r.noun == local_npc.noun;
+}
+
+static void test_field_original()
+{
+    int slot;
+    fields::Original original;
+    local_npc = {&slot, 91, 0x18EB45Eu};
+    original.remember(local_npc, 1.5f);
+    original.remember(local_npc, 3.f);
+    CHECK(original.matches(&slot) && original.value == 1.5f);
+    ++local_npc.serial;
+    CHECK(!original.matches(&slot));
+    original.remember(local_npc, 2.f);
+    CHECK(original.matches(&slot) && original.value == 2.f);
+    local_npc = {};
+    CHECK(!original.matches(&slot));
 }
 
 static void test_field_mirror()
@@ -1413,6 +1432,7 @@ int main(int argc, char** argv)
     test_drive();
     test_pull_per_second();
     test_npc_removals();
+    test_field_original();
     test_field_mirror();
     test_destroy_pump();
     test_ids();
