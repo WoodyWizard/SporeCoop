@@ -152,6 +152,8 @@ static void perf_frame(double now)
 // ---------------- the address space (a worker thread walks it) ----------------
 static std::atomic<int> g_mem_free_mb{-1}, g_mem_block_mb{-1}, g_mem_total_mb{-1}, g_mem_regions{0};
 static std::atomic<int> g_mem_walk_us{0};
+static std::atomic<uint32_t> g_mem_seq{0};
+static uint32_t g_mem_seen_seq = 0;
 static HANDLE g_mem_thread;
 static double g_mem_low_told = -1e9;
 
@@ -178,11 +180,12 @@ static DWORD WINAPI mem_walk(void*)
         p = next;
     }
     QueryPerformanceCounter(&b);
-    g_mem_free_mb = (int)(free >> 20);
-    g_mem_block_mb = (int)(largest >> 20);
-    g_mem_total_mb = (int)((end - (uintptr_t)si.lpMinimumApplicationAddress) >> 20);
-    g_mem_regions = n;
-    g_mem_walk_us = (int)((b.QuadPart - a.QuadPart) * 1000000 / f.QuadPart);
+    g_mem_free_mb.store((int)(free >> 20), std::memory_order_relaxed);
+    g_mem_block_mb.store((int)(largest >> 20), std::memory_order_relaxed);
+    g_mem_total_mb.store((int)((end - (uintptr_t)si.lpMinimumApplicationAddress) >> 20), std::memory_order_relaxed);
+    g_mem_regions.store(n, std::memory_order_relaxed);
+    g_mem_walk_us.store((int)((b.QuadPart - a.QuadPart) * 1000000 / f.QuadPart), std::memory_order_relaxed);
+    g_mem_seq.fetch_add(1, std::memory_order_release);
     return 0;
 }
 
@@ -585,11 +588,41 @@ std::string env_status()
 
 static double g_minute_at = -1, g_mem_at = -1e9;
 
+static void check_mem_pressure(double now, int fr, int bl)
+{
+    if (fr >= 0 && (g_c.min_free_mb < 0 || fr < g_c.min_free_mb))
+        g_c.min_free_mb = fr;
+    if (bl >= 0 && (g_c.min_block_mb < 0 || bl < g_c.min_block_mb))
+        g_c.min_block_mb = bl;
+    // a 32-bit game: the largest block is what a big allocation (a planet, an editor) needs
+    if (fr >= 0 && (fr < 300 || bl < 48) && g_fix_mem_reserve) {
+        if (g_reserve)
+            reserve_give("the address space runs low");
+        if (now - g_reserve_told > 600 && g_P.feed) { // every 10 minutes while it stays low
+            g_reserve_told = now;
+            g_P.feed(i18n::tr("Game is running out of memory (32-bit): save and restart soon"));
+        }
+    }
+    if (fr >= 0 && (fr < 300 || bl < 48) && now - g_mem_low_told > 300) {
+        g_mem_low_told = now;
+        SWARN("mem: the game's address space runs low: %d MB free, largest free block %d MB (a crash with "
+              "\"out of memory\" may follow; the 4GB patch / large-address flag helps)", fr, bl);
+    }
+}
+
 void stats_tick(double now)
 {
     perf_frame(now);
     if (g_P.mode)
         stage_track(g_P.mode());
+    // INF-05: react immediately on the frame after an async mem_walk finishes instead of waiting
+    // 60-120 s for the next minute tick (which also raced with spawning a new walk).
+    uint32_t mseq = g_mem_seq.load(std::memory_order_acquire);
+    if (mseq != g_mem_seen_seq) {
+        g_mem_seen_seq = mseq;
+        check_mem_pressure(now, g_mem_free_mb.load(std::memory_order_relaxed),
+                           g_mem_block_mb.load(std::memory_order_relaxed));
+    }
     if (now - g_net_sec >= 1.0) {
         bool minute = g_minute_at >= 0 && now - g_minute_at >= 60;
         net_second(now, minute);
@@ -601,7 +634,7 @@ void stats_tick(double now)
             settings_check(now, false);
         if (!g_fix_mem_reserve && g_reserve) // the switch turned off at runtime (tests): no reserve, as before
             reserve_give("core.mem_reserve off");
-        if (now - g_mem_at >= 60) { // the walk runs on a thread: its result is read next time
+        if (now - g_mem_at >= 15) { // worker walk every 15 s; completion triggers check_mem_pressure immediately
             g_mem_at = now;
             mem_start();
         }
@@ -611,11 +644,9 @@ void stats_tick(double now)
             if (fps >= 0 && (g_c.min_fps < 0 || fps < g_c.min_fps))
                 g_c.min_fps = fps;
             env_minute(avg);
-            int fr = g_mem_free_mb, bl = g_mem_block_mb;
-            if (fr >= 0 && (g_c.min_free_mb < 0 || fr < g_c.min_free_mb))
-                g_c.min_free_mb = fr;
-            if (bl >= 0 && (g_c.min_block_mb < 0 || bl < g_c.min_block_mb))
-                g_c.min_block_mb = bl;
+            int fr = g_mem_free_mb.load(std::memory_order_relaxed);
+            int bl = g_mem_block_mb.load(std::memory_order_relaxed);
+            check_mem_pressure(now, fr, bl);
             if (g_detail >= 1)
                 SLOG("perf: fps avg %d min %d (1 s windows), longest frame %d ms, hitches %d | address space %d of %d MB "
                      "free, largest free block %d MB | %s",
@@ -637,20 +668,6 @@ void stats_tick(double now)
             if (g_detail >= 1 && g_pauses_min) // BUG-1529 (a line of its own: tools/loggates.py parses the one above)
                 SLOG("perf: pauses %d this minute (window minimized / unfocused: the game's own pause, not in min fps "
                      "and the longest frame)", g_pauses_min);
-            // a 32-bit game: the largest block is what a big allocation (a planet, an editor) needs
-            if (fr >= 0 && (fr < 300 || bl < 48) && g_fix_mem_reserve) {
-                if (g_reserve)
-                    reserve_give("the address space runs low");
-                if (now - g_reserve_told > 600 && g_P.feed) { // every 10 minutes while it stays low
-                    g_reserve_told = now;
-                    g_P.feed(i18n::tr("Game is running out of memory (32-bit): save and restart soon"));
-                }
-            }
-            if (fr >= 0 && (fr < 300 || bl < 48) && now - g_mem_low_told > 300) {
-                g_mem_low_told = now;
-                SWARN("mem: the game's address space runs low: %d MB free, largest free block %d MB (a crash with "
-                      "\"out of memory\" may follow; the 4GB patch / large-address flag helps)", fr, bl);
-            }
             g_min_frames = g_hitches_min = g_hitch_lines_min = g_pauses_min = 0;
             g_min_fps_min = 1e9;
             g_frame_max = 0;
