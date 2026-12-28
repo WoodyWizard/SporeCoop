@@ -1367,8 +1367,9 @@ static void test_specialty_editor_load()
     StartingSpecialty guest{true, true, 20.0, 2};
     auto change = [&](bool load, const std::string& key) {
         bool keep = work.keep_on_change(true, load, !load, key);
-        host.on_world_change(keep);
-        guest.on_world_change(keep);
+        auto unexpected = [](uint8_t, bool) { assert(false); };
+        host.on_world_change(keep, 0, unexpected);
+        guest.on_world_change(keep, 0, unexpected);
         return keep;
     };
     auto can_pick = [&](double now) {
@@ -1395,9 +1396,6 @@ static void test_guest_pick_during_host_editor()
     int capital = kCitySpecMilitary;
     busy_model::HeldPump held;
     const auto& row = *busy_model::row_of(stage_epoch::index_of(stage_epoch::kCiv));
-    auto change = [&](bool load, const std::string& key) {
-        host.on_world_change(work.keep_on_change(true, load, !load, key));
-    };
     auto request = [&](double now) {
         assert(can_pick_starting_specialty(true, 1, kCitySpecEconomic, guest.busy(), guest.elapsed(now)));
         net::Writer w;
@@ -1413,6 +1411,11 @@ static void test_guest_pick_during_host_editor()
         write_spec_result(w, spec, accepted);
         net::Reader r(w.data.data(), w.size());
         return apply_spec_result(r, guest);
+    };
+    auto change = [&](bool load, const std::string& key) {
+        host.on_world_change(work.keep_on_change(true, load, !load, key), 1, [&](uint8_t id, bool apply) {
+            assert(id == 1 && !apply && reply(host.take_pending(), false));
+        });
     };
     assert(host.elapsed(20) == 20 && should_queue_host_away(true, true, true, true, true, true));
     request(25);
@@ -1445,7 +1448,52 @@ static void test_guest_pick_during_host_editor()
     request(40);
     change(true, {});
     change(false, "game1/a.spo");
-    assert(host.take_pending() == -1); // No carry to a different campaign.
+    assert(host.take_pending() == -1 && !guest.busy()); // No carry to a different campaign.
+}
+
+static void test_guest_pick_host_menu_return()
+{
+    DraftWork work{{nullptr, nullptr}, GuestDraftQueue(nullptr)};
+    work.campaign = "game0/a.spo";
+    StartingSpecialty host{false, false, 0.0}, guest = host;
+    busy_model::HeldPump held;
+    guest.pending_spec = host.pending_spec = kCitySpecEconomic;
+    assert(civlogic::hold_spec_pick(held.q, 1, 11, 25)); // Host Planner is open.
+    assert(guest.busy() && held.q.q.size() == 1);
+
+    net::Writer ack;
+    auto resolve = [&](uint8_t id, bool apply) {
+        assert(id == 1 && !apply);
+        write_spec_result(ack, host.take_pending(), false);
+    };
+    // Only the host goes to the Galaxy Menu. The guest stays on planet A.
+    bool keep = work.keep_on_change(true, false, false, {});
+    assert(!keep);
+    held.clear();
+    work.clear();
+    host.on_world_change(keep, 1, resolve);
+    assert(!host.busy() && held.q.q.empty());
+    if (ack.size()) {
+        net::Reader r(ack.data.data(), ack.size());
+        assert(apply_spec_result(r, guest));
+    }
+
+    // kLoad -> kCiv on the same planet. SK_ASSIGN only updates the guest's lock.
+    host.on_world_change(work.keep_on_change(false, true, false, {}), 1, resolve);
+    host.on_world_change(work.keep_on_change(false, false, true, "game0/a.spo"), 1, resolve);
+    std::array<PlayerNation, kMaxPlayers> nations{}, parsed{};
+    nations[1] = {1, 0x2002, {}, 3000.f, true, kCitySpecMilitary, true, true};
+    net::Writer assign;
+    write_assign(assign, nations);
+    net::Reader r(assign.data.data(), assign.size());
+    assert(read_assign(r, parsed) && parsed[1].has_can_pick_spec);
+    guest.locked = !parsed[1].can_pick_spec;
+    assert(can_pick_starting_specialty(parsed[1].assigned, 1, kCitySpecEconomic, guest.busy(), guest.elapsed(40)));
+    assert(ack.size() == 2 && !guest.picked && guest.pending_spec == -1);
+
+    guest.pending_spec = kCitySpecEconomic;
+    guest.on_world_change(false, 0, resolve); // A local reset has no hosted guest to notify.
+    assert(!guest.busy() && ack.size() == 2);
 }
 
 static void test_guest_starting_specialty_pick()
@@ -2495,6 +2543,7 @@ int main()
     test_diplo_gift_capital_softlock_and_clean_notice();
     test_specialty_editor_load();
     test_guest_pick_during_host_editor();
+    test_guest_pick_host_menu_return();
     test_guest_starting_specialty_pick();
     test_diplo_spend_and_city_catchup_stall();
     test_wp3_rts_and_exp_fixes();
