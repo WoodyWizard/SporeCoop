@@ -5,6 +5,7 @@
 #include <deque>
 #include <functional>
 #include <map>
+#include <optional>
 #include <vector>
 
 #include "buffer.h"
@@ -111,11 +112,9 @@ public:
     // words, keeping the packet size and maximum payload identical for both modes.
     bool seq32_pending = false; // awaiting WELCOME (guest) or its ACK (host)
     bool peer_seq32 = false;
-    // Reserve the last three legacy datagrams for the session's REJECT or BYE.
-    bool legacy_exhausted() const
-    {
-        return (!peer_seq32 || seq32_pending) && (local_seq_ > UINT16_MAX - 3 || remote_seq_ >= UINT16_MAX - 3);
-    }
+    // Only an active world transfer spanning a full legacy packet turn risks
+    // replaying an old chunk with both the same packet and reliable ids.
+    bool legacy_exhausted() const;
     unsigned ack_window() const { return peer_seq32 ? kAckWindow - 32 : kAckWindow; }
     // the largest reliable message that goes in one packet (no split needed)
     // (kMaxPacket 1200 - the 31-byte header - type, flags, len, rel_id; checked in connection.cpp)
@@ -185,6 +184,8 @@ private:
     uint64_t total_seq_ = 0;
     bool seq_started_ = false;
     uint32_t remote_seq_ = 0;
+    std::optional<uint32_t> legacy_world_tx_, legacy_world_rx_; // first chunk sequence per transfer
+    bool legacy_world_overflow_ = false;
     AckBits recv_bits_;
     bool have_remote_ = false;
     bool ack_pending_ = false;

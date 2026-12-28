@@ -77,6 +77,8 @@ void Connection::send_reliable(uint8_t type, const Writer& w)
         stats.rel_overflow++;
         return;
     }
+    if (type == MSG_WORLD_OFFER)
+        legacy_world_tx_.reset();
     OutMsg m;
     m.type = type;
     m.rel_id = next_rel_id_++;
@@ -87,6 +89,12 @@ void Connection::send_reliable(uint8_t type, const Writer& w)
 
 void Connection::deliver_reliable(uint8_t type, uint8_t flags, const uint8_t* p, size_t len, const Deliver& deliver)
 {
+    if (!peer_seq32) {
+        if (type == MSG_WORLD_OFFER || type == MSG_WORLD_DONE)
+            legacy_world_rx_.reset();
+        else if (type == MSG_WORLD_CHUNK && !legacy_world_rx_)
+            legacy_world_rx_ = remote_seq_;
+    }
     stats.rel_bytes_in += len; // BUG-1108: what the peer sends, pieces counted as they come
     bool more = (flags & 2) != 0;
     if (!more && !frag_on_) {
@@ -138,10 +146,22 @@ void Connection::send_unreliable(uint8_t type, const Writer& w, bool first)
         unrel_out_.emplace_back(type, w.data);
 }
 
+bool Connection::legacy_exhausted() const
+{
+    if (peer_seq32)
+        return false;
+    if (legacy_world_overflow_)
+        return true;
+    // Leave three unused packet numbers for the session's REJECT.
+    return legacy_world_tx_ && local_seq_ - *legacy_world_tx_ > UINT16_MAX - 3 &&
+           std::any_of(rel_out_.begin(), rel_out_.end(), [](const OutMsg& m) { return m.type == MSG_WORLD_CHUNK; });
+}
+
 bool Connection::build_packet(uint32_t now, std::vector<uint8_t>& out, bool reliable_first)
 {
-    if ((!peer_seq32 || seq32_pending) && local_seq_ > UINT16_MAX)
-        return false; // never emit a recycled legacy sequence, even during teardown
+    const bool exhausted = legacy_exhausted();
+    if (exhausted && (unrel_out_.empty() || (unrel_out_.front().first != MSG_REJECT && unrel_out_.front().first != MSG_BYE)))
+        return false;
     // NET-10: cap RTO and silent_rto so delayed or crafted ACKs cannot stretch recovery to minutes.
     static constexpr uint32_t kMaxRtoMs = 2000u;
     static constexpr uint32_t kMaxSilentRtoMs = 5000u;
@@ -228,6 +248,8 @@ bool Connection::build_packet(uint32_t now, std::vector<uint8_t>& out, bool reli
         unrel_out_.erase(unrel_out_.begin(), unrel_out_.begin() + used);
     };
     auto pack_reliable = [&]() {
+        if (exhausted)
+            return;
         for (auto& m : rel_out_) {
             if (m.rel_id - oldest >= kRelWindow)
                 break;
@@ -235,6 +257,8 @@ bool Connection::build_packet(uint32_t now, std::vector<uint8_t>& out, bool reli
                 continue;
             if (w.size() + 6 + m.payload.size() > kMaxPacket || count == 255)
                 break;
+            if (!peer_seq32 && m.type == MSG_WORLD_CHUNK && !legacy_world_tx_)
+                legacy_world_tx_ = seq;
             w.u8(m.type);
             w.u8(m.more ? 3 : 1);
             w.u16((uint16_t)m.payload.size());
@@ -369,13 +393,22 @@ bool Connection::on_packet(const uint8_t* data, size_t n, uint32_t now, const De
     // reliable id. A retransmission always has its own fresh packet sequence.
     if (legacy_exhausted())
         return false;
-    // Without high words, crossing zero could deliver a delayed world chunk
-    // under a recycled reliable id. Stop the session before consuming any ACK.
-    if (!extended && have_remote_ && seq < remote_seq_ && remote_seq_ - seq > 32768) {
-        remote_seq_ = UINT16_MAX;
-        return false;
-    }
+    // Unwrap the legacy low word around the latest sequence. Out-of-order
+    // packets from immediately before zero still belong to the previous turn.
+    if (!extended && have_remote_)
+        seq = remote_seq_ + (int16_t)(seq - remote_seq_);
     const uint32_t forward = seq - remote_seq_;
+    if (!extended && legacy_world_rx_ && forward <= UINT16_MAX / 2 && seq - *legacy_world_rx_ > UINT16_MAX) {
+        // A cancelled transfer can be followed by ordinary play without WORLD_DONE.
+        // Reject only a recycled chunk, before processing its ACK or reliable id.
+        Reader probe = r;
+        packet::Message msg;
+        for (unsigned i = 0; i < count; ++i)
+            if (msg.read(probe) && msg.type == MSG_WORLD_CHUNK) {
+                legacy_world_overflow_ = true;
+                return false;
+            }
+    }
     // A duplicate legacy ACK can arrive even after the WELCOME ACK. An
     // ACK-only packet cannot establish a jump of half a 16-bit turn or more:
     // its high words alone are indistinguishable from the old ACK bitmap.
@@ -411,7 +444,7 @@ bool Connection::on_packet(const uint8_t* data, size_t n, uint32_t now, const De
         for (auto& p : q) {
             if (p.acked)
                 continue;
-            const uint32_t diff = ack - p.seq;
+            const uint32_t diff = extended ? ack - p.seq : (uint16_t)(ack - p.seq);
             if (!diff) {
                 ack_packet(p, now);
                 continue;

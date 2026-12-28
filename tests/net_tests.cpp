@@ -6830,6 +6830,58 @@ static void test_world_lost_welcome()
     CHECK(guest.connected() && guest.conn_to(0)->peer_seq32);
 }
 
+static void test_legacy_gameplay_wrap()
+{
+    FakeNet hnet, gnet;
+    Session host, guest;
+    host.set_transport(&hnet);
+    guest.set_transport(&gnet);
+    host.clock = guest.clock = fake_ms;
+    guest.send_caps = false;
+    std::string err;
+    CHECK(host.host(47810, "Host", err) && guest.join("127.0.0.1:47810", "Legacy", err));
+    auto route = [](FakeNet& src, FakeNet& dst) {
+        for (auto& pkt : src.out)
+            dst.in.push_back({ep4(127, 0, 0, 1, src.port), std::move(pkt.second)});
+        src.out.clear();
+    };
+    auto frame = [&] {
+        g_fake_ms += 50;
+        guest.update();
+        route(gnet, hnet);
+        host.update();
+        route(hnet, gnet);
+    };
+    frame();
+    frame();
+    frame();
+    CHECK(guest.connected() && guest.conn_to(0) && !guest.conn_to(0)->peer_seq32);
+    CHECK(host.conn_to(1) && !host.conn_to(1)->peer_seq32);
+    unsigned poses = 0, chats = 0, chunks = 0;
+    guest.cb.custom = [&](uint8_t type, uint8_t, Reader&) { chunks += type == MSG_WORLD_CHUNK; };
+    guest.cb.player_state = [&](const PlayerState&) { ++poses; };
+    host.cb.chat = [&](uint8_t from, const std::string& line) { chats += from == 1 && line == "ok"; };
+    for (int i = 0; i < 70001 && guest.connected() && host.conn_to(1); ++i) {
+        host.send_state({});
+        guest.send_state({});
+        if (i % 1000 == 0)
+            guest.send_chat("ok");
+        // A small transfer straddling zero does not reuse a chunk's packet number.
+        if (i == 0 || i == 65525)
+            host.send_reliable_to(1, MSG_WORLD_OFFER, {});
+        if (i == 0 || (i >= 65525 && i < 65540))
+            host.send_reliable_to(1, MSG_WORLD_CHUNK, {});
+        if (i == 1 || i == 65540)
+            host.send_reliable_to(1, MSG_WORLD_DONE, {});
+        frame();
+    }
+    frame();
+    frame();
+    CHECK(guest.connected() && host.conn_to(1));
+    CHECK(poses == 70001 && chats == 71 && chunks == 16);
+    CHECK(guest.conn_to(0) && !guest.conn_to(0)->pending_reliable());
+}
+
 static void test_legacy_world_wrap()
 {
     Connection a, b;
@@ -6886,13 +6938,20 @@ static void test_legacy_world_wrap()
     CHECK(c && !c->peer_seq32);
     if (!c)
         return;
+    for (auto& sent : hnet.out)
+        guest.on_packet(sent.second.data(), sent.second.size(), g_fake_ms, ignore);
     hnet.out.clear();
-    while (c->stats.packets_sent < UINT16_MAX - 3) {
-        c->ack_now();
+    for (unsigned i = 0; i < 65536; ++i) {
+        c->send_reliable(MSG_WORLD_CHUNK, chunk);
         if (!c->build_packet(g_fake_ms, pkt))
             break;
+        guest.on_packet(pkt.data(), pkt.size(), g_fake_ms, ignore);
+        guest.ack_now();
+        if (!guest.build_packet(g_fake_ms, ack))
+            break;
+        c->on_packet(ack.data(), ack.size(), g_fake_ms, ignore);
     }
-    c->send_reliable(MSG_WORLD_CHUNK, chunk);
+    CHECK(c->stats.packets_sent > 65000);
     host.update();
     CHECK(!host.conn_to(1) && !hnet.out.empty());
     if (!hnet.out.empty())
@@ -6980,7 +7039,7 @@ static void test_seq_wrap_rtt_stability()
     auto run_ratio = [](int rel_every) {
         Connection a, b;
         a.conn_id = b.conn_id = 0x51525354u;
-        a.peer_seq32 = b.peer_seq32 = true; // only negotiated connections can cross a turn
+        a.peer_seq32 = b.peer_seq32 = true;
         uint32_t delivered = 0;
         auto noop = [](uint8_t, Reader&) {};
         auto count_del = [&](uint8_t type, Reader&) {
@@ -7909,6 +7968,7 @@ int main(int argc, char** argv)
         {"test_net21_utf8_and_wire_truncation", test_net21_utf8_and_wire_truncation},
         {"test_reliable_id_wrap_delayed_ack", test_reliable_id_wrap_delayed_ack},
         {"test_world_lost_welcome", test_world_lost_welcome},
+        {"test_legacy_gameplay_wrap", test_legacy_gameplay_wrap},
         {"test_legacy_world_wrap", test_legacy_world_wrap},
         {"test_world_packet_wrap", test_world_packet_wrap},
         {"test_seq_wrap_rtt_stability", test_seq_wrap_rtt_stability},
