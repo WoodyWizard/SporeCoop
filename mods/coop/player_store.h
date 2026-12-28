@@ -641,6 +641,33 @@ struct In {
     bool end() const { return ok && p == d.size(); }
 };
 
+// Rate limiter for player-facing persistence failure notices (BUG-2123).
+struct NoticeLimiter {
+    double interval = 30.0;
+    double last_at = -1e9;
+    std::string last_tag;
+    uint32_t shown = 0, suppressed = 0;
+
+    bool allow(double now, std::string_view tag)
+    {
+        if (shown > 0 && last_tag == tag && now - last_at < interval) {
+            suppressed++;
+            return false;
+        }
+        last_at = now;
+        last_tag.assign(tag.begin(), tag.end());
+        shown++;
+        return true;
+    }
+    void reset()
+    {
+        last_at = -1e9;
+        last_tag.clear();
+        shown = 0;
+        suppressed = 0;
+    }
+};
+
 // BUG-2127: Portable slot-binding and write-validation state machine for store.cpp (and tests/store_tests.cpp).
 // Resolves the full normalized "<slot>/<planet>" key at every transition without a 1-second blind spot across
 // same-planet-name slot switches, preserves the steady-state fast path, keeps imports/writes on hold when slot
@@ -826,8 +853,13 @@ struct StoreHost {
             opened_by_save++;
             on_opened_by_save();
         }
+        Store prev_snapshot = cur;
         collect_fn();
-        write_sync_fn();
+        if (!write_sync_fn()) {
+            // BUG-2123: preserve coherent in-memory snapshot if write_now rejected an oversized (>8 MiB) encode.
+            cur = std::move(prev_snapshot);
+            return false;
+        }
         return true;
     }
 

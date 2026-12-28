@@ -2250,37 +2250,237 @@ struct AdvDbpfAsm {
     }
 };
 
-// Multi-part space.cities persistence helpers (BUG-2114): part 0 keeps exact name "space.cities"
+// Multi-part space.cities persistence helpers (BUG-2114 / BUG-2123): part 0 keeps exact name "space.cities"
 // and binary format [u16 n][u32 planet, u32 len, bytes...] for backward compatibility, spilling
 // overflow planets (>256 KiB, e.g. 161+ planets with 3 cities x 8 buildings) into "space.cities.1", ...
 constexpr size_t kCityStoreMaxParts = 16;
 constexpr size_t kKeptBatchMax = 200;
+constexpr size_t kSupportedColonyRosterMax = 250;
+constexpr size_t kActiveLayoutsPerPlayerMax = kSupportedColonyRosterMax;
+constexpr size_t kStagedLayoutsPerPlayerMax = 256;
+constexpr size_t kMaxLayoutBytesPerPlayer = 4u * 1024u * 1024u; // 4 MiB binary (~8 MiB hex store limit)
+
+// BUG-2123: Per-player colony layout cache aligned with the full supported colony roster (250),
+// with bounded staging for layouts arriving ahead of roster acceptance and pruning ONLY on
+// complete authoritative roster reconciliation.
+struct ColonyLayoutCache {
+    struct PlayerLayouts {
+        std::map<uint32_t, std::vector<uint8_t>> active;
+        std::map<uint32_t, std::vector<uint8_t>> staged;
+        size_t active_bytes = 0;
+        size_t staged_bytes = 0;
+    };
+
+    std::map<std::string, PlayerLayouts> by_key;
+    size_t max_active_per_player = kActiveLayoutsPerPlayerMax;
+    size_t max_staged_per_player = kStagedLayoutsPerPlayerMax;
+    size_t max_bytes_per_player = kMaxLayoutBytesPerPlayer;
+
+    void clear() { by_key.clear(); }
+
+    size_t total_active() const
+    {
+        size_t n = 0;
+        for (const auto& [_, pl] : by_key)
+            n += pl.active.size();
+        return n;
+    }
+    size_t total_staged() const
+    {
+        size_t n = 0;
+        for (const auto& [_, pl] : by_key)
+            n += pl.staged.size();
+        return n;
+    }
+
+    const std::map<uint32_t, std::vector<uint8_t>>* active_for(const std::string& key) const
+    {
+        auto it = by_key.find(key);
+        return it == by_key.end() ? nullptr : &it->second.active;
+    }
+    const std::map<uint32_t, std::vector<uint8_t>>* staged_for(const std::string& key) const
+    {
+        auto it = by_key.find(key);
+        return it == by_key.end() ? nullptr : &it->second.staged;
+    }
+    const std::vector<uint8_t>* find_active(const std::string& key, uint32_t planet) const
+    {
+        auto it = by_key.find(key);
+        if (it == by_key.end())
+            return nullptr;
+        auto pit = it->second.active.find(planet);
+        return pit == it->second.active.end() ? nullptr : &pit->second;
+    }
+
+    // Admit an incoming layout blob for `key` / `planet`. Layouts for planets already in `active` or
+    // in the currently accepted roster go directly into `active`; early layouts (arriving before the
+    // complete replacement roster) wait in bounded `staged` until reconcile_roster() promotes them.
+    bool admit(const std::string& key, uint32_t planet, const std::vector<uint8_t>& blob, bool restoring,
+               const std::vector<uint32_t>* accepted_roster, size_t max_blob_bytes)
+    {
+        if (key.empty() || restoring || !planet || blob.empty() || blob.size() > max_blob_bytes)
+            return false;
+        PlayerLayouts& pl = by_key[key];
+        auto ait = pl.active.find(planet);
+        if (ait != pl.active.end()) {
+            size_t next_bytes = pl.active_bytes - ait->second.size() + blob.size();
+            if (next_bytes > max_bytes_per_player)
+                return false;
+            pl.active_bytes = next_bytes;
+            ait->second = blob;
+            return true;
+        }
+        bool in_roster = accepted_roster &&
+                         std::find(accepted_roster->begin(), accepted_roster->end(), planet) != accepted_roster->end();
+        if (in_roster && pl.active.size() < max_active_per_player) {
+            if (pl.active_bytes + blob.size() > max_bytes_per_player)
+                return false;
+            if (auto sit = pl.staged.find(planet); sit != pl.staged.end()) {
+                pl.staged_bytes -= sit->second.size();
+                pl.staged.erase(sit);
+            }
+            pl.active[planet] = blob;
+            pl.active_bytes += blob.size();
+            return true;
+        }
+        // Bounded staging for early arrivals (e.g. replacement layout arriving before complete roster).
+        auto sit = pl.staged.find(planet);
+        if (sit != pl.staged.end()) {
+            size_t next_bytes = pl.staged_bytes - sit->second.size() + blob.size();
+            if (next_bytes > max_bytes_per_player)
+                return false;
+            pl.staged_bytes = next_bytes;
+            sit->second = blob;
+            return true;
+        }
+        if (pl.staged.size() >= max_staged_per_player || pl.staged_bytes + blob.size() > max_bytes_per_player)
+            return false;
+        pl.staged[planet] = blob;
+        pl.staged_bytes += blob.size();
+        return true;
+    }
+
+    // Load persisted disk layouts into `active` without clobbering newer live in-memory entries.
+    size_t load_from_disk(const std::string& key, const std::map<uint32_t, std::vector<uint8_t>>& disk_blobs,
+                          size_t max_blob_bytes)
+    {
+        if (key.empty())
+            return 0;
+        PlayerLayouts& pl = by_key[key];
+        size_t loaded = 0;
+        for (const auto& [planet, blob] : disk_blobs) {
+            if (!planet || blob.empty() || blob.size() > max_blob_bytes)
+                continue;
+            if (pl.active.count(planet))
+                continue; // preserve live session layout on same-slot reopen
+            if (pl.active.size() >= max_active_per_player || pl.active_bytes + blob.size() > max_bytes_per_player)
+                break;
+            if (auto sit = pl.staged.find(planet); sit != pl.staged.end()) {
+                pl.staged_bytes -= sit->second.size();
+                pl.staged.erase(sit);
+            }
+            pl.active[planet] = blob;
+            pl.active_bytes += blob.size();
+            loaded++;
+        }
+        return loaded;
+    }
+
+    // Reconcile active and staged layouts against a newly accepted complete authoritative roster:
+    // prune planets absent from `roster`, then promote any matching staged layouts into `active`.
+    void reconcile_roster(const std::string& key, const std::vector<uint32_t>& roster)
+    {
+        auto it = by_key.find(key);
+        if (it == by_key.end())
+            return;
+        PlayerLayouts& pl = it->second;
+        std::set<uint32_t> wanted(roster.begin(), roster.end());
+        std::set<uint32_t> pruned;
+        for (auto ait = pl.active.begin(); ait != pl.active.end();) {
+            if (!wanted.count(ait->first)) {
+                pruned.insert(ait->first);
+                pl.active_bytes -= ait->second.size();
+                ait = pl.active.erase(ait);
+            } else {
+                ++ait;
+            }
+        }
+        for (uint32_t p : pruned) {
+            if (auto sit = pl.staged.find(p); sit != pl.staged.end()) {
+                pl.staged_bytes -= sit->second.size();
+                pl.staged.erase(sit);
+            }
+        }
+        for (uint32_t p : roster) {
+            if (pl.active.count(p))
+                continue;
+            auto sit = pl.staged.find(p);
+            if (sit == pl.staged.end())
+                continue;
+            if (pl.active.size() >= max_active_per_player || pl.active_bytes + sit->second.size() > max_bytes_per_player)
+                continue;
+            pl.staged_bytes -= sit->second.size();
+            pl.active_bytes += sit->second.size();
+            pl.active[p] = std::move(sit->second);
+            pl.staged.erase(sit);
+        }
+    }
+
+    void rekey(const std::string& from, const std::string& to)
+    {
+        if (from == to)
+            return;
+        auto it = by_key.find(from);
+        if (it == by_key.end())
+            return;
+        by_key[to] = std::move(it->second);
+        by_key.erase(it);
+    }
+};
 
 inline std::string city_record_name(size_t part)
 {
     return part == 0 ? std::string("space.cities") : ("space.cities." + std::to_string(part));
 }
 
-inline std::vector<std::vector<uint8_t>> pack_city_records(
+enum class CityPackStatus : uint8_t {
+    Ok,
+    RecordLimitExceeded, // single planet entry exceeds max_record_bytes (or invalid max_record_bytes)
+    TooManyParts,        // packing all planets requires more than max_parts records
+};
+
+struct CityPackResult {
+    CityPackStatus status = CityPackStatus::Ok;
+    std::vector<std::vector<uint8_t>> parts;
+    size_t packed_planets = 0;
+    size_t skipped_planets = 0;
+    uint32_t failed_planet = 0;
+    bool ok() const { return status == CityPackStatus::Ok; }
+};
+
+inline CityPackResult pack_city_records_checked(
     const std::vector<uint32_t>& planets, const std::map<uint32_t, std::vector<uint8_t>>& cities,
-    size_t max_record_bytes)
+    size_t max_record_bytes, size_t max_parts = kCityStoreMaxParts)
 {
-    std::vector<std::vector<uint8_t>> out;
-    if (max_record_bytes < 16)
-        return out;
+    CityPackResult res;
     std::vector<uint8_t> body;
     uint16_t count = 0;
-    auto flush = [&]() {
+    std::set<uint32_t> seen;
+
+    auto flush = [&]() -> bool {
         if (!count)
-            return;
+            return true;
+        if (res.parts.size() >= max_parts)
+            return false;
         std::vector<uint8_t> rec;
         rec.reserve(2 + body.size());
         rec.push_back((uint8_t)(count & 0xFFu));
         rec.push_back((uint8_t)((count >> 8) & 0xFFu));
         rec.insert(rec.end(), body.begin(), body.end());
-        out.push_back(std::move(rec));
+        res.parts.push_back(std::move(rec));
         body.clear();
         count = 0;
+        return true;
     };
     auto push_u32 = [](std::vector<uint8_t>& d, uint32_t v) {
         d.push_back((uint8_t)(v & 0xFFu));
@@ -2288,25 +2488,157 @@ inline std::vector<std::vector<uint8_t>> pack_city_records(
         d.push_back((uint8_t)((v >> 16) & 0xFFu));
         d.push_back((uint8_t)((v >> 24) & 0xFFu));
     };
+
+    std::vector<uint32_t> eligible;
+    eligible.reserve(planets.size());
     for (uint32_t p : planets) {
-        auto it = cities.find(p);
-        if (it == cities.end() || it->second.empty())
+        if (!seen.insert(p).second)
             continue;
-        size_t entry_bytes = 8u + it->second.size();
-        if (2u + entry_bytes > max_record_bytes)
-            continue; // single malformed blob exceeds record limit
+        auto it = cities.find(p);
+        if (it != cities.end() && !it->second.empty())
+            eligible.push_back(p);
+    }
+    if (eligible.empty())
+        return res;
+    if (max_parts == 0) {
+        res.status = CityPackStatus::TooManyParts;
+        res.skipped_planets = eligible.size();
+        res.failed_planet = eligible.front();
+        return res;
+    }
+    if (max_record_bytes < 16) {
+        res.status = CityPackStatus::RecordLimitExceeded;
+        res.skipped_planets = eligible.size();
+        res.failed_planet = eligible.front();
+        return res;
+    }
+
+    for (size_t idx = 0; idx < eligible.size(); idx++) {
+        uint32_t p = eligible[idx];
+        const auto& blob = cities.at(p);
+        size_t entry_bytes = 8u + blob.size();
+        if (2u + entry_bytes > max_record_bytes) {
+            res.status = CityPackStatus::RecordLimitExceeded;
+            res.parts.clear();
+            res.failed_planet = p;
+            res.skipped_planets = eligible.size() - idx;
+            return res;
+        }
         if (count > 0 && (2u + body.size() + entry_bytes > max_record_bytes || count == 0xFFFFu)) {
-            if (out.size() + 1 >= kCityStoreMaxParts)
-                break;
-            flush();
+            if (!flush() || res.parts.size() >= max_parts) {
+                res.status = CityPackStatus::TooManyParts;
+                res.parts.clear();
+                res.failed_planet = p;
+                res.skipped_planets = eligible.size() - idx;
+                return res;
+            }
         }
         push_u32(body, p);
-        push_u32(body, (uint32_t)it->second.size());
-        body.insert(body.end(), it->second.begin(), it->second.end());
+        push_u32(body, (uint32_t)blob.size());
+        body.insert(body.end(), blob.begin(), blob.end());
         count++;
+        res.packed_planets++;
     }
-    flush();
-    return out;
+    if (!flush()) {
+        res.status = CityPackStatus::TooManyParts;
+        res.parts.clear();
+        res.failed_planet = eligible.back();
+        res.skipped_planets = 1;
+        return res;
+    }
+    return res;
+}
+
+inline std::vector<std::vector<uint8_t>> pack_city_records(
+    const std::vector<uint32_t>& planets, const std::map<uint32_t, std::vector<uint8_t>>& cities,
+    size_t max_record_bytes)
+{
+    auto res = pack_city_records_checked(planets, cities, max_record_bytes, kCityStoreMaxParts);
+    return res.ok() ? std::move(res.parts) : std::vector<std::vector<uint8_t>>{};
+}
+
+enum class SnapshotCommitStatus : uint8_t {
+    Ok,
+    RecordLimitExceeded,
+    TooManyParts,
+    PutRejected,
+    FileLimitExceeded,
+};
+
+struct SnapshotCommitResult {
+    SnapshotCommitStatus status = SnapshotCommitStatus::Ok;
+    std::string failed_key;
+    std::string failed_record;
+    uint32_t failed_planet = 0;
+    size_t encoded_bytes = 0;
+    uint32_t colonies_written = 0;
+    uint32_t city_parts_written = 0;
+    bool ok() const { return status == SnapshotCommitStatus::Ok; }
+};
+
+// BUG-2123: Atomically stage all linked space.colonies + space.cities* records for every kept player
+// and verify both per-record (256 KiB) and whole-file (8 MiB, including hex/text encoding overhead)
+// limits before committing anything into `live_store`. On failure `live_store` is completely untouched.
+template <class StoreT, class KeptStoreT, class EncodeColoniesFn>
+SnapshotCommitResult stage_commit_space_colonies(StoreT& live_store, const KeptStoreT& kept_store,
+                                                 const ColonyLayoutCache& layouts, EncodeColoniesFn&& encode_colonies,
+                                                 int64_t now, size_t max_record_bytes,
+                                                 size_t max_parts = kCityStoreMaxParts)
+{
+    SnapshotCommitResult res;
+    StoreT staged = live_store;
+    static const std::map<uint32_t, std::vector<uint8_t>> kEmptyCities;
+
+    for (const auto& [key, e] : kept_store.entries()) {
+        if (!e.have)
+            continue;
+        auto col_st = staged.put_checked(key, e.name, "space.colonies", 1, encode_colonies(e.value), now, true);
+        if (col_st == StoreT::PutStatus::Invalid)
+            continue; // non-persisted key (e.g. fallback "n:..." when salt unavailable)
+        if (col_st == StoreT::PutStatus::TooLarge) {
+            res.status = SnapshotCommitStatus::PutRejected;
+            res.failed_key = key;
+            res.failed_record = "space.colonies";
+            return res;
+        }
+        if (col_st == StoreT::PutStatus::Changed)
+            res.colonies_written++;
+
+        const auto* active = layouts.active_for(key);
+        auto packed = pack_city_records_checked(e.value, active ? *active : kEmptyCities, max_record_bytes, max_parts);
+        if (!packed.ok()) {
+            res.status = (packed.status == CityPackStatus::TooManyParts) ? SnapshotCommitStatus::TooManyParts
+                                                                         : SnapshotCommitStatus::RecordLimitExceeded;
+            res.failed_key = key;
+            res.failed_record = "space.cities";
+            res.failed_planet = packed.failed_planet;
+            return res;
+        }
+        for (size_t pi = 0; pi < packed.parts.size(); pi++) {
+            std::string rec_name = city_record_name(pi);
+            auto st = staged.put_checked(key, e.name, rec_name, 1, packed.parts[pi], now, true);
+            if (st == StoreT::PutStatus::TooLarge || st == StoreT::PutStatus::Invalid) {
+                res.status = SnapshotCommitStatus::PutRejected;
+                res.failed_key = key;
+                res.failed_record = std::move(rec_name);
+                return res;
+            }
+            if (st == StoreT::PutStatus::Changed)
+                res.city_parts_written++;
+        }
+        for (size_t pi = packed.parts.size(); pi < max_parts; pi++)
+            staged.erase(key, city_record_name(pi));
+    }
+
+    std::string encoded;
+    if (!staged.encode_checked(encoded)) {
+        res.status = SnapshotCommitStatus::FileLimitExceeded;
+        res.encoded_bytes = encoded.size();
+        return res;
+    }
+    res.encoded_bytes = encoded.size();
+    live_store = std::move(staged);
+    return res;
 }
 
 inline void unpack_city_record(const std::vector<uint8_t>& data, size_t max_blob_bytes,

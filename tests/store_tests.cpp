@@ -805,6 +805,7 @@ static void test_slot_binding_bug2127()
                         disk.write(host.cur.world, enc);
                         host.writes++;
                     }
+                    return true;
                 });
         };
 
@@ -934,6 +935,7 @@ static void test_slot_binding_bug2127()
                 CHECK(host.prepare_write(false, false, 200, e) == StoreHost::WritePrep::Ready);
                 disk.write(host.cur.world, e);
                 sync_wrote = true;
+                return true;
             }));
         CHECK(sync_wrote && read_planet(disk, fresh) == 333u);
 
@@ -998,7 +1000,7 @@ static void test_slot_binding_bug2127()
             [&](const std::string& w, std::string& txt) { return disk.read(w, txt); },
             [&](const std::string&) { warn_n++; }, [&](const std::string&) { recov_n++; },
             [](const std::string&, Parsed) {}, [](const std::string&, bool, Parsed) {},
-            []() { CHECK(false); }, []() { CHECK(false); }, []() { CHECK(false); }));
+            []() { CHECK(false); }, []() { CHECK(false); }, []() { CHECK(false); return false; }));
         CHECK(disk.write_calls == writes_before && read_planet(disk, slot_b) == 222u);
 
         // File recovers: 1.6 + 1.0 = 2.6 s retry throttle, so at 2.7 s slot B opens cleanly and SwitchedSlot loads 222!
@@ -1034,6 +1036,129 @@ static void test_slot_binding_bug2127()
     }
 }
 
+// BUG-2123 (B2): 256 KiB record & 8 MiB file boundaries, rollback of incoherent in-memory snapshot,
+// rate-limited refusal notices, and recovery on a later valid save.
+static void test_atomic_limits_and_recovery_bug2123()
+{
+    printf("atomic store boundaries and recovery (BUG-2123)\n");
+    using namespace pstore;
+
+    // 1. Exact 256 KiB single-record boundary through put_checked: below, at, above
+    {
+        Store s;
+        s.reset("game0/lim.spo");
+        const std::string k = stable_key(11, "t:lim");
+        CHECK(s.put_checked(k, "A", "space.cities", 1, std::vector<uint8_t>(kMaxRecordBytes - 1, 0x11), 10) ==
+              Store::PutStatus::Changed);
+        CHECK(s.put_checked(k, "A", "space.cities", 1, std::vector<uint8_t>(kMaxRecordBytes, 0x22), 11) ==
+              Store::PutStatus::Changed);
+        CHECK(s.get(k, "space.cities")->data.size() == kMaxRecordBytes);
+        CHECK(s.put_checked(k, "A", "space.cities", 1, std::vector<uint8_t>(kMaxRecordBytes + 1, 0x33), 12) ==
+              Store::PutStatus::TooLarge);
+        // Refused record left previous valid 256 KiB record untouched
+        CHECK(s.get(k, "space.cities")->data.size() == kMaxRecordBytes && s.get(k, "space.cities")->data[0] == 0x22);
+    }
+
+    // 2. 8 MiB file boundary (including hex + header + checksum overhead) via StoreHost::after_save:
+    // below, exact-fit, above (rollback + keep previous readable file), rate-limited notice, later valid save!
+    {
+        const std::string slot = "game1/big8m.spo";
+        std::string disk_text;
+        StoreHost host;
+        NoticeLimiter limiter;
+        limiter.interval = 30.0;
+
+        auto run_save = [&](double now, auto&& mutate_fn) -> bool {
+            return host.after_save(
+                slot, "big8m.spo", false, false, now, true,
+                [&](const std::string&, std::string& out) {
+                    if (disk_text.empty())
+                        return Got::Missing;
+                    out = disk_text;
+                    return Got::Text;
+                },
+                [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, Parsed) {},
+                [](const std::string&, bool, Parsed) {}, []() {},
+                [&]() { mutate_fn(host.cur); },
+                [&]() -> bool {
+                    std::string enc;
+                    auto prep = host.prepare_write(false, !disk_text.empty(), (int64_t)now, enc);
+                    if (prep == StoreHost::WritePrep::TooLarge) {
+                        limiter.allow(now, slot + ":file_limit");
+                        return false;
+                    }
+                    if (prep == StoreHost::WritePrep::Ready) {
+                        disk_text = std::move(enc);
+                        host.writes++;
+                    }
+                    return true;
+                });
+        };
+
+        // Fill 15 players x 256 KiB (each 512 KiB hex -> ~7.68 MiB), then tune player 16 to land just below / at / above 8 MiB
+        const std::vector<uint8_t> full_chunk(kMaxRecordBytes, 0xAA);
+        CHECK(run_save(10.0, [&](Store& s) {
+            for (int i = 0; i < 15; i++)
+                CHECK(s.put_checked(stable_key(9, "t:p" + std::to_string(i)), "P" + std::to_string(i),
+                                    "space.cities", 1, full_chunk, 10) == Store::PutStatus::Changed);
+        }));
+        CHECK(!disk_text.empty() && disk_text.size() < kMaxFileBytes);
+
+        // Compute exact remaining hex budget for a 16th player's record to hit kMaxFileBytes (or kMaxFileBytes - 1)
+        const std::string k16 = stable_key(9, "t:p15");
+        Store probe = host.cur;
+        probe.saved = 20;
+        probe.put_checked(k16, "P15", "space.cities", 1, std::vector<uint8_t>(1, 0xBB), 20);
+        size_t base_with_1b = probe.text().size();
+        CHECK(base_with_1b < kMaxFileBytes);
+        size_t extra_bytes = (kMaxFileBytes - base_with_1b) / 2;
+        size_t exact_rec_bytes = 1 + extra_bytes;
+        CHECK(exact_rec_bytes <= kMaxRecordBytes);
+
+        // Just below / exact at 8 MiB boundary -> succeeds and parses Ok
+        CHECK(run_save(20.0, [&](Store& s) {
+            CHECK(s.put_checked(k16, "P15", "space.cities", 1, std::vector<uint8_t>(exact_rec_bytes, 0xBB), 20) ==
+                  Store::PutStatus::Changed);
+        }));
+        CHECK(disk_text.size() <= kMaxFileBytes && disk_text.size() >= kMaxFileBytes - 1);
+        Store parsed;
+        CHECK(parsed.parse(disk_text, slot) == Parsed::Ok);
+        const std::string good_disk_before = disk_text;
+
+        // Just above 8 MiB boundary (+1 byte -> +2 hex chars > kMaxFileBytes): refused!
+        // Previous readable file stays intact AND in-memory host.cur rolls back to exact_rec_bytes!
+        CHECK(!run_save(25.0, [&](Store& s) {
+            CHECK(s.put_checked(k16, "P15", "space.cities", 1, std::vector<uint8_t>(exact_rec_bytes + 1, 0xCC), 25) ==
+                  Store::PutStatus::Changed);
+        }));
+        CHECK(disk_text == good_disk_before);
+        CHECK(parsed.parse(disk_text, slot) == Parsed::Ok);
+        CHECK(host.cur.get(k16, "space.cities")->data.size() == exact_rec_bytes);
+        CHECK(host.cur.get(k16, "space.cities")->data[0] == 0xBB);
+        CHECK(host.write_fails == 1u && limiter.shown == 1u && limiter.suppressed == 0u);
+
+        // Repeated refusal within 30 s is rate-limited (suppressed), after 30 s shown again
+        CHECK(!run_save(30.0, [&](Store& s) {
+            s.put_checked(k16, "P15", "space.cities", 1, std::vector<uint8_t>(exact_rec_bytes + 1, 0xDD), 30);
+        }));
+        CHECK(limiter.shown == 1u && limiter.suppressed == 1u && disk_text == good_disk_before);
+        CHECK(!run_save(60.0, [&](Store& s) {
+            s.put_checked(k16, "P15", "space.cities", 1, std::vector<uint8_t>(exact_rec_bytes + 1, 0xEE), 60);
+        }));
+        CHECK(limiter.shown == 2u && limiter.suppressed == 1u && disk_text == good_disk_before);
+
+        // Recovery after refusal: shrinking back within limit allows the later valid save to succeed!
+        CHECK(run_save(65.0, [&](Store& s) {
+            CHECK(s.put_checked(k16, "P15", "space.cities", 1, std::vector<uint8_t>(1024, 0x77), 65) ==
+                  Store::PutStatus::Changed);
+        }));
+        CHECK(disk_text != good_disk_before && disk_text.size() <= kMaxFileBytes);
+        CHECK(parsed.parse(disk_text, slot) == Parsed::Ok);
+        CHECK(parsed.get(k16, "space.cities")->data.size() == 1024u &&
+              parsed.get(k16, "space.cities")->data[0] == 0x77);
+    }
+}
+
 int main()
 {
     test_unreadable();
@@ -1052,6 +1177,7 @@ int main()
     test_token_month();
     test_rejoin_transient_read();
     test_slot_binding_bug2127();
+    test_atomic_limits_and_recovery_bug2123();
     printf(g_fail ? "store_tests: %d FAILED\n" : "store_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

@@ -3094,6 +3094,7 @@ int main()
                         std::string enc;
                         if (sh.prepare_write(false, true, 500, enc) == pstore::StoreHost::WritePrep::Ready)
                             disk[sh.cur.world] = enc;
+                        return true;
                     });
             };
 
@@ -3118,6 +3119,217 @@ int main()
             std::string ca, cb;
             CHECK(decode_slot(disk, slot_a, pa, ca) && pa == 111u && ca == "AlphaTown");
             CHECK(decode_slot(disk, slot_b, pb, cb) && pb == 222u && cb == "BetaTown");
+        }
+
+        // BUG-2123 (B2): Full-roster layout cache (199/200/201/249/250), staging + reconciliation,
+        // 200 -> 1 replacement, reordered/duplicate/missing parts, restoring guard, multi-player,
+        // explicit >16 parts & 256 KiB / 8 MiB atomic staging refusal + recovery.
+        {
+            const std::string k1 = "s:0000000000000001";
+            const std::string k2 = "s:0000000000000002";
+            auto make_planet_blob = [](uint32_t planet) {
+                wire::space_map::City c;
+                c.name = "City_" + std::to_string(planet);
+                c.max_size = 12;
+                c.size = 8;
+                c.buildings.assign(8, std::vector<uint8_t>(wire::space_map::kBuildingBytes, (uint8_t)(planet & 0xFFu)));
+                return spaceallies::put_cities_v2({c, c, c}, {}, true);
+            };
+            auto encode_colonies = [](const std::vector<uint32_t>& v) {
+                pstore::Out o;
+                for (uint32_t p : v)
+                    o.u32(p);
+                return o.d;
+            };
+            auto decode_cities_from_store = [](const pstore::Store& s, const std::string& key) {
+                std::map<uint32_t, std::vector<uint8_t>> out;
+                for (size_t pi = 0; pi < spacelogic::kCityStoreMaxParts; pi++)
+                    if (const pstore::Record* r = s.get(key, spacelogic::city_record_name(pi)); r && r->ver == 1)
+                        spacelogic::unpack_city_record(r->data, wire::space_map::kBlobMax, out);
+                return out;
+            };
+            auto first_city_name = [](const std::vector<uint8_t>& blob) -> std::string {
+                std::vector<wire::space_map::City> cs;
+                std::vector<spaceallies::CityExtra> ex;
+                if (!spaceallies::get_cities_v2(blob, cs, ex) || cs.empty())
+                    return "";
+                return cs[0].name;
+            };
+
+            // 1. 199, 200, 201, 249, 250 distinct colonies admitted through ColonyLayoutCache + atomic commit
+            for (int n : {199, 200, 201, 249, 250}) {
+                spacekept::KeptStore<std::vector<uint32_t>> ks;
+                spacelogic::ColonyLayoutCache cache;
+                pstore::Store s;
+                s.reset("game3/colonies.spo");
+                std::vector<uint32_t> planets;
+                for (int i = 1; i <= n; i++) {
+                    uint32_t pid = 1000u + (uint32_t)i;
+                    planets.push_back(pid);
+                    // Arrive BEFORE roster (exercises bounded staging -> reconcile promotion)
+                    CHECK(cache.admit(k1, pid, make_planet_blob(pid), false, nullptr, wire::space_map::kBlobMax));
+                }
+                ks.put(k1, planets);
+                cache.reconcile_roster(k1, planets);
+                CHECK(cache.active_for(k1) && cache.active_for(k1)->size() == (size_t)n);
+                CHECK(cache.staged_for(k1) && cache.staged_for(k1)->empty());
+
+                auto res = spacelogic::stage_commit_space_colonies(s, ks, cache, encode_colonies, 100,
+                                                                   pstore::kMaxRecordBytes);
+                CHECK(res.ok());
+                pstore::Store reloaded;
+                CHECK(reloaded.parse(s.text(), s.world) == pstore::Parsed::Ok);
+                CHECK(reloaded.get(k1, "space.colonies")->data.size() / 4 == (size_t)n);
+                auto cities = decode_cities_from_store(reloaded, k1);
+                CHECK(cities.size() == (size_t)n);
+                CHECK(first_city_name(cities[1001u]) == "City_1001");
+                CHECK(first_city_name(cities[1000u + (uint32_t)n]) == "City_" + std::to_string(1000 + n));
+            }
+
+            // 2. Replace full 200-entry (and 250-entry!) roster with 1 new planet in the same epoch -> 1 matching layout!
+            for (int old_n : {200, 250}) {
+                spacekept::KeptStore<std::vector<uint32_t>> ks;
+                spacelogic::ColonyLayoutCache cache;
+                pstore::Store s;
+                s.reset("game3/replace.spo");
+                std::vector<uint32_t> old_planets;
+                for (int i = 1; i <= old_n; i++) {
+                    uint32_t pid = 1000u + (uint32_t)i;
+                    old_planets.push_back(pid);
+                    CHECK(cache.admit(k1, pid, make_planet_blob(pid), false, nullptr, wire::space_map::kBlobMax));
+                }
+                ks.put(k1, old_planets);
+                cache.reconcile_roster(k1, old_planets);
+                CHECK(spacelogic::stage_commit_space_colonies(s, ks, cache, encode_colonies, 100,
+                                                              pstore::kMaxRecordBytes)
+                          .ok());
+
+                // New planet 5001 layout arrives while active cache still holds old_n planets!
+                const uint32_t new_pid = 5001u;
+                CHECK(cache.admit(k1, new_pid, make_planet_blob(new_pid), false, &ks.find(k1)->value,
+                                  wire::space_map::kBlobMax));
+                // Before complete roster arrives: old planets remain active, 5001 is in bounded staging
+                CHECK(cache.active_for(k1)->size() == (size_t)old_n && cache.staged_for(k1)->count(new_pid) == 1u);
+
+                // Complete replacement roster {5001} arrives -> prunes all old_n and promotes 5001!
+                ks.put(k1, {new_pid});
+                cache.reconcile_roster(k1, {new_pid});
+                CHECK(cache.active_for(k1)->size() == 1u && cache.active_for(k1)->count(new_pid) == 1u);
+                CHECK(cache.staged_for(k1)->empty());
+
+                CHECK(spacelogic::stage_commit_space_colonies(s, ks, cache, encode_colonies, 110,
+                                                              pstore::kMaxRecordBytes)
+                          .ok());
+                pstore::Store reloaded;
+                CHECK(reloaded.parse(s.text(), s.world) == pstore::Parsed::Ok);
+                CHECK(reloaded.get(k1, "space.colonies")->data.size() / 4 == 1u);
+                auto cities = decode_cities_from_store(reloaded, k1);
+                CHECK(cities.size() == 1u && cities.count(new_pid) == 1u &&
+                      first_city_name(cities[new_pid]) == "City_5001");
+                // Stale overflow part "space.cities.1" was also erased!
+                CHECK(reloaded.get(k1, spacelogic::city_record_name(1)) == nullptr);
+            }
+
+            // 3. Reordered/duplicate layouts, restoring guard, missing last roster part, empty roster, and multi-player
+            {
+                spacekept::KeptStore<std::vector<uint32_t>> ks;
+                spacelogic::ColonyLayoutCache cache;
+                auto& e1 = ks.bind(k1, 1, "Guest1", true);
+                ks.keep(e1, {10u, 20u});
+                CHECK(cache.admit(k1, 20u, make_planet_blob(20u), false, &e1.value, wire::space_map::kBlobMax));
+                CHECK(cache.admit(k1, 10u, make_planet_blob(10u), false, &e1.value, wire::space_map::kBlobMax));
+                // Duplicate layout update replaces in place
+                CHECK(cache.admit(k1, 10u, make_planet_blob(10u), false, &e1.value, wire::space_map::kBlobMax));
+                CHECK(cache.active_for(k1)->size() == 2u);
+
+                // While restoring: admission blocked and shorter roster cannot overwrite or prune!
+                ks.begin(e1, 1.0);
+                CHECK(!cache.admit(k1, 30u, make_planet_blob(30u), e1.restoring, &e1.value, wire::space_map::kBlobMax));
+                CHECK(!ks.keep(e1, {10u}));
+                CHECK(e1.value.size() == 2u && cache.active_for(k1)->size() == 2u);
+                CHECK(ks.done(1, 0, false) == &e1);
+
+                // Player 2 independent of Player 1
+                auto& e2 = ks.bind(k2, 2, "Guest2", true);
+                std::vector<uint32_t> p2_list;
+                for (uint32_t i = 1; i <= 250; i++) {
+                    uint32_t pid = 9000u + i;
+                    p2_list.push_back(pid);
+                    CHECK(cache.admit(k2, pid, make_planet_blob(pid), false, nullptr, wire::space_map::kBlobMax));
+                }
+                CHECK(ks.keep(e2, p2_list));
+                cache.reconcile_roster(k2, e2.value);
+                CHECK(cache.active_for(k1)->size() == 2u && cache.active_for(k2)->size() == 250u);
+
+                // Legitimate empty roster for player 1 prunes all of player 1's active layouts without touching player 2
+                CHECK(ks.keep(e1, {}));
+                cache.reconcile_roster(k1, e1.value);
+                CHECK(cache.active_for(k1)->empty() && cache.active_for(k2)->size() == 250u);
+            }
+
+            // 4. Explicit partial packing refusal (>16 parts & >256 KiB single entry) + atomic live_store rollback
+            {
+                // Exact 256 KiB record boundary: 2 + 8 + blob.size() == 262144 -> Ok; +1 -> RecordLimitExceeded
+                const uint32_t pid = 777u;
+                std::map<uint32_t, std::vector<uint8_t>> m_ok{{pid, std::vector<uint8_t>(pstore::kMaxRecordBytes - 10, 1)}};
+                auto r_ok = spacelogic::pack_city_records_checked({pid}, m_ok, pstore::kMaxRecordBytes);
+                CHECK(r_ok.ok() && r_ok.parts.size() == 1u && r_ok.parts[0].size() == pstore::kMaxRecordBytes);
+
+                std::map<uint32_t, std::vector<uint8_t>> m_big{
+                    {pid, std::vector<uint8_t>(pstore::kMaxRecordBytes - 9, 1)}};
+                auto r_big = spacelogic::pack_city_records_checked({pid}, m_big, pstore::kMaxRecordBytes);
+                CHECK(r_big.status == spacelogic::CityPackStatus::RecordLimitExceeded && r_big.parts.empty() &&
+                      r_big.failed_planet == pid);
+
+                // 16 parts vs 17 parts explicit refusal (never silently stops at 16!)
+                std::vector<uint32_t> p16, p17;
+                std::map<uint32_t, std::vector<uint8_t>> m17;
+                for (uint32_t i = 1; i <= 17; i++) {
+                    p17.push_back(i);
+                    if (i <= 16)
+                        p16.push_back(i);
+                    m17[i].assign(200u * 1024u, (uint8_t)i);
+                }
+                auto rp16 = spacelogic::pack_city_records_checked(p16, m17, pstore::kMaxRecordBytes);
+                CHECK(rp16.ok() && rp16.parts.size() == 16u && rp16.packed_planets == 16u);
+                auto rp17 = spacelogic::pack_city_records_checked(p17, m17, pstore::kMaxRecordBytes);
+                CHECK(rp17.status == spacelogic::CityPackStatus::TooManyParts && rp17.parts.empty() &&
+                      rp17.failed_planet == 17u && rp17.skipped_planets == 1u);
+
+                // Atomic snapshot staging: if player 2 overflows 16 parts, player 1's staged update is NOT committed!
+                pstore::Store live;
+                live.reset("game3/atomic.spo");
+                spacekept::KeptStore<std::vector<uint32_t>> ks;
+                spacelogic::ColonyLayoutCache cache;
+                ks.put(k1, {101u});
+                CHECK(cache.admit(k1, 101u, make_planet_blob(101u), false, &ks.find(k1)->value, wire::space_map::kBlobMax));
+                CHECK(spacelogic::stage_commit_space_colonies(live, ks, cache, encode_colonies, 100,
+                                                              pstore::kMaxRecordBytes)
+                          .ok());
+                const std::string before_text = live.text();
+
+                // Mutate player 1 validly, and give player 2 an invalid >16-part layout set -> whole commit refused!
+                ks.put(k1, {101u, 102u});
+                CHECK(cache.admit(k1, 102u, make_planet_blob(102u), false, &ks.find(k1)->value, wire::space_map::kBlobMax));
+                ks.put(k2, p17);
+                cache.max_bytes_per_player = 8u * 1024u * 1024u; // allow staging 17 x 200 KiB to test pack limit
+                for (uint32_t p : p17)
+                    CHECK(cache.admit(k2, p, m17[p], false, &ks.find(k2)->value, 256u * 1024u));
+                auto fail_res = spacelogic::stage_commit_space_colonies(live, ks, cache, encode_colonies, 200,
+                                                                        pstore::kMaxRecordBytes);
+                CHECK(!fail_res.ok() && fail_res.status == spacelogic::SnapshotCommitStatus::TooManyParts);
+                CHECK(live.text() == before_text); // zero torn state: player 1 was NOT partially updated!
+
+                // Shrink player 2 back to 1 valid colony -> later valid save succeeds!
+                ks.put(k2, {201u});
+                cache.reconcile_roster(k2, {201u});
+                CHECK(cache.admit(k2, 201u, make_planet_blob(201u), false, &ks.find(k2)->value, wire::space_map::kBlobMax));
+                auto ok_res = spacelogic::stage_commit_space_colonies(live, ks, cache, encode_colonies, 300,
+                                                                      pstore::kMaxRecordBytes);
+                CHECK(ok_res.ok());
+                CHECK(live.get(k1, "space.colonies")->data.size() / 4 == 2u);
+                CHECK(live.get(k2, "space.colonies")->data.size() / 4 == 1u);
+            }
         }
     }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);

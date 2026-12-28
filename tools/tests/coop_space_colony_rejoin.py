@@ -120,7 +120,14 @@ def main():
     ck(r is not None, f'in the rejoined guest\'s game {planet} is a colony of its empire again (tech {tech}, civs {civs}, '
                       f'its pol {gpol})')
     ck(wait(host_has, 20) is not None, f'the host\'s roster of the rejoined guest has {planet} as its own colony again')
-    print('  host:', sp(host, 'map kept').replace('\n', ' | '), flush=True)
+    kept_after = sp(host, 'map kept').replace('\n', ' | ')
+    print('  host:', kept_after, flush=True)
+    # BUG-2123: verify restored colony retained its city layout in the host roster and reconciled staged layouts
+    roster_out = sp(host, 'map roster', '1')
+    m_city = re.search(rf'colony {planet} .* cities (\d+)', roster_out)
+    st_out = host.call('coop.store status').get('out', '')
+    ck(m_city is not None and int(m_city.group(1)) >= 1 and 'staged=0' in kept_after and 'fails=0' in st_out,
+       f'restored colony {planet} keeps its city layout after rejoin (cities={m_city.group(1) if m_city else None}, kept={kept_after})')
     ck.faults(host=host, guest=guest)
     return ck.result()
 

@@ -9,9 +9,9 @@ source: Local follow-up review and isolated regression checks
 role: host
 versions: 0.8.14 (main at 99cfca9b)
 fixed_in:
-branch:
+branch: cq/w2-space-b
 commits:
-tests:
+tests: tests/space_tests.cpp, tests/store_tests.cpp, tools/tests/coop_space_editor_colonies.py, tools/tests/coop_space_colony_rejoin.py
 signature:
 docs:
 related: BUG-1151, BUG-1578
@@ -24,10 +24,17 @@ Colonies above the first 200 can be saved without cities. Even one new colony ca
 The receiving path limits the per-player map to 200 entries in space_map.cpp:535,2282. The roster and multipart storage can handle more. Entries outside the current roster continue to occupy the cache.
 
 ## Fix
-Open. Align the number of active layouts with the supported roster. Prune obsolete entries only after a complete authoritative roster and retain an explicit byte budget.
+Unit-verified (live lab pending) on branch `cq/w2-space-b`:
+- Added portable `spacelogic::ColonyLayoutCache` in `mods/coop/space_logic.h` aligning active per-player layouts with the full supported colony roster (`kActiveLayoutsPerPlayerMax = 250`), with bounded staging (`kStagedLayoutsPerPlayerMax = 256`) and an explicit per-player byte budget (`kMaxLayoutBytesPerPlayer = 4 MiB`), while preserving separate partner (`kMaxPartnerCitiesPerOwner = 200`) and shared-apply queue (`kMaxSharedApplyQueue = 200`) limits in `mods/coop/space_map.cpp`.
+- Early layouts arriving before roster acceptance enter bounded staging; obsolete planet IDs are pruned and matching staged layouts promoted ONLY once a complete authoritative roster is accepted (`reconcile_roster`, never while restoring or on partial/missing-last-part rosters).
+- Added explicit checked packing (`spacelogic::pack_city_records_checked` returning `RecordLimitExceeded` / `TooManyParts` instead of silently stopping at 16 parts) and atomic multi-record snapshot staging (`spacelogic::stage_commit_space_colonies`) so all linked `space.colonies` and `space.cities*` records and the full encoded 8 MiB store limit are validated before mutating the live store.
+- Added in-memory snapshot rollback on `WritePrep::TooLarge` in `pstore::StoreHost::after_save` (`mods/coop/player_store.h`) and `mods/coop/store.cpp`, plus rate-limited failure notices (`pstore::NoticeLimiter`) allowing subsequent valid saves to recover cleanly.
 
 ## Verification
-Pass layouts through the real admission condition before running the save callback. The isolated probe persisted 200 layouts for 201 and 249 planets, and 200 for 200. Replace the full roster with a new planet in the same epoch. One colony ID and zero layouts were saved. Calling the packing helper alone bypasses this condition.
+- Baseline FAIL reproduced at `99cfca9b` / `91e4b347` (`out/review-main-99cfca9b/checks/snapshot.cpp`): 201 and 249 colonies persisted only 200 city layouts, and replacing a 200-entry roster with 1 new planet persisted 1 colony ID with 0 layouts.
+- Unit PASS-after (ASan+UBSan): `tests/space_tests.cpp` verifies 199/200/201/249/250 colonies (ID counts, layout counts, and decoded city names), replacing 200 and 250 old planets with 1 new planet (1 matching layout, stale overflow parts erased), reordered/duplicate layouts, restoring guard, legitimate empty roster, multi-player isolation, 16-vs-17 parts explicit refusal, 256 KiB record boundary, atomic rollback on player failure, and recovery. `tests/store_tests.cpp` (`test_atomic_limits_and_recovery_bug2123`) verifies 256 KiB and 8 MiB boundaries (below, at, above), previous file and in-memory snapshot preservation, rate-limited notices, and later valid save recovery.
+- Extended `tools/tests/coop_space_editor_colonies.py` and `tools/tests/coop_space_colony_rejoin.py` to check reconciled layouts and zero store write failures.
 
 ## History
 - 2026-12-27: Opened during follow-up review of main at 99cfca9b. No live gameplay verification or fix yet.
+- 2026-12-28: Implemented B2 full-roster layout cache, bounded staging, and atomic multipart snapshot staging on `cq/w2-space-b`; unit tests and Windows build pass, awaiting live lab run to close.

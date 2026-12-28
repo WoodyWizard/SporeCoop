@@ -31,6 +31,7 @@ bool add(Feature f)
 }
 
 static pstore::StoreHost g_host;    // the open world's store, slot identity, open serial, and write queue (BUG-2127)
+static pstore::NoticeLimiter g_size_notice_limit; // BUG-2123: rate-limit oversized store refusal notices
 static uint64_t g_salt = 0;
 static uint32_t g_adopted, g_told;
 
@@ -335,13 +336,13 @@ void flush_pending()
     commit_write(j.world, j.text);
 }
 
-static void write_now(bool force, bool sync = false)
+static bool write_now(bool force, bool sync = false)
 {
     if (!g_host.open || g_host.cur.world.empty())
-        return;
+        return false;
     std::wstring f = file_of(g_host.cur.world, true);
     if (f.empty())
-        return;
+        return false;
     bool file_exists = GetFileAttributesW(f.c_str()) != INVALID_FILE_ATTRIBUTES;
     std::string encoded;
     auto prep = g_host.prepare_write(force, file_exists, now_unix(), encoded);
@@ -349,17 +350,21 @@ static void write_now(bool force, bool sync = false)
         if (H && M)
             H->log(M, SK_WARN, "store: world '%s' NOT written: %s (previous file kept)", g_host.cur.world.c_str(),
                    g_host.last_error.c_str());
-        return;
+        double now = H ? H->time_seconds() : 0.0;
+        if (C.notice && g_size_notice_limit.allow(now, g_host.cur.world + ":file_limit"))
+            C.notice("SporeCoop store could not be saved because it exceeds the 8 MiB limit; previous save file was kept.");
+        return false;
     }
     if (prep != pstore::StoreHost::WritePrep::Ready)
-        return;
+        return true; // SkipEmpty is not a failure
     if (sync || !H) {
         g_host.supersede_pending(g_host.cur.world);
         commit_write(g_host.cur.world, encoded);
-        return;
+        return true;
     }
     if (g_host.queue_pending(std::move(encoded)))
         H->run_outside_frame(write_job, nullptr);
+    return true;
 }
 
 void mark_owners(pstore::Store& s, const char* marker, const std::vector<std::string>& keys, int64_t now)
@@ -405,7 +410,7 @@ void after_save(std::string_view resolved_slot)
     g_host.after_save(
         resolved_slot, modes::current_world_name(), is_client(), in_scenario_mode(), H->time_seconds(),
         g_unreadable_fix, read_world_cb, on_unreadable_cb, on_recovered_cb, on_bad_cb, on_opened_cb,
-        [] { opened_by_save(); }, [] { collect(); }, [] { write_now(false, true); });
+        [] { opened_by_save(); }, [] { collect(); }, [] { return write_now(false, true); });
 }
 
 void after_save() { after_save(world_now()); }
@@ -483,8 +488,14 @@ int command(void*, int argc, const char* const* argv, SkOut* out)
             }
         }
         if (g_host.open) {
+            pstore::Store prev = g_host.cur;
             collect();
-            write_now(true);
+            if (!write_now(true)) {
+                g_host.cur = std::move(prev);
+                H->out_printf(out, "store: %s NOT written (%s; previous snapshot kept)\n", g_host.cur.world.c_str(),
+                              g_host.last_error.c_str());
+                return 1;
+            }
         }
         H->out_printf(out, "store: %s queued for writing\n", g_host.open ? g_host.cur.world.c_str() : "(no world)");
         return g_host.open ? 0 : 1;
