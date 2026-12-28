@@ -73,6 +73,7 @@ uintptr_t a_PlayerUFOGet, a_Context, a_ActivePlanet, a_ActiveStarRec, a_UFOExitT
 // dropped. Off: the list of six host-only kinds before
 static bool g_dir_table = true;
 COOP_FIX("space.dir_table", "BUG-1041", g_dir_table, "space: every Space message kind is checked against who may send it (one table)");
+bool g_down; // Shared by rescue, jump, and world reset.
 std::unordered_map<uint8_t, double> g_partner_down; // partner -> until
 uint32_t g_rescues, g_lost, g_raids_seen, g_raids_told, g_raid_bonus, g_missions_sent, g_tools_got,
     g_terra_sent, g_terra_got, g_gifts_sent, g_gifts_got, g_jumps, g_jump_rivals_blocked, g_respawns_forced;
@@ -222,6 +223,16 @@ uint32_t star_of(uint32_t place)
     if (place & 0x40000000u)
         return place & 0xFFFFFFu; // PlanetID: star in the low 24 bits
     return 0;
+}
+
+bool space_rivals_active() { return spaceext::rivals() || spacerivals::active(); }
+bool partner_is_jump_ally(uint8_t me, uint8_t peer_id)
+{
+    if (!space_rivals_active())
+        return true;
+    if (spacerivals::active())
+        return rivals::relation(me, peer_id) == rivals::Relation::Ally;
+    return spaceext::relation(me, peer_id) == spaceext::Relation::Ally;
 }
 
 // GD-20 (BUG-1815): Co-op Space bonuses (rescue, raid/mission cash bonuses, mission tool cloning,

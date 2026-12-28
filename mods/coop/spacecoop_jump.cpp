@@ -23,13 +23,10 @@
 #include "net/validate.h"
 #include "own_world.h"
 #include "pause_guard_rt.h"
-#include "rivals.h"
 #include "space_allies.h"
 #include "space_ext.h"
 #include "space_logic.h"
 #include "space_map.h"
-#include "space_rivals.h"
-#include "space_rivals_logic.h"
 #include "squadron.h"
 #include "sporekit_game.hpp"
 #include "fixes.h"
@@ -56,16 +53,6 @@ COOP_FIX("space.jump", "BUG-0072", g_jump_fix, "space: Jump to picks a partner w
 bool g_jump_ally_fix = true;
 COOP_FIX("rivals.space_jump_ally", "BUG-1562", g_jump_ally_fix,
          "rivals: Space Jump to targets allied partners only and blocks jumping to Neutral or War rivals");
-
-bool space_rivals_active() { return spaceext::rivals() || spacerivals::active(); }
-bool partner_is_jump_ally(uint8_t me, uint8_t peer_id)
-{
-    if (!space_rivals_active())
-        return true;
-    if (spacerivals::active())
-        return rivals::relation(me, peer_id) == rivals::Relation::Ally;
-    return spaceext::relation(me, peer_id) == spaceext::Relation::Ally;
-}
 
 static bool pick_jump_target(uint8_t to, uint8_t& id, uint32_t& star, bool skip_mine, bool* blocked_rival = nullptr)
 {

@@ -45,7 +45,7 @@ namespace spacecoop {
 
 unsigned g_disable_off = 0; // space.disable off: a lethal hit next to a partner destroyed the ship
 double g_down_until, g_repair_t, g_last_down;
-bool g_down, g_down_fresh; // fresh: disabled since the last down_tick (BUG-0147)
+bool g_down_fresh; // fresh: disabled since the last down_tick (BUG-0147)
 bool g_helper_fix = true;   // coop.space helperfix 0: any partner here rescues, also a disabled or frozen one (BUG-0131)
 bool g_repair_fix = true;   // coop.space repairfix 0: the old head start of up to 0.5 s (tests)
 COOP_FIX("space.helper", "BUG-0131", g_helper_fix, "space: a disabled or frozen partner does not count as a rescuer");
