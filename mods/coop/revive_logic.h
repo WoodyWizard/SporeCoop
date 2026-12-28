@@ -188,6 +188,8 @@ struct Watch {
     bool interrupted = false;
     double retry_at = -1; // K_RESULT can lag behind a stream of held-HP updates.
     Price charged{};
+    double state_received_at = -1; // Host time of the latest accepted PlayerState.
+    double verdict_at = -1;
 
     // A state gap hides the line, but the guest is still down until a verdict or cancellation.
     bool pending() const { return active || interrupted; }
@@ -199,7 +201,7 @@ struct Watch {
     // Resend its original verdict at the guest request cadence, without charging twice.
     Verdict observe_peer(double now, bool dead, float standing_hp)
     {
-        if (dead || standing_hp > kHoldHealth + 1.f)
+        if (dead || (state_received_at > verdict_at && standing_hp > kHoldHealth + 1.f))
             death_confirmed();
         if (retry_at < 0 || now < retry_at || !(standing_hp > 0))
             return {};
@@ -223,6 +225,8 @@ struct Watch {
     void finish(bool lethal, double now, bool dead = false, Price price = {})
     {
         active = interrupted = false;
+        // now can be frame start, before this frame's receive phase. Exclude its cached state too.
+        verdict_at = std::max(now, state_received_at);
         retry_at = lethal && !dead ? now + kRequestS : -1;
         charged = price;
     }

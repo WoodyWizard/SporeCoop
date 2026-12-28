@@ -395,6 +395,12 @@ LIFECYCLE_HOOK("revive.world", lifecycle::kWorldChange, -46,
                },
                false);
 
+void note_player_state(uint8_t id, double received_at)
+{
+    if (id < kMaxPlayers)
+        g_watch[id].state_received_at = received_at;
+}
+
 // registered below (kPlayerLeave, BUG-1533); with core.player_events off session_glue.cpp's leave callback calls it
 void on_player_leave(uint8_t id)
 {
