@@ -1062,9 +1062,17 @@ static int __cdecl h_AbilityTick(void* c, int a2, int a3, int a4, int a5, uint32
     }
     int r = 0;
     if ((host_rivals_filter || guest_rivals_filter) && filter_ab) {
+        // ERL-14: guard temporary mType zeroing against Win32 SEH unwind inside o_AbilityTick.
+        const bool use_ledger = game::lend_ledger_on();
+        size_t mark = 0;
+        if (use_ledger)
+            mark = game::swap_open(game::swap_undo_u32, filter_ab + 8, filter_abt, "player_rules.rivals_ability_type");
         *(uint32_t*)(filter_ab + 8) = 0u;
         r = o_AbilityTick(c, a2, a3, a4, a5, st);
-        *(uint32_t*)(filter_ab + 8) = filter_abt;
+        if (skg::readable(filter_ab + 8, 4))
+            *(uint32_t*)(filter_ab + 8) = filter_abt;
+        if (use_ledger)
+            game::swap_close(mark, 1);
         if (host_rivals_filter) {
             RoarQ q{c, 0u, filter_abt, filter_at, filter_range, filter_secs, 0};
             game::for_each_object(roar_one, &q);
