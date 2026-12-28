@@ -1616,6 +1616,21 @@ inline constexpr bool spacemap_allows_roster_and_cities(bool is_host, bool space
     return is_host || !space_other;
 }
 
+// BUG-2071 + BUG-1488: a solo-save Space guest never sends K_ROSTER, so when the host sees a
+// connected Space guest with an unbound non-empty kept-colony entry, deliver K_KEPT proactively.
+inline constexpr bool should_host_send_unbound_kept_in_space(bool keep_fix, bool in_space, bool host_has_roster,
+                                                             bool peer_in_space, bool entry_unbound,
+                                                             bool entry_non_empty)
+{
+    return keep_fix && in_space && host_has_roster && peer_in_space && entry_unbound && entry_non_empty;
+}
+
+// BUG-1488 (space.kept_own_save): gate applying kept colonies / late kept cities in a guest's own Space save.
+inline constexpr bool should_hold_kept_restore_in_own_save(bool restore_own_fix, bool space_other)
+{
+    return restore_own_fix && space_other;
+}
+
 enum class SessionEndPendingAction : uint8_t { Drop = 0, SettleAck, ToolDeliver, SaleDemand };
 
 inline constexpr SessionEndPendingAction session_end_pending_action(bool is_ack, uint8_t kind, bool same_epoch,

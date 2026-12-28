@@ -4080,6 +4080,22 @@ int main()
                 rivals_shown.push_back(ev.origin);
         CHECK(rivals_shown == (std::vector<uint8_t>{3u}));
     }
+    // BUG-2071 + BUG-1488: proactive host K_KEPT delivery on solo-save Space join & own-save restore gate
+    {
+        CHECK(spacelogic::should_host_send_unbound_kept_in_space(true, true, true, true, true, true));
+        CHECK(!spacelogic::should_host_send_unbound_kept_in_space(false, true, true, true, true, true));
+        CHECK(!spacelogic::should_host_send_unbound_kept_in_space(true, false, true, true, true, true));
+        CHECK(!spacelogic::should_host_send_unbound_kept_in_space(true, true, false, true, true, true));
+        CHECK(!spacelogic::should_host_send_unbound_kept_in_space(true, true, true, false, true, true));
+        CHECK(!spacelogic::should_host_send_unbound_kept_in_space(true, true, true, true, false, true));
+        CHECK(!spacelogic::should_host_send_unbound_kept_in_space(true, true, true, true, true, false));
+
+        // Guest solo-save blocks city/roster upload while g_restore_own_fix controls K_KEPT hold vs apply
+        CHECK(!spacelogic::spacemap_allows_roster_and_cities(false, true));
+        CHECK(spacelogic::should_hold_kept_restore_in_own_save(true, true));
+        CHECK(!spacelogic::should_hold_kept_restore_in_own_save(false, true)); // space.kept_own_save off
+        CHECK(!spacelogic::should_hold_kept_restore_in_own_save(true, false)); // host's world
+    }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

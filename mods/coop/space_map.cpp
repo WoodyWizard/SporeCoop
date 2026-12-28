@@ -1121,7 +1121,7 @@ static void flush_kept_restore_task(void*)
             g_guest_restore.task.active, !g_restore_cities.empty(), spaceext::colony_cities_on(), spaceext::in_space(),
             g_win.from_host(wep), g_guest_restore.has_completed_in_epoch(wep),
             g_keep_reload_fix && spacerivals::emigration_in_progress(),
-            g_restore_own_fix && own_world::space_other())) {
+            spacelogic::should_hold_kept_restore_in_own_save(g_restore_own_fix, own_world::space_other()))) {
         for (auto it = g_restore_cities.begin(); it != g_restore_cities.end();) {
             uint32_t p = it->first;
             std::string why = spaceext::colony_cities_apply(p, it->second);
@@ -1143,7 +1143,7 @@ static void flush_kept_restore_task(void*)
         return;
     if (g_keep_reload_fix && spacerivals::emigration_in_progress())
         return; // BUG-1578: let Space Rivals finish homeworld emigration before restoring colonies & homeworld cities
-    if (g_restore_own_fix && own_world::space_other()) { // BUG-1488: not into a Space save of my own; kept for the host's
+    if (spacelogic::should_hold_kept_restore_in_own_save(g_restore_own_fix, own_world::space_other())) { // BUG-1488: not into a Space save of my own; kept for the host's
         g_restore_own_held++;
         return;
     }
@@ -1204,9 +1204,9 @@ static void kept_tick(double now)
         std::set<uint8_t> here;
         for (auto& p : spaceext::ctx().sess->players()) {
             here.insert(p.id);
-            if (g_keep_reload_fix && p.id != 0 && spaceext::ctx().peer_mode) {
+            if (p.id != 0 && spaceext::ctx().peer_mode) {
                 uint32_t pm = spaceext::ctx().peer_mode(p.id);
-                if (spacekept::mode_tears_down_space(pm)) {
+                if (g_keep_reload_fix && spacekept::mode_tears_down_space(pm)) {
                     g_kept_transfers.cancel_peer(p.id);
                     size_t unbound = g_store.leave(p.id);
                     if (unbound) {
@@ -1214,6 +1214,20 @@ static void kept_tick(double now)
                         H->log(M, SK_INFO,
                                "space map: guest %u left Space (mode %08X): kept colonies armed for reload restore (BUG-1578)",
                                p.id, pm);
+                    }
+                } else if (g_keep_fix && spaceext::in_space() && roster_of(0) && pm == modes::kSpace) {
+                    // BUG-2071 + BUG-1488: a guest on its own Space save never sends K_ROSTER; deliver
+                    // unbound kept colonies once the guest enters Space so its restore gate holds them.
+                    std::string key = spaceext::kept_key(p.id);
+                    auto it = key.empty() ? g_store.entries().end() : g_store.entries().find(key);
+                    if (it != g_store.entries().end() &&
+                        spacelogic::should_host_send_unbound_kept_in_space(
+                            g_keep_fix, spaceext::in_space(), roster_of(0) != nullptr, pm == modes::kSpace,
+                            it->second.id == spacekept::kNoId, !it->second.value.empty())) {
+                        auto& k = g_store.bind(key, p.id, spaceext::name_of(p.id), true);
+                        seed_partner_cities_for(key, p.id, k.value, false);
+                        g_kept_share_ser[p.id] = world::share_serial(p.id);
+                        send_kept(k);
                     }
                 }
             }
@@ -1295,16 +1309,12 @@ static void kept_tick(double now)
         g_guest_restore.task.active, !g_restore_cities.empty(), spaceext::colony_cities_on(), spaceext::in_space(),
         g_win.from_host(wep), g_guest_restore.has_completed_in_epoch(wep),
         g_keep_reload_fix && spacerivals::emigration_in_progress(),
-        g_restore_own_fix && own_world::space_other());
+        spacelogic::should_hold_kept_restore_in_own_save(g_restore_own_fix, own_world::space_other()));
     bool want_restore = g_guest_restore.task.active && spaceext::in_space() && wep != g_win.join &&
                         !(g_keep_reload_fix && spacerivals::emigration_in_progress());
-    if (!spacelogic::spacemap_allows_roster_and_cities(spaceext::is_host(), own_world::space_other())) {
-        if (want_restore && g_restore_own_fix)
-            g_restore_own_held++;
-        return;
-    }
     // BUG-1151 / BUG-1578: my own colonies' cities (and Space Together shared colonies edited locally) to the host
-    if (spaceext::colony_cities_on() && !g_guest_restore.task.active && spaceext::in_space() &&
+    if (spacelogic::spacemap_allows_roster_and_cities(spaceext::is_host(), own_world::space_other()) &&
+        spaceext::colony_cities_on() && !g_guest_restore.task.active && spaceext::in_space() &&
         g_win.from_host(wep) && now >= g_cities_next) {
         g_cities_next = now + 2.5;
         const Roster* me = roster_of(spaceext::my_id());

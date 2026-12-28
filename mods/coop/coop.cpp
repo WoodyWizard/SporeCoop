@@ -3258,7 +3258,7 @@ void support_init()
         return v;
     };
     p.mode = [] { return g_mode; };
-    p.place = [] { return g_world; };
+    p.place = [] { return (g_mode == modes::kSpace && guest_space_other()) ? 0u : g_world; };
     p.playing = [] { return g_local != nullptr; };
     p.stage_end = [] { return tribe::stage_end(); };
     p.since_share = [](uint8_t peer) { return world::since_share(peer); };

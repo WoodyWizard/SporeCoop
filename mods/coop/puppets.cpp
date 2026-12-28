@@ -1183,6 +1183,8 @@ const char* puppet_why(const Remote& r, double now)
     if (!r.echo && (g_mode == modes::kCiv || g_mode == modes::kTribe) && rivals::active_in_mode(g_mode) &&
         !rivals::allied(g_sess.my_id(), r.id))
         return "hidden: rivals fog-of-war";
+    if (!r.echo && g_mode == modes::kSpace && own_world::space_other())
+        return "hidden: own space save";
     return r.puppet ? "shown" : "hidden: not spawned (yet)";
 }
 
