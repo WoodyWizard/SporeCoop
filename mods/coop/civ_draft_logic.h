@@ -96,36 +96,45 @@ struct HostDraftQueue {
     std::string owner;
     std::map<uint32_t, dbpf::Key> offered;
 
-    // The reliable transport can deliver to a menu before the buyer opens the world.
-    // Repeat on each entry until the buyer echoes the exact applied offer. Legacy guests
-    // never echo it, so avoid periodic resends while the buyer stays in the same world.
+    // SaveStrip removes paid keys from shared saves. Keep the exact offer until campaign
+    // reset or reclaim. Only the delivery state belongs to the current visit to Civ.
+    enum class Entry { Due, Sent, Confirmed };
     struct Delivery {
         DraftApplyMsg msg;
-        bool here;
+        Entry entry;
     };
-    std::map<std::pair<uint8_t, uint32_t>, Delivery> unconfirmed;
+    std::map<std::pair<uint8_t, uint32_t>, Delivery> deliveries;
 
     void sent(const DraftApplyMsg& msg, bool here)
     {
         if (msg.target_pid)
-            unconfirmed[{msg.target_pid, msg.design_id}] = {msg, here};
+            deliveries[{msg.target_pid, msg.design_id}] = {msg, here ? Entry::Sent : Entry::Due};
     }
 
     void confirm(uint8_t from, const DraftApplyMsg& msg)
     {
-        auto it = unconfirmed.find({from, msg.design_id});
-        if (it != unconfirmed.end() && same_delivery(it->second.msg, msg))
-            unconfirmed.erase(it);
+        auto it = deliveries.find({from, msg.design_id});
+        // An old ACK can never cancel the first send of a new entry.
+        if (it != deliveries.end() && it->second.entry == Entry::Sent && same_delivery(it->second.msg, msg))
+            it->second.entry = Entry::Confirmed;
+    }
+
+    void leave_world(uint8_t pid)
+    {
+        for (auto& [slot, delivery] : deliveries)
+            if (slot.first == pid)
+                delivery.entry = Entry::Due;
     }
 
     template <class Here, class Send>
     void retry(Here here, Send send)
     {
-        for (auto& [slot, delivery] : unconfirmed) {
+        for (auto& [slot, delivery] : deliveries) {
             if (!here(slot.first))
-                delivery.here = false;
-            else if (!delivery.here)
-                delivery.here = send(delivery.msg);
+                delivery.entry = Entry::Due;
+            // Reliable transport. Legacy guests never ACK, so send only once per visit.
+            else if (delivery.entry == Entry::Due && send(delivery.msg))
+                delivery.entry = Entry::Sent;
         }
     }
 
@@ -214,7 +223,7 @@ struct HostDraftQueue {
     void clear()
     {
         pending.clear();
-        unconfirmed.clear();
+        deliveries.clear();
         winner = 255;
         owner.clear();
         offered.clear();
@@ -224,7 +233,7 @@ struct HostDraftQueue {
 
     void forget(uint8_t pid)
     {
-        std::erase_if(unconfirmed, [pid](const auto& e) { return e.first.first == pid; });
+        std::erase_if(deliveries, [pid](const auto& e) { return e.first.first == pid; });
         for (auto& p : pending)
             if (p.actor == pid)
                 p.actor = 255;
@@ -335,6 +344,7 @@ public:
     size_t receipts() const { return confirmed.size(); }
     bool scheduled() const { return queued; }
     void cancel_callback() { queued = false; }
+    void begin_load() { confirmed.clear(); }
     void clear()
     {
         cancel_callback();
@@ -444,7 +454,7 @@ struct DraftWork {
     size_t obligations() const
     {
         return host.pending.size() + host.show_due + host.shown + host.offered.size() + (host.winner < kMaxPlayers) +
-               host.unconfirmed.size() + guest.size() + guest.receipts() + applied.size() + (race_winner < kMaxPlayers);
+               host.deliveries.size() + guest.size() + guest.receipts() + applied.size() + (race_winner < kMaxPlayers);
     }
 
     bool keep_on_change(bool in_session, bool loading, bool in_civ, const std::string& current)
@@ -457,6 +467,7 @@ struct DraftWork {
     {
         // The first paid pick can arrive while the guest is already in the editor.
         if (loading) {
+            guest.begin_load();
             suspended = true;
             return true;
         }

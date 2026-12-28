@@ -25,6 +25,7 @@ bool sw_spend_enabled();
 // Lifecycle wired from civ.cpp
 void init();
 void tick_any_stage(double now);
+void on_peer_world_exit(uint8_t pid);
 void tick(double now);
 
 // R1/R2 nation & capital lookups

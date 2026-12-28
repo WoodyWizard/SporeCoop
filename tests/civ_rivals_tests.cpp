@@ -545,12 +545,82 @@ static void test_paid_land_rejoin_through_menu()
     retry(true); // first valid ACK was lost
     assert(retries == 2 && receipts == 2 && applications == 1 && client.guest.empty());
     server.host.confirm(3, receipt);
-    retry(false);
     retry(true);
-    assert(retries == 2 && server.host.unconfirmed.empty());
+    assert(retries == 2 && server.host.deliveries.begin()->second.entry == HostDraftQueue::Entry::Confirmed);
+    retry(false);
+    retry(true); // Client retained the native key. It re-ACKs without a second application.
+    assert(retries == 3 && receipts == 3 && applications == 1 && client.guest.empty());
     assert(!client.keep_campaign(false, true, "game1/a.spo"));
     client.clear();
     assert(!client.held());
+}
+
+static void test_paid_land_ack_menu_reload()
+{
+    constexpr uint32_t land = 0x7D433FADu;
+    const dbpf::Key paid{70, 71, 72}, original{10, 11, 12};
+    static uint32_t applications = 0, receipts = 0;
+    static DraftApplyMsg ack;
+    static dbpf::Key visible;
+    static DraftWork client{{nullptr, nullptr}, GuestDraftQueue([](const DraftApplyMsg& msg, uint8_t) {
+        return client.apply(msg.target_pid, msg.design_id, {msg.key[0], msg.key[1], msg.key[2]},
+                            applications, [](dbpf::Key key) { visible = key; return true; });
+    }, nullptr, [](const DraftApplyMsg& msg) { ack = msg; ++receipts; })};
+    DraftWork server{{nullptr, nullptr}, GuestDraftQueue(nullptr)};
+    server.campaign = client.campaign = "game0/a.spo";
+    uint32_t purchases = 0;
+    assert(server.apply(1, land, paid, purchases, [](dbpf::Key) { return true; }));
+    const DraftApplyMsg offer{1, land, {70, 71, 72}, 2};
+    server.host.sent(offer, true);
+    client.guest.receive(offer, 2, 1);
+    assert(client.guest.schedule(7));
+    client.guest.drain(10, 7, true);
+    assert(visible == paid && applications == 1 && receipts == 1);
+    server.host.confirm(1, ack);
+    unsigned replays = 0;
+    auto tick = [&](bool here) {
+        server.host.retry([&](uint8_t id) { return here && id == 1; }, [&](const DraftApplyMsg& msg) {
+            ++replays;
+            client.guest.receive(msg, 2, 1);
+            return true;
+        });
+    };
+    tick(true);
+    assert(!replays);
+
+    // Exit to the menu in the same connection. Five seconds later the shared save has the original key.
+    assert(!client.keep_on_change(true, false, false, {}));
+    client.clear();
+    tick(false);
+    server.host.confirm(1, ack); // A delayed duplicate from the old world cannot suppress the replay.
+    AppliedDesign design{{10, 11, 12}, {70, 71, 72}};
+    uint32_t slot[] = {70, 71, 72};
+    design.save_slot(true, slot, 0x1001, false);
+    visible = {slot[0], slot[1], slot[2]};
+    design.save_slot(false, slot, 0x1001, false);
+    assert(visible == original && client.preferred(1, land, original) == original);
+    client.campaign = server.campaign;
+    tick(true);
+    tick(true);
+    assert(replays == 1 && client.guest.schedule(8));
+    client.guest.drain(15, 8, true);
+    assert(visible == paid && client.preferred(1, land, original) == paid && applications == 2 && receipts == 2);
+    server.host.confirm(1, ack);
+    tick(true);
+    assert(replays == 1 && purchases == 1);
+    // Explicit new share between host ticks, with the same campaign key on return.
+    server.host.leave_world(1);
+    assert(client.keep_campaign(true, false, {}) && !client.guest.receipts());
+    assert(client.keep_campaign(false, true, server.campaign));
+    visible = original;
+    tick(true);
+    assert(replays == 2 && client.guest.schedule(9));
+    client.guest.drain(20, 9, true);
+    assert(visible == paid && receipts == 3 && purchases == 1);
+    server.clear();
+    tick(false);
+    tick(true);
+    assert(replays == 2);
 }
 
 static void test_draft_visible_models()
@@ -2346,6 +2416,7 @@ int main()
     test_draft_buyer_rejoins();
     test_applied_draft_reclaim();
     test_paid_land_rejoin_through_menu();
+    test_paid_land_ack_menu_reload();
     test_draft_visible_models();
     test_paid_draft_and_regular_sync();
     test_first_draft_inside_editor();

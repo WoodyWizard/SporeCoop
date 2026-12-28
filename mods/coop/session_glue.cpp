@@ -91,6 +91,7 @@ static bool apply_shared_total(const dna_own::Tail& tail, float total, float bef
 #include "adventure.h"
 #include "adv_editor.h"
 #include "civ.h"
+#include "civ_rivals.h"
 #include "civ_wallet.h"
 #include "coop_state.h"
 #include "diag_coop.h"
@@ -782,6 +783,7 @@ void follow_phase(double now)
             r.share_at_join = true; // (a retry of it waits for needs_world again)
             std::string err;
             if (world::share_with(id, err, g_save_on_share, r.join_serial)) {
+                civ_rivals::on_peer_world_exit(id);
                 spacerivals::on_peer_menu_or_share(id);
                 feed(std::string(i18n::tr("Sending the world to ")) + r.name);
             } else {
@@ -848,6 +850,7 @@ void follow_phase(double now)
         r.share_at_join = false;
         std::string err;
         if (world::share_with(id, err, g_save_on_share, r.join_serial)) {
+            civ_rivals::on_peer_world_exit(id);
             spacerivals::on_peer_menu_or_share(id);
             feed(std::string(left_to_menu || other_world
                                  ? i18n::tr("Back to the world: sending it to ")
@@ -1453,6 +1456,7 @@ static void handle_world_transfer_on_join(const net::PlayerInfo& p, Remote& r)
         feed(std::string(i18n::tr("Cannot share the world: ")) + err);
         share_failed(p.id, r.join_serial, false);
     } else {
+        civ_rivals::on_peer_world_exit(p.id);
         spacerivals::on_peer_menu_or_share(p.id);
         feed(std::string(i18n::tr("Sending the world to ")) + p.name);
     }
@@ -2117,6 +2121,9 @@ static void handle_player_state(const net::PlayerState& s)
     if (r.name.empty())
         r.name = g_sess.name_of(s.id);
     if (g_sess.role() == net::Role::Host) {
+        // A whole menu/load interval can pass between Civ ticks while the host is editing.
+        if (s.mode != modes::kCiv)
+            civ_rivals::on_peer_world_exit(s.id);
         if (s.mode == modes::kMenu)
             spacerivals::on_peer_menu_or_share(s.id);
         npc::on_player_state(s); // BUG-1770 (EARLY-18): drive Guest pack sneak/sprint from authoritative PlayerState
@@ -2390,6 +2397,7 @@ int share_all()
     for (auto& p : g_sess.players()) {
         std::string err;
         if (p.id != 0 && world::share_with(p.id, err, g_save_on_share && g_adapter)) {
+            civ_rivals::on_peer_world_exit(p.id);
             spacerivals::on_peer_menu_or_share(p.id);
             n++;
         } else if (p.id != 0)

@@ -6823,6 +6823,11 @@ static bool guest_apply_draft(const DraftApplyMsg& m, uint8_t winner)
     return true;
 }
 
+void on_peer_world_exit(uint8_t pid)
+{
+    g_drafts.host.leave_world(pid);
+}
+
 void tick_any_stage(double /*now*/)
 {
     // BUG-1701: Preserve g_in_civ_session across kLoad and editor modes so host_civ_rivals_away()
