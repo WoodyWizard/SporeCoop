@@ -548,7 +548,7 @@ static bool tribe_tool_unlocked_for(bool rivals_on, uint8_t from, void* pt, int 
         return (mask & (1u << (type - 1))) != 0;
     }
     uint32_t tier = pt && skg::readable(pt, 0x3C) ? F<uint32_t>(pt, 0x38) : 0u;
-    uint16_t planner = tier == 0 && (type == 3 || type == 6) ? read_unlocked_tool_mask() : 0u;
+    uint16_t planner = tier == 0 && (type == 3 || type == 6) ? tribe_rivals::starter_tool_mask() : 0u;
     return tribe_rivals::rival_tool_unlocked(type, tier, planner);
 }
 
