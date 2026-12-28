@@ -2949,8 +2949,9 @@ static int SK_THISCALL h_AddAct(void* data, int insert_index)
         }
         return res;
     }
-    if (guest_send_op_req(op) != 0)
-        g_undo_router.mark_synced_gesture();
+    guest_send_op_req(op);
+    if (is_native_history_open())
+        g_undo_router.mark_cancel_only();
     return -1;
 }
 
@@ -3754,7 +3755,9 @@ static void dispatch_editor_message(uint8_t from, uint8_t kind, net::Reader& r)
                         g_undo_router.consume_redo(UndoRoute::Synced);
                     g_pending_undo_ops.erase(uit);
                 }
-            } else if (a.actor_id != me) {
+            }
+            // An older native snapshot must not remove even our own leader-approved act.
+            if (a.actor_id != me || a.op.kind == OP_ADD_ACT) {
                 note_remote_editor_commit();
             }
             NativeJob job;
@@ -4856,8 +4859,7 @@ std::string command(const std::vector<std::string>& args)
                 remember_act_resource(data);
                 return status_line() + "act added\n";
             }
-            if (guest_send_op_req(op) != 0)
-                g_undo_router.on_synced_op_committed_directly();
+            guest_send_op_req(op);
             return status_line() + "act add requested\n";
         }
         if (args[1] == "delete" && args.size() >= 3) {

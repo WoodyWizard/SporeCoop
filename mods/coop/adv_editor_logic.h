@@ -1731,8 +1731,24 @@ struct HostEditor {
             const uint32_t before = act_layout;
             if (concrete.kind == OP_ADD_ACT || concrete.kind == OP_DELETE_ACT)
                 act_layout = state.rev + 1;
-            history[actor].push_gesture({concrete, inverse, fwd_extra, inv_extra, std::move(del_snap),
-                                         before, act_layout, resource_generation});
+            auto& ph = history[actor];
+            if (concrete.kind == OP_ADD_ACT && actor != leader_id) {
+                // A follower cannot delete the act. Keep their earlier marker gestures
+                // reversible in the new layout, including Redo after a middle insertion.
+                ph.redo.clear();
+                for (auto& g : ph.undo) {
+                    if (g.layout_after != before ||
+                        (g.forward.kind != OP_CREATE_MARKER && g.forward.kind != OP_DELETE_MARKER))
+                        continue;
+                    auto& create = g.forward.kind == OP_CREATE_MARKER ? g.forward : g.inverse;
+                    if (create.act >= concrete.act)
+                        ++create.act;
+                    g.layout_before = g.layout_after = act_layout;
+                }
+            } else {
+                ph.push_gesture({concrete, inverse, fwd_extra, inv_extra, std::move(del_snap),
+                                 before, act_layout, resource_generation});
+            }
         }
         if (out_applied_extra)
             *out_applied_extra = fwd_extra;

@@ -2173,6 +2173,39 @@ static void test_marker_uid_allocation()
     CHECK(ids.size() == 2 && ids[1] == 2 && host.next_uid == 3);
 }
 
+static void test_guest_add_act_marker_undo()
+{
+    HostEditor host;
+    GuestEditor guest;
+    guest.my_id = 2;
+    host.start_session(mk_key(7), 7, 2, 1, {}, {}, 1);
+    CHECK(guest.on_snapshot_chunk(host.build_snapshot_chunks().front()));
+    OpApplied a;
+    OpReject r;
+    std::vector<OpApplied> ready;
+    auto submit = [&](const OpData& op) {
+        if (!host.apply_op(2, host.state.rev + 1, op, 1, a, r))
+            return false;
+        guest.on_op_applied(a, ready);
+        return ready.size() == 1;
+    };
+    auto create = mk_create(3, 1, 2, 3);
+    create.act = 1;
+    CHECK(submit(create));
+    OpData add, undo, redo;
+    add.kind = OP_ADD_ACT;
+    add.act = 1;
+    undo.kind = OP_UNDO;
+    redo.kind = OP_REDO;
+    CHECK(submit(add));
+    CHECK(guest.my_undo_depth == 1 && host.undo_depth(2) == 1);
+    CHECK(submit(undo));
+    CHECK(host.state.markers.empty() && guest.state.markers.empty());
+    CHECK(guest.my_undo_depth == 0 && guest.state.num_acts == 3);
+    CHECK(submit(redo));
+    CHECK(host.state.markers.at(1).act == 2 && guest.state.markers.at(1).act == 2);
+}
+
 static void test_concurrent_undo_conflicts()
 {
     HostEditor host;
@@ -2187,7 +2220,10 @@ static void test_concurrent_undo_conflicts()
     // Player 2 inserts before player 1's act. The inverse at index 1 now deletes the wrong act.
     host.start_session(mk_key(1), 1, 1, 0, {}, {}, 1);
     CHECK(host.apply_op(1, 1, add, 1, a, r));
+    host.leader_id = 2; // Both structural edits must be undoable for this layout round trip.
     CHECK(host.apply_op(2, 1, add, 2, a, r));
+    host.leader_id = 1;
+    CHECK(!host.apply_op(2, 2, undo, 3, a, r) && r.reason == REJECT_INVALID);
     CHECK(!host.apply_op(1, 2, undo, 3, a, r) && r.reason == REJECT_INVALID);
     CHECK(host.state.num_acts == 3 && host.state.rev == 2 && host.undo_depth(1) == 1);
     // Exercise the layout round trip with permission to delete on each inverse.
@@ -2279,7 +2315,8 @@ static void test_act_resource_undo()
     // A follower's inverse must not bypass the leader-only DeleteAct rule.
     host.start_session(mk_key(2), 2, 1, 0, {}, {}, 1);
     CHECK(host.apply_op(2, 1, add, 1, a, r));
-    CHECK(!host.apply_op(2, 2, undo, 2, a, r) && r.reason == REJECT_INVALID);
+    CHECK(host.undo_depth(2) == 0);
+    CHECK(!host.apply_op(2, 2, undo, 2, a, r) && r.reason == REJECT_NOTHING_TO_UNDO);
     CHECK(host.state.num_acts == 2);
 
     // A failed serialization is an empty vector (or no snapshot at all).
@@ -2364,6 +2401,7 @@ int main()
     test_marker_history_layout_and_reload();
     test_act_resource_undo();
     test_deleted_act_resource_conflict();
+    test_guest_add_act_marker_undo();
     test_concurrent_undo_conflicts();
     test_marker_uid_allocation();
     test_family_gating();
