@@ -30,6 +30,10 @@ int cell_scope_enter_guard_reset(bool& in_root_cell);
 void cell_scope_leave_guard_reset(bool in_root_cell, int leaked_cell, bool reset_on);
 } // namespace modes
 
+namespace coop_core {
+void note_puppet_destroyed(void* obj);
+} // namespace coop_core
+
 using namespace skg;
 
 namespace game {
@@ -194,6 +198,8 @@ static bool g_puppet_identity_fix = true;
 COOP_FIX("game.puppet_identity", "BUG-1978", g_puppet_identity_fix,
          "creature: a reused puppet or proxy address does not suppress another animal's AI");
 static std::vector<LiveRef> g_puppets;
+LIFECYCLE_STATE("game.puppets", lifecycle::kSession | lifecycle::kWorld, nullptr, [] { g_puppets.clear(); },
+                []() -> size_t { return g_puppets.size(); });
 
 static bool puppet_matches(const LiveRef& r, bool ticking)
 {
@@ -1583,7 +1589,7 @@ static void SK_THISCALL h_NPCTickAI(void* self, float dt)
         return; // BUG-1845: hold Guest-owned packmate in place while owner puppet is transiently absent
     void* nm = t ? cdecl_call<void*>(a_NounGet) : nullptr;
     void* real = nm ? field<void*>(nm, kNounAvatarOff) : nullptr;
-    if (!real || t == real || t == self) {
+    if (!real || t == real || t == self || !creature_listed(t) || !skg::readable(t, 0xE88)) {
         o_NPCTickAI(self, dt);
         return;
     }
@@ -1596,7 +1602,7 @@ static void SK_THISCALL h_NPCTickAI(void* self, float dt)
     // archetype): code that reads the player's tuning would find none (the class of the 0xD48634
     // crash, docs/re/creature.md 4). It borrows the avatar's for the tick.
     void*& tun = field<void*>(t, 0xE84);
-    void* lent = !tun ? field<void*>(real, 0xE84) : nullptr;
+    void* lent = (!tun && skg::readable(real, 0xE88)) ? field<void*>(real, 0xE84) : nullptr;
     if (lent)
         tun = lent;
     g_swap_lent = lent;
@@ -1619,8 +1625,8 @@ static void SK_THISCALL h_NPCTickAI(void* self, float dt)
     }
     if (set_av_bit && skg::readable(t, kFlagsOff + 4))
         field<uint32_t>(t, kFlagsOff) &= ~0x200u;
-    if (lent && tun == lent)
-        tun = nullptr;
+    if (lent && skg::readable(t, 0xE88) && field<void*>(t, 0xE84) == lent)
+        field<void*>(t, 0xE84) = nullptr;
     field<void*>(nm, kNounAvatarOff) = real;
     g_swap_real = g_swap_puppet = g_swap_lent = nullptr;
     g_swap_av_bit = false;
@@ -2531,9 +2537,11 @@ void destroy_deferred_tick()
     void* nm = cdecl_call<void*>(a_NounGet);
     for (auto& d : later) {
         void* c = d.first;
-        puppet_unregister(c);
-        if (!creature_listed(c) || !nm)
+        if (!alive(LiveRef{c, d.serial, 0x18EB45Eu}) || !nm) {
+            std::erase_if(g_puppets, [c, s = d.serial](const LiveRef& r) { return r.p == c && r.serial == s; });
             continue;
+        }
+        puppet_unregister(c);
         thiscall<void>(a_DestroyInstance, nm, c);
         g_destroys_late++;
     }
@@ -3547,6 +3555,8 @@ void note_destroyed(void* obj)
 {
     if (g_live.erase(obj))
         g_live_destroys++;
+    if (!g_puppets.empty())
+        std::erase_if(g_puppets, [obj](const LiveRef& r) { return r.p == obj; });
     if (g_air_live_fix && !g_air.empty())
         air_hold(obj, false); // CORE-04: drop air hold immediately on DestroyInstance
     if (!g_held_poses.empty())
@@ -3559,6 +3569,7 @@ void note_destroyed(void* obj)
         std::erase_if(g_mound, [obj](const MoundHold& m) { return m.c == obj; });
     if (!g_test_hang.empty())
         std::erase_if(g_test_hang, [obj](const TestHang& h) { return h.c == obj; });
+    coop_core::note_puppet_destroyed(obj);
 }
 void note_created() { g_live_dirty = true; }
 LiveScope::LiveScope()

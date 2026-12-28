@@ -218,23 +218,54 @@ void despawn(Remote& r)
         g_fallback_tries.erase(r.id);
         g_puppet_reconcile_at.erase(r.id);
     }
-    if (r.puppet)
-        clear_pass_puppet(r.puppet); // BUG-1715 (CRE-36): clear dangling pass/social hover pointers immediately
-    cocoon::puppet_gone(r.id, r.puppet, r.relook); // WP-K: its cocoon ends with it (a new look: the new body goes in)
-    if (r.puppet && r.puppet_adapter) {
-        if (creature_puppet(r.puppet_adapter) && !puppet_alive(r)) {
+    void* p = r.puppet;
+    const modes::Adapter* a = r.puppet_adapter;
+    if (p)
+        clear_pass_puppet(p); // BUG-1715 (CRE-36): clear dangling pass/social hover pointers immediately
+    cocoon::puppet_gone(r.id, p, r.relook); // WP-K: its cocoon ends with it (a new look: the new body goes in)
+    if (p && a) {
+        if (creature_puppet(a) && !puppet_alive(r)) {
             (g_frame_fix ? g_puppet_stats.despawns_dropped : g_puppet_stats.despawns_unlisted)++;
-            LOG("puppet of %s is gone already (%p): forgotten%s", r.name.c_str(), r.puppet,
+            LOG("puppet of %s is gone already (%p): forgotten%s", r.name.c_str(), p,
                 g_frame_fix ? "" : ", destroyed anyway (framefix 0)");
-            if (g_frame_fix)
+            if (g_frame_fix) {
                 forget_dead_creature(r);
-            else
-                r.puppet_adapter->despawn(r.puppet);
-        } else
-            r.puppet_adapter->despawn(r.puppet);
+                r.puppet = nullptr;
+                r.puppet_adapter = nullptr;
+                r.puppet_serial = 0;
+                return;
+            }
+        }
+        r.puppet = nullptr;
+        r.puppet_adapter = nullptr;
+        r.puppet_serial = 0;
+        a->despawn(p);
+        return;
     }
     r.puppet = nullptr;
     r.puppet_adapter = nullptr;
+    r.puppet_serial = 0;
+}
+
+void note_puppet_destroyed(void* obj)
+{
+    if (!obj)
+        return;
+    clear_pass_puppet(obj);
+    for (auto& [id, r] : g_remotes) {
+        if (r.puppet != obj)
+            continue;
+        if (creature_puppet(r.puppet_adapter)) {
+            modes::g_puppets_gone_alive++;
+            creature_hp::forget_puppet(obj);
+        }
+        cocoon::puppet_gone(r.id, obj, true);
+        g_puppet_models.erase(r.id);
+        r.puppet = nullptr;
+        r.puppet_adapter = nullptr;
+        r.puppet_serial = 0;
+        r.relook = true;
+    }
 }
 
 uint32_t g_mode = 0, g_world = 0;

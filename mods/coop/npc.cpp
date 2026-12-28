@@ -2502,7 +2502,7 @@ static void* ai_target(void* c)
                 if (p.id == 0 || p.id >= 8)
                     continue;
                 const auto& ps = g_ai_partners[p.id];
-                void* cur = C.puppet_of ? C.puppet_of(p.id) : nullptr;
+                void* cur = C.puppet_live ? C.puppet_live(p.id) : nullptr;
                 if (!ps.live || !ps.pup || ps.pup != cur || ps.sneaking || ps.downed)
                     continue;
                 if (!rivals::at_war(0, p.id))
@@ -2540,7 +2540,7 @@ static void* ai_target(void* c)
                 if (p.id == 0 || p.id >= 8 || p.id == fam)
                     continue;
                 const auto& ps = g_ai_partners[p.id];
-                void* cur = C.puppet_of ? C.puppet_of(p.id) : nullptr;
+                void* cur = C.puppet_live ? C.puppet_live(p.id) : nullptr;
                 if (!ps.live || !ps.pup || ps.pup != cur || ps.sneaking || ps.downed)
                     continue;
                 if (!rivals::at_war(p.id, fam))
@@ -2555,7 +2555,7 @@ static void* ai_target(void* c)
                 g_ai_target[c] = war_pup;
                 return war_pup;
             }
-            void* cur_fam = C.puppet_of ? C.puppet_of(fam) : nullptr;
+            void* cur_fam = C.puppet_live ? C.puppet_live(fam) : nullptr;
             if (fam < 8 && g_ai_partners[fam].live && g_ai_partners[fam].pup && g_ai_partners[fam].pup == cur_fam) {
                 g_ai_target[c] = g_ai_partners[fam].pup;
                 return g_ai_partners[fam].pup;
@@ -2592,7 +2592,7 @@ static void* ai_target(void* c)
             if (p.id == my_id || p.id >= 8)
                 continue;
             const auto& ps = g_ai_partners[p.id];
-            void* cur = C.puppet_of ? C.puppet_of(p.id) : nullptr;
+            void* cur = C.puppet_live ? C.puppet_live(p.id) : nullptr;
             if (!ps.live || !ps.pup || ps.pup != cur || ps.sneaking || ps.downed)
                 continue;
             // BUG-1845: do not auto-attach non-hostile neutral/friendly/allied wilds to a Guest AFK > 15 s
