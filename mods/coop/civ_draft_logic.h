@@ -2,6 +2,8 @@
 // that may still be arriving long after the draft message.
 #pragma once
 
+#include <map>
+
 #include "civ_rivals_logic.h"
 #include "net/dbpf.h"
 
@@ -41,11 +43,39 @@ struct HostDraftPick {
 };
 
 struct HostDraftQueue {
-    void (*apply)(const HostDraftPick&);
+    bool (*apply)(const HostDraftPick&);
     void (*show)();
     bool shown = false;
     bool show_due = false;
     std::vector<HostDraftPick> pending;
+    uint8_t winner = 255;
+    std::string owner;
+    std::map<uint32_t, dbpf::Key> offered;
+
+    // The winner's nation may already have reverted to NPC ownership at delivery.
+    template <class ReadKey>
+    auto snapshot(uint8_t pid, const std::string& stable_key, ReadKey read)
+    {
+        winner = pid;
+        owner = stable_key;
+        offered.clear();
+        std::vector<uint32_t> ids;
+        for (const auto& sp : civ_draft_specs()) {
+            const dbpf::Key key = read(sp.design_id);
+            if (!key.instance || key.instance == 0xFFFFFFFFu)
+                continue;
+            offered.emplace(sp.design_id, key);
+            ids.push_back(sp.design_id);
+        }
+        // The generic builder's empty-list fallback has no captured keys to deliver.
+        return ids.empty() ? std::vector<rivals::Draft::Item>{} : build_civ_draft_items(ids);
+    }
+
+    // A reused slot cannot supply a species line for the former winner. Use the host copy.
+    uint8_t source(const std::string& current) const
+    {
+        return !owner.empty() && current == owner ? winner : 0;
+    }
 
     void receive(const HostDraftPick& pick)
     {
@@ -65,8 +95,9 @@ struct HostDraftQueue {
     {
         std::vector<HostDraftPick> picks;
         picks.swap(pending);
-        for (const auto& pick : picks)
-            apply(pick);
+        for (auto& pick : picks)
+            if (!apply(pick))
+                pending.push_back(std::move(pick));
         if (show_due && pending.empty()) {
             show_due = false;
             shown = true;
@@ -77,6 +108,9 @@ struct HostDraftQueue {
     void clear()
     {
         pending.clear();
+        winner = 255;
+        owner.clear();
+        offered.clear();
         shown = false;
         show_due = false;
     }
@@ -91,23 +125,27 @@ class GuestDraftQueue {
     struct Pick {
         DraftApplyMsg msg;
         uint8_t winner;
-        double queued_at;
+        std::string owner;
+        double attempted_at = -1;
+        double elapsed = 0;
     };
     using Apply = bool (*)(const DraftApplyMsg&, uint8_t);
+    using Owner = std::string (*)(uint8_t);
     Apply apply;
+    Owner owner;
     std::vector<Pick> pending;
     bool queued = false;
     uint32_t queued_epoch = 0;
 
 public:
-    explicit GuestDraftQueue(Apply fn) : apply(fn) {}
+    explicit GuestDraftQueue(Apply fn, Owner identity = nullptr) : apply(fn), owner(identity) {}
 
-    void receive(const DraftApplyMsg& msg, uint8_t fallback_winner, double now)
+    void receive(const DraftApplyMsg& msg, uint8_t fallback_winner)
     {
         // BUG-2014: the wire winner survives a disconnect during the draft.
         uint8_t winner = msg.winner_pid < kMaxPlayers ? msg.winner_pid : fallback_winner;
         if (pending.size() < 32)
-            pending.push_back({msg, winner, now});
+            pending.push_back({msg, winner, owner && winner < kMaxPlayers ? owner(winner) : std::string{}});
     }
 
     bool schedule(uint32_t epoch)
@@ -126,10 +164,21 @@ public:
         queued = false;
         if (epoch != queued_epoch || !can_apply)
             return;
-        std::erase_if(pending, [&](const Pick& p) { return now - p.queued_at > 20.0 || apply(p.msg, p.winner); });
+        std::erase_if(pending, [&](Pick& p) {
+            // A late package must never pick up a new occupant's species line.
+            const bool same = !owner || (!p.owner.empty() && owner(p.winner) == p.owner);
+            if (apply(p.msg, same ? p.winner : 0))
+                return true;
+            // Charge only time between regular playable retries, never a visit to the editor.
+            if (p.attempted_at >= 0)
+                p.elapsed += std::clamp(now - p.attempted_at, 0.0, 0.25);
+            p.attempted_at = now;
+            return p.elapsed >= 20.0;
+        });
     }
 
     bool empty() const { return pending.empty(); }
+    size_t held() const { return pending.size() + queued; }
     void clear()
     {
         queued = false;
@@ -138,6 +187,87 @@ public:
     void forget(uint8_t pid)
     {
         std::erase_if(pending, [pid](const Pick& p) { return p.msg.target_pid == pid; });
+    }
+};
+
+inline bool design_playable(bool in_civ, bool saving, bool leaving, bool planner)
+{
+    return in_civ && !saving && !leaving && !planner;
+}
+
+struct DraftWork {
+    HostDraftQueue host;
+    GuestDraftQueue guest;
+    std::map<std::pair<uint8_t, uint32_t>, dbpf::Key> applied;
+    std::map<std::pair<uint8_t, int>, uint32_t> specialties; // (player, specialty) -> political ID
+    uint8_t race_winner = 255;
+    uint32_t generation = 0;
+    bool away_queued = false;
+    uint32_t away_epoch = 0;
+    bool sync_queued = false;
+    uint32_t sync_epoch = 0;
+    bool restore = false;
+
+    template <class Set>
+    bool apply(uint8_t pid, uint32_t did, dbpf::Key key, uint32_t& count, Set set)
+    {
+        if (!key.instance || !set(key))
+            return false;
+        applied[{pid, did}] = key;
+        ++count;
+        return true;
+    }
+
+    dbpf::Key preferred(uint8_t pid, uint32_t did, dbpf::Key regular) const
+    {
+        auto it = applied.find({pid, did});
+        return it == applied.end() ? regular : it->second;
+    }
+
+    using Task = void (*)(void*);
+    void schedule_sync(uint32_t epoch, void (*post)(Task, void*), Task run)
+    {
+        if (sync_queued)
+            return;
+        sync_queued = true;
+        sync_epoch = epoch;
+        post(run, (void*)(uintptr_t)generation);
+    }
+
+    bool begin_sync(uint32_t ticket, uint32_t epoch, bool playable)
+    {
+        if (!sync_queued || ticket != generation)
+            return false;
+        sync_queued = false;
+        return sync_epoch == epoch && playable;
+    }
+
+    void forget(uint8_t pid)
+    {
+        host.forget(pid);
+        guest.forget(pid);
+        if (race_winner == pid)
+            race_winner = 255;
+        std::erase_if(applied, [pid](const auto& entry) { return entry.first.first == pid; });
+        std::erase_if(specialties, [pid](const auto& entry) { return entry.first.first == pid; });
+    }
+
+    void clear()
+    {
+        host.clear();
+        guest.clear();
+        applied.clear();
+        specialties.clear();
+        race_winner = 255;
+        ++generation;
+        away_queued = sync_queued = restore = false;
+    }
+
+    size_t held() const
+    {
+        return host.pending.size() + host.show_due + host.shown + host.offered.size() + (host.winner < kMaxPlayers) +
+               guest.held() + applied.size() + specialties.size() + (race_winner < kMaxPlayers) + away_queued +
+               sync_queued + restore;
     }
 };
 

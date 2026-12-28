@@ -8,6 +8,7 @@
 #include "civ_logic.h"
 #include "civ_rivals_logic.h"
 #include "swap_ledger.h"
+#include "lifecycle.h"
 
 using namespace civ_rivals_logic;
 
@@ -214,7 +215,7 @@ static void test_gifts_and_stage_win()
 static void test_host_draft_dispatch()
 {
     static std::vector<unsigned> events;
-    HostDraftQueue host{[](const HostDraftPick& p) { events.push_back(p.item_id); },
+    HostDraftQueue host{[](const HostDraftPick& p) { events.push_back(p.item_id); return true; },
                         [] { events.push_back(0); }};
     host.receive({1, 12, "vehicle"});
     host.receive({2, 13, "building"});
@@ -239,6 +240,93 @@ static void test_host_draft_dispatch()
     assert(host.needs_drain());
     host.tick(true, true);
     assert(!host.needs_drain()); // a new draft took priority before the callback
+}
+
+static void test_paid_draft_and_regular_sync()
+{
+    using dbpf::Key;
+    static bool ready = false;
+    static unsigned applied = 0, shown = 0;
+    static Key stored;
+    static DraftWork work{
+        {[](const HostDraftPick& p) {
+             return work.apply(p.actor, p.item_id, work.host.offered.at(p.item_id), applied,
+                               [](Key key) {
+                                   if (ready)
+                                       stored = key;
+                                   return ready;
+                               });
+         },
+         [] { ++shown; }},
+        GuestDraftQueue([](const DraftApplyMsg&, uint8_t) { return false; })};
+    LIFECYCLE_STATE("civ_rivals.drafts", lifecycle::kSession | lifecycle::kWorld, nullptr,
+                    [] { work.clear(); }, [] { return work.held(); });
+    const auto cold = lifecycle::fingerprint().hash;
+    constexpr uint32_t did = 0x7D433FADu;
+    const Key paid{70, 71, 72}, own{70, 81, 82};
+    assert(work.host.snapshot(2, "winner", [](uint32_t) { return Key{}; }).empty());
+    Key winner = paid;
+    auto items = work.host.snapshot(2, "winner", [&](uint32_t id) { return id == did ? winner : Key{}; });
+    assert(items.size() == 1 && items.front().id == did);
+    assert(work.host.source("winner") == 2);
+    work.host.receive({1, did, "vehicle"});
+    winner = {};
+    work.forget(2); // nation restored before the paid pick drains
+    assert(work.host.source("new occupant") == 0);
+    work.host.tick(true, false);
+    work.host.drain();
+    assert(!shown && !applied && work.host.needs_drain());
+    ready = true;
+    work.host.drain();
+    assert(shown == 1 && applied == 1 && stored == paid && !work.host.needs_drain());
+    assert(work.preferred(1, did, own) == paid && work.preferred(0, did, own) == own);
+
+    // The queued sweep resolves the current key at drain time, never inline.
+    static DraftWork::Task task;
+    static void* ticket;
+    static unsigned posted = 0;
+    auto post = [](DraftWork::Task fn, void* arg) { task = fn; ticket = arg; ++posted; };
+    auto run = [](void* arg) {
+        if (work.begin_sync(uintptr_t(arg), 9, true))
+            stored = work.preferred(1, did, {70, 81, 82});
+    };
+    stored = {};
+    work.schedule_sync(9, post, run);
+    work.schedule_sync(9, post, run);
+    assert(posted == 1 && stored == Key{});
+    task(ticket);
+    assert(stored == paid);
+    work.forget(1);
+    assert(work.preferred(1, did, own) == own);
+
+    static std::string owner = "winner";
+    GuestDraftQueue late([](const DraftApplyMsg& m, uint8_t source) {
+        assert(m.winner_pid == 2 && m.key[0] == 70 && source == 0);
+        return true;
+    }, [](uint8_t) { return owner; });
+    late.receive({1, did, {70, 71, 72}, 2}, 0);
+    owner = "new occupant";
+    assert(late.schedule(9));
+    late.drain(1, 9, true);
+    assert(late.empty());
+
+    work.host.receive({1, did, "vehicle"});
+    work.guest.receive({1, did, {70, 71, 72}, 2}, 0);
+    assert(work.guest.schedule(9));
+    work.away_queued = true;
+    work.specialties[{1, 2}] = 123;
+    work.schedule_sync(9, post, run);
+    auto stale = ticket;
+    assert(lifecycle::fingerprint().hash != cold);
+    lifecycle::reset(lifecycle::kSession, true);
+    assert(lifecycle::fingerprint().hash == cold && !work.held());
+    work.schedule_sync(9, post, run);
+    task(stale);
+    assert(work.sync_queued && stored == paid); // a prior session cannot consume the new task
+    assert(!work.begin_sync(uintptr_t(ticket), 10, true));
+    work.schedule_sync(9, post, run);
+    lifecycle::reset(lifecycle::kWorld, true);
+    assert(!work.held() && lifecycle::fingerprint().hash == cold);
 }
 
 static void test_guest_draft_resolution()
@@ -279,12 +367,12 @@ static void test_guest_draft_resolution()
             applied.push_back(winner);
         return ready;
     });
-    q.receive(m, 0, 1);
+    q.receive(m, 0);
     m.target_pid = 2;
-    q.receive(m, 0, 1);
+    q.receive(m, 0);
     q.forget(2);
     m.winner_pid = 255;
-    q.receive(m, 3, 1);
+    q.receive(m, 3);
     assert(q.schedule(11));
     q.drain(2, 11, true);
     assert(!q.empty() && applied.empty());
@@ -293,28 +381,44 @@ static void test_guest_draft_resolution()
     q.drain(3, 11, true);
     assert(q.empty() && applied == std::vector<uint8_t>({2, 3}));
     ready = false;
-    q.receive(m, 4, 4);
+    q.receive(m, 1);
+    assert(!design_playable(false, false, false, false)); // editor
+    assert(!design_playable(true, true, false, false)); // saving
+    assert(!design_playable(true, false, true, false)); // departing
+    assert(!design_playable(true, false, false, true)); // planner
+    assert(q.schedule(11));
+    q.drain(4, 11, false);
+    assert(q.schedule(11));
+    q.drain(25, 11, true); // first playable retry, still waiting for the package
+    assert(!q.empty() && applied.size() == 2);
     ready = true;
     assert(q.schedule(11));
-    q.drain(25, 11, true);
-    assert(q.empty() && applied.size() == 2);
+    q.drain(26, 11, design_playable(true, false, false, false));
+    assert(q.empty() && applied == std::vector<uint8_t>({2, 3, 1}));
 
     // A ready asset still needs DBPF checks and native model changes outside Present.
-    q.receive(m, 4, 26);
-    assert(applied.size() == 2 && !q.empty());
+    q.receive(m, 4);
+    assert(applied.size() == 3 && !q.empty());
     assert(q.schedule(10) && !q.schedule(10));
     q.drain(26, 11, true); // stale callback
     assert(q.schedule(11));
     q.drain(26, 11, false); // saving
-    assert(applied.size() == 2 && !q.empty());
+    assert(applied.size() == 3 && !q.empty());
     assert(q.schedule(11));
     q.drain(26, 11, true);
-    assert(q.empty() && applied.back() == 4 && applied.size() == 3);
-    q.receive(m, 4, 27);
+    assert(q.empty() && applied.back() == 4 && applied.size() == 4);
+    q.receive(m, 4);
     assert(q.schedule(11));
     q.clear(); // session ended before the outside-frame callback
     q.drain(27, 11, true);
-    assert(applied.size() == 3);
+    assert(applied.size() == 4);
+    ready = false;
+    q.receive(m, 1);
+    for (int i = 0; i <= 80; ++i) {
+        assert(q.schedule(11));
+        q.drain(30 + i * 0.25, 11, true);
+    }
+    assert(q.empty() && applied.size() == 4); // 20 seconds of unsuccessful playable retries
 }
 
 static void test_draft_and_wire_codecs()
@@ -1751,6 +1855,7 @@ int main()
     test_npc_relations_and_influence();
     test_gifts_and_stage_win();
     test_host_draft_dispatch();
+    test_paid_draft_and_regular_sync();
     test_guest_draft_resolution();
     test_draft_and_wire_codecs();
     test_bidirectional_native_npc_diplomacy_sync();
