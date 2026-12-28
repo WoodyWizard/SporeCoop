@@ -2076,6 +2076,52 @@ int main()
             CHECK(!t.planner_handoff_suppressed);
             // Subcase D: Deactivate handoff when no suppressed kReasonEditor exists is a no-op
             CHECK(!t.on_planner_deactivate_handoff());
+            // Subcase E (BUG-2034): Suppressed Planner -> Editor -> Civ return causes GameCiv_Update (0x00CFE36E)
+            // to fire real Pause(0x04BF38A7) while planner_handoff_suppressed is set. Track and consume cleanly.
+            CHECK(t.on_pause(pg::kReasonEditor, planner_ctx) == pg::Action::Suppress);
+            CHECK(t.on_planner_deactivate_handoff());
+            // Unrelated 0x04BF38A7 pauses (e.g. SaveGame 0x00B29A3B) or other reasons must NOT arm the leak flag
+            CHECK(!t.on_civ_editor_return_pause(pg::kReasonGameplay, 0x00B29A3Bu));
+            CHECK(!t.on_civ_editor_return_pause(pg::kReasonEditor, pg::kEp1CivUpdatePauseRet));
+            CHECK(!t.civ_editor_return_pause_leaked);
+            // Exact 0x00CFE36E call during suppressed planner handoff arms civ_editor_return_pause_leaked
+            CHECK(t.on_civ_editor_return_pause(pg::kReasonGameplay, pg::kEp1CivUpdatePauseRet));
+            CHECK(t.civ_editor_return_pause_leaked);
+            // Planner re-activation (mActivationMode == 1) re-credits suppressed kReasonEditor AND keeps leak armed
+            CHECK(t.on_planner_reactivate_handoff(true));
+            CHECK(t.suppressed_of(pg::kReasonEditor) == 1);
+            CHECK(!t.planner_handoff_suppressed);
+            CHECK(t.civ_editor_return_pause_leaked);
+            // A concurrent SaveGame resume dropping real count 2->1 keeps leak armed; dropping to 0 clears it
+            t.on_gameplay_resume_passed(1);
+            CHECK(t.civ_editor_return_pause_leaked);
+            // Consuming at state 10 with planner reopened clears only the leak flag, preserving sup[kReasonEditor]=1
+            CHECK(t.consume_civ_editor_return_pause(true));
+            CHECK(!t.civ_editor_return_pause_leaked);
+            CHECK(t.suppressed_of(pg::kReasonEditor) == 1);
+            CHECK(!t.consume_civ_editor_return_pause(true));
+            CHECK(t.on_resume(pg::kReasonEditor, 0, true) == pg::Action::Suppress);
+            CHECK(t.suppressed_of(pg::kReasonEditor) == 0);
+            // Subcase F: Without a prior suppressed planner handoff (e.g. arrival editor / fresh Civ load),
+            // 0x00CFE36E must NOT arm civ_editor_return_pause_leaked (preserves BUG-1323 twin).
+            CHECK(!t.on_civ_editor_return_pause(pg::kReasonGameplay, pg::kEp1CivUpdatePauseRet));
+            CHECK(!t.civ_editor_return_pause_leaked);
+            // Subcase G: City lost during Editor (planner does NOT reopen by state 10): consuming clears both flags
+            CHECK(t.on_pause(pg::kReasonEditor, planner_ctx) == pg::Action::Suppress);
+            CHECK(t.on_planner_deactivate_handoff());
+            CHECK(t.on_civ_editor_return_pause(pg::kReasonGameplay, pg::kEp1CivUpdatePauseRet));
+            CHECK(t.consume_civ_editor_return_pause(false));
+            CHECK(!t.civ_editor_return_pause_leaked && !t.planner_handoff_suppressed);
+            // Subcase H: Native resume to 0 or leaving Civ cycle clears civ_editor_return_pause_leaked
+            CHECK(t.on_pause(pg::kReasonEditor, planner_ctx) == pg::Action::Suppress);
+            CHECK(t.on_planner_deactivate_handoff());
+            CHECK(t.on_civ_editor_return_pause(pg::kReasonGameplay, pg::kEp1CivUpdatePauseRet));
+            t.on_gameplay_resume_passed(0);
+            CHECK(!t.civ_editor_return_pause_leaked);
+            CHECK(t.on_civ_editor_return_pause(pg::kReasonGameplay, pg::kEp1CivUpdatePauseRet));
+            t.on_leave_civ_editor_cycle();
+            CHECK(!t.civ_editor_return_pause_leaked);
+            t.clear_all();
         }
         // 6. VA-P0-02 (Tribe Planner exit) and VA-P0-04 (cCommManager::ReleaseSelected safety)
         {

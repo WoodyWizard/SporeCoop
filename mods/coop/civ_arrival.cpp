@@ -37,6 +37,7 @@
 #include "host_busy.h"
 #include "i18n.h"
 #include "own_world.h"
+#include "pause_guard_rt.h"
 #include "ship_editor_logic.h"
 #include "space_ext.h"
 #include "space_rivals.h"
@@ -240,6 +241,43 @@ static void unpause_tick(double now)
         g_unpaused++;
         LOG("civ arrival: back from our own editor the Civ return left the game paused (0x4BF38A7 %d, %d before the editor): "
             "resumed (BUG-1323)", n, g_modal_at_open);
+        return;
+    }
+
+    // BUG-2034: Under core.no_mp_pause, City Planner's 0x04BF38A6 pause is suppressed across a
+    // Planner -> Editor handoff, so GameCiv_Update (0x00CFE36E) sees mPauseFlags == 0 on return
+    // and fires a real Pause(0x04BF38A7) that CivGame_EditorReturn skips resuming in state 7.
+    // Resume that exact pause once CivGame_EditorReturn reaches state 10 (even when City Planner
+    // reopens cleanly, because City Planner only manages 0x04BF38A6 and never resumes 0x04BF38A7).
+    if (pause_guard::civ_editor_return_pause_pending()) {
+        if (cur_mode != modes::kCiv)
+            return;
+        if (world::save_busy() || !world::save_may_start())
+            return; // never resume a SaveGame modal pause
+        static uintptr_t civ_get = H->sym("SporeCoop::GameCiv_Get");
+        void* gc = civ_get ? skg::cdecl_call<void*>(civ_get) : nullptr;
+        if (!gc || !skg::readable((char*)gc + 0xB4, 4))
+            return;
+        g_civ_state = skg::field<int>(gc, 0xB4);
+        if (g_civ_state != 10)
+            return; // wait for CivGame_EditorReturn to finish so 0x00CFE36E does not re-pause
+        const bool planner_open = civ::planner_open();
+        int n = modal_pauses();
+        int effective = n - (host_busy::waiting() ? 1 : 0) - (host_busy::rivals_barrier_holding() ? 1 : 0);
+        pause_guard::consume_civ_editor_return_pause(planner_open);
+        g_gen_unpause_due_at = -1.0;
+        g_gen_state10_since = -1.0;
+        if (effective <= 0)
+            return;
+        static uintptr_t tm_get = H->sym("Simulator::cGameTimeManager::Get"),
+                         resume = H->sym("Simulator::cGameTimeManager::Resume");
+        void* tm = tm_get ? skg::cdecl_call<void*>(tm_get) : nullptr;
+        if (!tm || !resume)
+            return;
+        skg::thiscall<int>(resume, tm, kModalPause);
+        g_unpaused++;
+        LOG("civ arrival: Editor -> Civ return leaked 0x4BF38A7 under core.no_mp_pause (0x00CFE36E, planner=%d, state=10): resumed (BUG-2034)",
+            (int)planner_open);
         return;
     }
 

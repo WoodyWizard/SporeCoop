@@ -13,6 +13,8 @@ void init(const SkHost* host, SkMod* mod);
 void tick(double now);
 bool no_mp_pause_enabled();
 bool any_planner_open();
+bool civ_editor_return_pause_pending();
+bool consume_civ_editor_return_pause(bool planner_open);
 int suppressed_of(uint32_t reason);
 void set_trace(bool on);
 bool trace_enabled();

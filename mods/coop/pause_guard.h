@@ -29,6 +29,7 @@ constexpr uint32_t kReasonModalDialog = 0x04BF38A9u; // slot 9, flags=3: persist
 constexpr uint32_t kEp1TextStart                    = 0x00401000u;
 constexpr uint32_t kEp1TextEnd                      = 0x013CC000u;
 constexpr uint32_t kEp1CityInputHandleMsgVA         = 0x00CF56A0u; // cCityInputStrategy::HandleMessage (case 0x0154B4EE)
+constexpr uint32_t kEp1CivUpdatePauseRet            = 0x00CFE36Eu; // GameCiv_Update (0x00CFE2C0) Pause(0x04BF38A7) on Civ entry / Editor -> Civ return
 constexpr uint32_t kEp1ProgressBarTickPauseCountRet = 0x00F18F66u; // cScenarioPlayProgressBar::Tick GetPauseCount(0x4BF38A7) - NOT inflated (Guardrail #1)
 constexpr uint32_t kEp1CommReleaseSelectedVA        = 0x00AEA7D0u; // cCommManager::ReleaseSelected(cCommEvent*) ret 4
 constexpr uint32_t kEp1SpaceTradingDeactivateVA     = 0x01075F20u; // cSPUISpaceTrading::Deactivate() plain ret
@@ -205,7 +206,8 @@ struct PauseTracker {
     uint32_t toggles_suppressed = 0;
     uint32_t underflows_prevented = 0;
     uint32_t cell_suppressed = 0;
-    bool planner_handoff_suppressed = false; // VA-P1-03: Deactivate(1, 1) skipped DecPauseGate(0x4BF38A6)
+    bool planner_handoff_suppressed = false;     // VA-P1-03: Deactivate(1, 1) skipped DecPauseGate(0x4BF38A6)
+    bool civ_editor_return_pause_leaked = false; // BUG-2034: 0x00CFE36E paused 0x04BF38A7 during suppressed Planner -> Editor -> Civ return
 
     int suppressed_of(uint32_t reason) const
     {
@@ -309,10 +311,46 @@ struct PauseTracker {
         return true;
     }
 
+    // BUG-2034: When City Planner's kReasonEditor (0x04BF38A6) pause was suppressed across a
+    // Planner -> Editor handoff, GameCiv_Update (0x00CFE36E) sees mPauseFlags == 0 on Editor -> Civ
+    // return and fires a real Pause(0x04BF38A7) that CivGame_EditorReturn skips resuming in state 7
+    // because previous mode +0xB8 == 0x00DBDBA1. Track that exact pause so civ_arrival::unpause_tick
+    // resumes it cleanly once CivGame_EditorReturn reaches state 10 (even when City Planner reopens).
+    bool on_civ_editor_return_pause(uint32_t reason, uint32_t canonical_ret)
+    {
+        if (reason == kReasonGameplay && canonical_ret == kEp1CivUpdatePauseRet && planner_handoff_suppressed) {
+            civ_editor_return_pause_leaked = true;
+            return true;
+        }
+        return false;
+    }
+
+    bool consume_civ_editor_return_pause(bool planner_open)
+    {
+        if (!civ_editor_return_pause_leaked)
+            return false;
+        civ_editor_return_pause_leaked = false;
+        if (!planner_open)
+            planner_handoff_suppressed = false;
+        return true;
+    }
+
+    void on_gameplay_resume_passed(int remaining_real)
+    {
+        if (remaining_real <= 0)
+            civ_editor_return_pause_leaked = false;
+    }
+
+    void on_leave_civ_editor_cycle()
+    {
+        civ_editor_return_pause_leaked = false;
+    }
+
     void clear_all()
     {
         suppressed.clear();
         planner_handoff_suppressed = false;
+        civ_editor_return_pause_leaked = false;
     }
 };
 

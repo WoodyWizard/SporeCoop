@@ -208,6 +208,8 @@ void pop_save_game()
 }
 
 bool no_mp_pause_enabled() { return g_no_mp_pause_fix; }
+bool civ_editor_return_pause_pending() { return g_tracker.civ_editor_return_pause_leaked; }
+bool consume_civ_editor_return_pause(bool planner_open) { return g_tracker.consume_civ_editor_return_pause(planner_open); }
 int suppressed_of(uint32_t reason) { return g_tracker.suppressed_of(reason); }
 void set_trace(bool on) { g_trace = on; }
 bool trace_enabled() { return g_trace; }
@@ -600,9 +602,11 @@ static int SK_THISCALL h_TimePause(void* tm, uint32_t reason)
         return cur;
     }
     int n = o_TimePause(tm, reason);
+    const bool marked_civ_return = g_tracker.on_civ_editor_return_pause(reason, canon_ret);
     if (g_trace && H && M)
-        H->log(M, SK_INFO, "pauses: Pause(%08X) -> %d from %08X (BUG-1101 trace)", reason, n,
-               canon_ret ? canon_ret : (unsigned)ret);
+        H->log(M, SK_INFO, "pauses: Pause(%08X) -> %d from %08X%s (BUG-1101 trace)", reason, n,
+               canon_ret ? canon_ret : (unsigned)ret,
+               marked_civ_return ? " [civ-editor-return leak armed, BUG-2034]" : "");
     return n;
 }
 
@@ -620,6 +624,8 @@ static int SK_THISCALL h_TimeResume(void* tm, uint32_t reason)
         return cur;
     }
     int n = o_TimeResume(tm, reason);
+    if (reason == kReasonGameplay)
+        g_tracker.on_gameplay_resume_passed(n);
     if (g_trace && H && M)
         H->log(M, SK_INFO, "pauses: Resume(%08X) -> %d from %08X (BUG-1101 trace)", reason, n,
                canon_ret ? canon_ret : (unsigned)ret);
@@ -781,6 +787,8 @@ static void check_live_overlays(double)
     if (m != g_prev_mode) {
         if (m == modes::kMenu)
             g_tracker.clear_all();
+        else if (m != modes::kCiv && m != modes::kEditor && m != modes::kEdit && m != modes::kLoad)
+            g_tracker.on_leave_civ_editor_cycle();
         g_comm_watch = {};
         g_prev_mode = m;
     }
