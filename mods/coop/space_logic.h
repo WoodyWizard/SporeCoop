@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <iterator>
 #include <map>
 #include <set>
@@ -2250,37 +2251,237 @@ struct AdvDbpfAsm {
     }
 };
 
-// Multi-part space.cities persistence helpers (BUG-2114): part 0 keeps exact name "space.cities"
+// Multi-part space.cities persistence helpers (BUG-2114 / BUG-2123): part 0 keeps exact name "space.cities"
 // and binary format [u16 n][u32 planet, u32 len, bytes...] for backward compatibility, spilling
 // overflow planets (>256 KiB, e.g. 161+ planets with 3 cities x 8 buildings) into "space.cities.1", ...
 constexpr size_t kCityStoreMaxParts = 16;
 constexpr size_t kKeptBatchMax = 200;
+constexpr size_t kSupportedColonyRosterMax = 250;
+constexpr size_t kActiveLayoutsPerPlayerMax = kSupportedColonyRosterMax;
+constexpr size_t kStagedLayoutsPerPlayerMax = 256;
+constexpr size_t kMaxLayoutBytesPerPlayer = 4u * 1024u * 1024u; // 4 MiB binary (~8 MiB hex store limit)
+
+// BUG-2123: Per-player colony layout cache aligned with the full supported colony roster (250),
+// with bounded staging for layouts arriving ahead of roster acceptance and pruning ONLY on
+// complete authoritative roster reconciliation.
+struct ColonyLayoutCache {
+    struct PlayerLayouts {
+        std::map<uint32_t, std::vector<uint8_t>> active;
+        std::map<uint32_t, std::vector<uint8_t>> staged;
+        size_t active_bytes = 0;
+        size_t staged_bytes = 0;
+    };
+
+    std::map<std::string, PlayerLayouts> by_key;
+    size_t max_active_per_player = kActiveLayoutsPerPlayerMax;
+    size_t max_staged_per_player = kStagedLayoutsPerPlayerMax;
+    size_t max_bytes_per_player = kMaxLayoutBytesPerPlayer;
+
+    void clear() { by_key.clear(); }
+
+    size_t total_active() const
+    {
+        size_t n = 0;
+        for (const auto& [_, pl] : by_key)
+            n += pl.active.size();
+        return n;
+    }
+    size_t total_staged() const
+    {
+        size_t n = 0;
+        for (const auto& [_, pl] : by_key)
+            n += pl.staged.size();
+        return n;
+    }
+
+    const std::map<uint32_t, std::vector<uint8_t>>* active_for(const std::string& key) const
+    {
+        auto it = by_key.find(key);
+        return it == by_key.end() ? nullptr : &it->second.active;
+    }
+    const std::map<uint32_t, std::vector<uint8_t>>* staged_for(const std::string& key) const
+    {
+        auto it = by_key.find(key);
+        return it == by_key.end() ? nullptr : &it->second.staged;
+    }
+    const std::vector<uint8_t>* find_active(const std::string& key, uint32_t planet) const
+    {
+        auto it = by_key.find(key);
+        if (it == by_key.end())
+            return nullptr;
+        auto pit = it->second.active.find(planet);
+        return pit == it->second.active.end() ? nullptr : &pit->second;
+    }
+
+    // Admit an incoming layout blob for `key` / `planet`. Layouts for planets already in `active` or
+    // in the currently accepted roster go directly into `active`; early layouts (arriving before the
+    // complete replacement roster) wait in bounded `staged` until reconcile_roster() promotes them.
+    bool admit(const std::string& key, uint32_t planet, const std::vector<uint8_t>& blob, bool restoring,
+               const std::vector<uint32_t>* accepted_roster, size_t max_blob_bytes)
+    {
+        if (key.empty() || restoring || !planet || blob.empty() || blob.size() > max_blob_bytes)
+            return false;
+        PlayerLayouts& pl = by_key[key];
+        auto ait = pl.active.find(planet);
+        if (ait != pl.active.end()) {
+            size_t next_bytes = pl.active_bytes - ait->second.size() + blob.size();
+            if (next_bytes > max_bytes_per_player)
+                return false;
+            pl.active_bytes = next_bytes;
+            ait->second = blob;
+            return true;
+        }
+        bool in_roster = accepted_roster &&
+                         std::find(accepted_roster->begin(), accepted_roster->end(), planet) != accepted_roster->end();
+        if (in_roster && pl.active.size() < max_active_per_player) {
+            if (pl.active_bytes + blob.size() > max_bytes_per_player)
+                return false;
+            if (auto sit = pl.staged.find(planet); sit != pl.staged.end()) {
+                pl.staged_bytes -= sit->second.size();
+                pl.staged.erase(sit);
+            }
+            pl.active[planet] = blob;
+            pl.active_bytes += blob.size();
+            return true;
+        }
+        // Bounded staging for early arrivals (e.g. replacement layout arriving before complete roster).
+        auto sit = pl.staged.find(planet);
+        if (sit != pl.staged.end()) {
+            size_t next_bytes = pl.staged_bytes - sit->second.size() + blob.size();
+            if (next_bytes > max_bytes_per_player)
+                return false;
+            pl.staged_bytes = next_bytes;
+            sit->second = blob;
+            return true;
+        }
+        if (pl.staged.size() >= max_staged_per_player || pl.staged_bytes + blob.size() > max_bytes_per_player)
+            return false;
+        pl.staged[planet] = blob;
+        pl.staged_bytes += blob.size();
+        return true;
+    }
+
+    // Load persisted disk layouts into `active` without clobbering newer live in-memory entries.
+    size_t load_from_disk(const std::string& key, const std::map<uint32_t, std::vector<uint8_t>>& disk_blobs,
+                          size_t max_blob_bytes)
+    {
+        if (key.empty())
+            return 0;
+        PlayerLayouts& pl = by_key[key];
+        size_t loaded = 0;
+        for (const auto& [planet, blob] : disk_blobs) {
+            if (!planet || blob.empty() || blob.size() > max_blob_bytes)
+                continue;
+            if (pl.active.count(planet))
+                continue; // preserve live session layout on same-slot reopen
+            if (pl.active.size() >= max_active_per_player || pl.active_bytes + blob.size() > max_bytes_per_player)
+                break;
+            if (auto sit = pl.staged.find(planet); sit != pl.staged.end()) {
+                pl.staged_bytes -= sit->second.size();
+                pl.staged.erase(sit);
+            }
+            pl.active[planet] = blob;
+            pl.active_bytes += blob.size();
+            loaded++;
+        }
+        return loaded;
+    }
+
+    // Reconcile active and staged layouts against a newly accepted complete authoritative roster:
+    // prune planets absent from `roster`, then promote any matching staged layouts into `active`.
+    void reconcile_roster(const std::string& key, const std::vector<uint32_t>& roster)
+    {
+        auto it = by_key.find(key);
+        if (it == by_key.end())
+            return;
+        PlayerLayouts& pl = it->second;
+        std::set<uint32_t> wanted(roster.begin(), roster.end());
+        std::set<uint32_t> pruned;
+        for (auto ait = pl.active.begin(); ait != pl.active.end();) {
+            if (!wanted.count(ait->first)) {
+                pruned.insert(ait->first);
+                pl.active_bytes -= ait->second.size();
+                ait = pl.active.erase(ait);
+            } else {
+                ++ait;
+            }
+        }
+        for (uint32_t p : pruned) {
+            if (auto sit = pl.staged.find(p); sit != pl.staged.end()) {
+                pl.staged_bytes -= sit->second.size();
+                pl.staged.erase(sit);
+            }
+        }
+        for (uint32_t p : roster) {
+            if (pl.active.count(p))
+                continue;
+            auto sit = pl.staged.find(p);
+            if (sit == pl.staged.end())
+                continue;
+            if (pl.active.size() >= max_active_per_player || pl.active_bytes + sit->second.size() > max_bytes_per_player)
+                continue;
+            pl.staged_bytes -= sit->second.size();
+            pl.active_bytes += sit->second.size();
+            pl.active[p] = std::move(sit->second);
+            pl.staged.erase(sit);
+        }
+    }
+
+    void rekey(const std::string& from, const std::string& to)
+    {
+        if (from == to)
+            return;
+        auto it = by_key.find(from);
+        if (it == by_key.end())
+            return;
+        by_key[to] = std::move(it->second);
+        by_key.erase(it);
+    }
+};
 
 inline std::string city_record_name(size_t part)
 {
     return part == 0 ? std::string("space.cities") : ("space.cities." + std::to_string(part));
 }
 
-inline std::vector<std::vector<uint8_t>> pack_city_records(
+enum class CityPackStatus : uint8_t {
+    Ok,
+    RecordLimitExceeded, // single planet entry exceeds max_record_bytes (or invalid max_record_bytes)
+    TooManyParts,        // packing all planets requires more than max_parts records
+};
+
+struct CityPackResult {
+    CityPackStatus status = CityPackStatus::Ok;
+    std::vector<std::vector<uint8_t>> parts;
+    size_t packed_planets = 0;
+    size_t skipped_planets = 0;
+    uint32_t failed_planet = 0;
+    bool ok() const { return status == CityPackStatus::Ok; }
+};
+
+inline CityPackResult pack_city_records_checked(
     const std::vector<uint32_t>& planets, const std::map<uint32_t, std::vector<uint8_t>>& cities,
-    size_t max_record_bytes)
+    size_t max_record_bytes, size_t max_parts = kCityStoreMaxParts)
 {
-    std::vector<std::vector<uint8_t>> out;
-    if (max_record_bytes < 16)
-        return out;
+    CityPackResult res;
     std::vector<uint8_t> body;
     uint16_t count = 0;
-    auto flush = [&]() {
+    std::set<uint32_t> seen;
+
+    auto flush = [&]() -> bool {
         if (!count)
-            return;
+            return true;
+        if (res.parts.size() >= max_parts)
+            return false;
         std::vector<uint8_t> rec;
         rec.reserve(2 + body.size());
         rec.push_back((uint8_t)(count & 0xFFu));
         rec.push_back((uint8_t)((count >> 8) & 0xFFu));
         rec.insert(rec.end(), body.begin(), body.end());
-        out.push_back(std::move(rec));
+        res.parts.push_back(std::move(rec));
         body.clear();
         count = 0;
+        return true;
     };
     auto push_u32 = [](std::vector<uint8_t>& d, uint32_t v) {
         d.push_back((uint8_t)(v & 0xFFu));
@@ -2288,25 +2489,157 @@ inline std::vector<std::vector<uint8_t>> pack_city_records(
         d.push_back((uint8_t)((v >> 16) & 0xFFu));
         d.push_back((uint8_t)((v >> 24) & 0xFFu));
     };
+
+    std::vector<uint32_t> eligible;
+    eligible.reserve(planets.size());
     for (uint32_t p : planets) {
-        auto it = cities.find(p);
-        if (it == cities.end() || it->second.empty())
+        if (!seen.insert(p).second)
             continue;
-        size_t entry_bytes = 8u + it->second.size();
-        if (2u + entry_bytes > max_record_bytes)
-            continue; // single malformed blob exceeds record limit
+        auto it = cities.find(p);
+        if (it != cities.end() && !it->second.empty())
+            eligible.push_back(p);
+    }
+    if (eligible.empty())
+        return res;
+    if (max_parts == 0) {
+        res.status = CityPackStatus::TooManyParts;
+        res.skipped_planets = eligible.size();
+        res.failed_planet = eligible.front();
+        return res;
+    }
+    if (max_record_bytes < 16) {
+        res.status = CityPackStatus::RecordLimitExceeded;
+        res.skipped_planets = eligible.size();
+        res.failed_planet = eligible.front();
+        return res;
+    }
+
+    for (size_t idx = 0; idx < eligible.size(); idx++) {
+        uint32_t p = eligible[idx];
+        const auto& blob = cities.at(p);
+        size_t entry_bytes = 8u + blob.size();
+        if (2u + entry_bytes > max_record_bytes) {
+            res.status = CityPackStatus::RecordLimitExceeded;
+            res.parts.clear();
+            res.failed_planet = p;
+            res.skipped_planets = eligible.size() - idx;
+            return res;
+        }
         if (count > 0 && (2u + body.size() + entry_bytes > max_record_bytes || count == 0xFFFFu)) {
-            if (out.size() + 1 >= kCityStoreMaxParts)
-                break;
-            flush();
+            if (!flush() || res.parts.size() >= max_parts) {
+                res.status = CityPackStatus::TooManyParts;
+                res.parts.clear();
+                res.failed_planet = p;
+                res.skipped_planets = eligible.size() - idx;
+                return res;
+            }
         }
         push_u32(body, p);
-        push_u32(body, (uint32_t)it->second.size());
-        body.insert(body.end(), it->second.begin(), it->second.end());
+        push_u32(body, (uint32_t)blob.size());
+        body.insert(body.end(), blob.begin(), blob.end());
         count++;
+        res.packed_planets++;
     }
-    flush();
-    return out;
+    if (!flush()) {
+        res.status = CityPackStatus::TooManyParts;
+        res.parts.clear();
+        res.failed_planet = eligible.back();
+        res.skipped_planets = 1;
+        return res;
+    }
+    return res;
+}
+
+inline std::vector<std::vector<uint8_t>> pack_city_records(
+    const std::vector<uint32_t>& planets, const std::map<uint32_t, std::vector<uint8_t>>& cities,
+    size_t max_record_bytes)
+{
+    auto res = pack_city_records_checked(planets, cities, max_record_bytes, kCityStoreMaxParts);
+    return res.ok() ? std::move(res.parts) : std::vector<std::vector<uint8_t>>{};
+}
+
+enum class SnapshotCommitStatus : uint8_t {
+    Ok,
+    RecordLimitExceeded,
+    TooManyParts,
+    PutRejected,
+    FileLimitExceeded,
+};
+
+struct SnapshotCommitResult {
+    SnapshotCommitStatus status = SnapshotCommitStatus::Ok;
+    std::string failed_key;
+    std::string failed_record;
+    uint32_t failed_planet = 0;
+    size_t encoded_bytes = 0;
+    uint32_t colonies_written = 0;
+    uint32_t city_parts_written = 0;
+    bool ok() const { return status == SnapshotCommitStatus::Ok; }
+};
+
+// BUG-2123: Atomically stage all linked space.colonies + space.cities* records for every kept player
+// and verify both per-record (256 KiB) and whole-file (8 MiB, including hex/text encoding overhead)
+// limits before committing anything into `live_store`. On failure `live_store` is completely untouched.
+template <class StoreT, class KeptStoreT, class EncodeColoniesFn>
+SnapshotCommitResult stage_commit_space_colonies(StoreT& live_store, const KeptStoreT& kept_store,
+                                                 const ColonyLayoutCache& layouts, EncodeColoniesFn&& encode_colonies,
+                                                 int64_t now, size_t max_record_bytes,
+                                                 size_t max_parts = kCityStoreMaxParts)
+{
+    SnapshotCommitResult res;
+    StoreT staged = live_store;
+    static const std::map<uint32_t, std::vector<uint8_t>> kEmptyCities;
+
+    for (const auto& [key, e] : kept_store.entries()) {
+        if (!e.have)
+            continue;
+        auto col_st = staged.put_checked(key, e.name, "space.colonies", 1, encode_colonies(e.value), now, true);
+        if (col_st == StoreT::PutStatus::Invalid)
+            continue; // non-persisted key (e.g. fallback "n:..." when salt unavailable)
+        if (col_st == StoreT::PutStatus::TooLarge) {
+            res.status = SnapshotCommitStatus::PutRejected;
+            res.failed_key = key;
+            res.failed_record = "space.colonies";
+            return res;
+        }
+        if (col_st == StoreT::PutStatus::Changed)
+            res.colonies_written++;
+
+        const auto* active = layouts.active_for(key);
+        auto packed = pack_city_records_checked(e.value, active ? *active : kEmptyCities, max_record_bytes, max_parts);
+        if (!packed.ok()) {
+            res.status = (packed.status == CityPackStatus::TooManyParts) ? SnapshotCommitStatus::TooManyParts
+                                                                         : SnapshotCommitStatus::RecordLimitExceeded;
+            res.failed_key = key;
+            res.failed_record = "space.cities";
+            res.failed_planet = packed.failed_planet;
+            return res;
+        }
+        for (size_t pi = 0; pi < packed.parts.size(); pi++) {
+            std::string rec_name = city_record_name(pi);
+            auto st = staged.put_checked(key, e.name, rec_name, 1, packed.parts[pi], now, true);
+            if (st == StoreT::PutStatus::TooLarge || st == StoreT::PutStatus::Invalid) {
+                res.status = SnapshotCommitStatus::PutRejected;
+                res.failed_key = key;
+                res.failed_record = std::move(rec_name);
+                return res;
+            }
+            if (st == StoreT::PutStatus::Changed)
+                res.city_parts_written++;
+        }
+        for (size_t pi = packed.parts.size(); pi < max_parts; pi++)
+            staged.erase(key, city_record_name(pi));
+    }
+
+    std::string encoded;
+    if (!staged.encode_checked(encoded)) {
+        res.status = SnapshotCommitStatus::FileLimitExceeded;
+        res.encoded_bytes = encoded.size();
+        return res;
+    }
+    res.encoded_bytes = encoded.size();
+    live_store = std::move(staged);
+    return res;
 }
 
 inline void unpack_city_record(const std::vector<uint8_t>& data, size_t max_blob_bytes,
@@ -2353,5 +2686,501 @@ inline bool kept_batch_has_unrestored(const std::vector<uint32_t>& planets, cons
             return true;
     return false;
 }
+
+// BUG-2125 (B3): Portable resumable guest colony restore state machine.
+// Keeps immutable input, waiting IDs, completed IDs, accumulated failures, and a bounded cache of
+// completed batch replies for the active scope (epoch, session, owner, slot). Retry ticks execute
+// ONLY waiting IDs; duplicate active batches are suppressed; duplicate completed batches return
+// the cached final reply without replaying colony or city effects.
+struct RestoreBatchKey {
+    bool tagged = false;
+    uint32_t transfer_id = 0;
+    uint16_t batch_index = 0;
+    uint16_t total_batches = 0;
+
+    bool same_tag(const RestoreBatchKey& o) const
+    {
+        return tagged && o.tagged && transfer_id == o.transfer_id && batch_index == o.batch_index &&
+               total_batches == o.total_batches;
+    }
+};
+
+struct GuestRestoreState {
+    static constexpr size_t kMaxReplyHistory = 16;
+
+    enum class AcceptResult : uint8_t {
+        Started,             // new batch accepted into active task
+        SuppressActiveDup,   // duplicate of currently running batch: suppressed without replay
+        ReturnCachedReply,   // duplicate of already-completed batch: send cached reply immediately
+        RejectDifferentBusy, // different batch arrived while another batch is still running
+    };
+
+    struct Scope {
+        uint32_t epoch = 0;       // Space host world_epoch (0 while queued pre-load)
+        uint32_t session_gen = 0; // incremented on session_end / disconnect
+        uint8_t owner_id = 0;     // guest session id (m.to)
+        std::string slot_key;     // normalized slot key if known
+    };
+
+    struct CompletedReply {
+        RestoreBatchKey key;
+        std::vector<uint32_t> input_planets;
+        std::vector<uint32_t> failed;
+    };
+
+    struct ActiveTask {
+        bool active = false;
+        RestoreBatchKey key;
+        std::vector<uint32_t> input_planets;      // immutable batch input
+        std::set<uint32_t> input_set;             // immutable set passed to colonize_own
+        std::vector<uint32_t> waiting;            // ONLY IDs remaining to attempt on retry ticks
+        std::set<uint32_t> colonized_wait_cities; // colonized already, only waiting on colony_cities_apply
+        std::set<uint32_t> completed_ok;          // succeeded in this batch
+        std::vector<uint32_t> failed;             // accumulated permanent failures across ALL ticks
+        std::set<uint32_t> failed_set;            // dedup guard for `failed`
+        double wait_until = 0.0;
+    };
+
+    Scope scope;
+    ActiveTask task;
+    std::set<uint32_t> handled_in_scope;   // all planets completed (ok or failed) in current scope
+    std::set<uint32_t> succeeded_in_scope; // planets that succeeded in current scope
+    std::set<uint32_t> failed_in_scope;    // planets that permanently failed in current scope
+    std::deque<CompletedReply> reply_history;
+    uint32_t completed_batches = 0;
+
+    void clear_work()
+    {
+        task = {};
+        handled_in_scope.clear();
+        succeeded_in_scope.clear();
+        failed_in_scope.clear();
+        reply_history.clear();
+        completed_batches = 0;
+    }
+
+    void reset_session()
+    {
+        clear_work();
+        scope.epoch = 0;
+        scope.owner_id = 0;
+        scope.slot_key.clear();
+        scope.session_gen++;
+    }
+
+    // Synchronize scope against current (epoch, owner_id, slot_key). Moving from pre-load epoch 0 to
+    // the first host world epoch binds epoch without discarding a queued unstarted task; any change
+    // of a bound epoch, owner, or slot invalidates active work and reply history. Returns true if invalidated.
+    bool sync_scope(uint32_t host_epoch, uint8_t owner_id, const std::string& slot_key)
+    {
+        bool invalidate = false;
+        if (scope.owner_id != 0 && owner_id != 0 && scope.owner_id != owner_id)
+            invalidate = true;
+        if (!scope.slot_key.empty() && !slot_key.empty() && scope.slot_key != slot_key)
+            invalidate = true;
+        if (scope.epoch != 0 && host_epoch != 0 && scope.epoch != host_epoch)
+            invalidate = true;
+        if (invalidate) {
+            clear_work();
+            scope.epoch = host_epoch;
+            scope.owner_id = owner_id;
+            scope.slot_key = slot_key;
+            return true;
+        }
+        if (scope.epoch == 0 && host_epoch != 0)
+            scope.epoch = host_epoch;
+        if (scope.owner_id == 0 && owner_id != 0)
+            scope.owner_id = owner_id;
+        if (scope.slot_key.empty() && !slot_key.empty())
+            scope.slot_key = slot_key;
+        return false;
+    }
+
+    bool has_completed_in_epoch(uint32_t epoch) const
+    {
+        return epoch != 0 && scope.epoch == epoch && completed_batches > 0;
+    }
+
+    static bool same_batch(const RestoreBatchKey& a_key, const std::vector<uint32_t>& a_planets,
+                           const RestoreBatchKey& b_key, const std::vector<uint32_t>& b_planets)
+    {
+        if (a_key.tagged || b_key.tagged)
+            return a_key.same_tag(b_key) && a_planets == b_planets;
+        return a_planets == b_planets;
+    }
+
+    AcceptResult on_kept_request(const RestoreBatchKey& key, const std::vector<uint32_t>& planets, double now,
+                                 double wait_window_secs, CompletedReply& out_cached_reply)
+    {
+        // 1. Duplicate of a completed batch -> return cached final reply (preserving all earlier failures!)
+        for (auto it = reply_history.rbegin(); it != reply_history.rend(); ++it) {
+            if (same_batch(it->key, it->input_planets, key, planets)) {
+                out_cached_reply = *it;
+                out_cached_reply.key = key; // echo caller's tag if present
+                return AcceptResult::ReturnCachedReply;
+            }
+        }
+        // 2. Active task already running -> suppress exact duplicate, reject conflicting different batch
+        if (task.active) {
+            if (same_batch(task.key, task.input_planets, key, planets))
+                return AcceptResult::SuppressActiveDup;
+            return AcceptResult::RejectDifferentBusy;
+        }
+        // 3. Untagged fallback when reply_history rolled over: if every planet is already handled in this
+        // scope, reconstruct the cached failure subset without replaying completed colonies.
+        if (!key.tagged && !handled_in_scope.empty() && !planets.empty() &&
+            !kept_batch_has_unrestored(planets, handled_in_scope)) {
+            out_cached_reply = {};
+            out_cached_reply.key = key;
+            out_cached_reply.input_planets = planets;
+            std::set<uint32_t> seen;
+            for (uint32_t p : planets)
+                if (failed_in_scope.count(p) && seen.insert(p).second)
+                    out_cached_reply.failed.push_back(p);
+            return AcceptResult::ReturnCachedReply;
+        }
+        // 4. Start new resumable task with immutable input and deduplicated waiting queue.
+        task = {};
+        task.active = true;
+        task.key = key;
+        task.input_planets = planets;
+        task.input_set.insert(planets.begin(), planets.end());
+        task.wait_until = now + wait_window_secs;
+        std::set<uint32_t> seen;
+        for (uint32_t p : planets) {
+            if (!seen.insert(p).second)
+                continue;
+            // Never replay a colony that already succeeded in this exact world scope.
+            if (succeeded_in_scope.count(p)) {
+                task.completed_ok.insert(p);
+                continue;
+            }
+            task.waiting.push_back(p);
+        }
+        return AcceptResult::Started;
+    }
+
+    // Run one resume pass over ONLY `task.waiting`. Returns true when the batch finishes and fills
+    // `out_reply` with the complete accumulated failures across all ticks of this batch.
+    // `colonize_fn(planet, immutable_input_set) -> std::string` ("" ok, "wait" retry later, else failure)
+    // `cities_fn(planet) -> std::string` ("" done/none, "wait" retry later, else non-fatal already handled)
+    template <class ColonizeFn, class CitiesFn, class OnOkFn, class OnFailFn>
+    bool step(ColonizeFn&& colonize_fn, CitiesFn&& cities_fn, OnOkFn&& on_ok, OnFailFn&& on_fail,
+              CompletedReply& out_reply)
+    {
+        if (!task.active)
+            return false;
+        std::vector<uint32_t> next_wait;
+        for (uint32_t p : task.waiting) {
+            std::string why;
+            if (!task.colonized_wait_cities.count(p))
+                why = colonize_fn(p, task.input_set);
+            if (why.empty()) {
+                std::string cwhy = cities_fn(p);
+                if (cwhy == "wait") {
+                    task.colonized_wait_cities.insert(p);
+                    why = "wait";
+                } else {
+                    task.colonized_wait_cities.erase(p);
+                }
+            }
+            if (why == "wait") {
+                next_wait.push_back(p);
+            } else if (!why.empty()) {
+                if (task.failed_set.insert(p).second)
+                    task.failed.push_back(p);
+                handled_in_scope.insert(p);
+                failed_in_scope.insert(p);
+                on_fail(p, why);
+            } else {
+                task.completed_ok.insert(p);
+                handled_in_scope.insert(p);
+                succeeded_in_scope.insert(p);
+                failed_in_scope.erase(p);
+                on_ok(p);
+            }
+        }
+        task.waiting = std::move(next_wait);
+        if (!task.waiting.empty())
+            return false;
+
+        CompletedReply rep;
+        rep.key = task.key;
+        rep.input_planets = std::move(task.input_planets);
+        rep.failed = std::move(task.failed);
+        reply_history.push_back(rep);
+        while (reply_history.size() > kMaxReplyHistory)
+            reply_history.pop_front();
+        completed_batches++;
+        task = {};
+        out_reply = std::move(rep);
+        return true;
+    }
+};
+
+// BUG-2124 / BUG-2126 (B4): Portable host-side Space kept-colony restore transfer coordinator.
+// Scopes each transfer to (peer_id, session_gen, epoch, slot_key, immutable_roster), correlates replies
+// strictly on (transfer_id, batch_index, total_batches) for space >= 1.14 peers, keeps retry changing
+// send time ONLY, uses verified single-packet untagged requests (<= 250) for <= 1.13 peers, blocks unsafe
+// > 250 multi-batch truncation for <= 1.13 peers while retaining the full protected roster, and unlocks
+// roster replacement ONLY after the final matching batch reply is confirmed.
+struct HostKeptTransfer {
+    static constexpr double kRetryInterval = 10.0;
+    static constexpr uint32_t kMaxRetries = 6;
+    static constexpr size_t kLegacySingleMax = 250; // verified <= Connection::kMaxSingle (1163 B) on 0.8.13 & 0.8.14
+
+    enum class Mode : uint8_t {
+        None,
+        TaggedMultiBatch, // space >= 1.14: 200-ID batches with (transfer_id, batch_index, total_batches)
+        LegacySingle200,  // <= 1.13, <= 200 IDs: original untagged legacy wire bytes
+        LegacySingle250,  // <= 1.13, 201..250 IDs: single untagged packet (no batch 2 truncation)
+        BlockedOldPeer,   // <= 1.13, > 250 IDs: unsafe to split; warn and keep full protected roster locked
+    };
+
+    enum class BeginOutcome : uint8_t {
+        NothingToSend,
+        SentBatch,
+        BlockedOldPeer,
+    };
+
+    enum class DoneOutcome : uint8_t {
+        Ignored,       // stale, wrong peer/session/epoch/slot, mismatched tag, or invalid failed planet ID
+        SentNextBatch, // current batch confirmed; next batch emitted with same transfer_id
+        Completed,     // final batch confirmed; out_final_roster ready and roster protection unlocked
+    };
+
+    struct OutBatch {
+        uint8_t to = 0;
+        std::vector<uint32_t> planets;
+        bool has_tag = false;
+        uint32_t transfer_id = 0;
+        uint16_t batch_index = 0;
+        uint16_t total_batches = 0;
+        bool allow_legacy_250 = false;
+    };
+
+    struct Active {
+        bool active = false;
+        bool timed_out = false;
+        Mode mode = Mode::None;
+        uint8_t peer_id = 0xFF;
+        uint32_t session_gen = 0;
+        uint32_t epoch = 0;
+        std::string slot_key;
+        uint32_t transfer_id = 0;
+        uint16_t batch_index = 0;
+        uint16_t total_batches = 0;
+        std::vector<uint32_t> immutable_roster;
+        std::set<uint32_t> confirmed_failed;
+        double sent_at = 0.0;
+        uint32_t retries = 0;
+    };
+
+    uint32_t session_gen = 1;
+    uint32_t next_transfer_id = 0;
+    std::map<std::string, Active> by_key;
+
+    void reset_world() { by_key.clear(); }
+
+    void reset_session()
+    {
+        by_key.clear();
+        session_gen++;
+    }
+
+    void cancel_key(const std::string& key) { by_key.erase(key); }
+
+    void cancel_peer(uint8_t peer_id)
+    {
+        for (auto it = by_key.begin(); it != by_key.end();)
+            it = (it->second.peer_id == peer_id) ? by_key.erase(it) : std::next(it);
+    }
+
+    void rekey_cancel(const std::string& from, const std::string& to)
+    {
+        by_key.erase(from);
+        by_key.erase(to);
+    }
+
+    // True while the host's stored roster for `key` must NOT be overwritten by a guest roster
+    // (active restore, blocked old peer, or timed-out restore retaining the full prior snapshot).
+    bool is_protected(const std::string& key) const
+    {
+        auto it = by_key.find(key);
+        return it != by_key.end() && (it->second.active || it->second.timed_out ||
+                                      it->second.mode == Mode::BlockedOldPeer);
+    }
+
+    const Active* find(const std::string& key) const
+    {
+        auto it = by_key.find(key);
+        return it == by_key.end() ? nullptr : &it->second;
+    }
+
+    static std::vector<uint32_t> batch_planets(const Active& a)
+    {
+        if (a.mode == Mode::LegacySingle200 || a.mode == Mode::LegacySingle250)
+            return a.immutable_roster;
+        return kept_batch_slice(a.immutable_roster, (size_t)a.batch_index * kKeptBatchMax);
+    }
+
+    static OutBatch build_packet(const Active& a)
+    {
+        OutBatch pkt;
+        pkt.to = a.peer_id;
+        pkt.planets = batch_planets(a);
+        if (a.mode == Mode::TaggedMultiBatch) {
+            pkt.has_tag = true;
+            pkt.transfer_id = a.transfer_id;
+            pkt.batch_index = a.batch_index;
+            pkt.total_batches = a.total_batches;
+        } else if (a.mode == Mode::LegacySingle250) {
+            pkt.allow_legacy_250 = true;
+        }
+        return pkt;
+    }
+
+    BeginOutcome begin_transfer(const std::string& key, uint8_t peer_id, uint32_t epoch, const std::string& slot_key,
+                                const std::vector<uint32_t>& roster, bool peer_supports_v14, double now,
+                                OutBatch& out_pkt)
+    {
+        out_pkt = {};
+        if (key.empty() || roster.empty()) {
+            by_key.erase(key);
+            return BeginOutcome::NothingToSend;
+        }
+        // Detach any prior transfer bound to this peer_id under another key.
+        for (auto it = by_key.begin(); it != by_key.end();)
+            it = (it->first != key && it->second.peer_id == peer_id) ? by_key.erase(it) : std::next(it);
+
+        Active a;
+        a.active = true;
+        a.peer_id = peer_id;
+        a.session_gen = session_gen;
+        a.epoch = epoch;
+        a.slot_key = slot_key;
+        a.immutable_roster = roster;
+        a.sent_at = now;
+        a.transfer_id = ++next_transfer_id;
+        if (a.transfer_id == 0)
+            a.transfer_id = ++next_transfer_id;
+
+        if (peer_supports_v14) {
+            a.mode = Mode::TaggedMultiBatch;
+            a.total_batches = (uint16_t)((roster.size() + kKeptBatchMax - 1) / kKeptBatchMax);
+            a.batch_index = 0;
+        } else if (roster.size() <= kKeptBatchMax) {
+            a.mode = Mode::LegacySingle200;
+            a.total_batches = 1;
+            a.batch_index = 0;
+        } else if (roster.size() <= kLegacySingleMax) {
+            a.mode = Mode::LegacySingle250;
+            a.total_batches = 1;
+            a.batch_index = 0;
+        } else {
+            a.mode = Mode::BlockedOldPeer;
+            a.active = false;
+            by_key[key] = std::move(a);
+            return BeginOutcome::BlockedOldPeer;
+        }
+
+        out_pkt = build_packet(a);
+        by_key[key] = std::move(a);
+        return BeginOutcome::SentBatch;
+    }
+
+    // Retry ONLY changes send time (and retry counter); transfer_id, batch_index, and immutable_roster
+    // stay untouched. On disconnect: cancels transfer (retaining stored roster). On max retries: stops
+    // resending while keeping the stored roster protected (`timed_out = true`).
+    template <class HereFn, class ResendFn, class OnTimeoutFn>
+    void tick_retries(double now, HereFn&& peer_here, ResendFn&& resend_fn, OnTimeoutFn&& on_timeout)
+    {
+        for (auto it = by_key.begin(); it != by_key.end();) {
+            Active& a = it->second;
+            if (!peer_here(a.peer_id)) {
+                it = by_key.erase(it);
+                continue;
+            }
+            if (a.active && a.mode != Mode::BlockedOldPeer && now - a.sent_at > kRetryInterval) {
+                if (a.retries >= kMaxRetries) {
+                    a.active = false;
+                    a.timed_out = true;
+                    on_timeout(it->first, a);
+                } else {
+                    a.sent_at = now;
+                    a.retries++;
+                    resend_fn(it->first, build_packet(a));
+                }
+            }
+            ++it;
+        }
+    }
+
+    DoneOutcome on_kept_done(uint8_t origin, uint32_t epoch, const std::string& slot_key, bool has_tag,
+                             uint32_t transfer_id, uint16_t batch_index, uint16_t total_batches,
+                             const std::vector<uint32_t>& failed, double now, std::string& out_key,
+                             OutBatch& out_next_pkt, std::vector<uint32_t>& out_final_roster)
+    {
+        out_key.clear();
+        out_next_pkt = {};
+        out_final_roster.clear();
+
+        auto match = by_key.end();
+        for (auto it = by_key.begin(); it != by_key.end(); ++it) {
+            if (it->second.active && it->second.peer_id == origin) {
+                match = it;
+                break;
+            }
+        }
+        if (match == by_key.end())
+            return DoneOutcome::Ignored;
+
+        Active& a = match->second;
+        if (a.mode == Mode::BlockedOldPeer || a.session_gen != session_gen || a.epoch != epoch)
+            return DoneOutcome::Ignored;
+        if (a.slot_key.empty() && !slot_key.empty())
+            a.slot_key = slot_key;
+        else if (!a.slot_key.empty() && a.slot_key != slot_key)
+            return DoneOutcome::Ignored;
+
+        // Validate exact correlation tag for space >= 1.14, or strict untagged match for legacy <= 1.13.
+        if (a.mode == Mode::TaggedMultiBatch) {
+            if (!has_tag || transfer_id != a.transfer_id || batch_index != a.batch_index ||
+                total_batches != a.total_batches)
+                return DoneOutcome::Ignored;
+        } else {
+            if (has_tag)
+                return DoneOutcome::Ignored;
+        }
+
+        // Validate failure list strictly against the current outstanding batch (reject out-of-batch/duplicate IDs).
+        std::vector<uint32_t> cur = batch_planets(a);
+        std::set<uint32_t> cur_set(cur.begin(), cur.end());
+        std::set<uint32_t> seen_failed;
+        for (uint32_t p : failed) {
+            if (!cur_set.count(p) || !seen_failed.insert(p).second)
+                return DoneOutcome::Ignored;
+        }
+        for (uint32_t p : seen_failed)
+            a.confirmed_failed.insert(p);
+
+        out_key = match->first;
+        if ((uint32_t)a.batch_index + 1u < (uint32_t)a.total_batches) {
+            a.batch_index++;
+            a.sent_at = now;
+            a.retries = 0;
+            out_next_pkt = build_packet(a);
+            return DoneOutcome::SentNextBatch;
+        }
+
+        // Final matching batch confirmed: compute final roster and unlock protection.
+        out_final_roster.reserve(a.immutable_roster.size());
+        for (uint32_t p : a.immutable_roster)
+            if (!a.confirmed_failed.count(p))
+                out_final_roster.push_back(p);
+        by_key.erase(match);
+        return DoneOutcome::Completed;
+    }
+};
 
 } // namespace spacelogic

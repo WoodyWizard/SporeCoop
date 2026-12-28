@@ -1798,6 +1798,20 @@ static void test_compat()
     std::vector<FamilyRev> no_npc(v07152.begin(), v07152.begin() + 3);
     CHECK(!host_relays_world_events(no_npc, true));
     CHECK(has_minor(v07152, true, (uint8_t)Family::civ, 1, 0) && !has_minor(v07152, true, (uint8_t)Family::civ, 1, 1));
+
+    // BUG-2124 / BUG-2126: space 1.14 batch-correlation capability negotiates cleanly against 0.8.13/0.8.14 (space 1.13)
+    const FamilyInfo* sp_info = family_info((uint8_t)Family::space);
+    CHECK(sp_info && sp_info->rev == 1 && sp_info->minor >= 14);
+    auto v0814 = mine;
+    for (auto& f : v0814)
+        if (f.family == (uint8_t)Family::space)
+            f.minor = 13;
+    CHECK(!conflict(mine, v0814, true, kSpace).any);
+    CHECK(!conflict(v0814, mine, true, kSpace).any);
+    CHECK(!has_minor(v0814, true, (uint8_t)Family::space, 1, 14));
+    CHECK(!has_minor({}, false, (uint8_t)Family::space, 1, 14));
+    CHECK(has_minor(mine, true, (uint8_t)Family::space, 1, 14));
+    CHECK(space_dir(12) == SpaceDir::Host && space_dir(13) == SpaceDir::Guest);
 }
 
 static void test_i18n_and_privacy()

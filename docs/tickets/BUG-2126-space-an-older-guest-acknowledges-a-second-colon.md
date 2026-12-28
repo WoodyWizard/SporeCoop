@@ -9,12 +9,12 @@ source: Local follow-up review and isolated regression checks
 role: both
 versions: 0.8.14 (main at 99cfca9b)
 fixed_in:
-branch:
+branch: cq/w2-space-b
 commits:
-tests:
+tests: tests/space_tests.cpp, tests/wire_tests.cpp, tests/wire_golden_tests.cpp, tests/validate_tests.cpp
 signature:
-docs:
-related: BUG-1137, BUG-1578
+docs: docs/04-netcode.md
+related: BUG-1137, BUG-1578, BUG-2124, BUG-2125
 ---
 
 ## Report
@@ -24,10 +24,17 @@ The host in 0.8.14 can accept a shorter restored roster as complete from a 0.8.1
 The two versions have matching family revisions. The 0.8.13 receiver at space_map.cpp:1271 treats any later K_KEPT in the same epoch as a duplicate and returns an empty failure list. The 0.8.14 host at lines 1299-1306 assumes that reply completes its newly added batch.
 
 ## Fix
-Open. Advertise a multi-batch capability and avoid replacing a longer stored roster when a peer lacks it. Provide a clear compatibility warning and cover both version combinations.
+Bumped `space` family minor to `1.14` (`mods/coop/net/messages.def`) and negotiated multi-batch support via `net::compat::has_minor(..., Family::space, 1, 14)`.
+- Against `space >= 1.14` peers: host uses correlated 200-ID tagged batches (`HostKeptTransfer::Mode::TaggedMultiBatch`).
+- Against `<= space 1.13` peers (0.8.13 and 0.8.14): audited both historical codecs (`9374b0d2` and `99cfca9b`) and confirmed `Kept::read` (`get_u32s8`) and `KeptDone::write` (`put_u32s8`) accept up to 255 IDs, while a single 250-ID packet is 1004 bytes on `MSG_SPACE` (`<= Connection::kMaxSingle` 1163 bytes) and a 250-ID `KeptDone` is 1003 bytes (`<= 1163`), with no 200-ID guest restore cap. Host sends `<= 200` IDs in exact legacy bytes (`LegacySingle200`), `201..250` IDs in a verified single untagged packet (`LegacySingle250`, avoiding batch-2 short-circuit completely), and blocks `> 250` IDs (`BlockedOldPeer`) with a rate-limited compatibility warning while keeping the full host roster protected against shorter guest rosters.
+- New guests handle untagged requests, exact replays, and 0.8.14 untagged second batches safely via `GuestRestoreState`. Residual limit: a 0.8.13 host itself truncates `K_KEPT` at 200 IDs before sending, which a guest cannot recover without updating the host.
 
 ## Verification
-Pair the current host handlers with the guest K_KEPT branch from 8383ab8c and the unchanged codec. For 249 IDs the simulated guest and subsequent host roster retained 200 with completion reported. Two current handlers retained 249. The 200-ID controls both passed. A separate simulation with current Session objects advertising the two versions accepted the join. No mixed live binaries were launched.
+FAIL -> PASS via native ASan+UBSan unit tests (`make unit-cpp unit-net unit-fuzz`):
+- Pre-fix baseline (`checks/mixed.cpp`): pairing 0.8.14 host with 0.8.13 guest for 249 IDs silently shortened the host roster to 200 while reporting completion.
+- Post-fix (`tests/space_tests.cpp`, `tests/wire_tests.cpp`, `tests/validate_tests.cpp`): verified `space 1.14` vs `space 1.13` negotiation (no join conflict), New Host <-> 0.8.13 Guest and New Host <-> 0.8.14 Guest for 200/201/249/250 IDs (all restored in a single `<= 1004 B` packet, including 250-ID `KeptDone` failure reply `<= 1003 B`) and 251 IDs (`BlockedOldPeer` retains all 251 protected IDs), simultaneous mixed session with 0.8.13 + 1.14 guests, New Host <-> New Guest (200..251), and 0.8.14/0.8.13 Host <-> New Guest (untagged multi-batch and exact replays).
+- Status remains `open` pending live multi-binary verification.
 
 ## History
 - 2026-12-27: Opened during follow-up review of main at 99cfca9b. No live gameplay verification or fix yet.
+- 2026-12-28: Implemented `space 1.14` capability negotiation, single-packet `<= 250` legacy support, and `> 250` protected block on branch `cq/w2-space-b`.

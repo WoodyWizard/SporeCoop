@@ -8,7 +8,7 @@ npc 1 3 ca69f9d05b7e505c
 cell 1 4 4d5fadf56a9c5360
 tribe 1 3 121d077db7f26ff8
 civ 1 4 e803fd08f81279f4
-space 1 13 f4db784b810938f1
+space 1 14 1a6d919e4e64bccf
 shared 1 0 2063c751b801a9ef
 creations 1 3 c26061e4dd56958d
 # rebased space: C6 (BUG-1133): the Space wire structs join the lock; golden bytes identical (tests/wire_tests.cpp)

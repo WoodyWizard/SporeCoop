@@ -50,6 +50,12 @@ def rejoin(host, guest, ck, what, timeout=240):
     return bool(ok)
 
 
+def store_world_info(host):
+    out = host.call('coop.store status').get('out', '')
+    m = re.search(r'store:\s+world=(\S+)\s+open=(\d+)\s+serial=(\d+)', out)
+    return (m.group(1), int(m.group(2)), int(m.group(3))) if m else (None, 0, 0)
+
+
 def main():
     host, guest = start('space')
     ck = Checks()
@@ -66,6 +72,10 @@ def main():
     mh, mg = money(host), money(guest)
     print(f'  budgets: host {mh}, guest {mg} (id {gid}) | host keys: ' + sp(host, 'keptkey').replace('\n', ' |'), flush=True)
     ck(mh and mg and budget_on_host(host, gid) == mg, f'the host knows the guest\'s budget {mg}')
+    sw, sopen, sser = store_world_info(host)
+    print(f'  host store: world={sw} open={sopen} serial={sser}', flush=True)
+    ck(sopen == 1 and sw is not None and '/' in sw and sw != '-',
+       f'host store is bound to a verified normalized slot before persistence (world={sw} open={sopen} serial={sser})')
 
     # 2. another game named Bob
     print('  ' + sp(guest, 'keptkey other on'), flush=True)

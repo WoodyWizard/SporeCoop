@@ -1131,6 +1131,37 @@ void test_wire_space_map()
     golden_strict("space_map::Kept", sm::Kept{2, {0x01000005u, 0x02000006u, 0x03000007u}},
                   "02 03 05000001 06000002 07000003");
     golden_strict("space_map::KeptDone", sm::KeptDone{{0x01000005u, 0x02000006u}}, "02 05000001 06000002");
+    {
+        // space 1.14 (BUG-2124 / BUG-2126): optional 11-byte correlation tag suffix on Kept & KeptDone
+        sm::Kept kt{2, {0x01000005u, 0x02000006u}, true, 0x11223344u, 1u, 2u};
+        const auto ktb = enc(kt);
+        const size_t kt_base = ktb.size() - sm::kKeptTagBytes;
+        golden_opt("space_map::Kept(1.14 tagged)", kt,
+                   "02 02 05000001 06000002 4b54 01 44332211 0100 0200", kt_base);
+        {
+            net::Reader rb(ktb.data(), kt_base);
+            sm::Kept leg{};
+            CHECK(leg.read(rb) && !leg.has_tag && leg.planets.size() == 2,
+                  "space_map::Kept base prefix decodes as legacy untagged");
+            for (size_t len = kt_base + 1; len < ktb.size(); len++)
+                rejects<sm::Kept>("space_map::Kept truncated tag", std::vector<uint8_t>(ktb.begin(), ktb.begin() + len));
+        }
+
+        sm::KeptDone dt{{0x01000005u, 0x02000006u}, true, 0x11223344u, 1u, 2u};
+        const auto dtb = enc(dt);
+        const size_t dt_base = dtb.size() - sm::kKeptTagBytes;
+        golden_opt("space_map::KeptDone(1.14 tagged)", dt,
+                   "02 05000001 06000002 4b54 01 44332211 0100 0200", dt_base);
+        {
+            net::Reader rb(dtb.data(), dt_base);
+            sm::KeptDone leg{};
+            CHECK(leg.read(rb) && !leg.has_tag && leg.failed.size() == 2,
+                  "space_map::KeptDone base prefix decodes as legacy untagged");
+            for (size_t len = dt_base + 1; len < dtb.size(); len++)
+                rejects<sm::KeptDone>("space_map::KeptDone truncated tag",
+                                      std::vector<uint8_t>(dtb.begin(), dtb.begin() + len));
+        }
+    }
 
     sm::ColonyPart cp;
     cp.to = spaceallies::encode_partner_city_to(2); // 0x82 partner broadcast flag

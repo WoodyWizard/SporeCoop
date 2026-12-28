@@ -9,12 +9,12 @@ source: Local follow-up review and isolated regression checks
 role: host
 versions: 0.8.14 (main at 99cfca9b)
 fixed_in:
-branch:
+branch: cq/w2-space-b
 commits:
-tests:
+tests: tests/space_tests.cpp, tests/wire_tests.cpp, tests/wire_golden_tests.cpp, tests/validate_tests.cpp
 signature:
-docs:
-related: BUG-1132, BUG-1578
+docs: docs/04-netcode.md
+related: BUG-1132, BUG-1578, BUG-2125, BUG-2126
 ---
 
 ## Report
@@ -24,10 +24,15 @@ The host can save a partial roster as complete while the guest is still restorin
 KeptDone has no batch identifier. At space_map.cpp:1283 the host calls done with serial checking disabled. The guest acknowledges a retried completed batch at lines 1317-1323. After the original reply has started batch two, the duplicate is interpreted as a reply to batch two.
 
 ## Fix
-Open. Correlate completion with the current transfer and batch. Retain the previous complete roster until the final batch is confirmed and test a disconnect during a retry.
+Added an optional 11-byte correlation tag suffix (`magic=0x544B`, `ver=1`, `transfer_id`, `batch_index`, `total_batches`) to `wire::space_map::Kept` and `wire::space_map::KeptDone` under `space 1.14` (`mods/coop/wire/space_map.h`, `mods/coop/net/messages.def`, `mods/coop/net/messages.lock`), keeping legacy `<= 1.13` wire bytes identical when untagged. Added `spacelogic::HostKeptTransfer` (`mods/coop/space_logic.h`) and wired it in `mods/coop/space_map.cpp` so each host restore transfer is scoped to `(peer_id, session_gen, epoch, slot_key, immutable_roster)`, retries change only send time and retry count, replies are validated against exact `(transfer_id, batch_index, total_batches)` and current-batch failure IDs before advancing, and the previous complete roster stays protected until the final matching batch confirms (including across disconnect or retry timeout).
 
 ## Verification
-Restore 201 planets in FIFO order. Finish the first batch at 9.95 s and let the host retry it at 10.01 s before receiving the first reply. Deliver both replies and make planet 201 wait. At the next roster and save the extracted handlers persisted 200 IDs. Without the retry they kept 201. After the wait ended both controls converged to 201.
+FAIL -> PASS via native ASan+UBSan unit tests (`make unit-cpp unit-net unit-fuzz`):
+- Pre-fix baseline (`checks/batches.cpp`): restoring 201 planets with batch-0 finishing at 9.95 s, host retry at 10.01 s, and planet 201 waiting persisted 200 IDs on the next roster and save.
+- Post-fix (`tests/space_tests.cpp`): exact 201-planet retry-race simulation rejects the duplicate batch-0 `KeptDone` (`DoneOutcome::Ignored`), blocks the 200-ID partial roster, preserves all 201 IDs and 201 city layouts across save/reload before planet 201 finishes, and completes with 201 IDs and 201 distinct guest effects once planet 201 finishes.
+- Additional coverage in `tests/space_tests.cpp`, `tests/wire_tests.cpp`, `tests/wire_golden_tests.cpp`, and `tests/validate_tests.cpp`: wrong `transfer_id`/`batch_index`/`total_batches`, out-of-batch or duplicate failure IDs, wrong peer/session/epoch/slot, disconnect during retry, timeout retention, and tagged/untagged wire golden bytes + truncated/malformed tail rejection.
+- Status remains `open` pending live multi-instance lab verification.
 
 ## History
 - 2026-12-27: Opened during follow-up review of main at 99cfca9b. No live gameplay verification or fix yet.
+- 2026-12-28: Implemented `space 1.14` tagged restore correlation and `spacelogic::HostKeptTransfer` on branch `cq/w2-space-b` with unit and wire regression tests.

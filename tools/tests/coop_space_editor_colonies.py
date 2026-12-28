@@ -168,9 +168,14 @@ def main():
         ck(done_ok is not None, f'kept restore handshake finished cleanly (done=1, pending=0; {kept_h})')
         ck(wait(host_has_colony, 25, 1.0) is not None,
            f'host roster shows guest colony {planet} again after in-session reload')
+        kept_h = sp(host, 'map kept').replace('\n', ' | ')
         m_rel = re.search(r'reloads=(\d+)', kept_h)
         ck(m_rel is not None and int(m_rel.group(1)) >= 1,  # counter: real planet tech=5 and pol asserted on guest above
            f'host detected in-session reload and armed kept restore ({kept_h})')
+        # BUG-2123: verify host active layout cache tracks the restored colony with zero store write failures
+        st_out = host.call('coop.store status').get('out', '')
+        ck('staged=0' in kept_h and 'fails=0' in st_out,
+           f'host colony layout cache reconciled cleanly with zero store save failures ({kept_h} | {st_out.splitlines()[0] if st_out else "-"})')
 
     ck.faults(host=host, guest=guest)
     return ck.result()

@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "net/session.h"
@@ -45,14 +46,18 @@ struct Feature {
 bool add(Feature f); // static initializers of the feature files
 
 void init(const SkHost* host, SkMod* mod, Ctx ctx);
-void tick();       // every frame (main thread): the world's store opens / closes
-void after_save(); // the game wrote a save (any stage): the store follows it (written outside the frame)
+void tick(std::string_view resolved_slot); // every frame (main thread): verify full slot key and open / close store
+void tick();       // temporary 0-arg wrapper (resolves via world::current_game_key)
+void after_save(std::string_view resolved_slot); // the game wrote a save (any stage): verify slot and write synchronously
+void after_save(); // temporary 0-arg wrapper (resolves via world::current_game_key)
+void flush_pending(); // on_unload: commit any non-stale deferred write synchronously
 void on_player_join(uint8_t id); // host: a newcomer the store does not know under a stored name: the host is told
 
-// the store of the world played now; nullptr: no world open (menu, load), or a guest of a session
+// the store of the world played now; nullptr: no world open (menu, load, unresolved, unreadable), or a guest of a session
 pstore::Store* world();
 uint32_t serial();            // +1 for every world store opened (0: none yet)
 std::string world_name();     // "<slot>/<planet>" of world(), "" none
+bool unreadable();            // true while the current world's store file exists on disk but cannot be read now (BUG-1424)
 std::string key_of(uint8_t id); // the stable key of a session player ("host" for this host), "" unknown / not the host
 int64_t now_unix();
 // NET-4 (BUG-1500): the players a world record of `marker`'s feature names (their stable keys) keep their names in the

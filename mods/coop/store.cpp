@@ -30,20 +30,14 @@ bool add(Feature f)
     return true;
 }
 
-static pstore::Store g_cur;         // the open world's store
-static bool g_open = false;         // g_cur belongs to the world played now
-static uint32_t g_serial = 0;
-static std::string g_seen_name;     // CurrentGameName when the world was last looked up
-static bool g_seen_client = false;
+static pstore::StoreHost g_host;    // the open world's store, slot identity, open serial, and write queue (BUG-2127)
+static pstore::NoticeLimiter g_size_notice_limit; // BUG-2123: rate-limit oversized store refusal notices
 static uint64_t g_salt = 0;
-static pstore::Parsed g_parsed = pstore::Parsed::Empty;
-static uint32_t g_reads, g_writes, g_write_fails, g_bad_files, g_saves, g_adopted, g_told;
-static double g_saved_at = -1;
-static std::string g_last_error;
+static uint32_t g_adopted, g_told;
 
 int64_t now_unix() { return (int64_t)time(nullptr); }
-uint32_t saves() { return g_saves; }
-double since_save() { return g_saved_at < 0 || !H ? -1 : H->time_seconds() - g_saved_at; }
+uint32_t saves() { return g_host.saves; }
+double since_save() { return g_host.saved_at < 0 || !H ? -1 : H->time_seconds() - g_host.saved_at; }
 
 static std::wstring widen(const std::string& s)
 {
@@ -105,8 +99,6 @@ static bool g_owner_names_fix = true;
 COOP_FIX("store.owner_names", "BUG-1500", g_owner_names_fix,
          "store: the owners of Tribe members and Civ cities keep their names in the store, so coop.store adopt and the "
          "join hint find them after a reload");
-static bool g_test_hold;  // tests: the store stays closed until the next save
-static uint32_t g_opened_by_save; // status: saves that opened the store themselves
 static DWORD g_read_error;      // the last failed read's error
 static uint32_t g_unreadable_n; // reads that found a file unreadable (status `unreadable=`)
 
@@ -253,154 +245,126 @@ std::string key_of(uint8_t id)
     return k.empty() || !s ? "" : pstore::stable_key(s, k);
 }
 
-pstore::Store* world() { return (g_open && !in_scenario_mode()) ? &g_cur : nullptr; }
-uint32_t serial() { return g_serial; }
-std::string world_name() { return g_open ? g_cur.world : ""; }
+pstore::Store* world() { return (g_host.open && !in_scenario_mode()) ? &g_host.cur : nullptr; }
+uint32_t serial() { return g_host.serial; }
+std::string world_name() { return g_host.open ? g_host.cur.world : ""; }
+bool unreadable() { return g_host.is_unreadable(); }
 
-static std::string g_unreadable_world; // the world whose file was last found unreadable (said once in the log)
-
-static void open_world(const std::string& w)
+static pstore::Got read_world_cb(const std::string& w, std::string& text)
 {
     std::wstring f = file_of(w, false);
-    std::string text;
-    pstore::Got got = f.empty() ? pstore::Got::Missing : read_file(f, text);
-    pstore::WorldStep step = pstore::world_step(got, g_unreadable_fix);
-    if (step == pstore::WorldStep::Wait) { // BUG-1424: no empty store over the file; tick() tries again every second
-        if (g_unreadable_world != w)
-            H->log(M, SK_WARN, "store: the file of world '%s' cannot be read now (error %lu): its store stays closed and "
-                               "is read again, the file is not written (BUG-1424)",
-                   w.c_str(), (unsigned long)g_read_error);
-        g_unreadable_world = w;
-        g_open = false;
-        g_cur.reset("");
-        return;
-    }
-    if (g_unreadable_world == w)
+    return f.empty() ? pstore::Got::Missing : read_file(f, text);
+}
+static void on_unreadable_cb(const std::string& w)
+{
+    if (H && M)
+        H->log(M, SK_WARN, "store: the file of world '%s' cannot be read now (error %lu): its store stays closed and "
+                           "is read again, the file is not written (BUG-1424)",
+               w.c_str(), (unsigned long)g_read_error);
+}
+static void on_recovered_cb(const std::string& w)
+{
+    if (H && M)
         H->log(M, SK_INFO, "store: the file of world '%s' can be read again (BUG-1424)", w.c_str());
-    g_unreadable_world.clear();
-    bool has = step == pstore::WorldStep::Parse;
-    g_parsed = g_cur.parse(has ? text : "", w);
-    if (g_parsed == pstore::Parsed::Damaged || g_parsed == pstore::Parsed::Foreign) {
-        g_bad_files++;
+}
+static void on_bad_cb(const std::string& w, pstore::Parsed p)
+{
+    std::wstring f = file_of(w, false);
+    if (!f.empty())
         MoveFileExW(f.c_str(), (f + L".bad").c_str(), MOVEFILE_REPLACE_EXISTING); // kept for a look; a new one follows
+    if (H && M)
         H->log(M, SK_WARN, "store: the file of world '%s' is %s: an empty store (the file moved to .bad)", w.c_str(),
-               pstore::parsed_name(g_parsed));
-    }
-    if (has)
-        g_reads++;
-    g_open = true;
-    g_serial++;
-    H->log(M, SK_INFO, "store: world '%s' opened: %u players, %u records (%s)", w.c_str(), (unsigned)g_cur.players.size(),
-           (unsigned)g_cur.records(), has ? pstore::parsed_name(g_parsed) : "no file");
+               pstore::parsed_name(p));
+}
+static void on_opened_cb(const std::string& w, bool has, pstore::Parsed p)
+{
+    if (H && M)
+        H->log(M, SK_INFO, "store: world '%s' opened: %u players, %u records (%s)", w.c_str(),
+               (unsigned)g_host.cur.players.size(), (unsigned)g_host.cur.records(),
+               has ? pstore::parsed_name(p) : "no file");
 }
 
-// the world of the game played now: "<slot>/<planet>", "" none
+static bool open_world(const std::string& w)
+{
+    double now = H ? H->time_seconds() : 0.0;
+    return g_host.open_world(w, now, g_unreadable_fix, read_world_cb, on_unreadable_cb, on_recovered_cb, on_bad_cb,
+                             on_opened_cb);
+}
+
+// E1 temporary helper for 0-arg wrappers until coop.cpp and savestrip.cpp pass resolved_slot directly.
 static std::string world_now() { return pstore::world_of_game_key(world::current_game_key()); }
 
-void tick()
+void tick(std::string_view resolved_slot)
 {
-    if (in_scenario_mode())
-        return;
-    bool client = is_client();
-    std::string name = modes::current_world_name();
-    double now = H->time_seconds();
-    static double next;
-    // the same planet name in another slot (a load of another copy) shows no other name: looked up every second too
-    if (name == g_seen_name && client == g_seen_client && now < next)
-        return;
-    next = now + 1.0;
-    g_seen_name = name;
-    g_seen_client = client;
-    if (g_test_hold)
-        return; // tests (BUG-1499): closed until the next save opens it
-    std::string w = client ? "" : world_now();
-    if (w.empty()) {
-        if (client || name.empty() || name == "SaveGame") { // a guest, or the menu: no world (its file stays)
-            g_open = false;
-            g_cur.reset("");
-        }
-        return; // "snapshot.spo" with no planet known yet, the save database not known: as it is
-    }
-    if (g_open && g_cur.world == w)
-        return;
-    open_world(w);
+    double now = H ? H->time_seconds() : 0.0;
+    g_host.tick(resolved_slot, modes::current_world_name(), is_client(), in_scenario_mode(), now, g_unreadable_fix,
+                read_world_cb, on_unreadable_cb, on_recovered_cb, on_bad_cb, on_opened_cb);
 }
 
-struct WriteJob {
-    std::wstring file;
-    std::string text, world;
-};
-static bool g_write_pending = false;
-static WriteJob g_pending_job;
-static void commit_write(const WriteJob& j)
+void tick() { tick(world_now()); }
+
+static void commit_write(const std::string& world, const std::string& text)
 {
+    std::wstring f = file_of(world, true);
+    if (f.empty())
+        return;
     std::string err;
-    if (write_file(j.file, j.text, err)) {
-        g_writes++;
+    if (write_file(f, text, err)) {
+        g_host.writes++;
         if (H && M)
-            H->log(M, SK_INFO, "store: world '%s' written (%u bytes)", j.world.c_str(), (unsigned)j.text.size());
+            H->log(M, SK_INFO, "store: world '%s' written (%u bytes)", world.c_str(), (unsigned)text.size());
     } else {
-        g_write_fails++;
-        g_last_error = err;
+        g_host.write_fails++;
+        g_host.last_error = err;
         if (H && M)
-            H->log(M, SK_WARN, "store: world '%s' NOT written: %s", j.world.c_str(), err.c_str());
+            H->log(M, SK_WARN, "store: world '%s' NOT written: %s", world.c_str(), err.c_str());
     }
 }
 static void write_job(void*)
 {
-    if (!g_write_pending)
+    pstore::StoreHost::PendingWrite j;
+    if (!g_host.take_pending_checked(j))
         return;
-    WriteJob j = std::move(g_pending_job);
-    g_write_pending = false;
-    g_pending_job = {};
-    commit_write(j);
+    commit_write(j.world, j.text);
 }
 
 void flush_pending()
 {
-    if (!g_write_pending)
+    pstore::StoreHost::PendingWrite j;
+    if (!g_host.take_pending_for_unload(j))
         return;
-    WriteJob j = std::move(g_pending_job);
-    g_write_pending = false;
-    g_pending_job = {};
-    commit_write(j);
+    commit_write(j.world, j.text);
 }
 
-static void write_now(bool force, bool sync = false)
+static bool write_now(bool force, bool sync = false)
 {
-    if (!g_open || g_cur.world.empty())
-        return;
-    std::wstring f = file_of(g_cur.world, true);
+    if (!g_host.open || g_host.cur.world.empty())
+        return false;
+    std::wstring f = file_of(g_host.cur.world, true);
     if (f.empty())
-        return;
-    // a world nobody ever kept anything for gets no file
-    if (!force && !g_cur.records() && GetFileAttributesW(f.c_str()) == INVALID_FILE_ATTRIBUTES)
-        return;
-    g_cur.saved = now_unix();
+        return false;
+    bool file_exists = GetFileAttributesW(f.c_str()) != INVALID_FILE_ATTRIBUTES;
     std::string encoded;
-    if (!g_cur.encode_checked(encoded)) {
-        g_write_fails++;
-        g_last_error = "store exceeds max file size (" + std::to_string(encoded.size()) + " > " +
-                       std::to_string(pstore::kMaxFileBytes) + " bytes)";
+    auto prep = g_host.prepare_write(force, file_exists, now_unix(), encoded);
+    if (prep == pstore::StoreHost::WritePrep::TooLarge) {
         if (H && M)
-            H->log(M, SK_WARN, "store: world '%s' NOT written: %s (previous file kept)", g_cur.world.c_str(),
-                   g_last_error.c_str());
-        return;
+            H->log(M, SK_WARN, "store: world '%s' NOT written: %s (previous file kept)", g_host.cur.world.c_str(),
+                   g_host.last_error.c_str());
+        double now = H ? H->time_seconds() : 0.0;
+        if (C.notice && g_size_notice_limit.allow(now, g_host.cur.world + ":file_limit"))
+            C.notice("SporeCoop store could not be saved because it exceeds the 8 MiB limit; previous save file was kept.");
+        return false;
     }
-    WriteJob j{f, std::move(encoded), g_cur.world};
+    if (prep != pstore::StoreHost::WritePrep::Ready)
+        return true; // SkipEmpty is not a failure
     if (sync || !H) {
-        if (g_write_pending && g_pending_job.file == j.file) {
-            g_write_pending = false;
-            g_pending_job = {};
-        }
-        commit_write(j);
-        return;
+        g_host.supersede_pending(g_host.cur.world);
+        commit_write(g_host.cur.world, encoded);
+        return true;
     }
-    bool already = g_write_pending;
-    g_pending_job = std::move(j);
-    g_write_pending = true;
-    if (!already)
+    if (g_host.queue_pending(std::move(encoded)))
         H->run_outside_frame(write_job, nullptr);
+    return true;
 }
 
 void mark_owners(pstore::Store& s, const char* marker, const std::vector<std::string>& keys, int64_t now)
@@ -423,8 +387,7 @@ void mark_owners(pstore::Store& s, const char* marker, const std::vector<std::st
 // the world's store was just opened by a save (BUG-1499): the features take it before the save's records are collected
 static void opened_by_save()
 {
-    g_opened_by_save++;
-    if (!g_save_opened_fix || !g_open)
+    if (!g_save_opened_fix || !g_host.open)
         return;
     for (auto& f : features())
         if (f.opened)
@@ -436,30 +399,21 @@ static void collect()
     int64_t now = now_unix();
     for (auto& f : features())
         if (f.save)
-            f.save(g_cur, now);
+            f.save(g_host.cur, now);
 }
 
-void after_save()
+void after_save(std::string_view resolved_slot)
 {
     if (!H)
         return;
-    g_saves++;
-    g_saved_at = H->time_seconds();
-    if (is_client() || in_scenario_mode())
-        return; // a guest's save or a GA / Adventure Editor save must not open or flush a campaign planet's store (BUG-1880)
-    std::string w = world_now(); // fresh: the save may have named the game just now (snapshot.spo -> the planet)
-    if (w.empty())
-        return;
-    g_test_hold = false;
-    if (!g_open || g_cur.world != w) {
-        g_seen_name = modes::current_world_name();
-        open_world(w);
-        opened_by_save();
-    }
-    collect();
     // BUG-2005: write synchronously inside after_save() so Save & Quit cannot discard a deferred task via drop_tasks_in().
-    write_now(false, true);
+    g_host.after_save(
+        resolved_slot, modes::current_world_name(), is_client(), in_scenario_mode(), H->time_seconds(),
+        g_unreadable_fix, read_world_cb, on_unreadable_cb, on_recovered_cb, on_bad_cb, on_opened_cb,
+        [] { opened_by_save(); }, [] { collect(); }, [] { return write_now(false, true); });
 }
+
+void after_save() { after_save(world_now()); }
 
 // lifecycle-exempt: no state of the player: only the host's hint (the name fallback), called from player_join
 void on_player_join(uint8_t id)
@@ -467,9 +421,9 @@ void on_player_join(uint8_t id)
     if (!is_host() || !world() || id == C.sess->my_id())
         return;
     std::string k = key_of(id), name = C.sess->name_of(id);
-    if (k.empty() || g_cur.players.count(k))
+    if (k.empty() || g_host.cur.players.count(k))
         return;
-    auto cand = g_cur.by_name(name, k);
+    auto cand = g_host.cur.by_name(name, k);
     // a stored player of the name that is here under another key is somebody else's
     for (auto& p : C.sess->players())
         if (p.id != id)
@@ -487,14 +441,16 @@ void on_player_join(uint8_t id)
 static void say_status(SkOut* out)
 {
     H->out_printf(out, "store: world=%s open=%d serial=%u parsed=%s players=%u records=%u reads=%u writes=%u fails=%u bad=%u saves=%u adopted=%u told=%u since_save=%.0f unreadable=%u opened_by_save=%u hold=%d\n",
-                  g_cur.world.empty() ? "-" : g_cur.world.c_str(), (int)g_open, g_serial, pstore::parsed_name(g_parsed),
-                  (unsigned)g_cur.players.size(), (unsigned)g_cur.records(), g_reads, g_writes, g_write_fails, g_bad_files,
-                  g_saves, g_adopted, g_told, since_save(), g_unreadable_n, g_opened_by_save, (int)g_test_hold);
-    if (!g_last_error.empty())
-        H->out_printf(out, "  last error: %s\n", g_last_error.c_str());
-    for (auto& [f, r] : g_cur.wrecs)
+                  g_host.cur.world.empty() ? "-" : g_host.cur.world.c_str(), (int)g_host.open, g_host.serial,
+                  pstore::parsed_name(g_host.parsed), (unsigned)g_host.cur.players.size(),
+                  (unsigned)g_host.cur.records(), g_host.reads, g_host.writes, g_host.write_fails, g_host.bad_files,
+                  g_host.saves, g_adopted, g_told, since_save(), g_unreadable_n, g_host.opened_by_save,
+                  (int)g_host.test_hold);
+    if (!g_host.last_error.empty())
+        H->out_printf(out, "  last error: %s\n", g_host.last_error.c_str());
+    for (auto& [f, r] : g_host.cur.wrecs)
         H->out_printf(out, "  world %s v%u %u bytes\n", f.c_str(), r.ver, (unsigned)r.data.size());
-    for (auto& [k, p] : g_cur.players) {
+    for (auto& [k, p] : g_host.cur.players) {
         std::string here = "-";
         if (C.sess && is_host())
             for (auto& pl : C.sess->players())
@@ -523,32 +479,38 @@ int command(void*, int argc, const char* const* argv, SkOut* out)
             H->out_printf(out, "store: skipped in Galactic Adventures / Adventure Editor\n");
             return 1;
         }
-        g_test_hold = false;
-        if (!g_open) {
-            std::string w = world_now();
-            if (!w.empty()) {
-                open_world(w);
+        g_host.set_hold(false);
+        std::string w = world_now();
+        if (!w.empty() && (!g_host.open || g_host.cur.world != w)) {
+            if (open_world(w)) {
+                g_host.opened_by_save++;
                 opened_by_save();
             }
         }
-        collect();
-        write_now(true);
-        H->out_printf(out, "store: %s queued for writing\n", g_open ? g_cur.world.c_str() : "(no world)");
-        return g_open ? 0 : 1;
+        if (g_host.open) {
+            pstore::Store prev = g_host.cur;
+            collect();
+            if (!write_now(true)) {
+                g_host.cur = std::move(prev);
+                H->out_printf(out, "store: %s NOT written (%s; previous snapshot kept)\n", g_host.cur.world.c_str(),
+                              g_host.last_error.c_str());
+                return 1;
+            }
+        }
+        H->out_printf(out, "store: %s queued for writing\n", g_host.open ? g_host.cur.world.c_str() : "(no world)");
+        return g_host.open ? 0 : 1;
     }
     if (sub == "hold") { // tests (BUG-1499): close the store until the next save opens it (a world without a name yet)
         if (is_client()) {
             H->out_printf(out, "a guest keeps no store\n");
             return 1;
         }
-        g_open = false;
-        g_cur.reset("");
-        g_test_hold = true;
+        g_host.set_hold(true);
         H->out_printf(out, "store: closed until the next save (save_opened %s)\n", g_save_opened_fix ? "on" : "off");
         return 0;
     }
     if (sub == "adopt") { // the host's word: a player that came with a new token gets the stored things of its name
-        if (!is_host() || !g_open || argc < 3) {
+        if (!is_host() || !g_host.open || argc < 3) {
             H->out_printf(out, "usage (host, a world open): coop.store adopt <player name> [<stored name>]\n");
             return 1;
         }
@@ -565,7 +527,7 @@ int command(void*, int argc, const char* const* argv, SkOut* out)
             H->out_printf(out, "store: player key for '%s' is unavailable (salt unreadable?): nothing moved\n", argv[2]);
             return 1;
         }
-        auto cand = g_cur.by_name(argc > 3 ? argv[3] : argv[2], to);
+        auto cand = g_host.cur.by_name(argc > 3 ? argv[3] : argv[2], to);
         for (auto& p : C.sess->players())
             if (p.id != id)
                 std::erase(cand, key_of(p.id));
@@ -574,7 +536,7 @@ int command(void*, int argc, const char* const* argv, SkOut* out)
                           argc > 3 ? argv[3] : argv[2], cand.size() > 1 ? " (more than one: the store keeps them apart)" : "");
             return 1;
         }
-        if (!g_cur.adopt(cand[0], to, argv[2], now_unix())) {
+        if (!g_host.cur.adopt(cand[0], to, argv[2], now_unix())) {
             H->out_printf(out, "store: adopt failed for '%s': nothing moved\n", argv[2]);
             return 1;
         }
@@ -635,7 +597,7 @@ int command(void*, int argc, const char* const* argv, SkOut* out)
         return 0;
     }
     if (sub == "reload") { // tests: read the open world's file again
-        std::string w = g_cur.world;
+        std::string w = g_host.cur.world;
         if (w.empty()) {
             H->out_printf(out, "no world open\n");
             return 1;

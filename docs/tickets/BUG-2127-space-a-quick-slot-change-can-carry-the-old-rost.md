@@ -9,9 +9,9 @@ source: Local follow-up review and isolated regression checks
 role: host
 versions: 0.8.14 (main at 99cfca9b)
 fixed_in:
-branch:
+branch: cq/w2-space-b
 commits:
-tests:
+tests: tests/store_tests.cpp, tests/space_tests.cpp, tools/tests/coop_space_kept_key.py, tools/tests/coop_space_save_change.py
 signature:
 docs:
 related: BUG-0941, BUG-1499
@@ -24,10 +24,17 @@ A rapid switch between two slots with the same planet name and same player can r
 The one-second path poll in store.cpp:308-310 can leave the previous slot open across an anchor change. The new epoch imports its data at space_map.cpp:1027-1032. When the correct store opens, kept_disk.h:31-43 calls restore, which keeps existing values at space_kept.h:186-190.
 
 ## Fix
-Open. Validate the current full slot key before hydration on a world change. Invalidate data hydrated from a different slot even when the planet name matches.
+Unit-verified (live lab pending) on branch `cq/w2-space-b`:
+- Added portable `pstore::is_normalized_slot`, `pstore::world_of_game_key(std::string_view)`, and `pstore::StoreHost` in `mods/coop/player_store.h`, and wired `mods/coop/store.h` / `mods/coop/store.cpp` (`store::tick(std::string_view resolved_slot)`, `store::after_save(std::string_view resolved_slot)`, `store::unreadable()`, plus temporary 0-arg wrappers for `coop.cpp` and `savestrip.cpp`).
+- Resolves and checks the full normalized `<slot>/<planet>` key on every transition and before import/save even inside the 1-second poll window while preserving a zero-allocation, zero-I/O steady-state fast path on the already-open verified slot (keeping 1 s backoff only for retrying unreadable files).
+- Distinguishes first binding of an unresolved snapshot (`BoundUnresolved`), same-slot reopen (`ReopenedSameSlot`), same-slot new epoch with unchanged open serial (`ReloadedNewEpoch`, BUG-2111), actual slot change (`SwitchedSlot`), and unreadable/unresolved store states via `spacekept::disk_sync_from` / `disk_save_to` in `mods/coop/space_kept.h` and `mods/coop/kept_disk.h`.
+- Holds imports and writes when slot identity is unresolved or unreadable, tags queued async writes with `(world, open serial, epoch)` and cancels stale writes on slot switch, preserves synchronous Save & Quit writes (BUG-2005), and refreshes/verifies the full slot in `mods/coop/space_map.cpp::host_disk_sync()` while binding `g_cities` to `(g_cities_serial, g_cities_world)`.
 
 ## Verification
-Model two parsed stores with matching planet names and one shared player. Change the anchor and slot 0.2 seconds after the previous poll without an observed menu. After the later poll and save, slot two changed from planet ID 222 to 111. With a 1.2 second interval it retained 222. The slot switch timing is synthetic and its reachability in gameplay is not established.
+- Baseline FAIL reproduced at `99cfca9b` / `91e4b347` (`out/review-main-99cfca9b/checks/slots.cpp`): rapid switch from `game3/example.spo` (111) to `game4/example.spo` (222) at 0.20 s without an observed menu persisted 111 into slot two (while 1.20 s retained 222).
+- Unit PASS-after (ASan+UBSan): `tests/store_tests.cpp` (`test_slot_binding_bug2127`) and `tests/space_tests.cpp` verify A/111 vs B/222 at 0.2 s and 1.2 s (both colony IDs and city layouts across two saves and independent reloads), slot switch without epoch change (`SwitchedSlot`), BUG-2111 unchanged open serial reload, first binding of unresolved snapshot, same-slot reopen preserving live session data, menu return, unresolved/no-path hold, read failure recovery, and deferred write cancellation on switch while preserving synchronous Save & Quit.
+- Extended `tools/tests/coop_space_kept_key.py` and `tools/tests/coop_space_save_change.py` to assert verified normalized slot binding on host store and kept disk backend.
 
 ## History
 - 2026-12-27: Opened during follow-up review of main at 99cfca9b. No live gameplay verification or fix yet.
+- 2026-12-28: Implemented B1 verified slot binding (`pstore::StoreHost`, `store::tick/after_save(resolved_slot)`, `spacekept::disk_sync_from`) on `cq/w2-space-b`; unit tests and Windows build pass, awaiting live lab run to close.

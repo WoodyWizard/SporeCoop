@@ -58,10 +58,18 @@ def shared_both_ways(ck, host, guest, what):
     print('  guest:', save_line(guest))
 
 
+def store_world_info(con):
+    out = con.call('coop.store status').get('out', '')
+    m = re.search(r'store:\s+world=(\S+)\s+open=(\d+)\s+serial=(\d+)', out)
+    return (m.group(1), int(m.group(2)), int(m.group(3))) if m else (None, 0, 0)
+
+
 def main():
     host, guest = start('creature')
     ck = Checks()
     time.sleep(5)
+    sw_before, sopen_before, sser_before = store_world_info(host)
+    print(f'  host store before load: world={sw_before} open={sopen_before} serial={sser_before}')
     print('  guest before the load:', save_line(guest))
     lane.sh('fixture', 'slot', 'space', lane.HOST_PROFILE, '9')
     slot, name = 'Game9', fixtures.planet_of('space').split('/')[1]
@@ -72,6 +80,15 @@ def main():
         if 'Space' in host.call('game.mode')['out'] and money(host) is not None:
             break
     ck('Space' in host.call('game.mode')['out'] and money(host) is not None, 'the host plays its Space save')
+    name_spo = name if name.lower().endswith('.spo') else f'{name}.spo'
+    expected_slot = f'{slot.lower()}/{name_spo.lower()}'
+    sw_after, sopen_after, sser_after = store_world_info(host)
+    kept_out = host.call('coop.space map kept').get('out', '')
+    print(f'  host store after load: world={sw_after} open={sopen_after} serial={sser_after} (want {expected_slot})')
+    ck(sopen_after == 1 and sw_after == expected_slot and sw_after != sw_before,
+       f'host store rebound immediately to new slot {expected_slot} (got world={sw_after} open={sopen_after} prev={sw_before})')
+    ck(f'world {expected_slot} ' in kept_out,
+       f'space kept disk backend bound to new slot {expected_slot} ({kept_out.splitlines()[1] if len(kept_out.splitlines()) > 1 else kept_out})')
     wait(lambda: 'Space' in guest.call('game.mode').get('out', '') and money(guest) is not None, 240, 2)
     ck('Space' in guest.call('game.mode').get('out', ''), 'the guest plays Space too')
     ck(wait_guest_in(host, guest, 240), 'the guest followed the host into its Space save')

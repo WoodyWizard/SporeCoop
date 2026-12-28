@@ -11,6 +11,7 @@
 #include "captain_logic.h"
 #define OWN_CAPTAIN_PORTABLE_ONLY
 #include "own_captain.h"
+#include "player_store.h"
 #include "rejoin_kept.h"
 #include "space_allies.h"
 #include "space_kept.h"
@@ -20,6 +21,7 @@
 #include "wire/space_core.h"
 #include "wire/space_diplomacy.h"
 #include "wire/space_planets.h"
+#include "world_id.h"
 #include "worldobj_space.h"
 #include <string>
 
@@ -2929,6 +2931,1126 @@ int main()
             CHECK(classify_guest_armada_outcome(0, true, true, 21.0, 25.0) == 1u);
             CHECK(classify_guest_armada_outcome(0, true, false, 0.0, 15.0) == 0u);
             CHECK(classify_guest_armada_outcome(0, false, true, 0.0, 10.0) == 0u);
+        }
+
+        // BUG-2127 (B1): Full Space colonies + city layouts slot-switch & BUG-2111 persistence check
+        {
+            struct ColonyDiskBackend {
+                const char* feature = "space.colonies";
+                uint16_t ver = 1;
+                uint32_t serial = 0;
+                uint32_t read = 0, skipped = 0, written = 0;
+                std::string world;
+                uint32_t epoch = 0;
+                std::vector<uint8_t> encode(const std::vector<uint32_t>& v) const
+                {
+                    pstore::Out o;
+                    for (uint32_t p : v)
+                        o.u32(p);
+                    return o.d;
+                }
+                bool decode(const std::vector<uint8_t>& d, std::vector<uint32_t>& v) const
+                {
+                    if (d.size() % 4 || d.size() > 4 * 2000)
+                        return false;
+                    pstore::In in(d);
+                    v.clear();
+                    while (in.ok && in.p < d.size())
+                        v.push_back(in.u32());
+                    return in.end();
+                }
+            };
+
+            const std::string gkey = "s:0123456789abcdef";
+            const std::string slot_a = "game3/example.spo";
+            const std::string slot_b = "game4/example.spo";
+
+            auto make_layout = [](const char* city_name) {
+                wire::space_map::City c;
+                c.name = city_name;
+                c.max_size = 12;
+                c.size = 6;
+                return spaceallies::put_cities_v2({c}, {}, true);
+            };
+            const auto blob_a = make_layout("AlphaTown");
+            const auto blob_b = make_layout("BetaTown");
+
+            auto seed_world = [&](std::map<std::string, std::string>& disk, const std::string& slot, uint32_t planet,
+                                  const std::vector<uint8_t>& blob) {
+                pstore::Store s;
+                s.reset(slot);
+                pstore::Out o;
+                o.u32(planet);
+                s.put(gkey, "Guest", "space.colonies", 1, o.d, 100);
+                auto parts = spacelogic::pack_city_records({planet}, {{planet, blob}}, pstore::kMaxRecordBytes);
+                CHECK(parts.size() == 1u);
+                s.put(gkey, "Guest", spacelogic::city_record_name(0), 1, parts[0], 100);
+                disk[slot] = s.text();
+            };
+
+            auto decode_slot = [&](const std::map<std::string, std::string>& disk, const std::string& slot,
+                                   uint32_t& out_planet, std::string& out_city_name) {
+                out_planet = 0;
+                out_city_name.clear();
+                auto it = disk.find(slot);
+                if (it == disk.end())
+                    return false;
+                pstore::Store s;
+                if (s.parse(it->second, slot) != pstore::Parsed::Ok)
+                    return false;
+                const pstore::Record* rc = s.get(gkey, "space.colonies");
+                if (!rc || rc->data.size() != 4)
+                    return false;
+                pstore::In in(rc->data);
+                out_planet = in.u32();
+                std::map<uint32_t, std::vector<uint8_t>> cities;
+                for (size_t pi = 0; pi < spacelogic::kCityStoreMaxParts; pi++)
+                    if (const pstore::Record* cr = s.get(gkey, spacelogic::city_record_name(pi)); cr && cr->ver == 1)
+                        spacelogic::unpack_city_record(cr->data, wire::space_map::kBlobMax, cities);
+                auto cit = cities.find(out_planet);
+                if (cit == cities.end())
+                    return false;
+                std::vector<wire::space_map::City> parsed_cities;
+                std::vector<spaceallies::CityExtra> extras;
+                if (!spaceallies::get_cities_v2(cit->second, parsed_cities, extras) || parsed_cities.empty())
+                    return false;
+                out_city_name = parsed_cities[0].name;
+                return true;
+            };
+
+            std::map<std::string, std::string> disk;
+            seed_world(disk, slot_a, 111u, blob_a);
+            seed_world(disk, slot_b, 222u, blob_b);
+
+            world_id::Tracker tracker;
+            pstore::StoreHost sh;
+            spacekept::KeptStore<std::vector<uint32_t>> ks;
+            ColonyDiskBackend db;
+            std::map<std::string, std::map<uint32_t, std::vector<uint8_t>>> cities_mem;
+            uint32_t cities_serial = 0;
+            std::string cities_world;
+            int anchors[3]{};
+
+            auto sync_step = [&](int anchor_idx, const std::string& slot, double now) {
+                tracker.step({stage_epoch::kSpace, 1u, 1u, &anchors[anchor_idx]});
+                sh.tick(slot, "example.spo", false, false, now, true,
+                        [&](const std::string& w, std::string& txt) {
+                            auto it = disk.find(w);
+                            if (it == disk.end())
+                                return pstore::Got::Missing;
+                            txt = it->second;
+                            return pstore::Got::Text;
+                        },
+                        [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, pstore::Parsed) {},
+                        [](const std::string&, bool, pstore::Parsed) {});
+                uint32_t ep = tracker.cur.serial;
+                bool emptied = ks.world(ep);
+                auto out = spacekept::disk_sync_from(db, ks, sh.open ? &sh.cur : nullptr, sh.serial, emptied, true, ep);
+                if (emptied || out == spacekept::SyncOutcome::SwitchedSlot) {
+                    cities_mem.clear();
+                    cities_serial = 0;
+                    cities_world.clear();
+                }
+                if (sh.open && db.serial && db.serial == sh.serial && !db.world.empty() &&
+                    (cities_serial != db.serial || cities_world != db.world)) {
+                    cities_serial = db.serial;
+                    cities_world = db.world;
+                    for (size_t pi = 0; pi < spacelogic::kCityStoreMaxParts; pi++) {
+                        std::string feat = spacelogic::city_record_name(pi);
+                        for (auto& k : sh.cur.keys_with(feat))
+                            if (const pstore::Record* r = sh.cur.get(k, feat); r && r->ver == 1)
+                                spacelogic::unpack_city_record(r->data, wire::space_map::kBlobMax, cities_mem[k]);
+                    }
+                }
+            };
+            auto save_step = [&](const std::string& slot, double now) {
+                sh.after_save(
+                    slot, "example.spo", false, false, now, true,
+                    [&](const std::string& w, std::string& txt) {
+                        auto it = disk.find(w);
+                        if (it == disk.end())
+                            return pstore::Got::Missing;
+                        txt = it->second;
+                        return pstore::Got::Text;
+                    },
+                    [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, pstore::Parsed) {},
+                    [](const std::string&, bool, pstore::Parsed) {}, [&]() {},
+                    [&]() {
+                        if (!spacekept::disk_save_to(db, ks, sh.cur, sh.open ? &sh.cur : nullptr, sh.serial, 500, true))
+                            return;
+                        if (cities_serial != sh.serial || cities_world != sh.cur.world)
+                            return;
+                        for (auto& [k, e] : ks.entries()) {
+                            if (!e.have)
+                                continue;
+                            auto parts = spacelogic::pack_city_records(e.value, cities_mem[k], pstore::kMaxRecordBytes);
+                            for (size_t pi = 0; pi < parts.size(); pi++)
+                                sh.cur.put_checked(k, e.name, spacelogic::city_record_name(pi), 1, parts[pi], 500, true);
+                            for (size_t pi = parts.size(); pi < spacelogic::kCityStoreMaxParts; pi++)
+                                sh.cur.erase(k, spacelogic::city_record_name(pi));
+                        }
+                    },
+                    [&]() {
+                        std::string enc;
+                        if (sh.prepare_write(false, true, 500, enc) == pstore::StoreHost::WritePrep::Ready)
+                            disk[sh.cur.world] = enc;
+                        return true;
+                    });
+            };
+
+            // Open slot A, switch to slot B at 0.2 s, save twice -> both IDs AND layouts remain intact!
+            sync_step(0, slot_a, 10.0);
+            CHECK(ks.find(gkey)->value == std::vector<uint32_t>{111u} && cities_mem[gkey].count(111u));
+            sync_step(1, slot_b, 10.2);
+            CHECK(ks.find(gkey)->value == std::vector<uint32_t>{222u} && cities_mem[gkey].count(222u) &&
+                  !cities_mem[gkey].count(111u));
+            save_step(slot_b, 12.5);
+            save_step(slot_b, 13.0);
+
+            // BUG-2111 reload of slot B with unchanged open serial (new anchor 2, same slot_b), save twice
+            uint32_t ser_b = sh.serial;
+            sync_step(2, slot_b, 13.2);
+            CHECK(sh.serial == ser_b && ks.find(gkey)->value == std::vector<uint32_t>{222u} &&
+                  cities_mem[gkey].count(222u));
+            save_step(slot_b, 14.0);
+            save_step(slot_b, 14.5);
+
+            uint32_t pa = 0, pb = 0;
+            std::string ca, cb;
+            CHECK(decode_slot(disk, slot_a, pa, ca) && pa == 111u && ca == "AlphaTown");
+            CHECK(decode_slot(disk, slot_b, pb, cb) && pb == 222u && cb == "BetaTown");
+        }
+
+        // BUG-2123 (B2): Full-roster layout cache (199/200/201/249/250), staging + reconciliation,
+        // 200 -> 1 replacement, reordered/duplicate/missing parts, restoring guard, multi-player,
+        // explicit >16 parts & 256 KiB / 8 MiB atomic staging refusal + recovery.
+        {
+            const std::string k1 = "s:0000000000000001";
+            const std::string k2 = "s:0000000000000002";
+            auto make_planet_blob = [](uint32_t planet) {
+                wire::space_map::City c;
+                c.name = "City_" + std::to_string(planet);
+                c.max_size = 12;
+                c.size = 8;
+                c.buildings.assign(8, std::vector<uint8_t>(wire::space_map::kBuildingBytes, (uint8_t)(planet & 0xFFu)));
+                return spaceallies::put_cities_v2({c, c, c}, {}, true);
+            };
+            auto encode_colonies = [](const std::vector<uint32_t>& v) {
+                pstore::Out o;
+                for (uint32_t p : v)
+                    o.u32(p);
+                return o.d;
+            };
+            auto decode_cities_from_store = [](const pstore::Store& s, const std::string& key) {
+                std::map<uint32_t, std::vector<uint8_t>> out;
+                for (size_t pi = 0; pi < spacelogic::kCityStoreMaxParts; pi++)
+                    if (const pstore::Record* r = s.get(key, spacelogic::city_record_name(pi)); r && r->ver == 1)
+                        spacelogic::unpack_city_record(r->data, wire::space_map::kBlobMax, out);
+                return out;
+            };
+            auto first_city_name = [](const std::vector<uint8_t>& blob) -> std::string {
+                std::vector<wire::space_map::City> cs;
+                std::vector<spaceallies::CityExtra> ex;
+                if (!spaceallies::get_cities_v2(blob, cs, ex) || cs.empty())
+                    return "";
+                return cs[0].name;
+            };
+
+            // 1. 199, 200, 201, 249, 250 distinct colonies admitted through ColonyLayoutCache + atomic commit
+            for (int n : {199, 200, 201, 249, 250}) {
+                spacekept::KeptStore<std::vector<uint32_t>> ks;
+                spacelogic::ColonyLayoutCache cache;
+                pstore::Store s;
+                s.reset("game3/colonies.spo");
+                std::vector<uint32_t> planets;
+                for (int i = 1; i <= n; i++) {
+                    uint32_t pid = 1000u + (uint32_t)i;
+                    planets.push_back(pid);
+                    // Arrive BEFORE roster (exercises bounded staging -> reconcile promotion)
+                    CHECK(cache.admit(k1, pid, make_planet_blob(pid), false, nullptr, wire::space_map::kBlobMax));
+                }
+                ks.put(k1, planets);
+                cache.reconcile_roster(k1, planets);
+                CHECK(cache.active_for(k1) && cache.active_for(k1)->size() == (size_t)n);
+                CHECK(cache.staged_for(k1) && cache.staged_for(k1)->empty());
+
+                auto res = spacelogic::stage_commit_space_colonies(s, ks, cache, encode_colonies, 100,
+                                                                   pstore::kMaxRecordBytes);
+                CHECK(res.ok());
+                pstore::Store reloaded;
+                CHECK(reloaded.parse(s.text(), s.world) == pstore::Parsed::Ok);
+                CHECK(reloaded.get(k1, "space.colonies")->data.size() / 4 == (size_t)n);
+                auto cities = decode_cities_from_store(reloaded, k1);
+                CHECK(cities.size() == (size_t)n);
+                CHECK(first_city_name(cities[1001u]) == "City_1001");
+                CHECK(first_city_name(cities[1000u + (uint32_t)n]) == "City_" + std::to_string(1000 + n));
+            }
+
+            // 2. Replace full 200-entry (and 250-entry!) roster with 1 new planet in the same epoch -> 1 matching layout!
+            for (int old_n : {200, 250}) {
+                spacekept::KeptStore<std::vector<uint32_t>> ks;
+                spacelogic::ColonyLayoutCache cache;
+                pstore::Store s;
+                s.reset("game3/replace.spo");
+                std::vector<uint32_t> old_planets;
+                for (int i = 1; i <= old_n; i++) {
+                    uint32_t pid = 1000u + (uint32_t)i;
+                    old_planets.push_back(pid);
+                    CHECK(cache.admit(k1, pid, make_planet_blob(pid), false, nullptr, wire::space_map::kBlobMax));
+                }
+                ks.put(k1, old_planets);
+                cache.reconcile_roster(k1, old_planets);
+                CHECK(spacelogic::stage_commit_space_colonies(s, ks, cache, encode_colonies, 100,
+                                                              pstore::kMaxRecordBytes)
+                          .ok());
+
+                // New planet 5001 layout arrives while active cache still holds old_n planets!
+                const uint32_t new_pid = 5001u;
+                CHECK(cache.admit(k1, new_pid, make_planet_blob(new_pid), false, &ks.find(k1)->value,
+                                  wire::space_map::kBlobMax));
+                // Before complete roster arrives: old planets remain active, 5001 is in bounded staging
+                CHECK(cache.active_for(k1)->size() == (size_t)old_n && cache.staged_for(k1)->count(new_pid) == 1u);
+
+                // Complete replacement roster {5001} arrives -> prunes all old_n and promotes 5001!
+                ks.put(k1, {new_pid});
+                cache.reconcile_roster(k1, {new_pid});
+                CHECK(cache.active_for(k1)->size() == 1u && cache.active_for(k1)->count(new_pid) == 1u);
+                CHECK(cache.staged_for(k1)->empty());
+
+                CHECK(spacelogic::stage_commit_space_colonies(s, ks, cache, encode_colonies, 110,
+                                                              pstore::kMaxRecordBytes)
+                          .ok());
+                pstore::Store reloaded;
+                CHECK(reloaded.parse(s.text(), s.world) == pstore::Parsed::Ok);
+                CHECK(reloaded.get(k1, "space.colonies")->data.size() / 4 == 1u);
+                auto cities = decode_cities_from_store(reloaded, k1);
+                CHECK(cities.size() == 1u && cities.count(new_pid) == 1u &&
+                      first_city_name(cities[new_pid]) == "City_5001");
+                // Stale overflow part "space.cities.1" was also erased!
+                CHECK(reloaded.get(k1, spacelogic::city_record_name(1)) == nullptr);
+            }
+
+            // 3. Reordered/duplicate layouts, restoring guard, missing last roster part, empty roster, and multi-player
+            {
+                spacekept::KeptStore<std::vector<uint32_t>> ks;
+                spacelogic::ColonyLayoutCache cache;
+                auto& e1 = ks.bind(k1, 1, "Guest1", true);
+                ks.keep(e1, {10u, 20u});
+                CHECK(cache.admit(k1, 20u, make_planet_blob(20u), false, &e1.value, wire::space_map::kBlobMax));
+                CHECK(cache.admit(k1, 10u, make_planet_blob(10u), false, &e1.value, wire::space_map::kBlobMax));
+                // Duplicate layout update replaces in place
+                CHECK(cache.admit(k1, 10u, make_planet_blob(10u), false, &e1.value, wire::space_map::kBlobMax));
+                CHECK(cache.active_for(k1)->size() == 2u);
+
+                // While restoring: admission blocked and shorter roster cannot overwrite or prune!
+                ks.begin(e1, 1.0);
+                CHECK(!cache.admit(k1, 30u, make_planet_blob(30u), e1.restoring, &e1.value, wire::space_map::kBlobMax));
+                CHECK(!ks.keep(e1, {10u}));
+                CHECK(e1.value.size() == 2u && cache.active_for(k1)->size() == 2u);
+                CHECK(ks.done(1, 0, false) == &e1);
+
+                // Player 2 independent of Player 1
+                auto& e2 = ks.bind(k2, 2, "Guest2", true);
+                std::vector<uint32_t> p2_list;
+                for (uint32_t i = 1; i <= 250; i++) {
+                    uint32_t pid = 9000u + i;
+                    p2_list.push_back(pid);
+                    CHECK(cache.admit(k2, pid, make_planet_blob(pid), false, nullptr, wire::space_map::kBlobMax));
+                }
+                CHECK(ks.keep(e2, p2_list));
+                cache.reconcile_roster(k2, e2.value);
+                CHECK(cache.active_for(k1)->size() == 2u && cache.active_for(k2)->size() == 250u);
+
+                // Legitimate empty roster for player 1 prunes all of player 1's active layouts without touching player 2
+                CHECK(ks.keep(e1, {}));
+                cache.reconcile_roster(k1, e1.value);
+                CHECK(cache.active_for(k1)->empty() && cache.active_for(k2)->size() == 250u);
+            }
+
+            // 4. Explicit partial packing refusal (>16 parts & >256 KiB single entry) + atomic live_store rollback
+            {
+                // Exact 256 KiB record boundary: 2 + 8 + blob.size() == 262144 -> Ok; +1 -> RecordLimitExceeded
+                const uint32_t pid = 777u;
+                std::map<uint32_t, std::vector<uint8_t>> m_ok{{pid, std::vector<uint8_t>(pstore::kMaxRecordBytes - 10, 1)}};
+                auto r_ok = spacelogic::pack_city_records_checked({pid}, m_ok, pstore::kMaxRecordBytes);
+                CHECK(r_ok.ok() && r_ok.parts.size() == 1u && r_ok.parts[0].size() == pstore::kMaxRecordBytes);
+
+                std::map<uint32_t, std::vector<uint8_t>> m_big{
+                    {pid, std::vector<uint8_t>(pstore::kMaxRecordBytes - 9, 1)}};
+                auto r_big = spacelogic::pack_city_records_checked({pid}, m_big, pstore::kMaxRecordBytes);
+                CHECK(r_big.status == spacelogic::CityPackStatus::RecordLimitExceeded && r_big.parts.empty() &&
+                      r_big.failed_planet == pid);
+
+                // 16 parts vs 17 parts explicit refusal (never silently stops at 16!)
+                std::vector<uint32_t> p16, p17;
+                std::map<uint32_t, std::vector<uint8_t>> m17;
+                for (uint32_t i = 1; i <= 17; i++) {
+                    p17.push_back(i);
+                    if (i <= 16)
+                        p16.push_back(i);
+                    m17[i].assign(200u * 1024u, (uint8_t)i);
+                }
+                auto rp16 = spacelogic::pack_city_records_checked(p16, m17, pstore::kMaxRecordBytes);
+                CHECK(rp16.ok() && rp16.parts.size() == 16u && rp16.packed_planets == 16u);
+                auto rp17 = spacelogic::pack_city_records_checked(p17, m17, pstore::kMaxRecordBytes);
+                CHECK(rp17.status == spacelogic::CityPackStatus::TooManyParts && rp17.parts.empty() &&
+                      rp17.failed_planet == 17u && rp17.skipped_planets == 1u);
+
+                // Atomic snapshot staging: if player 2 overflows 16 parts, player 1's staged update is NOT committed!
+                pstore::Store live;
+                live.reset("game3/atomic.spo");
+                spacekept::KeptStore<std::vector<uint32_t>> ks;
+                spacelogic::ColonyLayoutCache cache;
+                ks.put(k1, {101u});
+                CHECK(cache.admit(k1, 101u, make_planet_blob(101u), false, &ks.find(k1)->value, wire::space_map::kBlobMax));
+                CHECK(spacelogic::stage_commit_space_colonies(live, ks, cache, encode_colonies, 100,
+                                                              pstore::kMaxRecordBytes)
+                          .ok());
+                const std::string before_text = live.text();
+
+                // Mutate player 1 validly, and give player 2 an invalid >16-part layout set -> whole commit refused!
+                ks.put(k1, {101u, 102u});
+                CHECK(cache.admit(k1, 102u, make_planet_blob(102u), false, &ks.find(k1)->value, wire::space_map::kBlobMax));
+                ks.put(k2, p17);
+                cache.max_bytes_per_player = 8u * 1024u * 1024u; // allow staging 17 x 200 KiB to test pack limit
+                for (uint32_t p : p17)
+                    CHECK(cache.admit(k2, p, m17[p], false, &ks.find(k2)->value, 256u * 1024u));
+                auto fail_res = spacelogic::stage_commit_space_colonies(live, ks, cache, encode_colonies, 200,
+                                                                        pstore::kMaxRecordBytes);
+                CHECK(!fail_res.ok() && fail_res.status == spacelogic::SnapshotCommitStatus::TooManyParts);
+                CHECK(live.text() == before_text); // zero torn state: player 1 was NOT partially updated!
+
+                // Shrink player 2 back to 1 valid colony -> later valid save succeeds!
+                ks.put(k2, {201u});
+                cache.reconcile_roster(k2, {201u});
+                CHECK(cache.admit(k2, 201u, make_planet_blob(201u), false, &ks.find(k2)->value, wire::space_map::kBlobMax));
+                auto ok_res = spacelogic::stage_commit_space_colonies(live, ks, cache, encode_colonies, 300,
+                                                                      pstore::kMaxRecordBytes);
+                CHECK(ok_res.ok());
+                CHECK(live.get(k1, "space.colonies")->data.size() / 4 == 2u);
+                CHECK(live.get(k2, "space.colonies")->data.size() / 4 == 1u);
+            }
+        }
+
+        // BUG-2125 (B3): Resumable guest colony restore without replaying completed planets or losing earlier failures
+        {
+            using spacelogic::GuestRestoreState;
+            using spacelogic::RestoreBatchKey;
+
+            // 1. 200-ID batch: 20 failed + 10 waiting -> complete 10 -> final reply reports ALL 20 failures!
+            {
+                GuestRestoreState st;
+                st.sync_scope(1u, 1u, "game3/madas.spo");
+                std::vector<uint32_t> batch;
+                for (uint32_t i = 1; i <= 200; i++)
+                    batch.push_back(i);
+
+                std::set<uint32_t> will_fail, will_wait;
+                for (uint32_t i = 1; i <= 20; i++)
+                    will_fail.insert(i); // 20 permanent failures
+                for (uint32_t i = 21; i <= 30; i++)
+                    will_wait.insert(i); // 10 temporary waits
+
+                GuestRestoreState::CompletedReply cached;
+                CHECK(st.on_kept_request(RestoreBatchKey{}, batch, 1.0, 2.5, cached) ==
+                      GuestRestoreState::AcceptResult::Started);
+
+                // Duplicate while active is suppressed without wiping progress
+                CHECK(st.on_kept_request(RestoreBatchKey{}, batch, 1.5, 2.5, cached) ==
+                      GuestRestoreState::AcceptResult::SuppressActiveDup);
+
+                int attempts = 0;
+                std::map<uint32_t, int> success_effects;
+                int ok_cb = 0, fail_cb = 0;
+                GuestRestoreState::CompletedReply reply;
+                auto run_pass = [&]() {
+                    return st.step(
+                        [&](uint32_t p, const std::set<uint32_t>& rset) -> std::string {
+                            CHECK(rset.size() == 200u); // immutable full input set preserved across retry ticks
+                            attempts++;
+                            if (will_wait.count(p))
+                                return "wait";
+                            if (will_fail.count(p))
+                                return "star owned by rival";
+                            success_effects[p]++;
+                            return "";
+                        },
+                        [](uint32_t) -> std::string { return ""; },
+                        [&](uint32_t) { ok_cb++; },
+                        [&](uint32_t, const std::string&) { fail_cb++; },
+                        reply);
+                };
+
+                // Pass 1: 170 succeed, 20 fail, 10 wait
+                CHECK(!run_pass());
+                CHECK(attempts == 200 && success_effects.size() == 170u && st.task.waiting.size() == 10u);
+                CHECK(st.task.failed.size() == 20u && st.handled_in_scope.size() == 190u);
+
+                // Duplicate while partially completed & still waiting -> suppressed, zero replays!
+                CHECK(st.on_kept_request(RestoreBatchKey{}, batch, 2.0, 2.5, cached) ==
+                      GuestRestoreState::AcceptResult::SuppressActiveDup);
+                CHECK(st.task.waiting.size() == 10u && st.task.failed.size() == 20u);
+
+                // Pass 2: clear waits -> ONLY the 10 waiting IDs run; all 20 earlier failures survive in final reply!
+                will_wait.clear();
+                CHECK(run_pass());
+                CHECK(attempts == 210); // 200 + 10 waiting ONLY (zero replays of 170 ok or 20 failed!)
+                CHECK(success_effects.size() == 180u && ok_cb == 180 && fail_cb == 20);
+                for (const auto& [p, cnt] : success_effects)
+                    CHECK(cnt == 1); // every succeeded planet had strictly 1 effect
+                CHECK(reply.failed.size() == 20u);
+                std::set<uint32_t> got_fail(reply.failed.begin(), reply.failed.end());
+                CHECK(got_fail == will_fail);
+                CHECK(st.handled_in_scope.size() == 200u && !st.task.active);
+
+                // Duplicate AFTER completion returns cached final reply with all 20 failures and 0 extra calls!
+                int attempts_before_dup = attempts;
+                GuestRestoreState::CompletedReply dup_reply;
+                CHECK(st.on_kept_request(RestoreBatchKey{}, batch, 3.0, 2.5, dup_reply) ==
+                      GuestRestoreState::AcceptResult::ReturnCachedReply);
+                CHECK(attempts == attempts_before_dup);
+                CHECK(std::set<uint32_t>(dup_reply.failed.begin(), dup_reply.failed.end()) == will_fail);
+            }
+
+            // 2. Wait alone + 201-ID multi-batch with replay of batch 1 during batch 2 -> 201 distinct effects!
+            {
+                GuestRestoreState st;
+                st.sync_scope(2u, 1u, "game3/madas.spo");
+                std::vector<uint32_t> b1, b2{201u};
+                for (uint32_t i = 1; i <= 200; i++)
+                    b1.push_back(i);
+
+                uint32_t wait_pid = 10u;
+                int attempts = 0;
+                std::map<uint32_t, int> distinct_effects;
+                GuestRestoreState::CompletedReply rep;
+
+                // Batch 1 (1..200) with planet 10 waiting on pass 1, succeeding on pass 2
+                CHECK(st.on_kept_request(RestoreBatchKey{}, b1, 1.0, 2.5, rep) ==
+                      GuestRestoreState::AcceptResult::Started);
+                auto step_once = [&]() {
+                    return st.step(
+                        [&](uint32_t p, const std::set<uint32_t>&) -> std::string {
+                            attempts++;
+                            if (p == wait_pid)
+                                return "wait";
+                            distinct_effects[p]++;
+                            return "";
+                        },
+                        [](uint32_t) -> std::string { return ""; },
+                        [](uint32_t) {}, [](uint32_t, const std::string&) {}, rep);
+                };
+                CHECK(!step_once() && attempts == 200 && distinct_effects.size() == 199u);
+                wait_pid = 0u;
+                CHECK(step_once() && attempts == 201 && distinct_effects.size() == 200u && rep.failed.empty());
+                CHECK(st.handled_in_scope.size() == 200u); // ALL 200 tracked (old code lost 199!)
+
+                // Start Batch 2 (201), make planet 201 wait
+                wait_pid = 201u;
+                CHECK(st.on_kept_request(RestoreBatchKey{}, b2, 2.0, 2.5, rep) ==
+                      GuestRestoreState::AcceptResult::Started);
+                CHECK(!step_once() && st.task.active && st.task.waiting == std::vector<uint32_t>{201u});
+
+                // Replay of Batch 1 arrives WHILE Batch 2 is active -> returns cached Batch 1 reply without disturbing Batch 2!
+                GuestRestoreState::CompletedReply b1_cached;
+                CHECK(st.on_kept_request(RestoreBatchKey{}, b1, 2.5, 2.5, b1_cached) ==
+                      GuestRestoreState::AcceptResult::ReturnCachedReply);
+                CHECK(b1_cached.failed.empty() && st.task.active && st.task.waiting == std::vector<uint32_t>{201u});
+
+                // Complete planet 201 -> strictly 201 distinct successful effects (not 401!)
+                wait_pid = 0u;
+                CHECK(step_once() && rep.failed.empty());
+                CHECK(distinct_effects.size() == 201u && attempts == 203); // 200 + 1 wait(10) + 1 wait(201) + 1 ok(201)
+                for (uint32_t i = 1; i <= 201; i++)
+                    CHECK(distinct_effects[i] == 1);
+            }
+
+            // 3. All-success 201-ID transfer without waits -> exactly 201 attempts and 201 distinct effects,
+            // plus city-apply wait resumes ONLY city application without re-calling colonize_own!
+            {
+                GuestRestoreState st;
+                st.sync_scope(3u, 1u, "game3/madas.spo");
+                std::vector<uint32_t> b1, b2{201u};
+                for (uint32_t i = 1; i <= 200; i++)
+                    b1.push_back(i);
+                int colonize_calls = 0, city_apply_calls = 0, cities_applied = 0;
+                bool city_wait_201 = true;
+                GuestRestoreState::CompletedReply rep;
+
+                CHECK(st.on_kept_request(RestoreBatchKey{}, b1, 1.0, 2.5, rep) ==
+                      GuestRestoreState::AcceptResult::Started);
+                CHECK(st.step(
+                    [&](uint32_t, const std::set<uint32_t>&) -> std::string { colonize_calls++; return ""; },
+                    [&](uint32_t) -> std::string { city_apply_calls++; cities_applied++; return ""; },
+                    [](uint32_t) {}, [](uint32_t, const std::string&) {}, rep));
+                CHECK(colonize_calls == 200 && cities_applied == 200);
+
+                CHECK(st.on_kept_request(RestoreBatchKey{}, b2, 2.0, 2.5, rep) ==
+                      GuestRestoreState::AcceptResult::Started);
+                CHECK(!st.step(
+                    [&](uint32_t, const std::set<uint32_t>&) -> std::string { colonize_calls++; return ""; },
+                    [&](uint32_t p) -> std::string {
+                        city_apply_calls++;
+                        if (p == 201u && city_wait_201)
+                            return "wait";
+                        cities_applied++;
+                        return "";
+                    },
+                    [](uint32_t) {}, [](uint32_t, const std::string&) {}, rep));
+                CHECK(colonize_calls == 201 && cities_applied == 200);
+
+                city_wait_201 = false;
+                CHECK(st.step(
+                    [&](uint32_t, const std::set<uint32_t>&) -> std::string { colonize_calls++; return ""; },
+                    [&](uint32_t) -> std::string { city_apply_calls++; cities_applied++; return ""; },
+                    [](uint32_t) {}, [](uint32_t, const std::string&) {}, rep));
+                CHECK(colonize_calls == 201 && cities_applied == 201 && city_apply_calls == 202);
+            }
+
+            // 4. Bounded reply history (16) + invalidation on epoch, slot, owner, session change + pre-load preservation
+            {
+                GuestRestoreState st;
+                // Pre-load arrival (epoch 0 -> epoch 5): task survives first host epoch bind!
+                GuestRestoreState::CompletedReply rep;
+                CHECK(st.on_kept_request(RestoreBatchKey{}, {42u}, 1.0, 2.5, rep) ==
+                      GuestRestoreState::AcceptResult::Started);
+                CHECK(!st.sync_scope(5u, 1u, "game3/a.spo") && st.task.active && st.scope.epoch == 5u);
+
+                // Complete 20 distinct batches -> reply_history bounded at kMaxReplyHistory (16)
+                CHECK(st.step([](uint32_t, const std::set<uint32_t>&) { return std::string(); },
+                              [](uint32_t) { return std::string(); }, [](uint32_t) {},
+                              [](uint32_t, const std::string&) {}, rep));
+                for (uint32_t i = 1; i <= 20; i++) {
+                    RestoreBatchKey tk{true, i, 0, 1};
+                    CHECK(st.on_kept_request(tk, {1000u + i}, 2.0 + i, 2.5, rep) ==
+                          GuestRestoreState::AcceptResult::Started);
+                    CHECK(st.step([](uint32_t, const std::set<uint32_t>&) { return std::string(); },
+                                  [](uint32_t) { return std::string(); }, [](uint32_t) {},
+                                  [](uint32_t, const std::string&) {}, rep));
+                }
+                CHECK(st.reply_history.size() == GuestRestoreState::kMaxReplyHistory);
+
+                // Epoch change invalidates everything
+                CHECK(st.sync_scope(6u, 1u, "game3/a.spo"));
+                CHECK(!st.task.active && st.handled_in_scope.empty() && st.reply_history.empty());
+
+                // Owner change invalidates
+                CHECK(st.on_kept_request(RestoreBatchKey{}, {55u}, 1.0, 2.5, rep) ==
+                      GuestRestoreState::AcceptResult::Started);
+                CHECK(st.sync_scope(6u, 2u, "game3/a.spo") && !st.task.active);
+
+                // Slot change invalidates
+                CHECK(st.on_kept_request(RestoreBatchKey{}, {56u}, 1.0, 2.5, rep) ==
+                      GuestRestoreState::AcceptResult::Started);
+                CHECK(st.sync_scope(6u, 2u, "game4/a.spo") && !st.task.active);
+
+                // Session reset invalidates and bumps session_gen
+                uint32_t sg = st.scope.session_gen;
+                CHECK(st.on_kept_request(RestoreBatchKey{}, {57u}, 1.0, 2.5, rep) ==
+                      GuestRestoreState::AcceptResult::Started);
+                st.reset_session();
+                CHECK(!st.task.active && st.scope.session_gen == sg + 1 && st.scope.epoch == 0);
+            }
+        }
+
+        // BUG-2124 & BUG-2126 (B4): Correlated Space restore batches (space 1.14) and mixed-version compatibility
+        {
+            using spacelogic::GuestRestoreState;
+            using spacelogic::HostKeptTransfer;
+            using spacelogic::RestoreBatchKey;
+            namespace wsm = wire::space_map;
+
+            auto make_ids = [](size_t n) {
+                std::vector<uint32_t> v;
+                v.reserve(n);
+                for (size_t i = 1; i <= n; i++)
+                    v.push_back((uint32_t)i);
+                return v;
+            };
+            auto encode_kept_wire = [](const HostKeptTransfer::OutBatch& ob) {
+                wsm::Kept m;
+                m.to = ob.to;
+                m.planets = ob.planets;
+                m.has_tag = ob.has_tag;
+                m.transfer_id = ob.transfer_id;
+                m.batch_index = ob.batch_index;
+                m.total_batches = ob.total_batches;
+                m.allow_legacy_250 = ob.allow_legacy_250;
+                net::Writer w;
+                m.write(w);
+                return w.data;
+            };
+            auto decode_kept_wire = [](const std::vector<uint8_t>& bytes, wsm::Kept& out) {
+                net::Reader r(bytes.data(), bytes.size());
+                return out.read(r) && r.left() == 0;
+            };
+            auto encode_done_wire = [](const std::vector<uint32_t>& failed, const RestoreBatchKey& key) {
+                wsm::KeptDone d;
+                d.failed = failed;
+                d.has_tag = key.tagged;
+                d.transfer_id = key.transfer_id;
+                d.batch_index = key.batch_index;
+                d.total_batches = key.total_batches;
+                net::Writer w;
+                d.write(w);
+                return w.data;
+            };
+            auto decode_done_wire = [](const std::vector<uint8_t>& bytes, wsm::KeptDone& out) {
+                net::Reader r(bytes.data(), bytes.size());
+                return out.read(r) && r.left() == 0;
+            };
+
+            // 1. Exact BUG-2124 scenario (checks/batches.cpp): 201 planets, 9.95s batch-0 finish + 10.01s host retry
+            //    + planet 201 wait + partial 200-ID roster + save/reload BEFORE 201 finishes -> 201 IDs preserved!
+            {
+                const std::string gkey = "s:0000000000002124";
+                const std::string slot = "game3/madas.spo";
+                const uint32_t ep = 1u;
+                std::vector<uint32_t> all201 = make_ids(201);
+
+                spacekept::KeptStore<std::vector<uint32_t>> hstore;
+                spacelogic::ColonyLayoutCache hcities;
+                HostKeptTransfer htx;
+                GuestRestoreState gst;
+                gst.sync_scope(ep, 1u, slot);
+
+                hstore.put(gkey, all201);
+                for (uint32_t p : all201) {
+                    wire::space_map::City c;
+                    c.name = "C" + std::to_string(p);
+                    CHECK(hcities.admit(gkey, p, spaceallies::put_cities_v2({c}, {}, true), false,
+                                        &hstore.find(gkey)->value, wsm::kBlobMax));
+                }
+
+                bool first = false;
+                auto& entry = hstore.bind(gkey, 1u, "Guest", true, &first);
+                CHECK(first && entry.value.size() == 201u);
+
+                HostKeptTransfer::OutBatch ob0;
+                CHECK(htx.begin_transfer(gkey, 1u, ep, slot, entry.value, true, 0.0, ob0) ==
+                      HostKeptTransfer::BeginOutcome::SentBatch);
+                hstore.begin(entry, 0.0);
+                CHECK(ob0.has_tag && ob0.transfer_id == 1u && ob0.batch_index == 0u && ob0.total_batches == 2u &&
+                      ob0.planets.size() == 200u);
+                auto w_b0 = encode_kept_wire(ob0);
+
+                // Guest receives batch 0 and finishes at t = 9.95 s (reply enters flight, not yet delivered)
+                wsm::Kept gm0;
+                CHECK(decode_kept_wire(w_b0, gm0) && gm0.has_tag && gm0.transfer_id == 1u && gm0.batch_index == 0u);
+                RestoreBatchKey gk0{gm0.has_tag, gm0.transfer_id, gm0.batch_index, gm0.total_batches};
+                GuestRestoreState::CompletedReply rep0;
+                CHECK(gst.on_kept_request(gk0, gm0.planets, 0.05, 2.5, rep0) ==
+                      GuestRestoreState::AcceptResult::Started);
+                std::map<uint32_t, int> guest_effects;
+                uint32_t wait_pid = 201u;
+                CHECK(gst.step(
+                    [&](uint32_t p, const std::set<uint32_t>&) -> std::string {
+                        if (p == wait_pid)
+                            return "wait";
+                        guest_effects[p]++;
+                        return "";
+                    },
+                    [](uint32_t) { return std::string(); }, [](uint32_t) {}, [](uint32_t, const std::string&) {},
+                    rep0));
+                CHECK(rep0.failed.empty() && rep0.key.tagged && rep0.key.transfer_id == 1u && rep0.key.batch_index == 0u);
+                auto w_done0_first = encode_done_wire(rep0.failed, rep0.key);
+
+                // At t = 10.01 s host retries batch 0 -> ONLY sent_at & retries change (same tid, batch_index, roster!)
+                std::vector<HostKeptTransfer::OutBatch> resent;
+                htx.tick_retries(
+                    10.01, [](uint8_t) { return true; },
+                    [&](const std::string&, const HostKeptTransfer::OutBatch& p) { resent.push_back(p); },
+                    [](const std::string&, const HostKeptTransfer::Active&) { CHECK(false); });
+                CHECK(resent.size() == 1u && resent[0].transfer_id == 1u && resent[0].batch_index == 0u &&
+                      resent[0].total_batches == 2u && resent[0].planets == ob0.planets);
+                CHECK(htx.find(gkey)->retries == 1u && htx.find(gkey)->sent_at == 10.01);
+                auto w_b0_retry = encode_kept_wire(resent[0]);
+
+                // t = 10.02 s: first batch-0 reply reaches host -> host advances and sends batch 1 ({201}, batch=1/2)
+                wsm::KeptDone hd0;
+                CHECK(decode_done_wire(w_done0_first, hd0) && hd0.has_tag && hd0.batch_index == 0u);
+                std::string out_key;
+                HostKeptTransfer::OutBatch ob1;
+                std::vector<uint32_t> final_roster;
+                CHECK(htx.on_kept_done(1u, ep, slot, hd0.has_tag, hd0.transfer_id, hd0.batch_index, hd0.total_batches,
+                                       hd0.failed, 10.02, out_key, ob1, final_roster) ==
+                      HostKeptTransfer::DoneOutcome::SentNextBatch);
+                CHECK(out_key == gkey && ob1.has_tag && ob1.transfer_id == 1u && ob1.batch_index == 1u &&
+                      ob1.total_batches == 2u && ob1.planets == std::vector<uint32_t>{201u});
+                auto w_b1 = encode_kept_wire(ob1);
+
+                // t = 10.03 s: retried batch-0 reaches guest -> returns cached reply for batch 0 (0 replays!)
+                wsm::Kept gm0_dup;
+                CHECK(decode_kept_wire(w_b0_retry, gm0_dup));
+                GuestRestoreState::CompletedReply cached0;
+                CHECK(gst.on_kept_request({gm0_dup.has_tag, gm0_dup.transfer_id, gm0_dup.batch_index,
+                                           gm0_dup.total_batches},
+                                          gm0_dup.planets, 10.03, 2.5, cached0) ==
+                      GuestRestoreState::AcceptResult::ReturnCachedReply);
+                CHECK(cached0.key.tagged && cached0.key.transfer_id == 1u && cached0.key.batch_index == 0u);
+                auto w_done0_dup = encode_done_wire(cached0.failed, cached0.key);
+
+                // t = 10.04 s: batch 1 ({201}) reaches guest -> planet 201 waits
+                wsm::Kept gm1;
+                CHECK(decode_kept_wire(w_b1, gm1));
+                GuestRestoreState::CompletedReply rep1;
+                CHECK(gst.on_kept_request({gm1.has_tag, gm1.transfer_id, gm1.batch_index, gm1.total_batches},
+                                          gm1.planets, 10.04, 2.5, rep1) == GuestRestoreState::AcceptResult::Started);
+                CHECK(!gst.step(
+                    [&](uint32_t p, const std::set<uint32_t>&) -> std::string {
+                        if (p == wait_pid)
+                            return "wait";
+                        guest_effects[p]++;
+                        return "";
+                    },
+                    [](uint32_t) { return std::string(); }, [](uint32_t) {}, [](uint32_t, const std::string&) {},
+                    rep1));
+                CHECK(gst.task.active && gst.task.waiting == std::vector<uint32_t>{201u});
+
+                // t = 10.05 s: duplicate batch-0 reply reaches host -> REJECTED! (BUG-2124 fixed!)
+                wsm::KeptDone hd0_dup;
+                CHECK(decode_done_wire(w_done0_dup, hd0_dup));
+                CHECK(htx.on_kept_done(1u, ep, slot, hd0_dup.has_tag, hd0_dup.transfer_id, hd0_dup.batch_index,
+                                       hd0_dup.total_batches, hd0_dup.failed, 10.05, out_key, ob1, final_roster) ==
+                      HostKeptTransfer::DoneOutcome::Ignored);
+                CHECK(htx.is_protected(gkey) && entry.restoring);
+
+                // t = 10.10 s: partial 200-ID guest roster arrives -> blocked by protection, 201 IDs intact!
+                CHECK(!hstore.keep(entry, make_ids(200)));
+                CHECK(entry.value.size() == 201u);
+
+                // t = 10.20 s: host saves and reloads BEFORE planet 201 finishes -> 201 IDs & 201 layouts persisted!
+                auto encode_cols = [](const std::vector<uint32_t>& v) {
+                    pstore::Out o;
+                    for (uint32_t p : v)
+                        o.u32(p);
+                    return o.d;
+                };
+                pstore::Store disk_store;
+                disk_store.reset(slot);
+                CHECK(spacelogic::stage_commit_space_colonies(disk_store, hstore, hcities, encode_cols, 100,
+                                                              pstore::kMaxRecordBytes)
+                          .ok());
+                pstore::Store reloaded;
+                CHECK(reloaded.parse(disk_store.text(), slot) == pstore::Parsed::Ok);
+                CHECK(reloaded.get(gkey, "space.colonies")->data.size() / 4 == 201u);
+                std::map<uint32_t, std::vector<uint8_t>> reloaded_cities;
+                for (size_t pi = 0; pi < spacelogic::kCityStoreMaxParts; pi++)
+                    if (const pstore::Record* cr = reloaded.get(gkey, spacelogic::city_record_name(pi)); cr && cr->ver == 1)
+                        spacelogic::unpack_city_record(cr->data, wsm::kBlobMax, reloaded_cities);
+                CHECK(reloaded_cities.size() == 201u && reloaded_cities.count(201u) == 1u);
+
+                // t = 11.00 s: planet 201 finishes wait -> tagged batch-1 reply confirms completion with 201 IDs!
+                wait_pid = 0u;
+                CHECK(gst.step(
+                    [&](uint32_t p, const std::set<uint32_t>&) -> std::string {
+                        guest_effects[p]++;
+                        return "";
+                    },
+                    [](uint32_t) { return std::string(); }, [](uint32_t) {}, [](uint32_t, const std::string&) {},
+                    rep1));
+                auto w_done1 = encode_done_wire(rep1.failed, rep1.key);
+                wsm::KeptDone hd1;
+                CHECK(decode_done_wire(w_done1, hd1));
+                CHECK(htx.on_kept_done(1u, ep, slot, hd1.has_tag, hd1.transfer_id, hd1.batch_index, hd1.total_batches,
+                                       hd1.failed, 11.00, out_key, ob1, final_roster) ==
+                      HostKeptTransfer::DoneOutcome::Completed);
+                CHECK(final_roster == all201 && !htx.is_protected(gkey));
+                CHECK(hstore.done(1u, 0, false) == &entry);
+                entry.value = final_roster;
+                CHECK(guest_effects.size() == 201u);
+                for (uint32_t p : all201)
+                    CHECK(guest_effects[p] == 1);
+            }
+
+            // 2. Host correlation validation, failure filtering, scope checks, disconnect, and timeout retention
+            {
+                const std::string gkey = "s:0000000000002125";
+                const std::string slot_a = "game3/a.spo";
+                const std::string slot_b = "game4/b.spo";
+                HostKeptTransfer htx;
+                HostKeptTransfer::OutBatch pkt, next_pkt;
+                std::string ok_key;
+                std::vector<uint32_t> fin;
+                auto ids202 = make_ids(202);
+
+                // First-save slot binding ("" -> slot_a in same epoch/session) accepted; real slot switch rejected!
+                CHECK(htx.begin_transfer(gkey, 2u, 5u, "", ids202, true, 0.0, pkt) ==
+                      HostKeptTransfer::BeginOutcome::SentBatch);
+                const uint32_t tid = pkt.transfer_id;
+                // Wrong peer, wrong epoch, wrong tid, wrong batch_index, wrong total_batches, untagged -> Ignored
+                CHECK(htx.on_kept_done(3u, 5u, slot_a, true, tid, 0, 2, {}, 1.0, ok_key, next_pkt, fin) ==
+                      HostKeptTransfer::DoneOutcome::Ignored);
+                CHECK(htx.on_kept_done(2u, 6u, slot_a, true, tid, 0, 2, {}, 1.0, ok_key, next_pkt, fin) ==
+                      HostKeptTransfer::DoneOutcome::Ignored);
+                CHECK(htx.on_kept_done(2u, 5u, slot_a, true, tid + 99, 0, 2, {}, 1.0, ok_key, next_pkt, fin) ==
+                      HostKeptTransfer::DoneOutcome::Ignored);
+                CHECK(htx.on_kept_done(2u, 5u, slot_a, true, tid, 1, 2, {}, 1.0, ok_key, next_pkt, fin) ==
+                      HostKeptTransfer::DoneOutcome::Ignored);
+                CHECK(htx.on_kept_done(2u, 5u, slot_a, true, tid, 0, 3, {}, 1.0, ok_key, next_pkt, fin) ==
+                      HostKeptTransfer::DoneOutcome::Ignored);
+                CHECK(htx.on_kept_done(2u, 5u, slot_a, false, 0, 0, 0, {}, 1.0, ok_key, next_pkt, fin) ==
+                      HostKeptTransfer::DoneOutcome::Ignored);
+                // Out-of-batch planet ID (201 is in batch 1, not batch 0) and duplicate failed ID -> Ignored!
+                CHECK(htx.on_kept_done(2u, 5u, slot_a, true, tid, 0, 2, {201u}, 1.0, ok_key, next_pkt, fin) ==
+                      HostKeptTransfer::DoneOutcome::Ignored);
+                CHECK(htx.on_kept_done(2u, 5u, slot_a, true, tid, 0, 2, {10u, 10u}, 1.0, ok_key, next_pkt, fin) ==
+                      HostKeptTransfer::DoneOutcome::Ignored);
+                // Valid batch 0 reply with {10, 20} failed binds slot "" -> slot_a and advances to batch 1
+                CHECK(htx.on_kept_done(2u, 5u, slot_a, true, tid, 0, 2, {10u, 20u}, 1.0, ok_key, next_pkt, fin) ==
+                      HostKeptTransfer::DoneOutcome::SentNextBatch);
+                CHECK(next_pkt.batch_index == 1 && next_pkt.planets == std::vector<uint32_t>({201u, 202u}));
+                // Now slot_a is bound: slot_b or empty slot MUST be rejected!
+                CHECK(htx.on_kept_done(2u, 5u, slot_b, true, tid, 1, 2, {}, 2.0, ok_key, next_pkt, fin) ==
+                      HostKeptTransfer::DoneOutcome::Ignored);
+                CHECK(htx.on_kept_done(2u, 5u, "", true, tid, 1, 2, {}, 2.0, ok_key, next_pkt, fin) ==
+                      HostKeptTransfer::DoneOutcome::Ignored);
+                // Valid batch 1 reply with {202} failed -> Completed with 199 IDs (drops strictly 10, 20, 202)
+                CHECK(htx.on_kept_done(2u, 5u, slot_a, true, tid, 1, 2, {202u}, 2.0, ok_key, next_pkt, fin) ==
+                      HostKeptTransfer::DoneOutcome::Completed);
+                CHECK(fin.size() == 199u && std::find(fin.begin(), fin.end(), 10u) == fin.end() &&
+                      std::find(fin.begin(), fin.end(), 20u) == fin.end() &&
+                      std::find(fin.begin(), fin.end(), 201u) != fin.end() &&
+                      std::find(fin.begin(), fin.end(), 202u) == fin.end());
+
+                // Timeout after kMaxRetries retains full roster protection
+                CHECK(htx.begin_transfer(gkey, 2u, 5u, slot_a, ids202, true, 0.0, pkt) ==
+                      HostKeptTransfer::BeginOutcome::SentBatch);
+                int resend_cnt = 0, timeout_cnt = 0;
+                double t = 0.0;
+                for (int i = 0; i <= (int)HostKeptTransfer::kMaxRetries + 2; i++) {
+                    t += HostKeptTransfer::kRetryInterval + 0.1;
+                    htx.tick_retries(
+                        t, [](uint8_t) { return true; },
+                        [&](const std::string&, const HostKeptTransfer::OutBatch&) { resend_cnt++; },
+                        [&](const std::string&, const HostKeptTransfer::Active& a) {
+                            timeout_cnt++;
+                            CHECK(a.immutable_roster.size() == 202u);
+                        });
+                }
+                CHECK(resend_cnt == (int)HostKeptTransfer::kMaxRetries && timeout_cnt == 1);
+                CHECK(htx.is_protected(gkey)); // still protected after timeout!
+                // Late reply after timeout is ignored
+                CHECK(htx.on_kept_done(2u, 5u, slot_a, true, pkt.transfer_id, 0, 2, {}, t + 1.0, ok_key, next_pkt,
+                                       fin) == HostKeptTransfer::DoneOutcome::Ignored);
+
+                // Disconnect during retry cancels transfer cleanly; late reply ignored; rejoin gets fresh transfer_id
+                CHECK(htx.begin_transfer(gkey, 2u, 5u, slot_a, ids202, true, 100.0, pkt) ==
+                      HostKeptTransfer::BeginOutcome::SentBatch);
+                uint32_t old_tid = pkt.transfer_id;
+                htx.tick_retries(
+                    111.0, [](uint8_t) { return false; },
+                    [](const std::string&, const HostKeptTransfer::OutBatch&) { CHECK(false); },
+                    [](const std::string&, const HostKeptTransfer::Active&) { CHECK(false); });
+                CHECK(!htx.is_protected(gkey) && htx.find(gkey) == nullptr);
+                CHECK(htx.on_kept_done(2u, 5u, slot_a, true, old_tid, 0, 2, {}, 112.0, ok_key, next_pkt, fin) ==
+                      HostKeptTransfer::DoneOutcome::Ignored);
+                CHECK(htx.begin_transfer(gkey, 2u, 5u, slot_a, ids202, true, 120.0, pkt) ==
+                      HostKeptTransfer::BeginOutcome::SentBatch);
+                CHECK(pkt.transfer_id != old_tid);
+            }
+
+            // 3. Mixed-version compatibility matrix (BUG-2126, checks/mixed.cpp):
+            //    Model actual 0.8.13 guest (epoch-wide short-circuit on 2nd K_KEPT, legacy get_u32s8 <=255),
+            //    actual 0.8.14 guest (per-planet done set, untagged), and space 1.14 guest across 200/201/249/250/251.
+            {
+                struct SimGuest0813 {
+                    uint32_t done_epoch = 0;
+                    std::set<uint32_t> restored;
+                    std::vector<uint8_t> on_kept(uint32_t ep, const std::vector<uint8_t>& wire_bytes,
+                                                 const std::set<uint32_t>& fail_set = {})
+                    {
+                        // Real 0.8.13 decoder: u8 to, u8 n, n x u32 planets (no tag awareness)
+                        net::Reader r(wire_bytes.data(), wire_bytes.size());
+                        (void)r.u8();
+                        std::vector<uint32_t> planets;
+                        CHECK(wire::get_u32s8(r, planets) && r.left() == 0);
+                        std::vector<uint32_t> failed;
+                        if (done_epoch != ep) {
+                            done_epoch = ep;
+                            for (uint32_t p : planets) {
+                                if (fail_set.count(p))
+                                    failed.push_back(p);
+                                else
+                                    restored.insert(p);
+                            }
+                        }
+                        net::Writer w;
+                        wire::put_u32s8(w, failed);
+                        return w.data;
+                    }
+                };
+
+                struct SimGuest0814 {
+                    uint32_t done_epoch = 0;
+                    std::set<uint32_t> done_in_epoch;
+                    std::set<uint32_t> restored;
+                    std::vector<uint8_t> on_kept(uint32_t ep, const std::vector<uint8_t>& wire_bytes)
+                    {
+                        net::Reader r(wire_bytes.data(), wire_bytes.size());
+                        (void)r.u8();
+                        std::vector<uint32_t> planets;
+                        CHECK(wire::get_u32s8(r, planets) && r.left() == 0);
+                        if (done_epoch != ep) {
+                            done_epoch = ep;
+                            done_in_epoch.clear();
+                        }
+                        if (spacelogic::kept_batch_has_unrestored(planets, done_in_epoch)) {
+                            for (uint32_t p : planets) {
+                                restored.insert(p);
+                                done_in_epoch.insert(p);
+                            }
+                        }
+                        net::Writer w;
+                        wire::put_u32s8(w, {});
+                        return w.data;
+                    }
+                };
+
+                const std::string gkey = "s:0000000000002126";
+                const std::string slot = "game3/mix.spo";
+
+                // 3a. New Host (1.14) <-> 0.8.13 Guest (1.13) AND 0.8.14 Guest (1.13) for 200, 201, 249, 250, 251
+                for (size_t n : std::vector<size_t>{200, 201, 249, 250, 251}) {
+                    auto roster = make_ids(n);
+                    for (int old_ver : {13, 14}) {
+                        spacekept::KeptStore<std::vector<uint32_t>> hs;
+                        HostKeptTransfer htx;
+                        hs.put(gkey, roster);
+                        auto& ent = hs.bind(gkey, 1u, "OldGuest", true);
+                        HostKeptTransfer::OutBatch pkt;
+                        auto bo = htx.begin_transfer(gkey, 1u, 1u, slot, ent.value, false, 0.0, pkt);
+                        if (n <= 250) {
+                            CHECK(bo == HostKeptTransfer::BeginOutcome::SentBatch && !pkt.has_tag &&
+                                  pkt.planets.size() == n);
+                            hs.begin(ent, 0.0);
+                            auto wb = encode_kept_wire(pkt);
+                            CHECK(wb.size() == 2 + n * 4 && wb.size() + 2 <= 1163u); // fits Connection::kMaxSingle!
+                            std::vector<uint8_t> done_wire;
+                            if (old_ver == 13) {
+                                SimGuest0813 g13;
+                                done_wire = g13.on_kept(1u, wb);
+                                CHECK(g13.restored.size() == n);
+                            } else {
+                                SimGuest0814 g14;
+                                done_wire = g14.on_kept(1u, wb);
+                                CHECK(g14.restored.size() == n);
+                            }
+                            wsm::KeptDone kd;
+                            CHECK(decode_done_wire(done_wire, kd) && !kd.has_tag && kd.failed.empty());
+                            std::string ok_key;
+                            HostKeptTransfer::OutBatch next_pkt;
+                            std::vector<uint32_t> fin;
+                            CHECK(htx.on_kept_done(1u, 1u, slot, kd.has_tag, kd.transfer_id, kd.batch_index,
+                                                   kd.total_batches, kd.failed, 1.0, ok_key, next_pkt, fin) ==
+                                  HostKeptTransfer::DoneOutcome::Completed);
+                            CHECK(fin.size() == n && !htx.is_protected(gkey));
+                        } else {
+                            // n == 251: unsafe to split for <= 1.13 peer -> BlockedOldPeer protects full 251 roster!
+                            CHECK(bo == HostKeptTransfer::BeginOutcome::BlockedOldPeer);
+                            hs.begin(ent, 0.0);
+                            CHECK(htx.is_protected(gkey) && ent.restoring);
+                            CHECK(!hs.keep(ent, make_ids(200))); // shorter guest roster cannot truncate host!
+                            CHECK(ent.value.size() == 251u);
+                        }
+                    }
+                }
+
+                // 3b. 250-ID full failure reply from 0.8.13 guest fits Connection::kMaxSingle (1003 <= 1163 B)
+                {
+                    auto roster250 = make_ids(250);
+                    HostKeptTransfer htx;
+                    HostKeptTransfer::OutBatch pkt;
+                    CHECK(htx.begin_transfer(gkey, 1u, 1u, slot, roster250, false, 0.0, pkt) ==
+                          HostKeptTransfer::BeginOutcome::SentBatch);
+                    SimGuest0813 g13;
+                    std::set<uint32_t> all_fail(roster250.begin(), roster250.end());
+                    auto done_wire = g13.on_kept(1u, encode_kept_wire(pkt), all_fail);
+                    CHECK(done_wire.size() == 1 + 250 * 4 && done_wire.size() + 2 <= 1163u);
+                    wsm::KeptDone kd;
+                    CHECK(decode_done_wire(done_wire, kd) && kd.failed.size() == 250u);
+                    std::string ok_key;
+                    HostKeptTransfer::OutBatch next_pkt;
+                    std::vector<uint32_t> fin;
+                    CHECK(htx.on_kept_done(1u, 1u, slot, kd.has_tag, kd.transfer_id, kd.batch_index, kd.total_batches,
+                                           kd.failed, 1.0, ok_key, next_pkt, fin) ==
+                          HostKeptTransfer::DoneOutcome::Completed);
+                    CHECK(fin.empty());
+                }
+
+                // 3c. Simultaneous mixed session on New Host: peer 1 (0.8.13, 249), peer 2 (1.14, 251), peer 3 (0.8.13, 251)
+                {
+                    HostKeptTransfer htx;
+                    HostKeptTransfer::OutBatch p1, p2, p3, next_p2;
+                    std::string ok_key;
+                    std::vector<uint32_t> fin1, fin2;
+                    CHECK(htx.begin_transfer("s:peer1", 1u, 7u, slot, make_ids(249), false, 0.0, p1) ==
+                          HostKeptTransfer::BeginOutcome::SentBatch);
+                    CHECK(htx.begin_transfer("s:peer2", 2u, 7u, slot, make_ids(251), true, 0.0, p2) ==
+                          HostKeptTransfer::BeginOutcome::SentBatch);
+                    CHECK(htx.begin_transfer("s:peer3", 3u, 7u, slot, make_ids(251), false, 0.0, p3) ==
+                          HostKeptTransfer::BeginOutcome::BlockedOldPeer);
+                    CHECK(!p1.has_tag && p1.planets.size() == 249u);
+                    CHECK(p2.has_tag && p2.planets.size() == 200u && p2.total_batches == 2u);
+                    CHECK(htx.is_protected("s:peer3"));
+
+                    // Peer 1 (0.8.13) finishes in 1 shot; Peer 2 (1.14) finishes in 2 tagged batches; Peer 3 stays protected
+                    SimGuest0813 g1;
+                    wsm::KeptDone d1;
+                    CHECK(decode_done_wire(g1.on_kept(7u, encode_kept_wire(p1)), d1));
+                    CHECK(htx.on_kept_done(1u, 7u, slot, d1.has_tag, d1.transfer_id, d1.batch_index, d1.total_batches,
+                                           d1.failed, 1.0, ok_key, next_p2, fin1) ==
+                          HostKeptTransfer::DoneOutcome::Completed);
+                    CHECK(ok_key == "s:peer1" && fin1.size() == 249u);
+
+                    CHECK(htx.on_kept_done(2u, 7u, slot, true, p2.transfer_id, 0, 2, {}, 1.0, ok_key, next_p2, fin2) ==
+                          HostKeptTransfer::DoneOutcome::SentNextBatch);
+                    CHECK(next_p2.planets.size() == 51u && next_p2.batch_index == 1u);
+                    CHECK(htx.on_kept_done(2u, 7u, slot, true, p2.transfer_id, 1, 2, {}, 2.0, ok_key, next_p2, fin2) ==
+                          HostKeptTransfer::DoneOutcome::Completed);
+                    CHECK(ok_key == "s:peer2" && fin2.size() == 251u);
+                    CHECK(htx.is_protected("s:peer3"));
+                }
+
+                // 3d. Old 0.8.14 Host (untagged 200-ID batches) & Old 0.8.13 Host (200-ID single) <-> New Guest (1.14)
+                for (size_t n : std::vector<size_t>{200, 201, 249, 250}) {
+                    GuestRestoreState ng;
+                    ng.sync_scope(9u, 1u, slot);
+                    auto full = make_ids(n);
+                    std::map<uint32_t, int> effects;
+                    for (size_t off = 0; off < full.size(); off += spacelogic::kKeptBatchMax) {
+                        auto slice = spacelogic::kept_batch_slice(full, off);
+                        wsm::Kept legacy_msg;
+                        legacy_msg.to = 1u;
+                        legacy_msg.planets = slice;
+                        net::Writer w;
+                        legacy_msg.write(w);
+                        wsm::Kept decoded;
+                        CHECK(decode_kept_wire(w.data, decoded) && !decoded.has_tag);
+
+                        GuestRestoreState::CompletedReply rep;
+                        CHECK(ng.on_kept_request({}, decoded.planets, 1.0 + (double)off, 2.5, rep) ==
+                              GuestRestoreState::AcceptResult::Started);
+                        CHECK(ng.step(
+                            [&](uint32_t p, const std::set<uint32_t>&) -> std::string {
+                                effects[p]++;
+                                return "";
+                            },
+                            [](uint32_t) { return std::string(); }, [](uint32_t) {},
+                            [](uint32_t, const std::string&) {}, rep));
+                        CHECK(!rep.key.tagged && rep.failed.empty());
+
+                        // Exact replay from old host returns cached untagged reply with 0 replays!
+                        GuestRestoreState::CompletedReply dup_rep;
+                        CHECK(ng.on_kept_request({}, decoded.planets, 2.0 + (double)off, 2.5, dup_rep) ==
+                              GuestRestoreState::AcceptResult::ReturnCachedReply);
+                        CHECK(!dup_rep.key.tagged && dup_rep.failed.empty());
+                    }
+                    CHECK(effects.size() == n);
+                    for (uint32_t p : full)
+                        CHECK(effects[p] == 1);
+                }
+            }
         }
     }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);

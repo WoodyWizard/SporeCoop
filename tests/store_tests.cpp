@@ -2,6 +2,7 @@
 // the kept stores reading it (space_kept.h restore / rekey), the rejoin token's 30 days (rejoin_kept.h, BUG-1150).
 // make test (built with AddressSanitizer).
 #include <cstdio>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -667,6 +668,497 @@ static void test_rejoin_transient_read()
     }
 }
 
+// BUG-2127 (B1): bind per-player store to verified full normalized slot before import/save
+static void test_slot_binding_bug2127()
+{
+    printf("slot binding before import (BUG-2127)\n");
+    using namespace pstore;
+
+    // Fast normalized slot helper and string_view world_of_game_key
+    CHECK(is_normalized_slot("game3/example.spo"));
+    CHECK(!is_normalized_slot("Game3/example.spo") && !is_normalized_slot("game3\\example.spo"));
+    CHECK(!is_normalized_slot("example.spo") && !is_normalized_slot("game3/../example.spo") && !is_normalized_slot(""));
+    CHECK(world_of_game_key("game3/example.spo") == "game3/example.spo");
+    CHECK(world_of_game_key("C:\\Spore\\Games\\Game4\\Example.spo") == "game4/example.spo");
+
+    struct FakeDisk {
+        std::map<std::string, std::string> files;
+        std::set<std::string> unreadable;
+        int read_calls = 0;
+        int write_calls = 0;
+        int bad_moves = 0;
+
+        Got read(const std::string& w, std::string& out)
+        {
+            read_calls++;
+            out.clear();
+            if (unreadable.count(w))
+                return Got::Unreadable;
+            auto it = files.find(w);
+            if (it == files.end())
+                return Got::Missing;
+            out = it->second;
+            return Got::Text;
+        }
+        void write(const std::string& w, const std::string& text)
+        {
+            files[w] = text;
+            write_calls++;
+        }
+    };
+
+    struct U32Backend {
+        const char* feature = "space.colonies";
+        uint16_t ver = 1;
+        uint32_t serial = 0;
+        uint32_t read = 0, skipped = 0, written = 0;
+        std::string world;
+        uint32_t epoch = 0;
+        std::vector<uint8_t> encode(const std::vector<uint32_t>& v) const
+        {
+            Out o;
+            for (uint32_t p : v)
+                o.u32(p);
+            return o.d;
+        }
+        bool decode(const std::vector<uint8_t>& d, std::vector<uint32_t>& v) const
+        {
+            if (d.size() % 4)
+                return false;
+            In in(d);
+            v.clear();
+            while (in.ok && in.p < d.size())
+                v.push_back(in.u32());
+            return in.end();
+        }
+    };
+
+    const std::string key = stable_key(77, "t:guest1");
+    const std::string slot_a = "game3/example.spo";
+    const std::string slot_b = "game4/example.spo";
+
+    auto seed_slot = [&](FakeDisk& disk, const std::string& slot, uint32_t planet) {
+        Store s;
+        s.reset(slot);
+        Out o;
+        o.u32(planet);
+        s.put(key, "Guest", "space.colonies", 1, o.d, 100);
+        disk.files[slot] = s.text();
+    };
+    auto read_planet = [&](const FakeDisk& disk, const std::string& slot) -> uint32_t {
+        auto it = disk.files.find(slot);
+        if (it == disk.files.end())
+            return 0;
+        Store s;
+        if (s.parse(it->second, slot) != Parsed::Ok)
+            return 0;
+        const Record* r = s.get(key, "space.colonies");
+        if (!r || r->data.size() != 4)
+            return 0;
+        In in(r->data);
+        return in.u32();
+    };
+
+    // 1. A/111 vs B/222 at 0.2 s AND 1.2 s, same planet name "example.spo", no menu observed
+    for (double delay : {0.2, 1.2}) {
+        FakeDisk disk;
+        seed_slot(disk, slot_a, 111u);
+        seed_slot(disk, slot_b, 222u);
+
+        StoreHost host;
+        spacekept::KeptStore<std::vector<uint32_t>> kept;
+        U32Backend backend;
+
+        auto do_tick = [&](const std::string& resolved, const std::string& pname, uint32_t ep, double t) {
+            auto act = host.tick(
+                resolved, pname, false, false, t, true,
+                [&](const std::string& w, std::string& txt) { return disk.read(w, txt); },
+                [](const std::string&) {}, [](const std::string&) {},
+                [&](const std::string&, Parsed) { disk.bad_moves++; },
+                [](const std::string&, bool, Parsed) {});
+            bool emptied = kept.world(ep);
+            auto out = spacekept::disk_sync_from(backend, kept, host.open ? &host.cur : nullptr, host.serial, emptied,
+                                                 true, ep);
+            return std::make_pair(act, out);
+        };
+        auto do_save = [&](const std::string& resolved, const std::string& pname, uint32_t ep, double t) {
+            return host.after_save(
+                resolved, pname, false, false, t, true,
+                [&](const std::string& w, std::string& txt) { return disk.read(w, txt); },
+                [](const std::string&) {}, [](const std::string&) {},
+                [&](const std::string&, Parsed) { disk.bad_moves++; },
+                [](const std::string&, bool, Parsed) {},
+                [&]() {
+                    bool emptied = kept.world(ep);
+                    spacekept::disk_sync_from(backend, kept, host.open ? &host.cur : nullptr, host.serial, emptied, true,
+                                              ep);
+                },
+                [&]() {
+                    spacekept::disk_save_to(backend, kept, host.cur, host.open ? &host.cur : nullptr, host.serial, 200,
+                                            true);
+                },
+                [&]() {
+                    std::string enc;
+                    if (host.prepare_write(false, disk.files.count(host.cur.world) != 0, 200, enc) ==
+                        StoreHost::WritePrep::Ready) {
+                        host.supersede_pending(host.cur.world);
+                        disk.write(host.cur.world, enc);
+                        host.writes++;
+                    }
+                    return true;
+                });
+        };
+
+        // Open slot A at t=10.0
+        auto [a0, o0] = do_tick("C:\\Spore\\Games\\Game3\\Example.spo", "example.spo", 1u, 10.0);
+        CHECK(a0 == StoreHost::TickAction::Opened && o0 == spacekept::SyncOutcome::ReloadedNewEpoch);
+        CHECK(host.cur.world == slot_a && kept.find(key) && kept.find(key)->value == std::vector<uint32_t>{111u});
+
+        // Steady-state fast path on slot A (0 disk reads!)
+        int reads_before_fast = disk.read_calls;
+        auto [af, of] = do_tick(slot_a, "example.spo", 1u, 10.1);
+        CHECK(af == StoreHost::TickAction::FastUnchanged && of == spacekept::SyncOutcome::Skipped);
+        CHECK(disk.read_calls == reads_before_fast);
+
+        // Rapid switch to slot B at 10.0 + delay with SAME planet name and NO menu!
+        auto [a1, o1] = do_tick(slot_b, "example.spo", 2u, 10.0 + delay);
+        CHECK(a1 == StoreHost::TickAction::Opened && o1 == spacekept::SyncOutcome::ReloadedNewEpoch);
+        CHECK(host.cur.world == slot_b && backend.world == slot_b);
+        CHECK(kept.find(key) && kept.find(key)->value == std::vector<uint32_t>{222u});
+
+        // Two saves on slot B + independent reloads of both slot A and slot B
+        CHECK(do_save(slot_b, "example.spo", 2u, 12.5));
+        CHECK(do_save(slot_b, "example.spo", 2u, 13.0));
+        CHECK(read_planet(disk, slot_b) == 222u && read_planet(disk, slot_a) == 111u);
+
+        // Reload slot A and save twice -> still 111, slot B still 222
+        auto [a2, o2] = do_tick(slot_a, "example.spo", 3u, 14.0);
+        CHECK(a2 == StoreHost::TickAction::Opened && kept.find(key)->value == std::vector<uint32_t>{111u});
+        CHECK(do_save(slot_a, "example.spo", 3u, 14.5));
+        CHECK(do_save(slot_a, "example.spo", 3u, 15.0));
+        CHECK(read_planet(disk, slot_a) == 111u && read_planet(disk, slot_b) == 222u);
+    }
+
+    // 2. Real slot switch WITHOUT epoch advance (reused anchor, emptied == false): SwitchedSlot clears old 111!
+    {
+        FakeDisk disk;
+        seed_slot(disk, slot_a, 111u);
+        seed_slot(disk, slot_b, 222u);
+        StoreHost host;
+        spacekept::KeptStore<std::vector<uint32_t>> kept;
+        U32Backend backend;
+        host.tick(slot_a, "example.spo", false, false, 1.0, true,
+                  [&](const std::string& w, std::string& txt) { return disk.read(w, txt); },
+                  [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, Parsed) {},
+                  [](const std::string&, bool, Parsed) {});
+        kept.world(1u);
+        CHECK(spacekept::disk_sync_from(backend, kept, &host.cur, host.serial, true, true, 1u) ==
+              spacekept::SyncOutcome::ReloadedNewEpoch);
+        CHECK(kept.find(key)->value == std::vector<uint32_t>{111u});
+
+        // Switch to slot B at t=1.2 with SAME epoch (emptied == false!)
+        host.tick(slot_b, "example.spo", false, false, 1.2, true,
+                  [&](const std::string& w, std::string& txt) { return disk.read(w, txt); },
+                  [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, Parsed) {},
+                  [](const std::string&, bool, Parsed) {});
+        auto out = spacekept::disk_sync_from(backend, kept, &host.cur, host.serial, false, true, 1u);
+        CHECK(out == spacekept::SyncOutcome::SwitchedSlot);
+        CHECK(backend.world == slot_b && kept.find(key)->value == std::vector<uint32_t>{222u});
+    }
+
+    // 3. BUG-2111: same slot, new epoch, unchanged open serial -> re-imports cleanly and survives two saves
+    {
+        FakeDisk disk;
+        seed_slot(disk, slot_a, 111u);
+        StoreHost host;
+        spacekept::KeptStore<std::vector<uint32_t>> kept;
+        U32Backend backend;
+        host.tick(slot_a, "example.spo", false, false, 1.0, true,
+                  [&](const std::string& w, std::string& txt) { return disk.read(w, txt); },
+                  [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, Parsed) {},
+                  [](const std::string&, bool, Parsed) {});
+        uint32_t ser = host.serial;
+        kept.world(1u);
+        spacekept::disk_sync_from(backend, kept, &host.cur, host.serial, true, true, 1u);
+        CHECK(kept.find(key)->value == std::vector<uint32_t>{111u});
+
+        // Reload same slot: store stays open with UNCHANGED serial, world_epoch moves 1 -> 2
+        CHECK(host.tick(slot_a, "example.spo", false, false, 1.2, true,
+                        [&](const std::string& w, std::string& txt) { return disk.read(w, txt); },
+                        [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, Parsed) {},
+                        [](const std::string&, bool, Parsed) {}) == StoreHost::TickAction::FastUnchanged);
+        CHECK(host.serial == ser);
+        bool emptied = kept.world(2u);
+        CHECK(emptied && kept.entries().empty());
+        auto out = spacekept::disk_sync_from(backend, kept, &host.cur, host.serial, emptied, true, 2u);
+        CHECK(out == spacekept::SyncOutcome::ReloadedNewEpoch && kept.find(key)->value == std::vector<uint32_t>{111u});
+        CHECK(spacekept::disk_save_to(backend, kept, host.cur, &host.cur, host.serial, 300, true));
+        CHECK(spacekept::disk_save_to(backend, kept, host.cur, &host.cur, host.serial, 301, true));
+        std::string enc;
+        CHECK(host.prepare_write(false, true, 301, enc) == StoreHost::WritePrep::Ready);
+        disk.write(slot_a, enc);
+        CHECK(read_planet(disk, slot_a) == 111u);
+    }
+
+    // 4. First binding of unresolved snapshot (no path yet -> after_save) + same-slot reopen preserving session data
+    {
+        FakeDisk disk;
+        StoreHost host;
+        spacekept::KeptStore<std::vector<uint32_t>> kept;
+        U32Backend backend;
+        kept.world(1u);
+        // No path yet (snapshot.spo): store stays closed, writes/imports held
+        CHECK(host.tick("", "snapshot.spo", false, false, 1.0, true,
+                        [&](const std::string& w, std::string& txt) { return disk.read(w, txt); },
+                        [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, Parsed) {},
+                        [](const std::string&, bool, Parsed) {}) == StoreHost::TickAction::UnresolvedClosed);
+        CHECK(!host.open);
+        std::string enc;
+        CHECK(host.prepare_write(true, false, 100, enc) == StoreHost::WritePrep::NotOpen);
+        // Guest earns colony 333 before the world has a slot name
+        kept.put(key, {333u});
+        // First save names the world game3/fresh.spo -> opens, binds unresolved preserving 333, writes synchronously!
+        const std::string fresh = "game3/fresh.spo";
+        bool sync_wrote = false;
+        CHECK(host.after_save(
+            fresh, "fresh.spo", false, false, 2.0, true,
+            [&](const std::string& w, std::string& txt) { return disk.read(w, txt); },
+            [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, Parsed) {},
+            [](const std::string&, bool, Parsed) {},
+            [&]() {
+                auto out = spacekept::disk_sync_from(backend, kept, &host.cur, host.serial, false, true, 1u);
+                CHECK(out == spacekept::SyncOutcome::BoundUnresolved);
+            },
+            [&]() { spacekept::disk_save_to(backend, kept, host.cur, &host.cur, host.serial, 200, true); },
+            [&]() {
+                std::string e;
+                CHECK(host.prepare_write(false, false, 200, e) == StoreHost::WritePrep::Ready);
+                disk.write(host.cur.world, e);
+                sync_wrote = true;
+                return true;
+            }));
+        CHECK(sync_wrote && read_planet(disk, fresh) == 333u);
+
+        // Same-slot reopen (coop.store reload): valid live session data {333, 444} is preserved!
+        kept.put(key, {333u, 444u});
+        CHECK(host.open_world(fresh, 3.0, true,
+                              [&](const std::string& w, std::string& txt) { return disk.read(w, txt); },
+                              [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, Parsed) {},
+                              [](const std::string&, bool, Parsed) {}));
+        auto re = spacekept::disk_sync_from(backend, kept, &host.cur, host.serial, false, true, 1u);
+        CHECK(re == spacekept::SyncOutcome::ReopenedSameSlot);
+        CHECK(kept.find(key)->value == (std::vector<uint32_t>{333u, 444u}));
+    }
+
+    // 5. Menu return, no-path transition closing prior slot, read failure recovery, and deferred write cancellation
+    {
+        FakeDisk disk;
+        seed_slot(disk, slot_a, 111u);
+        seed_slot(disk, slot_b, 222u);
+        StoreHost host;
+        spacekept::KeptStore<std::vector<uint32_t>> kept;
+        U32Backend backend;
+
+        // Open slot A and queue a deferred write tagged (slot A, serial=1, epoch=1)
+        host.tick(slot_a, "example.spo", false, false, 1.0, true,
+                  [&](const std::string& w, std::string& txt) { return disk.read(w, txt); },
+                  [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, Parsed) {},
+                  [](const std::string&, bool, Parsed) {});
+        kept.world(1u);
+        spacekept::disk_sync_from(backend, kept, &host.cur, host.serial, true, true, 1u);
+        std::string qenc;
+        CHECK(host.prepare_write(true, true, 105, qenc) == StoreHost::WritePrep::Ready);
+        CHECK(host.queue_pending(qenc, 1u) && host.pending.active && host.pending.world == slot_a);
+
+        // Epoch mismatch blocks deferred write even on same slot
+        StoreHost::PendingWrite taken;
+        CHECK(!host.take_pending_checked(taken, 2u) && host.stale_writes_dropped == 1u);
+
+        // Queue again, then switch to slot B while slot B is transiently unreadable!
+        CHECK(host.queue_pending(qenc, 1u));
+        disk.unreadable.insert(slot_b);
+        int warn_n = 0, recov_n = 0;
+        auto act_unr = host.tick(
+            slot_b, "example.spo", false, false, 1.2, true,
+            [&](const std::string& w, std::string& txt) { return disk.read(w, txt); },
+            [&](const std::string&) { warn_n++; }, [&](const std::string&) { recov_n++; },
+            [](const std::string&, Parsed) {}, [](const std::string&, bool, Parsed) {});
+        CHECK(act_unr == StoreHost::TickAction::WaitingUnreadable && !host.open && host.is_unreadable());
+        CHECK(!host.pending.active && warn_n == 1); // old slot A deferred write cancelled!
+        // Within 1.0 s retry throttle, tick does NOT spam disk reads
+        int reads_during_wait = disk.read_calls;
+        CHECK(host.tick(slot_b, "example.spo", false, false, 1.5, true,
+                        [&](const std::string& w, std::string& txt) { return disk.read(w, txt); },
+                        [&](const std::string&) { warn_n++; }, [&](const std::string&) { recov_n++; },
+                        [](const std::string&, Parsed) {}, [](const std::string&, bool, Parsed) {}) ==
+              StoreHost::TickAction::WaitingUnreadable);
+        CHECK(disk.read_calls == reads_during_wait);
+        // after_save while unreadable must NOT collect or overwrite slot B!
+        int writes_before = disk.write_calls;
+        CHECK(!host.after_save(
+            slot_b, "example.spo", false, false, 1.6, true,
+            [&](const std::string& w, std::string& txt) { return disk.read(w, txt); },
+            [&](const std::string&) { warn_n++; }, [&](const std::string&) { recov_n++; },
+            [](const std::string&, Parsed) {}, [](const std::string&, bool, Parsed) {},
+            []() { CHECK(false); }, []() { CHECK(false); }, []() { CHECK(false); return false; }));
+        CHECK(disk.write_calls == writes_before && read_planet(disk, slot_b) == 222u);
+
+        // File recovers: 1.6 + 1.0 = 2.6 s retry throttle, so at 2.7 s slot B opens cleanly and SwitchedSlot loads 222!
+        disk.unreadable.erase(slot_b);
+        CHECK(host.tick(slot_b, "example.spo", false, false, 2.7, true,
+                        [&](const std::string& w, std::string& txt) { return disk.read(w, txt); },
+                        [&](const std::string&) { warn_n++; }, [&](const std::string&) { recov_n++; },
+                        [](const std::string&, Parsed) {}, [](const std::string&, bool, Parsed) {}) ==
+              StoreHost::TickAction::Opened);
+        CHECK(recov_n == 1 && host.open && host.cur.world == slot_b && !host.is_unreadable());
+        CHECK(spacekept::disk_sync_from(backend, kept, &host.cur, host.serial, false, true, 1u) ==
+              spacekept::SyncOutcome::SwitchedSlot);
+        CHECK(kept.find(key)->value == std::vector<uint32_t>{222u});
+
+        // Menu return closes store cleanly
+        CHECK(host.tick("", "SaveGame", false, false, 3.0, true,
+                        [&](const std::string& w, std::string& txt) { return disk.read(w, txt); },
+                        [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, Parsed) {},
+                        [](const std::string&, bool, Parsed) {}) == StoreHost::TickAction::Closed);
+        CHECK(!host.open && host.cur.world.empty());
+
+        // Reopen slot A then lose path (unresolved snapshot): closes slot A immediately
+        host.tick(slot_a, "example.spo", false, false, 4.0, true,
+                  [&](const std::string& w, std::string& txt) { return disk.read(w, txt); },
+                  [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, Parsed) {},
+                  [](const std::string&, bool, Parsed) {});
+        CHECK(host.open && host.cur.world == slot_a);
+        CHECK(host.tick("", "snapshot.spo", false, false, 4.1, true,
+                        [&](const std::string& w, std::string& txt) { return disk.read(w, txt); },
+                        [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, Parsed) {},
+                        [](const std::string&, bool, Parsed) {}) == StoreHost::TickAction::UnresolvedClosed);
+        CHECK(!host.open && host.cur.world.empty());
+    }
+}
+
+// BUG-2123 (B2): 256 KiB record & 8 MiB file boundaries, rollback of incoherent in-memory snapshot,
+// rate-limited refusal notices, and recovery on a later valid save.
+static void test_atomic_limits_and_recovery_bug2123()
+{
+    printf("atomic store boundaries and recovery (BUG-2123)\n");
+    using namespace pstore;
+
+    // 1. Exact 256 KiB single-record boundary through put_checked: below, at, above
+    {
+        Store s;
+        s.reset("game0/lim.spo");
+        const std::string k = stable_key(11, "t:lim");
+        CHECK(s.put_checked(k, "A", "space.cities", 1, std::vector<uint8_t>(kMaxRecordBytes - 1, 0x11), 10) ==
+              Store::PutStatus::Changed);
+        CHECK(s.put_checked(k, "A", "space.cities", 1, std::vector<uint8_t>(kMaxRecordBytes, 0x22), 11) ==
+              Store::PutStatus::Changed);
+        CHECK(s.get(k, "space.cities")->data.size() == kMaxRecordBytes);
+        CHECK(s.put_checked(k, "A", "space.cities", 1, std::vector<uint8_t>(kMaxRecordBytes + 1, 0x33), 12) ==
+              Store::PutStatus::TooLarge);
+        // Refused record left previous valid 256 KiB record untouched
+        CHECK(s.get(k, "space.cities")->data.size() == kMaxRecordBytes && s.get(k, "space.cities")->data[0] == 0x22);
+    }
+
+    // 2. 8 MiB file boundary (including hex + header + checksum overhead) via StoreHost::after_save:
+    // below, exact-fit, above (rollback + keep previous readable file), rate-limited notice, later valid save!
+    {
+        const std::string slot = "game1/big8m.spo";
+        std::string disk_text;
+        StoreHost host;
+        NoticeLimiter limiter;
+        limiter.interval = 30.0;
+
+        auto run_save = [&](double now, auto&& mutate_fn) -> bool {
+            return host.after_save(
+                slot, "big8m.spo", false, false, now, true,
+                [&](const std::string&, std::string& out) {
+                    if (disk_text.empty())
+                        return Got::Missing;
+                    out = disk_text;
+                    return Got::Text;
+                },
+                [](const std::string&) {}, [](const std::string&) {}, [](const std::string&, Parsed) {},
+                [](const std::string&, bool, Parsed) {}, []() {},
+                [&]() { mutate_fn(host.cur); },
+                [&]() -> bool {
+                    std::string enc;
+                    auto prep = host.prepare_write(false, !disk_text.empty(), (int64_t)now, enc);
+                    if (prep == StoreHost::WritePrep::TooLarge) {
+                        limiter.allow(now, slot + ":file_limit");
+                        return false;
+                    }
+                    if (prep == StoreHost::WritePrep::Ready) {
+                        disk_text = std::move(enc);
+                        host.writes++;
+                    }
+                    return true;
+                });
+        };
+
+        // Fill 15 players x 256 KiB (each 512 KiB hex -> ~7.68 MiB), then tune player 16 to land just below / at / above 8 MiB
+        const std::vector<uint8_t> full_chunk(kMaxRecordBytes, 0xAA);
+        CHECK(run_save(10.0, [&](Store& s) {
+            for (int i = 0; i < 15; i++)
+                CHECK(s.put_checked(stable_key(9, "t:p" + std::to_string(i)), "P" + std::to_string(i),
+                                    "space.cities", 1, full_chunk, 10) == Store::PutStatus::Changed);
+        }));
+        CHECK(!disk_text.empty() && disk_text.size() < kMaxFileBytes);
+
+        // Compute exact remaining hex budget for a 16th player's record to hit kMaxFileBytes (or kMaxFileBytes - 1)
+        const std::string k16 = stable_key(9, "t:p15");
+        Store probe = host.cur;
+        probe.saved = 20;
+        probe.put_checked(k16, "P15", "space.cities", 1, std::vector<uint8_t>(1, 0xBB), 20);
+        size_t base_with_1b = probe.text().size();
+        CHECK(base_with_1b < kMaxFileBytes);
+        size_t extra_bytes = (kMaxFileBytes - base_with_1b) / 2;
+        size_t exact_rec_bytes = 1 + extra_bytes;
+        CHECK(exact_rec_bytes <= kMaxRecordBytes);
+
+        // Just below / exact at 8 MiB boundary -> succeeds and parses Ok
+        CHECK(run_save(20.0, [&](Store& s) {
+            CHECK(s.put_checked(k16, "P15", "space.cities", 1, std::vector<uint8_t>(exact_rec_bytes, 0xBB), 20) ==
+                  Store::PutStatus::Changed);
+        }));
+        CHECK(disk_text.size() <= kMaxFileBytes && disk_text.size() >= kMaxFileBytes - 1);
+        Store parsed;
+        CHECK(parsed.parse(disk_text, slot) == Parsed::Ok);
+        const std::string good_disk_before = disk_text;
+
+        // Just above 8 MiB boundary (+1 byte -> +2 hex chars > kMaxFileBytes): refused!
+        // Previous readable file stays intact AND in-memory host.cur rolls back to exact_rec_bytes!
+        CHECK(!run_save(25.0, [&](Store& s) {
+            CHECK(s.put_checked(k16, "P15", "space.cities", 1, std::vector<uint8_t>(exact_rec_bytes + 1, 0xCC), 25) ==
+                  Store::PutStatus::Changed);
+        }));
+        CHECK(disk_text == good_disk_before);
+        CHECK(parsed.parse(disk_text, slot) == Parsed::Ok);
+        CHECK(host.cur.get(k16, "space.cities")->data.size() == exact_rec_bytes);
+        CHECK(host.cur.get(k16, "space.cities")->data[0] == 0xBB);
+        CHECK(host.write_fails == 1u && limiter.shown == 1u && limiter.suppressed == 0u);
+
+        // Repeated refusal within 30 s is rate-limited (suppressed), after 30 s shown again
+        CHECK(!run_save(30.0, [&](Store& s) {
+            s.put_checked(k16, "P15", "space.cities", 1, std::vector<uint8_t>(exact_rec_bytes + 1, 0xDD), 30);
+        }));
+        CHECK(limiter.shown == 1u && limiter.suppressed == 1u && disk_text == good_disk_before);
+        CHECK(!run_save(60.0, [&](Store& s) {
+            s.put_checked(k16, "P15", "space.cities", 1, std::vector<uint8_t>(exact_rec_bytes + 1, 0xEE), 60);
+        }));
+        CHECK(limiter.shown == 2u && limiter.suppressed == 1u && disk_text == good_disk_before);
+
+        // Recovery after refusal: shrinking back within limit allows the later valid save to succeed!
+        CHECK(run_save(65.0, [&](Store& s) {
+            CHECK(s.put_checked(k16, "P15", "space.cities", 1, std::vector<uint8_t>(1024, 0x77), 65) ==
+                  Store::PutStatus::Changed);
+        }));
+        CHECK(disk_text != good_disk_before && disk_text.size() <= kMaxFileBytes);
+        CHECK(parsed.parse(disk_text, slot) == Parsed::Ok);
+        CHECK(parsed.get(k16, "space.cities")->data.size() == 1024u &&
+              parsed.get(k16, "space.cities")->data[0] == 0x77);
+    }
+}
+
 int main()
 {
     test_unreadable();
@@ -684,6 +1176,8 @@ int main()
     test_kept_restore();
     test_token_month();
     test_rejoin_transient_read();
+    test_slot_binding_bug2127();
+    test_atomic_limits_and_recovery_bug2123();
     printf(g_fail ? "store_tests: %d FAILED\n" : "store_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }
