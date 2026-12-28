@@ -1393,13 +1393,17 @@ static MeterQueue g_meter;
 // BUG-1841: effective open NPC after all pending g_meter.tasks execute
 static int meter_target_npc() { return social_logic::meter_effective_npc(g_meter_npc, g_meter.tasks); }
 // BUG-1055: meter steps of an ended session are not shown after it; the close (op 3, BUG-0808) stays queued
-LIFECYCLE_STATE("social.meter_tasks", lifecycle::kSession | lifecycle::kWorld, nullptr, [] {
+static void reset_meter_tasks()
+{
     g_meter.reset();
     g_meter_bar0_frac = 0.f;
     g_meter_drawn_bar0 = 0.f;
     g_meter_drawn_bar1 = 0.f;
     g_meter_fail_at = -1.0;
-}, []() -> size_t { return g_meter.held(); });
+}
+// Keep the original session registration and run the same cleanup on a world-only reset.
+SESSION_STATE("social.meter_tasks", nullptr, reset_meter_tasks, [] { return g_meter.held(); });
+WORLD_STATE("social.meter_world", nullptr, reset_meter_tasks, [] { return g_meter.held(); });
 
 // BUG-1058: meter_tick marked the meter open for the engaged animal when it queued the open; a task that found no meter
 // window (meter_ui null) dropped the open and the meter never came for that social game. Now only the task's real open

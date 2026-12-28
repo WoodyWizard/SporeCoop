@@ -113,12 +113,16 @@ static void test_field_dispatch()
     static std::vector<std::pair<Task, void*>> tasks;
     static std::vector<uint32_t> applied;
     static uint32_t stage = 7;
+    static double now, elapsed;
     int slot;
     local_npc = {&slot, 98, 0x18EB45Eu};
     auto request = [](uint32_t key) {
         writes.request(key, local_npc, stage, [](Task f, void* p) { tasks.emplace_back(f, p); },
                        [](void* p) {
-                           writes.drain(p, stage, [](uint32_t key, const game::LiveRef&) { applied.push_back(key); });
+                           writes.drain(p, stage, [](uint32_t key, const game::LiveRef&) {
+                               applied.push_back(key);
+                               now += elapsed;
+                           }, [] { return now; });
                        });
     };
     auto drain = [] {
@@ -145,6 +149,38 @@ static void test_field_dispatch()
     request(7);
     drain();
     CHECK((applied == std::vector<uint32_t>{7}));
+
+    // The old model had the desired scale before the attach. Only the item
+    // differs on this frame, so there is no separate scale request.
+    applied.clear();
+    const uint32_t item = fields::key(fields::K_TRIBE_ITEM, fields::F_HELD_ITEM, 88);
+    const uint32_t scale = fields::key(fields::K_TRIBE_ITEM_SCALE, fields::F_ITEM_SCALE, 88);
+    request(item);
+    drain();
+    CHECK((applied == std::vector<uint32_t>{item, scale}));
+
+    applied.clear();
+    for (uint32_t i = 0; i < 257; ++i)
+        request(i);
+    drain();
+    CHECK(applied.size() > 0 && applied.size() <= 16 && tasks.size() == 1);
+    CHECK(writes.size() == 257 - applied.size());
+    for (int i = 0; i < 300 && !tasks.empty(); ++i)
+        drain();
+    CHECK(applied.size() == 257 && tasks.empty());
+    for (size_t i = 0; i < applied.size(); ++i)
+        CHECK(applied[i] == i);
+
+    elapsed = 0.003;
+    applied.clear();
+    request(1);
+    request(2);
+    drain();
+    CHECK(writes.size() == 1 && applied.size() == 1 && tasks.size() == 1);
+    writes.clear();
+    request(3);
+    drain();
+    CHECK((applied == std::vector<uint32_t>{1, 3}) && writes.size() == 0);
     local_npc = {};
 }
 
