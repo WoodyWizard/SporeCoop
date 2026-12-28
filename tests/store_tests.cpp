@@ -844,9 +844,11 @@ static void test_slot_binding_bug2127()
                     std::string enc;
                     if (host.prepare_write(false, disk.files.count(host.cur.world) != 0, 200, enc) ==
                         StoreHost::WritePrep::Ready) {
-                        host.supersede_pending(host.cur.world);
-                        disk.write(host.cur.world, enc);
-                        host.writes++;
+                        return host.write_sync(enc, [&](const std::string& w, const std::string& text) {
+                            disk.write(w, text);
+                            host.writes++;
+                            return true;
+                        });
                     }
                     return true;
                 });

@@ -297,21 +297,23 @@ void tick(std::string_view resolved_slot)
                 read_world_cb, on_unreadable_cb, on_recovered_cb, on_bad_cb, on_opened_cb);
 }
 
-static void commit_write(const std::string& world, const std::string& text)
+static bool commit_write(const std::string& world, const std::string& text)
 {
     std::wstring f = file_of(world, true);
     if (f.empty())
-        return;
+        return false;
     std::string err;
     if (write_file(f, text, err)) {
         g_host.writes++;
         if (H && M)
             H->log(M, SK_INFO, "store: world '%s' written (%u bytes)", world.c_str(), (unsigned)text.size());
+        return true;
     } else {
         g_host.write_fails++;
         g_host.last_error = err;
         if (H && M)
             H->log(M, SK_WARN, "store: world '%s' NOT written: %s", world.c_str(), err.c_str());
+        return false;
     }
 }
 static void write_job(void*)
@@ -351,11 +353,8 @@ static bool write_now(bool force, bool sync = false)
     }
     if (prep != pstore::StoreHost::WritePrep::Ready)
         return true; // SkipEmpty is not a failure
-    if (sync || !H) {
-        g_host.supersede_pending(g_host.cur.world);
-        commit_write(g_host.cur.world, encoded);
-        return true;
-    }
+    if (sync || !H)
+        return g_host.write_sync(encoded, commit_write);
     if (g_host.queue_pending(std::move(encoded)))
         H->run_outside_frame(write_job, nullptr);
     return true;

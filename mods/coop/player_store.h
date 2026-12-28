@@ -911,6 +911,14 @@ struct StoreHost {
             pending = {};
     }
 
+    template <class WriteFn>
+    bool write_sync(const std::string& encoded, WriteFn&& commit)
+    {
+        supersede_pending(cur.world);
+        commit(cur.world, encoded);
+        return true;
+    }
+
     // Take a queued async write ONLY if it still matches the current open (world, serial, epoch).
     bool take_pending_checked(PendingWrite& out, uint32_t cur_epoch = 0)
     {
