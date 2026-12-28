@@ -427,6 +427,30 @@ void test_crc32_ieee_and_sreport_equiv()
     std::vector<std::string> names;
     CHECK(net::sreport::check_zip(zip_bytes.data(), zip_bytes.size(), &why, &names));
     CHECK(names.size() == 1 && names[0] == "crashes/dump.dmp");
+
+    // The host report is scanned and then reopened for streaming. A same-size replacement
+    // between those reads must fail the archive instead of publishing a corrupt member.
+    net::sreport::ZipOut changed;
+    changed.out = [](const uint8_t*, size_t) { return true; };
+    auto replacement = seq256;
+    replacement.back() ^= 1;
+    CHECK(!changed.add_stream("crashes/dump.dmp", (uint32_t)replacement.size(), crc_from_net,
+                              [&](const auto& sink) { return sink(replacement.data(), replacement.size()); }));
+    CHECK(!changed.finish() && changed.entries() == 0);
+
+    // Once the sink rejects a chunk, a producer cannot hide the failure by returning success.
+    net::sreport::ZipOut oversized;
+    bool forwarded = false;
+    oversized.out = [&](const uint8_t*, size_t n) {
+        forwarded |= n == SIZE_MAX;
+        return true;
+    };
+    CHECK(!oversized.add_stream("report-1.txt", 1, net::crc32_update(0, seq256.data(), 1), [&](const auto& sink) {
+        CHECK(sink(seq256.data(), 1));
+        CHECK(!sink(seq256.data(), SIZE_MAX));
+        return true;
+    }));
+    CHECK(!forwarded && !oversized.finish());
 }
 
 // ---------------- 3. sreport::check_zip, ZipOut, entry_name, Round ----------------

@@ -18,8 +18,15 @@ public:
     uint16_t dtime = 0, ddate = 0x21;                // DOS time / date of every entry
     bool ok = true;
 
-    bool add_stream(const std::string& name, uint32_t size, uint32_t crc,
-                    const std::function<bool(const std::function<bool(const uint8_t*, size_t)>&)>& stream_fn)
+    using Stream = std::function<bool(const std::function<bool(const uint8_t*, size_t)>&)>;
+
+    bool add_stream(const std::string& name, uint32_t size, uint32_t crc, const Stream& stream_fn)
+    {
+        return write_entry(name, size, crc, stream_fn, true);
+    }
+
+private:
+    bool write_entry(const std::string& name, uint32_t size, uint32_t crc, const Stream& stream_fn, bool verify)
     {
         if (!ok || size > 0xFFFFFFF0u || count_ >= 0xFFFF || !out || name.size() > 0xFFFFu)
             return ok = false;
@@ -59,28 +66,34 @@ public:
         central_.insert(central_.end(), name.begin(), name.end());
         if (!out(h.data(), h.size()))
             return ok = false;
+        // A file can change between the CRC scan and the streaming read. Verify those bytes
+        // incrementally. add() already computed the CRC over its in-memory source.
         size_t sent = 0;
+        uint32_t actual = 0;
         auto sink = [&](const uint8_t* p, size_t n) -> bool {
-            if (n == 0)
-                return true;
-            if (sent + n > size || !out(p, n))
-                return false;
+            if (!ok || !n)
+                return ok;
+            if (!p || n > size - sent || !out(p, n))
+                return ok = false;
+            if (verify)
+                actual = sc::crc32_update(actual, p, n);
             sent += n;
             return true;
         };
-        if (size > 0 && (!stream_fn || !stream_fn(sink) || sent != size))
+        if ((size && (!stream_fn || !stream_fn(sink))) || !ok || sent != size || (verify && actual != crc))
             return ok = false;
         offset_ = (uint32_t)next_offset;
         count_++;
         return ok;
     }
 
+public:
     bool add(const std::string& name, const uint8_t* data, size_t n)
     {
-        if (!ok || n > 0xFFFFFFF0u || count_ >= 0xFFFF)
+        if (!ok || (n && !data) || n > 0xFFFFFFF0u || count_ >= 0xFFFF)
             return ok = false;
         uint32_t crc = sc::crc32(data, n), size = (uint32_t)n;
-        return add_stream(name, size, crc, [&](const auto& sink) { return sink(data, n); });
+        return write_entry(name, size, crc, [&](const auto& sink) { return sink(data, n); }, false);
     }
 
     bool finish()
