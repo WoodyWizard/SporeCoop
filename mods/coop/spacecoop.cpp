@@ -5597,7 +5597,11 @@ void tick(double now)
 
 void draw_overlay()
 {
-    spaceext::overlay_all();
+    spaceext::OverlayInput overlay;
+    overlay.events_and_eco_ui = events_and_eco_ui_enabled();
+    if (overlay.events_and_eco_ui && !g_partner_events.empty())
+        overlay.map_events = active_map_events();
+    spaceext::overlay_all(overlay);
     int sw = 0, sh = 0;
     H->screen_size(&sw, &sh);
     // BUG-2048: compact on-planet defense HUD counter during an active local or allied-partner raid / eco-disaster.

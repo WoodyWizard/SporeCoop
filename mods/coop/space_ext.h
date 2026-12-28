@@ -40,6 +40,9 @@
 
 namespace spaceext {
 
+using MapEventInfo = spacelogic::MapEventInfo;
+using OverlayInput = spacelogic::MapOverlayInput;
+
 // one line of the "Space" page in the co-op window: a text and an optional button
 struct Row {
     std::string text;
@@ -60,7 +63,7 @@ struct Feature {
     // BUG-1838: a disabled feature can still own personal save data (trade and cargo).
     std::function<void(uint8_t kind, uint8_t origin, net::Reader&)> on_message_off;
     std::function<void()> on_session_end;
-    std::function<void()> draw_overlay;                                    // inside Present: draw only
+    std::function<void(const OverlayInput&)> draw_overlay;                 // inside Present: draw only
     std::function<std::vector<Row>()> rows;                                // the F9 "Space" page
     std::function<std::string()> status;                                   // one line for coop.space
     std::function<std::string(const std::vector<std::string>& args)> debug; // coop.space <name> args...
@@ -192,7 +195,7 @@ void init_all(const SkHost* h, SkMod* m, const spacecoop::Ctx* c);
 void tick_all(double now);
 bool dispatch(uint8_t kind, uint8_t origin, net::Reader& r); // false: no feature owns the kind
 void session_end_all();
-void overlay_all();
+void overlay_all(const OverlayInput& input = {});
 std::vector<Row> rows_all(); // the page's rows, grouped by feature
 std::string status_all();
 bool debug(const std::vector<std::string>& args, std::string& out); // false: not a feature's command

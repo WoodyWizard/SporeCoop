@@ -4053,6 +4053,33 @@ int main()
             }
         }
     }
+    // Stage E1: read-only galaxy-map overlay event input (spacecoop -> space_ext -> space_map)
+    {
+        spacelogic::MapOverlayInput empty_in;
+        CHECK(!empty_in.events_and_eco_ui && empty_in.map_events.empty());
+
+        spacelogic::MapOverlayInput in;
+        in.events_and_eco_ui = true;
+        in.map_events.push_back({1u, 0u, 0x101u, 0x01000101u, 30u}); // own raid -> hidden
+        in.map_events.push_back({2u, 0u, 0u, 0x01000102u, 30u});     // star==0 -> hidden
+        in.map_events.push_back({2u, 0u, 0x102u, 0x01000102u, 15u}); // partner raid -> visible
+        in.map_events.push_back({3u, 1u, 0x103u, 0x01000103u, 4u});  // partner eco -> visible
+        in.map_events.push_back({4u, 2u, 0x104u, 0x01000104u, 0u});  // partner mission -> visible
+
+        // Space Together (no rivals FoW): partner events with non-zero star show, self/zero-star suppressed
+        std::vector<uint8_t> together_shown;
+        for (const auto& ev : in.map_events)
+            if (spacelogic::map_event_beacon_visible(ev, 1u, false, false))
+                together_shown.push_back(ev.origin);
+        CHECK(together_shown == (std::vector<uint8_t>{2u, 3u, 4u}));
+
+        // Space Rivals FoW: only allied partners (can_jump_partner == true) show
+        std::vector<uint8_t> rivals_shown;
+        for (const auto& ev : in.map_events)
+            if (spacelogic::map_event_beacon_visible(ev, 1u, true, ev.origin == 3u))
+                rivals_shown.push_back(ev.origin);
+        CHECK(rivals_shown == (std::vector<uint8_t>{3u}));
+    }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

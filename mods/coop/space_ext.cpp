@@ -327,12 +327,12 @@ void session_end_all()
             v[i].on_session_end();
 }
 
-void overlay_all()
+void overlay_all(const OverlayInput& input)
 {
     auto& v = all();
     for (size_t i = 0; i < v.size() && i < g_on.size(); i++)
         if (live(i) && v[i].draw_overlay)
-            v[i].draw_overlay();
+            v[i].draw_overlay(input);
 }
 
 std::vector<Row> rows_all()

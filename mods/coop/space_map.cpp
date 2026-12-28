@@ -39,18 +39,6 @@
 using skg::cdecl_call;
 using skg::thiscall;
 
-namespace spacecoop {
-struct MapEventInfo {
-    uint8_t origin = 0;
-    uint8_t kind = 0; // 0 = raid, 1 = eco_disaster, 2 = partner_mission
-    uint32_t star = 0;
-    uint32_t planet = 0;
-    uint16_t remaining = 0;
-};
-bool events_and_eco_ui_enabled();
-std::vector<MapEventInfo> active_map_events();
-} // namespace spacecoop
-
 namespace spacemap {
 
 static const SkHost* H;
@@ -1607,7 +1595,7 @@ static bool project(const net::Vec3& p, int sw, int sh, int& x, int& y)
     return x >= 0 && y >= 0 && x < sw && y < sh;
 }
 
-static void draw_map()
+static void draw_map(const spaceext::OverlayInput& overlay)
 {
     g_tags.clear();
     g_drawn = true;
@@ -1729,11 +1717,11 @@ static void draw_map()
         g_tags.push_back({id, w.star, false, ex - tw / 2 - 4, ey - 12, ex + tw / 2 + 4, ey + 12, -1, -1, w.pos});
     }
     // BUG-2048: partner raid, eco-disaster, and mission beacons on the galaxy map (respecting Space Rivals FoW).
-    if (spacecoop::events_and_eco_ui_enabled()) {
-        for (const auto& ev : spacecoop::active_map_events()) {
-            if (ev.origin == me || !ev.star)
-                continue;
-            if (rivals_fow && !spacerivals::can_jump_to_partner(ev.origin))
+    if (overlay.events_and_eco_ui) {
+        for (const auto& ev : overlay.map_events) {
+            bool can_jump =
+                !rivals_fow || (ev.origin != me && ev.star != 0 && spacerivals::can_jump_to_partner(ev.origin));
+            if (!spacelogic::map_event_beacon_visible(ev, me, rivals_fow, can_jump))
                 continue;
             net::Vec3 ep;
             int ex = 0, ey = 0;

@@ -3183,4 +3183,29 @@ struct HostKeptTransfer {
     }
 };
 
+// ---------------- Stage E1: read-only galaxy-map overlay event input ----------------
+// Short-lived value input populated from spacecoop::draw_overlay() and passed through
+// spaceext::overlay_all() so space_map.cpp does not call back into spacecoop.cpp.
+struct MapEventInfo {
+    uint8_t origin = 0;
+    uint8_t kind = 0; // 0 = raid, 1 = eco_disaster, 2 = partner_mission
+    uint32_t star = 0;
+    uint32_t planet = 0;
+    uint16_t remaining = 0;
+};
+
+struct MapOverlayInput {
+    bool events_and_eco_ui = false;
+    std::vector<MapEventInfo> map_events;
+};
+
+inline bool map_event_beacon_visible(const MapEventInfo& ev, uint8_t me, bool rivals_fow, bool can_jump_partner)
+{
+    if (ev.origin == me || !ev.star)
+        return false;
+    if (rivals_fow && !can_jump_partner)
+        return false;
+    return true;
+}
+
 } // namespace spacelogic

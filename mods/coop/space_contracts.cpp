@@ -2085,7 +2085,7 @@ std::vector<spaceext::Row> rows()
     return v;
 }
 
-void draw_overlay()
+void draw_overlay(const spaceext::OverlayInput&)
 {
     if (g.state != S_ACTIVE || !g.has(spaceext::my_id()) || !spaceext::in_space())
         return;

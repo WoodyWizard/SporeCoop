@@ -18,13 +18,7 @@
 namespace spacecoop {
 
 // ---------------- Events & Missions shared state (space_msg_events.cpp) ----------------
-struct MapEventInfo {
-    uint8_t origin = 0;
-    uint8_t kind = 0; // 0 = raid, 1 = eco_disaster, 2 = partner_mission
-    uint32_t star = 0;
-    uint32_t planet = 0;
-    uint16_t remaining = 0;
-};
+using MapEventInfo = spacelogic::MapEventInfo;
 
 struct ActiveMapEvent {
     MapEventInfo info;
