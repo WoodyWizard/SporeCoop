@@ -1597,7 +1597,7 @@ static void drain_cells(void* ticket)
 void drain_cells_on_unload()
 {
     if (!g_cell_removals.actions.empty())
-        drain_cells((void*)g_cell_removals.ids.ticket);
+        drain_cells((void*)g_cell_removals.ticket);
 }
 
 void cell_destroy(uint32_t idx, bool loot)

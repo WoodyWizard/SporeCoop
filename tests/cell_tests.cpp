@@ -69,6 +69,32 @@ static void deferred_cell_removal()
     CHECK(removed == 1 && q.indices.empty());
 }
 
+static void cell_mirror_priority()
+{
+    modes::CellTasks creates;
+    void* ticket = nullptr;
+    int posts = 0, live = 1499;
+    std::vector<int> drained;
+    int visible = 0;
+    auto create = [&](uint32_t id, int pose) {
+        creates.request(id, 11, 4, [&, pose] {
+            drained.push_back(pose);
+            if (live < 1500) {
+                ++live;
+                visible = pose;
+            }
+        }, [&](auto, void* t) { ++posts; ticket = t; }, nullptr);
+    };
+    create(0x20005, 1); // nearest mirror first, only one slot left
+    create(0x10004, 2);
+    create(0x20005, 3); // pose update keeps its place
+    create(0x10017, 4);
+    CHECK(posts == 1 && drained.empty());
+    creates.drain(ticket, 11, 4);
+    CHECK(visible == 3);
+    CHECK((drained == std::vector<int>{3, 2, 4}));
+}
+
 static void cell_message_tasks()
 {
     modes::CellTasks removals, creates;
@@ -806,6 +832,7 @@ int main(int argc, char** argv)
     resource_kinds();
     slots();
     deferred_cell_removal();
+    cell_mirror_priority();
     cell_message_tasks();
     spawn_slot();
     player_spawn_slots();
