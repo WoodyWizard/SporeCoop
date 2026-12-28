@@ -5,6 +5,7 @@
 #include "worldobj_corn.h"
 #include "worldobj_orn.h"
 #include "worldobj_space.h"
+#include "worldobj_snapshot.h"
 
 #include <windows.h>
 
@@ -2365,18 +2366,6 @@ struct Bind {               // guest: a host object and this game's copy of it
     net::Vec3 host_vel{};
     Follow fol;
 };
-struct Snap {
-    net::Vec3 c{};
-    float r = 0;
-    double at = -100;
-    struct Obj {
-        net::Vec3 first; // position
-        uint32_t second; // state
-        uint32_t cls;    // class (kinds with `classes`)
-        net::Vec3 aux;   // (kinds with `aux`)
-    };
-    std::map<uint32_t, Obj> objs; // host id -> object
-};
 struct GuestKind {
     std::map<uint32_t, Bind> binds;                   // host id -> copy
     std::map<uint32_t, std::pair<double, int>> made;  // host id -> (last make, tries): K.make at most every 3 s, 3 times
@@ -2854,33 +2843,11 @@ static void guest_tick(double now)
 static void on_snap(net::Reader& r, double now)
 {
     uint8_t k = r.u8();
-    net::Vec3 c{r.f32(), r.f32(), r.f32()};
-    float rad = r.f32();
-    uint8_t n = r.u8();
-    if (!r.ok() || k >= kKinds || n > g_kinds[k].max ||
-        !std::isfinite(c.x) || !std::isfinite(c.y) || !std::isfinite(c.z) ||
-        !std::isfinite(rad) || rad < 0 || rad > 5000.f) // (Space vehicles: the whole planet, 2500 m)
+    if (!r.ok() || k >= kKinds)
         return;
     Snap s;
-    s.c = c;
-    s.r = rad;
-    s.at = now;
-    for (int i = 0; i < n; i++) {
-        uint32_t id = r.u32();
-        net::Vec3 p{r.f32(), r.f32(), r.f32()};
-        uint32_t st = r.u32();
-        uint32_t cls = k < kKinds && g_kinds[k].classes ? r.u32() : 0;
-        net::Vec3 aux{};
-        if (k < kKinds && g_kinds[k].aux)
-            aux = {r.f32(), r.f32(), r.f32()};
-        if (!r.ok())
-            return;
-        if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) || p.x * p.x + p.y * p.y + p.z * p.z > 1e8f)
-            continue;
-        if (k < kKinds && g_kinds[k].aux && (!std::isfinite(aux.x) || !std::isfinite(aux.y) || !std::isfinite(aux.z)))
-            continue;
-        s.objs[id] = {p, st, cls, aux};
-    }
+    if (!read_snapshot(r, now, g_kinds[k].max, g_kinds[k].classes, g_kinds[k].aux, s))
+        return;
     Kind& K = g_kinds[k];
     if (!kind_on(K) || !kind_in_stage(K, stage_bit()) || (C.host_away && C.host_away()) || g_epoch != game::world_epoch())
         return;

@@ -14,6 +14,7 @@
 #include "net/shared_ledger.h"
 #include "player_store.h"
 #include "ship_editor_logic.h"
+#include "worldobj_snapshot.h"
 
 static int g_fail = 0;
 #define CHECK(c)                                                         \
@@ -25,6 +26,32 @@ static int g_fail = 0;
     } while (0)
 
 using namespace civlogic;
+
+static void test_world_snapshots()
+{
+    wobj::Snap last;
+    auto read = [&](net::Writer& w, bool bundle = false) {
+        net::Reader r(w.data.data(), w.size());
+        return wobj::read_snapshot(r, 12., 2, bundle, bundle, last);
+    };
+    net::Writer w;
+    for (float v : {1.f, 2.f, 3.f, 70.f})
+        w.f32(v);
+    w.u8(0);
+    CHECK(read(w) && last.objs.empty() && last.r == 70.f);
+    w.data.back() = 1;
+    w.u32(41);
+    for (float v : {3.f, 4.f, 5.f})
+        w.f32(v);
+    w.u32(7);
+    CHECK(read(w) && last.objs.size() == 1 && last.objs.at(41).second == 7);
+    CHECK(!read(w, true)); // missing class and holder
+    w.u32(11);
+    w.f32(5.f);
+    w.f32(6.f);
+    w.f32(7.f);
+    CHECK(read(w, true) && last.objs.at(41).cls == 11 && last.objs.at(41).aux.z == 7.f);
+}
 
 static void test_money()
 {
@@ -743,6 +770,7 @@ static void test_space_planner_sync()
 
 int main()
 {
+    test_world_snapshots();
     test_money();
     test_audit_v1();
     test_owners();
