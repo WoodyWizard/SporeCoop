@@ -20,14 +20,84 @@ VER="$(grep -oP 'define COOP_VERSION "\K[^"]+' "$ROOT/mods/coop/coop.cpp")"
 ZIP="$DIST/SporeCoop-$VER.zip"
 PACK="$DIST/SporeCoop-$VER.pack"
 SETUP="$DIST/SporeCoopSetup.exe"
+SYM_TAR="$DIST/SporeCoop-$VER-debug-symbols.tar.xz"
 test -s "$ZIP" || { echo "repack_signed: $ZIP is missing" >&2; exit 1; }
 
-# 1. Verify all 4 signed files exist and carry a valid PE Authenticode Security Directory (DataDirectory[4]).
-python3 - "$SIGNED" <<'PY'
-import os, struct, sys
+# 1. Verify all 4 signed files carry a valid PE Authenticode WIN_CERTIFICATE (PKCS#7 SignedData +
+#    Authenticode SPC_INDIRECT_DATA OID + non-zero PE CheckSum), AND verify loader/SporeKit/coop
+#    PE integrity (loader marker, every steam_api.def forwarder export, sporekit_boot, sporekit_mod_main).
+python3 - "$SIGNED" "$ROOT/loader/steam_api.def" <<'PY'
+import os, re, struct, sys
 
-signed_dir = sys.argv[1]
+signed_dir, def_path = sys.argv[1:3]
 names = ['SporeCoopSetup.exe', 'steam_api.sporekit.dll', 'sporekit.dll', 'coop.dll']
+
+OID_SIGNED_DATA = bytes.fromhex('06092a864886f70d010702')        # 1.2.840.113549.1.7.2
+OID_SPC_INDIRECT = bytes.fromhex('060a2b060104018237020104')     # 1.3.6.1.4.1.311.2.1.4
+
+
+def parse_pe_exports(data, label):
+    pe = struct.unpack_from('<I', data, 0x3C)[0]
+    nsec = struct.unpack_from('<H', data, pe + 6)[0]
+    optsz = struct.unpack_from('<H', data, pe + 20)[0]
+    opt = pe + 24
+    magic = struct.unpack_from('<H', data, opt)[0]
+    dd = opt + (96 if magic == 0x10B else 112)
+    exp_rva, exp_size = struct.unpack_from('<II', data, dd)
+    if exp_rva == 0 or exp_size < 40:
+        sys.exit(f'repack_signed: {label} has no PE export directory')
+    secs = []
+    for i in range(nsec):
+        o = opt + optsz + 40 * i
+        vsize, va, rsize, raw = struct.unpack_from('<IIII', data, o + 8)
+        secs.append((va, max(vsize, rsize), raw))
+
+    def rva_to_off(rva):
+        for va, sz, raw in secs:
+            if va <= rva < va + sz:
+                return raw + (rva - va)
+        return None
+
+    exp_off = rva_to_off(exp_rva)
+    if exp_off is None or exp_off + 40 > len(data):
+        sys.exit(f'repack_signed: {label} export directory outside sections')
+    num_names = struct.unpack_from('<I', data, exp_off + 24)[0]
+    names_rva = struct.unpack_from('<I', data, exp_off + 32)[0]
+    names_off = rva_to_off(names_rva)
+    if names_off is None or names_off + 4 * num_names > len(data):
+        sys.exit(f'repack_signed: {label} export name table invalid')
+    out = set()
+    for i in range(num_names):
+        nrva = struct.unpack_from('<I', data, names_off + 4 * i)[0]
+        noff = rva_to_off(nrva)
+        if noff is None or noff >= len(data):
+            continue
+        end = data.find(b'\x00', noff)
+        if end < 0:
+            continue
+        out.add(data[noff:end].decode('ascii', errors='replace'))
+    return out
+
+
+def verify_der_sequence(blob, label):
+    if len(blob) < 4 or blob[0] != 0x30:
+        sys.exit(f'repack_signed: {label} Authenticode PKCS#7 blob does not start with ASN.1 SEQUENCE (0x30)')
+    b1 = blob[1]
+    if b1 < 0x80:
+        der_len, hdr = b1, 2
+    else:
+        nlen = b1 & 0x7F
+        if nlen == 0 or nlen > 4 or 2 + nlen > len(blob):
+            sys.exit(f'repack_signed: {label} invalid ASN.1 DER length header')
+        der_len = int.from_bytes(blob[2:2 + nlen], 'big')
+        hdr = 2 + nlen
+    if der_len < 32 or hdr + der_len > len(blob):
+        sys.exit(f'repack_signed: {label} truncated ASN.1 DER SignedData ({hdr + der_len} > {len(blob)})')
+    if OID_SIGNED_DATA not in blob[:hdr + der_len] or OID_SPC_INDIRECT not in blob[:hdr + der_len]:
+        sys.exit(f'repack_signed: {label} WIN_CERTIFICATE missing PKCS#7 signedData / Authenticode SPC_INDIRECT_DATA OID')
+
+
+blobs = {}
 for name in names:
     p = os.path.join(signed_dir, name)
     if not os.path.isfile(p):
@@ -43,10 +113,39 @@ for name in names:
     dd = opt + (96 if magic == 0x10B else 112)
     if dd + 5 * 8 > len(data):
         sys.exit(f'repack_signed: {p} PE optional header too short')
+    checksum = struct.unpack_from('<I', data, opt + 64)[0]
+    if checksum == 0:
+        sys.exit(f'repack_signed: {p} PE OptionalHeader.CheckSum is 0 (expected signed PE checksum)')
     cert_off, cert_size = struct.unpack_from('<II', data, dd + 4 * 8)
-    if cert_off == 0 or cert_size < 8 or cert_off + cert_size > len(data):
-        sys.exit(f'repack_signed: {p} has no valid Authenticode signature (cert_off={cert_off}, cert_size={cert_size})')
-    print(f'repack_signed: Authenticode signature present on {name} ({cert_size} bytes @ 0x{cert_off:x})')
+    if cert_off == 0 or cert_size < 16 or cert_off + cert_size > len(data):
+        sys.exit(f'repack_signed: {p} has no valid Authenticode Security Directory (cert_off={cert_off}, cert_size={cert_size})')
+    dw_len, w_rev, w_type = struct.unpack_from('<IHH', data, cert_off)
+    if dw_len < 64 or dw_len > cert_size or cert_off + dw_len > len(data):
+        sys.exit(f'repack_signed: {p} invalid WIN_CERTIFICATE dwLength={dw_len} (cert_size={cert_size})')
+    if w_rev not in (0x0100, 0x0200) or w_type != 0x0002:
+        sys.exit(f'repack_signed: {p} unexpected WIN_CERTIFICATE revision=0x{w_rev:04x} type=0x{w_type:04x}')
+    verify_der_sequence(data[cert_off + 8:cert_off + dw_len], p)
+    blobs[name] = data
+    print(f'repack_signed: Authenticode PKCS#7 verified on {name} ({dw_len} bytes @ 0x{cert_off:x}, checksum=0x{checksum:08x})')
+
+# loader_pe_check on signed binaries (pure Python; works in CI jobs without llvm-mingw)
+loader_raw = blobs['steam_api.sporekit.dll']
+if b'sporekit-loader (SporeCoop)' not in loader_raw:
+    sys.exit('repack_signed: loader marker string missing from signed steam_api.sporekit.dll')
+want = re.findall(r'^\s*(\w+)\s*=\s*steam_api_orig\.\1\b', open(def_path, encoding='utf-8').read(), re.M)
+if len(want) < 15:
+    sys.exit(f'repack_signed: unexpected steam_api.def export count: {len(want)}')
+loader_exports = parse_pe_exports(loader_raw, 'steam_api.sporekit.dll')
+missing = [sym for sym in want if sym not in loader_exports]
+if missing:
+    sys.exit(f'repack_signed: signed steam_api.sporekit.dll missing exports: {missing}')
+kit_exports = parse_pe_exports(blobs['sporekit.dll'], 'sporekit.dll')
+if 'sporekit_boot' not in kit_exports:
+    sys.exit('repack_signed: signed sporekit.dll missing sporekit_boot export')
+coop_exports = parse_pe_exports(blobs['coop.dll'], 'coop.dll')
+if 'sporekit_mod_main' not in coop_exports:
+    sys.exit('repack_signed: signed coop.dll missing sporekit_mod_main export')
+print(f'repack_signed: loader_pe_check OK ({len(want)} steam_api forwarders, loader marker, sporekit_boot, sporekit_mod_main)')
 PY
 
 # 2. Verify VERSIONINFO survived signing intact.
@@ -73,11 +172,52 @@ cp "$STAGE/SporeCoop-$VER.pack" "$PACK"
 cp "$STAGE/SporeCoopSetup.exe" "$SETUP"
 (cd "$STAGE" && rm -f "$ZIP.tmp" && zip -qr "$ZIP.tmp" . && mv "$ZIP.tmp" "$ZIP")
 
-# 4. End-to-end byte-identity check: signed inputs == dist/SporeCoopSetup.exe == zip entries == pack entries.
-python3 - "$SIGNED" "$SETUP" "$ZIP" "$PACK" <<'PY'
-import hashlib, os, struct, sys, zipfile
+# 3b. ARC-03: refresh shipped DLL hashes in SYMBOLS.txt inside debug-symbols.tar.xz so signed
+#     releases ship accurate sha256 / repro-sha256 metadata matching the signed binaries.
+if [[ -s "$SYM_TAR" ]]; then
+    SYM_STAGE="$(mktemp -d "$STAGE/sym.XXXXXX")"
+    tar -xf "$SYM_TAR" -C "$SYM_STAGE"
+    SYM_NAME="SporeCoop-$VER-debug-symbols"
+    SYM_TXT="$SYM_STAGE/$SYM_NAME/SYMBOLS.txt"
+    test -s "$SYM_TXT" || { echo "repack_signed: $SYM_TXT missing inside $SYM_TAR" >&2; exit 1; }
+    python3 - "$SYM_TXT" "$SIGNED" "$ROOT/tools/pe_version.py" <<'PY'
+import hashlib, os, subprocess, sys
 
-signed_dir, setup_path, zip_path, pack_path = sys.argv[1:5]
+sym_txt, signed_dir, pe_ver = sys.argv[1:4]
+dlls = ('coop.dll', 'sporekit.dll', 'steam_api.sporekit.dll')
+new_shipped = {}
+for name in dlls:
+    p = os.path.join(signed_dir, name)
+    sha = hashlib.sha256(open(p, 'rb').read()).hexdigest()
+    repro = subprocess.check_output([sys.executable, pe_ver, '--repro-sha256', p], text=True).split()[0]
+    new_shipped[name] = f'shipped {name} sha256 {sha} repro-sha256 {repro}\n'
+
+lines = open(sym_txt, encoding='utf-8').readlines()
+out, seen = [], set()
+for ln in lines:
+    parts = ln.split()
+    if len(parts) >= 4 and parts[0] == 'shipped' and parts[1] in new_shipped:
+        out.append(new_shipped[parts[1]])
+        seen.add(parts[1])
+    else:
+        out.append(ln)
+for name in dlls:
+    if name not in seen:
+        out.append(new_shipped[name])
+open(sym_txt, 'w', encoding='utf-8').writelines(out)
+PY
+    mtime="${SOURCE_DATE_EPOCH:-$(git -C "$ROOT" log -1 --format=%ct 2>/dev/null || echo 0)}"
+    tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$mtime" -C "$SYM_STAGE" -cf - "$SYM_NAME" \
+        | xz -T0 -6 > "$SYM_TAR.tmp"
+    mv "$SYM_TAR.tmp" "$SYM_TAR"
+    echo "repack_signed: refreshed shipped hashes in $(basename "$SYM_TAR")"
+fi
+
+# 4. End-to-end byte-identity check: signed inputs == dist/SporeCoopSetup.exe == zip entries == pack entries == SYMBOLS.txt.
+python3 - "$SIGNED" "$SETUP" "$ZIP" "$PACK" "$SYM_TAR" "$VER" <<'PY'
+import hashlib, os, struct, sys, tarfile, zipfile
+
+signed_dir, setup_path, zip_path, pack_path, sym_tar, ver = sys.argv[1:7]
 sha = lambda b: hashlib.sha256(b).hexdigest()
 
 want = {
@@ -132,5 +272,12 @@ pack_map = {
 for name, ppath in pack_map.items():
     assert pack_hashes.get(ppath) == want[name], f'pack {ppath} hash mismatch'
 
-print(f'repack_signed: OK (all 4 signed PE binaries verified in setup, zip, and pack)')
+if os.path.isfile(sym_tar):
+    with tarfile.open(sym_tar, 'r:xz') as tf:
+        sym_txt = tf.extractfile(f'SporeCoop-{ver}-debug-symbols/SYMBOLS.txt').read().decode('utf-8')
+    for name in ('coop.dll', 'sporekit.dll', 'steam_api.sporekit.dll'):
+        needle = f'shipped {name} sha256 {want[name]} '
+        assert needle in sym_txt, f'SYMBOLS.txt missing updated signed hash for {name}'
+
+print('repack_signed: OK (all 4 signed PE binaries verified in setup, zip, pack, and debug-symbols SYMBOLS.txt)')
 PY
