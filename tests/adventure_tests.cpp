@@ -2405,6 +2405,90 @@ static void test_paused_departure()
     }
 }
 
+static void test_compact_evicted_baseline()
+{
+    using namespace adventure;
+    using Kind = GuestJournal::ActionKind;
+    wire::Key3 mission{{11, 22, 33}};
+    HostJournal host;
+    host.start_run(mission, 17);
+    CHECK(host.commit_death(42, 1));
+    CHECK(host.commit_death(42, 2));
+    wire::adventure::GoalData goal{0, 0, kGoalKindBring, 1, 0, 3, 0, 0};
+    CHECK(host.commit_goal_delta(goal, 3));
+    CHECK(host.commit_goal_delta(goal, -1)); // a fresh guest must still receive positive progress
+    goal.slot = 1;
+    CHECK(host.commit_goal_delta(goal, 3)); // completed
+    goal.slot = 2;
+    for (size_t n = 0; n < HostJournal::kMaxEntries + 100; ++n)
+        CHECK(host.commit_goal_delta(goal, n % 2 == 0 ? 1 : -1));
+    CHECK(host.commit_outcome(5));
+    CHECK(host.entries.size() == HostJournal::kMaxEntries);
+    auto replay = host.entries_after(0);
+    CHECK(replay.size() == HostJournal::kMaxEntries + 4);
+    CHECK(replay.front().kind == EntryKind::Death && replay.front().object_id == 42 && replay.front().deaths == 2);
+    CHECK(host.entries_after(2).size() + 1 == replay.size());
+
+    GuestJournal guest;
+    std::map<uint32_t, uint8_t> deaths;
+    std::map<uint32_t, uint32_t> progress;
+    CHECK(guest.on_welcome(mission, 17, 0, 5, host.next_seq));
+    // The replay may arrive many frames after WELCOME. Never skip the prefix just because the queue is empty.
+    CHECK(guest.next_action(0, 3).kind == Kind::None && guest.applied_seq == 0);
+    for (int page = 0; page < 12 && !guest.outcome_applied; ++page) {
+        guest.on_welcome(mission, 17, 0, 5, host.next_seq);
+        for (const auto& entry : host.entries_after(guest.applied_seq))
+            guest.enqueue(entry);
+        for (;;) {
+            auto a = guest.next_action(0, 3);
+            if (a.kind == Kind::None)
+                break;
+            if (a.kind == Kind::ApplyDeath)
+                deaths[a.entry.object_id] = a.entry.deaths;
+            else if (a.kind == Kind::ApplyGoal)
+                progress[a.entry.goal.slot] = a.entry.goal.count;
+            else if (a.kind == Kind::ApplyGoalUncredit)
+                progress[a.entry.goal.slot] = std::min(progress[a.entry.goal.slot], a.entry.goal.count);
+        }
+    }
+    CHECK(guest.applied_seq == host.next_seq && guest.outcome_applied == 5);
+    CHECK(deaths[42] == 2);
+    CHECK(progress[0] == 2 && progress[1] == 3 && progress[2] == 0);
+    CHECK(goal_restore_in_progress(0, 16, 33));
+    CHECK(goal_restore_in_progress(33, 17, 2));
+    CHECK(!goal_restore_in_progress(16, 16, 33));
+    CHECK(!goal_restore_in_progress(32, 33, 33));
+    host.start_run(mission, 18);
+    CHECK(host.entries_after(0).empty());
+
+    // A broadcast WELCOME has no replay. A live delta or an already buffered high seq cannot stand
+    // in for the missing prefix. Retry on HELLO even if the sparse prefix spans multiple pages.
+    for (uint32_t id = 1; id <= GuestJournal::kMaxPending + 7; ++id) {
+        CHECK(host.commit_death(id, 1));
+        CHECK(host.commit_death(id, 2));
+    }
+    for (size_t n = 0; n < HostJournal::kMaxEntries; ++n)
+        CHECK(host.commit_goal_delta(goal, n % 2 == 0 ? 1 : -1));
+    CHECK(guest.on_welcome(mission, 18, 0, 3, host.next_seq, false));
+    CHECK(guest.enqueue(host.entries.back()));
+    CHECK(guest.next_action(0, 3).kind == Kind::None && guest.applied_seq == 0);
+    deaths.clear();
+    for (int page = 0; page < 4 && deaths.size() < GuestJournal::kMaxPending + 7; ++page) {
+        guest.on_welcome(mission, 18, 0, 3, host.next_seq);
+        auto batch = host.entries_after(guest.applied_seq, GuestJournal::kMaxPending);
+        CHECK(batch.size() == GuestJournal::kMaxPending);
+        for (const auto& entry : batch)
+            guest.enqueue(entry);
+        for (;;) {
+            auto a = guest.next_action(0, 3);
+            if (a.kind != Kind::ApplyDeath)
+                break;
+            deaths[a.entry.object_id] = a.entry.deaths;
+        }
+    }
+    CHECK(deaths.size() == GuestJournal::kMaxPending + 7 && deaths[42] == 2);
+}
+
 static void test_evicted_run_prefix()
 {
     using namespace adventure;
@@ -2457,6 +2541,7 @@ static void test_evicted_run_prefix()
 int main()
 {
     test_paused_departure();
+    test_compact_evicted_baseline();
     test_evicted_run_prefix();
     test_marker_sig();
     test_journal_and_late_join();

@@ -244,6 +244,11 @@ inline int credit_goal_steps(uint8_t done, int32_t have, uint32_t target_count)
     return std::min<int>((int32_t)target_count - have, 16);
 }
 
+inline bool goal_restore_in_progress(uint32_t before, uint32_t after, uint32_t target)
+{
+    return (before < after && after < target) || (target < after && after < before);
+}
+
 // Deduplicates follower K_PROPOSE_DELTA goal proposals by (goal, spatial1) so rapid pickups of distinct items
 // within 0.75 s are never suppressed while repeated callbacks for the same item/trigger are throttled (BUG-1737).
 struct FollowerProposalDedup {
@@ -1302,6 +1307,9 @@ struct HostJournal {
     uint32_t current_act = 0;
     uint8_t outcome = 0; // 0 playing, 5 success, 6 failure
     std::vector<JournalEntry> entries;
+    // One absolute value per evicted object/goal plus the last act and outcome. Keep original sequence
+    // numbers so a follower can resume in the middle of this sparse prefix after a bounded queue fills.
+    std::map<std::pair<EntryKind, uint64_t>, JournalEntry> baseline;
     // Per (act, slot) highest credited count recorded in this run (prevents duplicate commits)
     std::map<uint64_t, uint32_t> goal_counts;
     // Per non-creature object_id highest death count recorded
@@ -1311,8 +1319,21 @@ struct HostJournal {
 
     const JournalEntry* append_entry(const JournalEntry& e)
     {
-        if (entries.size() >= kMaxEntries)
+        if (entries.size() >= kMaxEntries) {
+            JournalEntry old = entries.front();
+            uint64_t key = 0;
+            auto kind = old.kind;
+            if (kind == EntryKind::Death)
+                key = old.object_id;
+            else if (kind == EntryKind::Goal || kind == EntryKind::GoalUncredit) {
+                key = goal_key(old.goal.act, old.goal.slot);
+                kind = EntryKind::Goal;
+                // A late joiner can start at zero even when the most recent change was a decrement.
+                old.kind = old.goal.count ? EntryKind::Goal : EntryKind::GoalUncredit;
+            }
+            baseline[{kind, key}] = old;
             entries.erase(entries.begin());
+        }
         entries.push_back(e);
         return &entries.back();
     }
@@ -1325,6 +1346,7 @@ struct HostJournal {
         current_act = 0;
         outcome = 0;
         entries.clear();
+        baseline.clear();
         goal_counts.clear();
         object_deaths.clear();
     }
@@ -1508,12 +1530,23 @@ struct HostJournal {
         return append_entry(e);
     }
 
-    std::vector<JournalEntry> entries_after(uint32_t seq) const
+    std::vector<JournalEntry> entries_after(uint32_t seq, size_t limit = SIZE_MAX) const
     {
         std::vector<JournalEntry> out;
-        for (const auto& e : entries)
+        if (!entries.empty() && seq < entries.front().seq - 1) {
+            for (const auto& [key, e] : baseline)
+                if (e.seq > seq)
+                    out.push_back(e);
+            std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.seq < b.seq; });
+            if (out.size() > limit)
+                out.resize(limit);
+        }
+        for (const auto& e : entries) {
+            if (out.size() >= limit)
+                break;
             if (e.seq > seq)
                 out.push_back(e);
+        }
         return out;
     }
 };
@@ -1525,6 +1558,8 @@ struct GuestJournal {
     uint32_t run_id = 0;
     uint32_t applied_seq = 0;
     uint32_t evicted_through = 0;
+    uint32_t replay_floor = 0;
+    uint32_t host_seq = 0;
     uint32_t host_act = 0;
     uint32_t host_state = 0;
     uint8_t outcome_applied = 0;
@@ -1534,14 +1569,15 @@ struct GuestJournal {
     {
         mission = {};
         run_id = 0;
-        applied_seq = evicted_through = 0;
+        applied_seq = evicted_through = replay_floor = host_seq = 0;
         host_act = 0;
         host_state = 0;
         outcome_applied = 0;
         pending.clear();
     }
 
-    bool on_welcome(const wire::Key3& m, uint32_t new_run_id, uint32_t h_act, uint32_t h_state, uint32_t h_seq)
+    bool on_welcome(const wire::Key3& m, uint32_t new_run_id, uint32_t h_act, uint32_t h_state, uint32_t h_seq,
+                    bool replay_follows = true)
     {
         if (new_run_id == 0)
             return false;
@@ -1551,8 +1587,9 @@ struct GuestJournal {
             mission = m;
             run_id = new_run_id;
         }
-        if (h_seq > HostJournal::kMaxEntries)
-            evicted_through = std::max(evicted_through, h_seq - (uint32_t)HostJournal::kMaxEntries);
+        host_seq = h_seq;
+        replay_floor = replay_follows && h_seq > HostJournal::kMaxEntries
+                           ? h_seq - (uint32_t)HostJournal::kMaxEntries : 0;
         host_act = h_act;
         host_state = h_state;
         return new_run;
@@ -1562,15 +1599,19 @@ struct GuestJournal {
     {
         if (run_id == 0 || e.seq == 0 || e.seq <= applied_seq)
             return false;
-        if (pending.count(e.seq))
-            return false;
-        if (pending.size() >= kMaxPending) {
+        if (!pending.count(e.seq) && pending.size() >= kMaxPending) {
+            // A dropped baseline record must be requested again before skipping any further gaps.
+            replay_floor = 0;
             if (e.seq >= pending.rbegin()->first)
                 return false;
+            evicted_through = std::min(evicted_through, pending.rbegin()->first - 1);
             pending.erase(std::prev(pending.end()));
         }
-        pending[e.seq] = e;
-        return true;
+        // Only a targeted WELCOME is followed by a reliable ordered replay. Confirm sparse gaps
+        // as each record arrives, never on WELCOME alone or a newer live broadcast.
+        if (replay_floor && e.seq <= host_seq)
+            evicted_through = std::max(evicted_through, std::min(replay_floor, e.seq));
+        return pending.emplace(e.seq, e).second;
     }
 
     enum class ActionKind : uint8_t {
@@ -1602,6 +1643,8 @@ struct GuestJournal {
                 out_entry = it->second;
                 return true;
             }
+            if (it->second.kind != EntryKind::Act)
+                return false;
         }
     }
 
@@ -1637,15 +1680,14 @@ struct GuestJournal {
     {
         if (run_id == 0 || local_state != 3)
             return {};
-        // HELLO retries cannot recover entries evicted by the host. Consume any locally
-        // buffered part of that prefix in order before continuing with retained history.
+        // Skip only gaps already covered by the ordered baseline, preserving locally buffered entries.
         if (applied_seq < evicted_through)
             applied_seq = pending.empty() ? evicted_through : std::min(evicted_through, pending.begin()->first - 1);
         auto it = pending.find(applied_seq + 1);
         if (it == pending.end()) {
             // If no pending entries, check if late-join welcome act is ahead of local_act (e.g., host jumped with no
             // journal entries yet, or initial act > 0). Only jump while host is actively playing or paused (3 or 4).
-            if (pending.empty() && (host_state == 3 || host_state == 4) && host_act > local_act) {
+            if (pending.empty() && applied_seq >= host_seq && (host_state == 3 || host_state == 4) && host_act > local_act) {
                 Action a;
                 a.kind = ActionKind::JumpToAct;
                 a.target_act = host_act;

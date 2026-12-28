@@ -404,6 +404,7 @@ enum class AdvJobKind : uint8_t {
     MirrorCreatureDeath = 15,
     PlayActorAnim = 16,
     SyncVehicles = 17,
+    RestoreGoal = 18,
 };
 struct DeferredActorAnim {
     game::LiveRef ref;
@@ -4766,6 +4767,27 @@ static void drain_adv_jobs_task(void*)
             if (state == 3 && act >= 0 && (uint32_t)act == job.goal.act)
                 apply_goal_uncredit_native(pm, job.goal);
             break;
+        case AdvJobKind::RestoreGoal: {
+            if (state != 3 || act < 0 || (uint32_t)act != job.goal.act || !is_run_follower())
+                break;
+            wire::adventure::GoalData local;
+            if (!read_goal_row(pm, goal_slot_ptr(pm, job.goal.slot), job.goal.act, local) || local.kind != job.goal.kind)
+                break;
+            // A compact record can move progress in either direction, including many more than the
+            // native 16-step budget. Keep the remaining work ahead of later deltas until the next tick.
+            if (local.count < job.goal.count)
+                apply_goal_credit_native(pm, job.goal);
+            else if (local.count > job.goal.count)
+                apply_goal_uncredit_native(pm, job.goal);
+            wire::adventure::GoalData after;
+            if (job.run_id == g_guest_journal.run_id && play_info(pm, state, act, completed) && act >= 0 &&
+                (uint32_t)act == job.goal.act && read_goal_row(pm, goal_slot_ptr(pm, job.goal.slot), job.goal.act, after) &&
+                goal_restore_in_progress(local.count, after.count, job.goal.count)) {
+                g_adv_jobs.push_front(std::move(job));
+                return;
+            }
+            break;
+        }
         case AdvJobKind::KillBuilding:
             if (live)
                 kill_building_by_id(job.obj_id, job.deaths);
@@ -5391,7 +5413,8 @@ static void guest_journal_tick(double now, void* pm, int32_t state, int32_t act)
         next_nonzero_nonce(g_visitor_nonce);
 
     bool caught_up = (g_guest_journal.run_id != 0) &&
-                     (state != 3 || g_guest_journal.pending.empty());
+                     (state != 3 || (g_guest_journal.pending.empty() &&
+                                     g_guest_journal.applied_seq >= g_guest_journal.host_seq));
     double hello_period = caught_up ? 5.0 : kHelloPeriod;
     if (now - g_last_hello_sent >= hello_period)
         send_guest_hello(m, now);
@@ -5410,7 +5433,9 @@ static void guest_journal_tick(double now, void* pm, int32_t state, int32_t act)
             skg::field<int32_t>(pm, 0xBC) = 1000;
     }
 
-    for (int guard = 0; guard < 16; guard++) {
+    if (!g_adv_jobs.empty() && g_adv_jobs.front().kind == AdvJobKind::RestoreGoal)
+        return;
+    for (int guard = 0; guard < 16 && g_adv_jobs.size() < kMaxAdvNativeJobs; guard++) {
         auto a = g_guest_journal.next_action((uint32_t)act, (uint32_t)state);
         if (a.kind == GuestJournal::ActionKind::None)
             break;
@@ -5418,18 +5443,16 @@ static void guest_journal_tick(double now, void* pm, int32_t state, int32_t act)
             queue_jump_to_act((int32_t)a.target_act);
             break;
         }
-        if (a.kind == GuestJournal::ActionKind::ApplyGoal) {
+        if (a.kind == GuestJournal::ActionKind::ApplyGoal || a.kind == GuestJournal::ActionKind::ApplyGoalUncredit) {
             AdvNativeJob job;
-            job.kind = AdvJobKind::CreditGoal;
+            const bool baseline = a.seq <= g_guest_journal.evicted_through;
+            job.kind = baseline ? AdvJobKind::RestoreGoal :
+                       a.kind == GuestJournal::ActionKind::ApplyGoal ? AdvJobKind::CreditGoal : AdvJobKind::UncreditGoal;
             job.run_id = g_guest_journal.run_id;
             job.goal = a.entry.goal;
             queue_adv_job(std::move(job));
-        } else if (a.kind == GuestJournal::ActionKind::ApplyGoalUncredit) {
-            AdvNativeJob job;
-            job.kind = AdvJobKind::UncreditGoal;
-            job.run_id = g_guest_journal.run_id;
-            job.goal = a.entry.goal;
-            queue_adv_job(std::move(job));
+            if (baseline)
+                break;
         } else if (a.kind == GuestJournal::ActionKind::ApplyDeath) {
             AdvNativeJob job;
             job.kind = AdvJobKind::KillBuilding;
@@ -5545,7 +5568,7 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
         send_to_peer(from, wire::adventure::K_WELCOME, w, true);
 
         uint32_t since = (msg.hdr.run_id == g_host_journal.run_id && !new_visitor) ? msg.last_seq : 0u;
-        auto replay = g_host_journal.entries_after(since);
+        auto replay = g_host_journal.entries_after(since, GuestJournal::kMaxPending);
         for (const auto& e : replay)
             send_journal_entry(from, e, false);
         refresh_party_active_members();
@@ -5571,7 +5594,8 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
         if (g_guest_finished_run != 0 && msg.hdr.run_id == g_guest_finished_run &&
             (msg.state == 5 || msg.state == 6))
             return;
-        bool is_new = g_guest_journal.on_welcome(msg.hdr.mission, msg.hdr.run_id, msg.act, msg.state, msg.seq);
+        bool is_new = g_guest_journal.on_welcome(msg.hdr.mission, msg.hdr.run_id, msg.act, msg.state, msg.seq,
+                                                 msg.visitor_id != 0 && msg.visitor_id == g_visitor_nonce);
         if (is_new) {
             g_guest_finished_run = 0;
             bool av_dead = false;
