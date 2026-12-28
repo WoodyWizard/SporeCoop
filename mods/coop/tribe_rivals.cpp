@@ -394,6 +394,16 @@ LIFECYCLE_STATE(
                (g_host_unlock_advance_pending ? 1u : 0u);
     });
 
+static StarterTools g_starter_tools;
+
+uint16_t starter_tool_mask()
+{
+    if (g_starter_tools.pair)
+        return g_starter_tools.pair;
+    // Legacy saves have no separate starter record. Keep the unique-pair fallback.
+    return tribe::read_unlocked_tool_mask();
+}
+
 static void flush_tool_ui_unlocks_task(void*)
 {
     g_tool_ui_unlock_queued = false;
@@ -409,6 +419,10 @@ static void flush_tool_ui_unlocks_task(void*)
     // P1-23 / P1-21: Skip tools whose key is already present in cTribeUI+0xA8 (even when Planner close zeroed val=0)
     // so repeated FoodTotal / conquest syncs never spam NEW! badges or unlock notifications.
     uint16_t existing = tribe::read_unlocked_tool_mask();
+    if (is_host() && active() && !g_starter_tools.pair) {
+        if (void* pt = tribe::player_tribe(); pt && !tribe_hut_tier(pt))
+            g_starter_tools.observe(existing);
+    }
     for (int kind : kinds) {
         if (kind < kMinToolKind || kind > kMaxToolKind)
             continue;
@@ -4825,6 +4839,7 @@ static void store_load_if_opened()
     if (!w || ser == g_store_serial)
         return;
     g_store_serial = ser;
+    g_starter_tools.load(*w);
     g_stored_assign.clear();
     const pstore::Record* rec = w->get_world("tribe.rivals");
     if (!rec || (rec->ver != 1 && rec->ver != 2))
@@ -4846,13 +4861,14 @@ static void store_load_if_opened()
 static void store_save(pstore::Store& st, int64_t now)
 {
     // BUG-2005: Save & Quit can flush the world store after mode_id() has already transitioned away from kTribe.
-    bool has_state = !g_stored_assign.empty();
+    bool has_state = g_starter_tools.pair || !g_stored_assign.empty();
     for (int p = 1; !has_state && p < rivals::kMaxPlayers; p++)
         has_state = (g_owned[p].ptr != nullptr);
     if (!g_rivals_tribe_fix || !g_store_serial || g_store_serial != store::serial() || &st != store::world() ||
         !is_host() || !rivals::enabled() || !rivals::stage_is_rivals(rivals::Stage::Tribe) ||
         (!active() && !has_state))
         return;
+    g_starter_tools.save(st);
     // Update stored assignments from live owned tribes, while preserving offline players' persisted assignments.
     for (int p = 1; p < rivals::kMaxPlayers; p++) {
         if (!g_owned[p].ptr || !tribe_alive(g_owned[p].ptr, g_owned[p].serial))
@@ -5449,6 +5465,7 @@ LIFECYCLE_HOOK("tribe_rivals.session", lifecycle::kSessionEnd, -5,
                    g_pack_pets.clear_all();
                    g_away_ops.clear();
                    g_stored_assign.clear();
+                   g_starter_tools = {};
                    g_store_serial = 0;
                    g_host_away_food_until = -100.0;
                    g_host_away_food_world = 0;
@@ -5467,6 +5484,7 @@ LIFECYCLE_HOOK("tribe_rivals.world", lifecycle::kWorldChange, -5,
                        return;
                    }
                    g_stored_assign.clear();
+                   g_starter_tools = {};
                    g_store_serial = 0;
                    reset_runtime(false);
                },
@@ -5579,6 +5597,11 @@ void tick(double now)
     store_load_if_opened();
 
     if (is_host()) {
+        // Observe tier zero even if no guest has opened the planner or placed a rack yet.
+        if (!g_starter_tools.pair) {
+            if (void* pt = tribe::player_tribe(); pt && !tribe_hut_tier(pt))
+                g_starter_tools.observe(tribe::read_unlocked_tool_mask());
+        }
         // BUG-1719 / BUG-1717: Top-of-tick safety reset for conquer hint and away food visit budget.
         g_conquer_hint_owner = kNoOwner;
         if (now > g_host_away_food_until)

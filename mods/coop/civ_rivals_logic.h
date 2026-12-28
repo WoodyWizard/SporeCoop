@@ -267,6 +267,9 @@ struct NationMemory {
             if (c.pol_id == sv.pol_id && c.city_count > 0 && !is_taken(c.pol_id))
                 return c.pol_id;
         }
+        // An absent saved position can identify the first city only by exact political ID.
+        if (sv.cap_pos.x == 0 && sv.cap_pos.y == 0 && sv.cap_pos.z == 0)
+            return 0;
         // Fallback: position match (e.g. after a save/reload)
         uint32_t best_pol = 0;
         float best_d = kCapitalMatchRadius;
@@ -280,6 +283,21 @@ struct NationMemory {
             }
         }
         return best_pol;
+    }
+
+    // Resolve disconnected owners too. AI, ownership, capture and victory all consult this table.
+    template <class OnRemap>
+    void resolve_claims(const std::vector<BaseCandidate>& live_civs, const std::vector<uint32_t>& taken, OnRemap remap)
+    {
+        for (auto& [key, saved] : by_key) {
+            if (key == "host" || std::find(taken.begin(), taken.end(), saved.pol_id) != taken.end())
+                continue;
+            uint32_t live = find_reclaim(key, live_civs, taken);
+            if (live && live != saved.pol_id) {
+                remap(key, saved.pol_id, live);
+                saved.pol_id = live;
+            }
+        }
     }
 
     // True if `pol_id` is remembered for a DIFFERENT player key (prevents a newcomer stealing a reconnecting peer's nation).
@@ -1639,6 +1657,13 @@ inline float influence_buy_civ_cost(int32_t base_price)
     return (float)(base_price * kCivMoneyPerInfluenceUnit);
 }
 
+// The generic ledger grants Influence immediately on success. A cached debit cannot authorize it.
+template <class Charge>
+bool charge_civ_influence(bool playable, uint8_t actor, int32_t price, Charge charge)
+{
+    return playable && charge(actor, influence_buy_civ_cost(price));
+}
+
 inline float civ_draft_payout_money(int32_t raw_payout)
 {
     if (raw_payout <= 0)
@@ -1853,6 +1878,21 @@ inline bool can_pick_starting_specialty(bool assigned, int owned_cities, int tar
     return true;
 }
 
+struct StartingSpecialty {
+    bool picked = false;
+    bool locked = false;
+    double takeover_at = -1.0;
+    int extra_vehicles = 0;
+
+    double elapsed(double now) const { return takeover_at >= 0.0 ? std::max(0.0, now - takeover_at) : 0.0; }
+
+    void on_world_change(bool keep_assignment)
+    {
+        if (!keep_assignment)
+            *this = {};
+    }
+};
+
 struct CivNpcSnapshot {
     uint32_t pol_id = 0;
     int specialty = -1; // 0=Military, 1=Religious, 2=Economic, -1=unknown
@@ -1969,6 +2009,19 @@ struct CityCounts {
     int total_contestable = 0;              // free_npc_cities + sum(non_cap_cities)
     int expansion_sites_left = 0;           // unspawned city sites remaining in cCivExpansion (+0xB0)
     bool allow_zero_contestable = true;     // H12-C2: allow tie-breaker when all non-capital cities are gone
+
+    void count_city(int owner, bool protected_capital)
+    {
+        if (owner >= 0 && owner < kMaxPlayers) {
+            ++total_cities[owner];
+            if (!protected_capital)
+                ++non_cap_cities[owner];
+        } else if (!protected_capital) {
+            ++free_npc_cities;
+        }
+        if (!protected_capital)
+            ++total_contestable;
+    }
 };
 
 struct StageWinEval {

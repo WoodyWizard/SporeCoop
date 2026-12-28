@@ -1194,18 +1194,12 @@ void SK_CDECL h_SpawnLoot(void* res, void* key, void* query, void* pos, float si
                                  uint32_t* out, int* nout)
 {
     bool fg = in_cell() && query && query == fg_query();
-    bool guest_local_loot = false;
-    if (fg && is_guest() && !g_solo) { // BUG-0205: our own pool while the host is away drops its own loot
-        // B10.4: exempt guest's local Goldie tutorial cell (so Spikes part token drops) and Cell Rivals local-tier kills.
-        if (allow_guest_local_loot(res, pos)) {
-            guest_local_loot = true;
-        } else {
-            // The gameplay cells of the pool are the host's (no PopulateMarker here either): loot the guest's
-            // game drops (a mirror broken or killed by the game here, DestroyCell(idx, 1)) would exist only on
-            // this machine and be purged as stray at the next state. The host drops its own, mirrored here.
-            g_n.loot_skipped++;
-            return;
-        }
+    // A replay is always host-owned, even near Goldie or a recent local break.
+    // Solo guests keep their own loot. In a shared pool only genuine local kills are exempt.
+    const bool guest_local_loot = fg && is_guest() && !g_solo;
+    if (suppress_loot(g_replay, guest_local_loot, [&] { return allow_guest_local_loot(res, pos); })) {
+        g_n.loot_skipped++;
+        return;
     }
     uint32_t before = fg ? pool_live() : 0;
     // the callers pass no list of the new cells (KillCell, E7ADD0, DestroyCell): ours records them

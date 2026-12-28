@@ -109,6 +109,104 @@ static void deferred_cell_kill()
     CHECK(hp == 6 && loot == 1);
 }
 
+static void deferred_guest_attack()
+{
+    modes::CellTasks attacks;
+    struct Cell { uint32_t id; int level, hp; };
+    Cell target{0x10005, 5, 6}, puppet{0x30009, 4, 6};
+    int attachments = 0, bites = 0, posts = 0;
+    void* ticket = nullptr;
+    bool presenting = true;
+    auto lookup = [&](uint32_t id) { return id == target.id ? &target : id == puppet.id ? &puppet : nullptr; };
+    auto hit = [&](int type, bool lethal = false) {
+        cellsync::dispatch_attack(attacks, 11, 4, target.id, puppet.id, lookup,
+            [&, type, lethal](Cell* c, Cell* pc) {
+                CHECK(!presenting); // neither DamageCell nor Bite may run in Present
+                if (lethal) {
+                    ++bites;
+                    return;
+                }
+                --c->hp;
+                int diff = scale_diff_levels(pc->level, c->level);
+                CHECK(diff == 3);
+                if (should_spawn_epic_leak(false, true, c->hp <= 0, type, diff)) {
+                    CHECK(!presenting); // CreateLeakAttachment -> CreateCellObject
+                    ++attachments;
+                }
+            }, [&](auto, void* t) { ticket = t; ++posts; }, nullptr);
+    };
+    hit(4);
+    hit(5); // two distinct hits on the same victim must both survive
+    hit(4, true);
+    CHECK(posts == 1 && target.hp == 6 && !attachments && !bites);
+    presenting = false;
+    attacks.drain(ticket, 11, 4);
+    CHECK(target.hp == 4 && attachments == 2 && bites == 1);
+
+    hit(4);
+    puppet.id += 0x10000; // same address and slot, new attacker
+    attacks.drain(ticket, 11, 4);
+    hit(5);
+    target.id += 0x10000;
+    attacks.drain(ticket, 11, 4);
+    hit(4, true);
+    attacks.drain(ticket, 11, 5); // pool address reused after load
+    hit(4);
+    attacks.reset(); // disconnected
+    attacks.drain(ticket, 11, 4);
+    CHECK(target.hp == 4 && attachments == 2 && bites == 1);
+}
+
+static void deferred_mirror_death()
+{
+    modes::CellTasks kills;
+    const uint32_t host = 0x10007, local = 0x20005;
+    struct State { uint32_t local; bool died; int hp; };
+    std::unordered_map<uint32_t, State> mirrors{{host, {local, true, 0}}};
+    std::unordered_map<uint32_t, uint32_t> host_of{{local, host}};
+    uint32_t live = local;
+    int hp = 6, deaths = 0, loot = 0;
+    bool presenting = true;
+    void* ticket = nullptr;
+    auto defer = [&](uint32_t id, auto action) {
+        kills.kill(id, 11, 4, [&](uint32_t i) { return i == live ? &hp : nullptr; }, action,
+                   [&](auto, void* t) { ticket = t; }, nullptr);
+    };
+    // A local cell broke at (2, 3) after solo ended. A nearby mirror dies 0.5 s later.
+    auto recent_break = [] { return 10.5 - 10.0 < 2.0 && std::hypot(4.f - 2.f, 3.f - 3.f) < 5.f; };
+    CHECK(!cellsync::suppress_loot(false, true, recent_break)); // legitimate local loot
+    CHECK(cellsync::suppress_loot(true, false, recent_break)); // replay also overrides the solo exemption
+    auto sample = [&] {
+        cellsync::defer_mirror_death(host, local, mirrors, host_of, defer, [&](int* victim, int host_hp) {
+            CHECK(!presenting);
+            *victim = host_hp;
+            ++deaths;
+            if (!cellsync::suppress_loot(true, true, recent_break))
+                ++loot;
+        });
+    };
+    sample();
+    sample();
+    CHECK(hp == 6 && !deaths && !loot);
+    presenting = false;
+    kills.drain(ticket, 11, 4);
+    CHECK(hp == 0 && deaths == 1 && !loot);
+
+    hp = 6;
+    sample();
+    live += 0x10000; // same slot, different local cell
+    kills.drain(ticket, 11, 4);
+    live = local;
+    sample();
+    host_of[local] += 0x10000; // same local slot, different host generation
+    kills.drain(ticket, 11, 4);
+    host_of[local] = host;
+    sample();
+    mirrors.at(host).died = false; // superseded by a live sample
+    kills.drain(ticket, 11, 4);
+    CHECK(hp == 6 && deaths == 1 && !loot);
+}
+
 static void cell_mirror_priority()
 {
     modes::CellTasks creates;
@@ -895,6 +993,8 @@ int main(int argc, char** argv)
     slots();
     deferred_cell_removal();
     deferred_cell_kill();
+    deferred_guest_attack();
+    deferred_mirror_death();
     cell_mirror_priority();
     cell_task_reentry();
     cell_message_tasks();

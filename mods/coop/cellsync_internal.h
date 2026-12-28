@@ -11,6 +11,43 @@
 
 namespace cellsync {
 
+// Cell objects live in the Cell pool, outside the cGameData list used by game::LiveRef.
+// Their live references are full slot + generation indices within one pool and stage epoch.
+template<class Queue, class Lookup, class Apply, class Post, class Task>
+void dispatch_attack(Queue& queue, uintptr_t pool, uint32_t epoch, uint32_t victim, uint32_t attacker,
+                     Lookup lookup, Apply apply, Post post, Task drain)
+{
+    // CellTasks coalesces by key. Give each hit a separate slot, even for the same pair.
+    const uint32_t order = queue.pool == pool && queue.epoch == epoch ? (uint32_t)queue.actions.size() : 0;
+    queue.request(order, pool, epoch, [=] {
+        auto* c = lookup(victim);
+        auto* pc = attacker ? lookup(attacker) : nullptr;
+        if (c && (!attacker || pc))
+            apply(c, pc);
+    }, post, drain);
+}
+
+// CellTasks checks the local pool generation. The mirror may have been removed, rebound
+// or superseded by a newer live sample even if the local cell still exists.
+template<class Mirrors, class Owners, class Defer, class Replay>
+void defer_mirror_death(uint32_t host, uint32_t local, const Mirrors& mirrors, const Owners& owners,
+                        Defer defer, Replay replay)
+{
+    defer(local, [=, &mirrors, &owners](auto* victim) {
+        auto m = mirrors.find(host);
+        auto owner = owners.find(local);
+        if (m != mirrors.end() && m->second.local == local && m->second.died &&
+            owner != owners.end() && owner->second == host)
+            replay(victim, m->second.hp);
+    });
+}
+
+template<class LocalLoot>
+bool suppress_loot(bool replay, bool shared_pool, LocalLoot local_loot)
+{
+    return replay || (shared_pool && !local_loot());
+}
+
 // P1-08: Host SoftBodyLod ActiveBox exemption for off-screen partner puppets, partner-visible poison clouds (5),
 // and partner-visible poison-capable NPCs (cellType == 2 with modelData +0x1270 != 0).
 inline bool soft_lod_keep_in_active_box(bool is_puppet, int cell_type, bool is_poison_npc, bool in_partner_view_box)
@@ -232,6 +269,7 @@ struct Mirror {
     int hp = 6;
     double seen = 0;
     float scale = 0; // the host's world scale G+0x514C of the sample (0: an older host without it)
+    bool died = false; // latest host sample marks this cell dying or dead
     bool product = false; // BUG-0958: a player's product on the host (+0x110: a poison cloud), state flag 4
     bool own_product = false; // BUG-1513: and it is OUR product (the host made it for our puppet), state flag 8
     bool mate = false;    // BUG-1649: host's own mate or another guest's mate copy, state flag 0x80

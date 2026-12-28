@@ -13,6 +13,7 @@
 
 #include "i18n.h"
 #include "net/buffer.h"
+#include "player_store.h"
 #include "rivals_logic.h"
 
 namespace tribe_rivals {
@@ -789,23 +790,67 @@ inline OrderDecision decide_host_order(bool rivals_active, int action, uint8_t s
 }
 
 // ---------------- BUG-1554 & BUG-1777 (TRIBE-08): Guest tool/hut purchase routing & food cost ----------------
-// The Village Planner on a fresh save offers one weapon/instrument pair. Check the host's
-// map for a unique complete pair so individual or ambiguous host rewards cannot grant a rack.
-// See docs/re/tribe.md#tribe-planner-starter-pairs.
+// Stock pairs from docs/re/tribe.md#tribe-planner-starter-pairs. Never infer a starter
+// from a map with multiple complete pairs. Also accept an isolated Spears + Didgeridoos loadout.
+inline uint8_t planner_starter_pair(uint16_t planner)
+{
+    constexpr uint8_t spears_horns = (1u << 2) | (1u << 3);
+    constexpr uint8_t axes_didgeridoos = (1u << 1) | (1u << 5);
+    constexpr uint8_t torches_maracas = (1u << 0) | (1u << 4);
+    constexpr uint8_t spears_didgeridoos = (1u << 2) | (1u << 5);
+    if ((planner & 0x3Fu) == spears_didgeridoos)
+        return spears_didgeridoos;
+    if ((planner & 0x3Fu) == (spears_didgeridoos | torches_maracas))
+        return 0;
+    uint8_t pair = 0;
+    for (auto candidate : {spears_horns, axes_didgeridoos, torches_maracas}) {
+        if ((planner & candidate) != candidate)
+            continue;
+        if (pair)
+            return 0;
+        pair = candidate;
+    }
+    return pair;
+}
+
+// The first pair belongs to the campaign. Later host rewards never change it.
+struct StarterTools {
+    static constexpr const char* record = "tribe.rivals.starter";
+    uint8_t pair = 0;
+    std::string world;
+
+    void observe(uint16_t planner)
+    {
+        if (!pair)
+            pair = planner_starter_pair(planner);
+    }
+
+    void load(const pstore::Store& st)
+    {
+        // The host can receive the starter before the first save gives the world its slot.
+        if (!world.empty() && world != st.world)
+            pair = 0;
+        world = st.world;
+        const auto* r = st.get_world(record);
+        if (r && r->ver == 1 && r->data.size() == 1 && r->data[0] && planner_starter_pair(r->data[0]) == r->data[0])
+            pair = r->data[0];
+    }
+
+    void save(pstore::Store& st) const
+    {
+        const auto* r = st.get_world(record);
+        if (pair && world == st.world && (!r || r->ver == 1))
+            st.put_world(record, 1, {pair});
+    }
+};
+
 inline bool rival_tool_unlocked(int type, uint32_t tier, uint16_t planner)
 {
     if (type < kMinToolKind || type > kMaxToolKind)
         return false;
     if (tier >= 1u || type == 1 || type == 2 || type == 4 || type == 5 || type == 7 || type == 8)
         return true;
-    constexpr uint16_t spears_horns = (1u << 2) | (1u << 3);
-    constexpr uint16_t axes_didgeridoos = (1u << 1) | (1u << 5);
-    constexpr uint16_t torches_maracas = (1u << 0) | (1u << 4);
-    bool spears = (planner & spears_horns) == spears_horns;
-    bool didgeridoos = (planner & axes_didgeridoos) == axes_didgeridoos;
-    if (spears == didgeridoos || (planner & torches_maracas) == torches_maracas)
-        return false;
-    return type == (spears ? 3 : 6);
+    return (planner_starter_pair(planner) & (1u << (type - 1))) != 0;
 }
 
 // Verified stock Spore costs: weapons (1..3) and instruments (4..6) cost 25 food; gathering/fishing/healing (7..9) cost 20 food.

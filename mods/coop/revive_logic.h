@@ -161,6 +161,23 @@ struct GuestAccount {
     bool own_wallet = false;
 };
 
+enum PriceKind : uint8_t {
+    kPriceNone = 0,
+    kPricePool = 1,   // the shared pool (the host's total: everybody's DNA)
+    kPriceWallet = 2, // the downed player's own wallet (the host's own DNA, or a guest's book on the host)
+    kPriceDebt = 3,   // own progress: a debt on its bar, paid from its next gains
+};
+struct Price {
+    PriceKind kind = kPriceNone;
+    float amount = 0;
+};
+enum Result : uint8_t { R_REVIVED = 1, R_EXPIRED = 2 };
+struct Verdict {
+    uint32_t id = 0;
+    uint8_t result = 0;
+    Price price;
+};
+
 struct Watch {
     uint32_t id = 0;        // the downed game's knockout number (it counts up)
     bool active = false;
@@ -169,18 +186,25 @@ struct Watch {
     bool gave_up = false;   // its player gave up (hold G, coop.revive giveup) or its game killed it another way
     GuestAccount guest{};
     bool interrupted = false;
-    double awaiting_death_until = -1; // held HP may still be on the wire after K_RESULT
+    double retry_at = -1; // K_RESULT can lag behind a stream of held-HP updates.
+    Price charged{};
 
     // A state gap hides the line, but the guest is still down until a verdict or cancellation.
     bool pending() const { return active || interrupted; }
 
-    bool blocks_helper() const { return pending() || awaiting_death_until >= 0; }
-    void death_confirmed() { awaiting_death_until = -1; }
+    bool blocks_helper() const { return pending() || retry_at >= 0; }
+    void death_confirmed() { retry_at = -1; }
 
-    void observe_peer(double now, bool dead, float standing_hp)
+    // Only fresh standing health or PF_DEAD can confirm recovery from this knockout.
+    // Resend its original verdict at the guest request cadence, without charging twice.
+    Verdict observe_peer(double now, bool dead, float standing_hp)
     {
-        if (dead || now >= awaiting_death_until || standing_hp > kHoldHealth + 1.f)
+        if (dead || standing_hp > kHoldHealth + 1.f)
             death_confirmed();
+        if (retry_at < 0 || now < retry_at || !(standing_hp > 0))
+            return {};
+        retry_at = now + kRequestS;
+        return {id, R_EXPIRED, charged};
     }
 
     void give_up()
@@ -196,10 +220,11 @@ struct Watch {
             begin = now - kWindowS;
     }
 
-    void finish(bool lethal, double now, bool dead = false)
+    void finish(bool lethal, double now, bool dead = false, Price price = {})
     {
         active = interrupted = false;
-        awaiting_death_until = lethal && !dead ? now + 7.0 : -1;
+        retry_at = lethal && !dead ? now + kRequestS : -1;
+        charged = price;
     }
 
     // BUG-1924: a stale or missing position ends proximity credit only. A retry of this knockout
@@ -346,16 +371,6 @@ inline float dna_cost(float dna)
 {
     return std::isfinite(dna) && dna >= 1 ? std::min(std::floor(dna), std::ceil(dna * kCostShare)) : 0.f;
 }
-enum PriceKind : uint8_t {
-    kPriceNone = 0,
-    kPricePool = 1,   // the shared pool (the host's total: everybody's DNA)
-    kPriceWallet = 2, // the downed player's own wallet (the host's own DNA, or a guest's book on the host)
-    kPriceDebt = 3,   // own progress: a debt on its bar, paid from its next gains
-};
-struct Price {
-    PriceKind kind = kPriceNone;
-    float amount = 0;
-};
 struct PriceIn {
     bool own_price = true; // creature.revive_debt (off: #214's rule, kCostShare of the host's total for every death)
     int dna_mode = 0;      // own_progress::Mode as played: 0 own wallet, 1 shared, 2 own progress
@@ -425,14 +440,8 @@ inline bool sane_debt(float d) { return std::isfinite(d) && d >= 0 && d <= kMaxD
 //   K_CLEAR_CD guest -> host: u32 1         (CC-35: non-downed Sea Monster hatchling respawn cleared local revive CD)
 // A peer before creature 1.3 drops the type (unknown), and is sent none.
 enum Kind : uint8_t { K_DOWN = 0, K_GIVE_UP = 1, K_RESULT = 2, K_LINES = 3, K_CANCEL = 4, K_CLEAR_CD = 5 };
-enum Result : uint8_t { R_REVIVED = 1, R_EXPIRED = 2 };
 constexpr uint16_t kMaxTenths = 600; // a minute
 
-struct Verdict {
-    uint32_t id = 0;
-    uint8_t result = 0;
-    Price price;
-};
 inline void write_verdict(net::Writer& w, const Verdict& v)
 {
     w.u32(v.id);

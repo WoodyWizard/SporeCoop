@@ -7,6 +7,7 @@
 #include <set>
 #include <vector>
 
+#include "busy_model.h"
 #include "civ_logic.h"
 #include "civ_rivals_logic.h"
 #include "civ_wallet_logic.h"
@@ -16,6 +17,7 @@
 #include "ship_editor_logic.h"
 #define FIELDS_PORTABLE_ONLY
 #include "fields.h"
+#include "fields_wire.h"
 #undef FIELDS_PORTABLE_ONLY
 #define WOBJ_PORTABLE_ONLY
 #include "worldobj.h"
@@ -38,12 +40,17 @@ bool game::alive(const game::LiveRef& r)
     return r.p && r.p == current.p && r.serial == current.serial && r.noun == current.noun;
 }
 
+struct FieldBind : game::LiveRef {
+    uint16_t field_slot;
+    FieldBind(game::LiveRef ref, uint16_t slot = 0) : game::LiveRef(ref), field_slot(slot) {}
+};
+
 static void test_bound_field()
 {
     constexpr uint32_t citizen = 0x018EB4B7, vehicle = 0x018C6DE8;
     int slot;
     current = {&slot, 42, citizen};
-    std::map<uint32_t, game::LiveRef> binds{{0x10005, current}};
+    std::map<uint32_t, FieldBind> binds{{0x10005, {current, 5}}};
     auto lookup = [&](uint16_t id, uint32_t noun) {
         return wobj::bound_field(binds, id, noun);
     };
@@ -55,65 +62,150 @@ static void test_bound_field()
     current = {&slot, 43, citizen};
     CHECK(lookup(5, citizen) == nullptr);
     current = binds.begin()->second;
-    // The radius-limited guest sees only the second citizen. Both share a field ID.
-    int other;
-    struct Item { void* p; uint32_t id; };
-    int third;
-    std::vector<Item> items{{&other, 0x20005}, {&slot, 0x10005}, {&third, 6}};
-    for (int pass = 0; pass < 2; pass++) {
-        std::vector<uint16_t> sent;
-        wobj::each_field(items, [&](uint16_t id, void*, void*) { sent.push_back(id); }, nullptr);
-        CHECK(sent == std::vector<uint16_t>{6});
-        std::swap(items[0], items[1]);
-    }
-    binds.emplace(0x20005, game::LiveRef{&slot, 44, citizen});
-    CHECK(lookup(5, citizen) == nullptr); // two host serials share the wire id
+    binds.emplace(0x20005, FieldBind{{&slot, 44, citizen}, 6});
+    CHECK(wobj::field_slot(binds, 5, -1) < 0); // ambiguous legacy id
+    CHECK(wobj::field_slot(binds, 5, 1) == 5);
+    CHECK(wobj::field_slot(binds, 5, 2) == 6);
 }
 
 static void test_rebound_scale()
 {
     using namespace fields;
     constexpr uint32_t citizen = 0x018EB4B7;
-    const uint32_t scale = key(K_CIV_CITIZEN, F_SCALE, 5);
     const uint32_t other = key(K_SPACE_CITIZEN, F_SCALE, 5);
-    std::map<uint32_t, float> wanted{{scale, 2.f}, {other, 3.f}};
+    std::map<uint32_t, float> wanted{{other, 3.f}};
     float a = 1.f, b = 1.f;
     current = {&a, 42, citizen};
-    std::map<uint32_t, game::LiveRef> binds{{0x10005, current}};
-    auto apply = [&] {
-        auto* mirror = static_cast<float*>(wobj::bound_field(binds, 5, citizen));
-        if (mirror && wanted.count(scale))
-            *mirror = wanted.at(scale);
+    std::map<uint32_t, FieldBind> binds;
+    auto forget = [&](uint8_t kind, uint16_t id) { forget_values(wanted, kind, id); };
+    auto bind = [&](uint32_t id) {
+        auto& entry = wobj::bind_copy(binds, id, current, K_CIV_CITIZEN, forget);
+        return key(K_CIV_CITIZEN, F_SCALE, entry.field_slot);
     };
+    auto apply = [&] {
+        for (auto [k, value] : wanted) {
+            if ((k >> 24) != K_CIV_CITIZEN)
+                continue;
+            if (auto* mirror = static_cast<float*>(wobj::bound_field(binds, uint16_t(k), citizen)))
+                *mirror = value;
+        }
+    };
+    const auto old = bind(0x10005);
+    wanted[old] = 2.f;
     apply();
     CHECK(a == 2.f);
     current = {&b, 43, citizen};
-    binds.emplace(0x20005, current); // Next snapshot binds B before dropping A.
-    wobj::unbind(binds, binds.find(0x10005), K_CIV_CITIZEN,
-                 [&](uint8_t kind, uint16_t id) { forget_values(wanted, kind, id); });
-    CHECK(wobj::bound_field(binds, 5, citizen) == &b);
+    const auto fresh = bind(0x20005); // Next snapshot binds B before dropping A.
+    CHECK(old != fresh);
+    wobj::unbind(binds, binds.find(0x10005), K_CIV_CITIZEN, forget);
+    CHECK(wobj::bound_field(binds, uint16_t(fresh), citizen) == &b);
     apply(); // Still within the old field's twelve-second TTL.
-    CHECK(b == 1.f && !wanted.count(scale) && wanted.at(other) == 3.f);
-    wanted[scale] = 1.5f;
+    CHECK(b == 1.f && !wanted.count(old) && wanted.at(other) == 3.f);
+    wanted[fresh] = 1.5f;
     apply();
     CHECK(b == 1.5f);
 
-    // A distant citizen sent a scale but was never in the guest's WOBJ radius.
-    binds.clear();
+    // An unbound low slot must start clean even if a stale value was cached.
+    wobj::unbind(binds, binds.begin(), K_CIV_CITIZEN, forget);
     b = 1.f;
-    auto forget = [&](uint8_t kind, uint16_t id) { forget_values(wanted, kind, id); };
-    struct Item { void* p; uint32_t id; };
-    wobj::each_field(std::vector<Item>{{&a, 0x10005}}, [&](uint16_t id, void* p, void*) {
-        wanted[key(K_CIV_CITIZEN, F_SCALE, id)] = *static_cast<float*>(p);
-    }, nullptr);
-    CHECK(wanted.at(scale) == 2.f && !wobj::bound_field(binds, 5, citizen));
-    wobj::bind_copy(binds, 0x20005, current, K_CIV_CITIZEN, forget);
+    wanted[old] = a;
+    CHECK(!wobj::bound_field(binds, 5, citizen));
+    CHECK(bind(0x20005) == old);
     apply();
-    CHECK(b == 1.f && !wanted.count(scale) && wanted.at(other) == 3.f);
-    wanted[scale] = 1.25f; // First update after binding. A repeated snapshot keeps it.
-    wobj::bind_copy(binds, 0x20005, current, K_CIV_CITIZEN, forget);
+    CHECK(b == 1.f && !wanted.count(old) && wanted.at(other) == 3.f);
+    wanted[old] = 1.25f; // First update after binding. A repeated snapshot keeps it.
+    bind(0x20005);
     apply();
     CHECK(b == 1.25f);
+}
+
+static void test_delayed_citizen_scale()
+{
+    using namespace fields;
+    constexpr uint32_t citizen = 0x018EB4B7;
+    float a = 2.f, b = 1.f;
+    struct Item { void* p; uint32_t id; };
+    const Item old{&a, 0x10005}, fresh{&b, 0x20005};
+    auto send = [&](std::vector<Item> items) {
+        wobj::ScaleRows rows(K_CIV_CITIZEN, F_SCALE);
+        wobj::ScaleCensus census;
+        for (auto it : items)
+            census.observe(uint16_t(it.id));
+        for (auto it : items)
+            rows.append(it.id, *static_cast<float*>(it.p), census);
+        auto packets = fields_wire::encode(rows.normal);
+        for (auto& w : fields_wire::encode(rows.collisions))
+            packets.push_back(std::move(w));
+        return packets;
+    };
+    auto delayed = send({old});
+    std::map<uint32_t, FieldBind> binds;
+    auto resolve = [&](uint16_t low, int high) { return wobj::field_slot(binds, low, high); };
+    std::map<uint32_t, float> wanted;
+    auto forget = [&](uint8_t kind, uint16_t id) { forget_values(wanted, kind, id); };
+    auto receive = [&](const auto& packets) {
+        for (const auto& packet : packets) {
+            net::Reader reader(packet.data.data(), packet.size());
+            fields_wire::Batch batch;
+            CHECK(fields_wire::decode(reader, batch));
+            for (size_t j = 0; j < batch.ids.size(); ++j) {
+                int slot = wobj::scale_slot(batch, j, resolve);
+                if (slot >= 0)
+                    wanted[key(batch.kind, F_SCALE, slot)] = batch.vals[j * batch.fids.size()];
+            }
+        }
+        for (auto [k, v] : wanted)
+            if (auto* p = static_cast<float*>(wobj::bound_field(binds, uint16_t(k), citizen)))
+                *p = v;
+    };
+    current = {&a, 42, citizen};
+    wobj::bind_copy(binds, old.id, current, K_CIV_CITIZEN, forget);
+    wobj::unbind(binds, binds.begin(), K_CIV_CITIZEN, forget);
+    current = {&b, 43, citizen};
+    wobj::bind_copy(binds, fresh.id, current, K_CIV_CITIZEN, forget);
+    receive(delayed);
+    CHECK(b == 1.f && wanted.empty());
+    b = 1.5f;
+    auto both = send({old, fresh});
+    b = 1.f;
+    receive(both);
+    CHECK(b == 1.5f);
+
+    // The radius expands. Both exact scales must survive, in either host order.
+    current = {&a, 42, citizen};
+    wobj::bind_copy(binds, old.id, current, K_CIV_CITIZEN, forget);
+    a = 1.f;
+    receive(both);
+    CHECK(a == 2.f && wanted.size() == 2);
+    CHECK(wanted.at(key(K_CIV_CITIZEN, F_SCALE, resolve(5, 2))) == 1.5f);
+    CHECK(resolve(5, 1) != resolve(5, 2));
+    receive(send({fresh, old}));
+    CHECK(wanted.at(key(K_CIV_CITIZEN, F_SCALE, resolve(5, 1))) == 2.f);
+
+    // The unchanged 0.8.14 decoder sees F_SCALE only on unique lows.
+    float c = 3.f;
+    for (bool reverse : {false, true}) {
+        auto mixed = send({reverse ? old : fresh, reverse ? fresh : old, {&c, 6}});
+        std::vector<uint16_t> legacy;
+        for (const auto& w : mixed) {
+            fields_wire::Batch batch;
+            net::Reader reader(w.data.data(), w.size());
+            CHECK(fields_wire::decode(reader, batch));
+            if (batch.fids[0] == F_SCALE)
+                legacy.insert(legacy.end(), batch.ids.begin(), batch.ids.end());
+        }
+        CHECK(legacy == std::vector<uint16_t>{6});
+    }
+    fields_wire::Batch legacy{K_CIV_CITIZEN, {F_SCALE}, {5}, {1.75f}};
+    CHECK(wobj::scale_slot(legacy, 0, resolve) < 0);
+    wobj::unbind(binds, binds.find(fresh.id), K_CIV_CITIZEN, forget);
+    receive(fields_wire::encode(legacy));
+    CHECK(a == 1.75f);
+    legacy.fids.push_back(wobj::kSerialHigh);
+    for (float malformed : {-1.f, 0.5f, 65536.f, std::numeric_limits<float>::quiet_NaN()}) {
+        legacy.vals = {5.f, malformed};
+        CHECK(wobj::scale_slot(legacy, 0, resolve) < 0);
+    }
 }
 
 static void test_world_snapshots()
@@ -746,6 +838,85 @@ static void test_move_while_host_edits_city()
     CHECK(held(true, 273)); // purchase
 }
 
+static void test_planner_purchase()
+{
+    busy_model::HeldPump held;
+    const auto& row = *busy_model::row_of(stage_epoch::index_of(stage_epoch::kCiv));
+    const uint8_t cmd[] = {2, 3, 0}; // CMD_BUY, city 3, land
+    int city;
+    current = {&city, 17, 0x018C43E8};
+    uint8_t owner = 2;
+    int spawns = 0, slots = 1;
+    float money = 200;
+    bool present = true;
+    auto host_buy = [&](void* target, int loco) {
+        CHECK(!present);
+        CHECK(target == &city && loco == 0);
+        if (slots > 0 && can_pay(money, 100)) {
+            spawns++;
+            slots--;
+            money -= 100;
+        }
+    };
+    VehicleBuys buys;
+    std::vector<void*> tasks;
+    auto post = [&](void* ticket) { tasks.push_back(ticket); };
+    auto run = [&](void* ticket) {
+        auto b = buys.take(ticket, 7);
+        if (b.city && b.allowed(owner))
+            host_buy(b.city.p, b.loco);
+    };
+    auto dispatch = [&](const net::HeldCommands::Cmd& c) {
+        net::Reader r(c.bytes.data(), c.bytes.size());
+        CHECK(r.u8() == 2);
+        uint8_t ci = r.u8(), loco = r.u8();
+        CHECK(ci == 3);
+        CHECK(buys.request({current, 7, c.from, loco}, post));
+    };
+    CHECK(held.hold(row, 2, cmd, sizeof cmd, 11, 1.0));
+    held.tick(row, false, 11, 2.0, dispatch);
+    CHECK(spawns == 0 && tasks.empty());
+    for (int t = 3; t <= 7; ++t)
+        held.tick(row, true, 11, t, dispatch);
+    CHECK(held.q.run == 1 && spawns == 0 && money == 200);
+    CHECK(tasks.size() == 1);
+    if (tasks.empty())
+        return;
+    present = false;
+    run(tasks.back());
+    run(tasks.back());
+    CHECK(spawns == 1 && money == 100 && slots == 0);
+
+    auto submit = [&] { CHECK(buys.request({current, 7, 2, 0}, post)); };
+    submit();
+    run(tasks.back()); // cap reached before execution
+    slots = 1;
+    submit();
+    money = 50;
+    run(tasks.back()); // budget spent in the meantime
+    money = 100;
+    submit();
+    ++current.serial;
+    run(tasks.back()); // same address, different city
+    submit();
+    owner = 3;
+    run(tasks.back());
+    owner = 2;
+    submit();
+    buys.forget(2);
+    run(tasks.back());
+    submit();
+    CHECK(!buys.take(tasks.back(), 8).city);
+    submit();
+    auto old = tasks.back();
+    buys.clear();
+    submit();
+    run(old);
+    CHECK(spawns == 1 && money == 100);
+    run(tasks.back());
+    CHECK(spawns == 2 && money == 0);
+}
+
 static void test_vehicle_retarget_after_planner()
 {
     for (uint8_t latest : {kCmdMove, kCmdOrder}) {
@@ -949,6 +1120,7 @@ int main()
 {
     test_bound_field();
     test_rebound_scale();
+    test_delayed_citizen_scale();
     test_world_snapshots();
     test_money();
     test_audit_v1();
@@ -963,6 +1135,7 @@ int main()
     test_citizen_gestures();
     test_friendly_fire();
     test_move_while_host_edits_city();
+    test_planner_purchase();
     test_vehicle_retarget_after_planner();
     test_wp3_planner_turret_sell();
     test_space_planner_sync();

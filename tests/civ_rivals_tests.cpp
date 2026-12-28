@@ -140,6 +140,27 @@ static void test_combat_capture_and_capital_inviolability()
     assert(is_capital_city_pos({200, 200, 200}, nations, &cap_owner) == false);
 }
 
+static void test_influence_editor_load()
+{
+    rivals::Influence inf;
+    float native = 500, domestic = 0, expansion = 0;
+    auto buy = [&](bool playable) {
+        int32_t price = inf.buy_cost(1);
+        if (charge_civ_influence(playable, 1, price, [&](uint8_t pid, float cost) {
+                assert(playable && pid == 1);
+                return deduct_direct_wealth(native, domestic, expansion, cost);
+            }))
+            assert(inf.buy(1, price));
+    };
+    buy(false); // Host in editor. The guest's cached wealth covers the full price.
+    // kLoad restores the native balance, and the Influence ledger survives.
+    assert(inf.balance[1] == 0 && inf.buys[1] == 0 && native == 500);
+    buy(true); // Back in Civ.
+    assert(inf.balance[1] == 25 && inf.buys[1] == 1 && native == 0);
+    buy(true); // Native debit failed.
+    assert(inf.balance[1] == 25 && inf.buys[1] == 1 && native == 0);
+}
+
 static void test_npc_relations_and_influence()
 {
     NpcRelationTable tbl;
@@ -453,6 +474,83 @@ static void test_applied_draft_reclaim()
     assert(work.host.pending.empty() && work.preferred(3, did, original) == original);
     work.clear();
     assert(!work.held());
+}
+
+static void test_paid_land_rejoin_through_menu()
+{
+    constexpr uint32_t land = 0x7D433FADu, pol = 0x1001;
+    static const dbpf::Key paid{70, 71, 72};
+    static dbpf::Key visible;
+    static unsigned applications = 0, receipts = 0;
+    static DraftApplyMsg receipt;
+    static bool ready = false;
+    static DraftWork client{{nullptr, nullptr}, GuestDraftQueue([](const DraftApplyMsg& msg, uint8_t) {
+        assert(msg.target_pid == 3 && msg.design_id == land);
+        if (!ready)
+            return false;
+        visible = {msg.key[0], msg.key[1], msg.key[2]};
+        ++applications;
+        return true;
+    }, nullptr, [](const DraftApplyMsg& msg) {
+        receipt = msg;
+        ++receipts;
+    })};
+    static uint32_t paid_picks = 0;
+    static DraftWork server{{[](const HostDraftPick& pick) {
+        assert(pick.actor == 3 && pick.buyer == "buyer" && pick.pol_id == pol);
+        DraftApplyMsg msg{pick.actor, pick.item_id, {70, 71, 72}, 2};
+        server.host.sent(msg, false);
+        client.guest.receive(msg, 0, 3);
+        return true;
+    }, nullptr}, GuestDraftQueue(nullptr)};
+    server.host.snapshot(2, "winner", [](uint32_t id) { return id == land ? paid : dbpf::Key{}; });
+    assert(server.apply(1, land, paid, paid_picks, [](dbpf::Key) { return true; }));
+    server.forget(1, "buyer", pol);
+    server.host.reclaim(3, "buyer", pol);
+    server.host.drain(); // The host restored the nation and sent SK_DRAFT_APPLY to the menu.
+    assert(!client.guest.empty() && server.host.pending.empty());
+    const bool in_civ_session = false;
+    if (!client.keep_on_change(in_civ_session, false, true, {}))
+        client.clear();
+    assert(client.suspended && client.guest.schedule(2));
+    client.guest.drain(1, 2, !client.suspended);
+    assert(!applications && !receipts);
+    assert(client.keep_campaign(false, true, "game0/a.spo") && !client.suspended);
+    unsigned retries = 0;
+    auto retry = [&](bool here) {
+        server.host.retry([&](uint8_t pid) { return here && pid == 3; }, [&](const DraftApplyMsg& msg) {
+            ++retries;
+            client.guest.receive(msg, 0, 3);
+            return true;
+        });
+    };
+    retry(false);
+    retry(true);
+    retry(true);
+    assert(retries == 1 && client.guest.size() == 1);
+    for (int i = 0; i < 100; ++i) {
+        assert(client.guest.schedule(2));
+        client.guest.drain(2 + i * 0.25, 2, true);
+    }
+    assert(!receipts && !applications && client.guest.schedule(2));
+    ready = true;
+    client.guest.drain(30, 2, true);
+    assert(visible == paid && applications == 1 && paid_picks == 1 && client.guest.empty());
+    assert(receipts == 1);
+    server.host.confirm(1, receipt); // impostor
+    auto stale = receipt;
+    ++stale.key[2];
+    server.host.confirm(3, stale);
+    retry(false);
+    retry(true); // first valid ACK was lost
+    assert(retries == 2 && receipts == 2 && applications == 1 && client.guest.empty());
+    server.host.confirm(3, receipt);
+    retry(false);
+    retry(true);
+    assert(retries == 2 && server.host.unconfirmed.empty());
+    assert(!client.keep_campaign(false, true, "game1/a.spo"));
+    client.clear();
+    assert(!client.held());
 }
 
 static void test_draft_visible_models()
@@ -1190,6 +1288,34 @@ static void test_diplo_gift_capital_softlock_and_clean_notice()
     assert(n5.find("reclaimed") != std::string::npos);
 }
 
+static void test_specialty_editor_load()
+{
+    DraftWork work{{nullptr, nullptr}, GuestDraftQueue(nullptr)};
+    work.campaign = "game0/a.spo";
+    StartingSpecialty host{false, false, 10.0, 0};
+    StartingSpecialty guest{true, true, 20.0, 2};
+    auto change = [&](bool load, const std::string& key) {
+        bool keep = work.keep_on_change(true, load, !load, key);
+        host.on_world_change(keep);
+        guest.on_world_change(keep);
+        return keep;
+    };
+    auto can_pick = [&](double now) {
+        return can_pick_starting_specialty(true, 1, kCitySpecEconomic, host.picked || host.locked,
+                                            host.elapsed(now), host.extra_vehicles);
+    };
+    assert(can_pick(60.0)); // Host entered the editor 50 seconds into the window.
+    assert(change(true, {}));
+    assert(change(false, "game0/a.spo")); // Same one-city nation. No new assignment.
+    assert(!can_pick(310.0));
+    assert(change(false, "game0/a.spo") && !can_pick(310.0)); // refreshed Civ root
+    assert(can_pick(130.0) && !can_pick(130.1));
+    assert(guest.picked && guest.locked && guest.extra_vehicles == 2 && guest.takeover_at == 20.0);
+    assert(change(true, {}));
+    assert(!change(false, "game1/a.spo"));
+    assert(host.takeover_at < 0.0 && !guest.picked && !guest.locked && guest.extra_vehicles == 0);
+}
+
 static void test_guest_starting_specialty_pick()
 {
     // BUG-1590 / GD-37: one-time eligibility rule (1 city, !already_picked, <= 120 s window, 0 extra vehs)
@@ -1348,6 +1474,42 @@ static void test_wp3_rts_and_exp_fixes()
     assert(std::fabs(starting_rival_wealth(500.0f, 8000.0f, false) - 8000.0f) < 1e-3f);
     assert(std::fabs(starting_rival_wealth(12345.0f, 3000.0f, true) - 12345.0f) < 1e-3f);
     assert(starting_rival_wealth(-50.0f, 3000.0f, true) == 0.0f);
+}
+
+static void test_reloaded_offline_capital()
+{
+    constexpr uint32_t saved = 0x2282u, live = 0x3009u, land = 0x7D433FADu;
+    const Vec3 capital{105, 198, 302};
+    const std::vector<BaseCandidate> candidates{{live, capital, 1}, {0x3010u, {-200, 50, 100}, 1}};
+    NationMemory mem;
+    mem.remember("buyer", saved, {100, 200, 300}, kCitySpecMilitary, true);
+    HostDraftQueue draft{nullptr, nullptr};
+    draft.receive({255, land, "vehicle", "buyer", saved});
+    draft.receive({255, land, "vehicle", "other", saved});
+    draft.receive({255, land, "vehicle", "buyer", 0x3010u});
+    assert(mem.find_reclaim("buyer", candidates, {}) == live);
+    assert(mem.is_reserved_capital_pos(capital)); // capture is already forbidden
+
+    draft.resolve_claims(mem, candidates, {live});
+    assert(!mem.is_reserved_pol(live) && draft.pending.front().pol_id == saved); // taken
+    draft.resolve_claims(mem, candidates, {});
+    CityCounts cc{};
+    cc.present[0] = cc.present[1] = true;
+    for (int city = 0; city < 7; ++city)
+        cc.count_city(city < 4 ? 0 : 1, false);
+    cc.count_city(-1, mem.is_reserved_offline_capital(live, capital, true));
+    auto result = evaluate_stage_win(cc);
+    assert(result.has_winner && result.winner == 0 && result.qualified[0]);
+    assert(cc.total_contestable == 7 && cc.free_npc_cities == 0);
+    assert(mem.is_reserved_pol(live) && !mem.is_reserved_pol(saved)); // AI suppression
+    assert(mem.specialty_locked("buyer") && mem.is_reserved_offline_capital(live, capital, true));
+    assert(!mem.is_reserved_offline_capital(live, {-200, 50, 100}, false));
+    const auto free = mem.fresh_candidates("new", candidates, {});
+    assert(free.size() == 1 && free.front().pol_id == 0x3010u);
+    draft.reclaim(3, "buyer", live);
+    assert(draft.pending[0].actor == 3 && draft.pending[0].pol_id == live);
+    assert(draft.pending[1].actor == 255 && draft.pending[1].pol_id == saved);
+    assert(draft.pending[2].actor == 255 && draft.pending[2].pol_id == 0x3010u);
 }
 
 static void test_wp_d3_offline_capital_and_victory_softlock()
@@ -2174,6 +2336,7 @@ int main()
     test_base_distance_selection();
     test_combat_capture_and_capital_inviolability();
     test_offline_order_notice();
+    test_influence_editor_load();
     test_npc_relations_and_influence();
     test_gifts_and_stage_win();
     test_host_draft_dispatch();
@@ -2182,6 +2345,7 @@ int main()
     test_draft_save_slots();
     test_draft_buyer_rejoins();
     test_applied_draft_reclaim();
+    test_paid_land_rejoin_through_menu();
     test_draft_visible_models();
     test_paid_draft_and_regular_sync();
     test_first_draft_inside_editor();
@@ -2196,9 +2360,11 @@ int main()
     test_superweapon_borrow_safety();
     test_planner_sync_codec_and_wealth_clamp();
     test_diplo_gift_capital_softlock_and_clean_notice();
+    test_specialty_editor_load();
     test_guest_starting_specialty_pick();
     test_diplo_spend_and_city_catchup_stall();
     test_wp3_rts_and_exp_fixes();
+    test_reloaded_offline_capital();
     test_wp_d3_offline_capital_and_victory_softlock();
     test_expansion_sites_and_draft_defer_and_player_rel();
     test_coastal_capital_and_air_unlock_guards();

@@ -17,9 +17,11 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
+#include "game.h"
 #include "net/buffer.h"
 #include "net/held_cmds.h"
 
@@ -55,6 +57,39 @@ inline bool planner_holds_order(net::Reader r, bool live, FreeVehicle&& free_veh
         return true;
     return !free_vehicle(r.u16());
 }
+
+// Both the network handler and HeldPump dispatch inside Present. Post one task per
+// purchase so the engine pump can yield between spawns. Tickets outlive queue resets.
+struct VehicleBuys {
+    struct Buy {
+        game::LiveRef city;
+        uint32_t epoch;
+        uint8_t from, loco;
+        bool allowed(uint8_t owner) const { return owner == from || owner == kShared; }
+    };
+    std::map<uintptr_t, Buy> pending;
+    uintptr_t next = 0;
+
+    bool request(Buy b, auto post)
+    {
+        if (!b.city || b.loco > 2 || pending.size() >= net::HeldCommands::kMax)
+            return false;
+        pending.emplace(++next, b);
+        post(reinterpret_cast<void*>(next));
+        return true;
+    }
+
+    Buy take(void* ticket, uint32_t epoch)
+    {
+        auto node = pending.extract(reinterpret_cast<uintptr_t>(ticket));
+        if (node.empty() || node.mapped().epoch != epoch || !game::alive(node.mapped().city))
+            return {};
+        return node.mapped();
+    }
+
+    void forget(uint8_t id) { std::erase_if(pending, [id](const auto& p) { return p.second.from == id; }); }
+    void clear() { pending.clear(); }
+};
 
 // ---------------- money ----------------
 

@@ -855,12 +855,8 @@ static void send_lines(double now, bool any)
     g_lines_open = any;
 }
 
-static void send_free_expire(uint8_t v, uint32_t id)
+static void send_verdict(uint8_t v, const Verdict& vd)
 {
-    Verdict vd;
-    vd.id = id;
-    vd.result = R_EXPIRED;
-    vd.price = {};
     net::Writer o;
     o.u8(K_RESULT);
     o.u32(modes::current_world());
@@ -900,7 +896,9 @@ static void host_tick(double now, void* avatar, const std::vector<net::PlayerSta
         const bool dead_now = ps && (ps->flags & net::PF_DEAD) != 0;
         if (dead_now && !g_peer_was_dead[v] && !g_watch[v].pending())
             g_host_cd_until.erase(player_cd_key(v));
-        g_watch[v].observe_peer(now, dead_now, ps && standing(*ps) ? ps->health : 0.f);
+        const Verdict retry = g_watch[v].observe_peer(now, dead_now, ps && standing(*ps) ? ps->health : 0.f);
+        if (retry.id)
+            send_verdict(v, retry);
         g_peer_was_dead[v] = dead_now;
     }
     // a watched guest can leave this world or merely miss state updates for two seconds.
@@ -934,7 +932,6 @@ static void host_tick(double now, void* avatar, const std::vector<net::PlayerSta
         if (!w.active) {
             if (v != my && interrupted_expired(w, now, kWindowS)) {
                 const bool gave_up = w.gave_up;
-                w.finish(true, now, g_peer_was_dead[v]); // A stale position does not confirm death.
                 w.gave_up = false;
                 (gave_up ? g_gave_up : g_expired)++;
                 g_host_cd_until.erase(player_cd_key(v));
@@ -942,6 +939,7 @@ static void host_tick(double now, void* avatar, const std::vector<net::PlayerSta
                 vd.id = w.id;
                 vd.result = R_EXPIRED;
                 vd.price = charge(v);
+                w.finish(true, now, g_peer_was_dead[v], vd.price);
                 const std::string who = C.sess->name_of(v);
                 char b[256];
                 snprintf(b, sizeof b,
@@ -956,13 +954,8 @@ static void host_tick(double now, void* avatar, const std::vector<net::PlayerSta
                         break;
                     }
                 }
-                if (still_connected) {
-                    net::Writer o;
-                    o.u8(K_RESULT);
-                    o.u32(modes::current_world());
-                    write_verdict(o, vd);
-                    C.sess->send_reliable_to(v, net::MSG_RESCUE, o);
-                }
+                if (still_connected)
+                    send_verdict(v, vd);
                 g_lines_next = 0;
             }
             continue;
@@ -991,7 +984,6 @@ static void host_tick(double now, void* avatar, const std::vector<net::PlayerSta
         const Step st = step(w, near, now, kWindowS);
         if (st == Step::Waiting)
             continue;
-        w.finish(st == Step::Expired && v != my, now, g_peer_was_dead[v]); // one verdict per knockout
         const std::string who = C.sess->name_of(v);
         Verdict vd;
         vd.id = w.id;
@@ -1013,15 +1005,11 @@ static void host_tick(double now, void* avatar, const std::vector<net::PlayerSta
                      who.c_str(), price_text(vd.price).c_str());
             note(b, true);
         }
+        w.finish(st == Step::Expired && v != my, now, g_peer_was_dead[v], vd.price);
         if (v == my)
             resolve(vd);
-        else {
-            net::Writer o;
-            o.u8(K_RESULT);
-            o.u32(modes::current_world());
-            write_verdict(o, vd);
-            C.sess->send_reliable_to(v, net::MSG_RESCUE, o);
-        }
+        else
+            send_verdict(v, vd);
         g_lines_next = 0;
     }
     any = false;
@@ -1134,7 +1122,7 @@ void tick(double now)
             bool had_any = g_lines_open;
             for (uint8_t v = 0; v < kMaxPlayers; ++v) {
                 if (v != my && g_watch[v].pending()) {
-                    send_free_expire(v, g_watch[v].id);
+                    send_verdict(v, {g_watch[v].id, R_EXPIRED, {}});
                     had_any = true;
                 }
             }
@@ -1294,17 +1282,13 @@ void on_message(uint8_t from, net::Reader& r)
             g_cd_skips++;
             w = {};
             w.id = id;
-            w.finish(true, now);
             g_host_cd_until.erase(cdit);
             Verdict vd;
             vd.id = id;
             vd.result = R_EXPIRED;
             vd.price = charge(from);
-            net::Writer o;
-            o.u8(K_RESULT);
-            o.u32(modes::current_world());
-            write_verdict(o, vd);
-            C.sess->send_reliable_to(from, net::MSG_RESCUE, o);
+            w.finish(true, now, false, vd.price);
+            send_verdict(from, vd);
             H->log(M, SK_INFO, "revive: player %u knockout %u expired on persistent cooldown (GD-07)", from, id);
             return;
         }
@@ -1320,7 +1304,7 @@ void on_message(uint8_t from, net::Reader& r)
         g_lines_next = 0;
         H->log(M, SK_INFO, "revive: player %u cancelled knockout %u without a price (H10-A)", from, id);
     } else if (kind == K_CLEAR_CD && !g_watch[from].pending()) {
-        g_watch[from].death_confirmed();
+        // K_CLEAR_CD carries no knockout ID and cannot acknowledge a lethal verdict.
         // Pass 3 (CC-35): non-downed Guest respawned via Sea Monster without PF_DEAD; clear persistent cooldown.
         g_host_cd_until.erase(player_cd_key(from));
         H->log(M, SK_INFO, "revive: cleared player %u cooldown on non-downed Sea Monster respawn (CC-35)", from);

@@ -54,6 +54,9 @@ bool handle_guest_baby(uint8_t from, float x, float y, float z);
 // BUG-1580: True if local player's tribe in Tribe Rivals is below its 6/9/12 pop cap and can buy a baby.
 bool can_local_buy_baby();
 
+// Host planner pair offered to tier-zero guests before they have purchased a tool.
+uint16_t starter_tool_mask();
+
 // Guest tool purchase food helpers in Tribe Rivals (BUG-1554).
 int32_t player_food(uint8_t pid);
 bool spend_player_food(uint8_t pid, int32_t cost);

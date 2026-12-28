@@ -305,6 +305,40 @@ static void test_guest_tool_buy_routing()
     CHECK(rival_tool_unlocked(3, 1, 0) && rival_tool_unlocked(6, 1, 0) && rival_tool_unlocked(9, 1, 0));
     CHECK(!rival_tool_unlocked(0, 1, 0) && !rival_tool_unlocked(11, 1, 0));
 
+    // No purchase history yet. Host earns a second pair while the guest is still at tier zero.
+    constexpr uint16_t spears_didgeridoos = (1u << 2) | (1u << 5);
+    for (uint16_t initial : {spears_didgeridoos, spears_horns, axes_didgeridoos}) {
+        StarterTools starter;
+        starter.observe(0); // UI not ready
+        starter.observe(initial);
+        uint16_t planner = initial | torches_maracas;
+        starter.observe(planner);
+        const int tool = initial == axes_didgeridoos ? 6 : 3;
+        auto buy = plan_tool_buy(true, 1, tool, 25.f, false, 139, true, rival_tool_unlocked(tool, 0, starter.pair));
+        CHECK(buy.ok && buy.target_owner == 1 && buy.food_cost == 25);
+        CHECK(starter.pair == initial);
+        pstore::Store world, loaded;
+        world.reset("game3/tribe.spo");
+        starter.load(world);
+        starter.save(world);
+        CHECK(loaded.parse(world.text(), world.world) == pstore::Parsed::Ok);
+        StarterTools restored;
+        restored.load(loaded);
+        restored.observe(planner);
+        CHECK(restored.pair == initial && rival_tool_unlocked(tool, 0, restored.pair));
+        loaded.reset("game4/tribe.spo");
+        restored.load(loaded);
+        CHECK(!restored.pair);
+    }
+    StarterTools locked;
+    locked.observe(spears_didgeridoos | torches_maracas); // Unknown initial pair on a legacy save
+    CHECK(!locked.pair);
+    locked.observe(spears_horns | torches_maracas);
+    CHECK(!locked.pair);
+    locked.observe(torches_maracas);
+    locked.observe(torches_maracas | spears_horns);
+    CHECK(!rival_tool_unlocked(3, 0, locked.pair));
+
     // Tribe Rivals: guest buys Throwing Spears (3, cost 25) with insufficient food -> rejected
     auto g_poor = plan_tool_buy(true, 1, 3, 25.f, false, 20, true);
     CHECK(!g_poor.ok && g_poor.food_cost == 25);
