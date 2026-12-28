@@ -364,6 +364,19 @@ static void test_civ_to_space_liftoff_state_machine()
     CHECK(!moved.confirm_home(1, next, 2001), "failed SetHomePlanet does not authorize ACK");
     CHECK(moved.matches_home(1, next, 2001), "deferred retry still recognizes B");
     CHECK(moved.confirm_home(1, next, 3001), "SetHomePlanet committed the second assignment");
+    // The host mirror on A and our own conquered colony D both survive a second move.
+    bool do_strip_again = moved.next_step(1, next, 3001, 1, 0, 200) == EmigStep::RelinquishHost;
+    CHECK(moved.host_relinquished, "B -> C preserves completed host relinquishment");
+    CHECK(!do_strip_again, "B -> C does not run inherited colony removal again");
+    constexpr uint32_t guest = 0x80000001, mirror = 0x80000002;
+    CHECK(!moved.can_relinquish_star(100, 300, mirror, guest, true), "live host mirror A remains untouched");
+    CHECK(!moved.can_relinquish_star(400, 300, guest, guest, false), "conquered guest colony D remains untouched");
+    auto fresh = moved;
+    CHECK(fresh.confirm_home(2, next, 3001) && !fresh.host_relinquished, "new epoch requires initial cleanup");
+    CHECK(fresh.can_relinquish_star(400, 300, guest, guest, false), "initial cleanup still removes inherited colonies");
+    CHECK(!fresh.can_relinquish_star(100, 300, mirror, guest, false), "foreign origin is not ours to remove");
+    CHECK(!fresh.can_relinquish_star(100, 300, guest, guest, true), "mirror protection also applies on initial cleanup");
+    CHECK(!fresh.can_relinquish_star(300, 300, guest, guest, false), "current home is never relinquished");
     EmigrationStore store;
     auto current = next;
     CHECK(store.acknowledge(&current, "guest", next) && current.applied, "host accepts the second ACK");

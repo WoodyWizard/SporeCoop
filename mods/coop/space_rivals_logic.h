@@ -454,10 +454,18 @@ struct GuestEmigMachine {
     {
         if (home != rec.new_home_planet || !matches_home(epoch, rec, home))
             return false;
+        // Moving again in this campaign must not strip colonies earned since the first move.
+        const bool already_relinquished = known_campaign(epoch) && host_relinquished;
         mark_home_created(epoch, home);
+        host_relinquished = already_relinquished;
         origin_star = rec.orig_home_star;
         origin_planet = rec.orig_home_planet;
         return true;
+    }
+
+    bool can_relinquish_star(uint32_t star, uint32_t new_home_star, uint32_t owner, uint32_t me, bool mirror) const
+    {
+        return home_created && !host_relinquished && star != new_home_star && owner == me && !mirror;
     }
 
     bool can_unlock(uint32_t epoch, const EmigrationRecord& rec, uint32_t home) const

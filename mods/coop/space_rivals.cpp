@@ -1824,23 +1824,31 @@ static bool relinquish_host_home_now()
     callguard::Hold emig_guard(g_emigrating_guard);
     // SP-06: relinquish all inherited host stars/colonies in emp+0x88 except g_my_emig.new_home_star
     // (not just orig_home_star) so late-joining/reconnecting guests never keep free copies of host colonies.
+    const uint32_t me = my_pol();
+    if (me == 0xFFFFFFFFu)
+        return false;
+    auto inherited = [me](void* st) {
+        if (!readable(st, 0x74))
+            return false;
+        const uint32_t owner = F<uint32_t>(st, 0x54);
+        return g_emig_sm.can_relinquish_star(F<uint32_t>(st, 0x70), g_my_emig.new_home_star, owner, me,
+                                             spaceext::allies_mirror_pol(owner));
+    };
     std::vector<void*> to_relinquish;
     bool have_orig = false;
     for (void* st : owned_stars) {
-        if (!readable(st, 0x74))
-            continue;
-        if (F<uint32_t>(st, 0x70) == g_my_emig.new_home_star)
+        if (!inherited(st))
             continue;
         if (st == orig_star)
             have_orig = true;
         to_relinquish.push_back(st);
     }
-    if (!have_orig)
+    if (!have_orig && inherited(orig_star))
         to_relinquish.push_back(orig_star);
 
     uint32_t extra_relinquished = 0;
     for (void* st : to_relinquish) {
-        if (!readable(st, 0x74))
+        if (!inherited(st))
             continue;
         erase_from_vec((uint8_t*)emp + 0x88, st);
         F<uint32_t>(st, 0x54) = 0xFFFFFFFFu;
