@@ -2157,6 +2157,19 @@ static void test_marker_uid_allocation()
                                     {}, 1, 0, {});
     CHECK(ids.size() == 3 && ids[0] == 1 && ids[1] == UINT32_MAX && ids[2] == 2);
     CHECK(host.state.markers.size() == 3);
+    CHECK(host.next_uid == 3);
+
+    // A live pre-wrap marker must not drag the allocator back to the end
+    // once the UINT32_MAX marker disappears from the reloaded draft.
+    host.start_session(mk_key(4), 4, 1, 0, {}, {mk_marker(UINT32_MAX - 1, 1, 0, 0, 0)});
+    ids = rebind_draft_markers(host.state, nullptr, host.next_uid,
+                               {mk_marker(0, 1, 0, 0, 0), mk_marker(0, 2, 0, 0, 0), mk_marker(0, 3, 0, 0, 0)},
+                               {}, 1, 0, {});
+    CHECK(ids.size() == 3 && ids[1] == UINT32_MAX && ids[2] == 1 && host.next_uid == 2);
+    rebind_draft_markers(host.state, nullptr, host.next_uid, {mk_marker(0, 1, 0, 0, 0)}, {}, 1, 0, {});
+    ids = rebind_draft_markers(host.state, nullptr, host.next_uid,
+                               {mk_marker(0, 1, 0, 0, 0), mk_marker(0, 4, 0, 0, 0)}, {}, 1, 0, {});
+    CHECK(ids.size() == 2 && ids[1] == 2 && host.next_uid == 3);
 }
 
 static void test_concurrent_undo_conflicts()

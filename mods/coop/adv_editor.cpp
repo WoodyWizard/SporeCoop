@@ -1317,7 +1317,7 @@ static void rebind_markers_after_reload(void* data)
         pref_uids.push_back(pit != prev_slot_to_uid.end() ? pit->second : 0u);
     }
 
-    uint32_t next_id = leader ? g_host.next_uid : 1u;
+    uint32_t next_id = leader ? g_host.next_uid : (stp->markers.empty() ? 1u : stp->markers.rbegin()->first + 1u);
     LeaseTable* leases = leader ? &g_host.leases : &g_guest.leases;
     uint8_t n_acts = (uint8_t)native_num_acts(data);
     uint8_t fb_act = (uint8_t)std::clamp(native_current_act(), 0, std::max(0, (int)n_acts - 1));
@@ -1326,7 +1326,7 @@ static void rebind_markers_after_reload(void* data)
     for (size_t i = 0; i < native.size() && i < assigned.size(); i++)
         bind_uid_slot(assigned[i], native[i].slot_idx);
     if (leader)
-        g_host.next_uid = std::max(g_host.next_uid, next_id);
+        g_host.next_uid = next_id;
 
     for (auto it = g_dirty_xforms.begin(); it != g_dirty_xforms.end();) {
         if (stp->markers.find(it->first) == stp->markers.end())

@@ -1050,9 +1050,9 @@ inline std::vector<uint32_t> rebind_draft_markers(DraftState& st, LeaseTable* le
         st.current_act = (uint8_t)(st.num_acts - 1);
     st.captain_key = captain_key;
 
-    uint32_t next_id = std::max<uint32_t>(next_uid, 1u);
-    for (const auto& [uid, _] : st.markers)
-        next_id = std::max(next_id, uid + 1u);
+    // The cursor may already have wrapped past live high UIDs. The allocator
+    // skips occupied slots in both the old draft and the new bindings.
+    uint32_t next_id = next_uid;
 
     std::map<uint32_t, wire::adv_editor::MarkerRec> fresh;
     std::unordered_map<uint32_t, float> fresh_elevs;
@@ -1119,7 +1119,7 @@ inline std::vector<uint32_t> rebind_draft_markers(DraftState& st, LeaseTable* le
 
     st.markers = std::move(fresh);
     st.marker_elevations = std::move(fresh_elevs);
-    next_uid = std::max(next_uid, next_id);
+    next_uid = next_id;
     return assigned;
 }
 
