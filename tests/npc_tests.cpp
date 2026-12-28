@@ -85,6 +85,25 @@ static void test_proxy_spawn_pass()
     request();
     drain();
     CHECK(!pass.pending && creates == 2);
+
+    request();
+    pass.watch_respawn(7);
+    request();
+    pass.watch_respawn(8);
+    CHECK(pass.waiting(7, mode, epoch, world) && pass.waiting(8, mode, epoch, world));
+    CHECK(!pass.waiting(9, mode, epoch, world));
+    CHECK(!pass.waiting(7, mode, epoch + 1, world));
+    pass.clear();
+    request();
+    pass.watch_respawn(8);
+    CHECK(!pass.waiting(7, mode, epoch, world));
+    CHECK(tasks.size() == 2);
+    if (tasks.size() == 2) {
+        tasks.front().first(tasks.front().second);
+        CHECK(pass.waiting(8, mode, epoch, world));
+    }
+    drain();
+    CHECK(!pass.waiting(8, mode, epoch, world) && creates == 3);
 }
 
 static void test_field_dispatch()
@@ -195,7 +214,7 @@ static void test_npc_removals()
     using Task = void (*)(void*);
     static npc_rules::RemovalQueue removals;
     static std::vector<std::pair<Task, void*>> tasks;
-    static uint32_t epoch = 10;
+    static npc_rules::RemovalEpoch epoch{1, 4, 10};
     static std::vector<uint32_t> destroyed;
     int slot;
     local_npc = {&slot, 1, 0x18EB45Eu};
@@ -225,10 +244,12 @@ static void test_npc_removals()
     pump();
     CHECK(destroyed == std::vector<uint32_t>{2});
     destroyed.clear();
-    submit();
-    ++epoch;
-    pump();
-    CHECK(destroyed.empty() && removals.size() == 0);
+    for (auto counter : {&epoch.mode, &epoch.stage, &epoch.world}) {
+        submit();
+        ++*counter;
+        pump();
+        CHECK(destroyed.empty() && removals.size() == 0);
+    }
     submit();
     removals.clear(); // session end, then a new session in the same world
     submit();

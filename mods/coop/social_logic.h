@@ -374,6 +374,13 @@ inline bool cancel_matches_game_seq(uint16_t cancel_seq, uint16_t game_seq)
     return social_seq_matches(cancel_seq, game_seq);
 }
 
+// A live replacement is due on the next outside-frame pump. Do not cancel the
+// host's game solely because the local proxy is missing until that pump runs.
+inline bool lost_target(bool present, bool dead, bool respawning, int engaged, int current)
+{
+    return dead || (!present && !respawning) || (current >= 0 && current != engaged);
+}
+
 // BUG-1942: only the engaged NPC can perform a guest prompt or change the re-click guard.
 inline bool current_prompt(int engaged, uint16_t npc, int round, int total)
 {
@@ -656,6 +663,11 @@ struct MeterTask {
     bool post_win_msg = true; // BUG-1712 (CRE-16): false on pack recruitment (CreatureSocialMode == 4 skips 0x60B4123)
     uint8_t bar_mask = 0x3;   // BUG-2036: bit 0 = bar 0 (NPC), bit 1 = bar 1 (player)
     uint8_t win_rel = 0;      // BUG-2036: authoritative post-win relation 1..6 (0 = local fallback)
+    uint32_t epoch = 0;
+    bool can_run(uint32_t world, bool creature, bool leaving) const
+    {
+        return op == 3 || (creature && !leaving && epoch == world);
+    }
 };
 // BUG-2026: smooth linear fill animation for social meter segments (~0.9 s) before calling a_MeterEndStep.
 struct MeterAnim {

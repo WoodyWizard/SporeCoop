@@ -4735,6 +4735,12 @@ std::string debug_settle(double s)
 }
 
 static double g_frame_dt = 0, g_frame_last = 0;
+static npc_rules::RemovalEpoch removal_epoch()
+{
+    const uint32_t mode = game::mode_id();
+    return {mode, game::stage_epoch(mode), game::world_epoch()};
+}
+
 static void remove_guest_locals(void* ticket)
 {
     if (!g_enabled || !is_guest() || g_host_away || !npc_stage() || game::leaving_stage()) {
@@ -4742,7 +4748,7 @@ static void remove_guest_locals(void* ticket)
         return;
     }
     void* posse = game::in_creature_stage() && a_PosseGet ? skg::cdecl_call<void*>(a_PosseGet) : nullptr;
-    g_local_removals.drain(ticket, game::world_epoch(), [posse](const game::LiveRef& ref) {
+    g_local_removals.drain(ticket, removal_epoch(), [posse](const game::LiveRef& ref) {
         void* c = ref.p;
         if (c == game::avatar() || game::is_puppet(c) || game::destroy_pending(c) || protected_mate(c))
             return;
@@ -4760,6 +4766,18 @@ static void remove_guest_locals(void* ticket)
 static npc_rules::SpawnPass g_spawn_pass;
 LIFECYCLE_STATE("npc.spawns", lifecycle::kSession | lifecycle::kWorld, nullptr,
                 [] { g_spawn_pass.clear(); }, []() -> size_t { return g_spawn_pass.pending; });
+
+// A body lost to local cleanup is absent for one deferred spawn pass. A real
+// despawn (even followed by a new entry under the same id) has no such grace.
+bool respawn_pending(uint16_t id)
+{
+    const auto* e = px_find(id);
+    if (!e || e->ref.p || !e->data.ever || e->data.killed || e->data.fail || e->data.buf.empty() ||
+        (e->data.buf.latest().flags & net::NF_DEAD))
+        return false;
+    const uint32_t mode = game::mode_id();
+    return g_spawn_pass.waiting(id, mode, game::stage_epoch(mode), game::world_epoch());
+}
 
 static void drive_guest_proxies(double now, bool creating);
 static void spawn_guest_proxies(void* ticket)
@@ -4779,7 +4797,7 @@ static void guest_tick(double now)
     void* av = game::avatar();
     // RemoveMember also tears down a CreatureUI card. Neither that nor DestroyInstance belongs in Present.
     if (!g_kill.empty())
-        g_local_removals.submit(g_kill, game::world_epoch(), H->run_outside_frame, remove_guest_locals);
+        g_local_removals.submit(g_kill, removal_epoch(), H->run_outside_frame, remove_guest_locals);
     if (!av && !rts_stage()) // the tribe stage has no avatar
         return;
     // the first frames of a world: the update filter meets the game's own NPCs and learns their
@@ -4880,11 +4898,11 @@ static void drive_guest_proxies(double now, bool creating)
         if (!pe.ref.p && !npc_rules::remake((s.flags & net::NF_DEAD) != 0, px.ever)) // BUG-0383 (D3)
             continue;
         if (!pe.ref.p && !creating) {
-            if (!g_spawn_pass.pending) {
-                const uint32_t mode = game::mode_id();
-                g_spawn_pass.request(mode, game::stage_epoch(mode), game::world_epoch(), H->run_outside_frame,
-                                     spawn_guest_proxies);
-            }
+            const uint32_t mode = game::mode_id();
+            g_spawn_pass.request(mode, game::stage_epoch(mode), game::world_epoch(), H->run_outside_frame,
+                                 spawn_guest_proxies);
+            if (px.ever && !px.killed && !px.fail && !(s.flags & net::NF_DEAD))
+                g_spawn_pass.watch_respawn(id);
             continue;
         }
         if (!pe.ref.p) {
@@ -4937,6 +4955,7 @@ static void drive_guest_proxies(double now, bool creating)
             }
             game::puppet_register(made); // no local AI
             px_bind(pe, made, game::object_serial(made));
+            px.fail = 0;
             px.ever = true;
             px.tuning_set = 0; // (a new creature: its own Create's tuning)
             px.made_at = now;
@@ -5291,7 +5310,7 @@ static void remove_stray_batch(void* ticket)
         g_stray_removals.clear();
         return;
     }
-    g_stray_removals.drain(ticket, game::world_epoch(), [](const game::LiveRef& ref) {
+    g_stray_removals.drain(ticket, removal_epoch(), [](const game::LiveRef& ref) {
         void* c = ref.p;
         if (!removable_stray(c))
             return;
@@ -5316,7 +5335,7 @@ static void remove_saved_strays(double now)
             return true;
         },
         &strays);
-    g_stray_removals.submit(strays, game::world_epoch(), H->run_outside_frame, remove_stray_batch);
+    g_stray_removals.submit(strays, removal_epoch(), H->run_outside_frame, remove_stray_batch);
 }
 
 // A respawn (0xD40FA0) or a hatch puts the avatar back into the nest as a hatchling whose behaviour
