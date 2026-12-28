@@ -42,6 +42,7 @@ bool city_is_coastal(void* city);
 int my_capital_specialty();
 bool can_pick_my_specialty();
 std::string request_spec_pick(int target_spec);
+void host_resolve_spec_pick(uint8_t from, bool apply);
 bool on_tribe_card_picked(uint8_t pid, uint32_t tribe_card);
 int foreign_city_count(void* civ);
 

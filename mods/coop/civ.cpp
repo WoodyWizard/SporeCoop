@@ -1186,6 +1186,29 @@ static const busy_model::Row& held_row() { return *busy_model::row_of(stage_epoc
 PLAYER_STATE("civ.held_cmds", [](uint8_t id) { g_held.forget(id); }, // BUG-0422 / BUG-0693: a leaver's held commands
              [](uint8_t id) -> size_t { return g_held.held_of(id); });
 static uint32_t g_cmd_world; // BUG-0693: the save this game last played the stage in (modes::current_world)
+
+void queue_spec_pick(uint8_t from)
+{
+    if (active() && !game::leaving_stage() && !planner_open() && !civlogic::city_order_waiting(g_held.q))
+        return post_spec_pick(from);
+    if (!civlogic::hold_spec_pick(g_held.q, from, g_cmd_world, H->time_seconds()))
+        civ_rivals::host_resolve_spec_pick(from, false);
+}
+
+void restore_spec_pick(uint8_t from)
+{
+    if (!civlogic::hold_spec_pick(g_held.q, from, g_cmd_world, H->time_seconds(), true))
+        civ_rivals::host_resolve_spec_pick(from, false);
+}
+
+static void hold_command(uint8_t from, const net::Reader& r)
+{
+    const auto& q = g_held.q.q;
+    if (q.size() >= net::HeldCommands::kMax && q.front().bytes.empty())
+        civ_rivals::host_resolve_spec_pick(q.front().from, false); // oldest entry will be evicted
+    g_held.hold(held_row(), from, r.cur(), r.left(), g_cmd_world, H->time_seconds());
+}
+
 static void say_host_away(const char* what)
 {
     double t = H ? H->time_seconds() : 0;
@@ -4892,6 +4915,8 @@ void tick(double now)
     g_held.tick(
         held_row(), !planner_open(), modes::current_world(), now,
         [now](const net::HeldCommands::Cmd& c) {
+            if (c.bytes.empty())
+                return post_spec_pick(c.from);
             g_host_away_handover_until = std::max(g_host_away_handover_until, now + 15.0);
             net::Reader r(c.bytes.data(), c.bytes.size());
             H->log(M, SK_INFO, "civ: a command of player %u held while away runs now", c.from);
@@ -4899,6 +4924,8 @@ void tick(double now)
                 host_command(c.from, r);
         },
         [now, &expired_notified](const net::HeldCommands::Cmd& c, bool wrong_world) {
+            if (c.bytes.empty())
+                return civ_rivals::host_resolve_spec_pick(c.from, false);
             H->log(M, SK_INFO, "civ: dropped held command of player %u (%s, age %.0f s, BUG-1804)",
                    (unsigned)c.from, wrong_world ? "world changed" : "expired", now - c.at);
             if (!wrong_world && C.sess && expired_notified.insert(c.from).second) {
@@ -6658,7 +6685,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     }
     if (!active()) {
         if (type == net::MSG_CIV_CMD && g_fix_cmd_hold && g_ok && is_host() && r.left()) { // BUG-0693
-            g_held.hold(held_row(), from, r.cur(), r.left(), g_cmd_world, H->time_seconds());
+            hold_command(from, r);
             H->log(M, SK_INFO, "civ: a command of player %u held: this game is not in Civ (mode %08X)", from, game::mode_id());
         }
         if (type == net::MSG_CIV_BUILD && g_ok && is_guest()) {
@@ -6708,6 +6735,10 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             guest_state(r);
     }
     else if (type == net::MSG_CIV_CMD && is_host()) {
+        // Planner may have closed while HeldPump is still settling. Keep dependent
+        // orders behind earlier buys, transfers and specialty picks until replay.
+        if (r.left() && civlogic::city_order(r.cur(), r.left()) && civlogic::city_order_waiting(g_held.q))
+            return hold_command(from, r);
         if (g_fix_cmd_hold && planner_open() && r.left()) {
             // BUG-2034: an unpaused planner need not stall movement outside its moved-objects map.
             // Keep the BUG-1690 hold for paused games, economy, attacks and vehicles in the planner.
@@ -6722,7 +6753,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             };
             if (cmd != civlogic::kCmdSpacePlannerSync && cmd != civ_rivals_logic::kCmdPlannerSync &&
                 civlogic::planner_holds_order(r, live, free_vehicle)) {
-                g_held.hold(held_row(), from, r.cur(), r.left(), g_cmd_world, H->time_seconds());
+                hold_command(from, r);
                 H->log(M, SK_INFO, "civ: holding command %u of player %u while host City Planner is open (queued=%u, BUG-1804)",
                        (unsigned)cmd, (unsigned)from, (unsigned)g_held.q.q.size());
                 return;
@@ -7393,7 +7424,10 @@ int give_selected(uint8_t to)
     }
     if (C.sess->role() == net::Role::Host) {
         net::Reader r(w.data.data(), w.data.size());
-        host_command(C.sess->my_id(), r);
+        if (v.empty() && (planner_open() || civlogic::city_order_waiting(g_held.q)))
+            hold_command(C.sess->my_id(), r);
+        else
+            host_command(C.sess->my_id(), r);
     } else
         send_cmd(w);
     if (v.empty())

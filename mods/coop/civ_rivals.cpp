@@ -5727,6 +5727,18 @@ static std::string host_apply_spec_pick(uint8_t pid, int target_spec)
     return "";
 }
 
+void host_resolve_spec_pick(uint8_t from, bool apply)
+{
+    auto it = std::find_if(g_away_spec_picks.begin(), g_away_spec_picks.end(),
+                           [from](const AwaySpecPick& p) { return p.from == from; });
+    if (it == g_away_spec_picks.end())
+        return;
+    int spec = it->spec;
+    g_away_spec_picks.erase(it);
+    if (!apply || !host_apply_spec_pick(from, spec).empty())
+        g_assign_dirty = true;
+}
+
 std::string request_spec_pick(int target_spec)
 {
     if (!g_fix_civ_spec_pick)
@@ -5865,12 +5877,12 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
         SpecPickMsg sp;
         if (!read_spec_pick(r, sp))
             return;
-        if (host_civ_rivals_away()) {
-            if (g_away_spec_picks.size() < 16)
-                g_away_spec_picks.push_back({from, (int)sp.specialty});
+        if ((!active() && !host_civ_rivals_away()) ||
+            std::any_of(g_away_spec_picks.begin(), g_away_spec_picks.end(),
+                        [from](const AwaySpecPick& p) { return p.from == from; }))
             return;
-        }
-        host_apply_spec_pick(from, (int)sp.specialty);
+        g_away_spec_picks.push_back({from, (int)sp.specialty});
+        civ::queue_spec_pick(from);
         return;
     }
     if (subkind == kSkDiploSpend) {
@@ -6692,7 +6704,7 @@ void init()
 static bool host_has_away_ops()
 {
     return !g_away_diplo_spends.empty() || !g_away_diplo_gifts.empty() ||
-           !g_away_gifts.empty() || !g_away_spec_picks.empty() || !g_away_comm_actions.empty() ||
+           !g_away_gifts.empty() || !g_away_comm_actions.empty() ||
            !g_away_npc_infs.empty() || g_drafts.host.needs_drain() || g_drafts.race_winner < kMaxPlayers;
 }
 
@@ -6733,14 +6745,6 @@ static void host_drain_away_ops()
         g_away_gifts.clear();
         for (const auto& ag : q) {
             host_apply_gift(ag.from, ag.g);
-            drained = true;
-        }
-    }
-    if (!g_away_spec_picks.empty()) {
-        auto q = std::move(g_away_spec_picks);
-        g_away_spec_picks.clear();
-        for (const auto& sp : q) {
-            host_apply_spec_pick(sp.from, sp.spec);
             drained = true;
         }
     }

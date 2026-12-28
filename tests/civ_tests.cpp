@@ -858,13 +858,13 @@ static void test_planner_purchase()
             money -= 100;
         }
     };
-    VehicleBuys buys;
+    CityOrders buys;
     std::vector<void*> tasks;
     auto post = [&](void* ticket) { tasks.push_back(ticket); };
     auto run = [&](void* ticket) {
         auto b = buys.take(ticket, 7);
         if (b.city && b.allowed(owner))
-            host_buy(b.city.p, b.loco);
+            host_buy(b.city.p, b.arg);
     };
     auto dispatch = [&](const net::HeldCommands::Cmd& c) {
         net::Reader r(c.bytes.data(), c.bytes.size());
@@ -915,6 +915,89 @@ static void test_planner_purchase()
     CHECK(spawns == 1 && money == 100);
     run(tasks.back());
     CHECK(spawns == 2 && money == 0);
+}
+
+static void test_city_order_fifo()
+{
+    using namespace civ_rivals_logic;
+    int city;
+    current = {&city, 17, 0x018C43E8};
+    constexpr uint8_t guest = 2, recipient = 3;
+    uint8_t owner = guest;
+    int specialty = kCitySpecMilitary, spawned = -1;
+    CityOrders orders;
+    std::vector<void*> tasks;
+    auto post = [&](void* ticket) { tasks.push_back(ticket); };
+    auto buy = [&] { CHECK(orders.request({current, 7, guest, 0}, post)); };
+    auto transfer = [&] { CHECK(orders.request({current, 7, guest, recipient, CityOrders::Transfer}, post)); };
+    auto pick = [&] { CHECK(orders.request({{}, 7, guest, 0, CityOrders::Specialty}, post)); };
+    auto pump = [&] {
+        for (auto ticket : tasks) {
+            auto b = orders.take(ticket, 7);
+            if (b.kind == CityOrders::Specialty) {
+                if (can_pick_starting_specialty(true, 1, kCitySpecEconomic, false, 25., spawned >= 0))
+                    specialty = kCitySpecEconomic;
+            } else if (b.city && b.allowed(owner)) {
+                if (b.kind == CityOrders::Transfer)
+                    owner = b.arg;
+                else
+                    spawned = specialty;
+            }
+        }
+        tasks.clear();
+    };
+
+    // Together: F9 transfers the same city after a purchase while Host Planner is open.
+    busy_model::HeldPump held;
+    const auto& row = *busy_model::row_of(stage_epoch::index_of(stage_epoch::kCiv));
+    const uint8_t purchase[] = {kCmdBuy, 3, 0};
+    const uint8_t gift[] = {kCmdGive, 1, recipient, 1, 3, 0};
+    CHECK(held.hold(row, guest, purchase, sizeof purchase, 11, 1.0));
+    CHECK(held.hold(row, guest, gift, sizeof gift, 11, 1.1));
+    auto dispatch = [&](const net::HeldCommands::Cmd& c) {
+        if (c.bytes.empty())
+            pick();
+        else if (c.bytes[0] == kCmdBuy)
+            buy();
+        else
+            transfer();
+    };
+    held.tick(row, false, 11, 2.0, dispatch);
+    for (int t = 3; t <= 7; ++t)
+        held.tick(row, true, 11, t, dispatch);
+    CHECK(held.q.run == 2 && owner == guest && spawned == -1);
+    pump();
+    CHECK(spawned == kCitySpecMilitary && owner == recipient);
+
+    // Rivals: the earlier purchase must spawn a military vehicle and close the pick window.
+    owner = guest;
+    spawned = -1;
+    buy();
+    pick();
+    CHECK(spawned == -1 && specialty == kCitySpecMilitary);
+    pump();
+    CHECK(spawned == kCitySpecMilitary && specialty == kCitySpecMilitary);
+
+    // A pick waiting for the end of a load must also precede a later buy during settle.
+    spawned = -1;
+    CHECK(hold_spec_pick(held.q, guest, 11, 9.0));
+    CHECK(hold_spec_pick(held.q, guest, 11, 9.5, true) && held.q.q.size() == 1);
+    CHECK(city_order_waiting(held.q));
+    CHECK(held.hold(row, guest, purchase, sizeof purchase, 11, 10.0));
+    for (int t = 10; t <= 14; ++t)
+        held.tick(row, true, 11, t, dispatch);
+    CHECK(!city_order_waiting(held.q));
+    pump();
+    CHECK(spawned == kCitySpecEconomic);
+
+    // A replacement player in the recipient's slot cannot inherit a transfer.
+    CHECK(!orders.may_queue({current, 7, recipient, 0}, owner));
+    transfer();
+    CHECK(orders.may_queue({current, 7, recipient, 0}, owner));
+    orders.forget(recipient);
+    CHECK(!orders.may_queue({current, 7, recipient, 0}, owner));
+    pump();
+    CHECK(owner == guest);
 }
 
 static void test_vehicle_retarget_after_planner()
@@ -1136,6 +1219,7 @@ int main()
     test_friendly_fire();
     test_move_while_host_edits_city();
     test_planner_purchase();
+    test_city_order_fifo();
     test_vehicle_retarget_after_planner();
     test_wp3_planner_turret_sell();
     test_space_planner_sync();
