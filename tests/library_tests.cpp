@@ -417,6 +417,48 @@ static void test_paced_foreign_relay_and_late_join()
     CK(self.have.empty() && after_leave.have.empty());
 }
 
+static void test_relay_owner_disconnect()
+{
+    LibraryState host;
+    PeerHave have;
+    PendingWants pending;
+    std::map<uint64_t, RelayAsk> asks;
+    auto request = [&](uint64_t hash, uint8_t peer) {
+        return host.request_relay(hash, peer, 0, have, pending, [](uint8_t) { return true; });
+    };
+    for (uint8_t owner : {1, 2, 3}) {
+        size_t accepted = 0;
+        for (unsigned i = 0; i < 256; ++i) {
+            uint64_t hash = 256 * owner + i;
+            have[owner][hash] = {hash, 0x40626200u, 1};
+            accepted += request(hash, 4) == owner;
+        }
+        printf("owner %u accepted %zu/256, pending %zu\n", owner, accepted, pending.size());
+        CK(accepted == 256);
+        if (owner == 3)
+            break;
+        const auto batch = plan_relays(0, pending, {}, asks, 0, request);
+        CK(batch.at(owner).size() == 32);
+        have.erase(owner);
+        leave_relays(owner, pending, {}, asks, request);
+        // No alternate holders in this session. The active asks are dropped separately.
+        for (uint64_t hash : batch.at(owner)) {
+            pending.erase(hash);
+            asks.erase(hash);
+        }
+        CK(pending.empty());
+    }
+
+    // Keep another holder, a cached write in progress, and an ask awaiting fallback.
+    have.clear();
+    have[2][41] = {41, 0x40626200u, 0};
+    pending = {{41, {1, 4}}, {42, {4}}, {43, {4}}, {44, {1}}};
+    asks[43] = RelayAsk{1, 0, {}};
+    leave_relays(1, pending, {42}, asks, request);
+    CK(pending.size() == 3 && pending.at(41) == std::set<uint8_t>{4});
+    CK(plan_relays(0, pending, {42}, asks, 1, request).at(2).front() == 41);
+}
+
 static void test_relay_pressure(unsigned holders, unsigned per_holder)
 {
     LibraryState host;
@@ -484,6 +526,7 @@ static void test_relay_pressure(unsigned holders, unsigned per_holder)
 
 int main()
 {
+    test_relay_owner_disconnect();
     test_relay_pressure(1, 40);
     test_relay_pressure(2, 80);
     test_paced_foreign_relay_and_late_join();

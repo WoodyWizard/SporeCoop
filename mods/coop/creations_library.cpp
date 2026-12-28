@@ -115,7 +115,6 @@ struct PeerWant {
     uint64_t hash = 0;
 };
 constexpr size_t kMaxSendQueue = kMaxListItems * 3u; // CORE-05: hold up to 3 guests x kMaxListItems without dropping
-constexpr size_t kMaxPendingWants = 512u;
 constexpr size_t kMaxPeerHave = 4096u;         // BUG-1745: cap per-peer Have metadata
 constexpr size_t kMaxSessionOriginOwn = 16384u; // BUG-1745: cap session-wide origin_own map
 constexpr size_t kLibQueueBudget = 160u;       // BUG-1745: do not pile PNGs onto a congested peer link
@@ -857,8 +856,6 @@ static void send_lib_payload(int to, uint8_t kind, uint32_t id, const std::vecto
 
 static uint8_t request_from_holder(uint64_t hash, uint8_t requester)
 {
-    if (!g_pending_wants.count(hash) && g_pending_wants.size() >= kMaxPendingWants)
-        return 0;
     auto it = g_session_origin_own.find(hash);
     uint8_t preferred = it != g_session_origin_own.end() ? it->second : 0;
     return g_state.request_relay(hash, requester, preferred, g_peer_have, g_pending_wants, peer_reads_lib);
@@ -1353,19 +1350,13 @@ void library_leave(uint8_t id)
     g_peer_have.erase(id);
     std::erase_if(g_send_queue, [id](const PeerWant& pw) { return pw.peer == id; });
     std::erase_if(g_pass_relay_q, [id](const PassRelay& pr) { return pr.peer == id; });
-    for (auto it = g_pending_wants.begin(); it != g_pending_wants.end();) {
-        it->second.erase(id);
-        if (it->second.empty())
-            it = g_pending_wants.erase(it);
-        else
-            ++it;
-    }
     for (auto it = g_session_origin_own.begin(); it != g_session_origin_own.end();) {
         if (it->second == id)
             it = g_session_origin_own.erase(it);
         else
             ++it;
     }
+    leave_relays(id, g_pending_wants, g_pending_png_hashes, g_relay_asked, request_from_holder);
     // BUG-1701: when a chosen relay holder disconnects mid-transfer, immediately fall back to another
     // connected holder that has the hash (or drop the pending want cleanly instead of stalling forever).
     RelayWants fallback_wants;

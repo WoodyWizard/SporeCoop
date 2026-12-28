@@ -370,6 +370,7 @@ inline void relay_received(std::map<uint64_t, RelayAsk>& asks, uint64_t hash, ui
     asks.erase(done);
 }
 
+constexpr size_t kMaxPendingWants = 512u;
 constexpr size_t kMaxPassRelayQueue = 32u;     // BUG-1745: bounded paced pass-through foreign PNG relay queue
 struct PassRelay {
     uint8_t peer = 0;
@@ -379,6 +380,21 @@ struct PassRelay {
 
 using PendingWants = std::map<uint64_t, std::set<uint8_t>>;
 using RelayWants = std::map<uint8_t, std::vector<uint64_t>>;
+
+inline void leave_relays(uint8_t id, PendingWants& pending, const std::set<uint64_t>& writing,
+                         const std::map<uint64_t, RelayAsk>& asks, auto holder_for)
+{
+    for (auto it = pending.begin(); it != pending.end();) {
+        auto& [hash, peers] = *it;
+        peers.erase(id);
+        // Active asks have their own fallback, and pending writes may still satisfy all recipients.
+        // Recheck the unissued tail against the remaining holders before the next Have arrives.
+        if (peers.empty() || (!writing.count(hash) && !asks.count(hash) && !holder_for(hash, *peers.begin())))
+            it = pending.erase(it);
+        else
+            ++it;
+    }
+}
 
 inline void queue_relay(PendingWants& pending, std::deque<PassRelay>& queue, uint64_t hash, uint8_t from,
                         uint32_t wid, const std::vector<uint8_t>& data, auto readable)
@@ -550,6 +566,8 @@ class LibraryState {
         if (can_supply_png(hash) || (it != entries.end() && (it->second.flags & kFlagNoShare)))
             return 0;
         const auto waiting = pending.find(hash);
+        if (waiting == pending.end() && pending.size() >= kMaxPendingWants)
+            return 0;
         auto eligible = [&](uint8_t id) {
             return id != 0 && id != from && (waiting == pending.end() || !waiting->second.count(id)) && readable(id);
         };
