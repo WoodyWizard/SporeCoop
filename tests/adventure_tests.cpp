@@ -1532,6 +1532,14 @@ static void test_v0882_bug1816_ga_play_design()
         CHECK(!act_gather_destination({}, 1, invalid));
         CHECK(!act_gather_destination({0, 0, std::numeric_limits<float>::quiet_NaN()}, 1, invalid));
 
+        // A previous mission's hero must not shadow the current lobby selection.
+        CHECK(quick_join_captain(false, true, true) == QuickJoinCaptain::Selected);
+        CHECK(quick_join_captain(false, true, false) == QuickJoinCaptain::Selected);
+        CHECK(quick_join_captain(true, false, true) == QuickJoinCaptain::Mission);
+        CHECK(quick_join_captain(true, false, false) == QuickJoinCaptain::Mission);
+        CHECK(quick_join_captain(false, false, true) == QuickJoinCaptain::Previous);
+        CHECK(quick_join_captain(false, false, false) == QuickJoinCaptain::Search);
+
         // Quick Join local own captain key filter
         CHECK(!is_local_own_captain_key(0u));
         CHECK(!is_local_own_captain_key(0x7A001234u)); // partner captain copy

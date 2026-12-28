@@ -6528,26 +6528,31 @@ static creations::Key pick_local_captain_for_quick_join()
         creations::Key pk{n.instance, kPropType, (n.group & 0xFFFFE5FFu) | 0xE500u};
         return creations::key_known(pk);
     };
-    if (usable(g_last_own_captain))
+    const auto opt = creations::mine(creations::kCreature);
+    const auto source = quick_join_captain(creations::one_creature() || opt.from_host,
+                                           creations::explicitly_chosen(creations::kCreature), usable(g_last_own_captain));
+    // A host's creature key is profile-local. Leave the request empty to keep the mission's own captain.
+    if (source == QuickJoinCaptain::Mission)
+        return {};
+    if (source == QuickJoinCaptain::Previous)
         return normalize(g_last_own_captain);
-    if (!creations::one_creature()) {
-        creations::Key oh = creations::own_here(creations::kCreature);
-        if (usable(oh) && has_captain_prop(oh))
-            return normalize(oh);
-        creations::Option opt = creations::mine(creations::kCreature);
-        if (!opt.from_host && usable(opt.key) && has_captain_prop(opt.key))
-            return normalize(opt.key);
-        if (!creations::premades_listed(creations::kCreature)) {
-            for (const auto& o : creations::options(creations::kCreature)) {
-                if (!o.from_host && usable(o.key) && has_captain_prop(o.key))
-                    return normalize(o.key);
-            }
+    creations::Key oh = creations::own_here(creations::kCreature);
+    if (source == QuickJoinCaptain::Selected)
+        return usable(oh) ? normalize(oh) : creations::Key{};
+    if (usable(oh) && has_captain_prop(oh))
+        return normalize(oh);
+    if (usable(opt.key) && has_captain_prop(opt.key))
+        return normalize(opt.key);
+    if (!creations::premades_listed(creations::kCreature)) {
+        for (const auto& o : creations::options(creations::kCreature)) {
+            if (!o.from_host && usable(o.key) && has_captain_prop(o.key))
+                return normalize(o.key);
         }
-        if (usable(oh))
-            return normalize(oh);
-        if (!opt.from_host && usable(opt.key))
-            return normalize(opt.key);
     }
+    if (usable(oh))
+        return normalize(oh);
+    if (usable(opt.key))
+        return normalize(opt.key);
     return {};
 }
 

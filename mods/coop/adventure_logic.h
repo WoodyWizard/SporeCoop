@@ -647,6 +647,17 @@ inline bool is_local_own_captain_key(uint32_t instance)
     return hi != 0x7A000000u && hi != 0x7D000000u;
 }
 
+enum class QuickJoinCaptain { Mission, Selected, Previous, Search };
+
+inline QuickJoinCaptain quick_join_captain(bool follows_host, bool explicit_choice, bool cached)
+{
+    if (follows_host)
+        return QuickJoinCaptain::Mission;
+    if (explicit_choice)
+        return QuickJoinCaptain::Selected;
+    return cached ? QuickJoinCaptain::Previous : QuickJoinCaptain::Search;
+}
+
 // P0-22: Matches cScenarioPlayMode::Unlink (EP1 0x00F1B140): Kind 6 (Bring Key to Gate) checks unordered
 // (gate_cls, key_cls) against (param_a, param_b); Kind 8 (Pick Up Key) checks param_a == key_cls.
 inline bool should_unlink_goal_on_gate_open(uint32_t kind, int32_t param_a, int32_t param_b, int32_t gate_cls,
