@@ -79,6 +79,16 @@ static void test_journal_and_late_join()
     hj.start_run(mission, 0x101u, 0);
     CHECK(hj.active() && hj.run_id == 0x101u && hj.next_seq == 0 && hj.current_act == 0);
 
+    // A party wipe received before the frame tick queues ApplyOutcome while the native game is still playing.
+    HostJournal wipe;
+    wipe.start_run(mission, 0x102u, 1);
+    CHECK(wipe.commit_outcome(6));
+    CHECK(!wipe.needs_restart(1, 3, true));
+    CHECK(wipe.needs_restart(0, 3, true)); // native act rewind is still a restart
+    CHECK(!wipe.needs_restart(1, 6));
+    CHECK(wipe.needs_restart(1, 3, false)); // fresh play after failure has been applied
+    CHECK(wipe.outcome == 6 && wipe.entries.back().outcome_state == 6);
+
     // Goal credit in act 0, slot 0 (1/2, then duplicate ignored, then 2/2)
     wire::adventure::GoalData g0{0, 0, 2, 7, 0, 2, 0, 1};
     const JournalEntry* e1 = hj.commit_goal(g0);
@@ -109,6 +119,9 @@ static void test_journal_and_late_join()
     wire::adventure::GoalData g_after{1, 2, 1, 0, 0, 1, 0, 1};
     CHECK(hj.commit_goal(g_after) == nullptr); // sealed
 
+    CHECK(!hj.needs_restart(1, 5));
+    CHECK(hj.needs_restart(1, 3));
+    CHECK(hj.needs_restart(0, 3));
     // Backwards act triggers Replay reset signal
     CHECK(hj.commit_act(0) == HostJournal::ActResult::ResetNeeded);
 
@@ -528,6 +541,37 @@ static void test_unpaired_host_tracker()
     // Stale entry not seen for > 5 s is pruned automatically
     CHECK(tr.collect_ready(20.0, 2).empty());
     CHECK(tr.size() == 0);
+
+    ActorPairing pairing;
+    tr.note_unpaired(make_sample(31, 2, 80.f), 100, 21);
+    auto ready = tr.collect_ready(22, 2);
+    CHECK(ready.size() == 1);
+    if (ready.empty())
+        return;
+    UnpairedHostActor resolved;
+    CHECK(tr.resolve_spawn(ready.front(), pairing, 22.5, resolved) && resolved.hp == 80.f);
+    tr.note_unpaired(make_sample(31, 2, 35.f), 1200, 22.1);
+    CHECK(tr.resolve_spawn(ready.front(), pairing, 22.5, resolved) && resolved.hp == 35.f);
+    tr.note_unpaired(make_sample(31, 2, 0.f), 1300, 22.2);
+    CHECK(!tr.resolve_spawn(ready.front(), pairing, 22.5, resolved)); // death while the native job was queued
+    tr.note_unpaired(make_sample(31, 2, 80.f), 1500, 22.4);
+    CHECK(!tr.resolve_spawn(ready.front(), pairing, 22.5, resolved)); // new actor with the same key
+    pairing.force_pair(31, 42);
+    CHECK(!tr.resolve_spawn(ready.front(), pairing, 22.5, resolved) && !tr.contains(31));
+
+    tr.note_unpaired(make_sample(32, 2, 80.f), 2000, 23);
+    tr.note_unpaired(make_sample(32, 2, 35.f), 13000, 34);
+    CHECK(tr.collect_ready(34, 2).empty()); // a stream gap restarts the grace period
+    auto resumed = tr.collect_ready(35, 2);
+    CHECK(resumed.size() == 1);
+    CHECK(!resumed.empty() && !tr.resolve_spawn(resumed.front(), pairing, 40, resolved));
+    std::vector<LocalCandidate> locals{{77, 12, 1}};
+    pairing.note_stream_rx(1);
+    pairing.note_stream_rx(4);
+    CHECK(pairing.collect_expired_unpaired(4, locals).empty());
+    pairing.note_stream_rx(14); // no tick during the interruption
+    pairing.note_stream_rx(17);
+    CHECK(pairing.collect_expired_unpaired(17, locals).empty());
 }
 
 static void test_guest_journal_host_state_gate()
@@ -798,6 +842,34 @@ static void test_peer_election_without_host()
 
     CHECK(el.join(1, empty) == kNoLeader);
     CHECK(el.leader_of(m1) == kNoLeader);
+
+    RunVisitors visitors;
+    CHECK(visitors.presence(el, 1, m1, m1).previous == empty);
+    CHECK(visitors.welcome(1, 123));
+    CHECK(!visitors.welcome(1, 123));
+    CHECK(visitors.presence(el, 1, m1, m1).previous == empty && visitors.welcomed.count(1));
+    CHECK(visitors.presence(el, 1, m2, m1).previous == m1 && el.has_member(m2, 1));
+    CHECK(visitors.departed.count(1));
+    CHECK(!visitors.welcomed.count(1)); // still in the session, now playing a different mission
+    CHECK(visitors.presence(el, 1, m1, m1).previous == m2);
+    CHECK(!visitors.departed.count(1));
+    CHECK(visitors.welcome(1, 123)); // re-entering the same run needs a full replay
+    CHECK(visitors.presence(el, 1, empty, m1).previous == m1 && !el.has_member(m1, 1));
+    CHECK(visitors.welcomed.empty());
+    PartyLivesState party;
+    party.set_downed(0, true);
+    for (const auto& entry : visitors.welcomed)
+        party.set_active(entry.first, true);
+    CHECK(party.should_fail_mission());
+    CHECK(!visitors.presence(el, 1, empty, m1).left_run); // duplicate leave
+    CHECK(!visitors.presence(el, 2, m2, m1).left_run); // unrelated adventure
+    CHECK(!visitors.presence(el, 2, empty, m1).left_run);
+    CHECK(visitors.welcome(3, 321)); // HELLO before the first presence
+    CHECK(visitors.presence(el, 3, empty, m1).left_run);
+    CHECK(visitors.departed.count(3) && visitors.welcome(3, 321) && !visitors.departed.count(3));
+    visitors.reset();
+    CHECK(visitors.departed.empty());
+    CHECK(visitors.welcomed.empty());
 
     // Guest 2 joins first, then Guest 1 joins -> lowest peer_id (1) deterministically wins without Host
     CHECK(el.join(2, m1) == 2);
@@ -2240,8 +2312,58 @@ static void test_pass4_sga15_sga16_ga_play_fixes()
     }
 }
 
+static void test_evicted_run_prefix()
+{
+    using namespace adventure;
+    using Kind = GuestJournal::ActionKind;
+    wire::Key3 mission{{11, 22, 33}};
+    HostJournal host;
+    host.start_run(mission, 1);
+    wire::adventure::GoalData goal{0, 0, 7, 1, 0, 2, 0, 0};
+    for (size_t i = 0; i < HostJournal::kMaxEntries; ++i)
+        CHECK(host.commit_goal_delta(goal, i % 2 ? -1 : 1));
+    GuestJournal guest;
+    CHECK(guest.on_welcome(mission, 1, 0, 3, host.next_seq));
+    CHECK(guest.enqueue(host.entries[1]));
+    CHECK(guest.next_action(0, 3).kind == Kind::None); // seq 1 is still recoverable
+
+    CHECK(host.commit_outcome(5));
+    CHECK(host.entries.front().seq == 2);
+    GuestJournal late;
+    for (auto* g : {&guest, &late}) {
+        unsigned outcomes = 0;
+        // Repeat the actual HELLO/WELCOME exchange across the bounded guest queue.
+        for (int i = 0; i < 10 && !g->outcome_applied; ++i) {
+            g->on_welcome(mission, 1, 0, 5, host.next_seq);
+            for (const auto& entry : host.entries_after(g->applied_seq))
+                g->enqueue(entry);
+            for (size_t n = 0; n < GuestJournal::kMaxPending; ++n) {
+                auto a = g->next_action(0, 3);
+                if (a.kind == Kind::None)
+                    break;
+                if (a.kind == Kind::ApplyOutcome)
+                    ++outcomes;
+            }
+        }
+        CHECK(g->applied_seq == host.next_seq && g->pending.empty());
+        CHECK(outcomes == 1 && g->outcome_applied == 5);
+    }
+
+    // Preserve buffered entries below the host's retention floor, then skip only the missing prefix.
+    guest.on_welcome(mission, 2, 0, 3, 1);
+    CHECK(guest.enqueue({1, EntryKind::Goal}));
+    guest.on_welcome(mission, 2, 0, 3, HostJournal::kMaxEntries + 3);
+    CHECK(guest.enqueue({5, EntryKind::Goal}));
+    CHECK(guest.next_action(0, 3).seq == 1);
+    CHECK(guest.next_action(0, 3).kind == Kind::None && guest.applied_seq == 3);
+    CHECK(guest.enqueue({4, EntryKind::Goal}));
+    CHECK(guest.next_action(0, 3).seq == 4);
+    CHECK(guest.next_action(0, 3).seq == 5);
+}
+
 int main()
 {
+    test_evicted_run_prefix();
     test_marker_sig();
     test_journal_and_late_join();
     test_actor_pairing_and_expiry();

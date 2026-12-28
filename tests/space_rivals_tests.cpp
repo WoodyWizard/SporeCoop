@@ -172,6 +172,36 @@ static void test_r5_notice_and_store()
     CHECK(r2.old_planet_name == "Old World 1", "pipe/newline sanitized in old name");
     CHECK(r2.new_planet_name == "New Home", "tab sanitized in new name");
 
+    auto active = rec;
+    auto receipt = rec;
+    auto stale = rec;
+    stale.colony_pack_granted = true;
+    decoded.acknowledge(nullptr, "token_abc", stale);
+    CHECK(!r2.colony_pack_granted, "no active assignment cannot consume the persisted pack");
+    stale.player_id++;
+    CHECK(!decoded.acknowledge(&active, "token_abc", stale), "different session player rejected");
+    stale.player_id--;
+    stale.orig_home_planet++;
+    decoded.acknowledge(&active, "token_abc", stale);
+    CHECK(!active.applied && !active.colony_pack_granted, "old campaign ACK cannot end assignment retries");
+    CHECK(!r2.colony_pack_granted, "old campaign ACK cannot consume the new grant");
+    stale.orig_home_planet--;
+    stale.new_home_star++;
+    decoded.acknowledge(&active, "token_abc", stale);
+    CHECK(!active.applied && !active.colony_pack_granted, "different destination star invalidates ACK");
+    auto other = stale;
+    other.applied = other.colony_pack_granted = false;
+    decoded.acknowledge(&other, "token_abc", stale);
+    CHECK(other.applied && !r2.colony_pack_granted, "stored assignment checked independently");
+
+    decoded.acknowledge(&active, "token_abc", receipt);
+    CHECK(active.applied && !active.colony_pack_granted, "base ACK confirms the assignment only");
+    receipt.colony_pack_granted = true;
+    decoded.acknowledge(&active, "token_abc", receipt);
+    CHECK(active.colony_pack_granted && r2.colony_pack_granted, "pack ACK also reaches the restored record");
+    decoded.acknowledge(&active, "token_abc", rec);
+    CHECK(active.colony_pack_granted && r2.colony_pack_granted, "late base ACK never removes the grant");
+
     decoded.adopt_key("token_abc", "token_xyz");
     CHECK(decoded.by_key.count("token_abc") == 0 && decoded.by_key.count("token_xyz") == 1, "adopt_key rekeys entry");
 
@@ -315,6 +345,19 @@ static void test_civ_to_space_liftoff_state_machine()
     CHECK(sm.needs_reapply(1, 2001, 1001), "reverted empire home planet triggers reapply");
     CHECK(sm.needs_task(2, rec, 1001, 2, 0, 100), "rejoin in galaxy view schedules CreateHome");
     CHECK(sm.next_step(2, rec, 1001, 2, 0, 100) == EmigStep::CreateHome, "rejoin starts at CreateHome");
+    CHECK(sm.needs_task(2, rec, 2001, 2, 0, 200), "rejoining the assigned home also reapplies it");
+
+    // The previous assignment can outlive a save switch until the host sends the new one.
+    for (uint32_t home : {3001u, 0u, 0xFFFFFFFFu}) {
+        CHECK(!sm.needs_task(2, rec, home, 2, 0, 300), "do not schedule emigration for an unrelated or loading empire");
+        CHECK(sm.next_step(2, rec, home, 2, 0, 300) == EmigStep::None, "do not reassign another campaign's home");
+    }
+    CHECK(!sm.can_unlock(2, rec, 2001), "no unlocks from the previous epoch");
+    sm.mark_home_created(2, 2001);
+    CHECK(sm.can_unlock(2, rec, 2001), "new home is ready for starter tools");
+    CHECK(!sm.can_unlock(2, rec, 1001), "host home has not been migrated yet");
+    CHECK(!sm.can_unlock(2, rec, 3001), "no unlocks in a different campaign");
+    CHECK(sm.next_step(2, rec, 3001, 1, 0, 300) == EmigStep::None, "stale phase two cannot remove other colonies");
 }
 
 static void test_space_influence_scaling_and_draft_payout()
@@ -1890,8 +1933,52 @@ static void test_stage_e3_space_dispatch_characterization()
     }
 }
 
+static void test_host_emigration_sync()
+{
+    using namespace spacerivals;
+    HostEmigrationSync sync;
+    static unsigned picks = 0, broadcasts = 0;
+    static uint32_t epoch = 1;
+    auto picker = [](void* data) {
+        bool send = false;
+        if (static_cast<HostEmigrationSync*>(data)->take(epoch, send)) {
+            ++picks;
+            broadcasts += send;
+        }
+    };
+    std::vector<std::pair<HostEmigrationSync::Task, void*>> queue;
+    auto post = [&](auto task, void* data) { queue.emplace_back(task, data); };
+    auto drain = [&] {
+        for (auto [task, data] : queue)
+            task(data);
+        queue.clear();
+    };
+    sync.request(1, true, epoch, picker, post);
+    CHECK(picks == 0, "periodic planet generation must wait until after Present");
+    sync.request(2, false, epoch, picker, post);
+    CHECK(picks == 0, "EMIG_REQ must not generate planets in the receive callback");
+    CHECK(queue.size() == 1, "one task covers both requests");
+    drain();
+    CHECK(picks == 1 && broadcasts == 1, "coalescing preserves the periodic broadcast");
+    sync.request(2, true, epoch, picker, post);
+    CHECK(queue.empty(), "sync runs every 2.5 seconds");
+    sync.request(2, false, epoch, picker, post);
+    CHECK(picks == 1, "standalone guest request also waits");
+    drain();
+    CHECK(picks == 2 && broadcasts == 1, "guest requests bypass the periodic timer");
+    sync.request(3.5, true, epoch, picker, post);
+    ++epoch;
+    drain();
+    CHECK(picks == 2 && broadcasts == 1, "no generation after switching worlds");
+    sync.request(6, true, epoch, picker, post);
+    sync = {};
+    drain();
+    CHECK(picks == 2 && broadcasts == 1, "no generation after session reset");
+}
+
 int main()
 {
+    test_host_emigration_sync();
     test_r5_emigration_filtering_and_scoring();
     test_r5_notice_and_store();
     test_r7_homeworld_protection();

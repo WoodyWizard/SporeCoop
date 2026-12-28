@@ -62,7 +62,7 @@ struct Lead {
     uint8_t leader = kNoLeader;
     uint8_t present = 0;      // capable guests in the place now (the leader included when it is there)
     double away_since = -1;   // the leader is in no place since then (grace), -1: it is there
-    // announced (and relayed for) only with somebody to mirror the leader: two players, or a follower while the
+    // announced only with somebody to mirror the leader: two players, or a follower while the
     // leader is in its grace. A place with one guest keeps its row (the first one there leads once another comes)
     bool active() const { return leader != kNoLeader && present + (away_since >= 0 ? 1 : 0) >= 2; }
 };
@@ -168,6 +168,22 @@ struct RoleChoice {
     uint8_t leader = kNoLeader;
 };
 
+// Identity of the fleet that owned the ship ids at packet reception.
+struct FleetDelivery {
+    uint32_t epoch;
+    Place place;
+    uint8_t leader;
+
+    bool matches(uint32_t now, Place here, FleetRole role, uint8_t current) const
+    {
+        return epoch == now && place.valid() && place == here && role != FleetRole::None && leader == current;
+    }
+    bool for_mirror(uint32_t now, Place here, FleetRole role, uint8_t current) const
+    {
+        return role == FleetRole::Mirror && matches(now, here, role, current);
+    }
+};
+
 // A game's role. `host_here`: the host is in this guest's place (squadron Ctx::with_host, the 0.7.16 rule: it always
 // wins, so with the host there nothing differs from 0.7.16). `leads`: the host's announced table (a guest's copy).
 // `fix_on` false or a host without space 1.3 (`host_capable`): the 0.7.16 roles (Mirror of the host or None).
@@ -189,11 +205,20 @@ inline RoleChoice local_role(bool is_host, uint8_t my_id, const Place& my_place,
 }
 
 // ---- the host's relay checks (MSG_UFO_LEAD from a guest); `peers` as for step_leads ----
-// K_STATE: from the leader of an active row of that place
-inline bool can_forward_state(uint8_t sender, uint8_t claimed, const Place& place, const std::vector<Lead>& t)
+// Grace preserves the election only. Peer positions may have changed since the last election.
+inline bool relay_leader(uint8_t id, const Place& place, const std::vector<Lead>& t,
+                         const std::vector<PeerPlace>& peers)
 {
     const Lead* l = find_lead(t, place);
-    return sender != kHostId && claimed == sender && l && l->active() && l->leader == sender;
+    const PeerPlace* p = find_peer(peers, id);
+    return id != kHostId && l && l->active() && l->away_since < 0 && l->leader == id &&
+           p && p->capable && in_place(*p, place);
+}
+// K_STATE: from the leader of an active row of that place
+inline bool can_forward_state(uint8_t sender, uint8_t claimed, const Place& place, const std::vector<Lead>& t,
+                              const std::vector<PeerPlace>& peers)
+{
+    return claimed == sender && relay_leader(sender, place, t, peers);
 }
 // ... to every capable guest in that place but the leader
 inline bool should_forward_state_to(const PeerPlace& target, const Place& place, uint8_t leader)
@@ -204,8 +229,7 @@ inline bool should_forward_state_to(const PeerPlace& target, const Place& place,
 inline bool can_forward_hit(uint8_t sender, uint8_t claimed, const Place& place, const std::vector<Lead>& t,
                             const std::vector<PeerPlace>& peers)
 {
-    const Lead* l = find_lead(t, place);
-    if (sender == kHostId || !l || !l->active() || l->leader != claimed || claimed == sender)
+    if (sender == kHostId || claimed == sender || !relay_leader(claimed, place, t, peers))
         return false;
     const PeerPlace* s = find_peer(peers, sender);
     return s && s->capable && in_place(*s, place);
@@ -214,9 +238,7 @@ inline bool can_forward_hit(uint8_t sender, uint8_t claimed, const Place& place,
 inline bool can_forward_damage(uint8_t sender, uint8_t claimed, uint8_t victim, const Place& place,
                                const std::vector<Lead>& t, const std::vector<PeerPlace>& peers)
 {
-    const Lead* l = find_lead(t, place);
-    if (sender == kHostId || claimed != sender || !l || !l->active() || l->leader != sender || victim == kHostId ||
-        victim == sender)
+    if (claimed != sender || victim == kHostId || victim == sender || !relay_leader(sender, place, t, peers))
         return false;
     const PeerPlace* v = find_peer(peers, victim);
     return v && v->capable && in_place(*v, place);

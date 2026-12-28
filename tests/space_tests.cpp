@@ -13,6 +13,7 @@
 #include "own_captain.h"
 #include "player_store.h"
 #include "rejoin_kept.h"
+#include "ship_editor_logic.h"
 #include "space_allies.h"
 #include "space_kept.h"
 #include "space_logic.h"
@@ -552,6 +553,21 @@ static void test_rejoin_slot_pair()
 }
 
 // BUG-1288 (WP-S1 of 0.7.17): the host's table of guest leaders and the roles (squadron_logic.h)
+static void test_deferred_rescue()
+{
+    using namespace spacelogic;
+    CHECK(resolve_down_end(true, false, true, false, true) == DownAction::Repair);
+    CHECK(resolve_down_end(false, true, true, false, true) == DownAction::Destroy);
+    CHECK(resolve_down_end(false, true, true, true, true) == DownAction::Wait);
+    CHECK(resolve_down_end(false, false, true, false, true) == DownAction::Cancel);
+    CHECK(resolve_down_end(false, true, false, false, true) == DownAction::Cancel);
+    CHECK(resolve_down_end(true, false, false, false, true) == DownAction::Cancel);
+    // Same save and current ship address, but a different pool serial.
+    CHECK(resolve_down_end(false, true, true, false, false) == DownAction::Cancel);
+    CHECK(resolve_down_end(false, true, true, true, false) == DownAction::Cancel);
+    CHECK(resolve_down_end(true, false, true, false, false) == DownAction::Cancel);
+}
+
 static void test_fleet_leads()
 {
     printf("fleet leaders (BUG-1288)\n");
@@ -582,6 +598,9 @@ static void test_fleet_leads()
     std::vector<Lead> lb{{B, 1, 2, -1}};
     auto g1 = step_leads(lb, v, 10, true);
     CHECK(g1.size() == 1 && g1[0].leader == 1 && g1[0].away_since == 10 && g1[0].active() && g1[0].present == 1);
+    CHECK(!can_forward_state(1, 1, B, g1, v));
+    CHECK(!can_forward_hit(2, 1, B, g1, v));
+    CHECK(!can_forward_damage(1, 1, 2, B, g1, v));
     auto g2 = step_leads(g1, v, 10 + kLeaderGrace - 0.5, true);
     CHECK(g2.size() == 1 && g2[0].leader == 1 && g2[0].away_since == 10);
     auto g3 = step_leads(g2, v, 10 + kLeaderGrace + 0.1, true);
@@ -590,6 +609,9 @@ static void test_fleet_leads()
     v = {peer(0, A), peer(1, B), peer(2, B)};
     auto g4 = step_leads(g2, v, 13, true);
     CHECK(g4.size() == 1 && g4[0].leader == 1 && g4[0].away_since < 0);
+    CHECK(can_forward_state(1, 1, B, g4, v));
+    CHECK(can_forward_hit(2, 1, B, g4, v));
+    CHECK(can_forward_damage(1, 1, 2, B, g4, v));
     // the leader went to another valid place, or left the session: a new leader at once
     v = {peer(0, A), peer(1, A), peer(2, B), peer(3, B)};
     auto n1 = step_leads(lb, v, 0, true);
@@ -631,15 +653,41 @@ static void test_fleet_leads()
     CHECK(local_role(false, 1, A, false, true, true, ann).role == FleetRole::None);
     CHECK(local_role(false, 1, A, true, false, false, {}).role == FleetRole::Mirror); // fix off with the host: 0.7.16
 
+    FleetDelivery remote{3, B, 2}, host{3, B, kHostId};
+    CHECK(remote.for_mirror(3, B, FleetRole::Mirror, 2));
+    CHECK(!remote.for_mirror(3, A, FleetRole::Mirror, 2));
+    CHECK(!remote.for_mirror(3, B, FleetRole::Mirror, 1));
+    CHECK(host.for_mirror(3, B, FleetRole::Mirror, kHostId));
+    CHECK(!host.for_mirror(4, B, FleetRole::Mirror, kHostId));
+    CHECK(remote.matches(3, B, FleetRole::Leader, 2));
+    CHECK(!remote.matches(4, B, FleetRole::Leader, 2));
+
+    // A jump or a handover keeps the same Space save serial.
+    CHECK(!host.for_mirror(3, A, FleetRole::Mirror, kHostId));
+    CHECK(!host.for_mirror(3, B, FleetRole::Mirror, 2));
+    CHECK(!host.matches(3, A, FleetRole::Leader, kHostId));
+    CHECK(!remote.matches(3, A, FleetRole::Mirror, 2));
+    CHECK(!remote.matches(3, B, FleetRole::Mirror, 1));
+    CHECK(!remote.matches(3, B, FleetRole::None, kNoLeader));
+    CHECK(remote.matches(3, B, FleetRole::Mirror, 2));
+    CHECK(host.matches(3, B, FleetRole::Leader, kHostId));
+
     // the relay checks: only the named leader's state, a follower's hit to the leader, the leader's damage to a follower
     std::vector<PeerPlace> pp{peer(0, A), peer(1, B), peer(2, B), peer(3, A)};
     std::vector<Lead> tab{{B, 2, 2, -1}};
-    CHECK(can_forward_state(2, 2, B, tab));
-    CHECK(!can_forward_state(1, 1, B, tab) && !can_forward_state(2, 1, B, tab) && !can_forward_state(2, 2, A, tab));
-    CHECK(!can_forward_state(2, 2, B, {{B, 2, 1, -1}})); // an inactive row: nobody to send to
+    CHECK(can_forward_state(2, 2, B, tab, pp));
+    CHECK(!can_forward_state(1, 1, B, tab, pp) && !can_forward_state(2, 1, B, tab, pp) &&
+          !can_forward_state(2, 2, A, tab, pp));
+    CHECK(!can_forward_state(2, 2, B, {{B, 2, 1, -1}}, pp)); // an inactive row: nobody to send to
     CHECK(should_forward_state_to(pp[1], B, 2) && !should_forward_state_to(pp[2], B, 2) &&
           !should_forward_state_to(pp[0], B, 2) && !should_forward_state_to(pp[3], B, 2));
     CHECK(!should_forward_state_to(peer(1, B, false), B, 2)); // an older guest never gets MSG_UFO_LEAD
+    // The peer list can update before the next lead election.
+    auto moved = pp;
+    moved[2] = peer(2, A);
+    CHECK(!can_forward_state(2, 2, B, tab, moved));
+    CHECK(!can_forward_hit(1, 2, B, tab, moved));
+    CHECK(!can_forward_damage(2, 2, 1, B, tab, moved));
     CHECK(can_forward_hit(1, 2, B, tab, pp));
     CHECK(!can_forward_hit(3, 2, B, tab, pp) && !can_forward_hit(1, 1, B, tab, pp) && !can_forward_hit(2, 2, B, tab, pp) &&
           !can_forward_hit(0, 2, B, tab, pp) && !can_forward_hit(1, 2, A, tab, pp));
@@ -1174,10 +1222,34 @@ static void test_own_captain_outfitter_and_restore_rules()
     elig = is_adopt_or_set_eligible(kGuestEdit, 0, true, kHostCap2, kHostCap2, true);
     CHECK(elig);
     CHECK(captain::own_step(true, elig, 10.0, kHostCap2, 0, kHostCap2, kGuestEdit) == Own::kSet);
+
+    // The adopted captain may be temporarily unavailable while its saved key is being resolved.
+    elig = is_adopt_or_set_eligible(0, kGuestEdit, true, kHostCap2, kHostCap2, true);
+    CHECK(elig);
+    CHECK(captain::own_step(true, elig, 11, kHostCap2, kGuestEdit, kHostCap2, 0) == Own::kNone);
+    CHECK(captain::own_step(true, elig, 11, 0, kGuestEdit, kHostCap2, 0) == Own::kNone);
+    CHECK(captain::own_step(true, elig, 11, kGuestEdit, kGuestEdit, kHostCap2, 0) == Own::kHold);
+    CHECK(captain::own_step(true, elig, 11, kGuestEdit + 1, kGuestEdit, kHostCap2, 0) == Own::kAdopt);
+    CHECK(captain::own_step(true, elig, 12, kHostCap2, kGuestEdit, kHostCap2, kGuestEdit) == Own::kSet);
+}
+
+static void test_guest_ship_persistence()
+{
+    using namespace ship_editor;
+    constexpr uint32_t world = 0x9F4D4804u;
+    for (uint32_t key : {0x7A000000u, 0x7B000001u, 0x7C123456u, 0x7DFFFFFFu}) {
+        CHECK(!is_persistable_guest_ufo(key));
+        CHECK(!should_restore_saved_guest_ufo(0, world, false, key));
+    }
+    for (uint32_t key : {0x79FFFFFFu, 0x7E000000u}) {
+        CHECK(is_persistable_guest_ufo(key));
+        CHECK(should_restore_saved_guest_ufo(0, world, false, key));
+    }
 }
 
 int main()
 {
+    test_guest_ship_persistence();
     test_jump_target();
     test_jump_rivals();
     test_aborted();
@@ -1190,6 +1262,7 @@ int main()
     test_restore_window();
     test_rejoin_kept();
     test_rejoin_slot_pair();
+    test_deferred_rescue();
     test_fleet_leads();
     test_audit_0717();
     test_colonize_mission();

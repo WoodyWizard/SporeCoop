@@ -284,7 +284,7 @@ static double g_restart_queued_at = -1e9;
 // E-A journals
 static HostJournal g_host_journal;
 static GuestJournal g_guest_journal;
-static std::unordered_map<uint8_t, uint32_t> g_host_visitors; // peer id -> visitor_id welcomed for current run
+static RunVisitors g_visitors;
 static double g_last_hello_sent = -1e9;
 static int32_t g_jump_queued_act = -1;
 static double g_jump_queued_at = -1e9;
@@ -864,9 +864,11 @@ static bool peer_in_our_scenario(uint8_t pid, const wire::Key3& m)
         return false;
     if (pid == my_id())
         return true;
+    if (g_visitors.departed.count(pid))
+        return false;
     if (is_host() && g_guest_leader_fix && g_host_election.has_member(m, pid))
         return true;
-    if (g_host_visitors.count(pid) != 0)
+    if (g_visitors.welcomed.count(pid) != 0)
         return true;
     if (pid < PartyLivesState::kMaxPlayers && (g_party_lives.active_mask & (1u << pid)) != 0)
         return true;
@@ -1197,7 +1199,7 @@ static void refresh_party_active_members()
         session_ids.insert(p.id);
 
     if (is_run_leader()) {
-        for (const auto& kv : g_host_visitors) {
+        for (const auto& kv : g_visitors.welcomed) {
             if (kv.first < PartyLivesState::kMaxPlayers && session_ids.count(kv.first))
                 mask |= (uint8_t)(1u << kv.first);
         }
@@ -1218,7 +1220,7 @@ static void refresh_party_active_members()
 
     if (C.puppet_of) {
         for (const auto& p : C.sess->players()) {
-            if (p.id == me || p.id >= PartyLivesState::kMaxPlayers)
+            if (p.id == me || p.id >= PartyLivesState::kMaxPlayers || g_visitors.departed.count(p.id))
                 continue;
             void* pup = C.puppet_of(p.id);
             if (pup && game::creature_listed(pup))
@@ -1336,7 +1338,7 @@ static int active_adventure_players()
         int capped = std::min<int>((int)g_election_member_count, std::max<int>(1, (int)C.sess->players().size()));
         n = std::max(n, capped);
     }
-    n = std::max(n, 1 + (int)g_host_visitors.size());
+    n = std::max(n, 1 + (int)g_visitors.welcomed.size());
     return n;
 }
 
@@ -1398,7 +1400,7 @@ static void reset_adventure_state(const char* why)
     defer_resume_remote_time_pause();
     g_host_journal.reset();
     g_guest_journal.reset();
-    g_host_visitors.clear();
+    g_visitors.reset();
     g_buildings.clear();
     g_local_bldg_deaths.clear();
     g_mirrored_bldg_deaths.clear();
@@ -1528,9 +1530,8 @@ static void host_broadcast_fallback_invite()
     }
 }
 
-static void on_player_leave(uint8_t id)
+static void on_run_leave(uint8_t id)
 {
-    g_host_visitors.erase(id);
     g_party_lives.set_active(id, false);
     auto dropped_k6 = g_kind6_holds.clear_peer(id);
     if (is_run_leader() && g_host_journal.active() && g_host_journal.outcome == 0 && play_full_enabled()) {
@@ -1563,6 +1564,13 @@ static void on_player_leave(uint8_t id)
         else
             leader_broadcast_party_lives();
     }
+}
+
+static void on_player_leave(uint8_t id)
+{
+    g_visitors.welcomed.erase(id);
+    g_visitors.departed.erase(id);
+    on_run_leave(id);
     if (is_host()) {
         bool had_invite = (g_peer_invites.erase(id) > 0);
         wire::Key3 old_m;
@@ -1898,7 +1906,7 @@ static void host_start_fresh_run(void* pm, int32_t act, int32_t state, const cha
             }
         }
     }
-    g_host_visitors.clear();
+    g_visitors.reset();
     g_host_actors_sent.clear();
     g_adv_anim_out.clear();
     g_buildings.clear();
@@ -1926,8 +1934,11 @@ static void host_ensure_run(void* pm, int32_t act, int32_t state)
     wire::Key3 m = current_mission();
     if (!m.v[0] && !m.v[1] && !m.v[2])
         return;
-    bool restarted = g_host_journal.active() && state >= 0 && state <= 3 &&
-                     (g_host_journal.outcome != 0 || (act >= 0 && (uint32_t)act < g_host_journal.current_act));
+    const bool outcome_queued = g_host_journal.outcome != 0 &&
+        std::any_of(g_adv_jobs.begin(), g_adv_jobs.end(), [](const AdvNativeJob& job) {
+            return job.kind == AdvJobKind::ApplyOutcome && job.run_id == g_host_journal.run_id;
+        });
+    bool restarted = g_host_journal.needs_restart(act, state, outcome_queued);
     if (!g_host_journal.active() || g_host_journal.mission != m || g_last_playmode != pm || restarted) {
         host_start_fresh_run(pm, act, state, restarted ? "ensure_run reset" : "initial");
         if (restarted)
@@ -4803,11 +4814,10 @@ static void drain_adv_jobs_task(void*)
         case AdvJobKind::SpawnMissingActor: {
             if (!live || !is_run_follower() || act != job.spawn_act)
                 break;
-            const auto& u = job.spawn_actor;
-            if (g_pairing.local_for_host(u.host_key) != 0) {
-                g_unpaired_hosts.mark_paired(u.host_key);
+            UnpairedHostActor u;
+            const double now = H ? H->time_seconds() : g_now;
+            if (!g_unpaired_hosts.resolve_spawn(job.spawn_actor, g_pairing, now, u))
                 break;
-            }
             if (!a_GetClass || !a_GetObjectType || !a_CreateObjectInstance || !a_ScenarioObjectActSetup)
                 break;
             void* data = modes::adventure_data();
@@ -4852,7 +4862,6 @@ static void drain_adv_jobs_task(void*)
             g_unpaired_hosts.mark_paired(u.host_key);
             game::LiveRef ref = game::live_ref(obj, kCreatureNoun);
             g_spawned_missing.push_back({act, u.host_key, ref, registered_in_tab});
-            double now = H ? H->time_seconds() : g_now;
             seed_driven_actor(u.host_key, u.marker_hash, u.class_id, ref, pos, rot, u.vel, u.hp, u.max_hp, u.flags,
                               u.time_ms, now);
             g_missing_spawned++;
@@ -5519,8 +5528,7 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
         if (!g_host_journal.active())
             return;
 
-        bool new_visitor = (g_host_visitors[from] != msg.visitor_id);
-        g_host_visitors[from] = msg.visitor_id;
+        bool new_visitor = g_visitors.welcome(from, msg.visitor_id);
 
         wire::adventure::Welcome w;
         w.hdr = {g_host_journal.mission, g_host_journal.run_id};
@@ -6072,17 +6080,14 @@ void on_message(uint8_t from, net::Reader& r)
         ext::Presence msg;
         if (!is_host() || from == 0 || !g_guest_leader_fix || !msg.read(r))
             return;
-        wire::Key3 prev_m;
-        if (msg.active && !PeerElection::is_empty_key(msg.mission)) {
-            bool had_prev = g_host_election.group_of(from, prev_m);
-            g_host_election.join(from, msg.mission);
-            if (had_prev && prev_m != msg.mission)
-                host_broadcast_leader_for(prev_m);
-            host_broadcast_leader_for(msg.mission);
-        } else {
-            if (g_host_election.leave(from, &prev_m))
-                host_broadcast_leader_for(prev_m);
-        }
+        const wire::Key3 next = msg.active ? msg.mission : wire::Key3{};
+        const auto change = g_visitors.presence(g_host_election, from, next, g_host_journal.mission);
+        if (change.left_run)
+            on_run_leave(from);
+        if (!PeerElection::is_empty_key(change.previous))
+            host_broadcast_leader_for(change.previous);
+        if (!PeerElection::is_empty_key(next))
+            host_broadcast_leader_for(next);
         host_relay_guest_invite(from, msg);
         return;
     }
@@ -6129,7 +6134,7 @@ void on_message(uint8_t from, net::Reader& r)
                            my_id(), (unsigned)info.active_count);
             } else if (was_leader && !is_run_leader()) {
                 g_host_journal.reset();
-                g_host_visitors.clear();
+                g_visitors.reset();
                 reset_guest_run_state(pm, true, preserve_lives);
                 send_guest_hello(info.mission, H ? H->time_seconds() : g_now);
             } else if (is_run_follower() && prev_ldr != g_leader_id) {
@@ -6312,7 +6317,7 @@ bool is_leader_of(uint8_t from, uint8_t target)
         return false;
     const uint8_t me = my_id();
     if (is_run_leader() && from == me) {
-        if (g_host_visitors.count(target) != 0)
+        if (g_visitors.welcomed.count(target) != 0)
             return true;
         if (target < PartyLivesState::kMaxPlayers && (g_party_lives.active_mask & (1u << target)) != 0)
             return true;

@@ -45,7 +45,7 @@ namespace spacecoop {
 
 unsigned g_disable_off = 0; // space.disable off: a lethal hit next to a partner destroyed the ship
 double g_down_until, g_repair_t, g_last_down;
-bool g_down, g_down_fresh; // fresh: disabled since the last down_tick (BUG-0147)
+bool g_down_fresh; // fresh: disabled since the last down_tick (BUG-0147)
 bool g_helper_fix = true;   // coop.space helperfix 0: any partner here rescues, also a disabled or frozen one (BUG-0131)
 bool g_repair_fix = true;   // coop.space repairfix 0: the old head start of up to 0.5 s (tests)
 COOP_FIX("space.helper", "BUG-0131", g_helper_fix, "space: a disabled or frozen partner does not count as a rescuer");
@@ -169,6 +169,10 @@ static bool rescue_ui_blocked();
 static void run_deferred_down_end(void*)
 {
     g_down_end_queued = false;
+    if (g_down || (!g_down_end_rescued && !g_down_death_pending))
+        return; // superseded or cancelled at session end
+    const bool rescued = g_down_end_rescued;
+    g_down_end_rescued = false;
     if (!in_space() || spaceext::world_epoch() != g_down_end_epoch) {
         // Pass 3 (SGA-28): Preserve owed invincibility clear if Space exited before deferred rescue ran.
         clear_down_invincible();
@@ -179,7 +183,12 @@ static void run_deferred_down_end(void*)
         clear_down_invincible();
         return;
     }
-    if (g_down_end_rescued) {
+    using spacelogic::DownAction;
+    const bool blocked = !rescued && (cinematic_playing() || rescue_ui_blocked());
+    // The player's UFO can be rebuilt in the same save while a cinematic holds this task.
+    const auto action = spacelogic::resolve_down_end(rescued, g_down_death_pending, connected(), blocked,
+                                                     down_ship_here());
+    if (action == DownAction::Repair) {
         g_down_death_pending = false;
         g_down_ship = {};
         g_invincible_owed = false;
@@ -188,12 +197,12 @@ static void run_deferred_down_end(void*)
             thiscall<void>(a_AddHealth, (uint8_t*)u + kCombat, F<float>(u, kMaxHp) * 0.5f);
         return;
     }
-    if (!g_down_death_pending || !connected()) {
+    if (action == DownAction::Cancel) {
         g_down_death_pending = false;
         clear_down_invincible();
         return;
     }
-    if (cinematic_playing() || rescue_ui_blocked()) {
+    if (action == DownAction::Wait) {
         // Pass 3 (SGA-28): Wait for both active cinematics and planner/comm/modal UI before a_Destroyed.
         g_down_death_pending = true;
         return;
@@ -218,8 +227,9 @@ static void end_down(bool rescued)
     wire::space_core::Down{(uint8_t)(rescued ? 2 : 3), 0}.write(w);
     send(K_DOWN, w);
     g_invincible_owed = false;
-    if (u)
-        note_down_ship(u); // Pass 3 (SGA-28): Keep tracked until run_deferred_down_end clears kInvincible.
+    // Preserve the identity captured by filter_own_damage through the deferred native call.
+    if (u && !g_down_ship.ref)
+        note_down_ship(u);
     if (rescued && H) {
         g_last_down = H->time_seconds(); // GD-46: start 60s cooldown when rescue completes
         g_last_down_epoch = spaceext::world_epoch();
@@ -242,10 +252,11 @@ static void end_down(bool rescued)
     }
 }
 
-void cancel_down_death_on_session_end()
+void cancel_down_end_on_session_end()
 {
-    if (!g_down_death_pending)
+    if (!g_down_death_pending && !g_down_end_rescued)
         return;
+    g_down_end_rescued = false;
     g_down_death_pending = false;
     clear_down_invincible();
 }
@@ -383,9 +394,8 @@ void down_tick(double now)
     double dt = std::min(0.5, now - last);
     last = now;
     g_repair_t = close_by ? g_repair_t + dt : std::max(0.0, g_repair_t - dt);
-    if (g_repair_t >= kRepairHold)
-        end_down(true);
-    else if (now > g_down_until) {
+    const bool repaired = g_repair_t >= kRepairHold;
+    if (repaired || now > g_down_until) {
         if (g_down_world_fix && g_down_ship.ref && !down_ship_here()) {
             // BUG-0229: not the ship the state was set on (another world, a new ship): no death
             g_down = false;
@@ -398,7 +408,7 @@ void down_tick(double now)
             }
             return;
         }
-        end_down(false);
+        end_down(repaired);
     }
 }
 

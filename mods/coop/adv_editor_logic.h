@@ -230,7 +230,7 @@ inline bool apply_concrete_op(DraftState& st, const wire::adv_editor::OpData& op
     using namespace wire::adv_editor;
     switch (op.kind) {
     case OP_CREATE_MARKER: {
-        if (op.uid == 0 || st.markers.size() >= kMaxMarkers)
+        if (op.uid == 0 || st.markers.count(op.uid) || st.markers.size() >= kMaxMarkers)
             return false;
         MarkerRec m;
         m.uid = op.uid;
@@ -1025,6 +1025,16 @@ inline bool should_restore_orig_terraform_parent(bool has_orig_parent, bool blob
     return has_orig_parent && blob_had_parent_prop && !has_new_parent;
 }
 
+// Both maps are bounded by the native marker limit. On wrap, skip zero and
+// markers still waiting to be matched during a resource reload.
+inline uint32_t allocate_marker_uid(uint32_t& next, const DraftState& state,
+                                    const decltype(DraftState::markers)* fresh = nullptr)
+{
+    while (!next || state.markers.count(next) || (fresh && fresh->count(next)))
+        ++next;
+    return next++;
+}
+
 // SGA-23: Re-snapshots a DraftState from native markers after a full-resource reload or native Undo/Redo
 // (such as Undoing RemoveClass), preserving UIDs for existing matching markers, adopting restored markers
 // instead of deleting them, and pruning leases for markers removed by Redo.
@@ -1084,9 +1094,7 @@ inline std::vector<uint32_t> rebind_draft_markers(DraftState& st, LeaseTable* le
             }
         }
         if (best_uid == 0) {
-            best_uid = next_id++;
-            if (best_uid == 0)
-                best_uid = next_id++;
+            best_uid = allocate_marker_uid(next_id, st, &fresh);
             preserved_act = std::min<uint8_t>(info.act, (uint8_t)(st.num_acts - 1));
         }
         used_uid[best_uid] = true;
@@ -1252,6 +1260,8 @@ struct GestureEntry {
     OpExtra forward_extra;
     OpExtra inverse_extra;
     DeletedActSnapshot deleted_act;
+    uint32_t layout_before = 0;
+    uint32_t layout_after = 0;
 };
 
 struct PlayerHistory {
@@ -1274,6 +1284,7 @@ struct HostEditor {
     std::vector<wire::adv_editor::OpApplied> op_log;
     std::vector<OpExtra> op_extra_log;
     uint32_t next_uid = 1;
+    uint32_t act_layout = 0; // revision of the last structural edit, reversible with the edit
     uint8_t leader_id = 0;
 
     static bool is_leader_only_op(uint8_t kind)
@@ -1289,6 +1300,7 @@ struct HostEditor {
         op_log.clear();
         op_extra_log.clear();
         next_uid = 1;
+        act_layout = 0;
         leader_id = 0;
     }
 
@@ -1453,6 +1465,43 @@ struct HostEditor {
         return true;
     }
 
+    // Finish a paste gesture at its final position without pushing a second Undo entry.
+    bool fold_open_create_transform(uint8_t actor, const wire::adv_editor::OpData& xop, const OpExtra& xex,
+                                    wire::adv_editor::OpApplied& applied)
+    {
+        const uint32_t uid = xop.uid;
+        if (!active() || xop.kind != wire::adv_editor::OP_TRANSFORM_MARKER)
+            return false;
+        if (state.markers.find(uid) == state.markers.end())
+            return false;
+        auto hit = history.find(actor);
+        if (hit == history.end())
+            return false;
+        auto& uvec = hit->second.undo;
+        GestureEntry* create_entry = nullptr;
+        for (size_t i = uvec.size(); i-- > 0;) {
+            if (uvec[i].forward.kind == wire::adv_editor::OP_CREATE_MARKER && uvec[i].forward.uid == uid) {
+                create_entry = &uvec[i];
+                break;
+            }
+        }
+        if (!create_entry)
+            return false;
+        if (!apply_concrete_op(state, xop, &xex))
+            return false;
+        for (int i = 0; i < 3; i++)
+            create_entry->forward.pos[i] = xop.pos[i];
+        for (int i = 0; i < 4; i++)
+            create_entry->forward.rot[i] = xop.rot[i];
+        create_entry->forward.scale = xop.scale;
+        if (xex.has_elevation && valid_elevation(xex.elevation)) {
+            create_entry->forward_extra.has_elevation = true;
+            create_entry->forward_extra.elevation = xex.elevation;
+        }
+        record_applied(actor, 0, 0, xop, xex, applied);
+        return true;
+    }
+
     // Validates and applies `req` on behalf of `actor`. Handles normal ops and per-player OP_UNDO/OP_REDO.
     // BUG-1816 (GD-50): Restricts OP_DELETE_ACT & OP_SET_CAPTAIN to `leader_id` and preserves deleted-act
     // metadata + optional pre-delete cScenarioResource blob for lossless Undo.
@@ -1492,10 +1541,8 @@ struct HostEditor {
                 out_reject.reason = REJECT_LIMIT;
                 return false;
             }
-            if (concrete.uid == 0 || state.markers.count(concrete.uid))
-                concrete.uid = next_uid++;
-            else if (concrete.uid >= next_uid)
-                next_uid = concrete.uid + 1;
+            // Only the leader assigns identities. Undo and Redo restore their own concrete UIDs.
+            concrete.uid = allocate_marker_uid(next_uid, state);
             if (concrete.act >= state.num_acts)
                 concrete.act = 0;
             if (!fwd_extra.has_elevation && fwd_extra.clone_src_uid != 0) {
@@ -1632,7 +1679,10 @@ struct HostEditor {
                 uvec.erase(uvec.begin() + (ptrdiff_t)cancel_create_idx);
             fwd_extra.cancel_create = false;
         } else {
-            history[actor].push_gesture({concrete, inverse, fwd_extra, inv_extra, std::move(del_snap)});
+            const uint32_t before = act_layout;
+            if (concrete.kind == OP_ADD_ACT || concrete.kind == OP_DELETE_ACT)
+                act_layout = state.rev + 1;
+            history[actor].push_gesture({concrete, inverse, fwd_extra, inv_extra, std::move(del_snap), before, act_layout});
         }
         if (out_applied_extra)
             *out_applied_extra = fwd_extra;
@@ -1658,6 +1708,16 @@ struct HostEditor {
         const OpExtra& target_extra = is_undo ? g.inverse_extra : g.forward_extra;
         out_reject.uid = target.uid;
 
+        // An act index (including the act on a restored marker) only identifies its
+        // original target in the same layout. Another actor can undo the intervening
+        // change, so keep both stacks intact when rejecting a conflict.
+        const bool structural = target.kind == OP_ADD_ACT || target.kind == OP_DELETE_ACT;
+        if ((structural || target.kind == OP_CREATE_MARKER) &&
+            act_layout != (is_undo ? g.layout_after : g.layout_before)) {
+            out_reject.reason = REJECT_INVALID;
+            return false;
+        }
+
         // Validate target against current state and leases before popping
         if (target.kind == OP_TRANSFORM_MARKER || target.kind == OP_DELETE_MARKER) {
             if (!state.markers.count(target.uid)) {
@@ -1667,6 +1727,19 @@ struct HostEditor {
             if (!leases.can_edit(actor, target.uid, now)) {
                 out_reject.reason = REJECT_LEASE_HELD;
                 out_reject.holder_id = leases.holder_of(target.uid, now);
+                return false;
+            }
+            // A lease may have expired since the gesture. Revert only the pose this
+            // gesture actually left behind, including an inherited elevation.
+            const auto& expected = is_undo ? g.forward : g.inverse;
+            const auto& extra = is_undo ? g.forward_extra : g.inverse_extra;
+            const auto& marker = state.markers.at(target.uid);
+            const float elevation = extra.has_elevation ? extra.elevation :
+                (expected.kind == OP_TRANSFORM_MARKER ? g.inverse_extra.elevation : 0.f);
+            if (marker.scale != expected.scale || state.elevation_of(target.uid) != elevation ||
+                !std::equal(marker.pos, marker.pos + 3, expected.pos) ||
+                !std::equal(marker.rot, marker.rot + 4, expected.rot)) {
+                out_reject.reason = REJECT_INVALID;
                 return false;
             }
             if (target.kind == OP_DELETE_MARKER)
@@ -1685,6 +1758,8 @@ struct HostEditor {
             out_reject.reason = REJECT_INVALID;
             return false;
         }
+        if (structural)
+            act_layout = is_undo ? g.layout_before : g.layout_after;
         if (out_applied_extra)
             *out_applied_extra = target_extra;
         if (is_undo && g.forward.kind == OP_DELETE_ACT && g.deleted_act.valid) {

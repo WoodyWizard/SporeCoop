@@ -2041,14 +2041,15 @@ static void test_pass4_sga17_to_sga20_editor_fixes()
         OpExtra xex;
         xex.has_elevation = true;
         xex.elevation = 3.25f;
-        CHECK(apply_concrete_op(host.state, xop, &xex));
-        auto& g = host.history[leader].undo.back();
-        for (int i = 0; i < 3; i++)
-            g.forward.pos[i] = xop.pos[i];
-        for (int i = 0; i < 4; i++)
-            g.forward.rot[i] = xop.rot[i];
-        g.forward.scale = xop.scale;
-        g.forward_extra = xex;
+        OpApplied moved;
+        CHECK(!host.fold_open_create_transform(1, xop, xex, moved));
+        CHECK(host.fold_open_create_transform(leader, xop, xex, moved));
+        CHECK(moved.rev == a_create.rev + 1 && moved.actor_undo_depth == 1);
+        std::vector<OpApplied> ops;
+        std::vector<OpExtra> extras;
+        CHECK(host.ops_since(a_create.rev, ops, &extras));
+        CHECK(ops.size() == 1 && ops[0].op.pos[0] == 45.f);
+        CHECK(extras.size() == 1 && extras[0].has_elevation && extras[0].elevation == 3.25f);
         CHECK(host.undo_depth(leader) == 1u);
 
         // Single Ctrl+Z deletes pasted marker; single Ctrl+Y restores it at P_new (45, 55, 2, elev=3.25).
@@ -2126,8 +2127,86 @@ static void test_pass4_sga17_to_sga20_editor_fixes()
     }
 }
 
+static void test_marker_uid_allocation()
+{
+    HostEditor host;
+    host.start_session(mk_key(1), 1, 1, 0, {}, {mk_marker(1, 12, 0, 0, 0)});
+    OpApplied a;
+    OpReject r;
+    auto op = mk_create(8, 1, 2, 3);
+    op.uid = UINT32_MAX;
+    CHECK(host.apply_op(1, 1, op, 1, a, r));
+    CHECK(a.op.uid == 2);
+    op.uid = 0;
+    CHECK(host.apply_op(1, 2, op, 2, a, r));
+    CHECK(host.apply_op(1, 3, op, 3, a, r));
+    CHECK(host.state.markers.size() == 4 && host.state.markers.at(1).class_id == 12);
+    op.uid = 1;
+    CHECK(!apply_concrete_op(host.state, op));
+    CHECK(host.state.markers.at(1).class_id == 12);
+
+    // A snapshot can also end exactly on the wrap boundary.
+    host.start_session(mk_key(2), 2, 1, 0, {}, {mk_marker(1, 12, 0, 0, 0), mk_marker(UINT32_MAX, 7, 0, 0, 0)});
+    op.uid = 0;
+    CHECK(host.apply_op(0, 1, op, 1, a, r) && a.op.uid == 2);
+
+    host.start_session(mk_key(3), 3, 1, 0, {}, {mk_marker(1, 12, 0, 0, 0)});
+    host.next_uid = UINT32_MAX;
+    auto ids = rebind_draft_markers(host.state, nullptr, host.next_uid,
+                                    {mk_marker(0, 12, 0, 0, 0), mk_marker(0, 6, 0, 0, 0), mk_marker(0, 7, 0, 0, 0)},
+                                    {}, 1, 0, {});
+    CHECK(ids.size() == 3 && ids[0] == 1 && ids[1] == UINT32_MAX && ids[2] == 2);
+    CHECK(host.state.markers.size() == 3);
+}
+
+static void test_concurrent_undo_conflicts()
+{
+    HostEditor host;
+    OpApplied a;
+    OpReject r;
+    OpData undo, redo, add;
+    undo.kind = OP_UNDO;
+    redo.kind = OP_REDO;
+    add.kind = OP_ADD_ACT;
+    add.act = 1;
+
+    // Player 2 inserts before player 1's act. The inverse at index 1 now deletes the wrong act.
+    host.start_session(mk_key(1), 1, 1, 0, {}, {});
+    CHECK(host.apply_op(1, 1, add, 1, a, r));
+    CHECK(host.apply_op(2, 1, add, 2, a, r));
+    CHECK(!host.apply_op(1, 2, undo, 3, a, r) && r.reason == REJECT_INVALID);
+    CHECK(host.state.num_acts == 3 && host.state.rev == 2 && host.undo_depth(1) == 1);
+    CHECK(host.apply_op(2, 2, undo, 4, a, r));
+    CHECK(host.apply_op(1, 3, undo, 5, a, r) && host.state.num_acts == 1);
+    CHECK(!host.apply_op(2, 3, redo, 6, a, r));
+    CHECK(host.apply_op(1, 4, redo, 7, a, r));
+    CHECK(host.apply_op(2, 4, redo, 8, a, r) && host.state.num_acts == 3);
+
+    // A released lease allows a new move, not an older inverse over that move.
+    host.start_session(mk_key(2), 2, 1, 0, {}, {mk_marker(1, 2, 0, 0, 0)});
+    CHECK(host.apply_op(1, 1, mk_xform(1, 12, 0, 0), 1, a, r));
+    CHECK(host.apply_op(2, 1, mk_xform(1, 42, 0, 0), 7, a, r));
+    CHECK(!host.apply_op(1, 2, undo, 12, a, r) && r.reason == REJECT_INVALID);
+    CHECK(host.state.markers.at(1).pos[0] == 42 && host.state.rev == 2 && host.undo_depth(1) == 1);
+    CHECK(host.apply_op(2, 2, undo, 13, a, r));
+    CHECK(host.apply_op(1, 3, undo, 14, a, r));
+    CHECK(!host.apply_op(2, 3, redo, 15, a, r));
+    CHECK(host.apply_op(1, 4, redo, 16, a, r));
+    CHECK(host.apply_op(2, 4, redo, 17, a, r));
+    CHECK(host.state.markers.at(1).pos[0] == 42);
+
+    host.start_session(mk_key(3), 3, 1, 0, {}, {});
+    CHECK(host.apply_op(1, 1, mk_create(1, 0, 0, 0), 1, a, r));
+    const OpExtra raised{true, 8.f};
+    CHECK(host.apply_op(2, 1, mk_xform(1, 0, 0, 0), 2, a, r, nullptr, nullptr, &raised));
+    CHECK(!host.apply_op(1, 2, undo, 3, a, r)); // preserve another player's elevation-only edit
+    CHECK(host.state.elevation_of(1) == 8.f);
+}
+
 int main()
 {
+    test_concurrent_undo_conflicts();
+    test_marker_uid_allocation();
     test_family_gating();
     test_leases_conflict_and_expiry();
     test_host_ops_and_per_player_undo_redo();

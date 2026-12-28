@@ -221,7 +221,7 @@ static std::map<uint8_t, SpaceRaceStats> g_race_stats;
 static SpaceRaceStats g_last_sent_stats{};
 static bool g_have_sent_stats = false;
 static double g_next_progress_send = 0.0;
-static double g_next_host_sync = 0.0;
+static HostEmigrationSync g_host_sync;
 static uint32_t g_core_star_id = 0;
 static double g_core_scan_next = 0.0;
 static FinaleState g_finale;
@@ -1318,6 +1318,18 @@ static void host_ensure_guest_emigrations()
     }
 }
 
+static void run_host_sync(void* data)
+{
+    // planets_of can generate records through RequirePlanetsForStar. Only do that outside Present.
+    bool broadcast = false;
+    if (!static_cast<HostEmigrationSync*>(data)->take(spaceext::world_epoch(), broadcast) ||
+        !spaceext::connected() || !spaceext::is_host() || !active())
+        return;
+    host_ensure_guest_emigrations();
+    if (broadcast)
+        send_homes_sync();
+}
+
 // ---- R5: Guest applies its emigrated homeworld (runs outside frame) ----
 static int popcount8_sr(uint8_t v)
 {
@@ -1546,9 +1558,12 @@ static bool sr_grant_tool(void* inv, uint32_t hash)
 
 static void apply_emig_unlocks()
 {
-    if (!g_emig_unlock_fix || !active() || spaceext::is_host() || !g_emig_sm.home_created)
+    if (!g_emig_unlock_fix || !active() || spaceext::is_host() || !g_emig_sm.home_created || own_world::space_other())
         return;
+    void* emp = player_empire();
     uint32_t epoch = spaceext::world_epoch();
+    if (!readable(emp, 0xB8) || !g_emig_sm.can_unlock(epoch, g_my_emig, F<uint32_t>(emp, 0xB4)))
+        return;
     uint8_t* mm = a_MissionMgr ? cdecl_call<uint8_t*>(a_MissionMgr) : nullptr;
     if (!readable(mm, 0x20))
         mm = nullptr;
@@ -2083,6 +2098,10 @@ static void apply_guest_emigration_task(void*)
         return;
     uint32_t epoch = spaceext::world_epoch();
     uint32_t cur_hp = F<uint32_t>(emp, 0xB4);
+
+    // EMIG_ASSIGN also queues this task directly, bypassing the tick's needs_task check.
+    if (!g_my_emig.matches_home(cur_hp))
+        return;
 
     // Phase 1: Create / re-apply guest's emigrated homeworld (on first arrival or rejoin reload).
     if (g_emig_sm.needs_reapply(epoch, g_my_emig.new_home_planet, cur_hp)) {
@@ -2794,22 +2813,14 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
             }
         } else if (kind == EMIG_ACK && spaceext::is_host() && from == pid) {
             auto it = g_emig_by_id.find(from);
-            if (it != g_emig_by_id.end()) {
-                it->second.applied = true;
-                if (rec.colony_pack_granted)
-                    it->second.colony_pack_granted = true;
-                if (it->second.valid())
-                    g_homes.set(from, it->second.new_home_star, it->second.new_home_planet);
-            }
-            if (rec.colony_pack_granted) {
-                std::string k = spaceext::kept_key(from);
-                if (!k.empty())
-                    if (auto sit = g_emig_store.by_key.find(k); sit != g_emig_store.by_key.end())
-                        sit->second.colony_pack_granted = true;
-            }
+            auto* current = it != g_emig_by_id.end() ? &it->second : nullptr;
+            const std::string key = rec.colony_pack_granted ? spaceext::kept_key(from) : std::string{};
+            if (!g_emig_store.acknowledge(current, key, rec))
+                return;
+            g_homes.set(from, current->new_home_star, current->new_home_planet);
             send_homes_sync();
         } else if (kind == EMIG_REQ && spaceext::is_host() && rivals::valid_player(from) && from > 0) {
-            host_ensure_guest_emigrations();
+            g_host_sync.request(now_s(), false, spaceext::world_epoch(), run_host_sync, H->run_outside_frame);
         }
         return;
     }
@@ -3416,11 +3427,8 @@ static void tick(double now)
         rivals::sync_space_rivalry();
 
     // Host assigns & syncs guest emigrations and protected homeworlds periodically.
-    if (spaceext::is_host() && now >= g_next_host_sync) {
-        g_next_host_sync = now + 2.5;
-        host_ensure_guest_emigrations();
-        send_homes_sync();
-    }
+    if (spaceext::is_host())
+        g_host_sync.request(now, true, spaceext::world_epoch(), run_host_sync, H->run_outside_frame);
 
     // BUG-1582: Host Civ -> Space homeworld cleanup (remove leftover foreign Civ vehicles and unify rival Civ cities).
     if (g_home_cleanup_fix && spaceext::is_host() && !world::cinematic_playing() && !g_home_cleanup_pending &&
@@ -3449,7 +3457,7 @@ static void tick(double now)
 
     // Guest: drive 3-phase emigration state machine (CreateHome -> RelinquishHost -> TeleportHome),
     // ensuring deferred post-liftoff retry runs both relinquishing and jumping to the new homeworld (BUG-1555).
-    if (!spaceext::is_host() && g_my_emig.valid() && !g_my_emig_pending) {
+    if (!spaceext::is_host() && g_my_emig.valid() && !g_my_emig_pending && !own_world::space_other()) {
         uint32_t epoch = spaceext::world_epoch();
         void* emp = player_empire();
         uint32_t cur_hp = readable(emp, 0xB8) ? F<uint32_t>(emp, 0xB4) : 0;
@@ -3472,7 +3480,7 @@ static void tick(double now)
             (!g_emig_sm.host_relinquished || now >= g_emig_teleport_retry_at)) {
             g_my_emig_pending = true;
             H->run_outside_frame(apply_guest_emigration_task, nullptr);
-        } else if (g_emig_unlock_fix && g_emig_sm.home_created && g_emig_unlock_epoch != epoch &&
+        } else if (g_emig_unlock_fix && g_emig_sm.can_unlock(epoch, g_my_emig, cur_hp) && g_emig_unlock_epoch != epoch &&
                    !g_emig_unlock_pending && !spaceext::hold_grants()) {
             g_emig_unlock_pending = true;
             H->run_outside_frame(apply_emig_unlocks_task, nullptr);
@@ -3598,6 +3606,7 @@ static void tick(double now)
 
 static void reset_world_state(const lifecycle::Ctx* ctx = nullptr)
 {
+    g_host_sync = {};
     g_home_cleanup_epoch = 0;
     g_home_cleanup_start = 0.0;
     g_home_cleanup_last = 0.0;
@@ -3653,6 +3662,7 @@ LIFECYCLE_HOOK("space_rivals.world", lifecycle::kWorldChange, -35,
 // lifecycle-exempt: a Space feature (space_ext.h), run by spaceext::session_end_all from the spacecoop.session hook
 static void on_session_end()
 {
+    g_host_sync = {};
     // BUG-1788 (SPACE-10): preserve g_emig_store, g_emig_store_world, and g_emig_store_serial across
     // on_session_end() so Host's subsequent Spore save (disk_save) persists Rivals guest homeworlds;
     // disk_load_if_opened() clears/reloads them when the world or store serial actually switches.

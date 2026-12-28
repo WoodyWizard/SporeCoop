@@ -1196,6 +1196,53 @@ struct PeerElection {
     }
 };
 
+// Elections cover all missions. Visitor ids belong only to the run we lead.
+struct RunVisitors {
+    std::unordered_map<uint8_t, uint32_t> welcomed;
+
+    std::unordered_set<uint8_t> departed; // A puppet can outlive a reliable departure notice.
+
+    void reset()
+    {
+        welcomed.clear();
+        departed.clear();
+    }
+    bool welcome(uint8_t peer, uint32_t visitor)
+    {
+        departed.erase(peer);
+        bool changed = welcomed[peer] != visitor;
+        welcomed[peer] = visitor;
+        return changed;
+    }
+
+    struct Change {
+        wire::Key3 previous{};
+        bool left_run = false;
+    };
+
+    Change presence(PeerElection& election, uint8_t peer, const wire::Key3& next, const wire::Key3& run)
+    {
+        wire::Key3 previous{};
+        if (PeerElection::is_empty_key(next))
+            election.leave(peer, &previous);
+        else {
+            election.group_of(peer, previous);
+            election.join(peer, next);
+        }
+        bool left = false;
+        if (!PeerElection::is_empty_key(run)) {
+            if (next == run)
+                departed.erase(peer);
+            else if (previous == run || welcomed.count(peer)) {
+                welcomed.erase(peer);
+                departed.insert(peer);
+                left = true;
+            }
+        }
+        return {previous != next ? previous : wire::Key3{}, left};
+    }
+};
+
 // Guest must invoke native RestartPlayMode to align with a new host run when it is on the win/loss screen (5/6),
 // its avatar is dead (e.g. SetState(6) was held), its act is ahead of the host's act, or the host started a fresh
 // act-0 run while the guest still has completed goals/acts (> 0) from a previous run (BUG-1738).
@@ -1299,6 +1346,13 @@ struct HostJournal {
     }
 
     bool active() const { return run_id != 0; }
+
+    bool needs_restart(int32_t act, int32_t state, bool outcome_queued = false) const
+    {
+        // A party failure can seal the journal one frame before native SetState runs.
+        return active() && state >= 0 && state <= 3 &&
+               ((outcome != 0 && !outcome_queued) || (act >= 0 && (uint32_t)act < current_act));
+    }
 
     // Records a goal credit; returns pointer to new entry or nullptr if duplicate/already satisfied/sealed.
     const JournalEntry* commit_goal(wire::adventure::GoalData g)
@@ -1455,6 +1509,7 @@ struct GuestJournal {
     wire::Key3 mission;
     uint32_t run_id = 0;
     uint32_t applied_seq = 0;
+    uint32_t evicted_through = 0;
     uint32_t host_act = 0;
     uint32_t host_state = 0;
     uint8_t outcome_applied = 0;
@@ -1464,14 +1519,14 @@ struct GuestJournal {
     {
         mission = {};
         run_id = 0;
-        applied_seq = 0;
+        applied_seq = evicted_through = 0;
         host_act = 0;
         host_state = 0;
         outcome_applied = 0;
         pending.clear();
     }
 
-    bool on_welcome(const wire::Key3& m, uint32_t new_run_id, uint32_t h_act, uint32_t h_state, uint32_t /*h_seq*/)
+    bool on_welcome(const wire::Key3& m, uint32_t new_run_id, uint32_t h_act, uint32_t h_state, uint32_t h_seq)
     {
         if (new_run_id == 0)
             return false;
@@ -1481,6 +1536,8 @@ struct GuestJournal {
             mission = m;
             run_id = new_run_id;
         }
+        if (h_seq > HostJournal::kMaxEntries)
+            evicted_through = std::max(evicted_through, h_seq - (uint32_t)HostJournal::kMaxEntries);
         host_act = h_act;
         host_state = h_state;
         return new_run;
@@ -1538,8 +1595,7 @@ struct GuestJournal {
         uint32_t out_seq = 0;
         JournalEntry out_e;
         if ((host_state == 5 || host_state == 6) && find_contiguous_outcome(out_seq, out_e)) {
-            for (uint32_t s = applied_seq + 1; s <= out_seq; ++s)
-                pending.erase(s);
+            pending.erase(pending.begin(), pending.upper_bound(out_seq));
             applied_seq = out_seq;
             if (outcome_applied != 0)
                 return {};
@@ -1560,13 +1616,16 @@ struct GuestJournal {
     }
 
     // Inspects and pops (or requests JumpToAct for) the next ordered entry when the guest is playing (state == 3).
-    // Strictly enforces sequence ordering: never skips over missing sequence numbers, and applies Outcome only after
+    // Never skip a recoverable gap. Apply Outcome only after
     // all earlier entries have been applied (or fast-forwards contiguous entries to Outcome when host finished, BUG-1738).
     Action next_action(uint32_t local_act, uint32_t local_state)
     {
         if (run_id == 0 || local_state != 3)
             return {};
-        // First: if there is an ordered entry ready (seq == applied_seq + 1), process it.
+        // HELLO retries cannot recover entries evicted by the host. Consume any locally
+        // buffered part of that prefix in order before continuing with retained history.
+        if (applied_seq < evicted_through)
+            applied_seq = pending.empty() ? evicted_through : std::min(evicted_through, pending.begin()->first - 1);
         auto it = pending.find(applied_seq + 1);
         if (it == pending.end()) {
             // If no pending entries, check if late-join welcome act is ahead of local_act (e.g., host jumped with no
@@ -1684,8 +1743,10 @@ struct ActorPairing {
 
     void note_stream_rx(double now)
     {
-        if (stream_first_rx < 0.0 || (stream_last_rx >= 0.0 && now - stream_last_rx > kStreamTimeoutSec))
+        if (stream_first_rx < 0.0 || (stream_last_rx >= 0.0 && now - stream_last_rx > kStreamTimeoutSec)) {
+            reset_unpaired_timers();
             stream_first_rx = now;
+        }
         stream_last_rx = now;
     }
 
@@ -1928,6 +1989,22 @@ struct UnpairedHostTracker {
     void mark_paired(uint32_t host_key) { entries.erase(host_key); }
     void mark_dead(uint32_t host_key) { entries.erase(host_key); }
 
+    bool resolve_spawn(const UnpairedHostActor& queued, const ActorPairing& pairing, double now,
+                       UnpairedHostActor& out)
+    {
+        if (pairing.local_for_host(queued.host_key) != 0) {
+            mark_paired(queued.host_key);
+            return false;
+        }
+        // A death, new incarnation or timeout while Esc held the job invalidates this spawn.
+        auto it = entries.find(queued.host_key);
+        if (it == entries.end() || it->second.first_seen != queued.first_seen ||
+            now - it->second.last_seen > kUnpairedHostStaleSec)
+            return false;
+        out = it->second; // copy before calling the engine, which can re-enter the tracker
+        return true;
+    }
+
     void note_unpaired(const wire::adventure::ActorSample& s, uint32_t time_ms, double now)
     {
         if (s.host_key == 0 || s.class_id < 0)
@@ -1939,7 +2016,8 @@ struct UnpairedHostTracker {
         }
         auto [it, inserted] = entries.emplace(s.host_key, UnpairedHostActor{});
         auto& e = it->second;
-        if (inserted || e.first_seen < 0.0) {
+        if (inserted || e.first_seen < 0.0 || now - e.last_seen > kUnpairedHostStaleSec ||
+            e.class_id != s.class_id || e.marker_hash != s.marker_hash) {
             e.first_seen = now;
             e.last_attempt = -1e9;
             e.attempts = 0;
