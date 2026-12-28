@@ -14,9 +14,7 @@ namespace cellsync {
 
 bool cell_singletons_ready();
 
-static bool g_fix_partner_mate = true;
-COOP_FIX("cell.partner_mate", "BUG-1246", g_fix_partner_mate,
-         "cell: the mate a guest's mating call brings is in the host's game (and the other guests') too");
+// BUG-1246 (cell.partner_mate retired in 0.8.15): mirror a guest's mating-call mate in the host's game too.
 
 namespace {
 constexpr double kMateSend = 0.2;  // guest: pose sends per second: 5
@@ -396,9 +394,9 @@ void mate_in(int from, net::Reader& r)
     }
     if (!is_host() || from <= 0)
         return;
-    if (kind == 1 || !g_fix_partner_mate) {
+    if (kind == 1) {
         if (auto it = g_copies.find(from); it != g_copies.end()) {
-            drop_copy(it->second, kind == 1 ? "gone in its game" : "cell.partner_mate off", from);
+            drop_copy(it->second, "gone in its game", from);
             g_copies.erase(it);
         }
         return;
@@ -462,7 +460,7 @@ void mate_in(int from, net::Reader& r)
 void mate_tick(double now)
 {
     if (is_guest()) {
-        uint8_t* m = g_fix_partner_mate ? modes::cell_at(mate_idx()) : nullptr;
+        uint8_t* m = modes::cell_at(mate_idx());
         bool live = m && !F<uint8_t>(m, kDying) && !F<uint8_t>(m, kDead);
         if (live && not_host_world()) { // BUG-1507: our mate is in our own world, not in the host's
             live = false;

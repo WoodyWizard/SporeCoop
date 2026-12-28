@@ -12,12 +12,11 @@ game lives.
 
   SPORE_PROBE_OFF=<prefix>[,<prefix>...]  only the switches whose names start so go off (bisecting; `all` = all off)
   SPORE_PROBE_ON=<name>[,<name>...]       these stay on (after `all off`)
-  SPORE_PROBE_STRESS=N                    local address lookups per round (`coop.adapters stress N`, default 30): with
-                                          core.adapters off they run on the main thread, Wine's nsi memcpy (BUG-0977)
+  SPORE_PROBE_STRESS=N                    local address lookups per round (`coop.adapters stress N`, default 30; historically
+                                          core.adapters off ran on the main thread, Wine's nsi memcpy, BUG-0977, retired in 0.8.15)
 
-BUG-0977's cause: core.adapters' off side (the main-thread GetAdaptersAddresses of BUG-0286) faulted in Wine's nsi
-memcpy and damaged the heap (DXVK crashed a frame later); it is an unsafe switch now (`all off` leaves it on).
-SPORE_PROBE_OFF=core.adapters must FAIL.
+BUG-0977's cause: core.adapters' off side (the main-thread GetAdaptersAddresses of BUG-0286, retired in 0.8.15) faulted in Wine's nsi
+memcpy and damaged the heap (DXVK crashed a frame later). core.adapters off failed (retired in 0.8.15).
 
   SPORE_LANE=4 python3 tools/tests/coop_fixoff_clean.py [--rounds 4]
 """

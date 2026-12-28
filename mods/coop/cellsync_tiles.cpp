@@ -93,9 +93,8 @@ COOP_FIX("pool.finite_state", "BUG-0292", g_fix_finite, "cell: a cell with a NaN
 // PopulateTiles builds the new level's active set from it: the lowest levels' tiles are tiny and the
 // game writes thousands of entries into its stack buffer of 511 (0xC0000005 at 0x00E5FA50, the process
 // gone without a crash report). Now no pass runs while the scale is still more than one level above its
-// target (or the set would not fit): ~2 s after a fall of three levels; a fall of one level is untouched. Old (`coop.fix cell.tile_cap off`): as before.
-static bool g_fix_tile_cap = true;
-COOP_FIX("cell.tile_cap", "BUG-0975", g_fix_tile_cap, "cell: no tile pass while the world scale is more than one level above its target after a fall, or while the active set would overflow the game's 511-tile buffer");
+// target (or the set would not fit): ~2 s after a fall of three levels; a fall of one level is untouched.
+// (BUG-0975; cell.tile_cap retired in 0.8.15.)
 double g_tilecap_max;
 uintptr_t a_TileSizes;
 bool pose_finite(const net::Vec3& p, float vx, float vy, float size)
@@ -582,14 +581,8 @@ static void tiles_drain(int, PartnerTiles& pt)
 // `coop.pool food 1000`, lab 20261030-004900) or replaced the host's own tile of the same key (that
 // one leaked). So our tiles go back to the pool before such a step, and no partner pass runs until
 // the scale settles (h_PopTiles).
-// BUG-1066: the food of a partner or of `coop.pool food` comes in food_drain (BUG-0633), right before the game's
-// step: its AddFoodPoints sets the target scale and this very step rescales, with our tiles still in the pool (the
-// flush looked at the scale before the drain). The rescale put our tile objects into the host's list (one per key,
-// the last wins: our shadow of a shared key replaced the host's own populated tile), h_PopTiles took them out again
-// and the host's own tiles of those keys stayed live in no list (15-16 a change). Now the flush runs after the drain.
-// Old (`coop.fix cell.scale_food_flush off`): before it.
-static bool g_fix_scale_food_flush = true;
-COOP_FIX("cell.scale_food_flush", "BUG-1066", g_fix_scale_food_flush, "cell: the host gives its partner tiles back before the world rescale that a partner's food starts (its own tiles were left in no list)");
+// BUG-1066 (cell.scale_food_flush retired in 0.8.15): flush partner tiles after food_drain so a rescale
+// triggered by partner food never leaves host tiles orphaned outside lists.
 WorldScale_t o_WorldScale;
 uintptr_t a_WorldScale;
 bool scale_moving()
@@ -696,11 +689,8 @@ void SK_CDECL h_WorldScale(float dt)
             flush_lists_end();
         }
     };
-    if (!g_fix_scale_food_flush)
-        flush();
     food_drain(false); // BUG-0633: the food from outside the step, as a meal of this step
-    if (g_fix_scale_food_flush) // BUG-1066: after the drain, whose level change starts the scale moving
-        flush();
+    flush();           // BUG-1066: after the drain, whose level change starts the scale moving
     puppet_poison(dt); // BUG-0716: the partners' poison parts, as the avatar's in this step
     // BUG-1394: WorldScaleStep (0x00E73E50) passes cCellUI+0x48 to Cell_RescaleAbout (0x00E6DB70), which recentered
     // the entire world whenever |cam|^2 > 1e6. In co-op, hold cCellUI+0x48 at (0,0,0) across the call so all peers
@@ -872,7 +862,7 @@ static bool tiles_overflow(int level)
     uint8_t* g = G();
     uint8_t* s = S();
     float* vb = view_boxes();
-    if (!g_fix_tile_cap || !g || !s || !vb || !a_TileSizes)
+    if (!g || !s || !vb || !a_TileSizes)
         return false;
     double n = cell_logic::active_tiles(level, F<int32_t>(s, 0x1C), F<float>(g, 0x514C), vb, (const float*)a_TileSizes, 16);
     // also while the scale is still more than one level (x sqrt(10)) above its target: a pass that fit the
@@ -1185,11 +1175,8 @@ bool SK_CDECL h_PickTargets(uint8_t* c, void* res)
 // SpawnLoot 0xE771D0: the cells a death leaves behind (meat chunks, part tokens) come from here
 // (KillCell, a break 0xE7ADD0, DestroyCell(idx, 1)). Counted per machine: loot_calls / loot_cells.
 SpawnLoot_t o_SpawnLoot;
-// BUG-1004: SpawnLoot appends every cell it makes to the list it is given, recursion included, with no bound. The
-// list is a static one of 4096 entries (the cell pool holds 4096 cells: the game can never write more). Off: the
-// old 256-entry stack array (a loot drop of more than 256 cells writes past it on the stack).
-static bool g_fix_loot_list = true;
-COOP_FIX_UNSAFE("cell.loot_list", "BUG-1004", g_fix_loot_list, "cell: the host's list of a loot drop's new cells holds as many as the cell pool (4096), not 256 on the stack");
+// BUG-1004 (cell.loot_list retired in 0.8.15): SpawnLoot appends every cell it makes to the list it is given,
+// recursion included, with no bound; use a static 4096-entry buffer matching the cell pool capacity.
 uint32_t g_loot_big_n;        // tests (BUG-1004): the next foreground loot drop makes this many cells of one entry
 int g_loot_listed_last = -1;  // cells the last listed drop appended (the game's count)
 int g_loot_listed_big = -1;   // tests: cells the armed drop appended
@@ -1223,10 +1210,8 @@ void SK_CDECL h_SpawnLoot(void* res, void* key, void* query, void* pos, float si
     uint32_t before = fg ? pool_live() : 0;
     // the callers pass no list of the new cells (KillCell, E7ADD0, DestroyCell): ours records them
     // (E771D0 appends every cell it creates when the list is given, recursion included)
-    static uint32_t big[4096]; // BUG-1004: the pool's size (the game's own recursion passes its list on, never ours again)
-    uint32_t small[256];
-    uint32_t* buf = g_fix_loot_list ? big : small;
-    int cap = g_fix_loot_list ? 4096 : 256;
+    static uint32_t buf[4096]; // BUG-1004: the pool's size (the game's own recursion passes its list on, never ours again)
+    constexpr int cap = 4096;
     int n = 0;
     bool mine = fg && !out && !nout;
     // tests (BUG-1004): one entry of the drop's table makes g_loot_big_n cells, or a repeat entry repeats g_loot_big_n

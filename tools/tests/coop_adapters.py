@@ -15,7 +15,7 @@ Two games of the lane (one bottle):
    go on, the console answers, no crash report) and its address list keeps its last value.
 
   SPORE_LANE=3 python3 tools/tests/coop_adapters.py
-  (SPORE_FIX_OFF=core.adapters: the old synchronous lookup on the main thread: the test must FAIL)"""
+  (core.adapters off failed, retired in 0.8.15: the old synchronous lookup on the main thread)"""
 import glob
 import os
 import re

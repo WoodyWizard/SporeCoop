@@ -13,7 +13,7 @@ flight, BUG-0509 / BUG-0714) or one the game spared still made every later kill 
    the creature hp 1 (any bite kills it; earlier an NPC ate it).
 4. At once the guest bites the creature with the game's Bite (`coop.pool kill c<key>`: lethal on its mirror):
    within 3 s the creature is dying or gone in the HOST's game (well inside the 10 s of the refused one).
-SPORE_FIX_OFF=cell.kill_refused must FAIL at 4 ("refused (killed here already)": alive).
+cell.kill_refused off failed at 4 (retired in 0.8.15; "refused (killed here already)": alive).
 
   SPORE_LANE=3 python3 tools/tests/coop_cell_kill_refused.py
 """

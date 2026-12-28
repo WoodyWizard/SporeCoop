@@ -16,7 +16,7 @@ already on the way still list the cell: checked in the guest's game, the eaten c
 there (no cell of that host index for 1.5 s, the repeated eats find nothing), and the shared food rose
 once on both games.
 
-  coop_cell_once.py --case kill|eat [--rounds N]   (SPORE_FIX_OFF=cell.kill_once / cell.eat_once: fails)
+  coop_cell_once.py --case kill|eat [--rounds N]   (cell.kill_once off failed, retired in 0.8.15; SPORE_FIX_OFF=cell.eat_once fails)
 """
 import argparse
 import re

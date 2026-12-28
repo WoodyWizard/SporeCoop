@@ -14,7 +14,7 @@ docs/re/cell.md#cell-level-fall.
 --case solo: no session at all: the guest leaves, goes to food 330 and back to 0 in one call (the game's
   AddFoodPoints, as the debug keys call it with -50). Shows that the game's own code dies on such a fall.
 
-SPORE_FIX_OFF=cell.tile_cap must FAIL (the guest's game is gone).
+cell.tile_cap off failed (retired in 0.8.15; the guest's game is gone).
 
   SPORE_LANE=6 python3 tools/tests/coop_cell_level_drop.py [--case join|solo]
 """
