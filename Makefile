@@ -86,19 +86,36 @@ $(B)/coop.dll: $(COOP_OBJ) $(B)/obj/mods/coop/coop_rc.o
 	$(CXX) $(LDDLL) -o $@ $^ -lws2_32 -luser32 -liphlpapi -lwinhttp -lshell32
 
 # SporeCoopSetup.exe: install / update / uninstall (installer/, updater/)
+SETUP_SRC := installer/setup.cpp installer/install.cpp updater/winupdate.cpp updater/pack.cpp updater/sha256.cpp
+SETUP_OBJ := $(patsubst %.cpp,$(B)/obj/setup/%.o,$(SETUP_SRC))
+SETUP_VERSION ?= $(COOP_VERSION)
+SETUP_VER_FILE := $(B)/obj/setup/.version
+_SETUP_VER_CUR := $(if $(wildcard $(SETUP_VER_FILE)),$(shell cat "$(SETUP_VER_FILE)"),)
+ifneq ($(_SETUP_VER_CUR),$(SETUP_VERSION))
+.PHONY: $(SETUP_VER_FILE)
+endif
+$(SETUP_VER_FILE):
+	@mkdir -p $(dir $@)
+	@printf '%s\n' '$(SETUP_VERSION)' > $@.tmp && mv -f $@.tmp $@
 setup: $(B)/SporeCoopSetup.exe
 $(B)/setup.ico: data/ui/coop_icon.png tools/make_ico.py
 	@mkdir -p $(B)
 	python3 tools/make_ico.py $< $@
 # the manifest's assemblyIdentity version is COOP_VERSION too (BUG-0784; it was 1.0.0.0)
 $(B)/setup.manifest: installer/setup.manifest $(B)/version.h
-	sed 's/name="SporeCoop.Setup" version="[0-9.]*"/name="SporeCoop.Setup" version="$(subst $(comma),.,$(VER_NUM))"/' $< > $@
-	grep -q 'version="$(subst $(comma),.,$(VER_NUM))"' $@
+	@mkdir -p $(B)
+	sed 's/name="SporeCoop.Setup" version="[0-9.]*"/name="SporeCoop.Setup" version="$(subst $(comma),.,$(VER_NUM))"/' $< > $@.tmp
+	grep -q 'version="$(subst $(comma),.,$(VER_NUM))"' $@.tmp
+	mv -f $@.tmp $@
 $(B)/obj/installer/setup_rc.o: installer/setup.rc installer/version.rc $(B)/setup.manifest $(B)/setup.ico $(B)/version.h
 	@mkdir -p $(dir $@)
 	$(WINDRES) -i installer/setup.rc -o $@ -I$(B) -Iinstaller
-$(B)/SporeCoopSetup.exe: installer/setup.cpp installer/install.cpp installer/install.h updater/winupdate.cpp updater/pack.cpp updater/sha256.cpp sdk/include/sc_crypto.hpp sdk/include/sc_winutf.hpp $(B)/obj/installer/setup_rc.o
-	$(CXX) $(CXXFLAGS) -DSETUP_VERSION='"$(COOP_VERSION)"' -municode -mwindows -static -o $@ $(filter-out %.h %.hpp,$^) \
+$(B)/obj/setup/%.o: %.cpp $(SETUP_VER_FILE)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -Isdk/include -DSETUP_VERSION='"$(SETUP_VERSION)"' -c $< -o $@ -MMD -MP
+$(B)/SporeCoopSetup.exe: $(SETUP_OBJ) $(B)/obj/installer/setup_rc.o
+	@mkdir -p $(B)
+	$(CXX) $(CXXFLAGS) -municode -mwindows -static -o $@ $^ \
 		-lwinhttp -lcomctl32 -lshell32 -lole32 -ladvapi32 -luser32 -lgdi32
 
 # The sanitizer builds need the compiler's runtimes: one probe (a stamp per HOSTCXX) says what is
@@ -344,4 +361,4 @@ fuzz:
 toolchain-path:
 	@echo $(LLVM_MINGW)
 
--include $(KIT_OBJ:.o=.d) $(MH_OBJ:.o=.d) $(COOP_OBJ:.o=.d) $(UNIT_CPP_DEPS) $(HOST_UNIT_MULTI_OBJ:.o=.d) $(WIN_TEST_OBJ:.o=.d)
+-include $(KIT_OBJ:.o=.d) $(MH_OBJ:.o=.d) $(COOP_OBJ:.o=.d) $(SETUP_OBJ:.o=.d) $(UNIT_CPP_DEPS) $(HOST_UNIT_MULTI_OBJ:.o=.d) $(WIN_TEST_OBJ:.o=.d)
