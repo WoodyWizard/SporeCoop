@@ -818,7 +818,8 @@ bool stage_pick_locked(int stage)
     const int cur = stage_index_of(game::mode_id());
     if (cur <= stage)
         return true;
-    if ((g_guest_picked_mask & (1u << stage)) || (g_have && (g_mine.flags & kEarnedFlags[stage])))
+    if ((guest_pick_locks(g_guest_picked_mask, g_mine.flags) & (1u << stage)) ||
+        (g_have && (g_mine.flags & kEarnedFlags[stage])))
         return true;
     if (stage == kCell && g_cell_sent != 0)
         return true;

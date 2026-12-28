@@ -281,9 +281,24 @@ struct PhilosophyChoice {
 
 using SpaceLookup = uint32_t (*)(const uint32_t*);
 
+// Do not combine optimistic locks with old cards while waiting for K_RECORD.
+inline unsigned guest_pick_locks(unsigned picked, uint8_t record_flags)
+{
+    const unsigned confirmed = record_flags >> 4;
+    return (picked & ~confirmed) ? 0x0Fu : picked;
+}
+
+// A changed path recomputes Space. An unchanged one keeps the saved fifth
+// card, which may differ from the traits after an archetype switch mission.
+inline bool preserves_space_result(const uint32_t (&current)[kStages], const uint32_t path[4], uint32_t expected)
+{
+    return !current[kSpace] || current[kSpace] == expected || !std::equal(path, path + 4, current);
+}
+
 // Evaluate the same four cards that the host will retain. If no preset keeps
 // its name, offer the actual merged paths under their retail archetypes.
-inline std::vector<PhilosophyChoice> philosophy_choices(const uint32_t current[4], unsigned locked, SpaceLookup lookup)
+inline std::vector<PhilosophyChoice> philosophy_choices(const uint32_t (&current)[kStages], unsigned locked,
+                                                        SpaceLookup lookup)
 {
     std::vector<PhilosophyChoice> matching, fallback;
     if ((locked & 15) == 15)
@@ -296,7 +311,8 @@ inline std::vector<PhilosophyChoice> philosophy_choices(const uint32_t current[4
         if (preset.space_card == kSpaceWanderer && choice.cards != std::array<uint32_t, 4>{})
             continue;
         choice.space_card = lookup(choice.cards.data());
-        if (!valid_card(kSpace, choice.space_card))
+        if (!valid_card(kSpace, choice.space_card) ||
+            !preserves_space_result(current, choice.cards.data(), choice.space_card))
             continue;
         if (choice.space_card == preset.space_card)
             matching.push_back(choice);
@@ -306,28 +322,28 @@ inline std::vector<PhilosophyChoice> philosophy_choices(const uint32_t current[4
     return matching.empty() ? fallback : matching;
 }
 
-// A complete path advertises its own archetype. Reject a stale selection
-// before spending any locks. Partial stage picks carry no philosophy claim.
-inline bool compatible_philosophy(const uint32_t picked[4], const uint32_t current[4], unsigned locked,
+// A single stage pick makes no philosophy claim. For a path, mixed zeros
+// keep the host's cards, while four zeros request a blank Wanderer path.
+inline bool compatible_philosophy(const uint32_t picked[4], const uint32_t (&current)[kStages], unsigned locked,
                                   SpaceLookup lookup)
 {
-    uint32_t merged[4];
-    int filled = 0;
-    for (int i = 0; i < 4; ++i) {
-        filled += picked[i] != 0;
-        merged[i] = (locked & (1u << i)) ? current[i] : picked[i];
-    }
-    if (filled && filled != 4)
+    const int zeros = std::count(picked, picked + 4, 0u);
+    if (zeros == 3)
         return true;
+    uint32_t merged[4];
+    for (int i = 0; i < 4; ++i)
+        merged[i] = ((locked & (1u << i)) || (zeros != 4 && !picked[i])) ? current[i] : picked[i];
     if (!lookup) {
         // Without the retail lookup, only promise a known preset for its exact path.
         for (const auto& preset : kPhilosophies)
             if (std::equal(picked, picked + 4, preset.cards))
-                return std::equal(merged, merged + 4, picked);
-        return true; // custom cards, no advertised preset
+                return std::equal(merged, merged + 4, picked) &&
+                       preserves_space_result(current, merged, preset.space_card);
+        return !zeros; // custom cards, no advertised preset
     }
     const auto requested = lookup(picked);
-    return valid_card(kSpace, requested) && lookup(merged) == requested;
+    return valid_card(kSpace, requested) && lookup(merged) == requested &&
+           preserves_space_result(current, merged, requested);
 }
 
 // A zero UI choice opens the list. Only an explicit, valid selection may send a one-time pick.

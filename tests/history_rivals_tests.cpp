@@ -288,6 +288,9 @@ static void test_starting_path_picker()
 // Retail SpaceArchetype_FromTraits rows 0x13F4084 and 0x13F40A4.
 static uint32_t retail_example(const uint32_t* cards)
 {
+    if (!cards[kCell] && cards[kCreature] == kCreatureAggressive && cards[kTribe] == kTribeIndustrious &&
+        cards[kCiv] == kCivEconomic)
+        return kSpaceScientist;
     if (cards[kCell] == kCellHerbivore && cards[kTribe] == kTribeIndustrious && cards[kCiv] == kCivEconomic) {
         if (cards[kCreature] == kCreatureSocial)
             return kSpaceDiplomat;
@@ -321,7 +324,7 @@ static void test_locked_philosophy()
         CHECK(retail_example(r.cards) == choice.space_card);
     }
     // No matching preset. Only the merged card set may be offered and sent.
-    const uint32_t fixed[] = {kCellHerbivore, kCreatureAggressive, kTribeIndustrious, 0};
+    const uint32_t fixed[kStages] = {kCellHerbivore, kCreatureAggressive, kTribeIndustrious, 0};
     auto fallback = philosophy_choices(fixed, 7, [](const uint32_t* c) -> uint32_t {
         return c[kCiv] == kCivMilitary ? kSpaceBard : 0;
     });
@@ -341,6 +344,53 @@ static void test_locked_philosophy()
         CHECK(!apply_midgame_pick(r, host, preset->cards, kSpace, &accepted) && !accepted);
         CHECK(!compatible_philosophy(preset->cards, locked.cards, 1, retail_example));
     }
+}
+
+static void test_pending_philosophy()
+{
+    // The guest has sent Herbivore but its current K_RECORD still has a blank Cell.
+    const uint32_t fresh[kStages] = {0, 0, 0, 0, kSpaceWanderer};
+    const uint32_t herb[4] = {kCellHerbivore};
+    Record host = seed(fresh, 0, 0);
+    bool accepted = false;
+    apply_midgame_pick(host, fresh, herb, kSpace, &accepted, retail_example);
+    CHECK(accepted && host.picked_mask == 1 && host.cards[kCell] == kCellHerbivore);
+    const auto pending = philosophy_choices(fresh, guest_pick_locks(1, wire::history::kFlagOwn), retail_example);
+    CHECK(pending.empty());
+    CHECK(guest_pick_locks(1, wire::history::kFlagOwn | 0x10) == 1);
+
+    // Even an old client sending the stale preview must not lock in Bard for Scientist.
+    const uint32_t stale[4] = {0, kCreatureAggressive, kTribeIndustrious, kCivEconomic};
+    const uint32_t merged[4] = {kCellHerbivore, kCreatureAggressive, kTribeIndustrious, kCivEconomic};
+    CHECK(retail_example(stale) == kSpaceScientist && retail_example(merged) == kSpaceBard);
+    const Record before = host;
+    StartingPathPicker picker{kSpace};
+    picker.click(kSpace, kSpaceScientist, [&](const uint32_t* cards) {
+        apply_midgame_pick(host, fresh, cards, kSpace, &accepted, retail_example);
+    }, stale);
+    CHECK(!accepted && host == before);
+
+    // A confirmed blank Cell really does produce Scientist with these three cards.
+    Record blank = seed(fresh, 0, 0);
+    blank.picked_mask = 1;
+    CHECK(apply_midgame_pick(blank, fresh, stale, kSpace, &accepted, retail_example) != 0);
+    CHECK(accepted && blank.picked_mask == 15 && retail_example(blank.cards) == kSpaceScientist);
+}
+
+static void test_saved_philosophy()
+{
+    // A mission changed the fifth card without changing any prior-stage cards.
+    const uint32_t saved[kStages] = {kCellCarnivore, kCreatureAggressive, kTribeAggressive, kCivMilitary, kSpaceShaman};
+    const auto choices = philosophy_choices(saved, 0, retail_example);
+    CHECK(std::none_of(choices.begin(), choices.end(), [](const auto& c) { return c.space_card == kSpaceWarrior; }));
+    CHECK(std::any_of(choices.begin(), choices.end(), [](const auto& c) { return c.space_card == kSpaceShaman; }));
+    Record host = seed(saved, 0, 0);
+    const Record before = host;
+    bool accepted = false;
+    const auto* warrior = find_philosophy_by_card(kSpaceWarrior);
+    CHECK(!compatible_philosophy(warrior->cards, saved, 0, retail_example));
+    CHECK(!apply_midgame_pick(host, saved, warrior->cards, kSpace, &accepted, retail_example));
+    CHECK(!accepted && host == before && host.picked_mask == 0);
 }
 
 static void test_midgame_philosophy_presets()
@@ -686,6 +736,8 @@ int main()
     test_codec_and_store_compat();
     test_starting_path_picker();
     test_locked_philosophy();
+    test_pending_philosophy();
+    test_saved_philosophy();
     test_midgame_philosophy_presets();
     test_midgame_pick_rules_and_update();
     test_midgame_persistence_and_wire();
