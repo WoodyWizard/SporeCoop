@@ -28,7 +28,13 @@ are accessed by offset, and calls go through typed function pointers.
 
 ## 2.2 Developer console (devkit)
 
-SporeKit runs a TCP server on `127.0.0.1:47800` (+N for instance N, see 6).
+SporeKit's TCP devkit console on `127.0.0.1:47800` (+N-1 for instance N, see 2.6) is **disabled by
+default** in normal play (`console_enable=0`, `BUG-2094`). It starts only when explicitly enabled
+via `[sporekit] console_enable=1` in `mods/sporekit.ini` or in dev/lab instances launched with
+`-sporekit-instance:N` or `-sporekit-profile:<name>`. When enabled, it binds with
+`SO_EXCLUSIVEADDRUSE`, immediately drops HTTP-smuggling lines, and gates dangerous commands
+(`mem.write`, `call`, `shot`, `coop.update`, `kit.test.*`, etc.) behind `[sporekit]
+allow_unsafe_commands=1` (also off by default outside lab mode).
 Protocol: a command line → a single JSON line `{"ok":true,"out":"..."}`.
 By default commands run on the game's main thread (between frames);
 commands with the `ANY_THREAD` flag (`ping`, `log`, `threads`, `stack`) work even when

@@ -23,22 +23,12 @@ static SkMod* M;
 #define WRN(...) H->log(M, SK_WARN, __VA_ARGS__)
 #define SAY(...) H->out_printf(out, __VA_ARGS__)
 
-// BUG-0286: Wine 10.0's GetAdaptersAddresses faulted in nsi.dll (memcpy with a garbage count from
-// the \\.\Nsi reply) on the main thread, inside the co-op window's refresh: the game crashed.
-// On: the lookup runs on a worker thread, rarely (kMaxAgeMs), from sockets under Wine, else with the
-// ERROR_BUFFER_OVERFLOW retry; a fault guard. Off: the old synchronous lookup every 10 s on the caller's thread.
-// BUG-0977: the off side is unsafe (R4): under Wine the main-thread lookup is the memcpy with a garbage count that
-// faults in nsi (and, when it does not fault, overwrites the heap: DXVK crashed on the damaged heap a frame later).
-// The switch going off also drops generation() to 0, so the host's lobby refresh runs that lookup at once.
-// `coop.fix all off` leaves it on; `coop.fix core.adapters off` still switches it.
-bool g_fix = true;
-COOP_FIX_UNSAFE("core.adapters", "BUG-0286 BUG-0977", g_fix, "core: local addresses are looked up on a guarded worker thread, rarely, never on the main thread");
-
+// BUG-0286 / BUG-0977: core.adapters retired in 0.8.15 (lookup always runs on a guarded worker thread,
+// from sockets under Wine, never synchronously on the main thread).
 constexpr DWORD kMaxAgeMs = 300000; // a fresh lookup when the list is older than 5 min and asked for
-constexpr DWORD kOldAgeMs = 10000;  // the old cache (fix off)
 
 static std::mutex g_mu;
-static std::vector<Addr> g_list; // the last good result (both paths)
+static std::vector<Addr> g_list; // the last good result
 static DWORD g_at;               // GetTickCount of the last finished lookup (0 = never)
 static std::atomic<bool> g_running{false};   // a worker is alive
 static std::atomic<bool> g_broken{false};    // a lookup faulted: no more lookups this run
@@ -47,13 +37,9 @@ static std::atomic<bool> g_inject{false};    // tests: the next lookup faults li
 static std::atomic<bool> g_unloaded{false};
 static std::atomic<int> g_threads{0};
 static std::atomic<int> g_stress{0};
-static std::atomic<uint32_t> g_gen{0};       // finished good lookups (lan_scan rebuilds its targets)         // lookups the worker still has to run (coop.adapters stress)
+static std::atomic<uint32_t> g_gen{0};       // finished good lookups (lan_scan rebuilds its targets)
 static std::atomic<uint32_t> g_lookups{0}, g_failed{0}, g_faults{0}, g_main_lookups{0}, g_socket_lookups{0};
 static char g_fault_text[200];
-
-// the old path's own cache (fix off): exactly the code before the fix
-static std::vector<Addr> g_old_cache;
-static DWORD g_old_at;
 
 static bool parse_ipv4_octets(const std::string& ip, uint8_t b[4])
 {
@@ -218,24 +204,6 @@ static void maybe_inject()
 }
 
 static const ULONG kFlags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
-
-// the old lookup (fix off): one call with a 16 KB buffer, cached 10 s, on the caller's thread
-static std::vector<Addr> old_lookup()
-{
-    if (!g_old_cache.empty() && GetTickCount() - g_old_at < kOldAgeMs)
-        return g_old_cache;
-    g_old_at = GetTickCount();
-    g_old_cache.clear();
-    g_main_lookups++;
-    maybe_inject();
-    ULONG len = 16384;
-    std::vector<uint8_t> buf(len);
-    auto* aa = (IP_ADAPTER_ADDRESSES*)buf.data();
-    if (GetAdaptersAddresses(AF_INET, kFlags, nullptr, aa, &len) != NO_ERROR)
-        return g_old_cache;
-    parse(aa, g_old_cache);
-    return g_old_cache;
-}
 
 // One GetAdaptersAddresses at a time across the SporeCoop games of a machine / Wine prefix (named
 // objects are per session / wineserver). Under Wine it was not enough (docs/04-netcode.md#netcode-wine-nsi):
@@ -490,12 +458,10 @@ void init(const SkHost* host, SkMod* mod)
     M = mod; // no lookup at start: every game of a lab bottle would enumerate at the same moment
 }
 
-uint32_t generation() { return g_fix ? g_gen.load() : 0; }
+uint32_t generation() { return g_gen.load(); }
 
 std::vector<Addr> list()
 {
-    if (!g_fix)
-        return old_lookup();
     DWORD at;
     {
         std::lock_guard<std::mutex> l(g_mu);
@@ -513,24 +479,15 @@ int command(int argc, const char* const* argv, SkOut* out)
     if (!strcmp(a, "fault")) { // the next lookup faults (like Wine's nsi did); the next list() looks up
         g_inject = true;
         g_stale = true;
-        g_old_at = GetTickCount() - kOldAgeMs; // the old cache is due as well
         SAY("adapters: the next lookup faults (test)\n");
         return 0;
     }
-    if (!strcmp(a, "stress")) { // N lookups in a row (fix on: on the worker; off: here, on the main thread)
+    if (!strcmp(a, "stress")) { // N lookups in a row on the worker
         int n = argc > 2 ? atoi(argv[2]) : 100;
         n = n < 1 ? 1 : n > 100000 ? 100000 : n;
-        if (g_fix) {
-            g_stress += n;
-            bool started = start_worker();
-            SAY("adapters: %d lookups queued on the worker (%s)\n", n, started ? "started" : g_broken ? "broken: none run" : "running");
-        } else {
-            for (int i = 0; i < n; i++) {
-                g_old_at = GetTickCount() - kOldAgeMs;
-                old_lookup();
-            }
-            SAY("adapters: %d lookups run on the main thread (fix off)\n", n);
-        }
+        g_stress += n;
+        bool started = start_worker();
+        SAY("adapters: %d lookups queued on the worker (%s)\n", n, started ? "started" : g_broken ? "broken: none run" : "running");
         return 0;
     }
     DWORD at;
@@ -538,11 +495,11 @@ int command(int argc, const char* const* argv, SkOut* out)
     {
         std::lock_guard<std::mutex> l(g_mu);
         at = g_at;
-        v = g_fix ? g_list : g_old_cache;
+        v = g_list;
     }
-    SAY("adapters: fix %s wine=%d socket_lookups=%u lookups=%u failed=%u faults=%u main_thread_lookups=%u running=%d broken=%d stress_left=%d "
+    SAY("adapters: fix on wine=%d socket_lookups=%u lookups=%u failed=%u faults=%u main_thread_lookups=%u running=%d broken=%d stress_left=%d "
         "mutex_timeouts=%u mutex_waits=%u mutex_shared=%d age=%ld ms%s%s\n",
-        g_fix ? "on" : "off", (int)under_wine(), (unsigned)g_socket_lookups, (unsigned)g_lookups, (unsigned)g_failed, (unsigned)g_faults, (unsigned)g_main_lookups,
+        (int)under_wine(), (unsigned)g_socket_lookups, (unsigned)g_lookups, (unsigned)g_failed, (unsigned)g_faults, (unsigned)g_main_lookups,
         (int)g_running, (int)g_broken, (int)g_stress, (unsigned)g_mutex_timeouts, (unsigned)g_mutex_waits, (int)g_mutex_shared, at ? (long)(GetTickCount() - at) : -1L,
         g_faults ? " last_fault=" : "", g_faults ? g_fault_text : "");
     for (auto& x : v) {

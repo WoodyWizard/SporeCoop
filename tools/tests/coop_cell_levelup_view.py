@@ -16,7 +16,7 @@ destroyed none of the cells on the guest's screen (BUG-0635). The shares of each
 not compared (BUG-0976): an up change removes 43-91 % of any screen in a game alone too, and the host's screen then held as few as 7 cells, so
 their average was noise (BUG-0976: it failed half its runs on that).
 
-  coop_cell_levelup_view.py [--rounds 6]   (SPORE_FIX_OFF=cell.levelup_keep: fails)
+  coop_cell_levelup_view.py [--rounds 6]   (cell.levelup_keep off failed, retired in 0.8.15)
 """
 import argparse
 import re
@@ -112,7 +112,7 @@ def main():
     print(f'  down changes: guest lost {down["guest"][0]} of {down["guest"][1]} ({gd:.0%}), host {down["host"][0]} of '
           f'{down["host"][1]} ({hd:.0%}) (printed: with the fix 21-48 % on the guest, BUG-1064)', flush=True)
     # BUG-0635: the host's level change (RemoveCellsOfOldScale's DestroyCell calls) destroyed none of the cells on the
-    # guest's screen (with cell.levelup_keep off: 23-99 a change, lab 20261113-023621)
+    # guest's screen (with cell.levelup_keep off, retired in 0.8.15: 23-99 a change, lab 20261113-023621)
     ck(near_lost == 0, f'the host\'s level change destroyed no cell on the guest\'s screen ({near_lost} in {a.rounds} changes)')
     ck.faults(host=host, guest=guest)
     return ck.result()

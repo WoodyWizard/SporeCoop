@@ -94,9 +94,9 @@ after discovering anything new, write it down in the same change.**
 * **Temporary state swaps (`game::swap_open` / `lifecycle.h` / `call_guard.h`)**:
   * `game::swap_open(...)` returns a **0-based stack index** (`0` is valid!). Always pair it with
     an explicit `bool` or RAII guard before calling `game::swap_close(mark)` - never test `if (mark)`.
-  * Register per-session, per-world, and per-player containers with `SESSION_STATE`, `WORLD_STATE`,
-    `LIFECYCLE_STATE`, or `PLAYER_STATE` (`mods/coop/lifecycle.h`) and recursion guards with
-    `CALL_GUARD` (`mods/coop/call_guard.h`).
+  * Register per-session and per-world containers with `SESSION_STATE`, `WORLD_STATE`, or
+    `LIFECYCLE_STATE` (`mods/coop/lifecycle.h`), per-player containers with `PLAYER_STATE`
+    (`mods/coop/player_life.h`), and recursion guards with `CALL_GUARD` (`mods/coop/call_guard.h`).
 * **Mod objects never enter player saves**: puppets, proxies, mirrors, temporary herds, and
   session-ephemeral creation keys (`0x7B`/`0x7C`/`0x7D`) must be stripped or remapped via
   `savestrip` before `SaveGame`.

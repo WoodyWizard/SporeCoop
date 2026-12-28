@@ -1805,7 +1805,7 @@ wrong. Suite `campaign` (in no other suite): `tools/lab.py run campaign --lanes 
   `coop.adapters fault` (the next lookup reads 0xD54CF6CC through ucrt's memcpy, like Wine's nsi
   did) and opens the co-op window, whose refresh asks for the addresses. Checks: both games alive,
   no crash report, the guest's frames go on, `faults=1`, `main_thread_lookups=0`, its address list
-  kept. `SPORE_FIX_OFF=core.adapters` FAILS in the stress part (a natural crash, not the injected
+  kept. `core.adapters` off failed in the stress part (retired in 0.8.15; a natural crash, not the injected
   one). The fix-off run takes ~7 min (the crashed game's report times out).
 * `coop.adapters` prints the counters (wine, socket lookups, lookups, failed, faults, main-thread
   lookups, mutex timeouts / waits, the age of the list) and the addresses with their broadcast
@@ -4651,14 +4651,14 @@ set after the game's handler unwound the frame, so frames stopped while the game
 
 * `coop_cell_once.py --case kill` (suite cell_kill_once, ~1.5 min cold): the guest bites a creature to death next to
   the host with the game's Bite and bites on for 1.5 s; the host's game must break each one once (`npc_deaths`).
-  `SPORE_FIX_OFF=cell.kill_once` fails (3-4 breaks per kill). BUG-0632.
+  `cell.kill_once` off failed (retired in 0.8.15; 3-4 breaks per kill). BUG-0632.
 * `--case eat` (suite cell_eat_once, `SPORE_NET="delay=150"`): the guest eats a plant / meat cell (`coop.pool
   food_near`, `eat`) and repeats the eat every 40 ms for 1.5 s; it must find nothing to eat again.
   `SPORE_FIX_OFF=cell.eat_once` fails (1-3 eaten again per meal). BUG-0636. Without the delay the window is too
   short to show it.
 * `coop_cell_levelup_view.py` (suite cell_levelup_view, ~2 min): the guest 30 m from the host, the food +-150 (one
   level is no wipe: RemoveCellsOfOldScale runs only when the world scale tier changes); each game's screen before
-  and the cells of it still alive 5 s after (`coop.pool alive`). `SPORE_FIX_OFF=cell.levelup_keep` fails (the guest
+  and the cells of it still alive 5 s after (`coop.pool alive`). `cell.levelup_keep` off failed (retired in 0.8.15; the guest
   loses 100% of its screen). A level-up replaces ~90% of the screen in both games anyway (the game's own). BUG-0635.
 * `coop_cell_push.py` (suite cell_push): each player swims into a creature of its size (`coop.pool gap near`,
   `gap <key>`): the guest is pushed as the host. BUG-0634.
@@ -6765,7 +6765,7 @@ BUG-0948, BUG-0929, BUG-0949, BUG-0937 (0.7.13 B1b). All on the creature fixture
 
 * `coop_cell_level_drop.py` (suite `cell_level_drop`, Cell fixture, ~1.5 min): the guest leaves, goes to food 330
   alone and joins the host (food 0) again; its game must live and take the host's food. `--case solo` (suite
-  `cell_level_drop_solo`, extended): the same fall in a game with no session. `SPORE_FIX_OFF=cell.tile_cap` fails
+  `cell_level_drop_solo`, extended): the same fall in a game with no session. `cell.tile_cap` off failed (retired in 0.8.15)
   both (BUG-0975, docs/re/cell.md#cell-level-fall).
 * The lab's warm reset after a Cell test that ended at a higher level (cell_particles at food 300+) is exactly
   this fall: before the fix it killed the guest and twoinst covered it with a cold start.
@@ -7103,9 +7103,9 @@ The live pointer package (BUG-1053, BUG-0994, BUG-0995) of 0.7.14; method of doc
 | `coop_cell_mirror_nan.py` (`cell_mirror_nan`, Cell fixture, ~1 min) | `coop.pool nanmirror` (guest: the particles of its nearest soft mirror NaN); 1 s and 3 s later `coop.pool mirrornf c<key>` (the game's cell +0x4C, the particles' mean, `cell_nonfinite`) is finite and within 2 m of `coop.pool cell c<key>` on the host (BUG-1006) | `SPORE_FIX_OFF=cell.mirror_nan_heal` |
 | `coop_cell_chunk_killer.py` (`cell_chunk_killer`, ~1 min) | the guest's type 6 hit (`coop.pool sendhit c<key> 6 6`) kills a host NPC with 4 cells of its kind round it (`herd`) and a death alert radius (`npcflag c<key> alert 60`: the fixture's kinds have none); `coop.pool targets` on the host: their flee (+0x220) / chase target is the guest's puppet, never the host's cell (BUG-1008). Without `npcflag alert` the alert never runs (SKIP) | `SPORE_FIX_OFF=cell.chunk_killer` |
 | `coop_cell_views_empty.py` (`cell_views_empty`, ~1 min) | `coop.pool viewedge 30` (host: its view box at the 1e7 edge for 30 tile passes, put back after each); `coop.pool tilestat` views_empty_skips grows, no fault, the guest still has its mirrors (BUG-0999) | `SPORE_FIX_OFF=cell.views_empty` (unsafe: the host faults or hangs) |
-| `coop_cell_loot_big.py` (`cell_loot_big`, ~1 min) | `coop.pool lootbig 300` (host: the next foreground drop makes 300 cells: the table's cell entry, or a repeat entry 300 times; `tables=` lists the entry types seen), the host bites creatures until it came; the game's own count `listed_last` is 300 and the pool grew (BUG-1004) | `SPORE_FIX_OFF=cell.loot_list` (unsafe: a stack overrun) |
+| `coop_cell_loot_big.py` (`cell_loot_big`, ~1 min) | `coop.pool lootbig 300` (host: the next foreground drop makes 300 cells: the table's cell entry, or a repeat entry 300 times; `tables=` lists the entry types seen), the host bites creatures until it came; the game's own count `listed_last` is 300 and the pool grew (BUG-1004) | `cell.loot_list` off failed (retired in 0.8.15; unsafe: a stack overrun) |
 | `coop_cell_flush_handover.py` (`cell_flush_handover`, multi, 3 players, ~4 min) | two guests on one spot 30 m from the host (one list holds the tiles, the other their shadows; 12 m apart gave no shadow hand-over at all), four level changes, two rebuilds (`coop.pool rebuild`: G+0x51D8); `coop.pool tilestat`: flushes > 0, `handed_flushed` 0 (made or waiting for room in a list the same pass deletes), no "frame between" warning with dead entries (BUG-1000). The check's 20 warnings are used up by BUG-1066 in two changes | `SPORE_FIX_OFF=cell.flush_handover` |
-| `coop_cell_levelup_view.py` (`cell_levelup_view`, reworked) | BUG-0976: the guest's screen keys are also asked of the host's game: no cell gone only on the guest (at most 10 %); BUG-0635: the host's wipe destroyed no cell on the guest's screen (`wipe_near_lost`, the game's DestroyCell calls from RemoveCellsOfOldScale). The screen shares are printed only: an up change removes 43-91 % of any screen in a game alone too, the host's screen then held as few as 7 cells (the old per-change average failed about half the runs), and round a partner the host's game loses more anyway (BUG-1064) | `SPORE_FIX_OFF=cell.levelup_keep` (the down changes) |
+| `coop_cell_levelup_view.py` (`cell_levelup_view`, reworked) | BUG-0976: the guest's screen keys are also asked of the host's game: no cell gone only on the guest (at most 10 %); BUG-0635: the host's wipe destroyed no cell on the guest's screen (`wipe_near_lost`, the game's DestroyCell calls from RemoveCellsOfOldScale). The screen shares are printed only: an up change removes 43-91 % of any screen in a game alone too, the host's screen then held as few as 7 cells (the old per-change average failed about half the runs), and round a partner the host's game loses more anyway (BUG-1064) | `cell.levelup_keep` off failed (retired in 0.8.15; the down changes) |
 
 ## Net and validation of 0.7.14 N2: unit twins and one lab trio (2026-11-13, fix/w49-net)
 <a id="testing-n2-net"></a>
@@ -7373,7 +7373,7 @@ Tools and test changes:
   the fixture runs before the twin. `SPORE_LAB_FIXOFF="<test>=<switch>[,<switch>];..."` switches fixes off for the
   named tests only (`SPORE_FIX_OFF` for the whole run would make every game of the run refuse a warm reuse). The runs
   are recorded as usual, so `lab.py fixcheck` counts them. Example:
-  `SPORE_LAB_FIXOFF="cell_kill_refused=cell.kill_refused" tools/lab.py run cell_loot_big,cell_kill_refused --in-order --lane 6`.
+  `SPORE_LAB_FIXOFF="cell_kill_refused=cell.kill_refused" tools/lab.py run cell_loot_big,cell_kill_refused --in-order --lane 6` (historical example; `cell.kill_refused` retired in 0.8.15).
 * twoinst KNOBS: `coop.track lift <v>`, `coop.npctrack novel <v>` and `coop.space repairdist <v>` (space_death sets
   it to 0 and back) are knobs now: a warm successor refuses games a test left with them.
 * space_play and space_death read the guest's `rescues`, `gifts_got`, `terra_got` and `lost` relative to their
@@ -7573,7 +7573,7 @@ again within 20 s and the players' hut stands in both games (`coop.realign plane
 
 | Test (suite) | What it checks in the game | FAILS with |
 |---|---|---|
-| `coop_cell_levelup_area.py` (`cell_levelup_area`, Cell fixture, ~4 min) | the guest 60 m left of and 40 m below the host (the fixture's host is near the level's right edge: `tp 200 0` ended 5 m away, the areas one), six level changes (+-150, world scale 0.5 <-> 1.5); before each the host marks the cells in its visible box and in the same box round the guest's cell (`coop.pool areas mark`), 5 s later `coop.pool areas`: per area gone, and the DestroyCell caller (0xE7C03C the old tier shrinking away, 0xE7C3E6 the cull). Printed (asserted with `--strict`, BUG-1064 open): pooled over the up and over the down changes the share of the partner's area the level change removed against the host's own; `coop.pool tilestat` check_warns did not grow (every live tile of the pool in a list, BUG-1066); the partner's view centre within 5 m of its cell while the scale moved (`centre_err`; 17-37 m without the fix) | `SPORE_FIX_OFF=cell.view_centre_scale` (the centre), `SPORE_FIX_OFF=cell.scale_food_flush` (the tile pool) |
+| `coop_cell_levelup_area.py` (`cell_levelup_area`, Cell fixture, ~4 min) | the guest 60 m left of and 40 m below the host (the fixture's host is near the level's right edge: `tp 200 0` ended 5 m away, the areas one), six level changes (+-150, world scale 0.5 <-> 1.5); before each the host marks the cells in its visible box and in the same box round the guest's cell (`coop.pool areas mark`), 5 s later `coop.pool areas`: per area gone, and the DestroyCell caller (0xE7C03C the old tier shrinking away, 0xE7C3E6 the cull). Printed (asserted with `--strict`, BUG-1064 open): pooled over the up and over the down changes the share of the partner's area the level change removed against the host's own; `coop.pool tilestat` check_warns did not grow (every live tile of the pool in a list, BUG-1066); the partner's view centre within 5 m of its cell while the scale moved (`centre_err`; 17-37 m without the fix) | `SPORE_FIX_OFF=cell.view_centre_scale` (the centre), `cell.scale_food_flush` off failed (retired in 0.8.15; the tile pool) |
 
 * Per change the two shares are noisy (5-100 cells an area; an up change removes 50-97 % of either): only the pooled
   shares are asserted. `coop.pool tilestat` also prints `unshared=` (our tiles taken out of the host's list after a
@@ -10315,7 +10315,7 @@ Test-only changes (no mod code) for flakes of the 0.7.16 final checks; each name
 * Sequential check: `tribe_npc_dash` / `creature_npc_dash` record a second dash when the along-path median is within
   0.010 s of its limit and judge both dashes' frames (BUG-1452; a clear first dash costs nothing more).
 * Split: `own_cell` judges the populate on any read of its 60 s; the open defect of the pool's trough has its own
-  test `own_cell_steady` (extended; FAILS until BUG-1408 is fixed, docs/known-issues.md#issue-cell-own-pool-trough).
+  test `own_cell_steady` (extended; FAILS until BUG-1408 is fixed, docs/archive/known-issues-2026.md#issue-cell-own-pool-trough).
 * `space_planet_runners` allows 5 % of the runner samples over 2.5 m (the fix-on arm 0-1.4 %, lab 20261123-111347) and
   prints the share over 1-3 m for the fix-off arm's measurement (BUG-1454).
 ## Test knobs of feat/w81-cell (2026-11-23, feat/w81-cell)

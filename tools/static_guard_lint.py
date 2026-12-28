@@ -141,24 +141,36 @@ def is_negated_readable(code, start):
     return prefix.endswith('!')
 
 
-def extract_if_condition(code):
-    """Return (cond_text, tail_after_paren) for an `if (...)` line, or (None, None)."""
+def extract_if_condition(lines, idx):
+    """Return (cond_text, tail_after_paren, end_idx) for a single- or multi-line `if (...)`
+    starting at `idx`, or (None, None, idx)."""
+    code = strip_comment(lines[idx])
     s = code.lstrip()
-    if not (s.startswith('if') or s.startswith('else if') or s.startswith('} else if')):
-        return None, None
+    if not re.match(r'^(?:\}\s*)?(?:else\s+)?if\b', s):
+        return None, None, idx
     pos = code.find('(')
     if pos == -1:
-        return None, None
+        return None, None, idx
     depth = 0
-    for ci in range(pos, len(code)):
-        ch = code[ci]
-        if ch == '(':
-            depth += 1
-        elif ch == ')':
-            depth -= 1
-            if depth == 0:
-                return code[pos + 1:ci], code[ci + 1:]
-    return None, None
+    parts = []
+    max_end = min(len(lines), idx + 12)
+    for li in range(idx, max_end):
+        lc = strip_comment(lines[li])
+        start_c = pos if li == idx else 0
+        for ci in range(start_c, len(lc)):
+            ch = lc[ci]
+            if ch == '(':
+                depth += 1
+                if depth == 1:
+                    continue
+            elif ch == ')':
+                depth -= 1
+                if depth == 0:
+                    return ''.join(parts), lc[ci + 1:], li
+            if depth >= 1:
+                parts.append(ch)
+        parts.append(' ')
+    return None, None, idx
 
 
 def find_early_exit_body(lines, idx, tail):
@@ -216,13 +228,6 @@ def check_lines(rel, lines):
 
         # --- Check 1 & Check 3: readable(...) bounds & negative early-exit guards ---
         if 'readable' in code:
-            cond_text, cond_tail = extract_if_condition(code)
-            neg_body_start = (
-                find_early_exit_body(lines, idx, cond_tail)
-                if (cond_text is not None and '&&' not in cond_text)
-                else None
-            )
-
             # Check 3a: readable(ptr, 0) or negative size
             if 'lint:ok-readable' not in raw_line:
                 for m in RX_READ_BAD_SZ.finditer(code):
@@ -344,8 +349,12 @@ def check_lines(rel, lines):
                                         f'vcall<{var}> vtable pointer (needs 0x4)'
                                     )
 
-            # --- Check 3c: multiline early-exit negative guards (`if (!readable(...)) return/continue/break;`) ---
-            if neg_body_start is not None and 'lint:ok-readable' not in raw_line:
+        # --- Check 3c: single- or multi-line early-exit negative guards (`if (!readable(...)) return/continue/break;`) ---
+        cond_text, cond_tail, cond_end = extract_if_condition(lines, idx)
+        if cond_text is not None and 'readable' in cond_text and '&&' not in cond_text:
+            cond_ok_annotated = any('lint:ok-readable' in lines[k] for k in range(idx, cond_end + 1))
+            neg_body_start = find_early_exit_body(lines, cond_end, cond_tail) if not cond_ok_annotated else None
+            if neg_body_start is not None:
                 by_var = {}
                 for m in RX_NEG_READ_OFF.finditer(cond_text):
                     by_var.setdefault(m.group(1), []).append((int(m.group(2), 0), int(m.group(3), 0)))
@@ -353,18 +362,66 @@ def check_lines(rel, lines):
                     by_var.setdefault(m.group(1), []).append((0, int(m.group(2), 0)))
                 for var, ranges in by_var.items():
                     depth = 0
+                    skip_until_depth = None
+                    skip_stmt_lines = 0
                     for j in range(neg_body_start, min(n_lines, neg_body_start + 25)):
                         nxt_raw = lines[j]
                         nxt = strip_comment(nxt_raw)
-                        if 'lint:ok-readable' in nxt_raw:
-                            continue
-                        if has_readable_for(nxt, var):
-                            break
-                        if re.search(rf'\b{re.escape(var)}\s*=(?!=)', nxt):
-                            break
                         opens = nxt.count('{')
                         closes = nxt.count('}')
                         if depth == 0 and closes > opens:
+                            break
+                        if skip_until_depth is not None:
+                            depth += opens - closes
+                            if depth <= skip_until_depth:
+                                skip_until_depth = None
+                            if depth < 0:
+                                break
+                            continue
+                        if skip_stmt_lines > 0:
+                            if opens > closes:
+                                skip_until_depth = depth
+                                skip_stmt_lines = 0
+                                depth += opens - closes
+                                continue
+                            skip_stmt_lines -= 1
+                            depth += opens - closes
+                            if depth < 0:
+                                break
+                            continue
+                        if 'lint:ok-readable' in nxt_raw:
+                            depth += opens - closes
+                            if depth < 0:
+                                break
+                            continue
+                        if has_readable_for(nxt, var):
+                            # An outer-level early-exit negative guard on `var` supersedes the outer range
+                            # (and gets checked by its own Check 3c pass). A nested positive/inline readable
+                            # guard only covers its own inner block or statement, not subsequent outer lines.
+                            sub_cond, sub_tail, sub_end = extract_if_condition(lines, j)
+                            if (
+                                depth == 0
+                                and sub_cond is not None
+                                and '&&' not in sub_cond
+                                and (RX_NEG_READ_OFF.search(sub_cond) or RX_NEG_READ_BASE.search(sub_cond))
+                                and find_early_exit_body(lines, sub_end, sub_tail) is not None
+                            ):
+                                break
+                            if opens > closes:
+                                skip_until_depth = depth
+                            elif sub_cond is not None:
+                                st = sub_tail.strip()
+                                if '{' in st and '}' not in st:
+                                    skip_until_depth = depth
+                                elif not st:
+                                    skip_stmt_lines = (sub_end - j) + 1
+                                elif sub_end > j:
+                                    skip_stmt_lines = sub_end - j
+                            depth += opens - closes
+                            if depth < 0:
+                                break
+                            continue
+                        if re.search(rf'\b{re.escape(var)}\s*=(?!=)', nxt):
                             break
                         for t, fvar, foff in iter_accesses(nxt):
                             if fvar != var:
@@ -537,6 +594,25 @@ def self_test():
             [
                 '    if (!readable(obj, 2)) return;\n',
                 '    vcall<void>(obj, 1);\n',
+            ],
+        ),
+        (
+            'neg_guard_multiline_cond',
+            [
+                '    if (!obj ||\n',
+                '        !skg::readable(obj, 0x20))\n',
+                '        return;\n',
+                '    uint32_t bad = F<uint32_t>(obj, 0x40);\n',
+            ],
+        ),
+        (
+            'neg_guard_nested_readable_then_oob',
+            [
+                '    if (!readable(p, 0x20)) return;\n',
+                '    if (readable(p, 0x80)) {\n',
+                '        uint32_t ok = F<uint32_t>(p, 0x60);\n',
+                '    }\n',
+                '    uint32_t bad = F<uint32_t>(p, 0x60);\n',
             ],
         ),
     ]

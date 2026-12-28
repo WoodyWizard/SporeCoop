@@ -158,9 +158,7 @@ static void poison_step(uint8_t* cell, float dt) // custom convention: ESI = cel
 // the host ran puppet_poison for a knocked-out guest's puppet (its hp is pinned, it looks alive); the clouds hurt and
 // killed NPCs for the 10 s and the kills counted as that player's. Now a knocked-out cell makes no clouds: the host's
 // own (h_Cloud refuses its avatar's while g_downed) and a knocked-out partner's (no poison step for its puppet).
-// Off: 0.7.12 (clouds while knocked out).
-static bool g_fix_ko_no_poison = true;
-COOP_FIX("cell.ko_no_poison", "BUG-0799", g_fix_ko_no_poison, "cell: a knocked-out cell makes no poison clouds (they hurt and killed creatures for its owner while it was down)");
+// BUG-0799 (cell.ko_no_poison retired in 0.8.15): a knocked-out cell makes no poison clouds.
 bool guest_knocked_out(uint32_t from);
 static std::vector<uint32_t> g_puppet_poison_vfx; // P0-06: puppet cell indices with +0x1AC active in this SimUpdate
 LIFECYCLE_STATE(
@@ -264,7 +262,7 @@ void puppet_poison(float dt)
             continue;
         if (rivals_wscale_puppet_unsafe(pc))
             continue; // EARLY-15: skip poison clouds from a rival whose world_scale diverged into local pool
-        if (g_fix_ko_no_poison && guest_knocked_out((uint32_t)id)) {
+        if (guest_knocked_out((uint32_t)id)) {
             g_n.ko_clouds_blocked++; // BUG-0799: a knocked-out partner's cell makes no clouds
             continue;
         }
@@ -476,7 +474,7 @@ void SK_CDECL h_Cloud(uint8_t* maker, int size, void* at)
         g_n.own_clouds_held++;
         return;
     }
-    if (g_fix_ko_no_poison && in_cell() && maker && ((g_downed && our_avatar_cloud(maker)) || ko_puppet(maker))) {
+    if (in_cell() && maker && ((g_downed && our_avatar_cloud(maker)) || ko_puppet(maker))) {
         // BUG-0799: a knocked-out cell makes no cloud: our own, and a knocked-out partner's puppet (puppet_poison, and
         // the game's own poison step, which also runs for a puppet drawn here with a poison part: lab 20261112-063438)
         g_n.ko_clouds_blocked++;
@@ -1077,15 +1075,7 @@ void SK_CDECL h_Break(uint8_t* victim, uint8_t* attacker, float f)
     o_Break(victim, attacker, f);
 }
 
-// BUG-0635: RemoveCellsOfOldScale 0xE7CD10 (a level change) on the host destroys every cell outside the HOST's visible box (0xE5CDE0: the sphere
-// pos +0x4C, 1.7 x size +0x58 against Simulator::Cell::ViewBoxes, the background ones by the frustum)
-// and repopulates the tiles: the cells a partner had on its screen vanished there and new ones came
-// at other places (a churn after every level-up, a single player keeps what is in its view). With
-// cell.levelup_keep the host's wipe keeps a cell inside any partner's visible box as it keeps the
-// ones in its own (the box +-10 x +-7.5 around the partner's cell, with a margin for its camera).
-// Off: 0.7.9 (only the host's view is kept).
-static bool g_fix_levelup_keep = true;
-COOP_FIX("cell.levelup_keep", "BUG-0635", g_fix_levelup_keep, "cell: a level change on the host keeps the cells on a partner's screen, as a single player keeps the cells in its view (they vanished on the guest and new ones came)");
+// BUG-0635 (cell.levelup_keep retired in 0.8.15): RemoveCellsOfOldScale keeps cells inside any partner's visible box.
 bool g_in_wipe; // inside RemoveCellsOfOldScale (Host and Guest)
 CALL_GUARD("cellsync.in_wipe", g_in_wipe);
 std::unordered_map<uint32_t, AreaMark> g_area_mark;
@@ -1183,13 +1173,11 @@ void SK_CDECL h_Destroy(uint32_t idx, bool loot, float f, int x)
     if (g_in_wipe && is_host()) { // BUG-0635: the host's level change and a partner's screen
         uint8_t* c = modes::cell_at(idx);
         if (c && c != avatar() && !modes::cell_is_puppet(c)) {
-            bool in_view = in_partner_view(c);
-            if (in_view && g_fix_levelup_keep) {
+            if (in_partner_view(c)) {
                 g_n.wipe_kept++;
                 return;
             }
             g_n.wipe_destroyed++;
-            g_n.wipe_near_lost += in_view;
         }
     }
     if (is_guest() && !g_our_destroy && in_cell()) {

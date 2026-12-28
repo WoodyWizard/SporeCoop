@@ -360,7 +360,7 @@ release-dry:
 # C6 (NET-10, BUG-1133): tests/fuzz_decoders.cpp as a libFuzzer target (clang): coverage-guided, every decoder of the
 # protocol and of mods/coop/wire, under ASan + UBSan. Not part of `make test` (that runs the fixed-seed build); CI runs it
 # on every push for FUZZ_SECONDS and weekly for longer (.github/workflows/fuzz.yml). Corpus: $(B)/host/fuzz-corpus (kept
-# between local runs; CI starts empty). A finding is a crash-* file in $(B)/host: `$(B)/host/fuzz_lib <file>` replays it.
+# between local runs; CI starts empty). A finding is a crash-* file in $(B)/host: `$(HOST_ASAN)/fuzz_lib <file>` replays it.
 FUZZ_CXX ?= clang++
 FUZZ_SECONDS ?= 60
 .PHONY: fuzz

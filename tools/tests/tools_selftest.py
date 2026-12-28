@@ -607,6 +607,19 @@ def test_docslint():
           'a lost heading (a paragraph starting with a fragment) is flagged')
     check(any('names no ticket' in p for p in docs_lint.known_issues_problems('## A: x\n\n* y\n')),
           'an entry without BUG-NNNN is flagged')
+    for ext in ('.hpp', '.def', '.bat', '.xml'):
+        check(ext in docs_lint.TEXT_EXT, f'docs_lint checks {ext} files for em dashes (ARC-17)')
+    check(docs_lint.HTML_LINK.findall('<a href="#whats-new-in-089">What\'s new</a>') == ['#whats-new-in-089'],
+          'docs_lint extracts HTML anchor href targets (ARC-17)')
+    r_ci = subprocess.run([sys.executable, os.path.join(ROOT, 'tools', 'ci_lint.py'), '--self-test'],
+                          capture_output=True, text=True)
+    check(r_ci.returncode == 0, f'ci_lint --self-test passes (ARC-06): {r_ci.stdout.strip()}')
+    r_root = subprocess.run([sys.executable, os.path.join(ROOT, 'tools', 'conflict_lint.py')],
+                            cwd=ROOT, capture_output=True, text=True)
+    r_sub = subprocess.run([sys.executable, os.path.join(ROOT, 'tools', 'conflict_lint.py')],
+                           cwd=os.path.join(ROOT, 'tools'), capture_output=True, text=True)
+    check(r_root.returncode == 0 and r_sub.returncode == 0 and r_root.stdout.strip() == r_sub.stdout.strip(),
+          f'conflict_lint scans full repo from any CWD (ARC-17): root={r_root.stdout.strip()!r}, sub={r_sub.stdout.strip()!r}')
 
 
 def test_campaign():

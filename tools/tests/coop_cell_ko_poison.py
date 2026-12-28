@@ -16,7 +16,7 @@ poison cells (cell type 5, `coop.pool see`) it has on its screen, by their keys;
 2. --who guest: the guest is invulnerable until its knockout (the host's clouds), the host stays 6 m from it (its game draws the guest's cell, the poison step needs
    it; too far to revive); control: the host's game makes the guest's clouds (new keys near the guest's
    puppet); the guest is knocked out: no new cloud key near its puppet in the host's game for 8 s.
-SPORE_FIX_OFF=cell.ko_no_poison must FAIL (new clouds while knocked out).
+cell.ko_no_poison off failed (retired in 0.8.15; new clouds while knocked out).
 
   SPORE_LANE=2 python3 tools/tests/coop_cell_ko_poison.py --who host|guest
 """

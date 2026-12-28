@@ -12,7 +12,7 @@ table has one repeat entry: 2 cells a repeat, 600 in all), the other entries wei
 break's SpawnLoot). Checked: the game made and listed at least 300 cells (its count of the armed drop, `listed_big`), the host's
 cell pool grew by them, and neither game faulted.
 
-  coop_cell_loot_big.py   (SPORE_FIX_OFF=cell.loot_list: the stack list overflows, the host faults, it FAILS)
+  coop_cell_loot_big.py   (cell.loot_list off failed, retired in 0.8.15: the stack list overflowed and the host faulted)
 """
 import re
 import time

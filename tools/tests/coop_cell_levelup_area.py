@@ -19,7 +19,7 @@ removed them (`coop.pool areas`, also per ring of the box and the cull diagnosti
   cell), the level change (the callers in LEVEL_CHANGE; meals and the like only printed) removed at most MARGIN more
   of the partner's area than of the host's own.
 
-  coop_cell_levelup_area.py [--rounds 6] [--print-only]   (SPORE_FIX_OFF=cell.view_centre_scale or cell.scale_food_flush: fails)
+  coop_cell_levelup_area.py [--rounds 6] [--print-only]   (SPORE_FIX_OFF=cell.view_centre_scale fails; cell.scale_food_flush off failed, retired in 0.8.15)
 """
 import argparse
 import re

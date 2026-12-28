@@ -3741,3 +3741,289 @@ Found by eye in the sheets of lab 20261111-044257 (54 sheets); details and how t
   listening in that game, reads tribe data that is gone.
 * Ticket: BUG-1329.
 * Fixed 2026-11-19 (fix/w58-assignnames): our arrival editors carried the end of Tribe's tag, which the Tribe stage's leftover listener acts on (a Tribe hint on a hint list gone in Civ); they carry a tag of our own now (`core.own_civ_tag`); the lab counts the faults of a killed game (lab 20261119-205546 FAIL, 20261119-205648 PASS).
+
+## coop_sync.py: mirrors trail more at low frame rates, the GOG 2024 guest pauses after a load (the test failures were fixed 2026-10-24, fix/gog2024-sync)
+
+* The full lab run 20261023-225702 (feat/space-07, lane 10, 9 lanes busy) failed `coop_sync` twice:
+  cell/players facing p90 15.6°, tribe/citizens 2.39 / 2.13 m, civ/vehicles 4.4 / 6.0 m and 33.6°,
+  space/ships 33 m (first run). It had never run on GOG 2024, and ran on the new fixtures.
+* Cause 1 (GOG 2024, test timing): the 2024 guest keeps its game time paused (cGameTimeManager
+  +0x48 = 3, black screen, ~23 fps) for ~7 s after its world load in the tribe stage, exactly the
+  window the test measured in. Citizens do not get `Update` then (`coop.tribe` on a guest prints
+  `ai_skipped=0/0`), so mirrors do not walk and follow the host by drive.h's per-frame 15 % nudge
+  only: the error is speed x frame time / 0.15 (2.4 m at 5.5 m/s and 15 fps; the lab's load lowered
+  the frame rate). Forcing 15 fps on both builds (`frame.limit 66`) reproduced it on 2024 (citizens
+  2.7 m) and not on 2016 (0.6 m). No wrong symbol: once the game time runs the 2024 mirrors walk.
+  Players do not see it (the screen is black then).
+* Cause 2 (test, both builds): the facing checks counted the guest's designed lag. The cell host
+  turns every 4th round and the civ fixture has a single vehicle that turns in place, so 1 of 8
+  samples sat at 15-30° (raw p90 2016: 12-21.5°, 2024: 2.6-18°).
+* Vehicles at a low frame rate trail by ~2 m on both builds (15 fps: 4.2 m on 2016 and 2024), which
+  is where the lab's 4-6 m came from.
+* Fix: coop_sync.py waits until neither game is paused and compares within a 0.15 s lag window
+  (docs/06-testing.md 6.5 "Sync accuracy"). After: 3 of 3 passes on lane 10, 2 of 2 on lane 3.
+* Not fixed: drive.h's nudge is per frame, so a mirror that cannot walk trails more at low frame
+  rates; the 2024 guest's paused seconds after a load are not explained (planet still loading?).
+* Ticket: BUG-0175.
+* 2026-10-30 (fix/w13-net): drive::step's nudge is per second now (`coop.fix drive.nudge_dt`), the
+  civ vehicle glide stays per frame (no measurable difference in the lab); the GOG 2024 guest's
+  paused seconds after a load are BUG-0313 (below).
+
+## Friendly fire only in the Creature stage (2026-11-10, feat/w46-settings-all)
+<a id="issue-friendly-fire-stages"></a>
+
+* What happens: the host's setting `all.friendly_fire` on lets players' creatures hurt each other in the Creature
+  stage only; in Cell, Tribe and Civilization players still cannot hurt each other (Space has its rivals mode).
+* Reproduce: `coop.settings force all.friendly_fire on` on the host in Cell: a bite on the partner's cell does nothing.
+* Ticket: BUG-0899.
+
+## Civilization: a guest's copies of standing city citizens never gesture (2026-11-17, fix/w51-citanim)
+<a id="issue-civ-citizen-actions"></a>
+
+* What happens: city citizens that cheer, work or talk on the host's screen just stand on a guest's.
+* Reproduce: civ_citizen_trail prints `host citizens (moving, animation)` (standing ones play 0x04A1DD75, 0x04A3442D,
+  0x050B5AB8, ...) and `guest copies (moving, animation)` (standing copies only 0x02481DE5).
+* Known: a copy's animation does not change by itself while the mod walks it (docs/re/civ.md#civ-citizen-run); the
+  citizen kind's snapshot carries no animation.
+* Next steps: send the host citizen's action (a wire change for new guests) or relay its animations as Tribe does.
+* Ticket: BUG-1231
+
+## Creature: after a caption a host NPC near the guest is drawn 16-18 m off for a few seconds (2026-11-18, test npc_frozen_thaw)
+<a id="issue-creature-thaw-proxy-off"></a>
+
+* What happens: the host's game stood still under a caption (the brain upgrade); when it closes, one of the host's
+  NPCs near the guest is drawn 16-18 m from where the host has it for about 3 s, then it is back in place.
+* Reproduce: `lab.py run npc_frozen_thaw --repeat 6` (creature fixture, cold starts): about half the runs.
+* Known: not a 0.7.15 regression (v0.7.14.1 the same rate on the same lanes); the proxy is not dropped (BUG-0611's
+  case), it drifts. Runs after a warm reset pass.
+* Not checked: which side moves (the host's NPC jumping on after the thaw or the guest's proxy lagging).
+* Known (2026-11-23, fix/w76-motion): the guest's proxy lagged: the same cause as BUG-1376, fixed by `drive.lead_gap`
+  in 0.7.16 (5 passing runs since); the twin npc_frozen_thaw_lead_gap_off waits for the lab. A read of an NPC at the
+  50 m edge of the test's census is BUG-1534 (test only).
+* Next steps: the night run of the twin.
+* Ticket: BUG-1234
+
+## Tribe: at 30 fps over a real network a guest sees a tribe member jump once or walk unevenly (2026-11-18, test tribe_walk_player)
+<a id="issue-tribe-walk-player-jumps"></a>
+
+* What happens: at 30 fps with the player network profile, the guest's copies of tribe members (its own and the
+  host's) sometimes jump once while walking, or start and stop unevenly in 12-14% of the frames (the test allows 10%).
+* Reproduce: `lab.py run tribe_walk_player --repeat 4` (about 3 of 4 runs fail on both builds).
+* Known: not a 0.7.15 regression (v0.7.14.1 fails 4 of 4 the same night); worse when the headless Xwayland is saturated.
+* Known (2026-11-21): the jump is a walk start driven by the smoothed target while the late lead catches up (13.4-13.7 m/s, no frame bound in that path since 0.7.9); bounded by `tribe.smooth_bound` (BUG-1235) in 0.7.16. The stop-and-go part is not explained yet.
+* Known (2026-11-23, 0.7.16 final check): no jump in 5 runs on rel/0.7.16 5376d388 (lab 20261122-194210,
+  20261122-193406), but 4 of 4 runs on fd28f88f (the same mod code) still had 1-3 jumps of 0.85-0.93 m in one frame
+  (20261123-023643, 20261123-071312, 20261123-075458): the catch-up of a walk start that came late over the network
+  (BUG-1451, `tribe.smooth_catch`, planned for 0.7.16.1).
+* Known (2026-11-23, fix/w76-motion): those frames are the raw catch-up of a copy the game already walks at full
+  speed, with no frame bound; the uneven frames are surges of 3 m/s at slow speeds. `drive.lead_cap` (0.7.17), waiting
+  for the lab.
+* Next steps: the night run of tribe_walk_player and its twin.
+* Ticket: BUG-1235
+
+## Civ: a guest gets an "earned money (shared)" card every few seconds (2026-11-18, key-frame review)
+<a id="issue-civ-money-cards"></a>
+
+* What happens: through the whole Civilization stage a guest's game shows "<host> earned N money (shared)" about every
+  6 s: the cities' regular income is said as if it were an event.
+* Reproduce: any Civ session with a guest (lab civ fixtures); the guests' logs of the 0.7.15 final check have about
+  700 such lines.
+* Known: old (since 0.7.10, BUG-0696); mods/coop/shared.cpp leaves changes under kCauseMin = 25 unsaid, but the
+  income ticks are 40-380.
+* Next steps: fixed on feat/w68-wallet (0.7.17, `civ.income_cause`: the three passive AddMoney callers are noted and
+  taken out of the host's cause); open until the night run of civ_income_cause / civ_income_cause_off (BUG-1236).
+* Ticket: BUG-1236
+
+## Creature: the partner's creature sings along with the host and keeps the rings (2026-11-18, owner: players' video)
+<a id="issue-partner-sings-along"></a>
+
+* What happens: the host sings (social stance) with a creature; the other player's creature starts the sing animation
+  too and keeps it, with a rings effect, while it runs about (seen on a players' video, before 0.7.15).
+* Reproduce: not reproduced: `lab.py run social_sing,social_sing_partner,brain_rings` (BUG-1241 lists the runs).
+* Known: the host's game keeps the guest's puppet out of its pack and family; the social win's and the brain
+  upgrade's pool effects end on both creatures and puppets; the host's own sing is not even shown on its puppet
+  (BUG-1244).
+* Also not reproduced with the guest on its own creature, walking next to the singer, the host's pack by, the guest
+  singing, nor on v0.7.14.1 (BUG-1241).
+* Not checked: the mating call, low fps (the song did not start at 10 fps in the test).
+* Third round (2026-11-18, fix/w53-puppet): the guest's OWN social games (a real click on a Kook and the sing key at
+  each prompt; 1 and 3 Kooks, the key pressed again and again, both games at 10 fps, 250 ms delay with 5 % loss), then a
+  minute of standing, running and standing: the host's puppet ended the ability host_act plays on it within 2.4 s
+  (`coop.npc cur ability=`), played no social animation, kept no active pool effect (`coop.effects map active=`); the
+  only pool effect the guest sent was the DNA gain D7BE955C (one-shot). Not reproduced
+  (`lab.py run puppet_after_social,puppet_after_social_many,puppet_after_social_lowfps,puppet_after_social_net`).
+* Found on the way: a relayed pool effect stayed on the puppet for good when its stop met an empty rate limit (a burst
+  of effects, a fight): fixed by BUG-1252 (`effects.stop_always`). Inferred: one way to rings that stay, not shown to be
+  the video's.
+* Ticket: BUG-1241
+
+## Cell: the wild cells of the players' species are all the host's design (2026-11-18, owner: players' video)
+<a id="issue-cell-kin-host-species"></a>
+
+* What happens: in the Cell stage the wild cells of the players' own species are all copies of the host's cell; none
+  of the guest's design swim about (seen on a players' video).
+* Why: the host's game fills the world (Simulator::Cell::PopulateTiles) from the world's one player species, and the
+  guest's game shows the host's pool (cellsync.cpp). The world has no second player species.
+* Planned: an own species per player in the shared world (the 0.8 Rivals work).
+* Fixed on feat/w54-cellkin for 0.7.16 (`cell.kin_species`): the kin near each player are of that player's cell; the
+  entry moves to the archive when the release is out.
+* Ticket: BUG-1257
+
+## Creature: the second player cannot take a creature into a pack (2026-11-18, owner: players' video)
+<a id="issue-guest-pack-recruit"></a>
+
+* What happens: the host recruits a creature of its kind into its pack; the guest tries the same with another one and
+  sings: nothing happens.
+* Reproduce: a guest's social game with a creature of its own kind or of an allied species (no test yet).
+* Known: a guest's social game is the host's (social.cpp) and its win only impresses; the native recruit (session flag
+  +0x1FC & 0x10, 0xD9F7A0 -> cPosseSimulator_AddMember) never runs for it. A design sketch (host-owned members that
+  follow the guest's creature through the mpAvatar swap) is in the ticket.
+* Not checked: where the native session sets its recruit flag (SocialPropose 0xDA43D0, likely).
+* Next steps: a feature branch after 0.7.15.1.
+* Ticket: BUG-1256
+
+## Creature: bones the guest sees and the host does not (2026-11-18, fix/w53-advorn)
+<a id="issue-creature-bones-guest-only"></a>
+
+* What happens (players' video, BUG-1251): the guest sees bones the host does not have and cannot click them; the guest
+  digs a fossil where the host sees empty grass.
+* Reproduce: not reproduced. The creature fixture has the same 12 interactive ornaments in both games (from the
+  save, the same serials and places); a copied dig changes the same fields as the game's own (lab lane 9, 2026-11-18).
+* Known: the dug-up model of a fossil with a model list was not copied (fixed, `wobj.ornament_model`); a bone pile an
+  eaten body may leave is not looked at (docs/re/creature.md#creature-ornament-models).
+* Next steps: a save with fossils that change their model; eat a body to the bone in one game and list `coop.wobj orns`
+  in both.
+* 2026-11-23 (fix/w82-creature): a likely cause from the game's code (a dig fades and destroys the bone 3.5 s later; a
+  part tier's cleanup destroys bones; the guest's copy stayed in both cases): fixed behind `wobj.ornament_fade`
+  (docs/re/creature.md#creature-ornament-fadeout), waiting for the night run of `ornament_fade_*`.
+* Ticket: BUG-1261 (split from BUG-1251)
+
+## Adventure: the partner looks like a copy of the own captain (2026-11-18, fix/w53-advorn)
+<a id="issue-adventure-captain-look"></a>
+
+* What happens: two players in the same adventure see each other at the right place and size, but with the look of
+  their own captain, not the partner's.
+* Reproduce: `tools/tests/coop_adventure_tutorial.py` (key frames 02_played: two identical captains on each game).
+* Known: the captains' species keys are made per game, the partner's is not found here; BUG-1254's fix uses the own
+  captain as the stand-in (docs/re/adventure.md#adventure-puppet-herd).
+* Next steps: send the captain's creation like the Creature stage's creations (co-op adventures, BUG-0793).
+* Ticket: BUG-1262
+
+## Space: with three or more players, two guests in a system without the host see their own enemy ships (2026-11-19, fix/w56-sync)
+<a id="issue-space-fleet-leader"></a>
+
+* What happens: the NPC ships of a star system are shared only where the host is (squadron.cpp host_tick; a guest's
+  mirrors only while the host is in its place). Two guests together in another system each see their own game's ships
+  and fights. Found by the Lineages fork (PR #196), its BUG-9197.
+* Reproduce: three games in Space, the host in system A, two guests in system B: `coop.fleet list` differs on the guests.
+* Next steps: a leader per place (design in the ticket), a three-instance Space test.
+* Ticket: BUG-1288
+
+## Space: a guest's captain screen shows no item limits for the host's captain (2026-11-18, fix/w55-captain)
+<a id="issue-captain-items-guest"></a>
+
+* What happens: a guest in the host's Space world opens the captain screen (the rank badge, or Accept of an
+  adventure mission): since 0.7.15.3 it no longer crashes (BUG-0304), but the equipment palette shows every item as
+  available, not the host captain's real item state.
+* Reproduce: `tools/lab.py run space_captain` (the fixture's captain has no item list in either game); a host whose
+  captain was made in Galactic Adventures and a guest joining its Space world.
+* Known: coop sends the host's own creation without the captain's property list {captain, 0x00B1B104, group | 0xE500}
+  (docs/re/space.md#space-captain-items-null).
+* Seen at runtime (lane 3, 2026-11-19): the `space` fixture's guest gets a null list on every opening (`coop.captain`:
+  `items: none` +1); not checked with a host captain made in Galactic Adventures.
+* Next steps: send and register that resource under the host's key (BUG-1279 lists the pitfalls).
+* Ticket: BUG-1279.
+
+## Creature: at 30 fps a guest sees some fleeing animals slide in their standing pose for a few seconds (2026-11-20, fix/w60-misc)
+<a id="issue-proxy-idle-30fps"></a>
+
+* What happens: on a guest at about 30 fps, a host animal that runs straight at ~4 m/s (fleeing, or walked by the
+  test) is drawn on its path but with its standing animation (0x02481DE5) for 1-6 s; at 60 fps almost never.
+* Reproduce: `tools/lab.py run npc_walk_novel npc_walk_fps30` (walk gait 79-86 % of the on-screen moving frames; 98 %
+  in npc_walk at 60 fps).
+* Known (2026-11-23, fix/w76-motion): the mod walked such a copy at the speed of an earlier slow walk of its host
+  animal (about 0.3 m/s, at which the game plays the standing idle); `npc.walk_gait` (0.7.17), waiting for the lab.
+* Next steps: the night run of npc_walk_novel_stale and its twin.
+* Ticket: BUG-1360
+
+## Cell: after a level change one player's world can be moved away from the others' for the rest of the level (2026-11-21, fix/w62-core)
+<a id="issue-cell-rescale-centre"></a>
+
+* What happens: when a Cell level change (or the end of Cell) rescales the world while a game's camera point is over
+  1000 m from the origin, that game moves its whole world (the game's precision recentre); the partners' games do not,
+  so the players see each other far away until the next stage. Seen once: the host's cell 13 600 m from the guests'
+  for the last 12 s of Cell (campaign_short#2, lab 20261121-094225).
+* Reproduce: not reproduced on purpose; the log line `cell: the world scale change ... moves this game's world about
+  the camera point` says when it happens.
+* Next steps: the camera's state from that log line, then a co-op rule for the recentre.
+* Ticket: BUG-1394
+
+## Saves: "save and quit" right after one of the mod's saves still loses the save (2026-11-22, fix/w63-net)
+<a id="issue-save-quit-dropped"></a>
+
+* What happens: since BUG-1413 a save the player asks for within ~1.5 s after one of the mod's saves (a world share
+  for a joining guest, an autosave) is made again once the game takes one. When the player quits in that moment
+  (the pause menu's quit with "save"), the game has left the world before the save can be made: the mod does not save
+  the galaxy menu and says so in the log (`could not be made again (the game left that mode first ...)`).
+* Reproduce: not tried; quit with save within 1.5 s after the host's world-share save for a joining guest.
+* Next steps: hold the game's quit message while a dropped save waits (its message id and handler are not known yet).
+* Ticket: BUG-1413
+
+## Saves: a guest's co-op slot is a copy of the host's whole galaxy (2026-11-22, fix/w64-share)
+<a id="issue-copy-whole-galaxy"></a>
+
+* What happens: a host shares its whole save slot (every planet of its `GameN`, old games too), so the guest's co-op
+  slot holds the host's older planets. After a role swap the new host's galaxy menu shows that copy and the player can
+  start one of those old planets (a player report: an old Cell save at full progress instead of the session's world).
+  Each share is a 20 MB copy for a big galaxy. Since 0.7.16.1 the host is told whose copy it plays and for which planet
+  it was made, and a copy saved in alone or as the host is never replaced by a later share (BUG-1434's safety part).
+* Reproduce: host from a slot with several planets, join, then swap roles: the guest's galaxy menu shows them all.
+* Next steps (0.7.17): share only the played planet's `.spo` plus the galaxy's own files (RE of GGEUserData.dat: a
+  missing `.spo` shows "Bad or Missing Saved Game"); a "continue the last co-op world" entry for a new host.
+* Fixed on fix/w75-share (0.7.17, waiting for the lab run copy_slot_planets and its twins): a share to a guest with
+  world 1.1 sends the played planet's file and the galaxy's own files only (`world.share_planet`); a host in the galaxy
+  menu gets "Continue <planet>" for its last co-op copy (`world.continue_coop`). The galaxy's files still list the old
+  planets (not rewritten: docs/re/space.md#space-share-one-planet).
+* Ticket: BUG-1434
+
+## Tribe: on a guest's screen the host's chief sometimes holds its staff differently for about a second (2026-11-23, 0.7.16 final check)
+<a id="issue-tribe-chief-grip"></a>
+
+* What happens: while the host's chief swings or holds its staff, the guest's copy of the chief can show the staff in
+  the resting grip (or none in the hand) for about 1-1.5 s.
+* Reproduce: `tools/lab.py run tribe_chief_still` (failed 1 of 5 runs on rel/0.7.16 with the fix: lab 20261123-023643,
+  a 1.4 s stretch at 83.4 s).
+* Known: 0.7.16 attaches the staff again when the copy's first grip did not start (`tribe.hold_retry`, BUG-1347): the
+  twin without it failed (lab 20261121-000724) and the test passed in 4 of 5 runs; in the failing run the guest had
+  retried (retried=69) and the stretch still came, so another case remains.
+* Next steps: the hold events of 20261123-023643 tribe_chief_still (the guest changed item 1.7 s before the host).
+* Ticket: BUG-1347
+
+## Space: on a colony planet a guest may see running citizens 3-4 m away from where the host has them (2026-11-23, 0.7.16 final check)
+<a id="issue-space-colony-runners"></a>
+
+* What happens: a host's colony citizen that starts or stops running can stand 3-4 m from its place on the guest's
+  screen for a moment (the old final checks: 4 of 57 and 6 of 57 citizens off in space_planet_citizens).
+* Reproduce: `tools/lab.py run space_planet_citizens --repeat 4` (about half of the runs before 0.7.16).
+* Known: 0.7.16 sends the citizens' snapshots twice as often (`space.citizen_lead`, BUG-1404), but the lab cannot
+  show it helps yet: space_planet_citizens passed also with it off (4 of 4, lab 20261122-192851), and the runner
+  case space_planet_runners (BUG-1454) never found host citizens running near the guest (INCONCLUSIVE in every run).
+* Next steps: a test that makes host citizens run near the guest, then both arms of the switch.
+* Ticket: BUG-1404, BUG-1454
+
+## Cell: a guest playing its own Cell world swims in a nearly empty pool for ~20 s every ~45 s (2026-11-23, fix/w84-tests)
+<a id="issue-cell-own-pool-trough"></a>
+
+* What happens: a guest that plays a Cell world of its own while it stays in the session (O1 of 0.7.13) sees its
+  pool filled with ~150-180 cells, then within 5 s all but 0-25 gone, filled again 15-25 s later.
+* Reproduce: `tools/lab.py run own_cell_steady --repeat 2` (FAILS while the defect is there; own_cell itself checks
+  only that the pool fills). The fall is the game's tile cull (DestroyCell from 0xE7C3E6, lab 20261122-193406).
+* Known: on a guest the mod's IsTileActive hook returns the game's own answer; which input of the game's tile check
+  says "not active" while the guest's cell stands still is open (docs/tickets BUG-1408).
+* Next steps: read the game's view box and the tile keys of the guest at a fall (`coop.pool areas`, the cull's last
+  tile `g_last_tile`), then a mod fix with a switch; own_cell_steady is its test.
+* 2026-11-23 (fix/w85-cell-pool): cause found: the tiles of entering the own world were made ~15 ms before the guest's
+  own pool started, so their population was refused and never came (the game populates a tile only when it makes it);
+  only a few edge tiles had cells. Fix `cell.solo_refill` (docs/re/cell.md#cell-own-pool-refill), waiting for the night
+  run of own_cell_steady and its twin own_cell_steady_refill_off.
+* Ticket: BUG-1408

@@ -257,6 +257,18 @@ parts.cell_apart BUG-0998 0.7.14 0.8.10 20261113-012254:cell_parts_apart
 res.space_save BUG-0709 0.7.11 0.8.10 20261107-231604:space_own_save
 social.forget_leaver BUG-0831 0.7.13 0.8.10 20261112-073101:social_leave_host
 tribe.conquer_caption_guest BUG-0983 0.7.13 0.8.10 20261112-212337:tribe_conquest_guest
+# 0.8.15 (E4): 11 verified obsolete self-contained v0.7.10-0.7.15 switches
+cell.guest_spend BUG-1249 0.7.15 0.8.15 20261118-123203:evo_screens_cell_dna
+cell.kill_once BUG-0632 0.7.10 0.8.15 20261106-215114:cell_kill_once
+cell.kill_refused BUG-0821 0.7.13 0.8.15 20261112-070304:cell_kill_refused
+cell.ko_no_poison BUG-0799 0.7.13 0.8.15 20261112-065846:cell_ko_poison
+cell.ko_trace BUG-0959 0.7.13 0.8.15 20261112-130646:cell_kill_refused
+cell.levelup_keep BUG-0635 0.7.10 0.8.15 20261106-220609:cell_levelup_view
+cell.loot_list BUG-1004 0.7.14 0.8.15 20261113-023529:cell_loot_big
+cell.partner_mate BUG-1246 0.7.15 0.8.15 20261118-123948:evo_screens_cell_mate
+cell.scale_food_flush BUG-1066 0.7.14 0.8.15 20261113-071833:cell_levelup_area
+cell.tile_cap BUG-0975 0.7.13 0.8.15 20261112-194555:cell_level_drop
+core.adapters BUG-0286,BUG-0977 0.7.13 0.8.15 20261029-193811:adapters
 # the old toggle commands removed with them (0.7.15, BUG-1138)
 command coop.corefix
 command coop.sessionfix

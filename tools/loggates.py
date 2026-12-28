@@ -13,6 +13,10 @@ sporekit*.log while a test runs, judged after the test by tools/lab.py run_one.
   mem-low     `mem: the game's address space runs low`
   va-block    `largest free block N MB` on a `perf:` line under 64 MB (VA fragmentation)
   unrel-big   `unreliable_too_big=N` (N > 0) or `net: an unreliable message of type ... is too big`
+  swap-guard  `coop: swap guard: ...` (an unclosed swap_open entry undone on a later frame, AGENTS.md;
+              deliberate unwind tests like coop_lend_ledger.py bracket theirs with LAB-MARK swap-unwind)
+  lifecycle-residual  `coop: lifecycle: residual ...` (registered session or world state still held after reset,
+              BUG-1998 / AGENTS.md; ignores sole `test.planted_leftover` fixture of coop_warm_fingerprint.py)
   monitor     a `MONITOR-VIOLATION <invariant> <who>: <text>` line of the test's invariant monitor
               (tools/tests/monitor.py, docs/06-testing.md#testing-monitor); allow(..., kind=<invariant>)
   as-slope    the free address space of the per-minute `perf: fps avg ...` lines falls faster than
@@ -34,7 +38,8 @@ import os
 import re
 import sys
 
-GATES = ('sync-check', 'hitch', 'hitch-mid', 'mem-low', 'va-block', 'as-slope', 'unrel-big', 'monitor')
+GATES = ('sync-check', 'hitch', 'hitch-mid', 'mem-low', 'va-block', 'as-slope', 'unrel-big',
+         'swap-guard', 'lifecycle-residual', 'monitor')
 DEFAULTS = {
     'hitch_ms': 2000,          # a hitch longer than this while a stage is played fails
     'hitch_mid_ms': 250,       # medium hitch lower bound (hitch_mid_ms .. hitch_ms) in active play
@@ -64,6 +69,10 @@ PERF = re.compile(r'coop: perf: fps avg (-?\d+) min (-?\d+) .*?longest frame (-?
 MEMLOW = re.compile(r"mem: the game's address space runs low: (-?\d+) MB free, largest free block (-?\d+) MB")
 UNREL_BIG_MSG = re.compile(r'net: an unreliable message of type (\d+) \((\d+) bytes\) is too big')
 UNREL_BIG_CNT = re.compile(r'\bunreliable_too_big=(\d+)')
+SWAP_GUARD = re.compile(r'coop:\s+swap guard:\s*(.*?)\s*$')
+SWAP_GUARD_LAST = re.compile(r'\(last:\s*([^)]+)\)')
+LIFECYCLE_RESIDUAL = re.compile(r'coop:\s+lifecycle:\s+residual\s+(.*?)\s*$')
+PLANTED_LEFTOVER_ONLY = re.compile(r'^test\.planted_leftover\s+\d+$')
 SETTLE = re.compile(r'coop: stage: |coop: world: loading|SporeKit [\d.]+ booting|world: the game saved box')
 PRESENT_LOST = 'frames: Present has not reached SporeKit'
 MARK = re.compile(r'^LAB-MARK (\S+) (\S+) ([\d.]+)', re.M)
@@ -153,12 +162,12 @@ class Finding(dict):
     """gate, who, t, line, stage, kinds, detail"""
 
 
-def forced_windows(test_out, tail):
-    """[(from, to)] epoch seconds in which the test forced a sync-check difference on purpose
-    (`LAB-MARK sync-force on|off <time>` lines in its output, twoinst.lab_mark)"""
+def forced_windows(test_out, tail, kind='sync-force'):
+    """[(from, to)] epoch seconds in which the test forced a gated event on purpose
+    (`LAB-MARK <kind> on|off <time>` lines in its output, twoinst.lab_mark)"""
     wins, on = [], None
     for m in MARK.finditer(test_out or ''):
-        if m.group(1) != 'sync-force':
+        if m.group(1) != kind:
             continue
         if m.group(2) == 'on' and on is None:
             on = float(m.group(3))
@@ -170,7 +179,14 @@ def forced_windows(test_out, tail):
     return wins
 
 
-def scan(lines, who, cfg=None, forced=()):
+def lifecycle_residual_entries(detail):
+    """Extract residual '<name> <count>' entries from a `lifecycle: residual ...` detail tail."""
+    body = detail.split(':', 1)[1] if ':' in detail else detail
+    body = re.sub(r'\s*\(BUG-\d+\)\s*$', '', body).strip()
+    return body
+
+
+def scan(lines, who, cfg=None, forced=(), forced_swap=()):
     """the findings of one game's lines (already cut to the test's window)"""
     c = dict(DEFAULTS, **(cfg or {}))
     out = []
@@ -210,6 +226,27 @@ def scan(lines, who, cfg=None, forced=()):
             if cnt > 0:
                 out.append(Finding(gate='unrel-big', who=who, t=ln.t, line=s.strip(), stage='', kinds=['unrel-big'],
                                    detail=f'unreliable_too_big={cnt}'))
+            continue
+        m = SWAP_GUARD.search(s)
+        if m:
+            if ln.t is not None and any(a <= ln.t <= b for a, b in forced_swap):
+                continue
+            detail = m.group(1)
+            lm = SWAP_GUARD_LAST.search(detail)
+            kinds = ['swap-guard'] + ([lm.group(1).strip()] if lm else [])
+            out.append(Finding(gate='swap-guard', who=who, t=ln.t, line=s.strip(), stage='', kinds=kinds,
+                               detail=f'swap guard: {detail}'))
+            continue
+        m = LIFECYCLE_RESIDUAL.search(s)
+        if m:
+            detail = m.group(1)
+            entries = lifecycle_residual_entries(detail)
+            if PLANTED_LEFTOVER_ONLY.match(entries):
+                continue
+            names = re.findall(r'([A-Za-z_][\w.-]*)\s+\d+', entries)
+            kinds = ['lifecycle-residual'] + [n for n in names if n != 'test.planted_leftover']
+            out.append(Finding(gate='lifecycle-residual', who=who, t=ln.t, line=s.strip(), stage='', kinds=kinds,
+                               detail=f'lifecycle: residual {detail}'))
             continue
         m = HITCH.search(s)
         if m:
@@ -379,13 +416,14 @@ def monitor_findings(test_out):
 def check_logs(logs, cfg=None, allows=None, test_out='', marks=None, start=None, end=None):
     """{who: game log path} -> (fails, notes, findings)"""
     c = dict(DEFAULTS, **(cfg or {}))
-    forced = forced_windows(test_out, c['force_tail_s'])
+    forced = forced_windows(test_out, c['force_tail_s'], 'sync-force')
+    forced_swap = forced_windows(test_out, 5.0, 'swap-unwind')
     findings = monitor_findings(test_out)
     for who, path in sorted(logs.items()):
         if not path or not os.path.exists(path):
             continue
         lines = window_lines(path, (marks or {}).get(who), start, end)
-        findings += scan(lines, who, cfg, forced)
+        findings += scan(lines, who, cfg, forced, forced_swap)
     findings = [f for f in findings if f['gate'] not in c.get('off', ())]
     fails, notes = verdict(findings, allows)
     return fails, notes, findings
@@ -457,6 +495,8 @@ def report(dirs, as_json=None):
     for rundir, data, r in recorded(dirs):
         name = r['name'].split('#')[0]
         t = tests.get(name, {})
+        if t.get('gates') is getattr(sys.modules.get('suite'), 'NO_GAME', None) and t.get('gates') is not None:
+            continue
         got = judge_recorded(rundir, r, t.get('gates'), t.get('allow'))
         if got is None:
             continue

@@ -297,19 +297,8 @@ COOP_FIX("cell.send_here", "BUG-0809", g_fix_send_here, "cell: the host sends li
 bool totals_resend_enabled() { return g_fix_resend; }
 cell_logic::Rounds g_rounds;
 // Class BUG-0420: a world event on one cell acted on once (cell_logic::Once, docs/re/cell.md#cell-once).
-// BUG-0632: the guest keeps biting a mirror it broke (the host's break sets no dying flag until its
-// animation ends, the mirror still looks alive): it sent 2-3 lethal bites per kill 0.6 s apart and the
-// host broke the cell each time (two deaths, two loot drops on one spot). The guest sends a kill of a
-// host index once, the host applies a kill of an index once. Off: 0.7.9.
-static bool g_fix_kill_once = true;
-COOP_FIX("cell.kill_once", "BUG-0632", g_fix_kill_once, "cell: a guest's lethal bite on a host creature is sent once and applied once by the host (a second break dropped a second loot)");
+// BUG-0632 / BUG-0821 / BUG-0959 (cell.kill_once, cell.kill_refused, cell.ko_trace retired in 0.8.15).
 static cell_logic::Once g_kill_sent(10.0), g_kill_applied(10.0);
-// BUG-0821: the host wrote a guest's kill into g_kill_applied before it decided on it: a kill it refused (the guest
-// knocked out) or one the game's Bite spared (the host's hp higher than the guest's) still made every later kill of
-// that creature by any guest "refused (killed here already)" for 10 s, and the guest's own g_kill_sent dropped its
-// next lethal bites of it as sent already. Now the host records a kill only when it applied it and the creature is
-// dying; a guest sends a kill again when the creature still lives here 2 s after the last one went (the host's death
-// comes with its state within ~1 s). Off: 0.7.12.
 // BUG-1511 (CELL-9 of the external audit of 0.7.15.5): BreakOrSwallow (the host's own lethal bite) plays the break
 // animation (+0x18C 7 / 8 / 9) and posts event 5 (loot, DestroyCell) 0.1-0.3 s later without setting +0x113, and the
 // host's handlers took such a cell for alive: a guest's ACT_KILL or a type-6 chunk hit at hp 0 in that window ran
@@ -323,23 +312,17 @@ static bool breaking(uint8_t* c)
 {
     return g_fix_breaking_dying && c && cell_logic::breaking_state(F<int>(c, 0x18C)); // (h_Break's states)
 }
-static bool g_fix_kill_refused = true;
-COOP_FIX("cell.kill_refused", "BUG-0821", g_fix_kill_refused, "cell: a guest's kill the host refused or the game spared does not block that creature's next kills for 10 s");
-// BUG-0959: the host's trace line for a knocked-out guest's kill said "applied" and the next line refused it (a support
-// log read as if the creature had been killed). Now it says "refused (knocked out)". Diagnostics only. Off: 0.7.12.
-static bool g_fix_ko_trace = true;
-COOP_FIX("cell.ko_trace", "BUG-0959", g_fix_ko_trace, "cell: the host's trace names a knocked-out guest's refused kill as refused, not applied");
 // guest: whether a lethal bite of mirror `hidx` goes out (false: sent already, the host's answer is on its way)
 bool kill_send_first(uint32_t hidx, double now)
 {
-    if (g_fix_kill_refused && g_fix_kill_once && g_kill_sent.has(hidx, now)) {
+    if (g_kill_sent.has(hidx, now)) {
         auto it = g_kill_sent.at.find(hidx);
         if (it != g_kill_sent.at.end() && now - it->second >= 2.0) {
             g_kill_sent.drop(hidx); // the host left it alive: its refusal (or its spare) is over
             g_n.kills_resent++;
         }
     }
-    return g_kill_sent.first(hidx, now, g_fix_kill_once);
+    return g_kill_sent.first(hidx, now, true);
 }
 bool g_in_guest_attack; // BUG-0714: a guest's attack replayed through the game (KillCell inside it counts as the player's kill)
 CALL_GUARD("cellsync.guest_attack", g_in_guest_attack); // BUG-1047
@@ -1805,10 +1788,7 @@ static float cell_sphere(uint8_t* c, float* ctr)
 // editor spent (a MSG_CELL_FOOD of 0 food with the spend after the meal number; an older host ignores it); the host adds
 // it to its count at once in Cell, or after its own editor's result when it is in an editor (the result is written
 // over S+0x2C), and tells which spend it took in the row cell_spend_ack (wsync), in the same message as its count, so
-// the guest shows the host's count plus its own spends the host has not taken yet. Off: nothing sent (0.7.15).
-static bool g_fix_guest_spend = true;
-COOP_FIX("cell.guest_spend", "BUG-1249", g_fix_guest_spend,
-         "cell: what a guest's own cell editor spent comes off the party's DNA and stays off in the guest's game (the host's count put the old DNA back)");
+// the guest shows the host's count plus its own spends the host has not taken yet. (BUG-1249; cell.guest_spend retired in 0.8.15.)
 // BUG-1538: Cell DNA is DNAForFood(S+0x1C) - S+0x2C (spent); the game never clamps it to >= 0 because single-player
 // food only rises and 0xE809A0 always writes S+0x2C <= DNAForFood(food). In co-op, concurrent shared-pool Cell editors
 // added host + guest spends without capping at DNAForFood(food), `spent_guest_want` expired `g_own_spent_heard` at 5 s
@@ -1876,7 +1856,7 @@ static unsigned g_own_spent_rows = 0;  // tests
 
 static void spend_in(int from, int spent, uint32_t meal, bool cell)
 {
-    if (!is_host() || !g_fix_guest_spend || !cell_logic::valid_cell_editor_spend(spent) || own_progress::active() ||
+    if (!is_host() || !cell_logic::valid_cell_editor_spend(spent) || own_progress::active() ||
         rivals_active()) // BUG-1469 / BUG-1546 / Pass 2C #10: accept bounded signed part-sale refunds (d < 0)
         return;
     if (meal != 0) {
@@ -1993,8 +1973,8 @@ void spend_measure()
     g_own_ed_due = false;
     int d = F<int32_t>(s, 0x2C) - g_own_ed_before;
     H->log(M, SK_INFO, "cell: our own editor: spent %d -> %d (%+d)%s (BUG-1249)", g_own_ed_before, F<int32_t>(s, 0x2C), d,
-           !g_fix_guest_spend ? ", not sent (cell.guest_spend off)" : d ? ", sent to the host" : "");
-    if (!g_fix_guest_spend || !d || !C.sess || !C.sess->connected() || own_progress::active() || rivals_active()) // BUG-1469 / BUG-1546: ours
+           d ? ", sent to the host" : "");
+    if (!d || !C.sess || !C.sess->connected() || own_progress::active() || rivals_active()) // BUG-1469 / BUG-1546: ours
         return;
     if (not_host_world()) { // BUG-1507: the spend of our own world's editor is not the host's
         g_elsewhere_spend_held++;
@@ -2030,7 +2010,7 @@ int spent_guest_want(int host_spent)
         return host_spent;
     bool clamped = false;
     int w = cell_logic::guest_want_spent(host_spent, g_own_spent_heard, H->time_seconds() - g_own_spent_at,
-                                         g_spend_pending, g_fix_guest_spend, g_fix_dna_nonneg, dna_for_food_now(),
+                                         g_spend_pending, true, g_fix_dna_nonneg, dna_for_food_now(),
                                          &clamped, g_own_spent_heard_ok);
     if (clamped)
         g_dna_clamped++;
@@ -2492,11 +2472,8 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             alive = false;
             g_breaking_refused++;
         }
-        // BUG-0632: a second lethal bite of the same guest kill (or of two guests) is not a second death
-        // (BUG-0821: only a kill applied here is recorded, below; off: recorded at once)
-        bool again = kind != ACT_GONE && alive &&
-                     (g_fix_kill_refused ? g_fix_kill_once && g_kill_applied.has(idx, H->time_seconds())
-                                         : !g_kill_applied.first(idx, H->time_seconds(), g_fix_kill_once));
+        // BUG-0632 / BUG-0821: a second lethal bite of the same guest kill (or of two guests) is not a second death
+        bool again = kind != ACT_GONE && alive && g_kill_applied.has(idx, H->time_seconds());
         if (again)
             g_n.kills_dup_refused++;
         // BUG-0714 / BUG-0509: a kill of a knocked-out guest is refused below
@@ -2545,8 +2522,8 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                     g_food_sent = -1;
             }
         } else {
-            trace::ev("eat", ko && g_fix_ko_trace ? "from kill ko" : "from kill", "from %u kill c%u (%s): %s", from, idx, what,
-                      cell_logic::kill_word(again, alive, ko && g_fix_ko_trace));
+            trace::ev("eat", ko ? "from kill ko" : "from kill", "from %u kill c%u (%s): %s", from, idx, what,
+                      cell_logic::kill_word(again, alive, ko));
         if (ko) {
             g_n.ko_hits_refused++; // BUG-0714: a lethal bite or kill of a knocked-out guest, as MSG_CELL_HIT (BUG-0509)
             trace::ev("bite", "refused ko", "from %u kill c%u refused: that player is knocked out", from, idx);
@@ -2566,9 +2543,9 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             // BUG-0821: recorded once the game killed it (a spared bite leaves it alive: the next kill is a kill)
             uint8_t* c2 = modes::cell_at(idx);
             int st2 = c2 ? F<int>(c2, 0x18C) : 0; // 7 / 8 / 9: the game's break / swallow states (h_Break)
-            if (g_fix_kill_refused && (!c2 || F<uint8_t>(c2, kDying) || F<uint8_t>(c2, kDead) || F<int>(c2, kHp) <= 0 ||
-                                       st2 == 7 || st2 == 8 || st2 == 9))
-                g_kill_applied.first(idx, H->time_seconds(), g_fix_kill_once);
+            if (!c2 || F<uint8_t>(c2, kDying) || F<uint8_t>(c2, kDead) || F<int>(c2, kHp) <= 0 ||
+                st2 == 7 || st2 == 8 || st2 == 9)
+                g_kill_applied.first(idx, H->time_seconds(), true);
         }
         }
     } else if (type == net::MSG_CELL_FOOD) {
@@ -2893,8 +2870,8 @@ std::string status()
     char j[96];
     snprintf(j, sizeof j, "cell_guest_fx: joins_after_load=%u bite_rings=%u\n", g_n.joins_load, g_n.bite_rings); // BUG-0352, BUG-0350
     char o[300]; // BUG-0632 / BUG-0636 (class BUG-0420), BUG-0635
-    snprintf(o, sizeof o, "cell_once: kill_once=%d eat_once=%d kills_dup_sent=%u kills_dup_refused=%u eaten_skipped=%u gone_again=%u wipe_calls=%u wipe_kept=%u wipe_destroyed=%u wipe_near_lost=%u\n",
-             (int)g_fix_kill_once, (int)g_fix_eat_once, g_n.kills_dup_sent, g_n.kills_dup_refused, g_n.eaten_skipped, g_n.gone_again,
+    snprintf(o, sizeof o, "cell_once: kill_once=1 eat_once=%d kills_dup_sent=%u kills_dup_refused=%u eaten_skipped=%u gone_again=%u wipe_calls=%u wipe_kept=%u wipe_destroyed=%u wipe_near_lost=%u\n",
+             (int)g_fix_eat_once, g_n.kills_dup_sent, g_n.kills_dup_refused, g_n.eaten_skipped, g_n.gone_again,
              g_n.wipe_calls, g_n.wipe_kept, g_n.wipe_destroyed, g_n.wipe_near_lost);
     char sc[160]; // BUG-0927
     snprintf(sc, sizeof sc, "cell_send_centres: fix=%d tile_pass_behind=%.1f max=%.1f tile_passes=%u\n", (int)g_fix_send_centres,

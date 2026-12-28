@@ -35,7 +35,7 @@ BASELINE = os.path.join('tools', 'ratchet_baseline.json')
 
 GUARD_NAME = re.compile(r'^(g_in_\w+|\w*_applying|\w*_depth|g_inside\w*|\w*_relaying|\w*_guard|\w*_bypass|g_reapplying_\w+)$')
 LIFE_NAME = re.compile(r'^on_(session_\w+|world_(?:change|end|reset|start)|player_join|player_leave|disconnect|disconnected)$')
-LIFE_MACROS = re.compile(r'\b(LIFECYCLE_STATE|SESSION_STATE|WORLD_STATE|LIFECYCLE_HOOK)\s*\(')
+LIFE_MACROS = re.compile(r'\b(LIFECYCLE_STATE(?:_D)?|SESSION_STATE|WORLD_STATE|PLAYER_STATE|LIFECYCLE_HOOK)\s*\(')
 O_CALL = re.compile(r'(?<![\w.>:])o_[A-Za-z]\w*\s*\(')
 CALLGUARD_USE = re.compile(r'\bcallguard::(Hold|Depth)\s+\w+\s*[({]\s*((?:[\w]+::)*(\w+))(\s*\(\s*\))?')
 GUARD_ACCESSOR = re.compile(r'\b(?:bool|int)\s*&\s*(\w+)\s*\(\s*\)\s*\{\s*return\s+(?:[\w]+::)*(\w+)\s*;\s*\}')
@@ -193,7 +193,11 @@ class Source:
 
 
 def sources(root):
-    files = sorted(glob.glob(os.path.join(root, 'mods', 'coop', '*.cpp')) + glob.glob(os.path.join(root, 'mods', 'coop', '*.h')))
+    base = os.path.join(root, 'mods', 'coop')
+    files = sorted(
+        glob.glob(os.path.join(base, '**', '*.cpp'), recursive=True)
+        + glob.glob(os.path.join(base, '**', '*.h'), recursive=True)
+    )
     return [Source(f, os.path.relpath(f, root)) for f in files]
 
 
@@ -237,12 +241,23 @@ def guard_defs(srcs):
 
 
 def registered_guards(srcs):
-    """(file, name) of every CALL_GUARD / CALL_GUARD_DEPTH: a guard is registered in the file that defines it"""
+    """((file, name) set, (ns_prefix, name) set) of every CALL_GUARD / CALL_GUARD_DEPTH"""
     reg = set()
+    reg_qual = set()
     for s in srcs:
-        for m in re.finditer(r'\bCALL_GUARD(?:_DEPTH)?\s*\(\s*"\s*"\s*,\s*&?\s*\(?\s*([\w:]+)', s.code):
-            reg.add((s.rel, m.group(1).split('::')[-1]))
-    return reg
+        for a, b, ns in s.ns_spans:
+            for m in re.finditer(r'\bCALL_GUARD(?:_DEPTH)?\s*\(\s*"\s*"\s*,\s*&?\s*\(?\s*([\w:]+)', s.code[a:b]):
+                full = m.group(1)
+                var = full.split('::')[-1]
+                reg.add((s.rel, var))
+                if '::' in full:
+                    qns = full.rsplit('::', 1)[0]
+                    reg_qual.add((qns, var))
+                    if ns:
+                        reg_qual.add((f'{ns}::{qns}', var))
+                elif ns:
+                    reg_qual.add((ns, var))
+    return reg, reg_qual
 
 
 def held_until(body, m, name):
@@ -292,7 +307,7 @@ def all_var_defs(srcs):
 def check_guard(srcs):
     all_defs = all_var_defs(srcs)
     defs = {n: v for n, v in all_defs.items() if GUARD_NAME.match(n)}
-    reg = registered_guards(srcs)
+    reg, reg_qual = registered_guards(srcs)
     acc = guard_accessors(srcs)
     names = sorted(defs)
     set_re = (
@@ -328,10 +343,18 @@ def check_guard(srcs):
                 else:
                     target_var = var
                     if '::' in full:
+                        ns_prefix = full.rsplit('::', 1)[0]
                         cand = all_defs.get(var, [])
-                        if any((d[0].rel, var) in reg for d in cand) or any(r[1] == var for r in reg):
+                        matched = [
+                            d for d in cand
+                            if d[1] == ns_prefix or d[1].endswith('::' + ns_prefix)
+                            or (ns and d[1] == f'{ns}::{ns_prefix}')
+                        ]
+                        if any((d[0].rel, var) in reg for d in matched) or (ns_prefix, var) in reg_qual:
                             continue
-                        dsrc, dns, dline = cand[0] if cand else (s, ns, line)
+                        if ns and (f'{ns}::{ns_prefix}', var) in reg_qual:
+                            continue
+                        dsrc, dns, dline = matched[0] if matched else (s, ns_prefix, line)
                     else:
                         if (s.rel, var) in reg:
                             continue
@@ -531,6 +554,10 @@ static void h_Take(int v)
 bool kept(void* p) { return game::object_alive(p); }
 void on_session_end() { }
 SESSION_STATE("a.x", nullptr, [] { on_session_end(); }, []() -> size_t { return 0; });
+void on_player_leave(int) { }
+PLAYER_STATE("a.p", nullptr, [](uint8_t id) { on_player_leave(id); });
+void on_world_reset() { }
+LIFECYCLE_STATE_D("a.w", lifecycle::kWorld, nullptr, [] { on_world_reset(); }, []() -> size_t { return 0; }, []() -> uint32_t { return 0; });
 // lifecycle-exempt: calls the game (despawns), cannot be a reset
 void on_world_change() { }
 void on_message(int) { }
@@ -542,6 +569,8 @@ BASE = {'object_alive': {'total': 1, 'per_file': {'mods/coop/a.cpp': 1}}, 'call_
 PLANTS = {
     'alive': ('mods/coop/b.cpp', 'namespace b {\nbool again(void* p) { return game::object_alive(p); }\n}\n',
               'ratchet_lint alive: FAIL 2 object_alive'),
+    'alive_net': ('mods/coop/net/b2.cpp', 'namespace b2 {\nbool again(void* p) { return game::object_alive(p); }\n}\n',
+                  'ratchet_lint alive: FAIL 2 object_alive'),
     'guard': ('mods/coop/c.cpp', 'namespace c {\nstatic bool g_applying;\nstatic void (*o_Apply)();\n'
                                  'void apply()\n{\n    g_applying = true;\n    o_Apply();\n    g_applying = false;\n}\n}\n',
               'ratchet_lint guard: FAIL mods/coop/c.cpp:6: g_applying'),
@@ -552,6 +581,9 @@ PLANTS = {
     'guard_hold': ('mods/coop/c3.cpp', 'namespace c3 {\nstatic bool g_custom_reapply = false;\n'
                                        'void helper()\n{\n    callguard::Hold h(g_custom_reapply);\n}\n}\n',
                    'ratchet_lint guard: FAIL mods/coop/c3.cpp:5: g_custom_reapply'),
+    'guard_qual_collision': ('mods/coop/c4.cpp', 'namespace c4 {\nbool g_in_take = false;\n'
+                                                 'void helper()\n{\n    callguard::Hold h(c4::g_in_take);\n}\n}\n',
+                             'ratchet_lint guard: FAIL mods/coop/c4.cpp:5: g_in_take'),
     'lifecycle': ('mods/coop/d.cpp', 'namespace d {\nstatic int g_n;\nvoid on_player_leave(int id)\n{\n    g_n = id;\n}\n}\n',
                   'ratchet_lint lifecycle: FAIL mods/coop/d.cpp:3: d::on_player_leave'),
 }
