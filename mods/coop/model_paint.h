@@ -317,6 +317,47 @@ inline bool lobby_starter_warn_allowed(bool matches_world_record, bool world_has
     return !matches_world_record && !world_has_progress && !species_line_has_progress;
 }
 
+// NET-03: Host 32-bit VA DoS protection budgets for MSG_CREATION relay & apply queues.
+constexpr uint16_t kMaxBundleRecords = 1024;
+constexpr size_t kBundleOutMaxEntriesPerPeer = 64;
+constexpr size_t kBundleOutMaxBytesPerPeer = 16u << 20; // 16 MiB per peer (replaces 128 x 8 MiB = 1 GiB)
+constexpr size_t kBundleOutMaxBytesTotal = 32u << 20;   // 32 MiB total across all peers
+constexpr size_t kApplyOpsMaxEntries = 64;
+constexpr size_t kApplyOpsMaxBytes = 16u << 20;
+constexpr size_t kApplyOpsPerTask = 4;
+
+inline bool bundle_coalesces_by_owner_kind(uint8_t kind, uint8_t player_kinds_count)
+{
+    return kind < player_kinds_count;
+}
+
+inline bool bundle_queue_can_accept(size_t peer_entries, size_t peer_bytes, size_t total_bytes, bool replacing,
+                                    size_t old_bytes, size_t new_bytes)
+{
+    if (new_bytes == 0 || new_bytes > kBundleOutMaxBytesPerPeer)
+        return false;
+    if (!replacing && peer_entries >= kBundleOutMaxEntriesPerPeer)
+        return false;
+    const size_t base_peer = replacing && old_bytes <= peer_bytes ? (peer_bytes - old_bytes) : peer_bytes;
+    const size_t base_total = replacing && old_bytes <= total_bytes ? (total_bytes - old_bytes) : total_bytes;
+    if (new_bytes > kBundleOutMaxBytesPerPeer - base_peer)
+        return false;
+    if (new_bytes > kBundleOutMaxBytesTotal - base_total)
+        return false;
+    return true;
+}
+
+inline bool apply_queue_can_accept(size_t entries, size_t queued_bytes, bool replacing, size_t old_bytes,
+                                   size_t new_bytes)
+{
+    if (new_bytes > kApplyOpsMaxBytes)
+        return false;
+    if (!replacing && entries >= kApplyOpsMaxEntries)
+        return false;
+    const size_t base = replacing && old_bytes <= queued_bytes ? (queued_bytes - old_bytes) : queued_bytes;
+    return new_bytes <= kApplyOpsMaxBytes - base;
+}
+
 // CreatureData (0x0F43029A): raw header + counts + ReadRLE(mPayload, 0x80) + raw uncompressed mElements/arrays.
 struct CreatureDataDoc {
     uint32_t version = 10;

@@ -563,6 +563,47 @@ static void test_net01_symmetry_and_live_tier()
     CHECK(!model_paint::lobby_starter_warn_allowed(false, false, true));
 }
 
+static void test_net03_bundle_and_apply_queue_caps()
+{
+    printf("NET-03 bundle relay and apply queue OOM caps\n");
+    constexpr size_t k8MiB = 8u << 20;
+    constexpr size_t k1MiB = 1u << 20;
+
+    // Player creation kinds (0..2) coalesce by (owner, kind) regardless of id; world/peer species do not
+    CHECK(model_paint::bundle_coalesces_by_owner_kind(0, 3));
+    CHECK(model_paint::bundle_coalesces_by_owner_kind(1, 3));
+    CHECK(model_paint::bundle_coalesces_by_owner_kind(2, 3));
+    CHECK(!model_paint::bundle_coalesces_by_owner_kind(3, 3));
+    CHECK(!model_paint::bundle_coalesces_by_owner_kind(13, 3));
+
+    // Per-peer 16 MiB cap blocks 3rd 8 MiB bundle (preventing 128 x 8 MiB = 1 GiB OOM)
+    CHECK(model_paint::bundle_queue_can_accept(0, 0, 0, false, 0, k8MiB));
+    CHECK(model_paint::bundle_queue_can_accept(1, k8MiB, k8MiB, false, 0, k8MiB));
+    CHECK(!model_paint::bundle_queue_can_accept(2, 2 * k8MiB, 2 * k8MiB, false, 0, k8MiB));
+    // Replacing an existing 8 MiB entry with a new 8 MiB entry stays within cap
+    CHECK(model_paint::bundle_queue_can_accept(2, 2 * k8MiB, 2 * k8MiB, true, k8MiB, k8MiB));
+    // Global 32 MiB cap across multiple peers blocks 5th 8 MiB entry even when peer queue is empty
+    CHECK(!model_paint::bundle_queue_can_accept(0, 0, 4 * k8MiB, false, 0, k8MiB));
+    // Entry cap per peer enforced
+    CHECK(!model_paint::bundle_queue_can_accept(model_paint::kBundleOutMaxEntriesPerPeer, 64 * 1024, 64 * 1024, false,
+                                                0, 1024));
+    // Replacing an existing entry at entry cap still succeeds when bytes fit
+    CHECK(model_paint::bundle_queue_can_accept(model_paint::kBundleOutMaxEntriesPerPeer, 64 * 1024, 64 * 1024, true,
+                                               1024, 1024));
+    // Zero-byte or oversized (> per-peer cap) bundle rejected
+    CHECK(!model_paint::bundle_queue_can_accept(0, 0, 0, false, 0, 0));
+    CHECK(!model_paint::bundle_queue_can_accept(0, 0, 0, false, 0, model_paint::kBundleOutMaxBytesPerPeer + 1));
+
+    // Apply queue caps (64 entries / 16 MiB) + in-place replacement
+    CHECK(model_paint::apply_queue_can_accept(0, 0, false, 0, k8MiB));
+    CHECK(model_paint::apply_queue_can_accept(1, k8MiB, false, 0, k8MiB));
+    CHECK(!model_paint::apply_queue_can_accept(2, 2 * k8MiB, false, 0, k1MiB));
+    CHECK(model_paint::apply_queue_can_accept(2, 2 * k8MiB, true, k8MiB, k8MiB));
+    CHECK(!model_paint::apply_queue_can_accept(model_paint::kApplyOpsMaxEntries, 64 * 1024, false, 0, 1024));
+    CHECK(model_paint::apply_queue_can_accept(model_paint::kApplyOpsMaxEntries, 64 * 1024, true, 1024, 1024));
+    CHECK(model_paint::kApplyOpsPerTask >= 1 && model_paint::kApplyOpsPerTask <= 8);
+}
+
 int main()
 {
     test_rules();
@@ -577,6 +618,7 @@ int main()
     test_own_captain_restore_rules();
     test_cell_creature_twins_and_wobj_helpers();
     test_net01_symmetry_and_live_tier();
+    test_net03_bundle_and_apply_queue_caps();
     if (g_fail) {
         printf("species_tests: %d FAILED\n", g_fail);
         return 1;

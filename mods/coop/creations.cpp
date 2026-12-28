@@ -1972,9 +1972,12 @@ std::vector<uint8_t> pack(const Bundle& b)
 
 bool unpack(const std::vector<uint8_t>& d, Bundle& b)
 {
+    b.recs.clear();
     net::Reader r(d.data(), d.size());
     b.key.instance = r.u32(); b.key.type = r.u32(); b.key.group = r.u32();
     uint16_t n = r.u16();
+    if (!r.ok() || n > model_paint::kMaxBundleRecords)
+        return false;
     for (int i = 0; i < n && r.ok(); i++) {
         dbpf::Record rec;
         rec.key.type = r.u32(); rec.key.group = r.u32(); rec.key.instance = r.u32();
@@ -1986,7 +1989,15 @@ bool unpack(const std::vector<uint8_t>& d, Bundle& b)
             r.raw(rec.data.data(), sz);
         b.recs.push_back(std::move(rec));
     }
-    return r.ok();
+    return r.ok() && r.left() == 0;
+}
+
+static bool bundle_has_model(Kind k, const Bundle& b)
+{
+    return std::any_of(b.recs.begin(), b.recs.end(), [&](const dbpf::Record& r) {
+        return (r.key.type == kBem || r.key.type == kInfo[k].type) && r.key.instance == b.key.instance &&
+               !r.data.empty();
+    });
 }
 
 // BUG-0921: a player's creation bundle carries its pictures (png in the model group and the thumbnail group +1).
@@ -2750,11 +2761,7 @@ static void apply(uint8_t owner, Kind k, uint32_t id, const std::vector<uint8_t>
     auto& ap = g_applied[{owner, (uint8_t)k}];
     if (ap.id == id && (ap.key.instance || (ap.unusable && !ap.retry)))
         return;
-    if (g_meta_only_fix && !b.recs.empty() &&
-        std::none_of(b.recs.begin(), b.recs.end(), [&](const dbpf::Record& r) {
-            return (r.key.type == kBem || r.key.type == kInfo[k].type) && r.key.instance == b.key.instance &&
-                   !r.data.empty();
-        })) { // BUG-0802: records without the model: nothing the game can build (0xE83EC8); the old look stays
+    if (g_meta_only_fix && !b.recs.empty() && !bundle_has_model(k, b)) { // BUG-0802: records without the model: nothing the game can build (0xE83EC8); the old look stays
         g_meta_refused++;
         g_last_error = "received a creation without its model";
         H->log(M, SK_WARN, "creations: player %u's %s %08X came without its model (%u record(s)): not built here (BUG-0802)",
@@ -3175,17 +3182,35 @@ static void queue_paced_bundle(uint8_t peer, uint8_t owner, Kind kind, uint32_t 
 {
     if (!is_host() || peer == 0 || data.empty())
         return;
+    size_t total_bytes = 0;
+    for (const auto& [p, pq] : g_bundle_out_q)
+        for (const auto& e : pq)
+            total_bytes += e.data.size();
     auto& q = g_bundle_out_q[peer];
+    size_t peer_bytes = 0;
+    PacedBundle* existing = nullptr;
+    const bool coalesce = model_paint::bundle_coalesces_by_owner_kind((uint8_t)kind, (uint8_t)kKinds);
     for (auto& e : q) {
-        if (e.owner == owner && e.kind == (uint8_t)kind && e.id == id) {
-            e.data = data;
-            drain_bundle_out_peer(peer);
-            return;
-        }
+        peer_bytes += e.data.size();
+        if (!existing && e.owner == owner && e.kind == (uint8_t)kind && (coalesce || e.id == id))
+            existing = &e;
     }
-    if (q.size() >= 128)
+    if (!model_paint::bundle_queue_can_accept(q.size(), peer_bytes, total_bytes, existing != nullptr,
+                                              existing ? existing->data.size() : 0u, data.size())) {
+        if (H)
+            H->log(M, SK_WARN,
+                   "creations: paced relay queue full for peer %u (entries=%zu peer_bytes=%zu total_bytes=%zu drop=%zu, NET-03)",
+                   (unsigned)peer, q.size(), peer_bytes, total_bytes, data.size());
+        if (q.empty())
+            g_bundle_out_q.erase(peer);
         return;
-    q.push_back({owner, (uint8_t)kind, id, data});
+    }
+    if (existing) {
+        existing->id = id;
+        existing->data = data;
+    } else {
+        q.push_back({owner, (uint8_t)kind, id, data});
+    }
     drain_bundle_out_peer(peer);
 }
 
@@ -4069,7 +4094,13 @@ static uint32_t g_apply_gen = 1;
 static void drain_apply_ops_task(void*)
 {
     g_apply_ops_queued = false;
+    size_t done = 0;
     while (!g_apply_ops.empty()) {
+        if (H && done >= model_paint::kApplyOpsPerTask) {
+            g_apply_ops_queued = true;
+            H->run_outside_frame(drain_apply_ops_task, nullptr);
+            return;
+        }
         PendingApplyOp op = std::move(g_apply_ops.front());
         g_apply_ops.pop_front();
         if (op.gen != g_apply_gen || !C.sess || !C.sess->connected())
@@ -4091,6 +4122,7 @@ static void drain_apply_ops_task(void*)
             apply(op.owner, op.kind, op.id, op.data);
             break;
         }
+        done++;
     }
 }
 
@@ -4102,7 +4134,25 @@ static void queue_apply_op(PendingApplyOp op)
         drain_apply_ops_task(nullptr);
         return;
     }
-    g_apply_ops.push_back(std::move(op));
+    size_t queued_bytes = 0;
+    PendingApplyOp* existing = nullptr;
+    for (auto& e : g_apply_ops) {
+        queued_bytes += e.data.size();
+        if (!existing && op.type == PendingApplyOp::Type::Player && e.type == PendingApplyOp::Type::Player &&
+            e.owner == op.owner && e.kind == op.kind)
+            existing = &e;
+    }
+    if (!model_paint::apply_queue_can_accept(g_apply_ops.size(), queued_bytes, existing != nullptr,
+                                             existing ? existing->data.size() : 0u, op.data.size())) {
+        g_rx_dropped++;
+        H->log(M, SK_WARN, "creations: apply queue full (entries=%zu bytes=%zu drop=%zu, NET-03)", g_apply_ops.size(),
+               queued_bytes, op.data.size());
+        return;
+    }
+    if (existing)
+        *existing = std::move(op);
+    else
+        g_apply_ops.push_back(std::move(op));
     if (!g_apply_ops_queued) {
         g_apply_ops_queued = true;
         H->run_outside_frame(drain_apply_ops_task, nullptr);
@@ -5610,6 +5660,11 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     std::vector<uint8_t> data = std::move(rx.data);
     g_rx.erase({owner, kind});
     if (kind == kWorldSpecies) {
+        Bundle check_b;
+        if (!unpack(data, check_b)) {
+            g_rx_dropped++;
+            return;
+        }
         PendingApplyOp op;
         op.type = PendingApplyOp::Type::Species;
         op.data = std::move(data);
@@ -5617,6 +5672,11 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         return;
     }
     if (kind == kOwnSpecies) {
+        Bundle check_b;
+        if (!unpack(data, check_b)) {
+            g_rx_dropped++;
+            return;
+        }
         PendingApplyOp op;
         op.type = PendingApplyOp::Type::OwnSpecies;
         op.data = std::move(data);
@@ -5624,6 +5684,11 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         return;
     }
     if (kind == kOwnDesign) { // BUG-0647 (owner = the model kind)
+        Bundle check_b;
+        if (!unpack(data, check_b)) {
+            g_rx_dropped++;
+            return;
+        }
         PendingApplyOp op;
         op.type = PendingApplyOp::Type::OwnDesign;
         op.owner = owner;
@@ -5644,6 +5709,15 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
         return;
     }
     if (kind == kKindPeerSpecies) {
+        // NET-03: validate incoming bundle structure before relaying or queueing apply work.
+        Bundle check_b;
+        if (!unpack(data, check_b) || check_b.recs.empty() || !is_crt(check_b.key)) {
+            g_rx_dropped++;
+            if (H)
+                H->log(M, SK_WARN, "creations: player %u's peer species bundle failed validation: dropped (NET-03)",
+                       owner);
+            return;
+        }
         if (is_host()) {
             for (auto& p : C.sess->players())
                 if (p.id != 0 && p.id != owner)
@@ -5655,6 +5729,24 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             op.data = std::move(data);
             queue_apply_op(std::move(op));
         }
+        return;
+    }
+    // NET-03: validate incoming player creation bundle via unpack() BEFORE storing in g_store or relaying to peers.
+    Bundle check_b;
+    if (!unpack(data, check_b) || !check_b.key.instance) {
+        g_rx_dropped++;
+        if (H)
+            H->log(M, SK_WARN, "creations: player %u's %s bundle failed validation: not stored or relayed (NET-03)",
+                   owner, kInfo[kind].name);
+        return;
+    }
+    if (g_meta_only_fix && !check_b.recs.empty() && !bundle_has_model((Kind)kind, check_b)) {
+        g_meta_refused++;
+        g_last_error = "received a creation without its model";
+        if (H)
+            H->log(M, SK_WARN,
+                   "creations: player %u's %s %08X came without its model (%u record(s)): not stored or relayed (BUG-0802)",
+                   owner, kInfo[kind].name, check_b.key.instance, (unsigned)check_b.recs.size());
         return;
     }
     if (is_host()) { // keep it for players joining later and pass it on (paced, BUG-1745)
