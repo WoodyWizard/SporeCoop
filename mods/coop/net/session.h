@@ -355,8 +355,9 @@ size_t world_packet_count(size_t offer_bytes, const Files& files, size_t done_by
         WorldFile{0, (uint32_t)f.data.size(), f.rel}.write(file);
         pack(file.size());
         size_t left = f.data.size();
-        // world.cpp always queues FILE with its first chunk. A long header
-        // can need another packet, and even a short tail can start a window.
+        // world.cpp queues FILE and the first CHUNK together. If FILE spills
+        // into a new packet, only an oversized pair needs a second one. If
+        // FILE fits the previous packet, the chunk adds at most one packet.
         if (packet::kHeader + 2 * packet::kReliableHeader + file.size() + chunk_header.size() +
                 std::min(left, kWorldChunkBytes) > kMaxPacket)
             ++windowed;
@@ -368,7 +369,9 @@ size_t world_packet_count(size_t offer_bytes, const Files& files, size_t done_by
         } while (left);
     }
     pack(done_bytes);
-    // legacy_exhausted starts at the first CHUNK and checks pending chunks.
+    // The guard starts at the first CHUNK, so OFFER adds nothing to its
+    // span. DONE can need a separate packet before the last CHUNK is ACKed.
+    ++windowed;
     return std::max(packets, windowed);
 }
 
