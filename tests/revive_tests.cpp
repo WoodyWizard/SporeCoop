@@ -172,7 +172,9 @@ static void helper_recovery()
     w.observe_peer(95, false, 1.f);
     CHECK(w.blocks_helper());
     w.observe_peer(98, false, 1.f);
-    CHECK(!w.blocks_helper()); // PF_DEAD lost, still at low health.
+    CHECK(w.blocks_helper()); // A lost PF_DEAD and a delayed K_RESULT are indistinguishable at 1 HP.
+    w.observe_peer(98, false, 25.f);
+    CHECK(!w.blocks_helper());
     Watch other{8, true, 97};
     CHECK(step(other, !w.blocks_helper(), 98, kWindowS) == Step::Waiting);
     CHECK(step(other, !w.blocks_helper(), 98 + kHoldS, kWindowS) == Step::Revived);
@@ -191,8 +193,9 @@ static void helper_recovery()
     w = {9, true, 102};
     w.give_up(); // Manual K_GIVE_UP while still held at 1 HP.
     CHECK(w.gave_up && step(w, false, 103, kWindowS) == Step::Expired);
-    w.finish(true, 103);
+    w.finish(true, 103, false, {kPriceWallet, 8.f});
     CHECK(!w.pending() && w.blocks_helper());
+    CHECK(!w.observe_peer(103.9, false, kHoldHealth).id);
     for (double at : {104., 104. + kHoldS}) {
         w.observe_peer(at, false, kHoldHealth);
         CHECK(step(neighbor, !w.blocks_helper(), at, kWindowS) == Step::Waiting);
@@ -205,11 +208,26 @@ static void helper_recovery()
     CHECK(recovered.blocks_helper());
     recovered.observe_peer(107, false, kHoldHealth + 1.1f);
     CHECK(!recovered.blocks_helper());
-    w.give_up(); // A duplicate cannot clear or extend the seven-second hold.
-    w.observe_peer(109.99, false, kHoldHealth);
-    CHECK(w.blocks_helper());
-    w.observe_peer(110, false, kHoldHealth);
-    CHECK(!w.blocks_helper());
+    // Host stands out of reach. Both guests are down next to each other. Guest 1 gave up
+    // at t=103, but K_RESULT has still not arrived when t=112.5 rolls around.
+    w.give_up(); // duplicate
+    const bool host_near = false;
+    double since = -1;
+    for (double at : {109., 110., 111.5, 112.5}) {
+        CHECK(!wipe_due(since, true, true, at));
+        auto retry = w.observe_peer(at, false, kHoldHealth);
+        CHECK(retry.id == 9 && retry.result == R_EXPIRED);
+        CHECK(retry.price.kind == kPriceWallet && retry.price.amount == 8.f);
+        CHECK(!w.observe_peer(at + 0.1, false, kHoldHealth).id);
+        CHECK(step(neighbor, host_near || !w.blocks_helper(), at, kWindowS) == Step::Waiting);
+    }
+    CHECK(w.blocks_helper() && neighbor.near_since < 0);
+    CHECK(!w.observe_peer(114, false, 0.f).id && w.blocks_helper()); // missing state
+    CHECK(!w.observe_peer(115, true, 0.f).id && !w.blocks_helper());
+    CHECK(!w.observe_peer(116, false, 1.f).id);
+    CHECK(!begin_ok(w, 9) && begin_ok(w, 10));
+    w = {10, true, 117};
+    CHECK(!w.observe_peer(119, false, 1.f).id);
 }
 
 static void wipe_and_lethal_delivery()
