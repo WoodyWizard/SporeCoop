@@ -12,6 +12,7 @@
 
 #include "i18n.h"
 #include "net/utf8.h"
+#include "notify_text.h"
 
 static int g_fail = 0;
 
@@ -852,6 +853,27 @@ void test_previous_game_reasons()
     }
 }
 
+void test_previous_game_toast()
+{
+    // Render the actual report notification at the panel width from notify::show.
+    int found = 0;
+    for (const auto& e : i18n::strings()) {
+        if (!std::strstr(e.en, "last game %s") || !std::strstr(e.en, "F9"))
+            continue;
+        ++found;
+        for (auto lang : kAllLangs) {
+            char text[320];
+            std::snprintf(text, sizeof text, i18n::tr_lang(lang, e.en), i18n::tr_lang(lang, "crashed"),
+                          "SporeCoop-report-20261228-201500.zip");
+            auto lines = notify_text::lines_of(text, 560.f - 80.f - 48.f);
+            CHECK(lines.front().starts_with("F9"));
+            CHECK(!lines.back().ends_with("..."));
+            CHECK(!std::strstr(text, "mods"));
+        }
+    }
+    CHECK(found == 1);
+}
+
 } // namespace
 
 int main()
@@ -864,6 +886,7 @@ int main()
     test_utf8_exhaustive();
     test_space_hud_5_lang_coverage();
     test_previous_game_reasons();
+    test_previous_game_toast();
 
     std::printf(g_fail ? "FAILED (%d)\n" : "ALL OK\n", g_fail);
     return g_fail ? 1 : 0;
