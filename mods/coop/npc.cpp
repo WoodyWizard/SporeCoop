@@ -4757,6 +4757,21 @@ static void remove_guest_locals(void* ticket)
     });
 }
 
+static npc_rules::SpawnPass g_spawn_pass;
+LIFECYCLE_STATE("npc.spawns", lifecycle::kSession | lifecycle::kWorld, nullptr,
+                [] { g_spawn_pass.clear(); }, []() -> size_t { return g_spawn_pass.pending; });
+
+static void drive_guest_proxies(double now, bool creating);
+static void spawn_guest_proxies(void* ticket)
+{
+    const uint32_t mode = game::mode_id();
+    if (!g_spawn_pass.begin(ticket, mode, game::stage_epoch(mode), game::world_epoch()) ||
+        !g_enabled || !is_guest() || g_host_away || !npc_stage() || game::leaving_stage() ||
+        (!rts_stage() && !game::avatar()))
+        return;
+    drive_guest_proxies(H->time_seconds(), true);
+}
+
 static void guest_tick(double now)
 {
     g_frame_dt = g_frame_last > 0 ? std::min(std::max(now - g_frame_last, 0.0), 0.1) : 0.0; // BUG-0757
@@ -4818,7 +4833,29 @@ static void guest_tick(double now)
         g_listed_at = now;
         check_listed();
     }
+    drive_guest_proxies(now, false);
+    if (g_meat_fix && !g_meat_eaten.empty() && now - g_meat_out_at >= 0.2) { // BUG-0557: the bites, 5 times a second
+        g_meat_out_at = now;
+        net::Writer w;
+        w.u8(1);
+        uint8_t n = (uint8_t)std::min<size_t>(100, g_meat_eaten.size());
+        w.u8(n);
+        auto it = g_meat_eaten.begin();
+        for (uint8_t j = 0; j < n; j++, it = g_meat_eaten.erase(it)) {
+            w.u16(it->first);
+            w.f32(it->second);
+            g_meat_bites_tx++;
+        }
+        C.sess->send_reliable_to(0, net::MSG_NPC_MEAT, w);
+    }
+}
+
+// For new proxies Create, teleport and the initial state (including death) run together.
+static void drive_guest_proxies(double now, bool creating)
+{
     for (auto [id, pe, px] : px_walk()) {
+        if (creating && pe.ref.p)
+            continue; // the in-frame pass already drove this body
         px.buf.stand_jump_max = g_creature_replace_fix && game::in_creature_stage() ? npc_logic::kReplaceJumpM : 0.f; // BUG-1388
         net::PlayerState s;
         if (!px.buf.sample(now, s))
@@ -4842,6 +4879,14 @@ static void guest_tick(double now)
         }
         if (!pe.ref.p && !npc_rules::remake((s.flags & net::NF_DEAD) != 0, px.ever)) // BUG-0383 (D3)
             continue;
+        if (!pe.ref.p && !creating) {
+            if (!g_spawn_pass.pending) {
+                const uint32_t mode = game::mode_id();
+                g_spawn_pass.request(mode, game::stage_epoch(mode), game::world_epoch(), H->run_outside_frame,
+                                     spawn_guest_proxies);
+            }
+            continue;
+        }
         if (!pe.ref.p) {
             void* species = game::species_by_key(px.key);
             // BUG-1874: if a host custom/pollinated wild species bundle finished arriving after MSG_NPC_SPAWN and was
@@ -5215,20 +5260,6 @@ static void guest_tick(double now)
             px.flock_fx = summoned;
         }
         ntrack_row(id, pe, s, drawn, px.killed ? 2 : px.air ? 5 : walked ? 3 : placed ? 1 : 0, now, rv_rep);
-    }
-    if (g_meat_fix && !g_meat_eaten.empty() && now - g_meat_out_at >= 0.2) { // BUG-0557: the bites, 5 times a second
-        g_meat_out_at = now;
-        net::Writer w;
-        w.u8(1);
-        uint8_t n = (uint8_t)std::min<size_t>(100, g_meat_eaten.size());
-        w.u8(n);
-        auto it = g_meat_eaten.begin();
-        for (uint8_t j = 0; j < n; j++, it = g_meat_eaten.erase(it)) {
-            w.u16(it->first);
-            w.f32(it->second);
-            g_meat_bites_tx++;
-        }
-        C.sess->send_reliable_to(0, net::MSG_NPC_MEAT, w);
     }
 }
 

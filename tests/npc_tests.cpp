@@ -51,6 +51,42 @@ bool game::alive(const game::LiveRef& r)
     return r.p && r.p == local_npc.p && r.serial == local_npc.serial && r.noun == local_npc.noun;
 }
 
+static void test_proxy_spawn_pass()
+{
+    using Task = void (*)(void*);
+    static npc_rules::SpawnPass pass;
+    static std::vector<std::pair<Task, void*>> tasks;
+    static uint32_t mode = 1, epoch = 4, world = 9;
+    static int creates;
+    auto request = [] {
+        pass.request(mode, epoch, world, [](Task f, void* p) { tasks.emplace_back(f, p); },
+                     [](void* p) {
+                         if (pass.begin(p, mode, epoch, world))
+                             ++creates;
+                     });
+    };
+    auto drain = [] {
+        for (auto [f, p] : std::exchange(tasks, {}))
+            f(p);
+    };
+    request();
+    request();
+    CHECK(pass.pending && tasks.size() == 1 && creates == 0);
+    drain();
+    CHECK(!pass.pending && creates == 1);
+    for (auto counter : {&mode, &epoch, &world}) {
+        request();
+        ++*counter;
+        drain();
+        CHECK(!pass.pending && creates == 1);
+    }
+    request();
+    pass.clear();
+    request();
+    drain();
+    CHECK(!pass.pending && creates == 2);
+}
+
 static void test_field_dispatch()
 {
     using Task = void (*)(void*);
@@ -1474,6 +1510,7 @@ int main(int argc, char** argv)
     test_drive();
     test_pull_per_second();
     test_npc_removals();
+    test_proxy_spawn_pass();
     test_field_dispatch();
     test_field_original();
     test_field_mirror();
