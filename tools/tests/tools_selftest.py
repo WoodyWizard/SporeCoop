@@ -1034,6 +1034,34 @@ def test_testlint():
           'checks follow the command of the nearest output assignment')
     check('coop_b.py:4:' in r.stdout and 'coop_b.py:7:' not in r.stdout,
           'an unrelated struct field does not hide a counter of another command')
+    # The format lives in a multi-command translation unit. The registration
+    # decides the command, including named handlers with a different spelling.
+    open(os.path.join(root, 'mods', 'coop', 'coop_cmds.cpp'), 'w').write(
+        'int report() { SAY("zz_sent=%u", g_dna_stats.noticed); return 0; }\n'
+        'int show() { SAY("zz_sent=%u", state.zz_sent); return 0; }\n'
+        'void setup() {\n'
+        '    H->command_add(M, "coop.status", "session, players", report, nullptr, MT);\n'
+        '    H->command_add(M, "coop.display", "display", show, nullptr, MT);\n'
+        '    H->command_add(M, "coop.progress", "progress", [](void*) {\n'
+        '        SAY("zz_sent=%u", g_zz_sent); return 0; }, nullptr, MT);\n}\n')
+    with open(t('coop_b.py'), 'a') as f:
+        f.write("    ck(num(r'zz_sent=(\\d+)', c.call('coop.status')['out']), 'sent')\n"
+                "    ck(num(r'zz_sent=(\\d+)', c.call('coop.display')['out']), 'state')\n"
+                "    ck(num(r'zz_sent=(\\d+)', c.call('coop.progress')['out']), 'sent')\n"
+                "    a, b = [c.call('coop.x'), c.call('coop.y')]\n"
+                "    ck(num(r'zz_sent=(\\d+)', a), 'sent')\n"
+                "    ck(num(r'zz_sent=(\\d+)', b), 'state')\n"
+                "    [a, b] = (c.call('coop.y'), c.call('coop.x'))\n"
+                "    ck(num(r'zz_sent=(\\d+)', a), 'state')\n"
+                "    ck(num(r'zz_sent=(\\d+)', b), 'sent')\n"
+                "    code, out = run('coop.status')\n"
+                "    ck(num(r'zz_sent=(\\d+)', out), 'sent')\n")
+    r = run()
+    check('coop_b.py:12:' in r.stdout and 'coop_b.py:13:' not in r.stdout and 'coop_b.py:14:' in r.stdout,
+          'named and inline handlers map to their registered commands')
+    check(all(f'coop_b.py:{ln}:' in r.stdout for ln in (16, 20, 22)) and
+          all(f'coop_b.py:{ln}:' not in r.stdout for ln in (17, 19)),
+          'tuple and list targets track the right command across reassignment and unpacked calls')
     src = open(t('coop_b.py')).read().replace("'sent')", "'sent')  # counter: the message is the point")
     open(t('coop_b.py'), 'w').write(src)
     os.remove(t('coop_c.py'))

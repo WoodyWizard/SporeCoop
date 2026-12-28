@@ -79,15 +79,48 @@ COUNTER_ALLOW = {
 }
 
 
+def _format_sources(root):
+    """Scan each coop_cmds handler under its registered name, including inline lambdas."""
+    registration = re.compile(r'\bcommand_add\s*\(\s*\w+\s*,\s*"coop\.(\w+)"\s*,\s*'
+                              r'(?:"(?:[^"\\]|\\.)*"\s*)+,\s*(?:&?(\w+)\s*,|\[\]\s*\([^)]*\)\s*\{)')
+    definition = re.compile(r'\bint\s+(\w+)\s*\([^;{}]*\)\s*\{')
+    tokens = re.compile(r"""//[^\n]*|/\*.*?\*/|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[{}]""", re.S)
+    for f in glob.glob(os.path.join(root, 'mods', 'coop', '**', '*.cpp'), recursive=True):
+        src = open(f, encoding='utf-8', errors='replace').read()
+        module = os.path.splitext(os.path.basename(f))[0]
+        if module != 'coop_cmds':
+            yield module, src
+            continue
+        bodies = {m[1]: m.end() for m in definition.finditer(src)}
+        for reg in registration.finditer(src):
+            start = bodies.get(reg[2]) if reg[2] else reg.end()
+            if start is None:
+                continue
+            depth = 1
+            for tok in tokens.finditer(src, start):
+                depth += (tok[0] == '{') - (tok[0] == '}')
+                if depth == 0:
+                    yield reg[1], src[start:tok.start()]
+                    break
+
+
+def _assign_cmds(target, value):
+    """Pair unpacked names with their own expression, or with the single call returning them."""
+    if isinstance(target, ast.Name):
+        yield target.id, value
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        paired = isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts)
+        for i, child in enumerate(target.elts):
+            yield from _assign_cmds(child, value.elts[i] if paired else value)
+
+
 def mod_counter_keys(root):
     """Keep (command, key) for ambiguous fields and bare keys for unambiguous ones."""
     counters, other = set(), set()
     counter = re.compile(r'\(?g_(?:(?:n|lobby|wstate|diag_ui|transfer|vote_stats|puppet_stats|dna_stats)\.)?'
                          r'\w+(?:\.size\(\))?\)?')
     spec = re.compile(r'%[-+ #0-9.]*(?:ll|l|z|h)?[udixXfgcsp]')
-    for f in glob.glob(os.path.join(root, 'mods', 'coop', '**', '*.cpp'), recursive=True):
-        src = open(f, encoding='utf-8', errors='replace').read()
-        module = os.path.splitext(os.path.basename(f))[0]
+    for module, src in _format_sources(root):
         for m in re.finditer(r'((?:"(?:[^"\\]|\\.)*"\s*)+),([^;]*?)\);', src, re.S):
             fmt = ''.join(re.findall(r'"((?:[^"\\]|\\.)*)"', m.group(1)))
             # Most commands live in their namesake module. A literal command
@@ -153,13 +186,10 @@ def counter_problems(root, keys):
             events = [n for n in ast.walk(fn) if isinstance(n, (ast.Assign, ast.Call))]
             for n in sorted(events, key=lambda x: (x.lineno, x.col_offset)):
                 if isinstance(n, ast.Assign):
-                    for target in n.targets:
-                        pairs = [(target, n.value)]
-                        if isinstance(target, ast.Tuple) and isinstance(n.value, ast.Tuple):
-                            pairs = zip(target.elts, n.value.elts)
-                        for dst, expr in pairs:
-                            if isinstance(dst, ast.Name):
-                                assigned[dst.id], sources[dst.id] = direct(expr)
+                    # Evaluate the entire RHS before replacing any source (a, b = b, a).
+                    updates = [(name, direct(expr)) for t in n.targets for name, expr in _assign_cmds(t, n.value)]
+                    for name, (ks, commands) in updates:
+                        assigned[name], sources[name] = ks, commands
                     continue
                 if not (isinstance(n.func, ast.Name) and n.func.id == 'ck' and n.args):
                     continue
