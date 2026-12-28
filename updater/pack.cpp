@@ -948,9 +948,44 @@ static bool tag_boundary(char c)
     return c == '>' || c == '/' || c == ' ' || c == '\t' || c == '\r' || c == '\n';
 }
 
-bool parse_releases_atom(const std::string& web_latest, const std::string& atom_xml, std::vector<Release>& out)
+bool parse_releases_atom(const std::string& web_latest, const std::string& response, std::vector<Release>& out)
 {
     out.clear();
+    // Hide literal tags before looking for the feed terminator or extracting
+    // entries. Check the whole response even when the release list fills up.
+    std::string atom_xml = response;
+    bool in_entry = false;
+    for (size_t pos = 0; (pos = atom_xml.find('<', pos)) != std::string::npos;) {
+        bool comment = atom_xml.compare(pos, 4, "<!--") == 0;
+        if (comment || atom_xml.compare(pos, 9, "<![CDATA[") == 0) {
+            size_t close = atom_xml.find(comment ? "-->" : "]]>", pos + (comment ? 4 : 9));
+            if (close == std::string::npos)
+                return false;
+            atom_xml.replace(pos, close + 3 - pos, close + 3 - pos, ' ');
+            pos = close + 3;
+            continue;
+        }
+        size_t gt = atom_xml.find_first_of("<>", pos + 1);
+        if (gt == std::string::npos || atom_xml[gt] != '>')
+            return false;
+        if (ieq_ascii_n(atom_xml, pos, "<entry") && tag_boundary(atom_xml[pos + 6])) {
+            if (in_entry)
+                return false;
+            if (atom_xml[gt - 1] == '/')
+                atom_xml.replace(pos, gt + 1 - pos, gt + 1 - pos, ' ');
+            else
+                in_entry = true;
+        } else if (ieq_ascii_n(atom_xml, pos, "</entry>")) {
+            if (!in_entry)
+                return false;
+            in_entry = false;
+        } else if (ieq_ascii_n(atom_xml, pos, "</feed>") && in_entry) {
+            return false;
+        }
+        pos = gt + 1;
+    }
+    if (in_entry)
+        return false;
     // A truncated feed can end after a complete prerelease. Let the caller try /latest.
     const size_t end = atom_xml.find_last_not_of(" \r\n\t");
     if (end == std::string::npos || end < 6 || atom_xml.compare(end - 6, 7, "</feed>") != 0)
@@ -988,16 +1023,6 @@ bool parse_releases_atom(const std::string& web_latest, const std::string& atom_
             size_t lt = atom_xml.find('<', p);
             if (lt == std::string::npos || lt >= ee)
                 break;
-            if (atom_xml.compare(lt, 4, "<!--") == 0) {
-                size_t ce = atom_xml.find("-->", lt + 4);
-                p = (ce == std::string::npos || ce >= ee) ? ee : ce + 3;
-                continue;
-            }
-            if (atom_xml.compare(lt, 9, "<![CDATA[") == 0) {
-                size_t ce = atom_xml.find("]]>", lt + 9);
-                p = (ce == std::string::npos || ce >= ee) ? ee : ce + 3;
-                continue;
-            }
             if (ieq_ascii_n(atom_xml, lt, "<content") && lt + 8 < ee && tag_boundary(atom_xml[lt + 8])) {
                 size_t ce = find_ci(atom_xml, "</content>", lt + 8);
                 p = (ce == std::string::npos || ce >= ee) ? ee : ce + 10;

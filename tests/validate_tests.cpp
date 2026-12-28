@@ -2082,6 +2082,12 @@ static void test_updater_security_and_semver()
     truncated.resize(truncated.find("</entry>") + 8); // Only the RC made it over the network.
     CHECK(!upd::parse_releases_atom(web, truncated, atom_rels) && atom_rels.empty());
     CHECK(!upd::parse_releases_atom(web, std::string(atom).substr(0, strlen(atom) - 1), atom_rels) && atom_rels.empty());
+    for (const char* tail : {"<![CDATA[</feed>", "<!-- </feed>", "<entry></feed>",
+                             "<entry><content><![CDATA[</entry>]]></content></feed>",
+                             "<entry><!-- </entry> --></feed>", "<entry</feed>"})
+        CHECK(!upd::parse_releases_atom(web, truncated + tail, atom_rels) && atom_rels.empty());
+    CHECK(upd::parse_releases_atom(web, truncated + "<!-- </feed> --><![CDATA[</entry>]]></feed>", atom_rels)
+          && atom_rels.size() == 1);
     CHECK(upd::parse_releases_atom(web, std::string(atom) + "\r\n", atom_rels) && atom_rels.size() == 2);
     CHECK(!upd::release_from_redirect(web, "https://github.com/Other/Repo/releases/tag/v1.0", r));
     CHECK(!upd::release_from_redirect(web, "/Other/Repo/releases/tag/v1.0", r));
