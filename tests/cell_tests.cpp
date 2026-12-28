@@ -157,6 +157,56 @@ static void deferred_guest_attack()
     CHECK(target.hp == 4 && attachments == 2 && bites == 1);
 }
 
+static void deferred_mirror_death()
+{
+    modes::CellTasks kills;
+    const uint32_t host = 0x10007, local = 0x20005;
+    struct State { uint32_t local; bool died; int hp; };
+    std::unordered_map<uint32_t, State> mirrors{{host, {local, true, 0}}};
+    std::unordered_map<uint32_t, uint32_t> host_of{{local, host}};
+    uint32_t live = local;
+    int hp = 6, deaths = 0, loot = 0;
+    bool presenting = true;
+    void* ticket = nullptr;
+    auto defer = [&](uint32_t id, auto action) {
+        kills.kill(id, 11, 4, [&](uint32_t i) { return i == live ? &hp : nullptr; }, action,
+                   [&](auto, void* t) { ticket = t; }, nullptr);
+    };
+    // A local cell broke at (2, 3) after solo ended. A nearby mirror dies 0.5 s later.
+    auto recent_break = [] { return 10.5 - 10.0 < 2.0 && std::hypot(4.f - 2.f, 3.f - 3.f) < 5.f; };
+    CHECK(!cellsync::suppress_loot(false, true, recent_break)); // legitimate local loot
+    CHECK(cellsync::suppress_loot(true, false, recent_break)); // replay also overrides the solo exemption
+    auto sample = [&] {
+        cellsync::defer_mirror_death(host, local, mirrors, host_of, defer, [&](int* victim, int host_hp) {
+            CHECK(!presenting);
+            *victim = host_hp;
+            ++deaths;
+            if (!cellsync::suppress_loot(true, true, recent_break))
+                ++loot;
+        });
+    };
+    sample();
+    sample();
+    CHECK(hp == 6 && !deaths && !loot);
+    presenting = false;
+    kills.drain(ticket, 11, 4);
+    CHECK(hp == 0 && deaths == 1 && !loot);
+
+    hp = 6;
+    sample();
+    live += 0x10000; // same slot, different local cell
+    kills.drain(ticket, 11, 4);
+    live = local;
+    sample();
+    host_of[local] += 0x10000; // same local slot, different host generation
+    kills.drain(ticket, 11, 4);
+    host_of[local] = host;
+    sample();
+    mirrors.at(host).died = false; // superseded by a live sample
+    kills.drain(ticket, 11, 4);
+    CHECK(hp == 6 && deaths == 1 && !loot);
+}
+
 static void cell_mirror_priority()
 {
     modes::CellTasks creates;
@@ -944,6 +994,7 @@ int main(int argc, char** argv)
     deferred_cell_removal();
     deferred_cell_kill();
     deferred_guest_attack();
+    deferred_mirror_death();
     cell_mirror_priority();
     cell_task_reentry();
     cell_message_tasks();

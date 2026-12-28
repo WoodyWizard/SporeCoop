@@ -271,14 +271,14 @@ void note_rivals_local_loot(const uint32_t* cells, int n, double ttl)
     }
 }
 
-static void apply_mirror(uint8_t* c, const Mirror& m, float size, int level, uint8_t flags)
+static void apply_mirror(uint32_t hidx, uint8_t* c, const Mirror& m, float size, int level)
 {
     F<uint8_t>(c, kAiLock) = 1;    // passive: no behaviour, the host decides
     F<uint8_t>(c, kKeepAlive) = 1; // we own the lifetime, not the tile streaming
     if (m.mate)
         F<uint8_t>(c, kInvuln) = 1; // BUG-1649: never hurt or eat another player's mate
     // BUG-1832: EatFood chooses the next bite by level, even when the size is already correct.
-    if (g_fix_plant_shrink && !(flags & 3) && !F<uint8_t>(c, kDying) && !F<uint8_t>(c, kDead) &&
+    if (g_fix_plant_shrink && !m.died && !F<uint8_t>(c, kDying) && !F<uint8_t>(c, kDead) &&
         cell_logic::plant_level_decreased(F<int>(c, kLevel), level)) {
         int type, ai;
         if (res_types(c, &type, &ai) && type == 3)
@@ -286,19 +286,25 @@ static void apply_mirror(uint8_t* c, const Mirror& m, float size, int level, uin
     }
     F<float>(c, kSize) = size;
     F<float>(c, kTargetSize) = size;
-    F<int>(c, kHp) = m.hp;
-    if ((flags & 3) && !F<uint8_t>(c, kDying) && !F<uint8_t>(c, kDead)) {
-        // the host's creature died: the same death here (effect, dying / dead animation,
-        // locks, event 6 -> dead). Its loot is the host's (SpawnLoot is off on the guest).
-        {
-            callguard::Hold replay(g_replay);
-            o_KillCell(c, 0, nullptr, false, 6, 0.f);
-        }
-        g_n.death_replays++;
+    if (!m.died || F<uint8_t>(c, kDying) || F<uint8_t>(c, kDead)) {
+        F<int>(c, kHp) = m.hp;
+        return;
     }
+    // Delay the lethal HP write together with KillCell. Only the host spawns loot.
+    defer_mirror_death(hidx, m.local, g_mirrors, g_host_of, modes::cell_kill_later,
+        [](uint8_t* victim, int hp) {
+            if (!is_guest() || !in_cell() || !avatar() || g_solo || not_host_world() ||
+                victim == avatar() || modes::cell_is_puppet(victim) || modes::cell_destroy_pending(F<uint32_t>(victim, 0)) ||
+                F<uint8_t>(victim, kDying) || F<uint8_t>(victim, kDead))
+                return;
+            F<int>(victim, kHp) = hp;
+            callguard::Hold replay(g_replay);
+            o_KillCell(victim, 0, nullptr, false, 6, 0.f);
+            g_n.death_replays++;
+        });
 }
 
-static void create_mirror(uint32_t hidx, uint32_t inst, int level, const uint32_t key[3], uint8_t flags)
+static void create_mirror(uint32_t hidx, uint32_t inst, int level, const uint32_t key[3])
 {
     if (!is_guest() || !in_cell() || !avatar() || g_solo || not_host_world())
         return;
@@ -325,7 +331,7 @@ static void create_mirror(uint32_t hidx, uint32_t inst, int level, const uint32_
         g_mirror_smooth_rot[hidx] = m.rot; // B10.6: snap on mirror spawn
         g_n.created++;
         g_n.cells_peak = std::max(g_n.cells_peak, cells_live());
-        apply_mirror(c, m, m.size * k, level, flags);
+        apply_mirror(hidx, c, m, m.size * k, level);
     }
 }
 
@@ -404,6 +410,7 @@ void guest_state(net::Reader& r)
         g_cycle_seen.insert(hidx);
         auto& m = g_mirrors[hidx];
         m.pos = p; m.vel = v; m.rot = q; m.size = size; m.hp = hp; m.seen = now;
+        m.died = (flags & 3) != 0;
         m.product = (flags & 4) != 0; // BUG-0958
         m.own_product = (flags & 8) != 0; // BUG-1513
         m.mate = (flags & cell_logic::kStateFlagMate) != 0; // BUG-1649: partner's mate copy or host's mate
@@ -414,10 +421,10 @@ void guest_state(net::Reader& r)
             g_mirror_cloud_owner.erase(hidx);
         m.scale = host_scale; // the pose stays in the host's scale; drawn in ours
         if (uint8_t* c = m.local ? modes::cell_at(m.local) : nullptr) {
-            apply_mirror(c, m, size * k, level, flags);
+            apply_mirror(hidx, c, m, size * k, level);
         } else {
-            modes::cell_create_later(hidx, [hidx, inst, level, key, flags] {
-                create_mirror(hidx, inst, level, key, flags);
+            modes::cell_create_later(hidx, [hidx, inst, level, key] {
+                create_mirror(hidx, inst, level, key);
             });
         }
     }
