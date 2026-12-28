@@ -6282,7 +6282,7 @@ static void hook_stage_race_end(uint8_t winner)
     g_transition_ready = true;
     g_host_draft.tick(g_transition_ready, rivals::draft_state().active);
     if (H && M)
-        H->log(M, SK_INFO, "civ_rivals: stage race ended (winner=%u, draft_items=%u, transition_ready=1, shown=%d, BUG-1549)",
+        H->log(M, SK_INFO, "civ_rivals: stage race ended (winner=%u, draft_items=%u, transition_ready=1, planet_won_shown=%d, BUG-1549)",
                (unsigned)winner, (unsigned)items.size(), (int)g_host_draft.shown);
 }
 
