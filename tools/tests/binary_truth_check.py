@@ -714,9 +714,13 @@ def check_march2017_symbols(errors):
         )
 
 
+def spore_install_dir(root):
+    return os.environ.get('SPORE_DIR') or os.path.dirname(root)
+
+
 def main():
     errors = []
-    spore_dir = os.environ.get('SPORE_DIR') or os.path.dirname(ROOT)
+    spore_dir = spore_install_dir(ROOT)
     live_ok = verify_live_spore_install(spore_dir, errors)
 
     check_social_logic(errors)
