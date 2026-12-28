@@ -574,6 +574,33 @@ static void test_unpaired_host_tracker()
     CHECK(pairing.collect_expired_unpaired(17, locals).empty());
 }
 
+static void test_queued_extra_destruction()
+{
+    using namespace adventure;
+    ActorPairing pairing;
+    std::vector<LocalCandidate> locals{{77, 12, 1}};
+    pairing.note_stream_rx(1);
+    pairing.note_stream_rx(4);
+    CHECK(pairing.collect_expired_unpaired(4, locals).empty());
+    pairing.note_stream_rx(9);
+    CHECK(pairing.collect_expired_unpaired(9, locals).size() == 1);
+    const double queued = pairing.unpaired_since.at(77);
+    CHECK(pairing.can_destroy_extra(77, queued, 0, 0, 9));
+    CHECK(!pairing.can_destroy_extra(77, queued, 0, 1, 9));
+    CHECK(!pairing.can_destroy_extra(77, queued, 0, 0, 15)); // no packet yet
+    pairing.note_stream_rx(15); // Esc closed after a stream gap without a tick
+    CHECK(!pairing.can_destroy_extra(77, queued, 0, 0, 15));
+    pairing.note_stream_rx(18);
+    CHECK(pairing.collect_expired_unpaired(18, locals).empty());
+    CHECK(!pairing.can_destroy_extra(77, queued, 0, 0, 18));
+    pairing.note_stream_rx(23);
+    CHECK(pairing.collect_expired_unpaired(23, locals).size() == 1);
+    CHECK(!pairing.can_destroy_extra(77, queued, 0, 0, 23)); // even after a fresh grace interval
+    CHECK(pairing.can_destroy_extra(77, 18, 0, 0, 23));
+    pairing.reset_unpaired_timers(); // SetCurrentAct
+    CHECK(!pairing.can_destroy_extra(77, 18, 0, 0, 23));
+}
+
 static void test_guest_journal_host_state_gate()
 {
     printf("adventure: GuestJournal::next_action host_state gate & finish/pause catch-up (BUG-1738)\n");
@@ -2439,6 +2466,7 @@ int main()
     test_content_identity_and_host_adv();
     test_two_pass_pairing();
     test_unpaired_host_tracker();
+    test_queued_extra_destruction();
     test_guest_journal_host_state_gate();
     test_should_guest_restart_for_new_run();
     test_actor_holding_flag_and_anim_batch();

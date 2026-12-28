@@ -1933,6 +1933,15 @@ struct ActorPairing {
         return best_id;
     }
 
+    bool can_destroy_extra(uint32_t local_id, double since, int32_t queued_act, int32_t act, double now) const
+    {
+        // The timestamp identifies one uninterrupted unpaired interval. Pairing, act changes and
+        // stream gaps all remove that interval, even if a replacement expires before the queue drains.
+        const auto it = unpaired_since.find(local_id);
+        return act >= 0 && act == queued_act && stream_warmed(now) && !is_local_paired(local_id) &&
+               it != unpaired_since.end() && it->second == since && now - since >= kUnpairedExpirySec;
+    }
+
     // Updates unpaired timers and returns local_ids that have been unpaired for >= expiry_sec while stream is warmed.
     // When stream stops, clears unpaired timers so nothing is removed after a disconnect/stall.
     std::vector<uint32_t> collect_expired_unpaired(double now, const std::vector<LocalCandidate>& live_candidates,

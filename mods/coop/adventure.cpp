@@ -435,6 +435,7 @@ struct AdvNativeJob {
     int32_t spawn_act = 0;
     game::LiveRef target_ref;
     uint32_t local_id = 0;
+    double unpaired_since = 0.0;
     uint8_t hit_from_peer = 0xFF;
     float hit_damage = 0.f;
     int hit_dmg_type = 0;
@@ -4871,9 +4872,11 @@ static void drain_adv_jobs_task(void*)
             break;
         }
         case AdvJobKind::DestroyExtraCreature: {
-            if (!live || !is_run_follower())
+            if (!live || !is_run_follower() || !host_actors_enabled() || !g_guest_extras_fix ||
+                g_jump_queued_act >= 0 || guest_has_pending_act_ahead(act))
                 break;
-            if (g_pairing.is_local_paired(job.local_id))
+            const double now = H ? H->time_seconds() : g_now;
+            if (!g_pairing.can_destroy_extra(job.local_id, job.unpaired_since, job.spawn_act, act, now))
                 break;
             void* c = game::live(job.target_ref);
             if (c && !game::is_dead(c)) {
@@ -5173,14 +5176,16 @@ static void guest_drive_actors(double now, int32_t state, int32_t act)
         for (uint32_t lid : expired) {
             auto rit = refs.find(lid);
             void* c = rit != refs.end() ? game::live(rit->second) : nullptr;
-            if (c && !game::is_dead(c)) {
+            auto timer = g_pairing.unpaired_since.find(lid);
+            if (c && !game::is_dead(c) && timer != g_pairing.unpaired_since.end()) {
                 AdvNativeJob job;
                 job.kind = AdvJobKind::DestroyExtraCreature;
                 job.run_id = g_guest_journal.run_id;
                 job.target_ref = rit->second;
                 job.local_id = lid;
+                job.spawn_act = act;
+                job.unpaired_since = timer->second;
                 queue_adv_job(std::move(job));
-                g_pairing.unpaired_since.erase(lid);
             }
         }
     }
