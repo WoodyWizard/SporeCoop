@@ -419,6 +419,7 @@ struct AdvNativeJob {
     wire::adventure::GoalData goal;
     uint32_t obj_id = 0;
     uint8_t deaths = 0;
+    uint32_t death_seq = 0;
     uint8_t outcome_state = 0;
     int32_t outcome_act = -1;
     int32_t fail_reason = 0;
@@ -1109,7 +1110,7 @@ static void send_journal_entry(uint8_t peer, const JournalEntry& e, bool broadca
         break;
     }
     case EntryKind::Death: {
-        wire::adventure::Death msg{hdr, e.seq, e.object_id, e.deaths};
+        DeathWithAct msg{{hdr, e.seq, e.object_id, e.deaths}, e.act};
         if (broadcast)
             broadcast_adv(wire::adventure::K_DEATH, msg, true);
         else
@@ -3422,9 +3423,11 @@ static void mark_mirrored_object_dead(void* obj, uint32_t obj_id)
     }
 }
 
-static void kill_building_by_id(uint32_t obj_id, uint8_t want_deaths)
+static bool kill_building_by_id(uint32_t obj_id, uint8_t want_deaths)
 {
     uint8_t& done = g_mirrored_bldg_deaths[obj_id];
+    if (is_run_follower())
+        done = std::max(done, g_guest_journal.death_floor(obj_id, g_local_bldg_deaths[obj_id]));
     while (done < want_deaths) {
         struct Pick {
             uint32_t obj_id;
@@ -3462,6 +3465,7 @@ static void kill_building_by_id(uint32_t obj_id, uint8_t want_deaths)
         done++;
         g_deaths_mirrored++;
     }
+    return done >= want_deaths;
 }
 
 static void report_local_object_death(uint32_t obj_id)
@@ -4789,8 +4793,12 @@ static void drain_adv_jobs_task(void*)
             break;
         }
         case AdvJobKind::KillBuilding:
-            if (live)
+            if (job.death_seq) {
+                if (is_run_follower() && state == 3 && act >= 0)
+                    g_guest_journal.apply_death(job.death_seq, (uint32_t)act, kill_building_by_id);
+            } else if (live) {
                 kill_building_by_id(job.obj_id, job.deaths);
+            }
             break;
         case AdvJobKind::ApplyOutcome:
             if (act != job.outcome_act)
@@ -5457,9 +5465,9 @@ static void guest_journal_tick(double now, void* pm, int32_t state, int32_t act)
             AdvNativeJob job;
             job.kind = AdvJobKind::KillBuilding;
             job.run_id = g_guest_journal.run_id;
-            job.obj_id = a.entry.object_id;
-            job.deaths = a.entry.deaths;
+            job.death_seq = a.seq;
             queue_adv_job(std::move(job));
+            break; // No jump past this act until the native kill succeeds.
         } else if (a.kind == GuestJournal::ActionKind::ApplyOutcome) {
             AdvNativeJob job;
             job.kind = AdvJobKind::ApplyOutcome;
@@ -5753,8 +5761,9 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
         break;
     }
     case wire::adventure::K_DEATH: {
-        wire::adventure::Death msg;
-        if (!msg.read(r) || msg.hdr.mission != m)
+        DeathWithAct death;
+        const auto& msg = death.base;
+        if (!death.read(r) || msg.hdr.mission != m)
             return;
         if (is_run_leader() && from != me && g_host_journal.active() && msg.hdr.run_id == g_host_journal.run_id) {
             if (const JournalEntry* e = g_host_journal.commit_death(msg.object_id, msg.deaths)) {
@@ -5770,6 +5779,7 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
             JournalEntry e;
             e.seq = msg.seq;
             e.kind = EntryKind::Death;
+            e.act = death.act;
             e.object_id = msg.object_id;
             e.deaths = msg.deaths;
             g_guest_journal.enqueue(e);

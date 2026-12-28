@@ -167,6 +167,7 @@ static void test_journal_and_late_join()
     CHECK(a4.kind == GuestJournal::ActionKind::ApplyGoal && a4.seq == 4 && a4.entry.goal.slot == 1);
     auto a5 = gj.next_action(1, 3);
     CHECK(a5.kind == GuestJournal::ActionKind::ApplyDeath && a5.seq == 5 && a5.entry.object_id == 0xAABBCCDDu);
+    CHECK(gj.apply_death(a5.seq, 1, [](auto id, auto deaths) { return id == 0xAABBCCDDu && deaths == 1; }));
     auto a6 = gj.next_action(1, 3);
     CHECK(a6.kind == GuestJournal::ActionKind::ApplyOutcome && a6.seq == 6 && a6.entry.outcome_state == 5);
     CHECK(gj.applied_seq == 6 && gj.outcome_applied == 5);
@@ -1015,8 +1016,10 @@ static void test_delta_goals_uncredit_and_deaths()
     CHECK(a4.kind == GuestJournal::ActionKind::ApplyGoalUncredit && a4.entry.goal.count == 0);
     auto a5 = gj.next_action(0, 3);
     CHECK(a5.kind == GuestJournal::ActionKind::ApplyDeath && a5.entry.deaths == 1);
+    CHECK(gj.apply_death(a5.seq, 0, [](auto id, auto deaths) { return id == 0x9999u && deaths == 1; }));
     auto a6 = gj.next_action(0, 3);
     CHECK(a6.kind == GuestJournal::ActionKind::ApplyDeath && a6.entry.deaths == 2);
+    CHECK(gj.apply_death(a6.seq, 0, [](auto id, auto deaths) { return id == 0x9999u && deaths == 2; }));
     CHECK(gj.next_action(0, 3).kind == GuestJournal::ActionKind::None);
 }
 
@@ -2468,6 +2471,87 @@ static void test_paused_departure()
     }
 }
 
+static void test_compact_multi_act_death()
+{
+    using namespace adventure;
+    using Kind = GuestJournal::ActionKind;
+    const wire::Key3 mission{{11, 22, 33}};
+    HostJournal host;
+    host.start_run(mission, 91);
+    CHECK(host.commit_act(1) == HostJournal::ActResult::Committed);
+    CHECK(host.commit_death(42, 1));
+    CHECK(host.commit_act(2) == HostJournal::ActResult::Committed);
+    wire::adventure::GoalData goal{2, 0, kGoalKindCollect, 1, 0, 2, 0, 0};
+    for (size_t n = 0; n < HostJournal::kMaxEntries; ++n)
+        CHECK(host.commit_goal_delta(goal, n % 2 ? -1 : 1));
+    CHECK(host.entries.front().seq == 4);
+    const auto replay = host.entries_after(0, 3);
+    CHECK(replay.size() == 3 && replay[0].kind == EntryKind::Act && replay[0].act == 1 &&
+          replay[1].kind == EntryKind::Death && replay[1].act == 1 && replay[1].object_id == 42 &&
+          replay[2].kind == EntryKind::Act && replay[2].act == 2);
+    GuestJournal guest;
+    CHECK(guest.on_welcome(mission, 91, 2, 3, host.next_seq));
+    for (const auto& e : replay)
+        CHECK(guest.enqueue(e));
+    const auto first = guest.next_action(0, 3);
+    CHECK(first.kind == Kind::JumpToAct && first.target_act == 1);
+    const auto death = guest.next_action(1, 3);
+    CHECK(death.kind == Kind::ApplyDeath && death.entry.object_id == 42 && death.entry.act == 1);
+    // The kill is deferred until the object is live. Do not queue the next jump ahead of it.
+    CHECK(guest.pending.count(2) && guest.applied_seq == 1);
+    unsigned kills = 0;
+    auto kill = [&](uint32_t id, uint8_t count) {
+        ++kills;
+        return id == 42 && count == 1;
+    };
+    CHECK(!guest.apply_death(death.seq, 0, kill) && !guest.apply_death(death.seq, 2, kill) && kills == 0);
+    CHECK(!guest.apply_death(death.seq, 1, [](auto, auto) { return false; })); // delayed spawn
+    CHECK(guest.next_action(1, 3).kind == Kind::ApplyDeath);
+    CHECK(guest.apply_death(death.seq, 1, kill));
+    CHECK(!guest.apply_death(death.seq, 1, kill) && kills == 1);
+    const auto second = guest.next_action(1, 3);
+    CHECK(second.kind == Kind::JumpToAct && second.target_act == 2 && guest.applied_seq == 2);
+
+    // Reusing the object id in the next act must not overwrite Act 1's evicted death.
+    CHECK(host.commit_death_delta(42, 1));
+    for (size_t n = 0; n < HostJournal::kMaxEntries; ++n)
+        CHECK(host.commit_goal_delta(goal, n % 2 ? -1 : 1));
+    const auto both = host.entries_after(0, 5);
+    CHECK(both.size() == 5 && both[1].kind == EntryKind::Death && both[1].act == 1 &&
+          both[4].kind == EntryKind::Death && both[4].act == 2);
+
+    // A guest already in Act 2 must skip Act 1's kill, then apply only one
+    // additional death for the second instance of the same marker id.
+    GuestJournal late;
+    CHECK(late.on_welcome(mission, 91, 2, 3, host.next_seq));
+    for (const auto& e : both)
+        CHECK(late.enqueue(e));
+    const auto goal2 = late.next_action(2, 3);
+    CHECK(goal2.kind == Kind::ApplyGoalUncredit && goal2.entry.goal.act == 2);
+    const auto death2 = late.next_action(2, 3);
+    CHECK(death2.kind == Kind::ApplyDeath && death2.entry.act == 2 && death2.entry.deaths == 2);
+    CHECK(late.apply_death(death2.seq, 2, [&](uint32_t id, uint8_t count) {
+        return id == 42 && count - late.death_floor(id, 0) == 1;
+    }));
+    CHECK(late.pending.empty() && late.applied_seq == death2.seq);
+    late.reset();
+    CHECK(late.death_floor(42, 0) == 0);
+
+    DeathWithAct msg{{{mission, 91}, 2, 42, 1}, 1};
+    auto bytes = encode_msg(msg);
+    net::Reader r(bytes.data(), bytes.size());
+    DeathWithAct decoded;
+    CHECK(decoded.read(r) && r.left() == 0 && decoded.act == 1);
+    net::Reader old(bytes.data(), bytes.size());
+    wire::adventure::Death legacy;
+    CHECK(legacy.read(old) && old.left() == 1 && legacy.object_id == 42);
+    net::Reader prefix(bytes.data(), bytes.size() - 1);
+    CHECK(decoded.read(prefix) && decoded.act == DeathWithAct::kLegacyAct);
+    bytes.back() = 255;
+    net::Reader malformed(bytes.data(), bytes.size());
+    CHECK(!decoded.read(malformed));
+}
+
 static void test_compact_evicted_baseline()
 {
     using namespace adventure;
@@ -2494,6 +2578,10 @@ static void test_compact_evicted_baseline()
 
     GuestJournal guest;
     std::map<uint32_t, uint8_t> deaths;
+    auto kill = [&](uint32_t id, uint8_t count) {
+        deaths[id] = count;
+        return true;
+    };
     std::map<uint32_t, uint32_t> progress;
     CHECK(guest.on_welcome(mission, 17, 0, 5, host.next_seq));
     // The replay may arrive many frames after WELCOME. Never skip the prefix just because the queue is empty.
@@ -2507,7 +2595,7 @@ static void test_compact_evicted_baseline()
             if (a.kind == Kind::None)
                 break;
             if (a.kind == Kind::ApplyDeath)
-                deaths[a.entry.object_id] = a.entry.deaths;
+                CHECK(guest.apply_death(a.seq, 0, kill));
             else if (a.kind == Kind::ApplyGoal)
                 progress[a.entry.goal.slot] = a.entry.goal.count;
             else if (a.kind == Kind::ApplyGoalUncredit)
@@ -2546,7 +2634,7 @@ static void test_compact_evicted_baseline()
             auto a = guest.next_action(0, 3);
             if (a.kind != Kind::ApplyDeath)
                 break;
-            deaths[a.entry.object_id] = a.entry.deaths;
+            CHECK(guest.apply_death(a.seq, 0, kill));
         }
     }
     CHECK(deaths.size() == GuestJournal::kMaxPending + 7 && deaths[42] == 2);
@@ -2605,6 +2693,7 @@ int main()
 {
     test_bring_leader_handoff();
     test_paused_departure();
+    test_compact_multi_act_death();
     test_compact_evicted_baseline();
     test_evicted_run_prefix();
     test_marker_sig();

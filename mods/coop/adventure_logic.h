@@ -1360,6 +1360,28 @@ struct JournalEntry {
     uint8_t deaths = 0;
 };
 
+// The original K_DEATH prefix has no act. Legacy entries use the act reached
+// by replaying ordered transitions, never the final act advertised by WELCOME.
+struct DeathWithAct {
+    static constexpr uint32_t kLegacyAct = UINT32_MAX;
+    wire::adventure::Death base;
+    uint32_t act = kLegacyAct;
+
+    void write(net::Writer& w) const
+    {
+        base.write(w);
+        w.u8((uint8_t)act);
+    }
+
+    bool read(net::Reader& r)
+    {
+        if (!base.read(r))
+            return false;
+        act = r.left() ? r.u8() : kLegacyAct;
+        return r.ok() && (act == kLegacyAct || act <= wire::adventure::kMaxAct);
+    }
+};
+
 struct HostJournal {
     static constexpr size_t kMaxEntries = 4096;
 
@@ -1369,7 +1391,7 @@ struct HostJournal {
     uint32_t current_act = 0;
     uint8_t outcome = 0; // 0 playing, 5 success, 6 failure
     std::vector<JournalEntry> entries;
-    // One absolute value per evicted object/goal plus the last act and outcome. Keep original sequence
+    // One absolute value per act and object/goal plus each transition and outcome. Keep original sequence
     // numbers so a follower can resume in the middle of this sparse prefix after a bounded queue fills.
     std::map<std::pair<EntryKind, uint64_t>, JournalEntry> baseline;
     // Per (act, slot) highest credited count recorded in this run (prevents duplicate commits)
@@ -1385,8 +1407,10 @@ struct HostJournal {
             JournalEntry old = entries.front();
             uint64_t key = 0;
             auto kind = old.kind;
-            if (kind == EntryKind::Death)
-                key = old.object_id;
+            if (kind == EntryKind::Act)
+                key = old.act;
+            else if (kind == EntryKind::Death)
+                key = ((uint64_t)old.act << 32) | old.object_id;
             else if (kind == EntryKind::Goal || kind == EntryKind::GoalUncredit) {
                 key = goal_key(old.goal.act, old.goal.slot);
                 kind = EntryKind::Goal;
@@ -1568,6 +1592,7 @@ struct HostJournal {
         JournalEntry e;
         e.seq = ++next_seq;
         e.kind = EntryKind::Death;
+        e.act = current_act;
         e.object_id = object_id;
         e.deaths = deaths;
         return append_entry(e);
@@ -1587,6 +1612,7 @@ struct HostJournal {
         JournalEntry e;
         e.seq = ++next_seq;
         e.kind = EntryKind::Death;
+        e.act = current_act;
         e.object_id = object_id;
         e.deaths = prev;
         return append_entry(e);
@@ -1627,6 +1653,7 @@ struct GuestJournal {
     uint8_t outcome_applied = 0;
     std::map<uint32_t, JournalEntry> pending;
     Kind6HoldTracker shared_holds;
+    std::unordered_map<uint32_t, uint8_t> skipped_deaths; // cumulative counts from obsolete acts
 
     void reset()
     {
@@ -1638,6 +1665,7 @@ struct GuestJournal {
         outcome_applied = 0;
         pending.clear();
         shared_holds.reset();
+        skipped_deaths.clear();
     }
 
     Kind6HoldTracker take_handoff_holds(const wire::Key3& m, bool continuing)
@@ -1744,6 +1772,27 @@ struct GuestJournal {
         return a;
     }
 
+    uint8_t death_floor(uint32_t id, uint8_t local) const
+    {
+        auto it = skipped_deaths.find(id);
+        return it == skipped_deaths.end() ? local : std::max(local, it->second);
+    }
+
+    // Keep the entry at the head of the journal until the outside-frame job
+    // sees the right act and the object is present or already dead.
+    bool apply_death(uint32_t seq, uint32_t local_act, auto kill)
+    {
+        auto it = pending.find(seq);
+        if (it == pending.end() || seq != applied_seq + 1 || it->second.kind != EntryKind::Death ||
+            it->second.act != local_act)
+            return false;
+        const auto run = run_id;
+        if (!kill(it->second.object_id, it->second.deaths) || run_id != run || !pending.erase(seq))
+            return false;
+        applied_seq = seq;
+        return true;
+    }
+
     // Inspects and pops (or requests JumpToAct for) the next ordered entry when the guest is playing (state == 3).
     // Never skip a recoverable gap. Apply Outcome only after
     // all earlier entries have been applied (or fast-forwards contiguous entries to Outcome when host finished, BUG-1738).
@@ -1808,13 +1857,23 @@ struct GuestJournal {
             }
 
         case EntryKind::Death:
-            applied_seq = e.seq;
-            pending.erase(it);
+            if (e.act == DeathWithAct::kLegacyAct)
+                it->second.act = local_act;
+            else if (e.act > local_act)
+                return try_fast_forward_outcome_or_jump(e.seq, e.act);
+            else if (e.act < local_act) {
+                // A guest may already have passed the act on join. Never kill its
+                // replacement in the new act. Wire death counts span the whole run.
+                skipped_deaths[e.object_id] = death_floor(e.object_id, e.deaths);
+                applied_seq = e.seq;
+                pending.erase(it);
+                return next_action(local_act, local_state);
+            }
             {
                 Action a;
                 a.kind = ActionKind::ApplyDeath;
                 a.seq = e.seq;
-                a.entry = e;
+                a.entry = it->second;
                 return a;
             }
 
