@@ -2119,3 +2119,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2142](BUG-2142-creature-a-deferred-together-nest-migration-can.md) | open | desync | Creature | 2026-12-29 |  | Creature: a deferred Together nest migration can use the next occupant of a guest slot |
 | [BUG-2146](BUG-2146-civ-newcomer-funding-creates-money-after-unrepor.md) | open | bug | Civ | 2026-12-29 |  | Civ newcomer funding creates money after unreported local planner spending |
 | [BUG-2147](BUG-2147-cell-a-world-reload-reuses-guest-meal-ids-and-si.md) | open | desync | Cell | 2026-12-29 |  | Cell: a world reload reuses guest meal IDs and silently drops fresh food or editor spends |
+| [BUG-2148](BUG-2148-civ-planner-updates-can-replay-in-reverse-order.md) | open | bug | Civ | 2026-12-29 |  | Civ planner updates can replay in reverse order as the host closes a shared city |

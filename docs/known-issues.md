@@ -424,3 +424,10 @@ See [BUG-2146](tickets/BUG-2146-civ-newcomer-funding-creates-money-after-unrepor
 With shared Cell progress, record several guest meals and an editor spend. Have the host save and share the same world again without disconnecting. After the guest loads, new food and spends can be ignored until the guest passes its old meal number.
 
 An isolated check at acknowledgement 3 lost the next three actions. Reloading both sides still lost the editor spend. See [BUG-2147](tickets/BUG-2147-cell-a-world-reload-reuses-guest-meal-ids-and-si.md) for the controls and proposed live check.
+
+## Civ planner updates can replay out of order after closing the planner (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2148"></a>
+
+In a shared capital, keep the host planner open while a guest rotates one house. Deliver the guest's next rotation on the first frame the host detects its planner is closed. In the isolated check the host applied the older rotation last. Delivery one frame earlier or later preserved the correct order.
+
+See [BUG-2148](tickets/BUG-2148-civ-planner-updates-can-replay-in-reverse-order.md) for the reproduction and controls.
