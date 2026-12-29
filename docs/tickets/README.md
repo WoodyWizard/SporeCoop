@@ -2128,3 +2128,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2154](BUG-2154-adventure-a-departed-captain-can-revive-the-lead.md) | open | bug | Adventure | 2026-12-29 |  | A departed Adventure captain can revive the leader through a lingering puppet |
 | [BUG-2156](BUG-2156-party-difficulty-tooltips-advertise-the-wrong-au.md) | open | bug | UI | 2026-12-29 |  | Party difficulty tooltips advertise the wrong auto scaling in Adventures |
 | [BUG-2157](BUG-2157-guests-can-lose-the-next-mode-from-the-vote-bann.md) | open | bug | UI | 2026-12-29 |  | Guests can lose the next mode from the vote banner across different languages |
+| [BUG-2155](BUG-2155-tribe-rivals-drops-earned-guest-totem-segments-d.md) | open | desync | Tribe | 2026-12-29 |  | Tribe Rivals drops earned guest totem segments during a pending save |

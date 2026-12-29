@@ -483,3 +483,8 @@ See [BUG-2156](tickets/BUG-2156-party-difficulty-tooltips-advertise-the-wrong-au
 Use a non-English host and a guest with another language for Cell to Creature. Check the mode in the banner
 before and after the host changes it. The stage resolver returned no stage in 16 of 25 locale pairs.
 See [BUG-2157](tickets/BUG-2157-guests-can-lose-the-next-mode-from-the-vote-bann.md) for evidence and controls.
+
+## Tribe Rivals drops earned guest totem segments during a pending save (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2155"></a>
+
+Complete a new guest alliance while a host save is pending. If the totem task runs before the save clears, the recorded alliance can outlive its missing segment. See [BUG-2155](tickets/BUG-2155-tribe-rivals-drops-earned-guest-totem-segments-d.md) for the reproduction and controls.
