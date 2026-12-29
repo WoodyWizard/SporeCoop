@@ -463,3 +463,9 @@ Rehost a planet with five NPC villages, one conquered by the host and two by a g
 <a id="issue-coop-2151"></a>
 
 In a three-player session, delay one departing guest's last position until after another guest takes its slot but before the replacement moves. The observer can keep the old position when the departing clock was ahead. See [BUG-2151](tickets/BUG-2151-a-delayed-player-pose-can-attach-to-the-replacem.md) for the controls and limits.
+## A departed Adventure captain can revive the leader through a lingering puppet (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2154"></a>
+
+Down the leader with one teammate nearby and another far away. Let the nearby teammate leave the adventure
+without disconnecting. A lingering puppet can revive the leader for free after the departure is processed.
+See [BUG-2154](tickets/BUG-2154-adventure-a-departed-captain-can-revive-the-lead.md) for the controls and isolated reproduction.

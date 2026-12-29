@@ -2125,3 +2125,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2153](BUG-2153-a-temporary-settings-read-failure-can-replace-a.md) | open | bug | All | 2026-12-29 |  | A temporary settings read failure can replace a saved world preset with defaults |
 | [BUG-2152](BUG-2152-tribe-rivals-credits-the-host-for-guest-conquest.md) | open | bug | Tribe | 2026-12-29 |  | Tribe Rivals credits the host for guest conquests after a session restart |
 | [BUG-2151](BUG-2151-a-delayed-player-pose-can-attach-to-the-replacem.md) | open | desync | All | 2026-12-29 |  | A delayed player pose can attach to the replacement before its first fresh pose |
+| [BUG-2154](BUG-2154-adventure-a-departed-captain-can-revive-the-lead.md) | open | bug | Adventure | 2026-12-29 |  | A departed Adventure captain can revive the leader through a lingering puppet |
