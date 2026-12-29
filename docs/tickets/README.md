@@ -2122,3 +2122,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2148](BUG-2148-civ-planner-updates-can-replay-in-reverse-order.md) | open | bug | Civ | 2026-12-29 |  | Civ planner updates can replay in reverse order as the host closes a shared city |
 | [BUG-2149](BUG-2149-undoing-the-first-act-deletion-puts-new-guest-ma.md) | open | bug | Adventure | 2026-12-29 |  | Undoing the first act deletion puts new guest markers in the restored act |
 | [BUG-2150](BUG-2150-console-adoption-can-write-the-previous-slot-bef.md) | open | bug | All | 2026-12-29 |  | Console adoption can write the previous slot before the next store tick |
+| [BUG-2153](BUG-2153-a-temporary-settings-read-failure-can-replace-a.md) | open | bug | All | 2026-12-29 |  | A temporary settings read failure can replace a saved world preset with defaults |

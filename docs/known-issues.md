@@ -448,3 +448,10 @@ With a previous store still open, dispatch adoption before the frame that update
 unresolved slot. The legacy transfer can change the previous slot, and an asynchronous transfer can be dropped
 after success.
 See [BUG-2150](tickets/BUG-2150-console-adoption-can-write-the-previous-slot-bef.md) for evidence and controls.
+
+## A temporary settings read failure can replace a saved world preset with defaults (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2153"></a>
+
+Open a saved world with all.max_players=2 and all.late_join=0. Simulate one failed or interrupted settings read
+followed by a successful replacement. Reopening the file shows 4 and 1.
+See [BUG-2153](tickets/BUG-2153-a-temporary-settings-read-failure-can-replace-a.md) for evidence and controls.
