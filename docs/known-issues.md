@@ -360,3 +360,24 @@ With extracted event and frame paths, the current epoch queue and a simulated sh
 During a long session with object churn, the host retains obsolete field snapshots per guest until a world or player reset. This increases memory use with the number of past object identities.
 
 In an extracted host_tick with the production codec, simulate 56 world objects with changing high serial bits every 0.5 seconds for 600 passes and three guests. See [BUG-2137](tickets/BUG-2137-fields-the-host-retains-expired-values-for-depar.md) for the isolated reproduction and controls.
+
+## Release documentation still identifies 0.8.14 as current after 0.8.15 (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2138"></a>
+
+On the 0.8.15 tree check the README update recommendation and the Current release line. Both still name 0.8.14.
+See [BUG-2138](tickets/BUG-2138-release-documentation-still-identifies-0-8-14-as.md) for evidence and controls.
+
+## Lab suite omits the wallet adoption and first spice pickup regression cases (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2139"></a>
+
+Check the lab registry for the explicit cases adopt_editor and reload_pickup. Both standalone code paths exist
+but are absent from the registered commands.
+See [BUG-2139](tickets/BUG-2139-lab-suite-omits-the-wallet-adoption-and-first-sp.md) for evidence and controls.
+
+## Store adoption reports success or consumes the source when persistence fails (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2140"></a>
+
+Move an offline player's records to a longer name when the original file is just below the size limit. Compare
+the command result with the reloaded file and retry the same operation. The isolated model leaves the new owner
+in memory and the original owner on disk.
+See [BUG-2140](tickets/BUG-2140-store-adoption-reports-success-or-consumes-the-s.md) for evidence and controls.

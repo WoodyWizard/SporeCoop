@@ -2109,3 +2109,6 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2135](BUG-2135-rejoin-a-first-session-can-lose-its-progress-lin.md) | open | bug | All | 2026-12-29 |  | Rejoin: a first session can lose its progress link on a recovery slot or exit read failure |
 | [BUG-2136](BUG-2136-space-partner-ship-flags-may-apply-twice-or-stay.md) | open | desync | Space | 2026-12-29 |  | Space: partner ship flags may apply twice or stay stale after a replacement |
 | [BUG-2137](BUG-2137-fields-the-host-retains-expired-values-for-depar.md) | open | bug | All | 2026-12-29 |  | Fields: the host retains expired values for departed world objects |
+| [BUG-2138](BUG-2138-release-documentation-still-identifies-0-8-14-as.md) | open | tooling | Tools | 2026-12-29 |  | Release documentation still identifies 0.8.14 as current after 0.8.15 |
+| [BUG-2139](BUG-2139-lab-suite-omits-the-wallet-adoption-and-first-sp.md) | open | test | Civ, Space | 2026-12-29 |  | Lab suite omits the wallet adoption and first spice pickup regression cases |
+| [BUG-2140](BUG-2140-store-adoption-reports-success-or-consumes-the-s.md) | open | bug | All | 2026-12-29 |  | Store adoption reports success or consumes the source when persistence fails |
