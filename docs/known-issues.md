@@ -313,3 +313,50 @@ anchor so other docs can link to it:
   walk gait, its NPC proxies alike. A test artifact of a cold start, not the driving (inferred: the camera's state at
   that moment was not read). puppet_walk now judges the gait near the camera only (`coop.track` column ppm).
 * Ticket: BUG-0436
+
+## Space: splitting one star between restore batches can drop both colonies (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2132"></a>
+
+Two colonies on the same star can block each other during restoration if one is the last planet of a batch and the other is the first of the next. In the model the saved list and layouts shrank from 201 to 199.
+
+Start with 201 IDs and layouts. See [BUG-2132](tickets/BUG-2132-space-splitting-one-star-between-restore-batches.md) for the isolated reproduction and controls.
+
+
+## Space: a late restore reply leaves subsequent colony progress blocked (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2133"></a>
+
+The guest can finish restoring a planet after the host stops retrying. The host then preserves the old list but refuses later valid progress from this guest within the same restore scope.
+
+Start one tagged restore and make the current planet wait. See [BUG-2133](tickets/BUG-2133-space-a-late-restore-reply-leaves-subsequent-col.md) for the isolated reproduction and controls.
+
+
+## Civ: wallet records can cross slots when a save opens the next store before the wallet tick (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2134"></a>
+
+If saving is the first operation to open slot B before the Civ wallet tick, a balance from slot A can be collected into B for the same guest. This is a conditional ordering risk.
+
+Use two stores with the same planet name and guest key, balances 11100 and 22200. See [BUG-2134](tickets/BUG-2134-civ-wallet-records-can-cross-slots-when-a-save-o.md) for the isolated reproduction and controls.
+
+
+## Rejoin: a first session can lose its progress link on a recovery slot or exit read failure (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2135"></a>
+
+In a first session without a persistent entry yet, one failed recovery-slot read after a crash or one failed kept-file read during exit can break the link to the original host-side progress on restart.
+
+Use the current SessionState and a fake I/O adapter. See [BUG-2135](tickets/BUG-2135-rejoin-a-first-session-can-lose-its-progress-lin.md) for the isolated reproduction and controls.
+
+
+## Space: partner ship flags may apply twice or stay stale after a replacement (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2136"></a>
+
+A single partner ship flag update can be applied twice. When a replacement ship reuses the same address or a queued task is cancelled, the applied-state cache can disagree with the actual ship.
+
+With extracted event and frame paths, the current epoch queue and a simulated ship, a single bit change scheduled two setter calls. See [BUG-2136](tickets/BUG-2136-space-partner-ship-flags-may-apply-twice-or-stay.md) for the isolated reproduction and controls.
+
+
+## Fields: the host retains expired values for departed world objects (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2137"></a>
+
+During a long session with object churn, the host retains obsolete field snapshots per guest until a world or player reset. This increases memory use with the number of past object identities.
+
+In an extracted host_tick with the production codec, simulate 56 world objects with changing high serial bits every 0.5 seconds for 600 passes and three guests. See [BUG-2137](tickets/BUG-2137-fields-the-host-retains-expired-values-for-depar.md) for the isolated reproduction and controls.

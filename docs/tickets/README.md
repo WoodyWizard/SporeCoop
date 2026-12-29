@@ -2103,3 +2103,9 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2129](BUG-2129-cell-continuous-snapshots-can-stall-chat-and-rel.md) | fixed | desync | Cell | 2026-12-27 | 0.8.15 | Cell: continuous snapshots can stall chat and reliable game updates |
 | [BUG-2130](BUG-2130-net-first-player-pose-can-be-sent-ahead-of-the-w.md) | fixed | bug | All | 2026-12-27 | 0.8.15 | Net: first player pose can be sent ahead of the welcome message |
 | [BUG-2131](BUG-2131-build-installer-can-stay-stale-after-an-included.md) | fixed | tooling | Tools | 2026-12-27 | 0.8.15 | Build: installer can stay stale after an included updater header changes |
+| [BUG-2132](BUG-2132-space-splitting-one-star-between-restore-batches.md) | open | desync | Space | 2026-12-29 |  | Space: splitting one star between restore batches can drop both colonies |
+| [BUG-2133](BUG-2133-space-a-late-restore-reply-leaves-subsequent-col.md) | open | desync | Space | 2026-12-29 |  | Space: a late restore reply leaves subsequent colony progress blocked |
+| [BUG-2134](BUG-2134-civ-wallet-records-can-cross-slots-when-a-save-o.md) | open | bug | Civ | 2026-12-29 |  | Civ: wallet records can cross slots when a save opens the next store before the wallet tick |
+| [BUG-2135](BUG-2135-rejoin-a-first-session-can-lose-its-progress-lin.md) | open | bug | All | 2026-12-29 |  | Rejoin: a first session can lose its progress link on a recovery slot or exit read failure |
+| [BUG-2136](BUG-2136-space-partner-ship-flags-may-apply-twice-or-stay.md) | open | desync | Space | 2026-12-29 |  | Space: partner ship flags may apply twice or stay stale after a replacement |
+| [BUG-2137](BUG-2137-fields-the-host-retains-expired-values-for-depar.md) | open | bug | All | 2026-12-29 |  | Fields: the host retains expired values for departed world objects |
