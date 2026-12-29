@@ -399,3 +399,7 @@ See [BUG-2144](tickets/BUG-2144-autosave-announces-completion-before-the-queued.
 Save slot A, open B without restarting the process and check the host's F9 save age before saving B. The
 formatter still reports A's recent save in the isolated check.
 See [BUG-2145](tickets/BUG-2145-f9-shows-the-previous-save-time-after-the-host-s.md) for evidence and controls.
+## Space: an old shared colony edit can overwrite the current one for a joining guest (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2143"></a>
+
+Have a guest edit a shared city, then edit it again on the host and let a second guest join. The old partner layout can arrive after the current host layout and replace it on the joining side. See [BUG-2143](tickets/BUG-2143-space-a-joining-guest-can-replay-an-older-shared.md) for the native reproduction, a queued-send variant and controls.

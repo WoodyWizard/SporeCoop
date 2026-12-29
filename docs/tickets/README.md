@@ -2115,3 +2115,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2141](BUG-2141-space-collecting-spice-in-one-city-can-erase-fre.md) | open | desync | Space | 2026-12-29 |  | Space: collecting spice in one city can erase fresh production in another |
 | [BUG-2144](BUG-2144-autosave-announces-completion-before-the-queued.md) | open | bug | All | 2026-12-29 |  | Autosave announces completion before the queued save has been confirmed |
 | [BUG-2145](BUG-2145-f9-shows-the-previous-save-time-after-the-host-s.md) | open | bug | UI | 2026-12-29 |  | F9 shows the previous save time after the host switches to another slot |
+| [BUG-2143](BUG-2143-space-a-joining-guest-can-replay-an-older-shared.md) | open | desync | Space | 2026-12-29 |  | Space: a joining guest can replay an older shared city layout after the current one |
