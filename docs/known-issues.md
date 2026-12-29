@@ -410,3 +410,10 @@ Have a guest edit a shared city, then edit it again on the host and let a second
 In Creature Together, let a guest request a migration before the host streams in the nest. Have that guest leave and another take the same slot near the nest before it loads. The host can validate the old request with the replacement's position and forward the move to everyone except the replacement.
 
 An isolated check recorded a host join and a relay to the observer. An empty slot or a distant replacement produced neither. See [BUG-2142](tickets/BUG-2142-creature-a-deferred-together-nest-migration-can.md) for the setup and controls.
+
+## Civ newcomer funding can create money after a planner purchase (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2146"></a>
+
+In Together with individual wallets, have one guest spend 500 out of 600 on a turret and let another player join before the next balance report. With 600 held by the host, the isolated wallet model ends with 800 across all three wallets instead of 700. Joining after the report preserves 700.
+
+See [BUG-2146](tickets/BUG-2146-civ-newcomer-funding-creates-money-after-unrepor.md) for the timing, controls and remaining live check.
