@@ -459,3 +459,7 @@ See [BUG-2153](tickets/BUG-2153-a-temporary-settings-read-failure-can-replace-a.
 <a id="issue-coop-2152"></a>
 
 Rehost a planet with five NPC villages, one conquered by the host and two by a guest. In the isolated check the new host scan counted all three for the host and selected a winner, even though the guest assignment survived. See [BUG-2152](tickets/BUG-2152-tribe-rivals-credits-the-host-for-guest-conquest.md) for the reproduction and controls.
+## A delayed player pose can attach to the replacement before its first fresh pose (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2151"></a>
+
+In a three-player session, delay one departing guest's last position until after another guest takes its slot but before the replacement moves. The observer can keep the old position when the departing clock was ahead. See [BUG-2151](tickets/BUG-2151-a-delayed-player-pose-can-attach-to-the-replacem.md) for the controls and limits.
