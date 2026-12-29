@@ -2122,7 +2122,9 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2148](BUG-2148-civ-planner-updates-can-replay-in-reverse-order.md) | open | bug | Civ | 2026-12-29 |  | Civ planner updates can replay in reverse order as the host closes a shared city |
 | [BUG-2149](BUG-2149-undoing-the-first-act-deletion-puts-new-guest-ma.md) | open | bug | Adventure | 2026-12-29 |  | Undoing the first act deletion puts new guest markers in the restored act |
 | [BUG-2150](BUG-2150-console-adoption-can-write-the-previous-slot-bef.md) | open | bug | All | 2026-12-29 |  | Console adoption can write the previous slot before the next store tick |
-| [BUG-2153](BUG-2153-a-temporary-settings-read-failure-can-replace-a.md) | open | bug | All | 2026-12-29 |  | A temporary settings read failure can replace a saved world preset with defaults |
-| [BUG-2152](BUG-2152-tribe-rivals-credits-the-host-for-guest-conquest.md) | open | bug | Tribe | 2026-12-29 |  | Tribe Rivals credits the host for guest conquests after a session restart |
 | [BUG-2151](BUG-2151-a-delayed-player-pose-can-attach-to-the-replacem.md) | open | desync | All | 2026-12-29 |  | A delayed player pose can attach to the replacement before its first fresh pose |
+| [BUG-2152](BUG-2152-tribe-rivals-credits-the-host-for-guest-conquest.md) | open | bug | Tribe | 2026-12-29 |  | Tribe Rivals credits the host for guest conquests after a session restart |
+| [BUG-2153](BUG-2153-a-temporary-settings-read-failure-can-replace-a.md) | open | bug | All | 2026-12-29 |  | A temporary settings read failure can replace a saved world preset with defaults |
 | [BUG-2154](BUG-2154-adventure-a-departed-captain-can-revive-the-lead.md) | open | bug | Adventure | 2026-12-29 |  | A departed Adventure captain can revive the leader through a lingering puppet |
+| [BUG-2156](BUG-2156-party-difficulty-tooltips-advertise-the-wrong-au.md) | open | bug | UI | 2026-12-29 |  | Party difficulty tooltips advertise the wrong auto scaling in Adventures |
+| [BUG-2157](BUG-2157-guests-can-lose-the-next-mode-from-the-vote-bann.md) | open | bug | UI | 2026-12-29 |  | Guests can lose the next mode from the vote banner across different languages |

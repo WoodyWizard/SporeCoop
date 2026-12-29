@@ -469,3 +469,17 @@ In a three-player session, delay one departing guest's last position until after
 Down the leader with one teammate nearby and another far away. Let the nearby teammate leave the adventure
 without disconnecting. A lingering puppet can revive the leader for free after the departure is processed.
 See [BUG-2154](tickets/BUG-2154-adventure-a-departed-captain-can-revive-the-lead.md) for the controls and isolated reproduction.
+
+## Party difficulty tooltips advertise the wrong auto scaling in Adventures (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2156"></a>
+
+Compare the F9 party difficulty tooltip in each language with an auto Together Adventure. The two-, three- and
+four-player values shown are 135, 170 and 200 percent while the Adventure helpers give 125, 150 and 175.
+See [BUG-2156](tickets/BUG-2156-party-difficulty-tooltips-advertise-the-wrong-au.md) for evidence and controls.
+
+## Guests can lose the next mode from the vote banner across different languages (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2157"></a>
+
+Use a non-English host and a guest with another language for Cell to Creature. Check the mode in the banner
+before and after the host changes it. The stage resolver returned no stage in 16 of 25 locale pairs.
+See [BUG-2157](tickets/BUG-2157-guests-can-lose-the-next-mode-from-the-vote-bann.md) for evidence and controls.
