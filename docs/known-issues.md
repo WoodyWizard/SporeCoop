@@ -455,3 +455,7 @@ See [BUG-2150](tickets/BUG-2150-console-adoption-can-write-the-previous-slot-bef
 Open a saved world with all.max_players=2 and all.late_join=0. Simulate one failed or interrupted settings read
 followed by a successful replacement. Reopening the file shows 4 and 1.
 See [BUG-2153](tickets/BUG-2153-a-temporary-settings-read-failure-can-replace-a.md) for evidence and controls.
+## Tribe Rivals credits the host for guest conquests after a session restart (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2152"></a>
+
+Rehost a planet with five NPC villages, one conquered by the host and two by a guest. In the isolated check the new host scan counted all three for the host and selected a winner, even though the guest assignment survived. See [BUG-2152](tickets/BUG-2152-tribe-rivals-credits-the-host-for-guest-conquest.md) for the reproduction and controls.
