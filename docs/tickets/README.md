@@ -2112,3 +2112,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2138](BUG-2138-release-documentation-still-identifies-0-8-14-as.md) | open | tooling | Tools | 2026-12-29 |  | Release documentation still identifies 0.8.14 as current after 0.8.15 |
 | [BUG-2139](BUG-2139-lab-suite-omits-the-wallet-adoption-and-first-sp.md) | open | test | Civ, Space | 2026-12-29 |  | Lab suite omits the wallet adoption and first spice pickup regression cases |
 | [BUG-2140](BUG-2140-store-adoption-reports-success-or-consumes-the-s.md) | open | bug | All | 2026-12-29 |  | Store adoption reports success or consumes the source when persistence fails |
+| [BUG-2141](BUG-2141-space-collecting-spice-in-one-city-can-erase-fre.md) | open | desync | Space | 2026-12-29 |  | Space: collecting spice in one city can erase fresh production in another |

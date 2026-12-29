@@ -381,3 +381,7 @@ Move an offline player's records to a longer name when the original file is just
 the command result with the reloaded file and retry the same operation. The isolated model leaves the new owner
 in memory and the original owner on disk.
 See [BUG-2140](tickets/BUG-2140-store-adoption-reports-success-or-consumes-the-s.md) for evidence and controls.
+## Space: a spice pickup can erase production in an untouched city (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2141"></a>
+
+In a two-city shared colony, collect spice in the first city and let the second produce more before the host receives the report. A tagged zero deduction in the second city can overwrite its fresh production. See [BUG-2141](tickets/BUG-2141-space-collecting-spice-in-one-city-can-erase-fre.md) for the native model and controls.
