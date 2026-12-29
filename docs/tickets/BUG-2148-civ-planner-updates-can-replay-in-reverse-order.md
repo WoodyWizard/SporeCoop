@@ -23,7 +23,7 @@ Two edits of one shared capital by the same guest can reach the host in order an
 ## Root cause
 The guest sends a planner update on closing its planner after rotating a building (mods/coop/civ.cpp:1773-1799,1910-1920). While the host edits the same city, `host_apply_planner_sync` stores the first update in `g_held_planner_syncs` (5833-5842). The ordering check in `on_message` only checks `g_held.q` and explicitly excludes planner updates from the normal planner hold (6760-6783).
 
-On the first frame with no open planner, `run_frame_phases` runs receive before stage ticks (coop_state.h:34,51 and coop.cpp:1116,1366). The second update can therefore run immediately (civ.cpp:6275-6283), then the stage tick drains the older update (4956,6249-6261). Both rotations pass the same ownership and building checks and reach the setter (5898-5904).
+On the first frame with no open planner, `run_frame_phases` runs receive before stage ticks (coop_state.h:34,51 and coop.cpp:1117,1366). The second update can therefore run immediately (civ.cpp:6275-6283), then the stage tick drains the older update (4956,6249-6261). Both rotations pass the same ownership and building checks and reach the setter (5898-5904).
 
 ## Fix
 Open. Keep newer planner updates behind pending ones for the same live city and world until replay. Preserve the identity and epoch checks. Exercise both sides of the closing frame and verify that consecutive edits each apply exactly once.
