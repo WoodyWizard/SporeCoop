@@ -2121,3 +2121,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2147](BUG-2147-cell-a-world-reload-reuses-guest-meal-ids-and-si.md) | open | desync | Cell | 2026-12-29 |  | Cell: a world reload reuses guest meal IDs and silently drops fresh food or editor spends |
 | [BUG-2148](BUG-2148-civ-planner-updates-can-replay-in-reverse-order.md) | open | bug | Civ | 2026-12-29 |  | Civ planner updates can replay in reverse order as the host closes a shared city |
 | [BUG-2149](BUG-2149-undoing-the-first-act-deletion-puts-new-guest-ma.md) | open | bug | Adventure | 2026-12-29 |  | Undoing the first act deletion puts new guest markers in the restored act |
+| [BUG-2150](BUG-2150-console-adoption-can-write-the-previous-slot-bef.md) | open | bug | All | 2026-12-29 |  | Console adoption can write the previous slot before the next store tick |

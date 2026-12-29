@@ -440,3 +440,11 @@ See [BUG-2148](tickets/BUG-2148-civ-planner-updates-can-replay-in-reverse-order.
 Delete the first act, place a new marker alongside an existing one in the now-first act as guest, then undo the
 deletion as leader. Their act bindings split in the published draft.
 See [BUG-2149](tickets/BUG-2149-undoing-the-first-act-deletion-puts-new-guest-ma.md) for evidence and controls.
+
+## Console adoption can write the previous slot before the next store tick (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2150"></a>
+
+With a previous store still open, dispatch adoption before the frame that updates the store to a new or
+unresolved slot. The legacy transfer can change the previous slot, and an asynchronous transfer can be dropped
+after success.
+See [BUG-2150](tickets/BUG-2150-console-adoption-can-write-the-previous-slot-bef.md) for evidence and controls.
