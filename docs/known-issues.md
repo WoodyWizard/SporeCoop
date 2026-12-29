@@ -385,3 +385,17 @@ See [BUG-2140](tickets/BUG-2140-store-adoption-reports-success-or-consumes-the-s
 <a id="issue-coop-2141"></a>
 
 In a two-city shared colony, collect spice in the first city and let the second produce more before the host receives the report. A tagged zero deduction in the second city can overwrite its fresh production. See [BUG-2141](tickets/BUG-2141-space-collecting-spice-in-one-city-can-erase-fre.md) for the native model and controls.
+
+## Autosave announces completion before the queued save has been confirmed (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2144"></a>
+
+Queue an autosave and delay or omit its completion. In the isolated check both participants received a
+completion notice even in the case eventually counted as lost.
+See [BUG-2144](tickets/BUG-2144-autosave-announces-completion-before-the-queued.md) for evidence and controls.
+
+## F9 shows the previous save time after the host switches to another slot (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2145"></a>
+
+Save slot A, open B without restarting the process and check the host's F9 save age before saving B. The
+formatter still reports A's recent save in the isolated check.
+See [BUG-2145](tickets/BUG-2145-f9-shows-the-previous-save-time-after-the-host-s.md) for evidence and controls.
