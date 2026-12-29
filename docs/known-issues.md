@@ -403,3 +403,10 @@ See [BUG-2145](tickets/BUG-2145-f9-shows-the-previous-save-time-after-the-host-s
 <a id="issue-coop-2143"></a>
 
 Have a guest edit a shared city, then edit it again on the host and let a second guest join. The old partner layout can arrive after the current host layout and replace it on the joining side. See [BUG-2143](tickets/BUG-2143-space-a-joining-guest-can-replay-an-older-shared.md) for the native reproduction, a queued-send variant and controls.
+
+## Creature: a deferred Together nest migration can use the next occupant of a guest slot (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2142"></a>
+
+In Creature Together, let a guest request a migration before the host streams in the nest. Have that guest leave and another take the same slot near the nest before it loads. The host can validate the old request with the replacement's position and forward the move to everyone except the replacement.
+
+An isolated check recorded a host join and a relay to the observer. An empty slot or a distant replacement produced neither. See [BUG-2142](tickets/BUG-2142-creature-a-deferred-together-nest-migration-can.md) for the setup and controls.
