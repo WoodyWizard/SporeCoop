@@ -381,10 +381,23 @@ Move an offline player's records to a longer name when the original file is just
 the command result with the reloaded file and retry the same operation. The isolated model leaves the new owner
 in memory and the original owner on disk.
 See [BUG-2140](tickets/BUG-2140-store-adoption-reports-success-or-consumes-the-s.md) for evidence and controls.
+
 ## Space: a spice pickup can erase production in an untouched city (2026-12-29, review/main-c4c41e0d)
 <a id="issue-coop-2141"></a>
 
 In a two-city shared colony, collect spice in the first city and let the second produce more before the host receives the report. A tagged zero deduction in the second city can overwrite its fresh production. See [BUG-2141](tickets/BUG-2141-space-collecting-spice-in-one-city-can-erase-fre.md) for the native model and controls.
+
+## Creature: a deferred Together nest migration can use the next occupant of a guest slot (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2142"></a>
+
+In Creature Together, let a guest request a migration before the host streams in the nest. Have that guest leave and another take the same slot near the nest before it loads. The host can validate the old request with the replacement's position and forward the move to everyone except the replacement.
+
+An isolated check recorded a host join and a relay to the observer. An empty slot or a distant replacement produced neither. See [BUG-2142](tickets/BUG-2142-creature-a-deferred-together-nest-migration-can.md) for the setup and controls.
+
+## Space: an old shared colony edit can overwrite the current one for a joining guest (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2143"></a>
+
+Have a guest edit a shared city, then edit it again on the host and let a second guest join. The old partner layout can arrive after the current host layout and replace it on the joining side. See [BUG-2143](tickets/BUG-2143-space-a-joining-guest-can-replay-an-older-shared.md) for the native reproduction, a queued-send variant and controls.
 
 ## Autosave announces completion before the queued save has been confirmed (2026-12-29, review/main-c4c41e0d)
 <a id="issue-coop-2144"></a>
@@ -399,17 +412,6 @@ See [BUG-2144](tickets/BUG-2144-autosave-announces-completion-before-the-queued.
 Save slot A, open B without restarting the process and check the host's F9 save age before saving B. The
 formatter still reports A's recent save in the isolated check.
 See [BUG-2145](tickets/BUG-2145-f9-shows-the-previous-save-time-after-the-host-s.md) for evidence and controls.
-## Space: an old shared colony edit can overwrite the current one for a joining guest (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2143"></a>
-
-Have a guest edit a shared city, then edit it again on the host and let a second guest join. The old partner layout can arrive after the current host layout and replace it on the joining side. See [BUG-2143](tickets/BUG-2143-space-a-joining-guest-can-replay-an-older-shared.md) for the native reproduction, a queued-send variant and controls.
-
-## Creature: a deferred Together nest migration can use the next occupant of a guest slot (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2142"></a>
-
-In Creature Together, let a guest request a migration before the host streams in the nest. Have that guest leave and another take the same slot near the nest before it loads. The host can validate the old request with the replacement's position and forward the move to everyone except the replacement.
-
-An isolated check recorded a host join and a relay to the observer. An empty slot or a distant replacement produced neither. See [BUG-2142](tickets/BUG-2142-creature-a-deferred-together-nest-migration-can.md) for the setup and controls.
 
 ## Civ newcomer funding can create money after a planner purchase (2026-12-29, review/main-c4c41e0d)
 <a id="issue-coop-2146"></a>
@@ -431,3 +433,10 @@ An isolated check at acknowledgement 3 lost the next three actions. Reloading bo
 In a shared capital, keep the host planner open while a guest rotates one house. Deliver the guest's next rotation on the first frame the host detects its planner is closed. In the isolated check the host applied the older rotation last. Delivery one frame earlier or later preserved the correct order.
 
 See [BUG-2148](tickets/BUG-2148-civ-planner-updates-can-replay-in-reverse-order.md) for the reproduction and controls.
+
+## Undoing the first act deletion puts new guest markers in the restored act (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2149"></a>
+
+Delete the first act, place a new marker alongside an existing one in the now-first act as guest, then undo the
+deletion as leader. Their act bindings split in the published draft.
+See [BUG-2149](tickets/BUG-2149-undoing-the-first-act-deletion-puts-new-guest-ma.md) for evidence and controls.

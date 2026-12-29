@@ -2113,10 +2113,11 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2139](BUG-2139-lab-suite-omits-the-wallet-adoption-and-first-sp.md) | open | test | Civ, Space | 2026-12-29 |  | Lab suite omits the wallet adoption and first spice pickup regression cases |
 | [BUG-2140](BUG-2140-store-adoption-reports-success-or-consumes-the-s.md) | open | bug | All | 2026-12-29 |  | Store adoption reports success or consumes the source when persistence fails |
 | [BUG-2141](BUG-2141-space-collecting-spice-in-one-city-can-erase-fre.md) | open | desync | Space | 2026-12-29 |  | Space: collecting spice in one city can erase fresh production in another |
+| [BUG-2142](BUG-2142-creature-a-deferred-together-nest-migration-can.md) | open | desync | Creature | 2026-12-29 |  | Creature: a deferred Together nest migration can use the next occupant of a guest slot |
+| [BUG-2143](BUG-2143-space-a-joining-guest-can-replay-an-older-shared.md) | open | desync | Space | 2026-12-29 |  | Space: a joining guest can replay an older shared city layout after the current one |
 | [BUG-2144](BUG-2144-autosave-announces-completion-before-the-queued.md) | open | bug | All | 2026-12-29 |  | Autosave announces completion before the queued save has been confirmed |
 | [BUG-2145](BUG-2145-f9-shows-the-previous-save-time-after-the-host-s.md) | open | bug | UI | 2026-12-29 |  | F9 shows the previous save time after the host switches to another slot |
-| [BUG-2143](BUG-2143-space-a-joining-guest-can-replay-an-older-shared.md) | open | desync | Space | 2026-12-29 |  | Space: a joining guest can replay an older shared city layout after the current one |
-| [BUG-2142](BUG-2142-creature-a-deferred-together-nest-migration-can.md) | open | desync | Creature | 2026-12-29 |  | Creature: a deferred Together nest migration can use the next occupant of a guest slot |
 | [BUG-2146](BUG-2146-civ-newcomer-funding-creates-money-after-unrepor.md) | open | bug | Civ | 2026-12-29 |  | Civ newcomer funding creates money after unreported local planner spending |
 | [BUG-2147](BUG-2147-cell-a-world-reload-reuses-guest-meal-ids-and-si.md) | open | desync | Cell | 2026-12-29 |  | Cell: a world reload reuses guest meal IDs and silently drops fresh food or editor spends |
 | [BUG-2148](BUG-2148-civ-planner-updates-can-replay-in-reverse-order.md) | open | bug | Civ | 2026-12-29 |  | Civ planner updates can replay in reverse order as the host closes a shared city |
+| [BUG-2149](BUG-2149-undoing-the-first-act-deletion-puts-new-guest-ma.md) | open | bug | Adventure | 2026-12-29 |  | Undoing the first act deletion puts new guest markers in the restored act |
