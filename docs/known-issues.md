@@ -417,3 +417,10 @@ An isolated check recorded a host join and a relay to the observer. An empty slo
 In Together with individual wallets, have one guest spend 500 out of 600 on a turret and let another player join before the next balance report. With 600 held by the host, the isolated wallet model ends with 800 across all three wallets instead of 700. Joining after the report preserves 700.
 
 See [BUG-2146](tickets/BUG-2146-civ-newcomer-funding-creates-money-after-unrepor.md) for the timing, controls and remaining live check.
+
+## Cell: a world reload reuses guest meal IDs and silently drops fresh food or editor spends (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2147"></a>
+
+With shared Cell progress, record several guest meals and an editor spend. Have the host save and share the same world again without disconnecting. After the guest loads, new food and spends can be ignored until the guest passes its old meal number.
+
+An isolated check at acknowledgement 3 lost the next three actions. Reloading both sides still lost the editor spend. See [BUG-2147](tickets/BUG-2147-cell-a-world-reload-reuses-guest-meal-ids-and-si.md) for the controls and proposed live check.
