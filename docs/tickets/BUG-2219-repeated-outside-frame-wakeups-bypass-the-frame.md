@@ -1,17 +1,18 @@
 ---
 id: BUG-2219
 title: Repeated outside-frame wakeups bypass the frame budget even without task requeueing
-status: open
+status: fixed
 kind: bug
 stage: All
 reported: 2026-12-29
 source: Local architecture review, December 29
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in:
-branch:
-commits:
-tests: frame_queue.py (local model)
+fixed_in: unreleased
+branch: fix/l3-pump
+commits: 532947c4
+tests: tests/pump_tests.cpp
+switch: kit.outpump
 signature:
 docs:
 related: BUG-1878, BUG-0672, BUG-2094
@@ -31,16 +32,30 @@ messages can still consume further slices. The enqueue count snapshot and 8 ms l
 are local to one invocation.
 
 ## Fix
-Open. Coalesce outstanding wakeups, guard against nested pumping and track an exhausted budget until the
-next safe frame or game-loop boundary. Preserve the unfocused recovery path. Keep queue and wake state
-consistent on an empty-to-nonempty transition during draining.
+Added `sk::OutPumpState` and lock-coordinated `enqueue_outside_task()`, `pump_outside_tasks_step()`, and
+`resume_outside_tasks()` in `sporekit/task_queue_logic.h` and wired `sporekit/console.cpp`,
+`sporekit/core.h`, and `sporekit/d3d9hook.cpp` (under `kit.fix outpump 1`, preserving legacy repost
+behavior when `kit.fix outpump 0`). Outstanding `WM_SK_PUMP_OUT` wakeups are coalesced via `wake_posted`,
+nested callbacks are guarded by `pumping` (with stack-pointer SEH unwind cut-off recovery via
+`outside_tasks_resume(sp)`), and cumulative per-frame work (`spent_ms` / `budget_exhausted`) enforces one
+shared 8 ms budget per frame interval until reset at the next frame or game-loop boundary. Single long
+jobs still make forward progress (`ran == 0`), enqueue-during-drain and empty-to-nonempty transitions
+never lose a wakeup, failed `PostMessageW` recovers via `deferred`, and minimized/unfocused and resumed
+window paths continue to drain through `frame_from_game_loop()` and `Present`.
 
 ## Verification
-Ran the compiled production queue with a fake 1 kHz clock and a FIFO window dispatcher. Queue 24
-independent two-millisecond callbacks and deliver posted wakeups before any frame boundary. The first
-dispatch stopped after four tasks. The remaining messages took the count to 24 and modeled work to 48 ms
-with zero intervening frames. Coalescing just the initial messages gave four tasks and 8 ms, with 20
-waiting for resume. No live frame timing was measured.
+- Pre-fix FAIL (`d7cc4b05`, `frame_queue.py` and `tests/pump_tests.cpp` pre-fix probe under ASan+UBSan):
+  single-wake control passed (`tasks=4`, `work_ms=8`, `pending=20`), while dispatching all 24 posted
+  wakeups before a frame boundary ran all 24 tasks in 48 ms with 0 intervening frames.
+- Post-fix PASS (`532947c4`): `tests/pump_tests.cpp` passes under ASan+UBSan+LSan (`detect_leaks=1`) and
+  TSan: 24x2ms burst coalesces to 1 wake and runs at most 4 tasks (8 ms) even with extra injected wakeups
+  and late enqueues before resume, then drains all tasks across subsequent frame boundaries; also verified
+  multi-burst shared budget, single 25 ms long job forward progress, enqueue-during-drain and
+  empty-to-nonempty transitions, nested reentrancy guard, SEH unwind SP cut-off recovery, Present deferral
+  and minimized/unfocused/resumed recovery, null-HWND recovery, exception safety, and concurrent
+  multi-threaded producer stress. `make -j$(nproc) sporekit coop loader`, `make unit-cpp`,
+  `tools/ratchet_lint.py`, and `tools/labimpact.py --check` all pass.
 
 ## History
 - 2026-12-29: Opened in the architecture review of main at c4c41e0d.
+- 2026-12-30: Fixed in 532947c4 on fix/l3-pump; verified with tests/pump_tests.cpp (ASan+UBSan+LSan, TSan), make unit-cpp, and Windows cross-build.
