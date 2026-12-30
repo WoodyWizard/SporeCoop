@@ -34,6 +34,7 @@
 #include "gamefixes.h"
 #include "i18n.h"
 #include "rivals.h"
+#include "role_logic.h"
 #include "settings.h"
 #include "sporekit_game.hpp"
 #include "sui.h"
@@ -118,6 +119,8 @@ constexpr int kSpaceRows = 12;
 constexpr int kRivalsRows = 12;
 static bool g_space_page;  // the lobby shows the Space page instead
 static bool g_rivals_page; // the lobby shows the Rivals / Race page instead
+static uint8_t g_civ_reclaim_role = 0;  // BUG-2164: host-verified prior role reclaimable from None
+static uint8_t g_civ_rejected_mask = 0; // BUG-2164: legacy-host rejected-role bitmask from None
 static int g_lan_first;    // the first game on the network listed (pages of three, BUG-0183)
 static int g_rec_first;    // BUG-0867: the first recent server listed (pages of three)
 static bool g_host_pw_show, g_join_pw_show; // BUG-0867: password mask toggle on Host / Join steps
@@ -628,6 +631,17 @@ void vote_changed()
         return;
     g_lb_seen = mouse::clicks(); // the previous frame may already have received a click
     g_locked_click.on_vote_changed([](void* w) { return vote_button((Win)w); });
+}
+
+void set_civ_role_reclaim(uint8_t reclaim_role, uint8_t rejected_from_none_mask)
+{
+    const uint8_t rr = reclaim_role < 4 ? reclaim_role : (uint8_t)0;
+    const uint8_t rm = (uint8_t)(rejected_from_none_mask & 0x0Eu);
+    if (g_civ_reclaim_role != rr || g_civ_rejected_mask != rm) {
+        g_civ_reclaim_role = rr;
+        g_civ_rejected_mask = rm;
+        g_dirty = true;
+    }
 }
 
 static int input_lock()
@@ -1730,10 +1744,13 @@ static void build_dialog()
     g_named["creationline"] = D.creation;
     D.creation_prev = add_button(L, "cprev", {570, 430, 640, 460}, "<", [] {
         bool civ_rivals_on = A.mode && A.mode() == modes::kCiv && rivals::stage_is_rivals(rivals::Stage::Civ);
-        if (A.mode && A.mode() == 0x1654C04 && A.civ_role_cycle && !g_row_creation && !civ_rivals_on)
-            A.civ_role_cycle(-1);
-        else if (A.creation_cycle)
+        if (A.mode && A.mode() == 0x1654C04 && A.civ_role_cycle && !g_row_creation && !civ_rivals_on) {
+            const uint8_t cur = A.civ_role ? (uint8_t)(A.civ_role() & 3) : (uint8_t)0;
+            const bool cd = A.civ_role_cooldown && A.civ_role_cooldown() > 0;
+            A.civ_role_cycle(role_logic::ui_role_cycle_delta(cur, -1, g_civ_reclaim_role, cd, g_civ_rejected_mask));
+        } else if (A.creation_cycle) {
             A.creation_cycle(-1);
+        }
         g_dirty = true;
     });
     D.jump_btn = add_button(L, "jump", {400, 430, 560, 460}, "", [] {
@@ -1754,10 +1771,13 @@ static void build_dialog()
     });
     D.creation_next = add_button(L, "cnext", {650, 430, 720, 460}, ">", [] {
         bool civ_rivals_on = A.mode && A.mode() == modes::kCiv && rivals::stage_is_rivals(rivals::Stage::Civ);
-        if (A.mode && A.mode() == 0x1654C04 && A.civ_role_cycle && !g_row_creation && !civ_rivals_on)
-            A.civ_role_cycle(1);
-        else if (A.creation_cycle)
+        if (A.mode && A.mode() == 0x1654C04 && A.civ_role_cycle && !g_row_creation && !civ_rivals_on) {
+            const uint8_t cur = A.civ_role ? (uint8_t)(A.civ_role() & 3) : (uint8_t)0;
+            const bool cd = A.civ_role_cooldown && A.civ_role_cooldown() > 0;
+            A.civ_role_cycle(role_logic::ui_role_cycle_delta(cur, 1, g_civ_reclaim_role, cd, g_civ_rejected_mask));
+        } else if (A.creation_cycle) {
             A.creation_cycle(1);
+        }
         g_dirty = true;
     });
     // BUG-1403: Civ, a guest playing the host's species: "My creature: ... < >" one line up (the chat's 4th line),
@@ -2497,14 +2517,14 @@ static void refresh_lobby()
                 : T("Select your units to give them to a partner");
     }
     bool roles = giving && gn == 0 && A.civ_role && A.mode && A.mode() == 0x1654C04 && !civ_rivals_on; // Civ Together only
+    int cur_civ_role = roles ? (A.civ_role() & 3) : 0;
     int role_cd = (roles && A.civ_role_cooldown) ? A.civ_role_cooldown() : 0;
     if (roles) {
-        int r = A.civ_role();
         const char* rn[4] = {T("none (governor role - pick)"),
                              T("military (stronger vehicles)"),
                              T("economic (trade earns more)"),
                              T("religious (faster conversion)")};
-        cl = std::string(T("My role: ")) + rn[r & 3];
+        cl = std::string(T("My role: ")) + rn[cur_civ_role];
         if (role_cd > 0)
             cl += std::string(" (") + std::to_string(role_cd) + T(" s)");
     }
@@ -2593,7 +2613,9 @@ static void refresh_lobby()
     g_row_creation = !cl.empty() && !giving && !roles && ck != 2 && cown > 0; // BUG-1289: the arrows pick a creature
     std::string clock_why = A.creation_locked_reason ? A.creation_locked_reason() : "";
     bool creation_locked = !clock_why.empty();
-    bool arrows_enabled = roles ? (role_cd <= 0) : (g_row_creation ? !creation_locked : true);
+    bool arrows_enabled = roles
+                              ? role_logic::ui_role_arrows_enabled((uint8_t)cur_civ_role, role_cd, g_civ_reclaim_role)
+                              : (g_row_creation ? !creation_locked : true);
     show(D.creation_prev, can);
     show(D.creation_next, can);
     enable(D.creation_prev, arrows_enabled);
@@ -3915,7 +3937,8 @@ static std::string tooltip_for(const std::string& name)
                 return why;
         } else if (!g_row_creation && A.mode && A.mode() == modes::kCiv && A.civ_role_cooldown) {
             int rcd = A.civ_role_cooldown();
-            if (rcd > 0) {
+            uint8_t cur_r = A.civ_role ? (uint8_t)(A.civ_role() & 3) : (uint8_t)0;
+            if (rcd > 0 && !role_logic::ui_role_arrows_enabled(cur_r, rcd, g_civ_reclaim_role)) {
                 char tb[128];
                 snprintf(tb, sizeof tb,
                          T("Governor role change on cooldown (%d s remaining)"),

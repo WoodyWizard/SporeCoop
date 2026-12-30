@@ -320,9 +320,11 @@ class ClientRoleSync {
         pending_at_ = 0.0;
         prev_cd_ = {};
         host_cd_known_ = false;
+        rejected_from_none_mask_ = 0;
     }
 
     bool host_cooldown_known() const { return host_cd_known_; }
+    uint8_t rejected_from_none_mask() const { return rejected_from_none_mask_; }
 
     int effective_cooldown_left(const RoleTracker& tracker, uint8_t me, bool is_client, double now) const
     {
@@ -359,6 +361,7 @@ class ClientRoleSync {
                                          uint16_t host_ack, bool has_acks, bool has_tail, const LobbyRoleTail& tail,
                                          double now, uint8_t& out_role)
     {
+        const uint8_t attempted = pending_ ? pending_role_ : (uint8_t)0;
         const auto out = on_host_lobby(host_role, host_ack, has_acks, now, out_role);
         if (out == ClientSyncOutcome::KeepPending) {
             tracker.set_role_raw(me, out_role);
@@ -366,11 +369,20 @@ class ClientRoleSync {
         }
         host_cd_known_ = has_tail;
         if (has_tail) {
+            rejected_from_none_mask_ = 0;
             tracker.sync_from_host(me, pkey, out_role, tail, now);
         } else {
             tracker.set_role_raw(me, out_role);
-            if (out == ClientSyncOutcome::Rejected)
+            if (out == ClientSyncOutcome::Rejected) {
                 tracker.restore_cooldown(me, prev_cd_);
+                if (out_role == 0 && attempted >= 1 && attempted <= 3) {
+                    rejected_from_none_mask_ |= (uint8_t)(1u << attempted);
+                    if ((rejected_from_none_mask_ & 0x0Eu) == 0x0Eu)
+                        rejected_from_none_mask_ = 0;
+                }
+            }
+            if (out_role != 0)
+                rejected_from_none_mask_ = 0;
         }
         return out;
     }
@@ -439,6 +451,36 @@ class ClientRoleSync {
     double pending_at_ = 0.0;
     RoleCooldownRecord prev_cd_{};
     bool host_cd_known_ = false;
+    uint8_t rejected_from_none_mask_ = 0;
 };
+
+// BUG-2164: F9 role arrow enablement and stepping so a returning Economic (or Military/Religious) governor
+// can reclaim their verified pre-disconnect role during cooldown without getting trapped at None.
+inline bool ui_role_arrows_enabled(uint8_t cur_role, int cooldown_left, uint8_t reclaim_role)
+{
+    return cooldown_left <= 0 || (cur_role == 0 && reclaim_role > 0 && reclaim_role < 4);
+}
+
+inline int ui_role_cycle_delta(uint8_t cur_role, int dir, uint8_t reclaim_role, bool cooldown_active,
+                               uint8_t rejected_from_none_mask = 0)
+{
+    const int step = (dir < 0) ? -1 : 1;
+    if (cur_role == 0) {
+        if (cooldown_active && reclaim_role > 0 && reclaim_role < 4)
+            return (int)reclaim_role;
+        // Legacy host fallback (no reclaim_role metadata): skip roles already rejected from None.
+        if (rejected_from_none_mask != 0) {
+            int cand = (step + 4) % 4;
+            for (int i = 0; i < 3; i++) {
+                if (cand >= 1 && cand <= 3 && ((rejected_from_none_mask & (uint8_t)(1u << cand)) == 0))
+                    return cand;
+                cand = (cand + step + 4) % 4;
+                if (cand == 0)
+                    cand = (cand + step + 4) % 4;
+            }
+        }
+    }
+    return step;
+}
 
 } // namespace role_logic

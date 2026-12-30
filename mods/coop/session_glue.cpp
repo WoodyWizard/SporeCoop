@@ -920,6 +920,7 @@ SESSION_STATE(
         g_lobby.clear_roles();
         g_role_tracker.reset();
         g_role_client_sync.reset();
+        coop_ui::set_civ_role_reclaim(0, 0);
     },
     []() -> size_t {
         size_t n = g_role_tracker.total_held() + (g_role_client_sync.is_pending() ? 1u : 0u);
@@ -1270,6 +1271,7 @@ static void handle_connected()
     pfind::on_connected(); // F2: the colour this player picked goes to the host
     g_role_client_sync.reset();
     g_role_tracker.on_join(g_sess.my_id(), g_sess.player_key(g_sess.my_id()));
+    coop_ui::set_civ_role_reclaim(0, 0);
     feed_kind(i18n::tr("Connected to host"), "join");
     coop_ui::session_event(true, ""); // BUG-0104: "Connecting to ..." ends here
 }
@@ -2032,6 +2034,8 @@ static void handle_lobby_message(net::Reader& r)
     auto out = g_role_client_sync.apply_lobby_update(g_role_tracker, me, g_sess.player_key(me), host_my_role,
                                                      host_my_ack, has_acks, has_role_tail, my_tail, now, resolved);
     g_lobby.set_role(me, resolved);
+    if (out != role_logic::ClientSyncOutcome::KeepPending)
+        coop_ui::set_civ_role_reclaim(g_role_tracker.reclaim_role_of(me), g_role_client_sync.rejected_from_none_mask());
     if (out == role_logic::ClientSyncOutcome::Rejected) {
         feed(i18n::tr("Host rejected governor role change (cooldown or stage rule)"));
     } else if (out == role_logic::ClientSyncOutcome::Confirmed && !has_acks) {
@@ -2255,6 +2259,7 @@ void reset_lobby()
     g_lobby.reset(g_role_fix); // a new session starts with no roles when g_role_fix is on (BUG-0064, BUG-1997)
     g_role_tracker.reset();
     g_role_client_sync.reset();
+    coop_ui::set_civ_role_reclaim(0, 0);
     g_chat.reset();
 }
 
