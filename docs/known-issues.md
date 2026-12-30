@@ -867,3 +867,10 @@ action. The sender spends charges on the replacement. See
 On one unchanged connection deliver sprint at 150 ms after standing at 200 ms.
 The host keeps the newer pose yet issues the older sprint change to the pack.
 See [BUG-2213](tickets/BUG-2213-out-of-order-guest-poses-change-pack-stance-and.md) for evidence and controls.
+
+## The stage compatibility table omits active world state and voting messages (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2224"></a>
+
+Change just the advertised npc major revision in a compatibility fixture. WSTATE is active in Cell, Space and
+Civ, but only Civ detects the disagreement among these three.
+See [BUG-2224](tickets/BUG-2224-the-stage-compatibility-table-omits-active-world.md) for evidence and controls.
