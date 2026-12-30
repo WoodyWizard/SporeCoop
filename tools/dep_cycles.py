@@ -431,6 +431,13 @@ def run_self_test(nm_path):
     f_unknown = check_forbidden_edges(units, edges, ['missing.cpp:a.cpp'])
     assert len(f_unknown) == 1 and f_unknown[0][1] == 'unknown_unit'
 
+    # net/ isolation check: clean net/ has 0 out-edges; a net/ -> game edge is caught
+    net_units = ['net/session.cpp', 'net/udp.cpp', 'game.cpp']
+    net_clean = analyze_graph(net_units, {('net/session.cpp', 'net/udp.cpp'): {'_u'}, ('game.cpp', 'net/session.cpp'): {'_s'}})
+    assert net_clean['net_out_edges'] == [], net_clean['net_out_edges']
+    net_dirty = analyze_graph(net_units, {('net/session.cpp', 'game.cpp'): {'_g'}})
+    assert net_dirty['net_out_edges'] == [('net/session.cpp', 'game.cpp')], net_dirty['net_out_edges']
+
     # TSV serialization round-trip
     with tempfile.TemporaryDirectory(prefix='dep_cycles_selftest_') as td:
         tsv_path = Path(td) / 'edges.tsv'
@@ -503,6 +510,7 @@ def main():
     ap.add_argument('--tsv', default=None, help='Write (caller, callee, symbols) TSV to this path')
     ap.add_argument('--edge', action='append', default=[], help='Inspect exact symbols on SRC:DST (repeatable)')
     ap.add_argument('--forbid', action='append', default=[], help='Fail if directed edge SRC:DST exists (repeatable)')
+    ap.add_argument('--forbid-net-out', action='store_true', help='Fail if any net/ object depends on a non-net/ object')
     ap.add_argument('--demangle', action='store_true', help='Demangle symbols in --edge/--forbid/--tsv output')
     ap.add_argument('--includes', action='store_true', help='Also report header fan-in from compiler .d files')
     ap.add_argument('--json', action='store_true', help='Emit summary metrics as JSON')
@@ -556,6 +564,7 @@ def main():
         except ValueError as exc:
             print(f'ERROR: {exc}', file=sys.stderr)
             return 2
+    net_out_failed = bool(args.forbid_net_out and full['net_out_edges'])
 
     if args.json:
         payload = {
@@ -583,9 +592,10 @@ def main():
                 {'spec': spec, 'reason': reason, 'detail': detail}
                 for spec, reason, detail in failures
             ],
+            'net_out_failed': net_out_failed,
         }
         print(json.dumps(payload, indent=2))
-        return 1 if failures else 0
+        return 1 if (failures or net_out_failed) else 0
 
     print(
         f"dep_cycles: objects={full['objects']} edges={full['edges']} symbols={full['symbol_refs']} "
@@ -653,8 +663,15 @@ def main():
                     d = dem_map.get(s, s)
                     line = f'  [{t}] {s} | {d}' if d != s else f'  [{t}] {s}'
                     print(line, file=sys.stderr)
-        if failures:
-            return 1
+    if args.forbid_net_out:
+        if net_out_failed:
+            print(f"FAIL forbid-net-out: {len(full['net_out_edges'])} edge(s) out of net/: {full['net_out_edges']}",
+                  file=sys.stderr)
+        else:
+            print('PASS forbid-net-out: net/ has 0 outgoing edges')
+
+    if failures or net_out_failed:
+        return 1
 
     return 0
 

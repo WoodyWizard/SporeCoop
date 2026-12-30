@@ -300,11 +300,18 @@ unit-tools:
 	python3 tools/tests/i18n_audit_check.py --verify
 	python3 tools/refactor_oracle.py --verify
 	python3 tools/refactor_oracle.py --self-test
+	python3 tools/dep_cycles.py --self-test
 
 # B5 (BUG-1123): crash_triage.py symbolises coop.dll / sporekit.dll frames with the debug symbols of the
 # report's version (symbols_pack.sh of the local build, a fake gh for the download; no network)
 unit-symbols: $(B)/coop.dll $(B)/sporekit.dll $(B)/steam_api.dll
 	python3 tools/tests/triage_symbols_check.py $(B) $(LLVM_MINGW)
+	python3 tools/dep_cycles.py --obj-dir $(B)/obj/mods/coop --nm $(LLVM_MINGW)/bin/llvm-nm \
+		--forbid-net-out \
+		--forbid store.cpp:world.cpp \
+		--forbid creations.cpp:species_line.cpp \
+		--forbid space_map.cpp:spacecoop.cpp \
+		--forbid adventure.cpp:mirror_fx.cpp
 
 # the same unit tests under AddressSanitizer: a freed object used later fails here (BUG-0029)
 # Positive and --nofix shards halt on UB via UBSAN_OPTIONS=halt_on_error=1; --old-dbbf intentionally
