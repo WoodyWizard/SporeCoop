@@ -3206,6 +3206,58 @@ int main()
     }
     test_bug2146_civ_newcomer_funding();
     test_bug2148_civ_planner_close_order();
+    // BUG-2243: Together-mode SharedSpendPool ignores external wealth gains and caps sell credit
+    {
+        // 1. External income (+57000) before failed build (CMD before MSG_RES_ADD -1600): full 1600 refunded
+        civlogic::SharedSpendPool p;
+        p.note_external_drop(-57000.0);
+        CHECK(std::fabs(p.pool) < 0.01);
+        p.note_settled(0.0, 0.0, 1600.0);
+        CHECK(std::fabs(p.take_refund(1600.0)) < 0.01);
+        p.note_external_drop(1600.0);
+        CHECK(std::fabs(p.take_refund(1600.0) - 1600.0) < 0.01);
+        CHECK(std::fabs(p.pool) < 0.01);
+
+        // 2. Fake refund with zero guest spend still pays 0
+        civlogic::SharedSpendPool fake;
+        CHECK(std::fabs(fake.take_refund(1600.0)) < 0.01);
+
+        // 3. Pure building sell (built=0, failed=0, sell=800) creates zero phantom credit in either order
+        civlogic::SharedSpendPool psell;
+        psell.note_external_drop(-800.0);
+        psell.note_settled(0.0, 800.0, 0.0);
+        CHECK(std::fabs(psell.pool) < 0.01);
+        CHECK(std::fabs(psell.take_refund(800.0)) < 0.01);
+
+        // 4. Sell 800 + Build 1600 (fails), net MSG_RES_ADD -800: exact 1600 refunded in both orders
+        civlogic::SharedSpendPool sb1;
+        sb1.note_external_drop(800.0);
+        sb1.note_settled(0.0, 800.0, 1600.0);
+        CHECK(std::fabs(sb1.take_refund(1600.0) - 1600.0) < 0.01);
+        CHECK(std::fabs(sb1.pool) < 0.01);
+
+        civlogic::SharedSpendPool sb2;
+        sb2.note_settled(0.0, 800.0, 1600.0);
+        CHECK(std::fabs(sb2.take_refund(1600.0) - 800.0) < 0.01);
+        sb2.note_external_drop(800.0);
+        CHECK(std::fabs(sb2.take_refund(800.0) - 800.0) < 0.01);
+        CHECK(std::fabs(sb2.pool) < 0.01);
+
+        // 5. Sell 800 + Build 400 (fails), net MSG_RES_ADD +400: exact 400 refunded
+        civlogic::SharedSpendPool sb3;
+        sb3.note_external_drop(-400.0);
+        sb3.note_settled(0.0, 800.0, 400.0);
+        CHECK(std::fabs(sb3.take_refund(400.0) - 400.0) < 0.01);
+        CHECK(std::fabs(sb3.pool) < 0.01);
+
+        // 6. Build 1600 (succeeds) + Build 1600 (fails), CMD before MSG_RES_ADD -3200: exact 1600 refunded
+        civlogic::SharedSpendPool mix;
+        mix.note_settled(1600.0, 0.0, 1600.0);
+        CHECK(std::fabs(mix.take_refund(1600.0)) < 0.01);
+        mix.note_external_drop(3200.0);
+        CHECK(std::fabs(mix.take_refund(1600.0) - 1600.0) < 0.01);
+        CHECK(std::fabs(mix.pool) < 0.01);
+    }
     printf(g_fail ? "civ_tests: %d FAILED\n" : "civ_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

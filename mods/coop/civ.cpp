@@ -5475,14 +5475,14 @@ struct PendingSharedRefund {
 };
 static bool g_shared_w_init = false;
 static double g_shared_w_last = 0.0;
-static double g_shared_spend_pool = 0.0;
+static civlogic::SharedSpendPool g_shared_spend_pool;
 static std::vector<PendingSharedRefund> g_shared_pending_refunds;
 LIFECYCLE_STATE(
     "civ.shared_refund_pool", lifecycle::kSession | lifecycle::kWorld, nullptr,
     [] {
         g_shared_w_init = false;
         g_shared_w_last = 0.0;
-        g_shared_spend_pool = 0.0;
+        g_shared_spend_pool.reset();
         g_shared_pending_refunds.clear();
     },
     []() -> size_t { return g_shared_pending_refunds.size(); });
@@ -5539,20 +5539,21 @@ void sync_shared_spend_pool(double now)
         g_shared_w_last = cur;
         return;
     }
-    // Any change to playerCiv mWealth outside h_AddMoney / h_SpendMoney / host refund comes from shared.cpp MSG_RES_ADD.
+    // Any drop in playerCiv mWealth outside h_AddMoney / h_SpendMoney / host refund comes from guest MSG_RES_ADD spending.
+    // BUG-2243: ignore external wealth increases (shared income / coop.res add) so they never drive the pool negative.
     double ext_drop = g_shared_w_last - cur;
     g_shared_w_last = cur;
-    if (std::isfinite(ext_drop) && std::fabs(ext_drop) > 0.5)
-        g_shared_spend_pool = std::clamp(g_shared_spend_pool + ext_drop, -100000.0, 100000.0);
+    g_shared_spend_pool.note_external_drop(ext_drop);
     for (auto it = g_shared_pending_refunds.begin(); it != g_shared_pending_refunds.end();) {
         if (now > it->expires_at || !(it->amount > 0.5)) {
             it = g_shared_pending_refunds.erase(it);
             continue;
         }
-        if (!(g_shared_spend_pool > 0.5) || !o_AddMoney)
+        if (!o_AddMoney)
             break;
-        double pay = std::min(it->amount, g_shared_spend_pool);
-        g_shared_spend_pool -= pay;
+        double pay = g_shared_spend_pool.take_refund(it->amount);
+        if (!(pay > 0.5))
+            break;
         it->amount -= pay;
         o_AddMoney(pc, (float)pay, 0);
         g_shared_w_last = (double)F<float>(pc, kCivWealth);
@@ -5566,7 +5567,7 @@ void sync_shared_spend_pool(double now)
     }
 }
 
-void together_note_build_settled(uint8_t from, float built_cost, float sell_refund)
+void together_note_build_settled(uint8_t from, float built_cost, float sell_refund, float failed_want = 0.0f)
 {
     if (!C.sess || from == C.sess->my_id() || civ_rivals::active())
         return;
@@ -5578,7 +5579,7 @@ void together_note_build_settled(uint8_t from, float built_cost, float sell_refu
     }
     double now = H ? H->time_seconds() : 0.0;
     sync_shared_spend_pool(now);
-    g_shared_spend_pool = std::clamp(g_shared_spend_pool + sell - built, -100000.0, 100000.0);
+    g_shared_spend_pool.note_settled(built, sell, (double)failed_want);
     sync_shared_spend_pool(now);
 }
 
@@ -5609,13 +5610,14 @@ void together_request_build_refund(uint8_t from, float paid, const char* why)
     sync_shared_spend_pool(now);
     void* pc = player_civ();
     double paid_now = 0.0;
-    if (pc && o_AddMoney && g_shared_spend_pool > 0.5) {
-        paid_now = std::min((double)want, g_shared_spend_pool);
-        g_shared_spend_pool -= paid_now;
-        o_AddMoney(pc, (float)paid_now, 0);
-        note_shared_host_wealth();
-        g_n.build_refunds++;
-        g_build_refunded += (float)paid_now;
+    if (pc && o_AddMoney) {
+        paid_now = g_shared_spend_pool.take_refund((double)want);
+        if (paid_now > 0.5) {
+            o_AddMoney(pc, (float)paid_now, 0);
+            note_shared_host_wealth();
+            g_n.build_refunds++;
+            g_build_refunded += (float)paid_now;
+        }
     }
     double rem = (double)want - paid_now;
     if (rem > 0.5) {
@@ -5970,7 +5972,12 @@ static void host_apply_planner_sync(uint8_t from, void* city, const civ_rivals_l
             // Settle verified built cost and verified destroyed-sell value before issuing any failure refunds.
             float verified_built_cost =
                 applied_add_cost + (float)turrets_added_ok * civ_rivals_logic::kDefaultTurretCost;
-            together_note_build_settled(from, verified_built_cost, max_refund);
+            float total_failed_want = want_turret_refund > 0.5f ? want_turret_refund : 0.0f;
+            for (const auto& [price, why] : failed_bld_refunds) {
+                (void)why;
+                total_failed_want += civlogic::refund_amount(price, 100000.f);
+            }
+            together_note_build_settled(from, verified_built_cost, max_refund, total_failed_want);
             for (const auto& [price, why] : failed_bld_refunds)
                 together_request_build_refund(from, price, why.c_str());
             if (want_turret_refund > 0.5f)

@@ -1514,4 +1514,39 @@ struct HeldPlannerQueue {
         }
     }
 };
+
+// BUG-2243: Together-mode shared-money spend pool backing verified failed-build refunds (BUG-0807/BUG-1581).
+// Tracks host-observed external wealth drops (guest MSG_RES_ADD spending) minus verified built costs so
+// failed-build refunds never mint money, while external wealth increases (shared income / coop.res add)
+// never drive the pool negative below 0 and pure building sells never create phantom refund credit.
+struct SharedSpendPool {
+    static constexpr double kCap = 100000.0;
+    double pool = 0.0;
+
+    void reset() { pool = 0.0; }
+
+    void note_external_drop(double ext_drop)
+    {
+        if (std::isfinite(ext_drop) && ext_drop > 0.5)
+            pool = std::clamp(pool + ext_drop, -kCap, kCap);
+    }
+
+    void note_settled(double built_cost, double sell_refund, double failed_want = 0.0)
+    {
+        double built = (std::isfinite(built_cost) && built_cost > 0.0) ? built_cost : 0.0;
+        double sell = (std::isfinite(sell_refund) && sell_refund > 0.0) ? sell_refund : 0.0;
+        double failed = (std::isfinite(failed_want) && failed_want > 0.0) ? failed_want : 0.0;
+        double sell_credit = std::min(sell, built + failed);
+        pool = std::clamp(pool + sell_credit - built, -kCap, kCap);
+    }
+
+    double take_refund(double want)
+    {
+        if (!std::isfinite(want) || !(want > 0.5) || !(pool > 0.5))
+            return 0.0;
+        double pay = std::min(want, pool);
+        pool -= pay;
+        return pay;
+    }
+};
 } // namespace civlogic

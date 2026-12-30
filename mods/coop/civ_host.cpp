@@ -891,7 +891,7 @@ static void host_send_building_hp(size_t ci, void* city, double now)
     g_n.hp_tx++;
 }
 
-void together_note_build_settled(uint8_t from, float built_cost, float sell_refund);
+void together_note_build_settled(uint8_t from, float built_cost, float sell_refund, float failed_want = 0.0f);
 void together_request_build_refund(uint8_t from, float want, const char* why);
 void sync_shared_spend_pool(double now);
 
