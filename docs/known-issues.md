@@ -695,3 +695,10 @@ See [BUG-2186](tickets/BUG-2186-rivals-carries-influence-and-pending-draft-rewar
 Protect a bond, wait four seconds after a broadcast and admit another player. The existing protection can gain
 four seconds without a purchase.
 See [BUG-2187](tickets/BUG-2187-rivals-extends-active-npc-protection-whenever-an.md) for evidence and controls.
+
+## Rivals loads an old alliance breakup into a different saved campaign (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2190"></a>
+
+Start an alliance breakup, then switch within 60 seconds to another saved campaign where the same players are
+allies. The first campaign's countdown can start a war in the second.
+See [BUG-2190](tickets/BUG-2190-rivals-loads-an-old-alliance-breakup-into-a-diff.md) for evidence and controls.

@@ -2161,3 +2161,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2188](BUG-2188-a-replacement-guest-can-inherit-the-departed-rep.md) | open | desync | Creature | 2026-12-29 |  | A replacement guest can inherit the departed reporter exception on a delayed DNA goal |
 | [BUG-2186](BUG-2186-rivals-carries-influence-and-pending-draft-rewar.md) | open | bug | All | 2026-12-29 |  | Rivals carries Influence and pending draft rewards into an unrelated campaign |
 | [BUG-2187](BUG-2187-rivals-extends-active-npc-protection-whenever-an.md) | open | bug | All | 2026-12-29 |  | Rivals extends active NPC protection whenever another player joins |
+| [BUG-2190](BUG-2190-rivals-loads-an-old-alliance-breakup-into-a-diff.md) | open | bug | All | 2026-12-29 |  | Rivals loads an old alliance breakup into a different saved campaign |
