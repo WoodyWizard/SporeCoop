@@ -32,6 +32,13 @@
 #define GAME_PURE_HELPERS_ONLY
 #include "game.h"
 #undef GAME_PURE_HELPERS_ONLY
+#define FIELDS_PORTABLE_ONLY
+#include "fields.h"
+#undef FIELDS_PORTABLE_ONLY
+#define WOBJ_PORTABLE_ONLY
+#include "worldobj.h"
+#undef WOBJ_PORTABLE_ONLY
+#include <chrono>
 #include "i18n.h"
 #include "lifecycle.h"
 #include "lobby_state.h"
@@ -1755,9 +1762,184 @@ static void frame_probe()
     CHECK(!sk_inside_frame(&host));
 }
 
+static void fields_host_cache_expiry_bug2137()
+{
+    // BUG-2137: host field snapshot cache must prune expired serial-keyed values at a bounded cadence
+    // after all kinds while preserving full 32-bit serial matching and exact 4-second refresh semantics.
+    struct RunResult {
+        std::vector<uint8_t> wire_bytes;
+        size_t packets = 0;
+        size_t final_entries_p1 = 0;
+        size_t peak_entries_p1 = 0;
+        size_t prune_sweeps = 0;
+        size_t pruned_entries = 0;
+        double elapsed_ms = 0.0;
+    };
+
+    // Unpruned reference model (exact legacy wire behavior) to prove byte-for-byte wire equivalence.
+    auto run_ref = [](bool churn, int passes) -> RunResult {
+        std::map<uint8_t, fields::HostSentCache::PlayerMap> sent_by_player;
+        RunResult out;
+        const uint8_t guests[3] = {1, 2, 3};
+        for (int pass = 0; pass < passes; ++pass) {
+            const double now = 1.0 + fields::kSendEvery * pass;
+            const uint32_t base_serial = churn ? (uint32_t(pass) << 16) : 0u;
+            wobj::ScaleCensus census;
+            std::vector<uint32_t> serials(56);
+            for (int i = 0; i < 56; ++i) {
+                serials[i] = base_serial + uint32_t(i);
+                census.observe(uint16_t(serials[i]));
+            }
+            for (uint8_t pid : guests) {
+                auto& sent = sent_by_player[pid];
+                wobj::ScaleRows scales(fields::K_CIV_CITIZEN, fields::F_SCALE);
+                for (uint32_t ser : serials) {
+                    const float v = 1.0f;
+                    const uint64_t k = fields::sent_key(ser, fields::K_CIV_CITIZEN, fields::F_SCALE);
+                    auto it = sent.find(k);
+                    const bool need = it == sent.end() || now - it->second.t >= fields::kRefresh ||
+                                      fields_wire::differs(it->second.v, v, 0.02f * 0.5f);
+                    if (!need)
+                        continue;
+                    scales.append(ser, v, census);
+                    sent[k] = {v, now};
+                }
+                auto emit = [&](const fields_wire::Batch& rows) {
+                    if (rows.ids.empty())
+                        return;
+                    for (auto& w : fields_wire::encode(rows)) {
+                        out.packets++;
+                        out.wire_bytes.insert(out.wire_bytes.end(), w.data.begin(), w.data.end());
+                    }
+                };
+                emit(scales.normal);
+                emit(scales.collisions);
+            }
+        }
+        out.final_entries_p1 = sent_by_player[1].size();
+        return out;
+    };
+
+    auto run_prod = [](bool churn, int passes) -> RunResult {
+        fields::HostSentCache cache;
+        RunResult out;
+        const uint8_t guests[3] = {1, 2, 3};
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int pass = 0; pass < passes; ++pass) {
+            const double now = 1.0 + fields::kSendEvery * pass;
+            const uint32_t base_serial = churn ? (uint32_t(pass) << 16) : 0u;
+            wobj::ScaleCensus census;
+            std::vector<uint32_t> serials(56);
+            for (int i = 0; i < 56; ++i) {
+                serials[i] = base_serial + uint32_t(i);
+                census.observe(uint16_t(serials[i]));
+            }
+            for (uint8_t pid : guests) {
+                auto& sent = cache.by_player[pid];
+                wobj::ScaleRows scales(fields::K_CIV_CITIZEN, fields::F_SCALE);
+                for (uint32_t ser : serials) {
+                    const float v = 1.0f;
+                    if (!fields::HostSentCache::field_needs_send(sent, ser, fields::K_CIV_CITIZEN, fields::F_SCALE,
+                                                                 v, 0.02f, now))
+                        continue;
+                    scales.append(ser, v, census);
+                    fields::HostSentCache::record_field(sent, ser, fields::K_CIV_CITIZEN, fields::F_SCALE, v, now);
+                }
+                auto emit = [&](const fields_wire::Batch& rows) {
+                    if (rows.ids.empty())
+                        return;
+                    for (auto& w : fields_wire::encode(rows)) {
+                        out.packets++;
+                        out.wire_bytes.insert(out.wire_bytes.end(), w.data.begin(), w.data.end());
+                    }
+                };
+                emit(scales.normal);
+                emit(scales.collisions);
+            }
+            cache.finish_tick(now, [&](uint8_t pid) { return pid >= 1 && pid <= 3; });
+            const size_t n1 = cache.player_entries(1);
+            if (n1 > out.peak_entries_p1)
+                out.peak_entries_p1 = n1;
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        out.elapsed_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        out.final_entries_p1 = cache.player_entries(1);
+        out.prune_sweeps = cache.prune_sweeps;
+        out.pruned_entries = cache.pruned_entries;
+        return out;
+    };
+
+    // 1) Adjacent control: 56 stable objects over 600 passes (300 s), including 4-second periodic refreshes.
+    const auto stable_ref = run_ref(false, 600);
+    const auto stable_prod = run_prod(false, 600);
+    CHECK(stable_prod.wire_bytes == stable_ref.wire_bytes);
+    CHECK(stable_prod.packets == stable_ref.packets);
+    CHECK(stable_prod.final_entries_p1 == 56);
+    CHECK(stable_prod.peak_entries_p1 == 56);
+
+    // 2) Regression: 56 churning objects (high 16 serial bits increment every 0.5 s) over 600 passes.
+    //    Retained entries must plateau instead of growing to 56 * 600 = 33,600 per guest, while emitting
+    //    the exact same bytes as the unpruned reference.
+    const auto churn_ref = run_ref(true, 600);
+    const auto churn_prod = run_prod(true, 600);
+    CHECK(churn_ref.final_entries_p1 == 33600);
+    CHECK(churn_prod.wire_bytes == churn_ref.wire_bytes);
+    CHECK(churn_prod.packets == churn_ref.packets);
+    CHECK(churn_prod.final_entries_p1 <= 896);
+    CHECK(churn_prod.peak_entries_p1 <= 896);
+    CHECK(churn_prod.prune_sweeps >= 70 && churn_prod.prune_sweeps <= 80);
+    CHECK(churn_prod.pruned_entries > 0);
+    printf("  fields_host_cache_bug2137: stable(entries=%zu sweeps=%zu %.2fms) "
+           "churn(final=%zu peak=%zu sweeps=%zu pruned=%zu bytes=%zu %.2fms)\n",
+           stable_prod.final_entries_p1, stable_prod.prune_sweeps, stable_prod.elapsed_ms,
+           churn_prod.final_entries_p1, churn_prod.peak_entries_p1, churn_prod.prune_sweeps,
+           churn_prod.pruned_entries, churn_prod.wire_bytes.size(), churn_prod.elapsed_ms);
+
+    // 3) Full 32-bit serial distinction & exact 4.0 s refresh boundary (same low 16 bits, different high bits).
+    {
+        fields::HostSentCache c;
+        const uint32_t s1 = 0x00010005u, s2 = 0x00020005u;
+        auto& p1 = c.by_player[1];
+        CHECK(fields::HostSentCache::field_needs_send(p1, s1, fields::K_CIV_CITIZEN, fields::F_SCALE, 1.0f, 0.02f, 10.0));
+        fields::HostSentCache::record_field(p1, s1, fields::K_CIV_CITIZEN, fields::F_SCALE, 1.0f, 10.0);
+        // Same low bits (0x0005) with different high bits must still send independently.
+        CHECK(fields::HostSentCache::field_needs_send(p1, s2, fields::K_CIV_CITIZEN, fields::F_SCALE, 1.0f, 0.02f, 10.0));
+        fields::HostSentCache::record_field(p1, s2, fields::K_CIV_CITIZEN, fields::F_SCALE, 1.0f, 10.0);
+        c.finish_tick(10.0, [](uint8_t pid) { return pid == 1; });
+
+        // Just before 4.0 s: neither needs refresh, neither is pruned.
+        CHECK(!fields::HostSentCache::field_needs_send(p1, s1, fields::K_CIV_CITIZEN, fields::F_SCALE, 1.0f, 0.02f, 13.99));
+        CHECK(!fields::HostSentCache::field_needs_send(p1, s2, fields::K_CIV_CITIZEN, fields::F_SCALE, 1.0f, 0.02f, 13.99));
+        c.finish_tick(13.99, [](uint8_t pid) { return pid == 1; });
+        CHECK(c.player_entries(1) == 2);
+
+        // At exact 4.0 s boundary (14.0): refresh s1 only (s2 departed), then finish_tick prunes s2 and keeps s1.
+        CHECK(fields::HostSentCache::field_needs_send(p1, s1, fields::K_CIV_CITIZEN, fields::F_SCALE, 1.0f, 0.02f, 14.0));
+        fields::HostSentCache::record_field(p1, s1, fields::K_CIV_CITIZEN, fields::F_SCALE, 1.0f, 14.0);
+        c.finish_tick(14.0, [](uint8_t pid) { return pid == 1; });
+        CHECK(c.player_entries(1) == 1);
+        CHECK(!fields::HostSentCache::field_needs_send(p1, s1, fields::K_CIV_CITIZEN, fields::F_SCALE, 1.0f, 0.02f, 14.5));
+        CHECK(fields::HostSentCache::field_needs_send(p1, s2, fields::K_CIV_CITIZEN, fields::F_SCALE, 1.0f, 0.02f, 14.5));
+
+        // After another 4.0 s with no active objects, s1 also expires and player map cleans out completely.
+        c.finish_tick(18.0, [](uint8_t pid) { return pid == 1; });
+        CHECK(c.player_entries(1) == 0);
+        CHECK(c.by_player.empty());
+
+        // Departed player control & clear() reset.
+        fields::HostSentCache::record_field(c.by_player[2], s1, fields::K_NPC, fields::F_SCALE, 1.5f, 18.0);
+        fields::HostSentCache::record_field(c.by_player[3], s1, fields::K_NPC, fields::F_MAX_HP, 100.f, 18.0);
+        c.finish_tick(18.5, [](uint8_t pid) { return pid == 3; });
+        CHECK(c.player_entries(2) == 0 && c.player_entries(3) == 1);
+        c.clear();
+        CHECK(c.by_player.empty() && !c.has_pruned);
+    }
+}
+
 int main()
 {
     cinematic_reload();
+    fields_host_cache_expiry_bug2137();
     frame_probe();
     deferred_bodies();
     ornament_fade_rules();

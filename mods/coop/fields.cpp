@@ -29,31 +29,21 @@ void apply_scale(void* obj, float v) { game::set_object_scale(obj, v); }
 // 2 %: the detector's tolerance is 12 %; the game's own scales of one species differ by 10-40 %
 const Field kScale{F_SCALE, "scale", read_scale, apply_scale, 0.02f};
 
-constexpr double kSendEvery = 0.5;   // host: deltas
-constexpr double kRefresh = 4.0;     // host: every value again (an unreliable packet lost, a new mirror)
-constexpr double kApplyEvery = 0.25; // guest: mirrors checked against the wanted values
-constexpr double kForget = 12.0;     // guest: a value the host stopped sending (its object is gone)
-
 static std::vector<Kind> g_kinds;
 static ResolveSlot g_world_slots[256]{};
 static std::map<uint8_t, Stats> g_stats;
 
-struct Sent {
-    float v;
-    double t;
-};
 // Host deltas are independent even when two serials share the same low bits.
-static std::map<uint8_t, std::map<uint64_t, Sent>> g_sent;
+static HostSentCache g_sent;
 // BUG-0422: the values last sent to a departed guest: a newcomer under its id got only the ones that changed since
 // BUG-1044: g_stats is keyed by kind id, not player id: a leave of player N erased kind N's statistics (1 = npc, 2 = tribe
 // member, ...) and counted them as state of player N. Only g_sent is per player. `coop.fix fields.player_state off`:
 // as 0.7.13
 static bool g_player_state_fix = true;
 COOP_FIX("fields.player_state", "BUG-1044", g_player_state_fix, "fields: a player's leave forgets only that player's sent values, not a kind's statistics");
-PLAYER_STATE("fields", [](uint8_t id) { g_sent.erase(id); if (!g_player_state_fix) g_stats.erase(id); },
+PLAYER_STATE("fields", [](uint8_t id) { g_sent.erase_player(id); if (!g_player_state_fix) g_stats.erase(id); },
              [](uint8_t id) -> size_t {
-                 auto it = g_sent.find(id);
-                 return (it == g_sent.end() ? 0 : it->second.size()) + (g_player_state_fix ? 0 : g_stats.count(id));
+                 return g_sent.player_entries(id) + (g_player_state_fix ? 0 : g_stats.count(id));
              });
 static double g_sent_at = 0;
 
@@ -160,7 +150,9 @@ static void host_tick(double now)
         for (auto& p : C.sess->players()) {
             if (p.id == 0 || (C.in_place && !C.in_place(p.id)))
                 continue;
-            auto& sent = g_sent[p.id];
+            if (acc.objs.empty())
+                continue;
+            auto& sent = g_sent.by_player[p.id];
             fields_wire::Batch b;
             std::optional<wobj::ScaleRows> scales;
             if (g_world_slots[k.id])
@@ -169,15 +161,9 @@ static void host_tick(double now)
             for (int i = 0; i < k.nfields; i++)
                 b.fids.push_back(k.fields[i].id);
             for (auto& o : acc.objs) {
-                auto sent_key = [&](int i) {
-                    return (uint64_t(o.id) << 32) | key(k.id, k.fields[i].id, 0);
-                };
                 bool any = false;
-                for (int i = 0; i < k.nfields && !any; i++) {
-                    auto it = sent.find(sent_key(i));
-                    any = it == sent.end() || now - it->second.t >= kRefresh ||
-                          fields_wire::differs(it->second.v, o.v[i], k.fields[i].tol * 0.5f);
-                }
+                for (int i = 0; i < k.nfields && !any; i++)
+                    any = HostSentCache::field_needs_send(sent, o.id, k.id, k.fields[i].id, o.v[i], k.fields[i].tol, now);
                 if (!any)
                     continue;
                 if (scales)
@@ -187,7 +173,7 @@ static void host_tick(double now)
                     b.vals.insert(b.vals.end(), o.v.begin(), o.v.end());
                 }
                 for (int i = 0; i < k.nfields; i++)
-                    sent[sent_key(i)] = {o.v[i], now};
+                    HostSentCache::record_field(sent, o.id, k.id, k.fields[i].id, o.v[i], now);
             }
             auto send = [&](const fields_wire::Batch& rows) {
                 if (rows.ids.empty())
@@ -203,12 +189,12 @@ static void host_tick(double now)
                 send(b);
         }
     }
-    for (auto it = g_sent.begin(); it != g_sent.end();) { // guests that left
-        bool present = false;
+    g_sent.finish_tick(now, [&](uint8_t pid) {
         for (auto& p : C.sess->players())
-            present |= p.id == it->first;
-        it = present ? std::next(it) : g_sent.erase(it);
-    }
+            if (p.id == pid)
+                return true;
+        return false;
+    });
 }
 
 // Re-resolve both sides after the frame. Engine setters can themselves unbind a mirror.
