@@ -1,17 +1,17 @@
 ---
 id: BUG-2174
 title: Lab reports success when a worker exits with tests left unreported
-status: open
+status: fixed
 kind: test
 stage: Tools
 reported: 2026-12-29
 source: Isolated lab runner audit
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in:
-branch:
-commits:
-tests:
+fixed_in: unreleased
+branch: fix/coop-815-integration
+commits: f34023af
+tests: tools/tests/lab_selftest.py
 signature:
 docs:
 related: BUG-1177, BUG-0073
@@ -24,10 +24,12 @@ Select three parallel cases on one lane. If opening the second test log fails, t
 In `tools/lab.py`, `cmd_run.take()` removes a case before `worker()` calls `gated()`. `run_one()` opens the log at line 726. An uncaught exception bypasses `report()`. `Thread.join()` waits for termination without forwarding the error. The final verdict checks `all(r["ok"] for r in results)` and derives its denominator from the rows received.
 
 ## Fix
-Open. Record exceptions against the current test and lane, propagate worker errors after cleanup and fail the run if any selected case remains unaccounted for. Track intentional early stops from the repeat policy separately.
+Updated `tools/lab.py` `cmd_run()` to catch and record uncaught worker and exclusive-loop exceptions (`record_worker_error`), emit a `FAIL` row for the affected test, track every expected selected test instance (including `#N` repeat suffixes) against `results` and intentional `dropped_repeats`, synthesize `FAIL` rows for any unaccounted tests, record `expected`, `dropped_repeats`, `unaccounted`, and `worker_errors` in `results.json` and `summary.md`, fail nonzero on any worker error or unaccounted test, and always release lane flocks via `release_lanes()` in `finally`.
 
 ## Verification
-Isolated `lab_scheduler.py` probe on c4c41e0d. Exercise the real argument parser, worker loop, log open and summary writers with simulated tests, gates and lane operations. Make `second.log` a directory in a temporary run to force `IsADirectoryError`. The first case alone appears in the successful JSON. Three passing controls return 0 with 3/3. Returning a normal failure for the second case returns 1 with 2/3. No game or subprocess ran. The injected filesystem error tests exception handling, not the frequency of real disk failures.
+- Pre-fix FAIL (`c9e49a0e`, `tools/tests/lab_selftest.py --case worker_accounting_case`): injecting `IsADirectoryError` on `second.log` returned `rc=0`, `ok=True`, only `[('first', True)]`, and left lane 10's lock held after exit.
+- Post-fix PASS (`f34023af`, `make unit-lab unit-verdict`): the same fault returns `rc=1`, `ok=False`, identifies `first=ok`, `second=failed`, `third=unrun`, and frees lane 10's lock; all-green control passes `3/3` with lock freed; early `--repeat` stop cleanly records `dropped_repeats=['alt#3', 'alt#4', 'alt#5']` with `unaccounted=[]`.
 
 ## History
 - 2026-12-29: Opened during the isolated review of c4c41e0d.
+- 2026-12-30: Fixed in f34023af on fix/coop-815-integration; verified with `make unit-lab unit-verdict`.

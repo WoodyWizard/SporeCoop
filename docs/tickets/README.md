@@ -2145,9 +2145,9 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2171](BUG-2171-expired-revive-cooldowns-accumulate-for-departed.md) | open | bug | Creature | 2026-12-29 |  | Expired revive cooldowns accumulate for departed guests until the world or host session changes |
 | [BUG-2172](BUG-2172-two-unchanged-adventure-invitations-repeatedly-r.md) | open | bug | Adventure | 2026-12-29 |  | Two unchanged Adventure invitations repeatedly replace each other in the F9 lobby |
 | [BUG-2173](BUG-2173-tribe-rivals-can-assign-an-offline-village-twice.md) | open | bug | Tribe | 2026-12-29 |  | Tribe Rivals can assign an offline village twice after six automatic spawns |
-| [BUG-2174](BUG-2174-lab-reports-success-when-a-worker-exits-with-tes.md) | open | test | Tools | 2026-12-29 |  | Lab reports success when a worker exits with tests left unreported |
-| [BUG-2175](BUG-2175-lab-accepts-an-empty-lane-set-and-negative-count.md) | open | tooling | Tools | 2026-12-29 |  | Lab accepts an empty lane set and negative counts can exceed the configured cap |
-| [BUG-2176](BUG-2176-automatic-lab-lane-selection-can-include-the-own.md) | open | tooling | Tools | 2026-12-29 |  | Automatic lab lane selection can include the owner-reserved lane with valid options |
+| [BUG-2174](BUG-2174-lab-reports-success-when-a-worker-exits-with-tes.md) | fixed | test | Tools | 2026-12-29 | unreleased | Lab reports success when a worker exits with tests left unreported |
+| [BUG-2175](BUG-2175-lab-accepts-an-empty-lane-set-and-negative-count.md) | fixed | tooling | Tools | 2026-12-29 | unreleased | Lab accepts an empty lane set and negative counts can exceed the configured cap |
+| [BUG-2176](BUG-2176-automatic-lab-lane-selection-can-include-the-own.md) | fixed | tooling | Tools | 2026-12-29 | unreleased | Automatic lab lane selection can include the owner-reserved lane with valid options |
 | [BUG-2177](BUG-2177-space-armada-drops-a-delegated-wave-when-start-a.md) | open | bug | Space | 2026-12-29 |  | Space Armada drops a delegated wave when START and the matching state arrive before the game callback |
 | [BUG-2178](BUG-2178-an-elected-guest-run-leader-cannot-send-scenario.md) | open | desync | Adventure | 2026-12-29 |  | An elected guest Run Leader cannot send scenario NPC effects, sneak or sprint changes |
 | [BUG-2179](BUG-2179-setup-ignores-the-requested-offline-version-when.md) | open | bug | Tools | 2026-12-29 |  | Setup ignores the requested offline version when a newer local pack is present |
