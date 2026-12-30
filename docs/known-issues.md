@@ -920,3 +920,10 @@ See [BUG-2216](tickets/BUG-2216-a-throwing-lifecycle-state-reset-can-leave-every
 Put two on_player_leave functions in sibling namespaces of one file and register only the first. ratchet_lint
 accepts the missing second registration.
 See [BUG-2217](tickets/BUG-2217-lifecycle-lint-accepts-an-unregistered-handler-w.md) for reproduction details.
+
+## The session lifecycle log gate loses residual owners after the first line (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2218"></a>
+
+Emit a session residual warning with test.planted_leftover first and a second owner. The normal line parser
+misses the second owner, while a flattened warning triggers the gate.
+See [BUG-2218](tickets/BUG-2218-the-session-lifecycle-log-gate-loses-residual-ow.md) for reproduction details.
