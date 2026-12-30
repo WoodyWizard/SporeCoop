@@ -1034,3 +1034,10 @@ See [BUG-2236](tickets/BUG-2236-queued-f9-typing-moves-to-the-newly-focused-line
 The NPC hook can remove a recruited pack member inside receive dispatch before lifecycle::pump_game permits game
 work.
 See [BUG-2237](tickets/BUG-2237-guest-pack-cleanup-calls-the-game-during-player.md) for evidence and controls.
+
+## At the nation record limit Civ persists an owner marker without the matching claim (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2238"></a>
+
+At the 32-key Civ nation limit, a new guest can receive an owner marker even though the persisted claims omit
+that guest.
+See [BUG-2238](tickets/BUG-2238-at-the-nation-record-limit-civ-persists-an-owner.md) for evidence and controls.

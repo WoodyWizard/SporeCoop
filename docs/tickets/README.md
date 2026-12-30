@@ -2209,3 +2209,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2235](BUG-2235-two-queued-f9-fallback-clicks-can-execute-the-la.md) | open | bug | All | 2026-12-29 |  | Two queued F9 fallback clicks can execute the later button twice |
 | [BUG-2236](BUG-2236-queued-f9-typing-moves-to-the-newly-focused-line.md) | open | bug | All | 2026-12-29 |  | Queued F9 typing moves to the newly focused line when edit callbacks are delayed |
 | [BUG-2237](BUG-2237-guest-pack-cleanup-calls-the-game-during-player.md) | open | bug | Creature | 2026-12-29 |  | Guest pack cleanup calls the game during player event dispatch before the game phase |
+| [BUG-2238](BUG-2238-at-the-nation-record-limit-civ-persists-an-owner.md) | open | bug | Civ | 2026-12-29 |  | At the nation record limit Civ persists an owner marker without the matching claim |
