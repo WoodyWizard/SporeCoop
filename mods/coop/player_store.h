@@ -338,6 +338,7 @@ public:
         collect_depth_ = 0;
         protected_keys_.clear();
         pruned_keys_.clear();
+        collection_error_.clear();
     }
 
     // the file's text for world `w`. Anything but this format (another version, another world, a cut or changed
@@ -478,6 +479,17 @@ public:
     }
     bool was_pruned(const std::string& key) const { return pruned_keys_.count(key) != 0; }
 
+    // BUG-2233: allow a feature save callback to signal an unrecoverable collection error (for example
+    // a rejected oversized world record) so StoreHost aborts and rolls back the entire snapshot atomically.
+    void fail_collection(std::string reason)
+    {
+        if (collection_error_.empty())
+            collection_error_ = reason.empty() ? std::string("store collection failed") : std::move(reason);
+    }
+    void clear_collection_error() { collection_error_.clear(); }
+    bool collection_failed() const { return !collection_error_.empty(); }
+    const std::string& collection_error() const { return collection_error_; }
+
     // Record real session activity for an existing player without creating an empty player row.
     bool touch(const std::string& key, const std::string& name, int64_t now)
     {
@@ -575,16 +587,22 @@ public:
         auto r = wrecs.find(feature);
         return r == wrecs.end() ? nullptr : &r->second;
     }
-    bool put_world(const std::string& feature, uint16_t ver, std::vector<uint8_t> data)
+    PutStatus put_world_checked(const std::string& feature, uint16_t ver, std::vector<uint8_t> data)
     {
-        if (!feature_ok(feature) || data.size() > kMaxRecordBytes)
-            return false;
+        if (!feature_ok(feature))
+            return PutStatus::Invalid;
+        if (data.size() > kMaxRecordBytes)
+            return PutStatus::TooLarge;
         Record r{ver, std::move(data)};
         auto it = wrecs.find(feature);
         if (it != wrecs.end() && it->second == r)
-            return false;
+            return PutStatus::Unchanged;
         wrecs[feature] = std::move(r);
-        return true;
+        return PutStatus::Changed;
+    }
+    bool put_world(const std::string& feature, uint16_t ver, std::vector<uint8_t> data)
+    {
+        return put_world_checked(feature, ver, std::move(data)) == PutStatus::Changed;
     }
     bool erase_world(const std::string& feature) { return wrecs.erase(feature) != 0; }
 
@@ -682,6 +700,7 @@ private:
     uint32_t collect_depth_ = 0;
     std::set<std::string> protected_keys_;
     std::set<std::string> pruned_keys_;
+    std::string collection_error_;
 
     void prune()
     {
@@ -819,6 +838,7 @@ struct StoreHost {
         NotOpen,
         SkipEmpty,
         TooLarge,
+        CollectionFailed,
         Ready,
     };
     struct PendingWrite {
@@ -1051,7 +1071,14 @@ struct StoreHost {
         }
         record_slot_save(w, now);
         Store prev_snapshot = cur;
+        cur.clear_collection_error();
         collect_fn();
+        if (cur.collection_failed()) {
+            write_fails++;
+            last_error = cur.collection_error();
+            cur = std::move(prev_snapshot);
+            return false;
+        }
         if (!write_sync_fn()) {
             // Preserve the last snapshot on either an oversized encode (BUG-2123) or a disk failure.
             cur = std::move(prev_snapshot);
@@ -1065,6 +1092,11 @@ struct StoreHost {
         encoded.clear();
         if (!open || cur.world.empty() || !serial)
             return WritePrep::NotOpen;
+        if (cur.collection_failed()) {
+            write_fails++;
+            last_error = cur.collection_error();
+            return WritePrep::CollectionFailed;
+        }
         if (!force && !cur.records() && !file_exists)
             return WritePrep::SkipEmpty;
         cur.saved = unix_now;

@@ -3600,6 +3600,87 @@ static void test_activity_vs_collection_bug2170()
     }
 }
 
+// BUG-2233: put_world_checked distinguishes Changed, Unchanged, Invalid, and TooLarge,
+// and fail_collection aborts StoreHost::after_save atomically with full snapshot rollback.
+static void test_world_write_status_and_abort_bug2233()
+{
+    printf("world write status and collection abort (BUG-2233)\n");
+    using namespace pstore;
+
+    // 1. put_world_checked status discrimination
+    {
+        Store s;
+        s.reset("game0/wchk.spo");
+        CHECK(s.put_world_checked("BAD NAME", 1, {1}) == Store::PutStatus::Invalid);
+        CHECK(s.put_world_checked("creature.rivals", 2, std::vector<uint8_t>(kMaxRecordBytes + 1, 0xAA)) ==
+              Store::PutStatus::TooLarge);
+        CHECK(s.get_world("creature.rivals") == nullptr);
+        CHECK(s.put_world_checked("creature.rivals", 2, {1, 2, 3}) == Store::PutStatus::Changed);
+        CHECK(s.put_world_checked("creature.rivals", 2, {1, 2, 3}) == Store::PutStatus::Unchanged);
+        CHECK(s.put_world_checked("creature.rivals", 2, std::vector<uint8_t>(kMaxRecordBytes + 1, 0xBB)) ==
+              Store::PutStatus::TooLarge);
+        // Rejected write leaves prior valid world record intact.
+        CHECK(s.get_world("creature.rivals") && s.get_world("creature.rivals")->data == bytes({1, 2, 3}));
+    }
+
+    // 2. StoreHost::after_save aborts and rolls back earlier mutations + markers when collection fails.
+    {
+        const std::string slot = "game1/abort.spo";
+        const std::string old_k = stable_key(7, "t:old");
+        const std::string new_k = stable_key(7, "t:new");
+        std::string disk_text;
+        StoreHost h;
+        auto noop = [](auto&&...) {};
+        auto read_fn = [&](const std::string&, std::string& out) {
+            if (disk_text.empty())
+                return Got::Missing;
+            out = disk_text;
+            return Got::Text;
+        };
+        auto write_fn = [&]() {
+            std::string enc;
+            auto prep = h.prepare_write(false, !disk_text.empty(), 100, enc);
+            if (prep != StoreHost::WritePrep::Ready)
+                return false;
+            return h.write_sync(enc, [&](const std::string&, const std::string& data) {
+                disk_text = data;
+                h.writes++;
+                return true;
+            });
+        };
+
+        // Initial valid save with old_k record + world record + marker.
+        CHECK(h.after_save(
+            slot, "abort.spo", false, false, 10.0, true, read_fn, noop, noop, noop, noop, []() {},
+            [&]() {
+                CHECK(h.cur.put_world_checked("creature.rivals", 2, {7, 8}) == Store::PutStatus::Changed);
+                CHECK(h.cur.mark_owners("creature.rivals.owner", {{old_k, "Old"}}, 10));
+            },
+            write_fn));
+        const std::string baseline_disk = disk_text;
+        const uint32_t baseline_writes = h.writes;
+
+        // Second save: earlier feature mutates a marker/record, then a world write is TooLarge and fails collection.
+        CHECK(!h.after_save(
+            slot, "abort.spo", false, false, 20.0, true, read_fn, noop, noop, noop, noop, []() {},
+            [&]() {
+                h.cur.put(new_k, "New", "other", 1, {9}, 20);
+                auto st = h.cur.put_world_checked("creature.rivals", 2, std::vector<uint8_t>(kMaxRecordBytes + 1, 0xCC));
+                CHECK(st == Store::PutStatus::TooLarge);
+                h.cur.fail_collection("oversized creature.rivals");
+            },
+            write_fn));
+
+        CHECK(disk_text == baseline_disk);
+        CHECK(h.writes == baseline_writes && h.write_fails == 1);
+        CHECK(!h.cur.collection_failed()); // rolled back to clean previous snapshot
+        CHECK(h.cur.get(new_k, "other") == nullptr);
+        CHECK(h.cur.get(new_k, "creature.rivals.owner") == nullptr);
+        CHECK(h.cur.get(old_k, "creature.rivals.owner") != nullptr);
+        CHECK(h.cur.get_world("creature.rivals")->data == bytes({7, 8}));
+    }
+}
+
 int main()
 {
     test_unreadable();
@@ -3630,6 +3711,7 @@ int main()
     test_autosave_confirmed_completion_bug2144();
     test_share_save_freshness_final_retry_bug2169();
     test_activity_vs_collection_bug2170();
+    test_world_write_status_and_abort_bug2233();
     printf(g_fail ? "store_tests: %d FAILED\n" : "store_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

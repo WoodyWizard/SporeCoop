@@ -1,4 +1,5 @@
 // Creature Rivals runtime module (WP-R3 of 0.8.0, BUG-1547, docs/11-rivals.md 11.3.2, 11.4-11.9).
+#ifndef CREATURE_RIVALS_STORE_ONLY
 #include "creature_rivals.h"
 
 #include <windows.h>
@@ -140,6 +141,7 @@ static bool g_in_rel_hook = false;
 CALL_GUARD("creature_rivals.rel_hook", g_in_rel_hook);
 
 // ---------------- State ----------------
+#endif // CREATURE_RIVALS_STORE_ONLY
 struct PlayerNest {
     bool assigned = false;
     bool species_swapped = false;
@@ -165,6 +167,7 @@ struct PlayerNest {
     double last_spawn_at = -1e9;
 };
 
+#ifndef CREATURE_RIVALS_STORE_ONLY
 struct SavedRivalHerd {
     game::LiveRef herd;
     void* prev_profile = nullptr;
@@ -198,6 +201,7 @@ struct GuestProgress {
     std::vector<PartKey> parts;
 };
 
+#endif // CREATURE_RIVALS_STORE_ONLY
 struct SavedPlayerState {
     PlayerNest nest;
     std::map<uint32_t, SpeciesEntry> rels;
@@ -207,6 +211,7 @@ struct SavedPlayerState {
 
 static PlayerNest g_nests[rivals::kMaxPlayers];
 static PerPlayerSpeciesTables g_tables;
+#ifndef CREATURE_RIVALS_STORE_ONLY
 struct PendingGuestCharge {
     float cost = 0.0f;
     uint32_t seq = 0;
@@ -440,6 +445,7 @@ PLAYER_STATE(
     });
 
 // ---------------- Persistence (BUG-2015 / ERL-06: store.cpp "creature.rivals" v1/v2) ----------------
+#endif // CREATURE_RIVALS_STORE_ONLY
 static void store_load_if_opened()
 {
     pstore::Store* w = store::world();
@@ -562,6 +568,19 @@ static void store_load_if_opened()
                g_saved_players.size(), g_tables.extinct_species.size());
 }
 
+static constexpr size_t kMaxPersistedCreaturePlayers = 32;
+static size_t g_store_max_record_bytes = pstore::kMaxRecordBytes;
+
+static size_t encoded_player_row_bytes(const std::string& k, const SavedPlayerState& sp)
+{
+    const size_t key_len = std::min<size_t>(k.size(), 255);
+    const bool has_nest = sp.nest.assigned && finite3(sp.nest.nest_pos.x, sp.nest.nest_pos.y, sp.nest.nest_pos.z);
+    const size_t n_rel = std::min<size_t>(sp.rels.size(), kMaxSpeciesRecords);
+    const size_t n_ea = std::min<size_t>(sp.ever_allied.size(), kMaxSpeciesRecords);
+    const size_t n_mi = std::min<size_t>(sp.max_impressed.size(), kMaxSpeciesRecords);
+    return (1 + key_len) + 1 + (has_nest ? 40u : 0u) + 2 + n_rel * 29u + 2 + n_ea * 4u + 2 + n_mi * 8u;
+}
+
 static void store_save(pstore::Store& st, int64_t now)
 {
     // BUG-2005 / BUG-2015: Save & Quit can flush the world store after mode_id() has already left kCreature.
@@ -573,7 +592,11 @@ static void store_save(pstore::Store& st, int64_t now)
         return;
     if (!g_store_serial || g_store_serial != store::serial() || &st != store::world())
         return;
-    std::map<std::string, SavedPlayerState> merged = g_saved_players;
+
+    // BUG-2233: Reserve active live slots first, then retain offline rows within both the 32-player
+    // count limit and the 256-KiB world-record byte limit. Retention order for offline rows is most
+    // recently active in the store (`seen` descending), tie-broken deterministically by key ascending.
+    std::map<std::string, SavedPlayerState> active_rows;
     for (int p = 0; p < rivals::kMaxPlayers; p++) {
         if (!g_nests[p].assigned && g_tables.player_held_count((uint8_t)p) == 0)
             continue;
@@ -587,12 +610,61 @@ static void store_save(pstore::Store& st, int64_t now)
         sp.rels = g_tables.by_player[p];
         sp.ever_allied = g_tables.ever_allied[p];
         sp.max_impressed = g_tables.max_impressed[p];
-        merged[k] = std::move(sp);
+        active_rows[k] = std::move(sp);
     }
-    if (merged.empty() && g_tables.extinct_species.empty())
+    if (active_rows.empty() && g_saved_players.empty() && g_tables.extinct_species.empty())
         return;
+
+    const uint16_t n_ext = (uint16_t)std::min<size_t>(g_tables.extinct_species.size(), kMaxSpeciesRecords);
+    const size_t max_bytes = std::min<size_t>(g_store_max_record_bytes, pstore::kMaxRecordBytes);
+    size_t total_bytes = 2u + (size_t)n_ext * 4u + 1u; // n_ext + extinct ids + n_pl
+    for (const auto& [k, sp] : active_rows)
+        total_bytes += encoded_player_row_bytes(k, sp);
+
+    if (active_rows.size() > kMaxPersistedCreaturePlayers || total_bytes > max_bytes) {
+        if (H && M)
+            H->log(M, SK_WARN,
+                   "creature_rivals: active snapshot (%zu players, %zu bytes) exceeds limit (%zu bytes): aborting store save (BUG-2233)",
+                   active_rows.size(), total_bytes, max_bytes);
+        st.fail_collection("creature.rivals active snapshot exceeds record limit");
+        return;
+    }
+
+    struct OfflineCand {
+        std::string key;
+        int64_t seen = 0;
+        const SavedPlayerState* sp = nullptr;
+    };
+    std::vector<OfflineCand> offline;
+    offline.reserve(g_saved_players.size());
+    for (const auto& [k, sp] : g_saved_players) {
+        if (active_rows.count(k) || (k != "host" && k.rfind("s:", 0) != 0))
+            continue;
+        auto pit = st.players.find(k);
+        int64_t seen = (pit == st.players.end()) ? 0 : pit->second.seen;
+        offline.push_back({k, seen, &sp});
+    }
+    std::sort(offline.begin(), offline.end(), [](const OfflineCand& a, const OfflineCand& b) {
+        if (a.seen != b.seen)
+            return a.seen > b.seen;
+        return a.key < b.key;
+    });
+
+    std::map<std::string, const SavedPlayerState*> selected;
+    for (const auto& [k, sp] : active_rows)
+        selected[k] = &sp;
+    for (const auto& cand : offline) {
+        if (selected.size() >= kMaxPersistedCreaturePlayers)
+            break;
+        const size_t row_bytes = encoded_player_row_bytes(cand.key, *cand.sp);
+        if (total_bytes + row_bytes > max_bytes)
+            break;
+        selected[cand.key] = cand.sp;
+        total_bytes += row_bytes;
+    }
+
     pstore::Out o;
-    uint16_t n_ext = (uint16_t)std::min<size_t>(g_tables.extinct_species.size(), kMaxSpeciesRecords);
+    o.d.reserve(total_bytes);
     o.u16(n_ext);
     uint16_t wrote_ext = 0;
     for (uint32_t inst : g_tables.extinct_species) {
@@ -601,12 +673,10 @@ static void store_save(pstore::Store& st, int64_t now)
         o.u32(inst);
     }
     std::vector<std::string> owners;
-    uint8_t n_pl = (uint8_t)std::min<size_t>(merged.size(), 32);
-    o.u8(n_pl);
-    uint8_t wrote_pl = 0;
-    for (const auto& [k, sp] : merged) {
-        if (wrote_pl++ >= n_pl)
-            break;
+    owners.reserve(selected.size());
+    o.u8((uint8_t)selected.size());
+    for (const auto& [k, sp_ptr] : selected) {
+        const SavedPlayerState& sp = *sp_ptr;
         o.str(k);
         if (k != "host")
             owners.push_back(k);
@@ -658,7 +728,14 @@ static void store_save(pstore::Store& st, int64_t now)
             o.u32(hi);
         }
     }
-    st.put_world("creature.rivals", 2, o.d);
+    const auto wr = st.put_world_checked("creature.rivals", 2, std::move(o.d));
+    if (wr != pstore::Store::PutStatus::Changed && wr != pstore::Store::PutStatus::Unchanged) {
+        if (H && M)
+            H->log(M, SK_WARN, "creature_rivals: world record write rejected (status=%u): skipping owner markers (BUG-2233)",
+                   (unsigned)wr);
+        st.fail_collection("creature.rivals world record rejected");
+        return;
+    }
     store::mark_owners(st, "creature.rivals.owner", owners, now);
 }
 
@@ -673,6 +750,7 @@ static void store_adopt(const std::string& from, const std::string& to)
             g_slot_key[i] = to;
 }
 
+#ifndef CREATURE_RIVALS_STORE_ONLY
 static bool g_cr_store_reg = store::add({"creature.rivals", store_save, store_adopt, store_load_if_opened});
 
 // ---------------- Helpers: Herds, Species, Ownership ----------------
@@ -4936,3 +5014,4 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
 }
 
 } // namespace creature_rivals
+#endif // CREATURE_RIVALS_STORE_ONLY

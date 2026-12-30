@@ -384,6 +384,12 @@ static bool write_now(bool force, bool sync = false)
             C.notice("SporeCoop store could not be saved because it exceeds the 8 MiB limit; previous save file was kept.");
         return false;
     }
+    if (prep == pstore::StoreHost::WritePrep::CollectionFailed) {
+        if (H && M)
+            H->log(M, SK_WARN, "store: world '%s' NOT written: %s (previous file kept)", g_host.cur.world.c_str(),
+                   g_host.last_error.c_str());
+        return false;
+    }
     if (prep != pstore::StoreHost::WritePrep::Ready)
         return true; // SkipEmpty is not a failure
     if (sync || !H)
@@ -430,6 +436,7 @@ static void opened_by_save()
 static void collect()
 {
     int64_t now = now_unix();
+    g_host.cur.clear_collection_error();
     // BUG-2170: stage all feature records and marker writes before pruning once, protect connected
     // players, and update `seen` only from real session activity or actual mutations.
     pstore::Store::CollectScope scope(g_host.cur);
@@ -642,7 +649,16 @@ int command(int argc, const char* const* argv, SkOut* out, std::string_view reso
             return 1;
         }
         pstore::Store prev = g_host.cur;
+        g_host.cur.clear_collection_error();
         collect();
+        if (g_host.cur.collection_failed()) {
+            g_host.write_fails++;
+            g_host.last_error = g_host.cur.collection_error();
+            g_host.cur = std::move(prev);
+            H->out_printf(out, "store: %s NOT written (%s; previous snapshot kept)\n", g_host.cur.world.c_str(),
+                          g_host.last_error.c_str());
+            return 1;
+        }
         if (!write_now(true)) {
             g_host.cur = std::move(prev);
             H->out_printf(out, "store: %s NOT written (%s; previous snapshot kept)\n", g_host.cur.world.c_str(),
