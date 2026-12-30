@@ -12,6 +12,7 @@
 #include "player_store.h"
 #include "rejoin_kept.h"
 #include "rivals_logic.h"
+#include "settings_core.h"
 #include "space_kept.h"
 
 static int g_fail = 0;
@@ -1584,6 +1585,269 @@ static void test_profile_lookup_failure_bug2215()
     }
 }
 
+// BUG-2153: open failure, partial I/O read failure, and truncated settings input must preserve the previous preset
+// and pending lobby edits without overwriting disk or broadcasting fallback defaults, then recover on retry.
+static void test_settings_read_failure_bug2153()
+{
+    printf("settings read failure (BUG-2153)\n");
+    using namespace settings;
+
+    Values defaults, original, out;
+    original.v[kPlayerLimit] = 2;
+    original.v[kLateJoin] = 0;
+    const std::string full = format_file("planet.spo", original);
+
+    // 1. Parser contract: full round-trip, foreign world, legacy files, and every strict truncation prefix.
+    CHECK(parse_file_status(full, "planet.spo", defaults, out) == ParseFileStatus::Ok && out == original);
+    CHECK(parse_file(full, "planet.spo", defaults, out) && out == original);
+    CHECK(parse_file_status(full, "other.spo", defaults, out) == ParseFileStatus::Foreign && out == defaults);
+    CHECK(!parse_file(full, "other.spo", defaults, out) && out == defaults);
+    for (size_t cut = 0; cut < full.size(); cut++) {
+        out = original;
+        CHECK(parse_file_status(full.substr(0, cut), "planet.spo", defaults, out) == ParseFileStatus::Incomplete &&
+              out == defaults);
+    }
+    CHECK(parse_file_status(full + "extra 1\n", "planet.spo", defaults, out) == ParseFileStatus::Incomplete);
+    CHECK(parse_file_status("world planet.spo\ncount bad\nend\n", "planet.spo", defaults, out) ==
+          ParseFileStatus::Incomplete);
+    CHECK(parse_file_status("world planet.spo\n", "planet.spo", defaults, out) == ParseFileStatus::Incomplete);
+    CHECK(parse_file_status("world planet.spo\ncell.regen 0\nall.lat", "planet.spo", defaults, out) ==
+          ParseFileStatus::Incomplete);
+    CHECK(parse_file_status("world planet.spo\ncell.regen 0\ngarbage\n", "planet.spo", defaults, out) ==
+          ParseFileStatus::Incomplete);
+    // Legacy format (no count / end) with valid newline-terminated settings stays readable.
+    CHECK(parse_file_status("world planet.spo\r\ncell.regen 0\r\nnope 1\r\nall.dna_pace 9\r\n", "planet.spo", defaults,
+                            out) == ParseFileStatus::Ok &&
+          out.v[kCellRegen] == 0 && out.v[kDnaPace] == 1);
+
+    // 2. read_stream: partial 20-byte read + I/O error and oversized files return FileRead::Unreadable.
+    {
+        size_t pos = 0;
+        FileRead fr = read_stream("planet.spo", defaults, out, [&](char* buf, size_t cap, size_t& got) {
+            if (pos == 0) {
+                size_t n = std::min<size_t>(20, std::min(cap, full.size()));
+                memcpy(buf, full.data(), n);
+                pos = n;
+                got = n;
+                return true;
+            }
+            return false; // simulated EIO after 20 bytes
+        });
+        CHECK(fr == FileRead::Unreadable && out == defaults);
+    }
+    {
+        size_t sent = 0;
+        FileRead fr = read_stream("planet.spo", defaults, out, [&](char* buf, size_t cap, size_t& got) {
+            if (sent > kMaxFileBytes + 1024) {
+                got = 0;
+                return true;
+            }
+            memset(buf, 'a', cap);
+            sent += cap;
+            got = cap;
+            return true;
+        });
+        CHECK(fr == FileRead::Unreadable && out == defaults);
+    }
+
+    // Helper fake settings storage for HostState tests.
+    struct FakeSettingsDisk {
+        std::map<std::string, std::string> files;
+        bool fail_open_once = false;
+        bool fail_partial_once = false;
+        bool truncate_once = false;
+        int load_calls = 0;
+        int save_calls = 0;
+        int broadcasts = 0;
+        int unreadable_cb = 0;
+        int recovered_cb = 0;
+        int opened_cb = 0;
+
+        FileRead load(const std::string& w, const Values& defs, Values& out_v)
+        {
+            load_calls++;
+            if (fail_open_once) {
+                fail_open_once = false;
+                out_v = defs;
+                return FileRead::Unreadable;
+            }
+            auto it = files.find(w);
+            if (it == files.end()) {
+                out_v = defs;
+                return FileRead::Missing;
+            }
+            const std::string& blob = it->second;
+            if (truncate_once) {
+                truncate_once = false;
+                std::string prefix = blob.substr(0, std::min<size_t>(20, blob.size()));
+                size_t pos = 0;
+                return read_stream(w, defs, out_v, [&](char* buf, size_t cap, size_t& got) {
+                    size_t n = std::min(cap, prefix.size() - pos);
+                    if (n > 0)
+                        memcpy(buf, prefix.data() + pos, n);
+                    pos += n;
+                    got = n;
+                    return true;
+                });
+            }
+            size_t pos = 0;
+            bool injected_partial = fail_partial_once;
+            if (fail_partial_once)
+                fail_partial_once = false;
+            return read_stream(w, defs, out_v, [&](char* buf, size_t cap, size_t& got) {
+                if (injected_partial) {
+                    if (pos == 0) {
+                        size_t n = std::min<size_t>(20, std::min(cap, blob.size()));
+                        memcpy(buf, blob.data(), n);
+                        pos = n;
+                        got = n;
+                        return true;
+                    }
+                    return false;
+                }
+                size_t n = std::min(cap, blob.size() - pos);
+                if (n > 0)
+                    memcpy(buf, blob.data() + pos, n);
+                pos += n;
+                got = n;
+                return true;
+            });
+        }
+        void save(HostState& st)
+        {
+            if (st.open_world.empty())
+                return;
+            files[st.open_world] = format_file(st.open_world, st.cur);
+            st.saved++;
+            save_calls++;
+        }
+    };
+
+    auto tick_host = [](HostState& st, FakeSettingsDisk& d, const std::string& w, double now, bool holds = false) {
+        return st.tick(
+            w, false, true, holds, true, true, false, false, now,
+            [&](const std::string& key, Values& v) { return d.load(key, st.defaults, v); },
+            [&]() { d.save(st); },
+            [&]() {
+                st.sent_started = st.started_for(false, false, w, true, holds);
+                d.broadcasts++;
+            },
+            [&](const std::string&) { d.unreadable_cb++; },
+            [&](const std::string&) { d.recovered_cb++; },
+            [&](const std::string&, Opened) { d.opened_cb++; });
+    };
+
+    // 3. Open failure preserves previous preset + pending lobby edit, blocks overwrite/broadcast, then recovers once.
+    {
+        HostState st;
+        st.reset_defaults(defaults);
+        FakeSettingsDisk disk;
+        disk.files["planet.spo"] = format_file("planet.spo", original);
+        Values world2_orig = defaults;
+        world2_orig.v[kNameTags] = 1;
+        world2_orig.v[kPlayerLimit] = 3;
+        disk.files["world2.spo"] = format_file("world2.spo", world2_orig);
+
+        // Host had an earlier non-default preset in memory and makes one explicit lobby edit before opening planet.spo.
+        st.cur.v[kAutosave] = 5;
+        bool should_save = false, should_bcast = false;
+        st.record_edit(kNameTags, 0, true, should_save, should_bcast);
+        CHECK(!should_save && should_bcast && st.pending && st.pending_key[kNameTags]);
+
+        disk.fail_open_once = true;
+        auto a1 = tick_host(st, disk, "planet.spo", 1.0);
+        CHECK(a1 == HostState::TickAction::WaitingUnreadable && st.open_world.empty() && st.is_unreadable());
+        CHECK(st.cur.v[kAutosave] == 5 && st.cur.v[kNameTags] == 0); // previous preset + edit preserved
+        CHECK(st.pending && st.pending_key[kNameTags]);              // pending edit NOT consumed
+        CHECK(st.loaded == 0 && disk.save_calls == 0 && disk.broadcasts == 0 && disk.unreadable_cb == 1);
+        // Disk file untouched.
+        Values on_disk;
+        CHECK(parse_file(disk.files["planet.spo"], "planet.spo", defaults, on_disk) && on_disk == original);
+
+        // Inside retry backoff: no disk spam, still protected.
+        int loads_before = disk.load_calls;
+        CHECK(tick_host(st, disk, "planet.spo", 1.1) == HostState::TickAction::WaitingUnreadable);
+        CHECK(disk.load_calls == loads_before && disk.save_calls == 0 && disk.broadcasts == 0);
+
+        // After retry delay: read succeeds, overlays pending lobby edit ONCE onto stored preset, saves & broadcasts.
+        auto a2 = tick_host(st, disk, "planet.spo", 1.3);
+        CHECK(a2 == HostState::TickAction::Opened && st.open_world == "planet.spo" && !st.is_unreadable());
+        CHECK(disk.recovered_cb == 1 && disk.save_calls == 1 && disk.broadcasts == 1);
+        CHECK(!st.pending && !st.pending_key[kNameTags]);
+        CHECK(st.cur.v[kPlayerLimit] == 2 && st.cur.v[kLateJoin] == 0 && st.cur.v[kNameTags] == 0 &&
+              st.cur.v[kAutosave] == defaults.v[kAutosave]);
+        CHECK(parse_file(disk.files["planet.spo"], "planet.spo", defaults, on_disk) && on_disk == st.cur);
+
+        // Steady-state tick does not re-save or re-apply pending edits.
+        CHECK(tick_host(st, disk, "planet.spo", 2.0) == HostState::TickAction::FastUnchanged);
+        CHECK(disk.save_calls == 1 && disk.broadcasts == 1);
+
+        // Opening world2.spo does NOT receive the already-consumed kNameTags=0 pending edit a second time.
+        CHECK(tick_host(st, disk, "world2.spo", 3.0) == HostState::TickAction::Opened);
+        CHECK(st.cur.v[kNameTags] == 1 && st.cur.v[kPlayerLimit] == 3);
+    }
+
+    // 4. Partial 20-byte read error and truncated file on disk each preserve saved preset until recovery.
+    for (int mode : {0, 1}) {
+        HostState st;
+        st.reset_defaults(defaults);
+        FakeSettingsDisk disk;
+        disk.files["planet.spo"] = format_file("planet.spo", original);
+        if (mode == 0)
+            disk.fail_partial_once = true;
+        else
+            disk.truncate_once = true;
+
+        CHECK(tick_host(st, disk, "planet.spo", 10.0) == HostState::TickAction::WaitingUnreadable);
+        CHECK(st.open_world.empty() && st.loaded == 0 && disk.save_calls == 0 && disk.broadcasts == 0);
+        Values on_disk;
+        CHECK(parse_file(disk.files["planet.spo"], "planet.spo", defaults, on_disk) && on_disk == original);
+
+        CHECK(tick_host(st, disk, "planet.spo", 10.5) == HostState::TickAction::Opened);
+        CHECK(st.open_world == "planet.spo" && st.loaded == 1 && disk.save_calls == 1 && disk.broadcasts == 1);
+        CHECK(st.cur.v[kPlayerLimit] == 2 && st.cur.v[kLateJoin] == 0);
+        CHECK(parse_file(disk.files["planet.spo"], "planet.spo", defaults, on_disk) && on_disk == original);
+    }
+
+    // 5. Live edit during unreadable window does not pollute lobby defaults and applies once on recovery;
+    //    quitting to menu while unreadable clears unreadable_world without losing lobby edits.
+    {
+        HostState st;
+        st.reset_defaults(defaults);
+        FakeSettingsDisk disk;
+        disk.files["planet.spo"] = format_file("planet.spo", original);
+        disk.fail_open_once = true;
+        CHECK(tick_host(st, disk, "planet.spo", 1.0) == HostState::TickAction::WaitingUnreadable);
+        bool should_save = true, should_bcast = true;
+        st.record_edit(kAutosave, 4, true, should_save, should_bcast);
+        CHECK(!should_save && !should_bcast && !st.lobby_sticky && st.pending_key[kAutosave]);
+        CHECK(tick_host(st, disk, "planet.spo", 1.5) == HostState::TickAction::Opened);
+        CHECK(st.cur.v[kPlayerLimit] == 2 && st.cur.v[kLateJoin] == 0 && st.cur.v[kAutosave] == 4);
+
+        // Unreadable then return to menu before recovery.
+        disk.fail_open_once = true;
+        CHECK(tick_host(st, disk, "world2.spo", 2.0) == HostState::TickAction::WaitingUnreadable);
+        CHECK(st.open_world.empty() && st.unreadable_world == "world2.spo");
+        CHECK(tick_host(st, disk, "", 2.1) == HostState::TickAction::Closed);
+        CHECK(!st.is_unreadable() && st.open_world.empty());
+    }
+
+    // 6. Adjacent controls: clean open keeps 2/0; genuinely missing new world initializes defaults 4/1 and saves.
+    {
+        HostState st;
+        st.reset_defaults(defaults);
+        FakeSettingsDisk disk;
+        disk.files["planet.spo"] = format_file("planet.spo", original);
+        CHECK(tick_host(st, disk, "planet.spo", 1.0) == HostState::TickAction::Opened);
+        CHECK(st.loaded == 1 && st.cur.v[kPlayerLimit] == 2 && st.cur.v[kLateJoin] == 0);
+
+        CHECK(tick_host(st, disk, "fresh.spo", 2.0) == HostState::TickAction::Opened);
+        CHECK(st.cur == defaults && st.cur.v[kPlayerLimit] == 4 && st.cur.v[kLateJoin] == 1);
+        Values on_disk;
+        CHECK(parse_file(disk.files["fresh.spo"], "fresh.spo", defaults, on_disk) && on_disk == defaults);
+    }
+}
+
 int main()
 {
     test_unreadable();
@@ -1606,6 +1870,7 @@ int main()
     test_slot_binding_bug2127();
     test_atomic_limits_and_recovery_bug2123();
     test_profile_lookup_failure_bug2215();
+    test_settings_read_failure_bug2153();
     printf(g_fail ? "store_tests: %d FAILED\n" : "store_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

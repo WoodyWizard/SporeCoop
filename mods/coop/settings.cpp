@@ -19,23 +19,12 @@ static const SkHost* H;
 static SkMod* M;
 static Ctx C;
 
-static Values g_defaults;       // a new world's values: the built-in defaults, coop.ini's keys over them
-static Values g_cur;            // the host's / a player's alone values in force
-static Values g_lobby_defaults; // BUG-1579: sticky lobby defaults (active mode preset + lobby tweaks for new worlds)
-static Values g_pending_vals;   // BUG-1797 (DESIGN-03): per-key lobby edits to overlay on the next opened world
-static bool g_pending_key[kCount] = {};
-static bool g_lobby_rivals = false;
-static bool g_lobby_edited = false;
-static bool g_lobby_sticky = false;
-static bool g_pending = false;  // set while no world was open (the lobby): the next world takes edited keys
-static std::string g_open;      // the world whose values g_cur are ("" = none open)
-static bool g_was_client = false;
+static HostState g_state; // host / alone world settings, sticky lobby defaults, pending edits, and unreadable retry (BUG-2153)
 
-static Values g_host;         // guest: the host's table
+static Values g_host; // guest: the host's table
 static bool g_host_sent[kCount];
 static bool g_have_host = false, g_host_started = false;
-static bool g_sent_started = false; // host: the started flag it sent last
-static uint32_t g_msgs_in, g_msgs_out, g_loaded, g_saved;
+static uint32_t g_msgs_in, g_msgs_out;
 
 #define SAY(...) H->out_printf(out, __VA_ARGS__)
 
@@ -48,7 +37,6 @@ static uint32_t g_msgs_in, g_msgs_out, g_loaded, g_saved;
 static bool g_world_kept_fix = true;
 COOP_FIX("settings.world_kept", "BUG-1502", g_world_kept_fix,
          "settings: the host's editor or a load keeps the session started (late join off and the session settings hold)");
-static uint32_t g_kept_frames; // status: frames the open world was kept through an editor / load
 
 // BUG-1558: switching Rivals vs Together preset automatically applies matching default Settings (friendly fire on,
 // full solo DNA pace, per-player Civ money, co-op bonuses off for Rivals; Together restores defaults while preserving
@@ -67,16 +55,8 @@ COOP_FIX("rivals.sticky_preset", "BUG-1579", g_sticky_preset_fix,
 
 SESSION_STATE(
     "settings.lobby_preset", &g_sticky_preset_fix,
-    [] {
-        g_lobby_defaults = g_defaults;
-        g_pending_vals = g_defaults;
-        memset(g_pending_key, 0, sizeof g_pending_key);
-        g_pending = false;
-        g_lobby_rivals = false;
-        g_lobby_edited = false;
-        g_lobby_sticky = false;
-    },
-    []() -> size_t { return g_lobby_sticky ? 1 : 0; });
+    [] { g_state.reset_lobby(); },
+    []() -> size_t { return g_state.lobby_sticky ? 1 : 0; });
 
 static bool is_client() { return C.sess && C.sess->role() == net::Role::Client; }
 static bool is_host() { return C.sess && C.sess->role() == net::Role::Host; }
@@ -93,55 +73,78 @@ static std::string world_key()
     return n;
 }
 
-static std::wstring file_of(const std::string& world)
+static std::wstring file_of(const std::string& world, bool make)
 {
-    wchar_t p[MAX_PATH];
-    if (world.empty() || FAILED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, p))) // profile-aware (hooked)
+    wchar_t p[MAX_PATH] = {};
+    if (world.empty() || FAILED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, p)) || !p[0]) // profile-aware (hooked)
         return L"";
     std::wstring d = std::wstring(p) + L"\\Spore\\SporeCoop";
-    CreateDirectoryW(d.c_str(), nullptr);
+    if (make)
+        CreateDirectoryW(d.c_str(), nullptr);
     d += L"\\settings";
-    CreateDirectoryW(d.c_str(), nullptr);
+    if (make)
+        CreateDirectoryW(d.c_str(), nullptr);
     char n[16];
     snprintf(n, sizeof n, "%08X", net::crc32_update(0, (const uint8_t*)world.data(), world.size()));
     return d + L"\\" + std::wstring(n, n + strlen(n)) + L".txt";
 }
 
-static bool load(const std::string& world, Values& out)
+// BUG-2153: Distinguish confirmed missing files from open/sharing/read/truncation errors so a transient failure
+// never replaces a saved world preset with defaults.
+static FileRead load_file(const std::string& world, Values& out)
 {
-    std::wstring f = file_of(world);
-    FILE* fp = f.empty() ? nullptr : _wfopen(f.c_str(), L"rb");
-    if (!fp)
-        return false;
-    std::string text;
-    char b[512];
-    size_t n;
-    while ((n = fread(b, 1, sizeof b, fp)) > 0 && text.size() < 16384)
-        text.append(b, n);
-    fclose(fp);
-    return parse_file(text, world, g_defaults, out);
+    out = g_state.defaults;
+    if (world.empty())
+        return FileRead::Missing;
+    std::wstring f = file_of(world, false);
+    if (f.empty())
+        return FileRead::Unreadable;
+    HANDLE h = CreateFileW(f.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        return (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? FileRead::Missing : FileRead::Unreadable;
+    }
+    FileRead fr = read_stream(world, g_state.defaults, out, [h](char* buf, size_t cap, size_t& got) {
+        DWORD n = 0;
+        if (!ReadFile(h, buf, (DWORD)cap, &n, nullptr))
+            return false;
+        got = (size_t)n;
+        return true;
+    });
+    CloseHandle(h);
+    return fr;
 }
 
 static void save()
 {
-    if (g_open.empty())
+    if (g_state.open_world.empty())
         return;
-    std::wstring f = file_of(g_open);
+    std::wstring f = file_of(g_state.open_world, true);
+    if (f.empty()) {
+        H->log(M, SK_WARN, "settings: cannot write the file of world '%s'", g_state.open_world.c_str());
+        return;
+    }
     std::wstring tmp = f + L".tmp"; // BUG-1502: a crash mid-write leaves the old file
-    FILE* fp = f.empty() ? nullptr : _wfopen((g_world_kept_fix ? tmp : f).c_str(), L"wb");
-    if (!fp) {
-        H->log(M, SK_WARN, "settings: cannot write the file of world '%s'", g_open.c_str());
+    const std::wstring& dst = g_world_kept_fix ? tmp : f;
+    HANDLE h = CreateFileW(dst.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        H->log(M, SK_WARN, "settings: cannot write the file of world '%s'", g_state.open_world.c_str());
         return;
     }
-    std::string s = format_file(g_open, g_cur);
-    bool ok = fwrite(s.data(), 1, s.size(), fp) == s.size();
-    ok = fclose(fp) == 0 && ok;
-    if (g_world_kept_fix && (!ok || !MoveFileExW(tmp.c_str(), f.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))) {
-        DeleteFileW(tmp.c_str());
-        H->log(M, SK_WARN, "settings: cannot write the file of world '%s'", g_open.c_str());
+    std::string s = format_file(g_state.open_world, g_state.cur);
+    DWORD n = 0;
+    bool ok = WriteFile(h, s.data(), (DWORD)s.size(), &n, nullptr) && n == (DWORD)s.size();
+    ok = FlushFileBuffers(h) && ok;
+    CloseHandle(h);
+    if (!ok || (g_world_kept_fix &&
+                !MoveFileExW(tmp.c_str(), f.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))) {
+        if (g_world_kept_fix)
+            DeleteFileW(tmp.c_str());
+        H->log(M, SK_WARN, "settings: cannot write the file of world '%s'", g_state.open_world.c_str());
         return;
     }
-    g_saved++;
+    g_state.saved++;
 }
 
 static void broadcast()
@@ -149,8 +152,8 @@ static void broadcast()
     if (!is_host())
         return;
     net::Writer w;
-    g_sent_started = started();
-    write_msg(w, g_cur, g_sent_started);
+    g_state.sent_started = started();
+    write_msg(w, g_state.cur, g_state.sent_started);
     C.sess->broadcast_reliable(net::MSG_SETTINGS, w);
     g_msgs_out++;
 }
@@ -160,88 +163,47 @@ void init(const SkHost* host, SkMod* mod, Ctx ctx)
     H = host;
     M = mod;
     C = std::move(ctx);
+    Values defs;
     for (int i = 0; i < kCount; i++)
         if (kDefs[i].ini)
-            g_defaults.v[i] = clamp_value(i, H->config_int(M, "coop", kDefs[i].ini, kDefs[i].def));
-    g_cur = g_defaults;
-    g_lobby_defaults = g_defaults;
-    g_pending_vals = g_defaults;
-    memset(g_pending_key, 0, sizeof g_pending_key);
-    g_pending = false;
-    g_lobby_rivals = false;
-    g_lobby_edited = false;
-    g_lobby_sticky = false;
-    std::string d = diff_text(g_defaults, Values());
+            defs.v[i] = clamp_value(i, H->config_int(M, "coop", kDefs[i].ini, kDefs[i].def));
+    g_state.reset_defaults(defs);
+    std::string d = diff_text(g_state.defaults, Values());
     H->log(M, SK_INFO, "settings: %d declared; coop.ini defaults %s", (int)kCount, d.empty() ? "as built in" : d.c_str());
 }
 
 void tick()
 {
-    if (is_client()) { // the host's world is the host's: nothing of ours opens or is stored
-        g_was_client = true;
-        g_open.clear();
-        return;
-    }
-    if (g_was_client) {
-        g_was_client = false;
-        g_open.clear();
-    }
-    std::string k = world_key();
-    if (k == g_open) {
-        if (is_host() && started() != g_sent_started)
-            broadcast();
-        return;
-    }
-    if (k.empty() && g_world_kept_fix && !g_open.empty() && C.holds_world && C.holds_world()) {
-        g_kept_frames++; // BUG-1502: an editor or a load of the open world: it stays open, the session started
-        if (is_host() && started() != g_sent_started)
-            broadcast();
-        return;
-    }
-    if (k.empty()) { // the world closed (menu; with settings.world_kept off also a load, an editor): the values stay,
-                     // the lobby may change them
-        g_open.clear();
-        if (g_sticky_preset_fix && g_lobby_sticky && g_cur != g_lobby_defaults)
-            g_cur = g_lobby_defaults; // BUG-1579: restore sticky lobby preset after leaving an existing Together save
-        if (is_host())
-            broadcast();
-        return;
-    }
-    Values stored, before = g_cur;
-    bool has = load(k, stored);
-    Opened o;
-    if (g_sticky_preset_fix) {
-        bool rivals_lobby = rivals::enabled() && rivals::lobby_any_rivals();
-        bool sticky = g_lobby_sticky || rivals_lobby;
-        Values lobby_vals = g_lobby_defaults;
-        if (!g_lobby_rivals && rivals::enabled() && rivals::lobby_preset() == rivals::Preset::AllRivals)
-            apply_mode_preset_values(lobby_vals, g_defaults, true);
-        // BUG-1797 (DESIGN-03): overlay ONLY settings explicitly edited by the user in the lobby,
-        // never bulk-stamping previewed Rivals preset defaults onto an existing Together save.
-        o = on_world_open_selective(g_pending_key, g_pending_vals, has, stored, g_defaults, sticky, lobby_vals, g_cur);
-    } else {
-        o = on_world_open(g_pending, has, stored, g_defaults, g_cur);
-    }
-    g_pending = false;
-    memset(g_pending_key, 0, sizeof g_pending_key);
-    g_open = k;
-    if (o == Opened::Stored)
-        g_loaded++;
-    std::string d = diff_text(g_cur, Values());
-    H->log(M, SK_INFO, "settings: world '%s' opened with %s values%s%s", k.c_str(),
-           o == Opened::Pending ? "the lobby's" : o == Opened::Stored ? "its stored" : "a new world's (coop.ini)",
-           d.empty() ? "" : ": ", d.c_str());
-    save();
-    if (is_host() || before != g_cur)
-        broadcast();
+    const std::string k = world_key();
+    const bool holds = C.holds_world && C.holds_world();
+    const bool rivals_lobby = rivals::enabled() && rivals::lobby_any_rivals();
+    const bool rivals_all_preset = rivals::enabled() && rivals::lobby_preset() == rivals::Preset::AllRivals;
+    const double now = H ? H->time_seconds() : 0.0;
+    g_state.tick(
+        k, is_client(), is_host(), holds, g_world_kept_fix, g_sticky_preset_fix, rivals_lobby, rivals_all_preset, now,
+        load_file, save, broadcast,
+        [](const std::string& w) {
+            H->log(M, SK_WARN,
+                   "settings: file of world '%s' cannot be read now: keeping current preset and pending edits, retrying (BUG-2153)",
+                   w.c_str());
+        },
+        [](const std::string& w) {
+            H->log(M, SK_INFO, "settings: file of world '%s' can be read again (BUG-2153)", w.c_str());
+        },
+        [](const std::string& w, Opened o) {
+            std::string d = diff_text(g_state.cur, Values());
+            H->log(M, SK_INFO, "settings: world '%s' opened with %s values%s%s", w.c_str(),
+                   o == Opened::Pending ? "the lobby's" : o == Opened::Stored ? "its stored" : "a new world's (coop.ini)",
+                   d.empty() ? "" : ": ", d.c_str());
+        });
 }
 
 void on_player_join(uint8_t id)
 {
-    if (!is_host() || id == C.sess->my_id())
+    if (!is_host() || id == C.sess->my_id() || g_state.is_unreadable())
         return;
     net::Writer w;
-    write_msg(w, g_cur, started());
+    write_msg(w, g_state.cur, started());
     C.sess->send_reliable_to(id, net::MSG_SETTINGS, w);
     g_msgs_out++;
 }
@@ -251,7 +213,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
 {
     if (type != net::MSG_SETTINGS || from != 0 || !is_client())
         return;
-    Values got = g_cur;
+    Values got = g_state.cur;
     bool sent[kCount], st = false;
     if (!read_msg(r, got, sent, st)) {
         H->log(M, SK_WARN, "settings: a malformed table from the host dropped");
@@ -262,7 +224,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     int changed_count = 0, last_changed = -1;
     for (int i = 0; i < kCount; i++) { // (every message is the host's whole table)
         bool was = !first && g_host_sent[i];
-        int old = was ? g_host.v[i] : g_cur.v[i];
+        int old = was ? g_host.v[i] : g_state.cur.v[i];
         if (sent[i] && got.v[i] != old) {
             H->log(M, SK_INFO, "settings: the host's %s = %d (was %d%s)", kDefs[i].key, got.v[i], old, was ? "" : ", own");
             changed_count++;
@@ -302,7 +264,7 @@ static int raw(Id id)
 {
     if (is_client() && g_have_host && g_host_sent[id])
         return g_host.v[id];
-    return g_cur.v[id];
+    return g_state.cur.v[id];
 }
 
 // BUG-0768 (F3 step 3): the settings wired in this step (kNameTags and every row after it) are read by their modules;
@@ -330,16 +292,13 @@ bool suppressed_in_rivals(Id id)
 
 bool started()
 {
-    if (is_client())
-        return g_host_started;
-    if (g_world_kept_fix && !g_open.empty() && C.holds_world && C.holds_world())
-        return true; // BUG-1502: the host's editor or a load of the open world
-    return !world_key().empty();
+    return g_state.started_for(is_client(), g_host_started, world_key(), g_world_kept_fix,
+                               C.holds_world && C.holds_world());
 }
 
 bool from_host() { return is_client() && g_have_host; }
-const Values& defaults() { return g_defaults; }
-std::string diff() { return diff_text(is_client() && g_have_host ? g_host : g_cur, Values()); }
+const Values& defaults() { return g_state.defaults; }
+std::string diff() { return diff_text(is_client() && g_have_host ? g_host : g_state.cur, Values()); }
 
 bool is_live(Id id)
 {
@@ -355,7 +314,7 @@ bool set(Id id, int value, bool force, std::string* why)
     if (id < 0 || id >= kCount)
         return false;
     int clamped = clamp_value(id, value);
-    Refusal rf = can_set(id, !is_client(), started(), g_cur.v[id], clamped);
+    Refusal rf = can_set(id, !is_client(), started(), g_state.cur.v[id], clamped);
     if (rf == Refusal::None && !is_live(id) && started())
         rf = Refusal::SessionStarted;
     if (rf == Refusal::Guest || (rf != Refusal::None && !force)) {
@@ -364,22 +323,15 @@ bool set(Id id, int value, bool force, std::string* why)
         return false;
     }
     value = clamped;
-    int old = g_cur.v[id];
-    g_cur.v[id] = value;
-    if (g_open.empty()) {
-        g_pending = true; // the next world takes this explicitly edited key
-        g_pending_key[id] = true;
-        g_pending_vals.v[id] = value;
-        if (g_sticky_preset_fix) {
-            g_lobby_defaults.v[id] = value;
-            g_lobby_edited = true;
-            g_lobby_sticky = true;
-        }
-    } else
+    int old = g_state.cur.v[id];
+    bool should_save = false, should_broadcast = false;
+    g_state.record_edit(id, value, g_sticky_preset_fix, should_save, should_broadcast);
+    if (should_save)
         save();
     H->log(M, SK_INFO, "settings: %s = %d (was %d)%s%s", kDefs[id].key, value, old, force ? " (forced)" : "",
-           g_open.empty() ? ", for the next world" : "");
-    broadcast();
+           g_state.open_world.empty() ? ", for the next world" : "");
+    if (should_broadcast)
+        broadcast();
     return true;
 }
 
@@ -396,36 +348,15 @@ int apply_mode_preset(bool rivals_mode, bool force)
                rivals_mode ? "Rivals" : "Together");
         return -2;
     }
-    if (g_sticky_preset_fix) {
-        g_lobby_rivals = rivals_mode;
-        apply_mode_preset_values(g_lobby_defaults, g_defaults, rivals_mode);
-        // BUG-1797 (DESIGN-03): switching presets resets preset-managed keys; drop stale pending flags for them
-        // while preserving any explicit user edits to non-preset keys (e.g. max_players, autosave).
-        bool any_key = false;
-        bool any_non_preset_edit = false;
-        for (int i = 0; i < kCount; i++) {
-            if (rivals_preset_value((Id)i) >= 0)
-                g_pending_key[i] = false;
-            else if (g_lobby_defaults.v[i] != g_defaults.v[i])
-                any_non_preset_edit = true;
-            any_key |= g_pending_key[i];
-        }
-        g_pending = any_key;
-        g_lobby_edited = any_non_preset_edit;
-        g_lobby_sticky = g_lobby_rivals || g_lobby_edited;
-    }
-    int changed = apply_mode_preset_values(g_cur, g_defaults, rivals_mode);
+    bool should_save = false, should_broadcast = false;
+    int changed = g_state.apply_preset(rivals_mode, g_sticky_preset_fix, should_save, should_broadcast);
     if (changed > 0) {
-        if (g_open.empty()) {
-            // BUG-1579: sticky lobby preset applies to all future new worlds via g_lobby_defaults,
-            // without setting g_pending (which would overwrite an existing Together save's stored settings).
-            if (!g_sticky_preset_fix)
-                g_pending = true;
-        } else
+        if (should_save)
             save();
         H->log(M, SK_INFO, "settings: applied %s mode preset (%d settings changed)%s",
-               rivals_mode ? "Rivals" : "Together", changed, g_open.empty() ? ", for new worlds" : "");
-        broadcast();
+               rivals_mode ? "Rivals" : "Together", changed, g_state.open_world.empty() ? ", for new worlds" : "");
+        if (should_broadcast)
+            broadcast();
     } else {
         H->log(M, SK_INFO, "settings: %s mode preset already matched (0 settings changed)",
                rivals_mode ? "Rivals" : "Together");
@@ -436,15 +367,16 @@ int apply_mode_preset(bool rivals_mode, bool force)
 static void list(SkOut* out)
 {
     const char* who = is_host() ? "host" : is_client() ? (g_have_host ? "guest (the host's table)" : "guest (own values: no table from the host)") : "alone";
-    SAY("settings: %s, world '%s', started=%d pending=%d in=%u out=%u loaded=%u saved=%u kept_frames=%u\n", who,
-        g_open.empty() ? "-" : g_open.c_str(), (int)started(), (int)g_pending, g_msgs_in, g_msgs_out, g_loaded, g_saved,
-        g_kept_frames);
+    SAY("settings: %s, world '%s', started=%d pending=%d in=%u out=%u loaded=%u saved=%u kept_frames=%u unreadable=%u\n",
+        who, g_state.open_world.empty() ? "-" : g_state.open_world.c_str(), (int)started(), (int)g_state.pending,
+        g_msgs_in, g_msgs_out, g_state.loaded, g_state.saved, g_state.kept_frames, g_state.unreadable_reads);
     for (int i = 0; i < kCount; i++) {
         const Def& d = kDefs[i];
         int v = raw((Id)i), e = get((Id)i);
         SAY("%s=%d %s [%s, default %s%s] %s: %s%s - %s\n", d.key, v, value_text(i, v).c_str(),
-            is_live((Id)i) ? "live" : "session", value_text(i, g_defaults.v[i]).c_str(),
-            v != g_defaults.v[i] ? ", changed" : "", d.group, d.label, e != v ? " (off: Rivals mode)" : "", d.help);
+            is_live((Id)i) ? "live" : "session", value_text(i, g_state.defaults.v[i]).c_str(),
+            v != g_state.defaults.v[i] ? ", changed" : "", d.group, d.label, e != v ? " (off: Rivals mode)" : "",
+            d.help);
     }
 }
 
@@ -479,7 +411,8 @@ int command(void*, int argc, const char* const* argv, SkOut* out)
             SAY("refused: %s: %s", kDefs[id].key, why.c_str());
             return 1;
         }
-        SAY("%s=%d %s%s", kDefs[id].key, v, value_text(id, v).c_str(), g_open.empty() ? " (for the next world)" : "");
+        SAY("%s=%d %s%s", kDefs[id].key, v, value_text(id, v).c_str(),
+            g_state.open_world.empty() ? " (for the next world)" : "");
         return 0;
     }
     if (sub == "preset" && argc > 2) {
@@ -499,16 +432,16 @@ int command(void*, int argc, const char* const* argv, SkOut* out)
             return 1;
         }
         SAY("preset %s: %d settings changed%s", riv ? "rivals" : "together", n,
-            g_open.empty() ? " (for the next world)" : "");
+            g_state.open_world.empty() ? " (for the next world)" : "");
         return 0;
     }
     if (sub == "stored") { // tests: the stored file of the world open now
         Values v;
-        if (g_open.empty() || !load(g_open, v)) {
-            SAY("stored: none%s", g_open.empty() ? " (no world open)" : "");
+        if (g_state.open_world.empty() || load_file(g_state.open_world, v) != FileRead::Ok) {
+            SAY("stored: none%s", g_state.open_world.empty() ? " (no world open)" : "");
             return 1;
         }
-        SAY("stored '%s': %s", g_open.c_str(), diff_text(v, Values()).c_str());
+        SAY("stored '%s': %s", g_state.open_world.c_str(), diff_text(v, Values()).c_str());
         return 0;
     }
     SAY("coop.settings [list] | get <key> | set <key> on|off|default|<n> | preset rivals|together | force <key> <value> "
