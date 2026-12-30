@@ -2110,7 +2110,7 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2136](BUG-2136-space-partner-ship-flags-may-apply-twice-or-stay.md) | open | desync | Space | 2026-12-29 |  | Space: partner ship flags may apply twice or stay stale after a replacement |
 | [BUG-2137](BUG-2137-fields-the-host-retains-expired-values-for-depar.md) | open | bug | All | 2026-12-29 |  | Fields: the host retains expired values for departed world objects |
 | [BUG-2138](BUG-2138-release-documentation-still-identifies-0-8-14-as.md) | open | tooling | Tools | 2026-12-29 |  | Release documentation still identifies 0.8.14 as current after 0.8.15 |
-| [BUG-2139](BUG-2139-lab-suite-omits-the-wallet-adoption-and-first-sp.md) | open | test | Civ, Space | 2026-12-29 |  | Lab suite omits the wallet adoption and first spice pickup regression cases |
+| [BUG-2139](BUG-2139-lab-suite-omits-the-wallet-adoption-and-first-sp.md) | fixed | test | Civ, Space | 2026-12-29 | unreleased | Lab suite omits the wallet adoption and first spice pickup regression cases |
 | [BUG-2140](BUG-2140-store-adoption-reports-success-or-consumes-the-s.md) | open | bug | All | 2026-12-29 |  | Store adoption reports success or consumes the source when persistence fails |
 | [BUG-2141](BUG-2141-space-collecting-spice-in-one-city-can-erase-fre.md) | open | desync | Space | 2026-12-29 |  | Space: collecting spice in one city can erase fresh production in another |
 | [BUG-2142](BUG-2142-creature-a-deferred-together-nest-migration-can.md) | open | desync | Creature | 2026-12-29 |  | Creature: a deferred Together nest migration can use the next occupant of a guest slot |
@@ -2188,8 +2188,8 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2214](BUG-2214-deferred-lifecycle-observers-reorder-nested-even.md) | open | bug | All | 2026-12-29 |  | Deferred lifecycle observers reorder nested events ahead of earlier queued transitions |
 | [BUG-2215](BUG-2215-a-temporary-profile-folder-lookup-failure-can-re.md) | open | bug | All | 2026-12-29 |  | A temporary profile folder lookup failure can replace an existing world store with an empty snapshot |
 | [BUG-2216](BUG-2216-a-throwing-lifecycle-state-reset-can-leave-every.md) | open | bug | All | 2026-12-29 |  | A throwing lifecycle state reset can leave every later transition queued forever |
-| [BUG-2217](BUG-2217-lifecycle-lint-accepts-an-unregistered-handler-w.md) | open | tooling | Tools | 2026-12-29 |  | Lifecycle lint accepts an unregistered handler when a sibling namespace registers its namesake |
-| [BUG-2218](BUG-2218-the-session-lifecycle-log-gate-loses-residual-ow.md) | open | test | Tools | 2026-12-29 |  | The session lifecycle log gate loses residual owners after the first line |
+| [BUG-2217](BUG-2217-lifecycle-lint-accepts-an-unregistered-handler-w.md) | fixed | tooling | Tools | 2026-12-29 | unreleased | Lifecycle lint accepts an unregistered handler when a sibling namespace registers its namesake |
+| [BUG-2218](BUG-2218-the-session-lifecycle-log-gate-loses-residual-ow.md) | fixed | test | Tools | 2026-12-29 | unreleased | The session lifecycle log gate loses residual owners after the first line |
 | [BUG-2219](BUG-2219-repeated-outside-frame-wakeups-bypass-the-frame.md) | open | bug | All | 2026-12-29 |  | Repeated outside-frame wakeups bypass the frame budget even without task requeueing |
 | [BUG-2220](BUG-2220-a-disconnect-clears-creature-cocoon-effects-befo.md) | open | bug | Creature | 2026-12-29 |  | A disconnect clears Creature cocoon effects before deferred teardown can stop them |
 | [BUG-2221](BUG-2221-dropping-queued-mod-callbacks-at-unload-leaves-o.md) | open | bug | All | 2026-12-29 |  | Dropping queued mod callbacks at unload leaves owned co-op actions unreleased |

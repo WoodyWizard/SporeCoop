@@ -1,17 +1,17 @@
 ---
 id: BUG-2218
 title: The session lifecycle log gate loses residual owners after the first line
-status: open
+status: fixed
 kind: test
 stage: Tools
 reported: 2026-12-29
 source: Local lifecycle architecture review, December 29
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in:
-branch:
-commits:
-tests: residual_log.py (isolated source probe)
+fixed_in: unreleased
+branch: fix/coop-815-integration
+commits: c1702818
+tests: tools/tests/gates_selftest.py tests/core_tests.cpp
 signature:
 docs:
 related: BUG-1998, BUG-2095
@@ -30,15 +30,20 @@ test.planted_leftover entry. The combined fixture at tools/tests/gates_selftest.
 as is the separate world warning at mods/coop/coop.cpp:440-447.
 
 ## Fix
-Open. Emit one prefixed residual log per owner, or use a common single-line formatter for both boundaries with
-explicit handling for long lists. Feed a real generated warning into the regression test and check both owner
-orders.
+Added `lifecycle::left_entries(Scope)` in `mods/coop/lifecycle.h` and updated both `end_session()` in
+`mods/coop/session_glue.cpp` and `world_id_tick()` in `mods/coop/coop.cpp` to emit one prefixed `SK_WARN` log
+line per residual owner. Also updated `tools/loggates.py` `scan()` to fold unprefixed continuation lines after
+`lifecycle: residual` for compatibility with older multiline logs, keeping `test.planted_leftover` exemption
+strictly scoped to sole planted entries.
 
 ## Verification
-Compiled the production end_session and registry with synthetic state owners and a recording log sink. Ran the
-real timed and scan functions. One ordinary entry triggered the gate and one planted entry did not. Two real
-entries reported only the first. A planted entry followed by another owner produced no finding. Rejoining the
-same physical lines into one restored the missing owner and triggered the gate.
+- Pre-fix FAIL (`ef3ed5af`, `residual_log.py`): `owners=('first', 'second')` reported only `['first']`;
+  `owners=('test.planted_leftover', 'second')` produced `[]` (real owner lost).
+- Post-fix PASS (`c1702818`): compiled production `end_session` + `loggates.scan` reports `['first'], ['second']`
+  for two ordinary owners, `['second']` for both `(planted, second)` and `(second, planted)`, `[]` for sole
+  planted owner, and `[]` for clean teardown; `tests/core_tests.cpp` (ASan+UBSan) and `tools/tests/gates_selftest.py`
+  both pass.
 
 ## History
 - 2026-12-29: Opened during architecture review of main at c4c41e0d.
+- 2026-12-30: Fixed in c1702818 on fix/coop-815-integration; verified with `core_tests` (ASan+UBSan) and `gates_selftest.py`.
