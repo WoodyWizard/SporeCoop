@@ -913,3 +913,10 @@ See [BUG-2214](tickets/BUG-2214-deferred-lifecycle-observers-reorder-nested-even
 Throw once in a world reset or held callback, catch outside fire, then post session end. The session observer
 never runs and dispatch remains marked busy.
 See [BUG-2216](tickets/BUG-2216-a-throwing-lifecycle-state-reset-can-leave-every.md) for reproduction details.
+
+## Lifecycle lint accepts an unregistered handler when a sibling namespace registers its namesake (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2217"></a>
+
+Put two on_player_leave functions in sibling namespaces of one file and register only the first. ratchet_lint
+accepts the missing second registration.
+See [BUG-2217](tickets/BUG-2217-lifecycle-lint-accepts-an-unregistered-handler-w.md) for reproduction details.
