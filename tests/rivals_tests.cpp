@@ -2037,7 +2037,7 @@ static void test_handoff_names_and_unconfirmed_legacy_history()
 // Exercise production mods/coop/rivals.cpp campaign-switch persistence, relations, Influence, and draft paths.
 namespace rivals_world_switch_harness {
 namespace modes {
-constexpr uint32_t kCreature = 0x1654C01, kTribe = 0x1654C02, kEdit = 0x1654C06, kLoad = 0x1654C08,
+constexpr uint32_t kCreature = 0x1654C01, kTribe = 0x1654C02, kCiv = 0x1654C04, kEdit = 0x1654C06, kLoad = 0x1654C08,
                    kScenario = 0x1654C10, kEditor = 0x00DBDBA1, kMenu = 0x2CCD1D2;
 static uint32_t g_world_crc = 1;
 static uint32_t current_world() { return g_world_crc; }
@@ -2072,7 +2072,9 @@ namespace rivals {
 using ::rivals::all_remaining_catchup_skipped;
 using ::rivals::BaseDistance;
 using ::rivals::BreakNotice;
+using ::rivals::cap_civ_majority_catchup;
 using ::rivals::Chronicle;
+using ::rivals::civ_player_has_majority;
 using ::rivals::classify_handoff_import;
 using ::rivals::classify_world_open;
 using ::rivals::Config;
@@ -2731,6 +2733,270 @@ static void test_bug2193_race_departure_order_rank1()
     }
 }
 
+static void test_bug2211_civ_majority_reload_catchup()
+{
+    printf("rivals: BUG-2211 Civ majority reload preserves remaining catch-up, legacy cap, absent players, no dup rewards\n");
+    using namespace rivals_world_switch_harness;
+    using namespace rivals_world_switch_harness::rivals;
+
+    auto init_civ_store = [&](const char* world_name, uint32_t ser) {
+        reset_harness();
+        g_mode = modes::kCiv;
+        g_cur_stage = Stage::Civ;
+        g_race_world = 0xC100u + ser;
+        modes::g_world_crc = g_race_world;
+        g_sess.roster = {{0, "Host"}, {1, "Guest"}};
+        store::g_mem.reset(world_name);
+        store::g_open = true;
+        store::g_serial = ser;
+        g_store_serial = ser;
+        g_persisted_world = world_name;
+        g_race_store_world = world_name;
+        g_state.race.reset(Stage::Civ);
+        g_state.race.players[0].present = g_state.race.players[1].present = true;
+    };
+
+    // 1. Regression: Save 19 s into the 20 s Civ majority wrap-up -> reload resumes with ~1 s remaining, never 300 s.
+    init_civ_store("game1/civ_wrap.spo", 1);
+    g_clock_now = 100.0;
+    {
+        PlayerProgress p0{};
+        p0.player_id = 0;
+        p0.present = true;
+        p0.primary = 5.0f;
+        p0.extra = 5.0f;
+        set_player_progress(0, p0);
+    }
+    CHECK(report_stage_complete(0) == 1, "BUG-2211: P0 reaches Civ majority rank 1");
+    CHECK(g_state.race.catchup_active && std::fabs(g_state.race.catchup_remaining_secs - 20.0) < 1e-6,
+          "BUG-2211: live Civ majority starts 20 s wrap-up");
+    CHECK(g_state.chronicle.totals[0] == kPtsStageWin, "BUG-2211: P0 awarded 100 pts once");
+
+    // Advance 19 s -> 1 s remaining, save to store
+    g_clock_now = 119.0;
+    CHECK(!g_state.race.tick(g_clock_now) && std::fabs(g_state.race.catchup_remaining_secs - 1.0) < 1e-6,
+          "BUG-2211: 1 s remaining at t=119");
+    disk_save(store::g_mem, 119);
+    const std::string saved_19s_text = store::g_mem.text();
+
+    // Reload from disk into clean runtime with both players present at t=200
+    reset_harness();
+    g_mode = modes::kCiv;
+    g_cur_stage = Stage::Civ;
+    g_clock_now = 200.0;
+    g_sess.roster = {{0, "Host"}, {1, "Guest"}};
+    CHECK(store::g_mem.parse(saved_19s_text, "game1/civ_wrap.spo") == pstore::Parsed::Ok,
+          "BUG-2211: 19 s Civ store parses cleanly");
+    store::g_serial = 2;
+    disk_load_if_opened();
+    CHECK(g_state.race.players[0].finish_rank == 1 && g_state.race.winner == 0,
+          "BUG-2211: reload restores P0 rank 1 winner");
+    CHECK(g_state.race.catchup_active && std::fabs(g_state.race.catchup_remaining_secs - 1.0) < 0.15,
+          "BUG-2211: reload resumes with ~1 s remaining, never 300 s or 20 s");
+    // Re-reporting city progress and stage complete neither extends timer nor duplicates Chronicle points
+    {
+        PlayerProgress p0{};
+        p0.player_id = 0;
+        p0.present = true;
+        p0.primary = 5.0f;
+        p0.extra = 5.0f;
+        set_player_progress(0, p0);
+    }
+    CHECK(report_stage_complete(0) == 1 && g_state.chronicle.totals[0] == kPtsStageWin,
+          "BUG-2211: duplicate report awards no second points");
+    CHECK(std::fabs(g_state.race.catchup_remaining_secs - 1.0) < 0.15,
+          "BUG-2211: progress refresh does not reset remaining 1 s back to 20 s");
+    CHECK(g_state.race.tick(201.1) && !g_state.race.catchup_active && g_state.race.stage_finished,
+          "BUG-2211: resumed 1 s wrap-up expires cleanly at t=201.1");
+
+    // 2. Regression: Saving AFTER wrap-up finished (with P1 still unranked) reloads finished -> no new catch-up or second draft!
+    g_clock_now = 202.0;
+    disk_save(store::g_mem, 202);
+    const std::string saved_done_text = store::g_mem.text();
+    reset_harness();
+    g_mode = modes::kCiv;
+    g_cur_stage = Stage::Civ;
+    g_clock_now = 300.0;
+    g_sess.roster = {{0, "Host"}, {1, "Guest"}};
+    CHECK(store::g_mem.parse(saved_done_text, "game1/civ_wrap.spo") == pstore::Parsed::Ok,
+          "BUG-2211 finished: store parses cleanly");
+    store::g_serial = 3;
+    disk_load_if_opened();
+    CHECK(g_state.race.stage_finished && !g_state.race.catchup_active && g_state.race.winner == 0,
+          "BUG-2211 finished: reload keeps stage_finished without reopening catch-up");
+    CHECK(!g_state.race.tick(350.0) && g_race_end_calls == 0 && g_state.chronicle.totals[0] == kPtsStageWin,
+          "BUG-2211 finished: no second race end, draft trigger, or duplicate Chronicle points");
+
+    // 3. Regression: Legacy save (no cu line) reapplies Civ 20 s majority cap when city totals arrive via set_player_progress!
+    {
+        const std::string legacy_blob = "cfg 1 1 1 1 1 300 3 1\nchr host 100\nswin host 1\nrnk host 3 1\n";
+        reset_harness();
+        g_mode = modes::kCiv;
+        g_cur_stage = Stage::Civ;
+        g_clock_now = 200.0;
+        g_sess.roster = {{0, "Host"}, {1, "Guest"}};
+        store::g_mem.reset("game1/legacy_civ.spo");
+        CHECK(store::g_mem.put_world(kStoreFeature, kStoreVer,
+                                     std::vector<uint8_t>(legacy_blob.begin(), legacy_blob.end())),
+              "BUG-2211 legacy: seed legacy blob");
+        store::g_serial = 4;
+        disk_load_if_opened();
+        CHECK(g_state.race.catchup_active && std::fabs(g_state.race.catchup_remaining_secs - 300.0) < 1e-6,
+              "BUG-2211 legacy: before city totals arrive, legacy save starts configured 300 s");
+        g_clock_now = 201.0;
+        PlayerProgress p0{};
+        p0.player_id = 0;
+        p0.present = true;
+        p0.primary = 5.0f;
+        p0.extra = 5.0f;
+        set_player_progress(0, p0);
+        CHECK(g_state.race.catchup_active && std::fabs(g_state.race.catchup_remaining_secs - 20.0) < 1e-6,
+              "BUG-2211 legacy: set_player_progress with 5/5 majority caps legacy catch-up to 20 s");
+        g_clock_now = 205.0;
+        CHECK(!g_state.race.tick(g_clock_now) && std::fabs(g_state.race.catchup_remaining_secs - 16.0) < 1e-6,
+              "BUG-2211 legacy: ticks down to 16 s");
+        set_player_progress(0, p0);
+        CHECK(std::fabs(g_state.race.catchup_remaining_secs - 16.0) < 1e-6,
+              "BUG-2211 legacy: repeated progress update does not reset 16 s back to 20 s");
+        CHECK(report_stage_complete(0) == 1 && g_state.chronicle.totals[0] == kPtsStageWin && g_race_end_calls == 0,
+              "BUG-2211 legacy: no duplicate points or early draft trigger");
+        CHECK(g_state.race.tick(221.1) && g_state.race.stage_finished && !g_state.race.catchup_active,
+              "BUG-2211 legacy: capped wrap-up finishes after 20 s");
+    }
+
+    // 4. Regression: Legacy save where progress is populated directly and report_stage_complete(0) is re-invoked.
+    {
+        const std::string legacy_blob = "cfg 1 1 1 1 1 300 3 1\nchr host 100\nswin host 1\nrnk host 3 1\n";
+        reset_harness();
+        g_mode = modes::kCiv;
+        g_cur_stage = Stage::Civ;
+        g_clock_now = 200.0;
+        g_sess.roster = {{0, "Host"}, {1, "Guest"}};
+        store::g_mem.reset("game1/legacy_civ2.spo");
+        CHECK(store::g_mem.put_world(kStoreFeature, kStoreVer,
+                                     std::vector<uint8_t>(legacy_blob.begin(), legacy_blob.end())),
+              "BUG-2211 legacy2: seed legacy blob");
+        store::g_serial = 5;
+        disk_load_if_opened();
+        g_state.race.players[0].primary = 5.0f;
+        g_state.race.players[0].extra = 5.0f;
+        CHECK(report_stage_complete(0) == 1, "BUG-2211 legacy2: idempotent report returns rank 1");
+        CHECK(std::fabs(g_state.race.catchup_remaining_secs - 20.0) < 1e-6,
+              "BUG-2211 legacy2: report_stage_complete reapplies 20 s Civ majority cap");
+        CHECK(g_state.race.tick(221.0) && g_state.race.stage_finished && g_state.chronicle.totals[0] == kPtsStageWin,
+              "BUG-2211 legacy2: finishes in 20 s without duplicate points");
+    }
+
+    // 5. Control: No-majority Civ race on legacy save stays at configured 300 s; Tribe race preserves elapsed remaining.
+    {
+        const std::string legacy_blob = "cfg 1 1 1 1 1 300 3 1\nchr host 100\nrnk host 3 1\n";
+        reset_harness();
+        g_mode = modes::kCiv;
+        g_cur_stage = Stage::Civ;
+        g_clock_now = 200.0;
+        g_sess.roster = {{0, "Host"}, {1, "Guest"}};
+        store::g_mem.reset("game1/legacy_nomaj.spo");
+        CHECK(store::g_mem.put_world(kStoreFeature, kStoreVer,
+                                     std::vector<uint8_t>(legacy_blob.begin(), legacy_blob.end())),
+              "BUG-2211 nomaj: seed legacy blob");
+        store::g_serial = 6;
+        disk_load_if_opened();
+        PlayerProgress p0{};
+        p0.player_id = 0;
+        p0.present = true;
+        p0.primary = 3.0f; // below threshold 5
+        p0.extra = 5.0f;
+        set_player_progress(0, p0);
+        CHECK(g_state.race.catchup_active && std::fabs(g_state.race.catchup_remaining_secs - 300.0) < 1e-6,
+              "BUG-2211 nomaj: non-majority Civ stays at full 300 s");
+
+        // Control: non-Civ (Tribe) race saved 100 s into 300 s catch-up resumes with 200 s (neither 300 nor 20).
+        reset_harness();
+        g_mode = modes::kTribe;
+        g_cur_stage = Stage::Tribe;
+        g_clock_now = 100.0;
+        g_sess.roster = {{0, "Host"}, {1, "Guest"}};
+        store::g_mem.reset("game1/tribe_cu.spo");
+        store::g_serial = 10;
+        g_store_serial = 10;
+        g_persisted_world = g_race_store_world = "game1/tribe_cu.spo";
+        g_state.race.reset(Stage::Tribe);
+        g_state.race.players[0].present = g_state.race.players[1].present = true;
+        CHECK(report_stage_complete(0) == 1 && std::fabs(g_state.race.catchup_remaining_secs - 300.0) < 1e-6,
+              "BUG-2211 tribe: starts 300 s catch-up");
+        g_clock_now = 200.0;
+        CHECK(!g_state.race.tick(g_clock_now) && std::fabs(g_state.race.catchup_remaining_secs - 200.0) < 1e-6,
+              "BUG-2211 tribe: 200 s left at t=200");
+        disk_save(store::g_mem, 200);
+        const std::string tribe_saved = store::g_mem.text();
+
+        reset_harness();
+        g_mode = modes::kTribe;
+        g_cur_stage = Stage::Tribe;
+        g_clock_now = 500.0;
+        g_sess.roster = {{0, "Host"}, {1, "Guest"}};
+        CHECK(store::g_mem.parse(tribe_saved, "game1/tribe_cu.spo") == pstore::Parsed::Ok,
+              "BUG-2211 tribe: parse saved store");
+        store::g_serial = 11;
+        disk_load_if_opened();
+        CHECK(g_state.race.catchup_active && std::fabs(g_state.race.catchup_remaining_secs - 200.0) < 0.15,
+              "BUG-2211 tribe: reloads with 200 s remaining, neither 300 s nor 20 s");
+    }
+
+    // 6. Control: Absent players on reload.
+    // 6a. Winner P0 reloads solo (trailing P1 absent) -> stage_finished immediately, no softlock.
+    {
+        reset_harness();
+        g_mode = modes::kCiv;
+        g_cur_stage = Stage::Civ;
+        g_clock_now = 200.0;
+        g_sess.roster = {{0, "Host"}};
+        CHECK(store::g_mem.parse(saved_19s_text, "game1/civ_wrap.spo") == pstore::Parsed::Ok,
+              "BUG-2211 solo winner: parse 19 s save");
+        store::g_serial = 7;
+        disk_load_if_opened();
+        CHECK(g_state.race.stage_finished && !g_state.race.catchup_active && g_state.race.winner == 0,
+              "BUG-2211 solo winner: reloading with trailing player absent finishes without 300 s stall");
+    }
+    // 6b. Winner P1 is absent on reload, trailing P0 loads first, then P1 joins -> resumes with 1 s remaining (never 300 s)!
+    {
+        init_civ_store("game1/civ_p1win.spo", 8);
+        g_clock_now = 100.0;
+        PlayerProgress p1{};
+        p1.player_id = 1;
+        p1.present = true;
+        p1.primary = 5.0f;
+        p1.extra = 5.0f;
+        set_player_progress(1, p1);
+        CHECK(report_stage_complete(1) == 1 && std::fabs(g_state.race.catchup_remaining_secs - 20.0) < 1e-6,
+              "BUG-2211 absent winner: P1 starts 20 s Civ wrap-up");
+        g_clock_now = 119.0;
+        CHECK(!g_state.race.tick(g_clock_now), "BUG-2211 absent winner: 1 s left at t=119");
+        disk_save(store::g_mem, 119);
+        const std::string p1_saved = store::g_mem.text();
+
+        reset_harness();
+        g_mode = modes::kCiv;
+        g_cur_stage = Stage::Civ;
+        g_clock_now = 200.0;
+        g_sess.roster = {{0, "Host"}}; // P1 absent on initial reload
+        CHECK(store::g_mem.parse(p1_saved, "game1/civ_p1win.spo") == pstore::Parsed::Ok,
+              "BUG-2211 absent winner: parse save");
+        store::g_serial = 9;
+        disk_load_if_opened();
+        CHECK(!g_state.race.catchup_active && !g_state.race.stage_finished && g_state.race.winner == 255,
+              "BUG-2211 absent winner: race stays open while P1 is absent");
+        g_clock_now = 210.0;
+        g_sess.roster.push_back({1, "Guest"});
+        on_player_join(1);
+        CHECK(g_state.race.catchup_active && g_state.race.winner == 1 &&
+                  std::fabs(g_state.race.catchup_remaining_secs - 1.0) < 0.15,
+              "BUG-2211 absent winner: when P1 rejoins, catch-up resumes with ~1 s remaining, never 300 s");
+        CHECK(g_state.race.tick(211.1) && g_state.race.stage_finished,
+              "BUG-2211 absent winner: resumed catch-up expires cleanly");
+    }
+}
+
 int main()
 {
     test_handoff_names_and_unconfirmed_legacy_history();
@@ -2764,6 +3030,7 @@ int main()
     test_bug2190_campaign_switch_relations_and_breakup();
     test_bug2187_npc_protection_unrelated_joins();
     test_bug2193_race_departure_order_rank1();
+    test_bug2211_civ_majority_reload_catchup();
     printf("rivals_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

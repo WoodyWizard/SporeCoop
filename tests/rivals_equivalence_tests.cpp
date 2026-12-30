@@ -608,10 +608,14 @@ static void test_shared_persistence_and_handoff()
     pw.finish_rank_by_key["k_host"] = {Stage::Cell, 1};
     pw.finish_rank_by_key["k_g1"] = {Stage::Cell, 2};
     pw.payout_by_key["k_host"] = {Stage::Civ, 250};
+    pw.race_catchup = {Stage::Civ, 1.5, false, true};
 
     auto blob = pw.encode();
     PersistedWorld dec;
     CHECK(dec.decode(blob), "PersistedWorld decode succeeds");
+    CHECK(dec.race_catchup.valid && dec.race_catchup.stage == Stage::Civ && !dec.race_catchup.stage_finished &&
+              near_d(dec.race_catchup.remaining_secs, 1.5, 0.11),
+          "BUG-2211: persisted catch-up remaining time roundtrips");
     CHECK(dec.config == pw.config, "config roundtrips exactly");
     CHECK(dec.rel_by_key.at(PersistedWorld::norm_pair("k_host", "k_g1")) == Relation::Ally, "Ally rel roundtrips");
     CHECK(dec.rel_by_key.at(PersistedWorld::norm_pair("k_host", "k_g2")) == Relation::War, "War rel roundtrips");

@@ -323,6 +323,30 @@ static void sync_persisted_from_state()
             }
         }
     }
+    if (valid_stage(g_state.race.stage)) {
+        if (g_state.race.stage_finished) {
+            g_persisted.race_catchup = {g_state.race.stage, 0.0, true, true};
+        } else if (g_state.race.catchup_active) {
+            double rem = g_state.race.catchup_ends_at > now ? (g_state.race.catchup_ends_at - now)
+                                                            : g_state.race.catchup_remaining_secs;
+            if (rem > 0.0)
+                g_persisted.race_catchup = {g_state.race.stage, rem, false, true};
+            else
+                g_persisted.race_catchup = {g_state.race.stage, 0.0, true, true};
+        } else if (g_persisted.race_catchup.valid && g_persisted.race_catchup.stage == g_state.race.stage &&
+                   g_state.race.finished_count == 0) {
+            bool any_saved_rank = false;
+            for (const auto& [k, fr] : g_persisted.finish_rank_by_key) {
+                (void)k;
+                if (fr.stage == g_state.race.stage) {
+                    any_saved_rank = true;
+                    break;
+                }
+            }
+            if (!any_saved_rank)
+                g_persisted.race_catchup = {};
+        }
+    }
     g_persisted.history = g_state.chronicle.history;
 }
 
@@ -432,6 +456,8 @@ static void apply_persisted_for_present_players(int only_protection_owner = -1)
     std::map<std::string, uint8_t> key_to_id;
     for (size_t i = 0; i < ps.size(); i++) {
         uint8_t id_a = ps[i].id;
+        if (valid_player(id_a))
+            g_state.race.players[id_a].present = true;
         std::string ka = store::key_of(id_a);
         if (!ka.empty() && valid_player(id_a)) {
             key_to_id[ka] = id_a;
@@ -567,12 +593,22 @@ static void apply_persisted_for_present_players(int only_protection_owner = -1)
                     g_state.chronicle.core_finisher[id_a] = true;
         }
     }
-    // CC-26: reconcile stage_finished / catchup_active AFTER all present players' persisted finish_ranks are restored.
-    // Never re-award Chronicle points or re-start completed drafts on reload.
+    // CC-26 / BUG-2211: reconcile stage_finished / catchup_active AFTER all present players' persisted finish_ranks
+    // are restored, using persisted effective remaining catch-up time when available and applying the Civ majority
+    // wrap-up cap when city totals are known. Never re-award Chronicle points or re-start completed drafts on reload.
     {
         double cu = (g_fast_timers && g_fast_catchup_secs > 0.0) ? g_fast_catchup_secs
                                                                 : (double)g_state.config.catchup_secs;
-        reconcile_persisted_race_state(g_state.race, active_player_count(), cu, now);
+        bool saved_finished = false;
+        if (g_persisted.race_catchup.valid && valid_stage(g_state.race.stage) &&
+            g_persisted.race_catchup.stage == g_state.race.stage) {
+            if (g_persisted.race_catchup.stage_finished)
+                saved_finished = true;
+            else if (g_persisted.race_catchup.remaining_secs > 0.0)
+                cu = std::min(cu, g_persisted.race_catchup.remaining_secs);
+        }
+        reconcile_persisted_race_state(g_state.race, active_player_count(), cu, now, saved_finished);
+        cap_civ_majority_catchup(g_state.race, now, kCivCatchupWrapupSecs);
     }
     g_host_persisted_applied = true;
 }
@@ -658,6 +694,12 @@ static void apply_handoff_to_open_store(pstore::Store* w, PersistedWorld pw, con
         g_state.rel.reset();
         g_state.chronicle.reset();
         g_stage_rewarded_keys.clear();
+    } else if (g_state.race.stage == Stage::None && valid_stage(current_stage())) {
+        bool pres[kMaxPlayers];
+        fill_present(pres);
+        g_state.race.reset(current_stage());
+        for (int i = 0; i < kMaxPlayers; i++)
+            g_state.race.players[i].present = pres[i];
     }
     g_state.config = g_persisted.config;
     if (g_lobby_dist_edited) {
@@ -815,6 +857,12 @@ static void disk_load_if_opened()
             g_state.chronicle.reset();
             g_stage_rewarded_keys.clear();
             g_race_world = modes::current_world();
+        } else if (g_state.race.stage == Stage::None && valid_stage(current_stage())) {
+            bool pres[kMaxPlayers];
+            fill_present(pres);
+            g_state.race.reset(current_stage());
+            for (int i = 0; i < kMaxPlayers; i++)
+                g_state.race.players[i].present = pres[i];
         }
         g_store_reads++;
         g_state.config = g_persisted.config;
@@ -1819,6 +1867,7 @@ void on_stage_change(uint32_t from_mode, uint32_t to_mode)
             g_persisted.break_notices_by_key.clear();
             g_persisted.finish_rank_by_key.clear();
             g_persisted.protections_by_key.clear();
+            g_persisted.race_catchup = {};
             g_stage_rewarded_keys.clear();
         }
         if (cur_world != 0)
@@ -1828,16 +1877,22 @@ void on_stage_change(uint32_t from_mode, uint32_t to_mode)
         if (is_host()) {
             bool pres[kMaxPlayers];
             fill_present(pres);
+            const Stage prev_race_stage = g_state.race.stage;
             if (g_state.on_stage_enter(to_s, pres, world_changed)) {
                 for (int i = 0; i < kMaxPlayers; i++)
                     g_catchup_skipped[i] = false;
-                g_persisted.finish_rank_by_key.clear();
-                g_persisted.protections_by_key.clear();
-                for (auto& [k, si] : g_persisted.inf_by_key) {
-                    if (si.balance > kMaxInfluenceCarryover)
-                        si.balance = kMaxInfluenceCarryover;
-                    si.buys = 0;
-                    si.stage = to_s;
+                if (world_changed || valid_stage(prev_race_stage)) {
+                    g_persisted.finish_rank_by_key.clear();
+                    g_persisted.protections_by_key.clear();
+                    g_persisted.race_catchup = {};
+                    for (auto& [k, si] : g_persisted.inf_by_key) {
+                        if (si.balance > kMaxInfluenceCarryover)
+                            si.balance = kMaxInfluenceCarryover;
+                        si.buys = 0;
+                        si.stage = to_s;
+                    }
+                } else if (!g_together_save_suppressed && g_store_serial != 0) {
+                    apply_persisted_for_present_players();
                 }
                 host_broadcast(true);
             }
@@ -2036,6 +2091,9 @@ void set_player_progress(uint8_t player_id, const PlayerProgress& p)
     if (g_state.race.stage == Stage::None)
         g_state.race.stage = current_stage();
     g_state.race.set_progress(player_id, p);
+    // BUG-2211: on legacy saves without a persisted catch-up timer, reapply the Civ majority wrap-up cap
+    // once live city counts become known without awarding placement points or triggering a second draft.
+    cap_civ_majority_catchup(g_state.race, now_s(), kCivCatchupWrapupSecs);
     if (is_host())
         host_broadcast(true);
 }
@@ -2049,8 +2107,11 @@ uint8_t report_stage_complete(uint8_t player_id)
     if (g_state.race.stage == Stage::None)
         g_state.race.stage = current_stage();
     // Idempotent: never re-award Chronicle points or re-emit stage win notices for a player already ranked.
-    if (g_state.race.players[player_id].finish_rank != 0)
+    if (g_state.race.players[player_id].finish_rank != 0) {
+        if (cap_civ_majority_catchup(g_state.race, now_s(), kCivCatchupWrapupSecs) && is_host())
+            host_broadcast(true);
         return g_state.race.players[player_id].finish_rank;
+    }
     bool pres[kMaxPlayers];
     fill_present(pres);
     for (int i = 0; i < kMaxPlayers; i++)
@@ -2058,12 +2119,9 @@ uint8_t report_stage_complete(uint8_t player_id)
     double cu = (g_fast_timers && g_fast_catchup_secs > 0.0) ? g_fast_catchup_secs : (double)g_state.config.catchup_secs;
     // BUG-2021: once a Civ winner holds >= need (>50% of all contestable cities), remaining non-winner cities are
     // strictly < need so no other player can mathematically claim majority; wrap up cleanly in 20 s instead of 180-300 s.
-    if (g_state.race.stage == Stage::Civ && g_state.race.winner == 255 && cu > kCivCatchupWrapupSecs) {
-        const auto& wp = g_state.race.players[player_id];
-        int need = (int)std::lround(wp.extra);
-        int wcap = (int)std::lround(wp.primary);
-        if (need >= 1 && wcap >= need)
-            cu = kCivCatchupWrapupSecs;
+    if (g_state.race.stage == Stage::Civ && g_state.race.winner == 255 && cu > kCivCatchupWrapupSecs &&
+        civ_player_has_majority(g_state.race.players[player_id])) {
+        cu = kCivCatchupWrapupSecs;
     }
     uint8_t rank = g_state.race.report_complete(player_id, active_player_count(), cu, now_s());
     if (rank > 0) {
@@ -2427,6 +2485,18 @@ std::vector<uint8_t> export_handoff_blob()
                         pw.break_notices_by_key.push_back({kp.first, kp.second, ki, rem});
                 }
             }
+        }
+    }
+    if (valid_stage(g_state.race.stage)) {
+        if (g_state.race.stage_finished) {
+            pw.race_catchup = {g_state.race.stage, 0.0, true, true};
+        } else if (g_state.race.catchup_active) {
+            double rem = g_state.race.catchup_ends_at > now ? (g_state.race.catchup_ends_at - now)
+                                                            : g_state.race.catchup_remaining_secs;
+            if (rem > 0.0)
+                pw.race_catchup = {g_state.race.stage, rem, false, true};
+            else
+                pw.race_catchup = {g_state.race.stage, 0.0, true, true};
         }
     }
     pw.history = g_state.chronicle.history;
