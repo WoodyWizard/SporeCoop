@@ -27,6 +27,9 @@
 #define WOBJ_PORTABLE_ONLY
 #include "worldobj.h"
 #undef WOBJ_PORTABLE_ONLY
+#define COOP_FRAME_ORDER_PORTABLE_ONLY
+#include "coop_state.h"
+#undef COOP_FRAME_ORDER_PORTABLE_ONLY
 
 static int g_fail = 0;
 #define CHECK(c)                                                         \
@@ -1921,6 +1924,266 @@ static void test_bug2146_civ_newcomer_funding()
     }
 }
 
+static void test_bug2148_civ_planner_close_order()
+{
+    printf("BUG-2148: Civ planner updates stay ordered behind deferred city edits across closing frame\n");
+    using civ_rivals_logic::PlannerSyncMsg;
+    using civ_rivals_logic::Quat4;
+    using civ_rivals_logic::read_planner_sync;
+    using civ_rivals_logic::write_planner_sync;
+    constexpr uint32_t kCityNoun = 0x018C43E8u;
+    constexpr uint32_t kHouseNoun = 0x018EB106u;
+
+    auto quat_for_angle = [](int deg) -> Quat4 {
+        if (deg == 90)
+            return {0.f, 0.f, 0.70710678f, 0.70710678f};
+        if (deg == 180)
+            return {0.f, 0.f, 1.f, 0.f};
+        return {0.f, 0.f, -0.70710678f, 0.70710678f}; // 270
+    };
+
+    struct PlannerSim {
+        static int angle_of_quat(const Quat4& q)
+        {
+            if (std::fabs(q.w) < 0.01f)
+                return 180;
+            return q.z < 0.f ? 270 : 90;
+        }
+        HeldPlannerQueue<PlannerSyncMsg> held;
+        int city_a_mem = 0;
+        int city_b_mem = 0;
+        uint32_t serial_a = 11;
+        uint32_t serial_b = 21;
+        uint32_t epoch = 7;
+        void* planner_open_city = nullptr;
+        uint32_t rejected = 0;
+        uint32_t planner_held = 0;
+        std::vector<std::pair<int, int>> applied; // (city_idx, angle)
+
+        void* host_city(uint8_t ci)
+        {
+            if (ci == 0)
+                return &city_a_mem;
+            if (ci == 1)
+                return &city_b_mem;
+            return nullptr;
+        }
+
+        game::LiveRef ref_of(void* c) const
+        {
+            if (c == &city_a_mem)
+                return {c, serial_a, kCityNoun};
+            if (c == &city_b_mem)
+                return {c, serial_b, kCityNoun};
+            return {};
+        }
+
+        bool is_alive(const game::LiveRef& ref) const
+        {
+            if (ref.noun != kCityNoun)
+                return false;
+            if (ref.p == &city_a_mem)
+                return ref.serial == serial_a;
+            if (ref.p == &city_b_mem)
+                return ref.serial == serial_b;
+            return false;
+        }
+
+        void apply_planner_sync(uint8_t from, void* city, const PlannerSyncMsg& msg, bool from_held)
+        {
+            if (!city) {
+                rejected++;
+                return;
+            }
+            const game::LiveRef cref = ref_of(city);
+            const bool holds = (city != nullptr && city == planner_open_city);
+            if (held.should_defer(from_held, holds, cref, epoch)) {
+                if (held.enqueue(from, cref, epoch, msg))
+                    planner_held++;
+                else
+                    rejected++;
+                return;
+            }
+            const int ci = (city == &city_a_mem) ? 0 : 1;
+            for (const auto& mv : msg.moved)
+                if (mv.has_rot)
+                    applied.push_back({ci, angle_of_quat(mv.rot)});
+        }
+
+        void recv_wire(uint8_t from, uint8_t ci, int deg, const Quat4& q)
+        {
+            PlannerSyncMsg msg;
+            msg.ci = ci;
+            msg.moved.push_back({kHouseNoun, {4.f, 3.f, 5.f}, {4.f, 3.f, 5.f}, q, true});
+            net::Writer w;
+            write_planner_sync(w, msg);
+            net::Reader r(w.data.data(), w.size());
+            CHECK(city_order(r.cur(), r.left()));
+            CHECK(r.u8() == civ_rivals_logic::kCmdPlannerSync);
+            PlannerSyncMsg dec;
+            CHECK(read_planner_sync(r, dec) && !r.left());
+            (void)deg;
+            apply_planner_sync(from, host_city(dec.ci), dec, false);
+        }
+
+        void drain()
+        {
+            held.drain(planner_open_city != nullptr, epoch,
+                       [this](const game::LiveRef& r) { return is_alive(r); },
+                       [this](uint8_t from, void* live_city, const PlannerSyncMsg& m) {
+                           apply_planner_sync(from, live_city, m, true);
+                       });
+        }
+
+        struct FrameMsg {
+            uint8_t from;
+            uint8_t ci;
+            int deg;
+            Quat4 q;
+        };
+
+        void run_frame(void* open_city, const std::vector<FrameMsg>& incoming)
+        {
+            planner_open_city = open_city;
+            struct Hooks {
+                PlannerSim& sim;
+                const std::vector<FrameMsg>& msgs;
+                void enter_phase(diag_perf::Phase) {}
+                void leave_phase(diag_perf::Phase) {}
+                void begin_frame() {}
+                void commit_frame() {}
+                void frame_observe(double) {}
+                void frame_votes_and_ui(double) {}
+                void frame_world_ticks(double) {}
+                void frame_send_totals(double) {}
+                void frame_local_update(double) {}
+                void frame_send_state(double) {}
+                void frame_drive(double) {}
+                void frame_receive(double)
+                {
+                    for (const auto& m : msgs)
+                        sim.recv_wire(m.from, m.ci, m.deg, m.q);
+                }
+                void frame_stage_ticks(double) { sim.drain(); }
+            } hooks{*this, incoming};
+            coop_core::run_frame_phases(hooks, 0.0);
+        }
+    };
+
+    // 1. Controls (-1 and +1) and Regression (0: exact first closed frame): all three MUST apply [90, 180] in order!
+    for (int timing : {-1, 0, 1}) {
+        PlannerSim sim;
+        sim.run_frame(&sim.city_a_mem, {{1, 0, 90, quat_for_angle(90)}});
+        CHECK(sim.held.size() == 1 && sim.applied.empty());
+        if (timing > 0)
+            sim.run_frame(nullptr, {}); // drains 90 before 180 arrives
+        sim.run_frame(timing < 0 ? &sim.city_a_mem : nullptr, {{1, 0, 180, quat_for_angle(180)}});
+        sim.run_frame(nullptr, {});
+        CHECK(sim.held.empty() && sim.rejected == 0);
+        CHECK(sim.applied.size() == 2);
+        if (sim.applied.size() == 2) {
+            CHECK(sim.applied[0].first == 0 && sim.applied[0].second == 90);
+            CHECK(sim.applied[1].first == 0 && sim.applied[1].second == 180);
+        }
+    }
+
+    // 2. Regression: two consecutive edits (180 then 270) arrive during frame_receive on the first closed frame ->
+    // all three apply once each in exact input order [90, 180, 270].
+    {
+        PlannerSim sim;
+        sim.run_frame(&sim.city_a_mem, {{1, 0, 90, quat_for_angle(90)}});
+        sim.run_frame(nullptr, {{1, 0, 180, quat_for_angle(180)}, {1, 0, 270, quat_for_angle(270)}});
+        CHECK(sim.held.empty() && sim.rejected == 0 && sim.applied.size() == 3);
+        if (sim.applied.size() == 3) {
+            CHECK(sim.applied[0].second == 90);
+            CHECK(sim.applied[1].second == 180);
+            CHECK(sim.applied[2].second == 270);
+        }
+    }
+
+    // 3. Control + Regression: another city (City B) applies independently, while City A keeps FIFO order even
+    // when host switches planner from City A directly to City B.
+    {
+        PlannerSim sim;
+        sim.run_frame(&sim.city_a_mem, {{1, 0, 90, quat_for_angle(90)}});
+        // Host switches planner from City A to City B; City A edit #2 arrives -> must still wait behind City A #1.
+        sim.run_frame(&sim.city_b_mem, {{1, 0, 180, quat_for_angle(180)}});
+        CHECK(sim.held.size() == 2 && sim.applied.empty());
+        // Host closes planner; City B edit arrives on closing frame -> City B has no pending edit, applies immediately,
+        // then City A drains [90, 180] in order.
+        sim.run_frame(nullptr, {{2, 1, 270, quat_for_angle(270)}});
+        CHECK(sim.held.empty() && sim.applied.size() == 3);
+        if (sim.applied.size() == 3) {
+            CHECK(sim.applied[0].first == 1 && sim.applied[0].second == 270);
+            CHECK(sim.applied[1].first == 0 && sim.applied[1].second == 90);
+            CHECK(sim.applied[2].first == 0 && sim.applied[2].second == 180);
+        }
+    }
+
+    // 4. Regression: replaced city at same address (LiveRef serial 11 -> 12) ignores stale queued edit and runs new one.
+    {
+        PlannerSim sim;
+        sim.run_frame(&sim.city_a_mem, {{1, 0, 90, quat_for_angle(90)}});
+        CHECK(sim.held.size() == 1);
+        sim.serial_a = 12; // same memory address, new city incarnation
+        sim.run_frame(nullptr, {{1, 0, 180, quat_for_angle(180)}});
+        CHECK(sim.held.empty() && sim.applied.size() == 1);
+        if (sim.applied.size() == 1)
+            CHECK(sim.applied[0].second == 180);
+    }
+
+    // 5. Regression: changed world (stage_epoch 7 -> 8) ignores stale queued edit and runs new-world edit.
+    {
+        PlannerSim sim;
+        sim.run_frame(&sim.city_a_mem, {{1, 0, 90, quat_for_angle(90)}});
+        CHECK(sim.held.size() == 1);
+        sim.epoch = 8;
+        sim.run_frame(nullptr, {{1, 0, 180, quat_for_angle(180)}});
+        CHECK(sim.held.empty() && sim.applied.size() == 1);
+        if (sim.applied.size() == 1)
+            CHECK(sim.applied[0].second == 180);
+    }
+
+    // 6. Control: player departure clears only departing player's held syncs.
+    {
+        PlannerSim sim;
+        sim.run_frame(&sim.city_a_mem, {{1, 0, 90, quat_for_angle(90)}, {2, 0, 180, quat_for_angle(180)}});
+        CHECK(sim.held.held_of(1) == 1 && sim.held.held_of(2) == 1);
+        sim.held.forget_player(1);
+        CHECK(sim.held.held_of(1) == 0 && sim.held.held_of(2) == 1);
+        sim.run_frame(nullptr, {});
+        CHECK(sim.applied.size() == 1 && sim.applied[0].second == 180);
+    }
+
+    // 7. Regression: full held queue rejects overflow update rather than executing it out of order ahead of older edits.
+    {
+        PlannerSim sim;
+        std::vector<PlannerSim::FrameMsg> batch;
+        for (size_t i = 0; i < HeldPlannerQueue<PlannerSyncMsg>::kMax; i++)
+            batch.push_back({1, 0, 90, quat_for_angle(90)});
+        sim.run_frame(&sim.city_a_mem, batch);
+        CHECK(sim.held.size() == HeldPlannerQueue<PlannerSyncMsg>::kMax && sim.rejected == 0);
+        // Closing frame with 1 extra edit: must defer behind pending City A edits, hit kMax, reject cleanly, and drain 64x 90.
+        sim.run_frame(nullptr, {{1, 0, 180, quat_for_angle(180)}});
+        CHECK(sim.rejected == 1);
+        CHECK(sim.applied.size() == HeldPlannerQueue<PlannerSyncMsg>::kMax);
+        for (const auto& a : sim.applied)
+            CHECK(a.first == 0 && a.second == 90);
+    }
+
+    // 8. Regression: stale queued edit for replaced city (serial 11) + new edit while planner stays open on serial 12
+    // -> drain drops serial 11 and applies serial 12 once.
+    {
+        PlannerSim sim;
+        sim.run_frame(&sim.city_a_mem, {{1, 0, 90, quat_for_angle(90)}});
+        sim.serial_a = 12;
+        sim.run_frame(&sim.city_a_mem, {{1, 0, 180, quat_for_angle(180)}});
+        CHECK(sim.held.size() == 2);
+        sim.run_frame(nullptr, {});
+        CHECK(sim.held.empty() && sim.applied.size() == 1 && sim.applied[0].second == 180);
+    }
+}
+
 int main()
 {
     test_bound_field();
@@ -2942,6 +3205,7 @@ int main()
         }
     }
     test_bug2146_civ_newcomer_funding();
+    test_bug2148_civ_planner_close_order();
     printf(g_fail ? "civ_tests: %d FAILED\n" : "civ_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

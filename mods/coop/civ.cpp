@@ -5638,23 +5638,9 @@ void together_request_build_refund(uint8_t from, float paid, const char* why)
     notify_build_refund(from, (float)paid_now, false, why);
 }
 
-struct HeldPlannerSync {
-    uint8_t from = 0;
-    game::LiveRef city_ref{}; // BUG-1727: LiveRef instead of raw void* city to prevent address-reuse ABA
-    uint32_t epoch = 0;
-    civ_rivals_logic::PlannerSyncMsg msg;
-};
-static std::vector<HeldPlannerSync> g_held_planner_syncs;
-PLAYER_STATE("civ.held_planner_syncs",
-             [](uint8_t id) {
-                 std::erase_if(g_held_planner_syncs, [id](const HeldPlannerSync& h) { return h.from == id; });
-             },
-             [](uint8_t id) -> size_t {
-                 size_t n = 0;
-                 for (const auto& h : g_held_planner_syncs)
-                     n += (h.from == id);
-                 return n;
-             });
+static civlogic::HeldPlannerQueue<civ_rivals_logic::PlannerSyncMsg> g_held_planner_syncs;
+PLAYER_STATE("civ.held_planner_syncs", [](uint8_t id) { g_held_planner_syncs.forget_player(id); },
+             [](uint8_t id) -> size_t { return g_held_planner_syncs.held_of(id); });
 
 static void host_apply_planner_sync(uint8_t from, void* city, const civ_rivals_logic::PlannerSyncMsg& msg, bool from_held)
 {
@@ -5675,14 +5661,21 @@ static void host_apply_planner_sync(uint8_t from, void* city, const civ_rivals_l
         return;
     }
 
-    if (!from_held && planner_holds(city)) {
-        game::LiveRef cref = game::live_ref(city, 0x018C43E8u);
-        if (cref && g_held_planner_syncs.size() < 64)
-            g_held_planner_syncs.push_back({from, cref, game::stage_epoch(modes::kCiv), msg});
+    const game::LiveRef cref = game::live_ref(city, 0x018C43E8u);
+    const uint32_t cur_epoch = game::stage_epoch(modes::kCiv);
+    const bool holds_city = planner_holds(city);
+    if (g_held_planner_syncs.should_defer(from_held, holds_city, cref, cur_epoch)) {
+        if (!g_held_planner_syncs.enqueue(from, cref, cur_epoch, msg)) {
+            g_n.cmds_rejected++;
+            H->log(M, SK_INFO,
+                   "civ: dropped planner sync for city %u from player %u (held queue full=%zu or stale ref, BUG-2148)",
+                   (unsigned)msg.ci, (unsigned)from, g_held_planner_syncs.size());
+            return;
+        }
         g_n.planner_held++;
         g_n.cmds_done++;
-        H->log(M, SK_INFO, "civ: held planner sync for city %u from player %u while host planner is open (BUG-1581)",
-               (unsigned)msg.ci, (unsigned)from);
+        H->log(M, SK_INFO, "civ: held planner sync for city %u from player %u (%s, BUG-1581/BUG-2148)",
+               (unsigned)msg.ci, (unsigned)from, holds_city ? "host planner open" : "pending city edit waiting");
         return;
     }
 
@@ -6093,17 +6086,12 @@ static void host_apply_planner_sync(uint8_t from, void* city, const civ_rivals_l
 
 static void host_drain_held_planner_syncs()
 {
-    if (g_held_planner_syncs.empty() || planner_city())
-        return;
-    auto held = std::move(g_held_planner_syncs);
-    g_held_planner_syncs.clear();
-    uint32_t cur_epoch = game::stage_epoch(modes::kCiv);
-    for (const auto& h : held) {
-        // BUG-1727: resolve LiveRef + epoch so address reuse never applies a planner diff to the wrong city.
-        void* live_city = (h.epoch == cur_epoch) ? game::live(h.city_ref) : nullptr;
-        if (live_city)
-            host_apply_planner_sync(h.from, live_city, h.msg, true);
-    }
+    g_held_planner_syncs.drain(
+        planner_city() != nullptr, game::stage_epoch(modes::kCiv),
+        [](const game::LiveRef& ref) { return game::alive(ref); },
+        [](uint8_t from, void* live_city, const civ_rivals_logic::PlannerSyncMsg& msg) {
+            host_apply_planner_sync(from, live_city, msg, true);
+        });
 }
 
 // BUG-1581: handle WP-3 extended host commands (kCmdPlannerSync, kCmdSellVehicle) and refresh Civ Rivals

@@ -1441,4 +1441,77 @@ struct OwnEditorReturnGuard {
             clear();
     }
 };
+
+// BUG-2148: FIFO queue for deferred Civ planner syncs keyed by live city identity (LiveRef) and stage epoch.
+// Keeps newer planner updates behind older deferred updates for the same city and world across the closing frame
+// (where frame_receive runs before frame_stage_ticks drains held planner syncs).
+template <class Msg>
+struct HeldPlannerQueue {
+    static constexpr size_t kMax = 64;
+
+    struct Entry {
+        uint8_t from = 0;
+        game::LiveRef city_ref{}; // BUG-1727: LiveRef instead of raw void* city to prevent address-reuse ABA
+        uint32_t epoch = 0;
+        Msg msg{};
+    };
+
+    std::vector<Entry> q;
+
+    bool empty() const { return q.empty(); }
+    size_t size() const { return q.size(); }
+    void clear() { q.clear(); }
+
+    void forget_player(uint8_t id)
+    {
+        std::erase_if(q, [id](const Entry& h) { return h.from == id; });
+    }
+
+    size_t held_of(uint8_t id) const
+    {
+        size_t n = 0;
+        for (const auto& h : q)
+            n += (h.from == id);
+        return n;
+    }
+
+    bool has_pending_for(const game::LiveRef& cref, uint32_t epoch) const
+    {
+        if (!cref)
+            return false;
+        for (const auto& h : q)
+            if (h.epoch == epoch && h.city_ref.p == cref.p && h.city_ref.serial == cref.serial &&
+                h.city_ref.noun == cref.noun)
+                return true;
+        return false;
+    }
+
+    bool should_defer(bool from_held, bool planner_holds_city, const game::LiveRef& cref, uint32_t epoch) const
+    {
+        return !from_held && (planner_holds_city || has_pending_for(cref, epoch));
+    }
+
+    bool enqueue(uint8_t from, const game::LiveRef& cref, uint32_t epoch, const Msg& msg)
+    {
+        if (!cref || q.size() >= kMax)
+            return false;
+        q.push_back({from, cref, epoch, msg});
+        return true;
+    }
+
+    template <class AliveFn, class ApplyFn>
+    void drain(bool planner_open, uint32_t cur_epoch, AliveFn&& is_alive, ApplyFn&& apply)
+    {
+        if (q.empty() || planner_open)
+            return;
+        auto held = std::move(q);
+        q.clear();
+        for (const auto& h : held) {
+            // BUG-1727 / BUG-2148: revalidate LiveRef serial + stage epoch on replay.
+            if (h.epoch != cur_epoch || !is_alive(h.city_ref))
+                continue;
+            apply(h.from, h.city_ref.p, h.msg);
+        }
+    }
+};
 } // namespace civlogic
