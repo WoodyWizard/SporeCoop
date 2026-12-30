@@ -1397,6 +1397,52 @@ static void test_bug2165_paced_creation_relay_owner_departure()
     }
 }
 
+static void test_bug2245_host_design_not_own_no_livelock()
+{
+    printf("BUG-2245: kDesignNotOwn unblocks mirror creation immediately without 50s cooldown livelock\n");
+    using namespace creations;
+
+    // 1. Host resend cooldown applies to heavy kOwnDesign bundles, never to tiny kDesignNotOwn replies.
+    CHECK(host_design_reply_uses_resend_cooldown(true));
+    CHECK(!host_design_reply_uses_resend_cooldown(false));
+
+    // 2. Non-base design (e.g. slot_cache ship or uninstalled pack ship): first ask waits, then kDesignNotOwn
+    // immediately yields UseRawCooldown (pending=false) so mirrors & content-pack fallbacks spawn without stalling.
+    HostDesignRetryState d;
+    CHECK(step_host_design_lookup(d, 10.0) == HostDesignAction::AskHostPending);
+    CHECK(step_host_design_lookup(d, 10.1) == HostDesignAction::WaitHostPending);
+    note_design_not_own(d, false, 10.2);
+    CHECK(!d.not_own && d.not_own_tries == 1 && d.not_own_until > 25.0);
+    CHECK(step_host_design_lookup(d, 10.3) == HostDesignAction::UseRawCooldown);
+    CHECK(step_host_design_lookup(d, 24.9) == HostDesignAction::UseRawCooldown);
+
+    // 3. Background retry after 15 s still fires cleanly, and a 3rd kDesignNotOwn marks permanent UseRawDone.
+    CHECK(step_host_design_lookup(d, 25.3) == HostDesignAction::AskHostPending);
+    note_design_not_own(d, false, 25.4);
+    CHECK(!d.not_own && d.not_own_tries == 2);
+    CHECK(step_host_design_lookup(d, 25.5) == HostDesignAction::UseRawCooldown);
+    CHECK(step_host_design_lookup(d, 40.5) == HostDesignAction::AskHostPending);
+    note_design_not_own(d, false, 40.6);
+    CHECK(d.not_own && d.not_own_tries == 3 && d.not_own_until == 0.0);
+    CHECK(step_host_design_lookup(d, 40.7) == HostDesignAction::UseRawDone);
+
+    // 4. VIS-04 control: if host later delivers kOwnDesign (d.ours set), lookup upgrades to UseRemapped.
+    HostDesignRetryState d2;
+    CHECK(step_host_design_lookup(d2, 10.0) == HostDesignAction::AskHostPending);
+    note_design_not_own(d2, false, 10.1);
+    CHECK(step_host_design_lookup(d2, 10.2) == HostDesignAction::UseRawCooldown);
+    d2.ours = 0x7D123456u;
+    d2.not_own_until = 0.0;
+    CHECK(step_host_design_lookup(d2, 10.3) == HostDesignAction::UseRemapped);
+
+    // 5. Base-game premade settles permanently on the very first kDesignNotOwn.
+    HostDesignRetryState d3;
+    CHECK(step_host_design_lookup(d3, 10.0) == HostDesignAction::AskHostPending);
+    note_design_not_own(d3, true, 10.1);
+    CHECK(d3.not_own && d3.not_own_until == 0.0);
+    CHECK(step_host_design_lookup(d3, 10.2) == HostDesignAction::UseRawDone);
+}
+
 int main()
 {
     test_picker_name();
@@ -1417,6 +1463,7 @@ int main()
     test_bug2203_campaign_switch_species_line();
     test_bug2204_space_design_publication_with_stored_creature();
     test_bug2165_paced_creation_relay_owner_departure();
+    test_bug2245_host_design_not_own_no_livelock();
     if (g_fail) {
         printf("species_tests: %d FAILED\n", g_fail);
         return 1;

@@ -3783,14 +3783,7 @@ static void apply_own_species(const std::vector<uint8_t>& data)
 // mirror from that key. Mirrors never go into a save (BUG-0470), so the key of ours never reaches one.
 static bool g_host_designs_fix = true;
 COOP_FIX("creations.host_designs", "BUG-0647", g_host_designs_fix, "civ: a guest's mirror vehicles are built from the host's own vehicle designs (sent by the host), not from the guest's creation of the same id");
-struct DesignState {
-    double asked = -100;      // the last request
-    double first = -1;        // the first request (an old host never answers: the key as it is)
-    double not_own_until = 0; // transient kDesignNotOwn cooldown (retries if not a local base premade)
-    uint8_t not_own_tries = 0;
-    bool not_own = false;     // the host said: not its own (a premade)
-    uint32_t ours = 0;        // the key of ours its records are registered under
-};
+using DesignState = creations::HostDesignRetryState;
 static std::map<std::pair<uint8_t, uint32_t>, DesignState> g_designs; // guest: (model kind, instance)
 static std::map<uint8_t, std::map<std::pair<uint8_t, uint32_t>, double>> g_design_sent; // host: guest -> (kind,inst) -> sent_at (BUG-1745)
 // BUG-0422: designs answered to a departed guest were not sent again to a newcomer under its id
@@ -3806,32 +3799,23 @@ Key host_design(const Key& k, ModelKind kind, bool* pending)
         !C.sess->connected())
         return k;
     auto& d = g_designs[{(uint8_t)kind, k.instance}];
-    if (d.ours)
-        return {d.ours, k.type, k.group};
-    if (d.not_own)
-        return k;
     double now = H->time_seconds();
-    if (d.not_own_until > 0) {
-        if (now < d.not_own_until) {
-            if (pending)
-                *pending = true; // VIS-04: keep callers waiting during transient kDesignNotOwn retry cooldown
-            return k;
+    const bool was_not_own = d.not_own;
+    switch (creations::step_host_design_lookup(d, now)) {
+    case creations::HostDesignAction::UseRemapped:
+        return {d.ours, k.type, k.group};
+    case creations::HostDesignAction::UseRawDone:
+        if (!was_not_own) {
+            g_design_timeouts++;
+            H->log(M, SK_WARN, "creations: the host did not answer for the %s design %08X: built as it is",
+                   kModelInfo[kind].name, k.instance);
         }
-        d.not_own_until = 0;
-        d.first = now;
-        d.asked = -100;
-    }
-    if (d.first < 0)
-        d.first = now;
-    if (now - d.first > 20.0) { // no answer (a host of an older version): as before
-        g_design_timeouts++;
-        H->log(M, SK_WARN, "creations: the host did not answer for the %s design %08X: built as it is",
-               kModelInfo[kind].name, k.instance);
-        d.not_own = true;
         return k;
-    }
-    if (now - d.asked >= 5.0) {
-        d.asked = now;
+    case creations::HostDesignAction::UseRawCooldown:
+        // BUG-2245: host already answered kDesignNotOwn; do not stall mirror creation or content-pack fallback
+        // during the 15 s background retry window.
+        return k;
+    case creations::HostDesignAction::AskHostPending: {
         net::Writer w;
         w.u8(C.sess->my_id());
         w.u8(kAskDesign);
@@ -3842,9 +3826,15 @@ Key host_design(const Key& k, ModelKind kind, bool* pending)
         C.sess->send_reliable_to(0, net::MSG_CREATION, w);
         g_design_asks++;
         H->log(M, SK_INFO, "creations: asked the host for the %s design %08X", kModelInfo[kind].name, k.instance);
+        if (pending)
+            *pending = true;
+        return k;
     }
-    if (pending)
-        *pending = true;
+    case creations::HostDesignAction::WaitHostPending:
+        if (pending)
+            *pending = true;
+        return k;
+    }
     return k;
 }
 
@@ -3871,7 +3861,8 @@ static void serve_design(uint8_t guest, uint32_t inst, uint32_t kind)
     // skip base-game premades (Spore_Content, Spore_EP1_Content, etc.) every install already has.
     bool sendable = mine || (have_loc && !is_base_game_package(loc));
     if (!sendable) {
-        g_design_sent[guest][dk] = now;
+        if (creations::host_design_reply_uses_resend_cooldown(false))
+            g_design_sent[guest][dk] = now;
         net::Writer w;
         w.u8(0);
         w.u8(kDesignNotOwn);
@@ -5591,10 +5582,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
             Key dk{id, kModelInfo[total].type, kModelInfo[total].group};
             std::wstring loc;
             bool base_premade = record_db_location(dk, loc) && is_base_game_package(loc);
-            if (base_premade || ++d.not_own_tries >= 3)
-                d.not_own = true;
-            else
-                d.not_own_until = H->time_seconds() + 15.0; // allow retry after cooldown if not a base premade
+            creations::note_design_not_own(d, base_premade, H->time_seconds());
             g_design_not_own++;
         }
         return;

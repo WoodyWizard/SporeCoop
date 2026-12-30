@@ -280,6 +280,69 @@ inline void prune_paced_bundle_queue_absent(std::map<uint8_t, std::deque<PacedBu
     }
 }
 
+// BUG-2245: Guest host_design() lookup state machine during transient kDesignNotOwn retry cooldown.
+// Never hold callers pending while waiting on a kDesignNotOwn retry cooldown so Space ship mirrors and
+// content-pack fallbacks spawn immediately (0 ms livelock), while still allowing background retries if
+// the design is not confirmed as a local base-game premade.
+struct HostDesignRetryState {
+    double asked = -100.0;
+    double first = -1.0;
+    double not_own_until = 0.0;
+    uint8_t not_own_tries = 0;
+    bool not_own = false;
+    uint32_t ours = 0;
+};
+
+enum class HostDesignAction : uint8_t {
+    UseRemapped,   // d.ours is registered; caller gets remapped key, pending = false
+    UseRawDone,    // d.not_own is permanently set or timed out; caller gets raw key, pending = false
+    UseRawCooldown,// in transient kDesignNotOwn cooldown; caller gets raw key NOW (pending = false), retries after cooldown
+    AskHostPending,// need to send kAskDesign now; caller waits (pending = true)
+    WaitHostPending// recently asked host (<5 s); caller waits (pending = true)
+};
+
+inline HostDesignAction step_host_design_lookup(HostDesignRetryState& d, double now, double ask_interval = 5.0,
+                                                double timeout_secs = 20.0)
+{
+    if (d.ours)
+        return HostDesignAction::UseRemapped;
+    if (d.not_own)
+        return HostDesignAction::UseRawDone;
+    if (d.not_own_until > 0.0) {
+        if (now < d.not_own_until)
+            return HostDesignAction::UseRawCooldown;
+        d.not_own_until = 0.0;
+        d.first = now;
+        d.asked = -100.0;
+    }
+    if (d.first < 0.0)
+        d.first = now;
+    if (now - d.first > timeout_secs) {
+        d.not_own = true;
+        return HostDesignAction::UseRawDone;
+    }
+    if (now - d.asked >= ask_interval) {
+        d.asked = now;
+        return HostDesignAction::AskHostPending;
+    }
+    return HostDesignAction::WaitHostPending;
+}
+
+inline void note_design_not_own(HostDesignRetryState& d, bool local_base_premade, double now,
+                                double retry_cooldown = 15.0)
+{
+    if (local_base_premade || ++d.not_own_tries >= 3) {
+        d.not_own = true;
+        d.not_own_until = 0.0;
+    } else {
+        d.not_own_until = now + retry_cooldown;
+    }
+}
+
+// Host serve_design(): reserve the 25 s resend cooldown for heavy kOwnDesign bundle transfers,
+// never for tiny 16-byte kDesignNotOwn replies (which previously dropped guest 15 s retries).
+inline bool host_design_reply_uses_resend_cooldown(bool sending_bundle) { return sending_bundle; }
+
 #ifndef CREATIONS_PORTABLE_ONLY
 enum Kind : uint8_t { kCreature = 0, kCell = 1, kUfo = 2, kKinds = 3 };
 // BUG-0469: every kind of model this game can be asked to build for the mod, not only a player's
