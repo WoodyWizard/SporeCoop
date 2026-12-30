@@ -8,10 +8,14 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <functional>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include "typed_text.h"
 
 namespace coop_ui {
 
@@ -255,6 +259,178 @@ struct LockedClickController {
             pending_check_recipient = env.is_recipient_button(hit);
             pending_recipient_caption = env.widget_caption(hit);
         }
+    }
+};
+
+// Portable F9 input-lock typing controller (BUG-0482, BUG-0551, BUG-1027, BUG-2236).
+struct LockedEditBatch {
+    uint64_t id = 0;
+    uint64_t dialog_gen = 0;
+    void* target = nullptr;
+    std::u16string chars;
+};
+
+struct LockedEditController {
+    void* active_edit = nullptr;
+    uint64_t dialog_gen = 1;
+    uint64_t next_batch_id = 1;
+    unsigned locked_typed = 0;
+    std::map<void*, std::string> expected_text;
+    std::deque<LockedEditBatch> pending_batches;
+
+    void cancel_dialog()
+    {
+        ++dialog_gen;
+        active_edit = nullptr;
+        expected_text.clear();
+        pending_batches.clear();
+    }
+
+    bool has_pending_for(void* w) const
+    {
+        for (const auto& b : pending_batches)
+            if (b.target == w && b.dialog_gen == dialog_gen)
+                return true;
+        return false;
+    }
+
+    void erase_pending_for(void* w)
+    {
+        for (auto it = pending_batches.begin(); it != pending_batches.end();) {
+            if (it->target == w)
+                it = pending_batches.erase(it);
+            else
+                ++it;
+        }
+    }
+
+    template <class Env>
+    void enqueue(void* target, const std::u16string& chars, Env& env)
+    {
+        if (!target || chars.empty())
+            return;
+        if (!pending_batches.empty()) {
+            auto& back = pending_batches.back();
+            if (back.target == target && back.dialog_gen == dialog_gen &&
+                back.chars.find(u'\r') == std::u16string::npos) {
+                back.chars += chars;
+                return;
+            }
+        }
+        uint64_t id = next_batch_id++;
+        uint64_t gen = dialog_gen;
+        pending_batches.push_back({id, gen, target, chars});
+        if (!env.post_edit_batch(id, gen))
+            pending_batches.pop_back();
+    }
+
+    template <class Env>
+    bool apply_batch(uint64_t id, uint64_t gen, Env& env)
+    {
+        if (gen != dialog_gen)
+            return false;
+        auto it = pending_batches.end();
+        for (auto cur = pending_batches.begin(); cur != pending_batches.end(); ++cur) {
+            if (cur->id == id) {
+                it = cur;
+                break;
+            }
+        }
+        if (it == pending_batches.end())
+            return false;
+        LockedEditBatch batch = std::move(*it);
+        pending_batches.erase(it);
+
+        if (batch.dialog_gen != dialog_gen)
+            return false;
+        if (!env.has_edit(batch.target)) {
+            if (active_edit == batch.target)
+                active_edit = nullptr;
+            expected_text.erase(batch.target);
+            erase_pending_for(batch.target);
+            return false;
+        }
+        if (!env.dialog_open() || !env.root_up() || !env.edit_visible(batch.target) || !env.edit_enabled(batch.target)) {
+            if (active_edit != batch.target && !has_pending_for(batch.target))
+                expected_text.erase(batch.target);
+            return false;
+        }
+        auto exp = expected_text.find(batch.target);
+        std::string t = env.edit_text(batch.target);
+        if (exp == expected_text.end() || t != exp->second) {
+            // The game modified this edit natively (it owns keyboard focus): never overwrite or double-type.
+            if (active_edit == batch.target)
+                active_edit = nullptr;
+            expected_text.erase(batch.target);
+            erase_pending_for(batch.target);
+            return false;
+        }
+        int max_len = env.edit_max_len(batch.target);
+        bool enter = false;
+        t = typed_text::apply(t, batch.chars, max_len, enter, locked_typed);
+        env.set_edit_text(batch.target, t);
+        expected_text[batch.target] = env.edit_text(batch.target);
+        if (enter) {
+            env.on_edit_enter(batch.target);
+            if (gen == dialog_gen && env.has_edit(batch.target) && env.is_chat_edit(batch.target))
+                expected_text[batch.target] = env.edit_text(batch.target);
+        }
+        if (gen == dialog_gen && active_edit != batch.target && !has_pending_for(batch.target))
+            expected_text.erase(batch.target);
+        return true;
+    }
+
+    template <class Env>
+    void tick(bool clicked, Env& env)
+    {
+        std::u16string after;
+        std::u16string chars = env.take_chars(&after);
+        const bool modal_focused = env.native_modal_holds_focus();
+        if (modal_focused) {
+            void* prev = active_edit;
+            active_edit = nullptr;
+            if (prev && !has_pending_for(prev))
+                expected_text.erase(prev);
+            return;
+        }
+        if (clicked && active_edit && env.last_click_own())
+            clicked = false;
+        if (clicked) {
+            // Characters typed earlier in the same stalled frame belonged to the previously focused edit.
+            if (active_edit && env.dialog_open() && env.root_up() && chars.size() > after.size())
+                enqueue(active_edit, chars.substr(0, chars.size() - after.size()), env);
+            void* prev = active_edit;
+            active_edit = nullptr;
+            if (prev && !has_pending_for(prev))
+                expected_text.erase(prev);
+            if (env.mouse_fix() && env.dialog_open() && !env.dropdown_open() && env.root_visible() &&
+                env.clicks_locked()) {
+                int cx = 0, cy = 0;
+                env.last_click(cx, cy);
+                const bool occluded = env.modal_occludes(cx, cy);
+                if (!should_suppress_locked_edit(modal_focused, occluded)) {
+                    if (void* hit = env.hit_edit(cx, cy)) {
+                        active_edit = hit;
+                        if (!has_pending_for(hit))
+                            expected_text[hit] = env.edit_text(hit);
+                        env.on_edit_focus_log(hit);
+                    }
+                }
+            }
+            if (!active_edit || after.empty())
+                return;
+            chars = after;
+        }
+        if (!active_edit || chars.empty())
+            return;
+        if (!env.dialog_open() || !env.root_up()) {
+            void* prev = active_edit;
+            active_edit = nullptr;
+            if (prev && !has_pending_for(prev))
+                expected_text.erase(prev);
+            return;
+        }
+        enqueue(active_edit, chars, env);
     }
 };
 

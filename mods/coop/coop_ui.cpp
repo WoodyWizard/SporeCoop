@@ -877,37 +877,79 @@ static void do_send_chat();
 static void do_host();
 static void do_join(const std::string& address);
 COOP_FIX("core.ui_locked_edit_utf16", "BUG-1027", typed_text::g_utf16_fix, "ui: a line typed under the input lock counts characters (not UTF-8 bytes) against its limit, drops DEL, keeps emoji whole");
-static Win g_locked_edit;          // the line clicked under the lock, typed by the mod
-static std::string g_locked_text;  // its text as the mod left it (the game changing it: it has the focus)
-static unsigned g_locked_typed;    // tests: characters the mod typed
-static std::u16string g_typed_queue;
+static LockedEditController g_locked_edit_ctl; // BUG-0482, BUG-0551, BUG-1027, BUG-2236
 
-static void locked_edit_apply(void*)
-{
-    Win w = g_locked_edit;
-    std::u16string q;
-    q.swap(g_typed_queue);
-    if (!w || !root_up() || !sui::visible(w))
-        return;
-    std::string t = sui::edit_text(w);
-    if (t != g_locked_text) { // the game typed into it itself
-        g_locked_edit = nullptr;
-        return;
+struct LockedEditEnv {
+    Win cached_modal = nullptr;
+    bool modal_queried = false;
+
+    Win modal_now()
+    {
+        if (!modal_queried) {
+            cached_modal = (Win)game_modal();
+            modal_queried = true;
+        }
+        return cached_modal;
     }
-    int max_len = g_edit_max.count(w) ? g_edit_max[w] : 120;
-    bool enter = false;
-    t = typed_text::apply(t, q, max_len, enter, g_locked_typed); // BUG-1027: UTF-16 units against the limit
-    sui::set_edit_text(w, t);
-    g_locked_text = sui::edit_text(w);
-    if (enter && w == D.chat_edit) {
-        do_send_chat();
-        g_locked_text = sui::edit_text(w);
-    } else if (enter && w == D.host_pw_edit) {
-        do_host();
-    } else if (enter && w == D.join_pw_edit) {
-        do_join(sui::edit_text(D.addr_edit));
+    std::u16string take_chars(std::u16string* after) const { return mouse::take_chars(after); }
+    bool native_modal_holds_focus() { return ::coop_ui::native_modal_holds_focus(modal_now()); }
+    bool last_click_own() const { return mouse::last_click_own(); }
+    bool mouse_fix() const { return mouse::g_fix; }
+    bool dialog_open() const { return g_dialog.open; }
+    bool dropdown_open() const { return g_dd_open; }
+    bool root_visible() const { return D.root && sui::visible(D.root); }
+    bool root_up() const { return ::coop_ui::root_up(); }
+    bool clicks_locked() const { return ::coop_ui::clicks_locked(); }
+    void last_click(int& cx, int& cy) const { mouse::last_click(cx, cy); }
+    bool modal_occludes(int cx, int cy)
+    {
+        Win m = modal_now();
+        return m && modal_occludes_point(m, cx, cy);
     }
-}
+    void* hit_edit(int cx, int cy) const
+    {
+        for (auto& [w, n] : g_edit_max) {
+            if (!sui::visible(w) || !(sui::flags(w) & sui::kFlagEnabled))
+                continue;
+            Rect r = sui::screen_rect(w);
+            if (cx >= r.x1 && cx < r.x2 && cy >= r.y1 && cy < r.y2)
+                return w;
+        }
+        return nullptr;
+    }
+    bool has_edit(void* w) const { return g_edit_max.find((Win)w) != g_edit_max.end(); }
+    bool edit_visible(void* w) const { return w && sui::visible((Win)w); }
+    bool edit_enabled(void* w) const { return w && (sui::flags((Win)w) & sui::kFlagEnabled) != 0; }
+    int edit_max_len(void* w) const
+    {
+        auto it = g_edit_max.find((Win)w);
+        return it != g_edit_max.end() ? it->second : 120;
+    }
+    std::string edit_text(void* w) const { return sui::edit_text((Win)w); }
+    void set_edit_text(void* w, const std::string& t) const { sui::set_edit_text((Win)w, t); }
+    bool is_chat_edit(void* w) const { return (Win)w == D.chat_edit; }
+    void on_edit_enter(void* w) const
+    {
+        if ((Win)w == D.chat_edit)
+            do_send_chat();
+        else if ((Win)w == D.host_pw_edit)
+            do_host();
+        else if ((Win)w == D.join_pw_edit)
+            do_join(sui::edit_text(D.addr_edit));
+    }
+    void on_edit_focus_log(void*) const
+    {
+        H->log(M, SK_INFO, "ui: a click on a co-op text line while the game's input is locked (a caption): "
+                           "the mod takes the typing");
+    }
+    bool post_edit_batch(uint64_t id, uint64_t gen) const
+    {
+        return sk_post_outside_frame(H, [id, gen]() {
+            LockedEditEnv exec_env;
+            g_locked_edit_ctl.apply_batch(id, gen, exec_env);
+        });
+    }
+};
 
 // every frame (main thread): a click under the lock on a line starts the mod's typing, any other click ends it
 // BUG-0551: a chat line typed while the host was paused saving the world for a returning guest was lost
@@ -916,54 +958,10 @@ static void locked_edit_apply(void*)
 // anywhere else", and a frame held by the save took the click and the keys after it at once, and the keys of
 // the frame of a click were dropped. The mod's own click no longer ends the typing, and the keys that came
 // after the click in its frame go into the line.
-
 static void locked_edit_tick(bool clicked)
 {
-    std::u16string after;
-    std::u16string chars = mouse::take_chars(&after);
-    Win modal = (Win)game_modal();
-    const bool modal_focused = native_modal_holds_focus(modal);
-    if (modal_focused) {
-        g_locked_edit = nullptr;
-        return;
-    }
-    if (clicked && g_locked_edit && mouse::last_click_own())
-        clicked = false; // the mod confirmed the game's box: the player goes on typing
-    if (clicked) {
-        g_locked_edit = nullptr;
-        if (mouse::g_fix && g_dialog.open && !g_dd_open && D.root && sui::visible(D.root) && clicks_locked()) {
-            int cx = 0, cy = 0;
-            mouse::last_click(cx, cy);
-            const bool occluded = modal && modal_occludes_point(modal, cx, cy);
-            if (!should_suppress_locked_edit(modal_focused, occluded)) {
-                for (auto& [w, n] : g_edit_max) {
-                    if (!sui::visible(w) || !(sui::flags(w) & sui::kFlagEnabled))
-                        continue;
-                    Rect r = sui::screen_rect(w);
-                    if (cx >= r.x1 && cx < r.x2 && cy >= r.y1 && cy < r.y2) {
-                        g_locked_edit = w;
-                        g_locked_text = sui::edit_text(w);
-                        H->log(M, SK_INFO, "ui: a click on a co-op text line while the game's input is locked (a caption): "
-                                           "the mod takes the typing");
-                        break;
-                    }
-                }
-            }
-        }
-        if (!g_locked_edit || after.empty())
-            return; // (characters of the frame of the click before it went to whatever had the focus before)
-        chars = after; // the keys after the click in the same frame (a frame held by the save)
-    }
-    if (!g_locked_edit || chars.empty())
-        return;
-    if (!g_dialog.open || !root_up()) {
-        g_locked_edit = nullptr;
-        return;
-    }
-    bool queued = !g_typed_queue.empty();
-    g_typed_queue += chars;
-    if (!queued)
-        H->run_outside_frame(locked_edit_apply, nullptr);
+    LockedEditEnv env;
+    g_locked_edit_ctl.tick(clicked, env);
 }
 
 // ttl: seconds the text stays (0: until the session event that ends it, session_event)
@@ -1488,7 +1486,7 @@ static void build_dialog()
     g_named.clear();
     g_btn_fn.clear();
     g_edit_max.clear();
-    g_locked_edit = nullptr;
+    g_locked_edit_ctl.cancel_dialog();
     g_btn_native.clear();
     g_locked_click.cancel_dialog();
     D.root = root;
@@ -4445,6 +4443,7 @@ void open(bool on)
 {
     if (g_dialog.request(on) && !on) {
         g_locked_click.cancel_dialog();
+        g_locked_edit_ctl.cancel_dialog();
         g_chat_wrap.reset();
         g_chat_scroll = 0;
         tooltip_clear();
@@ -4487,6 +4486,7 @@ bool is_open() { return g_dialog.open; }
 void test_reset()
 {
     g_locked_click.cancel_dialog();
+    g_locked_edit_ctl.cancel_dialog();
     g_hold_lobby_until = 0;
     g_settings_page = false;
     g_space_page = false;
@@ -4639,6 +4639,7 @@ void tick()
 void shutdown()
 {
     g_locked_click.cancel_dialog();
+    g_locked_edit_ctl.cancel_dialog();
     mouse::set_key_handler(nullptr);
     g_esc_close_pending = false;
     g_shot_hide = false;
@@ -4675,7 +4676,7 @@ std::string debug_state()
                     " modal_seen=" + std::to_string(g_modal_seen) + " locked_clicks=" + std::to_string(g_locked_click.locked_clicks) +
                     " locked_pending=" + (g_locked_click.has_pending() ? "1" : "0") +
                     " locked_native=" + std::to_string(g_locked_click.locked_native) +
-                    " locked_typed=" + std::to_string(g_locked_typed) +
+                    " locked_typed=" + std::to_string(g_locked_edit_ctl.locked_typed) +
                     " share_enabled=" + (D.share_btn && (sui::flags(D.share_btn) & sui::kFlagEnabled) ? "1" : "0") +
                     " vote_rejected=" + std::to_string(A.vote_rejected_count ? A.vote_rejected_count() : 0u) +
                     " tooltip_btn=" + (g_tip_shown_btn.empty() ? std::string("none") : g_tip_shown_btn) + "\n";

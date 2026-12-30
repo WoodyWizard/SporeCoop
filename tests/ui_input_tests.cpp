@@ -311,11 +311,393 @@ static void test_bug2235_two_queued_fallback_clicks()
     }
 }
 
+struct FakeEditWidget {
+    coop_ui::LockedClickRect box;
+    std::string value;
+    int max_len = 24;
+    bool visible = true;
+    bool enabled = true;
+};
+
+struct FakeEditEnv {
+    coop_ui::LockedEditController* ctl = nullptr;
+    bool m_mouse_fix = true;
+    bool m_dialog_open = true;
+    bool m_root_visible = true;
+    bool m_root_up = true;
+    bool m_clicks_locked = true;
+    bool m_dd_open = false;
+    bool m_modal_focused = false;
+    bool m_modal_occludes = false;
+    bool m_last_click_own = false;
+    int click_x = 0, click_y = 0;
+    std::u16string next_chars;
+    std::u16string next_after;
+    bool use_explicit_after = false;
+
+    std::vector<FakeEditWidget*> edits;
+    std::map<void*, int> edit_max;
+    FakeEditWidget* chat_edit = nullptr;
+    std::vector<std::string> sent_chats;
+    std::deque<std::function<void()>> outside_queue;
+
+    void add_edit(FakeEditWidget* w, int max_len = 24)
+    {
+        w->max_len = max_len;
+        edits.push_back(w);
+        edit_max[w] = max_len;
+    }
+
+    void remove_edit(FakeEditWidget* w)
+    {
+        edit_max.erase(w);
+        for (auto it = edits.begin(); it != edits.end(); ++it)
+            if (*it == w) {
+                edits.erase(it);
+                break;
+            }
+    }
+
+    void set_typed(std::u16string chars)
+    {
+        next_chars = std::move(chars);
+        use_explicit_after = false;
+    }
+
+    void set_typed_split(std::u16string all_chars, std::u16string after_click)
+    {
+        next_chars = std::move(all_chars);
+        next_after = std::move(after_click);
+        use_explicit_after = true;
+    }
+
+    void flush_outside()
+    {
+        while (!outside_queue.empty()) {
+            auto fn = std::move(outside_queue.front());
+            outside_queue.pop_front();
+            fn();
+        }
+    }
+
+    // Env concept for coop_ui::LockedEditController
+    std::u16string take_chars(std::u16string* after)
+    {
+        std::u16string out;
+        out.swap(next_chars);
+        if (after) {
+            if (use_explicit_after) {
+                after->swap(next_after);
+                next_after.clear();
+            } else {
+                *after = out;
+            }
+        }
+        use_explicit_after = false;
+        return out;
+    }
+    bool native_modal_holds_focus() const { return m_modal_focused; }
+    bool last_click_own() const { return m_last_click_own; }
+    bool mouse_fix() const { return m_mouse_fix; }
+    bool dialog_open() const { return m_dialog_open; }
+    bool dropdown_open() const { return m_dd_open; }
+    bool root_visible() const { return m_root_visible; }
+    bool root_up() const { return m_root_up; }
+    bool clicks_locked() const { return m_clicks_locked; }
+    void last_click(int& cx, int& cy) const { cx = click_x; cy = click_y; }
+    bool modal_occludes(int, int) const { return m_modal_occludes; }
+    void* hit_edit(int cx, int cy) const
+    {
+        for (FakeEditWidget* w : edits) {
+            if (!has_edit(w) || !w->visible || !w->enabled)
+                continue;
+            if (w->box.contains(cx, cy))
+                return w;
+        }
+        return nullptr;
+    }
+    bool has_edit(void* w) const { return edit_max.find(w) != edit_max.end(); }
+    bool edit_visible(void* w) const { return has_edit(w) && static_cast<FakeEditWidget*>(w)->visible; }
+    bool edit_enabled(void* w) const { return has_edit(w) && static_cast<FakeEditWidget*>(w)->enabled; }
+    int edit_max_len(void* w) const
+    {
+        auto it = edit_max.find(w);
+        return it != edit_max.end() ? it->second : 120;
+    }
+    std::string edit_text(void* w) const { return static_cast<FakeEditWidget*>(w)->value; }
+    void set_edit_text(void* w, const std::string& t) { static_cast<FakeEditWidget*>(w)->value = t; }
+    bool is_chat_edit(void* w) const { return w == chat_edit; }
+    void on_edit_enter(void* w)
+    {
+        if (w == chat_edit) {
+            sent_chats.push_back(chat_edit->value);
+            chat_edit->value.clear();
+        }
+    }
+    void on_edit_focus_log(void*) const {}
+    bool post_edit_batch(uint64_t id, uint64_t gen)
+    {
+        outside_queue.push_back([this, id, gen]() { ctl->apply_batch(id, gen, *this); });
+        return true;
+    }
+};
+
+static void test_bug2236_queued_typing_isolation()
+{
+    printf("BUG-2236: queued F9 typing stays bound to its edit target and dialog lifetime\n");
+
+    // 1. Control: immediate drain between clicking Edit 1 + 'A' and Edit 2 + 'B'.
+    {
+        FakeEditEnv env;
+        coop_ui::LockedEditController ctl;
+        env.ctl = &ctl;
+        FakeEditWidget e1{{0, 0, 20, 20}}, e2{{30, 0, 50, 20}};
+        env.add_edit(&e1);
+        env.add_edit(&e2);
+
+        env.click_x = 10; env.click_y = 10;
+        env.set_typed(u"A");
+        ctl.tick(true, env);
+        env.flush_outside();
+
+        env.click_x = 40; env.click_y = 10;
+        env.set_typed(u"B");
+        ctl.tick(true, env);
+        env.flush_outside();
+
+        CHECK(e1.value == "A");
+        CHECK(e2.value == "B");
+        CHECK(ctl.locked_typed == 2);
+    }
+
+    // 2. Regression: delayed drain across focus switch must keep A in e1 and B in e2 (never AB in e2).
+    {
+        FakeEditEnv env;
+        coop_ui::LockedEditController ctl;
+        env.ctl = &ctl;
+        FakeEditWidget e1{{0, 0, 20, 20}}, e2{{30, 0, 50, 20}};
+        env.add_edit(&e1);
+        env.add_edit(&e2);
+
+        env.click_x = 10; env.click_y = 10;
+        env.set_typed(u"A");
+        ctl.tick(true, env);
+
+        env.click_x = 40; env.click_y = 10;
+        env.set_typed(u"B");
+        ctl.tick(true, env);
+
+        env.flush_outside();
+        CHECK(e1.value == "A");
+        CHECK(e2.value == "B");
+        CHECK(ctl.locked_typed == 2);
+    }
+
+    // 3. Coalesce adjacent input for the same target, but isolate a different target.
+    {
+        FakeEditEnv env;
+        coop_ui::LockedEditController ctl;
+        env.ctl = &ctl;
+        FakeEditWidget e1{{0, 0, 20, 20}}, e2{{30, 0, 50, 20}};
+        env.add_edit(&e1);
+        env.add_edit(&e2);
+
+        env.click_x = 10; env.click_y = 10;
+        env.set_typed(u"A");
+        ctl.tick(true, env);
+        env.set_typed(u"bc");
+        ctl.tick(false, env);
+        CHECK(env.outside_queue.size() == 1);
+
+        env.click_x = 40; env.click_y = 10;
+        env.set_typed(u"X");
+        ctl.tick(true, env);
+        CHECK(env.outside_queue.size() == 2);
+
+        env.flush_outside();
+        CHECK(e1.value == "Abc");
+        CHECK(e2.value == "X");
+    }
+
+    // 4. Focus return before drain (E1 -> E2 -> E1) matches immediate drain.
+    {
+        FakeEditEnv env;
+        coop_ui::LockedEditController ctl;
+        env.ctl = &ctl;
+        FakeEditWidget e1{{0, 0, 20, 20}}, e2{{30, 0, 50, 20}};
+        env.add_edit(&e1);
+        env.add_edit(&e2);
+
+        env.click_x = 10; env.click_y = 10;
+        env.set_typed(u"A");
+        ctl.tick(true, env);
+
+        env.click_x = 40; env.click_y = 10;
+        env.set_typed(u"B");
+        ctl.tick(true, env);
+
+        env.click_x = 10; env.click_y = 10;
+        env.set_typed(u"C");
+        ctl.tick(true, env);
+
+        env.flush_outside();
+        CHECK(e1.value == "AC");
+        CHECK(e2.value == "B");
+    }
+
+    // 5. Dialog closure and immediate reopen before drain cancels stale queued typing.
+    {
+        FakeEditEnv env;
+        coop_ui::LockedEditController ctl;
+        env.ctl = &ctl;
+        FakeEditWidget e1{{0, 0, 20, 20}};
+        env.add_edit(&e1);
+
+        env.click_x = 10; env.click_y = 10;
+        env.set_typed(u"A");
+        ctl.tick(true, env);
+
+        ctl.cancel_dialog();
+        env.flush_outside();
+        CHECK(e1.value.empty());
+        CHECK(ctl.locked_typed == 0);
+    }
+
+    // 6. Widget destruction before drain (ASan UAF test): freed heap edit must never be touched.
+    {
+        FakeEditEnv env;
+        coop_ui::LockedEditController ctl;
+        env.ctl = &ctl;
+        auto* e1 = new FakeEditWidget{{0, 0, 20, 20}};
+        env.add_edit(e1);
+
+        env.click_x = 10; env.click_y = 10;
+        env.set_typed(u"A");
+        ctl.tick(true, env);
+
+        env.remove_edit(e1);
+        delete e1; // ASan catches any dereference during flush!
+        env.flush_outside();
+        CHECK(ctl.locked_typed == 0);
+    }
+
+    // 7. Native takeover on E1 drops only E1's pending typing without dropping E2.
+    {
+        FakeEditEnv env;
+        coop_ui::LockedEditController ctl;
+        env.ctl = &ctl;
+        FakeEditWidget e1{{0, 0, 20, 20}}, e2{{30, 0, 50, 20}};
+        env.add_edit(&e1);
+        env.add_edit(&e2);
+
+        env.click_x = 10; env.click_y = 10;
+        env.set_typed(u"A");
+        ctl.tick(true, env);
+
+        // Game natively types into E1 before drain.
+        e1.value = "native";
+
+        env.click_x = 40; env.click_y = 10;
+        env.set_typed(u"B");
+        ctl.tick(true, env);
+
+        env.flush_outside();
+        CHECK(e1.value == "native");
+        CHECK(e2.value == "B");
+    }
+
+    // 8. Enter in chat_edit followed by next-frame typing before drain does not drop post-Enter chars.
+    {
+        FakeEditEnv env;
+        coop_ui::LockedEditController ctl;
+        env.ctl = &ctl;
+        FakeEditWidget chat{{0, 0, 20, 20}};
+        env.add_edit(&chat);
+        env.chat_edit = &chat;
+
+        env.click_x = 10; env.click_y = 10;
+        env.set_typed(u"hi\r");
+        ctl.tick(true, env);
+        env.set_typed(u"yo");
+        ctl.tick(false, env);
+
+        env.flush_outside();
+        CHECK(env.sent_chats.size() == 1 && env.sent_chats[0] == "hi");
+        CHECK(chat.value == "yo");
+    }
+
+    // 9. Focus loss (click outside any edit) preserves E1's queued batch and drops subsequent typing.
+    {
+        FakeEditEnv env;
+        coop_ui::LockedEditController ctl;
+        env.ctl = &ctl;
+        FakeEditWidget e1{{0, 0, 20, 20}};
+        env.add_edit(&e1);
+
+        env.click_x = 10; env.click_y = 10;
+        env.set_typed(u"A");
+        ctl.tick(true, env);
+
+        // Click outside any edit, then type 'Z' (must not enter e1).
+        env.click_x = 200; env.click_y = 200;
+        env.set_typed(u"Z");
+        ctl.tick(true, env);
+        env.set_typed(u"Q");
+        ctl.tick(false, env);
+
+        env.flush_outside();
+        CHECK(e1.value == "A");
+        CHECK(ctl.locked_typed == 1);
+    }
+
+    // 10. Stalled low-FPS frame: chars before click stay on E1, chars after click go to E2.
+    {
+        FakeEditEnv env;
+        coop_ui::LockedEditController ctl;
+        env.ctl = &ctl;
+        FakeEditWidget e1{{0, 0, 20, 20}}, e2{{30, 0, 50, 20}};
+        env.add_edit(&e1);
+        env.add_edit(&e2);
+
+        env.click_x = 10; env.click_y = 10;
+        env.set_typed(u"A");
+        ctl.tick(true, env);
+
+        // Frame 2: '1' typed before clicking E2, 'B' typed after clicking E2.
+        env.click_x = 40; env.click_y = 10;
+        env.set_typed_split(u"1B", u"B");
+        ctl.tick(true, env);
+
+        env.flush_outside();
+        CHECK(e1.value == "A1");
+        CHECK(e2.value == "B");
+    }
+
+    // 11. Hidden widget before drain cancels its pending typing cleanly.
+    {
+        FakeEditEnv env;
+        coop_ui::LockedEditController ctl;
+        env.ctl = &ctl;
+        FakeEditWidget e1{{0, 0, 20, 20}};
+        env.add_edit(&e1);
+
+        env.click_x = 10; env.click_y = 10;
+        env.set_typed(u"A");
+        ctl.tick(true, env);
+
+        e1.visible = false;
+        env.flush_outside();
+        CHECK(e1.value.empty());
+        CHECK(ctl.locked_typed == 0);
+    }
+}
+
 } // namespace
 
 int main()
 {
     test_bug2235_two_queued_fallback_clicks();
+    test_bug2236_queued_typing_isolation();
     printf("%s (%d failures)\n", g_fail ? "FAIL" : "PASS", g_fail);
     return g_fail ? 1 : 0;
 }
