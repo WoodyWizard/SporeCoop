@@ -18,6 +18,7 @@
 #include "rejoin_kept.h"
 #include "ship_editor_logic.h"
 #include "space_allies.h"
+#include "space_contracts.h"
 #include "space_kept.h"
 #include "space_logic.h"
 #include "space_rivals_logic.h"
@@ -4768,6 +4769,186 @@ int main()
             h.solo_other_space = true;
             deferred();
             CHECK(h.ammo == 12 && h.sends == 0 && h.last_error == "in solo space save");
+        }
+    }
+    // BUG-2182: Space Armada must reset wave state, delegation, timers, and pending host launches on
+    // terminal contract transitions while preserving deferred aborts for the previous raid and keeping
+    // temporary host absence semantics intact.
+    {
+        printf("Space Armada terminal contract reset and host absence semantics (BUG-2182)\n");
+        using namespace spacecontracts;
+        constexpr uint32_t kStar = 0x000017u;
+        constexpr uint32_t kPlanet = 0x01000017u;
+        constexpr uint32_t kPlace = 0x40000000u | kPlanet;
+        constexpr uint32_t kEpoch = 5u;
+
+        auto make_offer = [&](uint32_t id, double now) {
+            Contract c;
+            c.id = id;
+            c.type = T_ARMADA;
+            c.state = S_OFFERED;
+            c.needed = 2;
+            c.deadline = now + 180.0;
+            c.targets.push_back({kStar, 0, kPlanet});
+            c.waves = 2;
+            return c;
+        };
+
+        // 1. Control: cancellation before any wave gives a clean 3-player crew and one START on contract B.
+        {
+            ArmadaState st;
+            CHECK(!host_begin_offer(st, make_offer(100, 10.0), kEpoch));
+            CHECK(host_accept(st, 1, 10.0, 600.0));
+            CHECK(host_accept(st, 2, 10.0, 600.0));
+            CHECK(st.contract.state == S_ACTIVE && st.contract.wave == 1 && st.contract.crew.size() == 2);
+            CHECK(!host_finish(st, false, R_CANCELLED, 11.0, 60.0, kEpoch));
+            CHECK(!host_begin_offer(st, make_offer(101, 12.0), kEpoch));
+            CHECK(host_accept(st, 1, 12.0, 600.0));
+            CHECK(host_accept(st, 2, 12.0, 600.0));
+            CHECK(contract_has_zero_progress(st, true));
+            CHECK(host_accept(st, 3, 12.0, 600.0));
+            CHECK(st.contract.crew.size() == 3);
+            ArmadaStartPacket pkt{};
+            CHECK(host_try_delegate(st, 0u, 1, 2, 12.0, pkt));
+            CHECK(pkt.cid == 101 && pkt.leader == 1 && pkt.planet == kPlanet && pkt.wave == 1);
+        }
+
+        // 2. Regression: local wave observed ships and active raid mission in A -> finish A, start B on
+        // same target before pending aborts drain -> B has clean progress (3rd player can join, B delegates),
+        // and A's raid mission is queued to abort exactly once.
+        {
+            ArmadaState st;
+            int fake_mission_a = 0;
+            CHECK(!host_begin_offer(st, make_offer(200, 10.0), kEpoch));
+            CHECK(host_accept(st, 1, 10.0, 600.0));
+            CHECK(host_accept(st, 2, 10.0, 600.0));
+            st.wave_on = true;
+            st.wave_ships = true;
+            st.wave_mission = &fake_mission_a;
+            st.wave_place = kPlace;
+            st.wave_result = 5;
+            st.contract.wave = 2;
+            st.contract.up = 3;
+            st.contract.left = 3;
+            CHECK(host_finish(st, true, R_NONE, 20.0, 60.0, kEpoch));
+            CHECK(st.pending_aborts.size() == 1 && st.pending_aborts[0].mission == &fake_mission_a &&
+                  st.pending_aborts[0].planet == kPlanet && st.pending_aborts[0].epoch == kEpoch);
+            CHECK(!st.wave_ships && !st.wave_on && st.wave_mission == nullptr && st.contract.left == 0);
+
+            // Start contract B on the exact same target before pending_aborts drain.
+            CHECK(!host_begin_offer(st, make_offer(201, 21.0), kEpoch));
+            CHECK(st.pending_aborts.size() == 1 && st.pending_aborts[0].mission == &fake_mission_a);
+            CHECK(host_accept(st, 1, 21.0, 600.0));
+            CHECK(host_accept(st, 2, 21.0, 600.0));
+            CHECK(contract_has_zero_progress(st, true));
+            CHECK(host_accept(st, 3, 21.0, 600.0));
+            CHECK(st.contract.crew.size() == 3);
+            ArmadaStartPacket pkt{};
+            CHECK(host_try_delegate(st, 0u, 1, 2, 21.0, pkt));
+            CHECK(pkt.cid == 201 && pkt.leader == 1);
+        }
+
+        // 3. Regression: delegated wave in A, then A cancels/times out/partner leaves -> B on same target
+        // must clear old delegation so 3rd player can join and B sends a fresh START immediately.
+        for (uint8_t reason : {R_CANCELLED, R_TIMEOUT, R_LEFT}) {
+            ArmadaState st;
+            CHECK(!host_begin_offer(st, make_offer(300 + reason, 10.0), kEpoch));
+            CHECK(host_accept(st, 1, 10.0, 600.0));
+            CHECK(host_accept(st, 2, 10.0, 600.0));
+            ArmadaStartPacket pkt_a{};
+            CHECK(host_try_delegate(st, 0u, 1, 2, 10.0, pkt_a));
+            CHECK(st.remote_leader == 1);
+
+            CHECK(!host_finish(st, false, reason, 15.0, 60.0, kEpoch));
+            CHECK(st.remote_leader == 0xFF && st.remote_start_t == 0.0);
+
+            CHECK(!host_begin_offer(st, make_offer(400 + reason, 16.0), kEpoch));
+            CHECK(host_accept(st, 1, 16.0, 600.0));
+            CHECK(host_accept(st, 2, 16.0, 600.0));
+            CHECK(contract_has_zero_progress(st, true));
+            CHECK(host_accept(st, 3, 16.0, 600.0));
+            CHECK(st.contract.crew.size() == 3);
+            ArmadaStartPacket pkt_b{};
+            CHECK(host_try_delegate(st, 0u, 1, 2, 16.0, pkt_b));
+            CHECK(pkt_b.cid == 400u + reason && pkt_b.leader == 1 && pkt_b.wave == 1);
+        }
+
+        // 4. Regression: stale next_wave timer and pending_host_raid from A must not leak into B.
+        {
+            ArmadaState st;
+            CHECK(!host_begin_offer(st, make_offer(500, 10.0), kEpoch));
+            CHECK(host_accept(st, 1, 10.0, 600.0));
+            CHECK(host_accept(st, 2, 10.0, 600.0));
+            st.next_wave = 50.0;
+            st.pending_host_raid = {true, kEpoch, 500, kPlace, 2};
+            CHECK(!host_finish(st, false, R_CANCELLED, 15.0, 60.0, kEpoch));
+            CHECK(!st.pending_host_raid.valid && st.next_wave == 0.0);
+
+            CHECK(!host_begin_offer(st, make_offer(501, 16.0), kEpoch));
+            CHECK(host_accept(st, 1, 16.0, 600.0));
+            CHECK(host_accept(st, 2, 16.0, 600.0));
+            ArmadaStartPacket pkt{};
+            CHECK(host_try_delegate(st, 0u, 1, 2, 16.0, pkt));
+            CHECK(pkt.cid == 501);
+        }
+
+        // 5. Regression + Control: temporary host absence during a live wave must keep wave_mission and
+        // ship progress, reject a 4th latecomer, and MUST NOT delegate/restart the live wave while the
+        // host's raid mission is still running.
+        {
+            ArmadaState st;
+            int live_mission = 0;
+            CHECK(!host_begin_offer(st, make_offer(600, 10.0), kEpoch));
+            CHECK(host_accept(st, 0, 10.0, 600.0));
+            CHECK(host_accept(st, 1, 10.0, 600.0));
+            CHECK(host_accept(st, 2, 10.0, 600.0));
+            st.wave_on = true;
+            st.wave_ships = true;
+            st.wave_mission = &live_mission;
+            st.wave_place = kPlace;
+
+            host_leave_target_planet(st, 20.0);
+            CHECK(!st.wave_on);
+            CHECK(st.wave_mission == &live_mission);
+            CHECK(st.wave_ships);
+            CHECK(st.pending_aborts.empty());
+            CHECK(!contract_has_zero_progress(st, true));
+            CHECK(!host_accept(st, 3, 21.0, 600.0));
+            CHECK(st.contract.crew.size() == 3);
+
+            // Even after next_wave cooldown passes, guests on site must NOT receive a duplicate START
+            // while the host's live raid mission is still active.
+            ArmadaStartPacket pkt{};
+            CHECK(!host_try_delegate(st, 0u, 1, 2, 30.0, pkt));
+            CHECK(st.remote_leader == 0xFF);
+        }
+
+        // 6. Control: a genuinely running second contract wave STILL prevents additional sign-ups, and
+        // result expiry cleans up finished state without dropping pending aborts.
+        {
+            ArmadaState st;
+            int mission_a = 0;
+            CHECK(!host_begin_offer(st, make_offer(700, 10.0), kEpoch));
+            CHECK(host_accept(st, 1, 10.0, 600.0));
+            CHECK(host_accept(st, 2, 10.0, 600.0));
+            st.wave_on = true;
+            st.wave_ships = true;
+            st.wave_mission = &mission_a;
+            CHECK(host_finish(st, true, R_NONE, 15.0, 60.0, kEpoch));
+            CHECK(st.pending_aborts.size() == 1);
+            CHECK(!expire_finished_contract(st, true, kEpoch));
+            CHECK(st.contract.state == S_NONE && !st.wave_ships && st.remote_leader == 0xFF);
+            CHECK(st.pending_aborts.size() == 1);
+
+            // Fresh contract B starts and genuinely begins a wave -> guest 3 is rejected.
+            CHECK(!host_begin_offer(st, make_offer(701, 80.0), kEpoch));
+            CHECK(host_accept(st, 1, 80.0, 600.0));
+            CHECK(host_accept(st, 2, 80.0, 600.0));
+            ArmadaStartPacket pkt{};
+            CHECK(host_try_delegate(st, 0u, 1, 2, 80.0, pkt));
+            CHECK(!contract_has_zero_progress(st, true));
+            CHECK(!host_accept(st, 3, 81.0, 600.0));
+            CHECK(st.contract.crew.size() == 2);
         }
     }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);
