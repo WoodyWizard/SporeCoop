@@ -1336,12 +1336,15 @@ static std::string g_slot_key[rivals::kMaxPlayers];
 static PlayerWipeState g_wipe[rivals::kMaxPlayers]{};
 static StarterTools g_starter_tools;
 static NpcRelations g_npc_rels;
+static std::set<uint32_t> g_known_living_npcs;
 static PackPetPlan g_pack_pets;
 static NpcInfluenceLimiter g_npc_inf_limiter;
 static std::set<std::pair<std::string, uint32_t>> g_chronicle_npc_awarded;
 using StoredAssign = StoredTribeClaim;
 static std::vector<StoredAssign> g_stored_assign;
 static uint32_t g_store_serial = 0;
+static std::string g_progress_world;
+static std::set<uint32_t> g_restored_conquests;
 
 inline bool active() { return g_active; }
 inline bool is_host() { return g_is_host; }
@@ -1412,8 +1415,11 @@ static void reset_harness()
     g_auto_form_count = 0;
     g_stored_assign.clear();
     g_store_serial = 0;
+    g_progress_world.clear();
+    g_restored_conquests.clear();
     g_starter_tools = {};
     g_npc_rels.clear();
+    g_known_living_npcs.clear();
     g_pack_pets.clear_all();
     g_npc_inf_limiter.clear();
     g_chronicle_npc_awarded.clear();
@@ -1822,6 +1828,339 @@ static void test_tribe_rivals_adoption_preserves_source_village_bug2168()
         CHECK(::store::adopt_command(4, argv, nullptr, slot) == 0);
         reload_from_disk();
         CHECK(rt::g_stored_assign.size() == 1 && rt::g_stored_assign[0].key == dst && rt::g_stored_assign[0].pol == 111);
+    }
+
+    ::store::features().clear();
+}
+
+// BUG-2152: Persist stable conquest ownership and Chronicle NPC award identity across session restarts,
+// restore before progress scanning (even while the guest is offline), migrate on adoption, and read legacy saves.
+static void test_tribe_rivals_conquest_restart_and_adoption_bug2152()
+{
+    printf("BUG-2152: tribe rivals conquest ownership and Chronicle awards across restart and adoption\n");
+    namespace rt = tribe_rivals_rt_harness;
+
+    const std::string slot = "game3/tribe.spo";
+    const std::string host_k = "host";
+    const std::string guest_k = ::store::key_of(1);
+    const std::string old_k = pstore::stable_key(99, "t:old_conq");
+
+    ::store::features().clear();
+    ::store::features().push_back(
+        {"tribe.rivals", rt::store_save, rt::store_adopt, rt::store_load_if_opened, rt::store_stage_adopt});
+
+    auto session_restart_and_load = [&](bool clear_store_first = true) {
+        if (clear_store_first) {
+            ::store::g_host.cur.reset(slot);
+            CHECK(::store::g_host.cur.parse(::store::g_disk_text, slot) == pstore::Parsed::Ok);
+        }
+        // Mirror kSessionEnd -> reset_runtime(true)
+        rt::g_stored_assign.clear();
+        rt::g_starter_tools = {};
+        rt::g_store_serial = 0;
+        rt::g_progress_world.clear();
+        rt::g_restored_conquests.clear();
+        rt::g_npc_rels.clear();
+        rt::g_known_living_npcs.clear();
+        rt::g_chronicle_npc_awarded.clear();
+        for (int i = 0; i < rivals::kMaxPlayers; i++) {
+            rt::g_owned[i] = {};
+            rt::g_slot_key[i].clear();
+            rt::g_waiting_village[i] = false;
+            rt::g_adopt_rebind_pending[i] = false;
+        }
+        ::store::g_host.serial++;
+        rt::store_load_if_opened();
+    };
+
+    // 1. Primary P0 regression: 1 host conquest (NPC 1) + 2 guest conquests (NPC 2, 3) + 2 free NPCs (4, 5),
+    //    threshold 3. Restart with guest offline, then rejoin, then restart again.
+    {
+        rt::reset_harness();
+        rt::store_load_if_opened();
+        rt::Village host_v{10, 40, 0, 0.f, 0.f, 0.f, 0, true, 1};
+        rt::Village guest_v{400, 120, 1, 200.f, 300.f, 50.f, 2, true, 2};
+        rt::g_owned[0] = {&host_v, host_v.serial, host_v.pol, {0.f, 0.f, 0.f}};
+        rt::g_owned[1] = {&guest_v, guest_v.serial, guest_v.pol, {200.f, 300.f, 50.f}};
+        rt::g_slot_key[1] = guest_k;
+        rt::record_stored_assign(guest_k, guest_v.pol, {200.f, 300.f, 50.f});
+
+        rt::g_npc_rels.mark_conquered(0, 1u);
+        rt::g_npc_rels.mark_conquered(1, 2u);
+        rt::g_npc_rels.mark_conquered(1, 3u);
+        rt::g_chronicle_npc_awarded.insert({host_k, 1u});
+        rt::g_chronicle_npc_awarded.insert({guest_k, 2u});
+        rt::g_chronicle_npc_awarded.insert({guest_k, 3u});
+        // Also record an allied Chronicle award on living NPC 4 to verify allied award deduplication across restart.
+        rt::g_npc_rels.set(1, 4u, NpcRel::Allied);
+        rt::g_chronicle_npc_awarded.insert({guest_k, 4u});
+
+        rt::store_save(::store::g_host.cur, 100);
+        CHECK(::store::g_host.cur.encode_checked(::store::g_disk_text));
+
+        // Control before restart: host=1, guest=3 (2 conq + 1 ally) or without ally host=1, guest=2.
+        const std::vector<uint32_t> npcs = {1u, 2u, 3u, 4u, 5u};
+        rt::g_npc_rels.set(1, 4u, NpcRel::Neutral); // keep 4 free for threshold-3 race check
+        bool both_present[rivals::kMaxPlayers] = {true, true, false, false};
+        auto ev_before = evaluate_stage_end(npcs, both_present, rt::g_npc_rels, nullptr, 2);
+        CHECK(ev_before.subjugated[0] == 1 && ev_before.subjugated[1] == 2 && ev_before.win_needed == 3 &&
+              ev_before.winner == 255);
+
+        // Control: guest-only disconnect + reconnect in same session preserves 1 vs 2.
+        rt::preserve_leaving_guest_village(1, guest_k);
+        rt::g_owned[1] = {};
+        rt::g_slot_key[1].clear();
+        CHECK(rt::g_npc_rels.restore_player(1, guest_k));
+        auto ev_reconn = evaluate_stage_end(npcs, both_present, rt::g_npc_rels, nullptr, 2);
+        CHECK(ev_reconn.subjugated[0] == 1 && ev_reconn.subjugated[1] == 2 && ev_reconn.winner == 255);
+
+        // Session restart with guest OFFLINE: persisted conquest ownership and awards must restore before scan.
+        session_restart_and_load(true);
+        CHECK(rt::g_stored_assign.size() == 1 && rt::g_stored_assign[0].pol == 400u);
+        CHECK(rt::g_npc_rels.get(0, 1u) == NpcRel::Conquered);
+        CHECK(rt::g_npc_rels.get(0, 2u) != NpcRel::Conquered);
+        CHECK(rt::g_npc_rels.get(0, 3u) != NpcRel::Conquered);
+        CHECK(rt::g_npc_rels.is_conquered_by_any(1u));
+        CHECK(rt::g_npc_rels.is_conquered_by_any(2u));
+        CHECK(rt::g_npc_rels.is_conquered_by_any(3u));
+        CHECK(rt::g_chronicle_npc_awarded.count({host_k, 1u}) == 1);
+        CHECK(rt::g_chronicle_npc_awarded.count({guest_k, 2u}) == 1);
+        CHECK(rt::g_chronicle_npc_awarded.count({guest_k, 3u}) == 1);
+        CHECK(rt::g_chronicle_npc_awarded.count({guest_k, 4u}) == 1);
+
+        // Run the production conquered-NPC scan over all 5 NPCs (1..3 conquered, 4..5 free) while guest is offline:
+        // host must NEVER receive credit or a second Chronicle award for any of 1..3.
+        auto run_scan = [&](int dead_count, int& host_awards_out) {
+            bool rels_changed = false;
+            std::set<uint32_t> live_next;
+            for (uint32_t np : npcs) {
+                bool credited = false;
+                bool conq = ((int)np <= dead_count);
+                if (rt::scan_npc_conquered_state(np, conq, rels_changed, &credited)) {
+                    if (credited && rt::g_chronicle_npc_awarded.insert({host_k, np}).second)
+                        host_awards_out += rivals::kPtsNpcFaction;
+                } else if (!rt::g_npc_rels.is_conquered_by_any(np)) {
+                    live_next.insert(np);
+                }
+            }
+            rt::g_known_living_npcs.swap(live_next);
+        };
+        int host_bonus = 0;
+        run_scan(3, host_bonus);
+        CHECK(host_bonus == 0);
+        bool host_only[rivals::kMaxPlayers] = {true, false, false, false};
+        auto ev_offline = evaluate_stage_end(npcs, host_only, rt::g_npc_rels, nullptr, 2);
+        CHECK(ev_offline.subjugated[0] == 1 && ev_offline.conquered[0] == 1 && ev_offline.subjugated[1] == 0);
+        CHECK(ev_offline.free_npc == 2 && ev_offline.win_needed == 3 && ev_offline.winner == 255);
+
+        // Guest rejoins and reclaims village 400 -> immediately recovers their 2 conquests (1 vs 2, no winner).
+        std::vector<void*> ts = {&host_v, &guest_v};
+        std::vector<TribeSite> sites = {
+            {10, 0.f, 0.f, 0.f, true, false, false, true, 100.f},
+            {400, 200.f, 300.f, 50.f, false, false, false, true, 100.f},
+        };
+        bool need = false, reclaimed = false;
+        CHECK(rt::assign_guest_tribe_from_sites(1, guest_k, &host_v, {0.f, 0.f, 0.f}, ts, sites, 20.0, rt::g_owned[1],
+                                                need, reclaimed));
+        CHECK(reclaimed && rt::g_owned[1].pol == 400u);
+        run_scan(3, host_bonus);
+        CHECK(host_bonus == 0);
+        CHECK(rt::g_npc_rels.get(0, 1u) == NpcRel::Conquered);
+        CHECK(rt::g_npc_rels.get(1, 2u) == NpcRel::Conquered);
+        CHECK(rt::g_npc_rels.get(1, 3u) == NpcRel::Conquered);
+        auto ev_rejoin = evaluate_stage_end(npcs, both_present, rt::g_npc_rels, nullptr, 2);
+        CHECK(ev_rejoin.subjugated[0] == 1 && ev_rejoin.subjugated[1] == 2 && ev_rejoin.free_npc == 2 &&
+              ev_rejoin.winner == 255);
+
+        // Save again and restart a second time -> still 1 vs 2, no duplicate Chronicle award.
+        rt::store_save(::store::g_host.cur, 200);
+        CHECK(::store::g_host.cur.encode_checked(::store::g_disk_text));
+        session_restart_and_load(true);
+        run_scan(3, host_bonus);
+        CHECK(host_bonus == 0);
+        CHECK(rt::g_npc_rels.get(0, 1u) == NpcRel::Conquered);
+        CHECK(rt::g_npc_rels.is_conquered_by_any(2u) && rt::g_npc_rels.is_conquered_by_any(3u));
+        CHECK(rt::g_chronicle_npc_awarded.count({host_k, 1u}) == 1 &&
+              rt::g_chronicle_npc_awarded.count({guest_k, 2u}) == 1 &&
+              rt::g_chronicle_npc_awarded.count({guest_k, 3u}) == 1);
+
+        // Adjacent control: restart against a world with NO conquered flags (dead=0) clears stale restored
+        // conquests so living villages are not falsely scored or locked out.
+        session_restart_and_load(true);
+        run_scan(0, host_bonus);
+        CHECK(host_bonus == 0);
+        auto ev_clean = evaluate_stage_end(npcs, both_present, rt::g_npc_rels, nullptr, 2);
+        CHECK(ev_clean.subjugated[0] == 0 && ev_clean.subjugated[1] == 0 && ev_clean.free_npc == 5 &&
+              ev_clean.winner == 255);
+    }
+
+    // 2. Adoption migration: OldPlayer conquers NPC 2 & 3 (and allied award on NPC 4); host conquers NPC 1.
+    //    After restart + failed write + successful `coop.store adopt NewPlayer OldPlayer`, NewPlayer owns 2 & 3
+    //    and inherits all Chronicle award keys across restart without false host credit.
+    {
+        rt::reset_harness();
+        rt::store_load_if_opened();
+        rt::Village host_v{10, 40, 0, 0.f, 0.f, 0.f, 0, true, 1};
+        rt::Village old_v{400, 150, 1, 200.f, 300.f, 50.f, 2, true, 2};
+        rt::g_owned[0] = {&host_v, host_v.serial, host_v.pol, {0.f, 0.f, 0.f}};
+        rt::record_stored_assign(old_k, old_v.pol, {200.f, 300.f, 50.f});
+        rt::g_npc_rels.mark_conquered(0, 1u);
+        rt::g_npc_rels.offline_by_key[old_k][2u] = NpcRel::Conquered;
+        rt::g_npc_rels.offline_by_key[old_k][3u] = NpcRel::Conquered;
+        rt::g_chronicle_npc_awarded.insert({host_k, 1u});
+        rt::g_chronicle_npc_awarded.insert({old_k, 2u});
+        rt::g_chronicle_npc_awarded.insert({old_k, 3u});
+        rt::g_chronicle_npc_awarded.insert({old_k, 4u});
+        CHECK(::store::g_host.cur.put(old_k, "OldPlayer", "tribe.rivals.owner", 1, {1}, 50));
+        rt::store_save(::store::g_host.cur, 100);
+        CHECK(::store::g_host.cur.encode_checked(::store::g_disk_text));
+
+        session_restart_and_load(true);
+        // Inject write failure first: adoption must fail cleanly without moving conquests or awards.
+        ::store::g_fail_disk_commit = true;
+        const char* argv[] = {"coop.store", "adopt", "NewPlayer", "OldPlayer"};
+        CHECK(::store::adopt_command(4, argv, nullptr, slot) != 0);
+        CHECK(rt::g_npc_rels.offline_by_key[old_k].count(2u) == 1);
+        CHECK(rt::g_chronicle_npc_awarded.count({old_k, 2u}) == 1 &&
+              rt::g_chronicle_npc_awarded.count({guest_k, 2u}) == 0);
+
+        // Retry succeeds atomically; restart and verify NewPlayer owns NPC 2 & 3 and inherits Chronicle awards.
+        ::store::g_fail_disk_commit = false;
+        CHECK(::store::adopt_command(4, argv, nullptr, slot) == 0);
+        CHECK(rt::g_chronicle_npc_awarded.count({guest_k, 2u}) == 1 &&
+              rt::g_chronicle_npc_awarded.count({guest_k, 3u}) == 1 &&
+              rt::g_chronicle_npc_awarded.count({guest_k, 4u}) == 1 &&
+              rt::g_chronicle_npc_awarded.count({old_k, 2u}) == 0);
+
+        session_restart_and_load(true);
+        CHECK(rt::g_npc_rels.get(0, 1u) == NpcRel::Conquered);
+        CHECK(rt::g_npc_rels.is_conquered_by_any(2u) && rt::g_npc_rels.is_conquered_by_any(3u));
+        CHECK(rt::g_npc_rels.restore_player(1, guest_k));
+        CHECK(rt::g_npc_rels.get(1, 2u) == NpcRel::Conquered && rt::g_npc_rels.get(1, 3u) == NpcRel::Conquered);
+        CHECK(rt::g_chronicle_npc_awarded.count({guest_k, 2u}) == 1 &&
+              rt::g_chronicle_npc_awarded.count({guest_k, 3u}) == 1 &&
+              rt::g_chronicle_npc_awarded.count({guest_k, 4u}) == 1);
+    }
+
+    // 3. Adjacent control: legacy v1 and v2 "tribe.rivals" saves (without progress record) decode cleanly,
+    //    and first-save opened_by_save() preserves in-memory live conquests before store_save runs.
+    {
+        // Legacy v1 (key + x, y, z)
+        rt::reset_harness();
+        pstore::Out legacy_v1;
+        legacy_v1.u8(1);
+        legacy_v1.str(guest_k);
+        legacy_v1.f32(200.f);
+        legacy_v1.f32(300.f);
+        legacy_v1.f32(50.f);
+        CHECK(::store::g_host.cur.put_world("tribe.rivals", 1, legacy_v1.d));
+        rt::store_load_if_opened();
+        CHECK(rt::g_stored_assign.size() == 1 && rt::g_stored_assign[0].key == guest_k &&
+              rt::g_stored_assign[0].pol == 0u && rt::g_stored_assign[0].x == 200.f);
+
+        // Legacy v2 (key + pol + x, y, z), no progress record: pre-existing conquered ruins on initial scan must
+        // NEVER be assigned to host 0 or trigger a Chronicle reward; subsequent live living->conquered fallback works.
+        rt::reset_harness();
+        pstore::Out legacy_v2;
+        legacy_v2.u8(1);
+        legacy_v2.str(guest_k);
+        legacy_v2.u32(400u);
+        legacy_v2.f32(200.f);
+        legacy_v2.f32(300.f);
+        legacy_v2.f32(50.f);
+        CHECK(::store::g_host.cur.put_world("tribe.rivals", 2, legacy_v2.d));
+        rt::store_load_if_opened();
+        CHECK(rt::g_stored_assign.size() == 1 && rt::g_stored_assign[0].key == guest_k &&
+              rt::g_stored_assign[0].pol == 400u);
+        const std::vector<uint32_t> leg_npcs = {1u, 2u, 3u, 4u, 5u};
+        int legacy_bonus = 0;
+        for (int pass = 0; pass < 2; pass++) {
+            bool rels_changed = false;
+            std::set<uint32_t> live_next;
+            for (uint32_t np : leg_npcs) {
+                bool credited = false;
+                bool conq = (np <= 3u);
+                if (rt::scan_npc_conquered_state(np, conq, rels_changed, &credited)) {
+                    if (credited && rt::g_chronicle_npc_awarded.insert({host_k, np}).second)
+                        legacy_bonus += rivals::kPtsNpcFaction;
+                } else if (!rt::g_npc_rels.is_conquered_by_any(np)) {
+                    live_next.insert(np);
+                }
+            }
+            rt::g_known_living_npcs.swap(live_next);
+        }
+        bool both_leg[rivals::kMaxPlayers] = {true, true, false, false};
+        auto ev_leg = evaluate_stage_end(leg_npcs, both_leg, rt::g_npc_rels, nullptr, 2);
+        CHECK(legacy_bonus == 0);
+        CHECK(ev_leg.subjugated[0] == 0 && ev_leg.subjugated[1] == 0 && ev_leg.free_npc == 2 &&
+              ev_leg.winner == 255);
+        CHECK(rt::g_npc_rels.is_conquered_by_any(1u) && rt::g_npc_rels.is_conquered_by_any(2u) &&
+              rt::g_npc_rels.is_conquered_by_any(3u));
+        // Now NPC 4 (previously observed alive in g_known_living_npcs) transitions to conquered -> fallback credits host once.
+        {
+            bool rels_changed = false, credited = false;
+            CHECK(rt::scan_npc_conquered_state(4u, true, rels_changed, &credited));
+            CHECK(credited && rt::g_npc_rels.get(0, 4u) == NpcRel::Conquered);
+            if (rt::g_chronicle_npc_awarded.insert({host_k, 4u}).second)
+                legacy_bonus += rivals::kPtsNpcFaction;
+            CHECK(legacy_bonus == rivals::kPtsNpcFaction);
+            credited = false;
+            CHECK(rt::scan_npc_conquered_state(4u, true, rels_changed, &credited));
+            CHECK(!credited);
+        }
+
+        // Adoption of a conquest-only player (no village claim in "tribe.rivals") while target is live:
+        // "tribe.rivals.owner" marker still enables adoption and live target receives conquests immediately.
+        rt::reset_harness();
+        rt::store_load_if_opened();
+        rt::g_npc_rels.offline_by_key[old_k][22u] = NpcRel::Conquered;
+        rt::g_chronicle_npc_awarded.insert({old_k, 22u});
+        CHECK(::store::g_host.cur.put(old_k, "OldPlayer", "tribe.rivals.owner", 1, {1}, 50));
+        rt::store_save(::store::g_host.cur, 120);
+        CHECK(::store::g_host.cur.encode_checked(::store::g_disk_text));
+        session_restart_and_load(true);
+        rt::Village live_v{401, 60, 0, 10.f, 20.f, 30.f, 1, true, 9};
+        rt::g_owned[1] = {&live_v, live_v.serial, live_v.pol, {10.f, 20.f, 30.f}};
+        rt::g_slot_key[1] = guest_k;
+        const char* argv_c[] = {"coop.store", "adopt", "NewPlayer", "OldPlayer"};
+        CHECK(::store::adopt_command(4, argv_c, nullptr, slot) == 0);
+        CHECK(rt::g_npc_rels.get(1, 22u) == NpcRel::Conquered);
+        CHECK(rt::g_chronicle_npc_awarded.count({guest_k, 22u}) == 1 &&
+              rt::g_chronicle_npc_awarded.count({old_k, 22u}) == 0);
+        session_restart_and_load(true);
+        CHECK(rt::g_npc_rels.restore_player(1, guest_k) && rt::g_npc_rels.get(1, 22u) == NpcRel::Conquered);
+
+        // Corrupt / future-version progress record: decode fails safely and future version is preserved on save.
+        {
+            pstore::Record bad_trunc{kTribeProgressVer, {1, 0}};
+            StoredTribeProgress out;
+            CHECK(!decode_stored_tribe_progress(bad_trunc, out));
+            pstore::Record future_rec{99, {0xAA, 0xBB}};
+            CHECK(!decode_stored_tribe_progress(future_rec, out));
+            rt::reset_harness();
+            CHECK(::store::g_host.cur.put_world(kTribeProgressRecord, 99, {0xAA, 0xBB}));
+            rt::store_load_if_opened();
+            rt::g_npc_rels.mark_conquered(0, 77u);
+            rt::store_save(::store::g_host.cur, 130);
+            const auto* kept = ::store::g_host.cur.get_world(kTribeProgressRecord);
+            CHECK(kept && kept->ver == 99 && kept->data == std::vector<uint8_t>({0xAA, 0xBB}));
+        }
+
+        // First-save opened_by_save(): live conquests recorded before the first store open survive into store_save.
+        rt::reset_harness();
+        rt::g_npc_rels.mark_conquered(0, 1u);
+        rt::g_npc_rels.mark_conquered(1, 2u);
+        rt::g_slot_key[1] = guest_k;
+        rt::g_chronicle_npc_awarded.insert({host_k, 1u});
+        rt::g_chronicle_npc_awarded.insert({guest_k, 2u});
+        rt::store_load_if_opened(); // empty store opened on first save
+        rt::store_save(::store::g_host.cur, 150);
+        CHECK(::store::g_host.cur.encode_checked(::store::g_disk_text));
+        session_restart_and_load(true);
+        CHECK(rt::g_npc_rels.get(0, 1u) == NpcRel::Conquered);
+        CHECK(rt::g_npc_rels.is_conquered_by_any(2u));
+        CHECK(rt::g_chronicle_npc_awarded.count({host_k, 1u}) == 1 &&
+              rt::g_chronicle_npc_awarded.count({guest_k, 2u}) == 1);
     }
 
     ::store::features().clear();
@@ -2410,6 +2749,7 @@ int main()
     }
     test_offline_reservation_budget_boundary_bug2173();
     test_tribe_rivals_adoption_preserves_source_village_bug2168();
+    test_tribe_rivals_conquest_restart_and_adoption_bug2152();
     if (g_fail) {
         printf("tribe_rivals_tests: %d FAILED\n", g_fail);
         return 1;

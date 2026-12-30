@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <map>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -376,12 +377,16 @@ struct NpcRelations {
     std::map<uint32_t, NpcRel> per_player[rivals::kMaxPlayers];
     // H2-3: stashed per-player relations keyed by stable player key while disconnected
     std::map<std::string, std::map<uint32_t, NpcRel>> offline_by_key;
+    // BUG-2152: pre-existing conquered ruins whose conqueror is unknown (e.g. legacy saves);
+    // never credited to any player or awarded Chronicle points, yet excluded from living/free NPCs.
+    std::set<uint32_t> unowned_conquered;
 
     void clear()
     {
         for (int i = 0; i < rivals::kMaxPlayers; i++)
             per_player[i].clear();
         offline_by_key.clear();
+        unowned_conquered.clear();
     }
 
     void forget_npc(uint32_t npc_pol)
@@ -392,6 +397,7 @@ struct NpcRelations {
             (void)k;
             m.erase(npc_pol);
         }
+        unowned_conquered.erase(npc_pol);
     }
 
     void stash_player(uint8_t pid, const std::string& pkey)
@@ -410,7 +416,15 @@ struct NpcRelations {
         auto it = offline_by_key.find(pkey);
         if (it == offline_by_key.end())
             return false;
-        per_player[pid] = std::move(it->second);
+        if (per_player[pid].empty()) {
+            per_player[pid] = std::move(it->second);
+        } else {
+            for (const auto& [npc_pol, rel] : it->second) {
+                auto cur = per_player[pid].find(npc_pol);
+                if (cur == per_player[pid].end() || rel == NpcRel::Conquered || cur->second != NpcRel::Conquered)
+                    per_player[pid][npc_pol] = rel;
+            }
+        }
         offline_by_key.erase(it);
         return true;
     }
@@ -422,7 +436,16 @@ struct NpcRelations {
         auto it = offline_by_key.find(from);
         if (it == offline_by_key.end())
             return;
-        offline_by_key[to] = std::move(it->second);
+        auto& dst = offline_by_key[to];
+        if (dst.empty()) {
+            dst = std::move(it->second);
+        } else {
+            for (const auto& [npc_pol, rel] : it->second) {
+                auto cur = dst.find(npc_pol);
+                if (cur == dst.end() || rel == NpcRel::Conquered || cur->second != NpcRel::Conquered)
+                    dst[npc_pol] = rel;
+            }
+        }
         offline_by_key.erase(it);
     }
 
@@ -443,6 +466,8 @@ struct NpcRelations {
     {
         if (npc_pol == 0)
             return false;
+        if (unowned_conquered.count(npc_pol) != 0)
+            return true;
         for (int p = 0; p < rivals::kMaxPlayers; p++)
             if (get((uint8_t)p, npc_pol) == NpcRel::Conquered)
                 return true;
@@ -504,9 +529,256 @@ struct NpcRelations {
             (void)k;
             m.erase(npc_pol);
         }
+        unowned_conquered.erase(npc_pol);
         set(conqueror_pid, npc_pol, NpcRel::Conquered);
     }
+
+    void mark_offline_conquered(const std::string& pkey, uint32_t npc_pol)
+    {
+        if (pkey.empty() || npc_pol == 0)
+            return;
+        for (int p = 0; p < rivals::kMaxPlayers; p++)
+            per_player[p].erase(npc_pol);
+        for (auto& [k, m] : offline_by_key) {
+            if (k != pkey)
+                m.erase(npc_pol);
+        }
+        unowned_conquered.erase(npc_pol);
+        offline_by_key[pkey][npc_pol] = NpcRel::Conquered;
+    }
+
+    void mark_unowned_conquered(uint32_t npc_pol)
+    {
+        if (npc_pol == 0 || is_conquered_by_any(npc_pol))
+            return;
+        for (int p = 0; p < rivals::kMaxPlayers; p++)
+            per_player[p].erase(npc_pol);
+        for (auto& [k, m] : offline_by_key) {
+            (void)k;
+            m.erase(npc_pol);
+        }
+        unowned_conquered.insert(npc_pol);
+    }
 };
+
+// BUG-2152: Persisted Tribe Rivals conquest ownership and claimed Chronicle NPC award identity
+// ("tribe.rivals.progress" v1), plus conservative initial-scan classification for legacy unowned ruins.
+constexpr const char* kTribeProgressRecord = "tribe.rivals.progress";
+constexpr uint16_t kTribeProgressVer = 1;
+constexpr size_t kMaxPersistedConquests = 128;
+constexpr size_t kMaxPersistedNpcAwards = 512;
+
+struct StoredNpcConquest {
+    std::string key;
+    uint32_t npc_pol = 0;
+};
+
+struct StoredNpcAward {
+    std::string key;
+    uint32_t npc_pol = 0;
+};
+
+struct StoredTribeProgress {
+    std::vector<StoredNpcConquest> conquests;
+    std::vector<StoredNpcAward> awards;
+
+    bool empty() const { return conquests.empty() && awards.empty(); }
+};
+
+inline bool is_persistable_tribe_owner_key(const std::string& k)
+{
+    return !k.empty() && !k.starts_with("slot:");
+}
+
+inline std::vector<uint8_t> encode_stored_tribe_progress(const StoredTribeProgress& prog,
+                                                         std::vector<std::string>* owners_out = nullptr)
+{
+    std::map<uint32_t, std::string> conq_map;
+    for (const auto& c : prog.conquests) {
+        if (is_persistable_tribe_owner_key(c.key) && c.npc_pol != 0 && conq_map.size() < kMaxPersistedConquests)
+            conq_map.try_emplace(c.npc_pol, c.key);
+    }
+    std::set<std::pair<std::string, uint32_t>> award_set;
+    for (const auto& a : prog.awards) {
+        if (is_persistable_tribe_owner_key(a.key) && a.npc_pol != 0 && award_set.size() < kMaxPersistedNpcAwards)
+            award_set.insert({a.key, a.npc_pol});
+    }
+    pstore::Out o;
+    o.u16((uint16_t)conq_map.size());
+    for (const auto& [pol, key] : conq_map) {
+        o.str(key);
+        o.u32(pol);
+        if (owners_out && key != "host")
+            owners_out->push_back(key);
+    }
+    o.u16((uint16_t)award_set.size());
+    for (const auto& [key, pol] : award_set) {
+        o.str(key);
+        o.u32(pol);
+        if (owners_out && key != "host")
+            owners_out->push_back(key);
+    }
+    return o.d;
+}
+
+inline bool decode_stored_tribe_progress(const pstore::Record& rec, StoredTribeProgress& out)
+{
+    out = {};
+    if (rec.ver != kTribeProgressVer)
+        return false;
+    pstore::In in(rec.data);
+    uint16_t nc = in.u16();
+    if (!in.ok || nc > kMaxPersistedConquests)
+        return false;
+    std::set<uint32_t> seen_conq;
+    out.conquests.reserve(nc);
+    for (uint16_t i = 0; i < nc; i++) {
+        std::string key = in.str();
+        uint32_t pol = in.u32();
+        if (!in.ok) {
+            out = {};
+            return false;
+        }
+        if (is_persistable_tribe_owner_key(key) && pol != 0 && seen_conq.insert(pol).second)
+            out.conquests.push_back({std::move(key), pol});
+    }
+    uint16_t na = in.u16();
+    if (!in.ok || na > kMaxPersistedNpcAwards) {
+        out = {};
+        return false;
+    }
+    std::set<std::pair<std::string, uint32_t>> seen_awards;
+    out.awards.reserve(na);
+    for (uint16_t i = 0; i < na; i++) {
+        std::string key = in.str();
+        uint32_t pol = in.u32();
+        if (!in.ok) {
+            out = {};
+            return false;
+        }
+        if (is_persistable_tribe_owner_key(key) && pol != 0 && seen_awards.insert({key, pol}).second)
+            out.awards.push_back({std::move(key), pol});
+    }
+    if (!in.end()) {
+        out = {};
+        return false;
+    }
+    return true;
+}
+
+inline bool adopt_stored_tribe_progress(StoredTribeProgress& prog, const std::string& from, const std::string& to)
+{
+    if (from.empty() || to.empty() || from == to)
+        return false;
+    bool changed = false;
+    for (auto& c : prog.conquests) {
+        if (c.key == from) {
+            c.key = to;
+            changed = true;
+        }
+    }
+    std::vector<StoredNpcAward> next_awards;
+    next_awards.reserve(prog.awards.size());
+    std::set<std::pair<std::string, uint32_t>> seen;
+    for (auto a : prog.awards) {
+        if (a.key == from) {
+            a.key = to;
+            changed = true;
+        }
+        if (seen.insert({a.key, a.npc_pol}).second)
+            next_awards.push_back(std::move(a));
+    }
+    if (changed)
+        prog.awards = std::move(next_awards);
+    return changed;
+}
+
+inline StoredTribeProgress collect_stored_tribe_progress(const NpcRelations& rels,
+                                                         const std::string (&slot_keys)[rivals::kMaxPlayers],
+                                                         const bool (&withhold_live)[rivals::kMaxPlayers],
+                                                         const std::set<std::pair<std::string, uint32_t>>& awarded)
+{
+    StoredTribeProgress prog;
+    std::map<uint32_t, std::string> by_pol;
+    const std::string host_key = is_persistable_tribe_owner_key(slot_keys[0]) ? slot_keys[0] : std::string("host");
+    for (const auto& [np, rel] : rels.per_player[0]) {
+        if (np != 0 && rel == NpcRel::Conquered)
+            by_pol[np] = host_key;
+    }
+    for (int p = 1; p < rivals::kMaxPlayers; p++) {
+        if (withhold_live[p] || !is_persistable_tribe_owner_key(slot_keys[p]))
+            continue;
+        for (const auto& [np, rel] : rels.per_player[p]) {
+            if (np != 0 && rel == NpcRel::Conquered)
+                by_pol[np] = slot_keys[p];
+        }
+    }
+    for (const auto& [okey, rmap] : rels.offline_by_key) {
+        if (!is_persistable_tribe_owner_key(okey))
+            continue;
+        for (const auto& [np, rel] : rmap) {
+            if (np != 0 && rel == NpcRel::Conquered)
+                by_pol.try_emplace(np, okey);
+        }
+    }
+    prog.conquests.reserve(by_pol.size());
+    for (const auto& [np, key] : by_pol)
+        prog.conquests.push_back({key, np});
+    prog.awards.reserve(awarded.size());
+    for (const auto& [key, np] : awarded) {
+        if (is_persistable_tribe_owner_key(key) && np != 0)
+            prog.awards.push_back({key, np});
+    }
+    return prog;
+}
+
+inline void restore_stored_tribe_progress(const StoredTribeProgress& prog, NpcRelations& rels,
+                                          const std::string (&slot_keys)[rivals::kMaxPlayers],
+                                          const bool (&withhold_live)[rivals::kMaxPlayers],
+                                          std::set<std::pair<std::string, uint32_t>>& awarded,
+                                          std::set<uint32_t>* restored_conquests_out = nullptr)
+{
+    const std::string host_key = is_persistable_tribe_owner_key(slot_keys[0]) ? slot_keys[0] : std::string("host");
+    for (const auto& c : prog.conquests) {
+        if (!is_persistable_tribe_owner_key(c.key) || c.npc_pol == 0)
+            continue;
+        if (c.key == "host" || c.key == host_key) {
+            rels.mark_conquered(0, c.npc_pol);
+        } else {
+            int live_slot = -1;
+            for (int p = 1; p < rivals::kMaxPlayers; p++) {
+                if (!withhold_live[p] && !slot_keys[p].empty() && slot_keys[p] == c.key) {
+                    live_slot = p;
+                    break;
+                }
+            }
+            if (live_slot >= 1)
+                rels.mark_conquered((uint8_t)live_slot, c.npc_pol);
+            else
+                rels.mark_offline_conquered(c.key, c.npc_pol);
+        }
+        if (restored_conquests_out)
+            restored_conquests_out->insert(c.npc_pol);
+    }
+    for (const auto& a : prog.awards) {
+        if (is_persistable_tribe_owner_key(a.key) && a.npc_pol != 0)
+            awarded.insert({a.key, a.npc_pol});
+    }
+}
+
+enum class ConqueredScanAction : uint8_t {
+    AlreadyTracked = 0, // already owned (online or offline) or marked unowned ruin
+    CreditHost = 1,     // previously observed alive in this session; fallback credit to host 0
+    MarkUnownedRuin = 2 // already conquered on initial scan with no persisted owner (legacy save)
+};
+
+inline ConqueredScanAction classify_conquered_npc_scan(uint32_t npc_pol, const NpcRelations& rels,
+                                                       bool was_known_living)
+{
+    if (npc_pol == 0 || rels.is_conquered_by_any(npc_pol))
+        return ConqueredScanAction::AlreadyTracked;
+    return was_known_living ? ConqueredScanAction::CreditHost : ConqueredScanAction::MarkUnownedRuin;
+}
 
 // BUG-1776 (TRIBE-06): Decide whether a live cRelationshipManager level change should update tracked per-player
 // NPC relations. Never overwrites Conquered; accepts direct ApplyRel updates and native drops/Allied promotions.

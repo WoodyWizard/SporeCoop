@@ -615,10 +615,12 @@ static double g_guest_away_food_hold_until = -100.0;
 static double g_host_away_food_until = -100.0;
 static uint32_t g_host_away_food_world = 0;
 
-// Persistence (store.cpp "tribe.rivals" v2): player stable key -> political ID + village position
+// Persistence (store.cpp "tribe.rivals" v2 & "tribe.rivals.progress" v1): village claims, conquests, Chronicle awards
 using StoredAssign = StoredTribeClaim;
 static std::vector<StoredAssign> g_stored_assign;
 static uint32_t g_store_serial = 0;
+static std::string g_progress_world;
+static std::set<uint32_t> g_restored_conquests;
 
 static std::string player_stable_key(uint8_t pid)
 {
@@ -4796,6 +4798,8 @@ static void queue_host_ensure_assignments(double now)
     H->run_outside_frame(host_ensure_assignments_task, nullptr);
 }
 
+static bool scan_npc_conquered_state(uint32_t np, bool is_conquered, bool& rels_changed, bool* credited_host_out);
+
 static void host_eval_tick(double now)
 {
     if (now - g_last_eval_at < 1.0)
@@ -4804,11 +4808,28 @@ static void host_eval_tick(double now)
     if (!S)
         return;
     sync_pvp_native_relations();
+    bool rels_changed = false;
+    // BUG-2152: Restore any offline/persisted NPC relations for connected guests before scanning progress,
+    // even if host_ensure_assignments is still waiting for the post-load settle window.
+    for (const auto& pl : S->players()) {
+        uint8_t pid = pl.id;
+        if (pid == 0 || !rivals::valid_player(pid) || g_adopt_rebind_pending[pid])
+            continue;
+        std::string pkey = player_stable_key(pid);
+        if (!pkey.empty() && (g_slot_key[pid].empty() || g_slot_key[pid] == pkey)) {
+            if (g_npc_rels.restore_player(pid, pkey)) {
+                if (g_slot_key[pid].empty()) {
+                    g_slot_key[pid] = pkey;
+                    g_pack_pets.restore_player(pid, pkey);
+                }
+                rels_changed = true;
+            }
+        }
+    }
     void* mgr = rel_mgr();
     auto ts = tribe::all_tribes();
     std::vector<uint32_t> npc_pols;
     std::set<uint32_t> live_npcs;
-    bool rels_changed = false;
     for (void* t : ts) {
         if (is_player_owned_tribe(t) || is_reserved_tribe(t))
             continue;
@@ -4816,12 +4837,10 @@ static void host_eval_tick(double now)
         if (!np)
             continue;
         npc_pols.push_back(np);
-        if (!tribe_conquered(t) && !g_npc_rels.is_conquered_by_any(np))
-            live_npcs.insert(np);
-        // Sync live game state for all players if conquered or relation changed natively to Allied (BUG-1587)
-        if (tribe_conquered(t) && g_npc_rels.get(0, np) != NpcRel::Conquered) {
-            if (!g_npc_rels.is_conquered_by_any(np)) {
-                g_npc_rels.mark_conquered(0, np);
+        // Sync live game state for all players if conquered or relation changed natively to Allied (BUG-1587 / BUG-2152)
+        bool credited_host = false;
+        if (scan_npc_conquered_state(np, tribe_conquered(t), rels_changed, &credited_host)) {
+            if (credited_host) {
                 note_subjugation_time(0);
                 maybe_award_npc_chronicle_points(0, np, true); // GD-43
                 if (wipe_recovery_active() && break_immunity_on_attack(g_wipe[0], now)) { // GD-10
@@ -4831,31 +4850,34 @@ static void host_eval_tick(double now)
                         tribe::C.notice(S->name_of(0) +
                                         i18n::tr(" conquered a tribe: PvP shield ended early!"));
                 }
-                rels_changed = true;
             }
-        } else if (!tribe_conquered(t) && mgr && !g_in_internal_rel && !g_npc_rels.is_conquered_by_any(np)) {
-            int max_p = g_tribe_alliance_sync_fix ? rivals::kMaxPlayers : 1;
-            for (int p = 0; p < max_p; p++) {
-                if (!g_owned[p].pol)
-                    continue;
-                NpcRel cur = g_npc_rels.get((uint8_t)p, np);
-                if (cur == NpcRel::Conquered)
-                    continue;
-                int lvl = rel_level_of(mgr, rel_value(mgr, np, g_owned[p].pol));
-                NpcRel live = rel_from_game_level(lvl, false);
-                // Sync both native Allied promotion and negative relation drops (BUG-1587 / BUG-1776 TRIBE-06)
-                if (should_sync_npc_rel_level(cur, live, false, false)) {
-                    g_npc_rels.set((uint8_t)p, np, live);
-                    if (cur != NpcRel::Allied && live == NpcRel::Allied) {
-                        note_subjugation_time((uint8_t)p);
-                        maybe_award_npc_chronicle_points((uint8_t)p, np, false); // GD-43
-                        if (p != 0) {
-                            history::record_tribe_outcome((uint8_t)p, true);
-                            host_grant_npc_tools_to_guest((uint8_t)p, t); // P1-23
-                            queue_guest_totem_segment((uint8_t)p, t, false); // Pass 2 #346 #2: defer outside Present()
+        } else {
+            if (!g_npc_rels.is_conquered_by_any(np))
+                live_npcs.insert(np);
+            if (mgr && !g_in_internal_rel && !g_npc_rels.is_conquered_by_any(np)) {
+                int max_p = g_tribe_alliance_sync_fix ? rivals::kMaxPlayers : 1;
+                for (int p = 0; p < max_p; p++) {
+                    if (!g_owned[p].pol)
+                        continue;
+                    NpcRel cur = g_npc_rels.get((uint8_t)p, np);
+                    if (cur == NpcRel::Conquered)
+                        continue;
+                    int lvl = rel_level_of(mgr, rel_value(mgr, np, g_owned[p].pol));
+                    NpcRel live = rel_from_game_level(lvl, false);
+                    // Sync both native Allied promotion and negative relation drops (BUG-1587 / BUG-1776 TRIBE-06)
+                    if (should_sync_npc_rel_level(cur, live, false, false)) {
+                        g_npc_rels.set((uint8_t)p, np, live);
+                        if (cur != NpcRel::Allied && live == NpcRel::Allied) {
+                            note_subjugation_time((uint8_t)p);
+                            maybe_award_npc_chronicle_points((uint8_t)p, np, false); // GD-43
+                            if (p != 0) {
+                                history::record_tribe_outcome((uint8_t)p, true);
+                                host_grant_npc_tools_to_guest((uint8_t)p, t); // P1-23
+                                queue_guest_totem_segment((uint8_t)p, t, false); // Pass 2 #346 #2: defer outside Present()
+                            }
                         }
+                        rels_changed = true;
                     }
-                    rels_changed = true;
                 }
             }
         }
@@ -4924,7 +4946,53 @@ static void host_eval_tick(double now)
 
 #if !defined(TRIBE_RIVALS_TEST_ONLY) || defined(TRIBE_RIVALS_STORE_TEST_ONLY)
 
-// ---- Persistence (store.cpp "tribe.rivals" v2: key + pol + pos; reads legacy v1 too) ----
+// ---- Persistence (store.cpp "tribe.rivals" v2 & "tribe.rivals.progress" v1; reads legacy v1/v2 cleanly) ----
+static void resolve_live_slot_keys(std::string (&keys)[rivals::kMaxPlayers])
+{
+    keys[0] = store::key_of(0);
+    if (keys[0].empty())
+        keys[0] = "host";
+    for (int p = 1; p < rivals::kMaxPlayers; p++) {
+        if (!g_slot_key[p].empty()) {
+            keys[p] = g_slot_key[p];
+        } else if (g_owned[p].ptr && tribe_alive(g_owned[p].ptr, g_owned[p].serial)) {
+            keys[p] = store::key_of((uint8_t)p);
+        } else {
+            keys[p].clear();
+        }
+    }
+}
+
+// BUG-2152: Reconcile a scanned NPC tribe's conquered flag against restored ownership and prior live observations.
+// Returns true if the NPC is conquered (already owned, credited to host via live fallback, or marked unowned ruin).
+static bool scan_npc_conquered_state(uint32_t np, bool is_conquered, bool& rels_changed,
+                                     bool* credited_host_out = nullptr)
+{
+    if (credited_host_out)
+        *credited_host_out = false;
+    if (!np)
+        return false;
+    if (!is_conquered) {
+        if (g_restored_conquests.erase(np) > 0) {
+            g_npc_rels.forget_npc(np);
+            rels_changed = true;
+        }
+        return false;
+    }
+    g_restored_conquests.erase(np);
+    const ConqueredScanAction act = classify_conquered_npc_scan(np, g_npc_rels, g_known_living_npcs.count(np) != 0);
+    if (act == ConqueredScanAction::CreditHost) {
+        g_npc_rels.mark_conquered(0, np);
+        rels_changed = true;
+        if (credited_host_out)
+            *credited_host_out = true;
+    } else if (act == ConqueredScanAction::MarkUnownedRuin) {
+        g_npc_rels.mark_unowned_conquered(np);
+        rels_changed = true;
+    }
+    return true;
+}
+
 static void store_load_if_opened()
 {
     pstore::Store* w = store::world();
@@ -4934,16 +5002,33 @@ static void store_load_if_opened()
     g_store_serial = ser;
     g_starter_tools.load(*w);
     g_stored_assign.clear();
-    const pstore::Record* rec = w->get_world("tribe.rivals");
-    if (!rec)
-        return;
-    decode_stored_tribe_claims(*rec, g_stored_assign);
+    if (const pstore::Record* rec = w->get_world("tribe.rivals"))
+        decode_stored_tribe_claims(*rec, g_stored_assign);
+    if (!g_progress_world.empty() && g_progress_world != w->world) {
+        g_npc_rels.clear();
+        g_chronicle_npc_awarded.clear();
+        g_restored_conquests.clear();
+    }
+    g_progress_world = w->world;
+    if (const pstore::Record* prec = w->get_world(kTribeProgressRecord)) {
+        StoredTribeProgress prog;
+        if (decode_stored_tribe_progress(*prec, prog)) {
+            std::string slot_keys[rivals::kMaxPlayers];
+            resolve_live_slot_keys(slot_keys);
+            restore_stored_tribe_progress(prog, g_npc_rels, slot_keys, g_adopt_rebind_pending,
+                                          g_chronicle_npc_awarded, &g_restored_conquests);
+        }
+    }
 }
 
 static void store_save(pstore::Store& st, int64_t now)
 {
     // BUG-2005: Save & Quit can flush the world store after mode_id() has already transitioned away from kTribe.
-    bool has_state = g_starter_tools.pair || !g_stored_assign.empty();
+    std::string slot_keys[rivals::kMaxPlayers];
+    resolve_live_slot_keys(slot_keys);
+    StoredTribeProgress progress =
+        collect_stored_tribe_progress(g_npc_rels, slot_keys, g_adopt_rebind_pending, g_chronicle_npc_awarded);
+    bool has_state = g_starter_tools.pair || !g_stored_assign.empty() || !progress.empty();
     for (int p = 1; !has_state && p < rivals::kMaxPlayers; p++)
         has_state = (g_owned[p].ptr != nullptr);
     if (!g_rivals_tribe_fix || !g_store_serial || g_store_serial != store::serial() || &st != store::world() ||
@@ -4964,37 +5049,85 @@ static void store_save(pstore::Store& st, int64_t now)
         net::Vec3 pos = tribe::tribe_pos(g_owned[p].ptr);
         record_stored_assign(k, tribe_pol(g_owned[p].ptr), pos);
     }
-    if (g_stored_assign.empty())
-        return;
     std::vector<std::string> owners;
-    auto blob = encode_stored_tribe_claims(g_stored_assign, &owners);
-    auto wr = st.put_world_checked("tribe.rivals", 2, std::move(blob));
-    if (wr == pstore::Store::PutStatus::Invalid || wr == pstore::Store::PutStatus::TooLarge) {
-        st.fail_collection("tribe.rivals world record exceeds store limits");
-        return;
+    if (!g_stored_assign.empty()) {
+        auto blob = encode_stored_tribe_claims(g_stored_assign, &owners);
+        auto wr = st.put_world_checked("tribe.rivals", 2, std::move(blob));
+        if (wr == pstore::Store::PutStatus::Invalid || wr == pstore::Store::PutStatus::TooLarge) {
+            st.fail_collection("tribe.rivals world record exceeds store limits");
+            return;
+        }
     }
-    store::mark_owners(st, "tribe.rivals.owner", owners, now);
+    if (!progress.empty()) {
+        const pstore::Record* cur_p = st.get_world(kTribeProgressRecord);
+        if (!cur_p || cur_p->ver == kTribeProgressVer) {
+            auto pblob = encode_stored_tribe_progress(progress, &owners);
+            auto pwr = st.put_world_checked(kTribeProgressRecord, kTribeProgressVer, std::move(pblob));
+            if (pwr == pstore::Store::PutStatus::Invalid || pwr == pstore::Store::PutStatus::TooLarge) {
+                st.fail_collection("tribe.rivals.progress world record exceeds store limits");
+                return;
+            }
+        }
+    }
+    if (!g_stored_assign.empty() || !progress.empty())
+        store::mark_owners(st, "tribe.rivals.owner", owners, now);
 }
 
-// BUG-2140 / BUG-2168: Pre-commit staging hook that resolves source village precedence in the candidate
-// snapshot before disk persistence without mutating live tribe_rivals state.
+// BUG-2140 / BUG-2168 / BUG-2152: Pre-commit staging hook that resolves source village precedence and migrates
+// persisted conquest ownership and Chronicle NPC awards in the candidate snapshot before disk persistence.
 static bool store_stage_adopt(pstore::Store& st, const std::string& from, const std::string& to, int64_t now)
 {
     if (!g_rivals_tribe_fix)
         return true;
-    std::vector<StoredAssign> staged;
+    std::vector<StoredAssign> staged_claims;
     if (const pstore::Record* rec = st.get_world("tribe.rivals"))
-        decode_stored_tribe_claims(*rec, staged);
+        decode_stored_tribe_claims(*rec, staged_claims);
     else if (g_store_serial && g_store_serial == store::serial() && !g_stored_assign.empty())
-        staged = g_stored_assign;
-    if (!adopt_stored_tribe_claims(staged, from, to))
+        staged_claims = g_stored_assign;
+    const bool claims_changed = adopt_stored_tribe_claims(staged_claims, from, to);
+
+    StoredTribeProgress staged_progress;
+    const pstore::Record* prec = st.get_world(kTribeProgressRecord);
+    const bool can_write_progress = (!prec || prec->ver == kTribeProgressVer);
+    if (prec && prec->ver == kTribeProgressVer) {
+        decode_stored_tribe_progress(*prec, staged_progress);
+    } else if (!prec && g_store_serial && g_store_serial == store::serial()) {
+        std::string slot_keys[rivals::kMaxPlayers];
+        resolve_live_slot_keys(slot_keys);
+        staged_progress =
+            collect_stored_tribe_progress(g_npc_rels, slot_keys, g_adopt_rebind_pending, g_chronicle_npc_awarded);
+    }
+    const bool progress_changed = can_write_progress && adopt_stored_tribe_progress(staged_progress, from, to);
+    if (!claims_changed && !progress_changed)
         return true;
+
     std::vector<std::string> owners;
-    auto blob = encode_stored_tribe_claims(staged, &owners);
-    auto wr = st.put_world_checked("tribe.rivals", 2, std::move(blob));
-    if (wr == pstore::Store::PutStatus::Invalid || wr == pstore::Store::PutStatus::TooLarge) {
-        st.fail_collection("tribe.rivals world record exceeds store limits during adopt");
-        return false;
+    if (claims_changed) {
+        auto blob = encode_stored_tribe_claims(staged_claims, &owners);
+        auto wr = st.put_world_checked("tribe.rivals", 2, std::move(blob));
+        if (wr == pstore::Store::PutStatus::Invalid || wr == pstore::Store::PutStatus::TooLarge) {
+            st.fail_collection("tribe.rivals world record exceeds store limits during adopt");
+            return false;
+        }
+    } else {
+        for (const auto& sa : staged_claims)
+            if (!sa.key.empty() && sa.key != "host")
+                owners.push_back(sa.key);
+    }
+    if (progress_changed) {
+        auto pblob = encode_stored_tribe_progress(staged_progress, &owners);
+        auto pwr = st.put_world_checked(kTribeProgressRecord, kTribeProgressVer, std::move(pblob));
+        if (pwr == pstore::Store::PutStatus::Invalid || pwr == pstore::Store::PutStatus::TooLarge) {
+            st.fail_collection("tribe.rivals.progress world record exceeds store limits during adopt");
+            return false;
+        }
+    } else {
+        for (const auto& c : staged_progress.conquests)
+            if (!c.key.empty() && c.key != "host")
+                owners.push_back(c.key);
+        for (const auto& a : staged_progress.awards)
+            if (!a.key.empty() && a.key != "host")
+                owners.push_back(a.key);
     }
     store::mark_owners(st, "tribe.rivals.owner", owners, now);
     return true;
@@ -5023,6 +5156,17 @@ static void store_adopt(const std::string& from, const std::string& to)
         }
     }
     g_npc_rels.adopt_key(from, to);
+    // BUG-2152: When the adopting target is already live without a pending village rebind, immediately merge
+    // their adopted offline conquests/relations into the active slot.
+    for (int p = 1; p < rivals::kMaxPlayers; p++) {
+        if (g_adopt_rebind_pending[p])
+            continue;
+        const bool slot_matches = (g_slot_key[p] == to) ||
+                                  (g_owned[p].ptr && tribe_alive(g_owned[p].ptr, g_owned[p].serial) &&
+                                   store::key_of((uint8_t)p) == to);
+        if (slot_matches)
+            g_npc_rels.restore_player((uint8_t)p, to);
+    }
     g_pack_pets.adopt_key(from, to);
     g_npc_inf_limiter.adopt_key(from, to);
     {
@@ -5528,6 +5672,8 @@ static void reset_runtime(bool restore_game)
     g_pending_guest_totems.clear();
     g_guest_totems_queued = false;
     g_chronicle_npc_awarded.clear();
+    g_progress_world.clear();
+    g_restored_conquests.clear();
     g_last_prot_alert.clear();
     g_recent_pvp_targets.clear();
     g_guest_npc_rels_rx = false;
