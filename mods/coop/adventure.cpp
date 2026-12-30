@@ -336,7 +336,6 @@ static std::unordered_map<uint32_t, game::LiveRef> g_paired_vehicles; // host_ke
 static std::unordered_map<uint32_t, uint32_t> g_vehicle_local_to_host; // local vehicle serial -> host_key (BUG-1738)
 static FollowerProposalDedup g_proposal_dedup;                         // follower goal proposal dedup (BUG-1737)
 static Kind6HoldTracker g_kind6_holds;                                 // per-peer Kind 6 hold tracker (prevents ping-pong)
-static GoalVisitedTracker g_goal_visited;                              // leader Kind 1 / Kind 9 visited object dedup
 static PoisonDotTracker g_poison_dots;                                 // deduplicated 0.25 s Poison Blade DoTs (damageType 7)
 static std::unordered_map<uint32_t, game::LiveRef> g_poison_dot_refs;  // target serial -> LiveRef for active DoTs
 
@@ -1383,7 +1382,6 @@ static void reset_guest_run_state(void* pm, bool reset_journal, bool preserve_li
     g_vehicle_local_to_host.clear();
     g_proposal_dedup.reset();
     g_guest_journal.reset_local_holds(g_kind6_holds, my_id(), preserve_lives);
-    g_goal_visited.reset();
     g_adv_jobs.clear();
     g_buildings.clear();
     g_local_bldg_deaths.clear();
@@ -1427,7 +1425,6 @@ static void reset_adventure_state(const char* why)
     g_vehicle_local_to_host.clear();
     g_proposal_dedup.reset();
     g_kind6_holds.reset();
-    g_goal_visited.reset();
     g_adv_jobs.clear();
     g_unpaired_hosts.reset();
     g_spawned_missing.clear();
@@ -1930,7 +1927,6 @@ static void host_start_fresh_run(void* pm, int32_t act, int32_t state, const cha
     g_paired_vehicles.clear();
     g_vehicle_local_to_host.clear();
     g_kind6_holds.reset();
-    g_goal_visited.reset();
     g_adv_jobs.clear();
     g_poison_dots.clear();
     g_poison_dot_refs.clear();
@@ -2098,10 +2094,9 @@ static void SK_THISCALL h_CreditGoal(void* play, void* goal, void* spatial1, voi
             // A pending Bring uncredit may already have reduced the journal below native progress.
             if (gd.kind != kGoalKindBring || !g_host_journal.goal_counts.count(HostJournal::goal_key(gd.act, gd.slot)))
                 g_host_journal.seed_goal_count(gd.act, gd.slot, (uint32_t)std::max(0, before));
-            if ((gd.kind == kGoalKindMoveTo || gd.kind == kGoalKindGive) && gd.object_id != 0) {
-                if (!g_goal_visited.mark_visited(gd.act, gd.slot, gd.object_id))
-                    return;
-            }
+            if (goal_tracks_visited_objects(gd.kind) && gd.object_id != 0 &&
+                g_host_journal.visited.is_visited(gd.act, gd.slot, gd.object_id))
+                return;
             if (gd.required == 0) {
                 auto it = g_host_journal.goal_counts.find(HostJournal::goal_key(gd.act, gd.slot));
                 if (it != g_host_journal.goal_counts.end() && it->second >= 1u)
@@ -2122,6 +2117,9 @@ static void SK_THISCALL h_CreditGoal(void* play, void* goal, void* spatial1, voi
             }
             return;
         }
+        if (goal_tracks_visited_objects(gd.kind) && gd.object_id != 0 &&
+            g_host_journal.visited.is_visited(gd.act, gd.slot, gd.object_id))
+            return;
         o_CreditGoal(play, goal, spatial1, spatial2);
         int32_t after = skg::field<int32_t>(goal, 0x04);
         if (gd.kind == kGoalKindBring &&
@@ -2129,8 +2127,6 @@ static void SK_THISCALL h_CreditGoal(void* play, void* goal, void* spatial1, voi
             g_kind6_holds.add_hold(gd.act, gd.slot, my_id(), gd.required);
         }
         if (after > before) {
-            if ((gd.kind == kGoalKindMoveTo || gd.kind == kGoalKindGive) && gd.object_id != 0)
-                g_goal_visited.mark_visited(gd.act, gd.slot, gd.object_id);
             gd.required = std::min(gd.required, wire::adventure::kMaxGoalCount);
             gd.count = std::min((uint32_t)after, wire::adventure::kMaxGoalCount);
             const JournalEntry* e = play_full_enabled()
@@ -5591,7 +5587,8 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
         w.act = g_host_journal.current_act;
         w.state = state >= 0 ? (uint32_t)state : 0u;
         w.seq = g_host_journal.next_seq;
-        send_to_peer(from, wire::adventure::K_WELCOME, WithBringHolds{w, g_kind6_holds, w.act}, true);
+        send_to_peer(from, wire::adventure::K_WELCOME,
+                     WithBringHolds{w, g_kind6_holds, w.act, &g_host_journal.visited}, true);
 
         uint32_t since = (msg.hdr.run_id == g_host_journal.run_id && !new_visitor) ? msg.last_seq : 0u;
         auto replay = g_host_journal.entries_after(since, GuestJournal::kMaxPending);
@@ -5622,7 +5619,8 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
             return;
         bool is_new = g_guest_journal.on_welcome(msg.hdr.mission, msg.hdr.run_id, msg.act, msg.state, msg.seq,
                                                  msg.visitor_id != 0 && msg.visitor_id == g_visitor_nonce);
-        g_guest_journal.shared_holds.read_tail(r);
+        if (g_guest_journal.shared_holds.read_tail(r))
+            g_guest_journal.visited_objects.read_tail(r);
         if (is_new) {
             g_guest_finished_run = 0;
             bool av_dead = false;
@@ -5652,9 +5650,6 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
         FlushBringHolds flush{state};
         if (msg.goal.kind == kGoalKindBring)
             g_kind6_holds.add_hold(msg.goal.act, msg.goal.slot, from, msg.goal.required);
-        if ((msg.goal.kind == kGoalKindMoveTo || msg.goal.kind == kGoalKindGive) && msg.goal.object_id != 0 &&
-            !g_goal_visited.mark_visited(msg.goal.act, msg.goal.slot, msg.goal.object_id))
-            return;
         if (const JournalEntry* e = g_host_journal.commit_goal(msg.goal)) {
             g_goals_sent++;
             AdvNativeJob job;
@@ -5684,10 +5679,6 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
                 return;
             }
         }
-        if (msg.delta > 0 && (msg.goal.kind == kGoalKindMoveTo || msg.goal.kind == kGoalKindGive) &&
-            msg.goal.object_id != 0 &&
-            !g_goal_visited.mark_visited(msg.goal.act, msg.goal.slot, msg.goal.object_id))
-            return;
         if (const JournalEntry* e = g_host_journal.commit_goal_delta(msg.goal, msg.delta)) {
             AdvNativeJob job;
             job.run_id = g_host_journal.run_id;
@@ -5719,7 +5710,8 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
         e.kind = EntryKind::Goal;
         e.goal = msg.goal;
         if (e.goal.kind == kGoalKindBring)
-            g_guest_journal.shared_holds.read_tail(r);
+            if (g_guest_journal.shared_holds.read_tail(r))
+            g_guest_journal.visited_objects.read_tail(r);
         g_guest_journal.enqueue(e);
         break;
     }
@@ -5734,7 +5726,8 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
         e.kind = EntryKind::GoalUncredit;
         e.goal = msg.goal;
         if (e.goal.kind == kGoalKindBring)
-            g_guest_journal.shared_holds.read_tail(r);
+            if (g_guest_journal.shared_holds.read_tail(r))
+            g_guest_journal.visited_objects.read_tail(r);
         g_guest_journal.enqueue(e);
         break;
     }
@@ -6148,12 +6141,14 @@ static void apply_leader_info(const ext::LeaderInfo& info)
             const uint32_t old_guest_run = g_guest_journal.run_id;
             auto saved_holds = g_guest_journal.take_handoff_holds(info.mission, preserve_lives);
             auto saved_collect = g_guest_journal.take_handoff_collect(info.mission, preserve_lives);
+            auto saved_visited = g_guest_journal.take_handoff_visited(info.mission, preserve_lives);
             if (preserve_lives && old_guest_run != 0)
                 merge_queued_collect_jobs(saved_collect, g_adv_jobs, old_guest_run);
             reset_guest_run_state(pm, true, preserve_lives);
             host_ensure_run(pm, act >= 0 ? act : 0, state >= 0 ? state : 0);
             if (preserve_lives) {
                 g_kind6_holds = std::move(saved_holds);
+                g_host_journal.adopt_visited(saved_visited);
                 g_party_lives = saved_lives;
                 g_guest_respawn = saved_respawn;
                 g_guest_respawn.lives_remaining = g_party_lives.lives_remaining;

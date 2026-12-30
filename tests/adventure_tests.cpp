@@ -3457,11 +3457,227 @@ static void test_bug2159_collect_handoff_late_join_replay()
     CHECK(leader3.entries_after(0)[0].goal.target == 0xBBBBu && leader3.entries_after(0)[0].goal.count == 2u);
 }
 
+static void test_bug2162_move_to_visited_handoff_and_compaction()
+{
+    printf("adventure: BUG-2162 credited MoveTo/Give object IDs preserved across double handoff, compaction, and reset\n");
+    using namespace adventure;
+    using namespace wire::adventure;
+    const wire::Key3 mission{{11, 22, 33}};
+    const uint32_t kLandmarkA = 1234u;
+    const uint32_t kLandmarkB = 2345u;
+    const uint32_t kLandmarkC = 3456u;
+    const GoalData move_a{0, 0, kGoalKindMoveTo, 10, 0, 2, kLandmarkA, 1};
+    const GoalData move_b{0, 0, kGoalKindMoveTo, 10, 0, 2, kLandmarkB, 1};
+
+    // 1. Regression: visit landmark A under Leader 0, change leader TWICE (0 -> 1 -> 2), revisit A then B.
+    // Count must stay 1 on revisiting A and advance to 2 only on B.
+    {
+        HostJournal leader0;
+        leader0.start_run(mission, 71, 0);
+        Kind6HoldTracker holds0;
+        const auto* e1 = leader0.commit_goal_delta(move_a, 1);
+        CHECK(e1 && e1->seq == 1 && e1->goal.count == 1 && e1->goal.object_id == kLandmarkA);
+        CHECK(leader0.commit_goal_delta(move_a, 1) == nullptr); // duplicate on same leader rejected
+
+        GuestJournal f1, f2;
+        CHECK(f1.on_welcome(mission, 71, 0, 3, 0));
+        CHECK(f2.on_welcome(mission, 71, 0, 3, 0));
+        CHECK(f1.enqueue(*e1) && f2.enqueue(*e1));
+        CHECK(f1.visited_objects.is_visited(0, 0, kLandmarkA));
+        CHECK(f2.visited_objects.is_visited(0, 0, kLandmarkA));
+
+        // First handoff: Leader 0 -> Follower 1 (Leader 1, run_id 72).
+        auto vis1 = f1.take_handoff_visited(mission, true);
+        f1.reset();
+        HostJournal leader1;
+        leader1.start_run(mission, 72, 0);
+        leader1.seed_goal_count(0, 0, 1);
+        leader1.adopt_visited(vis1);
+        CHECK(leader1.commit_goal_delta(move_a, 1) == nullptr); // Leader 1 rejects revisiting A!
+        CHECK(leader1.goal_counts[HostJournal::goal_key(0, 0)] == 1u);
+
+        // Follower 2 resets for Leader 1 and receives Leader 1's K_WELCOME (carrying visited tail).
+        std::vector<uint8_t> welcome_bytes;
+        leader1.broadcast_welcome(holds0, 3, true, [&](const auto& msg) { welcome_bytes = encode_msg(msg); });
+        CHECK(!welcome_bytes.empty());
+        f2.reset();
+        {
+            net::Reader r(welcome_bytes.data(), welcome_bytes.size());
+            Welcome w;
+            CHECK(w.read(r));
+            CHECK(f2.on_welcome(w.hdr.mission, w.hdr.run_id, w.act, w.state, w.seq, false));
+            CHECK(f2.shared_holds.read_tail(r));
+            CHECK(f2.visited_objects.read_tail(r) && r.left() == 0);
+        }
+        CHECK(f2.visited_objects.is_visited(0, 0, kLandmarkA));
+
+        // Second handoff: Leader 1 -> Follower 2 (Leader 2, run_id 73) with no intermediate MoveTo updates.
+        auto vis2 = f2.take_handoff_visited(mission, true);
+        f2.reset();
+        HostJournal leader2;
+        leader2.start_run(mission, 73, 0);
+        leader2.seed_goal_count(0, 0, 1);
+        leader2.adopt_visited(vis2);
+
+        // Revisit A -> stays 1; visit B -> advances to 2!
+        CHECK(leader2.commit_goal_delta(move_a, 1) == nullptr);
+        CHECK(leader2.goal_counts[HostJournal::goal_key(0, 0)] == 1u);
+        const auto* e2 = leader2.commit_goal_delta(move_b, 1);
+        CHECK(e2 && e2->goal.count == 2u && e2->goal.object_id == kLandmarkB);
+        CHECK(leader2.goal_counts[HostJournal::goal_key(0, 0)] == 2u);
+    }
+
+    // 2. Compaction beyond journal capacity (kMaxEntries = 4096):
+    // Visit A and B on a 3-landmark MoveTo goal, churn > kMaxEntries entries so A is evicted from baseline,
+    // admit late-joining Visitor 3, promote Visitor 3 -> both A and B remain rejected, only C reaches 3/3.
+    {
+        HostJournal leader;
+        leader.start_run(mission, 81, 0);
+        Kind6HoldTracker holds;
+        GoalData m3_a{0, 0, kGoalKindMoveTo, 10, 0, 3, kLandmarkA, 1};
+        GoalData m3_b{0, 0, kGoalKindMoveTo, 10, 0, 3, kLandmarkB, 1};
+        GoalData m3_c{0, 0, kGoalKindMoveTo, 10, 0, 3, kLandmarkC, 1};
+        CHECK(leader.commit_goal_delta(m3_a, 1) != nullptr);
+        CHECK(leader.commit_goal_delta(m3_b, 1) != nullptr);
+        GoalData churn{0, 2, kGoalKindBring, 99, 0, 2, 0, 0};
+        for (size_t i = 0; i < HostJournal::kMaxEntries + 64; ++i)
+            CHECK(leader.commit_goal_delta(churn, (i % 2 == 0) ? 1 : -1) != nullptr);
+        CHECK(leader.entries.size() == HostJournal::kMaxEntries);
+        // Baseline only keeps the last entry for slot 0 (landmark B), yet HostJournal::visited keeps both A and B!
+        CHECK(leader.visited.is_visited(0, 0, kLandmarkA) && leader.visited.is_visited(0, 0, kLandmarkB));
+
+        // Late-joining Visitor 3 receives K_WELCOME (with visited tail) + compacted replay.
+        Welcome w{{mission, leader.run_id}, 55, leader.current_act, 3, leader.next_seq};
+        auto wbytes = encode_msg(WithBringHolds{w, holds, leader.current_act, &leader.visited});
+        GuestJournal visitor;
+        {
+            net::Reader r(wbytes.data(), wbytes.size());
+            Welcome dec;
+            CHECK(dec.read(r));
+            CHECK(visitor.on_welcome(dec.hdr.mission, dec.hdr.run_id, dec.act, dec.state, dec.seq));
+            CHECK(visitor.shared_holds.read_tail(r));
+            CHECK(visitor.visited_objects.read_tail(r) && r.left() == 0);
+        }
+        for (const auto& e : leader.entries_after(0, GuestJournal::kMaxPending))
+            visitor.enqueue(e);
+        CHECK(visitor.visited_objects.is_visited(0, 0, kLandmarkA));
+        CHECK(visitor.visited_objects.is_visited(0, 0, kLandmarkB));
+
+        // Promote late-joining Visitor 3 -> A and B still rejected; C advances 2 -> 3.
+        auto vis = visitor.take_handoff_visited(mission, true);
+        HostJournal promoted;
+        promoted.start_run(mission, 82, 0);
+        promoted.seed_goal_count(0, 0, 2);
+        promoted.adopt_visited(vis);
+        CHECK(promoted.commit_goal_delta(m3_a, 1) == nullptr);
+        CHECK(promoted.commit_goal_delta(m3_b, 1) == nullptr);
+        CHECK(promoted.goal_counts[HostJournal::goal_key(0, 0)] == 2u);
+        const auto* ec = promoted.commit_goal_delta(m3_c, 1);
+        CHECK(ec && ec->goal.count == 3u && promoted.goal_counts[HostJournal::goal_key(0, 0)] == 3u);
+    }
+
+    // 3. Scoping & fresh-run controls: act/slot scoping, Give/Deliver, restart isolation, and new run lets A count again.
+    {
+        HostJournal hj;
+        hj.start_run(mission, 90, 0);
+        CHECK(hj.commit_goal_delta(move_a, 1) != nullptr);
+        // Same object_id in different slot is allowed.
+        GoalData slot1{0, 1, kGoalKindMoveTo, 10, 0, 2, kLandmarkA, 1};
+        CHECK(hj.commit_goal_delta(slot1, 1) != nullptr);
+        // Give/Deliver also deduplicates by object_id.
+        GoalData give_a{0, 2, kGoalKindGive, 10, 0, 2, kLandmarkA, 1};
+        CHECK(hj.commit_goal_delta(give_a, 1) != nullptr);
+        CHECK(hj.commit_goal_delta(give_a, 1) == nullptr);
+        // Act scoping: advancing to Act 1 allows kLandmarkA in Act 1, and adopt_visited in Act 1 drops Act 0 entries.
+        CHECK(hj.commit_act(1) == HostJournal::ActResult::Committed);
+        GoalData act1_a{1, 0, kGoalKindMoveTo, 10, 0, 2, kLandmarkA, 1};
+        CHECK(hj.commit_goal_delta(act1_a, 1) != nullptr);
+        CHECK(hj.commit_goal_delta(act1_a, 1) == nullptr);
+
+        GuestJournal gj;
+        CHECK(gj.on_welcome(mission, 90, 0, 3, 0));
+        CHECK(gj.enqueue({1, EntryKind::Goal, move_a}));
+        CHECK(gj.take_handoff_visited(mission, false).visited.empty());
+        CHECK(gj.take_handoff_visited(wire::Key3{{9, 9, 9}}, true).visited.empty());
+        auto act0_vis = gj.take_handoff_visited(mission, true);
+        HostJournal act1_new;
+        act1_new.start_run(mission, 91, 1);
+        act1_new.adopt_visited(act0_vis);
+        CHECK(!act1_new.visited.is_visited(0, 0, kLandmarkA));
+        CHECK(!act1_new.visited.is_visited(1, 0, kLandmarkA));
+
+        // Fresh run on Act 0 allows landmark A to count again!
+        hj.start_run(mission, 92, 0);
+        const auto* ef = hj.commit_goal_delta(move_a, 1);
+        CHECK(ef && ef->goal.count == 1u);
+        CHECK(hj.commit_goal_delta(move_b, 1) != nullptr);
+        CHECK(hj.goal_counts[HostJournal::goal_key(0, 0)] == 2u);
+    }
+
+    // 4. Wire compatibility and truncation rejection for GoalVisitedTracker tail on K_WELCOME.
+    {
+        Kind6HoldTracker holds;
+        GoalVisitedTracker empty_vis, non_empty;
+        non_empty.mark_visited(0, 0, kLandmarkA);
+        non_empty.mark_visited(0, 0, kLandmarkB);
+        Welcome w{{mission, 95}, 7, 0, 3, 2};
+
+        // Empty visited set adds zero trailing bytes (100% legacy identical).
+        auto legacy_bytes = encode_msg(WithBringHolds{w, holds, 0u});
+        auto empty_bytes = encode_msg(WithBringHolds{w, holds, 0u, &empty_vis});
+        CHECK(legacy_bytes == empty_bytes);
+
+        // Non-empty visited tail: legacy 0.8.15 reader still reads Welcome + Kind6HoldTracker cleanly.
+        auto with_vis = encode_msg(WithBringHolds{w, holds, 0u, &non_empty});
+        CHECK(with_vis.size() > legacy_bytes.size());
+        {
+            net::Reader old_r(with_vis.data(), with_vis.size());
+            Welcome dec;
+            Kind6HoldTracker dec_holds;
+            CHECK(dec.read(old_r) && dec_holds.read_tail(old_r));
+        }
+
+        // New reader reading legacy K_WELCOME (no visited tail) succeeds and keeps existing visited entries.
+        {
+            GoalVisitedTracker keep = non_empty;
+            net::Reader r(legacy_bytes.data(), legacy_bytes.size());
+            Welcome dec;
+            Kind6HoldTracker dec_holds;
+            CHECK(dec.read(r) && dec_holds.read_tail(r) && keep.read_tail(r));
+            CHECK(keep.is_visited(0, 0, kLandmarkA) && keep.is_visited(0, 0, kLandmarkB));
+        }
+
+        // Every strict prefix of the visited tail is rejected without mutating existing state.
+        const size_t tail_off = legacy_bytes.size();
+        for (size_t cut = tail_off + 1; cut < with_vis.size(); ++cut) {
+            GoalVisitedTracker probe;
+            probe.mark_visited(0, 1, 9999u);
+            net::Reader r(with_vis.data(), cut);
+            Welcome dec;
+            Kind6HoldTracker dec_holds;
+            CHECK(dec.read(r) && dec_holds.read_tail(r) && !probe.read_tail(r));
+            CHECK(probe.is_visited(0, 1, 9999u) && !probe.is_visited(0, 0, kLandmarkA));
+        }
+
+        // Malformed tag / zero object_id rejected.
+        auto bad_tag = with_vis;
+        bad_tag[tail_off] = 0xFFu;
+        {
+            GoalVisitedTracker probe;
+            net::Reader r(bad_tag.data(), bad_tag.size());
+            Welcome dec;
+            Kind6HoldTracker dec_holds;
+            CHECK(dec.read(r) && dec_holds.read_tail(r) && !probe.read_tail(r));
+        }
+    }
+}
+
 int main()
 {
     test_bug2154_departed_captain_rescue_filter();
     test_bug2158_paused_collect_handoff();
     test_bug2159_collect_handoff_late_join_replay();
+    test_bug2162_move_to_visited_handoff_and_compaction();
     test_paused_bring_handoff();
     test_large_bring_departure();
     test_bring_local_delta_between_ticks();

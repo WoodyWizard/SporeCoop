@@ -1106,26 +1106,18 @@ struct Kind6HoldTracker {
     }
 };
 
-template <class Message>
-struct WithBringHolds {
-    Message base;
-    const Kind6HoldTracker& holds;
-    uint32_t act;
-    void write(net::Writer& w) const
-    {
-        base.write(w);
-        if constexpr (requires { base.goal; })
-            if (base.goal.kind != kGoalKindBring)
-                return;
-        holds.write_tail(w, act);
-    }
-};
-template <class Message>
-WithBringHolds(Message, const Kind6HoldTracker&, uint32_t) -> WithBringHolds<Message>;
+inline bool goal_tracks_visited_objects(uint32_t kind)
+{
+    return kind == kGoalKindMoveTo || kind == kGoalKindGive;
+}
 
-// Tracks visited scenario object identities per (act, slot) on Leader so multi-count Move-To (Kind 1)
-// and Give/Deliver (Kind 9) goals never double-credit when two captains visit/deliver the same object.
+// Tracks visited scenario object identities per (act, slot) on Leader and Followers so multi-count Move-To (Kind 1)
+// and Give/Deliver (Kind 9) goals never double-credit across captains, compaction, or leadership handoffs (BUG-2162).
 struct GoalVisitedTracker {
+    static constexpr uint8_t kTailTag = 0x56u; // 'V': optional trailing snapshot on K_WELCOME
+    static constexpr uint8_t kMaxWirePerSlot = 64u;
+    static constexpr size_t kMaxWireTotal = 200u;
+
     std::map<uint64_t, std::unordered_set<uint32_t>> visited;
 
     static uint64_t key(uint32_t act, uint32_t slot) { return ((uint64_t)act << 32) | slot; }
@@ -1147,7 +1139,106 @@ struct GoalVisitedTracker {
         auto it = visited.find(key(act, slot));
         return it != visited.end() && it->second.count(obj_id) != 0;
     }
+
+    // Optional trailing snapshot on K_WELCOME (written only when `act` has at least one visited object,
+    // so empty sets keep K_WELCOME byte-identical and legacy 0.8.15 readers ignore the trailing bytes).
+    void write_tail(net::Writer& w, uint32_t act) const
+    {
+        static_assert(wire::adventure::kMaxGoalSlot < 16);
+        if (act > wire::adventure::kMaxAct)
+            return;
+        std::vector<uint32_t> by_slot[16];
+        uint16_t mask = 0;
+        size_t total = 0;
+        for (uint32_t slot = 0; slot <= wire::adventure::kMaxGoalSlot && total < kMaxWireTotal; ++slot) {
+            auto it = visited.find(key(act, slot));
+            if (it == visited.end() || it->second.empty())
+                continue;
+            std::vector<uint32_t> ids(it->second.begin(), it->second.end());
+            std::sort(ids.begin(), ids.end());
+            ids.erase(std::remove(ids.begin(), ids.end(), 0u), ids.end());
+            size_t cap = std::min<size_t>(kMaxWirePerSlot, kMaxWireTotal - total);
+            if (ids.size() > cap)
+                ids.resize(cap);
+            if (ids.empty())
+                continue;
+            mask |= (uint16_t)(1u << slot);
+            total += ids.size();
+            by_slot[slot] = std::move(ids);
+        }
+        if (mask == 0)
+            return;
+        w.u8(kTailTag);
+        w.u8((uint8_t)act);
+        w.u16(mask);
+        for (uint32_t slot = 0; slot <= wire::adventure::kMaxGoalSlot; ++slot) {
+            if (!(mask & (1u << slot)))
+                continue;
+            w.u8((uint8_t)by_slot[slot].size());
+            for (uint32_t id : by_slot[slot])
+                w.u32(id);
+        }
+    }
+
+    bool read_tail(net::Reader& r)
+    {
+        if (!r.left())
+            return true; // legacy leader or no visited landmarks in this act
+        const uint8_t tag = r.u8();
+        const uint32_t act = r.u8();
+        const uint16_t mask = r.u16();
+        if (!r.ok() || tag != kTailTag || act > wire::adventure::kMaxAct || mask == 0)
+            return false;
+        std::map<uint64_t, std::unordered_set<uint32_t>> parsed;
+        size_t total = 0;
+        for (uint32_t slot = 0; slot <= wire::adventure::kMaxGoalSlot; ++slot) {
+            if (!(mask & (1u << slot)))
+                continue;
+            const uint8_t count = r.u8();
+            if (!r.ok() || count == 0 || count > kMaxWirePerSlot || total + count > kMaxWireTotal)
+                return false;
+            auto& dst = parsed[key(act, slot)];
+            for (uint8_t i = 0; i < count; ++i) {
+                const uint32_t obj = r.u32();
+                if (!r.ok() || obj == 0)
+                    return false;
+                dst.insert(obj);
+            }
+            total += count;
+        }
+        for (auto it = visited.begin(); it != visited.end();) {
+            if ((uint32_t)(it->first >> 32) == act)
+                it = visited.erase(it);
+            else
+                ++it;
+        }
+        for (auto& kv : parsed)
+            visited[kv.first] = std::move(kv.second);
+        return true;
+    }
 };
+
+template <class Message>
+struct WithBringHolds {
+    Message base;
+    const Kind6HoldTracker& holds;
+    uint32_t act;
+    const GoalVisitedTracker* visited = nullptr;
+    void write(net::Writer& w) const
+    {
+        base.write(w);
+        if constexpr (requires { base.goal; })
+            if (base.goal.kind != kGoalKindBring)
+                return;
+        holds.write_tail(w, act);
+        if (visited)
+            visited->write_tail(w, act);
+    }
+};
+template <class Message>
+WithBringHolds(Message, const Kind6HoldTracker&, uint32_t) -> WithBringHolds<Message>;
+template <class Message>
+WithBringHolds(Message, const Kind6HoldTracker&, uint32_t, const GoalVisitedTracker*) -> WithBringHolds<Message>;
 
 // P0-23: ApplyAttackEffect (EP1 0x00C20390) returns bTargetDead (true ONLY when target died).
 // Ability FX tracking must run on both lethal and non-lethal hits whenever want_track is true.
@@ -1570,6 +1661,8 @@ struct HostJournal {
     std::map<std::pair<EntryKind, uint64_t>, JournalEntry> baseline;
     // Per (act, slot) highest credited count recorded in this run (prevents duplicate commits)
     std::map<uint64_t, uint32_t> goal_counts;
+    // Per (act, slot) credited MoveTo/Give object IDs preserved across compaction and handoffs (BUG-2162)
+    GoalVisitedTracker visited;
     // Per non-creature object_id highest death count recorded
     std::unordered_map<uint32_t, uint8_t> object_deaths;
 
@@ -1608,6 +1701,7 @@ struct HostJournal {
         entries.clear();
         baseline.clear();
         goal_counts.clear();
+        visited.reset();
         object_deaths.clear();
     }
 
@@ -1676,6 +1770,21 @@ struct HostJournal {
         }
     }
 
+    // Adopts credited MoveTo/Give object IDs scoped to the current act across a same-mission handoff (BUG-2162).
+    void adopt_visited(const GoalVisitedTracker& inherited)
+    {
+        if (!active())
+            return;
+        for (const auto& [k, objs] : inherited.visited) {
+            const uint32_t act = (uint32_t)(k >> 32);
+            const uint32_t slot = (uint32_t)(k & 0xFFFFFFFFu);
+            if (act != current_act || slot > wire::adventure::kMaxGoalSlot)
+                continue;
+            for (uint32_t obj : objs)
+                visited.mark_visited(act, slot, obj);
+        }
+    }
+
     bool active() const { return run_id != 0; }
 
     void broadcast_welcome(Kind6HoldTracker& holds, int32_t state, bool force, auto send) const
@@ -1683,7 +1792,7 @@ struct HostJournal {
         if (!active() || (!force && (!holds.changed || outcome)))
             return;
         wire::adventure::Welcome w{{mission, run_id}, 0, current_act, (uint32_t)std::max(0, state), next_seq};
-        send(WithBringHolds{w, holds, current_act});
+        send(WithBringHolds{w, holds, current_act, &visited});
         holds.changed = false;
     }
 
@@ -1701,6 +1810,9 @@ struct HostJournal {
             return nullptr;
         if (g.act > wire::adventure::kMaxAct || g.slot > wire::adventure::kMaxGoalSlot)
             return nullptr;
+        if (goal_tracks_visited_objects(g.kind) && g.object_id != 0 &&
+            visited.is_visited(g.act, g.slot, g.object_id))
+            return nullptr;
         if (g.required > wire::adventure::kMaxGoalCount)
             g.required = wire::adventure::kMaxGoalCount;
         if (g.count > wire::adventure::kMaxGoalCount)
@@ -1712,6 +1824,8 @@ struct HostJournal {
         if (g.count <= prev)
             return nullptr;
         prev = g.count;
+        if (goal_tracks_visited_objects(g.kind) && g.object_id != 0)
+            visited.mark_visited(g.act, g.slot, g.object_id);
         JournalEntry e;
         e.seq = ++next_seq;
         e.kind = EntryKind::Goal;
@@ -1770,6 +1884,9 @@ struct HostJournal {
         uint64_t k = goal_key(g.act, g.slot);
         uint32_t& prev = goal_counts[k];
         if (delta > 0) {
+            if (goal_tracks_visited_objects(g.kind) && g.object_id != 0 &&
+                visited.is_visited(g.act, g.slot, g.object_id))
+                return nullptr;
             uint32_t cap = wire::adventure::kMaxGoalCount;
             if (g.required > 0 && g.required < cap)
                 cap = g.required;
@@ -1778,6 +1895,8 @@ struct HostJournal {
             if (next <= prev)
                 return nullptr;
             prev = next;
+            if (goal_tracks_visited_objects(g.kind) && g.object_id != 0)
+                visited.mark_visited(g.act, g.slot, g.object_id);
             g.count = prev;
             JournalEntry e;
             e.seq = ++next_seq;
@@ -1883,6 +2002,7 @@ struct GuestJournal {
     std::map<uint32_t, JournalEntry> pending;
     Kind6HoldTracker shared_holds;
     std::map<uint64_t, ConfirmedGoal> confirmed_collect;
+    GoalVisitedTracker visited_objects;
     std::unordered_map<uint32_t, uint8_t> skipped_deaths; // cumulative counts from obsolete or missing objects
     unsigned death_attempts = 0; // only the ordered head can be retried
 
@@ -1897,6 +2017,7 @@ struct GuestJournal {
         pending.clear();
         shared_holds.reset();
         confirmed_collect.clear();
+        visited_objects.reset();
         skipped_deaths.clear();
         death_attempts = 0;
     }
@@ -1928,6 +2049,13 @@ struct GuestJournal {
         if (!continuing || mission != m)
             return {};
         return std::move(confirmed_collect);
+    }
+
+    GoalVisitedTracker take_handoff_visited(const wire::Key3& m, bool continuing)
+    {
+        if (!continuing || mission != m)
+            return {};
+        return std::move(visited_objects);
     }
 
     bool on_welcome(const wire::Key3& m, uint32_t new_run_id, uint32_t h_act, uint32_t h_state, uint32_t h_seq,
@@ -1962,6 +2090,8 @@ struct GuestJournal {
             if (e.seq > value.seq)
                 value = {e.seq, e.goal};
         }
+        if (e.kind == EntryKind::Goal && goal_tracks_visited_objects(e.goal.kind) && e.goal.object_id != 0)
+            visited_objects.mark_visited(e.goal.act, e.goal.slot, e.goal.object_id);
         if (!pending.count(e.seq) && pending.size() >= kMaxPending) {
             // A dropped baseline record must be requested again before skipping any further gaps.
             replay_floor = 0;
