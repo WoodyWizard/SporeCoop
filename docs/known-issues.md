@@ -782,3 +782,10 @@ See [BUG-2202](tickets/BUG-2202-a-full-species-snapshot-silently-loses-a-record.
 Queue a second purchase, replace the player in the same slot during the ten-second notice window, then spend
 again. The last notice combines both players' spending under the new name.
 See [BUG-2201](tickets/BUG-2201-shared-spending-notices-charge-the-previous-occu.md) for evidence and controls.
+
+## Two food totals before guest bundle creation can report a purchase that never happened (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2208"></a>
+
+Start a guest with no food bundles and deliver 20 then 25 before the first bundle task. Check for an unsolicited
+-20 change and only 5 food after the task.
+See [BUG-2208](tickets/BUG-2208-two-food-totals-before-guest-bundle-creation-can.md) for evidence and controls.
