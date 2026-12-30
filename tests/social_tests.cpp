@@ -3,8 +3,14 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include "lifecycle.h"
+#include "player_life.h"
 #include "social_logic.h"
 #include "wire/creature_social.h"
+
+#define NEST_PURE_HELPERS_ONLY
+#include "nest.cpp"
+#undef NEST_PURE_HELPERS_ONLY
 
 static void test_meter_queue()
 {
@@ -529,6 +535,117 @@ static void test_meter_seq_and_proxy_guards()
     }
 }
 
+static void test_bug2142_deferred_migrate_slot_reuse()
+{
+    using namespace nest;
+    const net::Vec3 target{200.f, 10.f, 10.f};
+    g_migrate.reset_session(g_pending_migrate);
+
+    // 1) Replace guest A (slot 1) with guest B (slot 1) BEFORE the nest streams in.
+    lifecycle::fire_player(true, lifecycle::kPlayerJoin, 1, 10);
+    lifecycle::pump_game();
+    const MigrateSlotToken tok_a = g_migrate.slots.bind_or_current(1);
+    assert(tok_a.gen != 0 && tok_a.join_serial == 10);
+    const DeferredMigrateTask t_init = g_migrate.enqueue(1, tok_a, target, 25.f, 10.0, false, 1);
+    assert(t_init.id != 0);
+    assert(g_migrate.take_valid(t_init, true, 1, g_pending_migrate));
+    // Nest not yet streamed -> stash pending migration owned by A's incarnation.
+    g_pending_migrate = {true, 1, target, 25.f, 10.0, 10.5, 0.0, tok_a};
+    assert(player_life::held(1).find("nest.migration 1") != std::string::npos);
+
+    // A leaves before streaming completes; waiting migration is cancelled immediately.
+    player_life::forget_all(1);
+    lifecycle::fire_player(true, lifecycle::kPlayerLeave, 1, 10);
+    lifecycle::pump_game();
+    assert(!g_pending_migrate.active);
+    assert(player_life::held(1).empty());
+
+    // B joins slot 1 and the nest loads at t = 20 -> no pending migration remains for B.
+    lifecycle::fire_player(true, lifecycle::kPlayerJoin, 1, 11);
+    lifecycle::pump_game();
+    assert(!g_pending_migrate.active);
+    assert(g_migrate.step_pending(g_pending_migrate, 20.0, true, false, true) == PendingTickAction::None);
+
+    // 2) Replace guest A (slot 1) with guest B (slot 1) AFTER scheduling a detached callback.
+    lifecycle::fire_player(true, lifecycle::kPlayerJoin, 1, 20);
+    lifecycle::pump_game();
+    const MigrateSlotToken tok_a2 = g_migrate.slots.bind_or_current(1);
+    const DeferredMigrateTask t_detached = g_migrate.enqueue(1, tok_a2, target, 25.f, 20.0, false, 1);
+    assert(t_detached.id != 0);
+    assert(player_life::held(1).find("nest.migration 1") != std::string::npos);
+    // Before the detached callback executes, A leaves and B takes slot 1.
+    lifecycle::fire_player(true, lifecycle::kPlayerLeave, 1, 20);
+    lifecycle::fire_player(true, lifecycle::kPlayerJoin, 1, 21);
+    lifecycle::pump_game();
+    assert(!g_migrate.take_valid(t_detached, true, 1, g_pending_migrate));
+    assert(player_life::held(1).empty());
+
+    // Also test a detached retry callback (from_pending = true) invalidated by slot reuse.
+    const MigrateSlotToken tok_b2 = g_migrate.slots.bind_or_current(1);
+    g_pending_migrate = {true, 1, target, 25.f, 25.0, 25.5, 0.0, tok_b2};
+    assert(g_migrate.step_pending(g_pending_migrate, 26.0, true, false, true) == PendingTickAction::Retry);
+    const DeferredMigrateTask t_retry = g_migrate.enqueue(1, g_pending_migrate.owner, target, 25.f, 26.0, true, 1);
+    assert(t_retry.id != 0 && g_migrate.has_pending_retry());
+    // Join-only replacement (even without leave) changes slot incarnation and cancels queued work.
+    lifecycle::fire_player(true, lifecycle::kPlayerJoin, 1, 22);
+    lifecycle::pump_game();
+    assert(!g_pending_migrate.active);
+    assert(!g_migrate.take_valid(t_retry, true, 1, g_pending_migrate));
+
+    // 3) Replace guest during 2-second sender-position retry (sender_until > 0).
+    const MigrateSlotToken tok_c = g_migrate.slots.bind_or_current(1);
+    assert(g_pending_migrate.check_sender(false, 1, target, 25.f, 30.0, true, 250.f, tok_c) == SenderCheck::Retry);
+    assert(g_pending_migrate.active && g_pending_migrate.sender_until == 32.0 && g_pending_migrate.owner == tok_c);
+    lifecycle::fire_player(true, lifecycle::kPlayerLeave, 1, 22);
+    lifecycle::fire_player(true, lifecycle::kPlayerJoin, 1, 23);
+    lifecycle::pump_game();
+    assert(!g_pending_migrate.active);
+
+    // 4) Adjacent control: another player's waiting migration and detached callback survive slot 1 departure.
+    lifecycle::fire_player(true, lifecycle::kPlayerJoin, 2, 40);
+    lifecycle::pump_game();
+    const MigrateSlotToken tok_p2 = g_migrate.slots.bind_or_current(2);
+    g_pending_migrate = {true, 2, target, 25.f, 40.0, 40.5, 0.0, tok_p2};
+    const DeferredMigrateTask t_p2 = g_migrate.enqueue(2, tok_p2, target, 25.f, 40.5, true, 1);
+    assert(t_p2.id != 0);
+    player_life::forget_all(1);
+    lifecycle::fire_player(true, lifecycle::kPlayerLeave, 1, 23);
+    lifecycle::fire_player(true, lifecycle::kPlayerJoin, 1, 24);
+    lifecycle::pump_game();
+    assert(g_pending_migrate.active && g_pending_migrate.from == 2 && g_pending_migrate.owner == tok_p2);
+    assert(g_migrate.take_valid(t_p2, true, 1, g_pending_migrate));
+    g_pending_migrate = {};
+
+    // 5) Adjacent control: same guest succeeds within 60 s, and original 60 s streaming timeout still expires.
+    g_pending_migrate = {true, 2, target, 25.f, 10.0, 10.5, 0.0, tok_p2};
+    assert(g_migrate.step_pending(g_pending_migrate, 70.0, true, false, true) == PendingTickAction::Retry);
+    assert(g_pending_migrate.active);
+    assert(g_migrate.step_pending(g_pending_migrate, 70.01, true, false, true) == PendingTickAction::Dropped);
+    assert(!g_pending_migrate.active);
+
+    // 6) Adjacent control: host-originated relay (from == 0) survives guest departure.
+    const MigrateSlotToken tok_host = g_migrate.slots.bind_or_current(0);
+    const DeferredMigrateTask t_host = g_migrate.enqueue(0, tok_host, target, 25.f, 80.0, false, 1);
+    assert(t_host.id != 0);
+    lifecycle::fire_player(true, lifecycle::kPlayerLeave, 1, 24);
+    lifecycle::pump_game();
+    assert(g_migrate.take_valid(t_host, true, 1, g_pending_migrate));
+
+    // 7) World change clears pending/queued work while retaining connected slot incarnation;
+    // session end clears incarnations monotonically so stale tasks never match after reconnect.
+    const DeferredMigrateTask t_w = g_migrate.enqueue(2, tok_p2, target, 25.f, 85.0, false, 1);
+    g_pending_migrate = {true, 2, target, 25.f, 85.0, 85.5, 0.0, tok_p2};
+    g_migrate.reset_world(g_pending_migrate);
+    assert(!g_pending_migrate.active && !g_migrate.take_valid(t_w, true, 1, g_pending_migrate));
+    assert(g_migrate.slots.matches(2, tok_p2));
+    const DeferredMigrateTask t_s = g_migrate.enqueue(2, tok_p2, target, 25.f, 90.0, false, 2);
+    g_migrate.reset_session(g_pending_migrate);
+    lifecycle::fire_player(true, lifecycle::kPlayerJoin, 2, 40); // same join_serial in a fresh session
+    lifecycle::pump_game();
+    assert(!g_migrate.take_valid(t_s, true, 2, g_pending_migrate));
+    g_migrate.reset_session(g_pending_migrate);
+}
+
 int main()
 {
     test_meter_queue();
@@ -537,5 +654,6 @@ int main()
     test_solo_events_and_keep_own();
     test_pack_owners_and_recruit();
     test_meter_seq_and_proxy_guards();
+    test_bug2142_deferred_migrate_slot_reuse();
     std::puts("social_tests: OK");
 }
