@@ -636,3 +636,9 @@ See [BUG-2183](tickets/BUG-2183-the-downgrade-confirmation-can-retry-a-different
 Feed setup an Atom list led by a release candidate while both API and latest redirect are unavailable. The
 preview becomes the default even with a stable entry present.
 See [BUG-2184](tickets/BUG-2184-an-unavailable-latest-redirect-lets-setup-promot.md) for evidence and controls.
+## A matching Armada snapshot cancels the guest's queued raid (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2177"></a>
+
+Keep the host away and put two guest crew members on the target. Deliver START and the active
+contract state before the guest's game callback. No wave starts and the host can wait over three
+minutes. See [BUG-2177](tickets/BUG-2177-space-armada-drops-a-delegated-wave-when-start-a.md) for the ordering controls.

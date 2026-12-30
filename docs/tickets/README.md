@@ -2152,3 +2152,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2180](BUG-2180-setup-loses-an-explicit-version-choice-while-wai.md) | open | bug | Tools | 2026-12-29 |  | Setup loses an explicit version choice while waiting for the release list |
 | [BUG-2183](BUG-2183-the-downgrade-confirmation-can-retry-a-different.md) | open | bug | Tools | 2026-12-29 |  | The downgrade confirmation can retry a different release after the setup list refreshes |
 | [BUG-2184](BUG-2184-an-unavailable-latest-redirect-lets-setup-promot.md) | open | bug | Tools | 2026-12-29 |  | An unavailable latest redirect lets setup promote a preview from the fallback feed |
+| [BUG-2177](BUG-2177-space-armada-drops-a-delegated-wave-when-start-a.md) | open | bug | Space | 2026-12-29 |  | Space Armada drops a delegated wave when START and the matching state arrive before the game callback |
