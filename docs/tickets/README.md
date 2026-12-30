@@ -2208,3 +2208,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2234](BUG-2234-an-f9-fallback-click-follows-a-reassigned-row-du.md) | open | bug | All | 2026-12-29 |  | An F9 fallback click follows a reassigned row during the half-second input lock wait |
 | [BUG-2235](BUG-2235-two-queued-f9-fallback-clicks-can-execute-the-la.md) | open | bug | All | 2026-12-29 |  | Two queued F9 fallback clicks can execute the later button twice |
 | [BUG-2236](BUG-2236-queued-f9-typing-moves-to-the-newly-focused-line.md) | open | bug | All | 2026-12-29 |  | Queued F9 typing moves to the newly focused line when edit callbacks are delayed |
+| [BUG-2237](BUG-2237-guest-pack-cleanup-calls-the-game-during-player.md) | open | bug | Creature | 2026-12-29 |  | Guest pack cleanup calls the game during player event dispatch before the game phase |

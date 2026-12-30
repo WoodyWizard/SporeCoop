@@ -1027,3 +1027,10 @@ See [BUG-2235](tickets/BUG-2235-two-queued-f9-fallback-clicks-can-execute-the-la
 Type A in the first F9 edit under input lock, then B in the second before running pending callbacks. The
 second line receives AB while the first stays empty.
 See [BUG-2236](tickets/BUG-2236-queued-f9-typing-moves-to-the-newly-focused-line.md) for evidence and controls.
+
+## Guest pack cleanup calls the game during player event dispatch before the game phase (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2237"></a>
+
+The NPC hook can remove a recruited pack member inside receive dispatch before lifecycle::pump_game permits game
+work.
+See [BUG-2237](tickets/BUG-2237-guest-pack-cleanup-calls-the-game-during-player.md) for evidence and controls.
