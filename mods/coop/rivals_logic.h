@@ -1639,9 +1639,10 @@ struct State {
             return false;
         race.reset(to_s);
         if (force_reset) {
-            // BUG-2186: confirmed world/campaign replacement clears all Influence and pending draft rewards.
+            // BUG-2186 / BUG-2190: confirmed world/campaign replacement clears all Influence, draft rewards, and relations.
             inf.reset_all();
             draft.reset_all();
+            rel.reset();
         } else {
             // Same-campaign stage graduation preserves carryover Influence (capped at 50) and pending draft payouts.
             inf.reset_stage();

@@ -653,6 +653,7 @@ static void apply_handoff_to_open_store(pstore::Store* w, PersistedWorld pw, con
         }
         g_state.inf.reset_all();
         g_state.draft.reset_all();
+        g_state.rel.reset();
         g_state.chronicle.reset();
         g_stage_rewarded_keys.clear();
     }
@@ -805,9 +806,10 @@ static void disk_load_if_opened()
                 g_state.race.players[i].present = pres[i];
                 g_catchup_skipped[i] = false;
             }
-            // BUG-2186: clear all prior-campaign Influence, pending draft rewards, and Chronicle before applying destination.
+            // BUG-2186 / BUG-2190: clear all prior-campaign Influence, draft rewards, relations, and Chronicle before applying destination.
             g_state.inf.reset_all();
             g_state.draft.reset_all();
+            g_state.rel.reset();
             g_state.chronicle.reset();
             g_stage_rewarded_keys.clear();
             g_race_world = modes::current_world();
@@ -1803,6 +1805,8 @@ void on_stage_change(uint32_t from_mode, uint32_t to_mode)
         if (world_changed) {
             g_persisted.inf_by_key.clear();
             g_persisted.payout_by_key.clear();
+            g_persisted.rel_by_key.clear();
+            g_persisted.break_notices_by_key.clear();
             g_persisted.finish_rank_by_key.clear();
             g_persisted.protections_by_key.clear();
             g_stage_rewarded_keys.clear();

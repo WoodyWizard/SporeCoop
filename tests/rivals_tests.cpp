@@ -2317,6 +2317,137 @@ static void test_bug2186_campaign_switch_influence_and_draft()
           "BUG-2186 control: same-campaign payout still claims 100");
 }
 
+static void test_bug2190_campaign_switch_relations_and_breakup()
+{
+    printf("rivals: BUG-2190 reset relations and breakup notices on campaign switch while preserving same-campaign timer\n");
+    using namespace rivals_world_switch_harness;
+    using namespace rivals_world_switch_harness::rivals;
+
+    const std::string kGuestKey = "s:0000000000000001";
+    auto setup_campaign_A_with_breakup = [&] {
+        reset_harness();
+        g_clock_now = 100.0;
+        g_mode = modes::kCreature;
+        g_cur_stage = Stage::Creature;
+        modes::g_world_crc = 0x1111u;
+        g_race_world = 0x1111u;
+        g_race_store_world = g_persisted_world = "game1/alpha.spo";
+        g_store_serial = 1;
+        g_state.race.reset(Stage::Creature);
+        g_state.race.players[0].present = g_state.race.players[1].present = true;
+        g_state.rel.set(0, 1, Relation::Ally);
+        CHECK(g_state.rel.apply_action(0, 1, RelAction::BreakAlly, g_clock_now).empty(),
+              "BUG-2190: P0 starts 60 s alliance breakup in A at t=100");
+        CHECK(g_state.rel.break_notices.size() == 1 && g_state.rel.break_notices[0].initiator == 0,
+              "BUG-2190: breakup notice active in A");
+    };
+
+    // 1. Regression: Switch from A (breakup started at t=100) to SAVED B (intact alliance, no breakup) at t=110.
+    setup_campaign_A_with_breakup();
+    PersistedWorld b_intact;
+    b_intact.config = g_lobby_config;
+    b_intact.rel_by_key[PersistedWorld::norm_pair("host", kGuestKey)] = Relation::Ally;
+    store::g_mem.reset("game2/beta_intact.spo");
+    CHECK(store::g_mem.put_world(kStoreFeature, kStoreVer, b_intact.encode()), "BUG-2190: seed intact B");
+    store::g_serial = 2;
+    modes::g_world_crc = 0x2222u;
+    g_mode = modes::kTribe;
+    g_cur_stage = Stage::Tribe;
+    g_clock_now = 110.0;
+    disk_load_if_opened();
+    CHECK(g_race_store_world == "game2/beta_intact.spo", "BUG-2190: intact B opened");
+    CHECK(g_state.rel.get(0, 1) == Relation::Ally, "BUG-2190: intact B restores Ally");
+    CHECK(g_state.rel.break_notices.empty(), "BUG-2190: intact B has zero live breakup notices");
+    CHECK(g_persisted.break_notices_by_key.empty(), "BUG-2190: intact B persisted snapshot has zero breakup notices");
+    disk_save(store::g_mem, 200);
+    pstore::Store reparsed_intact;
+    CHECK(reparsed_intact.parse(store::g_mem.text(), "game2/beta_intact.spo") == pstore::Parsed::Ok,
+          "BUG-2190: intact B reparses cleanly");
+    const pstore::Record* r_intact = reparsed_intact.get_world(kStoreFeature);
+    PersistedWorld dec_intact;
+    CHECK(r_intact && dec_intact.decode(r_intact->data) && dec_intact.break_notices_by_key.empty(),
+          "BUG-2190: reparsed intact B has no breakup notice from A");
+    CHECK(g_state.rel.tick(161.0).empty() && g_state.rel.get(0, 1) == Relation::Ally,
+          "BUG-2190: intact B remains allied past t=161 with zero breakup toast");
+
+    // 2. Regression: Switch from A (50 s remaining, P0) to SAVED B with its OWN 25 s breakup countdown initiated by P1!
+    setup_campaign_A_with_breakup();
+    PersistedWorld b_own_break;
+    b_own_break.config = g_lobby_config;
+    auto kp = PersistedWorld::norm_pair("host", kGuestKey);
+    b_own_break.rel_by_key[kp] = Relation::Ally;
+    b_own_break.break_notices_by_key.push_back({kp.first, kp.second, kGuestKey, 25.0});
+    store::g_mem.reset("game2/beta_own_break.spo");
+    CHECK(store::g_mem.put_world(kStoreFeature, kStoreVer, b_own_break.encode()), "BUG-2190: seed B with 25 s break");
+    store::g_serial = 2;
+    modes::g_world_crc = 0x3333u;
+    g_clock_now = 110.0;
+    disk_load_if_opened();
+    CHECK(g_state.rel.get(0, 1) == Relation::Ally, "BUG-2190: B with own break starts allied");
+    CHECK(g_state.rel.break_notices.size() == 1 && g_state.rel.break_notices[0].initiator == 1 &&
+              std::fabs(g_state.rel.break_notices[0].remaining_secs - 25.0) < 1e-6,
+          "BUG-2190: B restores its own 25 s countdown and P1 initiator instead of A's 50 s P0 notice");
+    CHECK(g_persisted.break_notices_by_key.size() == 1 &&
+              g_persisted.break_notices_by_key[0].initiator_key == kGuestKey &&
+              std::fabs(g_persisted.break_notices_by_key[0].remaining_secs - 25.0) < 1e-6,
+          "BUG-2190: B persisted snapshot preserves only B's 25 s P1 notice");
+    CHECK(g_state.rel.tick(134.0).empty() && g_state.rel.get(0, 1) == Relation::Ally,
+          "BUG-2190: B still allied at t=134");
+    auto exp_b = g_state.rel.tick(136.0);
+    CHECK(exp_b.size() == 1 && exp_b[0].initiator == 1 && g_state.rel.get(0, 1) == Relation::War,
+          "BUG-2190: B's 25 s timer expires once at t=136 and transitions to War");
+    CHECK(g_state.rel.tick(161.0).empty(),
+          "BUG-2190: no duplicate breakup toast at A's old t=161 deadline");
+
+    // 3. Regression: Switch from A to EMPTY B -> Neutral with zero breakup notices.
+    setup_campaign_A_with_breakup();
+    store::g_mem.reset("game2/empty_b.spo");
+    store::g_serial = 2;
+    modes::g_world_crc = 0x4444u;
+    g_clock_now = 110.0;
+    disk_load_if_opened();
+    CHECK(g_state.rel.get(0, 1) == Relation::Neutral && g_state.rel.break_notices.empty() &&
+              g_persisted.break_notices_by_key.empty() && g_state.rel.tick(161.0).empty(),
+          "BUG-2190: empty B clears A's alliance and breakup notice");
+
+    // 4. Regression: Continue handoff B (intact alliance) and unsaved world switch also clear A's breakup notice.
+    setup_campaign_A_with_breakup();
+    store::g_mem.reset("game2/handoff_b.spo");
+    store::g_serial = 2;
+    modes::g_world_crc = 0x5555u;
+    g_clock_now = 110.0;
+    apply_handoff_to_open_store(&store::g_mem, b_intact, "Continue");
+    CHECK(g_state.rel.get(0, 1) == Relation::Ally && g_state.rel.break_notices.empty() &&
+              g_state.rel.tick(161.0).empty(),
+          "BUG-2190: Continue handoff B clears A's breakup notice and keeps B's alliance intact");
+
+    setup_campaign_A_with_breakup();
+    store::g_open = false;
+    modes::g_world_crc = 0x6666u;
+    g_clock_now = 110.0;
+    on_stage_change(modes::kCreature, modes::kCreature);
+    CHECK(g_state.rel.get(0, 1) == Relation::Neutral && g_state.rel.break_notices.empty() &&
+              g_persisted.rel_by_key.empty() && g_persisted.break_notices_by_key.empty(),
+          "BUG-2190: unsaved different-world switch clears A's relations and breakup notice");
+
+    // 5. Control: Continuing Campaign A across same-campaign stage change (Creature -> Tribe) keeps A's proper 60 s timer!
+    setup_campaign_A_with_breakup();
+    store::g_mem.reset("game1/alpha.spo");
+    store::g_open = true;
+    store::g_serial = 1;
+    modes::g_world_crc = 0x1111u;
+    g_clock_now = 110.0;
+    on_stage_change(modes::kCreature, modes::kTribe);
+    CHECK(g_state.rel.get(0, 1) == Relation::Ally && g_state.rel.break_notices.size() == 1 &&
+              g_state.rel.break_notices[0].initiator == 0,
+          "BUG-2190 control: continuing A across Creature -> Tribe retains active breakup timer");
+    CHECK(g_state.rel.tick(159.0).empty() && g_state.rel.get(0, 1) == Relation::Ally,
+          "BUG-2190 control: A still allied at t=159");
+    auto exp_a = g_state.rel.tick(161.0);
+    CHECK(exp_a.size() == 1 && exp_a[0].initiator == 0 && g_state.rel.get(0, 1) == Relation::War,
+          "BUG-2190 control: A's original 60 s timer expires properly at t=161");
+}
+
 int main()
 {
     test_handoff_names_and_unconfirmed_legacy_history();
@@ -2347,6 +2478,7 @@ int main()
     test_sga03_space_rivals_kscenario_preservation();
     test_legacy_space_rivals_reload_resume();
     test_bug2186_campaign_switch_influence_and_draft();
+    test_bug2190_campaign_switch_relations_and_breakup();
     printf("rivals_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }
