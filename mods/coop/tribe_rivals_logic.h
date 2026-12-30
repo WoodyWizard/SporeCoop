@@ -173,6 +173,148 @@ inline bool is_tribe_reserved_any(uint32_t pol, float x, float y, float z,
     return false;
 }
 
+struct VillagePickResult {
+    int site_index = -1;
+    bool reclaimed = false;
+    bool waiting = false;
+    bool reserved_blocked = false;
+};
+
+// BUG-2173: Resolve a guest's village assignment while keeping offline reservations effective even after
+// the automatic formation budget runs out. Reclaims the requester's persisted village first; otherwise picks
+// strictly from unreserved eligible sites and reports waiting=true when no free village remains.
+inline VillagePickResult select_guest_tribe_site(const std::vector<TribeSite>& sites,
+                                                 const std::vector<StoredTribeClaim>& claims,
+                                                 const std::string& pkey, float host_x, float host_y, float host_z,
+                                                 rivals::BaseDistance dist)
+{
+    VillagePickResult res;
+    if (!pkey.empty()) {
+        for (const auto& sa : claims) {
+            if (sa.key == pkey) {
+                int midx = match_persisted_tribe(sites, sa.pol, sa.x, sa.y, sa.z);
+                if (midx >= 0 && midx < (int)sites.size()) {
+                    res.site_index = midx;
+                    res.reclaimed = true;
+                    return res;
+                }
+            }
+        }
+    }
+    std::vector<TribeSite> unreserved = sites;
+    for (auto& s : unreserved) {
+        if (is_eligible_rival_tribe(s) && is_tribe_reserved_for_other(s, claims, pkey)) {
+            s.taken = true;
+            res.reserved_blocked = true;
+        }
+    }
+    int idx = pick_rival_tribe(unreserved, host_x, host_y, host_z, dist);
+    if (idx >= 0 && idx < (int)sites.size()) {
+        res.site_index = idx;
+        return res;
+    }
+    res.waiting = true;
+    return res;
+}
+
+// BUG-2168: Check whether `pkey` currently has a persisted claim matching an eligible site in `sites`.
+inline int find_eligible_persisted_tribe(const std::vector<TribeSite>& sites,
+                                         const std::vector<StoredTribeClaim>& claims, const std::string& pkey)
+{
+    if (pkey.empty())
+        return -1;
+    for (const auto& sa : claims) {
+        if (sa.key == pkey) {
+            int midx = match_persisted_tribe(sites, sa.pol, sa.x, sa.y, sa.z);
+            if (midx >= 0 && midx < (int)sites.size())
+                return midx;
+        }
+    }
+    return -1;
+}
+
+// BUG-2168: Resolve Tribe Rivals village claim adoption in a single canonical pass regardless of row order.
+// When `from` has a claim, `from`'s village takes precedence over any provisional claim of `to`, leaving
+// exactly one claim for `to` (and removing all claims for `from`). When `from` has no village claim,
+// `to`'s existing claim is left untouched. Returns true iff a claim for `from` was transferred to `to`.
+inline bool adopt_stored_tribe_claims(std::vector<StoredTribeClaim>& claims, const std::string& from,
+                                      const std::string& to, StoredTribeClaim* adopted_out = nullptr)
+{
+    if (from.empty() || to.empty() || from == to)
+        return false;
+    bool found_src = false;
+    StoredTribeClaim src_claim{};
+    for (const auto& sa : claims) {
+        if (sa.key == from) {
+            src_claim = sa;
+            src_claim.key = to;
+            found_src = true;
+            break;
+        }
+    }
+    if (!found_src)
+        return false;
+    std::vector<StoredTribeClaim> next;
+    next.reserve(claims.size());
+    bool inserted = false;
+    for (const auto& sa : claims) {
+        if (sa.key == from || sa.key == to) {
+            if (!inserted) {
+                next.push_back(src_claim);
+                inserted = true;
+            }
+            continue;
+        }
+        next.push_back(sa);
+    }
+    if (!inserted)
+        next.push_back(src_claim);
+    claims = std::move(next);
+    if (adopted_out)
+        *adopted_out = src_claim;
+    return true;
+}
+
+inline void decode_stored_tribe_claims(const pstore::Record& rec, std::vector<StoredTribeClaim>& out)
+{
+    out.clear();
+    if (rec.ver != 1 && rec.ver != 2)
+        return;
+    pstore::In in(rec.data);
+    uint8_t n = in.u8();
+    for (uint8_t i = 0; i < n && in.ok; i++) {
+        StoredTribeClaim sa;
+        sa.key = in.str();
+        sa.pol = (rec.ver >= 2) ? in.u32() : 0u;
+        sa.x = in.f32();
+        sa.y = in.f32();
+        sa.z = in.f32();
+        if (in.ok && !sa.key.empty())
+            out.push_back(std::move(sa));
+    }
+}
+
+inline std::vector<uint8_t> encode_stored_tribe_claims(const std::vector<StoredTribeClaim>& claims,
+                                                       std::vector<std::string>* owners_out = nullptr)
+{
+    if (owners_out)
+        owners_out->clear();
+    pstore::Out o;
+    uint8_t n = (uint8_t)std::min<size_t>(claims.size(), 32);
+    o.u8(n);
+    for (uint8_t i = 0; i < n; i++) {
+        const auto& sa = claims[i];
+        o.str(sa.key);
+        o.u32(sa.pol);
+        o.f32(sa.x);
+        o.f32(sa.y);
+        o.f32(sa.z);
+        if (owners_out)
+            owners_out->push_back(sa.key);
+    }
+    return o.d;
+}
+
 // ---------------- R4: Per-player NPC tribe relations ----------------
 enum class NpcRel : uint8_t {
     Hostile = 0,

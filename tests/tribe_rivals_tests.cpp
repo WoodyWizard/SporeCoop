@@ -3,8 +3,15 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <set>
+#include <string>
 #include <vector>
 
+#include "net/protocol.h"
+#include "net/session.h"
+#include "owner_claims.h"
+#include "player_store.h"
+#include "rivals_logic.h"
 #include "tribe_logic.h"
 #include "tribe_rivals_logic.h"
 #include "wire/tribe_anim.h"
@@ -1151,6 +1158,675 @@ static void test_wp_d3_softlock_slot_reuse_away_baby_and_wire_bounds()
     }
 }
 
+// Minimal in-memory store harness (real mods/coop/store.cpp adopt_command via STORE_ADOPT_ONLY) for BUG-2168.
+namespace store {
+struct SkOut {};
+static struct {
+    void out_printf(SkOut*, const char*, ...) const {}
+    void log(int, int, const char*, ...) const {}
+    double time_seconds() const { return 10.0; }
+} g_host_obj, *H = &g_host_obj;
+static constexpr int M = 0, SK_INFO = 1;
+static struct {
+    std::vector<net::PlayerInfo> roster;
+    const auto& players() const { return roster; }
+    uint8_t my_id() const { return 0; }
+} g_sess;
+static struct {
+    decltype(g_sess)* sess = &g_sess;
+} C;
+static pstore::StoreHost g_host;
+static bool g_unreadable_fix = true;
+static uint32_t g_read_error = 0;
+static uint32_t g_unreadable_n = 0;
+static bool g_owner_names_fix = true;
+static bool g_save_opened_fix = true;
+static unsigned g_adopted = 0;
+static bool g_fail_disk_commit = false;
+static std::string g_disk_text;
+
+static std::wstring file_of(const std::string& w, bool, uint32_t* err_out = nullptr)
+{
+    std::string r = pstore::resolve_world_path("fixture/store", w, '/');
+    if (r.empty() && err_out)
+        *err_out = 123u;
+    return std::wstring(r.begin(), r.end());
+}
+static pstore::Got read_file(const std::wstring&, std::string& out)
+{
+    if (g_disk_text.empty()) {
+        out.clear();
+        return pstore::Got::Missing;
+    }
+    out = g_disk_text;
+    return pstore::Got::Text;
+}
+static int64_t now_unix() { return 100; }
+static bool is_host() { return true; }
+static bool is_client() { return false; }
+static bool in_scenario_mode() { return false; }
+static pstore::Store* world() { return g_host.open ? &g_host.cur : nullptr; }
+static uint32_t serial() { return g_host.serial; }
+static std::string key_of(uint8_t id)
+{
+    if (id == 0)
+        return "host";
+    return id == 1 ? pstore::stable_key(99, "t:new1") : pstore::stable_key(99, "t:new" + std::to_string(id));
+}
+struct Feature {
+    const char* name;
+    void (*save)(pstore::Store&, int64_t);
+    void (*adopt)(const std::string&, const std::string&);
+    void (*opened)();
+    bool (*stage_adopt)(pstore::Store&, const std::string&, const std::string&, int64_t) = nullptr;
+};
+static std::vector<Feature>& features()
+{
+    static std::vector<Feature> v;
+    return v;
+}
+static void mark_owners(pstore::Store& s, const char* marker, const std::vector<std::string>& keys, int64_t now)
+{
+    pstore::Store::CollectScope scope(s);
+    std::map<std::string, std::string> owners;
+    for (const auto& k : keys)
+        if (pstore::key_ok(k) && k != "host")
+            owners[k] = "";
+    for (const auto& p : g_sess.players()) {
+        std::string pk = key_of(p.id);
+        if (!pstore::key_ok(pk))
+            continue;
+        s.protect_player(pk);
+        if (auto it = owners.find(pk); it != owners.end())
+            it->second = p.name;
+    }
+    s.mark_owners(marker, owners, now);
+}
+static void opened_by_save()
+{
+    for (auto& f : features())
+        if (f.opened)
+            f.opened();
+}
+static pstore::Got read_world_cb(const std::string& w, std::string& text);
+static bool open_world(const std::string& w)
+{
+    return g_host.open_world(
+        w, 10.0, g_unreadable_fix, read_world_cb, [](const std::string&) {}, [](const std::string&) {},
+        [](const std::string&, pstore::Parsed) {}, [](const std::string&, bool, pstore::Parsed) {});
+}
+static void say_status(SkOut*) {}
+static void collect()
+{
+    int64_t now = now_unix();
+    g_host.cur.clear_collection_error();
+    pstore::Store::CollectScope scope(g_host.cur);
+    for (const auto& p : g_sess.players()) {
+        std::string pk = key_of(p.id);
+        if (pstore::key_ok(pk))
+            g_host.cur.protect_player(pk);
+    }
+    for (auto& f : features())
+        if (f.save)
+            f.save(g_host.cur, now);
+}
+static bool write_now(bool force, bool sync = false)
+{
+    if (!g_host.open || g_host.cur.world.empty())
+        return false;
+    std::string encoded;
+    auto prep = g_host.prepare_write(force, !g_disk_text.empty(), now_unix(), encoded);
+    if (prep != pstore::StoreHost::WritePrep::Ready)
+        return prep == pstore::StoreHost::WritePrep::SkipEmpty;
+    if (sync) {
+        return g_host.write_sync(encoded, [&](const std::string&, const std::string& txt) {
+            if (g_fail_disk_commit) {
+                g_host.write_fails++;
+                return false;
+            }
+            g_disk_text = txt;
+            g_host.writes++;
+            return true;
+        });
+    }
+    g_host.queue_pending(std::move(encoded));
+    return true;
+}
+} // namespace store
+
+#define STORE_ADOPT_ONLY
+#include "store.cpp"
+#undef STORE_ADOPT_ONLY
+
+// Exercise the real production assignment, reservation, and store callbacks in mods/coop/tribe_rivals.cpp.
+namespace tribe_rivals_rt_harness {
+using namespace tribe_rivals;
+
+struct Village {
+    uint32_t pol = 0;
+    int food = 0;
+    uint32_t tier = 0;
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+    uint32_t buildings = 0;
+    bool alive = true;
+    uint32_t serial = 1;
+};
+
+struct OwnedTribe {
+    void* ptr = nullptr;
+    uint32_t serial = 0;
+    uint32_t pol = 0;
+    net::Vec3 pos{};
+};
+
+static struct {
+    void log(int, int, const char*, ...) const {}
+} g_host_stub, *H = &g_host_stub;
+static constexpr int M = 0, SK_INFO = 1;
+
+static bool g_rivals_tribe_fix = true;
+static bool g_tribe_polish_fix = true;
+static bool g_active = true;
+static bool g_is_host = true;
+static uint32_t g_auto_form_count = 0;
+static bool g_waiting_village[rivals::kMaxPlayers] = {};
+static bool g_adopt_rebind_pending[rivals::kMaxPlayers] = {};
+static OwnedTribe g_owned[rivals::kMaxPlayers]{};
+static std::string g_slot_key[rivals::kMaxPlayers];
+static PlayerWipeState g_wipe[rivals::kMaxPlayers]{};
+static StarterTools g_starter_tools;
+static NpcRelations g_npc_rels;
+static PackPetPlan g_pack_pets;
+static NpcInfluenceLimiter g_npc_inf_limiter;
+static std::set<std::pair<std::string, uint32_t>> g_chronicle_npc_awarded;
+using StoredAssign = StoredTribeClaim;
+static std::vector<StoredAssign> g_stored_assign;
+static uint32_t g_store_serial = 0;
+
+inline bool active() { return g_active; }
+inline bool is_host() { return g_is_host; }
+
+namespace rivals {
+using ::rivals::BaseDistance;
+using ::rivals::kMaxPlayers;
+using ::rivals::Stage;
+inline bool enabled() { return true; }
+inline bool stage_is_rivals(Stage st) { return st == Stage::Tribe; }
+inline BaseDistance base_distance() { return BaseDistance::Near; }
+} // namespace rivals
+
+namespace game {
+inline uint32_t object_serial(void* t) { return t ? static_cast<Village*>(t)->serial : 0u; }
+} // namespace game
+
+namespace tribe {
+inline net::Vec3 tribe_pos(void* t)
+{
+    auto* v = static_cast<Village*>(t);
+    return v ? net::Vec3{v->x, v->y, v->z} : net::Vec3{};
+}
+} // namespace tribe
+
+namespace store {
+inline pstore::Store* world() { return ::store::world(); }
+inline uint32_t serial() { return ::store::serial(); }
+inline std::string key_of(uint8_t pid) { return ::store::key_of(pid); }
+inline void mark_owners(pstore::Store& s, const char* marker, const std::vector<std::string>& keys, int64_t now)
+{
+    ::store::mark_owners(s, marker, keys, now);
+}
+} // namespace store
+
+inline uint32_t tribe_pol(void* t) { return t ? static_cast<Village*>(t)->pol : 0u; }
+inline bool tribe_alive(void* t, uint32_t ser)
+{
+    auto* v = static_cast<Village*>(t);
+    return v && v->alive && (!ser || v->serial == ser);
+}
+inline int tribe_food(void* t) { return t ? static_cast<Village*>(t)->food : 0; }
+inline void tribe_set_food(void* t, int v)
+{
+    if (t)
+        static_cast<Village*>(t)->food = v;
+}
+inline void sync_tribe_hut_tier(void* t, int, int sub, bool, bool down)
+{
+    if (!t)
+        return;
+    auto& tier = static_cast<Village*>(t)->tier;
+    tier = normalize_tribe_hut_tier(tier, sub, down);
+}
+
+#define TRIBE_RIVALS_TEST_ONLY
+#define TRIBE_RIVALS_STORE_TEST_ONLY
+#include "tribe_rivals.cpp"
+#undef TRIBE_RIVALS_STORE_TEST_ONLY
+#undef TRIBE_RIVALS_TEST_ONLY
+
+static void reset_harness()
+{
+    g_rivals_tribe_fix = true;
+    g_tribe_polish_fix = true;
+    g_active = true;
+    g_is_host = true;
+    g_auto_form_count = 0;
+    g_stored_assign.clear();
+    g_store_serial = 0;
+    g_starter_tools = {};
+    g_npc_rels.clear();
+    g_pack_pets.clear_all();
+    g_npc_inf_limiter.clear();
+    g_chronicle_npc_awarded.clear();
+    for (int i = 0; i < rivals::kMaxPlayers; i++) {
+        g_waiting_village[i] = false;
+        g_adopt_rebind_pending[i] = false;
+        g_owned[i] = {};
+        g_slot_key[i].clear();
+        g_wipe[i] = {};
+    }
+    ::store::g_host = {};
+    ::store::g_host.open = true;
+    ::store::g_host.serial = 7;
+    ::store::g_host.cur.reset("game3/tribe.spo");
+    ::store::g_disk_text.clear();
+    ::store::g_fail_disk_commit = false;
+    ::store::g_adopted = 0;
+    ::store::g_sess.roster = {{0, "Host", ""}, {1, "NewPlayer", ""}};
+}
+} // namespace tribe_rivals_rt_harness
+
+// BUG-2173: Offline village reservations must remain effective after the 6-formation budget runs out,
+// surfacing a waiting state when no free unreserved village exists and keeping village 101 intact for return.
+static void test_offline_reservation_budget_boundary_bug2173()
+{
+    printf("BUG-2173: offline village reservation past 6-formation budget\n");
+    namespace rt = tribe_rivals_rt_harness;
+
+    auto count_claims_for = [](uint32_t pol) {
+        int n = 0;
+        for (const auto& sa : rt::g_stored_assign)
+            if (sa.pol == pol)
+                n++;
+        return n;
+    };
+
+    // 1. Budgets 5, 6, and 7 with NO free site (only reserved village 101 + occupied 202):
+    //    newcomer must wait; no duplicate claim, food 264 and tier 2 intact, returning owner reclaims 101.
+    for (uint32_t budget : {5u, 6u, 7u}) {
+        rt::reset_harness();
+        rt::g_auto_form_count = budget;
+        rt::Village host{1, 40, 0, 0.f, 0.f, 0.f, 0, true, 1};
+        rt::Village reserved{101, 264, 2, 200.f, 0.f, 0.f, 3, true, 2};
+        rt::Village occupied{202, 100, 0, 400.f, 0.f, 0.f, 0, true, 3};
+        rt::record_stored_assign("s:0000000000000101", reserved.pol, {reserved.x, 0.f, 0.f});
+
+        std::vector<void*> ts = {&host, &reserved, &occupied};
+        std::vector<TribeSite> sites = {
+            {1, 0.f, 0.f, 0.f, true, false, false, true, 100.f},
+            {101, 200.f, 0.f, 0.f, false, false, false, true, 100.f},
+            {202, 400.f, 0.f, 0.f, false, false, true, true, 100.f}, // occupied by another live player
+        };
+        bool need_guest_tribe = false;
+        bool reclaimed = false;
+        rt::OwnedTribe newcomer_ot{};
+        bool assigned = rt::assign_guest_tribe_from_sites(
+            1, "s:0000000000000999", &host, {0.f, 0.f, 0.f}, ts, sites, 10.0, newcomer_ot, need_guest_tribe, reclaimed);
+
+        CHECK(!assigned);
+        CHECK(need_guest_tribe && rt::g_waiting_village[1]);
+        CHECK(newcomer_ot.ptr == nullptr && newcomer_ot.pol == 0);
+        CHECK(count_claims_for(101) == 1);
+        CHECK(reserved.food == 264 && reserved.tier == 2);
+        sites[1].taken = (newcomer_ot.ptr == &reserved);
+        CHECK(match_persisted_tribe(sites, 101, 200.f, 0.f, 0.f) == 1);
+
+        auto pick_probe = select_guest_tribe_site(sites, rt::g_stored_assign, "s:0000000000000999", 0.f, 0.f, 0.f,
+                                                  rivals::BaseDistance::Near);
+        CHECK(pick_probe.site_index == -1 && pick_probe.waiting && pick_probe.reserved_blocked && !pick_probe.reclaimed);
+
+        // Returning owner arrives right after the blocked newcomer and reclaims village 101 with food & tier intact.
+        bool ret_need = false;
+        bool ret_reclaimed = false;
+        rt::OwnedTribe owner_ot{};
+        bool ret_assigned = rt::assign_guest_tribe_from_sites(
+            2, "s:0000000000000101", &host, {0.f, 0.f, 0.f}, ts, sites, 11.0, owner_ot, ret_need, ret_reclaimed);
+        CHECK(ret_assigned && ret_reclaimed && !ret_need && !rt::g_waiting_village[2]);
+        CHECK(owner_ot.ptr == &reserved && owner_ot.pol == 101);
+        CHECK(reserved.food == 264 && reserved.tier == 2);
+        CHECK(count_claims_for(101) == 1);
+    }
+
+    // 2. Budgets 5 and 6 WITH a free unreserved site 202 alongside reserved 101:
+    //    newcomer gets 202 (normalized to host food 40 and tier 0); 101 stays reserved with 264 food & tier 2;
+    //    returning owner then reclaims 101 intact.
+    for (uint32_t budget : {5u, 6u}) {
+        rt::reset_harness();
+        rt::g_auto_form_count = budget;
+        rt::Village host{1, 40, 0, 0.f, 0.f, 0.f, 0, true, 1};
+        rt::Village reserved{101, 264, 2, 200.f, 0.f, 0.f, 3, true, 2};
+        rt::Village free_site{202, 100, 1, 400.f, 0.f, 0.f, 0, true, 3};
+        rt::record_stored_assign("s:0000000000000101", reserved.pol, {reserved.x, 0.f, 0.f});
+
+        std::vector<void*> ts = {&host, &reserved, &free_site};
+        std::vector<TribeSite> sites = {
+            {1, 0.f, 0.f, 0.f, true, false, false, true, 100.f},
+            {101, 200.f, 0.f, 0.f, false, false, false, true, 100.f},
+            {202, 400.f, 0.f, 0.f, false, false, false, true, 100.f},
+        };
+        bool need_guest_tribe = false;
+        bool reclaimed = false;
+        rt::OwnedTribe newcomer_ot{};
+        bool assigned = rt::assign_guest_tribe_from_sites(
+            1, "s:0000000000000999", &host, {0.f, 0.f, 0.f}, ts, sites, 10.0, newcomer_ot, need_guest_tribe, reclaimed);
+
+        CHECK(assigned && !reclaimed && !need_guest_tribe);
+        CHECK(newcomer_ot.ptr == &free_site && newcomer_ot.pol == 202);
+        CHECK(free_site.food == 40 && free_site.tier == 0);
+        CHECK(reserved.food == 264 && reserved.tier == 2);
+        CHECK(count_claims_for(101) == 1 && count_claims_for(202) == 1);
+
+        // Returning owner reclaims 101 intact while 202 is now occupied by newcomer.
+        sites[2].taken = true;
+        bool ret_need = false, ret_reclaimed = false;
+        rt::OwnedTribe owner_ot{};
+        bool ret_assigned = rt::assign_guest_tribe_from_sites(
+            2, "s:0000000000000101", &host, {0.f, 0.f, 0.f}, ts, sites, 12.0, owner_ot, ret_need, ret_reclaimed);
+        CHECK(ret_assigned && ret_reclaimed && !ret_need);
+        CHECK(owner_ot.ptr == &reserved && owner_ot.pol == 101);
+        CHECK(reserved.food == 264 && reserved.tier == 2 && count_claims_for(101) == 1);
+    }
+
+    // 3. Budget 6 position-based reservation (pol shifted on reload, same village coordinates within 45 units)
+    //    and recovery once a new free village 303 later appears.
+    {
+        rt::reset_harness();
+        rt::g_auto_form_count = 6;
+        rt::Village host{1, 40, 0, 0.f, 0.f, 0.f, 0, true, 1};
+        rt::Village reserved_shifted{999, 264, 2, 202.f, 0.f, 0.f, 3, true, 2};
+        rt::record_stored_assign("s:0000000000000101", 101, {200.f, 0.f, 0.f});
+
+        std::vector<void*> ts = {&host, &reserved_shifted};
+        std::vector<TribeSite> sites = {
+            {1, 0.f, 0.f, 0.f, true, false, false, true, 100.f},
+            {999, 202.f, 0.f, 0.f, false, false, false, true, 100.f},
+        };
+        bool need_guest_tribe = false, reclaimed = false;
+        rt::OwnedTribe newcomer_ot{};
+        CHECK(!rt::assign_guest_tribe_from_sites(1, "s:0000000000000999", &host, {0.f, 0.f, 0.f}, ts, sites, 10.0,
+                                                 newcomer_ot, need_guest_tribe, reclaimed));
+        CHECK(need_guest_tribe && rt::g_waiting_village[1] && reserved_shifted.food == 264 &&
+              reserved_shifted.tier == 2);
+
+        // Once a genuinely free village 303 appears, the waiting newcomer claims 303 without disturbing 999.
+        rt::Village later_free{303, 95, 1, 500.f, 0.f, 0.f, 0, true, 4};
+        ts.push_back(&later_free);
+        sites.push_back({303, 500.f, 0.f, 0.f, false, false, false, true, 100.f});
+        need_guest_tribe = false;
+        CHECK(rt::assign_guest_tribe_from_sites(1, "s:0000000000000999", &host, {0.f, 0.f, 0.f}, ts, sites, 15.0,
+                                                newcomer_ot, need_guest_tribe, reclaimed));
+        CHECK(!need_guest_tribe && !rt::g_waiting_village[1] && !reclaimed && newcomer_ot.pol == 303 &&
+              later_free.food == 40 && later_free.tier == 0);
+        CHECK(reserved_shifted.food == 264 && reserved_shifted.tier == 2);
+    }
+}
+
+// BUG-2168: Tribe Rivals adoption must resolve source village precedence before collection, keep exactly one claim
+// for the source village across both claim orders, repeated saves, and disconnect-before-rebind, and restore the
+// original village with its buildings, food, tier, and owner intact on reload/rejoin.
+static void test_tribe_rivals_adoption_preserves_source_village_bug2168()
+{
+    printf("BUG-2168: tribe rivals adoption preserves source village over temporary assignment\n");
+    namespace rt = tribe_rivals_rt_harness;
+
+    const std::string slot = "game3/tribe.spo";
+    const std::string src = pstore::stable_key(99, "t:old1");
+    const std::string dst = ::store::key_of(1);
+    const std::string other = pstore::stable_key(99, "t:oth3");
+
+    ::store::features().clear();
+    ::store::features().push_back(
+        {"tribe.rivals", rt::store_save, rt::store_adopt, rt::store_load_if_opened, rt::store_stage_adopt});
+
+    auto reload_from_disk = [&]() {
+        ::store::g_host.cur.reset(slot);
+        CHECK(::store::g_host.cur.parse(::store::g_disk_text, slot) == pstore::Parsed::Ok);
+        rt::g_stored_assign.clear();
+        rt::g_store_serial = 0;
+        ::store::g_host.serial++;
+        rt::store_load_if_opened();
+    };
+    auto count_claims_for_key = [](const std::string& k) {
+        int n = 0;
+        for (const auto& sa : rt::g_stored_assign)
+            if (sa.key == k)
+                n++;
+        return n;
+    };
+
+    // 1. Primary P0 regression: BOTH claim orders (source-first & target-first) with temporary village 222 LIVE,
+    //    plus repeated saves AND guest disconnect before rebind AND disk reload & rejoin.
+    for (bool source_first : {true, false}) {
+        rt::reset_harness();
+        rt::store_load_if_opened();
+        rt::Village host{1, 40, 0, 0.f, 0.f, 0.f, 0, true, 1};
+        rt::Village v111{111, 264, 2, 100.f, 1.f, 2.f, 4, true, 10}; // original village with 4 buildings
+        rt::Village v222{222, 40, 0, 300.f, 1.f, 2.f, 0, true, 20};  // temporary newcomer village
+        rt::Village v333{333, 180, 1, 500.f, 1.f, 2.f, 2, true, 30}; // unrelated offline player's village
+
+        rt::g_owned[1] = {&v222, v222.serial, v222.pol, {v222.x, v222.y, v222.z}};
+        rt::g_slot_key[1] = dst;
+        rt::g_npc_rels.offline_by_key[src][900u] = NpcRel::Allied;
+        rt::g_npc_rels.per_player[1][900u] = NpcRel::Hostile; // temporary live slot rel must not overwrite adopted
+
+        if (source_first)
+            rt::record_stored_assign(src, v111.pol, {v111.x, v111.y, v111.z});
+        rt::record_stored_assign(dst, v222.pol, {v222.x, v222.y, v222.z});
+        rt::record_stored_assign(other, v333.pol, {v333.x, v333.y, v333.z});
+        if (!source_first)
+            rt::record_stored_assign(src, v111.pol, {v111.x, v111.y, v111.z});
+
+        CHECK(::store::g_host.cur.put(src, "OldPlayer", "tribe.rivals.owner", 1, {1}, 20));
+        rt::store_save(::store::g_host.cur, 40);
+        CHECK(::store::g_host.cur.encode_checked(::store::g_disk_text));
+
+        const char* argv[] = {"coop.store", "adopt", "NewPlayer", "OldPlayer"};
+        CHECK(::store::adopt_command(4, argv, nullptr, slot) == 0);
+        CHECK(!::store::g_host.cur.players.count(src) && ::store::g_host.cur.players.count(dst));
+        CHECK(count_claims_for_key(dst) == 1 && count_claims_for_key(src) == 0 && count_claims_for_key(other) == 1);
+        CHECK(rt::g_stored_assign.size() == 2);
+
+        // Repeat saves before rebind while temporary 222 is still in g_owned[1].
+        for (int s = 0; s < 3; s++) {
+            rt::store_save(::store::g_host.cur, 50 + s);
+            CHECK(::store::write_now(true, true));
+            CHECK(count_claims_for_key(dst) == 1 && count_claims_for_key(src) == 0);
+            for (const auto& sa : rt::g_stored_assign)
+                if (sa.key == dst)
+                    CHECK(sa.pol == 111);
+        }
+
+        // Guest disconnects BEFORE rebind: temporary 222 must NOT overwrite 111 or clobber adopted relations.
+        rt::preserve_leaving_guest_village(1, dst);
+        rt::g_owned[1] = {};
+        rt::g_slot_key[1].clear();
+        CHECK(count_claims_for_key(dst) == 1);
+        CHECK(rt::g_npc_rels.offline_by_key[dst][900u] == NpcRel::Allied);
+
+        // Save after disconnect, reload from disk, and verify single claim + original village 111 reclaimed intact.
+        rt::store_save(::store::g_host.cur, 60);
+        CHECK(::store::write_now(true, true));
+        reload_from_disk();
+        CHECK(!::store::g_host.cur.players.count(src) && ::store::g_host.cur.players.count(dst));
+        CHECK(count_claims_for_key(dst) == 1 && count_claims_for_key(src) == 0 && count_claims_for_key(other) == 1);
+        CHECK(!is_tribe_reserved_any(222, v222.x, v222.y, v222.z, rt::g_stored_assign));
+
+        std::vector<void*> ts = {&host, &v111, &v222, &v333};
+        std::vector<TribeSite> sites = {
+            {1, 0.f, 0.f, 0.f, true, false, false, true, 100.f},
+            {111, 100.f, 1.f, 2.f, false, false, false, true, 100.f},
+            {222, 300.f, 1.f, 2.f, false, false, false, true, 100.f},
+            {333, 500.f, 1.f, 2.f, false, false, false, true, 100.f},
+        };
+        bool need = false, reclaimed = false;
+        rt::OwnedTribe rejoin_ot{};
+        CHECK(rt::assign_guest_tribe_from_sites(1, dst, &host, {0.f, 0.f, 0.f}, ts, sites, 70.0, rejoin_ot, need,
+                                                reclaimed));
+        CHECK(reclaimed && !need && rejoin_ot.ptr == &v111 && rejoin_ot.pol == 111);
+        CHECK(v111.buildings == 4 && v111.food == 264 && v111.tier == 2);
+        CHECK(count_claims_for_key(dst) == 1);
+    }
+
+    // 2. Adjacent controls: inactive target claim (both orders), no target claim, and source-without-village.
+    for (bool source_first : {true, false}) {
+        rt::reset_harness();
+        rt::store_load_if_opened();
+        rt::Village host{1, 40, 0, 0.f, 0.f, 0.f, 0, true, 1};
+        rt::Village v111{111, 264, 2, 100.f, 1.f, 2.f, 4, true, 10};
+        rt::Village v222{222, 40, 0, 300.f, 1.f, 2.f, 0, true, 20};
+        if (source_first)
+            rt::record_stored_assign(src, 111, {100.f, 1.f, 2.f});
+        rt::record_stored_assign(dst, 222, {300.f, 1.f, 2.f});
+        if (!source_first)
+            rt::record_stored_assign(src, 111, {100.f, 1.f, 2.f});
+        CHECK(::store::g_host.cur.put(src, "OldPlayer", "tribe.rivals.owner", 1, {1}, 20));
+        rt::store_save(::store::g_host.cur, 40);
+        const char* argv[] = {"coop.store", "adopt", "NewPlayer", "OldPlayer"};
+        CHECK(::store::adopt_command(4, argv, nullptr, slot) == 0);
+        reload_from_disk();
+        CHECK(rt::g_stored_assign.size() == 1 && rt::g_stored_assign[0].key == dst && rt::g_stored_assign[0].pol == 111);
+        std::vector<void*> ts = {&host, &v111, &v222};
+        std::vector<TribeSite> sites = {
+            {1, 0.f, 0.f, 0.f, true, false, false, true, 100.f},
+            {111, 100.f, 1.f, 2.f, false, false, false, true, 100.f},
+            {222, 300.f, 1.f, 2.f, false, false, false, true, 100.f},
+        };
+        bool need = false, reclaimed = false;
+        rt::OwnedTribe ot{};
+        CHECK(rt::assign_guest_tribe_from_sites(1, dst, &host, {0.f, 0.f, 0.f}, ts, sites, 70.0, ot, need, reclaimed));
+        CHECK(reclaimed && ot.pol == 111 && v111.buildings == 4);
+    }
+
+    // Source has NO village claim (only non-village store record) -> target's existing village 222 stays intact.
+    {
+        rt::reset_harness();
+        rt::store_load_if_opened();
+        rt::Village v222{222, 90, 1, 300.f, 1.f, 2.f, 2, true, 20};
+        rt::g_owned[1] = {&v222, v222.serial, v222.pol, {v222.x, v222.y, v222.z}};
+        rt::g_slot_key[1] = dst;
+        rt::record_stored_assign(dst, 222, {300.f, 1.f, 2.f});
+        CHECK(::store::g_host.cur.put(src, "OldPlayer", "space.badges", 1, {7}, 20));
+        rt::store_save(::store::g_host.cur, 40);
+        const char* argv[] = {"coop.store", "adopt", "NewPlayer", "OldPlayer"};
+        CHECK(::store::adopt_command(4, argv, nullptr, slot) == 0);
+        reload_from_disk();
+        CHECK(rt::g_stored_assign.size() == 1 && rt::g_stored_assign[0].key == dst && rt::g_stored_assign[0].pol == 222);
+        CHECK(::store::g_host.cur.get(dst, "space.badges") != nullptr);
+    }
+
+    // 3. Persistence failure during adoption preserves the original owner (src -> 111) intact and retryable,
+    //    and succeeds in a single atomic commit on retry (zero live rebind flag on failure).
+    {
+        rt::reset_harness();
+        rt::store_load_if_opened();
+        rt::Village v222{222, 40, 0, 300.f, 1.f, 2.f, 0, true, 20};
+        rt::g_owned[1] = {&v222, v222.serial, v222.pol, {v222.x, v222.y, v222.z}};
+        rt::g_slot_key[1] = dst;
+        rt::record_stored_assign(dst, 222, {300.f, 1.f, 2.f});
+        rt::record_stored_assign(src, 111, {100.f, 1.f, 2.f});
+        CHECK(::store::g_host.cur.put(src, "OldPlayer", "tribe.rivals.owner", 1, {1}, 20));
+        rt::store_save(::store::g_host.cur, 40);
+        CHECK(::store::g_host.cur.encode_checked(::store::g_disk_text));
+        const std::string before_disk = ::store::g_disk_text;
+
+        ::store::g_fail_disk_commit = true;
+        const char* argv[] = {"coop.store", "adopt", "NewPlayer", "OldPlayer"};
+        CHECK(::store::adopt_command(4, argv, nullptr, slot) != 0);
+        CHECK(::store::g_disk_text == before_disk);
+        CHECK(!rt::g_adopt_rebind_pending[1]);
+        CHECK(count_claims_for_key(src) == 1 && count_claims_for_key(dst) == 1);
+
+        ::store::g_fail_disk_commit = false;
+        const uint32_t writes_before = ::store::g_host.writes;
+        CHECK(::store::adopt_command(4, argv, nullptr, slot) == 0);
+        CHECK(::store::g_host.writes == writes_before + 1); // single atomic commit via store_stage_adopt
+        CHECK(rt::g_adopt_rebind_pending[1]);
+        reload_from_disk();
+        CHECK(rt::g_stored_assign.size() == 1 && rt::g_stored_assign[0].key == dst && rt::g_stored_assign[0].pol == 111);
+    }
+
+    // 4. Live rebind while guest stays connected: holds temporary 222 out of saves while 111 is unavailable
+    //    (never stealing a 3rd site 333), then rebinds cleanly onto 111 with buildings/food/tier/relations intact.
+    {
+        rt::reset_harness();
+        rt::store_load_if_opened();
+        rt::Village host{1, 40, 0, 0.f, 0.f, 0.f, 0, true, 1};
+        rt::Village v111{111, 264, 2, 100.f, 1.f, 2.f, 4, true, 10};
+        rt::Village v222{222, 40, 0, 300.f, 1.f, 2.f, 0, true, 20};
+        rt::Village v333{333, 95, 1, 500.f, 1.f, 2.f, 0, true, 30};
+        rt::g_owned[1] = {&v222, v222.serial, v222.pol, {v222.x, v222.y, v222.z}};
+        rt::g_slot_key[1] = dst;
+        rt::g_npc_rels.offline_by_key[src][900u] = NpcRel::Allied;
+        rt::g_npc_rels.per_player[1][900u] = NpcRel::Hostile;
+        rt::record_stored_assign(dst, 222, {300.f, 1.f, 2.f});
+        rt::record_stored_assign(src, 111, {100.f, 1.f, 2.f});
+        CHECK(::store::g_host.cur.put(src, "OldPlayer", "tribe.rivals.owner", 1, {1}, 20));
+        rt::store_save(::store::g_host.cur, 40);
+
+        const char* argv[] = {"coop.store", "adopt", "NewPlayer", "OldPlayer"};
+        CHECK(::store::adopt_command(4, argv, nullptr, slot) == 0);
+        CHECK(rt::g_adopt_rebind_pending[1]);
+
+        // While 111 is temporarily unavailable (taken=true), live rebind must wait without stealing 333 or overwriting 111.
+        std::vector<void*> ts = {&host, &v111, &v222, &v333};
+        std::vector<TribeSite> sites_blocked = {
+            {1, 0.f, 0.f, 0.f, true, false, false, true, 100.f},
+            {111, 100.f, 1.f, 2.f, false, false, true, true, 100.f},  // temporarily unavailable
+            {222, 300.f, 1.f, 2.f, false, false, true, true, 100.f},  // temporary live village
+            {333, 500.f, 1.f, 2.f, false, false, false, true, 100.f}, // free third site
+        };
+        bool need = false, reclaimed = false;
+        CHECK(!rt::try_rebind_adopted_village(1, dst, &host, {0.f, 0.f, 0.f}, ts, sites_blocked, 50.0, rt::g_owned[1],
+                                              need, reclaimed));
+        CHECK(rt::g_adopt_rebind_pending[1] && rt::g_owned[1].pol == 222);
+        rt::store_save(::store::g_host.cur, 55);
+        CHECK(rt::g_stored_assign.size() == 1 && rt::g_stored_assign[0].key == dst && rt::g_stored_assign[0].pol == 111);
+
+        // Once 111 becomes eligible again, live rebind immediately transfers slot 1 onto 111 intact.
+        sites_blocked[1].taken = false;
+        CHECK(rt::try_rebind_adopted_village(1, dst, &host, {0.f, 0.f, 0.f}, ts, sites_blocked, 60.0, rt::g_owned[1],
+                                             need, reclaimed));
+        CHECK(!rt::g_adopt_rebind_pending[1] && reclaimed && !need);
+        CHECK(rt::g_owned[1].ptr == &v111 && rt::g_owned[1].pol == 111);
+        CHECK(v111.buildings == 4 && v111.food == 264 && v111.tier == 2);
+        CHECK(rt::g_npc_rels.get(1, 900u) == NpcRel::Allied);
+        rt::store_save(::store::g_host.cur, 65);
+        CHECK(::store::write_now(true, true));
+        reload_from_disk();
+        CHECK(rt::g_stored_assign.size() == 1 && rt::g_stored_assign[0].key == dst && rt::g_stored_assign[0].pol == 111);
+    }
+
+    // 5. Fallback compatibility check: 4-field feature registration without stage_adopt still preserves 111.
+    {
+        ::store::features().clear();
+        ::store::features().push_back({"tribe.rivals", rt::store_save, rt::store_adopt, rt::store_load_if_opened});
+        rt::reset_harness();
+        rt::store_load_if_opened();
+        rt::Village v222{222, 40, 0, 300.f, 1.f, 2.f, 0, true, 20};
+        rt::g_owned[1] = {&v222, v222.serial, v222.pol, {v222.x, v222.y, v222.z}};
+        rt::g_slot_key[1] = dst;
+        rt::record_stored_assign(dst, 222, {300.f, 1.f, 2.f});
+        rt::record_stored_assign(src, 111, {100.f, 1.f, 2.f});
+        CHECK(::store::g_host.cur.put(src, "OldPlayer", "tribe.rivals.owner", 1, {1}, 20));
+        rt::store_save(::store::g_host.cur, 40);
+        const char* argv[] = {"coop.store", "adopt", "NewPlayer", "OldPlayer"};
+        CHECK(::store::adopt_command(4, argv, nullptr, slot) == 0);
+        reload_from_disk();
+        CHECK(rt::g_stored_assign.size() == 1 && rt::g_stored_assign[0].key == dst && rt::g_stored_assign[0].pol == 111);
+    }
+
+    ::store::features().clear();
+}
+
 int main()
 {
     i18n::set_lang(i18n::Lang::Ru);
@@ -1732,6 +2408,8 @@ int main()
         CHECK(tr.slot_key.inst == orig_disk.inst && tr.citizens[0].sp_key.inst == orig_disk.inst &&
               tr.citizens[0].prof_id == 11);
     }
+    test_offline_reservation_budget_boundary_bug2173();
+    test_tribe_rivals_adoption_preserves_source_village_bug2168();
     if (g_fail) {
         printf("tribe_rivals_tests: %d FAILED\n", g_fail);
         return 1;
