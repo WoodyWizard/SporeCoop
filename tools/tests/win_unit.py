@@ -25,6 +25,8 @@ win_tests.exe with a Bottles runner's wine (SPORE_WINE=<binary>) in that private
 """
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 
@@ -121,9 +123,20 @@ def main():
         ok = 'ALL OK' in text
         print('RESULT:', 'PASS' if ok else 'FAIL')
         return 0 if ok else 1
+    run_env = dict(os.environ)
+    if run_env.get('SPORE_HEADLESS', '1') == '1' and shutil.which('gnome-shell'):
+        hl_env = dict(run_env, SPORE_LANE=str(lane.LANE))
+        hl = subprocess.run([os.path.join(ROOT, 'tools', 'headless.sh'), 'up'],
+                            capture_output=True, text=True, env=hl_env)
+        if hl.returncode == 0 and hl.stdout.strip():
+            run_env.pop('WAYLAND_DISPLAY', None)
+            for tok in shlex.split(hl.stdout.strip()):
+                if '=' in tok:
+                    k, v = tok.split('=', 1)
+                    run_env[k] = v
     subprocess.run(['flatpak', 'run', '--command=bottles-cli', 'com.usebottles.bottles', 'run', '-b', lane.BOTTLE,
                     '-e', 'C:\\windows\\system32\\cmd.exe', '--', '/c', f'{w} {" ".join(args)} > {wo} 2>&1'],
-                   capture_output=True, timeout=300, stdin=subprocess.DEVNULL)
+                   capture_output=True, timeout=300, stdin=subprocess.DEVNULL, env=run_env)
     subprocess.run([os.path.join(ROOT, 'tools', 'spore.sh'), 'kill'], capture_output=True,  # wine services
                    env=dict(os.environ, SPORE_LANE=str(lane.LANE)))
     text = open(out, errors='replace').read() if os.path.exists(out) else ''
