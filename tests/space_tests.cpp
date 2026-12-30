@@ -6382,16 +6382,18 @@ int main()
                     return;
                 auto todo = std::move(pending_shared);
                 pending_shared.clear();
-                for (auto& [planet, item] : todo) {
+                for (auto& entry : todo) {
+                    uint32_t planet = entry.first;
+                    auto& item = entry.second;
                     if (landed_wait) {
                         pending_shared[planet] = std::move(item);
                         continue;
                     }
                     host_live[planet] = item.second;
                     std::erase_if(partner_cache,
-                                  [&](const auto& kv) { return kv.first.first != 0 && kv.first.second == planet; });
+                                  [planet](const auto& kv) { return kv.first.first != 0 && kv.first.second == planet; });
                     std::erase_if(partner_sent_hash,
-                                  [&](const auto& kv) { return kv.first.first != 0 && kv.first.second == planet; });
+                                  [planet](const auto& kv) { return kv.first.first != 0 && kv.first.second == planet; });
                     host_sent_hash.erase(planet);
                 }
             }
