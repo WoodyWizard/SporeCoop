@@ -30,7 +30,7 @@
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
-  <a href="#whats-new-in-0814">What's new</a> ·
+  <a href="#whats-new-in-0815">What's new</a> ·
   <a href="#two-ways-to-play-together-vs-rivals">Together vs Rivals</a> ·
   <a href="#every-stage-together-and-as-rivals">Every stage</a> ·
   <a href="#features-and-quality-of-life">Features</a> ·
@@ -74,16 +74,23 @@
 
 ---
 
-## What's new in 0.8.14
+## What's new in 0.8.15
 
 The **0.8 line** brings full **Rivals mode** across all five stages, **co-op Galactic Adventures** with a **Shared
 Adventure Editor**, independent per-player evolution, native Windows performance optimizations, and 5-language UI. The
-latest releases (**`v0.8.10` through `v0.8.14`**) eliminate unwanted global multiplayer pauses (`core.no_mp_pause`),
+latest releases (**`v0.8.10` through `v0.8.15`**) eliminate unwanted global multiplayer pauses (`core.no_mp_pause`),
 cut `coop.dll` binary size by **58.3%** (`29.98 MB -> 12.49 MB`), lower send latency by a full frame, disable the
-localhost devkit console by default for normal players, and resolve **540+ verified bugs** across three full
-engine-level retail binary cross-audits (`BUG-1983` - `BUG-2100`).
+localhost devkit console by default for normal players, and resolve **560+ verified bugs** across retail-binary
+cross-audits and full multi-hour co-op playthroughs (`BUG-1983` - `BUG-2131`).
 
-### Latest highlights (`0.8.10` - `0.8.14`)
+### Latest highlights (`0.8.10` - `0.8.15`)
+- **🛠️ Playthrough Hardening, Space & Civ Reliability & Full 5-Language Polish (`0.8.15`):** resolved the post-0.8.14
+  reliability & architecture wave (`BUG-2120` - `BUG-2131`) plus 23 player-visible fixes from a 4-hour real co-op
+  playthrough across every stage: correlated Space colony restore batches (`space 1.14`, backward-compatible with
+  `0.8.6` - `0.8.14`), atomic multipart Space layout caches past 200 planets, serialized Civ guest wallets &
+  outside-frame City Planner FIFO queues, deferred `Present()` mutations across Cell/Creature/Tribe/Civ/Space,
+  incumbent-leader GA Quick Play invites & Undo act-rebasing, post-`WELCOME` pose delivery, oversized-world guards for
+  legacy peers, and complete 5-language HUD/crash/invitation localization.
 - **⚡ 58.3% Smaller Binary, 1-Frame Lower Latency & Persistence Hardening (`0.8.14`):** moved the 5-language
   localization tables into a single TU (`mods/coop/i18n.cpp`, cutting `.rdata` by 93.3% and stripped `coop.dll` from
   `29.98 MB` to `12.49 MB`); split `Session::update_receive()` from `Session::flush_now()` so fresh poses and stage
@@ -337,7 +344,7 @@ SporeCoop runs Galactic Adventures (`SporebinEP1\SporeApp.exe`).
 | **EA app / Origin / Disc / GOG 2016** | ❌ | ❌ |
 
 GOG and Steam players play together seamlessly; every player should install the same SporeCoop release (`0.8.6` through
-`0.8.14` are wire-compatible). Older GOG 2016 and EA app/disc builds are detected safely (the game still launches
+`0.8.15` are wire-compatible). Older GOG 2016 and EA app/disc builds are detected safely (the game still launches
 normally, co-op stays off). Build hashes and full test matrix:
 [INSTALL.md, compatibility details](docs/INSTALL.md#compatibility-details).
 
@@ -378,7 +385,7 @@ normally, co-op stays off). Build hashes and full test matrix:
 **Example: two friends over the internet**
 
 ```text
-Alice (GOG) and Bob (Steam) install Tailscale and the same SporeCoop 0.8.14 version.
+Alice (GOG) and Bob (Steam) install Tailscale and the same SporeCoop 0.8.15 version.
 Alice: Co-op -> "Alice" -> Host a game -> picks "All rivals" (or "All together") -> Host -> loads her planet.
        The lobby shows: Friends connect to: 100.64.12.7:47810
 Bob:   Co-op -> "Bob" -> Join a game -> enters 100.64.12.7 -> Join.
@@ -410,7 +417,7 @@ Yes. Every player needs their own copy of Spore + Galactic Adventures (GOG or St
 <details>
 <summary><b>Why is my FPS low or capped at 30/60?</b></summary>
 
-Make sure every player is updated to the latest **`v0.8.14`** release (press **F9 -> Update**), which includes the
+Make sure every player is updated to the latest **`v0.8.15`** release (press **F9 -> Update**), which includes the
 native Windows Host & Guest CPU/FPS optimizations (`ReadRegionCache` + O(1) simulation caches) and 1-frame lower send
 latency. Then open **F9 -> Settings -> Display -> Frame rate cap** and pick a fixed limit such as **`60`**, **`120`**,
 or **`144 fps`** instead of **`Auto`** so SporeKit replaces Spore's coarse stock 16 ms frame limiter with a
@@ -472,7 +479,7 @@ per-connection SHA-256 challenge, and downloads updates exclusively from this re
 
 ## Status and roadmap
 
-**Current release: `v0.8.14`** ([latest release](https://github.com/WoodyWizard/SporeCoop/releases/latest)) - full
+**Current release: `v0.8.15`** ([latest release](https://github.com/WoodyWizard/SporeCoop/releases/latest)) - full
 2-4 player co-op **and** Rivals mode across Cell, Creature, Tribe, Civilization, Space, and Galactic Adventures (plus
 the Shared Adventure Editor), with 100% 5-language UI coverage (1,500+ strings), zero-pause multiplayer, Rivals
 Fog-of-War privacy, and native Windows performance optimizations.
