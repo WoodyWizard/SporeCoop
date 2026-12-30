@@ -1,6 +1,10 @@
 #include "game.h"
 #include "mirror_registry.h"
 
+#include <map>
+#include <type_traits>
+#include <vector>
+
 namespace npc {
 
 // The network Host can be a Follower in a Guest's GA run.
@@ -9,23 +13,159 @@ static bool forward_host_puppet_hit(bool pvp, bool npc_hit, bool scenario, bool 
     return pvp || (npc_hit && (!scenario || ai_targets_partners));
 }
 
+// Per-entry completion and in-flight state for guest pack additions (BUG-2189).
+struct GuestPackState {
+    uint64_t gen = 0;
+    bool posse_done = false;
+    bool ui_done = false;
+    bool posse_pending = false;
+    bool ui_pending = false;
+};
+
+using GuestPackRegistry = mirror::Registry<uint16_t, GuestPackState>;
+
 // A retired proxy can stay listed until a cinematic ends. A live address alone
 // is insufficient authority to add a pack member to the noun manager or UI.
 struct GuestPackAdd {
-    uint16_t id;
-    uint8_t owner;
-    game::LiveRef ref;
+    uint16_t id = 0;
+    uint8_t owner = 0;
+    game::LiveRef ref{};
+    uint64_t gen = 0;
+    bool want_posse = true;
+    bool want_ui = true;
 
+    template <class PackReg>
     bool current(uint8_t me, const std::map<uint16_t, uint8_t>& owners,
-                 const mirror::Registry<uint16_t>& pack, void* proxy) const
+                 const PackReg& pack, void* proxy) const
     {
         auto it = owners.find(id);
         const auto* e = pack.find(id);
-        return owner == me && it != owners.end() && it->second == owner && e && e->ref.p == ref.p &&
-               e->ref.serial == ref.serial && e->ref.noun == ref.noun && proxy == ref.p && game::alive(ref) &&
-               !game::proxy_destroy_pending(ref.p);
+        if (!(owner == me && it != owners.end() && it->second == owner && e && e->ref.p == ref.p &&
+              e->ref.serial == ref.serial && e->ref.noun == ref.noun && proxy == ref.p && game::alive(ref) &&
+              !game::proxy_destroy_pending(ref.p)))
+            return false;
+        if constexpr (std::is_same_v<std::decay_t<decltype(e->data)>, GuestPackState>) {
+            if (gen != 0 && e->data.gen != gen)
+                return false;
+        }
+        return true;
     }
 };
+
+inline void mark_guest_pack_pending(GuestPackRegistry& pack, const std::vector<GuestPackAdd>& batch, bool pending)
+{
+    for (const auto& add : batch) {
+        auto* e = pack.find(add.id);
+        if (!e || e->ref.p != add.ref.p || e->ref.serial != add.ref.serial || e->ref.noun != add.ref.noun ||
+            e->data.gen != add.gen)
+            continue;
+        if (add.want_posse)
+            e->data.posse_pending = pending;
+        if (add.want_ui)
+            e->data.ui_pending = pending;
+    }
+}
+
+template <class ProxyFn, class LiveRefFn, class DeadFn, class UntrackFn>
+static std::vector<GuestPackAdd> sync_guest_pack_plan(
+    uint8_t my, bool recruit_fix, uint32_t creature_noun,
+    const std::map<uint16_t, uint8_t>& owners, GuestPackRegistry& pack, uint64_t& next_gen,
+    bool can_posse, bool can_ui,
+    ProxyFn&& proxy_of, LiveRefFn&& live_ref_of, DeadFn&& is_dead, UntrackFn&& untrack_id)
+{
+    std::vector<uint16_t> drop;
+    pack.for_each([&](const auto& e) {
+        auto ow = owners.find(e.id);
+        const game::LiveRef ref{e.ref.p, e.ref.serial, e.ref.noun};
+        if (!recruit_fix || ow == owners.end() || ow->second != my || !game::alive(ref) ||
+            e.ref.p != proxy_of(e.id) || is_dead(e.ref.p) || game::proxy_destroy_pending(e.ref.p))
+            drop.push_back(e.id);
+    });
+    for (uint16_t id : drop)
+        untrack_id(id);
+    if (!recruit_fix)
+        return {};
+
+    std::vector<GuestPackAdd> to_add;
+    for (const auto& [id, owner] : owners) {
+        if (owner != my)
+            continue;
+        void* px = proxy_of(id);
+        const game::LiveRef ref = live_ref_of(px, creature_noun);
+        if (!ref || is_dead(px) || game::proxy_destroy_pending(px))
+            continue;
+        auto* e = pack.find(id);
+        if (!e || e->ref.p != ref.p || e->ref.serial != ref.serial || e->ref.noun != ref.noun) {
+            if (e)
+                untrack_id(id);
+            if (!pack.bind(id, {ref.p, ref.serial, ref.noun}, true))
+                continue;
+            e = pack.find(id);
+            if (!e)
+                continue;
+            e->data = GuestPackState{};
+            e->data.gen = ++next_gen;
+        }
+        const bool want_posse = can_posse && !e->data.posse_done && !e->data.posse_pending;
+        const bool want_ui = can_ui && !e->data.ui_done && !e->data.ui_pending;
+        if (!want_posse && !want_ui)
+            continue;
+        to_add.push_back({id, owner, ref, e->data.gen, want_posse, want_ui});
+    }
+    return to_add;
+}
+
+template <class CanApplyFn, class ProxyFn, class ListedFn, class DeadFn, class AddPosseFn, class AddUiFn>
+static void apply_guest_pack_adds(
+    const std::vector<GuestPackAdd>& batch,
+    uint8_t my, const std::map<uint16_t, uint8_t>& owners, GuestPackRegistry& pack,
+    CanApplyFn&& can_apply, ProxyFn&& proxy_of, ListedFn&& is_listed, DeadFn&& is_dead,
+    AddPosseFn&& add_posse, AddUiFn&& add_ui)
+{
+    for (const auto& add : batch) {
+        auto match_entry = [&]() -> GuestPackRegistry::Entry* {
+            auto* e = pack.find(add.id);
+            if (!e || e->ref.p != add.ref.p || e->ref.serial != add.ref.serial || e->ref.noun != add.ref.noun ||
+                (add.gen != 0 && e->data.gen != add.gen))
+                return nullptr;
+            return e;
+        };
+        struct ClearPending {
+            decltype(match_entry)& match;
+            const GuestPackAdd& add;
+            ~ClearPending()
+            {
+                if (auto* e = match()) {
+                    if (add.want_posse)
+                        e->data.posse_pending = false;
+                    if (add.want_ui)
+                        e->data.ui_pending = false;
+                }
+            }
+        } clear_guard{match_entry, add};
+
+        void* px = add.ref.p;
+        auto current = [&]() -> bool {
+            return can_apply() && add.current(my, owners, pack, proxy_of(add.id)) && is_listed(px) && !is_dead(px);
+        };
+        if (!current())
+            continue;
+        if (auto* e = match_entry(); e && add.want_posse && !e->data.posse_done) {
+            if (add_posse(px)) {
+                if (auto* e2 = match_entry())
+                    e2->data.posse_done = true;
+            }
+        }
+        if (!current())
+            continue;
+        if (auto* e = match_entry(); e && add.want_ui && !e->data.ui_done) {
+            if (add_ui(px)) {
+                if (auto* e2 = match_entry())
+                    e2->data.ui_done = true;
+            }
+        }
+    }
+}
 
 } // namespace npc
 
@@ -605,9 +745,10 @@ static social_logic::PackOwners g_pack_owners; // host: guest-owned pack members
 static bool g_pack_dirty = false;
 static uint32_t g_guest_pack_recruited = 0, g_guest_pack_released = 0, g_guest_pack_dismissed = 0;
 static std::map<uint16_t, uint8_t> g_guest_pack_owners; // guest: host-synced pack owners
-// BUG-1827: the proxy registry may have detached or rebound this id before the guest retires
-// its posse card. Keep the identity captured at recruitment, including the original serial.
-static mirror::Registry<uint16_t> g_guest_my_pack("npc.guest_pack", ref_alive);
+// BUG-1827 / BUG-2189: the proxy registry may have detached or rebound this id before the guest retires
+// its posse card. Keep the identity captured at recruitment and track posse/UI completion separately.
+static GuestPackRegistry g_guest_my_pack("npc.guest_pack", ref_alive);
+static uint64_t g_guest_pack_gen = 0;
 
 static bool guest_pack_member(uint16_t id, void* c)
 {
@@ -1028,6 +1169,7 @@ static void SK_THISCALL h_PosseRemove(void* posse, void* c, uint32_t a, uint32_t
             guest_pack_untrack_id((uint16_t)id);
             // VA-P1-17: RemoveOwner passes (a=0, b=1); only transmit dismiss to Host on explicit user dismiss (a!=0, b==0).
             if (npc_logic::is_user_posse_dismiss(a, b)) {
+                g_guest_pack_owners.erase((uint16_t)id);
                 g_guest_pack_dismissed++;
                 social::send_dismiss((uint16_t)id);
             }
@@ -2258,6 +2400,12 @@ static void pack_save_end()
                         continue;
                     skg::thiscall<void>(a_NmAddPosse, nm, e.c);
                 }
+            } else {
+                for (auto& e : list) {
+                    if (auto* pe = g_guest_my_pack.find(e.id);
+                        pe && pe->ref.p == e.c && pe->ref.serial == e.serial)
+                        pe->data.posse_done = false;
+                }
             }
         }
     }
@@ -2368,58 +2516,53 @@ static void guest_pack_sync()
 {
     if (!is_guest() || !C.sess || !game::in_creature_stage() || !g_guest_pack_save_suspended.empty())
         return;
-    uint8_t my = C.sess->my_id();
-    std::vector<uint16_t> drop;
-    g_guest_my_pack.for_each([&](const auto& e) {
-        auto ow = g_guest_pack_owners.find(e.id);
-        if (!social::g_guest_recruit_fix || ow == g_guest_pack_owners.end() || ow->second != my ||
-            !ref_alive(e.ref) || e.ref.p != proxy(e.id) || game::is_dead(e.ref.p))
-            drop.push_back(e.id);
-    });
-    for (uint16_t id : drop)
-        guest_pack_untrack_id(id);
-    if (!social::g_guest_recruit_fix)
+    const uint8_t my = C.sess->my_id();
+    const bool can_posse = a_NmAddPosse != 0;
+    const bool can_ui = o_UiAddPosse != nullptr || a_UiAddPosse != 0;
+    std::vector<GuestPackAdd> to_add = sync_guest_pack_plan(
+        my, social::g_guest_recruit_fix, kCreatureNoun, g_guest_pack_owners, g_guest_my_pack, g_guest_pack_gen,
+        can_posse, can_ui, [](uint16_t id) { return proxy(id); },
+        [](void* p, uint32_t noun) { return game::live_ref(p, noun); },
+        [](void* p) { return game::is_dead(p); }, [](uint16_t id) { guest_pack_untrack_id(id); });
+    if (to_add.empty())
         return;
-
-    std::vector<GuestPackAdd> to_add;
-    for (auto& [id, owner] : g_guest_pack_owners) {
-        if (owner != my || g_guest_my_pack.has(id))
-            continue;
-        void* px = proxy(id);
-        game::LiveRef ref = game::live_ref(px, kCreatureNoun);
-        if (!ref || game::is_dead(px) || game::proxy_destroy_pending(px) ||
-            !g_guest_my_pack.bind(id, {ref.p, ref.serial, ref.noun}, true))
-            continue;
-        to_add.push_back({id, owner, ref});
-    }
-    if (!to_add.empty()) {
-        // BUG-1674 / BUG-1699: defer UI/noun-manager posse card additions outside the frame using LiveRef.
-        auto do_add = [to_add = std::move(to_add)]() {
-            for (const auto& add : to_add) {
-                void* px = add.ref.p;
-                auto current = [&] {
-                    return is_guest() && social::g_guest_recruit_fix && game::in_creature_stage() && !game::leaving_stage() &&
-                           add.current(C.sess->my_id(), g_guest_pack_owners, g_guest_my_pack, proxy(add.id)) &&
-                           game::creature_listed(px) && !game::is_dead(px);
-                };
-                if (!current())
-                    continue;
-                if (void* nm = game::noun_manager(); nm && a_NmAddPosse)
-                    skg::thiscall<void>(a_NmAddPosse, nm, px);
-                if (!current())
-                    continue;
-                if (void* ui = creature_ui(); ui && (o_UiAddPosse || a_UiAddPosse)) {
-                    if (o_UiAddPosse)
-                        o_UiAddPosse(ui, px);
-                    else
-                        skg::thiscall<void>(a_UiAddPosse, ui, px);
-                }
-            }
-        };
-        if (sk_can_run_outside_frame(H))
-            sk_post_outside_frame(H, std::move(do_add));
-        else
-            do_add();
+    auto run_batch = [](const std::vector<GuestPackAdd>& batch) {
+        apply_guest_pack_adds(
+            batch, C.sess ? C.sess->my_id() : 0xFFu, g_guest_pack_owners, g_guest_my_pack,
+            []() {
+                return is_guest() && C.sess && social::g_guest_recruit_fix && game::in_creature_stage() &&
+                       !game::leaving_stage();
+            },
+            [](uint16_t id) { return proxy(id); }, [](void* p) { return game::creature_listed(p); },
+            [](void* p) { return game::is_dead(p); },
+            [](void* px) -> bool {
+                void* nm = game::noun_manager();
+                if (!nm || !a_NmAddPosse)
+                    return false;
+                skg::thiscall<void>(a_NmAddPosse, nm, px);
+                return true;
+            },
+            [](void* px) -> bool {
+                void* ui = creature_ui();
+                if (!ui || (!o_UiAddPosse && !a_UiAddPosse))
+                    return false;
+                if (o_UiAddPosse)
+                    o_UiAddPosse(ui, px);
+                else
+                    skg::thiscall<void>(a_UiAddPosse, ui, px);
+                return true;
+            });
+    };
+    // BUG-1674 / BUG-1699 / BUG-2189: defer UI/noun-manager posse card additions outside the frame using LiveRef,
+    // tracking posse and UI completion separately so a transiently missing service is retried cleanly.
+    if (sk_can_run_outside_frame(H)) {
+        mark_guest_pack_pending(g_guest_my_pack, to_add, true);
+        auto batch = to_add;
+        auto do_add = [batch = std::move(batch), run_batch]() { run_batch(batch); };
+        if (!sk_post_outside_frame(H, std::move(do_add)))
+            mark_guest_pack_pending(g_guest_my_pack, to_add, false);
+    } else {
+        run_batch(to_add);
     }
 }
 
