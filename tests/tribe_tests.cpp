@@ -3,12 +3,21 @@
 // switch, the case runs with it off too and must show the old behaviour, so the test is known to catch it.
 #include <algorithm>
 #include <bit>
+#include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <deque>
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
 
+#include "fixes.h"
+#include "i18n.h"
+#include "lifecycle.h"
+#include "net/shared_ledger.h"
+#include "stage_epoch.h"
 #include "tribe_logic.h"
 #include "tribe_rivals_logic.h"
 #include "drive_plan.h"
@@ -17,6 +26,7 @@
 #include "worldobj.h"
 #undef WOBJ_PORTABLE_ONLY
 #include "tribe_editors.h"
+#include "wire/shared_res.h"
 #include "wire/tribe_anim.h"
 
 using namespace tribe_logic;
@@ -2297,6 +2307,417 @@ static void pass4_tribe_github232_fixes()
     }
 }
 
+// ---- Production shared.cpp harness (BUG-2209, BUG-2208, BUG-2201) ----
+namespace fix {
+bool reg(const char*, const char*, bool*, const char*, bool) { return true; }
+} // namespace fix
+
+struct SkMod {};
+constexpr int SK_INFO = 1;
+struct SkHost {
+    std::deque<std::pair<void (*)(void*), void*>> queue;
+    double now = 1.0;
+    uintptr_t add_food_sym = 1;
+    void run_outside_frame(void (*fn)(void*), void* ud) const
+    {
+        const_cast<SkHost*>(this)->queue.push_back({fn, ud});
+    }
+    void flush_outside_frame()
+    {
+        auto q = std::move(queue);
+        queue.clear();
+        for (auto& [fn, ud] : q)
+            fn(ud);
+    }
+    uintptr_t sym(const char* name) const
+    {
+        if (name && strcmp(name, "SporeCoop::cTribe_AddFood") == 0)
+            return add_food_sym;
+        return 0;
+    }
+    double time_seconds() const { return now; }
+    void log(SkMod*, int, const char*, ...) const {}
+};
+
+namespace net {
+enum class Role { None, Host, Client };
+struct Session {
+    Role who = Role::Host;
+    uint8_t self_id = 0;
+    bool is_conn = true;
+    std::map<uint8_t, std::string> names;
+    struct SentRes {
+        wire::shared_res::Res msg;
+    };
+    struct SentAdd {
+        wire::shared_res::ResAdd msg;
+    };
+    std::vector<SentRes> sent_res;
+    std::vector<SentAdd> sent_add;
+
+    Role role() const { return who; }
+    bool connected() const { return is_conn; }
+    uint8_t my_id() const { return self_id; }
+    std::string name_of(uint8_t id) const
+    {
+        auto it = names.find(id);
+        return it != names.end() ? it->second : ("player" + std::to_string(id));
+    }
+    void send_reliable_to(int, uint8_t type, const Writer& w)
+    {
+        if (type == MSG_RES_ADD) {
+            Reader rd(w.data.data(), w.size());
+            wire::shared_res::ResAdd m;
+            if (m.read(rd))
+                sent_add.push_back({m});
+        }
+    }
+    void broadcast_reliable(uint8_t type, const Writer& w)
+    {
+        if (type == MSG_RES) {
+            Reader rd(w.data.data(), w.size());
+            wire::shared_res::Res m;
+            if (m.read(rd))
+                sent_res.push_back({m});
+        }
+    }
+};
+} // namespace net
+
+namespace modes {
+constexpr uint32_t kCell = 0x1654C00, kCreature = 0x1654C01, kTribe = 0x1654C02, kCiv = 0x1654C04,
+                   kSpace = 0x1654C05, kEdit = 0x1654C06, kLoad = 0x1654C08, kScenario = 0x1654C10,
+                   kEditor = 0x00DBDBA1, kMenu = 0x2CCD1D2;
+static uint32_t g_test_world = 100;
+static uint32_t current_world() { return g_test_world; }
+} // namespace modes
+
+namespace game {
+static uint32_t g_test_mode = modes::kTribe;
+static uint32_t g_test_tribe_epoch = 9;
+static int g_test_visuals_calls = 0;
+static uint32_t mode_id() { return g_test_mode; }
+static uint32_t stage_epoch(uint32_t mode) { return mode == modes::kTribe ? g_test_tribe_epoch : 1; }
+static void tribe_food_visuals(void*, float) { g_test_visuals_calls++; }
+} // namespace game
+
+namespace own_world {
+static bool peer_elsewhere(uint8_t) { return false; }
+} // namespace own_world
+namespace rivalry {
+static bool merge_pending() { return false; }
+} // namespace rivalry
+namespace spaceext {
+static bool rivals() { return false; }
+} // namespace spaceext
+namespace spacerivals {
+static bool active() { return false; }
+} // namespace spacerivals
+namespace civ_wallet {
+static bool guest_own_money() { return false; }
+} // namespace civ_wallet
+namespace rivals {
+static bool active_in_mode(uint32_t) { return false; }
+} // namespace rivals
+namespace coop_core {
+static bool guest_elsewhere() { return false; }
+static bool guest_space_other() { return false; }
+} // namespace coop_core
+
+struct SharedTestBundle {
+    float pad[77];
+    float value;
+};
+static_assert(offsetof(SharedTestBundle, value) == 0x134);
+
+namespace shared_test {
+static SkHost host;
+static SkMod mod;
+static SharedTestBundle bundle{};
+static float* bundle_ptr = reinterpret_cast<float*>(&bundle);
+static bool bundle_exists = false;
+static bool tribe_available = true;
+static float civ_wealth = 1000.f;
+static int space_wealth = 1000;
+static int add_food_calls = 0;
+static int add_food_in_non_tribe = 0;
+} // namespace shared_test
+
+namespace skg {
+static bool readable(const void*, size_t) { return true; }
+template <class T>
+static T thiscall(uintptr_t, void*, int n)
+{
+    shared_test::add_food_calls++;
+    if (game::g_test_mode != modes::kTribe)
+        shared_test::add_food_in_non_tribe++;
+    shared_test::bundle_exists = true;
+    shared_test::bundle.value += (float)n;
+}
+} // namespace skg
+
+namespace shared {
+static const SkHost* H = &shared_test::host;
+static SkMod* M = &shared_test::mod;
+static uintptr_t S(const char* n) { return H ? H->sym(n) : 0; }
+static void* player_tribe() { return shared_test::tribe_available ? &shared_test::bundle : nullptr; }
+static bool food_bundles(void*, float**& b, float**& e)
+{
+    b = &shared_test::bundle_ptr;
+    e = b + (shared_test::bundle_exists ? 1 : 0);
+    return true;
+}
+static float* civ_money() { return &shared_test::civ_wealth; }
+static int* space_money() { return &shared_test::space_wealth; }
+} // namespace shared
+
+#define SHARED_CORE_ONLY
+#include "shared.cpp"
+#undef SHARED_CORE_ONLY
+
+static void shared_test_reset(uint32_t epoch = 9, uint32_t world = 100)
+{
+    shared_test::host.queue.clear();
+    shared_test::host.now = 1.0;
+    shared_test::host.add_food_sym = 1;
+    shared_test::bundle = {};
+    shared_test::bundle_exists = false;
+    shared_test::tribe_available = true;
+    shared_test::civ_wealth = 1000.f;
+    shared_test::space_wealth = 1000;
+    shared_test::add_food_calls = 0;
+    shared_test::add_food_in_non_tribe = 0;
+    game::g_test_mode = modes::kTribe;
+    game::g_test_tribe_epoch = epoch;
+    game::g_test_visuals_calls = 0;
+    modes::g_test_world = world;
+    shared::init(&shared_test::host, &shared_test::mod);
+    shared::set_feed(nullptr);
+    lifecycle::Ctx c;
+    c.event = lifecycle::kSessionEnd;
+    lifecycle::fire(c, true);
+    shared::g_res[0].gained = 0;
+    shared::g_res[0].spent = 0;
+    shared::g_owed_paid = 0;
+    shared::g_food_created = 0;
+    shared::g_causes_shown = 0;
+    shared::g_food_pending_queued = false;
+    shared::g_food_vis_queued = false;
+    shared::g_mode = modes::kTribe;
+    shared::g_last_stage_mode = modes::kTribe;
+}
+
+static void shared_send_food_add(net::Session& s, uint8_t from, double delta, uint32_t seq)
+{
+    net::Writer w;
+    wire::shared_res::ResAdd m;
+    m.id = 1;
+    m.v = delta;
+    m.has_seq = true;
+    m.seq = seq;
+    m.write(w);
+    net::Reader rd(w.data.data(), w.size());
+    shared::on_message(s, net::MSG_RES_ADD, from, rd);
+}
+
+static bool shared_last_ack(const net::Session& s, uint8_t pid, uint32_t& out)
+{
+    if (s.sent_res.empty())
+        return false;
+    for (auto [id, seq] : s.sent_res.back().msg.acks) {
+        if (id == pid) {
+            out = seq;
+            return true;
+        }
+    }
+    return false;
+}
+
+static void test_bug2209_host_food_editor_suspend()
+{
+    printf("BUG-2209: host deferred Tribe food across editor visit, extra contribution, retry, and world change\n");
+
+    // 1. Adjacent control: normal Tribe deferred bundle creation publishes 20 once with ack=1 and no host self-cause.
+    {
+        shared_test_reset(9, 100);
+        net::Session s;
+        s.who = net::Role::Host;
+        s.self_id = 0;
+        // Prime initial synced=0 broadcast so host_own_cause is active on the next broadcast.
+        shared::tick(s, modes::kTribe, 1.0, false);
+        CHECK(s.sent_res.size() == 1 && std::fabs(s.sent_res.back().msg.v - 0.0) < 1e-6);
+        s.sent_res.clear();
+
+        shared_send_food_add(s, 1, 20.0, 1);
+        shared::tick(s, modes::kTribe, 1.5, false);
+        CHECK(s.sent_res.empty()); // never publish ack before deferred creation completes
+        shared_test::host.flush_outside_frame();
+        CHECK(shared_test::bundle_exists && std::fabs(shared_test::bundle.value - 20.0f) < 1e-4f);
+        shared::tick(s, modes::kTribe, 2.0, false);
+        uint32_t ack = 0;
+        CHECK(s.sent_res.size() == 1);
+        CHECK(std::fabs(s.sent_res.back().msg.v - 20.0) < 1e-6);
+        CHECK(shared_last_ack(s, 1, ack) && ack == 1);
+        CHECK(std::fabs(shared::g_res[0].owed) < 1e-6);
+        for (auto [pid, c] : s.sent_res.back().msg.causes)
+            CHECK(pid != 0); // no bogus host self-cause
+    }
+
+    // 2. Regression: enter Editor before deferred creation runs, return to the same Tribe epoch, retry -> total 20, ack 1.
+    {
+        shared_test_reset(9, 100);
+        net::Session s;
+        s.who = net::Role::Host;
+        s.self_id = 0;
+        shared::tick(s, modes::kTribe, 1.0, false);
+        s.sent_res.clear();
+
+        shared_send_food_add(s, 1, 20.0, 1);
+        shared::tick(s, modes::kTribe, 1.5, false);
+        CHECK(s.sent_res.empty());
+
+        // Host enters editor (same Tribe epoch 9, same world 100) before outside-frame task runs.
+        game::g_test_mode = modes::kEditor;
+        shared_test::host.flush_outside_frame();
+        CHECK(shared_test::add_food_in_non_tribe == 0);
+        CHECK(!shared_test::bundle_exists);
+        shared::tick(s, modes::kEditor, 2.0, false);
+        CHECK(s.sent_res.empty());
+
+        // Return to the very same Tribe epoch 9.
+        game::g_test_mode = modes::kTribe;
+        shared::tick(s, modes::kTribe, 2.5, false);
+        // Must NOT broadcast total=0, ack=1 before the retried creation finishes.
+        CHECK(s.sent_res.empty());
+        shared_test::host.flush_outside_frame();
+        CHECK(shared_test::bundle_exists && std::fabs(shared_test::bundle.value - 20.0f) < 1e-4f);
+        shared::tick(s, modes::kTribe, 3.0, false);
+        uint32_t ack = 0;
+        CHECK(s.sent_res.size() == 1);
+        CHECK(std::fabs(s.sent_res.back().msg.v - 20.0) < 1e-6);
+        CHECK(shared_last_ack(s, 1, ack) && ack == 1);
+        CHECK(std::fabs(shared::g_res[0].owed) < 1e-6);
+    }
+
+    // 3. Regression: second contribution arrives while pending AND while suspended in editor (even if tribe stays readable).
+    {
+        shared_test_reset(9, 100);
+        net::Session s;
+        s.who = net::Role::Host;
+        s.self_id = 0;
+        shared::tick(s, modes::kTribe, 1.0, false);
+        s.sent_res.clear();
+
+        shared_send_food_add(s, 1, 20.0, 1);
+        shared_send_food_add(s, 1, 10.0, 2); // arrives while deferred creation is active
+        game::g_test_mode = modes::kEditor;
+        shared_test::host.flush_outside_frame();
+        shared::tick(s, modes::kEditor, 2.0, false);
+        // Another contribution arrives while host is in editor with player_tribe() still readable.
+        shared_send_food_add(s, 1, 15.0, 3);
+        CHECK(shared_test::add_food_in_non_tribe == 0);
+        CHECK(s.sent_res.empty());
+
+        // Return to same Tribe epoch; first retry hits editor again, second retry completes in Tribe.
+        game::g_test_mode = modes::kTribe;
+        shared::tick(s, modes::kTribe, 3.0, false);
+        CHECK(s.sent_res.empty());
+        game::g_test_mode = modes::kEditor;
+        shared_test::host.flush_outside_frame();
+        CHECK(shared_test::add_food_in_non_tribe == 0);
+
+        game::g_test_mode = modes::kTribe;
+        shared::tick(s, modes::kTribe, 4.0, false);
+        CHECK(s.sent_res.empty());
+        shared_test::host.flush_outside_frame();
+        CHECK(shared_test::bundle_exists && std::fabs(shared_test::bundle.value - 45.0f) < 1e-4f);
+        shared::tick(s, modes::kTribe, 4.5, false);
+        uint32_t ack = 0;
+        CHECK(s.sent_res.size() == 1);
+        CHECK(std::fabs(s.sent_res.back().msg.v - 45.0) < 1e-6);
+        CHECK(shared_last_ack(s, 1, ack) && ack == 3);
+        CHECK(std::fabs(shared::g_res[0].owed) < 1e-6);
+    }
+
+    // 4. Regression: editor visit without intermediate editor tick preserves host_own_cause == 0 (never double-counted).
+    {
+        shared_test_reset(9, 100);
+        net::Session s;
+        s.who = net::Role::Host;
+        s.self_id = 0;
+        shared::tick(s, modes::kTribe, 1.0, false);
+        s.sent_res.clear();
+
+        shared_send_food_add(s, 1, 30.0, 1);
+        game::g_test_mode = modes::kEditor;
+        shared_test::host.flush_outside_frame();
+        game::g_test_mode = modes::kTribe;
+        shared::tick(s, modes::kTribe, 2.0, false);
+        CHECK(s.sent_res.empty());
+        shared_test::host.flush_outside_frame();
+        shared::tick(s, modes::kTribe, 2.5, false);
+        uint32_t ack = 0;
+        CHECK(s.sent_res.size() == 1);
+        CHECK(std::fabs(s.sent_res.back().msg.v - 30.0) < 1e-6);
+        CHECK(shared_last_ack(s, 1, ack) && ack == 1);
+        for (auto [pid, c] : s.sent_res.back().msg.causes)
+            CHECK(pid != 0); // r.applied counted 30 once, not 60 (which would emit fake host -30 spend)
+    }
+
+    // 5. Control: true world change cancels pending/owed food deliberately (both WORLD_STATE and epoch/world change).
+    {
+        // 5a: WORLD_STATE cancels suspended owed food before entering new world.
+        shared_test_reset(9, 100);
+        net::Session s;
+        s.who = net::Role::Host;
+        s.self_id = 0;
+        shared_send_food_add(s, 1, 20.0, 1);
+        game::g_test_mode = modes::kEditor;
+        shared_test::host.flush_outside_frame();
+        lifecycle::Ctx wc;
+        wc.event = lifecycle::kWorldChange;
+        lifecycle::fire(wc, true);
+        game::g_test_mode = modes::kTribe;
+        game::g_test_tribe_epoch = 10;
+        modes::g_test_world = 200;
+        shared::tick(s, modes::kTribe, 2.0, false);
+        shared_test::host.flush_outside_frame();
+        CHECK(!shared_test::bundle_exists && std::fabs(shared_test::bundle.value) < 1e-4f);
+        CHECK(std::fabs(shared::g_res[0].owed) < 1e-6);
+
+        // 5b: epoch increments before callback runs -> cancelled directly without moving to owed.
+        shared_test_reset(9, 100);
+        s.sent_res.clear();
+        shared_send_food_add(s, 1, 20.0, 1);
+        game::g_test_tribe_epoch = 10;
+        shared_test::host.flush_outside_frame();
+        CHECK(!shared_test::bundle_exists && std::fabs(shared::g_res[0].owed) < 1e-6);
+
+        // 5c: editor -> reload same save CRC (100) with new epoch (10) drops stale owed even without WORLD_STATE.
+        shared_test_reset(9, 100);
+        s.sent_res.clear();
+        shared_send_food_add(s, 1, 20.0, 1);
+        game::g_test_mode = modes::kEditor;
+        shared_test::host.flush_outside_frame();
+        game::g_test_mode = modes::kTribe;
+        game::g_test_tribe_epoch = 10;
+        shared::tick(s, modes::kTribe, 2.0, false);
+        shared_test::host.flush_outside_frame();
+        CHECK(!shared_test::bundle_exists && std::fabs(shared::g_res[0].owed) < 1e-6);
+
+        // 5d: failed AddFood symbol with g_owed_fix off must NOT acknowledge unapplied food.
+        shared_test_reset(9, 100);
+        s.sent_res.clear();
+        shared_test::host.add_food_sym = 0;
+        shared::g_owed_fix = false;
+        shared_send_food_add(s, 1, 20.0, 1);
+        CHECK(shared::g_res[0].acked.empty());
+        CHECK(std::fabs(shared::g_res[0].owed) < 1e-6);
+        shared::g_owed_fix = true;
+        shared_test::host.add_food_sym = 1;
+    }
+}
+
 int main(int argc, char** argv)
 {
     detached_epic_and_ufo_save();
@@ -2338,6 +2759,7 @@ int main(int argc, char** argv)
     pass2_tribe_audit_fixes();
     pass3_tribe_audit_fixes();
     pass4_tribe_github232_fixes();
+    test_bug2209_host_food_editor_suspend();
     if (g_fail) {
         printf("tribe_tests: %d FAILED\n", g_fail);
         return 1;
