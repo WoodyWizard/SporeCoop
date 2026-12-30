@@ -2136,3 +2136,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2161](BUG-2161-unrelated-reliable-traffic-can-keep-a-completed.md) | open | bug | All | 2026-12-29 |  | Unrelated reliable traffic can keep a completed world share in flight |
 | [BUG-2159](BUG-2159-adventure-late-joins-cannot-replay-collect-progr.md) | open | desync | Adventure | 2026-12-29 |  | Adventure late joins cannot replay Collect progress seeded after a leader change |
 | [BUG-2162](BUG-2162-adventure-leadership-changes-let-captains-count.md) | open | desync | Adventure | 2026-12-29 |  | Adventure leadership changes let captains count the same Move To landmark twice |
+| [BUG-2166](BUG-2166-tribe-together-can-charge-twice-for-a-birth-when.md) | open | bug | Tribe | 2026-12-29 |  | Tribe Together can charge twice for a birth when food arrives in the same frame |
