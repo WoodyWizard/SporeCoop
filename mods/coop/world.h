@@ -52,6 +52,62 @@ inline bool cheat_is_consequence_trait(const char* line)
     return cheat_first_word_lower(line) == "setconsequencetrait";
 }
 
+// BUG-2144: Correlates posted mod saves (non-zero autosave request token vs 0 for non-autosave posts)
+// across SaveGame_MessageHandler acceptance/drop and confirmed SaveGame writes (on_host_save), so
+// manual saves, world-share saves, dropped posts, and snapshots never confirm an autosave request.
+struct SaveReqTracker {
+    struct Queued {
+        uint64_t req = 0;
+        uint64_t posted_ms = 0;
+    };
+    static constexpr uint64_t kPostTtlMs = 2000;
+    static constexpr size_t kMaxQueued = 16;
+
+    std::vector<Queued> queued;
+    uint64_t active_req = 0;
+    uint64_t confirmed_req = 0;
+
+    void prune(uint64_t now_ms)
+    {
+        while (!queued.empty() && now_ms - queued.front().posted_ms > kPostTtlMs)
+            queued.erase(queued.begin());
+    }
+
+    void on_posted(uint64_t req, uint64_t now_ms, bool handler_hooked)
+    {
+        prune(now_ms);
+        if (!handler_hooked) {
+            active_req = req;
+            return;
+        }
+        if (queued.size() >= kMaxQueued)
+            queued.erase(queued.begin());
+        queued.push_back({req, now_ms});
+    }
+
+    bool on_handler(uint64_t now_ms, bool drops, uint64_t& popped_req)
+    {
+        prune(now_ms);
+        bool ours = !queued.empty();
+        popped_req = 0;
+        if (ours) {
+            popped_req = queued.front().req;
+            queued.erase(queued.begin());
+        }
+        if (!drops)
+            active_req = popped_req;
+        return ours;
+    }
+
+    void on_host_save()
+    {
+        if (active_req != 0) {
+            confirmed_req = active_req;
+            active_req = 0;
+        }
+    }
+};
+
 #ifndef SPORECOOP_WORLD_PORTABLE_ONLY
 
 void init(const SkHost* host, SkMod* mod, std::function<void(const std::string&)> feed);
@@ -77,8 +133,10 @@ void note_pause_share_wait(uint8_t peer, const char* why);
 // host (BUG-1578): skip post-editor full-galaxy world reloads in Space (both Together and Rivals)
 bool space_editor_no_reload_fix();
 void note_space_editor_skip(uint8_t peer, uint32_t mode);
-// the game's own save (pause menu "Save"); also works on planets in space
-bool save_game(std::string& err);
+// the game's own save (pause menu "Save"); also works on planets in space.
+// BUG-2144: non-zero autosave_req tags an autosave post so confirmed_autosave_req() proves its write.
+bool save_game(std::string& err, uint64_t autosave_req = 0);
+uint64_t confirmed_autosave_req();
 // the game's quit message 0x4715068 (save and leave the stage for the galaxy menu); refused in an adventure (BUG-0854)
 bool post_quit_to_menu(std::string& err);
 extern bool g_box_hold; // tests (BUG-0482): our save's "game saved" box is not confirmed while set

@@ -754,6 +754,12 @@ struct StoreHost {
     double saved_at = -1.0; // BUG-2145: last observed verified save time of the open slot (-1: none)
     std::string saved_world;
     std::map<std::string, double> saved_at_by_world;
+    struct CampaignSave { // BUG-2144: verified host campaign save event (non-client, non-scenario, full slot)
+        uint32_t seq = 0;
+        std::string world;
+        double at = -1.0;
+    };
+    CampaignSave last_campaign_save;
     double unreadable_retry_at = -1.0;
     std::string unreadable_world;
     std::string last_error;
@@ -784,6 +790,9 @@ struct StoreHost {
         }
         saved_at_by_world[w] = now;
         saved_world = w;
+        last_campaign_save.seq++;
+        last_campaign_save.world = w;
+        last_campaign_save.at = now;
         if (open && cur.world == w)
             saved_at = now;
     }

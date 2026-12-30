@@ -257,7 +257,13 @@ static void update_rivals_editor_tracker()
     }
 }
 
-void on_host_save() { g_save_gen++; }
+static SaveReqTracker g_save_req_tracker;
+void on_host_save()
+{
+    g_save_gen++;
+    g_save_req_tracker.on_host_save();
+}
+uint64_t confirmed_autosave_req() { return g_save_req_tracker.confirmed_req; }
 void on_host_start() { g_guest_resume.clear(); }
 
 static uint64_t next_resume_receipt()
@@ -772,28 +778,24 @@ static SaveHandler_t o_SaveHandler;
 static uint64_t g_resave_since, g_resave_next; // a dropped save waits since (tick count; 0 none), the next try
 static int g_resave_tries;
 static uint32_t g_resave_mode; // the game mode the dropped save was asked in (a quit after it: not made in the menu)
+static uint64_t g_resave_autosave_req; // BUG-2144: preserve autosave token if BUG-1413 reposts a dropped autosave
 unsigned g_saves_dropped, g_saves_reposted, g_saves_lost; // tests (coop.save box)
-// the mod's own posts not handled yet (a dropped one of them is BUG-1365's, left alone while world.save_allowed is
-// off so that its twin still shows it); forgotten 2 s after the last post (a queue the game threw away)
-static unsigned g_own_unhandled;
-static uint64_t g_own_posted_at;
 static bool g_save_allowed_fix_on();
 static bool SK_THISCALL h_SaveHandler(void* self, uint32_t msg, void* data)
 {
     pause_guard::ScopedSaveGame save_pause_allow; // BUG-2034: NEVER suppress SaveGame_MessageHandler's 0x4BF38A7 pause
     if (msg == kSaveMsg) {
-        if (g_own_unhandled && GetTickCount64() - g_own_posted_at > 2000)
-            g_own_unhandled = 0;
-        bool ours = g_own_unhandled > 0;
-        if (ours)
-            g_own_unhandled--;
+        uint64_t now_ms = GetTickCount64();
         bool drops = !save_may_start(); // (the game's own +0x45 condition is left to it)
+        uint64_t popped_req = 0;
+        bool ours = g_save_req_tracker.on_handler(now_ms, drops, popped_req);
         if (drops) {
             g_saves_dropped++;
             if (g_resave_fix && !(ours && !g_save_allowed_fix_on()) && !g_resave_since && g_resave_tries < 5) {
-                g_resave_since = GetTickCount64();
+                g_resave_since = now_ms;
                 g_resave_next = g_resave_since + 100;
                 g_resave_mode = game::mode_id();
+                g_resave_autosave_req = popped_req;
                 H->log(M, SK_INFO, "world: the game drops a Save now (its last save is still finishing): it is made again "
                                    "as soon as the game takes one (BUG-1413)");
             }
@@ -814,6 +816,7 @@ static void resave_tick()
     if (!g_resave_fix || left || now - g_resave_since > 30000) {
         g_saves_lost++;
         g_resave_since = 0;
+        g_resave_autosave_req = 0;
         H->log(M, SK_WARN, "world: a save the game dropped could not be made again (%s, BUG-1413)",
                left ? "the game left that mode first: a quit right after the save" : "30 s");
         return;
@@ -822,11 +825,12 @@ static void resave_tick()
         return;
     g_resave_next = now + 250;
     std::string err;
-    if (save_game(err)) {
+    if (save_game(err, g_resave_autosave_req)) {
         g_saves_reposted++;
         g_resave_tries++;
         H->log(M, SK_INFO, "world: the dropped save is made now, %.1f s later (BUG-1413)", (now - g_resave_since) / 1000.0);
         g_resave_since = 0;
+        g_resave_autosave_req = 0;
     } // else (an editor opens, the last box is still up, a planet in Space): later
 }
 
@@ -913,7 +917,7 @@ bool post_player_save()
     return true;
 }
 
-bool save_game(std::string& err)
+bool save_game(std::string& err, uint64_t autosave_req)
 {
     using namespace skg;
     if (g_adventure_fix && game::mode_id() == modes::kScenario) {
@@ -971,14 +975,14 @@ bool save_game(std::string& err)
     vcall<void>(mm, 0x18 / 4, kSaveMsg, (void*)nullptr, (void*)nullptr, 0);
     g_saves_posted++;
     g_save_gen++; // BUG-0869: invalidate older Cell warm reconnect receipts immediately on save post
-    g_own_unhandled++; // BUG-1413
-    g_own_posted_at = GetTickCount64();
+    uint64_t post_ms = GetTickCount64();
+    g_save_req_tracker.on_posted(autosave_req, post_ms, o_SaveHandler != nullptr);
     GetSystemTimeAsFileTime(&g_saved_ft);
     std::string planet;
     bool missing = false;
     std::wstring slot = current_slot(planet, missing);
     g_saved_base = slot.empty() ? 0 : newest_write(slot);
-    g_saved_at = GetTickCount64();
+    g_saved_at = post_ms;
     g_box_seen_at = 0;
     g_box_watch_until = g_saved_at + 30000;
     return true;

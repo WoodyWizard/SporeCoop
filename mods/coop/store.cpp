@@ -268,6 +268,9 @@ double since_save()
         return -1.0;
     return g_host.since_save(H->time_seconds());
 }
+uint32_t campaign_saves() { return g_host.last_campaign_save.seq; }
+std::string last_saved_world() { return g_host.last_campaign_save.world; }
+double last_saved_at() { return g_host.last_campaign_save.at; }
 std::string world_name() { return g_host.open ? g_host.cur.world : ""; }
 
 // BUG-2215: Keep path resolution failure distinct from confirmed file absence on disk.

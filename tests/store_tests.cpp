@@ -15,6 +15,9 @@
 #include "rivals_logic.h"
 #include "settings_core.h"
 #include "space_kept.h"
+#define SPORECOOP_WORLD_PORTABLE_ONLY
+#include "world.h"
+#undef SPORECOOP_WORLD_PORTABLE_ONLY
 
 static int g_fail = 0;
 #define CHECK(c)                                                         \
@@ -2667,6 +2670,8 @@ static const char* g_crisis_reason = nullptr;
 static bool g_cinematic = false;
 static bool g_save_busy = false;
 static bool g_saved_box = false;
+static ::world::SaveReqTracker g_save_tracker;
+static uint64_t g_last_posted_req = 0;
 
 struct HostStub {
     double time_seconds() const { return g_now; }
@@ -2725,27 +2730,28 @@ static bool cinematic_playing() { return g_cinematic; }
 static bool save_busy() { return g_save_busy; }
 static bool saved_box_up() { return g_saved_box; }
 static const char* share_pause_block_reason() { return g_pause_reason; }
-static bool save_game(std::string& err)
+static bool save_game(std::string& err, uint64_t autosave_req = 0)
 {
     g_save_game_calls++;
     if (!g_save_game_ok) {
         err = g_save_game_err;
         return false;
     }
+    g_last_posted_req = autosave_req;
+    g_save_tracker.on_posted(autosave_req, (uint64_t)(g_now * 1000.0), true);
     return true;
 }
+static uint64_t confirmed_autosave_req() { return g_save_tracker.confirmed_req; }
 } // namespace world
 namespace store {
-static uint32_t saves()
-{
-    ::store::g_test_now = g_now;
-    return ::store::saves();
-}
 static double since_save()
 {
     ::store::g_test_now = g_now;
     return ::store::since_save();
 }
+static uint32_t campaign_saves() { return ::store::campaign_saves(); }
+static std::string last_saved_world() { return ::store::last_saved_world(); }
+static double last_saved_at() { return ::store::last_saved_at(); }
 static std::string world_name() { return ::store::world_name(); }
 } // namespace store
 
@@ -2790,6 +2796,8 @@ static void reset_all()
     g_cinematic = false;
     g_save_busy = false;
     g_saved_box = false;
+    g_save_tracker = {};
+    g_last_posted_req = 0;
     autosave::g_fix = true;
     autosave::g_clock = {};
     autosave::g_world.clear();
@@ -2797,6 +2805,11 @@ static void reset_all()
     autosave::g_saves_seen = 0;
     autosave::g_test_interval = 0.0;
     autosave::g_task = false;
+    autosave::g_task_world.clear();
+    autosave::g_next_req = 0;
+    autosave::g_posted_req = 0;
+    autosave::g_posted_world.clear();
+    autosave::g_posted_why.clear();
     autosave::g_last_why.clear();
     autosave::g_by_why[0] = autosave::g_by_why[1] = autosave::g_by_why[2] = 0;
     autosave::g_crisis_defer_until = 0.0;
@@ -2812,13 +2825,33 @@ static void tick_world(std::string_view slot, std::string_view planet = "planet.
     autosave::tick();
 }
 
+enum class SaveKind { Autosave, Manual, WorldShare, DirectExit };
+
 static bool save_world(std::string_view slot, std::string_view planet = "planet.spo", bool client = false,
-                       bool scenario = false)
+                       bool scenario = false, SaveKind kind = SaveKind::Autosave)
 {
     ::store::g_test_now = g_now;
+    uint64_t now_ms = (uint64_t)(g_now * 1000.0);
+    if (kind == SaveKind::Autosave) {
+        uint64_t popped = 0;
+        g_save_tracker.on_handler(now_ms, false, popped);
+    } else if (kind == SaveKind::WorldShare) {
+        std::string err;
+        world::save_game(err, 0);
+        // Simulate handler consuming this world-share post without touching an unrelated earlier queued autosave,
+        // or set active_req = 0 directly as a non-autosave save accepted by the engine.
+        g_save_tracker.active_req = 0;
+    } else if (kind == SaveKind::Manual) {
+        // Player's manual save does not confirm an autosave request.
+        g_save_tracker.active_req = 0;
+    }
     auto noop = [](auto&&...) {};
     bool ok = ::store::g_host.after_save(slot, planet, client, scenario, g_now, true, ::store::read_world_cb, noop,
                                          noop, noop, noop, []() {}, []() {}, []() { return true; });
+    if (ok && kind != SaveKind::Manual && kind != SaveKind::WorldShare && kind != SaveKind::DirectExit)
+        g_save_tracker.on_host_save();
+    else if (ok)
+        g_save_tracker.on_host_save(); // active_req is 0 for Manual/WorldShare/DirectExit so confirmed_req stays unchanged
     autosave::tick();
     return ok;
 }
@@ -2933,6 +2966,256 @@ static void test_f9_save_time_slot_binding_bug2145()
     CHECK(ah::autosave::saved_line() == "not saved yet (autosave on)");
 }
 
+// BUG-2144: Autosave must announce completion only once on a confirmed campaign write matching
+// the outstanding autosave request and world, never on post, refusal, timeout, manual save,
+// snapshot, or another slot.
+static void test_autosave_confirmed_completion_bug2144()
+{
+    printf("autosave confirmed completion (BUG-2144)\n");
+    namespace ah = autosave_test_harness;
+
+    auto start_world_a = [&]() {
+        ah::reset_all();
+        ah::g_now = 1.0;
+        ah::tick_world("game1/planet.spo");
+    };
+
+    // 1. Refused post produces zero notices and retains retry path; retry queues silently until confirmed.
+    {
+        start_world_a();
+        ah::g_save_game_ok = false;
+        ah::g_now = 2.0;
+        ah::autosave::milestone("test");
+        ah::g_now = 8.0;
+        ah::autosave::tick();
+        CHECK(ah::autosave::g_clock.refused == 1 && ah::autosave::g_clock.posted == 0);
+        CHECK(ah::g_host_notices.empty() && ah::g_peer_notices.empty());
+
+        ah::g_save_game_ok = true;
+        ah::g_now = 8.0 + autosave::kRetry;
+        ah::autosave::tick();
+        CHECK(ah::autosave::g_clock.posted == 1 && ah::autosave::g_clock.confirmed == 0);
+        CHECK(ah::g_host_notices.empty() && ah::g_peer_notices.empty());
+    }
+
+    // 2. Queued post must NOT announce before confirmation; matching confirmation produces one notice per side.
+    {
+        start_world_a();
+        ah::g_now = 2.0;
+        ah::autosave::milestone("test");
+        ah::g_now = 8.0;
+        ah::autosave::tick();
+        CHECK(ah::autosave::g_clock.posted == 1 && ah::autosave::g_clock.confirmed == 0);
+        CHECK(ah::g_host_notices.empty() && ah::g_peer_notices.empty());
+        CHECK(ah::autosave::g_by_why[1] == 0);
+
+        ah::g_now = 9.0;
+        CHECK(ah::save_world("game1/planet.spo"));
+        CHECK(ah::autosave::g_clock.confirmed == 1);
+        CHECK(ah::g_host_notices.size() == 1 && ah::g_host_notices[0] == "Autosave completed");
+        CHECK(ah::g_peer_notices.size() == 1 && ah::g_peer_notices[0] == "Autosave completed");
+        CHECK(ah::autosave::g_by_why[1] == 1);
+
+        // Further ticks produce no duplicate notice.
+        ah::g_now = 10.0;
+        ah::autosave::tick();
+        CHECK(ah::g_host_notices.size() == 1 && ah::g_peer_notices.size() == 1);
+    }
+
+    // 3. Expired post (no confirmation within kConfirm = 30 s) produces zero notices, increments lost,
+    //    rejects a late save after timeout, and retries cleanly after kRearm.
+    {
+        start_world_a();
+        ah::g_now = 2.0;
+        ah::autosave::milestone("test");
+        ah::g_now = 8.0;
+        ah::autosave::tick();
+        CHECK(ah::autosave::g_clock.posted == 1 && ah::g_host_notices.empty() && ah::g_peer_notices.empty());
+
+        ah::g_now = 38.0;
+        ah::autosave::tick();
+        CHECK(ah::autosave::g_clock.lost == 0 && ah::g_host_notices.empty() && ah::g_peer_notices.empty());
+
+        ah::g_now = 39.0;
+        ah::autosave::tick();
+        CHECK(ah::autosave::g_clock.lost == 1 && ah::autosave::g_clock.confirmed == 0);
+        CHECK(ah::g_host_notices.empty() && ah::g_peer_notices.empty());
+
+        // A late save arriving after timeout must NOT emit an autosave completion notice.
+        ah::g_now = 40.0;
+        CHECK(ah::save_world("game1/planet.spo", "planet.spo", false, false, ah::SaveKind::Autosave));
+        CHECK(ah::autosave::g_clock.confirmed == 0);
+        CHECK(ah::g_host_notices.empty() && ah::g_peer_notices.empty());
+
+        // Re-arm a new milestone after timeout and verify retry posts cleanly and confirms once.
+        ah::g_now = 41.0;
+        ah::autosave::milestone("retry_after_timeout");
+        ah::g_now = 39.0 + autosave::kRearm;
+        ah::autosave::tick();
+        CHECK(ah::autosave::g_clock.posted == 2 && ah::g_host_notices.empty() && ah::g_peer_notices.empty());
+
+        ah::g_now += 1.0;
+        CHECK(ah::save_world("game1/planet.spo"));
+        CHECK(ah::autosave::g_clock.confirmed == 1);
+        CHECK(ah::g_host_notices.size() == 1 && ah::g_peer_notices.size() == 1);
+    }
+
+    // 4. Snapshot and scenario saves cannot complete an outstanding autosave request.
+    {
+        start_world_a();
+        ah::g_now = 2.0;
+        ah::autosave::milestone("test");
+        ah::g_now = 8.0;
+        ah::autosave::tick();
+        CHECK(ah::autosave::g_clock.posted == 1 && ah::g_host_notices.empty() && ah::g_peer_notices.empty());
+
+        ah::g_now = 9.0;
+        CHECK(!ah::save_world("", "snapshot.spo", false, false, ah::SaveKind::Manual));
+        CHECK(!ah::save_world("game1/planet.spo", "planet.spo", false, true, ah::SaveKind::Manual));
+        CHECK(ah::autosave::g_clock.confirmed == 0);
+        CHECK(ah::g_host_notices.empty() && ah::g_peer_notices.empty());
+
+        // Matching campaign write afterwards still completes the request once.
+        ah::g_now = 9.5;
+        CHECK(ah::save_world("game1/planet.spo"));
+        CHECK(ah::autosave::g_clock.confirmed == 1);
+        CHECK(ah::g_host_notices.size() == 1 && ah::g_peer_notices.size() == 1);
+    }
+
+    // 5. Save for another slot (same planet name) cannot complete an outstanding autosave request.
+    {
+        start_world_a();
+        ah::g_now = 2.0;
+        ah::autosave::milestone("test");
+        ah::g_now = 8.0;
+        ah::autosave::tick();
+        CHECK(ah::autosave::g_clock.posted == 1 && ah::g_host_notices.empty() && ah::g_peer_notices.empty());
+
+        ah::g_now = 9.0;
+        CHECK(ah::save_world("game2/planet.spo"));
+        CHECK(ah::autosave::g_clock.confirmed == 0);
+        CHECK(ah::g_host_notices.empty() && ah::g_peer_notices.empty());
+    }
+
+    // 6. Manual save and world-share save cannot complete an outstanding autosave request, while
+    //    preserving manual-save timer semantics (both idle and while a post is in flight).
+    {
+        start_world_a();
+        ah::g_now = 500.0;
+        CHECK(ah::save_world("game1/planet.spo", "planet.spo", false, false, ah::SaveKind::Manual));
+        CHECK(ah::autosave::g_clock.confirmed == 0);
+        CHECK(ah::g_host_notices.empty() && ah::g_peer_notices.empty());
+        CHECK(ah::autosave::g_clock.due(1099.0).empty());
+        CHECK(ah::autosave::g_clock.due(1100.0) == "timer");
+    }
+    {
+        start_world_a();
+        ah::g_now = 2.0;
+        ah::autosave::milestone("test");
+        ah::g_now = 8.0;
+        ah::autosave::tick();
+        CHECK(ah::autosave::g_clock.posted == 1 && ah::g_host_notices.empty() && ah::g_peer_notices.empty());
+
+        // Manual save and world-share save on the SAME slot must NOT complete the outstanding autosave.
+        ah::g_now = 9.0;
+        CHECK(ah::save_world("game1/planet.spo", "planet.spo", false, false, ah::SaveKind::Manual));
+        CHECK(ah::autosave::g_clock.confirmed == 0 && ah::autosave::g_clock.has_posted());
+        CHECK(ah::g_host_notices.empty() && ah::g_peer_notices.empty());
+
+        ah::g_now = 9.5;
+        CHECK(ah::save_world("game1/planet.spo", "planet.spo", false, false, ah::SaveKind::WorldShare));
+        CHECK(ah::autosave::g_clock.confirmed == 0 && ah::autosave::g_clock.has_posted());
+        CHECK(ah::g_host_notices.empty() && ah::g_peer_notices.empty());
+
+        // Direct Save & Exit write before handler accepts the queued autosave also cannot confirm it.
+        ah::g_now = 9.75;
+        CHECK(ah::save_world("game1/planet.spo", "planet.spo", false, false, ah::SaveKind::DirectExit));
+        CHECK(ah::autosave::g_clock.confirmed == 0 && ah::autosave::g_clock.has_posted());
+        CHECK(ah::g_host_notices.empty() && ah::g_peer_notices.empty());
+
+        // If the queued autosave never confirms, it times out silently while timer runs from manual save (9.75).
+        ah::g_now = 39.0;
+        ah::autosave::tick();
+        CHECK(ah::autosave::g_clock.lost == 1 && ah::autosave::g_clock.confirmed == 0);
+        CHECK(ah::g_host_notices.empty() && ah::g_peer_notices.empty());
+        CHECK(ah::autosave::g_clock.due(609.0).empty());
+        CHECK(ah::autosave::g_clock.due(610.0) == "timer");
+    }
+    {
+        // Adjacent control: manual save during in-flight autosave leaves request open; matching autosave write
+        // arriving right after still confirms once.
+        start_world_a();
+        ah::g_now = 2.0;
+        ah::autosave::milestone("test");
+        ah::g_now = 8.0;
+        ah::autosave::tick();
+        ah::g_now = 9.0;
+        CHECK(ah::save_world("game1/planet.spo", "planet.spo", false, false, ah::SaveKind::Manual));
+        CHECK(ah::autosave::g_clock.confirmed == 0 && ah::g_host_notices.empty() && ah::g_peer_notices.empty());
+        ah::g_now = 10.0;
+        CHECK(ah::save_world("game1/planet.spo", "planet.spo", false, false, ah::SaveKind::Autosave));
+        CHECK(ah::autosave::g_clock.confirmed == 1);
+        CHECK(ah::g_host_notices.size() == 1 && ah::g_peer_notices.size() == 1);
+    }
+
+    // 7. Deferred outside-frame task does not post a save if the active world switched before try_task runs.
+    {
+        start_world_a();
+        ah::g_defer_outside_frame = true;
+        ah::g_now = 2.0;
+        ah::autosave::milestone("test");
+        ah::g_now = 8.0;
+        ah::autosave::tick();
+        CHECK(ah::g_outside_tasks.size() == 1 && ah::g_save_game_calls == 0);
+        // Switch world to B before the deferred task runs.
+        ah::g_now = 8.5;
+        ah::tick_world("game2/planet.spo");
+        auto task = ah::g_outside_tasks.back();
+        ah::g_outside_tasks.pop_back();
+        task.first(task.second);
+        CHECK(ah::g_save_game_calls == 0 && ah::autosave::g_clock.posted == 0);
+        CHECK(ah::g_host_notices.empty() && ah::g_peer_notices.empty());
+    }
+
+    // 8. SaveReqTracker correlation invariants: dropped post, manual overwrite, share post, and trailing manual save.
+    {
+        world::SaveReqTracker tr;
+        uint64_t popped = 99;
+        // Manual save with empty queue never sets active_req or confirmed_req.
+        CHECK(!tr.on_handler(1000, false, popped) && popped == 0 && tr.active_req == 0);
+        tr.on_host_save();
+        CHECK(tr.confirmed_req == 0);
+
+        // Autosave req=1 posted and dropped by SaveGame_MessageHandler -> never becomes active_req.
+        tr.on_posted(1, 2000, true);
+        CHECK(tr.on_handler(2050, true, popped) && popped == 1 && tr.active_req == 0);
+        tr.on_host_save();
+        CHECK(tr.confirmed_req == 0);
+
+        // Autosave req=2 accepted by handler, then superseded by a manual save before SaveGame runs.
+        tr.on_posted(2, 3000, true);
+        CHECK(tr.on_handler(3050, false, popped) && popped == 2 && tr.active_req == 2);
+        CHECK(!tr.on_handler(3200, false, popped) && popped == 0 && tr.active_req == 0);
+        tr.on_host_save();
+        CHECK(tr.confirmed_req == 0);
+
+        // World-share post (req=0) followed by on_host_save does not confirm an autosave.
+        tr.on_posted(0, 4000, true);
+        CHECK(tr.on_handler(4050, false, popped) && popped == 0 && tr.active_req == 0);
+        tr.on_host_save();
+        CHECK(tr.confirmed_req == 0);
+
+        // Autosave req=3 accepted and confirmed; a subsequent manual save preserves confirmed_req == 3.
+        tr.on_posted(3, 5000, true);
+        CHECK(tr.on_handler(5050, false, popped) && popped == 3 && tr.active_req == 3);
+        tr.on_host_save();
+        CHECK(tr.confirmed_req == 3 && tr.active_req == 0);
+        CHECK(!tr.on_handler(5500, false, popped) && popped == 0 && tr.active_req == 0);
+        tr.on_host_save();
+        CHECK(tr.confirmed_req == 3);
+    }
+}
+
 int main()
 {
     test_unreadable();
@@ -2960,6 +3243,7 @@ int main()
     test_command_slot_mismatch_bug2150();
     test_civ_wallet_save_slot_switch_bug2134();
     test_f9_save_time_slot_binding_bug2145();
+    test_autosave_confirmed_completion_bug2144();
     printf(g_fail ? "store_tests: %d FAILED\n" : "store_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

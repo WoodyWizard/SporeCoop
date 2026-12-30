@@ -34,9 +34,14 @@ COOP_FIX("world.autosave", "BUG-0864", g_fix,
 static Clock g_clock;
 static std::string g_world;     // the store world the clock runs for
 static int g_stage = -1;        // the stage index last seen in it (a later stage: a milestone)
-static uint32_t g_saves_seen;   // store::saves() last read
+static uint32_t g_saves_seen;   // store::campaign_saves() last read
 static double g_test_interval;  // tests (coop.autosave interval <s>): instead of the setting's minutes; 0 = the setting
 static bool g_task;             // a try runs outside the frame
+static std::string g_task_world; // BUG-2144: full slot captured when queueing try_task
+static uint64_t g_next_req = 0;  // BUG-2144: monotonic autosave request token
+static uint64_t g_posted_req = 0; // BUG-2144: outstanding posted autosave request token (0: none)
+static std::string g_posted_world;
+static std::string g_posted_why;
 static std::string g_last_why;
 static uint32_t g_by_why[3];    // timer, milestone, (unused)
 static constexpr double kCrisisDeferSec = 45.0; // BUG-1854: defer autosave during Tribal crisis
@@ -44,6 +49,28 @@ static double g_crisis_defer_until = 0.0;
 static std::string g_crisis_reason;
 
 static bool hosting() { return S && S->role() == net::Role::Host && S->connected(); }
+
+static void clear_posted()
+{
+    g_posted_req = 0;
+    g_posted_world.clear();
+    g_posted_why.clear();
+}
+
+static void announce_completion(const std::string& why)
+{
+    g_last_why = why;
+    g_by_why[why == "timer" ? 0 : 1]++;
+    H->log(M, SK_INFO, "autosave: completed (%s)", why.c_str());
+    std::string msg = i18n::tr("Autosave completed");
+    if (g_feed)
+        g_feed(msg);
+    if (hosting()) {
+        net::Writer w;
+        w.str8(msg);
+        S->broadcast_reliable(net::MSG_NOTICE, w);
+    }
+}
 
 static double interval()
 {
@@ -55,9 +82,13 @@ static double interval()
 static void try_task(void*)
 {
     g_task = false;
+    std::string expected_world = std::move(g_task_world);
+    g_task_world.clear();
     double now = H->time_seconds();
+    if (!hosting() || expected_world.empty() || expected_world != g_world || store::world_name() != expected_world)
+        return;
     std::string why = g_clock.due(now);
-    if (why.empty() || !hosting())
+    if (why.empty())
         return;
     // BUG-1747: never fire an autosave while Pause Menu, Sporepedia, or Save & Exit modal is up
     if (const char* pwhy = world::share_pause_block_reason()) {
@@ -76,21 +107,16 @@ static void try_task(void*)
         H->log(M, SK_INFO, "autosave: deferred %.0f s (%s): %s (BUG-1854)", kCrisisDeferSec, why.c_str(), crisis);
         return;
     }
+    uint64_t req = ++g_next_req;
     std::string err;
-    bool ok = world::save_game(err);
+    bool ok = world::save_game(err, req);
     g_clock.tried(now, ok, err);
     if (ok) {
-        g_last_why = why;
-        g_by_why[why == "timer" ? 0 : 1]++;
-        H->log(M, SK_INFO, "autosave: the host's game saves (%s)", why.c_str());
-        std::string msg = i18n::tr("Autosave completed");
-        if (g_feed)
-            g_feed(msg);
-        if (S && S->connected() && S->role() == net::Role::Host) {
-            net::Writer w;
-            w.str8(msg);
-            S->broadcast_reliable(net::MSG_NOTICE, w);
-        }
+        // BUG-2144: queueing a Save message is not completion; wait for a matching confirmed campaign write.
+        g_posted_req = req;
+        g_posted_world = expected_world;
+        g_posted_why = why;
+        H->log(M, SK_INFO, "autosave: queued save #%llu (%s)", (unsigned long long)req, why.c_str());
     } else if (g_clock.refused % 12 == 1)
         H->log(M, SK_INFO, "autosave: not now (%s): %s", why.c_str(), err.c_str());
 }
@@ -100,19 +126,16 @@ void tick()
     if (!H)
         return;
     double now = H->time_seconds();
-    if (store::saves() != g_saves_seen) { // any save of the game (ours, the player's, a share's)
-        g_saves_seen = store::saves();
-        if (double age = store::since_save(); age >= 0.0)
-            g_clock.saved(now - age);
-    }
     g_clock.interval = g_fix ? interval() : 0;
     std::string w = store::world_name();
     bool on = g_fix && hosting() && !w.empty() && g_clock.interval > 0;
     if (!on) {
+        g_saves_seen = store::campaign_saves();
         if (g_clock.started >= 0)
             g_clock.stop();
         g_world.clear();
         g_stage = -1;
+        clear_posted();
         g_crisis_defer_until = 0.0;
         g_crisis_reason.clear();
         return;
@@ -121,8 +144,29 @@ void tick()
         g_world = w;
         g_clock.start(now);
         g_stage = -1;
+        clear_posted();
+        g_saves_seen = store::campaign_saves();
         g_crisis_defer_until = 0.0;
         g_crisis_reason.clear();
+    }
+    // BUG-2144: correlate confirmed host campaign saves with the active world and outstanding autosave request.
+    if (store::campaign_saves() != g_saves_seen) {
+        g_saves_seen = store::campaign_saves();
+        std::string saved_world = store::last_saved_world();
+        double saved_at = store::last_saved_at();
+        if (!saved_world.empty() && saved_world == g_world && saved_at >= 0.0) {
+            bool match = g_posted_req != 0 && g_posted_world == saved_world &&
+                         world::confirmed_autosave_req() == g_posted_req;
+            if (match && g_clock.confirm_posted(saved_at)) {
+                std::string why = std::move(g_posted_why);
+                clear_posted();
+                announce_completion(why);
+            } else {
+                // External campaign save (manual save or world-share save): keep manual-save timer semantics
+                // without completing any outstanding autosave request.
+                g_clock.observed_save(saved_at);
+            }
+        }
     }
     int st = stage_epoch::index_of(game::mode_id());
     if (st >= 0) {
@@ -130,7 +174,12 @@ void tick()
             g_clock.milestone("a new stage", now);
         g_stage = st;
     }
-    g_clock.tick(now);
+    if (g_clock.tick(now)) {
+        if (g_posted_req != 0)
+            H->log(M, SK_INFO, "autosave: save #%llu timed out without confirmation (%s)",
+                   (unsigned long long)g_posted_req, g_posted_why.c_str());
+        clear_posted();
+    }
     if (g_task || g_clock.due(now).empty())
         return;
     // the game's own moments that a save must not break; save_game refuses the others (editors, loads, a planet)
@@ -155,6 +204,7 @@ void tick()
         return;
     }
     g_task = true;
+    g_task_world = g_world;
     H->run_outside_frame(try_task, nullptr);
 }
 
