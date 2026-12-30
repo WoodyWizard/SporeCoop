@@ -491,6 +491,26 @@ static void test_shared_draft_lifecycle()
     CHECK(d.take_pending_payout_for(Stage::Civ, 0) == 0, "wrong stage cannot consume Creature payout");
     CHECK(d.take_pending_payout_for(Stage::Creature, 0) == 150, "matching stage consumes Creature payout once");
     CHECK(d.take_pending_payout_for(Stage::Creature, 0) == 0, "second consume returns 0");
+
+    // BUG-2198: pending_payout_stage replicates over wire::rivals::Snapshot and resets to None on zero
+    {
+        State host, guest;
+        uint8_t r2[kMaxPlayers] = {2, 1, 0, 0};
+        bool p2[kMaxPlayers] = {true, true, false, false};
+        CHECK(host.draft.start(Stage::Tribe, 1, {{1, 1, "Axe"}}, 1, r2, p2, 10.0), "BUG-2198 equiv: Tribe draft");
+        CHECK(host.draft.pick(0, 1).empty(), "BUG-2198 equiv: pick credits winner");
+        auto sn = wire::rivals::Snapshot::from_state(host, 10.0);
+        net::Writer w;
+        sn.write(w);
+        net::Reader r(w.data.data(), w.data.size());
+        wire::rivals::Snapshot dec;
+        CHECK(dec.read(r) && r.left() == 0 && dec.has_pending_payout_stage, "BUG-2198 equiv: wire roundtrip");
+        dec.apply_to(guest, 10.0);
+        CHECK(guest.draft.take_pending_payout_for(Stage::Creature, 1) == 0 &&
+                  guest.draft.take_pending_payout_for(Stage::Tribe, 1) == 100 &&
+                  guest.draft.pending_payout_stage[1] == Stage::None,
+              "BUG-2198 equiv: guest rejects Creature claim and pays Tribe once");
+    }
 }
 
 // ============================================================================

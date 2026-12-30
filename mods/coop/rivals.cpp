@@ -353,6 +353,7 @@ static void sync_persisted_from_state()
 }
 
 #ifndef RIVALS_WORLD_SWITCH_TEST_ONLY
+#endif // !RIVALS_WORLD_SWITCH_TEST_ONLY
 static void erase_persisted_payout_for_slot(uint8_t player_id)
 {
     if (!valid_player(player_id))
@@ -363,7 +364,6 @@ static void erase_persisted_payout_for_slot(uint8_t player_id)
     else if (!g_slot_keys[player_id].empty())
         g_persisted.payout_by_key.erase(g_slot_keys[player_id]);
 }
-#endif // !RIVALS_WORLD_SWITCH_TEST_ONLY
 
 static void persist_slot_before_leave(uint8_t id)
 {
@@ -552,6 +552,8 @@ static void apply_persisted_for_present_players(int only_protection_owner = -1)
                     g_state.draft.pending_payout_stage[id_a] = pit->second.stage;
                 }
             }
+            if (g_state.draft.pending_payout[id_a] <= 0)
+                g_state.draft.pending_payout_stage[id_a] = Stage::None;
         }
         for (size_t j = i + 1; j < ps.size(); j++) {
             uint8_t id_b = ps[j].id;
@@ -2393,6 +2395,7 @@ int32_t take_pending_draft_payout(uint8_t player_id)
     return v;
 }
 
+#endif // !RIVALS_WORLD_SWITCH_TEST_ONLY
 int32_t take_pending_draft_payout_for(Stage expected_stage, uint8_t player_id)
 {
     if (!g_rivals_core_fix)
@@ -2404,6 +2407,7 @@ int32_t take_pending_draft_payout_for(Stage expected_stage, uint8_t player_id)
     }
     return v;
 }
+#ifndef RIVALS_WORLD_SWITCH_TEST_ONLY
 
 const Draft& draft_state() { return g_state.draft; }
 

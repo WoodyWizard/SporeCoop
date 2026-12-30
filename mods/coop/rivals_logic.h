@@ -1389,7 +1389,7 @@ struct Draft {
             if (pending_payout_stage[winner] != stage)
                 pending_payout[winner] = 0;
             pending_payout[winner] += pay;
-            pending_payout_stage[winner] = stage;
+            pending_payout_stage[winner] = pending_payout[winner] > 0 ? stage : Stage::None;
         }
         if (payout_out)
             *payout_out = pay;

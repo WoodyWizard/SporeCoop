@@ -456,6 +456,7 @@ static void test_wire_roundtrip_and_fuzz_rejection()
     // Reject truncated prefixes of Snapshot (while verifying the exact v1 boundary without trailer remains valid)
     auto sn_v1_only = sn;
     sn_v1_only.has_chronicle_tiebreak = false;
+    sn_v1_only.has_pending_payout_stage = false;
     net::Writer w_v1;
     sn_v1_only.write(w_v1);
     const size_t v1_len = w_v1.data.size();
@@ -465,7 +466,8 @@ static void test_wire_roundtrip_and_fuzz_rejection()
         net::Reader rc(w.data.data(), cut);
         wire::rivals::Snapshot bad;
         if (cut == v1_len)
-            CHECK(bad.read(rc) && !bad.has_chronicle_tiebreak, "exact v1 Snapshot without trailer accepted");
+            CHECK(bad.read(rc) && !bad.has_chronicle_tiebreak && !bad.has_pending_payout_stage,
+                  "exact v1 Snapshot without trailer accepted");
         else
             CHECK(!bad.read(rc), "truncated Snapshot rejected");
     }
@@ -3152,6 +3154,7 @@ static void test_bug2197_chronicle_tiebreak_replication()
         auto sn_full = ::wire::rivals::Snapshot::from_state(host_v1, g_clock_now);
         auto sn_v1_only = sn_full;
         sn_v1_only.has_chronicle_tiebreak = false;
+        sn_v1_only.has_pending_payout_stage = false;
         net::Writer w_full, w_v1;
         sn_full.write(w_full);
         sn_v1_only.write(w_v1);
@@ -3196,7 +3199,7 @@ static void test_bug2197_chronicle_tiebreak_replication()
             CHECK(!tmp.read(rb), "BUG-2197: trailer ext_flags=0 rejected");
         }
         auto bad_core = w_full.data;
-        bad_core.back() = 0x10u;
+        bad_core[t_off + 4 + 8] = 0x10u;
         {
             net::Reader rb(bad_core.data(), bad_core.size());
             ::wire::rivals::Snapshot tmp;
@@ -3256,6 +3259,219 @@ static void test_bug2197_chronicle_tiebreak_replication()
     }
 }
 
+static void test_bug2198_guest_continue_draft_payout_source_stage()
+{
+    printf("rivals: BUG-2198 pending draft payout source stage survives snapshots, Continue, save/rejoin, and zero reset\n");
+    using namespace rivals_world_switch_harness;
+    using namespace rivals_world_switch_harness::rivals;
+
+    auto roundtrip_snapshot = [&](const State& src, State& dst) {
+        auto sn = ::wire::rivals::Snapshot::from_state(src, g_clock_now);
+        net::Writer w;
+        sn.write(w);
+        net::Reader r(w.data.data(), w.data.size());
+        ::wire::rivals::Snapshot dec;
+        CHECK(dec.read(r) && r.left() == 0, "BUG-2198: Snapshot wire round-trip succeeds");
+        dec.apply_to(dst, g_clock_now);
+    };
+
+    // 1. Regression: Tribe draft choice for guest P1 -> Snapshot -> Guest Continue as Host (slot 0) ->
+    // wrong Creature claim pays 0, correct Tribe claim pays 100 ONCE, never repeats across save/reload/rejoin.
+    reset_harness();
+    g_mode = modes::kTribe;
+    g_cur_stage = Stage::Tribe;
+    g_sess.roster = {{0, "HostA"}, {1, "GuestB"}};
+    g_state.race.reset(Stage::Tribe);
+    g_state.race.players[0].present = g_state.race.players[1].present = true;
+    {
+        const uint8_t ranks[kMaxPlayers] = {2, 1, 0, 0};
+        const bool present[kMaxPlayers] = {true, true, false, false};
+        CHECK(g_state.draft.start(Stage::Tribe, 1, {{1, 1, "Staff"}}, 1, ranks, present, g_clock_now),
+              "BUG-2198: Tribe draft starts with GuestB as winner");
+        CHECK(g_state.draft.pick(0, 1).empty(), "BUG-2198: HostA picks item, paying GuestB 100");
+        CHECK(g_state.draft.pending_payout[1] == 100 && g_state.draft.pending_payout_stage[1] == Stage::Tribe,
+              "BUG-2198: host holds 100 Tribe-sourced pending payout for P1");
+    }
+
+    // Replicate to GuestB over wire
+    State guest_state;
+    roundtrip_snapshot(g_state, guest_state);
+    CHECK(guest_state.draft.pending_payout[1] == 100 && guest_state.draft.pending_payout_stage[1] == Stage::Tribe,
+          "BUG-2198: guest snapshot preserves originating Stage::Tribe for P1 pending payout");
+
+    // GuestB exports Continue handoff blob
+    g_is_host = false;
+    store::g_key_of_enabled = false;
+    g_state = guest_state;
+    auto handoff_blob = export_handoff_blob();
+    PersistedWorld handed;
+    CHECK(handed.decode(handoff_blob), "BUG-2198: guest Continue handoff blob decodes");
+    const std::string key_b = PersistedWorld::handoff_name_key("GuestB");
+    CHECK(handed.payout_by_key.count(key_b) == 1 && handed.payout_by_key.at(key_b).amount == 100 &&
+              handed.payout_by_key.at(key_b).stage == Stage::Tribe,
+          "BUG-2198: Continue handoff encodes Stage::Tribe (not Stage::None) for GuestB");
+
+    // GuestB continues as Host (slot 0), HostA joins as slot 1
+    reset_harness();
+    g_mode = modes::kTribe;
+    g_cur_stage = Stage::Tribe;
+    g_sess.roster = {{0, "GuestB"}, {1, "HostA"}};
+    store::g_mem.reset("game2/continued_tribe.spo");
+    store::g_serial = 2;
+    apply_handoff_to_open_store(&store::g_mem, handed, "Continue");
+    CHECK(g_state.draft.pending_payout[0] == 100 && g_state.draft.pending_payout_stage[0] == Stage::Tribe,
+          "BUG-2198: promoted GuestB restores 100 pending payout with originating Stage::Tribe");
+
+    // Save and reload BEFORE claim: source stage MUST survive save/reload too!
+    disk_save(store::g_mem, 200);
+    const std::string saved_before_claim = store::g_mem.text();
+    reset_harness();
+    g_mode = modes::kTribe;
+    g_cur_stage = Stage::Tribe;
+    g_sess.roster = {{0, "GuestB"}, {1, "HostA"}};
+    CHECK(store::g_mem.parse(saved_before_claim, "game2/continued_tribe.spo") == pstore::Parsed::Ok,
+          "BUG-2198: saved continued campaign parses");
+    store::g_serial = 3;
+    disk_load_if_opened();
+
+    // Wrong-stage claims (Creature, Cell, Civ) MUST pay 0 and leave the Tribe payout intact!
+    CHECK(take_pending_draft_payout_for(Stage::Creature, 0) == 0,
+          "BUG-2198: wrong Creature claim pays 0 after guest Continue");
+    CHECK(take_pending_draft_payout_for(Stage::Cell, 0) == 0 && take_pending_draft_payout_for(Stage::Civ, 0) == 0,
+          "BUG-2198: other mismatched stages pay 0");
+    CHECK(g_state.draft.pending_payout[0] == 100 && g_state.draft.pending_payout_stage[0] == Stage::Tribe,
+          "BUG-2198: mismatched claims leave 100 Tribe payout untouched");
+
+    // Correct Tribe claim pays 100 ONCE and clears source stage to None
+    CHECK(take_pending_draft_payout_for(Stage::Tribe, 0) == 100,
+          "BUG-2198: matching Tribe claim pays 100 once");
+    CHECK(g_state.draft.pending_payout[0] == 0 && g_state.draft.pending_payout_stage[0] == Stage::None,
+          "BUG-2198: claim resets balance to 0 and source stage to None");
+    CHECK(take_pending_draft_payout_for(Stage::Tribe, 0) == 0,
+          "BUG-2198: second Tribe claim pays 0 (no repeated payout)");
+
+    // Save and reload AFTER claim -> still 0!
+    disk_save(store::g_mem, 210);
+    const std::string saved_after_claim = store::g_mem.text();
+    reset_harness();
+    g_mode = modes::kCiv;
+    g_cur_stage = Stage::Civ;
+    g_sess.roster = {{0, "GuestB"}, {1, "HostA"}};
+    CHECK(store::g_mem.parse(saved_after_claim, "game2/continued_tribe.spo") == pstore::Parsed::Ok,
+          "BUG-2198: post-claim save parses");
+    store::g_serial = 4;
+    disk_load_if_opened();
+    CHECK(take_pending_draft_payout_for(Stage::Tribe, 0) == 0 && g_state.draft.pending_payout[0] == 0 &&
+              g_state.draft.pending_payout_stage[0] == Stage::None,
+          "BUG-2198: reload after claim never replays payout");
+
+    // 2. Regression: Clearing to zero balance over Snapshot resets obsolete source stage on guest!
+    {
+        State host_z, guest_z;
+        const uint8_t ranks[kMaxPlayers] = {2, 1, 0, 0};
+        const bool present[kMaxPlayers] = {true, true, false, false};
+        CHECK(host_z.draft.start(Stage::Tribe, 1, {{1, 1, "Staff"}}, 1, ranks, present, 100.0),
+              "BUG-2198 zero: draft starts");
+        CHECK(host_z.draft.pick(0, 1).empty(), "BUG-2198 zero: pick credits P1");
+        roundtrip_snapshot(host_z, guest_z);
+        CHECK(guest_z.draft.pending_payout[1] == 100 && guest_z.draft.pending_payout_stage[1] == Stage::Tribe,
+              "BUG-2198 zero: guest receives Tribe source stage");
+
+        // Host consumes P1's payout -> balance becomes 0 -> next snapshot clears guest's obsolete source stage!
+        CHECK(host_z.draft.take_pending_payout_for(Stage::Tribe, 1) == 100, "BUG-2198 zero: host claims");
+        roundtrip_snapshot(host_z, guest_z);
+        CHECK(guest_z.draft.pending_payout[1] == 0 && guest_z.draft.pending_payout_stage[1] == Stage::None,
+              "BUG-2198 zero: zero balance snapshot clears obsolete source stage on guest");
+    }
+
+    // 3. Control: Guest leave and rejoin preserves source stage before claim and never repeats payout after claim.
+    {
+        reset_harness();
+        g_mode = modes::kTribe;
+        g_cur_stage = Stage::Tribe;
+        g_sess.roster = {{0, "HostA"}, {1, "GuestB"}};
+        g_state.race.reset(Stage::Tribe);
+        g_state.race.players[0].present = g_state.race.players[1].present = true;
+        const uint8_t ranks[kMaxPlayers] = {2, 1, 0, 0};
+        const bool present[kMaxPlayers] = {true, true, false, false};
+        CHECK(g_state.draft.start(Stage::Tribe, 1, {{1, 1, "Staff"}}, 1, ranks, present, 100.0),
+              "BUG-2198 rejoin: draft starts");
+        CHECK(g_state.draft.pick(0, 1).empty(), "BUG-2198 rejoin: pick credits P1");
+        host_broadcast(true);
+        // GuestB leaves and rejoins
+        g_sess.roster.pop_back();
+        on_player_leave(1);
+        CHECK(g_state.draft.pending_payout[1] == 0 && g_state.draft.pending_payout_stage[1] == Stage::None,
+              "BUG-2198 rejoin: leave clears live slot 1");
+        g_sess.roster.push_back({1, "GuestB"});
+        on_player_join(1);
+        CHECK(g_state.draft.pending_payout[1] == 100 && g_state.draft.pending_payout_stage[1] == Stage::Tribe,
+              "BUG-2198 rejoin: rejoin restores 100 Tribe payout");
+        CHECK(take_pending_draft_payout_for(Stage::Creature, 1) == 0,
+              "BUG-2198 rejoin: Creature claim pays 0");
+        CHECK(take_pending_draft_payout_for(Stage::Tribe, 1) == 100,
+              "BUG-2198 rejoin: Tribe claim pays 100 once");
+        // Leave and rejoin AGAIN after claim -> must remain 0!
+        g_sess.roster.pop_back();
+        on_player_leave(1);
+        g_sess.roster.push_back({1, "GuestB"});
+        on_player_join(1);
+        CHECK(g_state.draft.pending_payout[1] == 0 && take_pending_draft_payout_for(Stage::Tribe, 1) == 0,
+              "BUG-2198 rejoin: second rejoin after claim pays 0");
+    }
+
+    // 4. Control: Legacy v1 / 0.8.15 host without payout-stage trailer keeps legacy Stage::None explicit and clears stale stage.
+    {
+        State host_l;
+        const uint8_t ranks[kMaxPlayers] = {2, 1, 0, 0};
+        const bool present[kMaxPlayers] = {true, true, false, false};
+        CHECK(host_l.draft.start(Stage::Tribe, 1, {{1, 1, "Staff"}}, 1, ranks, present, 100.0),
+              "BUG-2198 legacy: draft starts");
+        CHECK(host_l.draft.pick(0, 1).empty(), "BUG-2198 legacy: pick credits P1");
+        auto sn_full = ::wire::rivals::Snapshot::from_state(host_l, 100.0);
+        auto sn_v1 = sn_full;
+        sn_v1.has_chronicle_tiebreak = false;
+        sn_v1.has_pending_payout_stage = false;
+        net::Writer w_full, w_v1;
+        sn_full.write(w_full);
+        sn_v1.write(w_v1);
+        // Existing v1 prefix stays byte-identical for 0.8.15 readers
+        CHECK(w_full.data[0] == ::wire::rivals::kWireVersion && w_v1.data.size() < w_full.data.size() &&
+                  std::memcmp(w_full.data.data(), w_v1.data.data(), w_v1.data.size()) == 0,
+              "BUG-2198 legacy: v1 prefix byte-identical for 0.8.15 readers");
+
+        // New guest decoding a legacy v1 snapshot explicitly clears stale source stages to Stage::None
+        net::Reader rv1(w_v1.data.data(), w_v1.data.size());
+        ::wire::rivals::Snapshot dec_v1;
+        CHECK(dec_v1.read(rv1) && rv1.left() == 0 && !dec_v1.has_pending_payout_stage,
+              "BUG-2198 legacy: legacy v1 packet decodes cleanly without payout-stage extension");
+        State guest_l;
+        guest_l.draft.pending_payout_stage[1] = Stage::Cell; // stale stage from prior session
+        dec_v1.apply_to(guest_l, 100.0);
+        CHECK(guest_l.draft.pending_payout[1] == 100 && guest_l.draft.pending_payout_stage[1] == Stage::None,
+              "BUG-2198 legacy: legacy v1 snapshot clears stale source stage to explicit Stage::None");
+
+        // Malformed stage byte (5) in payout-stage trailer is rejected
+        auto bad_st = w_full.data;
+        bad_st.back() = 5u;
+        {
+            net::Reader rb(bad_st.data(), bad_st.size());
+            ::wire::rivals::Snapshot tmp;
+            CHECK(!tmp.read(rb), "BUG-2198: invalid pending_payout_stage byte rejected");
+        }
+        // Snapshot carrying stale stage on a zero-balance slot still clears guest source stage to Stage::None
+        ::wire::rivals::Snapshot zero_stale = sn_full;
+        zero_stale.pending_payout[1] = 0;
+        zero_stale.pending_payout_stage[1] = (uint8_t)Stage::Tribe;
+        State guest_zs;
+        guest_zs.draft.pending_payout[1] = 100;
+        guest_zs.draft.pending_payout_stage[1] = Stage::Tribe;
+        zero_stale.apply_to(guest_zs, 100.0);
+        CHECK(guest_zs.draft.pending_payout[1] == 0 && guest_zs.draft.pending_payout_stage[1] == Stage::None,
+              "BUG-2198: zero payout always resets source stage to Stage::None");
+    }
+}
+
 int main()
 {
     test_handoff_names_and_unconfirmed_legacy_history();
@@ -3291,6 +3507,7 @@ int main()
     test_bug2193_race_departure_order_rank1();
     test_bug2211_civ_majority_reload_catchup();
     test_bug2197_chronicle_tiebreak_replication();
+    test_bug2198_guest_continue_draft_payout_source_stage();
     printf("rivals_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

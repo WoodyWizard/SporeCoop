@@ -676,6 +676,39 @@ void test_wire_rivals()
         rejects<rv::Snapshot>("rivals::Snapshot bad core_mask", bad_c);
         auto trunc_t = b; trunc_t.pop_back();
         rejects<rv::Snapshot>("rivals::Snapshot truncated trailer", trunc_t);
+
+        // Optional BUG-2197 + BUG-2198 combined trailer (flags = 0x03: tiebreak + pending_payout_stage).
+        rv::Snapshot sn_both = sn_tb;
+        sn_both.has_pending_payout_stage = true;
+        sn_both.pending_payout_stage[0] = 255;
+        sn_both.pending_payout_stage[1] = (uint8_t)::rivals::Stage::Tribe;
+        sn_both.pending_payout_stage[2] = 255;
+        sn_both.pending_payout_stage[3] = (uint8_t)::rivals::Stage::Civ;
+        golden_opt("rivals::Snapshot(tiebreak+payout_stage)", sn_both,
+                   "01 2b1a0000 0001010001 f000 03 02 "
+                   "000102010002 02 000101 020302 01 000202c701 "
+                   "78000000 0200 f1ffffff 0000 00000000 0500 5e010000 0100 "
+                   "02 01 0d0c0b0a 6b17 03 44332211 b004 "
+                   "02 01 02 03 d204 "
+                   "01 02 00009742 00004441 0400 0200 000000bf "
+                   "01 01 0000c842 0000f041 0500 0100 0000c03f "
+                   "01 00 00002942 0000c0bf 0200 0300 0000803e "
+                   "00 00 00000000 00000000 0000 0000 00000000 "
+                   "01 02 01 0600 fa000000 c201 "
+                   "02 22bb11aa 01 09537065617220e29885 44dd33cc 02 06d09cd0b5d187 "
+                   "01 00 01 22bb11aa 00000000 "
+                   "00 01 02 22bb11aa 44dd33cc fa000000 "
+                   "03 00 00 f6ffffff "
+                   "00 01 00 32000000 "
+                   "8c000000 e1000000 ecffffff 5f000000 "
+                   "02 00 01 64000000 0953746167652077696e 02 02 f1ffffff 0ad0a8d182d180d0b0d184 "
+                   "5652 01 03 0200 0100 0000 0300 05 ff 02 ff 03",
+                   v1_len);
+        auto b2 = enc(sn_both);
+        auto bad_ps = b2; bad_ps.back() = 5u;
+        rejects<rv::Snapshot>("rivals::Snapshot bad payout_stage", bad_ps);
+        auto trunc_ps = b2; trunc_ps.pop_back();
+        rejects<rv::Snapshot>("rivals::Snapshot truncated payout_stage", trunc_ps);
     }
 
     golden_strict("rivals::RelReq", rv::RelReq{7, 3}, "07 03");
