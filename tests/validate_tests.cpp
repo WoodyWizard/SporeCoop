@@ -2700,6 +2700,45 @@ static void test_bug2213_pose_acceptance_order()
     }
 }
 
+// BUG-2151: downstream interpolation buffer and clock offset reset once per confirmed slot
+// generation change so an earlier occupant's +120 s clock lead cannot lock out the replacement.
+static void test_bug2151_downstream_generation_reset()
+{
+    printf("downstream SnapshotBuffer and clock reset on pose generation change (BUG-2151)\n");
+    net::SnapshotBuffer buf;
+    uint32_t seen_gen = 0;
+
+    net::PlayerState a{};
+    a.id = 2;
+    a.time_ms = 125000u; // A has a +120 s clock lead
+    a.pos = {111.f, 15.f, 5.f};
+    a.flags = net::PF_IN_WORLD;
+    CHECK(!coop_core::sync_pose_generation(buf, seen_gen, 0));
+    buf.push(a, 5.0);
+    CHECK(!buf.empty() && buf.latest().pos.x == 111.f);
+
+    // Steady generation does not clear the buffer.
+    CHECK(!coop_core::sync_pose_generation(buf, seen_gen, 0));
+    CHECK(!buf.empty() && buf.latest().pos.x == 111.f);
+
+    // Confirmed replacement advances generation 0 -> 1: clears buffer & ClockOffset exactly once.
+    CHECK(coop_core::sync_pose_generation(buf, seen_gen, 1));
+    CHECK(buf.empty() && seen_gen == 1);
+
+    for (int i = 0; i < 6; i++) {
+        CHECK(!coop_core::sync_pose_generation(buf, seen_gen, 1));
+        net::PlayerState b{};
+        b.id = 2;
+        b.time_ms = (uint32_t)(5000 + i * 50); // far behind A's 125000 ms clock
+        b.pos = {(float)(200 + i), 15.f, 5.f};
+        b.flags = net::PF_IN_WORLD;
+        buf.push(b, 5.1 + i * 0.05);
+    }
+    CHECK(!buf.empty() && buf.latest().pos.x == 205.f && buf.latest().time_ms == 5250u);
+    net::PlayerState sampled{};
+    CHECK(buf.sample(5.35, sampled) && sampled.pos.x >= 200.f && sampled.pos.x <= 206.f);
+}
+
 int main(int argc, char** argv)
 {
     g_nofix = argc > 1 && std::string(argv[1]) == "--nofix";
@@ -2737,6 +2776,7 @@ int main(int argc, char** argv)
     test_updater_security_and_semver();
     test_shared_food_deferral();
     test_bug2213_pose_acceptance_order();
+    test_bug2151_downstream_generation_reset();
     if (g_fail) {
         printf("%d FAILED\n", g_fail);
         return 1;

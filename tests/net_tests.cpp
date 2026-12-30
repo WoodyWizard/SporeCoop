@@ -8556,6 +8556,523 @@ static void test_bug2229_compat_warning_scoped_to_connection()
     }
 }
 
+// BUG-2151: on a capable link, bind an observer's expected slot generation to reliable roster
+// transitions so a delayed pose from a departed occupant (even with a +120 s clock lead) cannot
+// attach to the replacement, a premature replacement pose before the roster update cannot attach
+// to the departing occupant, old pre-CAP_SEQ32 hosts stay interoperable, and two observers track
+// their independent per-link generations cleanly.
+static void test_bug2151_delayed_pose_slot_reuse()
+{
+    printf("delayed pose on reused slot bound to reliable roster generation (BUG-2151)\n");
+    struct Link {
+        FakeNet net;
+        Session s;
+        Link()
+        {
+            s.set_transport(&net);
+            s.clock = fake_ms;
+        }
+        void join(const std::string& who, uint16_t port)
+        {
+            std::string err;
+            CHECK(s.join("127.0.0.1:47810", who, err));
+            net.port = port;
+        }
+    };
+    auto route = [](Link& src, std::initializer_list<Link*> dsts) {
+        for (auto& [end, d] : src.net.out)
+            for (Link* l : dsts)
+                if (l->net.port == end.port)
+                    l->net.in.push_back({ep4(127, 0, 0, 1, src.net.port), d});
+        src.net.out.clear();
+    };
+
+    // 1. Core regression: A at x=111 (with +120 s clock lead and synced clock) delivered during
+    //    vacancy (when=0), after B joins before B moves (when=1), and after B moves (when=2).
+    auto run_delay = [&](int when, bool ahead) {
+        g_fake_ms = 5000;
+        Link host, obs, a, b;
+        std::string err;
+        CHECK(host.s.host(47810, "Host", err));
+        SnapshotBuffer buf;
+        int stale_at_b = 0, fresh_at_b = 0;
+        obs.s.cb.player_join = [&](const PlayerInfo& p) {
+            if (p.id == 2)
+                buf.clear();
+        };
+        obs.s.cb.player_leave = [&](uint8_t id, uint8_t) {
+            if (id == 2)
+                buf.clear();
+        };
+        obs.s.cb.player_state = [&](const PlayerState& p) {
+            if (p.id != 2)
+                return;
+            if (obs.s.name_of(2) == "B") {
+                if (p.pos.x == 111.f)
+                    stale_at_b++;
+                else
+                    fresh_at_b++;
+            }
+            buf.push(p, fake_ms() * 0.001);
+        };
+        auto frame = [&]() {
+            g_fake_ms += 16;
+            for (Link* p : {&a, &b, &obs}) {
+                p->s.update();
+                route(*p, {&host});
+            }
+            host.s.update();
+            route(host, {&a, &b, &obs});
+        };
+        obs.join("Obs", 50001);
+        for (int i = 0; i < 4; i++)
+            frame();
+        if (ahead)
+            a.s.clock = []() { return fake_ms() + 120000u; };
+        a.join("A", 50002);
+        for (int i = 0; i < 4; i++)
+            frame();
+        CHECK(obs.s.name_of(2) == "A" && a.s.my_id() == 2);
+        CHECK(obs.s.pose_generation(0, 2) == 0);
+        PlayerState old;
+        old.pos = {111, 15, 5};
+        old.flags = PF_IN_WORLD;
+        a.s.send_state(old);
+        frame();
+        auto late = std::move(obs.net.in);
+        obs.net.in.clear();
+        CHECK(!late.empty());
+        auto release = [&]() {
+            for (auto& dat : late)
+                obs.net.in.push_back(std::move(dat));
+            late.clear();
+            frame();
+        };
+        a.s.leave("left");
+        frame();
+        frame();
+        CHECK(obs.s.name_of(2) != "A");
+        CHECK(obs.s.pose_generation(0, 2) == 1);
+        if (when == 0)
+            release();
+        b.join("B", 50003);
+        for (int i = 0; i < 4; i++)
+            frame();
+        CHECK(obs.s.name_of(2) == "B" && b.s.my_id() == 2);
+        if (when == 1)
+            release();
+        for (int i = 0; i < 6; i++) {
+            PlayerState p;
+            p.pos = {(float)(200 + i), 15, 5};
+            p.flags = PF_IN_WORLD;
+            b.s.send_state(p);
+            frame();
+            frame();
+            if (when == 2 && i == 0)
+                release();
+        }
+        CHECK(stale_at_b == 0);
+        CHECK(fresh_at_b == 6);
+        CHECK(!buf.empty() && buf.latest().pos.x == 205.f);
+        CHECK(obs.s.pose_generation(0, 2) == 1);
+    };
+    run_delay(0, true);
+    run_delay(1, true);
+    run_delay(2, true);
+    run_delay(1, false);
+
+    // 2. Replacement pose arrives BEFORE reliable PLAYER_LEAVE(A) and PLAYER_JOIN(B) reach observer:
+    //    must not attach to A or advance pose_generation prematurely, and must still drop delayed A
+    //    after B joins and reach x=205.
+    {
+        g_fake_ms = 5000;
+        Link host, obs, a, b;
+        std::string err;
+        CHECK(host.s.host(47810, "Host", err));
+        SnapshotBuffer buf;
+        int b_on_a = 0, stale_at_b = 0, fresh_at_b = 0;
+        obs.s.cb.player_join = [&](const PlayerInfo& p) {
+            if (p.id == 2)
+                buf.clear();
+        };
+        obs.s.cb.player_leave = [&](uint8_t id, uint8_t) {
+            if (id == 2)
+                buf.clear();
+        };
+        obs.s.cb.player_state = [&](const PlayerState& p) {
+            if (p.id != 2)
+                return;
+            if (obs.s.name_of(2) == "A" && p.pos.x >= 200.f)
+                b_on_a++;
+            if (obs.s.name_of(2) == "B") {
+                if (p.pos.x == 111.f)
+                    stale_at_b++;
+                else
+                    fresh_at_b++;
+            }
+            buf.push(p, fake_ms() * 0.001);
+        };
+        auto tick_all = [&](bool deliver_to_obs) {
+            g_fake_ms += 16;
+            for (Link* p : {&a, &b, &obs}) {
+                p->s.update();
+                route(*p, {&host});
+            }
+            host.s.update();
+            if (deliver_to_obs)
+                route(host, {&a, &b, &obs});
+            else
+                route(host, {&a, &b});
+        };
+        obs.join("Obs", 50011);
+        for (int i = 0; i < 4; i++)
+            tick_all(true);
+        a.s.clock = []() { return fake_ms() + 120000u; };
+        a.join("A", 50012);
+        for (int i = 0; i < 4; i++)
+            tick_all(true);
+        CHECK(obs.s.name_of(2) == "A");
+        PlayerState a_pose;
+        a_pose.pos = {111, 15, 5};
+        a_pose.flags = PF_IN_WORLD;
+        a.s.send_state(a_pose);
+        tick_all(true);
+        tick_all(true);
+        // Capture one more delayed A pose before A leaves.
+        a.s.send_state(a_pose);
+        g_fake_ms += 16;
+        a.s.update();
+        route(a, {&host});
+        host.s.update();
+        std::vector<std::pair<Endpoint, std::vector<uint8_t>>> held_a;
+        for (auto& [end, d] : host.net.out)
+            if (end.port == obs.net.port)
+                held_a.push_back({ep4(127, 0, 0, 1, host.net.port), d});
+        route(host, {&a});
+        CHECK(!held_a.empty() && !buf.empty() && buf.latest().pos.x == 111.f);
+
+        // Hold host -> obs reliable LEAVE(A) and JOIN(B) separately while B joins and sends early poses (gen=1).
+        std::vector<std::pair<Endpoint, std::vector<uint8_t>>> held_leave, held_join;
+        auto capture_obs = [&](std::vector<std::pair<Endpoint, std::vector<uint8_t>>>& dst) {
+            for (auto& [end, d] : host.net.out)
+                if (end.port == obs.net.port)
+                    dst.push_back({ep4(127, 0, 0, 1, host.net.port), d});
+            route(host, {&a, &b});
+        };
+        a.s.leave("left");
+        g_fake_ms += 16;
+        a.s.update();
+        route(a, {&host});
+        host.s.update();
+        capture_obs(held_leave);
+        b.join("B", 50013);
+        for (int i = 0; i < 4; i++) {
+            g_fake_ms += 16;
+            b.s.update();
+            route(b, {&host});
+            host.s.update();
+            capture_obs(held_join);
+        }
+        CHECK(b.s.connected() && b.s.my_id() == 2);
+        // B sends an unreliable pose (x=200, gen=1) and we deliver ONLY this packet to obs BEFORE LEAVE(A)!
+        auto send_early_b = [&](float x) {
+            PlayerState early_b;
+            early_b.pos = {x, 15, 5};
+            early_b.flags = PF_IN_WORLD;
+            b.s.send_state(early_b);
+            g_fake_ms += 16;
+            b.s.update();
+            route(b, {&host});
+            host.s.update();
+            for (auto& [end, d] : host.net.out)
+                if (end.port == obs.net.port)
+                    obs.net.in.push_back({ep4(127, 0, 0, 1, host.net.port), d});
+            host.net.out.clear();
+            obs.s.update();
+            route(obs, {&host});
+        };
+        send_early_b(200.f);
+        CHECK(obs.s.name_of(2) == "A");
+        CHECK(b_on_a == 0);
+        CHECK(obs.s.pose_generation(0, 2) == 0);
+        CHECK(!buf.empty() && buf.latest().pos.x == 111.f);
+
+        // Deliver ONLY LEAVE(A) (vacancy) and verify another early B pose (x=201, gen=1) is dropped during vacancy.
+        for (auto& dat : held_leave)
+            obs.net.in.push_back(std::move(dat));
+        held_leave.clear();
+        obs.s.update();
+        route(obs, {&host});
+        CHECK(obs.s.name_of(2) != "A" && obs.s.pose_generation(0, 2) == 1 && buf.empty());
+        send_early_b(201.f);
+        CHECK(buf.empty() && obs.s.pose_generation(0, 2) == 1);
+
+        // Now deliver the held reliable JOIN(B), then release delayed A, then B moves 200..205.
+        for (auto& dat : held_join)
+            obs.net.in.push_back(std::move(dat));
+        held_join.clear();
+        for (int i = 0; i < 4; i++)
+            tick_all(true);
+        CHECK(obs.s.name_of(2) == "B" && obs.s.pose_generation(0, 2) == 1);
+        for (auto& dat : held_a)
+            obs.net.in.push_back(std::move(dat));
+        held_a.clear();
+        tick_all(true);
+        CHECK(stale_at_b == 0);
+        for (int i = 0; i < 6; i++) {
+            PlayerState p;
+            p.pos = {(float)(200 + i), 15, 5};
+            p.flags = PF_IN_WORLD;
+            b.s.send_state(p);
+            tick_all(true);
+            tick_all(true);
+        }
+        CHECK(stale_at_b == 0 && fresh_at_b == 6 && !buf.empty() && buf.latest().pos.x == 205.f);
+    }
+
+    // 3. Interoperability with older hosts (no CAP_SEQ32, no pose generation suffix on wire)
+    //    and older observers (no CAP_SEQ32): B must still reach x=205 after slot reuse.
+    auto run_legacy = [&](int kind) {
+        // kind 0: old 0.7.2 host (send_caps=false, no pose generation suffix)
+        // kind 1: authentic old 0.8.14 host (CAP_SPLIT|CAP_VERSION|CAP_FAMILIES, no CAP_SEQ32, no suffix)
+        // kind 2: old observer (send_caps=false) on a new host
+        // kind 3: hybrid fallback (!peer_seq32 on observer, host still emits pose generation suffix)
+        g_fake_ms = 5000;
+        Link host, obs, a, b;
+        std::string err;
+        if (kind == 0)
+            host.s.send_caps = false;
+        else if (kind == 1 || kind == 3) {
+            host.s.test_welcome = [&](uint8_t your_id) {
+                Welcome wl;
+                wl.your_id = your_id;
+                wl.world = host.s.world;
+                wl.players = host.s.players();
+                wl.ext = true;
+                wl.caps = CAP_SPLIT | CAP_VERSION | CAP_FAMILIES; // 0.8.14 caps: no CAP_SEQ32
+                wl.host_version = host.s.version;
+                wl.families = host.s.families;
+                Writer w;
+                wl.write(w);
+                return w.data;
+            };
+        } else if (kind == 2)
+            obs.s.send_caps = false;
+        CHECK(host.s.host(47810, "Host", err));
+        SnapshotBuffer buf;
+        uint32_t seen_gen = 0;
+        int b_seen = 0;
+        obs.s.cb.player_join = [&](const PlayerInfo& p) {
+            if (p.id == 2) {
+                buf.clear();
+                seen_gen = obs.s.pose_generation(0, 2);
+            }
+        };
+        obs.s.cb.player_leave = [&](uint8_t id, uint8_t) {
+            if (id == 2) {
+                buf.clear();
+                seen_gen = obs.s.pose_generation(0, 2);
+            }
+        };
+        obs.s.cb.player_state = [&](const PlayerState& p) {
+            if (p.id != 2)
+                return;
+            const uint32_t cur_gen = obs.s.pose_generation(0, 2);
+            if (cur_gen != seen_gen) {
+                buf.clear();
+                seen_gen = cur_gen;
+            }
+            if (obs.s.name_of(2) == "B" && p.pos.x >= 200.f)
+                b_seen++;
+            buf.push(p, fake_ms() * 0.001);
+        };
+        auto frame = [&]() {
+            g_fake_ms += 16;
+            for (Link* p : {&a, &b, &obs}) {
+                p->s.update();
+                route(*p, {&host});
+            }
+            host.s.update();
+            route(host, {&a, &b, &obs});
+        };
+        obs.join("Obs", 50021);
+        for (int i = 0; i < 4; i++)
+            frame();
+        CHECK(obs.s.connected() && obs.s.conn_to(0) && !obs.s.conn_to(0)->peer_seq32);
+        if (kind == 1 && host.s.conn_to(1)) {
+            // Authentic 0.8.14 host also has peer_seq32=false on its own link and sends no suffix.
+            host.s.conn_to(1)->peer_seq32 = false;
+            host.s.conn_to(1)->seq32_pending = false;
+        }
+        if (kind == 3)
+            a.s.clock = []() { return fake_ms() + 120000u; };
+        a.join("A", 50022);
+        for (int i = 0; i < 4; i++)
+            frame();
+        CHECK(obs.s.name_of(2) == "A");
+        PlayerState old;
+        old.pos = {111, 15, 5};
+        old.flags = PF_IN_WORLD;
+        a.s.send_state(old);
+        frame();
+        auto late = std::move(obs.net.in);
+        obs.net.in.clear();
+        a.s.leave("left");
+        frame();
+        frame();
+        CHECK(obs.s.name_of(2) != "A");
+        CHECK(obs.s.pose_generation(0, 2) == 0);
+        b.join("B", 50023);
+        for (int i = 0; i < 4; i++)
+            frame();
+        CHECK(obs.s.name_of(2) == "B");
+        if (kind == 3) {
+            for (auto& dat : late)
+                obs.net.in.push_back(std::move(dat));
+            late.clear();
+            frame();
+            CHECK(!buf.empty() && buf.latest().pos.x == 111.f);
+        }
+        for (int i = 0; i < 6; i++) {
+            PlayerState p;
+            p.pos = {(float)(200 + i), 15, 5};
+            p.flags = PF_IN_WORLD;
+            b.s.send_state(p);
+            frame();
+            frame();
+        }
+        CHECK(b_seen == 6 && !buf.empty() && buf.latest().pos.x == 205.f);
+        CHECK(obs.s.pose_generation(0, 2) == (kind == 3 ? 1u : 0u));
+    };
+    run_legacy(0);
+    run_legacy(1);
+    run_legacy(2);
+    run_legacy(3);
+
+    // 4. Two observers with different join times track independent per-link generations across
+    //    successive slot replacements (A -> B -> C).
+    {
+        g_fake_ms = 5000;
+        Link host, o1, o2, a, b, c;
+        std::string err;
+        CHECK(host.s.host(47810, "Host", err));
+        SnapshotBuffer buf1, buf2;
+        int stale1 = 0, stale2 = 0;
+        auto wire_obs = [](Link& o, SnapshotBuffer& buf, int& stale) {
+            o.s.cb.player_join = [&](const PlayerInfo& p) {
+                if (p.id == 2)
+                    buf.clear();
+            };
+            o.s.cb.player_leave = [&](uint8_t id, uint8_t) {
+                if (id == 2)
+                    buf.clear();
+            };
+            o.s.cb.player_state = [&](const PlayerState& p) {
+                if (p.id != 2)
+                    return;
+                const std::string who = o.s.name_of(2);
+                if ((who == "B" && p.pos.x == 111.f) || (who == "C" && p.pos.x < 300.f))
+                    stale++;
+                buf.push(p, fake_ms() * 0.001);
+            };
+        };
+        wire_obs(o1, buf1, stale1);
+        wire_obs(o2, buf2, stale2);
+        auto frame = [&]() {
+            g_fake_ms += 16;
+            for (Link* p : {&o1, &o2, &a, &b, &c}) {
+                p->s.update();
+                route(*p, {&host});
+            }
+            host.s.update();
+            route(host, {&o1, &o2, &a, &b, &c});
+        };
+        o1.join("O1", 50031);
+        for (int i = 0; i < 4; i++)
+            frame();
+        a.s.clock = []() { return fake_ms() + 120000u; };
+        a.join("A", 50032);
+        for (int i = 0; i < 4; i++)
+            frame();
+        CHECK(o1.s.my_id() == 1 && a.s.my_id() == 2);
+        PlayerState a_pose;
+        a_pose.pos = {111, 15, 5};
+        a_pose.flags = PF_IN_WORLD;
+        a.s.send_state(a_pose);
+        frame();
+        auto late_a_o1 = std::move(o1.net.in);
+        o1.net.in.clear();
+        a.s.leave("left");
+        frame();
+        frame();
+        CHECK(o1.s.pose_generation(0, 2) == 1 && host.s.pose_generation(1, 2) == 1);
+
+        // B reuses slot 2 first; O2 then joins slot 3 after A already departed, so O1 sees
+        // generation 1 for slot 2 while O2's per-link generation for slot 2 starts at 0.
+        b.s.clock = []() { return fake_ms() + 240000u; };
+        b.join("B", 50034);
+        for (int i = 0; i < 4; i++)
+            frame();
+        CHECK(b.s.my_id() == 2 && o1.s.name_of(2) == "B");
+        o2.join("O2", 50033);
+        for (int i = 0; i < 4; i++)
+            frame();
+        CHECK(o2.s.my_id() == 3 && o2.s.name_of(2) == "B");
+        CHECK(o2.s.pose_generation(0, 2) == 0 && host.s.pose_generation(3, 2) == 0);
+        for (auto& dat : late_a_o1)
+            o1.net.in.push_back(std::move(dat));
+        late_a_o1.clear();
+        frame();
+        for (int i = 0; i < 6; i++) {
+            PlayerState p;
+            p.pos = {(float)(200 + i), 15, 5};
+            p.flags = PF_IN_WORLD;
+            b.s.send_state(p);
+            frame();
+            frame();
+        }
+        CHECK(stale1 == 0 && stale2 == 0);
+        CHECK(!buf1.empty() && buf1.latest().pos.x == 205.f);
+        CHECK(!buf2.empty() && buf2.latest().pos.x == 205.f);
+
+        // Hold B's last pose for BOTH observers, replace B with C, release delayed B to both.
+        PlayerState b_last;
+        b_last.pos = {205, 15, 5};
+        b_last.flags = PF_IN_WORLD;
+        b.s.send_state(b_last);
+        frame();
+        auto late_b_o1 = std::move(o1.net.in);
+        auto late_b_o2 = std::move(o2.net.in);
+        o1.net.in.clear();
+        o2.net.in.clear();
+        b.s.leave("left");
+        frame();
+        frame();
+        CHECK(o1.s.pose_generation(0, 2) == 2 && o2.s.pose_generation(0, 2) == 1);
+        c.join("C", 50035);
+        for (int i = 0; i < 4; i++)
+            frame();
+        CHECK(c.s.my_id() == 2 && o1.s.name_of(2) == "C" && o2.s.name_of(2) == "C");
+        for (auto& dat : late_b_o1)
+            o1.net.in.push_back(std::move(dat));
+        for (auto& dat : late_b_o2)
+            o2.net.in.push_back(std::move(dat));
+        frame();
+        for (int i = 0; i < 6; i++) {
+            PlayerState p;
+            p.pos = {(float)(300 + i), 15, 5};
+            p.flags = PF_IN_WORLD;
+            c.s.send_state(p);
+            frame();
+            frame();
+        }
+        CHECK(stale1 == 0 && stale2 == 0);
+        CHECK(!buf1.empty() && buf1.latest().pos.x == 305.f);
+        CHECK(!buf2.empty() && buf2.latest().pos.x == 305.f);
+        CHECK(o1.s.pose_generation(0, 2) == 2 && o2.s.pose_generation(0, 2) == 1);
+    }
+}
+
 int main(int argc, char** argv)
 {
     if (argc == 2 && std::string(argv[1]) == "--fakepeer-host")
@@ -8773,6 +9290,7 @@ int main(int argc, char** argv)
         {"test_net07_dbpf_reject_oob_entries", test_net07_dbpf_reject_oob_entries},
         {"test_net10_rtt_rto_clamp", test_net10_rtt_rto_clamp},
         {"test_bug2229_compat_warning_scoped_to_connection", test_bug2229_compat_warning_scoped_to_connection},
+        {"test_bug2151_delayed_pose_slot_reuse", test_bug2151_delayed_pose_slot_reuse},
     };
     for (const auto& name : g_only) {
         if (std::none_of(std::begin(tests), std::end(tests), [&](auto& t) { return name == t.first; })) {

@@ -108,6 +108,18 @@ inline bool apply_player_state(net::SnapshotBuffer& buf, const net::PlayerState&
     return true;
 }
 
+// BUG-2151: reset downstream interpolation buffer and clock offset once whenever a slot's
+// confirmed occupant generation changes.
+inline bool sync_pose_generation(net::SnapshotBuffer& buf, uint32_t& seen_generation,
+                                 uint32_t current_generation)
+{
+    if (seen_generation == current_generation)
+        return false;
+    buf.clear();
+    seen_generation = current_generation;
+    return true;
+}
+
 } // namespace coop_core
 
 #ifndef DNA_SESSION_PURE_ONLY
@@ -1056,6 +1068,7 @@ static uint32_t guest_dna_host_world()
 
 static LegacyDnaSync g_legacy_dna;
 static wire::dna::Total g_away_total;
+static std::array<uint32_t, net::kMaxPlayers> g_remote_pose_gen{}; // BUG-2151: last confirmed slot pose generation
 float dna_pending_total() { return g_away_total.total; }
 
 // the core's own session state (DNA, editors, shares' waits, settings, the session report)
@@ -1063,6 +1076,7 @@ static void core_state_end()
 {
     g_away_total = {};
     g_legacy_dna = {};
+    g_remote_pose_gen = {};
     host_away_session_end();
     g_dna_owed = 0;
     g_dna_owed_world = 0;
@@ -1237,6 +1251,7 @@ bool has_session_password()
 
 static void handle_connected()
 {
+    g_remote_pose_gen = {};
     g_legacy_dna.observe(g_sess.welcome_world());
     if (g_recent_servers_fix && !g_joining_addr.empty())
         recent_record(g_joining_addr);
@@ -1521,6 +1536,8 @@ static void handle_player_join(const net::PlayerInfo& p)
         r.share_try_key = 0;
         r.retry_at = 0;
     }
+    if (p.id < net::kMaxPlayers)
+        g_remote_pose_gen[p.id] = g_sess.role() == net::Role::Client ? g_sess.pose_generation(0, p.id) : 0;
     host_busy_join(p.id); // C3 (BUG-1142): the host's busy state as last told
     creations::on_player_join(p.id);
     adventure::send_invite_to(p.id);
@@ -2148,6 +2165,8 @@ static void handle_player_leave(uint8_t id, uint8_t reason)
     feed_kind(it->second.name + i18n::tr(" left"), "leave");
     chat_log("* " + it->second.name + i18n::tr(" left"));
     g_lobby.dirty = true;
+    if (id < net::kMaxPlayers)
+        g_remote_pose_gen[id] = g_sess.role() == net::Role::Client ? g_sess.pose_generation(0, id) : 0;
     despawn(it->second);
     g_remotes.erase(it);
 }
@@ -2161,6 +2180,8 @@ static void handle_player_state(const net::PlayerState& s)
     if (r.name.empty())
         r.name = g_sess.name_of(s.id);
     const bool host = g_sess.role() == net::Role::Host;
+    if (!host && s.id && s.id < net::kMaxPlayers)
+        coop_core::sync_pose_generation(r.buf, g_remote_pose_gen[s.id], g_sess.pose_generation(0, s.id));
     const double received_at = H->time_seconds();
     apply_player_state(
         r.buf, s, received_at, host, modes::kMenu, modes::kCiv,

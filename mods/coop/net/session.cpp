@@ -1094,7 +1094,7 @@ void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
             for (auto& o : peers_)
                 if (o->accepted && o->id != p.id) {
                     w.data.resize(base);
-                    if (o->pose_generation[p.id])
+                    if (o->conn.peer_seq32 && o->pose_generation[p.id])
                         w.u32(o->pose_generation[p.id]);
                     o->conn.send_unreliable(MSG_PLAYER_STATE, w);
                 }
@@ -1289,6 +1289,8 @@ void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
         if (roster_.size() >= (size_t)kMaxPlayers)
             return;
         roster_.push_back(pj.p);
+        if (pj.p.id < kMaxPlayers)
+            pose_ms_[pj.p.id].reset();
         logf(cb, "player %u '%s' joined: %s", pj.p.id, pj.p.name.c_str(),
              pj.p.version.empty() ? "version unknown (pre-0.7.4 or an older host)" : pj.p.version.c_str());
         if (cb.player_join)
@@ -1299,11 +1301,17 @@ void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
         PlayerLeave pl;
         if (!pl.read(r))
             return;
-        roster_.erase(std::remove_if(roster_.begin(), roster_.end(),
-                                     [&](const PlayerInfo& x) { return x.id == pl.id; }),
-                      roster_.end());
-        if (pl.id < kMaxPlayers)
+        auto it = std::remove_if(roster_.begin(), roster_.end(),
+                                 [&](const PlayerInfo& x) { return x.id == pl.id; });
+        const bool was_present = it != roster_.end();
+        roster_.erase(it, roster_.end());
+        if (pl.id < kMaxPlayers) {
             pose_ms_[pl.id].reset();
+            // BUG-2151: on a capable host link (CAP_SEQ32), each reliable PLAYER_LEAVE for a
+            // remote slot corresponds 1-to-1 with the host advancing that link's pose_generation.
+            if (was_present && p.conn.peer_seq32 && g_fix.state_roster && pl.id && pl.id != my_id_)
+                ++p.pose_generation[pl.id];
+        }
         if (cb.player_leave)
             cb.player_leave(pl.id, pl.reason);
         break;
@@ -1323,11 +1331,19 @@ void Session::handle_msg(Peer& p, uint8_t type, Reader& r)
         if (st.id && st.id < kMaxPlayers) {
             const uint32_t generation = r.left() == 4 ? r.u32() : 0;
             auto& current = p.pose_generation[st.id];
-            if (generation < current)
-                break; // an unreliable pose of an earlier occupant
-            if (generation != current) {
-                current = generation;
-                pose_ms_[st.id].reset();
+            if (p.conn.peer_seq32 && g_fix.state_roster) {
+                // BUG-2151: on a capable link, the expected generation is bound to reliable
+                // roster transitions; reject both delayed poses of earlier occupants and
+                // premature poses of an unannounced replacement.
+                if (generation != current)
+                    break;
+            } else {
+                if (generation < current)
+                    break; // an unreliable pose of an earlier occupant
+                if (generation != current) {
+                    current = generation;
+                    pose_ms_[st.id].reset();
+                }
             }
         }
         note_pose(st);
