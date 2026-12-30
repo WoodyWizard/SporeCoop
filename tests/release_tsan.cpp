@@ -9,6 +9,7 @@
 #include <string>
 #include <thread>
 
+#include "../installer/setup_logic.h"
 #include "../updater/pack.h"
 
 int main(int argc, char** argv)
@@ -141,6 +142,89 @@ int main(int argc, char** argv)
         b2179 &= sorted.size() == 3 && sorted[0] == "SporeCoop-0.8.15.pack" && sorted[2] == "SporeCoop-0.8.13.pack";
         printf("BUG-2179 pack matching: %s\n", b2179 ? "ok" : "FAILED");
         ok &= b2179;
+    }
+    // BUG-2180 + BUG-2184 GUI picker state: retain explicit /version across async list load, block unavailable/unverified
+    {
+        bool b2180 = true;
+        // 1. /version:0.8.15 with local 0.8.13 beside Setup (and control without local file)
+        for (bool has_local : {false, true}) {
+            inst::VersionPickerState st;
+            inst::seed_picker_version(st, "0.8.15", false);
+            std::vector<std::string> locals = has_local ? std::vector<std::string>{"0.8.13"} : std::vector<std::string>{};
+            upd::ReleaseInfo pending;
+            inst::rebuild_version_picker(st, pending, locals, "", true);
+            b2180 &= st.explicit_waiting && !st.explicit_unavailable && !st.needs_explicit_choice;
+            b2180 &= st.effective_version == "0.8.15";
+            // Submitting BEFORE list completion must target 0.8.15 (never provisional 0.8.13)
+            std::wstring p_before;
+            std::string v_before, reason;
+            b2180 &= inst::build_gui_install_options("", st, true, p_before, v_before, reason) && v_before == "0.8.15";
+            // Release list arrives containing 0.8.15
+            upd::ReleaseInfo ready;
+            ready.done = ready.ok = true;
+            ready.rel.version = "0.8.15";
+            ready.releases.push_back(ready.rel);
+            inst::rebuild_version_picker(st, ready, locals, "", true);
+            b2180 &= !st.explicit_waiting && !st.explicit_unavailable && !st.needs_explicit_choice;
+            b2180 &= st.effective_version == "0.8.15";
+            b2180 &= st.items[(size_t)st.selected_index].version == "0.8.15";
+            std::wstring p_after;
+            std::string v_after;
+            b2180 &= inst::build_gui_install_options("", st, true, p_after, v_after, reason) && v_after == "0.8.15";
+            // Elevation restart forwards 0.8.15
+            b2180 &= inst::picker_forward_version(st) == "0.8.15";
+        }
+        // 2. /version:0.8.15 unavailable after list completion with local 0.8.13 present -> blocked until explicit pick
+        {
+            inst::VersionPickerState st;
+            inst::seed_picker_version(st, "0.8.15", false);
+            std::vector<std::string> locals = {"0.8.13"};
+            upd::ReleaseInfo missing;
+            missing.done = missing.ok = true;
+            missing.rel.version = "0.8.14";
+            missing.releases.push_back(missing.rel);
+            inst::rebuild_version_picker(st, missing, locals, "", true);
+            b2180 &= st.explicit_unavailable && st.needs_explicit_choice && st.effective_version.empty();
+            b2180 &= !st.items.empty() && st.items[0].unavailable && !st.items[0].selectable;
+            b2180 &= inst::picker_has_selectable_items(st);
+            std::wstring p;
+            std::string v, reason;
+            b2180 &= !inst::build_gui_install_options("", st, true, p, v, reason) && !reason.empty();
+            // Selecting the unavailable banner keeps install blocked
+            b2180 &= !inst::select_picker_index(st, 0) && st.needs_explicit_choice;
+            // Explicitly choosing local 0.8.13 unlocks install for 0.8.13
+            int idx_13 = -1;
+            for (size_t i = 0; i < st.items.size(); i++)
+                if (st.items[i].selectable && st.items[i].version == "0.8.13")
+                    idx_13 = (int)i;
+            b2180 &= idx_13 >= 0 && inst::select_picker_index(st, idx_13);
+            inst::rebuild_version_picker(st, missing, locals, "", true);
+            b2180 &= !st.explicit_unavailable && !st.needs_explicit_choice && st.effective_version == "0.8.13";
+            b2180 &= inst::build_gui_install_options("", st, true, p, v, reason) && v == "0.8.13";
+        }
+        // 3. BUG-2184 GUI picker: unverified Atom feed (no local pack, no /version:) blocks auto-select of preview
+        {
+            inst::VersionPickerState st;
+            upd::ReleaseInfo unv;
+            unv.done = true;
+            unv.ok = false;
+            upd::Release rc, stable;
+            rc.version = "0.9.0-rc1";
+            rc.prerelease = rc.unverified_stable = true;
+            stable.version = "0.8.15";
+            stable.unverified_stable = true;
+            unv.releases = {rc, stable};
+            inst::rebuild_version_picker(st, unv, {}, "", true);
+            b2180 &= st.needs_explicit_choice && st.effective_version.empty() && inst::picker_has_selectable_items(st);
+            std::wstring p;
+            std::string v, reason;
+            b2180 &= !inst::build_gui_install_options("", st, true, p, v, reason);
+            // User explicitly chooses preview 0.9.0-rc1 -> allowed
+            b2180 &= inst::select_picker_index(st, 1) && st.effective_version == "0.9.0-rc1" && !st.needs_explicit_choice;
+            b2180 &= inst::build_gui_install_options("", st, true, p, v, reason) && v == "0.9.0-rc1";
+        }
+        printf("BUG-2180 picker state: %s\n", b2180 ? "ok" : "FAILED");
+        ok &= b2180;
     }
     printf("%s (read %zu chars)\n", ok ? "ALL OK" : "FAILED", seen);
     return ok ? 0 : 1;

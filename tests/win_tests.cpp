@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "../installer/install.h"
+#include "../installer/setup_logic.h"
 #include "../mods/coop/slotfs.h"
 #include "../sporekit/inifile.h"
 #include "../updater/pending.h"
@@ -2384,6 +2385,88 @@ static void test_offline_version_pack_selection()
     }
 }
 
+// BUG-2180: explicit /version survives async release list refresh with a local older pack beside Setup;
+// unavailable requested version stays blocked until the user makes an explicit choice
+static void test_setup_explicit_version_gui()
+{
+    printf("setup: explicit /version preserved across async list load with local pack (BUG-2180)\n");
+    if (!exists(setup_exe()) || (g_gh_port == 0 && !gh_start())) {
+        printf("  FAIL no setup or no local server\n");
+        g_fail++;
+        return;
+    }
+    // 1. Copy SporeCoopSetup.exe next to local SporeCoop-0.8.13.pack, serve [0.8.15, 0.8.13] from fake GitHub,
+    //    launch GUI with /version:0.8.15 -> after list load, Install button selects 0.8.15 and installs 0.8.15
+    std::wstring dir = fresh_dir(L"bug2180_gui_dir");
+    std::wstring setup_copy = dir + L"\\SporeCoopSetup.exe";
+    CHECK(CopyFileW(setup_exe().c_str(), setup_copy.c_str(), FALSE));
+    put_bytes(dir + L"\\SporeCoop-0.8.13.pack", upd::write_pack(make_pack("0.8.13")));
+    gh_set_list({{"0.8.15", false, false}, {"0.8.13", false, false}}, 200);
+
+    std::wstring g1 = fake_game(L"bug2180_g1");
+    std::wstring orig_setup = g_setup;
+    g_setup = setup_copy;
+    {
+        PROCESS_INFORMATION pi{};
+        HWND w = start_setup(L"\"/dir:" + g1 + L"\" /version:0.8.15 /api:" + upd::widen(gh_api()), pi);
+        CHECK(w != nullptr);
+        if (w) {
+            HWND btn = GetDlgItem(w, 11); // ID_INSTALL
+            std::string btxt;
+            for (int i = 0; i < 100; i++) {
+                wchar_t b[128] = {};
+                GetWindowTextW(btn, b, 128);
+                btxt = upd::narrow(b);
+                if (btxt.find("0.8.15") != std::string::npos && IsWindowEnabled(btn)) {
+                    HWND cb = GetDlgItem(w, 15);
+                    if (cb && SendMessageW(cb, CB_GETCOUNT, 0, 0) >= 2)
+                        break;
+                }
+                Sleep(100);
+            }
+            printf("  GUI /version:0.8.15 with local 0.8.13 button: %s\n", btxt.c_str());
+            CHECK(btxt.find("0.8.15") != std::string::npos && IsWindowEnabled(btn));
+            PostMessageW(w, WM_COMMAND, MAKEWPARAM(11, BN_CLICKED), (LPARAM)btn);
+            for (int i = 0; i < 150 && upd::installed_version(g1) != "0.8.15"; i++)
+                Sleep(100);
+            CHECK(all_of_version(g1, "0.8.15"));
+        }
+        stop_setup(w, pi);
+    }
+
+    // 2. Launch GUI with unavailable /version:0.8.99 and local 0.8.13 beside Setup -> Install stays disabled
+    //    and never silently installs provisional 0.8.13
+    std::wstring g2 = fake_game(L"bug2180_g2");
+    {
+        PROCESS_INFORMATION pi{};
+        HWND w = start_setup(L"\"/dir:" + g2 + L"\" /version:0.8.99 /api:" + upd::widen(gh_api()), pi);
+        CHECK(w != nullptr);
+        if (w) {
+            HWND cb = GetDlgItem(w, 15);
+            HWND btn = GetDlgItem(w, 11);
+            bool saw_unavail = false;
+            for (int i = 0; i < 100 && cb; i++) {
+                wchar_t txt[256] = {};
+                SendMessageW(cb, CB_GETLBTEXT, 0, (LPARAM)txt);
+                if (upd::narrow(txt).find("unavailable") != std::string::npos) {
+                    saw_unavail = true;
+                    break;
+                }
+                Sleep(100);
+            }
+            printf("  GUI /version:0.8.99 unavailable=%d install_enabled=%d\n", (int)saw_unavail,
+                   btn ? (int)IsWindowEnabled(btn) : -1);
+            CHECK(saw_unavail && btn && !IsWindowEnabled(btn));
+            // Even a forced WM_COMMAND click must not install local 0.8.13
+            PostMessageW(w, WM_COMMAND, MAKEWPARAM(11, BN_CLICKED), (LPARAM)btn);
+            Sleep(500);
+            CHECK(upd::installed_version(g2).empty());
+        }
+        stop_setup(w, pi);
+    }
+    g_setup = orig_setup;
+}
+
 // ---------------- BUG-0851: the uninstaller ----------------
 
 // a fake game with SporeCoop 0.9.0 installed by do_install, the release's symbol file names and a
@@ -2861,6 +2944,7 @@ int main(int argc, char** argv)
     test_version_picker();
     test_atom_unverified_default();
     test_offline_version_pack_selection();
+    test_setup_explicit_version_gui();
     test_loader_cyrillic_spaces_and_security();
     test_native_win_stack_and_unicode_paths();
     rmtree(g_tmp);

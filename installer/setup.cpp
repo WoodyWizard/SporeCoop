@@ -20,6 +20,7 @@
 
 #include "../updater/sha256.h"
 #include "install.h"
+#include "setup_logic.h"
 #include "../updater/winupdate.h"
 
 #ifndef SETUP_VERSION
@@ -44,10 +45,8 @@ wchar_t g_log_path[MAX_PATH * 2] = {}; // POD copy for log() so background threa
 
 HWND g_wnd, g_dir, g_game, g_inst, g_latest, g_ver, g_status, g_install, g_remove, g_close;
 HFONT g_font, g_bold;
-// BUG-1545: versions shown in g_ver (empty string = placeholder such as "Checking GitHub...")
-std::vector<std::string> g_ver_values;
-std::string g_selected_ver;
-bool g_user_selected_ver = false; // BUG-1766: true only when /version: CLI arg or user CBN_SELCHANGE chose a version
+// BUG-1545 / BUG-2180: version picker state (keeps explicit /version: independent of provisional local fallback)
+inst::VersionPickerState g_picker;
 // BUG-0077 / BUG-1767: shared_ptr keeps ReleaseBox alive if check_thread outlives wWinMain exit
 std::shared_ptr<upd::ReleaseBox> g_rel = std::make_shared<upd::ReleaseBox>();
 std::shared_ptr<std::atomic<bool>> g_check_cancel = std::make_shared<std::atomic<bool>>(false);
@@ -232,15 +231,23 @@ void log(const std::string& s)
     CloseHandle(f);
 }
 
-std::string local_pack_version(const inst::Options& opt)
+std::string explicit_pack_version(const inst::Options& opt)
 {
-    std::wstring lp = inst::local_pack(opt);
-    if (lp.empty())
+    if (opt.pack.empty())
         return {};
-    std::string v = upd::pack_version_of(upd::narrow(lp));
-    if (v.empty() && !opt.pack.empty()) // BUG-1766: read pack header version for custom /pack: filenames
-        v = upd::read_pack_version(lp);
+    std::string v = upd::pack_version_of(upd::narrow(opt.pack));
+    if (v.empty()) // BUG-1766: read pack header version for custom /pack: filenames
+        v = upd::read_pack_version(opt.pack);
     return v;
+}
+
+std::string newest_local_pack_version(const inst::Options& opt)
+{
+    std::string pv = explicit_pack_version(opt);
+    if (!pv.empty())
+        return pv;
+    auto all = inst::local_pack_versions(opt.pack_dir);
+    return all.empty() ? std::string() : all[0];
 }
 
 std::wstring self_dir()
@@ -267,77 +274,19 @@ void rebuild_versions()
     if (!g_ver)
         return;
     SendMessageW(g_ver, CB_RESETCONTENT, 0, 0);
-    g_ver_values.clear();
+    upd::ReleaseInfo ri = g_rel->get();
+    std::string ep_ver = explicit_pack_version(g_opt.inst);
+    std::vector<std::string> local_vers =
+        g_opt.inst.pack.empty() ? inst::local_pack_versions(g_opt.inst.pack_dir) : std::vector<std::string>{};
+    inst::rebuild_version_picker(g_picker, ri, local_vers, ep_ver, inst::g_version_pick_fix);
     if (!inst::g_version_pick_fix) {
-        g_selected_ver.clear();
         EnableWindow(g_ver, FALSE);
         return;
     }
-    upd::ReleaseInfo ri = g_rel->get();
-    std::string lp_ver = local_pack_version(g_opt.inst);
-    auto add_item = [&](const std::string& label, const std::string& val) {
-        SendMessageW(g_ver, CB_ADDSTRING, 0, (LPARAM)upd::widen(label).c_str());
-        g_ver_values.push_back(val);
-    };
-    bool lp_listed = false;
-    std::vector<upd::Release> list = ri.releases;
-    if (list.empty() && ri.ok)
-        list.push_back(ri.rel);
-    for (const auto& r : list) {
-        std::string label = "SporeCoop " + r.version;
-        if (ri.ok && r.version == ri.rel.version)
-            label += " (latest)";
-        else if (r.prerelease)
-            label += " (prerelease)";
-        if (!lp_ver.empty() && upd::compare_versions(r.version, lp_ver) == 0) {
-            label += " [local file]";
-            lp_listed = true;
-        }
-        add_item(label, r.version);
-    }
-    if (!lp_ver.empty() && !lp_listed) {
-        std::string label = "SporeCoop " + lp_ver + " (local file)";
-        SendMessageW(g_ver, CB_INSERTSTRING, 0, (LPARAM)upd::widen(label).c_str());
-        g_ver_values.insert(g_ver_values.begin(), lp_ver);
-    }
-    if (g_ver_values.empty()) {
-        add_item(ri.done ? "No versions available (offline)" : "Checking GitHub...", "");
-        SendMessageW(g_ver, CB_SETCURSEL, 0, 0);
-        return;
-    }
-    auto find_idx = [&](const std::string& want) -> int {
-        std::string w = want;
-        if (!w.empty() && (w[0] == 'v' || w[0] == 'V'))
-            w.erase(0, 1);
-        if (w.empty())
-            return -1;
-        for (size_t i = 0; i < g_ver_values.size(); i++)
-            if (!_stricmp(g_ver_values[i].c_str(), w.c_str()))
-                return (int)i;
-        for (size_t i = 0; i < g_ver_values.size(); i++)
-            if (!g_ver_values[i].empty() && upd::compare_versions(g_ver_values[i], w) == 0)
-                return (int)i;
-        return -1;
-    };
-    // BUG-1766: preserve g_selected_ver only when the user explicitly chose it (/version: or CBN_SELCHANGE)
-    int sel = g_user_selected_ver ? find_idx(g_selected_ver) : -1;
-    if (sel < 0 && !g_opt.inst.pack.empty() && !lp_ver.empty())
-        sel = find_idx(lp_ver);
-    if (sel < 0 && !lp_ver.empty() && (!ri.ok || upd::compare_versions(lp_ver, ri.rel.version) >= 0))
-        sel = find_idx(lp_ver);
-    if (sel < 0 && ri.ok)
-        sel = find_idx(ri.rel.version);
-    if (sel < 0 && !ri.ok && !list.empty()) {
-        // BUG-2184: releases are listed, but no verified stable default is known: do not auto-select list[0]
-        std::string prompt = "Choose a version (latest stable unknown)";
-        SendMessageW(g_ver, CB_INSERTSTRING, 0, (LPARAM)upd::widen(prompt).c_str());
-        g_ver_values.insert(g_ver_values.begin(), "");
-        sel = 0;
-    }
-    if (sel < 0)
-        sel = 0;
-    SendMessageW(g_ver, CB_SETCURSEL, sel, 0);
-    g_selected_ver = g_ver_values[(size_t)sel];
+    for (const auto& item : g_picker.items)
+        SendMessageW(g_ver, CB_ADDSTRING, 0, (LPARAM)upd::widen(item.label).c_str());
+    if (!g_picker.items.empty())
+        SendMessageW(g_ver, CB_SETCURSEL, g_picker.selected_index, 0);
 }
 
 // BUG-1792 (CORE-17): cache SporeApp.exe SHA-256 and build classification by (path, size, mtime)
@@ -417,15 +366,22 @@ void refresh()
                                ? "Newest release: unknown (" + (ri.err.empty() ? std::string("choose a version below") : ri.err) + ")"
                                : "Newest release: GitHub not reachable (" + ri.err + ")";
     SetWindowTextW(g_latest, upd::widen(latest).c_str());
-    // BUG-0094 / BUG-1545: the version the button installs: the chosen version from the dropdown, or
-    // the pack next to the setup / GitHub's newest release
-    std::string lp_ver = local_pack_version(g_opt.inst);
-    std::string next = (inst::g_version_pick_fix && !g_selected_ver.empty())
-                           ? g_selected_ver
-                           : lp_ver;
-    if ((!inst::g_version_pick_fix || g_selected_ver.empty()) && ri.ok &&
-        (next.empty() || upd::compare_versions(ri.rel.version, next) > 0))
-        next = ri.rel.version;
+    // BUG-0094 / BUG-1545 / BUG-2180: the version the button installs: the chosen version from the picker,
+    // or the pack next to the setup / GitHub's newest release when no explicit choice is blocking
+    std::string lp_ver = newest_local_pack_version(g_opt.inst);
+    std::string next;
+    if (inst::g_version_pick_fix) {
+        if (!g_picker.needs_explicit_choice) {
+            next = !g_picker.effective_version.empty() ? g_picker.effective_version : lp_ver;
+            if (g_picker.effective_version.empty() && ri.ok &&
+                (next.empty() || upd::compare_versions(ri.rel.version, next) > 0))
+                next = ri.rel.version;
+        }
+    } else {
+        next = lp_ver;
+        if (ri.ok && (next.empty() || upd::compare_versions(ri.rel.version, next) > 0))
+            next = ri.rel.version;
+    }
     if (!inst::g_fix) // the old label: GitHub's release only
         next = ri.ok ? ri.rel.version : "";
     int cmp = next.empty() || v.empty() ? 0 : upd::compare_versions(next, v);
@@ -434,12 +390,8 @@ void refresh()
                       : cmp < 0 && inst::g_fix ? "Install older " + next
                                                : (next.empty() ? "Reinstall" : "Reinstall " + next);
     SetWindowTextW(g_install, upd::widen(btn).c_str());
-    bool any_ver = false;
-    for (const auto& s : g_ver_values)
-        if (!s.empty())
-            any_ver = true;
-    bool need_choice = inst::g_version_pick_fix && ri.done && !ri.ok && !ri.releases.empty() &&
-                       g_selected_ver.empty() && lp_ver.empty();
+    bool any_ver = inst::picker_has_selectable_items(g_picker);
+    bool need_choice = inst::g_version_pick_fix && g_picker.needs_explicit_choice;
     if (g_ver)
         EnableWindow(g_ver, inst::g_version_pick_fix && !g_busy && any_ver);
     EnableWindow(g_install, is_game(root) && !unsupported && !g_busy && !need_choice);
@@ -530,10 +482,13 @@ void start_job(bool uninstall, bool downgrade = false, bool skip_running_check =
 {
     if (g_busy)
         return;
-    if (!uninstall && inst::g_version_pick_fix) {
-        upd::ReleaseInfo ri = g_rel->get();
-        if (ri.done && !ri.ok && !ri.releases.empty() && g_selected_ver.empty() && local_pack_version(g_opt.inst).empty()) {
-            SetWindowTextW(g_status, L"Choose a version from the list before installing.");
+    inst::Options job_opt = g_opt.inst;
+    job_opt.downgrade = job_opt.downgrade || downgrade;
+    if (!uninstall) {
+        std::string block_reason;
+        if (!inst::build_gui_install_options(explicit_pack_version(g_opt.inst), g_picker, inst::g_version_pick_fix,
+                                             job_opt.pack, job_opt.version, block_reason)) {
+            SetWindowTextW(g_status, upd::widen(block_reason).c_str());
             return;
         }
     }
@@ -544,19 +499,7 @@ void start_job(bool uninstall, bool downgrade = false, bool skip_running_check =
     g_busy = true;
     SetWindowTextW(g_status, uninstall ? L"Removing SporeCoop..." : L"Installing SporeCoop...");
     refresh();
-    auto* j = new Job{uninstall, chosen_root(), g_opt.inst, g_rel, g_wnd, {}, false};
-    j->opt.downgrade = j->opt.downgrade || downgrade;
-    if (inst::g_version_pick_fix && !g_selected_ver.empty()) {
-        // BUG-1766: honor explicit /pack: unless the user explicitly picked a different version in the dropdown
-        std::string lp_ver = local_pack_version(g_opt.inst);
-        if (!j->opt.pack.empty() && g_user_selected_ver && !lp_ver.empty() &&
-            upd::compare_versions(g_selected_ver, lp_ver) != 0) {
-            j->opt.pack.clear();
-            j->opt.version = g_selected_ver;
-        } else if (j->opt.pack.empty()) {
-            j->opt.version = g_selected_ver;
-        }
-    }
+    auto* j = new Job{uninstall, chosen_root(), std::move(job_opt), g_rel, g_wnd, {}, false};
     if (g_job) {
         CloseHandle(g_job);
         g_job = nullptr;
@@ -604,8 +547,9 @@ void elevate()
     std::wstring args = quote_arg(L"/dir:" + chosen_root());
     if (!g_opt.inst.pack.empty())
         args += L" " + quote_arg(L"/pack:" + g_opt.inst.pack);
-    if (inst::g_version_pick_fix && !g_selected_ver.empty())
-        args += L" " + quote_arg(L"/version:" + upd::widen(g_selected_ver));
+    std::string fwd_ver = inst::picker_forward_version(g_picker);
+    if (inst::g_version_pick_fix && !fwd_ver.empty())
+        args += L" " + quote_arg(L"/version:" + upd::widen(fwd_ver));
     if (!g_opt.inst.api.empty() && g_opt.inst.api != upd::kLatestUrl)
         args += L" " + quote_arg(L"/api:" + upd::widen(g_opt.inst.api));
     if (g_opt.inst.downgrade)
@@ -631,8 +575,7 @@ LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp)
     switch (m) {
     case WM_CREATE: {
         g_wnd = w;
-        g_selected_ver = g_opt.inst.version;
-        g_user_selected_ver = !g_opt.inst.version.empty();
+        inst::seed_picker_version(g_picker, g_opt.inst.version, !g_opt.inst.pack.empty());
         NONCLIENTMETRICSW nm{sizeof nm};
         SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof nm, &nm, 0);
         g_font = CreateFontIndirectW(&nm.lfMessageFont);
@@ -696,10 +639,9 @@ LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp)
         case ID_VERSION:
             if (HIWORD(wp) == CBN_SELCHANGE) {
                 LRESULT sel = SendMessageW(g_ver, CB_GETCURSEL, 0, 0);
-                if (sel >= 0 && (size_t)sel < g_ver_values.size()) {
-                    g_selected_ver = g_ver_values[(size_t)sel];
-                    g_user_selected_ver = true;
-                }
+                bool had_banner = !g_picker.items.empty() && !g_picker.items[0].selectable;
+                if (inst::select_picker_index(g_picker, (int)sel) && had_banner)
+                    rebuild_versions();
                 refresh();
             }
             return 0;
@@ -721,14 +663,20 @@ LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp)
     case WM_INFO: {
         rebuild_versions();
         refresh();
-        // BUG-0392: GitHub did not answer (API and release page) and there is no pack next to the
-        // setup: say how to install without the setup before the player presses Install
+        // BUG-0392 / BUG-2180: inform the user when an explicit /version: is unavailable, or when
+        // GitHub did not answer and no local pack is present
         upd::ReleaseInfo ri = g_rel->get();
         wchar_t st[8] = {};
         GetWindowTextW(g_status, st, 8);
-        if (inst::g_ga_fix && ri.done && !ri.ok && ri.releases.empty() && !g_busy && !st[0] &&
-            inst::local_pack(g_opt.inst).empty())
+        if (inst::g_version_pick_fix && g_picker.explicit_unavailable && !g_busy && !st[0]) {
+            SetWindowTextW(g_status,
+                           upd::widen("SporeCoop " + g_picker.explicit_version +
+                                      " was not found. Choose an available version from the list.")
+                               .c_str());
+        } else if (inst::g_ga_fix && ri.done && !ri.ok && ri.releases.empty() && !g_busy && !st[0] &&
+                   newest_local_pack_version(g_opt.inst).empty()) {
             SetWindowTextW(g_status, upd::widen(std::string("GitHub does not answer. ") + inst::kManualInstall).c_str());
+        }
         return 0;
     }
     case WM_PROGRESS: {
