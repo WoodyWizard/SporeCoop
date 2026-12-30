@@ -64,6 +64,7 @@ enum SkCommandFlags {
 };
 
 typedef void (*SkTaskFn)(void* user);
+typedef void (*SkTaskDestroyFn)(void* user);
 
 /* Spore UI message handler: window = UTFWin::IWindow*, msg = const UTFWin::Message*.
  * Return non-zero when the message was handled. */
@@ -207,6 +208,10 @@ typedef struct SkHost {
     int (*borderless_set)(int on);
     /* Optional ABI 1 tail. True throughout Present, including the command pump before SK_EV_FRAME. */
     int (*inside_frame)(void);
+    /* Optional ABI 1 tail (BUG-2221). Run fn(user) on the main thread outside Present;
+     * destroy(user) is always called exactly once outside the queue lock (after fn returns or
+     * when the task is dropped before module unmapping). Either fn or destroy may be NULL. */
+    void (*run_outside_frame_owned)(SkTaskFn fn, SkTaskDestroyFn destroy, void* user);
 } SkHost;
 
 /* ABI 1 hosts can end at any earlier prefix. Check the member before reading it. */
@@ -237,6 +242,11 @@ static inline int sk_inside_frame(const SkHost* host)
 #endif
 }
 
+static inline int sk_can_run_outside_frame(const SkHost* host)
+{
+    return host && (sk_host_has(host, run_outside_frame_owned) || sk_host_has(host, run_outside_frame));
+}
+
 typedef struct SkModInfo {
     uint32_t abi_version; /* SK_ABI_VERSION */
     const char* name;
@@ -248,6 +258,136 @@ typedef struct SkModInfo {
 typedef const SkModInfo* (*SkModMainFn)(const SkHost* host, SkMod* self);
 
 #ifdef __cplusplus
+}
+
+#include <mutex>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+/* Module-local fallback registry used only when running on an older sporekit.dll that lacks
+ * SkHost::run_outside_frame_owned (BUG-2221). Mods call sk_drain_owned_outside_tasks() in
+ * on_unload() so dropped tasks still release owned captures exactly once outside any lock. */
+struct SkOwnedTaskRegistry {
+    struct Node {
+        SkTaskFn fn = nullptr;
+        SkTaskDestroyFn destroy = nullptr;
+        void* user = nullptr;
+    };
+    std::mutex mu;
+    std::vector<Node*> pending;
+
+    static SkOwnedTaskRegistry& instance()
+    {
+        static SkOwnedTaskRegistry reg;
+        return reg;
+    }
+
+    static void dispatch_fallback(void* raw)
+    {
+        auto& reg = instance();
+        Node* node = nullptr;
+        {
+            std::lock_guard<std::mutex> lk(reg.mu);
+            for (auto it = reg.pending.begin(); it != reg.pending.end(); ++it) {
+                if (*it == raw) {
+                    node = *it;
+                    reg.pending.erase(it);
+                    break;
+                }
+            }
+        }
+        if (!node)
+            return;
+        struct Guard {
+            Node* n;
+            ~Guard()
+            {
+                SkTaskDestroyFn d = n->destroy;
+                void* u = n->user;
+                delete n;
+                if (d)
+                    d(u);
+            }
+        } guard{node};
+        if (node->fn)
+            node->fn(node->user);
+    }
+
+    bool post_fallback(const SkHost* host, SkTaskFn fn, SkTaskDestroyFn destroy, void* user)
+    {
+        if (!host || !sk_host_has(host, run_outside_frame))
+            return false;
+        Node* node = new Node{fn, destroy, user};
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            pending.push_back(node);
+        }
+        host->run_outside_frame(&SkOwnedTaskRegistry::dispatch_fallback, node);
+        return true;
+    }
+
+    size_t drain()
+    {
+        size_t drained = 0;
+        for (int pass = 0; pass < 32; ++pass) {
+            std::vector<Node*> gone;
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (pending.empty())
+                    break;
+                gone.swap(pending);
+            }
+            for (Node* node : gone) {
+                SkTaskDestroyFn d = node->destroy;
+                void* u = node->user;
+                delete node;
+                if (d)
+                    d(u);
+                drained++;
+            }
+        }
+        return drained;
+    }
+
+    size_t pending_count()
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        return pending.size();
+    }
+};
+
+inline bool sk_run_outside_frame_owned(const SkHost* host, SkTaskFn fn, SkTaskDestroyFn destroy, void* user)
+{
+    if (!host)
+        return false;
+    if (!fn && !destroy)
+        return sk_can_run_outside_frame(host) != 0;
+    if (sk_host_has(host, run_outside_frame_owned)) {
+        host->run_outside_frame_owned(fn, destroy, user);
+        return true;
+    }
+    return SkOwnedTaskRegistry::instance().post_fallback(host, fn, destroy, user);
+}
+
+template <class F>
+inline bool sk_post_outside_frame(const SkHost* host, F&& callable)
+{
+    if (!sk_can_run_outside_frame(host))
+        return false;
+    using Fn = std::decay_t<F>;
+    auto* box = new Fn(std::forward<F>(callable));
+    SkTaskFn run_fn = [](void* p) { (*static_cast<Fn*>(p))(); };
+    SkTaskDestroyFn destroy_fn = [](void* p) { delete static_cast<Fn*>(p); };
+    if (sk_run_outside_frame_owned(host, run_fn, destroy_fn, box))
+        return true;
+    delete box;
+    return false;
+}
+
+inline size_t sk_drain_owned_outside_tasks()
+{
+    return SkOwnedTaskRegistry::instance().drain();
 }
 #endif
 #endif /* SPOREKIT_H */

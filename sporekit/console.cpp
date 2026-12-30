@@ -6,7 +6,7 @@
 #include <ws2tcpip.h>
 
 #include "core.h"
-#include "task_drop.h"
+#include "task_queue_logic.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -19,11 +19,6 @@ namespace sk {
 
 // ---------------- main thread tasks ----------------
 static std::mutex g_task_mu;
-struct Task {
-    std::function<void()> fn;
-    const void* code = nullptr; // a mod's function (h_run_on_main / h_run_outside_frame), else null
-    bool frame_only = false;    // tests (SK_CMD_FRAME_ONLY): run by a frame's pump only, not the window procedure's
-};
 static std::deque<Task> g_tasks;
 static DWORD g_main_tid = 0;
 
@@ -37,16 +32,14 @@ void run_on_main(std::function<void()> fn) { run_on_main_from(nullptr, std::move
 void run_on_main_in_frame(std::function<void()> fn)
 {
     std::lock_guard<std::mutex> lk(g_task_mu);
-    Task t{std::move(fn), nullptr};
-    t.frame_only = true;
-    g_tasks.push_back(std::move(t));
+    g_tasks.emplace_back(std::move(fn), nullptr, true);
 }
 
 void run_on_main_from(const void* code, std::function<void()> fn)
 {
     {
         std::lock_guard<std::mutex> lk(g_task_mu);
-        g_tasks.push_back({std::move(fn), code});
+        g_tasks.emplace_back(std::move(fn), code, false);
     }
     // also wake the window procedure: works during loading screens / broken frames
     if (GetCurrentThreadId() != g_main_tid)
@@ -64,7 +57,19 @@ void run_outside_frame_from(const void* code, std::function<void()> fn)
 {
     {
         std::lock_guard<std::mutex> lk(g_task_mu);
-        g_out_tasks.push_back({std::move(fn), code});
+        g_out_tasks.emplace_back(std::move(fn), code, false);
+    }
+    if (HWND w = (HWND)game_window())
+        PostMessageW(w, WM_SK_PUMP_OUT, 0, 0);
+}
+
+void run_outside_frame_owned_from(SkTaskFn fn, SkTaskDestroyFn destroy, void* user)
+{
+    if (!fn && !destroy)
+        return;
+    {
+        std::lock_guard<std::mutex> lk(g_task_mu);
+        g_out_tasks.push_back(make_owned_task(fn, destroy, user));
     }
     if (HWND w = (HWND)game_window())
         PostMessageW(w, WM_SK_PUMP_OUT, 0, 0);
@@ -121,15 +126,16 @@ void pump_outside_tasks()
             if (over)
                 break;
         }
-        std::function<void()> fn;
+        Task task;
         {
             std::lock_guard<std::mutex> lk(g_task_mu);
             if (g_out_tasks.empty())
                 return;
-            fn = std::move(g_out_tasks.front().fn);
+            task = std::move(g_out_tasks.front());
             g_out_tasks.pop_front();
         }
-        fn();
+        if (task.fn)
+            task.fn();
     }
     bool more = false;
     {
@@ -148,9 +154,10 @@ void pump_outside_tasks()
 // postponed while a message was dispatched inside Present) would then call into unmapped memory
 size_t drop_tasks_in(uintptr_t lo, uintptr_t hi)
 {
-    // BUG-0860: the dropped tasks are destroyed after g_task_mu is unlocked (task_drop.h); `kit.fix taskdrop 0`: under it
+    // BUG-0860 / BUG-2221: dropped tasks (and owned payloads) are destroyed after g_task_mu is unlocked
+    // (task_drop.h); `kit.fix taskdrop 0`: under it
     return drop_tasks(g_task_mu, {&g_tasks, &g_out_tasks},
-                      [&](const Task& t) { return (uintptr_t)t.code >= lo && (uintptr_t)t.code < hi; }, fixed(g_fix_taskdrop));
+                      [&](const Task& t) { return task_in_range(t, lo, hi); }, fixed(g_fix_taskdrop));
 }
 
 struct DelayedTask {
@@ -183,15 +190,16 @@ void pump_main_tasks()
     for (auto& fn : due)
         fn();
     for (int guard = 0; guard < 256; guard++) {
-        std::function<void()> fn;
+        Task task;
         {
             std::lock_guard<std::mutex> lk(g_task_mu);
             if (g_tasks.empty() || (g_tasks.front().frame_only && !in_frame()))
                 return;
-            fn = std::move(g_tasks.front().fn);
+            task = std::move(g_tasks.front());
             g_tasks.pop_front();
         }
-        fn();
+        if (task.fn)
+            task.fn();
     }
 }
 

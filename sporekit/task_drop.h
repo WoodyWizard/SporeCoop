@@ -15,22 +15,29 @@ namespace sk {
 template <class Mutex, class Queue, class Match>
 size_t drop_tasks(Mutex& mu, std::initializer_list<Queue*> queues, Match match, bool outside)
 {
-    std::vector<typename Queue::value_type> gone;
     size_t n = 0;
-    {
-        std::lock_guard<Mutex> lk(mu);
-        for (Queue* q : queues)
-            for (auto it = q->begin(); it != q->end();) {
-                if (match(*it)) {
-                    if (outside)
-                        gone.push_back(std::move(*it));
-                    it = q->erase(it); // without `outside`: the task (and its captures) is destroyed here, locked
-                    n++;
-                } else
-                    ++it;
-            }
+    const int max_passes = outside ? 32 : 1;
+    for (int pass = 0; pass < max_passes; ++pass) {
+        std::vector<typename Queue::value_type> gone;
+        size_t pass_n = 0;
+        {
+            std::lock_guard<Mutex> lk(mu);
+            for (Queue* q : queues)
+                for (auto it = q->begin(); it != q->end();) {
+                    if (match(*it)) {
+                        if (outside)
+                            gone.push_back(std::move(*it));
+                        it = q->erase(it); // without `outside`: the task (and its captures) is destroyed here, locked
+                        pass_n++;
+                    } else
+                        ++it;
+                }
+        }
+        gone.clear(); // unlocked
+        n += pass_n;
+        if (!outside || pass_n == 0)
+            break;
     }
-    gone.clear(); // unlocked
     return n;
 }
 

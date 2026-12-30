@@ -3158,6 +3158,7 @@ void on_unload()
     end_session(EndPath::Unload, true);
     game::drain_destroys_on_unload();
     modes::drain_cells_on_unload();
+    sk_drain_owned_outside_tasks(); // BUG-2221: release any fallback owned tasks on older sporekit.dll
 }
 
 // ---- support diagnostics (diag_coop.h, docs/REPORTING.md#reporting-support) ----

@@ -216,7 +216,7 @@ UNIT_CPP_SIMPLE := validate_tests cell_tests cell_rivals_tests npc_tests social_
 	species_tests core_tests dna_tests own_progress_tests revive_tests party_tests display_fov_tests adventure_tests rivals_tests \
 	adv_editor_tests creature_rivals_tests civ_rivals_tests space_rivals_tests history_rivals_tests \
 	editor_depth_tests library_tests tribe_tests tribe_rivals_tests wire_tests text_tests \
-	wire_golden_tests i18n_golden_tests rivals_equivalence_tests
+	wire_golden_tests i18n_golden_tests rivals_equivalence_tests pump_tests
 UNIT_CPP_BINS := $(addprefix $(HOST_UNIT_DIR)/,$(UNIT_CPP_SIMPLE)) \
 	$(HOST_UNIT_DIR)/path_mask_tests $(HOST_UNIT_DIR)/jpeg_tests $(HOST_UNIT_DIR)/fixes_tests $(HOST_UNIT_DIR)/readable_cache_tests \
 	$(HOST_UNIT_DIR)/sim_chaos_tests $(HOST_UNIT_DIR)/infra_crypto_equivalence_tests

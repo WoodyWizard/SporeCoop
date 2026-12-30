@@ -174,6 +174,11 @@ static int h_frame_target_get() { return frame_target_now(); }
 static int h_frame_target_set(int fps) { return set_frame_target(fps, true); }
 static int h_borderless_get() { return borderless_enabled() ? 1 : 0; }
 static int h_borderless_set(int on) { return set_borderless(on != 0, true) ? 1 : 0; }
+static int h_inside_frame() { return in_frame() ? 1 : 0; }
+static void h_run_outside_frame_owned(SkTaskFn fn, SkTaskDestroyFn destroy, void* u)
+{
+    run_outside_frame_owned_from(fn, destroy, u);
+}
 
 SkHost g_host = {
     SK_ABI_VERSION, sizeof(SkHost),
@@ -210,6 +215,8 @@ SkHost g_host = {
     h_frame_target_set,
     h_borderless_get,
     h_borderless_set,
+    h_inside_frame,
+    h_run_outside_frame_owned,
 };
 
 } // namespace sk

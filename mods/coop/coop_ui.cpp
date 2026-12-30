@@ -1942,14 +1942,8 @@ static void build_dialog()
         D.space_button[i] = add_button(S, nm, {555, y, 720, y + 27}, "", [i] {
             if (!D.space_action[i])
                 return;
-            // game calls and UI changes of a feature: outside the frame
-            H->run_outside_frame(
-                [](void* p) {
-                    auto* f = (std::function<void()>*)p;
-                    (*f)();
-                    delete f;
-                },
-                new std::function<void()>(D.space_action[i]));
+            // game calls and UI changes of a feature: outside the frame (BUG-2221: owned cleanup on drop)
+            sk_post_outside_frame(H, std::function<void()>(D.space_action[i]));
             g_dirty = true;
         });
     }
@@ -1982,13 +1976,7 @@ static void build_dialog()
         D.rivals_button[i] = add_button(R, nm, {555, y, 720, y + 27}, "", [i] {
             if (!D.rivals_action[i])
                 return;
-            H->run_outside_frame(
-                [](void* p) {
-                    auto* f = (std::function<void()>*)p;
-                    (*f)();
-                    delete f;
-                },
-                new std::function<void()>(D.rivals_action[i]));
+            sk_post_outside_frame(H, std::function<void()>(D.rivals_action[i]));
             g_dirty = true;
         });
     }

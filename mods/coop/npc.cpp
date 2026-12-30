@@ -2413,9 +2413,8 @@ static void guest_pack_sync()
                 }
             }
         };
-        if (H && H->run_outside_frame)
-            H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
-                                 new std::function<void()>(std::move(do_add)));
+        if (sk_can_run_outside_frame(H))
+            sk_post_outside_frame(H, std::move(do_add));
         else
             do_add();
     }
