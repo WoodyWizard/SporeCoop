@@ -668,3 +668,10 @@ skip delegation. See [BUG-2182](tickets/BUG-2182-space-armada-carries-ship-progr
 Fail the initial placement capture while applying borderless, then switch it off with working calls. The flag
 clears but window position and borders do not recover.
 See [BUG-2192](tickets/BUG-2192-turning-borderless-off-cannot-restore-the-window.md) for evidence and controls.
+
+## A queued solo species event can outlive its guest slot in Creature Rivals (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2185"></a>
+
+Queue a guest's solo impression on host return. Reuse the slot before the deferred
+callback runs. It can credit the new occupant's Rivals species table.
+See [BUG-2185](tickets/BUG-2185-a-queued-solo-species-event-can-outlive-its-gues.md) for evidence and controls.

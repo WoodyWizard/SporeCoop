@@ -2157,3 +2157,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2183](BUG-2183-the-downgrade-confirmation-can-retry-a-different.md) | open | bug | Tools | 2026-12-29 |  | The downgrade confirmation can retry a different release after the setup list refreshes |
 | [BUG-2184](BUG-2184-an-unavailable-latest-redirect-lets-setup-promot.md) | open | bug | Tools | 2026-12-29 |  | An unavailable latest redirect lets setup promote a preview from the fallback feed |
 | [BUG-2192](BUG-2192-turning-borderless-off-cannot-restore-the-window.md) | open | bug | Tools | 2026-12-29 |  | Turning borderless off cannot restore the window after a failed placement snapshot |
+| [BUG-2185](BUG-2185-a-queued-solo-species-event-can-outlive-its-gues.md) | open | desync | Creature | 2026-12-29 |  | A queued solo species event can outlive its guest slot in Creature Rivals |
