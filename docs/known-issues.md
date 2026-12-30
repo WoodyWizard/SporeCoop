@@ -810,3 +810,9 @@ See [BUG-2203](tickets/BUG-2203-a-species-line-from-the-previous-campaign-can-ov
 Load Space with a saved guest Creature and edit a local design. The guest accepts the change but publication can
 wait indefinitely for a planet stage.
 See [BUG-2204](tickets/BUG-2204-a-stored-creature-can-block-all-guest-design-upd.md) for evidence and controls.
+## Avatar FX sends a keyed start without its matching stop once 64 keys are tracked (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2205"></a>
+
+Send 65 distinct tracked starts at 10 per second, then stop the last one.
+That start reaches the wire but its stop is filtered out.
+See [BUG-2205](tickets/BUG-2205-avatar-fx-sends-a-keyed-start-without-its-matchi.md) for evidence and controls.
