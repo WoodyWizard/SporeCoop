@@ -1,17 +1,17 @@
 ---
 id: BUG-2201
 title: Shared notices attribute prior spending to the next player in the same slot
-status: open
+status: fixed
 kind: bug
 stage: All
 reported: 2026-12-29
 source: Local module review, December 29
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in:
-branch:
-commits:
-tests:
+fixed_in: 0.8.15
+branch: fix/l4-bal
+commits: 2c3e3c70
+tests: tests/tribe_tests.cpp
 signature:
 docs:
 related: BUG-0696, BUG-1885
@@ -29,14 +29,26 @@ join path at 422-435 resets the host sampling state but preserves outstanding no
 guests call say_cause at 740, 776 and 782.
 
 ## Fix
-Open. Flush or retire pending notices for a departing slot before reusing it, including its throttling
-timestamp. Keep the actual shared balance and ledger separate from this display cleanup.
+Added `retire_slot_causes(uint8_t id)` in `mods/coop/shared.cpp` to erase all display-only `g_cause_sums`
+entries for slot `id` (both pending attribution totals and 10 s throttling timestamps) and any unsent wire
+`r.causes[id]` entries without modifying `r.synced`, `r.applied`, `r.owed`, or `SharedLedger`. Invoked
+`retire_slot_causes` from `shared::on_player_leave` (`shared.leave` hook and legacy hand-call) and registered
+`LIFECYCLE_HOOK("shared.join_causes", lifecycle::kPlayerJoin, -50, ...)` so direct slot reuse and late
+vacant-slot wire causes are also retired before a replacement occupant acts.
 
 ## Verification
-Production say_cause, flush_causes, on_player_leave and on_player_join ran with simulated player names and a
-recording feed. After a first 25-unit notice, queue 40 more, leave, then let the replacement spend 60. Same slot
-reported 100 for the replacement. A different slot reported 60 and 40 under the correct names. The
-acknowledgement was cleared in both cases.
+- Pre-fix FAIL (`341c9ab0`, ASan+UBSan `build/host/asan-ubsan/tribe_tests` `test_bug2201_shared_notice_slot_reuse`
+  compiling production `mods/coop/shared.cpp`): 6 FAILED across same-slot reuse within 10 s (delayed by A's
+  throttle and merged into `"Second spent 100 money (shared)"`), stale host wire `r.causes` for a departed
+  slot, guest observer late vacant-slot causes, and direct `kPlayerJoin` slot reuse.
+- Post-fix PASS (`2c3e3c70`, ASan+UBSan `build/host/asan-ubsan/tribe_tests`): all BUG-2201 regressions and
+  adjacent controls passed (`tribe_tests: all passed`), confirming A's spend never names B, B's genuine 60
+  notice appears promptly, host wire causes and `host_own_cause` stay clean, different-slot control passes,
+  and shared balances (`875`, `960`, observer `795`) and `SharedLedger` stay unchanged.
+- Build and lint PASS: `make -j$(nproc)` (zero warnings with `-Werror`), `python3 tools/ratchet_lint.py`
+  (0 problems), `python3 tools/re_lint.py` (0 problems), `python3 tools/docs_lint.py` (0 problems), and
+  `python3 tools/msg_manifest.py check`.
 
 ## History
 - 2026-12-29: Opened during the module review of main at c4c41e0d.
+- 2026-12-30: Fixed in 2c3e3c70 on fix/l4-bal; verified FAIL -> PASS with `tests/tribe_tests.cpp` (ASan+UBSan) and Windows cross-build.

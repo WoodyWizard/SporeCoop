@@ -1,17 +1,17 @@
 ---
 id: BUG-2209
 title: Host can acknowledge a food contribution then discard it during an editor visit
-status: open
+status: fixed
 kind: bug
 stage: Tribe
 reported: 2026-12-29
 source: Local module review, December 29
 role: host
 versions: 0.8.15 (c4c41e0d)
-fixed_in:
-branch:
-commits:
-tests:
+fixed_in: 0.8.15
+branch: fix/l4-bal
+commits: 3eba21a5
+tests: tests/tribe_tests.cpp
 signature:
 docs:
 related: BUG-0691, BUG-2069, BUG-2208
@@ -29,16 +29,29 @@ returns without storing the amount as owed. The guard at 542-543 now permits a l
 acknowledgement and unchanged physical total at 569-597. The world and stage epoch need not change.
 
 ## Fix
-Open. Preserve a same-world contribution until it is applied or transferred to the existing owed accounting.
-Keep a separate cancellation path for a true world change. Only publish the acknowledgement with a consistent
-total, including when another contribution arrives.
+Separated host deferred Tribe food deltas (`FoodPendingKind::HostDelta`) from guest target creation in
+`mods/coop/shared.cpp`, accounting accepted guest food once as applied or owed (with `owed_world` and
+`owed_epoch`) before acknowledging the guest sequence. Credited `r.applied` only when `food_add_task` actually
+materializes the bundles (never double-counted on retry), routed incoming `MSG_RES_ADD` received while the host
+is out of stage mode or already holding `r.owed` through `add_host_owed`, suspended `HostDelta` back into
+`r.owed` when `food_add_task` runs during a same-world editor visit (holding ack broadcasts until retry
+completes), and cancelled pending/owed food deliberately on true world or stage-epoch changes.
 
 ## Verification
-Used production on_message, tick, food logic and wire codecs with a queued callback and simulated empty
-container. Host received +20 with sequence 1. Running the callback in Tribe gave total 20, ack 1. Changing only
-the mode during the callback to Editor, then returning to the very same Tribe epoch, produced total 0, ack 1,
-owed 0 even at a later broadcast. This models event ordering. The live frequency of this timing has not been
-measured.
+- Pre-fix FAIL (`29df65b7`, ASan+UBSan `build/host/asan-ubsan/tribe_tests` `test_bug2209_host_food_editor_suspend`
+  compiling production `mods/coop/shared.cpp`): 8 FAILED across editor suspension and retry (`s.sent_res.empty()`,
+  `bundle.value == 20`, broadcast `v == 20`), concurrent and in-editor extra contributions (`bundle.value == 45`,
+  broadcast `v == 45`), and double-counted `r.applied` causing a bogus host self-cause (`pid != 0`), while the
+  normal Tribe and true world-change controls passed.
+- Post-fix PASS (`3eba21a5`, ASan+UBSan `build/host/asan-ubsan/tribe_tests`): all BUG-2209 regressions and
+  adjacent controls passed (`tribe_tests: all passed`), covering normal Tribe creation, editor suspension and
+  retry in the same epoch, concurrent and in-editor extra contributions totaling 45 with ack 3, double editor
+  retry, single host-cause accounting, failed `cTribe_AddFood` symbol non-ack, and deliberate world/epoch
+  cancellation.
+- Build and lint PASS: `make -j$(nproc)` (zero warnings with `-Werror`), `python3 tools/ratchet_lint.py`
+  (0 problems), `python3 tools/re_lint.py` (0 problems), `python3 tools/docs_lint.py` (0 problems), and
+  `python3 tools/msg_manifest.py check`.
 
 ## History
 - 2026-12-29: Opened during the module review of main at c4c41e0d.
+- 2026-12-30: Fixed in 3eba21a5 on fix/l4-bal; verified FAIL -> PASS with `tests/tribe_tests.cpp` (ASan+UBSan) and Windows cross-build.
