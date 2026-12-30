@@ -2179,3 +2179,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2203](BUG-2203-a-species-line-from-the-previous-campaign-can-ov.md) | open | bug | Tribe, Civ | 2026-12-29 |  | A species line from the previous campaign can overwrite the next save after kStored |
 | [BUG-2204](BUG-2204-a-stored-creature-can-block-all-guest-design-upd.md) | open | desync | Space | 2026-12-29 |  | A stored creature can block all guest design updates in Space |
 | [BUG-2205](BUG-2205-avatar-fx-sends-a-keyed-start-without-its-matchi.md) | open | desync | Creature, Adventure | 2026-12-29 |  | Avatar FX sends a keyed start without its matching stop once 64 keys are tracked |
+| [BUG-2206](BUG-2206-space-finale-loses-the-pending-staff-of-life-if.md) | open | bug | Space | 2026-12-29 |  | Space finale loses the pending Staff of Life if the only Core visitor leaves before reward processing |

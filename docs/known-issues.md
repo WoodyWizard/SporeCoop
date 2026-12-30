@@ -816,3 +816,9 @@ See [BUG-2204](tickets/BUG-2204-a-stored-creature-can-block-all-guest-design-upd
 Send 65 distinct tracked starts at 10 per second, then stop the last one.
 That start reaches the wire but its stop is filtered out.
 See [BUG-2205](tickets/BUG-2205-avatar-fx-sends-a-keyed-start-without-its-matchi.md) for evidence and controls.
+## A Core visitor leaving can cost a partner the Staff of Life (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2206"></a>
+
+In Together, let one guest enter the Core while another is busy or restoring cargo away from
+the gate. Have the visitor leave before the reward tick can schedule the gift. The remaining
+player can miss the Staff. See [BUG-2206](tickets/BUG-2206-space-finale-loses-the-pending-staff-of-life-if.md) for controls.
