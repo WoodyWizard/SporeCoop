@@ -1984,15 +1984,18 @@ static void build_dialog()
     }
     D.set_line = add_label(G, {40, 514, 720, 538}, "", kDim);
     D.set_back = add_button(G, "setback", {40, 548, 240, 588}, T("< Lobby"), [] {
+        tooltip_clear();
         g_settings_page = false;
         g_dirty = true;
     });
     D.set_prev = add_button(G, "setprev", {500, 548, 570, 588}, "<", [] {
+        tooltip_clear();
         g_set_first = std::max(0, g_set_first - kSetRows);
         g_dirty = true;
     });
     D.set_pageno = add_label(G, {575, 554, 645, 582}, "", kDim, sui::kAlignCenter);
     D.set_next = add_button(G, "setnext", {650, 548, 720, 588}, ">", [] {
+        tooltip_clear();
         if (g_set_first + kSetRows < g_set_total)
             g_set_first += kSetRows;
         g_dirty = true;

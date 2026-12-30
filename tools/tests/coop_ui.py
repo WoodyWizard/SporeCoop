@@ -418,6 +418,10 @@ def run(restart):
     check(not probs, f'host: the settings page with the Creature group: captions fit, nothing overlaps {probs} (BUG-1065)')
     host.click('setprev')  # the first page: All stages and Cell
     time.sleep(1)
+    # Park the pointer off the dialog (as coop_ui_golden.py / coop_ui_tooltips.py do) so a stray hover tooltip
+    # (BUG-1584, 0.35 s delay) does not cover the first settings rows during the BUG-0905 alignment scan.
+    hc.call('move 4 540')
+    hc.call('wait.frames 8 5000')
     sets_rows = [w for w in widgets(hc) if w[1] == 'B' and (w[3] in ('On', 'Off') or w[3].isdigit())]
     labels = [w for w in widgets(hc) if w[1] == 'L' and w[3].strip()
               and any(b[0][0] > w[0][2] - 5 and abs((b[0][1] + b[0][3]) / 2 - (w[0][1] + w[0][3]) / 2) < 8
