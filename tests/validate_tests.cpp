@@ -20,6 +20,9 @@
 #include "dna_route.h"
 #include "dna_ledger.h"
 #include "dna_pace.h"
+#define DNA_SESSION_PURE_ONLY
+#include "session_glue.cpp"
+#undef DNA_SESSION_PURE_ONLY
 #include "host_world.h"
 #include "i18n.h"
 #include "settings_core.h"
@@ -2566,6 +2569,176 @@ static void test_starter_warn_host_mode()
     CHECK(!coop_ui::starter_warn_host_mode_allows(kSpace, 2));
 }
 
+// BUG-2213: out-of-order and duplicate PlayerState packets must not change guest pack stance
+// or reset Space Rivals emigration before SnapshotBuffer rejects them; fresh transitions and
+// 32-bit sender timestamp wrap must still apply.
+static void test_bug2213_pose_acceptance_order()
+{
+    printf("accepted-sample gating for pose-derived stance and Space emigration (BUG-2213)\n");
+    constexpr uint32_t kCreature = 0x1654C01u, kCiv = 0x1654C04u, kSpace = 0x1654C05u, kMenu = 0x2CCD1D2u;
+    struct ConsumerState {
+        net::SnapshotBuffer buf;
+        uint8_t stance_mask = 0; // bit 0 = sneak, bit 1 = sprint (mirrors npc::on_player_state)
+        int stance_changes = 0;
+        bool emig_applied = true;
+        int menu_resets = 0;
+        int hp_refreshes = 0;
+        int civ_exits = 0;
+        int host_world_obs = 0;
+        double now = 1.0;
+
+        bool deliver(uint8_t id, uint32_t time_ms, uint32_t mode, uint8_t flags, bool is_host = true)
+        {
+            net::PlayerState s{};
+            s.id = id;
+            s.time_ms = time_ms;
+            s.mode = mode;
+            s.flags = flags;
+            now += 0.05;
+            return coop_core::apply_player_state(
+                buf, s, now, is_host, kMenu, kCiv,
+                [&](uint8_t) {
+                    emig_applied = false;
+                    menu_resets++;
+                },
+                [&](const net::PlayerState& ps) {
+                    const bool active = (ps.mode == kCreature) && (ps.flags & net::PF_IN_WORLD) &&
+                                        !(ps.flags & net::PF_DEAD);
+                    const uint8_t want = (active && (ps.flags & net::PF_SNEAKING) ? 1u : 0u) |
+                                         (active && (ps.flags & net::PF_RUNNING) ? 2u : 0u);
+                    if ((want & 1u) != (stance_mask & 1u))
+                        stance_changes++;
+                    if ((want & 2u) != (stance_mask & 2u))
+                        stance_changes++;
+                    stance_mask = want;
+                },
+                [&](uint8_t, double) { hp_refreshes++; },
+                [&](uint8_t) { civ_exits++; },
+                [&]() { host_world_obs++; });
+        }
+    };
+
+    // 1. Creature pack stance: older and duplicate poses after a fresh standing pose must not toggle sprint/sneak.
+    {
+        ConsumerState c;
+        CHECK(c.deliver(1, 200, kCreature, net::PF_IN_WORLD));
+        CHECK(c.buf.latest().time_ms == 200 && c.stance_mask == 0 && c.stance_changes == 0 && c.hp_refreshes == 1);
+        CHECK(!c.deliver(1, 150, kCreature, net::PF_IN_WORLD | net::PF_RUNNING | net::PF_SNEAKING));
+        CHECK(c.buf.latest().time_ms == 200 && c.stance_mask == 0 && c.stance_changes == 0 && c.hp_refreshes == 1);
+        CHECK(!c.deliver(1, 200, kCreature, net::PF_IN_WORLD | net::PF_RUNNING));
+        CHECK(c.buf.latest().time_ms == 200 && c.stance_mask == 0 && c.stance_changes == 0 && c.hp_refreshes == 1);
+        // Control: fresh sprint then fresh standing transitions still apply.
+        CHECK(c.deliver(1, 250, kCreature, net::PF_IN_WORLD | net::PF_RUNNING));
+        CHECK(c.buf.latest().time_ms == 250 && c.stance_mask == 2 && c.stance_changes == 1 && c.hp_refreshes == 2);
+        CHECK(c.deliver(1, 300, kCreature, net::PF_IN_WORLD));
+        CHECK(c.buf.latest().time_ms == 300 && c.stance_mask == 0 && c.stance_changes == 2 && c.hp_refreshes == 3);
+    }
+
+    // 2. Space Rivals emigration: older and duplicate menu poses after a fresh Space pose must not clear applied.
+    {
+        ConsumerState c;
+        CHECK(c.deliver(2, 300, kSpace, net::PF_IN_WORLD));
+        CHECK(c.emig_applied && c.menu_resets == 0 && c.hp_refreshes == 1);
+        CHECK(!c.deliver(2, 250, kMenu, 0));
+        CHECK(c.buf.latest().time_ms == 300 && c.buf.latest().mode == kSpace);
+        CHECK(c.emig_applied && c.menu_resets == 0 && c.hp_refreshes == 1);
+        CHECK(!c.deliver(2, 300, kMenu, 0));
+        CHECK(c.emig_applied && c.menu_resets == 0 && c.hp_refreshes == 1);
+        // Control: fresh menu transition resets emigration once.
+        CHECK(c.deliver(2, 350, kMenu, 0));
+        CHECK(!c.emig_applied && c.menu_resets == 1 && c.hp_refreshes == 2);
+    }
+
+    // 3. 32-bit sender timestamp wrap: fresh post-wrap pose applies, delayed pre-wrap pose is rejected.
+    {
+        ConsumerState c;
+        CHECK(c.deliver(1, 0xFFFFFF9Cu, kCreature, net::PF_IN_WORLD));
+        CHECK(c.stance_mask == 0 && c.hp_refreshes == 1);
+        CHECK(c.deliver(1, 0x00000064u, kCreature, net::PF_IN_WORLD | net::PF_RUNNING));
+        CHECK(c.buf.latest().time_ms == 0x00000064u && c.stance_mask == 2 && c.hp_refreshes == 2);
+        // Delayed pre-wrap menu/standing state (-50 ms before wrap < +100 ms after wrap): must be rejected.
+        CHECK(!c.deliver(1, 0xFFFFFFCEu, kMenu, 0));
+        CHECK(c.buf.latest().time_ms == 0x00000064u && c.stance_mask == 2 && c.emig_applied && c.menu_resets == 0 &&
+              c.hp_refreshes == 2);
+        // Duplicate post-wrap state: must be rejected.
+        CHECK(!c.deliver(1, 0x00000064u, kMenu, 0));
+        CHECK(c.stance_mask == 2 && c.emig_applied && c.menu_resets == 0);
+        // Fresh post-wrap standing state: clears sprint.
+        CHECK(c.deliver(1, 0x000000C8u, kCreature, net::PF_IN_WORLD));
+        CHECK(c.buf.latest().time_ms == 0x000000C8u && c.stance_mask == 0 && c.hp_refreshes == 3);
+    }
+
+    // 4. Control: first state at time_ms == 0 accepted, duplicate 0 rejected, fresh 50 accepted.
+    {
+        ConsumerState c;
+        CHECK(c.deliver(1, 0, kCreature, net::PF_IN_WORLD));
+        CHECK(c.hp_refreshes == 1 && c.stance_mask == 0);
+        CHECK(!c.deliver(1, 0, kMenu, net::PF_IN_WORLD | net::PF_RUNNING));
+        CHECK(c.hp_refreshes == 1 && c.stance_mask == 0 && c.emig_applied && c.menu_resets == 0);
+        CHECK(c.deliver(1, 50, kCreature, net::PF_IN_WORLD | net::PF_RUNNING));
+        CHECK(c.hp_refreshes == 2 && c.stance_mask == 2);
+    }
+
+    // 5. Control: Civ world exit and guest-side host-world observation also obey the same acceptance result.
+    {
+        ConsumerState civ;
+        CHECK(civ.deliver(1, 400, kCiv, net::PF_IN_WORLD));
+        CHECK(civ.civ_exits == 0);
+        CHECK(!civ.deliver(1, 350, kMenu, 0));
+        CHECK(civ.civ_exits == 0 && civ.menu_resets == 0);
+        CHECK(civ.deliver(1, 450, kCreature, net::PF_IN_WORLD));
+        CHECK(civ.civ_exits == 1);
+
+        ConsumerState guest;
+        CHECK(guest.deliver(0, 100, kCreature, net::PF_IN_WORLD, false));
+        CHECK(guest.host_world_obs == 1 && guest.hp_refreshes == 0 && guest.menu_resets == 0);
+        CHECK(!guest.deliver(0, 50, kMenu, 0, false));
+        CHECK(!guest.deliver(0, 100, kMenu, 0, false));
+        CHECK(guest.host_world_obs == 1 && guest.hp_refreshes == 0 && guest.menu_resets == 0);
+        CHECK(guest.deliver(0, 150, kCreature, net::PF_IN_WORLD, false));
+        CHECK(guest.host_world_obs == 2);
+    }
+}
+
+// BUG-2151: downstream interpolation buffer and clock offset reset once per confirmed slot
+// generation change so an earlier occupant's +120 s clock lead cannot lock out the replacement.
+static void test_bug2151_downstream_generation_reset()
+{
+    printf("downstream SnapshotBuffer and clock reset on pose generation change (BUG-2151)\n");
+    net::SnapshotBuffer buf;
+    uint32_t seen_gen = 0;
+
+    net::PlayerState a{};
+    a.id = 2;
+    a.time_ms = 125000u; // A has a +120 s clock lead
+    a.pos = {111.f, 15.f, 5.f};
+    a.flags = net::PF_IN_WORLD;
+    CHECK(!coop_core::sync_pose_generation(buf, seen_gen, 0));
+    buf.push(a, 5.0);
+    CHECK(!buf.empty() && buf.latest().pos.x == 111.f);
+
+    // Steady generation does not clear the buffer.
+    CHECK(!coop_core::sync_pose_generation(buf, seen_gen, 0));
+    CHECK(!buf.empty() && buf.latest().pos.x == 111.f);
+
+    // Confirmed replacement advances generation 0 -> 1: clears buffer & ClockOffset exactly once.
+    CHECK(coop_core::sync_pose_generation(buf, seen_gen, 1));
+    CHECK(buf.empty() && seen_gen == 1);
+
+    for (int i = 0; i < 6; i++) {
+        CHECK(!coop_core::sync_pose_generation(buf, seen_gen, 1));
+        net::PlayerState b{};
+        b.id = 2;
+        b.time_ms = (uint32_t)(5000 + i * 50); // far behind A's 125000 ms clock
+        b.pos = {(float)(200 + i), 15.f, 5.f};
+        b.flags = net::PF_IN_WORLD;
+        buf.push(b, 5.1 + i * 0.05);
+    }
+    CHECK(!buf.empty() && buf.latest().pos.x == 205.f && buf.latest().time_ms == 5250u);
+    net::PlayerState sampled{};
+    CHECK(buf.sample(5.35, sampled) && sampled.pos.x >= 200.f && sampled.pos.x <= 206.f);
+}
+
 int main(int argc, char** argv)
 {
     g_nofix = argc > 1 && std::string(argv[1]) == "--nofix";
@@ -2602,6 +2775,8 @@ int main(int argc, char** argv)
     test_starter_warn_host_mode();
     test_updater_security_and_semver();
     test_shared_food_deferral();
+    test_bug2213_pose_acceptance_order();
+    test_bug2151_downstream_generation_reset();
     if (g_fail) {
         printf("%d FAILED\n", g_fail);
         return 1;

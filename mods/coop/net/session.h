@@ -79,6 +79,8 @@ struct Peer {
     std::vector<uint8_t> init_pose;
     // Per link: how often a relayed player slot has been vacated since this peer joined.
     std::array<uint32_t, kMaxPlayers> pose_generation{};
+    // BUG-2229: message families already warned on this connection (host: per guest peer; guest: host peer).
+    std::vector<uint8_t> compat_warned;
     Connection conn;
 };
 
@@ -312,7 +314,6 @@ private:
     // B6 (BUG-1137): host: the stage last checked; guest: the host's stage of its last state and whether one came
     uint32_t host_mode_seen_ = 0;
     bool host_state_seen_ = false;
-    std::vector<uint32_t> compat_warned_; // host: (id << 8 | family) warned about; guest: families
     uint32_t compat_refused_ = 0;
     uint32_t fork_refused_ = 0;
     bool host_compat(Peer& p, uint32_t host_mode);

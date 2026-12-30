@@ -1,17 +1,17 @@
 ---
 id: BUG-2229
 title: A replacement player can inherit a previous slot warning and miss the stage compatibility notice
-status: open
+status: fixed
 kind: bug
 stage: All
 reported: 2026-12-29
 source: Local architecture review, December 29
 role: host
 versions: 0.8.15 (c4c41e0d)
-fixed_in:
-branch:
-commits:
-tests:
+fixed_in: 0.8.15
+branch: fix/l4-pose
+commits: d1543e32
+tests: tests/net_tests.cpp (test_bug2229_compat_warning_scoped_to_connection)
 signature:
 docs:
 related: BUG-1137, BUG-1878, BUG-2224
@@ -30,14 +30,26 @@ The host therefore conflates a repeated warning for one connection with a first 
 The guest's own path at 1364-1394 is separate.
 
 ## Fix
-Open. Keep the warned families on the host's peer object, or remove that slot's keys on departure. Preserve
-once-per-family reporting for an unchanged connection and the separate client path.
+Moved stage-compatibility warning suppression (`compat_warned`) from a session-wide `(id << 8) | family` vector
+on `net::Session` onto `net::Peer::compat_warned` (`mods/coop/net/session.h`, `mods/coop/net/session.cpp`):
+- Each host guest peer and the client's host peer track warned family IDs for the lifetime of that connection.
+- Departure (`drop_peer`, `drop_told`, kick, timeout, rejoin replacement) and session end destroy the `Peer`,
+  automatically forgetting the departed occupant's warned families so a replacement in slot 1 gets one host
+  warning and one `MSG_NOTICE` on entering a conflicting stage.
+- Unchanged peers remain suppressed on repeated stage re-entry, and the post-callback `MSG_NOTICE` send in
+  `Session::stage_compat()` also checks `conn_id` and `!bye`.
+- Added `test_bug2229_compat_warning_scoped_to_connection` in `tests/net_tests.cpp` covering slot 1 reuse after
+  voluntary leave and kick, slot 2 control, repeat suppression for unchanged peers, and the separate guest path.
 
 ## Verification
-Compiled production Session and Connection with the in-memory FakeNet transport and fake clock from
-tests/net_tests.cpp. A joined in Creature with a synthetic Space revision mismatch and produced one host
-callback at Space entry. Return to Creature, join B, then enter Space again. Slot 2 produced one new callback
-and one notice. Reusing vacant slot 1 produced zero of both. No gameplay poses or real sockets were used.
+- Pre-fix FAIL (`test_bug2229_compat_warning_scoped_to_connection` under ASan+UBSan): failed 6 assertions across
+  voluntary leave and kick slot-1 reuse (`host_warns - before == 1` and `b_notices == 1` both 0), while slot-2
+  control and guest-side control passed.
+- Post-fix PASS (`d1543e32`): `test_bug2229_compat_warning_scoped_to_connection` passes all cases under ASan+UBSan,
+  TSan, and regular `make unit-net` (8 shards + `fakepeer_check`). `make -j$(nproc)` builds with zero warnings
+  (`-Werror`); `validate_tests`, `wire_golden_tests`, `msg_manifest.py check/--self-test`, `ratchet_lint.py`,
+  `re_lint.py`, `docs_lint.py`, and `dep_cycles.py` (`net_out_edges=0`) all pass.
 
 ## History
 - 2026-12-29: Opened during the architecture review of main at c4c41e0d.
+- 2026-12-30: Fixed in d1543e32 on fix/l4-pose; verified under ASan+UBSan, TSan, unit-net, and Windows cross-build.
