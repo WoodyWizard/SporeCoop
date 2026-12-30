@@ -1220,7 +1220,8 @@ static void refresh_party_active_members()
             wire::Key3 mk = current_mission();
             if (!PeerElection::is_empty_key(mk)) {
                 for (uint8_t pid : g_host_election.members_of(mk))
-                    if (pid < PartyLivesState::kMaxPlayers && session_ids.count(pid))
+                    if (pid < PartyLivesState::kMaxPlayers && session_ids.count(pid) &&
+                        !g_visitors.departed.count(pid))
                         mask |= (uint8_t)(1u << pid);
             }
         }
@@ -5290,7 +5291,7 @@ static void tick_captain_respawn(double now, int32_t state)
     if (C.sess && C.puppet_of) {
         uint8_t me = my_id();
         for (const auto& pl : C.sess->players()) {
-            if (pl.id == me || g_party_lives.is_downed(pl.id))
+            if (!is_rescue_candidate(g_party_lives, g_visitors, me, pl.id))
                 continue;
             void* pup = C.puppet_of(pl.id);
             if (!pup || !game::creature_listed(pup) || game::is_dead(pup))
@@ -6408,6 +6409,8 @@ bool is_leader_of(uint8_t from, uint8_t target)
         return false;
     const uint8_t me = my_id();
     if (is_run_leader() && from == me) {
+        if (g_visitors.departed.count(target))
+            return false;
         if (g_visitors.welcomed.count(target) != 0)
             return true;
         if (target < PartyLivesState::kMaxPlayers && (g_party_lives.active_mask & (1u << target)) != 0)

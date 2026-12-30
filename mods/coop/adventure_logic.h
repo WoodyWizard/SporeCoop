@@ -520,6 +520,8 @@ struct PartyLivesState {
         }
     }
 
+    bool is_active(uint8_t pid) const { return pid < kMaxPlayers && ((active_mask & (1u << pid)) != 0); }
+
     bool is_downed(uint8_t pid) const { return pid < kMaxPlayers && ((downed_mask & (1u << pid)) != 0); }
 
     uint8_t active_count() const
@@ -1439,6 +1441,14 @@ struct RunVisitors {
         return {previous != next ? previous : wire::Key3{}, left};
     }
 };
+
+// Filters standing rescue/respawn candidates to active, non-departed party members (BUG-2154).
+inline bool is_rescue_candidate(const PartyLivesState& party, const RunVisitors& visitors, uint8_t self_pid,
+                                uint8_t candidate_pid)
+{
+    return candidate_pid != self_pid && party.is_active(candidate_pid) && !party.is_downed(candidate_pid) &&
+           visitors.departed.count(candidate_pid) == 0;
+}
 
 // Guest must invoke native RestartPlayMode to align with a new host run when it is on the win/loss screen (5/6),
 // its avatar is dead (e.g. SetState(6) was held), its act is ahead of the host's act, or the host started a fresh

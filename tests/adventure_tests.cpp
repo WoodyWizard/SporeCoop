@@ -3099,8 +3099,99 @@ static void test_evicted_run_prefix()
     CHECK(guest.next_action(0, 3).seq == 5);
 }
 
+static void test_bug2154_departed_captain_rescue_filter()
+{
+    printf("adventure: BUG-2154 departed and inactive captains excluded from rescue and respawn targeting\n");
+    using namespace adventure;
+    const wire::Key3 mission{{2, 3, 4}};
+
+    PeerElection election;
+    RunVisitors visitors;
+    PartyLivesState party;
+    GuestRespawnState respawn;
+
+    for (uint8_t id : {uint8_t(0), uint8_t(1), uint8_t(2)}) {
+        election.join_mission(id, mission);
+        if (id != 0)
+            visitors.welcome(id, id);
+        party.set_active(id, true);
+    }
+    const float anchor[3] = {10.f, 0.f, 0.f};
+    CHECK(respawn.on_lethal_hit(10.0, anchor));
+    party.set_downed(0, true);
+
+    // Control: both standing teammates are eligible; self is excluded.
+    CHECK(!is_rescue_candidate(party, visitors, 0, 0));
+    CHECK(is_rescue_candidate(party, visitors, 0, 1));
+    CHECK(is_rescue_candidate(party, visitors, 0, 2));
+    // Downed teammate is excluded.
+    party.set_downed(2, true);
+    CHECK(!is_rescue_candidate(party, visitors, 0, 2));
+    party.set_downed(2, false);
+    CHECK(is_rescue_candidate(party, visitors, 0, 2));
+    // Inactive (never joined) session peer is excluded even if not in departed.
+    CHECK(!is_rescue_candidate(party, visitors, 0, 3));
+    CHECK(!is_rescue_candidate(party, visitors, 0, PartyLivesState::kMaxPlayers));
+
+    // Captain 1 leaves mission while staying in session: active bit cleared and marked departed.
+    auto change = visitors.presence(election, 1, {}, mission);
+    CHECK(change.left_run);
+    party.set_active(1, false);
+    CHECK(!party.is_active(1) && visitors.departed.count(1) == 1u);
+    CHECK(!is_rescue_candidate(party, visitors, 0, 1));
+    CHECK(is_rescue_candidate(party, visitors, 0, 2));
+
+    // Even if active_mask were stale, departed status still blocks captain 1.
+    PartyLivesState stale_party = party;
+    stale_party.set_active(1, true);
+    CHECK(!is_rescue_candidate(stale_party, visitors, 0, 1));
+
+    // Simulate rescue/respawn selection with lingering puppet for captain 1 at 1 m and present captain 2 at 30 m.
+    struct Cand { uint8_t id; float x; };
+    const Cand cands[] = {{0, 10.f}, {1, 11.f}, {2, 40.f}};
+    auto pick_nearest = [&](uint8_t& out_id) -> float {
+        float best = 1e9f;
+        out_id = kNoLeader;
+        for (const auto& c : cands) {
+            if (!is_rescue_candidate(party, visitors, 0, c.id))
+                continue;
+            float d = std::fabs(c.x - anchor[0]);
+            if (d < best) {
+                best = d;
+                out_id = c.id;
+            }
+        }
+        return best;
+    };
+    uint8_t picked = kNoLeader;
+    float d = pick_nearest(picked);
+    CHECK(picked == 2u && std::fabs(d - 30.f) < 1e-4f);
+    CHECK(respawn.tick(10.55, d) == GuestRespawnState::Event::None);
+    CHECK(respawn.downed && respawn.lives_remaining == 4u);
+    // At 5.1 s, auto-respawn consumes 1 life and selects present teammate 2 (not departed 1) for relocation.
+    CHECK(respawn.tick(15.1, d) == GuestRespawnState::Event::RespawnAtSpawn);
+    CHECK(!respawn.downed && respawn.lives_remaining == 3u && picked == 2u);
+
+    // Guest-leader departure via LeaderInfo: departed peer remains ineligible until valid re-entry welcome.
+    RunVisitors guest_leader_visitors;
+    guest_leader_visitors.welcome(2, 10);
+    PartyLivesState gl_party;
+    gl_party.set_active(1, true);
+    gl_party.set_active(2, true);
+    ext::LeaderInfo dep{mission, 1, 1, 2};
+    CHECK(dep.apply_departure(1, mission, guest_leader_visitors));
+    gl_party.set_active(2, false);
+    CHECK(!is_rescue_candidate(gl_party, guest_leader_visitors, 1, 2));
+    // Re-entry through valid welcome restores eligibility once active bit is refreshed.
+    CHECK(guest_leader_visitors.welcome(2, 11));
+    CHECK(!guest_leader_visitors.departed.count(2));
+    gl_party.set_active(2, true);
+    CHECK(is_rescue_candidate(gl_party, guest_leader_visitors, 1, 2));
+}
+
 int main()
 {
+    test_bug2154_departed_captain_rescue_filter();
     test_paused_bring_handoff();
     test_large_bring_departure();
     test_bring_local_delta_between_ticks();
