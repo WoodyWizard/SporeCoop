@@ -41,9 +41,12 @@ active campaign:
   (`g_store_world == st->world`), while clearing menu-time offers when loading an existing saved campaign.
 - Updated `store_put()` and `store_save()` to write only guests in `g_row_confirmed` for the exact bound store,
   refused pre-offer `kRow` packets on the host, and cleared `g_row_confirmed` / `g_rows` on `store_adopt`.
-- On the guest side, tracked `g_own_world` and `g_own_local_edit_before_stored`: `take_row(kStored)` now
-  authoritatively replaces or clears prior-campaign references (re-packing and re-publishing cleanly), and
-  `LIFECYCLE_HOOK("species.world_change")` invalidates unrelated guest references on planet switches or `kMenu`.
+- On the guest side, tracked `g_own_local_edit_before_stored` and Space-deferred `g_stored_creature_world`:
+  `take_row(kStored)` authoritatively replaces or clears prior-campaign references (re-packing and
+  re-publishing cleanly), while `LIFECYCLE_HOOK("species.world_change")` keeps host-authoritative campaign
+  retirement on the host and preserves guest `g_stored_seen` / `g_own` across `kMenu` and local world loads
+  (hot-join, stage transitions, evolution reloads, and loading campaign B after `kStored(B)` arrived), only
+  clearing a Space-deferred `g_stored_creature` if the guest enters a different planet.
 
 ## Verification
 no-fail-run: unit FAIL -> PASS verified under ASan+UBSan compiling production `mods/coop/species_line.cpp` (`tests/species_tests.cpp`); live Wine lab (`species_line`) queued for integration pass.
@@ -65,3 +68,4 @@ switch: none (campaign-bound species_line store authority and kStored acceptance
 ## History
 - 2026-12-29: Opened during the campaign review of main at c4c41e0d.
 - 2026-12-30: Fixed in fb8c26e3 on fix/l4b-world; verified pre-fix FAIL (6 failed) -> post-fix PASS in `tests/species_tests.cpp` (ASan+UBSan) and Windows cross-build.
+- 2026-12-30: Full nightly suite caught hot-join and Tribe->Civ `kMenu` reload deadlock caused by wiping guest `g_stored_seen` on guest `kWorldChange` (`civ_own_species_hostmode`, `campaign_tc2`, `campaign_tribe_latecut`); fixed by preserving host-authoritative `kStored` across guest `kMenu`/world loads while still guarding Space-deferred `g_stored_creature` via `g_stored_creature_world`.

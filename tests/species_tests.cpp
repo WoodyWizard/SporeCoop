@@ -864,8 +864,8 @@ static void reset_harness()
     g_own_bundles.clear();
     g_stored_seen = false;
     g_own_local_edit_before_stored = false;
-    g_own_world = 0;
     g_stored_creature = 0;
+    g_stored_creature_world = 0;
     g_own_sent.clear();
     g_own_sent_any = false;
     g_own_bundles_sent.clear();
@@ -1045,18 +1045,79 @@ static void test_bug2203_campaign_switch_species_line()
     store_save(store::g_mem, 41);
     CHECK(read_store_design(store::g_mem, saved_d) && saved_d == 202);
 
-    // 3b. Control: Guest planet switch A -> B via kWorldChange clears A's stale g_own before B's kStored arrives,
-    // and store_adopt clears old confirmed row so adopted stored line can be re-offered cleanly.
-    g_host_role = false;
-    modes::g_world_name = "alpha.spo";
-    deliver_row(kStored, 0, 1, encode(rowA));
-    CHECK(g_own.designs.count(99) && g_own.designs.at(99).own == 101 && own_ready());
-    modes::g_world_name = "beta.spo";
-    lifecycle::Ctx wc;
-    wc.event = lifecycle::kWorldChange;
-    lifecycle::fire(wc, true);
-    CHECK(g_own.designs.empty() && !own_ready());
+    // 3b. Regression (hot-join / menu reload / stage transition / A->B kStored arrival before world load):
+    // Guest kWorldChange through kMenu or planet load MUST NOT clear g_stored_seen or host-authoritative kStored;
+    // otherwise host keeps pid in g_offered and guest own_tick/civedit stay permanently deadlocked.
+    {
+        lifecycle::Ctx wc;
+        wc.event = lifecycle::kWorldChange;
+
+        // (i) Hot-join: guest connects while in another world, gets empty kStored, then goes old_world -> kMenu -> host_world.
+        reset_harness();
+        g_host_role = false;
+        species_line_harness::game::g_mode = modes::kCiv;
+        modes::g_world_name = "other.spo";
+        deliver_row(kStored, 0, 1, {});
+        CHECK(own_ready());
+        species_line_harness::game::g_mode = modes::kMenu;
+        modes::g_world_name = "SaveGame";
+        lifecycle::fire(wc, true);
+        CHECK(own_ready());
+        species_line_harness::game::g_mode = modes::kCiv;
+        modes::g_world_name = "tavael.spo";
+        lifecycle::fire(wc, true);
+        CHECK(own_ready());
+        CHECK(set_civ_outfit({606, 1, 1}));
+        g_sent_rows.clear();
+        g_sent_bundles.clear();
+        own_tick(200.0);
+        CHECK(g_sent_rows.size() == 1);
+        Row pub_hot;
+        CHECK(!g_sent_rows.empty() && decode(g_sent_rows.back().bytes, pub_hot) && pub_hot.civ.own == 606);
+
+        // (ii) Same-campaign stage transition (Tribe -> kMenu -> Civ): own_ready stays true and new Civ designs publish.
+        species_line_harness::game::g_mode = modes::kTribe;
+        modes::g_world_name = "zorispe.spo";
+        lifecycle::fire(wc, true);
+        species_line_harness::game::g_mode = modes::kMenu;
+        modes::g_world_name = "SaveGame";
+        lifecycle::fire(wc, true);
+        species_line_harness::game::g_mode = modes::kCiv;
+        modes::g_world_name = "zorispe.spo";
+        lifecycle::fire(wc, true);
+        CHECK(own_ready());
+        CHECK(set_design(99, {707, 1, 1}));
+        g_sent_rows.clear();
+        own_tick(205.0);
+        CHECK(g_sent_rows.size() == 1);
+        Row pub_civ;
+        CHECK(!g_sent_rows.empty() && decode(g_sent_rows.back().bytes, pub_civ) && pub_civ.designs.count(99) &&
+              pub_civ.designs.at(99).own == 707);
+
+        // (iii) Host campaign switch A -> B where kStored(B) arrives while guest is still in A, then guest loads B via kMenu.
+        modes::g_world_name = "alpha.spo";
+        deliver_row(kStored, 0, 1, encode(rowB));
+        CHECK(own_ready() && g_own.designs.count(99) && g_own.designs.at(99).own == 202);
+        species_line_harness::game::g_mode = modes::kMenu;
+        modes::g_world_name = "SaveGame";
+        lifecycle::fire(wc, true);
+        species_line_harness::game::g_mode = modes::kCiv;
+        modes::g_world_name = "beta.spo";
+        lifecycle::fire(wc, true);
+        CHECK(own_ready() && g_own.designs.count(99) && g_own.designs.at(99).own == 202);
+        g_sent_rows.clear();
+        g_sent_bundles.clear();
+        own_tick(210.0); // packs 202
+        own_tick(211.0); // sends 202
+        CHECK(g_sent_bundles.size() == 1 && g_sent_rows.size() == 1);
+        Row pub_sw;
+        CHECK(!g_sent_rows.empty() && decode(g_sent_rows.back().bytes, pub_sw) && pub_sw.designs.count(99) &&
+              pub_sw.designs.at(99).own == 202);
+    }
+    // Control: store_adopt clears old confirmed row so adopted stored line can be re-offered cleanly.
+    reset_harness();
     g_host_role = true;
+    host_tick();
     deliver_row(kRow, 1, 1, encode(rowB));
     CHECK(g_rows.count(1) == 1);
     store_adopt("s:0000000000000099", kGuestKey);

@@ -66,8 +66,8 @@ static Row g_own;                                       // by the keys of this g
 static std::map<uint32_t, std::vector<uint8_t>> g_own_bundles; // shared -> our bundle
 static bool g_stored_seen = false;                      // the host answered kStored in this session
 static bool g_own_local_edit_before_stored = false;     // BUG-2203: explicit local set_* before first kStored of campaign
-static uint32_t g_own_world = 0;                        // BUG-2203: planet save CRC of the campaign g_own belongs to
 static uint32_t g_stored_creature = 0;                  // BUG-1848: pending host-stored creature to restore once planet loads
+static uint32_t g_stored_creature_world = 0;            // BUG-2204: host Space planet CRC that owns a deferred g_stored_creature
 static std::vector<uint8_t> g_own_sent;                 // the row last sent
 static bool g_own_sent_any = false;
 static std::set<uint32_t> g_own_bundles_sent;           // shared keys sent to the host in this session
@@ -515,8 +515,6 @@ static void note_local_own_edit()
 {
     if (!g_stored_seen)
         g_own_local_edit_before_stored = true;
-    if (uint32_t cur_w = guest_planet_world(); cur_w != 0 && g_own_world == 0)
-        g_own_world = cur_w;
 }
 
 static bool may_set()
@@ -790,6 +788,7 @@ static void own_tick(double now)
         if (in_host_planet_stage()) {
             creations::restore_world_creature(g_stored_creature);
             g_stored_creature = 0;
+            g_stored_creature_world = 0;
         } else if (game::mode_id() != modes::kSpace) {
             return; // BUG-1848 / BUG-1867: wait until Host's planet loads before restoring stored creature and sending g_own
         }
@@ -855,21 +854,6 @@ static void retire_host_campaign_rows()
     g_res_next = 0;
 }
 
-static void retire_guest_campaign_own()
-{
-    g_own = Row{};
-    g_own_bundles.clear();
-    g_own_bundles_sent.clear();
-    g_own_sent.clear();
-    g_own_sent_any = false;
-    g_stored_seen = false;
-    g_stored_creature = 0;
-    g_own_local_edit_before_stored = false;
-    g_own_next = 0;
-    g_own_world = 0;
-    publish_own_line();
-}
-
 // the host: a row changed: into the store (its memory; the file is written after the game's next save)
 static void sync_store_serial()
 {
@@ -923,25 +907,22 @@ static void sync_store_serial()
 
 static void on_world_change(const lifecycle::Ctx&)
 {
+    // Host-authoritative campaign retirement: only the host clears g_offered and sends a fresh kStored on
+    // campaign switches. Guests routinely traverse kMenu and local planet loads (hot-join, stage transitions,
+    // evolution reloads, or loading campaign B after kStored(B) already arrived) while host keeps pid in
+    // g_offered, so guest kWorldChange must preserve g_stored_seen and the last host kStored row.
     if (is_host()) {
         sync_store_serial();
         return;
     }
-    if (!is_guest())
+    if (!is_guest() || !g_stored_creature || !g_stored_creature_world)
         return;
-    const uint32_t m = game::mode_id();
-    if (m == modes::kMenu) {
-        retire_guest_campaign_own();
-        return;
-    }
+    // BUG-2204: if a deferred Space stored creature belonged to planet alpha.spo, never restore it onto beta.spo.
     const uint32_t cur_w = guest_planet_world();
-    if (cur_w != 0 && g_own_world != 0 && cur_w != g_own_world) {
-        retire_guest_campaign_own();
-        g_own_world = cur_w;
-        return;
+    if (cur_w != 0 && cur_w != g_stored_creature_world) {
+        g_stored_creature = 0;
+        g_stored_creature_world = 0;
     }
-    if (cur_w != 0 && g_own_world == 0 && g_stored_seen)
-        g_own_world = cur_w;
 }
 LIFECYCLE_HOOK("species.world_change", lifecycle::kWorldChange, 0, on_world_change, false);
 
@@ -1208,19 +1189,23 @@ static void take_row(uint8_t kind, uint8_t from, net::Reader& r)
         g_stored_seen = true;
         g_own_local_edit_before_stored = false;
         g_own_next = 0;
-        if (uint32_t cur_w = guest_planet_world(); cur_w != 0)
-            g_own_world = cur_w;
         // BUG-1848 / BUG-1867: restore host-stored creature species ONLY when Guest is actually in Host's world
         // (never overwriting Guest's own Planet B on hot-join), and clear stale deferred creature when n == 0 or creature == 0.
         if (n && row.creature != 0) {
             if (in_host_planet_stage()) {
                 creations::restore_world_creature(row.creature);
                 g_stored_creature = 0;
+                g_stored_creature_world = 0;
             } else {
                 g_stored_creature = row.creature;
+                g_stored_creature_world =
+                    (game::mode_id() == modes::kSpace && !own_world::elsewhere() && !own_world::host_left())
+                        ? guest_planet_world()
+                        : 0u;
             }
         } else {
             g_stored_creature = 0;
+            g_stored_creature_world = 0;
         }
         if (!keep_pre_stored_edit) {
             // BUG-2203: the host's kStored offer is authoritative for the active campaign; replace any
@@ -1354,8 +1339,8 @@ static void session_reset()
     g_own_bundles.clear();
     g_stored_seen = false;
     g_own_local_edit_before_stored = false;
-    g_own_world = 0;
     g_stored_creature = 0;
+    g_stored_creature_world = 0;
     g_own_sent.clear();
     g_own_sent_any = false;
     g_own_bundles_sent.clear();
