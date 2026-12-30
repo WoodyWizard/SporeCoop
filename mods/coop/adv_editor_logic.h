@@ -1255,6 +1255,19 @@ struct DeletedActSnapshot {
     std::vector<uint8_t> resource_blob;
 };
 
+// Maps a post-delete marker's compacted pre-undo act back across `deleted_act_index` exactly once
+// when Undoing OP_DELETE_ACT restores the deleted act slot (BUG-2149).
+inline uint8_t map_act_across_restored_delete(uint8_t pre_undo_act, uint8_t deleted_act_index,
+                                              uint8_t restored_num_acts)
+{
+    if (restored_num_acts == 0)
+        return 0;
+    uint8_t mapped = (pre_undo_act >= deleted_act_index && pre_undo_act + 1 < restored_num_acts)
+                         ? (uint8_t)(pre_undo_act + 1)
+                         : pre_undo_act;
+    return std::min<uint8_t>(mapped, (uint8_t)(restored_num_acts - 1));
+}
+
 struct GestureEntry {
     wire::adv_editor::OpData forward;
     wire::adv_editor::OpData inverse;
@@ -1846,6 +1859,13 @@ struct HostEditor {
                 return false;
             }
         }
+        const bool restoring_deleted_act = is_undo && g.forward.kind == OP_DELETE_ACT && g.deleted_act.valid;
+        std::vector<std::pair<uint32_t, uint8_t>> pre_undo_acts;
+        if (restoring_deleted_act) {
+            pre_undo_acts.reserve(state.markers.size());
+            for (const auto& [uid, m] : state.markers)
+                pre_undo_acts.push_back({uid, m.act});
+        }
         if (!apply_concrete_op(state, target, &target_extra)) {
             out_reject.reason = REJECT_INVALID;
             return false;
@@ -1854,9 +1874,15 @@ struct HostEditor {
             act_layout = is_undo ? g.layout_before : g.layout_after;
         if (out_applied_extra)
             *out_applied_extra = target_extra;
-        if (is_undo && g.forward.kind == OP_DELETE_ACT && g.deleted_act.valid) {
+        if (restoring_deleted_act) {
             if (state.num_acts > 0) {
                 state.current_act = std::min<uint8_t>(g.deleted_act.prev_current_act, (uint8_t)(state.num_acts - 1));
+                for (const auto& [uid, pre_act] : pre_undo_acts) {
+                    auto mit = state.markers.find(uid);
+                    if (mit != state.markers.end())
+                        mit->second.act =
+                            map_act_across_restored_delete(pre_act, g.deleted_act.act_index, state.num_acts);
+                }
                 for (const auto& [uid, orig_act] : g.deleted_act.marker_acts) {
                     auto mit = state.markers.find(uid);
                     if (mit != state.markers.end() && orig_act < state.num_acts)

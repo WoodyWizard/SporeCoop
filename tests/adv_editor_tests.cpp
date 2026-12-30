@@ -2464,8 +2464,146 @@ static void test_marker_history_layout_and_reload()
     CHECK(!host.apply_op(1, 4, undo, 4, a, r) && r.reason == REJECT_INVALID);
 }
 
+static void test_bug2149_undo_delete_act_maps_new_markers()
+{
+    const std::vector<uint8_t> pre_blob = {0x53, 0x43, 0x45, 0x4E, 0x10, 0x20, 0x30};
+
+    auto verify_case = [&](uint32_t sid, uint8_t num_acts, uint8_t del_idx, uint8_t start_cur_act,
+                           const std::vector<uint8_t>& existing_acts,
+                           const std::vector<std::pair<uint8_t, uint8_t>>& new_compacted_to_expected,
+                           bool delete_one_existing = false, bool check_redo_undo_cycle = false) {
+        HostEditor host;
+        GuestEditor guest;
+        guest.my_id = 1u;
+        std::vector<MarkerRec> init;
+        init.reserve(existing_acts.size());
+        for (size_t i = 0; i < existing_acts.size(); i++) {
+            MarkerRec m = mk_marker((uint32_t)(i + 1), 5, (float)i, 0.f, 0.f);
+            m.act = existing_acts[i];
+            init.push_back(m);
+        }
+        host.start_session(mk_key(sid), sid, num_acts, start_cur_act, mk_key(0xAAu), init, 0u);
+        for (const auto& chunk : host.build_snapshot_chunks())
+            guest.on_snapshot_chunk(chunk);
+        CHECK(guest.synced && guest.state.num_acts == num_acts && guest.state.markers.size() == existing_acts.size());
+
+        OpApplied a;
+        OpReject r;
+        std::vector<OpApplied> ready;
+        uint32_t cid = 1u;
+
+        OpData del;
+        del.kind = OP_DELETE_ACT;
+        del.act = del_idx;
+        CHECK(host.apply_op(0u, cid++, del, 1.0, a, r, &pre_blob));
+        guest.on_op_applied(a, ready);
+        CHECK(ready.size() == 1 && host.state.num_acts == (uint8_t)(num_acts - 1));
+
+        // Optionally delete the last pre-existing marker after act deletion to ensure Undo never resurrects it.
+        const uint32_t deleted_existing_uid =
+            (delete_one_existing && !existing_acts.empty()) ? (uint32_t)existing_acts.size() : 0u;
+        if (deleted_existing_uid != 0u) {
+            OpData del_m;
+            del_m.kind = OP_DELETE_MARKER;
+            del_m.uid = deleted_existing_uid;
+            CHECK(host.apply_op(1u, cid++, del_m, 1.5, a, r));
+            guest.on_op_applied(a, ready);
+            CHECK(ready.size() == 1 && !host.state.markers.count(deleted_existing_uid));
+        }
+
+        // Follower places new markers on surviving compacted acts.
+        std::vector<std::pair<uint32_t, uint8_t>> created_expected;
+        for (size_t i = 0; i < new_compacted_to_expected.size(); i++) {
+            OpData cr = mk_create(5, 10.f + (float)i, 1.f, 0.f);
+            cr.act = new_compacted_to_expected[i].first;
+            CHECK(host.apply_op(1u, cid++, cr, 2.0 + 0.1 * (double)i, a, r));
+            guest.on_op_applied(a, ready);
+            CHECK(ready.size() == 1);
+            CHECK(host.state.markers.at(a.op.uid).act == new_compacted_to_expected[i].first);
+            created_expected.push_back({a.op.uid, new_compacted_to_expected[i].second});
+        }
+
+        auto run_undo_and_verify = [&](double t) {
+            OpData undo;
+            undo.kind = OP_UNDO;
+            std::vector<uint8_t> restored;
+            CHECK(host.can_restore_act(sid, host.state.rev));
+            CHECK(host.apply_op(0u, cid++, undo, t, a, r, nullptr, &restored));
+            CHECK(restored == pre_blob);
+            CHECK(host.state.num_acts == num_acts && host.state.current_act == start_cur_act);
+            // Guest first receives K_OP_APPLIED, then host bumps rev on resource reload and publishes snapshot chunks.
+            guest.on_op_applied(a, ready);
+            CHECK(ready.size() == 1);
+
+            host.bump_rev_snapshot_only(false);
+            auto chunks = host.build_snapshot_chunks();
+            CHECK(!chunks.empty());
+            std::map<uint32_t, uint8_t> chunk_acts;
+            bool snap_done = false;
+            for (const auto& ch : chunks) {
+                for (const auto& rec : ch.markers)
+                    chunk_acts[rec.uid] = rec.act;
+                snap_done = guest.on_snapshot_chunk(ch);
+            }
+            CHECK(snap_done && guest.state.rev == host.state.rev);
+            CHECK(guest.state.num_acts == num_acts && guest.state.current_act == start_cur_act);
+            CHECK(chunk_acts.size() == host.state.markers.size());
+            CHECK(guest.state.markers.size() == host.state.markers.size());
+
+            for (size_t i = 0; i < existing_acts.size(); i++) {
+                uint32_t uid = (uint32_t)(i + 1);
+                if (uid == deleted_existing_uid) {
+                    CHECK(!host.state.markers.count(uid));
+                    CHECK(!chunk_acts.count(uid));
+                    CHECK(!guest.state.markers.count(uid));
+                    continue;
+                }
+                CHECK(host.state.markers.at(uid).act == existing_acts[i]);
+                CHECK(chunk_acts.at(uid) == existing_acts[i]);
+                CHECK(guest.state.markers.at(uid).act == existing_acts[i]);
+            }
+            for (const auto& [uid, exp_act] : created_expected) {
+                CHECK(host.state.markers.at(uid).act == exp_act);
+                CHECK(chunk_acts.at(uid) == exp_act);
+                CHECK(guest.state.markers.at(uid).act == exp_act);
+            }
+        };
+
+        run_undo_and_verify(3.0);
+
+        if (check_redo_undo_cycle) {
+            OpData redo;
+            redo.kind = OP_REDO;
+            CHECK(host.apply_op(0u, cid++, redo, 4.0, a, r));
+            guest.on_op_applied(a, ready);
+            CHECK(ready.size() == 1 && host.state.num_acts == (uint8_t)(num_acts - 1));
+            for (size_t i = 0; i < created_expected.size(); i++) {
+                uint32_t uid = created_expected[i].first;
+                CHECK(host.state.markers.at(uid).act == new_compacted_to_expected[i].first);
+            }
+            run_undo_and_verify(5.0);
+        }
+    };
+
+    // Regression: 3-act draft, delete first act (0), follower creates markers on compacted acts 0 (orig 1) and 1 (orig 2).
+    verify_case(214901u, 3, 0, 1, {0, 1, 2}, {{0, 1}, {1, 2}}, false, true);
+    // Regression boundary: 2-act draft, delete first act (0), follower creates marker on compacted act 0 (orig 1).
+    verify_case(214902u, 2, 0, 1, {0, 1}, {{0, 1}}, false, true);
+    // Adjacent controls: middle act deletion on 3-act and 4-act drafts (must map once, never double-shift).
+    verify_case(214903u, 3, 1, 2, {0, 1, 2}, {{0, 0}, {1, 2}}, false, true);
+    verify_case(214904u, 4, 1, 2, {0, 1, 2, 3}, {{0, 0}, {1, 2}, {2, 3}}, true, true);
+    // Adjacent control: last act deletion on 3-act draft.
+    verify_case(214905u, 3, 2, 1, {0, 1, 2}, {{0, 0}, {1, 1}}, false, true);
+    // Multi-chunk snapshot (> kMaxMarkersPerChunk = 16) after deleting first act (0).
+    std::vector<uint8_t> many_existing(18, 1);
+    many_existing[0] = 0;
+    many_existing[17] = 2;
+    verify_case(214906u, 3, 0, 1, many_existing, {{0, 1}, {0, 1}, {1, 2}}, false, false);
+}
+
 int main()
 {
+    test_bug2149_undo_delete_act_maps_new_markers();
     test_marker_history_layout_and_reload();
     test_act_resource_undo();
     test_act_restore_after_marker_and_goal_undo();
