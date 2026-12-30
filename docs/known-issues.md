@@ -996,3 +996,10 @@ See [BUG-2219](tickets/BUG-2219-repeated-outside-frame-wakeups-bypass-the-frame.
 Queue an F9 action with captured state, release the original row and drop the pending callback during
 reload. The queue empties but the captured state stays allocated.
 See [BUG-2221](tickets/BUG-2221-dropping-queued-mod-callbacks-at-unload-leaves-o.md) for evidence and controls.
+
+## A frame-only test task blocks unrelated main-thread work in game-loop frame mode (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2225"></a>
+
+In a queue fixture enter loop frames, queue a frame-only counter followed by a normal counter and pump
+for 60 frames. Neither runs until a Present frame.
+See [BUG-2225](tickets/BUG-2225-a-frame-only-test-task-blocks-unrelated-main-thr.md) for evidence and controls.

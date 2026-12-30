@@ -2204,3 +2204,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2233](BUG-2233-creature-rivals-can-silently-omit-a-live-guest-at.md) | open | bug | Creature | 2026-12-29 |  | Creature Rivals can silently omit a live guest at the world record limits |
 | [BUG-2219](BUG-2219-repeated-outside-frame-wakeups-bypass-the-frame.md) | open | bug | All | 2026-12-29 |  | Repeated outside-frame wakeups bypass the frame budget even without task requeueing |
 | [BUG-2221](BUG-2221-dropping-queued-mod-callbacks-at-unload-leaves-o.md) | open | bug | All | 2026-12-29 |  | Dropping queued mod callbacks at unload leaves owned co-op actions unreleased |
+| [BUG-2225](BUG-2225-a-frame-only-test-task-blocks-unrelated-main-thr.md) | open | tooling | Tools | 2026-12-29 |  | A frame-only test task blocks unrelated main-thread work in game-loop frame mode |
