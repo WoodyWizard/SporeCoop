@@ -843,3 +843,9 @@ See [BUG-2210](tickets/BUG-2210-pending-pack-rebinds-can-apply-guest-stance-chan
 Reach a Civ majority and reload during wrap-up with one unranked player. The normal 20-second timer can restart
 at 300 seconds.
 See [BUG-2211](tickets/BUG-2211-reloading-a-decided-civ-rivals-majority-restores.md) for evidence and controls.
+## A delayed Give can target the new occupant of a slot (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2212"></a>
+
+Defer the F9 Give button, replace the displayed partner in the same player slot and run the
+action. The sender spends charges on the replacement. See
+[BUG-2212](tickets/BUG-2212-a-deferred-space-give-action-can-send-tool-charg.md) for the slot controls.
