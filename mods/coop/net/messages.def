@@ -109,6 +109,9 @@ WIRE_FILES(creature, "wire/dna.h dna_own.h dna_ledger.h")
 STAGE_USE(creature, STAGE_CELL | STAGE_TRIBE | STAGE_CIV | STAGE_SPACE)
 #endif
 FAMILY(npc,       4, 1, 3, STAGE_CREATURE | STAGE_TRIBE | STAGE_CIV, "mirrored creature and world state", "wire/rivals_faction.h fields_wire.h")
+#ifdef WIRE_FILES
+WIRE_FILES(npc, "wsync.h")
+#endif
 // Cross-stage gameplay usage outside the FAMILY() line (BUG-2224): MSG_WSTATE (Cell spending rows, Space
 // planet/tod/civ_design rows), MSG_RIVALS_FACTION (Cell and Space), and MSG_WOBJ (Space). Menus stay exempt.
 #ifdef STAGE_USE

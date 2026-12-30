@@ -47,6 +47,9 @@
 #include "recent_servers.h"
 #include "slotfs.h"
 #include "world_resume.h"
+#define WSYNC_PORTABLE_ONLY
+#include "wsync.h"
+#undef WSYNC_PORTABLE_ONLY
 
 using namespace net;
 
@@ -9535,6 +9538,260 @@ static void test_bug2161_world_drain_prefix_boundary()
     }
 }
 
+// BUG-2230: per-world, per-row freshness for MSG_WSTATE over real net::Connection transport:
+// in-order, reversed, duplicate, separate batches, merged herd_evo, rollover, rebind, and older peer.
+static void test_bug2230_wsync_row_ordering_and_rebind()
+{
+    printf("WSTATE per-world per-row freshness over net::Connection (BUG-2230)\n");
+    constexpr uint32_t kCell = 0x1654C00u;
+    constexpr uint32_t kCreature = 0x1654C01u;
+
+    auto make_scalar = [](uint32_t v0, uint32_t key = 0) {
+        wsync::Table t;
+        wsync::Entry e;
+        e.key = key;
+        e.v[0] = v0;
+        t.push_back(e);
+        return t;
+    };
+
+    auto encode_datagrams = [](Connection& tx, uint32_t now_ms, uint32_t mode,
+                               const std::vector<wsync::HostSnapshotRow>& rows, wsync::HostSeq& seq) {
+        auto batches = wsync::build_batches(mode, rows, seq);
+        std::vector<std::vector<uint8_t>> pkts;
+        for (const auto& b : batches) {
+            Writer w;
+            b.pkt.write(w);
+            CHECK(w.size() <= wsync::kMaxUnrelWstateBytes);
+            tx.send_unreliable(MSG_WSTATE, w);
+            std::vector<uint8_t> dgram;
+            CHECK(tx.build_packet(now_ms, dgram));
+            pkts.push_back(std::move(dgram));
+        }
+        return pkts;
+    };
+
+    // 1. Send 10 then 20: deliver in order, reversed, and duplicate; next application is 20 before refresh.
+    for (bool reverse : {false, true}) {
+        Connection a, b;
+        wsync::HostSeq hseq;
+        wsync::GuestRowState guest;
+        wsync::Table t10 = make_scalar(10), t20 = make_scalar(20);
+        auto p10 = encode_datagrams(a, 1000, kCell, {{6, 2, 0, &t10}}, hseq);
+        auto p20 = encode_datagrams(a, 1300, kCell, {{6, 2, 0, &t20}}, hseq);
+        CHECK(p10.size() == 1 && p20.size() == 1);
+
+        int applied_cb = 0;
+        auto deliver = [&](const std::vector<uint8_t>& pkt, uint32_t now_ms) {
+            CHECK(b.on_packet(pkt.data(), pkt.size(), now_ms, [&](uint8_t type, Reader& r) {
+                CHECK(type == MSG_WSTATE);
+                wsync::Packet dec;
+                CHECK(dec.read(r));
+                for (auto& pr : dec.rows) {
+                    if (pr.id == 6 && pr.nv == 2) {
+                        if (wsync::accept_replace_row(guest, dec.mode, now_ms / 1000.0, std::move(pr.entries),
+                                                      dec.has_rev, dec.world_gen, dec.rev)) {
+                            applied_cb++;
+                        }
+                    }
+                }
+            }));
+        };
+
+        if (reverse) {
+            deliver(p20[0], 1400);
+            deliver(p10[0], 1500);
+        } else {
+            deliver(p10[0], 1400);
+            deliver(p20[0], 1500);
+        }
+        CHECK(!guest.want.empty() && guest.want[0].v[0] == 20u);
+        CHECK(applied_cb == (reverse ? 1 : 2));
+
+        // Duplicate delivery of 20 (same rev) and stale 10 must not regress or re-accept.
+        const int cb_before_dup = applied_cb;
+        Connection b_dup;
+        // Deliver identical packet payload directly through Packet::read to test duplicate rev regardless of Connection dup filter.
+        {
+            wsync::HostSeq dup_seq = hseq;
+            (void)dup_seq;
+            Writer w20;
+            wsync::Packet dup_pkt;
+            dup_pkt.mode = kCell;
+            dup_pkt.rows.push_back({6, 2, t20});
+            dup_pkt.has_rev = true;
+            dup_pkt.world_gen = guest.world_gen;
+            dup_pkt.rev = guest.rev;
+            dup_pkt.write(w20);
+            Reader r20(w20.data.data(), w20.size());
+            wsync::Packet dec;
+            CHECK(dec.read(r20));
+            CHECK(!wsync::accept_replace_row(guest, dec.mode, 1.6, std::move(dec.rows[0].entries),
+                                             dec.has_rev, dec.world_gen, dec.rev));
+        }
+        CHECK(guest.want[0].v[0] == 20u && applied_cb == cb_before_dup);
+
+        // Periodic refresh (new host rev, same value 20) refreshes g.t and keeps 20.
+        auto pref = encode_datagrams(a, 2600, kCell, {{6, 2, 0, &t20}}, hseq);
+        deliver(pref[0], 2700);
+        CHECK(guest.want[0].v[0] == 20u && guest.t >= 2.69);
+    }
+
+    // 2. Separate batches: disjoint rows across split packets are retained even when batches reorder.
+    {
+        Connection a, b;
+        wsync::HostSeq hseq;
+        wsync::GuestRowState rowA, rowB;
+        auto make_big_row = [](uint32_t tag) {
+            wsync::Table t;
+            for (uint32_t i = 0; i < 30; i++) {
+                wsync::Entry e;
+                e.key = i + 1;
+                e.v[0] = tag;
+                t.push_back(e);
+            }
+            return t;
+        };
+        wsync::Table a10 = make_big_row(10), b100 = make_big_row(100);
+        wsync::Table a20 = make_big_row(20), b200 = make_big_row(200);
+        // Each row is 3 + 30 * 28 = 843 bytes, so 2 rows MUST split into 2 datagrams (> 1150 bytes).
+        auto tick1 = encode_datagrams(a, 1000, kCell, {{4, 6, 0, &a10}, {7, 6, 1, &b100}}, hseq);
+        auto tick2 = encode_datagrams(a, 1300, kCell, {{4, 6, 0, &a20}, {7, 6, 1, &b200}}, hseq);
+        CHECK(tick1.size() == 2 && tick2.size() == 2);
+
+        auto deliver = [&](const std::vector<uint8_t>& pkt, uint32_t now_ms) {
+            CHECK(b.on_packet(pkt.data(), pkt.size(), now_ms, [&](uint8_t, Reader& r) {
+                wsync::Packet dec;
+                CHECK(dec.read(r));
+                for (auto& pr : dec.rows) {
+                    if (pr.id == 4)
+                        wsync::accept_replace_row(rowA, dec.mode, now_ms / 1000.0, std::move(pr.entries),
+                                                  dec.has_rev, dec.world_gen, dec.rev);
+                    else if (pr.id == 7)
+                        wsync::accept_replace_row(rowB, dec.mode, now_ms / 1000.0, std::move(pr.entries),
+                                                  dec.has_rev, dec.world_gen, dec.rev);
+                }
+            }));
+        };
+        // Deliver tick 2 batch 2 (Row B = 200) FIRST, then tick 1 batch 1 (Row A = 10):
+        // disjoint Row A must still be accepted!
+        deliver(tick2[1], 1400);
+        deliver(tick1[0], 1500);
+        CHECK(!rowB.want.empty() && rowB.want[0].v[0] == 200u);
+        CHECK(!rowA.want.empty() && rowA.want[0].v[0] == 10u);
+
+        // Now deliver tick 2 batch 1 (Row A = 20) and stale tick 1 batch 2 (Row B = 100):
+        // Row A advances to 20, stale Row B = 100 is rejected!
+        deliver(tick2[0], 1600);
+        deliver(tick1[1], 1700);
+        CHECK(rowA.want[0].v[0] == 20u && rowB.want[0].v[0] == 200u);
+    }
+
+    // 3. Merged herd_evo row: reordered packet keeps newer state for overlapping nests while accepting disjoint nests.
+    {
+        Connection a, b;
+        wsync::HostSeq hseq;
+        wsync::GuestRowState herd;
+        auto make_nest = [](uint32_t sp, uint32_t x, uint32_t gen) {
+            wsync::Entry e;
+            e.key = sp;
+            e.v[0] = x; e.v[1] = 0; e.v[2] = 0;
+            e.v[3] = gen;
+            return e;
+        };
+        wsync::Table h1 = {make_nest(101, 10, 1), make_nest(201, 20, 0)};
+        wsync::Table h2 = {make_nest(102, 10, 2), make_nest(301, 30, 0)};
+        auto p1 = encode_datagrams(a, 1000, kCreature, {{wsync::kRowHerdEvo, 6, 0, &h1}}, hseq);
+        auto p2 = encode_datagrams(a, 1300, kCreature, {{wsync::kRowHerdEvo, 6, 0, &h2}}, hseq);
+
+        auto deliver = [&](const std::vector<uint8_t>& pkt, uint32_t now_ms) {
+            CHECK(b.on_packet(pkt.data(), pkt.size(), now_ms, [&](uint8_t, Reader& r) {
+                wsync::Packet dec;
+                CHECK(dec.read(r));
+                for (auto& pr : dec.rows)
+                    if (pr.id == wsync::kRowHerdEvo)
+                        wsync::accept_merged_herd_evo(herd, dec.mode, now_ms / 1000.0, std::move(pr.entries),
+                                                      dec.has_rev, dec.world_gen, dec.rev);
+            }));
+        };
+        // Reversed: p2 first, then p1.
+        deliver(p2[0], 1400);
+        deliver(p1[0], 1500);
+        CHECK(herd.want.size() == 3);
+        auto find_nest = [&](uint32_t x) -> const wsync::Entry* {
+            for (const auto& e : herd.want)
+                if (e.v[0] == x)
+                    return &e;
+            return nullptr;
+        };
+        const auto* n10 = find_nest(10);
+        const auto* n20 = find_nest(20);
+        const auto* n30 = find_nest(30);
+        CHECK(n10 && n10->key == 102 && n10->v[3] == 2u); // newer nest 10 NOT rolled back to gen 1!
+        CHECK(n20 && n20->key == 201 && n20->v[3] == 0u); // disjoint nest 20 accepted from earlier window!
+        CHECK(n30 && n30->key == 301 && n30->v[3] == 0u);
+    }
+
+    // 4. Rollover (uint32_t rev and world_gen wrap) + host rebind + guest rebind + older (legacy) peer.
+    {
+        wsync::HostSeq hseq;
+        hseq.world_gen = 0xFFFFFFFFu;
+        hseq.rev = 0xFFFFFFFDu;
+        wsync::GuestRowState guest;
+        Connection a, b;
+
+        wsync::Table t1 = make_scalar(1), t2 = make_scalar(2), t3 = make_scalar(3), t4 = make_scalar(4);
+        auto p_fe = encode_datagrams(a, 1000, kCell, {{6, 2, 0, &t1}}, hseq); // rev 0xFFFFFFFE
+        auto p_ff = encode_datagrams(a, 1100, kCell, {{6, 2, 0, &t2}}, hseq); // rev 0xFFFFFFFF
+        auto p_00 = encode_datagrams(a, 1200, kCell, {{6, 2, 0, &t3}}, hseq); // rev 0x00000000
+        auto p_01 = encode_datagrams(a, 1300, kCell, {{6, 2, 0, &t4}}, hseq); // rev 0x00000001
+
+        auto deliver = [&](const std::vector<uint8_t>& pkt, uint32_t now_ms) {
+            CHECK(b.on_packet(pkt.data(), pkt.size(), now_ms, [&](uint8_t, Reader& r) {
+                wsync::Packet dec;
+                CHECK(dec.read(r));
+                for (auto& pr : dec.rows)
+                    wsync::accept_replace_row(guest, dec.mode, now_ms / 1000.0, std::move(pr.entries),
+                                              dec.has_rev, dec.world_gen, dec.rev);
+            }));
+        };
+        deliver(p_fe[0], 1050);
+        CHECK(!guest.want.empty() && guest.want[0].v[0] == 1u);
+        deliver(p_00[0], 1250); // wrapped to 0
+        CHECK(guest.want[0].v[0] == 3u);
+        deliver(p_ff[0], 1260); // pre-wrap 0xFFFFFFFF arriving after 0 -> rejected!
+        CHECK(guest.want[0].v[0] == 3u);
+        deliver(p_01[0], 1350);
+        CHECK(guest.want[0].v[0] == 4u);
+
+        // Host rebind: world_gen wraps 0xFFFFFFFF -> 0 and rev resets to 1, while a late old-world packet arrives.
+        wsync::Table old_late = make_scalar(99);
+        auto p_old_late = encode_datagrams(a, 1400, kCell, {{6, 2, 0, &old_late}}, hseq); // wg=0xFFFFFFFF, rev=2
+        hseq.on_world_reset();                                                             // wg=0, rev=0
+        wsync::Table new_world = make_scalar(5);
+        auto p_new_world = encode_datagrams(a, 1500, kCell, {{6, 2, 0, &new_world}}, hseq); // wg=0, rev=1
+        deliver(p_new_world[0], 1550);
+        CHECK(guest.want[0].v[0] == 5u);
+        deliver(p_old_late[0], 1560); // straggler from previous world -> rejected!
+        CHECK(guest.want[0].v[0] == 5u);
+
+        // Guest local rebind + older (legacy 0.8.15) host sending no trailer.
+        guest = wsync::GuestRowState{};
+        Writer legacy_w;
+        legacy_w.u8(0);
+        legacy_w.u32(kCell);
+        legacy_w.u8(1);
+        legacy_w.u8(6); legacy_w.u8(2); legacy_w.u8(1);
+        legacy_w.u32(0); legacy_w.u32(77); legacy_w.u32(0);
+        Reader lr(legacy_w.data.data(), legacy_w.size());
+        wsync::Packet ldec;
+        CHECK(ldec.read(lr) && !ldec.has_rev && ldec.rows.size() == 1);
+        CHECK(wsync::accept_replace_row(guest, ldec.mode, 2.0, std::move(ldec.rows[0].entries),
+                                        ldec.has_rev, ldec.world_gen, ldec.rev));
+        CHECK(!guest.want.empty() && guest.want[0].v[0] == 77u);
+    }
+}
+
 int main(int argc, char** argv)
 {
     if (argc == 2 && std::string(argv[1]) == "--fakepeer-host")
@@ -9754,6 +10011,7 @@ int main(int argc, char** argv)
         {"test_bug2229_compat_warning_scoped_to_connection", test_bug2229_compat_warning_scoped_to_connection},
         {"test_bug2151_delayed_pose_slot_reuse", test_bug2151_delayed_pose_slot_reuse},
         {"test_bug2161_world_drain_prefix_boundary", test_bug2161_world_drain_prefix_boundary},
+        {"test_bug2230_wsync_row_ordering_and_rebind", test_bug2230_wsync_row_ordering_and_rebind},
     };
     for (const auto& name : g_only) {
         if (std::none_of(std::begin(tests), std::end(tests), [&](auto& t) { return name == t.first; })) {

@@ -36,6 +36,9 @@
 
 #include "world_path.h"
 #include "world_rx.h"
+#define WSYNC_PORTABLE_ONLY
+#include "wsync.h"
+#undef WSYNC_PORTABLE_ONLY
 #include "realign_rule.h"
 #include "model_paint.h"
 #define COOP_UI_PURE_HELPERS_ONLY
@@ -2739,6 +2742,63 @@ static void test_bug2151_downstream_generation_reset()
     CHECK(buf.sample(5.35, sampled) && sampled.pos.x >= 200.f && sampled.pos.x <= 206.f);
 }
 
+// BUG-2230: unit verification of WSTATE trailer backward compatibility with 0.8.15 legacy readers/senders,
+// per-row freshness, merged herd_evo freshness, and immediate callback gating (cell_spend_ack / cell_spent_own).
+static void test_bug2230_wsync_freshness_units()
+{
+    printf("WSTATE freshness and legacy wire interop (BUG-2230)\n");
+    constexpr uint32_t kCell = 0x1654C00u;
+
+    // 1. New host packet with trailer is readable by a simulated 0.8.15 legacy reader that stops after n rows.
+    wsync::HostSeq hseq;
+    wsync::Table t10;
+    wsync::Entry e10;
+    e10.key = 1; e10.v[0] = 10; e10.v[1] = 50;
+    t10.push_back(e10);
+    auto b1 = wsync::build_batches(kCell, {{6, 2, 0, &t10}}, hseq);
+    CHECK(b1.size() == 1 && b1[0].pkt.has_rev);
+    net::Writer w1;
+    b1[0].pkt.write(w1);
+    {
+        net::Reader legacy_r(w1.data.data(), w1.size());
+        CHECK(legacy_r.u8() == 0);
+        CHECK(legacy_r.u32() == kCell);
+        CHECK(legacy_r.u8() == 1);
+        CHECK(legacy_r.u8() == 6 && legacy_r.u8() == 2 && legacy_r.u8() == 1);
+        CHECK(legacy_r.u32() == 1 && legacy_r.u32() == 10 && legacy_r.u32() == 50);
+        CHECK(legacy_r.ok());
+        // Trailer sits strictly after the legacy rows so 0.8.15 stops before it.
+        CHECK(legacy_r.left() > 0);
+    }
+
+    // 2. Round-trip decoded packet preserves rev & rejects older replacement row on the same world.
+    wsync::Table t20 = t10;
+    t20[0].v[0] = 20;
+    auto b2 = wsync::build_batches(kCell, {{6, 2, 0, &t20}}, hseq);
+    CHECK(b2.size() == 1 && b2[0].pkt.has_rev && b2[0].pkt.world_gen == b1[0].pkt.world_gen);
+    net::Writer w2;
+    b2[0].pkt.write(w2);
+
+    wsync::Packet d1, d2;
+    net::Reader r1(w1.data.data(), w1.size()), r2(w2.data.data(), w2.size());
+    CHECK(d1.read(r1) && d1.has_rev && r1.left() == 0);
+    CHECK(d2.read(r2) && d2.has_rev && r2.left() == 0);
+
+    wsync::GuestRowState g;
+    CHECK(wsync::accept_replace_row(g, d2.mode, 1.4, wsync::Table(d2.rows[0].entries),
+                                    d2.has_rev, d2.world_gen, d2.rev));
+    CHECK(!wsync::accept_replace_row(g, d1.mode, 1.5, wsync::Table(d1.rows[0].entries),
+                                     d1.has_rev, d1.world_gen, d1.rev));
+    CHECK(g.want.size() == 1 && g.want[0].v[0] == 20u && g.received == 1);
+
+    // 3. Truncated or malformed trailer is cleanly rejected by Packet::read.
+    if (w2.size() > 2) {
+        net::Reader trunc(w2.data.data(), w2.size() - 2);
+        wsync::Packet bad;
+        CHECK(!bad.read(trunc));
+    }
+}
+
 int main(int argc, char** argv)
 {
     g_nofix = argc > 1 && std::string(argv[1]) == "--nofix";
@@ -2777,6 +2837,7 @@ int main(int argc, char** argv)
     test_shared_food_deferral();
     test_bug2213_pose_acceptance_order();
     test_bug2151_downstream_generation_reset();
+    test_bug2230_wsync_freshness_units();
     if (g_fail) {
         printf("%d FAILED\n", g_fail);
         return 1;

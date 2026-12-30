@@ -34,6 +34,9 @@
 #include "wire/creature_social.h"
 #include "wire/tribe_anim.h"
 #include "wire/tribe_cmd.h"
+#define WSYNC_PORTABLE_ONLY
+#include "wsync.h"
+#undef WSYNC_PORTABLE_ONLY
 
 static int g_fail = 0;
 static int g_golden = 0;
@@ -1948,6 +1951,43 @@ static void test_civ()
     }
 }
 
+static void test_wsync_wire()
+{
+    // Legacy 0.8.15 WSTATE payload without trailer (exact legacy byte sequence).
+    wsync::Entry e;
+    e.key = 1u;
+    e.v[0] = 20u;
+    e.v[1] = 100u;
+    wsync::Packet leg;
+    leg.kind = 0;
+    leg.mode = 0x1654C00u;
+    leg.rows.push_back({6u, 2u, {e}});
+    net::Writer lleg;
+    lleg.u8(0);
+    lleg.u32(0x1654C00u);
+    lleg.u8(1);
+    lleg.u8(6); lleg.u8(2); lleg.u8(1);
+    lleg.u32(1u); lleg.u32(20u); lleg.u32(100u);
+    golden("wsync WSTATE legacy", leg,
+           "00 004c6501 01 06 02 01 01000000 14000000 64000000", &lleg);
+
+    // Revisioned WSTATE payload with backward-compatible trailing (world_gen, rev) trailer (BUG-2230).
+    wsync::Packet revp = leg;
+    revp.has_rev = true;
+    revp.world_gen = 2u;
+    revp.rev = 7u;
+    golden("wsync WSTATE rev trailer", revp,
+           "00 004c6501 01 06 02 01 01000000 14000000 64000000 5357 01 01 02000000 07000000", nullptr);
+
+    auto rb = enc(revp);
+    // Truncated trailer and bad magic must be rejected.
+    rejects<wsync::Packet>("wsync WSTATE trunc trailer", cut(rb, 1));
+    rejects<wsync::Packet>("wsync WSTATE trunc header", cut(rb, 10));
+    auto bad_magic = rb;
+    bad_magic[lleg.size()] = 0x00;
+    rejects<wsync::Packet>("wsync WSTATE bad trailer magic", bad_magic);
+}
+
 int main()
 {
     printf("wire golden bytes\n");
@@ -1970,6 +2010,7 @@ int main()
     test_tribe_cmd();
     test_cell();
     test_civ();
+    test_wsync_wire();
     printf(g_fail ? "wire_tests: FAILED (%d)\n" : "wire_tests: %d message kinds, ALL OK\n", g_fail ? g_fail : g_golden);
     return g_fail ? 1 : 0;
 }

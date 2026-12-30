@@ -46,6 +46,9 @@
 #include "wire/space_ufo.h"
 #include "wire/tribe_anim.h"
 #include "wire/tribe_cmd.h"
+#define WSYNC_PORTABLE_ONLY
+#include "wsync.h"
+#undef WSYNC_PORTABLE_ONLY
 
 namespace {
 
@@ -1764,6 +1767,28 @@ void test_wire_civ()
                   "0000 f1 00 0000803f 00000040 00000000 10000000 20000000");
 }
 
+void test_wsync_golden()
+{
+    wsync::Entry e;
+    e.key = 1u;
+    e.v[0] = 20u;
+    e.v[1] = 100u;
+    wsync::Packet leg;
+    leg.kind = 0;
+    leg.mode = 0x1654C00u;
+    leg.rows.push_back({6u, 2u, {e}});
+    golden_strict("wsync::Packet(legacy)", leg,
+                  "00 004c6501 01 06 02 01 01000000 14000000 64000000");
+
+    wsync::Packet revp = leg;
+    revp.has_rev = true;
+    revp.world_gen = 2u;
+    revp.rev = 7u;
+    golden_opt("wsync::Packet(rev)", revp,
+               "00 004c6501 01 06 02 01 01000000 14000000 64000000 5357 01 01 02000000 07000000",
+               21);
+}
+
 } // namespace
 
 int main()
@@ -1797,6 +1822,7 @@ int main()
     test_fields_wire();
     test_dna();
     test_net_protocol();
+    test_wsync_golden();
 
     if (g_fail) {
         printf("wire_golden_tests: FAILED (%d failures, %d golden vectors, %d checks)\n", g_fail, g_golden, g_checks);

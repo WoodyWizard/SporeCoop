@@ -44,13 +44,6 @@ static bool R(void* p, size_t n) { return p && skg::readable(p, n); }
 static uint32_t fbits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 static float bitsf(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
 
-constexpr int kMaxV = 6, kMaxN = 48;
-struct Entry {
-    uint32_t key = 0;
-    uint32_t v[kMaxV] = {};
-};
-using Table = std::vector<Entry>;
-
 struct Row {
     uint8_t id;
     const char* name;
@@ -1780,7 +1773,6 @@ static uint32_t __cdecl cellid_hook(const float* pos, uint32_t make)
 // BUG-1682 (#5): clear Tribe spot-record cache on world/session reset so markers never leak across saves.
 WORLD_STATE("wsync.spot_asked", nullptr, [] { g_spot_asked.clear(); }, []() -> size_t { return g_spot_asked.size(); });
 SESSION_STATE("wsync.spot_asked_sess", nullptr, [] { g_spot_asked.clear(); }, []() -> size_t { return g_spot_asked.size(); });
-constexpr size_t kMarkerRows = 12;
 static void* spot_marker(uint8_t* rec) { return R(rec, 0x2C) ? F<void*>(rec, 0x28) : nullptr; }
 static bool r_marker(Table& out)
 {
@@ -2004,16 +1996,9 @@ constexpr int kNRows = sizeof kRows / sizeof kRows[0];
 struct HostRow {
     Table sent;
 };
-struct GuestRow {
-    Table want;
-    uint32_t mode = 0;
-    double t = -1; // received
-    uint32_t received = 0, applied = 0, reapplied = 0, checks = 0;
-    int differ = 0;         // at the last check
-    bool matched = false;   // the last check found no difference (an apply after it is a re-alignment)
-};
 static HostRow g_host[kNRows];
-static GuestRow g_guest[kNRows];
+static GuestRowState g_guest[kNRows];
+static HostSeq g_host_seq;
 static double g_send_at = 0, g_check_at = 0, g_read_at = 0;
 static bool g_force = true;
 constexpr double kRefresh = 1.0, kRead = 0.25, kCheck = 0.5, kForget = 6.0;
@@ -2037,9 +2022,10 @@ static void reset_world_state()
     g_tod_had_sync = false;
     g_tod_slew_active = false;
     for (auto& g : g_guest)
-        g = GuestRow{};
+        g = GuestRowState{};
     for (auto& h : g_host)
         h = HostRow{};
+    g_host_seq.on_world_reset();
     g_force = true;
 }
 
@@ -2057,20 +2043,6 @@ LIFECYCLE_HOOK("wsync.join", lifecycle::kPlayerJoin, -40, [](const lifecycle::Ct
 bool owns_time_of_day()
 {
     return C.sess && C.sess->role() == net::Role::Client;
-}
-
-static bool same(const Table& a, const Table& b, int nv)
-{
-    if (a.size() != b.size())
-        return false;
-    for (size_t i = 0; i < a.size(); i++) {
-        if (a[i].key != b[i].key)
-            return false;
-        for (int j = 0; j < nv; j++)
-            if (a[i].v[j] != b[i].v[j])
-                return false;
-    }
-    return true;
 }
 
 static void host_tick(double now)
@@ -2092,60 +2064,36 @@ static void host_tick(double now)
     }
     if (!due)
         return;
-    // BUG-1748: split MSG_WSTATE across multiple datagrams when active rows exceed 1150 bytes
-    // (Connection::send_unreliable drops > 1165 bytes). Only commit g_host[i].sent when sent.
-    constexpr size_t kMaxWstateBytes = 1150;
+    // BUG-1748: split MSG_WSTATE across multiple datagrams when active rows exceed kMaxWstateBytes
+    // (Connection::send_unreliable drops > kMaxUnrelWstateBytes). Only commit g_host[i].sent when sent.
+    std::vector<HostSnapshotRow> active_rows;
+    active_rows.reserve(kNRows);
+    for (int i = 0; i < kNRows; i++) {
+        if (!have[i])
+            continue;
+        active_rows.push_back({kRows[i].id, kRows[i].nv, (size_t)i, &cur[i]});
+    }
+    auto batches = build_batches(mode, active_rows, g_host_seq);
     const auto players = C.sess->players();
     bool has_guests = false;
     for (const auto& p : players)
         if (p.id != 0)
             has_guests = true;
     net::Writer w;
-    std::vector<int> batch_rows;
-    auto begin_batch = [&] {
+    for (const auto& b : batches) {
         w.data.clear();
-        w.u8(0);
-        w.u32(mode);
-        w.u8(0); // placeholder for row count
-        batch_rows.clear();
-    };
-    auto flush_batch = [&] {
-        if (batch_rows.empty())
-            return;
-        w.data[5] = (uint8_t)batch_rows.size();
+        b.pkt.write(w);
         bool delivered = !has_guests;
-        if (w.size() <= 1165) {
+        if (w.size() <= kMaxUnrelWstateBytes) {
             for (const auto& p : players)
                 if (p.id != 0 && C.sess->send_unreliable_to(p.id, net::MSG_WSTATE, w))
                     delivered = true;
         }
         if (delivered) {
-            for (int idx : batch_rows)
+            for (size_t idx : b.row_indices)
                 g_host[idx].sent = cur[idx];
         }
-        batch_rows.clear();
-    };
-    begin_batch();
-    for (int i = 0; i < kNRows; i++) {
-        if (!have[i])
-            continue;
-        const Row& r = kRows[i];
-        const size_t row_bytes = 3 + cur[i].size() * (4 + 4 * (size_t)r.nv);
-        if (!batch_rows.empty() && w.size() + row_bytes > kMaxWstateBytes) {
-            flush_batch();
-            begin_batch();
-        }
-        w.u8(r.id);
-        w.u8(r.nv);
-        w.u8((uint8_t)cur[i].size());
-        for (auto& e : cur[i]) {
-            w.u32(e.key);
-            for (int j = 0; j < r.nv; j++)
-                w.u32(e.v[j]);
-        }
-        batch_rows.push_back(i);
     }
-    flush_batch();
     g_send_at = now;
     g_force = false;
 }
@@ -2168,7 +2116,7 @@ static void guest_sync_task(void*)
     }
     for (int i = 0; i < kNRows; i++) {
         const Row& r = kRows[i];
-        GuestRow& g = g_guest[i];
+        GuestRowState& g = g_guest[i];
         if (g.t < 0 || now - g.t > kForget || g.mode != mode || !r.active(mode) || !playing) {
             g.matched = false;
             continue;
@@ -2222,52 +2170,29 @@ void on_message(uint8_t type, uint8_t from, net::Reader& rd)
 {
     if (type != net::MSG_WSTATE || from != 0 || !C.sess || C.sess->role() != net::Role::Client)
         return;
-    if (rd.u8() != 0)
+    Packet pkt;
+    if (!pkt.read(rd))
         return;
-    uint32_t mode = rd.u32();
-    int n = rd.u8();
-    double now = H->time_seconds();
-    for (int k = 0; k < n && rd.ok(); k++) {
-        uint8_t id = rd.u8();
-        int nv = rd.u8();
-        int ne = rd.u8();
-        if (!rd.ok() || nv > kMaxV || ne > kMaxN)
-            return;
-        Table t;
-        for (int e = 0; e < ne; e++) {
-            Entry x;
-            x.key = rd.u32();
-            for (int j = 0; j < nv; j++)
-                x.v[j] = rd.u32();
-            t.push_back(x);
-        }
-        if (!rd.ok())
-            return;
-        for (int i = 0; i < kNRows; i++)
-            if (kRows[i].id == id && kRows[i].nv == nv) {
-                if (kRows[i].sync == s_herd_evo && g_guest[i].mode == mode && g_guest[i].t >= 0) {
-                    // BUG-0668: a window of the nests: merged by home into what the guest holds
-                    Table& w = g_guest[i].want;
-                    for (auto& x : t) {
-                        auto it = std::find_if(w.begin(), w.end(), [&](const Entry& y) {
-                            return y.v[0] == x.v[0] && y.v[1] == x.v[1] && y.v[2] == x.v[2];
-                        });
-                        if (it != w.end())
-                            *it = x;
-                        else if (w.size() < 512)
-                            w.push_back(x);
-                    }
-                } else
-                    g_guest[i].want = std::move(t);
-                g_guest[i].mode = mode;
-                g_guest[i].t = now;
-                g_guest[i].received++;
-                if (kRows[i].sync == s_spend_ack) // BUG-1249: before cell_spent of the same message is applied
-                    s_spend_ack(g_guest[i].want, true);
-                if (kRows[i].sync == s_spent_own) // WP-D: likewise
-                    s_spent_own(g_guest[i].want, true);
+    const double now = H->time_seconds();
+    for (auto& pr : pkt.rows) {
+        for (int i = 0; i < kNRows; i++) {
+            if (kRows[i].id == pr.id && kRows[i].nv == pr.nv) {
+                bool accepted = false;
+                if (kRows[i].sync == s_herd_evo)
+                    accepted = accept_merged_herd_evo(g_guest[i], pkt.mode, now, std::move(pr.entries),
+                                                      pkt.has_rev, pkt.world_gen, pkt.rev);
+                else
+                    accepted = accept_replace_row(g_guest[i], pkt.mode, now, std::move(pr.entries),
+                                                  pkt.has_rev, pkt.world_gen, pkt.rev);
+                if (accepted) {
+                    if (kRows[i].sync == s_spend_ack) // BUG-1249: before cell_spent of the same message is applied
+                        s_spend_ack(g_guest[i].want, true);
+                    if (kRows[i].sync == s_spent_own) // WP-D: likewise
+                        s_spent_own(g_guest[i].want, true);
+                }
                 break;
             }
+        }
     }
 }
 
@@ -2279,7 +2204,7 @@ std::string status()
     bool host = C.sess && C.sess->role() == net::Role::Host;
     for (int i = 0; i < kNRows; i++) {
         const Row& r = kRows[i];
-        const GuestRow& g = g_guest[i];
+        const GuestRowState& g = g_guest[i];
         snprintf(b, sizeof b, "row %s on=%d active=%d %s want=%d age=%.1f received=%u checks=%u differ=%d applied=%u reapplied=%u\n",
                  r.name, (int)*r.on, (int)r.active(game::mode_id()), host ? "host" : "guest", (int)g.want.size(),
                  g.t < 0 ? -1.0 : now - g.t, g.received, g.checks, g.differ, g.applied, g.reapplied);
