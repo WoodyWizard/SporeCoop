@@ -622,3 +622,10 @@ See [BUG-2179](tickets/BUG-2179-setup-ignores-the-requested-offline-version-when
 Open graphical setup with /version:0.8.15 and a local 0.8.13 file. Let 0.8.15 appear in the release list and
 inspect the job version without touching the selector.
 See [BUG-2180](tickets/BUG-2180-setup-loses-an-explicit-version-choice-while-wai.md) for evidence and controls.
+
+## The downgrade confirmation can retry a different release after the setup list refreshes (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2183"></a>
+
+Start a local downgrade while release discovery runs. Refresh the automatic choice before accepting the prompt.
+The retry can use the new selection instead of the version named in the question.
+See [BUG-2183](tickets/BUG-2183-the-downgrade-confirmation-can-retry-a-different.md) for evidence and controls.

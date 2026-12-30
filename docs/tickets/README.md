@@ -2150,3 +2150,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2176](BUG-2176-automatic-lab-lane-selection-can-include-the-own.md) | open | tooling | Tools | 2026-12-29 |  | Automatic lab lane selection can include the owner-reserved lane with valid options |
 | [BUG-2179](BUG-2179-setup-ignores-the-requested-offline-version-when.md) | open | bug | Tools | 2026-12-29 |  | Setup ignores the requested offline version when a newer local pack is present |
 | [BUG-2180](BUG-2180-setup-loses-an-explicit-version-choice-while-wai.md) | open | bug | Tools | 2026-12-29 |  | Setup loses an explicit version choice while waiting for the release list |
+| [BUG-2183](BUG-2183-the-downgrade-confirmation-can-retry-a-different.md) | open | bug | Tools | 2026-12-29 |  | The downgrade confirmation can retry a different release after the setup list refreshes |
