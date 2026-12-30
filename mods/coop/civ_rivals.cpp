@@ -36,6 +36,7 @@
 #include "sporekit_game.hpp"
 #include "tribe.h"
 #include "tribe_rivals.h"
+#include "world_id.h"
 #include "wire/rivals_faction.h"
 #include "wire/civ.h"
 
@@ -418,6 +419,22 @@ struct DeferredRestore {
     std::vector<std::pair<uint32_t, AppliedDesign>> designs;
 };
 static std::vector<DeferredRestore> g_deferred_restores;
+// BUG-2222: Captured native cleanup from synchronous kPlayerLeave settlement, flushed in the game phase.
+struct PendingLeaveNative {
+    uint32_t world_serial = 0;
+    uint32_t civ_epoch = 0;
+    bool was_host = false;
+    uint32_t pol = 0;
+    std::string pkey;
+    bool check_live_cities_lock = false;
+    AppliedSpecies srec{};
+    bool has_s = false;
+    std::vector<std::pair<uint32_t, AppliedDesign>> drecs;
+    std::vector<TradePromptClear> trade_clears;
+};
+static std::vector<PendingLeaveNative> g_pending_leave_native;
+WORLD_STATE("civ_rivals.pending_leave_native", nullptr, [] { g_pending_leave_native.clear(); },
+            []() -> size_t { return g_pending_leave_native.size(); });
 // BUG-1723 / Pass 3 TC-04: Host-side authoritative comm/trade/gift state tracking with LiveRef target_city.
 struct PendingTradePrompt {
     uint8_t target_pid = 0xFF;
@@ -2149,6 +2166,7 @@ static void reset_state(bool defer_native, bool keep_draft, bool discard_native)
     g_away_diplo_spends.clear();
     g_away_comm_actions.clear();
     g_away_npc_infs.clear();
+    g_pending_leave_native.clear();
     // No callback from the old epoch may restore culture slots in a newly opened campaign.
     if (keep_draft || discard_native)
         return;
@@ -2160,126 +2178,131 @@ static void reset_state(bool defer_native, bool keep_draft, bool discard_native)
         do_native_restore();
 }
 
-static void on_lifecycle_event(const lifecycle::Ctx& c)
+static void flush_pending_leave_native()
 {
-    if (c.event == lifecycle::kPlayerLeave) {
-        if (c.player >= 1 && c.player < kMaxPlayers) {
-            // BUG-1701 / Pass 3 TC-04 + NET-16: drop queued away ops and sweep leaving player's pending trade
-            // prompts, resetting sender_civ+0x434/+0x438 and restoring species/designs safely outside Present().
-            uint8_t pid = c.player;
-            cancel_away_gifts(g_away_gifts, g_away_diplo_gifts, g_nations, pid);
-            std::vector<std::pair<uint32_t, void*>> trade_clears;
-            for (auto it = g_pending_trade_prompts.begin(); it != g_pending_trade_prompts.end();) {
-                if (it->second.target_pid == pid) {
-                    if (it->second.target_city.p)
-                        trade_clears.push_back({it->first, it->second.target_city.p});
-                    it = g_pending_trade_prompts.erase(it);
-                } else {
-                    ++it;
+    if (g_pending_leave_native.empty())
+        return;
+    auto batch = std::move(g_pending_leave_native);
+    g_pending_leave_native.clear();
+    auto do_leave_native = [batch = std::move(batch)]() mutable {
+        const uint32_t cur_world = world_id::tracker().cur.serial;
+        const uint32_t cur_epoch = game::stage_epoch(modes::kCiv);
+        for (auto& item : batch) {
+            if (item.world_serial != cur_world || item.civ_epoch != cur_epoch)
+                continue;
+            for (const auto& tc : item.trade_clears)
+                clear_sender_trade_state_if_matching(tc.speaker_pol, tc.target_city);
+            if (!should_apply_deferred_leave_nation_cleanup(item.world_serial, cur_world, item.civ_epoch,
+                                                            cur_epoch, item.pol, player_of_pol(item.pol)))
+                continue;
+            void* gc = (game::mode_id() == modes::kCiv && civ::nm()) ? civ_by_pol(item.pol) : nullptr;
+            if (g_fix_civ_rejoin_nation && !item.pkey.empty() && gc && item.check_live_cities_lock) {
+                int live_cities = (int)civ::vec_of((uint8_t*)gc + civ::kCivCities).size();
+                if (live_cities > 1) {
+                    if (auto sit = g_saved_nations.by_key.find(item.pkey);
+                        sit != g_saved_nations.by_key.end() && sit->second.pol_id == item.pol)
+                        sit->second.spec_pick_locked = true;
                 }
             }
-            std::erase_if(g_pending_npc_offers, [pid](const auto& it) { return it.second.target_pid == pid; });
-            g_last_gift_inf_at[pid] = -100.0;
-            g_last_allied_trade_inf_at[pid] = -100.0;
-            g_last_trade_delivery_inf_at[pid] = -100.0;
-            for (int j = 0; j < kMaxPlayers; j++) {
-                g_last_gift_pair_at[pid][j] = -1000.0;
-                g_last_gift_pair_at[j][pid] = -1000.0;
-            }
-            g_start[pid].pending_spec = -1;
-            std::erase_if(g_away_diplo_spends, [pid](const AwayDiploSpend& x) { return x.from == pid; });
-            std::erase_if(g_away_comm_actions, [pid](const AwayCommAction& x) { return x.from == pid; });
-            std::erase_if(g_away_npc_infs, [pid](const AwayNpcInf& x) { return x.actor == pid || x.rival_id == pid; });
-            for (auto it = g_npc_offer_cooldown.begin(); it != g_npc_offer_cooldown.end();)
-                it = (it->first.first == pid) ? g_npc_offer_cooldown.erase(it) : std::next(it);
-
-            uint32_t pol = 0;
-            AppliedSpecies srec{};
-            bool has_s = false;
-            std::vector<std::pair<uint32_t, AppliedDesign>> drecs;
-            const bool was_host = is_host();
-            const uint32_t wepoch = game::world_epoch();
-            const std::string pkey = g_slot_key[pid].empty() ? player_stable_key(pid) : g_slot_key[pid];
-            g_drafts.forget(pid, pkey, was_host && g_nations[pid].assigned ? g_nations[pid].pol_id : 0u);
-
-            if (g_nations[pid].assigned) {
-                pol = g_nations[pid].pol_id;
-                void* gc = (game::mode_id() == modes::kCiv && civ::nm() && pol) ? civ_by_pol(pol) : nullptr;
-                // Extract applied species/designs now so mod tables are clean immediately.
-                if (auto sit = g_applied_species.find(pid); sit != g_applied_species.end()) {
-                    if (!pol || sit->second.pol == pol) {
-                        srec = sit->second;
-                        has_s = true;
-                        if (!pol)
-                            pol = srec.pol;
-                    }
-                    g_applied_species.erase(sit);
-                }
-                for (auto it = g_applied_designs.begin(); it != g_applied_designs.end();) {
-                    if (it->first.first == pid) {
-                        drecs.push_back({it->first.second, it->second});
-                        it = g_applied_designs.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
-                // BUG-1581 / BUG-2031: persist player_key -> pol_id and spec_pick_locked across disconnect/reconnect!
-                if (g_fix_civ_rejoin_nation) {
-                    if (!pkey.empty() && pol) {
-                        double now = now_s();
-                        if (g_start[pid].takeover_at >= 0.0)
-                            g_key_takeover_at[pkey] = g_start[pid].takeover_at;
-                        g_key_extra_vehs[pkey] = g_start[pid].extra_vehicles;
-                        int live_cities = gc ? (int)civ::vec_of((uint8_t*)gc + civ::kCivCities).size() : 1;
-                        double elapsed = g_start[pid].elapsed(now);
-                        bool locked = g_start[pid].locked || g_start[pid].picked ||
-                                      !can_pick_starting_specialty(true, live_cities, kCitySpecMilitary,
-                                                                   g_start[pid].picked, elapsed,
-                                                                   g_start[pid].extra_vehicles);
-                        g_saved_nations.remember(pkey, pol, g_nations[pid].cap_pos, g_nations[pid].cap_specialty,
-                                                 g_start[pid].picked, locked);
-                        if (H && M)
-                            H->log(M, SK_INFO,
-                                   "civ_rivals: preserved nation pol=0x%08X for disconnected player %u (key=%s, locked=%d, BUG-1581/2031)",
-                                   (unsigned)pol, (unsigned)pid, pkey.c_str(), (int)locked);
-                    }
-                }
-                g_nations[pid] = PlayerNation{pid, 0, {}, 0.0f, false};
-                g_slot_key[pid].clear();
-                g_species_applied[pid] = creations::Key{};
-                g_start[pid] = {};
-                g_pending_takeover[pid] = PendingTakeoverNotice{};
-                g_assign_dirty = true;
-            }
-
-            if (!trade_clears.empty() || pol != 0) {
-                auto do_leave_native = [wepoch, was_host, pol, srec, has_s, drecs = std::move(drecs),
-                                        trade_clears = std::move(trade_clears)]() mutable {
-                    if (game::world_epoch() != wepoch)
-                        return;
-                    for (const auto& [sp_pol, cp] : trade_clears)
-                        clear_sender_trade_state_if_matching(sp_pol, cp);
-                    if (!pol || player_of_pol(pol) >= 0)
-                        return;
-                    void* gc = (game::mode_id() == modes::kCiv && civ::nm()) ? civ_by_pol(pol) : nullptr;
-                    if (was_host && gc && gc != orig_player_civ() && skg::readable(gc, kCivIsPlayer + 1))
-                        F<uint8_t>(gc, kCivIsPlayer) = 0;
-                    if (has_s || !drecs.empty()) {
-                        if (gc)
-                            restore_applied_entries(gc, has_s ? &srec : nullptr, drecs);
-                        else if (is_civ_editor_or_load_mode(game::mode_id()) && g_deferred_restores.size() < 16)
-                            g_deferred_restores.push_back({pol, srec, has_s, std::move(drecs)});
-                    }
-                };
-                if (H && H->run_outside_frame)
-                    H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
-                                         new std::function<void()>(std::move(do_leave_native)));
-                else
-                    do_leave_native();
+            if (item.was_host && gc && gc != orig_player_civ() && skg::readable(gc, kCivIsPlayer + 1))
+                F<uint8_t>(gc, kCivIsPlayer) = 0;
+            if (item.has_s || !item.drecs.empty()) {
+                if (gc)
+                    restore_applied_entries(gc, item.has_s ? &item.srec : nullptr, item.drecs);
+                else if (is_civ_editor_or_load_mode(game::mode_id()) && g_deferred_restores.size() < 16)
+                    g_deferred_restores.push_back({item.pol, item.srec, item.has_s, std::move(item.drecs)});
             }
         }
+    };
+    if (H && H->run_outside_frame)
+        H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
+                             new std::function<void()>(std::move(do_leave_native)));
+    else
+        do_leave_native();
+}
+
+static void on_player_leave_sync(const lifecycle::Ctx& c)
+{
+    if (c.event != lifecycle::kPlayerLeave || c.player < 1 || c.player >= kMaxPlayers)
         return;
+    // BUG-1701 / Pass 3 TC-04 / NET-16 / BUG-2222: settle all mod-only gift reservations, prompts,
+    // cooldowns, and slot detachment synchronously (needs_game=false) so same-pass Leave+Join reuse
+    // can never purge the leave cleanup or double-refund a gift. Defer only captured native work.
+    uint8_t pid = c.player;
+    std::vector<TradePromptClear> trade_clears;
+    settle_player_departure_state(pid, g_away_gifts, g_away_diplo_gifts, g_nations, g_pending_trade_prompts,
+                                  g_pending_npc_offers, g_last_gift_inf_at, g_last_allied_trade_inf_at,
+                                  g_last_trade_delivery_inf_at, g_last_gift_pair_at, g_start[pid].pending_spec,
+                                  g_away_diplo_spends, g_away_comm_actions, g_away_npc_infs, g_npc_offer_cooldown,
+                                  trade_clears);
+
+    uint32_t pol = 0;
+    AppliedSpecies srec{};
+    bool has_s = false;
+    bool check_live_cities_lock = false;
+    std::vector<std::pair<uint32_t, AppliedDesign>> drecs;
+    const bool was_host = is_host();
+    const uint32_t world_serial = world_id::tracker().cur.serial;
+    const uint32_t civ_epoch = game::stage_epoch(modes::kCiv);
+    const std::string pkey = g_slot_key[pid].empty() ? player_stable_key(pid) : g_slot_key[pid];
+    g_drafts.forget(pid, pkey, was_host && g_nations[pid].assigned ? g_nations[pid].pol_id : 0u);
+
+    if (g_nations[pid].assigned) {
+        pol = g_nations[pid].pol_id;
+        // Extract applied species/designs now so mod tables are clean immediately.
+        if (auto sit = g_applied_species.find(pid); sit != g_applied_species.end()) {
+            if (!pol || sit->second.pol == pol) {
+                srec = sit->second;
+                has_s = true;
+                if (!pol)
+                    pol = srec.pol;
+            }
+            g_applied_species.erase(sit);
+        }
+        for (auto it = g_applied_designs.begin(); it != g_applied_designs.end();) {
+            if (it->first.first == pid) {
+                drecs.push_back({it->first.second, it->second});
+                it = g_applied_designs.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        // BUG-1581 / BUG-2031: persist player_key -> pol_id and spec_pick_locked across disconnect/reconnect!
+        if (g_fix_civ_rejoin_nation) {
+            if (!pkey.empty() && pol) {
+                double now = now_s();
+                if (g_start[pid].takeover_at >= 0.0)
+                    g_key_takeover_at[pkey] = g_start[pid].takeover_at;
+                g_key_extra_vehs[pkey] = g_start[pid].extra_vehicles;
+                double elapsed = g_start[pid].elapsed(now);
+                bool locked = g_start[pid].locked || g_start[pid].picked ||
+                              !can_pick_starting_specialty(true, 1, kCitySpecMilitary, g_start[pid].picked,
+                                                           elapsed, g_start[pid].extra_vehicles);
+                check_live_cities_lock = !locked;
+                g_saved_nations.remember(pkey, pol, g_nations[pid].cap_pos, g_nations[pid].cap_specialty,
+                                         g_start[pid].picked, locked);
+                if (H && M)
+                    H->log(M, SK_INFO,
+                           "civ_rivals: preserved nation pol=0x%08X for disconnected player %u (key=%s, locked=%d, BUG-1581/2031)",
+                           (unsigned)pol, (unsigned)pid, pkey.c_str(), (int)locked);
+            }
+        }
+        g_nations[pid] = PlayerNation{pid, 0, {}, 0.0f, false};
+        g_slot_key[pid].clear();
+        g_species_applied[pid] = creations::Key{};
+        g_start[pid] = {};
+        g_pending_takeover[pid] = PendingTakeoverNotice{};
+        g_assign_dirty = true;
     }
+
+    if (!trade_clears.empty() || pol != 0) {
+        g_pending_leave_native.push_back({world_serial, civ_epoch, was_host, pol, pkey, check_live_cities_lock,
+                                          srec, has_s, std::move(drecs), std::move(trade_clears)});
+    }
+}
+
+static void on_lifecycle_event(const lifecycle::Ctx& c)
+{
     constexpr uint8_t kEndPathUnload = 1; // EndPath::Unload in coop_state.h
     bool defer_native = !(c.event == lifecycle::kSessionEnd && c.path == kEndPathUnload);
     const bool had_draft = g_drafts.suspended || g_drafts.obligations();
@@ -2290,8 +2313,10 @@ static void on_lifecycle_event(const lifecycle::Ctx& c)
     reset_state(defer_native, keep, had_draft && c.event == lifecycle::kWorldChange);
 }
 
-LIFECYCLE_HOOK("civ_rivals.lifecycle", lifecycle::kSessionEnd | lifecycle::kWorldChange | lifecycle::kPlayerLeave, -20,
-               on_lifecycle_event, true);
+LIFECYCLE_HOOK("civ_rivals.player_leave_sync", lifecycle::kPlayerLeave, -30, on_player_leave_sync, false);
+LIFECYCLE_HOOK("civ_rivals.player_leave_game", lifecycle::kPlayerLeave | lifecycle::kPlayerJoin, -20,
+               [](const lifecycle::Ctx&) { flush_pending_leave_native(); }, true);
+LIFECYCLE_HOOK("civ_rivals.lifecycle", lifecycle::kSessionEnd | lifecycle::kWorldChange, -20, on_lifecycle_event, true);
 #endif // CIV_RIVALS_STORE_ONLY
 
 // BUG-1581 / BUG-2232: store persistence for player_key -> rival nation pol_id across host saves/reloads.
@@ -6963,6 +6988,7 @@ static void schedule_design_sync(double now)
 
 void tick(double now)
 {
+    flush_pending_leave_native(); // BUG-2222: safety-net drain of captured leave native work
     if (!active()) {
         if (g_swap_applied)
             restore_perspective();

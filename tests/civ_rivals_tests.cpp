@@ -2,6 +2,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <limits>
 
 #include "busy_model.h"
@@ -2806,6 +2807,252 @@ static void test_saved_nations_store_authority_bug2232()
     assert(fail == 0);
 }
 
+static void test_same_pass_civ_slot_reuse_bug2222()
+{
+    printf("test_same_pass_civ_slot_reuse_bug2222\n");
+    int fail = 0;
+    auto ck = [&](bool cond, const char* msg) {
+        if (!cond) {
+            printf("  FAIL BUG-2222: %s\n", msg);
+            fail++;
+        }
+    };
+
+    auto saved_fanout = lifecycle::fanout();
+    lifecycle::fanout() = {};
+
+    struct MockCityRef { void* p = nullptr; };
+    struct MockTradePrompt { uint8_t target_pid = 0xFF; MockCityRef target_city{}; };
+    struct MockNpcOffer { uint8_t target_pid = 0xFF; };
+    struct MockDiploSpend { uint8_t from = 0; float amount = 0.0f; };
+    struct MockCommAction { uint8_t from = 0; };
+    struct MockNpcInf { uint8_t actor = 0; uint8_t rival_id = 0; };
+    struct PendingNative {
+        uint32_t world_serial = 0;
+        uint32_t civ_epoch = 0;
+        uint32_t pol = 0;
+        std::vector<TradePromptClear> trade_clears;
+    };
+
+    static int city2_obj = 0;
+    static std::vector<AwayGift> away_gifts;
+    static std::vector<AwayDiploGift> away_diplo_gifts;
+    static std::array<PlayerNation, kMaxPlayers> nations{};
+    static std::array<float, kMaxPlayers> native_wealth{};
+    static std::map<uint32_t, MockTradePrompt> trade_prompts;
+    static std::map<uint32_t, MockNpcOffer> npc_offers;
+    static double last_gift_inf_at[kMaxPlayers];
+    static double last_allied_trade_inf_at[kMaxPlayers];
+    static double last_trade_delivery_inf_at[kMaxPlayers];
+    static double last_gift_pair_at[kMaxPlayers][kMaxPlayers];
+    static int pending_spec[kMaxPlayers];
+    static std::vector<MockDiploSpend> away_diplo_spends;
+    static std::vector<MockCommAction> away_comm_actions;
+    static std::vector<MockNpcInf> away_npc_infs;
+    static std::map<std::pair<uint8_t, uint32_t>, double> npc_offer_cooldown;
+    static std::vector<PendingNative> pending_native;
+    static uint32_t cur_world_serial = 5, cur_civ_epoch = 2;
+    static int native_trade_clears = 0;
+    static int native_nation_clears = 0;
+
+    auto player_of_pol = [](uint32_t pol) -> int {
+        for (int i = 0; i < kMaxPlayers; i++)
+            if (nations[i].assigned && nations[i].pol_id == pol)
+                return i;
+        return -1;
+    };
+
+    auto settle_leave = [&](uint8_t pid) {
+        if (pid == 0 || pid >= kMaxPlayers)
+            return;
+        std::vector<TradePromptClear> clears;
+        settle_player_departure_state(pid, away_gifts, away_diplo_gifts, nations, trade_prompts, npc_offers,
+                                      last_gift_inf_at, last_allied_trade_inf_at, last_trade_delivery_inf_at,
+                                      last_gift_pair_at, pending_spec[pid], away_diplo_spends, away_comm_actions,
+                                      away_npc_infs, npc_offer_cooldown, clears);
+        uint32_t pol = 0;
+        if (nations[pid].assigned) {
+            pol = nations[pid].pol_id;
+            nations[pid] = PlayerNation{pid, 0, {}, 0.0f, false};
+        }
+        if (!clears.empty() || pol != 0)
+            pending_native.push_back({cur_world_serial, cur_civ_epoch, pol, std::move(clears)});
+    };
+
+    auto flush_native = [&]() {
+        auto batch = std::move(pending_native);
+        pending_native.clear();
+        for (const auto& item : batch) {
+            if (item.world_serial != cur_world_serial || item.civ_epoch != cur_civ_epoch)
+                continue;
+            for (const auto& tc : item.trade_clears) {
+                (void)tc;
+                native_trade_clears++;
+            }
+            if (should_apply_deferred_leave_nation_cleanup(item.world_serial, cur_world_serial, item.civ_epoch,
+                                                           cur_civ_epoch, item.pol, player_of_pol(item.pol))) {
+                native_nation_clears++;
+            }
+        }
+    };
+
+    static std::function<void(uint8_t)> s_settle;
+    static std::function<void()> s_flush;
+    s_settle = settle_leave;
+    s_flush = flush_native;
+
+    lifecycle::HookReg h_sync("civ_rivals.player_leave_sync", lifecycle::kPlayerLeave, -30,
+                              [](const lifecycle::Ctx& c) { s_settle(c.player); }, false);
+    lifecycle::HookReg h_game("civ_rivals.player_leave_game",
+                              lifecycle::kPlayerLeave | lifecycle::kPlayerJoin, -20,
+                              [](const lifecycle::Ctx&) { s_flush(); }, true);
+
+    auto seed_scenario = [&](bool also_outbound_from_2) {
+        away_gifts.clear();
+        away_diplo_gifts.clear();
+        trade_prompts.clear();
+        npc_offers.clear();
+        away_diplo_spends.clear();
+        away_comm_actions.clear();
+        away_npc_infs.clear();
+        npc_offer_cooldown.clear();
+        pending_native.clear();
+        cur_world_serial = 5;
+        cur_civ_epoch = 2;
+        native_trade_clears = 0;
+        native_nation_clears = 0;
+        lifecycle::fanout().game_queue.clear();
+        lifecycle::fanout().pending.clear();
+
+        for (int i = 0; i < kMaxPlayers; i++) {
+            nations[i] = PlayerNation{(uint8_t)i, 0, {}, 0.0f, false};
+            native_wealth[i] = 0.0f;
+            last_gift_inf_at[i] = -100.0;
+            last_allied_trade_inf_at[i] = -100.0;
+            last_trade_delivery_inf_at[i] = -100.0;
+            pending_spec[i] = -1;
+            for (int j = 0; j < kMaxPlayers; j++)
+                last_gift_pair_at[i][j] = -1000.0;
+        }
+        nations[1] = PlayerNation{1, 0x1111u, {}, 3000.0f, true};
+        nations[2] = PlayerNation{2, 0x2222u, {}, 1000.0f, true};
+        nations[3] = PlayerNation{3, 0x3333u, {}, 1000.0f, true};
+        native_wealth[1] = 3000.0f;
+        native_wealth[2] = 1000.0f;
+        native_wealth[3] = 1000.0f;
+
+        // Reserve 500 Sporebucks from slot 1 to slot 2 while Host is in Editor (away queue).
+        GiftMsg g{2, GiftKind::Money, 500.0f};
+        ck(debit_cached_wealth(nations[1].wealth, g.amount), "initial away gift debit succeeds");
+        away_gifts.push_back({1, g});
+        if (also_outbound_from_2) {
+            GiftMsg g2{1, GiftKind::Money, 200.0f};
+            ck(debit_cached_wealth(nations[2].wealth, g2.amount), "outbound away gift from 2 debits");
+            away_gifts.push_back({2, g2});
+        }
+        trade_prompts[42u] = {2, {&city2_obj}};
+        npc_offers[99u] = {2};
+        last_gift_inf_at[2] = 75.0;
+        last_allied_trade_inf_at[2] = 75.0;
+        last_trade_delivery_inf_at[2] = 75.0;
+        last_gift_pair_at[1][2] = 75.0;
+        last_gift_pair_at[2][1] = 75.0;
+        pending_spec[2] = 1;
+        away_diplo_spends.push_back({2, 100.0f});
+        away_comm_actions.push_back({2});
+        away_npc_infs.push_back({2, 3});
+        npc_offer_cooldown[{2, 0x4444u}] = 75.0;
+    };
+
+    auto run_case = [&](uint8_t join_id, bool pump_between, const char* label) {
+        seed_scenario(false);
+        ck(away_gifts.size() == 1 && nations[1].wealth == 2500.0f, label);
+
+        lifecycle::fire_player(true, lifecycle::kPlayerLeave, 2u, 10u);
+        // Before pump_game: no native calls may have fired yet!
+        ck(native_trade_clears == 0 && native_nation_clears == 0, "no early native calls on Leave(2)");
+        if (pump_between)
+            lifecycle::pump_game();
+        lifecycle::fire_player(true, lifecycle::kPlayerJoin, join_id, 11u);
+        lifecycle::pump_game();
+
+        // After pump_game: 2500 -> 3000 restored ONCE, prompt/offer/timers cleared, native clears ran ONCE.
+        ck(away_gifts.empty(), label);
+        ck(nations[1].wealth == 3000.0f, label);
+        ck(trade_prompts.empty(), label);
+        ck(npc_offers.empty(), label);
+        ck(last_gift_inf_at[2] == -100.0, label);
+        ck(last_allied_trade_inf_at[2] == -100.0 && last_trade_delivery_inf_at[2] == -100.0, label);
+        ck(last_gift_pair_at[1][2] == -1000.0 && last_gift_pair_at[2][1] == -1000.0, label);
+        ck(pending_spec[2] == -1 && away_diplo_spends.empty() && away_comm_actions.empty() &&
+               away_npc_infs.empty() && npc_offer_cooldown.empty(),
+           label);
+        ck(!nations[2].assigned, label);
+        ck(native_trade_clears == 1 && native_nation_clears == 1, label);
+
+        // Host returns to Civ and drains away gifts: actual native wealth of slot 1 stays 3000 (0 sent to slot 2).
+        for (const auto& ag : away_gifts) {
+            if (can_send_gift(ag.from, ag.g.target_pid, true, ag.g.kind, ag.g.amount, native_wealth[ag.from])) {
+                native_wealth[ag.from] -= ag.g.amount;
+                native_wealth[ag.g.target_pid] += ag.g.amount;
+            }
+        }
+        away_gifts.clear();
+        ck(native_wealth[1] == 3000.0f && native_wealth[2] == 1000.0f, "actual native wealth preserved on drain");
+
+        // Repeat pump & duplicate leave must never produce a second refund or duplicate native cleanup.
+        lifecycle::pump_game();
+        lifecycle::fire_player(true, lifecycle::kPlayerLeave, 2u, 10u);
+        lifecycle::pump_game();
+        ck(nations[1].wealth == 3000.0f && native_trade_clears == 1 && native_nation_clears == 1,
+           "no second refund or duplicate native cleanup");
+
+        // Later gift exceeding stale 2500 (e.g. 2600 to slot 3) succeeds using full restored 3000 balance.
+        GiftMsg later{3, GiftKind::Money, 2600.0f};
+        ck(debit_cached_wealth(nations[1].wealth, later.amount), "later 2600 gift succeeds from restored 3000");
+        ck(nations[1].wealth == 400.0f, "cached wealth after later gift is 400");
+        ck(can_send_gift(1, 3, true, later.kind, later.amount, native_wealth[1]), "native later gift allowed");
+        native_wealth[1] -= later.amount;
+        native_wealth[3] += later.amount;
+        ck(native_wealth[1] == 400.0f && native_wealth[3] == 3600.0f, "actual wealth reflects later gift");
+        // Replacement in slot 2 has fresh Influence cooldown (-100.0) so a gift at t=80 grants Influence.
+        ck(gift_grants_influence(500.0f, 80.0, last_gift_inf_at[2], last_gift_pair_at[1][2]),
+           "new slot 2 occupant has clean Influence cooldown");
+    };
+
+    // Controls and regression:
+    run_case(3u, false, "control: Join(3) before pump");
+    run_case(2u, true, "control: Join(2) with intermediate pump");
+    run_case(2u, false, "regression (BUG-2222): same-pass Leave(2) + Join(2) before pump");
+
+    // Outbound away gift from departing slot 2 is also dropped on same-pass Leave(2) + Join(2).
+    seed_scenario(true);
+    lifecycle::fire_player(true, lifecycle::kPlayerLeave, 2u, 20u);
+    lifecycle::fire_player(true, lifecycle::kPlayerJoin, 2u, 21u);
+    lifecycle::pump_game();
+    ck(away_gifts.empty() && nations[1].wealth == 3000.0f, "outbound + inbound away gifts both settled");
+
+    // Reclaimed nation identity check: if pol 0x2222 is reassigned before deferred native flush, do NOT clear it.
+    seed_scenario(false);
+    lifecycle::fire_player(true, lifecycle::kPlayerLeave, 2u, 30u);
+    lifecycle::fire_player(true, lifecycle::kPlayerJoin, 2u, 31u);
+    nations[2] = PlayerNation{2, 0x2222u, {}, 1000.0f, true}; // same returning player reclaimed 0x2222
+    lifecycle::pump_game();
+    ck(native_trade_clears == 1 && native_nation_clears == 0, "reclaimed nation skips stale native clear");
+
+    // World change before deferred native flush skips both trade and nation clears.
+    seed_scenario(false);
+    lifecycle::fire_player(true, lifecycle::kPlayerLeave, 2u, 40u);
+    cur_world_serial = 6;
+    lifecycle::pump_game();
+    ck(native_trade_clears == 0 && native_nation_clears == 0, "world change drops stale native leave work");
+
+    s_settle = {};
+    s_flush = {};
+    lifecycle::fanout() = std::move(saved_fanout);
+    assert(fail == 0);
+}
+
 int main()
 {
     for (int n = 0; n < (int)i18n::Lang::Count; ++n) {
@@ -2868,6 +3115,7 @@ int main()
     test_pass3_civ_and_rivals_fixes();
     test_pass4_ver_game_01_swap_ledger_borrow_unwind();
     test_saved_nations_store_authority_bug2232();
+    test_same_pass_civ_slot_reuse_bug2222();
     printf("civ_rivals_tests: all passed\n");
     return 0;
 }

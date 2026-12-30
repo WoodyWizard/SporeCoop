@@ -2407,6 +2407,66 @@ inline void cancel_away_gifts(std::vector<AwayGift>& gifts, std::vector<AwayDipl
     std::erase_if(diplo, [&](const AwayDiploGift& x) { return cancel(x.from, x.dg); });
 }
 
+// BUG-2222: Pure mod-memory departure settlement for Civ Rivals (safe inside kPlayerLeave with
+// game_ok = false so same-pass Leave+Join slot reuse cannot cancel gift refunds, prompt clears,
+// or Influence cooldown resets). Captures pending trade-prompt native clears for game-phase flush.
+struct TradePromptClear {
+    uint32_t speaker_pol = 0;
+    void* target_city = nullptr;
+};
+
+template <class PromptMap, class NpcOfferMap, class CooldownMap, class DiploSpends, class CommActions, class NpcInfs>
+inline void settle_player_departure_state(uint8_t pid, std::vector<AwayGift>& away_gifts,
+                                          std::vector<AwayDiploGift>& away_diplo_gifts,
+                                          std::array<PlayerNation, kMaxPlayers>& nations,
+                                          PromptMap& pending_trade_prompts, NpcOfferMap& pending_npc_offers,
+                                          double (&last_gift_inf_at)[kMaxPlayers],
+                                          double (&last_allied_trade_inf_at)[kMaxPlayers],
+                                          double (&last_trade_delivery_inf_at)[kMaxPlayers],
+                                          double (&last_gift_pair_at)[kMaxPlayers][kMaxPlayers],
+                                          int& pending_spec, DiploSpends& away_diplo_spends,
+                                          CommActions& away_comm_actions, NpcInfs& away_npc_infs,
+                                          CooldownMap& npc_offer_cooldown,
+                                          std::vector<TradePromptClear>& trade_clears_out)
+{
+    if (pid == 0 || pid >= kMaxPlayers)
+        return;
+    cancel_away_gifts(away_gifts, away_diplo_gifts, nations, pid);
+    for (auto it = pending_trade_prompts.begin(); it != pending_trade_prompts.end();) {
+        if (it->second.target_pid == pid) {
+            if (it->second.target_city.p)
+                trade_clears_out.push_back({it->first, it->second.target_city.p});
+            it = pending_trade_prompts.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    std::erase_if(pending_npc_offers, [pid](const auto& it) { return it.second.target_pid == pid; });
+    last_gift_inf_at[pid] = -100.0;
+    last_allied_trade_inf_at[pid] = -100.0;
+    last_trade_delivery_inf_at[pid] = -100.0;
+    for (int j = 0; j < kMaxPlayers; j++) {
+        last_gift_pair_at[pid][j] = -1000.0;
+        last_gift_pair_at[j][pid] = -1000.0;
+    }
+    pending_spec = -1;
+    std::erase_if(away_diplo_spends, [pid](const auto& x) { return x.from == pid; });
+    std::erase_if(away_comm_actions, [pid](const auto& x) { return x.from == pid; });
+    std::erase_if(away_npc_infs, [pid](const auto& x) { return x.actor == pid || x.rival_id == pid; });
+    for (auto it = npc_offer_cooldown.begin(); it != npc_offer_cooldown.end();)
+        it = (it->first.first == pid) ? npc_offer_cooldown.erase(it) : std::next(it);
+}
+
+// BUG-2222: Revalidate world/epoch and original nation identity before executing deferred native cleanup.
+inline bool should_apply_deferred_leave_nation_cleanup(uint32_t captured_world_serial, uint32_t cur_world_serial,
+                                                       uint32_t captured_civ_epoch, uint32_t cur_civ_epoch,
+                                                       uint32_t pol, int current_owner_of_pol)
+{
+    if (captured_world_serial != cur_world_serial || captured_civ_epoch != cur_civ_epoch)
+        return false;
+    return pol != 0 && current_owner_of_pol < 0;
+}
+
 inline void write_diplo_gift(net::Writer& w, const DiploGiftMsg& m)
 {
     w.u8(m.target_pid);
