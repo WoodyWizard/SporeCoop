@@ -868,12 +868,103 @@ On one unchanged connection deliver sprint at 150 ms after standing at 200 ms.
 The host keeps the newer pose yet issues the older sprint change to the pack.
 See [BUG-2213](tickets/BUG-2213-out-of-order-guest-poses-change-pack-stance-and.md) for evidence and controls.
 
+## Deferred lifecycle observers reorder nested events ahead of earlier queued transitions (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2214"></a>
+
+Post two events from a deferred observer and a third from the first child. The third overtakes the second only
+on the deferred path.
+See [BUG-2214](tickets/BUG-2214-deferred-lifecycle-observers-reorder-nested-even.md) for reproduction details.
+
+## A temporary profile folder lookup failure can replace an existing world store with an empty snapshot (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2215"></a>
+
+Fail only the initial profile directory lookup, recover it and save the same campaign. A valid existing
+world file can be replaced before any read.
+See [BUG-2215](tickets/BUG-2215-a-temporary-profile-folder-lookup-failure-can-re.md) for evidence and controls.
+
+## A throwing lifecycle state reset can leave every later transition queued forever (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2216"></a>
+
+Throw once in a world reset or held callback, catch outside fire, then post session end. The session observer
+never runs and dispatch remains marked busy.
+See [BUG-2216](tickets/BUG-2216-a-throwing-lifecycle-state-reset-can-leave-every.md) for reproduction details.
+
+## Lifecycle lint accepts an unregistered handler when a sibling namespace registers its namesake (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2217"></a>
+
+Put two on_player_leave functions in sibling namespaces of one file and register only the first. ratchet_lint
+accepts the missing second registration.
+See [BUG-2217](tickets/BUG-2217-lifecycle-lint-accepts-an-unregistered-handler-w.md) for reproduction details.
+
+## The session lifecycle log gate loses residual owners after the first line (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2218"></a>
+
+Emit a session residual warning with test.planted_leftover first and a second owner. The normal line parser
+misses the second owner, while a flattened warning triggers the gate.
+See [BUG-2218](tickets/BUG-2218-the-session-lifecycle-log-gate-loses-residual-ow.md) for reproduction details.
+
+## Repeated outside-frame wakeups bypass the frame budget even without task requeueing (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2219"></a>
+
+Queue 24 independent short outside-frame tasks. Dispatch all pending window messages before advancing the
+frame. Each wake can spend another full budget.
+See [BUG-2219](tickets/BUG-2219-repeated-outside-frame-wakeups-bypass-the-frame.md) for evidence and controls.
+
+## A disconnect clears Creature cocoon effects before deferred teardown can stop them (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2220"></a>
+
+Disconnect with active cocoon effects while remaining in the Creature world. Pump the deferred teardown and
+compare stop and release calls with an ordinary Leave.
+See [BUG-2220](tickets/BUG-2220-a-disconnect-clears-creature-cocoon-effects-befo.md) for reproduction details.
+
+## Dropping queued mod callbacks at unload leaves owned co-op actions unreleased (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2221"></a>
+
+Queue an F9 action with captured state, release the original row and drop the pending callback during
+reload. The queue empties but the captured state stays allocated.
+See [BUG-2221](tickets/BUG-2221-dropping-queued-mod-callbacks-at-unload-leaves-o.md) for evidence and controls.
+
+## Same-pass Civ slot reuse cancels the leave cleanup that returns reserved gifts and clears prompts (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2222"></a>
+
+Reserve an away gift for slot 2, then process leave and reuse of slot 2 before the lifecycle pump. The
+reservation and prompt survive even though the recipient departed.
+See [BUG-2222](tickets/BUG-2222-same-pass-civ-slot-reuse-cancels-the-leave-clean.md) for reproduction details.
+
+## Same-pass slot reuse can preserve a departed Creature cocoon while a new puppet is pending (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2223"></a>
+
+Start a silent puppet rebuild while the guest is in a cocoon. Let that guest leave and replace it in the same
+slot before pumping. Check the surviving active entry and the next wrap request.
+See [BUG-2223](tickets/BUG-2223-same-pass-slot-reuse-can-preserve-a-departed-cre.md) for reproduction details.
+
 ## The stage compatibility table omits active world state and voting messages (2026-12-29, review/main-c4c41e0d)
 <a id="issue-coop-2224"></a>
 
 Change just the advertised npc major revision in a compatibility fixture. WSTATE is active in Cell, Space and
 Civ, but only Civ detects the disagreement among these three.
 See [BUG-2224](tickets/BUG-2224-the-stage-compatibility-table-omits-active-world.md) for evidence and controls.
+
+## A frame-only test task blocks unrelated main-thread work in game-loop frame mode (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2225"></a>
+
+In a queue fixture enter loop frames, queue a frame-only counter followed by a normal counter and pump
+for 60 frames. Neither runs until a Present frame.
+See [BUG-2225](tickets/BUG-2225-a-frame-only-test-task-blocks-unrelated-main-thr.md) for evidence and controls.
+
+## Guest DNA wallets cross save slots when the next campaign has no wallet for that player (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2226"></a>
+
+Open two different slots named planet.spo in one session. If only the first has a guest wallet, saving the
+second can copy the first wallet into it.
+See [BUG-2226](tickets/BUG-2226-guest-dna-wallets-cross-save-slots-when-the-next.md) for evidence and controls.
+
+## The first named store can discard progress collected before the first campaign save (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2227"></a>
+
+Report Creature progress with a known planet before its first store opens. Save before the next report and
+reload. The first binding can discard the report.
+See [BUG-2227](tickets/BUG-2227-the-first-named-store-can-discard-progress-colle.md) for evidence and controls.
 
 ## The protocol check cannot detect field layout changes in Cell or Civ messages (2026-12-29, review/main-c4c41e0d)
 <a id="issue-coop-2228"></a>
@@ -900,74 +991,6 @@ See [BUG-2230](tickets/BUG-2230-an-earlier-world-state-row-can-replace-a-newer-g
 
 A stable table of thirteen eligible Tribe markers omits the last one on every refresh, even without packet loss.
 See [BUG-2231](tickets/BUG-2231-the-world-state-marker-row-repeats-the-same-twel.md) for evidence and controls.
-## Deferred lifecycle observers reorder nested events ahead of earlier queued transitions (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2214"></a>
-
-Post two events from a deferred observer and a third from the first child. The third overtakes the second only
-on the deferred path.
-See [BUG-2214](tickets/BUG-2214-deferred-lifecycle-observers-reorder-nested-even.md) for reproduction details.
-
-## A throwing lifecycle state reset can leave every later transition queued forever (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2216"></a>
-
-Throw once in a world reset or held callback, catch outside fire, then post session end. The session observer
-never runs and dispatch remains marked busy.
-See [BUG-2216](tickets/BUG-2216-a-throwing-lifecycle-state-reset-can-leave-every.md) for reproduction details.
-
-## Lifecycle lint accepts an unregistered handler when a sibling namespace registers its namesake (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2217"></a>
-
-Put two on_player_leave functions in sibling namespaces of one file and register only the first. ratchet_lint
-accepts the missing second registration.
-See [BUG-2217](tickets/BUG-2217-lifecycle-lint-accepts-an-unregistered-handler-w.md) for reproduction details.
-
-## The session lifecycle log gate loses residual owners after the first line (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2218"></a>
-
-Emit a session residual warning with test.planted_leftover first and a second owner. The normal line parser
-misses the second owner, while a flattened warning triggers the gate.
-See [BUG-2218](tickets/BUG-2218-the-session-lifecycle-log-gate-loses-residual-ow.md) for reproduction details.
-
-## A disconnect clears Creature cocoon effects before deferred teardown can stop them (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2220"></a>
-
-Disconnect with active cocoon effects while remaining in the Creature world. Pump the deferred teardown and
-compare stop and release calls with an ordinary Leave.
-See [BUG-2220](tickets/BUG-2220-a-disconnect-clears-creature-cocoon-effects-befo.md) for reproduction details.
-
-## Same-pass Civ slot reuse cancels the leave cleanup that returns reserved gifts and clears prompts (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2222"></a>
-
-Reserve an away gift for slot 2, then process leave and reuse of slot 2 before the lifecycle pump. The
-reservation and prompt survive even though the recipient departed.
-See [BUG-2222](tickets/BUG-2222-same-pass-civ-slot-reuse-cancels-the-leave-clean.md) for reproduction details.
-
-## Same-pass slot reuse can preserve a departed Creature cocoon while a new puppet is pending (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2223"></a>
-
-Start a silent puppet rebuild while the guest is in a cocoon. Let that guest leave and replace it in the same
-slot before pumping. Check the surviving active entry and the next wrap request.
-See [BUG-2223](tickets/BUG-2223-same-pass-slot-reuse-can-preserve-a-departed-cre.md) for reproduction details.
-## A temporary profile folder lookup failure can replace an existing world store with an empty snapshot (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2215"></a>
-
-Fail only the initial profile directory lookup, recover it and save the same campaign. A valid existing
-world file can be replaced before any read.
-See [BUG-2215](tickets/BUG-2215-a-temporary-profile-folder-lookup-failure-can-re.md) for evidence and controls.
-
-## Guest DNA wallets cross save slots when the next campaign has no wallet for that player (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2226"></a>
-
-Open two different slots named planet.spo in one session. If only the first has a guest wallet, saving the
-second can copy the first wallet into it.
-See [BUG-2226](tickets/BUG-2226-guest-dna-wallets-cross-save-slots-when-the-next.md) for evidence and controls.
-
-## The first named store can discard progress collected before the first campaign save (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2227"></a>
-
-Report Creature progress with a known planet before its first store opens. Save before the next report and
-reload. The first binding can discard the report.
-See [BUG-2227](tickets/BUG-2227-the-first-named-store-can-discard-progress-colle.md) for evidence and controls.
 
 ## Saving a Civ campaign outside a host session erases persisted rival nation claims (2026-12-29, review/main-c4c41e0d)
 <a id="issue-coop-2232"></a>
@@ -983,26 +1006,6 @@ Save Creature Rivals with the host, 31 historical guest keys and a new guest sor
 lost on reload. Separately, a snapshot exceeding 256 KiB can retain only the new owner marker. Both saves
 return success.
 See [BUG-2233](tickets/BUG-2233-creature-rivals-can-silently-omit-a-live-guest-at.md) for evidence and controls.
-## Repeated outside-frame wakeups bypass the frame budget even without task requeueing (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2219"></a>
-
-Queue 24 independent short outside-frame tasks. Dispatch all pending window messages before advancing the
-frame. Each wake can spend another full budget.
-See [BUG-2219](tickets/BUG-2219-repeated-outside-frame-wakeups-bypass-the-frame.md) for evidence and controls.
-
-## Dropping queued mod callbacks at unload leaves owned co-op actions unreleased (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2221"></a>
-
-Queue an F9 action with captured state, release the original row and drop the pending callback during
-reload. The queue empties but the captured state stays allocated.
-See [BUG-2221](tickets/BUG-2221-dropping-queued-mod-callbacks-at-unload-leaves-o.md) for evidence and controls.
-
-## A frame-only test task blocks unrelated main-thread work in game-loop frame mode (2026-12-29, review/main-c4c41e0d)
-<a id="issue-coop-2225"></a>
-
-In a queue fixture enter loop frames, queue a frame-only counter followed by a normal counter and pump
-for 60 frames. Neither runs until a Present frame.
-See [BUG-2225](tickets/BUG-2225-a-frame-only-test-task-blocks-unrelated-main-thr.md) for evidence and controls.
 
 ## An F9 fallback click follows a reassigned row during the half-second input lock wait (2026-12-29, review/main-c4c41e0d)
 <a id="issue-coop-2234"></a>
