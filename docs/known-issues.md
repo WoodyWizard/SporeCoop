@@ -822,3 +822,10 @@ See [BUG-2205](tickets/BUG-2205-avatar-fx-sends-a-keyed-start-without-its-matchi
 In Together, let one guest enter the Core while another is busy or restoring cargo away from
 the gate. Have the visitor leave before the reward tick can schedule the gift. The remaining
 player can miss the Staff. See [BUG-2206](tickets/BUG-2206-space-finale-loses-the-pending-staff-of-life-if.md) for controls.
+
+## A burst of queued one-shot effects can discard an avatar stop before relay (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2207"></a>
+
+Start one avatar effect and queue 255 hit effects before its stop in the next
+drain interval. The ring drops the stop before the sender can apply its exemption.
+See [BUG-2207](tickets/BUG-2207-a-burst-of-queued-one-shot-effects-can-discard-a.md) for evidence and controls.
