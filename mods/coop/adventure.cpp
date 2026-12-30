@@ -6145,7 +6145,11 @@ static void apply_leader_info(const ext::LeaderInfo& info)
             // BUG-2016: preserve shared party lives and local downed/respawn state across mid-run leader handoff.
             const PartyLivesState saved_lives = g_party_lives;
             const GuestRespawnState saved_respawn = g_guest_respawn;
+            const uint32_t old_guest_run = g_guest_journal.run_id;
             auto saved_holds = g_guest_journal.take_handoff_holds(info.mission, preserve_lives);
+            auto saved_collect = g_guest_journal.take_handoff_collect(info.mission, preserve_lives);
+            if (preserve_lives && old_guest_run != 0)
+                merge_queued_collect_jobs(saved_collect, g_adv_jobs, old_guest_run);
             reset_guest_run_state(pm, true, preserve_lives);
             host_ensure_run(pm, act >= 0 ? act : 0, state >= 0 ? state : 0);
             if (preserve_lives) {
@@ -6168,6 +6172,22 @@ static void apply_leader_info(const ext::LeaderInfo& info)
                 send_journal_entry(0, e, true);
             };
             g_host_journal.adopt_bring(g_kind6_holds, departed ? info.departed_peer : kNoLeader, welcome, restore);
+            auto native_count_of = [pm](uint32_t gact, uint32_t gslot) -> uint32_t {
+                if (pm && gact == g_host_journal.current_act) {
+                    if (uint8_t* gp = goal_slot_ptr(pm, gslot))
+                        return std::min((uint32_t)std::max(0, skg::field<int32_t>(gp, 0x04)),
+                                        wire::adventure::kMaxGoalCount);
+                }
+                return 0u;
+            };
+            auto restore_collect = [](const wire::adventure::GoalData& g) {
+                AdvNativeJob job;
+                job.kind = AdvJobKind::RestoreGoal;
+                job.run_id = g_host_journal.run_id;
+                job.goal = g;
+                queue_adv_job(std::move(job));
+            };
+            g_host_journal.adopt_collect(saved_collect, native_count_of, restore_collect);
             // Process any remaining drops before a possible party wipe seals the journal.
             if (departed)
                 on_run_leave(info.departed_peer);

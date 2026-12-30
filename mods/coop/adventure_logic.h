@@ -1518,6 +1518,32 @@ struct DeathWithAct {
     }
 };
 
+struct ConfirmedGoal {
+    uint32_t seq = 0;
+    wire::adventure::GoalData goal;
+};
+
+// Reconciles queued Collect native goal jobs from an interrupted guest run when no newer
+// journal-confirmed entry for that (act, slot) is already present (BUG-2158).
+inline void merge_queued_collect_jobs(std::map<uint64_t, ConfirmedGoal>& out, const auto& queue, uint32_t run_id)
+{
+    if (run_id == 0)
+        return;
+    for (const auto& job : queue) {
+        using Kind = decltype(job.kind);
+        if (job.run_id != run_id || job.goal.kind != kGoalKindCollect)
+            continue;
+        if (job.kind != Kind::CreditGoal && job.kind != Kind::UncreditGoal && job.kind != Kind::RestoreGoal)
+            continue;
+        if (job.goal.act > wire::adventure::kMaxAct || job.goal.slot > wire::adventure::kMaxGoalSlot)
+            continue;
+        const uint64_t key = ((uint64_t)job.goal.act << 32) | job.goal.slot;
+        auto it = out.find(key);
+        if (it == out.end() || it->second.seq == 0)
+            out[key] = {0u, job.goal};
+    }
+}
+
 struct HostJournal {
     static constexpr size_t kMaxEntries = 4096;
 
@@ -1613,6 +1639,25 @@ struct HostJournal {
             publish(*append_entry({++next_seq, kind, g}));
         }
         holds.confirmed.clear();
+    }
+
+    // Reconciles confirmed Collect goal counts across a mid-run leader handoff so paused or
+    // deferred-job followers retain authoritative progress and restore native state once on resume (BUG-2158).
+    void adopt_collect(const std::map<uint64_t, ConfirmedGoal>& confirmed, auto native_count_of, auto restore)
+    {
+        if (!active())
+            return;
+        for (const auto& [key, value] : confirmed) {
+            const auto& g = value.goal;
+            if (g.kind != kGoalKindCollect || g.act != current_act || g.slot > wire::adventure::kMaxGoalSlot)
+                continue;
+            wire::adventure::GoalData clamped = g;
+            clamped.required = std::min(clamped.required, wire::adventure::kMaxGoalCount);
+            clamped.count = std::min(clamped.count, wire::adventure::kMaxGoalCount);
+            goal_counts[key] = clamped.count;
+            if (native_count_of(clamped.act, clamped.slot) != clamped.count)
+                restore(clamped);
+        }
     }
 
     bool active() const { return run_id != 0; }
@@ -1821,6 +1866,7 @@ struct GuestJournal {
     uint8_t outcome_applied = 0;
     std::map<uint32_t, JournalEntry> pending;
     Kind6HoldTracker shared_holds;
+    std::map<uint64_t, ConfirmedGoal> confirmed_collect;
     std::unordered_map<uint32_t, uint8_t> skipped_deaths; // cumulative counts from obsolete or missing objects
     unsigned death_attempts = 0; // only the ordered head can be retried
 
@@ -1834,6 +1880,7 @@ struct GuestJournal {
         outcome_applied = 0;
         pending.clear();
         shared_holds.reset();
+        confirmed_collect.clear();
         skipped_deaths.clear();
         death_attempts = 0;
     }
@@ -1858,6 +1905,13 @@ struct GuestJournal {
         if (!continuing || mission != m)
             return {};
         return std::move(shared_holds);
+    }
+
+    std::map<uint64_t, ConfirmedGoal> take_handoff_collect(const wire::Key3& m, bool continuing)
+    {
+        if (!continuing || mission != m)
+            return {};
+        return std::move(confirmed_collect);
     }
 
     bool on_welcome(const wire::Key3& m, uint32_t new_run_id, uint32_t h_act, uint32_t h_state, uint32_t h_seq,
@@ -1885,6 +1939,10 @@ struct GuestJournal {
             return false;
         if ((e.kind == EntryKind::Goal || e.kind == EntryKind::GoalUncredit) && e.goal.kind == kGoalKindBring) {
             auto& value = shared_holds.confirmed[Kind6HoldTracker::key(e.goal.act, e.goal.slot)];
+            if (e.seq > value.seq)
+                value = {e.seq, e.goal};
+        } else if ((e.kind == EntryKind::Goal || e.kind == EntryKind::GoalUncredit) && e.goal.kind == kGoalKindCollect) {
+            auto& value = confirmed_collect[HostJournal::goal_key(e.goal.act, e.goal.slot)];
             if (e.seq > value.seq)
                 value = {e.seq, e.goal};
         }

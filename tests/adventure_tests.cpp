@@ -3189,9 +3189,158 @@ static void test_bug2154_departed_captain_rescue_filter()
     CHECK(is_rescue_candidate(gl_party, guest_leader_visitors, 1, 2));
 }
 
+static void test_bug2158_paused_collect_handoff()
+{
+    printf("adventure: BUG-2158 paused Collect leader handoff reconciles confirmed and queued progress\n");
+    using namespace adventure;
+    using namespace wire::adventure;
+    enum class JobKind { CreditGoal, UncreditGoal, RestoreGoal };
+    struct Job {
+        JobKind kind;
+        uint32_t run_id;
+        GoalData goal;
+    };
+    const wire::Key3 mission{{11, 22, 33}};
+    const GoalData collect_goal{0, 0, kGoalKindCollect, 10, 0, 2, 0, 0};
+
+    // 1. Regression: paused future leader (state 4) receives committed Collect 1/2, gets promoted,
+    // resumes (4 -> 3) restoring native 0 -> 1 once, then collects 2nd item -> finishes at 2/2.
+    {
+        HostJournal old_leader;
+        old_leader.start_run(mission, 71, 0);
+        const auto* c1 = old_leader.commit_goal_delta(collect_goal, 1);
+        CHECK(c1 && c1->seq == 1 && c1->goal.count == 1);
+
+        GuestJournal follower;
+        CHECK(follower.on_welcome(mission, 71, 0, 3, 0));
+        CHECK(follower.enqueue(*c1));
+        CHECK(follower.next_action(0, 4).kind == GuestJournal::ActionKind::None);
+        CHECK(follower.pending.size() == 1u);
+
+        uint32_t native = 0;
+        std::deque<Job> jobs;
+        auto saved_collect = follower.take_handoff_collect(mission, true);
+        merge_queued_collect_jobs(saved_collect, jobs, follower.run_id);
+        follower.reset();
+        jobs.clear();
+
+        HostJournal next_leader;
+        next_leader.start_run(mission, 72, 0);
+        next_leader.seed_goal_count(0, 0, native);
+        next_leader.adopt_collect(
+            saved_collect, [&](uint32_t act, uint32_t slot) { return (act == 0 && slot == 0) ? native : 0u; },
+            [&](const GoalData& g) { jobs.push_back({JobKind::RestoreGoal, next_leader.run_id, g}); });
+
+        CHECK(next_leader.goal_counts[HostJournal::goal_key(0, 0)] == 1u);
+        CHECK(jobs.size() == 1u && jobs.front().kind == JobKind::RestoreGoal && jobs.front().goal.count == 1u);
+
+        // Held while Esc remains open (state 4), then restored exactly once on resume (4 -> 3).
+        CHECK(should_hold_adv_jobs_queue(4, true));
+        CHECK(native == 0u);
+        CHECK(!should_hold_adv_jobs_queue(3, true));
+        unsigned native_credits = 0;
+        while (!jobs.empty()) {
+            auto job = jobs.front();
+            jobs.pop_front();
+            drain_goal_job(jobs, job, job.kind == JobKind::RestoreGoal, native, [&](bool credit) {
+                if (credit) {
+                    int s = credit_goal_steps(0, (int32_t)native, job.goal.count);
+                    native += (uint32_t)s;
+                    native_credits += (unsigned)s;
+                } else {
+                    native -= (uint32_t)uncredit_goal_steps((int32_t)native, job.goal.count);
+                }
+                return native;
+            });
+        }
+        CHECK(native == 1u && native_credits == 1u && jobs.empty());
+
+        // Second item collected -> reaches 2/2 with no duplicate.
+        const auto* c2 = next_leader.commit_goal_delta(collect_goal, 1);
+        CHECK(c2 && c2->goal.count == 2u);
+        native += (uint32_t)credit_goal_steps(0, (int32_t)native, c2->goal.count);
+        CHECK(native == 2u);
+        CHECK(next_leader.commit_goal_delta(collect_goal, 1) == nullptr);
+    }
+
+    // 2. Queued native job case: commit popped in state 3 into g_adv_jobs, then Esc opened before drain.
+    {
+        std::deque<Job> queued;
+        GoalData g = collect_goal;
+        g.count = 1;
+        queued.push_back({JobKind::CreditGoal, 88u, g});
+        queued.push_back({JobKind::CreditGoal, 99u, GoalData{0, 0, kGoalKindCollect, 10, 0, 2, 0, 2}}); // wrong run_id ignored
+        std::map<uint64_t, ConfirmedGoal> saved;
+        merge_queued_collect_jobs(saved, queued, 88u);
+        CHECK(saved.size() == 1u && saved.at(HostJournal::goal_key(0, 0)).goal.count == 1u);
+
+        HostJournal next_leader;
+        next_leader.start_run(mission, 89u, 0);
+        uint32_t native = 0;
+        std::deque<Job> restored;
+        next_leader.adopt_collect(
+            saved, [&](uint32_t, uint32_t) { return native; },
+            [&](const GoalData& gd) { restored.push_back({JobKind::RestoreGoal, next_leader.run_id, gd}); });
+        CHECK(next_leader.goal_counts[HostJournal::goal_key(0, 0)] == 1u);
+        CHECK(restored.size() == 1u && restored.front().goal.count == 1u);
+    }
+
+    // 3. Control: non-paused follower already at native 1/2 needs no redundant restore job, reaches 2/2.
+    {
+        GuestJournal follower;
+        CHECK(follower.on_welcome(mission, 71, 0, 3, 0));
+        GoalData g = collect_goal;
+        g.count = 1;
+        CHECK(follower.enqueue({1, EntryKind::Goal, g}));
+        auto a = follower.next_action(0, 3);
+        CHECK(a.kind == GuestJournal::ActionKind::ApplyGoal && a.entry.goal.count == 1u);
+        uint32_t native = a.entry.goal.count;
+
+        auto saved = follower.take_handoff_collect(mission, true);
+        HostJournal next_leader;
+        next_leader.start_run(mission, 72, 0);
+        next_leader.seed_goal_count(0, 0, native);
+        size_t restore_jobs = 0;
+        next_leader.adopt_collect(
+            saved, [&](uint32_t, uint32_t) { return native; },
+            [&](const GoalData&) { ++restore_jobs; });
+        CHECK(restore_jobs == 0u);
+        CHECK(next_leader.goal_counts[HostJournal::goal_key(0, 0)] == 1u);
+        const auto* c2 = next_leader.commit_goal_delta(collect_goal, 1);
+        CHECK(c2 && c2->goal.count == 2u);
+    }
+
+    // 4. Isolation controls: genuine restart (continuing=false), wrong mission, wrong act, and reset clear state.
+    {
+        GuestJournal follower;
+        CHECK(follower.on_welcome(mission, 71, 0, 3, 0));
+        GoalData g = collect_goal;
+        g.count = 1;
+        CHECK(follower.enqueue({1, EntryKind::Goal, g}));
+        CHECK(follower.take_handoff_collect(mission, false).empty());
+        CHECK(follower.take_handoff_collect(wire::Key3{{99, 88, 77}}, true).empty());
+        auto saved = follower.take_handoff_collect(mission, true);
+        CHECK(saved.size() == 1u);
+
+        // Act mismatch (new run already in Act 1) must ignore Act 0 Collect state.
+        HostJournal act1_leader;
+        act1_leader.start_run(mission, 73, 1);
+        size_t jobs = 0;
+        act1_leader.adopt_collect(saved, [](uint32_t, uint32_t) { return 0u; }, [&](const GoalData&) { ++jobs; });
+        CHECK(jobs == 0u && act1_leader.goal_counts.empty());
+
+        // Genuine restart via reset() leaves confirmed_collect empty.
+        CHECK(follower.enqueue({2, EntryKind::Goal, g}));
+        CHECK(!follower.confirmed_collect.empty());
+        follower.reset();
+        CHECK(follower.confirmed_collect.empty());
+    }
+}
+
 int main()
 {
     test_bug2154_departed_captain_rescue_filter();
+    test_bug2158_paused_collect_handoff();
     test_paused_bring_handoff();
     test_large_bring_departure();
     test_bring_local_delta_between_ticks();
