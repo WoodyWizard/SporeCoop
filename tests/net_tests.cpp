@@ -8396,6 +8396,166 @@ static void test_net10_rtt_rto_clamp()
     }
 }
 
+// BUG-2229: host stage-compatibility notice suppression must be scoped to a peer connection and
+// family rather than a recycled player slot, while still suppressing repeats for an unchanged peer
+// and keeping the separate guest-side path intact.
+static void test_bug2229_compat_warning_scoped_to_connection()
+{
+    printf("host stage compat warning scoped to peer connection on slot reuse (BUG-2229)\n");
+    constexpr uint32_t kCreature = 0x1654C01, kSpace = 0x1654C05;
+    struct Link {
+        FakeNet net;
+        Session s;
+        Link()
+        {
+            s.set_transport(&net);
+            s.clock = fake_ms;
+        }
+        void join(const std::string& who, uint16_t port)
+        {
+            std::string err;
+            CHECK(s.join("127.0.0.1:47810", who, err));
+            net.port = port;
+        }
+    };
+    auto route = [](Link& src, std::initializer_list<Link*> dsts) {
+        for (auto& [end, d] : src.net.out)
+            for (Link* l : dsts)
+                if (l->net.port == end.port)
+                    l->net.in.push_back({ep4(127, 0, 0, 1, src.net.port), d});
+        src.net.out.clear();
+    };
+    auto run_case = [&](int mode_kind) {
+        // mode_kind: 0 = B in slot 2 (A stays), 1 = A leaves & B reuses slot 1, 2 = A kicked & B reuses slot 1
+        g_fake_ms = 5000;
+        Link h, a, b;
+        std::string err;
+        h.s.mode = kCreature;
+        for (auto& f : h.s.families)
+            if (f.family == (uint8_t)Family::space)
+                f.rev++;
+        int host_warns = 0;
+        uint8_t last_warn_id = 0xFF;
+        int a_notices = 0, b_notices = 0;
+        h.s.cb.compat = [&](uint8_t id, const std::string& text, bool refused) {
+            CHECK(!refused);
+            CHECK(text.find("Space") != std::string::npos);
+            host_warns++;
+            last_warn_id = id;
+        };
+        a.s.cb.custom = [&](uint8_t t, uint8_t, Reader& r) {
+            if (t == MSG_NOTICE && r.str8().find("Space") != std::string::npos)
+                a_notices++;
+        };
+        b.s.cb.custom = [&](uint8_t t, uint8_t, Reader& r) {
+            if (t == MSG_NOTICE && r.str8().find("Space") != std::string::npos)
+                b_notices++;
+        };
+        CHECK(h.s.host(47810, "Host", err));
+        auto advance = [&]() {
+            for (int i = 0; i < 12; i++) {
+                g_fake_ms += 16;
+                for (Link* p : {&a, &b}) {
+                    p->s.update();
+                    route(*p, {&h});
+                }
+                h.s.update();
+                route(h, {&a, &b});
+            }
+        };
+        a.join("First", 50001);
+        advance();
+        CHECK(a.s.connected() && a.s.my_id() == 1);
+        h.s.mode = kSpace;
+        advance();
+        CHECK(host_warns == 1 && last_warn_id == 1 && a_notices == 1);
+        // Control: unchanged peer A must NOT receive a repeat warning or notice on re-entry.
+        h.s.mode = kCreature;
+        advance();
+        h.s.mode = kSpace;
+        advance();
+        CHECK(host_warns == 1 && a_notices == 1);
+        h.s.mode = kCreature;
+        advance();
+        if (mode_kind == 1) {
+            a.s.leave("left");
+            advance();
+            CHECK(h.s.players().size() == 1);
+        } else if (mode_kind == 2) {
+            CHECK(h.s.kick(1, "bye"));
+            advance();
+            CHECK(h.s.players().size() == 1);
+        }
+        b.join("Second", 50002);
+        advance();
+        CHECK(b.s.connected());
+        const uint8_t expected_slot = mode_kind == 0 ? 2 : 1;
+        CHECK(b.s.my_id() == expected_slot);
+        const int before = host_warns;
+        h.s.mode = kSpace;
+        advance();
+        CHECK(host_warns - before == 1);
+        CHECK(last_warn_id == expected_slot);
+        CHECK(b_notices == 1);
+        CHECK(a_notices == 1);
+        // Control: unchanged peer B must NOT repeat either.
+        h.s.mode = kCreature;
+        advance();
+        h.s.mode = kSpace;
+        advance();
+        CHECK(host_warns - before == 1 && b_notices == 1 && a_notices == 1);
+    };
+    run_case(0);
+    run_case(1);
+    run_case(2);
+
+    // Control: separate guest-side path warns once per family on host stage change and does not repeat.
+    {
+        g_fake_ms = 5000;
+        Link h, g;
+        std::string err;
+        h.s.mode = kCreature;
+        for (auto& f : h.s.families)
+            if (f.family == (uint8_t)Family::space)
+                f.rev++;
+        int guest_warns = 0;
+        g.s.cb.player_state = [](const PlayerState&) {};
+        g.s.cb.compat = [&](uint8_t id, const std::string& text, bool refused) {
+            CHECK(id == 0 && !refused && text.find("Space") != std::string::npos);
+            guest_warns++;
+        };
+        CHECK(h.s.host(47810, "Host", err));
+        auto advance = [&]() {
+            for (int i = 0; i < 12; i++) {
+                g_fake_ms += 16;
+                g.s.update();
+                route(g, {&h});
+                h.s.update();
+                route(h, {&g});
+            }
+        };
+        g.join("Guest", 50010);
+        advance();
+        CHECK(g.s.connected());
+        PlayerState st;
+        st.mode = kCreature;
+        h.s.send_state(st);
+        advance();
+        CHECK(guest_warns == 0);
+        st.mode = kSpace;
+        h.s.send_state(st);
+        advance();
+        CHECK(guest_warns == 1);
+        st.mode = kCreature;
+        h.s.send_state(st);
+        advance();
+        st.mode = kSpace;
+        h.s.send_state(st);
+        advance();
+        CHECK(guest_warns == 1);
+    }
+}
+
 int main(int argc, char** argv)
 {
     if (argc == 2 && std::string(argv[1]) == "--fakepeer-host")
@@ -8612,6 +8772,7 @@ int main(int argc, char** argv)
         {"test_bug2130_initial_pose_after_welcome", test_bug2130_initial_pose_after_welcome},
         {"test_net07_dbpf_reject_oob_entries", test_net07_dbpf_reject_oob_entries},
         {"test_net10_rtt_rto_clamp", test_net10_rtt_rto_clamp},
+        {"test_bug2229_compat_warning_scoped_to_connection", test_bug2229_compat_warning_scoped_to_connection},
     };
     for (const auto& name : g_only) {
         if (std::none_of(std::begin(tests), std::end(tests), [&](auto& t) { return name == t.first; })) {

@@ -78,7 +78,6 @@ bool Session::host(uint16_t port, const std::string& name, std::string& err)
     seen_tokens_.clear();
     host_mode_seen_ = 0; // B6: the first update() checks the stage
     host_state_seen_ = false;
-    compat_warned_.clear();
     dropped_names_.clear();
     lan_id_ = new_conn_id(now(), tr_->local_port() ^ 0x4C414E00u); // BUG-0210: new per hosted game
     logf(cb, "hosting on UDP port %u", tr_->local_port());
@@ -136,7 +135,6 @@ bool Session::join(const std::string& addr, const std::string& name, std::string
     welcome_world_ = 0;
     host_mode_seen_ = 0;
     host_state_seen_ = false;
-    compat_warned_.clear();
     join_started_ = now();
     if (!host_name.empty()) {
         auto l = std::make_shared<Lookup>();
@@ -1383,8 +1381,8 @@ bool Session::host_compat(Peer& p, uint32_t host_mode)
         leave("rejected");
         return false;
     }
-    if (std::find(compat_warned_.begin(), compat_warned_.end(), c.family) == compat_warned_.end()) {
-        compat_warned_.push_back(c.family);
+    if (std::find(p.compat_warned.begin(), p.compat_warned.end(), c.family) == p.compat_warned.end()) {
+        p.compat_warned.push_back(c.family);
         std::string t = compat::stage_warn_text(p.name.empty() ? "the host" : p.name, p.version, c);
         logf(cb, "%s", t.c_str());
         if (cb.compat)
@@ -1410,18 +1408,18 @@ void Session::stage_compat()
         if (!o->accepted || o->bye)
             continue;
         compat::Conflict c = compat::conflict(families, o->families, o->has_families, mode);
-        uint32_t key = ((uint32_t)o->id << 8) | c.family;
-        if (!c.any || std::find(compat_warned_.begin(), compat_warned_.end(), key) != compat_warned_.end())
+        if (!c.any || std::find(o->compat_warned.begin(), o->compat_warned.end(), c.family) != o->compat_warned.end())
             continue;
-        compat_warned_.push_back(key);
+        o->compat_warned.push_back(c.family);
         std::string t = compat::stage_warn_text(o->name, o->version, c);
         logf(cb, "%s", t.c_str());
-        uint8_t pid = o->id;
+        const uint8_t pid = o->id;
+        const uint32_t conn_id = o->conn.conn_id;
         if (cb.compat)
             cb.compat(pid, t, false);
         if (role_ != Role::Host || gen_ != g0 || leave_pending_)
             return;
-        if (i >= peers_.size() || peers_[i]->id != pid)
+        if (i >= peers_.size() || peers_[i]->id != pid || peers_[i]->conn.conn_id != conn_id || peers_[i]->bye)
             continue;
         Writer w; // the guest (any version) sees the host's line too: a notice is shown by every 0.7.x
         w.str8(compat::stage_warn_text(my_name_, version, compat::Conflict{true, c.family, c.theirs, c.mine}));
