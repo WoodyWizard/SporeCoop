@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <map>
 #include <string>
 #include <vector>
@@ -1168,6 +1169,166 @@ struct GuestSoloHandoff {
         host_supports_ack = false;
     }
 };
+
+// BUG-2202: Unified species snapshot limits including the synthetic allied home row, complete-payload codec,
+// and explicit legacy-peer limit handling without silent partial truncation.
+constexpr size_t kSpeciesNativeMax = 512;
+constexpr size_t kSpeciesSnapshotMax = kSpeciesNativeMax + 1; // 512 native rows + 1 synthetic home row
+constexpr size_t kSpeciesLegacyMax = 512;                     // hard loop bound of <= 0.8.15 readers
+constexpr uint8_t kSocialKindCaps = 12;                       // MSG_SOCIAL capability ping (ignored by <= 0.8.15 hosts)
+constexpr uint16_t kSpeciesCapMagic = 0x5350u;                // 'SP'
+
+struct SpeciesRow {
+    uint32_t key[3]{};
+    int32_t relation = 0;
+    uint32_t x = 0, impressed = 0, killed = 0;
+    bool operator==(const SpeciesRow& o) const
+    {
+        return std::memcmp(key, o.key, sizeof key) == 0 && relation == o.relation && x == o.x &&
+               impressed == o.impressed && killed == o.killed;
+    }
+};
+
+template <typename Row>
+inline std::vector<Row> build_species_snapshot(std::vector<Row> native_rows, bool ensure_home_allied,
+                                               const uint32_t home_key[3], bool* out_home_added = nullptr)
+{
+    if (out_home_added)
+        *out_home_added = false;
+    if (native_rows.size() > kSpeciesNativeMax)
+        native_rows.resize(kSpeciesNativeMax);
+    if (ensure_home_allied && home_key && home_key[0] != 0) {
+        bool found = false;
+        for (auto& r : native_rows) {
+            if (std::memcmp(r.key, home_key, sizeof r.key) == 0) {
+                if (r.relation != 6) {
+                    r.relation = 6;
+                    if (out_home_added)
+                        *out_home_added = true;
+                }
+                found = true;
+                break;
+            }
+        }
+        if (!found && native_rows.size() < kSpeciesSnapshotMax) {
+            native_rows.push_back({{home_key[0], home_key[1], home_key[2]}, 6, 0, 0, 0});
+            if (out_home_added)
+                *out_home_added = true;
+        }
+    }
+    std::sort(native_rows.begin(), native_rows.end(), [](const Row& a, const Row& b) {
+        return std::memcmp(a.key, b.key, sizeof a.key) < 0;
+    });
+    return native_rows;
+}
+
+template <typename Row>
+inline bool write_species_table(net::Writer& w, const std::vector<Row>& t, size_t max_rows = kSpeciesSnapshotMax)
+{
+    if (t.size() > max_rows || t.size() > kSpeciesSnapshotMax)
+        return false;
+    w.u16(static_cast<uint16_t>(t.size()));
+    for (const auto& r : t) {
+        w.u32(r.key[0]);
+        w.u32(r.key[1]);
+        w.u32(r.key[2]);
+        w.u32(static_cast<uint32_t>(r.relation));
+        w.u32(r.x);
+        w.u32(r.impressed);
+        w.u32(r.killed);
+    }
+    return true;
+}
+
+// Decode a complete MSG_SPECIES payload. Rejects any snapshot whose declared count exceeds `max_rows`,
+// is truncated, or leaves trailing unread bytes so a partial prefix is never silently published.
+template <typename Row, typename MapLocalFn>
+inline bool decode_species_table(net::Reader& r, std::vector<Row>& out, MapLocalFn&& local_instance_of,
+                                 size_t max_rows = kSpeciesSnapshotMax)
+{
+    out.clear();
+    const uint16_t n = r.u16();
+    if (!r.ok() || n > max_rows || n > kSpeciesSnapshotMax)
+        return false;
+    std::vector<Row> parsed;
+    parsed.reserve(n);
+    for (uint16_t i = 0; i < n && r.ok(); ++i) {
+        Row s{};
+        s.key[0] = r.u32();
+        s.key[1] = r.u32();
+        s.key[2] = r.u32();
+        s.relation = static_cast<int32_t>(r.u32());
+        s.x = r.u32();
+        s.impressed = r.u32();
+        s.killed = r.u32();
+        if (!r.ok())
+            return false;
+        parsed.push_back(s);
+        const uint32_t lk_inst = local_instance_of(s.key[0], s.key[1], s.key[2]);
+        if (lk_inst != s.key[0]) {
+            s.key[0] = lk_inst;
+            parsed.push_back(s);
+        }
+    }
+    if (!r.ok() || r.left() != 0)
+        return false;
+    out = std::move(parsed);
+    return true;
+}
+
+struct SpeciesPeerCaps {
+    static constexpr size_t kSlots = 8;
+    size_t max_rows[kSlots]{}; // 0 = legacy default (kSpeciesLegacyMax = 512)
+
+    size_t limit_for(uint8_t id) const
+    {
+        if (id == 0 || id >= kSlots || max_rows[id] < kSpeciesLegacyMax)
+            return kSpeciesLegacyMax;
+        return std::min(max_rows[id], kSpeciesSnapshotMax);
+    }
+
+    bool note_cap(uint8_t id, uint16_t advertised_rows)
+    {
+        if (id == 0 || id >= kSlots || advertised_rows < kSpeciesLegacyMax)
+            return false;
+        const size_t clamped = std::min<size_t>(advertised_rows, kSpeciesSnapshotMax);
+        const bool raised = clamped > limit_for(id);
+        max_rows[id] = clamped;
+        return raised;
+    }
+
+    bool can_send(uint8_t id, size_t row_count) const { return row_count <= limit_for(id); }
+
+    void forget(uint8_t id)
+    {
+        if (id < kSlots)
+            max_rows[id] = 0;
+    }
+
+    void reset()
+    {
+        for (auto& m : max_rows)
+            m = 0;
+    }
+};
+
+inline void write_species_cap(net::Writer& w, uint16_t max_rows = static_cast<uint16_t>(kSpeciesSnapshotMax))
+{
+    w.u8(kSocialKindCaps);
+    w.u16(kSpeciesCapMagic);
+    w.u16(max_rows);
+}
+
+inline bool read_species_cap_body(uint16_t id, net::Reader& r, uint16_t& out_max_rows)
+{
+    if (id != kSpeciesCapMagic)
+        return false;
+    const uint16_t rows = r.u16();
+    if (!r.ok() || rows < kSpeciesLegacyMax)
+        return false;
+    out_max_rows = rows;
+    return true;
+}
 
 } // namespace social_logic
 

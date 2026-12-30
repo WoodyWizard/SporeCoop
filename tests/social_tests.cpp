@@ -1086,6 +1086,147 @@ static void test_bug2196_delayed_solo_handoff()
     }
 }
 
+static void test_bug2202_species_snapshot_limit()
+{
+    using namespace social_logic;
+    auto id_map = [](uint32_t inst, uint32_t, uint32_t) { return inst; };
+
+    auto make_native = [](size_t count) {
+        std::vector<SpeciesRow> rows;
+        rows.reserve(count);
+        // Little-endian memcmp compares low byte of key[0] first; keep low byte in 0x10..0xEF so we can place
+        // a synthetic home key strictly before all native rows (low byte 0x01) or strictly after all (low byte 0xFF).
+        for (size_t i = 0; i < count; ++i) {
+            const uint32_t inst = (static_cast<uint32_t>(i + 1) << 8) | 0x20u;
+            rows.push_back({{inst, 1u, 2u}, 3, 0, 0, 0});
+        }
+        return rows;
+    };
+
+    const uint32_t home_first[3] = {0x00000001u, 1u, 2u}; // sorts strictly before every native row
+    const uint32_t home_last[3] = {0xFFFFFFFFu, 1u, 2u};  // sorts strictly after every native row
+
+    // 1) 511 and 512 native rows plus missing home sorted FIRST and LAST on capable reader (513 limit).
+    for (size_t n_native : {size_t(511), size_t(512)}) {
+        for (const uint32_t* hk : {home_first, home_last}) {
+            auto native = make_native(n_native);
+            bool added = false;
+            auto snap = build_species_snapshot(native, true, hk, &added);
+            assert(added);
+            assert(snap.size() == n_native + 1);
+            assert(snap.size() <= kSpeciesSnapshotMax);
+            if (hk == home_first)
+                assert(snap.front().key[0] == hk[0] && snap.front().relation == 6);
+            else
+                assert(snap.back().key[0] == hk[0] && snap.back().relation == 6);
+
+            net::Writer w;
+            assert(write_species_table(w, snap, kSpeciesSnapshotMax));
+            net::Reader r(w.data.data(), w.data.size());
+            std::vector<SpeciesRow> decoded;
+            assert(decode_species_table(r, decoded, id_map, kSpeciesSnapshotMax));
+            assert(r.left() == 0); // full payload consumed
+            assert(decoded == snap);
+            const bool home_allied = std::any_of(decoded.begin(), decoded.end(), [&](const SpeciesRow& row) {
+                return row.key[0] == hk[0] && row.relation == 6;
+            });
+            assert(home_allied);
+
+            // Legacy 512-row reader: 512 rows succeed cleanly; 513 rows MUST be rejected (no silent partial table).
+            net::Reader r_leg(w.data.data(), w.data.size());
+            std::vector<SpeciesRow> leg_out;
+            const bool leg_ok = decode_species_table(r_leg, leg_out, id_map, kSpeciesLegacyMax);
+            if (n_native == 511) {
+                assert(leg_ok && r_leg.left() == 0 && leg_out == snap);
+            } else {
+                assert(!leg_ok && leg_out.empty());
+            }
+        }
+    }
+
+    // 2) Host-side peer capability tracking prevents sending a 513-row table to a legacy 512-limit reader.
+    {
+        SpeciesPeerCaps caps;
+        assert(caps.limit_for(1) == kSpeciesLegacyMax);
+        assert(caps.can_send(1, 512));
+        assert(!caps.can_send(1, 513)); // no silent partial legacy table!
+
+        net::Writer cw;
+        write_species_cap(cw, static_cast<uint16_t>(kSpeciesSnapshotMax));
+        net::Reader cr(cw.data.data(), cw.data.size());
+        assert(cr.u8() == kSocialKindCaps);
+        const uint16_t cid = cr.u16();
+        uint16_t advertised = 0;
+        assert(read_species_cap_body(cid, cr, advertised) && advertised == kSpeciesSnapshotMax && cr.left() == 0);
+        assert(caps.note_cap(1, advertised));
+        assert(caps.limit_for(1) == kSpeciesSnapshotMax);
+        assert(caps.can_send(1, 513));
+
+        // Slot departure clears capability back to legacy default for next occupant.
+        caps.forget(1);
+        assert(caps.limit_for(1) == kSpeciesLegacyMax);
+        assert(!caps.can_send(1, 513));
+    }
+
+    // 3) 512 native rows where home is ALREADY present updates relation=6 in place (stays 512 rows, works everywhere).
+    {
+        auto native = make_native(512);
+        const uint32_t existing_home[3] = {native[250].key[0], native[250].key[1], native[250].key[2]};
+        bool added = false;
+        auto snap = build_species_snapshot(native, true, existing_home, &added);
+        assert(added && snap.size() == 512);
+        net::Writer w;
+        assert(write_species_table(w, snap, kSpeciesLegacyMax));
+        net::Reader r(w.data.data(), w.data.size());
+        std::vector<SpeciesRow> decoded;
+        assert(decode_species_table(r, decoded, id_map, kSpeciesLegacyMax));
+        assert(r.left() == 0 && decoded.size() == 512);
+    }
+
+    // 4) Oversized (514), truncated, and trailing-garbage payloads are rejected without publishing partial data.
+    {
+        net::Writer w_over;
+        w_over.u16(514);
+        for (int i = 0; i < 514; ++i) {
+            w_over.u32((uint32_t)(i + 1));
+            w_over.u32(1);
+            w_over.u32(2);
+            w_over.u32(3);
+            w_over.u32(0);
+            w_over.u32(0);
+            w_over.u32(0);
+        }
+        net::Reader r_over(w_over.data.data(), w_over.data.size());
+        std::vector<SpeciesRow> out;
+        assert(!decode_species_table(r_over, out, id_map, kSpeciesSnapshotMax) && out.empty());
+
+        auto snap2 = build_species_snapshot(make_native(2), false, nullptr);
+        net::Writer w_ok;
+        assert(write_species_table(w_ok, snap2));
+        // Truncated payload
+        net::Reader r_trunc(w_ok.data.data(), w_ok.data.size() - 4);
+        assert(!decode_species_table(r_trunc, out, id_map, kSpeciesSnapshotMax) && out.empty());
+        // Trailing garbage byte
+        w_ok.u8(0xAA);
+        net::Reader r_trail(w_ok.data.data(), w_ok.data.size());
+        assert(!decode_species_table(r_trail, out, id_map, kSpeciesSnapshotMax) && out.empty());
+    }
+
+    // 5) Guest local_species alias expansion preserves host key + local alias while consuming exact wire bytes.
+    {
+        auto snap = build_species_snapshot(make_native(512), true, home_last);
+        net::Writer w;
+        assert(write_species_table(w, snap, kSpeciesSnapshotMax));
+        net::Reader r(w.data.data(), w.data.size());
+        std::vector<SpeciesRow> decoded;
+        auto map_one = [&](uint32_t inst, uint32_t, uint32_t) {
+            return inst == home_last[0] ? 0x00DEAD01u : inst;
+        };
+        assert(decode_species_table(r, decoded, map_one, kSpeciesSnapshotMax));
+        assert(r.left() == 0 && decoded.size() == 514); // 513 wire rows + 1 local alias
+    }
+}
+
 int main()
 {
     test_meter_queue();
@@ -1098,5 +1239,6 @@ int main()
     test_bug2185_pending_solo_slot_reuse();
     test_bug2188_owed_goal_reporter_exemption();
     test_bug2196_delayed_solo_handoff();
+    test_bug2202_species_snapshot_limit();
     std::puts("social_tests: OK");
 }
