@@ -339,6 +339,7 @@ void apply_frame_limit()
 // ---- Borderless windowed mode (BUG-0865) ----
 static skdisp::BorderlessState g_bl{};
 static bool g_bl_loaded = false;
+static bool g_bl_capture_warned = false;
 static WINDOWPLACEMENT g_bl_wp{};
 
 static void borderless_ensure_loaded()
@@ -378,6 +379,9 @@ void borderless_video_mode(bool windowed)
     g_bl.video_windowed = windowed;
     if (!windowed) {
         g_bl.applied = false;
+        g_bl.have_saved = false;
+        g_bl.have_saved_rect = false;
+        g_bl_capture_warned = false;
         return;
     }
     if (g_bl.enabled && fixed(g_fix_borderless))
@@ -390,47 +394,85 @@ void maintain_borderless()
     HWND w = (HWND)game_window();
     if (!w || !IsWindow(w) || IsIconic(w))
         return;
-    uint32_t cur_style = (uint32_t)GetWindowLongW(w, GWL_STYLE);
-    uint32_t cur_ex = (uint32_t)GetWindowLongW(w, GWL_EXSTYLE);
-    RECT wr{};
-    GetWindowRect(w, &wr);
-    skdisp::RectI cur_rect{(int32_t)wr.left, (int32_t)wr.top, (int32_t)wr.right, (int32_t)wr.bottom};
-    skdisp::RectI mon{};
-    monitor_rect_of(w, mon);
-    skdisp::BorderlessAction act = skdisp::decide_borderless(g_bl, fixed(g_fix_borderless), cur_style, cur_rect, mon);
-    if (act == skdisp::BorderlessAction::Apply) {
-        if (!g_bl.applied) {
-            g_bl.saved_style = cur_style;
-            g_bl.saved_exstyle = cur_ex;
-            g_bl.saved_rect = cur_rect;
+    skdisp::RectI applied_mon{};
+    uint32_t applied_style = (uint32_t)GetWindowLongW(w, GWL_STYLE);
+    struct WinOps {
+        HWND w;
+        skdisp::RectI& applied_mon;
+        uint32_t& applied_style;
+        uint32_t get_style() const { return (uint32_t)GetWindowLongW(w, GWL_STYLE); }
+        uint32_t get_exstyle() const { return (uint32_t)GetWindowLongW(w, GWL_EXSTYLE); }
+        bool get_rect(skdisp::RectI& out) const
+        {
+            RECT wr{};
+            if (!GetWindowRect(w, &wr))
+                return false;
+            out = {(int32_t)wr.left, (int32_t)wr.top, (int32_t)wr.right, (int32_t)wr.bottom};
+            return out.valid();
+        }
+        bool get_monitor_rect(skdisp::RectI& out) const { return monitor_rect_of(w, out); }
+        bool capture_placement() const
+        {
             g_bl_wp = {};
             g_bl_wp.length = sizeof g_bl_wp;
-            g_bl.have_saved = GetWindowPlacement(w, &g_bl_wp) != FALSE;
+            return GetWindowPlacement(w, &g_bl_wp) != FALSE;
         }
-        uint32_t ns = skdisp::borderless_style(cur_style);
-        uint32_t nex = skdisp::borderless_exstyle(cur_ex);
-        if (ns != cur_style)
-            SetWindowLongW(w, GWL_STYLE, (LONG)ns);
-        if (nex != cur_ex)
-            SetWindowLongW(w, GWL_EXSTYLE, (LONG)nex);
-        SetWindowPos(w, HWND_TOP, mon.left, mon.top, mon.width(), mon.height(),
-                     SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_NOACTIVATE);
-        g_bl.applied = true;
-        SKLOG(SK_INFO, "borderless: applied (%d,%d)-(%d,%d) style=0x%08X", mon.left, mon.top, mon.right, mon.bottom,
-              ns);
-    } else if (act == skdisp::BorderlessAction::Restore) {
-        // When SetWindowPlacement restores SW_SHOWMAXIMIZED, strip WS_MAXIMIZE from saved_style first so
-        // SetWindowPlacement performs the clean normal->maximized transition and keeps rcNormalPosition.
-        uint32_t restore_style = g_bl.have_saved ? (g_bl.saved_style & ~skdisp::kStyleMaximize) : g_bl.saved_style;
-        SetWindowLongW(w, GWL_STYLE, (LONG)restore_style);
-        SetWindowLongW(w, GWL_EXSTYLE, (LONG)g_bl.saved_exstyle);
-        if (g_bl.have_saved)
-            SetWindowPlacement(w, &g_bl_wp);
-        SetWindowPos(w, nullptr, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-        g_bl.applied = false;
-        SKLOG(SK_INFO, "borderless: restored style=0x%08X rect=(%d,%d)-(%d,%d)", g_bl.saved_style, g_bl.saved_rect.left,
-              g_bl.saved_rect.top, g_bl.saved_rect.right, g_bl.saved_rect.bottom);
+        void set_style(uint32_t s) const
+        {
+            applied_style = s;
+            SetWindowLongW(w, GWL_STYLE, (LONG)s);
+        }
+        void set_exstyle(uint32_t ex) const { SetWindowLongW(w, GWL_EXSTYLE, (LONG)ex); }
+        bool apply_pos(const skdisp::RectI& mon) const
+        {
+            applied_mon = mon;
+            return SetWindowPos(w, HWND_TOP, mon.left, mon.top, mon.width(), mon.height(),
+                                SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_NOACTIVATE) != FALSE;
+        }
+        bool restore_placement() const { return SetWindowPlacement(w, &g_bl_wp) != FALSE; }
+        bool restore_rect(const skdisp::RectI& r) const
+        {
+            return SetWindowPos(w, nullptr, r.left, r.top, r.width(), r.height(),
+                                SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED) != FALSE;
+        }
+        bool apply_frame_changed() const
+        {
+            return SetWindowPos(w, nullptr, 0, 0, 0, 0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED) != FALSE;
+        }
+    } ops{w, applied_mon, applied_style};
+
+    const skdisp::RectI saved_rect_before = g_bl.saved_rect;
+    const uint32_t saved_style_before = g_bl.saved_style;
+    const auto res = skdisp::step_borderless(g_bl, fixed(g_fix_borderless), ops);
+    switch (res) {
+    case skdisp::BorderlessStepResult::Applied:
+        g_bl_capture_warned = false;
+        SKLOG(SK_INFO, "borderless: applied (%d,%d)-(%d,%d) style=0x%08X", applied_mon.left, applied_mon.top,
+              applied_mon.right, applied_mon.bottom, applied_style);
+        break;
+    case skdisp::BorderlessStepResult::DeferredCaptureFailed:
+        if (!g_bl_capture_warned) {
+            g_bl_capture_warned = true;
+            SKLOG(SK_WARN, "borderless: GetWindowPlacement failed; deferring apply until snapshot succeeds");
+        }
+        break;
+    case skdisp::BorderlessStepResult::RestoredPlacement:
+        g_bl_capture_warned = false;
+        SKLOG(SK_INFO, "borderless: restored style=0x%08X rect=(%d,%d)-(%d,%d)", saved_style_before,
+              saved_rect_before.left, saved_rect_before.top, saved_rect_before.right, saved_rect_before.bottom);
+        break;
+    case skdisp::BorderlessStepResult::RestoredFallbackRect:
+        g_bl_capture_warned = false;
+        SKLOG(SK_WARN, "borderless: SetWindowPlacement failed; restored fallback style=0x%08X rect=(%d,%d)-(%d,%d)",
+              saved_style_before, saved_rect_before.left, saved_rect_before.top, saved_rect_before.right,
+              saved_rect_before.bottom);
+        break;
+    case skdisp::BorderlessStepResult::RestoreFailed:
+        SKLOG(SK_WARN, "borderless: restore failed; keeping saved placement for retry");
+        break;
+    case skdisp::BorderlessStepResult::Noop:
+        break;
     }
 }
 

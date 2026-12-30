@@ -222,6 +222,219 @@ static void test_borderless_logic()
     CHECK(decide_borderless(st, false, stripped, mon_rect, mon_rect) == BorderlessAction::Restore);
 }
 
+static void test_borderless_placement_recovery_bug2192()
+{
+    using namespace skdisp;
+    constexpr uint32_t kWsVisible = 0x10000000u;
+    constexpr uint32_t kOrigStyle = kWsVisible | kStyleOverlappedWindow;
+    constexpr uint32_t kOrigEx = 0x00040000u | kExBorderMask;
+    const RectI mon1{0, 0, 1920, 1080};
+    const RectI mon2{1920, 0, 4480, 1440};
+    const RectI win_on_mon1{20, 30, 820, 630};
+    const RectI win_on_mon2{2040, 120, 3320, 840};
+
+    struct FakeWin {
+        uint32_t style = kOrigStyle;
+        uint32_t ex = kOrigEx;
+        RectI rect{};
+        bool maximized = false;
+        RectI wp_normal_rect{};
+        bool wp_maximized = false;
+        bool wp_valid = false;
+        bool allow_capture = true;
+        bool allow_restore_wp = true;
+        bool allow_restore_rect = true;
+        bool allow_get_rect = true;
+        int capture_calls = 0;
+        int restore_wp_calls = 0;
+        int restore_rect_calls = 0;
+        int style_writes = 0;
+        int apply_pos_calls = 0;
+
+        RectI monitor_for(const RectI& r) const
+        {
+            const int32_t cx = (r.left + r.right) / 2;
+            return cx >= 1920 ? RectI{1920, 0, 4480, 1440} : RectI{0, 0, 1920, 1080};
+        }
+
+        uint32_t get_style() const { return style; }
+        uint32_t get_exstyle() const { return ex; }
+        bool get_rect(RectI& out) const
+        {
+            if (!allow_get_rect)
+                return false;
+            out = rect;
+            return out.valid();
+        }
+        bool get_monitor_rect(RectI& out) const
+        {
+            out = monitor_for(rect);
+            return out.valid();
+        }
+        bool capture_placement()
+        {
+            capture_calls++;
+            if (!allow_capture)
+                return false;
+            wp_normal_rect = rect;
+            wp_maximized = (style & kStyleMaximize) != 0;
+            wp_valid = true;
+            return true;
+        }
+        void set_style(uint32_t s)
+        {
+            style_writes++;
+            style = s;
+        }
+        void set_exstyle(uint32_t nex) { ex = nex; }
+        bool apply_pos(const RectI& mon)
+        {
+            apply_pos_calls++;
+            rect = mon;
+            return true;
+        }
+        bool restore_placement()
+        {
+            restore_wp_calls++;
+            if (!allow_restore_wp || !wp_valid)
+                return false;
+            rect = wp_normal_rect;
+            if (wp_maximized)
+                style |= kStyleMaximize;
+            maximized = wp_maximized;
+            return true;
+        }
+        bool restore_rect(const RectI& r)
+        {
+            restore_rect_calls++;
+            if (!allow_restore_rect || !r.valid())
+                return false;
+            rect = r;
+            return true;
+        }
+        bool apply_frame_changed() const { return true; }
+    };
+
+    // 1) Adjacent control: normal ON -> OFF toggle restores style, exstyle, rect, and monitor cleanly,
+    //    and a second ON -> OFF cycle after moving to another monitor restores the new placement.
+    {
+        FakeWin w;
+        w.rect = win_on_mon1;
+        BorderlessState st{};
+        st.enabled = true;
+        CHECK(step_borderless(st, true, w) == BorderlessStepResult::Applied);
+        CHECK(st.applied && st.have_saved && !has_window_borders(w.style) && w.rect == mon1);
+
+        st.enabled = false;
+        CHECK(step_borderless(st, true, w) == BorderlessStepResult::RestoredPlacement);
+        CHECK(!st.applied && w.style == kOrigStyle && w.ex == kOrigEx && w.rect == win_on_mon1);
+        CHECK(w.monitor_for(w.rect) == mon1 && w.restore_wp_calls == 1);
+
+        // Second cycle on monitor 2.
+        w.rect = win_on_mon2;
+        st.enabled = true;
+        CHECK(step_borderless(st, true, w) == BorderlessStepResult::Applied);
+        CHECK(st.applied && w.rect == mon2 && !has_window_borders(w.style));
+        st.enabled = false;
+        CHECK(step_borderless(st, true, w) == BorderlessStepResult::RestoredPlacement);
+        CHECK(!st.applied && w.style == kOrigStyle && w.ex == kOrigEx && w.rect == win_on_mon2);
+        CHECK(w.monitor_for(w.rect) == mon2);
+    }
+
+    // 2) Regression (BUG-2192): fail FIRST placement read on Monitor 2, retry when read succeeds,
+    //    re-apply after Spore resets borders (original placement must survive retries), then turn Off ->
+    //    original style, exstyle, rectangle, and monitor all restore accurately.
+    {
+        FakeWin w;
+        w.rect = win_on_mon2;
+        w.allow_capture = false;
+        BorderlessState st{};
+        st.enabled = true;
+
+        // First attempt fails placement capture: must NOT mutate window or strand applied=true with have_saved=false.
+        CHECK(step_borderless(st, true, w) == BorderlessStepResult::DeferredCaptureFailed);
+        CHECK(!st.applied && !st.have_saved);
+        CHECK(w.style == kOrigStyle && w.ex == kOrigEx && w.rect == win_on_mon2);
+        CHECK(w.style_writes == 0 && w.apply_pos_calls == 0);
+
+        // Transient failure clears -> retry captures unmodified original placement and applies borderless.
+        w.allow_capture = true;
+        CHECK(decide_borderless(st, true, w.style, w.rect, mon2) == BorderlessAction::Apply);
+        CHECK(step_borderless(st, true, w) == BorderlessStepResult::Applied);
+        CHECK(st.applied && st.have_saved && !has_window_borders(w.style) && w.rect == mon2);
+
+        // Game resets borders/rect while borderless stays ON: retry re-applies WITHOUT overwriting original placement.
+        w.style = kOrigStyle;
+        w.rect = {2100, 200, 2900, 700};
+        const int captures_before_reapply = w.capture_calls;
+        CHECK(step_borderless(st, true, w) == BorderlessStepResult::Applied);
+        CHECK(w.capture_calls == captures_before_reapply);
+        CHECK(w.rect == mon2 && !has_window_borders(w.style));
+
+        // Turn borderless OFF -> original style, exstyle, rectangle, and Monitor 2 restore cleanly.
+        st.enabled = false;
+        CHECK(step_borderless(st, true, w) == BorderlessStepResult::RestoredPlacement);
+        CHECK(!st.applied && w.style == kOrigStyle && w.ex == kOrigEx && w.rect == win_on_mon2);
+        CHECK(w.monitor_for(w.rect) == mon2);
+    }
+
+    // 3) Regression: fail first placement read, turn borderless OFF immediately before any retry succeeds ->
+    //    window stays bordered at its original rectangle and monitor across 60 maintenance ticks.
+    {
+        FakeWin w;
+        w.rect = win_on_mon1;
+        w.allow_capture = false;
+        BorderlessState st{};
+        st.enabled = true;
+        CHECK(step_borderless(st, true, w) == BorderlessStepResult::DeferredCaptureFailed);
+        CHECK(!st.applied && w.style == kOrigStyle && w.rect == win_on_mon1);
+        w.allow_capture = true;
+        st.enabled = false;
+        for (int i = 0; i < 60; ++i)
+            CHECK(step_borderless(st, true, w) == BorderlessStepResult::Noop);
+        CHECK(!st.applied && has_window_borders(w.style) && w.rect == win_on_mon1);
+    }
+
+    // 4) Failed recovery during Restore: if SetWindowPlacement fails, fallback restores verified saved_style +
+    //    saved_rect; if both fail, applied & saved snapshot stay intact until the next retry succeeds.
+    {
+        FakeWin w;
+        w.rect = win_on_mon1;
+        BorderlessState st{};
+        st.enabled = true;
+        CHECK(step_borderless(st, true, w) == BorderlessStepResult::Applied);
+        CHECK(st.applied && st.have_saved && st.have_saved_rect);
+
+        // Both placement restore and fallback rect restore fail -> state stays retryable (applied == true).
+        st.enabled = false;
+        w.allow_restore_wp = false;
+        w.allow_restore_rect = false;
+        CHECK(step_borderless(st, true, w) == BorderlessStepResult::RestoreFailed);
+        CHECK(st.applied && st.can_restore());
+        CHECK(decide_borderless(st, true, w.style, w.rect, mon1) == BorderlessAction::Restore);
+
+        // Fallback rect recovery works while SetWindowPlacement still fails -> window restores style + rect.
+        w.allow_restore_rect = true;
+        CHECK(step_borderless(st, true, w) == BorderlessStepResult::RestoredFallbackRect);
+        CHECK(!st.applied && w.style == kOrigStyle && w.ex == kOrigEx && w.rect == win_on_mon1);
+        CHECK(w.restore_rect_calls == 2);
+    }
+
+    // 5) Maximized window preserves WS_MAXIMIZE through Apply -> Restore via placement and fallback.
+    {
+        FakeWin w;
+        w.style = kOrigStyle | kStyleMaximize;
+        w.rect = mon1;
+        BorderlessState st{};
+        st.enabled = true;
+        CHECK(step_borderless(st, true, w) == BorderlessStepResult::Applied);
+        CHECK(!has_window_borders(w.style) && (w.style & kStyleMaximize) == 0);
+        st.enabled = false;
+        CHECK(step_borderless(st, true, w) == BorderlessStepResult::RestoredPlacement);
+        CHECK(!st.applied && (w.style & kStyleMaximize) != 0 && w.maximized);
+    }
+}
+
 static void test_fov_steps_and_lifecycle()
 {
     using namespace fov_logic;
@@ -603,6 +816,7 @@ int main()
     test_fps_clamp_parse_presets();
     test_frame_pacer();
     test_borderless_logic();
+    test_borderless_placement_recovery_bug2192();
     test_fov_steps_and_lifecycle();
     test_fov_math_and_pick_ray();
     test_ui_toast_layout_and_escape_latch();

@@ -181,14 +181,26 @@ inline bool needs_borderless_apply(uint32_t cur_style, const RectI& cur_rect, co
 
 enum class BorderlessAction { None, Apply, Restore };
 
+enum class BorderlessStepResult {
+    Noop,
+    DeferredCaptureFailed,
+    Applied,
+    RestoredPlacement,
+    RestoredFallbackRect,
+    RestoreFailed,
+};
+
 struct BorderlessState {
     bool enabled = false;
     bool video_windowed = true;
     bool applied = false;
     bool have_saved = false;
+    bool have_saved_rect = false;
     uint32_t saved_style = 0;
     uint32_t saved_exstyle = 0;
     RectI saved_rect{};
+
+    bool can_restore() const { return have_saved || (have_saved_rect && saved_rect.valid()); }
 };
 
 inline BorderlessAction decide_borderless(const BorderlessState& st, bool fix_on, uint32_t cur_style,
@@ -201,9 +213,71 @@ inline BorderlessAction decide_borderless(const BorderlessState& st, bool fix_on
             return mon_rect.valid() ? BorderlessAction::Apply : BorderlessAction::None;
         return BorderlessAction::None;
     }
-    if (st.applied && st.have_saved)
+    if (st.applied && st.can_restore())
         return BorderlessAction::Restore;
     return BorderlessAction::None;
+}
+
+template <typename Ops>
+inline BorderlessStepResult step_borderless(BorderlessState& st, bool fix_on, Ops&& ops)
+{
+    const uint32_t cur_style = ops.get_style();
+    const uint32_t cur_ex = ops.get_exstyle();
+    RectI cur_rect{};
+    const bool got_rect = ops.get_rect(cur_rect);
+    RectI mon{};
+    ops.get_monitor_rect(mon);
+    const BorderlessAction act = decide_borderless(st, fix_on, cur_style, cur_rect, mon);
+    if (act == BorderlessAction::Apply) {
+        if (!st.applied) {
+            // BUG-2192: capture the original placement before changing style or bounds; defer initial apply
+            // on failure so turning borderless off never leaves the window stranded without borders.
+            if (!ops.capture_placement())
+                return BorderlessStepResult::DeferredCaptureFailed;
+            st.saved_style = cur_style;
+            st.saved_exstyle = cur_ex;
+            st.saved_rect = cur_rect;
+            st.have_saved = true;
+            st.have_saved_rect = got_rect && cur_rect.valid();
+        }
+        const uint32_t ns = borderless_style(cur_style);
+        const uint32_t nex = borderless_exstyle(cur_ex);
+        if (ns != cur_style)
+            ops.set_style(ns);
+        if (nex != cur_ex)
+            ops.set_exstyle(nex);
+        (void)ops.apply_pos(mon);
+        st.applied = true;
+        return BorderlessStepResult::Applied;
+    }
+    if (act == BorderlessAction::Restore) {
+        if (st.have_saved) {
+            // When SetWindowPlacement restores SW_SHOWMAXIMIZED, strip WS_MAXIMIZE from saved_style first so
+            // SetWindowPlacement performs the clean normal->maximized transition and keeps rcNormalPosition.
+            const uint32_t restore_style = st.saved_style & ~kStyleMaximize;
+            ops.set_style(restore_style);
+            ops.set_exstyle(st.saved_exstyle);
+            if (ops.restore_placement()) {
+                (void)ops.apply_frame_changed();
+                st.applied = false;
+                st.have_saved = false;
+                st.have_saved_rect = false;
+                return BorderlessStepResult::RestoredPlacement;
+            }
+        }
+        if (st.have_saved_rect && st.saved_rect.valid()) {
+            ops.set_style(st.saved_style);
+            ops.set_exstyle(st.saved_exstyle);
+            if (ops.restore_rect(st.saved_rect)) {
+                st.applied = false;
+                st.have_saved = false;
+                st.have_saved_rect = false;
+                return BorderlessStepResult::RestoredFallbackRect;
+            }
+        }
+        return BorderlessStepResult::RestoreFailed;
+    }
+    return BorderlessStepResult::Noop;
 }
 
 } // namespace skdisp

@@ -15,6 +15,7 @@
 #include "../installer/install.h"
 #include "../installer/setup_logic.h"
 #include "../mods/coop/slotfs.h"
+#include "../sporekit/display_logic.h"
 #include "../sporekit/inifile.h"
 #include "../updater/pending.h"
 #include "../updater/sha256.h"
@@ -2986,6 +2987,149 @@ static void test_native_win_stack_and_unicode_paths()
     CHECK(lower(slot_again) == lower(slot));
 }
 
+// BUG-2192: borderless apply/restore on a real disposable Win32 window, including normal toggle,
+// transient placement capture failure + retry, and failed placement restore fallback.
+static void test_borderless_disposable_window_bug2192()
+{
+    printf("display: borderless placement capture/recovery on a disposable Win32 window (BUG-2192)\n");
+    HWND w = CreateWindowExW(WS_EX_WINDOWEDGE, L"STATIC", L"SporeCoopBorderlessTest", WS_OVERLAPPEDWINDOW,
+                             40, 50, 800, 600, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    CHECK(w != nullptr);
+    if (!w)
+        return;
+
+    auto read_rect = [](HWND hw) -> skdisp::RectI {
+        RECT r{};
+        if (!GetWindowRect(hw, &r))
+            return {};
+        return {(int32_t)r.left, (int32_t)r.top, (int32_t)r.right, (int32_t)r.bottom};
+    };
+    auto read_mon_rect = [](HWND hw, skdisp::RectI& out) -> bool {
+        HMONITOR m = MonitorFromWindow(hw, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof mi;
+        if (!m || !GetMonitorInfoW(m, &mi))
+            return false;
+        out = {(int32_t)mi.rcMonitor.left, (int32_t)mi.rcMonitor.top, (int32_t)mi.rcMonitor.right,
+               (int32_t)mi.rcMonitor.bottom};
+        return out.valid();
+    };
+
+    const uint32_t orig_style = (uint32_t)GetWindowLongW(w, GWL_STYLE);
+    const skdisp::RectI orig_rect = read_rect(w);
+    const HMONITOR orig_mon = MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST);
+    skdisp::RectI mon_rect{};
+    CHECK(orig_rect.valid() && read_mon_rect(w, mon_rect) && skdisp::has_window_borders(orig_style));
+
+    struct DisposableOps {
+        HWND w;
+        WINDOWPLACEMENT& wp;
+        bool fail_capture = false;
+        bool fail_restore_wp = false;
+        bool fail_restore_rect = false;
+        uint32_t get_style() const { return (uint32_t)GetWindowLongW(w, GWL_STYLE); }
+        uint32_t get_exstyle() const { return (uint32_t)GetWindowLongW(w, GWL_EXSTYLE); }
+        bool get_rect(skdisp::RectI& out) const
+        {
+            RECT r{};
+            if (!GetWindowRect(w, &r))
+                return false;
+            out = {(int32_t)r.left, (int32_t)r.top, (int32_t)r.right, (int32_t)r.bottom};
+            return out.valid();
+        }
+        bool get_monitor_rect(skdisp::RectI& out) const
+        {
+            HMONITOR m = MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mi{};
+            mi.cbSize = sizeof mi;
+            if (!m || !GetMonitorInfoW(m, &mi))
+                return false;
+            out = {(int32_t)mi.rcMonitor.left, (int32_t)mi.rcMonitor.top, (int32_t)mi.rcMonitor.right,
+                   (int32_t)mi.rcMonitor.bottom};
+            return out.valid();
+        }
+        bool capture_placement() const
+        {
+            if (fail_capture)
+                return false;
+            wp = {};
+            wp.length = sizeof wp;
+            return GetWindowPlacement(w, &wp) != FALSE;
+        }
+        void set_style(uint32_t s) const { SetWindowLongW(w, GWL_STYLE, (LONG)s); }
+        void set_exstyle(uint32_t ex) const { SetWindowLongW(w, GWL_EXSTYLE, (LONG)ex); }
+        bool apply_pos(const skdisp::RectI& mon) const
+        {
+            return SetWindowPos(w, HWND_TOP, mon.left, mon.top, mon.width(), mon.height(),
+                                SWP_FRAMECHANGED | SWP_NOOWNERZORDER | SWP_NOACTIVATE) != FALSE;
+        }
+        bool restore_placement() const
+        {
+            if (fail_restore_wp)
+                return false;
+            return SetWindowPlacement(w, &wp) != FALSE;
+        }
+        bool restore_rect(const skdisp::RectI& r) const
+        {
+            if (fail_restore_rect)
+                return false;
+            return SetWindowPos(w, nullptr, r.left, r.top, r.width(), r.height(),
+                                SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED) != FALSE;
+        }
+        bool apply_frame_changed() const
+        {
+            return SetWindowPos(w, nullptr, 0, 0, 0, 0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED) != FALSE;
+        }
+    };
+
+    WINDOWPLACEMENT wp{};
+    skdisp::BorderlessState st{};
+    DisposableOps ops{w, wp};
+
+    // 1) Normal toggle ON -> OFF.
+    st.enabled = true;
+    CHECK(skdisp::step_borderless(st, true, ops) == skdisp::BorderlessStepResult::Applied);
+    CHECK(st.applied && !skdisp::has_window_borders((uint32_t)GetWindowLongW(w, GWL_STYLE)));
+    CHECK(read_rect(w) == mon_rect);
+    st.enabled = false;
+    CHECK(skdisp::step_borderless(st, true, ops) == skdisp::BorderlessStepResult::RestoredPlacement);
+    CHECK(!st.applied && skdisp::has_window_borders((uint32_t)GetWindowLongW(w, GWL_STYLE)));
+    CHECK(read_rect(w) == orig_rect && MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) == orig_mon);
+
+    // 2) Fail first placement capture -> defer without mutation -> retry succeeds -> turn OFF restores.
+    st = {};
+    st.enabled = true;
+    ops.fail_capture = true;
+    CHECK(skdisp::step_borderless(st, true, ops) == skdisp::BorderlessStepResult::DeferredCaptureFailed);
+    CHECK(!st.applied && skdisp::has_window_borders((uint32_t)GetWindowLongW(w, GWL_STYLE)));
+    CHECK(read_rect(w) == orig_rect);
+    ops.fail_capture = false;
+    CHECK(skdisp::step_borderless(st, true, ops) == skdisp::BorderlessStepResult::Applied);
+    CHECK(st.applied && !skdisp::has_window_borders((uint32_t)GetWindowLongW(w, GWL_STYLE)));
+    CHECK(read_rect(w) == mon_rect);
+    st.enabled = false;
+    CHECK(skdisp::step_borderless(st, true, ops) == skdisp::BorderlessStepResult::RestoredPlacement);
+    CHECK(!st.applied && skdisp::has_window_borders((uint32_t)GetWindowLongW(w, GWL_STYLE)));
+    CHECK(read_rect(w) == orig_rect && MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) == orig_mon);
+
+    // 3) Failed recovery on Restore: both fail -> stays retryable; fallback rect succeeds -> restores style & rect.
+    st = {};
+    st.enabled = true;
+    CHECK(skdisp::step_borderless(st, true, ops) == skdisp::BorderlessStepResult::Applied);
+    st.enabled = false;
+    ops.fail_restore_wp = true;
+    ops.fail_restore_rect = true;
+    CHECK(skdisp::step_borderless(st, true, ops) == skdisp::BorderlessStepResult::RestoreFailed);
+    CHECK(st.applied && st.can_restore());
+    ops.fail_restore_rect = false;
+    CHECK(skdisp::step_borderless(st, true, ops) == skdisp::BorderlessStepResult::RestoredFallbackRect);
+    CHECK(!st.applied && skdisp::has_window_borders((uint32_t)GetWindowLongW(w, GWL_STYLE)));
+    CHECK(read_rect(w) == orig_rect && MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) == orig_mon);
+
+    DestroyWindow(w);
+}
+
 int main(int argc, char** argv)
 {
     for (int i = 1; i < argc; i++) {
@@ -3105,6 +3249,7 @@ int main(int argc, char** argv)
     test_downgrade_confirmation_binding();
     test_loader_cyrillic_spaces_and_security();
     test_native_win_stack_and_unicode_paths();
+    test_borderless_disposable_window_bug2192();
     rmtree(g_tmp);
     printf(g_fail ? "FAILED (%d)\n" : "ALL OK\n", g_fail);
     return g_fail ? 1 : 0;
