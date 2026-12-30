@@ -646,6 +646,77 @@ static void test_bug2142_deferred_migrate_slot_reuse()
     g_migrate.reset_session(g_pending_migrate);
 }
 
+static void test_bug2185_pending_solo_slot_reuse()
+{
+    using namespace social_logic;
+    SlotTable slots;
+    SoloPendingQueue q;
+    const SoloEvent imp_a{{0x123u, 0x456u, 0x789u}, 3, 1};
+    const SoloEvent imp_p2{{0xABCu, 0x456u, 0x789u}, 3, 2};
+
+    // 1) Reuse slot 1 BEFORE drain: A's queued solo event must be retired on leave and reported in held before leave.
+    const SlotToken tok_a = slots.on_join(1, 100);
+    const SlotToken tok_p2 = slots.on_join(2, 101);
+    assert(q.push(1, 7, tok_a, imp_a));
+    assert(q.push(2, 7, tok_p2, imp_p2));
+    assert(q.held_for(1) == 1u);
+    assert(q.held_for(2) == 1u);
+
+    // Player 1 leaves; player 2's queued event must survive while player 1's is retired.
+    assert(q.forget_player(1) == 1u);
+    slots.on_leave(1);
+    assert(q.held_for(1) == 0u);
+    assert(q.held_for(2) == 1u);
+    // Replacement B joins slot 1 before drain.
+    const SlotToken tok_b = slots.on_join(1, 102);
+    (void)tok_b;
+    auto batch1 = q.detach();
+    size_t applied_1 = 0, applied_2 = 0;
+    for (const auto& p : batch1) {
+        if (!q.entry_valid(p, 7, slots, false))
+            continue;
+        if (p.from == 1)
+            applied_1 += p.e.count;
+        else if (p.from == 2)
+            applied_2 += p.e.count;
+    }
+    assert(applied_1 == 0u && applied_2 == 2u);
+
+    // 2) Reuse slot 1 AFTER detachment (batch already moved out before leave/join): neither empty slot nor B gets credited.
+    const SlotToken tok_b2 = slots.bind_or_current(1);
+    assert(q.push(1, 7, tok_b2, imp_a));
+    assert(q.push(2, 7, tok_p2, imp_p2));
+    auto detached = q.detach();
+    // Slot 1 becomes empty -> peer_elsewhere(1) is false for an empty slot (host_world.h:187-190),
+    // yet entry_valid must still reject detached entry for slot 1 while keeping slot 2.
+    slots.on_leave(1);
+    assert(!q.entry_valid(detached[0], 7, slots, false));
+    assert(q.entry_valid(detached[1], 7, slots, false));
+    // Replacement C takes slot 1 in the same world -> still rejected!
+    slots.on_join(1, 103);
+    assert(!q.entry_valid(detached[0], 7, slots, false));
+    assert(q.entry_valid(detached[1], 7, slots, false));
+
+    // 3) World teardown clears queued entries and invalidates detached batches while keeping active slots.
+    const SlotToken tok_c = slots.bind_or_current(1);
+    assert(q.push(1, 7, tok_c, imp_a));
+    auto detached_w = q.detach();
+    q.reset(); // world change
+    assert(!q.entry_valid(detached_w[0], 7, slots, false));
+    assert(!q.entry_valid(detached_w[0], 8, slots, false));
+    assert(slots.matches(1, tok_c));
+    assert(q.push(1, 8, tok_c, imp_a));
+    assert(q.held_for(1) == 1u);
+
+    // 4) Session teardown clears queued entries, bumps defer_gen, and invalidates active slot incarnations.
+    auto detached_s = q.detach();
+    q.reset();
+    slots.clear_active();
+    slots.on_join(1, 103); // same join_serial in a new session must not match old token
+    assert(!q.entry_valid(detached_s[0], 8, slots, false));
+    assert(q.held_for(1) == 0u);
+}
+
 int main()
 {
     test_meter_queue();
@@ -655,5 +726,6 @@ int main()
     test_pack_owners_and_recruit();
     test_meter_seq_and_proxy_guards();
     test_bug2142_deferred_migrate_slot_reuse();
+    test_bug2185_pending_solo_slot_reuse();
     std::puts("social_tests: OK");
 }

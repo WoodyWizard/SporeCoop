@@ -650,6 +650,139 @@ inline bool should_suppress_can_hunt(bool is_host, bool in_creature, bool hunter
     return false;
 }
 
+// BUG-2185: Per-slot occupant incarnation tracking and pending solo species event queue.
+struct SlotToken {
+    uint32_t gen = 0;         // monotonic local incarnation for this slot (nonzero while occupied/bound)
+    uint32_t join_serial = 0; // lifecycle::Ctx::join_serial when known (0 if synthetic/unbound)
+    bool operator==(const SlotToken&) const = default;
+    explicit operator bool() const { return gen != 0; }
+};
+
+struct SlotIncarnation {
+    uint32_t gen = 0;
+    uint32_t join_serial = 0;
+    uint32_t next_gen = 1;
+
+    SlotToken bind_or_current()
+    {
+        if (gen == 0) {
+            gen = next_gen++;
+            if (gen == 0)
+                gen = next_gen++;
+        }
+        return {gen, join_serial};
+    }
+    SlotToken on_join(uint32_t serial)
+    {
+        gen = next_gen++;
+        if (gen == 0)
+            gen = next_gen++;
+        join_serial = serial;
+        return {gen, join_serial};
+    }
+    void on_leave()
+    {
+        gen = 0;
+        join_serial = 0;
+    }
+    bool matches(const SlotToken& tok) const
+    {
+        return tok.gen != 0 && gen == tok.gen && join_serial == tok.join_serial;
+    }
+};
+
+struct SlotTable {
+    static constexpr size_t kSlots = 8;
+    SlotIncarnation slots[kSlots]{};
+
+    SlotToken bind_or_current(uint8_t id)
+    {
+        return (id > 0 && id < kSlots) ? slots[id].bind_or_current() : SlotToken{};
+    }
+    SlotToken current(uint8_t id) const
+    {
+        return (id > 0 && id < kSlots && slots[id].gen != 0) ? SlotToken{slots[id].gen, slots[id].join_serial}
+                                                             : SlotToken{};
+    }
+    SlotToken on_join(uint8_t id, uint32_t serial)
+    {
+        return (id > 0 && id < kSlots) ? slots[id].on_join(serial) : SlotToken{};
+    }
+    void on_leave(uint8_t id)
+    {
+        if (id > 0 && id < kSlots)
+            slots[id].on_leave();
+    }
+    bool matches(uint8_t id, const SlotToken& tok) const
+    {
+        return id > 0 && id < kSlots && slots[id].matches(tok);
+    }
+    void clear_active()
+    {
+        for (auto& s : slots)
+            s.on_leave();
+    }
+};
+
+struct PendingSoloEntry {
+    uint8_t from = 0;
+    uint32_t world = 0;
+    uint32_t gen = 0;
+    SlotToken owner{};
+    SoloEvent e{};
+};
+
+struct SoloPendingQueue {
+    static constexpr size_t kMaxEntries = 128;
+    std::vector<PendingSoloEntry> entries;
+    bool queued = false;
+    uint32_t defer_gen = 1;
+
+    bool push(uint8_t from, uint32_t world, SlotToken owner, const SoloEvent& e)
+    {
+        if (!owner || entries.size() >= kMaxEntries)
+            return false;
+        entries.push_back({from, world, defer_gen, owner, e});
+        return true;
+    }
+
+    size_t forget_player(uint8_t id)
+    {
+        const size_t before = entries.size();
+        std::erase_if(entries, [id](const PendingSoloEntry& p) { return p.from == id; });
+        return before - entries.size();
+    }
+
+    size_t held_for(uint8_t id) const
+    {
+        size_t n = 0;
+        for (const auto& p : entries)
+            n += (p.from == id) ? 1u : 0u;
+        return n;
+    }
+
+    std::vector<PendingSoloEntry> detach()
+    {
+        queued = false;
+        std::vector<PendingSoloEntry> out;
+        out.swap(entries);
+        return out;
+    }
+
+    bool entry_valid(const PendingSoloEntry& p, uint32_t cur_world, const SlotTable& slots,
+                     bool peer_elsewhere) const
+    {
+        return p.gen == defer_gen && p.world == cur_world && !peer_elsewhere && slots.matches(p.from, p.owner);
+    }
+
+    void reset()
+    {
+        entries.clear();
+        queued = false;
+        defer_gen++;
+    }
+};
+
 } // namespace social_logic
 
 // Guest social meter work scheduled by network handlers for execution outside Present.

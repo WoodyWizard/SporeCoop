@@ -168,20 +168,15 @@ static bool g_host_was_away = false;
 static double g_host_returned_at = -1e9;
 static uint32_t g_host_away_epoch = 0;
 static std::set<std::tuple<uint8_t, uint32_t, uint8_t>> g_solo_dedup;
-// CC-04: defer K_SOLO ApplyEvent / fallback and own_progress goal DNA writes out of Present().
-struct PendingSoloEntry {
-    uint8_t from = 0;
-    uint32_t world = 0;
-    uint32_t gen = 0;
-    social_logic::SoloEvent e{};
-};
+// CC-04 / BUG-2185: defer K_SOLO ApplyEvent / fallback and own_progress goal DNA writes out of Present(),
+// binding each queued solo entry to the sender's slot incarnation so slot reuse never credits a newcomer.
 struct PendingOwnGoalDna {
     float dna = 0.f;
     uint32_t world = 0;
     uint32_t gen = 0;
 };
-static std::vector<PendingSoloEntry> g_pending_solo;
-static bool g_pending_solo_queued = false;
+static social_logic::SlotTable g_slots;
+static social_logic::SoloPendingQueue g_solo_pending;
 static std::vector<PendingOwnGoalDna> g_pending_own_goal_dna;
 static bool g_pending_own_goal_queued = false;
 static uint32_t g_social_defer_gen = 1;
@@ -195,13 +190,14 @@ LIFECYCLE_STATE(
         g_host_returned_at = -1e9;
         g_host_away_epoch = 0;
         g_solo_dedup.clear();
-        g_pending_solo.clear();
-        g_pending_solo_queued = false;
+        g_solo_pending.reset();
         g_pending_own_goal_dna.clear();
         g_pending_own_goal_queued = false;
         g_social_defer_gen++;
     },
-    []() -> size_t { return g_solo.v.size() + g_solo_dedup.size() + g_pending_solo.size() + g_pending_own_goal_dna.size(); });
+    []() -> size_t {
+        return g_solo.v.size() + g_solo_dedup.size() + g_solo_pending.entries.size() + g_pending_own_goal_dna.size();
+    });
 static bool host_away() { return C.host_away && C.host_away(); }
 static void send_solo(double now);
 static bool enforce_ok(double now)
@@ -1986,6 +1982,18 @@ static std::vector<Pending> g_pending;
 LIFECYCLE_STATE("social.pending", lifecycle::kSession | lifecycle::kWorld, nullptr, [] { g_pending.clear(); },
                 []() -> size_t { return g_pending.size(); });
 
+static void on_social_player_event(const lifecycle::Ctx& c)
+{
+    if (c.event == lifecycle::kPlayerLeave) {
+        g_solo_pending.forget_player(c.player);
+        g_slots.on_leave(c.player);
+    } else if (c.event == lifecycle::kPlayerJoin) {
+        g_solo_pending.forget_player(c.player);
+        g_slots.on_join(c.player, c.join_serial);
+    }
+}
+LIFECYCLE_HOOK("social.player", lifecycle::kPlayerJoin | lifecycle::kPlayerLeave, -55, on_social_player_event, false);
+
 PLAYER_STATE(
     "social.games",
     [](uint8_t id) {
@@ -1993,6 +2001,8 @@ PLAYER_STATE(
         g_rivals_impressed.forget_player(id);
         g_pre_holds.erase(id);
         std::erase_if(g_pending, [id](const Pending& p) { return p.player == id; });
+        g_solo_pending.forget_player(id);
+        g_slots.on_leave(id);
         for (auto it = g_solo_dedup.begin(); it != g_solo_dedup.end();)
             it = (std::get<0>(*it) == id) ? g_solo_dedup.erase(it) : std::next(it);
         for (auto it = g_games.begin(); it != g_games.end();)
@@ -2003,7 +2013,7 @@ PLAYER_STATE(
                 ++it;
     },
     [](uint8_t id) -> size_t {
-        size_t n = games_of(id);
+        size_t n = games_of(id) + g_solo_pending.held_for(id);
         for (const auto& p : g_pending)
             n += (p.player == id);
         return n;
@@ -3654,13 +3664,11 @@ static bool apply_species_event(void* mgr, int event, const ResourceKey& k)
     return false;
 }
 
-// CC-04: replay K_SOLO outside Present() so ApplyEvent / SetBestFriends / SetExtinct / creature_rivals never
-// mutate engine/UI state inside IDirect3DDevice9::Present().
-static void drain_pending_solo_task(void*)
+// CC-04 / BUG-2185: replay K_SOLO outside Present() so ApplyEvent / SetBestFriends / SetExtinct / creature_rivals never
+// mutate engine/UI state inside IDirect3DDevice9::Present(), validating each detached entry against its participant incarnation.
+static void drain_pending_solo()
 {
-    g_pending_solo_queued = false;
-    auto v = std::move(g_pending_solo);
-    g_pending_solo.clear();
+    auto v = g_solo_pending.detach();
     if (!is_host() || !game::in_creature_stage() || !game::avatar())
         return;
     const uint32_t cur_world = game::world_epoch();
@@ -3669,7 +3677,7 @@ static void drain_pending_solo_task(void*)
     if (!crivals && (!mgr || !a_RelEvent))
         return;
     for (const auto& p : v) {
-        if (p.gen != g_social_defer_gen || p.world != cur_world || own_world::peer_elsewhere(p.from))
+        if (!g_solo_pending.entry_valid(p, cur_world, g_slots, own_world::peer_elsewhere(p.from)))
             continue;
         const auto& e = p.e;
         if (crivals) {
@@ -3716,6 +3724,7 @@ static void host_solo(uint8_t from, net::Reader& r)
         return;
     }
     const uint32_t world = game::world_epoch();
+    const social_logic::SlotToken owner = g_slots.bind_or_current(from);
     bool queued_any = false;
     for (auto& e : v) {
         if (!social_logic::entry_ok(e)) {
@@ -3726,14 +3735,13 @@ static void host_solo(uint8_t from, net::Reader& r)
             g_solo_refused++;
             continue;
         }
-        if (g_pending_solo.size() < 128) {
-            g_pending_solo.push_back({from, world, g_social_defer_gen, e});
+        if (g_solo_pending.push(from, world, owner, e))
             queued_any = true;
-        }
     }
-    if (queued_any && H && !g_pending_solo_queued) {
-        g_pending_solo_queued = true;
-        H->run_outside_frame(drain_pending_solo_task, nullptr);
+    if (queued_any && !g_solo_pending.queued) {
+        g_solo_pending.queued = true;
+        if (!sk_post_outside_frame(H, []() { drain_pending_solo(); }))
+            drain_pending_solo();
     }
 }
 
@@ -4083,7 +4091,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
     }
 }
 
-void on_session_end()
+static void reset_social_state(bool session_end)
 {
     // BUG-0808: the meter of a social game still open is hidden (meter_tick, which closes it, stops with the session)
     g_meter.finish(g_meter_npc, g_meter_end_fix, [](int npc) { meter_task(3, npc); });
@@ -4126,6 +4134,13 @@ void on_session_end()
     g_pending.clear();
     g_solo.clear(); // BUG-1527
     g_solo_sent_at = -1;
+    g_solo_dedup.clear();
+    g_solo_pending.reset(); // BUG-2185
+    g_pending_own_goal_dna.clear();
+    g_pending_own_goal_queued = false;
+    g_social_defer_gen++;
+    if (session_end)
+        g_slots.clear_active();
     g_goal_paid.clear();
     g_goal_owed.clear();
     g_games.clear();
@@ -4137,8 +4152,10 @@ void on_session_end()
     g_host_table.clear();
     g_sent.clear();
 }
+
+void on_session_end() { reset_social_state(true); }
 LIFECYCLE_HOOK("social.session", lifecycle::kSessionEnd, -55, [](const lifecycle::Ctx&) { on_session_end(); }, true); // C2 (BUG-1141): end_session
-LIFECYCLE_HOOK("social.world", lifecycle::kWorldChange, -55, [](const lifecycle::Ctx&) { on_session_end(); }, true); // BUG-1674: reset on world change
+LIFECYCLE_HOOK("social.world", lifecycle::kWorldChange, -55, [](const lifecycle::Ctx&) { reset_social_state(false); }, true); // BUG-1674: reset on world change
 
 std::string status()
 {
