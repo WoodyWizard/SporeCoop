@@ -968,3 +968,10 @@ See [BUG-2226](tickets/BUG-2226-guest-dna-wallets-cross-save-slots-when-the-next
 Report Creature progress with a known planet before its first store opens. Save before the next report and
 reload. The first binding can discard the report.
 See [BUG-2227](tickets/BUG-2227-the-first-named-store-can-discard-progress-colle.md) for evidence and controls.
+
+## Saving a Civ campaign outside a host session erases persisted rival nation claims (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2232"></a>
+
+Save a Civ Rivals campaign with a guest nation. Reload solo and save in Civilization before hosting. The
+next load has lost the guest claim and its owner marker.
+See [BUG-2232](tickets/BUG-2232-saving-a-civ-campaign-outside-a-host-session-era.md) for evidence and controls.
