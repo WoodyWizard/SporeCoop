@@ -1,5 +1,9 @@
 // Single-TU storage for 5-language localization tables declared in i18n.h.
 #include "i18n.h"
+#include <cstdio>
+#define PARTY_DIFFICULTY_PURE_HELPERS_ONLY
+#include "party_difficulty.h"
+#undef PARTY_DIFFICULTY_PURE_HELPERS_ONLY
 
 namespace i18n {
 
@@ -2941,10 +2945,10 @@ static const SettingTr kSettingsTr[] = {
       "限制房间总人数 (2 至 4 人，包含房主)。满员后新加入的玩家会收到房间已满提示。"}},
     {"all.party_difficulty",
      {"Сложность группы (Вместе)", "Csapat nehézség (Együtt)", "Dificultad de grupo (Juntos)", "队伍难度 (合作模式)"},
-     {"Меняется на лету! Усиливает NPC и цели во всех этапах Вместе (Клетка, Существо, Племя, Цивилизация, Космос и Приключения; выкл. в Соперниках): Авто: 2 игр. = 135%, 3 = 170%, 4 = 200%. Фикс. 125%/150%/200%/250%/300% (200% = в 4 раза сложнее, 300% = в 9 раз). 100%: соло.",
-      "Játék közben is állítható! Skálázza az NPC harcokat és célpontokat minden Együtt szakaszban (Sejt, Lény, Törzs, Civ, Űr, Kalandok; Riválisban ki): Auto: 2 fő = 135%, 3 = 170%, 4 = 200%. Fix 125%/150%/200%/250%/300% (200% = 4x nehezebb, 300% = 9x). 100%: egyjátékos.",
-      "Ajustable en vivo. Escala combates y objetivos NPC en todas las fases de Juntos (Célula, Criatura, Tribu, Civ, Espacio y Aventuras; desactivado en Rivales): Auto: 2 jug. = 135%, 3 = 170%, 4 = 200%. Fijo 125%/150%/200%/250%/300% (200% = 4x más difícil, 300% = 9x). 100%: solitario.",
-      "局内可实时调整！在合作模式全部阶段缩放 NPC 战斗与建筑目标 (细胞、生物、部落、文明、太空及银河冒险；对手模式关闭): 自动: 2 人 = 135%，3 人 = 170%，4 人 = 200%。固定 125%/150%/200%/250%/300% (200% = 4 倍难度，300% = 9 倍)。100%: 单人难度。"}},
+     {"NPC Вместе: Авто 2=135%, 3=170%, 4=200% (Клетка-Космос); Приключения по активным капитанам: 2=125%, 3=150%, 4=175%. Фикс. 125%/150%/200%/250%/300% (200%=4x, 300%=9x). Соло/Соперники: 100%.",
+      "NPC skálázás élőben (Együtt; Riválisban ki): Auto: 2=135%, 3=170%, 4=200% (Sejt-Űr); Kalandokban aktív kapitányonként: 2=125%, 3=150%, 4=175%. Fix 125%/150%/200%/250%/300% (200%=4x, 300%=9x). Egyedül/Riválisban: 100%.",
+      "NPC en vivo (Juntos; sin Rivales): Auto: 2=135%, 3=170%, 4=200% (Célula-Espacio); en Aventuras por capitanes activos: 2=125%, 3=150%, 4=175%. Fijo 125%/150%/200%/250%/300% (200%=4x, 300%=9x). Solo/Rivales: 100%.",
+      "局内可实时调整！合作模式 NPC 缩放 (对手模式关闭): 自动在细胞至太空为 2 人 = 135%，3 人 = 170%，4 人 = 200%；银河冒险按当前参与队长数计算: 2 人 = 125%，3 人 = 150%，4 人 = 175%。固定 125%/150%/200%/250%/300% (200% = 4 倍难度，300% = 9 倍)。单人/对手: 100%。"}},
     {"all.late_join",
      {"Вход после старта игры", "Csatlakozás játék közben", "Unirse con partida empezada", "允许中途加入"},
      {"Вкл: новые игроки могут подключаться прямо во время игры на планете. Выкл: вход открыт только в меню галактики до загрузки мира (вылетевшие игроки всё равно могут вернуться).",
@@ -3116,6 +3120,68 @@ const std::unordered_map<std::string_view, const SettingTr*>& setting_map()
         return out;
     }();
     return m;
+}
+
+std::string format_party_difficulty_help(Lang l)
+{
+    const party::HelpNumbers n = party::help_numbers();
+    char buf[512];
+    switch (l) {
+    case Lang::Ru:
+        std::snprintf(
+            buf, sizeof buf,
+            "NPC Вместе: Авто 2=%d%%, 3=%d%%, 4=%d%% (Клетка-Космос); "
+            "Приключения по активным капитанам: 2=%d%%, 3=%d%%, 4=%d%%. "
+            "Фикс. %d%%/%d%%/%d%%/%d%%/%d%% (%d%%=4x, %d%%=9x). Соло/Соперники: %d%%.",
+            n.stage_auto[0], n.stage_auto[1], n.stage_auto[2], n.adv_auto[0], n.adv_auto[1], n.adv_auto[2],
+            n.fixed[0], n.fixed[1], n.fixed[2], n.fixed[3], n.fixed[4], n.fixed[2], n.fixed[4], n.solo);
+        return buf;
+    case Lang::Hu:
+        std::snprintf(
+            buf, sizeof buf,
+            "NPC skálázás élőben (Együtt; Riválisban ki): Auto: 2=%d%%, 3=%d%%, 4=%d%% (Sejt-Űr); "
+            "Kalandokban aktív kapitányonként: 2=%d%%, 3=%d%%, 4=%d%%. "
+            "Fix %d%%/%d%%/%d%%/%d%%/%d%% (%d%%=4x, %d%%=9x). Egyedül/Riválisban: %d%%.",
+            n.stage_auto[0], n.stage_auto[1], n.stage_auto[2], n.adv_auto[0], n.adv_auto[1], n.adv_auto[2],
+            n.fixed[0], n.fixed[1], n.fixed[2], n.fixed[3], n.fixed[4], n.fixed[2], n.fixed[4], n.solo);
+        return buf;
+    case Lang::Es:
+        std::snprintf(
+            buf, sizeof buf,
+            "NPC en vivo (Juntos; sin Rivales): Auto: 2=%d%%, 3=%d%%, 4=%d%% (Célula-Espacio); "
+            "en Aventuras por capitanes activos: 2=%d%%, 3=%d%%, 4=%d%%. "
+            "Fijo %d%%/%d%%/%d%%/%d%%/%d%% (%d%%=4x, %d%%=9x). Solo/Rivales: %d%%.",
+            n.stage_auto[0], n.stage_auto[1], n.stage_auto[2], n.adv_auto[0], n.adv_auto[1], n.adv_auto[2],
+            n.fixed[0], n.fixed[1], n.fixed[2], n.fixed[3], n.fixed[4], n.fixed[2], n.fixed[4], n.solo);
+        return buf;
+    case Lang::Zh:
+        std::snprintf(
+            buf, sizeof buf,
+            "局内可实时调整！合作模式 NPC 缩放 (对手模式关闭): 自动在细胞至太空为 2 人 = %d%%，3 人 = %d%%，4 人 = %d%%；"
+            "银河冒险按当前参与队长数计算: 2 人 = %d%%，3 人 = %d%%，4 人 = %d%%。"
+            "固定 %d%%/%d%%/%d%%/%d%%/%d%% (%d%% = 4 倍难度，%d%% = 9 倍)。单人/对手: %d%%。",
+            n.stage_auto[0], n.stage_auto[1], n.stage_auto[2], n.adv_auto[0], n.adv_auto[1], n.adv_auto[2],
+            n.fixed[0], n.fixed[1], n.fixed[2], n.fixed[3], n.fixed[4], n.fixed[2], n.fixed[4], n.solo);
+        return buf;
+    default:
+        std::snprintf(
+            buf, sizeof buf,
+            "Live NPC scaling (Together; off in Rivals): Auto: 2p=%d%%, 3p=%d%%, 4p=%d%% (Cell-Space); "
+            "Adventures by active captains: 2=%d%%, 3=%d%%, 4=%d%%. "
+            "Fixed %d%%/%d%%/%d%%/%d%%/%d%% (%d%%=4x, %d%%=9x); solo/Rivals: %d%%.",
+            n.stage_auto[0], n.stage_auto[1], n.stage_auto[2], n.adv_auto[0], n.adv_auto[1], n.adv_auto[2],
+            n.fixed[0], n.fixed[1], n.fixed[2], n.fixed[3], n.fixed[4], n.fixed[2], n.fixed[4], n.solo);
+        return buf;
+    }
+}
+
+const char* setting_help_en(const char* key)
+{
+    if (key && std::strcmp(key, "all.party_difficulty") == 0) {
+        static const std::string s = format_party_difficulty_help(Lang::En);
+        return s.c_str();
+    }
+    return nullptr;
 }
 
 } // namespace i18n

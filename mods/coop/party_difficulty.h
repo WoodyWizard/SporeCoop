@@ -21,6 +21,25 @@ inline int scenario_percent(int choice, int ga_players, bool space_rivals)
     return percent(choice, ga_players);
 }
 
+// Production scaling percentages used to build 5-locale Settings help text (BUG-2156).
+struct HelpNumbers {
+    int stage_auto[3]; // 2p, 3p, 4p ordinary Together stages
+    int adv_auto[3];   // 2, 3, 4 active captains in Galactic Adventures
+    int fixed[5];      // 125%, 150%, 200%, 250%, 300%
+    int solo;          // solo / Rivals baseline (100%)
+};
+
+inline HelpNumbers help_numbers()
+{
+    return {
+        {percent(kAuto, 2), percent(kAuto, 3), percent(kAuto, 4)},
+        {scenario_percent(kAuto, 2, false), scenario_percent(kAuto, 3, false), scenario_percent(kAuto, 4, false)},
+        {scenario_percent(k125, 2, false), scenario_percent(k150, 2, false), scenario_percent(k200, 2, false),
+         scenario_percent(k250, 2, false), scenario_percent(k300, 2, false)},
+        scenario_percent(kAuto, 1, false),
+    };
+}
+
 } // namespace party
 
 #ifndef PARTY_DIFFICULTY_PURE_HELPERS_ONLY

@@ -708,6 +708,7 @@ void open(bool on);
 // BUG-1572: auto-open for a vote (superweapon / stage transition); masks host/peer IP addresses while auto-opened
 void open_for_vote();
 void vote_changed(); // cancel deferred input for the previous vote or set of rules
+void set_civ_role_reclaim(uint8_t reclaim_role, uint8_t rejected_from_none_mask); // BUG-2164
 // tests (BUG-1139, the warm reset): the window closed and back on the lobby page, as at a cold start (a closed
 // window keeps its page for the next F9)
 void test_reset();

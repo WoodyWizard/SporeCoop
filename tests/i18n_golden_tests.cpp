@@ -13,6 +13,12 @@
 #include "i18n.h"
 #include "net/utf8.h"
 #include "notify_text.h"
+#define PARTY_DIFFICULTY_PURE_HELPERS_ONLY
+#include "party_difficulty.h"
+#undef PARTY_DIFFICULTY_PURE_HELPERS_ONLY
+#include "adventure_logic.h"
+#include "settings_core.h"
+#include "tooltip_wrap.h"
 
 static int g_fail = 0;
 
@@ -903,6 +909,88 @@ void test_previous_game_toast()
     CHECK(found == 1);
 }
 
+void test_bug2156_party_difficulty_tooltip_all_locales()
+{
+    std::printf("BUG-2156: party difficulty tooltip matches Adventure 125%%/150%%/175%% and ordinary 135%%/170%%/200%% in all 5 locales\n");
+    const auto& def = settings::kDefs[settings::kPartyDifficulty];
+
+    // Preserve intended game balance rules for ordinary stages, Adventures, solo, Rivals, and fixed 200%.
+    CHECK(party::percent(party::kAuto, 1) == 100);
+    CHECK(party::percent(party::kAuto, 2) == 135);
+    CHECK(party::percent(party::kAuto, 3) == 170);
+    CHECK(party::percent(party::kAuto, 4) == 200);
+    for (int n = 1; n <= 4; n++) {
+        const int ga = adventure::resolve_ga_party_percent_tuned(true, party::kAuto, n, false);
+        CHECK(ga == party::scenario_percent(party::kAuto, n, false));
+        const int want = (n <= 1) ? 100 : (100 + 25 * (n - 1));
+        CHECK(ga == want);
+        CHECK(party::scenario_percent(party::kAuto, n, /*space_rivals=*/true) == 100);
+        CHECK(party::scenario_percent(party::k200, n, false) == (n <= 1 ? 100 : 200));
+    }
+
+    const std::string p_r2 = std::to_string(party::percent(party::kAuto, 2)) + "%";
+    const std::string p_r3 = std::to_string(party::percent(party::kAuto, 3)) + "%";
+    const std::string p_r4 = std::to_string(party::percent(party::kAuto, 4)) + "%";
+    const std::string p_g2 = std::to_string(party::scenario_percent(party::kAuto, 2, false)) + "%";
+    const std::string p_g3 = std::to_string(party::scenario_percent(party::kAuto, 3, false)) + "%";
+    const std::string p_g4 = std::to_string(party::scenario_percent(party::kAuto, 4, false)) + "%";
+    const std::string p_solo = std::to_string(party::scenario_percent(party::kAuto, 1, false)) + "%";
+    const std::string p_f200 = std::to_string(party::scenario_percent(party::k200, 2, false)) + "%";
+    const std::string p_f300 = std::to_string(party::scenario_percent(party::k300, 2, false)) + "%";
+
+    // Active captain phrasing per locale so players know Adventure scaling counts captains in the adventure.
+    static constexpr const char* kCaptainPhrase[5] = {
+        "active captains",
+        "активным капитанам",
+        "aktív kapitány",
+        "capitanes activos",
+        "队长",
+    };
+
+    for (int li = 0; li < 5; li++) {
+        const i18n::Lang l = kAllLangs[li];
+        const std::string title = i18n::setting_label(def.key, def.label, l);
+        const std::string tip = i18n::setting_help(def.key, def.help, l);
+        // Must match production i18n::format_party_difficulty_help() byte-for-byte in every locale.
+        CHECK(tip == i18n::format_party_difficulty_help(l));
+        CHECK(utf8::valid(tip));
+        CHECK(tip.find("\xE2\x80\x94") == std::string::npos);
+
+        // Ordinary Together stages auto curve (135%, 170%, 200%) in order.
+        const size_t ord_r2 = tip.find(p_r2);
+        const size_t ord_r3 = (ord_r2 != std::string::npos) ? tip.find(p_r3, ord_r2) : std::string::npos;
+        const size_t ord_r4 = (ord_r3 != std::string::npos) ? tip.find(p_r4, ord_r3) : std::string::npos;
+        CHECK(ord_r2 != std::string::npos && ord_r3 != std::string::npos && ord_r4 != std::string::npos);
+
+        // Separate Adventure auto curve by active captains (125%, 150%, 175% in order after active-captain clause).
+        const size_t cap_pos = tip.find(kCaptainPhrase[li]);
+        const size_t adv_g2 = (cap_pos != std::string::npos) ? tip.find(p_g2, cap_pos) : std::string::npos;
+        const size_t adv_g3 = (adv_g2 != std::string::npos) ? tip.find(p_g3, adv_g2) : std::string::npos;
+        const size_t adv_g4 = (adv_g3 != std::string::npos) ? tip.find(p_g4, adv_g3) : std::string::npos;
+        CHECK(cap_pos != std::string::npos && adv_g2 != std::string::npos && adv_g3 != std::string::npos &&
+              adv_g4 != std::string::npos);
+
+        // Solo/Rivals (100%) and fixed tiers (200%, 300%).
+        CHECK(tip.find(p_solo) != std::string::npos);
+        CHECK(tip.find(p_f200) != std::string::npos);
+        CHECK(tip.find(p_f300) != std::string::npos);
+
+        // Wraps cleanly within HUD tooltip box (8 lines at 590 px without truncation, even with Rivals suffix).
+        bool trunc = false;
+        auto lines = tooltip_wrap::wrap(title + " (live)\n" + tip, 590.f, 8, &trunc);
+        CHECK(!trunc && lines.size() >= 2 && lines.size() <= 8);
+        bool trunc_riv = false;
+        auto lines_riv = tooltip_wrap::wrap(
+            title + " (" + i18n::tr_lang(l, "off in Rivals") + ")\n" + tip + "\n" +
+                i18n::tr_lang(l, "Off in Rivals stages (your value is kept if switched back to Together).") + "\n" +
+                "Kept for Together: auto",
+            590.f, 8, &trunc_riv);
+        if (trunc_riv || lines_riv.size() > 8)
+            std::printf("  rivals-wrap %s lines=%zu trunc=%d\n", i18n::lang_code(l), lines_riv.size(), (int)trunc_riv);
+        CHECK(!trunc_riv && lines_riv.size() <= 8);
+    }
+}
+
 } // namespace
 
 int main()
@@ -918,6 +1006,7 @@ int main()
     test_loading_silence();
     test_adventure_invite();
     test_previous_game_toast();
+    test_bug2156_party_difficulty_tooltip_all_locales();
 
     std::printf(g_fail ? "FAILED (%d)\n" : "ALL OK\n", g_fail);
     return g_fail ? 1 : 0;

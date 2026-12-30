@@ -920,6 +920,7 @@ SESSION_STATE(
         g_lobby.clear_roles();
         g_role_tracker.reset();
         g_role_client_sync.reset();
+        coop_ui::set_civ_role_reclaim(0, 0);
     },
     []() -> size_t {
         size_t n = g_role_tracker.total_held() + (g_role_client_sync.is_pending() ? 1u : 0u);
@@ -951,7 +952,17 @@ void send_lobby()
         e.role_ack = g_role_tracker.last_ack_of(p.id);
         t.push_back(e);
     }
+    if (g_role_fix)
+        std::sort(t.begin(), t.end(), [](const net::LobbyEntry& a, const net::LobbyEntry& b) { return a.id < b.id; });
     net::write_lobby(w, t, g_role_fix, /*write_acks=*/true);
+    if (g_role_fix) {
+        const double now = H ? H->time_seconds() : 0.0;
+        std::vector<role_logic::LobbyRoleTail> tail;
+        tail.reserve(t.size());
+        for (const auto& e : t)
+            tail.push_back(g_role_tracker.lobby_tail_of(e.id, now));
+        role_logic::write_lobby_role_tail(w, tail);
+    }
     for (auto& p : pl)
         if (p.id != 0)
             g_sess.send_reliable_to(p.id, net::MSG_LOBBY, w);
@@ -1260,6 +1271,7 @@ static void handle_connected()
     pfind::on_connected(); // F2: the colour this player picked goes to the host
     g_role_client_sync.reset();
     g_role_tracker.on_join(g_sess.my_id(), g_sess.player_key(g_sess.my_id()));
+    coop_ui::set_civ_role_reclaim(0, 0);
     feed_kind(i18n::tr("Connected to host"), "join");
     coop_ui::session_event(true, ""); // BUG-0104: "Connecting to ..." ends here
 }
@@ -1995,29 +2007,36 @@ static void handle_lobby_message(net::Reader& r)
         g_lobby.set_ready(g_sess.my_id(), mine);
     if (!has_roles)
         return;
+    std::vector<role_logic::LobbyRoleTail> role_tail;
+    const bool has_role_tail = g_role_fix && has_acks && role_logic::read_lobby_role_tail(r, t.size(), role_tail);
     const uint8_t me = g_sess.my_id();
     bool found_me = false;
     uint8_t host_my_role = 0;
     uint16_t host_my_ack = 0;
+    role_logic::LobbyRoleTail my_tail{};
     if (g_role_fix)
         g_lobby.clear_roles(); // players that left are gone from the table
-    for (auto& e : t) {
+    for (size_t i = 0; i < t.size(); i++) {
+        const auto& e = t[i];
         g_lobby.set_role(e.id, e.role);
         if (e.id == me) {
             found_me = true;
             host_my_role = e.role;
             host_my_ack = e.role_ack;
+            if (has_role_tail)
+                my_tail = role_tail[i];
         }
     }
     if (!found_me)
         return;
     uint8_t resolved = host_my_role;
-    auto out = g_role_client_sync.on_host_lobby(host_my_role, host_my_ack, has_acks,
-                                                H ? H->time_seconds() : 0.0, resolved);
+    const double now = H ? H->time_seconds() : 0.0;
+    auto out = g_role_client_sync.apply_lobby_update(g_role_tracker, me, g_sess.player_key(me), host_my_role,
+                                                     host_my_ack, has_acks, has_role_tail, my_tail, now, resolved);
     g_lobby.set_role(me, resolved);
-    g_role_tracker.set_role_raw(me, resolved);
+    if (out != role_logic::ClientSyncOutcome::KeepPending)
+        coop_ui::set_civ_role_reclaim(g_role_tracker.reclaim_role_of(me), g_role_client_sync.rejected_from_none_mask());
     if (out == role_logic::ClientSyncOutcome::Rejected) {
-        g_role_tracker.restore_cooldown(me, g_role_client_sync.prev_cooldown());
         feed(i18n::tr("Host rejected governor role change (cooldown or stage rule)"));
     } else if (out == role_logic::ClientSyncOutcome::Confirmed && !has_acks) {
         notice(g_name + i18n::tr(" governs as ") +
@@ -2227,10 +2246,12 @@ void setup_callbacks()
 // ---------------- actions (commands and UI) ----------------
 uint16_t default_port() { return (uint16_t)(net::kDefaultPort + H->instance_id() - 1); }
 
-// GD-58 (BUG-1817) / BUG-1989: per-player Civ Governor role cooldown via RoleTracker.
+// GD-58 (BUG-1817) / BUG-1989 / BUG-2163: per-player Civ Governor role cooldown via RoleTracker.
 int role_cooldown_left()
 {
-    return g_role_tracker.cooldown_left(g_sess.my_id(), H ? H->time_seconds() : 0.0);
+    return g_role_client_sync.effective_cooldown_left(g_role_tracker, g_sess.my_id(),
+                                                      g_sess.role() == net::Role::Client,
+                                                      H ? H->time_seconds() : 0.0);
 }
 
 void reset_lobby()
@@ -2238,6 +2259,7 @@ void reset_lobby()
     g_lobby.reset(g_role_fix); // a new session starts with no roles when g_role_fix is on (BUG-0064, BUG-1997)
     g_role_tracker.reset();
     g_role_client_sync.reset();
+    coop_ui::set_civ_role_reclaim(0, 0);
     g_chat.reset();
 }
 
@@ -2396,19 +2418,22 @@ void set_role(uint8_t role)
         return;
     const double now = H ? H->time_seconds() : 0.0;
     const std::string pkey = g_sess.player_key(me);
-    const auto prev_cd = g_role_tracker.snapshot_cooldown(me);
-    // GD-58 (BUG-1817) / BUG-1989: 120 s per-player Civ Governor role change cooldown keyed by stable player_key.
+    const bool is_client = g_sess.role() == net::Role::Client;
+    // GD-58 (BUG-1817) / BUG-1989 / BUG-2163: 120 s per-player Civ Governor role change cooldown keyed by stable
+    // player_key, synchronized with host remaining time (or host-authoritative against legacy hosts).
+    uint16_t req_seq = 0;
     int rem = 0;
-    if (!g_role_tracker.try_change(me, pkey, role, now, 0, &rem)) {
-        char buf[128];
-        snprintf(buf, sizeof buf, i18n::tr("Governor role change on cooldown (%d s)"),
-                 rem);
-        feed(buf);
+    if (!g_role_client_sync.prepare_local_change(g_role_tracker, me, pkey, cur, role, is_client, now, req_seq, rem)) {
+        if (rem > 0) {
+            char buf[128];
+            snprintf(buf, sizeof buf, i18n::tr("Governor role change on cooldown (%d s)"),
+                     rem);
+            feed(buf);
+        }
         return;
     }
     g_lobby.set_role(me, role);
-    if (g_sess.role() == net::Role::Client) {
-        const uint16_t req_seq = g_role_client_sync.begin_request(cur, role, prev_cd, now);
+    if (is_client) {
         net::Writer w;
         w.u8(role);
         w.u16(req_seq);

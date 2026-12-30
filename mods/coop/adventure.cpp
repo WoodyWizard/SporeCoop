@@ -306,14 +306,10 @@ static std::unordered_map<uint32_t, uint8_t> g_local_bldg_deaths; // obj_id -> l
 static std::unordered_map<uint32_t, uint8_t> g_mirrored_bldg_deaths; // obj_id -> deaths applied from remote
 static double g_last_bldg_poll = -1e9;
 
-// Deterministic leader election & guest-to-guest presence (BUG-1653)
+// Deterministic leader election & guest-to-guest presence (BUG-1653, BUG-2172)
 static PeerElection g_host_election; // maintained on Host (peer 0) across all peers even when Host is outside kScenario
-struct PeerInviteInfo {
-    wire::Key3 raw_key;
-    wire::Key3 mission;
-    std::string title;
-};
-static std::unordered_map<uint8_t, PeerInviteInfo> g_peer_invites; // Host: guest-started invites when Host is outside
+static InviteBook g_invite_book;     // per-source active Quick Play invitations (stable selection + deliberate switching)
+static std::map<uint8_t, wire::adventure::HostAdventure> g_relayed_adv; // Host: last K_HOST_ADV relayed per guest
 static uint8_t g_leader_id = kNoLeader;                            // local peer's current mission leader
 static uint8_t g_election_member_count = 0;                        // latest K_LEADER_INFO mission participant count
 static bool g_seen_v087_leader = false;                            // true once v0.8.7+ K_LEADER_INFO received this session
@@ -621,17 +617,21 @@ static DeferredAdventureJoin g_adv_join;
 static void withdraw_invite()
 {
     g_host_adv = {};
-    g_adv_join.queued = false;
+    g_adv_join.cancel();
+    g_relayed_adv.clear();
 }
 
 static void clear_invite_state()
 {
     g_host_adv_sent = {};
+    g_invite_book.clear();
     withdraw_invite();
 }
 
-SESSION_STATE("adventure.invite", nullptr, clear_invite_state,
-              []() -> size_t { return (g_host_adv.active ? 1u : 0u) + (g_host_adv_sent.active ? 1u : 0u); });
+SESSION_STATE("adventure.invite", nullptr, clear_invite_state, []() -> size_t {
+    return (g_host_adv.active ? 1u : 0u) + (g_host_adv_sent.active ? 1u : 0u) + g_invite_book.size() +
+           g_relayed_adv.size();
+});
 
 static void reset_teardown_state() { g_scenario_tearing_down = false; }
 WORLD_STATE("adventure.teardown_world", nullptr, reset_teardown_state,
@@ -1455,7 +1455,6 @@ static void send_guest_hello(const wire::Key3& m, double now)
 static void on_session_end()
 {
     g_host_election.reset();
-    g_peer_invites.clear();
     g_presence_sent_active = false;
     g_presence_sent_invite = false;
     g_presence_sent_mission = {};
@@ -1466,64 +1465,67 @@ static void on_session_end()
 }
 LIFECYCLE_HOOK("adventure.session", lifecycle::kSessionEnd, -55, [](const lifecycle::Ctx&) { on_session_end(); }, false);
 
-// Populates or clears Host's local Quick Play invite state when Host is outside kScenario (BUG-1789 GAW-04).
-static void host_set_local_invite(const PeerInviteInfo* src, uint8_t origin_peer)
+static void sync_local_invite_from_book()
 {
-    if (!src || !src->raw_key.v[0]) {
-        withdraw_invite();
+    if (in_scenario()) {
+        g_host_adv = {};
+        g_adv_join.cancel();
         return;
     }
-    const bool new_target = !g_host_adv.active || g_host_adv.raw_key != src->raw_key ||
-                            g_host_adv.mission != src->mission;
-    const bool changed = new_target || g_host_adv.title != src->title;
-    if (new_target)
-        g_adv_join.queued = false;
+    const InviteOffer* sel = g_invite_book.selected();
+    if (!sel || !sel->active()) {
+        g_host_adv = {};
+        g_adv_join.cancel();
+        return;
+    }
     g_host_adv.active = true;
-    g_host_adv.raw_key = src->raw_key;
-    g_host_adv.mission = src->mission;
-    g_host_adv.title = src->title;
-    g_host_adv.have_local = has_local_adventure(src->raw_key);
-    if (changed && !in_scenario() && C.feed) {
-        std::string partner = C.sess ? C.sess->name_of(origin_peer) : i18n::tr("Partner");
-        C.feed(i18n::adventure_invite_text(true, g_host_adv.have_local, partner,
-                                           g_host_adv.title.empty() ? i18n::tr("Adventure") : g_host_adv.title));
-        if (H)
-            H->log(M, SK_INFO,
-                   "adventure: host received guest(%u) invite raw=%08X/%08X mission=%08X/%08X title='%s' have_local=%d",
-                   (unsigned)origin_peer, g_host_adv.raw_key.v[0], g_host_adv.raw_key.v[2], g_host_adv.mission.v[0],
-                   g_host_adv.mission.v[2], g_host_adv.title.c_str(), (int)g_host_adv.have_local);
+    g_host_adv.raw_key = sel->raw_key;
+    g_host_adv.mission = sel->mission;
+    g_host_adv.title = sel->title;
+    g_host_adv.have_local = has_local_adventure(sel->raw_key);
+}
+
+static bool same_relayed_adv(const wire::adventure::HostAdventure& a, const wire::adventure::HostAdventure& b)
+{
+    if (a.active != b.active)
+        return false;
+    if (!a.active)
+        return true;
+    return a.raw_key == b.raw_key && a.mission == b.mission && a.title == b.title;
+}
+
+// Sends K_HOST_ADV to each guest only when its effective relayed offer changed (or forced on Host scenario exit).
+static void host_sync_relayed_invites(bool force_all = false)
+{
+    if (!is_host() || !g_quick_join_fix || !C.sess || in_scenario())
+        return;
+    for (const auto& p : C.sess->players()) {
+        if (p.id == 0 || !peer_reads_adv(p.id))
+            continue;
+        wire::adventure::HostAdventure want;
+        if (g_guest_leader_fix) {
+            if (const InviteOffer* offer = g_invite_book.offer_for_peer(p.id)) {
+                want.active = 1u;
+                want.raw_key = offer->raw_key;
+                want.mission = offer->mission;
+                want.title = offer->title;
+            }
+        }
+        auto it = g_relayed_adv.find(p.id);
+        if (!force_all && it != g_relayed_adv.end() && same_relayed_adv(it->second, want))
+            continue;
+        g_relayed_adv[p.id] = want;
+        send_direct(p.id, (uint8_t)wire::adventure::K_HOST_ADV, want, true);
     }
 }
 
-// When Host is outside kScenario, broadcasts the next active guest invite in g_peer_invites
-// (sending active=0 to that invite's owner), or broadcasts active=0 to all guests if none remain (BUG-1741).
+// When Host exits kScenario, restores local invite selection and broadcasts current guest offers (BUG-1741, BUG-2172).
 static void host_broadcast_fallback_invite()
 {
     if (!is_host() || !g_quick_join_fix || !C.sess || in_scenario())
         return;
-    wire::adventure::HostAdventure inv;
-    uint8_t skip_owner = 0xFF;
-    if (g_guest_leader_fix && !g_peer_invites.empty()) {
-        skip_owner = g_peer_invites.begin()->first;
-        const auto& next = g_peer_invites.begin()->second;
-        inv.active = 1u;
-        inv.raw_key = next.raw_key;
-        inv.mission = next.mission;
-        inv.title = next.title;
-        host_set_local_invite(&next, skip_owner);
-    } else {
-        host_set_local_invite(nullptr, 0xFF);
-    }
-    wire::adventure::HostAdventure clear_inv;
-    clear_inv.active = 0u;
-    for (const auto& p : C.sess->players()) {
-        if (p.id == 0 || !peer_reads_adv(p.id))
-            continue;
-        if (inv.active && p.id == skip_owner)
-            send_direct(p.id, (uint8_t)wire::adventure::K_HOST_ADV, clear_inv, true);
-        else
-            send_direct(p.id, (uint8_t)wire::adventure::K_HOST_ADV, inv, true);
-    }
+    sync_local_invite_from_book();
+    host_sync_relayed_invites(/*force_all=*/true);
 }
 
 // A saturated Bring goal can change owners without a journal entry.
@@ -1583,13 +1585,18 @@ static void on_player_leave(uint8_t id)
     g_visitors.departed.erase(id);
     on_run_leave(id);
     if (is_host()) {
-        bool had_invite = (g_peer_invites.erase(id) > 0);
+        g_relayed_adv.erase(id);
+        auto upd = g_invite_book.withdraw(id);
+        if (upd.selection_changed)
+            g_adv_join.cancel();
         wire::Key3 old_m;
         if (g_host_election.leave(id, &old_m))
             host_broadcast_leader_for(old_m, id);
-        // Clear or advance Quick Play "Join Adventure" banner when the announcing guest leaves (BUG-1697, BUG-1741).
-        if (had_invite && !in_scenario())
-            host_broadcast_fallback_invite();
+        // Clear or advance Quick Play "Join Adventure" banner when the announcing guest leaves (BUG-1697, BUG-1741, BUG-2172).
+        if (upd.offer_changed && !in_scenario()) {
+            sync_local_invite_from_book();
+            host_sync_relayed_invites();
+        }
     } else if (id == 0 || id == my_id()) {
         clear_invite_state();
     }
@@ -5529,30 +5536,39 @@ static void guest_journal_tick(double now, void* pm, int32_t state, int32_t act)
     }
 }
 
-// ---------------- Quick Play Invite Relay (BUG-1653) ----------------
+// ---------------- Quick Play Invite Relay (BUG-1653, BUG-2172) ----------------
 static void host_relay_guest_invite(uint8_t origin_peer, const ext::Presence& msg)
 {
     if (!is_host() || !g_quick_join_fix || !g_guest_leader_fix || !C.sess)
         return;
     if (msg.offers_invite()) {
-        PeerInviteInfo& entry = g_peer_invites[origin_peer];
-        entry = {msg.raw_key, msg.mission, msg.title};
+        const bool have_local = has_local_adventure(msg.raw_key);
+        const InviteUpdate upd = g_invite_book.upsert(origin_peer, msg.raw_key, msg.mission, msg.title, have_local);
+        if (upd.selection_changed)
+            g_adv_join.cancel();
         if (!in_scenario()) {
-            host_set_local_invite(&entry, origin_peer);
-            wire::adventure::HostAdventure inv;
-            inv.active = 1u;
-            inv.raw_key = msg.raw_key;
-            inv.mission = msg.mission;
-            inv.title = msg.title;
-            for (const auto& p : C.sess->players()) {
-                if (p.id != 0 && p.id != origin_peer && peer_reads_adv(p.id))
-                    send_direct(p.id, (uint8_t)wire::adventure::K_HOST_ADV, inv, true);
+            sync_local_invite_from_book();
+            if (upd.should_announce && C.feed) {
+                std::string partner = C.sess->name_of(origin_peer);
+                C.feed(i18n::adventure_invite_text(true, have_local, partner,
+                                                   msg.title.empty() ? i18n::tr("Adventure") : msg.title));
+                if (H)
+                    H->log(M, SK_INFO,
+                           "adventure: host received guest(%u) invite raw=%08X/%08X mission=%08X/%08X title='%s' have_local=%d",
+                           (unsigned)origin_peer, msg.raw_key.v[0], msg.raw_key.v[2], msg.mission.v[0],
+                           msg.mission.v[2], msg.title.c_str(), (int)have_local);
             }
+            if (upd.offer_changed)
+                host_sync_relayed_invites();
         }
     } else {
-        bool had = (g_peer_invites.erase(origin_peer) > 0);
-        if (had && !in_scenario())
-            host_broadcast_fallback_invite();
+        const InviteUpdate upd = g_invite_book.withdraw(origin_peer);
+        if (upd.selection_changed)
+            g_adv_join.cancel();
+        if (upd.offer_changed && !in_scenario()) {
+            sync_local_invite_from_book();
+            host_sync_relayed_invites();
+        }
     }
 }
 
@@ -5563,20 +5579,17 @@ static void handle_host_adv(uint8_t from, net::Reader& r)
     if (!is_guest() || from != 0 || !msg.read(r) || !g_quick_join_fix)
         return;
     if (!msg.active) {
-        withdraw_invite();
+        g_invite_book.withdraw(0);
+        sync_local_invite_from_book();
+        g_adv_join.cancel();
         return;
     }
-    const bool new_target = !g_host_adv.active || g_host_adv.raw_key != msg.raw_key ||
-                            g_host_adv.mission != msg.mission;
-    const bool changed = new_target || g_host_adv.title != msg.title;
-    if (new_target)
-        g_adv_join.queued = false;
-    g_host_adv.active = true;
-    g_host_adv.raw_key = msg.raw_key;
-    g_host_adv.mission = msg.mission;
-    g_host_adv.title = msg.title;
-    g_host_adv.have_local = has_local_adventure(msg.raw_key);
-    if (changed && !in_scenario() && C.feed) {
+    const bool have_local = has_local_adventure(msg.raw_key);
+    const InviteUpdate upd = g_invite_book.upsert(0, msg.raw_key, msg.mission, msg.title, have_local);
+    if (upd.selection_changed)
+        g_adv_join.cancel();
+    sync_local_invite_from_book();
+    if (upd.should_announce && !in_scenario() && C.feed) {
         // A host can relay another player's invitation.
         C.feed(i18n::adventure_invite_text(true, g_host_adv.have_local, i18n::tr("Partner"),
                                            g_host_adv.title.empty() ? i18n::tr("Adventure") : g_host_adv.title));
@@ -6705,14 +6718,16 @@ void send_invite_to(uint8_t id)
         send_host_adv_to(id, g_host_adv_sent.active);
         return;
     }
-    if (g_guest_leader_fix && !g_peer_invites.empty() && id != 0 && peer_reads_adv(id)) {
-        const auto& inv_src = g_peer_invites.begin()->second;
-        wire::adventure::HostAdventure msg;
-        msg.active = 1u;
-        msg.raw_key = inv_src.raw_key;
-        msg.mission = inv_src.mission;
-        msg.title = inv_src.title;
-        send_direct(id, (uint8_t)wire::adventure::K_HOST_ADV, msg, true);
+    if (g_guest_leader_fix && id != 0 && peer_reads_adv(id)) {
+        if (const InviteOffer* inv_src = g_invite_book.offer_for_peer(id)) {
+            wire::adventure::HostAdventure msg;
+            msg.active = 1u;
+            msg.raw_key = inv_src->raw_key;
+            msg.mission = inv_src->mission;
+            msg.title = inv_src->title;
+            g_relayed_adv[id] = msg;
+            send_direct(id, (uint8_t)wire::adventure::K_HOST_ADV, msg, true);
+        }
     }
 }
 
@@ -6720,11 +6735,56 @@ bool host_invite(std::string& title, bool& can_join)
 {
     title.clear();
     can_join = false;
-    // BUG-1789 (GAW-04): Allow Host (outside kScenario) as well as Guests to see and accept active partner invites.
+    // BUG-1789 (GAW-04) / BUG-2172: expose the stable selected invitation for Host (outside kScenario) or Guest.
     if (!g_quick_join_fix || !connected() || in_scenario() || !g_host_adv.active)
         return false;
     title = g_host_adv.title;
     can_join = (game::mode_id() == modes::kMenu) && g_host_adv.have_local && a_ScenarioRequestReset && a_StateManagerGet;
+    return true;
+}
+
+std::vector<InviteChoice> host_invites()
+{
+    std::vector<InviteChoice> out;
+    if (!g_quick_join_fix || !connected() || in_scenario())
+        return out;
+    const uint8_t sel_src = g_invite_book.selected_source();
+    const bool menu_ready = (game::mode_id() == modes::kMenu) && a_ScenarioRequestReset && a_StateManagerGet;
+    for (const auto& offer : g_invite_book.list()) {
+        InviteChoice c;
+        c.source = offer.source;
+        c.partner = (C.sess && offer.source != 0) ? C.sess->name_of(offer.source) : i18n::tr("Partner");
+        c.title = offer.title;
+        c.can_join = menu_ready && offer.have_local;
+        c.selected = (offer.source == sel_src);
+        out.push_back(std::move(c));
+    }
+    return out;
+}
+
+bool select_host_invite(uint8_t source)
+{
+    if (!g_quick_join_fix || !connected() || in_scenario())
+        return false;
+    if (!g_invite_book.select(source))
+        return false;
+    g_adv_join.cancel();
+    sync_local_invite_from_book();
+    if (is_host())
+        host_sync_relayed_invites();
+    return true;
+}
+
+bool cycle_host_invite()
+{
+    if (!g_quick_join_fix || !connected() || in_scenario())
+        return false;
+    if (!g_invite_book.cycle())
+        return false;
+    g_adv_join.cancel();
+    sync_local_invite_from_book();
+    if (is_host())
+        host_sync_relayed_invites();
     return true;
 }
 
@@ -6793,7 +6853,8 @@ bool join_host_adventure(std::string& err)
         err = "disabled by adventure.quick_join";
         return false;
     }
-    if (!connected() || !g_host_adv.active) {
+    const InviteOffer* sel = g_invite_book.selected();
+    if (!connected() || !g_host_adv.active || !sel || !sel->active()) {
         err = is_ru() ? "Никто сейчас не в приключении" : "No partner is currently in an adventure";
         return false;
     }
@@ -6802,7 +6863,7 @@ bool join_host_adventure(std::string& err)
                       : "Return to the Galaxy Menu first to join the adventure";
         return false;
     }
-    if (!g_host_adv.have_local || !g_host_adv.raw_key.v[0]) {
+    if (!g_host_adv.have_local || !sel->raw_key.v[0]) {
         err = is_ru() ? "Это приключение не найдено локально - откройте его вручную в Быстрой игре"
                       : "Adventure not found locally - open it manually in Quick Play";
         return false;
@@ -6814,14 +6875,14 @@ bool join_host_adventure(std::string& err)
     if (g_adv_join.queued)
         return true;
     const auto cap = pick_local_captain_for_quick_join();
-    void* ticket = g_adv_join.queue(lifecycle::resets(lifecycle::kSession), g_host_adv,
-                                    {{cap.instance, cap.type, cap.group}});
+    void* ticket = g_adv_join.queue_offer(lifecycle::resets(lifecycle::kSession), *sel,
+                                          {{cap.instance, cap.type, cap.group}});
     const auto& key = g_adv_join.raw_key.v;
-    H->log(M, SK_INFO, "adventure: queued adventure raw=%08X/%08X/%08X captain=%08X/%08X/%08X title='%s' (BUG-1607 BUG-1816)",
-           key[0], key[1], key[2], cap.instance, cap.type, cap.group, g_host_adv.title.c_str());
+    H->log(M, SK_INFO, "adventure: queued adventure src=%u raw=%08X/%08X/%08X captain=%08X/%08X/%08X title='%s' (BUG-1607 BUG-1816 BUG-2172)",
+           (unsigned)sel->source, key[0], key[1], key[2], cap.instance, cap.type, cap.group, sel->title.c_str());
     H->run_outside_frame(
         [](void* token) {
-            if (!g_adv_join.take(token, lifecycle::resets(lifecycle::kSession), connected(), g_host_adv))
+            if (!g_adv_join.take_offer(token, lifecycle::resets(lifecycle::kSession), connected(), g_invite_book))
                 return;
             if (game::mode_id() != modes::kMenu || !a_ScenarioRequestReset || !a_StateManagerGet)
                 return;
@@ -7246,6 +7307,30 @@ std::string command(const std::vector<std::string>& args)
         char buf[128];
         snprintf(buf, sizeof buf, "launching adventure %08X/%08X/%08X...\n", s_play_key[0], s_play_key[1], s_play_key[2]);
         return buf;
+    }
+
+    if (!args.empty() && args[0] == "invite") {
+        if (args.size() >= 2) {
+            if (args[1] == "next") {
+                if (!cycle_host_invite())
+                    return "no alternate adventure invite to switch to\n";
+            } else {
+                const int peer = atoi(args[1].c_str());
+                if (peer < 0 || peer > 254 || !select_host_invite((uint8_t)peer))
+                    return "adventure invite source not active\n";
+            }
+        }
+        auto list = host_invites();
+        if (list.empty())
+            return "no active adventure invites\n";
+        std::string out;
+        for (const auto& c : list) {
+            char ln[256];
+            snprintf(ln, sizeof ln, "%s peer=%u partner='%s' title='%s' can_join=%d\n",
+                     c.selected ? "*" : " ", (unsigned)c.source, c.partner.c_str(), c.title.c_str(), (int)c.can_join);
+            out += ln;
+        }
+        return out;
     }
 
     void* pm = nullptr;
