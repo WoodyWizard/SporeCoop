@@ -2160,3 +2160,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2185](BUG-2185-a-queued-solo-species-event-can-outlive-its-gues.md) | open | desync | Creature | 2026-12-29 |  | A queued solo species event can outlive its guest slot in Creature Rivals |
 | [BUG-2188](BUG-2188-a-replacement-guest-can-inherit-the-departed-rep.md) | open | desync | Creature | 2026-12-29 |  | A replacement guest can inherit the departed reporter exception on a delayed DNA goal |
 | [BUG-2186](BUG-2186-rivals-carries-influence-and-pending-draft-rewar.md) | open | bug | All | 2026-12-29 |  | Rivals carries Influence and pending draft rewards into an unrelated campaign |
+| [BUG-2187](BUG-2187-rivals-extends-active-npc-protection-whenever-an.md) | open | bug | All | 2026-12-29 |  | Rivals extends active NPC protection whenever another player joins |

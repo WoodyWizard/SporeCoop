@@ -688,3 +688,10 @@ See [BUG-2188](tickets/BUG-2188-a-replacement-guest-can-inherit-the-departed-rep
 Earn Influence and a draft payout on A, then open a fresh B in the same session before collection. The host can
 include both balances in B.
 See [BUG-2186](tickets/BUG-2186-rivals-carries-influence-and-pending-draft-rewar.md) for evidence and controls.
+
+## Rivals extends active NPC protection whenever another player joins (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2187"></a>
+
+Protect a bond, wait four seconds after a broadcast and admit another player. The existing protection can gain
+four seconds without a purchase.
+See [BUG-2187](tickets/BUG-2187-rivals-extends-active-npc-protection-whenever-an.md) for evidence and controls.
