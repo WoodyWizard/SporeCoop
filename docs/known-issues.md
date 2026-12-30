@@ -796,3 +796,10 @@ See [BUG-2208](tickets/BUG-2208-two-food-totals-before-guest-bundle-creation-can
 On an empty host stock, schedule +20 from a guest. Run bundle creation in an editor and resume the same Tribe.
 The outgoing total can acknowledge the contribution without including it.
 See [BUG-2209](tickets/BUG-2209-host-can-acknowledge-a-food-contribution-then-di.md) for evidence and controls.
+
+## A species line from the previous campaign can overwrite the next save after kStored (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2203"></a>
+
+Use two campaigns with distinct guest designs. Switch to B, issue its stored line, then save before the guest
+replies. B's design can be replaced by A's.
+See [BUG-2203](tickets/BUG-2203-a-species-line-from-the-previous-campaign-can-ov.md) for evidence and controls.
