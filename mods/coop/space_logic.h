@@ -3478,4 +3478,148 @@ inline float apply_spice_taken_cities(float* const* cities, size_t city_count, c
     return took;
 }
 
+// ---------------- BUG-2143: Reference-based paced city layout replay queue ----------------
+// Queues planet references (peer, owner, planet, world_epoch, session_gen, shared) instead of
+// freezing city blobs at enqueue time. At send time, validates session/epoch/peer presence, skips
+// backpressured peers (> kBackpressureLimit) without stalling other peers, and resolves one current
+// authoritative layout per planet.
+struct PacedCityReplayQueue {
+    static constexpr size_t kMaxEntries = 128;
+    static constexpr size_t kMaxPerTick = 2;
+    static constexpr uint32_t kBackpressureLimit = 256u;
+
+    struct Ref {
+        uint8_t peer = 0;         // recipient peer ID
+        uint8_t owner = 0;        // 0 = host/shared, >0 = partner owner for non-shared colony
+        uint32_t planet = 0;      // PlanetID
+        uint32_t world_epoch = 0; // Space world epoch when enqueued
+        uint32_t session_gen = 0; // host session generation when enqueued
+        bool shared = false;      // true if Space Together shared colony
+    };
+
+    uint32_t session_gen = 1;
+    std::deque<Ref> q;
+
+    bool empty() const { return q.empty(); }
+    size_t size() const { return q.size(); }
+
+    void clear() { q.clear(); }
+
+    void reset_session()
+    {
+        q.clear();
+        session_gen++;
+    }
+
+    void on_peer_leave(uint8_t id)
+    {
+        for (auto it = q.begin(); it != q.end();) {
+            if (it->peer == id || (!it->shared && it->owner == id))
+                it = q.erase(it);
+            else
+                ++it;
+        }
+    }
+
+    size_t count_for_peer(uint8_t id) const
+    {
+        size_t n = 0;
+        for (const auto& r : q)
+            if (r.peer == id || (!r.shared && r.owner == id))
+                n++;
+        return n;
+    }
+
+    bool enqueue(uint8_t peer, uint8_t owner, uint32_t planet, uint32_t world_epoch, bool shared)
+    {
+        if (peer == 0 || planet == 0)
+            return false;
+        const uint8_t key_owner = shared ? 0u : owner;
+        for (auto& existing : q) {
+            if (existing.peer == peer && existing.planet == planet && existing.shared == shared &&
+                existing.owner == key_owner) {
+                existing.world_epoch = world_epoch;
+                existing.session_gen = session_gen;
+                return true;
+            }
+        }
+        if (q.size() >= kMaxEntries)
+            return false;
+        q.push_back({peer, key_owner, planet, world_epoch, session_gen, shared});
+        return true;
+    }
+
+    template <class PeerHereFn, class PendingToFn, class ResolveFn, class EmitFn>
+    size_t drain(uint32_t cur_epoch, PeerHereFn&& peer_here, PendingToFn&& pending_to, ResolveFn&& resolve_fn,
+                 EmitFn&& emit_fn, size_t max_sends = kMaxPerTick)
+    {
+        size_t sent = 0;
+        for (auto it = q.begin(); it != q.end() && sent < max_sends;) {
+            if (it->session_gen != session_gen || it->world_epoch != cur_epoch || !peer_here(it->peer) ||
+                (!it->shared && it->owner != 0 && !peer_here(it->owner))) {
+                it = q.erase(it);
+                continue;
+            }
+            if (pending_to(it->peer) > kBackpressureLimit) {
+                ++it;
+                continue;
+            }
+            Ref ref = *it;
+            it = q.erase(it);
+            uint8_t send_owner = ref.owner;
+            std::vector<uint8_t> blob;
+            if (!resolve_fn(ref, send_owner, blob) || blob.empty())
+                continue;
+            emit_fn(ref.peer, send_owner, ref.planet, blob);
+            sent++;
+        }
+        return sent;
+    }
+};
+
+// BUG-2143: Resolve the single current layout source for a queued PacedCityReplayQueue::Ref at send time.
+// - Shared Space Together planet: pending unapplied guest edit for `cur_epoch` if present, else live host
+//   colony layout when host is in Space and still owns it (never an older owner-specific partner copy).
+// - Non-shared partner colony (owner != 0): dropped if the planet has since become a shared host colony;
+//   otherwise resolves the current partner cache entry for (owner, planet).
+// - Non-shared host colony (owner == 0, e.g. Space Rivals): resolves live host colony layout.
+template <class HasHostColonyFn, class ReadHostLiveFn, class FindPendingFn, class FindPartnerFn>
+inline bool resolve_paced_city_ref(const PacedCityReplayQueue::Ref& ref, bool shared_mode, bool host_in_space,
+                                   uint32_t cur_epoch, uint32_t pending_epoch, HasHostColonyFn&& has_host_colony,
+                                   ReadHostLiveFn&& read_host_live, FindPendingFn&& find_pending,
+                                   FindPartnerFn&& find_partner, uint8_t& out_owner, std::vector<uint8_t>& out_blob)
+{
+    out_blob.clear();
+    if (ref.shared) {
+        if (!shared_mode)
+            return false;
+        const bool is_host_col = has_host_colony(ref.planet);
+        if (pending_epoch == cur_epoch && cur_epoch != 0) {
+            uint8_t pending_sender = 0;
+            if (find_pending(ref.planet, pending_sender, out_blob) && !out_blob.empty()) {
+                out_owner = 0;
+                return true;
+            }
+        }
+        if (!is_host_col || !host_in_space)
+            return false;
+        out_blob = read_host_live(ref.planet);
+        out_owner = 0;
+        return !out_blob.empty();
+    }
+    if (ref.owner == 0) {
+        if (!host_in_space || !has_host_colony(ref.planet))
+            return false;
+        out_blob = read_host_live(ref.planet);
+        out_owner = 0;
+        return !out_blob.empty();
+    }
+    if (shared_mode && has_host_colony(ref.planet))
+        return false;
+    if (!find_partner(ref.owner, ref.planet, out_blob) || out_blob.empty())
+        return false;
+    out_owner = ref.owner;
+    return true;
+}
+
 } // namespace spacelogic

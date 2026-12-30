@@ -6265,6 +6265,459 @@ int main()
             CHECK(after.first == 2u && after.second == 2u);
         }
     }
+    // BUG-2143: Resolve current city layout by owner, shared planet, and session when paced replay sends;
+    // avoid replaying stale owner-specific partner cache over a newer host shared edit while preserving
+    // unapplied pending guest edits, non-shared private colonies, peer isolation, and owner departure cleanup.
+    {
+        printf("Space shared city paced replay resolution & partner isolation (BUG-2143)\n");
+        using Blob = std::vector<uint8_t>;
+        using spacelogic::PacedCityReplayQueue;
+        namespace wsm = wire::space_map;
+
+        auto mk_layout = [](unsigned n) -> Blob {
+            wsm::City c;
+            c.name = "Colony";
+            c.size = (int32_t)n;
+            c.max_size = 10;
+            c.buildings.resize(n, Blob(wsm::kBuildingBytes));
+            return spaceallies::put_cities_v2({c}, {}, true);
+        };
+        auto bldg_count = [](const Blob& b) -> unsigned {
+            std::vector<wsm::City> v;
+            std::vector<spaceallies::CityExtra> ex;
+            CHECK(spaceallies::get_cities_v2(b, v, ex) && v.size() == 1u);
+            return (unsigned)v[0].buildings.size();
+        };
+        auto layout_hash = [](const Blob& d) -> uint32_t {
+            std::vector<wsm::City> v;
+            std::vector<spaceallies::CityExtra> ex;
+            bool is_v2 = false;
+            Blob norm = (spaceallies::get_cities_v2(d, v, ex, &is_v2) && !v.empty())
+                            ? [&] {
+                                  for (auto& c : v)
+                                      c.spice = 0.0f;
+                                  return spaceallies::put_cities_v2(v, ex, is_v2);
+                              }()
+                            : d;
+            uint32_t h = 0x811C9DC5u;
+            for (uint8_t c : norm)
+                h = (h ^ c) * 0x01000193u;
+            return h;
+        };
+
+        struct SimHost {
+            static uint32_t layout_hash(const Blob& d)
+            {
+                std::vector<wsm::City> v;
+                std::vector<spaceallies::CityExtra> ex;
+                bool is_v2 = false;
+                Blob norm = (spaceallies::get_cities_v2(d, v, ex, &is_v2) && !v.empty())
+                                ? [&] {
+                                      for (auto& c : v)
+                                          c.spice = 0.0f;
+                                      return spaceallies::put_cities_v2(v, ex, is_v2);
+                                  }()
+                                : d;
+                uint32_t h = 0x811C9DC5u;
+                for (uint8_t c : norm)
+                    h = (h ^ c) * 0x01000193u;
+                return h;
+            }
+            bool shared_mode = true;
+            bool in_space = true;
+            uint32_t epoch = 1u;
+            std::set<uint8_t> here{0u, 1u, 2u};
+            std::map<uint8_t, uint32_t> backlog;
+            std::map<uint32_t, Blob> host_live;
+            std::map<std::pair<uint8_t, uint32_t>, Blob> partner_cache;
+            std::map<uint32_t, std::pair<uint8_t, Blob>> pending_shared;
+            uint32_t pending_epoch = 0u;
+            std::map<uint32_t, uint32_t> host_sent_hash;
+            std::map<std::pair<uint8_t, uint32_t>, uint32_t> partner_sent_hash;
+            PacedCityReplayQueue q;
+
+            struct Packet {
+                uint8_t peer = 0; // 0 = broadcast
+                uint8_t to = 0;
+                uint32_t planet = 0;
+                Blob blob;
+            };
+            std::vector<Packet> sent;
+
+            bool has_host_col(uint32_t p) const { return host_live.count(p) != 0; }
+
+            void on_guest_colony(uint8_t origin, uint32_t planet, const Blob& blob)
+            {
+                if (shared_mode && has_host_col(planet)) {
+                    std::erase_if(partner_cache,
+                                  [&](const auto& kv) { return kv.first.first != 0 && kv.first.second == planet; });
+                    std::erase_if(partner_sent_hash,
+                                  [&](const auto& kv) { return kv.first.first != 0 && kv.first.second == planet; });
+                    uint32_t h = layout_hash(blob);
+                    if (host_sent_hash[planet] != h) {
+                        host_sent_hash[planet] = h;
+                        sent.push_back({0u, spaceallies::encode_partner_city_to(origin), planet, blob});
+                    }
+                    if (pending_epoch != epoch) {
+                        pending_shared.clear();
+                        pending_epoch = epoch;
+                    }
+                    pending_shared[planet] = {origin, blob};
+                    return;
+                }
+                partner_cache[{origin, planet}] = blob;
+                uint32_t h = layout_hash(blob);
+                if (partner_sent_hash[{origin, planet}] != h) {
+                    partner_sent_hash[{origin, planet}] = h;
+                    sent.push_back({0u, spaceallies::encode_partner_city_to(origin), planet, blob});
+                }
+            }
+
+            void flush_shared(bool landed_wait = false)
+            {
+                if (!in_space || pending_epoch != epoch)
+                    return;
+                auto todo = std::move(pending_shared);
+                pending_shared.clear();
+                for (auto& [planet, item] : todo) {
+                    if (landed_wait) {
+                        pending_shared[planet] = std::move(item);
+                        continue;
+                    }
+                    host_live[planet] = item.second;
+                    std::erase_if(partner_cache,
+                                  [&](const auto& kv) { return kv.first.first != 0 && kv.first.second == planet; });
+                    std::erase_if(partner_sent_hash,
+                                  [&](const auto& kv) { return kv.first.first != 0 && kv.first.second == planet; });
+                    host_sent_hash.erase(planet);
+                }
+            }
+
+            void host_edit(uint32_t planet, const Blob& blob)
+            {
+                host_live[planet] = blob;
+                host_sent_hash.erase(planet);
+                pending_shared.erase(planet);
+            }
+
+            void on_roster_req(uint8_t origin)
+            {
+                for (const auto& [p, _] : host_live) {
+                    if (in_space || (shared_mode && pending_epoch == epoch && epoch != 0 && pending_shared.count(p)))
+                        q.enqueue(origin, 0u, p, epoch, shared_mode);
+                }
+                if (shared_mode && pending_epoch == epoch && epoch != 0) {
+                    for (const auto& [p, _] : pending_shared)
+                        q.enqueue(origin, 0u, p, epoch, true);
+                }
+                for (const auto& [k, blob] : partner_cache) {
+                    if (k.first == 0 || k.first == origin || blob.empty())
+                        continue;
+                    if (shared_mode && has_host_col(k.second))
+                        continue;
+                    q.enqueue(origin, k.first, k.second, epoch, false);
+                }
+            }
+
+            void on_peer_leave(uint8_t id)
+            {
+                here.erase(id);
+                std::erase_if(partner_cache, [&](const auto& kv) { return kv.first.first == id; });
+                std::erase_if(partner_sent_hash, [&](const auto& kv) { return kv.first.first == id; });
+                q.on_peer_leave(id);
+            }
+
+            void tick(bool periodic_due = true)
+            {
+                q.drain(
+                    epoch, [&](uint8_t id) { return here.count(id) != 0; },
+                    [&](uint8_t id) { return backlog[id]; },
+                    [&](const PacedCityReplayQueue::Ref& ref, uint8_t& out_owner, Blob& out_blob) {
+                        return spacelogic::resolve_paced_city_ref(
+                            ref, shared_mode, in_space, epoch, pending_epoch,
+                            [&](uint32_t p) { return has_host_col(p); },
+                            [&](uint32_t p) {
+                                auto it = host_live.find(p);
+                                return it == host_live.end() ? Blob{} : it->second;
+                            },
+                            [&](uint32_t p, uint8_t& sender, Blob& b) {
+                                auto it = pending_shared.find(p);
+                                if (it == pending_shared.end() || it->second.second.empty())
+                                    return false;
+                                sender = it->second.first;
+                                b = it->second.second;
+                                return true;
+                            },
+                            [&](uint8_t o, uint32_t p, Blob& b) {
+                                auto it = partner_cache.find({o, p});
+                                if (it == partner_cache.end() || it->second.empty())
+                                    return false;
+                                b = it->second;
+                                return true;
+                            },
+                            out_owner, out_blob);
+                    },
+                    [&](uint8_t peer, uint8_t send_owner, uint32_t planet, const Blob& blob) {
+                        sent.push_back({peer, spaceallies::encode_partner_city_to(send_owner), planet, blob});
+                    });
+                if (!periodic_due || !in_space)
+                    return;
+                for (const auto& [p, blob] : host_live) {
+                    if (shared_mode && pending_epoch == epoch && epoch != 0 && pending_shared.count(p))
+                        continue;
+                    uint32_t h = layout_hash(blob);
+                    if (host_sent_hash[p] == h)
+                        continue;
+                    host_sent_hash[p] = h;
+                    sent.push_back({0u, spaceallies::encode_partner_city_to(0u), p, blob});
+                }
+                for (const auto& [k, blob] : partner_cache) {
+                    if (k.first == 0 || blob.empty() || (shared_mode && has_host_col(k.second)))
+                        continue;
+                    uint32_t h = layout_hash(blob);
+                    if (partner_sent_hash[k] == h)
+                        continue;
+                    partner_sent_hash[k] = h;
+                    sent.push_back({0u, spaceallies::encode_partner_city_to(k.first), k.second, blob});
+                }
+            }
+        };
+
+        auto replay_to_guest2 = [&](const std::vector<SimHost::Packet>& pkts, uint32_t shared_p, Blob guest_local,
+                                    std::vector<unsigned>& order_out,
+                                    std::map<std::pair<uint8_t, uint32_t>, unsigned>& partner_seen) -> unsigned {
+            order_out.clear();
+            partner_seen.clear();
+            std::map<uint32_t, uint32_t> seen_shared_hash;
+            Blob pending_apply;
+            bool has_pending = false;
+            for (const auto& pkt : pkts) {
+                if (pkt.peer != 0 && pkt.peer != 2u)
+                    continue;
+                uint8_t owner = 0;
+                CHECK(spaceallies::is_partner_city_broadcast(pkt.to, owner));
+                if (owner == 2u)
+                    continue;
+                // Roundtrip through ColonyPart wire framing + CityAsmTable to match production path.
+                wsm::ColonyPart part;
+                part.to = pkt.to;
+                part.planet = pkt.planet;
+                part.total = (uint16_t)pkt.blob.size();
+                part.offset = 0;
+                part.bytes = pkt.blob;
+                net::Writer w;
+                part.write(w);
+                net::Reader rd(w.data.data(), w.data.size());
+                wsm::ColonyPart dec;
+                CHECK(dec.read(rd) && rd.left() == 0);
+
+                unsigned cnt = bldg_count(dec.bytes);
+                if (dec.planet != shared_p) {
+                    partner_seen[{owner, dec.planet}] = cnt;
+                    continue;
+                }
+                order_out.push_back(cnt);
+                uint32_t lh = layout_hash(dec.bytes);
+                auto prev = seen_shared_hash.find(dec.planet);
+                bool changed = (prev != seen_shared_hash.end() && prev->second != lh);
+                bool first_diff = (prev == seen_shared_hash.end() &&
+                                   (owner != 0 || lh != layout_hash(guest_local)));
+                seen_shared_hash[dec.planet] = lh;
+                if (changed || first_diff) {
+                    pending_apply = dec.bytes;
+                    has_pending = true;
+                }
+            }
+            if (has_pending)
+                guest_local = pending_apply;
+            return bldg_count(guest_local);
+        };
+
+        const uint32_t P_SHARED = 0x010000ADu;
+        const uint32_t P_PRIVATE = 0x020000BCu;
+
+        // 1. Regression (prior_guest): Guest 1 edits shared colony to 1, host applies, host edits to 2 ->
+        //    Guest 2 joins and receives ONLY [2] (never [2, 1]), ends at 2; 3 later passes emit 0 extra.
+        {
+            SimHost h;
+            h.host_live[P_SHARED] = mk_layout(0);
+            h.on_guest_colony(1u, P_SHARED, mk_layout(1));
+            h.flush_shared(false);
+            CHECK(bldg_count(h.host_live[P_SHARED]) == 1u && h.partner_cache.empty());
+            h.tick(true);
+            h.sent.clear();
+            h.host_edit(P_SHARED, mk_layout(2));
+            h.tick(true);
+            h.sent.clear();
+            h.on_roster_req(2u);
+            h.tick(true);
+            size_t after_join = h.sent.size();
+            h.tick(true);
+            h.tick(true);
+            h.tick(true);
+            CHECK(after_join == 1u && h.sent.size() == after_join);
+            std::vector<unsigned> order;
+            std::map<std::pair<uint8_t, uint32_t>, unsigned> priv;
+            unsigned g2 = replay_to_guest2(h.sent, P_SHARED, mk_layout(0), order, priv);
+            CHECK(order == std::vector<unsigned>{2u} && g2 == 2u);
+        }
+
+        // 2. Controls: host_only (2 -> 2) and prior_guest_unchanged (1 -> 1)
+        {
+            SimHost h1;
+            h1.host_live[P_SHARED] = mk_layout(2);
+            h1.tick(true);
+            h1.sent.clear();
+            h1.on_roster_req(2u);
+            h1.tick(true);
+            std::vector<unsigned> order;
+            std::map<std::pair<uint8_t, uint32_t>, unsigned> priv;
+            CHECK(replay_to_guest2(h1.sent, P_SHARED, mk_layout(0), order, priv) == 2u);
+            CHECK(order == std::vector<unsigned>{2u});
+
+            SimHost h2;
+            h2.host_live[P_SHARED] = mk_layout(0);
+            h2.on_guest_colony(1u, P_SHARED, mk_layout(1));
+            h2.flush_shared(false);
+            h2.tick(true);
+            h2.sent.clear();
+            h2.on_roster_req(2u);
+            h2.tick(true);
+            CHECK(replay_to_guest2(h2.sent, P_SHARED, mk_layout(0), order, priv) == 1u);
+            CHECK(order == std::vector<unsigned>{1u});
+        }
+
+        // 3. Regression (delayed paced queue under backpressure > 256): request at 1 bldg, host edits to 2
+        //    while backlog=257 (broadcast goes out), backlog drops to 0 -> drain resolves current 2 (never 1)!
+        {
+            for (uint32_t initial_backlog : {0u, 257u}) {
+                SimHost h;
+                h.host_live[P_SHARED] = mk_layout(1);
+                h.tick(true);
+                h.sent.clear();
+                h.on_roster_req(2u);
+                h.backlog[2u] = initial_backlog;
+                h.host_edit(P_SHARED, mk_layout(2));
+                h.tick(true);
+                h.backlog[2u] = 0u;
+                h.tick(true);
+                std::vector<unsigned> order;
+                std::map<std::pair<uint8_t, uint32_t>, unsigned> priv;
+                unsigned g2 = replay_to_guest2(h.sent, P_SHARED, mk_layout(1), order, priv);
+                CHECK(g2 == 2u && !order.empty() && order.back() == 2u);
+                for (unsigned v : order)
+                    CHECK(v == 2u); // stale 1-building layout is never replayed after edit to 2
+            }
+        }
+
+        // 4. Unapplied pending guest edit (host landed/wait or in Editor) preserved even if editor guest departs!
+        {
+            SimHost h;
+            h.host_live[P_SHARED] = mk_layout(0);
+            h.tick(true);
+            h.sent.clear();
+            h.in_space = false; // Host in Editor: Guest 1's shared edit stays pending
+            h.on_guest_colony(1u, P_SHARED, mk_layout(1));
+            h.sent.clear(); // Suppose Guest 2 joins AFTER the initial relay
+            h.on_peer_leave(1u); // Guest 1 departs while shared edit is still pending on host
+            h.on_roster_req(2u);
+            h.tick(true);
+            std::vector<unsigned> order;
+            std::map<std::pair<uint8_t, uint32_t>, unsigned> priv;
+            unsigned g2 = replay_to_guest2(h.sent, P_SHARED, mk_layout(0), order, priv);
+            CHECK(order == std::vector<unsigned>{1u} && g2 == 1u);
+
+            // Periodic tick while landed (wait) also must not broadcast stale pre-edit host layout over pending edit.
+            h.in_space = true;
+            h.flush_shared(true); // landed on P_SHARED -> stays pending
+            h.sent.clear();
+            h.host_sent_hash.erase(P_SHARED);
+            h.tick(true);
+            CHECK(h.sent.empty());
+
+            // Once host leaves planet, applies pending edit, and edits to 2 -> next join sees 2.
+            h.flush_shared(false);
+            h.host_edit(P_SHARED, mk_layout(2));
+            h.tick(true);
+            h.sent.clear();
+            h.on_roster_req(2u);
+            h.tick(true);
+            CHECK(replay_to_guest2(h.sent, P_SHARED, mk_layout(1), order, priv) == 2u);
+            CHECK(order == std::vector<unsigned>{2u});
+        }
+
+        // 5. Private non-shared partner colony vs owner departure, adoption, peer isolation, and epoch/session change
+        {
+            SimHost h;
+            h.here = {0u, 1u, 2u, 3u};
+            h.host_live[P_SHARED] = mk_layout(2);
+            h.on_guest_colony(1u, P_PRIVATE, mk_layout(1));
+            h.tick(true);
+            h.sent.clear();
+
+            // Peer 2 backpressured, Peer 3 clear: Peer 3 drains immediately while Peer 2 waits (peer isolation).
+            h.backlog[2u] = 300u;
+            h.backlog[3u] = 0u;
+            h.on_roster_req(2u);
+            h.on_roster_req(3u);
+            // Guest 1 updates its private colony from 1 -> 3 while Peer 2 is backpressured.
+            h.on_guest_colony(1u, P_PRIVATE, mk_layout(3));
+            h.sent.clear();
+            h.tick(false); // drains up to 2 refs for Peer 3, skips Peer 2
+            CHECK(h.sent.size() == 2u);
+            for (const auto& pkt : h.sent)
+                CHECK(pkt.peer == 3u);
+            // Now unblock Peer 2: receives latest private colony layout (3, not stale 1) + shared layout (2).
+            h.sent.clear();
+            h.backlog[2u] = 0u;
+            h.tick(false);
+            std::vector<unsigned> order;
+            std::map<std::pair<uint8_t, uint32_t>, unsigned> priv;
+            CHECK(replay_to_guest2(h.sent, P_SHARED, mk_layout(0), order, priv) == 2u);
+            CHECK((priv.size() == 1u && priv[{1u, P_PRIVATE}] == 3u));
+
+            // Owner departure: Guest 1 departs while Peer 2 has a queued ref for Guest 1's private planet -> dropped!
+            h.backlog[2u] = 300u;
+            h.on_roster_req(2u);
+            CHECK(h.q.count_for_peer(1u) == 1u);
+            h.on_peer_leave(1u);
+            CHECK(h.q.count_for_peer(1u) == 0u);
+            h.sent.clear();
+            h.backlog[2u] = 0u;
+            h.tick(false);
+            CHECK(replay_to_guest2(h.sent, P_SHARED, mk_layout(0), order, priv) == 2u);
+            CHECK(priv.empty()); // departed owner's private colony not replayed!
+
+            // Private colony adopted by host as shared before drain -> stale private partner ref dropped!
+            h.here.insert(1u);
+            h.on_guest_colony(1u, P_PRIVATE, mk_layout(1));
+            h.backlog[2u] = 300u;
+            h.on_roster_req(2u);
+            h.host_live[P_PRIVATE] = mk_layout(4); // host adopted & edited P_PRIVATE
+            h.sent.clear();
+            h.backlog[2u] = 0u;
+            h.tick(false);
+            // Only P_SHARED (2) sent; stale non-shared ref {1, P_PRIVATE} rejected because P_PRIVATE is now shared.
+            for (const auto& pkt : h.sent)
+                CHECK(pkt.planet != P_PRIVATE);
+
+            // Epoch change & session reset drop queued refs without emitting anything.
+            h.backlog[2u] = 300u;
+            h.on_roster_req(2u);
+            CHECK(!h.q.empty());
+            h.epoch = 2u;
+            h.backlog[2u] = 0u;
+            h.sent.clear();
+            h.tick(false);
+            CHECK(h.sent.empty() && h.q.empty());
+
+            h.backlog[2u] = 300u;
+            h.on_roster_req(2u);
+            CHECK(!h.q.empty());
+            h.q.reset_session();
+            CHECK(h.q.empty());
+        }
+    }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }
