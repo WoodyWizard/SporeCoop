@@ -642,3 +642,9 @@ See [BUG-2184](tickets/BUG-2184-an-unavailable-latest-redirect-lets-setup-promot
 Keep the host away and put two guest crew members on the target. Deliver START and the active
 contract state before the guest's game callback. No wave starts and the host can wait over three
 minutes. See [BUG-2177](tickets/BUG-2177-space-armada-drops-a-delegated-wave-when-start-a.md) for the ordering controls.
+## An elected guest Run Leader cannot send scenario NPC effects, sneak or sprint changes (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2178"></a>
+
+Start a mission on guests 1 and 2 with host 0 outside. Trigger a sneak or sprint on
+the elected leader's NPC. None of the participants sends that change to the follower.
+See [BUG-2178](tickets/BUG-2178-an-elected-guest-run-leader-cannot-send-scenario.md) for evidence and controls.
