@@ -2974,17 +2974,14 @@ int main()
                 idx.build_from(copy);
                 return idx;
             };
-            auto apply_host_taken = [](std::vector<ColonyView>& host_cols, const TakenMsg& t) {
+            auto apply_host_taken = [](std::vector<ColonyView>& host_cols, const TakenMsg& t,
+                                       bool delta_fix = true) {
                 for (auto& c : host_cols) {
                     if (c.id != t.id || c.count != t.count)
                         continue;
-                    for (uint8_t i = 0; i < t.count; i++) {
-                        float cur = *c.cities[i];
-                        if (t.has_delta && t.delta[i] > kEps)
-                            *c.cities[i] = std::max(0.f, cur - t.delta[i]);
-                        else if (t.left[i] >= 0.f && t.left[i] < cur - kEps)
-                            *c.cities[i] = t.left[i];
-                    }
+                    (void)spacelogic::apply_spice_taken_cities(c.cities, c.count, t.left, t.count, t.has_delta,
+                                                               t.has_delta ? t.delta : nullptr,
+                                                               t.has_delta ? t.count : 0u, delta_fix, kEps);
                 }
             };
             struct EmittedPart {
@@ -3285,6 +3282,157 @@ int main()
                 wire::space_planets::Spice decoded;
                 net::Reader r(w_flat.data.data(), w_flat.data.size());
                 CHECK(decoded.read(r) && decoded.pol == ref.pol && decoded.colonies == ref.colonies);
+            }
+
+            // 6. BUG-2141: Partial pickup in city 0 of a multi-city colony emits deltas [3, 0].
+            // While in flight, receiver produces +0.125 in city 1 -> host and observer guest must both
+            // end at [1.0, 1.125] (zero delta must NOT fall through to legacy absolute overwrite),
+            // while genuine untagged legacy reports retain absolute-value behavior.
+            {
+                auto run_partial_pickup = [&](bool tagged, float growth_b, float collect_b, bool observer_peer,
+                                              float expect_a, float expect_b) {
+                    float guest_buf[2] = {4.0f, 1.0f};
+                    float recv_buf[2] = {4.0f, 1.0f};
+                    ColonyView gv;
+                    gv.id = 101u;
+                    gv.count = 2;
+                    gv.cities[0] = &guest_buf[0];
+                    gv.cities[1] = &guest_buf[1];
+                    ColonyView rv = gv;
+                    rv.cities[0] = &recv_buf[0];
+                    rv.cities[1] = &recv_buf[1];
+
+                    GuestSpiceState sender;
+                    sender.fresh(1u, false, true);
+                    ColonyValues sync;
+                    sync.id = 101u;
+                    sync.count = 2;
+                    sync.vals[0] = 4.0f;
+                    sync.vals[1] = 1.0f;
+                    std::vector<TakenMsg> tx;
+                    sender.stage_part(12u, 1u, &sync, 1u);
+                    auto gidx = build_idx({gv});
+                    sender.flush_staged(12u, 1u, gidx, 0.0, tagged, true, tx);
+                    CHECK(tx.empty());
+
+                    // Observer guest starts synchronized at [4, 1] as well.
+                    GuestSpiceState observer;
+                    if (observer_peer) {
+                        observer.fresh(1u, false, true);
+                        std::vector<TakenMsg> obs_tx;
+                        observer.stage_part(12u, 1u, &sync, 1u);
+                        auto oidx = build_idx({rv});
+                        observer.flush_staged(12u, 1u, oidx, 0.0, tagged, true, obs_tx);
+                        CHECK(obs_tx.empty());
+                    }
+
+                    // Sender collects 3 from city 0 (and `collect_b` from city 1).
+                    guest_buf[0] -= 3.0f;
+                    guest_buf[1] -= collect_b;
+                    sender.check_index(12u, gidx, 0.6, tagged, true, tx);
+                    CHECK(tx.size() == 1u);
+                    CHECK(tx[0].has_delta == tagged);
+                    if (tagged)
+                        CHECK(std::fabs(tx[0].delta[0] - 3.0f) < 1e-5f &&
+                              std::fabs(tx[0].delta[1] - collect_b) < 1e-5f);
+
+                    // Encode onto wire (matching emit_taken_msgs) and decode (matching read_taken).
+                    net::Writer w;
+                    w.u32(tx[0].pol);
+                    w.u32(tx[0].id);
+                    w.u8(tx[0].count);
+                    for (uint8_t i = 0; i < tx[0].count; i++)
+                        w.f32(tx[0].left[i]);
+                    if (tagged && tx[0].has_delta) {
+                        w.u8(spacelogic::kSpiceDeltaTag);
+                        for (uint8_t i = 0; i < tx[0].count; i++)
+                            w.f32(tx[0].delta[i]);
+                    }
+                    net::Reader rd(w.data.data(), w.data.size());
+                    wire::space_planets::SpiceTaken wire_msg;
+                    CHECK(wire_msg.read(rd));
+                    bool dec_has_delta = false;
+                    std::vector<float> dec_delta;
+                    CHECK(spacelogic::read_spice_taken_delta_tail(rd, wire_msg.left.size(), dec_has_delta, dec_delta));
+                    CHECK(rd.left() == 0 && dec_has_delta == tagged);
+
+                    // Receiver produces fresh spice in city 1 while K_SPICE_TAKEN is in flight.
+                    recv_buf[1] += growth_b;
+                    if (observer_peer) {
+                        std::vector<TakenMsg> obs_tx;
+                        auto oidx = build_idx({rv});
+                        observer.check_index(12u, oidx, 0.7, tagged, true, obs_tx);
+                        CHECK(obs_tx.empty());
+                    }
+
+                    (void)spacelogic::apply_spice_taken_cities(
+                        rv.cities, rv.count, wire_msg.left.data(), wire_msg.left.size(), dec_has_delta,
+                        dec_delta.empty() ? nullptr : dec_delta.data(), dec_delta.size(), true, kEps);
+                    if (observer_peer) {
+                        observer.note_remote_taken(rv.id, rv);
+                        std::vector<TakenMsg> obs_after;
+                        auto oidx = build_idx({rv});
+                        observer.check_index(12u, oidx, 1.5, tagged, true, obs_after);
+                        CHECK(obs_after.empty()); // observer must not echo remote deduction as its own pickup
+                    }
+                    CHECK(std::fabs(recv_buf[0] - expect_a) < 1e-5f);
+                    CHECK(std::fabs(recv_buf[1] - expect_b) < 1e-5f);
+                };
+
+                // Control: no fresh production in city 1 -> [1, 1]
+                run_partial_pickup(true, 0.0f, 0.0f, false, 1.0f, 1.0f);
+                // Regression (host): take 3 in city 0, +0.125 in city 1 -> MUST be [1.0, 1.125]
+                run_partial_pickup(true, 0.125f, 0.0f, false, 1.0f, 1.125f);
+                // Regression (second guest observer): take 3 in city 0, +0.125 in city 1 -> MUST be [1.0, 1.125]
+                run_partial_pickup(true, 0.125f, 0.0f, true, 1.0f, 1.125f);
+                // Control: collecting 1 from city 1 as well with +0.125 leaves 0.125
+                run_partial_pickup(true, 0.125f, 1.0f, false, 1.0f, 0.125f);
+                run_partial_pickup(true, 0.125f, 1.0f, true, 1.0f, 0.125f);
+                // Control: untagged legacy report preserves absolute fallback -> [1.0, 1.0]
+                run_partial_pickup(false, 0.125f, 0.0f, false, 1.0f, 1.0f);
+
+                // 3-city partial pickup + delta_fix switch off + malformed 0xD1 tail rejection
+                {
+                    float c3[3] = {5.0f, 2.25f, 1.5f};
+                    float* ptrs[3] = {&c3[0], &c3[1], &c3[2]};
+                    const float left[3] = {2.0f, 2.0f, 1.0f};
+                    const float delta[3] = {3.0f, 0.0f, 0.0f};
+                    float took = spacelogic::apply_spice_taken_cities(ptrs, 3, left, 3, true, delta, 3, true, kEps);
+                    CHECK(std::fabs(took - 3.0f) < 1e-5f);
+                    CHECK(std::fabs(c3[0] - 2.0f) < 1e-5f && std::fabs(c3[1] - 2.25f) < 1e-5f &&
+                          std::fabs(c3[2] - 1.5f) < 1e-5f);
+
+                    // With delta_fix disabled, message uses legacy absolute fallback once for all cities
+                    float c3_leg[3] = {5.0f, 2.25f, 1.5f};
+                    float* ptrs_leg[3] = {&c3_leg[0], &c3_leg[1], &c3_leg[2]};
+                    (void)spacelogic::apply_spice_taken_cities(ptrs_leg, 3, left, 3, true, delta, 3, false, kEps);
+                    CHECK(std::fabs(c3_leg[0] - 2.0f) < 1e-5f && std::fabs(c3_leg[1] - 2.0f) < 1e-5f &&
+                          std::fabs(c3_leg[2] - 1.0f) < 1e-5f);
+
+                    // Truncated 0xD1 tail rejected instead of falling back to stale absolute values
+                    net::Writer w_trunc;
+                    w_trunc.u8(spacelogic::kSpiceDeltaTag);
+                    w_trunc.f32(3.0f); // missing 2nd float
+                    net::Reader r_trunc(w_trunc.data.data(), w_trunc.data.size());
+                    bool hd = false;
+                    std::vector<float> dd;
+                    CHECK(!spacelogic::read_spice_taken_delta_tail(r_trunc, 2u, hd, dd) && !hd);
+
+                    // Negative / NaN delta in 0xD1 tail rejected instead of falling back to stale absolute values
+                    net::Writer w_neg;
+                    w_neg.u8(spacelogic::kSpiceDeltaTag);
+                    w_neg.f32(3.0f);
+                    w_neg.f32(-0.5f);
+                    net::Reader r_neg(w_neg.data.data(), w_neg.data.size());
+                    CHECK(!spacelogic::read_spice_taken_delta_tail(r_neg, 2u, hd, dd) && !hd);
+
+                    // Unknown future extension tag preserves legacy prefix without error
+                    net::Writer w_unk;
+                    w_unk.u8(0xD2);
+                    w_unk.u32(0);
+                    net::Reader r_unk(w_unk.data.data(), w_unk.data.size());
+                    CHECK(spacelogic::read_spice_taken_delta_tail(r_unk, 2u, hd, dd) && !hd);
+                }
             }
         }
 
@@ -4238,10 +4386,22 @@ int main()
                         });
                 }
                 CHECK(resend_cnt == (int)HostKeptTransfer::kMaxRetries && timeout_cnt == 1);
-                CHECK(htx.is_protected(gkey)); // still protected after timeout!
-                // Late reply after timeout is ignored
-                CHECK(htx.on_kept_done(2u, 5u, slot_a, true, pkt.transfer_id, 0, 2, {}, t + 1.0, ok_key, next_pkt,
+                CHECK(htx.is_protected(gkey)); // still protected after retry expiry!
+                // Wrong tag / wrong batch / untagged replies after retry expiry stay rejected (BUG-2133)
+                CHECK(htx.on_kept_done(2u, 5u, slot_a, true, pkt.transfer_id + 1u, 0, 2, {}, t + 0.5, ok_key, next_pkt,
                                        fin) == HostKeptTransfer::DoneOutcome::Ignored);
+                CHECK(htx.on_kept_done(2u, 5u, slot_a, true, pkt.transfer_id, 1, 2, {}, t + 0.5, ok_key, next_pkt,
+                                       fin) == HostKeptTransfer::DoneOutcome::Ignored);
+                CHECK(htx.on_kept_done(2u, 5u, slot_a, false, 0, 0, 0, {}, t + 0.5, ok_key, next_pkt, fin) ==
+                      HostKeptTransfer::DoneOutcome::Ignored);
+                CHECK(htx.is_protected(gkey));
+                // Exact late tagged reply after retry expiry recovers and advances to batch 1 (BUG-2133)
+                CHECK(htx.on_kept_done(2u, 5u, slot_a, true, pkt.transfer_id, 0, 2, {}, t + 1.0, ok_key, next_pkt,
+                                       fin) == HostKeptTransfer::DoneOutcome::SentNextBatch);
+                CHECK(next_pkt.transfer_id == pkt.transfer_id && next_pkt.batch_index == 1u);
+                CHECK(htx.on_kept_done(2u, 5u, slot_a, true, pkt.transfer_id, 1, 2, {}, t + 2.0, ok_key, next_pkt,
+                                       fin) == HostKeptTransfer::DoneOutcome::Completed);
+                CHECK(fin.size() == 202u && !htx.is_protected(gkey));
 
                 // Disconnect during retry cancels transfer cleanly; late reply ignored; rejoin gets fresh transfer_id
                 CHECK(htx.begin_transfer(gkey, 2u, 5u, slot_a, ids202, true, 100.0, pkt) ==
@@ -5547,6 +5707,1015 @@ int main()
             flipped.hold_grants = false;
             flipped.run_ticks(11, 50);
             CHECK(flipped.tool_messages == 0 && !flipped.has_core_tools && !flipped.st.pending_gift.active);
+        }
+    }
+    // BUG-2132: Space keep-colony restore must partition tagged batches by whole star, freeze batch
+    // membership/tags/retries, protect unresolved claims, and reject takeovers with unrelated NPC colonies.
+    {
+        printf("Space kept restore whole-star batch partitioning (BUG-2132)\n");
+        using Ids = std::vector<uint32_t>;
+        using H = spacelogic::HostKeptTransfer;
+        using G = spacelogic::GuestRestoreState;
+        using Cities = spacelogic::ColonyLayoutCache;
+        using HS = spacekept::KeptStore<Ids>;
+        namespace wsm = wire::space_map;
+
+        const std::string key = "s:0000000000002132";
+        const std::string slot = "game2/star_split.spo";
+        const uint32_t A = 0x0100a500u;
+        const uint32_t B = 0x0200a500u;
+        const uint32_t Z = 0x0300a500u;
+        auto encode_ids = [](const Ids& v) {
+            pstore::Out o;
+            for (uint32_t n : v)
+                o.u32(n);
+            return o.d;
+        };
+        auto roundtrip = [&](HS& hs, Cities& cities, pstore::Store& live) -> std::pair<size_t, size_t> {
+            auto res = spacelogic::stage_commit_space_colonies(live, hs, cities, encode_ids, 1234,
+                                                               pstore::kMaxRecordBytes);
+            CHECK(res.ok());
+            pstore::Store reload;
+            CHECK(reload.parse(live.text(), slot) == pstore::Parsed::Ok);
+            const auto* r = reload.get(key, "space.colonies");
+            size_t n = r ? r->data.size() / 4 : 0;
+            std::map<uint32_t, std::vector<uint8_t>> layouts;
+            for (size_t pi = 0; pi < spacelogic::kCityStoreMaxParts; pi++) {
+                const auto* rec = reload.get(key, spacelogic::city_record_name(pi));
+                if (rec)
+                    spacelogic::unpack_city_record(rec->data, wsm::kBlobMax, layouts);
+            }
+            return {n, layouts.size()};
+        };
+
+        auto run_case = [&](size_t idx_a, size_t idx_b, bool tagged, bool has_non_guest, bool force_wait,
+                            bool trigger_retry, size_t expect_after, size_t expect_failed, size_t expect_batches) {
+            Ids roster(201);
+            for (size_t i = 0; i < roster.size(); i++)
+                roster[i] = (uint32_t)(i + 1u);
+            roster[idx_a] = A;
+            roster[idx_b] = B;
+
+            HS store;
+            store.put(key, roster);
+            auto& entry = store.bind(key, 1u, "Guest", true);
+            Cities cities;
+            for (uint32_t id : roster) {
+                wsm::City c;
+                c.name = "City" + std::to_string(id);
+                CHECK(cities.admit(key, id, spaceallies::put_cities_v2({c}, {}, true), false, &entry.value,
+                                   wsm::kBlobMax));
+            }
+            pstore::Store disk;
+            disk.reset(slot);
+            auto before = roundtrip(store, cities, disk);
+            CHECK(before.first == 201u && before.second == 201u);
+
+            H h;
+            G g;
+            g.sync_scope(1u, 1u, slot);
+            H::OutBatch b;
+            CHECK(h.begin_transfer(key, 1u, 1u, slot, roster, tagged, 0.0, b) == H::BeginOutcome::SentBatch);
+            store.begin(entry, 0.0);
+
+            bool npc = true;
+            size_t nbad = 0;
+            size_t npack = 0;
+            bool wait = force_wait;
+            double now = 0.0;
+            for (;;) {
+                npack++;
+                wsm::Kept m;
+                m.to = b.to;
+                m.planets = b.planets;
+                m.has_tag = b.has_tag;
+                m.transfer_id = b.transfer_id;
+                m.batch_index = b.batch_index;
+                m.total_batches = b.total_batches;
+                m.allow_legacy_250 = b.allow_legacy_250;
+                net::Writer w;
+                m.write(w);
+                net::Reader rd(w.data.data(), w.data.size());
+                wsm::Kept p;
+                CHECK(p.read(rd) && rd.left() == 0);
+                CHECK(p.has_tag == tagged);
+
+                G::CompletedReply reply;
+                CHECK(g.on_kept_request({p.has_tag, p.transfer_id, p.batch_index, p.total_batches}, p.planets,
+                                        now + 0.1, 2.5, reply) == G::AcceptResult::Started);
+
+                auto colonize = [&](uint32_t id, const std::set<uint32_t>& batch) -> std::string {
+                    if (wait && id == B)
+                        return "wait";
+                    if ((id != A && id != B) || !npc)
+                        return "";
+                    unsigned other_npc = 0;
+                    for (uint32_t tech5 : {A, B, Z}) {
+                        if (tech5 == Z && !has_non_guest)
+                            continue;
+                        if (id == tech5 || batch.count(tech5))
+                            continue;
+                        other_npc++;
+                    }
+                    if (!spaceallies::should_allow_npc_star_takeover(other_npc))
+                        return "another empire has other colonies in this star system";
+                    npc = false;
+                    return "";
+                };
+                auto step = [&]() {
+                    return g.step(colonize, [](uint32_t) { return std::string{}; }, [](uint32_t) {},
+                                  [&](uint32_t, const std::string&) { nbad++; }, reply);
+                };
+                if (!step()) {
+                    CHECK(wait);
+                    CHECK(h.is_protected(key));
+                    CHECK(!store.keep(entry, {}));
+                    CHECK(roundtrip(store, cities, disk) == before);
+                    if (trigger_retry) {
+                        now += H::kRetryInterval + 0.2;
+                        H::OutBatch resent;
+                        int resent_n = 0;
+                        h.tick_retries(
+                            now, [](uint8_t) { return true; },
+                            [&](const std::string&, const H::OutBatch& rp) {
+                                resent = rp;
+                                resent_n++;
+                            },
+                            [](const std::string&, const H::Active&) { CHECK(false); });
+                        CHECK(resent_n == 1);
+                        CHECK(resent.planets == b.planets);
+                        CHECK(resent.has_tag == b.has_tag && resent.transfer_id == b.transfer_id &&
+                              resent.batch_index == b.batch_index && resent.total_batches == b.total_batches);
+                        G::CompletedReply dup_unused;
+                        CHECK(g.on_kept_request({resent.has_tag, resent.transfer_id, resent.batch_index,
+                                                 resent.total_batches},
+                                                resent.planets, now, 2.5, dup_unused) ==
+                              G::AcceptResult::SuppressActiveDup);
+                    }
+                    wait = false;
+                    CHECK(step());
+                }
+
+                wsm::KeptDone m2;
+                m2.has_tag = reply.key.tagged;
+                m2.transfer_id = reply.key.transfer_id;
+                m2.batch_index = reply.key.batch_index;
+                m2.total_batches = reply.key.total_batches;
+                m2.failed = reply.failed;
+                net::Writer w2;
+                m2.write(w2);
+                net::Reader rd2(w2.data.data(), w2.data.size());
+                wsm::KeptDone d;
+                CHECK(d.read(rd2) && rd2.left() == 0);
+
+                H::OutBatch next;
+                std::string who;
+                Ids final_roster;
+                now += 1.0;
+                auto outcome = h.on_kept_done(1u, 1u, slot, d.has_tag, d.transfer_id, d.batch_index, d.total_batches,
+                                              d.failed, now, who, next, final_roster);
+                if (outcome == H::DoneOutcome::SentNextBatch) {
+                    b = std::move(next);
+                    continue;
+                }
+                CHECK(outcome == H::DoneOutcome::Completed);
+                CHECK(!h.is_protected(key));
+                CHECK(who == key);
+                auto* e = store.done(1u, 0, false);
+                CHECK(e != nullptr);
+                e->value = std::move(final_roster);
+                e->have = true;
+                cities.reconcile_roster(who, e->value);
+                break;
+            }
+            auto after = roundtrip(store, cities, disk);
+            auto after2 = roundtrip(store, cities, disk);
+            CHECK(after == after2);
+            CHECK(npack == expect_batches);
+            CHECK(nbad == expect_failed);
+            CHECK(after.first == expect_after && after.second == expect_after);
+        };
+
+        // 199/200 (1-based) tagged: both survive (201/201)
+        run_case(198, 199, true, false, false, false, 201u, 0u, 2u);
+        // 200/201 (1-based) tagged: must NOT split star across batches -> both survive (201/201)
+        run_case(199, 200, true, false, false, false, 201u, 0u, 2u);
+        // Non-adjacent siblings (1st and 201st) tagged: grouped onto one star -> both survive (201/201)
+        run_case(0, 200, true, false, false, false, 201u, 0u, 2u);
+        // Legacy untagged single-packet format (200/201): 1 batch, all 201 survive
+        run_case(199, 200, false, false, false, false, 201u, 0u, 1u);
+        // Control: unrelated third NPC colony on the same star still prevents takeover (199/199)
+        run_case(198, 199, true, true, false, false, 199u, 2u, 2u);
+        run_case(199, 200, true, true, false, false, 199u, 2u, 2u);
+        // Wait + retry at boundary 200/201: frozen batch membership/tags/retry and protected unresolved claims
+        run_case(199, 200, true, false, true, true, 201u, 0u, 2u);
+
+        // Exact frozen batch partition shape at boundary 200/201: batch 0 = 199, batch 1 = {A, B}
+        {
+            Ids roster(201);
+            for (size_t i = 0; i < roster.size(); i++)
+                roster[i] = (uint32_t)(i + 1u);
+            roster[199] = A;
+            roster[200] = B;
+            auto part = spacelogic::partition_kept_batches_by_star(roster, spacelogic::kKeptBatchMax);
+            CHECK(part.ok && part.batches.size() == 2u);
+            CHECK(part.batches[0].size() == 199u && part.batches[1] == Ids({A, B}));
+        }
+
+        // Oversize single-star group (> 200 distinct planets on one star):
+        // - Tagged 1.14 peer: explicitly blocked, full roster + layouts protected on host, no partial overwrite
+        // - Legacy <= 1.13 peer (<= 250): single untagged packet carries the whole star without splitting
+        {
+            const uint32_t big_star = 0x0000BEEFu;
+            Ids oversize(201);
+            for (uint32_t i = 0; i < 201u; i++)
+                oversize[i] = ((i + 1u) << 24) | big_star;
+            Ids oversize_mixed = oversize;
+            oversize_mixed.push_back(0x01001234u);
+            oversize_mixed.push_back(0x02001234u);
+
+            auto part_bad = spacelogic::partition_kept_batches_by_star(oversize_mixed, spacelogic::kKeptBatchMax);
+            CHECK(!part_bad.ok && part_bad.oversize_star == big_star && part_bad.oversize_count == 201u);
+
+            HS store;
+            store.put(key, oversize_mixed);
+            auto& entry = store.bind(key, 1u, "Guest", true);
+            Cities cities;
+            for (uint32_t id : oversize_mixed) {
+                wsm::City c;
+                c.name = "Big" + std::to_string(id >> 24);
+                CHECK(cities.admit(key, id, spaceallies::put_cities_v2({c}, {}, true), false, &entry.value,
+                                   wsm::kBlobMax));
+            }
+            pstore::Store disk;
+            disk.reset(slot);
+            auto before = roundtrip(store, cities, disk);
+            CHECK(before.first == 203u && before.second == 203u);
+
+            H h;
+            H::OutBatch pkt, next;
+            CHECK(h.begin_transfer(key, 1u, 1u, slot, entry.value, true, 0.0, pkt) ==
+                  H::BeginOutcome::BlockedOversizeGroup);
+            store.begin(entry, 0.0);
+            CHECK(h.is_protected(key) && h.find(key)->mode == H::Mode::BlockedOversizeGroup);
+            CHECK(h.find(key)->oversize_star == big_star && h.find(key)->oversize_count == 201u);
+            CHECK(!store.keep(entry, {0x01001234u}));
+            // Retries do not emit or time out a BlockedOversizeGroup entry; stray done replies are ignored.
+            h.tick_retries(
+                100.0, [](uint8_t) { return true; },
+                [](const std::string&, const H::OutBatch&) { CHECK(false); },
+                [](const std::string&, const H::Active&) { CHECK(false); });
+            std::string who;
+            Ids fin;
+            CHECK(h.on_kept_done(1u, 1u, slot, true, h.find(key)->transfer_id, 0, 1, {}, 101.0, who, next, fin) ==
+                  H::DoneOutcome::Ignored);
+            CHECK(h.is_protected(key));
+            CHECK(roundtrip(store, cities, disk) == before);
+
+            // Legacy <= 1.13 peer with 201 planets on one star fits in LegacySingle250 without splitting!
+            H h_leg;
+            H::OutBatch lpkt;
+            CHECK(h_leg.begin_transfer(key, 1u, 1u, slot, oversize, false, 0.0, lpkt) == H::BeginOutcome::SentBatch);
+            CHECK(!lpkt.has_tag && lpkt.allow_legacy_250 && lpkt.planets.size() == 201u);
+            CHECK(h_leg.on_kept_done(1u, 1u, slot, false, 0, 0, 0, {}, 1.0, who, next, fin) ==
+                  H::DoneOutcome::Completed);
+            CHECK(fin.size() == 201u && !h_leg.is_protected(key));
+        }
+    }
+    // BUG-2133: Separate retry expiry from abandonment so exact late tagged/untagged replies and
+    // explicit protected resync recover cleanly while stale/wrong-tag/old-connection replies stay rejected.
+    {
+        printf("Space kept restore late reply & recovery after retry expiry (BUG-2133)\n");
+        using Ids = std::vector<uint32_t>;
+        using H = spacelogic::HostKeptTransfer;
+        using G = spacelogic::GuestRestoreState;
+        using Cities = spacelogic::ColonyLayoutCache;
+        using HS = spacekept::KeptStore<Ids>;
+        namespace wsm = wire::space_map;
+
+        const std::string key = "s:0000000000002133";
+        const std::string slot = "game2/late_reply.spo";
+        auto encode_ids = [](const Ids& v) {
+            pstore::Out o;
+            for (uint32_t n : v)
+                o.u32(n);
+            return o.d;
+        };
+        auto roundtrip = [&](HS& hs, Cities& cities, pstore::Store& live) -> std::pair<size_t, size_t> {
+            auto res = spacelogic::stage_commit_space_colonies(live, hs, cities, encode_ids, 1234,
+                                                               pstore::kMaxRecordBytes);
+            CHECK(res.ok());
+            pstore::Store reload;
+            CHECK(reload.parse(live.text(), slot) == pstore::Parsed::Ok);
+            const auto* r = reload.get(key, "space.colonies");
+            size_t n = r ? r->data.size() / 4 : 0;
+            std::map<uint32_t, std::vector<uint8_t>> layouts;
+            for (size_t pi = 0; pi < spacelogic::kCityStoreMaxParts; pi++) {
+                const auto* rec = reload.get(key, spacelogic::city_record_name(pi));
+                if (rec)
+                    spacelogic::unpack_city_record(rec->data, wsm::kBlobMax, layouts);
+            }
+            return {n, layouts.size()};
+        };
+
+        auto run_delayed = [&](unsigned intervals, bool tagged, bool correct_tag, size_t expect_after,
+                               bool expect_accepted) {
+            HS hs;
+            hs.put(key, {10u});
+            auto& e = hs.bind(key, 1u, "Guest", true);
+            Cities cities;
+            wsm::City c;
+            c.name = "City10";
+            auto blob = spaceallies::put_cities_v2({c}, {}, true);
+            CHECK(cities.admit(key, 10u, blob, false, &e.value, wsm::kBlobMax));
+            pstore::Store disk;
+            disk.reset(slot);
+            const auto before = roundtrip(hs, cities, disk);
+            CHECK(before.first == 1u && before.second == 1u);
+
+            H h;
+            G g;
+            g.sync_scope(1u, 1u, slot);
+            H::OutBatch b;
+            CHECK(h.begin_transfer(key, 1u, 1u, slot, e.value, tagged, 0.0, b) == H::BeginOutcome::SentBatch);
+            hs.begin(e, 0.0);
+            auto accept_req = [&](const H::OutBatch& req, double now) {
+                G::CompletedReply unused;
+                return g.on_kept_request({req.has_tag, req.transfer_id, req.batch_index, req.total_batches},
+                                         req.planets, now, 2.5, unused);
+            };
+            CHECK(accept_req(b, 0.0) == G::AcceptResult::Started);
+
+            bool waiting = true;
+            G::CompletedReply d;
+            auto step = [&]() {
+                return g.step([&](uint32_t, const std::set<uint32_t>&) { return std::string(waiting ? "wait" : ""); },
+                              [](uint32_t) { return std::string(); }, [](uint32_t) {},
+                              [](uint32_t, const std::string&) {}, d);
+            };
+
+            unsigned timeouts = 0;
+            unsigned retries = 0;
+            double t = 0.0;
+            for (unsigned i = 0; i < intervals; i++) {
+                CHECK(!step());
+                t += 10.1;
+                h.tick_retries(
+                    t, [](uint8_t) { return true; },
+                    [&](const std::string&, const H::OutBatch& req) {
+                        CHECK(accept_req(req, t) == G::AcceptResult::SuppressActiveDup);
+                        retries++;
+                    },
+                    [&](const std::string&, const H::Active&) { timeouts++; });
+            }
+            CHECK(retries == std::min<unsigned>(intervals, H::kMaxRetries));
+            CHECK(timeouts == (intervals > H::kMaxRetries ? 1u : 0u));
+            CHECK(h.is_protected(key));
+            CHECK(roundtrip(hs, cities, disk) == before);
+
+            waiting = false;
+            CHECK(step());
+            CHECK(d.failed.empty() && g.succeeded_in_scope.size() == 1u);
+
+            std::string owner;
+            Ids final_roster;
+            H::OutBatch next;
+            bool send_has_tag = tagged ? d.key.tagged : !correct_tag;
+            uint32_t send_tid = tagged ? (d.key.transfer_id + (correct_tag ? 0u : 1u)) : (correct_tag ? 0u : 1u);
+            uint16_t send_bidx = tagged ? d.key.batch_index : 0u;
+            uint16_t send_btot = tagged ? d.key.total_batches : (correct_tag ? 0u : 1u);
+            auto verdict = h.on_kept_done(1u, 1u, slot, send_has_tag, send_tid, send_bidx, send_btot, d.failed,
+                                          t + 0.05, owner, next, final_roster);
+            CHECK((verdict == H::DoneOutcome::Completed) == expect_accepted);
+            if (verdict == H::DoneOutcome::Completed) {
+                auto* k = hs.done(1u, 0, false);
+                CHECK(k != nullptr);
+                k->value = std::move(final_roster);
+                k->have = true;
+                cities.reconcile_roster(owner, k->value);
+            }
+
+            bool locked = e.restoring || h.is_protected(key);
+            CHECK(locked == !expect_accepted);
+            bool accepted_roster = !locked && hs.keep(e, {10u, 11u});
+            if (accepted_roster)
+                cities.reconcile_roster(key, e.value);
+            bool accepted_city = cities.admit(key, 11u, blob, locked, &e.value, wsm::kBlobMax);
+            CHECK(accepted_roster == expect_accepted);
+            CHECK(accepted_city == expect_accepted);
+            auto after = roundtrip(hs, cities, disk);
+            CHECK(after == roundtrip(hs, cities, disk));
+            CHECK(after.first == expect_after && after.second == expect_after);
+        };
+
+        // 60.6 s (6 intervals, before retry expiry): exact reply succeeds, wrong tag rejected
+        run_delayed(6u, true, true, 2u, true);
+        run_delayed(6u, true, false, 1u, false);
+        // 70.7 s (7 intervals, right across retry expiry): exact late tagged reply MUST recover -> 2/2 persisted!
+        run_delayed(7u, true, true, 2u, true);
+        // Control at 70.7 s: wrong tag stays rejected -> 1/1 protected
+        run_delayed(7u, true, false, 1u, false);
+        // 90.9 s (9 intervals, well past retry expiry): exact late tagged reply still recovers, timeout fired once
+        run_delayed(9u, true, true, 2u, true);
+        // Untagged <= 1.13 peer across retry expiry (70.7 s): exact untagged reply recovers; tagged reply rejected
+        run_delayed(7u, false, true, 2u, true);
+        run_delayed(7u, false, false, 1u, false);
+
+        // Multi-batch across retry expiry + rejection of stale batch, wrong epoch/slot, and old connection
+        {
+            Ids roster201(201);
+            for (size_t i = 0; i < 201u; i++)
+                roster201[i] = (uint32_t)(i + 1u);
+            H h;
+            H::OutBatch b0, b1, next;
+            std::string who;
+            Ids fin;
+            CHECK(h.begin_transfer(key, 1u, 3u, slot, roster201, true, 0.0, b0) == H::BeginOutcome::SentBatch);
+            double t = 0.0;
+            unsigned to0 = 0;
+            for (int i = 0; i < 8; i++) {
+                t += 10.1;
+                h.tick_retries(t, [](uint8_t) { return true; },
+                               [](const std::string&, const H::OutBatch&) {},
+                               [&](const std::string&, const H::Active&) { to0++; });
+            }
+            CHECK(to0 == 1u && h.is_protected(key));
+            // Wrong batch_index / wrong total / wrong epoch / wrong slot / untagged all rejected after expiry
+            CHECK(h.on_kept_done(1u, 3u, slot, true, b0.transfer_id, 1, 2, {}, t + 0.1, who, next, fin) ==
+                  H::DoneOutcome::Ignored);
+            CHECK(h.on_kept_done(1u, 3u, slot, true, b0.transfer_id, 0, 3, {}, t + 0.1, who, next, fin) ==
+                  H::DoneOutcome::Ignored);
+            CHECK(h.on_kept_done(1u, 4u, slot, true, b0.transfer_id, 0, 2, {}, t + 0.1, who, next, fin) ==
+                  H::DoneOutcome::Ignored);
+            CHECK(h.on_kept_done(1u, 3u, "game2/other.spo", true, b0.transfer_id, 0, 2, {}, t + 0.1, who, next, fin) ==
+                  H::DoneOutcome::Ignored);
+            CHECK(h.on_kept_done(1u, 3u, slot, false, 0, 0, 0, {}, t + 0.1, who, next, fin) ==
+                  H::DoneOutcome::Ignored);
+            // Exact late batch-0 reply advances cleanly to batch 1 with a fresh retry budget!
+            CHECK(h.on_kept_done(1u, 3u, slot, true, b0.transfer_id, 0, 2, {}, t + 0.2, who, b1, fin) ==
+                  H::DoneOutcome::SentNextBatch);
+            CHECK(b1.transfer_id == b0.transfer_id && b1.batch_index == 1u && b1.total_batches == 2u);
+            // Expire batch 1 too
+            unsigned r1 = 0, to1 = 0;
+            for (int i = 0; i < 8; i++) {
+                t += 10.1;
+                h.tick_retries(t, [](uint8_t) { return true; },
+                               [&](const std::string&, const H::OutBatch&) { r1++; },
+                               [&](const std::string&, const H::Active&) { to1++; });
+            }
+            CHECK(r1 == H::kMaxRetries && to1 == 1u && h.is_protected(key));
+            // Stale batch-0 reply cannot finish timed-out batch 1!
+            CHECK(h.on_kept_done(1u, 3u, slot, true, b0.transfer_id, 0, 2, {}, t + 0.1, who, next, fin) ==
+                  H::DoneOutcome::Ignored);
+            // Exact late batch-1 reply finishes cleanly and unlocks protection
+            CHECK(h.on_kept_done(1u, 3u, slot, true, b1.transfer_id, 1, 2, {}, t + 0.2, who, next, fin) ==
+                  H::DoneOutcome::Completed);
+            CHECK(fin == roster201 && !h.is_protected(key));
+
+            // Old connection / disconnect / reconnect cannot finish a timed-out transfer
+            H::OutBatch old_pkt, new_pkt;
+            CHECK(h.begin_transfer(key, 1u, 3u, slot, {10u}, true, 0.0, old_pkt) == H::BeginOutcome::SentBatch);
+            t = 0.0;
+            for (int i = 0; i < 7; i++) {
+                t += 10.1;
+                h.tick_retries(t, [](uint8_t) { return true; },
+                               [](const std::string&, const H::OutBatch&) {},
+                               [](const std::string&, const H::Active&) {});
+            }
+            h.cancel_peer(1u);
+            CHECK(!h.is_protected(key));
+            CHECK(h.on_kept_done(1u, 3u, slot, true, old_pkt.transfer_id, 0, 1, {}, t + 0.1, who, next, fin) ==
+                  H::DoneOutcome::Ignored);
+            // Reconnect starts a fresh transfer_id; reply with old_pkt.transfer_id is rejected
+            CHECK(h.begin_transfer(key, 1u, 3u, slot, {10u}, true, t + 1.0, new_pkt) == H::BeginOutcome::SentBatch);
+            CHECK(new_pkt.transfer_id != old_pkt.transfer_id);
+            CHECK(h.on_kept_done(1u, 3u, slot, true, old_pkt.transfer_id, 0, 1, {}, t + 1.1, who, next, fin) ==
+                  H::DoneOutcome::Ignored);
+            CHECK(h.is_protected(key));
+        }
+
+        // Explicit protected resync recovery for both tagged (1.14) and untagged (<= 1.13) links:
+        // e.g. guest missed earlier sends or already finished and needs a cached reply prompt.
+        for (bool tagged : {true, false}) {
+            HS hs;
+            hs.put(key, {10u});
+            auto& e = hs.bind(key, 1u, "Guest", true);
+            Cities cities;
+            wsm::City c;
+            c.name = "City10";
+            auto blob = spaceallies::put_cities_v2({c}, {}, true);
+            CHECK(cities.admit(key, 10u, blob, false, &e.value, wsm::kBlobMax));
+            pstore::Store disk;
+            disk.reset(slot);
+            auto before = roundtrip(hs, cities, disk);
+
+            H h;
+            G g;
+            g.sync_scope(1u, 1u, slot);
+            H::OutBatch b0, resync_pkt, next;
+            CHECK(h.begin_transfer(key, 1u, 1u, slot, e.value, tagged, 0.0, b0) == H::BeginOutcome::SentBatch);
+            hs.begin(e, 0.0);
+
+            // Simulate all initial retries lost/missed before guest entered Space; retry budget expires at 70.7 s.
+            double t = 0.0;
+            unsigned to_cnt = 0;
+            for (int i = 0; i < 7; i++) {
+                t += 10.1;
+                h.tick_retries(t, [](uint8_t) { return true; },
+                               [](const std::string&, const H::OutBatch&) {},
+                               [&](const std::string&, const H::Active&) { to_cnt++; });
+            }
+            CHECK(to_cnt == 1u && h.is_protected(key) && h.find(key)->timed_out);
+            // Periodic resync respects cooldown and rejects wrong peer / epoch / slot while keeping protection.
+            CHECK(!h.resync_timed_out(key, 1u, 1u, slot, t + 5.0, false, resync_pkt));
+            CHECK(!h.resync_timed_out(key, 2u, 1u, slot, t + 40.0, true, resync_pkt));
+            CHECK(!h.resync_timed_out(key, 1u, 2u, slot, t + 40.0, true, resync_pkt));
+            CHECK(!h.resync_timed_out(key, 1u, 1u, "game2/other.spo", t + 40.0, true, resync_pkt));
+            CHECK(h.is_protected(key));
+            // Periodic resync after cooldown emits the exact outstanding batch without dropping protection.
+            CHECK(h.resync_timed_out(key, 1u, 1u, slot, t + H::kResyncCooldown + 1.0, false, resync_pkt));
+            CHECK(h.is_protected(key) && !h.find(key)->timed_out && h.find(key)->resyncs == 1u);
+            CHECK(resync_pkt.has_tag == tagged && resync_pkt.transfer_id == b0.transfer_id &&
+                  resync_pkt.planets == b0.planets);
+            CHECK(roundtrip(hs, cities, disk) == before);
+
+            // Guest receives the resync batch, restores planet 10, replies, and new progress (planet 11) persists.
+            G::CompletedReply rep;
+            CHECK(g.on_kept_request({resync_pkt.has_tag, resync_pkt.transfer_id, resync_pkt.batch_index,
+                                     resync_pkt.total_batches},
+                                    resync_pkt.planets, t + 31.1, 2.5, rep) == G::AcceptResult::Started);
+            CHECK(g.step([](uint32_t, const std::set<uint32_t>&) { return std::string(); },
+                         [](uint32_t) { return std::string(); }, [](uint32_t) {},
+                         [](uint32_t, const std::string&) {}, rep));
+            std::string who;
+            Ids fin;
+            CHECK(h.on_kept_done(1u, 1u, slot, rep.key.tagged, rep.key.transfer_id, rep.key.batch_index,
+                                 rep.key.total_batches, rep.failed, t + 31.2, who, next, fin) ==
+                  H::DoneOutcome::Completed);
+            auto* k = hs.done(1u, 0, false);
+            CHECK(k != nullptr);
+            k->value = std::move(fin);
+            k->have = true;
+            cities.reconcile_roster(who, k->value);
+            CHECK(!h.is_protected(key) && !e.restoring);
+            CHECK(hs.keep(e, {10u, 11u}));
+            cities.reconcile_roster(key, e.value);
+            CHECK(cities.admit(key, 11u, blob, false, &e.value, wsm::kBlobMax));
+            auto after = roundtrip(hs, cities, disk);
+            CHECK(after.first == 2u && after.second == 2u);
+        }
+    }
+    // BUG-2143: Resolve current city layout by owner, shared planet, and session when paced replay sends;
+    // avoid replaying stale owner-specific partner cache over a newer host shared edit while preserving
+    // unapplied pending guest edits, non-shared private colonies, peer isolation, and owner departure cleanup.
+    {
+        printf("Space shared city paced replay resolution & partner isolation (BUG-2143)\n");
+        using Blob = std::vector<uint8_t>;
+        using spacelogic::PacedCityReplayQueue;
+        namespace wsm = wire::space_map;
+
+        auto mk_layout = [](unsigned n) -> Blob {
+            wsm::City c;
+            c.name = "Colony";
+            c.size = (int32_t)n;
+            c.max_size = 10;
+            c.buildings.resize(n, Blob(wsm::kBuildingBytes));
+            return spaceallies::put_cities_v2({c}, {}, true);
+        };
+        auto bldg_count = [](const Blob& b) -> unsigned {
+            std::vector<wsm::City> v;
+            std::vector<spaceallies::CityExtra> ex;
+            CHECK(spaceallies::get_cities_v2(b, v, ex) && v.size() == 1u);
+            return (unsigned)v[0].buildings.size();
+        };
+        auto layout_hash = [](const Blob& d) -> uint32_t {
+            std::vector<wsm::City> v;
+            std::vector<spaceallies::CityExtra> ex;
+            bool is_v2 = false;
+            Blob norm = (spaceallies::get_cities_v2(d, v, ex, &is_v2) && !v.empty())
+                            ? [&] {
+                                  for (auto& c : v)
+                                      c.spice = 0.0f;
+                                  return spaceallies::put_cities_v2(v, ex, is_v2);
+                              }()
+                            : d;
+            uint32_t h = 0x811C9DC5u;
+            for (uint8_t c : norm)
+                h = (h ^ c) * 0x01000193u;
+            return h;
+        };
+
+        struct SimHost {
+            static uint32_t layout_hash(const Blob& d)
+            {
+                std::vector<wsm::City> v;
+                std::vector<spaceallies::CityExtra> ex;
+                bool is_v2 = false;
+                Blob norm = (spaceallies::get_cities_v2(d, v, ex, &is_v2) && !v.empty())
+                                ? [&] {
+                                      for (auto& c : v)
+                                          c.spice = 0.0f;
+                                      return spaceallies::put_cities_v2(v, ex, is_v2);
+                                  }()
+                                : d;
+                uint32_t h = 0x811C9DC5u;
+                for (uint8_t c : norm)
+                    h = (h ^ c) * 0x01000193u;
+                return h;
+            }
+            bool shared_mode = true;
+            bool in_space = true;
+            uint32_t epoch = 1u;
+            std::set<uint8_t> here{0u, 1u, 2u};
+            std::map<uint8_t, uint32_t> backlog;
+            std::map<uint32_t, Blob> host_live;
+            std::map<std::pair<uint8_t, uint32_t>, Blob> partner_cache;
+            std::map<uint32_t, std::pair<uint8_t, Blob>> pending_shared;
+            uint32_t pending_epoch = 0u;
+            std::map<uint32_t, uint32_t> host_sent_hash;
+            std::map<std::pair<uint8_t, uint32_t>, uint32_t> partner_sent_hash;
+            PacedCityReplayQueue q;
+
+            struct Packet {
+                uint8_t peer = 0; // 0 = broadcast
+                uint8_t to = 0;
+                uint32_t planet = 0;
+                Blob blob;
+            };
+            std::vector<Packet> sent;
+
+            bool has_host_col(uint32_t p) const { return host_live.count(p) != 0; }
+
+            void on_guest_colony(uint8_t origin, uint32_t planet, const Blob& blob)
+            {
+                if (shared_mode && has_host_col(planet)) {
+                    std::erase_if(partner_cache,
+                                  [&](const auto& kv) { return kv.first.first != 0 && kv.first.second == planet; });
+                    std::erase_if(partner_sent_hash,
+                                  [&](const auto& kv) { return kv.first.first != 0 && kv.first.second == planet; });
+                    uint32_t h = layout_hash(blob);
+                    if (host_sent_hash[planet] != h) {
+                        host_sent_hash[planet] = h;
+                        sent.push_back({0u, spaceallies::encode_partner_city_to(origin), planet, blob});
+                    }
+                    if (pending_epoch != epoch) {
+                        pending_shared.clear();
+                        pending_epoch = epoch;
+                    }
+                    pending_shared[planet] = {origin, blob};
+                    return;
+                }
+                partner_cache[{origin, planet}] = blob;
+                uint32_t h = layout_hash(blob);
+                if (partner_sent_hash[{origin, planet}] != h) {
+                    partner_sent_hash[{origin, planet}] = h;
+                    sent.push_back({0u, spaceallies::encode_partner_city_to(origin), planet, blob});
+                }
+            }
+
+            void flush_shared(bool landed_wait = false)
+            {
+                if (!in_space || pending_epoch != epoch)
+                    return;
+                auto todo = std::move(pending_shared);
+                pending_shared.clear();
+                for (auto& [planet, item] : todo) {
+                    if (landed_wait) {
+                        pending_shared[planet] = std::move(item);
+                        continue;
+                    }
+                    host_live[planet] = item.second;
+                    std::erase_if(partner_cache,
+                                  [&](const auto& kv) { return kv.first.first != 0 && kv.first.second == planet; });
+                    std::erase_if(partner_sent_hash,
+                                  [&](const auto& kv) { return kv.first.first != 0 && kv.first.second == planet; });
+                    host_sent_hash.erase(planet);
+                }
+            }
+
+            void host_edit(uint32_t planet, const Blob& blob)
+            {
+                host_live[planet] = blob;
+                host_sent_hash.erase(planet);
+                pending_shared.erase(planet);
+            }
+
+            void on_roster_req(uint8_t origin)
+            {
+                for (const auto& [p, _] : host_live) {
+                    if (in_space || (shared_mode && pending_epoch == epoch && epoch != 0 && pending_shared.count(p)))
+                        q.enqueue(origin, 0u, p, epoch, shared_mode);
+                }
+                if (shared_mode && pending_epoch == epoch && epoch != 0) {
+                    for (const auto& [p, _] : pending_shared)
+                        q.enqueue(origin, 0u, p, epoch, true);
+                }
+                for (const auto& [k, blob] : partner_cache) {
+                    if (k.first == 0 || k.first == origin || blob.empty())
+                        continue;
+                    if (shared_mode && has_host_col(k.second))
+                        continue;
+                    q.enqueue(origin, k.first, k.second, epoch, false);
+                }
+            }
+
+            void on_peer_leave(uint8_t id)
+            {
+                here.erase(id);
+                std::erase_if(partner_cache, [&](const auto& kv) { return kv.first.first == id; });
+                std::erase_if(partner_sent_hash, [&](const auto& kv) { return kv.first.first == id; });
+                q.on_peer_leave(id);
+            }
+
+            void tick(bool periodic_due = true)
+            {
+                q.drain(
+                    epoch, [&](uint8_t id) { return here.count(id) != 0; },
+                    [&](uint8_t id) { return backlog[id]; },
+                    [&](const PacedCityReplayQueue::Ref& ref, uint8_t& out_owner, Blob& out_blob) {
+                        return spacelogic::resolve_paced_city_ref(
+                            ref, shared_mode, in_space, epoch, pending_epoch,
+                            [&](uint32_t p) { return has_host_col(p); },
+                            [&](uint32_t p) {
+                                auto it = host_live.find(p);
+                                return it == host_live.end() ? Blob{} : it->second;
+                            },
+                            [&](uint32_t p, uint8_t& sender, Blob& b) {
+                                auto it = pending_shared.find(p);
+                                if (it == pending_shared.end() || it->second.second.empty())
+                                    return false;
+                                sender = it->second.first;
+                                b = it->second.second;
+                                return true;
+                            },
+                            [&](uint8_t o, uint32_t p, Blob& b) {
+                                auto it = partner_cache.find({o, p});
+                                if (it == partner_cache.end() || it->second.empty())
+                                    return false;
+                                b = it->second;
+                                return true;
+                            },
+                            out_owner, out_blob);
+                    },
+                    [&](uint8_t peer, uint8_t send_owner, uint32_t planet, const Blob& blob) {
+                        sent.push_back({peer, spaceallies::encode_partner_city_to(send_owner), planet, blob});
+                    });
+                if (!periodic_due || !in_space)
+                    return;
+                for (const auto& [p, blob] : host_live) {
+                    if (shared_mode && pending_epoch == epoch && epoch != 0 && pending_shared.count(p))
+                        continue;
+                    uint32_t h = layout_hash(blob);
+                    if (host_sent_hash[p] == h)
+                        continue;
+                    host_sent_hash[p] = h;
+                    sent.push_back({0u, spaceallies::encode_partner_city_to(0u), p, blob});
+                }
+                for (const auto& [k, blob] : partner_cache) {
+                    if (k.first == 0 || blob.empty() || (shared_mode && has_host_col(k.second)))
+                        continue;
+                    uint32_t h = layout_hash(blob);
+                    if (partner_sent_hash[k] == h)
+                        continue;
+                    partner_sent_hash[k] = h;
+                    sent.push_back({0u, spaceallies::encode_partner_city_to(k.first), k.second, blob});
+                }
+            }
+        };
+
+        auto replay_to_guest2 = [&](const std::vector<SimHost::Packet>& pkts, uint32_t shared_p, Blob guest_local,
+                                    std::vector<unsigned>& order_out,
+                                    std::map<std::pair<uint8_t, uint32_t>, unsigned>& partner_seen) -> unsigned {
+            order_out.clear();
+            partner_seen.clear();
+            std::map<uint32_t, uint32_t> seen_shared_hash;
+            Blob pending_apply;
+            bool has_pending = false;
+            for (const auto& pkt : pkts) {
+                if (pkt.peer != 0 && pkt.peer != 2u)
+                    continue;
+                uint8_t owner = 0;
+                CHECK(spaceallies::is_partner_city_broadcast(pkt.to, owner));
+                if (owner == 2u)
+                    continue;
+                // Roundtrip through ColonyPart wire framing + CityAsmTable to match production path.
+                wsm::ColonyPart part;
+                part.to = pkt.to;
+                part.planet = pkt.planet;
+                part.total = (uint16_t)pkt.blob.size();
+                part.offset = 0;
+                part.bytes = pkt.blob;
+                net::Writer w;
+                part.write(w);
+                net::Reader rd(w.data.data(), w.data.size());
+                wsm::ColonyPart dec;
+                CHECK(dec.read(rd) && rd.left() == 0);
+
+                unsigned cnt = bldg_count(dec.bytes);
+                if (dec.planet != shared_p) {
+                    partner_seen[{owner, dec.planet}] = cnt;
+                    continue;
+                }
+                order_out.push_back(cnt);
+                uint32_t lh = layout_hash(dec.bytes);
+                auto prev = seen_shared_hash.find(dec.planet);
+                bool changed = (prev != seen_shared_hash.end() && prev->second != lh);
+                bool first_diff = (prev == seen_shared_hash.end() &&
+                                   (owner != 0 || lh != layout_hash(guest_local)));
+                seen_shared_hash[dec.planet] = lh;
+                if (changed || first_diff) {
+                    pending_apply = dec.bytes;
+                    has_pending = true;
+                }
+            }
+            if (has_pending)
+                guest_local = pending_apply;
+            return bldg_count(guest_local);
+        };
+
+        const uint32_t P_SHARED = 0x010000ADu;
+        const uint32_t P_PRIVATE = 0x020000BCu;
+
+        // 1. Regression (prior_guest): Guest 1 edits shared colony to 1, host applies, host edits to 2 ->
+        //    Guest 2 joins and receives ONLY [2] (never [2, 1]), ends at 2; 3 later passes emit 0 extra.
+        {
+            SimHost h;
+            h.host_live[P_SHARED] = mk_layout(0);
+            h.on_guest_colony(1u, P_SHARED, mk_layout(1));
+            h.flush_shared(false);
+            CHECK(bldg_count(h.host_live[P_SHARED]) == 1u && h.partner_cache.empty());
+            h.tick(true);
+            h.sent.clear();
+            h.host_edit(P_SHARED, mk_layout(2));
+            h.tick(true);
+            h.sent.clear();
+            h.on_roster_req(2u);
+            h.tick(true);
+            size_t after_join = h.sent.size();
+            h.tick(true);
+            h.tick(true);
+            h.tick(true);
+            CHECK(after_join == 1u && h.sent.size() == after_join);
+            std::vector<unsigned> order;
+            std::map<std::pair<uint8_t, uint32_t>, unsigned> priv;
+            unsigned g2 = replay_to_guest2(h.sent, P_SHARED, mk_layout(0), order, priv);
+            CHECK(order == std::vector<unsigned>{2u} && g2 == 2u);
+        }
+
+        // 2. Controls: host_only (2 -> 2) and prior_guest_unchanged (1 -> 1)
+        {
+            SimHost h1;
+            h1.host_live[P_SHARED] = mk_layout(2);
+            h1.tick(true);
+            h1.sent.clear();
+            h1.on_roster_req(2u);
+            h1.tick(true);
+            std::vector<unsigned> order;
+            std::map<std::pair<uint8_t, uint32_t>, unsigned> priv;
+            CHECK(replay_to_guest2(h1.sent, P_SHARED, mk_layout(0), order, priv) == 2u);
+            CHECK(order == std::vector<unsigned>{2u});
+
+            SimHost h2;
+            h2.host_live[P_SHARED] = mk_layout(0);
+            h2.on_guest_colony(1u, P_SHARED, mk_layout(1));
+            h2.flush_shared(false);
+            h2.tick(true);
+            h2.sent.clear();
+            h2.on_roster_req(2u);
+            h2.tick(true);
+            CHECK(replay_to_guest2(h2.sent, P_SHARED, mk_layout(0), order, priv) == 1u);
+            CHECK(order == std::vector<unsigned>{1u});
+        }
+
+        // 3. Regression (delayed paced queue under backpressure > 256): request at 1 bldg, host edits to 2
+        //    while backlog=257 (broadcast goes out), backlog drops to 0 -> drain resolves current 2 (never 1)!
+        {
+            for (uint32_t initial_backlog : {0u, 257u}) {
+                SimHost h;
+                h.host_live[P_SHARED] = mk_layout(1);
+                h.tick(true);
+                h.sent.clear();
+                h.on_roster_req(2u);
+                h.backlog[2u] = initial_backlog;
+                h.host_edit(P_SHARED, mk_layout(2));
+                h.tick(true);
+                h.backlog[2u] = 0u;
+                h.tick(true);
+                std::vector<unsigned> order;
+                std::map<std::pair<uint8_t, uint32_t>, unsigned> priv;
+                unsigned g2 = replay_to_guest2(h.sent, P_SHARED, mk_layout(1), order, priv);
+                CHECK(g2 == 2u && !order.empty() && order.back() == 2u);
+                for (unsigned v : order)
+                    CHECK(v == 2u); // stale 1-building layout is never replayed after edit to 2
+            }
+        }
+
+        // 4. Unapplied pending guest edit (host landed/wait or in Editor) preserved even if editor guest departs!
+        {
+            SimHost h;
+            h.host_live[P_SHARED] = mk_layout(0);
+            h.tick(true);
+            h.sent.clear();
+            h.in_space = false; // Host in Editor: Guest 1's shared edit stays pending
+            h.on_guest_colony(1u, P_SHARED, mk_layout(1));
+            h.sent.clear(); // Suppose Guest 2 joins AFTER the initial relay
+            h.on_peer_leave(1u); // Guest 1 departs while shared edit is still pending on host
+            h.on_roster_req(2u);
+            h.tick(true);
+            std::vector<unsigned> order;
+            std::map<std::pair<uint8_t, uint32_t>, unsigned> priv;
+            unsigned g2 = replay_to_guest2(h.sent, P_SHARED, mk_layout(0), order, priv);
+            CHECK(order == std::vector<unsigned>{1u} && g2 == 1u);
+
+            // Periodic tick while landed (wait) also must not broadcast stale pre-edit host layout over pending edit.
+            h.in_space = true;
+            h.flush_shared(true); // landed on P_SHARED -> stays pending
+            h.sent.clear();
+            h.host_sent_hash.erase(P_SHARED);
+            h.tick(true);
+            CHECK(h.sent.empty());
+
+            // Once host leaves planet, applies pending edit, and edits to 2 -> next join sees 2.
+            h.flush_shared(false);
+            h.host_edit(P_SHARED, mk_layout(2));
+            h.tick(true);
+            h.sent.clear();
+            h.on_roster_req(2u);
+            h.tick(true);
+            CHECK(replay_to_guest2(h.sent, P_SHARED, mk_layout(1), order, priv) == 2u);
+            CHECK(order == std::vector<unsigned>{2u});
+        }
+
+        // 5. Private non-shared partner colony vs owner departure, adoption, peer isolation, and epoch/session change
+        {
+            SimHost h;
+            h.here = {0u, 1u, 2u, 3u};
+            h.host_live[P_SHARED] = mk_layout(2);
+            h.on_guest_colony(1u, P_PRIVATE, mk_layout(1));
+            h.tick(true);
+            h.sent.clear();
+
+            // Peer 2 backpressured, Peer 3 clear: Peer 3 drains immediately while Peer 2 waits (peer isolation).
+            h.backlog[2u] = 300u;
+            h.backlog[3u] = 0u;
+            h.on_roster_req(2u);
+            h.on_roster_req(3u);
+            // Guest 1 updates its private colony from 1 -> 3 while Peer 2 is backpressured.
+            h.on_guest_colony(1u, P_PRIVATE, mk_layout(3));
+            h.sent.clear();
+            h.tick(false); // drains up to 2 refs for Peer 3, skips Peer 2
+            CHECK(h.sent.size() == 2u);
+            for (const auto& pkt : h.sent)
+                CHECK(pkt.peer == 3u);
+            // Now unblock Peer 2: receives latest private colony layout (3, not stale 1) + shared layout (2).
+            h.sent.clear();
+            h.backlog[2u] = 0u;
+            h.tick(false);
+            std::vector<unsigned> order;
+            std::map<std::pair<uint8_t, uint32_t>, unsigned> priv;
+            CHECK(replay_to_guest2(h.sent, P_SHARED, mk_layout(0), order, priv) == 2u);
+            CHECK((priv.size() == 1u && priv[{1u, P_PRIVATE}] == 3u));
+
+            // Owner departure: Guest 1 departs while Peer 2 has a queued ref for Guest 1's private planet -> dropped!
+            h.backlog[2u] = 300u;
+            h.on_roster_req(2u);
+            CHECK(h.q.count_for_peer(1u) == 1u);
+            h.on_peer_leave(1u);
+            CHECK(h.q.count_for_peer(1u) == 0u);
+            h.sent.clear();
+            h.backlog[2u] = 0u;
+            h.tick(false);
+            CHECK(replay_to_guest2(h.sent, P_SHARED, mk_layout(0), order, priv) == 2u);
+            CHECK(priv.empty()); // departed owner's private colony not replayed!
+
+            // Private colony adopted by host as shared before drain -> stale private partner ref dropped!
+            h.here.insert(1u);
+            h.on_guest_colony(1u, P_PRIVATE, mk_layout(1));
+            h.backlog[2u] = 300u;
+            h.on_roster_req(2u);
+            h.host_live[P_PRIVATE] = mk_layout(4); // host adopted & edited P_PRIVATE
+            h.sent.clear();
+            h.backlog[2u] = 0u;
+            h.tick(false);
+            // Only P_SHARED (2) sent; stale non-shared ref {1, P_PRIVATE} rejected because P_PRIVATE is now shared.
+            for (const auto& pkt : h.sent)
+                CHECK(pkt.planet != P_PRIVATE);
+
+            // Epoch change & session reset drop queued refs without emitting anything.
+            h.backlog[2u] = 300u;
+            h.on_roster_req(2u);
+            CHECK(!h.q.empty());
+            h.epoch = 2u;
+            h.backlog[2u] = 0u;
+            h.sent.clear();
+            h.tick(false);
+            CHECK(h.sent.empty() && h.q.empty());
+
+            h.backlog[2u] = 300u;
+            h.on_roster_req(2u);
+            CHECK(!h.q.empty());
+            h.q.reset_session();
+            CHECK(h.q.empty());
         }
     }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);

@@ -536,15 +536,7 @@ static std::set<uint32_t> g_edited_shared_planets;                  // guest: sh
 static std::map<uint32_t, std::pair<uint8_t, std::vector<uint8_t>>> g_pending_shared_apply;
 static uint32_t g_pending_shared_epoch = 0;                         // BUG-1733: preserve across Editor visits in same world
 static bool g_shared_apply_queued = false;
-struct PendingCitySend {
-    uint8_t peer = 0;
-    uint8_t kind = 0;
-    uint8_t to = 0;
-    uint32_t planet = 0;
-    std::vector<uint8_t> blob;
-};
-static std::deque<PendingCitySend> g_city_send_q; // BUG-1736: paced unicast K_KEPT_COLONY queue on K_ROSTER_REQ/rejoin
-constexpr size_t kCitySendQueueMax = 128;
+static spacelogic::PacedCityReplayQueue g_city_send_q; // BUG-1736 / BUG-2143: paced ref-based unicast K_KEPT_COLONY queue
 static double g_cities_next, g_host_cities_next;
 static uint32_t g_cities_serial, g_cities_parts_in, g_cities_kept, g_cities_sent, g_cities_back, g_cities_applied,
     g_cities_failed, g_partner_cities_sent, g_partner_cities_in, g_shared_cities_persisted;
@@ -676,6 +668,12 @@ static void flush_shared_cities(void*)
             g_shared_cities_persisted++;
             civ::note_space_planet_persisted(item.first, planet);
             if (spaceext::is_host()) {
+                // BUG-2143: host's live planet now holds the applied shared edit; drop any stale
+                // owner-specific partner cache for this planet so it cannot replay over newer layouts.
+                std::erase_if(g_partner_cities,
+                              [&](const auto& kv) { return kv.first.first != 0 && kv.first.second == planet; });
+                std::erase_if(g_relayed_partner_hash,
+                              [&](const auto& kv) { return kv.first.first != 0 && kv.first.second == planet; });
                 g_host_cities_sent_hash.erase(planet);
                 g_host_cities_next = 0;
             }
@@ -695,8 +693,10 @@ const std::vector<uint8_t>* partner_city_blob(uint8_t owner, uint32_t planet)
 void sync_colony_cities_now(uint32_t edited_planet)
 {
     if (spaceext::is_host()) {
-        if (edited_planet)
+        if (edited_planet) {
             g_host_cities_sent_hash.erase(edited_planet);
+            g_pending_shared_apply.erase(edited_planet); // BUG-2143: newer host edit supersedes unapplied guest edit
+        }
         g_host_cities_next = 0;
     } else {
         if (edited_planet) {
@@ -738,7 +738,7 @@ static void roster_end()
     g_edited_shared_planets.clear();
     g_pending_shared_apply.clear();
     g_pending_shared_epoch = 0;
-    g_city_send_q.clear();
+    g_city_send_q.reset_session();
     g_cities_next = 0;
     g_host_cities_next = 0;
     for (uint8_t id : ids)
@@ -1001,10 +1001,47 @@ static void send_kept(spacekept::Entry<std::vector<uint32_t>>& k)
                              " colonies; kept roster was protected on host until they update.");
         return;
     }
+    if (outcome == spacelogic::HostKeptTransfer::BeginOutcome::BlockedOversizeGroup) {
+        // BUG-2132: never split a single star across batches; protect full stored roster when a star exceeds cap.
+        g_store.begin(k, now);
+        std::string pname = spaceext::name_of(k.id);
+        const auto* tr = g_kept_transfers.find(owner_key);
+        uint32_t bad_star = tr ? tr->oversize_star : 0u;
+        size_t bad_cnt = tr ? tr->oversize_count : 0u;
+        if (H && M)
+            H->log(M, SK_WARN,
+                   "space map: blocked kept-colony restore (%u colonies) for %s: star %06X has %zu colonies (> %u cap); "
+                   "full host roster retained (BUG-2132)",
+                   (unsigned)k.value.size(), pname.c_str(), bad_star, bad_cnt, (unsigned)spacelogic::kKeptBatchMax);
+        if (g_compat_warn_limit.allow(now, owner_key + ":oversize_star_blocked"))
+            spaceext::notice("Could not split a single star's kept colonies for " + pname +
+                             "; kept roster was protected on host.");
+        return;
+    }
     if (outcome != spacelogic::HostKeptTransfer::BeginOutcome::SentBatch)
         return;
     g_store.begin(k, now);
     emit_kept_batch(owner_key, pkt);
+}
+
+static bool try_resync_kept(uint8_t id, bool force)
+{
+    if (!g_keep_fix || !spaceext::is_host() || id == 0 || id == spaceext::my_id())
+        return false;
+    std::string key = spaceext::kept_key(id);
+    if (key.empty())
+        return false;
+    double now = H ? H->time_seconds() : 0.0;
+    spacelogic::HostKeptTransfer::OutBatch pkt;
+    if (!g_kept_transfers.resync_timed_out(key, id, spaceext::world_epoch(), host_restore_slot_key(), now, force, pkt))
+        return false;
+    emit_kept_batch(key, pkt);
+    if (H && M)
+        H->log(M, SK_INFO,
+               "space map: resyncing timed-out colony restore for %s (tid=%u batch=%u/%u tagged=%d force=%d, BUG-2133)",
+               spaceext::name_of(id).c_str(), pkt.transfer_id, (unsigned)pkt.batch_index, (unsigned)pkt.total_batches,
+               (int)pkt.has_tag, (int)force);
+    return true;
 }
 
 static void kept_roster(uint8_t id)
@@ -1022,8 +1059,20 @@ static void kept_roster(uint8_t id)
         send_kept(k);
         return;
     }
-    if (k.restoring || g_kept_transfers.is_protected(key))
+    if (k.restoring || g_kept_transfers.is_protected(key)) {
+        uint32_t share_ser = world::share_serial(id);
+        auto sit = g_kept_share_ser.find(id);
+        bool share_changed = (sit != g_kept_share_ser.end() && sit->second != share_ser);
+        if (g_keep_reload_fix && share_changed && !k.value.empty() && world::since_share(id) < 120.0) {
+            // Guest reloaded a fresh world share while an earlier restore was still protected/timed out.
+            g_kept_share_ser[id] = share_ser;
+            g_kept_reloads++;
+            send_kept(k);
+            return;
+        }
+        try_resync_kept(id, false);
         return;
+    }
     std::vector<uint32_t> own;
     bool keep_rival_home = g_keep_reload_fix && spacerivals::stage_rivals_wanted();
     for (auto& c : g_rosters[id].colonies)
@@ -1072,6 +1121,7 @@ static void host_disk_sync(bool refresh_slot)
             g_partner_cities.clear();
             g_host_cities_sent_hash.clear();
             g_relayed_partner_hash.clear();
+            g_city_send_q.clear();
         }
         if (g_disk_fix && g_keep_fix && spaceext::in_space() && g_disk.serial &&
             g_disk.serial == store::serial() && !g_disk.world.empty() &&
@@ -1247,37 +1297,65 @@ static void kept_tick(double now)
             [](const std::string& owner_key, const spacelogic::HostKeptTransfer::Active& a) {
                 if (H && M)
                     H->log(M, SK_WARN,
-                           "space map: colony restore timed out for %s (tid=%u batch=%u/%u); retaining %u protected colonies",
+                           "space map: colony restore retries paused for %s (tid=%u batch=%u/%u); awaiting late reply "
+                           "or resync while retaining %u protected colonies (BUG-2133)",
                            spaceext::name_of(a.peer_id).c_str(), a.transfer_id, (unsigned)a.batch_index,
                            (unsigned)a.total_batches, (unsigned)a.immutable_roster.size());
                 (void)owner_key;
             });
-        // BUG-1736 / BUG-1787 (SPACE-15): drain paced unicast K_KEPT_COLONY queue skipping backpressured peers.
+        // BUG-1736 / BUG-1787 / BUG-2143 (SPACE-15): drain paced unicast K_KEPT_COLONY queue by resolving
+        // each planet reference against the current authoritative layout at send time.
+        const bool shared_mode = !spaceext::rivals() && !spacerivals::active();
+        const uint32_t host_wep = spaceext::world_epoch();
         if (!g_city_send_q.empty() && spaceext::colony_cities_on()) {
-            size_t sent_now = 0;
-            for (auto it = g_city_send_q.begin(); it != g_city_send_q.end() && sent_now < 2;) {
-                if (!here.count(it->peer)) {
-                    it = g_city_send_q.erase(it);
-                    continue;
-                }
-                // pending_to() returns reliable message count, not bytes.
-                if (spaceext::ctx().sess && spaceext::ctx().sess->pending_to(it->peer) > 256u) {
-                    ++it;
-                    continue;
-                }
-                PendingCitySend s = std::move(*it);
-                it = g_city_send_q.erase(it);
-                send_cities_to(s.peer, s.kind, s.to, s.planet, s.blob);
-                g_partner_cities_sent++;
-                sent_now++;
-            }
+            const Roster* hr = roster_of(0);
+            auto has_host_colony = [&](uint32_t planet) {
+                return hr && std::any_of(hr->colonies.begin(), hr->colonies.end(),
+                                         [&](const Colony& c) { return c.planet == planet; });
+            };
+            g_city_send_q.drain(
+                host_wep, [&](uint8_t id) { return here.count(id) != 0; },
+                [&](uint8_t id) -> uint32_t {
+                    return spaceext::ctx().sess ? (uint32_t)spaceext::ctx().sess->pending_to(id) : 0u;
+                },
+                [&](const spacelogic::PacedCityReplayQueue::Ref& ref, uint8_t& out_owner, std::vector<uint8_t>& out_blob) {
+                    return spacelogic::resolve_paced_city_ref(
+                        ref, shared_mode, spaceext::in_space(), host_wep, g_pending_shared_epoch, has_host_colony,
+                        [](uint32_t planet) { return spaceext::colony_cities(planet); },
+                        [](uint32_t planet, uint8_t& sender, std::vector<uint8_t>& blob) {
+                            auto it = g_pending_shared_apply.find(planet);
+                            if (it == g_pending_shared_apply.end() || it->second.second.empty())
+                                return false;
+                            sender = it->second.first;
+                            blob = it->second.second;
+                            return true;
+                        },
+                        [](uint8_t owner, uint32_t planet, std::vector<uint8_t>& blob) {
+                            auto it = g_partner_cities.find({owner, planet});
+                            if (it == g_partner_cities.end() || it->second.empty())
+                                return false;
+                            blob = it->second;
+                            return true;
+                        },
+                        out_owner, out_blob);
+                },
+                [](uint8_t peer, uint8_t send_owner, uint32_t planet, const std::vector<uint8_t>& blob) {
+                    send_cities_to(peer, K_KEPT_COLONY, spaceallies::encode_partner_city_to(send_owner), planet, blob);
+                    g_partner_cities_sent++;
+                });
         }
         // Broadcast Host's own colony layouts and relay cached Guest colony layouts to all Guests
         // using K_KEPT_COLONY with m.to = 0x80 | owner_id (zero wire version bump).
         if (spaceext::colony_cities_on() && spaceext::in_space() && now >= g_host_cities_next) {
             g_host_cities_next = now + 3.0;
+            std::set<uint32_t> host_planets;
             if (const Roster* hr = roster_of(0)) {
                 for (const auto& c : hr->colonies) {
+                    host_planets.insert(c.planet);
+                    // BUG-2143: do not overwrite an unapplied pending guest edit with stale pre-edit host layout.
+                    if (shared_mode && g_pending_shared_epoch == host_wep && host_wep != 0 &&
+                        g_pending_shared_apply.count(c.planet))
+                        continue;
                     std::vector<uint8_t> blob = spaceext::colony_cities(c.planet);
                     if (blob.empty())
                         continue;
@@ -1292,6 +1370,8 @@ static void kept_tick(double now)
             for (const auto& [k, blob] : g_partner_cities) {
                 if (k.first == 0 || blob.empty())
                     continue;
+                if (shared_mode && host_planets.count(k.second))
+                    continue; // BUG-2143: shared planet is governed solely by host/pending shared layout
                 uint32_t h = layout_hash(blob);
                 if (g_relayed_partner_hash[k] == h)
                     continue;
@@ -1508,12 +1588,14 @@ PLAYER_STATE(
         g_col_pick.erase(id);
         std::erase_if(g_partner_cities, [&](const auto& kv) { return kv.first.first == id; });
         std::erase_if(g_relayed_partner_hash, [&](const auto& kv) { return kv.first.first == id; });
+        g_city_send_q.on_peer_leave(id);
     },
     [](uint8_t id) -> size_t {
         size_t pc = 0;
         for (const auto& kv : g_partner_cities)
             pc += (kv.first.first == id);
-        return g_rosters.count(id) + g_pending.count(id) + g_players.count(id) + g_col_pick.count(id) + pc;
+        return g_rosters.count(id) + g_pending.count(id) + g_players.count(id) + g_col_pick.count(id) + pc +
+               g_city_send_q.count_for_peer(id);
     });
 
 static int context() { return spaceext::in_space() && a_Context ? cdecl_call<int>(a_Context) : -1; } // BUG-1881
@@ -2291,28 +2373,37 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         if (!allow_map)
             return;
         g_force_send = true;
-        // BUG-1736: enqueue unicast colony blobs ONLY for the requesting peer instead of clearing global
-        // hashes and flooding every connected peer with multi-chunk K_KEPT_COLONY blobs.
+        // BUG-2133: an active peer requesting rosters after retry expiry gets an explicit protected resync.
+        if (spaceext::is_host() && origin != 0)
+            try_resync_kept(origin, true);
+        // BUG-1736 / BUG-2143: enqueue planet references ONLY for the requesting peer and resolve the
+        // single current layout per planet at send time (never freezing stale snapshots or replaying an
+        // older owner-specific copy for a shared Space Together planet).
         if (spaceext::is_host() && spaceext::colony_cities_on() && origin != 0) {
-            if (spaceext::in_space()) {
-                if (const Roster* hr = roster_of(0)) {
-                    for (const auto& c : hr->colonies) {
-                        if (g_city_send_q.size() >= kCitySendQueueMax)
-                            break;
-                        std::vector<uint8_t> blob = spaceext::colony_cities(c.planet);
-                        if (!blob.empty())
-                            g_city_send_q.push_back(
-                                {origin, K_KEPT_COLONY, spaceallies::encode_partner_city_to(0), c.planet, std::move(blob)});
+            const bool shared_mode = !spaceext::rivals() && !spacerivals::active();
+            const uint32_t wep = spaceext::world_epoch();
+            const Roster* hr = roster_of(0);
+            std::set<uint32_t> host_planets;
+            if (hr) {
+                for (const auto& c : hr->colonies) {
+                    host_planets.insert(c.planet);
+                    if (spaceext::in_space() ||
+                        (shared_mode && g_pending_shared_epoch == wep && wep != 0 &&
+                         g_pending_shared_apply.count(c.planet))) {
+                        g_city_send_q.enqueue(origin, 0, c.planet, wep, shared_mode);
                     }
                 }
             }
+            if (shared_mode && g_pending_shared_epoch == wep && wep != 0) {
+                for (const auto& [planet, _] : g_pending_shared_apply)
+                    g_city_send_q.enqueue(origin, 0, planet, wep, true);
+            }
             for (const auto& [k, blob] : g_partner_cities) {
-                if (g_city_send_q.size() >= kCitySendQueueMax)
-                    break;
                 if (k.first == 0 || k.first == origin || blob.empty())
                     continue;
-                g_city_send_q.push_back(
-                    {origin, K_KEPT_COLONY, spaceallies::encode_partner_city_to(k.first), k.second, blob});
+                if (shared_mode && host_planets.count(k.second))
+                    continue; // shared planet resolved once via canonical shared ref above
+                g_city_send_q.enqueue(origin, k.first, k.second, wep, false);
             }
         }
     } else if (kind == K_KEPT || kind == K_KEPT_DONE)
@@ -2332,12 +2423,16 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
                                                  [&](const Colony& c) { return c.planet == m.planet; });
             if (is_host_col && !spaceext::rivals() && !spacerivals::active()) {
                 // Guest edited a shared Space Together colony: keep in epoch-tagged queue across Host Editor
-                // visits and promptly relay validated blob to other Guests (BUG-1733).
+                // visits and promptly relay validated blob to other Guests (BUG-1733), without leaving a
+                // duplicate owner-specific entry in g_partner_cities that could replay over newer host edits (BUG-2143).
                 uint32_t h = layout_hash(blob);
-                store_partner_city(origin, m.planet, blob);
+                std::erase_if(g_partner_cities,
+                              [&](const auto& kv) { return kv.first.first != 0 && kv.first.second == m.planet; });
+                std::erase_if(g_relayed_partner_hash,
+                              [&](const auto& kv) { return kv.first.first != 0 && kv.first.second == m.planet; });
                 g_partner_cities_in++;
-                if (g_relayed_partner_hash[{origin, m.planet}] != h) {
-                    g_relayed_partner_hash[{origin, m.planet}] = h;
+                if (g_host_cities_sent_hash[m.planet] != h) {
+                    g_host_cities_sent_hash[m.planet] = h;
                     send_cities(K_KEPT_COLONY, spaceallies::encode_partner_city_to(origin), m.planet, blob);
                     g_partner_cities_sent++;
                 }

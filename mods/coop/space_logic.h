@@ -2737,6 +2737,74 @@ inline std::vector<uint32_t> kept_batch_slice(const std::vector<uint32_t>& all, 
     return std::vector<uint32_t>(all.begin() + offset, all.begin() + end);
 }
 
+inline constexpr uint32_t kept_planet_star(uint32_t planet_id) { return planet_id & 0x00FFFFFFu; }
+
+struct StarBatchPartition {
+    bool ok = true;
+    std::vector<std::vector<uint32_t>> batches;
+    uint32_t oversize_star = 0;
+    size_t oversize_count = 0;
+};
+
+// BUG-2132: Partition a kept colony roster into whole-star batches so sibling planets of the same
+// star system are never split across two K_KEPT batches (which caused take_npc_star() to reject both
+// halves as conflicts on NPC-owned stars). Preserves first-seen star order and planet order within
+// each star, deduplicating exact planet IDs. Fails explicitly if any single star exceeds `max_batch`.
+inline StarBatchPartition partition_kept_batches_by_star(const std::vector<uint32_t>& roster, size_t max_batch)
+{
+    StarBatchPartition out;
+    if (roster.empty())
+        return out;
+    if (max_batch == 0) {
+        out.ok = false;
+        out.oversize_star = kept_planet_star(roster.front());
+        out.oversize_count = 1;
+        return out;
+    }
+    std::vector<uint32_t> star_order;
+    std::map<uint32_t, std::vector<uint32_t>> by_star;
+    std::set<uint32_t> seen;
+    for (uint32_t p : roster) {
+        if (!seen.insert(p).second)
+            continue;
+        uint32_t st = kept_planet_star(p);
+        auto it = by_star.find(st);
+        if (it == by_star.end()) {
+            star_order.push_back(st);
+            by_star[st].push_back(p);
+        } else {
+            it->second.push_back(p);
+        }
+    }
+    for (uint32_t st : star_order) {
+        const auto& grp = by_star[st];
+        if (grp.size() > max_batch) {
+            out.ok = false;
+            out.batches.clear();
+            out.oversize_star = st;
+            out.oversize_count = grp.size();
+            return out;
+        }
+    }
+    std::vector<uint32_t> cur;
+    cur.reserve(std::min(max_batch, seen.size()));
+    for (uint32_t st : star_order) {
+        const auto& grp = by_star[st];
+        if (!cur.empty() && cur.size() + grp.size() > max_batch) {
+            out.batches.push_back(std::move(cur));
+            cur.clear();
+        }
+        cur.insert(cur.end(), grp.begin(), grp.end());
+    }
+    if (!cur.empty())
+        out.batches.push_back(std::move(cur));
+    if (out.batches.size() > 0xFFFFu) {
+        out.ok = false;
+        out.batches.clear();
+    }
+    return out;
+}
+
 inline bool kept_batch_has_unrestored(const std::vector<uint32_t>& planets, const std::set<uint32_t>& done_in_epoch)
 {
     if (planets.empty())
@@ -2987,20 +3055,23 @@ struct GuestRestoreState {
 struct HostKeptTransfer {
     static constexpr double kRetryInterval = 10.0;
     static constexpr uint32_t kMaxRetries = 6;
+    static constexpr double kResyncCooldown = 30.0; // BUG-2133: min interval between periodic protected resync probes
     static constexpr size_t kLegacySingleMax = 250; // verified <= Connection::kMaxSingle (1163 B) on 0.8.13 & 0.8.14
 
     enum class Mode : uint8_t {
         None,
-        TaggedMultiBatch, // space >= 1.14: 200-ID batches with (transfer_id, batch_index, total_batches)
-        LegacySingle200,  // <= 1.13, <= 200 IDs: original untagged legacy wire bytes
-        LegacySingle250,  // <= 1.13, 201..250 IDs: single untagged packet (no batch 2 truncation)
-        BlockedOldPeer,   // <= 1.13, > 250 IDs: unsafe to split; warn and keep full protected roster locked
+        TaggedMultiBatch,     // space >= 1.14: whole-star <=200-ID batches with (transfer_id, batch_index, total_batches)
+        LegacySingle200,      // <= 1.13, <= 200 IDs: original untagged legacy wire bytes
+        LegacySingle250,      // <= 1.13, 201..250 IDs: single untagged packet (no batch 2 truncation)
+        BlockedOldPeer,       // <= 1.13, > 250 IDs: unsafe to split; warn and keep full protected roster locked
+        BlockedOversizeGroup, // space >= 1.14: one star has > 200 colonies; cannot split safely, keep roster protected
     };
 
     enum class BeginOutcome : uint8_t {
         NothingToSend,
         SentBatch,
         BlockedOldPeer,
+        BlockedOversizeGroup,
     };
 
     enum class DoneOutcome : uint8_t {
@@ -3031,9 +3102,14 @@ struct HostKeptTransfer {
         uint16_t batch_index = 0;
         uint16_t total_batches = 0;
         std::vector<uint32_t> immutable_roster;
+        std::vector<std::vector<uint32_t>> batches; // BUG-2132: frozen batch membership for retries & validation
+        uint32_t oversize_star = 0;
+        size_t oversize_count = 0;
         std::set<uint32_t> confirmed_failed;
         double sent_at = 0.0;
+        double timed_out_at = 0.0;
         uint32_t retries = 0;
+        uint32_t resyncs = 0;
     };
 
     uint32_t session_gen = 1;
@@ -3063,12 +3139,13 @@ struct HostKeptTransfer {
     }
 
     // True while the host's stored roster for `key` must NOT be overwritten by a guest roster
-    // (active restore, blocked old peer, or timed-out restore retaining the full prior snapshot).
+    // (active restore, blocked old peer / oversize star group, or timed-out restore retaining the full prior snapshot).
     bool is_protected(const std::string& key) const
     {
         auto it = by_key.find(key);
         return it != by_key.end() && (it->second.active || it->second.timed_out ||
-                                      it->second.mode == Mode::BlockedOldPeer);
+                                      it->second.mode == Mode::BlockedOldPeer ||
+                                      it->second.mode == Mode::BlockedOversizeGroup);
     }
 
     const Active* find(const std::string& key) const
@@ -3079,9 +3156,9 @@ struct HostKeptTransfer {
 
     static std::vector<uint32_t> batch_planets(const Active& a)
     {
-        if (a.mode == Mode::LegacySingle200 || a.mode == Mode::LegacySingle250)
-            return a.immutable_roster;
-        return kept_batch_slice(a.immutable_roster, (size_t)a.batch_index * kKeptBatchMax);
+        if (a.batch_index < a.batches.size())
+            return a.batches[a.batch_index];
+        return {};
     }
 
     static OutBatch build_packet(const Active& a)
@@ -3113,28 +3190,47 @@ struct HostKeptTransfer {
         for (auto it = by_key.begin(); it != by_key.end();)
             it = (it->first != key && it->second.peer_id == peer_id) ? by_key.erase(it) : std::next(it);
 
+        std::vector<uint32_t> unique_roster;
+        unique_roster.reserve(roster.size());
+        std::set<uint32_t> seen;
+        for (uint32_t p : roster)
+            if (seen.insert(p).second)
+                unique_roster.push_back(p);
+
         Active a;
         a.active = true;
         a.peer_id = peer_id;
         a.session_gen = session_gen;
         a.epoch = epoch;
         a.slot_key = slot_key;
-        a.immutable_roster = roster;
+        a.immutable_roster = std::move(unique_roster);
         a.sent_at = now;
         a.transfer_id = ++next_transfer_id;
         if (a.transfer_id == 0)
             a.transfer_id = ++next_transfer_id;
 
         if (peer_supports_v14) {
+            auto part = partition_kept_batches_by_star(a.immutable_roster, kKeptBatchMax);
+            if (!part.ok || part.batches.empty()) {
+                a.mode = Mode::BlockedOversizeGroup;
+                a.active = false;
+                a.oversize_star = part.oversize_star;
+                a.oversize_count = part.oversize_count;
+                by_key[key] = std::move(a);
+                return BeginOutcome::BlockedOversizeGroup;
+            }
             a.mode = Mode::TaggedMultiBatch;
-            a.total_batches = (uint16_t)((roster.size() + kKeptBatchMax - 1) / kKeptBatchMax);
+            a.batches = std::move(part.batches);
+            a.total_batches = (uint16_t)a.batches.size();
             a.batch_index = 0;
-        } else if (roster.size() <= kKeptBatchMax) {
+        } else if (a.immutable_roster.size() <= kKeptBatchMax) {
             a.mode = Mode::LegacySingle200;
+            a.batches.push_back(a.immutable_roster);
             a.total_batches = 1;
             a.batch_index = 0;
-        } else if (roster.size() <= kLegacySingleMax) {
+        } else if (a.immutable_roster.size() <= kLegacySingleMax) {
             a.mode = Mode::LegacySingle250;
+            a.batches.push_back(a.immutable_roster);
             a.total_batches = 1;
             a.batch_index = 0;
         } else {
@@ -3149,9 +3245,11 @@ struct HostKeptTransfer {
         return BeginOutcome::SentBatch;
     }
 
-    // Retry ONLY changes send time (and retry counter); transfer_id, batch_index, and immutable_roster
-    // stay untouched. On disconnect: cancels transfer (retaining stored roster). On max retries: stops
-    // resending while keeping the stored roster protected (`timed_out = true`).
+    // Retry ONLY changes send time (and retry counter); transfer_id, batch_index, and frozen batch
+    // membership stay untouched. On disconnect: cancels transfer (retaining stored roster). On max
+    // retries (BUG-2133): stops automatic resending (`timed_out = true`) WITHOUT abandoning the
+    // outstanding transfer (`active` stays true and stored roster stays protected) so an exact late
+    // reply or explicit protected resync can still recover and unlock future progress.
     template <class HereFn, class ResendFn, class OnTimeoutFn>
     void tick_retries(double now, HereFn&& peer_here, ResendFn&& resend_fn, OnTimeoutFn&& on_timeout)
     {
@@ -3161,10 +3259,11 @@ struct HostKeptTransfer {
                 it = by_key.erase(it);
                 continue;
             }
-            if (a.active && a.mode != Mode::BlockedOldPeer && now - a.sent_at > kRetryInterval) {
+            if (a.active && !a.timed_out && a.mode != Mode::BlockedOldPeer && a.mode != Mode::BlockedOversizeGroup &&
+                now - a.sent_at > kRetryInterval) {
                 if (a.retries >= kMaxRetries) {
-                    a.active = false;
                     a.timed_out = true;
+                    a.timed_out_at = now;
                     on_timeout(it->first, a);
                 } else {
                     a.sent_at = now;
@@ -3174,6 +3273,37 @@ struct HostKeptTransfer {
             }
             ++it;
         }
+    }
+
+    // BUG-2133: Explicitly resynchronize a retry-expired transfer without dropping host roster protection.
+    // Keeps immutable_roster, frozen batches, transfer_id, batch_index, and confirmed_failed unchanged so
+    // a still-waiting or already-completed guest responds cleanly (SuppressActiveDup / ReturnCachedReply)
+    // while a guest that missed the earlier sends can start and confirm the outstanding batch. Works for
+    // both tagged (space >= 1.14) and untagged (<= 1.13) links.
+    bool resync_timed_out(const std::string& key, uint8_t peer_id, uint32_t epoch, const std::string& slot_key,
+                          double now, bool force, OutBatch& out_pkt)
+    {
+        out_pkt = {};
+        auto it = by_key.find(key);
+        if (it == by_key.end())
+            return false;
+        Active& a = it->second;
+        if (!a.active || !a.timed_out || a.mode == Mode::BlockedOldPeer || a.mode == Mode::BlockedOversizeGroup)
+            return false;
+        if (a.peer_id != peer_id || a.session_gen != session_gen || a.epoch != epoch)
+            return false;
+        if (a.slot_key.empty() && !slot_key.empty())
+            a.slot_key = slot_key;
+        else if (!a.slot_key.empty() && a.slot_key != slot_key)
+            return false;
+        if (!force && now - a.timed_out_at < kResyncCooldown)
+            return false;
+        a.timed_out = false;
+        a.sent_at = now;
+        a.retries = force ? 0u : kMaxRetries;
+        a.resyncs++;
+        out_pkt = build_packet(a);
+        return true;
     }
 
     DoneOutcome on_kept_done(uint8_t origin, uint32_t epoch, const std::string& slot_key, bool has_tag,
@@ -3196,7 +3326,8 @@ struct HostKeptTransfer {
             return DoneOutcome::Ignored;
 
         Active& a = match->second;
-        if (a.mode == Mode::BlockedOldPeer || a.session_gen != session_gen || a.epoch != epoch)
+        if (a.mode == Mode::BlockedOldPeer || a.mode == Mode::BlockedOversizeGroup || a.session_gen != session_gen ||
+            a.epoch != epoch)
             return DoneOutcome::Ignored;
         if (a.slot_key.empty() && !slot_key.empty())
             a.slot_key = slot_key;
@@ -3229,6 +3360,8 @@ struct HostKeptTransfer {
             a.batch_index++;
             a.sent_at = now;
             a.retries = 0;
+            a.timed_out = false;
+            a.timed_out_at = 0.0;
             out_next_pkt = build_packet(a);
             return DoneOutcome::SentNextBatch;
         }
@@ -3265,6 +3398,227 @@ inline bool map_event_beacon_visible(const MapEventInfo& ev, uint8_t me, bool ri
         return false;
     if (rivals_fow && !can_jump_partner)
         return false;
+    return true;
+}
+
+// ---------------- BUG-2141: K_SPICE_TAKEN message-level delta vs legacy absolute mode ----------------
+// Decide delta vs legacy mode ONCE per K_SPICE_TAKEN message so a valid tagged delta vector with
+// zero deductions (e.g. [3, 0]) leaves untouched cities' fresh local production intact instead of
+// falling through to the legacy absolute-value branch.
+inline constexpr uint8_t kSpiceDeltaTag = 0xD1;
+
+inline bool spice_taken_delta_vector_valid(bool has_delta, const float* delta, size_t delta_count, size_t city_count)
+{
+    if (!has_delta || delta_count != city_count)
+        return false;
+    if (city_count == 0)
+        return true;
+    if (!delta)
+        return false;
+    for (size_t i = 0; i < city_count; i++) {
+        if (!std::isfinite(delta[i]) || delta[i] < 0.f || delta[i] >= 1e6f)
+            return false;
+    }
+    return true;
+}
+
+template <class ReaderT>
+inline bool read_spice_taken_delta_tail(ReaderT& r, size_t city_count, bool& out_has_delta,
+                                        std::vector<float>& out_delta)
+{
+    out_has_delta = false;
+    out_delta.clear();
+    if (r.left() == 0)
+        return true;
+    uint8_t tag = r.u8();
+    if (!r.ok())
+        return false;
+    if (tag != kSpiceDeltaTag)
+        return true; // unknown future extension tag: keep legacy prefix without delta
+    if (r.left() < city_count * 4u)
+        return false; // truncated 0xD1 delta extension: reject instead of falling back to stale absolute values
+    out_delta.reserve(city_count);
+    for (size_t i = 0; i < city_count; i++)
+        out_delta.push_back(r.f32());
+    if (!r.ok() || !spice_taken_delta_vector_valid(true, out_delta.empty() ? nullptr : out_delta.data(),
+                                                   out_delta.size(), city_count)) {
+        out_delta.clear();
+        return false;
+    }
+    out_has_delta = true;
+    return true;
+}
+
+inline float apply_spice_taken_cities(float* const* cities, size_t city_count, const float* left, size_t left_count,
+                                      bool has_delta, const float* delta, size_t delta_count, bool delta_fix,
+                                      float eps)
+{
+    if (!cities || !left || city_count == 0 || city_count != left_count)
+        return 0.f;
+    const bool use_delta = delta_fix && spice_taken_delta_vector_valid(has_delta, delta, delta_count, city_count);
+    float took = 0.f;
+    if (use_delta) {
+        for (size_t i = 0; i < city_count; i++) {
+            float cur = std::isfinite(*cities[i]) ? *cities[i] : 0.f;
+            if (delta[i] > eps) {
+                float nxt = std::max(0.f, cur - delta[i]);
+                took += cur - nxt;
+                *cities[i] = nxt;
+            }
+        }
+        return took;
+    }
+    for (size_t i = 0; i < city_count; i++) {
+        float cur = std::isfinite(*cities[i]) ? *cities[i] : 0.f;
+        if (std::isfinite(left[i]) && left[i] >= 0.f && left[i] < cur - eps) {
+            took += cur - left[i];
+            *cities[i] = left[i]; // genuine legacy untagged peer fallback
+        }
+    }
+    return took;
+}
+
+// ---------------- BUG-2143: Reference-based paced city layout replay queue ----------------
+// Queues planet references (peer, owner, planet, world_epoch, session_gen, shared) instead of
+// freezing city blobs at enqueue time. At send time, validates session/epoch/peer presence, skips
+// backpressured peers (> kBackpressureLimit) without stalling other peers, and resolves one current
+// authoritative layout per planet.
+struct PacedCityReplayQueue {
+    static constexpr size_t kMaxEntries = 128;
+    static constexpr size_t kMaxPerTick = 2;
+    static constexpr uint32_t kBackpressureLimit = 256u;
+
+    struct Ref {
+        uint8_t peer = 0;         // recipient peer ID
+        uint8_t owner = 0;        // 0 = host/shared, >0 = partner owner for non-shared colony
+        uint32_t planet = 0;      // PlanetID
+        uint32_t world_epoch = 0; // Space world epoch when enqueued
+        uint32_t session_gen = 0; // host session generation when enqueued
+        bool shared = false;      // true if Space Together shared colony
+    };
+
+    uint32_t session_gen = 1;
+    std::deque<Ref> q;
+
+    bool empty() const { return q.empty(); }
+    size_t size() const { return q.size(); }
+
+    void clear() { q.clear(); }
+
+    void reset_session()
+    {
+        q.clear();
+        session_gen++;
+    }
+
+    void on_peer_leave(uint8_t id)
+    {
+        for (auto it = q.begin(); it != q.end();) {
+            if (it->peer == id || (!it->shared && it->owner == id))
+                it = q.erase(it);
+            else
+                ++it;
+        }
+    }
+
+    size_t count_for_peer(uint8_t id) const
+    {
+        size_t n = 0;
+        for (const auto& r : q)
+            if (r.peer == id || (!r.shared && r.owner == id))
+                n++;
+        return n;
+    }
+
+    bool enqueue(uint8_t peer, uint8_t owner, uint32_t planet, uint32_t world_epoch, bool shared)
+    {
+        if (peer == 0 || planet == 0)
+            return false;
+        const uint8_t key_owner = shared ? 0u : owner;
+        for (auto& existing : q) {
+            if (existing.peer == peer && existing.planet == planet && existing.shared == shared &&
+                existing.owner == key_owner) {
+                existing.world_epoch = world_epoch;
+                existing.session_gen = session_gen;
+                return true;
+            }
+        }
+        if (q.size() >= kMaxEntries)
+            return false;
+        q.push_back({peer, key_owner, planet, world_epoch, session_gen, shared});
+        return true;
+    }
+
+    template <class PeerHereFn, class PendingToFn, class ResolveFn, class EmitFn>
+    size_t drain(uint32_t cur_epoch, PeerHereFn&& peer_here, PendingToFn&& pending_to, ResolveFn&& resolve_fn,
+                 EmitFn&& emit_fn, size_t max_sends = kMaxPerTick)
+    {
+        size_t sent = 0;
+        for (auto it = q.begin(); it != q.end() && sent < max_sends;) {
+            if (it->session_gen != session_gen || it->world_epoch != cur_epoch || !peer_here(it->peer) ||
+                (!it->shared && it->owner != 0 && !peer_here(it->owner))) {
+                it = q.erase(it);
+                continue;
+            }
+            if (pending_to(it->peer) > kBackpressureLimit) {
+                ++it;
+                continue;
+            }
+            Ref ref = *it;
+            it = q.erase(it);
+            uint8_t send_owner = ref.owner;
+            std::vector<uint8_t> blob;
+            if (!resolve_fn(ref, send_owner, blob) || blob.empty())
+                continue;
+            emit_fn(ref.peer, send_owner, ref.planet, blob);
+            sent++;
+        }
+        return sent;
+    }
+};
+
+// BUG-2143: Resolve the single current layout source for a queued PacedCityReplayQueue::Ref at send time.
+// - Shared Space Together planet: pending unapplied guest edit for `cur_epoch` if present, else live host
+//   colony layout when host is in Space and still owns it (never an older owner-specific partner copy).
+// - Non-shared partner colony (owner != 0): dropped if the planet has since become a shared host colony;
+//   otherwise resolves the current partner cache entry for (owner, planet).
+// - Non-shared host colony (owner == 0, e.g. Space Rivals): resolves live host colony layout.
+template <class HasHostColonyFn, class ReadHostLiveFn, class FindPendingFn, class FindPartnerFn>
+inline bool resolve_paced_city_ref(const PacedCityReplayQueue::Ref& ref, bool shared_mode, bool host_in_space,
+                                   uint32_t cur_epoch, uint32_t pending_epoch, HasHostColonyFn&& has_host_colony,
+                                   ReadHostLiveFn&& read_host_live, FindPendingFn&& find_pending,
+                                   FindPartnerFn&& find_partner, uint8_t& out_owner, std::vector<uint8_t>& out_blob)
+{
+    out_blob.clear();
+    if (ref.shared) {
+        if (!shared_mode)
+            return false;
+        const bool is_host_col = has_host_colony(ref.planet);
+        if (pending_epoch == cur_epoch && cur_epoch != 0) {
+            uint8_t pending_sender = 0;
+            if (find_pending(ref.planet, pending_sender, out_blob) && !out_blob.empty()) {
+                out_owner = 0;
+                return true;
+            }
+        }
+        if (!is_host_col || !host_in_space)
+            return false;
+        out_blob = read_host_live(ref.planet);
+        out_owner = 0;
+        return !out_blob.empty();
+    }
+    if (ref.owner == 0) {
+        if (!host_in_space || !has_host_colony(ref.planet))
+            return false;
+        out_blob = read_host_live(ref.planet);
+        out_owner = 0;
+        return !out_blob.empty();
+    }
+    if (shared_mode && has_host_colony(ref.planet))
+        return false;
+    if (!find_partner(ref.owner, ref.planet, out_blob) || out_blob.empty())
+        return false;
+    out_owner = ref.owner;
     return true;
 }
 
