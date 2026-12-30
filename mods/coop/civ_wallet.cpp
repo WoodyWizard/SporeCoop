@@ -1,5 +1,6 @@
 // Civilization: every player's own money (civ.own_money, BUG-1468; idea and rules from PR #205 by IltonBJSilva). See
 // civ_wallet.h and civ_wallet_logic.h; docs/re/civ.md#civ-own-money.
+#ifndef CIV_WALLET_STORE_ONLY
 #include "civ_internal.h"
 #include "civ_rivals.h"
 #include "civ_wallet.h"
@@ -32,6 +33,7 @@ COOP_FIX("civ.wallet_feedback", "BUG-1971", g_transfer_feedback_fix,
 static bool g_row_fix = true;
 COOP_FIX("civ.wallet_row", "BUG-1468", g_row_fix,
          "civ: with own money a guest's Civ money is its own wallet, not the host's shared total");
+#endif // CIV_WALLET_STORE_ONLY
 
 // ---- the host ----
 struct PendingRefund {
@@ -51,12 +53,18 @@ static std::map<std::string, double> g_kept;         // by store key: a wallet o
 static std::map<std::string, std::string> g_kept_name;
 static uint32_t g_seq;                               // the host's operations
 static uint32_t g_store_serial;
+static std::string g_store_world;                    // BUG-2134: full normalized "<slot>/<planet>" bound to g_kept
+static uint32_t g_bound_epoch;                       // Civ stage_epoch bound to g_store_world
+static uint32_t g_provisional_epoch;                 // Civ stage_epoch of unbound provisional wallets before first bind
+#ifndef CIV_WALLET_STORE_ONLY
 static bool g_paying_as;                             // PayAs runs
 CALL_GUARD("civ_wallet.paying_as", g_paying_as);     // BUG-1047: clear on Win32 SEH unwind
 static std::vector<size_t> g_pay_swap_marks;         // game::swap_open marks for active PayAs scopes
+#endif
 static uint32_t g_host_epoch;                        // game::stage_epoch(kCiv) of the host's wallets
 static bool g_merge_due;                             // the store has wallets and the setting is off: back to the host
 static bool g_end_due;                               // Space: the store's wallets end
+#ifndef CIV_WALLET_STORE_ONLY
 // ---- the guest ----
 static civwallet::GuestWallet g_guest; // BUG-2120: serialized guest wallet apply state machine
 static double g_last_report = -1e9, g_last_ask = -1e9;
@@ -127,13 +135,28 @@ static void send(uint8_t to, uint8_t kind, uint32_t seq, double v)
     C.sess->send_reliable_to(to, net::MSG_CIV_WALLET, w);
 }
 
+#endif // CIV_WALLET_STORE_ONLY
 static void keep(const Guest& g)
 {
     if (g.have && !g.key.empty()) {
         g_kept[g.key] = g.led.value();
         g_kept_name[g.key] = g.name;
+        if (!store::world() && g_store_serial == 0 && g_store_world.empty()) {
+            const uint32_t cur_epoch = game::stage_epoch(modes::kCiv);
+            if (cur_epoch != 0)
+                g_provisional_epoch = cur_epoch;
+        }
     }
 }
+static void clear_live_guests()
+{
+    for (auto& [p, g] : g_guests) {
+        g.have = false;
+        g.verified_spend_pool = 0.0;
+        g.pending_refunds.clear();
+    }
+}
+#ifndef CIV_WALLET_STORE_ONLY
 
 // host: an operation on guest `p`'s wallet (+ credit, - charge)
 static void host_op(uint8_t p, double amount)
@@ -493,22 +516,50 @@ PayAs::~PayAs()
     }
 }
 
+#endif // CIV_WALLET_STORE_ONLY
 // ---- the store (record civ.wallet v1: i32 money; docs/01-architecture.md#arch-player-store) ----
-// host: the wallets of the world that opened, read once per store; with the setting off they go back to the host
+// host: bind wallet state to the full resolved slot and store generation; distinguish first binding and
+// same-slot live reopening from a slot switch or reload so balances never cross slots (BUG-1724, BUG-2134).
 static void host_store_tick()
 {
     pstore::Store* w = store::world();
-    if (!w || store::serial() == g_store_serial)
+    const uint32_t ser = store::serial();
+    if (!w || !ser)
         return;
-    // BUG-1724: store switched worlds (World A -> World B). Flush World A's active guest wallets into World A's
-    // g_kept is no longer valid after switching g_store_serial; clear guest `have` flags and align g_host_epoch
-    // so World A balances are never written into World B's persisted wallet store.
-    if (g_store_serial != 0) {
-        for (auto& [p, g] : g_guests)
-            g.have = false;
-        g_host_epoch = game::stage_epoch(modes::kCiv);
+    const std::string cur_world = store::world_name();
+    if (cur_world.empty())
+        return;
+    if (ser == g_store_serial && cur_world == g_store_world)
+        return;
+    const uint32_t cur_epoch = game::stage_epoch(modes::kCiv);
+    const bool first_bind = (g_store_serial == 0 && g_store_world.empty());
+    const bool same_slot = (!g_store_world.empty() && cur_world == g_store_world);
+    const bool same_epoch = (cur_epoch != 0 && cur_epoch == g_bound_epoch);
+    const bool keep_first_provisional = first_bind && cur_epoch != 0 && g_provisional_epoch == cur_epoch;
+    const bool keep_same_slot_live = same_slot && same_epoch;
+
+    std::map<std::string, double> preserved;
+    std::map<std::string, std::string> preserved_name;
+    if (keep_first_provisional || keep_same_slot_live) {
+        for (const auto& [p, g] : g_guests)
+            if (g.have && !g.key.empty()) {
+                preserved[g.key] = g.led.value();
+                preserved_name[g.key] = g.name;
+            }
+        for (const auto& [k, v] : g_kept)
+            if (!preserved.count(k)) {
+                preserved[k] = v;
+                preserved_name[k] = g_kept_name[k];
+            }
+    } else {
+        clear_live_guests();
     }
-    g_store_serial = store::serial();
+
+    g_store_serial = ser;
+    g_store_world = cur_world;
+    g_bound_epoch = cur_epoch;
+    g_host_epoch = cur_epoch;
+    g_provisional_epoch = 0;
     g_kept.clear();
     g_kept_name.clear();
     for (auto& k : w->keys_with(pstore::kRecCivWallet))
@@ -520,9 +571,17 @@ static void host_store_tick()
                 g_kept_name[k] = w->name_of(k);
             }
         }
+    if (keep_first_provisional || keep_same_slot_live) {
+        for (const auto& [k, v] : preserved) {
+            g_kept[k] = v;
+            if (!preserved_name[k].empty() || g_kept_name[k].empty())
+                g_kept_name[k] = preserved_name[k];
+        }
+    }
     g_merge_due = g_end_due = false;
 }
 
+#ifndef CIV_WALLET_STORE_ONLY
 // host / alone: the kept wallets of a world played with the setting off go back to the host's money once (sum before =
 // sum after), and in Space they end (the Civ money is over: docs/re/civ.md#civ-own-money); the records are erased
 static void host_store_settle()
@@ -567,11 +626,16 @@ static void host_store_settle()
     g_guests.clear();
     g_merge_due = g_end_due = false;
 }
+#endif // CIV_WALLET_STORE_ONLY
 
 static void disk_save(pstore::Store& s, int64_t now)
 {
     if (!setting())
         return; // nothing is kept with the setting off (the records went back to the host)
+    // BUG-2134: hold collection unless wallet state is bound to this exact open store and slot.
+    if (&s != store::world() || !g_store_serial || g_store_serial != store::serial() ||
+        g_store_world.empty() || g_store_world != s.world)
+        return;
     for (auto& [p, g] : g_guests) // the present guests' newest value
         keep(g);
     for (auto& [k, v] : g_kept)
@@ -581,7 +645,8 @@ static void disk_save(pstore::Store& s, int64_t now)
             s.put(k, g_kept_name[k], pstore::kRecCivWallet, civwallet::kRecVer, o.d, now);
         }
 }
-static bool g_store_reg = store::add({pstore::kRecCivWallet, disk_save, [](const std::string& from, const std::string& to) {
+static bool g_store_reg = store::add({pstore::kRecCivWallet, disk_save,
+                                      [](const std::string& from, const std::string& to) {
                                           auto res = civwallet::adopt_kept(g_kept, g_kept_name, from, to);
                                           if (!res.moved)
                                               return;
@@ -608,7 +673,9 @@ static bool g_store_reg = store::add({pstore::kRecCivWallet, disk_save, [](const
                                                          "civ wallet: adopted stored wallet %.0f applied to active player %u (seq %u)",
                                                          res.value, p, seq);
                                           }
-                                      }});
+                                      },
+                                      host_store_tick}); // BUG-2134: rebind wallets when a save opens a store before tick()
+#ifndef CIV_WALLET_STORE_ONLY
 
 static void host_ask(uint8_t from)
 {
@@ -618,6 +685,7 @@ static void host_ask(uint8_t from)
         g_n.asks_early++; // the guest asks again every few seconds until the host plays its Civ world
         return;
     }
+    host_store_tick();
     if (!civwallet::host_gives(setting(), peer_reads(from) && self_reads(), own_world::peer_elsewhere(from))) {
         g_n.asks_refused++;
         return;
@@ -889,3 +957,4 @@ int command(void*, int argc, const char* const* argv, SkOut* out)
 }
 
 } // namespace civ_wallet
+#endif // CIV_WALLET_STORE_ONLY

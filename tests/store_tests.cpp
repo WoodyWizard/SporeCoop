@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "autosave.h"
+#include "civ_wallet_logic.h"
 #include "net/session.h"
 #include "owner_claims.h"
 #include "player_store.h"
@@ -2372,6 +2373,278 @@ static void test_command_slot_mismatch_bug2150()
     g_test_in_scenario = false;
 }
 
+// Exercise the actual civ_wallet store callbacks (host_store_tick, disk_save, Feature registration) with StoreHost.
+namespace civ_wallet_store_harness {
+static constexpr int M = 0, SK_INFO = 0;
+static constexpr uint8_t K_SET = 2;
+static bool g_setting_on = true;
+static bool g_is_host = true;
+static uint32_t g_civ_epoch = 3;
+static bool setting() { return g_setting_on; }
+static bool host() { return g_is_host; }
+static void send(uint8_t, uint8_t, uint32_t, double) {}
+struct FakeSession {
+    std::string name_of(uint8_t) const { return "Test"; }
+    void log(int, int, const char*, ...) {}
+};
+static FakeSession g_dummy;
+static FakeSession* H = &g_dummy;
+struct {
+    FakeSession* sess = &g_dummy;
+} C;
+static struct {
+    uint32_t sets = 0;
+} g_n;
+namespace modes {
+static constexpr int kCiv = 1;
+}
+namespace game {
+static uint32_t stage_epoch(int) { return g_civ_epoch; }
+}
+namespace store {
+struct Feature {
+    const char* name = "";
+    void (*save)(pstore::Store&, int64_t) = nullptr;
+    void (*adopt)(const std::string&, const std::string&) = nullptr;
+    void (*opened)() = nullptr;
+};
+static pstore::StoreHost g_host;
+static bool g_save_opened_fix = true;
+static std::vector<Feature>& features()
+{
+    static std::vector<Feature> v;
+    return v;
+}
+static bool add(Feature f)
+{
+    features().push_back(f);
+    return true;
+}
+static pstore::Store* world() { return g_host.open ? &g_host.cur : nullptr; }
+static uint32_t serial() { return g_host.serial; }
+static std::string world_name() { return g_host.open ? g_host.cur.world : ""; }
+static std::string key_of(uint8_t) { return pstore::stable_key(123, "player"); }
+static void opened_by_save()
+{
+    if (!g_save_opened_fix || !g_host.open)
+        return;
+    for (auto& f : features())
+        if (f.opened)
+            f.opened();
+}
+static void collect()
+{
+    for (auto& f : features())
+        if (f.save)
+            f.save(g_host.cur, 1000);
+}
+} // namespace store
+namespace civ_wallet {
+#define CIV_WALLET_STORE_ONLY
+#include "civ_wallet.cpp"
+#undef CIV_WALLET_STORE_ONLY
+} // namespace civ_wallet
+} // namespace civ_wallet_store_harness
+
+// BUG-2134: Civ wallet records must never cross slots when a save opens slot B before the wallet tick.
+static void test_civ_wallet_save_slot_switch_bug2134()
+{
+    printf("civ wallet save-driven slot switch (BUG-2134)\n");
+    using namespace civ_wallet_store_harness;
+    using namespace civ_wallet_store_harness::civ_wallet;
+    namespace st = civ_wallet_store_harness::store;
+
+    const std::string slot_a = "game1/test.spo";
+    const std::string slot_b = "game2/test.spo"; // Identical planet name, different slot.
+    const std::string fresh = "game3/fresh.spo";
+    const std::string key = st::key_of(1);
+    std::map<std::string, std::string> disk;
+
+    auto seed = [&](const std::string& w, int money) {
+        pstore::Store s;
+        s.reset(w);
+        pstore::Out o;
+        o.i32(money);
+        CHECK(s.put(key, "Test", pstore::kRecCivWallet, civwallet::kRecVer, o.d, 1000));
+        CHECK(s.encode_checked(disk[w]));
+    };
+    auto read_money = [&](const std::string& w, int& out) -> bool {
+        auto it = disk.find(w);
+        if (it == disk.end())
+            return false;
+        pstore::Store s;
+        if (s.parse(it->second, w) != Parsed::Ok)
+            return false;
+        const pstore::Record* r = s.get(key, pstore::kRecCivWallet);
+        if (!r || !civwallet::stored_ok(r->ver, r->data.size()))
+            return false;
+        pstore::In in(r->data);
+        out = in.i32();
+        return true;
+    };
+    auto rd = [&](const std::string& w, std::string& out) {
+        auto it = disk.find(w);
+        if (it == disk.end())
+            return pstore::Got::Missing;
+        out = it->second;
+        return pstore::Got::Text;
+    };
+    auto noop = [](auto&&...) {};
+    auto tick_slot = [&](const std::string& w) {
+        st::g_host.tick(w, "test.spo", false, false, 10.0, true, rd, noop, noop, noop, noop);
+        host_store_tick();
+    };
+    auto save_slot = [&](const std::string& w) {
+        auto& h = st::g_host;
+        bool ok = h.after_save(
+            w, "test.spo", false, false, 10.2, true, rd, noop, noop, noop, noop, st::opened_by_save, st::collect,
+            [&]() {
+                std::string text;
+                if (h.prepare_write(false, disk.count(h.cur.world) != 0, 1000, text) !=
+                    pstore::StoreHost::WritePrep::Ready)
+                    return false;
+                return h.write_sync(text, [&](const std::string& dst, const std::string& data) {
+                    disk[dst] = data;
+                    return true;
+                });
+            });
+        CHECK(ok);
+    };
+    auto reset_case = [&]() {
+        disk.clear();
+        st::g_host = {};
+        st::g_save_opened_fix = true;
+        g_setting_on = true;
+        g_is_host = true;
+        g_civ_epoch = 3;
+        g_store_serial = 0;
+        g_store_world.clear();
+        g_bound_epoch = 0;
+        g_provisional_epoch = 0;
+        g_host_epoch = 0;
+        g_guests.clear();
+        g_kept.clear();
+        g_kept_name.clear();
+    };
+
+    // 1 & 2: Save opens B before wallet tick (both without and with active guest ledger 33300 in A),
+    //        plus adjacent controls with B wallet tick before save.
+    for (bool tick_b_first : {false, true}) {
+        for (bool live_guest : {false, true}) {
+            reset_case();
+            seed(slot_a, 11100);
+            seed(slot_b, 22200);
+            tick_slot(slot_a);
+            CHECK(g_kept.count(key) == 1 && g_kept.at(key) == 11100.0);
+            if (live_guest) {
+                Guest& g = g_guests[1];
+                g.key = key;
+                g.name = "Test";
+                g.have = true;
+                g.led.set(1, 33300.0);
+            }
+            if (tick_b_first)
+                tick_slot(slot_b);
+            save_slot(slot_b);
+            tick_slot(slot_b);
+            int val_a = 0, val_b = 0;
+            CHECK(read_money(slot_a, val_a) && val_a == 11100);
+            CHECK(read_money(slot_b, val_b) && val_b == 22200);
+            CHECK(g_kept.count(key) == 1 && g_kept.at(key) == 22200.0);
+            if (live_guest)
+                CHECK(!g_guests[1].have);
+            // Reopen A and B independently to confirm full separation.
+            tick_slot(slot_a);
+            CHECK(g_kept.at(key) == 11100.0);
+            tick_slot(slot_b);
+            CHECK(g_kept.at(key) == 22200.0);
+        }
+    }
+
+    // 3: Even if save_opened callback is disabled, disk_save must hold collection when bound slot/serial mismatches!
+    {
+        reset_case();
+        seed(slot_a, 11100);
+        seed(slot_b, 22200);
+        tick_slot(slot_a);
+        Guest& g = g_guests[1];
+        g.key = key;
+        g.name = "Test";
+        g.have = true;
+        g.led.set(1, 33300.0);
+        st::g_save_opened_fix = false;
+        save_slot(slot_b);
+        int val_a = 0, val_b = 0;
+        CHECK(read_money(slot_a, val_a) && val_a == 11100);
+        CHECK(read_money(slot_b, val_b) && val_b == 22200);
+    }
+
+    // 4: First binding of a brand-new unsaved Civ campaign preserves provisional guest wallet (both active and left,
+    //    via either first save or first tick), while an epoch change discards stale provisional wallets before binding B.
+    for (bool via_tick : {false, true}) {
+        for (bool guest_left : {false, true}) {
+            reset_case();
+            Guest& g = g_guests[1];
+            g.key = key;
+            g.name = "Test";
+            g.have = true;
+            g.led.set(1, 5000.0);
+            keep(g);
+            if (guest_left)
+                g_guests.erase(1);
+            if (via_tick)
+                tick_slot(fresh);
+            save_slot(fresh);
+            int val_f = 0;
+            CHECK(read_money(fresh, val_f) && val_f == 5000);
+            CHECK(g_kept.count(key) == 1 && g_kept.at(key) == 5000.0);
+        }
+    }
+    {
+        reset_case();
+        seed(slot_b, 22200);
+        Guest& g = g_guests[1];
+        g.key = key;
+        g.name = "Test";
+        g.have = true;
+        g.led.set(1, 5000.0);
+        keep(g);
+        g_civ_epoch = 4; // Quit unsaved campaign to another Civ epoch before binding slot B.
+        save_slot(slot_b);
+        int val_b = 0;
+        CHECK(read_money(slot_b, val_b) && val_b == 22200);
+        CHECK(!g_guests[1].have && g_kept.at(key) == 22200.0);
+    }
+
+    // 5: Same-slot reopening in the same Civ epoch (coop.store hold) preserves live balance 15000;
+    //    reopening after a Civ epoch change (LoadGame) discards unsaved 15000 and restores disk 11100.
+    {
+        reset_case();
+        seed(slot_a, 11100);
+        tick_slot(slot_a);
+        Guest& g = g_guests[1];
+        g.key = key;
+        g.name = "Test";
+        g.have = true;
+        g.led.set(1, 15000.0);
+        keep(g);
+        st::g_host.set_hold(true);
+        save_slot(slot_a);
+        int val_a = 0;
+        CHECK(read_money(slot_a, val_a) && val_a == 15000);
+        CHECK(g_guests[1].have);
+
+        // Now modify live unsaved balance to 19000, advance Civ epoch (LoadGame), and reopen slot A -> restores 15000!
+        g_guests[1].led.set(2, 19000.0);
+        keep(g_guests[1]);
+        g_civ_epoch = 4;
+        st::g_host.set_hold(true);
+        save_slot(slot_a);
+        CHECK(read_money(slot_a, val_a) && val_a == 15000);
+        CHECK(!g_guests[1].have && g_kept.at(key) == 15000.0);
+    }
+}
+
 int main()
 {
     test_unreadable();
@@ -2397,6 +2670,7 @@ int main()
     test_settings_read_failure_bug2153();
     test_rejoin_first_session_recovery_bug2135();
     test_command_slot_mismatch_bug2150();
+    test_civ_wallet_save_slot_switch_bug2134();
     printf(g_fail ? "store_tests: %d FAILED\n" : "store_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }
