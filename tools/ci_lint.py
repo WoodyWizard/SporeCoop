@@ -10,7 +10,9 @@
 * tools/toolchain.env pins the llvm-mingw version and its tarball's SHA-256, the CI Python and Pillow;
 * the workflow checks the tarball with `sha256sum -c` against LLVM_MINGW_SHA256, installs Pillow
   as `pillow==${PILLOW_VERSION}`, pins every other `pip install` package with `==` (or `-r` with
-  `--require-hashes`), and does not pin a second toolchain version of its own.
+  `--require-hashes`), and does not pin a second toolchain version of its own;
+* active release markers in README.md match COOP_VERSION in mods/coop/coop.cpp and the latest
+  release section in CHANGELOG.md (BUG-2138), leaving historical release highlights untouched.
 Exit 1 with one line per problem."""
 import glob
 import os
@@ -130,6 +132,47 @@ def lint_workflow(path):
     return out
 
 
+COOP_VERSION_RE = re.compile(r'^#define\s+COOP_VERSION\s+"([^"]+)"', re.M)
+CHANGELOG_VER_RE = re.compile(r'^##\s+\[(\d+(?:\.\d+)+)\]', re.M)
+README_MARKERS = (
+    ('current release marker', re.compile(r'\*\*Current release:\s*`v?([^`]+)`\*\*')),
+    ('update instruction marker', re.compile(r'updated to the latest\s+\*\*`v?([^`]+)`\*\*\s+release')),
+    ('What\'s new heading', re.compile(r'^##\s+What\'s new in\s+v?(\d+(?:\.\d+)+)\b', re.M)),
+)
+
+
+def lint_release_version_markers(root=ROOT):
+    """BUG-2138: keep active README release markers aligned with COOP_VERSION and CHANGELOG.md
+    without flagging historical release highlights."""
+    out = []
+    coop_path = os.path.join(root, 'mods', 'coop', 'coop.cpp')
+    changelog_path = os.path.join(root, 'CHANGELOG.md')
+    readme_path = os.path.join(root, 'README.md')
+    if not (os.path.isfile(coop_path) and os.path.isfile(changelog_path) and os.path.isfile(readme_path)):
+        return out
+    coop_text = open(coop_path, encoding='utf-8').read()
+    m_coop = COOP_VERSION_RE.search(coop_text)
+    if not m_coop:
+        return ['mods/coop/coop.cpp: missing #define COOP_VERSION "..."']
+    coop_ver = m_coop.group(1).strip()
+
+    changelog_text = open(changelog_path, encoding='utf-8').read()
+    m_cl = CHANGELOG_VER_RE.search(changelog_text)
+    if not m_cl:
+        out.append('CHANGELOG.md: missing release section heading "## [X.Y.Z]"')
+    elif m_cl.group(1) != coop_ver:
+        out.append(f'CHANGELOG.md: latest release [{m_cl.group(1)}] does not match COOP_VERSION {coop_ver}')
+
+    readme_text = open(readme_path, encoding='utf-8').read()
+    for label, rx in README_MARKERS:
+        m = rx.search(readme_text)
+        if not m:
+            out.append(f'README.md: missing {label}')
+        elif m.group(1).strip() != coop_ver:
+            out.append(f'README.md: {label} names {m.group(1).strip()!r}, expected {coop_ver!r} (COOP_VERSION)')
+    return out
+
+
 def self_test():
     bad = 0
     with tempfile.TemporaryDirectory(prefix='ci_lint_') as d:
@@ -157,6 +200,50 @@ def self_test():
             if not any(want in x for x in b):
                 print(f'ci_lint --self-test FAIL: missed {want!r} in {b}')
                 bad += 1
+        # BUG-2138: release version marker checks (positive control + single-marker mutations)
+        rel_root = os.path.join(d, 'repo')
+        os.makedirs(os.path.join(rel_root, 'mods', 'coop'))
+        open(os.path.join(rel_root, 'mods', 'coop', 'coop.cpp'), 'w', encoding='utf-8').write(
+            '#define COOP_VERSION "0.8.15"\n'
+        )
+        open(os.path.join(rel_root, 'CHANGELOG.md'), 'w', encoding='utf-8').write(
+            '# Changelog\n\n## [Unreleased]\n\n## [0.8.15] - 2026-12-28\n\n## [0.8.14] - 2026-12-26\n'
+        )
+        good_readme = (
+            '## What\'s new in 0.8.15\n\n'
+            '- Historical highlights (`0.8.14`) remain untouched.\n\n'
+            'Make sure every player is updated to the latest **`v0.8.15`** release (press **F9 -> Update**).\n\n'
+            '**Current release: `v0.8.15`** ([latest release](https://example.invalid))\n'
+        )
+        readme_p = os.path.join(rel_root, 'README.md')
+        open(readme_p, 'w', encoding='utf-8').write(good_readme)
+        rv_ok = lint_release_version_markers(rel_root)
+        if rv_ok:
+            print(f'ci_lint --self-test FAIL: aligned README flagged: {rv_ok}')
+            bad += 1
+        for desc, old, new, expect in (
+            ('current release marker', '**Current release: `v0.8.15`**', '**Current release: `v0.8.14`**',
+             'current release marker'),
+            ('update instruction marker', 'latest **`v0.8.15`** release', 'latest **`v0.8.14`** release',
+             'update instruction marker'),
+            ('What\'s new heading', '## What\'s new in 0.8.15', '## What\'s new in 0.8.14',
+             'What\'s new heading'),
+            ('missing current release marker', '**Current release: `v0.8.15`**', 'Current build info',
+             'missing current release marker'),
+        ):
+            open(readme_p, 'w', encoding='utf-8').write(good_readme.replace(old, new, 1))
+            rv_bad = lint_release_version_markers(rel_root)
+            if not any(expect in x for x in rv_bad):
+                print(f'ci_lint --self-test FAIL: mutation {desc!r} missed ({rv_bad})')
+                bad += 1
+        open(readme_p, 'w', encoding='utf-8').write(good_readme)
+        open(os.path.join(rel_root, 'CHANGELOG.md'), 'w', encoding='utf-8').write(
+            '# Changelog\n\n## [0.8.14] - 2026-12-26\n'
+        )
+        rv_cl = lint_release_version_markers(rel_root)
+        if not any('CHANGELOG.md' in x for x in rv_cl):
+            print(f'ci_lint --self-test FAIL: stale CHANGELOG missed ({rv_cl})')
+            bad += 1
     print(f'ci_lint --self-test: {bad} problem(s)')
     return 1 if bad else 0
 
@@ -177,6 +264,8 @@ def main(argv):
             problems.append(f'{os.path.relpath(env_path, ROOT)}: {k} missing or malformed (want {rx}): {env.get(k)!r}')
     for p in flows:
         problems += lint_workflow(p)
+    if not argv:
+        problems += lint_release_version_markers(ROOT)
     for p in problems:
         print('ci_lint: ' + p)
     print(f'ci_lint: {len(flows)} workflow(s), {len(problems)} problem(s)')

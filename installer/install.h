@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "../updater/winupdate.h"
+#include "setup_logic.h"
 
 namespace inst {
 
@@ -16,6 +17,11 @@ struct Options {
     std::string api = upd::kLatestUrl;
     std::string version;        // /version: specific version to install (BUG-1545; empty = newest)
     bool downgrade = false;     // /downgrade or the player said yes: a version older than the installed one is fine
+    // BUG-2183: immutable downgrade confirmation constraints (populated only on confirmed retry)
+    std::string expected_version;
+    std::string expected_installed;
+    bool has_pinned_release = false;
+    upd::Release pinned_release;
 };
 
 // BUG-1125 / BUG-1766: the GOG 2016 build is no longer supported (enforced in both GUI and /S)
@@ -53,9 +59,11 @@ std::wstring pick_game(const std::vector<std::wstring>& candidates);
 // what the player can do when GitHub does not answer (BUG-0392)
 extern const char* const kManualInstall;
 
-// the pack the setup would use offline: opt.pack, else the newest SporeCoop-*.pack in opt.pack_dir
-// (BUG-0094: it was the first one the file system listed)
+// the pack the setup would use offline: opt.pack, else the matching header-verified SporeCoop-*.pack
+// when opt.version is set (BUG-2179), else the newest SporeCoop-*.pack in opt.pack_dir (BUG-0094)
 std::wstring local_pack(const Options& opt);
+// BUG-2179 / BUG-2180: all header-verified SporeCoop-*.pack versions in pack_dir, newest first
+std::vector<std::string> local_pack_versions(const std::wstring& pack_dir);
 
 enum class Result { Ok, Failed, Older };
 // Older: the pack is older than the installed version and !opt.downgrade (nothing changed);
@@ -63,7 +71,7 @@ enum class Result { Ok, Failed, Older };
 // none yet, do_install asks GitHub itself into its own copy and stores it there (BUG-0077).
 Result do_install(const std::wstring& root, const Options& opt, upd::ReleaseBox& rel, std::string& msg,
                   const upd::Progress& progress = {}, std::string* older_version = nullptr,
-                  std::string* installed = nullptr);
+                  std::string* installed = nullptr, ResolvedTarget* resolved = nullptr);
 // BUG-0851: refuses a folder that is not a game and a folder whose update lock another update holds or
 // that still has an in-game update waiting (nothing changed); puts the game's steam_api.dll back from
 // steam_api_orig.dll when the current one is the loader or missing (refuses when the backup is
@@ -87,7 +95,7 @@ extern bool g_uninstall_fix; // not a lab switch: setup only
 // tests: false = the installer before BUG-1545 (no version selection: always latest / local pack; setup `/oldverpick`, win_tests --old-verpick)
 extern bool g_version_pick_fix; // not a lab switch: setup only
 
-// newest non-prerelease in `list`, or list[0] when all are prereleases (nullptr if empty)
+// BUG-2184: newest verified non-prerelease in `list`, or nullptr when no verified stable release is known
 const upd::Release* default_release(const std::vector<upd::Release>& list);
 
 } // namespace inst

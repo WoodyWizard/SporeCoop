@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "../installer/install.h"
+#include "../installer/setup_logic.h"
 #include "../mods/coop/slotfs.h"
 #include "../sporekit/inifile.h"
 #include "../updater/pending.h"
@@ -1620,6 +1621,7 @@ struct FakeRel {
 struct FakeGithub {
     int api_status = 403;          // the API's answer (200: a JSON release)
     int web_status = 302;          // the release page: 302 to the tag, else this status
+    int atom_status = 0;           // 0 = follow web_status (200 when 302), else explicit HTTP status for releases.atom
     bool relative = false;         // the redirect's Location without the origin
     std::string tag = "v0.12.0";
     std::vector<uint8_t> pack;     // served as SporeCoop-<tag without v>.pack
@@ -1673,21 +1675,26 @@ static void gh_answer(SOCKET c)
     }
     if (path == "/repos" + repo + "/latest") {
         g_gh.api_hits++;
-        if (g_gh.api_status == 200) {
+        if (g_gh.api_status == 200 && !g_gh.tag.empty()) {
             status = "200 OK";
             std::string dl = base + repo + "/download/" + g_gh.tag + "/";
             body = "{\"tag_name\":\"" + g_gh.tag + "\",\"html_url\":\"" + base + repo + "/tag/" + g_gh.tag +
                    "\",\"assets\":[{\"browser_download_url\":\"" + dl + "SporeCoop-" + ver +
                    ".pack\"},{\"browser_download_url\":\"" + dl + "SHA256SUMS.txt\"}]}";
+        } else if (g_gh.api_status == 200) {
+            status = "404 Not Found";
+            body = "{\"message\":\"Not Found\"}";
         } else {
             status = std::to_string(g_gh.api_status) + (g_gh.api_status == 429 ? " Too Many Requests" : " Forbidden");
             body = "{\"message\":\"API rate limit exceeded for 127.0.0.1.\"}";
         }
     } else if (path == repo + "/latest") {
         g_gh.web_hits++;
-        if (g_gh.web_status == 302) {
+        if (g_gh.web_status == 302 && !g_gh.tag.empty()) {
             status = "302 Found";
             extra = "Location: " + (g_gh.relative ? std::string() : base) + repo + "/tag/" + g_gh.tag + "\r\n";
+        } else if (g_gh.web_status == 302) {
+            status = "404 Not Found";
         } else
             status = std::to_string(g_gh.web_status) + " Refused";
     } else if (path == repo + "/tag/" + g_gh.tag) {
@@ -1716,7 +1723,8 @@ static void gh_answer(SOCKET c)
         }
     } else if (!g_gh.list.empty() && path == repo + ".atom") {
         g_gh.atom_hits++;
-        if (g_gh.web_status == 302) {
+        int astat = g_gh.atom_status ? g_gh.atom_status : (g_gh.web_status == 302 ? 200 : g_gh.web_status);
+        if (astat == 200) {
             status = "200 OK";
             body = "<?xml version=\"1.0\"?><feed>";
             for (const auto& r : g_gh.list)
@@ -1724,7 +1732,7 @@ static void gh_answer(SOCKET c)
                     body += "<entry><link rel=\"alternate\" href=\"" + base + repo + "/tag/" + r.tag + "\"/></entry>";
             body += "</feed>";
         } else
-            status = std::to_string(g_gh.web_status) + " Refused";
+            status = std::to_string(astat) + " Refused";
     } else if (path == repo + "/download/" + g_gh.tag + "/SHA256SUMS.txt") {
         g_gh.asset_hits++;
         status = "200 OK";
@@ -1805,6 +1813,7 @@ static void gh_release(const std::string& version, const std::string& pack_versi
                 std::string(64, 'c') + "  SporeCoopSetup.exe\n";
     g_gh.api_status = 403;
     g_gh.web_status = 302;
+    g_gh.atom_status = 0;
     g_gh.relative = false;
     g_gh.api_hits = g_gh.web_hits = g_gh.asset_hits = g_gh.tag_hits = g_gh.list_hits = g_gh.atom_hits = 0;
     g_gh.list.clear();
@@ -2053,6 +2062,9 @@ static void gh_set_list(const std::vector<RelSpec>& specs, int api_status = 200)
         r.sums = h + "  SporeCoop-" + sp.ver + ".pack\n";
         g_gh.list.push_back(std::move(r));
     }
+    g_gh.tag.clear();
+    g_gh.pack.clear();
+    g_gh.sums.clear();
     for (const auto& r : g_gh.list)
         if (!r.draft && !r.prerelease) {
             g_gh.tag = r.tag;
@@ -2062,6 +2074,7 @@ static void gh_set_list(const std::vector<RelSpec>& specs, int api_status = 200)
         }
     g_gh.api_status = api_status;
     g_gh.web_status = 302;
+    g_gh.atom_status = 0;
     g_gh.api_hits = g_gh.web_hits = g_gh.asset_hits = g_gh.tag_hits = g_gh.list_hits = g_gh.atom_hits = 0;
     g_gh.fail_path.clear();
     g_gh.fail_left = g_gh.fail_hits = 0;
@@ -2174,6 +2187,440 @@ static void test_version_picker()
             TerminateProcess(pi2.hProcess, 1);
         CloseHandle(pi2.hProcess);
         CloseHandle(pi2.hThread);
+    }
+}
+
+// BUG-2184: Atom feed without a verified /releases/latest redirect must not silently promote a preview
+static void test_atom_unverified_default()
+{
+    printf("updater: unverified Atom feed never promotes a preview as default (BUG-2184)\n");
+    if (g_gh_port == 0 && !gh_start()) {
+        printf("  FAIL no local server\n");
+        g_fail++;
+        return;
+    }
+    std::vector<upd::Release> list;
+    std::string err;
+
+    // 1. Control: API 403, Atom 200 (0.9.0-rc1 then 0.8.15), /releases/latest 302 -> 0.8.15
+    gh_set_list({{"0.9.0-rc1", true, false}, {"0.8.15", false, false}}, 403);
+    CHECK(upd::list_releases(gh_api(), list, err) && list.size() == 2);
+    CHECK(list[0].version == "0.9.0-rc1" && list[0].prerelease && !list[0].unverified_stable);
+    CHECK(list[1].version == "0.8.15" && !list[1].prerelease && !list[1].unverified_stable);
+    const upd::Release* def = inst::default_release(list);
+    CHECK(def && def->version == "0.8.15");
+
+    // 2. Regression: API 403, Atom 200 (0.9.0-rc1 then 0.8.15), /releases/latest redirect FAILS (503)
+    gh_set_list({{"0.9.0-rc1", true, false}, {"0.8.15", false, false}}, 403);
+    {
+        std::lock_guard<std::mutex> l(g_gh_mu);
+        g_gh.atom_status = 200;
+        g_gh.web_status = 503;
+    }
+    CHECK(upd::list_releases(gh_api(), list, err) && list.size() == 2);
+    CHECK(list[0].version == "0.9.0-rc1" && list[0].prerelease && list[0].unverified_stable);
+    CHECK(list[1].version == "0.8.15" && !list[1].prerelease && list[1].unverified_stable);
+    CHECK(inst::default_release(list) == nullptr);
+    // Default (no /version:) install fails safely rather than silently installing 0.9.0-rc1
+    std::wstring g = fake_game(L"bug2184_unverified");
+    inst::Options o;
+    o.pack_dir = fresh_dir(L"bug2184_dl");
+    o.api = gh_api();
+    upd::ReleaseBox box;
+    std::string msg;
+    CHECK(inst::do_install(g, o, box, msg) == inst::Result::Failed);
+    CHECK(upd::installed_version(g).empty());
+    // Explicit preview selection still succeeds when the user asks for 0.9.0-rc1 directly
+    o.version = "0.9.0-rc1";
+    CHECK(inst::do_install(g, o, box, msg) == inst::Result::Ok && all_of_version(g, "0.9.0-rc1"));
+    CHECK(!box.get().ok && box.get().releases.size() == 2);
+    // Explicit stable selection (0.8.15) with downgrade also succeeds
+    o.version = "0.8.15";
+    o.downgrade = true;
+    CHECK(inst::do_install(g, o, box, msg) == inst::Result::Ok && all_of_version(g, "0.8.15"));
+
+    // 3. Unhyphenated Atom head when redirect fails: still unverified, never auto-promoted
+    gh_set_list({{"0.9.0", true, false}, {"0.8.15", false, false}}, 403);
+    {
+        std::lock_guard<std::mutex> l(g_gh_mu);
+        g_gh.atom_status = 200;
+        g_gh.web_status = 403;
+    }
+    CHECK(upd::list_releases(gh_api(), list, err) && list.size() == 2);
+    CHECK(list[0].unverified_stable && list[1].unverified_stable);
+    CHECK(inst::default_release(list) == nullptr);
+
+    // 4. API 200 with ONLY prereleases (no known stable release): default_release is nullptr, explicit preview works
+    gh_set_list({{"0.9.0-rc1", true, false}, {"0.9.0-beta1", true, false}}, 200);
+    CHECK(upd::list_releases(gh_api(), list, err) && list.size() == 2);
+    CHECK(inst::default_release(list) == nullptr);
+    std::wstring g2 = fake_game(L"bug2184_preonly");
+    inst::Options o2;
+    o2.pack_dir = fresh_dir(L"bug2184_dl2");
+    o2.api = gh_api();
+    upd::ReleaseBox box2;
+    CHECK(inst::do_install(g2, o2, box2, msg) == inst::Result::Failed);
+    CHECK(upd::installed_version(g2).empty());
+    o2.version = "0.9.0-rc1";
+    CHECK(inst::do_install(g2, o2, box2, msg) == inst::Result::Ok && all_of_version(g2, "0.9.0-rc1"));
+}
+
+// BUG-2179: explicit /version resolves against all local pack candidates with header verification before online lookup
+static void test_offline_version_pack_selection()
+{
+    printf("setup: offline /version matches local pack even when a newer pack is present (BUG-2179)\n");
+    if (g_gh_port == 0 && !gh_start()) {
+        printf("  FAIL no local server\n");
+        g_fail++;
+        return;
+    }
+    auto reset_offline_gh = [&]() {
+        gh_release("0.8.15", "0.8.15");
+        std::lock_guard<std::mutex> l(g_gh_mu);
+        g_gh.api_status = 403;
+        g_gh.web_status = 503;
+        g_gh.atom_status = 503;
+    };
+
+    // 1. Both creation orders of {0.8.13, 0.8.15}: explicit 0.8.13 installs offline with 0 HTTP requests;
+    //    omitted version still picks newest (0.8.15) offline with 0 HTTP requests
+    for (int order = 0; order < 2; order++) {
+        std::wstring dir = fresh_dir(order == 0 ? L"bug2179_a" : L"bug2179_b");
+        if (order == 0) {
+            put_bytes(dir + L"\\SporeCoop-0.8.13.pack", upd::write_pack(make_pack("0.8.13")));
+            put_bytes(dir + L"\\SporeCoop-0.8.15.pack", upd::write_pack(make_pack("0.8.15")));
+        } else {
+            put_bytes(dir + L"\\SporeCoop-0.8.15.pack", upd::write_pack(make_pack("0.8.15")));
+            put_bytes(dir + L"\\SporeCoop-0.8.13.pack", upd::write_pack(make_pack("0.8.13")));
+        }
+        reset_offline_gh();
+        std::wstring g = fake_game(order == 0 ? L"bug2179_g0" : L"bug2179_g1");
+        inst::Options o;
+        o.pack_dir = dir;
+        o.api = gh_api();
+        o.version = "0.8.13";
+        CHECK(inst::local_pack(o) == dir + L"\\SporeCoop-0.8.13.pack");
+        upd::ReleaseBox box;
+        std::string msg;
+        CHECK(inst::do_install(g, o, box, msg) == inst::Result::Ok && all_of_version(g, "0.8.13"));
+        CHECK(g_gh.api_hits == 0 && g_gh.list_hits == 0 && g_gh.atom_hits == 0 && g_gh.web_hits == 0);
+
+        // Control: omitted /version selects newest local pack (0.8.15) offline
+        o.version.clear();
+        CHECK(inst::local_pack(o) == dir + L"\\SporeCoop-0.8.15.pack");
+        CHECK(inst::do_install(g, o, box, msg) == inst::Result::Ok && all_of_version(g, "0.8.15"));
+        CHECK(g_gh.api_hits == 0 && g_gh.list_hits == 0 && g_gh.atom_hits == 0 && g_gh.web_hits == 0);
+
+        // Downgrade check preserved offline when requesting 0.8.13 over installed 0.8.15
+        o.version = "0.8.13";
+        std::string older, have;
+        CHECK(inst::do_install(g, o, box, msg, {}, &older, &have) == inst::Result::Older && older == "0.8.13" &&
+              have == "0.8.15");
+        CHECK(all_of_version(g, "0.8.15"));
+        CHECK(g_gh.api_hits == 0 && g_gh.list_hits == 0 && g_gh.atom_hits == 0 && g_gh.web_hits == 0);
+        o.downgrade = true;
+        CHECK(inst::do_install(g, o, box, msg) == inst::Result::Ok && all_of_version(g, "0.8.13"));
+        CHECK(g_gh.api_hits == 0 && g_gh.list_hits == 0 && g_gh.atom_hits == 0 && g_gh.web_hits == 0);
+    }
+
+    // 2. Explicit /pack priority preserved even when /version and newer packs exist
+    {
+        std::wstring dir = fresh_dir(L"bug2179_packprio");
+        put_bytes(dir + L"\\SporeCoop-0.8.13.pack", upd::write_pack(make_pack("0.8.13")));
+        put_bytes(dir + L"\\SporeCoop-0.8.15.pack", upd::write_pack(make_pack("0.8.15")));
+        std::wstring g = fake_game(L"bug2179_gp");
+        inst::Options o;
+        o.pack_dir = dir;
+        o.pack = dir + L"\\SporeCoop-0.8.13.pack";
+        o.version = "0.8.15";
+        o.api = "http://127.0.0.1:9/";
+        upd::ReleaseBox box;
+        std::string msg;
+        CHECK(inst::do_install(g, o, box, msg) == inst::Result::Ok && all_of_version(g, "0.8.13"));
+    }
+
+    // 3. Mismatched header, corrupt file, or missing target cannot silently substitute 0.8.15
+    for (int mode = 0; mode < 3; mode++) {
+        std::wstring dir = fresh_dir(mode == 0 ? L"bug2179_mismatch" : mode == 1 ? L"bug2179_corrupt" : L"bug2179_missing");
+        put_bytes(dir + L"\\SporeCoop-0.8.15.pack", upd::write_pack(make_pack("0.8.15")));
+        if (mode == 0)
+            put_bytes(dir + L"\\SporeCoop-0.8.13.pack", upd::write_pack(make_pack("0.8.15"))); // mismatched header!
+        else if (mode == 1)
+            put(dir + L"\\SporeCoop-0.8.13.pack", "NOT_A_VALID_SCUP_PACK"); // corrupt header!
+        std::wstring g = fake_game(mode == 0 ? L"bug2179_gm" : mode == 1 ? L"bug2179_gc" : L"bug2179_gn");
+        inst::Options o;
+        o.pack_dir = dir;
+        o.version = "0.8.13";
+        o.api = "http://127.0.0.1:9/"; // offline
+        CHECK(inst::local_pack(o).empty());
+        upd::ReleaseBox box;
+        std::string msg;
+        CHECK(inst::do_install(g, o, box, msg) == inst::Result::Failed);
+        CHECK(upd::installed_version(g).empty());
+    }
+
+    // 4. Real SporeCoopSetup.exe /S /version:0.8.13 offline beside both 0.8.13 and 0.8.15 packs
+    if (exists(setup_exe())) {
+        std::wstring dir = fresh_dir(L"bug2179_cli");
+        std::wstring setup_copy = dir + L"\\SporeCoopSetup.exe";
+        CHECK(CopyFileW(setup_exe().c_str(), setup_copy.c_str(), FALSE));
+        put_bytes(dir + L"\\SporeCoop-0.8.15.pack", upd::write_pack(make_pack("0.8.15")));
+        put_bytes(dir + L"\\SporeCoop-0.8.13.pack", upd::write_pack(make_pack("0.8.13")));
+        std::wstring g = fake_game(L"bug2179_cli_g");
+        std::wstring log = dir + L"\\setup.log";
+        std::wstring cmd = L"\"" + setup_copy + L"\" /S \"/dir:" + g +
+                           L"\" /version:0.8.13 /api:http://127.0.0.1:9/ \"/log:" + log + L"\"";
+        STARTUPINFOW si{sizeof si};
+        PROCESS_INFORMATION pi{};
+        DWORD code = 99;
+        if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+            if (WaitForSingleObject(pi.hProcess, 30000) != WAIT_OBJECT_0)
+                TerminateProcess(pi.hProcess, 1);
+            GetExitCodeProcess(pi.hProcess, &code);
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+        }
+        printf("  setup /S /version:0.8.13 offline with 0.8.15 present: exit %lu, %s", code, get(log).c_str());
+        CHECK(code == 0 && all_of_version(g, "0.8.13"));
+    }
+}
+
+// BUG-2180: explicit /version survives async release list refresh with a local older pack beside Setup;
+// unavailable requested version stays blocked until the user makes an explicit choice
+static void test_setup_explicit_version_gui()
+{
+    printf("setup: explicit /version preserved across async list load with local pack (BUG-2180)\n");
+    if (!exists(setup_exe()) || (g_gh_port == 0 && !gh_start())) {
+        printf("  FAIL no setup or no local server\n");
+        g_fail++;
+        return;
+    }
+    // 1. Copy SporeCoopSetup.exe next to local SporeCoop-0.8.13.pack, serve [0.8.15, 0.8.13] from fake GitHub,
+    //    launch GUI with /version:0.8.15 -> after list load, Install button selects 0.8.15 and installs 0.8.15
+    std::wstring dir = fresh_dir(L"bug2180_gui_dir");
+    std::wstring setup_copy = dir + L"\\SporeCoopSetup.exe";
+    CHECK(CopyFileW(setup_exe().c_str(), setup_copy.c_str(), FALSE));
+    put_bytes(dir + L"\\SporeCoop-0.8.13.pack", upd::write_pack(make_pack("0.8.13")));
+    gh_set_list({{"0.8.15", false, false}, {"0.8.13", false, false}}, 200);
+
+    std::wstring g1 = fake_game(L"bug2180_g1");
+    std::wstring orig_setup = g_setup;
+    g_setup = setup_copy;
+    {
+        PROCESS_INFORMATION pi{};
+        HWND w = start_setup(L"\"/dir:" + g1 + L"\" /version:0.8.15 /api:" + upd::widen(gh_api()), pi);
+        CHECK(w != nullptr);
+        if (w) {
+            HWND btn = GetDlgItem(w, 11); // ID_INSTALL
+            std::string btxt;
+            for (int i = 0; i < 100; i++) {
+                wchar_t b[128] = {};
+                GetWindowTextW(btn, b, 128);
+                btxt = upd::narrow(b);
+                if (btxt.find("0.8.15") != std::string::npos && IsWindowEnabled(btn)) {
+                    HWND cb = GetDlgItem(w, 15);
+                    if (cb && SendMessageW(cb, CB_GETCOUNT, 0, 0) >= 2)
+                        break;
+                }
+                Sleep(100);
+            }
+            printf("  GUI /version:0.8.15 with local 0.8.13 button: %s\n", btxt.c_str());
+            CHECK(btxt.find("0.8.15") != std::string::npos && IsWindowEnabled(btn));
+            PostMessageW(w, WM_COMMAND, MAKEWPARAM(11, BN_CLICKED), (LPARAM)btn);
+            for (int i = 0; i < 150 && upd::installed_version(g1) != "0.8.15"; i++)
+                Sleep(100);
+            CHECK(all_of_version(g1, "0.8.15"));
+        }
+        stop_setup(w, pi);
+    }
+
+    // 2. Launch GUI with unavailable /version:0.8.99 and local 0.8.13 beside Setup -> Install stays disabled
+    //    and never silently installs provisional 0.8.13
+    std::wstring g2 = fake_game(L"bug2180_g2");
+    {
+        PROCESS_INFORMATION pi{};
+        HWND w = start_setup(L"\"/dir:" + g2 + L"\" /version:0.8.99 /api:" + upd::widen(gh_api()), pi);
+        CHECK(w != nullptr);
+        if (w) {
+            HWND cb = GetDlgItem(w, 15);
+            HWND btn = GetDlgItem(w, 11);
+            bool saw_unavail = false;
+            for (int i = 0; i < 100 && cb; i++) {
+                wchar_t txt[256] = {};
+                SendMessageW(cb, CB_GETLBTEXT, 0, (LPARAM)txt);
+                if (upd::narrow(txt).find("unavailable") != std::string::npos) {
+                    saw_unavail = true;
+                    break;
+                }
+                Sleep(100);
+            }
+            printf("  GUI /version:0.8.99 unavailable=%d install_enabled=%d\n", (int)saw_unavail,
+                   btn ? (int)IsWindowEnabled(btn) : -1);
+            CHECK(saw_unavail && btn && !IsWindowEnabled(btn));
+            // Even a forced WM_COMMAND click must not install local 0.8.13
+            PostMessageW(w, WM_COMMAND, MAKEWPARAM(11, BN_CLICKED), (LPARAM)btn);
+            Sleep(500);
+            CHECK(upd::installed_version(g2).empty());
+        }
+        stop_setup(w, pi);
+    }
+    g_setup = orig_setup;
+}
+
+// BUG-2183: downgrade confirmation retry stays bound to the confirmed job's root, exact target, and installed version
+static void test_downgrade_confirmation_binding()
+{
+    printf("setup: downgrade confirmation ignores concurrent WM_INFO refresh and revalidates state (BUG-2183)\n");
+    if (g_gh_port == 0 && !gh_start()) {
+        printf("  FAIL no local server\n");
+        g_fail++;
+        return;
+    }
+    auto apply_retry_opts = [](const inst::Options& base, const inst::DowngradeOptions& d) {
+        inst::Options out = base;
+        out.pack = d.pack;
+        out.version = d.version;
+        out.downgrade = d.downgrade;
+        out.expected_version = d.expected_version;
+        out.expected_installed = d.expected_installed;
+        out.has_pinned_release = d.has_pinned_release;
+        out.pinned_release = d.pinned_release;
+        return out;
+    };
+
+    // 1. Exact reported scenario: 0.8.15 installed, local 0.8.13 beside setup; WM_INFO delivers 0.8.14
+    //    between Job 1 (Older 0.8.13) and Yes -> retry MUST install 0.8.13, never 0.8.14
+    for (bool inject_refresh : {false, true}) {
+        std::wstring g = fake_game(inject_refresh ? L"bug2183_ref1" : L"bug2183_ref0");
+        std::wstring dir = fresh_dir(inject_refresh ? L"bug2183_dl1" : L"bug2183_dl0");
+        put_bytes(dir + L"\\SporeCoop-0.8.13.pack", upd::write_pack(make_pack("0.8.13")));
+        put_bytes(dir + L"\\init.pack", upd::write_pack(make_pack("0.8.15")));
+        gh_set_list({{"0.8.14", false, false}}, 200);
+        upd::ReleaseBox box;
+        std::string msg;
+        {
+            inst::Options init;
+            init.pack = dir + L"\\init.pack";
+            CHECK(inst::do_install(g, init, box, msg) == inst::Result::Ok && all_of_version(g, "0.8.15"));
+        }
+        inst::VersionPickerState picker;
+        inst::rebuild_version_picker(picker, box.get(), inst::local_pack_versions(dir), "", true);
+        CHECK(picker.effective_version == "0.8.13");
+
+        inst::Options j1_opt;
+        j1_opt.pack_dir = dir;
+        j1_opt.api = gh_api();
+        std::string block_reason;
+        CHECK(inst::build_gui_install_options("", picker, true, j1_opt.pack, j1_opt.version, block_reason));
+        std::string older, have;
+        inst::ResolvedTarget target;
+        CHECK(inst::do_install(g, j1_opt, box, msg, {}, &older, &have, &target) == inst::Result::Older);
+        CHECK(older == "0.8.13" && have == "0.8.15" && target.pack_path == dir + L"\\SporeCoop-0.8.13.pack");
+
+        if (inject_refresh) {
+            upd::ReleaseInfo info;
+            info.done = true;
+            std::string lerr;
+            CHECK(upd::list_releases(gh_api(), info.releases, lerr));
+            const upd::Release* def = inst::default_release(info.releases);
+            CHECK(def && def->version == "0.8.14");
+            info.rel = *def;
+            info.ok = true;
+            box.merge(info);
+            inst::rebuild_version_picker(picker, box.get(), inst::local_pack_versions(dir), "", true);
+            CHECK(picker.effective_version == "0.8.14");
+        }
+
+        inst::DowngradeConfirmation conf{g, {j1_opt.pack, j1_opt.version, j1_opt.downgrade, {}, {}, false, {}}, target};
+        inst::DowngradeOptions retry_d;
+        std::string reason;
+        CHECK(inst::prepare_downgrade_retry(conf, g, upd::installed_version(g), retry_d, reason) ==
+              inst::DowngradeRetryAction::Proceed);
+        inst::Options retry_opt = apply_retry_opts(j1_opt, retry_d);
+        CHECK(inst::do_install(g, retry_opt, box, msg) == inst::Result::Ok);
+        CHECK(all_of_version(g, "0.8.13"));
+    }
+
+    // 2. Online release 0.8.13 confirmed while server/box refresh to 0.8.14 -> pinned release applies 0.8.13
+    {
+        std::wstring g = fake_game(L"bug2183_remote");
+        std::wstring dir = fresh_dir(L"bug2183_remote_dl");
+        put_bytes(dir + L"\\init.pack", upd::write_pack(make_pack("0.8.15")));
+        upd::ReleaseBox box;
+        std::string msg;
+        {
+            inst::Options init;
+            init.pack = dir + L"\\init.pack";
+            CHECK(inst::do_install(g, init, box, msg) == inst::Result::Ok && all_of_version(g, "0.8.15"));
+        }
+        gh_set_list({{"0.8.13", false, false}}, 200);
+        inst::Options j1_opt;
+        j1_opt.pack_dir = fresh_dir(L"bug2183_empty");
+        j1_opt.api = gh_api();
+        std::string older, have;
+        inst::ResolvedTarget target;
+        CHECK(inst::do_install(g, j1_opt, box, msg, {}, &older, &have, &target) == inst::Result::Older);
+        CHECK(older == "0.8.13" && target.has_release && target.release.version == "0.8.13");
+        // Refresh box to 0.8.14 while keeping 0.8.13 asset downloadable
+        gh_set_list({{"0.8.14", false, false}, {"0.8.13", false, false}}, 200);
+        upd::ReleaseInfo info;
+        info.done = info.ok = true;
+        std::string lerr;
+        CHECK(upd::list_releases(gh_api(), info.releases, lerr));
+        info.rel = *inst::default_release(info.releases);
+        box.merge(info);
+        inst::DowngradeConfirmation conf{g, {j1_opt.pack, j1_opt.version, false, {}, {}, false, {}}, target};
+        inst::DowngradeOptions retry_d;
+        std::string reason;
+        CHECK(inst::prepare_downgrade_retry(conf, g, upd::installed_version(g), retry_d, reason) ==
+              inst::DowngradeRetryAction::Proceed);
+        inst::Options retry_opt = apply_retry_opts(j1_opt, retry_d);
+        CHECK(inst::do_install(g, retry_opt, box, msg) == inst::Result::Ok && all_of_version(g, "0.8.13"));
+    }
+
+    // 3. Revalidation catches pack substitution, installed-version drift, and root change
+    {
+        std::wstring g = fake_game(L"bug2183_drift");
+        std::wstring g_other = fake_game(L"bug2183_other");
+        std::wstring dir = fresh_dir(L"bug2183_drift_dl");
+        put_bytes(dir + L"\\SporeCoop-0.8.13.pack", upd::write_pack(make_pack("0.8.13")));
+        put_bytes(dir + L"\\init.pack", upd::write_pack(make_pack("0.8.15")));
+        upd::ReleaseBox box;
+        std::string msg;
+        {
+            inst::Options init;
+            init.pack = dir + L"\\init.pack";
+            CHECK(inst::do_install(g, init, box, msg) == inst::Result::Ok && all_of_version(g, "0.8.15"));
+        }
+        inst::Options j1_opt;
+        j1_opt.pack_dir = dir;
+        j1_opt.api = "http://127.0.0.1:9/";
+        std::string older, have;
+        inst::ResolvedTarget target;
+        CHECK(inst::do_install(g, j1_opt, box, msg, {}, &older, &have, &target) == inst::Result::Older);
+        inst::DowngradeConfirmation conf{g, {j1_opt.pack, j1_opt.version, false, {}, {}, false, {}}, target};
+        inst::DowngradeOptions retry_d;
+        std::string reason;
+        // Root changed -> Cancel
+        CHECK(inst::prepare_downgrade_retry(conf, g_other, upd::installed_version(g), retry_d, reason) ==
+              inst::DowngradeRetryAction::Cancel);
+        // Proceed prepares pinned retry_opt, then simulate on-disk drift before worker applies:
+        CHECK(inst::prepare_downgrade_retry(conf, g, upd::installed_version(g), retry_d, reason) ==
+              inst::DowngradeRetryAction::Proceed);
+        inst::Options retry_opt = apply_retry_opts(j1_opt, retry_d);
+        // (a) Pack file swapped to 0.8.14 on disk -> refused, 0.8.15 stays intact
+        put_bytes(dir + L"\\SporeCoop-0.8.13.pack", upd::write_pack(make_pack("0.8.14")));
+        CHECK(inst::do_install(g, retry_opt, box, msg) == inst::Result::Failed && all_of_version(g, "0.8.15"));
+        // Restore valid 0.8.13 pack, then upgrade installed version on disk to 0.8.16 -> returns Older (reconfirm)
+        put_bytes(dir + L"\\SporeCoop-0.8.13.pack", upd::write_pack(make_pack("0.8.13")));
+        put(g + L"\\SporebinEP1\\mods\\sporecoop.version", "0.8.16\n");
+        std::string older2, have2;
+        CHECK(inst::do_install(g, retry_opt, box, msg, {}, &older2, &have2) == inst::Result::Older &&
+              older2 == "0.8.13" && have2 == "0.8.16");
+        CHECK(upd::installed_version(g) == "0.8.16");
+        // Remove installed version on disk -> returns Failed safely (does not apply under stale consent)
+        DeleteFileW((g + L"\\SporebinEP1\\mods\\sporecoop.version").c_str());
+        CHECK(inst::do_install(g, retry_opt, box, msg) == inst::Result::Failed && upd::installed_version(g).empty());
     }
 }
 
@@ -2652,6 +3099,10 @@ int main(int argc, char** argv)
     test_retry();
     test_setup_retry();
     test_version_picker();
+    test_atom_unverified_default();
+    test_offline_version_pack_selection();
+    test_setup_explicit_version_gui();
+    test_downgrade_confirmation_binding();
     test_loader_cyrillic_spaces_and_security();
     test_native_win_stack_and_unicode_paths();
     rmtree(g_tmp);

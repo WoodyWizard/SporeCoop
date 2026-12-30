@@ -15,10 +15,7 @@ bool g_version_pick_fix = true; // not a lab switch: setup only (BUG-1545; setup
 
 const upd::Release* default_release(const std::vector<upd::Release>& list)
 {
-    for (const auto& r : list)
-        if (!r.prerelease)
-            return &r;
-    return list.empty() ? nullptr : &list[0];
+    return upd::default_stable_release(list);
 }
 
 static bool exists(const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
@@ -248,27 +245,69 @@ std::wstring pick_game(const std::vector<std::wstring>& candidates)
     return {};
 }
 
-std::wstring local_pack(const Options& opt)
+static std::vector<std::string> list_pack_names(const std::wstring& pack_dir)
 {
-    if (!opt.pack.empty())
-        return opt.pack;
     std::vector<std::string> names;
+    if (pack_dir.empty())
+        return names;
     WIN32_FIND_DATAW fd;
-    HANDLE h = FindFirstFileW((opt.pack_dir + L"\\SporeCoop-*.pack").c_str(), &fd);
+    HANDLE h = FindFirstFileW(join_root(pack_dir, L"\\SporeCoop-*.pack").c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE)
-        return {};
+        return names;
     do
         if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
             names.push_back(upd::narrow(fd.cFileName));
     while (FindNextFileW(h, &fd));
     FindClose(h);
+    return names;
+}
+
+std::wstring local_pack(const Options& opt)
+{
+    if (!opt.pack.empty())
+        return opt.pack;
+    std::vector<std::string> names = list_pack_names(opt.pack_dir);
+    if (g_version_pick_fix && !opt.version.empty()) {
+        // BUG-2179: search every local candidate matching opt.version and verify its pack header
+        for (const auto& n : upd::match_pack_names(names, opt.version)) {
+            std::wstring full = join_root(opt.pack_dir, upd::widen(n).c_str());
+            std::string hdr = upd::read_pack_version(full);
+            if (!hdr.empty() && upd::version_matches(hdr, opt.version))
+                return full;
+        }
+        return {};
+    }
     std::string n = g_fix ? upd::pick_pack(names) : names.empty() ? std::string() : names[0]; // old: the first listed
-    return n.empty() ? std::wstring() : opt.pack_dir + L"\\" + upd::widen(n);
+    return n.empty() ? std::wstring() : join_root(opt.pack_dir, upd::widen(n).c_str());
+}
+
+std::vector<std::string> local_pack_versions(const std::wstring& pack_dir)
+{
+    std::vector<std::string> out;
+    for (const auto& n : upd::sort_pack_names_desc(list_pack_names(pack_dir))) {
+        std::string file_ver = upd::pack_version_of(n);
+        std::wstring full = join_root(pack_dir, upd::widen(n).c_str());
+        std::string hdr = upd::read_pack_version(full);
+        if (hdr.empty() || !upd::version_matches(hdr, file_ver))
+            continue;
+        bool dup = false;
+        for (const auto& x : out)
+            if (upd::version_matches(x, hdr)) {
+                dup = true;
+                break;
+            }
+        if (!dup)
+            out.push_back(hdr);
+    }
+    return out;
 }
 
 Result do_install(const std::wstring& root, const Options& opt, upd::ReleaseBox& box, std::string& msg,
-                  const upd::Progress& progress, std::string* older_version, std::string* installed)
+                  const upd::Progress& progress, std::string* older_version, std::string* installed,
+                  ResolvedTarget* resolved)
 {
+    if (resolved)
+        *resolved = ResolvedTarget{};
     if (!is_game(root)) {
         msg = g_ga_fix ? folder_problem(root) : "SporeApp.exe is not in " + upd::narrow(root) + "\\SporebinEP1";
         return Result::Failed;
@@ -283,12 +322,46 @@ Result do_install(const std::wstring& root, const Options& opt, upd::ReleaseBox&
     // BUG-0094: check installed version before downloading a remote pack so silent /S without /downgrade
     // and the GUI downgrade confirmation prompt never download the .pack twice.
     std::string have = upd::installed_version(root);
+    // BUG-2183: if a confirmed downgrade retry was bound to an installed version that changed on disk,
+    // ask again (when target is still older) or cancel safely before applying anything.
+    if (!opt.expected_installed.empty() && !upd::version_matches(have, opt.expected_installed)) {
+        if (!have.empty() && !opt.expected_version.empty() &&
+            upd::compare_versions(opt.expected_version, have) < 0) {
+            if (older_version)
+                *older_version = opt.expected_version;
+            if (installed)
+                *installed = have;
+            if (resolved) {
+                resolved->version = opt.expected_version;
+                resolved->installed = have;
+                resolved->pack_path = opt.pack;
+                resolved->has_release = opt.has_pinned_release;
+                resolved->release = opt.pinned_release;
+            }
+            msg = "SporeCoop " + have + " is now installed instead of " + opt.expected_installed +
+                  ": confirm downgrading to " + opt.expected_version + " again.";
+            return Result::Older;
+        }
+        msg = "The installed SporeCoop version changed from " + opt.expected_installed + " to " +
+              (have.empty() ? std::string("not installed") : have) + ": nothing changed.";
+        return Result::Failed;
+    }
+    std::wstring local_used_path;
+    bool used_remote = false;
+    upd::Release remote_used;
     auto check_older = [&](const std::string& ver) -> bool {
         if (g_fix && !opt.downgrade && !have.empty() && !ver.empty() && upd::compare_versions(ver, have) < 0) {
             if (older_version)
                 *older_version = ver;
             if (installed)
                 *installed = have;
+            if (resolved) {
+                resolved->version = ver;
+                resolved->installed = have;
+                resolved->pack_path = local_used_path;
+                resolved->has_release = used_remote;
+                resolved->release = remote_used;
+            }
             msg = "SporeCoop " + have + " is installed and the setup has only the older " + ver +
                   ": nothing changed (/downgrade installs it anyway)";
             return true;
@@ -303,54 +376,98 @@ Result do_install(const std::wstring& root, const Options& opt, upd::ReleaseBox&
             msg = "cannot use " + upd::narrow(opt.pack) + ": " + err;
             return Result::Failed;
         }
+        local_used_path = opt.pack;
+    } else if (opt.has_pinned_release) {
+        // BUG-2183: confirmed downgrade retry bound to an exact remote release (ignores later list refreshes)
+        used_remote = true;
+        remote_used = opt.pinned_release;
+        if (check_older(opt.pinned_release.version))
+            return Result::Older;
+        if (!upd::download_pack(opt.pinned_release, pack, err, progress)) {
+            msg = "download failed: " + err + ". " + kManualInstall;
+            return Result::Failed;
+        }
+    } else if (g_version_pick_fix && !opt.version.empty()) {
+        // BUG-1545 / BUG-2179: install the specific version the user chose; check all matching local
+        // pack candidates (verifying both header and full pack version) before trying online releases.
+        std::string want = opt.version;
+        if (!want.empty() && (want[0] == 'v' || want[0] == 'V'))
+            want.erase(0, 1);
+        bool use_local = false;
+        for (const auto& n : upd::match_pack_names(list_pack_names(opt.pack_dir), want)) {
+            std::wstring cand = join_root(opt.pack_dir, upd::widen(n).c_str());
+            std::string hdr = upd::read_pack_version(cand);
+            if (hdr.empty() || !upd::version_matches(hdr, want))
+                continue;
+            upd::Pack parsed;
+            std::string perr;
+            if (upd::read_pack_file(cand, parsed, perr) && upd::version_matches(parsed.version, want)) {
+                pack = std::move(parsed);
+                local_used_path = cand;
+                use_local = true;
+                break;
+            }
+        }
+        if (!use_local) {
+            upd::ReleaseInfo ri = box.get(); // BUG-0077: a copy; the check thread may set the box meanwhile
+            upd::Release target;
+            bool found = upd::find_release(ri.releases, want, target) ||
+                         (ri.ok && upd::find_release({ri.rel}, want, target));
+            if (!found) {
+                std::vector<upd::Release> list;
+                std::string list_err;
+                if (upd::list_releases(opt.api, list, list_err)) {
+                    ri.releases = list;
+                    if (!ri.ok) {
+                        if (const upd::Release* def = default_release(list)) {
+                            ri.rel = *def;
+                            ri.ok = true;
+                            ri.err.clear();
+                        } else if (!list_err.empty()) {
+                            ri.err = list_err;
+                        }
+                    }
+                    ri.done = true;
+                    box.merge(ri);
+                    found = upd::find_release(list, want, target);
+                } else {
+                    err = list_err;
+                }
+            }
+            if (!found) {
+                if (!ri.releases.empty())
+                    msg = "SporeCoop " + want + " was not found among the available GitHub releases. " + kManualInstall;
+                else
+                    msg = "cannot get SporeCoop " + want + " from GitHub: " + err + ". " + kManualInstall;
+                return Result::Failed;
+            }
+            used_remote = true;
+            remote_used = target;
+            if (check_older(target.version))
+                return Result::Older;
+            if (!upd::download_pack(target, pack, err, progress)) {
+                msg = "download failed: " + err + ". " + kManualInstall;
+                return Result::Failed;
+            }
+            if (!upd::version_matches(pack.version, want)) {
+                msg = "the downloaded pack holds version " + pack.version + " instead of " + want;
+                return Result::Failed;
+            }
+        }
     } else {
         std::wstring lp = local_pack(opt);
         bool have_local = !lp.empty() && upd::read_pack_file(lp, pack, err);
-        upd::ReleaseInfo ri = box.get(); // BUG-0077: a copy; the check thread may set the box meanwhile
-        if (g_version_pick_fix && !opt.version.empty()) {
-            // BUG-1545: install the specific version the user chose (from a matching local pack or GitHub's release list)
-            std::string want = opt.version;
-            if (!want.empty() && (want[0] == 'v' || want[0] == 'V'))
-                want.erase(0, 1);
-            upd::Release local_r;
-            local_r.version = have_local ? pack.version : std::string();
-            upd::Release matched_local;
-            bool use_local = have_local && upd::find_release({local_r}, want, matched_local);
-            if (!use_local) {
-                upd::Release target;
-                bool found = upd::find_release(ri.releases, want, target) ||
-                             (ri.ok && upd::find_release({ri.rel}, want, target));
-                if (!found) {
-                    std::vector<upd::Release> list;
-                    std::string list_err;
-                    if (upd::list_releases(opt.api, list, list_err)) {
-                        ri.releases = list;
-                        if (!ri.ok)
-                            if (const upd::Release* def = default_release(list))
-                                ri.rel = *def;
-                        ri.ok = ri.done = true;
-                        ri.err.clear();
-                        box.merge(ri);
-                        found = upd::find_release(list, want, target);
-                    } else {
-                        err = list_err;
-                    }
-                }
-                if (!found) {
-                    if (!ri.releases.empty())
-                        msg = "SporeCoop " + want + " was not found among the available GitHub releases. " + kManualInstall;
-                    else
-                        msg = "cannot get SporeCoop " + want + " from GitHub: " + err + ". " + kManualInstall;
-                    return Result::Failed;
-                }
-                if (check_older(target.version))
-                    return Result::Older;
-                if (!upd::download_pack(target, pack, err, progress)) {
-                    msg = "download failed: " + err + ". " + kManualInstall;
-                    return Result::Failed;
-                }
+        if (have_local) {
+            std::string fname_ver = upd::pack_version_of(upd::narrow(lp));
+            if (!fname_ver.empty() && !upd::version_matches(pack.version, fname_ver)) {
+                pack = upd::Pack{};
+                have_local = false;
+            } else {
+                local_used_path = lp;
             }
-        } else if (!have_local || (ri.ok && upd::compare_versions(ri.rel.version, pack.version) > 0)) {
+        }
+        upd::ReleaseInfo ri = box.get(); // BUG-0077: a copy; the check thread may set the box meanwhile
+        if (!have_local || (ri.ok && upd::compare_versions(ri.rel.version, pack.version) > 0)) {
             if (!ri.ok) {
                 if (!upd::latest_release(opt.api, ri.rel, err)) {
                     msg = "cannot get SporeCoop from GitHub: " + err + ". " + kManualInstall;
@@ -360,6 +477,9 @@ Result do_install(const std::wstring& root, const Options& opt, upd::ReleaseBox&
                 ri.err.clear();
                 box.merge(ri); // INF-11: preserve check_thread's releases list if already fetched
             }
+            local_used_path.clear();
+            used_remote = true;
+            remote_used = ri.rel;
             if (check_older(ri.rel.version))
                 return Result::Older;
             if (!upd::download_pack(ri.rel, pack, err, progress)) {
@@ -367,6 +487,12 @@ Result do_install(const std::wstring& root, const Options& opt, upd::ReleaseBox&
                 return Result::Failed;
             }
         }
+    }
+    // BUG-2183: verify the final pack still matches the confirmed version before applying
+    if (!opt.expected_version.empty() && !upd::version_matches(pack.version, opt.expected_version)) {
+        msg = "The package version (" + pack.version + ") does not match the confirmed version (" +
+              opt.expected_version + "): nothing changed.";
+        return Result::Failed;
     }
     // BUG-0094: never an older version over a newer one without the player's yes
     if (check_older(pack.version))

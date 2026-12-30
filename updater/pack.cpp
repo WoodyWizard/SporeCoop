@@ -1,5 +1,6 @@
 #include "pack.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstring>
 
@@ -404,6 +405,18 @@ int compare_versions(const std::string& a, const std::string& b)
             return c;
     }
     return px.size() < py.size() ? -1 : px.size() > py.size() ? 1 : 0;
+}
+
+bool is_prerelease_version(const std::string& version)
+{
+    std::string s = version;
+    if (!s.empty() && (s[0] == 'v' || s[0] == 'V'))
+        s.erase(0, 1);
+    size_t plus = s.find('+');
+    if (plus != std::string::npos)
+        s.resize(plus);
+    size_t dash = s.find('-');
+    return dash != std::string::npos && dash + 1 < s.size();
 }
 
 namespace {
@@ -1092,6 +1105,9 @@ bool parse_releases_atom(const std::string& web_latest, const std::string& respo
                         if (same_repo) {
                             Release r;
                             if (release_from_redirect(web_latest, aval, r)) {
+                                r.unverified_stable = true;
+                                if (is_prerelease_version(r.version))
+                                    r.prerelease = true;
                                 bool dup = false;
                                 for (const auto& x : out)
                                     if (ieq_ascii(x.version, r.version)) {
@@ -1110,6 +1126,107 @@ bool parse_releases_atom(const std::string& web_latest, const std::string& respo
         pos = ee + 8;
     }
     return !out.empty();
+}
+
+void reconcile_atom_releases(std::vector<Release>& out, const Release* latest_rel)
+{
+    if (latest_rel && !latest_rel->version.empty()) {
+        Release existing;
+        if (!find_release(out, latest_rel->version, existing)) {
+            Release stable = *latest_rel;
+            stable.prerelease = false;
+            stable.unverified_stable = false;
+            out.push_back(std::move(stable));
+        }
+        for (auto& r : out) {
+            r.unverified_stable = false;
+            if (ieq_ascii(r.version, latest_rel->version) ||
+                (!is_prerelease_version(r.version) && compare_versions(r.version, latest_rel->version) == 0)) {
+                r.prerelease = false;
+            } else if (compare_versions(r.version, latest_rel->version) > 0 || is_prerelease_version(r.version)) {
+                r.prerelease = true;
+            }
+        }
+        return;
+    }
+    for (auto& r : out) {
+        r.unverified_stable = true;
+        if (is_prerelease_version(r.version))
+            r.prerelease = true;
+    }
+}
+
+const Release* default_stable_release(const std::vector<Release>& list)
+{
+    for (const auto& r : list)
+        if (!r.prerelease && !r.unverified_stable)
+            return &r;
+    return nullptr;
+}
+
+bool version_matches(const std::string& candidate, const std::string& want)
+{
+    auto strip_v = [](std::string s) {
+        if (!s.empty() && (s[0] == 'v' || s[0] == 'V'))
+            s.erase(0, 1);
+        return s;
+    };
+    std::string c = strip_v(candidate);
+    std::string w = strip_v(want);
+    if (c.empty() || w.empty())
+        return false;
+    if (ieq_ascii(c, w))
+        return true;
+    return plain_numeric_ver(c) && plain_numeric_ver(w) && compare_versions(c, w) == 0;
+}
+
+std::vector<std::string> match_pack_names(const std::vector<std::string>& names, const std::string& want)
+{
+    std::string w = want;
+    if (!w.empty() && (w[0] == 'v' || w[0] == 'V'))
+        w.erase(0, 1);
+    if (w.empty())
+        return {};
+    std::vector<std::string> matched;
+    for (const auto& n : names) {
+        std::string v = pack_version_of(n);
+        if (!v.empty() && version_matches(v, w))
+            matched.push_back(n);
+    }
+    auto strip_v = [](std::string s) {
+        if (!s.empty() && (s[0] == 'v' || s[0] == 'V'))
+            s.erase(0, 1);
+        return s;
+    };
+    std::sort(matched.begin(), matched.end(), [&](const std::string& a, const std::string& b) {
+        bool ea = ieq_ascii(strip_v(pack_version_of(a)), w);
+        bool eb = ieq_ascii(strip_v(pack_version_of(b)), w);
+        if (ea != eb)
+            return ea;
+        int ci = compare_ascii_ci(a, b);
+        if (ci != 0)
+            return ci < 0;
+        return a < b;
+    });
+    return matched;
+}
+
+std::vector<std::string> sort_pack_names_desc(const std::vector<std::string>& names)
+{
+    std::vector<std::string> out;
+    for (const auto& n : names)
+        if (!pack_version_of(n).empty())
+            out.push_back(n);
+    std::sort(out.begin(), out.end(), [](const std::string& a, const std::string& b) {
+        int cmp = compare_versions(pack_version_of(a), pack_version_of(b));
+        if (cmp != 0)
+            return cmp > 0;
+        int ci = compare_ascii_ci(a, b);
+        if (ci != 0)
+            return ci < 0;
+        return a < b;
+    });
+    return out;
 }
 
 bool find_release(const std::vector<Release>& list, const std::string& version, Release& out)
