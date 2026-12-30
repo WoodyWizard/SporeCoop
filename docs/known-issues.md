@@ -561,3 +561,8 @@ See [BUG-2171](tickets/BUG-2171-expired-revive-cooldowns-accumulate-for-departed
 Keep 17 moving scenario vehicles in a stable enumeration order. The last vehicle can get no movement samples as
 the first 16 are sent every time.
 See [BUG-2167](tickets/BUG-2167-adventure-vehicle-streaming-can-permanently-skip.md) for the controls and isolated reproduction.
+
+## Tribe Rivals adoption overwrites the old village with the temporary assignment (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2168"></a>
+
+Rejoin with a new identity, wait for a temporary village, then adopt the old player. A successful save can contain the temporary village twice. Reconnecting selects that village instead of the original. See [BUG-2168](tickets/BUG-2168-tribe-rivals-adoption-overwrites-the-old-village.md) for the reproduction and controls.
