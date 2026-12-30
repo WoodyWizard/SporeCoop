@@ -2199,3 +2199,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2223](BUG-2223-same-pass-slot-reuse-can-preserve-a-departed-cre.md) | open | bug | Creature | 2026-12-29 |  | Same-pass slot reuse can preserve a departed Creature cocoon while a new puppet is pending |
 | [BUG-2215](BUG-2215-a-temporary-profile-folder-lookup-failure-can-re.md) | open | bug | All | 2026-12-29 |  | A temporary profile folder lookup failure can replace an existing world store with an empty snapshot |
 | [BUG-2226](BUG-2226-guest-dna-wallets-cross-save-slots-when-the-next.md) | open | bug | Creature | 2026-12-29 |  | Guest DNA wallets cross save slots when the next campaign has no wallet for that player |
+| [BUG-2227](BUG-2227-the-first-named-store-can-discard-progress-colle.md) | open | bug | Creature | 2026-12-29 |  | The first named store can discard progress collected before the first campaign save |

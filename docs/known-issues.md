@@ -961,3 +961,10 @@ See [BUG-2215](tickets/BUG-2215-a-temporary-profile-folder-lookup-failure-can-re
 Open two different slots named planet.spo in one session. If only the first has a guest wallet, saving the
 second can copy the first wallet into it.
 See [BUG-2226](tickets/BUG-2226-guest-dna-wallets-cross-save-slots-when-the-next.md) for evidence and controls.
+
+## The first named store can discard progress collected before the first campaign save (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2227"></a>
+
+Report Creature progress with a known planet before its first store opens. Save before the next report and
+reload. The first binding can discard the report.
+See [BUG-2227](tickets/BUG-2227-the-first-named-store-can-discard-progress-colle.md) for evidence and controls.
