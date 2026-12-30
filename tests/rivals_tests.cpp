@@ -1,13 +1,17 @@
 // Portable unit tests for shared Rivals mode logic and wire codec (WP-R1 of 0.8.0, BUG-0794).
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 
 #include "creature_rivals_logic.h"
 #include "i18n.h"
+#include "player_store.h"
 #include "rivals_logic.h"
 #include "space_rivals_logic.h"
 #include "wire/rivals.h"
@@ -2030,6 +2034,420 @@ static void test_handoff_names_and_unconfirmed_legacy_history()
     CHECK(live.leader_id() == -1, "legacy wins and core credit do not break a tie for the new occupant");
 }
 
+// Exercise production mods/coop/rivals.cpp campaign-switch persistence, relations, Influence, and draft paths.
+namespace rivals_world_switch_harness {
+namespace modes {
+constexpr uint32_t kCreature = 0x1654C01, kTribe = 0x1654C02, kEdit = 0x1654C06, kLoad = 0x1654C08,
+                   kScenario = 0x1654C10, kEditor = 0x00DBDBA1, kMenu = 0x2CCD1D2;
+static uint32_t g_world_crc = 1;
+static uint32_t current_world() { return g_world_crc; }
+} // namespace modes
+namespace spaceext {
+static bool g_space_open = false;
+static bool space_open() { return g_space_open; }
+static void set_rivals(bool) {}
+} // namespace spaceext
+namespace store {
+static pstore::Store g_mem;
+static bool g_open = true;
+static uint32_t g_serial = 1;
+static pstore::Store* world() { return g_open ? &g_mem : nullptr; }
+static uint32_t serial() { return g_serial; }
+static std::string key_of(uint8_t id)
+{
+    if (id == 0)
+        return "host";
+    if (id == 1)
+        return "s:0000000000000001";
+    if (id == 2)
+        return "s:0000000000000002";
+    return "";
+}
+static void mark_owners(pstore::Store&, const char*, const std::vector<std::string>&, int64_t) {}
+} // namespace store
+
+namespace rivals {
+using ::rivals::BaseDistance;
+using ::rivals::BreakNotice;
+using ::rivals::Chronicle;
+using ::rivals::classify_handoff_import;
+using ::rivals::classify_world_open;
+using ::rivals::Config;
+using ::rivals::Draft;
+using ::rivals::HandoffImportAction;
+using ::rivals::Influence;
+using ::rivals::kMaxBreakNotices;
+using ::rivals::kMaxInfluenceCarryover;
+using ::rivals::kMaxPlayers;
+using ::rivals::kMaxProtections;
+using ::rivals::PersistedWorld;
+using ::rivals::PlayerProgress;
+using ::rivals::Preset;
+using ::rivals::preset_name;
+using ::rivals::Race;
+using ::rivals::reconcile_persisted_race_state;
+using ::rivals::RelAction;
+using ::rivals::Relation;
+using ::rivals::Relations;
+using ::rivals::should_apply_persisted_on_host_start;
+using ::rivals::Stage;
+using ::rivals::stage_from_mode;
+using ::rivals::State;
+using ::rivals::valid_player;
+using ::rivals::valid_stage;
+using ::rivals::WorldOpenAction;
+
+struct FakePlayer {
+    uint8_t id = 0;
+    std::string name;
+};
+struct FakeSession {
+    std::vector<FakePlayer> roster{{0, "Host"}, {1, "Guest"}};
+    const std::vector<FakePlayer>& players() const { return roster; }
+};
+static FakeSession g_sess;
+static uint32_t g_mode = modes::kTribe;
+struct FakeCtx {
+    FakeSession* sess = &g_sess;
+    uint32_t (*mode)() = []() { return g_mode; };
+};
+static FakeCtx C;
+struct FakeHost {
+    void log(void*, int, const char*, ...) {}
+};
+static FakeHost g_host_obj, *H = &g_host_obj;
+static void* M = nullptr;
+enum { SK_INFO };
+static bool g_rivals_core_fix = true;
+static bool g_protect_together_fix = true;
+static bool g_is_host = true;
+static double g_clock_now = 100.0;
+static Stage g_cur_stage = Stage::Tribe;
+
+static bool is_host() { return g_is_host; }
+static double now_s() { return g_clock_now; }
+static uint8_t my_id() { return 0; }
+static Stage current_stage() { return g_cur_stage; }
+static void sync_space_rivalry() {}
+static void host_broadcast(bool bump_rev = true, int only_peer = -1);
+
+#define RIVALS_WORLD_SWITCH_TEST_ONLY
+#include "rivals.cpp"
+#undef RIVALS_WORLD_SWITCH_TEST_ONLY
+
+static void host_broadcast(bool bump_rev, int)
+{
+    if (bump_rev)
+        g_state.rev++;
+    sync_persisted_from_state();
+}
+
+static void reset_harness()
+{
+    g_state.reset_all();
+    g_lobby_config = Config{};
+    g_lobby_config.apply_preset(Preset::AllRivals);
+    g_state.config = g_lobby_config;
+    g_lobby_dist_edited = false;
+    for (int i = 0; i < kMaxPlayers; i++) {
+        g_catchup_skipped[i] = false;
+        g_slot_keys[i].clear();
+    }
+    g_together_save_suppressed = false;
+    g_space_explicit_together = false;
+    g_persisted = PersistedWorld{};
+    g_persisted_world.clear();
+    g_store_serial = 0;
+    g_pending_handoff = PersistedWorld{};
+    g_has_pending_handoff = false;
+    g_was_host = true;
+    g_host_persisted_applied = false;
+    g_stage_rewarded_keys.clear();
+    g_race_world = 1;
+    g_race_store_world.clear();
+    g_last_active_stage = Stage::Tribe;
+    g_fast_timers = false;
+    g_fast_catchup_secs = 0.0;
+    g_sess.roster = {{0, "Host"}, {1, "Guest"}};
+    g_mode = modes::kTribe;
+    g_cur_stage = Stage::Tribe;
+    g_clock_now = 100.0;
+    g_is_host = true;
+    modes::g_world_crc = 1;
+    spaceext::g_space_open = false;
+    store::g_mem = pstore::Store{};
+    store::g_open = true;
+    store::g_serial = 1;
+}
+} // namespace rivals
+} // namespace rivals_world_switch_harness
+
+static void test_bug2186_campaign_switch_influence_and_draft()
+{
+    printf("rivals: BUG-2186 retire Influence and pending draft rewards on campaign switch while preserving same-campaign continuity\n");
+    using namespace rivals_world_switch_harness;
+    using namespace rivals_world_switch_harness::rivals;
+
+    auto setup_campaign_A_with_rewards = [&] {
+        reset_harness();
+        g_mode = modes::kCreature;
+        g_cur_stage = Stage::Creature;
+        modes::g_world_crc = 0x1111u;
+        g_race_world = 0x1111u;
+        g_race_store_world = g_persisted_world = "game1/alpha.spo";
+        g_store_serial = 1;
+        g_state.race.reset(Stage::Creature);
+        g_state.race.players[0].present = g_state.race.players[1].present = true;
+        g_state.inf.earn(0, 75);
+        const uint8_t ranks[kMaxPlayers] = {1, 2, 0, 0};
+        const bool present[kMaxPlayers] = {true, true, false, false};
+        CHECK(g_state.draft.start(Stage::Creature, 0, {{1, 1, "Part"}}, 1, ranks, present, g_clock_now),
+              "BUG-2186: Creature draft starts in A");
+        CHECK(g_state.draft.pick(1, 1).empty(), "BUG-2186: draft pick finishes in A");
+        CHECK(g_state.inf.balance[0] == 75 && g_state.draft.pending_payout[0] == 100 &&
+                  g_state.draft.pending_payout_stage[0] == Stage::Creature,
+              "BUG-2186: A holds 75 Influence and 100 pending Creature payout");
+    };
+
+    // 1. Regression: Open EMPTY Campaign B -> A's Influence (75->50) and pending payout (100) MUST NOT leak live or on save/reparse!
+    setup_campaign_A_with_rewards();
+    store::g_mem.reset("game2/empty_b.spo");
+    store::g_serial = 2;
+    modes::g_world_crc = 0x2222u;
+    g_mode = modes::kTribe;
+    g_cur_stage = Stage::Tribe;
+    disk_load_if_opened();
+    CHECK(g_race_store_world == "game2/empty_b.spo", "BUG-2186: empty B opened");
+    CHECK(g_state.inf.balance[0] == 0, "BUG-2186: empty B has 0 live Influence");
+    CHECK(g_state.draft.pending_payout[0] == 0 && g_state.draft.pending_payout_stage[0] == Stage::None,
+          "BUG-2186: empty B has 0 live pending payout");
+    CHECK(g_persisted.inf_by_key.empty() && g_persisted.payout_by_key.empty(),
+          "BUG-2186: empty B persisted snapshot has no Influence or payout from A");
+    CHECK(g_state.draft.take_pending_payout_for(Stage::Creature, 0) == 0 &&
+              g_state.draft.take_pending_payout_for(Stage::Tribe, 0) == 0,
+          "BUG-2186: empty B claims 0 for both Creature and Tribe");
+    disk_save(store::g_mem, 200);
+    pstore::Store reparsed_empty;
+    CHECK(reparsed_empty.parse(store::g_mem.text(), "game2/empty_b.spo") == pstore::Parsed::Ok,
+          "BUG-2186: empty B reparses cleanly");
+    if (const pstore::Record* r = reparsed_empty.get_world(kStoreFeature)) {
+        PersistedWorld dec;
+        CHECK(dec.decode(r->data) && dec.inf_by_key.empty() && dec.payout_by_key.empty(),
+              "BUG-2186: reparsed empty B rivals.state has zero Influence and payout");
+    }
+
+    // 2. Regression: Open SAVED Campaign B with its OWN Influence (25) and pending payout (60, Stage::Tribe)!
+    setup_campaign_A_with_rewards();
+    PersistedWorld saved_b;
+    saved_b.config = g_lobby_config;
+    saved_b.inf_by_key["host"] = {25, 1, Stage::Tribe};
+    saved_b.payout_by_key["host"] = {Stage::Tribe, 60};
+    store::g_mem.reset("game2/saved_b.spo");
+    CHECK(store::g_mem.put_world(kStoreFeature, kStoreVer, saved_b.encode()), "BUG-2186: seed saved B");
+    store::g_serial = 2;
+    modes::g_world_crc = 0x3333u;
+    g_mode = modes::kTribe;
+    g_cur_stage = Stage::Tribe;
+    disk_load_if_opened();
+    CHECK(g_state.inf.balance[0] == 25 && g_state.inf.buys[0] == 1,
+          "BUG-2186: saved B restores its own Influence 25 and buys 1");
+    CHECK(g_state.draft.pending_payout[0] == 60 && g_state.draft.pending_payout_stage[0] == Stage::Tribe,
+          "BUG-2186: saved B restores its own 60 Tribe payout instead of A's 100 Creature payout");
+    disk_save(store::g_mem, 210);
+    pstore::Store reparsed_b;
+    CHECK(reparsed_b.parse(store::g_mem.text(), "game2/saved_b.spo") == pstore::Parsed::Ok,
+          "BUG-2186: saved B reparses cleanly");
+    const pstore::Record* rb = reparsed_b.get_world(kStoreFeature);
+    PersistedWorld dec_b;
+    CHECK(rb && dec_b.decode(rb->data), "BUG-2186: reparsed saved B decodes");
+    CHECK(dec_b.inf_by_key.count("host") && dec_b.inf_by_key["host"].balance == 25 &&
+              dec_b.payout_by_key.count("host") && dec_b.payout_by_key["host"].amount == 60 &&
+              dec_b.payout_by_key["host"].stage == Stage::Tribe,
+          "BUG-2186: reparsed saved B keeps only B's Influence 25 and Tribe payout 60");
+    CHECK(g_state.draft.take_pending_payout_for(Stage::Creature, 0) == 0,
+          "BUG-2186: A's Creature stage cannot claim B's Tribe payout");
+    CHECK(g_state.draft.take_pending_payout_for(Stage::Tribe, 0) == 60,
+          "BUG-2186: B's Tribe stage claims B's own 60 payout");
+
+    // 3. Regression: Open SAVED Campaign B with config-only rivals.state (no Influence or payout for host) -> zero, not A's 50/100!
+    setup_campaign_A_with_rewards();
+    PersistedWorld clean_b;
+    clean_b.config = g_lobby_config;
+    store::g_mem.reset("game2/clean_b.spo");
+    CHECK(store::g_mem.put_world(kStoreFeature, kStoreVer, clean_b.encode()), "BUG-2186: seed clean B");
+    store::g_serial = 2;
+    modes::g_world_crc = 0x4444u;
+    g_mode = modes::kTribe;
+    g_cur_stage = Stage::Tribe;
+    disk_load_if_opened();
+    CHECK(g_state.inf.balance[0] == 0 && g_state.draft.pending_payout[0] == 0 &&
+              g_persisted.inf_by_key.empty() && g_persisted.payout_by_key.empty(),
+          "BUG-2186: saved B without host entries clears A's Influence and payout");
+
+    // 4. Regression: Existing Together save (SuppressTogetherSave) after A also clears Influence and payout.
+    setup_campaign_A_with_rewards();
+    store::g_mem.reset("game2/together_b.spo");
+    CHECK(store::g_mem.put("s:0000000000000001", "Guest", "history", 1, {1, 2, 3}, 10), "seed Together record");
+    store::g_serial = 2;
+    disk_load_if_opened();
+    CHECK(g_together_save_suppressed && g_state.inf.balance[0] == 0 && g_state.draft.pending_payout[0] == 0,
+          "BUG-2186: Together save suppresses Rivals and clears A's Influence and payout");
+
+    // 5. Regression: Switching to an unsaved different world via on_stage_change (world_changed=true) retires A's Influence/payout.
+    setup_campaign_A_with_rewards();
+    store::g_open = false;
+    modes::g_world_crc = 0x5555u;
+    on_stage_change(modes::kCreature, modes::kCreature);
+    CHECK(g_state.inf.balance[0] == 0 && g_state.draft.pending_payout[0] == 0 &&
+              g_persisted.inf_by_key.empty() && g_persisted.payout_by_key.empty(),
+          "BUG-2186: unsaved different-world switch retires A's Influence and payout");
+
+    // 6. Control: Same-campaign stage graduation (Creature -> Tribe on Campaign A) preserves Influence carryover (50) and pending payout (100)!
+    setup_campaign_A_with_rewards();
+    store::g_mem.reset("game1/alpha.spo");
+    store::g_open = true;
+    store::g_serial = 1;
+    modes::g_world_crc = 0x1111u;
+    on_stage_change(modes::kCreature, modes::kTribe);
+    CHECK(g_state.inf.balance[0] == kMaxInfluenceCarryover,
+          "BUG-2186 control: same-campaign Creature -> Tribe caps Influence carryover at 50");
+    CHECK(g_state.draft.pending_payout[0] == 100 && g_state.draft.pending_payout_stage[0] == Stage::Creature,
+          "BUG-2186 control: same-campaign Creature -> Tribe preserves pending 100 Creature payout");
+    CHECK(g_state.draft.take_pending_payout_for(Stage::Creature, 0) == 100,
+          "BUG-2186 control: same-campaign payout still claims 100");
+}
+
+static void test_bug2190_campaign_switch_relations_and_breakup()
+{
+    printf("rivals: BUG-2190 reset relations and breakup notices on campaign switch while preserving same-campaign timer\n");
+    using namespace rivals_world_switch_harness;
+    using namespace rivals_world_switch_harness::rivals;
+
+    const std::string kGuestKey = "s:0000000000000001";
+    auto setup_campaign_A_with_breakup = [&] {
+        reset_harness();
+        g_clock_now = 100.0;
+        g_mode = modes::kCreature;
+        g_cur_stage = Stage::Creature;
+        modes::g_world_crc = 0x1111u;
+        g_race_world = 0x1111u;
+        g_race_store_world = g_persisted_world = "game1/alpha.spo";
+        g_store_serial = 1;
+        g_state.race.reset(Stage::Creature);
+        g_state.race.players[0].present = g_state.race.players[1].present = true;
+        g_state.rel.set(0, 1, Relation::Ally);
+        CHECK(g_state.rel.apply_action(0, 1, RelAction::BreakAlly, g_clock_now).empty(),
+              "BUG-2190: P0 starts 60 s alliance breakup in A at t=100");
+        CHECK(g_state.rel.break_notices.size() == 1 && g_state.rel.break_notices[0].initiator == 0,
+              "BUG-2190: breakup notice active in A");
+    };
+
+    // 1. Regression: Switch from A (breakup started at t=100) to SAVED B (intact alliance, no breakup) at t=110.
+    setup_campaign_A_with_breakup();
+    PersistedWorld b_intact;
+    b_intact.config = g_lobby_config;
+    b_intact.rel_by_key[PersistedWorld::norm_pair("host", kGuestKey)] = Relation::Ally;
+    store::g_mem.reset("game2/beta_intact.spo");
+    CHECK(store::g_mem.put_world(kStoreFeature, kStoreVer, b_intact.encode()), "BUG-2190: seed intact B");
+    store::g_serial = 2;
+    modes::g_world_crc = 0x2222u;
+    g_mode = modes::kTribe;
+    g_cur_stage = Stage::Tribe;
+    g_clock_now = 110.0;
+    disk_load_if_opened();
+    CHECK(g_race_store_world == "game2/beta_intact.spo", "BUG-2190: intact B opened");
+    CHECK(g_state.rel.get(0, 1) == Relation::Ally, "BUG-2190: intact B restores Ally");
+    CHECK(g_state.rel.break_notices.empty(), "BUG-2190: intact B has zero live breakup notices");
+    CHECK(g_persisted.break_notices_by_key.empty(), "BUG-2190: intact B persisted snapshot has zero breakup notices");
+    disk_save(store::g_mem, 200);
+    pstore::Store reparsed_intact;
+    CHECK(reparsed_intact.parse(store::g_mem.text(), "game2/beta_intact.spo") == pstore::Parsed::Ok,
+          "BUG-2190: intact B reparses cleanly");
+    const pstore::Record* r_intact = reparsed_intact.get_world(kStoreFeature);
+    PersistedWorld dec_intact;
+    CHECK(r_intact && dec_intact.decode(r_intact->data) && dec_intact.break_notices_by_key.empty(),
+          "BUG-2190: reparsed intact B has no breakup notice from A");
+    CHECK(g_state.rel.tick(161.0).empty() && g_state.rel.get(0, 1) == Relation::Ally,
+          "BUG-2190: intact B remains allied past t=161 with zero breakup toast");
+
+    // 2. Regression: Switch from A (50 s remaining, P0) to SAVED B with its OWN 25 s breakup countdown initiated by P1!
+    setup_campaign_A_with_breakup();
+    PersistedWorld b_own_break;
+    b_own_break.config = g_lobby_config;
+    auto kp = PersistedWorld::norm_pair("host", kGuestKey);
+    b_own_break.rel_by_key[kp] = Relation::Ally;
+    b_own_break.break_notices_by_key.push_back({kp.first, kp.second, kGuestKey, 25.0});
+    store::g_mem.reset("game2/beta_own_break.spo");
+    CHECK(store::g_mem.put_world(kStoreFeature, kStoreVer, b_own_break.encode()), "BUG-2190: seed B with 25 s break");
+    store::g_serial = 2;
+    modes::g_world_crc = 0x3333u;
+    g_clock_now = 110.0;
+    disk_load_if_opened();
+    CHECK(g_state.rel.get(0, 1) == Relation::Ally, "BUG-2190: B with own break starts allied");
+    CHECK(g_state.rel.break_notices.size() == 1 && g_state.rel.break_notices[0].initiator == 1 &&
+              std::fabs(g_state.rel.break_notices[0].remaining_secs - 25.0) < 1e-6,
+          "BUG-2190: B restores its own 25 s countdown and P1 initiator instead of A's 50 s P0 notice");
+    CHECK(g_persisted.break_notices_by_key.size() == 1 &&
+              g_persisted.break_notices_by_key[0].initiator_key == kGuestKey &&
+              std::fabs(g_persisted.break_notices_by_key[0].remaining_secs - 25.0) < 1e-6,
+          "BUG-2190: B persisted snapshot preserves only B's 25 s P1 notice");
+    CHECK(g_state.rel.tick(134.0).empty() && g_state.rel.get(0, 1) == Relation::Ally,
+          "BUG-2190: B still allied at t=134");
+    auto exp_b = g_state.rel.tick(136.0);
+    CHECK(exp_b.size() == 1 && exp_b[0].initiator == 1 && g_state.rel.get(0, 1) == Relation::War,
+          "BUG-2190: B's 25 s timer expires once at t=136 and transitions to War");
+    CHECK(g_state.rel.tick(161.0).empty(),
+          "BUG-2190: no duplicate breakup toast at A's old t=161 deadline");
+
+    // 3. Regression: Switch from A to EMPTY B -> Neutral with zero breakup notices.
+    setup_campaign_A_with_breakup();
+    store::g_mem.reset("game2/empty_b.spo");
+    store::g_serial = 2;
+    modes::g_world_crc = 0x4444u;
+    g_clock_now = 110.0;
+    disk_load_if_opened();
+    CHECK(g_state.rel.get(0, 1) == Relation::Neutral && g_state.rel.break_notices.empty() &&
+              g_persisted.break_notices_by_key.empty() && g_state.rel.tick(161.0).empty(),
+          "BUG-2190: empty B clears A's alliance and breakup notice");
+
+    // 4. Regression: Continue handoff B (intact alliance) and unsaved world switch also clear A's breakup notice.
+    setup_campaign_A_with_breakup();
+    store::g_mem.reset("game2/handoff_b.spo");
+    store::g_serial = 2;
+    modes::g_world_crc = 0x5555u;
+    g_clock_now = 110.0;
+    apply_handoff_to_open_store(&store::g_mem, b_intact, "Continue");
+    CHECK(g_state.rel.get(0, 1) == Relation::Ally && g_state.rel.break_notices.empty() &&
+              g_state.rel.tick(161.0).empty(),
+          "BUG-2190: Continue handoff B clears A's breakup notice and keeps B's alliance intact");
+
+    setup_campaign_A_with_breakup();
+    store::g_open = false;
+    modes::g_world_crc = 0x6666u;
+    g_clock_now = 110.0;
+    on_stage_change(modes::kCreature, modes::kCreature);
+    CHECK(g_state.rel.get(0, 1) == Relation::Neutral && g_state.rel.break_notices.empty() &&
+              g_persisted.rel_by_key.empty() && g_persisted.break_notices_by_key.empty(),
+          "BUG-2190: unsaved different-world switch clears A's relations and breakup notice");
+
+    // 5. Control: Continuing Campaign A across same-campaign stage change (Creature -> Tribe) keeps A's proper 60 s timer!
+    setup_campaign_A_with_breakup();
+    store::g_mem.reset("game1/alpha.spo");
+    store::g_open = true;
+    store::g_serial = 1;
+    modes::g_world_crc = 0x1111u;
+    g_clock_now = 110.0;
+    on_stage_change(modes::kCreature, modes::kTribe);
+    CHECK(g_state.rel.get(0, 1) == Relation::Ally && g_state.rel.break_notices.size() == 1 &&
+              g_state.rel.break_notices[0].initiator == 0,
+          "BUG-2190 control: continuing A across Creature -> Tribe retains active breakup timer");
+    CHECK(g_state.rel.tick(159.0).empty() && g_state.rel.get(0, 1) == Relation::Ally,
+          "BUG-2190 control: A still allied at t=159");
+    auto exp_a = g_state.rel.tick(161.0);
+    CHECK(exp_a.size() == 1 && exp_a[0].initiator == 0 && g_state.rel.get(0, 1) == Relation::War,
+          "BUG-2190 control: A's original 60 s timer expires properly at t=161");
+}
+
 int main()
 {
     test_handoff_names_and_unconfirmed_legacy_history();
@@ -2059,6 +2477,8 @@ int main()
     test_pass3_cc25_cc26_cc27();
     test_sga03_space_rivals_kscenario_preservation();
     test_legacy_space_rivals_reload_resume();
+    test_bug2186_campaign_switch_influence_and_draft();
+    test_bug2190_campaign_switch_relations_and_breakup();
     printf("rivals_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

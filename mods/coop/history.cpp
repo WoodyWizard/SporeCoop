@@ -1,6 +1,7 @@
 // Every player's own stage history (history.h, history_logic.h; WP-H1 of docs/plan-0.7.17.md, BUG-1470, BUG-1471).
 // Ideas and RE from PR #207 (own consequence cards, the AddTraitProgress credit) and PR #217 (the own Space archetype
 // tools) by IltonBJSilva, ported on the per-player store and the Actor scope.
+#ifndef HISTORY_GUEST_CELL_ONLY
 #include "history.h"
 
 #include <windows.h>
@@ -27,6 +28,7 @@
 #include "store.h"
 #include "wire/history.h"
 #include "world.h"
+#include "world_name.h"
 
 namespace coop_core {
 bool host_creature_mode(); // vote.cpp: creature.mode host (one creature, one history for everybody)
@@ -106,10 +108,14 @@ static double g_host_next;
 static uint32_t g_hook_calls, g_redirected[2], g_redirect_fails, g_seeded, g_decided[kStages], g_tx, g_cell_rx,
     g_released, g_social_wins, g_loaded, g_pick_rx;
 // ---- guest
+#endif // !HISTORY_GUEST_CELL_ONLY
 static bool g_have;
 static wire::history::Record g_mine;
 static double g_guest_next, g_cell_next, g_space_since;
-static uint32_t g_cell_sent, g_last_cell_card, g_prev_guest_mode;
+static uint32_t g_cell_sent, g_cell_sent_world, g_last_cell_card, g_prev_guest_mode;
+// BUG-2181: carry a Cell diet report across a same-campaign Cell->Creature graduation until host K_RECORD or switch.
+static uint32_t g_cell_grad_card, g_cell_grad_world;
+static uint32_t g_cell_pre_reset_card, g_cell_pre_reset_world;
 static uint32_t g_last_stage_mode, g_last_host_cards[kStages];
 static uint32_t g_rx, g_card_writes, g_progress_writes, g_cell_tx, g_local_calls, g_arch_calls, g_pick_tx,
     g_conseq_cache_flushes;
@@ -129,11 +135,22 @@ struct PendingArchetype {
 static PendingArchetype g_arch_pending;
 static uint32_t g_arch_gen = 1;
 
+static uint32_t guest_campaign_world()
+{
+    return world_name::is_planet(modes::current_world_name()) ? modes::current_world() : 0u;
+}
+
 SESSION_STATE("history.session", nullptr, [] {
     g_have = false;
     g_mine = {};
     g_guest_next = 0; // BUG-2029: apply incoming K_RECORD immediately after session/world reset
+    g_cell_next = 0;
     g_cell_sent = 0;
+    g_cell_sent_world = 0;
+    g_cell_grad_card = 0;
+    g_cell_grad_world = 0;
+    g_cell_pre_reset_card = 0;
+    g_cell_pre_reset_world = 0;
     g_last_cell_card = 0;
     g_prev_guest_mode = 0;
     g_last_stage_mode = 0;
@@ -152,12 +169,22 @@ SESSION_STATE("history.session", nullptr, [] {
     memset(g_last_host_cards, 0, sizeof g_last_host_cards);
     g_sent.clear();
     g_sent_at.clear();
-}, []() -> size_t { return (g_have ? 1 : 0) + g_sent.size() + (g_arch_pending.queued ? 1 : 0); });
+}, []() -> size_t {
+    return (g_have ? 1 : 0) + g_sent.size() + (g_arch_pending.queued ? 1 : 0) +
+           ((g_cell_sent || g_cell_grad_card || g_last_cell_card) ? 1 : 0);
+});
 WORLD_STATE("history.archetype", nullptr, [] {
     g_arch_applied = 0;
     g_arch_pending = {};
     ++g_arch_gen;
     g_guest_next = 0; // BUG-2029: apply K_RECORD immediately on world load instead of waiting 0.5 s
+    g_cell_next = 0;
+    g_cell_sent = 0;
+    g_cell_sent_world = 0;
+    g_cell_grad_card = 0;
+    g_cell_grad_world = 0;
+    g_last_cell_card = 0;
+    g_prev_guest_mode = 0;
     g_conseq_cache_epoch = 0;
     g_conseq_cache_mode = 0;
     g_space_passives_epoch = 0;
@@ -167,7 +194,46 @@ WORLD_STATE("history.archetype", nullptr, [] {
     g_picked_arch_applied = false;
     g_guest_picked_mask = 0;
     g_space_since = 0;
-}, []() -> size_t { return (g_arch_applied || g_space_archetype_applied_once || g_conseq_cache_mode || g_arch_pending.queued) ? 1 : 0; });
+}, []() -> size_t {
+    return (g_arch_applied || g_space_archetype_applied_once || g_conseq_cache_mode || g_arch_pending.queued ||
+            g_cell_sent || g_cell_grad_card || g_last_cell_card)
+               ? 1
+               : 0;
+});
+
+static void on_world_change_pre(const lifecycle::Ctx& c)
+{
+    g_cell_pre_reset_card = 0;
+    g_cell_pre_reset_world = 0;
+    const uint32_t m = game::mode_id();
+    const uint32_t cur_w = guest_campaign_world();
+    if (m == modes::kMenu || c.to_stage == kCell)
+        return;
+    // BUG-2181: preserve the Cell diet lock only across a legitimate same-campaign Cell -> (kLoad ->) Creature
+    // transition (same planet save CRC) until host K_RECORD arrives or the campaign changes.
+    if (c.from_stage == kCell && (c.to_stage == kCreature || (c.to_stage < 0 && m == modes::kLoad))) {
+        if (g_cell_sent != 0 && g_cell_sent_world != 0 && (!cur_w || cur_w == g_cell_sent_world)) {
+            g_cell_pre_reset_card = g_cell_sent;
+            g_cell_pre_reset_world = g_cell_sent_world;
+        }
+    } else if (c.from_stage < 0 && c.to_stage == kCreature && g_cell_grad_card != 0 && g_cell_grad_world != 0 &&
+               cur_w != 0 && cur_w == g_cell_grad_world) {
+        g_cell_pre_reset_card = g_cell_grad_card;
+        g_cell_pre_reset_world = g_cell_grad_world;
+    }
+}
+
+static void on_world_change_post(const lifecycle::Ctx&)
+{
+    g_cell_grad_card = g_cell_pre_reset_card;
+    g_cell_grad_world = g_cell_pre_reset_world;
+    g_cell_pre_reset_card = 0;
+    g_cell_pre_reset_world = 0;
+}
+
+LIFECYCLE_HOOK("history.cell_world_pre", lifecycle::kWorldChange, -10, on_world_change_pre, false);
+LIFECYCLE_HOOK("history.cell_world_post", lifecycle::kWorldChange, 10, on_world_change_post, false);
+#ifndef HISTORY_GUEST_CELL_ONLY
 
 static bool is_host() { return S && S->role() == net::Role::Host; }
 static bool is_guest() { return S && S->connected() && S->role() == net::Role::Client; }
@@ -690,6 +756,7 @@ static uint32_t space_card_for(const uint32_t* c)
 
 // The spare low bits report earned locks not otherwise visible in K_RECORD.
 // Creature progress already travels with the record. Keep picked bits separate.
+#endif // !HISTORY_GUEST_CELL_ONLY
 static constexpr uint8_t kEarnedFlags[4] = {2, 0, 4, 8};
 static uint8_t record_flags(const Record& r)
 {
@@ -699,6 +766,7 @@ static uint8_t record_flags(const Record& r)
             flags |= kEarnedFlags[i];
     return flags;
 }
+#ifndef HISTORY_GUEST_CELL_ONLY
 
 static void send_record(uint8_t to, const wire::history::Record& rec, double now)
 {
@@ -811,6 +879,7 @@ bool guest_awaits_own()
 
 bool midgame_pick_enabled() { return g_midgame_pick_fix && own_on(); }
 
+#endif // !HISTORY_GUEST_CELL_ONLY
 bool stage_pick_locked(int stage)
 {
     if (stage < 0 || stage >= 4)
@@ -821,12 +890,19 @@ bool stage_pick_locked(int stage)
     if ((guest_pick_locks(g_guest_picked_mask, g_mine.flags) & (1u << stage)) ||
         (g_have && (g_mine.flags & kEarnedFlags[stage])))
         return true;
-    if (stage == kCell && g_cell_sent != 0)
-        return true;
+    if (stage == kCell) {
+        const uint32_t cur_w = guest_campaign_world();
+        const bool sent_here = g_cell_sent != 0 && (g_cell_sent_world == 0 || cur_w == 0 || g_cell_sent_world == cur_w);
+        const bool grad_here =
+            g_cell_grad_card != 0 && g_cell_grad_world != 0 && cur_w != 0 && g_cell_grad_world == cur_w;
+        if (sent_here || grad_here)
+            return true;
+    }
     if (stage == kCreature && g_have && (g_mine.social > 0.f || g_mine.combat > 0.f))
         return true;
     return false;
 }
+#ifndef HISTORY_GUEST_CELL_ONLY
 
 bool can_pick_ui()
 {
@@ -1038,23 +1114,29 @@ static void guest_space(void* p, double now)
     H->run_outside_frame(apply_space_archetype_task, nullptr);
 }
 
+#endif // !HISTORY_GUEST_CELL_ONLY
 static void send_cell_card_if_changed(uint32_t v)
 {
-    if (!v || v == g_cell_sent || !S || !is_guest() || !own_on() || !host_reads_history())
+    if (!v || !S || !is_guest() || !own_on() || !host_reads_history())
+        return;
+    const uint32_t cur_w = guest_campaign_world();
+    if (v == g_cell_sent && (g_cell_sent_world == 0 || cur_w == 0 || g_cell_sent_world == cur_w))
         return;
     net::Writer w;
     w.u8(wire::history::K_CELL);
     wire::history::Cell{v}.write(w);
     if (S->send_reliable_to(0, net::MSG_PLAYER_HISTORY, w)) {
         g_cell_sent = v;
+        g_cell_sent_world = cur_w;
+        g_cell_grad_card = 0;
+        g_cell_grad_world = 0;
         g_cell_tx++;
         LOG("history: our own Cell card now %08X (told the host)", v);
     }
 }
 
-static void guest_tick(double now)
+static void guest_cell_tick(uint32_t m, double now)
 {
-    const uint32_t m = game::mode_id();
     // BUG-1687 (#1): capture Guest own_cell_card() promptly in kCell and flush immediately on kCell exit so
     // fast Cell->Creature transitions never leave Guest with a blank or Host-overwritten Cell card.
     if (m == modes::kCell && guest_here(m) && own_on() && host_reads_history()) {
@@ -1071,6 +1153,13 @@ static void guest_tick(double now)
         send_cell_card_if_changed(g_last_cell_card);
     }
     g_prev_guest_mode = m;
+}
+#ifndef HISTORY_GUEST_CELL_ONLY
+
+static void guest_tick(double now)
+{
+    const uint32_t m = game::mode_id();
+    guest_cell_tick(m, now);
     if (now < g_guest_next)
         return;
     g_guest_next = now + 0.5;
@@ -1150,6 +1239,24 @@ void tick(double now)
         guest_tick(now);
 }
 
+#endif // !HISTORY_GUEST_CELL_ONLY
+static void apply_guest_record(const wire::history::Record& v)
+{
+    bool was = g_have && (g_mine.flags & wire::history::kFlagOwn);
+    g_mine = v;
+    g_guest_picked_mask = (uint8_t)((v.flags >> 4) & 0x0Fu);
+    g_have = true;
+    g_rx++;
+    g_guest_next = 0;
+    if (game::mode_id() != modes::kCell && (v.flags & wire::history::kFlagOwn)) {
+        g_cell_grad_card = 0;
+        g_cell_grad_world = 0;
+    }
+    if (was != ((v.flags & wire::history::kFlagOwn) != 0))
+        LOG("history: the host says we play %s stage history", v.flags & wire::history::kFlagOwn ? "our own" : "the shared");
+}
+#ifndef HISTORY_GUEST_CELL_ONLY
+
 void on_message(uint8_t from, net::Reader& r)
 {
     if (!S || !g_own_fix)
@@ -1162,14 +1269,7 @@ void on_message(uint8_t from, net::Reader& r)
         for (int i = 0; i < kStages; i++)
             if (!card_ok(i, v.cards[i]))
                 return;
-        bool was = g_have && (g_mine.flags & wire::history::kFlagOwn);
-        g_mine = v;
-        g_guest_picked_mask = (uint8_t)((v.flags >> 4) & 0x0Fu);
-        g_have = true;
-        g_rx++;
-        g_guest_next = 0;
-        if (was != ((v.flags & wire::history::kFlagOwn) != 0))
-            LOG("history: the host says we play %s stage history", v.flags & wire::history::kFlagOwn ? "our own" : "the shared");
+        apply_guest_record(v);
     } else if (kind == wire::history::K_CELL && is_host() && from != 0) {
         wire::history::Cell c;
         if (!c.read(r) || !valid_card(kCell, c.card) || !own_on() || own_world::peer_elsewhere(from))
@@ -1566,3 +1666,4 @@ void init(const SkHost* host, SkMod* mod, net::Session* sess)
 }
 
 } // namespace history
+#endif // !HISTORY_GUEST_CELL_ONLY

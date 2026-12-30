@@ -11,6 +11,7 @@
 //   join (kStored)
 // * every game resolves each row against what it has (key(), design(): the keys registered here) and tells the
 //   packages of a change (on_change)
+#ifndef SPECIES_LINE_TEST_ONLY
 #include "species_line.h"
 
 #include <algorithm>
@@ -55,6 +56,7 @@ COOP_FIX("species.creature_starter_filter", "BUG-1583", g_starter_filter_fix,
          "species: never resolve or auto-select a Tribe or Civ outfit creation as a Creature-stage base species");
 
 // ---- the table (every game: as the host sent it; the host: its own) ----
+#endif // !SPECIES_LINE_TEST_ONLY
 static std::map<uint8_t, Row> g_rows;
 // ---- the line creations registered here: shared instance -> key ----
 static std::map<uint32_t, Key> g_reg;
@@ -63,6 +65,8 @@ static std::set<uint32_t> g_reg_failed; // refused here (parts this game lacks):
 static Row g_own;                                       // by the keys of this game
 static std::map<uint32_t, std::vector<uint8_t>> g_own_bundles; // shared -> our bundle
 static bool g_stored_seen = false;                      // the host answered kStored in this session
+static bool g_own_local_edit_before_stored = false;     // BUG-2203: explicit local set_* before first kStored of campaign
+static uint32_t g_own_world = 0;                        // BUG-2203: planet save CRC of the campaign g_own belongs to
 static uint32_t g_stored_creature = 0;                  // BUG-1848: pending host-stored creature to restore once planet loads
 static std::vector<uint8_t> g_own_sent;                 // the row last sent
 static bool g_own_sent_any = false;
@@ -75,14 +79,19 @@ struct HostBundle {
 };
 static std::map<uint32_t, HostBundle> g_bundles;          // shared -> the owner's bundle (for newcomers)
 static std::map<uint8_t, std::vector<uint8_t>> g_row_sent; // the resolved row last broadcast per player
-static std::set<uint8_t> g_offered;                       // guests that got their kStored answer
-static uint32_t g_store_serial = 0;                       // BUG-1793 (GAW-17): store serial when g_offered was last valid
+static std::set<uint8_t> g_offered;                       // guests that got their kStored answer for the active campaign
+static std::set<uint8_t> g_row_confirmed;                 // BUG-2203: guests with a row published/confirmed for this campaign
+static uint32_t g_store_serial = 0;                       // BUG-1793 / BUG-2203: store serial when g_store_world / g_offered were bound
+static std::string g_store_world;                         // BUG-2203: full resolved "<slot>/<planet>" of the bound store
+#ifndef SPECIES_LINE_TEST_ONLY
 // ---- receiving bundles ----
 static std::map<uint8_t, net::ChunkRx> g_rx; // per sender: one bundle at a time (reliable, in order)
 // the host: line creations a guest had registered here in this session (a cap: each is a package on the host's disk)
 static std::map<uint8_t, unsigned> g_reg_by;
 constexpr unsigned kMaxRegPerPlayer = 3 * (kMaxDesigns + 2);
+#endif // !SPECIES_LINE_TEST_ONLY
 static std::map<uint8_t, double> g_seen_at; // the host: when a guest was first seen without its kStored answer
+#ifndef SPECIES_LINE_TEST_ONLY
 // ---- what every game answers now, per player ----
 struct Resolved {
     Key k[(int)Stage::Count];
@@ -116,8 +125,10 @@ static std::vector<Sub>& subs()
     return v;
 }
 
+#endif // !SPECIES_LINE_TEST_ONLY
 static unsigned g_rows_in, g_rows_out, g_rows_refused, g_bundles_in, g_bundles_out, g_bundles_dropped, g_stored_out,
     g_stored_taken, g_changes, g_store_puts, g_sets, g_sets_refused;
+#ifndef SPECIES_LINE_TEST_ONLY
 
 // BUG-1745: paced per-peer FIFO send queue (preserves bundle-before-row ordering)
 struct OutItem {
@@ -428,8 +439,10 @@ Key own_design(uint32_t design_id)
     return it == g_own.designs.end() ? Key{} : key_of_ref(it->second);
 }
 
+#endif // !SPECIES_LINE_TEST_ONLY
 bool own_ready() { return g_line_fix && is_guest() && line_allowed() && g_stored_seen; }
 bool own_waiting() { return g_line_fix && is_guest() && !g_stored_seen; }
+#ifndef SPECIES_LINE_TEST_ONLY
 bool host_took(const Key& own)
 {
     if (!own.instance || !S || !is_guest())
@@ -492,6 +505,20 @@ static uint32_t own_pack(const Key& k)
     return shared;
 }
 
+#endif // !SPECIES_LINE_TEST_ONLY
+static uint32_t guest_planet_world()
+{
+    return world_name::is_planet(modes::current_world_name()) ? modes::current_world() : 0u;
+}
+
+static void note_local_own_edit()
+{
+    if (!g_stored_seen)
+        g_own_local_edit_before_stored = true;
+    if (uint32_t cur_w = guest_planet_world(); cur_w != 0 && g_own_world == 0)
+        g_own_world = cur_w;
+}
+
 static bool may_set()
 {
     if (!g_line_fix || !is_guest() || !line_allowed()) {
@@ -500,6 +527,13 @@ static bool may_set()
     }
     return true;
 }
+static uint32_t effective_own_creature()
+{
+    // BUG-2204: preserve a deferred host-stored creature identity while in Space so publishing
+    // Space design updates never clobbers it with an unrelated local creature or 0.
+    return g_stored_creature ? g_stored_creature : own_creature();
+}
+
 static bool own_ref(const Key& k, Ref& out, bool civ)
 {
     if (!k.instance) {
@@ -512,7 +546,7 @@ static bool own_ref(const Key& k, Ref& out, bool civ)
         H->log(M, SK_WARN, "species: %08X/%08X has no model on this game: not taken", k.instance, k.type);
         return false;
     }
-    g_own.creature = own_creature();
+    g_own.creature = effective_own_creature();
     out = civ ? civ_ref(g_own, k.instance, k.type, k.group, shared) : tribe_ref(g_own, k.instance, k.type, k.group, shared);
     return true;
 }
@@ -524,6 +558,7 @@ bool set_tribe_outfit(const Key& k)
     if (!own_ref(k, f, false))
         return false;
     g_own.tribe = f;
+    note_local_own_edit();
     g_own_next = 0;
     g_sets++;
     publish_own_line();
@@ -538,6 +573,7 @@ bool set_civ_outfit(const Key& k)
     if (!own_ref(k, f, true))
         return false;
     g_own.civ = f;
+    note_local_own_edit();
     g_own_next = 0;
     g_sets++;
     publish_own_line();
@@ -561,12 +597,14 @@ bool set_design(uint32_t design_id, const Key& k)
         f.made_for = 0;
         g_own.designs[design_id] = f;
     }
+    note_local_own_edit();
     g_own_next = 0;
     g_sets++;
     publish_own_line();
     H->log(M, SK_INFO, "species: our design %08X is %08X", design_id, k.instance);
     return true;
 }
+#ifndef SPECIES_LINE_TEST_ONLY
 
 // ---- sending ----
 static void send_bundle(int to, uint8_t owner, uint32_t shared, const std::vector<uint8_t>& data)
@@ -691,6 +729,7 @@ static void broadcast_row_ordered(uint8_t kind, uint8_t pid, const std::vector<u
             queue_row(p.id, kind, pid, bytes);
 }
 
+#endif // !SPECIES_LINE_TEST_ONLY
 // BUG-1867: true only when Guest is actively playing inside Host's planet stage (never Guest's own Planet B on hot-join).
 static bool in_host_planet_stage()
 {
@@ -699,6 +738,7 @@ static bool in_host_planet_stage()
     return stage && world_name::is_planet(modes::current_world_name()) &&
            !own_world::elsewhere() && !own_world::host_left();
 }
+#ifndef SPECIES_LINE_TEST_ONLY
 
 // CORE-10: defer line_pack / line_register DBPF writes and RegisterDatabase out of Present() via run_outside_frame
 // with session generation tokens, preserving strict bundle->row send ordering.
@@ -711,6 +751,7 @@ struct PendingRxReg {
 };
 static std::deque<PendingRxReg> g_pending_rx_reg;
 static bool g_rx_reg_queued = false;
+#endif // !SPECIES_LINE_TEST_ONLY
 static bool g_own_pack_queued = false;
 static uint32_t g_line_gen = 1;
 static uint32_t g_own_pack_gen = 0;
@@ -746,13 +787,17 @@ static void own_tick(double now)
     if (!is_guest() || !g_stored_seen || now < g_own_next)
         return;
     if (g_stored_creature != 0) {
-        if (!in_host_planet_stage())
+        if (in_host_planet_stage()) {
+            creations::restore_world_creature(g_stored_creature);
+            g_stored_creature = 0;
+        } else if (game::mode_id() != modes::kSpace) {
             return; // BUG-1848 / BUG-1867: wait until Host's planet loads before restoring stored creature and sending g_own
-        creations::restore_world_creature(g_stored_creature);
-        g_stored_creature = 0;
+        }
+        // BUG-2204: in Space, keep stored Creature restoration deferred to a matching planet while
+        // allowing independent design publication to advance.
     }
     g_own_next = now + 1.0;
-    g_own.creature = own_creature();
+    g_own.creature = effective_own_creature();
     // CORE-10: if any stored row ref lacks a packed local bundle, defer own_pack() (line_pack + line_register)
     // outside Present() before queueing bundles and row so bundle->row send ordering stays intact.
     bool need_pack = (g_own.tribe.set() && !g_own_bundles.count(g_own.tribe.shared)) ||
@@ -798,22 +843,108 @@ static void own_tick(double now)
     drain_out_peer(0);
 }
 
+static void host_prune();
+
+static void retire_host_campaign_rows()
+{
+    g_rows.clear();
+    g_offered.clear();
+    g_row_confirmed.clear();
+    g_seen_at.clear();
+    host_prune();
+    g_res_next = 0;
+}
+
+static void retire_guest_campaign_own()
+{
+    g_own = Row{};
+    g_own_bundles.clear();
+    g_own_bundles_sent.clear();
+    g_own_sent.clear();
+    g_own_sent_any = false;
+    g_stored_seen = false;
+    g_stored_creature = 0;
+    g_own_local_edit_before_stored = false;
+    g_own_next = 0;
+    g_own_world = 0;
+    publish_own_line();
+}
+
 // the host: a row changed: into the store (its memory; the file is written after the game's next save)
 static void sync_store_serial()
 {
     pstore::Store* st = store::world();
-    if (!st)
+    if (!st) {
+        if (game::mode_id() == modes::kMenu &&
+            (!g_store_world.empty() || g_store_serial != 0 || !g_rows.empty() || !g_offered.empty())) {
+            retire_host_campaign_rows();
+            g_store_world.clear();
+            g_store_serial = 0;
+        }
         return;
-    uint32_t ser = store::serial();
-    if (ser != g_store_serial) {
-        // BUG-1793 (GAW-17): a world store opened or switched (e.g. Host left Galaxy Menu and loaded
-        // a save, or switched worlds): clear g_offered so every present guest gets this world's stored
-        // outfits/designs instead of staying stuck on a menu-time empty kStored reply.
-        g_store_serial = ser;
-        g_offered.clear();
-        g_seen_at.clear();
     }
+    uint32_t ser = store::serial();
+    const std::string& w = st->world;
+    if (ser == g_store_serial && g_store_world == w)
+        return;
+    if (g_store_serial != 0) {
+        if (g_store_world == w) {
+            // Same campaign slot reopened (stage change or store hold): preserve confirmed rows and offers.
+            g_store_serial = ser;
+            return;
+        }
+        // BUG-2203: confirmed campaign switch (slot/planet changed): retire previous campaign rows and offers
+        // so destination stored rows stay intact until guests confirm fresh rows for this campaign.
+        retire_host_campaign_rows();
+        g_store_serial = ser;
+        g_store_world = w;
+        return;
+    }
+    // First store bind of an unbound campaign (g_store_serial == 0):
+    // preserve live confirmed rows only when the newly opened store has no prior row on disk for that guest
+    // (brand-new campaign's first save); otherwise clear pre-open offers/rows so disk references win (BUG-1793).
+    g_store_serial = ser;
+    g_store_world = w;
+    std::set<uint8_t> keep_confirmed;
+    for (uint8_t pid : g_row_confirmed) {
+        std::string k = store::key_of(pid);
+        if (!k.empty() && k != "host" && !st->get(k, kStoreFeature))
+            keep_confirmed.insert(pid);
+    }
+    for (auto it = g_rows.begin(); it != g_rows.end();)
+        it = keep_confirmed.count(it->first) ? std::next(it) : g_rows.erase(it);
+    for (auto it = g_offered.begin(); it != g_offered.end();)
+        it = keep_confirmed.count(*it) ? std::next(it) : g_offered.erase(it);
+    g_row_confirmed = std::move(keep_confirmed);
+    g_seen_at.clear();
+    host_prune();
+    g_res_next = 0;
 }
+
+static void on_world_change(const lifecycle::Ctx&)
+{
+    if (is_host()) {
+        sync_store_serial();
+        return;
+    }
+    if (!is_guest())
+        return;
+    const uint32_t m = game::mode_id();
+    if (m == modes::kMenu) {
+        retire_guest_campaign_own();
+        return;
+    }
+    const uint32_t cur_w = guest_planet_world();
+    if (cur_w != 0 && g_own_world != 0 && cur_w != g_own_world) {
+        retire_guest_campaign_own();
+        g_own_world = cur_w;
+        return;
+    }
+    if (cur_w != 0 && g_own_world == 0 && g_stored_seen)
+        g_own_world = cur_w;
+}
+LIFECYCLE_HOOK("species.world_change", lifecycle::kWorldChange, 0, on_world_change, false);
+
 static void store_put(uint8_t pid)
 {
     sync_store_serial();
@@ -821,7 +952,9 @@ static void store_put(uint8_t pid)
     std::string k = store::key_of(pid);
     if (!s || k.empty() || k == "host")
         return;
-    if (!g_offered.count(pid) && s->get(k, kStoreFeature))
+    if (!g_store_serial || g_store_serial != store::serial() || g_store_world != s->world)
+        return;
+    if (!g_row_confirmed.count(pid))
         return;
     auto it = g_rows.find(pid);
     std::vector<uint8_t> d = it == g_rows.end() || it->second.empty() ? std::vector<uint8_t>{} : encode(it->second);
@@ -833,26 +966,32 @@ static void store_save(pstore::Store& s, int64_t now)
     if (!g_line_fix || !is_host() || &s != store::world())
         return;
     sync_store_serial();
-    for (auto& [pid, row] : g_rows) {
+    if (!g_store_serial || g_store_serial != store::serial() || g_store_world != s.world)
+        return;
+    for (uint8_t pid : g_row_confirmed) {
         std::string k = store::key_of(pid);
         if (k.empty() || k == "host")
             continue;
-        // BUG-1793 (GAW-17): never overwrite an existing stored line before offering it to this guest.
-        if (!g_offered.count(pid) && s.get(k, kStoreFeature))
-            continue;
-        if (s.put(k, S->name_of(pid), kStoreFeature, kStoreVersion, row.empty() ? std::vector<uint8_t>{} : encode(row),
-                  now, true))
+        auto it = g_rows.find(pid);
+        std::vector<uint8_t> d =
+            it == g_rows.end() || it->second.empty() ? std::vector<uint8_t>{} : encode(it->second);
+        if (s.put(k, S->name_of(pid), kStoreFeature, kStoreVersion, std::move(d), now, true))
             g_store_puts++;
     }
 }
-static bool g_store_reg = store::add({kStoreFeature, store_save, [](const std::string&, const std::string& to) {
-                                          // the host's word: the stored row of `to` is offered to that player again
-                                          if (S)
-                                              for (auto& p : S->players())
-                                                  if (p.id != 0 && store::key_of(p.id) == to)
-                                                      g_offered.erase(p.id);
-                                      },
-                                      sync_store_serial});
+static void store_adopt(const std::string&, const std::string& to)
+{
+    // the host's word: the stored row of `to` is offered to that player again
+    if (S)
+        for (auto& p : S->players())
+            if (p.id != 0 && store::key_of(p.id) == to) {
+                g_offered.erase(p.id);
+                g_row_confirmed.erase(p.id);
+                g_rows.erase(p.id);
+            }
+}
+#ifndef SPECIES_LINE_TEST_ONLY
+static bool g_store_reg = store::add({kStoreFeature, store_save, store_adopt, sync_store_serial});
 
 static bool host_known(uint32_t shared) { return registered(shared).instance != 0; }
 
@@ -863,6 +1002,7 @@ static bool host_known(uint32_t shared) { return registered(shared).instance != 
 static bool g_row_cleared_fix = true;
 COOP_FIX("species.row_cleared", "BUG-1312", g_row_cleared_fix,
          "species: a guest that plays the world's own species again is drawn so on every game, its own included");
+#endif // !SPECIES_LINE_TEST_ONLY
 static unsigned g_rows_cleared_out;
 
 static void host_tick()
@@ -919,6 +1059,7 @@ static void host_tick()
             g_rows_cleared_out++;
         }
 }
+#ifndef SPECIES_LINE_TEST_ONLY
 
 // lifecycle-exempt: sends messages (the rows and their creations to a newcomer), called by session_glue's player_join
 void on_player_join(uint8_t id)
@@ -1047,6 +1188,7 @@ static void take_bundle(uint8_t from, net::Reader& r)
     }
 }
 
+#endif // !SPECIES_LINE_TEST_ONLY
 static void take_row(uint8_t kind, uint8_t from, net::Reader& r)
 {
     uint8_t pid = r.u8();
@@ -1062,8 +1204,12 @@ static void take_row(uint8_t kind, uint8_t from, net::Reader& r)
     if (kind == kStored) { // the host's store: ours
         if (is_host() || from != 0 || pid != S->my_id())
             return;
+        const bool keep_pre_stored_edit = !g_stored_seen && g_own_local_edit_before_stored;
         g_stored_seen = true;
+        g_own_local_edit_before_stored = false;
         g_own_next = 0;
+        if (uint32_t cur_w = guest_planet_world(); cur_w != 0)
+            g_own_world = cur_w;
         // BUG-1848 / BUG-1867: restore host-stored creature species ONLY when Guest is actually in Host's world
         // (never overwriting Guest's own Planet B on hot-join), and clear stale deferred creature when n == 0 or creature == 0.
         if (n && row.creature != 0) {
@@ -1076,17 +1222,21 @@ static void take_row(uint8_t kind, uint8_t from, net::Reader& r)
         } else {
             g_stored_creature = 0;
         }
-        bool refs = g_own.tribe.set() || g_own.civ.set() || !g_own.designs.empty();
-        if (!refs && n) { // nothing set in this session: the stored line is ours again (packed again in own_tick)
-            g_own.tribe = row.tribe;
-            g_own.civ = row.civ;
-            g_own.designs = row.designs;
+        if (!keep_pre_stored_edit) {
+            // BUG-2203: the host's kStored offer is authoritative for the active campaign; replace any
+            // references retained from an earlier campaign (or clear them when the destination has none).
+            g_own.tribe = n ? row.tribe : Ref{};
+            g_own.civ = n ? row.civ : Ref{};
+            g_own.designs = n ? row.designs : std::map<uint32_t, Ref>{};
             g_own_bundles.clear();
             g_own_bundles_sent.clear();
+            g_own_sent.clear();
             g_own_sent_any = false;
-            g_stored_taken++;
-            H->log(M, SK_INFO, "species: the host kept our line: taken (creature %08X, tribe %08X, civ %08X, %u designs)",
-                   row.creature, row.tribe.own, row.civ.own, (unsigned)row.designs.size());
+            if (n) {
+                g_stored_taken++;
+                H->log(M, SK_INFO, "species: the host kept our line: taken (creature %08X, tribe %08X, civ %08X, %u designs)",
+                       row.creature, row.tribe.own, row.civ.own, (unsigned)row.designs.size());
+            }
         }
         publish_own_line();
         return;
@@ -1096,11 +1246,18 @@ static void take_row(uint8_t kind, uint8_t from, net::Reader& r)
             g_rows_refused++;
             return;
         }
+        sync_store_serial();
+        if (!g_offered.count(pid)) {
+            // BUG-2203: ignore rows arriving before this campaign's kStored offer (e.g. in-flight from prior campaign).
+            g_rows_refused++;
+            return;
+        }
         g_rows_in++;
         if (row.empty())
             g_rows.erase(pid);
         else
             g_rows[pid] = row;
+        g_row_confirmed.insert(pid);
         store_put(pid);
         host_prune();
         g_res_next = 0;
@@ -1116,6 +1273,7 @@ static void take_row(uint8_t kind, uint8_t from, net::Reader& r)
     g_res_next = 0;
     publish_own_line();
 }
+#ifndef SPECIES_LINE_TEST_ONLY
 
 void on_message(uint8_t type, uint8_t from, net::Reader& r)
 {
@@ -1195,6 +1353,8 @@ static void session_reset()
     g_own = Row{};
     g_own_bundles.clear();
     g_stored_seen = false;
+    g_own_local_edit_before_stored = false;
+    g_own_world = 0;
     g_stored_creature = 0;
     g_own_sent.clear();
     g_own_sent_any = false;
@@ -1203,7 +1363,9 @@ static void session_reset()
     g_bundles.clear();
     g_row_sent.clear();
     g_offered.clear();
+    g_row_confirmed.clear();
     g_store_serial = 0;
+    g_store_world.clear();
     g_rx.clear();
     g_reg_by.clear();
     g_seen_at.clear();
@@ -1215,13 +1377,14 @@ static void session_reset()
 }
 SESSION_STATE("species.line", nullptr, session_reset, []() -> size_t {
     return g_rows.size() + g_reg.size() + g_reg_failed.size() + g_own_bundles.size() + g_bundles.size() +
-           g_offered.size() + g_rx.size() + g_out_q.size() + g_pending_rx_reg.size() + (g_own.empty() ? 0 : 1) +
-           (g_stored_creature ? 1 : 0);
+           g_offered.size() + g_row_confirmed.size() + g_rx.size() + g_out_q.size() + g_pending_rx_reg.size() +
+           (g_own.empty() ? 0 : 1) + (g_stored_creature ? 1 : 0);
 });
 PLAYER_STATE("species.line", [](uint8_t id) {
         g_rows.erase(id);
         g_row_sent.erase(id);
         g_offered.erase(id);
+        g_row_confirmed.erase(id);
         g_rx.erase(id);
         g_reg_by.erase(id);
         g_seen_at.erase(id);
@@ -1231,7 +1394,7 @@ PLAYER_STATE("species.line", [](uint8_t id) {
         host_prune();
         g_res_next = 0;
     },
-    [](uint8_t id) -> size_t { return g_rows.count(id) + g_row_sent.count(id) + g_offered.count(id); });
+    [](uint8_t id) -> size_t { return g_rows.count(id) + g_row_sent.count(id) + g_offered.count(id) + g_row_confirmed.count(id); });
 
 // ---- the console ----
 static std::string row_text(const Row& r)
@@ -1427,3 +1590,4 @@ void init(const SkHost* host, SkMod* mod, net::Session* sess)
 }
 
 } // namespace species
+#endif // !SPECIES_LINE_TEST_ONLY
