@@ -1103,3 +1103,39 @@ Stage E3 of `docs/plan-coop-quality.md` split the ~1,075-line `spacecoop::on_mes
 | `space_msg_world.cpp` | `spacecoop::handle_world_msg` | `K_TERRA` (4), `K_SCULPT` (7), `K_COLOUR` (8), `K_TERRA_REC` (9), `K_SUPERWEAPON` (97), `K_PLACE_OBJECT` (98), `K_ENTITY_RENAME` (101) |
 | `space_msg_combat.cpp` | `spacecoop::handle_combat_tools_msg` | `K_WORLD_COMBAT` (99), `K_TOOL_FX` (100) |
 | `spacecoop.cpp` | `spacecoop::on_message` (inline Gift/Escort/Extension dispatch) | `K_GIFT` (5), `K_GIFT_BACK` (6), `K_ESCORT_STATE` (102 -> `squadron::on_escort_state`), and `spaceext::dispatch` (10..94) |
+
+## Architectural boundaries and invariants (2026-12-29, fix/coop-815-integration)
+<a id="arch-boundaries-815"></a>
+
+Following the 107-ticket `0.8.15` audit (`BUG-2132..BUG-2238`) plus live-lab fixes (`BUG-2239`, `BUG-2240`), five
+structural boundaries are now enforced in code and automated build gates:
+
+* **Object-level dependency gate (`Makefile` `unit-symbols`, `tools/dep_cycles.py`).** Every candidate build verifies
+  `net_out_edges == 0` (`--forbid-net-out`: `mods/coop/net/` never links to gameplay TUs) and enforces 8 forbidden
+  directed edges: `store.cpp -> world.cpp`, `creations.cpp -> species_line.cpp`, `space_map.cpp -> spacecoop.cpp`,
+  `adventure.cpp -> mirror_fx.cpp`, `modes.cpp -> cellsync.cpp`, `game.cpp -> puppets.cpp`,
+  `space_allies.cpp -> space_contracts.cpp`, and `world.cpp -> civ_rivals.cpp` (cutting total reciprocal pairs from
+  189 to 185, and excluding `coop.cpp`/`game.cpp`/`session_glue.cpp` from 140 to 137).
+* **Single-owner Space dispatch state (`mods/coop/spacecoop.cpp`, `mods/coop/space_logic.h`).** All mutable dispatch
+  containers (`g_partner_events` via `spacelogic::PartnerEventsTable`, `g_pending_destroy_cities`, mission queues,
+  off-planet superweapon/building/monolith/rename queues, partner UFO flag sync, and receiver throttles) are private
+  to `spacecoop.cpp` behind narrow helper functions in `space_dispatch_internal.h` (reducing reverse data symbols
+  from `space_msg_*.cpp -> spacecoop.cpp` from 68 to 34 and `space_dispatch_internal.h` `extern` lines from 53 to 20).
+* **Owned outside-frame callbacks (`sdk/include/sporekit.h`).** `SkHost::run_outside_frame_owned` and
+  `sk_post_outside_frame` guarantee destructor cleanup when queued tasks are discarded at unload (`BUG-2221`), with
+  zero raw `new std::function` outside-frame allocations remaining in `mods/` (down from 29 to 0). Outside-frame
+  wakeup coalescing preserves the per-frame budget (`BUG-2219`) and frame-only console tasks no longer stall unrelated
+  main-thread work in `frames=loop` (`BUG-2225`).
+* **Explicit persistence and lifecycle boundaries (`mods/coop/store.cpp`, `mods/coop/lifecycle.h`).** `StoreHost`
+  distinguishes unresolved profile paths and read errors from genuine missing files (`BUG-2215`), exposes open reason
+  and campaign key to `store::Feature` handlers (`BUG-2226`, `BUG-2227`, `BUG-2232`), and guards adoption and capped
+  record serialization against silent truncation (`BUG-2140`, `BUG-2150`, `BUG-2170`, `BUG-2233`, `BUG-2238`).
+  `lifecycle::Fanout` enforces exception-safe dispatch (`BUG-2216`), consistent nested event order (`BUG-2214`), and
+  synchronous ownership release separated from deferred game-object teardown (`BUG-2220`, `BUG-2222`, `BUG-2223`,
+  `BUG-2237`).
+* **Reusable network packet and payload buffers (`mods/coop/net/connection.cpp`, `mods/coop/net/session.cpp`).**
+  `Connection::build_packet` reuses caller-supplied `std::vector<uint8_t>` capacity (`Session::tx_pkt_`), and
+  `Connection::unrel_out_` uses `std::deque` with a bounded 64-entry buffer recycle pool (`kUnrelPoolCap`), cutting
+  hot-path packet-flush heap allocations by 96.4% and doubling throughput (2.14x on 100,000-packet bursts) with
+  identical wire bytes.
+
