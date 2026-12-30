@@ -1003,3 +1003,10 @@ See [BUG-2221](tickets/BUG-2221-dropping-queued-mod-callbacks-at-unload-leaves-o
 In a queue fixture enter loop frames, queue a frame-only counter followed by a normal counter and pump
 for 60 frames. Neither runs until a Present frame.
 See [BUG-2225](tickets/BUG-2225-a-frame-only-test-task-blocks-unrelated-main-thr.md) for evidence and controls.
+
+## An F9 fallback click follows a reassigned row during the half-second input lock wait (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2234"></a>
+
+Click a dynamic Space row under the input lock. Replace its action on the next refresh while keeping the
+same button caption. The fallback can invoke the replacement.
+See [BUG-2234](tickets/BUG-2234-an-f9-fallback-click-follows-a-reassigned-row-du.md) for evidence and controls.
