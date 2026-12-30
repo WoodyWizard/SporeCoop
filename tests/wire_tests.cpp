@@ -37,6 +37,9 @@
 #define WSYNC_PORTABLE_ONLY
 #include "wsync.h"
 #undef WSYNC_PORTABLE_ONLY
+#define VOTE_WIRE_ONLY
+#include "vote.cpp"
+#undef VOTE_WIRE_ONLY
 
 static int g_fail = 0;
 static int g_golden = 0;
@@ -2016,6 +2019,52 @@ static void test_wsync_wire()
     rejects<wsync::Packet>("wsync WSTATE marker page count zero", zero_pg);
 }
 
+static void test_vote_wire()
+{
+    // Legacy 0.8.15 MSG_VOTE payload (active, left, text, editor, flags, round; no next_stage).
+    coop_core::VoteMsg leg;
+    leg.active = true;
+    leg.left = 60;
+    leg.text = "Go";
+    leg.has_editor = true;
+    leg.editor = 0u;
+    leg.has_flags = true;
+    leg.flags = 2u;
+    leg.has_round = true;
+    leg.round = 1u;
+    leg.has_next_stage = false;
+    net::Writer lleg;
+    lleg.u8(1); lleg.u8(60); lleg.str8("Go"); lleg.u32(0); lleg.u8(2); lleg.u32(1);
+    golden("vote MSG_VOTE legacy 0.8.15", leg,
+           "01 3c 02 476f 00000000 02 01000000", &lleg);
+
+    // Extended MSG_VOTE with optional trailing u8 next_stage (BUG-2157).
+    coop_core::VoteMsg ext = leg;
+    ext.flags = 10u; // kVoteAction | kVoteResetReady
+    ext.round = 2u;
+    ext.has_next_stage = true;
+    ext.next_stage = (uint8_t)rivals::Stage::Creature;
+    golden("vote MSG_VOTE next_stage", ext,
+           "01 3c 02 476f 00000000 0a 02000000 01", nullptr);
+
+    // Offer packet (stops after flags, no round or next_stage).
+    coop_core::VoteMsg offer;
+    offer.active = false;
+    offer.left = 90;
+    offer.text = "Ev";
+    offer.has_editor = true;
+    offer.editor = 0x12345678u;
+    offer.has_flags = true;
+    offer.flags = 1u;
+    offer.has_round = false;
+    offer.has_next_stage = false;
+    golden("vote MSG_VOTE offer", offer,
+           "00 5a 02 4576 78563412 01", nullptr);
+
+    // Truncated required header rejected.
+    rejects<coop_core::VoteMsg>("vote MSG_VOTE trunc", {1, 60, 5, 'A'});
+}
+
 int main()
 {
     printf("wire golden bytes\n");
@@ -2039,6 +2088,7 @@ int main()
     test_cell();
     test_civ();
     test_wsync_wire();
+    test_vote_wire();
     printf(g_fail ? "wire_tests: FAILED (%d)\n" : "wire_tests: %d message kinds, ALL OK\n", g_fail ? g_fail : g_golden);
     return g_fail ? 1 : 0;
 }

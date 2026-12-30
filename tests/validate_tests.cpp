@@ -39,6 +39,9 @@
 #define WSYNC_PORTABLE_ONLY
 #include "wsync.h"
 #undef WSYNC_PORTABLE_ONLY
+#define VOTE_PURE_ONLY
+#include "vote.cpp"
+#undef VOTE_PURE_ONLY
 #include "realign_rule.h"
 #include "model_paint.h"
 #define COOP_UI_PURE_HELPERS_ONLY
@@ -2876,6 +2879,181 @@ static void test_bug2231_marker_paging_and_completeness()
     }
 }
 
+// BUG-2157: cross-locale MSG_VOTE target stage & banner rendering across all 5x5 language pairs,
+// ready-reset after mode toggle, non-transition votes, and legacy 0.8.15 senders.
+static void test_bug2157_vote_next_stage_cross_locale()
+{
+    printf("MSG_VOTE stable destination across all 5x5 locales (BUG-2157)\n");
+    const i18n::Lang saved_lang = i18n::lang();
+    const bool saved_auto = i18n::is_auto();
+
+    constexpr uint8_t kVoteAction = 2;
+    constexpr uint8_t kVoteSuperweapon = 4;
+    constexpr uint8_t kVoteResetReady = 8;
+
+    // 1. All 25 ordered (host, guest) pairs across all 5 locales for Cell -> Creature (initial + after ready reset).
+    for (bool reset_ready : {false, true}) {
+        for (int h = 0; h < (int)i18n::Lang::Count; h++) {
+            for (int g = 0; g < (int)i18n::Lang::Count; g++) {
+                i18n::set_lang((i18n::Lang)h);
+                coop_core::VoteMsg tx;
+                tx.active = true;
+                tx.left = 60;
+                tx.text = std::string("Host") + i18n::tr(" wants to move on to the Creature stage");
+                tx.editor = 0;
+                tx.flags = (uint8_t)(kVoteAction | (reset_ready ? kVoteResetReady : 0));
+                tx.round = reset_ready ? 2u : 1u;
+                tx.has_next_stage = true;
+                tx.next_stage = (uint8_t)rivals::Stage::Creature;
+
+                net::Writer w;
+                tx.write(w);
+
+                // Guest receives in its own locale.
+                i18n::set_lang((i18n::Lang)g);
+                net::Reader r(w.data.data(), w.size());
+                coop_core::VoteMsg rx;
+                CHECK(rx.read(r));
+                CHECK(rx.has_next_stage && rx.next_stage == (uint8_t)rivals::Stage::Creature);
+                const uint8_t ns = coop_core::resolve_vote_next_stage(
+                    rx.active, rx.has_next_stage, rx.next_stage, rivals::kModeCell, false, false, rx.text);
+                CHECK(ns == (uint8_t)rivals::Stage::Creature);
+
+                // Banner must render stage & next mode in the guest's local language (not raw host fallback text).
+                const rivals::StageMode m = reset_ready ? rivals::StageMode::Rivals : rivals::StageMode::Together;
+                const std::string banner =
+                    coop_core::format_vote_banner("Host", ns, rx.text, true, m, 1, 2, rx.left);
+                const char* loc_stage = i18n::tr(rivals::stage_name(rivals::Stage::Creature, false),
+                                                 rivals::stage_name(rivals::Stage::Creature, true));
+                const char* loc_mode = i18n::tr(rivals::mode_name(m, false), rivals::mode_name(m, true));
+                CHECK(banner.find(loc_stage) != std::string::npos);
+                CHECK(banner.find(std::string("[") + loc_mode + "]") != std::string::npos);
+            }
+        }
+    }
+
+    // 2. Non-transition votes (action/superweapon/regular editor) carry Stage::None and never misclassify,
+    //    even if custom text mentions a stage name.
+    {
+        i18n::set_lang(i18n::Lang::Ru);
+        coop_core::VoteMsg tx;
+        tx.active = true;
+        tx.left = 60;
+        tx.text = "Host wants to fire superweapon (Creature stage test)";
+        tx.editor = 0;
+        tx.flags = kVoteAction | kVoteSuperweapon;
+        tx.round = 3u;
+        tx.has_next_stage = true;
+        tx.next_stage = (uint8_t)rivals::Stage::None;
+        net::Writer w;
+        tx.write(w);
+
+        i18n::set_lang(i18n::Lang::En);
+        net::Reader r(w.data.data(), w.size());
+        coop_core::VoteMsg rx;
+        CHECK(rx.read(r) && rx.has_next_stage && rx.next_stage == (uint8_t)rivals::Stage::None);
+        const uint8_t ns = coop_core::resolve_vote_next_stage(
+            rx.active, rx.has_next_stage, rx.next_stage, rivals::kModeCiv, false, false, rx.text);
+        CHECK(ns == (uint8_t)rivals::Stage::None);
+        const std::string banner =
+            coop_core::format_vote_banner("Host", ns, rx.text, true, rivals::StageMode::Rivals, 1, 2, rx.left);
+        CHECK(banner.find(rx.text) != std::string::npos);
+    }
+
+    // 3. Legacy 0.8.15 sender (no trailing next_stage byte) retains text & editor fallbacks,
+    //    and legacy non-transition votes still resolve Stage::None.
+    {
+        net::Writer lw;
+        lw.u8(1);
+        lw.u8(55);
+        lw.str8("Host wants to move on to the Creature stage");
+        lw.u32(0);
+        lw.u8(kVoteAction);
+        lw.u32(4u);
+        net::Reader lr(lw.data.data(), lw.size());
+        coop_core::VoteMsg rx;
+        CHECK(rx.read(lr) && !rx.has_next_stage);
+        i18n::set_lang(i18n::Lang::Ru);
+        CHECK(coop_core::resolve_vote_next_stage(rx.active, rx.has_next_stage, rx.next_stage,
+                                                 rivals::kModeCell, false, false, rx.text) ==
+              (uint8_t)rivals::Stage::Creature);
+
+        // Legacy non-transition vote keeps Stage::None.
+        net::Writer lw2;
+        lw2.u8(1);
+        lw2.u8(50);
+        lw2.str8("Host wants to test an action");
+        lw2.u32(0);
+        lw2.u8(kVoteAction);
+        lw2.u32(5u);
+        net::Reader lr2(lw2.data.data(), lw2.size());
+        coop_core::VoteMsg rx2;
+        CHECK(rx2.read(lr2) && !rx2.has_next_stage);
+        CHECK(coop_core::resolve_vote_next_stage(rx2.active, rx2.has_next_stage, rx2.next_stage,
+                                                 rivals::kModeCell, false, false, rx2.text) ==
+              (uint8_t)rivals::Stage::None);
+    }
+
+    // 4. Legacy 0.8.15 guest reader ignores trailing next_stage byte cleanly.
+    {
+        coop_core::VoteMsg tx;
+        tx.active = true;
+        tx.left = 45;
+        tx.text = "Host wants to move on to the Creature stage";
+        tx.editor = 0;
+        tx.flags = kVoteAction | kVoteResetReady;
+        tx.round = 9u;
+        tx.has_next_stage = true;
+        tx.next_stage = (uint8_t)rivals::Stage::Creature;
+        net::Writer w;
+        tx.write(w);
+
+        net::Reader leg(w.data.data(), w.size());
+        CHECK(leg.u8() == 1 && leg.u8() == 45 && leg.str8() == tx.text);
+        CHECK(leg.u32() == 0 && leg.u8() == (kVoteAction | kVoteResetReady) && leg.u32() == 9u);
+        CHECK(leg.ok() && leg.left() == 1);
+    }
+
+    // 5. All four stage transitions (Creature, Tribe, Civ, Space), out-of-range normalization, and inactive clear.
+    {
+        for (uint8_t s = 1; s < (uint8_t)rivals::kStages; s++) {
+            coop_core::VoteMsg tx;
+            tx.active = true;
+            tx.left = 60;
+            tx.text = "Opaque";
+            tx.editor = 0;
+            tx.flags = kVoteAction;
+            tx.round = 10u + s;
+            tx.has_next_stage = true;
+            tx.next_stage = s;
+            net::Writer w;
+            tx.write(w);
+            net::Reader r(w.data.data(), w.size());
+            coop_core::VoteMsg rx;
+            CHECK(rx.read(r) && rx.has_next_stage && rx.next_stage == s);
+            CHECK(coop_core::resolve_vote_next_stage(rx.active, rx.has_next_stage, rx.next_stage,
+                                                     rivals::kModeCell, false, false, rx.text) == s);
+        }
+        // Invalid stage value normalizes to Stage::None; inactive vote returns Stage::None.
+        CHECK(coop_core::resolve_vote_next_stage(true, true, 99u, rivals::kModeCell, false, false,
+                                                 "Host wants to move on to the Creature stage") ==
+              (uint8_t)rivals::Stage::None);
+        CHECK(coop_core::resolve_vote_next_stage(false, true, (uint8_t)rivals::Stage::Creature,
+                                                 rivals::kModeCell, false, false,
+                                                 "Host wants to move on to the Creature stage") ==
+              (uint8_t)rivals::Stage::None);
+        // Legacy Russian host (no next_stage byte) with English guest also resolves cleanly via fallback.
+        i18n::set_lang(i18n::Lang::Ru);
+        const std::string ru_text = std::string("Host") + i18n::tr(" wants to move on to the Creature stage");
+        i18n::set_lang(i18n::Lang::En);
+        CHECK(coop_core::resolve_vote_next_stage(true, false, (uint8_t)rivals::Stage::None,
+                                                 rivals::kModeCell, false, false, ru_text) ==
+              (uint8_t)rivals::Stage::Creature);
+    }
+
+    i18n::set_lang(saved_lang, saved_auto);
+}
+
 int main(int argc, char** argv)
 {
     g_nofix = argc > 1 && std::string(argv[1]) == "--nofix";
@@ -2916,6 +3094,7 @@ int main(int argc, char** argv)
     test_bug2151_downstream_generation_reset();
     test_bug2230_wsync_freshness_units();
     test_bug2231_marker_paging_and_completeness();
+    test_bug2157_vote_next_stage_cross_locale();
     if (g_fail) {
         printf("%d FAILED\n", g_fail);
         return 1;

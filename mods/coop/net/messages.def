@@ -186,7 +186,7 @@ MSG(40, UFO_STATE,    U,  Host,  Module,    Squadron,    Both,   space,     "NPC
 MSG(41, UFO_HIT,      R,  Guest, Module,    Squadron,    Both,   space,     "u16 ship id, f32 damage, i32 type, vec3 dir")
 // Direct damage can append u32 mode, u32 world to fence delivery across jumps.
 MSG(42, UFO_DAMAGE,   R,  Host,  Module,    Squadron,    Both,   space,     "f32 damage, i32 type, vec3 dir, u16 attacker ship id")
-MSG(43, VOTE,         R,  Host,  Session,   Vote,        Client, creature,  "the evolution vote: u8 active, u8 seconds, str8 text, u32 editor, u8 flags, optional u32 round")
+MSG(43, VOTE,         R,  Host,  Session,   Vote,        Client, creature,  "the evolution vote: u8 active, u8 seconds, str8 text, u32 editor, u8 flags, optional u32 round, optional u8 next_stage")
 MSG(44, CELL_KO,      R,  Any,   HostWorld, Cell,        Both,   cell,      "u8 player, u8 state, u8 tenths left, u8 revive progress (the host relays it)")
 MSG(45, CREATION,     R,  Any,   Session,   Creation,    Both,   creations, "reliable chunks of a player's creation")
 MSG(46, ROLE,         R,  Guest, Session,   Role,        Host,   civ,       "u8 role (Civilization: none, military, economic, religious)")

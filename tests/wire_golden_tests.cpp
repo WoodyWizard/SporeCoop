@@ -49,6 +49,9 @@
 #define WSYNC_PORTABLE_ONLY
 #include "wsync.h"
 #undef WSYNC_PORTABLE_ONLY
+#define VOTE_WIRE_ONLY
+#include "vote.cpp"
+#undef VOTE_WIRE_ONLY
 
 namespace {
 
@@ -1808,6 +1811,31 @@ void test_wsync_golden()
                37);
 }
 
+void test_vote_golden()
+{
+    coop_core::VoteMsg leg;
+    leg.active = true;
+    leg.left = 60;
+    leg.text = "Go";
+    leg.has_editor = true;
+    leg.editor = 0u;
+    leg.has_flags = true;
+    leg.flags = 2u;
+    leg.has_round = true;
+    leg.round = 1u;
+    leg.has_next_stage = false;
+    golden_opt("coop_core::VoteMsg(legacy_0815)", leg,
+               "01 3c 02 476f 00000000 02 01000000", 5);
+
+    coop_core::VoteMsg ext = leg;
+    ext.flags = 10u;
+    ext.round = 2u;
+    ext.has_next_stage = true;
+    ext.next_stage = (uint8_t)rivals::Stage::Creature;
+    golden_opt("coop_core::VoteMsg(next_stage)", ext,
+               "01 3c 02 476f 00000000 0a 02000000 01", 5);
+}
+
 } // namespace
 
 int main()
@@ -1842,6 +1870,7 @@ int main()
     test_dna();
     test_net_protocol();
     test_wsync_golden();
+    test_vote_golden();
 
     if (g_fail) {
         printf("wire_golden_tests: FAILED (%d failures, %d golden vectors, %d checks)\n", g_fail, g_golden, g_checks);

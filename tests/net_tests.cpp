@@ -50,6 +50,9 @@
 #define WSYNC_PORTABLE_ONLY
 #include "wsync.h"
 #undef WSYNC_PORTABLE_ONLY
+#define VOTE_WIRE_ONLY
+#include "vote.cpp"
+#undef VOTE_WIRE_ONLY
 
 using namespace net;
 
@@ -10013,6 +10016,97 @@ static void test_bug2231_wsync_marker_paging()
     }
 }
 
+// BUG-2157: MSG_VOTE trailing destination stage delivered over reliable Connection transport
+// (initial Cell->Creature vote, kVoteResetReady mode toggle, non-transition vote, end, and legacy peer).
+static void test_bug2157_vote_next_stage_transport()
+{
+    printf("MSG_VOTE destination stage over reliable net::Connection (BUG-2157)\n");
+    Connection host, guest;
+    uint32_t now = 1000;
+    std::vector<coop_core::VoteMsg> got;
+    auto exchange = [&] {
+        std::vector<uint8_t> pkt;
+        while (host.build_packet(now, pkt)) {
+            CHECK(guest.on_packet(pkt.data(), pkt.size(), now, [&](uint8_t type, Reader& r) {
+                CHECK(type == MSG_VOTE);
+                coop_core::VoteMsg m;
+                CHECK(m.read(r));
+                got.push_back(std::move(m));
+            }));
+            pkt.clear();
+            now += 10;
+        }
+    };
+
+    // 1. Initial Cell -> Creature vote with localized Russian text.
+    {
+        coop_core::VoteMsg v;
+        v.active = true;
+        v.left = 60;
+        v.text = "Host wants_ru";
+        v.editor = 0;
+        v.flags = 2; // kVoteAction
+        v.round = 1;
+        v.has_next_stage = true;
+        v.next_stage = (uint8_t)rivals::Stage::Creature;
+        Writer w;
+        v.write(w);
+        host.send_reliable(MSG_VOTE, w);
+        exchange();
+        CHECK(got.size() == 1 && got.back().active && got.back().has_next_stage &&
+              got.back().next_stage == (uint8_t)rivals::Stage::Creature && got.back().round == 1u);
+    }
+
+    // 2. Host toggles next-stage mode and broadcasts kVoteResetReady with round 2.
+    {
+        coop_core::VoteMsg v;
+        v.active = true;
+        v.left = 60;
+        v.text = "Host wants_ru";
+        v.editor = 0;
+        v.flags = 2 | 8; // kVoteAction | kVoteResetReady
+        v.round = 2;
+        v.has_next_stage = true;
+        v.next_stage = (uint8_t)rivals::Stage::Creature;
+        Writer w;
+        v.write(w);
+        host.send_reliable(MSG_VOTE, w);
+        exchange();
+        CHECK(got.size() == 2 && got.back().has_next_stage &&
+              got.back().next_stage == (uint8_t)rivals::Stage::Creature &&
+              (got.back().flags & 8) != 0 && got.back().round == 2u);
+    }
+
+    // 3. Vote ends (active=0) -> next_stage clears to Stage::None.
+    {
+        coop_core::VoteMsg v;
+        v.active = false;
+        v.left = 0;
+        v.text = "Host wants_ru";
+        v.editor = 0;
+        v.flags = 0;
+        v.round = 0;
+        v.has_next_stage = true;
+        v.next_stage = (uint8_t)rivals::Stage::Creature; // write() forces None when !active
+        Writer w;
+        v.write(w);
+        host.send_reliable(MSG_VOTE, w);
+        exchange();
+        CHECK(got.size() == 3 && !got.back().active && got.back().has_next_stage &&
+              got.back().next_stage == (uint8_t)rivals::Stage::None);
+    }
+
+    // 4. Legacy 0.8.15 host (stops after round) -> decoded with has_next_stage == false.
+    {
+        Writer lw;
+        lw.u8(1); lw.u8(50); lw.str8("Host wants to move on to the Creature stage");
+        lw.u32(0); lw.u8(2); lw.u32(3);
+        host.send_reliable(MSG_VOTE, lw);
+        exchange();
+        CHECK(got.size() == 4 && got.back().active && !got.back().has_next_stage && got.back().round == 3u);
+    }
+}
+
 int main(int argc, char** argv)
 {
     if (argc == 2 && std::string(argv[1]) == "--fakepeer-host")
@@ -10234,6 +10328,7 @@ int main(int argc, char** argv)
         {"test_bug2161_world_drain_prefix_boundary", test_bug2161_world_drain_prefix_boundary},
         {"test_bug2230_wsync_row_ordering_and_rebind", test_bug2230_wsync_row_ordering_and_rebind},
         {"test_bug2231_wsync_marker_paging", test_bug2231_wsync_marker_paging},
+        {"test_bug2157_vote_next_stage_transport", test_bug2157_vote_next_stage_transport},
     };
     for (const auto& name : g_only) {
         if (std::none_of(std::begin(tests), std::end(tests), [&](auto& t) { return name == t.first; })) {
