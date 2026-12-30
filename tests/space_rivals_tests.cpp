@@ -9,6 +9,7 @@
 #include "space_adv_dbpf_logic.h"
 #include "space_allies.h"
 #include "space_dispatch_logic.h"
+#include "space_finale.h"
 #include "space_rivals_logic.h"
 #include "wire/space_core.h"
 
@@ -2046,6 +2047,26 @@ int main()
     test_pass4_space_rivals_and_eco_fixes();
     test_pass4_sga13_sga14_adventure_dbpf();
     test_stage_e3_space_dispatch_characterization();
+    // BUG-2206 Rivals control: in Space Rivals mode, a peer reaching the Galactic Core records
+    // reached_by for Chronicle/status but never creates a shared Together Staff of Life obligation
+    // or grants Staff of Life even if the visitor leaves and cargo restoration finishes.
+    {
+        spacefinale::CoreRewardState st;
+        spacefinale::on_partner_core_entry(st, 1, "Rival", 5u, /*is_rivals=*/true, /*solo_other_save=*/false,
+                                           /*has_entered_core=*/false, /*has_core_tools=*/false);
+        CHECK(!st.pending_gift.active, "BUG-2206 Rivals control: no Together gift recorded in Rivals");
+        spacefinale::forget_peer(st, 1);
+        spacefinale::RewardTickInput in;
+        in.now = 20.0;
+        in.world_epoch = 5u;
+        in.my_id = 2;
+        in.is_rivals = true;
+        in.in_space = true;
+        in.context = 1;
+        std::string from;
+        CHECK(!spacefinale::evaluate_reward_tick(st, in, from),
+              "BUG-2206 Rivals control: reward_tick never schedules Staff of Life in Rivals");
+    }
     printf("space_rivals_tests: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail ? 1 : 0;
 }

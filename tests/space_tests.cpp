@@ -19,6 +19,7 @@
 #include "ship_editor_logic.h"
 #include "space_allies.h"
 #include "space_contracts.h"
+#include "space_finale.h"
 #include "space_kept.h"
 #include "space_logic.h"
 #include "space_rivals_logic.h"
@@ -5293,6 +5294,259 @@ int main()
             CHECK(!g2.st.pending_armada.valid);
             g2.flush(70.0);
             CHECK(g2.raids == 0 && !g2.st.guest_wave_on && g2.left_reports == 0);
+        }
+    }
+    // BUG-2206: Space finale must keep an earned Together Staff of Life gift as an obligation of the
+    // recipient's world when the only Core visitor departs during cargo restoration or cinematic/UI
+    // busyness, consume it only on confirmed tool flag, and reject slot reuse, world replacement,
+    // solo Space saves, and Rivals mode.
+    {
+        printf("Space finale pending Staff of Life across visitor departure (BUG-2206)\n");
+        using namespace spacefinale;
+        struct FinaleRecipient {
+            uint8_t my_id = 2;
+            uint32_t epoch = 5;
+            bool is_rivals = false;
+            bool in_space = true;
+            bool has_player = true;
+            bool has_msg_mgr = true;
+            bool has_entered_flag = false;
+            bool has_core_tools = false;
+            bool local_entered = false;
+            bool busy = false;
+            int context = 1;
+            bool enter_pending = false;
+            bool hold_grants = false;
+            bool solo_other_save = false;
+            bool msg_sets_flag = true;
+            bool callback_queued = false;
+            int tool_messages = 0;
+            int achievements = 0;
+            std::string last_from;
+            CoreRewardState st;
+
+            void recv_core_entry(uint8_t peer_id, const std::string& name)
+            {
+                if (solo_other_save) {
+                    if (!has_entered_flag)
+                        st.reward_other_save++;
+                    return;
+                }
+                on_partner_core_entry(st, peer_id, name, epoch, is_rivals, solo_other_save, has_entered_flag,
+                                      has_core_tools);
+            }
+
+            void peer_leaves(uint8_t peer_id) { forget_peer(st, peer_id); }
+
+            void tick_once(double now)
+            {
+                RewardTickInput in;
+                in.now = now;
+                in.world_epoch = epoch;
+                in.my_id = my_id;
+                in.is_rivals = is_rivals;
+                in.in_space = in_space;
+                in.has_staff_flag = has_core_tools;
+                in.has_entered_flag = has_entered_flag;
+                in.local_entered_this_session = local_entered;
+                in.busy = busy;
+                in.context = context;
+                in.enter_pending = enter_pending;
+                in.hold_grants = hold_grants;
+                in.gate_solo_save = true;
+                in.solo_other_save = solo_other_save;
+                std::string from;
+                if (evaluate_reward_tick(st, in, from))
+                    callback_queued = true;
+            }
+
+            void flush()
+            {
+                if (!callback_queued)
+                    return;
+                callback_queued = false;
+                GiveRewardInput in;
+                in.world_epoch = epoch;
+                in.in_space = in_space;
+                in.has_player = has_player;
+                in.is_rivals = is_rivals;
+                in.busy = busy;
+                in.context = context;
+                in.gate_solo_save = true;
+                in.solo_other_save = solo_other_save;
+                in.hold_grants = hold_grants;
+                in.has_core_tools = has_core_tools;
+                in.has_msg_mgr = has_msg_mgr;
+                auto act = begin_give_reward(st, in);
+                if (act != GiveRewardAction::SendToolMessage)
+                    return;
+                tool_messages++;
+                achievements++;
+                last_from = st.reward_from;
+                if (msg_sets_flag)
+                    has_core_tools = true;
+                finish_give_reward(st, has_core_tools);
+            }
+
+            void run_ticks(int from_t, int to_t)
+            {
+                for (int t = from_t; t <= to_t; ++t) {
+                    tick_once((double)t);
+                    flush();
+                }
+            }
+        };
+
+        // 1. Control: ready immediately -> 1 tool message, 1 achievement, consumed cleanly.
+        {
+            FinaleRecipient r;
+            r.recv_core_entry(1, "Visitor");
+            r.run_ticks(10, 50);
+            CHECK(r.tool_messages == 1 && r.achievements == 1 && r.has_core_tools && !r.st.pending_gift.active);
+            CHECK(r.last_from == "Visitor");
+        }
+
+        // 2. Control: cargo restore with visitor still present -> 0 early, 1 grant after restore ends.
+        {
+            FinaleRecipient r;
+            r.hold_grants = true;
+            r.recv_core_entry(1, "Visitor");
+            r.tick_once(10.0);
+            r.flush();
+            CHECK(r.tool_messages == 0);
+            r.hold_grants = false;
+            r.run_ticks(11, 50);
+            CHECK(r.tool_messages == 1 && r.achievements == 1 && r.has_core_tools && !r.st.pending_gift.active);
+        }
+
+        // 3. Regression: 3-player Together, only Core visitor leaves during cargo restoration ->
+        // remaining player receives Staff of Life and Achievement 42 exactly once when restore finishes.
+        {
+            FinaleRecipient r;
+            r.hold_grants = true;
+            r.recv_core_entry(1, "Visitor");
+            CHECK(r.st.pending_gift.active && r.st.pending_gift.world_epoch == 5);
+            r.tick_once(10.0);
+            r.flush();
+            CHECK(r.tool_messages == 0);
+            r.peer_leaves(1);
+            CHECK(r.st.reached_by.empty());
+            CHECK(r.st.pending_gift.active);
+            r.hold_grants = false;
+            r.run_ticks(11, 50);
+            CHECK(r.tool_messages == 1 && r.achievements == 1 && r.has_core_tools);
+            CHECK(!r.st.pending_gift.active && r.last_from == "Visitor");
+        }
+
+        // 4. Regression: only Core visitor leaves while cinematic/UI is active (busy=true) ->
+        // remaining player receives Staff of Life once when cinematic ends.
+        {
+            FinaleRecipient r;
+            r.busy = true;
+            r.recv_core_entry(1, "Visitor");
+            r.tick_once(10.0);
+            r.flush();
+            CHECK(r.tool_messages == 0);
+            r.peer_leaves(1);
+            CHECK(r.st.reached_by.empty());
+            r.busy = false;
+            r.run_ticks(11, 50);
+            CHECK(r.tool_messages == 1 && r.achievements == 1 && r.has_core_tools);
+            CHECK(!r.st.pending_gift.active && r.last_from == "Visitor");
+        }
+
+        // 5. Regression: unconfirmed tool flag keeps obligation alive for retry; consumed once confirmed.
+        {
+            FinaleRecipient r;
+            r.hold_grants = true;
+            r.msg_sets_flag = false;
+            r.recv_core_entry(1, "Visitor");
+            r.tick_once(10.0);
+            r.flush();
+            r.peer_leaves(1);
+            r.hold_grants = false;
+            r.tick_once(13.0);
+            r.flush();
+            CHECK(r.tool_messages == 1 && !r.has_core_tools && r.st.reward_fails == 1 && r.st.pending_gift.active);
+            r.msg_sets_flag = true;
+            r.run_ticks(14, 50);
+            CHECK(r.tool_messages == 2 && r.has_core_tools && r.st.rewards == 1 && !r.st.pending_gift.active);
+        }
+
+        // 6. Slot reuse isolation: Visitor leaves slot 1, Newcomer joins slot 1.
+        // Recipient does not retain departed slot 1 in reached_by and gets gift once crediting Visitor;
+        // Newcomer in reused slot 1 receives nothing from departed Visitor.
+        {
+            FinaleRecipient recipient;
+            recipient.hold_grants = true;
+            recipient.recv_core_entry(1, "Visitor");
+            recipient.peer_leaves(1);
+            CHECK(recipient.st.reached_by.count(1) == 0);
+            recipient.hold_grants = false;
+            recipient.run_ticks(11, 50);
+            CHECK(recipient.tool_messages == 1 && recipient.last_from == "Visitor" && !recipient.st.pending_gift.active);
+            CHECK(recipient.st.reached_by.count(1) == 0);
+
+            FinaleRecipient newcomer;
+            newcomer.my_id = 1;
+            newcomer.run_ticks(11, 50);
+            CHECK(newcomer.tool_messages == 0 && !newcomer.has_core_tools && !newcomer.st.pending_gift.active);
+        }
+
+        // 7. World replacement invalidates the pending gift (both via hook and via epoch mismatch before callback).
+        {
+            FinaleRecipient r1;
+            r1.hold_grants = true;
+            r1.recv_core_entry(1, "Visitor");
+            r1.peer_leaves(1);
+            r1.epoch = 6;
+            r1.hold_grants = false;
+            r1.run_ticks(11, 50);
+            CHECK(r1.tool_messages == 0 && !r1.has_core_tools && !r1.st.pending_gift.active);
+
+            // World replaced AFTER reward_tick scheduled give_reward but BEFORE callback executes.
+            FinaleRecipient r2;
+            r2.recv_core_entry(1, "Visitor");
+            r2.tick_once(10.0);
+            CHECK(r2.callback_queued);
+            r2.epoch = 6;
+            r2.flush();
+            CHECK(r2.tool_messages == 0 && !r2.has_core_tools && !r2.st.pending_gift.active);
+        }
+
+        // 8. Controls: solo Space save and Space Rivals mode never grant shared Staff of Life.
+        {
+            FinaleRecipient solo;
+            solo.solo_other_save = true;
+            solo.recv_core_entry(1, "Visitor");
+            solo.run_ticks(10, 50);
+            CHECK(solo.tool_messages == 0 && !solo.has_core_tools && !solo.st.pending_gift.active);
+            CHECK(solo.st.reward_other_save == 1);
+
+            // Switching to solo save before deferred callback executes also blocks grant.
+            FinaleRecipient solo_late;
+            solo_late.recv_core_entry(1, "Visitor");
+            solo_late.tick_once(10.0);
+            solo_late.solo_other_save = true;
+            solo_late.flush();
+            CHECK(solo_late.tool_messages == 0 && !solo_late.has_core_tools);
+
+            // Space Rivals mode: no Together gift obligation and 0 Staff grants across 40 ticks.
+            FinaleRecipient rivals_r;
+            rivals_r.is_rivals = true;
+            rivals_r.recv_core_entry(1, "Visitor");
+            rivals_r.run_ticks(10, 50);
+            CHECK(rivals_r.tool_messages == 0 && !rivals_r.has_core_tools && !rivals_r.st.pending_gift.active);
+
+            // Mode switch from Together to Rivals while gift is pending cancels/suppresses grant.
+            FinaleRecipient flipped;
+            flipped.hold_grants = true;
+            flipped.recv_core_entry(1, "Visitor");
+            flipped.peer_leaves(1);
+            flipped.is_rivals = true;
+            flipped.hold_grants = false;
+            flipped.run_ticks(11, 50);
+            CHECK(flipped.tool_messages == 0 && !flipped.has_core_tools && !flipped.st.pending_gift.active);
         }
     }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);
