@@ -3132,6 +3132,262 @@ static void test_bug2201_shared_notice_slot_reuse()
     }
 }
 
+static void test_bug2160_together_baby_slot_reuse()
+{
+    printf("BUG-2160: Tribe Together baby buys and unmatched newborns tied to buyer incarnation\n");
+
+    struct SimHost {
+        TogetherBabyState babies;
+        int32_t food = 40;
+        std::map<uint8_t, char> roster{{0, 'H'}};
+        std::map<uint8_t, uint32_t> serials{{0, 1}};
+        std::vector<std::pair<char, uint8_t>> births; // (occupant, slot)
+        std::vector<std::pair<char, void*>> claims;
+        int phantom_births = 0;
+        int child_seq = 0;
+        int child_tokens[32]{};
+
+        void join(uint8_t id, char occ, uint32_t serial)
+        {
+            roster[id] = occ;
+            serials[id] = serial;
+            babies.on_player_join(id, serial, [](uint8_t, uint32_t, int32_t) { return 0; });
+        }
+
+        void leave(uint8_t id, uint32_t serial, bool with_lifecycle_repeat = true)
+        {
+            // Simulate PLAYER_STATE("tribe") forget(id) followed by kPlayerLeave(id, leave_serial).
+            babies.on_player_leave(id, 0u, [](uint8_t, uint32_t, int32_t) { return 0; });
+            if (with_lifecycle_repeat)
+                babies.on_player_leave(id, serial, [](uint8_t, uint32_t, int32_t) { return 0; });
+            roster.erase(id);
+            serials.erase(id);
+        }
+
+        void flush_departure_refunds()
+        {
+            int32_t ref = babies.take_pending_departure_refund();
+            if (ref > 0)
+                food += ref;
+        }
+
+        void tick_fallback(double now)
+        {
+            flush_departure_refunds();
+            for (const auto& k : babies.pop_due_asks(now)) {
+                if (!roster.count(k.from) || !babies.slot_matches(k.from, k.incarnation))
+                    continue;
+                bool need_charge = !k.paid;
+                if (need_charge && food < kTogetherBabyCost)
+                    continue;
+                if (need_charge)
+                    food -= kTogetherBabyCost;
+                void* c = &child_tokens[child_seq++ % 32];
+                births.push_back({roster[k.from], k.from});
+                claims.push_back({roster[k.from], c});
+            }
+        }
+
+        void fire_hut_effect(const net::Vec3& pos, double now)
+        {
+            flush_departure_refunds();
+            auto take = babies.take_buy(pos, now);
+            if (take.matched) {
+                if (take.cancelled || (take.buyer != 0 && (!roster.count(take.buyer) ||
+                                                           !babies.slot_matches(take.buyer, take.incarnation))))
+                    return;
+                bool need_charge = !take.paid;
+                if (need_charge && food < kTogetherBabyCost)
+                    return;
+                if (need_charge)
+                    food -= kTogetherBabyCost;
+                void* c = &child_tokens[child_seq++ % 32];
+                births.push_back({roster[take.buyer], take.buyer});
+                claims.push_back({roster[take.buyer], c});
+                if (!babies.erase_ask_for(take.buyer, take.incarnation))
+                    babies.record_made(c, pos, now, (uint32_t)child_seq, take.buyer, take.incarnation);
+                return;
+            }
+            // Legacy unmatched fallback when take_buy returned matched == false.
+            void* c = &child_tokens[child_seq++ % 32];
+            phantom_births++;
+            babies.record_made(c, pos, now, (uint32_t)child_seq, 0xFF, 0u);
+        }
+
+        bool recv_cmd_baby(uint8_t from, const net::Vec3& pos, double now, bool paid = false)
+        {
+            TogetherBabyMade m;
+            if (babies.pair_made_for_ask(from, pos, true, m)) {
+                claims.push_back({roster[from], m.c});
+                return true;
+            }
+            return babies.queue_ask(from, pos, now, paid);
+        }
+    };
+
+    const net::Vec3 hut{12.f, 12.f, 12.f};
+
+    // 1. Control: original buyer A stays present -> 4s fallback grants A 1 child and charges 10 (40 -> 30).
+    {
+        SimHost h;
+        h.join(1, 'A', 10);
+        h.join(2, 'O', 20);
+        CHECK(h.recv_cmd_baby(1, hut, 10.0, false));
+        h.tick_fallback(13.99);
+        CHECK(h.births.empty() && h.food == 40);
+        h.tick_fallback(14.15);
+        CHECK(h.births.size() == 1 && h.births[0].first == 'A' && h.food == 30);
+    }
+
+    // 2. Control: buyer A leaves and slot 1 stays empty -> no birth, food stays 40.
+    {
+        SimHost h;
+        h.join(1, 'A', 10);
+        h.join(2, 'O', 20);
+        CHECK(h.recv_cmd_baby(1, hut, 10.0, false));
+        h.leave(1, 10);
+        h.tick_fallback(14.15);
+        CHECK(h.births.empty() && h.food == 40);
+    }
+
+    // 3. Control: world reset clears pending queue even when B takes slot 1.
+    {
+        SimHost h;
+        h.join(1, 'A', 10);
+        CHECK(h.recv_cmd_baby(1, hut, 10.0, false));
+        h.leave(1, 10);
+        h.join(1, 'B', 11);
+        h.babies.on_world_change();
+        h.tick_fallback(14.15);
+        CHECK(h.births.empty() && h.food == 40);
+    }
+
+    // 4. Regression: replace buyer A -> B in slot 1 BEFORE 4s fallback (unpaid) -> no child or charge transfers to B.
+    {
+        SimHost h;
+        h.join(1, 'A', 10);
+        h.join(2, 'O', 20);
+        CHECK(h.recv_cmd_baby(1, hut, 10.0, false));
+        h.leave(1, 10);
+        CHECK(h.babies.held_for(1) == 0);
+        h.join(1, 'B', 11);
+        h.tick_fallback(13.99);
+        CHECK(h.births.empty());
+        h.tick_fallback(14.15);
+        CHECK(h.births.empty());
+        CHECK(h.claims.empty());
+        CHECK(h.food == 40);
+    }
+
+    // 5. Regression: replace buyer A -> B BEFORE 4s fallback (PAID request) -> original payment settles ONCE (+10), no birth for B.
+    {
+        SimHost h;
+        h.join(1, 'A', 10);
+        h.food -= 10; // A paid 10 food (40 -> 30)
+        CHECK(h.recv_cmd_baby(1, hut, 10.0, true));
+        h.leave(1, 10, true); // both PLAYER_STATE and kPlayerLeave fire -> must still refund ONCE
+        CHECK(h.babies.held_for(1) == 0);
+        h.join(1, 'B', 11);
+        h.tick_fallback(10.5);
+        CHECK(h.food == 40);
+        h.tick_fallback(14.15);
+        CHECK(h.births.empty() && h.claims.empty() && h.food == 40);
+    }
+
+    // 6. Regression: replace buyer A -> B BEFORE relayed hut effect fires (PAID) -> tombstone suppresses delayed hut effect,
+    // original payment settles once (food = 40), zero phantom births, zero transfer to B.
+    {
+        SimHost h;
+        h.join(1, 'A', 10);
+        int fx_a = 1;
+        h.food -= 10; // A paid 10 (40 -> 30)
+        CHECK(h.babies.record_buy(1, hut, &fx_a, 10.0, true));
+        h.leave(1, 10, true);
+        CHECK(h.babies.held_for(1) == 0);
+        h.join(1, 'B', 11);
+        h.tick_fallback(11.0);
+        CHECK(h.food == 40);
+        // Delayed native hut effect for A arrives at t=15.2 after B holds slot 1.
+        h.fire_hut_effect(hut, 15.2);
+        CHECK(h.births.empty());
+        CHECK(h.phantom_births == 0);
+        CHECK(h.food == 40);
+    }
+
+    // 7. Regression: unmatched newborn in g_baby_made tagged for A cannot be claimed by replacement B in slot 1,
+    // and leaving after birth does NOT refund the already-born child's payment.
+    {
+        SimHost h;
+        h.join(1, 'A', 10);
+        int fx_a = 1;
+        h.food -= 10; // A paid 10 (40 -> 30)
+        CHECK(h.babies.record_buy(1, hut, &fx_a, 10.0, true));
+        h.fire_hut_effect(hut, 15.2); // child already born for A, stored in made[]
+        CHECK(h.births.size() == 1 && h.births[0].first == 'A' && h.food == 30);
+        h.leave(1, 10, true);
+        CHECK(h.babies.held_for(1) == 0);
+        h.flush_departure_refunds();
+        CHECK(h.food == 30); // child already born -> zero refund
+        h.join(1, 'B', 11);
+        // B buys its own baby via CMD_BABY; must NOT pair with A's already-born child.
+        CHECK(h.recv_cmd_baby(1, hut, 15.5, false));
+        CHECK(h.claims.size() == 1); // only A's original birth claim, NOT stolen by B
+        h.tick_fallback(19.6);
+        CHECK(h.births.size() == 2 && h.births[1].first == 'B' && h.food == 20);
+    }
+
+    // 8. Regression: unrelated purchases (C in slot 2 and replacement B in slot 1) proceed cleanly while A's paid
+    // buy + ask (same purchase!) settles ONCE.
+    {
+        SimHost h;
+        h.food = 60;
+        h.join(1, 'A', 10);
+        h.join(2, 'C', 20);
+        int fx_a = 1, fx_c = 2, fx_b = 3;
+        // A starts a paid purchase (both hut fx and ask in flight for the same click).
+        h.food -= 10; // 60 -> 50
+        CHECK(h.babies.record_buy(1, hut, &fx_a, 10.0, true));
+        CHECK(h.recv_cmd_baby(1, hut, 10.1, true));
+        // C starts its own paid purchase.
+        h.food -= 10; // 50 -> 40
+        CHECK(h.babies.record_buy(2, hut, &fx_c, 10.2, true));
+        // A leaves: settles +10 ONCE (not +20!), C untouched.
+        h.leave(1, 10, true);
+        h.tick_fallback(10.5);
+        CHECK(h.food == 50);
+        // B joins slot 1 and makes its own paid purchase.
+        h.join(1, 'B', 11);
+        h.food -= 10; // 50 -> 40
+        CHECK(h.babies.record_buy(1, hut, &fx_b, 10.6, true));
+        // Fire A's delayed hut fx (suppressed), then C's (births C), then B's (births B).
+        h.fire_hut_effect(hut, 15.2);
+        CHECK(h.births.empty() && h.phantom_births == 0);
+        h.fire_hut_effect(hut, 15.4);
+        h.fire_hut_effect(hut, 15.8);
+        CHECK(h.births.size() == 2);
+        if (h.births.size() == 2) {
+            CHECK(h.births[0].first == 'C' && h.births[0].second == 2);
+            CHECK(h.births[1].first == 'B' && h.births[1].second == 1);
+        }
+        CHECK(h.phantom_births == 0);
+        CHECK(h.food == 40);
+    }
+
+    // 9. Regression: direct slot replacement via kPlayerJoin (without prior kPlayerLeave) reconciles and invalidates old incarnation.
+    {
+        SimHost h;
+        h.join(1, 'A', 10);
+        h.food -= 10;
+        CHECK(h.recv_cmd_baby(1, hut, 10.0, true));
+        // Direct replacement join without explicit leave:
+        h.join(1, 'B', 11);
+        h.tick_fallback(10.5);
+        CHECK(h.food == 40);
+        h.tick_fallback(14.15);
+        CHECK(h.births.empty() && h.food == 40);
+    }
+}
+
 int main(int argc, char** argv)
 {
     detached_epic_and_ufo_save();
@@ -3176,6 +3432,7 @@ int main(int argc, char** argv)
     test_bug2209_host_food_editor_suspend();
     test_bug2208_guest_batched_food_totals();
     test_bug2201_shared_notice_slot_reuse();
+    test_bug2160_together_baby_slot_reuse();
     if (g_fail) {
         printf("tribe_tests: %d FAILED\n", g_fail);
         return 1;
