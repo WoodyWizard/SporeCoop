@@ -13,6 +13,7 @@
 #include "game.h"
 #include "net/lobby.h"
 #include "role_logic.h"
+#include "i18n.h"
 
 static int g_fail = 0;
 #define CHECK(c)                                                  \
@@ -192,6 +193,18 @@ static void scenario_difficulty()
     CHECK(scenario_percent(k200, 2, false) == 200);
     CHECK(scenario_percent(k250, 2, false) == 250);
     CHECK(scenario_percent(k300, 2, false) == 300);
+
+    // BUG-2156: all 5 locales' party difficulty help matches i18n::format_party_difficulty_help() and reflects
+    // both ordinary Together scaling (135%/170%/200%) and Adventure scaling by active captains (125%/150%/175%).
+    const auto& def = settings::kDefs[settings::kPartyDifficulty];
+    for (int li = 0; li < 5; li++) {
+        const std::string tip = i18n::setting_help(def.key, def.help, (i18n::Lang)li);
+        CHECK(tip == i18n::format_party_difficulty_help((i18n::Lang)li));
+        CHECK(tip.find("125%") != std::string::npos && tip.find("150%") != std::string::npos &&
+              tip.find("175%") != std::string::npos);
+        CHECK(tip.find("135%") != std::string::npos && tip.find("170%") != std::string::npos &&
+              tip.find("200%") != std::string::npos && tip.find("100%") != std::string::npos);
+    }
 }
 
 static void* registered_ship;

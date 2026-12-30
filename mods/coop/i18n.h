@@ -333,6 +333,8 @@ std::span<const Entry> strings();
 std::span<const SettingTr> settings();
 const std::unordered_map<std::string_view, const Entry*>& string_map();
 const std::unordered_map<std::string_view, const SettingTr*>& setting_map();
+const char* setting_help_en(const char* key);
+std::string format_party_difficulty_help(Lang l);
 
 inline const char* tr_lang(Lang l, const char* en, const char* ru = nullptr)
 {
@@ -377,8 +379,13 @@ inline const char* setting_label(const char* key, const char* fallback_en, Lang 
 
 inline const char* setting_help(const char* key, const char* fallback_en, Lang l = g_lang)
 {
-    if (l == Lang::En || !key)
+    if (!key)
         return fallback_en ? fallback_en : "";
+    if (l == Lang::En) {
+        if (const char* ov = setting_help_en(key))
+            return ov;
+        return fallback_en ? fallback_en : "";
+    }
     auto it = setting_map().find(key);
     if (it != setting_map().end()) {
         const char* s = it->second->help[(uint8_t)l - 1];
