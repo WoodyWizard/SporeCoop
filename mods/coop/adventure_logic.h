@@ -1544,6 +1544,18 @@ inline void merge_queued_collect_jobs(std::map<uint64_t, ConfirmedGoal>& out, co
     }
 }
 
+// Merges a live native Collect goal row into the handoff map only when no confirmed journal entry
+// already covers that (act, slot) and the native counter is nonzero (BUG-2159).
+inline void merge_native_collect_goal(std::map<uint64_t, ConfirmedGoal>& out, const wire::adventure::GoalData& gd)
+{
+    if (gd.kind != kGoalKindCollect || gd.count == 0 || gd.act > wire::adventure::kMaxAct ||
+        gd.slot > wire::adventure::kMaxGoalSlot)
+        return;
+    const uint64_t key = ((uint64_t)gd.act << 32) | gd.slot;
+    if (!out.count(key))
+        out[key] = {0u, gd};
+}
+
 struct HostJournal {
     static constexpr size_t kMaxEntries = 4096;
 
@@ -1641,9 +1653,11 @@ struct HostJournal {
         holds.confirmed.clear();
     }
 
-    // Reconciles confirmed Collect goal counts across a mid-run leader handoff so paused or
-    // deferred-job followers retain authoritative progress and restore native state once on resume (BUG-2158).
-    void adopt_collect(const std::map<uint64_t, ConfirmedGoal>& confirmed, auto native_count_of, auto restore)
+    // Reconciles confirmed and native-seeded Collect goal counts across a mid-run leader handoff:
+    // publishes replayable absolute journal entries for late joins and surviving followers, and
+    // queues a single native restore when local native progress differs (BUG-2158, BUG-2159).
+    void adopt_collect(const std::map<uint64_t, ConfirmedGoal>& confirmed, auto native_count_of, auto publish,
+                       auto restore)
     {
         if (!active())
             return;
@@ -1655,6 +1669,8 @@ struct HostJournal {
             clamped.required = std::min(clamped.required, wire::adventure::kMaxGoalCount);
             clamped.count = std::min(clamped.count, wire::adventure::kMaxGoalCount);
             goal_counts[key] = clamped.count;
+            const auto kind = clamped.count ? EntryKind::Goal : EntryKind::GoalUncredit;
+            publish(*append_entry({++next_seq, kind, clamped}));
             if (native_count_of(clamped.act, clamped.slot) != clamped.count)
                 restore(clamped);
         }

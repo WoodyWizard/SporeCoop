@@ -3229,6 +3229,7 @@ static void test_bug2158_paused_collect_handoff()
         next_leader.seed_goal_count(0, 0, native);
         next_leader.adopt_collect(
             saved_collect, [&](uint32_t act, uint32_t slot) { return (act == 0 && slot == 0) ? native : 0u; },
+            [](const JournalEntry&) {},
             [&](const GoalData& g) { jobs.push_back({JobKind::RestoreGoal, next_leader.run_id, g}); });
 
         CHECK(next_leader.goal_counts[HostJournal::goal_key(0, 0)] == 1u);
@@ -3279,7 +3280,7 @@ static void test_bug2158_paused_collect_handoff()
         uint32_t native = 0;
         std::deque<Job> restored;
         next_leader.adopt_collect(
-            saved, [&](uint32_t, uint32_t) { return native; },
+            saved, [&](uint32_t, uint32_t) { return native; }, [](const JournalEntry&) {},
             [&](const GoalData& gd) { restored.push_back({JobKind::RestoreGoal, next_leader.run_id, gd}); });
         CHECK(next_leader.goal_counts[HostJournal::goal_key(0, 0)] == 1u);
         CHECK(restored.size() == 1u && restored.front().goal.count == 1u);
@@ -3302,7 +3303,7 @@ static void test_bug2158_paused_collect_handoff()
         next_leader.seed_goal_count(0, 0, native);
         size_t restore_jobs = 0;
         next_leader.adopt_collect(
-            saved, [&](uint32_t, uint32_t) { return native; },
+            saved, [&](uint32_t, uint32_t) { return native; }, [](const JournalEntry&) {},
             [&](const GoalData&) { ++restore_jobs; });
         CHECK(restore_jobs == 0u);
         CHECK(next_leader.goal_counts[HostJournal::goal_key(0, 0)] == 1u);
@@ -3326,7 +3327,8 @@ static void test_bug2158_paused_collect_handoff()
         HostJournal act1_leader;
         act1_leader.start_run(mission, 73, 1);
         size_t jobs = 0;
-        act1_leader.adopt_collect(saved, [](uint32_t, uint32_t) { return 0u; }, [&](const GoalData&) { ++jobs; });
+        act1_leader.adopt_collect(saved, [](uint32_t, uint32_t) { return 0u; }, [](const JournalEntry&) {},
+                                  [&](const GoalData&) { ++jobs; });
         CHECK(jobs == 0u && act1_leader.goal_counts.empty());
 
         // Genuine restart via reset() leaves confirmed_collect empty.
@@ -3337,10 +3339,129 @@ static void test_bug2158_paused_collect_handoff()
     }
 }
 
+static void test_bug2159_collect_handoff_late_join_replay()
+{
+    printf("adventure: BUG-2159 Collect progress after leader handoff replays to late joins without double credit\n");
+    using namespace adventure;
+    using namespace wire::adventure;
+    const wire::Key3 mission{{11, 22, 33}};
+    const GoalData collect_goal{0, 0, kGoalKindCollect, 0x1234u, 0x5678u, 2, 0, 0};
+
+    // Old leader 0 commits 1/2 Collect. Follower 1 and Follower 2 both apply 1/2 natively (no pause).
+    HostJournal leader0;
+    leader0.start_run(mission, 71, 0);
+    const auto* c1 = leader0.commit_goal_delta(collect_goal, 1);
+    CHECK(c1 && c1->seq == 1 && c1->goal.count == 1);
+
+    GuestJournal f1, f2;
+    CHECK(f1.on_welcome(mission, 71, 0, 3, 0));
+    CHECK(f2.on_welcome(mission, 71, 0, 3, 0));
+    CHECK(f1.enqueue(*c1) && f2.enqueue(*c1));
+    auto a1 = f1.next_action(0, 3);
+    auto a2 = f2.next_action(0, 3);
+    CHECK(a1.kind == GuestJournal::ActionKind::ApplyGoal && a1.entry.goal.count == 1);
+    CHECK(a2.kind == GuestJournal::ActionKind::ApplyGoal && a2.entry.goal.count == 1);
+    uint32_t f1_native = (uint32_t)credit_goal_steps(0, 0, a1.entry.goal.count);
+    uint32_t f2_native = (uint32_t)credit_goal_steps(0, 0, a2.entry.goal.count);
+    CHECK(f1_native == 1u && f2_native == 1u);
+
+    // Promote Follower 1 -> Leader 1 (run_id 72). No further Collect updates occur.
+    auto saved1 = f1.take_handoff_collect(mission, true);
+    f1.reset();
+    HostJournal leader1;
+    leader1.start_run(mission, 72, 0);
+    leader1.seed_goal_count(0, 0, f1_native);
+    size_t restore1 = 0;
+    std::vector<JournalEntry> broadcast1;
+    leader1.adopt_collect(
+        saved1, [&](uint32_t, uint32_t) { return f1_native; },
+        [&](const JournalEntry& e) { broadcast1.push_back(e); },
+        [&](const GoalData&) { ++restore1; });
+    CHECK(restore1 == 0u && broadcast1.size() == 1u);
+    CHECK(leader1.goal_counts[HostJournal::goal_key(0, 0)] == 1u);
+
+    // Regression: Leader 1 must have a replayable journal entry with preserved metadata for late-joining Visitor 3.
+    CHECK(leader1.next_seq >= 1u);
+    auto replay_for_v3 = leader1.entries_after(0);
+    CHECK(replay_for_v3.size() == 1u);
+    if (!replay_for_v3.empty()) {
+        CHECK(replay_for_v3[0].kind == EntryKind::Goal);
+        CHECK(replay_for_v3[0].goal.kind == kGoalKindCollect);
+        CHECK(replay_for_v3[0].goal.target == 0x1234u && replay_for_v3[0].goal.secondary == 0x5678u);
+        CHECK(replay_for_v3[0].goal.required == 2u && replay_for_v3[0].goal.count == 1u);
+    }
+
+    // Late-joining Visitor 3 connects to Leader 1 with no further goal updates -> sees 1/2.
+    GuestJournal v3;
+    CHECK(v3.on_welcome(mission, leader1.run_id, 0, 3, leader1.next_seq));
+    for (const auto& e : replay_for_v3)
+        CHECK(v3.enqueue(e));
+    auto av3 = v3.next_action(0, 3);
+    CHECK(av3.kind == GuestJournal::ActionKind::ApplyGoal && av3.entry.goal.count == 1u);
+    uint32_t v3_native = av3.kind == GuestJournal::ActionKind::ApplyGoal
+                             ? (uint32_t)credit_goal_steps(0, 0, av3.entry.goal.count)
+                             : 0u;
+    CHECK(v3_native == 1u);
+
+    // Existing Follower 2 switches to Leader 1, replays Leader 1's journal -> stays 1/2 (zero double credit!).
+    CHECK(f2.on_welcome(mission, leader1.run_id, 0, 3, leader1.next_seq));
+    for (const auto& e : leader1.entries_after(0))
+        CHECK(f2.enqueue(e));
+    auto af2 = f2.next_action(0, 3);
+    if (af2.kind == GuestJournal::ActionKind::ApplyGoal)
+        f2_native += (uint32_t)credit_goal_steps(0, (int32_t)f2_native, af2.entry.goal.count);
+    CHECK(f2_native == 1u && v3_native == 1u);
+
+    // Repeated promotion: Leader 1 -> Follower 2 (Leader 2, run_id 73) without further goal updates.
+    auto saved2 = f2.take_handoff_collect(mission, true);
+    f2.reset();
+    HostJournal leader2;
+    leader2.start_run(mission, 73, 0);
+    leader2.seed_goal_count(0, 0, f2_native);
+    size_t restore2 = 0;
+    std::vector<JournalEntry> broadcast2;
+    leader2.adopt_collect(
+        saved2, [&](uint32_t, uint32_t) { return f2_native; },
+        [&](const JournalEntry& e) { broadcast2.push_back(e); },
+        [&](const GoalData&) { ++restore2; });
+    CHECK(restore2 == 0u && broadcast2.size() == 1u && leader2.next_seq == 1u);
+    // Visitor 3 switches to Leader 2 -> stays 1/2 (no double credit); Visitor 4 joins late -> reaches 1/2.
+    CHECK(v3.on_welcome(mission, leader2.run_id, 0, 3, leader2.next_seq));
+    for (const auto& e : leader2.entries_after(0))
+        CHECK(v3.enqueue(e));
+    auto av3_again = v3.next_action(0, 3);
+    if (av3_again.kind == GuestJournal::ActionKind::ApplyGoal)
+        v3_native += (uint32_t)credit_goal_steps(0, (int32_t)v3_native, av3_again.entry.goal.count);
+    CHECK(v3_native == 1u);
+    GuestJournal v4;
+    CHECK(v4.on_welcome(mission, leader2.run_id, 0, 3, leader2.next_seq));
+    for (const auto& e : leader2.entries_after(0))
+        CHECK(v4.enqueue(e));
+    auto av4 = v4.next_action(0, 3);
+    CHECK(av4.kind == GuestJournal::ActionKind::ApplyGoal && av4.entry.goal.count == 1u);
+    CHECK(av4.entry.goal.target == 0x1234u && av4.entry.goal.secondary == 0x5678u && av4.entry.goal.required == 2u);
+
+    // Control: native-seeded fallback (e.g. legacy prior leader) merges nonzero native Collect metadata,
+    // while zero-count native rows emit nothing.
+    std::map<uint64_t, ConfirmedGoal> native_only;
+    merge_native_collect_goal(native_only, GoalData{0, 1, kGoalKindCollect, 0xAAAAu, 0, 3, 0, 0}); // count 0 ignored
+    merge_native_collect_goal(native_only, GoalData{0, 0, kGoalKindCollect, 0xBBBBu, 0xCCCCu, 3, 0, 2});
+    CHECK(native_only.size() == 1u);
+    HostJournal leader3;
+    leader3.start_run(mission, 74, 0);
+    size_t pub3 = 0, rest3 = 0;
+    leader3.adopt_collect(
+        native_only, [](uint32_t, uint32_t) { return 2u; }, [&](const JournalEntry&) { ++pub3; },
+        [&](const GoalData&) { ++rest3; });
+    CHECK(pub3 == 1u && rest3 == 0u && leader3.entries_after(0).size() == 1u);
+    CHECK(leader3.entries_after(0)[0].goal.target == 0xBBBBu && leader3.entries_after(0)[0].goal.count == 2u);
+}
+
 int main()
 {
     test_bug2154_departed_captain_rescue_filter();
     test_bug2158_paused_collect_handoff();
+    test_bug2159_collect_handoff_late_join_replay();
     test_paused_bring_handoff();
     test_large_bring_departure();
     test_bring_local_delta_between_ticks();

@@ -6172,6 +6172,16 @@ static void apply_leader_info(const ext::LeaderInfo& info)
                 send_journal_entry(0, e, true);
             };
             g_host_journal.adopt_bring(g_kind6_holds, departed ? info.departed_peer : kNoLeader, welcome, restore);
+            if (preserve_lives && pm && act >= 0 && (uint32_t)act <= wire::adventure::kMaxAct) {
+                uint32_t slot_count = 0;
+                (void)goal_slot_ptr(pm, 0, &slot_count);
+                uint32_t limit = std::min<uint32_t>(slot_count, wire::adventure::kMaxGoalSlot + 1u);
+                for (uint32_t slot = 0; slot < limit; ++slot) {
+                    wire::adventure::GoalData gd;
+                    if (uint8_t* gp = goal_slot_ptr(pm, slot); gp && read_goal_row(pm, gp, (uint32_t)act, gd))
+                        merge_native_collect_goal(saved_collect, gd);
+                }
+            }
             auto native_count_of = [pm](uint32_t gact, uint32_t gslot) -> uint32_t {
                 if (pm && gact == g_host_journal.current_act) {
                     if (uint8_t* gp = goal_slot_ptr(pm, gslot))
@@ -6180,6 +6190,7 @@ static void apply_leader_info(const ext::LeaderInfo& info)
                 }
                 return 0u;
             };
+            auto publish_collect = [](const JournalEntry& e) { send_journal_entry(0, e, true); };
             auto restore_collect = [](const wire::adventure::GoalData& g) {
                 AdvNativeJob job;
                 job.kind = AdvJobKind::RestoreGoal;
@@ -6187,7 +6198,7 @@ static void apply_leader_info(const ext::LeaderInfo& info)
                 job.goal = g;
                 queue_adv_job(std::move(job));
             };
-            g_host_journal.adopt_collect(saved_collect, native_count_of, restore_collect);
+            g_host_journal.adopt_collect(saved_collect, native_count_of, publish_collect, restore_collect);
             // Process any remaining drops before a possible party wipe seals the journal.
             if (departed)
                 on_run_leave(info.departed_peer);
