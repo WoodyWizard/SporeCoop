@@ -77,6 +77,7 @@ struct GuestPackAdd {
 #include "npc_proxy_rules.h"
 #include "own_world.h"
 #include "world.h"
+#include "world_id.h"
 #include "savestrip.h"
 #include "sporekit_game.hpp"
 #include "actor_scope.h"
@@ -637,6 +638,8 @@ struct GuestPackSaveEntry {
 static std::unordered_map<void*, PackRebind> g_pack_rebind; // host: live guest pack members awaiting re-ID after species evolution
 using FlockMember = npc_logic::OwnedPackRef;
 static std::unordered_map<void*, FlockMember> g_flock_members; // BUG-1861: transient Summon Flock members (separate from g_pack_owners)
+static npc_logic::PackReleaseQueue g_pending_pack_releases;    // BUG-2237: validated old LiveRefs awaiting game-phase posse removal
+static void drain_pending_pack_releases(bool discard_outside_stage = false);
 static std::vector<PackSaveEntry> g_pack_save_suspended;       // host: guest pack members temporarily stripped during save
 static std::vector<PackSaveEntry> g_pack_save_restore_pending; // BUG-2024: deferred restore when save ends outside Creature Stage
 static std::vector<GuestPackSaveEntry> g_guest_pack_save_suspended; // guest: proxy packmates temporarily stripped during save
@@ -660,6 +663,8 @@ LIFECYCLE_STATE("npc.pack_rebind", lifecycle::kSession | lifecycle::kWorld, &g_p
                            g_pack_save_restore_pending.size() + g_guest_pack_save_suspended.size() +
                            g_guest_away_save_suspended.size();
                 });
+WORLD_STATE("npc.pending_pack_releases", nullptr, [] { g_pending_pack_releases.clear(); },
+            []() -> size_t { return g_pending_pack_releases.size(); });
 
 static uintptr_t a_PosseGet, a_PosseAdd, a_PosseRemove, a_PosseRelay, a_PosseCount, a_PosseMax;
 static uintptr_t a_CmdStim, a_CanDefend, a_SetSprint; // BUG-1650 / BUG-1657 / BUG-1659
@@ -1980,6 +1985,26 @@ static void host_pack_remove_creature(void* c)
     }
     if (!IsBadWritePtr((uint8_t*)c + 0xE68, 1))
         *(uint8_t*)((uint8_t*)c + 0xE68) = 0;
+}
+
+static void drain_pending_pack_releases(bool discard_outside_stage)
+{
+    g_pending_pack_releases.drain(
+        game::in_creature_stage(), world_id::tracker().cur.serial,
+        [](void* p, uint32_t ser, uint32_t noun) -> void* { return game::live({p, ser, noun}); },
+        [](void* c) -> bool { return is_guest_pack_creature(c, true); },
+        [](void* c, bool sprint) {
+            if (game::is_dead(c))
+                return;
+            if (!sprint) {
+                if (game::sneaking(c))
+                    game::set_sneaking(c, false);
+            } else if (a_SetSprint) {
+                skg::thiscall<void>(a_SetSprint, c, false);
+            }
+        },
+        [](void* c) -> bool { return game::pack_member(c); },
+        [](void* c) { host_pack_remove_creature(c); }, discard_outside_stage);
 }
 
 static void host_pack_prune()
@@ -5851,6 +5876,7 @@ static void puppet_tuning_tick(double now)
 // reuse_tick() declared in npc_internal.h.
 void tick(double now)
 {
+    drain_pending_pack_releases(); // BUG-2237: also drain releases queued via legacy direct on_player_leave dispatch
     reuse_tick();
     // BUG-1871: also refresh partner puppet snapshots on a Guest Run Leader in Galactic Adventures
     if (is_host() || (game::mode_id() == modes::kScenario && adventure::host_ai_targets_partners()))
@@ -6016,6 +6042,7 @@ void on_world_change()
     g_pack_owners.clear(); // BUG-1256: old world's creatures are already unloaded
     g_pack_rebind.clear();
     g_flock_members.clear();
+    g_pending_pack_releases.clear();
     g_pack_save_suspended.clear();
     g_guest_pack_save_suspended.clear();
     g_guest_away_save_suspended.clear();
@@ -6050,28 +6077,28 @@ void on_player_leave(uint8_t id)
     g_civ_sent.erase(id); // BUG-0973
     if (g_known_fix)
         g_known.erase(id);
-    if (id < 8 && g_guest_stance_mask[id]) {
-        set_guest_pack_stance(id, false, false);
-        set_guest_pack_stance(id, true, false);
-    }
     if (id < 8) {
         g_ai_partner_has_pos[id] = false;
         g_ai_partner_last_live[id] = 0.0;
     }
-    release_player_pack(id); // BUG-1256: release this player's recruited pack members
+    // BUG-1256 / BUG-2237: detach pack ownership and stance state synchronously without game calls;
+    // validated native posse removal runs in the game phase via npc.pack_release / npc::tick.
+    release_player_pack(id);
 }
 LIFECYCLE_HOOK("npc.player", lifecycle::kPlayerJoin | lifecycle::kPlayerLeave, -30,
                [](const lifecycle::Ctx& c) { on_player_leave(c.player); }, false);
+LIFECYCLE_HOOK("npc.pack_release", lifecycle::kPlayerJoin | lifecycle::kPlayerLeave, -25,
+               [](const lifecycle::Ctx&) { drain_pending_pack_releases(); }, true);
 
 void on_session_end()
 {
-    // BUG-1256 / H7-a2: release every guest's recruited pack members on the host before clearing host NPCs.
-    // g_sess.leave() has already reset role() to Role::None before kSessionEnd fires, so do not gate on is_host()
-    // (g_pack_owners and g_pack_rebind are populated on the host only).
+    // BUG-1256 / H7-a2 / BUG-2237: detach every guest's recruited pack members and flush pending
+    // native removals while g_hreg still holds their LiveRefs (npc.session runs with needs_game=true).
     if (!g_pack_owners.owners.empty() || !g_pack_rebind.empty() || !g_flock_members.empty()) {
         for (uint8_t p = 1; p < 8; p++)
             release_player_pack(p);
     }
+    drain_pending_pack_releases(true);
     g_pack_owners.clear();
     g_pack_rebind.clear();
     g_flock_members.clear();
@@ -7323,49 +7350,27 @@ bool dismiss_for_player(uint16_t id, uint8_t player)
 
 void release_player_pack(uint8_t player)
 {
-    if (player >= 1 && player < 8 && g_guest_stance_mask[player]) {
-        set_guest_pack_stance(player, false, false);
-        set_guest_pack_stance(player, true, false);
-    }
-    auto ids = g_pack_owners.release_player(player);
-    size_t released = 0;
-    for (uint16_t id : ids) {
-        if (game::in_creature_stage()) {
-            if (void* c = hn_obj(id))
-                host_pack_remove_creature(c);
-        }
-        g_guest_pack_released++;
-        released++;
-    }
-    for (auto it = g_pack_rebind.begin(); it != g_pack_rebind.end();) {
-        if (it->second.owner == player) {
-            void* c = it->first;
-            uint32_t ser = it->second.serial;
-            it = g_pack_rebind.erase(it);
-            if (game::in_creature_stage() && c && game::creature_listed(c) && game::object_serial(c) == ser)
-                host_pack_remove_creature(c);
-            g_guest_pack_released++;
-            released++;
-        } else {
-            ++it;
-        }
-    }
-    for (auto it = g_flock_members.begin(); it != g_flock_members.end();) {
-        if (it->second.owner == player) {
-            void* c = it->first;
-            uint32_t ser = it->second.serial;
-            it = g_flock_members.erase(it);
-            if (game::in_creature_stage() && c && game::creature_listed(c) && game::object_serial(c) == ser &&
-                game::pack_member(c))
-                host_pack_remove_creature(c);
-        } else {
-            ++it;
-        }
-    }
+    // BUG-2237: pure mod-memory detachment only; capture validated old LiveRefs for game-phase removal.
+    uint8_t dummy_stance = 0;
+    uint8_t& stance_mask = (player >= 1 && player < 8) ? g_guest_stance_mask[player] : dummy_stance;
+    const size_t released = g_pending_pack_releases.detach_player(
+        player, stance_mask, world_id::tracker().cur.serial, kCreatureNoun, g_pack_owners,
+        [](uint16_t id, void*& p, uint32_t& ser, uint32_t& noun) {
+            auto* e = g_hreg.find(id);
+            if (!e || !e->ref.p || e->ref.serial == 0)
+                return false;
+            p = e->ref.p;
+            ser = e->ref.serial;
+            noun = e->ref.noun ? e->ref.noun : kCreatureNoun;
+            return true;
+        },
+        g_pack_rebind, g_flock_members);
     if (!released)
         return;
+    g_guest_pack_released += (uint32_t)released;
     g_pack_dirty = true;
-    H->log(M, SK_INFO, "npc: released %zu pack member(s) of player %u (BUG-1256)", released, (unsigned)player);
+    H->log(M, SK_INFO, "npc: detached %zu pack member(s) of player %u for deferred removal (BUG-1256/BUG-2237)",
+           released, (unsigned)player);
 }
 
 int pack_count_of(uint8_t player)
