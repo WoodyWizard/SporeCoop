@@ -608,3 +608,10 @@ The runner accepted an empty set of lanes as a passing run with zero tests. A ne
 Evaluate automatic assignment for three ordinary worker lanes with the first five skipped. Lane 8 is selected
 despite its owner reservation. Reproduce with the selector alone, without starting any lanes.
 See [BUG-2176](tickets/BUG-2176-automatic-lab-lane-selection-can-include-the-own.md) for evidence and controls.
+
+## Setup ignores the requested offline version when a newer local pack is present (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2179"></a>
+
+With /S /version:0.8.13 offline, add a 0.8.15 pack beside a working 0.8.13 pack. The matching local install
+fails.
+See [BUG-2179](tickets/BUG-2179-setup-ignores-the-requested-offline-version-when.md) for evidence and controls.
