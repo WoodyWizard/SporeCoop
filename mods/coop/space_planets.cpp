@@ -32,6 +32,7 @@
 #include "own_world.h"
 #include "player_life.h"
 #include "space_ext.h"
+#include "space_logic.h"
 #include "space_rivals.h"
 #include "space_rivals_logic.h"
 #include "sporekit_game.hpp"
@@ -257,7 +258,7 @@ COOP_FIX("space.colony_spice_away", "BUG-0822", g_away_fix,
 static bool g_spice_delta_fix = true;
 COOP_FIX("space.colony_spice_delta", "BUG-1682", g_spice_delta_fix,
          "space: apply K_SPICE_TAKEN by delta and relay to other guests immediately even while the host is in an editor");
-static constexpr uint8_t kDeltaTag = 0xD1;
+static constexpr uint8_t kDeltaTag = spacelogic::kSpiceDeltaTag;
 
 struct Taken {
     uint8_t origin;
@@ -284,19 +285,11 @@ static void apply_taken(const Taken& t, bool is_host_side = true)
     for (auto& c : g_scan_scratch) {
         if (c.id != id || c.count != left.size())
             continue;
-        float took = 0;
-        for (size_t i = 0; i < left.size(); i++) {
-            float cur = std::isfinite(*c.cities[i]) ? *c.cities[i] : 0.f;
-            if (g_spice_delta_fix && t.has_delta && i < t.delta.size() && std::isfinite(t.delta[i]) &&
-                t.delta[i] > kEps && t.delta[i] < 1e6f) {
-                float nxt = std::max(0.f, cur - t.delta[i]);
-                took += cur - nxt;
-                *c.cities[i] = nxt;
-            } else if (std::isfinite(left[i]) && left[i] >= 0 && left[i] < cur - kEps) {
-                took += cur - left[i];
-                *c.cities[i] = left[i]; // legacy peer fallback
-            }
-        }
+        // BUG-2141: decide delta vs legacy absolute mode once per message so zero deductions
+        // never fall through to stale absolute values and erase fresh local production.
+        float took = spacelogic::apply_spice_taken_cities(
+            c.cities, c.count, left.data(), left.size(), t.has_delta, t.delta.empty() ? nullptr : t.delta.data(),
+            t.delta.size(), g_spice_delta_fix, kEps);
         if (!is_host_side)
             g_guest.note_remote_taken(c.id, c);
         if (took > 0) {
@@ -317,20 +310,8 @@ static bool read_taken(uint8_t origin, net::Reader& r, Taken& t)
     t.pol = msg.pol;
     t.id = msg.id;
     t.left = std::move(msg.left);
-    t.has_delta = false;
-    t.delta.clear();
-    if (r.left() >= 1 + t.left.size() * 4) {
-        uint8_t tag = r.u8();
-        if (tag == kDeltaTag) {
-            t.delta.reserve(t.left.size());
-            for (size_t i = 0; i < t.left.size(); i++)
-                t.delta.push_back(r.f32());
-            if (r.ok())
-                t.has_delta = true;
-            else
-                t.delta.clear();
-        }
-    }
+    if (!spacelogic::read_spice_taken_delta_tail(r, t.left.size(), t.has_delta, t.delta))
+        return false;
     t.epoch = spaceext::world_epoch();
     return true;
 }

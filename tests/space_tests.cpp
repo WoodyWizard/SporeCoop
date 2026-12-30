@@ -2974,17 +2974,14 @@ int main()
                 idx.build_from(copy);
                 return idx;
             };
-            auto apply_host_taken = [](std::vector<ColonyView>& host_cols, const TakenMsg& t) {
+            auto apply_host_taken = [](std::vector<ColonyView>& host_cols, const TakenMsg& t,
+                                       bool delta_fix = true) {
                 for (auto& c : host_cols) {
                     if (c.id != t.id || c.count != t.count)
                         continue;
-                    for (uint8_t i = 0; i < t.count; i++) {
-                        float cur = *c.cities[i];
-                        if (t.has_delta && t.delta[i] > kEps)
-                            *c.cities[i] = std::max(0.f, cur - t.delta[i]);
-                        else if (t.left[i] >= 0.f && t.left[i] < cur - kEps)
-                            *c.cities[i] = t.left[i];
-                    }
+                    (void)spacelogic::apply_spice_taken_cities(c.cities, c.count, t.left, t.count, t.has_delta,
+                                                               t.has_delta ? t.delta : nullptr,
+                                                               t.has_delta ? t.count : 0u, delta_fix, kEps);
                 }
             };
             struct EmittedPart {
@@ -3285,6 +3282,157 @@ int main()
                 wire::space_planets::Spice decoded;
                 net::Reader r(w_flat.data.data(), w_flat.data.size());
                 CHECK(decoded.read(r) && decoded.pol == ref.pol && decoded.colonies == ref.colonies);
+            }
+
+            // 6. BUG-2141: Partial pickup in city 0 of a multi-city colony emits deltas [3, 0].
+            // While in flight, receiver produces +0.125 in city 1 -> host and observer guest must both
+            // end at [1.0, 1.125] (zero delta must NOT fall through to legacy absolute overwrite),
+            // while genuine untagged legacy reports retain absolute-value behavior.
+            {
+                auto run_partial_pickup = [&](bool tagged, float growth_b, float collect_b, bool observer_peer,
+                                              float expect_a, float expect_b) {
+                    float guest_buf[2] = {4.0f, 1.0f};
+                    float recv_buf[2] = {4.0f, 1.0f};
+                    ColonyView gv;
+                    gv.id = 101u;
+                    gv.count = 2;
+                    gv.cities[0] = &guest_buf[0];
+                    gv.cities[1] = &guest_buf[1];
+                    ColonyView rv = gv;
+                    rv.cities[0] = &recv_buf[0];
+                    rv.cities[1] = &recv_buf[1];
+
+                    GuestSpiceState sender;
+                    sender.fresh(1u, false, true);
+                    ColonyValues sync;
+                    sync.id = 101u;
+                    sync.count = 2;
+                    sync.vals[0] = 4.0f;
+                    sync.vals[1] = 1.0f;
+                    std::vector<TakenMsg> tx;
+                    sender.stage_part(12u, 1u, &sync, 1u);
+                    auto gidx = build_idx({gv});
+                    sender.flush_staged(12u, 1u, gidx, 0.0, tagged, true, tx);
+                    CHECK(tx.empty());
+
+                    // Observer guest starts synchronized at [4, 1] as well.
+                    GuestSpiceState observer;
+                    if (observer_peer) {
+                        observer.fresh(1u, false, true);
+                        std::vector<TakenMsg> obs_tx;
+                        observer.stage_part(12u, 1u, &sync, 1u);
+                        auto oidx = build_idx({rv});
+                        observer.flush_staged(12u, 1u, oidx, 0.0, tagged, true, obs_tx);
+                        CHECK(obs_tx.empty());
+                    }
+
+                    // Sender collects 3 from city 0 (and `collect_b` from city 1).
+                    guest_buf[0] -= 3.0f;
+                    guest_buf[1] -= collect_b;
+                    sender.check_index(12u, gidx, 0.6, tagged, true, tx);
+                    CHECK(tx.size() == 1u);
+                    CHECK(tx[0].has_delta == tagged);
+                    if (tagged)
+                        CHECK(std::fabs(tx[0].delta[0] - 3.0f) < 1e-5f &&
+                              std::fabs(tx[0].delta[1] - collect_b) < 1e-5f);
+
+                    // Encode onto wire (matching emit_taken_msgs) and decode (matching read_taken).
+                    net::Writer w;
+                    w.u32(tx[0].pol);
+                    w.u32(tx[0].id);
+                    w.u8(tx[0].count);
+                    for (uint8_t i = 0; i < tx[0].count; i++)
+                        w.f32(tx[0].left[i]);
+                    if (tagged && tx[0].has_delta) {
+                        w.u8(spacelogic::kSpiceDeltaTag);
+                        for (uint8_t i = 0; i < tx[0].count; i++)
+                            w.f32(tx[0].delta[i]);
+                    }
+                    net::Reader rd(w.data.data(), w.data.size());
+                    wire::space_planets::SpiceTaken wire_msg;
+                    CHECK(wire_msg.read(rd));
+                    bool dec_has_delta = false;
+                    std::vector<float> dec_delta;
+                    CHECK(spacelogic::read_spice_taken_delta_tail(rd, wire_msg.left.size(), dec_has_delta, dec_delta));
+                    CHECK(rd.left() == 0 && dec_has_delta == tagged);
+
+                    // Receiver produces fresh spice in city 1 while K_SPICE_TAKEN is in flight.
+                    recv_buf[1] += growth_b;
+                    if (observer_peer) {
+                        std::vector<TakenMsg> obs_tx;
+                        auto oidx = build_idx({rv});
+                        observer.check_index(12u, oidx, 0.7, tagged, true, obs_tx);
+                        CHECK(obs_tx.empty());
+                    }
+
+                    (void)spacelogic::apply_spice_taken_cities(
+                        rv.cities, rv.count, wire_msg.left.data(), wire_msg.left.size(), dec_has_delta,
+                        dec_delta.empty() ? nullptr : dec_delta.data(), dec_delta.size(), true, kEps);
+                    if (observer_peer) {
+                        observer.note_remote_taken(rv.id, rv);
+                        std::vector<TakenMsg> obs_after;
+                        auto oidx = build_idx({rv});
+                        observer.check_index(12u, oidx, 1.5, tagged, true, obs_after);
+                        CHECK(obs_after.empty()); // observer must not echo remote deduction as its own pickup
+                    }
+                    CHECK(std::fabs(recv_buf[0] - expect_a) < 1e-5f);
+                    CHECK(std::fabs(recv_buf[1] - expect_b) < 1e-5f);
+                };
+
+                // Control: no fresh production in city 1 -> [1, 1]
+                run_partial_pickup(true, 0.0f, 0.0f, false, 1.0f, 1.0f);
+                // Regression (host): take 3 in city 0, +0.125 in city 1 -> MUST be [1.0, 1.125]
+                run_partial_pickup(true, 0.125f, 0.0f, false, 1.0f, 1.125f);
+                // Regression (second guest observer): take 3 in city 0, +0.125 in city 1 -> MUST be [1.0, 1.125]
+                run_partial_pickup(true, 0.125f, 0.0f, true, 1.0f, 1.125f);
+                // Control: collecting 1 from city 1 as well with +0.125 leaves 0.125
+                run_partial_pickup(true, 0.125f, 1.0f, false, 1.0f, 0.125f);
+                run_partial_pickup(true, 0.125f, 1.0f, true, 1.0f, 0.125f);
+                // Control: untagged legacy report preserves absolute fallback -> [1.0, 1.0]
+                run_partial_pickup(false, 0.125f, 0.0f, false, 1.0f, 1.0f);
+
+                // 3-city partial pickup + delta_fix switch off + malformed 0xD1 tail rejection
+                {
+                    float c3[3] = {5.0f, 2.25f, 1.5f};
+                    float* ptrs[3] = {&c3[0], &c3[1], &c3[2]};
+                    const float left[3] = {2.0f, 2.0f, 1.0f};
+                    const float delta[3] = {3.0f, 0.0f, 0.0f};
+                    float took = spacelogic::apply_spice_taken_cities(ptrs, 3, left, 3, true, delta, 3, true, kEps);
+                    CHECK(std::fabs(took - 3.0f) < 1e-5f);
+                    CHECK(std::fabs(c3[0] - 2.0f) < 1e-5f && std::fabs(c3[1] - 2.25f) < 1e-5f &&
+                          std::fabs(c3[2] - 1.5f) < 1e-5f);
+
+                    // With delta_fix disabled, message uses legacy absolute fallback once for all cities
+                    float c3_leg[3] = {5.0f, 2.25f, 1.5f};
+                    float* ptrs_leg[3] = {&c3_leg[0], &c3_leg[1], &c3_leg[2]};
+                    (void)spacelogic::apply_spice_taken_cities(ptrs_leg, 3, left, 3, true, delta, 3, false, kEps);
+                    CHECK(std::fabs(c3_leg[0] - 2.0f) < 1e-5f && std::fabs(c3_leg[1] - 2.0f) < 1e-5f &&
+                          std::fabs(c3_leg[2] - 1.0f) < 1e-5f);
+
+                    // Truncated 0xD1 tail rejected instead of falling back to stale absolute values
+                    net::Writer w_trunc;
+                    w_trunc.u8(spacelogic::kSpiceDeltaTag);
+                    w_trunc.f32(3.0f); // missing 2nd float
+                    net::Reader r_trunc(w_trunc.data.data(), w_trunc.data.size());
+                    bool hd = false;
+                    std::vector<float> dd;
+                    CHECK(!spacelogic::read_spice_taken_delta_tail(r_trunc, 2u, hd, dd) && !hd);
+
+                    // Negative / NaN delta in 0xD1 tail rejected instead of falling back to stale absolute values
+                    net::Writer w_neg;
+                    w_neg.u8(spacelogic::kSpiceDeltaTag);
+                    w_neg.f32(3.0f);
+                    w_neg.f32(-0.5f);
+                    net::Reader r_neg(w_neg.data.data(), w_neg.data.size());
+                    CHECK(!spacelogic::read_spice_taken_delta_tail(r_neg, 2u, hd, dd) && !hd);
+
+                    // Unknown future extension tag preserves legacy prefix without error
+                    net::Writer w_unk;
+                    w_unk.u8(0xD2);
+                    w_unk.u32(0);
+                    net::Reader r_unk(w_unk.data.data(), w_unk.data.size());
+                    CHECK(spacelogic::read_spice_taken_delta_tail(r_unk, 2u, hd, dd) && !hd);
+                }
             }
         }
 

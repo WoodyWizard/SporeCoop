@@ -3401,4 +3401,81 @@ inline bool map_event_beacon_visible(const MapEventInfo& ev, uint8_t me, bool ri
     return true;
 }
 
+// ---------------- BUG-2141: K_SPICE_TAKEN message-level delta vs legacy absolute mode ----------------
+// Decide delta vs legacy mode ONCE per K_SPICE_TAKEN message so a valid tagged delta vector with
+// zero deductions (e.g. [3, 0]) leaves untouched cities' fresh local production intact instead of
+// falling through to the legacy absolute-value branch.
+inline constexpr uint8_t kSpiceDeltaTag = 0xD1;
+
+inline bool spice_taken_delta_vector_valid(bool has_delta, const float* delta, size_t delta_count, size_t city_count)
+{
+    if (!has_delta || delta_count != city_count)
+        return false;
+    if (city_count == 0)
+        return true;
+    if (!delta)
+        return false;
+    for (size_t i = 0; i < city_count; i++) {
+        if (!std::isfinite(delta[i]) || delta[i] < 0.f || delta[i] >= 1e6f)
+            return false;
+    }
+    return true;
+}
+
+template <class ReaderT>
+inline bool read_spice_taken_delta_tail(ReaderT& r, size_t city_count, bool& out_has_delta,
+                                        std::vector<float>& out_delta)
+{
+    out_has_delta = false;
+    out_delta.clear();
+    if (r.left() == 0)
+        return true;
+    uint8_t tag = r.u8();
+    if (!r.ok())
+        return false;
+    if (tag != kSpiceDeltaTag)
+        return true; // unknown future extension tag: keep legacy prefix without delta
+    if (r.left() < city_count * 4u)
+        return false; // truncated 0xD1 delta extension: reject instead of falling back to stale absolute values
+    out_delta.reserve(city_count);
+    for (size_t i = 0; i < city_count; i++)
+        out_delta.push_back(r.f32());
+    if (!r.ok() || !spice_taken_delta_vector_valid(true, out_delta.empty() ? nullptr : out_delta.data(),
+                                                   out_delta.size(), city_count)) {
+        out_delta.clear();
+        return false;
+    }
+    out_has_delta = true;
+    return true;
+}
+
+inline float apply_spice_taken_cities(float* const* cities, size_t city_count, const float* left, size_t left_count,
+                                      bool has_delta, const float* delta, size_t delta_count, bool delta_fix,
+                                      float eps)
+{
+    if (!cities || !left || city_count == 0 || city_count != left_count)
+        return 0.f;
+    const bool use_delta = delta_fix && spice_taken_delta_vector_valid(has_delta, delta, delta_count, city_count);
+    float took = 0.f;
+    if (use_delta) {
+        for (size_t i = 0; i < city_count; i++) {
+            float cur = std::isfinite(*cities[i]) ? *cities[i] : 0.f;
+            if (delta[i] > eps) {
+                float nxt = std::max(0.f, cur - delta[i]);
+                took += cur - nxt;
+                *cities[i] = nxt;
+            }
+        }
+        return took;
+    }
+    for (size_t i = 0; i < city_count; i++) {
+        float cur = std::isfinite(*cities[i]) ? *cities[i] : 0.f;
+        if (std::isfinite(left[i]) && left[i] >= 0.f && left[i] < cur - eps) {
+            took += cur - left[i];
+            *cities[i] = left[i]; // genuine legacy untagged peer fallback
+        }
+    }
+    return took;
+}
+
 } // namespace spacelogic
