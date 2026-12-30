@@ -2147,3 +2147,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2173](BUG-2173-tribe-rivals-can-assign-an-offline-village-twice.md) | open | bug | Tribe | 2026-12-29 |  | Tribe Rivals can assign an offline village twice after six automatic spawns |
 | [BUG-2174](BUG-2174-lab-reports-success-when-a-worker-exits-with-tes.md) | open | test | Tools | 2026-12-29 |  | Lab reports success when a worker exits with tests left unreported |
 | [BUG-2175](BUG-2175-lab-accepts-an-empty-lane-set-and-negative-count.md) | open | tooling | Tools | 2026-12-29 |  | Lab accepts an empty lane set and negative counts can exceed the configured cap |
+| [BUG-2176](BUG-2176-automatic-lab-lane-selection-can-include-the-own.md) | open | tooling | Tools | 2026-12-29 |  | Automatic lab lane selection can include the owner-reserved lane with valid options |

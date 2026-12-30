@@ -600,3 +600,10 @@ An exception opening a test log ended a worker with two cases unreported. The la
 <a id="issue-coop-2175"></a>
 
 The runner accepted an empty set of lanes as a passing run with zero tests. A negative count also selected nine IDs under a six-lane limit in an isolated scheduler probe. See [BUG-2175](tickets/BUG-2175-lab-accepts-an-empty-lane-set-and-negative-count.md) for the controls and limits.
+
+## Automatic lab lane selection can include the owner-reserved lane with valid options (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2176"></a>
+
+Evaluate automatic assignment for three ordinary worker lanes with the first five skipped. Lane 8 is selected
+despite its owner reservation. Reproduce with the selector alone, without starting any lanes.
+See [BUG-2176](tickets/BUG-2176-automatic-lab-lane-selection-can-include-the-own.md) for evidence and controls.
