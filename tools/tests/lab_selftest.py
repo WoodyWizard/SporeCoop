@@ -1077,9 +1077,297 @@ def mem_reserve_cases(g, four, two, avail):
         lab.MEM_RAMP, lab.MEM_WAIT, lab.MEM_RESERVE = old
 
 
+def reserved_lane_case(tree, tmp):
+    """BUG-2176: automatic worker and spare lane selection share the owner-reserved lane policy (lane 8)."""
+    sys.path.insert(0, os.path.join(tree, 'tools'))
+    import lab
+    import suite
+    root = os.path.join(tmp, 'res_lane')
+    os.makedirs(os.path.join(root, 'game', 'SporebinEP1', 'mods', 'logs'))
+    git(root, 'init', '-q', '-b', 'main')
+    git(root, 'commit', '-q', '--allow-empty', '-m', 'selftest')
+    old = (lab.ROOT, lab.preflight, lab.ensure_lanes, lab.spore, lab.lane_game, lab.lane_alive,
+           lab.run_one, lab.take_lanes, lab.build, lab.labbudget.until, lab.AFTER, os.environ.get('SPORE_MAX_LANES'),
+           os.environ.get('SPORE_FREE_LANE'))
+    assigned, taken, built = [], [], []
+    lab.ROOT = root
+    lab.preflight = lambda: True
+    lab.ensure_lanes = lambda n: None
+    lab.spore = lambda *a, **k: subprocess.CompletedProcess(a, 0, '', '')
+    lab.lane_game = lambda lane: os.path.join(root, 'game')
+    lab.lane_alive = lambda lane: {2 * lane - 1: False, 2 * lane: False}
+    lab.build = lambda *a, **k: built.append(1)
+    lab.labbudget.until = lambda *a, **k: None
+    lab.AFTER = 0.05
+
+    def fake_take(lanes, run_id):
+        taken.append(list(lanes))
+        return list(lanes)
+
+    def fake_run(t, lane, *a, **k):
+        assigned.append(lane)
+        return dict(name=t['name'], lane=lane, ok=True, rc=0, seconds=0, start='', faults=[], fails=[])
+
+    lab.take_lanes = fake_take
+    lab.run_one = fake_run
+    suite.T[:] = []
+    suite.add('ok1', 'true', ('smoke',))
+
+    def run_cfg(**kw):
+        assigned.clear()
+        taken.clear()
+        built.clear()
+        os.environ['SPORE_MAX_LANES'] = str(kw.pop('cap', 8))
+        os.environ.pop('SPORE_FREE_LANE', None)
+        ns = dict(branch=None, tests='smoke', repeat=1, until='clear', skip='', lanes=3, lane=None,
+                  allow_reserved=False, no_build=False, cold=False, retry=0, in_order=False, quick=False,
+                  segment=None, base=None)
+        ns.update(kw)
+        a = argparse.Namespace(**ns)
+        out = io.StringIO()
+        ex = None
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                rc = lab.cmd_run(a)
+        except SystemExit as e:
+            rc = e.code
+            ex = str(e.code)
+        return rc, list(taken[-1]) if taken else [], os.environ.get('SPORE_FREE_LANE', ''), out.getvalue(), ex, bool(built)
+
+    try:
+        # Adjacent control: lanes 1..4 skipped -> [5, 6, 7], spare skips 8 and chooses 9
+        rc, ids, spare, _, _, _ = run_cfg(skip='1,2,3,4', lanes=3, no_build=True)
+        check(rc == 0 and ids == [5, 6, 7] and spare == '9',
+              f'reserved_lane control: skip 1..4 -> workers {ids}, spare {spare!r}')
+        # BUG-2176 regression: skip 1..5 with high cap must skip 8 and pick [6, 7, 9], spare 10
+        rc, ids, spare, _, _, _ = run_cfg(skip='1,2,3,4,5', lanes=3, cap=8, no_build=True)
+        check(rc == 0 and ids == [6, 7, 9] and 8 not in ids and spare == '10',
+              f'reserved_lane: skip 1..5 skips owner lane 8 -> workers {ids}, spare {spare!r} (BUG-2176)')
+        # Insufficient capacity (partial): skip 1..7, lanes=3 -> only [9, 10], never 8, spare empty
+        rc, ids, spare, out, _, _ = run_cfg(skip='1,2,3,4,5,6,7', lanes=3, no_build=True)
+        check(rc == 0 and ids == [9, 10] and 8 not in ids and spare == '' and 'on 2 lane(s)' in out,
+              f'reserved_lane: partial capacity skip 1..7 -> workers {ids}, spare {spare!r} (BUG-2176)')
+        # Insufficient capacity (only reserved lane 8 remains): refused with no build/locks
+        rc, ids, _, out, ex, did_build = run_cfg(skip='1,2,3,4,5,6,7,9,10', lanes=1, no_build=False)
+        check(rc != 0 and not ids and not did_build,
+              f'reserved_lane: only lane 8 free is refused before locks/build (rc={rc}, ex={ex!r}) (BUG-2176)')
+        # Deliberate owner override kept distinct from ordinary explicit --lane
+        rc, ids, _, out, ex, did_build = run_cfg(lane=[8], no_build=False)
+        check(rc != 0 and not ids and not did_build,
+              f'reserved_lane: --lane 8 without --allow-reserved refused (rc={rc}, ex={ex!r}) (BUG-2176)')
+        rc, ids, spare, _, _, _ = run_cfg(lane=[8], allow_reserved=True, no_build=True)
+        check(rc == 0 and ids == [8] and spare != '8',
+              f'reserved_lane: --lane 8 --allow-reserved selects [8] deliberately (ids={ids}, spare={spare!r})')
+    finally:
+        (lab.ROOT, lab.preflight, lab.ensure_lanes, lab.spore, lab.lane_game, lab.lane_alive,
+         lab.run_one, lab.take_lanes, lab.build, lab.labbudget.until, lab.AFTER) = old[:11]
+        if old[11] is None:
+            os.environ.pop('SPORE_MAX_LANES', None)
+        else:
+            os.environ['SPORE_MAX_LANES'] = old[11]
+        if old[12] is None:
+            os.environ.pop('SPORE_FREE_LANE', None)
+        else:
+            os.environ['SPORE_FREE_LANE'] = old[12]
+
+
+def lane_validation_case(tree, tmp):
+    """BUG-2175: validate positive lane count, cap, explicit overrides and non-empty selection before side effects."""
+    sys.path.insert(0, os.path.join(tree, 'tools'))
+    import lab
+    import suite
+    root = os.path.join(tmp, 'lane_val')
+    os.makedirs(os.path.join(root, 'game', 'SporebinEP1', 'mods', 'logs'))
+    git(root, 'init', '-q', '-b', 'main')
+    git(root, 'commit', '-q', '--allow-empty', '-m', 'selftest')
+    old = (lab.ROOT, lab.preflight, lab.ensure_lanes, lab.spore, lab.lane_game, lab.lane_alive,
+           lab.run_one, lab.take_lanes, lab.build, lab.labbudget.until, lab.AFTER, os.environ.get('SPORE_MAX_LANES'))
+    taken, built = [], []
+    lab.ROOT = root
+    lab.preflight = lambda: True
+    lab.ensure_lanes = lambda n: None
+    lab.spore = lambda *a, **k: subprocess.CompletedProcess(a, 0, '', '')
+    lab.lane_game = lambda lane: os.path.join(root, 'game')
+    lab.lane_alive = lambda lane: {2 * lane - 1: False, 2 * lane: False}
+    lab.take_lanes = lambda lanes, run_id: taken.append(list(lanes)) or list(lanes)
+    lab.build = lambda *a, **k: built.append(1)
+    lab.labbudget.until = lambda *a, **k: None
+    lab.run_one = lambda t, lane, *a, **k: dict(name=t['name'], lane=lane, ok=True, rc=0, seconds=0, start='',
+                                                faults=[], fails=[])
+    lab.AFTER = 0.05
+    suite.T[:] = []
+    suite.add('ok1', 'true', ('smoke',))
+
+    def list_runs():
+        lab_dir = os.path.join(root, 'out', 'lab')
+        if not os.path.isdir(lab_dir):
+            return []
+        return sorted(d for d in os.listdir(lab_dir) if os.path.isdir(os.path.join(lab_dir, d)))
+
+    def run_cfg(**kw):
+        taken.clear()
+        built.clear()
+        os.environ['SPORE_MAX_LANES'] = str(kw.pop('cap', 6))
+        runs_before = list_runs()
+        ns = dict(branch=None, tests='smoke', repeat=1, until='clear', skip='', lanes=3, lane=None,
+                  allow_reserved=False, no_build=False, cold=False, retry=0, in_order=False, quick=False,
+                  segment=None, base=None)
+        ns.update(kw)
+        a = argparse.Namespace(**ns)
+        out = io.StringIO()
+        ex = None
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+                rc = lab.cmd_run(a)
+        except SystemExit as e:
+            rc = e.code
+            ex = str(e.code)
+        runs_after = list_runs()
+        new_runs = [d for d in runs_after if d not in runs_before]
+        return rc, list(taken[-1]) if taken else [], out.getvalue(), ex, bool(built), new_runs
+
+    try:
+        # Reject zero, negative, all-skipped, and nonpositive cap with zero side effects
+        for label, kw in (
+            ('lanes=0', dict(lanes=0)),
+            ('lanes=-1', dict(lanes=-1, cap=6)),
+            ('all skipped', dict(lanes=1, skip='1,2,3,4,5,6,7,8,9,10')),
+            ('cap=0', dict(lanes=1, cap=0)),
+            ('cap=-2', dict(lanes=1, cap=-2)),
+        ):
+            rc, ids, out, ex, did_build, new_runs = run_cfg(**kw)
+            check(rc != 0 and not ids and not did_build and not new_runs,
+                  f'lane_validation ({label}): rejected with no locks/build/rundir (rc={rc}, ids={ids}, ex={ex!r}) (BUG-2175)')
+        # Duplicated explicit IDs run once and report actual count
+        rc, ids, out, _, _, new_runs = run_cfg(lane=[4, 2, 4], lanes=0, no_build=True)
+        res_data = json.load(open(os.path.join(root, 'out', 'lab', new_runs[-1], 'results.json'))) if new_runs else {}
+        check(rc == 0 and ids == [2, 4] and 'on 2 lane(s)' in out and res_data.get('lanes') == 2,
+              f'lane_validation: explicit duplicate --lane [4,2,4] overrides --lanes 0 -> {ids}, reported {res_data.get("lanes")} (BUG-2175)')
+        # Positive cap control
+        rc, ids, out, _, _, _ = run_cfg(lanes=8, cap=6, no_build=True)
+        check(rc == 0 and ids == [1, 2, 3, 4, 5, 6] and 'on 6 lane(s)' in out,
+              f'lane_validation control: --lanes 8 capped to 6 -> {ids}')
+    finally:
+        (lab.ROOT, lab.preflight, lab.ensure_lanes, lab.spore, lab.lane_game, lab.lane_alive,
+         lab.run_one, lab.take_lanes, lab.build, lab.labbudget.until, lab.AFTER) = old[:11]
+        if old[11] is None:
+            os.environ.pop('SPORE_MAX_LANES', None)
+        else:
+            os.environ['SPORE_MAX_LANES'] = old[11]
+
+
+def worker_accounting_case(tree, tmp):
+    """BUG-2174: worker exceptions and unaccounted tests fail the run, identify failed/unrun cases and free locks."""
+    import fcntl
+    sys.path.insert(0, os.path.join(tree, 'tools'))
+    import lab
+    import suite
+    root = os.path.join(tmp, 'w_acct')
+    os.makedirs(os.path.join(root, 'games', 'lane10', 'SporebinEP1', 'mods', 'logs'))
+    git(root, 'init', '-q', '-b', 'main')
+    git(root, 'commit', '-q', '--allow-empty', '-m', 'selftest')
+    old = (lab.ROOT, lab.preflight, lab.ensure_lanes, lab.spore, lab.lane_game, lab.lane_alive,
+           lab.run_one, lab.labbudget.until, lab.AFTER, os.environ.get('SPORE_LAB_NO_LANE_LOCK'))
+    os.environ.pop('SPORE_LAB_NO_LANE_LOCK', None)
+    lab.ROOT = root
+    lab.preflight = lambda: True
+    lab.ensure_lanes = lambda n: None
+    lab.spore = lambda *a, **k: subprocess.CompletedProcess(a, 0, '', '')
+    lab.lane_game = lambda lane: os.path.join(root, 'games', f'lane{lane}')
+    lab.lane_alive = lambda lane: {2 * lane - 1: False, 2 * lane: False}
+    lab.labbudget.until = lambda *a, **k: None
+    lab.AFTER = 0.05
+    real_run_one = lab.run_one
+
+    def lock_free(lane):
+        p = lab.lane_run_lock(lane)
+        if not os.path.exists(p):
+            return True
+        with open(p, 'a+') as fh:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fh, fcntl.LOCK_UN)
+                return True
+            except OSError:
+                return False
+
+    try:
+        # 1. Fail log open on case 2 of 3: must exit nonzero, report second as failed and third as unrun, free lock
+        suite.T[:] = []
+        for n in ('first', 'second', 'third'):
+            suite.add(n, 'synthetic', ('smoke',))
+
+        def fake_exc(t, lane, tree_arg, logdir, warm, suffix=''):
+            if t['name'] == 'second':
+                os.makedirs(os.path.join(logdir, 'second.log'), exist_ok=True)
+                return real_run_one(t, lane, tree_arg, logdir, warm, suffix)
+            return dict(name=t['name'], lane=lane, ok=True, rc=0, seconds=0, start='', faults=[], fails=[])
+
+        lab.run_one = fake_exc
+        a = argparse.Namespace(branch=None, tests='smoke', repeat=1, until='clear', skip='', lane=[10], lanes=1,
+                               allow_reserved=False, no_build=True, cold=False, retry=0, in_order=True, quick=False,
+                               segment=None, base=None)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            rc = lab.cmd_run(a)
+        base = os.path.join(root, 'out', 'lab')
+        run = sorted(d for d in os.listdir(base) if os.path.isdir(os.path.join(base, d)))[-1]
+        data = json.load(open(os.path.join(base, run, 'results.json')))
+        summary = open(os.path.join(base, run, 'summary.md')).read()
+        by_name = {r['name']: r for r in data['results']}
+        check(rc != 0 and not data['ok'] and '**all passed**' not in summary,
+              f'worker_accounting: exception on 2 of 3 fails run (rc={rc}, ok={data["ok"]}) (BUG-2174)')
+        check('first' in by_name and by_name['first']['ok']
+              and 'second' in by_name and not by_name['second']['ok']
+              and 'third' in by_name and not by_name['third']['ok'],
+              f'worker_accounting: identifies first=ok, second=failed, third=unrun ({sorted((k, v["ok"]) for k, v in by_name.items())}) (BUG-2174)')
+        check(lock_free(10), 'worker_accounting: lane 10 lock is freed after worker exception cleanup (BUG-2174)')
+
+        # 2. Control: all 3 green pass and lock is freed
+        lab.run_one = lambda t, lane, *a, **k: dict(name=t['name'], lane=lane, ok=True, rc=0, seconds=0, start='',
+                                                    faults=[], fails=[])
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = lab.cmd_run(a)
+        run = sorted(d for d in os.listdir(base) if os.path.isdir(os.path.join(base, d)))[-1]
+        data = json.load(open(os.path.join(base, run, 'results.json')))
+        check(rc == 0 and data['ok'] and len(data['results']) == 3 and lock_free(10),
+              f'worker_accounting control: all 3 green pass and lock freed (rc={rc}, n={len(data["results"])})')
+
+        # 3. Control: intentional early repeat stop stays distinguishable from unaccounted tests
+        suite.T[:] = []
+        suite.add('alt', 'synthetic', ('smoke',))
+        cnt = [0]
+
+        def fake_alt(t, lane, *a, **k):
+            cnt[0] += 1
+            ok = (cnt[0] % 2 == 0)
+            return dict(name=t['name'], lane=lane, ok=ok, rc=0 if ok else 1, seconds=0, start='',
+                        faults=[], fails=[] if ok else ['FAIL alt'])
+
+        lab.run_one = fake_alt
+        a_rep = argparse.Namespace(branch=None, tests='smoke', repeat=5, until='clear', skip='', lane=[10], lanes=1,
+                                   allow_reserved=False, no_build=True, cold=False, retry=0, in_order=False,
+                                   quick=False, segment=None, base=None)
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = lab.cmd_run(a_rep)
+        run = sorted(d for d in os.listdir(base) if os.path.isdir(os.path.join(base, d)))[-1]
+        data = json.load(open(os.path.join(base, run, 'results.json')))
+        check(len(data['results']) == 2 and data.get('dropped_repeats') == ['alt#3', 'alt#4', 'alt#5']
+              and not data.get('unaccounted'),
+              f'worker_accounting: early repeat stop distinguishes dropped_repeats={data.get("dropped_repeats")} from unaccounted={data.get("unaccounted")} (BUG-2174)')
+    finally:
+        (lab.ROOT, lab.preflight, lab.ensure_lanes, lab.spore, lab.lane_game, lab.lane_alive,
+         lab.run_one, lab.labbudget.until, lab.AFTER) = old[:9]
+        if old[9] is None:
+            os.environ.pop('SPORE_LAB_NO_LANE_LOCK', None)
+        else:
+            os.environ['SPORE_LAB_NO_LANE_LOCK'] = old[9]
+
+
 CASES = ('lab_cases', 'quick_case', 'worktree_case', 'game_log_case', 'kill_case', 'mem_cases', 'same_second_case',
          'two_trees_case', 'lane_lock_case', 'gate_cases',
-         'watch_cases', 'interrupt_cases')
+         'watch_cases', 'interrupt_cases',
+         'reserved_lane_case', 'lane_validation_case', 'worker_accounting_case')
 
 
 def main():

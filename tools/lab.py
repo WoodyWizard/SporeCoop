@@ -49,6 +49,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'tools', 'tests'))
@@ -331,19 +332,24 @@ def lane_run_lock(lane):
     return os.path.join(os.path.dirname(lane_game(lane)), f'.lab-run-lane{lane}.lock')
 
 
-def take_lanes(lanes, run_id):
-    """BUG-1070: a run's lanes are its own. A second run started on a lane that another run still uses ended
-    that run's games with its start-of-run `spore.sh kill` (lab 20261113-052132: the host's game gone 7 s into
-    Tribe, no crash report, both games' processes ended the second 20261113-054031-2 started on lane 7).
-    Takes an exclusive flock per lane (released by the kernel when the process ends); a lane held by another
-    run: None and the holder's line. The old behaviour (no lock): SPORE_LAB_NO_LANE_LOCK=1 (self-test)."""
-    import fcntl
-    for f in _lane_locks:  # an earlier cmd_run of this process (the self-test) is over
+def release_lanes():
+    """Release all per-lane flocks currently held by this lab process."""
+    for f in _lane_locks:
         try:
             f.close()
         except OSError:
             pass
     _lane_locks.clear()
+
+
+def take_lanes(lanes, run_id):
+    """BUG-1070: a run's lanes are its own. A second run started on a lane that another run still uses ended
+    that run's games with its start-of-run `spore.sh kill` (lab 20261113-052132: the host's game gone 7 s into
+    Tribe, no crash report, both games' processes ended the second 20261113-054031-2 started on lane 7).
+    Takes an exclusive flock per lane (released by the kernel when the process ends or via release_lanes());
+    a lane held by another run: (None, lane, holder). The old behaviour (no lock): SPORE_LAB_NO_LANE_LOCK=1 (self-test)."""
+    import fcntl
+    release_lanes()
     if os.environ.get('SPORE_LAB_NO_LANE_LOCK') == '1':
         return []
     for lane in lanes:
@@ -355,9 +361,7 @@ def take_lanes(lanes, run_id):
             f.seek(0)
             holder = f.read().strip() or 'unknown'
             f.close()
-            for g in _lane_locks:
-                g.close()
-            _lane_locks.clear()
+            release_lanes()
             return None, lane, holder
         f.seek(0)
         f.truncate()
@@ -1011,6 +1015,63 @@ def summary_history(results, rows, repeats):
     return out
 
 
+# BUG-2176 / BUG-0468: single reservation policy shared by automatic worker and auxiliary spare lane selection.
+# Lane 8 is permanently reserved for the owner (AGENTS.md); lane 1 (real install) is also excluded from SPORE_FREE_LANE.
+OWNER_RESERVED_LANES = frozenset({8})
+FREE_LANE_RESERVED = OWNER_RESERVED_LANES | frozenset({1})
+
+
+def select_lanes(lanes, skip_spec, explicit=None, cap=None, allow_reserved=False):
+    """Validate and select worker lane IDs before creating run directories, taking locks or building (BUG-2175, BUG-2176)."""
+    skip = {int(x) for x in skip_spec.split(',') if x.strip()} if isinstance(skip_spec, str) else set(skip_spec or ())
+    if cap is None:
+        cap = int(os.environ.get('SPORE_MAX_LANES', '6'))
+    if cap < 1:
+        sys.exit(f'lab: SPORE_MAX_LANES must be >= 1 (got {cap})')
+    if explicit:
+        bad = [n for n in explicit if not 1 <= n <= 10 or n in skip]
+        if bad:
+            sys.exit(f'lab: --lane {bad} is not a lane 1..10 outside --skip')
+        reserved = sorted(set(explicit) & OWNER_RESERVED_LANES)
+        if reserved and not allow_reserved:
+            sys.exit(f'lab: lane {reserved} is owner-reserved (pass --allow-reserved to use it deliberately)')
+        uniq = sorted(set(explicit))
+        if len(uniq) > cap:
+            print(f'lab: {len(uniq)} explicit lanes capped to {cap} (GPU load, docs/06-testing.md 6.19; SPORE_MAX_LANES)')
+            uniq = uniq[:cap]
+        if not uniq:
+            sys.exit('lab: no lanes selected')
+        return uniq, skip
+    if lanes < 1:
+        sys.exit(f'lab: --lanes must be >= 1 (got {lanes})')
+    wanted = lanes
+    if wanted > cap:
+        print(f'lab: {wanted} lanes capped to {cap} (GPU load, docs/06-testing.md 6.19; SPORE_MAX_LANES)')
+        wanted = cap
+    avail = [n for n in range(1, 11) if n not in skip and n not in OWNER_RESERVED_LANES]
+    if not avail:
+        sys.exit(f'lab: no eligible lanes available (insufficient capacity; skipped={sorted(skip)}, '
+                 f'owner-reserved={sorted(OWNER_RESERVED_LANES)})')
+    lane_ids = avail[:wanted]
+    if len(lane_ids) < wanted:
+        print(f'lab: insufficient lane capacity: requested {wanted}, only {len(lane_ids)} eligible lane(s) available '
+              f'{lane_ids} (owner-reserved={sorted(OWNER_RESERVED_LANES)})')
+    return lane_ids, skip
+
+
+def select_free_lane(lane_ids, skip):
+    """Select an auxiliary spare lane for uses_free_lane tests using the shared reservation policy (BUG-0468, BUG-2176)."""
+    for n in range(2, 11):
+        if n in FREE_LANE_RESERVED or n in lane_ids or n in skip:
+            continue
+        try:
+            if not any(lane_alive(n).values()):
+                return str(n)
+        except Exception:  # noqa: BLE001
+            continue
+    return ''
+
+
 def cmd_run(a):
     tree = worktree(a.branch) if a.branch else ROOT
     if a.tests == 'impact':  # D5: the tests the tree's change can break (tools/labimpact.py); never for the final check
@@ -1025,6 +1086,8 @@ def cmd_run(a):
                 tests = [t for t in tests if t['name'] not in need]
     else:
         tests = suite.select(a.tests)
+    if a.repeat < 1:
+        sys.exit(f'lab: --repeat must be >= 1 (got {a.repeat})')
     if getattr(a, 'segment', None):  # A6: campaign_segment plays this failed campaign segment again from its save
         seg = find_segment(a.segment)
         if not seg:
@@ -1040,38 +1103,19 @@ def cmd_run(a):
         tests = [dict(t, name=f'{t["name"]}#{k + 1}') for k in range(a.repeat) for t in tests]
     until = getattr(a, 'until', None) or 'clear'  # A8: when a --repeat stops (labverdict.repeat_stop)
     repeat_stopped = {}  # test -> why its copies still waiting were dropped
-    run_id, logdir = new_run_dir(a.branch)
+    dropped_repeats = set()  # exact copy names intentionally dropped by repeat_stop (BUG-2174)
+    expected_names = [t['name'] for t in tests]
     head = git('log', '-1', '--format=%h %s', cwd=tree)
     tree_branch = git('branch', '--show-current', cwd=tree) or '(detached)'
     if a.branch and tree_branch != a.branch:  # never test another branch's tree under this name (BUG-0048)
         sys.exit(f'lab: the tree {tree} has {tree_branch} checked out, not {a.branch}')
-    skip = {int(x) for x in a.skip.split(',') if x.strip()}
-    # more than 6 lanes (12 games) on one GPU ended in a full GPU reset that took the desktop down
-    # (docs/06-testing.md 6.19): SPORE_MAX_LANES raises the cap on purpose
-    cap = int(os.environ.get('SPORE_MAX_LANES', '6'))
-    if a.lanes > cap:
-        print(f'lab: {a.lanes} lanes capped to {cap} (GPU load, docs/06-testing.md 6.19; SPORE_MAX_LANES)')
-        a.lanes = cap
-    a.lane_ids = [n for n in range(1, 11) if n not in skip][:a.lanes]
-    if getattr(a, 'lane', None):  # BUG-0259: an explicit lane list
-        bad = [n for n in a.lane if not 1 <= n <= 10 or n in skip]
-        if bad:
-            sys.exit(f'lab: --lane {bad} is not a lane 1..10 outside --skip')
-        a.lane_ids = sorted(set(a.lane))[:cap]
-        a.lanes = len(a.lane_ids)
-    # a lane for tests that take a whole lane of their own outside the run (update_check.py wipes
-    # the mod from its lane): neither used by this run nor by other work (--skip); '' = none
-    # BUG-0468: never lane 8 (the owner's) or 1, never a lane whose games answer (other work: another run or
-    # agent), and lanes 9-10 count too; one such test at a time (free_lock below)
-    def _free(n):
-        if n in (1, 8) or n in a.lane_ids or n in skip:
-            return False
-        try:
-            return not any(lane_alive(n).values())
-        except Exception:  # noqa: BLE001
-            return False
-    os.environ['SPORE_FREE_LANE'] = str(next((n for n in range(2, 11) if _free(n)), ''))
-    print(f'lab run {run_id}: {len(tests)} tests on {a.lanes} lane(s), tree {tree} [{tree_branch}] ({head}), '
+    # BUG-2175 / BUG-2176: validate lane selection and reservation policy before creating run dir, taking locks or building.
+    a.lane_ids, skip = select_lanes(a.lanes, a.skip, explicit=getattr(a, 'lane', None),
+                                    allow_reserved=getattr(a, 'allow_reserved', False))
+    a.lanes = len(a.lane_ids)
+    os.environ['SPORE_FREE_LANE'] = select_free_lane(a.lane_ids, skip)
+    run_id, logdir = new_run_dir(a.branch)
+    print(f'lab run {run_id}: {len(tests)} tests on {a.lanes} lane(s) {a.lane_ids}, tree {tree} [{tree_branch}] ({head}), '
           f'logs {logdir}'
           + (f'; QUICK: {sum(bool(t.get("quick_run")) for t in tests)} shortened' if quick else ''))
     got = take_lanes(a.lane_ids, run_id)
@@ -1079,11 +1123,15 @@ def cmd_run(a):
         _, lane, holder = got
         sys.exit(f'lab: lane {lane} is in use by another lab run ({holder}): wait for it or pick another lane '
                  '(two runs on one lane kill each other\'s games, BUG-1070)')
-    if not a.no_build:
-        build(tree)
-    ensure_lanes(a.lane_ids)
-    for lane in a.lane_ids:  # a run starts from clean games
-        spore(tree, lane, 'kill')
+    try:
+        if not a.no_build:
+            build(tree)
+        ensure_lanes(a.lane_ids)
+        for lane in a.lane_ids:  # a run starts from clean games
+            spore(tree, lane, 'kill')
+    except BaseException:
+        release_lanes()
+        raise
     took = measured_seconds()  # feat/lab-speed: longest first by what the tests took lately, not the rough minutes
     parallel = [t for t in tests if not t['exclusive']]
     if getattr(a, 'in_order', False):  # --in-order: as named (a warm predecessor before a twin check)
@@ -1093,7 +1141,7 @@ def cmd_run(a):
         parallel.sort(key=lambda t: -expected_seconds(t, took))
     alone = [t for t in tests if t['exclusive']]
     pending = list(parallel)
-    results, lock = [], threading.Lock()
+    results, worker_errors, lock = [], [], threading.Lock()
     stopping = _stopping
     stopping.clear()
     free_used = []  # free lanes a uses_free_lane test of this run may have taken
@@ -1129,6 +1177,7 @@ def cmd_run(a):
                     repeat_stopped[base] = why
                     for t in left:
                         pending.remove(t)
+                        dropped_repeats.add(t['name'])
                     shown.append(f'{labverdict.repeat_line(base, got, a.repeat, why)}: {len(left)} copies not started')
             print(f'  {flag} {r["name"]:<15} lane {r["lane"]}{r.get("watched", "")}  {r["seconds"]:>4} s  {r["start"]}{extra}'
                   + ''.join(f'\n         {x}' for x in shown), flush=True)
@@ -1194,22 +1243,48 @@ def cmd_run(a):
             return r2, False
         return r, warm_ok
 
+    def record_worker_error(lane, cur_test, exc, already_reported):
+        tb = traceback.format_exc()
+        err_msg = f'{type(exc).__name__}: {exc}'
+        tname = cur_test['name'] if cur_test is not None else ''
+        with lock:
+            worker_errors.append(dict(lane=lane, test=tname, error=err_msg, traceback=tb))
+        if cur_test is not None and not already_reported:
+            fail_row = dict(name=cur_test['name'], lane=lane, ok=False, rc=-1, seconds=0, start='',
+                            faults=[], fails=[f'FAIL lab: worker exception on lane {lane}: {err_msg}'],
+                            verdict=labverdict.FAIL, worker_error=err_msg)
+            try:
+                report(fail_row)
+            except Exception:  # noqa: BLE001
+                with lock:
+                    results.append(fail_row)
+
     def worker(lane):
         warm_ok, last = False, None  # every lane starts cold
-        while True:
-            t = take(last if warm_ok else None)
-            if t is None:
-                # D1 (BUG-1114): a lane with nothing left ends its warm games now, not at the end of the run: they
-                # count against the machine's game budget of the lanes still running
-                if not stopping.is_set() and labbudget.enabled():
-                    spore(tree, lane, 'kill')
-                return
-            got = gated(t, lane, warm_ok)
-            if got is None:
-                return
-            r, warm_ok = got
-            last = t['fixture']
-            report(r)
+        cur = None
+        reported_cur = False
+        try:
+            while True:
+                cur = take(last if warm_ok else None)
+                reported_cur = False
+                if cur is None:
+                    # D1 (BUG-1114): a lane with nothing left ends its warm games now, not at the end of the run: they
+                    # count against the machine's game budget of the lanes still running
+                    if not stopping.is_set() and labbudget.enabled():
+                        spore(tree, lane, 'kill')
+                    return
+                got = gated(cur, lane, warm_ok)
+                if got is None:
+                    return
+                r, warm_ok = got
+                last = cur['fixture']
+                report(r)
+                reported_cur = True
+                cur = None
+        except BaseException as exc:
+            if isinstance(exc, KeyboardInterrupt):
+                raise
+            record_worker_error(lane, cur, exc, reported_cur)
 
     def shutdown():
         """BUG-0250: on Ctrl+C / SIGTERM in any phase: no new test, every test group of ours killed, the
@@ -1270,11 +1345,21 @@ def cmd_run(a):
         for t in alone:
             if stopping.is_set():
                 break
+            base = t['name'].split('#')[0]
+            if a.repeat > 1 and base in repeat_stopped:
+                dropped_repeats.add(t['name'])
+                continue
             if ex_lane is None:
                 report(dict(name=t['name'], lane=0, ok=True, skipped=True, rc=0, seconds=0, start='', faults=[],
                             fails=[f'exclusive: needs one of lanes 1-5 in this run (lanes {a.lane_ids})']))
                 continue
-            got = gated(t, ex_lane, False)
+            try:
+                got = gated(t, ex_lane, False)
+            except BaseException as exc:
+                if isinstance(exc, KeyboardInterrupt):
+                    raise
+                record_worker_error(ex_lane, t, exc, False)
+                continue
             if got is None:
                 break
             report(got[0])
@@ -1286,15 +1371,30 @@ def cmd_run(a):
                 th.join(timeout=60)
         raise
     finally:
-        if old_term is not None:
-            signal.signal(signal.SIGTERM, old_term)
-        if not interrupted:
-            for lane in a.lane_ids:
-                spore(tree, lane, 'kill')
+        try:
+            if old_term is not None:
+                signal.signal(signal.SIGTERM, old_term)
+            if not interrupted:
+                for lane in a.lane_ids:
+                    spore(tree, lane, 'kill')
+        finally:
+            release_lanes()
+    # BUG-2174: account for every selected test instance (including repeat suffixes); fail if any worker died
+    # or left selected tests unreported (intentional repeat_stop drops are tracked separately in dropped_repeats).
+    seen_names = {r['name'] for r in results}
+    unaccounted = [name for name in expected_names if name not in seen_names and name not in dropped_repeats]
+    for name in unaccounted:
+        r = dict(name=name, lane=0, ok=False, rc=-1, seconds=0, start='', faults=[],
+                 fails=['FAIL lab: selected test did not run (unaccounted; worker exited early?)'],
+                 verdict=labverdict.FAIL, unrun=True)
+        results.append(r)
+        print(f'  FAIL {name:<15} lane 0     0 s  \n         {r["fails"][0]}', flush=True)
+    for err in worker_errors:
+        print(f'  ERROR worker lane {err["lane"]} ({err["test"] or "idle"}): {err["error"]}', flush=True)
     total = time.time() - t0
     rows = ledger_rows()  # A7: the flake history of every worktree (before this run)
     streak_fails(results, rows)  # A15: INCONCLUSIVE several runs in a row is a failure
-    ok = all(r['ok'] for r in results)
+    ok = bool(results) and not worker_errors and not unaccounted and all(r['ok'] for r in results)
     passed = sum(r['ok'] and not r.get('skipped') for r in results)
     skipped = sum(bool(r.get('skipped')) for r in results)
     flaky = sum(bool(r.get('flaky')) for r in results)
@@ -1328,12 +1428,21 @@ def cmd_run(a):
     # BUG-1177: written whole or not at all (a temporary file of this run, then renamed)
     tmp_res = os.path.join(logdir, f'.results.json.{os.getpid()}')
     with open(tmp_res, 'w') as f:
-        json.dump(dict(run=run_id, tree=tree, branch=tree_branch, head=head, skipped=skipped, lanes=a.lanes, seconds=round(total),
-                       ok=ok, quick=quick, repeat=dict(n=a.repeat, until=until, lines=repeats) if repeats else None,
+        json.dump(dict(run=run_id, tree=tree, branch=tree_branch, head=head, skipped=skipped, lanes=a.lanes,
+                       lane_ids=a.lane_ids, expected=len(expected_names), dropped_repeats=sorted(dropped_repeats),
+                       unaccounted=unaccounted,
+                       worker_errors=[{k: v for k, v in e.items() if k != 'traceback'} for e in worker_errors],
+                       seconds=round(total), ok=ok, quick=quick,
+                       repeat=dict(n=a.repeat, until=until, lines=repeats) if repeats else None,
                        results=results), f, indent=1)
     os.replace(tmp_res, os.path.join(logdir, 'results.json'))
     lines = [f'# lab run {run_id}', '', f'{tree_branch} {head} - {len(results)} tests, {a.lanes} lanes, '
              f'{total / 60:.1f} min, ' + (f'**all passed**{notes}' if ok else f'**FAILED**{notes}'), '']
+    if worker_errors or unaccounted:
+        lines += ['## Worker errors and unaccounted tests', '']
+        lines += [f'- worker lane {e["lane"]} ({e["test"] or "idle"}): {e["error"]}' for e in worker_errors]
+        lines += [f'- unaccounted test: {n}' for n in unaccounted]
+        lines += ['']
     if quick:
         lines += ['**QUICK run** (`--quick`): tests marked (quick) ran shortened; they do not count for the release rule '
                   '(docs/06-testing.md#testing-lab-speed).', '']
@@ -1427,6 +1536,8 @@ def main():
     r.add_argument('--lanes', type=int, default=int(os.environ.get('SPORE_LANES', '3')))
     r.add_argument('--skip', default='', help='lanes other work uses, e.g. 3,6: the run takes the next free ones')
     r.add_argument('--lane', type=int, action='append', help='exactly this lane (repeatable); overrides --lanes')
+    r.add_argument('--allow-reserved', action='store_true',
+                   help='allow an explicit --lane to use an owner-reserved lane (lane 8)')
     r.add_argument('--branch')
     r.add_argument('--cold', action='store_true', help='no warm reuse of running games')
     r.add_argument('--no-build', action='store_true')
