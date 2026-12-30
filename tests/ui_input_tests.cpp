@@ -692,12 +692,186 @@ static void test_bug2236_queued_typing_isolation()
     }
 }
 
+static void test_bug2234_reassigned_dynamic_row_click()
+{
+    printf("BUG-2234: F9 fallback click invalidates when a dynamic row is reassigned during wait\n");
+
+    struct FakeSpaceRow {
+        std::string text;
+        std::string button;
+        std::function<void()> on_click;
+    };
+
+    // Helper matching coop_ui.cpp's Space button binding (captures slot index i, reads current space_action[i]).
+    auto run_scenario = [](int scenario) -> std::string {
+        FakeClickEnv env;
+        coop_ui::LockedClickController ctl;
+        env.ctl = &ctl;
+
+        FakeWidget sbtn0{{0, 0, 165, 27}, ""};
+        std::function<void()> space_action0;
+        std::string executed;
+
+        env.add_button(&sbtn0, [&] {
+            if (!space_action0)
+                return;
+            env.outside_queue.push_back(std::function<void()>(space_action0));
+        });
+
+        auto refresh = [&](const FakeSpaceRow* r) {
+            std::vector<coop_ui::RowIdentityInput> ids_in;
+            if (r)
+                ids_in.push_back({r->text, r->button, {}, !r->button.empty() && static_cast<bool>(r->on_click)});
+            auto ids = coop_ui::compute_row_identities("space", 0, 0, ids_in);
+            space_action0 = r ? r->on_click : nullptr;
+            sbtn0.visible = (r != nullptr && !r->button.empty() && static_cast<bool>(r->on_click));
+            sbtn0.caption = r ? r->button : "";
+            ctl.set_binding(&sbtn0, r ? ids[0] : std::string{});
+        };
+
+        FakeSpaceRow rowA{"group A", "Choose", [&] { executed += "A"; }};
+        FakeSpaceRow rowB{"group B", "Choose", [&] { executed += "B"; }};
+
+        refresh(&rowA);
+        env.click_x = 10; env.click_y = 10;
+        ctl.tick(true, 1.00, env);
+        CHECK(ctl.has_pending());
+
+        if (scenario == 0) {
+            // Unchanged redraw at 1.25 s.
+            refresh(&rowA);
+        } else if (scenario == 1) {
+            // Reassigned to row B (same widget, same button caption "Choose") at 1.25 s.
+            refresh(&rowB);
+        } else if (scenario == 2) {
+            // Removed at 1.25 s.
+            refresh(nullptr);
+        } else if (scenario == 3) {
+            // Replaced with row B at 1.25 s, then switched back to row A at 1.40 s (ABA).
+            refresh(&rowB);
+            refresh(&rowA);
+        } else if (scenario == 4) {
+            // Unchanged at 1.25 s -> scheduled at 1.51 s -> replaced with row B at 1.52 s BEFORE drain!
+            refresh(&rowA);
+            ctl.tick(false, 1.51, env);
+            refresh(&rowB);
+            env.flush_outside();
+            return executed;
+        } else if (scenario == 5) {
+            // Reassigned to row B at 1.25 s (cancels stale A), then user deliberately clicks row B at 1.30 s.
+            refresh(&rowB);
+            CHECK(!ctl.has_pending());
+            ctl.tick(true, 1.30, env);
+            CHECK(ctl.has_pending());
+            ctl.tick(false, 1.81, env);
+            env.flush_outside();
+            return executed;
+        }
+
+        ctl.tick(false, 1.51, env);
+        env.flush_outside();
+        return executed;
+    };
+
+    // 1. Control: unchanged row A across 0.25 s refresh executes A once.
+    CHECK(run_scenario(0) == "A");
+    // 2. Regression: reassigned row A -> B (same caption "Choose") must NOT invoke B (or A).
+    CHECK(run_scenario(1).empty());
+    // 3. Control: removed row A cancels cleanly.
+    CHECK(run_scenario(2).empty());
+    // 4. ABA: A -> B -> A during 0.5 s wait still cancels stale click.
+    CHECK(run_scenario(3).empty());
+    // 5. Post-schedule replacement: A -> B after 1.51 s schedule but before drain must NOT invoke B.
+    CHECK(run_scenario(4).empty());
+    // 6. Deliberate new click on replacement row B after stale A was cancelled executes B once.
+    CHECK(run_scenario(5) == "B");
+
+    // 7. Indented child rows (Space offer Decline, Rivals NPC Turn) inherit enclosing parent identity:
+    // even when both row text and button caption stay identical, replacing the parent invalidates the click.
+    {
+        FakeClickEnv env;
+        coop_ui::LockedClickController ctl;
+        env.ctl = &ctl;
+
+        FakeWidget btn_decline{{0, 30, 165, 57}, "Decline"};
+        std::function<void()> action_decline;
+        std::string executed;
+        env.add_button(&btn_decline, [&] {
+            if (action_decline)
+                env.outside_queue.push_back(std::function<void()>(action_decline));
+        });
+
+        auto refresh_offer = [&](const std::string& header, std::function<void()> decline_fn) {
+            std::vector<coop_ui::RowIdentityInput> rows = {
+                {header, "Accept", {}, true},
+                {"  (declined by itself after 2 minutes)", "Decline", {}, true},
+            };
+            auto ids = coop_ui::compute_row_identities("space", 0, 0, rows);
+            action_decline = std::move(decline_fn);
+            btn_decline.visible = true;
+            btn_decline.caption = "Decline";
+            ctl.set_binding(&btn_decline, ids[1]);
+        };
+
+        refresh_offer("Alice offers 10 Red Spice $100", [&] { executed += "Alice"; });
+        env.click_x = 10; env.click_y = 40;
+        ctl.tick(true, 1.00, env);
+        CHECK(ctl.has_pending());
+
+        // Alice's offer expires and Bob's offer shifts into the same row pair at 1.25 s.
+        refresh_offer("Bob offers 5 Blue Spice $50", [&] { executed += "Bob"; });
+        ctl.tick(false, 1.51, env);
+        env.flush_outside();
+        CHECK(executed.empty());
+    }
+
+    // 8. Contract countdown ", MM:SS" ticking by 1 second on the SAME row does not spuriously cancel click.
+    {
+        FakeClickEnv env;
+        coop_ui::LockedClickController ctl;
+        env.ctl = &ctl;
+
+        FakeWidget sbtn0{{0, 0, 165, 27}, "Jump there"};
+        std::function<void()> act;
+        std::string executed;
+        env.add_button(&sbtn0, [&] {
+            if (act)
+                env.outside_queue.push_back(std::function<void()>(act));
+        });
+
+        auto refresh_armada = [&](const std::string& text, std::function<void()> fn) {
+            std::vector<coop_ui::RowIdentityInput> rows = {{text, "Jump there", {}, true}};
+            auto ids = coop_ui::compute_row_identities("space", 0, 0, rows);
+            act = std::move(fn);
+            ctl.set_binding(&sbtn0, ids[0]);
+        };
+
+        refresh_armada("Armada at Sol: wave 1/3, 5 ships, 01:59", [&] { executed += "Sol"; });
+        env.click_x = 10; env.click_y = 10;
+        ctl.tick(true, 1.00, env);
+        refresh_armada("Armada at Sol: wave 1/3, 5 ships, 01:58", [&] { executed += "Sol"; });
+        ctl.tick(false, 1.51, env);
+        env.flush_outside();
+        CHECK(executed == "Sol");
+
+        // Changing the planet (different armada) DOES invalidate even with same countdown format and button caption.
+        executed.clear();
+        refresh_armada("Armada at Sol: wave 1/3, 5 ships, 01:58", [&] { executed += "Sol"; });
+        ctl.tick(true, 2.00, env);
+        refresh_armada("Armada at Vega: wave 1/3, 5 ships, 01:58", [&] { executed += "Vega"; });
+        ctl.tick(false, 2.51, env);
+        env.flush_outside();
+        CHECK(executed.empty());
+    }
+}
+
 } // namespace
 
 int main()
 {
     test_bug2235_two_queued_fallback_clicks();
     test_bug2236_queued_typing_isolation();
+    test_bug2234_reassigned_dynamic_row_click();
     printf("%s (%d failures)\n", g_fail ? "FAIL" : "PASS", g_fail);
     return g_fail ? 1 : 0;
 }

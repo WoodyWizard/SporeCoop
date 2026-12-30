@@ -1488,7 +1488,7 @@ static void build_dialog()
     g_edit_max.clear();
     g_locked_edit_ctl.cancel_dialog();
     g_btn_native.clear();
-    g_locked_click.cancel_dialog();
+    g_locked_click.reset_bindings();
     D.root = root;
     D.layer = sui::parent(root);
     sui::add_ref(root); // ours: the window survives mode changes that clear the layer
@@ -2240,6 +2240,10 @@ static void refresh_connect()
             D.lan_locked[i] = false;
         }
         show(D.lan_rows[i], have && scanning);
+        g_locked_click.set_binding(D.lan_rows[i],
+                                   have && scanning
+                                       ? ("lan:" + D.lan_addr[i] + ":" + (D.lan_locked[i] ? "1" : "0"))
+                                       : std::string{});
     }
     // BUG-0867 / BUG-1799 (DESIGN-13): recently joined server addresses (pages of 3, or 2 in compact 800x600 so row 2 never overlaps footer)
     auto recs = A.recent_servers ? A.recent_servers() : std::vector<std::string>{};
@@ -2269,6 +2273,7 @@ static void refresh_connect()
             D.rec_addr[i].clear();
         }
         show(D.rec_rows[i], have && scanning);
+        g_locked_click.set_binding(D.rec_rows[i], have && scanning ? ("rec:" + D.rec_addr[i]) : std::string{});
     }
     std::string raw_port = D.port_edit ? sui::edit_text(D.port_edit) : "";
     uint16_t parsed_port = A.default_port;
@@ -2582,6 +2587,8 @@ static void refresh_lobby()
     text(D.give_btn, give_cap);
     show(D.jump_btn, jump);
     text(D.jump_btn, jump_cap);
+    g_locked_click.set_binding(D.give_btn, giving && gn > 0 ? ("give:" + give_cap) : std::string{});
+    g_locked_click.set_binding(D.jump_btn, jump ? ("jump:" + jump_cap) : std::string{});
     bool can = (!cl.empty() && !giving && ck != 2 && cown > 0) || roles;
     g_row_creation = !cl.empty() && !giving && !roles && ck != 2 && cown > 0; // BUG-1289: the arrows pick a creature
     std::string clock_why = A.creation_locked_reason ? A.creation_locked_reason() : "";
@@ -2716,6 +2723,7 @@ static void refresh_lobby()
         share_cap = T("Send my world");
     }
     text(D.share_btn, share_cap);
+    g_locked_click.set_binding(D.share_btn, "share:" + std::to_string((int)g_share_mode) + "\n" + share_cap);
     text(D.leave_btn, host ? T("Close session") : T("Leave"));
     std::string vm_label;
     bool show_vm = host && rivals::enabled() && A.vote_next_stage_mode && A.vote_next_stage_mode(vm_label);
@@ -2749,6 +2757,7 @@ static void refresh_lobby()
         sui::set_area(D.vote_mode_btn, round ? Rect{40, vy1, 440, vy2} : Rect{450, vy1, 720, vy2});
         text(D.vote_mode_btn, vm_label);
     }
+    g_locked_click.set_binding(D.vote_mode_btn, show_vm ? ("votemode:" + vm_label) : std::string{});
     { // GD-39 (BUG-1818): Civ Together own-money transfer button in the unused right slot of the bottom lobby row
         std::string send_to;
         bool show_civ_send = !round && !show_vm && !asked && A.civ_send_money_to && A.civ_send_money_to(send_to);
@@ -2756,6 +2765,7 @@ static void refresh_lobby()
         show(D.civ_send_btn, show_civ_send || show_civ_next);
         enable(D.civ_send_btn, show_civ_send);
         show(D.civ_send_next, show_civ_next);
+        g_locked_click.set_binding(D.civ_send_btn, show_civ_send ? ("civsend:" + send_to) : std::string{});
         if (show_civ_send || show_civ_next) {
             const float vy1 = g_compact_footer ? 537.f : 558.f, vy2 = g_compact_footer ? 565.f : 592.f;
             float sx2 = show_civ_next ? 676.f : 720.f;
@@ -2940,8 +2950,10 @@ static void close_dropdown()
     if (D.dd_bg)
         sui::set_visible(D.dd_bg, false);
     for (int i = 0; i < Dialog::kDropdownMax; i++)
-        if (D.dd_opt[i])
+        if (D.dd_opt[i]) {
             show(D.dd_opt[i], false);
+            g_locked_click.set_binding(D.dd_opt[i], "");
+        }
 }
 
 static void apply_set_value(int id, int nv)
@@ -3076,8 +3088,13 @@ static void open_dropdown(int row, int id)
             enable(D.dd_opt[i], opt_ok);
             sui::bring_to_front(D.root, D.dd_opt[i]);
             show(D.dd_opt[i], true);
+            g_locked_click.set_binding(D.dd_opt[i],
+                                       opt_ok ? ("dd:set:" + std::to_string(id) + ":" + std::to_string(opts[i].val) +
+                                                 "\n" + opts[i].label)
+                                              : std::string{});
         } else {
             show(D.dd_opt[i], false);
+            g_locked_click.set_binding(D.dd_opt[i], "");
         }
     }
 }
@@ -3163,8 +3180,13 @@ static void open_worlds_dropdown(Win anchor, const std::vector<SavedWorld>& worl
             enable(D.dd_opt[i], true);
             sui::bring_to_front(D.root, D.dd_opt[i]);
             show(D.dd_opt[i], true);
+            std::string wid = (i == D.dd_game0_idx)
+                                  ? std::string("dd:world:game0")
+                                  : ("dd:world:" + D.dd_worlds[i].slot + ":" + D.dd_worlds[i].planet);
+            g_locked_click.set_binding(D.dd_opt[i], wid + "\n" + labels[i]);
         } else {
             show(D.dd_opt[i], false);
+            g_locked_click.set_binding(D.dd_opt[i], "");
         }
     }
 }
@@ -3298,8 +3320,10 @@ static void refresh_settings()
         show(D.set_label[i], have);
         show(D.set_btn[i], have && id >= 0);
         show(D.set_tag[i], have && id >= 0);
-        if (!have)
+        if (!have) {
+            g_locked_click.set_binding(D.set_btn[i], "");
             continue;
+        }
         auto& c = g_cache[D.set_label[i]]; // a group header at the left, its settings indented
         float x1 = id < 0 ? 40.f : 52.f;
         bool box_changed = (c.box.x1 != x1);
@@ -3313,11 +3337,13 @@ static void refresh_settings()
         if (id == kLocalHdr) {
             text(D.set_label[i], T("Display (this PC)"));
             color(D.set_label[i], kGold);
+            g_locked_click.set_binding(D.set_btn[i], "");
             continue;
         }
         if (id < 0) {
             text(D.set_label[i], i18n::setting_group(settings::kDefs[-id - 1].group));
             color(D.set_label[i], kGold);
+            g_locked_click.set_binding(D.set_btn[i], "");
             continue;
         }
         if (is_local_setting(id)) {
@@ -3350,6 +3376,7 @@ static void refresh_settings()
             text(D.set_btn[i], bcap);
             fit_set_btn(i, bcap);
             enable(D.set_btn[i], true);
+            g_locked_click.set_binding(D.set_btn[i], "set:" + std::to_string(id) + "\n" + bcap);
             text(D.set_tag[i], T("local"));
             color(D.set_tag[i], kGreen);
             continue;
@@ -3371,7 +3398,9 @@ static void refresh_settings()
         text(D.set_label[i], lbl);
         color(D.set_label[i], off_riv ? kDim : (differs ? kYellow : kWhite));
         auto r = set_refusal(id);
-        enable(D.set_btn[i], !off_riv && r == settings::Refusal::None);
+        bool set_enabled = !off_riv && r == settings::Refusal::None;
+        enable(D.set_btn[i], set_enabled);
+        g_locked_click.set_binding(D.set_btn[i], set_enabled ? ("set:" + std::to_string(id) + "\n" + bcap) : std::string{});
         bool live = settings::is_live((settings::Id)id);
         bool locked = (!live || (id == settings::kSharedDna && settings::get(settings::kSharedDna) == 2)) && started; // (a guest too: the host's started flag)
         text(D.set_tag[i], off_riv ? T("off (Rivals)")
@@ -3409,12 +3438,18 @@ static void refresh_space()
     g_space_first = (g_space_first / kSpaceRows) * kSpaceRows;
     if (g_space_first >= n)
         g_space_first = (pages - 1) * kSpaceRows;
+    std::vector<RowIdentityInput> row_ids_in;
+    row_ids_in.reserve(rows.size());
+    for (const auto& r : rows)
+        row_ids_in.push_back({r.text, r.button, {}, !r.button.empty() && static_cast<bool>(r.on_click)});
+    auto row_ids = compute_row_identities("space", g_space_first, 0, row_ids_in);
     for (int i = 0; i < kSpaceRows; i++) {
         int k = g_space_first + i;
         bool have = k < n;
         show(D.space_text[i], have);
         D.space_action[i] = have ? rows[k].on_click : nullptr;
         show(D.space_button[i], have && !rows[k].button.empty() && rows[k].on_click);
+        g_locked_click.set_binding(D.space_button[i], have ? row_ids[k] : std::string{});
         if (!have)
             continue;
         text(D.space_text[i], rows[k].text);
@@ -3592,6 +3627,11 @@ static void refresh_rivals()
     bool in_stage = rivals::valid_stage(rivals::current_stage());
     text(D.rivals_title, in_stage ? T("Race, Relations & Chronicle")
                                   : T("Rivals Stage Modes"));
+    std::vector<RowIdentityInput> rivals_ids_in;
+    rivals_ids_in.reserve(rows.size());
+    for (const auto& r : rows)
+        rivals_ids_in.push_back({r.text, r.button, r.tooltip, !r.button.empty() && static_cast<bool>(r.on_click)});
+    auto rivals_ids = compute_row_identities("rivals", g_rivals_first, D.path_picker.stage, rivals_ids_in);
     for (int i = 0; i < kRivalsRows; i++) {
         int k = g_rivals_first + i;
         bool have = k < n;
@@ -3599,6 +3639,7 @@ static void refresh_rivals()
         D.rivals_action[i] = have ? rows[k].on_click : nullptr;
         D.rivals_tip[i].clear();
         show(D.rivals_button[i], have && !rows[k].button.empty() && rows[k].on_click);
+        g_locked_click.set_binding(D.rivals_button[i], have ? rivals_ids[k] : std::string{});
         if (!have)
             continue;
         D.rivals_tip[i] = !rows[k].tooltip.empty() ? rows[k].tooltip : rows[k].text;

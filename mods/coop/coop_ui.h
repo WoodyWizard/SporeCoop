@@ -108,11 +108,78 @@ struct LockedClickRect {
     }
 };
 
+struct RowIdentityInput {
+    std::string text;
+    std::string button;
+    std::string tooltip;
+    bool clickable = false;
+};
+
+// Normalize only ", MM:SS" contract countdown suffixes so a 1-second timer tick does not cancel a click on the same row.
+inline std::string normalize_row_identity_text(const std::string& s)
+{
+    std::string out = s;
+    for (size_t i = 0; i + 7 <= out.size(); ++i) {
+        if (out[i] == ',' && out[i + 1] == ' ' &&
+            out[i + 2] >= '0' && out[i + 2] <= '9' &&
+            out[i + 3] >= '0' && out[i + 3] <= '9' &&
+            out[i + 4] == ':' &&
+            out[i + 5] >= '0' && out[i + 5] <= '9' &&
+            out[i + 6] >= '0' && out[i + 6] <= '9' &&
+            (i + 7 == out.size() || out[i + 7] == ' ')) {
+            out[i + 2] = 'M';
+            out[i + 3] = 'M';
+            out[i + 5] = 'S';
+            out[i + 6] = 'S';
+        }
+    }
+    return out;
+}
+
+// Compute a stable logical identity per row across a dynamic page (Space, Rivals).
+// Indented sub-rows inherit all enclosing less-indented parent rows so identical child labels
+// (e.g. "  (declined by itself after 2 minutes) | Decline" or "    Turn vs Bob | Turn (30)")
+// are invalidated whenever their parent offer or faction changes.
+inline std::vector<std::string> compute_row_identities(const char* scope, int page_first, int submode,
+                                                       const std::vector<RowIdentityInput>& rows)
+{
+    std::vector<std::string> out(rows.size());
+    std::vector<std::pair<size_t, std::string>> ancestors;
+    for (size_t k = 0; k < rows.size(); ++k) {
+        size_t indent = 0;
+        while (indent < rows[k].text.size() && rows[k].text[indent] == ' ')
+            ++indent;
+        std::string norm = normalize_row_identity_text(rows[k].text);
+        while (!ancestors.empty() && ancestors.back().first >= indent)
+            ancestors.pop_back();
+        if (rows[k].clickable) {
+            std::string id = std::string(scope ? scope : "") + ":" + std::to_string(submode) + ":" +
+                             std::to_string(page_first) + ":" + std::to_string(k);
+            for (const auto& anc : ancestors) {
+                id += '\n';
+                id += anc.second;
+            }
+            id += '\n';
+            id += norm;
+            id += '\n';
+            id += rows[k].button;
+            if (!rows[k].tooltip.empty()) {
+                id += '\n';
+                id += rows[k].tooltip;
+            }
+            out[k] = std::move(id);
+        }
+        ancestors.emplace_back(indent, std::move(norm));
+    }
+    return out;
+}
+
 struct LockedClickRequest {
     void* widget = nullptr;
     std::function<void()> fn;
     double clicked_at = 0.0;
     uint64_t dialog_gen = 0;
+    uint64_t binding_gen = 0;
     bool voting = false;
     unsigned vote_generation = 0;
     bool check_recipient_caption = false;
@@ -122,9 +189,15 @@ struct LockedClickRequest {
 struct LockedClickController {
     static constexpr double kWaitSeconds = 0.5;
 
+    struct ButtonBinding {
+        std::string identity;
+        uint64_t generation = 1;
+    };
+
     void* pending_btn = nullptr;
     double pending_at = 0.0;
     uint64_t pending_dialog_gen = 0;
+    uint64_t pending_binding_gen = 0;
     bool pending_voting = false;
     unsigned pending_vote_gen = 0;
     bool pending_check_recipient = false;
@@ -135,6 +208,7 @@ struct LockedClickController {
     unsigned shown_vote_generation = 0;
     unsigned locked_clicks = 0;
     unsigned locked_native = 0;
+    std::map<void*, ButtonBinding> bindings;
 
     bool has_pending() const { return pending_btn != nullptr; }
 
@@ -143,6 +217,7 @@ struct LockedClickController {
         pending_btn = nullptr;
         pending_at = 0.0;
         pending_dialog_gen = 0;
+        pending_binding_gen = 0;
         pending_voting = false;
         pending_vote_gen = 0;
         pending_check_recipient = false;
@@ -153,6 +228,38 @@ struct LockedClickController {
     {
         ++dialog_gen;
         clear_pending();
+    }
+
+    void reset_bindings()
+    {
+        bindings.clear();
+        cancel_dialog();
+    }
+
+    // Update the logical action identity shown on a dynamic button widget.
+    // Unchanged redraws preserve generation; any logical change or removal increments generation
+    // and cancels an in-flight fallback click on that widget.
+    void set_binding(void* w, std::string identity)
+    {
+        if (!w)
+            return;
+        auto it = bindings.find(w);
+        if (it == bindings.end()) {
+            bindings.emplace(w, ButtonBinding{std::move(identity), 1});
+            return;
+        }
+        if (it->second.identity != identity) {
+            it->second.identity = std::move(identity);
+            ++it->second.generation;
+            if (pending_btn == w)
+                clear_pending();
+        }
+    }
+
+    uint64_t binding_gen_of(void* w) const
+    {
+        auto it = bindings.find(w);
+        return it != bindings.end() ? it->second.generation : 0;
     }
 
     template <class IsVoteFn>
@@ -171,6 +278,8 @@ struct LockedClickController {
         if (!req.widget || !req.fn)
             return false;
         if (req.dialog_gen != dialog_gen)
+            return false;
+        if (req.binding_gen != binding_gen_of(req.widget))
             return false;
         if (!env.dialog_open() || !env.root_visible())
             return false;
@@ -197,6 +306,7 @@ struct LockedClickController {
             void* w = pending_btn;
             double at = pending_at;
             uint64_t dgen = pending_dialog_gen;
+            uint64_t bgen = pending_binding_gen;
             bool voting = pending_voting;
             unsigned vgen = pending_vote_gen;
             bool check_recip = pending_check_recipient;
@@ -206,7 +316,8 @@ struct LockedClickController {
             double nat = env.native_click_at(w);
             if (nat >= 0.0 && nat >= at - 0.05) {
                 locked_native++;
-            } else if (dgen == dialog_gen && (!voting || vgen == vote_generation) && env.has_button(w) &&
+            } else if (dgen == dialog_gen && bgen == binding_gen_of(w) &&
+                       (!voting || vgen == vote_generation) && env.has_button(w) &&
                        env.dialog_open() && env.root_visible() && env.widget_visible(w) && env.widget_enabled(w)) {
                 if (check_recip && cap != env.widget_caption(w))
                     return;
@@ -218,6 +329,7 @@ struct LockedClickController {
                     req.fn = std::move(fn);
                     req.clicked_at = at;
                     req.dialog_gen = dgen;
+                    req.binding_gen = bgen;
                     req.voting = voting;
                     req.vote_generation = vgen;
                     req.check_recipient_caption = check_recip;
@@ -239,6 +351,7 @@ struct LockedClickController {
                 pending_btn = hit;
                 pending_at = now;
                 pending_dialog_gen = dialog_gen;
+                pending_binding_gen = binding_gen_of(hit);
                 pending_voting = false;
                 pending_vote_gen = vote_generation;
                 pending_check_recipient = false;
@@ -254,6 +367,7 @@ struct LockedClickController {
             pending_btn = hit;
             pending_at = now;
             pending_dialog_gen = dialog_gen;
+            pending_binding_gen = binding_gen_of(hit);
             pending_voting = env.is_vote_button(hit);
             pending_vote_gen = vote_generation;
             pending_check_recipient = env.is_recipient_button(hit);
