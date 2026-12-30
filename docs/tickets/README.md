@@ -2158,3 +2158,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2184](BUG-2184-an-unavailable-latest-redirect-lets-setup-promot.md) | open | bug | Tools | 2026-12-29 |  | An unavailable latest redirect lets setup promote a preview from the fallback feed |
 | [BUG-2192](BUG-2192-turning-borderless-off-cannot-restore-the-window.md) | open | bug | Tools | 2026-12-29 |  | Turning borderless off cannot restore the window after a failed placement snapshot |
 | [BUG-2185](BUG-2185-a-queued-solo-species-event-can-outlive-its-gues.md) | open | desync | Creature | 2026-12-29 |  | A queued solo species event can outlive its guest slot in Creature Rivals |
+| [BUG-2188](BUG-2188-a-replacement-guest-can-inherit-the-departed-rep.md) | open | desync | Creature | 2026-12-29 |  | A replacement guest can inherit the departed reporter exception on a delayed DNA goal |

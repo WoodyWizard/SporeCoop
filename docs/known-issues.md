@@ -675,3 +675,10 @@ See [BUG-2192](tickets/BUG-2192-turning-borderless-off-cannot-restore-the-window
 Queue a guest's solo impression on host return. Reuse the slot before the deferred
 callback runs. It can credit the new occupant's Rivals species table.
 See [BUG-2185](tickets/BUG-2185-a-queued-solo-species-event-can-outlive-its-gues.md) for evidence and controls.
+
+## A replacement guest can inherit the departed reporter exception on a delayed DNA goal (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2188"></a>
+
+Receive a guest goal while the host has no avatar. Replace the reporter in the same
+slot before payout. The host selects the newcomer even without a live DNA report.
+See [BUG-2188](tickets/BUG-2188-a-replacement-guest-can-inherit-the-departed-rep.md) for evidence and controls.
