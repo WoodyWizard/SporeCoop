@@ -935,10 +935,7 @@ void rivals_rebuild_guest_roster(uint32_t my_pol)
             H->log(M, SK_INFO, "civ: rebuilt Civ Rivals guest vehicle roster for pol=0x%08X (%d vehicles, BUG-2044)",
                    (unsigned)my_pol, added);
     };
-    if (H && H->run_outside_frame)
-        H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
-                             new std::function<void()>(std::move(do_rebuild)));
-    else
+    if (!sk_post_outside_frame(H, std::move(do_rebuild)))
         do_rebuild();
 }
 
@@ -4230,10 +4227,7 @@ static void guest_ornaments(net::Reader& r)
         for (const auto& m : missing)
             add_ornament_in_city(live_city, m.prop, m.pos);
     };
-    if (H && H->run_outside_frame)
-        H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
-                             new std::function<void()>(std::move(do_apply)));
-    else
+    if (!sk_post_outside_frame(H, std::move(do_apply)))
         do_apply();
 }
 static int find_free_turret_slot_near(void* city, const net::Vec3& p)
@@ -4367,10 +4361,7 @@ static void guest_turrets(net::Reader& r)
                 g_n.turrets_added++;
         }
     };
-    if (H && H->run_outside_frame)
-        H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
-                             new std::function<void()>(std::move(do_apply)));
-    else
+    if (!sk_post_outside_frame(H, std::move(do_apply)))
         do_apply();
 }
 
@@ -4399,10 +4390,7 @@ static void guest_specialty_chunk(net::Reader& r)
             }
         }
     };
-    if (H && H->run_outside_frame)
-        H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
-                             new std::function<void()>(std::move(do_apply)));
-    else
+    if (!sk_post_outside_frame(H, std::move(do_apply)))
         do_apply();
 }
 
@@ -6059,10 +6047,7 @@ static void host_apply_planner_sync(uint8_t from, void* city, const civ_rivals_l
             if (uint32_t cid = game::object_serial(live_city))
                 g_orn_sent.erase(cid);
         };
-        if (city_ref && H && H->run_outside_frame)
-            H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
-                                 new std::function<void()>(std::move(do_cosmetics)));
-        else if (city_ref)
+        if (city_ref && !sk_post_outside_frame(H, std::move(do_cosmetics)))
             do_cosmetics();
     }
 
@@ -6415,10 +6400,7 @@ static bool host_handle_extra_cmd(uint8_t from, net::Reader& r)
             H->log(M, SK_INFO, "civ: accepted NPC pol=0x%08X surrender for player %u (Together, BUG-1640/1723/1728)",
                    (unsigned)speaker_pol, (unsigned)from);
         };
-        if (H && H->run_outside_frame)
-            H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
-                                 new std::function<void()>(std::move(do_surrender)));
-        else
+        if (!sk_post_outside_frame(H, std::move(do_surrender)))
             do_surrender();
         return true;
     }
@@ -6485,10 +6467,7 @@ void on_message(uint8_t type, uint8_t from, net::Reader& r)
                                                u16.c_str() + u16.size());
                         }
                     };
-                    if (H && H->run_outside_frame)
-                        H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
-                                             new std::function<void()>(std::move(do_rename)));
-                    else
+                    if (!sk_post_outside_frame(H, std::move(do_rename)))
                         do_rename();
                 }
             }

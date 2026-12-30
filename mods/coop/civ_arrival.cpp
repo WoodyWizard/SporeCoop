@@ -1209,11 +1209,8 @@ static void restore_guest_ufo_on_session_end(const lifecycle::Ctx& c)
         if (game::mode_id() == modes::kSpace)
             swap_guest_ufo(bound, expect, orig);
     };
-    if (c.path == (uint8_t)EndPath::Unload || !H || !H->run_outside_frame)
+    if (c.path == (uint8_t)EndPath::Unload || !sk_post_outside_frame(H, std::move(do_restore)))
         do_restore();
-    else
-        H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
-                             new std::function<void()>(std::move(do_restore)));
 }
 LIFECYCLE_HOOK("civ.guest_ship_editor_restore", lifecycle::kSessionEnd, -50, restore_guest_ufo_on_session_end, true);
 

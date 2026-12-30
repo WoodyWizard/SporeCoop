@@ -2171,10 +2171,7 @@ static void reset_state(bool defer_native, bool keep_draft, bool discard_native)
     if (keep_draft || discard_native)
         return;
 
-    if (defer_native && H && H->run_outside_frame)
-        H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
-                             new std::function<void()>(std::move(do_native_restore)));
-    else
+    if (!defer_native || !sk_post_outside_frame(H, std::move(do_native_restore)))
         do_native_restore();
 }
 
@@ -2214,10 +2211,7 @@ static void flush_pending_leave_native()
             }
         }
     };
-    if (H && H->run_outside_frame)
-        H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
-                             new std::function<void()>(std::move(do_leave_native)));
-    else
+    if (!sk_post_outside_frame(H, std::move(do_leave_native)))
         do_leave_native();
 }
 
@@ -6038,10 +6032,7 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
                 return;
             host_apply_comm_action(from, ca);
         };
-        if (H && H->run_outside_frame)
-            H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
-                                 new std::function<void()>(std::move(do_comm)));
-        else
+        if (!sk_post_outside_frame(H, std::move(do_comm)))
             do_comm();
         return;
     }
@@ -6070,10 +6061,7 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
                 o_CivRequestTrade(sc, tc);
             }
         };
-        if (H && H->run_outside_frame)
-            H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
-                                 new std::function<void()>(std::move(do_trade)));
-        else
+        if (!sk_post_outside_frame(H, std::move(do_trade)))
             do_trade();
         return;
     }
@@ -6156,10 +6144,7 @@ static void on_faction_msg(uint8_t from, uint8_t subkind, net::Reader& r)
                 C.feed(msg);
             }
         };
-        if (H && H->run_outside_frame)
-            H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
-                                 new std::function<void()>(std::move(do_alert)));
-        else
+        if (!sk_post_outside_frame(H, std::move(do_alert)))
             do_alert();
         return;
     }

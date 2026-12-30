@@ -215,11 +215,8 @@ static void release_trade_cash_fx_hook(const lifecycle::Ctx& c)
         }
     };
     constexpr uint8_t kEndPathUnload = 1; // EndPath::Unload in coop_state.h
-    if ((c.event == lifecycle::kSessionEnd && c.path == kEndPathUnload) || !H || !H->run_outside_frame)
+    if ((c.event == lifecycle::kSessionEnd && c.path == kEndPathUnload) || !sk_post_outside_frame(H, std::move(do_release)))
         do_release();
-    else
-        H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
-                             new std::function<void()>(std::move(do_release)));
 }
 LIFECYCLE_HOOK("civ.trade_cash_fx_release", lifecycle::kSessionEnd | lifecycle::kWorldChange, -45,
                release_trade_cash_fx_hook, true);
@@ -320,10 +317,7 @@ void guest_trade_cash_vfx(net::Reader& r)
         if (void* fx = spawn_upright_world_effect(pos, 0xDBF1AE1Fu, 1.0f))
             g_trade_cash_fx.push_back({fx, world});
     };
-    if (H && H->run_outside_frame)
-        H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
-                             new std::function<void()>(std::move(do_vfx)));
-    else
+    if (!sk_post_outside_frame(H, std::move(do_vfx)))
         do_vfx();
 }
 
@@ -523,10 +517,7 @@ void guest_sw_fx(net::Reader& r)
             thiscall<void>(a_LaunchTargetedSW, live_city, (int)sw_type, (const float*)pta.data());
         }
     };
-    if (H && H->run_outside_frame)
-        H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
-                             new std::function<void()>(std::move(do_fx)));
-    else
+    if (!sk_post_outside_frame(H, std::move(do_fx)))
         do_fx();
 }
 
@@ -977,10 +968,7 @@ void guest_tribes(net::Reader& r)
                        item.pos.x, item.pos.y, item.pos.z);
             }
         };
-        if (H && H->run_outside_frame)
-            H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
-                                 new std::function<void()>(std::move(do_remove)));
-        else
+        if (!sk_post_outside_frame(H, std::move(do_remove)))
             do_remove();
     }
 }

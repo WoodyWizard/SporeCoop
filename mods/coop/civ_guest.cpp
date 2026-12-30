@@ -789,10 +789,7 @@ void guest_node_captures(net::Reader& r)
             }
         }
     };
-    if (H && H->run_outside_frame)
-        H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
-                             new std::function<void()>(std::move(do_apply)));
-    else
+    if (!sk_post_outside_frame(H, std::move(do_apply)))
         do_apply();
 }
 
@@ -890,10 +887,7 @@ void check_guest_planet_won()
             if (H && M)
                 H->log(M, SK_INFO, "civ: showed planet-won Advance-to-Space UI on Civ Together guest (BUG-2046)");
         };
-        if (H && H->run_outside_frame)
-            H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
-                                 new std::function<void()>(std::move(do_show)));
-        else
+        if (!sk_post_outside_frame(H, std::move(do_show)))
             do_show();
     }
     g_guest_planet_won_prev = cur_owned;
@@ -1639,10 +1633,7 @@ void guest_tick(double now)
                         return;
                     skg::cdecl_call<void>(a_CombatantShowRollover, live_v, vpol, (uint8_t)0);
                 };
-                if (H && H->run_outside_frame)
-                    H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
-                                         new std::function<void()>(std::move(show_ro)));
-                else
+                if (!sk_post_outside_frame(H, std::move(show_ro)))
                     show_ro();
             }
         }

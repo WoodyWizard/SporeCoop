@@ -1153,10 +1153,7 @@ static bool guest_pack_untrack_id(uint16_t id, const mirror::Ref* retiring = nul
         if (game::in_creature_stage() && game::alive(ref))
             remove_guest_posse(ref.p);
     };
-    if (H && H->run_outside_frame)
-        H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
-                             new std::function<void()>(std::move(do_remove)));
-    else
+    if (!sk_post_outside_frame(H, std::move(do_remove)))
         do_remove();
     return false;
 }
@@ -1223,12 +1220,8 @@ static void restore_owner_posse_undo(void* p, uintptr_t v)
         if (is_host())
             reconcile_posse_temp_count();
     };
-    if (H && H->run_outside_frame) {
-        H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
-                             new std::function<void()>(std::move(do_add)));
-    } else {
+    if (!sk_post_outside_frame(H, std::move(do_add)))
         do_add();
-    }
 }
 
 static void clear_preserved_posse_bit_undo(void* p, uintptr_t v)
@@ -1368,12 +1361,8 @@ static void restore_guest_posse_undo(void* p, uintptr_t v)
             !game::pack_member(m))
             skg::thiscall<void>(a_NmAddPosse, nm, m);
     };
-    if (H && H->run_outside_frame) {
-        H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
-                             new std::function<void()>(std::move(do_add)));
-    } else {
+    if (!sk_post_outside_frame(H, std::move(do_add)))
         do_add();
-    }
 }
 
 // BUG-1845: on Guest, strip proxy packmates from mPosseMembers across CreatureGame_AfterEditor /
@@ -5869,12 +5858,8 @@ static void tick_frame(double now)
                 away_locals(H ? H->time_seconds() : 0.0);
                 g_leave_locals += g_away_locals - before;
             };
-            if (H && H->run_outside_frame) {
-                H->run_outside_frame([](void* ud) { auto* fn = (std::function<void()>*)ud; (*fn)(); delete fn; },
-                                     new std::function<void()>(std::move(run_leave)));
-            } else {
+            if (!sk_post_outside_frame(H, std::move(run_leave)))
                 run_leave();
-            }
         }
     }
     // BUG-2022: detect Host returning from Creature Editor and clear g_known so MSG_NPC_SPAWN streams immediately.
@@ -5942,18 +5927,13 @@ static void tick_frame(double now)
                 // run_outside_frame (FIFO deque). Schedule away_locals on the same queue so old proxies leave
                 // mPosseMembers before a_PosseAdd adds local pack replacements.
                 uint32_t gen = ++g_away_locals_gen;
-                H->run_outside_frame(
-                    [](void* ud) {
-                        auto* fn = (std::function<void()>*)ud;
-                        (*fn)();
-                        delete fn;
-                    },
-                    new std::function<void()>([gen]() {
+                if (!sk_post_outside_frame(H, [gen]() {
                         if (!npc_rules::away_locals_generation_valid(gen, g_away_locals_gen, g_host_away, is_guest(),
                                                                      game::in_creature_stage()))
                             return;
                         away_locals(H ? H->time_seconds() : 0.0, true);
-                    }));
+                    }))
+                    away_locals(now, true);
             } else {
                 away_locals(now, true);
             }
