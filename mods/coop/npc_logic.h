@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <vector>
 
 namespace npc_logic {
 
@@ -355,6 +356,83 @@ inline bool should_push_kill_credit(bool hp_damage_type, bool target_dead, float
                                     bool has_effective_avatar_attacker)
 {
     return hp_damage_type && !target_dead && target_hp > 0.f && target_hp <= damage && has_effective_avatar_attacker;
+}
+
+// BUG-2210: Shared live-serial record for host pending pack rebinds and transient Summon Flock members.
+struct OwnedPackRef {
+    uint32_t serial = 0;
+    uint8_t owner = 0xFF;
+};
+
+template <class ListedFn, class SerialFn, class DeadFn>
+inline bool owned_pack_ref_live(void* c, const OwnedPackRef& ref, ListedFn&& listed, SerialFn&& serial_of,
+                                DeadFn&& is_dead, bool allow_dead = false)
+{
+    if (!c || ref.serial == 0 || !listed(c))
+        return false;
+    if (serial_of(c) != ref.serial)
+        return false;
+    return allow_dead || !is_dead(c);
+}
+
+template <class Map, class ListedFn, class SerialFn, class DeadFn>
+inline uint8_t resolve_owned_pack_owner(const Map& entries, void* c, ListedFn&& listed, SerialFn&& serial_of,
+                                        DeadFn&& is_dead, uint8_t no_owner, bool allow_dead = false)
+{
+    if (!c || entries.empty())
+        return no_owner;
+    auto it = entries.find(c);
+    if (it == entries.end())
+        return no_owner;
+    if (!owned_pack_ref_live(c, it->second, listed, serial_of, is_dead, allow_dead))
+        return no_owner;
+    return it->second.owner;
+}
+
+template <class OwnerMap, class ResolveIdFn, class RebindMap, class FlockMap, class ListedFn, class SerialFn,
+          class DeadFn, class Fn>
+inline void for_each_guest_pack_target(uint8_t owner, const OwnerMap& pack_owners, ResolveIdFn&& resolve_id,
+                                       const RebindMap& pack_rebind, const FlockMap& flock_members,
+                                       ListedFn&& listed, SerialFn&& serial_of, DeadFn&& is_dead, Fn&& fn)
+{
+    std::vector<void*> seen;
+    auto emit = [&](void* c) {
+        if (!c || !listed(c) || is_dead(c))
+            return;
+        if (std::find(seen.begin(), seen.end(), c) != seen.end())
+            return;
+        seen.push_back(c);
+        fn(c);
+    };
+    for (const auto& [id, ow] : pack_owners) {
+        if (ow == owner)
+            emit(resolve_id(id));
+    }
+    for (const auto& [c, rb] : pack_rebind) {
+        if (rb.owner == owner && owned_pack_ref_live(c, rb, listed, serial_of, is_dead))
+            emit(c);
+    }
+    for (const auto& [c, fm] : flock_members) {
+        if (fm.owner == owner && owned_pack_ref_live(c, fm, listed, serial_of, is_dead))
+            emit(c);
+    }
+}
+
+enum class RebindResult : uint8_t { None = 0, Rebound = 1, StaleMismatch = 2, RemoveOriginal = 3 };
+
+template <class RebindMap, class AddFn>
+inline RebindResult try_rebind_pack_member(RebindMap& pack_rebind, void* c, uint32_t current_serial,
+                                           bool enabled, bool is_dead, bool is_pack_member, AddFn&& add_owner)
+{
+    auto it = pack_rebind.find(c);
+    if (it == pack_rebind.end())
+        return RebindResult::None;
+    const OwnedPackRef rb = it->second;
+    pack_rebind.erase(it);
+    const bool same_serial = (rb.serial != 0 && rb.serial == current_serial);
+    if (!enabled || !same_serial || is_dead || !is_pack_member)
+        return (same_serial && is_pack_member) ? RebindResult::RemoveOriginal : RebindResult::StaleMismatch;
+    return add_owner(rb.owner) ? RebindResult::Rebound : RebindResult::RemoveOriginal;
 }
 
 } // namespace npc_logic
