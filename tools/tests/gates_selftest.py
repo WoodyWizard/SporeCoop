@@ -231,6 +231,19 @@ def monitor_cases(tmp):
         check(r is not None and r['kind'] == kind, f'monitor: parses {kind} line {ln[40:140]!r}')
     got = scenario(tmp, 'puppet', *clean_pair(guest_sees=dict(puppet='hidden: not spawned (yet)')))
     check(got == {'puppet'}, f'monitor: puppet: a partner in the same place not shown ({got})')
+    # Jumping across two different Space stars within one 10 s periodic interval emits two 0-ms entry
+    # traces with different worlds; they must not be concatenated into a single missing-puppet run.
+    h_jmp, g_jmp = clean_pair()
+    g_jmp = [
+        own(43.3, role='guest', pid=1, stage='Space', world='80460019'),
+        partner(43.3, pid=0, name='Alice', stage='Space', world='80460019', same=1, puppet='hidden: not spawned (yet)'),
+        own(48.5, role='guest', pid=1, stage='Space', world='8046001F'),
+        partner(48.5, pid=0, name='Alice', stage='Space', world='8046001F', same=1, puppet='hidden: not spawned (yet)'),
+        own(50.0, role='guest', pid=1, stage='Space', world='8046001F'),
+        partner(50.0, pid=0, name='Alice', stage='Space', world='8046001F', same=1, puppet='shown'),
+    ]
+    got = scenario(tmp, 'puppet_star_hops', h_jmp, g_jmp)
+    check(not got, f'monitor: puppet: single 0-ms entry traces in different stars are no violation ({got})')
     got = scenario(tmp, 'puppet_dead', *clean_pair(guest_sees=dict(puppet='hidden: partner dead', flags=17)))
     check(not got, f'monitor: puppet: a dead partner hidden is no violation ({got})')
     h, g = clean_pair()

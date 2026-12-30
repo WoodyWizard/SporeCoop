@@ -408,6 +408,8 @@ class Puppet(Invariant):
             for p in lst:
                 if p['same'] and any(p['puppet'].startswith(b) for b in self.BAD) and (p['flags'] & PF_IN_WORLD) \
                         and not p['flags'] & PF_DEAD:
+                    if run and (run[-1]['world'] != p['world'] or run[-1]['stage'] != p['stage']):
+                        run = []
                     run.append(p)
                     if len(run) >= 2:
                         out.append((viewer, f'{viewer}: partner {pid} ({p["name"]}) in the same place is not shown '

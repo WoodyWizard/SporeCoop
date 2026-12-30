@@ -201,6 +201,9 @@ def main():
     same(host, guest, ck, 'after Resync')
 
     # 6: rejoin
+    # Step 4's first contact can leave a Space tutorial caption open on the host (cine=1 / input_lock=1),
+    # which holds automatic world share on rejoin (BUG-0019 / BUG-1577); dismiss it as a player does.
+    confirm_captions(host, 'host')
     print('  before the rejoin: host', raw(host, p1), '| guest', raw(guest, p1))
     guest.call('coop.leave')
     time.sleep(2)
