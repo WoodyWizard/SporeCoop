@@ -1,8 +1,10 @@
 // Native tests for the species line's portable part (species_line_core.h, WP-0 of docs/plan-0.7.16.md, BUG-1270): the
 // rules of each stage, what the host sends of a row, the wire / store format and the store record.
 // make test (built with AddressSanitizer).
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -15,9 +17,12 @@
 #include "parts.h"
 #define WOBJ_PORTABLE_ONLY
 #include "worldobj.h"
+#include "lifecycle.h"
 #include "model_paint.h"
+#include "net/buffer.h"
 #include "player_store.h"
 #include "species_line_core.h"
+#include "world_name.h"
 
 static int g_fail = 0;
 #define CHECK(c)                                                         \
@@ -700,6 +705,422 @@ static void test_e1_save_line_keys_and_own_line_snapshot()
     CHECK(!own.is_exempt_creature(0x06333333u));
 }
 
+// Exercise production mods/coop/species_line.cpp host/guest store binding, kStored handling, and own_tick.
+namespace species_line_harness {
+namespace net {
+using ::net::Reader;
+using ::net::Writer;
+} // namespace net
+namespace modes {
+constexpr uint32_t kCell = 0x1654C00, kCreature = 0x1654C01, kTribe = 0x1654C02, kCiv = 0x1654C04,
+                   kSpace = 0x1654C05, kMenu = 0x2CCD1D2;
+static std::string g_world_name = "alpha.spo";
+static std::string current_world_name() { return g_world_name; }
+static uint32_t current_world()
+{
+    if (g_world_name.empty())
+        return 0u;
+    uint32_t h = 2166136261u;
+    for (unsigned char c : g_world_name)
+        h = (h ^ c) * 16777619u;
+    return h ? h : 1u;
+}
+} // namespace modes
+namespace own_world {
+static bool g_elsewhere = false, g_host_left = false;
+static bool elsewhere() { return g_elsewhere; }
+static bool host_left() { return g_host_left; }
+} // namespace own_world
+namespace game {
+static uint32_t g_mode = modes::kCiv;
+static uint32_t mode_id() { return g_mode; }
+} // namespace game
+namespace creations {
+static std::vector<uint32_t> g_restored_creatures;
+static void restore_world_creature(uint32_t inst) { g_restored_creatures.push_back(inst); }
+} // namespace creations
+namespace store {
+static pstore::Store g_mem;
+static bool g_open = true;
+static uint32_t g_serial = 1;
+static int64_t g_now = 100;
+static pstore::Store* world() { return g_open ? &g_mem : nullptr; }
+static uint32_t serial() { return g_serial; }
+static std::string key_of(uint8_t id)
+{
+    if (id == 0)
+        return "host";
+    if (id == 1)
+        return "s:0000000000000001";
+    if (id == 2)
+        return "s:0000000000000002";
+    return "";
+}
+static int64_t now_unix() { return g_now; }
+} // namespace store
+
+namespace species {
+using ::species::civ_ref;
+using ::species::decode;
+using ::species::encode;
+using ::species::kMaxDesigns;
+using ::species::kRow;
+using ::species::kStored;
+using ::species::kStoreFeature;
+using ::species::kStoreVersion;
+using ::species::Ref;
+using ::species::resolved;
+using ::species::Row;
+using ::species::shared_instance;
+using ::species::tribe_ref;
+
+struct Key {
+    uint32_t instance = 0, type = 0, group = 0;
+};
+struct Info {
+    uint8_t id = 0;
+};
+struct MockSession {
+    uint8_t my = 1;
+    std::vector<Info> roster{{0}, {1}};
+    uint8_t my_id() const { return my; }
+    const std::vector<Info>& players() const { return roster; }
+    std::string name_of(uint8_t id) const { return id == 1 ? "Guest" : "Other"; }
+};
+static MockSession g_sess, *S = &g_sess;
+enum { SK_INFO, SK_WARN };
+static int g_mod = 0, *M = &g_mod;
+struct MockHost {
+    double now = 100.0;
+    double time_seconds() const { return now; }
+    void log(int*, int, const char*, ...) {}
+    void (*run_outside_frame)(void (*)(void*), void*) = nullptr;
+};
+static MockHost g_host, *H = &g_host;
+static bool g_host_role = true;
+static bool g_line_fix = true, g_row_cleared_fix = true;
+static bool is_host() { return g_host_role; }
+static bool is_guest() { return !g_host_role; }
+static bool line_allowed() { return true; }
+static double g_res_next = 0;
+static uint32_t g_live_creature = 42;
+static uint32_t own_creature() { return g_live_creature; }
+static Key key_of_ref(const Ref& f) { return {f.own, f.type, f.group}; }
+static void publish_own_line() {}
+static void host_prune() {}
+static void drain_out_peer(uint8_t) {}
+static bool host_known(uint32_t) { return true; }
+
+struct CapturedRow {
+    int to = 0;
+    uint8_t kind = 0;
+    uint8_t pid = 0;
+    std::vector<uint8_t> bytes;
+};
+struct CapturedBundle {
+    uint8_t peer = 0;
+    uint8_t owner = 0;
+    uint32_t shared = 0;
+    std::vector<uint8_t> data;
+};
+static std::vector<CapturedRow> g_sent_rows;
+static std::vector<CapturedBundle> g_sent_bundles;
+
+static void queue_bundle(uint8_t peer, uint8_t owner, uint32_t shared, const std::vector<uint8_t>& data)
+{
+    g_sent_bundles.push_back({peer, owner, shared, data});
+}
+static void queue_row(uint8_t peer, uint8_t kind, uint8_t pid, const std::vector<uint8_t>& bytes)
+{
+    g_sent_rows.push_back({peer, kind, pid, bytes});
+}
+static void broadcast_row_ordered(uint8_t kind, uint8_t pid, const std::vector<uint8_t>& bytes)
+{
+    g_sent_rows.push_back({-1, kind, pid, bytes});
+}
+static void send_row(int to, uint8_t kind, uint8_t pid, const std::vector<uint8_t>& bytes)
+{
+    g_sent_rows.push_back({to, kind, pid, bytes});
+}
+static uint32_t own_pack(const Key& k);
+
+#define SPECIES_LINE_TEST_ONLY
+#include "species_line.cpp"
+#undef SPECIES_LINE_TEST_ONLY
+
+static uint32_t own_pack(const Key& k)
+{
+    uint32_t sh = shared_instance(k.instance);
+    g_own_bundles[sh] = {1, 2, 3, 4};
+    return sh;
+}
+
+static void reset_harness()
+{
+    g_rows.clear();
+    g_reg.clear();
+    g_reg_failed.clear();
+    g_own = Row{};
+    g_own_bundles.clear();
+    g_stored_seen = false;
+    g_own_local_edit_before_stored = false;
+    g_own_world = 0;
+    g_stored_creature = 0;
+    g_own_sent.clear();
+    g_own_sent_any = false;
+    g_own_bundles_sent.clear();
+    g_own_next = 0;
+    g_bundles.clear();
+    g_row_sent.clear();
+    g_offered.clear();
+    g_row_confirmed.clear();
+    g_store_serial = 0;
+    g_store_world.clear();
+    g_seen_at.clear();
+    g_own_pack_queued = false;
+    ++g_line_gen;
+    g_own_pack_gen = 0;
+    g_sent_rows.clear();
+    g_sent_bundles.clear();
+    creations::g_restored_creatures.clear();
+    store::g_mem = pstore::Store{};
+    store::g_open = true;
+    store::g_serial = 1;
+    store::g_now = 100;
+    modes::g_world_name = "alpha.spo";
+    own_world::g_elsewhere = false;
+    own_world::g_host_left = false;
+    game::g_mode = modes::kCiv;
+    g_host.now = 100.0;
+    g_host_role = true;
+    g_live_creature = 42;
+}
+
+static void deliver_row(uint8_t kind, uint8_t from, uint8_t pid, const std::vector<uint8_t>& bytes)
+{
+    net::Writer w;
+    w.u8(pid);
+    w.u16((uint16_t)bytes.size());
+    if (!bytes.empty())
+        w.raw(bytes.data(), bytes.size());
+    net::Reader r(w.data.data(), w.data.size());
+    take_row(kind, from, r);
+}
+} // namespace species
+} // namespace species_line_harness
+
+static void test_bug2203_campaign_switch_species_line()
+{
+    printf("BUG-2203: species_line campaign binding across kStored, post-offer saves, first save, and stage changes\n");
+    using namespace species_line_harness;
+    using namespace species_line_harness::species;
+
+    const std::string kGuestKey = "s:0000000000000001";
+    auto make_design_row = [](uint32_t creature, uint32_t design_inst) {
+        Row r;
+        r.creature = creature;
+        r.designs[99] = {design_inst, 1, 1, shared_instance(design_inst), 0};
+        return r;
+    };
+    auto read_store_design = [&](const pstore::Store& s, uint32_t& out_design) -> bool {
+        const pstore::Record* rec = s.get(kGuestKey, kStoreFeature);
+        if (!rec)
+            return false;
+        Row r;
+        if (!decode(rec->data, r) || !r.designs.count(99))
+            return false;
+        out_design = r.designs.at(99).own;
+        return true;
+    };
+
+    // 1. Regression: Campaign A (design 101) -> Campaign B (design 202) in one session.
+    // Host offers B's kStored (202), then saves B BEFORE any fresh kRow from guest -> B MUST keep 202 on disk & reload!
+    reset_harness();
+    Row rowA = make_design_row(42, 101);
+    Row rowB = make_design_row(42, 202);
+    store::g_mem.reset("game1/alpha.spo");
+    CHECK(store::g_mem.put(kGuestKey, "Guest", kStoreFeature, kStoreVersion, encode(rowA), 10, true));
+    store::g_serial = 1;
+    // Host opens A, offers A's kStored (101), guest takes 101 and publishes 101 to Host.
+    g_host_role = true;
+    host_tick();
+    CHECK(g_sent_rows.size() == 1 && g_sent_rows.back().kind == kStored);
+    auto kstored_A = g_sent_rows.back().bytes;
+    g_host_role = false;
+    deliver_row(kStored, 0, 1, kstored_A);
+    CHECK(g_own.designs.count(99) && g_own.designs.at(99).own == 101);
+    g_host_role = true;
+    deliver_row(kRow, 1, 1, encode(rowA));
+    CHECK(g_rows.count(1) && g_rows.at(1).designs.at(99).own == 101);
+
+    // Switch Host to Campaign B (stored design 202).
+    store::g_mem.reset("game2/beta.spo");
+    CHECK(store::g_mem.put(kGuestKey, "Guest", kStoreFeature, kStoreVersion, encode(rowB), 20, true));
+    store::g_serial = 2;
+    modes::g_world_name = "beta.spo";
+    g_sent_rows.clear();
+
+    // Save B BEFORE offer: B must keep 202.
+    store_save(store::g_mem, 21);
+    uint32_t saved_d = 0;
+    CHECK(read_store_design(store::g_mem, saved_d) && saved_d == 202);
+
+    // Host offers B's kStored (202).
+    host_tick();
+    std::vector<uint8_t> kstored_B;
+    bool offered_B = false;
+    for (const auto& m : g_sent_rows) {
+        if (m.kind == kStored && m.pid == 1) {
+            offered_B = true;
+            kstored_B = m.bytes;
+        }
+    }
+    CHECK(offered_B);
+
+    // Save B AFTER kStored offer and BEFORE guest sends any new kRow -> B MUST STILL KEEP 202!
+    store_save(store::g_mem, 22);
+    CHECK(read_store_design(store::g_mem, saved_d) && saved_d == 202);
+    // Round-trip reload of B's serialized text confirms 202 survives reload!
+    pstore::Store reloaded_B;
+    CHECK(reloaded_B.parse(store::g_mem.text(), "game2/beta.spo") == pstore::Parsed::Ok);
+    CHECK(read_store_design(reloaded_B, saved_d) && saved_d == 202);
+
+    // Guest retaining A's design 101 receives B's kStored (202) -> MUST accept 202 (not keep 101) and publish 202!
+    g_host_role = false;
+    g_sent_rows.clear();
+    g_sent_bundles.clear();
+    deliver_row(kStored, 0, 1, kstored_B);
+    CHECK(g_own.designs.count(99) && g_own.designs.at(99).own == 202);
+    own_tick(101.0); // packs 202
+    own_tick(102.0); // sends 202 bundle + row
+    CHECK(g_sent_bundles.size() == 1 && g_sent_rows.size() == 1);
+    Row pub_B;
+    CHECK(decode(g_sent_rows.back().bytes, pub_B) && pub_B.designs.count(99) && pub_B.designs.at(99).own == 202);
+
+    // Once guest edits B to 203 and sends fresh kRow for B, Host accepts and saves 203 to B.
+    Row rowB2 = make_design_row(42, 203);
+    g_host_role = true;
+    deliver_row(kRow, 1, 1, encode(rowB2));
+    store_save(store::g_mem, 23);
+    CHECK(read_store_design(store::g_mem, saved_d) && saved_d == 203);
+
+    // 2. Regression: Switch from B (design 203) to EMPTY Campaign C (no stored guest row).
+    store::g_mem.reset("game3/empty.spo");
+    store::g_serial = 3;
+    modes::g_world_name = "empty.spo";
+    g_sent_rows.clear();
+    host_tick();
+    std::vector<uint8_t> kstored_C;
+    bool offered_C = false;
+    for (const auto& m : g_sent_rows) {
+        if (m.kind == kStored && m.pid == 1) {
+            offered_C = true;
+            kstored_C = m.bytes;
+        }
+    }
+    CHECK(offered_C && kstored_C.empty());
+    // Saving empty C before guest reply must NOT write B's 203 into C!
+    store_save(store::g_mem, 30);
+    CHECK(!store::g_mem.get(kGuestKey, kStoreFeature));
+    // Guest receiving empty C's kStored must clear B's stale designs!
+    g_host_role = false;
+    deliver_row(kStored, 0, 1, kstored_C);
+    CHECK(g_own.designs.empty());
+
+    // 3. Regression: Pre-offer stale kRow from A arriving after Host opened B (before host_tick offers B) is refused,
+    // and saving even after host_tick offers B still keeps 202 intact.
+    reset_harness();
+    store::g_mem.reset("game1/alpha.spo");
+    store::g_serial = 1;
+    g_host_role = true;
+    host_tick();
+    deliver_row(kRow, 1, 1, encode(rowA));
+    store::g_mem.reset("game2/beta.spo");
+    CHECK(store::g_mem.put(kGuestKey, "Guest", kStoreFeature, kStoreVersion, encode(rowB), 40, true));
+    store::g_serial = 2;
+    // Host has NOT run host_tick() for B yet; stale kRow (101) arrives from A.
+    deliver_row(kRow, 1, 1, encode(rowA));
+    CHECK(g_rows.empty());
+    host_tick();
+    store_save(store::g_mem, 41);
+    CHECK(read_store_design(store::g_mem, saved_d) && saved_d == 202);
+
+    // 3b. Control: Guest planet switch A -> B via kWorldChange clears A's stale g_own before B's kStored arrives,
+    // and store_adopt clears old confirmed row so adopted stored line can be re-offered cleanly.
+    g_host_role = false;
+    modes::g_world_name = "alpha.spo";
+    deliver_row(kStored, 0, 1, encode(rowA));
+    CHECK(g_own.designs.count(99) && g_own.designs.at(99).own == 101 && own_ready());
+    modes::g_world_name = "beta.spo";
+    lifecycle::Ctx wc;
+    wc.event = lifecycle::kWorldChange;
+    lifecycle::fire(wc, true);
+    CHECK(g_own.designs.empty() && !own_ready());
+    g_host_role = true;
+    deliver_row(kRow, 1, 1, encode(rowB));
+    CHECK(g_rows.count(1) == 1);
+    store_adopt("s:0000000000000099", kGuestKey);
+    CHECK(!g_offered.count(1) && !g_row_confirmed.count(1) && !g_rows.count(1));
+
+    // 3c. Control: Menu-time empty offer followed by loading an existing saved campaign B (202) still offers 202.
+    reset_harness();
+    store::g_open = false;
+    store::g_serial = 0;
+    species_line_harness::game::g_mode = modes::kMenu;
+    g_host_role = true;
+    g_host.now = 100.0;
+    host_tick();
+    g_host.now = 111.0;
+    host_tick();
+    CHECK(g_offered.count(1) == 1);
+    store::g_mem.reset("game2/beta.spo");
+    CHECK(store::g_mem.put(kGuestKey, "Guest", kStoreFeature, kStoreVersion, encode(rowB), 45, true));
+    store::g_open = true;
+    store::g_serial = 1;
+    species_line_harness::game::g_mode = modes::kCiv;
+    g_sent_rows.clear();
+    host_tick();
+    store_save(store::g_mem, 46);
+    CHECK(read_store_design(store::g_mem, saved_d) && saved_d == 202);
+
+    // 4. Control: First save of a brand-new unsaved campaign preserves guest designs published before the slot opened.
+    reset_harness();
+    store::g_open = false;
+    store::g_serial = 0;
+    g_host_role = true;
+    g_host.now = 100.0;
+    host_tick(); // starts 10 s timer
+    g_host.now = 111.0;
+    host_tick(); // sends empty kStored for brand-new unsaved world
+    CHECK(g_offered.count(1) == 1);
+    Row rowNew = make_design_row(42, 303);
+    deliver_row(kRow, 1, 1, encode(rowNew));
+    CHECK(g_rows.count(1) && g_rows.at(1).designs.at(99).own == 303);
+    // First save opens brand-new empty store ("game4/fresh.spo", serial=1): opened() + save() MUST save 303!
+    store::g_mem.reset("game4/fresh.spo");
+    store::g_open = true;
+    store::g_serial = 1;
+    sync_store_serial();
+    store_save(store::g_mem, 50);
+    CHECK(read_store_design(store::g_mem, saved_d) && saved_d == 303);
+    // Repeat save keeps 303 intact.
+    store_save(store::g_mem, 51);
+    CHECK(read_store_design(store::g_mem, saved_d) && saved_d == 303);
+
+    // 5. Control: Same-campaign stage change (Tribe -> Civ on "game4/fresh.spo", even with store serial reopen) preserves rows!
+    species_line_harness::game::g_mode = modes::kTribe;
+    Row rowStage = rowNew;
+    rowStage.tribe = tribe_ref(rowStage, 505, 1, 1, shared_instance(505));
+    deliver_row(kRow, 1, 1, encode(rowStage));
+    species_line_harness::game::g_mode = modes::kCiv;
+    store::g_serial = 2; // same world "game4/fresh.spo" reopened
+    sync_store_serial();
+    store_save(store::g_mem, 60);
+    const pstore::Record* rec = store::g_mem.get(kGuestKey, kStoreFeature);
+    Row got_stage;
+    CHECK(rec && decode(rec->data, got_stage) && got_stage.tribe.own == 505 && got_stage.designs.at(99).own == 303);
+}
+
 int main()
 {
     test_picker_name();
@@ -717,6 +1138,7 @@ int main()
     test_net01_symmetry_and_live_tier();
     test_net03_bundle_and_apply_queue_caps();
     test_e1_save_line_keys_and_own_line_snapshot();
+    test_bug2203_campaign_switch_species_line();
     if (g_fail) {
         printf("species_tests: %d FAILED\n", g_fail);
         return 1;
