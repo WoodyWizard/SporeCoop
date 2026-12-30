@@ -615,3 +615,10 @@ See [BUG-2176](tickets/BUG-2176-automatic-lab-lane-selection-can-include-the-own
 With /S /version:0.8.13 offline, add a 0.8.15 pack beside a working 0.8.13 pack. The matching local install
 fails.
 See [BUG-2179](tickets/BUG-2179-setup-ignores-the-requested-offline-version-when.md) for evidence and controls.
+
+## Setup loses an explicit version choice while waiting for the release list (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2180"></a>
+
+Open graphical setup with /version:0.8.15 and a local 0.8.13 file. Let 0.8.15 appear in the release list and
+inspect the job version without touching the selector.
+See [BUG-2180](tickets/BUG-2180-setup-loses-an-explicit-version-choice-while-wai.md) for evidence and controls.
