@@ -41,6 +41,9 @@
 #define NOTIFY_PORTABLE_ONLY
 #include "notify.h"
 #undef NOTIFY_PORTABLE_ONLY
+#define COCOON_PORTABLE_ONLY
+#include "cocoon.h"
+#undef COCOON_PORTABLE_ONLY
 #include <chrono>
 #include "i18n.h"
 #include "lifecycle.h"
@@ -3887,6 +3890,169 @@ int main()
             CHECK(fh.commit_count == 4);
             CHECK(fh.normal_flushes == 4);
             CHECK(fh.pt.summary(diag_perf::Phase::World).count == 4);
+        }
+        // BUG-2220: Disconnect extracts Creature cocoon effects before kSession reset and releases them once at pump
+        {
+            auto saved_fanout = lifecycle::fanout();
+            auto saved_state = lifecycle::state();
+            lifecycle::fanout() = {};
+            lifecycle::state() = {};
+
+            struct FakeFx {
+                bool active = true;
+                int stops = 0;
+                int releases = 0;
+            };
+            struct FakeCocoon {
+                void* puppet = nullptr;
+                cocoon::FxHandle glow;
+            };
+            static FakeFx fx_glow, fx_shell;
+            static int body = 0;
+            static uint32_t cur_mode = 7, cur_world = 17;
+            static std::map<uint8_t, FakeCocoon> active_c;
+            static std::vector<cocoon::FxHandle> once_fx;
+            static cocoon::FxDisposalQueue pending_fx;
+            static int pose_unheld = 0;
+
+            auto reset_scene = [&] {
+                fx_glow = {true, 0, 0};
+                fx_shell = {true, 0, 0};
+                cur_mode = 7;
+                cur_world = 17;
+                active_c.clear();
+                once_fx.clear();
+                pending_fx.clear();
+                pose_unheld = 0;
+                lifecycle::fanout().game_queue.clear();
+                lifecycle::fanout().pending.clear();
+                active_c[1] = {&body, {&fx_glow, 7, 17, cocoon::kFxGlow}};
+                once_fx.push_back({&fx_shell, 7, 17, cocoon::kFxShell});
+            };
+
+            auto extract_all = []() {
+                for (auto& [id, c] : active_c) {
+                    (void)id;
+                    pending_fx.enqueue(c.glow);
+                    if (c.puppet)
+                        pose_unheld++;
+                }
+                pending_fx.enqueue_all(once_fx);
+                active_c.clear();
+            };
+
+            auto flush_pending = []() {
+                pending_fx.drain(
+                    cur_mode, cur_world,
+                    [](void* p) { return static_cast<FakeFx*>(p)->active; },
+                    [](void* p) {
+                        auto* f = static_cast<FakeFx*>(p);
+                        f->stops++;
+                        f->active = false;
+                    },
+                    [](void* p) { static_cast<FakeFx*>(p)->releases++; });
+            };
+
+            auto held_active = []() -> size_t { return active_c.size() + once_fx.size(); };
+
+            lifecycle::HookReg h_ext("cocoon.session_extract",
+                                     lifecycle::kSessionEnd | lifecycle::kWorldChange, -60,
+                                     [](const lifecycle::Ctx&) {
+                                         for (auto& [id, c] : active_c) {
+                                             (void)id;
+                                             pending_fx.enqueue(c.glow);
+                                             if (c.puppet)
+                                                 pose_unheld++;
+                                         }
+                                         pending_fx.enqueue_all(once_fx);
+                                         active_c.clear();
+                                     },
+                                     false);
+            lifecycle::HookReg h_end("cocoon.session_end_fx", lifecycle::kSessionEnd, -50,
+                                     [](const lifecycle::Ctx&) {
+                                         pending_fx.drain(
+                                             cur_mode, cur_world,
+                                             [](void* p) { return static_cast<FakeFx*>(p)->active; },
+                                             [](void* p) {
+                                                 auto* f = static_cast<FakeFx*>(p);
+                                                 f->stops++;
+                                                 f->active = false;
+                                             },
+                                             [](void* p) { static_cast<FakeFx*>(p)->releases++; });
+                                     },
+                                     true);
+            lifecycle::Reg s_partners("cocoon.partners", lifecycle::kSession | lifecycle::kWorld, nullptr,
+                                      []() {
+                                          for (auto& [id, c] : active_c) {
+                                              (void)id;
+                                              pending_fx.enqueue(c.glow);
+                                              if (c.puppet)
+                                                  pose_unheld++;
+                                          }
+                                          pending_fx.enqueue_all(once_fx);
+                                          active_c.clear();
+                                      },
+                                      held_active);
+            (void)extract_all;
+            (void)flush_pending;
+
+            auto end_session_sim = [&](bool disconnect) {
+                lifecycle::Ctx c;
+                c.event = lifecycle::kSessionEnd;
+                c.path = disconnect ? 2 : 0;
+                lifecycle::fanout().state_resets = true;
+                lifecycle::fire(c, !disconnect);
+            };
+
+            // 1. Control: Voluntary Leave (game_ok = true) stops & releases both effects immediately once.
+            reset_scene();
+            end_session_sim(false);
+            CHECK(fx_glow.stops == 1 && fx_glow.releases == 1 && !fx_glow.active);
+            CHECK(fx_shell.stops == 1 && fx_shell.releases == 1 && !fx_shell.active);
+            CHECK(pose_unheld == 1);
+            CHECK(held_active() == 0 && pending_fx.size() == 0 && lifecycle::left(lifecycle::kSession).empty());
+            lifecycle::pump_game();
+            end_session_sim(false); // repeat teardown is safe
+            CHECK(fx_glow.stops == 1 && fx_glow.releases == 1 && fx_shell.stops == 1 && fx_shell.releases == 1);
+
+            // 2. Regression (BUG-2220): Disconnect (game_ok = false) clears active state with 0 early game calls,
+            //    tracks pending disposal separately, and stops & releases both effects once on pump_game().
+            reset_scene();
+            end_session_sim(true);
+            CHECK(fx_glow.stops == 0 && fx_glow.releases == 0 && fx_shell.stops == 0 && fx_shell.releases == 0);
+            CHECK(pose_unheld == 1);
+            CHECK(held_active() == 0 && lifecycle::left(lifecycle::kSession).empty());
+            CHECK(pending_fx.size() == 2);
+            lifecycle::pump_game();
+            CHECK(fx_glow.stops == 1 && fx_glow.releases == 1 && !fx_glow.active);
+            CHECK(fx_shell.stops == 1 && fx_shell.releases == 1 && !fx_shell.active);
+            CHECK(pending_fx.size() == 0 && held_active() == 0);
+            // Repeat pump & repeat teardown produce zero extra stops/releases.
+            lifecycle::pump_game();
+            end_session_sim(true);
+            lifecycle::pump_game();
+            CHECK(fx_glow.stops == 1 && fx_glow.releases == 1 && fx_shell.stops == 1 && fx_shell.releases == 1);
+
+            // 3. Control: Native world changed before pump_game -> drops stale handles with 0 stops/releases.
+            reset_scene();
+            end_session_sim(true);
+            CHECK(pending_fx.size() == 2);
+            cur_world = 18;
+            lifecycle::pump_game();
+            CHECK(fx_glow.stops == 0 && fx_glow.releases == 0 && fx_shell.stops == 0 && fx_shell.releases == 0);
+            CHECK(pending_fx.size() == 0);
+
+            // 4. Control: Disconnect followed by immediate Unload (game_ok = true) before pump still releases once.
+            reset_scene();
+            end_session_sim(true);
+            CHECK(pending_fx.size() == 2 && fx_glow.releases == 0);
+            end_session_sim(false);
+            CHECK(fx_glow.stops == 1 && fx_glow.releases == 1 && !fx_glow.active);
+            CHECK(fx_shell.stops == 1 && fx_shell.releases == 1 && !fx_shell.active);
+            CHECK(pending_fx.size() == 0);
+
+            lifecycle::fanout() = std::move(saved_fanout);
+            lifecycle::state() = std::move(saved_state);
         }
     }
     if (g_fail) {
