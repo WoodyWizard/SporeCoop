@@ -2382,6 +2382,67 @@ int main()
             }
         }
     }
+
+    // BUG-2239 / BUG-1298: OwnEditorReturnGuard clears after return to Civ while keeping mid-editor drops protected
+    {
+        // 1. Returned to Civ and planner apply handled -> clears on next Civ tick and leaves 0 residual on session reset
+        {
+            civlogic::OwnEditorReturnGuard g;
+            g.mark_opened(37.3);
+            g.tick(38.8, true, false, false);
+            CHECK(g.open && g.saw_editor);
+            g.tick(56.25, false, true, false);
+            CHECK(g.open && g.back_at == 56.25);
+            g.mark_return_handled();
+            g.tick(56.28, false, true, false);
+            CHECK(!g.open && !g.saw_editor && g.back_at < 0.0);
+            g.on_session_reset(true, 64.1);
+            CHECK(!g.open);
+        }
+        // 2. Cancelled editor (no apply) settled back in Civ >= 1s -> session reset clears open guard
+        {
+            civlogic::OwnEditorReturnGuard g;
+            g.mark_opened(10.0);
+            g.tick(11.0, true, false, false);
+            g.tick(20.0, false, true, false);
+            CHECK(g.open);
+            g.on_session_reset(true, 22.0);
+            CHECK(!g.open);
+        }
+        // 3. BUG-1298 control: disconnect while still inside editor -> stays open until return is handled offline
+        {
+            civlogic::OwnEditorReturnGuard g;
+            g.mark_opened(10.0);
+            g.tick(11.0, true, false, false);
+            g.on_session_reset(true, 15.0);
+            CHECK(g.open && g.saw_editor);
+            g.tick(30.0, false, true, false);
+            CHECK(g.open);
+            g.mark_return_handled();
+            g.tick(30.05, false, true, false);
+            CHECK(!g.open);
+        }
+        // 4. Disconnect within <1s of entering Civ before planner apply fires -> stays open until apply or timeout
+        {
+            civlogic::OwnEditorReturnGuard g;
+            g.mark_opened(10.0);
+            g.tick(11.0, true, false, false);
+            g.tick(20.0, false, true, false);
+            g.on_session_reset(true, 20.02);
+            CHECK(g.open);
+            g.mark_return_handled();
+            g.tick(20.05, false, true, false);
+            CHECK(!g.open);
+        }
+        // 5. Offline fix disabled -> session reset always clears
+        {
+            civlogic::OwnEditorReturnGuard g;
+            g.mark_opened(10.0);
+            g.tick(11.0, true, false, false);
+            g.on_session_reset(false, 12.0);
+            CHECK(!g.open);
+        }
+    }
     printf(g_fail ? "civ_tests: %d FAILED\n" : "civ_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }

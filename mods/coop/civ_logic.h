@@ -1373,4 +1373,72 @@ inline bool should_restore_guest_ufo_on_session_end(bool latched_rivals, bool li
         return false;
     return applied && orig_inst != 0u && pending_inst != 0u && in_space;
 }
+
+// BUG-2239 / BUG-1298: Tracks whether a guest's own Civ editor (design editor, outfitter, or
+// arrival editor) is still in flight so an offline return after mid-editor disconnect stays owned
+// by the guest, while a completed or settled return back in Civ clears cleanly before/at reset.
+struct OwnEditorReturnGuard {
+    bool open = false;
+    bool saw_editor = false;
+    bool return_handled = false;
+    double opened_at = -100.0;
+    double back_at = -1.0;
+
+    void mark_opened(double now)
+    {
+        open = true;
+        saw_editor = false;
+        return_handled = false;
+        opened_at = now;
+        back_at = -1.0;
+    }
+
+    void clear()
+    {
+        open = false;
+        saw_editor = false;
+        return_handled = false;
+        back_at = -1.0;
+    }
+
+    void mark_return_handled()
+    {
+        if (open)
+            return_handled = true;
+    }
+
+    void tick(double now, bool in_editor, bool in_civ, bool in_load)
+    {
+        if (!open)
+            return;
+        if (in_editor) {
+            saw_editor = true;
+            back_at = -1.0;
+            return;
+        }
+        if (in_civ && saw_editor) {
+            if (return_handled) {
+                clear();
+                return;
+            }
+            if (back_at < 0.0)
+                back_at = now;
+            else if (now - back_at > 10.0)
+                clear();
+            return;
+        }
+        if ((!in_civ && !in_load) || now - opened_at > 30.0)
+            clear();
+    }
+
+    void on_session_reset(bool keep_offline, double now)
+    {
+        if (!keep_offline) {
+            clear();
+            return;
+        }
+        if (open && saw_editor && (return_handled || (back_at >= 0.0 && now - back_at >= 1.0)))
+            clear();
+    }
+};
 } // namespace civlogic

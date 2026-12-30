@@ -106,11 +106,11 @@ struct Take {
     double since = -1;
 };
 static std::deque<Take> g_takes;
-// BUG-1298 (WP-S2b, designs.own_editor_offline): our own editor request (a planner's design editor or the Civ
-// outfitter, civ_arrival's editors) is outstanding: its return is ours also when the session ended meanwhile; the
-// takes the line took wait for the host's row (a session's end before it: taken again at the next session)
-static bool g_own_open, g_own_saw_editor;
-static double g_own_open_at = -100, g_own_back_at = -1;
+// BUG-1298 (WP-S2b, designs.own_editor_offline) / BUG-2239: our own editor request (a planner's design editor or the
+// Civ outfitter, civ_arrival's editors) is outstanding: its return is ours also when the session ended meanwhile; once
+// back in Civ and handled/settled it clears cleanly; the takes the line took wait for the host's row (a session's end
+// before it: taken again at the next session)
+static civlogic::OwnEditorReturnGuard g_own_guard;
 static std::vector<Take> g_unacked;
 static unsigned g_offline_returns, g_acked, g_held_told;
 struct Done {
@@ -144,15 +144,12 @@ static bool guest_own()
 }
 bool active() { return guest_own() && game::mode_id() == modes::kCiv; }
 // BUG-1298: our own editor was open when the session ended (its return and result are still ours)
-static bool offline_own() { return designs::g_own_offline_fix && g_fix && g_own_open && !(S && S->connected()); }
+static bool offline_own() { return designs::g_own_offline_fix && g_fix && g_own_guard.open && !(S && S->connected()); }
 void own_opened()
 {
     if (!guest_own())
         return;
-    g_own_open = true;
-    g_own_saw_editor = false;
-    g_own_open_at = H->time_seconds();
-    g_own_back_at = -1;
+    g_own_guard.mark_opened(H->time_seconds());
 }
 // the return paths: in Civ, or in an editor/load transition started from Civ (the result message comes while the editor closes)
 static bool active_return()
@@ -249,12 +246,15 @@ static void SK_THISCALL h_Apply(void* planner, uint32_t id, const uint32_t* key)
     if (!guest_own())
         g_offline_returns++; // BUG-1298
     const uint32_t* cur = designs::civ_design(id);
-    bool from_editor = g_own_open && g_own_saw_editor && g_req.tag == kTagDesign && (g_req.did == 0 || g_req.did == id);
+    bool from_editor = g_own_guard.open && g_own_guard.saw_editor && g_req.tag == kTagDesign &&
+                       (g_req.did == 0 || g_req.did == id);
     bool host_remapped = cur && cur[0] && creations::local_preview_instance(cur[0], cur[2]) != cur[0];
     bool culture = cur && cur[0] == key[0] && cur[1] == key[1] && !from_editor && !host_remapped;
     species::Key mine = species::own_design(id);
     if (key[0] && !culture && (mine.instance != key[0] || from_editor))
         queue(false, id, key);
+    if (from_editor || (g_own_guard.open && g_own_guard.saw_editor && !guest_own()))
+        g_own_guard.mark_return_handled(); // BUG-2239
     H->log(M, SK_INFO, "civedit: the planner's design %08X = %08X stays ours: the civilization keeps %08X (BUG-1275)", id,
            key[0], cur ? cur[0] : 0);
 }
@@ -508,6 +508,8 @@ static int SK_THISCALL h_CivMsg(void* listener, uint32_t msg, void* data)
     }
     if (!guest_own())
         g_offline_returns++; // BUG-1298
+    if (g_own_guard.open && g_req.tag == kTagOutfitter)
+        g_own_guard.mark_return_handled(); // BUG-2239
     uint8_t was = cancelled;
     cancelled = 1; // the game keeps no result: no player species, civilization key or tribe slot of ours
     g_outfits_dropped++;
@@ -559,7 +561,7 @@ static void SK_THISCALL h_Submit(void* mgr, void* req)
     o_Submit(mgr, req);
 }
 
-bool own_outfit_open() { return g_own_open && g_req.tag == kTagOutfitter; }
+bool own_outfit_open() { return g_own_guard.open && g_req.tag == kTagOutfitter; }
 
 void tick(double now)
 {
@@ -586,17 +588,7 @@ void tick(double now)
             g_rivals_pending_outfit = {};
         }
     }
-    if (g_own_open) { // BUG-1298: our own editor's return ends a few seconds back in Civ (the planner's re-open)
-        if (m == modes::kEditor || m == modes::kEdit)
-            g_own_saw_editor = true, g_own_back_at = -1;
-        else if (m == modes::kCiv && g_own_saw_editor) {
-            if (g_own_back_at < 0)
-                g_own_back_at = now;
-            else if (now - g_own_back_at > 10.0)
-                g_own_open = false;
-        } else if ((m != modes::kCiv && m != modes::kLoad) || now - g_own_open_at > 30.0)
-            g_own_open = false; // (another stage; or the editor never opened; BUG-1727: survive kLoad)
-    }
+    g_own_guard.tick(now, m == modes::kEditor || m == modes::kEdit, m == modes::kCiv, m == modes::kLoad);
     bool keep = designs::g_own_offline_fix && g_fix && !(S && S->connected());
     if (designs::g_own_offline_fix && !g_unacked.empty()) { // until the host's row names them
         if (guest_own())
@@ -677,17 +669,19 @@ static void reset()
 {
     g_req = Req{};
     g_rivals_pending_outfit = {};
-    if (designs::g_own_offline_fix) { // BUG-1298: an open editor stays ours, results wait for the next session
+    double now = H ? H->time_seconds() : 0.0;
+    if (designs::g_own_offline_fix) { // BUG-1298 / BUG-2239: keep an open editor, clear an already-returned one
         for (auto& t : g_unacked)
             g_takes.push_back({t.outfit, t.id, t.key, -1});
         g_unacked.clear();
+        g_own_guard.on_session_reset(true, now);
         return;
     }
     g_takes.clear();
     g_unacked.clear();
-    g_own_open = false;
+    g_own_guard.on_session_reset(false, now);
 }
-static size_t held() { return g_takes.size() + g_unacked.size() + (g_own_open ? 1 : 0); }
+static size_t held() { return g_takes.size() + g_unacked.size() + (g_own_guard.open ? 1 : 0); }
 SESSION_STATE("civ.guest_editors", &g_fix, reset, held);
 
 // ---- status (tests): what the game's own fields say on this game
@@ -734,7 +728,7 @@ std::string status()
              "game: culture=%zu digest=%08X civ_species=%08X/%08X world_species=%08X/%08X city_hall=%08X/%08X\n"
              "last request: tag=%08X editor=%08X design=%08X key=%08X was=%08X\n",
              (int)g_fix, (int)active(), (int)guest_own(), g_applies_skipped, g_picks_back, g_outfits_dropped, g_requests,
-             g_keys_started, g_tiles, g_taken, g_take_failed, g_civ_sync_takes, g_takes.size(), (int)g_own_open,
+             g_keys_started, g_tiles, g_taken, g_take_failed, g_civ_sync_takes, g_takes.size(), (int)g_own_guard.open,
              g_offline_returns, g_unacked.size(), g_acked, n, dg, cs ? cs[0] : 0,
              cs ? cs[1] : 0, ws ? ws[0] : 0, ws ? ws[1] : 0, ch ? ch[0] : 0, ch ? ch[1] : 0, g_req.tag, g_req.editor,
              g_req.did, g_req.key, g_req.was);
