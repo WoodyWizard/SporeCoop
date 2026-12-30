@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Post-release code review and isolated frame-order model
 role: host
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l5b-buy
 commits: e40cd7d5
 tests: tests/civ_tests.cpp (test_bug2148_civ_planner_close_order)
@@ -43,3 +43,4 @@ switch: none (unconditional per-city FIFO ordering invariant for deferred Civ pl
 ## History
 - 2026-12-29: Opened after the isolated check at c4c41e0d.
 - 2026-12-30: Fixed in `e40cd7d5` on `fix/l5b-buy` and verified under ASan+UBSan `civ_tests` and Windows `-Werror` cross-build.
+- 2026-12-30: released in 0.8.16.

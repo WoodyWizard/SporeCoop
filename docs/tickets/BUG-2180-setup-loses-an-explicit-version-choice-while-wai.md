@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local module review, December 29
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in: unreleased
+fixed_in: 0.8.16
 branch: fix/l3-setup
 commits: 49e3d2e0
 tests: tests/win_tests.cpp, tests/release_tsan.cpp
@@ -59,3 +59,4 @@ Extracted the portable setup version-picker state machine into `installer/setup_
 ## History
 - 2026-12-29: Opened during the module review of main at c4c41e0d.
 - 2026-12-30: Fixed in `49e3d2e0` on `fix/l3-setup` with unit and TSan regression coverage.
+- 2026-12-30: released in 0.8.16.

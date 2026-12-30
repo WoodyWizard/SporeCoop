@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local module review, December 29
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l4-bal
 commits: 2c3e3c70
 tests: tests/tribe_tests.cpp
@@ -54,3 +54,4 @@ switch: none (slot-retirement cleanup invariant for shared spending notice attri
 ## History
 - 2026-12-29: Opened during the module review of main at c4c41e0d.
 - 2026-12-30: Fixed in 2c3e3c70 on fix/l4-bal; verified FAIL -> PASS with `tests/tribe_tests.cpp` (ASan+UBSan) and Windows cross-build.
+- 2026-12-30: released in 0.8.16.

@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local follow-up review, December 29
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l5a-edit
 commits: 1b83ce28
 tests: tests/adv_editor_tests.cpp
@@ -48,3 +48,4 @@ switch: none (authoritative Undo act-mapping invariant fix for `OP_DELETE_ACT` r
 ## History
 - 2026-12-29: Opened during the follow-up review of main at c4c41e0d.
 - 2026-12-30: Fixed in 1b83ce28 on fix/l5a-edit; verified with ASan+UBSan unit tests, review act_restore probe, Windows cross-build, and repo lints.
+- 2026-12-30: released in 0.8.16.

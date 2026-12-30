@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local follow-up review and isolated regression checks
 role: host
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l5b-social
 commits: 48c5ccc0
 tests: tests/social_tests.cpp (test_bug2142_deferred_migrate_slot_reuse), tests/npc_tests.cpp (test_migration_sender)
@@ -40,3 +40,4 @@ switch: none (unconditional participant-incarnation invariant on deferred Togeth
 ## History
 - 2026-12-29: Opened from an isolated reproduction at c4c41e0d. Live gameplay remains unverified.
 - 2026-12-30: Fixed in `48c5ccc0` on `fix/l5b-social` and verified with ASan+UBSan `social_tests`, `npc_tests`, and Windows cross-build.
+- 2026-12-30: released in 0.8.16.

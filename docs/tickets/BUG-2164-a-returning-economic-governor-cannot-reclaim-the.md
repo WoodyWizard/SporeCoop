@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local systems review, December 29
 role: guest
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l5b-lobby
 commits: 7e9411f2
 tests: tests/party_tests.cpp (test_bug2164_reclaim_economic_from_f9), tests/ui_input_tests.cpp, tests/core_tests.cpp
@@ -54,3 +54,4 @@ switch: role.fix (existing BUG-0064 / BUG-1989 switch governs host reclaim track
 ## History
 - 2026-12-29: Opened during the systems review of main at c4c41e0d.
 - 2026-12-30: Fixed in `7e9411f2` on `fix/l5b-lobby`; verified with ASan+UBSan unit tests and clean Windows cross-build.
+- 2026-12-30: released in 0.8.16.

@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local module review, December 29
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l4-bound
 commits: 3b0d022d
 tests: tests/core_tests.cpp
@@ -51,3 +51,4 @@ Invalid `social_prompt` notices (`!can_answer`) bypass recent dedup and are neve
 ## History
 - 2026-12-29: Opened during the module review of main at c4c41e0d.
 - 2026-12-30: Fixed in 3b0d022d on fix/l4-bound; verified with tests/core_tests.cpp (ASan+UBSan+LSan, TSan), Windows cross-build, and repo linters.
+- 2026-12-30: released in 0.8.16.

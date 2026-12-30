@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local review of Tribe Rivals
 role: host
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l5b-adopt
 commits: ead757ee
 tests: tests/tribe_rivals_tests.cpp
@@ -43,3 +43,4 @@ Resolved Tribe Rivals village conflicts before collection and withheld temporary
 ## History
 - 2026-12-29: Opened from the review of c4c41e0d with isolated controls.
 - 2026-12-30: Fixed in ead757ee on fix/l5b-adopt; verified pre-fix FAIL -> post-fix PASS in `tests/tribe_rivals_tests.cpp` (ASan+UBSan) and Windows cross-build.
+- 2026-12-30: released in 0.8.16.

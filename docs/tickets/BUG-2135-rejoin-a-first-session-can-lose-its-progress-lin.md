@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local follow-up review and isolated native model
 role: guest
 versions: 0.8.15 (c4c41e0d)
-fixed_in: unreleased
+fixed_in: 0.8.16
 branch: fix/l3-read
 commits: 06c07511
 tests: tests/store_tests.cpp
@@ -57,3 +57,4 @@ Updated `mods/coop/rejoin_kept.h` and `mods/coop/rejoin.cpp`:
 ## History
 - 2026-12-29: Opened from isolated checks at c4c41e0d. No live gameplay reproduction yet.
 - 2026-12-30: Fixed in 06c07511 on fix/l3-read; verified FAIL -> PASS with `tests/store_tests.cpp` (ASan+UBSan) and Windows cross-build.
+- 2026-12-30: released in 0.8.16.

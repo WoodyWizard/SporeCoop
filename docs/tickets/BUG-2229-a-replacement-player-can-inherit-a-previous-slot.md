@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local architecture review, December 29
 role: host
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l4-pose
 commits: d1543e32
 tests: tests/net_tests.cpp (test_bug2229_compat_warning_scoped_to_connection)
@@ -53,3 +53,4 @@ on `net::Session` onto `net::Peer::compat_warned` (`mods/coop/net/session.h`, `m
 ## History
 - 2026-12-29: Opened during the architecture review of main at c4c41e0d.
 - 2026-12-30: Fixed in d1543e32 on fix/l4-pose; verified under ASan+UBSan, TSan, unit-net, and Windows cross-build.
+- 2026-12-30: released in 0.8.16.

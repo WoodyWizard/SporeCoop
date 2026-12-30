@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: code review
 role: host
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l5b-social
 commits: f88a975e
 tests: tests/social_tests.cpp (test_bug2185_pending_solo_slot_reuse), tests/creature_rivals_tests.cpp
@@ -51,3 +51,4 @@ switch: social.solo_table (existing BUG-1527 switch; slot-incarnation retirement
 ## History
 - 2026-12-29: Opened during the module review of main at c4c41e0d.
 - 2026-12-30: Fixed in `f88a975e` on `fix/l5b-social` and verified with ASan+UBSan `social_tests`, `creature_rivals_tests`, and Windows cross-build.
+- 2026-12-30: released in 0.8.16.

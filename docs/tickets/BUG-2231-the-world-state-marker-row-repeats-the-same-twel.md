@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local architecture review, December 29
 role: guest
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l5a-state
 commits: 143ca20a
 tests: tests/net_tests.cpp (test_bug2231_wsync_marker_paging), tests/validate_tests.cpp (test_bug2231_marker_paging_and_completeness), tests/wire_tests.cpp (test_wsync_wire), tests/wire_golden_tests.cpp (test_wsync_golden)
@@ -54,3 +54,4 @@ switch: wsync.tribe_marker (existing BUG-0740 row switch governs the marker row;
 ## History
 - 2026-12-29: Opened during the architecture review of main at c4c41e0d.
 - 2026-12-30: Fixed in `143ca20a` on `fix/l5a-state` and verified with ASan+UBSan `net_tests`, `validate_tests`, `wire_tests`, `wire_golden_tests`, and Windows cross-build.
+- 2026-12-30: released in 0.8.16.

@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local campaign review, review/main-c4c41e0d
 role: guest
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l4b-world
 commits: c0e7d4f1
 tests: tests/species_tests.cpp
@@ -57,3 +57,4 @@ switch: none (Space design publication decoupled from planet-gated creature rest
 ## History
 - 2026-12-29: Opened during the campaign review of main at c4c41e0d.
 - 2026-12-30: Fixed in c0e7d4f1 on fix/l4b-world; verified pre-fix FAIL (2 failed) -> post-fix PASS in `tests/species_tests.cpp` (ASan+UBSan) and Windows cross-build.
+- 2026-12-30: released in 0.8.16.

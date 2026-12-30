@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local architecture review, December 29
 role: host
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l5a-limit
 commits: 736ce221
 tests: tests/creature_rivals_tests.cpp, tests/store_tests.cpp
@@ -68,3 +68,4 @@ Updated `mods/coop/player_store.h`, `mods/coop/store.cpp`, and `mods/coop/creatu
 - 2026-12-29: Opened during the architecture review of c4c41e0d.
 - 2026-12-30: Fixed in 736ce221 on fix/l5a-limit; verified pre-fix FAIL -> post-fix PASS in
   `tests/creature_rivals_tests.cpp` and `tests/store_tests.cpp` (ASan+UBSan) and Windows cross-build.
+- 2026-12-30: released in 0.8.16.

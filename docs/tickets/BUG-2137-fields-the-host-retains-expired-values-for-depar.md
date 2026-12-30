@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local follow-up review and isolated native model
 role: host
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l4-bound
 commits: 72981df2
 tests: tests/core_tests.cpp
@@ -34,3 +34,4 @@ Extracted `fields::HostSentCache` and `fields::sent_key` into `mods/coop/fields.
 ## History
 - 2026-12-29: Opened from isolated checks at c4c41e0d. No live gameplay reproduction yet.
 - 2026-12-30: Fixed in 72981df2 on fix/l4-bound; verified with tests/core_tests.cpp (ASan+UBSan+LSan, TSan), Windows cross-build, and repo linters.
+- 2026-12-30: released in 0.8.16.

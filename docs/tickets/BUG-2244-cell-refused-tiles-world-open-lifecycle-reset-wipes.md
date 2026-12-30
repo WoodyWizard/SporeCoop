@@ -8,7 +8,7 @@ reported: 2026-12-30
 source: Full nightly live lab sweep (20261230-050716 own_cell_steady)
 role: guest
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/coop-815-integration
 commits: adc981f7
 tests: tests/cell_tests.cpp, own_cell_steady
@@ -37,3 +37,4 @@ When a guest enters its own Cell world while connected to a host in another worl
 ## History
 - 2026-12-30: Discovered and root-caused during full 1,270-test nightly sweep (`20261230-050716/own_cell_steady`).
 - 2026-12-30: Fixed in `adc981f7` via `RefusedTiles::bind_pool` in `mods/coop/cell_logic.h` and `mods/coop/cellsync_tiles.cpp`.
+- 2026-12-30: released in 0.8.16.

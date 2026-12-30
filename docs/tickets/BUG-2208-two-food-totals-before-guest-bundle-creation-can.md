@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local module review, December 29
 role: guest
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l4-bal
 commits: 341c9ab0
 tests: tests/tribe_tests.cpp
@@ -57,3 +57,4 @@ switch: none (deferred guest food accounting invariant, no behavior toggle)
 ## History
 - 2026-12-29: Opened during the module review of main at c4c41e0d.
 - 2026-12-30: Fixed in 341c9ab0 on fix/l4-bal; verified FAIL -> PASS with `tests/tribe_tests.cpp` (ASan+UBSan) and Windows cross-build.
+- 2026-12-30: released in 0.8.16.

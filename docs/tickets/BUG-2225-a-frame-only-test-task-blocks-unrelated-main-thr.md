@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local architecture review, December 29
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in: unreleased
+fixed_in: 0.8.16
 branch: fix/l3-pump
 commits: cae55f73
 tests: tests/pump_tests.cpp
@@ -50,3 +50,4 @@ remain separate, and `in_frame()` semantics are unchanged.
 ## History
 - 2026-12-29: Opened in the architecture review of main at c4c41e0d.
 - 2026-12-30: Fixed in cae55f73 on fix/l3-pump; verified with tests/pump_tests.cpp (ASan+UBSan+LSan, TSan), make unit-cpp, and Windows cross-build.
+- 2026-12-30: released in 0.8.16.

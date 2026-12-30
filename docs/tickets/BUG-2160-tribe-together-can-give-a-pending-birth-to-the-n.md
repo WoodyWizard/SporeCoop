@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local review of Tribe Rivals
 role: host
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l5b-buy
 commits: 4cf3a73e
 tests: tests/tribe_tests.cpp (test_bug2160_together_baby_slot_reuse)
@@ -43,3 +43,4 @@ switch: none (unconditional session-incarnation ownership and payment reconcilia
 ## History
 - 2026-12-29: Opened from the review of c4c41e0d with isolated controls.
 - 2026-12-30: Fixed in `4cf3a73e` on `fix/l5b-buy` and verified under ASan+UBSan `tribe_tests` and Windows `-Werror` cross-build.
+- 2026-12-30: released in 0.8.16.

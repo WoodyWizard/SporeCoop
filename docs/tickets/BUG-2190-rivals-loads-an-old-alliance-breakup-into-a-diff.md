@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local campaign review, review/main-c4c41e0d
 role: host
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l4b-world
 commits: 819ca185
 tests: tests/rivals_tests.cpp tests/rivals_equivalence_tests.cpp
@@ -59,3 +59,4 @@ switch: none (campaign-replacement reset invariant for Rivals relations and brea
 ## History
 - 2026-12-29: Opened during the campaign review of main at c4c41e0d.
 - 2026-12-30: Fixed in 819ca185 on fix/l4b-world; verified pre-fix FAIL (10 failed) -> post-fix PASS in `tests/rivals_tests.cpp` and `tests/rivals_equivalence_tests.cpp` (ASan+UBSan) and Windows cross-build.
+- 2026-12-30: released in 0.8.16.

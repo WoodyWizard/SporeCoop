@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local lifecycle architecture review, December 29
 role: guest
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l4b-exit
 commits: 88f108a4
 tests: tests/core_tests.cpp
@@ -52,3 +52,4 @@ switch: none (unconditional session/disconnect effect disposal invariant)
 ## History
 - 2026-12-29: Opened during architecture review of main at c4c41e0d.
 - 2026-12-29: Fixed in `88f108a4` on `fix/l4b-exit` and verified with ASan+UBSan unit tests (`tests/core_tests.cpp`).
+- 2026-12-30: released in 0.8.16.

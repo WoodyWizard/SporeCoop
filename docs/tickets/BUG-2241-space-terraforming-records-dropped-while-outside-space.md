@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Live lab run 20261229-233037 (space_terra_late)
 role: host,guest
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/coop-815-integration
 commits: cf0a7ab7
 tests: tests/space_tests.cpp, space_terra_late
@@ -42,3 +42,4 @@ When a partner sends `K_TERRA_REC` while the receiving player is outside Space (
 ## History
 - 2026-12-29: opened from live lab run `20261229-233037` (`space_terra_late`).
 - 2026-12-29: fixed intake and deferred-drain away retention in `cf0a7ab7` and verified live in `out/lab/20261229-235606`.
+- 2026-12-30: released in 0.8.16.

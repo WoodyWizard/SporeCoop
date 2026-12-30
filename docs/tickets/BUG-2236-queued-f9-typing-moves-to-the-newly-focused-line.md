@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local architecture review, December 29
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l4-input
 commits: 23d318fb
 tests: tests/ui_input_tests.cpp
@@ -59,3 +59,4 @@ without touching freed memory or unrelated edits.
 ## History
 - 2026-12-29: Opened in the architecture review of main at c4c41e0d.
 - 2026-12-30: Fixed in 23d318fb on fix/l4-input; verified with tests/ui_input_tests.cpp (ASan+UBSan+LSan) and Windows cross-build.
+- 2026-12-30: released in 0.8.16.

@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local campaign review, review/main-c4c41e0d
 role: host
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l6-race
 commits: d1c8a1f6
 tests: tests/rivals_tests.cpp (test_bug2187_npc_protection_unrelated_joins)
@@ -45,3 +45,4 @@ switch: rivals.core (existing master Rivals switch governs this system; no separ
 ## History
 - 2026-12-29: Opened during the campaign review of main at c4c41e0d.
 - 2026-12-30: Fixed in `d1c8a1f6` on `fix/l6-race`; verified pre-fix FAIL (6 failed) -> post-fix PASS in `tests/rivals_tests.cpp` (ASan+UBSan) and Windows cross-build.
+- 2026-12-30: released in 0.8.16.

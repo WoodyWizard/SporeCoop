@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: code review
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l4b-run
 commits: ebea177d
 tests: tests/adventure_tests.cpp, tests/npc_tests.cpp
@@ -57,3 +57,4 @@ switch: mirror.fx (existing COOP_FIX switch gates both legacy MSG_MIRROR_FX and 
 ## History
 - 2026-12-29: Opened during the module review of main at c4c41e0d.
 - 2026-12-30: Fixed in ebea177d on fix/l4b-run; verified with ASan+UBSan unit tests, 3-peer production mirror_fx.cpp probe, Windows cross-build, and repo lints.
+- 2026-12-30: released in 0.8.16.

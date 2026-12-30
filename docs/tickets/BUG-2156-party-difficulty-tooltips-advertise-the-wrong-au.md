@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local systems review, December 29
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l5b-lobby
 commits: c4c2f2f2
 tests: tests/i18n_golden_tests.cpp (test_bug2156_party_difficulty_tooltip_all_locales), tests/party_tests.cpp (scenario_difficulty), tests/text_tests.cpp
@@ -52,3 +52,4 @@ switch: none (tooltip copy fix in `i18n::setting_help` and `kSettingsTr`; gamepl
 ## History
 - 2026-12-29: Opened during the systems review of main at c4c41e0d.
 - 2026-12-30: Fixed in `c4c2f2f2` on `fix/l5b-lobby`; verified across all 5 locales with ASan+UBSan tests, i18n audit, glyph lint, and clean Windows cross-build.
+- 2026-12-30: released in 0.8.16.

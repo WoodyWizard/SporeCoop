@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local systems review, December 29
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in: unreleased
+fixed_in: 0.8.16
 branch: fix/coop-815-integration
 commits: f34023af
 tests: tools/tests/lab_selftest.py
@@ -46,3 +46,4 @@ is reported explicitly and an empty eligible pool exits before taking locks or b
 ## History
 - 2026-12-29: Opened during the systems review of main at c4c41e0d.
 - 2026-12-30: Fixed in f34023af on fix/coop-815-integration; verified with `make unit-lab unit-verdict`.
+- 2026-12-30: released in 0.8.16.

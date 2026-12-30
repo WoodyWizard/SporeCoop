@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local review of Tribe Rivals
 role: host
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l5b-buy
 commits: c8cb3eeb
 tests: tests/tribe_tests.cpp (test_bug2166_together_birth_payment_correlation)
@@ -40,3 +40,4 @@ switch: none (unconditional payment correlation and gross-spend accounting invar
 ## History
 - 2026-12-29: Opened from the review of c4c41e0d with isolated controls.
 - 2026-12-30: Fixed in `c8cb3eeb` on `fix/l5b-buy` and verified under ASan+UBSan `tribe_tests` (linked with production `shared.cpp`) and Windows `-Werror` cross-build.
+- 2026-12-30: released in 0.8.16.

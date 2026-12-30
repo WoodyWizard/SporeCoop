@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local review of Tribe Rivals
 role: host
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l7-claim
 commits: e216258e
 tests: tests/tribe_rivals_tests.cpp
@@ -50,3 +50,4 @@ Persisted Tribe Rivals conquest ownership and issued Chronicle NPC award identit
 ## History
 - 2026-12-29: Opened from the review of c4c41e0d with isolated controls.
 - 2026-12-30: Fixed in e216258e on fix/l7-claim; verified pre-fix FAIL -> post-fix PASS in `tests/tribe_rivals_tests.cpp` (ASan+UBSan) and Windows cross-build.
+- 2026-12-30: released in 0.8.16.

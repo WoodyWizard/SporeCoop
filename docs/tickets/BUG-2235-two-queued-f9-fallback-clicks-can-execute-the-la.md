@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local architecture review, December 29
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l4-input
 commits: c08b1c85
 tests: tests/ui_input_tests.cpp
@@ -56,3 +56,4 @@ rebuilding, resetting, or shutting down the dialog increments `dialog_gen` and r
 ## History
 - 2026-12-29: Opened in the architecture review of main at c4c41e0d.
 - 2026-12-30: Fixed in c08b1c85 on fix/l4-input; verified with tests/ui_input_tests.cpp (ASan+UBSan+LSan) and Windows cross-build.
+- 2026-12-30: released in 0.8.16.

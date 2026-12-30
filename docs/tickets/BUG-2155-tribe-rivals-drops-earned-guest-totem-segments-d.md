@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local review of Tribe Rivals
 role: host
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l7-claim
 commits: 61351d93
 tests: tests/tribe_rivals_tests.cpp
@@ -46,3 +46,4 @@ Preserved pending guest totem segments across temporary save/cinematic windows a
 ## History
 - 2026-12-29: Opened from the review of c4c41e0d with isolated controls.
 - 2026-12-30: Fixed in 61351d93 on fix/l7-claim; verified pre-fix FAIL -> post-fix PASS in `tests/tribe_rivals_tests.cpp` (ASan+UBSan) and Windows cross-build.
+- 2026-12-30: released in 0.8.16.

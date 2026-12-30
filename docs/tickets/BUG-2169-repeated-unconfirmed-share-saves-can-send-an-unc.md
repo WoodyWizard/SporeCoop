@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local review of the world sharing save loop
 role: host
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l4b-save
 commits: c2180c64
 tests: tests/store_tests.cpp (test_share_save_freshness_final_retry_bug2169)
@@ -43,3 +43,4 @@ switch: world.share_settle (existing BUG-0276 freshness switch governs the check
 ## History
 - 2026-12-29: Opened during the isolated review of c4c41e0d.
 - 2026-12-29: Fixed on `fix/l4b-save` (`c2180c64`) and verified with ASan+UBSan `store_tests` and Windows cross-build.
+- 2026-12-30: released in 0.8.16.

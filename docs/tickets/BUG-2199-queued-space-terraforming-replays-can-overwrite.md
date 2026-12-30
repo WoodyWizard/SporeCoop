@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local module review, December 29
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l5b-replay
 commits: 211a43a0
 tests: tests/space_tests.cpp (Space paced terraforming and entity-rename replay send-time resolution (BUG-2199))
@@ -48,3 +48,4 @@ switch: none (resolving current retained terraforming and rename values at paced
 ## History
 - 2026-12-29: Opened after reproducing stale paced world replay against main c4c41e0d.
 - 2026-12-30: Fixed on `fix/l5b-replay` (`211a43a0`) and verified with ASan+UBSan `space_tests` and Windows cross-build.
+- 2026-12-30: released in 0.8.16.

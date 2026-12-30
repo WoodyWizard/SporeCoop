@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: code review
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l5b-social
 commits: fb4fff5f
 tests: tests/social_tests.cpp (test_bug2202_species_snapshot_limit)
@@ -48,3 +48,4 @@ switch: social.guest_befriend (existing BUG-1561 switch governs synthetic allied
 ## History
 - 2026-12-29: Opened during the module review of main at c4c41e0d.
 - 2026-12-30: Fixed in `fb4fff5f` on `fix/l5b-social` and verified with ASan+UBSan `social_tests` and Windows cross-build.
+- 2026-12-30: released in 0.8.16.

@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local follow-up review and isolated native model
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l5a-map
 commits: b0f15d7d
 tests: tests/space_tests.cpp (Space kept restore whole-star batch partitioning (BUG-2132))
@@ -36,3 +36,4 @@ switch: space.keep_colonies (existing BUG-0195 switch governs kept-colony restor
 ## History
 - 2026-12-29: Opened from isolated checks at c4c41e0d. No live gameplay reproduction yet.
 - 2026-12-30: Fixed on `fix/l5a-map` (`b0f15d7d`) and verified with ASan+UBSan `space_tests`, `space_rivals_tests`, and Windows cross-build.
+- 2026-12-30: released in 0.8.16.

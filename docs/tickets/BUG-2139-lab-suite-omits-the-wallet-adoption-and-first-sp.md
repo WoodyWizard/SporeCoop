@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local follow-up review, December 29
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in: unreleased
+fixed_in: 0.8.16
 branch: fix/coop-815-integration
 commits: df6ee347 c1702818
 tests: tools/tests/gates_selftest.py
@@ -44,3 +44,4 @@ Registered `civ_own_money_adopt_editor` (`coop_civ_own_money.py --case adopt_edi
 ## History
 - 2026-12-29: Opened during the follow-up review of main at c4c41e0d.
 - 2026-12-30: Registered both cases in df6ee347 and added suite/impact checks in c1702818 on fix/coop-815-integration.
+- 2026-12-30: released in 0.8.16.

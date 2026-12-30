@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local module review, December 29
 role: guest
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l5b-replay
 commits: 0f991037
 tests: tests/space_tests.cpp (Space diplomacy causal snapshot vs delta replay ordering (BUG-2191))
@@ -47,3 +47,4 @@ switch: none (preserving causal receipt ordering between completed host snapshot
 ## History
 - 2026-12-29: Opened after reproducing both reversed transitions against main c4c41e0d.
 - 2026-12-30: Fixed on `fix/l5b-replay` (`0f991037`) and verified with ASan+UBSan `space_tests` and Windows cross-build.
+- 2026-12-30: released in 0.8.16.

@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: code review
 role: host
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l4-pose
 commits: 66a11e8d
 tests: tests/validate_tests.cpp (test_bug2213_pose_acceptance_order)
@@ -54,3 +54,4 @@ host-world observation.
 ## History
 - 2026-12-29: Opened during the module review of main at c4c41e0d.
 - 2026-12-30: Fixed in 66a11e8d on fix/l4-pose; verified under ASan+UBSan (`validate_tests`, `dna_tests`) and Windows cross-build.
+- 2026-12-30: released in 0.8.16.

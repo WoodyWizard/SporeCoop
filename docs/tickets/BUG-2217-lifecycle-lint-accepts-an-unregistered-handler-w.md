@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local lifecycle architecture review, December 29
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in: unreleased
+fixed_in: 0.8.16
 branch: fix/coop-815-integration
 commits: 0c802aa9
 tests: tools/ratchet_lint.py
@@ -45,3 +45,4 @@ Added sibling-namespace combined, cross-qualified, both-registered, and split-fi
 ## History
 - 2026-12-29: Opened during architecture review of main at c4c41e0d.
 - 2026-12-30: Fixed in 0c802aa9 on fix/coop-815-integration; verified with `tools/ratchet_lint.py --self-test`.
+- 2026-12-30: released in 0.8.16.

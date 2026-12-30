@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local systems review, December 29
 role: guest
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l5b-lobby
 commits: 49677cd7
 tests: tests/party_tests.cpp (test_bug2163_reclaim_cooldown_sync), tests/core_tests.cpp, tests/infra_crypto_equivalence_tests.cpp
@@ -55,3 +55,4 @@ switch: role.fix (existing BUG-0064 / BUG-1989 switch governs sorted lobby roles
 ## History
 - 2026-12-29: Opened during the systems review of main at c4c41e0d.
 - 2026-12-30: Fixed in `49677cd7` on `fix/l5b-lobby`; verified with ASan+UBSan unit tests and clean Windows cross-build.
+- 2026-12-30: released in 0.8.16.

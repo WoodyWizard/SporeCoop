@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: code review
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l5a-actor
 commits: 26defabe
 tests: tests/core_tests.cpp
@@ -56,3 +56,4 @@ switch: none (bounded stop-capacity invariant; matches mirror_fx BUG-1049)
 ## History
 - 2026-12-29: Opened during the module review of main at c4c41e0d.
 - 2026-12-30: Fixed in `26defabe` on `fix/l5a-actor` and verified with ASan+UBSan and TSan unit tests (`tests/core_tests.cpp`).
+- 2026-12-30: released in 0.8.16.

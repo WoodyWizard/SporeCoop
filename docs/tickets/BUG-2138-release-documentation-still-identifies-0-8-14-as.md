@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local follow-up review, December 29
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in: unreleased
+fixed_in: 0.8.16
 branch: fix/l3-setup
 commits: 3a1cf839
 tests: tools/ci_lint.py
@@ -45,3 +45,4 @@ to `tools/ci_lint.py` verifying that `README.md`'s active release markers match 
 ## History
 - 2026-12-29: Opened during the follow-up review of main at c4c41e0d.
 - 2026-12-30: Fixed in `3a1cf839` on `fix/l3-setup` with automated active-marker verification in `tools/ci_lint.py`.
+- 2026-12-30: released in 0.8.16.

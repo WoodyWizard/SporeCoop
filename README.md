@@ -30,7 +30,7 @@
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
-  <a href="#whats-new-in-0815">What's new</a> ·
+  <a href="#whats-new-in-0816">What's new</a> ·
   <a href="#two-ways-to-play-together-vs-rivals">Together vs Rivals</a> ·
   <a href="#every-stage-together-and-as-rivals">Every stage</a> ·
   <a href="#features-and-quality-of-life">Features</a> ·
@@ -74,16 +74,32 @@
 
 ---
 
-## What's new in 0.8.15
+## What's new in 0.8.16
 
 The **0.8 line** brings full **Rivals mode** across all five stages, **co-op Galactic Adventures** with a **Shared
 Adventure Editor**, independent per-player evolution, native Windows performance optimizations, and 5-language UI. The
-latest releases (**`v0.8.10` through `v0.8.15`**) eliminate unwanted global multiplayer pauses (`core.no_mp_pause`),
+latest releases (**`v0.8.10` through `v0.8.16`**) eliminate unwanted global multiplayer pauses (`core.no_mp_pause`),
 cut `coop.dll` binary size by **58.3%** (`29.98 MB -> 12.49 MB`), lower send latency by a full frame, disable the
-localhost devkit console by default for normal players, and resolve **560+ verified bugs** across retail-binary
-cross-audits and full multi-hour co-op playthroughs (`BUG-1983` - `BUG-2131`).
+localhost devkit console by default for normal players, and resolve **675+ verified bugs** across retail-binary
+cross-audits, full 1,270-test Wine lab sweeps, and multi-hour co-op playthroughs (`BUG-1983` - `BUG-2246`).
 
-### Latest highlights (`0.8.10` - `0.8.15`)
+### Latest highlights (`0.8.10` - `0.8.16`)
+- **🧱 Full-Codebase Hardening, 115 Verified Fixes & Architecture Cleanup (`0.8.16`):** resolved **115 verified
+  tickets (`BUG-2132` - `BUG-2246`)** across every stage, persistence, lifecycle, UI, installer/updater, and SporeKit
+  task scheduling, verified by a **1,270 / 1,270 live Wine `nightly` sweep** (0 crashes, 0 caught faults) plus full
+  ASan/UBSan/TSan and libFuzzer checks: fixed Space ship mirror `kDesignNotOwn` 50-second livelocks (`BUG-2245`),
+  Civ Together failed-build refunds after shared income (`BUG-2243`), Cell `RebuildLevel` `solo_refill` wipe
+  (`BUG-2244`), campaign-bound `species_line` persistence and hot-join/Tribe->Civ reloads (`BUG-2203`, `BUG-2204`),
+  Space colony/terraforming/Armada/Finale/diplomacy durability (`BUG-2132`, `BUG-2133`, `BUG-2141`, `BUG-2143`,
+  `BUG-2177`, `BUG-2182`, `BUG-2191`, `BUG-2199`, `BUG-2206`, `BUG-2241`), Galactic Adventures & Shared Editor
+  leader handoffs/invites/vehicles/act-deletion rebasing (`BUG-2149`, `BUG-2154`, `BUG-2158`, `BUG-2159`, `BUG-2162`,
+  `BUG-2167`, `BUG-2172`, `BUG-2178`), Tribe/Civ/Creature/Cell slot-incarnation isolation and Rivals race/adoption
+  fairness (`BUG-2140`, `BUG-2146` - `BUG-2152`, `BUG-2155`, `BUG-2160`, `BUG-2163`, `BUG-2164`, `BUG-2166`,
+  `BUG-2168`, `BUG-2173`, `BUG-2187`, `BUG-2193`, `BUG-2197`, `BUG-2198`, `BUG-2200`, `BUG-2208`, `BUG-2209`,
+  `BUG-2211`, `BUG-2233`, `BUG-2238`), F9 modal/click/typing/tooltip/borderless fixes (`BUG-2192`, `BUG-2234` -
+  `BUG-2236`, `BUG-2240`), owned outside-frame task budgets (`BUG-2219`, `BUG-2221`, `BUG-2225`), installer/updater
+  version & downgrade hardening (`BUG-2179`, `BUG-2180`, `BUG-2183`, `BUG-2184`), and broke 4 more module dependency
+  cycles while migrating all remaining raw `run_outside_frame` tasks. Wire-compatible with `0.8.6` - `0.8.15`.
 - **🛠️ Playthrough Hardening, Space & Civ Reliability & Full 5-Language Polish (`0.8.15`):** resolved the post-0.8.14
   reliability & architecture wave (`BUG-2120` - `BUG-2131`) plus 23 player-visible fixes from a 4-hour real co-op
   playthrough across every stage: correlated Space colony restore batches (`space 1.14`, backward-compatible with
@@ -344,7 +360,7 @@ SporeCoop runs Galactic Adventures (`SporebinEP1\SporeApp.exe`).
 | **EA app / Origin / Disc / GOG 2016** | ❌ | ❌ |
 
 GOG and Steam players play together seamlessly; every player should install the same SporeCoop release (`0.8.6` through
-`0.8.15` are wire-compatible). Older GOG 2016 and EA app/disc builds are detected safely (the game still launches
+`0.8.16` are wire-compatible). Older GOG 2016 and EA app/disc builds are detected safely (the game still launches
 normally, co-op stays off). Build hashes and full test matrix:
 [INSTALL.md, compatibility details](docs/INSTALL.md#compatibility-details).
 
@@ -385,7 +401,7 @@ normally, co-op stays off). Build hashes and full test matrix:
 **Example: two friends over the internet**
 
 ```text
-Alice (GOG) and Bob (Steam) install Tailscale and the same SporeCoop 0.8.15 version.
+Alice (GOG) and Bob (Steam) install Tailscale and the same SporeCoop 0.8.16 version.
 Alice: Co-op -> "Alice" -> Host a game -> picks "All rivals" (or "All together") -> Host -> loads her planet.
        The lobby shows: Friends connect to: 100.64.12.7:47810
 Bob:   Co-op -> "Bob" -> Join a game -> enters 100.64.12.7 -> Join.
@@ -417,7 +433,7 @@ Yes. Every player needs their own copy of Spore + Galactic Adventures (GOG or St
 <details>
 <summary><b>Why is my FPS low or capped at 30/60?</b></summary>
 
-Make sure every player is updated to the latest **`v0.8.15`** release (press **F9 -> Update**), which includes the
+Make sure every player is updated to the latest **`v0.8.16`** release (press **F9 -> Update**), which includes the
 native Windows Host & Guest CPU/FPS optimizations (`ReadRegionCache` + O(1) simulation caches) and 1-frame lower send
 latency. Then open **F9 -> Settings -> Display -> Frame rate cap** and pick a fixed limit such as **`60`**, **`120`**,
 or **`144 fps`** instead of **`Auto`** so SporeKit replaces Spore's coarse stock 16 ms frame limiter with a
@@ -479,7 +495,7 @@ per-connection SHA-256 challenge, and downloads updates exclusively from this re
 
 ## Status and roadmap
 
-**Current release: `v0.8.15`** ([latest release](https://github.com/WoodyWizard/SporeCoop/releases/latest)) - full
+**Current release: `v0.8.16`** ([latest release](https://github.com/WoodyWizard/SporeCoop/releases/latest)) - full
 2-4 player co-op **and** Rivals mode across Cell, Creature, Tribe, Civilization, Space, and Galactic Adventures (plus
 the Shared Adventure Editor), with 100% 5-language UI coverage (1,500+ strings), zero-pause multiplayer, Rivals
 Fog-of-War privacy, and native Windows performance optimizations.
@@ -489,7 +505,7 @@ Verified automatically on real game instances in a parallel Linux/Wine test lab:
   ASan/UBSan/TSan + wire-fuzzer unit tests) covering real UI clicks, editors, bad networks, and rejoins
 - **4-player full Cell-to-Galactic-Core bot campaigns** and **multi-hour AI-driven all-stage playtest marathons** for
   both **Together** and **Rivals** modes
-- **2,060+ resolved bug & feature tickets**, each tracked with repros and regression checks
+- **2,200+ resolved bug & feature tickets**, each tracked with repros and regression checks
   ([docs/tickets](docs/tickets/README.md))
 
 Known issues: [docs/known-issues.md](docs/known-issues.md) · Early stability methodology:

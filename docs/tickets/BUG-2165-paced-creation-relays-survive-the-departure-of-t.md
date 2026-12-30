@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local review of creation relay queues
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l5b-replay
 commits: dfe94aea
 tests: tests/species_tests.cpp (BUG-2165: paced creation relays pruned across destinations on owner departure)
@@ -36,3 +36,4 @@ switch: core.creations_leave (existing BUG-0076 leave-cleanup switch gates owner
 ## History
 - 2026-12-29: Opened during the isolated review of c4c41e0d.
 - 2026-12-30: Fixed on `fix/l5b-replay` (`dfe94aea`) and verified with ASan+UBSan `species_tests`, direct `creations.cpp` execution, and Windows cross-build.
+- 2026-12-30: released in 0.8.16.

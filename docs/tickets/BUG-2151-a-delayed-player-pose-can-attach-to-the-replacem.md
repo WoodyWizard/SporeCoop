@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Isolated session review, December 29
 role: guest
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l4-pose
 commits: d0a070e6
 tests: tests/net_tests.cpp (test_bug2151_delayed_pose_slot_reuse), tests/validate_tests.cpp (test_bug2151_downstream_generation_reset)
@@ -58,3 +58,4 @@ links and added downstream interpolation/clock reset per confirmed slot generati
 ## History
 - 2026-12-29: Opened during the isolated review of c4c41e0d.
 - 2026-12-30: Fixed in d0a070e6 on fix/l4-pose; verified under ASan+UBSan, TSan, unit-net, fuzz, and Windows cross-build.
+- 2026-12-30: released in 0.8.16.

@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Live lab run 20261229-193111 (civ_own_money_adopt_editor)
 role: guest
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/coop-815-integration
 commits: 29df65b7
 tests: tests/civ_tests.cpp, civ_own_money_adopt_editor, own_editor_civdrop
@@ -39,3 +39,4 @@ Extracted `civlogic::OwnEditorReturnGuard` into `mods/coop/civ_logic.h` and wire
 ## History
 - 2026-12-29: opened from live lab run `20261229-193111` (BUG-2139 verification).
 - 2026-12-29: fixed in `29df65b7` via `civlogic::OwnEditorReturnGuard` and verified live in `out/lab/20261229-200729`.
+- 2026-12-30: released in 0.8.16.

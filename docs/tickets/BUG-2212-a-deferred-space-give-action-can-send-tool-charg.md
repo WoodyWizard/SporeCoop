@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local module review, December 29
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l4-input
 commits: 3e789efe
 tests: tests/space_tests.cpp
@@ -69,3 +69,4 @@ same display name on Host or Guest.
 ## History
 - 2026-12-29: Opened after reproducing a stale Give callback against main c4c41e0d.
 - 2026-12-30: Fixed in 3e789efe on fix/l4-input; verified with tests/space_tests.cpp (ASan+UBSan+LSan) and Windows cross-build.
+- 2026-12-30: released in 0.8.16.

@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local follow-up review and isolated regression checks
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l4-bal
 commits: 380e4931
 tests: tests/cell_tests.cpp
@@ -38,3 +38,4 @@ switch: none (lifetime invariant fix aligning meal sequence and host ack waterma
 ## History
 - 2026-12-29: Opened from isolated checks at c4c41e0d. No live game or transport run.
 - 2026-12-30: Fixed in 380e4931 on fix/l4-bal; verified FAIL -> PASS with `tests/cell_tests.cpp` (ASan+UBSan) and Windows cross-build.
+- 2026-12-30: released in 0.8.16.

@@ -3,7 +3,7 @@ id: BUG-2245
 title: Space ship mirror creation livelocks for 50+ seconds on kDesignNotOwn retry cooldown
 status: fixed
 kind: bug
-stage: Space, Civ
+stage: Civ, Space
 reported: 2026-12-30
 source: Full nightly live lab sweep (20261230-050716 space_shots, 20261230-121401 space_save_strip/content_space)
 role: both
@@ -40,3 +40,4 @@ Two guards interacted destructively in `mods/coop/creations.cpp`:
 ## History
 - 2026-12-30: Discovered during full 1,270-test nightly sweep (`space_shots`, `space_save_strip`, `content_space`).
 - 2026-12-30: Fixed in `2a564b6b` and verified live in `out/lab/20261230-151838`.
+- 2026-12-30: released in 0.8.16.

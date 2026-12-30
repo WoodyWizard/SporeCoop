@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: World and session review, December 29
 role: host
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l4b-save
 commits: fd0d3305
 tests: tests/net_tests.cpp (test_bug2161_world_drain_prefix_boundary)
@@ -45,3 +45,4 @@ switch: none (transport-layer reliable prefix tracking invariant for world trans
 ## History
 - 2026-12-29: Opened during the isolated review of c4c41e0d.
 - 2026-12-29: Fixed on `fix/l4b-save` (`fd0d3305`) and verified with `unit-net`, ASan+UBSan, TSan, and Windows cross-build.
+- 2026-12-30: released in 0.8.16.

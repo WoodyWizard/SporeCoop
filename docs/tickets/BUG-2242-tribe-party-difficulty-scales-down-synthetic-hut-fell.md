@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Live lab run 20261229-233037 (tribe_away_conquest)
 role: host
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/coop-815-integration
 commits: 3d87188b
 tests: tests/tribe_tests.cpp, tribe_away_conquest
@@ -40,3 +40,4 @@ When a guest conquers an NPC village in Tribe Together while the host is away (m
 ## History
 - 2026-12-29: opened from live lab run `20261229-233037` (`tribe_away_conquest`).
 - 2026-12-29: fixed `h_HutTD` bypass in `3d87188b` and verified live in `out/lab/20261229-235606`.
+- 2026-12-30: released in 0.8.16.

@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Live lab runs 20261229-220013 (vote_caption) and 20261229-220932 (chat_caption)
 role: host,guest
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/coop-815-integration
 commits: 27dab511
 tests: tests/core_tests.cpp, tests/ui_input_tests.cpp, vote_caption, chat_caption, chat_pause
@@ -40,3 +40,4 @@ Observed via live memory inspection of `cWindowManager +0x82C` during `CRG_Claim
 ## History
 - 2026-12-29: opened from live lab runs `20261229-220013` and `20261229-220932`.
 - 2026-12-29: fixed in `27dab511` and verified live in `out/lab/20261229-224514`.
+- 2026-12-30: released in 0.8.16.

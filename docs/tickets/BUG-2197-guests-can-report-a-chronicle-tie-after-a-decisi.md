@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local campaign review, review/main-c4c41e0d
 role: guest
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l6-race
 commits: 66090de6
 tests: tests/rivals_tests.cpp (test_bug2197_chronicle_tiebreak_replication), tests/rivals_equivalence_tests.cpp (test_shared_chronicle_eviction_and_slot_reuse), tests/wire_golden_tests.cpp (test_wire_rivals)
@@ -45,3 +45,4 @@ switch: rivals.core (existing master Rivals switch governs Rivals snapshots and 
 ## History
 - 2026-12-29: Opened during the campaign review of main at c4c41e0d.
 - 2026-12-30: Fixed in `66090de6` on `fix/l6-race`; verified pre-fix FAIL (12 failed) -> post-fix PASS in `tests/rivals_tests.cpp`, `tests/rivals_equivalence_tests.cpp`, `tests/wire_golden_tests.cpp`, and Windows cross-build.
+- 2026-12-30: released in 0.8.16.

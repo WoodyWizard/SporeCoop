@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local architecture review, December 29
 role: host
 versions: 0.8.15 (c4c41e0d)
-fixed_in: unreleased
+fixed_in: 0.8.16
 branch: fix/l3-read
 commits: 963460de
 tests: tests/store_tests.cpp
@@ -57,3 +57,4 @@ and the file is confirmed absent.
 ## History
 - 2026-12-29: Opened during the architecture review of c4c41e0d.
 - 2026-12-30: Fixed in 963460de on fix/l3-read; verified FAIL -> PASS with `tests/store_tests.cpp` (ASan+UBSan) and Windows cross-build.
+- 2026-12-30: released in 0.8.16.

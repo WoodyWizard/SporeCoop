@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Isolated lab runner audit
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in: unreleased
+fixed_in: 0.8.16
 branch: fix/coop-815-integration
 commits: f34023af
 tests: tools/tests/lab_selftest.py
@@ -33,3 +33,4 @@ Updated `tools/lab.py` `cmd_run()` to catch and record uncaught worker and exclu
 ## History
 - 2026-12-29: Opened during the isolated review of c4c41e0d.
 - 2026-12-30: Fixed in f34023af on fix/coop-815-integration; verified with `make unit-lab unit-verdict`.
+- 2026-12-30: released in 0.8.16.

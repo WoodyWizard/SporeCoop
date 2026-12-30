@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local follow-up review, December 29
 role: host
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l4b-save
 commits: 1ee16133
 tests: tests/store_tests.cpp (test_autosave_confirmed_completion_bug2144)
@@ -50,3 +50,4 @@ switch: none (confirmation-correlation invariant; keeps existing `world.autosave
 ## History
 - 2026-12-29: Opened during the follow-up review of main at c4c41e0d.
 - 2026-12-29: Fixed on `fix/l4b-save` (`1ee16133`) and verified with ASan+UBSan `store_tests` and Windows cross-build.
+- 2026-12-30: released in 0.8.16.

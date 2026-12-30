@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local architecture review, December 29
 role: host
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l4-bind
 commits: 9dbac0f5
 tests: tests/own_progress_tests.cpp
@@ -64,3 +64,4 @@ revive debt charges recorded while `store::world()` is unresolved.
 ## History
 - 2026-12-29: Opened during the architecture review of c4c41e0d.
 - 2026-12-30: Fixed in 9dbac0f5 on fix/l4-bind; verified pre-fix FAIL -> post-fix PASS in `tests/own_progress_tests.cpp` (ASan+UBSan) and Windows cross-build.
+- 2026-12-30: released in 0.8.16.

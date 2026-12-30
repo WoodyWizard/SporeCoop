@@ -34,3 +34,4 @@ Updated `game::test_hang_apply()` in `mods/coop/game.cpp` to check `creature_lis
 ## History
 - 2026-12-30: Discovered during full 1,270-test nightly sweep (`tribe_member_hang`, `tribe_air_release`).
 - 2026-12-30: Fixed in `04279ace` and verified live in `out/lab/20261230-151838`.
+- 2026-12-30: released in 0.8.16.

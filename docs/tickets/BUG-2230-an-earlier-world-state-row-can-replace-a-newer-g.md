@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local architecture review, December 29
 role: guest
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l5a-state
 commits: dd310bfc
 tests: tests/net_tests.cpp (test_bug2230_wsync_row_ordering_and_rebind), tests/validate_tests.cpp (test_bug2230_wsync_freshness_units), tests/wire_tests.cpp (test_wsync_wire), tests/wire_golden_tests.cpp (test_wsync_golden)
@@ -56,3 +56,4 @@ switch: none (unconditional per-world, per-row freshness invariant with backward
 ## History
 - 2026-12-29: Opened during the architecture review of main at c4c41e0d.
 - 2026-12-30: Fixed in `dd310bfc` on `fix/l5a-state` and verified with ASan+UBSan `net_tests`, `validate_tests`, `wire_tests`, `wire_golden_tests`, and Windows cross-build.
+- 2026-12-30: released in 0.8.16.

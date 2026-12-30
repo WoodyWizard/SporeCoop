@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local module review, December 29
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l4-bound
 commits: 00b20169
 tests: tests/display_fov_tests.cpp, tests/win_tests.cpp
@@ -52,3 +52,4 @@ Restore, if `SetWindowPlacement` fails, fallback restores `saved_style`, `saved_
 ## History
 - 2026-12-29: Opened during the module review of main at c4c41e0d.
 - 2026-12-30: Fixed in 00b20169 on fix/l4-bound; verified with tests/display_fov_tests.cpp (ASan+UBSan+LSan), tests/win_tests.cpp cross-compile (`make test-win`), full Windows cross-build, and repo linters.
+- 2026-12-30: released in 0.8.16.

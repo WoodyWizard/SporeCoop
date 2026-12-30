@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: code review
 role: host
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l5b-social
 commits: fa0c4d00
 tests: tests/social_tests.cpp (test_bug2188_owed_goal_reporter_exemption)
@@ -50,3 +50,4 @@ switch: core.away_goal (existing BUG-0205 switch; participant-identity binding o
 ## History
 - 2026-12-29: Opened during the module review of main at c4c41e0d.
 - 2026-12-30: Fixed in `fa0c4d00` on `fix/l5b-social` and verified with ASan+UBSan `social_tests` and Windows cross-build.
+- 2026-12-30: released in 0.8.16.

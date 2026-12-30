@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local follow-up review, December 29
 role: host
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l5b-adopt
 commits: b6f1ea77
 tests: tests/store_tests.cpp
@@ -73,3 +73,4 @@ Separated `coop.store adopt` into four explicit stages across `mods/coop/store.h
 - 2026-12-29: Opened during the follow-up review of main at c4c41e0d.
 - 2026-12-30: Fixed in b6f1ea77 on fix/l5b-adopt; verified pre-fix FAIL -> post-fix PASS in
   `tests/store_tests.cpp` (ASan+UBSan) and Windows cross-build.
+- 2026-12-30: released in 0.8.16.

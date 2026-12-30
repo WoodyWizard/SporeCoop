@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local gameplay review, December 29
 role: host
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l5b-lobby
 commits: e424155e
 tests: tests/adventure_tests.cpp (test_bug2172_multi_source_adventure_invites), tests/ui_input_tests.cpp
@@ -58,3 +58,4 @@ switch: adventure.quick_join (existing BUG-1607 / BUG-1789 switch gates Quick Pl
 ## History
 - 2026-12-29: Opened from the local review of c4c41e0d. No live game test yet.
 - 2026-12-30: Fixed in `e424155e` on `fix/l5b-lobby`; verified with ASan+UBSan unit tests and clean Windows cross-build.
+- 2026-12-30: released in 0.8.16.

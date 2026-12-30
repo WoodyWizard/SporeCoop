@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Post-release code review and isolated wallet model
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l5b-buy
 commits: 3bb2aa5c
 tests: tests/civ_tests.cpp (test_bug2146_civ_newcomer_funding), tests/store_tests.cpp
@@ -43,3 +43,4 @@ switch: civ.own_money (existing Civ per-player wallet mode; settled donor contri
 ## History
 - 2026-12-29: Opened after the isolated check at c4c41e0d.
 - 2026-12-30: Fixed in `3bb2aa5c` on `fix/l5b-buy` and verified under ASan+UBSan `civ_tests` (compiling production `civ_wallet.cpp`), `store_tests`, and Windows `-Werror` cross-build.
+- 2026-12-30: released in 0.8.16.

@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local gameplay review, December 29
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l4b-run
 commits: 61fd998d
 tests: tests/adventure_tests.cpp
@@ -51,3 +51,4 @@ switch: none (per-run, per-act, per-goal distinct-object uniqueness invariant ac
 ## History
 - 2026-12-29: Opened from the local review of c4c41e0d. No live game test yet.
 - 2026-12-30: Fixed in 61fd998d on fix/l4b-run; verified with ASan+UBSan unit tests, production adventure.cpp probe, Windows cross-build, and repo lints.
+- 2026-12-30: released in 0.8.16.

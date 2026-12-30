@@ -8,7 +8,7 @@ reported: 2026-12-30
 source: Full nightly live lab sweep (20261230-121401 civ_build_refund)
 role: host
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/coop-815-integration
 commits: e7e80147
 tests: tests/civ_tests.cpp, civ_build_refund
@@ -38,3 +38,4 @@ In Civilization Together mode, when a guest's building purchase fails on the hos
 ## History
 - 2026-12-30: Discovered and root-caused during full 1,270-test nightly sweep (`20261230-121401/civ_build_refund`).
 - 2026-12-30: Fixed via `civlogic::SharedSpendPool` in `mods/coop/civ_logic.h` and `mods/coop/civ.cpp`.
+- 2026-12-30: released in 0.8.16.

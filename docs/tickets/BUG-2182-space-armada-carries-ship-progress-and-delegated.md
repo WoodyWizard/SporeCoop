@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local module review, December 29
 role: host
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l4b-raid
 commits: c65249d4
 tests: tests/space_tests.cpp
@@ -72,3 +72,4 @@ switch: none (unconditional terminal contract wave-state reset invariant)
 ## History
 - 2026-12-29: Opened after reproducing stale host wave state against main c4c41e0d.
 - 2026-12-30: Fixed in c65249d4 on fix/l4b-raid; verified with tests/space_tests.cpp (ASan+UBSan+LSan) and Windows cross-build.
+- 2026-12-30: released in 0.8.16.

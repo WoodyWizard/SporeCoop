@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local architecture review, December 29
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in: unreleased
+fixed_in: 0.8.16
 branch: fix/l3-wire
 commits: 02a8454b
 tests: tests/validate_tests.cpp, tests/net_tests.cpp, tools/msg_manifest.py
@@ -64,3 +64,4 @@ revised `test_compat` in `tests/validate_tests.cpp`, and added end-to-end join t
 ## History
 - 2026-12-29: Opened during the architecture review of main at c4c41e0d.
 - 2026-12-30: Fixed in 02a8454b on fix/l3-wire; verified with stage-matrix check, `validate_tests`, and `net_tests`.
+- 2026-12-30: released in 0.8.16.

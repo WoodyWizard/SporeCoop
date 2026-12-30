@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local systems review, December 29
 role: guest
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l5a-state
 commits: 23dfd9f0
 tests: tests/validate_tests.cpp (test_bug2157_vote_next_stage_cross_locale), tests/net_tests.cpp (test_bug2157_vote_next_stage_transport), tests/wire_tests.cpp (test_vote_wire), tests/wire_golden_tests.cpp (test_vote_golden)
@@ -56,3 +56,4 @@ switch: core.vote_reset (existing BUG-1960 switch governs ready reset on mode ch
 ## History
 - 2026-12-29: Opened during the systems review of main at c4c41e0d.
 - 2026-12-30: Fixed in `23dfd9f0` on `fix/l5a-state` and verified with 5x5 cross-locale ASan+UBSan `validate_tests`, `net_tests`, `wire_tests`, `wire_golden_tests`, and Windows cross-build.
+- 2026-12-30: released in 0.8.16.

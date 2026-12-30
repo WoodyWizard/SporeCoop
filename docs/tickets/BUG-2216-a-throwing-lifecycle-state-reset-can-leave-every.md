@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local lifecycle architecture review, December 29
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in: unreleased
+fixed_in: 0.8.16
 branch: fix/l3-life
 commits: dc8470c5
 tests: tests/core_tests.cpp
@@ -55,3 +55,4 @@ teardown or broken accounting callback can never silently report clean.
 ## History
 - 2026-12-29: Opened during architecture review of main at c4c41e0d.
 - 2026-12-30: Fixed in dc8470c5 on fix/l3-life; verified with ASan+UBSan, TSan, Windows cross-build, and ratchet_lint.
+- 2026-12-30: released in 0.8.16.

@@ -8,7 +8,7 @@ reported: 2026-12-29
 source: Local follow-up review and isolated native model
 role: both
 versions: 0.8.15 (c4c41e0d)
-fixed_in: 0.8.15
+fixed_in: 0.8.16
 branch: fix/l5a-map
 commits: cfb45c45
 tests: tests/space_tests.cpp (BUG-2141 partial pickup delta vs legacy mode)
@@ -36,3 +36,4 @@ switch: space.colony_spice_delta (existing BUG-1682 switch governs delta vs lega
 ## History
 - 2026-12-29: Opened from isolated checks at c4c41e0d. No live gameplay reproduction yet.
 - 2026-12-30: Fixed on `fix/l5a-map` (`cfb45c45`) and verified with ASan+UBSan `space_tests`, `space_rivals_tests`, direct `space_planets.cpp` execution, and Windows cross-build.
+- 2026-12-30: released in 0.8.16.
