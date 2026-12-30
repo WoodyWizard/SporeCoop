@@ -193,10 +193,8 @@ void pump_main_tasks()
         Task task;
         {
             std::lock_guard<std::mutex> lk(g_task_mu);
-            if (g_tasks.empty() || (g_tasks.front().frame_only && !in_frame()))
+            if (!pop_next_main_task(g_tasks, in_frame(), task))
                 return;
-            task = std::move(g_tasks.front());
-            g_tasks.pop_front();
         }
         if (task.fn)
             task.fn();

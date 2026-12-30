@@ -89,4 +89,21 @@ inline Task make_owned_task(SkTaskFn fn, SkTaskDestroyFn destroy, void* user)
                 (const void*)fn, (const void*)destroy, destroy, user);
 }
 
+// BUG-2225: pop the first eligible main-thread task. When allow_frame_only is true (in_frame(),
+// i.e. Present), every task is eligible in FIFO order. When false (loop frame mode or WndProc
+// WM_SK_PUMP), ordinary tasks advance in FIFO order past waiting frame_only test tasks without
+// granting frame privileges outside Present.
+template <class Queue, class TaskOut>
+bool pop_next_main_task(Queue& q, bool allow_frame_only, TaskOut& out)
+{
+    for (auto it = q.begin(); it != q.end(); ++it) {
+        if (!it->frame_only || allow_frame_only) {
+            out = std::move(*it);
+            q.erase(it);
+            return true;
+        }
+    }
+    return false;
+}
+
 } // namespace sk

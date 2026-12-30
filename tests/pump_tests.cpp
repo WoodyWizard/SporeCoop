@@ -374,11 +374,84 @@ static void test_bug2221_owned_outside_tasks()
     OwnedHarness::active = nullptr;
 }
 
+// BUG-2225: a frame_only test task at the front of g_tasks must not block unrelated ordinary
+// main-thread tasks in loop frame mode or WndProc (where in_frame() is false), while still
+// keeping frame_only tasks waiting in FIFO order until Present returns (in_frame() is true).
+static void test_bug2225_main_queue_frame_only()
+{
+    printf("BUG-2225: frame_only head does not stall ordinary main-thread tasks\n");
+    auto pump_main = [](std::deque<sk::Task>& q, bool in_present) {
+        for (int guard = 0; guard < 256; guard++) {
+            sk::Task task;
+            if (!sk::pop_next_main_task(q, in_present, task))
+                return;
+            if (task.fn)
+                task.fn();
+        }
+    };
+
+    // Control 1: Present mode (in_frame() == true) runs both frame_only and ordinary in exact FIFO order.
+    {
+        std::deque<sk::Task> q;
+        std::vector<int> order;
+        q.emplace_back([&] { order.push_back(1); }, nullptr, true);
+        q.emplace_back([&] { order.push_back(2); }, nullptr, false);
+        q.emplace_back([&] { order.push_back(3); }, nullptr, true);
+        q.emplace_back([&] { order.push_back(4); }, nullptr, false);
+        pump_main(q, true);
+        CHECK(q.empty());
+        CHECK(order == (std::vector<int>{1, 2, 3, 4}));
+    }
+
+    // Control 2: loop mode (in_frame() == false) without any frame_only head runs ordinary tasks immediately.
+    {
+        std::deque<sk::Task> q;
+        int regular = 0;
+        q.emplace_back([&] { regular++; }, nullptr, false);
+        for (int f = 0; f < 60; f++)
+            pump_main(q, false);
+        CHECK(regular == 1 && q.empty());
+    }
+
+    // Bug case: frame_only tasks at head across 60 loop frames + WndProc WM_SK_PUMP; ordinary tasks
+    // must advance in FIFO order, frame_only tasks must NOT run in loop mode or WndProc, and once
+    // Present returns (in_frame() == true), frame_only tasks run once in FIFO order.
+    {
+        std::deque<sk::Task> q;
+        std::vector<int> regular_order;
+        std::vector<int> frame_order;
+        q.emplace_back([&] { frame_order.push_back(10); }, nullptr, true);
+        q.emplace_back([&] { regular_order.push_back(1); }, nullptr, false);
+        q.emplace_back([&] { frame_order.push_back(20); }, nullptr, true);
+        q.emplace_back([&] { regular_order.push_back(2); }, nullptr, false);
+
+        for (int f = 0; f < 60; f++)
+            pump_main(q, false); // game-loop frame mode (in_frame() == false)
+        CHECK(regular_order == (std::vector<int>{1, 2}));
+        CHECK(frame_order.empty());
+        CHECK(q.size() == 2);
+
+        // Simulated WndProc WM_SK_PUMP (in_frame() == false): new ordinary task still advances,
+        // frame_only tasks still never gain frame privileges in WndProc.
+        q.emplace_back([&] { regular_order.push_back(3); }, nullptr, false);
+        pump_main(q, false);
+        CHECK(regular_order == (std::vector<int>{1, 2, 3}));
+        CHECK(frame_order.empty());
+        CHECK(q.size() == 2);
+
+        // Present returns (in_frame() == true): queued frame_only tasks drain once in FIFO order.
+        pump_main(q, true);
+        CHECK(frame_order == (std::vector<int>{10, 20}));
+        CHECK(q.empty());
+    }
+}
+
 } // namespace
 
 int main()
 {
     test_bug2221_owned_outside_tasks();
+    test_bug2225_main_queue_frame_only();
     printf("pump_tests: %s (%d failure(s))\n", g_fail ? "FAIL" : "PASS", g_fail);
     return g_fail ? 1 : 0;
 }
