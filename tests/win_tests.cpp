@@ -2264,6 +2264,126 @@ static void test_atom_unverified_default()
     CHECK(inst::do_install(g2, o2, box2, msg) == inst::Result::Ok && all_of_version(g2, "0.9.0-rc1"));
 }
 
+// BUG-2179: explicit /version resolves against all local pack candidates with header verification before online lookup
+static void test_offline_version_pack_selection()
+{
+    printf("setup: offline /version matches local pack even when a newer pack is present (BUG-2179)\n");
+    if (g_gh_port == 0 && !gh_start()) {
+        printf("  FAIL no local server\n");
+        g_fail++;
+        return;
+    }
+    auto reset_offline_gh = [&]() {
+        gh_release("0.8.15", "0.8.15");
+        std::lock_guard<std::mutex> l(g_gh_mu);
+        g_gh.api_status = 403;
+        g_gh.web_status = 503;
+        g_gh.atom_status = 503;
+    };
+
+    // 1. Both creation orders of {0.8.13, 0.8.15}: explicit 0.8.13 installs offline with 0 HTTP requests;
+    //    omitted version still picks newest (0.8.15) offline with 0 HTTP requests
+    for (int order = 0; order < 2; order++) {
+        std::wstring dir = fresh_dir(order == 0 ? L"bug2179_a" : L"bug2179_b");
+        if (order == 0) {
+            put_bytes(dir + L"\\SporeCoop-0.8.13.pack", upd::write_pack(make_pack("0.8.13")));
+            put_bytes(dir + L"\\SporeCoop-0.8.15.pack", upd::write_pack(make_pack("0.8.15")));
+        } else {
+            put_bytes(dir + L"\\SporeCoop-0.8.15.pack", upd::write_pack(make_pack("0.8.15")));
+            put_bytes(dir + L"\\SporeCoop-0.8.13.pack", upd::write_pack(make_pack("0.8.13")));
+        }
+        reset_offline_gh();
+        std::wstring g = fake_game(order == 0 ? L"bug2179_g0" : L"bug2179_g1");
+        inst::Options o;
+        o.pack_dir = dir;
+        o.api = gh_api();
+        o.version = "0.8.13";
+        CHECK(inst::local_pack(o) == dir + L"\\SporeCoop-0.8.13.pack");
+        upd::ReleaseBox box;
+        std::string msg;
+        CHECK(inst::do_install(g, o, box, msg) == inst::Result::Ok && all_of_version(g, "0.8.13"));
+        CHECK(g_gh.api_hits == 0 && g_gh.list_hits == 0 && g_gh.atom_hits == 0 && g_gh.web_hits == 0);
+
+        // Control: omitted /version selects newest local pack (0.8.15) offline
+        o.version.clear();
+        CHECK(inst::local_pack(o) == dir + L"\\SporeCoop-0.8.15.pack");
+        CHECK(inst::do_install(g, o, box, msg) == inst::Result::Ok && all_of_version(g, "0.8.15"));
+        CHECK(g_gh.api_hits == 0 && g_gh.list_hits == 0 && g_gh.atom_hits == 0 && g_gh.web_hits == 0);
+
+        // Downgrade check preserved offline when requesting 0.8.13 over installed 0.8.15
+        o.version = "0.8.13";
+        std::string older, have;
+        CHECK(inst::do_install(g, o, box, msg, {}, &older, &have) == inst::Result::Older && older == "0.8.13" &&
+              have == "0.8.15");
+        CHECK(all_of_version(g, "0.8.15"));
+        CHECK(g_gh.api_hits == 0 && g_gh.list_hits == 0 && g_gh.atom_hits == 0 && g_gh.web_hits == 0);
+        o.downgrade = true;
+        CHECK(inst::do_install(g, o, box, msg) == inst::Result::Ok && all_of_version(g, "0.8.13"));
+        CHECK(g_gh.api_hits == 0 && g_gh.list_hits == 0 && g_gh.atom_hits == 0 && g_gh.web_hits == 0);
+    }
+
+    // 2. Explicit /pack priority preserved even when /version and newer packs exist
+    {
+        std::wstring dir = fresh_dir(L"bug2179_packprio");
+        put_bytes(dir + L"\\SporeCoop-0.8.13.pack", upd::write_pack(make_pack("0.8.13")));
+        put_bytes(dir + L"\\SporeCoop-0.8.15.pack", upd::write_pack(make_pack("0.8.15")));
+        std::wstring g = fake_game(L"bug2179_gp");
+        inst::Options o;
+        o.pack_dir = dir;
+        o.pack = dir + L"\\SporeCoop-0.8.13.pack";
+        o.version = "0.8.15";
+        o.api = "http://127.0.0.1:9/";
+        upd::ReleaseBox box;
+        std::string msg;
+        CHECK(inst::do_install(g, o, box, msg) == inst::Result::Ok && all_of_version(g, "0.8.13"));
+    }
+
+    // 3. Mismatched header, corrupt file, or missing target cannot silently substitute 0.8.15
+    for (int mode = 0; mode < 3; mode++) {
+        std::wstring dir = fresh_dir(mode == 0 ? L"bug2179_mismatch" : mode == 1 ? L"bug2179_corrupt" : L"bug2179_missing");
+        put_bytes(dir + L"\\SporeCoop-0.8.15.pack", upd::write_pack(make_pack("0.8.15")));
+        if (mode == 0)
+            put_bytes(dir + L"\\SporeCoop-0.8.13.pack", upd::write_pack(make_pack("0.8.15"))); // mismatched header!
+        else if (mode == 1)
+            put(dir + L"\\SporeCoop-0.8.13.pack", "NOT_A_VALID_SCUP_PACK"); // corrupt header!
+        std::wstring g = fake_game(mode == 0 ? L"bug2179_gm" : mode == 1 ? L"bug2179_gc" : L"bug2179_gn");
+        inst::Options o;
+        o.pack_dir = dir;
+        o.version = "0.8.13";
+        o.api = "http://127.0.0.1:9/"; // offline
+        CHECK(inst::local_pack(o).empty());
+        upd::ReleaseBox box;
+        std::string msg;
+        CHECK(inst::do_install(g, o, box, msg) == inst::Result::Failed);
+        CHECK(upd::installed_version(g).empty());
+    }
+
+    // 4. Real SporeCoopSetup.exe /S /version:0.8.13 offline beside both 0.8.13 and 0.8.15 packs
+    if (exists(setup_exe())) {
+        std::wstring dir = fresh_dir(L"bug2179_cli");
+        std::wstring setup_copy = dir + L"\\SporeCoopSetup.exe";
+        CHECK(CopyFileW(setup_exe().c_str(), setup_copy.c_str(), FALSE));
+        put_bytes(dir + L"\\SporeCoop-0.8.15.pack", upd::write_pack(make_pack("0.8.15")));
+        put_bytes(dir + L"\\SporeCoop-0.8.13.pack", upd::write_pack(make_pack("0.8.13")));
+        std::wstring g = fake_game(L"bug2179_cli_g");
+        std::wstring log = dir + L"\\setup.log";
+        std::wstring cmd = L"\"" + setup_copy + L"\" /S \"/dir:" + g +
+                           L"\" /version:0.8.13 /api:http://127.0.0.1:9/ \"/log:" + log + L"\"";
+        STARTUPINFOW si{sizeof si};
+        PROCESS_INFORMATION pi{};
+        DWORD code = 99;
+        if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+            if (WaitForSingleObject(pi.hProcess, 30000) != WAIT_OBJECT_0)
+                TerminateProcess(pi.hProcess, 1);
+            GetExitCodeProcess(pi.hProcess, &code);
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+        }
+        printf("  setup /S /version:0.8.13 offline with 0.8.15 present: exit %lu, %s", code, get(log).c_str());
+        CHECK(code == 0 && all_of_version(g, "0.8.13"));
+    }
+}
+
 // ---------------- BUG-0851: the uninstaller ----------------
 
 // a fake game with SporeCoop 0.9.0 installed by do_install, the release's symbol file names and a
@@ -2740,6 +2860,7 @@ int main(int argc, char** argv)
     test_setup_retry();
     test_version_picker();
     test_atom_unverified_default();
+    test_offline_version_pack_selection();
     test_loader_cyrillic_spaces_and_security();
     test_native_win_stack_and_unicode_paths();
     rmtree(g_tmp);

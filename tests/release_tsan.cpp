@@ -118,6 +118,30 @@ int main(int argc, char** argv)
         printf("BUG-2184 atom/default: %s\n", b2184 ? "ok" : "FAILED");
         ok &= b2184;
     }
+    // BUG-2179: deterministic local pack matching regardless of enumeration order
+    {
+        bool b2179 = true;
+        std::vector<std::string> fwd = {"SporeCoop-0.8.13.pack", "SporeCoop-0.8.15.pack"};
+        std::vector<std::string> rev = {"SporeCoop-0.8.15.pack", "SporeCoop-0.8.13.pack"};
+        auto mf = upd::match_pack_names(fwd, "0.8.13");
+        auto mr = upd::match_pack_names(rev, "v0.8.13");
+        b2179 &= mf.size() == 1 && mf[0] == "SporeCoop-0.8.13.pack";
+        b2179 &= mr.size() == 1 && mr[0] == "SporeCoop-0.8.13.pack";
+        b2179 &= upd::match_pack_names(rev, "0.8.14").empty();
+        // Exact filename match beats canonical-numeric alias in either input order
+        std::vector<std::string> dup_a = {"SporeCoop-0.8.13.0.pack", "SporeCoop-0.8.13.pack"};
+        std::vector<std::string> dup_b = {"SporeCoop-0.8.13.pack", "SporeCoop-0.8.13.0.pack"};
+        auto da = upd::match_pack_names(dup_a, "0.8.13");
+        auto db = upd::match_pack_names(dup_b, "0.8.13");
+        b2179 &= da.size() == 2 && da[0] == "SporeCoop-0.8.13.pack" && da == db;
+        // Prerelease does not match final release
+        b2179 &= upd::version_matches("0.9.0-rc1", "v0.9.0-RC1");
+        b2179 &= !upd::version_matches("0.9.0-rc1", "0.9.0") && !upd::version_matches("0.9.0", "0.9.0-rc1");
+        auto sorted = upd::sort_pack_names_desc({"SporeCoop-0.8.13.pack", "SporeCoop-0.8.15.pack", "SporeCoop-0.8.14.pack"});
+        b2179 &= sorted.size() == 3 && sorted[0] == "SporeCoop-0.8.15.pack" && sorted[2] == "SporeCoop-0.8.13.pack";
+        printf("BUG-2179 pack matching: %s\n", b2179 ? "ok" : "FAILED");
+        ok &= b2179;
+    }
     printf("%s (read %zu chars)\n", ok ? "ALL OK" : "FAILED", seen);
     return ok ? 0 : 1;
 }

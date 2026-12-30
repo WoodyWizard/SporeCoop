@@ -105,6 +105,12 @@ bool release_from_redirect(const std::string& web_latest, const std::string& loc
 // first name in the listing (tests).
 std::string pack_version_of(const std::string& name);
 std::string pick_pack(const std::vector<std::string>& names);
+// BUG-2179: version equality matching find_release rules (leading 'v' ignored, exact or canonical numeric)
+bool version_matches(const std::string& candidate, const std::string& want);
+// BUG-2179: all SporeCoop-*.pack names matching `want` in deterministic order (exact match first)
+std::vector<std::string> match_pack_names(const std::vector<std::string>& names, const std::string& want);
+// BUG-2179: all valid SporeCoop-*.pack names sorted newest version first, deterministically
+std::vector<std::string> sort_pack_names_desc(const std::vector<std::string>& names);
 extern bool g_pick_fix; // not a lab switch: setup only
 
 // BUG-0077: the newest release as the setup's check thread found it, read by the window and the

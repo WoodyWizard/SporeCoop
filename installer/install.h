@@ -53,9 +53,11 @@ std::wstring pick_game(const std::vector<std::wstring>& candidates);
 // what the player can do when GitHub does not answer (BUG-0392)
 extern const char* const kManualInstall;
 
-// the pack the setup would use offline: opt.pack, else the newest SporeCoop-*.pack in opt.pack_dir
-// (BUG-0094: it was the first one the file system listed)
+// the pack the setup would use offline: opt.pack, else the matching header-verified SporeCoop-*.pack
+// when opt.version is set (BUG-2179), else the newest SporeCoop-*.pack in opt.pack_dir (BUG-0094)
 std::wstring local_pack(const Options& opt);
+// BUG-2179 / BUG-2180: all header-verified SporeCoop-*.pack versions in pack_dir, newest first
+std::vector<std::string> local_pack_versions(const std::wstring& pack_dir);
 
 enum class Result { Ok, Failed, Older };
 // Older: the pack is older than the installed version and !opt.downgrade (nothing changed);
