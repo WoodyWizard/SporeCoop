@@ -512,3 +512,8 @@ See [BUG-2158](tickets/BUG-2158-adventure-leader-handoff-drops-confirmed-collect
 <a id="issue-coop-2160"></a>
 
 In Together, let a guest leave with a pending birth and no matched hut effect. Have someone else join in the same slot within four seconds. The host can give the original player's child to the newcomer. See [BUG-2160](tickets/BUG-2160-tribe-together-can-give-a-pending-birth-to-the-n.md) for the reproduction and controls.
+
+## Unrelated reliable traffic can keep a completed world share in flight (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2161"></a>
+
+During a world transfer keep later reliable messages overlapping the guest's menu and load. The host can miss the transition even though all world messages were acknowledged. See [BUG-2161](tickets/BUG-2161-unrelated-reliable-traffic-can-keep-a-completed.md) for the controls and limits.
