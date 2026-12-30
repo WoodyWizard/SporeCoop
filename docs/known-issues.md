@@ -1017,3 +1017,10 @@ See [BUG-2234](tickets/BUG-2234-an-f9-fallback-click-follows-a-reassigned-row-du
 With input locked, resolve two different fallback clicks before running either queued handler. Both
 invoke the later button.
 See [BUG-2235](tickets/BUG-2235-two-queued-f9-fallback-clicks-can-execute-the-la.md) for evidence and controls.
+
+## Queued F9 typing moves to the newly focused line when edit callbacks are delayed (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2236"></a>
+
+Type A in the first F9 edit under input lock, then B in the second before running pending callbacks. The
+second line receives AB while the first stays empty.
+See [BUG-2236](tickets/BUG-2236-queued-f9-typing-moves-to-the-newly-focused-line.md) for evidence and controls.
