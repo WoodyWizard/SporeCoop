@@ -1216,6 +1216,126 @@ static void test_bug2204_space_design_publication_with_stored_creature()
     CHECK(restored.empty() && g_stored_creature == 0);
 }
 
+static void test_bug2165_paced_creation_relay_owner_departure()
+{
+    printf("BUG-2165: paced creation relays pruned across destinations on owner departure\n");
+    using namespace creations;
+
+    // 1. Kind classification: player-owned kinds vs host design / world species kinds.
+    CHECK(is_player_owned_relay_kind(0u));                  // kCreature
+    CHECK(is_player_owned_relay_kind(1u));                  // kCell
+    CHECK(is_player_owned_relay_kind(2u));                  // kUfo
+    CHECK(is_player_owned_relay_kind(kWireCaptain));        // kKindCaptain
+    CHECK(is_player_owned_relay_kind(kWireLineageCell));    // kKindLineageCell
+    CHECK(!is_player_owned_relay_kind(kWireWorldSpecies));  // kWorldSpecies
+    CHECK(!is_player_owned_relay_kind(kWireOwnSpecies));    // kOwnSpecies
+    CHECK(!is_player_owned_relay_kind(kWireOwnDesign));     // kOwnDesign (owner = ModelKind!)
+    CHECK(!is_player_owned_relay_kind(kWireHostProps));     // kKindHostProps
+    CHECK(!is_player_owned_relay_kind(kWirePeerSpecies));   // kKindPeerSpecies
+
+    auto payload = [](uint8_t tag) { return std::vector<uint8_t>{tag, 0xAA, 0xBB, 0xCC}; };
+
+    // 2. Three-player scenario (host 0, owner A in slot 1, observer 2, observer 3):
+    //    Replace owner A in slot 1 before paced drain -> no stale player-owned creation reaches observers,
+    //    while unrelated owners, host design kinds (including owner == 1 = kMkCell!), and world species survive.
+    {
+        std::map<uint8_t, std::deque<PacedBundle>> q;
+        // Player 1's own creations queued to observer 2 and observer 3 (delayed by backlog).
+        CHECK(enqueue_paced_bundle_entry(q, 2u, 1u, 0u, 111u, payload(1)));               // kCreature owner=1
+        CHECK(enqueue_paced_bundle_entry(q, 2u, 1u, 1u, 112u, payload(2)));               // kCell owner=1
+        CHECK(enqueue_paced_bundle_entry(q, 2u, 1u, 2u, 113u, payload(3)));               // kUfo owner=1
+        CHECK(enqueue_paced_bundle_entry(q, 2u, 1u, kWireCaptain, 114u, payload(4)));     // captain owner=1
+        CHECK(enqueue_paced_bundle_entry(q, 2u, 1u, kWireLineageCell, 115u, payload(5))); // lineage cell owner=1
+        CHECK(enqueue_paced_bundle_entry(q, 3u, 1u, 0u, 111u, payload(1)));               // observer 3 copy
+        // Outgoing bundle destined TO player 1 (destination cleanup check).
+        CHECK(enqueue_paced_bundle_entry(q, 1u, 3u, 0u, 333u, payload(9)));
+        // Unrelated owner (player 3) queued to observer 2.
+        CHECK(enqueue_paced_bundle_entry(q, 2u, 3u, 0u, 333u, payload(10)));
+        // Host design kinds queued to observer 2 where owner byte == 1 (kMkCell), 2 (kMkUfo), 3 (kMkVehicle)!
+        CHECK(enqueue_paced_bundle_entry(q, 2u, 1u, kWireOwnDesign, 701u, payload(21)));
+        CHECK(enqueue_paced_bundle_entry(q, 2u, 2u, kWireOwnDesign, 702u, payload(22)));
+        CHECK(enqueue_paced_bundle_entry(q, 2u, 3u, kWireOwnDesign, 703u, payload(23)));
+        // World species / host props / peer species queued to observer 2.
+        CHECK(enqueue_paced_bundle_entry(q, 2u, 0u, kWireWorldSpecies, 801u, payload(31)));
+        CHECK(enqueue_paced_bundle_entry(q, 2u, 0u, kWireOwnSpecies, 802u, payload(32)));
+        CHECK(enqueue_paced_bundle_entry(q, 2u, 0u, kWireHostProps, 803u, payload(33)));
+        CHECK(enqueue_paced_bundle_entry(q, 2u, 1u, kWirePeerSpecies, 804u, payload(34)));
+
+        // Player 1 departs before observer 2's backlog clears.
+        prune_paced_bundle_queue_for_player(q, 1u);
+
+        // Destination 1 is gone; observer 3 only held player 1's creature so observer 3's empty entry was cleaned.
+        CHECK(!q.count(1u));
+        CHECK(!q.count(3u));
+        CHECK(q.count(2u) == 1u);
+
+        // Observer 2 retains zero player-owned items for owner 1, and keeps all 8 surviving entries.
+        const auto& dq2 = q.at(2u);
+        CHECK(dq2.size() == 8u);
+        bool saw_other_owner = false, saw_design_mk1 = false, saw_design_mk2 = false, saw_design_mk3 = false;
+        bool saw_world_sp = false, saw_own_sp = false, saw_host_props = false, saw_peer_sp = false;
+        for (const auto& e : dq2) {
+            CHECK(!(is_player_owned_relay_kind(e.kind) && e.owner == 1u));
+            if (e.kind == 0u && e.owner == 3u && e.id == 333u) saw_other_owner = true;
+            if (e.kind == kWireOwnDesign && e.owner == 1u && e.id == 701u) saw_design_mk1 = true;
+            if (e.kind == kWireOwnDesign && e.owner == 2u && e.id == 702u) saw_design_mk2 = true;
+            if (e.kind == kWireOwnDesign && e.owner == 3u && e.id == 703u) saw_design_mk3 = true;
+            if (e.kind == kWireWorldSpecies && e.id == 801u) saw_world_sp = true;
+            if (e.kind == kWireOwnSpecies && e.id == 802u) saw_own_sp = true;
+            if (e.kind == kWireHostProps && e.id == 803u) saw_host_props = true;
+            if (e.kind == kWirePeerSpecies && e.id == 804u) saw_peer_sp = true;
+        }
+        CHECK(saw_other_owner && saw_design_mk1 && saw_design_mk2 && saw_design_mk3);
+        CHECK(saw_world_sp && saw_own_sp && saw_host_props && saw_peer_sp);
+
+        // Replacement player B joins slot 1 and posts creature 222 then updates to 223 before drain:
+        // same-owner coalescing replaces 222 with 223 in-place.
+        CHECK(enqueue_paced_bundle_entry(q, 2u, 1u, 0u, 222u, payload(40)));
+        CHECK(enqueue_paced_bundle_entry(q, 2u, 1u, 0u, 223u, payload(41)));
+        size_t owner1_creatures = 0;
+        uint32_t owner1_id = 0;
+        for (const auto& e : q.at(2u)) {
+            if (e.kind == 0u && e.owner == 1u) {
+                ++owner1_creatures;
+                owner1_id = e.id;
+            }
+        }
+        CHECK(owner1_creatures == 1u && owner1_id == 223u);
+    }
+
+    // 3. Separate destination departure control: observer 2 leaves while observer 3 stays ->
+    //    observer 2's entire queue (including host designs & other owners) is dropped; observer 3 untouched.
+    {
+        std::map<uint8_t, std::deque<PacedBundle>> q;
+        CHECK(enqueue_paced_bundle_entry(q, 2u, 1u, 0u, 111u, payload(1)));
+        CHECK(enqueue_paced_bundle_entry(q, 2u, 1u, kWireOwnDesign, 701u, payload(21)));
+        CHECK(enqueue_paced_bundle_entry(q, 3u, 1u, 0u, 111u, payload(1)));
+        CHECK(enqueue_paced_bundle_entry(q, 3u, 2u, kWireOwnDesign, 702u, payload(22)));
+
+        prune_paced_bundle_queue_for_player(q, 2u);
+        CHECK(!q.count(2u));
+        CHECK(q.count(3u) == 1u && q.at(3u).size() == 2u);
+        CHECK(q.at(3u)[0].owner == 1u && q.at(3u)[0].id == 111u);
+        CHECK(q.at(3u)[1].kind == kWireOwnDesign && q.at(3u)[1].owner == 2u && q.at(3u)[1].id == 702u);
+    }
+
+    // 4. Drain-time absent-owner guard drops departed player-owned relays while keeping host designs & live owners.
+    {
+        std::map<uint8_t, std::deque<PacedBundle>> q;
+        CHECK(enqueue_paced_bundle_entry(q, 2u, 1u, 0u, 111u, payload(1)));
+        CHECK(enqueue_paced_bundle_entry(q, 2u, 1u, kWireOwnDesign, 701u, payload(21)));
+        CHECK(enqueue_paced_bundle_entry(q, 2u, 3u, 0u, 333u, payload(3)));
+        CHECK(enqueue_paced_bundle_entry(q, 4u, 3u, 0u, 333u, payload(3))); // absent destination 4
+
+        std::set<uint8_t> roster{0u, 2u, 3u}; // player 1 and destination 4 are absent
+        prune_paced_bundle_queue_absent(q, [&](uint8_t id) { return roster.count(id) != 0; }, true);
+        CHECK(!q.count(4u));
+        CHECK(q.count(2u) == 1u && q.at(2u).size() == 2u);
+        CHECK(q.at(2u)[0].kind == kWireOwnDesign && q.at(2u)[0].owner == 1u);
+        CHECK(q.at(2u)[1].kind == 0u && q.at(2u)[1].owner == 3u);
+    }
+}
+
 int main()
 {
     test_picker_name();
@@ -1235,6 +1355,7 @@ int main()
     test_e1_save_line_keys_and_own_line_snapshot();
     test_bug2203_campaign_switch_species_line();
     test_bug2204_space_design_publication_with_stored_creature();
+    test_bug2165_paced_creation_relay_owner_departure();
     if (g_fail) {
         printf("species_tests: %d FAILED\n", g_fail);
         return 1;

@@ -3084,12 +3084,7 @@ static bool collect_species_bundle(const Key& k, Bundle& b)
 }
 
 // BUG-1745: per-peer rate limit, short negative-lookup cache around records_from_game, and paced bundle queue
-struct PacedBundle {
-    uint8_t owner = 0;
-    uint8_t kind = 0;
-    uint32_t id = 0;
-    std::vector<uint8_t> data;
-};
+// PacedBundle and queue helpers live in creations.h (BUG-2165).
 static std::map<uint8_t, std::deque<PacedBundle>> g_bundle_out_q;
 static std::map<uint8_t, std::map<uint32_t, double>> g_world_species_sent; // guest -> instance -> last send time
 static std::map<std::tuple<uint32_t, uint32_t, uint32_t>, double> g_neg_lookup;
@@ -3164,15 +3159,11 @@ static void drain_bundle_out_q()
                 return true;
         return false;
     };
+    prune_paced_bundle_queue_absent(g_bundle_out_q, here, g_leave_fix);
     std::vector<uint8_t> peers;
-    for (auto it = g_bundle_out_q.begin(); it != g_bundle_out_q.end();) {
-        if (!here(it->first))
-            it = g_bundle_out_q.erase(it);
-        else {
-            peers.push_back(it->first);
-            ++it;
-        }
-    }
+    peers.reserve(g_bundle_out_q.size());
+    for (const auto& [peer, _] : g_bundle_out_q)
+        peers.push_back(peer);
     for (uint8_t peer : peers)
         drain_bundle_out_peer(peer);
 }
@@ -3181,34 +3172,14 @@ static void queue_paced_bundle(uint8_t peer, uint8_t owner, Kind kind, uint32_t 
 {
     if (!is_host() || peer == 0 || data.empty())
         return;
-    size_t total_bytes = 0;
-    for (const auto& [p, pq] : g_bundle_out_q)
-        for (const auto& e : pq)
-            total_bytes += e.data.size();
-    auto& q = g_bundle_out_q[peer];
-    size_t peer_bytes = 0;
-    PacedBundle* existing = nullptr;
-    const bool coalesce = model_paint::bundle_coalesces_by_owner_kind((uint8_t)kind, (uint8_t)kKinds);
-    for (auto& e : q) {
-        peer_bytes += e.data.size();
-        if (!existing && e.owner == owner && e.kind == (uint8_t)kind && (coalesce || e.id == id))
-            existing = &e;
-    }
-    if (!model_paint::bundle_queue_can_accept(q.size(), peer_bytes, total_bytes, existing != nullptr,
-                                              existing ? existing->data.size() : 0u, data.size())) {
+    size_t peer_entries = 0, peer_bytes = 0, total_bytes = 0;
+    if (!enqueue_paced_bundle_entry(g_bundle_out_q, peer, owner, (uint8_t)kind, id, data, &peer_entries, &peer_bytes,
+                                    &total_bytes)) {
         if (H)
             H->log(M, SK_WARN,
                    "creations: paced relay queue full for peer %u (entries=%zu peer_bytes=%zu total_bytes=%zu drop=%zu, NET-03)",
-                   (unsigned)peer, q.size(), peer_bytes, total_bytes, data.size());
-        if (q.empty())
-            g_bundle_out_q.erase(peer);
+                   (unsigned)peer, peer_entries, peer_bytes, total_bytes, data.size());
         return;
-    }
-    if (existing) {
-        existing->id = id;
-        existing->data = data;
-    } else {
-        q.push_back({owner, (uint8_t)kind, id, data});
     }
     drain_bundle_out_peer(peer);
 }
@@ -5772,7 +5743,10 @@ void on_player_join(uint8_t id)
         return;
     g_own_sent.erase(id); // a new guest under this id: it has none of our creations yet
     g_world_species_q.erase(id); // BUG-1704
-    g_bundle_out_q.erase(id);    // BUG-1745
+    if (g_leave_fix && id != 0)
+        prune_paced_bundle_queue_for_player(g_bundle_out_q, id); // BUG-1745 / BUG-2165
+    else
+        g_bundle_out_q.erase(id); // BUG-1745
     g_world_species_sent.erase(id);
     g_ask_rate.erase(id);
     g_design_sent.erase(id);
@@ -5814,7 +5788,7 @@ void on_player_leave(uint8_t id)
     owned(g_applied);
     g_own_sent.erase(id);
     g_world_species_q.erase(id); // BUG-1704
-    g_bundle_out_q.erase(id);    // BUG-1745
+    prune_paced_bundle_queue_for_player(g_bundle_out_q, id); // BUG-1745 / BUG-2165
     g_world_species_sent.erase(id);
     g_ask_rate.erase(id);
     g_design_sent.erase(id);

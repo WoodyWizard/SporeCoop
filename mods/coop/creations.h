@@ -11,10 +11,13 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <deque>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "model_paint.h"
 #include "net/dbpf.h"
 
 #ifndef CREATIONS_PORTABLE_ONLY
@@ -155,6 +158,126 @@ inline std::string picker_name(const Option& selected, const std::vector<Option>
     if (count < 2 || newer < 0)
         return selected.name;
     return "[" + std::to_string(count - newer) + "/" + std::to_string(count) + "] " + selected.name;
+}
+
+// BUG-2165: Portable paced creation relay queue helpers shared with host unit tests.
+// MSG_CREATION kind numbers on the wire (must stay aligned with Kind / kKind* constants below).
+constexpr uint8_t kWirePlayerKinds = 3; // kCreature=0, kCell=1, kUfo=2
+constexpr uint8_t kWireWorldSpecies = 3;
+constexpr uint8_t kWireOwnSpecies = 5;
+constexpr uint8_t kWireOwnDesign = 7;    // owner byte denotes ModelKind, NOT a player ID
+constexpr uint8_t kWireHostProps = 10;
+constexpr uint8_t kWireCaptain = 11;     // player-owned captain
+constexpr uint8_t kWireLineageCell = 12; // player-owned lineage cell
+constexpr uint8_t kWirePeerSpecies = 16; // shared world NPC species (not bound to player slot)
+
+// True only for MSG_CREATION kinds whose `owner` field denotes a player slot whose personal
+// creations must be pruned across all destinations when that owner departs.
+inline constexpr bool is_player_owned_relay_kind(uint8_t kind)
+{
+    return kind < kWirePlayerKinds || kind == kWireCaptain || kind == kWireLineageCell;
+}
+
+struct PacedBundle {
+    uint8_t owner = 0;
+    uint8_t kind = 0;
+    uint32_t id = 0;
+    std::vector<uint8_t> data;
+};
+
+// Enqueue or coalesce a paced bundle for destination `peer` while enforcing NET-03 caps.
+// Returns false if rejected by caps (leaving the destination map clean).
+inline bool enqueue_paced_bundle_entry(std::map<uint8_t, std::deque<PacedBundle>>& queues, uint8_t peer, uint8_t owner,
+                                       uint8_t kind, uint32_t id, const std::vector<uint8_t>& data,
+                                       size_t* out_peer_entries = nullptr, size_t* out_peer_bytes = nullptr,
+                                       size_t* out_total_bytes = nullptr)
+{
+    if (peer == 0 || data.empty())
+        return false;
+    size_t total_bytes = 0;
+    for (const auto& [p, pq] : queues) {
+        (void)p;
+        for (const auto& e : pq)
+            total_bytes += e.data.size();
+    }
+    auto& q = queues[peer];
+    size_t peer_bytes = 0;
+    PacedBundle* existing = nullptr;
+    const bool coalesce = model_paint::bundle_coalesces_by_owner_kind(kind, kWirePlayerKinds);
+    for (auto& e : q) {
+        peer_bytes += e.data.size();
+        if (!existing && e.owner == owner && e.kind == kind && (coalesce || e.id == id))
+            existing = &e;
+    }
+    if (out_peer_entries)
+        *out_peer_entries = q.size();
+    if (out_peer_bytes)
+        *out_peer_bytes = peer_bytes;
+    if (out_total_bytes)
+        *out_total_bytes = total_bytes;
+    if (!model_paint::bundle_queue_can_accept(q.size(), peer_bytes, total_bytes, existing != nullptr,
+                                              existing ? existing->data.size() : 0u, data.size())) {
+        if (q.empty())
+            queues.erase(peer);
+        return false;
+    }
+    if (existing) {
+        existing->id = id;
+        existing->data = data;
+    } else {
+        q.push_back({owner, kind, id, data});
+    }
+    return true;
+}
+
+// BUG-2165: Remove destination queue for `player_id` AND filter all other destinations'
+// queued player-owned creation relays owned by `player_id`, while preserving host design
+// kinds (where `owner` denotes ModelKind), world species, and unrelated owners.
+inline void prune_paced_bundle_queue_for_player(std::map<uint8_t, std::deque<PacedBundle>>& queues, uint8_t player_id)
+{
+    queues.erase(player_id);
+    if (player_id == 0)
+        return;
+    for (auto it = queues.begin(); it != queues.end();) {
+        auto& dq = it->second;
+        for (auto eit = dq.begin(); eit != dq.end();) {
+            if (is_player_owned_relay_kind(eit->kind) && eit->owner == player_id)
+                eit = dq.erase(eit);
+            else
+                ++eit;
+        }
+        if (dq.empty())
+            it = queues.erase(it);
+        else
+            ++it;
+    }
+}
+
+// Prune absent destinations and (when `filter_absent_owners` is true) absent player-owned sources.
+template <class HerePred>
+inline void prune_paced_bundle_queue_absent(std::map<uint8_t, std::deque<PacedBundle>>& queues, HerePred&& here,
+                                            bool filter_absent_owners)
+{
+    for (auto it = queues.begin(); it != queues.end();) {
+        if (!here(it->first)) {
+            it = queues.erase(it);
+            continue;
+        }
+        if (filter_absent_owners) {
+            auto& dq = it->second;
+            for (auto eit = dq.begin(); eit != dq.end();) {
+                if (is_player_owned_relay_kind(eit->kind) && eit->owner != 0 && !here(eit->owner))
+                    eit = dq.erase(eit);
+                else
+                    ++eit;
+            }
+            if (dq.empty()) {
+                it = queues.erase(it);
+                continue;
+            }
+        }
+        ++it;
+    }
 }
 
 #ifndef CREATIONS_PORTABLE_ONLY
