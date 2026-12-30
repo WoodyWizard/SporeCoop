@@ -6,6 +6,7 @@
 // COOP_VERSION is defined in coop.cpp (tools/package.sh, release_check.sh and the Makefile read it there); this file
 // takes the same text from build/version.h, which the Makefile makes from it. A -DCOOP_VERSION on the command line wins
 // here as in coop.cpp (tools/tests/update_check.py builds the next version so, BUG-1189).
+#include "net/interp.h"
 #include "wire/dna.h"
 
 namespace coop_core {
@@ -40,13 +41,13 @@ struct LegacyDnaSync {
     }
 };
 
-static bool live_total_matches(const wire::dna::Total& msg, uint32_t world, uint32_t host_world)
+inline bool live_total_matches(const wire::dna::Total& msg, uint32_t world, uint32_t host_world)
 {
     // The general world gate lets loads and editors through. They cannot identify a legacy total.
     return msg.matches_world(world) && (msg.tail.has || (host_world && host_world == world));
 }
 
-static wire::dna::Total cache_away_total(wire::dna::Total msg, uint32_t host_world)
+inline wire::dna::Total cache_away_total(wire::dna::Total msg, uint32_t host_world)
 {
     // Legacy packets omit the tail. Stamp the source only on the cached copy, leaving has/flags intact.
     if (!msg.tail.world)
@@ -56,14 +57,14 @@ static wire::dna::Total cache_away_total(wire::dna::Total msg, uint32_t host_wor
     return msg;
 }
 
-static bool away_total_matches(const wire::dna::Total& msg, uint32_t world, uint32_t host_world)
+inline bool away_total_matches(const wire::dna::Total& msg, uint32_t world, uint32_t host_world)
 {
     return world && world == host_world && msg.tail.world == world;
 }
 
 // Keep the retail distinction between AddEvolutionPoints (wallet and bar) and setting the wallet.
 template<class Set, class Add>
-static bool apply_shared_total(const dna_own::Tail& tail, float total, float before, float bar, bool sync_bar,
+inline bool apply_shared_total(const dna_own::Tail& tail, float total, float before, float bar, bool sync_bar,
                                Set set_and_bar, Add add)
 {
     const bool has_bar = sync_bar && tail.has && std::isfinite(tail.bar) && std::isfinite(bar);
@@ -75,6 +76,35 @@ static bool apply_shared_total(const dna_own::Tail& tail, float total, float bef
         add(total - before);
     else
         return false;
+    return true;
+}
+
+// BUG-2213: single accepted-sample ingestion path for PlayerState (handle_player_state and unit tests).
+// Pose-derived side effects (Space emigration reset, Creature pack stance, revive timestamp, Civ exit,
+// and host-world observation) all run strictly on states accepted by SnapshotBuffer::push.
+template <class OnMenu, class OnNpc, class OnRevive, class OnCivExit, class OnHostWorld>
+inline bool apply_player_state(net::SnapshotBuffer& buf, const net::PlayerState& s, double received_at,
+                               bool is_host, uint32_t menu_mode, uint32_t civ_mode,
+                               OnMenu&& on_menu, OnNpc&& on_npc, OnRevive&& on_revive,
+                               OnCivExit&& on_civ_exit, OnHostWorld&& on_host_world)
+{
+    const bool first = buf.empty();
+    const uint32_t previous = first ? 0 : buf.latest().time_ms;
+    buf.push(s, received_at);
+    const bool accepted = !buf.empty() && (first || buf.latest().time_ms != previous);
+    if (!accepted)
+        return false;
+    if (is_host) {
+        if (s.mode == menu_mode)
+            on_menu(s.id);
+        on_npc(s); // BUG-1770 (EARLY-18): drive Guest pack sneak/sprint from accepted PlayerState
+        on_revive(s.id, received_at);
+        // A whole menu/load interval can pass between Civ ticks while the host is editing.
+        if (s.mode != civ_mode)
+            on_civ_exit(s.id);
+    }
+    if (s.id == 0)
+        on_host_world();
     return true;
 }
 
@@ -2131,24 +2161,14 @@ static void handle_player_state(const net::PlayerState& s)
     if (r.name.empty())
         r.name = g_sess.name_of(s.id);
     const bool host = g_sess.role() == net::Role::Host;
-    if (host) {
-        if (s.mode == modes::kMenu)
-            spacerivals::on_peer_menu_or_share(s.id);
-        npc::on_player_state(s); // BUG-1770 (EARLY-18): drive Guest pack sneak/sprint from authoritative PlayerState
-    }
-    // Only accepted states can refresh cached HP or end the current Civ visit.
-    const bool first = r.buf.empty();
-    const uint32_t previous = first ? 0 : r.buf.latest().time_ms;
     const double received_at = H->time_seconds();
-    r.buf.push(s, received_at);
-    if (host && (first || r.buf.latest().time_ms != previous)) {
-        revive::note_player_state(s.id, received_at);
-        // A whole menu/load interval can pass between Civ ticks while the host is editing.
-        if (s.mode != modes::kCiv)
-            civ_rivals::on_peer_world_exit(s.id);
-    }
-    if (s.id == 0)
-        observe_dna_host_world(guest_dna_host_world());
+    apply_player_state(
+        r.buf, s, received_at, host, modes::kMenu, modes::kCiv,
+        [](uint8_t id) { spacerivals::on_peer_menu_or_share(id); },
+        [](const net::PlayerState& ps) { npc::on_player_state(ps); },
+        [](uint8_t id, double at) { revive::note_player_state(id, at); },
+        [](uint8_t id) { civ_rivals::on_peer_world_exit(id); },
+        []() { observe_dna_host_world(guest_dna_host_world()); });
 }
 
 static void handle_chat_message(uint8_t id, const std::string& t)
