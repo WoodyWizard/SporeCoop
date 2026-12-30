@@ -19,6 +19,7 @@
 #include "ship_editor_logic.h"
 #include "space_allies.h"
 #include "space_contracts.h"
+#include "space_diplomacy.h"
 #define SPACE_DISPATCH_PORTABLE_ONLY
 #include "space_dispatch_internal.h"
 #include "space_finale.h"
@@ -6919,6 +6920,241 @@ int main()
             // Session end clears all state.
             h.sync.on_session_end();
             CHECK(h.sync.empty() && h.sync.held(1u) == 0u);
+        }
+    }
+    {
+        printf("Space diplomacy causal snapshot vs delta replay ordering (BUG-2191)\n");
+        using namespace diplo;
+        namespace wdip = wire::space_diplomacy;
+
+        struct SimDiplo {
+            CausalInbox inbox;
+            uint32_t epoch = 5;
+            uint8_t my_id = 1;
+            double now = 40.0;
+            uint32_t dropped = 0;
+            uint32_t snaps_applied = 0;
+            uint32_t states_applied = 0;
+            uint32_t resets_applied = 0;
+            std::map<uint32_t, uint32_t> flags;
+            std::map<uint32_t, double> recent;
+            std::string calls;
+
+            void feed_state(uint8_t origin, const wdip::State& st)
+            {
+                net::Writer w;
+                st.write(w);
+                net::Reader r(w.data.data(), w.data.size());
+                wdip::State dec;
+                CHECK(dec.read(r) && !r.left());
+                inbox.push_msg(epoch, origin, Out{K_STATE, dec.npc, dec.first, dec.what, 0.f, dec.name}, dropped);
+            }
+
+            bool feed_snap(const wdip::Snap& sn)
+            {
+                net::Writer w;
+                sn.write(w);
+                net::Reader r(w.data.data(), w.data.size());
+                wdip::Snap dec;
+                if (!dec.read(r) || !spacelogic::is_valid_dip_snap_counts(dec.recs.size())) {
+                    inbox.clear_partial_snap();
+                    return false;
+                }
+                return inbox.push_snap_chunk(epoch, dec, dropped);
+            }
+
+            void drain()
+            {
+                auto items = inbox.take_stream(epoch, dropped);
+                for (const auto& item : items) {
+                    if (item.is_snapshot) {
+                        const bool asked = item.snap.reply_to == my_id;
+                        for (const auto& rec : item.snap.recs) {
+                            auto rit = recent.find(rec.npc);
+                            if (recent_local_action_guards_reconcile(asked, rit != recent.end(), now,
+                                                                     rit != recent.end() ? rit->second : 0.0)) {
+                                continue;
+                            }
+                            uint32_t& lf = flags[rec.npc];
+                            uint32_t hf = rec.flags & 3u;
+                            if ((lf & 2u) && !(hf & 2u)) {
+                                lf &= ~2u;
+                                calls += "B";
+                            }
+                            if ((lf & 1u) && !(hf & 1u)) {
+                                lf &= ~1u;
+                                calls += "P";
+                            }
+                            if ((hf & 1u) && !(lf & 1u)) {
+                                lf |= 1u;
+                                calls += "W";
+                            }
+                            if ((hf & 2u) && !(lf & 2u)) {
+                                lf |= 2u;
+                                calls += "A";
+                            }
+                        }
+                        ++snaps_applied;
+                    } else if (item.msg.kind == K_STATE) {
+                        uint32_t& lf = flags[item.msg.npc];
+                        if (item.msg.ev == W_WAR) {
+                            lf |= 1u;
+                            calls += "W";
+                            ++states_applied;
+                        } else if (item.msg.ev == W_PEACE) {
+                            lf &= ~1u;
+                            calls += "P";
+                            ++states_applied;
+                        } else if (item.msg.ev == W_RESET || item.msg.ev == W_RESET_RECONTACT) {
+                            lf &= ~3u;
+                            calls += "R";
+                            ++resets_applied;
+                        }
+                    }
+                }
+            }
+        };
+
+        constexpr uint32_t kNpc = 17u;
+        // 1. Neutral baseline: snapshot(neutral) then war before drain -> war wins (no opposing P).
+        {
+            SimDiplo d;
+            d.flags[kNpc] = 0u;
+            CHECK(d.feed_snap(wdip::Snap{1, 0xFF, {{kNpc, kMet, {}}}}));
+            d.feed_state(0, wdip::State{kNpc, 0, W_WAR, "Empire"});
+            d.drain();
+            CHECK(d.snaps_applied == 1u && d.states_applied == 1u);
+            CHECK(d.flags[kNpc] == 1u && d.calls == "W");
+        }
+        // 2. Neutral baseline: war then correcting snapshot(neutral) before drain -> snapshot wins.
+        {
+            SimDiplo d;
+            d.flags[kNpc] = 0u;
+            d.feed_state(0, wdip::State{kNpc, 0, W_WAR, "Empire"});
+            CHECK(d.feed_snap(wdip::Snap{1, 0xFF, {{kNpc, kMet, {}}}}));
+            d.drain();
+            CHECK(d.snaps_applied == 1u && d.states_applied == 1u);
+            CHECK(d.flags[kNpc] == 0u && d.calls == "WP");
+        }
+        // 3. Wartime baseline (peace variant A): snapshot(war) then W_PEACE before drain -> peace wins.
+        {
+            SimDiplo d;
+            d.flags[kNpc] = 1u;
+            CHECK(d.feed_snap(wdip::Snap{1, 0xFF, {{kNpc, kMet | 1u, {}}}}));
+            d.feed_state(0, wdip::State{kNpc, 0, W_PEACE, "Empire"});
+            d.drain();
+            CHECK(d.snaps_applied == 1u && d.states_applied == 1u);
+            CHECK(d.flags[kNpc] == 0u && d.calls == "P");
+        }
+        // 4. Wartime baseline (peace variant B): W_PEACE then correcting snapshot(war) before drain -> war wins.
+        {
+            SimDiplo d;
+            d.flags[kNpc] = 1u;
+            d.feed_state(0, wdip::State{kNpc, 0, W_PEACE, "Empire"});
+            CHECK(d.feed_snap(wdip::Snap{1, 0xFF, {{kNpc, kMet | 1u, {}}}}));
+            d.drain();
+            CHECK(d.snaps_applied == 1u && d.states_applied == 1u);
+            CHECK(d.flags[kNpc] == 1u && d.calls == "PW");
+        }
+        // 5. TryPeaceOffer reset variant (W_RESET_RECONTACT) in both orders before drain.
+        {
+            SimDiplo d;
+            d.flags[kNpc] = 1u;
+            CHECK(d.feed_snap(wdip::Snap{1, 0xFF, {{kNpc, kMet | 1u, {}}}}));
+            d.feed_state(0, wdip::State{kNpc, 0, W_RESET_RECONTACT, "Empire"});
+            d.drain();
+            CHECK(d.flags[kNpc] == 0u && d.calls == "R" && d.resets_applied == 1u);
+
+            SimDiplo d2;
+            d2.flags[kNpc] = 1u;
+            d2.feed_state(0, wdip::State{kNpc, 0, W_RESET_RECONTACT, "Empire"});
+            CHECK(d2.feed_snap(wdip::Snap{1, 0xFF, {{kNpc, kMet | 1u, {}}}}));
+            d2.drain();
+            CHECK(d2.flags[kNpc] == 1u && d2.calls == "RW" && d2.resets_applied == 1u);
+        }
+        // 6. Adjacent control: separate drains preserve the later update identically.
+        {
+            SimDiplo d;
+            d.flags[kNpc] = 0u;
+            CHECK(d.feed_snap(wdip::Snap{1, 0xFF, {{kNpc, kMet, {}}}}));
+            d.drain();
+            d.feed_state(0, wdip::State{kNpc, 0, W_WAR, "Empire"});
+            d.drain();
+            CHECK(d.flags[kNpc] == 1u && d.calls == "W");
+        }
+        // 7. Partial chunks stay outside the causal stream and survive an intermediate drain.
+        {
+            SimDiplo d;
+            d.flags[kNpc] = 0u;
+            d.flags[18u] = 0u;
+            CHECK(!d.feed_snap(wdip::Snap{0, 0xFF, {{18u, kMet | 2u, {}}}}));
+            CHECK(d.inbox.empty() && d.inbox.partial_snap.size() == 1u);
+            // Intervening drain does NOT apply or discard the partial chunk.
+            d.drain();
+            CHECK(d.snaps_applied == 0u && d.inbox.partial_snap.size() == 1u);
+            // Complete the multi-chunk snapshot, then queue W_WAR before drain -> war wins, ally from chunk 1 kept.
+            CHECK(d.feed_snap(wdip::Snap{1, 0xFF, {{kNpc, kMet, {}}}}));
+            d.feed_state(0, wdip::State{kNpc, 0, W_WAR, "Empire"});
+            CHECK(d.inbox.partial_snap.empty() && d.inbox.size() == 2u);
+            d.drain();
+            CHECK(d.snaps_applied == 1u && d.flags[18u] == 2u && d.flags[kNpc] == 1u && d.calls == "AW");
+
+            // Bad/oversized chunk clears only partial assembly, not already-completed queued snapshots.
+            CHECK(d.feed_snap(wdip::Snap{1, 0xFF, {{kNpc, kMet, {}}}}));
+            CHECK(d.inbox.size() == 1u);
+            CHECK(!d.feed_snap(wdip::Snap{0, 0xFF, {{18u, kMet, {}}}}));
+            CHECK(d.inbox.partial_snap.size() == 1u);
+            wdip::Snap bad;
+            bad.last = 0;
+            bad.reply_to = 0xFF;
+            bad.recs.resize(kMaxSnapIn + 1u);
+            CHECK(!d.inbox.push_snap_chunk(d.epoch, bad, d.dropped));
+            CHECK(d.inbox.partial_snap.empty() && d.inbox.size() == 1u);
+        }
+        // 8. Local-action guard and per-snapshot reply_to isolation in the same receive pass.
+        {
+            SimDiplo d;
+            d.flags[kNpc] = 1u;
+            d.recent[kNpc] = 36.0; // 4s ago (< 8s guard)
+            // Periodic snapshot (reply_to = 0xFF) arrives first, then asked Resync snapshot (reply_to = my_id=1).
+            CHECK(d.feed_snap(wdip::Snap{1, 0xFF, {{kNpc, kMet, {}}}}));
+            d.drain();
+            CHECK(d.flags[kNpc] == 1u && d.calls.empty()); // periodic guarded!
+
+            // Batch periodic (neutral, guarded) then asked Resync (neutral, overrides guard).
+            CHECK(d.feed_snap(wdip::Snap{1, 0xFF, {{kNpc, kMet, {}}}}));
+            CHECK(d.feed_snap(wdip::Snap{1, d.my_id, {{kNpc, kMet, {}}}}));
+            CHECK(d.inbox.size() == 2u);
+            CHECK(d.inbox.stream[0].snap.reply_to == 0xFF && d.inbox.stream[1].snap.reply_to == d.my_id);
+            d.drain();
+            CHECK(d.flags[kNpc] == 0u && d.calls == "P");
+        }
+        // 9. Caps (kMaxSnapIn = 512, kKeepMax = 512) and per-item world epoch isolation.
+        {
+            SimDiplo d;
+            wdip::Snap big1{0, 0xFF, {}}, big2{1, 0xFF, {}};
+            for (uint32_t i = 1; i <= 300; i++)
+                big1.recs.push_back({i, kMet, {}});
+            for (uint32_t i = 301; i <= 600; i++)
+                big2.recs.push_back({i, kMet, {}});
+            CHECK(!d.inbox.push_snap_chunk(d.epoch, big1, d.dropped));
+            CHECK(d.inbox.push_snap_chunk(d.epoch, big2, d.dropped));
+            CHECK(d.inbox.stream.back().snap.recs.size() == kMaxSnapIn);
+
+            // kKeepMax = 512 cap evicts oldest stream items cleanly.
+            d.inbox.clear_all();
+            d.dropped = 0;
+            for (uint32_t i = 0; i < kKeepMax + 10; i++)
+                d.feed_state(0, wdip::State{kNpc + i, 0, W_WAR, "E"});
+            CHECK(d.inbox.size() == kKeepMax && d.dropped == 10u);
+
+            // Epoch change drops stale stream items and stale partial chunks.
+            CHECK(!d.feed_snap(wdip::Snap{0, 0xFF, {{999u, kMet | 1u, {}}}}));
+            CHECK(d.inbox.partial_snap.size() == 1u);
+            d.epoch = 6u;
+            uint32_t before_drop = d.dropped;
+            d.drain();
+            CHECK(d.dropped == before_drop + kKeepMax && d.inbox.empty() && d.inbox.partial_snap.empty());
         }
     }
     printf(g_fail ? "space_tests: %d FAILED\n" : "space_tests: all passed\n", g_fail);
