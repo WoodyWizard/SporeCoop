@@ -4139,7 +4139,7 @@ int main()
                 return true;
             };
 
-            lifecycle::HookReg h_det("cocoon.player_detach",
+            lifecycle::HookReg h_det("cocoon.player_leave",
                                      lifecycle::kPlayerLeave | lifecycle::kPlayerJoin, -40,
                                      [](const lifecycle::Ctx& c) {
                                          if (c.event == lifecycle::kPlayerLeave) {

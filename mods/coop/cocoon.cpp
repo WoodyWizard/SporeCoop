@@ -343,7 +343,7 @@ LIFECYCLE_HOOK("cocoon.session_extract", lifecycle::kSessionEnd | lifecycle::kWo
                false);
 LIFECYCLE_HOOK("cocoon.session_end_fx", lifecycle::kSessionEnd, -50, [](const lifecycle::Ctx&) { flush_pending_fx(); }, true);
 LIFECYCLE_HOOK("cocoon.world_change_fx", lifecycle::kWorldChange, -50, [](const lifecycle::Ctx&) { flush_pending_fx(); }, true); // BUG-1858
-LIFECYCLE_HOOK("cocoon.player_detach", lifecycle::kPlayerLeave | lifecycle::kPlayerJoin, -40, on_player_detach, false);
+LIFECYCLE_HOOK("cocoon.player_leave", lifecycle::kPlayerLeave | lifecycle::kPlayerJoin, -40, on_player_detach, false);
 LIFECYCLE_HOOK("cocoon.player_fx", lifecycle::kPlayerLeave | lifecycle::kPlayerJoin, 0,
                [](const lifecycle::Ctx&) { flush_pending_fx(); }, true);
 LIFECYCLE_STATE("cocoon.partners", lifecycle::kSession | lifecycle::kWorld, nullptr, reset_all, held_n);
