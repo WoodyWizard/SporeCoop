@@ -11,6 +11,8 @@
 #include "settings_core.h"
 #include "modes.h"
 #include "game.h"
+#include "net/lobby.h"
+#include "role_logic.h"
 
 static int g_fail = 0;
 #define CHECK(c)                                                  \
@@ -293,12 +295,195 @@ static void test_puppet_spawns()
     CHECK(created == 1);
 }
 
+static void test_bug2163_reclaim_cooldown_sync()
+{
+    using namespace role_logic;
+    // Simulates host + guest trackers with independent clocks (clock skew) and MSG_LOBBY wire transport.
+    struct PeerPair {
+        RoleTracker host;
+        RoleTracker guest;
+        ClientRoleSync sync;
+        uint8_t host_role = 0;
+        uint8_t guest_role = 0;
+        bool modern_host = true;
+
+        void join(const std::string& key, double t_host, double t_guest)
+        {
+            host_role = 0;
+            guest_role = 0;
+            host.on_join(1, key);
+            guest.reset();
+            sync.reset();
+            guest.on_join(1, key);
+            deliver_lobby(key, t_host, t_guest);
+        }
+
+        void rejoin(const std::string& key, double t_host, double t_guest)
+        {
+            host.on_leave(1);
+            join(key, t_host, t_guest);
+        }
+
+        int guest_cooldown_left(double t_guest) const
+        {
+            return sync.effective_cooldown_left(guest, 1, /*is_client=*/true, t_guest);
+        }
+
+        void deliver_lobby(const std::string& key, double t_host, double t_guest)
+        {
+            net::Writer w;
+            std::vector<net::LobbyEntry> entries;
+            entries.push_back({0, false, 0, 0, 0});
+            entries.push_back({1, false, 20, host_role, host.last_ack_of(1)});
+            net::write_lobby(w, entries, /*fix=*/true, /*write_acks=*/true);
+            if (modern_host) {
+                std::vector<LobbyRoleTail> tail;
+                tail.push_back(host.lobby_tail_of(0, t_host));
+                tail.push_back(host.lobby_tail_of(1, t_host));
+                write_lobby_role_tail(w, tail);
+            }
+
+            // Verify legacy readers (which stop after role_ack) still decode cleanly.
+            {
+                net::Reader lr(w.data.data(), w.data.size());
+                std::vector<net::LobbyEntry> ld;
+                bool lroles = false, lacks = false;
+                CHECK(net::read_lobby(lr, ld, lroles, /*fix=*/true, &lacks));
+                CHECK(lroles && lacks && ld.size() == 2 && ld[1].role == host_role);
+            }
+
+            net::Reader r(w.data.data(), w.data.size());
+            std::vector<net::LobbyEntry> decoded;
+            bool has_roles = false, has_acks = false;
+            CHECK(net::read_lobby(r, decoded, has_roles, /*fix=*/true, &has_acks));
+            CHECK(has_roles && has_acks);
+            std::vector<LobbyRoleTail> tail_in;
+            const bool has_tail = read_lobby_role_tail(r, decoded.size(), tail_in);
+            CHECK(has_tail == modern_host);
+            for (size_t i = 0; i < decoded.size(); i++) {
+                if (decoded[i].id != 1)
+                    continue;
+                uint8_t resolved = decoded[i].role;
+                const LobbyRoleTail my_tail = has_tail ? tail_in[i] : LobbyRoleTail{};
+                sync.apply_lobby_update(guest, 1, key, decoded[i].role, decoded[i].role_ack, has_acks, has_tail,
+                                        my_tail, t_guest, resolved);
+                guest_role = resolved;
+            }
+        }
+
+        bool guest_pick(const std::string& key, uint8_t want, double t_host, double t_guest, bool& sent_out)
+        {
+            sent_out = false;
+            uint16_t seq = 0;
+            int rem = 0;
+            if (!sync.prepare_local_change(guest, 1, key, guest_role, want, /*is_client=*/true, t_guest, seq, rem))
+                return false;
+            guest_role = want;
+            sent_out = true;
+            int hrem = 0;
+            if (host.try_change(1, key, want, t_host, seq, &hrem))
+                host_role = want;
+            deliver_lobby(key, t_host, t_guest);
+            return guest_role == want && host_role == want;
+        }
+    };
+
+    // 1. Regression (BUG-2163): pick military at t_host=100 (guest clock skewed +500), reconnect at t_host=200
+    // (guest clock reset to 10 after restart) and reclaim military; at t_host=221 / t_guest=31 host and guest
+    // must BOTH agree cooldown is 0 and allow switching to economic, which starts a new 120s cooldown.
+    {
+        PeerPair p;
+        p.join("t:guestA", 90.0, 590.0);
+        bool sent = false;
+        CHECK(p.guest_pick("t:guestA", 1, 100.0, 600.0, sent) && sent);
+        CHECK(p.host.cooldown_left(1, 105.0) == 115);
+        CHECK(p.guest_cooldown_left(605.0) == 115);
+
+        p.rejoin("t:guestA", 199.0, 9.0);
+        CHECK(p.guest.reclaim_role_of(1) == 1);
+        CHECK(p.guest_pick("t:guestA", 1, 200.0, 10.0, sent) && sent);
+        CHECK(p.host.cooldown_left(1, 200.0) == 20);
+        CHECK(p.guest_cooldown_left(10.0) == 20);
+
+        // Before expiry (t_host=210, t_guest=20): real switch is still blocked on both sides.
+        CHECK(p.host.cooldown_left(1, 210.0) == 10);
+        CHECK(p.guest_cooldown_left(20.0) == 10);
+        CHECK(!p.guest_pick("t:guestA", 2, 210.0, 20.0, sent) && !sent);
+        CHECK(p.host_role == 1 && p.guest_role == 1);
+
+        // After original expiry (t_host=221, t_guest=31): host and guest agree on 0s left and switch succeeds.
+        CHECK(p.host.cooldown_left(1, 221.0) == 0);
+        CHECK(p.guest_cooldown_left(31.0) == 0);
+        CHECK(p.guest_pick("t:guestA", 2, 221.0, 31.0, sent) && sent);
+        CHECK(p.host_role == 2 && p.guest_role == 2);
+
+        // Real switch at t_host=221 starts a fresh 120s cooldown on both sides.
+        CHECK(p.host.cooldown_left(1, 231.0) == 110);
+        CHECK(p.guest_cooldown_left(41.0) == 110);
+        CHECK(!p.guest_pick("t:guestA", 3, 231.0, 41.0, sent));
+        CHECK(p.host_role == 2 && p.guest_role == 2);
+    }
+
+    // 2. Clock skew in the opposite direction (guest ahead by +8000 s) + reclaim AFTER original cooldown expired.
+    {
+        PeerPair p;
+        p.join("t:guestSkew", 50.0, 8050.0);
+        bool sent = false;
+        CHECK(p.guest_pick("t:guestSkew", 1, 100.0, 8100.0, sent) && sent);
+        p.rejoin("t:guestSkew", 250.0, 9000.0);
+        CHECK(p.host.cooldown_left(1, 250.0) == 0 && p.guest_cooldown_left(9000.0) == 0);
+        // Reclaiming own role after expiry must NOT start a new cooldown on either side.
+        CHECK(p.guest_pick("t:guestSkew", 1, 250.0, 9000.0, sent) && sent);
+        CHECK(p.host.cooldown_left(1, 255.0) == 0 && p.guest_cooldown_left(9005.0) == 0);
+        // Switching to a new role starts a fresh 120 s cooldown on both sides.
+        CHECK(p.guest_pick("t:guestSkew", 3, 255.0, 9005.0, sent) && sent);
+        CHECK(p.host.cooldown_left(1, 265.0) == 110 && p.guest_cooldown_left(9015.0) == 110);
+    }
+
+    // 3. Legacy host fallback (no trailing cooldown bytes): guest defers to host authority so reconnect+reclaim
+    // at t=200 does not locally block a valid switch at t=221, while premature switch at t=210 is host-rejected.
+    {
+        PeerPair p;
+        p.modern_host = false;
+        p.join("t:guestLegacy", 90.0, 90.0);
+        bool sent = false;
+        CHECK(p.guest_pick("t:guestLegacy", 1, 100.0, 100.0, sent) && sent);
+        p.rejoin("t:guestLegacy", 199.0, 5.0);
+        CHECK(p.guest_pick("t:guestLegacy", 1, 200.0, 6.0, sent) && sent);
+        CHECK(!p.guest_pick("t:guestLegacy", 2, 210.0, 16.0, sent) && sent); // host rejects early switch
+        CHECK(p.host_role == 1 && p.guest_role == 1);
+        CHECK(p.guest_cooldown_left(27.0) == 0);
+        CHECK(p.guest_pick("t:guestLegacy", 2, 221.0, 27.0, sent) && sent); // host accepts at t=221
+        CHECK(p.host_role == 2 && p.guest_role == 2);
+    }
+
+    // 4. Adjacent controls: without reconnect works; newcomer reusing vacated slot inherits nothing.
+    {
+        PeerPair p;
+        p.join("t:guestB", 90.0, 90.0);
+        bool sent = false;
+        CHECK(p.guest_pick("t:guestB", 1, 100.0, 100.0, sent) && sent);
+        CHECK(p.host.cooldown_left(1, 221.0) == 0 && p.guest_cooldown_left(221.0) == 0);
+        CHECK(p.guest_pick("t:guestB", 2, 221.0, 221.0, sent) && sent);
+        CHECK(p.host_role == 2 && p.guest_role == 2);
+
+        // Newcomer replaces slot 1 during guestB's new cooldown: gets clean slate (0 cooldown, 0 reclaim).
+        p.host.on_leave(1);
+        p.join("t:guestC", 225.0, 10.0);
+        CHECK(p.host.cooldown_left(1, 225.0) == 0 && p.guest_cooldown_left(10.0) == 0);
+        CHECK(p.guest.reclaim_role_of(1) == 0);
+        CHECK(p.guest_pick("t:guestC", 3, 226.0, 11.0, sent) && sent);
+        CHECK(p.host_role == 3 && p.guest_role == 3);
+    }
+}
+
 int main()
 {
     test_mission_claim_during_despawn();
     test_first_pose();
     test_puppet_spawns();
     test_forget_puppets();
+    test_bug2163_reclaim_cooldown_sync();
     percents();
     scaling();
     kills();

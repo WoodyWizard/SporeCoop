@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <map>
 #include <string>
+#include <vector>
 
 namespace role_logic {
 
@@ -15,6 +16,44 @@ static constexpr double kRoleCycleGraceSecs = 4.0;
 static constexpr double kClientAckTimeoutSecs = 2.0;
 static constexpr double kLegacyAckTimeoutSecs = 1.5;
 static constexpr size_t kMaxSavedKeys = 64;
+static constexpr uint16_t kMaxCooldownTenths = 1200; // 120.0 s in 0.1 s units (BUG-2163)
+
+// Optional trailing per-player cooldown/reclaim metadata appended after net::write_lobby(..., write_acks=true).
+// Uses relative remaining tenths-of-a-second so host and guest never compare absolute machine clocks.
+struct LobbyRoleTail {
+    uint16_t rem_tenths = 0;  // remaining tenths in the 120 s cooldown window (0 = no active window)
+    uint8_t reclaim_role = 0; // verified prior role (1..3) reclaimable from role==0, else 0
+};
+
+template <class Writer>
+inline void write_lobby_role_tail(Writer& w, const std::vector<LobbyRoleTail>& tail)
+{
+    for (const auto& e : tail) {
+        w.u16(std::min(e.rem_tenths, kMaxCooldownTenths));
+        w.u8(e.reclaim_role < 4 ? e.reclaim_role : (uint8_t)0);
+    }
+}
+
+template <class Reader>
+inline bool read_lobby_role_tail(Reader& r, size_t count, std::vector<LobbyRoleTail>& out)
+{
+    out.clear();
+    if (count == 0 || r.left() < count * 3)
+        return false;
+    out.reserve(count);
+    for (size_t i = 0; i < count; i++) {
+        LobbyRoleTail e;
+        e.rem_tenths = std::min(r.u16(), kMaxCooldownTenths);
+        const uint8_t rr = r.u8();
+        e.reclaim_role = rr < 4 ? rr : (uint8_t)0;
+        out.push_back(e);
+    }
+    if (!r.ok()) {
+        out.clear();
+        return false;
+    }
+    return true;
+}
 
 struct RoleCooldownRecord {
     bool picked = false;
@@ -193,6 +232,66 @@ class RoleTracker {
         return std::max(1, (int)std::ceil(kRoleCooldownSecs - elapsed));
     }
 
+    // Verified prior governor role (1..3) that a returning player currently at role==0 may reclaim immediately.
+    uint8_t reclaim_role_of(uint8_t id) const
+    {
+        auto it = slots_.find(id);
+        if (it == slots_.end())
+            return 0;
+        const auto& s = it->second;
+        if (s.role == 0 && s.picked && s.last_role > 0 && s.last_role < 4)
+            return s.last_role;
+        return 0;
+    }
+
+    // Remaining tenths of a second in the full 120 s cooldown window (including the initial 4 s cycle grace).
+    uint16_t window_remaining_tenths(uint8_t id, double now) const
+    {
+        auto it = slots_.find(id);
+        if (it == slots_.end() || !it->second.picked)
+            return 0;
+        const double elapsed = now - it->second.window_start;
+        if (elapsed < 0.0 || elapsed >= kRoleCooldownSecs)
+            return 0;
+        const double rem = kRoleCooldownSecs - elapsed;
+        int tenths = (int)std::ceil(rem * 10.0 - 1e-6);
+        if (tenths < 1)
+            tenths = 1;
+        if (tenths > (int)kMaxCooldownTenths)
+            tenths = (int)kMaxCooldownTenths;
+        return (uint16_t)tenths;
+    }
+
+    LobbyRoleTail lobby_tail_of(uint8_t id, double now) const
+    {
+        return {window_remaining_tenths(id, now), reclaim_role_of(id)};
+    }
+
+    // Synchronize a client slot's local cooldown window from host-authoritative relative remaining time (BUG-2163).
+    void sync_from_host(uint8_t id, const std::string& pkey, uint8_t host_role, const LobbyRoleTail& tail, double now)
+    {
+        auto& s = slots_[id];
+        if (!pkey.empty())
+            s.player_key = pkey;
+        s.role = host_role < 4 ? host_role : (uint8_t)0;
+        const uint8_t rec = (s.role == 0 && tail.reclaim_role > 0 && tail.reclaim_role < 4) ? tail.reclaim_role : (uint8_t)0;
+        const uint16_t clamped = std::min(tail.rem_tenths, kMaxCooldownTenths);
+        if (clamped > 0) {
+            const double rem = (double)clamped / 10.0;
+            s.picked = true;
+            s.last_role = (s.role != 0) ? s.role : rec;
+            s.window_start = now - (kRoleCooldownSecs - rem);
+        } else if (s.role != 0 || rec != 0) {
+            s.picked = true;
+            s.last_role = (s.role != 0) ? s.role : rec;
+            s.window_start = now - kRoleCooldownSecs - 1.0;
+        } else {
+            s.picked = false;
+            s.last_role = 0;
+            s.window_start = now - kRoleCooldownSecs - 1.0;
+        }
+    }
+
   private:
     void save_key_(const PlayerRoleSlot& s)
     {
@@ -220,6 +319,60 @@ class ClientRoleSync {
         pending_seq_ = 0;
         pending_at_ = 0.0;
         prev_cd_ = {};
+        host_cd_known_ = false;
+    }
+
+    bool host_cooldown_known() const { return host_cd_known_; }
+
+    int effective_cooldown_left(const RoleTracker& tracker, uint8_t me, bool is_client, double now) const
+    {
+        if (is_client && !host_cd_known_)
+            return 0;
+        return tracker.cooldown_left(me, now);
+    }
+
+    // Validate and prepare a local role change request. On Host or a host-synced client, enforces local cooldown
+    // (preserving the original timestamp on a verified reclaim). Against legacy hosts without a cooldown trailer,
+    // defers cooldown enforcement to the host so a reconnecting guest is never locked out by a stale local timer.
+    bool prepare_local_change(RoleTracker& tracker, uint8_t me, const std::string& pkey, uint8_t cur_role,
+                              uint8_t new_role, bool is_client, double now, uint16_t& out_req_seq, int& out_rem_secs)
+    {
+        out_req_seq = 0;
+        out_rem_secs = 0;
+        if (new_role >= 4 || new_role == cur_role)
+            return false;
+        const auto prev_cd = tracker.snapshot_cooldown(me);
+        if (is_client && !host_cd_known_) {
+            tracker.set_role_raw(me, new_role);
+            out_req_seq = begin_request(cur_role, new_role, prev_cd, now);
+            return true;
+        }
+        if (!tracker.try_change(me, pkey, new_role, now, 0, &out_rem_secs))
+            return false;
+        if (is_client)
+            out_req_seq = begin_request(cur_role, new_role, prev_cd, now);
+        return true;
+    }
+
+    // Apply a decoded MSG_LOBBY row for this client, synchronizing host-authoritative cooldown when present.
+    ClientSyncOutcome apply_lobby_update(RoleTracker& tracker, uint8_t me, const std::string& pkey, uint8_t host_role,
+                                         uint16_t host_ack, bool has_acks, bool has_tail, const LobbyRoleTail& tail,
+                                         double now, uint8_t& out_role)
+    {
+        const auto out = on_host_lobby(host_role, host_ack, has_acks, now, out_role);
+        if (out == ClientSyncOutcome::KeepPending) {
+            tracker.set_role_raw(me, out_role);
+            return out;
+        }
+        host_cd_known_ = has_tail;
+        if (has_tail) {
+            tracker.sync_from_host(me, pkey, out_role, tail, now);
+        } else {
+            tracker.set_role_raw(me, out_role);
+            if (out == ClientSyncOutcome::Rejected)
+                tracker.restore_cooldown(me, prev_cd_);
+        }
+        return out;
     }
 
     uint16_t begin_request(uint8_t prev_role, uint8_t want_role, const RoleCooldownRecord& prev_cd, double now)
@@ -285,6 +438,7 @@ class ClientRoleSync {
     uint16_t next_seq_ = 0;
     double pending_at_ = 0.0;
     RoleCooldownRecord prev_cd_{};
+    bool host_cd_known_ = false;
 };
 
 } // namespace role_logic
