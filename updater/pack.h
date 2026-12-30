@@ -49,6 +49,8 @@ std::vector<uint8_t> write_pack(const Pack& p); // tests (the release pack is ma
 // "0.5.1" vs "0.5.0": -1, 0, 1 (a leading "v" is ignored; missing parts are 0;
 // BUG-1764: SemVer prerelease suffixes after '-' sort before final releases)
 int compare_versions(const std::string& a, const std::string& b);
+// BUG-2184: true when version carries a SemVer prerelease suffix after '-' (ignoring '+build')
+bool is_prerelease_version(const std::string& version);
 
 // BUG-1764: expected download URL prefix derived from api_url:
 //   "https://api.github.com/repos/O/R/releases/..." -> "https://github.com/O/R/releases/download/"
@@ -66,6 +68,7 @@ struct Release {
     std::string setup_url, page_url;   // SporeCoopSetup.exe, the release page
     bool from_web = false;             // BUG-0392: found through the release page, not the API
     bool prerelease = false;           // BUG-1545: marked prerelease on GitHub
+    bool unverified_stable = false;    // BUG-2184: Atom feed entry without verified /releases/latest status
 };
 bool parse_release(const std::string& json, Release& out, const std::string& api_url = {});
 // BUG-1545: list of installable releases (those with a .pack and SHA256SUMS.txt, drafts skipped)
@@ -77,6 +80,10 @@ std::string releases_api_url(const std::string& api_url);
 std::string web_releases_atom_url(const std::string& api_url);
 // BUG-1545: fallback release list from GitHub's releases.atom feed when the API refuses (403 / 429)
 bool parse_releases_atom(const std::string& web_latest, const std::string& atom_xml, std::vector<Release>& out);
+// BUG-2184: reconcile Atom feed entries with optional verified /releases/latest result (nullptr = redirect failed)
+void reconcile_atom_releases(std::vector<Release>& out, const Release* latest_rel);
+// BUG-2184: newest verified non-prerelease in `list`, or nullptr when no verified stable release is known
+const Release* default_stable_release(const std::vector<Release>& list);
 // find a release matching `version` (optional leading 'v'/'V' ignored)
 bool find_release(const std::vector<Release>& list, const std::string& version, Release& out);
 

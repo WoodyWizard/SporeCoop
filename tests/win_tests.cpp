@@ -1620,6 +1620,7 @@ struct FakeRel {
 struct FakeGithub {
     int api_status = 403;          // the API's answer (200: a JSON release)
     int web_status = 302;          // the release page: 302 to the tag, else this status
+    int atom_status = 0;           // 0 = follow web_status (200 when 302), else explicit HTTP status for releases.atom
     bool relative = false;         // the redirect's Location without the origin
     std::string tag = "v0.12.0";
     std::vector<uint8_t> pack;     // served as SporeCoop-<tag without v>.pack
@@ -1673,21 +1674,26 @@ static void gh_answer(SOCKET c)
     }
     if (path == "/repos" + repo + "/latest") {
         g_gh.api_hits++;
-        if (g_gh.api_status == 200) {
+        if (g_gh.api_status == 200 && !g_gh.tag.empty()) {
             status = "200 OK";
             std::string dl = base + repo + "/download/" + g_gh.tag + "/";
             body = "{\"tag_name\":\"" + g_gh.tag + "\",\"html_url\":\"" + base + repo + "/tag/" + g_gh.tag +
                    "\",\"assets\":[{\"browser_download_url\":\"" + dl + "SporeCoop-" + ver +
                    ".pack\"},{\"browser_download_url\":\"" + dl + "SHA256SUMS.txt\"}]}";
+        } else if (g_gh.api_status == 200) {
+            status = "404 Not Found";
+            body = "{\"message\":\"Not Found\"}";
         } else {
             status = std::to_string(g_gh.api_status) + (g_gh.api_status == 429 ? " Too Many Requests" : " Forbidden");
             body = "{\"message\":\"API rate limit exceeded for 127.0.0.1.\"}";
         }
     } else if (path == repo + "/latest") {
         g_gh.web_hits++;
-        if (g_gh.web_status == 302) {
+        if (g_gh.web_status == 302 && !g_gh.tag.empty()) {
             status = "302 Found";
             extra = "Location: " + (g_gh.relative ? std::string() : base) + repo + "/tag/" + g_gh.tag + "\r\n";
+        } else if (g_gh.web_status == 302) {
+            status = "404 Not Found";
         } else
             status = std::to_string(g_gh.web_status) + " Refused";
     } else if (path == repo + "/tag/" + g_gh.tag) {
@@ -1716,7 +1722,8 @@ static void gh_answer(SOCKET c)
         }
     } else if (!g_gh.list.empty() && path == repo + ".atom") {
         g_gh.atom_hits++;
-        if (g_gh.web_status == 302) {
+        int astat = g_gh.atom_status ? g_gh.atom_status : (g_gh.web_status == 302 ? 200 : g_gh.web_status);
+        if (astat == 200) {
             status = "200 OK";
             body = "<?xml version=\"1.0\"?><feed>";
             for (const auto& r : g_gh.list)
@@ -1724,7 +1731,7 @@ static void gh_answer(SOCKET c)
                     body += "<entry><link rel=\"alternate\" href=\"" + base + repo + "/tag/" + r.tag + "\"/></entry>";
             body += "</feed>";
         } else
-            status = std::to_string(g_gh.web_status) + " Refused";
+            status = std::to_string(astat) + " Refused";
     } else if (path == repo + "/download/" + g_gh.tag + "/SHA256SUMS.txt") {
         g_gh.asset_hits++;
         status = "200 OK";
@@ -1805,6 +1812,7 @@ static void gh_release(const std::string& version, const std::string& pack_versi
                 std::string(64, 'c') + "  SporeCoopSetup.exe\n";
     g_gh.api_status = 403;
     g_gh.web_status = 302;
+    g_gh.atom_status = 0;
     g_gh.relative = false;
     g_gh.api_hits = g_gh.web_hits = g_gh.asset_hits = g_gh.tag_hits = g_gh.list_hits = g_gh.atom_hits = 0;
     g_gh.list.clear();
@@ -2053,6 +2061,9 @@ static void gh_set_list(const std::vector<RelSpec>& specs, int api_status = 200)
         r.sums = h + "  SporeCoop-" + sp.ver + ".pack\n";
         g_gh.list.push_back(std::move(r));
     }
+    g_gh.tag.clear();
+    g_gh.pack.clear();
+    g_gh.sums.clear();
     for (const auto& r : g_gh.list)
         if (!r.draft && !r.prerelease) {
             g_gh.tag = r.tag;
@@ -2062,6 +2073,7 @@ static void gh_set_list(const std::vector<RelSpec>& specs, int api_status = 200)
         }
     g_gh.api_status = api_status;
     g_gh.web_status = 302;
+    g_gh.atom_status = 0;
     g_gh.api_hits = g_gh.web_hits = g_gh.asset_hits = g_gh.tag_hits = g_gh.list_hits = g_gh.atom_hits = 0;
     g_gh.fail_path.clear();
     g_gh.fail_left = g_gh.fail_hits = 0;
@@ -2175,6 +2187,81 @@ static void test_version_picker()
         CloseHandle(pi2.hProcess);
         CloseHandle(pi2.hThread);
     }
+}
+
+// BUG-2184: Atom feed without a verified /releases/latest redirect must not silently promote a preview
+static void test_atom_unverified_default()
+{
+    printf("updater: unverified Atom feed never promotes a preview as default (BUG-2184)\n");
+    if (g_gh_port == 0 && !gh_start()) {
+        printf("  FAIL no local server\n");
+        g_fail++;
+        return;
+    }
+    std::vector<upd::Release> list;
+    std::string err;
+
+    // 1. Control: API 403, Atom 200 (0.9.0-rc1 then 0.8.15), /releases/latest 302 -> 0.8.15
+    gh_set_list({{"0.9.0-rc1", true, false}, {"0.8.15", false, false}}, 403);
+    CHECK(upd::list_releases(gh_api(), list, err) && list.size() == 2);
+    CHECK(list[0].version == "0.9.0-rc1" && list[0].prerelease && !list[0].unverified_stable);
+    CHECK(list[1].version == "0.8.15" && !list[1].prerelease && !list[1].unverified_stable);
+    const upd::Release* def = inst::default_release(list);
+    CHECK(def && def->version == "0.8.15");
+
+    // 2. Regression: API 403, Atom 200 (0.9.0-rc1 then 0.8.15), /releases/latest redirect FAILS (503)
+    gh_set_list({{"0.9.0-rc1", true, false}, {"0.8.15", false, false}}, 403);
+    {
+        std::lock_guard<std::mutex> l(g_gh_mu);
+        g_gh.atom_status = 200;
+        g_gh.web_status = 503;
+    }
+    CHECK(upd::list_releases(gh_api(), list, err) && list.size() == 2);
+    CHECK(list[0].version == "0.9.0-rc1" && list[0].prerelease && list[0].unverified_stable);
+    CHECK(list[1].version == "0.8.15" && !list[1].prerelease && list[1].unverified_stable);
+    CHECK(inst::default_release(list) == nullptr);
+    // Default (no /version:) install fails safely rather than silently installing 0.9.0-rc1
+    std::wstring g = fake_game(L"bug2184_unverified");
+    inst::Options o;
+    o.pack_dir = fresh_dir(L"bug2184_dl");
+    o.api = gh_api();
+    upd::ReleaseBox box;
+    std::string msg;
+    CHECK(inst::do_install(g, o, box, msg) == inst::Result::Failed);
+    CHECK(upd::installed_version(g).empty());
+    // Explicit preview selection still succeeds when the user asks for 0.9.0-rc1 directly
+    o.version = "0.9.0-rc1";
+    CHECK(inst::do_install(g, o, box, msg) == inst::Result::Ok && all_of_version(g, "0.9.0-rc1"));
+    CHECK(!box.get().ok && box.get().releases.size() == 2);
+    // Explicit stable selection (0.8.15) with downgrade also succeeds
+    o.version = "0.8.15";
+    o.downgrade = true;
+    CHECK(inst::do_install(g, o, box, msg) == inst::Result::Ok && all_of_version(g, "0.8.15"));
+
+    // 3. Unhyphenated Atom head when redirect fails: still unverified, never auto-promoted
+    gh_set_list({{"0.9.0", true, false}, {"0.8.15", false, false}}, 403);
+    {
+        std::lock_guard<std::mutex> l(g_gh_mu);
+        g_gh.atom_status = 200;
+        g_gh.web_status = 403;
+    }
+    CHECK(upd::list_releases(gh_api(), list, err) && list.size() == 2);
+    CHECK(list[0].unverified_stable && list[1].unverified_stable);
+    CHECK(inst::default_release(list) == nullptr);
+
+    // 4. API 200 with ONLY prereleases (no known stable release): default_release is nullptr, explicit preview works
+    gh_set_list({{"0.9.0-rc1", true, false}, {"0.9.0-beta1", true, false}}, 200);
+    CHECK(upd::list_releases(gh_api(), list, err) && list.size() == 2);
+    CHECK(inst::default_release(list) == nullptr);
+    std::wstring g2 = fake_game(L"bug2184_preonly");
+    inst::Options o2;
+    o2.pack_dir = fresh_dir(L"bug2184_dl2");
+    o2.api = gh_api();
+    upd::ReleaseBox box2;
+    CHECK(inst::do_install(g2, o2, box2, msg) == inst::Result::Failed);
+    CHECK(upd::installed_version(g2).empty());
+    o2.version = "0.9.0-rc1";
+    CHECK(inst::do_install(g2, o2, box2, msg) == inst::Result::Ok && all_of_version(g2, "0.9.0-rc1"));
 }
 
 // ---------------- BUG-0851: the uninstaller ----------------
@@ -2652,6 +2739,7 @@ int main(int argc, char** argv)
     test_retry();
     test_setup_retry();
     test_version_picker();
+    test_atom_unverified_default();
     test_loader_cyrillic_spaces_and_security();
     test_native_win_stack_and_unicode_paths();
     rmtree(g_tmp);

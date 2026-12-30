@@ -327,6 +327,13 @@ void rebuild_versions()
         sel = find_idx(lp_ver);
     if (sel < 0 && ri.ok)
         sel = find_idx(ri.rel.version);
+    if (sel < 0 && !ri.ok && !list.empty()) {
+        // BUG-2184: releases are listed, but no verified stable default is known: do not auto-select list[0]
+        std::string prompt = "Choose a version (latest stable unknown)";
+        SendMessageW(g_ver, CB_INSERTSTRING, 0, (LPARAM)upd::widen(prompt).c_str());
+        g_ver_values.insert(g_ver_values.begin(), "");
+        sel = 0;
+    }
     if (sel < 0)
         sel = 0;
     SendMessageW(g_ver, CB_SETCURSEL, sel, 0);
@@ -406,13 +413,16 @@ void refresh()
     std::string latest = ri.ok ? "Newest release: SporeCoop " + ri.rel.version +
                                      (ri.rel.from_web ? " (from the release page)" : "")
                          : !ri.done ? "Newest release: checking GitHub..."
-                                    : "Newest release: GitHub not reachable (" + ri.err + ")";
+                         : !ri.releases.empty()
+                               ? "Newest release: unknown (" + (ri.err.empty() ? std::string("choose a version below") : ri.err) + ")"
+                               : "Newest release: GitHub not reachable (" + ri.err + ")";
     SetWindowTextW(g_latest, upd::widen(latest).c_str());
     // BUG-0094 / BUG-1545: the version the button installs: the chosen version from the dropdown, or
     // the pack next to the setup / GitHub's newest release
+    std::string lp_ver = local_pack_version(g_opt.inst);
     std::string next = (inst::g_version_pick_fix && !g_selected_ver.empty())
                            ? g_selected_ver
-                           : local_pack_version(g_opt.inst);
+                           : lp_ver;
     if ((!inst::g_version_pick_fix || g_selected_ver.empty()) && ri.ok &&
         (next.empty() || upd::compare_versions(ri.rel.version, next) > 0))
         next = ri.rel.version;
@@ -424,9 +434,15 @@ void refresh()
                       : cmp < 0 && inst::g_fix ? "Install older " + next
                                                : (next.empty() ? "Reinstall" : "Reinstall " + next);
     SetWindowTextW(g_install, upd::widen(btn).c_str());
+    bool any_ver = false;
+    for (const auto& s : g_ver_values)
+        if (!s.empty())
+            any_ver = true;
+    bool need_choice = inst::g_version_pick_fix && ri.done && !ri.ok && !ri.releases.empty() &&
+                       g_selected_ver.empty() && lp_ver.empty();
     if (g_ver)
-        EnableWindow(g_ver, inst::g_version_pick_fix && !g_busy && !g_ver_values.empty() && !g_ver_values[0].empty());
-    EnableWindow(g_install, is_game(root) && !unsupported && !g_busy);
+        EnableWindow(g_ver, inst::g_version_pick_fix && !g_busy && any_ver);
+    EnableWindow(g_install, is_game(root) && !unsupported && !g_busy && !need_choice);
     EnableWindow(g_remove, is_game(root) && inst::has_sporecoop(root) && !g_busy); // BUG-0851: also half removed
     if (g_close && inst::g_fix) // BUG-0139: no closing while files are swapped
         EnableWindow(g_close, !g_busy);
@@ -446,12 +462,17 @@ DWORD WINAPI check_thread(void* p)
     std::unique_ptr<CheckCtx> ctx((CheckCtx*)p);
     upd::ReleaseInfo ri;
     if (ctx->version_pick) {
-        ri.ok = upd::list_releases(ctx->api, ri.releases, ri.err, ctx->cancel.get());
-        if (ri.ok) {
-            if (const upd::Release* def = inst::default_release(ri.releases))
+        bool listed = upd::list_releases(ctx->api, ri.releases, ri.err, ctx->cancel.get());
+        if (listed) {
+            if (const upd::Release* def = inst::default_release(ri.releases)) {
                 ri.rel = *def;
-            else
+                ri.ok = true;
+                ri.err.clear();
+            } else {
                 ri.ok = false;
+                if (ri.err.empty())
+                    ri.err = "no stable release found";
+            }
         }
     } else {
         ri.ok = upd::latest_release(ctx->api, ri.rel, ri.err, ctx->cancel.get());
@@ -509,6 +530,13 @@ void start_job(bool uninstall, bool downgrade = false, bool skip_running_check =
 {
     if (g_busy)
         return;
+    if (!uninstall && inst::g_version_pick_fix) {
+        upd::ReleaseInfo ri = g_rel->get();
+        if (ri.done && !ri.ok && !ri.releases.empty() && g_selected_ver.empty() && local_pack_version(g_opt.inst).empty()) {
+            SetWindowTextW(g_status, L"Choose a version from the list before installing.");
+            return;
+        }
+    }
     if (!skip_running_check && !g_test_mode && game_running() &&
         MessageBoxW(g_wnd, L"Spore is running. Close it first for a clean install.\n\nContinue anyway?",
                     L"SporeCoop Setup", MB_YESNO | MB_ICONWARNING) != IDYES)
@@ -698,7 +726,8 @@ LRESULT CALLBACK wndproc(HWND w, UINT m, WPARAM wp, LPARAM lp)
         upd::ReleaseInfo ri = g_rel->get();
         wchar_t st[8] = {};
         GetWindowTextW(g_status, st, 8);
-        if (inst::g_ga_fix && ri.done && !ri.ok && !g_busy && !st[0] && inst::local_pack(g_opt.inst).empty())
+        if (inst::g_ga_fix && ri.done && !ri.ok && ri.releases.empty() && !g_busy && !st[0] &&
+            inst::local_pack(g_opt.inst).empty())
             SetWindowTextW(g_status, upd::widen(std::string("GitHub does not answer. ") + inst::kManualInstall).c_str());
         return 0;
     }

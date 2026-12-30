@@ -15,10 +15,7 @@ bool g_version_pick_fix = true; // not a lab switch: setup only (BUG-1545; setup
 
 const upd::Release* default_release(const std::vector<upd::Release>& list)
 {
-    for (const auto& r : list)
-        if (!r.prerelease)
-            return &r;
-    return list.empty() ? nullptr : &list[0];
+    return upd::default_stable_release(list);
 }
 
 static bool exists(const std::wstring& p) { return GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES; }
@@ -325,11 +322,16 @@ Result do_install(const std::wstring& root, const Options& opt, upd::ReleaseBox&
                     std::string list_err;
                     if (upd::list_releases(opt.api, list, list_err)) {
                         ri.releases = list;
-                        if (!ri.ok)
-                            if (const upd::Release* def = default_release(list))
+                        if (!ri.ok) {
+                            if (const upd::Release* def = default_release(list)) {
                                 ri.rel = *def;
-                        ri.ok = ri.done = true;
-                        ri.err.clear();
+                                ri.ok = true;
+                                ri.err.clear();
+                            } else if (!list_err.empty()) {
+                                ri.err = list_err;
+                            }
+                        }
+                        ri.done = true;
                         box.merge(ri);
                         found = upd::find_release(list, want, target);
                     } else {

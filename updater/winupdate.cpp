@@ -341,9 +341,14 @@ bool latest_release(const std::string& api_url, Release& out, std::string& err, 
     std::vector<uint8_t> body;
     std::string api_err;
     if (http_get(api_url, body, api_err, {}, 4u << 20, cancel)) {
-        if (parse_release(std::string(body.begin(), body.end()), out, api_url))
-            return true;
-        api_err = "no release found";
+        if (parse_release(std::string(body.begin(), body.end()), out, api_url)) {
+            if (!out.prerelease)
+                return true;
+            out = Release{};
+            api_err = "no stable release found";
+        } else {
+            api_err = "no release found";
+        }
     }
     err = api_err;
     if (cancel && cancel->load())
@@ -392,19 +397,19 @@ bool list_releases(const std::string& api_url, std::vector<Release>& out, std::s
             std::string atom_err;
             if (http_get(atom_url, body, atom_err, {}, 4u << 20, cancel) &&
                 parse_releases_atom(web, std::string(body.begin(), body.end()), out)) {
-                // BUG-1764: releases.atom does not carry prerelease flags; query /releases/latest
-                // redirect so newer prereleases are marked prerelease and not promoted as (latest)
+                // BUG-1764 / BUG-2184: releases.atom does not carry prerelease flags. Query /releases/latest
+                // to verify the stable default; when the redirect fails, keep entries selectable for explicit
+                // choice while leaving stable default unverified so previews are never promoted automatically.
                 std::string loc, loc_err;
                 Release latest_rel;
                 if (http_location(web, loc, loc_err, cancel) && release_from_redirect(web, loc, latest_rel)) {
-                    for (auto& r : out) {
-                        if (compare_versions(r.version, latest_rel.version) > 0 ||
-                            (r.version.find('-') != std::string::npos &&
-                             compare_versions(r.version, latest_rel.version) != 0))
-                            r.prerelease = true;
-                    }
+                    reconcile_atom_releases(out, &latest_rel);
+                    err.clear();
+                } else {
+                    reconcile_atom_releases(out, nullptr);
+                    err = !loc_err.empty() ? "cannot verify latest stable release: " + loc_err
+                                           : "cannot verify latest stable release from the release page";
                 }
-                err.clear();
                 return true;
             }
         }

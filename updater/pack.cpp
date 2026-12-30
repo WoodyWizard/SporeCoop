@@ -406,6 +406,18 @@ int compare_versions(const std::string& a, const std::string& b)
     return px.size() < py.size() ? -1 : px.size() > py.size() ? 1 : 0;
 }
 
+bool is_prerelease_version(const std::string& version)
+{
+    std::string s = version;
+    if (!s.empty() && (s[0] == 'v' || s[0] == 'V'))
+        s.erase(0, 1);
+    size_t plus = s.find('+');
+    if (plus != std::string::npos)
+        s.resize(plus);
+    size_t dash = s.find('-');
+    return dash != std::string::npos && dash + 1 < s.size();
+}
+
 namespace {
 
 constexpr const char* kDefaultDownloadPrefix = "https://github.com/WoodyWizard/SporeCoop/releases/download/";
@@ -1092,6 +1104,9 @@ bool parse_releases_atom(const std::string& web_latest, const std::string& respo
                         if (same_repo) {
                             Release r;
                             if (release_from_redirect(web_latest, aval, r)) {
+                                r.unverified_stable = true;
+                                if (is_prerelease_version(r.version))
+                                    r.prerelease = true;
                                 bool dup = false;
                                 for (const auto& x : out)
                                     if (ieq_ascii(x.version, r.version)) {
@@ -1110,6 +1125,42 @@ bool parse_releases_atom(const std::string& web_latest, const std::string& respo
         pos = ee + 8;
     }
     return !out.empty();
+}
+
+void reconcile_atom_releases(std::vector<Release>& out, const Release* latest_rel)
+{
+    if (latest_rel && !latest_rel->version.empty()) {
+        Release existing;
+        if (!find_release(out, latest_rel->version, existing)) {
+            Release stable = *latest_rel;
+            stable.prerelease = false;
+            stable.unverified_stable = false;
+            out.push_back(std::move(stable));
+        }
+        for (auto& r : out) {
+            r.unverified_stable = false;
+            if (ieq_ascii(r.version, latest_rel->version) ||
+                (!is_prerelease_version(r.version) && compare_versions(r.version, latest_rel->version) == 0)) {
+                r.prerelease = false;
+            } else if (compare_versions(r.version, latest_rel->version) > 0 || is_prerelease_version(r.version)) {
+                r.prerelease = true;
+            }
+        }
+        return;
+    }
+    for (auto& r : out) {
+        r.unverified_stable = true;
+        if (is_prerelease_version(r.version))
+            r.prerelease = true;
+    }
+}
+
+const Release* default_stable_release(const std::vector<Release>& list)
+{
+    for (const auto& r : list)
+        if (!r.prerelease && !r.unverified_stable)
+            return &r;
+    return nullptr;
 }
 
 bool find_release(const std::vector<Release>& list, const std::string& version, Release& out)

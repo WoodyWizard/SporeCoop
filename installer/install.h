@@ -87,7 +87,7 @@ extern bool g_uninstall_fix; // not a lab switch: setup only
 // tests: false = the installer before BUG-1545 (no version selection: always latest / local pack; setup `/oldverpick`, win_tests --old-verpick)
 extern bool g_version_pick_fix; // not a lab switch: setup only
 
-// newest non-prerelease in `list`, or list[0] when all are prereleases (nullptr if empty)
+// BUG-2184: newest verified non-prerelease in `list`, or nullptr when no verified stable release is known
 const upd::Release* default_release(const std::vector<upd::Release>& list);
 
 } // namespace inst

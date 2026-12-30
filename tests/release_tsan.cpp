@@ -82,6 +82,42 @@ int main(int argc, char** argv)
     upd::ReleaseInfo last = box.get();
     bool ok = last.ok && (last.rel.version == "0.8.0.1234567890123456" || last.rel.version == "0.9.0.6543210987654321");
     ok &= merge_ok;
+    // BUG-2184: Atom feed parsing and stable default resolution
+    {
+        bool b2184 = true;
+        const std::string web = "https://github.com/WoodyWizard/SporeCoop/releases/latest";
+        const std::string xml =
+            R"(<?xml version="1.0"?><feed>)"
+            R"(<entry><link rel="alternate" href="/WoodyWizard/SporeCoop/releases/tag/v0.9.0-rc1"/></entry>)"
+            R"(<entry><link rel="alternate" href="/WoodyWizard/SporeCoop/releases/tag/v0.8.15"/></entry>)"
+            R"(</feed>)";
+        std::vector<upd::Release> list;
+        b2184 &= upd::parse_releases_atom(web, xml, list) && list.size() == 2;
+        b2184 &= list[0].version == "0.9.0-rc1" && list[0].prerelease && list[0].unverified_stable;
+        b2184 &= list[1].version == "0.8.15" && !list[1].prerelease && list[1].unverified_stable;
+        // Redirect failed: keep entries for explicit preview choice, no verified default
+        upd::reconcile_atom_releases(list, nullptr);
+        b2184 &= upd::default_stable_release(list) == nullptr;
+        upd::Release explicit_preview;
+        b2184 &= upd::find_release(list, "0.9.0-rc1", explicit_preview) && explicit_preview.prerelease;
+        // Redirect succeeded -> v0.8.15: marks 0.9.0-rc1 prerelease and verifies 0.8.15 as default
+        upd::Release latest;
+        b2184 &= upd::release_from_redirect(web, "/WoodyWizard/SporeCoop/releases/tag/v0.8.15", latest);
+        upd::reconcile_atom_releases(list, &latest);
+        const upd::Release* def = upd::default_stable_release(list);
+        b2184 &= def != nullptr && def->version == "0.8.15" && list[0].prerelease && !list[0].unverified_stable &&
+                 !list[1].unverified_stable;
+        // API prerelease-only list has no stable default
+        std::vector<upd::Release> pre_only;
+        const std::string pre_json =
+            R"([{"tag_name":"v0.9.0-rc1","draft":false,"prerelease":true,"assets":[)"
+            R"({"browser_download_url":"https://github.com/WoodyWizard/SporeCoop/releases/download/v0.9.0-rc1/SporeCoop-0.9.0-rc1.pack"},)"
+            R"({"browser_download_url":"https://github.com/WoodyWizard/SporeCoop/releases/download/v0.9.0-rc1/SHA256SUMS.txt"}]}])";
+        b2184 &= upd::parse_releases(pre_json, pre_only) && pre_only.size() == 1 &&
+                 upd::default_stable_release(pre_only) == nullptr;
+        printf("BUG-2184 atom/default: %s\n", b2184 ? "ok" : "FAILED");
+        ok &= b2184;
+    }
     printf("%s (read %zu chars)\n", ok ? "ALL OK" : "FAILED", seen);
     return ok ? 0 : 1;
 }
