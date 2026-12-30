@@ -333,8 +333,10 @@ static bool g_act_gather_has_pos = false;
 static net::Vec3 g_act_gather_pos{};
 static creations::Key g_last_own_captain{};
 static double g_last_vehicle_send = -1e9;
+static VehicleStreamRotator g_vehicle_rotator;
 static std::unordered_map<uint32_t, game::LiveRef> g_paired_vehicles; // host_key -> local vehicle LiveRef
 static std::unordered_map<uint32_t, uint32_t> g_vehicle_local_to_host; // local vehicle serial -> host_key (BUG-1738)
+static RetiredVehicleKeys g_retired_vehicles;                          // dead/deleted vehicle host_keys in current run (BUG-2167)
 static FollowerProposalDedup g_proposal_dedup;                         // follower goal proposal dedup (BUG-1737)
 static Kind6HoldTracker g_kind6_holds;                                 // per-peer Kind 6 hold tracker (prevents ping-pong)
 static PoisonDotTracker g_poison_dots;                                 // deduplicated 0.25 s Poison Blade DoTs (damageType 7)
@@ -447,7 +449,7 @@ struct AdvNativeJob {
     net::Vec3 vec_pos{};
     net::Quat vec_rot{0.f, 0.f, 0.f, 1.f};
     std::vector<DeferredActorAnim> actor_anims;
-    ext::VehicleBatch vehicles;
+    PendingVehicleSync vehicles;
 };
 constexpr size_t kMaxAdvNativeJobs = 256;
 static std::deque<AdvNativeJob> g_adv_jobs;
@@ -471,27 +473,7 @@ static bool queue_adv_job(AdvNativeJob job)
     if (job.kind == AdvJobKind::SyncVehicles) {
         for (auto& existing : g_adv_jobs) {
             if (existing.kind == AdvJobKind::SyncVehicles && existing.run_id == job.run_id) {
-                std::unordered_map<uint32_t, ext::VehicleSample> merged;
-                merged.reserve(existing.vehicles.vehicles.size() + job.vehicles.vehicles.size());
-                for (const auto& s : existing.vehicles.vehicles)
-                    merged[s.host_key] = s;
-                for (const auto& s : job.vehicles.vehicles) {
-                    auto mit = merged.find(s.host_key);
-                    if (mit != merged.end() && (mit->second.flags & wire::adventure::kActorFlagDead) != 0) {
-                        ext::VehicleSample keep = s;
-                        keep.flags |= wire::adventure::kActorFlagDead;
-                        mit->second = keep;
-                    } else {
-                        merged[s.host_key] = s;
-                    }
-                }
-                existing.vehicles.time_ms = job.vehicles.time_ms;
-                existing.vehicles.vehicles.clear();
-                for (const auto& kv : merged) {
-                    if (existing.vehicles.vehicles.size() >= ext::kMaxVehiclesPerBatch)
-                        break;
-                    existing.vehicles.vehicles.push_back(kv.second);
-                }
+                existing.vehicles.merge_from(job.vehicles);
                 coalesced = true;
                 break;
             }
@@ -1381,6 +1363,7 @@ static void reset_guest_run_state(void* pm, bool reset_journal, bool preserve_li
     g_driven.clear();
     g_paired_vehicles.clear();
     g_vehicle_local_to_host.clear();
+    g_retired_vehicles.clear();
     g_proposal_dedup.reset();
     g_guest_journal.reset_local_holds(g_kind6_holds, my_id(), preserve_lives);
     g_adv_jobs.clear();
@@ -1424,6 +1407,8 @@ static void reset_adventure_state(const char* why)
     g_driven.clear();
     g_paired_vehicles.clear();
     g_vehicle_local_to_host.clear();
+    g_retired_vehicles.clear();
+    g_vehicle_rotator.reset();
     g_proposal_dedup.reset();
     g_kind6_holds.reset();
     g_adv_jobs.clear();
@@ -1927,6 +1912,8 @@ static void host_start_fresh_run(void* pm, int32_t act, int32_t state, const cha
     g_mirrored_bldg_deaths.clear();
     g_paired_vehicles.clear();
     g_vehicle_local_to_host.clear();
+    g_retired_vehicles.clear();
+    g_vehicle_rotator.reset();
     g_kind6_holds.reset();
     g_adv_jobs.clear();
     g_poison_dots.clear();
@@ -3218,8 +3205,10 @@ static void SK_THISCALL h_SetCurrentAct(void* play, int act, bool skip_setup)
             }
         }
     } else if (is_run_follower()) {
-        if (g_jump_queued_act == act)
+        if (g_jump_queued_act == act) {
             g_jump_queued_act = -1;
+            g_retired_vehicles.clear();
+        }
         // Give newly activated act creatures a fresh grace window before guest_extras culling or missing-actor spawns.
         g_pairing.reset_unpaired_timers();
         g_unpaired_hosts.reset();
@@ -3429,6 +3418,8 @@ static void mark_mirrored_object_dead(void* obj, uint32_t obj_id)
                 if (obj_id == 0)
                     obj_id = it->second.obj_id;
             }
+            if (auto vit = g_vehicle_local_to_host.find(ser); vit != g_vehicle_local_to_host.end())
+                g_retired_vehicles.retire(vit->second);
         }
     }
     if (obj_id != 0) {
@@ -3599,7 +3590,7 @@ static void* find_scenario_object_near(uint32_t obj_id, int32_t class_id, const 
         void* best;
     } q{obj_id, class_id, {pos[0], pos[1], pos[2]}, want_noun,
         (pos[0] != 0.f || pos[1] != 0.f || pos[2] != 0.f), exclude_serials, 1e30f, nullptr};
-    game::for_each_object(
+    game::for_each_live_object(
         [](void* obj, uint32_t noun, void* u) {
             auto* q = static_cast<Q*>(u);
             if (q->want_noun != 0 && noun != q->want_noun)
@@ -4281,7 +4272,7 @@ static void apply_time_sync_native(const ext::TimeSync& ts, uint8_t from_peer = 
     }
 }
 
-// ---------------- GA Vehicles Sync (0x018C6DE8, BUG-1653) ----------------
+// ---------------- GA Vehicles Sync (0x018C6DE8, BUG-1653, BUG-2167) ----------------
 static void leader_stream_vehicles(double now, int32_t state)
 {
     if (!play_full_enabled() || !is_run_leader() || !is_live_play(state) || !g_host_journal.active() ||
@@ -4294,13 +4285,11 @@ static void leader_stream_vehicles(double now, int32_t state)
     struct Gather {
         std::vector<ext::VehicleSample> list;
     } g;
-    game::for_each_object(
+    game::for_each_live_object(
         [](void* obj, uint32_t noun, void* u) {
             if (noun != kVehicleNoun)
                 return true;
             auto* g = static_cast<Gather*>(u);
-            if (g->list.size() >= ext::kMaxVehiclesPerBatch)
-                return false;
             uint32_t mh = 0;
             int32_t cls = -1;
             if (!read_scenario_identity(obj, mh, cls))
@@ -4336,47 +4325,86 @@ static void leader_stream_vehicles(double now, int32_t state)
         },
         &g);
 
-    if (g.list.empty())
+    auto selected = g_vehicle_rotator.select_batch(std::move(g.list));
+    if (selected.empty())
         return;
     ext::VehicleBatch batch;
     batch.hdr = {g_host_journal.mission, g_host_journal.run_id};
     batch.time_ms = net::now_ms();
-    batch.vehicles = std::move(g.list);
+    batch.vehicles = std::move(selected);
     broadcast_adv_u8(ext::K_VEHICLES, batch, false);
     g_vehicle_batches++;
 }
 
-static void follower_apply_vehicles(const ext::VehicleBatch& batch)
+static void follower_apply_vehicles(const PendingVehicleSync& pending)
 {
     g_vehicle_batches++;
-    // Prune dead paired vehicles so local serials can be reused cleanly and never alias (BUG-1738).
+    // Prune dead paired vehicles so local serials can be reused cleanly and never alias (BUG-1738),
+    // and retire their host keys so delayed SyncVehicles cannot re-pair or revive deleted vehicles (BUG-2167).
     for (auto it = g_paired_vehicles.begin(); it != g_paired_vehicles.end();) {
         if (!game::live(it->second)) {
             g_vehicle_local_to_host.erase(it->second.serial);
+            g_retired_vehicles.retire(it->first);
             it = g_paired_vehicles.erase(it);
         } else {
             ++it;
         }
     }
-    for (const auto& s : batch.vehicles) {
+    for (const auto& [host_key, entry] : pending.by_key) {
+        const auto& s = entry.sample;
         if (!wire::finite3(s.pos) || !wire::adventure::finite4(s.rot) || !std::isfinite(s.hp))
+            continue;
+        if (g_retired_vehicles.contains(s.host_key))
             continue;
         void* obj = nullptr;
         auto it = g_paired_vehicles.find(s.host_key);
-        if (it != g_paired_vehicles.end())
+        if (it != g_paired_vehicles.end()) {
             obj = game::live(it->second);
+            if (!obj) {
+                g_vehicle_local_to_host.erase(it->second.serial);
+                g_paired_vehicles.erase(it);
+                g_retired_vehicles.retire(s.host_key);
+                continue;
+            }
+        }
         if (!obj) {
             obj = find_scenario_object_near(s.marker_hash, s.class_id, s.pos, kVehicleNoun, &g_vehicle_local_to_host);
+            if (obj && !game::listed(obj, kVehicleNoun))
+                obj = nullptr;
             if (obj) {
-                uint32_t lser = game::object_serial(obj);
-                if (lser) {
-                    g_paired_vehicles[s.host_key] = game::live_ref(obj, kVehicleNoun);
-                    g_vehicle_local_to_host[lser] = s.host_key;
+                void* c0 = game::cast(obj, kCombatantType);
+                if (c0 && skg::readable(c0, 0x40)) {
+                    float mhp0 = skg::field<float>(c0, 0x2C);
+                    float hp0 = skg::field<float>(c0, 0x38);
+                    if (std::isfinite(mhp0) && std::isfinite(hp0) && mhp0 > 0.f && hp0 <= 0.f)
+                        obj = nullptr;
                 }
             }
+            if (obj) {
+                game::LiveRef ref = game::live_ref(obj, kVehicleNoun);
+                if (ref.p && ref.serial) {
+                    g_paired_vehicles[s.host_key] = ref;
+                    g_vehicle_local_to_host[ref.serial] = s.host_key;
+                } else {
+                    obj = nullptr;
+                }
+            }
+            if (!obj && (s.flags & wire::adventure::kActorFlagDead) != 0)
+                g_retired_vehicles.retire(s.host_key);
         }
         if (!obj)
             continue;
+        void* comb = game::cast(obj, kCombatantType);
+        const bool has_comb = comb && skg::readable(comb, 0x40);
+        const float cur = has_comb ? skg::field<float>(comb, 0x38) : 0.f;
+        const float mhp = has_comb ? skg::field<float>(comb, 0x2C) : 0.f;
+        const auto action = decide_vehicle_sample_apply(false, game::listed(obj, kVehicleNoun), has_comb, cur, mhp, s);
+        if (action == VehicleApplyAction::Skip) {
+            if ((s.flags & wire::adventure::kActorFlagDead) != 0 ||
+                (has_comb && std::isfinite(mhp) && std::isfinite(cur) && mhp > 0.f && cur <= 0.f))
+                g_retired_vehicles.retire(s.host_key);
+            continue;
+        }
         void* sp = game::cast(obj, kSpatialType);
         if (sp && skg::readable(sp, 0x20)) {
             skg::Vector3 p{s.pos[0], s.pos[1], s.pos[2]};
@@ -4384,25 +4412,22 @@ static void follower_apply_vehicles(const ext::VehicleBatch& batch)
             skg::vcall<void>(sp, 0x38 / 4, &p);
             skg::vcall<void>(sp, 0x3C / 4, &q);
         }
-        void* comb = game::cast(obj, kCombatantType);
-        if (comb && skg::readable(comb, 0x40)) {
-            float cur = skg::field<float>(comb, 0x38);
-            if ((s.flags & wire::adventure::kActorFlagDead) != 0 && cur > 0.f) {
-                AdvNativeJob job;
-                job.kind = AdvJobKind::VehicleKill;
-                job.run_id = batch.hdr.run_id;
-                job.target_ref = game::live_ref(obj, kVehicleNoun);
-                queue_adv_job(std::move(job));
-            } else if (should_sync_vehicle_hp(cur, s.hp)) {
-                skg::field<float>(comb, 0x38) = s.hp;
-                // Keep g_buildings in sync with mirrored vehicle HP so poll_building_deaths does not echo
-                // PROP_DAMAGE back to Leader in a self-destruction feedback loop.
-                uint32_t lser = game::object_serial(obj);
-                if (lser) {
-                    auto bit = g_buildings.find(lser);
-                    if (bit != g_buildings.end())
-                        bit->second.hp = s.hp;
-                }
+        if (action == VehicleApplyAction::QueueKill) {
+            g_retired_vehicles.retire(s.host_key);
+            AdvNativeJob job;
+            job.kind = AdvJobKind::VehicleKill;
+            job.run_id = pending.hdr.run_id;
+            job.target_ref = game::live_ref(obj, kVehicleNoun);
+            queue_adv_job(std::move(job));
+        } else if (action == VehicleApplyAction::UpdatePoseAndHp && has_comb) {
+            skg::field<float>(comb, 0x38) = s.hp;
+            // Keep g_buildings in sync with mirrored vehicle HP so poll_building_deaths does not echo
+            // PROP_DAMAGE back to Leader in a self-destruction feedback loop.
+            uint32_t lser = game::object_serial(obj);
+            if (lser) {
+                auto bit = g_buildings.find(lser);
+                if (bit != g_buildings.end())
+                    bit->second.hp = s.hp;
             }
         }
     }
@@ -4950,6 +4975,8 @@ static void drain_adv_jobs_task(void*)
             void* obj = game::live(job.target_ref);
             if (!obj)
                 break;
+            if (auto vit = g_vehicle_local_to_host.find(job.target_ref.serial); vit != g_vehicle_local_to_host.end())
+                g_retired_vehicles.retire(vit->second);
             void* comb = game::cast(obj, kCombatantType);
             if (comb && skg::readable(comb, 0x40)) {
                 float cur = skg::field<float>(comb, 0x38);
@@ -5987,7 +6014,7 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
         AdvNativeJob job;
         job.kind = AdvJobKind::SyncVehicles;
         job.run_id = g_guest_journal.run_id;
-        job.vehicles = std::move(batch);
+        job.vehicles.merge(batch);
         queue_adv_job(std::move(job));
         break;
     }

@@ -3802,8 +3802,226 @@ static void test_bug2178_guest_leader_scenario_mirror_fx()
     }
 }
 
+static void test_bug2167_vehicle_streaming_rotation_and_coalescing()
+{
+    printf("adventure: BUG-2167 vehicle streaming rotation, coalescing, and dead/deleted non-revival\n");
+    using namespace adventure;
+    const wire::Key3 mission{{7, 8, 9}};
+
+    auto mk_veh = [](uint32_t key, float x, float hp = 100.f, float mhp = 100.f, uint8_t flags = 0u) {
+        ext::VehicleSample s;
+        s.host_key = key;
+        s.marker_hash = 1000u + key;
+        s.class_id = 5;
+        s.pos[0] = x;
+        s.hp = hp;
+        s.max_hp = mhp;
+        s.flags = flags;
+        return s;
+    };
+
+    // 1. Rotation sweep bounds at 15, 16, 17 (forward and reversed), 24, 32, 33, and 50 vehicles,
+    //    plus wire VehicleBatch round-trip and recipient PendingVehicleSync coalescing.
+    auto check_sweep = [&](size_t n, bool reverse) {
+        VehicleStreamRotator rot;
+        const size_t sweep = VehicleStreamRotator::planned_sweep_batches(n);
+        CHECK(sweep == (n + ext::kMaxVehiclesPerBatch - 1u) / ext::kMaxVehiclesPerBatch);
+
+        PendingVehicleSync coalesced;
+        std::set<uint32_t> wire_seen;
+        for (size_t step = 1; step <= sweep; ++step) {
+            std::vector<ext::VehicleSample> eligible;
+            eligible.reserve(n);
+            for (size_t i = 1; i <= n; ++i)
+                eligible.push_back(mk_veh((uint32_t)i, (float)(step * 100 + i), 80.f, 100.f, 0u));
+            if (reverse)
+                std::reverse(eligible.begin(), eligible.end());
+            auto picked = rot.select_batch(std::move(eligible));
+            CHECK(!picked.empty() && picked.size() <= ext::kMaxVehiclesPerBatch);
+            if (n <= ext::kMaxVehiclesPerBatch)
+                CHECK(picked.size() == n);
+
+            // Wire codec round-trip preserves the 16-vehicle per-message limit.
+            ext::VehicleBatch batch;
+            batch.hdr = {mission, 42u};
+            batch.time_ms = (uint32_t)(step * 100u);
+            batch.vehicles = std::move(picked);
+            net::Writer w;
+            batch.write(w);
+            net::Reader r(w.data.data(), w.data.size());
+            ext::VehicleBatch dec;
+            CHECK(dec.read(r) && r.left() == 0);
+
+            std::set<uint32_t> batch_keys;
+            for (const auto& s : dec.vehicles) {
+                CHECK(batch_keys.insert(s.host_key).second); // no duplicates within one batch
+                wire_seen.insert(s.host_key);
+            }
+            PendingVehicleSync one;
+            one.merge(dec);
+            coalesced.merge_from(one);
+        }
+        CHECK(wire_seen.size() == n);
+        CHECK(coalesced.size() == n);
+        for (size_t i = 1; i <= n; ++i)
+            CHECK(coalesced.by_key.count((uint32_t)i) == 1u);
+
+        // Any subsequent sliding window of `sweep` sends also covers every single vehicle.
+        std::set<uint32_t> second_window;
+        for (size_t step = sweep + 1; step <= sweep * 2; ++step) {
+            std::vector<ext::VehicleSample> eligible;
+            for (size_t i = 1; i <= n; ++i)
+                eligible.push_back(mk_veh((uint32_t)i, (float)(step * 100 + i)));
+            if (reverse)
+                std::reverse(eligible.begin(), eligible.end());
+            for (const auto& s : rot.select_batch(std::move(eligible)))
+                second_window.insert(s.host_key);
+        }
+        CHECK(second_window.size() == n);
+    };
+
+    check_sweep(15, false);
+    check_sweep(16, false);
+    check_sweep(17, false);
+    check_sweep(17, true);
+    check_sweep(24, false);
+    check_sweep(32, false);
+    check_sweep(33, true);
+    check_sweep(50, false);
+
+    // 2. Churn under rotation: deleting vehicles across the cursor and spawning new ones never skips survivors,
+    //    dead wrecks cannot starve alive vehicles, and UINT32_MAX / duplicate keys behave safely.
+    {
+        VehicleStreamRotator rot;
+        std::vector<ext::VehicleSample> list;
+        for (uint32_t k = 1; k <= 33; ++k)
+            list.push_back(mk_veh(k, 1.f));
+        auto b1 = rot.select_batch(list); // [1..16], cursor=16
+        CHECK(b1.size() == 16 && b1.front().host_key == 1 && b1.back().host_key == 16);
+
+        // Remove 1..5 and 16 (including cursor key!), spawn 34 and UINT32_MAX, and mark 20 dead.
+        list.clear();
+        for (uint32_t k = 6; k <= 15; ++k)
+            list.push_back(mk_veh(k, 2.f));
+        for (uint32_t k = 17; k <= 34; ++k)
+            list.push_back(mk_veh(k, 2.f, k == 20 ? 0.f : 100.f, 100.f,
+                                  k == 20 ? wire::adventure::kActorFlagDead : 0u));
+        list.push_back(mk_veh(UINT32_MAX, 2.f));
+        // Add a duplicate key 17 (defensive deduplication check) and invalid key 0.
+        list.push_back(mk_veh(17, 2.5f));
+        list.push_back(mk_veh(0, 9.f));
+
+        auto b2 = rot.select_batch(list); // starts at 17 (not skipped!) through 32
+        CHECK(b2.size() == 16 && b2.front().host_key == 17 && b2.back().host_key == 32);
+        bool saw_dead_20 = false;
+        for (const auto& s : b2) {
+            CHECK(s.host_key != 0 && s.host_key != 16);
+            if (s.host_key == 20)
+                saw_dead_20 = (s.flags & wire::adventure::kActorFlagDead) != 0;
+        }
+        CHECK(saw_dead_20);
+
+        // Remove dead 20 before next send; 33, 34, UINT32_MAX wrap cleanly to 6..15.
+        std::erase_if(list, [](const ext::VehicleSample& s) { return s.host_key == 20 || s.host_key == 0; });
+        auto b3 = rot.select_batch(list);
+        CHECK(b3.size() == 16 && b3[0].host_key == 33 && b3[1].host_key == 34 && b3[2].host_key == UINT32_MAX &&
+              b3[3].host_key == 6);
+        for (const auto& s : b3)
+            CHECK(s.host_key != 20);
+
+        // 16 dead wrecks + 4 alive vehicles: alive vehicles all appear within 2 sends (never starved).
+        rot.reset();
+        std::vector<ext::VehicleSample> mixed;
+        for (uint32_t k = 1; k <= 16; ++k)
+            mixed.push_back(mk_veh(k, 1.f, 0.f, 100.f, wire::adventure::kActorFlagDead));
+        for (uint32_t k = 17; k <= 20; ++k)
+            mixed.push_back(mk_veh(k, 1.f, 100.f, 100.f, 0u));
+        std::set<uint32_t> alive_seen;
+        for (int t = 0; t < 2; ++t) {
+            for (const auto& s : rot.select_batch(mixed)) {
+                if ((s.flags & wire::adventure::kActorFlagDead) == 0)
+                    alive_seen.insert(s.host_key);
+            }
+        }
+        CHECK(alive_seen.size() == 4u);
+    }
+
+    // 3. PendingVehicleSync coalescing: out-of-order UDP timestamps, 32-bit wrap, sticky death, run reset, cap.
+    {
+        PendingVehicleSync q;
+        ext::VehicleBatch b_new{{mission, 55u}, 200u, {mk_veh(5, 20.f, 70.f), mk_veh(6, 60.f, 0.f, 100.f, wire::adventure::kActorFlagDead)}};
+        ext::VehicleBatch b_old{{mission, 55u}, 100u, {mk_veh(5, 10.f, 95.f), mk_veh(6, 61.f, 90.f, 100.f, 0u), mk_veh(7, 70.f, 80.f)}};
+        ext::VehicleBatch b_later_alive_for_dead{{mission, 55u}, 300u, {mk_veh(6, 62.f, 50.f, 100.f, 0u)}};
+
+        q.merge(b_new);
+        q.merge(b_old);
+        CHECK(q.size() == 3u);
+        // Key 5 kept newer t=200 pose/HP despite older t=100 arriving later.
+        CHECK(q.by_key.at(5).sample.pos[0] == 20.f && q.by_key.at(5).sample.hp == 70.f);
+        // Key 7 from b_old was still preserved.
+        CHECK(q.by_key.at(7).sample.pos[0] == 70.f);
+        // Key 6 keeps death sticky + hp=0 even when a newer alive packet arrives!
+        q.merge(b_later_alive_for_dead);
+        CHECK((q.by_key.at(6).sample.flags & wire::adventure::kActorFlagDead) != 0);
+        CHECK(q.by_key.at(6).sample.hp == 0.f);
+
+        // 32-bit timestamp wrap-around accepts 0x00000020u after 0xFFFFFFF0u.
+        PendingVehicleSync wrap_q;
+        wrap_q.merge({{mission, 56u}, 0xFFFFFFF0u, {mk_veh(1, 1.f, 90.f)}});
+        wrap_q.merge({{mission, 56u}, 0x00000020u, {mk_veh(1, 2.f, 85.f)}});
+        CHECK(wrap_q.by_key.at(1).sample.pos[0] == 2.f && wrap_q.by_key.at(1).sample.hp == 85.f);
+
+        // Changing run_id replaces stale vehicles from the prior run.
+        q.merge({{mission, 57u}, 10u, {mk_veh(99, 9.f, 100.f)}});
+        CHECK(q.size() == 1u && q.by_key.count(99) == 1u && q.hdr.run_id == 57u);
+
+        // Bounded capacity evicts oldest non-dead entries and preserves death entries.
+        PendingVehicleSync flood;
+        flood.merge({{mission, 58u}, 1u, {mk_veh(1, 1.f, 0.f, 100.f, wire::adventure::kActorFlagDead)}});
+        for (uint32_t k = 2; k <= PendingVehicleSync::kMaxPendingVehicles + 20u; ++k)
+            flood.merge({{mission, 58u}, k, {mk_veh(k, (float)k, 100.f)}});
+        CHECK(flood.size() == PendingVehicleSync::kMaxPendingVehicles);
+        CHECK(flood.by_key.count(1) == 1u); // dead vehicle preserved over oldest alive entries
+    }
+
+    // 4. Dead/deleted non-revival: should_sync_vehicle_hp, RetiredVehicleKeys, decide_vehicle_sample_apply.
+    {
+        CHECK(!should_sync_vehicle_hp(0.f, 100.f));
+        CHECK(!should_sync_vehicle_hp(-1.f, 50.f));
+        CHECK(should_sync_vehicle_hp(100.f, 80.f));
+        CHECK(should_sync_vehicle_hp(60.f, 80.f));
+
+        const auto live_s = mk_veh(10, 5.f, 90.f, 100.f, 0u);
+        const auto dead_s = mk_veh(10, 5.f, 0.f, 100.f, wire::adventure::kActorFlagDead);
+        const auto prop_s = mk_veh(11, 5.f, 0.f, 0.f, 0u);
+
+        // Retired or destroyed object: always Skip (cannot revive or hijack).
+        CHECK(decide_vehicle_sample_apply(true, true, true, 100.f, 100.f, live_s) == VehicleApplyAction::Skip);
+        CHECK(decide_vehicle_sample_apply(false, false, true, 100.f, 100.f, live_s) == VehicleApplyAction::Skip);
+        // Locally dead combatant (hp <= 0, max_hp > 0): delayed live sample must Skip (cannot revive!).
+        CHECK(decide_vehicle_sample_apply(false, true, true, 0.f, 100.f, live_s) == VehicleApplyAction::Skip);
+        // Remote dead while local combatant is still alive: QueueKill.
+        CHECK(decide_vehicle_sample_apply(false, true, true, 50.f, 100.f, dead_s) == VehicleApplyAction::QueueKill);
+        // Remote dead while local is already dead or non-combatant: Skip.
+        CHECK(decide_vehicle_sample_apply(false, true, true, 0.f, 100.f, dead_s) == VehicleApplyAction::Skip);
+        CHECK(decide_vehicle_sample_apply(false, true, false, 0.f, 0.f, dead_s) == VehicleApplyAction::Skip);
+        // Live combatant with HP delta: UpdatePoseAndHp; equal HP or invulnerable (max_hp == 0): UpdatePoseOnly.
+        CHECK(decide_vehicle_sample_apply(false, true, true, 100.f, 100.f, live_s) == VehicleApplyAction::UpdatePoseAndHp);
+        CHECK(decide_vehicle_sample_apply(false, true, true, 90.f, 100.f, live_s) == VehicleApplyAction::UpdatePoseOnly);
+        CHECK(decide_vehicle_sample_apply(false, true, true, 0.f, 0.f, prop_s) == VehicleApplyAction::UpdatePoseOnly);
+        CHECK(decide_vehicle_sample_apply(false, true, false, 0.f, 0.f, prop_s) == VehicleApplyAction::UpdatePoseOnly);
+
+        RetiredVehicleKeys ret;
+        ret.retire(10u);
+        CHECK(ret.contains(10u) && !ret.contains(11u) && !ret.contains(0u));
+        ret.clear();
+        CHECK(!ret.contains(10u));
+    }
+}
+
 int main()
 {
+    test_bug2167_vehicle_streaming_rotation_and_coalescing();
     test_bug2154_departed_captain_rescue_filter();
     test_bug2158_paused_collect_handoff();
     test_bug2159_collect_handoff_late_join_replay();
