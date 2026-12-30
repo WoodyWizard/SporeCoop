@@ -2140,3 +2140,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2166](BUG-2166-tribe-together-can-charge-twice-for-a-birth-when.md) | open | bug | Tribe | 2026-12-29 |  | Tribe Together can charge twice for a birth when food arrives in the same frame |
 | [BUG-2170](BUG-2170-saving-offline-progress-can-evict-the-current-pl.md) | open | bug | All | 2026-12-29 |  | Saving offline progress can evict the current player at the world record limit |
 | [BUG-2171](BUG-2171-expired-revive-cooldowns-accumulate-for-departed.md) | open | bug | Creature | 2026-12-29 |  | Expired revive cooldowns accumulate for departed guests until the world or host session changes |
+| [BUG-2167](BUG-2167-adventure-vehicle-streaming-can-permanently-skip.md) | open | desync | Adventure | 2026-12-29 |  | Adventure vehicle streaming can permanently skip every vehicle after the first sixteen |

@@ -554,3 +554,10 @@ See [BUG-2170](tickets/BUG-2170-saving-offline-progress-can-evict-the-current-pl
 In Creature, let distinct guests leave while downed in the same world. Inspect the host cooldown map past the
 last deadline. Expired entries remain even though none can still affect a revive.
 See [BUG-2171](tickets/BUG-2171-expired-revive-cooldowns-accumulate-for-departed.md) for evidence and controls.
+
+## Adventure vehicle streaming can permanently skip every vehicle after the first sixteen (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2167"></a>
+
+Keep 17 moving scenario vehicles in a stable enumeration order. The last vehicle can get no movement samples as
+the first 16 are sent every time.
+See [BUG-2167](tickets/BUG-2167-adventure-vehicle-streaming-can-permanently-skip.md) for the controls and isolated reproduction.
