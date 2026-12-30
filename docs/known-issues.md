@@ -517,3 +517,10 @@ In Together, let a guest leave with a pending birth and no matched hut effect. H
 <a id="issue-coop-2161"></a>
 
 During a world transfer keep later reliable messages overlapping the guest's menu and load. The host can miss the transition even though all world messages were acknowledged. See [BUG-2161](tickets/BUG-2161-unrelated-reliable-traffic-can-keep-a-completed.md) for the controls and limits.
+
+## Adventure late joins cannot replay Collect progress seeded after a leader change (2026-12-29, review/main-c4c41e0d)
+<a id="issue-coop-2159"></a>
+
+Switch leaders after applying one of two Collect pickups, then bring a new captain into the mission. The counter
+is retained on the leader, but the newcomer gets an empty replay.
+See [BUG-2159](tickets/BUG-2159-adventure-late-joins-cannot-replay-collect-progr.md) for the controls and isolated reproduction.

@@ -2134,3 +2134,4 @@ not-reproduced, game-bug (Spore itself), wontfix, duplicate.
 | [BUG-2158](BUG-2158-adventure-leader-handoff-drops-confirmed-collect.md) | open | desync | Adventure | 2026-12-29 |  | Adventure leader handoff drops confirmed Collect credit while the new leader is paused |
 | [BUG-2160](BUG-2160-tribe-together-can-give-a-pending-birth-to-the-n.md) | open | bug | Tribe | 2026-12-29 |  | Tribe Together can give a pending birth to the next player in the same slot |
 | [BUG-2161](BUG-2161-unrelated-reliable-traffic-can-keep-a-completed.md) | open | bug | All | 2026-12-29 |  | Unrelated reliable traffic can keep a completed world share in flight |
+| [BUG-2159](BUG-2159-adventure-late-joins-cannot-replay-collect-progr.md) | open | desync | Adventure | 2026-12-29 |  | Adventure late joins cannot replay Collect progress seeded after a leader change |
