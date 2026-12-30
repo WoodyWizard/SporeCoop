@@ -297,6 +297,7 @@ bool started()
 }
 
 bool from_host() { return is_client() && g_have_host; }
+bool unreadable() { return !is_client() && g_state.is_unreadable(); }
 const Values& defaults() { return g_state.defaults; }
 std::string diff() { return diff_text(is_client() && g_have_host ? g_host : g_state.cur, Values()); }
 

@@ -329,7 +329,7 @@ static void sync_persisted_from_state()
         if (g_state.race.stage_finished) {
             g_persisted.race_catchup = {g_state.race.stage, 0.0, true, true};
         } else if (g_state.race.catchup_active) {
-            double rem = g_state.race.catchup_ends_at > now ? (g_state.race.catchup_ends_at - now)
+            double rem = g_state.race.catchup_ends_at > 0.0 ? std::max(0.0, g_state.race.catchup_ends_at - now)
                                                             : g_state.race.catchup_remaining_secs;
             if (rem > 0.0)
                 g_persisted.race_catchup = {g_state.race.stage, rem, false, true};
@@ -2506,7 +2506,7 @@ std::vector<uint8_t> export_handoff_blob()
         if (g_state.race.stage_finished) {
             pw.race_catchup = {g_state.race.stage, 0.0, true, true};
         } else if (g_state.race.catchup_active) {
-            double rem = g_state.race.catchup_ends_at > now ? (g_state.race.catchup_ends_at - now)
+            double rem = g_state.race.catchup_ends_at > 0.0 ? std::max(0.0, g_state.race.catchup_ends_at - now)
                                                             : g_state.race.catchup_remaining_secs;
             if (rem > 0.0)
                 pw.race_catchup = {g_state.race.stage, rem, false, true};

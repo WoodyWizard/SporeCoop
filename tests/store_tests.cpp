@@ -3622,6 +3622,24 @@ static void test_activity_vs_collection_bug2170()
         CHECK(s.players.count(active_new) == 1 && s.get(active_new, "progress") != nullptr);
         CHECK(s.players.count(off_oldest) == 0);
         CHECK(s.keys_with("other").size() == 62);
+        CHECK(s.was_pruned(off_oldest));
+
+        // 4. Subsequent save with offline book still holding off_oldest must NOT resurrect off_oldest
+        // with a fresh `seen` timestamp or evict active_new / surviving offline entries.
+        {
+            Store::CollectScope scope(s);
+            for (int i = 1; i <= 63; i++) {
+                std::string k = make_key(100 + i);
+                if (s.was_pruned(k))
+                    continue;
+                s.put(k, "", "civ.wallet", 1, bytes({1, 2}), 500, /*drop_empty=*/false, /*touch_seen=*/(i == 1));
+            }
+            s.put(active_new, "New", "civ.wallet", 1, bytes({3, 4}), 500, /*drop_empty=*/false, /*touch_seen=*/true);
+        }
+        CHECK(s.players.size() == kMaxPlayers);
+        CHECK(s.players.count(off_oldest) == 0);
+        CHECK(s.players.count(active_new) == 1 && s.players.at(active_new).seen == 500);
+        CHECK(s.players.count(make_key(103)) == 1 && s.players.at(make_key(103)).seen == 103);
     }
 }
 

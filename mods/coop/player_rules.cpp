@@ -1856,13 +1856,26 @@ static uint32_t g_ufo_defer_gen = 1;
 static uint32_t g_ufo_spawn_mode = 0;
 static uint32_t g_ufo_spawn_epoch = 0;
 
-// NET-16: keep native engine destruction out of pure LIFECYCLE_STATE (which runs during coop.testreset);
-// destroy live UFO mirrors in a needs_game=true LIFECYCLE_HOOK before order-0 LIFECYCLE_STATE clears state.
+static std::vector<game::LiveRef> g_ufo_mirrors_dispose;
+
+static void detach_ufo_mirrors_for_retire()
+{
+    for (const auto& m : g_ufo_mirrors)
+        if (m.ref)
+            g_ufo_mirrors_dispose.push_back(m.ref);
+    g_ufo_mirrors.clear();
+}
+
+// NET-16 + BUG-2220 pattern: detach live mirror refs synchronously in LIFECYCLE_STATE so game_ok=false
+// Disconnect never clears g_ufo_mirrors before pump_game() retires the proxy UFOs.
 LIFECYCLE_HOOK(
     "player_rules.ufo_mirrors_destroy", lifecycle::kSessionEnd | lifecycle::kWorldChange, -10,
     [](const lifecycle::Ctx&) {
-        for (auto& m : g_ufo_mirrors) {
-            if (!game::leaving_stage() && ufo_stage() && game::retire_proxy(m.ref))
+        detach_ufo_mirrors_for_retire();
+        auto refs = std::move(g_ufo_mirrors_dispose);
+        g_ufo_mirrors_dispose.clear();
+        for (const auto& ref : refs) {
+            if (!game::leaving_stage() && ufo_stage() && game::retire_proxy(ref))
                 g_ufo_gone++;
         }
     },
@@ -1871,7 +1884,7 @@ LIFECYCLE_HOOK(
 LIFECYCLE_STATE(
     "player_rules.ufo_mirrors", lifecycle::kSession | lifecycle::kWorld, nullptr,
     [] {
-        g_ufo_mirrors.clear();
+        detach_ufo_mirrors_for_retire();
         g_ufo_rx_at = -1e9;
         g_ufo_had_at = -1e9;
         g_ufo_spawn_queued = false;

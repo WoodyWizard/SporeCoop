@@ -195,15 +195,27 @@ struct TradeCashFx {
     uint32_t world = 0;
 };
 static std::vector<TradeCashFx> g_trade_cash_fx;
+static std::vector<TradeCashFx> g_trade_cash_fx_dispose;
 
-// Pass 3 NET-16: Split native game::release_world_effect out of LIFECYCLE_STATE into a needs_game=true
-// LIFECYCLE_HOOK (order -45) so LIFECYCLE_STATE stays pure mod state and never calls engine code in g_sess.update().
-static void release_trade_cash_fx_hook(const lifecycle::Ctx& c)
+static void detach_trade_cash_fx_for_release()
 {
     if (g_trade_cash_fx.empty())
         return;
-    auto list = std::move(g_trade_cash_fx);
+    g_trade_cash_fx_dispose.insert(g_trade_cash_fx_dispose.end(),
+                                   std::make_move_iterator(g_trade_cash_fx.begin()),
+                                   std::make_move_iterator(g_trade_cash_fx.end()));
     g_trade_cash_fx.clear();
+}
+
+// Pass 3 NET-16 + BUG-2220 pattern: detach owning pointers synchronously in LIFECYCLE_STATE so
+// game_ok=false Disconnect clears g_trade_cash_fx without losing COM effect releases before pump_game().
+static void release_trade_cash_fx_hook(const lifecycle::Ctx& c)
+{
+    detach_trade_cash_fx_for_release();
+    if (g_trade_cash_fx_dispose.empty())
+        return;
+    auto list = std::move(g_trade_cash_fx_dispose);
+    g_trade_cash_fx_dispose.clear();
     const uint32_t cur_world = modes::current_world();
     const uint32_t wepoch = game::world_epoch();
     auto do_release = [list = std::move(list), cur_world, wepoch]() {
@@ -222,7 +234,7 @@ LIFECYCLE_HOOK("civ.trade_cash_fx_release", lifecycle::kSessionEnd | lifecycle::
                release_trade_cash_fx_hook, true);
 LIFECYCLE_STATE(
     "civ.trade_cash_fx", lifecycle::kSession | lifecycle::kWorld, nullptr,
-    [] { g_trade_cash_fx.clear(); },
+    detach_trade_cash_fx_for_release,
     []() -> size_t { return g_trade_cash_fx.size(); });
 
 static void* spawn_upright_world_effect(const net::Vec3& at, uint32_t id, float scale = 1.0f)

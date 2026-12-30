@@ -958,17 +958,40 @@ static void release_all_guest_rings_sync()
     }
 }
 
+static void schedule_guest_ring_releases()
+{
+    if (g_guest_ring_pending_releases.empty())
+        return;
+    if (H && H->run_outside_frame) {
+        if (!g_guest_ring_release_scheduled) {
+            g_guest_ring_release_scheduled = true;
+            H->run_outside_frame(drain_guest_ring_releases_task, nullptr);
+        }
+    } else {
+        drain_guest_ring_releases_sync();
+    }
+}
+
+static void detach_guest_ring_pure(uint8_t owner)
+{
+    if (owner >= 8)
+        return;
+    for (int i = 0; i < 6; ++i) {
+        void* old = g_guest_ring_slots[owner][i].occupant;
+        g_guest_ring_slots[owner][i].occupant = nullptr;
+        g_guest_ring_serial[owner][i] = 0;
+        if (old)
+            g_guest_ring_pending_releases.push_back(old);
+    }
+    g_guest_ring_init[owner] = false;
+}
+
 static void clear_all_guest_rings_pure()
 {
-    for (uint8_t o = 0; o < 8; ++o) {
-        for (int i = 0; i < 6; ++i) {
-            g_guest_ring_slots[o][i].occupant = nullptr;
-            g_guest_ring_serial[o][i] = 0;
-        }
-        g_guest_ring_init[o] = false;
-    }
-    // Note: keep g_guest_ring_pending_releases intact so priority -10 npc.guest_rings_release's
-    // queued run_outside_frame COM Releases execute cleanly right after Present().
+    // BUG-2220 pattern: preserve owning COM pointers in g_guest_ring_pending_releases when
+    // LIFECYCLE_STATE runs before deferred npc.guest_rings_release on Disconnect or reset_all.
+    for (uint8_t o = 0; o < 8; ++o)
+        detach_guest_ring_pure(o);
 }
 
 // Pass 3 (CC-07): release owning COM refs synchronously BEFORE cPosseSimulator::Shutdown (EP1 0x00D536E0) tears down.
@@ -982,10 +1005,12 @@ LIFECYCLE_HOOK("npc.guest_rings_release", lifecycle::kSessionEnd | lifecycle::kW
                [](const lifecycle::Ctx& c) {
                    // EndPath::Unload (1 in coop_state.h): run_outside_frame tasks are dropped before FreeLibrary,
                    // so release owning COM refs synchronously on unload; defer outside Present() otherwise.
-                   if (c.event == lifecycle::kSessionEnd && c.path == 1u)
+                   if (c.event == lifecycle::kSessionEnd && c.path == 1u) {
                        release_all_guest_rings_sync();
-                   else
+                   } else {
                        queue_all_guest_rings_release();
+                       schedule_guest_ring_releases();
+                   }
                },
                true);
 LIFECYCLE_STATE("npc.guest_rings", lifecycle::kSession | lifecycle::kWorld, nullptr, clear_all_guest_rings_pure,
@@ -996,8 +1021,16 @@ LIFECYCLE_STATE("npc.guest_rings", lifecycle::kSession | lifecycle::kWorld, null
                             n += g_guest_ring_slots[o][i].occupant != nullptr;
                     return n;
                 });
+// Synchronously detach departing slot's owning COM pointers so same-pass Leave+Join cannot cancel
+// cleanup and pin the old occupant under the replacement player; npc.guest_rings_leave drains releases.
+LIFECYCLE_HOOK("npc.guest_rings_leave_detach", lifecycle::kPlayerLeave, -5,
+               [](const lifecycle::Ctx& c) { detach_guest_ring_pure(c.player); }, false);
 LIFECYCLE_HOOK("npc.guest_rings_leave", lifecycle::kPlayerLeave, 0,
-               [](const lifecycle::Ctx& c) { clear_guest_ring(c.player); }, true);
+               [](const lifecycle::Ctx& c) {
+                   clear_guest_ring(c.player);
+                   schedule_guest_ring_releases();
+               },
+               true);
 
 static bool is_away_pack_local_obj(void* obj);
 static bool has_away_pack_locals();

@@ -5750,9 +5750,10 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
         e.seq = msg.seq;
         e.kind = EntryKind::Goal;
         e.goal = msg.goal;
-        if (e.goal.kind == kGoalKindBring)
+        if (e.goal.kind == kGoalKindBring) {
             if (g_guest_journal.shared_holds.read_tail(r))
-            g_guest_journal.visited_objects.read_tail(r);
+                g_guest_journal.visited_objects.read_tail(r);
+        }
         g_guest_journal.enqueue(e);
         break;
     }
@@ -5766,9 +5767,10 @@ static void dispatch_run_message(uint8_t from, uint8_t kind, net::Reader& r)
         e.seq = msg.seq;
         e.kind = EntryKind::GoalUncredit;
         e.goal = msg.goal;
-        if (e.goal.kind == kGoalKindBring)
+        if (e.goal.kind == kGoalKindBring) {
             if (g_guest_journal.shared_holds.read_tail(r))
-            g_guest_journal.visited_objects.read_tail(r);
+                g_guest_journal.visited_objects.read_tail(r);
+        }
         g_guest_journal.enqueue(e);
         break;
     }
@@ -6945,7 +6947,8 @@ void tick(double now)
         }
     }
     if (!connected() || !in_scenario()) {
-        if (!connected() && (g_host_adv.active || g_host_adv_sent.raw_key.v[0] || g_adv_join.queued))
+        if (!connected() &&
+            (g_host_adv.active || g_host_adv_sent.raw_key.v[0] || g_adv_join.queued || !g_invite_book.empty()))
             clear_invite_state();
         if (connected() && is_host()) {
             wire::Key3 prev_m;
@@ -6954,6 +6957,8 @@ void tick(double now)
             if (g_host_adv_sent.raw_key.v[0]) {
                 g_host_adv_sent = {};
                 host_broadcast_fallback_invite();
+            } else if (!g_invite_book.empty() && g_relayed_adv.empty()) {
+                host_sync_relayed_invites();
             }
         } else if (connected() && is_guest() && g_presence_sent_active) {
             g_presence_sent_active = false;
@@ -6964,6 +6969,9 @@ void tick(double now)
                 send_direct(0, ext::K_PRESENCE, p, true);
             }
         }
+        // BUG-2172: re-materialize any active invite from g_invite_book once the player leaves a scenario.
+        if (connected() && !g_host_adv.active && !g_invite_book.empty())
+            sync_local_invite_from_book();
         if (g_host_journal.active() || g_guest_journal.run_id != 0 || !g_driven.empty() ||
             g_unpaired_hosts.size() > 0 || g_guest_finished_run != 0 || g_last_playmode != nullptr ||
             g_leader_id != kNoLeader || !g_adv_jobs.empty() || g_remote_paused)

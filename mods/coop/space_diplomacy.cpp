@@ -1367,14 +1367,15 @@ static void inbox_task(void*)
     if (!active() || !sharing()) { // not in Space (loading, another stage): entering Space asks again
         if (g_ops_in.epoch != ep || !g_keep_fix || !sharing())
             g_ops_in.clear();
-        g_inbox.clear_partial_snap();
         if (g_keep_fix && sharing()) {
             g_dropped_away += g_inbox.prune_other_epochs(ep);
             if (!g_inbox.empty() || !g_ops_in.empty()) {
                 g_kept_away = (uint32_t)(g_inbox.size() + g_ops_in.size()); // the same Space world: replayed when we are back (tick)
                 return;
             }
+            return;
         }
+        g_inbox.clear_partial_snap();
         g_dropped_away += g_inbox.clear_stream();
         return;
     }
@@ -1534,8 +1535,16 @@ static void on_message(uint8_t kind, uint8_t origin, net::Reader& r)
         if (spaceext::is_host())
             return;
         wire::space_diplomacy::Snap msg;
-        if (!msg.read(r) || !spacelogic::is_valid_dip_snap_counts(msg.recs.size())) { // a cut or oversized chunk
-            g_inbox.clear_partial_snap();
+        if (!msg.read(r)) { // a cut or malformed chunk
+            if (g_inbox.partial_snap_active)
+                g_inbox.abort_partial_snap(spaceext::world_epoch());
+            return;
+        }
+        if (!spacelogic::is_valid_dip_snap_counts(msg.recs.size())) {
+            if (msg.last)
+                g_inbox.clear_partial_snap();
+            else
+                g_inbox.abort_partial_snap(spaceext::world_epoch());
             return;
         }
         if (g_inbox.push_snap_chunk(spaceext::world_epoch(), msg, g_dropped_away))

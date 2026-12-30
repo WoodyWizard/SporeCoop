@@ -7109,7 +7109,16 @@ int main()
             bad.reply_to = 0xFF;
             bad.recs.resize(kMaxSnapIn + 1u);
             CHECK(!d.inbox.push_snap_chunk(d.epoch, bad, d.dropped));
-            CHECK(d.inbox.partial_snap.empty() && d.inbox.size() == 1u);
+            CHECK(d.inbox.partial_snap.empty() && d.inbox.partial_snap_aborted && d.inbox.size() == 1u);
+            // Trailing `last=1` chunk of the aborted snapshot must be discarded (never promoted as a truncated snap).
+            CHECK(!d.feed_snap(wdip::Snap{1, 0xFF, {{19u, kMet, {}}}}));
+            CHECK(!d.inbox.partial_snap_aborted && !d.inbox.partial_snap_active && d.inbox.size() == 1u);
+            // A subsequent valid multi-chunk snapshot after the aborted one completes normally, even across an
+            // away-from-Space prune_other_epochs(same_epoch) pass between chunk 1 and chunk 2.
+            CHECK(!d.feed_snap(wdip::Snap{0, 0xFF, {{20u, kMet | 1u, {}}}}));
+            CHECK(d.inbox.prune_other_epochs(d.epoch) == 0u && d.inbox.partial_snap.size() == 1u);
+            CHECK(d.feed_snap(wdip::Snap{1, 0xFF, {{21u, kMet | 2u, {}}}}));
+            CHECK(d.inbox.size() == 2u && d.inbox.stream.back().snap.recs.size() == 2u);
         }
         // 8. Local-action guard and per-snapshot reply_to isolation in the same receive pass.
         {

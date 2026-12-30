@@ -47,6 +47,7 @@ bool is_live(Id id);
 int apply_mode_preset(bool rivals_mode, bool force = false);
 bool started();        // the session settings are fixed now (the host plays its world; a guest: the host's flag)
 bool from_host();      // a guest that plays with the host's table
+bool unreadable();     // host/alone: settings file temporarily unreadable, retry pending (BUG-2153)
 const Values& defaults(); // the defaults of a new world (coop.ini)
 std::string diff();    // "key=value ..." of what differs from the built-in defaults (support report)
 

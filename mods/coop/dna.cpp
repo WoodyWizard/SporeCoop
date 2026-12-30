@@ -781,7 +781,12 @@ static void book_save(pstore::Store& s, int64_t now)
         for (auto& p : g_sess.players())
             if (p.id != 0 && store::key_of(p.id) == k)
                 name = p.name;
-        s.put(k, name, dna_own::kStoreFeature, dna_own::kStoreVersion, dna_own::encode(x), now);
+        const bool live_present = !name.empty();
+        // BUG-2170: do not resurrect an offline player evicted at the 64-player cap with a fresh seen timestamp.
+        if (!live_present && s.was_pruned(k))
+            continue;
+        s.put(k, name, dna_own::kStoreFeature, dna_own::kStoreVersion, dna_own::encode(x), now,
+              /*drop_empty=*/false, /*touch_seen=*/live_present);
     }
 }
 #ifndef DNA_STORE_BOOK_ONLY
@@ -811,9 +816,12 @@ static void dna_apply_own_wallet_gain_now(float raw, float bar_step)
     if (extra > 0.001f) {
         const uint32_t ww = wallet_world();
         if (ww) {
-            for (auto& [k, x] : g_book.w)
-                if (x.creature.world == ww)
+            for (auto& [k, x] : g_book.w) {
+                if (x.creature.world == ww) {
                     x.creature.value = std::min(dna_own::kMaxValue, x.creature.value + extra);
+                    book_note_mutation(k);
+                }
+            }
         }
     }
 }
@@ -997,9 +1005,13 @@ void own_dna_tick()
                 const uint32_t ww = wallet_world();
                 const float host_now = std::max(0.f, game::dna());
                 if (ww) {
-                    for (const auto& p : g_sess.players())
-                        if (p.id != 0)
-                            g_book.w[dna_wallet_key(p.id)].creature = {ww, host_now};
+                    for (const auto& p : g_sess.players()) {
+                        if (p.id != 0) {
+                            const std::string k = dna_wallet_key(p.id);
+                            g_book.w[k].creature = {ww, host_now};
+                            book_note_mutation(k);
+                        }
+                    }
                     g_pending_wallet_seed = false;
                     g_dna_sent_to.clear();
                     g_dna_sent = -1.f;
@@ -1166,6 +1178,7 @@ float dna_own::charge_departed_wallet(const std::string& key, uint32_t world)
     const float fee = revive::dna_cost(value);
     if (fee > 0) {
         value -= fee;
+        coop_core::book_note_mutation(key);
         coop_core::g_own_spends++;
     }
     return fee;

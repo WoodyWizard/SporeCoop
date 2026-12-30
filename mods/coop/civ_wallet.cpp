@@ -733,6 +733,9 @@ static void host_store_settle()
     pstore::Store* w = store::world();
     if (!w || g_kept.empty() || (C.sess && C.sess->role() == net::Role::Client))
         return;
+    // BUG-2153: never merge and erase saved guest wallets while the world's settings file is temporarily unreadable.
+    if (settings::unreadable())
+        return;
     uint32_t mode = game::mode_id();
     bool off = !setting();
     if (mode == modes::kSpace) {
@@ -785,9 +788,21 @@ static void disk_save(pstore::Store& s, int64_t now)
         keep(g);
     for (auto& [k, v] : g_kept)
         if (pstore::key_ok(k)) {
+            bool live_present = false;
+            for (const auto& [p, g] : g_guests) {
+                (void)p;
+                if (g.key == k) {
+                    live_present = true;
+                    break;
+                }
+            }
+            // BUG-2170: do not resurrect an offline player evicted at the 64-player cap with a fresh seen timestamp.
+            if (!live_present && s.was_pruned(k))
+                continue;
             pstore::Out o;
             o.i32((int32_t)std::lround(civwallet::clamp_money(v)));
-            s.put(k, g_kept_name[k], pstore::kRecCivWallet, civwallet::kRecVer, o.d, now);
+            s.put(k, g_kept_name[k], pstore::kRecCivWallet, civwallet::kRecVer, o.d, now,
+                  /*drop_empty=*/false, /*touch_seen=*/live_present);
         }
 }
 static bool g_store_reg = store::add({pstore::kRecCivWallet, disk_save,
@@ -1028,6 +1043,12 @@ void on_message(uint8_t from, net::Reader& r)
 // a leaver keeps its wallet by its key (it gets it back when it joins again)
 static void forget_guest_slot(uint8_t id)
 {
+    // If this departing slot was an unkeyed recipient of a pending donor debit, detach the slot id so a
+    // replacement joining into the same slot cannot inherit the payout (BUG-2146).
+    for (auto& ob : g_pending_donor_debits) {
+        if (ob.recipient == id && ob.recipient_key.empty())
+            ob.recipient = 0xFF;
+    }
     auto it = g_guests.find(id);
     if (it == g_guests.end()) {
         cancel_pending_donor_debits(id, nullptr);

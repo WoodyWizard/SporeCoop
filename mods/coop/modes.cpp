@@ -12,7 +12,6 @@
 
 #include "adventure_logic.h"
 #include "call_guard.h"
-#include "call_guard.h"
 #include "cell_logic.h"
 #include "cellsync.h"
 #include "creations.h"

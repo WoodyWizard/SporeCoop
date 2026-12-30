@@ -79,6 +79,7 @@ struct CausalInbox {
     std::vector<Rec> partial_snap;  // partially assembled K_SNAP chunks (kept outside stream)
     uint32_t partial_snap_epoch = 0;
     bool partial_snap_active = false;
+    bool partial_snap_aborted = false;
 
     bool empty() const { return stream.empty(); }
     size_t size() const { return stream.size(); }
@@ -88,6 +89,17 @@ struct CausalInbox {
         partial_snap.clear();
         partial_snap_epoch = 0;
         partial_snap_active = false;
+        partial_snap_aborted = false;
+    }
+
+    // Abort an in-progress multi-chunk K_SNAP so trailing chunks up through `last != 0` are discarded
+    // instead of being promoted as a truncated CompletedSnap.
+    void abort_partial_snap(uint32_t cur_epoch)
+    {
+        partial_snap.clear();
+        partial_snap_epoch = cur_epoch;
+        partial_snap_active = true;
+        partial_snap_aborted = true;
     }
 
     uint32_t clear_stream()
@@ -148,12 +160,20 @@ struct CausalInbox {
     // Returns true only when `msg.last != 0` completes the snapshot and enqueues it in causal order.
     bool push_snap_chunk(uint32_t cur_epoch, const wire::space_diplomacy::Snap& msg, uint32_t& dropped_out)
     {
-        if (!spacelogic::is_valid_dip_snap_counts(msg.recs.size())) {
-            clear_partial_snap();
-            return false;
-        }
         if (partial_snap_active && partial_snap_epoch != cur_epoch)
             clear_partial_snap();
+        if (!spacelogic::is_valid_dip_snap_counts(msg.recs.size())) {
+            if (msg.last)
+                clear_partial_snap();
+            else
+                abort_partial_snap(cur_epoch);
+            return false;
+        }
+        if (partial_snap_aborted) {
+            if (msg.last)
+                clear_partial_snap();
+            return false;
+        }
         partial_snap_active = true;
         partial_snap_epoch = cur_epoch;
         for (const auto& m : msg.recs) {
