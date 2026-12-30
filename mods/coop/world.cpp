@@ -1,3 +1,4 @@
+#ifndef WORLD_PENDING_TEST_ONLY
 // World sharing: the host streams its current save folder (AppData\Spore\Games\GameN)
 // to a joining guest, who stores it as a new save slot. See docs/03-gameplay.md 3.2.
 #include "share_wait.h"
@@ -181,12 +182,14 @@ void note_space_editor_skip(uint8_t peer, uint32_t mode)
                peer, modes::mode_name(mode));
 }
 
+#endif // !WORLD_PENDING_TEST_ONLY
 struct PeerShareRec {
     uint32_t tag = 0;
     uint32_t mode = 0;
     uint32_t world = 0;
 };
 static std::map<uint8_t, PeerShareRec> g_peer_last_share;
+#ifndef WORLD_PENDING_TEST_ONLY
 static uint32_t g_rivals_ed_prev_mode = 0;
 static uint32_t g_rivals_ed_from_mode = 0;
 static uint32_t g_rivals_ed_from_world = 0;
@@ -988,6 +991,7 @@ bool save_game(std::string& err, uint64_t autosave_req)
     return true;
 }
 
+#endif // !WORLD_PENDING_TEST_ONLY
 static bool g_planet_missing; // the last share_now failed because the played planet has no file yet
 
 struct PendingShare {
@@ -1009,10 +1013,11 @@ struct PendingShare {
 };
 // BUG-0231: the final failure of a queued share ("cannot share the world"), for the caller's retry
 static void (*g_share_failed)(uint8_t peer, uint32_t tag, bool planet_missing);
+static std::vector<PendingShare> g_pending;
+#ifndef WORLD_PENDING_TEST_ONLY
 void set_share_failed(void (*f)(uint8_t peer, uint32_t tag, bool planet_missing)) { g_share_failed = f; }
 static bool g_fail_next; // tests (coop.worldfix failnext): the next share_now fails once, not as planet-missing
 static int g_fail_peer = -1; // tests (coop.worldfix failpeer <id>, BUG-1505): the next share_now to that peer fails once
-static std::vector<PendingShare> g_pending;
 extern bool g_share_reset_fix;
 
 static std::map<uint8_t, double> g_share_asked; // BUG-0754: host time a share to the peer was asked for
@@ -3043,59 +3048,9 @@ void guest_tick()
     }
 }
 
-void tick(net::Session& s)
+#endif // !WORLD_PENDING_TEST_ONLY
+static void pending_shares_tick()
 {
-    g_cheat_is_host = s.connected() && s.role() == net::Role::Host;
-    g_cheat_is_guest = s.connected() && s.role() == net::Role::Client;
-    update_rivals_editor_tracker();
-    const uint32_t cur_mode = game::mode_id();
-    if (!g_cheat_is_guest && g_sw.m.coop && !g_sw.slot.empty() && !g_sw.m.host.empty() &&
-        cur_mode != 0 && cur_mode != modes::kMenu && cur_mode != modes::kLoad &&
-        g_sw.m.host != s.name_of(0)) {
-        try_import_handoff_for_slot(g_sw.slot, g_sw.m.host, false);
-    }
-    handoff_own_progress_tick();
-    intro_in_stage_tick();
-    via_menu_tick();
-    menu_intro_tick();
-    menu_splash_tick();
-    menu_movie_tick();
-    menu_intro_return_tick();
-    deferred_tick();
-    box_tick();
-    resave_tick(); // BUG-1413
-    if (g_drop_peer_fix) {
-        // BUG-0166: a player who left takes its shares and transfers with it (the host saved for
-        // nobody, held its editors up to 15 s and read the slot for a peer that was gone)
-        auto players = s.players();
-        auto here = [&](uint8_t id) {
-            for (auto& pl : players)
-                if (pl.id == id)
-                    return true;
-            return false;
-        };
-        for (size_t i = 0; i < g_pending.size();)
-            if (!here(g_pending[i].peer)) {
-                H->log(M, SK_INFO, "world: player %u left: its share is dropped", g_pending[i].peer);
-                g_shares_dropped++;
-                g_pending.erase(g_pending.begin() + i);
-            } else {
-                i++;
-            }
-        for (auto& o : g_out)
-            if (!o.done && !here(o.peer))
-                release_out(o);
-        for (auto it = g_peer_last_share.begin(); it != g_peer_last_share.end();) {
-            if (!here(it->first))
-                it = g_peer_last_share.erase(it);
-            else
-                ++it;
-        }
-    }
-    if (g_land_at && GetTickCount64() >= g_land_at) {
-        g_land_at = 0;
-        H->log(M, SK_INFO, "world: test: landing after the share save: %s", spacecoop::debug({"land"}).c_str());
-    }
     for (size_t i = 0; i < g_pending.size();) {
         auto& p = g_pending[i];
         uint64_t now = GetTickCount64();
@@ -3237,45 +3192,55 @@ void tick(net::Session& s)
             i++;
             continue;
         }
-        if (p.latest && g_box_seen_at < g_saved_at && g_share_settle_fix && p.saves < 3) {
-            // BUG-0276: no box: was anything written at all? A save the game dropped leaves the
-            // slot's older files, possibly of another stage
+        std::string err;
+        bool stale_failed = false;
+        if (p.latest && g_box_seen_at < g_saved_at && g_share_settle_fix) {
+            // BUG-0276 / BUG-2169: no box: require proof that the save actually updated the slot on
+            // every attempt, including the final retry. Separate freshness verification from retries.
             std::string planet;
-            bool missing = false;
-            std::wstring slot = current_slot(planet, missing);
+            bool slot_missing = false;
+            std::wstring slot = current_slot(planet, slot_missing);
             uint64_t posted = ((uint64_t)g_saved_ft.dwHighDateTime << 32) | g_saved_ft.dwLowDateTime;
             uint64_t wrote = slot.empty() ? 0 : newest_write(slot);
-            bool stale = wrote && posted && wrote + 20000000ull < posted; // 2 s of slack for coarse file times
-            if (wrote && g_saved_base && wrote <= g_saved_base)
+            bool stale = !wrote || (posted && wrote + 20000000ull < posted); // 2 s of slack for coarse file times
+            if (g_saved_base && wrote <= g_saved_base)
                 stale = true; // nothing newer than before the save (the slack let those files pass)
             if (stale) {
-                H->log(M, SK_WARN, "world: no saved box and no file written %llu ms after the save for player %u: saving again (try %d)",
-                       (unsigned long long)(now - g_saved_at), p.peer, p.saves + 2);
                 g_stale_saves++;
-                p.saves++;
+                if (p.saves < 3) {
+                    H->log(M, SK_WARN, "world: no saved box and no file written %llu ms after the save for player %u: saving again (try %d)",
+                           (unsigned long long)(now - g_saved_at), p.peer, p.saves + 2);
+                    p.saves++;
+                    p.need_save = true;
+                    p.next_try = now + 1000;
+                    p.latest = 0;
+                    i++;
+                    continue;
+                }
+                H->log(M, SK_WARN, "world: no saved box and no file written %llu ms after final save try %d for player %u: refusing stale share (BUG-2169)",
+                       (unsigned long long)(now - g_saved_at), p.saves + 1, p.peer);
+                g_planet_missing = false;
+                err = "the save did not complete (no newer save file after retries)";
+                stale_failed = true;
+            }
+        }
+        if (!stale_failed) {
+            if (p.latest && g_box_seen_at < g_saved_at)
+                H->log(M, SK_INFO, "world: no saved box %llu ms after the save: sharing anyway (fresh write confirmed)",
+                       (unsigned long long)(now - g_saved_at));
+            else if (p.latest && g_saved_at) // support log: the save's length (its box came up)
+                H->log(M, SK_INFO, "world: the save for player %u was written in %llu ms (try %d)", p.peer,
+                       (unsigned long long)(g_box_seen_at - g_saved_at), p.saves + 1);
+            if (!share_now(p.peer, err) && g_planet_missing && ++p.saves < 3) {
+                // the save did not write the played planet's file (yet): save again rather than send
+                // another planet of the slot
+                H->log(M, SK_WARN, "world: %s: saving again (try %d)", err.c_str(), p.saves + 1);
                 p.need_save = true;
-                p.next_try = now + 1000;
+                p.next_try = now + 2000;
                 p.latest = 0;
                 i++;
                 continue;
             }
-        }
-        if (p.latest && g_box_seen_at < g_saved_at)
-            H->log(M, SK_INFO, "world: no saved box %llu ms after the save: sharing anyway",
-                   (unsigned long long)(now - g_saved_at));
-        else if (p.latest && g_saved_at) // support log: the save's length (its box came up)
-            H->log(M, SK_INFO, "world: the save for player %u was written in %llu ms (try %d)", p.peer,
-                   (unsigned long long)(g_box_seen_at - g_saved_at), p.saves + 1);
-        std::string err;
-        if (!share_now(p.peer, err) && g_planet_missing && ++p.saves < 3) {
-            // the save did not write the played planet's file (yet): save again rather than send
-            // another planet of the slot
-            H->log(M, SK_WARN, "world: %s: saving again (try %d)", err.c_str(), p.saves + 1);
-            p.need_save = true;
-            p.next_try = now + 2000;
-            p.latest = 0;
-            i++;
-            continue;
         }
         if (!err.empty())
             g_feed(std::string(i18n::tr("cannot share the world: ")) +
@@ -3304,6 +3269,63 @@ void tick(net::Session& s)
                "got the save (BUG-1505)");
         host_reload_now();
     }
+}
+#ifndef WORLD_PENDING_TEST_ONLY
+
+void tick(net::Session& s)
+{
+    g_cheat_is_host = s.connected() && s.role() == net::Role::Host;
+    g_cheat_is_guest = s.connected() && s.role() == net::Role::Client;
+    update_rivals_editor_tracker();
+    const uint32_t cur_mode = game::mode_id();
+    if (!g_cheat_is_guest && g_sw.m.coop && !g_sw.slot.empty() && !g_sw.m.host.empty() &&
+        cur_mode != 0 && cur_mode != modes::kMenu && cur_mode != modes::kLoad &&
+        g_sw.m.host != s.name_of(0)) {
+        try_import_handoff_for_slot(g_sw.slot, g_sw.m.host, false);
+    }
+    handoff_own_progress_tick();
+    intro_in_stage_tick();
+    via_menu_tick();
+    menu_intro_tick();
+    menu_splash_tick();
+    menu_movie_tick();
+    menu_intro_return_tick();
+    deferred_tick();
+    box_tick();
+    resave_tick(); // BUG-1413
+    if (g_drop_peer_fix) {
+        // BUG-0166: a player who left takes its shares and transfers with it (the host saved for
+        // nobody, held its editors up to 15 s and read the slot for a peer that was gone)
+        auto players = s.players();
+        auto here = [&](uint8_t id) {
+            for (auto& pl : players)
+                if (pl.id == id)
+                    return true;
+            return false;
+        };
+        for (size_t i = 0; i < g_pending.size();)
+            if (!here(g_pending[i].peer)) {
+                H->log(M, SK_INFO, "world: player %u left: its share is dropped", g_pending[i].peer);
+                g_shares_dropped++;
+                g_pending.erase(g_pending.begin() + i);
+            } else {
+                i++;
+            }
+        for (auto& o : g_out)
+            if (!o.done && !here(o.peer))
+                release_out(o);
+        for (auto it = g_peer_last_share.begin(); it != g_peer_last_share.end();) {
+            if (!here(it->first))
+                it = g_peer_last_share.erase(it);
+            else
+                ++it;
+        }
+    }
+    if (g_land_at && GetTickCount64() >= g_land_at) {
+        g_land_at = 0;
+        H->log(M, SK_INFO, "world: test: landing after the share save: %s", spacecoop::debug({"land"}).c_str());
+    }
+    pending_shares_tick();
     for (auto& o : g_out) {
         if (o.done)
             continue;
@@ -3990,3 +4012,4 @@ static int c_worldfix(void*, int argc, const char* const* argv, SkOut* out)
 }
 
 } // namespace world
+#endif // !WORLD_PENDING_TEST_ONLY

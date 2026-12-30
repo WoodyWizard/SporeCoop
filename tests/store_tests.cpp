@@ -14,10 +14,12 @@
 #include "rejoin_kept.h"
 #include "rivals_logic.h"
 #include "settings_core.h"
+#include "share_wait.h"
 #include "space_kept.h"
 #define SPORECOOP_WORLD_PORTABLE_ONLY
 #include "world.h"
 #undef SPORECOOP_WORLD_PORTABLE_ONLY
+#include "world_rx.h"
 
 static int g_fail = 0;
 #define CHECK(c)                                                         \
@@ -3216,6 +3218,279 @@ static void test_autosave_confirmed_completion_bug2144()
     }
 }
 
+// Exercise the actual production pending_shares_tick() from mods/coop/world.cpp with world_rx::Transfer.
+namespace world_pending_harness {
+static uint64_t g_now_ms = 50000;
+static uint64_t GetTickCount64() { return g_now_ms; }
+struct HostStub {
+    double time_seconds() const { return (double)g_now_ms / 1000.0; }
+    void log(int, int, const char*, ...) const {}
+};
+static HostStub g_host_stub;
+static const HostStub* H = &g_host_stub;
+static constexpr int M = 0, SK_INFO = 1, SK_WARN = 2;
+
+namespace modes {
+static constexpr uint32_t kSpace = 5, kScenario = 6, kTribe = 3;
+static uint32_t current_world() { return 22; }
+static const char* mode_name(uint32_t) { return "Tribe"; }
+} // namespace modes
+namespace game {
+static uint32_t g_mode = modes::kTribe;
+static uint32_t mode_id() { return g_mode; }
+} // namespace game
+namespace i18n {
+static const char* tr(const char* s) { return s; }
+} // namespace i18n
+
+static bool g_one_save_fix = true;
+static bool g_share_fresh_fix = true;
+static bool g_respawn_fix = true;
+static bool g_share_settle_fix = true;
+static bool g_adventure_fix = true;
+static bool g_reload_due = true;
+static bool g_reload_shared = false;
+static bool g_reload_any_fix = true;
+static constexpr uint64_t kFreshGapMs = 2000;
+static constexpr double kShareSettle = 2.0;
+static double g_share_settled_since = 1.0;
+static unsigned g_fresh_waits = 0, g_dead_waits = 0, g_pause_share_waits = 0, g_settle_waits = 0;
+static unsigned g_share_saves = 0, g_planet_saves = 0, g_stale_saves = 0;
+static unsigned g_share_retry_ms = 2000;
+static int g_land_after_ms = -1;
+static uint64_t g_land_at = 0, g_dead_told = 0, g_box_seen_at = 0, g_saved_at = 0, g_planet_write_at = 0;
+static uint64_t g_saved_base = 0;
+struct FileTimeStub {
+    uint32_t dwLowDateTime = 0;
+    uint32_t dwHighDateTime = 0;
+};
+static FileTimeStub g_saved_ft{};
+static uint64_t g_disk_newest = 0;
+static std::string g_disk_payload;
+static bool g_slot_empty = false;
+static bool g_slot_missing = false;
+static int g_reloads = 0;
+static int g_share_now_calls = 0;
+static std::vector<std::string> g_feeds;
+static std::map<uint8_t, std::vector<std::string>> g_guest_loaded;
+struct FailedRec {
+    uint8_t peer = 0;
+    uint32_t tag = 0;
+    bool planet_missing = false;
+};
+static std::vector<FailedRec> g_failed_calls;
+
+static bool host_dead_now() { return false; }
+static bool in_stage(uint32_t) { return true; }
+static bool is_stage_mode(uint32_t) { return true; }
+static const char* share_pause_block_reason() { return nullptr; }
+static bool (*g_playing)() = []() { return true; };
+static std::function<void(const std::string&)> g_feed = [](const std::string& s) { g_feeds.push_back(s); };
+static std::wstring current_slot(std::string& planet, bool& missing)
+{
+    planet = "planet.spo";
+    missing = g_slot_missing;
+    return g_slot_empty ? L"" : L"current";
+}
+static uint64_t newest_write(const std::wstring&) { return g_disk_newest; }
+static bool save_game(std::string&, uint64_t = 0)
+{
+    uint64_t stamp = g_now_ms * 10000ull;
+    g_saved_ft.dwLowDateTime = (uint32_t)stamp;
+    g_saved_ft.dwHighDateTime = (uint32_t)(stamp >> 32);
+    g_saved_base = g_slot_empty ? 0 : g_disk_newest;
+    g_saved_at = g_now_ms;
+    g_box_seen_at = 0;
+    return true;
+}
+static bool share_now(uint8_t peer, std::string&)
+{
+    g_share_now_calls++;
+    // Run the shared payload through the real portable guest receiver (world_rx::Transfer).
+    const std::string bytes_out = g_disk_payload;
+    uint32_t wid = 0x1000u + (uint32_t)bytes_out.size();
+    for (unsigned char c : bytes_out)
+        wid = wid * 33u + c;
+    net::Writer ow, fw, cw, dw;
+    net::WorldOffer off{wid, (uint32_t)bytes_out.size(), 1, "planet"};
+    off.write(ow);
+    net::WorldFile wf{0, (uint32_t)bytes_out.size(), "planet.spo"};
+    wf.write(fw);
+    net::WorldChunk ch;
+    ch.index = 0;
+    ch.offset = 0;
+    ch.data.assign(bytes_out.begin(), bytes_out.end());
+    ch.write(cw);
+    world_resume::WorldDone{wid, false, 0}.write(dw);
+
+    world_rx::Transfer rx;
+    net::Reader r_off(ow.data.data(), ow.data.size());
+    net::Reader r_file(fw.data.data(), fw.data.size());
+    net::Reader r_chunk(cw.data.data(), cw.data.size());
+    net::Reader r_done(dw.data.data(), dw.data.size());
+    net::WorldFile got_f;
+    net::WorldChunk got_c;
+    world_resume::WorldDone got_d;
+    bool ok = rx.begin(r_off, g_now_ms) && got_f.read(r_file) && rx.add_file(got_f, true) && got_c.read(r_chunk) &&
+              rx.append(got_c) && rx.read_done(r_done, got_d) && rx.complete();
+    CHECK(ok);
+    if (ok) {
+        const auto& d = rx.files.at(0).data;
+        g_guest_loaded[peer].emplace_back(d.begin(), d.end());
+    }
+    return true;
+}
+static void host_reload_now()
+{
+    g_reloads++;
+    g_reload_due = false;
+    g_reload_shared = false;
+}
+
+#define WORLD_PENDING_TEST_ONLY
+#include "world.cpp"
+#undef WORLD_PENDING_TEST_ONLY
+
+static void reset_case(uint64_t initial_newest = 100000000ull)
+{
+    g_now_ms = 50000;
+    game::g_mode = modes::kTribe;
+    g_one_save_fix = true;
+    g_share_fresh_fix = true;
+    g_respawn_fix = true;
+    g_share_settle_fix = true;
+    g_adventure_fix = true;
+    g_reload_due = true;
+    g_reload_shared = false;
+    g_reload_any_fix = true;
+    g_share_settled_since = 1.0;
+    g_fresh_waits = g_dead_waits = g_pause_share_waits = g_settle_waits = 0;
+    g_share_saves = g_planet_saves = g_stale_saves = 0;
+    g_land_after_ms = -1;
+    g_land_at = g_dead_told = g_box_seen_at = g_saved_at = g_planet_write_at = g_saved_base = 0;
+    g_saved_ft = {};
+    g_disk_newest = initial_newest;
+    g_disk_payload = "PLANET-V1-OLD";
+    g_slot_empty = false;
+    g_slot_missing = false;
+    g_planet_missing = false;
+    g_reloads = 0;
+    g_share_now_calls = 0;
+    g_feeds.clear();
+    g_guest_loaded.clear();
+    g_failed_calls.clear();
+    g_peer_last_share.clear();
+    g_pending.clear();
+    g_share_failed = [](uint8_t peer, uint32_t tag, bool miss) {
+        g_failed_calls.push_back({peer, tag, miss});
+    };
+}
+} // namespace world_pending_harness
+
+// BUG-2169: Repeated unconfirmed share saves must require proof of a fresh write on the final attempt too,
+// never send unchanged old v1 bytes, never mark the peer synchronized, and never trigger a host reload on failure.
+static void test_share_save_freshness_final_retry_bug2169()
+{
+    printf("share save freshness on final retry (BUG-2169)\n");
+    namespace wh = world_pending_harness;
+
+    auto run_single = [&](int write_on_try, bool with_box, bool zero_mtime = false) {
+        wh::reset_case(zero_mtime ? 0ull : 100000000ull);
+        wh::PendingShare ps{1, 0, true};
+        ps.tag = 710;
+        ps.asked = wh::g_now_ms;
+        wh::g_pending.push_back(ps);
+        while (wh::g_now_ms < 120000 && !wh::g_pending.empty()) {
+            if (write_on_try > 0 && (int)wh::g_share_saves == write_on_try && wh::g_now_ms == wh::g_saved_at + 1000) {
+                wh::g_disk_newest = wh::g_now_ms * 10000ull;
+                wh::g_disk_payload = "PLANET-V2-FRESH";
+                if (with_box)
+                    wh::g_box_seen_at = wh::g_now_ms;
+            }
+            wh::pending_shares_tick();
+            wh::g_now_ms += 100;
+        }
+        CHECK(wh::g_pending.empty());
+    };
+
+    // 1. Primary P0 regression: unchanged v1 through all 4 posts -> 0 shares, 0 old bytes loaded,
+    //    peer NOT marked synced, 1 failure callback, 0 host reloads!
+    run_single(-1, false, false);
+    CHECK(wh::g_share_saves == 4);
+    CHECK(wh::g_stale_saves == 4);
+    CHECK(wh::g_share_now_calls == 0);
+    CHECK(wh::g_guest_loaded[1].empty());
+    CHECK(wh::g_peer_last_share.empty());
+    CHECK(wh::g_failed_calls.size() == 1 && wh::g_failed_calls[0].peer == 1 && wh::g_failed_calls[0].tag == 710 &&
+          !wh::g_failed_calls[0].planet_missing);
+    CHECK(wh::g_reloads == 0 && wh::g_reload_due && !wh::g_reload_shared);
+    CHECK(!wh::g_feeds.empty());
+
+    // 2. Unwritable / zero newest_write through all 4 posts -> also fails cleanly without sending v1 or reloading.
+    run_single(-1, false, true);
+    CHECK(wh::g_share_saves == 4 && wh::g_stale_saves == 4);
+    CHECK(wh::g_share_now_calls == 0 && wh::g_guest_loaded[1].empty());
+    CHECK(wh::g_peer_last_share.empty() && wh::g_failed_calls.size() == 1 && wh::g_reloads == 0);
+
+    // 3. Final-attempt recovery control: v2 confirmed ONLY on attempt 4 (no box) -> guest loads v2 ONCE!
+    run_single(4, false, false);
+    CHECK(wh::g_share_saves == 4 && wh::g_stale_saves == 3);
+    CHECK(wh::g_share_now_calls == 1);
+    CHECK(wh::g_guest_loaded[1].size() == 1 && wh::g_guest_loaded[1][0] == "PLANET-V2-FRESH");
+    CHECK(wh::g_peer_last_share.count(1) == 1);
+    CHECK(wh::g_failed_calls.empty());
+    CHECK(wh::g_reloads == 1 && !wh::g_reload_due);
+
+    // 4. Adjacent controls: v2 written on attempt 1 with box (~2.5 s), attempt 1 without box (~10 s), attempt 3 without box.
+    run_single(1, true, false);
+    CHECK(wh::g_share_saves == 1 && wh::g_stale_saves == 0 && wh::g_share_now_calls == 1);
+    CHECK(wh::g_guest_loaded[1].size() == 1 && wh::g_guest_loaded[1][0] == "PLANET-V2-FRESH");
+    CHECK(wh::g_reloads == 1 && wh::g_failed_calls.empty());
+
+    run_single(1, false, false);
+    CHECK(wh::g_share_saves == 1 && wh::g_stale_saves == 0 && wh::g_share_now_calls == 1);
+    CHECK(wh::g_guest_loaded[1].size() == 1 && wh::g_guest_loaded[1][0] == "PLANET-V2-FRESH");
+    CHECK(wh::g_reloads == 1 && wh::g_failed_calls.empty());
+
+    run_single(3, false, false);
+    CHECK(wh::g_share_saves == 3 && wh::g_stale_saves == 2 && wh::g_share_now_calls == 1);
+    CHECK(wh::g_guest_loaded[1].size() == 1 && wh::g_guest_loaded[1][0] == "PLANET-V2-FRESH");
+    CHECK(wh::g_reloads == 1 && wh::g_failed_calls.empty());
+
+    // 5. Adjacent control (BUG-1505 preservation): peer 1 receives fresh v2; peer 2 asked later fails stale after 4 posts.
+    //    Peer 1 loads v2, peer 2 gets 0 old bytes and fails, and host_reload_now runs once for peer 1.
+    wh::reset_case(100000000ull);
+    {
+        wh::PendingShare p1{1, 0, true};
+        p1.tag = 711;
+        p1.asked = wh::g_now_ms;
+        wh::g_pending.push_back(p1);
+        bool added_p2 = false;
+        while (wh::g_now_ms < 160000 && (!wh::g_pending.empty() || !added_p2)) {
+            if (wh::g_share_saves == 1 && wh::g_now_ms == wh::g_saved_at + 1000) {
+                wh::g_disk_newest = wh::g_now_ms * 10000ull;
+                wh::g_disk_payload = "PLANET-V2-FRESH";
+                wh::g_box_seen_at = wh::g_now_ms;
+            }
+            if (!added_p2 && wh::g_share_saves == 1 && wh::g_now_ms == wh::g_saved_at + 1500) {
+                wh::PendingShare p2{2, 0, true};
+                p2.tag = 712;
+                p2.asked = wh::g_now_ms; // asked after p1's save -> waits for its own save (BUG-1294)
+                wh::g_pending.push_back(p2);
+                added_p2 = true;
+            }
+            wh::pending_shares_tick();
+            wh::g_now_ms += 100;
+        }
+        CHECK(wh::g_pending.empty());
+        CHECK(wh::g_guest_loaded[1].size() == 1 && wh::g_guest_loaded[1][0] == "PLANET-V2-FRESH");
+        CHECK(wh::g_guest_loaded[2].empty());
+        CHECK(wh::g_peer_last_share.count(1) == 1 && wh::g_peer_last_share.count(2) == 0);
+        CHECK(wh::g_failed_calls.size() == 1 && wh::g_failed_calls[0].peer == 2 && wh::g_failed_calls[0].tag == 712);
+        CHECK(wh::g_reloads == 1);
+    }
+}
+
 int main()
 {
     test_unreadable();
@@ -3244,6 +3519,7 @@ int main()
     test_civ_wallet_save_slot_switch_bug2134();
     test_f9_save_time_slot_binding_bug2145();
     test_autosave_confirmed_completion_bug2144();
+    test_share_save_freshness_final_retry_bug2169();
     printf(g_fail ? "store_tests: %d FAILED\n" : "store_tests: all passed\n", g_fail);
     return g_fail ? 1 : 0;
 }
