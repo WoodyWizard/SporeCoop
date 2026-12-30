@@ -257,7 +257,9 @@ static void test_space_dir()
     for (const char* f : {"spacecoop", "space_map", "space_contracts", "space_diplomacy", "space_finale", "space_rivalry",
                           "space_allies", "space_trade", "space_planets", "space_badges", "space_eco"}) {
         std::string src;
-        for (std::string cand : {std::string("mods/coop/") + f + ".cpp", std::string("mods/coop/") + f + "_internal.h"}) {
+        for (std::string cand :
+             {std::string("mods/coop/") + f + ".cpp", std::string("mods/coop/") + f + ".h",
+              std::string("mods/coop/") + f + "_internal.h"}) {
             std::ifstream in(cand);
             if (!in)
                 continue;
@@ -1754,12 +1756,16 @@ static void test_manifest()
         std::string enum_src = src;
         size_t a = enum_src.find("enum Kind : uint8_t");
         if (a == std::string::npos) {
-            std::ifstream hin(stem + "_internal.h");
-            if (hin) {
+            for (const std::string& hpath : {stem + ".h", stem + "_internal.h"}) {
+                std::ifstream hin(hpath);
+                if (!hin)
+                    continue;
                 std::stringstream hss;
                 hss << hin.rdbuf();
                 enum_src = hss.str();
                 a = enum_src.find("enum Kind : uint8_t");
+                if (a != std::string::npos)
+                    break;
             }
         }
         size_t e = a == std::string::npos ? a : enum_src.find("};", a);
