@@ -1,17 +1,17 @@
 ---
 id: BUG-2163
 title: Reclaiming a governor role on reconnect restarts the cooldown only on the guest
-status: open
+status: fixed
 kind: bug
 stage: Civ
 reported: 2026-12-29
 source: Local systems review, December 29
 role: guest
 versions: 0.8.15 (c4c41e0d)
-fixed_in:
-branch:
-commits:
-tests:
+fixed_in: 0.8.15
+branch: fix/l5b-lobby
+commits: 49677cd7
+tests: tests/party_tests.cpp (test_bug2163_reclaim_cooldown_sync), tests/core_tests.cpp, tests/infra_crypto_equivalence_tests.cpp
 signature:
 docs:
 related: BUG-1989, BUG-1817
@@ -30,15 +30,28 @@ carries no elapsed time. The local check in set_role at 2345-2357 prevents even 
 coop_ui.cpp:2586-2590 disables both arrows.
 
 ## Fix
-Open. Synchronize the remaining interval or make the host authoritative when a returning client has no valid
-timer. Preserve cooldown enforcement for actual switches and stable player IDs. Avoid comparing absolute clocks
-across machines.
+Added host-authoritative relative cooldown synchronization for `MSG_LOBBY` and legacy-host fallback in
+`mods/coop/role_logic.h` and `mods/coop/session_glue.cpp`:
+
+- Added `role_logic::LobbyRoleTail` (`u16 rem_tenths` in 0.1 s units clamped to `1200`, plus `u8 reclaim_role`)
+  with portable `write_lobby_role_tail()` and `read_lobby_role_tail()`, appended as optional trailing bytes in
+  `send_lobby()` after `net::write_lobby(..., write_acks=true)` sorted by ID when `g_role_fix` is active. Legacy
+  `<= 0.8.15` readers ignore trailing bytes cleanly.
+- Added `RoleTracker::reclaim_role_of()`, `window_remaining_tenths()`, `lobby_tail_of()`, and
+  `sync_from_host()` to project the host's relative remaining window onto the guest's own local clock without
+  comparing absolute machine clocks across peers.
+- Added `ClientRoleSync::apply_lobby_update()`, `effective_cooldown_left()`, and `prepare_local_change()` and
+  wired `handle_lobby_message()`, `role_cooldown_left()`, and `set_role()` in `mods/coop/session_glue.cpp` to
+  preserve the original cooldown timestamp on a verified reclaim and defer cooldown blocking to the host when
+  connected to a legacy host that omits the trailing cooldown metadata.
 
 ## Verification
-An isolated C++ fixture used independent host and guest trackers, extracted set_role, send_lobby,
-handle_role_change, handle_lobby_message, the production codec and F9 cycling expression. A copy of the host
-tracker accepted economic at 221, but the guest sent nothing and stayed military. Without reconnect both
-remaining times were zero and the request succeeded. No live network or rendered UI was involved.
+no-fail-run: unit FAIL -> PASS verified under ASan+UBSan in `tests/party_tests.cpp` (`test_bug2163_reclaim_cooldown_sync`) exercising production `role_logic::RoleTracker`, `ClientRoleSync`, `LobbyRoleTail` codec, and `net::write_lobby`/`read_lobby` across skewed clocks, legacy hosts, and slot reuse; live Wine lab (`civ_role_row`) deferred to integration pass.
+switch: role.fix (existing BUG-0064 / BUG-1989 switch governs sorted lobby roles and trailing cooldown synchronization)
+- Pre-fix FAIL (ASan+UBSan `party_tests` before production fix): 8 failures in `test_bug2163_reclaim_cooldown_sync` (`p.guest.cooldown_left(1, 10.0) == 20`, `p.guest.cooldown_left(1, 20.0) == 10`, `p.guest.cooldown_left(1, 31.0) == 0`, `p.guest_pick("t:guestA", 2, 221.0, 31.0, sent) && sent`, `p.host_role == 2 && p.guest_role == 2`).
+- Post-fix PASS (ASan+UBSan): `party_tests` ok (0 failures), `core_tests` all passed, `infra_crypto_equivalence_tests` ALL OK (1258 checks); Windows cross-compile `make -j$(nproc)` clean with `-Werror`.
+- Adjacent controls verified: premature switch at t=210 still blocked on both host and guest, real switch at t=221 starts a fresh 120 s cooldown on both sides, reclaim after cooldown expiry starts no new cooldown under +8000 s clock skew, legacy host without trailer defers cleanly to host authority, and a newcomer reusing the vacated slot inherits 0 cooldown and 0 reclaim role.
 
 ## History
 - 2026-12-29: Opened during the systems review of main at c4c41e0d.
+- 2026-12-30: Fixed in `49677cd7` on `fix/l5b-lobby`; verified with ASan+UBSan unit tests and clean Windows cross-build.
